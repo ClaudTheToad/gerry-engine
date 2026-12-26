@@ -11,6 +11,9 @@
     "url": "https://github.com/OWNER/3.engine.git"
   },
   "homepage": "https://github.com/OWNER/3.engine",
+  "bugs": {
+    "url": "https://github.com/OWNER/3.engine/issues"
+  },
   "engines": {
     "node": ">=22.0.0"
   },
@@ -24,10 +27,11 @@
     "fmt:rust:check": "cargo fmt --all -- --check",
     "test:rust": "cargo test --workspace",
     "test:ts": "vitest run",
+    "bench:dsp": "node scripts/run-env.mjs STRICT_DSP_BENCH=1 -- pnpm exec vitest run packages/audio-host/tests/gate-0-4-audio-dsp.test.ts",
     "test": "cargo test --workspace && vitest run",
     "test:e2e": "playwright test",
-    "test:e2e:ci": "playwright test --project=ci-software",
-    "e2e": "playwright test",
+    "test:e2e:ci": "node scripts/run-env.mjs PLAYWRIGHT_USE_PREVIEW=1 -- pnpm exec playwright test --project=ci-software",
+    "configure:repo": "node scripts/configure-repo.mjs",
     "typecheck": "tsc -b packages/abi packages/platform-input packages/ui-layer packages/renderer-webgpu packages/audio-host packages/engine-runtime && tsc -p apps/sandbox/tsconfig.json --noEmit && tsc -p apps/bench-harness/tsconfig.json --noEmit",
     "dev": "pnpm --filter @3engine/sandbox dev"
   },

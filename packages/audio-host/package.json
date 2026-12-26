@@ -10,6 +10,9 @@
     "directory": "packages/audio-host"
   },
   "homepage": "https://github.com/OWNER/3.engine",
+  "bugs": {
+    "url": "https://github.com/OWNER/3.engine/issues"
+  },
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",
@@ -17,7 +20,7 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "test": "vitest run --root ../.. packages/audio-host",
+    "test": "vitest run --root ../.. packages/audio-host/tests",
     "typecheck": "tsc -b"
   },
   "dependencies": {

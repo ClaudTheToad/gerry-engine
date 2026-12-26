@@ -59,9 +59,9 @@ representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the community leaders responsible for enforcement via the project's
-maintainers or private repository security/conduct contact channel at
-`https://github.com/OWNER/3.engine`.
+reported privately to the community leaders responsible for enforcement via
+`conduct@example.invalid` *(configured before publication via
+`scripts/configure-repo.mjs`)* rather than public repository issues or threads.
 
 All complaints will be reviewed and investigated promptly and fairly.
 

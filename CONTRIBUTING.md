@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to **3.engine**!
 
-> **Maintainer Note:** Before publishing your repository or fork, search and replace the `OWNER/3.engine` placeholder across `Cargo.toml`, `package.json`, `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, and `.github/` with your GitHub organization or username.
+> **Maintainer Note:** Before publishing your repository or fork, run `node scripts/configure-repo.mjs --owner <org-or-user> --repo <repo-name> --email <private-contact-email>` (use `--dry-run` first and `--check` afterwards) to replace all repository, CODEOWNERS, and private contact placeholders atomically across the entire workspace.
 
 ## Prerequisites
 
@@ -40,20 +40,32 @@ pnpm typecheck
 pnpm build
 
 # 6. Run Playwright E2E verification gates (Gates 0.1 - 0.5)
-pnpm test:e2e
+pnpm test:e2e -- --project=hardware-gpu   # Local hardware WebGPU + WebGL 2 + AudioWorklet + CDP Reflow
+pnpm test:e2e:ci                          # Cross-platform CI SwiftShader profile against production `vite preview`
 
-# 7. Start the interactive 50,000-entity sandbox (http://127.0.0.1:5173)
+# 7. Run strict local Gate 0.4 Audio DSP wall-clock benchmark (optional, run on idle CPU)
+pnpm bench:dsp
+
+# 8. Start the interactive 50,000-entity sandbox (http://127.0.0.1:5173)
 pnpm dev
 ```
 
-### Feature Matrix Verification (Rust Simulation)
+### Feature Matrix & Wasm Target Verification (Rust)
 
-Because `cargo test --workspace` only compiles the default `dim3` feature of `engine-sim`, run the full feature matrix when touching simulation, physics, or acoustics code:
+Because `cargo test --workspace` only compiles the default `dim3` host target of `engine-sim`, run the full feature and `wasm32-unknown-unknown` Clippy/test matrix when touching simulation, physics, acoustics, or DSP code:
 
 ```bash
-cargo test -p engine-sim --no-default-features --features dim2
-cargo test -p engine-sim --features deterministic
-cargo test -p engine-sim --no-default-features --features dim2,deterministic
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p engine-sim --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --locked -p engine-sim --target wasm32-unknown-unknown --features relaxed-simd -- -D warnings
+cargo clippy --locked -p engine-audio-dsp --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --locked -p engine-sim --no-default-features --features dim2 --all-targets -- -D warnings
+cargo clippy --locked -p engine-sim --features deterministic --all-targets -- -D warnings
+
+cargo test --locked -p engine-sim --no-default-features --features dim2
+cargo test --locked -p engine-sim --features deterministic
+cargo test --locked -p engine-sim --no-default-features --features dim2,deterministic
+cargo bench --locked -p engine-sim --no-run
 ```
 
 ## Cross-Layer ABI Codegen Rule
@@ -87,11 +99,11 @@ cargo test -p engine-sim --no-default-features --features dim2,deterministic
 Before opening a pull request, verify:
 
 1. `cargo fmt --all -- --check` passes.
-2. `cargo clippy --workspace --all-targets -- -D warnings` passes.
-3. `cargo test --workspace` plus `dim2` and `deterministic` feature tests pass.
-4. `cargo run -p xtask -- codegen-abi --check` passes.
-5. `pnpm build:wasm`, `pnpm typecheck`, `pnpm test:ts`, and `pnpm build` succeed.
-6. `pnpm test:e2e` passes (or `CI=1 pnpm test:e2e -- --project=ci-software` on GPU-less machines).
+2. `cargo clippy --locked --workspace --all-targets -- -D warnings` (plus `wasm32-unknown-unknown` targets and `dim2` / `deterministic` / `relaxed-simd` features when Rust crates change) passes.
+3. `cargo test --locked --workspace` plus `dim2` and `deterministic` feature tests pass.
+4. `cargo run --locked -p xtask -- codegen-abi --check` passes.
+5. `pnpm build:wasm`, `pnpm typecheck`, `pnpm test:ts`, `pnpm cook:asset -- --self-test`, and `pnpm build` succeed (plus `pnpm bench:dsp` if Audio DSP changed).
+6. `pnpm test:e2e -- --project=hardware-gpu` passes (or cross-platform `pnpm test:e2e:ci` against production `vite preview` on GPU-less machines — works identically on Windows PowerShell 5.1, macOS, and Linux).
 7. New behavior or bug fixes include targeted unit or E2E regression tests.
 8. Documentation (`README.md`, `CHANGELOG.md`) is updated if public flags, scripts, or APIs changed.
 

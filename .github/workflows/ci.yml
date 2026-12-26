@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -15,69 +16,134 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  BINARYEN_VERSION: "version_134.a"
+  BINARYEN_SHA256: "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
 
 jobs:
-  rust:
+  rust-wasm:
     name: Rust Lint, Test Matrix & Wasm Build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust stable toolchain (wasm32, rustfmt, clippy)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
       - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Install native binaryen (wasm-opt)
-        run: sudo apt-get update && sudo apt-get install -y binaryen
+      - name: Cache pinned Binaryen (wasm-opt)
+        id: cache-binaryen
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/binaryen-${{ env.BINARYEN_VERSION }}
+          key: binaryen-${{ runner.os }}-${{ env.BINARYEN_VERSION }}-${{ env.BINARYEN_SHA256 }}
+
+      - name: Download and verify pinned Binaryen (wasm-opt)
+        if: steps.cache-binaryen.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          BINARYEN_DIR="${RUNNER_TEMP}/binaryen-${BINARYEN_VERSION}"
+          ARCHIVE="${RUNNER_TEMP}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          URL="https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          curl --proto '=https' --tlsv1.2 --retry 3 --retry-all-errors -fsSL -o "${ARCHIVE}" "${URL}"
+          echo "${BINARYEN_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          mkdir -p "${BINARYEN_DIR}"
+          tar -xzf "${ARCHIVE}" --strip-components=1 -C "${BINARYEN_DIR}"
+          rm -f "${ARCHIVE}"
+
+      - name: Expose pinned wasm-opt on PATH
+        run: |
+          echo "${RUNNER_TEMP}/binaryen-${BINARYEN_VERSION}/bin" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/binaryen-${BINARYEN_VERSION}/bin/wasm-opt" --version
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy across workspace & all targets
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Clippy across workspace, wasm32 & feature matrix
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p engine-sim --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p engine-sim --target wasm32-unknown-unknown --features relaxed-simd -- -D warnings
+          cargo clippy --locked -p engine-audio-dsp --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p engine-sim --no-default-features --features dim2 --all-targets -- -D warnings
+          cargo clippy --locked -p engine-sim --features deterministic --all-targets -- -D warnings
 
       - name: Run Rust workspace unit & ABI tests (dim3 default)
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Test engine-sim feature matrix (dim2, deterministic, dim2+deterministic)
         run: |
-          cargo test -p engine-sim --no-default-features --features dim2
-          cargo test -p engine-sim --features deterministic
-          cargo test -p engine-sim --no-default-features --features dim2,deterministic
+          cargo test --locked -p engine-sim --no-default-features --features dim2
+          cargo test --locked -p engine-sim --features deterministic
+          cargo test --locked -p engine-sim --no-default-features --features dim2,deterministic
+
+      - name: Verify Criterion benchmark target compiles
+        run: cargo bench --locked -p engine-sim --no-run
+
+      - name: Verify Rustdoc builds cleanly without warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --workspace --no-deps
 
       - name: Verify generated TypeScript ABI bindings are up to date
-        run: cargo run -p xtask -- codegen-abi --check
+        run: cargo run --locked -p xtask -- codegen-abi --check
 
       - name: Build and optimize zero-glue Wasm artifacts
-        run: cargo run -p xtask -- build-wasm
+        run: cargo run --locked -p xtask -- build-wasm
 
       - name: Upload compiled Wasm binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: engine-wasm-artifacts
           path: packages/abi/wasm/*.wasm
           if-no-files-found: error
           retention-days: 7
 
-  typescript-and-build:
-    name: TypeScript Typecheck, Vitest & Vite Build
+  rust-msrv:
+    name: Rust MSRV (1.90.0) Check
     runs-on: ubuntu-latest
-    needs: rust
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust MSRV 1.90.0 toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.90.0"
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and target (MSRV)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: msrv-1.90.0
+
+      - name: Check workspace & wasm32 targets on Rust 1.90.0
+        run: |
+          cargo check --locked --workspace
+          cargo check --locked -p engine-sim -p engine-audio-dsp --target wasm32-unknown-unknown
+
+  typescript-and-build:
+    name: TypeScript Typecheck, Vitest, Audit & Vite Build
+    runs-on: ubuntu-latest
+    needs: rust-wasm
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: ".nvmrc"
           cache: "pnpm"
@@ -85,8 +151,11 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Audit JS/TS dependencies (high/critical)
+        run: pnpm audit --audit-level=high
+
       - name: Download compiled Wasm binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: engine-wasm-artifacts
           path: packages/abi/wasm
@@ -98,32 +167,51 @@ jobs:
         run: pnpm test:ts
 
       - name: Run offline asset-cooker meshopt self-test
-        run: node tools/asset-cooker/cli.mjs --self-test
+        run: pnpm cook:asset -- --self-test
 
       - name: Build production Vite bundles
         run: pnpm build
 
+      - name: Verify production dist/wasm artifacts exist
+        run: |
+          test -f apps/sandbox/dist/wasm/engine_sim_simd128.wasm
+          test -f apps/sandbox/dist/wasm/engine_sim_relaxed.wasm
+          test -f apps/sandbox/dist/wasm/engine_audio_dsp.wasm
+
       - name: Upload sandbox production dist
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sandbox-dist
           path: apps/sandbox/dist
           if-no-files-found: error
           retention-days: 7
 
-  e2e-ci:
-    name: Playwright E2E (CI Software Profile on Vite Preview)
-    runs-on: ubuntu-latest
-    needs: typescript-and-build
+  cross-platform-smoke:
+    name: Cross-Platform Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: rust-wasm
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: ".nvmrc"
           cache: "pnpm"
@@ -132,28 +220,91 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Download compiled Wasm binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: engine-wasm-artifacts
+          path: packages/abi/wasm
+
+      - name: Run Rust workspace unit & ABI tests
+        run: cargo test --locked --workspace
+
+      - name: Typecheck all TypeScript packages & apps
+        run: pnpm typecheck
+
+      - name: Run Vitest suites (including Wasm DSP Gate 0.4)
+        run: pnpm test:ts
+
+      - name: Run offline asset-cooker meshopt self-test
+        run: pnpm cook:asset -- --self-test
+
+      - name: Build production Vite bundles
+        run: pnpm build
+
+  e2e-ci:
+    name: Playwright E2E (CI Software Profile on Vite Preview)
+    runs-on: ubuntu-latest
+    needs: typescript-and-build
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download compiled Wasm binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: engine-wasm-artifacts
           path: packages/abi/wasm
 
       - name: Download sandbox production dist
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: sandbox-dist
           path: apps/sandbox/dist
 
+      - name: Resolve Playwright version for browser cache key
+        id: pw-version
+        run: |
+          PW_VER=$(node -p "require('./package.json').devDependencies['@playwright/test']")
+          echo "version=${PW_VER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache Playwright Chromium binaries
+        id: playwright-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ steps.pw-version.outputs.version }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            playwright-chromium-${{ runner.os }}-${{ steps.pw-version.outputs.version }}-
+
       - name: Install Playwright Chromium & system dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: pnpm exec playwright install --with-deps chromium
+
+      - name: Install Playwright Chromium OS dependencies (cache hit)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: pnpm exec playwright install-deps chromium
 
       - name: Run Playwright CI E2E gates against production vite preview
         env:
           CI: "1"
-        run: pnpm test:e2e -- --project=ci-software
+          PLAYWRIGHT_USE_PREVIEW: "1"
+        run: pnpm test:e2e:ci
 
-      - name: Upload Playwright test results on failure
+      - name: Upload Playwright test results & HTML report on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: playwright-test-results
           path: |

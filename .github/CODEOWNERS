@@ -1,0 +1,23 @@
+# Default code owners for 3.engine.
+# Run `node scripts/configure-repo.mjs --owner <github-handle> --repo <repo> --email <contact>`
+# before publishing to configure your maintainer handle or team across the repository.
+
+*                                @OWNER
+
+# Cross-layer binary ABI contracts & build/codegen orchestrator
+/crates/engine-abi/              @OWNER
+/crates/xtask/                   @OWNER
+/packages/abi/                   @OWNER
+
+# Fixed-memory Wasm simulation & #![no_std] AudioWorklet DSP engines
+/crates/engine-sim/              @OWNER
+/crates/engine-audio-dsp/        @OWNER
+/packages/audio-host/            @OWNER
+
+# CI/CD workflows, release signing, governance & security policy
+/.github/                        @OWNER
+/SECURITY.md                     @OWNER
+/Cargo.toml                      @OWNER
+/Cargo.lock                      @OWNER
+/package.json                    @OWNER
+/pnpm-lock.yaml                  @OWNER

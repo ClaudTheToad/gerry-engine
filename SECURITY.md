@@ -11,9 +11,10 @@
 
 **Please do not report security vulnerabilities through public GitHub issues or pull requests.**
 
-Instead, report vulnerabilities privately via GitHub Security Advisories:
+Instead, report vulnerabilities privately via GitHub Security Advisories or private maintainer email:
 
 - **Private Advisory URL:** `https://github.com/OWNER/3.engine/security/advisories/new`
+- **Private Security Contact:** `security@example.invalid` *(configured before publication via `scripts/configure-repo.mjs`)*
 
 Please include:
 1. A clear description of the vulnerability and affected crate/package (`file:line` if known).

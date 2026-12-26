@@ -15,13 +15,14 @@ Fixes #
 ## Verification Checklist
 
 - [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] `cargo test --workspace` (plus `dim2` and `deterministic` feature tests if `engine-sim` changed)
-- [ ] `cargo run -p xtask -- codegen-abi --check`
+- [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings` (plus `wasm32-unknown-unknown` targets and `dim2` / `deterministic` / `relaxed-simd` features if Rust code changed)
+- [ ] `cargo test --locked --workspace` (plus `dim2` and `deterministic` feature tests if `engine-sim` changed)
+- [ ] `cargo run --locked -p xtask -- codegen-abi --check`
 - [ ] `pnpm build:wasm`
 - [ ] `pnpm typecheck`
-- [ ] `pnpm test:ts`
+- [ ] `pnpm test:ts` (and `pnpm bench:dsp` if Audio DSP changed)
+- [ ] `pnpm cook:asset -- --self-test`
 - [ ] `pnpm build`
-- [ ] `pnpm test:e2e` (or `CI=1 pnpm test:e2e -- --project=ci-software` without a hardware GPU)
+- [ ] `pnpm test:e2e -- --project=hardware-gpu` (or cross-platform `pnpm test:e2e:ci` against production `vite preview` without a hardware GPU)
 - [ ] Added or updated tests covering the change
 - [ ] Updated documentation / `CHANGELOG.md` if applicable
