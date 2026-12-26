@@ -126,8 +126,40 @@ impl PlayerCameraState {
         self.prev_pos.lerp(self.curr_pos, alpha.clamp(0.0, 1.0))
     }
 
-    /// Applies sub-frame coalesced Q24.8 mouse look + right-stick look immediately on EVERY
-    /// render frame (120Hz/240Hz) so camera orientation never suffers 60Hz tick quantization.
+    #[inline]
+    fn wrap_yaw_and_clamp_pitch(&mut self) {
+        let max_pitch = 88.5f32.to_radians();
+        // Wrap yaw into `[-PI, PI]` for float precision longevity
+        if self.yaw_rad > core::f32::consts::PI || self.yaw_rad < -core::f32::consts::PI {
+            self.yaw_rad = self.yaw_rad.rem_euclid(core::f32::consts::TAU);
+            if self.yaw_rad > core::f32::consts::PI {
+                self.yaw_rad -= core::f32::consts::TAU;
+            }
+        }
+        self.pitch_rad = self.pitch_rad.clamp(-max_pitch, max_pitch);
+    }
+
+    /// Applies sub-frame coalesced Q24.8 mouse pixel deltas immediately on EVERY render frame
+    /// (120Hz/240Hz) so mouse look never suffers 60Hz tick quantization. Mouse deltas are
+    /// inherently frame-rate-independent (no `render_dt` scaling).
+    pub fn apply_mouse_look(&mut self, dx_px: f32, dy_px: f32) {
+        const MOUSE_SENS_RAD_PER_PX: f32 = 0.0022;
+        self.yaw_rad -= dx_px * MOUSE_SENS_RAD_PER_PX;
+        self.pitch_rad -= dy_px * MOUSE_SENS_RAD_PER_PX;
+        self.wrap_yaw_and_clamp_pitch();
+    }
+
+    /// Integrates gamepad right-stick angular look velocity strictly at fixed 60 Hz `dt`
+    /// so 60 Hz vs 120 Hz frame rates and lag spikes (`<= 3` substeps) stay bit-exact deterministic
+    /// and never suffer 5x stall over-rotation.
+    pub fn step_fixed_stick_look(&mut self, rx_axis: f32, ry_axis: f32, dt: f32) {
+        const STICK_SENS_RAD_PER_SEC: f32 = 2.6;
+        self.yaw_rad -= rx_axis * STICK_SENS_RAD_PER_SEC * dt;
+        self.pitch_rad -= ry_axis * STICK_SENS_RAD_PER_SEC * dt;
+        self.wrap_yaw_and_clamp_pitch();
+    }
+
+    /// Convenience helper applying both mouse pixel deltas and right-stick look for a given `dt`.
     pub fn apply_render_frame_look(
         &mut self,
         dx_px: f32,
@@ -136,23 +168,8 @@ impl PlayerCameraState {
         ry_axis: f32,
         render_dt: f32,
     ) {
-        const MOUSE_SENS_RAD_PER_PX: f32 = 0.0022;
-        const STICK_SENS_RAD_PER_SEC: f32 = 2.6;
-        let max_pitch = 88.5f32.to_radians();
-
-        self.yaw_rad -=
-            dx_px * MOUSE_SENS_RAD_PER_PX + rx_axis * STICK_SENS_RAD_PER_SEC * render_dt;
-        // Wrap yaw into `[-PI, PI]` for float precision longevity
-        if self.yaw_rad > core::f32::consts::PI || self.yaw_rad < -core::f32::consts::PI {
-            self.yaw_rad = self.yaw_rad.rem_euclid(core::f32::consts::TAU);
-            if self.yaw_rad > core::f32::consts::PI {
-                self.yaw_rad -= core::f32::consts::TAU;
-            }
-        }
-        self.pitch_rad = (self.pitch_rad
-            - dy_px * MOUSE_SENS_RAD_PER_PX
-            - ry_axis * STICK_SENS_RAD_PER_SEC * render_dt)
-            .clamp(-max_pitch, max_pitch);
+        self.apply_mouse_look(dx_px, dy_px);
+        self.step_fixed_stick_look(rx_axis, ry_axis, render_dt);
     }
 
     /// Integrates WASD/ZQSD + Gamepad Left-Stick locomotion at fixed 60 Hz `dt`.
@@ -288,8 +305,9 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                 bucket_id,
                 true,
             );
-            // Conservative motion pad covers `prev -> curr` orbital displacement across a 60 Hz step
-            aosoa.set_motion_pad(entity_id, (speed * FIXED_DT_F32 * 1.5).min(2.5));
+            // Conservative motion pad covers peak elliptical periapsis speed (`v_max = omega * radius`)
+            // across a 60 Hz step so fast outer drones never pop at frustum boundaries even with `shadow_pad == 0`.
+            aosoa.set_motion_pad(entity_id, (omega * radius * FIXED_DT_F32 * 1.25).min(2.5));
             aosoa.mask_tier_b_crowd.insert(entity_id);
         }
 
@@ -390,8 +408,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         let ry = input.gamepad_axis_f32(GAMEPAD_AXIS_RIGHT_Y);
         let r2 = input.gamepad_axis_f32(GAMEPAD_AXIS_RIGHT_TRIGGER);
 
-        self.camera
-            .apply_render_frame_look(dx_px, dy_px, rx, ry, safe_dt as f32);
+        self.camera.apply_mouse_look(dx_px, dy_px);
 
         // Edge-detect analog right trigger as `ACTION_PRIMARY_FIRE`
         let trigger_now = r2 > 0.45;
@@ -405,13 +422,14 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         let mut steps_taken = 0u32;
 
         while self.accumulator_s >= FIXED_DT_F64 && steps_taken < MAX_SIM_STEPS_PER_FRAME {
-            self.step_fixed_60hz_tick(input.buttons_held, lx, ly, aosoa, audio_outbox);
+            self.step_fixed_60hz_tick(input.buttons_held, lx, ly, rx, ry, aosoa, audio_outbox);
             self.accumulator_s -= FIXED_DT_F64;
             steps_taken += 1;
         }
         if steps_taken == MAX_SIM_STEPS_PER_FRAME && self.accumulator_s >= FIXED_DT_F64 {
-            // Drop excess lag residual beyond 3 substeps to prevent spiral-of-death
-            self.accumulator_s %= FIXED_DT_F64;
+            // Drop excess lag residual beyond 3 substeps cleanly to `0.0` (avoids float `%`
+            // leaving `FIXED_DT - 1e-17` and spiking `interp_alpha` to `0.999999`).
+            self.accumulator_s = 0.0;
         }
 
         self.frame_count = self.frame_count.wrapping_add(1);
@@ -461,17 +479,21 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         self.acoustics.outbox_len()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_fixed_60hz_tick(
         &mut self,
         held_mask: u64,
         lx: f32,
         ly: f32,
+        rx: f32,
+        ry: f32,
         aosoa: &mut AoSoAWorld,
         audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
     ) {
         self.tick_count = self.tick_count.wrapping_add(1);
 
-        // A. Player camera locomotion
+        // A. Fixed-timestep gamepad stick look + player camera locomotion
+        self.camera.step_fixed_stick_look(rx, ry, FIXED_DT_F32);
         self.camera
             .step_fixed_locomotion(held_mask, lx, ly, FIXED_DT_F32);
 
@@ -484,8 +506,9 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             let proj_entity =
                 self.physics
                     .fire_projectile(muzzle.to_array(), proj_vel.to_array(), aosoa);
+            let voice_origin = aosoa.entity_position(proj_entity);
             self.acoustics
-                .emit_projectile_fire_voice(proj_entity, muzzle.to_array(), audio_outbox);
+                .emit_projectile_fire_voice(proj_entity, voice_origin, audio_outbox);
         }
         self.pending_pressed_latch = 0;
 
@@ -559,6 +582,10 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         render_header.visible_instance_count = visible_count;
         render_header.bucket_buf_byte_offset = bucket_buf_byte_offset;
         render_header.active_bucket_count = bucket_count;
+        // NOTE (Infinite-Far Contract): `camera_origin_and_far[3]` exposes `self.camera.far_plane`
+        // verbatim — including `+f32::INFINITY` when an infinite reversed-Z projection is set via
+        // `sim_set_camera_projection`. Standard-Z renderers consuming this field must guard/clamp
+        // non-finite values or use an infinite reversed-Z projection matrix.
         render_header.camera_origin_and_far =
             [cam_pos.x, cam_pos.y, cam_pos.z, self.camera.far_plane];
         render_header.camera_rot_quat = cam_rot.to_array();

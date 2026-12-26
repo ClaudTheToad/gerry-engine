@@ -205,6 +205,28 @@ impl AoSoAWorld {
         }
     }
 
+    /// Allocates a strictly all-zero `AoSoAWorld` directly on the heap without staging
+    /// `~4.3 MiB` on the call stack (safe on 1 MiB Windows/Wasm stacks).
+    pub fn boxed_zeroed() -> Box<Self> {
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: `AoSoAWorld::zeroed()` is strictly all-zero bits and `layout.size() > 0`.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut Self };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        // SAFETY: `ptr` was allocated via the global allocator with `Layout::new::<Self>()`.
+        unsafe { Box::from_raw(ptr) }
+    }
+
+    /// Allocates and initializes an empty `AoSoAWorld` (with `-inf` inactive sentinels,
+    /// identity transforms, and canonical cohort table) directly on the heap without
+    /// overflowing 1 MiB Windows/Wasm call stacks.
+    pub fn boxed_initialized() -> Box<Self> {
+        let mut world = Self::boxed_zeroed();
+        world.clear();
+        world
+    }
+
     pub const fn new() -> Self {
         let mut cohorts = [CohortArchetype {
             mesh_id: 0,
@@ -280,13 +302,45 @@ impl AoSoAWorld {
         }
         let chunk = idx >> 2;
         let lane = idx & 3;
-        let safe_scale = if scale > 1.0e-5 { scale } else { 1.0e-5 };
-        let scaled_radius = (bound_radius.max(0.05) * safe_scale).max(0.05);
+        let safe_scale = if scale.is_finite() && scale > 1.0e-5 {
+            scale
+        } else {
+            1.0e-5
+        };
+        let safe_bound = if bound_radius.is_finite() {
+            bound_radius.max(0.05)
+        } else {
+            0.05
+        };
+        let scaled_radius = (safe_bound * safe_scale).max(0.05);
+        let safe_pos = [
+            if pos[0].is_finite() { pos[0] } else { 0.0 },
+            if pos[1].is_finite() { pos[1] } else { 0.0 },
+            if pos[2].is_finite() { pos[2] } else { 0.0 },
+        ];
+        let safe_vel = [
+            if vel[0].is_finite() { vel[0] } else { 0.0 },
+            if vel[1].is_finite() { vel[1] } else { 0.0 },
+            if vel[2].is_finite() { vel[2] } else { 0.0 },
+        ];
+        let safe_spin = if spin_rate.is_finite() {
+            spin_rate
+        } else {
+            0.0
+        };
+        let q_len_sq =
+            quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3];
+        let safe_quat = if q_len_sq.is_finite() && q_len_sq > 1.0e-12 {
+            let inv = 1.0 / q_len_sq.sqrt();
+            [quat[0] * inv, quat[1] * inv, quat[2] * inv, quat[3] * inv]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
 
         let b = &mut self.bounds[chunk];
-        b.curr_px[lane] = pos[0];
-        b.curr_py[lane] = pos[1];
-        b.curr_pz[lane] = pos[2];
+        b.curr_px[lane] = safe_pos[0];
+        b.curr_py[lane] = safe_pos[1];
+        b.curr_pz[lane] = safe_pos[2];
         b.bound_radius_padded[lane] = if renderable {
             scaled_radius
         } else {
@@ -294,24 +348,24 @@ impl AoSoAWorld {
         };
 
         let t = &mut self.transforms[chunk];
-        t.prev_px[lane] = pos[0];
-        t.prev_py[lane] = pos[1];
-        t.prev_pz[lane] = pos[2];
+        t.prev_px[lane] = safe_pos[0];
+        t.prev_py[lane] = safe_pos[1];
+        t.prev_pz[lane] = safe_pos[2];
         t.uniform_scale[lane] = safe_scale;
-        t.prev_qx[lane] = quat[0];
-        t.prev_qy[lane] = quat[1];
-        t.prev_qz[lane] = quat[2];
-        t.prev_qw[lane] = quat[3];
-        t.curr_qx[lane] = quat[0];
-        t.curr_qy[lane] = quat[1];
-        t.curr_qz[lane] = quat[2];
-        t.curr_qw[lane] = quat[3];
+        t.prev_qx[lane] = safe_quat[0];
+        t.prev_qy[lane] = safe_quat[1];
+        t.prev_qz[lane] = safe_quat[2];
+        t.prev_qw[lane] = safe_quat[3];
+        t.curr_qx[lane] = safe_quat[0];
+        t.curr_qy[lane] = safe_quat[1];
+        t.curr_qz[lane] = safe_quat[2];
+        t.curr_qw[lane] = safe_quat[3];
 
         let m = &mut self.motion[chunk];
-        m.vel_x[lane] = vel[0];
-        m.vel_y[lane] = vel[1];
-        m.vel_z[lane] = vel[2];
-        m.spin_rate[lane] = spin_rate;
+        m.vel_x[lane] = safe_vel[0];
+        m.vel_y[lane] = safe_vel[1];
+        m.vel_z[lane] = safe_vel[2];
+        m.spin_rate[lane] = safe_spin;
 
         self.entity_bucket[idx] = bucket_id & ((WORLD_COHORT_BUCKETS - 1) as u8);
         self.base_radius[idx] = scaled_radius;

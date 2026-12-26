@@ -243,6 +243,9 @@ pub mod backend_3d {
         /// Reusable pre-allocated scratch buffer capturing pre-step awake body handles
         /// so bodies transitioning awake -> sleeping still sync their final settled pose (0 allocs/tick).
         pre_step_awake: Vec<RigidBodyHandle>,
+        /// Bodies that transitioned `awake -> sleeping` on the previous tick; drained at the start
+        /// of the next tick to pin `prev = curr`, eliminating permanent 60 Hz sleep jitter!
+        just_slept: Vec<u32>,
 
         // Dedicated L1-resident PLOC BVH over static architectural occluders
         acoustic_bvh: Bvh,
@@ -257,7 +260,8 @@ pub mod backend_3d {
                 ..Default::default()
             };
 
-            let cap = (TIER_A_RIGID_BODY_COUNT as usize) + STATIC_SCENE_BOX_COUNT + 32;
+            // Start with zero-allocation empty sets so `init_stress_world()` never double-allocates
+            // ~7–11 MiB inside the hard-capped 32.0 MiB Wasm linear memory slab!
             Self {
                 gravity: Vector::new(0.0, -9.81, 0.0),
                 integration_parameters,
@@ -265,8 +269,8 @@ pub mod backend_3d {
                 islands: IslandManager::new(),
                 broad_phase: BroadPhaseBvh::new(),
                 narrow_phase: NarrowPhase::new(),
-                bodies: RigidBodySet::with_capacity(cap),
-                colliders: ColliderSet::with_capacity(cap),
+                bodies: RigidBodySet::new(),
+                colliders: ColliderSet::new(),
                 impulse_joints: ImpulseJointSet::new(),
                 multibody_joints: MultibodyJointSet::new(),
                 soft_bodies: SoftBodySet::new(),
@@ -275,7 +279,8 @@ pub mod backend_3d {
                 projectile_cursor: 0,
                 total_dynamic: 0,
                 has_stepped: false,
-                pre_step_awake: Vec::with_capacity(TIER_A_RIGID_BODY_COUNT as usize),
+                pre_step_awake: Vec::new(),
+                just_slept: Vec::new(),
                 acoustic_bvh: Bvh::new(),
                 static_min_max: [([0.0; 3], [0.0; 3], 0.5, false); STATIC_SCENE_BOX_COUNT],
             }
@@ -334,18 +339,32 @@ pub mod backend_3d {
             aosoa: &mut AoSoAWorld,
         ) {
             let cap = (TIER_A_RIGID_BODY_COUNT as usize) + STATIC_SCENE_BOX_COUNT + 32;
+            // CRITICAL 32 MiB FIXED-MEMORY GUARD: Drop existing populated solver arenas BEFORE
+            // allocating fresh `with_capacity(cap)` slabs (Rust evaluates RHS before dropping LHS).
             self.islands = IslandManager::new();
             self.broad_phase = BroadPhaseBvh::new();
             self.narrow_phase = NarrowPhase::new();
-            self.bodies = RigidBodySet::with_capacity(cap);
-            self.colliders = ColliderSet::with_capacity(cap);
+            self.bodies = RigidBodySet::new();
+            self.colliders = ColliderSet::new();
             self.impulse_joints = ImpulseJointSet::new();
             self.multibody_joints = MultibodyJointSet::new();
             self.soft_bodies = SoftBodySet::new();
             self.ccd_solver = CCDSolver::new();
+
+            self.bodies = RigidBodySet::with_capacity(cap);
+            self.colliders = ColliderSet::with_capacity(cap);
             self.projectile_cursor = 0;
             self.has_stepped = false;
             self.pre_step_awake.clear();
+            if self.pre_step_awake.capacity() < (TIER_A_RIGID_BODY_COUNT as usize) {
+                self.pre_step_awake
+                    .reserve_exact(TIER_A_RIGID_BODY_COUNT as usize);
+            }
+            self.just_slept.clear();
+            if self.just_slept.capacity() < (TIER_A_RIGID_BODY_COUNT as usize) {
+                self.just_slept
+                    .reserve_exact(TIER_A_RIGID_BODY_COUNT as usize);
+            }
 
             // 1. Insert Static Architectural Colliders + Build PLOC Acoustic BVH
             let fixed_root = self.bodies.insert(RigidBodyBuilder::fixed().build());
@@ -411,8 +430,11 @@ pub mod backend_3d {
             }
 
             // 2B. Entities 64..2,000: `1,936` Active Awake Dynamic Bodies (`<= 2,200` awake budget!)
-            // Distributed across a broad 44x44 grid (`2.8m` spacing) so bodies drop, bounce, and
-            // tumble actively without collapsing into one degenerate 1,936-body hyper-pile!
+            // Distributed across a 44x44 grid (`1.75m` pitch -> `[-37.75, +37.75]`, strictly clear
+            // of the `|z| >= 45m` sleeping target banks and `r = 46m` outer pillars, with minimum
+            // center spacing `1.51m >> 0.90m` so zero awake bodies interpenetrate each other).
+            // Any column overlapping an inner pillar or occlusion chamber slab is elevated strictly
+            // above that slab's roof so ZERO awake bodies start embedded in static geometry at `t=0`.
             let awake_start = PROJECTILE_POOL_COUNT;
             let awake_end = PROJECTILE_POOL_COUNT + INITIAL_AWAKE_DYNAMIC_COUNT;
             for entity_id in awake_start..awake_end {
@@ -420,21 +442,29 @@ pub mod backend_3d {
                 let gx = (local % 44) as f32 - 21.5;
                 let gz = (local / 44) as f32 - 21.5;
                 let jitter = ((local.wrapping_mul(2_654_435_761)) & 0xFF) as f32 * (1.0 / 255.0);
-                let px = gx * 2.6 + (jitter - 0.5) * 0.4;
-                let pz = gz * 2.6 + (0.5 - jitter) * 0.4;
-                // Avoid spawning inside the occlusion chamber `[22..38, -38..-22]`
-                let pz_safe = if px > 22.0 && px < 38.0 && pz > -38.0 && pz < -22.0 {
-                    pz + 18.0
-                } else {
-                    pz
-                };
-                let py = 1.6 + ((local % 6) as f32) * 1.15;
+                let px = gx * 1.75 + (jitter - 0.5) * 0.24;
+                let pz = gz * 1.75 + (0.5 - jitter) * 0.24;
 
                 let is_sphere = (local & 1) == 0;
+                let body_half = if is_sphere { 0.45 } else { 0.42 };
+                let clear_pad = body_half + 0.15;
+                let mut base_y = 1.6f32;
+                // Check static pillars & occlusion chamber slabs (`static_boxes[1..]`, skip floor `[0]`)
+                for sb in &static_boxes[1..] {
+                    if (px - sb.center[0]).abs() < (sb.half_extents[0] + clear_pad)
+                        && (pz - sb.center[2]).abs() < (sb.half_extents[2] + clear_pad)
+                    {
+                        let roof_clearance = sb.center[1] + sb.half_extents[1] + clear_pad + 0.10;
+                        if roof_clearance > base_y {
+                            base_y = roof_clearance;
+                        }
+                    }
+                }
+                let py = base_y + ((local % 6) as f32) * 1.15;
                 let bucket_id = (local & 3) as u8; // Buckets 0..4
 
                 let rb = RigidBodyBuilder::dynamic()
-                    .translation(Vector::new(px, py, pz_safe))
+                    .translation(Vector::new(px, py, pz))
                     .linvel(Vector::new((jitter - 0.5) * 1.5, 0.0, (0.5 - jitter) * 1.5))
                     .linear_damping(0.15)
                     .angular_damping(0.20)
@@ -456,7 +486,7 @@ pub mod backend_3d {
                 let bound_r = if is_sphere { 0.60 } else { 0.90 };
                 aosoa.spawn_entity_at(
                     entity_id,
-                    [px, py, pz_safe],
+                    [px, py, pz],
                     [0.0, 0.0, 0.0, 1.0],
                     0.85,
                     bound_r,
@@ -518,6 +548,12 @@ pub mod backend_3d {
         fn step_and_sync_awake(&mut self, dt: f32, aosoa: &mut AoSoAWorld) {
             self.integration_parameters.dt = dt;
 
+            // 0. Pin `prev = curr` for bodies that transitioned `awake -> sleeping` on the prior
+            //    tick so settled sleeping bodies never jitter-oscillate under 120Hz+ `alpha` lerp.
+            for entity_id in self.just_slept.drain(..) {
+                aosoa.snapshot_curr_to_prev_single(entity_id);
+            }
+
             // 1. Capture pre-step awake body handles & snapshot `curr -> prev` (`<= 2,200`, 0 allocs)
             self.pre_step_awake.clear();
             self.pre_step_awake.extend(self.islands.active_bodies());
@@ -559,7 +595,8 @@ pub mod backend_3d {
             }
 
             // 4. Sync final settled pose & zero `speed_pad` for bodies that transitioned awake -> sleeping
-            // during this step (they left `islands.active_bodies()` before step 3).
+            // during this step (they left `islands.active_bodies()` before step 3), and enqueue them
+            // in `just_slept` so `prev` pins to `curr` on the start of the next tick.
             for &handle in &self.pre_step_awake {
                 if let Some(rb) = self.bodies.get(handle) {
                     if rb.is_sleeping() {
@@ -567,6 +604,7 @@ pub mod backend_3d {
                         let t = rb.translation();
                         let r = rb.rotation().to_array();
                         aosoa.write_awake_pose(entity_id, [t.x, t.y, t.z], r, 0.0);
+                        self.just_slept.push(entity_id);
                     }
                 }
             }
@@ -674,6 +712,7 @@ pub mod backend_2d {
         total_dynamic: u32,
         has_stepped: bool,
         pre_step_awake: Vec<RigidBodyHandle>,
+        just_slept: Vec<u32>,
         /// Dedicated PLOC `parry2d::Bvh` indexing the horizontal XZ footprint of all 24 static slabs.
         acoustic_bvh: Bvh,
         static_min_max_3d: [([f32; 3], [f32; 3], f32, bool); STATIC_SCENE_BOX_COUNT],
@@ -686,7 +725,6 @@ pub mod backend_2d {
                 num_solver_iterations: 4,
                 ..Default::default()
             };
-            let cap = (TIER_A_RIGID_BODY_COUNT as usize) + STATIC_SCENE_BOX_COUNT + 32;
             Self {
                 gravity: Vector::new(0.0, -9.81),
                 integration_parameters,
@@ -694,8 +732,8 @@ pub mod backend_2d {
                 islands: IslandManager::new(),
                 broad_phase: BroadPhaseBvh::new(),
                 narrow_phase: NarrowPhase::new(),
-                bodies: RigidBodySet::with_capacity(cap),
-                colliders: ColliderSet::with_capacity(cap),
+                bodies: RigidBodySet::new(),
+                colliders: ColliderSet::new(),
                 impulse_joints: ImpulseJointSet::new(),
                 multibody_joints: MultibodyJointSet::new(),
                 soft_bodies: SoftBodySet::new(),
@@ -704,10 +742,36 @@ pub mod backend_2d {
                 projectile_cursor: 0,
                 total_dynamic: 0,
                 has_stepped: false,
-                pre_step_awake: Vec::with_capacity(TIER_A_RIGID_BODY_COUNT as usize),
+                pre_step_awake: Vec::new(),
+                just_slept: Vec::new(),
                 acoustic_bvh: Bvh::new(),
                 static_min_max_3d: [([0.0; 3], [0.0; 3], 0.5, false); STATIC_SCENE_BOX_COUNT],
             }
+        }
+
+        #[cfg(test)]
+        pub fn test_put_body_to_sleep_at(&mut self, entity_id: u32, pos: [f32; 2]) -> bool {
+            for (_handle, rb) in self.bodies.iter_mut() {
+                if rb.is_dynamic() && (rb.user_data as u32) == entity_id {
+                    rb.set_gravity_scale(0.0, false);
+                    rb.set_translation(Vector::new(pos[0], pos[1]), false);
+                    rb.set_linvel(Vector::ZERO, false);
+                    rb.set_angvel(0.0, false);
+                    rb.sleep();
+                    return true;
+                }
+            }
+            false
+        }
+
+        #[cfg(test)]
+        pub fn test_projectile_velocity_and_gravity(&self, slot: usize) -> ([f32; 2], f32) {
+            let rb = self
+                .bodies
+                .get(self.projectile_handles[slot])
+                .expect("proj");
+            let v = rb.linvel();
+            ([v.x, v.y], rb.gravity_scale())
         }
 
         #[cfg(test)]
@@ -757,15 +821,27 @@ pub mod backend_2d {
             self.islands = IslandManager::new();
             self.broad_phase = BroadPhaseBvh::new();
             self.narrow_phase = NarrowPhase::new();
-            self.bodies = RigidBodySet::with_capacity(cap);
-            self.colliders = ColliderSet::with_capacity(cap);
+            self.bodies = RigidBodySet::new();
+            self.colliders = ColliderSet::new();
             self.impulse_joints = ImpulseJointSet::new();
             self.multibody_joints = MultibodyJointSet::new();
             self.soft_bodies = SoftBodySet::new();
             self.ccd_solver = CCDSolver::new();
+
+            self.bodies = RigidBodySet::with_capacity(cap);
+            self.colliders = ColliderSet::with_capacity(cap);
             self.projectile_cursor = 0;
             self.has_stepped = false;
             self.pre_step_awake.clear();
+            if self.pre_step_awake.capacity() < (TIER_A_RIGID_BODY_COUNT as usize) {
+                self.pre_step_awake
+                    .reserve_exact(TIER_A_RIGID_BODY_COUNT as usize);
+            }
+            self.just_slept.clear();
+            if self.just_slept.capacity() < (TIER_A_RIGID_BODY_COUNT as usize) {
+                self.just_slept
+                    .reserve_exact(TIER_A_RIGID_BODY_COUNT as usize);
+            }
 
             let fixed_root = self.bodies.insert(RigidBodyBuilder::fixed().build());
             let mut aabbs_xz = Vec::with_capacity(STATIC_SCENE_BOX_COUNT);
@@ -795,6 +871,7 @@ pub mod backend_2d {
             }
             self.acoustic_bvh = Bvh::from_leaves(BvhBuildStrategy::Ploc, &aabbs_xz);
 
+            let proj_shape = SharedShape::ball(0.30);
             let ball_shape = SharedShape::ball(0.40);
             let box_shape = SharedShape::cuboid(0.40, 0.40);
 
@@ -803,12 +880,17 @@ pub mod backend_2d {
                 let rb = RigidBodyBuilder::dynamic()
                     .translation(Vector::new(px, -50.0))
                     .ccd_enabled(true)
+                    .gravity_scale(0.35)
                     .sleeping(true)
                     .user_data(p_idx as u128)
                     .build();
                 let h = self.bodies.insert(rb);
                 self.colliders.insert_with_parent(
-                    ColliderBuilder::new(ball_shape.clone()).build(),
+                    ColliderBuilder::new(proj_shape.clone())
+                        .density(3.5)
+                        .restitution(0.65)
+                        .friction(0.3)
+                        .build(),
                     h,
                     &mut self.bodies,
                 );
@@ -817,7 +899,7 @@ pub mod backend_2d {
                     p_idx,
                     [px, -50.0, 0.0],
                     [0.0, 0.0, 0.0, 1.0],
-                    0.35,
+                    0.30,
                     0.45,
                     [0.0; 3],
                     0.0,
@@ -919,6 +1001,9 @@ pub mod backend_2d {
         #[inline(never)]
         fn step_and_sync_awake(&mut self, dt: f32, aosoa: &mut AoSoAWorld) {
             self.integration_parameters.dt = dt;
+            for entity_id in self.just_slept.drain(..) {
+                aosoa.snapshot_curr_to_prev_single(entity_id);
+            }
             self.pre_step_awake.clear();
             self.pre_step_awake.extend(self.islands.active_bodies());
             for &handle in &self.pre_step_awake {
@@ -958,6 +1043,7 @@ pub mod backend_2d {
                         let t = rb.translation();
                         let q = rot2_to_quat(rb.rotation());
                         aosoa.write_awake_pose(entity_id, [t.x, t.y, 0.0], q, 0.0);
+                        self.just_slept.push(entity_id);
                     }
                 }
             }
@@ -973,10 +1059,26 @@ pub mod backend_2d {
             self.projectile_cursor = self.projectile_cursor.wrapping_add(1);
             let handle = self.projectile_handles[slot];
             let entity_id = slot as u32;
+
+            // Project 3D camera aim velocity onto the active 2D XY plane without losing
+            // forward speed along `-Z` (e.g. default `yaw = 0` fires `+X` across the 2D arena,
+            // while pure XY shots with `vz == 0` preserve `[vx, vy]` verbatim).
+            let horiz_speed = (velocity[0] * velocity[0] + velocity[2] * velocity[2]).sqrt();
+            let vx2 = if velocity[2].abs() < 1.0e-4 {
+                velocity[0]
+            } else if velocity[0].abs() >= 1.0e-3 {
+                horiz_speed.copysign(velocity[0])
+            } else {
+                horiz_speed.copysign(-velocity[2])
+            };
+            let vy2 = velocity[1];
+            let spawn_x = origin[0];
+            let spawn_y = origin[1].max(0.5);
+
             if let Some(rb) = self.bodies.get_mut(handle) {
-                rb.set_translation(Vector::new(origin[0], origin[1]), true);
+                rb.set_translation(Vector::new(spawn_x, spawn_y), true);
                 rb.set_rotation(Default::default(), true);
-                rb.set_linvel(Vector::new(velocity[0], velocity[1]), true);
+                rb.set_linvel(Vector::new(vx2, vy2), true);
                 rb.set_angvel(0.0, true);
                 rb.reset_forces(false);
                 rb.reset_torques(false);
@@ -984,7 +1086,7 @@ pub mod backend_2d {
             }
             aosoa.teleport_entity(
                 entity_id,
-                [origin[0], origin[1], 0.0],
+                [spawn_x, spawn_y, 0.0],
                 [0.0, 0.0, 0.0, 1.0],
                 true,
             );

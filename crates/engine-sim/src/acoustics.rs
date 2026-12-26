@@ -115,7 +115,7 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
 ) -> AcousticProbeResult {
     let delta = emitter_pos - listener_pos;
     let dist = delta.length();
-    if dist <= 0.35 {
+    if !dist.is_finite() || dist <= 0.35 {
         return AcousticProbeResult {
             obstruction: 0.0,
             occlusion: 0.0,
@@ -144,6 +144,7 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
     let mut enclosure_wall_hits = 0u32;
     let mut max_absorption = center_hit.map(|h| h.absorption).unwrap_or(0.0);
     let has_center = center_hit.is_some();
+    let center_not_embedded = center_hit.is_none_or(|h| h.toi > 1.0e-4);
     if center_hit.map(|h| h.is_enclosure_wall).unwrap_or(false) {
         enclosure_wall_hits += 1;
     }
@@ -170,10 +171,11 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
         };
         rays_cast += 1;
         if let Some(hit) = physics.cast_acoustic_ray(r_orig.to_array(), r_dir.to_array(), r_len) {
-            // If direct LOS is clear (`!has_center`) and the lateral ray origin itself started
-            // embedded inside an adjacent wall/doorway jamb (`toi <= 1e-4`), do not treat that
-            // self-clipped offset as an occluder between listener and emitter.
-            if !has_center && hit.toi <= 1.0e-4 {
+            // If the listener itself is not embedded inside solid geometry (`center_not_embedded`),
+            // yet a lateral aperture offset started embedded inside an adjacent wall/doorway jamb
+            // (`toi <= 1e-4`), ignore that self-clipped offset even when `has_center == true` so
+            // standing beside a chamber wall while blocked by a pillar never falsely cuts reverb.
+            if center_not_embedded && hit.toi <= 1.0e-4 {
                 continue;
             }
             lateral_hits += 1;
@@ -568,8 +570,11 @@ impl AcousticScheduler {
 
             let attached = self.slots[idx].attached_entity;
             if attached != u32::MAX {
-                self.slots[idx].world_pos = world.entity_position(attached);
-                self.slots[idx].dirty_spatial = true;
+                let new_pos = world.entity_position(attached);
+                if new_pos != self.slots[idx].world_pos {
+                    self.slots[idx].world_pos = new_pos;
+                    self.slots[idx].dirty_spatial = true;
+                }
             }
         }
 

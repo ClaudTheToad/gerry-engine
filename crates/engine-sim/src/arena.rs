@@ -1,4 +1,4 @@
-//! Zero-Allocation Per-Frame 1.0 MiB Bump Arena (`FrameBumpArena`).
+//! Zero-Allocation Per-Frame 256 KiB Bump Arena (`FrameBumpArena`).
 //!
 //! Pre-allocated inside fixed `.bss` Wasm linear memory with 64-byte cache-line
 //! alignment so steady-state frame execution performs ZERO `malloc`/`free`/`memory.grow()`.
@@ -6,9 +6,9 @@
 use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 
-/// Exact 1.0 MiB (`1,048,576 B`, 20x the 51.2 KiB culling working set) per-frame scratch arena,
-/// preserving maximum heap headroom inside the fixed 32.0 MiB Wasm linear memory slab.
-pub const FRAME_ARENA_BYTES: usize = 1024 * 1024;
+/// Exact 256 KiB (`262,144 B`, 5x the 51.2 KiB 50k-entity culling working set) per-frame
+/// scratch arena, preserving maximum heap headroom inside the fixed 32.0 MiB Wasm linear memory slab.
+pub const FRAME_ARENA_BYTES: usize = 256 * 1024;
 const CACHE_LINE_ALIGN: usize = 64;
 
 /// 64-byte cache-line aligned backing slab for `FrameBumpArena`.
@@ -31,6 +31,19 @@ impl FrameBumpArena {
             last_frame_used: 0,
             high_water_mark: 0,
         }
+    }
+
+    /// Allocates a zero-initialized `FrameBumpArena` directly on the heap without staging
+    /// `256 KiB` on the call stack (safe on 1 MiB Windows/Wasm stacks).
+    pub fn boxed_zeroed() -> Box<Self> {
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: `FrameBumpArena::new()` is strictly all-zero bits and `layout.size() > 0`.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut Self };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        // SAFETY: `ptr` was allocated via the global allocator with `Layout::new::<Self>()`.
+        unsafe { Box::from_raw(ptr) }
     }
 
     /// Resets the arena cursor in O(1) (`1` store) at the start/end of a frame.
@@ -122,6 +135,17 @@ impl FrameBumpArena {
     /// `max(align_of::<T>(), 64)` bytes without zeroing upfront.
     #[inline]
     pub fn alloc_uninit_cursor<T: Copy>(&mut self, max_len: usize) -> Option<ArenaCursor<'_, T>> {
+        if size_of::<T>() == 0 {
+            if max_len > isize::MAX as usize {
+                return None;
+            }
+            return Some(ArenaCursor {
+                ptr: NonNull::<T>::dangling().as_ptr(),
+                len: 0,
+                cap: max_len,
+                _marker: core::marker::PhantomData,
+            });
+        }
         let ptr = self.alloc_aligned_ptr::<T>(max_len)?;
         Some(ArenaCursor {
             ptr,

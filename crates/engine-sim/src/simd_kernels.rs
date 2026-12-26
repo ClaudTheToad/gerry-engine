@@ -65,7 +65,19 @@ impl FrustumPlanes {
             };
         }
 
-        let view = Mat4::from_rotation_translation(cam_rot, cam_pos).inverse();
+        // Guard against zero or unnormalized rotations (avoids `glam_assert!` panic
+        // and singular matrix inversion). Compute exact orthonormal rigid inverse directly
+        // per Eric Lengyel, *FGED Vol. 1: Mathematics* (`[R | t]^-1 = [R^T | -R^T t]`).
+        let q_len_sq = cam_rot.length_squared();
+        if !q_len_sq.is_finite() || q_len_sq < 1.0e-12 {
+            return Self {
+                planes: [[0.0, 0.0, 0.0, f32::NAN]; 6],
+            };
+        }
+        let rot_norm = cam_rot * (1.0 / q_len_sq.sqrt());
+        let inv_rot = rot_norm.conjugate();
+        let view = Mat4::from_rotation_translation(inv_rot, -(inv_rot * cam_pos));
+        let pad = shadow_pad_meters.max(0.0);
         let fov_s = fov_y_rad.clamp(MIN_CAMERA_FOV_Y_RAD, MAX_CAMERA_FOV_Y_RAD);
         let aspect_s = aspect.clamp(MIN_CAMERA_ASPECT, MAX_CAMERA_ASPECT);
         let near_s = near.max(MIN_CAMERA_NEAR);
@@ -74,7 +86,8 @@ impl FrustumPlanes {
         let f = 1.0 / tan_half;
         // Exact RH [0, 1] projection limit as `far -> +inf`: `k = -1.0`, `near * k = -near_s`,
         // yielding Near plane `z_eye <= -near_s` and Far plane `0*p + near_s >= 0` (always pass).
-        let k = if far.is_infinite() {
+        let is_inf_far = far.is_infinite();
+        let k = if is_inf_far {
             -1.0
         } else {
             let far_s = far.max(near_s + MIN_CAMERA_FAR_SPAN);
@@ -118,13 +131,11 @@ impl FrustumPlanes {
         for (i, p) in raw.iter().enumerate() {
             let len = Vec3::new(p.x, p.y, p.z).length();
             let inv = if len > 1.0e-8 { 1.0 / len } else { 1.0 };
-            // Adding `shadow_pad_meters` shifts plane outward to retain near-frustum shadow casters.
-            planes[i] = [
-                p.x * inv,
-                p.y * inv,
-                p.z * inv,
-                p.w * inv + shadow_pad_meters,
-            ];
+            // Skip outward shadow pad on the degenerate infinite far plane (`i == 5`) so
+            // plane 5 remains exact `[0, 0, 0, +near_s]`.
+            let plane_pad = if i == 5 && is_inf_far { 0.0 } else { pad };
+            // Adding `plane_pad` shifts plane outward to retain near-frustum shadow casters.
+            planes[i] = [p.x * inv, p.y * inv, p.z * inv, p.w * inv + plane_pad];
         }
         Self { planes }
     }
@@ -141,12 +152,39 @@ struct VisibleChunkEntry {
 
 const _: () = assert!(WORLD_MAX_CHUNKS4 <= u16::MAX as usize);
 
+/// Branchless 16-entry aligned lookup table expanding a 4-bit active lane mask (`0..=15`)
+/// into a 128-bit SIMD lane blend mask in 1 load (`0` branches).
+#[repr(C, align(16))]
+struct LaneMaskLut([[u32; 4]; 16]);
+
+const M0: u32 = 0;
+const M1: u32 = u32::MAX;
+static LANE_MASK4_LUT: LaneMaskLut = LaneMaskLut([
+    [M0, M0, M0, M0],
+    [M1, M0, M0, M0],
+    [M0, M1, M0, M0],
+    [M1, M1, M0, M0],
+    [M0, M0, M1, M0],
+    [M1, M0, M1, M0],
+    [M0, M1, M1, M0],
+    [M1, M1, M1, M0],
+    [M0, M0, M0, M1],
+    [M1, M0, M0, M1],
+    [M0, M1, M0, M1],
+    [M1, M1, M0, M1],
+    [M0, M0, M1, M1],
+    [M1, M0, M1, M1],
+    [M0, M1, M1, M1],
+    [M1, M1, M1, M1],
+]);
+
 // ============================================================================
 // Low-level 4-wide SIMD Vector Abstraction (`f32x4`)
 // ============================================================================
 
 #[cfg(target_arch = "wasm32")]
 mod simd4 {
+    use super::LANE_MASK4_LUT;
     use core::arch::wasm32::*;
     pub type F32x4 = v128;
 
@@ -185,6 +223,11 @@ mod simd4 {
         f32x4_neg(a)
     }
 
+    #[inline(always)]
+    pub fn abs(a: F32x4) -> F32x4 {
+        f32x4_abs(a)
+    }
+
     /// Presentation-only FMA (`a * b + c`): uses function-scoped `f32x4_relaxed_madd` when
     /// compiled with `--features relaxed-simd` (without global `-Ctarget-feature=+relaxed-simd`),
     /// or strict IEEE-754 `f32x4_add(f32x4_mul(a, b), c)` on baseline `simd128`.
@@ -201,32 +244,12 @@ mod simd4 {
         f32x4_add(f32x4_mul(a, b), c)
     }
 
-    /// Expands a 4-bit active lane bitmask (`0b0000..=0b1111`) into a 4-lane SIMD blend mask.
+    /// Expands a 4-bit active lane bitmask (`0b0000..=0b1111`) into a 4-lane SIMD blend mask
+    /// via a single branchless LUT load.
     #[inline(always)]
     pub fn lane_mask4(mask: u8) -> F32x4 {
-        let bits = [
-            if (mask & 1) != 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            },
-            if (mask & 2) != 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            },
-            if (mask & 4) != 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            },
-            if (mask & 8) != 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            },
-        ];
-        load(&bits)
+        // SAFETY: `LANE_MASK4_LUT` is 16B-aligned static `[u32; 4]` storage; index `& 0xF < 16`.
+        unsafe { v128_load(LANE_MASK4_LUT.0[(mask & 0xF) as usize].as_ptr() as *const v128) }
     }
 
     /// Strict IEEE-754 reciprocal square root clamped at `1e-12`.
@@ -288,6 +311,7 @@ mod simd4 {
 
 #[cfg(target_arch = "x86_64")]
 mod simd4 {
+    use super::LANE_MASK4_LUT;
     use core::arch::x86_64::*;
     pub type F32x4 = __m128;
 
@@ -327,35 +351,19 @@ mod simd4 {
     }
 
     #[inline(always)]
+    pub fn abs(a: F32x4) -> F32x4 {
+        unsafe { _mm_andnot_ps(_mm_set1_ps(-0.0), a) }
+    }
+
+    #[inline(always)]
     pub unsafe fn madd_presentation(a: F32x4, b: F32x4, c: F32x4) -> F32x4 {
         unsafe { _mm_add_ps(_mm_mul_ps(a, b), c) }
     }
 
     #[inline(always)]
     pub fn lane_mask4(mask: u8) -> F32x4 {
-        let bits = [
-            if (mask & 1) != 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            },
-            if (mask & 2) != 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            },
-            if (mask & 4) != 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            },
-            if (mask & 8) != 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            },
-        ];
-        load(&bits)
+        // SAFETY: `LANE_MASK4_LUT` is 16B-aligned static `[u32; 4]` storage; index `& 0xF < 16`.
+        unsafe { _mm_load_ps(LANE_MASK4_LUT.0[(mask & 0xF) as usize].as_ptr() as *const f32) }
     }
 
     #[inline(always)]
@@ -407,6 +415,7 @@ mod simd4 {
 
 #[cfg(not(any(target_arch = "wasm32", target_arch = "x86_64")))]
 mod simd4 {
+    use super::LANE_MASK4_LUT;
     pub type F32x4 = [f32; 4];
 
     #[inline(always)]
@@ -438,32 +447,21 @@ mod simd4 {
         [-a[0], -a[1], -a[2], -a[3]]
     }
     #[inline(always)]
+    pub fn abs(a: F32x4) -> F32x4 {
+        [a[0].abs(), a[1].abs(), a[2].abs(), a[3].abs()]
+    }
+    #[inline(always)]
     pub unsafe fn madd_presentation(a: F32x4, b: F32x4, c: F32x4) -> F32x4 {
         add(mul(a, b), c)
     }
     #[inline(always)]
     pub fn lane_mask4(mask: u8) -> F32x4 {
+        let row = LANE_MASK4_LUT.0[(mask & 0xF) as usize];
         [
-            if (mask & 1) != 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            },
-            if (mask & 2) != 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            },
-            if (mask & 4) != 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            },
-            if (mask & 8) != 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            },
+            f32::from_bits(row[0]),
+            f32::from_bits(row[1]),
+            f32::from_bits(row[2]),
+            f32::from_bits(row[3]),
         ]
     }
     #[inline(always)]
@@ -671,7 +669,6 @@ pub fn step_tier_b_entities_simd(world: &mut AoSoAWorld, dt: f32) {
     // 1B. Ballistic / Bouncing Energy Shards (8,000 entities)
     let wall_limit = simd4::splat(95.0);
     let neg_wall_limit = simd4::splat(-95.0);
-    let neg_one = simd4::splat(-1.0);
 
     world
         .mask_tier_b_ballistic
@@ -713,18 +710,21 @@ pub fn step_tier_b_entities_simd(world: &mut AoSoAWorld, dt: f32) {
             let restored_vy = simd4::blend_mask(high_enough, bounced_vy, simd4::splat(11.0));
             vy = simd4::blend_mask(hit_floor, restored_vy, vy);
 
-            // Branchless SIMD arena boundary reflection (`|nx| > 95` or `|nz| > 95`)
+            // Branchless SIMD arena boundary reflection (`|nx| >= 95` or `|nz| >= 95`):
+            // force inward sign (`-|v|` at `+95`, `+|v|` at `-95`) so inward-moving shards never flip outward.
+            let abs_vx = simd4::abs(vx);
             let hit_x_hi = simd4::cmp_ge_mask(nx, wall_limit);
             let hit_x_lo = simd4::cmp_lt_mask(nx, neg_wall_limit);
-            vx = simd4::blend_mask(hit_x_hi, simd4::mul(vx, neg_one), vx);
-            vx = simd4::blend_mask(hit_x_lo, simd4::mul(vx, neg_one), vx);
+            vx = simd4::blend_mask(hit_x_hi, simd4::neg(abs_vx), vx);
+            vx = simd4::blend_mask(hit_x_lo, abs_vx, vx);
             nx = simd4::blend_mask(hit_x_hi, wall_limit, nx);
             nx = simd4::blend_mask(hit_x_lo, neg_wall_limit, nx);
 
+            let abs_vz = simd4::abs(vz);
             let hit_z_hi = simd4::cmp_ge_mask(nz, wall_limit);
             let hit_z_lo = simd4::cmp_lt_mask(nz, neg_wall_limit);
-            vz = simd4::blend_mask(hit_z_hi, simd4::mul(vz, neg_one), vz);
-            vz = simd4::blend_mask(hit_z_lo, simd4::mul(vz, neg_one), vz);
+            vz = simd4::blend_mask(hit_z_hi, simd4::neg(abs_vz), vz);
+            vz = simd4::blend_mask(hit_z_lo, abs_vz, vz);
             nz = simd4::blend_mask(hit_z_hi, wall_limit, nz);
             nz = simd4::blend_mask(hit_z_lo, neg_wall_limit, nz);
 
@@ -899,11 +899,15 @@ unsafe fn interpolate_and_transpose_chunk4_simd(
         simd4::add(simd4::mul(uqx, uqx), simd4::mul(uqy, uqy)),
         simd4::add(simd4::mul(uqz, uqz), simd4::mul(uqw, uqw)),
     );
+    // Degenerate zero or NaN quaternion (`!(q_norm_sq >= 1e-12)`) blends cleanly to identity `[0, 0, 0, 1]`.
+    let valid_q = simd4::cmp_ge_mask(q_norm_sq, simd4::splat(1.0e-12));
     let inv_q = simd4::inv_sqrt_strict(q_norm_sq);
-    let mut nqx = simd4::mul(uqx, inv_q);
-    let mut nqy = simd4::mul(uqy, inv_q);
-    let mut nqz = simd4::mul(uqz, inv_q);
-    let mut nqw = simd4::mul(uqw, inv_q);
+    let zero_v = simd4::splat(0.0);
+    let one_v = simd4::splat(1.0);
+    let mut nqx = simd4::blend_mask(valid_q, simd4::mul(uqx, inv_q), zero_v);
+    let mut nqy = simd4::blend_mask(valid_q, simd4::mul(uqy, inv_q), zero_v);
+    let mut nqz = simd4::blend_mask(valid_q, simd4::mul(uqz, inv_q), zero_v);
+    let mut nqw = simd4::blend_mask(valid_q, simd4::mul(uqw, inv_q), one_v);
 
     // Canonical hemisphere (`quat.w >= 0`, RTR4 §4.3)
     let w_neg = simd4::cmp_lt_mask(nqw, simd4::splat(0.0));

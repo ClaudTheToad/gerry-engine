@@ -224,26 +224,34 @@ impl HiBitSet64 {
     }
 
     /// Iterates all non-empty `Chunk4` indices `(chunk_idx, lane_mask_4bit)` in `self`.
+    ///
+    /// Extracts up to 16 4-bit `Chunk4` nibbles directly from each register-cached `l0_entities[w0]`
+    /// word (with a branchless full-word fast path when `word == u64::MAX`), avoiding 15/16 redundant
+    /// memory reloads and bounds checks across dense 50k-entity scans.
     #[inline]
     pub fn for_each_chunk4(&self, mut f: impl FnMut(usize, u8)) {
-        let mut root = self.l2_chunk_root as u32;
+        let mut root = self.l2_root as u32;
         while root != 0 {
-            let cw1 = root.trailing_zeros() as usize;
+            let w1 = root.trailing_zeros() as usize;
             root &= root - 1;
-            let mut l1 = self.l1_chunks[cw1];
+            let mut l1 = self.l1_entities[w1];
             while l1 != 0 {
-                let cb1 = l1.trailing_zeros() as usize;
+                let b1 = l1.trailing_zeros() as usize;
                 l1 &= l1 - 1;
-                let cw0 = (cw1 << 6) | cb1;
-                let mut l0 = self.l0_chunks[cw0];
-                let base_chunk = cw0 << 6;
-                while l0 != 0 {
-                    let cb0 = l0.trailing_zeros() as usize;
-                    l0 &= l0 - 1;
-                    let chunk_idx = base_chunk | cb0;
-                    let mask = self.chunk4_lane_mask(chunk_idx);
-                    if mask != 0 {
-                        f(chunk_idx, mask);
+                let w0 = (w1 << 6) | b1;
+                let mut word = self.l0_entities[w0];
+                let base_chunk = w0 << 4;
+                if word == u64::MAX {
+                    for nibble_idx in 0..16 {
+                        f(base_chunk | nibble_idx, 0b1111);
+                    }
+                } else {
+                    while word != 0 {
+                        let nibble_idx = (word.trailing_zeros() as usize) >> 2;
+                        let shift = nibble_idx << 2;
+                        let mask = ((word >> shift) & 0xF) as u8;
+                        word &= !(0xFu64 << shift);
+                        f(base_chunk | nibble_idx, mask);
                     }
                 }
             }
