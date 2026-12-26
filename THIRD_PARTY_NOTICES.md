@@ -2,7 +2,7 @@
 
 **3.engine** source code is dual-licensed under the [Apache License, Version 2.0](./LICENSE-APACHE) or the [MIT License](./LICENSE-MIT), at your option.
 
-Compiled binary release artifacts (`3engine-wasm-*.tar.gz`, standalone `.wasm` binaries) and bundled web application distributions (`3engine-sandbox-*.tar.gz`) statically link or minify third-party open-source components listed below. When redistributing compiled `engine_sim_*.wasm` binaries (which statically link Apache-2.0-only physics/math crates such as `rapier3d`, `parry3d`, `nalgebra`, `simba`, and `approx`) or minified sandbox bundles, you must comply with the applicable Apache-2.0, MIT, and Zlib license conditions and retain these notices.
+Compiled binary release artifacts (`3engine-wasm-*.tar.gz`, standalone `.wasm` binaries) and bundled web application distributions (`3engine-sandbox-*.tar.gz`) statically link or minify third-party open-source components listed below. When redistributing compiled `engine_sim_*.wasm` binaries (which statically link Apache-2.0-only physics/math crates such as `rapier3d`, `parry3d`, `nalgebra`, `simba`, and `approx`) or minified sandbox bundles, you must comply with the applicable Apache-2.0, MIT, BSD-3-Clause, and Zlib license conditions and retain these notices.
 
 ---
 
@@ -12,17 +12,17 @@ Compiled binary release artifacts (`3engine-wasm-*.tar.gz`, standalone `.wasm` b
 | :--- | :--- | :--- | :--- |
 | `three` | `0.188.0` | `MIT` | https://github.com/mrdoob/three.js |
 | `meshoptimizer` | `1.3.0` | `MIT` | https://github.com/zeux/meshoptimizer |
-| `basis_transcoder` (bundled via `three/examples/jsm/libs/basis`) | (bundled with `three@0.188.0`) | `Apache-2.0` | https://github.com/BinomialLLC/basis_universal |
+| `basis_transcoder` (bundled via `three/examples/jsm/libs/basis`) | (bundled with `three@0.188.0`) | `Apache-2.0` *(embeds Zstd `BSD-3-Clause` & Emscripten runtime `MIT OR NCSA`)* | https://github.com/BinomialLLC/basis_universal |
 
 ---
 
 ## 2. Statically Linked Rust Crates (`engine_sim_*.wasm` & `engine_audio_dsp.wasm`)
 
-Generated from locked `Cargo.lock` (`wasm32-unknown-unknown` normal runtime dependency graph; optional `dim2` crates `rapier2d@0.36.1` / `parry2d@0.31.1` share the same `Apache-2.0` license as `rapier3d` / `parry3d`):
+Generated from locked `Cargo.lock` via `cargo tree --locked --target wasm32-unknown-unknown -e normal` across default `dim3`, optional `dim2`, optional `deterministic`, and `engine-audio-dsp` (compile-time proc-macro crates used during Wasm codegen are also listed for completeness; optional `dim2` crates `rapier2d@0.36.1` / `parry2d@0.31.1` share the same `Apache-2.0` license as `rapier3d` / `parry3d`):
 
 | Crate | Version | License | Upstream |
 | :--- | :--- | :--- | :--- |
-| `allocator-api2` | `0.2.22` | `MIT OR Apache-2.0` | https://github.com/zakarumych/allocator-api2 |
+| `allocator-api2` *(optional `dim2` feature)* | `0.2.22` | `MIT OR Apache-2.0` | https://github.com/zakarumych/allocator-api2 |
 | `approx` | `0.5.1` | `Apache-2.0` | https://github.com/brendanzab/approx |
 | `arrayvec` | `0.7.9` | `MIT OR Apache-2.0` | https://github.com/bluss/arrayvec |
 | `bitflags` | `2.13.2` | `MIT OR Apache-2.0` | https://github.com/bitflags/bitflags |
@@ -31,19 +31,18 @@ Generated from locked `Cargo.lock` (`wasm32-unknown-unknown` normal runtime depe
 | `downcast-rs` | `2.0.2` | `MIT OR Apache-2.0` | https://github.com/marcianx/downcast-rs |
 | `either` | `1.19.0` | `MIT OR Apache-2.0` | https://github.com/rayon-rs/either |
 | `ena` | `0.14.4` | `MIT OR Apache-2.0` | https://github.com/rust-lang/ena |
-| `equivalent` | `1.0.3` | `Apache-2.0 OR MIT` | https://github.com/indexmap-rs/equivalent |
+| `equivalent` *(optional `dim2` / `deterministic`)* | `1.0.3` | `Apache-2.0 OR MIT` | https://github.com/indexmap-rs/equivalent |
 | `foldhash` | `0.2.0` | `Zlib` | https://github.com/orlp/foldhash |
-| `glam` | `0.30.10`, `0.31.1`, `0.32.1`, `0.33.12` | `MIT OR Apache-2.0` | https://github.com/bitshifter/glam-rs |
+| `glam` | `0.33.12` | `MIT OR Apache-2.0` | https://github.com/bitshifter/glam-rs |
 | `glamx` | `0.3.1` | `MIT OR Apache-2.0` | https://github.com/dimforge/glamx |
 | `hash32` | `0.3.1` | `MIT OR Apache-2.0` | https://github.com/japaric/hash32 |
-| `hashbrown` | `0.16.1`, `0.17.2` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
+| `hashbrown` | `0.16.1` *(`dim2`)*, `0.17.2` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
 | `heapless` | `0.8.0` | `MIT OR Apache-2.0` | https://github.com/rust-embedded/heapless |
 | `indexmap` *(optional `deterministic` feature)* | `2.15.0` | `Apache-2.0 OR MIT` | https://github.com/indexmap-rs/indexmap |
 | `libm` | `0.2.16` | `MIT` | https://github.com/rust-lang/compiler-builtins |
 | `log` | `0.4.35` | `MIT OR Apache-2.0` | https://github.com/rust-lang/log |
-| `matrixmultiply` | `0.3.11` | `MIT/Apache-2.0` | https://github.com/bluss/matrixmultiply |
+| `matrixmultiply` | `0.3.11` | `MIT OR Apache-2.0` | https://github.com/bluss/matrixmultiply |
 | `nalgebra` / `nalgebra-macros` | `0.35.0` / `0.3.0` | `Apache-2.0` | https://github.com/dimforge/nalgebra |
-| `num-bigint` | `0.4.8` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-bigint |
 | `num-complex` | `0.4.6` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-complex |
 | `num-derive` | `0.5.1` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-derive |
 | `num-integer` | `0.1.47` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-integer |
@@ -55,14 +54,14 @@ Generated from locked `Cargo.lock` (`wasm32-unknown-unknown` normal runtime depe
 | `profiling` / `profiling-procmacros` | `1.0.18` | `MIT OR Apache-2.0` | https://github.com/aclysma/profiling |
 | `quote` | `1.0.47` | `MIT OR Apache-2.0` | https://github.com/dtolnay/quote |
 | `rapier3d` / `rapier2d` | `0.36.1` | `Apache-2.0` | https://github.com/dimforge/rapier |
-| `rawpointer` | `0.2.1` | `MIT/Apache-2.0` | https://github.com/bluss/rawpointer |
-| `robust` | `1.2.0` | `MIT OR Apache-2.0` | https://github.com/georust/robust |
+| `rawpointer` | `0.2.1` | `MIT OR Apache-2.0` | https://github.com/bluss/rawpointer |
+| `robust` *(optional `dim2` feature)* | `1.2.0` | `MIT OR Apache-2.0` | https://github.com/georust/robust |
 | `rstar` | `0.13.1` | `MIT OR Apache-2.0` | https://github.com/georust/rstar |
-| `serde` / `serde_core` / `serde_derive` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
+| `serde_core` *(optional `deterministic` feature)* | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `simba` | `0.10.2` | `Apache-2.0` | https://github.com/dimforge/simba |
 | `slab` | `0.4.12` | `MIT` | https://github.com/tokio-rs/slab |
 | `smallvec` | `1.16.7` | `MIT OR Apache-2.0` | https://github.com/smallvec/smallvec |
-| `spade` | `2.15.1` | `MIT OR Apache-2.0` | https://github.com/Stoeoef/spade |
+| `spade` *(optional `dim2` feature)* | `2.15.1` | `MIT OR Apache-2.0` | https://github.com/Stoeoef/spade |
 | `stable_deref_trait` | `1.2.1` | `MIT OR Apache-2.0` | https://github.com/storyyeller/stable_deref_trait |
 | `static_assertions` | `1.1.0` | `MIT OR Apache-2.0` | https://github.com/nvzqz/static-assertions-rs |
 | `syn` | `2.0.119`, `3.0.10` | `MIT OR Apache-2.0` | https://github.com/dtolnay/syn |
@@ -129,21 +128,56 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Basis Universal Transcoder (`basis_transcoder.js` / `basis_transcoder.wasm`) — Apache License 2.0
+### Basis Universal Transcoder (`basis_transcoder.js` / `basis_transcoder.wasm`) — Apache License 2.0 (with Embedded Zstd & Emscripten)
 
-Copyright Binomial LLC. Licensed under the Apache License, Version 2.0 (see [`LICENSE-APACHE`](./LICENSE-APACHE)).
+- **Basis Universal**: Copyright (C) 2019-2026 Binomial LLC. Licensed under the Apache License, Version 2.0 (see [`LICENSE-APACHE`](./LICENSE-APACHE)).
+- **Zstandard (`zstd` decompressor embedded in `basis_transcoder.wasm`)**: Copyright (c) Meta Platforms, Inc. and affiliates. Licensed under the BSD 3-Clause License (https://github.com/facebook/zstd/blob/dev/LICENSE).
+- **Emscripten WebAssembly Runtime (`basis_transcoder.js` / `basis_transcoder.wasm`)**: Copyright (c) 2010-2026 Emscripten authors. Dual-licensed under the MIT License and the University of Illinois/NCSA Open Source License (https://github.com/emscripten-core/emscripten/blob/main/LICENSE).
 
 ### Rapier (`rapier3d`/`rapier2d 0.36.1`), Parry (`parry3d`/`parry2d 0.31.1`), nalgebra (`0.35.0`), simba (`0.10.2`), approx (`0.5.1`) — Apache License 2.0
 
 Licensed under the Apache License, Version 2.0 (see [`LICENSE-APACHE`](./LICENSE-APACHE)).
 
-### MIT-Only Runtime Rust Crates (`libm 0.2.16`, `ordered-float 5.5.1`, `slab 0.4.12`)
+### `libm` (`0.2.16`) — MIT License
 
-- `libm`: Copyright (c) The Rust Project Developers (MIT License).
+Distributed under the MIT License (see [`LICENSE-MIT`](./LICENSE-MIT)). Required upstream copyright notices reproduced verbatim from `libm-0.2.16/LICENSE.txt`:
+
+```text
+This Rust library contains the following copyrights:
+
+    Copyright (c) 2018 Jorge Aparicio
+
+Portions of this software are derived from third-party works licensed under
+terms compatible with the above MIT license:
+
+* musl libc https://www.musl-libc.org/. This library contains the following
+  copyright:
+
+      Copyright © 2005-2020 Rich Felker, et al.
+
+* The CORE-MATH project https://core-math.gitlabpages.inria.fr/. CORE-MATH
+  routines are available under the MIT license on a per-file basis.
+
+The musl libc COPYRIGHT file also includes the following notice relevant to
+math portions of the library:
+
+Much of the math library code (src/math/* and src/complex/*) is
+Copyright © 1993,2004 Sun Microsystems or
+Copyright © 2003-2011 David Schultz or
+Copyright © 2003-2009 Steven G. Kargl or
+Copyright © 2003-2009 Bruce D. Evans or
+Copyright © 2008 Stephen L. Moshier or
+Copyright © 2017-2018 Arm Limited
+and labelled as such in comments in the individual source files. All
+have been licensed under extremely permissive terms.
+```
+
+### Other MIT-Only Runtime Rust Crates (`ordered-float 5.5.1`, `slab 0.4.12`)
+
 - `ordered-float`: Copyright (c) 2015 Jonathan Reem (MIT License).
 - `slab`: Copyright (c) 2019 Carl Lerche (MIT License).
 
-All three are distributed under the standard MIT License terms included in [`LICENSE-MIT`](./LICENSE-MIT).
+Both are distributed under the standard MIT License terms included in [`LICENSE-MIT`](./LICENSE-MIT).
 
 ### `foldhash` (`0.2.0`) — Zlib License
 

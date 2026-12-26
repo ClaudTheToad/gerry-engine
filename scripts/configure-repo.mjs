@@ -8,7 +8,7 @@
  * zero placeholders remain.
  *
  * Usage:
- *   node scripts/configure-repo.mjs --owner <github-org-or-user> --repo <repo-name> --email <contact-email> [--codeowners @org/team] [--security-email <email>] [--conduct-email <email>] [--dry-run]
+ *   node scripts/configure-repo.mjs --owner <github-org-or-user> --repo <repo-name> --email <contact-email> [--codeowners @org/team] [--security-email <email>] [--conduct-email <email>] [--dry-run] [--allow-noop]
  *   node scripts/configure-repo.mjs --check
  *   node scripts/configure-repo.mjs --help
  */
@@ -22,6 +22,7 @@ const DEFAULT_REPO_ROOT = resolve(__dirname, '..');
 
 // Construct sentinel needles dynamically so this script never triggers raw repo scans on itself.
 const SLUG_NEEDLE = ['OWNER', '3.engine'].join('/');
+const PAGES_DEMO_NEEDLE = [['OWNER', 'github', 'io'].join('.'), '3.engine'].join('/');
 const HANDLE_NEEDLE = ['@', 'OWNER'].join('');
 const CONDUCT_EMAIL_NEEDLE = ['conduct', 'example.invalid'].join('@');
 const SECURITY_EMAIL_NEEDLE = ['security', 'example.invalid'].join('@');
@@ -99,6 +100,7 @@ Options:
   --codeowners <handle|team>  Optional CODEOWNERS owner (e.g. @acme or @acme/engine-maintainers)
   --root <dir>                Optional repository root override (defaults to workspace root)
   --dry-run                   Preview all replacements and run post-flight verification without writing files
+  --allow-noop                Allow exit 0 when zero placeholders match (e.g. idempotent re-runs)
   --check                     Verify zero publication placeholders remain (exits 1 if any are found)`);
 }
 
@@ -120,6 +122,7 @@ export function parseArgs(argv) {
     codeowners: '',
     root: DEFAULT_REPO_ROOT,
     dryRun: false,
+    allowNoop: false,
     check: false,
     help: false,
   };
@@ -138,6 +141,10 @@ export function parseArgs(argv) {
     }
     if (raw === '--dry-run') {
       opts.dryRun = true;
+      continue;
+    }
+    if (raw === '--allow-noop') {
+      opts.allowNoop = true;
       continue;
     }
     if (raw === '--check') {
@@ -280,6 +287,7 @@ export function findRemainingPlaceholders(relPath, content) {
     HANDLE_RE.lastIndex = 0;
     if (
       line.includes(SLUG_NEEDLE) ||
+      line.includes(PAGES_DEMO_NEEDLE) ||
       HANDLE_RE.test(line) ||
       line.includes(CONDUCT_EMAIL_NEEDLE) ||
       line.includes(SECURITY_EMAIL_NEEDLE)
@@ -295,6 +303,7 @@ export function transformContent(relPath, content, opts) {
   let updated = content;
   let replacements = 0;
   const targetSlug = `${opts.owner}/${opts.repo}`;
+  const targetPagesDemo = `${opts.owner.toLowerCase()}.github.io/${opts.repo}`;
   const codeowners = opts.codeowners || `@${opts.owner}`;
   const securityEmail = opts.securityEmail || opts.email;
   const conductEmail = opts.conductEmail || opts.email;
@@ -327,6 +336,12 @@ export function transformContent(relPath, content, opts) {
     const parts = updated.split(SLUG_NEEDLE);
     replacements += parts.length - 1;
     updated = parts.join(targetSlug);
+  }
+
+  if (updated.includes(PAGES_DEMO_NEEDLE)) {
+    const parts = updated.split(PAGES_DEMO_NEEDLE);
+    replacements += parts.length - 1;
+    updated = parts.join(targetPagesDemo);
   }
 
   HANDLE_RE.lastIndex = 0;
@@ -445,13 +460,36 @@ export function runConfigureRepo(argv) {
     return { exitCode: 1, mode: validated.dryRun ? 'dry-run' : 'applied', remainingAfter };
   }
 
+  const totalReplacements = plannedChanges.reduce((sum, c) => sum + c.replacements, 0);
+  if (totalReplacements === 0) {
+    const noopSummary = {
+      mode: validated.dryRun ? 'dry-run' : 'applied',
+      slug: `${validated.owner}/${validated.repo}`,
+      codeowner: validated.codeowners,
+      securityEmail: validated.securityEmail,
+      conductEmail: validated.conductEmail,
+      filesChanged: 0,
+      totalReplacements: 0,
+      remainingPlaceholders: 0,
+      files: [],
+    };
+    if (!validated.allowNoop) {
+      console.error(
+        '[configure-repo] Zero publication placeholders matched (repository may already be configured). Pass --allow-noop to succeed without changes.',
+      );
+      return { exitCode: 1, ...noopSummary };
+    }
+    console.error('[configure-repo] Warning: zero publication placeholders matched; no files changed.');
+    console.log(JSON.stringify(noopSummary, null, 2));
+    return { exitCode: 0, ...noopSummary };
+  }
+
   if (!validated.dryRun) {
     for (const change of plannedChanges) {
       atomicWriteFile(change.absPath, change.updated);
     }
   }
 
-  const totalReplacements = plannedChanges.reduce((sum, c) => sum + c.replacements, 0);
   const summary = {
     mode: validated.dryRun ? 'dry-run' : 'applied',
     slug: `${validated.owner}/${validated.repo}`,

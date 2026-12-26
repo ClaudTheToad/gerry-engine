@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   parseArgs,
   runConfigureRepo,
@@ -21,6 +21,7 @@ const RUN_ENV_SCRIPT = resolve(REPO_ROOT, 'scripts/run-env.mjs');
 
 // Build sentinel strings dynamically so `configure-repo.mjs --check` never flags this test file.
 const SLUG_PH = ['OWNER', '3.engine'].join('/');
+const PAGES_DEMO_PH = [['OWNER', 'github', 'io'].join('.'), '3.engine'].join('/');
 const HANDLE_PH = ['@', 'OWNER'].join('');
 const SEC_EMAIL_PH = ['security', 'example.invalid'].join('@');
 const COND_EMAIL_PH = ['conduct', 'example.invalid'].join('@');
@@ -34,6 +35,7 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
@@ -51,6 +53,7 @@ describe('scripts/configure-repo.mjs', () => {
       '--security-email=sec@acme.dev',
       '--conduct-email=coc@acme.dev',
       '--dry-run',
+      '--allow-noop',
     ]);
     expect(parsed.owner).toBe('acme-org');
     expect(parsed.repo).toBe('my-engine');
@@ -59,6 +62,7 @@ describe('scripts/configure-repo.mjs', () => {
     expect(parsed.securityEmail).toBe('sec@acme.dev');
     expect(parsed.conductEmail).toBe('coc@acme.dev');
     expect(parsed.dryRun).toBe(true);
+    expect(parsed.allowNoop).toBe(true);
 
     expect(() => parseArgs(['--owner', '--repo', '3.engine'])).toThrow(/Missing or invalid value/);
     expect(() => parseArgs(['--owner='])).toThrow(/Missing or invalid value/);
@@ -116,14 +120,18 @@ describe('scripts/configure-repo.mjs', () => {
   });
 
   it('atomically replaces all placeholders in an isolated temp repo and passes --check afterwards', () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const tmpRepo = makeTempDir('3engine-cfg-test-');
     mkdirSync(join(tmpRepo, '.github'), { recursive: true });
     mkdirSync(join(tmpRepo, 'stage-wasm'), { recursive: true });
+    mkdirSync(join(tmpRepo, 'packages/engine-runtime/tests'), { recursive: true });
 
     writeFileSync(
       join(tmpRepo, 'README.md'),
       [
         `[![CI](https://github.com/${SLUG_PH}/actions/workflows/ci.yml/badge.svg)](https://github.com/${SLUG_PH}/actions/workflows/ci.yml)`,
+        `Live Demo: https://${PAGES_DEMO_PH}/`,
         '',
         '> **Maintainer Note:** Remove me before publish.',
         '',
@@ -155,25 +163,33 @@ describe('scripts/configure-repo.mjs', () => {
       `Report via \`${COND_EMAIL_PH}\` *(configured before publication via\n\`scripts/configure-repo.mjs\`)* privately.\n`,
       'utf8',
     );
+    // Lowercase GitHub Pages test fixture must NEVER be mutated or flagged by --check
+    writeFileSync(
+      join(tmpRepo, 'packages/engine-runtime/tests/fixture.test.ts'),
+      "const url = 'https://owner.github.io/3.engine/';\n",
+      'utf8',
+    );
     // Ignored staging dir must not trigger false positives
     writeFileSync(join(tmpRepo, 'stage-wasm/ignored.txt'), `${SLUG_PH} ${HANDLE_PH}\n`, 'utf8');
 
     // Pre-apply --check fails
     const checkBefore = runConfigureRepo(['--', '--check', `--root=${tmpRepo}`]);
     expect(checkBefore.exitCode).toBe(1);
+    expect(errSpy).toHaveBeenCalled();
 
     // Dry-run does not modify files
     const dry = runConfigureRepo([
       '--',
       '--dry-run',
-      '--owner=acme-labs',
+      '--owner=Acme-Labs',
       '--repo=custom-engine',
-      '--codeowners=@acme-labs/engine-team',
+      '--codeowners=@Acme-Labs/engine-team',
       '--security-email=sec@acme.dev',
       '--conduct-email=coc@acme.dev',
       `--root=${tmpRepo}`,
     ]);
     expect(dry.exitCode).toBe(0);
+    expect(logSpy).toHaveBeenCalled();
     expect(readFileSync(join(tmpRepo, 'SECURITY.md'), 'utf8')).toContain(SEC_EMAIL_PH);
 
     // Apply atomically via real CLI process (including leading `--` like pnpm 10 on Bash)
@@ -182,9 +198,9 @@ describe('scripts/configure-repo.mjs', () => {
       [
         CONFIGURE_SCRIPT,
         '--',
-        '--owner=acme-labs',
+        '--owner=Acme-Labs',
         '--repo=custom-engine',
-        '--codeowners=@acme-labs/engine-team',
+        '--codeowners=@Acme-Labs/engine-team',
         '--security-email=sec@acme.dev',
         '--conduct-email=coc@acme.dev',
         `--root=${tmpRepo}`,
@@ -195,13 +211,14 @@ describe('scripts/configure-repo.mjs', () => {
 
     const readme = readFileSync(join(tmpRepo, 'README.md'), 'utf8');
     expect(readme).not.toContain('Maintainer Note:');
-    expect(readme).toContain('https://github.com/acme-labs/custom-engine/actions/workflows/ci.yml');
+    expect(readme).toContain('https://github.com/Acme-Labs/custom-engine/actions/workflows/ci.yml');
+    expect(readme).toContain('Live Demo: https://acme-labs.github.io/custom-engine/');
     expect(readme).toContain('--repo custom-engine');
-    expect(readme).toContain('--repo acme-labs/custom-engine');
+    expect(readme).toContain('--repo Acme-Labs/custom-engine');
 
     const codeowners = readFileSync(join(tmpRepo, '.github/CODEOWNERS'), 'utf8');
     expect(codeowners).not.toContain('configure-repo.mjs');
-    expect(codeowners).toContain('* @acme-labs/engine-team');
+    expect(codeowners).toContain('* @Acme-Labs/engine-team');
 
     const security = readFileSync(join(tmpRepo, 'SECURITY.md'), 'utf8');
     expect(security).toContain('sec@acme.dev');
@@ -211,6 +228,11 @@ describe('scripts/configure-repo.mjs', () => {
     expect(coc).toContain('coc@acme.dev');
     expect(coc).not.toContain('configured before publication');
 
+    // Lowercase fixture preserved intact
+    expect(readFileSync(join(tmpRepo, 'packages/engine-runtime/tests/fixture.test.ts'), 'utf8')).toBe(
+      "const url = 'https://owner.github.io/3.engine/';\n",
+    );
+
     // Post-apply --check passes
     const checkAfter = spawnSync(
       process.execPath,
@@ -218,6 +240,28 @@ describe('scripts/configure-repo.mjs', () => {
       { encoding: 'utf8' },
     );
     expect(checkAfter.status).toBe(0);
+
+    // Re-running on an already-configured repo fails loudly unless --allow-noop is passed
+    errSpy.mockClear();
+    const rerunNoop = runConfigureRepo([
+      '--owner=other-org',
+      '--repo=other-repo',
+      '--email=ops@other.dev',
+      `--root=${tmpRepo}`,
+    ]);
+    expect(rerunNoop.exitCode).toBe(1);
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('Zero publication placeholders matched'));
+
+    errSpy.mockClear();
+    const rerunAllowed = runConfigureRepo([
+      '--owner=other-org',
+      '--repo=other-repo',
+      '--email=ops@other.dev',
+      '--allow-noop',
+      `--root=${tmpRepo}`,
+    ]);
+    expect(rerunAllowed.exitCode).toBe(0);
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('Warning: zero publication placeholders matched'));
   });
 });
 

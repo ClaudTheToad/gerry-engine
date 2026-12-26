@@ -23,6 +23,11 @@ playwright-report/
 blob-report/
 playwright/.cache/
 
+# Local release packaging staging
+release-dist/
+stage-wasm/
+stage-sandbox/
+
 # OS / IDE
 .DS_Store
 Thumbs.db

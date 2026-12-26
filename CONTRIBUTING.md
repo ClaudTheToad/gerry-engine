@@ -61,6 +61,7 @@ cargo clippy --locked -p engine-sim --target wasm32-unknown-unknown --features r
 cargo clippy --locked -p engine-audio-dsp --target wasm32-unknown-unknown -- -D warnings
 cargo clippy --locked -p engine-sim --no-default-features --features dim2 --all-targets -- -D warnings
 cargo clippy --locked -p engine-sim --features deterministic --all-targets -- -D warnings
+cargo clippy --locked -p engine-sim --no-default-features --features dim2,deterministic --all-targets -- -D warnings
 
 cargo test --locked -p engine-sim --no-default-features --features dim2
 cargo test --locked -p engine-sim --features deterministic
