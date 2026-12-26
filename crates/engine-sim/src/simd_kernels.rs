@@ -129,13 +129,16 @@ impl FrustumPlanes {
 
         let mut planes = [[0.0f32; 4]; 6];
         for (i, p) in raw.iter().enumerate() {
+            if i == 5 && is_inf_far {
+                // Short-circuit exact infinite far plane `[0, 0, 0, +near_s]` directly to avoid
+                // `(-v[3][2]) - (-v[3][2] - near_s)` float cancellation at large camera coordinates.
+                planes[5] = [0.0, 0.0, 0.0, near_s];
+                continue;
+            }
             let len = Vec3::new(p.x, p.y, p.z).length();
             let inv = if len > 1.0e-8 { 1.0 / len } else { 1.0 };
-            // Skip outward shadow pad on the degenerate infinite far plane (`i == 5`) so
-            // plane 5 remains exact `[0, 0, 0, +near_s]`.
-            let plane_pad = if i == 5 && is_inf_far { 0.0 } else { pad };
-            // Adding `plane_pad` shifts plane outward to retain near-frustum shadow casters.
-            planes[i] = [p.x * inv, p.y * inv, p.z * inv, p.w * inv + plane_pad];
+            // Adding `pad` shifts plane outward to retain near-frustum shadow casters.
+            planes[i] = [p.x * inv, p.y * inv, p.z * inv, p.w * inv + pad];
         }
         Self { planes }
     }
@@ -561,6 +564,9 @@ mod simd4 {
 /// Marked `#[inline(never)]` so `sim_step_frame` stays modular for fast Wasm JIT tier-up.
 #[inline(never)]
 pub fn step_tier_b_entities_simd(world: &mut AoSoAWorld, dt: f32) {
+    if !dt.is_finite() || dt <= 0.0 {
+        return;
+    }
     let dt_v = simd4::splat(dt);
     let half_dt_v = simd4::splat(0.5 * dt);
     let grav_dt_v = simd4::splat(-9.81 * dt);
@@ -1077,7 +1083,12 @@ unsafe fn cull_and_compact_visible_instances_inner(
 
     // PASS 2: Lazy fetch of `KinematicsTransformChunk4` ONLY for surviving visible chunks,
     // SIMD `lerp` + shortest-path `nlerp` + 4x4 transpose + scatter into contiguous bucket slices!
-    let alpha_v = simd4::splat(interp_alpha.clamp(0.0, 1.0));
+    let safe_alpha = if interp_alpha.is_finite() {
+        interp_alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let alpha_v = simd4::splat(safe_alpha);
     let transforms = &world.transforms;
 
     for entry in visible_chunks.as_slice() {

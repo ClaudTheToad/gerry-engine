@@ -138,8 +138,10 @@ mod runtime {
     /// reference into `WORLD_SIM`, `AOSOA_WORLD`, `FRAME_ARENA`, `RENDER_*`, `INPUT_FRAME`,
     /// `AUDIO_OUTBOX`, or `STATIC_BOXES`.
     #[inline(never)]
-    unsafe fn sim_init_unlocked() {
-        *INPUT_FRAME.0.get() = InputFrameState::zeroed();
+    unsafe fn sim_init_unlocked(preserve_input: bool) {
+        if !preserve_input {
+            *INPUT_FRAME.0.get() = InputFrameState::zeroed();
+        }
         *STATIC_BOXES.0.get() = build_static_scene_boxes();
         (*RENDER_INSTANCES.0.get()).fill(RenderInstanceRecord::identity());
 
@@ -176,7 +178,7 @@ mod runtime {
         let _guard = lock_sim_host();
         // SAFETY: Protected by `lock_sim_host()`; no references to static arenas are live.
         unsafe {
-            sim_init_unlocked();
+            sim_init_unlocked(false);
         }
     }
 
@@ -245,23 +247,40 @@ mod runtime {
         unsafe {
             // Check initialization BEFORE forming `&mut WorldSimulation` so `sim_init_unlocked()`
             // never aliases a live `&mut *WORLD_SIM.0.get()` reference (Rustonomicon §3.2).
-            if (*WORLD_SIM.0.get()).is_none() {
-                sim_init_unlocked();
-            }
+            let auto_initialized = if (*WORLD_SIM.0.get()).is_none() {
+                sim_init_unlocked(true);
+                true
+            } else {
+                false
+            };
             let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
                 return 0;
             };
-            sim.step_frame(
-                dt_seconds,
-                &mut *INPUT_FRAME.0.get(),
-                &mut *AOSOA_WORLD.0.get(),
-                &mut *FRAME_ARENA.0.get(),
-                &mut *RENDER_HEADER.0.get(),
-                &mut *RENDER_INSTANCES.0.get(),
-                &mut *RENDER_BUCKETS.0.get(),
-                &mut *AUDIO_OUTBOX.0.get(),
-                current_wasm_memory_pages(),
-            )
+            if auto_initialized {
+                sim.step_frame_preserving_outbox(
+                    dt_seconds,
+                    &mut *INPUT_FRAME.0.get(),
+                    &mut *AOSOA_WORLD.0.get(),
+                    &mut *FRAME_ARENA.0.get(),
+                    &mut *RENDER_HEADER.0.get(),
+                    &mut *RENDER_INSTANCES.0.get(),
+                    &mut *RENDER_BUCKETS.0.get(),
+                    &mut *AUDIO_OUTBOX.0.get(),
+                    current_wasm_memory_pages(),
+                )
+            } else {
+                sim.step_frame(
+                    dt_seconds,
+                    &mut *INPUT_FRAME.0.get(),
+                    &mut *AOSOA_WORLD.0.get(),
+                    &mut *FRAME_ARENA.0.get(),
+                    &mut *RENDER_HEADER.0.get(),
+                    &mut *RENDER_INSTANCES.0.get(),
+                    &mut *RENDER_BUCKETS.0.get(),
+                    &mut *AUDIO_OUTBOX.0.get(),
+                    current_wasm_memory_pages(),
+                )
+            }
         }
     }
 
@@ -349,10 +368,17 @@ mod runtime {
         STATIC_BOXES.0.get() as *const StaticBoxColliderDesc
     }
 
-    /// Number of static architectural box descriptors (`24`).
+    /// Number of initialized static architectural box descriptors (`24` after `sim_init()`, `0` pre-init).
     #[no_mangle]
     pub extern "C" fn sim_static_collider_count() -> u32 {
-        STATIC_SCENE_BOX_COUNT as u32
+        let _guard = lock_sim_host();
+        unsafe {
+            if (*WORLD_SIM.0.get()).is_some() {
+                STATIC_SCENE_BOX_COUNT as u32
+            } else {
+                0
+            }
+        }
     }
 
     /// Bytes consumed in the 256 KiB zero-alloc `FrameBumpArena` during the last frame.
@@ -636,20 +662,60 @@ mod runtime {
         #[test]
         fn sim_step_frame_auto_init_and_repeated_sim_init_are_safe() {
             let _guard = C_ABI_TEST_LOCK.lock().unwrap();
-            // Reset global slot to None, then call sim_step_frame directly (tests P0-1 auto-init path)
+            // Reset global slot to None, stage first-frame input, then call sim_step_frame directly.
             unsafe {
                 let _l = lock_sim_host();
                 drop((*WORLD_SIM.0.get()).take());
+                *INPUT_FRAME.0.get() = InputFrameState::zeroed();
+                let inp = &mut *INPUT_FRAME.0.get();
+                inp.buttons_pressed_latch = 1u64 << ACTION_PRIMARY_FIRE;
+                inp.mouse_dx_accum = (10.0 * INPUT_FIXED_SCALE) as i32;
             }
+            // P2-4: Static collider count must report 0 prior to initialization.
+            assert_eq!(sim_static_collider_count(), 0);
+
             let pkts = sim_step_frame(1.0 / 60.0);
-            assert!(pkts >= 2);
+            assert_eq!(sim_static_collider_count(), STATIC_SCENE_BOX_COUNT as u32);
             assert_eq!(sim_total_entity_count(), STRESS_TOTAL_ENTITIES);
             assert!(sim_visible_instance_count() > 1_000);
+
+            // P1-2: Auto-init MUST preserve all 24 seeded persistent PLAY_VOICE beacons AND staged
+            // primary-fire input, and P2-6 requires listener pose packets before projectile fire!
+            let outbox = unsafe { &*AUDIO_OUTBOX.0.get() };
+            let slice = &outbox[0..(pkts as usize)];
+            let seeded_beacons = slice
+                .iter()
+                .filter(|p| p.opcode == AUDIO_OP_PLAY_VOICE && p.voice_id < 24)
+                .count();
+            assert_eq!(
+                seeded_beacons, 24,
+                "Auto-init sim_step_frame must preserve all 24 seeded PLAY_VOICE beacon packets"
+            );
+            let proj_fire_idx = slice
+                .iter()
+                .position(|p| {
+                    p.opcode == AUDIO_OP_PLAY_VOICE
+                        && p.asset_or_tick == crate::acoustics::SFX_ASSET_PROJECTILE_FIRE
+                })
+                .expect("Auto-init sim_step_frame must preserve staged ACTION_PRIMARY_FIRE input");
+            let listener_pos_idx = slice
+                .iter()
+                .position(|p| p.opcode == engine_abi::AUDIO_OP_SET_LISTENER_POS)
+                .expect("Expected SET_LISTENER_POS in auto-init frame");
+            let listener_rot_idx = slice
+                .iter()
+                .position(|p| p.opcode == engine_abi::AUDIO_OP_SET_LISTENER_ROT)
+                .expect("Expected SET_LISTENER_ROT in auto-init frame");
+            assert!(
+                listener_pos_idx < proj_fire_idx && listener_rot_idx < proj_fire_idx,
+                "SET_LISTENER_POS/ROT must precede projectile PLAY_VOICE"
+            );
 
             // Repeated sim_init must drop prior world cleanly and report accurate Frame-0 awake count
             sim_init();
             assert_eq!(sim_tick_count(), 0);
             assert_eq!(sim_awake_body_count(), INITIAL_AWAKE_DYNAMIC_COUNT);
+            assert_eq!(sim_static_collider_count(), STATIC_SCENE_BOX_COUNT as u32);
 
             // Multi-substep lag spike (dt = 0.1s -> 3 fixed ticks) must emit coalesced spatial packets <= 128!
             let lag_pkts = sim_step_frame(0.1);
@@ -753,6 +819,18 @@ mod runtime {
             assert!((grav - 0.35).abs() < 1e-6);
             assert_eq!(world.entity_position(pid)[2], 0.0);
 
+            // 1B. Smooth continuity around yaw == 0 (tiny negative vx along -Z must NOT sign-flip to -X)
+            let pid_l =
+                physics.fire_projectile([0.0, 7.5, 28.65], [-0.0044, -5.7, -43.3], &mut world);
+            let (vel_l, _) = physics.test_projectile_velocity_and_gravity(pid_l as usize);
+            assert!(
+                vel_l[0] > 43.0,
+                "Tiny yaw perturbation around 0 must not flip 2D projectile sign (got {vel_l:?})"
+            );
+            let pid_xy = physics.fire_projectile([0.0, 7.5, 0.0], [-12.0, 3.0, 0.0], &mut world);
+            let (vel_xy, _) = physics.test_projectile_velocity_and_gravity(pid_xy as usize);
+            assert!((vel_xy[0] - (-12.0)).abs() < 1e-4 && (vel_xy[1] - 3.0).abs() < 1e-4);
+
             // 2. Sleep transition & next-tick zero-jitter `prev == curr` pinning
             physics.step_and_sync_awake(1.0 / 60.0, &mut world);
             let entity_id = 64u32;
@@ -785,6 +863,59 @@ mod runtime {
                 world.transforms[chunk].prev_qw[lane],
                 world.transforms[chunk].curr_qw[lane]
             );
+        }
+
+        #[cfg(all(feature = "dim2", not(feature = "dim3")))]
+        #[test]
+        fn rapier2d_initial_spawn_has_zero_pillar_sleeping_or_awake_overlaps() {
+            let mut world = new_test_world();
+            let boxes = build_static_scene_boxes();
+            let mut physics = crate::physics::backend_2d::Rapier2DBackend::new();
+            physics.init_stress_world(&boxes, &mut world);
+
+            let awake_start = crate::physics::PROJECTILE_POOL_COUNT;
+            let awake_end = awake_start + INITIAL_AWAKE_DYNAMIC_COUNT;
+            let mut awake_aabbs = Vec::with_capacity(INITIAL_AWAKE_DYNAMIC_COUNT as usize);
+
+            // Static boxes intersecting the 2D Z = 0 plane
+            let static_2d: Vec<_> = boxes
+                .iter()
+                .enumerate()
+                .filter(|(_, sb)| {
+                    (sb.center[2] - sb.half_extents[2]) <= 0.0
+                        && (sb.center[2] + sb.half_extents[2]) >= 0.0
+                })
+                .collect();
+
+            for eid in awake_start..awake_end {
+                let p = world.entity_position(eid);
+                let half = 0.40f32;
+                assert!(
+                    p[0].abs() < 95.0,
+                    "2D awake body {eid} spawned too close to sleeping banks at x={}",
+                    p[0]
+                );
+                for &(bi, sb) in &static_2d {
+                    let overlaps = (p[0] - sb.center[0]).abs() < (sb.half_extents[0] + half)
+                        && (p[1] - sb.center[1]).abs() < (sb.half_extents[1] + half);
+                    assert!(
+                        !overlaps,
+                        "2D awake body {eid} at {p:?} interpenetrates static box #{bi} (c={:?}, h={:?})",
+                        sb.center, sb.half_extents
+                    );
+                }
+                awake_aabbs.push((eid, p, half));
+            }
+
+            for i in 0..awake_aabbs.len() {
+                let (ea, pa, ha) = awake_aabbs[i];
+                for &(eb, pb, hb) in &awake_aabbs[(i + 1)..] {
+                    let sum = ha + hb;
+                    if (pa[0] - pb[0]).abs() < sum && (pa[1] - pb[1]).abs() < sum {
+                        panic!("2D awake bodies {ea} ({pa:?}) and {eb} ({pb:?}) overlap at t=0!");
+                    }
+                }
+            }
         }
 
         #[cfg(feature = "dim3")]
@@ -939,14 +1070,17 @@ mod runtime {
             assert!(sim_frame_arena_used_bytes() > 0 && sim_frame_arena_used_bytes() < 256 * 1024);
 
             let outbox = unsafe { &*AUDIO_OUTBOX.0.get() };
-            let fired_play_pkt = outbox[0..(pkts_odd as usize)].iter().any(|p| {
+            // P2-6: Listener pose packets must occupy outbox[0..2] ahead of tick-emitted PLAY_VOICE!
+            assert_eq!(outbox[0].opcode, engine_abi::AUDIO_OP_SET_LISTENER_POS);
+            assert_eq!(outbox[1].opcode, engine_abi::AUDIO_OP_SET_LISTENER_ROT);
+            let fired_play_pkt = outbox[2..(pkts_odd as usize)].iter().any(|p| {
                 p.opcode == AUDIO_OP_PLAY_VOICE
                     && p.asset_or_tick == crate::acoustics::SFX_ASSET_PROJECTILE_FIRE
             });
             assert!(
-            fired_play_pkt,
-            "Sub-frame click tap across 120Hz half-tick must emit projectile AUDIO_OP_PLAY_VOICE!"
-        );
+                fired_play_pkt,
+                "Sub-frame click tap across 120Hz half-tick must emit projectile AUDIO_OP_PLAY_VOICE after listener pose!"
+            );
         }
 
         #[test]
@@ -1119,6 +1253,26 @@ mod runtime {
             assert_eq!(nan_probe.rays_cast, 0);
             assert_eq!(nan_probe.obstruction, 0.0);
             assert_eq!(nan_probe.occlusion, 0.0);
+
+            // 6E. P2-3 Oblique wall-hug regression: listener 0.5 m outside West chamber wall
+            // `(22.7, 2.0, -25.0)` looking obliquely (45°) into chamber emitter `(30.0, 2.0, -32.3)`
+            // puts `+right` inside the SAME West wall (`toi == 0`) that blocks center (`toi = 0.71m`).
+            // Same-leaf lateral hit MUST be retained -> full sealed-chamber occlusion (`> 0.80`)!
+            let oblique_wall_hug = probe_5ray_cross_aperture(
+                &sim.physics,
+                Vec3::new(22.7, 2.0, -25.0),
+                Vec3::new(30.0, 2.0, -32.3),
+            );
+            assert!(
+                oblique_wall_hug.occlusion > 0.80,
+                "Oblique wall-hug against same chamber slab must retain full occlusion (got {})",
+                oblique_wall_hug.occlusion
+            );
+            assert!(
+                oblique_wall_hug.reverb_send < 0.16,
+                "Oblique wall-hug against same chamber slab must keep reverb attenuated (got {})",
+                oblique_wall_hug.reverb_send
+            );
         }
 
         #[test]
@@ -1631,6 +1785,275 @@ mod runtime {
             assert_eq!(ticks_stall, 3);
             assert_eq!(ticks_3, 3);
             assert_eq!(yaw_stall.to_bits(), yaw_3ticks.to_bits());
+        }
+
+        #[test]
+        fn gamepad_stick_120hz_interpolation_and_r2_double_fire_guard() {
+            let boxes = build_static_scene_boxes();
+            let mut world = new_test_world();
+            let mut arena = new_test_arena();
+            let mut hdr = RenderFrameHeader::zeroed();
+            let mut inst: Box<[RenderInstanceRecord; RENDER_MAX_INSTANCES]> =
+                unsafe { alloc_boxed_zeroed() };
+            let mut bkt = [RenderBucketDescriptor::zeroed(); RENDER_MAX_BUCKETS];
+            let mut outbox = [AudioCommandPacket::nop(); AUDIO_WASM_INBOX_CAPACITY];
+            let mut input = InputFrameState::zeroed();
+            input.gamepad_axes_snorm16[engine_abi::GAMEPAD_AXIS_RIGHT_X] = 32_767;
+
+            let mut sim = WorldSimulation::new(DefaultPhysicsBackend::new());
+            sim.init_world(
+                &boxes,
+                None,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+
+            // Step 1 full tick (`alpha = 0.0`), then 1 half-tick (`dt = 1/120`, `alpha = 0.5`).
+            let _ = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            let q_at_0 = Quat::from_array(hdr.camera_rot_quat);
+            let q_prev = Quat::from_rotation_y(sim.camera.prev_yaw_rad)
+                * Quat::from_rotation_x(sim.camera.prev_pitch_rad);
+            let q_curr = sim.camera.orientation();
+            assert!(
+                q_at_0.dot(q_prev).abs() > 0.999_99,
+                "At alpha=0.0, rendered rotation should match prev orientation"
+            );
+
+            let _ = sim.step_frame(
+                1.0 / 120.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            assert!((hdr.interp_alpha - 0.5).abs() < 0.02);
+            let q_mid = Quat::from_array(hdr.camera_rot_quat);
+            // Midpoint quaternion must strictly sit halfway between `q_prev` and `q_curr`!
+            let d_prev = q_mid.angle_between(q_prev);
+            let d_curr = q_mid.angle_between(q_curr);
+            assert!(
+                d_prev > 0.01 && d_curr > 0.01 && (d_prev - d_curr).abs() < 1e-3,
+                "120Hz even frame must smoothly interpolate stick rotation (d_prev={d_prev}, d_curr={d_curr})"
+            );
+
+            // Shortest-angle yaw wrap-around across ±PI must interpolate through ±PI (not 0.0)
+            sim.camera.prev_yaw_rad = core::f32::consts::PI - 0.02;
+            sim.camera.yaw_rad = -core::f32::consts::PI + 0.02;
+            sim.camera.prev_pitch_rad = 0.0;
+            sim.camera.pitch_rad = 0.0;
+            let q_wrap = sim.camera.interpolated_orientation(0.5);
+            let fwd_wrap = q_wrap * (-Vec3::Z);
+            assert!(
+                fwd_wrap.z > 0.99,
+                "Shortest-angle wrap across ±PI must face +Z (got {fwd_wrap:?})"
+            );
+
+            // R2 double-fire guard:
+            // (a) Simultaneous button press latch + held + R2 > 0.45 fires exactly ONCE
+            let count_fire_pkts = |out: &[AudioCommandPacket], n: u32| -> usize {
+                out[0..(n as usize)]
+                    .iter()
+                    .filter(|p| {
+                        p.opcode == AUDIO_OP_PLAY_VOICE
+                            && p.asset_or_tick == crate::acoustics::SFX_ASSET_PROJECTILE_FIRE
+                    })
+                    .count()
+            };
+            input = InputFrameState::zeroed();
+            input.buttons_held = 1u64 << ACTION_PRIMARY_FIRE;
+            input.buttons_pressed_latch = 1u64 << ACTION_PRIMARY_FIRE;
+            input.gamepad_axes_snorm16[engine_abi::GAMEPAD_AXIS_RIGHT_TRIGGER] = 28_000;
+            let n1 = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            assert_eq!(count_fire_pkts(&outbox, n1), 1);
+
+            // (b) Trigger released while button press/held started at R2 = 0.2, then R2 crosses 0.45 on next tick -> 0 extra shots!
+            input = InputFrameState::zeroed();
+            let _ = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            input.buttons_held = 1u64 << ACTION_PRIMARY_FIRE;
+            input.buttons_pressed_latch = 1u64 << ACTION_PRIMARY_FIRE;
+            input.gamepad_axes_snorm16[engine_abi::GAMEPAD_AXIS_RIGHT_TRIGGER] = 6_000; // ~0.18
+            let n2 = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            assert_eq!(count_fire_pkts(&outbox, n2), 1);
+            // Next tick: button still held, R2 crosses > 0.45 -> MUST NOT double-fire!
+            input.gamepad_axes_snorm16[engine_abi::GAMEPAD_AXIS_RIGHT_TRIGGER] = 28_000;
+            let n3 = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            assert_eq!(
+                count_fire_pkts(&outbox, n3),
+                0,
+                "Analog R2 crossing 0.45 while ACTION_PRIMARY_FIRE is already held must not double-fire"
+            );
+
+            // (c) Pure analog R2 (no button mask) still edge-triggers 1 shot cleanly
+            input = InputFrameState::zeroed();
+            let _ = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            input.gamepad_axes_snorm16[engine_abi::GAMEPAD_AXIS_RIGHT_TRIGGER] = 28_000;
+            let n4 = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            assert_eq!(count_fire_pkts(&outbox, n4), 1);
+        }
+
+        #[test]
+        fn nan_inf_guards_on_pose_teleport_projectile_cull_tier_b_and_infinite_far() {
+            let mut world = new_test_world();
+            world.spawn_entity_at(
+                0,
+                [1.0, 2.0, -10.0],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                0.5,
+                [1.0, 0.0, 0.0],
+                1.0,
+                0,
+                true,
+            );
+            world.mask_tier_b_crowd.insert(0);
+
+            // 1. write_awake_pose rejects NaN/Inf pos without corrupting prior valid pose,
+            //    and sanitizes NaN quat & NaN speed_pad cleanly
+            world.write_awake_pose(0, [f32::NAN, 2.0, -10.0], [0.0, 0.0, 0.0, 1.0], 0.5);
+            assert_eq!(world.entity_position(0), [1.0, 2.0, -10.0]);
+            world.write_awake_pose(0, [2.0, 3.0, -12.0], [f32::NAN, 0.0, 0.0, 0.0], f32::NAN);
+            assert_eq!(world.entity_position(0), [2.0, 3.0, -12.0]);
+            assert_eq!(world.transforms[0].curr_qw[0], 1.0);
+            assert!(world.bounds[0].bound_radius_padded[0].is_finite());
+
+            // 2. teleport_entity sanitizes NaN/Inf pos and degenerate quat
+            world.teleport_entity(0, [f32::INFINITY, f32::NAN, -5.0], [0.0; 4], true);
+            assert_eq!(world.entity_position(0), [0.0, 0.0, -5.0]);
+            assert_eq!(world.transforms[0].curr_qw[0], 1.0);
+
+            // 3. step_tier_b_entities_simd ignores NaN / negative dt cleanly
+            step_tier_b_entities_simd(&mut world, f32::NAN);
+            step_tier_b_entities_simd(&mut world, -0.5);
+            assert_eq!(world.entity_position(0), [0.0, 0.0, -5.0]);
+
+            // 4. cull_and_compact_visible_instances sanitizes NaN interp_alpha
+            //    and infinite far plane stays exact even at huge camera distances
+            let far_cam = FrustumPlanes::from_camera(
+                Vec3::new(0.0, 5.0, 2_000_000.0),
+                Quat::IDENTITY,
+                65.0f32.to_radians(),
+                16.0 / 9.0,
+                0.15,
+                f32::INFINITY,
+                0.0,
+            );
+            assert_eq!(far_cam.planes[5], [0.0, 0.0, 0.0, 0.15]);
+
+            let near_cam = FrustumPlanes::from_camera(
+                Vec3::new(0.0, 0.0, 5.0),
+                Quat::IDENTITY,
+                65.0f32.to_radians(),
+                16.0 / 9.0,
+                0.15,
+                300.0,
+                0.0,
+            );
+            let mut arena = new_test_arena();
+            let mut out_inst: Box<[RenderInstanceRecord; RENDER_MAX_INSTANCES]> =
+                unsafe { alloc_boxed_zeroed() };
+            let mut out_bkt = [RenderBucketDescriptor::zeroed(); RENDER_MAX_BUCKETS];
+            let (vis, _) = crate::simd_kernels::cull_and_compact_visible_instances(
+                &world,
+                &near_cam,
+                f32::NAN,
+                &mut arena,
+                &mut out_inst,
+                &mut out_bkt,
+            );
+            assert_eq!(vis, 1);
+            assert!(out_inst[0].pos_scale.iter().all(|v| v.is_finite()));
+            assert!(out_inst[0].rot_quat.iter().all(|v| v.is_finite()));
+
+            // 5. PhysicsBackend::fire_projectile sanitizes NaN/Inf origin & velocity before Rapier step
+            let boxes = build_static_scene_boxes();
+            let mut physics = DefaultPhysicsBackend::new();
+            physics.init_stress_world(&boxes, &mut world);
+            let pid = physics.fire_projectile(
+                [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+                [f32::NAN, f32::INFINITY, -f32::INFINITY],
+                &mut world,
+            );
+            physics.step_and_sync_awake(1.0 / 60.0, &mut world);
+            assert!(world.entity_position(pid).iter().all(|v| v.is_finite()));
         }
     }
 }

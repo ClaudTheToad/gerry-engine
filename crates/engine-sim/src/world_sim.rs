@@ -82,6 +82,8 @@ impl CameraProjection {
 pub struct PlayerCameraState {
     pub prev_pos: Vec3,
     pub curr_pos: Vec3,
+    pub prev_yaw_rad: f32,
+    pub prev_pitch_rad: f32,
     pub yaw_rad: f32,
     pub pitch_rad: f32,
     pub fov_y_rad: f32,
@@ -91,6 +93,19 @@ pub struct PlayerCameraState {
     trigger_was_held: bool,
 }
 
+#[inline]
+fn wrap_angle_pi(angle: f32) -> f32 {
+    if angle > core::f32::consts::PI || angle < -core::f32::consts::PI {
+        let mut wrapped = angle.rem_euclid(core::f32::consts::TAU);
+        if wrapped > core::f32::consts::PI {
+            wrapped -= core::f32::consts::TAU;
+        }
+        wrapped
+    } else {
+        angle
+    }
+}
+
 impl PlayerCameraState {
     pub fn default_arena_view() -> Self {
         // Positioned overlooking the central active arena, pillars, and occlusion chamber
@@ -98,6 +113,8 @@ impl PlayerCameraState {
         Self {
             prev_pos: start,
             curr_pos: start,
+            prev_yaw_rad: 0.0,
+            prev_pitch_rad: -0.18,
             yaw_rad: 0.0,
             pitch_rad: -0.18,
             fov_y_rad: 65.0f32.to_radians(),
@@ -121,39 +138,72 @@ impl PlayerCameraState {
         Quat::from_rotation_y(self.yaw_rad) * Quat::from_rotation_x(self.pitch_rad)
     }
 
+    /// Interpolates camera orientation smoothly between `prev_{yaw,pitch}` and `curr_{yaw,pitch}`
+    /// using shortest-angle yaw wrapping (`[-PI, PI]`), eliminating 60 Hz gamepad stick rotation
+    /// judder on 120 Hz / 240 Hz displays while keeping per-frame mouse look zero-latency.
+    #[inline]
+    pub fn interpolated_orientation(&self, alpha: f32) -> Quat {
+        let a = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dyaw = wrap_angle_pi(self.yaw_rad - self.prev_yaw_rad);
+        let yaw = wrap_angle_pi(self.prev_yaw_rad + dyaw * a);
+        let pitch = self.prev_pitch_rad + (self.pitch_rad - self.prev_pitch_rad) * a;
+        Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)
+    }
+
     #[inline]
     pub fn interpolated_pos(&self, alpha: f32) -> Vec3 {
-        self.prev_pos.lerp(self.curr_pos, alpha.clamp(0.0, 1.0))
+        let a = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.prev_pos.lerp(self.curr_pos, a)
     }
 
     #[inline]
     fn wrap_yaw_and_clamp_pitch(&mut self) {
         let max_pitch = 88.5f32.to_radians();
-        // Wrap yaw into `[-PI, PI]` for float precision longevity
-        if self.yaw_rad > core::f32::consts::PI || self.yaw_rad < -core::f32::consts::PI {
-            self.yaw_rad = self.yaw_rad.rem_euclid(core::f32::consts::TAU);
-            if self.yaw_rad > core::f32::consts::PI {
-                self.yaw_rad -= core::f32::consts::TAU;
-            }
-        }
+        self.yaw_rad = wrap_angle_pi(self.yaw_rad);
+        self.prev_yaw_rad = wrap_angle_pi(self.prev_yaw_rad);
         self.pitch_rad = self.pitch_rad.clamp(-max_pitch, max_pitch);
+        self.prev_pitch_rad = self.prev_pitch_rad.clamp(-max_pitch, max_pitch);
     }
 
     /// Applies sub-frame coalesced Q24.8 mouse pixel deltas immediately on EVERY render frame
-    /// (120Hz/240Hz) so mouse look never suffers 60Hz tick quantization. Mouse deltas are
-    /// inherently frame-rate-independent (no `render_dt` scaling).
+    /// (120Hz/240Hz) to BOTH `prev` and `curr` orientation endpoints so mouse look remains
+    /// zero-latency without interfering with `alpha`-interpolated fixed-tick gamepad stick deltas.
     pub fn apply_mouse_look(&mut self, dx_px: f32, dy_px: f32) {
         const MOUSE_SENS_RAD_PER_PX: f32 = 0.0022;
-        self.yaw_rad -= dx_px * MOUSE_SENS_RAD_PER_PX;
-        self.pitch_rad -= dy_px * MOUSE_SENS_RAD_PER_PX;
-        self.wrap_yaw_and_clamp_pitch();
+        let max_pitch = 88.5f32.to_radians();
+        let dyaw = if dx_px.is_finite() {
+            -dx_px * MOUSE_SENS_RAD_PER_PX
+        } else {
+            0.0
+        };
+        let dpitch = if dy_px.is_finite() {
+            -dy_px * MOUSE_SENS_RAD_PER_PX
+        } else {
+            0.0
+        };
+        self.yaw_rad = wrap_angle_pi(self.yaw_rad + dyaw);
+        self.prev_yaw_rad = wrap_angle_pi(self.prev_yaw_rad + dyaw);
+        let next_pitch = (self.pitch_rad + dpitch).clamp(-max_pitch, max_pitch);
+        let applied_dpitch = next_pitch - self.pitch_rad;
+        self.pitch_rad = next_pitch;
+        self.prev_pitch_rad = (self.prev_pitch_rad + applied_dpitch).clamp(-max_pitch, max_pitch);
     }
 
-    /// Integrates gamepad right-stick angular look velocity strictly at fixed 60 Hz `dt`
-    /// so 60 Hz vs 120 Hz frame rates and lag spikes (`<= 3` substeps) stay bit-exact deterministic
-    /// and never suffer 5x stall over-rotation.
+    /// Integrates gamepad right-stick angular look velocity strictly at fixed 60 Hz `dt`,
+    /// snapshotting `prev_{yaw,pitch}` before integrating so `interpolated_orientation(alpha)`
+    /// smoothly bridges 120 Hz / 240 Hz display frames while keeping `curr` bit-exact deterministic.
     pub fn step_fixed_stick_look(&mut self, rx_axis: f32, ry_axis: f32, dt: f32) {
         const STICK_SENS_RAD_PER_SEC: f32 = 2.6;
+        self.prev_yaw_rad = self.yaw_rad;
+        self.prev_pitch_rad = self.pitch_rad;
         self.yaw_rad -= rx_axis * STICK_SENS_RAD_PER_SEC * dt;
         self.pitch_rad -= ry_axis * STICK_SENS_RAD_PER_SEC * dt;
         self.wrap_yaw_and_clamp_pitch();
@@ -382,8 +432,67 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
         wasm_memory_pages: u32,
     ) -> u32 {
+        self.step_frame_internal(
+            dt_seconds,
+            input,
+            aosoa,
+            arena,
+            render_header,
+            render_instances,
+            render_buckets,
+            audio_outbox,
+            wasm_memory_pages,
+            false,
+        )
+    }
+
+    /// Same as `step_frame`, preserving any pre-populated `audio_outbox` packets (used by lazy
+    /// auto-init in `sim_step_frame` so the 24 seeded `AUDIO_OP_PLAY_VOICE` beacons are never lost).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_frame_preserving_outbox(
+        &mut self,
+        dt_seconds: f32,
+        input: &mut InputFrameState,
+        aosoa: &mut AoSoAWorld,
+        arena: &mut FrameBumpArena,
+        render_header: &mut RenderFrameHeader,
+        render_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
+        render_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+        audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
+        wasm_memory_pages: u32,
+    ) -> u32 {
+        self.step_frame_internal(
+            dt_seconds,
+            input,
+            aosoa,
+            arena,
+            render_header,
+            render_instances,
+            render_buckets,
+            audio_outbox,
+            wasm_memory_pages,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_frame_internal(
+        &mut self,
+        dt_seconds: f32,
+        input: &mut InputFrameState,
+        aosoa: &mut AoSoAWorld,
+        arena: &mut FrameBumpArena,
+        render_header: &mut RenderFrameHeader,
+        render_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
+        render_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+        audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
+        wasm_memory_pages: u32,
+        preserve_outbox: bool,
+    ) -> u32 {
         arena.reset();
-        self.acoustics.begin_frame_outbox();
+        if !preserve_outbox {
+            self.acoustics.begin_frame_outbox();
+        }
 
         let safe_dt = if dt_seconds.is_finite() && dt_seconds >= 0.0 {
             (dt_seconds as f64).min(MAX_ACCUM_FRAME_TIME_S)
@@ -410,10 +519,16 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
 
         self.camera.apply_mouse_look(dx_px, dy_px);
 
-        // Edge-detect analog right trigger as `ACTION_PRIMARY_FIRE`
+        // Edge-detect analog right trigger as `ACTION_PRIMARY_FIRE`, guarded against double-firing
+        // when the gamepad transport already latched or holds `ACTION_PRIMARY_FIRE`.
         let trigger_now = r2 > 0.45;
-        if trigger_now && !self.camera.trigger_was_held {
-            self.pending_pressed_latch |= 1u64 << ACTION_PRIMARY_FIRE;
+        let primary_fire_bit = 1u64 << ACTION_PRIMARY_FIRE;
+        if trigger_now
+            && !self.camera.trigger_was_held
+            && (self.pending_pressed_latch & primary_fire_bit) == 0
+            && (input.buttons_held & primary_fire_bit) == 0
+        {
+            self.pending_pressed_latch |= primary_fire_bit;
         }
         self.camera.trigger_was_held = trigger_now;
 
@@ -422,6 +537,11 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         let mut steps_taken = 0u32;
 
         while self.accumulator_s >= FIXED_DT_F64 && steps_taken < MAX_SIM_STEPS_PER_FRAME {
+            if steps_taken == 0 {
+                // Reserve `outbox[base..base+2]` for `SET_LISTENER_POS`/`SET_LISTENER_ROT` ahead
+                // of any tick-emitted `PLAY_VOICE` / `STOP_VOICE` events.
+                self.acoustics.reserve_listener_slots(audio_outbox);
+            }
             self.step_fixed_60hz_tick(input.buttons_held, lx, ly, rx, ry, aosoa, audio_outbox);
             self.accumulator_s -= FIXED_DT_F64;
             steps_taken += 1;
@@ -435,7 +555,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         self.frame_count = self.frame_count.wrapping_add(1);
         let interp_alpha = ((self.accumulator_s / FIXED_DT_F64) as f32).clamp(0.0, 0.999_999);
         let listener_pos = self.camera.interpolated_pos(interp_alpha);
-        let listener_rot = self.camera.orientation();
+        let listener_rot = self.camera.interpolated_orientation(interp_alpha);
 
         // Emit coalesced listener & spatial voice updates ONCE per render frame so lag-spike
         // multi-substep frames never emit 3x redundant updates or overflow Mode B 128-packet batches!
@@ -540,7 +660,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         wasm_memory_pages: u32,
     ) {
         let cam_pos = self.camera.interpolated_pos(interp_alpha);
-        let cam_rot = self.camera.orientation();
+        let cam_rot = self.camera.interpolated_orientation(interp_alpha);
         // `3.5m` shadow padding retains near-frustum off-screen shadow casters
         let frustum = FrustumPlanes::from_camera(
             cam_pos,

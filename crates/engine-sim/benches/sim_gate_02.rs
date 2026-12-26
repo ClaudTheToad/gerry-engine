@@ -34,7 +34,7 @@ fn bench_gate_02_50k_world(c: &mut Criterion) {
     // 2. Even 120 Hz Interpolation-Only Display Frame (`0` physics ticks, SIMD 6-Plane Cull + `nlerp` Compact)
     group.bench_function("even_120hz_cull_and_nlerp_only_50k", |b| {
         b.iter(|| {
-            // `0.0001s` keeps accumulator < `1/60s` across iterations, measuring pure presentation pass
+            // `0.0` keeps accumulator < `1/60s` across iterations, measuring pure presentation pass
             let pkts = sim_step_frame(black_box(0.0));
             black_box((pkts, sim_visible_instance_count()))
         });

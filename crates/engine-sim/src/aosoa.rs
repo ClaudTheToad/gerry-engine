@@ -221,40 +221,15 @@ impl AoSoAWorld {
     /// Allocates and initializes an empty `AoSoAWorld` (with `-inf` inactive sentinels,
     /// identity transforms, and canonical cohort table) directly on the heap without
     /// overflowing 1 MiB Windows/Wasm call stacks.
+    ///
+    /// Note: `AoSoAWorld` (`~4.3 MiB`) intentionally does NOT implement `Default` or a public
+    /// by-value `new()` constructor so callers cannot accidentally stage `4.3 MiB` on a 1 MiB
+    /// Windows/Wasm call stack. Use `AoSoAWorld::zeroed()` strictly inside `static` `.bss` items
+    /// (followed by `.clear()`), or `AoSoAWorld::boxed_initialized()` for heap allocation.
     pub fn boxed_initialized() -> Box<Self> {
         let mut world = Self::boxed_zeroed();
         world.clear();
         world
-    }
-
-    pub const fn new() -> Self {
-        let mut cohorts = [CohortArchetype {
-            mesh_id: 0,
-            material_id: 0,
-        }; WORLD_COHORT_BUCKETS];
-        let mut i = 0;
-        while i < WORLD_COHORT_BUCKETS {
-            // 4 base procedural PBR meshes (0=Crate, 1=Sphere, 2=Capsule/Drone, 3=Crystal/Projectile)
-            // paired across 8 distinct PBR material variants = 32 instanced draw buckets.
-            cohorts[i] = CohortArchetype {
-                mesh_id: (i as u32) & 0x3,
-                material_id: (i as u32) >> 2,
-            };
-            i += 1;
-        }
-
-        Self {
-            bounds: [SpatialBoundsChunk4::inactive(); WORLD_MAX_CHUNKS4],
-            transforms: [KinematicsTransformChunk4::identity(); WORLD_MAX_CHUNKS4],
-            motion: [MotionChunk4::zeroed(); WORLD_MAX_CHUNKS4],
-            entity_bucket: [0u8; WORLD_MAX_ENTITIES],
-            base_radius: [0.5f32; WORLD_MAX_ENTITIES],
-            cohorts,
-            mask_active: HiBitSet64::new(),
-            mask_renderable: HiBitSet64::new(),
-            mask_tier_b_crowd: HiBitSet64::new(),
-            mask_tier_b_ballistic: HiBitSet64::new(),
-        }
     }
 
     pub fn clear(&mut self) {
@@ -414,7 +389,8 @@ impl AoSoAWorld {
         t.prev_qw[lane] = t.curr_qw[lane];
     }
 
-    /// Writes a newly solved current pose (`pos`, `quat`) for an awake entity.
+    /// Writes a newly solved current pose (`pos`, `quat`) for an awake entity,
+    /// guarding against non-finite solver blowups (`NaN`/`Inf`) and unnormalized quaternions.
     #[inline(always)]
     pub fn write_awake_pose(
         &mut self,
@@ -427,6 +403,22 @@ impl AoSoAWorld {
         if idx >= WORLD_MAX_ENTITIES {
             return;
         }
+        if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+            return;
+        }
+        let q_len_sq =
+            quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3];
+        let safe_quat = if q_len_sq.is_finite() && q_len_sq > 1.0e-12 {
+            let inv = 1.0 / q_len_sq.sqrt();
+            [quat[0] * inv, quat[1] * inv, quat[2] * inv, quat[3] * inv]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        let safe_pad = if speed_pad.is_finite() {
+            speed_pad.max(0.0)
+        } else {
+            0.0
+        };
         let chunk = idx >> 2;
         let lane = idx & 3;
         let b = &mut self.bounds[chunk];
@@ -434,16 +426,17 @@ impl AoSoAWorld {
         b.curr_py[lane] = pos[1];
         b.curr_pz[lane] = pos[2];
         if b.bound_radius_padded[lane] >= 0.0 {
-            b.bound_radius_padded[lane] = self.base_radius[idx] + speed_pad;
+            b.bound_radius_padded[lane] = self.base_radius[idx] + safe_pad;
         }
         let t = &mut self.transforms[chunk];
-        t.curr_qx[lane] = quat[0];
-        t.curr_qy[lane] = quat[1];
-        t.curr_qz[lane] = quat[2];
-        t.curr_qw[lane] = quat[3];
+        t.curr_qx[lane] = safe_quat[0];
+        t.curr_qy[lane] = safe_quat[1];
+        t.curr_qz[lane] = safe_quat[2];
+        t.curr_qw[lane] = safe_quat[3];
     }
 
-    /// Teleports an entity cleanly (e.g. recycled player projectile) so `prev == curr` (no lerp streak!).
+    /// Teleports an entity cleanly (e.g. recycled player projectile) so `prev == curr` (no lerp streak!),
+    /// sanitizing non-finite `pos` or degenerate `quat` inputs.
     #[inline]
     pub fn teleport_entity(
         &mut self,
@@ -456,29 +449,42 @@ impl AoSoAWorld {
         if idx >= WORLD_MAX_ENTITIES {
             return;
         }
+        let safe_pos = [
+            if pos[0].is_finite() { pos[0] } else { 0.0 },
+            if pos[1].is_finite() { pos[1] } else { 0.0 },
+            if pos[2].is_finite() { pos[2] } else { 0.0 },
+        ];
+        let q_len_sq =
+            quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3];
+        let safe_quat = if q_len_sq.is_finite() && q_len_sq > 1.0e-12 {
+            let inv = 1.0 / q_len_sq.sqrt();
+            [quat[0] * inv, quat[1] * inv, quat[2] * inv, quat[3] * inv]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
         let chunk = idx >> 2;
         let lane = idx & 3;
         let b = &mut self.bounds[chunk];
-        b.curr_px[lane] = pos[0];
-        b.curr_py[lane] = pos[1];
-        b.curr_pz[lane] = pos[2];
+        b.curr_px[lane] = safe_pos[0];
+        b.curr_py[lane] = safe_pos[1];
+        b.curr_pz[lane] = safe_pos[2];
         b.bound_radius_padded[lane] = if renderable {
             self.base_radius[idx] + 0.5
         } else {
             INACTIVE_BOUND_RADIUS_SENTINEL
         };
         let t = &mut self.transforms[chunk];
-        t.prev_px[lane] = pos[0];
-        t.prev_py[lane] = pos[1];
-        t.prev_pz[lane] = pos[2];
-        t.prev_qx[lane] = quat[0];
-        t.prev_qy[lane] = quat[1];
-        t.prev_qz[lane] = quat[2];
-        t.prev_qw[lane] = quat[3];
-        t.curr_qx[lane] = quat[0];
-        t.curr_qy[lane] = quat[1];
-        t.curr_qz[lane] = quat[2];
-        t.curr_qw[lane] = quat[3];
+        t.prev_px[lane] = safe_pos[0];
+        t.prev_py[lane] = safe_pos[1];
+        t.prev_pz[lane] = safe_pos[2];
+        t.prev_qx[lane] = safe_quat[0];
+        t.prev_qy[lane] = safe_quat[1];
+        t.prev_qz[lane] = safe_quat[2];
+        t.prev_qw[lane] = safe_quat[3];
+        t.curr_qx[lane] = safe_quat[0];
+        t.curr_qy[lane] = safe_quat[1];
+        t.curr_qz[lane] = safe_quat[2];
+        t.curr_qw[lane] = safe_quat[3];
 
         if renderable {
             self.mask_renderable.insert(entity_id);
@@ -496,12 +502,5 @@ impl AoSoAWorld {
         let b = &self.bounds[idx >> 2];
         let lane = idx & 3;
         [b.curr_px[lane], b.curr_py[lane], b.curr_pz[lane]]
-    }
-}
-
-impl Default for AoSoAWorld {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
     }
 }

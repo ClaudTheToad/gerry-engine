@@ -128,6 +128,7 @@ pub fn build_static_scene_boxes() -> [StaticBoxColliderDesc; STATIC_SCENE_BOX_CO
 /// Result of a single acoustic raycast against the static occluder BVH.
 #[derive(Copy, Clone, Debug)]
 pub struct AcousticRayHit {
+    pub leaf_id: u32,
     pub toi: f32,
     pub absorption: f32,
     pub is_enclosure_wall: bool,
@@ -621,16 +622,54 @@ pub mod backend_3d {
             let handle = self.projectile_handles[slot];
             let entity_id = slot as u32;
 
+            let safe_origin = [
+                if origin[0].is_finite() {
+                    origin[0]
+                } else {
+                    0.0
+                },
+                if origin[1].is_finite() {
+                    origin[1]
+                } else {
+                    2.0
+                },
+                if origin[2].is_finite() {
+                    origin[2]
+                } else {
+                    0.0
+                },
+            ];
+            let safe_vel = [
+                if velocity[0].is_finite() {
+                    velocity[0]
+                } else {
+                    0.0
+                },
+                if velocity[1].is_finite() {
+                    velocity[1]
+                } else {
+                    0.0
+                },
+                if velocity[2].is_finite() {
+                    velocity[2]
+                } else {
+                    0.0
+                },
+            ];
+
             if let Some(rb) = self.bodies.get_mut(handle) {
-                rb.set_translation(Vector::new(origin[0], origin[1], origin[2]), true);
+                rb.set_translation(
+                    Vector::new(safe_origin[0], safe_origin[1], safe_origin[2]),
+                    true,
+                );
                 rb.set_rotation(Default::default(), true);
-                rb.set_linvel(Vector::new(velocity[0], velocity[1], velocity[2]), true);
+                rb.set_linvel(Vector::new(safe_vel[0], safe_vel[1], safe_vel[2]), true);
                 rb.set_angvel(Vector::ZERO, true);
                 rb.reset_forces(false);
                 rb.reset_torques(false);
                 rb.wake_up(true);
             }
-            aosoa.teleport_entity(entity_id, origin, [0.0, 0.0, 0.0, 1.0], true);
+            aosoa.teleport_entity(entity_id, safe_origin, [0.0, 0.0, 0.0, 1.0], true);
             entity_id
         }
 
@@ -641,7 +680,7 @@ pub mod backend_3d {
             dir_norm: [f32; 3],
             max_dist: f32,
         ) -> Option<AcousticRayHit> {
-            if max_dist <= 1.0e-4 {
+            if !max_dist.is_finite() || max_dist <= 1.0e-4 {
                 return None;
             }
             let ray = Ray::new(
@@ -658,6 +697,7 @@ pub mod backend_3d {
 
             let (_, _, absorption, is_enclosure_wall) = self.static_min_max[leaf_idx as usize];
             Some(AcousticRayHit {
+                leaf_id: leaf_idx,
                 toi,
                 absorption,
                 is_enclosure_wall,
@@ -1060,20 +1100,54 @@ pub mod backend_2d {
             let handle = self.projectile_handles[slot];
             let entity_id = slot as u32;
 
-            // Project 3D camera aim velocity onto the active 2D XY plane without losing
-            // forward speed along `-Z` (e.g. default `yaw = 0` fires `+X` across the 2D arena,
-            // while pure XY shots with `vz == 0` preserve `[vx, vy]` verbatim).
-            let horiz_speed = (velocity[0] * velocity[0] + velocity[2] * velocity[2]).sqrt();
-            let vx2 = if velocity[2].abs() < 1.0e-4 {
-                velocity[0]
-            } else if velocity[0].abs() >= 1.0e-3 {
-                horiz_speed.copysign(velocity[0])
+            let safe_origin = [
+                if origin[0].is_finite() {
+                    origin[0]
+                } else {
+                    0.0
+                },
+                if origin[1].is_finite() {
+                    origin[1]
+                } else {
+                    2.0
+                },
+                if origin[2].is_finite() {
+                    origin[2]
+                } else {
+                    0.0
+                },
+            ];
+            let safe_vel = [
+                if velocity[0].is_finite() {
+                    velocity[0]
+                } else {
+                    0.0
+                },
+                if velocity[1].is_finite() {
+                    velocity[1]
+                } else {
+                    0.0
+                },
+                if velocity[2].is_finite() {
+                    velocity[2]
+                } else {
+                    0.0
+                },
+            ];
+
+            // Project 3D camera aim velocity onto the active 2D XY plane without losing forward
+            // speed along `-Z` AND without a sign-flip discontinuity around `yaw == 0`:
+            // across the entire forward ±45° cone (`|vz| > |vx|`), `-Z` maps smoothly to `+X`,
+            // while lateral/pure-XY shots (`|vx| >= |vz|`) preserve `vx`'s sign verbatim.
+            let horiz_speed = (safe_vel[0] * safe_vel[0] + safe_vel[2] * safe_vel[2]).sqrt();
+            let vx2 = if safe_vel[0].abs() >= safe_vel[2].abs() {
+                horiz_speed.copysign(safe_vel[0])
             } else {
-                horiz_speed.copysign(-velocity[2])
+                horiz_speed.copysign(-safe_vel[2])
             };
-            let vy2 = velocity[1];
-            let spawn_x = origin[0];
-            let spawn_y = origin[1].max(0.5);
+            let vy2 = safe_vel[1];
+            let spawn_x = safe_origin[0];
+            let spawn_y = safe_origin[1].max(0.5);
 
             if let Some(rb) = self.bodies.get_mut(handle) {
                 rb.set_translation(Vector::new(spawn_x, spawn_y), true);
@@ -1099,7 +1173,7 @@ pub mod backend_2d {
             dir_norm: [f32; 3],
             max_dist: f32,
         ) -> Option<AcousticRayHit> {
-            if max_dist <= 1.0e-4 {
+            if !max_dist.is_finite() || max_dist <= 1.0e-4 {
                 return None;
             }
             let dxz_sq = dir_norm[0] * dir_norm[0] + dir_norm[2] * dir_norm[2];
@@ -1119,6 +1193,7 @@ pub mod backend_2d {
                 let (_, _, absorption, is_enclosure_wall) =
                     self.static_min_max_3d[leaf_idx as usize];
                 Some(AcousticRayHit {
+                    leaf_id: leaf_idx,
                     toi,
                     absorption,
                     is_enclosure_wall,
@@ -1134,6 +1209,7 @@ pub mod backend_2d {
                     if let Some(toi) = ray_intersect_aabb_3d(origin, dir_norm, min, max, best_toi) {
                         best_toi = toi;
                         hit = Some(AcousticRayHit {
+                            leaf_id,
                             toi,
                             absorption,
                             is_enclosure_wall,

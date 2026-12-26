@@ -172,10 +172,15 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
         rays_cast += 1;
         if let Some(hit) = physics.cast_acoustic_ray(r_orig.to_array(), r_dir.to_array(), r_len) {
             // If the listener itself is not embedded inside solid geometry (`center_not_embedded`),
-            // yet a lateral aperture offset started embedded inside an adjacent wall/doorway jamb
-            // (`toi <= 1e-4`), ignore that self-clipped offset even when `has_center == true` so
-            // standing beside a chamber wall while blocked by a pillar never falsely cuts reverb.
-            if center_not_embedded && hit.toi <= 1.0e-4 {
+            // yet a lateral aperture offset started embedded inside an *unrelated* adjacent wall/jamb
+            // (`toi <= 1e-4` and `hit.leaf_id != center_hit.leaf_id`), ignore that self-clipped
+            // offset so standing beside a chamber wall while blocked by a pillar never falsely cuts
+            // reverb — while preserving full occlusion when the lateral offset enters the *same*
+            // occluding wall slab at an oblique wall-hug angle!
+            if center_not_embedded
+                && hit.toi <= 1.0e-4
+                && center_hit.is_none_or(|ch| ch.leaf_id != hit.leaf_id)
+            {
                 continue;
             }
             lateral_hits += 1;
@@ -234,6 +239,9 @@ pub struct AcousticScheduler {
     last_tick_rays_cast: u32,
     one_shot_rover: usize,
     ray_rover: usize,
+    /// Reserved `[base, base+1]` slot pair written with `SET_LISTENER_POS` + `SET_LISTENER_ROT`
+    /// so listener pose always precedes tick-emitted `PLAY_VOICE`/`STOP_VOICE` packets.
+    listener_slot_base: Option<usize>,
 }
 
 impl Default for AcousticScheduler {
@@ -258,6 +266,7 @@ impl AcousticScheduler {
             last_tick_rays_cast: 0,
             one_shot_rover: 24,
             ray_rover: 0,
+            listener_slot_base: None,
         }
     }
 
@@ -270,11 +279,31 @@ impl AcousticScheduler {
         self.last_tick_rays_cast = 0;
         self.one_shot_rover = 24;
         self.ray_rover = 0;
+        self.listener_slot_base = None;
     }
 
     #[inline]
     pub fn begin_frame_outbox(&mut self) {
         self.outbox_count = 0;
+        self.listener_slot_base = None;
+    }
+
+    /// Reserves two contiguous outbox slots (`[base, base+1]`) at the head of the frame's tick
+    /// emissions so `SET_LISTENER_POS` and `SET_LISTENER_ROT` are stamped *ahead* of any
+    /// tick-emitted `PLAY_VOICE` / `STOP_VOICE` packets.
+    #[inline]
+    pub fn reserve_listener_slots(
+        &mut self,
+        outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
+    ) {
+        if self.listener_slot_base.is_none() && (self.outbox_count + 2) <= AUDIO_WASM_INBOX_CAPACITY
+        {
+            let base = self.outbox_count;
+            outbox[base] = AudioCommandPacket::nop();
+            outbox[base + 1] = AudioCommandPacket::nop();
+            self.outbox_count += 2;
+            self.listener_slot_base = Some(base);
+        }
     }
 
     #[inline]
@@ -609,6 +638,44 @@ impl AcousticScheduler {
         self.last_tick_rays_cast = rays_used;
     }
 
+    #[inline]
+    fn make_listener_packets(
+        tick: u32,
+        listener_pos: Vec3,
+        listener_rot: Quat,
+    ) -> (AudioCommandPacket, AudioCommandPacket) {
+        let pos_pkt = AudioCommandPacket {
+            opcode: AUDIO_OP_SET_LISTENER_POS,
+            bus_and_flags: 0,
+            voice_id: 0xFFFF,
+            asset_or_tick: tick,
+            payload: AudioCommandPayload {
+                voice: AudioVoiceSpatialPayload {
+                    pos_xyz: listener_pos.to_array(),
+                    gain_unorm16: 65535,
+                    pitch_q8_8: 0x0100,
+                    obstruction_unorm16: 0,
+                    occlusion_unorm16: 0,
+                    reverb_send_unorm16: 0,
+                    fade_samples_u16: 0,
+                },
+            },
+        };
+        let rot_pkt = AudioCommandPacket {
+            opcode: AUDIO_OP_SET_LISTENER_ROT,
+            bus_and_flags: 0,
+            voice_id: 0xFFFF,
+            asset_or_tick: tick,
+            payload: AudioCommandPayload {
+                rot: AudioListenerRotPayload {
+                    quat_xyzw: listener_rot.to_array(),
+                    _reserved: [0; 4],
+                },
+            },
+        };
+        (pos_pkt, rot_pkt)
+    }
+
     /// Emits only `SetListenerPos` + `SetListenerRot` (2 packets) on 120Hz+ interpolation-only
     /// display frames (`steps_taken == 0`) when the camera moved or rotated, keeping binaural
     /// head-tracking locked to the presentation frame rate.
@@ -619,41 +686,14 @@ impl AcousticScheduler {
         listener_rot: Quat,
         outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
     ) {
-        self.push_packet(
-            outbox,
-            AudioCommandPacket {
-                opcode: AUDIO_OP_SET_LISTENER_POS,
-                bus_and_flags: 0,
-                voice_id: 0xFFFF,
-                asset_or_tick: tick,
-                payload: AudioCommandPayload {
-                    voice: AudioVoiceSpatialPayload {
-                        pos_xyz: listener_pos.to_array(),
-                        gain_unorm16: 65535,
-                        pitch_q8_8: 0x0100,
-                        obstruction_unorm16: 0,
-                        occlusion_unorm16: 0,
-                        reverb_send_unorm16: 0,
-                        fade_samples_u16: 0,
-                    },
-                },
-            },
-        );
-        self.push_packet(
-            outbox,
-            AudioCommandPacket {
-                opcode: AUDIO_OP_SET_LISTENER_ROT,
-                bus_and_flags: 0,
-                voice_id: 0xFFFF,
-                asset_or_tick: tick,
-                payload: AudioCommandPayload {
-                    rot: AudioListenerRotPayload {
-                        quat_xyzw: listener_rot.to_array(),
-                        _reserved: [0; 4],
-                    },
-                },
-            },
-        );
+        let (pos_pkt, rot_pkt) = Self::make_listener_packets(tick, listener_pos, listener_rot);
+        if let Some(base) = self.listener_slot_base.take() {
+            outbox[base] = pos_pkt;
+            outbox[base + 1] = rot_pkt;
+        } else {
+            self.push_packet(outbox, pos_pkt);
+            self.push_packet(outbox, rot_pkt);
+        }
     }
 
     /// Emits `SetListenerPos`, `SetListenerRot`, and coalesced `UpdateVoiceSpatial` packets
