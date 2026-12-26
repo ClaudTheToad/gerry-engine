@@ -88,6 +88,7 @@ export interface EngineBootstrapHandle {
   requestMetrics(): Promise<EngineRuntimeMetrics>;
   resumeAudio(): Promise<void>;
   setPaused(paused: boolean): void;
+  toggleHud(): void;
   setBusGain(busId: number, linearGain: number): void;
   dispose(): Promise<void>;
 }
@@ -122,19 +123,43 @@ function createSilentFallbackAudioTransport(useSab: boolean): SilentFallbackAudi
   };
 }
 
+const DOCUMENT_FILE_EXT_RE = /\.(?:html?|xhtml|php|aspx?)$/i;
+
+function normalizeDirectoryHref(rawHref: string): string {
+  const url = new URL(rawHref);
+  url.search = '';
+  url.hash = '';
+  const lastSeg = url.pathname.slice(url.pathname.lastIndexOf('/') + 1);
+  if (DOCUMENT_FILE_EXT_RE.test(lastSeg)) {
+    url.pathname = url.pathname.slice(0, url.pathname.lastIndexOf('/') + 1);
+  } else if (!url.pathname.endsWith('/')) {
+    url.pathname = `${url.pathname}/`;
+  }
+  return url.href;
+}
+
 /**
- * Resolves a base-aware absolute Wasm directory URL safe for subpath deployments (e.g. GitHub Pages)
+ * Resolves a base-aware absolute Wasm directory URL safe for subpath deployments
+ * (including repo subpaths with dots like `/3.engine` without a trailing slash)
  * and Dedicated Workers bundled under `/assets/`.
  */
-export function resolveWasmBaseUrl(win: Window, explicit?: string): string {
+export function resolveWasmBaseUrl(
+  win: Window,
+  explicit?: string,
+  baseUrl?: string,
+): string {
   const originHref = win.location?.href ?? 'http://localhost/';
+  const pageDirHref = normalizeDirectoryHref(originHref);
   if (explicit) {
-    return new URL(explicit, originHref).href.replace(/\/+$/, '');
+    return new URL(explicit, pageDirHref).href.replace(/\/+$/, '');
   }
   const viteBase =
-    (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? './';
-  const baseHref = new URL(viteBase, originHref).href;
-  return new URL('wasm', baseHref).href.replace(/\/+$/, '');
+    baseUrl ??
+    (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ??
+    './';
+  const resolvedBase = new URL(viteBase, pageDirHref).href;
+  const baseDirHref = resolvedBase.endsWith('/') ? resolvedBase : `${resolvedBase}/`;
+  return new URL('wasm', baseDirHref).href.replace(/\/+$/, '');
 }
 
 /**
@@ -173,8 +198,11 @@ export async function bootstrapEngine(
     (win as { crossOriginIsolated?: boolean }).crossOriginIsolated &&
       typeof SharedArrayBuffer !== 'undefined',
   );
+  const hasOffscreenCanvas = typeof OffscreenCanvas !== 'undefined';
+  const hasWorker = typeof Worker !== 'undefined';
   const canTransferOffscreen = typeof canvas.transferControlToOffscreen === 'function';
-  const useModeA = isIsolated && !forceModeB && canTransferOffscreen;
+  const useModeA =
+    isIsolated && !forceModeB && hasOffscreenCanvas && hasWorker && canTransferOffscreen;
   const hostMode: EngineHostMode = useModeA ? 'worker-sab' : 'main-fallback';
 
   // 1. Initialize AudioEngineHost (`AudioContext` + `#![no_std]` `AudioWorkletNode`) on Main Thread
@@ -189,7 +217,11 @@ export async function bootstrapEngine(
       forceTransferableFallback: !useModeA,
     });
     audioTransport = audioHost.transport;
-  } catch {
+  } catch (err) {
+    console.warn(
+      '[3.engine] AudioEngineHost initialization failed; continuing with silent audio transport:',
+      err,
+    );
     silentAudioFallback = createSilentFallbackAudioTransport(useModeA);
     audioTransport = silentAudioFallback.transport;
   }
@@ -224,15 +256,22 @@ export async function bootstrapEngine(
   let nextMetricsReqId = 1;
   const pendingMetrics = new Map<
     number,
-    { resolve: (m: EngineRuntimeMetrics) => void; reject: (err: Error) => void }
+    {
+      resolve: (m: EngineRuntimeMetrics) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
   >();
 
   const rejectAllPendingMetrics = (err: Error): void => {
     for (const [, waiter] of pendingMetrics) {
+      clearTimeout(waiter.timer);
       waiter.reject(err);
     }
     pendingMetrics.clear();
   };
+
+  let syncGamepadLoopState = (): void => {};
 
   const setEnginePaused = (paused: boolean): void => {
     pointerKeyboard.setUiInputCaptured(paused);
@@ -250,6 +289,16 @@ export async function bootstrapEngine(
     } else if (mainThreadCore) {
       mainThreadCore.setPaused(paused);
     }
+    syncGamepadLoopState();
+  };
+
+  const toggleEngineHud = (): void => {
+    if (worker) {
+      const msg: WorkerIncomingMessage = { type: 'TOGGLE_HUD' };
+      worker.postMessage(msg);
+    } else if (mainThreadCore) {
+      mainThreadCore.toggleHud();
+    }
   };
 
   const setEngineBusGain = (busId: number, linearGain: number): void => {
@@ -261,11 +310,24 @@ export async function bootstrapEngine(
     }
   };
 
+  const initialSimdTier: EngineSimdTier =
+    !forceSimd128 && supportsWasmRelaxedSimd() ? 'relaxed-simd' : 'simd128';
+  let negotiatedBackend: RenderBackendKind = forceWebGL ? 'webgl2' : 'webgpu';
+  let negotiatedSimd: EngineSimdTier = initialSimdTier;
+
   const pointerKeyboard = new PointerKeyboardController({
     transport: inputTransport,
     keybinds,
     onPauseToggleRequested: () => {
       uiOverlay.togglePause();
+    },
+    onDebugOverlayToggleRequested: () => {
+      toggleEngineHud();
+    },
+    onPointerLockLost: () => {
+      if (!uiOverlay.isPaused()) {
+        uiOverlay.pause();
+      }
     },
   });
   pointerKeyboard.attach(win, canvas);
@@ -276,17 +338,26 @@ export async function bootstrapEngine(
       uiOverlay.togglePause();
     },
   });
-  const webHidDualSense = new WebHidDualSenseModule(inputTransport);
 
-  const initialSimdTier: EngineSimdTier =
-    !forceSimd128 && supportsWasmRelaxedSimd() ? 'relaxed-simd' : 'simd128';
+  const webHidDualSense = new WebHidDualSenseModule(inputTransport, undefined, {
+    onDisconnect: () => {
+      uiOverlay.updatePlatformStatus({
+        graphicsBackend: negotiatedBackend,
+        threadingMode:
+          hostMode === 'worker-sab' ? 'mode-a-worker-sab' : 'mode-b-mainthread-fallback',
+        simdTier: negotiatedSimd,
+        webHidAvailable: webHidDualSense.isSupported(),
+        webHidConnected: false,
+      });
+    },
+  });
 
   const uiOverlay = new EngineUiOverlay({
     mountNode: uiMount,
     keybinds,
     initialPaused: false,
     initialStatus: {
-      graphicsBackend: forceWebGL ? 'webgl2' : 'webgpu',
+      graphicsBackend: negotiatedBackend,
       threadingMode:
         hostMode === 'worker-sab' ? 'mode-a-worker-sab' : 'mode-b-mainthread-fallback',
       simdTier: initialSimdTier,
@@ -304,39 +375,59 @@ export async function bootstrapEngine(
   const initCssW = Math.max(1, Math.round(rect.width || canvas.clientWidth || 1280));
   const initCssH = Math.max(1, Math.round(rect.height || canvas.clientHeight || 720));
 
-  let negotiatedBackend: RenderBackendKind = 'webgpu';
-  let negotiatedSimd: EngineSimdTier = initialSimdTier;
+  // 4. Boot either Mode A (Dedicated Engine Worker + OffscreenCanvas) or Mode B (Main Thread),
+  //    rolling back all allocated resources cleanly if boot fails.
+  try {
+    if (useModeA) {
+      const offscreen = canvas.transferControlToOffscreen();
+      worker = new Worker(new URL('./engine.worker.ts', import.meta.url), {
+        type: 'module',
+        name: '3engine-sim-render-worker',
+      });
 
-  // 4. Boot either Mode A (Dedicated Engine Worker + OffscreenCanvas) or Mode B (Main Thread)
-  if (useModeA) {
-    const offscreen = canvas.transferControlToOffscreen();
-    worker = new Worker(new URL('./engine.worker.ts', import.meta.url), {
-      type: 'module',
-      name: '3engine-sim-render-worker',
-    });
-
-    let bootSettled = false;
-    const readyPromise = new Promise<{
-      backend: RenderBackendKind;
-      simdTier: EngineSimdTier;
-    }>((resolve, reject) => {
-      if (!worker) return;
-      worker.onmessage = (ev: MessageEvent<WorkerOutgoingMessage>): void => {
-        const data = ev.data;
-        if (data.type === 'READY') {
-          bootSettled = true;
-          resolve({ backend: data.backend, simdTier: data.simdTier });
-        } else if (data.type === 'METRICS') {
-          const waiter = pendingMetrics.get(data.requestId);
-          if (waiter) {
-            pendingMetrics.delete(data.requestId);
-            waiter.resolve(data.metrics);
+      let bootSettled = false;
+      const readyPromise = new Promise<{
+        backend: RenderBackendKind;
+        simdTier: EngineSimdTier;
+      }>((resolve, reject) => {
+        if (!worker) return;
+        worker.onmessage = (ev: MessageEvent<WorkerOutgoingMessage>): void => {
+          const data = ev.data;
+          if (data.type === 'READY') {
+            bootSettled = true;
+            resolve({ backend: data.backend, simdTier: data.simdTier });
+          } else if (data.type === 'METRICS') {
+            const waiter = pendingMetrics.get(data.requestId);
+            if (waiter) {
+              clearTimeout(waiter.timer);
+              pendingMetrics.delete(data.requestId);
+              waiter.resolve(data.metrics);
+            }
+          } else if (data.type === 'DISPOSED') {
+            workerDisposedResolve?.();
+            workerDisposedResolve = null;
+          } else if (data.type === 'ERROR') {
+            const err = new Error(data.message);
+            if (data.requestId !== undefined) {
+              const waiter = pendingMetrics.get(data.requestId);
+              if (waiter) {
+                clearTimeout(waiter.timer);
+                pendingMetrics.delete(data.requestId);
+                waiter.reject(err);
+              }
+              return;
+            }
+            rejectAllPendingMetrics(err);
+            if (!bootSettled) {
+              bootSettled = true;
+              reject(err);
+            } else {
+              reportRuntimeError(err);
+            }
           }
-        } else if (data.type === 'DISPOSED') {
-          workerDisposedResolve?.();
-          workerDisposedResolve = null;
-        } else if (data.type === 'ERROR') {
-          const err = new Error(data.message);
+        };
+        worker.onerror = (ev) => {
+          const err = new Error(ev.message || 'Engine Worker uncaught error');
           rejectAllPendingMetrics(err);
           if (!bootSettled) {
             bootSettled = true;
@@ -344,65 +435,90 @@ export async function bootstrapEngine(
           } else {
             reportRuntimeError(err);
           }
-        }
-      };
-      worker.onerror = (ev) => {
-        const err = new Error(ev.message || 'Engine Worker uncaught error');
-        rejectAllPendingMetrics(err);
-        if (!bootSettled) {
-          bootSettled = true;
-          reject(err);
-        } else {
-          reportRuntimeError(err);
-        }
-      };
-    });
+        };
+        worker.onmessageerror = () => {
+          const err = new Error('Engine Worker message deserialization failed (onmessageerror)');
+          rejectAllPendingMetrics(err);
+          if (!bootSettled) {
+            bootSettled = true;
+            reject(err);
+          } else {
+            reportRuntimeError(err);
+          }
+        };
+      });
 
-    const initMsg: WorkerIncomingMessage = {
-      type: 'INIT',
-      canvas: offscreen,
-      width: initCssW,
-      height: initCssH,
-      pixelRatio: dpr,
-      inputSab: inputTransport.buffer as SharedArrayBuffer,
-      audioRingSab: audioTransport.sharedRingBuffer,
-      simWasmBaseUrl: wasmBaseUrl,
-      forceSimd128,
-      forceWebGL,
-      quality,
-      enablePostProcessing,
-      enableHud,
-    };
-    worker.postMessage(initMsg, [offscreen]);
+      const initMsg: WorkerIncomingMessage = {
+        type: 'INIT',
+        canvas: offscreen,
+        width: initCssW,
+        height: initCssH,
+        pixelRatio: dpr,
+        inputSab: inputTransport.buffer as SharedArrayBuffer,
+        audioRingSab: audioTransport.sharedRingBuffer,
+        simWasmBaseUrl: wasmBaseUrl,
+        forceSimd128,
+        forceWebGL,
+        quality,
+        enablePostProcessing,
+        enableHud,
+      };
+      // Transfer exclusive SPSC SAB producer ownership to `engine.worker.ts` BEFORE posting `INIT`,
+      // so Main Thread AudioContext resume/statechange can never race writes to SAB `head`.
+      audioHost?.detachSabProducer();
+      if (audioTransport instanceof SabSpscAudioTransport) {
+        audioTransport.detachProducer();
+      }
+      worker.postMessage(initMsg, [offscreen]);
 
-    const ready = await readyPromise;
-    negotiatedBackend = ready.backend;
-    negotiatedSimd = ready.simdTier;
-  } else {
-    mainThreadCore = new EngineRuntimeCore({
-      canvas,
-      width: initCssW,
-      height: initCssH,
-      pixelRatio: dpr,
-      inputTransport,
-      audioTransport,
-      hostMode: 'main-fallback',
-      simWasmBaseUrl: wasmBaseUrl,
-      forceSimd128,
-      forceWebGL,
-      quality,
-      enablePostProcessing,
-      enableHud,
-      onBeforeFrame: () => {
-        if (!uiOverlay.isPaused()) {
-          gamepadPoller.poll();
-        }
-      },
-      onRuntimeError: reportRuntimeError,
-    });
-    negotiatedBackend = await mainThreadCore.init();
-    negotiatedSimd = mainThreadCore.simdTier;
-    mainThreadCore.startLoop();
+      const ready = await readyPromise;
+      negotiatedBackend = ready.backend;
+      negotiatedSimd = ready.simdTier;
+    } else {
+      mainThreadCore = new EngineRuntimeCore({
+        canvas,
+        width: initCssW,
+        height: initCssH,
+        pixelRatio: dpr,
+        inputTransport,
+        audioTransport,
+        hostMode: 'main-fallback',
+        simWasmBaseUrl: wasmBaseUrl,
+        forceSimd128,
+        forceWebGL,
+        quality,
+        enablePostProcessing,
+        enableHud,
+        onBeforeFrame: () => {
+          gamepadPoller.poll(uiOverlay.isPaused());
+        },
+        onRuntimeError: reportRuntimeError,
+      });
+      negotiatedBackend = await mainThreadCore.init();
+      negotiatedSimd = mainThreadCore.simdTier;
+      mainThreadCore.startLoop();
+    }
+  } catch (bootErr) {
+    pointerKeyboard.detach();
+    await webHidDualSense.disconnect();
+    uiOverlay.dispose();
+    if (worker) {
+      worker.terminate();
+      worker = null;
+    }
+    if (mainThreadCore) {
+      await mainThreadCore.dispose().catch(() => {});
+      mainThreadCore = null;
+    }
+    if (silentAudioFallback) {
+      silentAudioFallback.close();
+      silentAudioFallback = null;
+    }
+    if (audioHost) {
+      await audioHost.close().catch(() => {});
+      audioHost = null;
+    }
+    throw bootErr;
   }
 
   uiOverlay.updatePlatformStatus({
@@ -422,10 +538,21 @@ export async function bootstrapEngine(
   let lastDpr = dpr;
   let resizeObserver: ResizeObserver | null = null;
 
-  const dispatchViewportResize = (cssW: number, cssH: number, nextDpr: number): void => {
-    const safeW = Math.max(1, Math.round(cssW));
-    const safeH = Math.max(1, Math.round(cssH));
-    if (safeW === lastCssW && safeH === lastCssH && nextDpr === lastDpr) return;
+  const dispatchViewportResize = (
+    cssW: number,
+    cssH: number,
+    nextDpr: number,
+    exactFractionalCss = false,
+  ): void => {
+    const safeW = exactFractionalCss ? Math.max(1, cssW) : Math.max(1, Math.round(cssW));
+    const safeH = exactFractionalCss ? Math.max(1, cssH) : Math.max(1, Math.round(cssH));
+    if (
+      Math.abs(safeW - lastCssW) < 1e-4 &&
+      Math.abs(safeH - lastCssH) < 1e-4 &&
+      nextDpr === lastDpr
+    ) {
+      return;
+    }
     lastCssW = safeW;
     lastCssH = safeH;
     lastDpr = nextDpr;
@@ -451,6 +578,7 @@ export async function bootstrapEngine(
       const curDpr = Math.min(2, rawDpr);
       let cssW = lastCssW;
       let cssH = lastCssH;
+      let exactFractional = false;
 
       const deviceBox = Array.isArray(entry.devicePixelContentBoxSize)
         ? entry.devicePixelContentBoxSize[0]
@@ -460,8 +588,10 @@ export async function bootstrapEngine(
         : (entry.contentBoxSize as unknown as ResizeObserverSize | undefined);
 
       if (deviceBox && deviceBox.inlineSize > 0 && deviceBox.blockSize > 0) {
-        cssW = deviceBox.inlineSize / rawDpr;
-        cssH = deviceBox.blockSize / rawDpr;
+        // Preserve exact physical pixel counts at 125%/150% fractional Windows DPR without double-rounding blur
+        cssW = (deviceBox.inlineSize + 1e-4) / rawDpr;
+        cssH = (deviceBox.blockSize + 1e-4) / rawDpr;
+        exactFractional = true;
       } else if (contentBox && contentBox.inlineSize > 0 && contentBox.blockSize > 0) {
         cssW = contentBox.inlineSize;
         cssH = contentBox.blockSize;
@@ -470,7 +600,7 @@ export async function bootstrapEngine(
         cssH = entry.contentRect.height;
       }
 
-      dispatchViewportResize(cssW, cssH, curDpr);
+      dispatchViewportResize(cssW, cssH, curDpr, exactFractional);
     });
     try {
       resizeObserver.observe(canvas, { box: 'device-pixel-content-box' });
@@ -500,7 +630,38 @@ export async function bootstrapEngine(
   };
   watchDevicePixelRatio();
 
-  // 5b. Tab visibility lifecycle: suspend audio & reset worker/core dt accumulator on hide/show
+  // 6. Main-Thread Gamepad Poll Loop:
+  //    - Active in Mode A whenever `!document.hidden` (passes `uiOverlay.isPaused()` so Start unpauses!)
+  //    - Active in Mode B ONLY while paused & `!document.hidden` (active Mode B polls in `onBeforeFrame`)
+  //    - Suspended completely while `document.hidden` (zero background rAF spin!)
+  let disposed = false;
+  let gamepadRafId = 0;
+
+  const shouldRunStandaloneGamepadLoop = (): boolean =>
+    !disposed && !win.document.hidden && (useModeA || uiOverlay.isPaused());
+
+  const pollGamepadLoop = (): void => {
+    gamepadRafId = 0;
+    if (!shouldRunStandaloneGamepadLoop()) return;
+    gamepadPoller.poll(uiOverlay.isPaused());
+    if (shouldRunStandaloneGamepadLoop()) {
+      gamepadRafId = win.requestAnimationFrame(pollGamepadLoop);
+    }
+  };
+
+  syncGamepadLoopState = (): void => {
+    if (shouldRunStandaloneGamepadLoop()) {
+      if (!gamepadRafId) {
+        gamepadRafId = win.requestAnimationFrame(pollGamepadLoop);
+      }
+    } else if (gamepadRafId) {
+      win.cancelAnimationFrame(gamepadRafId);
+      gamepadRafId = 0;
+    }
+  };
+  syncGamepadLoopState();
+
+  // 5b. Tab visibility lifecycle: suspend audio, gamepad loop, & worker/core dt accumulator on hide/show
   const onVisibilityChange = (): void => {
     const hidden = Boolean(win.document.hidden);
     if (hidden) {
@@ -514,22 +675,9 @@ export async function bootstrapEngine(
     } else if (mainThreadCore) {
       mainThreadCore.setVisibilityHidden(hidden);
     }
+    syncGamepadLoopState();
   };
   win.document.addEventListener('visibilitychange', onVisibilityChange);
-
-  // 6. Lightweight Main-Thread Gamepad Poll Loop ONLY in Mode A (Mode B polls inside EngineRuntimeCore rAF!)
-  let gamepadPollActive = useModeA;
-  let gamepadRafId = 0;
-  if (useModeA) {
-    const pollGamepadLoop = (): void => {
-      if (!gamepadPollActive) return;
-      if (!uiOverlay.isPaused() && !win.document.hidden) {
-        gamepadPoller.poll();
-      }
-      gamepadRafId = win.requestAnimationFrame(pollGamepadLoop);
-    };
-    gamepadRafId = win.requestAnimationFrame(pollGamepadLoop);
-  }
 
   // 7. Canvas User Activation -> Raw Pointer Lock + AudioContext Resume
   const onCanvasClick = (): void => {
@@ -564,7 +712,11 @@ export async function bootstrapEngine(
       }
       const requestId = nextMetricsReqId++;
       return new Promise<EngineRuntimeMetrics>((resolve, reject) => {
-        pendingMetrics.set(requestId, { resolve, reject });
+        const timer = setTimeout(() => {
+          pendingMetrics.delete(requestId);
+          reject(new Error(`Timed out waiting for worker metrics response (requestId=${requestId})`));
+        }, 5_000);
+        pendingMetrics.set(requestId, { resolve, reject, timer });
         const msg: WorkerIncomingMessage = { type: 'REQUEST_METRICS', requestId };
         worker!.postMessage(msg);
       });
@@ -579,15 +731,15 @@ export async function bootstrapEngine(
         uiOverlay.resume();
       }
     },
+    toggleHud(): void {
+      toggleEngineHud();
+    },
     setBusGain(busId: number, linearGain: number): void {
       setEngineBusGain(busId, linearGain);
     },
     async dispose(): Promise<void> {
-      gamepadPollActive = false;
-      if (gamepadRafId) {
-        win.cancelAnimationFrame(gamepadRafId);
-        gamepadRafId = 0;
-      }
+      disposed = true;
+      syncGamepadLoopState();
       win.document.removeEventListener('visibilitychange', onVisibilityChange);
       cleanupDprWatch?.();
       cleanupDprWatch = null;

@@ -9,6 +9,10 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
     expect(TIER1_COMPOSITOR_CSS).toContain('contain: strict');
     expect(TIER1_COMPOSITOR_CSS).toContain('pointer-events: none');
     expect(TIER1_COMPOSITOR_CSS).toContain('display: none');
+    // Resume MUST snap immediately to display: none without a 140 ms allow-discrete exit hold over the swapchain
+    expect(TIER1_COMPOSITOR_CSS).toMatch(
+      /\.e3-pause-scrim\[data-open="false"\][\s\S]*?transition:\s*none;/,
+    );
     // Hard architectural ban: live backdrop-filter destroys 120 Hz WebGPU swapchain pacing
     expect(TIER1_COMPOSITOR_CSS.toLowerCase()).not.toContain('backdrop-filter');
   });
@@ -153,5 +157,56 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
     overlay2.dispose();
     expect(mount2.classList.contains('e3-ui-root')).toBe(false);
     expect(document.getElementById('e3-tier1-ui-styles')).toBeNull();
+  });
+
+  it('closes pause modal via Escape even if PauseMenu is rebound, restores rebind button focus, and updates aria-valuetext & aria-live announcements', () => {
+    document.body.innerHTML = '<div id="ui-a11y"></div>';
+    const mountNode = document.getElementById('ui-a11y')!;
+    const keybinds = new KeybindRegistry();
+    // Rebind PauseMenu away from Escape to KeyP
+    keybinds.rebindActionPrimary(InputAction.PauseMenu, 'KeyP');
+    expect(keybinds.resolveCode('Escape')).toBeUndefined();
+
+    const overlay = new EngineUiOverlay({ mountNode, keybinds });
+    overlay.pause();
+
+    // 1. aria-valuetext initializes & updates dynamically on range slider input
+    const combatSlider = mountNode.querySelector<HTMLInputElement>(
+      `input[data-bus-id="${AudioBusId.Combat}"]`,
+    )!;
+    expect(combatSlider.getAttribute('aria-valuetext')).toBe('90%');
+    combatSlider.value = '42';
+    combatSlider.dispatchEvent(new Event('input'));
+    expect(combatSlider.getAttribute('aria-valuetext')).toBe('42%');
+
+    // 2. Keybind remap announces status in aria-live="polite" region & restores focus to rebind button
+    const liveStatus = mountNode.querySelector('[aria-live="polite"]')!;
+    expect(liveStatus).not.toBeNull();
+
+    const jumpBtn = mountNode.querySelector<HTMLButtonElement>(
+      `button[data-rebind-action="${InputAction.Jump}"]`,
+    )!;
+    jumpBtn.click();
+    expect(liveStatus.textContent).toContain('Jump');
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyH', bubbles: true }));
+    expect(keybinds.resolveCode('KeyH')).toBe(InputAction.Jump);
+    expect(liveStatus.textContent).toContain('KeyH');
+    const updatedJumpBtn = mountNode.querySelector<HTMLButtonElement>(
+      `button[data-rebind-action="${InputAction.Jump}"]`,
+    )!;
+    expect(document.activeElement).toBe(updatedJumpBtn);
+
+    // 3. Pressing Escape on document closes modal cleanly & calls stopPropagation so window listener won't double-toggle
+    const windowBubbleKeydown = vi.fn();
+    window.addEventListener('keydown', windowBubbleKeydown);
+    document.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }),
+    );
+    expect(overlay.isPaused()).toBe(false);
+    expect(windowBubbleKeydown).not.toHaveBeenCalled();
+    window.removeEventListener('keydown', windowBubbleKeydown);
+
+    overlay.dispose();
   });
 });

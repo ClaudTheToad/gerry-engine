@@ -126,10 +126,10 @@ export function createDualTierStorageResources(
   initialBackingF32?: Float32Array,
   maxInstances: number = RENDER_MAX_INSTANCES,
 ): DualTierStorageResources {
-  const backing =
-    initialBackingF32 ?? new Float32Array(maxInstances * RENDER_INSTANCE_FLOATS);
-
   if (isWebGPU) {
+    // Avoid allocating a wasted 2.00 MiB JS heap Float32Array on startup when Wasm linear memory
+    // will be attached zero-copy by `WasmRenderArenaSync.sync()` before Frame 0 draws.
+    const backing = initialBackingF32 ?? new Float32Array(RENDER_INSTANCE_FLOATS);
     const ssboAttr = new StorageBufferAttribute(backing, 4);
     const ssboNode = storage(ssboAttr, 'vec4').toReadOnly();
     return {
@@ -147,8 +147,9 @@ export function createDualTierStorageResources(
   const expectedHeight =
     maxInstances === RENDER_MAX_INSTANCES ? RENDER_WEBGL2_TEX_HEIGHT : height;
 
+  // Defer backing pointer to Wasm linear memory via `WasmRenderArenaSync.sync()` unless explicitly supplied.
   const webglDataTex = new THREE.DataTexture(
-    backing,
+    initialBackingF32 ?? null,
     RENDER_WEBGL2_TEX_WIDTH,
     expectedHeight,
     THREE.RGBAFormat,
@@ -163,7 +164,7 @@ export function createDualTierStorageResources(
   webglDataTex.flipY = false;
   webglDataTex.premultiplyAlpha = false;
   webglDataTex.colorSpace = THREE.NoColorSpace;
-  webglDataTex.needsUpdate = true;
+  webglDataTex.needsUpdate = Boolean(initialBackingF32);
 
   return {
     isWebGPU: false,
@@ -219,19 +220,19 @@ export function createCohortNodeMaterial(
   const ssboNode = storageRes.ssboNode;
   const webglTex = storageRes.webglDataTex;
 
-  mat.positionNode = Fn((builder: NodeBuilder) => {
+  const pullInstanceRecord = (): { posScale: Node<'vec4'>; rotQuat: Node<'vec4'> } => {
     const baseTexel = (uFirstInstance as unknown as Node<'uint'>)
       .add(instanceIndex)
       .mul(uint(2));
     const nextTexel = baseTexel.add(uint(1));
 
-    let posScale: Node<'vec4'>;
-    let rotQuat: Node<'vec4'>;
-
     if (isWebGPU && ssboNode !== null) {
-      posScale = ssboNode.element(baseTexel) as unknown as Node<'vec4'>;
-      rotQuat = ssboNode.element(nextTexel) as unknown as Node<'vec4'>;
-    } else if (webglTex !== null) {
+      return {
+        posScale: ssboNode.element(baseTexel) as unknown as Node<'vec4'>,
+        rotQuat: ssboNode.element(nextTexel) as unknown as Node<'vec4'>,
+      };
+    }
+    if (webglTex !== null) {
       const uv0 = ivec2(
         baseTexel.bitAnd(uint(2047)).toInt(),
         baseTexel.shiftRight(uint(11)).toInt(),
@@ -240,12 +241,19 @@ export function createCohortNodeMaterial(
         nextTexel.bitAnd(uint(2047)).toInt(),
         nextTexel.shiftRight(uint(11)).toInt(),
       );
-      posScale = textureLoad(webglTex, uv0, 0) as unknown as Node<'vec4'>;
-      rotQuat = textureLoad(webglTex, uv1, 0) as unknown as Node<'vec4'>;
-    } else {
-      posScale = vec4(0, 0, 0, 1);
-      rotQuat = vec4(0, 0, 0, 1);
+      return {
+        posScale: textureLoad(webglTex, uv0, 0) as unknown as Node<'vec4'>,
+        rotQuat: textureLoad(webglTex, uv1, 0) as unknown as Node<'vec4'>,
+      };
     }
+    return {
+      posScale: vec4(0, 0, 0, 1),
+      rotQuat: vec4(0, 0, 0, 1),
+    };
+  };
+
+  mat.positionNode = Fn((builder: NodeBuilder) => {
+    const { posScale, rotQuat } = pullInstanceRecord();
 
     const nb = builder as unknown as {
       hasGeometryAttribute?: (name: string) => boolean;
@@ -258,6 +266,14 @@ export function createCohortNodeMaterial(
       tangentLocal.assign(quatRotateTSL(rotQuat, tangentLocal));
     }
 
+    return quatRotateTSL(rotQuat, positionLocal.mul(posScale.w)).add(
+      posScale.xyz,
+    );
+  })();
+
+  // Lean position-only TRS vertex pull for CSM shadow depth passes (skips unused normal/tangent rotations)
+  mat.castShadowPositionNode = Fn(() => {
+    const { posScale, rotQuat } = pullInstanceRecord();
     return quatRotateTSL(rotQuat, positionLocal.mul(posScale.w)).add(
       posScale.xyz,
     );

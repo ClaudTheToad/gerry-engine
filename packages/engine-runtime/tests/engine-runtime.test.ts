@@ -34,7 +34,7 @@ describe('@3engine/engine-runtime isometric core & URL configuration', () => {
     });
   });
 
-  it('resolves base-aware Wasm URLs safely for root and GitHub Pages subpath deployments', () => {
+  it('resolves base-aware Wasm URLs safely for root and GitHub Pages subpath deployments (with & without trailing slash)', () => {
     const rootWin = { location: { href: 'http://127.0.0.1:4173/' } } as unknown as Window;
     expect(resolveWasmBaseUrl(rootWin)).toBe('http://127.0.0.1:4173/wasm');
 
@@ -43,6 +43,24 @@ describe('@3engine/engine-runtime isometric core & URL configuration', () => {
     } as unknown as Window;
     expect(resolveWasmBaseUrl(ghPagesWin, './wasm')).toBe('https://owner.github.io/3.engine/wasm');
     expect(resolveWasmBaseUrl(ghPagesWin, 'wasm/')).toBe('https://owner.github.io/3.engine/wasm');
+
+    // Repo subpath with a dot (`3.engine`) and NO trailing slash MUST NOT drop `/3.engine`!
+    const noTrailingSlashWin = {
+      location: { href: 'https://owner.github.io/3.engine' },
+    } as unknown as Window;
+    expect(resolveWasmBaseUrl(noTrailingSlashWin, undefined, './')).toBe(
+      'https://owner.github.io/3.engine/wasm',
+    );
+    expect(resolveWasmBaseUrl(noTrailingSlashWin, undefined, '/3.engine')).toBe(
+      'https://owner.github.io/3.engine/wasm',
+    );
+
+    const indexHtmlWin = {
+      location: { href: 'https://owner.github.io/3.engine/index.html?forceWebGL=1' },
+    } as unknown as Window;
+    expect(resolveWasmBaseUrl(indexHtmlWin, undefined, './')).toBe(
+      'https://owner.github.io/3.engine/wasm',
+    );
   });
 
   it('detects Mode A vs Mode B capabilities accurately from global scope', () => {
@@ -251,6 +269,141 @@ describe('@3engine/engine-runtime isometric core & URL configuration', () => {
       expect(m.p95SimStepMs).toBeCloseTo(3.0, 4);
     } finally {
       perfSpy.mockRestore();
+    }
+  });
+
+  it('queues pre-init resizes, toggles HUD, suspends loop while hidden/paused, and falls back from relaxed to simd128 Wasm', async () => {
+    const offscreenStub = {
+      width: 640,
+      height: 360,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getContext: () => null,
+    } as unknown as OffscreenCanvas;
+
+    const core = new EngineRuntimeCore({
+      canvas: offscreenStub,
+      width: 640,
+      height: 360,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      simWasmBaseUrl: 'http://127.0.0.1/wasm',
+      forceWebGL: true,
+      enableHud: true,
+    });
+
+    // HUD toggling updates persisted pre-init state and propagates cleanly
+    expect(core.isHudEnabled()).toBe(true);
+    expect(core.toggleHud()).toBe(false);
+    expect(core.isHudEnabled()).toBe(false);
+    core.setHudEnabled(true);
+    expect(core.isHudEnabled()).toBe(true);
+
+    // Pre-init resize is buffered and applied cleanly inside init()
+    core.resize(1920, 1080, 1.5);
+    const resizeSpy = vi.spyOn(core.renderer, 'resize');
+    vi.spyOn(core.renderer, 'init').mockResolvedValue('webgl2');
+    vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      frameIndex: 0,
+      interpAlpha: 0,
+      visibleInstanceCount: 0,
+      activeBucketCount: 0,
+      bufferRebound: false,
+      uploadedBytes: 0,
+      activeWebGL2Rows: 0,
+      cameraPosition: [0, 7.5, 30],
+      cameraFar: 1000,
+      cameraQuat: [0, 0, 0, 1],
+    });
+
+    // Load real simd128 Wasm while forcing relaxed Wasm URL to 404 -> verifies automatic simd128 fallback!
+    const simdWasmBytes = readFileSync(
+      resolve(import.meta.dirname, '../../abi/wasm/engine_sim_simd128.wasm'),
+    );
+    const origFetch = globalThis.fetch;
+    const requestedUrls: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith('engine_sim_relaxed.wasm')) {
+        return new Response(null, { status: 404, statusText: 'Not Found' });
+      }
+      return new Response(simdWasmBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'application/wasm' },
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      const backend = await core.init();
+      expect(backend).toBe('webgl2');
+      expect(core.simdTier).toBe('simd128');
+      expect(requestedUrls.some((u) => u.endsWith('engine_sim_simd128.wasm'))).toBe(true);
+      expect(resizeSpy).toHaveBeenCalledWith(1920, 1080, 1.5);
+
+      // Loop suspension while hidden: startLoop() with hidden=true must NOT schedule spin timers
+      vi.useFakeTimers();
+      try {
+        const stepSpy = vi.spyOn(core, 'stepSingleFrame').mockImplementation(() => {});
+        core.setVisibilityHidden(true);
+        core.startLoop();
+        vi.advanceTimersByTime(100);
+        expect(stepSpy).not.toHaveBeenCalled();
+
+        // Unhiding kicks the loop back on immediately
+        core.setVisibilityHidden(false);
+        vi.advanceTimersByTime(25);
+        expect(stepSpy).toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      vi.spyOn(core.renderer, 'dispose').mockResolvedValue(undefined);
+      await core.dispose();
+    }
+  });
+
+  it('serializes worker messages and replies with ERROR (with requestId) if REQUEST_METRICS arrives before INIT', async () => {
+    const workerSrc = readFileSync(
+      resolve(import.meta.dirname, '../src/engine.worker.ts'),
+      'utf8',
+    );
+    expect(workerSrc).toContain('messageQueue');
+    expect(workerSrc).toContain('sessionGeneration');
+    expect(workerSrc).toContain("case 'TOGGLE_HUD'");
+
+    // Dynamically import worker against globalThis worker scope (`workerSelf = globalThis`)
+    const posted: unknown[] = [];
+    const g = globalThis as unknown as {
+      onmessage?: ((ev: MessageEvent) => void) | null;
+      postMessage?: (msg: unknown) => void;
+    };
+    const prevOnMessage = g.onmessage;
+    const prevPostMessage = g.postMessage;
+    g.onmessage = null;
+    g.postMessage = (msg: unknown) => {
+      posted.push(msg);
+    };
+
+    try {
+      vi.resetModules();
+      await import('../src/engine.worker');
+      expect(typeof g.onmessage).toBe('function');
+
+      g.onmessage!({
+        data: { type: 'REQUEST_METRICS', requestId: 77 },
+      } as MessageEvent);
+
+      await vi.waitFor(() => expect(posted.length).toBe(1));
+      expect(posted[0]).toMatchObject({
+        type: 'ERROR',
+        requestId: 77,
+      });
+    } finally {
+      g.onmessage = prevOnMessage;
+      g.postMessage = prevPostMessage;
     }
   });
 });

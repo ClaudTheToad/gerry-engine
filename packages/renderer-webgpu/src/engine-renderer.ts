@@ -79,14 +79,28 @@ export class EngineRenderer {
   private postPipeline: EnginePostPipeline | null = null;
   private hud: ZeroGcTelemetryHud | null = null;
 
+  private hemiLight: THREE.HemisphereLight | null = null;
   private sunLight: THREE.DirectionalLight | null = null;
   private csmShadowNode: CSMShadowNode | null = null;
   private iblRenderTarget: THREE.RenderTarget | null = null;
   private shadowCascades = 2;
   private shadowMapSize = 2048;
 
-  private readonly cohortShells = new Map<number, CohortShellHandle>();
+  private readonly cohortShells = new Map<number, CohortShellHandle[]>();
   private readonly activeShellsPrevFrame: CohortShellHandle[] = [];
+  private readonly bucketCursorByKey = new Map<number, number>();
+  private readonly deviceLostSyncResult: WasmRenderSyncResult = {
+    frameIndex: 0,
+    interpAlpha: 0,
+    visibleInstanceCount: 0,
+    activeBucketCount: 0,
+    bufferRebound: false,
+    uploadedBytes: 0,
+    activeWebGL2Rows: 0,
+    cameraPosition: [0, 0, 0],
+    cameraFar: 1000,
+    cameraQuat: [0, 0, 0, 1],
+  };
   private readonly scratchBucket: BucketDrawCommand = {
     meshId: 0,
     materialId: 0,
@@ -170,7 +184,15 @@ export class EngineRenderer {
   }
 
   public get activeCohortShellCount(): number {
-    return this.cohortShells.size;
+    let count = 0;
+    for (const pool of this.cohortShells.values()) {
+      count += pool.length;
+    }
+    return count;
+  }
+
+  public get directionalSunLight(): THREE.DirectionalLight | null {
+    return this.sunLight;
   }
 
   public get dualTierStorage(): DualTierStorageResources | null {
@@ -303,6 +325,7 @@ export class EngineRenderer {
   private setupLightingAndCsm(): void {
     const hemi = new THREE.HemisphereLight(0x93c5fd, 0x1e293b, 0.55);
     this.scene.add(hemi);
+    this.hemiLight = hemi;
 
     const sun = new THREE.DirectionalLight(0xfff7ed, 2.8);
     sun.position.set(45, 78, 43);
@@ -314,7 +337,6 @@ export class EngineRenderer {
     this.shadowMapSize = mapSize;
     sun.shadow.mapSize.set(mapSize, mapSize);
     sun.shadow.camera.near = 0.5;
-    sun.shadow.camera.far = 220;
     sun.shadow.bias = -0.0004;
     sun.shadow.normalBias = 0.025;
 
@@ -327,15 +349,28 @@ export class EngineRenderer {
           : 1);
     this.shadowCascades = cascades;
 
+    const csmMaxFar = 180;
+    const csmLightMargin = 80;
     if (cascades > 1) {
+      // Ensure shadow camera far plane covers worst-case diagonal cascade depth + lightMargin (>= 360m)
+      sun.shadow.camera.far = Math.max(360, csmMaxFar * 1.5 + csmLightMargin);
+      sun.shadow.camera.updateProjectionMatrix();
       const csm = new CSMShadowNode(sun, {
         cascades,
-        maxFar: 180,
+        maxFar: csmMaxFar,
         mode: 'practical',
-        lightMargin: 80,
+        lightMargin: csmLightMargin,
       });
       sun.shadow.shadowNode = csm;
       this.csmShadowNode = csm;
+    } else {
+      // Single-cascade mobile-balanced preset: expand orthographic bounds from Three.js's 10m default to 150m x 150m
+      sun.shadow.camera.left = -75;
+      sun.shadow.camera.right = 75;
+      sun.shadow.camera.top = 75;
+      sun.shadow.camera.bottom = -75;
+      sun.shadow.camera.far = 360;
+      sun.shadow.camera.updateProjectionMatrix();
     }
 
     this.scene.add(sun);
@@ -344,16 +379,22 @@ export class EngineRenderer {
   }
 
   private setupProceduralIbl(): void {
+    const equirect = createProceduralEnvironmentTexture(128, 64);
+    let pmrem: PMREMGenerator | null = null;
     try {
-      const equirect = createProceduralEnvironmentTexture(128, 64);
-      const pmrem = new PMREMGenerator(this.renderer);
+      pmrem = new PMREMGenerator(this.renderer);
       this.iblRenderTarget = pmrem.fromEquirectangular(equirect);
       this.scene.environment = this.iblRenderTarget.texture;
       this.scene.environmentIntensity = 0.65;
+    } catch (err) {
+      const maybeProc = (globalThis as { process?: { versions?: { node?: string } } }).process;
+      const isNodeTest = Boolean(maybeProc?.versions?.node);
+      if (!isNodeTest) {
+        console.warn('[EngineRenderer] Procedural IBL generation failed; falling back to HemisphereLight:', err);
+      }
+    } finally {
       equirect.dispose();
-      pmrem.dispose();
-    } catch {
-      // Headless or mocked unit-test contexts fall back gracefully to HemisphereLight
+      pmrem?.dispose();
     }
   }
 
@@ -364,22 +405,48 @@ export class EngineRenderer {
     return batch;
   }
 
-  /** Registers or overrides a dynamic cohort geometry for `mesh_id`. */
-  public registerCohortGeometry(meshId: number, geometry: THREE.BufferGeometry): void {
-    this.catalog.registerGeometry(meshId, geometry);
+  private evictCohortShellsMatching(predicate: (shell: CohortShellHandle) => boolean): void {
+    for (const [key, pool] of this.cohortShells) {
+      if (pool.length === 0 || !predicate(pool[0]!)) continue;
+      for (const shell of pool) {
+        this.scene.remove(shell.mesh);
+        shell.instancedGeometry.dispose();
+        shell.material.dispose();
+        const prevIdx = this.activeShellsPrevFrame.indexOf(shell);
+        if (prevIdx >= 0) {
+          this.activeShellsPrevFrame.splice(prevIdx, 1);
+        }
+      }
+      this.cohortShells.delete(key);
+    }
   }
 
-  /** Registers or overrides a dynamic cohort PBR material spec for `material_id`. */
+  /** Registers or overrides a dynamic cohort geometry for `mesh_id`, invalidating cached shells. */
+  public registerCohortGeometry(meshId: number, geometry: THREE.BufferGeometry): void {
+    const id = meshId >>> 0;
+    this.catalog.registerGeometry(id, geometry);
+    this.evictCohortShellsMatching((shell) => shell.meshId === id);
+  }
+
+  /** Registers or overrides a dynamic cohort PBR material spec for `material_id`, invalidating cached shells. */
   public registerCohortMaterial(materialId: number, spec: PbrMaterialSpec): void {
-    this.catalog.registerMaterialSpec(materialId, spec);
+    const id = materialId >>> 0;
+    this.catalog.registerMaterialSpec(id, spec);
+    this.evictCohortShellsMatching((shell) => shell.materialId === id);
   }
 
   private getOrCreateCohortShell(
     meshId: number,
     materialId: number,
+    slotIndex = 0,
   ): CohortShellHandle {
     const key = packCohortKey(meshId, materialId);
-    const existing = this.cohortShells.get(key);
+    let pool = this.cohortShells.get(key);
+    if (!pool) {
+      pool = [];
+      this.cohortShells.set(key, pool);
+    }
+    const existing = pool[slotIndex];
     if (existing) return existing;
 
     if (!this.storageResources) {
@@ -397,7 +464,7 @@ export class EngineRenderer {
       true,
       true,
     );
-    this.cohortShells.set(key, shell);
+    pool[slotIndex] = shell;
     this.scene.add(shell.mesh);
     return shell;
   }
@@ -421,6 +488,9 @@ export class EngineRenderer {
     if (!this.initialized || !this.storageResources) {
       throw new Error('EngineRenderer.init() must be awaited before renderFromWasm()');
     }
+    if (this.deviceLost) {
+      return this.deviceLostSyncResult;
+    }
 
     const syncRes = this.arenaSync.sync(wasmMemory, headerByteOffset, {
       isWebGPU: this.storageResources.isWebGPU,
@@ -443,16 +513,24 @@ export class EngineRenderer {
       prev.mesh.visible = false;
     }
     this.activeShellsPrevFrame.length = 0;
+    this.bucketCursorByKey.clear();
 
-    // Bind active buckets in O(B_curr) with zero allocations
+    // Bind active buckets in O(B_curr) with bounds clamping and duplicate-(meshId,materialId) safety
+    const maxVisible = Math.min(syncRes.visibleInstanceCount, RENDER_MAX_INSTANCES);
     const bucketCount = syncRes.activeBucketCount;
     for (let b = 0; b < bucketCount; b++) {
       const cmd = this.arenaSync.readBucket(b, this.scratchBucket);
-      if (cmd.instanceCount === 0) continue;
+      if (cmd.instanceCount === 0 || cmd.firstInstance >= maxVisible) continue;
+      const clampedCount = Math.min(cmd.instanceCount, maxVisible - cmd.firstInstance);
+      if (clampedCount <= 0) continue;
 
-      const shell = this.getOrCreateCohortShell(cmd.meshId, cmd.materialId);
+      const key = packCohortKey(cmd.meshId, cmd.materialId);
+      const slotIndex = this.bucketCursorByKey.get(key) ?? 0;
+      this.bucketCursorByKey.set(key, slotIndex + 1);
+
+      const shell = this.getOrCreateCohortShell(cmd.meshId, cmd.materialId, slotIndex);
       shell.uFirstInstance.value = cmd.firstInstance;
-      shell.instancedGeometry.instanceCount = cmd.instanceCount;
+      shell.instancedGeometry.instanceCount = clampedCount;
       shell.mesh.visible = true;
       this.activeShellsPrevFrame.push(shell);
     }
@@ -485,8 +563,10 @@ export class EngineRenderer {
 
   /** OffscreenCanvas-safe viewport resize (`setSize(..., false)` never touches DOM `.style`). */
   public resize(width: number, height: number, pixelRatio = this.pixelRatio): void {
-    this.width = Math.max(1, Math.floor(width));
-    this.height = Math.max(1, Math.floor(height));
+    // Preserve fractional CSS dimensions derived from `devicePixelContentBoxSize / dpr`
+    // so `Math.floor(width * pixelRatio)` reproduces exact physical pixels at 125%/150% DPR.
+    this.width = Math.max(1, width);
+    this.height = Math.max(1, height);
     this.pixelRatio = pixelRatio;
 
     this.camera.aspect = this.width / this.height;
@@ -506,13 +586,16 @@ export class EngineRenderer {
   }
 
   public async dispose(): Promise<void> {
-    for (const shell of this.cohortShells.values()) {
-      this.scene.remove(shell.mesh);
-      shell.instancedGeometry.dispose();
-      shell.material.dispose();
+    for (const pool of this.cohortShells.values()) {
+      for (const shell of pool) {
+        this.scene.remove(shell.mesh);
+        shell.instancedGeometry.dispose();
+        shell.material.dispose();
+      }
     }
     this.cohortShells.clear();
     this.activeShellsPrevFrame.length = 0;
+    this.bucketCursorByKey.clear();
 
     this.postPipeline?.dispose();
     this.postPipeline = null;
@@ -528,6 +611,7 @@ export class EngineRenderer {
 
     this.iblRenderTarget?.dispose();
     this.iblRenderTarget = null;
+    this.scene.environment = null;
 
     if (this.csmShadowNode) {
       // Dispose per-cascade ShadowNodes & depth maps (not released by CSMShadowNode.dispose() in r188)
@@ -550,8 +634,19 @@ export class EngineRenderer {
     }
 
     if (this.sunLight) {
+      const shadowNode = (
+        this.sunLight.shadow as unknown as { shadowNode?: { dispose?: () => void } | null }
+      ).shadowNode;
+      shadowNode?.dispose?.();
       this.sunLight.shadow.map?.dispose();
+      this.scene.remove(this.sunLight);
+      this.scene.remove(this.sunLight.target);
       this.sunLight = null;
+    }
+
+    if (this.hemiLight) {
+      this.scene.remove(this.hemiLight);
+      this.hemiLight = null;
     }
 
     await this.renderer.dispose();

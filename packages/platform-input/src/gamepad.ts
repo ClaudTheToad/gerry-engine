@@ -119,17 +119,34 @@ export class GamepadPoller {
     this.onPauseToggleRequested = options.onPauseToggleRequested;
     this.getGamepadsFn =
       options.getGamepads ??
-      (() =>
-        typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'
-          ? (navigator.getGamepads() as unknown as readonly (GamepadLike | null)[])
-          : []);
+      (() => {
+        if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') {
+          return [];
+        }
+        try {
+          return navigator.getGamepads() as unknown as readonly (GamepadLike | null)[];
+        } catch {
+          // Permissions-Policy `gamepad=()` throws SecurityError in restricted iframes
+          return [];
+        }
+      });
     this.nowUs =
       options.nowUs ??
       (() => (typeof performance !== 'undefined' ? performance.now() * 1000 : Date.now() * 1000));
   }
 
-  public poll(): void {
-    const pads = this.getGamepadsFn();
+  /**
+   * Polls W3C gamepads. Pass `uiCaptured = true` while a pause/settings modal is open so gameplay
+   * sticks/triggers/actions are suppressed while `PauseMenu` (Start/Options) edge transitions still
+   * toggle pause back off cleanly.
+   */
+  public poll(uiCaptured = false): void {
+    let pads: readonly (GamepadLike | null)[];
+    try {
+      pads = this.getGamepadsFn();
+    } catch {
+      pads = [];
+    }
     let selected: GamepadLike | null = null;
     for (let i = 0; i < pads.length; i++) {
       const candidate = pads[i];
@@ -150,9 +167,33 @@ export class GamepadPoller {
     }
 
     if (this.activeGamepadIdx !== selected.index) {
+      if (this.activeGamepadIdx !== -1) {
+        this.releaseAllGamepadButtons();
+      }
       this.activeGamepadIdx = selected.index;
       this.transport.setActiveGamepadIndex(selected.index);
       this.transport.updateStatusFlag(INPUT_STATUS_GAMEPAD_ACTIVE, true);
+    }
+
+    if (uiCaptured) {
+      // Suppress gameplay axes & release any non-pause held buttons while still edge-detecting Start
+      this.releaseNonPauseButtons();
+      this.transport.writeGamepadAxes(0, 0, 0, 0, 0, 0);
+      let nextMask = 0;
+      for (let i = 0; i < W3C_BUTTON_TO_ACTION.length; i++) {
+        const entry = W3C_BUTTON_TO_ACTION[i]!;
+        if (entry[1] !== InputAction.PauseMenu) continue;
+        const btn = selected.buttons[entry[0]];
+        const isDown = Boolean(btn?.pressed);
+        const bit = 1 << i;
+        const wasDown = (this.prevButtonMask & bit) !== 0;
+        if (isDown) nextMask |= bit;
+        if (isDown && !wasDown && this.onPauseToggleRequested) {
+          this.onPauseToggleRequested();
+        }
+      }
+      this.prevButtonMask = nextMask;
+      return;
     }
 
     const left = applyScaledRadialDeadzone(
@@ -222,9 +263,17 @@ export class GamepadPoller {
     strongMagnitude: number,
     durationMs: number,
   ): Promise<boolean> {
-    const pads = this.getGamepadsFn();
+    let pads: readonly (GamepadLike | null)[];
+    try {
+      pads = this.getGamepadsFn();
+    } catch {
+      return false;
+    }
     const pad =
-      this.activeGamepadIdx >= 0 ? pads[this.activeGamepadIdx] : pads.find((p) => p?.connected);
+      this.activeGamepadIdx >= 0
+        ? (pads.find((p) => p?.connected && p.index === this.activeGamepadIdx) ??
+          pads[this.activeGamepadIdx])
+        : pads.find((p) => p?.connected);
     const actuator = pad?.vibrationActuator;
     if (!actuator || typeof actuator.playEffect !== 'function') {
       return false;
@@ -239,6 +288,18 @@ export class GamepadPoller {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  private releaseNonPauseButtons(): void {
+    if (this.prevButtonMask === 0) return;
+    const ts = this.nowUs();
+    for (let i = 0; i < W3C_BUTTON_TO_ACTION.length; i++) {
+      const actionId = W3C_BUTTON_TO_ACTION[i]![1];
+      if (actionId === InputAction.PauseMenu) continue;
+      if ((this.prevButtonMask & (1 << i)) !== 0) {
+        this.transport.releaseAction(actionId, ts);
+      }
     }
   }
 

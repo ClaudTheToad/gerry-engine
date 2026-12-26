@@ -192,6 +192,8 @@ export class WasmRenderArenaSync {
       );
       if (targets.ssboAttr !== null) {
         targets.ssboAttr.array = this.instancesF32;
+        (targets.ssboAttr as { count: number }).count =
+          this.instancesF32.length / targets.ssboAttr.itemSize;
       }
       if (targets.webglDataTex !== null) {
         targets.webglDataTex.image.data = this.instancesF32;
@@ -274,6 +276,8 @@ export class WasmRenderArenaSync {
           let prevPremul: unknown;
           let prevAlign: unknown;
           let prevRowLen: unknown;
+          let prevSkipPixels: unknown;
+          let prevSkipRows: unknown;
           const hasGetParam = !hasStatePixelStore && typeof gl.getParameter === 'function';
 
           if (hasStatePixelStore) {
@@ -283,6 +287,12 @@ export class WasmRenderArenaSync {
             if (typeof gl.UNPACK_ROW_LENGTH === 'number') {
               backend!.state!.pixelStorei!(gl.UNPACK_ROW_LENGTH, 0);
             }
+            if (typeof gl.UNPACK_SKIP_PIXELS === 'number') {
+              backend!.state!.pixelStorei!(gl.UNPACK_SKIP_PIXELS, 0);
+            }
+            if (typeof gl.UNPACK_SKIP_ROWS === 'number') {
+              backend!.state!.pixelStorei!(gl.UNPACK_SKIP_ROWS, 0);
+            }
           } else {
             if (hasGetParam) {
               prevFlipY = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
@@ -291,12 +301,24 @@ export class WasmRenderArenaSync {
               if (typeof gl.UNPACK_ROW_LENGTH === 'number') {
                 prevRowLen = gl.getParameter(gl.UNPACK_ROW_LENGTH);
               }
+              if (typeof gl.UNPACK_SKIP_PIXELS === 'number') {
+                prevSkipPixels = gl.getParameter(gl.UNPACK_SKIP_PIXELS);
+              }
+              if (typeof gl.UNPACK_SKIP_ROWS === 'number') {
+                prevSkipRows = gl.getParameter(gl.UNPACK_SKIP_ROWS);
+              }
             }
             gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
             gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
             gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
             if (typeof gl.UNPACK_ROW_LENGTH === 'number') {
               gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+            }
+            if (typeof gl.UNPACK_SKIP_PIXELS === 'number') {
+              gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+            }
+            if (typeof gl.UNPACK_SKIP_ROWS === 'number') {
+              gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
             }
           }
 
@@ -321,6 +343,12 @@ export class WasmRenderArenaSync {
             if (typeof prevAlign === 'number') gl.pixelStorei(gl.UNPACK_ALIGNMENT, prevAlign);
             if (typeof gl.UNPACK_ROW_LENGTH === 'number' && typeof prevRowLen === 'number') {
               gl.pixelStorei(gl.UNPACK_ROW_LENGTH, prevRowLen);
+            }
+            if (typeof gl.UNPACK_SKIP_PIXELS === 'number' && typeof prevSkipPixels === 'number') {
+              gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, prevSkipPixels);
+            }
+            if (typeof gl.UNPACK_SKIP_ROWS === 'number' && typeof prevSkipRows === 'number') {
+              gl.pixelStorei(gl.UNPACK_SKIP_ROWS, prevSkipRows);
             }
           }
           backend?.state?.unbindTexture?.();

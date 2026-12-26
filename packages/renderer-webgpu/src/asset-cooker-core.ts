@@ -100,8 +100,46 @@ export async function cookMeshWithMeshopt(input: {
   await Promise.all([MeshoptEncoder.ready, MeshoptDecoder.ready]);
 
   const srcVertexCount = Math.floor(input.positions.length / 3);
-  if (srcVertexCount === 0 || input.indices.length % 3 !== 0) {
+  if (
+    srcVertexCount === 0 ||
+    input.positions.length % 3 !== 0 ||
+    input.indices.length === 0 ||
+    input.indices.length % 3 !== 0
+  ) {
     throw new Error('cookMeshWithMeshopt requires non-empty triangle mesh inputs');
+  }
+  if (input.normals.length < srcVertexCount * 3) {
+    throw new RangeError(
+      `cookMeshWithMeshopt normals length (${input.normals.length}) is smaller than 3 * vertexCount (${srcVertexCount * 3})`,
+    );
+  }
+  if (input.uvs.length < srcVertexCount * 2) {
+    throw new RangeError(
+      `cookMeshWithMeshopt uvs length (${input.uvs.length}) is smaller than 2 * vertexCount (${srcVertexCount * 2})`,
+    );
+  }
+  for (let i = 0; i < input.indices.length; i++) {
+    const idx = input.indices[i]!;
+    if (idx >= srcVertexCount) {
+      throw new RangeError(
+        `cookMeshWithMeshopt index[${i}] (${idx}) out of bounds for vertexCount ${srcVertexCount}`,
+      );
+    }
+  }
+
+  // Validate finiteness across positions, normals, and UVs before quantization / Wasm reorder
+  for (let i = 0; i < srcVertexCount * 3; i++) {
+    if (!Number.isFinite(input.positions[i])) {
+      throw new RangeError(`cookMeshWithMeshopt non-finite position scalar at index ${i}`);
+    }
+    if (!Number.isFinite(input.normals[i])) {
+      throw new RangeError(`cookMeshWithMeshopt non-finite normal scalar at index ${i}`);
+    }
+  }
+  for (let i = 0; i < srcVertexCount * 2; i++) {
+    if (!Number.isFinite(input.uvs[i])) {
+      throw new RangeError(`cookMeshWithMeshopt non-finite UV scalar at index ${i}`);
+    }
   }
 
   // 1. Vertex-cache & vertex-fetch reorder via meshoptimizer:
@@ -294,11 +332,26 @@ export async function generateMeshLodChain(
   indices: Uint32Array,
   ratios: readonly number[] = [1.0, 0.5, 0.25],
 ): Promise<CookedMeshLodLevel[]> {
-  await MeshoptSimplifier.ready;
+  if (indices.length === 0 || indices.length % 3 !== 0) {
+    throw new RangeError(
+      `generateMeshLodChain requires non-empty triangle indices divisible by 3 (got ${indices.length})`,
+    );
+  }
+  if (positions.length === 0 || positions.length % 3 !== 0) {
+    throw new RangeError(
+      `generateMeshLodChain requires non-empty 3D vertex positions (got ${positions.length} floats)`,
+    );
+  }
+  await Promise.all([MeshoptSimplifier.ready, MeshoptEncoder.ready]);
   const chain: CookedMeshLodLevel[] = [];
 
   for (let i = 0; i < ratios.length; i++) {
-    const ratio = ratios[i] ?? 1.0;
+    const ratio = ratios[i]!;
+    if (!Number.isFinite(ratio) || ratio <= 0 || ratio > 1) {
+      throw new RangeError(
+        `generateMeshLodChain ratio[${i}] (${ratio}) must be finite and within (0, 1]`,
+      );
+    }
     if (ratio >= 0.999) {
       chain.push({
         lodIndex: i,
@@ -320,11 +373,28 @@ export async function generateMeshLodChain(
       3,
       targetCount,
       0.05,
+      ['LockBorder'],
     );
+    // Optimize post-transform vertex cache locality for simplified LOD triangles while
+    // mapping remapped vertex IDs back to the shared LOD0 vertex buffer indices.
+    const optimizedIndices = new Uint32Array(simplified);
+    if (optimizedIndices.length >= 3) {
+      const [remap, uniqueCount] = MeshoptEncoder.reorderMesh(optimizedIndices, true, false);
+      const invRemap = new Uint32Array(uniqueCount);
+      for (let oldIdx = 0; oldIdx < remap.length; oldIdx++) {
+        const newIdx = remap[oldIdx]!;
+        if (newIdx < uniqueCount) {
+          invRemap[newIdx] = oldIdx;
+        }
+      }
+      for (let k = 0; k < optimizedIndices.length; k++) {
+        optimizedIndices[k] = invRemap[optimizedIndices[k]!]!;
+      }
+    }
     chain.push({
       lodIndex: i,
       targetRatio: ratio,
-      indices: simplified,
+      indices: optimizedIndices,
       relativeError: err,
     });
   }

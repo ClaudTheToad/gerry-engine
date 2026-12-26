@@ -10,12 +10,20 @@ interface WorkerScopeLike {
 
 const workerSelf = globalThis as unknown as WorkerScopeLike;
 let core: EngineRuntimeCore | null = null;
+let sessionGeneration = 0;
+let messageQueue: Promise<void> = Promise.resolve();
 
-workerSelf.onmessage = async (event: MessageEvent<WorkerIncomingMessage>): Promise<void> => {
-  const msg = event.data;
+async function handleWorkerMessage(
+  msg: WorkerIncomingMessage,
+  enqueuedGeneration: number,
+): Promise<void> {
   try {
     switch (msg.type) {
       case 'INIT': {
+        if (enqueuedGeneration !== sessionGeneration) {
+          // A DISPOSE or newer INIT superseded this request before execution
+          return;
+        }
         if (core) {
           await core.dispose();
           core = null;
@@ -23,7 +31,7 @@ workerSelf.onmessage = async (event: MessageEvent<WorkerIncomingMessage>): Promi
         const inputTransport = new SabAtomicInputTransport(msg.inputSab);
         const audioTransport = new SabSpscAudioTransport(msg.audioRingSab ?? undefined);
 
-        core = new EngineRuntimeCore({
+        const nextCore = new EngineRuntimeCore({
           canvas: msg.canvas,
           width: msg.width,
           height: msg.height,
@@ -38,12 +46,20 @@ workerSelf.onmessage = async (event: MessageEvent<WorkerIncomingMessage>): Promi
           enablePostProcessing: msg.enablePostProcessing,
           enableHud: msg.enableHud,
           onRuntimeError: (err) => {
-            const message = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
+            const message =
+              err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
             workerSelf.postMessage({ type: 'ERROR', message });
           },
         });
 
-        const backend = await core.init();
+        const backend = await nextCore.init();
+        if (enqueuedGeneration !== sessionGeneration) {
+          // DISPOSE arrived while `nextCore.init()` was awaiting async GPU/Wasm setup
+          await nextCore.dispose();
+          return;
+        }
+
+        core = nextCore;
         core.startLoop();
 
         workerSelf.postMessage({
@@ -76,12 +92,29 @@ workerSelf.onmessage = async (event: MessageEvent<WorkerIncomingMessage>): Promi
         break;
       }
 
+      case 'TOGGLE_HUD': {
+        if (core) {
+          if (msg.enabled === undefined) {
+            core.toggleHud();
+          } else {
+            core.setHudEnabled(msg.enabled);
+          }
+        }
+        break;
+      }
+
       case 'REQUEST_METRICS': {
         if (core) {
           workerSelf.postMessage({
             type: 'METRICS',
             requestId: msg.requestId,
             metrics: core.getMetricsSnapshot(),
+          });
+        } else {
+          workerSelf.postMessage({
+            type: 'ERROR',
+            requestId: msg.requestId,
+            message: 'Engine worker runtime core is not initialized or already disposed',
           });
         }
         break;
@@ -98,6 +131,18 @@ workerSelf.onmessage = async (event: MessageEvent<WorkerIncomingMessage>): Promi
     }
   } catch (err) {
     const message = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
-    workerSelf.postMessage({ type: 'ERROR', message });
+    const requestId = msg.type === 'REQUEST_METRICS' ? msg.requestId : undefined;
+    workerSelf.postMessage(
+      requestId !== undefined ? { type: 'ERROR', requestId, message } : { type: 'ERROR', message },
+    );
   }
+}
+
+workerSelf.onmessage = (event: MessageEvent<WorkerIncomingMessage>): void => {
+  const msg = event.data;
+  if (msg.type === 'INIT' || msg.type === 'DISPOSE') {
+    sessionGeneration += 1;
+  }
+  const gen = sessionGeneration;
+  messageQueue = messageQueue.then(() => handleWorkerMessage(msg, gen));
 };

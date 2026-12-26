@@ -11,8 +11,9 @@ Conditioning pipeline for GPU-ready `.glb` (`EXT_meshopt_compression` + `KHR_mes
 
 ## Security & Input Validation
 
-- Rejects path arguments beginning with `-` to prevent CLI flag injection when spawning `toktx` or `gltfpack`.
-- Validates that input files exist before invoking external binaries and restricts `--mode` strictly to `uastc` or `etc1s`.
+- Rejects unknown flags, conflicting commands, unexpected positional arguments, and path arguments beginning with `-` to prevent CLI flag injection when spawning `toktx` or `gltfpack`.
+- Propagates non-zero exit codes whenever an external binary fails or is terminated by a signal (`res.status ?? 1`).
+- Validates that input files exist before invoking external binaries, restricts `--mode` strictly to `uastc` or `etc1s`, and restricts `--colorspace` to `srgb` or `linear` (`--normal-map` enforces linear OETF and passes `--normal_mode`).
 - Resolves `meshoptimizer` via `pathToFileURL()` for cross-platform Windows, macOS, and Linux compatibility.
 
 ## Commands
@@ -29,12 +30,15 @@ pnpm cook:asset -- --self-test
 # 2. Inspect a cooked .ktx2 supercompression & mip pyramid header
 pnpm cook:asset -- --inspect-ktx2 path/to/normal.ktx2
 
-# 3. Cook Normal / ORM / Hero Albedo to Basis UASTC + Zstd level 18 (-> BC7 Desktop / ASTC 4x4 Mobile, 8 bpp)
-pnpm cook:asset -- --cook-ktx2 raw_normal.png out_normal.ktx2 --mode uastc
+# 3. Cook Tangent-Space Normal Map to Basis UASTC + Zstd level 18 (linear OETF + --normal_mode)
+pnpm cook:asset -- --cook-ktx2 raw_normal.png out_normal.ktx2 --mode uastc --colorspace linear --normal-map
 
-# 4. Cook Secondary Albedo / Masks to Basis ETC1S (-> BC1/BC3 / ETC2, 4-8 bpp)
-pnpm cook:asset -- --cook-ktx2 raw_albedo.png out_albedo.ktx2 --mode etc1s
+# 4. Cook Linear ORM Map to Basis UASTC + Zstd level 18
+pnpm cook:asset -- --cook-ktx2 raw_orm.png out_orm.ktx2 --mode uastc --colorspace linear
 
-# 5. Cook glTF / GLB with gltfpack meshopt compression + 16-byte quantized attributes
+# 5. Cook sRGB Albedo to Basis ETC1S (-> BC1/BC3 / ETC2, 4-8 bpp)
+pnpm cook:asset -- --cook-ktx2 raw_albedo.png out_albedo.ktx2 --mode etc1s --colorspace srgb
+
+# 6. Cook glTF / GLB with gltfpack meshopt compression + 16-byte quantized attributes
 pnpm cook:asset -- --cook-gltf raw_model.glb cooked_model.glb
 ```

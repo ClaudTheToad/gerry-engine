@@ -1,0 +1,149 @@
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { resolve, sep } from 'node:path';
+
+const WASM_PATH_RE = /\/wasm\/([a-zA-Z0-9._-]+\.wasm)$/;
+const EXPECTED_WASM_FILES = [
+  'engine_sim_simd128.wasm',
+  'engine_sim_relaxed.wasm',
+  'engine_audio_dsp.wasm',
+];
+
+/**
+ * Strict production Content-Security-Policy (zero `eval`, zero `blob:` scripts/workers).
+ * Allows `'wasm-unsafe-eval'` for `WebAssembly.compileStreaming` / `instantiateStreaming`.
+ */
+export const ENGINE_CSP_HEADER =
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self';";
+
+/**
+ * Development Content-Security-Policy extending `connect-src` ONLY with loopback WebSocket HMR.
+ */
+export const ENGINE_DEV_CSP_HEADER =
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:*;";
+
+export function applySecurityAndIsolationHeaders(res, isDev = false) {
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Content-Security-Policy', isDev ? ENGINE_DEV_CSP_HEADER : ENGINE_CSP_HEADER);
+}
+
+/**
+ * Resolves a requested Wasm filename inside `wasmDir` with strict path-traversal rejection.
+ * Returns `null` if the filename is unsafe or escapes `wasmDir`.
+ */
+export function resolveSafeWasmFilePath(wasmDir, fileName) {
+  if (!fileName || fileName.includes('..') || fileName.includes('/') || fileName.includes('\\')) {
+    return null;
+  }
+  const normalizedRoot = resolve(wasmDir);
+  const candidate = resolve(normalizedRoot, fileName);
+  const rootPrefix = normalizedRoot.endsWith(sep) ? normalizedRoot : `${normalizedRoot}${sep}`;
+  if (!candidate.startsWith(rootPrefix)) {
+    return null;
+  }
+  return candidate;
+}
+
+/**
+ * Creates the shared Vite 8 COOP/COEP/CORP + CSP + canonical Wasm plugins for `@3engine` apps.
+ *
+ * - `vite dev` (`configureServer`): serves canonical `packages/abi/wasm/*.wasm` with strict path checks.
+ * - `vite build` (`closeBundle`): copies canonical `.wasm` artifacts into `<outDir>/wasm/`.
+ * - `vite preview` (`configurePreviewServer`): applies COOP/COEP/CORP + strict CSP WITHOUT intercepting
+ *   `/wasm/`, ensuring preview genuinely verifies the built `dist/wasm/` artifacts!
+ */
+export function createEngineVitePlugins(options) {
+  const wasmDir = resolve(options.wasmDir);
+  const prefix = options.namePrefix ?? '3engine';
+
+  const isolationPlugin = {
+    name: `${prefix}-coop-coep-csp-headers`,
+    configureServer(server) {
+      server.middlewares.use((_req, res, next) => {
+        applySecurityAndIsolationHeaders(res, true);
+        next();
+      });
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use((_req, res, next) => {
+        applySecurityAndIsolationHeaders(res, false);
+        next();
+      });
+    },
+  };
+
+  let resolvedOutDir = null;
+
+  const sharedWasmPlugin = {
+    name: `${prefix}-shared-wasm`,
+    configResolved(config) {
+      resolvedOutDir = resolve(config.root, config.build.outDir);
+    },
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const rawUrl = req.url ?? '';
+        const pathname = rawUrl.split('?')[0] ?? '';
+        const match = WASM_PATH_RE.exec(pathname);
+        if (!match) {
+          next();
+          return;
+        }
+
+        const fileName = match[1];
+        const filePath = resolveSafeWasmFilePath(wasmDir, fileName);
+        applySecurityAndIsolationHeaders(res, true);
+
+        if (!filePath) {
+          res.statusCode = 400;
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.end('Invalid Wasm asset path.');
+          return;
+        }
+
+        if (!existsSync(filePath)) {
+          res.statusCode = 404;
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.end(
+            `Missing Wasm binary '${fileName}' in packages/abi/wasm/. Run 'pnpm build:wasm' first.`,
+          );
+          return;
+        }
+
+        const bytes = readFileSync(filePath);
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/wasm');
+        res.setHeader('Content-Length', String(bytes.byteLength));
+        res.setHeader('Cache-Control', 'no-cache');
+        if (req.method === 'HEAD') {
+          res.end();
+        } else {
+          res.end(bytes);
+        }
+      });
+    },
+    closeBundle() {
+      if (!resolvedOutDir) return;
+      if (!existsSync(wasmDir)) {
+        this.warn("packages/abi/wasm/ not found. Run 'pnpm build:wasm' before building.");
+        return;
+      }
+      const present = readdirSync(wasmDir).filter((name) => name.endsWith('.wasm'));
+      const presentSet = new Set(present);
+      for (const expected of EXPECTED_WASM_FILES) {
+        if (!presentSet.has(expected)) {
+          this.warn(`Missing ${expected} in packages/abi/wasm/. Run 'pnpm build:wasm'.`);
+        }
+      }
+      const dstDir = resolve(resolvedOutDir, 'wasm');
+      mkdirSync(dstDir, { recursive: true });
+      for (const fileName of present) {
+        const safeSrc = resolveSafeWasmFilePath(wasmDir, fileName);
+        if (!safeSrc) continue;
+        copyFileSync(safeSrc, resolve(dstDir, fileName));
+      }
+    },
+  };
+
+  return [isolationPlugin, sharedWasmPlugin];
+}

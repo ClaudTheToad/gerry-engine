@@ -435,4 +435,237 @@ describe('Gate 0.1 — Platform Input Sub-Frame Latching, 100k Coalesced Q24.8 &
     poller.poll();
     expect(onPause).toHaveBeenCalledOnce();
   });
+
+  it('stores 64-bit timestamps atomically across 32-bit rollover and saturates huge mouse deltas without corrupting Q24.8 residual', () => {
+    for (const transport of [new SabAtomicInputTransport(), new LocalBufferInputTransport()]) {
+      const rolloverTs = 0x0000_0001_0000_002a; // 4,294,967,338 (> 2^32)
+      transport.addMouseDelta(1e12, -1e12, rolloverTs);
+      transport.addWheelDelta(1e12, rolloverTs);
+
+      const wasmMem = new ArrayBuffer(128);
+      transport.drainIntoWasm(wasmMem, 64);
+      const views = createInputBufferViews(wasmMem, 64);
+      expect(views.u64[3]).toBe(BigInt(rolloverTs));
+      expect(views.i32[8]).toBe(2_147_483_647);
+      expect(views.i32[9]).toBe(-2_147_483_648);
+      expect(views.i32[10]).toBe(2_147_483_647);
+
+      // Residual must remain bounded in [-1, 1] so subsequent normal deltas stay accurate!
+      transport.addMouseDelta(2.5, -1.25, rolloverTs + 100);
+      const nextSnap = transport.drainToSnapshot();
+      expect(Math.abs(nextSnap.mouseDxPx - 2.5)).toBeLessThan(0.01);
+      expect(Math.abs(nextSnap.mouseDyPx - -1.25)).toBeLessThan(0.01);
+    }
+  });
+
+  it('handles non-Promise void requestPointerLock fallback, pointercancel release, NaN coalesced guard, F3 HUD callback & lock-loss callback', async () => {
+    const transport = new SabAtomicInputTransport();
+    const onHudToggle = vi.fn();
+    const onLockLost = vi.fn();
+    const controller = new PointerKeyboardController({
+      transport,
+      onDebugOverlayToggleRequested: onHudToggle,
+      onPointerLockLost: onLockLost,
+    });
+
+    // F3 fires onDebugOverlayToggleRequested
+    controller.handleKeyDown({ code: 'F3', repeat: false });
+    expect(onHudToggle).toHaveBeenCalledOnce();
+
+    // Non-Promise void requestPointerLock() awaits pointerlockerror then retries without unadjustedMovement
+    const listeners = new Map<string, Set<() => void>>();
+    const mockDoc = {
+      pointerLockElement: null as unknown,
+      visibilityState: 'visible',
+      addEventListener: (type: string, fn: () => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+      emit: (type: string) => {
+        for (const fn of [...(listeners.get(type) ?? [])]) fn();
+      },
+    };
+    const calls: Array<unknown> = [];
+    const voidLockTarget = {
+      ownerDocument: mockDoc,
+      requestPointerLock(opts?: { unadjustedMovement?: boolean }): void {
+        calls.push(opts);
+        queueMicrotask(() => {
+          if (opts?.unadjustedMovement) {
+            mockDoc.emit('pointerlockerror');
+          } else {
+            mockDoc.pointerLockElement = voidLockTarget;
+            mockDoc.emit('pointerlockchange');
+          }
+        });
+      },
+    };
+
+    const lockRes = await controller.requestRawPointerLock(voidLockTarget);
+    expect(lockRes).toEqual({ locked: true, unadjustedMovement: false });
+    expect(calls).toEqual([{ unadjustedMovement: true }, undefined]);
+
+    // pointercancel releases held primary button cleanly
+    controller.handlePointerDown({ button: 0, movementX: 0, movementY: 0 });
+    transport.drainToSnapshot();
+    controller.handlePointerCancel({ button: 0, movementX: 0, movementY: 0 });
+    const cancelSnap = transport.drainToSnapshot();
+    const fireBit = 1n << BigInt(InputAction.PrimaryFire);
+    expect(cancelSnap.buttonsHeld & fireBit).toBe(0n);
+    expect(cancelSnap.buttonsReleasedLatch & fireBit).toBe(fireBit);
+
+    // NaN / undefined coalesced deltas must not poison accumulator
+    controller.handlePointerMove({
+      button: -1,
+      buttons: 1,
+      movementX: Number.NaN,
+      movementY: Number.POSITIVE_INFINITY,
+      getCoalescedEvents: () => [
+        { movementX: Number.NaN, movementY: Number.NaN },
+        { movementX: 4, movementY: -2 },
+      ],
+    });
+    const nanSnap = transport.drainToSnapshot();
+    expect(nanSnap.mouseDxPx).toBeCloseTo(4, 4);
+    expect(nanSnap.mouseDyPx).toBeCloseTo(-2, 4);
+
+    // Exiting pointer lock triggers onPointerLockLost
+    const mockWin = {
+      document: mockDoc,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as Window;
+    const mockEl = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as HTMLElement;
+    controller.attach(mockWin, mockEl);
+    mockDoc.pointerLockElement = mockEl;
+    mockDoc.emit('pointerlockchange');
+    expect(controller.isPointerLocked()).toBe(true);
+    mockDoc.pointerLockElement = null;
+    mockDoc.emit('pointerlockchange');
+    expect(controller.isPointerLocked()).toBe(false);
+    expect(onLockLost).toHaveBeenCalledOnce();
+    controller.detach();
+  });
+
+  it('guards GamepadPoller against SecurityError, allows Start unpause while uiCaptured, releases buttons on pad switch & validates DualSense USB Report 0x02', async () => {
+    const transport = new SabAtomicInputTransport();
+
+    // 1. SecurityError from Permissions-Policy: gamepad=() is caught gracefully
+    const restrictedPoller = new GamepadPoller({
+      transport,
+      getGamepads: () => {
+        throw new DOMException('Gamepad blocked by Permissions-Policy', 'SecurityError');
+      },
+    });
+    expect(() => restrictedPoller.poll()).not.toThrow();
+
+    // 2. While paused (`uiCaptured = true`), Start (button 9) edge still fires onPauseToggleRequested while gameplay sticks/buttons stay suppressed
+    const onPause = vi.fn();
+    let padState = {
+      index: 0,
+      connected: true,
+      axes: [0.9, -0.8, 0.7, 0.6],
+      buttons: Array.from({ length: 16 }, (_, idx) => ({
+        pressed: idx === 0 || idx === 9,
+        value: idx === 0 || idx === 9 ? 1 : 0,
+      })),
+    };
+    const pausePoller = new GamepadPoller({
+      transport,
+      onPauseToggleRequested: onPause,
+      getGamepads: () => [padState],
+    });
+    pausePoller.poll(true);
+    expect(onPause).toHaveBeenCalledOnce();
+    const pausedSnap = transport.drainToSnapshot();
+    expect(pausedSnap.gamepadAxes[0]).toBe(0);
+    expect(pausedSnap.buttonsHeld).toBe(0n);
+
+    // 3. Switching active gamepad index releases prior gamepad's held buttons cleanly
+    let activePadIndex = 0;
+    const switchPoller = new GamepadPoller({
+      transport,
+      getGamepads: () =>
+        activePadIndex === 0
+          ? [
+              {
+                index: 0,
+                connected: true,
+                axes: [0, 0, 0, 0],
+                buttons: Array.from({ length: 16 }, (_, idx) => ({
+                  pressed: idx === 0,
+                  value: idx === 0 ? 1 : 0,
+                })),
+              },
+            ]
+          : [
+              null,
+              {
+                index: 1,
+                connected: true,
+                axes: [0, 0, 0, 0],
+                buttons: Array.from({ length: 16 }, () => ({ pressed: false, value: 0 })),
+              },
+            ],
+    });
+    switchPoller.poll(false);
+    expect((transport.drainToSnapshot().buttonsHeld & (1n << BigInt(InputAction.Jump))) !== 0n).toBe(
+      true,
+    );
+    activePadIndex = 1;
+    switchPoller.poll(false);
+    const afterSwitch = transport.drainToSnapshot();
+    expect(afterSwitch.buttonsHeld & (1n << BigInt(InputAction.Jump))).toBe(0n);
+    expect(afterSwitch.buttonsReleasedLatch & (1n << BigInt(InputAction.Jump))).not.toBe(0n);
+
+    // 4. WebHidDualSenseModule invokes onDisconnect & rejects Bluetooth collections lacking Output Report 0x02
+    const onDisconnect = vi.fn();
+    let disconnectCb: ((ev: { device?: unknown }) => void) | null = null;
+    const sendReport = vi.fn().mockResolvedValue(undefined);
+    const btDevice = {
+      opened: false,
+      vendorId: SONY_VENDOR_ID,
+      productId: DUALSENSE_PRODUCT_ID,
+      productName: 'DualSense Bluetooth',
+      collections: [{ outputReports: [{ reportId: 0x31 }] }], // BT report 0x31 only, NO USB 0x02!
+      open: async () => {
+        btDevice.opened = true;
+      },
+      close: async () => {
+        btDevice.opened = false;
+      },
+      sendReport,
+    };
+    const btHid = new WebHidDualSenseModule(
+      transport,
+      {
+        requestDevice: async () => [btDevice],
+        addEventListener: (_t, fn) => {
+          disconnectCb = fn as typeof disconnectCb;
+        },
+        removeEventListener: () => {
+          disconnectCb = null;
+        },
+      },
+      { onDisconnect },
+    );
+    expect(await btHid.requestAndConnect()).toBe(true);
+    expect(
+      await btHid.setAdaptiveTriggers(
+        { mode: 'continuous', startPosition: 30, force: 160 },
+        { mode: 'off' },
+      ),
+    ).toBe(false);
+    expect(sendReport).not.toHaveBeenCalled();
+
+    disconnectCb?.({ device: btDevice });
+    expect(onDisconnect).toHaveBeenCalledOnce();
+    await btHid.disconnect();
+  });
 });

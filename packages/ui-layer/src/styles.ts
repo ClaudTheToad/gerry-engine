@@ -35,13 +35,32 @@ export const TIER1_COMPOSITOR_CSS = `
   pointer-events: auto;
   contain: layout style paint;
   opacity: 1;
-  transition: opacity 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: opacity 140ms cubic-bezier(0.2, 0.8, 0.2, 1), display 140ms allow-discrete;
+}
+
+@starting-style {
+  .e3-pause-scrim[data-open="true"] {
+    opacity: 0;
+  }
 }
 
 .e3-pause-scrim[data-open="false"] {
   display: none;
   opacity: 0;
   pointer-events: none;
+  transition: none;
+}
+
+.e3-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .e3-modal-card {

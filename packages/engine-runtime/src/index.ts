@@ -3,6 +3,8 @@ import { INPUT_FRAME_STATE_BYTES, supportsWasmRelaxedSimd } from '@3engine/abi';
 export interface EngineHostCapabilities {
   readonly crossOriginIsolated: boolean;
   readonly supportsOffscreenCanvas: boolean;
+  readonly supportsTransferControlToOffscreen: boolean;
+  readonly supportsWorker: boolean;
   readonly supportsWebGPU: boolean;
   readonly supportsRelaxedSimd: boolean;
   readonly mode: 'mode-a-worker-sab' | 'mode-b-mainthread-fallback';
@@ -11,20 +13,40 @@ export interface EngineHostCapabilities {
 export function detectEngineHostCapabilities(
   globalScope: typeof globalThis = globalThis,
 ): EngineHostCapabilities {
+  const scope = globalScope as {
+    crossOriginIsolated?: boolean;
+    OffscreenCanvas?: unknown;
+    Worker?: unknown;
+    HTMLCanvasElement?: { prototype?: { transferControlToOffscreen?: unknown } };
+    navigator?: { gpu?: unknown };
+  };
   const isolated = Boolean(
-    (globalScope as { crossOriginIsolated?: boolean }).crossOriginIsolated &&
-      typeof SharedArrayBuffer !== 'undefined',
+    scope.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined',
   );
-  const offscreen = typeof OffscreenCanvas !== 'undefined';
-  const nav = (globalScope as { navigator?: { gpu?: unknown } }).navigator;
+  const offscreen =
+    typeof scope.OffscreenCanvas !== 'undefined' ||
+    typeof OffscreenCanvas !== 'undefined';
+  const workerSupported =
+    typeof scope.Worker !== 'undefined' || typeof Worker !== 'undefined';
+  const htmlCanvasProto =
+    scope.HTMLCanvasElement?.prototype ??
+    (typeof HTMLCanvasElement !== 'undefined' ? HTMLCanvasElement.prototype : undefined);
+  const canTransfer =
+    htmlCanvasProto !== undefined
+      ? typeof htmlCanvasProto.transferControlToOffscreen === 'function'
+      : offscreen;
+  const nav = scope.navigator;
   const webgpu = Boolean(nav && 'gpu' in nav && nav.gpu);
   const relaxed = supportsWasmRelaxedSimd();
+  const canModeA = isolated && offscreen && canTransfer && workerSupported;
   return {
     crossOriginIsolated: isolated,
     supportsOffscreenCanvas: offscreen,
+    supportsTransferControlToOffscreen: canTransfer,
+    supportsWorker: workerSupported,
     supportsWebGPU: webgpu,
     supportsRelaxedSimd: relaxed,
-    mode: isolated && offscreen ? 'mode-a-worker-sab' : 'mode-b-mainthread-fallback',
+    mode: canModeA ? 'mode-a-worker-sab' : 'mode-b-mainthread-fallback',
   };
 }
 

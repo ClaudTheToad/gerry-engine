@@ -15,14 +15,23 @@ export type AdaptiveTriggerEffect =
       readonly force: number;
     };
 
+export interface HidCollectionInfoLike {
+  readonly outputReports?: ReadonlyArray<{ readonly reportId?: number }>;
+}
+
 export interface HidDeviceLike {
   readonly opened: boolean;
   readonly vendorId: number;
   readonly productId: number;
   readonly productName: string;
+  readonly collections?: ReadonlyArray<HidCollectionInfoLike>;
   open(): Promise<void>;
   close(): Promise<void>;
   sendReport(reportId: number, data: BufferSource): Promise<void>;
+}
+
+export interface WebHidDualSenseOptions {
+  readonly onDisconnect?: () => void;
 }
 
 export interface HidConnectionEventLike {
@@ -50,6 +59,7 @@ export interface NavigatorHidLike {
 export class WebHidDualSenseModule {
   private readonly transport: InputTransport;
   private readonly hidApi: NavigatorHidLike | null;
+  private readonly onDisconnect?: () => void;
   private device: HidDeviceLike | null = null;
   private disconnectSubscribed = false;
   // Pre-allocated 47-byte USB Output Report 0x02 payload (zero runtime allocations).
@@ -60,11 +70,17 @@ export class WebHidDualSenseModule {
     if (!ev.device || ev.device === this.device || !this.device.opened) {
       this.device = null;
       this.transport.updateStatusFlag(INPUT_STATUS_WEBHID_ACTIVE, false);
+      this.onDisconnect?.();
     }
   };
 
-  public constructor(transport: InputTransport, customHid?: NavigatorHidLike | null) {
+  public constructor(
+    transport: InputTransport,
+    customHid?: NavigatorHidLike | null,
+    options?: WebHidDualSenseOptions,
+  ) {
     this.transport = transport;
+    this.onDisconnect = options?.onDisconnect;
     if (customHid !== undefined) {
       this.hidApi = customHid;
     } else if (typeof navigator !== 'undefined' && 'hid' in navigator) {
@@ -115,10 +131,24 @@ export class WebHidDualSenseModule {
       return true;
     } catch {
       if (!this.isConnected()) {
+        this.device = null;
         this.transport.updateStatusFlag(INPUT_STATUS_WEBHID_ACTIVE, false);
       }
       return false;
     }
+  }
+
+  private supportsUsbOutputReport02(device: HidDeviceLike): boolean {
+    const collections = device.collections;
+    if (!collections || collections.length === 0) {
+      return true; // Minimal stub or unspecified collections
+    }
+    for (const col of collections) {
+      if (col.outputReports?.some((r: { readonly reportId?: number }) => r.reportId === 0x02)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public async setAdaptiveTriggers(
@@ -126,6 +156,10 @@ export class WebHidDualSenseModule {
     rightEffect: AdaptiveTriggerEffect,
   ): Promise<boolean> {
     if (!this.device || !this.device.opened) return false;
+    if (!this.supportsUsbOutputReport02(this.device)) {
+      // Bluetooth DualSense uses Report 0x31 with CRC-32; skip sending invalid USB Report 0x02
+      return false;
+    }
     const buf = this.usbReport02;
     buf.fill(0);
     // DualSense USB Report 0x02 valid-flag bits: bit 2 = R2 trigger, bit 3 = L2 trigger
@@ -171,12 +205,15 @@ function encodeTriggerBlock(
       out[offset + 1] = clampByte(effect.startPosition);
       out[offset + 2] = clampByte(effect.force);
       break;
-    case 'weapon-section':
+    case 'weapon-section': {
+      const start = clampByte(effect.startPosition);
+      const end = Math.max(start, clampByte(effect.endPosition));
       out[offset] = 0x02;
-      out[offset + 1] = clampByte(effect.startPosition);
-      out[offset + 2] = clampByte(effect.endPosition);
+      out[offset + 1] = start;
+      out[offset + 2] = end;
       out[offset + 3] = clampByte(effect.force);
       break;
+    }
   }
 }
 

@@ -86,6 +86,7 @@ const LBL_BKT = encodeLabel(' BKT:');
 const LBL_AWK = encodeLabel('AWK:');
 const LBL_AUD = encodeLabel(' VOX:');
 const LBL_DSP = encodeLabel(' DSP:');
+const LBL_US = encodeLabel('US');
 const LBL_UPL = encodeLabel('UPL:');
 const LBL_KB = encodeLabel('KB VRAM:');
 const LBL_MB = encodeLabel('MB');
@@ -249,10 +250,24 @@ export class ZeroGcTelemetryHud {
     return this.hudScene !== null;
   }
 
+  public get fallbackCamera(): THREE.OrthographicCamera | null {
+    return this.hudCamera;
+  }
+
+  public get fallbackPanelMesh(): THREE.Mesh | null {
+    return this.panelMesh;
+  }
+
+  public get fallbackCrosshairMesh(): THREE.Mesh | null {
+    return this.crosshairMesh;
+  }
+
   private ensureFallbackScene(): void {
     if (this.hudScene !== null) return;
 
     this.hudScene = new THREE.Scene();
+    // Standard right-handed orthographic camera (top = height > bottom = 0, det(P) > 0)
+    // paired with positive mesh scales (det(M) > 0) prevents backface-culling under FrontSide!
     this.hudCamera = new THREE.OrthographicCamera(
       0,
       this.viewportWidth,
@@ -262,13 +277,15 @@ export class ZeroGcTelemetryHud {
       1,
     );
 
+    const flippedUv = vec2(uv().x, uv().y.oneMinus());
+
     this.panelMat = new MeshBasicNodeMaterial({
       transparent: true,
       depthTest: false,
       depthWrite: false,
       toneMapped: false,
     });
-    this.panelMat.colorNode = texture(this.hudTexture, uv());
+    this.panelMat.colorNode = texture(this.hudTexture, flippedUv);
 
     const panelGeom = new THREE.PlaneGeometry(1, 1);
     this.panelMesh = new THREE.Mesh(panelGeom, this.panelMat);
@@ -280,7 +297,7 @@ export class ZeroGcTelemetryHud {
       depthWrite: false,
       toneMapped: false,
     });
-    this.crosshairMat.colorNode = texture(this.crosshairTex, uv());
+    this.crosshairMat.colorNode = texture(this.crosshairTex, flippedUv);
 
     const chGeom = new THREE.PlaneGeometry(16, 16);
     this.crosshairMesh = new THREE.Mesh(chGeom, this.crosshairMat);
@@ -296,17 +313,17 @@ export class ZeroGcTelemetryHud {
     const h = this.viewportHeight;
     this.hudCamera.left = 0;
     this.hudCamera.right = w;
-    this.hudCamera.top = 0;
-    this.hudCamera.bottom = h;
+    this.hudCamera.top = h;
+    this.hudCamera.bottom = 0;
     this.hudCamera.updateProjectionMatrix();
 
-    // Scale 256x64 bitmap 1.5x -> 384x96 top-left panel at (12, 12)
+    // Scale 256x64 bitmap 1.5x -> 384x96 top-left panel at 12px inset (positive Y up)
     const panelW = 384;
     const panelH = 96;
-    this.panelMesh.scale.set(panelW, -panelH, 1);
-    this.panelMesh.position.set(12 + panelW * 0.5, 12 + panelH * 0.5, 0);
+    this.panelMesh.scale.set(panelW, panelH, 1);
+    this.panelMesh.position.set(12 + panelW * 0.5, h - 12 - panelH * 0.5, 0);
 
-    this.crosshairMesh.scale.set(1, -1, 1);
+    this.crosshairMesh.scale.set(1, 1, 1);
     this.crosshairMesh.position.set(w * 0.5, h * 0.5, 0);
   }
 
@@ -376,7 +393,7 @@ export class ZeroGcTelemetryHud {
     len = writeUintAscii(lb, len, snap.activeBuckets);
     this.blitAsciiLine(lb, len, 4, 14, 226, 232, 240);
 
-    // Line 3 (y = 24): "AWK:2200 VOX:64 DSP:98"
+    // Line 3 (y = 24): "AWK:2200 VOX:64 DSP:98US"
     len = 0;
     len = writeBytes(lb, len, LBL_AWK);
     len = writeUintAscii(lb, len, snap.awakeBodies);
@@ -384,6 +401,7 @@ export class ZeroGcTelemetryHud {
     len = writeUintAscii(lb, len, snap.activeAudioVoices);
     len = writeBytes(lb, len, LBL_DSP);
     len = writeUintAscii(lb, len, Math.round(snap.audioQuantumUs));
+    len = writeBytes(lb, len, LBL_US);
     this.blitAsciiLine(lb, len, 4, 24, 226, 232, 240);
 
     // Line 4 (y = 34): "UPL:560KB VRAM:86MB"

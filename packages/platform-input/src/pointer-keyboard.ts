@@ -36,7 +36,14 @@ export interface WheelEventLike {
   preventDefault?: () => void;
 }
 
+export interface PointerLockDocumentLike {
+  readonly pointerLockElement?: unknown;
+  addEventListener(type: string, listener: () => void): void;
+  removeEventListener(type: string, listener: () => void): void;
+}
+
 export interface PointerLockCapableElement {
+  readonly ownerDocument?: PointerLockDocumentLike | null;
   requestPointerLock(options?: { unadjustedMovement?: boolean }): Promise<void> | void;
 }
 
@@ -45,6 +52,8 @@ export interface PointerKeyboardControllerOptions {
   readonly keybinds?: KeybindRegistry;
   readonly nowUs?: () => number;
   readonly onPauseToggleRequested?: () => void;
+  readonly onDebugOverlayToggleRequested?: () => void;
+  readonly onPointerLockLost?: () => void;
   /**
    * When `true` (default), mouse-look deltas require either active Pointer Lock or an active
    * primary-button drag (`buttons & 1`), preventing unlocked cursor hover from spinning the camera.
@@ -62,6 +71,8 @@ export class PointerKeyboardController {
 
   private readonly nowUs: () => number;
   private readonly onPauseToggleRequested?: () => void;
+  private readonly onDebugOverlayToggleRequested?: () => void;
+  private readonly onPointerLockLost?: () => void;
   private readonly requirePointerLockForLook: boolean;
   private uiCaptured = false;
   private pointerLocked = false;
@@ -74,26 +85,33 @@ export class PointerKeyboardController {
   private readonly boundPointerMove = (e: PointerEvent): void => this.handlePointerMove(e);
   private readonly boundPointerDown = (e: PointerEvent): void => this.handlePointerDown(e);
   private readonly boundPointerUp = (e: PointerEvent): void => this.handlePointerUp(e);
+  private readonly boundPointerCancel = (e: PointerEvent): void => this.handlePointerCancel(e);
   private readonly boundWheel = (e: WheelEvent): void => this.handleWheel(e);
   private readonly boundBlur = (): void => this.handleFocusLost();
   private readonly boundFocus = (): void => this.handleFocusRegained();
   private readonly boundVisibility = (): void => {
-    if (typeof document === 'undefined') return;
-    if (document.hidden) {
+    const doc = this.getAttachedDocument();
+    if (!doc) return;
+    if (doc.hidden) {
       this.handleFocusLost();
-    } else if (document.hasFocus?.() !== false) {
+    } else if (doc.hasFocus?.() !== false) {
       this.handleFocusRegained();
     }
   };
   private readonly boundPointerLockChange = (): void => {
-    if (typeof document === 'undefined') return;
+    const doc = this.getAttachedDocument();
+    if (!doc) return;
+    const wasLocked = this.pointerLocked;
     const locked =
-      this.attachedTarget !== null && document.pointerLockElement === this.attachedTarget;
+      this.attachedTarget !== null && doc.pointerLockElement === this.attachedTarget;
     this.pointerLocked = locked;
     this.transport.updateStatusFlag(INPUT_STATUS_POINTER_LOCKED, locked);
     if (!locked) {
       this.transport.updateStatusFlag(INPUT_STATUS_UNADJUSTED_MOVEMENT, false);
       this.transport.flushAllHeldActions(this.nowUs());
+      if (wasLocked && !this.uiCaptured) {
+        this.onPointerLockLost?.();
+      }
     }
   };
   private readonly boundPointerLockError = (): void => {
@@ -114,8 +132,14 @@ export class PointerKeyboardController {
       options.nowUs ??
       (() => (typeof performance !== 'undefined' ? performance.now() * 1000 : Date.now() * 1000));
     this.onPauseToggleRequested = options.onPauseToggleRequested;
+    this.onDebugOverlayToggleRequested = options.onDebugOverlayToggleRequested;
+    this.onPointerLockLost = options.onPointerLockLost;
     this.requirePointerLockForLook = options.requirePointerLockForLook ?? true;
     this.transport.updateStatusFlag(INPUT_STATUS_WINDOW_FOCUSED, true);
+  }
+
+  private getAttachedDocument(): Document | null {
+    return this.attachedWindow?.document ?? (typeof document !== 'undefined' ? document : null);
   }
 
   public setUiInputCaptured(captured: boolean): void {
@@ -153,6 +177,7 @@ export class PointerKeyboardController {
     targetElement.addEventListener('pointermove', this.boundPointerMove);
     targetElement.addEventListener('pointerdown', this.boundPointerDown);
     win.addEventListener('pointerup', this.boundPointerUp);
+    win.addEventListener('pointercancel', this.boundPointerCancel);
     targetElement.addEventListener('wheel', this.boundWheel, { passive: false });
     targetElement.addEventListener('contextmenu', this.boundContextMenu);
   }
@@ -165,6 +190,7 @@ export class PointerKeyboardController {
       win.removeEventListener('blur', this.boundBlur);
       win.removeEventListener('focus', this.boundFocus);
       win.removeEventListener('pointerup', this.boundPointerUp);
+      win.removeEventListener('pointercancel', this.boundPointerCancel);
       win.document.removeEventListener('visibilitychange', this.boundVisibility);
       win.document.removeEventListener('pointerlockchange', this.boundPointerLockChange);
       win.document.removeEventListener('pointerlockerror', this.boundPointerLockError);
@@ -185,19 +211,102 @@ export class PointerKeyboardController {
     this.detach();
   }
 
+  private resolveElementDocument(
+    element: PointerLockCapableElement,
+  ): PointerLockDocumentLike | null {
+    if (element.ownerDocument) {
+      return element.ownerDocument;
+    }
+    return this.getAttachedDocument();
+  }
+
   private verifyPointerLockedElement(element: PointerLockCapableElement): boolean {
-    const doc = this.attachedWindow?.document ?? (typeof document !== 'undefined' ? document : null);
+    const doc = this.resolveElementDocument(element);
     if (!doc) {
       return true; // Headless non-DOM unit test stub
     }
     return (doc.pointerLockElement as unknown) === (element as unknown);
   }
 
+  private async attemptPointerLock(
+    element: PointerLockCapableElement,
+    options?: { unadjustedMovement?: boolean },
+  ): Promise<boolean> {
+    const doc = this.resolveElementDocument(element);
+    let syncError = false;
+    let syncChanged = false;
+    let resolveVoid: ((locked: boolean) => void) | null = null;
+    const onChange = (): void => {
+      syncChanged = true;
+      resolveVoid?.((doc?.pointerLockElement as unknown) === (element as unknown));
+    };
+    const onError = (): void => {
+      syncError = true;
+      resolveVoid?.(false);
+    };
+
+    if (doc) {
+      doc.addEventListener('pointerlockchange', onChange);
+      doc.addEventListener('pointerlockerror', onError);
+    }
+
+    let res: Promise<void> | void;
+    try {
+      res = options ? element.requestPointerLock(options) : element.requestPointerLock();
+    } catch {
+      doc?.removeEventListener('pointerlockchange', onChange);
+      doc?.removeEventListener('pointerlockerror', onError);
+      return false;
+    }
+
+    if (res && typeof (res as PromiseLike<void>).then === 'function') {
+      doc?.removeEventListener('pointerlockchange', onChange);
+      doc?.removeEventListener('pointerlockerror', onError);
+      try {
+        await res;
+        return this.verifyPointerLockedElement(element);
+      } catch {
+        return false;
+      }
+    }
+
+    // Classic pre-Promise void `requestPointerLock()`: headless stub succeeds directly.
+    if (!doc) {
+      return true;
+    }
+    if (syncError) {
+      doc.removeEventListener('pointerlockchange', onChange);
+      doc.removeEventListener('pointerlockerror', onError);
+      return false;
+    }
+    if (syncChanged || (doc.pointerLockElement as unknown) === (element as unknown)) {
+      doc.removeEventListener('pointerlockchange', onChange);
+      doc.removeEventListener('pointerlockerror', onError);
+      return (doc.pointerLockElement as unknown) === (element as unknown);
+    }
+
+    // Await asynchronous browser lock acquisition (`pointerlockchange` vs `pointerlockerror`)
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (locked: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        doc.removeEventListener('pointerlockchange', onChange);
+        doc.removeEventListener('pointerlockerror', onError);
+        resolve(locked);
+      };
+      resolveVoid = finish;
+      const timer = setTimeout(() => {
+        finish((doc.pointerLockElement as unknown) === (element as unknown));
+      }, 500);
+    });
+  }
+
   /**
    * Requests raw OS mouse input (`unadjustedMovement: true`) bypassing pointer ballistics,
-   * degrading gracefully to standard `requestPointerLock()` on unsupported OS/browsers.
-   * Derives `INPUT_STATUS_POINTER_LOCKED` solely from `document.pointerLockElement === element`
-   * (avoiding false positives on browsers where `requestPointerLock()` returns `undefined`).
+   * degrading gracefully to standard `requestPointerLock()` on unsupported OS/browsers
+   * (including non-Promise void `requestPointerLock()` implementations that report errors via `pointerlockerror`).
    */
   public async requestRawPointerLock(
     element: PointerLockCapableElement | null = this.attachedTarget,
@@ -205,36 +314,20 @@ export class PointerKeyboardController {
     if (!element) {
       return { locked: false, unadjustedMovement: false };
     }
-    try {
-      const res = element.requestPointerLock({ unadjustedMovement: true });
-      if (res && typeof (res as PromiseLike<void>).then === 'function') {
-        await res;
-      }
-      const locked = this.verifyPointerLockedElement(element);
-      this.pointerLocked = locked;
-      this.transport.updateStatusFlag(INPUT_STATUS_POINTER_LOCKED, locked);
-      this.transport.updateStatusFlag(INPUT_STATUS_UNADJUSTED_MOVEMENT, locked);
-      return { locked, unadjustedMovement: locked };
-    } catch {
-      try {
-        const res = element.requestPointerLock();
-        if (res && typeof (res as PromiseLike<void>).then === 'function') {
-          await res;
-        }
-        const locked = this.verifyPointerLockedElement(element);
-        this.pointerLocked = locked;
-        this.transport.updateStatusFlag(INPUT_STATUS_POINTER_LOCKED, locked);
-        this.transport.updateStatusFlag(INPUT_STATUS_UNADJUSTED_MOVEMENT, false);
-        return { locked, unadjustedMovement: false };
-      } catch {
-        this.pointerLocked = false;
-        this.transport.updateStatusFlag(
-          INPUT_STATUS_POINTER_LOCKED | INPUT_STATUS_UNADJUSTED_MOVEMENT,
-          false,
-        );
-        return { locked: false, unadjustedMovement: false };
-      }
+
+    const rawLocked = await this.attemptPointerLock(element, { unadjustedMovement: true });
+    if (rawLocked) {
+      this.pointerLocked = true;
+      this.transport.updateStatusFlag(INPUT_STATUS_POINTER_LOCKED, true);
+      this.transport.updateStatusFlag(INPUT_STATUS_UNADJUSTED_MOVEMENT, true);
+      return { locked: true, unadjustedMovement: true };
     }
+
+    const fallbackLocked = await this.attemptPointerLock(element);
+    this.pointerLocked = fallbackLocked;
+    this.transport.updateStatusFlag(INPUT_STATUS_POINTER_LOCKED, fallbackLocked);
+    this.transport.updateStatusFlag(INPUT_STATUS_UNADJUSTED_MOVEMENT, false);
+    return { locked: fallbackLocked, unadjustedMovement: false };
   }
 
   public handleKeyDown(e: KeyboardEventLike): void {
@@ -245,6 +338,11 @@ export class PointerKeyboardController {
     if (actionId === InputAction.PauseMenu && this.onPauseToggleRequested) {
       e.preventDefault?.();
       this.onPauseToggleRequested();
+      return;
+    }
+    if (actionId === InputAction.DebugOverlay && this.onDebugOverlayToggleRequested) {
+      e.preventDefault?.();
+      this.onDebugOverlayToggleRequested();
       return;
     }
     if (this.uiCaptured) return;
@@ -266,6 +364,7 @@ export class PointerKeyboardController {
     const actionId = this.keybinds.resolveCode(e.code);
     if (actionId === undefined) return;
     if (actionId === InputAction.PauseMenu && this.onPauseToggleRequested) return;
+    if (actionId === InputAction.DebugOverlay && this.onDebugOverlayToggleRequested) return;
     if (this.uiCaptured) return;
     this.transport.releaseAction(actionId, this.eventTimeUs(e.timeStamp));
   }
@@ -290,9 +389,22 @@ export class PointerKeyboardController {
     this.transport.releaseAction(actionId, this.eventTimeUs(e.timeStamp));
   }
 
+  public handlePointerCancel(e: PointerEventLike): void {
+    this.primaryButtonHeld = false;
+    if (this.uiCaptured) return;
+    const ts = this.eventTimeUs(e.timeStamp);
+    const actionId = this.keybinds.resolveMouseButton(e.button);
+    if (actionId !== undefined) {
+      this.transport.releaseAction(actionId, ts);
+    } else {
+      this.transport.releaseAction(InputAction.PrimaryFire, ts);
+    }
+  }
+
   /**
    * Accumulates all 500–1000+ Hz USB HID sub-frame micro-deltas via `getCoalescedEvents()`,
-   * guarding against historical browser quirks where coalesced items zero out `movementX/Y`.
+   * guarding against historical browser quirks where coalesced items zero out `movementX/Y`
+   * or emit non-finite values.
    * Gates mouse-look on active Pointer Lock or primary-button drag when `requirePointerLockForLook` is true.
    */
   public handlePointerMove(e: PointerEventLike): void {
@@ -304,6 +416,8 @@ export class PointerKeyboardController {
       }
     }
     const ts = this.eventTimeUs(e.timeStamp);
+    const outerDx = Number.isFinite(e.movementX) ? e.movementX : 0;
+    const outerDy = Number.isFinite(e.movementY) ? e.movementY : 0;
     let dx = 0;
     let dy = 0;
 
@@ -313,20 +427,20 @@ export class PointerKeyboardController {
       if (len > 0) {
         for (let i = 0; i < len; i++) {
           const sub = coalesced[i]!;
-          dx += sub.movementX;
-          dy += sub.movementY;
+          dx += Number.isFinite(sub.movementX) ? sub.movementX : 0;
+          dy += Number.isFinite(sub.movementY) ? sub.movementY : 0;
         }
         // Fallback guard if browser left coalesced movementX/Y as 0 while populating outer event
-        if (dx === 0 && dy === 0 && (e.movementX !== 0 || e.movementY !== 0)) {
-          dx = e.movementX;
-          dy = e.movementY;
+        if (dx === 0 && dy === 0 && (outerDx !== 0 || outerDy !== 0)) {
+          dx = outerDx;
+          dy = outerDy;
         }
         this.transport.addMouseDelta(dx, dy, ts);
         return;
       }
     }
 
-    this.transport.addMouseDelta(e.movementX, e.movementY, ts);
+    this.transport.addMouseDelta(outerDx, outerDy, ts);
   }
 
   public handleWheel(e: WheelEventLike): void {

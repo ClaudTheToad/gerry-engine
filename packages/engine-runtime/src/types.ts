@@ -124,6 +124,10 @@ export type WorkerIncomingMessage =
       readonly linearGain: number;
     }
   | {
+      readonly type: 'TOGGLE_HUD';
+      readonly enabled?: boolean;
+    }
+  | {
       readonly type: 'REQUEST_METRICS';
       readonly requestId: number;
     }
@@ -150,4 +154,5 @@ export type WorkerOutgoingMessage =
   | {
       readonly type: 'ERROR';
       readonly message: string;
+      readonly requestId?: number;
     };

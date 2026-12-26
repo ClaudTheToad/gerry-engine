@@ -53,6 +53,7 @@ export class EngineUiOverlay {
   private readonly resumeBtn: HTMLButtonElement;
   private readonly badgeStrip: HTMLDivElement;
   private readonly keybindContainer: HTMLDivElement;
+  private readonly liveStatus: HTMLDivElement;
   private readonly webHidBtn: HTMLButtonElement;
   private readonly keybinds: KeybindRegistry;
 
@@ -72,16 +73,33 @@ export class EngineUiOverlay {
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
+    const targetActionId = this.listeningActionId;
+    const binding = this.keybinds.listBindings().find((b) => b.actionId === targetActionId);
+    const label = binding?.label ?? `Action ${targetActionId}`;
     if (e.code !== 'Escape') {
-      this.keybinds.rebindActionPrimary(this.listeningActionId, e.code);
+      this.keybinds.rebindActionPrimary(targetActionId, e.code);
+      this.announceLiveStatus(`Bound ${label} to ${e.code}.`);
+    } else {
+      this.announceLiveStatus(`Keybind remap for ${label} cancelled.`);
     }
     this.listeningActionId = null;
     this.doc.defaultView?.removeEventListener('keydown', this.boundRemapKeyListener, true);
-    this.renderKeybindRows();
+    this.renderKeybindRows(targetActionId);
   };
 
-  private readonly boundFocusTrapListener = (e: KeyboardEvent): void => {
-    if (!this.paused || this.disposed || e.key !== 'Tab') return;
+  private readonly boundModalKeyListener = (e: KeyboardEvent): void => {
+    if (!this.paused || this.disposed) return;
+
+    // WAI-ARIA APG Dialog guarantee: Escape ALWAYS dismisses the open modal when not capturing a keybind
+    // (even if PauseMenu was rebound to another scancode), stopping propagation to prevent double-toggle.
+    if (this.listeningActionId === null && (e.key === 'Escape' || e.code === 'Escape')) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.resume();
+      return;
+    }
+
+    if (e.key !== 'Tab') return;
     const focusables = Array.from(
       this.scrim.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
     );
@@ -162,18 +180,21 @@ export class EngineUiOverlay {
       const nameSpan = this.doc.createElement('span');
       nameSpan.textContent = bus.label;
 
+      const defaultPct = Math.round(bus.defaultGain * 100);
       const pctSpan = this.doc.createElement('span');
-      pctSpan.textContent = `${Math.round(bus.defaultGain * 100)}%`;
+      pctSpan.textContent = `${defaultPct}%`;
 
       const slider = this.doc.createElement('input');
       slider.type = 'range';
       slider.min = '0';
       slider.max = '100';
-      slider.value = String(Math.round(bus.defaultGain * 100));
+      slider.value = String(defaultPct);
+      slider.setAttribute('aria-valuetext', `${defaultPct}%`);
       slider.setAttribute('data-bus-id', String(bus.busId));
       slider.addEventListener('input', () => {
         const pct = Number(slider.value);
         pctSpan.textContent = `${pct}%`;
+        slider.setAttribute('aria-valuetext', `${pct}%`);
         this.onAudioBusGainChange?.(bus.busId, pct / 100);
       });
 
@@ -188,6 +209,12 @@ export class EngineUiOverlay {
 
     this.keybindContainer = this.doc.createElement('div');
     this.keybindContainer.className = 'e3-grid';
+
+    this.liveStatus = this.doc.createElement('div');
+    this.liveStatus.className = 'e3-sr-only';
+    this.liveStatus.setAttribute('role', 'status');
+    this.liveStatus.setAttribute('aria-live', 'polite');
+    this.liveStatus.setAttribute('aria-atomic', 'true');
 
     // Tier-2 Opt-In WebHID Section
     const hidHeading = this.doc.createElement('div');
@@ -224,11 +251,12 @@ export class EngineUiOverlay {
       audioBox,
       keyHeading,
       this.keybindContainer,
+      this.liveStatus,
       hidHeading,
       this.webHidBtn,
     );
     this.scrim.appendChild(card);
-    this.scrim.addEventListener('keydown', this.boundFocusTrapListener);
+    this.doc.addEventListener('keydown', this.boundModalKeyListener);
     this.root.appendChild(this.scrim);
 
     this.renderStatusBadges();
@@ -267,7 +295,7 @@ export class EngineUiOverlay {
     if (this.disposed) return;
     this.disposed = true;
     this.cancelPendingRemap();
-    this.scrim.removeEventListener('keydown', this.boundFocusTrapListener);
+    this.doc.removeEventListener('keydown', this.boundModalKeyListener);
     this.scrim.remove();
     this.root.classList.remove('e3-ui-root');
     this.previouslyFocused = null;
@@ -336,8 +364,13 @@ export class EngineUiOverlay {
     }
   }
 
-  private renderKeybindRows(): void {
+  private announceLiveStatus(message: string): void {
+    this.liveStatus.textContent = message;
+  }
+
+  private renderKeybindRows(focusActionId?: InputActionId): void {
     this.keybindContainer.replaceChildren();
+    let buttonToFocus: HTMLButtonElement | null = null;
     for (const binding of this.keybinds.listBindings()) {
       const label = this.doc.createElement('span');
       label.textContent = binding.label;
@@ -352,14 +385,24 @@ export class EngineUiOverlay {
         ? 'Press key...'
         : binding.primaryCode || 'Unbound';
 
+      if (focusActionId === binding.actionId) {
+        buttonToFocus = btn;
+      }
+
       btn.addEventListener('click', () => {
         this.cancelPendingRemap();
         this.listeningActionId = binding.actionId;
-        this.renderKeybindRows();
+        this.announceLiveStatus(
+          `Listening for key for ${binding.label}. Press Escape to cancel.`,
+        );
+        this.renderKeybindRows(binding.actionId);
         this.doc.defaultView?.addEventListener('keydown', this.boundRemapKeyListener, true);
       });
 
       this.keybindContainer.append(label, btn);
+    }
+    if (buttonToFocus && this.paused) {
+      buttonToFocus.focus?.();
     }
   }
 

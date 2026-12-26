@@ -12,6 +12,9 @@ import {
   RENDER_MAX_INSTANCES,
   RENDER_WEBGL2_TEX_HEIGHT,
   RENDER_WEBGL2_TEX_WIDTH,
+  STATIC_MAT_FLOOR,
+  STATIC_MAT_OCCLUSION_WALL,
+  STATIC_MAT_PILLAR,
 } from '@3engine/abi';
 import {
   AssetStreamer,
@@ -269,6 +272,8 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
           UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
           UNPACK_ALIGNMENT: 0x0cf5,
           UNPACK_ROW_LENGTH: 0x0cf2,
+          UNPACK_SKIP_PIXELS: 0x0cf4,
+          UNPACK_SKIP_ROWS: 0x0cf3,
           bindTexture: glBindTextureSpy,
           pixelStorei: glPixelStoreiSpy,
           texSubImage2D: texSubImage2DSpy,
@@ -299,6 +304,8 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
     expect(statePixelStoreiSpy).toHaveBeenCalledWith(0x9241, false);
     expect(statePixelStoreiSpy).toHaveBeenCalledWith(0x0cf5, 4);
     expect(statePixelStoreiSpy).toHaveBeenCalledWith(0x0cf2, 0);
+    expect(statePixelStoreiSpy).toHaveBeenCalledWith(0x0cf4, 0);
+    expect(statePixelStoreiSpy).toHaveBeenCalledWith(0x0cf3, 0);
     expect(stateUnbindTextureSpy).toHaveBeenCalledTimes(1);
     expect(glBindTextureSpy).not.toHaveBeenCalled();
     expect(glPixelStoreiSpy).not.toHaveBeenCalled();
@@ -764,5 +771,318 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
       'CustomTestAlloy',
     );
     customGeom.dispose();
+  });
+
+  it('fixes fallback HUD orthographic handedness (top > bottom, positive scales) & appends US unit to DSP readout', () => {
+    const hud = new ZeroGcTelemetryHud(1280, 720, 0);
+    const mockRenderer = {
+      autoClear: true,
+      render: vi.fn(),
+    };
+    hud.render(mockRenderer as never);
+    expect(hud.hasFallbackSceneAllocated).toBe(true);
+    expect(mockRenderer.render).toHaveBeenCalledTimes(1);
+
+    const cam = hud.fallbackCamera!;
+    expect(cam.top).toBe(720);
+    expect(cam.bottom).toBe(0);
+    expect(cam.top).toBeGreaterThan(cam.bottom);
+    expect(cam.left).toBe(0);
+    expect(cam.right).toBe(1280);
+
+    const panel = hud.fallbackPanelMesh!;
+    expect(panel.scale.x).toBe(384);
+    expect(panel.scale.y).toBe(96);
+    expect(panel.scale.z).toBe(1);
+    expect(panel.position.x).toBe(12 + 384 * 0.5);
+    expect(panel.position.y).toBe(720 - 12 - 96 * 0.5);
+
+    const crosshair = hud.fallbackCrosshairMesh!;
+    expect(crosshair.scale.x).toBe(1);
+    expect(crosshair.scale.y).toBe(1);
+    expect(crosshair.position.x).toBe(640);
+    expect(crosshair.position.y).toBe(360);
+
+    // Resize keeps standard top > bottom convention
+    hud.resize(1920, 1080);
+    expect(cam.top).toBe(1080);
+    expect(cam.bottom).toBe(0);
+    expect(panel.position.y).toBe(1080 - 12 - 96 * 0.5);
+
+    // DSP line (`y = 58..65`) draws `US` suffix glyphs after the numeric readout
+    hud.update(
+      {
+        fps: 120,
+        frameTimeMs: 8.33,
+        simTimeMs: 2.0,
+        gpuEncodeMs: 0.5,
+        backend: 'webgpu',
+        runtimeMode: 'worker-sab',
+        totalEntities: 50_000,
+        visibleInstances: 10_000,
+        activeBuckets: 8,
+        awakeBodies: 100,
+        activeAudioVoices: 16,
+        audioQuantumUs: 220,
+        uploadBytesPerFrame: 320_000,
+        vramTexturesBytes: 4 * 1024 * 1024,
+      },
+      true,
+      0,
+    );
+    // Line 3 starts at x = 4, y = 24: "AWK:100 VOX:16 DSP:220US"
+    // "US" sits at char indices 22..23 -> x = 4 + 22*6 = 136..148, y = 24..31
+    let usPixels = 0;
+    for (let y = 24; y < 31; y++) {
+      for (let x = 136; x < 148; x++) {
+        const idx = (y * HUD_TEX_WIDTH + x) * 4;
+        if ((hud.pixelBuffer[idx] ?? 0) > 100) usPixels++;
+      }
+    }
+    expect(usPixels).toBeGreaterThan(8);
+    hud.dispose();
+  });
+
+  it('configures mobile-balanced & CSM shadow frustums (>= 360 far), lean castShadowPositionNode, shell eviction & bucket pooling', () => {
+    const offscreenStub = {
+      width: 1280,
+      height: 720,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getContext: () => null,
+    } as unknown as OffscreenCanvas;
+
+    // 1. mobile-balanced single-cascade shadow camera covers [-75, 75] and far >= 360
+    const mobileRenderer = new EngineRenderer({
+      canvas: offscreenStub,
+      width: 1280,
+      height: 720,
+      forceWebGL: true,
+      quality: 'mobile-balanced',
+    });
+    (mobileRenderer as unknown as { setupLightingAndCsm(): void }).setupLightingAndCsm();
+    const mobileCam = mobileRenderer.directionalSunLight!.shadow.camera;
+    expect(mobileCam.left).toBe(-75);
+    expect(mobileCam.right).toBe(75);
+    expect(mobileCam.top).toBe(75);
+    expect(mobileCam.bottom).toBe(-75);
+    expect(mobileCam.far).toBeGreaterThanOrEqual(360);
+
+    // 2. competitive-120hz CSM sun shadow camera far >= 360 (prevents distant cascade clipping)
+    const csmRenderer = new EngineRenderer({
+      canvas: offscreenStub,
+      width: 1280,
+      height: 720,
+      forceWebGL: true,
+      quality: 'competitive-120hz',
+    });
+    (csmRenderer as unknown as { setupLightingAndCsm(): void }).setupLightingAndCsm();
+    expect(csmRenderer.directionalSunLight!.shadow.camera.far).toBeGreaterThanOrEqual(360);
+
+    // 3. Cohort material attaches lean position-only castShadowPositionNode & avoids 2 MiB startup allocation
+    const storageRes = createDualTierStorageResources(true);
+    expect((storageRes.ssboAttr!.array as Float32Array).byteLength).toBeLessThan(1024);
+    const catalog = new ProceduralPbrAssetCatalog(16);
+    const shell = createCohortShell(
+      0,
+      0,
+      catalog.getOrSynthesizeGeometry(0),
+      catalog.getOrSynthesizeMaterialSpec(0),
+      storageRes,
+    );
+    expect(shell.material.castShadowPositionNode).toBeTruthy();
+    expect(shell.material.castShadowPositionNode).not.toBe(shell.material.positionNode);
+    shell.instancedGeometry.dispose();
+    shell.material.dispose();
+    storageRes.dispose();
+    catalog.dispose();
+
+    // 4. Duplicate (meshId, materialId) buckets allocate distinct pooled shells & dynamic override evicts them
+    const wasmMem = new WebAssembly.Memory({ initial: 64, maximum: 64 });
+    const hdrOffset = 0;
+    const bktOffset = RENDER_FRAME_HEADER_BYTES;
+    const instOffset = bktOffset + RENDER_MAX_BUCKETS * RENDER_BUCKET_DESCRIPTOR_BYTES;
+    const hdrU32 = new Uint32Array(wasmMem.buffer, hdrOffset, 16);
+    hdrU32[0] = RENDER_FRAME_MAGIC;
+    hdrU32[1] = 64;
+    hdrU32[2] = 1;
+    hdrU32[4] = instOffset;
+    hdrU32[5] = 250; // visibleInstanceCount = 250
+    hdrU32[6] = bktOffset;
+    hdrU32[7] = 2;
+    // Two buckets with the SAME (meshId=0, materialId=0), second bucket intentionally asks for 500 (> 250) to test clamp
+    new Uint32Array(wasmMem.buffer, bktOffset, 8).set([0, 0, 0, 100, 0, 0, 100, 500]);
+
+    vi.spyOn(csmRenderer.renderer, 'render').mockImplementation(() => {});
+    const csmInternal = csmRenderer as unknown as {
+      initialized: boolean;
+      storageResources: ReturnType<typeof createDualTierStorageResources>;
+    };
+    csmInternal.initialized = true;
+    csmInternal.storageResources = createDualTierStorageResources(false);
+    csmRenderer.renderFromWasm(wasmMem, hdrOffset);
+
+    const shellsMap = (
+      csmRenderer as unknown as {
+        cohortShells: Map<number, Array<{ instancedGeometry: THREE.InstancedBufferGeometry }>>;
+      }
+    ).cohortShells;
+    const pooled = shellsMap.get(packCohortKey(0, 0))!;
+    expect(pooled.length).toBe(2);
+    expect(pooled[0]!.instancedGeometry.instanceCount).toBe(100);
+    expect(pooled[1]!.instancedGeometry.instanceCount).toBe(150); // clamped from 500 to remaining 150!
+
+    // Dynamic override evicts matching cohort shells cleanly
+    const overrideGeom = new THREE.BoxGeometry(1, 1, 1);
+    csmRenderer.registerCohortGeometry(0, overrideGeom);
+    expect(shellsMap.has(packCohortKey(0, 0))).toBe(false);
+    overrideGeom.dispose();
+
+    // 5. deviceLost early-exits BEFORE arenaSync.sync()
+    const syncSpy = vi.spyOn(csmRenderer.arenaSync, 'sync');
+    (csmRenderer as unknown as { deviceLost: boolean }).deviceLost = true;
+    const lostRes = csmRenderer.renderFromWasm(wasmMem, hdrOffset);
+    expect(lostRes.visibleInstanceCount).toBe(0);
+    expect(syncSpy).not.toHaveBeenCalled();
+
+    // 6. StaticArchitectureBuilder reads STATIC_MAT_* tags & wires Mikkelsen surface-gradient normalNode
+    const archBuilder = new StaticArchitectureBuilder();
+    const boxMem = new WebAssembly.Memory({ initial: 1, maximum: 1 });
+    new Float32Array(boxMem.buffer, 0, 24).set([
+      0, -1, 0, 100, 1, 100, STATIC_MAT_FLOOR, 0,
+      10, 4, 0, 1.2, 4, 1.2, STATIC_MAT_PILLAR, 0,
+      0, 3, -30, 8, 3, 1, STATIC_MAT_OCCLUSION_WALL, 0,
+    ]);
+    const taggedBatch = archBuilder.buildFromWasmBoxes(boxMem, 0, 3, 8);
+    expect(taggedBatch.instanceCount).toBe(3);
+    expect(archBuilder.material!.normalNode).toBeTruthy();
+    archBuilder.dispose();
+  });
+
+  it('ref-counts shared AbortSignals in AssetStreamer, disposes duplicate textures & prior KTX2Loader, and fires onEvict', async () => {
+    const evicted: Array<{ key: string; bytes: number }> = [];
+    const MB = 1024 * 1024;
+    const streamer = new AssetStreamer({
+      maxTextureVramBytes: 4 * MB,
+      onEvict: (record) => evicted.push({ key: record.key, bytes: record.vramBytes }),
+    });
+
+    // Duplicate registerTexture disposes replaced duplicate & onEvict fires on LRU eviction
+    const a1 = new THREE.Texture();
+    const aDup = new THREE.Texture();
+    const dupDispose = vi.spyOn(aDup, 'dispose');
+    streamer.registerTexture('tex_a', a1, 3 * MB);
+    streamer.registerTexture('tex_a', aDup, 3 * MB);
+    expect(dupDispose).toHaveBeenCalledTimes(1);
+
+    const b1 = new THREE.Texture();
+    streamer.registerTexture('tex_b', b1, 3 * MB);
+    expect(evicted).toEqual([{ key: 'tex_a', bytes: 3 * MB }]);
+
+    // Shared in-flight KTX2 stream: aborting caller A MUST NOT abort caller B!
+    let resolveParse!: (tex: THREE.CompressedTexture) => void;
+    const parseSpy = vi.fn(
+      (_buf: ArrayBuffer, onLoad: (tex: THREE.CompressedTexture) => void) => {
+        resolveParse = onLoad;
+      },
+    );
+    const oldKtx2Dispose = vi.fn();
+    (streamer as unknown as { ktx2Loader: { parse: typeof parseSpy; dispose: () => void } }).ktx2Loader = {
+      parse: parseSpy,
+      dispose: oldKtx2Dispose,
+    };
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => new ArrayBuffer(16),
+    }) as unknown as typeof fetch;
+
+    try {
+      const ctrlA = new AbortController();
+      const ctrlB = new AbortController();
+      const pA = streamer.enqueueKtx2Stream({
+        key: 'shared_tex',
+        url: 'textures/shared.ktx2',
+        boundingRadius: 2,
+        distanceSq: 4,
+        signal: ctrlA.signal,
+      });
+      const pB = streamer.enqueueKtx2Stream({
+        key: 'shared_tex',
+        url: 'textures/shared.ktx2',
+        boundingRadius: 2,
+        distanceSq: 4,
+        signal: ctrlB.signal,
+      });
+
+      await vi.waitFor(() => expect(parseSpy).toHaveBeenCalledTimes(1));
+      ctrlA.abort();
+      await expect(pA).rejects.toThrow(/aborted/i);
+
+      const sharedTex = new THREE.CompressedTexture([], 128, 128);
+      resolveParse(sharedTex);
+      expect(await pB).toBe(sharedTex);
+    } finally {
+      globalThis.fetch = origFetch;
+      streamer.dispose();
+      expect(oldKtx2Dispose).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('rejects malformed mesh inputs in cookMeshWithMeshopt and invalid ratios in generateMeshLodChain', async () => {
+    const validPos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+    const validNorm = new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]);
+    const validUv = new Float32Array([0, 0, 1, 0, 0, 1]);
+    const validIdx = new Uint32Array([0, 1, 2]);
+
+    await expect(
+      cookMeshWithMeshopt({
+        positions: validPos,
+        normals: validNorm,
+        uvs: validUv,
+        indices: new Uint32Array([]),
+      }),
+    ).rejects.toThrow(/non-empty/i);
+
+    await expect(
+      cookMeshWithMeshopt({
+        positions: validPos,
+        normals: validNorm,
+        uvs: validUv,
+        indices: new Uint32Array([0, 1, 2, 0]),
+      }),
+    ).rejects.toThrow(/non-empty triangle mesh inputs/i);
+
+    await expect(
+      cookMeshWithMeshopt({
+        positions: validPos,
+        normals: validNorm,
+        uvs: validUv,
+        indices: new Uint32Array([0, 1, 9]),
+      }),
+    ).rejects.toThrow(/out of bounds/i);
+
+    await expect(
+      cookMeshWithMeshopt({
+        positions: new Float32Array([0, Number.NaN, 0, 1, 0, 0, 0, 1, 0]),
+        normals: validNorm,
+        uvs: validUv,
+        indices: validIdx,
+      }),
+    ).rejects.toThrow(/non-finite/i);
+
+    await expect(
+      cookMeshWithMeshopt({
+        positions: validPos,
+        normals: new Float32Array([0, 0, 1]),
+        uvs: validUv,
+        indices: validIdx,
+      }),
+    ).rejects.toThrow(/normals/i);
+
+    await expect(generateMeshLodChain(validPos, validIdx, [1.0, 0])).rejects.toThrow(/ratio/i);
+    await expect(generateMeshLodChain(validPos, validIdx, [1.5])).rejects.toThrow(/ratio/i);
   });
 });

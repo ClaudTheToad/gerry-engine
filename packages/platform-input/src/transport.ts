@@ -20,17 +20,18 @@ const ACTION_INV_BIT_MASKS: readonly bigint[] = ACTION_BIT_MASKS.map(
   (bit) => U64_ALL_ONES ^ bit,
 );
 
-// Byte offsets 24..31 (`timestamp_us: u64` LE) addressed as two 32-bit words -> 0 BigInt allocations!
+// Byte offsets 24..31 (`timestamp_us: u64` LE) addressed as two 32-bit words for LocalBuffer (single-threaded)
 const TIMESTAMP_LO_I32_INDEX = 6;
 const TIMESTAMP_HI_I32_INDEX = 7;
 
-function storeTimestampUsAtomic(i32: Int32Array, timestampUs: number): void {
+const I32_MIN = -2147483648;
+const I32_MAX = 2147483647;
+
+/** Atomic 64-bit `timestamp_us` store matching `Atomics.load(u64, 3)` — eliminates 32-bit rollover tearing. */
+function storeTimestampUsAtomic(u64: BigUint64Array, timestampUs: number): void {
   const safe =
     Number.isFinite(timestampUs) && timestampUs > 0 ? Math.trunc(timestampUs) : 0;
-  const lo = safe >>> 0;
-  const hi = Math.floor(safe / 4294967296) >>> 0;
-  Atomics.store(i32, TIMESTAMP_LO_I32_INDEX, lo | 0);
-  Atomics.store(i32, TIMESTAMP_HI_I32_INDEX, hi | 0);
+  Atomics.store(u64, INPUT_U64_INDEX.timestampUs, BigInt(safe));
 }
 
 function storeTimestampUsLocal(u32: Uint32Array, timestampUs: number): void {
@@ -134,7 +135,7 @@ export class SabAtomicInputTransport implements InputTransport {
     const u64 = this.views.u64;
     Atomics.or(u64, INPUT_U64_INDEX.buttonsHeld, bit);
     Atomics.or(u64, INPUT_U64_INDEX.buttonsPressedLatch, bit);
-    storeTimestampUsAtomic(this.views.i32, timestampUs);
+    storeTimestampUsAtomic(u64, timestampUs);
   }
 
   public releaseAction(actionId: number, timestampUs: number): void {
@@ -144,7 +145,7 @@ export class SabAtomicInputTransport implements InputTransport {
     const u64 = this.views.u64;
     Atomics.and(u64, INPUT_U64_INDEX.buttonsHeld, invBit);
     Atomics.or(u64, INPUT_U64_INDEX.buttonsReleasedLatch, bit);
-    storeTimestampUsAtomic(this.views.i32, timestampUs);
+    storeTimestampUsAtomic(u64, timestampUs);
   }
 
   public flushAllHeldActions(timestampUs: number): void {
@@ -156,43 +157,73 @@ export class SabAtomicInputTransport implements InputTransport {
     this.residualQ8X = 0;
     this.residualQ8Y = 0;
     this.residualQ8Wheel = 0;
-    storeTimestampUsAtomic(this.views.i32, timestampUs);
+    storeTimestampUsAtomic(u64, timestampUs);
   }
 
   public addMouseDelta(dxPx: number, dyPx: number, timestampUs?: number): void {
     const i32 = this.views.i32;
     if (Number.isFinite(dxPx) && dxPx !== 0) {
       const exactX = dxPx * INPUT_FIXED_SCALE + this.residualQ8X;
-      const stepX = Math.round(exactX) | 0;
-      this.residualQ8X = exactX - stepX;
+      let stepX: number;
+      if (exactX >= I32_MAX) {
+        stepX = I32_MAX;
+        this.residualQ8X = 0;
+      } else if (exactX <= I32_MIN) {
+        stepX = I32_MIN;
+        this.residualQ8X = 0;
+      } else {
+        stepX = Math.round(exactX) | 0;
+        const remX = exactX - stepX;
+        this.residualQ8X = remX < -1 ? -1 : remX > 1 ? 1 : remX;
+      }
       if (stepX !== 0) {
         Atomics.add(i32, INPUT_I32_INDEX.mouseDxAccum, stepX);
       }
     }
     if (Number.isFinite(dyPx) && dyPx !== 0) {
       const exactY = dyPx * INPUT_FIXED_SCALE + this.residualQ8Y;
-      const stepY = Math.round(exactY) | 0;
-      this.residualQ8Y = exactY - stepY;
+      let stepY: number;
+      if (exactY >= I32_MAX) {
+        stepY = I32_MAX;
+        this.residualQ8Y = 0;
+      } else if (exactY <= I32_MIN) {
+        stepY = I32_MIN;
+        this.residualQ8Y = 0;
+      } else {
+        stepY = Math.round(exactY) | 0;
+        const remY = exactY - stepY;
+        this.residualQ8Y = remY < -1 ? -1 : remY > 1 ? 1 : remY;
+      }
       if (stepY !== 0) {
         Atomics.add(i32, INPUT_I32_INDEX.mouseDyAccum, stepY);
       }
     }
     if (timestampUs !== undefined) {
-      storeTimestampUsAtomic(i32, timestampUs);
+      storeTimestampUsAtomic(this.views.u64, timestampUs);
     }
   }
 
   public addWheelDelta(wheelTicks: number, timestampUs?: number): void {
     if (Number.isFinite(wheelTicks) && wheelTicks !== 0) {
       const exactW = wheelTicks * INPUT_FIXED_SCALE + this.residualQ8Wheel;
-      const stepW = Math.round(exactW) | 0;
-      this.residualQ8Wheel = exactW - stepW;
+      let stepW: number;
+      if (exactW >= I32_MAX) {
+        stepW = I32_MAX;
+        this.residualQ8Wheel = 0;
+      } else if (exactW <= I32_MIN) {
+        stepW = I32_MIN;
+        this.residualQ8Wheel = 0;
+      } else {
+        stepW = Math.round(exactW) | 0;
+        const remW = exactW - stepW;
+        this.residualQ8Wheel = remW < -1 ? -1 : remW > 1 ? 1 : remW;
+      }
       if (stepW !== 0) {
         Atomics.add(this.views.i32, INPUT_I32_INDEX.wheelAccum, stepW);
       }
     }
     if (timestampUs !== undefined) {
-      storeTimestampUsAtomic(this.views.i32, timestampUs);
+      storeTimestampUsAtomic(this.views.u64, timestampUs);
     }
   }
 
@@ -427,8 +458,18 @@ export class LocalBufferInputTransport implements InputTransport {
     const i32 = this.views.i32;
     if (Number.isFinite(dxPx) && dxPx !== 0) {
       const exactX = dxPx * INPUT_FIXED_SCALE + this.residualQ8X;
-      const stepX = Math.round(exactX) | 0;
-      this.residualQ8X = exactX - stepX;
+      let stepX: number;
+      if (exactX >= I32_MAX) {
+        stepX = I32_MAX;
+        this.residualQ8X = 0;
+      } else if (exactX <= I32_MIN) {
+        stepX = I32_MIN;
+        this.residualQ8X = 0;
+      } else {
+        stepX = Math.round(exactX) | 0;
+        const remX = exactX - stepX;
+        this.residualQ8X = remX < -1 ? -1 : remX > 1 ? 1 : remX;
+      }
       if (stepX !== 0) {
         i32[INPUT_I32_INDEX.mouseDxAccum] =
           ((i32[INPUT_I32_INDEX.mouseDxAccum] ?? 0) + stepX) | 0;
@@ -436,8 +477,18 @@ export class LocalBufferInputTransport implements InputTransport {
     }
     if (Number.isFinite(dyPx) && dyPx !== 0) {
       const exactY = dyPx * INPUT_FIXED_SCALE + this.residualQ8Y;
-      const stepY = Math.round(exactY) | 0;
-      this.residualQ8Y = exactY - stepY;
+      let stepY: number;
+      if (exactY >= I32_MAX) {
+        stepY = I32_MAX;
+        this.residualQ8Y = 0;
+      } else if (exactY <= I32_MIN) {
+        stepY = I32_MIN;
+        this.residualQ8Y = 0;
+      } else {
+        stepY = Math.round(exactY) | 0;
+        const remY = exactY - stepY;
+        this.residualQ8Y = remY < -1 ? -1 : remY > 1 ? 1 : remY;
+      }
       if (stepY !== 0) {
         i32[INPUT_I32_INDEX.mouseDyAccum] =
           ((i32[INPUT_I32_INDEX.mouseDyAccum] ?? 0) + stepY) | 0;
@@ -451,8 +502,18 @@ export class LocalBufferInputTransport implements InputTransport {
   public addWheelDelta(wheelTicks: number, timestampUs?: number): void {
     if (Number.isFinite(wheelTicks) && wheelTicks !== 0) {
       const exactW = wheelTicks * INPUT_FIXED_SCALE + this.residualQ8Wheel;
-      const stepW = Math.round(exactW) | 0;
-      this.residualQ8Wheel = exactW - stepW;
+      let stepW: number;
+      if (exactW >= I32_MAX) {
+        stepW = I32_MAX;
+        this.residualQ8Wheel = 0;
+      } else if (exactW <= I32_MIN) {
+        stepW = I32_MIN;
+        this.residualQ8Wheel = 0;
+      } else {
+        stepW = Math.round(exactW) | 0;
+        const remW = exactW - stepW;
+        this.residualQ8Wheel = remW < -1 ? -1 : remW > 1 ? 1 : remW;
+      }
       if (stepW !== 0) {
         this.views.i32[INPUT_I32_INDEX.wheelAccum] =
           ((this.views.i32[INPUT_I32_INDEX.wheelAccum] ?? 0) + stepW) | 0;

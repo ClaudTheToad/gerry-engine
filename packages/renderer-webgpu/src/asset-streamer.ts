@@ -62,9 +62,15 @@ interface PendingTextureJob {
   readonly options: StreamRequestOptions;
   readonly priority: number;
   readonly abortController: AbortController;
-  readonly cleanupExternalSignal: () => void;
   readonly resolve: (tex: THREE.Texture) => void;
   readonly reject: (err: unknown) => void;
+}
+
+interface InFlightStreamEntry {
+  readonly promise: Promise<THREE.Texture>;
+  readonly abortController: AbortController;
+  activeWaiters: number;
+  readonly cleanups: Set<() => void>;
 }
 
 function resolveDefaultTranscoderPath(baseUrl?: string, explicitPath?: string): string {
@@ -84,13 +90,14 @@ export class AssetStreamer {
   private readonly maxVramBytes: number;
   private readonly maxConcurrentLoads: number;
   private readonly defaultTranscoderPath: string;
+  private readonly onEvict?: (record: StreamedTextureRecord) => void;
   private baseEngineVramBytes = 0;
   private residentVramBytes = 0;
   private accessTick = 0;
   private disposed = false;
 
   private readonly cache = new Map<string, StreamedTextureRecord>();
-  private readonly inFlight = new Map<string, Promise<THREE.Texture>>();
+  private readonly inFlight = new Map<string, InFlightStreamEntry>();
   private readonly activeControllers = new Set<AbortController>();
   private readonly queue: PendingTextureJob[] = [];
   private activeLoads = 0;
@@ -104,6 +111,7 @@ export class AssetStreamer {
     maxConcurrentLoads?: number;
     basisTranscoderPath?: string;
     baseUrl?: string;
+    onEvict?: (record: StreamedTextureRecord) => void;
   }) {
     // Default 512 MiB VRAM cap (Desktop: 768 MiB, Mobile: 256 MiB)
     this.maxVramBytes = options?.maxTextureVramBytes ?? 512 * 1024 * 1024;
@@ -112,6 +120,7 @@ export class AssetStreamer {
       options?.baseUrl,
       options?.basisTranscoderPath,
     );
+    this.onEvict = options?.onEvict;
     this.fallbackMipTail = createFallbackMipTailTexture();
   }
 
@@ -161,6 +170,12 @@ export class AssetStreamer {
         : 4;
     const workers = Math.max(1, Math.min(4, workerLimit ?? hwThreads));
 
+    // Dispose any prior KTX2Loader worker pool to prevent worker leaks on repeated initLoaders()
+    if (this.ktx2Loader) {
+      this.ktx2Loader.dispose();
+      this.ktx2Loader = null;
+    }
+
     const ktx2 = new KTX2Loader();
     ktx2.setTranscoderPath(transcoderPath);
     ktx2.setWorkerLimit(workers);
@@ -188,6 +203,9 @@ export class AssetStreamer {
     if (existing) {
       existing.lastUsedTick = ++this.accessTick;
       existing.pinned = existing.pinned || pinned;
+      if (texture !== existing.texture) {
+        texture.dispose();
+      }
       return existing;
     }
 
@@ -234,6 +252,7 @@ export class AssetStreamer {
       }
       this.cache.delete(victim.key);
       this.residentVramBytes = Math.max(0, this.residentVramBytes - victim.vramBytes);
+      this.onEvict?.(victim);
       victim.texture.dispose();
       evictedCount += 1;
     }
@@ -259,27 +278,11 @@ export class AssetStreamer {
       return Promise.reject(new DOMException('Stream aborted before enqueue', 'AbortError'));
     }
 
-    // Deduplicate concurrent fetches for the same texture key
-    const existingFlight = this.inFlight.get(options.key);
-    if (existingFlight) {
-      const joinSignal = options.signal;
-      if (!joinSignal) return existingFlight;
-      return new Promise<THREE.Texture>((resolve, reject) => {
-        const onAbort = (): void => {
-          reject(new DOMException('Stream aborted while waiting for deduplicated fetch', 'AbortError'));
-        };
-        joinSignal.addEventListener('abort', onAbort, { once: true });
-        existingFlight.then(
-          (tex) => {
-            joinSignal.removeEventListener('abort', onAbort);
-            resolve(tex);
-          },
-          (err) => {
-            joinSignal.removeEventListener('abort', onAbort);
-            reject(err);
-          },
-        );
-      });
+    // Deduplicate concurrent fetches with ref-counted external AbortSignals:
+    // the shared fetch aborts ONLY when every waiting caller has aborted!
+    const existingEntry = this.inFlight.get(options.key);
+    if (existingEntry) {
+      return this.attachWaiterToInFlight(existingEntry, options.signal);
     }
 
     const priority = computeSolidAnglePriority(
@@ -287,23 +290,12 @@ export class AssetStreamer {
       options.distanceSq,
     );
     const abortController = new AbortController();
-    let cleanupExternalSignal = (): void => {};
 
-    if (options.signal) {
-      const extSignal = options.signal;
-      const onExternalAbort = (): void => abortController.abort();
-      extSignal.addEventListener('abort', onExternalAbort, { once: true });
-      cleanupExternalSignal = (): void => {
-        extSignal.removeEventListener('abort', onExternalAbort);
-      };
-    }
-
-    const promise = new Promise<THREE.Texture>((resolve, reject) => {
+    const sharedPromise = new Promise<THREE.Texture>((resolve, reject) => {
       this.queue.push({
         options,
         priority,
         abortController,
-        cleanupExternalSignal,
         resolve,
         reject,
       });
@@ -312,22 +304,74 @@ export class AssetStreamer {
       this.pumpQueue();
     });
 
-    this.inFlight.set(options.key, promise);
+    const entry: InFlightStreamEntry = {
+      promise: sharedPromise,
+      abortController,
+      activeWaiters: 0,
+      cleanups: new Set(),
+    };
+    this.inFlight.set(options.key, entry);
     const cleanupInFlight = (): void => {
-      if (this.inFlight.get(options.key) === promise) {
+      for (const fn of entry.cleanups) fn();
+      entry.cleanups.clear();
+      if (this.inFlight.get(options.key) === entry) {
         this.inFlight.delete(options.key);
       }
     };
     // Attach both fulfillment & rejection handlers so cleanup never creates an unhandled derived rejection
-    promise.then(cleanupInFlight, cleanupInFlight);
-    return promise;
+    sharedPromise.then(cleanupInFlight, cleanupInFlight);
+    return this.attachWaiterToInFlight(entry, options.signal);
+  }
+
+  private attachWaiterToInFlight(
+    entry: InFlightStreamEntry,
+    signal?: AbortSignal,
+  ): Promise<THREE.Texture> {
+    entry.activeWaiters += 1;
+    if (!signal) {
+      return entry.promise;
+    }
+    return new Promise<THREE.Texture>((resolve, reject) => {
+      let settled = false;
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        entry.cleanups.delete(cleanup);
+        entry.activeWaiters = Math.max(0, entry.activeWaiters - 1);
+        if (entry.activeWaiters === 0) {
+          entry.abortController.abort();
+        }
+        reject(new DOMException('Stream aborted by caller signal', 'AbortError'));
+      };
+      const cleanup = (): void => {
+        signal.removeEventListener('abort', onAbort);
+      };
+      entry.cleanups.add(cleanup);
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      entry.promise.then(
+        (tex) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          entry.cleanups.delete(cleanup);
+          resolve(tex);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          entry.cleanups.delete(cleanup);
+          reject(err);
+        },
+      );
+    });
   }
 
   private pumpQueue(): void {
     while (this.activeLoads < this.maxConcurrentLoads && this.queue.length > 0) {
       const job = this.queue.pop()!;
       if (this.disposed || job.abortController.signal.aborted) {
-        job.cleanupExternalSignal();
         job.reject(new DOMException('Stream aborted in queue', 'AbortError'));
         continue;
       }
@@ -378,16 +422,30 @@ export class AssetStreamer {
       job.reject(err);
     } finally {
       this.activeControllers.delete(job.abortController);
-      job.cleanupExternalSignal();
     }
   }
 
   /** Loads an `EXT_meshopt_compression` + KTX2 `.glb` / `.gltf` asset via `GLTFLoader`. */
   public async loadGltf(url: string): Promise<GLTF> {
+    if (this.disposed) {
+      throw new DOMException('AssetStreamer disposed', 'AbortError');
+    }
     if (!this.gltfLoader) {
       throw new Error('AssetStreamer.initLoaders(renderer) must be called before loading glTF');
     }
-    return this.gltfLoader.loadAsync(url);
+    const gltf = await this.gltfLoader.loadAsync(url);
+    if (this.disposed) {
+      gltf.scene?.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        mesh.geometry?.dispose?.();
+        const mats = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
+        for (const m of mats) {
+          m?.dispose?.();
+        }
+      });
+      throw new DOMException('AssetStreamer disposed while loading glTF', 'AbortError');
+    }
+    return gltf;
   }
 
   public dispose(): void {
@@ -398,13 +456,18 @@ export class AssetStreamer {
     }
     this.activeControllers.clear();
 
+    for (const entry of this.inFlight.values()) {
+      for (const cleanup of entry.cleanups) cleanup();
+      entry.cleanups.clear();
+      entry.abortController.abort();
+    }
+    this.inFlight.clear();
+
     for (const job of this.queue) {
       job.abortController.abort();
-      job.cleanupExternalSignal();
       job.reject(new DOMException('AssetStreamer disposed', 'AbortError'));
     }
     this.queue.length = 0;
-    this.inFlight.clear();
 
     for (const rec of this.cache.values()) {
       rec.texture.dispose();

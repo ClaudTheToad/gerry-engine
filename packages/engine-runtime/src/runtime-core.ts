@@ -71,7 +71,7 @@ export class EngineRuntimeCore {
   public readonly inputTransport: InputTransport;
   public readonly audioTransport: AudioCommandTransport;
   public readonly hostMode: EngineHostMode;
-  public readonly simdTier: EngineSimdTier;
+  private _simdTier: EngineSimdTier;
 
   private readonly options: EngineRuntimeCoreOptions;
   private readonly audioEncoder = new AudioPacketScratchEncoder();
@@ -83,10 +83,13 @@ export class EngineRuntimeCore {
   private memoryGrowCount = 0;
 
   private rafHandle: number | null = null;
+  private loopTickFn: ((nowMs: number) => void) | null = null;
   private running = false;
   private paused = false;
   private hidden = false;
+  private hudEnabled = true;
   private needsStaticRenderWhilePaused = false;
+  private pendingResize: { width: number; height: number; pixelRatio: number } | null = null;
   private lastFrameTimestampMs = 0;
   private smoothedFps = 120;
   private lastFrameTimeMs = 8.33;
@@ -112,9 +115,10 @@ export class EngineRuntimeCore {
     this.inputTransport = options.inputTransport;
     this.audioTransport = options.audioTransport;
     this.hostMode = options.hostMode;
+    this.hudEnabled = options.enableHud ?? true;
 
     const useRelaxed = !options.forceSimd128 && supportsWasmRelaxedSimd();
-    this.simdTier = useRelaxed ? 'relaxed-simd' : 'simd128';
+    this._simdTier = useRelaxed ? 'relaxed-simd' : 'simd128';
 
     this.renderer = new EngineRenderer({
       canvas: options.canvas,
@@ -159,6 +163,10 @@ export class EngineRuntimeCore {
     };
   }
 
+  public get simdTier(): EngineSimdTier {
+    return this._simdTier;
+  }
+
   public get backend(): RenderBackendKind {
     return this.renderer.backend;
   }
@@ -171,17 +179,57 @@ export class EngineRuntimeCore {
     return this.paused;
   }
 
+  public isHudEnabled(): boolean {
+    return this.renderer.telemetryHud ? this.renderer.telemetryHud.enabled : this.hudEnabled;
+  }
+
+  public setHudEnabled(enabled: boolean): void {
+    const prev = this.isHudEnabled();
+    this.hudEnabled = enabled;
+    const hud = this.renderer.telemetryHud;
+    if (hud) {
+      hud.enabled = enabled;
+      hud.syncEnabledUniform();
+    }
+    if (prev !== enabled && this.paused) {
+      this.needsStaticRenderWhilePaused = true;
+      this.ensureLoopScheduled();
+    }
+  }
+
+  public toggleHud(): boolean {
+    const next = !this.isHudEnabled();
+    this.setHudEnabled(next);
+    return next;
+  }
+
   public async init(): Promise<RenderBackendKind> {
     const baseUrl = (this.options.simWasmBaseUrl ?? 'wasm').replace(/\/+$/, '');
-    const wasmFile =
-      this.simdTier === 'relaxed-simd'
-        ? 'engine_sim_relaxed.wasm'
-        : 'engine_sim_simd128.wasm';
+    const loadSimWasm = async (): Promise<SimWasmExports> => {
+      if (this.options.simWasmBytesOverride) {
+        return instantiateSimWasm('', this.options.simWasmBytesOverride);
+      }
+      if (this._simdTier === 'relaxed-simd') {
+        try {
+          return await instantiateSimWasm(`${baseUrl}/engine_sim_relaxed.wasm`);
+        } catch {
+          // Graceful degradation to strict IEEE SIMD128 if relaxed binary is absent or unsupported
+          this._simdTier = 'simd128';
+          return instantiateSimWasm(`${baseUrl}/engine_sim_simd128.wasm`);
+        }
+      }
+      return instantiateSimWasm(`${baseUrl}/engine_sim_simd128.wasm`);
+    };
 
     const [simExports, backend] = await Promise.all([
-      instantiateSimWasm(`${baseUrl}/${wasmFile}`, this.options.simWasmBytesOverride),
+      loadSimWasm(),
       this.renderer.init(),
     ]);
+
+    if (this.renderer.telemetryHud) {
+      this.renderer.telemetryHud.enabled = this.hudEnabled;
+      this.renderer.telemetryHud.syncEnabledUniform();
+    }
 
     this.simExports = simExports;
     this.lastWasmBuffer = simExports.memory.buffer;
@@ -203,8 +251,15 @@ export class EngineRuntimeCore {
       this.renderer.scene.add(staticBatch);
     }
 
-    // 3. Synchronize camera frustum parameters into Wasm 6-plane Gribb-Hartmann culler
-    this.syncCameraProjectionToWasm(this.options.width, this.options.height);
+    // 3. Apply any resize that arrived during async init, then sync camera frustum to Wasm
+    const effectiveW = this.pendingResize ? this.pendingResize.width : this.options.width;
+    const effectiveH = this.pendingResize ? this.pendingResize.height : this.options.height;
+    if (this.pendingResize) {
+      const pr = this.pendingResize;
+      this.pendingResize = null;
+      this.renderer.resize(pr.width, pr.height, pr.pixelRatio);
+    }
+    this.syncCameraProjectionToWasm(effectiveW, effectiveH);
 
     // 4. Forward Frame-0 seeded spatial audio emitter `PlayVoice` packets to AudioWorklet
     const seedAudioPackets = simExports.sim_audio_outbox_len();
@@ -229,12 +284,13 @@ export class EngineRuntimeCore {
     this.lastFrameTimestampMs = performance.now();
 
     const tick = (nowMs: number): void => {
+      this.rafHandle = null;
       if (!this.running) return;
       const rawDtMs = Math.max(0, nowMs - this.lastFrameTimestampMs);
       this.lastFrameTimestampMs = nowMs;
 
       if (this.hidden) {
-        this.scheduleNextFrame(tick);
+        // Suspend timer/rAF scheduling completely while tab is hidden (zero busy spin)
         return;
       }
 
@@ -249,7 +305,7 @@ export class EngineRuntimeCore {
             return;
           }
         }
-        this.scheduleNextFrame(tick);
+        // Suspend scheduling while paused until resumed, resized, or HUD toggled
         return;
       }
 
@@ -268,14 +324,16 @@ export class EngineRuntimeCore {
         this.reportRuntimeError(err);
         return;
       }
-      this.scheduleNextFrame(tick);
+      this.ensureLoopScheduled();
     };
 
-    this.scheduleNextFrame(tick);
+    this.loopTickFn = tick;
+    this.ensureLoopScheduled();
   }
 
   public stopLoop(): void {
     this.running = false;
+    this.loopTickFn = null;
     if (this.rafHandle !== null) {
       if (typeof globalThis.cancelAnimationFrame === 'function') {
         globalThis.cancelAnimationFrame(this.rafHandle);
@@ -284,6 +342,19 @@ export class EngineRuntimeCore {
       }
       this.rafHandle = null;
     }
+  }
+
+  private ensureLoopScheduled(): void {
+    if (
+      !this.running ||
+      this.rafHandle !== null ||
+      this.loopTickFn === null ||
+      this.hidden ||
+      (this.paused && !this.needsStaticRenderWhilePaused)
+    ) {
+      return;
+    }
+    this.scheduleNextFrame(this.loopTickFn);
   }
 
   /**
@@ -390,6 +461,7 @@ export class EngineRuntimeCore {
     } else {
       this.lastFrameTimestampMs = performance.now();
     }
+    this.ensureLoopScheduled();
   }
 
   public setVisibilityHidden(hidden: boolean): void {
@@ -399,6 +471,7 @@ export class EngineRuntimeCore {
       if (this.paused) {
         this.needsStaticRenderWhilePaused = true;
       }
+      this.ensureLoopScheduled();
     }
   }
 
@@ -411,12 +484,16 @@ export class EngineRuntimeCore {
   }
 
   public resize(width: number, height: number, pixelRatio = 1): void {
-    const safeW = Math.max(1, Math.floor(width));
-    const safeH = Math.max(1, Math.floor(height));
+    const safeW = Math.max(1, width);
+    const safeH = Math.max(1, height);
+    if (!this.renderer.isInitialized || !this.simExports) {
+      this.pendingResize = { width: safeW, height: safeH, pixelRatio };
+    }
     this.renderer.resize(safeW, safeH, pixelRatio);
     this.syncCameraProjectionToWasm(safeW, safeH);
     if (this.paused) {
       this.needsStaticRenderWhilePaused = true;
+      this.ensureLoopScheduled();
     }
   }
 

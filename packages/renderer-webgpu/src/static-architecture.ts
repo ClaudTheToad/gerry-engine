@@ -1,6 +1,22 @@
 import * as THREE from 'three';
 import { MeshStandardNodeMaterial } from 'three/webgpu';
-import { abs, float, normalWorld, positionWorld, texture } from 'three/tsl';
+import {
+  abs,
+  cameraViewMatrix,
+  dot,
+  float,
+  normalWorldGeometry,
+  positionWorld,
+  texture,
+  vec3,
+  vec4,
+} from 'three/tsl';
+import {
+  STATIC_BOX_COLLIDER_DESC_FLOATS,
+  STATIC_MAT_FLOOR,
+  STATIC_MAT_OCCLUSION_WALL,
+  STATIC_MAT_PILLAR,
+} from '@3engine/abi';
 import {
   createProceduralPbrTextureSet,
   type ProceduralPbrTextureSet,
@@ -171,8 +187,10 @@ export class StaticArchitectureBuilder {
         seed: 909,
       });
 
-      // True triplanar world-space mapping (2m metric grid density across X, Y, and Z faces without stretching)
-      const triWeightsRaw = abs(normalWorld).pow(float(4.0));
+      // True triplanar world-space mapping using unperturbed `normalWorldGeometry` (cycle-free)
+      // with Mikkelsen (2020 §4.4) surface-gradient triplanar normal perturbation.
+      const nW = normalWorldGeometry.normalize();
+      const triWeightsRaw = abs(nW).pow(float(4.0));
       const triWeights = triWeightsRaw.div(
         triWeightsRaw.x.add(triWeightsRaw.y).add(triWeightsRaw.z).max(float(1e-4)),
       );
@@ -189,12 +207,30 @@ export class StaticArchitectureBuilder {
         .add(texture(this.textureSet.ormMap, uvY).mul(triWeights.y))
         .add(texture(this.textureSet.ormMap, uvZ).mul(triWeights.z));
 
+      // Surface-gradient derivatives `(-nx/nz, -ny/nz)` from each triplanar tangent-space normal sample
+      const nTsX = texture(this.textureSet.normalMap, uvX).xyz.mul(2.0).sub(1.0);
+      const nTsY = texture(this.textureSet.normalMap, uvY).xyz.mul(2.0).sub(1.0);
+      const nTsZ = texture(this.textureSet.normalMap, uvZ).xyz.mul(2.0).sub(1.0);
+      const dX = nTsX.xy.negate().div(nTsX.z.max(float(0.05)));
+      const dY = nTsY.xy.negate().div(nTsY.z.max(float(0.05)));
+      const dZ = nTsZ.xy.negate().div(nTsZ.z.max(float(0.05)));
+
+      const volGrad = vec3(
+        triWeights.y.mul(dY.x).add(triWeights.z.mul(dZ.x)),
+        triWeights.x.mul(dX.y).add(triWeights.z.mul(dZ.y)),
+        triWeights.x.mul(dX.x).add(triWeights.y.mul(dY.y)),
+      );
+      const surfGrad = volGrad.sub(nW.mul(dot(nW, volGrad)));
+      const perturbedWorldNormal = nW.sub(surfGrad.mul(float(0.65))).normalize();
+      const perturbedViewNormal = cameraViewMatrix
+        .mul(vec4(perturbedWorldNormal, float(0.0)))
+        .xyz.normalize();
+
       this.material = new MeshStandardNodeMaterial({
         name: 'StaticArchitectureBatchedPBR',
-        roughness: 0.78,
-        metalness: 0.08,
       });
       this.material.colorNode = albedoSample;
+      this.material.normalNode = perturbedViewNormal;
       this.material.aoNode = ormSample.r;
       this.material.roughnessNode = ormSample.g;
       this.material.metalnessNode = ormSample.b;
@@ -269,31 +305,68 @@ export class StaticArchitectureBuilder {
   }
 
   /**
-   * Builds static architecture directly from a packed Wasm `f32` collider table
-   * (`strideFloats >= 6`: `[cx, cy, cz, hx, hy, hz, optionalKind, optionalColorHex]`).
+   * Builds static architecture directly from a packed Wasm `StaticBoxColliderDesc` table
+   * (`STATIC_BOX_COLLIDER_DESC_FLOATS = 8`: `[cx, cy, cz, hx, hy, hz, material_tag, acoustic_absorption]`).
    */
   public buildFromWasmBoxes(
     wasmMemory: WebAssembly.Memory,
     byteOffset: number,
     boxCount: number,
-    strideFloats = 8,
+    strideFloats = STATIC_BOX_COLLIDER_DESC_FLOATS,
   ): THREE.BatchedMesh {
     const view = new Float32Array(wasmMemory.buffer, byteOffset, boxCount * strideFloats);
     const specs: StaticBlockSpec[] = [];
     for (let i = 0; i < boxCount; i++) {
       const b = i * strideFloats;
-      const hy = view[b + 4] ?? 1;
+      const cx = view[b] ?? 0;
+      const cy = view[b + 1] ?? 0;
+      const cz = view[b + 2] ?? 0;
       const hx = view[b + 3] ?? 1;
+      const hy = view[b + 4] ?? 1;
       const hz = view[b + 5] ?? 1;
-      const isGround = hx >= 50 && hz >= 50;
-      specs.push({
-        id: `wasm-static-${i}`,
-        kind: isGround ? 'ground' : hy > hx * 1.8 ? 'pillar' : 'wall',
-        shape: 'box',
-        position: [view[b] ?? 0, view[b + 1] ?? 0, view[b + 2] ?? 0],
-        halfExtents: [hx, hy, hz],
-        color: isGround ? 0x3b4252 : 0x8899a8,
-      });
+      const matTag = strideFloats >= 7 ? Math.round(view[b + 6] ?? -1) : -1;
+
+      if (matTag === STATIC_MAT_FLOOR || (matTag < 0 && hx >= 50 && hz >= 50)) {
+        specs.push({
+          id: `wasm-static-floor-${i}`,
+          kind: 'ground',
+          shape: 'box',
+          position: [cx, cy, cz],
+          halfExtents: [hx, hy, hz],
+          color: 0x3b4252,
+        });
+      } else if (matTag === STATIC_MAT_PILLAR || (matTag < 0 && hy > hx * 1.8)) {
+        const isInnerRing = hx <= 1.25 && hz <= 1.25;
+        specs.push({
+          id: `wasm-static-pillar-${i}`,
+          kind: 'pillar',
+          shape: isInnerRing ? 'cylinder' : 'box',
+          position: [cx, cy, cz],
+          halfExtents: [hx, hy, hz],
+          color: isInnerRing ? 0x81a1c1 : 0x64748b,
+        });
+      } else if (matTag === STATIC_MAT_OCCLUSION_WALL) {
+        const isRoof = hy <= 0.5 && hx > 4.0 && hz > 4.0;
+        const isDoorWall = !isRoof && cz > -25.0;
+        const isLintel = isDoorWall && cy > 3.5;
+        specs.push({
+          id: `wasm-static-chamber-${i}`,
+          kind: isRoof ? 'roof' : 'wall',
+          shape: 'box',
+          position: [cx, cy, cz],
+          halfExtents: [hx, hy, hz],
+          color: isRoof ? 0x475569 : isLintel ? 0xe2e8f0 : isDoorWall ? 0xcbd5e1 : 0x94a3b8,
+        });
+      } else {
+        specs.push({
+          id: `wasm-static-${i}`,
+          kind: 'wall',
+          shape: 'box',
+          position: [cx, cy, cz],
+          halfExtents: [hx, hy, hz],
+          color: 0x94a3b8,
+        });
+      }
     }
     return this.build(specs);
   }

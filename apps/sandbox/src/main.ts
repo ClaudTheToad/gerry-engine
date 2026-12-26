@@ -11,9 +11,15 @@ import {
   type EngineBootstrapHandle,
   bootstrapEngine,
   parseEngineUrlFlags,
+  resolveWasmBaseUrl,
 } from '@3engine/engine-runtime';
 
+export interface BrowserAudioGate04Options {
+  readonly forceModeB?: boolean;
+}
+
 export interface BrowserAudioGate04Result {
+  readonly transportMode: 'sab-spsc' | 'transferable-pool';
   readonly sampleRate: number;
   readonly renderedFrames: number;
   readonly activeRmsL: number;
@@ -32,8 +38,7 @@ export interface BrowserAudioGate04Result {
 }
 
 function resolveAppWasmBaseUrl(): string {
-  const baseHref = new URL(import.meta.env.BASE_URL ?? './', window.location.href).href;
-  return new URL('wasm', baseHref).href.replace(/\/+$/, '');
+  return resolveWasmBaseUrl(window, undefined, import.meta.env.BASE_URL);
 }
 
 function percentile(values: readonly number[], p: number): number {
@@ -46,13 +51,15 @@ function percentile(values: readonly number[], p: number): number {
 /**
  * Executes Gate 0.4 directly inside the browser's real `OfflineAudioContext` + `AudioWorkletGlobalScope`:
  * 1. Instantiates `#![no_std]` `engine_audio_dsp.wasm` with `{}` imports inside `AudioWorkletProcessor`
- *    and awaits `DSP_READY` deterministically (zero fixed-timeout race).
+ *    and awaits `DSP_READY` deterministically (failing fast on error/timeout without hanging).
  * 2. Drives `64` spatialized occluded looping 3D voices (`t = 0.003s .. 0.60s`), sampling quantum
- *    telemetry across active quanta to compute real `p50` / `p95` quantum timings (Mode A & Mode B).
+ *    telemetry across active quanta to compute real `p50` / `p95` quantum timings in BOTH Mode A
+ *    (`sab-spsc`) and Mode B (`transferable-pool` via `?forceModeB=1` or `{ forceModeB: true }`).
  * 3. Triggers abrupt 64-voice stop/silence decay (`t = 0.60s .. 1.20s`) into the `$10^{-38}$` IIR subnormal zone.
  */
 async function runBrowserAudioWorkletGate04(
   wasmUrl = `${resolveAppWasmBaseUrl()}/engine_audio_dsp.wasm`,
+  options?: BrowserAudioGate04Options,
 ): Promise<BrowserAudioGate04Result> {
   const sampleRate = 48_000;
   const totalFrames = Math.floor(sampleRate * 1.2); // 1.2s = 57,600 frames = 450 quanta
@@ -68,8 +75,15 @@ async function runBrowserAudioWorkletGate04(
   });
   workletNode.connect(offlineCtx.destination);
 
+  const urlForceModeB = parseEngineUrlFlags(window.location.search).forceModeB;
+  const forceModeB = options?.forceModeB ?? urlForceModeB;
   const useSab =
-    Boolean(window.crossOriginIsolated) && typeof SharedArrayBuffer !== 'undefined';
+    !forceModeB &&
+    Boolean(window.crossOriginIsolated) &&
+    typeof SharedArrayBuffer !== 'undefined';
+  const transportMode: 'sab-spsc' | 'transferable-pool' = useSab
+    ? 'sab-spsc'
+    : 'transferable-pool';
   const spsc = useSab ? new SabSpscAudioTransport() : null;
   const encoder = new AudioPacketScratchEncoder();
 
@@ -121,20 +135,60 @@ async function runBrowserAudioWorkletGate04(
   let inDecayPhase = false;
 
   let dspReadyResolved = false;
-  let modeBProbeResolve: (() => void) | null = null;
+  let modeBAckResolve: (() => void) | null = null;
+  let modeBAckReject: ((err: Error) => void) | null = null;
 
+  let gateAborted = false;
+  let abortGateReject: ((err: Error) => void) | null = null;
+  const gateAbortPromise = new Promise<never>((_resolve, reject) => {
+    abortGateReject = reject;
+  });
+  gateAbortPromise.catch(() => {});
+
+  const failGate = (err: unknown): void => {
+    if (gateAborted) return;
+    gateAborted = true;
+    const error = err instanceof Error ? err : new Error(String(err));
+    modeBAckReject?.(error);
+    modeBAckResolve = null;
+    modeBAckReject = null;
+    abortGateReject?.(error);
+    void offlineCtx.resume().catch(() => {});
+  };
+
+  workletNode.onprocessorerror = () => {
+    failGate(new Error('AudioWorkletProcessor raised processorerror during Gate 0.4'));
+  };
+  workletNode.port.onmessageerror = () => {
+    failGate(new Error('AudioWorklet MessagePort deserialization error during Gate 0.4'));
+  };
+
+  let readyTimeout: ReturnType<typeof setTimeout> | undefined;
   const dspReadyPromise = new Promise<void>((resolve, reject) => {
-    const timeout = setTimeout(() => {
+    readyTimeout = setTimeout(() => {
       reject(new Error('Timed out awaiting AudioWorklet DSP_READY (10s)'));
     }, 10_000);
 
     workletNode.port.onmessage = (ev) => {
       const data = ev.data;
-      if (data && typeof data === 'object' && 'type' in data && data.type === 'DSP_READY') {
-        clearTimeout(timeout);
-        dspReadyResolved = true;
-        resolve();
-        return;
+      if (data && typeof data === 'object' && 'type' in data) {
+        if (data.type === 'DSP_READY') {
+          if (readyTimeout !== undefined) clearTimeout(readyTimeout);
+          dspReadyResolved = true;
+          resolve();
+          return;
+        }
+        if (data.type === 'DSP_ERROR') {
+          if (readyTimeout !== undefined) clearTimeout(readyTimeout);
+          const msg =
+            'message' in data && typeof data.message === 'string'
+              ? data.message
+              : 'AudioWorklet DSP_ERROR';
+          const err = new Error(msg);
+          reject(err);
+          failGate(err);
+          return;
+        }
       }
       // Mode B returned 4,160 B transferable batch carries stamped AudioWorklet telemetry in words 4..9
       if (data instanceof ArrayBuffer && data.byteLength === 4160) {
@@ -148,11 +202,14 @@ async function runBrowserAudioWorkletGate04(
           (inDecayPhase ? decayQuantumSamplesUs : activeQuantumSamplesUs).push(qUs);
         }
         lastModeBUnderruns = Math.max(lastModeBUnderruns, underruns);
-        modeBProbeResolve?.();
-        modeBProbeResolve = null;
+        const ack = modeBAckResolve;
+        modeBAckResolve = null;
+        modeBAckReject = null;
+        ack?.();
       }
     };
   });
+  dspReadyPromise.catch(() => {});
 
   workletNode.port.postMessage({
     type: 'INIT_DSP',
@@ -161,27 +218,54 @@ async function runBrowserAudioWorkletGate04(
     sampleRate,
   });
 
-  // Deterministic Mode B telemetry probe helper (posts a 0-packet batch & awaits stamped return)
+  // Deterministic Mode B batch round-trip helper: posts a 4,160 B Transferable batch and awaits
+  // its stamped return before resuming OfflineAudioContext (eliminating MessagePort race conditions).
+  const sendModeBBatchAndAwaitAck = async (buf: ArrayBuffer): Promise<void> => {
+    if (gateAborted) return;
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        modeBAckResolve = null;
+        modeBAckReject = null;
+        reject(new Error('Timed out awaiting Mode B AudioWorklet batch acknowledgment (2s)'));
+      }, 2_000);
+      modeBAckResolve = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      modeBAckReject = (err: Error) => {
+        clearTimeout(timer);
+        reject(err);
+      };
+      workletNode.port.postMessage(buf, [buf]);
+    });
+  };
+
   const probeModeBTelemetry = async (): Promise<void> => {
     const probeBuf = new ArrayBuffer(4160);
     const u32 = new Uint32Array(probeBuf);
     u32[0] = 0;
     u32[1] = 0x41554431;
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        modeBProbeResolve = null;
-        resolve();
-      }, 200);
-      modeBProbeResolve = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      workletNode.port.postMessage(probeBuf, [probeBuf]);
-    });
+    await sendModeBBatchAndAwaitAck(probeBuf);
+  };
+
+  const scheduleSuspend = (timeSec: number, handler: () => Promise<void>): void => {
+    void offlineCtx
+      .suspend(timeSec)
+      .then(async () => {
+        if (gateAborted) {
+          await offlineCtx.resume().catch(() => {});
+          return;
+        }
+        await handler();
+        await offlineCtx.resume();
+      })
+      .catch((err) => {
+        failGate(err);
+      });
   };
 
   // Suspend at Quantum 1 (`128 / 48000`) and deterministically await `DSP_READY`
-  void offlineCtx.suspend(128 / sampleRate).then(async () => {
+  scheduleSuspend(128 / sampleRate, async () => {
     if (!dspReadyResolved) {
       await dspReadyPromise;
     }
@@ -195,16 +279,15 @@ async function runBrowserAudioWorkletGate04(
         u32.set(pkt, dst);
         dst += 8;
       }
-      workletNode.port.postMessage(batchBuf, [batchBuf]);
+      await sendModeBBatchAndAwaitAck(batchBuf);
     }
-    await offlineCtx.resume();
   });
 
   // Sample quantum telemetry across 20 active timestamps (`t = 0.04s .. 0.56s`) for real p50/p95 stats
   const activeSampleCount = 20;
   for (let s = 0; s < activeSampleCount; s++) {
     const tSec = 0.04 + (s / (activeSampleCount - 1)) * 0.52;
-    void offlineCtx.suspend(tSec).then(async () => {
+    scheduleSuspend(tSec, async () => {
       if (spsc) {
         const telem = spsc.readTelemetry();
         if (telem.activeVoices > peakActiveVoices) peakActiveVoices = telem.activeVoices;
@@ -212,12 +295,11 @@ async function runBrowserAudioWorkletGate04(
       } else {
         await probeModeBTelemetry();
       }
-      await offlineCtx.resume();
     });
   }
 
   // Suspend at t = 0.60s to silence all 64 voices and enter subnormal decay phase
-  void offlineCtx.suspend(0.6).then(async () => {
+  scheduleSuspend(0.6, async () => {
     if (spsc) {
       const telem = spsc.readTelemetry();
       if (telem.activeVoices > peakActiveVoices) peakActiveVoices = telem.activeVoices;
@@ -237,27 +319,36 @@ async function runBrowserAudioWorkletGate04(
         u32.set(encoder.encodeStopVoice(v + 1, 64), dst);
         dst += 8;
       }
-      workletNode.port.postMessage(stopBuf, [stopBuf]);
+      await sendModeBBatchAndAwaitAck(stopBuf);
     }
     inDecayPhase = true;
-    await offlineCtx.resume();
   });
 
   // Sample decay phase (`t = 0.85s .. 1.15s`)
   for (let s = 0; s < 6; s++) {
     const tSec = 0.85 + s * 0.06;
-    void offlineCtx.suspend(tSec).then(async () => {
+    scheduleSuspend(tSec, async () => {
       if (spsc) {
         const telem = spsc.readTelemetry();
         if (telem.quantumUs > 0) decayQuantumSamplesUs.push(telem.quantumUs);
       } else {
         await probeModeBTelemetry();
       }
-      await offlineCtx.resume();
     });
   }
 
-  const rendered = await offlineCtx.startRendering();
+  let rendered: AudioBuffer;
+  try {
+    rendered = await Promise.race([offlineCtx.startRendering(), gateAbortPromise]);
+  } finally {
+    if (readyTimeout !== undefined) clearTimeout(readyTimeout);
+    workletNode.onprocessorerror = null;
+    workletNode.port.onmessage = null;
+    workletNode.port.onmessageerror = null;
+    workletNode.port.close();
+    workletNode.disconnect();
+  }
+
   const chL = rendered.getChannelData(0);
   const chR = rendered.getChannelData(1);
 
@@ -307,6 +398,7 @@ async function runBrowserAudioWorkletGate04(
       : (endTelem?.quantumUs ?? lastModeBQuantumUs);
 
   return {
+    transportMode,
     sampleRate,
     renderedFrames: rendered.length,
     activeRmsL: Math.sqrt(sumSqActiveL / activeCount),
@@ -358,7 +450,10 @@ declare global {
     __ENGINE_READY__?: Promise<EngineBootstrapHandle>;
     __ENGINE_BOOT_ERROR__?: string;
     __ENGINE_RUNTIME_ERRORS__?: string[];
-    __RUN_AUDIO_GATE_04__?: (wasmUrl?: string) => Promise<BrowserAudioGate04Result>;
+    __RUN_AUDIO_GATE_04__?: (
+      wasmUrl?: string,
+      options?: BrowserAudioGate04Options,
+    ) => Promise<BrowserAudioGate04Result>;
   }
 }
 

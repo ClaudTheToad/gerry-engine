@@ -28,6 +28,7 @@ const KTX2_MAGIC = new Uint8Array([
 ]);
 
 const VALID_KTX2_MODES = new Set(['uastc', 'etc1s']);
+const VALID_COLORSPACES = new Set(['srgb', 'linear']);
 
 function printHelp() {
   console.log(`@3engine Offline Asset Cooker CLI
@@ -36,7 +37,7 @@ Usage:
   node tools/asset-cooker/cli.mjs --help
   node tools/asset-cooker/cli.mjs --self-test
   node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2>
-  node tools/asset-cooker/cli.mjs --cook-ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s]
+  node tools/asset-cooker/cli.mjs --cook-ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s] [--colorspace srgb|linear] [--normal-map]
   node tools/asset-cooker/cli.mjs --cook-gltf <in.glb> <out.glb>`);
 }
 
@@ -187,19 +188,34 @@ async function runMeshoptSelfTest() {
   );
 }
 
-function cookKtx2External(inFileRaw, outFileRaw, mode = 'uastc') {
+function cookKtx2External(inFileRaw, outFileRaw, options = {}) {
+  const mode = options.mode ?? 'uastc';
+  const colorspace = options.colorspace ?? (options.normalMap ? 'linear' : 'srgb');
+  const normalMap = Boolean(options.normalMap);
+
   if (!VALID_KTX2_MODES.has(mode)) {
-    console.error(`[asset-cooker] Invalid --mode '${mode}'. Allowed values: uastc, etc1s.`);
-    process.exitCode = 1;
-    return;
+    throw new Error(`Invalid --mode '${mode}'. Allowed values: uastc, etc1s.`);
   }
+  if (!VALID_COLORSPACES.has(colorspace)) {
+    throw new Error(`Invalid --colorspace '${colorspace}'. Allowed values: srgb, linear.`);
+  }
+  if (normalMap && colorspace !== 'linear') {
+    throw new Error('--normal-map requires --colorspace linear.');
+  }
+
   const inFile = validateSafePathArg('input', inFileRaw, true);
   const outFile = validateSafePathArg('output', outFileRaw, false);
 
   const args =
     mode === 'etc1s'
-      ? ['--t2', '--genmipmap', '--bcmp', '--clevel', '4', '--qlevel', '192', outFile, inFile]
-      : ['--t2', '--genmipmap', '--uastc', '3', '--zcmp', '18', outFile, inFile];
+      ? ['--t2', '--genmipmap', '--bcmp', '--clevel', '4', '--qlevel', '192']
+      : ['--t2', '--genmipmap', '--uastc', '3', '--zcmp', '18'];
+
+  args.push('--assign_oetf', colorspace);
+  if (normalMap) {
+    args.push('--normal_mode');
+  }
+  args.push(outFile, inFile);
 
   const res = spawnSync('toktx', args, { stdio: 'inherit' });
   if (res.error) {
@@ -207,8 +223,11 @@ function cookKtx2External(inFileRaw, outFileRaw, mode = 'uastc') {
       `[asset-cooker] External 'toktx' binary not found on PATH. Command specification:\n  toktx ${args.join(' ')}`,
     );
     process.exitCode = 1;
+  } else if (res.signal) {
+    console.error(`[asset-cooker] External 'toktx' terminated by signal ${res.signal}.`);
+    process.exitCode = 1;
   } else {
-    process.exitCode = res.status ?? 0;
+    process.exitCode = res.status ?? 1;
   }
 }
 
@@ -222,35 +241,107 @@ function cookGltfExternal(inFileRaw, outFileRaw) {
       `[asset-cooker] External 'gltfpack' binary not found on PATH. Command specification:\n  gltfpack ${args.join(' ')}`,
     );
     process.exitCode = 1;
+  } else if (res.signal) {
+    console.error(`[asset-cooker] External 'gltfpack' terminated by signal ${res.signal}.`);
+    process.exitCode = 1;
   } else {
-    process.exitCode = res.status ?? 0;
+    process.exitCode = res.status ?? 1;
   }
+}
+
+function parseCliArgs(argv) {
+  let command = null;
+  const positionals = [];
+  let mode;
+  let colorspace;
+  let normalMap = false;
+
+  const setCommand = (next) => {
+    if (command !== null && command !== next) {
+      throw new Error(`Conflicting commands '${command}' and '${next}'.`);
+    }
+    command = next;
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') {
+      setCommand('help');
+    } else if (arg === '--self-test') {
+      setCommand('self-test');
+    } else if (arg === '--inspect-ktx2') {
+      setCommand('inspect-ktx2');
+    } else if (arg === '--cook-ktx2') {
+      setCommand('cook-ktx2');
+    } else if (arg === '--cook-gltf') {
+      setCommand('cook-gltf');
+    } else if (arg === '--mode') {
+      const val = argv[++i];
+      if (!val || val.startsWith('-')) {
+        throw new Error('Missing value after --mode. Allowed values: uastc, etc1s.');
+      }
+      mode = val;
+    } else if (arg.startsWith('--mode=')) {
+      mode = arg.slice('--mode='.length);
+    } else if (arg === '--colorspace') {
+      const val = argv[++i];
+      if (!val || val.startsWith('-')) {
+        throw new Error('Missing value after --colorspace. Allowed values: srgb, linear.');
+      }
+      colorspace = val;
+    } else if (arg.startsWith('--colorspace=')) {
+      colorspace = arg.slice('--colorspace='.length);
+    } else if (arg === '--normal-map') {
+      normalMap = true;
+    } else if (arg.startsWith('-')) {
+      throw new Error(`Unknown flag '${arg}'. Run with --help for usage.`);
+    } else {
+      positionals.push(arg);
+    }
+  }
+
+  return { command, positionals, mode, colorspace, normalMap };
 }
 
 const argv = process.argv.slice(2);
 try {
-  if (argv.includes('--help') || argv.includes('-h')) {
-    printHelp();
-  } else if (argv.includes('--self-test') || argv.length === 0) {
+  if (argv.length === 0) {
     await runMeshoptSelfTest();
-  } else if (argv[0] === '--inspect-ktx2' && argv[1]) {
-    const filePath = validateSafePathArg('KTX2', argv[1], true);
-    console.log(JSON.stringify(inspectKtx2File(filePath), null, 2));
-  } else if (argv[0] === '--cook-ktx2' && argv[1] && argv[2]) {
-    const modeIdx = argv.indexOf('--mode');
-    let mode = 'uastc';
-    if (modeIdx >= 0) {
-      if (!argv[modeIdx + 1]) {
-        throw new Error('Missing value after --mode. Allowed values: uastc, etc1s.');
-      }
-      mode = argv[modeIdx + 1];
-    }
-    cookKtx2External(argv[1], argv[2], mode);
-  } else if (argv[0] === '--cook-gltf' && argv[1] && argv[2]) {
-    cookGltfExternal(argv[1], argv[2]);
   } else {
-    console.error('Unknown arguments. Run with --help for usage.');
-    process.exitCode = 1;
+    const parsed = parseCliArgs(argv);
+    if (parsed.command === 'help') {
+      if (parsed.positionals.length > 0 || parsed.mode !== undefined || parsed.colorspace !== undefined || parsed.normalMap) {
+        throw new Error('--help does not accept additional arguments.');
+      }
+      printHelp();
+    } else if (parsed.command === 'self-test') {
+      if (parsed.positionals.length > 0 || parsed.mode !== undefined || parsed.colorspace !== undefined || parsed.normalMap) {
+        throw new Error('--self-test does not accept additional arguments.');
+      }
+      await runMeshoptSelfTest();
+    } else if (parsed.command === 'inspect-ktx2') {
+      if (parsed.positionals.length !== 1 || parsed.mode !== undefined || parsed.colorspace !== undefined || parsed.normalMap) {
+        throw new Error('--inspect-ktx2 expects exactly 1 file path and no extra flags.');
+      }
+      const filePath = validateSafePathArg('KTX2', parsed.positionals[0], true);
+      console.log(JSON.stringify(inspectKtx2File(filePath), null, 2));
+    } else if (parsed.command === 'cook-ktx2') {
+      if (parsed.positionals.length !== 2) {
+        throw new Error('--cook-ktx2 expects exactly <in.png> <out.ktx2>.');
+      }
+      cookKtx2External(parsed.positionals[0], parsed.positionals[1], {
+        mode: parsed.mode,
+        colorspace: parsed.colorspace,
+        normalMap: parsed.normalMap,
+      });
+    } else if (parsed.command === 'cook-gltf') {
+      if (parsed.positionals.length !== 2 || parsed.mode !== undefined || parsed.colorspace !== undefined || parsed.normalMap) {
+        throw new Error('--cook-gltf expects exactly <in.glb> <out.glb> and no KTX2 flags.');
+      }
+      cookGltfExternal(parsed.positionals[0], parsed.positionals[1]);
+    } else {
+      throw new Error('Missing command flag. Run with --help for usage.');
+    }
   }
 } catch (err) {
   console.error(`[asset-cooker] ${err instanceof Error ? err.message : String(err)}`);
