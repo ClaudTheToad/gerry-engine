@@ -1,0 +1,168 @@
+# Third-Party Notices
+
+**3.engine** source code is dual-licensed under the [Apache License, Version 2.0](./LICENSE-APACHE) or the [MIT License](./LICENSE-MIT), at your option.
+
+Compiled binary release artifacts (`3engine-wasm-*.tar.gz`, standalone `.wasm` binaries) and bundled web application distributions (`3engine-sandbox-*.tar.gz`) statically link or minify third-party open-source components listed below. When redistributing compiled `engine_sim_*.wasm` binaries (which statically link Apache-2.0-only physics/math crates such as `rapier3d`, `parry3d`, `nalgebra`, `simba`, and `approx`) or minified sandbox bundles, you must comply with the applicable Apache-2.0, MIT, and Zlib license conditions and retain these notices.
+
+---
+
+## 1. Bundled JavaScript & WebAssembly Runtime Dependencies (`3engine-sandbox-*.tar.gz`)
+
+| Package | Version | License | Upstream |
+| :--- | :--- | :--- | :--- |
+| `three` | `0.188.0` | `MIT` | https://github.com/mrdoob/three.js |
+| `meshoptimizer` | `1.3.0` | `MIT` | https://github.com/zeux/meshoptimizer |
+| `basis_transcoder` (bundled via `three/examples/jsm/libs/basis`) | (bundled with `three@0.188.0`) | `Apache-2.0` | https://github.com/BinomialLLC/basis_universal |
+
+---
+
+## 2. Statically Linked Rust Crates (`engine_sim_*.wasm` & `engine_audio_dsp.wasm`)
+
+Generated from locked `Cargo.lock` (`wasm32-unknown-unknown` normal runtime dependency graph; optional `dim2` crates `rapier2d@0.36.1` / `parry2d@0.31.1` share the same `Apache-2.0` license as `rapier3d` / `parry3d`):
+
+| Crate | Version | License | Upstream |
+| :--- | :--- | :--- | :--- |
+| `allocator-api2` | `0.2.22` | `MIT OR Apache-2.0` | https://github.com/zakarumych/allocator-api2 |
+| `approx` | `0.5.1` | `Apache-2.0` | https://github.com/brendanzab/approx |
+| `arrayvec` | `0.7.9` | `MIT OR Apache-2.0` | https://github.com/bluss/arrayvec |
+| `bitflags` | `2.13.2` | `MIT OR Apache-2.0` | https://github.com/bitflags/bitflags |
+| `bytemuck` / `bytemuck_derive` | `1.25.2` / `1.12.1` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/Lokathor/bytemuck |
+| `byteorder` | `1.5.1` | `Unlicense OR MIT` | https://github.com/BurntSushi/byteorder |
+| `downcast-rs` | `2.0.2` | `MIT OR Apache-2.0` | https://github.com/marcianx/downcast-rs |
+| `either` | `1.19.0` | `MIT OR Apache-2.0` | https://github.com/rayon-rs/either |
+| `ena` | `0.14.4` | `MIT OR Apache-2.0` | https://github.com/rust-lang/ena |
+| `equivalent` | `1.0.3` | `Apache-2.0 OR MIT` | https://github.com/indexmap-rs/equivalent |
+| `foldhash` | `0.2.0` | `Zlib` | https://github.com/orlp/foldhash |
+| `glam` | `0.30.10`, `0.31.1`, `0.32.1`, `0.33.12` | `MIT OR Apache-2.0` | https://github.com/bitshifter/glam-rs |
+| `glamx` | `0.3.1` | `MIT OR Apache-2.0` | https://github.com/dimforge/glamx |
+| `hash32` | `0.3.1` | `MIT OR Apache-2.0` | https://github.com/japaric/hash32 |
+| `hashbrown` | `0.16.1`, `0.17.2` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
+| `heapless` | `0.8.0` | `MIT OR Apache-2.0` | https://github.com/rust-embedded/heapless |
+| `indexmap` *(optional `deterministic` feature)* | `2.15.0` | `Apache-2.0 OR MIT` | https://github.com/indexmap-rs/indexmap |
+| `libm` | `0.2.16` | `MIT` | https://github.com/rust-lang/compiler-builtins |
+| `log` | `0.4.35` | `MIT OR Apache-2.0` | https://github.com/rust-lang/log |
+| `matrixmultiply` | `0.3.11` | `MIT/Apache-2.0` | https://github.com/bluss/matrixmultiply |
+| `nalgebra` / `nalgebra-macros` | `0.35.0` / `0.3.0` | `Apache-2.0` | https://github.com/dimforge/nalgebra |
+| `num-bigint` | `0.4.8` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-bigint |
+| `num-complex` | `0.4.6` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-complex |
+| `num-derive` | `0.5.1` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-derive |
+| `num-integer` | `0.1.47` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-integer |
+| `num-rational` | `0.4.2` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-rational |
+| `num-traits` | `0.2.19` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-traits |
+| `ordered-float` | `5.5.1` | `MIT` | https://github.com/reem/rust-ordered-float |
+| `parry3d` / `parry2d` | `0.31.1` | `Apache-2.0` | https://github.com/dimforge/parry |
+| `proc-macro2` | `1.0.109` | `MIT OR Apache-2.0` | https://github.com/dtolnay/proc-macro2 |
+| `profiling` / `profiling-procmacros` | `1.0.18` | `MIT OR Apache-2.0` | https://github.com/aclysma/profiling |
+| `quote` | `1.0.47` | `MIT OR Apache-2.0` | https://github.com/dtolnay/quote |
+| `rapier3d` / `rapier2d` | `0.36.1` | `Apache-2.0` | https://github.com/dimforge/rapier |
+| `rawpointer` | `0.2.1` | `MIT/Apache-2.0` | https://github.com/bluss/rawpointer |
+| `robust` | `1.2.0` | `MIT OR Apache-2.0` | https://github.com/georust/robust |
+| `rstar` | `0.13.1` | `MIT OR Apache-2.0` | https://github.com/georust/rstar |
+| `serde` / `serde_core` / `serde_derive` | `1.0.230` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
+| `simba` | `0.10.2` | `Apache-2.0` | https://github.com/dimforge/simba |
+| `slab` | `0.4.12` | `MIT` | https://github.com/tokio-rs/slab |
+| `smallvec` | `1.16.7` | `MIT OR Apache-2.0` | https://github.com/smallvec/smallvec |
+| `spade` | `2.15.1` | `MIT OR Apache-2.0` | https://github.com/Stoeoef/spade |
+| `stable_deref_trait` | `1.2.1` | `MIT OR Apache-2.0` | https://github.com/storyyeller/stable_deref_trait |
+| `static_assertions` | `1.1.0` | `MIT OR Apache-2.0` | https://github.com/nvzqz/static-assertions-rs |
+| `syn` | `2.0.119`, `3.0.10` | `MIT OR Apache-2.0` | https://github.com/dtolnay/syn |
+| `thiserror` / `thiserror-impl` | `2.0.24` | `MIT OR Apache-2.0` | https://github.com/dtolnay/thiserror |
+| `typenum` | `1.20.1` | `MIT OR Apache-2.0` | https://github.com/paholg/typenum |
+| `unicode-ident` | `1.0.27` | `(MIT OR Apache-2.0) AND Unicode-3.0` | https://github.com/dtolnay/unicode-ident |
+| `wide` | `1.8.0` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/Lokathor/wide |
+
+Note: `engine_audio_dsp.wasm` (`#![no_std]`) statically links only `engine-abi` and `bytemuck@1.25.2` (plus compile-time derive macros `bytemuck_derive`, `proc-macro2`, `quote`, `syn`, `unicode-ident`).
+
+---
+
+## 3. Copyright & License Texts for Bundled Runtime Libraries
+
+### three (`0.188.0`) — MIT License
+
+```text
+The MIT License
+
+Copyright © 2010-2026 three.js authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+### meshoptimizer (`1.3.0`) — MIT License
+
+```text
+MIT License
+
+Copyright (c) 2016-2026 Arseny Kapoulkine
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Basis Universal Transcoder (`basis_transcoder.js` / `basis_transcoder.wasm`) — Apache License 2.0
+
+Copyright Binomial LLC. Licensed under the Apache License, Version 2.0 (see [`LICENSE-APACHE`](./LICENSE-APACHE)).
+
+### Rapier (`rapier3d`/`rapier2d 0.36.1`), Parry (`parry3d`/`parry2d 0.31.1`), nalgebra (`0.35.0`), simba (`0.10.2`), approx (`0.5.1`) — Apache License 2.0
+
+Licensed under the Apache License, Version 2.0 (see [`LICENSE-APACHE`](./LICENSE-APACHE)).
+
+### MIT-Only Runtime Rust Crates (`libm 0.2.16`, `ordered-float 5.5.1`, `slab 0.4.12`)
+
+- `libm`: Copyright (c) The Rust Project Developers (MIT License).
+- `ordered-float`: Copyright (c) 2015 Jonathan Reem (MIT License).
+- `slab`: Copyright (c) 2019 Carl Lerche (MIT License).
+
+All three are distributed under the standard MIT License terms included in [`LICENSE-MIT`](./LICENSE-MIT).
+
+### `foldhash` (`0.2.0`) — Zlib License
+
+```text
+Copyright (c) 2024 Orson Peters
+
+This software is provided 'as-is', without any express or implied warranty. In
+no event will the authors be held liable for any damages arising from the use of
+this software.
+
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to
+the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim
+   that you wrote the original software. If you use this software in a product,
+   an acknowledgment in the product documentation would be appreciated but is
+   not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+```

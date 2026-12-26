@@ -2,22 +2,23 @@
 /**
  * Repository publication configurator for 3.engine (Node >= 22, zero dependencies).
  *
- * Atomically replaces repository owner/name placeholders, CODEOWNERS handles, and
+ * Atomically replaces repository owner/name placeholders, CODEOWNERS handles/teams, and
  * private security/conduct contact emails across all repository manifests, docs,
  * and GitHub templates, removes maintainer placeholder callouts, and verifies
  * zero placeholders remain.
  *
  * Usage:
- *   node scripts/configure-repo.mjs --owner <github-org-or-user> --repo <repo-name> --email <contact-email> [--dry-run]
+ *   node scripts/configure-repo.mjs --owner <github-org-or-user> --repo <repo-name> --email <contact-email> [--codeowners @org/team] [--security-email <email>] [--conduct-email <email>] [--dry-run]
  *   node scripts/configure-repo.mjs --check
  *   node scripts/configure-repo.mjs --help
  */
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, extname, relative, resolve } from 'node:path';
+import { readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, extname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(__dirname, '..');
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+const DEFAULT_REPO_ROOT = resolve(__dirname, '..');
 
 // Construct sentinel needles dynamically so this script never triggers raw repo scans on itself.
 const SLUG_NEEDLE = ['OWNER', '3.engine'].join('/');
@@ -27,6 +28,8 @@ const SECURITY_EMAIL_NEEDLE = ['security', 'example.invalid'].join('@');
 
 const SKIP_DIRS = new Set([
   '.git',
+  '.pnpm-store',
+  '.venv',
   'node_modules',
   'target',
   'dist',
@@ -36,7 +39,11 @@ const SKIP_DIRS = new Set([
   'playwright-report',
   'blob-report',
   'release-dist',
+  'stage-wasm',
+  'stage-sandbox',
 ]);
+
+const SKIP_REL_DIRS = new Set(['playwright/.cache']);
 
 const SKIP_FILES = new Set([
   'Cargo.lock',
@@ -65,79 +72,196 @@ const CONFIGURED_NOTE_RE = /\s*\*\(configured before publication via\s+`scripts\
 const CODEOWNERS_SETUP_RE = /^# Run `node scripts\/configure-repo\.mjs[^\r\n]*\r?\n# before publishing[^\r\n]*\r?\n/gm;
 const HANDLE_RE = new RegExp(`${HANDLE_NEEDLE}\\b`, 'g');
 
+const GITHUB_HANDLE_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
+const GITHUB_TEAM_SLUG_RE = /^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?$/;
+const GITHUB_REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
+// Strict email regex excluding whitespace and markdown-breaking characters (` * ) ( [ ] < > \ ")
+const SAFE_EMAIL_RE =
+  /^[A-Za-z0-9.!#$%&'+/=?^_{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
+
+const RESERVED_EMAIL_TLDS = ['.invalid', '.test', '.localhost', '.example'];
+const RESERVED_EMAIL_DOMAINS = ['example.com', 'example.org', 'example.net'];
+
 function printHelp() {
   console.log(`3.engine Repository Configurator
 
 Usage:
-  node scripts/configure-repo.mjs --owner <owner> --repo <repo> --email <email> [--dry-run]
+  node scripts/configure-repo.mjs --owner <owner> --repo <repo> --email <email> [options]
   node scripts/configure-repo.mjs --check
   node scripts/configure-repo.mjs --help
 
 Options:
-  --owner <owner>   GitHub organization or username (e.g. acme)
-  --repo <repo>     GitHub repository name (e.g. 3.engine)
-  --email <email>   Private maintainer email for Code of Conduct & Security contact
-  --dry-run         Preview all replacements and run post-flight verification without writing files
-  --check           Verify zero publication placeholders remain (exits 1 if any are found)`);
+  --owner <owner>             GitHub organization or username (1-39 chars, no leading/trailing/double '-')
+  --repo <repo>               GitHub repository name (e.g. 3.engine)
+  --email <email>             Private maintainer email for Code of Conduct & Security contact
+  --security-email <email>    Optional override for SECURITY.md contact email
+  --conduct-email <email>     Optional override for CODE_OF_CONDUCT.md contact email
+  --codeowners <handle|team>  Optional CODEOWNERS owner (e.g. @acme or @acme/engine-maintainers)
+  --root <dir>                Optional repository root override (defaults to workspace root)
+  --dry-run                   Preview all replacements and run post-flight verification without writing files
+  --check                     Verify zero publication placeholders remain (exits 1 if any are found)`);
 }
 
-function parseArgs(argv) {
+function readOptionValue(argv, index, flagName, inlineValue) {
+  const val = inlineValue !== undefined ? inlineValue : argv[index + 1];
+  if (val === undefined || val === '' || val.startsWith('-')) {
+    throw new Error(`Missing or invalid value for ${flagName}`);
+  }
+  return { val, consumedNext: inlineValue === undefined };
+}
+
+export function parseArgs(argv) {
   const opts = {
     owner: '',
     repo: '',
     email: '',
+    securityEmail: '',
+    conductEmail: '',
+    codeowners: '',
+    root: DEFAULT_REPO_ROOT,
     dryRun: false,
     check: false,
     help: false,
   };
 
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--help' || arg === '-h') {
+  let startIdx = 0;
+  // Defensively skip a leading `--` forwarded literally by pnpm 7-10 on Bash/Zsh/cmd.exe
+  if (argv[0] === '--') {
+    startIdx = 1;
+  }
+
+  for (let i = startIdx; i < argv.length; i++) {
+    const raw = argv[i];
+    if (raw === '--help' || raw === '-h') {
       opts.help = true;
-    } else if (arg === '--dry-run') {
+      continue;
+    }
+    if (raw === '--dry-run') {
       opts.dryRun = true;
-    } else if (arg === '--check') {
+      continue;
+    }
+    if (raw === '--check') {
       opts.check = true;
-    } else if (arg === '--owner' && argv[i + 1]) {
-      opts.owner = argv[++i];
-    } else if (arg === '--repo' && argv[i + 1]) {
-      opts.repo = argv[++i];
-    } else if (arg === '--email' && argv[i + 1]) {
-      opts.email = argv[++i];
+      continue;
+    }
+
+    const eqIdx = raw.indexOf('=');
+    const flag = eqIdx > 0 ? raw.slice(0, eqIdx) : raw;
+    const inlineValue = eqIdx > 0 ? raw.slice(eqIdx + 1) : undefined;
+
+    const assign = (key) => {
+      const { val, consumedNext } = readOptionValue(argv, i, flag, inlineValue);
+      opts[key] = val;
+      if (consumedNext) i++;
+    };
+
+    if (flag === '--owner') {
+      assign('owner');
+    } else if (flag === '--repo') {
+      assign('repo');
+    } else if (flag === '--email') {
+      assign('email');
+    } else if (flag === '--security-email') {
+      assign('securityEmail');
+    } else if (flag === '--conduct-email') {
+      assign('conductEmail');
+    } else if (flag === '--codeowners') {
+      assign('codeowners');
+    } else if (flag === '--root') {
+      const { val, consumedNext } = readOptionValue(argv, i, flag, inlineValue);
+      opts.root = resolve(val);
+      if (consumedNext) i++;
     } else {
-      throw new Error(`Unknown or incomplete argument: ${arg}`);
+      throw new Error(`Unknown or incomplete argument: ${raw}`);
     }
   }
   return opts;
 }
 
-function validateInputs(opts) {
-  if (!/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(opts.owner)) {
-    throw new Error(`Invalid --owner '${opts.owner}'. Must be a valid GitHub handle (1-39 chars).`);
+function validateRealEmail(label, email) {
+  if (!SAFE_EMAIL_RE.test(email)) {
+    throw new Error(`Invalid ${label} '${email}'. Provide a real private maintainer email without special markdown characters.`);
+  }
+  const domain = email.slice(email.lastIndexOf('@') + 1).toLowerCase();
+  for (const tld of RESERVED_EMAIL_TLDS) {
+    if (domain.endsWith(tld)) {
+      throw new Error(`Invalid ${label} '${email}'. Reserved placeholder TLD '${tld}' is not allowed.`);
+    }
+  }
+  for (const reserved of RESERVED_EMAIL_DOMAINS) {
+    if (domain === reserved || domain.endsWith(`.${reserved}`)) {
+      throw new Error(`Invalid ${label} '${email}'. RFC 2606 placeholder domain '${reserved}' is not allowed.`);
+    }
+  }
+}
+
+export function validateInputs(opts) {
+  if (!GITHUB_HANDLE_RE.test(opts.owner)) {
+    throw new Error(
+      `Invalid --owner '${opts.owner}'. Must be a valid GitHub handle (1-39 alphanumeric/single-hyphen chars, no leading/trailing/double '-').`,
+    );
   }
   if (opts.owner.toUpperCase() === 'OWNER') {
     throw new Error(`--owner cannot be the literal placeholder '${opts.owner}'.`);
   }
-  if (!/^[A-Za-z0-9._-]{1,100}$/.test(opts.repo)) {
-    throw new Error(`Invalid --repo '${opts.repo}'. Must be a valid GitHub repository name.`);
+  if (!GITHUB_REPO_RE.test(opts.repo) || opts.repo === '.' || opts.repo === '..') {
+    throw new Error(`Invalid --repo '${opts.repo}'. Must be a valid GitHub repository name (not '.' or '..').`);
   }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(opts.email) || opts.email.toLowerCase().endsWith('.invalid')) {
-    throw new Error(`Invalid --email '${opts.email}'. Provide a real private maintainer email.`);
+
+  let normalizedCodeowners = `@${opts.owner}`;
+  if (opts.codeowners) {
+    const bare = opts.codeowners.startsWith('@') ? opts.codeowners.slice(1) : opts.codeowners;
+    const slashIdx = bare.indexOf('/');
+    if (slashIdx === -1) {
+      if (!GITHUB_HANDLE_RE.test(bare) || bare.toUpperCase() === 'OWNER') {
+        throw new Error(`Invalid --codeowners '${opts.codeowners}'. Expected @user or @org/team.`);
+      }
+    } else {
+      const org = bare.slice(0, slashIdx);
+      const team = bare.slice(slashIdx + 1);
+      if (
+        team.includes('/') ||
+        !GITHUB_HANDLE_RE.test(org) ||
+        org.toUpperCase() === 'OWNER' ||
+        !GITHUB_TEAM_SLUG_RE.test(team)
+      ) {
+        throw new Error(`Invalid --codeowners '${opts.codeowners}'. Expected @user or @org/team.`);
+      }
+    }
+    normalizedCodeowners = `@${bare}`;
   }
+
+  const securityEmail = opts.securityEmail || opts.email;
+  const conductEmail = opts.conductEmail || opts.email;
+  if (!securityEmail) {
+    throw new Error('Missing required --email (or --security-email and --conduct-email).');
+  }
+  if (!conductEmail) {
+    throw new Error('Missing required --email (or both --security-email and --conduct-email).');
+  }
+  validateRealEmail(opts.securityEmail ? '--security-email' : '--email', securityEmail);
+  validateRealEmail(opts.conductEmail ? '--conduct-email' : '--email', conductEmail);
+
+  return {
+    ...opts,
+    codeowners: normalizedCodeowners,
+    securityEmail,
+    conductEmail,
+  };
 }
 
-function collectTextFiles(dir, acc = []) {
+export function collectTextFiles(dir, repoRoot = dir, acc = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const absPath = resolve(dir, entry.name);
-    const relPath = relative(REPO_ROOT, absPath).replace(/\\/g, '/');
+    const relPath = relative(repoRoot, absPath).replace(/\\/g, '/');
 
     if (entry.isDirectory()) {
-      if (SKIP_DIRS.has(entry.name)) continue;
-      collectTextFiles(absPath, acc);
+      if (SKIP_DIRS.has(entry.name) || SKIP_REL_DIRS.has(relPath)) continue;
+      collectTextFiles(absPath, repoRoot, acc);
       continue;
     }
 
+    if (!entry.isFile()) continue;
     if (SKIP_FILES.has(relPath)) continue;
     if (BINARY_EXTS.has(extname(entry.name).toLowerCase())) continue;
 
@@ -148,18 +272,18 @@ function collectTextFiles(dir, acc = []) {
   return acc;
 }
 
-function findRemainingPlaceholders(relPath, content) {
+export function findRemainingPlaceholders(relPath, content) {
   const hits = [];
   const lines = content.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    HANDLE_RE.lastIndex = 0;
     if (
       line.includes(SLUG_NEEDLE) ||
       HANDLE_RE.test(line) ||
       line.includes(CONDUCT_EMAIL_NEEDLE) ||
       line.includes(SECURITY_EMAIL_NEEDLE)
     ) {
-      HANDLE_RE.lastIndex = 0;
       hits.push(`${relPath}:${i + 1}: ${line.trim()}`);
     }
     HANDLE_RE.lastIndex = 0;
@@ -167,17 +291,19 @@ function findRemainingPlaceholders(relPath, content) {
   return hits;
 }
 
-function transformContent(relPath, content, opts) {
+export function transformContent(relPath, content, opts) {
   let updated = content;
   let replacements = 0;
   const targetSlug = `${opts.owner}/${opts.repo}`;
+  const codeowners = opts.codeowners || `@${opts.owner}`;
+  const securityEmail = opts.securityEmail || opts.email;
+  const conductEmail = opts.conductEmail || opts.email;
 
   if (MAINTAINER_NOTE_FILES.has(relPath)) {
-    const stripped = updated.replace(MAINTAINER_NOTE_RE, () => {
+    updated = updated.replace(MAINTAINER_NOTE_RE, () => {
       replacements++;
       return '';
     });
-    updated = stripped;
   }
 
   if (relPath === '.github/CODEOWNERS') {
@@ -187,6 +313,7 @@ function transformContent(relPath, content, opts) {
     });
   }
 
+  CONFIGURED_NOTE_RE.lastIndex = 0;
   if (CONFIGURED_NOTE_RE.test(updated)) {
     CONFIGURED_NOTE_RE.lastIndex = 0;
     updated = updated.replace(CONFIGURED_NOTE_RE, () => {
@@ -202,37 +329,82 @@ function transformContent(relPath, content, opts) {
     updated = parts.join(targetSlug);
   }
 
+  HANDLE_RE.lastIndex = 0;
   if (HANDLE_RE.test(updated)) {
     HANDLE_RE.lastIndex = 0;
     updated = updated.replace(HANDLE_RE, () => {
       replacements++;
-      return `@${opts.owner}`;
+      return codeowners;
     });
   }
+  HANDLE_RE.lastIndex = 0;
 
   if (updated.includes(CONDUCT_EMAIL_NEEDLE)) {
     const parts = updated.split(CONDUCT_EMAIL_NEEDLE);
     replacements += parts.length - 1;
-    updated = parts.join(opts.email);
+    updated = parts.join(conductEmail);
   }
 
   if (updated.includes(SECURITY_EMAIL_NEEDLE)) {
     const parts = updated.split(SECURITY_EMAIL_NEEDLE);
     replacements += parts.length - 1;
-    updated = parts.join(opts.email);
+    updated = parts.join(securityEmail);
+  }
+
+  if (relPath === 'README.md' && opts.repo !== '3.engine') {
+    const repoFlagNeedle = '--repo 3.engine';
+    if (updated.includes(repoFlagNeedle)) {
+      const parts = updated.split(repoFlagNeedle);
+      replacements += parts.length - 1;
+      updated = parts.join(`--repo ${opts.repo}`);
+    }
   }
 
   return { updated, replacements };
 }
 
-try {
-  const opts = parseArgs(process.argv.slice(2));
+export function atomicWriteFile(absPath, content) {
+  const dir = dirname(absPath);
+  const name = basename(absPath);
+  const tmpPath = resolve(dir, `.${name}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`);
+
+  writeFileSync(tmpPath, content, 'utf8');
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      renameSync(tmpPath, absPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = err && typeof err === 'object' ? err.code : '';
+      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY')) {
+        // Brief synchronous backoff for transient Windows AV / indexer locks
+        const waitUntil = Date.now() + 25 * (attempt + 1);
+        while (Date.now() < waitUntil) {
+          // spin briefly
+        }
+        continue;
+      }
+      break;
+    }
+  }
+  try {
+    unlinkSync(tmpPath);
+  } catch {
+    // ignore cleanup failure
+  }
+  throw lastErr;
+}
+
+export function runConfigureRepo(argv) {
+  const opts = parseArgs(argv);
   if (opts.help) {
     printHelp();
-    process.exit(0);
+    return { exitCode: 0, mode: 'help' };
   }
 
-  const files = collectTextFiles(REPO_ROOT).sort((a, b) => a.relPath.localeCompare(b.relPath));
+  const repoRoot = opts.root;
+  const files = collectTextFiles(repoRoot, repoRoot).sort((a, b) => a.relPath.localeCompare(b.relPath));
 
   if (opts.check) {
     const remaining = [];
@@ -243,20 +415,19 @@ try {
     if (remaining.length > 0) {
       console.error(`[configure-repo] Found ${remaining.length} unresolved publication placeholder(s):`);
       for (const hit of remaining) console.error(`  ${hit}`);
-      process.exit(1);
+      return { exitCode: 1, mode: 'check', remaining };
     }
     console.log('[configure-repo] OK: zero publication placeholders remain.');
-    process.exit(0);
+    return { exitCode: 0, mode: 'check', remaining: [] };
   }
 
-  validateInputs(opts);
-
+  const validated = validateInputs(opts);
   const plannedChanges = [];
   const remainingAfter = [];
 
   for (const file of files) {
     const original = readFileSync(file.absPath, 'utf8');
-    const { updated, replacements } = transformContent(file.relPath, original, opts);
+    const { updated, replacements } = transformContent(file.relPath, original, validated);
     if (updated !== original) {
       plannedChanges.push({
         absPath: file.absPath,
@@ -271,33 +442,44 @@ try {
   if (remainingAfter.length > 0) {
     console.error(`[configure-repo] Aborting: ${remainingAfter.length} placeholder(s) would remain:`);
     for (const hit of remainingAfter) console.error(`  ${hit}`);
-    process.exit(1);
+    return { exitCode: 1, mode: validated.dryRun ? 'dry-run' : 'applied', remainingAfter };
   }
 
-  if (!opts.dryRun) {
+  if (!validated.dryRun) {
     for (const change of plannedChanges) {
-      writeFileSync(change.absPath, change.updated, 'utf8');
+      atomicWriteFile(change.absPath, change.updated);
     }
   }
 
   const totalReplacements = plannedChanges.reduce((sum, c) => sum + c.replacements, 0);
-  console.log(
-    JSON.stringify(
-      {
-        mode: opts.dryRun ? 'dry-run' : 'applied',
-        slug: `${opts.owner}/${opts.repo}`,
-        codeowner: `@${opts.owner}`,
-        email: opts.email,
-        filesChanged: plannedChanges.length,
-        totalReplacements,
-        remainingPlaceholders: 0,
-        files: plannedChanges.map((c) => ({ file: c.relPath, replacements: c.replacements })),
-      },
-      null,
-      2,
-    ),
-  );
-} catch (err) {
-  console.error(`[configure-repo] ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
+  const summary = {
+    mode: validated.dryRun ? 'dry-run' : 'applied',
+    slug: `${validated.owner}/${validated.repo}`,
+    codeowner: validated.codeowners,
+    securityEmail: validated.securityEmail,
+    conductEmail: validated.conductEmail,
+    filesChanged: plannedChanges.length,
+    totalReplacements,
+    remainingPlaceholders: 0,
+    files: plannedChanges.map((c) => ({ file: c.relPath, replacements: c.replacements })),
+  };
+  console.log(JSON.stringify(summary, null, 2));
+  return { exitCode: 0, ...summary };
+}
+
+function isDirectCliExecution() {
+  if (!process.argv[1]) return false;
+  const a = resolve(process.argv[1]);
+  const b = resolve(__filename);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+if (isDirectCliExecution()) {
+  try {
+    const result = runConfigureRepo(process.argv.slice(2));
+    process.exit(result.exitCode);
+  } catch (err) {
+    console.error(`[configure-repo] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
 }

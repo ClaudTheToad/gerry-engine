@@ -21,16 +21,18 @@ env:
 jobs:
   build:
     name: Build Wasm & Sandbox for GitHub Pages
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
       contents: read
+      pages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
 
       - name: Install Rust stable toolchain (wasm32)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -98,6 +100,12 @@ jobs:
 
       - name: Build @3engine/sandbox with GitHub Pages base path
         run: pnpm --filter @3engine/sandbox build
+
+      - name: Verify sandbox dist/wasm artifacts exist
+        run: |
+          test -f apps/sandbox/dist/wasm/engine_sim_simd128.wasm
+          test -f apps/sandbox/dist/wasm/engine_sim_relaxed.wasm
+          test -f apps/sandbox/dist/wasm/engine_audio_dsp.wasm
 
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1

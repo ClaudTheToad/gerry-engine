@@ -15,24 +15,24 @@
     "url": "https://github.com/OWNER/3.engine/issues"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
   "scripts": {
     "codegen:abi": "cargo run -p xtask -- codegen-abi",
-    "codegen:abi:check": "cargo run -p xtask -- codegen-abi --check",
+    "codegen:abi:check": "cargo run --locked -p xtask -- codegen-abi --check",
     "build:wasm": "cargo run -p xtask -- build-wasm",
     "cook:asset": "node tools/asset-cooker/cli.mjs",
     "build": "pnpm --filter @3engine/sandbox build && pnpm --filter @3engine/bench-harness build",
-    "lint:rust": "cargo clippy --workspace --all-targets -- -D warnings",
+    "lint:rust": "cargo clippy --locked --workspace --all-targets -- -D warnings",
     "fmt:rust:check": "cargo fmt --all -- --check",
-    "test:rust": "cargo test --workspace",
+    "test:rust": "cargo test --locked --workspace",
     "test:ts": "vitest run",
     "bench:dsp": "node scripts/run-env.mjs STRICT_DSP_BENCH=1 -- pnpm exec vitest run packages/audio-host/tests/gate-0-4-audio-dsp.test.ts",
-    "test": "cargo test --workspace && vitest run",
+    "test": "cargo test --locked --workspace && vitest run",
     "test:e2e": "playwright test",
     "test:e2e:ci": "node scripts/run-env.mjs PLAYWRIGHT_USE_PREVIEW=1 -- pnpm exec playwright test --project=ci-software",
     "configure:repo": "node scripts/configure-repo.mjs",
-    "typecheck": "tsc -b packages/abi packages/platform-input packages/ui-layer packages/renderer-webgpu packages/audio-host packages/engine-runtime && tsc -p apps/sandbox/tsconfig.json --noEmit && tsc -p apps/bench-harness/tsconfig.json --noEmit",
+    "typecheck": "tsc -b packages/abi packages/platform-input packages/ui-layer packages/renderer-webgpu packages/audio-host packages/engine-runtime && tsc -p apps/sandbox/tsconfig.json --noEmit && tsc -p apps/bench-harness/tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "dev": "pnpm --filter @3engine/sandbox dev"
   },
   "devDependencies": {

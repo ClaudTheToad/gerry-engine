@@ -13,7 +13,7 @@ export default defineConfig({
     },
   },
   test: {
-    include: ['packages/**/tests/**/*.test.ts'],
+    include: ['packages/**/tests/**/*.test.ts', 'scripts/tests/**/*.test.ts'],
     environment: 'node',
     // Serialize test files to prevent cross-worker CPU contention during Gate 0.4 microsecond DSP timing
     fileParallelism: false,

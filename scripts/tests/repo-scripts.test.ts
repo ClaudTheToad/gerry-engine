@@ -1,0 +1,325 @@
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  parseArgs,
+  runConfigureRepo,
+  validateInputs,
+} from '../configure-repo.mjs';
+import {
+  findEnvValue,
+  mergeEnv,
+  parseRunEnvArgs,
+  quoteForCmdExe,
+} from '../run-env.mjs';
+
+const REPO_ROOT = resolve(import.meta.dirname, '../..');
+const CONFIGURE_SCRIPT = resolve(REPO_ROOT, 'scripts/configure-repo.mjs');
+const RUN_ENV_SCRIPT = resolve(REPO_ROOT, 'scripts/run-env.mjs');
+
+// Build sentinel strings dynamically so `configure-repo.mjs --check` never flags this test file.
+const SLUG_PH = ['OWNER', '3.engine'].join('/');
+const HANDLE_PH = ['@', 'OWNER'].join('');
+const SEC_EMAIL_PH = ['security', 'example.invalid'].join('@');
+const COND_EMAIL_PH = ['conduct', 'example.invalid'].join('@');
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('scripts/configure-repo.mjs', () => {
+  it('supports leading `--`, `--flag=value` syntax, and rejects flag-like values', () => {
+    const parsed = parseArgs([
+      '--',
+      '--owner=acme-org',
+      '--repo=my-engine',
+      '--email=ops@acme.dev',
+      '--codeowners=@acme-org/core-team',
+      '--security-email=sec@acme.dev',
+      '--conduct-email=coc@acme.dev',
+      '--dry-run',
+    ]);
+    expect(parsed.owner).toBe('acme-org');
+    expect(parsed.repo).toBe('my-engine');
+    expect(parsed.email).toBe('ops@acme.dev');
+    expect(parsed.codeowners).toBe('@acme-org/core-team');
+    expect(parsed.securityEmail).toBe('sec@acme.dev');
+    expect(parsed.conductEmail).toBe('coc@acme.dev');
+    expect(parsed.dryRun).toBe(true);
+
+    expect(() => parseArgs(['--owner', '--repo', '3.engine'])).toThrow(/Missing or invalid value/);
+    expect(() => parseArgs(['--owner='])).toThrow(/Missing or invalid value/);
+    expect(() => parseArgs(['--unknown'])).toThrow(/Unknown or incomplete argument/);
+  });
+
+  it('enforces strict GitHub username, repo, codeowners team, and non-placeholder email validation', () => {
+    const base = {
+      owner: 'acme-org',
+      repo: 'my.engine',
+      email: 'ops@acme.dev',
+      securityEmail: '',
+      conductEmail: '',
+      codeowners: '',
+    };
+
+    expect(validateInputs(base).codeowners).toBe('@acme-org');
+    expect(validateInputs({ ...base, codeowners: 'acme-org/maintainers' }).codeowners).toBe(
+      '@acme-org/maintainers',
+    );
+    expect(
+      validateInputs({
+        ...base,
+        email: '',
+        securityEmail: 'sec@acme.dev',
+        conductEmail: 'conduct@acme.dev',
+      }),
+    ).toMatchObject({
+      securityEmail: 'sec@acme.dev',
+      conductEmail: 'conduct@acme.dev',
+    });
+
+    // Invalid GitHub handles (leading, trailing, consecutive hyphens, literal placeholder)
+    expect(() => validateInputs({ ...base, owner: 'acme-' })).toThrow(/Invalid --owner/);
+    expect(() => validateInputs({ ...base, owner: 'acme--org' })).toThrow(/Invalid --owner/);
+    expect(() => validateInputs({ ...base, owner: 'OWNER' })).toThrow(/literal placeholder/);
+
+    // Invalid repo names
+    expect(() => validateInputs({ ...base, repo: '.' })).toThrow(/Invalid --repo/);
+    expect(() => validateInputs({ ...base, repo: '..' })).toThrow(/Invalid --repo/);
+
+    // Invalid codeowners
+    expect(() => validateInputs({ ...base, codeowners: '@acme/team/extra' })).toThrow(
+      /Invalid --codeowners/,
+    );
+    expect(() => validateInputs({ ...base, codeowners: HANDLE_PH })).toThrow(/Invalid --codeowners/);
+
+    // Reserved RFC 2606 domains & markdown-breaking characters
+    expect(() => validateInputs({ ...base, email: 'test@example.com' })).toThrow(/RFC 2606/);
+    expect(() => validateInputs({ ...base, email: 'test@sub.example.org' })).toThrow(/RFC 2606/);
+    expect(() => validateInputs({ ...base, email: 'test@example.net' })).toThrow(/RFC 2606/);
+    expect(() => validateInputs({ ...base, email: 'test@foo.invalid' })).toThrow(/Reserved/);
+    expect(() => validateInputs({ ...base, email: 'bad`email@acme.dev' })).toThrow(/Invalid --email/);
+    expect(() => validateInputs({ ...base, email: 'bad)email@acme.dev' })).toThrow(/Invalid --email/);
+  });
+
+  it('atomically replaces all placeholders in an isolated temp repo and passes --check afterwards', () => {
+    const tmpRepo = makeTempDir('3engine-cfg-test-');
+    mkdirSync(join(tmpRepo, '.github'), { recursive: true });
+    mkdirSync(join(tmpRepo, 'stage-wasm'), { recursive: true });
+
+    writeFileSync(
+      join(tmpRepo, 'README.md'),
+      [
+        `[![CI](https://github.com/${SLUG_PH}/actions/workflows/ci.yml/badge.svg)](https://github.com/${SLUG_PH}/actions/workflows/ci.yml)`,
+        '',
+        '> **Maintainer Note:** Remove me before publish.',
+        '',
+        'pnpm configure:repo --owner <owner> --repo 3.engine --email <email>',
+        `gh attestation verify 3engine-wasm-v0.1.0.tar.gz --repo ${SLUG_PH}`,
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(tmpRepo, '.github/CODEOWNERS'),
+      [
+        '# Default code owners for 3.engine.',
+        '# Run `node scripts/configure-repo.mjs --owner <github-handle> --repo <repo> --email <contact>`',
+        '# before publishing to configure your maintainer handle or team across the repository.',
+        '',
+        `* ${HANDLE_PH}`,
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(tmpRepo, 'SECURITY.md'),
+      `- URL: https://github.com/${SLUG_PH}/security/advisories/new\n- Contact: \`${SEC_EMAIL_PH}\` *(configured before publication via \`scripts/configure-repo.mjs\`)*\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(tmpRepo, 'CODE_OF_CONDUCT.md'),
+      `Report via \`${COND_EMAIL_PH}\` *(configured before publication via\n\`scripts/configure-repo.mjs\`)* privately.\n`,
+      'utf8',
+    );
+    // Ignored staging dir must not trigger false positives
+    writeFileSync(join(tmpRepo, 'stage-wasm/ignored.txt'), `${SLUG_PH} ${HANDLE_PH}\n`, 'utf8');
+
+    // Pre-apply --check fails
+    const checkBefore = runConfigureRepo(['--', '--check', `--root=${tmpRepo}`]);
+    expect(checkBefore.exitCode).toBe(1);
+
+    // Dry-run does not modify files
+    const dry = runConfigureRepo([
+      '--',
+      '--dry-run',
+      '--owner=acme-labs',
+      '--repo=custom-engine',
+      '--codeowners=@acme-labs/engine-team',
+      '--security-email=sec@acme.dev',
+      '--conduct-email=coc@acme.dev',
+      `--root=${tmpRepo}`,
+    ]);
+    expect(dry.exitCode).toBe(0);
+    expect(readFileSync(join(tmpRepo, 'SECURITY.md'), 'utf8')).toContain(SEC_EMAIL_PH);
+
+    // Apply atomically via real CLI process (including leading `--` like pnpm 10 on Bash)
+    const applyProc = spawnSync(
+      process.execPath,
+      [
+        CONFIGURE_SCRIPT,
+        '--',
+        '--owner=acme-labs',
+        '--repo=custom-engine',
+        '--codeowners=@acme-labs/engine-team',
+        '--security-email=sec@acme.dev',
+        '--conduct-email=coc@acme.dev',
+        `--root=${tmpRepo}`,
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(applyProc.status).toBe(0);
+
+    const readme = readFileSync(join(tmpRepo, 'README.md'), 'utf8');
+    expect(readme).not.toContain('Maintainer Note:');
+    expect(readme).toContain('https://github.com/acme-labs/custom-engine/actions/workflows/ci.yml');
+    expect(readme).toContain('--repo custom-engine');
+    expect(readme).toContain('--repo acme-labs/custom-engine');
+
+    const codeowners = readFileSync(join(tmpRepo, '.github/CODEOWNERS'), 'utf8');
+    expect(codeowners).not.toContain('configure-repo.mjs');
+    expect(codeowners).toContain('* @acme-labs/engine-team');
+
+    const security = readFileSync(join(tmpRepo, 'SECURITY.md'), 'utf8');
+    expect(security).toContain('sec@acme.dev');
+    expect(security).not.toContain('configured before publication');
+
+    const coc = readFileSync(join(tmpRepo, 'CODE_OF_CONDUCT.md'), 'utf8');
+    expect(coc).toContain('coc@acme.dev');
+    expect(coc).not.toContain('configured before publication');
+
+    // Post-apply --check passes
+    const checkAfter = spawnSync(
+      process.execPath,
+      [CONFIGURE_SCRIPT, '--', '--check', `--root=${tmpRepo}`],
+      { encoding: 'utf8' },
+    );
+    expect(checkAfter.status).toBe(0);
+  });
+});
+
+describe('scripts/run-env.mjs', () => {
+  it('parses KEY=VAL assignments and merges keys case-insensitively on win32', () => {
+    const parsed = parseRunEnvArgs(['A=1', 'B=hello=world', '--', 'node', '-v']);
+    expect(parsed).toEqual({
+      assignments: [
+        ['A', '1'],
+        ['B', 'hello=world'],
+      ],
+      cmd: 'node',
+      cmdArgs: ['-v'],
+    });
+
+    expect(() => parseRunEnvArgs(['NO_SEP'])).toThrow(/Usage:/);
+    expect(() => parseRunEnvArgs(['BADKEY', '--', 'node'])).toThrow(/Invalid environment assignment/);
+
+    const merged = mergeEnv(
+      { Path: 'C:\\bin', foo: 'old', KEEP: '1' },
+      [['FOO', 'new'], ['PATH', 'C:\\override']],
+      'win32',
+    );
+    expect(merged.FOO).toBe('new');
+    expect('foo' in merged).toBe(false);
+    expect(merged.PATH).toBe('C:\\override');
+    expect('Path' in merged).toBe(false);
+    expect(findEnvValue({ ComSpec: 'C:\\Windows\\System32\\cmd.exe' }, 'COMSPEC', 'win32')).toBe(
+      'C:\\Windows\\System32\\cmd.exe',
+    );
+  });
+
+  it('executes child commands with injected env vars and preserves special characters verbatim', () => {
+    const res = spawnSync(
+      process.execPath,
+      [
+        RUN_ENV_SCRIPT,
+        'TEST_VAR=ok=1',
+        'PCT_SENTINEL=SHOULD_NOT_EXPAND',
+        '--',
+        'node',
+        '-e',
+        'process.stdout.write(JSON.stringify({ env: process.env.TEST_VAR, argv: process.argv.slice(1) }))',
+        'hello world',
+        '%PCT_SENTINEL%',
+        'quote"here',
+        'trail\\',
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(res.status).toBe(0);
+    const parsed = JSON.parse(res.stdout);
+    expect(parsed.env).toBe('ok=1');
+    expect(parsed.argv).toEqual(['hello world', '%PCT_SENTINEL%', 'quote"here', 'trail\\']);
+  });
+
+  it.skipIf(process.platform !== 'win32')(
+    'prevents cmd.exe injection and preserves %VAR%, quotes, backslashes, and delimiters through Windows .cmd',
+    () => {
+      expect(() => quoteForCmdExe('bad\nline')).toThrow(/Refusing Windows cmd\.exe/);
+      expect(() => quoteForCmdExe('bad\rline')).toThrow(/Refusing Windows cmd\.exe/);
+      expect(() => quoteForCmdExe('bad\0nul')).toThrow(/Refusing Windows cmd\.exe/);
+
+      const cmdDir = makeTempDir('3engine-runenv-cmd-');
+      const batPath = join(cmdDir, 'echo-args.cmd');
+      writeFileSync(
+        batPath,
+        `@echo off\r\n"${process.execPath}" -e "process.stdout.write(JSON.stringify({ env: process.env.TEST_ENV_KEY, argv: process.argv.slice(1) }))" %*\r\n`,
+        'utf8',
+      );
+
+      const payloads = [
+        'hello world',
+        '%SECRET_VAR%',
+        'a"b',
+        'a"&echo INJECTED',
+        'a\\"&echo INJECTED',
+        'a\\%SECRET_VAR%',
+        'a"%SECRET_VAR%',
+        'C:\\dir\\',
+        'a=b;c,d!e',
+      ];
+
+      const res = spawnSync(
+        process.execPath,
+        [
+          RUN_ENV_SCRIPT,
+          'TEST_ENV_KEY=win-ok',
+          'SECRET_VAR=LEAKED',
+          '--',
+          batPath,
+          ...payloads,
+        ],
+        { encoding: 'utf8' },
+      );
+
+      expect(res.status).toBe(0);
+      expect(res.stdout).not.toContain('INJECTED\r\n');
+      const parsed = JSON.parse(res.stdout);
+      expect(parsed.env).toBe('win-ok');
+      expect(parsed.argv).toEqual(payloads);
+      expect(quoteForCmdExe('%SECRET_VAR%')).toContain('^%');
+    },
+  );
+});

@@ -35,7 +35,7 @@ We prioritize security issues across the following boundaries:
 1. **Wasm Linear Memory Safety & Raw C-ABI Boundaries (`crates/engine-abi`, `crates/engine-sim`, `crates/engine-audio-dsp`)**:
    - Out-of-bounds reads/writes in fixed `32 MiB` (`engine-sim`) or `64 MiB` (`engine-audio-dsp`) linear memory slabs, untrusted `AudioCommandPacket` / `CommitAsset` payload validation, and Rust `unsafe` soundness (aliasing, alignment, uninitialized reads).
 2. **Browser Isolation, CSP & AudioWorklet / Worker Boundaries (`packages/audio-host`, `packages/engine-runtime`, `packages/ui-layer`)**:
-   - Cross-Origin Isolation (`COOP`/`COEP`/`CORP`) handling for `SharedArrayBuffer`, `AudioWorklet` module loading under strict Content-Security-Policy (`script-src 'self'`), `WebHID` permission boundaries, and XSS prevention in UI overlays (strict DOM API usage, zero `innerHTML`).
+   - Cross-Origin Isolation (`COOP`/`COEP`/`CORP`) handling for `SharedArrayBuffer`, `AudioWorklet` and Basis transcoder worker loading under strict Content-Security-Policy (`default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'`, zero `blob:` workers, zero `'unsafe-inline'` styles), `WebHID` permission boundaries, and XSS prevention in UI overlays (strict DOM API usage, zero `innerHTML`).
 3. **Offline CLI Tooling (`tools/asset-cooker/cli.mjs`)**:
    - Path validation, argument injection prevention when invoking external binaries (`toktx`, `gltfpack`), and safe parsing of untrusted `.ktx2` / `.glb` headers.
 

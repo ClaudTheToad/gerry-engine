@@ -21,8 +21,8 @@ Fixes #
 - [ ] `pnpm build:wasm`
 - [ ] `pnpm typecheck`
 - [ ] `pnpm test:ts` (and `pnpm bench:dsp` if Audio DSP changed)
-- [ ] `pnpm cook:asset -- --self-test`
+- [ ] `pnpm cook:asset --self-test`
 - [ ] `pnpm build`
-- [ ] `pnpm test:e2e -- --project=hardware-gpu` (or cross-platform `pnpm test:e2e:ci` against production `vite preview` without a hardware GPU)
+- [ ] `pnpm test:e2e --project=hardware-gpu` (or cross-platform `pnpm test:e2e:ci` against production `vite preview` without a hardware GPU)
 - [ ] Added or updated tests covering the change
 - [ ] Updated documentation / `CHANGELOG.md` if applicable

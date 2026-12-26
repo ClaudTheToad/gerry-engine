@@ -11,7 +11,7 @@ Thank you for your interest in contributing to **3.engine**!
   rustup target add wasm32-unknown-unknown
   rustup component add rustfmt clippy
   ```
-- **Node.js** `>= 22.0.0` (see [`.nvmrc`](./.nvmrc))
+- **Node.js** `^22.22.2 || ^24.15.0 || >=26.0.0` (see [`.nvmrc`](./.nvmrc) and `engines.node` in [`package.json`](./package.json))
 - **pnpm** `10.x` (managed via `packageManager` / Corepack)
 - **Playwright Chromium** (for browser E2E gates):
   ```bash
@@ -40,7 +40,7 @@ pnpm typecheck
 pnpm build
 
 # 6. Run Playwright E2E verification gates (Gates 0.1 - 0.5)
-pnpm test:e2e -- --project=hardware-gpu   # Local hardware WebGPU + WebGL 2 + AudioWorklet + CDP Reflow
+pnpm test:e2e --project=hardware-gpu      # Local hardware WebGPU + WebGL 2 + AudioWorklet + CDP Reflow
 pnpm test:e2e:ci                          # Cross-platform CI SwiftShader profile against production `vite preview`
 
 # 7. Run strict local Gate 0.4 Audio DSP wall-clock benchmark (optional, run on idle CPU)
@@ -102,10 +102,18 @@ Before opening a pull request, verify:
 2. `cargo clippy --locked --workspace --all-targets -- -D warnings` (plus `wasm32-unknown-unknown` targets and `dim2` / `deterministic` / `relaxed-simd` features when Rust crates change) passes.
 3. `cargo test --locked --workspace` plus `dim2` and `deterministic` feature tests pass.
 4. `cargo run --locked -p xtask -- codegen-abi --check` passes.
-5. `pnpm build:wasm`, `pnpm typecheck`, `pnpm test:ts`, `pnpm cook:asset -- --self-test`, and `pnpm build` succeed (plus `pnpm bench:dsp` if Audio DSP changed).
-6. `pnpm test:e2e -- --project=hardware-gpu` passes (or cross-platform `pnpm test:e2e:ci` against production `vite preview` on GPU-less machines — works identically on Windows PowerShell 5.1, macOS, and Linux).
+5. `pnpm build:wasm`, `pnpm typecheck`, `pnpm test:ts`, `pnpm cook:asset --self-test`, and `pnpm build` succeed (plus `pnpm bench:dsp` if Audio DSP changed).
+6. `pnpm test:e2e --project=hardware-gpu` passes (or cross-platform `pnpm test:e2e:ci` against production `vite preview` on GPU-less machines — works identically on Windows PowerShell 5.1, macOS, and Linux).
 7. New behavior or bug fixes include targeted unit or E2E regression tests.
 8. Documentation (`README.md`, `CHANGELOG.md`) is updated if public flags, scripts, or APIs changed.
+
+## Maintainer Repository Setup Notes
+
+When publishing a new fork or repository instance:
+
+1. Run `node scripts/configure-repo.mjs --owner <owner> --repo <repo> --email <private-email>` (optionally passing `--codeowners @<org>/<team>`, `--security-email`, `--conduct-email`, and previewing with `--dry-run`) followed by `node scripts/configure-repo.mjs --check`.
+2. Ensure custom GitHub labels referenced by `.github/dependabot.yml` and `.github/ISSUE_TEMPLATE/bug_report.yml` exist in **Settings -> Labels**: `triage`, `dependencies`, `rust`, `typescript`, and `ci`.
+3. Enable GitHub Pages with **Build and deployment -> Source: GitHub Actions** if deploying `apps/sandbox` via `.github/workflows/pages.yml`.
 
 ## License
 
