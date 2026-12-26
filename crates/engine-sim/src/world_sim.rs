@@ -6,20 +6,19 @@
 use crate::acoustics::AcousticScheduler;
 use crate::aosoa::AoSoAWorld;
 use crate::arena::FrameBumpArena;
-use crate::physics::{
-    build_static_scene_boxes, PhysicsBackend, StaticBoxColliderDesc, STATIC_SCENE_BOX_COUNT,
-    TIER_A_RIGID_BODY_COUNT,
-};
+use crate::physics::{det_cos_sin, PhysicsBackend, TIER_A_RIGID_BODY_COUNT};
 use crate::simd_kernels::{
     cull_and_compact_visible_instances, step_tier_b_entities_simd, FrustumPlanes,
+    MAX_CAMERA_ASPECT, MAX_CAMERA_FOV_Y_RAD, MIN_CAMERA_ASPECT, MIN_CAMERA_FAR_SPAN,
+    MIN_CAMERA_FOV_Y_RAD, MIN_CAMERA_NEAR,
 };
 use engine_abi::{
     AudioCommandPacket, InputFrameState, RenderBucketDescriptor, RenderFrameHeader,
-    RenderInstanceRecord, ACTION_CROUCH, ACTION_JUMP, ACTION_MOVE_BACKWARD, ACTION_MOVE_FORWARD,
-    ACTION_MOVE_LEFT, ACTION_MOVE_RIGHT, ACTION_PRIMARY_FIRE, ACTION_SPRINT,
+    RenderInstanceRecord, StaticBoxColliderDesc, ACTION_CROUCH, ACTION_JUMP, ACTION_MOVE_BACKWARD,
+    ACTION_MOVE_FORWARD, ACTION_MOVE_LEFT, ACTION_MOVE_RIGHT, ACTION_PRIMARY_FIRE, ACTION_SPRINT,
     AUDIO_WASM_INBOX_CAPACITY, GAMEPAD_AXIS_LEFT_X, GAMEPAD_AXIS_LEFT_Y,
     GAMEPAD_AXIS_RIGHT_TRIGGER, GAMEPAD_AXIS_RIGHT_X, GAMEPAD_AXIS_RIGHT_Y, RENDER_FRAME_MAGIC,
-    RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
+    RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES, STATIC_SCENE_BOX_COUNT,
 };
 use glam::{Quat, Vec3};
 
@@ -37,6 +36,46 @@ pub const FIXED_DT_F32: f32 = 1.0 / 60.0;
 pub const MAX_ACCUM_FRAME_TIME_S: f64 = 0.25;
 /// Maximum fixed simulation ticks executed per render frame (`3`).
 pub const MAX_SIM_STEPS_PER_FRAME: u32 = 3;
+
+/// Validated atomic perspective projection parameters preserved across `sim_init()`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CameraProjection {
+    pub fov_y_rad: f32,
+    pub aspect_ratio: f32,
+    pub near_plane: f32,
+    pub far_plane: f32,
+}
+
+impl CameraProjection {
+    /// Atomically validates all four perspective parameters together before mutating any field.
+    /// Accepts finite `far >= near + 10.0` as well as positive infinite far (`f32::INFINITY`).
+    #[inline]
+    pub fn try_new(
+        fov_y_radians: f32,
+        aspect_ratio: f32,
+        near_plane: f32,
+        far_plane: f32,
+    ) -> Option<Self> {
+        let valid_fov = fov_y_radians.is_finite()
+            && (MIN_CAMERA_FOV_Y_RAD..=MAX_CAMERA_FOV_Y_RAD).contains(&fov_y_radians);
+        let valid_aspect = aspect_ratio.is_finite()
+            && (MIN_CAMERA_ASPECT..=MAX_CAMERA_ASPECT).contains(&aspect_ratio);
+        let valid_near = near_plane.is_finite() && near_plane >= MIN_CAMERA_NEAR;
+        let valid_far = (far_plane.is_infinite() && far_plane.is_sign_positive())
+            || (far_plane.is_finite() && far_plane >= near_plane + MIN_CAMERA_FAR_SPAN);
+
+        if valid_fov && valid_aspect && valid_near && valid_far {
+            Some(Self {
+                fov_y_rad: fov_y_radians,
+                aspect_ratio,
+                near_plane,
+                far_plane,
+            })
+        } else {
+            None
+        }
+    }
+}
 
 /// First-person / free-fly 120Hz+ camera controller driven by `InputFrameState`.
 #[derive(Copy, Clone, Debug)]
@@ -67,6 +106,14 @@ impl PlayerCameraState {
             far_plane: 320.0,
             trigger_was_held: false,
         }
+    }
+
+    #[inline]
+    pub fn apply_projection(&mut self, proj: CameraProjection) {
+        self.fov_y_rad = proj.fov_y_rad;
+        self.aspect_ratio = proj.aspect_ratio;
+        self.near_plane = proj.near_plane;
+        self.far_plane = proj.far_plane;
     }
 
     #[inline]
@@ -148,28 +195,29 @@ pub struct WorldSimulation<B: PhysicsBackend> {
     pub physics: B,
     pub acoustics: AcousticScheduler,
     pub camera: PlayerCameraState,
-    pub static_boxes: [StaticBoxColliderDesc; STATIC_SCENE_BOX_COUNT],
     pub accumulator_s: f64,
     pub tick_count: u32,
     pub frame_count: u32,
     /// Latched intra-frame button presses preserved across 120Hz/240Hz render frames where `0`
     /// fixed 60 Hz physics ticks run, guaranteeing ZERO dropped sub-frame click taps!
     pending_pressed_latch: u64,
-    pending_released_latch: u64,
+    last_listener_pos: Vec3,
+    last_listener_rot: Quat,
 }
 
 impl<B: PhysicsBackend> WorldSimulation<B> {
     pub fn new(physics: B) -> Self {
+        let camera = PlayerCameraState::default_arena_view();
         Self {
             physics,
             acoustics: AcousticScheduler::new(),
-            camera: PlayerCameraState::default_arena_view(),
-            static_boxes: build_static_scene_boxes(),
+            last_listener_pos: camera.curr_pos,
+            last_listener_rot: camera.orientation(),
+            camera,
             accumulator_s: 0.0,
             tick_count: 0,
             frame_count: 0,
             pending_pressed_latch: 0,
-            pending_released_latch: 0,
         }
     }
 
@@ -178,6 +226,8 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
     #[allow(clippy::too_many_arguments)]
     pub fn init_world(
         &mut self,
+        static_boxes: &[StaticBoxColliderDesc; STATIC_SCENE_BOX_COUNT],
+        pending_projection: Option<CameraProjection>,
         aosoa: &mut AoSoAWorld,
         arena: &mut FrameBumpArena,
         render_header: &mut RenderFrameHeader,
@@ -190,37 +240,42 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         arena.reset();
         self.acoustics.reset();
         self.camera = PlayerCameraState::default_arena_view();
-        self.static_boxes = build_static_scene_boxes();
+        if let Some(proj) = pending_projection {
+            self.camera.apply_projection(proj);
+        }
+        self.last_listener_pos = self.camera.curr_pos;
+        self.last_listener_rot = self.camera.orientation();
         self.accumulator_s = 0.0;
         self.tick_count = 0;
         self.frame_count = 0;
         self.pending_pressed_latch = 0;
-        self.pending_released_latch = 0;
 
         // 1. Populate Tier-A (`0..10,000`): 10,000 Rapier Rigid Bodies + 24 Static Slabs + PLOC BVH
-        self.physics.init_stress_world(&self.static_boxes, aosoa);
+        self.physics.init_stress_world(static_boxes, aosoa);
 
         // 2. Populate Tier-B Crowd (`10,000..42,000` = `32,000` orbital/flocking drones across Buckets 8..16)
         let crowd_start = TIER_A_RIGID_BODY_COUNT;
         let crowd_end = crowd_start + TIER_B_CROWD_COUNT;
+        let omega = (0.35f32).sqrt();
         for entity_id in crowd_start..crowd_end {
             let idx = entity_id - crowd_start;
             // Golden-angle spiral distribution across radii `10m .. 108m` and heights `1.5m .. 22m`
             let frac = (idx as f32) / (TIER_B_CROWD_COUNT as f32);
             let radius = 10.0 + 98.0 * frac.sqrt();
             let theta = (idx as f32) * 2.399_963_1; // Golden angle `pi * (3 - sqrt(5))`
-            let px = radius * theta.cos();
-            let pz = radius * theta.sin();
+            let (cos_t, sin_t) = det_cos_sin(theta);
+            let px = radius * cos_t;
+            let pz = radius * sin_t;
             let py = 1.8 + ((idx % 17) as f32) * 1.15;
 
             // Tangential orbital velocity matching centripetal spring `omega = sqrt(0.35)`
-            let speed = (0.35f32).sqrt() * radius * 0.55;
-            let vx = -theta.sin() * speed;
-            let vz = theta.cos() * speed;
+            let speed = omega * radius * 0.55;
+            let vx = -sin_t * speed;
+            let vz = cos_t * speed;
             let spin = 1.2 + ((idx & 7) as f32) * 0.35;
             let bucket_id = 8 + ((idx & 7) as u8); // Buckets 8..16
-            let yaw_half = 0.5 * theta;
-            let quat = [0.0, yaw_half.sin(), 0.0, yaw_half.cos()];
+            let (cos_h, sin_h) = det_cos_sin(0.5 * theta);
+            let quat = [0.0, sin_h, 0.0, cos_h];
 
             aosoa.spawn_entity_at(
                 entity_id,
@@ -320,7 +375,6 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
 
         // 1. Drain intra-frame input latches & apply 120Hz+ sub-frame camera look immediately
         self.pending_pressed_latch |= input.buttons_pressed_latch;
-        self.pending_released_latch |= input.buttons_released_latch;
         input.buttons_pressed_latch = 0;
         input.buttons_released_latch = 0;
 
@@ -360,19 +414,38 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             self.accumulator_s %= FIXED_DT_F64;
         }
 
+        self.frame_count = self.frame_count.wrapping_add(1);
+        let interp_alpha = ((self.accumulator_s / FIXED_DT_F64) as f32).clamp(0.0, 0.999_999);
+        let listener_pos = self.camera.interpolated_pos(interp_alpha);
+        let listener_rot = self.camera.orientation();
+
         // Emit coalesced listener & spatial voice updates ONCE per render frame so lag-spike
         // multi-substep frames never emit 3x redundant updates or overflow Mode B 128-packet batches!
+        // On 120Hz+ presentation-only frames (`steps_taken == 0`), still emit `SetListenerPos` +
+        // `SetListenerRot` using interpolated `alpha` whenever camera pose changed.
         if steps_taken > 0 {
             self.acoustics.flush_frame_spatial_packets(
                 self.tick_count,
-                self.camera.curr_pos,
-                self.camera.orientation(),
+                listener_pos,
+                listener_rot,
                 audio_outbox,
             );
+            self.last_listener_pos = listener_pos;
+            self.last_listener_rot = listener_rot;
+        } else {
+            let pos_moved = (listener_pos - self.last_listener_pos).length_squared() > 1.0e-8;
+            let rot_moved = listener_rot.dot(self.last_listener_rot).abs() < 0.999_999;
+            if pos_moved || rot_moved {
+                self.acoustics.flush_listener_only(
+                    self.tick_count,
+                    listener_pos,
+                    listener_rot,
+                    audio_outbox,
+                );
+                self.last_listener_pos = listener_pos;
+                self.last_listener_rot = listener_rot;
+            }
         }
-
-        self.frame_count = self.frame_count.wrapping_add(1);
-        let interp_alpha = ((self.accumulator_s / FIXED_DT_F64) as f32).clamp(0.0, 0.999_999);
 
         // 3. Presentation Pass: SIMD 6-Plane Frustum Cull + Lazy `nlerp` + Bucket Compaction
         self.publish_render_frame(
@@ -415,7 +488,6 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                 .emit_projectile_fire_voice(proj_entity, muzzle.to_array(), audio_outbox);
         }
         self.pending_pressed_latch = 0;
-        self.pending_released_latch = 0;
 
         // C. Tier-A Full Rigid-Body Physics Step + Awake-Only Sync (`10k` bodies, `<= 2.2k` awake)
         self.physics.step_and_sync_awake(FIXED_DT_F32, aosoa);
@@ -466,13 +538,26 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             render_buckets,
         );
 
+        #[cfg(target_arch = "wasm32")]
+        let (instance_buf_byte_offset, bucket_buf_byte_offset) = (
+            render_instances.as_ptr() as usize as u32,
+            render_buckets.as_ptr() as usize as u32,
+        );
+        // On 64-bit native hosts (tests/benches), these 32-bit Wasm linear-memory offsets are
+        // intentionally truncated; native callers access the static slices directly.
+        #[cfg(not(target_arch = "wasm32"))]
+        let (instance_buf_byte_offset, bucket_buf_byte_offset) = (
+            (render_instances.as_ptr() as usize & (u32::MAX as usize)) as u32,
+            (render_buckets.as_ptr() as usize & (u32::MAX as usize)) as u32,
+        );
+
         render_header.magic_version = RENDER_FRAME_MAGIC;
         render_header.wasm_memory_pages = wasm_memory_pages;
         render_header.frame_index = self.frame_count;
         render_header.interp_alpha = interp_alpha;
-        render_header.instance_buf_byte_offset = render_instances.as_ptr() as usize as u32;
+        render_header.instance_buf_byte_offset = instance_buf_byte_offset;
         render_header.visible_instance_count = visible_count;
-        render_header.bucket_buf_byte_offset = render_buckets.as_ptr() as usize as u32;
+        render_header.bucket_buf_byte_offset = bucket_buf_byte_offset;
         render_header.active_bucket_count = bucket_count;
         render_header.camera_origin_and_far =
             [cam_pos.x, cam_pos.y, cam_pos.z, self.camera.far_plane];

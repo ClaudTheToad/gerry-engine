@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "AoSoA Simulation, Tiered Rapier/Parry Physics, SIMD128 Culling & Acoustic Raycasts (Zero-Glue Wasm cdylib)"
 
 [lib]

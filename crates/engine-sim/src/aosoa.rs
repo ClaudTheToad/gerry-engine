@@ -32,7 +32,8 @@ pub struct SpatialBoundsChunk4 {
     pub curr_px: [f32; 4],
     pub curr_py: [f32; 4],
     pub curr_pz: [f32; 4],
-    /// Conservative sphere radius (`base_radius * scale + motion_pad`), or `-1.0` if inactive.
+    /// Conservative sphere radius (`base_radius * scale + motion_pad`), or
+    /// `INACTIVE_BOUND_RADIUS_SENTINEL` (`-inf`) if inactive.
     pub bound_radius_padded: [f32; 4],
 }
 
@@ -176,8 +177,6 @@ pub struct AoSoAWorld {
     // Hierarchical Component & Tier Bitsets
     pub mask_active: HiBitSet64,
     pub mask_renderable: HiBitSet64,
-    /// Tier-A entities owned by the full Rapier rigid-body solver (`10,000` bodies).
-    pub mask_tier_a_physics: HiBitSet64,
     /// Tier-B orbital/steering AI crowd entities (`32,000` entities).
     pub mask_tier_b_crowd: HiBitSet64,
     /// Tier-B ballistic/bouncing shard entities (`8,000` entities).
@@ -201,7 +200,6 @@ impl AoSoAWorld {
             }; WORLD_COHORT_BUCKETS],
             mask_active: HiBitSet64::new(),
             mask_renderable: HiBitSet64::new(),
-            mask_tier_a_physics: HiBitSet64::new(),
             mask_tier_b_crowd: HiBitSet64::new(),
             mask_tier_b_ballistic: HiBitSet64::new(),
         }
@@ -232,7 +230,6 @@ impl AoSoAWorld {
             cohorts,
             mask_active: HiBitSet64::new(),
             mask_renderable: HiBitSet64::new(),
-            mask_tier_a_physics: HiBitSet64::new(),
             mask_tier_b_crowd: HiBitSet64::new(),
             mask_tier_b_ballistic: HiBitSet64::new(),
         }
@@ -252,7 +249,6 @@ impl AoSoAWorld {
         }
         self.mask_active.clear();
         self.mask_renderable.clear();
-        self.mask_tier_a_physics.clear();
         self.mask_tier_b_crowd.clear();
         self.mask_tier_b_ballistic.clear();
     }

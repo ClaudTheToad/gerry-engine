@@ -10,6 +10,18 @@
 //!   sub-50-microsecond 200-ray/tick 5-ray cross-aperture acoustic occlusion probes.
 
 use crate::aosoa::AoSoAWorld;
+pub use engine_abi::{
+    StaticBoxColliderDesc, STATIC_MAT_FLOOR, STATIC_MAT_OCCLUSION_WALL, STATIC_MAT_PILLAR,
+    STATIC_SCENE_BOX_COUNT,
+};
+
+/// Deterministic `(cos(angle), sin(angle))` routing through `glam::Vec2::from_angle`,
+/// which delegates to `libm::sincosf` whenever `--features deterministic` enables `glam/libm`.
+#[inline(always)]
+pub(crate) fn det_cos_sin(angle: f32) -> (f32, f32) {
+    let v = glam::Vec2::from_angle(angle);
+    (v.x, v.y)
+}
 
 /// Total Tier-A dynamic rigid bodies registered in Rapier (`10,000`).
 pub const TIER_A_RIGID_BODY_COUNT: u32 = 10_000;
@@ -20,45 +32,6 @@ pub const INITIAL_AWAKE_DYNAMIC_COUNT: u32 = 1_936;
 /// Initially sleeping dynamic rigid bodies (`2,000..10,000` = `8,000` bodies, wake on impact).
 pub const INITIAL_SLEEPING_DYNAMIC_COUNT: u32 =
     TIER_A_RIGID_BODY_COUNT - PROJECTILE_POOL_COUNT - INITIAL_AWAKE_DYNAMIC_COUNT;
-
-/// Static architectural slabs matching `@3engine/renderer-webgpu` `StaticArchitectureBuilder`:
-/// 1 floor (`400m x 2m x 400m`) + 16 radial acoustic pillars (`r=22m` & `r=46m`) +
-/// 7 acoustic occlusion chamber slabs (`cx=30, cz=-30` with `+Z` doorway portal) = 24 slabs.
-pub const STATIC_SCENE_BOX_COUNT: usize = 24;
-
-// Static architecture material tags in `StaticBoxColliderDesc::meta[0]`.
-pub const STATIC_MAT_FLOOR: f32 = 0.0;
-pub const STATIC_MAT_PILLAR: f32 = 1.0;
-pub const STATIC_MAT_OCCLUSION_WALL: f32 = 2.0;
-
-/// Exact 32-byte (`8 * f32`) exported static architecture box descriptor layout-compatible
-/// with `@3engine/renderer-webgpu` `StaticArchitectureBuilder.buildFromWasmBoxes(mem, ptr, 24, 8)`:
-/// `[cx, cy, cz, hx, hy, hz, material_tag, acoustic_absorption]`.
-#[repr(C, align(16))]
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct StaticBoxColliderDesc {
-    /// Offset `0..12`: `[center_x, center_y, center_z]`
-    pub center: [f32; 3],
-    /// Offset `12..24`: `[half_x, half_y, half_z]`
-    pub half_extents: [f32; 3],
-    /// Offset `24..32`: `[material_tag_f32, acoustic_absorption_0_to_1]`
-    pub meta: [f32; 2],
-}
-
-const _: () = assert!(core::mem::size_of::<StaticBoxColliderDesc>() == 32);
-const _: () = assert!(core::mem::align_of::<StaticBoxColliderDesc>() == 16);
-
-impl StaticBoxColliderDesc {
-    /// Strictly all-zero bit pattern so static `STATIC_BOXES` resides in `.bss` (`SHT_NOBITS`).
-    #[inline]
-    pub const fn zeroed() -> Self {
-        Self {
-            center: [0.0; 3],
-            half_extents: [0.0; 3],
-            meta: [0.0; 2],
-        }
-    }
-}
 
 /// Builds the canonical 24 static architectural boxes matching `createDefaultStressArenaSpecs()`
 /// in `@3engine/renderer-webgpu` to the exact millimeter:
@@ -80,8 +53,9 @@ pub fn build_static_scene_boxes() -> [StaticBoxColliderDesc; STATIC_SCENE_BOX_CO
     // 1..9: Inner ring of 8 acoustic pillars at radius 22.0m (`k = 0` -> `(22.0, 4.0, 0.0)`)
     for k in 0..8 {
         let angle = (k as f32) * (core::f32::consts::TAU / 8.0);
+        let (c, s) = det_cos_sin(angle);
         out[1 + k] = StaticBoxColliderDesc {
-            center: [angle.cos() * 22.0, 4.0, angle.sin() * 22.0],
+            center: [c * 22.0, 4.0, s * 22.0],
             half_extents: [1.1, 4.0, 1.1],
             meta: [STATIC_MAT_PILLAR, 0.72],
         };
@@ -90,8 +64,9 @@ pub fn build_static_scene_boxes() -> [StaticBoxColliderDesc; STATIC_SCENE_BOX_CO
     // 9..17: Outer ring of 8 monolithic pillars at radius 46.0m
     for k in 0..8 {
         let angle = ((k as f32) + 0.5) * (core::f32::consts::TAU / 8.0);
+        let (c, s) = det_cos_sin(angle);
         out[9 + k] = StaticBoxColliderDesc {
-            center: [angle.cos() * 46.0, 6.0, angle.sin() * 46.0],
+            center: [c * 46.0, 6.0, s * 46.0],
             half_extents: [1.6, 6.0, 1.6],
             meta: [STATIC_MAT_PILLAR, 0.76],
         };
@@ -320,6 +295,30 @@ pub mod backend_3d {
             }
             false
         }
+
+        #[cfg(test)]
+        pub fn test_apply_dirty_projectile_state(&mut self, slot: usize) {
+            if let Some(rb) = self.bodies.get_mut(self.projectile_handles[slot]) {
+                rb.set_rotation(Rotation::from_axis_angle(Vector::Y, 1.25), true);
+                rb.add_force(Vector::new(50.0, -25.0, 30.0), true);
+                rb.add_torque(Vector::new(10.0, 20.0, 30.0), true);
+            }
+        }
+
+        #[cfg(test)]
+        pub fn test_projectile_rotation_and_force(
+            &self,
+            slot: usize,
+        ) -> ([f32; 4], [f32; 3], [f32; 3]) {
+            let rb = self
+                .bodies
+                .get(self.projectile_handles[slot])
+                .expect("proj");
+            let r = rb.rotation().to_array();
+            let f = rb.user_force();
+            let t = rb.user_torque();
+            (r, [f.x, f.y, f.z], [t.x, t.y, t.z])
+        }
     }
 
     impl Default for Rapier3DBackend {
@@ -409,7 +408,6 @@ pub mod backend_3d {
                     31,    // Projectile cohort bucket
                     false, // Not renderable until fired
                 );
-                aosoa.mask_tier_a_physics.insert(p_idx);
             }
 
             // 2B. Entities 64..2,000: `1,936` Active Awake Dynamic Bodies (`<= 2,200` awake budget!)
@@ -467,7 +465,6 @@ pub mod backend_3d {
                     bucket_id,
                     true,
                 );
-                aosoa.mask_tier_a_physics.insert(entity_id);
             }
 
             // 2C. Entities 2,000..10,000: `8,000` Island-Sleeping Destructible Target Bodies
@@ -512,12 +509,12 @@ pub mod backend_3d {
                     bucket_id,
                     true,
                 );
-                aosoa.mask_tier_a_physics.insert(entity_id);
             }
 
             self.total_dynamic = TIER_A_RIGID_BODY_COUNT;
         }
 
+        #[inline(never)]
         fn step_and_sync_awake(&mut self, dt: f32, aosoa: &mut AoSoAWorld) {
             self.integration_parameters.dt = dt;
 
@@ -588,8 +585,11 @@ pub mod backend_3d {
 
             if let Some(rb) = self.bodies.get_mut(handle) {
                 rb.set_translation(Vector::new(origin[0], origin[1], origin[2]), true);
+                rb.set_rotation(Default::default(), true);
                 rb.set_linvel(Vector::new(velocity[0], velocity[1], velocity[2]), true);
                 rb.set_angvel(Vector::ZERO, true);
+                rb.reset_forces(false);
+                rb.reset_torques(false);
                 rb.wake_up(true);
             }
             aosoa.teleport_entity(entity_id, origin, [0.0, 0.0, 0.0, 1.0], true);
@@ -651,6 +651,9 @@ pub mod backend_3d {
 #[cfg(feature = "dim2")]
 pub mod backend_2d {
     use super::*;
+    use parry2d::bounding_volume::Aabb;
+    use parry2d::partitioning::{Bvh, BvhBuildStrategy};
+    use parry2d::query::Ray;
     use rapier2d::prelude::*;
 
     pub struct Rapier2DBackend {
@@ -671,6 +674,8 @@ pub mod backend_2d {
         total_dynamic: u32,
         has_stepped: bool,
         pre_step_awake: Vec<RigidBodyHandle>,
+        /// Dedicated PLOC `parry2d::Bvh` indexing the horizontal XZ footprint of all 24 static slabs.
+        acoustic_bvh: Bvh,
         static_min_max_3d: [([f32; 3], [f32; 3], f32, bool); STATIC_SCENE_BOX_COUNT],
     }
 
@@ -700,8 +705,29 @@ pub mod backend_2d {
                 total_dynamic: 0,
                 has_stepped: false,
                 pre_step_awake: Vec::with_capacity(TIER_A_RIGID_BODY_COUNT as usize),
+                acoustic_bvh: Bvh::new(),
                 static_min_max_3d: [([0.0; 3], [0.0; 3], 0.5, false); STATIC_SCENE_BOX_COUNT],
             }
+        }
+
+        #[cfg(test)]
+        pub fn test_apply_dirty_projectile_state(&mut self, slot: usize) {
+            if let Some(rb) = self.bodies.get_mut(self.projectile_handles[slot]) {
+                rb.set_rotation(Rotation::from_angle(1.25), true);
+                rb.add_force(Vector::new(50.0, -25.0), true);
+                rb.add_torque(15.0, true);
+            }
+        }
+
+        #[cfg(test)]
+        pub fn test_projectile_rotation_and_force(&self, slot: usize) -> ([f32; 4], [f32; 2], f32) {
+            let rb = self
+                .bodies
+                .get(self.projectile_handles[slot])
+                .expect("proj");
+            let r = rot2_to_quat(rb.rotation());
+            let f = rb.user_force();
+            (r, [f.x, f.y], rb.user_torque())
         }
     }
 
@@ -713,14 +739,12 @@ pub mod backend_2d {
 
     #[inline(always)]
     fn rot2_to_quat(rot: &Rotation) -> [f32; 4] {
-        // Exact trig-free half-angle conversion from unit complex `(re=cos a, im=sin a)`
-        if rot.re >= -0.999_999 {
-            let w = (0.5 * (1.0 + rot.re)).max(0.0).sqrt();
-            let z = if w > 1.0e-6 { rot.im / (2.0 * w) } else { 0.0 };
-            [0.0, 0.0, z, w]
-        } else {
-            [0.0, 0.0, 1.0, 0.0]
-        }
+        // Exact branchless unit-length half-angle conversion from unit complex `(re=cos a, im=sin a)`
+        // guaranteeing `z^2 + w^2 == 1` and canonical `w >= 0` with zero division singularity at `-pi`.
+        let re = rot.re.clamp(-1.0, 1.0);
+        let w = (0.5 * (1.0 + re)).sqrt();
+        let z = (0.5 * (1.0 - re)).sqrt().copysign(rot.im);
+        [0.0, 0.0, z, w]
     }
 
     impl PhysicsBackend for Rapier2DBackend {
@@ -744,6 +768,7 @@ pub mod backend_2d {
             self.pre_step_awake.clear();
 
             let fixed_root = self.bodies.insert(RigidBodyBuilder::fixed().build());
+            let mut aabbs_xz = Vec::with_capacity(STATIC_SCENE_BOX_COUNT);
             for (i, sb) in static_boxes.iter().enumerate() {
                 let c = sb.center;
                 let h = sb.half_extents;
@@ -751,13 +776,24 @@ pub mod backend_2d {
                 let max = [c[0] + h[0], c[1] + h[1], c[2] + h[2]];
                 let is_wall = (sb.meta[0] - STATIC_MAT_OCCLUSION_WALL).abs() < 0.1;
                 self.static_min_max_3d[i] = (min, max, sb.meta[1], is_wall);
+                aabbs_xz.push(Aabb::new(
+                    Vector::new(min[0], min[2]),
+                    Vector::new(max[0], max[2]),
+                ));
+
+                // Register every static slab whose Z-interval intersects the 2D `Z = 0` plane
+                // (arena floor + left/right inner acoustic pillars at `x = ±22`).
+                if min[2] <= 0.0 && max[2] >= 0.0 {
+                    let col = ColliderBuilder::cuboid(h[0], h[1])
+                        .translation(Vector::new(c[0], c[1]))
+                        .friction(0.75)
+                        .restitution(0.20)
+                        .build();
+                    self.colliders
+                        .insert_with_parent(col, fixed_root, &mut self.bodies);
+                }
             }
-            // 2D ground collider (`Z = 0` plane)
-            let floor_col = ColliderBuilder::cuboid(120.0, 1.0)
-                .translation(Vector::new(0.0, -1.0))
-                .build();
-            self.colliders
-                .insert_with_parent(floor_col, fixed_root, &mut self.bodies);
+            self.acoustic_bvh = Bvh::from_leaves(BvhBuildStrategy::Ploc, &aabbs_xz);
 
             let ball_shape = SharedShape::ball(0.40);
             let box_shape = SharedShape::cuboid(0.40, 0.40);
@@ -788,27 +824,36 @@ pub mod backend_2d {
                     31,
                     false,
                 );
-                aosoa.mask_tier_a_physics.insert(p_idx);
             }
 
+            // Entities 64..2,000: `1,936` active awake bodies in a non-overlapping central 88x22 grid
+            // (`x in [-87..+87]`, `y >= 10.0` clear of the `y = 0..8` inner pillars).
+            let awake_start = PROJECTILE_POOL_COUNT;
             let awake_end = PROJECTILE_POOL_COUNT + INITIAL_AWAKE_DYNAMIC_COUNT;
-            for entity_id in PROJECTILE_POOL_COUNT..TIER_A_RIGID_BODY_COUNT {
-                let sleeping = entity_id >= awake_end;
-                let local = entity_id;
-                let px = ((local % 100) as f32 - 49.5) * 2.0;
-                let py = if sleeping {
-                    0.40
-                } else {
-                    2.0 + ((local / 100) as f32) * 1.2
-                };
+            for entity_id in awake_start..awake_end {
+                let local = entity_id - awake_start;
+                let col = local % 88;
+                let row = local / 88;
+                let px = (col as f32 - 43.5) * 2.0;
+                let py = 10.0 + (row as f32) * 1.4;
                 let rb = RigidBodyBuilder::dynamic()
                     .translation(Vector::new(px, py))
-                    .sleeping(sleeping)
+                    .linear_damping(0.15)
+                    .angular_damping(0.20)
                     .user_data(entity_id as u128)
                     .build();
                 let h = self.bodies.insert(rb);
+                let shape = if (local & 1) == 0 {
+                    ball_shape.clone()
+                } else {
+                    box_shape.clone()
+                };
                 self.colliders.insert_with_parent(
-                    ColliderBuilder::new(box_shape.clone()).build(),
+                    ColliderBuilder::new(shape)
+                        .density(1.0)
+                        .restitution(0.35)
+                        .friction(0.55)
+                        .build(),
                     h,
                     &mut self.bodies,
                 );
@@ -820,15 +865,58 @@ pub mod backend_2d {
                     0.70,
                     [0.0; 3],
                     0.0,
-                    (entity_id & 7) as u8,
+                    (local & 3) as u8,
                     true,
                 );
-                aosoa.mask_tier_a_physics.insert(entity_id);
+            }
+
+            // Entities 2,000..10,000: `8,000` island-sleeping bodies split across two non-overlapping
+            // elevated target banks (`x in [-195..-100.2]` and `[+100.2..+195]`, `80 cols x 50 rows`
+            // each, `1.2m` pitch for `0.8m` boxes, `y >= 2.5m` clear of floor & central awake drop zone).
+            for entity_id in awake_end..TIER_A_RIGID_BODY_COUNT {
+                let local = entity_id - awake_end; // 0..8,000
+                let side_idx = local % 4_000;
+                let col = side_idx % 80;
+                let row = side_idx / 80; // 0..50
+                let px = if local < 4_000 {
+                    -195.0 + (col as f32) * 1.2
+                } else {
+                    100.2 + (col as f32) * 1.2
+                };
+                let py = 2.5 + (row as f32) * 1.2;
+
+                let rb = RigidBodyBuilder::dynamic()
+                    .translation(Vector::new(px, py))
+                    .sleeping(true)
+                    .user_data(entity_id as u128)
+                    .build();
+                let h = self.bodies.insert(rb);
+                self.colliders.insert_with_parent(
+                    ColliderBuilder::new(box_shape.clone())
+                        .density(1.2)
+                        .restitution(0.25)
+                        .friction(0.70)
+                        .build(),
+                    h,
+                    &mut self.bodies,
+                );
+                aosoa.spawn_entity_at(
+                    entity_id,
+                    [px, py, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    0.80,
+                    0.70,
+                    [0.0; 3],
+                    0.0,
+                    4 + ((local & 3) as u8),
+                    true,
+                );
             }
 
             self.total_dynamic = TIER_A_RIGID_BODY_COUNT;
         }
 
+        #[inline(never)]
         fn step_and_sync_awake(&mut self, dt: f32, aosoa: &mut AoSoAWorld) {
             self.integration_parameters.dt = dt;
             self.pre_step_awake.clear();
@@ -887,8 +975,11 @@ pub mod backend_2d {
             let entity_id = slot as u32;
             if let Some(rb) = self.bodies.get_mut(handle) {
                 rb.set_translation(Vector::new(origin[0], origin[1]), true);
+                rb.set_rotation(Default::default(), true);
                 rb.set_linvel(Vector::new(velocity[0], velocity[1]), true);
                 rb.set_angvel(0.0, true);
+                rb.reset_forces(false);
+                rb.reset_torques(false);
                 rb.wake_up(true);
             }
             aosoa.teleport_entity(
@@ -909,19 +1000,46 @@ pub mod backend_2d {
             if max_dist <= 1.0e-4 {
                 return None;
             }
-            let mut best_toi = max_dist;
-            let mut hit: Option<AcousticRayHit> = None;
-            for &(min, max, absorption, is_wall) in &self.static_min_max_3d {
-                if let Some(toi) = ray_intersect_aabb_3d(origin, dir_norm, min, max, best_toi) {
-                    best_toi = toi;
-                    hit = Some(AcousticRayHit {
-                        toi,
-                        absorption,
-                        is_enclosure_wall: is_wall,
-                    });
+            let dxz_sq = dir_norm[0] * dir_norm[0] + dir_norm[2] * dir_norm[2];
+            if dxz_sq > 1.0e-12 {
+                // Unnormalized XZ direction preserves exact 3D `t` parameterization along the ray
+                // while accelerating candidate slab lookup via the `parry2d` PLOC BVH.
+                let ray_2d = Ray::new(
+                    Vector::new(origin[0], origin[2]),
+                    Vector::new(dir_norm[0], dir_norm[2]),
+                );
+                let (leaf_idx, toi) =
+                    self.acoustic_bvh
+                        .cast_ray(&ray_2d, max_dist, |leaf_id, best| {
+                            let (min, max, _, _) = self.static_min_max_3d[leaf_id as usize];
+                            ray_intersect_aabb_3d(origin, dir_norm, min, max, best)
+                        })?;
+                let (_, _, absorption, is_enclosure_wall) =
+                    self.static_min_max_3d[leaf_idx as usize];
+                Some(AcousticRayHit {
+                    toi,
+                    absorption,
+                    is_enclosure_wall,
+                })
+            } else {
+                let pt = Vector::new(origin[0], origin[2]);
+                let query = Aabb::new(pt, pt);
+                let mut best_toi = max_dist;
+                let mut hit: Option<AcousticRayHit> = None;
+                for leaf_id in self.acoustic_bvh.intersect_aabb(&query) {
+                    let (min, max, absorption, is_enclosure_wall) =
+                        self.static_min_max_3d[leaf_id as usize];
+                    if let Some(toi) = ray_intersect_aabb_3d(origin, dir_norm, min, max, best_toi) {
+                        best_toi = toi;
+                        hit = Some(AcousticRayHit {
+                            toi,
+                            absorption,
+                            is_enclosure_wall,
+                        });
+                    }
                 }
+                hit
             }
-            hit
         }
 
         #[inline]

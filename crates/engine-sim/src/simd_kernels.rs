@@ -16,7 +16,15 @@ use crate::arena::FrameBumpArena;
 use engine_abi::{
     RenderBucketDescriptor, RenderInstanceRecord, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
 };
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
+
+/// Canonical perspective projection limits shared between C-ABI validation and frustum extraction.
+pub const MIN_CAMERA_FOV_Y_RAD: f32 = 0.1;
+pub const MAX_CAMERA_FOV_Y_RAD: f32 = 3.0;
+pub const MIN_CAMERA_ASPECT: f32 = 0.1;
+pub const MAX_CAMERA_ASPECT: f32 = 16.0;
+pub const MIN_CAMERA_NEAR: f32 = 0.05;
+pub const MIN_CAMERA_FAR_SPAN: f32 = 10.0;
 
 /// 6 normalized inward-pointing Gribb-Hartmann frustum planes (`nx*x + ny*y + nz*z + d >= 0`).
 #[repr(C, align(16))]
@@ -28,7 +36,10 @@ pub struct FrustumPlanes {
 
 impl FrustumPlanes {
     /// Extracts 6 normalized inward-facing frustum planes from camera pose & projection
-    /// using the Gribb-Hartmann method (Ref: Christer Ericson, *Real-Time Collision Detection*).
+    /// using the Gribb-Hartmann method (Ref: Christer Ericson, *Real-Time Collision Detection*;
+    /// Eric Lengyel, *FGED Vol. 2: Rendering*, §6.3.2 Infinite Projection Matrices).
+    /// Supports both finite `far` and infinite far (`far == f32::INFINITY`, reversed-Z equivalent),
+    /// and safely returns an all-culling frustum if any input is `NaN` or invalid.
     /// Optionally expands planes by `shadow_pad_meters` so nearby off-screen CSM shadow casters
     /// remain in the compacted draw buckets.
     pub fn from_camera(
@@ -40,13 +51,37 @@ impl FrustumPlanes {
         far: f32,
         shadow_pad_meters: f32,
     ) -> Self {
+        if !cam_pos.is_finite()
+            || !cam_rot.is_finite()
+            || !fov_y_rad.is_finite()
+            || !aspect.is_finite()
+            || !near.is_finite()
+            || far.is_nan()
+            || (far.is_infinite() && far.is_sign_negative())
+            || !shadow_pad_meters.is_finite()
+        {
+            return Self {
+                planes: [[0.0, 0.0, 0.0, f32::NAN]; 6],
+            };
+        }
+
         let view = Mat4::from_rotation_translation(cam_rot, cam_pos).inverse();
-        let near_s = near.max(0.05);
-        let far_s = far.max(near_s + 10.0);
-        let f = 1.0 / (0.5 * fov_y_rad).tan().max(1.0e-4);
-        let k = far_s / (near_s - far_s);
+        let fov_s = fov_y_rad.clamp(MIN_CAMERA_FOV_Y_RAD, MAX_CAMERA_FOV_Y_RAD);
+        let aspect_s = aspect.clamp(MIN_CAMERA_ASPECT, MAX_CAMERA_ASPECT);
+        let near_s = near.max(MIN_CAMERA_NEAR);
+        let sc = Vec2::from_angle(0.5 * fov_s);
+        let tan_half = (sc.y / sc.x.max(1.0e-6)).max(1.0e-4);
+        let f = 1.0 / tan_half;
+        // Exact RH [0, 1] projection limit as `far -> +inf`: `k = -1.0`, `near * k = -near_s`,
+        // yielding Near plane `z_eye <= -near_s` and Far plane `0*p + near_s >= 0` (always pass).
+        let k = if far.is_infinite() {
+            -1.0
+        } else {
+            let far_s = far.max(near_s + MIN_CAMERA_FAR_SPAN);
+            far_s / (near_s - far_s)
+        };
         let proj = Mat4::from_cols_array(&[
-            f / aspect.max(0.1),
+            f / aspect_s,
             0.0,
             0.0,
             0.0,
@@ -76,7 +111,7 @@ impl FrustumPlanes {
             r3 + r1, // Bottom
             r3 - r1, // Top
             r2,      // Near (WebGPU [0, 1] RH depth: z_clip >= 0)
-            r3 - r2, // Far  (z_clip <= w_clip)
+            r3 - r2, // Far  (z_clip <= w_clip; degenerates to `+near_s >= 0` when far == +inf)
         ];
 
         let mut planes = [[0.0f32; 4]; 6];
@@ -103,6 +138,8 @@ struct VisibleChunkEntry {
     vis_mask: u8,
     _pad: u8,
 }
+
+const _: () = assert!(WORLD_MAX_CHUNKS4 <= u16::MAX as usize);
 
 // ============================================================================
 // Low-level 4-wide SIMD Vector Abstraction (`f32x4`)
@@ -192,11 +229,14 @@ mod simd4 {
         load(&bits)
     }
 
+    /// Strict IEEE-754 reciprocal square root clamped at `1e-12`.
+    /// Uses `f32x4_max` (NEVER `f32x4_pmax`) so Binaryen `wasm-opt --enable-relaxed-simd`
+    /// cannot legally rewrite deterministic simulation loops into `f32x4.relaxed_max`.
     #[inline(always)]
     pub fn inv_sqrt_strict(x: F32x4) -> F32x4 {
         f32x4_div(
             f32x4_splat(1.0),
-            f32x4_sqrt(f32x4_pmax(x, f32x4_splat(1.0e-12))),
+            f32x4_sqrt(f32x4_max(x, f32x4_splat(1.0e-12))),
         )
     }
 
@@ -520,6 +560,8 @@ mod simd4 {
 
 /// Integrates all `40,000` Tier-B AoSoA entities (`mask_tier_b_crowd` + `mask_tier_b_ballistic`)
 /// strictly using IEEE-754 canonical `simd128` (zero `relaxed-simd` non-determinism!).
+/// Marked `#[inline(never)]` so `sim_step_frame` stays modular for fast Wasm JIT tier-up.
+#[inline(never)]
 pub fn step_tier_b_entities_simd(world: &mut AoSoAWorld, dt: f32) {
     let dt_v = simd4::splat(dt);
     let half_dt_v = simd4::splat(0.5 * dt);
@@ -956,9 +998,11 @@ unsafe fn cull_and_compact_visible_instances_inner(
     ];
 
     let mut bucket_counts = [0u32; WORLD_COHORT_BUCKETS];
-    let mut visible_chunks = arena
-        .alloc_uninit_cursor::<VisibleChunkEntry>(WORLD_MAX_CHUNKS4)
-        .expect("FrameBumpArena 1.0 MiB sufficient for 51.2 KiB VisibleChunkEntry list");
+    let Some(mut visible_chunks) =
+        arena.alloc_uninit_cursor::<VisibleChunkEntry>(WORLD_MAX_CHUNKS4)
+    else {
+        return (0, 0);
+    };
 
     // PASS 1: Scan ONLY Hot Stream A (`SpatialBoundsChunk4`, 64 B / 4 entities).
     // Off-screen chunks (~75-85% of world) NEVER pull `KinematicsTransformChunk4` (192 B) into L1D!

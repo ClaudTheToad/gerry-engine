@@ -97,6 +97,16 @@ impl FrameBumpArena {
         if len == 0 {
             return Some(&mut []);
         }
+        if size_of::<T>() == 0 {
+            if len > isize::MAX as usize {
+                return None;
+            }
+            // SAFETY: For a ZST, a non-null aligned dangling pointer is valid for any slice
+            // of length `<= isize::MAX` without touching memory or running an O(len) fill loop.
+            return Some(unsafe {
+                core::slice::from_raw_parts_mut(NonNull::<T>::dangling().as_ptr(), len)
+            });
+        }
         let ptr = self.alloc_aligned_ptr::<T>(len)?;
         // SAFETY: `ptr` points to `len` writable, properly aligned slots exclusively owned via `&mut self`.
         // Every element is initialized via `ptr::write` before `slice::from_raw_parts_mut` creates `&mut [T]`.

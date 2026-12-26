@@ -61,6 +61,8 @@ pub struct SpatialEmitterSlot {
     pub attached_entity: u32,
     pub world_pos: [f32; 3],
     pub base_gain: f32,
+    /// Q8.8 pitch ratio (`0x0100 = 1.0x`), preserved across per-frame spatial updates.
+    pub pitch_q8_8: u16,
     /// Remaining ticks for one-shot voices (`0` = persistent/looping).
     pub remaining_ticks: u16,
     /// Scheduling period in 60 Hz ticks (`1` = 60 Hz, `2` = 30 Hz).
@@ -87,6 +89,7 @@ impl SpatialEmitterSlot {
             attached_entity: u32::MAX,
             world_pos: [0.0; 3],
             base_gain: 0.8,
+            pitch_q8_8: 0x0100,
             remaining_ticks: 0,
             frequency: 2,
             phase: 0,
@@ -133,12 +136,14 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
 
     // Ray 0: Direct line-of-sight center ray
     let center_hit = physics.cast_acoustic_ray(start_center.to_array(), dir.to_array(), ray_len);
+    let mut rays_cast = 1u32;
 
     // Rays 1..5: 4 Cross-Aperture diffraction/enclosure rays (`+right`, `-right`, `+up`, `-up`)
     let offsets = [right, -right, up, -up];
     let mut lateral_hits = 0u32;
     let mut enclosure_wall_hits = 0u32;
     let mut max_absorption = center_hit.map(|h| h.absorption).unwrap_or(0.0);
+    let has_center = center_hit.is_some();
     if center_hit.map(|h| h.is_enclosure_wall).unwrap_or(false) {
         enclosure_wall_hits += 1;
     }
@@ -163,7 +168,14 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
             // Unclamped parallel ray shares identical direction & length with center ray (0 extra sqrt/div)
             (raw_l, dir, ray_len)
         };
+        rays_cast += 1;
         if let Some(hit) = physics.cast_acoustic_ray(r_orig.to_array(), r_dir.to_array(), r_len) {
+            // If direct LOS is clear (`!has_center`) and the lateral ray origin itself started
+            // embedded inside an adjacent wall/doorway jamb (`toi <= 1e-4`), do not treat that
+            // self-clipped offset as an occluder between listener and emitter.
+            if !has_center && hit.toi <= 1.0e-4 {
+                continue;
+            }
             lateral_hits += 1;
             if hit.absorption > max_absorption {
                 max_absorption = hit.absorption;
@@ -175,20 +187,21 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
     }
 
     let lat_ratio = (lateral_hits as f32) * 0.25;
-    let has_center = center_hit.is_some();
+    let wall_ratio = (enclosure_wall_hits as f32) * 0.20;
 
-    let (obstruction, occlusion) = if has_center && lateral_hits == 4 {
-        // Fully enclosed behind broad wall / sealed occlusion chamber!
-        let occ = max_absorption.clamp(0.75, 0.98);
-        (occ, occ)
-    } else if has_center && lateral_hits >= 3 && enclosure_wall_hits >= 3 {
-        let occ = (max_absorption * 0.80).clamp(0.55, 0.90);
-        (0.85, occ)
+    let (obstruction, occlusion) = if has_center && enclosure_wall_hits > 0 {
+        // Blocked by room/enclosure wall: smooth monotonic ramp across `lateral_hits` & `enclosure_wall_hits`
+        // eliminating sharp cliffs when stepping past doorway/corner edges.
+        let occ = (max_absorption * (0.20 + 0.80 * lat_ratio) * (0.35 + 0.65 * wall_ratio))
+            .clamp(0.0, 0.98);
+        let obs = ((0.68 + 0.30 * lat_ratio) * max_absorption.max(0.85)).clamp(occ, 1.0);
+        (obs, occ)
     } else if has_center {
-        // Direct path blocked, but 1..4 lateral diffraction paths are open (Pillar Obstruction!)
-        let obs = (0.65 + 0.30 * lat_ratio) * max_absorption.max(0.85);
-        let occ = 0.12 * lat_ratio;
-        (obs.clamp(0.0, 1.0), occ.clamp(0.0, 0.24))
+        // Standalone obstacle (inner OR wide outer pillar, `enclosure_wall_hits == 0`):
+        // strong direct-path obstruction while preserving open-arena diffuse room reverb!
+        let obs = ((0.65 + 0.28 * lat_ratio) * max_absorption.max(0.85)).clamp(0.0, 1.0);
+        let occ = (0.20 * lat_ratio).clamp(0.0, 0.20);
+        (obs, occ)
     } else {
         // Direct path open; grazing lateral obstacle adds subtle edge diffraction
         (0.22 * lat_ratio, 0.04 * lat_ratio)
@@ -202,7 +215,7 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
         obstruction,
         occlusion,
         reverb_send,
-        rays_cast: 5,
+        rays_cast,
     }
 }
 
@@ -218,6 +231,7 @@ pub struct AcousticScheduler {
     outbox_dropped_count: u32,
     last_tick_rays_cast: u32,
     one_shot_rover: usize,
+    ray_rover: usize,
 }
 
 impl Default for AcousticScheduler {
@@ -241,6 +255,7 @@ impl AcousticScheduler {
             outbox_dropped_count: 0,
             last_tick_rays_cast: 0,
             one_shot_rover: 24,
+            ray_rover: 0,
         }
     }
 
@@ -252,6 +267,7 @@ impl AcousticScheduler {
         self.outbox_dropped_count = 0;
         self.last_tick_rays_cast = 0;
         self.one_shot_rover = 24;
+        self.ray_rover = 0;
     }
 
     #[inline]
@@ -318,7 +334,7 @@ impl AcousticScheduler {
     /// Spawns initial spatialized 3D scene beacons (`0..24` persistent slots):
     /// - Slot `0`: Looping generator inside the Sealed Acoustic Occlusion Chamber `(30.0, 2.0, -30.0)`
     /// - Slots `1..9`: 8 looping beacons behind the 8 inner acoustic diffraction pillars
-    /// - Slots `9..24`: 15 dynamic beacons attached directly to moving Tier-A / Tier-B entities!
+    /// - Slots `9..24`: 15 dynamic beacons attached directly to moving Tier-A rigid-body entities!
     pub fn seed_scene_emitters<B: PhysicsBackend>(
         &mut self,
         physics: &B,
@@ -344,7 +360,8 @@ impl AcousticScheduler {
         // Slots 1..9: Inner Pillar Diffraction Beacons (placed just outside the 22m pillar ring at 27m)
         for k in 0..8 {
             let angle = (k as f32) * (core::f32::consts::TAU / 8.0);
-            let pos = [27.0 * angle.cos(), 1.8, 27.0 * angle.sin()];
+            let (c, s) = crate::physics::det_cos_sin(angle);
+            let pos = [27.0 * c, 1.8, 27.0 * s];
             let freq = if k < 4 { 1 } else { 2 };
             self.register_persistent_voice(
                 1 + k,
@@ -416,6 +433,7 @@ impl AcousticScheduler {
             attached_entity,
             world_pos: pos,
             base_gain,
+            pitch_q8_8: 0x0100,
             remaining_ticks: 0,
             frequency,
             phase,
@@ -458,10 +476,14 @@ impl AcousticScheduler {
         let slot_idx = 24 + (self.one_shot_rover % (MAX_SPATIAL_VOICES - 24));
         self.one_shot_rover = self.one_shot_rover.wrapping_add(1);
 
+        // Deactivate target slot BEFORE Wright phase selection so a recycled slot never
+        // double-counts its own previous phase load.
+        self.slots[slot_idx].active = false;
         let phase = self.select_wright_optimal_phase(2);
         let voice_id = slot_idx as u16;
         let gain_u16 = quantize_unorm16(0.92);
         let rev_u16 = quantize_unorm16(0.32);
+        let pitch_q8_8 = 0x0104; // Slight +1.5% crisp transient pitch
 
         self.slots[slot_idx] = SpatialEmitterSlot {
             active: true,
@@ -473,6 +495,7 @@ impl AcousticScheduler {
             attached_entity: projectile_entity_id,
             world_pos: origin,
             base_gain: 0.92,
+            pitch_q8_8,
             remaining_ticks: 120, // 2.0 seconds tracking lifetime @ 60 Hz
             frequency: 2,
             phase,
@@ -493,7 +516,7 @@ impl AcousticScheduler {
                     voice: AudioVoiceSpatialPayload {
                         pos_xyz: origin,
                         gain_unorm16: gain_u16,
-                        pitch_q8_8: 0x0104, // Slight +1.5% crisp transient pitch
+                        pitch_q8_8,
                         obstruction_unorm16: 0,
                         occlusion_unorm16: 0,
                         reverb_send_unorm16: rev_u16,
@@ -507,8 +530,8 @@ impl AcousticScheduler {
 
     /// Advances one fixed 60 Hz simulation tick: expires one-shot voices (emitting immediate
     /// `AUDIO_OP_STOP_VOICE`), tracks dynamic entity positions, and runs Wright-phased 5-ray
-    /// BVH occlusion probes (`<= 200` rays/tick guaranteed). Marks updated slots dirty for
-    /// single-shot per-frame spatial packet emission via `flush_frame_spatial_packets()`.
+    /// BVH occlusion probes (`<= 200` rays/tick guaranteed) prioritized by `priority_tier` with
+    /// round-robin roving fairness so high-priority combat voices are never starved.
     pub fn step_60hz_acoustics_tick<B: PhysicsBackend>(
         &mut self,
         tick: u32,
@@ -517,14 +540,12 @@ impl AcousticScheduler {
         world: &AoSoAWorld,
         outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
     ) {
-        let mut rays_used = 0u32;
-
+        // Pass 1: Expire finished one-shot voices & sync dynamic positions across all 64 slots.
         for idx in 0..MAX_SPATIAL_VOICES {
             if !self.slots[idx].active {
                 continue;
             }
 
-            // Expire finished one-shot voices cleanly
             if !self.slots[idx].looping && self.slots[idx].remaining_ticks > 0 {
                 self.slots[idx].remaining_ticks -= 1;
                 if self.slots[idx].remaining_ticks == 0 {
@@ -545,42 +566,54 @@ impl AcousticScheduler {
                 }
             }
 
-            // Sync position if attached to a dynamic AoSoA entity
             let attached = self.slots[idx].attached_entity;
             if attached != u32::MAX {
                 self.slots[idx].world_pos = world.entity_position(attached);
                 self.slots[idx].dirty_spatial = true;
             }
-
-            let freq = self.slots[idx].frequency.max(1) as u32;
-            let phase = (self.slots[idx].phase as u32) % freq;
-            let due_for_raycast = (tick % freq) == phase;
-
-            if due_for_raycast && (rays_used + 5) <= MAX_ACOUSTIC_RAYS_PER_TICK {
-                let emitter_vec = Vec3::from_array(self.slots[idx].world_pos);
-                let probe = probe_5ray_cross_aperture(physics, listener_pos, emitter_vec);
-                rays_used += probe.rays_cast;
-                self.slots[idx].cached_obstruction = quantize_unorm16(probe.obstruction);
-                self.slots[idx].cached_occlusion = quantize_unorm16(probe.occlusion);
-                self.slots[idx].cached_reverb_send = quantize_unorm16(probe.reverb_send);
-                self.slots[idx].dirty_spatial = true;
-            }
         }
 
+        // Pass 2: Cast scheduled 5-ray acoustic probes in descending `priority_tier` order
+        // (`5` down to `0`) with a roving slot offset so budget saturation never starves upper slots.
+        let mut rays_used = 0u32;
+        let start = self.ray_rover % MAX_SPATIAL_VOICES;
+        'budget: for tier in (0u8..=5u8).rev() {
+            for offset in 0..MAX_SPATIAL_VOICES {
+                if (rays_used + 5) > MAX_ACOUSTIC_RAYS_PER_TICK {
+                    break 'budget;
+                }
+                let idx = (start + offset) % MAX_SPATIAL_VOICES;
+                let slot = &self.slots[idx];
+                if !slot.active || slot.priority_tier.min(5) != tier {
+                    continue;
+                }
+                let freq = slot.frequency.max(1) as u32;
+                let phase = (slot.phase as u32) % freq;
+                if (tick % freq) == phase {
+                    let emitter_vec = Vec3::from_array(slot.world_pos);
+                    let probe = probe_5ray_cross_aperture(physics, listener_pos, emitter_vec);
+                    rays_used += probe.rays_cast;
+                    self.slots[idx].cached_obstruction = quantize_unorm16(probe.obstruction);
+                    self.slots[idx].cached_occlusion = quantize_unorm16(probe.occlusion);
+                    self.slots[idx].cached_reverb_send = quantize_unorm16(probe.reverb_send);
+                    self.slots[idx].dirty_spatial = true;
+                }
+            }
+        }
+        self.ray_rover = (start + 1) % MAX_SPATIAL_VOICES;
         self.last_tick_rays_cast = rays_used;
     }
 
-    /// Emits `SetListenerPos`, `SetListenerRot`, and coalesced `UpdateVoiceSpatial` packets
-    /// **once per render frame** (after the Fiedler accumulator loop), preventing 3x redundant
-    /// packets and Mode B 128-packet batch overflows during multi-substep frames.
-    pub fn flush_frame_spatial_packets(
+    /// Emits only `SetListenerPos` + `SetListenerRot` (2 packets) on 120Hz+ interpolation-only
+    /// display frames (`steps_taken == 0`) when the camera moved or rotated, keeping binaural
+    /// head-tracking locked to the presentation frame rate.
+    pub fn flush_listener_only(
         &mut self,
         tick: u32,
         listener_pos: Vec3,
         listener_rot: Quat,
         outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
     ) {
-        // 1. Publish latest 3D Listener Position & Orientation once per frame
         self.push_packet(
             outbox,
             AudioCommandPacket {
@@ -616,6 +649,20 @@ impl AcousticScheduler {
                 },
             },
         );
+    }
+
+    /// Emits `SetListenerPos`, `SetListenerRot`, and coalesced `UpdateVoiceSpatial` packets
+    /// **once per render frame** (after the Fiedler accumulator loop), preventing 3x redundant
+    /// packets and Mode B 128-packet batch overflows during multi-substep frames.
+    pub fn flush_frame_spatial_packets(
+        &mut self,
+        tick: u32,
+        listener_pos: Vec3,
+        listener_rot: Quat,
+        outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
+    ) {
+        // 1. Publish latest 3D Listener Position & Orientation once per frame
+        self.flush_listener_only(tick, listener_pos, listener_rot, outbox);
 
         // 2. Emit at most one coalesced spatial update per active dirty voice (`<= 64` packets)
         // Emits dry source `base_gain` so `engine-audio-dsp` is the sole authority for distance rolloff.
@@ -636,7 +683,7 @@ impl AcousticScheduler {
                         voice: AudioVoiceSpatialPayload {
                             pos_xyz: s.world_pos,
                             gain_unorm16: quantize_unorm16(s.base_gain),
-                            pitch_q8_8: 0x0100,
+                            pitch_q8_8: s.pitch_q8_8,
                             obstruction_unorm16: s.cached_obstruction,
                             occlusion_unorm16: s.cached_occlusion,
                             reverb_send_unorm16: s.cached_reverb_send,
