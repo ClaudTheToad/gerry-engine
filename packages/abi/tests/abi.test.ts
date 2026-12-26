@@ -61,10 +61,14 @@ import {
   decodeSnorm16,
   encodeQ24_8,
   encodeSnorm16,
+  isAudioFlagLooping,
+  isAudioFlagSpatial3d,
   packAudioBusAndFlags,
   packI16PairLE,
   supportsWasmRelaxedSimd,
   supportsWasmSimd128,
+  unpackAudioBusId,
+  unpackAudioPriorityTier,
 } from '../src/index';
 
 describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', () => {
@@ -151,16 +155,16 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     });
   });
 
-  it('matches AudioSpscRingBuffer (65,792B), Mode B Transferable Pool (4 x 4,160B), and AudioCommandPacket (32B)', () => {
+  it('matches AudioSpscRingBuffer (65,920B), Mode B Transferable Pool (4 x 4,160B), and AudioCommandPacket (32B)', () => {
     expect(AUDIO_SPSC_MAGIC).toBe(0x41554431);
     expect(AUDIO_SPSC_CAPACITY).toBe(2048);
     expect(AUDIO_SPSC_MASK).toBe(2047);
-    expect(AUDIO_SPSC_HEADER_BYTES).toBe(256);
-    expect(AUDIO_SPSC_TOTAL_BYTES).toBe(65_792);
+    expect(AUDIO_SPSC_HEADER_BYTES).toBe(384);
+    expect(AUDIO_SPSC_TOTAL_BYTES).toBe(65_920);
     expect(AUDIO_SPSC_ALIGN).toBe(128);
     expect(AUDIO_HOST_FLAG_SUSPENDED).toBe(1);
-    expect(AUDIO_SPSC_HOST_FLAGS_OFFSET).toBe(216);
-    expect(AUDIO_SPSC_HOST_FLAGS_U32_INDEX).toBe(54);
+    expect(AUDIO_SPSC_HOST_FLAGS_OFFSET).toBe(256);
+    expect(AUDIO_SPSC_HOST_FLAGS_U32_INDEX).toBe(64);
     expect(AUDIO_WASM_MEMORY_PAGES).toBe(1024);
     expect(AUDIO_WASM_MEMORY_BYTES).toBe(67_108_864);
 
@@ -184,8 +188,9 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       peakRBits: 204,
       underrunCount: 208,
       streamRefillMask: 212,
-      hostFlags: 216,
-      slots: 256,
+      hostControlLine: 256,
+      hostFlags: 256,
+      slots: 384,
     });
     expect(AUDIO_SPSC_U32_INDEX).toEqual({
       head: 0,
@@ -199,8 +204,8 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       peakRBits: 51,
       underrunCount: 52,
       streamRefillMask: 53,
-      hostFlags: 54,
-      slotsBase: 64,
+      hostFlags: 64,
+      slotsBase: 96,
     });
 
     expect(AUDIO_TRANSFER_POOL_BUFFERS).toBe(4);
@@ -219,7 +224,17 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(AUDIO_PACKET_BYTE_OFFSETS.payload).toBe(8);
     expect(AUDIO_PACKET_BYTE_OFFSETS.voiceFadeSamplesU16).toBe(30);
     expect(AUDIO_PACKET_BYTE_OFFSETS.commitEncodingAndChannels).toBe(28);
-    expect(packAudioBusAndFlags(2, 3, true, true)).toBe(0xda);
+    const packed = packAudioBusAndFlags(2, 3, true, true);
+    expect(packed).toBe(0xda);
+    expect(unpackAudioBusId(packed)).toBe(2);
+    expect(unpackAudioPriorityTier(packed)).toBe(3);
+    expect(isAudioFlagLooping(packed)).toBe(true);
+    expect(isAudioFlagSpatial3d(packed)).toBe(true);
+    const packedOneShotNonSpatial = packAudioBusAndFlags(AudioBusId.Master, 5, false, false);
+    expect(unpackAudioBusId(packedOneShotNonSpatial)).toBe(AudioBusId.Master);
+    expect(unpackAudioPriorityTier(packedOneShotNonSpatial)).toBe(5);
+    expect(isAudioFlagLooping(packedOneShotNonSpatial)).toBe(false);
+    expect(isAudioFlagSpatial3d(packedOneShotNonSpatial)).toBe(false);
   });
 
   it('encodes Q24.8 fixed-point (saturated), SNORM16 pairs, rejects invalid offsets, and validates Wasm relaxed-simd probe cleanly', () => {
@@ -228,6 +243,9 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(encodeQ24_8(1e12)).toBe(2147483647);
     expect(encodeQ24_8(-1e12)).toBe(-2147483648);
     expect(encodeQ24_8(Number.NaN)).toBe(0);
+    expect(decodeSnorm16(Number.NaN)).toBe(0);
+    expect(decodeSnorm16(Number.POSITIVE_INFINITY)).toBe(0);
+    expect(decodeSnorm16(Number.NEGATIVE_INFINITY)).toBe(0);
 
     const buf = new ArrayBuffer(128);
     expect(() => createInputBufferViews(buf, -64)).toThrow(RangeError);

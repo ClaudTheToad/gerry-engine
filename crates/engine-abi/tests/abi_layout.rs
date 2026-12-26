@@ -133,12 +133,16 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
     );
     assert_eq!(8 + offset_of!(AudioAssetCommitPayload, _reserved), 30);
 
-    // 65,792-byte AudioSpscRingBuffer (128B Apple Silicon / L2 spatial prefetcher separation)
+    // 65,920-byte AudioSpscRingBuffer (3 × 128B Apple Silicon / L2 spatial prefetcher separation)
     assert_eq!(AUDIO_BUS_COUNT, 5);
     assert_eq!(AUDIO_BUS_MASTER, 5);
     assert_eq!(AUDIO_HOST_FLAG_SUSPENDED, 1);
-    assert_eq!(size_of::<AudioSpscRingBuffer>(), 65_792);
+    assert_eq!(AUDIO_SPSC_HEADER_BYTES, 384);
+    assert_eq!(AUDIO_SPSC_TOTAL_BYTES, 65_920);
+    assert_eq!(size_of::<AudioSpscRingBuffer>(), 65_920);
     assert_eq!(align_of::<AudioSpscRingBuffer>(), 128);
+    assert_eq!(size_of::<SpscHostControlLine>(), 128);
+    assert_eq!(align_of::<SpscHostControlLine>(), 128);
     assert_eq!(offset_of!(AudioSpscRingBuffer, producer), 0);
     assert_eq!(offset_of!(SpscProducerLine, head), 0);
     assert_eq!(offset_of!(SpscProducerLine, capacity_mask), 4);
@@ -157,8 +161,9 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
         192 + offset_of!(AudioTelemetryLine, stream_refill_mask),
         212
     );
-    assert_eq!(192 + offset_of!(AudioTelemetryLine, host_flags), 216);
-    assert_eq!(offset_of!(AudioSpscRingBuffer, slots), 256);
+    assert_eq!(offset_of!(AudioSpscRingBuffer, host_control), 256);
+    assert_eq!(256 + offset_of!(SpscHostControlLine, host_flags), 256);
+    assert_eq!(offset_of!(AudioSpscRingBuffer, slots), 384);
 
     // Mode B 4,160-byte Transferable Batch Buffer
     assert_eq!(size_of::<AudioTransferBatchHeader>(), 64);
@@ -175,11 +180,9 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
     assert!(is_flag_looping(flags));
     assert!(is_flag_spatial_3d(flags));
 
-    // AudioTelemetryLine atomic store/load, host_flags preservation & all-zero .bss check
+    // AudioTelemetryLine atomic store/load & reset (completely decoupled from SpscHostControlLine)
     let telem = AudioTelemetryLine::zeroed();
     assert_eq!(telem.load_active_voices(), 0);
-    assert_eq!(telem.load_host_flags(), 0);
-    telem.store_host_flags(AUDIO_HOST_FLAG_SUSPENDED);
     telem.store_quantum_metrics(12, 0x3f00_0000, 0x3f40_0000, 2, 0b101);
     telem.quantum_us_q8.store(128 * 256, Ordering::Relaxed);
     assert_eq!(telem.load_active_voices(), 12);
@@ -188,11 +191,18 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
     assert_eq!(telem.load_peak_r_bits(), 0x3f40_0000);
     assert_eq!(telem.load_underrun_count(), 2);
     assert_eq!(telem.load_stream_refill_mask(), 0b101);
-    // `store_quantum_metrics` must NOT clobber host-managed `host_flags`
-    assert_eq!(telem.load_host_flags(), AUDIO_HOST_FLAG_SUSPENDED);
     telem.reset();
     assert_eq!(telem.load_active_voices(), 0);
-    assert_eq!(telem.load_host_flags(), 0);
+
+    // SpscHostControlLine dedicated 128B atomic Acquire/Release host_flags isolation
+    let host_ctrl = SpscHostControlLine::zeroed();
+    assert_eq!(host_ctrl.load_host_flags(), 0);
+    host_ctrl.store_host_flags(AUDIO_HOST_FLAG_SUSPENDED);
+    assert_eq!(host_ctrl.load_host_flags(), AUDIO_HOST_FLAG_SUSPENDED);
+    host_ctrl.clear_host_flag(AUDIO_HOST_FLAG_SUSPENDED);
+    assert_eq!(host_ctrl.load_host_flags(), 0);
+    host_ctrl.set_host_flag(AUDIO_HOST_FLAG_SUSPENDED);
+    assert_eq!(host_ctrl.load_host_flags(), AUDIO_HOST_FLAG_SUSPENDED);
 }
 
 #[test]

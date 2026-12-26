@@ -144,8 +144,9 @@ export function encodeSnorm16(val: number): number {
   return Math.round(clamped * GAMEPAD_SNORM16_SCALE) | 0;
 }
 
-/** Decodes an SNORM16 integer `[-32767..32767]` back into `[-1.0..1.0]`. */
+/** Decodes an SNORM16 integer `[-32767..32767]` back into `[-1.0..1.0]` (returns `0` on non-finite). */
 export function decodeSnorm16(raw: number): number {
+  if (!Number.isFinite(raw)) return 0;
   const clamped = raw < -32767 ? -32767 : raw > 32767 ? 32767 : raw;
   return clamped * GAMEPAD_SNORM16_INV_SCALE;
 }
@@ -217,8 +218,8 @@ export const STATIC_BOX_COLLIDER_BYTE_OFFSETS = {
 export const AUDIO_SPSC_MAGIC = 0x41554431 as const;
 export const AUDIO_SPSC_CAPACITY = 2048 as const;
 export const AUDIO_SPSC_MASK = 2047 as const;
-export const AUDIO_SPSC_HEADER_BYTES = 256 as const;
-export const AUDIO_SPSC_TOTAL_BYTES = 65792 as const;
+export const AUDIO_SPSC_HEADER_BYTES = 384 as const;
+export const AUDIO_SPSC_TOTAL_BYTES = 65920 as const;
 export const AUDIO_SPSC_ALIGN = 128 as const;
 
 export const AUDIO_TRANSFER_POOL_BUFFERS = 4 as const;
@@ -258,8 +259,8 @@ export const AUDIO_FMT_PCM_I16 = 1 as const;
 export const AUDIO_FMT_IMA_ADPCM = 2 as const;
 
 export const AUDIO_HOST_FLAG_SUSPENDED = 1 as const;
-export const AUDIO_SPSC_HOST_FLAGS_OFFSET = 216 as const;
-export const AUDIO_SPSC_HOST_FLAGS_U32_INDEX = 54 as const;
+export const AUDIO_SPSC_HOST_FLAGS_OFFSET = 256 as const;
+export const AUDIO_SPSC_HOST_FLAGS_U32_INDEX = 64 as const;
 
 export const AudioSampleFormat = {
   PcmF32: AUDIO_FMT_PCM_F32,
@@ -283,8 +284,9 @@ export const AUDIO_SPSC_BYTE_OFFSETS = {
   peakRBits: 204,
   underrunCount: 208,
   streamRefillMask: 212,
-  hostFlags: 216,
-  slots: 256,
+  hostControlLine: 256,
+  hostFlags: 256,
+  slots: 384,
 } as const;
 
 export const AUDIO_SPSC_U32_INDEX = {
@@ -299,8 +301,8 @@ export const AUDIO_SPSC_U32_INDEX = {
   peakRBits: 51,
   underrunCount: 52,
   streamRefillMask: 53,
-  hostFlags: 54,
-  slotsBase: 64,
+  hostFlags: 64,
+  slotsBase: 96,
 } as const;
 
 export const AUDIO_TRANSFER_BATCH_BYTE_OFFSETS = {
@@ -358,6 +360,22 @@ export function packAudioBusAndFlags(
     (looping ? 1 << 6 : 0) |
     (spatial3d ? 1 << 7 : 0)
   );
+}
+
+export function unpackAudioBusId(busAndFlags: number): number {
+  return busAndFlags & 0x07;
+}
+
+export function unpackAudioPriorityTier(busAndFlags: number): number {
+  return (busAndFlags >>> 3) & 0x07;
+}
+
+export function isAudioFlagLooping(busAndFlags: number): boolean {
+  return (busAndFlags & (1 << 6)) !== 0;
+}
+
+export function isAudioFlagSpatial3d(busAndFlags: number): boolean {
+  return (busAndFlags & (1 << 7)) !== 0;
 }
 
 /** 43-byte minimal Wasm module probing runtime baseline `simd128` support (`v128.const`). */

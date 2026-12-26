@@ -1,4 +1,4 @@
-//! Audio Boundary ABI: Cache-Padded `AudioSpscRingBuffer` (`65,792 B`),
+//! Audio Boundary ABI: Cache-Padded `AudioSpscRingBuffer` (`65,920 B`),
 //! Mode B Transferable `AudioTransferBatchBuffer` (`4,160 B`), and `AudioCommandPacket` (`32 B`).
 //!
 //! Per *The Rustonomicon* §2.3, wire packets store raw `u8` opcode/flag bytes rather than
@@ -17,11 +17,12 @@ pub const AUDIO_SPSC_CAPACITY: usize = 2048;
 /// Bitmask for wrapping `head` and `tail` indices (`AUDIO_SPSC_CAPACITY - 1 = 0x07FF`).
 pub const AUDIO_SPSC_MASK: u32 = 2047;
 
-/// 4-cache-line header size in bytes (`256 B`, including Apple Silicon 128B L2 prefetcher guard).
-pub const AUDIO_SPSC_HEADER_BYTES: usize = 256;
+/// 6-cache-line (3 × 128B Apple Silicon) header size in bytes (`384 B`):
+/// `0..128` Producer + L2 guard, `128..256` Consumer + Telemetry, `256..384` isolated Host Control.
+pub const AUDIO_SPSC_HEADER_BYTES: usize = 384;
 
-/// Total byte size of `AudioSpscRingBuffer` (`256 + 2048 * 32 = 65,792 B`).
-pub const AUDIO_SPSC_TOTAL_BYTES: usize = 65_792;
+/// Total byte size of `AudioSpscRingBuffer` (`384 + 2048 * 32 = 65,920 B`).
+pub const AUDIO_SPSC_TOTAL_BYTES: usize = 65_920;
 
 /// Number of pre-allocated ping-pong `ArrayBuffer`s in Mode B `MessagePort` fallback pool.
 pub const AUDIO_TRANSFER_POOL_BUFFERS: usize = 4;
@@ -70,10 +71,11 @@ pub const AUDIO_FMT_PCM_F32: u8 = 0;
 pub const AUDIO_FMT_PCM_I16: u8 = 1;
 pub const AUDIO_FMT_IMA_ADPCM: u8 = 2;
 
-// Host lifecycle flags stored atomically in `AudioTelemetryLine::host_flags` (offset `216..220`).
+// Host lifecycle flags stored atomically in `SpscHostControlLine::host_flags` (offset `256..260`).
 /// `host_flags` bit 0: Browser `AudioContext` is currently suspended (autoplay gate / tab pause).
-/// Written by Main Thread `AudioEngineHost` and polled by detached Mode A workers so stale
-/// commands are coalesced instead of overflowing the 2,048-slot SAB ring while suspended.
+/// Written exclusively by Main Thread `AudioEngineHost` on its own 128B-isolated control line
+/// (`256..384`) and polled by detached Mode A workers / AudioWorklet without false-sharing
+/// Consumer's `128..256` hot write line.
 pub const AUDIO_HOST_FLAG_SUSPENDED: u32 = 1 << 0;
 
 /// Packs `bus_id` (`0..=4` voice mix buses, or `5` = `AUDIO_BUS_MASTER` for `AUDIO_OP_SET_BUS_GAIN`),
@@ -286,7 +288,8 @@ const _: () = assert!(core::mem::align_of::<SpscConsumerLine>() == 64);
 ///
 /// Uses `AtomicU32` fields to match concurrent `Atomics.load`/`Atomics.store` across
 /// `SharedArrayBuffer` without Rust data races. Co-located in the consumer-written 128B block
-/// (`128..256`) alongside `SpscConsumerLine` so Engine Worker writes (`0..64`) never false-share.
+/// (`128..256`) alongside `SpscConsumerLine` so Engine Worker writes (`0..64`) and read-mostly
+/// `SpscHostControlLine` polls (`256..384`) never false-share AudioWorklet's 375 Hz writes.
 #[repr(C, align(64))]
 #[derive(Debug)]
 pub struct AudioTelemetryLine {
@@ -302,10 +305,8 @@ pub struct AudioTelemetryLine {
     pub underrun_count: AtomicU32,
     /// Offset `212..216` (local `20..24`): Bitmask of streaming slots requesting chunk refill.
     pub stream_refill_mask: AtomicU32,
-    /// Offset `216..220` (local `24..28`): Atomic host lifecycle bitmask (`AUDIO_HOST_FLAG_*`).
-    pub host_flags: AtomicU32,
-    /// Offset `220..256` (local `28..64`): Cache-line isolation padding.
-    pub _pad2: [u8; 36],
+    /// Offset `216..256` (local `24..64`): Cache-line isolation padding.
+    pub _pad2: [u8; 40],
 }
 
 const _: () = assert!(core::mem::size_of::<AudioTelemetryLine>() == 64);
@@ -322,8 +323,7 @@ impl AudioTelemetryLine {
             peak_r_bits: AtomicU32::new(0),
             underrun_count: AtomicU32::new(0),
             stream_refill_mask: AtomicU32::new(0),
-            host_flags: AtomicU32::new(0),
-            _pad2: [0; 36],
+            _pad2: [0; 40],
         }
     }
 
@@ -340,7 +340,6 @@ impl AudioTelemetryLine {
         self.peak_r_bits.store(0, Ordering::Relaxed);
         self.underrun_count.store(0, Ordering::Relaxed);
         self.stream_refill_mask.store(0, Ordering::Relaxed);
-        self.host_flags.store(0, Ordering::Relaxed);
     }
 
     #[inline]
@@ -389,6 +388,47 @@ impl AudioTelemetryLine {
     pub fn load_stream_refill_mask(&self) -> u32 {
         self.stream_refill_mask.load(Ordering::Relaxed)
     }
+}
+
+impl Default for AudioTelemetryLine {
+    #[inline]
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+/// Cache lines 4..5 (`256..384` inside `AudioSpscRingBuffer`): Dedicated 128B-isolated
+/// read-mostly Host Control Line written exclusively by Main Thread `AudioEngineHost`.
+///
+/// Keeping `host_flags` off `128..256` ensures Engine Worker's per-frame/per-batch polls
+/// never steal MESI Exclusive ownership from AudioWorklet's 375 Hz `tail` + telemetry writes
+/// on either 64B x86-64 or 128B Apple Silicon / Intel L2 spatial-prefetcher architectures.
+#[repr(C, align(128))]
+#[derive(Debug)]
+pub struct SpscHostControlLine {
+    /// Offset `256..260` (local `0..4`): Atomic host lifecycle bitmask (`AUDIO_HOST_FLAG_*`).
+    pub host_flags: AtomicU32,
+    /// Offset `260..384` (local `4..128`): 128-byte cache-line isolation padding.
+    pub _pad_ctrl: [u8; 124],
+}
+
+const _: () = assert!(core::mem::size_of::<SpscHostControlLine>() == 128);
+const _: () = assert!(core::mem::align_of::<SpscHostControlLine>() == 128);
+
+impl SpscHostControlLine {
+    /// Strictly all-zero bit pattern so static host control lines reside in `.bss` (`SHT_NOBITS`).
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            host_flags: AtomicU32::new(0),
+            _pad_ctrl: [0; 124],
+        }
+    }
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self::zeroed()
+    }
 
     #[inline]
     pub fn load_host_flags(&self) -> u32 {
@@ -399,21 +439,30 @@ impl AudioTelemetryLine {
     pub fn store_host_flags(&self, flags: u32) {
         self.host_flags.store(flags, Ordering::Release);
     }
+
+    #[inline]
+    pub fn set_host_flag(&self, mask: u32) -> u32 {
+        self.host_flags.fetch_or(mask, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub fn clear_host_flag(&self, mask: u32) -> u32 {
+        self.host_flags.fetch_and(!mask, Ordering::AcqRel)
+    }
 }
 
-impl Default for AudioTelemetryLine {
+impl Default for SpscHostControlLine {
     #[inline]
     fn default() -> Self {
         Self::zeroed()
     }
 }
 
-/// Complete `65,792`-byte (`256 B` 4-line header + `2048 * 32 B` slots) Audio SPSC Ring Buffer.
+/// Complete `65,920`-byte (`384 B` 3 × 128B-isolated header + `2048 * 32 B` slots) Audio SPSC Ring Buffer.
 ///
-/// Aligned to `128` bytes (`514 * 128 B = 65,792 B`, zero added size) so Producer (`0..64`,
-/// Engine Worker), Consumer/Telemetry (`128..256`, AudioWorklet), and `slots` (`256..`) never
-/// share a 128-byte Apple Silicon cache line or Intel L2 spatial prefetcher pair even when
-/// embedded inside a composite struct or non-page-aligned arena.
+/// Aligned to `128` bytes (`515 * 128 B = 65,920 B`) so Producer (`0..64`, Engine Worker),
+/// Consumer/Telemetry (`128..256`, AudioWorklet), Host Control (`256..384`, Main Thread),
+/// and `slots` (`384..`) occupy disjoint 128-byte Apple Silicon / Intel L2 prefetcher blocks.
 #[repr(C, align(128))]
 pub struct AudioSpscRingBuffer {
     /// Bytes `0..64`: Producer-owned cache line (Engine Worker writes `head` & `dropped_packets`).
@@ -422,9 +471,11 @@ pub struct AudioSpscRingBuffer {
     pub _apple_l2_guard: [u8; 64],
     /// Bytes `128..192`: Consumer-owned cache line (`AudioWorklet` writes `tail`).
     pub consumer: SpscConsumerLine,
-    /// Bytes `192..256`: Worklet-published telemetry & host lifecycle flags line.
+    /// Bytes `192..256`: Worklet-published telemetry line (co-located with Consumer in `128..256`).
     pub telemetry: AudioTelemetryLine,
-    /// Bytes `256..65792`: `2048` fixed 32-byte command packet slots.
+    /// Bytes `256..384`: Read-mostly 128B-isolated Host Control line (`host_flags`, Main Thread writer).
+    pub host_control: SpscHostControlLine,
+    /// Bytes `384..65920`: `2048` fixed 32-byte command packet slots.
     pub slots: [AudioCommandPacket; AUDIO_SPSC_CAPACITY],
 }
 
