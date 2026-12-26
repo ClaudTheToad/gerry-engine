@@ -1,23 +1,53 @@
 use core::mem::{align_of, offset_of, size_of};
 use engine_abi::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::thread;
+use std::time::Duration;
 
 /// Maximum permitted Wasm active data segments in any built artifact (guards `.bss` invariant).
 const MAX_VERIFIED_DATA_SEGMENTS: u32 = 255;
 
-/// Simulation/control Wasm exports that MUST NEVER contain non-deterministic `relaxed-simd` opcodes,
-/// even in `engine_sim_relaxed.wasm` where presentation culling uses `f32x4.relaxed_madd`.
-const FORBIDDEN_RELAXED_SIM_EXPORTS: &[&str] = &[
-    "sim_step_frame",
-    "sim_step",
-    "sim_init",
+/// Maximum permitted `.data` section payload in `engine-sim` Wasm binaries (`128 KiB`).
+/// Prevents multi-megabyte `.bss` arenas (`AoSoAWorld`, `RenderInstanceRecord`, `FrameBumpArena`)
+/// from silently leaking into a single merged active `.data` segment!
+const MAX_SIM_DATA_BYTES: usize = 131_072;
+
+/// Maximum permitted `.data` section payload in `engine-audio-dsp` Wasm binary (`64 KiB`).
+const MAX_DSP_DATA_BYTES: usize = 65_536;
+
+/// Presentation/culling function name substrings permitted to emit `f32x4.relaxed_madd` (`0x105`)
+/// or `f32x4.relaxed_nmadd` (`0x106`) in `engine_sim_relaxed.wasm`.
+const ALLOWED_RELAXED_PRESENTATION_NAMES: &[&str] = &[
+    "cull_and_compact_visible_instances",
+    "test_chunk4_frustum_simd",
+    "interpolate_and_transpose_chunk4_simd",
+    "frustum_cull",
+];
+
+/// Non-culling simulation/control Wasm exports whose entire transitive call subgraph MUST NEVER
+/// reach any `relaxed-simd` opcode (`0x100..=0x114`) in `engine_sim_relaxed.wasm`.
+const FORBIDDEN_NON_CULL_EXPORTS: &[&str] = &[
     "sim_set_camera_projection",
-    "sim_fire_projectile",
-    "sim_set_audio_bus_gain",
+    "sim_input_ptr",
+    "sim_input_state_ptr",
+    "sim_render_header_ptr",
+    "sim_audio_outbox_ptr",
+    "sim_audio_outbox_len",
+    "sim_audio_outbox_dropped",
+    "sim_total_entity_count",
+    "sim_awake_body_count",
+    "sim_tick_count",
+    "sim_visible_instance_count",
+    "sim_active_bucket_count",
+    "sim_static_collider_ptr",
+    "sim_static_collider_count",
+    "sim_frame_arena_used_bytes",
+    "sim_last_acoustic_rays_cast",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -34,8 +64,29 @@ enum CliCommand {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RelaxedSimdPolicy<'a> {
+    /// Zero relaxed-simd opcodes permitted anywhere in the module.
     ForbidAll,
-    ForbidInExports(&'a [&'a str]),
+    /// Presentation-only FMA (`0x105` `f32x4.relaxed_madd` / `0x106` `f32x4.relaxed_nmadd`):
+    /// - Globally forbids all non-FMA relaxed opcodes (`0x100..=0x104`, `0x107..=0x114`) in every
+    ///   exported and internal function.
+    /// - When a Wasm `name` section is present, requires every function containing `0x105`/`0x106`
+    ///   to match `allowed_name_substrings`, rejecting any internal physics/simulation callee.
+    /// - Walks the full call graph (`call`, `return_call`, `ref.func`) from every export in
+    ///   `forbidden_non_cull_exports` and rejects if any transitive callee contains relaxed ops.
+    /// - Optionally caps total relaxed-containing functions and total relaxed ops (e.g. from the
+    ///   unstripped `raw_wasm` baseline) so `wasm-opt -O4` cannot synthesize new relaxed ops in
+    ///   stripped physics functions while remaining immune to culling-helper inlining.
+    PresentationFmaOnly {
+        allowed_name_substrings: &'a [&'a str],
+        forbidden_non_cull_exports: &'a [&'a str],
+        max_relaxed_funcs: Option<usize>,
+        max_relaxed_ops: Option<usize>,
+    },
+}
+
+#[inline]
+const fn is_allowed_presentation_relaxed_op(sub: u32) -> bool {
+    matches!(sub, 0x105 | 0x106)
 }
 
 fn workspace_root() -> PathBuf {
@@ -250,6 +301,7 @@ fn generate_abi_typescript() -> String {
     let off_a_pr = off_a_telem + offset_of!(AudioTelemetryLine, peak_r_bits);
     let off_a_under = off_a_telem + offset_of!(AudioTelemetryLine, underrun_count);
     let off_a_refill = off_a_telem + offset_of!(AudioTelemetryLine, stream_refill_mask);
+    let off_a_host_flags = off_a_telem + offset_of!(AudioTelemetryLine, host_flags);
     let off_a_slots = offset_of!(AudioSpscRingBuffer, slots);
 
     let a_batch_hdr_size = size_of::<AudioTransferBatchHeader>();
@@ -551,6 +603,10 @@ export const AUDIO_FMT_PCM_F32 = {AUDIO_FMT_PCM_F32} as const;
 export const AUDIO_FMT_PCM_I16 = {AUDIO_FMT_PCM_I16} as const;
 export const AUDIO_FMT_IMA_ADPCM = {AUDIO_FMT_IMA_ADPCM} as const;
 
+export const AUDIO_HOST_FLAG_SUSPENDED = {AUDIO_HOST_FLAG_SUSPENDED} as const;
+export const AUDIO_SPSC_HOST_FLAGS_OFFSET = {off_a_host_flags} as const;
+export const AUDIO_SPSC_HOST_FLAGS_U32_INDEX = {u32_a_host_flags} as const;
+
 export const AudioSampleFormat = {{
   PcmF32: AUDIO_FMT_PCM_F32,
   PcmI16: AUDIO_FMT_PCM_I16,
@@ -573,6 +629,7 @@ export const AUDIO_SPSC_BYTE_OFFSETS = {{
   peakRBits: {off_a_pr},
   underrunCount: {off_a_under},
   streamRefillMask: {off_a_refill},
+  hostFlags: {off_a_host_flags},
   slots: {off_a_slots},
 }} as const;
 
@@ -588,6 +645,7 @@ export const AUDIO_SPSC_U32_INDEX = {{
   peakRBits: {u32_a_pr},
   underrunCount: {u32_a_under},
   streamRefillMask: {u32_a_refill},
+  hostFlags: {u32_a_host_flags},
   slotsBase: {u32_a_slots},
 }} as const;
 
@@ -648,6 +706,25 @@ export function packAudioBusAndFlags(
   );
 }}
 
+/** 43-byte minimal Wasm module probing runtime baseline `simd128` support (`v128.const`). */
+export const WASM_SIMD128_PROBE_BYTES = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
+  0x03, 0x02, 0x01, 0x00,
+  0x0a, 0x16, 0x01, 0x14, 0x00,
+  0xfd, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x0b,
+]);
+
+export function supportsWasmSimd128(): boolean {{
+  try {{
+    return typeof WebAssembly !== 'undefined' && WebAssembly.validate(WASM_SIMD128_PROBE_BYTES);
+  }} catch {{
+    return false;
+  }}
+}}
+
 /** 46-byte minimal Wasm module probing runtime `relaxed-simd` support (`i32x4.relaxed_trunc_f32x4_s`). */
 export const WASM_RELAXED_SIMD_PROBE_BYTES = new Uint8Array([
   0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
@@ -691,6 +768,7 @@ export function supportsWasmRelaxedSimd(): boolean {{
         u32_a_pr = off_a_pr / 4,
         u32_a_under = off_a_under / 4,
         u32_a_refill = off_a_refill / 4,
+        u32_a_host_flags = off_a_host_flags / 4,
         u32_a_slots = off_a_slots / 4,
         a_pkt_u32 = a_pkt_size / 4,
     )
@@ -704,12 +782,29 @@ struct WasmArtifactSpec<'a> {
     target_features: &'a str,
     memory_pages: u32,
     memory_bytes: u32,
+    max_data_bytes: usize,
     relaxed_simd: bool,
     supports_deterministic: bool,
 }
 
+fn resolve_cargo_target_dir(root: &Path, env_val: Option<&OsStr>) -> PathBuf {
+    match env_val {
+        Some(v) if !v.is_empty() => {
+            let p = PathBuf::from(v);
+            if p.is_relative() {
+                root.join(p)
+            } else {
+                p
+            }
+        }
+        _ => root.join("target"),
+    }
+}
+
 /// Emits `--remap-path-prefix` flags ordered **broad-to-specific** (`/home`, `/cargo`, `/rustup`,
-/// `/workspace`) because `rustc` resolves remap prefixes last-match-wins.
+/// `/workspace`) because `rustc` resolves remap prefixes last-match-wins. On Windows-style
+/// drive-letter paths (`C:\...` / `c:\...`), emits both drive-letter cases so `rustc`'s
+/// case-sensitive prefix matching always strips host paths regardless of drive casing.
 fn collect_remap_flags_for(
     root: &Path,
     home: Option<&Path>,
@@ -719,11 +814,33 @@ fn collect_remap_flags_for(
     let mut flags = Vec::new();
     let mut push_remap = |from: &Path, to: &str| {
         let s = from.to_string_lossy();
-        if !s.is_empty() {
-            flags.push(format!("--remap-path-prefix={s}={to}"));
-            let fwd = s.replace('\\', "/");
-            if fwd != s {
-                flags.push(format!("--remap-path-prefix={fwd}={to}"));
+        if s.is_empty() {
+            return;
+        }
+        let mut variants = vec![s.into_owned()];
+        let raw_bytes = variants[0].as_bytes();
+        if raw_bytes.len() >= 2 && raw_bytes[0].is_ascii_alphabetic() && raw_bytes[1] == b':' {
+            let swapped = if raw_bytes[0].is_ascii_uppercase() {
+                (raw_bytes[0] as char).to_ascii_lowercase()
+            } else {
+                (raw_bytes[0] as char).to_ascii_uppercase()
+            };
+            let mut alt = String::with_capacity(variants[0].len());
+            alt.push(swapped);
+            alt.push_str(&variants[0][1..]);
+            variants.push(alt);
+        }
+        for v in variants {
+            let native_flag = format!("--remap-path-prefix={v}={to}");
+            if !flags.contains(&native_flag) {
+                flags.push(native_flag);
+            }
+            let fwd = v.replace('\\', "/");
+            if fwd != v {
+                let fwd_flag = format!("--remap-path-prefix={fwd}={to}");
+                if !flags.contains(&fwd_flag) {
+                    flags.push(fwd_flag);
+                }
             }
         }
     };
@@ -742,7 +859,7 @@ fn collect_remap_flags_for(
     flags
 }
 
-fn collect_remap_flags(root: &Path) -> Vec<String> {
+fn resolve_host_toolchain_dirs() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
     let home = env::var_os("USERPROFILE")
         .or_else(|| env::var_os("HOME"))
         .map(PathBuf::from);
@@ -752,13 +869,7 @@ fn collect_remap_flags(root: &Path) -> Vec<String> {
     let rustup_home = env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|h| h.join(".rustup")));
-
-    collect_remap_flags_for(
-        root,
-        home.as_deref(),
-        cargo_home.as_deref(),
-        rustup_home.as_deref(),
-    )
+    (home, cargo_home, rustup_home)
 }
 
 fn atomic_write_file(target_file: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -774,16 +885,27 @@ fn atomic_write_file(target_file: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::write(&tmp_path, bytes)
         .map_err(|e| format!("Failed to write temp file {}: {e}", tmp_path.display()))?;
 
-    if let Err(rename_err) = fs::rename(&tmp_path, target_file) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Failed to atomically move {} -> {}: {rename_err}",
-            tmp_path.display(),
-            target_file.display()
-        ));
+    let max_attempts = if cfg!(windows) { 3 } else { 1 };
+    let mut last_err = None;
+    for attempt in 0..max_attempts {
+        match fs::rename(&tmp_path, target_file) {
+            Ok(()) => return Ok(()),
+            Err(rename_err) => {
+                last_err = Some(rename_err);
+                if attempt + 1 < max_attempts {
+                    thread::sleep(Duration::from_millis(25 * (attempt as u64 + 1)));
+                }
+            }
+        }
     }
 
-    Ok(())
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!(
+        "Failed to atomically move {} -> {}: {}",
+        tmp_path.display(),
+        target_file.display(),
+        last_err.expect("at least one rename attempt")
+    ))
 }
 
 fn run_build_wasm(
@@ -806,6 +928,7 @@ fn run_build_wasm(
                 "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals",
             memory_pages: SIM_WASM_MEMORY_PAGES,
             memory_bytes: SIM_WASM_MEMORY_BYTES,
+            max_data_bytes: MAX_SIM_DATA_BYTES,
             relaxed_simd: false,
             supports_deterministic: true,
         },
@@ -818,6 +941,7 @@ fn run_build_wasm(
                 "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals",
             memory_pages: SIM_WASM_MEMORY_PAGES,
             memory_bytes: SIM_WASM_MEMORY_BYTES,
+            max_data_bytes: MAX_SIM_DATA_BYTES,
             relaxed_simd: true,
             supports_deterministic: true,
         },
@@ -830,6 +954,7 @@ fn run_build_wasm(
                 "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals",
             memory_pages: AUDIO_WASM_MEMORY_PAGES,
             memory_bytes: AUDIO_WASM_MEMORY_BYTES,
+            max_data_bytes: MAX_DSP_DATA_BYTES,
             relaxed_simd: false,
             supports_deterministic: false,
         },
@@ -864,20 +989,28 @@ fn run_build_wasm(
         println!("[xtask] --no-opt set: emitting rustc fat-LTO release .wasm");
     }
 
-    let cargo_target_base = env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("target"));
+    let cargo_target_base =
+        resolve_cargo_target_dir(&root, env::var_os("CARGO_TARGET_DIR").as_deref());
     let release_dir = cargo_target_base
         .join("wasm32-unknown-unknown")
         .join("release");
 
-    let remap_flags = collect_remap_flags(&root);
-    let home_path = env::var_os("USERPROFILE")
-        .or_else(|| env::var_os("HOME"))
-        .map(PathBuf::from);
+    let (home_path, cargo_home_path, rustup_home_path) = resolve_host_toolchain_dirs();
+    let remap_flags = collect_remap_flags_for(
+        &root,
+        home_path.as_deref(),
+        cargo_home_path.as_deref(),
+        rustup_home_path.as_deref(),
+    );
     let mut forbidden_paths: Vec<&Path> = vec![root.as_path()];
     if let Some(h) = home_path.as_deref() {
         forbidden_paths.push(h);
+    }
+    if let Some(ch) = cargo_home_path.as_deref() {
+        forbidden_paths.push(ch);
+    }
+    if let Some(rh) = rustup_home_path.as_deref() {
+        forbidden_paths.push(rh);
     }
 
     let mut built_any = false;
@@ -922,6 +1055,14 @@ fn run_build_wasm(
             .arg("--release")
             .env("CARGO_ENCODED_RUSTFLAGS", encoded_rustflags);
 
+        // When optimizing `engine_sim_relaxed.wasm` with `wasm-opt --strip-debug`, keep the
+        // Wasm `name` custom section in `raw_wasm` so we can verify function-level relaxed-simd
+        // isolation by symbol name BEFORE Binaryen strips debug/name sections!
+        let verify_raw_names = spec.relaxed_simd && wasm_opt.is_some();
+        if verify_raw_names {
+            cmd.arg("--config").arg("profile.release.strip=\"none\"");
+        }
+
         if !features.is_empty() {
             cmd.arg("--features").arg(features.join(","));
         }
@@ -936,6 +1077,35 @@ fn run_build_wasm(
         let raw_wasm = release_dir.join(spec.lib_filename);
         // Always write to a distinct `.opt.wasm` temp file to eliminate in-place overwrite hazards!
         let opt_wasm = release_dir.join(format!("{}.opt.wasm", spec.output_filename));
+
+        let mut raw_relaxed_bounds: Option<(usize, usize)> = None;
+        if verify_raw_names {
+            let raw_bytes = fs::read(&raw_wasm)
+                .map_err(|e| format!("Failed to read {}: {e}", raw_wasm.display()))?;
+            let raw_summary = verify_wasm_binary(
+                &format!("{} (pre-opt raw)", spec.output_filename),
+                &raw_bytes,
+                spec.memory_pages,
+                spec.max_data_bytes,
+                RelaxedSimdPolicy::PresentationFmaOnly {
+                    allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
+                    forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                    max_relaxed_funcs: None,
+                    max_relaxed_ops: None,
+                },
+                &[],
+            )?;
+            if !raw_summary.has_name_section {
+                return Err(format!(
+                    "{}: pre-opt raw Wasm is missing `name` custom section required to verify relaxed-simd symbol isolation",
+                    spec.output_filename
+                ));
+            }
+            raw_relaxed_bounds = Some((
+                raw_summary.relaxed_simd_func_count,
+                raw_summary.relaxed_simd_op_count,
+            ));
+        }
 
         let final_src = if let Some((prog, prefix_args)) = &wasm_opt {
             let mut opt_cmd = Command::new(prog);
@@ -974,7 +1144,16 @@ fn run_build_wasm(
             .map_err(|e| format!("Failed to read {}: {e}", final_src.display()))?;
 
         let relaxed_policy = if spec.relaxed_simd {
-            RelaxedSimdPolicy::ForbidInExports(FORBIDDEN_RELAXED_SIM_EXPORTS)
+            let (max_funcs, max_ops) = match raw_relaxed_bounds {
+                Some((rf, ro)) => (Some(rf), Some(ro)),
+                None => (Some(ALLOWED_RELAXED_PRESENTATION_NAMES.len()), None),
+            };
+            RelaxedSimdPolicy::PresentationFmaOnly {
+                allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
+                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                max_relaxed_funcs: max_funcs,
+                max_relaxed_ops: max_ops,
+            }
         } else {
             RelaxedSimdPolicy::ForbidAll
         };
@@ -983,6 +1162,7 @@ fn run_build_wasm(
             spec.output_filename,
             &wasm_bytes,
             spec.memory_pages,
+            spec.max_data_bytes,
             relaxed_policy,
             &forbidden_paths,
         )?;
@@ -991,12 +1171,13 @@ fn run_build_wasm(
         atomic_write_file(&target_file, &wasm_bytes)?;
 
         println!(
-            "[xtask] Ready: {} ({} bytes | mem={}..{} pages | imports=0 | funcs={} | relaxed_ops={} | data_segs={} | data={} B | code={} B) -> {}",
+            "[xtask] Ready: {} ({} bytes | mem={}..{} pages | imports=0 | funcs={} | relaxed_funcs={} | relaxed_ops={} | data_segs={} | data={} B | code={} B) -> {}",
             spec.output_filename,
             wasm_bytes.len(),
             summary.min_pages,
             summary.max_pages,
             summary.function_count,
+            summary.relaxed_simd_func_count,
             summary.relaxed_simd_op_count,
             summary.data_segments,
             summary.data_section_bytes,
@@ -1020,10 +1201,19 @@ struct WasmBinarySummary {
     min_pages: u32,
     max_pages: u32,
     function_count: u32,
+    relaxed_simd_func_count: usize,
     relaxed_simd_op_count: usize,
     data_segments: u32,
     data_section_bytes: usize,
     code_section_bytes: usize,
+    has_name_section: bool,
+}
+
+#[derive(Debug, Default)]
+struct FunctionScanResult {
+    relaxed_ops: Vec<u32>,
+    direct_callees: BTreeSet<u32>,
+    ref_funcs: BTreeSet<u32>,
 }
 
 fn read_byte_bounded(bytes: &[u8], pos: &mut usize, limit: usize) -> Result<u8, String> {
@@ -1114,12 +1304,13 @@ fn skip_valtype_bounded(bytes: &[u8], pos: &mut usize, limit: usize) -> Result<(
 
 /// Decodes a single Wasm function body (locals + instructions) using the exact WebAssembly 2.0 +
 /// SIMD128 + Relaxed-SIMD + Reference-Types + Bulk-Memory + Sign-Ext + Multivalue opcode table.
-/// Returns every `relaxed-simd` sub-opcode (`0x100..=0x114`) encountered in this function.
-fn scan_wasm_function_body_for_relaxed_simd(
+/// Returns every `relaxed-simd` sub-opcode (`0x100..=0x114`) plus direct call edges (`call` `0x10`,
+/// `return_call` `0x12`) and `ref.func` (`0xd2`) targets for call-graph verification.
+fn scan_wasm_function_body(
     bytes: &[u8],
     start: usize,
     body_end: usize,
-) -> Result<Vec<u32>, String> {
+) -> Result<FunctionScanResult, String> {
     let mut p = start;
 
     // 1. Parse local declarations
@@ -1130,7 +1321,7 @@ fn scan_wasm_function_body_for_relaxed_simd(
     }
 
     // 2. Walk every instruction cleanly up to `body_end`
-    let mut relaxed_ops = Vec::new();
+    let mut result = FunctionScanResult::default();
     while p < body_end {
         let op = read_byte_bounded(bytes, &mut p, body_end)?;
         match op {
@@ -1164,7 +1355,8 @@ fn scan_wasm_function_body_for_relaxed_simd(
             }
             // `call`, `return_call`
             0x10 | 0x12 => {
-                let _funcidx = read_uleb128_bounded(bytes, &mut p, body_end)?;
+                let funcidx = read_uleb128_bounded(bytes, &mut p, body_end)?;
+                result.direct_callees.insert(funcidx);
             }
             // `call_indirect`, `return_call_indirect`
             0x11 | 0x13 => {
@@ -1203,7 +1395,8 @@ fn scan_wasm_function_body_for_relaxed_simd(
             0xd0 => read_sleb128_bounded(bytes, &mut p, body_end, 33)?, // `ref.null`
             0xd1 => {}                                                  // `ref.is_null`
             0xd2 => {
-                let _funcidx = read_uleb128_bounded(bytes, &mut p, body_end)?; // `ref.func`
+                let funcidx = read_uleb128_bounded(bytes, &mut p, body_end)?; // `ref.func`
+                result.ref_funcs.insert(funcidx);
             }
             // `0xfc` prefix: saturating truncations, bulk-memory, table ops
             0xfc => {
@@ -1239,7 +1432,7 @@ fn scan_wasm_function_body_for_relaxed_simd(
                         skip_bytes_bounded(&mut p, 1, body_end)?;
                     }
                     0x100..=0x114 => {
-                        relaxed_ops.push(sub);
+                        result.relaxed_ops.push(sub);
                     }
                     14..=20 | 35..=83 | 94..=255 => {}
                     other => {
@@ -1268,7 +1461,55 @@ fn scan_wasm_function_body_for_relaxed_simd(
         }
     }
 
-    Ok(relaxed_ops)
+    Ok(result)
+}
+
+/// Parses function symbol names from the WebAssembly `name` custom section (subsection id `1`).
+fn parse_wasm_name_section(
+    bytes: &[u8],
+    start: usize,
+    sec_end: usize,
+    func_names: &mut BTreeMap<u32, String>,
+) -> Result<bool, String> {
+    let mut q = start;
+    let sec_name_len = read_uleb128_bounded(bytes, &mut q, sec_end)? as usize;
+    let sec_name_end = q
+        .checked_add(sec_name_len)
+        .filter(|&e| e <= sec_end)
+        .ok_or_else(|| "Truncated custom section name".to_string())?;
+    let sec_name = &bytes[q..sec_name_end];
+    q = sec_name_end;
+    if sec_name != b"name" {
+        return Ok(false);
+    }
+
+    while q < sec_end {
+        let sub_id = read_byte_bounded(bytes, &mut q, sec_end)?;
+        let sub_size = read_uleb128_bounded(bytes, &mut q, sec_end)? as usize;
+        let sub_end = q
+            .checked_add(sub_size)
+            .filter(|&e| e <= sec_end)
+            .ok_or_else(|| format!("Truncated name subsection {sub_id}"))?;
+        if sub_id == 1 {
+            // Subsection 1: Function names map
+            let mut p = q;
+            let count = read_uleb128_bounded(bytes, &mut p, sub_end)?;
+            for _ in 0..count {
+                let func_idx = read_uleb128_bounded(bytes, &mut p, sub_end)?;
+                let name_len = read_uleb128_bounded(bytes, &mut p, sub_end)? as usize;
+                let name_end = p
+                    .checked_add(name_len)
+                    .filter(|&e| e <= sub_end)
+                    .ok_or_else(|| "Truncated function name in `name` section".to_string())?;
+                let fn_name = String::from_utf8_lossy(&bytes[p..name_end]).into_owned();
+                func_names.insert(func_idx, fn_name);
+                p = name_end;
+            }
+        }
+        q = sub_end;
+    }
+
+    Ok(true)
 }
 
 fn verify_no_leaked_paths(
@@ -1311,6 +1552,7 @@ fn verify_wasm_binary(
     name: &str,
     bytes: &[u8],
     expected_pages: u32,
+    max_data_bytes: usize,
     relaxed_policy: RelaxedSimdPolicy<'_>,
     forbidden_paths: &[&Path],
 ) -> Result<WasmBinarySummary, String> {
@@ -1320,13 +1562,18 @@ fn verify_wasm_binary(
 
     let mut pos = 8usize;
     let total_len = bytes.len();
-    let mut found_mem: Option<(u32, Option<u32>)> = None;
+    let mut mem_count: u32 = 0;
+    let mut found_mem: Option<(u8, u32, Option<u32>)> = None;
+    let mut exported_memory = false;
     let mut import_count: u32 = 0;
     let mut data_segments: u32 = 0;
     let mut data_section_bytes: usize = 0;
     let mut code_section_bytes: usize = 0;
     let mut function_count: u32 = 0;
+    let mut has_name_section = false;
     let mut export_func_names: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut debug_func_names: BTreeMap<u32, String> = BTreeMap::new();
+    let mut call_graph: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     let mut relaxed_by_func: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
 
     while pos < total_len {
@@ -1338,24 +1585,32 @@ fn verify_wasm_binary(
             .ok_or_else(|| format!("{name}: truncated section {sec_id}"))?;
 
         match sec_id {
+            0 => {
+                // Custom section — parse `name` subsection 1 (function names) if present
+                if parse_wasm_name_section(bytes, pos, sec_end, &mut debug_func_names)
+                    .map_err(|e| format!("{name}: {e}"))?
+                {
+                    has_name_section = true;
+                }
+            }
             2 => {
                 // Import section — zero-glue ABI forbids all host imports!
                 let mut q = pos;
                 import_count = read_uleb128_bounded(bytes, &mut q, sec_end)?;
             }
             5 => {
-                // Memory section
+                // Memory section — require exactly 1 unshared 32-bit fixed-size memory
                 let mut q = pos;
-                let count = read_uleb128_bounded(bytes, &mut q, sec_end)?;
-                if count >= 1 {
+                mem_count = read_uleb128_bounded(bytes, &mut q, sec_end)?;
+                if mem_count == 1 {
                     let flags = read_byte_bounded(bytes, &mut q, sec_end)?;
                     let min_p = read_uleb128_bounded(bytes, &mut q, sec_end)?;
-                    let max_p = if (flags & 1) != 0 {
+                    let max_p = if (flags & 0x01) != 0 {
                         Some(read_uleb128_bounded(bytes, &mut q, sec_end)?)
                     } else {
                         None
                     };
-                    found_mem = Some((min_p, max_p));
+                    found_mem = Some((flags, min_p, max_p));
                 }
             }
             7 => {
@@ -1374,11 +1629,13 @@ fn verify_wasm_binary(
                     let idx = read_uleb128_bounded(bytes, &mut q, sec_end)?;
                     if kind == 0 {
                         export_func_names.entry(idx).or_default().push(export_name);
+                    } else if kind == 2 && idx == 0 && export_name == "memory" {
+                        exported_memory = true;
                     }
                 }
             }
             10 => {
-                // Code section — decode every function body accurately
+                // Code section — decode every function body & build exact call graph
                 code_section_bytes = sec_size;
                 let mut q = pos;
                 function_count = read_uleb128_bounded(bytes, &mut q, sec_end)?;
@@ -1390,11 +1647,14 @@ fn verify_wasm_binary(
                         .ok_or_else(|| {
                             format!("{name}: truncated code body for func #{func_idx}")
                         })?;
-                    let relaxed_ops = scan_wasm_function_body_for_relaxed_simd(bytes, q, body_end)
+                    let scan = scan_wasm_function_body(bytes, q, body_end)
                         .map_err(|e| format!("{name} func #{func_idx}: {e}"))?;
-                    if !relaxed_ops.is_empty() {
-                        relaxed_by_func.insert(func_idx, relaxed_ops);
+                    if !scan.relaxed_ops.is_empty() {
+                        relaxed_by_func.insert(func_idx, scan.relaxed_ops);
                     }
+                    let mut edges = scan.direct_callees;
+                    edges.extend(scan.ref_funcs);
+                    call_graph.insert(func_idx, edges);
                     q = body_end;
                 }
             }
@@ -1415,7 +1675,18 @@ fn verify_wasm_binary(
         ));
     }
 
-    let (min_p, max_p) = found_mem.ok_or_else(|| format!("{name}: missing Wasm memory section"))?;
+    if mem_count != 1 {
+        return Err(format!(
+            "{name}: expected exactly 1 Wasm linear memory, found {mem_count}"
+        ));
+    }
+    let (mem_flags, min_p, max_p) =
+        found_mem.ok_or_else(|| format!("{name}: missing Wasm memory section"))?;
+    if (mem_flags & 0x06) != 0 || (mem_flags & !0x01) != 0 {
+        return Err(format!(
+            "{name}: invalid Wasm memory flags 0x{mem_flags:02x} (requires unshared 32-bit fixed memory with flags == 0x01)"
+        ));
+    }
     let max_p = max_p.ok_or_else(|| {
         format!("{name}: Wasm memory has no max limit (expected fixed {expected_pages} pages)")
     })?;
@@ -1424,29 +1695,48 @@ fn verify_wasm_binary(
             "{name}: fixed memory mismatch: got {min_p}..{max_p} pages, expected {expected_pages}..{expected_pages}"
         ));
     }
+    if !exported_memory {
+        return Err(format!(
+            "{name}: Wasm module must export linear memory as `memory` (kind=2, idx=0)"
+        ));
+    }
     if data_segments > MAX_VERIFIED_DATA_SEGMENTS {
         return Err(format!(
             "{name}: data segment count {data_segments} exceeds limit {MAX_VERIFIED_DATA_SEGMENTS} (static arena leaked out of .bss into .data!)"
         ));
     }
+    if data_section_bytes > max_data_bytes {
+        return Err(format!(
+            "{name}: .data section payload {data_section_bytes} B exceeds limit {max_data_bytes} B (static arena leaked out of .bss into .data!)"
+        ));
+    }
+
+    // Format helper for diagnostics
+    let describe_func = |fi: u32| -> String {
+        if let Some(exps) = export_func_names.get(&fi) {
+            return format!("func #{fi} (export: {})", exps.join(","));
+        }
+        if let Some(dbg) = debug_func_names.get(&fi) {
+            return format!("func #{fi} (`{dbg}`)");
+        }
+        format!("func #{fi} (internal)")
+    };
 
     // Enforce relaxed-simd determinism isolation policy
+    let relaxed_simd_func_count = relaxed_by_func.len();
     let mut relaxed_simd_op_count = 0usize;
     for ops in relaxed_by_func.values() {
         relaxed_simd_op_count += ops.len();
     }
+
     match relaxed_policy {
         RelaxedSimdPolicy::ForbidAll => {
             if !relaxed_by_func.is_empty() {
                 let details: Vec<String> = relaxed_by_func
                     .iter()
-                    .map(|(fi, ops)| {
-                        let exp = export_func_names
-                            .get(fi)
-                            .map(|v| format!(" ({})", v.join(",")))
-                            .unwrap_or_default();
+                    .map(|(&fi, ops)| {
                         let hex_ops: Vec<String> = ops.iter().map(|o| format!("0x{o:x}")).collect();
-                        format!("func #{fi}{exp}: [{}]", hex_ops.join(", "))
+                        format!("{}: [{}]", describe_func(fi), hex_ops.join(", "))
                     })
                     .collect();
                 return Err(format!(
@@ -1455,19 +1745,105 @@ fn verify_wasm_binary(
                 ));
             }
         }
-        RelaxedSimdPolicy::ForbidInExports(forbidden_exports) => {
+        RelaxedSimdPolicy::PresentationFmaOnly {
+            allowed_name_substrings,
+            forbidden_non_cull_exports,
+            max_relaxed_funcs,
+            max_relaxed_ops,
+        } => {
+            // 1. Globally forbid ALL non-FMA relaxed-simd opcodes (`0x100..=0x104`, `0x107..=0x114`)
+            //    across EVERY function (exported AND internal).
             for (&func_idx, ops) in &relaxed_by_func {
-                if let Some(names) = export_func_names.get(&func_idx) {
-                    for exp_name in names {
-                        if forbidden_exports.iter().any(|&f| f == exp_name) {
-                            let hex_ops: Vec<String> =
-                                ops.iter().map(|o| format!("0x{o:x}")).collect();
-                            return Err(format!(
-                                "{name}: relaxed-simd opcodes [{}] leaked into deterministic simulation export `{exp_name}` (func #{func_idx})!",
-                                hex_ops.join(", ")
-                            ));
+                let forbidden_ops: Vec<String> = ops
+                    .iter()
+                    .copied()
+                    .filter(|&op| !is_allowed_presentation_relaxed_op(op))
+                    .map(|op| format!("0x{op:x}"))
+                    .collect();
+                if !forbidden_ops.is_empty() {
+                    return Err(format!(
+                        "{name}: forbidden non-FMA relaxed-simd opcodes [{}] found in {} (only presentation FMA 0x105/0x106 allowed)!",
+                        forbidden_ops.join(", "),
+                        describe_func(func_idx),
+                    ));
+                }
+            }
+
+            // 2. When a Wasm `name` section is present, EVERY function containing `0x105`/`0x106`
+            //    (exported OR internal) MUST match `allowed_name_substrings` — rejecting any
+            //    non-exported physics/acoustics/simulation callee that leaked FMA relaxed ops!
+            if has_name_section {
+                for (&func_idx, ops) in &relaxed_by_func {
+                    let matches_debug = debug_func_names
+                        .get(&func_idx)
+                        .is_some_and(|n| allowed_name_substrings.iter().any(|sub| n.contains(sub)));
+                    let matches_export = export_func_names.get(&func_idx).is_some_and(|exps| {
+                        exps.iter()
+                            .any(|n| allowed_name_substrings.iter().any(|sub| n.contains(sub)))
+                    });
+                    if !matches_debug && !matches_export {
+                        let hex_ops: Vec<String> = ops.iter().map(|o| format!("0x{o:x}")).collect();
+                        return Err(format!(
+                            "{name}: relaxed-simd opcodes [{}] leaked into non-presentation {} (allowlist: {:?})!",
+                            hex_ops.join(", "),
+                            describe_func(func_idx),
+                            allowed_name_substrings,
+                        ));
+                    }
+                }
+            }
+
+            // 3. Call-graph BFS reachability from every non-culling simulation/control export:
+            //    no direct or transitive callee of these exports may contain ANY relaxed-simd op.
+            for (&root_idx, exp_names) in &export_func_names {
+                let Some(matched_export) = exp_names
+                    .iter()
+                    .find(|n| forbidden_non_cull_exports.contains(&n.as_str()))
+                else {
+                    continue;
+                };
+                let mut visited = BTreeSet::new();
+                let mut queue = VecDeque::new();
+                visited.insert(root_idx);
+                queue.push_back(root_idx);
+                while let Some(cur) = queue.pop_front() {
+                    if let Some(ops) = relaxed_by_func.get(&cur) {
+                        let hex_ops: Vec<String> = ops.iter().map(|o| format!("0x{o:x}")).collect();
+                        return Err(format!(
+                            "{name}: non-culling export `{matched_export}` (func #{root_idx}) reaches relaxed-simd opcodes [{}] in {}!",
+                            hex_ops.join(", "),
+                            describe_func(cur),
+                        ));
+                    }
+                    if let Some(callees) = call_graph.get(&cur) {
+                        for &callee in callees {
+                            if visited.insert(callee) {
+                                queue.push_back(callee);
+                            }
                         }
                     }
+                }
+            }
+
+            // 4. Enforce function-count and op-count upper bounds (e.g. from verified raw_wasm)
+            //    so `wasm-opt -O4` cannot synthesize new relaxed ops into stripped physics funcs.
+            if let Some(limit) = max_relaxed_funcs {
+                if relaxed_simd_func_count > limit {
+                    let details: Vec<String> = relaxed_by_func
+                        .keys()
+                        .map(|&fi| describe_func(fi))
+                        .collect();
+                    return Err(format!(
+                        "{name}: {relaxed_simd_func_count} functions contain relaxed-simd ops (exceeds verified cap {limit}): {}",
+                        details.join(", ")
+                    ));
+                }
+            }
+            if let Some(limit) = max_relaxed_ops {
+                if relaxed_simd_op_count > limit {
+                    return Err(format!(
+                        "{name}: {relaxed_simd_op_count} total relaxed-simd ops exceed verified pre-opt cap {limit} (possible wasm-opt synthesis into physics)!"
+                    ));
                 }
             }
         }
@@ -1479,10 +1855,12 @@ fn verify_wasm_binary(
         min_pages: min_p,
         max_pages: max_p,
         function_count,
+        relaxed_simd_func_count,
         relaxed_simd_op_count,
         data_segments,
         data_section_bytes,
         code_section_bytes,
+        has_name_section,
     })
 }
 
@@ -1560,12 +1938,17 @@ mod tests {
         module.extend_from_slice(payload);
     }
 
-    fn build_minimal_wasm(
+    #[allow(clippy::too_many_arguments)]
+    fn build_synthetic_wasm(
+        mem_count: u32,
+        mem_flags: u8,
         pages: u32,
+        export_memory: bool,
         include_import: bool,
-        export_name: &str,
-        body_instrs: &[u8],
+        exports: &[(&str, u32)],
+        bodies: &[&[u8]],
         data_bytes: Option<&[u8]>,
+        func_debug_names: Option<&[(u32, &str)]>,
     ) -> Vec<u8> {
         let mut m = b"\x00asm\x01\x00\x00\x00".to_vec();
         // Section 1: Type `[() -> ()]`
@@ -1580,27 +1963,51 @@ mod tests {
             imp.push(0x00); // type 0
             push_section(&mut m, 2, &imp);
         }
-        // Section 3: Function `[type 0]`
-        push_section(&mut m, 3, &[0x01, 0x00]);
-        // Section 5: Memory `[flags=1 (has max), min=pages, max=pages]`
-        let mut mem = vec![0x01, 0x01];
-        encode_uleb(pages, &mut mem);
-        encode_uleb(pages, &mut mem);
-        push_section(&mut m, 5, &mem);
-        // Section 7: Export `export_name -> func 0`
-        let mut exp = vec![0x01];
-        encode_uleb(export_name.len() as u32, &mut exp);
-        exp.extend_from_slice(export_name.as_bytes());
-        exp.push(0x00); // func kind
-        exp.push(0x00); // func 0
+        // Section 3: Function `[type 0; bodies.len()]`
+        let mut funcs = Vec::new();
+        encode_uleb(bodies.len() as u32, &mut funcs);
+        funcs.resize(funcs.len() + bodies.len(), 0x00);
+        push_section(&mut m, 3, &funcs);
+        // Section 5: Memory
+        if mem_count > 0 {
+            let mut mem = Vec::new();
+            encode_uleb(mem_count, &mut mem);
+            for _ in 0..mem_count {
+                mem.push(mem_flags);
+                encode_uleb(pages, &mut mem);
+                if (mem_flags & 0x01) != 0 {
+                    encode_uleb(pages, &mut mem);
+                }
+            }
+            push_section(&mut m, 5, &mem);
+        }
+        // Section 7: Exports (functions + optional `"memory"`)
+        let total_exports = exports.len() + usize::from(export_memory);
+        let mut exp = Vec::new();
+        encode_uleb(total_exports as u32, &mut exp);
+        for &(exp_name, func_idx) in exports {
+            encode_uleb(exp_name.len() as u32, &mut exp);
+            exp.extend_from_slice(exp_name.as_bytes());
+            exp.push(0x00); // func kind
+            encode_uleb(func_idx, &mut exp);
+        }
+        if export_memory {
+            encode_uleb(6, &mut exp);
+            exp.extend_from_slice(b"memory");
+            exp.push(0x02); // memory kind
+            exp.push(0x00); // memory 0
+        }
         push_section(&mut m, 7, &exp);
-        // Section 10: Code (1 body: 0 locals + body_instrs + 0x0b end)
-        let mut body = vec![0x00]; // 0 local decls
-        body.extend_from_slice(body_instrs);
-        body.push(0x0b); // end
-        let mut code = vec![0x01];
-        encode_uleb(body.len() as u32, &mut code);
-        code.extend_from_slice(&body);
+        // Section 10: Code
+        let mut code = Vec::new();
+        encode_uleb(bodies.len() as u32, &mut code);
+        for &body_instrs in bodies {
+            let mut body = vec![0x00]; // 0 local decls
+            body.extend_from_slice(body_instrs);
+            body.push(0x0b); // end
+            encode_uleb(body.len() as u32, &mut code);
+            code.extend_from_slice(&body);
+        }
         push_section(&mut m, 10, &code);
         if let Some(data) = data_bytes {
             // Section 11: 1 active data segment at offset 0
@@ -1609,7 +2016,44 @@ mod tests {
             seg.extend_from_slice(data);
             push_section(&mut m, 11, &seg);
         }
+        if let Some(names) = func_debug_names {
+            // Section 0: Custom `name` section with subsection 1 (function names)
+            let mut sub1 = Vec::new();
+            encode_uleb(names.len() as u32, &mut sub1);
+            for &(idx, fn_name) in names {
+                encode_uleb(idx, &mut sub1);
+                encode_uleb(fn_name.len() as u32, &mut sub1);
+                sub1.extend_from_slice(fn_name.as_bytes());
+            }
+            let mut custom = Vec::new();
+            encode_uleb(4, &mut custom);
+            custom.extend_from_slice(b"name");
+            custom.push(1); // subsection 1 = function names
+            encode_uleb(sub1.len() as u32, &mut custom);
+            custom.extend_from_slice(&sub1);
+            push_section(&mut m, 0, &custom);
+        }
         m
+    }
+
+    fn build_minimal_wasm(
+        pages: u32,
+        include_import: bool,
+        export_name: &str,
+        body_instrs: &[u8],
+        data_bytes: Option<&[u8]>,
+    ) -> Vec<u8> {
+        build_synthetic_wasm(
+            1,
+            0x01,
+            pages,
+            true,
+            include_import,
+            &[(export_name, 0)],
+            &[body_instrs],
+            data_bytes,
+            None,
+        )
     }
 
     #[test]
@@ -1657,7 +2101,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_remap_flags_orders_broad_to_specific_for_rustc_last_match_wins() {
+    fn collect_remap_flags_orders_broad_to_specific_and_emits_both_windows_drive_cases() {
         let flags = collect_remap_flags_for(
             Path::new(r"C:\Dev\3.engine"),
             Some(Path::new(r"C:\Users\alice")),
@@ -1685,6 +2129,29 @@ mod tests {
             idx_home < idx_cargo && idx_cargo < idx_rustup && idx_rustup < idx_ws,
             "Remap flags must be ordered broad-to-specific: {flags:?}"
         );
+        assert!(flags.contains(&r"--remap-path-prefix=C:\Dev\3.engine=/workspace".to_string()));
+        assert!(flags.contains(&r"--remap-path-prefix=c:\Dev\3.engine=/workspace".to_string()));
+        assert!(flags.contains(&"--remap-path-prefix=C:/Dev/3.engine=/workspace".to_string()));
+        assert!(flags.contains(&"--remap-path-prefix=c:/Dev/3.engine=/workspace".to_string()));
+    }
+
+    #[test]
+    fn resolve_cargo_target_dir_anchors_relative_paths_to_workspace_root() {
+        let root = Path::new("/workspace/3.engine");
+        assert_eq!(resolve_cargo_target_dir(root, None), root.join("target"));
+        assert_eq!(
+            resolve_cargo_target_dir(root, Some(OsStr::new("custom-target"))),
+            root.join("custom-target")
+        );
+        let abs = Path::new(if cfg!(windows) {
+            r"D:\cargo-target"
+        } else {
+            "/var/cache/cargo-target"
+        });
+        assert_eq!(
+            resolve_cargo_target_dir(root, Some(abs.as_os_str())),
+            abs.to_path_buf()
+        );
     }
 
     #[test]
@@ -1696,6 +2163,7 @@ mod tests {
             "malformed.wasm",
             &malformed,
             512,
+            MAX_SIM_DATA_BYTES,
             RelaxedSimdPolicy::ForbidAll,
             &[],
         )
@@ -1710,6 +2178,7 @@ mod tests {
             "with_import.wasm",
             &wasm,
             512,
+            MAX_SIM_DATA_BYTES,
             RelaxedSimdPolicy::ForbidAll,
             &[],
         )
@@ -1718,7 +2187,131 @@ mod tests {
     }
 
     #[test]
-    fn verify_wasm_binary_detects_case_insensitive_host_and_workspace_path_leaks() {
+    fn verify_wasm_binary_enforces_memory_flags_count_export_and_data_byte_budget() {
+        // 1. Shared memory (`flags = 0x03`) must be rejected
+        let shared_mem = build_synthetic_wasm(
+            1,
+            0x03,
+            512,
+            true,
+            false,
+            &[("sim_init", 0)],
+            &[&[]],
+            None,
+            None,
+        );
+        let err_shared = verify_wasm_binary(
+            "shared.wasm",
+            &shared_mem,
+            512,
+            MAX_SIM_DATA_BYTES,
+            RelaxedSimdPolicy::ForbidAll,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_shared.contains("flags"),
+            "Expected flags error, got: {err_shared}"
+        );
+
+        // 2. Memory64 (`flags = 0x05`) must be rejected
+        let mem64 = build_synthetic_wasm(
+            1,
+            0x05,
+            512,
+            true,
+            false,
+            &[("sim_init", 0)],
+            &[&[]],
+            None,
+            None,
+        );
+        let err_m64 = verify_wasm_binary(
+            "mem64.wasm",
+            &mem64,
+            512,
+            MAX_SIM_DATA_BYTES,
+            RelaxedSimdPolicy::ForbidAll,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_m64.contains("flags"),
+            "Expected mem64 flags error, got: {err_m64}"
+        );
+
+        // 3. Multi-memory (`count = 2`) must be rejected
+        let multi_mem = build_synthetic_wasm(
+            2,
+            0x01,
+            512,
+            true,
+            false,
+            &[("sim_init", 0)],
+            &[&[]],
+            None,
+            None,
+        );
+        let err_multi = verify_wasm_binary(
+            "multi_mem.wasm",
+            &multi_mem,
+            512,
+            MAX_SIM_DATA_BYTES,
+            RelaxedSimdPolicy::ForbidAll,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_multi.contains("expected exactly 1"),
+            "Expected mem count error, got: {err_multi}"
+        );
+
+        // 4. Missing `"memory"` export must be rejected
+        let no_mem_exp = build_synthetic_wasm(
+            1,
+            0x01,
+            512,
+            false,
+            false,
+            &[("sim_init", 0)],
+            &[&[]],
+            None,
+            None,
+        );
+        let err_no_exp = verify_wasm_binary(
+            "no_mem_export.wasm",
+            &no_mem_exp,
+            512,
+            MAX_SIM_DATA_BYTES,
+            RelaxedSimdPolicy::ForbidAll,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_no_exp.contains("export linear memory"),
+            "Expected missing memory export error, got: {err_no_exp}"
+        );
+
+        // 5. Single oversized `.data` segment (`data_segments == 1`, bytes > budget) MUST be rejected!
+        let oversized = vec![0xAAu8; 4096];
+        let bloated_bss = build_minimal_wasm(512, false, "sim_init", &[], Some(&oversized));
+        let err_data = verify_wasm_binary(
+            "bloated.wasm",
+            &bloated_bss,
+            512,
+            1024, // 1 KiB limit
+            RelaxedSimdPolicy::ForbidAll,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_data.contains(".data section payload"),
+            "Expected .data byte cap error, got: {err_data}"
+        );
+    }
+
+    #[test]
+    fn verify_wasm_binary_detects_case_insensitive_host_workspace_and_cargo_home_leaks() {
         let wasm = build_minimal_wasm(
             512,
             false,
@@ -1730,6 +2323,7 @@ mod tests {
             "leaked_ws.wasm",
             &wasm,
             512,
+            MAX_SIM_DATA_BYTES,
             RelaxedSimdPolicy::ForbidAll,
             &[Path::new(r"C:\Dev\3.engine")],
         )
@@ -1739,32 +2333,41 @@ mod tests {
             "Expected path leak error, got: {err}"
         );
 
-        let wasm_home = build_minimal_wasm(
+        let wasm_cargo = build_minimal_wasm(
             512,
             false,
             "sim_init",
             &[],
-            Some(b"C:\\USERS\\ALICE\\.cargo\\registry"),
+            Some(b"D:\\CI_CACHE\\CARGO_HOME\\registry\\src"),
         );
-        let err_home = verify_wasm_binary(
-            "leaked_home.wasm",
-            &wasm_home,
+        let err_cargo = verify_wasm_binary(
+            "leaked_cargo.wasm",
+            &wasm_cargo,
             512,
+            MAX_SIM_DATA_BYTES,
             RelaxedSimdPolicy::ForbidAll,
-            &[Path::new(r"c:\users\alice")],
+            &[Path::new(r"d:\ci_cache\cargo_home")],
         )
         .unwrap_err();
         assert!(
-            err_home.contains("leaked"),
-            "Expected case-insensitive home leak error, got: {err_home}"
+            err_cargo.contains("leaked"),
+            "Expected relocated CARGO_HOME leak error, got: {err_cargo}"
         );
     }
 
     #[test]
-    fn wasm_opcode_walker_catches_relaxed_simd_and_avoids_v128_const_false_positives() {
-        // 1. False-positive guard: `v128.const` payload containing `0xfd, 0x80, 0x02` & `0xfd, 0x8e, 0x02`
-        // followed by `drop`. MUST decode with 0 relaxed-simd opcodes!
-        let mut const_instrs = vec![0xfd, 0x0c]; // v128.const
+    fn wasm_opcode_walker_catches_non_fma_internal_physics_callees_and_avoids_false_positives() {
+        let make_v128_consts = |n: usize| -> Vec<u8> {
+            let mut v = Vec::new();
+            for _ in 0..n {
+                v.extend_from_slice(&[0xfd, 0x0c]);
+                v.extend_from_slice(&[0u8; 16]);
+            }
+            v
+        };
+
+        // 1. False-positive guard: `v128.const` payload containing relaxed-simd opcode byte patterns
+        let mut const_instrs = vec![0xfd, 0x0c];
         const_instrs.extend_from_slice(&[
             0xfd, 0x80, 0x02, 0xfd, 0x8e, 0x02, 0xfd, 0x85, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00,
@@ -1775,62 +2378,214 @@ mod tests {
             "safe_const.wasm",
             &safe_wasm,
             512,
+            MAX_SIM_DATA_BYTES,
             RelaxedSimdPolicy::ForbidAll,
             &[],
         )
         .expect("v128.const bytes resembling relaxed-simd must NOT false-positive");
         assert_eq!(summary.relaxed_simd_op_count, 0);
 
-        // 2. True positive: `v128.const 0`, `v128.const 0`, `f32x4.relaxed_max` (`0xfd 0x8e 0x02`), `drop`
-        let mut relaxed_instrs = Vec::new();
-        for _ in 0..2 {
-            relaxed_instrs.extend_from_slice(&[0xfd, 0x0c]);
-            relaxed_instrs.extend_from_slice(&[0u8; 16]);
-        }
-        relaxed_instrs.extend_from_slice(&[0xfd, 0x8e, 0x02, 0x1a]); // f32x4.relaxed_max + drop
-        let leaked_wasm = build_minimal_wasm(512, false, "sim_step_frame", &relaxed_instrs, None);
-
-        // Rejected by ForbidAll
-        let err_all = verify_wasm_binary(
-            "leaked_all.wasm",
-            &leaked_wasm,
+        // 2. Non-FMA relaxed op (`0x100` `i8x16.relaxed_swizzle`) MUST be rejected globally even in
+        //    an allowlisted presentation function!
+        let mut swizzle_instrs = make_v128_consts(2);
+        swizzle_instrs.extend_from_slice(&[0xfd, 0x80, 0x02, 0x1a]); // 0x100 + drop
+        let bad_non_fma = build_synthetic_wasm(
+            1,
+            0x01,
             512,
-            RelaxedSimdPolicy::ForbidAll,
-            &[],
-        )
-        .unwrap_err();
-        assert!(err_all.contains("0x10e"), "Expected 0x10e in {err_all}");
-
-        // Rejected by ForbidInExports when inside `sim_step_frame`
-        let err_exp = verify_wasm_binary(
-            "leaked_sim.wasm",
-            &leaked_wasm,
+            true,
+            false,
+            &[("sim_step_frame", 0)],
+            &[&[0x10, 0x01], &swizzle_instrs],
+            None,
+            Some(&[
+                (0, "sim_step_frame"),
+                (1, "cull_and_compact_visible_instances_inner"),
+            ]),
+        );
+        let err_swizzle = verify_wasm_binary(
+            "bad_swizzle.wasm",
+            &bad_non_fma,
             512,
-            RelaxedSimdPolicy::ForbidInExports(FORBIDDEN_RELAXED_SIM_EXPORTS),
+            MAX_SIM_DATA_BYTES,
+            RelaxedSimdPolicy::PresentationFmaOnly {
+                allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
+                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                max_relaxed_funcs: None,
+                max_relaxed_ops: None,
+            },
             &[],
         )
         .unwrap_err();
         assert!(
-            err_exp.contains("sim_step_frame") && err_exp.contains("0x10e"),
-            "Expected sim_step_frame leak error, got: {err_exp}"
+            err_swizzle.contains("0x100") && err_swizzle.contains("non-FMA"),
+            "Expected global non-FMA rejection for 0x100, got: {err_swizzle}"
         );
 
-        // Allowed by ForbidInExports when isolated in a presentation-only helper export
-        let isolated_wasm =
-            build_minimal_wasm(512, false, "presentation_cull", &relaxed_instrs, None);
-        let iso_summary = verify_wasm_binary(
-            "isolated_presentation.wasm",
-            &isolated_wasm,
+        // 3. Internal non-exported physics callee (`step_tier_b_entities_simd`) containing `0x105`
+        //    (`f32x4.relaxed_madd`) called by `sim_step_frame` MUST BE REJECTED!
+        let mut fma_instrs = make_v128_consts(3);
+        fma_instrs.extend_from_slice(&[0xfd, 0x85, 0x02, 0x1a]); // 0x105 f32x4.relaxed_madd + drop
+        let leaked_internal_physics = build_synthetic_wasm(
+            1,
+            0x01,
             512,
-            RelaxedSimdPolicy::ForbidInExports(FORBIDDEN_RELAXED_SIM_EXPORTS),
+            true,
+            false,
+            &[("sim_step_frame", 0)],
+            &[&[0x10, 0x01], &fma_instrs],
+            None,
+            Some(&[
+                (0, "sim_step_frame"),
+                (
+                    1,
+                    "_ZN10engine_sim12simd_kernels25step_tier_b_entities_simdE",
+                ),
+            ]),
+        );
+        let err_phys = verify_wasm_binary(
+            "leaked_physics.wasm",
+            &leaked_internal_physics,
+            512,
+            MAX_SIM_DATA_BYTES,
+            RelaxedSimdPolicy::PresentationFmaOnly {
+                allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
+                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                max_relaxed_funcs: None,
+                max_relaxed_ops: None,
+            },
             &[],
         )
-        .expect("Isolated presentation relaxed-simd must pass policy");
-        assert_eq!(iso_summary.relaxed_simd_op_count, 1);
+        .unwrap_err();
+        assert!(
+            err_phys.contains("step_tier_b_entities_simd") && err_phys.contains("0x105"),
+            "Expected non-exported physics callee rejection, got: {err_phys}"
+        );
+
+        // 4. Transitive call-graph check: non-culling export `sim_set_camera_projection` calling
+        //    internal helper #1 -> internal helper #2 (with `0x105`, stripped name section) MUST BE REJECTED!
+        let leaked_transitive = build_synthetic_wasm(
+            1,
+            0x01,
+            512,
+            true,
+            false,
+            &[("sim_set_camera_projection", 0)],
+            &[&[0x10, 0x01], &[0x10, 0x02], &fma_instrs],
+            None,
+            None,
+        );
+        let err_trans = verify_wasm_binary(
+            "leaked_transitive.wasm",
+            &leaked_transitive,
+            512,
+            MAX_SIM_DATA_BYTES,
+            RelaxedSimdPolicy::PresentationFmaOnly {
+                allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
+                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                max_relaxed_funcs: Some(1),
+                max_relaxed_ops: Some(1),
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_trans.contains("sim_set_camera_projection") && err_trans.contains("func #2"),
+            "Expected transitive call-graph rejection, got: {err_trans}"
+        );
+
+        // 5. Stripped post-opt binary where wasm-opt synthesized `0x105` into a 2nd internal
+        //    function exceeds `max_relaxed_funcs: Some(1)` and MUST BE REJECTED!
+        let synthesized_opt = build_synthetic_wasm(
+            1,
+            0x01,
+            512,
+            true,
+            false,
+            &[("sim_step_frame", 0)],
+            &[&[0x10, 0x01, 0x10, 0x02], &fma_instrs, &fma_instrs],
+            None,
+            None,
+        );
+        let err_cap = verify_wasm_binary(
+            "synthesized_opt.wasm",
+            &synthesized_opt,
+            512,
+            MAX_SIM_DATA_BYTES,
+            RelaxedSimdPolicy::PresentationFmaOnly {
+                allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
+                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                max_relaxed_funcs: Some(1),
+                max_relaxed_ops: Some(1),
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_cap.contains("exceeds verified cap 1"),
+            "Expected max_relaxed_funcs cap rejection, got: {err_cap}"
+        );
+
+        // 6. Valid presentation-only `0x105` inside `cull_and_compact_visible_instances_inner`
+        //    passes both unstripped (`name` section) and stripped (even if inlined into `sim_step_frame`)!
+        let valid_raw = build_synthetic_wasm(
+            1,
+            0x01,
+            512,
+            true,
+            false,
+            &[("sim_step_frame", 0)],
+            &[&[0x10, 0x01], &fma_instrs],
+            None,
+            Some(&[
+                (0, "sim_step_frame"),
+                (
+                    1,
+                    "_ZN10engine_sim12simd_kernels39cull_and_compact_visible_instances_innerE",
+                ),
+            ]),
+        );
+        let raw_sum = verify_wasm_binary(
+            "valid_raw.wasm",
+            &valid_raw,
+            512,
+            MAX_SIM_DATA_BYTES,
+            RelaxedSimdPolicy::PresentationFmaOnly {
+                allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
+                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                max_relaxed_funcs: None,
+                max_relaxed_ops: None,
+            },
+            &[],
+        )
+        .expect("Allowlisted presentation FMA must pass pre-opt raw check");
+        assert!(raw_sum.has_name_section);
+        assert_eq!(raw_sum.relaxed_simd_func_count, 1);
+        assert_eq!(raw_sum.relaxed_simd_op_count, 1);
+
+        // Even if `wasm-opt -O4` inlines the single culling helper into `sim_step_frame`,
+        // stripped verification passes without a false positive because count == 1 and ops == 1!
+        let inlined_opt = build_minimal_wasm(512, false, "sim_step_frame", &fma_instrs, None);
+        let opt_sum = verify_wasm_binary(
+            "inlined_opt.wasm",
+            &inlined_opt,
+            512,
+            MAX_SIM_DATA_BYTES,
+            RelaxedSimdPolicy::PresentationFmaOnly {
+                allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
+                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                max_relaxed_funcs: Some(raw_sum.relaxed_simd_func_count),
+                max_relaxed_ops: Some(raw_sum.relaxed_simd_op_count),
+            },
+            &[],
+        )
+        .expect("Post-opt inlined presentation FMA within verified cap must not false-positive");
+        assert_eq!(opt_sum.relaxed_simd_func_count, 1);
+        assert_eq!(opt_sum.relaxed_simd_op_count, 1);
     }
 
     #[test]
-    fn wasm_opcode_walker_parses_existing_simd128_and_audio_dsp_binaries_cleanly() {
+    fn wasm_opcode_walker_parses_existing_simd128_relaxed_and_audio_dsp_binaries_cleanly() {
         let wasm_dir = workspace_root().join("packages").join("abi").join("wasm");
         let sim_path = wasm_dir.join("engine_sim_simd128.wasm");
         if sim_path.is_file() {
@@ -1839,12 +2594,33 @@ mod tests {
                 "engine_sim_simd128.wasm",
                 &bytes,
                 SIM_WASM_MEMORY_PAGES,
+                MAX_SIM_DATA_BYTES,
                 RelaxedSimdPolicy::ForbidAll,
                 &[],
             )
             .expect("engine_sim_simd128.wasm must parse with 0 relaxed-simd opcodes");
             assert_eq!(summary.relaxed_simd_op_count, 0);
             assert!(summary.function_count > 100);
+        }
+        let relaxed_path = wasm_dir.join("engine_sim_relaxed.wasm");
+        if relaxed_path.is_file() {
+            let bytes = fs::read(&relaxed_path).expect("read engine_sim_relaxed.wasm");
+            let summary = verify_wasm_binary(
+                "engine_sim_relaxed.wasm",
+                &bytes,
+                SIM_WASM_MEMORY_PAGES,
+                MAX_SIM_DATA_BYTES,
+                RelaxedSimdPolicy::PresentationFmaOnly {
+                    allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
+                    forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                    max_relaxed_funcs: Some(ALLOWED_RELAXED_PRESENTATION_NAMES.len()),
+                    max_relaxed_ops: None,
+                },
+                &[],
+            )
+            .expect("engine_sim_relaxed.wasm must satisfy PresentationFmaOnly policy");
+            assert_eq!(summary.relaxed_simd_func_count, 1);
+            assert!(summary.relaxed_simd_op_count > 0);
         }
         let dsp_path = wasm_dir.join("engine_audio_dsp.wasm");
         if dsp_path.is_file() {
@@ -1853,6 +2629,7 @@ mod tests {
                 "engine_audio_dsp.wasm",
                 &bytes,
                 AUDIO_WASM_MEMORY_PAGES,
+                MAX_DSP_DATA_BYTES,
                 RelaxedSimdPolicy::ForbidAll,
                 &[],
             )

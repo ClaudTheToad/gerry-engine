@@ -70,6 +70,12 @@ pub const AUDIO_FMT_PCM_F32: u8 = 0;
 pub const AUDIO_FMT_PCM_I16: u8 = 1;
 pub const AUDIO_FMT_IMA_ADPCM: u8 = 2;
 
+// Host lifecycle flags stored atomically in `AudioTelemetryLine::host_flags` (offset `216..220`).
+/// `host_flags` bit 0: Browser `AudioContext` is currently suspended (autoplay gate / tab pause).
+/// Written by Main Thread `AudioEngineHost` and polled by detached Mode A workers so stale
+/// commands are coalesced instead of overflowing the 2,048-slot SAB ring while suspended.
+pub const AUDIO_HOST_FLAG_SUSPENDED: u32 = 1 << 0;
+
 /// Packs `bus_id` (`0..=4` voice mix buses, or `5` = `AUDIO_BUS_MASTER` for `AUDIO_OP_SET_BUS_GAIN`),
 /// `priority_tier` (`0..=5`), `looping`, and `spatial_3d` into `bus_and_flags`.
 #[inline]
@@ -176,6 +182,23 @@ pub union AudioCommandPayload {
 
 const _: () = assert!(core::mem::size_of::<AudioCommandPayload>() == 24);
 const _: () = assert!(core::mem::align_of::<AudioCommandPayload>() == 4);
+const _: () = {
+    const fn assert_pod<T: Pod>() {}
+    assert_pod::<AudioVoiceSpatialPayload>();
+    assert_pod::<AudioListenerRotPayload>();
+    assert_pod::<AudioAssetCommitPayload>();
+    assert_pod::<[u32; 6]>();
+    assert!(core::mem::size_of::<AudioVoiceSpatialPayload>() == 24);
+    assert!(core::mem::size_of::<AudioListenerRotPayload>() == 24);
+    assert!(core::mem::size_of::<AudioAssetCommitPayload>() == 24);
+    assert!(core::mem::size_of::<[u32; 6]>() == 24);
+};
+
+// SAFETY: `AudioCommandPayload` is `#[repr(C)]`, `Copy`, `24 B`, `align(4)`, and every union arm
+// (`AudioVoiceSpatialPayload`, `AudioListenerRotPayload`, `AudioAssetCommitPayload`, `[u32; 6]`)
+// is `Pod + Zeroable` and exactly `24 B` with zero internal or trailing padding bytes.
+unsafe impl Zeroable for AudioCommandPayload {}
+unsafe impl Pod for AudioCommandPayload {}
 
 /// Exact 32-byte audio command packet (`2` packets per 64-byte cache line).
 #[repr(C, align(32))]
@@ -195,6 +218,20 @@ pub struct AudioCommandPacket {
 
 const _: () = assert!(core::mem::size_of::<AudioCommandPacket>() == 32);
 const _: () = assert!(core::mem::align_of::<AudioCommandPacket>() == 32);
+const _: () = assert!(
+    core::mem::size_of::<u8>()
+        + core::mem::size_of::<u8>()
+        + core::mem::size_of::<u16>()
+        + core::mem::size_of::<u32>()
+        + core::mem::size_of::<AudioCommandPayload>()
+        == core::mem::size_of::<AudioCommandPacket>()
+);
+
+// SAFETY: `AudioCommandPacket` is `#[repr(C, align(32))]`, `Copy`, and the sum of its densely
+// packed `Pod` fields (`1 + 1 + 2 + 4 + 24 = 32 B`) equals `size_of::<AudioCommandPacket>()`
+// with zero implicit padding bytes and no interior mutability.
+unsafe impl Zeroable for AudioCommandPacket {}
+unsafe impl Pod for AudioCommandPacket {}
 
 impl AudioCommandPacket {
     pub const SIZE: usize = 32;
@@ -265,8 +302,10 @@ pub struct AudioTelemetryLine {
     pub underrun_count: AtomicU32,
     /// Offset `212..216` (local `20..24`): Bitmask of streaming slots requesting chunk refill.
     pub stream_refill_mask: AtomicU32,
-    /// Offset `216..256` (local `24..64`): Cache-line isolation padding.
-    pub _pad2: [u8; 40],
+    /// Offset `216..220` (local `24..28`): Atomic host lifecycle bitmask (`AUDIO_HOST_FLAG_*`).
+    pub host_flags: AtomicU32,
+    /// Offset `220..256` (local `28..64`): Cache-line isolation padding.
+    pub _pad2: [u8; 36],
 }
 
 const _: () = assert!(core::mem::size_of::<AudioTelemetryLine>() == 64);
@@ -283,7 +322,8 @@ impl AudioTelemetryLine {
             peak_r_bits: AtomicU32::new(0),
             underrun_count: AtomicU32::new(0),
             stream_refill_mask: AtomicU32::new(0),
-            _pad2: [0; 40],
+            host_flags: AtomicU32::new(0),
+            _pad2: [0; 36],
         }
     }
 
@@ -300,6 +340,7 @@ impl AudioTelemetryLine {
         self.peak_r_bits.store(0, Ordering::Relaxed);
         self.underrun_count.store(0, Ordering::Relaxed);
         self.stream_refill_mask.store(0, Ordering::Relaxed);
+        self.host_flags.store(0, Ordering::Relaxed);
     }
 
     #[inline]
@@ -348,6 +389,16 @@ impl AudioTelemetryLine {
     pub fn load_stream_refill_mask(&self) -> u32 {
         self.stream_refill_mask.load(Ordering::Relaxed)
     }
+
+    #[inline]
+    pub fn load_host_flags(&self) -> u32 {
+        self.host_flags.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn store_host_flags(&self, flags: u32) {
+        self.host_flags.store(flags, Ordering::Release);
+    }
 }
 
 impl Default for AudioTelemetryLine {
@@ -359,9 +410,11 @@ impl Default for AudioTelemetryLine {
 
 /// Complete `65,792`-byte (`256 B` 4-line header + `2048 * 32 B` slots) Audio SPSC Ring Buffer.
 ///
-/// Header layout enforces full 128-byte Apple Silicon / Intel L2 spatial prefetcher isolation
-/// between Producer (`0..64`, Engine Worker) and Consumer/Telemetry (`128..256`, AudioWorklet).
-#[repr(C, align(64))]
+/// Aligned to `128` bytes (`514 * 128 B = 65,792 B`, zero added size) so Producer (`0..64`,
+/// Engine Worker), Consumer/Telemetry (`128..256`, AudioWorklet), and `slots` (`256..`) never
+/// share a 128-byte Apple Silicon cache line or Intel L2 spatial prefetcher pair even when
+/// embedded inside a composite struct or non-page-aligned arena.
+#[repr(C, align(128))]
 pub struct AudioSpscRingBuffer {
     /// Bytes `0..64`: Producer-owned cache line (Engine Worker writes `head` & `dropped_packets`).
     pub producer: SpscProducerLine,
@@ -369,14 +422,14 @@ pub struct AudioSpscRingBuffer {
     pub _apple_l2_guard: [u8; 64],
     /// Bytes `128..192`: Consumer-owned cache line (`AudioWorklet` writes `tail`).
     pub consumer: SpscConsumerLine,
-    /// Bytes `192..256`: Worklet-published telemetry line (`AudioWorklet` writes metrics).
+    /// Bytes `192..256`: Worklet-published telemetry & host lifecycle flags line.
     pub telemetry: AudioTelemetryLine,
     /// Bytes `256..65792`: `2048` fixed 32-byte command packet slots.
     pub slots: [AudioCommandPacket; AUDIO_SPSC_CAPACITY],
 }
 
 const _: () = assert!(core::mem::size_of::<AudioSpscRingBuffer>() == AUDIO_SPSC_TOTAL_BYTES);
-const _: () = assert!(core::mem::align_of::<AudioSpscRingBuffer>() == 64);
+const _: () = assert!(core::mem::align_of::<AudioSpscRingBuffer>() == 128);
 
 /// 64-byte header for each Mode B (`crossOriginIsolated === false`) Transferable `ArrayBuffer`.
 #[repr(C, align(64))]

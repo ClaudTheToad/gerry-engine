@@ -219,7 +219,7 @@ export const AUDIO_SPSC_CAPACITY = 2048 as const;
 export const AUDIO_SPSC_MASK = 2047 as const;
 export const AUDIO_SPSC_HEADER_BYTES = 256 as const;
 export const AUDIO_SPSC_TOTAL_BYTES = 65792 as const;
-export const AUDIO_SPSC_ALIGN = 64 as const;
+export const AUDIO_SPSC_ALIGN = 128 as const;
 
 export const AUDIO_TRANSFER_POOL_BUFFERS = 4 as const;
 export const AUDIO_TRANSFER_BATCH_CAPACITY = 128 as const;
@@ -257,6 +257,10 @@ export const AUDIO_FMT_PCM_F32 = 0 as const;
 export const AUDIO_FMT_PCM_I16 = 1 as const;
 export const AUDIO_FMT_IMA_ADPCM = 2 as const;
 
+export const AUDIO_HOST_FLAG_SUSPENDED = 1 as const;
+export const AUDIO_SPSC_HOST_FLAGS_OFFSET = 216 as const;
+export const AUDIO_SPSC_HOST_FLAGS_U32_INDEX = 54 as const;
+
 export const AudioSampleFormat = {
   PcmF32: AUDIO_FMT_PCM_F32,
   PcmI16: AUDIO_FMT_PCM_I16,
@@ -279,6 +283,7 @@ export const AUDIO_SPSC_BYTE_OFFSETS = {
   peakRBits: 204,
   underrunCount: 208,
   streamRefillMask: 212,
+  hostFlags: 216,
   slots: 256,
 } as const;
 
@@ -294,6 +299,7 @@ export const AUDIO_SPSC_U32_INDEX = {
   peakRBits: 51,
   underrunCount: 52,
   streamRefillMask: 53,
+  hostFlags: 54,
   slotsBase: 64,
 } as const;
 
@@ -352,6 +358,25 @@ export function packAudioBusAndFlags(
     (looping ? 1 << 6 : 0) |
     (spatial3d ? 1 << 7 : 0)
   );
+}
+
+/** 43-byte minimal Wasm module probing runtime baseline `simd128` support (`v128.const`). */
+export const WASM_SIMD128_PROBE_BYTES = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
+  0x03, 0x02, 0x01, 0x00,
+  0x0a, 0x16, 0x01, 0x14, 0x00,
+  0xfd, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x0b,
+]);
+
+export function supportsWasmSimd128(): boolean {
+  try {
+    return typeof WebAssembly !== 'undefined' && WebAssembly.validate(WASM_SIMD128_PROBE_BYTES);
+  } catch {
+    return false;
+  }
 }
 
 /** 46-byte minimal Wasm module probing runtime `relaxed-simd` support (`i32x4.relaxed_trunc_f32x4_s`). */

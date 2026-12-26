@@ -9,6 +9,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
+publish = false
 description = "Byte-exact #![no_std] cross-layer ABI contracts for Input (64B), Render Arena, and Audio SPSC Ring Buffer"
 
 [dependencies]

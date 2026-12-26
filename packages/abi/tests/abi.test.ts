@@ -8,10 +8,14 @@ import {
   AUDIO_FMT_IMA_ADPCM,
   AUDIO_FMT_PCM_F32,
   AUDIO_FMT_PCM_I16,
+  AUDIO_HOST_FLAG_SUSPENDED,
   AUDIO_PACKET_BYTE_OFFSETS,
+  AUDIO_SPSC_ALIGN,
   AUDIO_SPSC_BYTE_OFFSETS,
   AUDIO_SPSC_CAPACITY,
   AUDIO_SPSC_HEADER_BYTES,
+  AUDIO_SPSC_HOST_FLAGS_OFFSET,
+  AUDIO_SPSC_HOST_FLAGS_U32_INDEX,
   AUDIO_SPSC_MAGIC,
   AUDIO_SPSC_MASK,
   AUDIO_SPSC_TOTAL_BYTES,
@@ -51,6 +55,7 @@ import {
   STATIC_MAT_OCCLUSION_WALL,
   STATIC_MAT_PILLAR,
   STATIC_SCENE_BOX_COUNT,
+  WASM_SIMD128_PROBE_BYTES,
   createInputBufferViews,
   decodeQ24_8,
   decodeSnorm16,
@@ -59,6 +64,7 @@ import {
   packAudioBusAndFlags,
   packI16PairLE,
   supportsWasmRelaxedSimd,
+  supportsWasmSimd128,
 } from '../src/index';
 
 describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', () => {
@@ -151,6 +157,10 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(AUDIO_SPSC_MASK).toBe(2047);
     expect(AUDIO_SPSC_HEADER_BYTES).toBe(256);
     expect(AUDIO_SPSC_TOTAL_BYTES).toBe(65_792);
+    expect(AUDIO_SPSC_ALIGN).toBe(128);
+    expect(AUDIO_HOST_FLAG_SUSPENDED).toBe(1);
+    expect(AUDIO_SPSC_HOST_FLAGS_OFFSET).toBe(216);
+    expect(AUDIO_SPSC_HOST_FLAGS_U32_INDEX).toBe(54);
     expect(AUDIO_WASM_MEMORY_PAGES).toBe(1024);
     expect(AUDIO_WASM_MEMORY_BYTES).toBe(67_108_864);
 
@@ -174,6 +184,7 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       peakRBits: 204,
       underrunCount: 208,
       streamRefillMask: 212,
+      hostFlags: 216,
       slots: 256,
     });
     expect(AUDIO_SPSC_U32_INDEX).toEqual({
@@ -188,6 +199,7 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       peakRBits: 51,
       underrunCount: 52,
       streamRefillMask: 53,
+      hostFlags: 54,
       slotsBase: 64,
     });
 
@@ -232,6 +244,8 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(views.i16[24]).toBe(-32767);
     expect(decodeSnorm16(views.i16[25]!)).toBeCloseTo(0.5, 4);
 
+    expect(WASM_SIMD128_PROBE_BYTES.byteLength).toBe(43);
+    expect(supportsWasmSimd128()).toBe(true);
     expect(supportsWasmRelaxedSimd()).toBe(true);
   });
 
