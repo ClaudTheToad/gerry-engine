@@ -1,42 +1,53 @@
-//! 8-Line Householder Stereo FDN Reverb (Jot Per-Line RT60, Sample-Rate-Invariant Damping,
-//! Pairwise-Prime Delays & 20 Hz DC Blocker), 5-Bus Priority Mixer with Broadband Ducking +
-//! `2.4 kHz` Spectral Carving, and `1.5 ms` $O(1)$ Sliding-Max 4× True-Peak Soft-Knee Brickwall Limiter.
+//! 8-Line Householder Stereo FDN Reverb (Jot Per-Line Proportional RT60 & HF Damping,
+//! Sample-Rate-Invariant `8..192 kHz` Prime Delays, Balanced Stereo ERs, Quadrature LFO
+//! Delay Modulation & 30 Hz DC Blocker), 5-Bus + Master Priority Mixer with Dirty-Gated
+//! Broadband Ducking + `2.4 kHz` Spectral Carving, and `1.5 ms` $O(1)$ Sliding-Max
+//! ITU-R BS.1770-4 4× Polyphase True-Peak Soft-Knee Brickwall Limiter.
 
-use crate::math::{clamp_f32, db_to_linear, fast_exp, fast_exp2, next_prime};
+use crate::math::{
+    clamp_f32, db_to_linear, fast_cos, fast_exp, fast_exp2, fast_sin, fast_sqrt, next_prime,
+};
 use crate::simd::{sanitize_scalar, F32x4};
 use crate::svf::StereoBellSvf;
 use crate::AUDIO_QUANTUM_FRAMES;
 use core::f32::consts::TAU;
+use engine_abi::{AUDIO_BUS_COUNT, AUDIO_BUS_MASTER};
 
-pub const NUM_MIX_BUSES: usize = 5;
+pub const NUM_MIX_BUSES: usize = AUDIO_BUS_COUNT;
 
-/// Co-prime base delay lengths in samples @ 48 kHz (`23.27 ms .. 69.35 ms`), scaled to runtime `sample_rate`
-/// and snapped to strictly distinct primes via `next_prime()`.
+/// Co-prime base delay lengths in samples @ 48 kHz (`23.27 ms .. 69.35 ms`), scaled to runtime
+/// `sample_rate` (`8_000..=192_000 Hz`) and snapped to strictly distinct primes via `next_prime()`.
 const FDN_BASE_DELAYS_48K: [usize; 8] = [1117, 1361, 1607, 1931, 2237, 2591, 2953, 3329];
-const FDN_LINE_LEN: usize = 8192; // Power of two >= 3329 * (96000 / 48000) = 6658
+const FDN_LINE_LEN: usize = 16_384; // Power of two >= 3329 * (192000 / 48000) + LFO margin = 13,343
 const FDN_LINE_MASK: usize = FDN_LINE_LEN - 1;
+const FDN_MAX_SCALED_DELAY: usize = 15_800; // Ensures `next_prime()` always returns a prime < FDN_LINE_LEN - 64
 
-/// Target low-frequency reverberation time (`RT60 = 1.45 s`) and HF air-absorption pole (`6.5 kHz`).
-const FDN_TARGET_RT60_S: f32 = 1.45;
-const FDN_DAMP_CUTOFF_HZ: f32 = 6_500.0;
+/// Target low-frequency (`DC`) and high-frequency (`8 kHz`) reverberation times (Jot proportional damping).
+const FDN_TARGET_RT60_DC_S: f32 = 1.45;
+const FDN_TARGET_RT60_HF_S: f32 = 0.48;
+const FDN_HF_REF_HZ: f32 = 8_000.0;
 const FDN_DC_BLOCK_HZ: f32 = 30.0;
 
 /// `3 * log2(10) = 9.9657843` so `g_i = 10^(-3 * M_i / (RT60 * fs)) = 2^(-9.9657843 * M_i / (RT60 * fs))`.
 const THREE_LOG2_10: f32 = 9.965_784;
 
 /// 8-Delay-Line Stereo Feedback Delay Network using an $O(N)$ Orthogonal Householder Matrix
-/// (`H_8 = I - (2/8) * 1 * 1^T`), Jot per-line RT60 gains, sample-rate-invariant HF damping,
-/// orthogonal stereo output taps (Hamasaki decorrelation), and a 20 Hz output DC blocker.
+/// (`H_8 = I - (2/8) * 1 * 1^T`), Jot per-line proportional RT60 & HF damping, orthogonal
+/// alternating input injection, balanced stereo early reflections (`L: 11/19 ms`, `R: 13/17 ms`),
+/// subtle quadrature LFO delay modulation (`0.67 / 1.07 Hz`) on lines `4..=7`, and 30 Hz DC blockers.
 #[repr(C, align(64))]
 pub struct HouseholderFdnReverb8 {
     lines: [[f32; FDN_LINE_LEN]; 8],
     delays: [usize; 8],
     feedback_a: [f32; 4],
     feedback_b: [f32; 4],
+    damp_a: [f32; 4],
+    damp_b: [f32; 4],
+    one_minus_damp_a: [f32; 4],
+    one_minus_damp_b: [f32; 4],
     lp_state_a: [f32; 4],
     lp_state_b: [f32; 4],
     write_pos: usize,
-    damp_coeff: f32,
     dc_r: f32,
     dc_in_x: f32,
     dc_in_y: f32,
@@ -44,8 +55,21 @@ pub struct HouseholderFdnReverb8 {
     dc_y_l: f32,
     dc_x_r: f32,
     dc_y_r: f32,
-    er_tap_l: usize,
-    er_tap_r: usize,
+    // Balanced stereo early reflections: L (11 ms / 19 ms) and R (13 ms / 17 ms) -> 15 ms mean each!
+    er_tap_l1: usize,
+    er_tap_l2: usize,
+    er_tap_r1: usize,
+    er_tap_r2: usize,
+    // Quadrature LFO phasors updated once per 16-sample sub-quantum (breaks metallic eigenmodes)
+    lfo1_c: f32,
+    lfo1_s: f32,
+    lfo1_dc: f32,
+    lfo1_ds: f32,
+    lfo2_c: f32,
+    lfo2_s: f32,
+    lfo2_dc: f32,
+    lfo2_ds: f32,
+    lfo_depth_samples: f32,
 }
 
 impl HouseholderFdnReverb8 {
@@ -56,10 +80,13 @@ impl HouseholderFdnReverb8 {
             delays: [0; 8],
             feedback_a: [0.0; 4],
             feedback_b: [0.0; 4],
+            damp_a: [0.0; 4],
+            damp_b: [0.0; 4],
+            one_minus_damp_a: [0.0; 4],
+            one_minus_damp_b: [0.0; 4],
             lp_state_a: [0.0; 4],
             lp_state_b: [0.0; 4],
             write_pos: 0,
-            damp_coeff: 0.0,
             dc_r: 0.0,
             dc_in_x: 0.0,
             dc_in_y: 0.0,
@@ -67,42 +94,71 @@ impl HouseholderFdnReverb8 {
             dc_y_l: 0.0,
             dc_x_r: 0.0,
             dc_y_r: 0.0,
-            er_tap_l: 0,
-            er_tap_r: 0,
+            er_tap_l1: 0,
+            er_tap_l2: 0,
+            er_tap_r1: 0,
+            er_tap_r2: 0,
+            lfo1_c: 0.0,
+            lfo1_s: 0.0,
+            lfo1_dc: 0.0,
+            lfo1_ds: 0.0,
+            lfo2_c: 0.0,
+            lfo2_s: 0.0,
+            lfo2_dc: 0.0,
+            lfo2_ds: 0.0,
+            lfo_depth_samples: 0.0,
         }
     }
 
     pub fn init(&mut self, sample_rate_hz: f32) {
-        let sr = clamp_f32(sample_rate_hz, 22_050.0, 96_000.0);
+        let sr = clamp_f32(sample_rate_hz, 8_000.0, 192_000.0);
         let scale = sr / 48_000.0;
 
-        let mut prev_prime = 127usize;
+        let mut prev_prime = 61usize;
         for (i, &base_d) in FDN_BASE_DELAYS_48K.iter().enumerate() {
-            let scaled = (((base_d as f32) * scale) as usize).max(prev_prime + 2);
-            let p = next_prime(scaled).min(FDN_LINE_LEN - 64);
+            let scaled = (((base_d as f32) * scale) as usize)
+                .max(prev_prime + 2)
+                .min(FDN_MAX_SCALED_DELAY);
+            let p = next_prime(scaled);
             self.delays[i] = p;
             prev_prime = p;
             self.lines[i].fill(0.0);
         }
 
-        // Jot per-line RT60 feedback gains (`g_i = 10^(-3 * M_i / (RT60 * fs))`) -> uniform modal decay!
-        let inv_rt60_sr = 1.0 / (FDN_TARGET_RT60_S * sr);
+        // Jot (1991) per-line proportional RT60 gains & exact per-line 1-pole HF absorption:
+        // Solves `|(1 - b_i) / (1 - b_i * e^{-j*w_ref})| = 10^(-3 * tau_i * (1/T_HF - 1/T_DC))`
+        // so all 8 delay lines decay uniformly at BOTH DC (1.45s) and 8 kHz (0.48s) across all SRs!
+        let inv_sr = 1.0 / sr;
+        let inv_rt60_dc_sr = inv_sr / FDN_TARGET_RT60_DC_S;
+        let hf_rate_diff = (1.0 / FDN_TARGET_RT60_HF_S) - (1.0 / FDN_TARGET_RT60_DC_S);
+        let ref_hz = FDN_HF_REF_HZ.min(0.42 * sr);
+        let cos_w = fast_cos(TAU * ref_hz * inv_sr);
+
+        let compute_line_params = |delay_samples: usize| -> (f32, f32) {
+            let m = delay_samples as f32;
+            let g_dc = clamp_f32(fast_exp2(-THREE_LOG2_10 * m * inv_rt60_dc_sr), 0.1, 0.98);
+            let tau_s = m * inv_sr;
+            let r_hf = clamp_f32(fast_exp2(-THREE_LOG2_10 * tau_s * hf_rate_diff), 0.08, 0.98);
+            let r2 = r_hf * r_hf;
+            let c = (1.0 - r2 * cos_w) / (1.0 - r2);
+            let b = clamp_f32(c - fast_sqrt((c * c - 1.0).max(0.0)), 0.02, 0.95);
+            (g_dc, b)
+        };
+
         for i in 0..4 {
-            self.feedback_a[i] = clamp_f32(
-                fast_exp2(-THREE_LOG2_10 * (self.delays[i] as f32) * inv_rt60_sr),
-                0.1,
-                0.96,
-            );
-            self.feedback_b[i] = clamp_f32(
-                fast_exp2(-THREE_LOG2_10 * (self.delays[i + 4] as f32) * inv_rt60_sr),
-                0.1,
-                0.96,
-            );
+            let (ga, ba) = compute_line_params(self.delays[i]);
+            self.feedback_a[i] = ga;
+            self.damp_a[i] = ba;
+            self.one_minus_damp_a[i] = 1.0 - ba;
+
+            let (gb, bb) = compute_line_params(self.delays[i + 4]);
+            self.feedback_b[i] = gb;
+            self.damp_b[i] = bb;
+            self.one_minus_damp_b[i] = 1.0 - bb;
         }
 
-        // Sample-rate-invariant 1-pole HF absorption & 20 Hz DC blocker pole
-        self.damp_coeff = clamp_f32(fast_exp(-TAU * FDN_DAMP_CUTOFF_HZ / sr), 0.05, 0.92);
-        self.dc_r = clamp_f32(fast_exp(-TAU * FDN_DC_BLOCK_HZ / sr), 0.90, 0.9995);
+        // Sample-rate-invariant 30 Hz DC blocker pole (`y[n] = x[n] - x[n-1] + r * y[n-1]`)
+        self.dc_r = clamp_f32(fast_exp(-TAU * FDN_DC_BLOCK_HZ * inv_sr), 0.90, 0.9995);
 
         self.lp_state_a = [0.0; 4];
         self.lp_state_b = [0.0; 4];
@@ -114,8 +170,23 @@ impl HouseholderFdnReverb8 {
         self.dc_y_r = 0.0;
         self.write_pos = 0;
 
-        self.er_tap_l = ((528.0 * scale) as usize).clamp(64, FDN_LINE_LEN - 16);
-        self.er_tap_r = ((816.0 * scale) as usize).clamp(96, FDN_LINE_LEN - 16);
+        // Balanced stereo early reflections: L (11 ms, 19 ms) / R (13 ms, 17 ms) — 15 ms mean each!
+        self.er_tap_l1 = ((0.011 * sr) as usize).clamp(32, FDN_LINE_LEN - 32);
+        self.er_tap_l2 = ((0.019 * sr) as usize).clamp(48, FDN_LINE_LEN - 32);
+        self.er_tap_r1 = ((0.013 * sr) as usize).clamp(36, FDN_LINE_LEN - 32);
+        self.er_tap_r2 = ((0.017 * sr) as usize).clamp(44, FDN_LINE_LEN - 32);
+
+        // Quadrature LFO phasors at 0.67 Hz and 1.07 Hz stepped every 16 samples (±4 samples @ 48 kHz)
+        let sub_dt = 16.0 * inv_sr;
+        self.lfo1_c = 1.0;
+        self.lfo1_s = 0.0;
+        self.lfo1_dc = fast_cos(TAU * 0.67 * sub_dt);
+        self.lfo1_ds = fast_sin(TAU * 0.67 * sub_dt);
+        self.lfo2_c = 1.0;
+        self.lfo2_s = 0.0;
+        self.lfo2_dc = fast_cos(TAU * 1.07 * sub_dt);
+        self.lfo2_ds = fast_sin(TAU * 1.07 * sub_dt);
+        self.lfo_depth_samples = clamp_f32(4.0 * scale, 0.75, 16.0);
     }
 
     /// Returns the runtime-computed delay lengths (for verification / diagnostics).
@@ -124,9 +195,20 @@ impl HouseholderFdnReverb8 {
         self.delays
     }
 
+    /// Reads fractional delayed sample from `line` using linear interpolation for LFO modulation.
+    #[inline(always)]
+    fn read_modulated_line(line: &[f32; FDN_LINE_LEN], write_pos: usize, delay_f: f32) -> f32 {
+        let d_int = delay_f as usize;
+        let frac = delay_f - (d_int as f32);
+        let i0 = write_pos.wrapping_sub(d_int) & FDN_LINE_MASK;
+        let i1 = i0.wrapping_sub(1) & FDN_LINE_MASK;
+        let s0 = line[i0];
+        s0 + frac * (line[i1] - s0)
+    }
+
     /// Processes the 128-sample auxiliary reverb send buffer in 8 sub-quanta of 16 samples,
-    /// flushing subnormal/non-finite states every 16 samples and writing DC-blocked decorrelated
-    /// stereo wet audio into `wet_l` / `wet_r`.
+    /// sanitizing every FDN delay write so subnormals/NaN/Inf never enter or persist in delay lines,
+    /// and writing 30 Hz DC-blocked decorrelated stereo wet audio into `wet_l` / `wet_r`.
     pub fn process_quantum_128(
         &mut self,
         send_in: &[f32; AUDIO_QUANTUM_FRAMES],
@@ -141,9 +223,14 @@ impl HouseholderFdnReverb8 {
 
         let fb_a = F32x4::load_array(&self.feedback_a);
         let fb_b = F32x4::load_array(&self.feedback_b);
-        let damp = F32x4::splat(self.damp_coeff);
-        let one_minus_damp = F32x4::splat(1.0 - self.damp_coeff);
-        let in_scale = F32x4::splat(0.22);
+        let damp_a = F32x4::load_array(&self.damp_a);
+        let one_minus_damp_a = F32x4::load_array(&self.one_minus_damp_a);
+        let damp_b = F32x4::load_array(&self.damp_b);
+        let one_minus_damp_b = F32x4::load_array(&self.one_minus_damp_b);
+
+        // Orthogonal alternating input injection (`dot(in_scale, 1) == 0`) avoids exciting Householder λ=-1 mode
+        let in_scale_a = F32x4::new(0.22, -0.22, 0.22, -0.22);
+        let in_scale_b = F32x4::new(0.22, -0.22, 0.22, -0.22);
         let dc_r = self.dc_r;
 
         let mut lp_a = F32x4::load_array(&self.lp_state_a);
@@ -161,42 +248,83 @@ impl HouseholderFdnReverb8 {
         let signs_ra = F32x4::new(0.35, 0.35, -0.35, -0.35);
         let signs_rb = F32x4::new(-0.35, -0.35, 0.35, 0.35);
 
+        let d0 = self.delays[0];
+        let d1 = self.delays[1];
+        let d2 = self.delays[2];
+        let d3 = self.delays[3];
+        let d4_base = self.delays[4] as f32;
+        let d5_base = self.delays[5] as f32;
+        let d6_base = self.delays[6] as f32;
+        let d7_base = self.delays[7] as f32;
+        let lfo_depth = self.lfo_depth_samples;
+
+        let mut lfo1_c = self.lfo1_c;
+        let mut lfo1_s = self.lfo1_s;
+        let mut lfo2_c = self.lfo2_c;
+        let mut lfo2_s = self.lfo2_s;
+
         for sub in 0..8 {
+            // Advance quadrature LFOs once per 16 samples with 1-step Newton unit-circle renormalization
+            let nc1 = lfo1_c * self.lfo1_dc - lfo1_s * self.lfo1_ds;
+            let ns1 = lfo1_s * self.lfo1_dc + lfo1_c * self.lfo1_ds;
+            let ir1 = 1.5 - 0.5 * (nc1 * nc1 + ns1 * ns1);
+            lfo1_c = nc1 * ir1;
+            lfo1_s = ns1 * ir1;
+
+            let nc2 = lfo2_c * self.lfo2_dc - lfo2_s * self.lfo2_ds;
+            let ns2 = lfo2_s * self.lfo2_dc + lfo2_c * self.lfo2_ds;
+            let ir2 = 1.5 - 0.5 * (nc2 * nc2 + ns2 * ns2);
+            lfo2_c = nc2 * ir2;
+            lfo2_s = ns2 * ir2;
+
+            let d4_mod = d4_base + lfo_depth * lfo1_c;
+            let d5_mod = d5_base + lfo_depth * lfo1_s;
+            let d6_mod = d6_base + lfo_depth * lfo2_c;
+            let d7_mod = d7_base + lfo_depth * lfo2_s;
+
             let base_n = sub * 16;
             for s in 0..16 {
                 let n = base_n + s;
                 let w = self.write_pos;
                 let raw_in = sanitize_scalar(send_in[n]);
-                // Input DC blocker prevents DC offsets from exciting the Householder λ=-1 infrasonic mode
+                // Input 30 Hz DC blocker eliminates DC offset excitation
                 let x_in = raw_in - dc_in_x + dc_r * dc_in_y;
                 dc_in_x = raw_in;
                 dc_in_y = x_in;
 
                 let y_a = F32x4::new(
-                    self.lines[0][(w.wrapping_sub(self.delays[0])) & FDN_LINE_MASK],
-                    self.lines[1][(w.wrapping_sub(self.delays[1])) & FDN_LINE_MASK],
-                    self.lines[2][(w.wrapping_sub(self.delays[2])) & FDN_LINE_MASK],
-                    self.lines[3][(w.wrapping_sub(self.delays[3])) & FDN_LINE_MASK],
+                    self.lines[0][w.wrapping_sub(d0) & FDN_LINE_MASK],
+                    self.lines[1][w.wrapping_sub(d1) & FDN_LINE_MASK],
+                    self.lines[2][w.wrapping_sub(d2) & FDN_LINE_MASK],
+                    self.lines[3][w.wrapping_sub(d3) & FDN_LINE_MASK],
                 );
                 let y_b = F32x4::new(
-                    self.lines[4][(w.wrapping_sub(self.delays[4])) & FDN_LINE_MASK],
-                    self.lines[5][(w.wrapping_sub(self.delays[5])) & FDN_LINE_MASK],
-                    self.lines[6][(w.wrapping_sub(self.delays[6])) & FDN_LINE_MASK],
-                    self.lines[7][(w.wrapping_sub(self.delays[7])) & FDN_LINE_MASK],
+                    Self::read_modulated_line(&self.lines[4], w, d4_mod),
+                    Self::read_modulated_line(&self.lines[5], w, d5_mod),
+                    Self::read_modulated_line(&self.lines[6], w, d6_mod),
+                    Self::read_modulated_line(&self.lines[7], w, d7_mod),
                 );
 
-                // Sample-rate-invariant 1-pole HF room absorption per delay line
-                lp_a = y_a.mul(one_minus_damp).add(lp_a.mul(damp));
-                lp_b = y_b.mul(one_minus_damp).add(lp_b.mul(damp));
+                // Jot per-line proportional 1-pole HF room absorption
+                lp_a = y_a.mul(one_minus_damp_a).add(lp_a.mul(damp_a));
+                lp_b = y_b.mul(one_minus_damp_b).add(lp_b.mul(damp_b));
 
                 // 8x8 Orthogonal Householder reflection: `H_8 * v = v - (2/8) * sum(v)`
                 let two_over_n_sum = (lp_a.horizontal_sum() + lp_b.horizontal_sum()) * 0.25;
                 let reflect = F32x4::splat(two_over_n_sum);
-                let inj = F32x4::splat(x_in).mul(in_scale);
+                let x_vec = F32x4::splat(x_in);
 
-                // Per-line Jot RT60 feedback scaling; subnormals flushed at 16-sample boundary below.
-                let next_a = lp_a.sub(reflect).mul(fb_a).add(inj);
-                let next_b = lp_b.sub(reflect).mul(fb_b).add(inj);
+                // Sanitize BEFORE storing into `self.lines` so zero subnormals ever enter delay lines!
+                let next_a = lp_a
+                    .sub(reflect)
+                    .mul(fb_a)
+                    .add(x_vec.mul(in_scale_a))
+                    .sanitize();
+                let next_b = lp_b
+                    .sub(reflect)
+                    .mul(fb_b)
+                    .add(x_vec.mul(in_scale_b))
+                    .sanitize();
 
                 let na = next_a.to_array();
                 let nb = next_b.to_array();
@@ -209,14 +337,18 @@ impl HouseholderFdnReverb8 {
                 self.lines[6][w] = nb[2];
                 self.lines[7][w] = nb[3];
 
-                // Early reflections (Haas precedence zone 11ms / 17ms) + Late diffuse FDN tail
-                let er_l = self.lines[0][(w.wrapping_sub(self.er_tap_l)) & FDN_LINE_MASK] * 0.25;
-                let er_r = self.lines[1][(w.wrapping_sub(self.er_tap_r)) & FDN_LINE_MASK] * 0.25;
+                // Balanced stereo early reflections: L (11/19 ms) & R (13/17 ms) -> symmetric 15 ms mean
+                let er_l = (self.lines[0][w.wrapping_sub(self.er_tap_l1) & FDN_LINE_MASK]
+                    + self.lines[2][w.wrapping_sub(self.er_tap_l2) & FDN_LINE_MASK])
+                    * 0.14;
+                let er_r = (-self.lines[1][w.wrapping_sub(self.er_tap_r1) & FDN_LINE_MASK]
+                    - self.lines[3][w.wrapping_sub(self.er_tap_r2) & FDN_LINE_MASK])
+                    * 0.14;
 
                 let raw_l = er_l + y_a.mul(signs_la).add(y_b.mul(signs_lb)).horizontal_sum();
                 let raw_r = er_r + y_a.mul(signs_ra).add(y_b.mul(signs_rb)).horizontal_sum();
 
-                // 1st-order 20 Hz DC blocker: `y[n] = x[n] - x[n-1] + r * y[n-1]`
+                // 1st-order 30 Hz output DC blocker: `y[n] = x[n] - x[n-1] + r * y[n-1]`
                 let blk_l = raw_l - dc_x_l + dc_r * dc_y_l;
                 dc_x_l = raw_l;
                 dc_y_l = blk_l;
@@ -250,11 +382,15 @@ impl HouseholderFdnReverb8 {
         self.dc_y_l = dc_y_l;
         self.dc_x_r = dc_x_r;
         self.dc_y_r = dc_y_r;
+        self.lfo1_c = lfo1_c;
+        self.lfo1_s = lfo1_s;
+        self.lfo2_c = lfo2_c;
+        self.lfo2_s = lfo2_s;
     }
 }
 
-/// 5-Bus Priority Mixer (`P0 Dialogue > P1 Critical > P2 Combat > P3 Music > P4 Ambience`)
-/// with Broadband Ducking (`P0+P1 -> P3, P4`) and Dynamic `2.4 kHz` Spectral Carving (`P0 -> P2`).
+/// 5-Bus + Dedicated Master Priority Mixer (`P0 Dialogue > P1 Critical > P2 Combat > P3 Music > P4 Ambience`)
+/// with Dirty-Gated Broadband Ducking (`P0+P1 -> P3, P4`) and Dynamic `2.4 kHz` Spectral Carving (`P0 -> P2`).
 #[repr(C, align(64))]
 pub struct PriorityBusMixer5 {
     pub bus_l: [[f32; AUDIO_QUANTUM_FRAMES]; NUM_MIX_BUSES],
@@ -262,6 +398,8 @@ pub struct PriorityBusMixer5 {
     pub reverb_send: [f32; AUDIO_QUANTUM_FRAMES],
     pub bus_gain_curr: [f32; NUM_MIX_BUSES],
     pub bus_gain_target: [f32; NUM_MIX_BUSES],
+    pub master_gain_curr: f32,
+    pub master_gain_target: f32,
     duck_env_broadband: f32,
     duck_env_dialogue: f32,
     broad_attack_coeff: f32,
@@ -281,6 +419,8 @@ impl PriorityBusMixer5 {
             reverb_send: [0.0; AUDIO_QUANTUM_FRAMES],
             bus_gain_curr: [0.0; NUM_MIX_BUSES],
             bus_gain_target: [0.0; NUM_MIX_BUSES],
+            master_gain_curr: 0.0,
+            master_gain_target: 0.0,
             duck_env_broadband: 0.0,
             duck_env_dialogue: 0.0,
             broad_attack_coeff: 0.0,
@@ -293,10 +433,12 @@ impl PriorityBusMixer5 {
     }
 
     pub fn init(&mut self, sample_rate_hz: f32) {
-        let sr = clamp_f32(sample_rate_hz, 22_050.0, 96_000.0);
+        let sr = clamp_f32(sample_rate_hz, 8_000.0, 192_000.0);
         self.inv_sample_rate = 1.0 / sr;
         self.bus_gain_curr = [1.0; NUM_MIX_BUSES];
         self.bus_gain_target = [1.0; NUM_MIX_BUSES];
+        self.master_gain_curr = 1.0;
+        self.master_gain_target = 1.0;
         self.duck_env_broadband = 0.0;
         self.duck_env_dialogue = 0.0;
         // Broadband ducking: Attack = 50 ms, Release = 800 ms
@@ -320,19 +462,25 @@ impl PriorityBusMixer5 {
         self.reverb_send.fill(0.0);
     }
 
+    /// Sets target linear gain for an individual mix bus (`0..=4`) or dedicated Master (`AUDIO_BUS_MASTER = 5`).
+    /// Setting Master never overwrites individual bus gains `0..=4`, preserving mix balance on mute/unmute!
     #[inline]
     pub fn set_bus_gain(&mut self, bus_id: u8, gain_linear: f32) {
+        if !gain_linear.is_finite() {
+            return;
+        }
+        let g = clamp_f32(gain_linear, 0.0, 2.0);
         let idx = bus_id as usize;
-        if idx < NUM_MIX_BUSES && gain_linear.is_finite() {
-            self.bus_gain_target[idx] = clamp_f32(gain_linear, 0.0, 2.0);
-        } else if bus_id == 5 && gain_linear.is_finite() {
-            let g = clamp_f32(gain_linear, 0.0, 2.0);
-            self.bus_gain_target.fill(g);
+        if idx < NUM_MIX_BUSES {
+            self.bus_gain_target[idx] = g;
+        } else if bus_id == AUDIO_BUS_MASTER {
+            self.master_gain_target = g;
         }
     }
 
     /// Mixes all 5 priority buses + stereo FDN reverb into `mix_l` / `mix_r` with sample-accurate
-    /// fader smoothing, `-7.5 dB` Music/Ambience ducking, and `-4.5 dB @ 2.4 kHz` Combat spectral carving.
+    /// fader smoothing, `-7.5 dB` Music/Ambience ducking, `-4.5 dB @ 2.4 kHz` Combat spectral carving,
+    /// and post-sum dedicated Master fader scaling (exact `0.0` output when Master is muted!).
     pub fn mix_down_quantum(
         &mut self,
         reverb_wet_l: &[f32; AUDIO_QUANTUM_FRAMES],
@@ -345,19 +493,26 @@ impl PriorityBusMixer5 {
         for (b, slot) in dg.iter_mut().enumerate() {
             *slot = (self.bus_gain_target[b] - self.bus_gain_curr[b]) * inv_n;
         }
+        let dmg = (self.master_gain_target - self.master_gain_curr) * inv_n;
 
         let mut g0 = self.bus_gain_curr[0]; // P0 Dialogue
         let mut g1 = self.bus_gain_curr[1]; // P1 Critical
         let mut g2 = self.bus_gain_curr[2]; // P2 Combat
         let mut g3 = self.bus_gain_curr[3]; // P3 Music
         let mut g4 = self.bus_gain_curr[4]; // P4 Ambience
+        let mut mg = self.master_gain_curr; // Master (scales buses + reverb wet)
 
         for sub in 0..8 {
-            // Update Combat 2.4 kHz spectral-carving bell notch every 16 samples from Dialogue envelope
-            let vo_drive = clamp_f32(self.duck_env_dialogue * 4.0, 0.0, 1.0);
+            // Dirty-gated Combat 2.4 kHz spectral-carving bell update every 16 samples
+            let vo_drive = if self.duck_env_dialogue > 1.0e-6 {
+                clamp_f32(self.duck_env_dialogue * 4.0, 0.0, 1.0)
+            } else {
+                0.0
+            };
             let notch_db = -4.5 * vo_drive;
             self.combat_notch_svf
                 .set_bell(2400.0, 1.2, notch_db, self.inv_sample_rate);
+            let notch_active = self.combat_notch_svf.is_active();
 
             let base_n = sub * 16;
             for s in 0..16 {
@@ -367,6 +522,7 @@ impl PriorityBusMixer5 {
                 g2 += dg[2];
                 g3 += dg[3];
                 g4 += dg[4];
+                mg += dmg;
 
                 let p0_l = self.bus_l[0][n] * g0;
                 let p0_r = self.bus_r[0][n] * g0;
@@ -391,36 +547,59 @@ impl PriorityBusMixer5 {
                 };
                 self.duck_env_broadband += br_c * (pri_peak - self.duck_env_broadband);
 
-                // Ducking factor: up to -7.5 dB (0.4217 linear) on Music (P3) and Ambience (P4)
-                let duck_amt = clamp_f32(self.duck_env_broadband * 3.0, 0.0, 1.0);
-                let duck_gain = db_to_linear(-7.5 * duck_amt);
+                // Dirty-gated broadband ducking: skip `db_to_linear` when `duck_env_broadband < 1e-6`!
+                let duck_gain = if self.duck_env_broadband > 1.0e-6 {
+                    let duck_amt = clamp_f32(self.duck_env_broadband * 3.0, 0.0, 1.0);
+                    db_to_linear(-7.5 * duck_amt)
+                } else {
+                    1.0
+                };
 
-                // Apply dynamic 2.4 kHz vocal-presence notch to P2 Combat bus
+                // Apply dynamic 2.4 kHz vocal-presence notch to P2 Combat bus (bypassed when unity & idle)
                 let raw_c_l = self.bus_l[2][n] * g2;
                 let raw_c_r = self.bus_r[2][n] * g2;
-                let (p2_l, p2_r) = self
-                    .combat_notch_svf
-                    .process_stereo_sample(raw_c_l, raw_c_r);
+                let (p2_l, p2_r) = if notch_active {
+                    self.combat_notch_svf
+                        .process_stereo_sample(raw_c_l, raw_c_r)
+                } else {
+                    (raw_c_l, raw_c_r)
+                };
 
                 let p3_l = self.bus_l[3][n] * g3 * duck_gain;
                 let p3_r = self.bus_r[3][n] * g3 * duck_gain;
                 let p4_l = self.bus_l[4][n] * g4 * duck_gain;
                 let p4_r = self.bus_r[4][n] * g4 * duck_gain;
 
-                mix_l[n] = p0_l + p1_l + p2_l + p3_l + p4_l + reverb_wet_l[n];
-                mix_r[n] = p0_r + p1_r + p2_r + p3_r + p4_r + reverb_wet_r[n];
+                mix_l[n] = (p0_l + p1_l + p2_l + p3_l + p4_l + reverb_wet_l[n]) * mg;
+                mix_r[n] = (p0_r + p1_r + p2_r + p3_r + p4_r + reverb_wet_r[n]) * mg;
             }
-            self.combat_notch_svf.sanitize_states();
+            if notch_active {
+                self.combat_notch_svf.sanitize_states();
+            }
         }
 
-        self.duck_env_dialogue = sanitize_scalar(self.duck_env_dialogue);
-        self.duck_env_broadband = sanitize_scalar(self.duck_env_broadband);
+        self.duck_env_dialogue = if self.duck_env_dialogue < 1.0e-7 {
+            0.0
+        } else {
+            sanitize_scalar(self.duck_env_dialogue)
+        };
+        self.duck_env_broadband = if self.duck_env_broadband < 1.0e-7 {
+            0.0
+        } else {
+            sanitize_scalar(self.duck_env_broadband)
+        };
         self.bus_gain_curr = self.bus_gain_target;
+        self.master_gain_curr = self.master_gain_target;
     }
 }
 
-const MAX_LOOKAHEAD_SAMPLES: usize = 256;
+/// Power-of-two lookahead ring size (`512` covers `1.5 ms @ 192 kHz = 288` samples with headroom).
+const MAX_LOOKAHEAD_SAMPLES: usize = 512;
 const LOOKAHEAD_BUF_MASK: usize = MAX_LOOKAHEAD_SAMPLES - 1;
+
+/// Mirrored ring size (`16 * 2 = 32`) for contiguous 12-tap ITU-R BS.1770-4 SIMD loads without shifts.
+const TP_HIST_RING: usize = 16;
+const TP_HIST_MASK: usize = TP_HIST_RING - 1;
 
 /// True Ceiling = `-0.30 dBFS` (`10^(-0.30 / 20) = 0.966050879`), preventing DAC/Opus inter-sample overs.
 pub const LIMITER_CEILING_LINEAR: f32 = 0.966_050_88;
@@ -431,35 +610,111 @@ const LIMITER_KNEE_END_LINEAR: f32 =
     LIMITER_KNEE_START_LINEAR + 2.0 * (LIMITER_CEILING_LINEAR - LIMITER_KNEE_START_LINEAR);
 const LIMITER_INV_KNEE_WIDTH: f32 = 1.0 / (LIMITER_KNEE_END_LINEAR - LIMITER_KNEE_START_LINEAR);
 
-/// 4× true-peak oversampling estimator on 4 consecutive samples `(x0, x1, x2, x3)`.
-/// Combines sample peaks with unity-DC half-sample sinc (`[-0.11, 0.61, 0.61, -0.11]`, catching `fs/4`
-/// inter-sample overs at `1.44x >= sqrt(2)`) and cubic Hermite quarter-sample taps (`t = 0.25, 0.75`).
+/// ITU-R BS.1770-4 48-tap 4× polyphase Kaiser-windowed sinc FIR (`beta = 3.5, fc = 0.50`,
+/// DC-normalized to exact `1.0000000` per phase). Evaluates `t = +0.25, +0.50, +0.75` between
+/// `x[n-6]` and `x[n-5]` in 3 `F32x4` SIMD MACs per phase (`< 0.02 dB` error up to `0.40 * fs`).
+const TP_P25_0: [f32; 4] = [-0.010_843_6, 0.023_199_3, -0.043_926_9, 0.081_226_4];
+const TP_P25_1: [f32; 4] = [-0.169_629_1, 0.902_288_3, 0.294_655_9, -0.113_773_1];
+const TP_P25_2: [f32; 4] = [0.059_531_4, -0.032_205_3, 0.016_225_0, -0.006_748_3];
+
+const TP_P50_0: [f32; 4] = [-0.012_256_4, 0.027_612_4, -0.053_368_5, 0.098_338_0];
+const TP_P50_1: [f32; 4] = [-0.194_602_8, 0.634_277_3, 0.634_277_3, -0.194_602_8];
+const TP_P50_2: [f32; 4] = [0.098_338_0, -0.053_368_5, 0.027_612_4, -0.012_256_4];
+
+const TP_P75_0: [f32; 4] = [-0.006_748_3, 0.016_225_0, -0.032_205_3, 0.059_531_4];
+const TP_P75_1: [f32; 4] = [-0.113_773_1, 0.294_655_9, 0.902_288_3, -0.169_629_1];
+const TP_P75_2: [f32; 4] = [0.081_226_4, -0.043_926_9, 0.023_199_3, -0.010_843_6];
+
+/// Parabolic 3-point extremum refinement on 3 consecutive 4× oversampled points `(a, b, c)`.
+/// Captures worst-case inter-tap true peaks (such as `fs/2.5` landing halfway between `t=0.50`
+/// and `t=0.75`) to `< 0.03 dB` without ever boosting flat DC or monotonic ramps.
 #[inline(always)]
-fn estimate_true_peak_4x(h: &[f32; 4]) -> f32 {
-    let x0 = h[0];
-    let x1 = h[1];
-    let x2 = h[2];
-    let x3 = h[3];
-    let p50 = -0.11 * (x0 + x3) + 0.61 * (x1 + x2);
-    let p25 = -0.070_312_5 * x0 + 0.867_187_5 * x1 + 0.226_562_5 * x2 - 0.023_437_5 * x3;
-    let p75 = -0.023_437_5 * x0 + 0.226_562_5 * x1 + 0.867_187_5 * x2 - 0.070_312_5 * x3;
-    x3.abs()
-        .max(x2.abs())
-        .max(p50.abs())
-        .max(p25.abs())
-        .max(p75.abs())
+fn parabolic_extremum_abs(a: f32, b: f32, c: f32) -> f32 {
+    let d1 = b - a;
+    let d2 = b - c;
+    let curv = a - 2.0 * b + c;
+    if d1 * d2 >= 0.0 && b * curv < 0.0 {
+        let diff = c - a;
+        if diff.abs() <= 2.0 * curv.abs() {
+            let vertex = b - (diff * diff) / (8.0 * curv);
+            return vertex.abs().max(b.abs());
+        }
+    }
+    b.abs()
 }
 
-/// `1.50 ms` (`72 samples` @ 48 kHz) Lookahead 4× True-Peak Soft-Knee Brickwall Limiter using an
-/// **$O(1)$ Two-Block (van Herk / Gil-Werman) Sliding-Window Maximum** spanning `[w - delay ..= w]`.
+/// Evaluates 4× polyphase true peak with 4-phase parabolic inter-tap refinement on 12 contiguous
+/// oldest->newest samples `hist[start..start+12]` using `F32x4` SIMD FMAs.
+#[inline(always)]
+fn estimate_true_peak_4x_simd(
+    hist_mirrored: &[f32; TP_HIST_RING * 2],
+    start: usize,
+    prev_p75: &mut f32,
+) -> f32 {
+    let v0 = F32x4::new(
+        hist_mirrored[start],
+        hist_mirrored[start + 1],
+        hist_mirrored[start + 2],
+        hist_mirrored[start + 3],
+    );
+    let v1 = F32x4::new(
+        hist_mirrored[start + 4],
+        hist_mirrored[start + 5],
+        hist_mirrored[start + 6],
+        hist_mirrored[start + 7],
+    );
+    let v2 = F32x4::new(
+        hist_mirrored[start + 8],
+        hist_mirrored[start + 9],
+        hist_mirrored[start + 10],
+        hist_mirrored[start + 11],
+    );
+
+    let p25 = v0
+        .mul(F32x4::load_array(&TP_P25_0))
+        .add(v1.mul(F32x4::load_array(&TP_P25_1)))
+        .add(v2.mul(F32x4::load_array(&TP_P25_2)))
+        .horizontal_sum();
+    let p50 = v0
+        .mul(F32x4::load_array(&TP_P50_0))
+        .add(v1.mul(F32x4::load_array(&TP_P50_1)))
+        .add(v2.mul(F32x4::load_array(&TP_P50_2)))
+        .horizontal_sum();
+    let p75 = v0
+        .mul(F32x4::load_array(&TP_P75_0))
+        .add(v1.mul(F32x4::load_array(&TP_P75_1)))
+        .add(v2.mul(F32x4::load_array(&TP_P75_2)))
+        .horizontal_sum();
+
+    let s0 = hist_mirrored[start + 5];
+    let s1 = hist_mirrored[start + 6];
+    let s_new = hist_mirrored[start + 11].abs();
+    let prev = *prev_p75;
+    *prev_p75 = p75;
+
+    s0.abs()
+        .max(s1.abs())
+        .max(s_new)
+        .max(parabolic_extremum_abs(prev, s0, p25))
+        .max(parabolic_extremum_abs(s0, p25, p50))
+        .max(parabolic_extremum_abs(p25, p50, p75))
+        .max(parabolic_extremum_abs(p50, p75, s1))
+}
+
+/// `1.50 ms` (`72` @ 48 kHz, `144` @ 96 kHz, `288` @ 192 kHz) Lookahead ITU-R BS.1770-4
+/// 4× True-Peak Soft-Knee Brickwall Limiter using an **$O(1)$ Two-Block (van Herk / Gil-Werman)
+/// Sliding-Window Maximum** spanning `[w - delay ..= w]`.
 #[repr(C, align(64))]
 pub struct LookaheadBrickwallLimiter {
     delay_l: [f32; MAX_LOOKAHEAD_SAMPLES],
     delay_r: [f32; MAX_LOOKAHEAD_SAMPLES],
     peak_ring: [f32; MAX_LOOKAHEAD_SAMPLES],
     prefix_max: [f32; MAX_LOOKAHEAD_SAMPLES],
-    hist_l: [f32; 4],
-    hist_r: [f32; 4],
+    hist_l: [f32; TP_HIST_RING * 2],
+    hist_r: [f32; TP_HIST_RING * 2],
+    prev_p75_l: f32,
+    prev_p75_r: f32,
+    hist_write_idx: usize,
     delay_len: usize,
     window_len: usize, // `delay_len + 1`, so `read_idx = w - delay_len` is strictly inside the window!
     write_idx: usize,
@@ -480,8 +735,11 @@ impl LookaheadBrickwallLimiter {
             delay_r: [0.0; MAX_LOOKAHEAD_SAMPLES],
             peak_ring: [0.0; MAX_LOOKAHEAD_SAMPLES],
             prefix_max: [0.0; MAX_LOOKAHEAD_SAMPLES],
-            hist_l: [0.0; 4],
-            hist_r: [0.0; 4],
+            hist_l: [0.0; TP_HIST_RING * 2],
+            hist_r: [0.0; TP_HIST_RING * 2],
+            prev_p75_l: 0.0,
+            prev_p75_r: 0.0,
+            hist_write_idx: 0,
             delay_len: 0,
             window_len: 0,
             write_idx: 0,
@@ -496,19 +754,24 @@ impl LookaheadBrickwallLimiter {
     }
 
     pub fn init(&mut self, sample_rate_hz: f32) {
-        let sr = clamp_f32(sample_rate_hz, 22_050.0, 96_000.0);
-        // Exact 1.50 ms lookahead delay (`72` samples @ 48 kHz, `144` @ 96 kHz)
-        let delay = (((0.0015 * sr) + 0.5) as usize).clamp(16, 192);
+        let sr = clamp_f32(sample_rate_hz, 8_000.0, 192_000.0);
+        // Exact 1.50 ms lookahead delay (`12` @ 8 kHz, `72` @ 48 kHz, `144` @ 96 kHz, `288` @ 192 kHz)
+        let delay = (((0.0015 * sr) + 0.5) as usize).clamp(12, 384);
         self.delay_len = delay;
         // Sliding max covers `[w - delay ..= w]` (`delay + 1` samples), strictly including `read_idx`!
         self.window_len = delay + 1;
-        self.inv_lookahead = 1.0 / (delay as f32);
+        // Account for 6-sample polyphase FIR group delay so gain reaches `target_g` BEFORE ISP exits delay line
+        let eff_lookahead = delay.saturating_sub(6).max(6);
+        self.inv_lookahead = 1.0 / (eff_lookahead as f32);
         self.delay_l.fill(0.0);
         self.delay_r.fill(0.0);
         self.peak_ring.fill(0.0);
         self.prefix_max.fill(0.0);
-        self.hist_l = [0.0; 4];
-        self.hist_r = [0.0; 4];
+        self.hist_l.fill(0.0);
+        self.hist_r.fill(0.0);
+        self.prev_p75_l = 0.0;
+        self.prev_p75_r = 0.0;
+        self.hist_write_idx = 0;
         self.write_idx = 0;
         self.block_pos = 0;
         self.curr_block_max = 0.0;
@@ -565,19 +828,19 @@ impl LookaheadBrickwallLimiter {
             let xl = sanitize_scalar(in_l[n]);
             let xr = sanitize_scalar(in_r[n]);
 
-            // Shift 4-sample true-peak oversampling history
-            self.hist_l[0] = self.hist_l[1];
-            self.hist_l[1] = self.hist_l[2];
-            self.hist_l[2] = self.hist_l[3];
-            self.hist_l[3] = xl;
-
-            self.hist_r[0] = self.hist_r[1];
-            self.hist_r[1] = self.hist_r[2];
-            self.hist_r[2] = self.hist_r[3];
-            self.hist_r[3] = xr;
+            // Write into mirrored 16-sample history ring so `[h + 5 .. h + 17]` is contiguous oldest->newest
+            let hw = self.hist_write_idx;
+            self.hist_l[hw] = xl;
+            self.hist_l[hw + TP_HIST_RING] = xl;
+            self.hist_r[hw] = xr;
+            self.hist_r[hw + TP_HIST_RING] = xr;
+            let hist_start = hw + 5;
+            self.hist_write_idx = (hw + 1) & TP_HIST_MASK;
 
             let inst_peak =
-                estimate_true_peak_4x(&self.hist_l).max(estimate_true_peak_4x(&self.hist_r));
+                estimate_true_peak_4x_simd(&self.hist_l, hist_start, &mut self.prev_p75_l).max(
+                    estimate_true_peak_4x_simd(&self.hist_r, hist_start, &mut self.prev_p75_r),
+                );
 
             let w = self.write_idx;
             let read_idx = (w.wrapping_sub(delay)) & LOOKAHEAD_BUF_MASK;
@@ -619,16 +882,16 @@ impl LookaheadBrickwallLimiter {
             }
             self.write_idx = (w + 1) & LOOKAHEAD_BUF_MASK;
 
-            // Lookahead gain envelope with adaptive dual-stage release
+            // Lookahead gain envelope with smooth program-dependent dual-stage release toward `target_g`
             let target_g = Self::compute_target_gain(window_peak);
             if target_g < self.slow_env {
                 self.slow_env = target_g + self.slow_rel_coeff * (self.slow_env - target_g);
             } else {
-                self.slow_env = 1.0 - self.slow_rel_coeff * (1.0 - self.slow_env);
+                self.slow_env = target_g - self.slow_rel_coeff * (target_g - self.slow_env);
             }
 
             if target_g < self.gain_smooth {
-                // Linear attack slope bounded by lookahead distance guarantees arrival before peak hits `delayed`
+                // Linear attack slope bounded by effective lookahead guarantees arrival before peak hits `delayed`
                 let max_step = (1.0 - target_g) * self.inv_lookahead + 0.002;
                 let next_g = self.gain_smooth - max_step;
                 self.gain_smooth = if next_g > target_g { next_g } else { target_g };
@@ -672,6 +935,8 @@ impl LookaheadBrickwallLimiter {
             }
         }
 
+        self.prev_p75_l = sanitize_scalar(self.prev_p75_l);
+        self.prev_p75_r = sanitize_scalar(self.prev_p75_r);
         self.gain_smooth = sanitize_scalar(self.gain_smooth).clamp(0.0001, 1.0);
         self.slow_env = sanitize_scalar(self.slow_env).clamp(0.0001, 1.0);
         (max_out_l, max_out_r)

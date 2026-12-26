@@ -48,6 +48,9 @@ export async function fetchAudioDspWasmBytes(source: AudioDspWasmSource): Promis
     typeof (source as Promise<Response>).then === 'function'
   ) {
     const resolved = await (source as Response | Promise<Response>);
+    if (!resolved.ok) {
+      throw new Error(`Failed to load audio DSP Wasm Response: HTTP ${resolved.status}`);
+    }
     return resolved.clone().arrayBuffer();
   }
 
@@ -67,30 +70,24 @@ export async function fetchAudioDspWasmBytes(source: AudioDspWasmSource): Promis
  * Compiles `engine_audio_dsp.wasm` off the real-time audio thread (`Main` or `Worker`)
  * into a structured-cloneable `WebAssembly.Module` ready for `workletNode.port.postMessage`.
  *
- * Uses `WebAssembly.compileStreaming` for URLs/`Response`s and `WebAssembly.compile` for raw bytes.
+ * Uses `WebAssembly.compileStreaming` for URLs/`Response`s and always consumes clones of caller
+ * `Response` objects so a subsequent Safari `DataCloneError` fallback (`fetchAudioDspWasmBytes`)
+ * never fails with `Response body is already used`.
  */
 export async function compileAudioDspModule(
   source: AudioDspWasmSource,
 ): Promise<WebAssembly.Module> {
   if (typeof source === 'string' || source instanceof URL) {
-    const respPromise = fetch(source.toString());
-    if (typeof WebAssembly.compileStreaming === 'function') {
-      try {
-        return await WebAssembly.compileStreaming(respPromise.then((r) => r.clone()));
-      } catch {
-        // Fallback when dev server serves `.wasm` without `application/wasm` MIME header
-        const resp = await respPromise;
-        if (!resp.ok) {
-          throw new Error(
-            `Failed to fetch audio DSP Wasm ${source.toString()}: HTTP ${resp.status}`,
-          );
-        }
-        return WebAssembly.compile(await resp.arrayBuffer());
-      }
-    }
-    const resp = await respPromise;
+    const resp = await fetch(source.toString());
     if (!resp.ok) {
       throw new Error(`Failed to fetch audio DSP Wasm ${source.toString()}: HTTP ${resp.status}`);
+    }
+    if (typeof WebAssembly.compileStreaming === 'function') {
+      try {
+        return await WebAssembly.compileStreaming(resp.clone());
+      } catch {
+        // Fallback when dev server serves `.wasm` without `application/wasm` MIME header
+      }
     }
     return WebAssembly.compile(await resp.arrayBuffer());
   }
@@ -100,14 +97,17 @@ export async function compileAudioDspModule(
     typeof (source as Promise<Response>).then === 'function'
   ) {
     const resolved = await (source as Response | Promise<Response>);
+    if (!resolved.ok) {
+      throw new Error(`Failed to load audio DSP Wasm Response: HTTP ${resolved.status}`);
+    }
     if (typeof WebAssembly.compileStreaming === 'function') {
       try {
         return await WebAssembly.compileStreaming(resolved.clone());
       } catch {
-        return WebAssembly.compile(await resolved.arrayBuffer());
+        // Always consume a clone so caller's Response remains readable for Safari fallback!
       }
     }
-    return WebAssembly.compile(await resolved.arrayBuffer());
+    return WebAssembly.compile(await resolved.clone().arrayBuffer());
   }
 
   return WebAssembly.compile(source as BufferSource);

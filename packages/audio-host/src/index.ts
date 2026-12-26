@@ -9,6 +9,10 @@ import {
 import {
   DEFAULT_SLAB_CAPACITY_BYTES,
   DEFAULT_USER_SLAB_START_OFFSET,
+  IMA_ADPCM_BLOCK_BYTES_CONST,
+  IMA_ADPCM_BLOCK_FRAMES_CONST,
+  MAX_USER_ASSET_ID,
+  MIN_USER_ASSET_ID,
   PcmBankUploader,
   type UploadedAudioBankHandle,
   supportsWebCodecsOpusDecoder,
@@ -24,6 +28,7 @@ import {
   f32ToU32Bits,
   readSabAudioTelemetry,
   u32BitsToF32,
+  validateAudioSpscRingSab,
 } from './transports';
 import {
   type AudioDspWasmExports,
@@ -38,12 +43,20 @@ import {
   AUDIO_WORKLET_PROCESSOR_SOURCE,
   ENGINE_AUDIO_WORKLET_PROCESSOR_NAME,
   EngineAudioWorkletKernel,
+  PCM_CHUNK_ACK_OFFSET_WORDS,
+  PCM_CHUNK_ACK_OK,
+  PCM_CHUNK_ACK_REJECTED,
   PCM_CHUNK_HEADER_BYTES,
   PCM_CHUNK_MAX_PAYLOAD_BYTES,
+  PCM_CHUNK_TOKEN_OFFSET_WORDS,
   PCM_CHUNK_TOTAL_BYTES,
   PCM_CHUNK_TRANSFER_MAGIC,
+  type WorkletControlMessage,
+  type WorkletDspErrorMessage,
   type WorkletDspReadyMessage,
   type WorkletInitMessage,
+  type WorkletShutdownMessage,
+  type WorkletSuspendedMessage,
   createAudioWorkletModuleBlobUrl,
 } from './worklet-processor';
 
@@ -51,7 +64,7 @@ export const AUDIO_WORKLET_MODULE_URL: string = workletEntryUrl;
 
 export interface AudioEngineHostOptions {
   wasmUrlOrSource: AudioDspWasmSource;
-  /** Optional explicit AudioContext sample rate; omit to use the OS/hardware native sample rate. */
+  /** Optional explicit AudioContext sample rate; omit to use the OS/hardware native sample rate (`8..192 kHz`). */
   sampleRate?: number;
   latencyHint?: AudioContextLatencyCategory | number;
   forceTransferableFallback?: boolean;
@@ -68,8 +81,8 @@ export interface AudioEngineHostOptions {
  * - Loads the CSP-safe Vite 8 bundled `worklet-entry.ts?worker&url` ES module (zero `blob:` URLs).
  * - Automatically selects Mode A (`65,792 B` `SharedArrayBuffer` SPSC ring) when `crossOriginIsolated`
  *   is active, or gracefully falls back to Mode B (`4 × 4,160 B` Zero-GC Transferable `ArrayBuffer` pool).
- * - Awaits deterministic `DSP_READY` handshake and synchronizes `PcmBankUploader`'s slab base offset.
- * - Exposes read-only `readTelemetry()` on Main Thread so Mode A SPSC single-producer ownership stays intact.
+ * - Fail-fast `DSP_READY` / `DSP_ERROR` / timeout handshake (never returns a silently dead host!).
+ * - Syncs autoplay-suspended state to transport & worklet and cleanly terminates `process()` via `SHUTDOWN`.
  */
 export class AudioEngineHost {
   public readonly context: AudioContext;
@@ -81,6 +94,8 @@ export class AudioEngineHost {
 
   private readonly sabTelemetryView: Uint32Array | null;
   private readonly assetPort1: MessagePort | null;
+  private readonly stateChangeListener: (() => void) | null;
+  private closed = false;
 
   private constructor(
     context: AudioContext,
@@ -99,6 +114,26 @@ export class AudioEngineHost {
     this.sabTelemetryView = transport.sharedRingBuffer
       ? new Uint32Array(transport.sharedRingBuffer)
       : null;
+
+    this.syncSuspendedState();
+    if (typeof context.addEventListener === 'function') {
+      this.stateChangeListener = () => this.syncSuspendedState();
+      context.addEventListener('statechange', this.stateChangeListener);
+    } else {
+      this.stateChangeListener = null;
+    }
+  }
+
+  private syncSuspendedState(): void {
+    if (this.closed) return;
+    const isSuspended = (this.context.state as string) !== 'running';
+    this.transport?.setSuspended?.(isSuspended);
+    try {
+      const msg: WorkletSuspendedMessage = { type: 'SUSPENDED', suspended: isSuspended };
+      this.workletNode?.port?.postMessage(msg);
+    } catch {
+      // Port already closed
+    }
   }
 
   public static async create(options: AudioEngineHostOptions): Promise<AudioEngineHost> {
@@ -137,17 +172,19 @@ export class AudioEngineHost {
         );
 
       let resolveReady!: (msg: WorkletDspReadyMessage) => void;
-      const readyPromise = new Promise<WorkletDspReadyMessage>((resolve) => {
+      let rejectReady!: (err: Error) => void;
+      const readyPromise = new Promise<WorkletDspReadyMessage>((resolve, reject) => {
         resolveReady = resolve;
+        rejectReady = reject;
       });
       const onControlPayload = (payload: unknown): void => {
-        if (
-          typeof payload === 'object' &&
-          payload !== null &&
-          'type' in payload &&
-          (payload as WorkletDspReadyMessage).type === 'DSP_READY'
-        ) {
-          resolveReady(payload as WorkletDspReadyMessage);
+        if (typeof payload === 'object' && payload !== null && 'type' in payload) {
+          const typed = payload as WorkletDspReadyMessage | WorkletDspErrorMessage;
+          if (typed.type === 'DSP_READY') {
+            resolveReady(typed);
+          } else if (typed.type === 'DSP_ERROR') {
+            rejectReady(new Error(`AudioWorklet DSP initialization failed: ${typed.message}`));
+          }
         }
       };
 
@@ -165,12 +202,14 @@ export class AudioEngineHost {
         assetChannel.port1 as unknown as TransferableMessagePortLike,
       );
 
+      const initialSuspended = (context.state as string) !== 'running';
       const initMsg: WorkletInitMessage = {
         type: 'INIT_DSP',
         dspModule,
         ringSab: transport.sharedRingBuffer,
         sampleRate: context.sampleRate,
         assetPort: assetChannel.port2 as unknown as TransferableMessagePortLike,
+        suspended: initialSuspended,
       };
 
       try {
@@ -186,6 +225,7 @@ export class AudioEngineHost {
             ringSab: transport.sharedRingBuffer,
             sampleRate: context.sampleRate,
             assetPort: assetChannel.port2,
+            suspended: initialSuspended,
           },
           [rawBytes, assetChannel.port2],
         );
@@ -193,22 +233,26 @@ export class AudioEngineHost {
 
       const timeoutMs = options.readyTimeoutMs ?? 5_000;
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-      const readyMsg = await Promise.race([
-        readyPromise,
-        new Promise<WorkletDspReadyMessage>((resolve) => {
-          timeoutHandle = setTimeout(
-            () =>
-              resolve({
-                type: 'DSP_READY',
-                userSlabOffset: DEFAULT_USER_SLAB_START_OFFSET,
-                slabCapacityBytes: DEFAULT_SLAB_CAPACITY_BYTES,
-              }),
-            timeoutMs,
-          );
-        }),
-      ]);
-      if (timeoutHandle !== undefined) {
-        clearTimeout(timeoutHandle);
+      let readyMsg: WorkletDspReadyMessage;
+      try {
+        readyMsg = await Promise.race([
+          readyPromise,
+          new Promise<WorkletDspReadyMessage>((_resolve, reject) => {
+            timeoutHandle = setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    `Timed out after ${timeoutMs}ms waiting for AudioWorklet DSP_READY handshake`,
+                  ),
+                ),
+              timeoutMs,
+            );
+          }),
+        ]);
+      } finally {
+        if (timeoutHandle !== undefined) {
+          clearTimeout(timeoutHandle);
+        }
       }
 
       uploader.setUserSlabBaseOffset(readyMsg.userSlabOffset);
@@ -225,13 +269,31 @@ export class AudioEngineHost {
       uploader?.dispose();
       transport?.dispose?.();
       if (workletNode) {
+        try {
+          const shutdownMsg: WorkletShutdownMessage = { type: 'SHUTDOWN' };
+          workletNode.port.postMessage(shutdownMsg);
+        } catch {
+          // ignore
+        }
         workletNode.port.onmessage = null;
+        workletNode.port.close?.();
         workletNode.disconnect();
       }
       assetChannel?.port1.close();
       assetChannel?.port2.close();
       await context.close().catch(() => {});
       throw err;
+    }
+  }
+
+  /**
+   * Relinquishes Main Thread SAB producer writes after handing `transport.sharedRingBuffer`
+   * to a dedicated Engine Worker, enforcing strict SPSC single-producer ownership while
+   * keeping Main Thread `readTelemetry()` operational.
+   */
+  public detachSabProducer(): void {
+    if (this.transport instanceof SabSpscAudioTransport) {
+      this.transport.detachProducer();
     }
   }
 
@@ -243,12 +305,14 @@ export class AudioEngineHost {
     if (state !== 'running' && state !== 'closed') {
       await this.context.resume();
     }
+    this.syncSuspendedState();
   }
 
   public async suspend(): Promise<void> {
     if (this.context.state === 'running') {
       await this.context.suspend();
     }
+    this.syncSuspendedState();
   }
 
   /**
@@ -264,8 +328,19 @@ export class AudioEngineHost {
   }
 
   public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.stateChangeListener && typeof this.context.removeEventListener === 'function') {
+      this.context.removeEventListener('statechange', this.stateChangeListener);
+    }
     this.uploader.dispose();
     this.transport.dispose?.();
+    try {
+      const shutdownMsg: WorkletShutdownMessage = { type: 'SHUTDOWN' };
+      this.workletNode.port.postMessage(shutdownMsg);
+    } catch {
+      // Port already closed
+    }
     this.workletNode.port.onmessage = null;
     this.workletNode.port.close?.();
     this.assetPort1?.close();
@@ -286,8 +361,16 @@ export {
   DEFAULT_USER_SLAB_START_OFFSET,
   ENGINE_AUDIO_WORKLET_PROCESSOR_NAME,
   EngineAudioWorkletKernel,
+  IMA_ADPCM_BLOCK_BYTES_CONST,
+  IMA_ADPCM_BLOCK_FRAMES_CONST,
+  MAX_USER_ASSET_ID,
+  MIN_USER_ASSET_ID,
+  PCM_CHUNK_ACK_OFFSET_WORDS,
+  PCM_CHUNK_ACK_OK,
+  PCM_CHUNK_ACK_REJECTED,
   PCM_CHUNK_HEADER_BYTES,
   PCM_CHUNK_MAX_PAYLOAD_BYTES,
+  PCM_CHUNK_TOKEN_OFFSET_WORDS,
   PCM_CHUNK_TOTAL_BYTES,
   PCM_CHUNK_TRANSFER_MAGIC,
   PcmBankUploader,
@@ -303,6 +386,7 @@ export {
   readSabAudioTelemetry,
   supportsWebCodecsOpusDecoder,
   u32BitsToF32,
+  validateAudioSpscRingSab,
   type AudioCommandTransport,
   type AudioDspWasmExports,
   type AudioDspWasmSource,
@@ -312,6 +396,10 @@ export {
   type TransferableMessagePortLike,
   type UpdateVoiceSpatialParams,
   type UploadedAudioBankHandle,
+  type WorkletControlMessage,
+  type WorkletDspErrorMessage,
   type WorkletDspReadyMessage,
   type WorkletInitMessage,
+  type WorkletShutdownMessage,
+  type WorkletSuspendedMessage,
 };

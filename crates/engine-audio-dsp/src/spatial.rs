@@ -1,14 +1,13 @@
 //! 3D Binaural Spatializer: Hybrid Listener, Pole-Safe Woodworth Spherical-Head ITD (`< 1.5 kHz`),
-//! Bounded Broadband ILD + Cranial Head-Shadow Shelf (`> 1.5 kHz`), Elevation Pinna Cues &
-//! Top-8 Priority 32-Tap Minimum-Phase MagLS HRIR FIR Bank (`spatial.rs`).
+//! Duplex-Theory ILD + Cranial Head-Shadow Shelf (`> 1.5 kHz`), Elevation Pinna Cues with
+//! Hysteresis & Top-8 Priority 32-Tap Minimum-Phase HRIR FIR Bank (`spatial.rs`).
 
 use crate::math::{
-    clamp_f32, db_to_linear, fast_asin_nonneg, fast_atan2, fast_cos, fast_exp, fast_log2, fast_sin,
-    fast_sqrt,
+    clamp_f32, db_to_linear, fast_asin_nonneg, fast_atan2, fast_cos, fast_log2, fast_sin, fast_sqrt,
 };
 use crate::simd::F32x4;
-use crate::svf::DEFAULT_LOG2_CUTOFF_HZ;
-use core::f32::consts::TAU;
+use crate::svf::{StereoBellSvf, DEFAULT_LOG2_CUTOFF_HZ};
+use core::f32::consts::{PI, TAU};
 
 /// Human average effective head radius `a = 0.0875 m` divided by speed of sound `c = 343.0 m/s`.
 const WOODWORTH_HEAD_A_OVER_C: f32 = 0.0875 / 343.0; // 0.000255102 s (max ITD = 0.6558 ms)
@@ -17,8 +16,16 @@ const WOODWORTH_HEAD_A_OVER_C: f32 = 0.0875 / 343.0; // 0.000255102 s (max ITD =
 const REF_DISTANCE_M: f32 = 1.5;
 const MAX_DISTANCE_M: f32 = 120.0;
 
-/// Maximum ITD delay in samples (`64.0` covers `0.6558 ms * 96 kHz = 62.96` without clipping).
-pub const MAX_ITD_DELAY_SAMPLES: f32 = 64.0;
+/// Maximum ITD delay in samples (`128.0` covers `0.6558 ms * 192 kHz = 125.92` without clipping).
+pub const MAX_ITD_DELAY_SAMPLES: f32 = 128.0;
+
+/// Elevation hysteresis band (`±0.03` around `±0.35`) preventing bin chatter near `±20.5°`.
+const ELEV_ENTER_THRESH: f32 = 0.38;
+const ELEV_EXIT_THRESH: f32 = 0.32;
+
+/// Pole azimuth-snap hysteresis band (`±0.03` around `0.15`) preventing zenith/nadir chatter.
+const POLE_ENTER_HORIZ: f32 = 0.12;
+const POLE_EXIT_HORIZ: f32 = 0.18;
 
 #[derive(Copy, Clone)]
 pub struct ListenerState {
@@ -122,6 +129,10 @@ pub struct ComputedSpatialTargets {
 }
 
 /// Evaluates full 3D psychoacoustic parameters for one spatial emitter relative to `listener`.
+///
+/// Pass `prev_hrtf_index` (`Some(idx)` for updates, `None` for initial spawn) to apply
+/// `±0.03` elevation and pole-azimuth hysteresis and eliminate boundary bin chatter.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_3d_spatial_targets(
     listener: &ListenerState,
     src_pos: [f32; 3],
@@ -130,22 +141,28 @@ pub fn compute_3d_spatial_targets(
     occlusion: f32,
     reverb_send: f32,
     sample_rate_hz: f32,
+    prev_hrtf_index: Option<u8>,
 ) -> ComputedSpatialTargets {
-    let dx = if src_pos[0].is_finite() {
-        src_pos[0] - listener.pos[0]
+    // Sanitize non-finite source coordinates consistently to world origin `[0, 0, 0]`
+    // before computing relative offset (never snap NaN emitters on top of listener!).
+    let sx = if src_pos[0].is_finite() {
+        src_pos[0]
     } else {
         0.0
     };
-    let dy = if src_pos[1].is_finite() {
-        src_pos[1] - listener.pos[1]
+    let sy = if src_pos[1].is_finite() {
+        src_pos[1]
     } else {
         0.0
     };
-    let dz = if src_pos[2].is_finite() {
-        src_pos[2] - listener.pos[2]
+    let sz = if src_pos[2].is_finite() {
+        src_pos[2]
     } else {
         0.0
     };
+    let dx = sx - listener.pos[0];
+    let dy = sy - listener.pos[1];
+    let dz = sz - listener.pos[2];
 
     let dist_sq = dx * dx + dy * dy + dz * dz;
     let dist = fast_sqrt(dist_sq);
@@ -166,7 +183,7 @@ pub fn compute_3d_spatial_targets(
     let far_fade = clamp_f32(1.0 - (dist / MAX_DISTANCE_M), 0.0, 1.0);
     let dist_gain = inv_att * far_fade;
 
-    // Pole-safe interaural lateral sine `sin_lat = x_right / dist` (C^1 continuous directly overhead/underfoot!)
+    // Pole-safe interaural lateral sine `sin_lat = x_right / dist` (C^1 continuous overhead/underfoot)
     let sin_lat = clamp_f32(x_right * inv_dist, -1.0, 1.0);
     let sin_elev = clamp_f32(y_up * inv_dist, -1.0, 1.0);
 
@@ -191,10 +208,11 @@ pub fn compute_3d_spatial_targets(
         panned_lat
     };
 
-    // Physically bounded binaural broadband ILD floor:
-    // At ±90°, contralateral broadband gain floors at `0.40` (normalized to constant energy `L^2 + R^2 = 1`),
-    // preserving low-frequency head diffraction and Woodworth ITD while cranial head-shadow LPF adds HF ILD!
-    let contra_raw = 1.0 - 0.60 * abs_lat;
+    // Duplex Theory ILD:
+    // Broadband contralateral floor raised to `0.75` (`-2.5 dB` LF diffraction around head at ±90°,
+    // normalized to constant energy `L^2 + R^2 = 1`), while the `1.5 kHz` cranial head-shadow shelf
+    // (`shadow_mix = 0.88 * abs_lat`) supplies realistic `-12..-18 dB` HF ILD!
+    let contra_raw = 1.0 - 0.25 * abs_lat;
     let norm = 1.0 / fast_sqrt(1.0 + contra_raw * contra_raw);
     let ipsi_gain = norm;
     let contra_gain = contra_raw * norm;
@@ -210,17 +228,18 @@ pub fn compute_3d_spatial_targets(
         0.0,
         MAX_ITD_DELAY_SAMPLES,
     );
+    let shadow_depth = 0.88 * abs_lat;
     let (delay_l_samples, delay_r_samples, shadow_mix_l, shadow_mix_r) = if panned_lat < 0.0 {
-        // Source on Left -> Left ear arrives at 0 delay; Right (contralateral) ear delayed & head-shadowed
-        (0.0, itd_samples, 0.0, 0.72 * abs_lat)
+        // Source on Left -> Left ear arrives at 0 ITD; Right (contralateral) ear delayed & head-shadowed
+        (0.0, itd_samples, 0.0, shadow_depth)
     } else {
-        // Source on Right -> Right ear arrives at 0 delay; Left (contralateral) ear delayed & head-shadowed
-        (itd_samples, 0.0, 0.72 * abs_lat, 0.0)
+        // Source on Right -> Right ear arrives at 0 ITD; Left (contralateral) ear delayed & head-shadowed
+        (itd_samples, 0.0, shadow_depth, 0.0)
     };
 
     // Physical & Psychoacoustic Obstruction vs Occlusion Separation:
-    // 1. Obstruction (0..1): Direct LPF 20.4 kHz -> 801 Hz (-4.67 oct), direct -6 dB, Reverb Send UNCHANGED!
-    // 2. Occlusion (0..1): Direct LPF 20.4 kHz -> 351 Hz (-5.86 oct <= 500 Hz), direct -18 dB, Reverb Send -9 dB!
+    // 1. Obstruction (0..1): Direct LPF 20.4 kHz -> 801 Hz (-4.67 oct), direct -6 dB, Reverb Send UNFILTERED!
+    // 2. Occlusion (0..1): Direct LPF 20.4 kHz -> 351 Hz (-5.86 oct <= 500 Hz), direct -18 dB, Reverb Send -9 dB & muffled!
     let obs = clamp_f32(obstruction, 0.0, 1.0);
     let occ = clamp_f32(occlusion, 0.0, 1.0);
     let obs_only = obs * (1.0 - occ);
@@ -251,16 +270,54 @@ pub fn compute_3d_spatial_targets(
     // Reverb gain intentionally omits `inv_att` so Direct-to-Reverb ratio cues physical distance.
     let reverb_gain = clean_base * clamp_f32(reverb_send, 0.0, 1.0) * far_fade * rev_occ_atten;
 
-    // Quantize elevation (3 bands: 0=Low, 1=Level, 2=High) × 24 azimuth sectors (`0..71`).
-    // Near zenith/nadir (`horiz_weight < 0.15`), snap azimuth to symmetric center sector 0 to prevent pole chatter.
-    let elev_bin: u8 = if sin_elev < -0.35 {
-        0
-    } else if sin_elev > 0.35 {
-        2
-    } else {
-        1
+    // Quantize elevation (3 bands: 0=Low, 1=Level, 2=High) × 24 azimuth sectors (`0..71`)
+    // with `±0.03` hysteresis on elevation and zenith/nadir pole thresholds.
+    let elev_bin: u8 = match prev_hrtf_index.map(|p| p / (HRTF_AZIMUTH_BINS as u8)) {
+        Some(0) => {
+            if sin_elev > ELEV_ENTER_THRESH {
+                2
+            } else if sin_elev > -ELEV_EXIT_THRESH {
+                1
+            } else {
+                0
+            }
+        }
+        Some(2) => {
+            if sin_elev < -ELEV_ENTER_THRESH {
+                0
+            } else if sin_elev < ELEV_EXIT_THRESH {
+                1
+            } else {
+                2
+            }
+        }
+        Some(_) => {
+            if sin_elev < -ELEV_ENTER_THRESH {
+                0
+            } else if sin_elev > ELEV_ENTER_THRESH {
+                2
+            } else {
+                1
+            }
+        }
+        None => {
+            if sin_elev < -0.35 {
+                0
+            } else if sin_elev > 0.35 {
+                2
+            } else {
+                1
+            }
+        }
     };
-    let az_sector = if horiz_weight < 0.15 {
+
+    let prev_az = prev_hrtf_index.map(|p| p % (HRTF_AZIMUTH_BINS as u8));
+    let in_pole = match prev_az {
+        Some(0) => horiz_weight < POLE_EXIT_HORIZ,
+        Some(_) => horiz_weight < POLE_ENTER_HORIZ,
+        None => horiz_weight < 0.15,
+    };
+    let az_sector = if in_pole {
         0
     } else {
         quantize_azimuth_24(sin_az, cos_az)
@@ -290,7 +347,7 @@ pub fn quantize_azimuth_24(sin_az: f32, cos_az: f32) -> u8 {
 }
 
 /// 3-Elevation × 24-Azimuth (`72` directions) × Stereo × 32-Tap (`8 × F32x4`) Time-Indexed
-/// Minimum-Phase MagLS HRIR Kernel Bank used in series with Woodworth ITD for the Top-8 3D voices.
+/// Minimum-Phase HRIR Kernel Bank used in series with Woodworth ITD for the Top-8 3D voices.
 pub const HRTF_ELEVATION_BINS: usize = 3;
 pub const HRTF_AZIMUTH_BINS: usize = 24;
 pub const HRTF_TOTAL_BINS: usize = HRTF_ELEVATION_BINS * HRTF_AZIMUTH_BINS; // 72
@@ -300,7 +357,7 @@ pub const HRTF_VEC4_BLOCKS: usize = HRTF_TAPS / 4; // 8 SIMD F32x4 blocks
 #[repr(C, align(64))]
 pub struct MagLsHrtfBank {
     /// `[elev*24 + sector][ear (0=L, 1=R)][vec4_block (0..8)][lane (0..4)]` stored time-reversed
-    /// for direct SIMD dot-product against oldest->newest delayed ear history.
+    /// for direct SIMD dot-product against oldest->newest contiguous ITD-delayed ring history.
     pub kernels_rev: [[[[f32; 4]; HRTF_VEC4_BLOCKS]; 2]; HRTF_TOTAL_BINS],
 }
 
@@ -312,37 +369,34 @@ impl MagLsHrtfBank {
         }
     }
 
-    /// Synthesizes sample-rate-invariant minimum-phase 32-tap binaural HRIRs combining:
-    /// - Ipsilateral/frontal concha resonance (`~3.2 kHz`)
-    /// - Elevation-dependent pinna spectral notch (`6.2 kHz` low -> `7.8 kHz` level -> `9.6 kHz` high)
-    /// - Subtle torso reflection (`~1.8 kHz`) for below-horizon sources
-    /// - Strict Rouché minimum-phase stability bound (`sum_{k>=1} |taps[k]| <= 0.72 < taps[0] = 1.0`)
-    /// - Passband RMS energy normalization (`||h||_2 == 1.0`)
+    /// Synthesizes sample-rate-invariant (`8_000..=192_000 Hz`) minimum-phase 32-tap binaural
+    /// HRIRs by cascading exact minimum-phase Cytomic Bell SVFs (concha resonance, `-8..-14 dB`
+    /// elevation-dependent pinna spectral notch at `6.2 / 7.8 / 9.6 kHz`, and below-horizon torso
+    /// bounce), applying a smooth 4-tap tail window, and RMS-normalizing (`||h||_2 == 1.0`).
     pub fn init(&mut self, sample_rate_hz: f32) {
-        let sr = clamp_f32(sample_rate_hz, 22_050.0, 96_000.0);
+        let sr = clamp_f32(sample_rate_hz, 8_000.0, 192_000.0);
         let inv_sr = 1.0 / sr;
-        let max_pinna_hz = 0.42 * sr;
+        let nyq_guard_hz = 0.42 * sr;
 
-        // Elevation parameters: (sin_elev, pinna_notch_hz, concha_high_boost, torso_low_cue)
+        // Elevation parameters: (sin_elev, pinna_notch_hz, concha_high_boost_db, torso_boost_db)
         let elev_specs: [(f32, f32, f32, f32); HRTF_ELEVATION_BINS] = [
-            (-0.707, 6_200.0, -0.04, 0.07), // Low (-45 deg): lower pinna notch + torso reflection
-            (0.0, 7_800.0, 0.0, 0.0),       // Level (0 deg): canonical horizontal plane
-            (0.707, 9_600.0, 0.08, 0.0), // High (+45 deg): elevated pinna notch + high brightness
+            (-0.707, 6_200.0, -1.0, 2.5), // Low (-45 deg): 6.2 kHz pinna notch + torso reflection
+            (0.0, 7_800.0, 0.0, 0.0),     // Level (0 deg): 7.8 kHz canonical horizontal pinna notch
+            (0.707, 9_600.0, 1.5, 0.0),   // High (+45 deg): 9.6 kHz elevated notch + presence lift
         ];
 
-        // Time-constant matching 0.22/sample @ 48 kHz (`tau = 94.7 us`), strictly sample-rate invariant
-        let decay_rate_hz = 10_560.0f32;
-
-        for (e_idx, &(sin_el, notch_hz_raw, high_boost, torso_amp)) in elev_specs.iter().enumerate()
+        for (e_idx, &(sin_el, notch_hz_raw, high_boost_db, torso_db)) in
+            elev_specs.iter().enumerate()
         {
             let cos_el = fast_sqrt(clamp_f32(1.0 - sin_el * sin_el, 0.0, 1.0));
-            let notch_hz = clamp_f32(notch_hz_raw, 2_500.0, max_pinna_hz);
-            let concha_hz = clamp_f32(3_200.0 + 400.0 * sin_el, 2_000.0, max_pinna_hz);
-            let torso_hz = clamp_f32(1_800.0, 800.0, max_pinna_hz);
+            let notch_active = notch_hz_raw <= nyq_guard_hz;
+            let notch_hz = clamp_f32(notch_hz_raw, 1_500.0, nyq_guard_hz);
+            let concha_hz = clamp_f32(3_200.0 + 400.0 * sin_el, 1_200.0, nyq_guard_hz);
+            let torso_hz = clamp_f32(1_800.0, 600.0, nyq_guard_hz);
 
             for sec in 0..HRTF_AZIMUTH_BINS {
                 let az = (sec as f32) * (TAU / (HRTF_AZIMUTH_BINS as f32));
-                let sin_az = fast_sin(az) * cos_el; // Lateral component scaled by cos(elevation)
+                let sin_az = fast_sin(az) * cos_el;
                 let cos_az = fast_cos(az) * cos_el;
                 let bin = e_idx * HRTF_AZIMUTH_BINS + sec;
 
@@ -350,41 +404,45 @@ impl MagLsHrtfBank {
                     let ear_sign = if ear == 0 { -1.0 } else { 1.0 };
                     let ipsi = sin_az * ear_sign;
 
+                    let concha_db = 2.4 * ipsi + 1.2 * cos_az + high_boost_db;
+                    // Realistic -8..-14 dB pinna spectral notch (deepest for lateral/rear incidence)
+                    let pinna_notch_db = if notch_active {
+                        -11.0 * (1.0 - 0.25 * cos_az)
+                    } else {
+                        0.0
+                    };
+
+                    let mut f_concha = StereoBellSvf::new();
+                    let mut f_pinna = StereoBellSvf::new();
+                    let mut f_torso = StereoBellSvf::new();
+                    f_concha.set_bell(concha_hz, 1.4, concha_db, inv_sr);
+                    f_pinna.set_bell(notch_hz, 2.6, pinna_notch_db, inv_sr);
+                    f_torso.set_bell(torso_hz, 1.8, torso_db, inv_sr);
+
                     let mut taps = [0.0f32; HRTF_TAPS];
-                    taps[0] = 1.0;
-
-                    let presence_amp = 0.14 * ipsi + 0.05 * cos_az + high_boost;
-                    let pinna_notch_amp = -0.09 * (1.0 - 0.45 * cos_az);
-
-                    let mut tail_l1 = 0.0f32;
-                    for (k, tap) in taps.iter_mut().enumerate().skip(1) {
-                        let t = (k as f32) * inv_sr;
-                        let win = fast_exp(-t * decay_rate_hz);
-                        let res1 = presence_amp * fast_sin(TAU * concha_hz * t) * win;
-                        let res2 = pinna_notch_amp * fast_cos(TAU * notch_hz * t) * win;
-                        let res3 = torso_amp * fast_sin(TAU * torso_hz * t) * win;
-                        let v = res1 + res2 + res3;
-                        *tap = v;
-                        tail_l1 += v.abs();
-                    }
-
-                    // Guarantee minimum-phase zero locations inside unit circle via Rouché's theorem
-                    if tail_l1 > 0.72 {
-                        let scale = 0.72 / tail_l1;
-                        for tap in taps.iter_mut().skip(1) {
-                            *tap *= scale;
+                    for (k, tap) in taps.iter_mut().enumerate() {
+                        let x0 = if k == 0 { 1.0 } else { 0.0 };
+                        let x1 = f_concha.process_mono_sample(x0);
+                        let x2 = f_pinna.process_mono_sample(x1);
+                        let mut y = f_torso.process_mono_sample(x2);
+                        // Smooth 4-sample half-Hann tail taper eliminates truncation ripple at 96/192 kHz
+                        if k >= HRTF_TAPS - 4 {
+                            let idx = (k - (HRTF_TAPS - 4)) as f32;
+                            let w = 0.5 * (1.0 + fast_cos(PI * (idx + 1.0) * 0.25));
+                            y *= w;
                         }
+                        *tap = y;
                     }
 
-                    // Energy normalize (`||h||_2 == 1.0`) so bin/elevation transitions preserve loudness
+                    // Passband RMS energy normalization (`||h||_2 == 1.0`) preserves loudness across bins
                     let mut energy = 0.0f32;
                     for &v in &taps {
                         energy += v * v;
                     }
                     let inv_rms = 1.0 / fast_sqrt(if energy > 1.0e-6 { energy } else { 1.0 });
 
-                    // Store reversed (`h[31 - m]`) so oldest->newest history dot-product evaluates
-                    // `sum_{k=0..31} h[k] * x[n - delay - k]` via 8 F32x4 FMAs.
+                    // Store reversed (`h[31 - m]`) so oldest->newest contiguous history dot-product
+                    // evaluates `sum_{k=0..31} h[k] * x[n - delay - k]` via 8 F32x4 FMAs.
                     for m in 0..HRTF_TAPS {
                         let rev_tap = taps[HRTF_TAPS - 1 - m] * inv_rms;
                         self.kernels_rev[bin][ear][m >> 2][m & 3] = rev_tap;
@@ -394,24 +452,56 @@ impl MagLsHrtfBank {
         }
     }
 
-    /// Convolves a 32-sample oldest->newest ITD-delayed history buffer against `hrtf_index`
-    /// for a single ear (`ear = 0` Left, `ear = 1` Right) using `8 × F32x4` SIMD MACs.
+    /// Convolves a 32-sample oldest->newest contiguous slice from a mirrored ITD ring buffer
+    /// (`ring[start .. start + 32]`, with `ring[start - 1]` for fractional delay `frac in [0, 1)`)
+    /// directly in SIMD with zero modulo ops and zero stack copies.
     #[inline(always)]
-    pub fn convolve_ear(
+    pub fn convolve_ear_mirrored(
         &self,
         hrtf_index: u8,
         ear: usize,
-        hist_oldest_to_newest: &[[f32; 4]; HRTF_VEC4_BLOCKS],
+        ring_mirrored: &[f32],
+        start: usize,
+        frac: f32,
     ) -> f32 {
         let idx = (hrtf_index as usize) % HRTF_TOTAL_BINS;
         let k = &self.kernels_rev[idx][ear & 1];
 
         let mut acc = F32x4::splat(0.0);
-        let mut b = 0usize;
-        while b < HRTF_VEC4_BLOCKS {
-            let x = F32x4::load_array(&hist_oldest_to_newest[b]);
-            acc = acc.add(x.mul(F32x4::load_array(&k[b])));
-            b += 1;
+        if frac <= 1.0e-5 {
+            let mut b = 0usize;
+            while b < HRTF_VEC4_BLOCKS {
+                let off = start + (b << 2);
+                let x = F32x4::new(
+                    ring_mirrored[off],
+                    ring_mirrored[off + 1],
+                    ring_mirrored[off + 2],
+                    ring_mirrored[off + 3],
+                );
+                acc = acc.add(x.mul(F32x4::load_array(&k[b])));
+                b += 1;
+            }
+        } else {
+            let vf = F32x4::splat(frac);
+            let mut b = 0usize;
+            while b < HRTF_VEC4_BLOCKS {
+                let off = start + (b << 2);
+                let cur = F32x4::new(
+                    ring_mirrored[off],
+                    ring_mirrored[off + 1],
+                    ring_mirrored[off + 2],
+                    ring_mirrored[off + 3],
+                );
+                let older = F32x4::new(
+                    ring_mirrored[off - 1],
+                    ring_mirrored[off],
+                    ring_mirrored[off + 1],
+                    ring_mirrored[off + 2],
+                );
+                let interp = cur.add(vf.mul(older.sub(cur)));
+                acc = acc.add(interp.mul(F32x4::load_array(&k[b])));
+                b += 1;
+            }
         }
         acc.horizontal_sum()
     }

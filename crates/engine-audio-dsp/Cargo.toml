@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "#![no_std] Zero-Glue Raw C-ABI AudioWorklet 3D Spatial & Psychoacoustic Wasm DSP Engine"
 
 [lib]
