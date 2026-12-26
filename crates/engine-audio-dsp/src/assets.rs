@@ -232,6 +232,10 @@ impl AssetRegistry {
             cursor_bytes = (cursor_bytes + 63) & !63;
             let start = cursor_bytes;
             let bytes = (frames as usize) * (channels as usize) * 4;
+            assert!(
+                start + bytes <= DSP_SLAB_CAPACITY_BYTES,
+                "procedural bank exceeds static sample slab"
+            );
             cursor_bytes += bytes;
             self.entries[asset_id as usize] = AssetEntry {
                 slab_byte_offset: start as u32,

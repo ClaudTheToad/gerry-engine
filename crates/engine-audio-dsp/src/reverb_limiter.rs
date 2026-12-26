@@ -228,9 +228,11 @@ impl HouseholderFdnReverb8 {
         let damp_b = F32x4::load_array(&self.damp_b);
         let one_minus_damp_b = F32x4::load_array(&self.one_minus_damp_b);
 
-        // Orthogonal alternating input injection (`dot(in_scale, 1) == 0`) avoids exciting Householder λ=-1 mode
-        let in_scale_a = F32x4::new(0.22, -0.22, 0.22, -0.22);
-        let in_scale_b = F32x4::new(0.22, -0.22, 0.22, -0.22);
+        // Orthogonal Hadamard input injection (`r7`: `dot(in_scale, 1) == 0`, `dot(in_scale, signs_l) == 0`,
+        // `dot(in_scale, signs_r) == 0`): avoids exciting Householder λ=-1 mode AND balances
+        // first-bounce polarity (4+, 4-) symmetrically across BOTH Left and Right ears!
+        let in_scale_a = F32x4::new(0.22, -0.22, -0.22, 0.22);
+        let in_scale_b = F32x4::new(-0.22, 0.22, 0.22, -0.22);
         let dc_r = self.dc_r;
 
         let mut lp_a = F32x4::load_array(&self.lp_state_a);
@@ -242,9 +244,10 @@ impl HouseholderFdnReverb8 {
         let mut dc_x_r = self.dc_x_r;
         let mut dc_y_r = self.dc_y_r;
 
-        // Orthogonal sign vectors for Hamasaki decorrelated stereo extraction (`dot(signs_l, signs_r) == 0`)
-        let signs_la = F32x4::new(0.35, -0.35, 0.35, -0.35);
-        let signs_lb = F32x4::new(0.35, -0.35, 0.35, -0.35);
+        // Orthogonal Hadamard sign vectors (`r3` / `r6`) for Hamasaki decorrelated stereo extraction:
+        // `dot(signs_l, signs_r) == 0`, `dot(signs_l, in_scale) == 0`, `dot(signs_r, in_scale) == 0`!
+        let signs_la = F32x4::new(0.35, -0.35, -0.35, 0.35);
+        let signs_lb = F32x4::new(0.35, -0.35, -0.35, 0.35);
         let signs_ra = F32x4::new(0.35, 0.35, -0.35, -0.35);
         let signs_rb = F32x4::new(-0.35, -0.35, 0.35, 0.35);
 
@@ -263,6 +266,11 @@ impl HouseholderFdnReverb8 {
         let mut lfo2_c = self.lfo2_c;
         let mut lfo2_s = self.lfo2_s;
 
+        let mut d4_cur = d4_base + lfo_depth * lfo1_c;
+        let mut d5_cur = d5_base + lfo_depth * lfo1_s;
+        let mut d6_cur = d6_base + lfo_depth * lfo2_c;
+        let mut d7_cur = d7_base + lfo_depth * lfo2_s;
+
         for sub in 0..8 {
             // Advance quadrature LFOs once per 16 samples with 1-step Newton unit-circle renormalization
             let nc1 = lfo1_c * self.lfo1_dc - lfo1_s * self.lfo1_ds;
@@ -277,15 +285,24 @@ impl HouseholderFdnReverb8 {
             lfo2_c = nc2 * ir2;
             lfo2_s = ns2 * ir2;
 
-            let d4_mod = d4_base + lfo_depth * lfo1_c;
-            let d5_mod = d5_base + lfo_depth * lfo1_s;
-            let d6_mod = d6_base + lfo_depth * lfo2_c;
-            let d7_mod = d7_base + lfo_depth * lfo2_s;
+            // Linearly ramp modulated delays per sample across the 16-sample sub-quantum (zero fs/16 step sidebands!)
+            let d4_target = d4_base + lfo_depth * lfo1_c;
+            let d5_target = d5_base + lfo_depth * lfo1_s;
+            let d6_target = d6_base + lfo_depth * lfo2_c;
+            let d7_target = d7_base + lfo_depth * lfo2_s;
+            let dd4 = (d4_target - d4_cur) * (1.0 / 16.0);
+            let dd5 = (d5_target - d5_cur) * (1.0 / 16.0);
+            let dd6 = (d6_target - d6_cur) * (1.0 / 16.0);
+            let dd7 = (d7_target - d7_cur) * (1.0 / 16.0);
 
             let base_n = sub * 16;
             for s in 0..16 {
                 let n = base_n + s;
                 let w = self.write_pos;
+                d4_cur += dd4;
+                d5_cur += dd5;
+                d6_cur += dd6;
+                d7_cur += dd7;
                 let raw_in = sanitize_scalar(send_in[n]);
                 // Input 30 Hz DC blocker eliminates DC offset excitation
                 let x_in = raw_in - dc_in_x + dc_r * dc_in_y;
@@ -299,10 +316,10 @@ impl HouseholderFdnReverb8 {
                     self.lines[3][w.wrapping_sub(d3) & FDN_LINE_MASK],
                 );
                 let y_b = F32x4::new(
-                    Self::read_modulated_line(&self.lines[4], w, d4_mod),
-                    Self::read_modulated_line(&self.lines[5], w, d5_mod),
-                    Self::read_modulated_line(&self.lines[6], w, d6_mod),
-                    Self::read_modulated_line(&self.lines[7], w, d7_mod),
+                    Self::read_modulated_line(&self.lines[4], w, d4_cur),
+                    Self::read_modulated_line(&self.lines[5], w, d5_cur),
+                    Self::read_modulated_line(&self.lines[6], w, d6_cur),
+                    Self::read_modulated_line(&self.lines[7], w, d7_cur),
                 );
 
                 // Jot per-line proportional 1-pole HF room absorption
@@ -338,11 +355,12 @@ impl HouseholderFdnReverb8 {
                 self.lines[7][w] = nb[3];
 
                 // Balanced stereo early reflections: L (11/19 ms) & R (13/17 ms) -> symmetric 15 ms mean
+                // Signs match `in_scale_a = (+, -, -, +)` so all ER impulses share positive polarity.
                 let er_l = (self.lines[0][w.wrapping_sub(self.er_tap_l1) & FDN_LINE_MASK]
-                    + self.lines[2][w.wrapping_sub(self.er_tap_l2) & FDN_LINE_MASK])
+                    - self.lines[2][w.wrapping_sub(self.er_tap_l2) & FDN_LINE_MASK])
                     * 0.14;
                 let er_r = (-self.lines[1][w.wrapping_sub(self.er_tap_r1) & FDN_LINE_MASK]
-                    - self.lines[3][w.wrapping_sub(self.er_tap_r2) & FDN_LINE_MASK])
+                    + self.lines[3][w.wrapping_sub(self.er_tap_r2) & FDN_LINE_MASK])
                     * 0.14;
 
                 let raw_l = er_l + y_a.mul(signs_la).add(y_b.mul(signs_lb)).horizontal_sum();
@@ -395,6 +413,7 @@ impl HouseholderFdnReverb8 {
 pub struct PriorityBusMixer5 {
     pub bus_l: [[f32; AUDIO_QUANTUM_FRAMES]; NUM_MIX_BUSES],
     pub bus_r: [[f32; AUDIO_QUANTUM_FRAMES]; NUM_MIX_BUSES],
+    pub bus_rev: [[f32; AUDIO_QUANTUM_FRAMES]; NUM_MIX_BUSES],
     pub reverb_send: [f32; AUDIO_QUANTUM_FRAMES],
     pub bus_gain_curr: [f32; NUM_MIX_BUSES],
     pub bus_gain_target: [f32; NUM_MIX_BUSES],
@@ -416,6 +435,7 @@ impl PriorityBusMixer5 {
         Self {
             bus_l: [[0.0; AUDIO_QUANTUM_FRAMES]; NUM_MIX_BUSES],
             bus_r: [[0.0; AUDIO_QUANTUM_FRAMES]; NUM_MIX_BUSES],
+            bus_rev: [[0.0; AUDIO_QUANTUM_FRAMES]; NUM_MIX_BUSES],
             reverb_send: [0.0; AUDIO_QUANTUM_FRAMES],
             bus_gain_curr: [0.0; NUM_MIX_BUSES],
             bus_gain_target: [0.0; NUM_MIX_BUSES],
@@ -458,6 +478,7 @@ impl PriorityBusMixer5 {
         for b in 0..NUM_MIX_BUSES {
             self.bus_l[b].fill(0.0);
             self.bus_r[b].fill(0.0);
+            self.bus_rev[b].fill(0.0);
         }
         self.reverb_send.fill(0.0);
     }
@@ -478,29 +499,26 @@ impl PriorityBusMixer5 {
         }
     }
 
-    /// Mixes all 5 priority buses + stereo FDN reverb into `mix_l` / `mix_r` with sample-accurate
-    /// fader smoothing, `-7.5 dB` Music/Ambience ducking, `-4.5 dB @ 2.4 kHz` Combat spectral carving,
-    /// and post-sum dedicated Master fader scaling (exact `0.0` output when Master is muted!).
-    pub fn mix_down_quantum(
+    /// Pass 1: Mixes all 5 priority buses with sample-accurate fader smoothing, `-7.5 dB` Music/Ambience
+    /// ducking, and `-4.5 dB @ 2.4 kHz` Combat spectral carving into `dry_l` / `dry_r` AND simultaneously
+    /// constructs `self.reverb_send` with identical sample-accurate fader ramps & P3/P4 ducking
+    /// (eliminating the 1-quantum reverb-send lag and bus-mute step click!).
+    pub fn mix_buses_and_reverb_send(
         &mut self,
-        reverb_wet_l: &[f32; AUDIO_QUANTUM_FRAMES],
-        reverb_wet_r: &[f32; AUDIO_QUANTUM_FRAMES],
-        mix_l: &mut [f32; AUDIO_QUANTUM_FRAMES],
-        mix_r: &mut [f32; AUDIO_QUANTUM_FRAMES],
+        dry_l: &mut [f32; AUDIO_QUANTUM_FRAMES],
+        dry_r: &mut [f32; AUDIO_QUANTUM_FRAMES],
     ) {
         let inv_n = 1.0 / (AUDIO_QUANTUM_FRAMES as f32);
         let mut dg = [0.0f32; NUM_MIX_BUSES];
         for (b, slot) in dg.iter_mut().enumerate() {
             *slot = (self.bus_gain_target[b] - self.bus_gain_curr[b]) * inv_n;
         }
-        let dmg = (self.master_gain_target - self.master_gain_curr) * inv_n;
 
         let mut g0 = self.bus_gain_curr[0]; // P0 Dialogue
         let mut g1 = self.bus_gain_curr[1]; // P1 Critical
         let mut g2 = self.bus_gain_curr[2]; // P2 Combat
         let mut g3 = self.bus_gain_curr[3]; // P3 Music
         let mut g4 = self.bus_gain_curr[4]; // P4 Ambience
-        let mut mg = self.master_gain_curr; // Master (scales buses + reverb wet)
 
         for sub in 0..8 {
             // Dirty-gated Combat 2.4 kHz spectral-carving bell update every 16 samples
@@ -522,7 +540,6 @@ impl PriorityBusMixer5 {
                 g2 += dg[2];
                 g3 += dg[3];
                 g4 += dg[4];
-                mg += dmg;
 
                 let p0_l = self.bus_l[0][n] * g0;
                 let p0_r = self.bus_r[0][n] * g0;
@@ -565,13 +582,22 @@ impl PriorityBusMixer5 {
                     (raw_c_l, raw_c_r)
                 };
 
-                let p3_l = self.bus_l[3][n] * g3 * duck_gain;
-                let p3_r = self.bus_r[3][n] * g3 * duck_gain;
-                let p4_l = self.bus_l[4][n] * g4 * duck_gain;
-                let p4_r = self.bus_r[4][n] * g4 * duck_gain;
+                let g3_eff = g3 * duck_gain;
+                let g4_eff = g4 * duck_gain;
+                let p3_l = self.bus_l[3][n] * g3_eff;
+                let p3_r = self.bus_r[3][n] * g3_eff;
+                let p4_l = self.bus_l[4][n] * g4_eff;
+                let p4_r = self.bus_r[4][n] * g4_eff;
 
-                mix_l[n] = (p0_l + p1_l + p2_l + p3_l + p4_l + reverb_wet_l[n]) * mg;
-                mix_r[n] = (p0_r + p1_r + p2_r + p3_r + p4_r + reverb_wet_r[n]) * mg;
+                dry_l[n] = p0_l + p1_l + p2_l + p3_l + p4_l;
+                dry_r[n] = p0_r + p1_r + p2_r + p3_r + p4_r;
+
+                // Sample-accurate interpolated reverb send across all 5 buses (including P3/P4 ducking)
+                self.reverb_send[n] = self.bus_rev[0][n] * g0
+                    + self.bus_rev[1][n] * g1
+                    + self.bus_rev[2][n] * g2
+                    + self.bus_rev[3][n] * g3_eff
+                    + self.bus_rev[4][n] * g4_eff;
             }
             if notch_active {
                 self.combat_notch_svf.sanitize_states();
@@ -589,6 +615,27 @@ impl PriorityBusMixer5 {
             sanitize_scalar(self.duck_env_broadband)
         };
         self.bus_gain_curr = self.bus_gain_target;
+    }
+
+    /// Pass 2: Sums dry priority mix + stereo FDN wet return through the sample-accurate dedicated
+    /// Master fader (`AUDIO_BUS_MASTER = 5`, outputting exact `0.0` when muted!).
+    pub fn apply_master_fader(
+        &mut self,
+        dry_l: &[f32; AUDIO_QUANTUM_FRAMES],
+        dry_r: &[f32; AUDIO_QUANTUM_FRAMES],
+        reverb_wet_l: &[f32; AUDIO_QUANTUM_FRAMES],
+        reverb_wet_r: &[f32; AUDIO_QUANTUM_FRAMES],
+        mix_l: &mut [f32; AUDIO_QUANTUM_FRAMES],
+        mix_r: &mut [f32; AUDIO_QUANTUM_FRAMES],
+    ) {
+        let inv_n = 1.0 / (AUDIO_QUANTUM_FRAMES as f32);
+        let dmg = (self.master_gain_target - self.master_gain_curr) * inv_n;
+        let mut mg = self.master_gain_curr;
+        for n in 0..AUDIO_QUANTUM_FRAMES {
+            mg += dmg;
+            mix_l[n] = (dry_l[n] + reverb_wet_l[n]) * mg;
+            mix_r[n] = (dry_r[n] + reverb_wet_r[n]) * mg;
+        }
         self.master_gain_curr = self.master_gain_target;
     }
 }
@@ -610,24 +657,29 @@ const LIMITER_KNEE_END_LINEAR: f32 =
     LIMITER_KNEE_START_LINEAR + 2.0 * (LIMITER_CEILING_LINEAR - LIMITER_KNEE_START_LINEAR);
 const LIMITER_INV_KNEE_WIDTH: f32 = 1.0 / (LIMITER_KNEE_END_LINEAR - LIMITER_KNEE_START_LINEAR);
 
-/// ITU-R BS.1770-4 48-tap 4× polyphase Kaiser-windowed sinc FIR (`beta = 3.5, fc = 0.50`,
-/// DC-normalized to exact `1.0000000` per phase). Evaluates `t = +0.25, +0.50, +0.75` between
-/// `x[n-6]` and `x[n-5]` in 3 `F32x4` SIMD MACs per phase (`< 0.02 dB` error up to `0.40 * fs`).
-const TP_P25_0: [f32; 4] = [-0.010_843_6, 0.023_199_3, -0.043_926_9, 0.081_226_4];
-const TP_P25_1: [f32; 4] = [-0.169_629_1, 0.902_288_3, 0.294_655_9, -0.113_773_1];
-const TP_P25_2: [f32; 4] = [0.059_531_4, -0.032_205_3, 0.016_225_0, -0.006_748_3];
+/// ITU-R BS.1770-4 Annex 2-topology 48-tap 4-phase symmetric equiripple polyphase FIR
+/// (12 taps/phase, DC-normalized to exact `1.0000000` per phase, `-49.7 dB` equiripple stopband
+/// across `[0.60*fs .. 2.0*fs]`, worst-case 20-phase 16x TP `<= 0.9668` across `fs/4`, `fs/3`, `fs/2.5`).
+/// Evaluates `t = +0.125, +0.375, +0.625, +0.875` between `x[n-6]` and `x[n-5]` in `F32x4` SIMD MACs.
+const TP_P125_0: [f32; 4] = [-0.001_966_5, 0.006_322_7, -0.015_891_5, 0.035_952_8];
+const TP_P125_1: [f32; 4] = [-0.090_324_6, 0.967_119_8, 0.149_146_2, -0.068_549_3];
+const TP_P125_2: [f32; 4] = [0.040_148_8, -0.024_120_6, 0.013_662_7, -0.011_500_5];
 
-const TP_P50_0: [f32; 4] = [-0.012_256_4, 0.027_612_4, -0.053_368_5, 0.098_338_0];
-const TP_P50_1: [f32; 4] = [-0.194_602_8, 0.634_277_3, 0.634_277_3, -0.194_602_8];
-const TP_P50_2: [f32; 4] = [0.098_338_0, -0.053_368_5, 0.027_612_4, -0.012_256_4];
+const TP_P375_0: [f32; 4] = [-0.012_096_8, 0.025_249_7, -0.049_432_3, 0.093_543_1];
+const TP_P375_1: [f32; 4] = [-0.194_007_6, 0.780_821_2, 0.472_609_2, -0.168_579_8];
+const TP_P375_2: [f32; 4] = [0.088_578_6, -0.049_195_7, 0.026_146_7, -0.013_636_3];
 
-const TP_P75_0: [f32; 4] = [-0.006_748_3, 0.016_225_0, -0.032_205_3, 0.059_531_4];
-const TP_P75_1: [f32; 4] = [-0.113_773_1, 0.294_655_9, 0.902_288_3, -0.169_629_1];
-const TP_P75_2: [f32; 4] = [0.081_226_4, -0.043_926_9, 0.023_199_3, -0.010_843_6];
+const TP_P625_0: [f32; 4] = [-0.013_636_3, 0.026_146_7, -0.049_195_7, 0.088_578_6];
+const TP_P625_1: [f32; 4] = [-0.168_579_8, 0.472_609_2, 0.780_821_2, -0.194_007_6];
+const TP_P625_2: [f32; 4] = [0.093_543_1, -0.049_432_3, 0.025_249_7, -0.012_096_8];
+
+const TP_P875_0: [f32; 4] = [-0.011_500_5, 0.013_662_7, -0.024_120_6, 0.040_148_8];
+const TP_P875_1: [f32; 4] = [-0.068_549_3, 0.149_146_2, 0.967_119_8, -0.090_324_6];
+const TP_P875_2: [f32; 4] = [0.035_952_8, -0.015_891_5, 0.006_322_7, -0.001_966_5];
 
 /// Parabolic 3-point extremum refinement on 3 consecutive 4× oversampled points `(a, b, c)`.
-/// Captures worst-case inter-tap true peaks (such as `fs/2.5` landing halfway between `t=0.50`
-/// and `t=0.75`) to `< 0.03 dB` without ever boosting flat DC or monotonic ramps.
+/// Captures worst-case inter-tap true peaks (such as `fs/2.5` landing halfway between taps)
+/// without ever boosting flat DC or monotonic ramps.
 #[inline(always)]
 fn parabolic_extremum_abs(a: f32, b: f32, c: f32) -> f32 {
     let d1 = b - a;
@@ -649,7 +701,8 @@ fn parabolic_extremum_abs(a: f32, b: f32, c: f32) -> f32 {
 fn estimate_true_peak_4x_simd(
     hist_mirrored: &[f32; TP_HIST_RING * 2],
     start: usize,
-    prev_p75: &mut f32,
+    prev_p625: &mut f32,
+    prev_p875: &mut f32,
 ) -> f32 {
     let v0 = F32x4::new(
         hist_mirrored[start],
@@ -670,35 +723,41 @@ fn estimate_true_peak_4x_simd(
         hist_mirrored[start + 11],
     );
 
-    let p25 = v0
-        .mul(F32x4::load_array(&TP_P25_0))
-        .add(v1.mul(F32x4::load_array(&TP_P25_1)))
-        .add(v2.mul(F32x4::load_array(&TP_P25_2)))
+    let p125 = v0
+        .mul(F32x4::load_array(&TP_P125_0))
+        .add(v1.mul(F32x4::load_array(&TP_P125_1)))
+        .add(v2.mul(F32x4::load_array(&TP_P125_2)))
         .horizontal_sum();
-    let p50 = v0
-        .mul(F32x4::load_array(&TP_P50_0))
-        .add(v1.mul(F32x4::load_array(&TP_P50_1)))
-        .add(v2.mul(F32x4::load_array(&TP_P50_2)))
+    let p375 = v0
+        .mul(F32x4::load_array(&TP_P375_0))
+        .add(v1.mul(F32x4::load_array(&TP_P375_1)))
+        .add(v2.mul(F32x4::load_array(&TP_P375_2)))
         .horizontal_sum();
-    let p75 = v0
-        .mul(F32x4::load_array(&TP_P75_0))
-        .add(v1.mul(F32x4::load_array(&TP_P75_1)))
-        .add(v2.mul(F32x4::load_array(&TP_P75_2)))
+    let p625 = v0
+        .mul(F32x4::load_array(&TP_P625_0))
+        .add(v1.mul(F32x4::load_array(&TP_P625_1)))
+        .add(v2.mul(F32x4::load_array(&TP_P625_2)))
+        .horizontal_sum();
+    let p875 = v0
+        .mul(F32x4::load_array(&TP_P875_0))
+        .add(v1.mul(F32x4::load_array(&TP_P875_1)))
+        .add(v2.mul(F32x4::load_array(&TP_P875_2)))
         .horizontal_sum();
 
-    let s0 = hist_mirrored[start + 5];
-    let s1 = hist_mirrored[start + 6];
+    let s0 = hist_mirrored[start + 5].abs();
+    let s1 = hist_mirrored[start + 6].abs();
     let s_new = hist_mirrored[start + 11].abs();
-    let prev = *prev_p75;
-    *prev_p75 = p75;
+    let p_m2 = *prev_p625;
+    let p_m1 = *prev_p875;
+    *prev_p625 = p625;
+    *prev_p875 = p875;
 
-    s0.abs()
-        .max(s1.abs())
+    s0.max(s1)
         .max(s_new)
-        .max(parabolic_extremum_abs(prev, s0, p25))
-        .max(parabolic_extremum_abs(s0, p25, p50))
-        .max(parabolic_extremum_abs(p25, p50, p75))
-        .max(parabolic_extremum_abs(p50, p75, s1))
+        .max(parabolic_extremum_abs(p_m2, p_m1, p125))
+        .max(parabolic_extremum_abs(p_m1, p125, p375))
+        .max(parabolic_extremum_abs(p125, p375, p625))
+        .max(parabolic_extremum_abs(p375, p625, p875))
 }
 
 /// `1.50 ms` (`72` @ 48 kHz, `144` @ 96 kHz, `288` @ 192 kHz) Lookahead ITU-R BS.1770-4
@@ -712,8 +771,10 @@ pub struct LookaheadBrickwallLimiter {
     prefix_max: [f32; MAX_LOOKAHEAD_SAMPLES],
     hist_l: [f32; TP_HIST_RING * 2],
     hist_r: [f32; TP_HIST_RING * 2],
-    prev_p75_l: f32,
-    prev_p75_r: f32,
+    prev_p625_l: f32,
+    prev_p875_l: f32,
+    prev_p625_r: f32,
+    prev_p875_r: f32,
     hist_write_idx: usize,
     delay_len: usize,
     window_len: usize, // `delay_len + 1`, so `read_idx = w - delay_len` is strictly inside the window!
@@ -723,6 +784,7 @@ pub struct LookaheadBrickwallLimiter {
     gain_smooth: f32,
     slow_env: f32,
     inv_lookahead: f32,
+    attack_floor: f32,
     fast_rel_coeff: f32,
     slow_rel_coeff: f32,
 }
@@ -737,8 +799,10 @@ impl LookaheadBrickwallLimiter {
             prefix_max: [0.0; MAX_LOOKAHEAD_SAMPLES],
             hist_l: [0.0; TP_HIST_RING * 2],
             hist_r: [0.0; TP_HIST_RING * 2],
-            prev_p75_l: 0.0,
-            prev_p75_r: 0.0,
+            prev_p625_l: 0.0,
+            prev_p875_l: 0.0,
+            prev_p625_r: 0.0,
+            prev_p875_r: 0.0,
             hist_write_idx: 0,
             delay_len: 0,
             window_len: 0,
@@ -748,6 +812,7 @@ impl LookaheadBrickwallLimiter {
             gain_smooth: 0.0,
             slow_env: 0.0,
             inv_lookahead: 0.0,
+            attack_floor: 0.0,
             fast_rel_coeff: 0.0,
             slow_rel_coeff: 0.0,
         }
@@ -763,14 +828,18 @@ impl LookaheadBrickwallLimiter {
         // Account for 6-sample polyphase FIR group delay so gain reaches `target_g` BEFORE ISP exits delay line
         let eff_lookahead = delay.saturating_sub(6).max(6);
         self.inv_lookahead = 1.0 / (eff_lookahead as f32);
+        // Sample-rate-scaled minimum attack floor (avoids collapsing 1.5 ms lookahead ramp at 192 kHz)
+        self.attack_floor = clamp_f32(0.002 * (48_000.0 / sr), 0.000_2, 0.015);
         self.delay_l.fill(0.0);
         self.delay_r.fill(0.0);
         self.peak_ring.fill(0.0);
         self.prefix_max.fill(0.0);
         self.hist_l.fill(0.0);
         self.hist_r.fill(0.0);
-        self.prev_p75_l = 0.0;
-        self.prev_p75_r = 0.0;
+        self.prev_p625_l = 0.0;
+        self.prev_p875_l = 0.0;
+        self.prev_p625_r = 0.0;
+        self.prev_p875_r = 0.0;
         self.hist_write_idx = 0;
         self.write_idx = 0;
         self.block_pos = 0;
@@ -837,10 +906,18 @@ impl LookaheadBrickwallLimiter {
             let hist_start = hw + 5;
             self.hist_write_idx = (hw + 1) & TP_HIST_MASK;
 
-            let inst_peak =
-                estimate_true_peak_4x_simd(&self.hist_l, hist_start, &mut self.prev_p75_l).max(
-                    estimate_true_peak_4x_simd(&self.hist_r, hist_start, &mut self.prev_p75_r),
-                );
+            let inst_peak = estimate_true_peak_4x_simd(
+                &self.hist_l,
+                hist_start,
+                &mut self.prev_p625_l,
+                &mut self.prev_p875_l,
+            )
+            .max(estimate_true_peak_4x_simd(
+                &self.hist_r,
+                hist_start,
+                &mut self.prev_p625_r,
+                &mut self.prev_p875_r,
+            ));
 
             let w = self.write_idx;
             let read_idx = (w.wrapping_sub(delay)) & LOOKAHEAD_BUF_MASK;
@@ -892,7 +969,7 @@ impl LookaheadBrickwallLimiter {
 
             if target_g < self.gain_smooth {
                 // Linear attack slope bounded by effective lookahead guarantees arrival before peak hits `delayed`
-                let max_step = (1.0 - target_g) * self.inv_lookahead + 0.002;
+                let max_step = (1.0 - target_g) * self.inv_lookahead + self.attack_floor;
                 let next_g = self.gain_smooth - max_step;
                 self.gain_smooth = if next_g > target_g { next_g } else { target_g };
             } else {
@@ -935,10 +1012,12 @@ impl LookaheadBrickwallLimiter {
             }
         }
 
-        self.prev_p75_l = sanitize_scalar(self.prev_p75_l);
-        self.prev_p75_r = sanitize_scalar(self.prev_p75_r);
-        self.gain_smooth = sanitize_scalar(self.gain_smooth).clamp(0.0001, 1.0);
-        self.slow_env = sanitize_scalar(self.slow_env).clamp(0.0001, 1.0);
+        self.prev_p625_l = sanitize_scalar(self.prev_p625_l);
+        self.prev_p875_l = sanitize_scalar(self.prev_p875_l);
+        self.prev_p625_r = sanitize_scalar(self.prev_p625_r);
+        self.prev_p875_r = sanitize_scalar(self.prev_p875_r);
+        self.gain_smooth = sanitize_scalar(self.gain_smooth).clamp(1.0e-6, 1.0);
+        self.slow_env = sanitize_scalar(self.slow_env).clamp(1.0e-6, 1.0);
         (max_out_l, max_out_r)
     }
 }

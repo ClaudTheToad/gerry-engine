@@ -14,10 +14,13 @@ import {
   PCM_CHUNK_TRANSFER_MAGIC,
 } from './worklet-processor';
 
-export const DEFAULT_USER_SLAB_START_OFFSET = 2 * 1024 * 1024; // 2.0 MiB fallback before DSP_READY
+export const DEFAULT_USER_SLAB_START_OFFSET = 4_718_592; // 4.5 MiB fallback before DSP_READY (safe up to 192 kHz)
 export const DEFAULT_SLAB_CAPACITY_BYTES = 56 * 1024 * 1024; // 56.0 MiB static sample slab
+export const DEFAULT_UPLOAD_TIMEOUT_MS = 10_000 as const;
 export const MIN_USER_ASSET_ID = 8 as const;
 export const MAX_USER_ASSET_ID = 511 as const;
+export const MIN_ASSET_SAMPLE_RATE_HZ = 8_000 as const;
+export const MAX_ASSET_SAMPLE_RATE_HZ = 192_000 as const;
 export const IMA_ADPCM_BLOCK_FRAMES_CONST = 64 as const;
 export const IMA_ADPCM_BLOCK_BYTES_CONST = 36 as const;
 const CHUNK_POOL_SIZE = 4;
@@ -39,12 +42,14 @@ export interface UploadedAudioBankHandle {
 interface PendingBufferWaiter {
   resolve: (buf: ArrayBuffer) => void;
   reject: (err: Error) => void;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 interface PendingCommitAck {
   assetId: number;
   resolve: () => void;
   reject: (err: Error) => void;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 /**
@@ -56,6 +61,8 @@ interface PendingCommitAck {
  * - Embeds `opcode = 7 (CommitAsset)` on the final page and **awaits the worklet's commit-ack**
  *   in the recycled buffer header (`hdrU32[4] === PCM_CHUNK_ACK_OK`), eliminating Mode A SAB SPSC
  *   `PlayVoice` races against `MessagePort` IPC and failing fast if `dsp_commit_asset_direct` rejects.
+ * - Supports explicit `targetSlabOffset` for zero-growth circular streaming slot refills and
+ *   per-upload/default timeouts across both pool buffer acquisition and commit acknowledgment.
  */
 export class PcmBankUploader {
   private readonly port: TransferableMessagePortLike;
@@ -65,20 +72,26 @@ export class PcmBankUploader {
   private readonly encoder = new AudioPacketScratchEncoder();
   private readonly boundReturnHandler: (data: unknown) => void;
 
+  private userSlabBaseOffset: number;
   private slabCursorBytes: number;
   private readonly slabCapacityBytes: number;
+  private readonly defaultTimeoutMs: number;
   private nextCommitToken = 1;
   private hasUploadedAny = false;
   private disposed = false;
+  private faultError: Error | null = null;
 
   public constructor(
     port: TransferableMessagePortLike,
-    initialUserSlabOffset = DEFAULT_USER_SLAB_START_OFFSET,
-    slabCapacityBytes = DEFAULT_SLAB_CAPACITY_BYTES,
+    initialUserSlabOffset: number = DEFAULT_USER_SLAB_START_OFFSET,
+    slabCapacityBytes: number = DEFAULT_SLAB_CAPACITY_BYTES,
+    defaultTimeoutMs: number = DEFAULT_UPLOAD_TIMEOUT_MS,
   ) {
     this.port = port;
-    this.slabCursorBytes = align64(initialUserSlabOffset);
+    this.userSlabBaseOffset = align64(Math.max(0, initialUserSlabOffset));
+    this.slabCursorBytes = this.userSlabBaseOffset;
     this.slabCapacityBytes = slabCapacityBytes;
+    this.defaultTimeoutMs = defaultTimeoutMs;
     this.pool = [];
     for (let i = 0; i < CHUNK_POOL_SIZE; i++) {
       this.pool.push(new ArrayBuffer(PCM_CHUNK_TOTAL_BYTES));
@@ -95,6 +108,9 @@ export class PcmBankUploader {
           const pending = this.pendingCommitAcks.get(token);
           if (pending) {
             this.pendingCommitAcks.delete(token);
+            if (pending.timer !== undefined) {
+              clearTimeout(pending.timer);
+            }
             if (ack === PCM_CHUNK_ACK_OK) {
               pending.resolve();
             } else {
@@ -109,6 +125,9 @@ export class PcmBankUploader {
 
         const nextWaiter = this.waiters.shift();
         if (nextWaiter) {
+          if (nextWaiter.timer !== undefined) {
+            clearTimeout(nextWaiter.timer);
+          }
           nextWaiter.resolve(data);
         } else {
           this.pool.push(data);
@@ -127,23 +146,54 @@ export class PcmBankUploader {
     return this.slabCursorBytes;
   }
 
+  public get minUserSlabOffset(): number {
+    return this.userSlabBaseOffset;
+  }
+
   public get pooledBufferCount(): number {
     return this.pool.length;
   }
 
   /**
-   * Synchronizes the user slab cursor to `dsp_user_slab_offset()` returned by `DSP_READY`.
-   * Before any user uploads occur, allows lowering below the `2 MiB` default (e.g. `~1.0 MiB` @ 48 kHz)
-   * to reclaim slab space; once uploads have started, only raises to prevent overlaps.
+   * Synchronizes the user slab base & cursor to `dsp_user_slab_offset()` returned by `DSP_READY`.
+   * Before any user uploads occur, allows lowering below the `4.5 MiB` default (e.g. `~1.0 MiB` @ 48 kHz)
+   * to reclaim slab space; once uploads have started, only raises `slabCursorBytes` to prevent overlaps.
    */
   public setUserSlabBaseOffset(offsetBytes: number): void {
     const aligned = align64(Math.max(0, offsetBytes));
+    this.userSlabBaseOffset = aligned;
     if (!this.hasUploadedAny || aligned > this.slabCursorBytes) {
       this.slabCursorBytes = aligned;
     }
   }
 
-  public dispose(): void {
+  /**
+   * Immediately rejects all in-flight pool-waiters and commit-acks (e.g. on `processorerror`),
+   * ensuring callers never hang forever if the AudioWorklet thread crashes.
+   * When `permanent` is `true` (e.g. fatal `processorerror`), also records the fault so
+   * mid-microtask or subsequent uploads fail fast instead of posting to a dead AudioWorklet.
+   */
+  public abortPending(reason: Error, permanent = false): void {
+    if (permanent && this.faultError === null) {
+      this.faultError = reason;
+    }
+    while (this.waiters.length > 0) {
+      const w = this.waiters.shift()!;
+      if (w.timer !== undefined) {
+        clearTimeout(w.timer);
+      }
+      w.reject(reason);
+    }
+    for (const [, pending] of this.pendingCommitAcks) {
+      if (pending.timer !== undefined) {
+        clearTimeout(pending.timer);
+      }
+      pending.reject(reason);
+    }
+    this.pendingCommitAcks.clear();
+  }
+
+  public dispose(reason?: Error): void {
     if (this.disposed) return;
     this.disposed = true;
     if (typeof this.port.off === 'function') {
@@ -151,27 +201,37 @@ export class PcmBankUploader {
     } else {
       this.port.onmessage = null;
     }
-    const err = new Error('PcmBankUploader disposed before upload completed');
-    while (this.waiters.length > 0) {
-      this.waiters.shift()!.reject(err);
-    }
-    for (const [, pending] of this.pendingCommitAcks) {
-      pending.reject(err);
-    }
-    this.pendingCommitAcks.clear();
+    this.abortPending(reason ?? new Error('PcmBankUploader disposed before upload completed'));
     this.port.close?.();
   }
 
-  private acquireChunkBuffer(): Promise<ArrayBuffer> {
+  private acquireChunkBuffer(timeoutMs: number): Promise<ArrayBuffer> {
     if (this.disposed) {
       return Promise.reject(new Error('PcmBankUploader has been disposed'));
+    }
+    if (this.faultError !== null) {
+      return Promise.reject(this.faultError);
     }
     const ready = this.pool.pop();
     if (ready) {
       return Promise.resolve(ready);
     }
     return new Promise<ArrayBuffer>((resolve, reject) => {
-      this.waiters.push({ resolve, reject });
+      const waiter: PendingBufferWaiter = { resolve, reject };
+      if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+        waiter.timer = setTimeout(() => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx >= 0) {
+            this.waiters.splice(idx, 1);
+          }
+          reject(
+            new Error(
+              `Timed out after ${timeoutMs}ms waiting for recycled PCM transfer buffer from AudioWorklet`,
+            ),
+          );
+        }, timeoutMs);
+      }
+      this.waiters.push(waiter);
     });
   }
 
@@ -193,9 +253,14 @@ export class PcmBankUploader {
     loopStartFrame: number;
     loopEndFrame: number;
     streamSlot: number;
+    targetSlabOffset?: number;
+    timeoutMs?: number;
   }): Promise<UploadedAudioBankHandle> {
     if (this.disposed) {
       throw new Error('PcmBankUploader has been disposed');
+    }
+    if (this.faultError !== null) {
+      throw this.faultError;
     }
     this.validateAssetId(params.assetId);
     if (params.sampleFrames <= 0 || !Number.isInteger(params.sampleFrames)) {
@@ -204,20 +269,86 @@ export class PcmBankUploader {
     if (params.channels !== 1 && params.channels !== 2) {
       throw new RangeError(`channels must be 1 or 2, got ${String(params.channels)}`);
     }
-
-    const totalBytes = params.srcBytes.byteLength;
-    const prevCursor = this.slabCursorBytes;
-    const startOffset = align64(prevCursor);
-    const nextCursor = align64(startOffset + totalBytes);
-    if (startOffset + totalBytes > this.slabCapacityBytes) {
+    if (
+      !Number.isFinite(params.sampleRateHz) ||
+      params.sampleRateHz < MIN_ASSET_SAMPLE_RATE_HZ ||
+      params.sampleRateHz > MAX_ASSET_SAMPLE_RATE_HZ
+    ) {
       throw new RangeError(
-        `Audio sample slab exhausted: need ${totalBytes} B at ${startOffset}, capacity ${this.slabCapacityBytes} B`,
+        `sampleRateHz (${params.sampleRateHz}) must be within [${MIN_ASSET_SAMPLE_RATE_HZ}, ${MAX_ASSET_SAMPLE_RATE_HZ}]`,
       );
     }
-    this.slabCursorBytes = nextCursor;
+    if (
+      !Number.isInteger(params.loopStartFrame) ||
+      !Number.isInteger(params.loopEndFrame) ||
+      params.loopStartFrame < 0 ||
+      params.loopEndFrame < 0
+    ) {
+      throw new RangeError(
+        `loopStartFrame (${params.loopStartFrame}) and loopEndFrame (${params.loopEndFrame}) must be non-negative integers`,
+      );
+    }
+    if (params.loopEndFrame === 0) {
+      if (params.loopStartFrame >= params.sampleFrames) {
+        throw new RangeError(
+          `loopStartFrame (${params.loopStartFrame}) must be < sampleFrames (${params.sampleFrames})`,
+        );
+      }
+    } else if (
+      params.loopEndFrame > params.sampleFrames ||
+      params.loopStartFrame >= params.loopEndFrame
+    ) {
+      throw new RangeError(
+        `Invalid loop range [${params.loopStartFrame}, ${params.loopEndFrame}) for sampleFrames=${params.sampleFrames}`,
+      );
+    }
+    if (
+      !Number.isInteger(params.streamSlot) ||
+      (params.streamSlot !== 0xff && (params.streamSlot < 0 || params.streamSlot > 31))
+    ) {
+      throw new RangeError(
+        `streamSlot (${params.streamSlot}) must be in [0, 31] or 0xff (non-streaming)`,
+      );
+    }
+
+    const totalBytes = params.srcBytes.byteLength;
+    const isFixedOffset = params.targetSlabOffset !== undefined;
+    const prevCursor = this.slabCursorBytes;
+    let startOffset: number;
+    let nextCursor = prevCursor;
+
+    if (isFixedOffset) {
+      const target = params.targetSlabOffset!;
+      if (
+        !Number.isSafeInteger(target) ||
+        target < this.userSlabBaseOffset ||
+        (target & 63) !== 0
+      ) {
+        throw new RangeError(
+          `targetSlabOffset (${target}) must be 64-byte aligned and >= userSlabBaseOffset (${this.userSlabBaseOffset})`,
+        );
+      }
+      if (target + totalBytes > this.slabCapacityBytes) {
+        throw new RangeError(
+          `targetSlabOffset range [${target}..${target + totalBytes}) exceeds slab capacity (${this.slabCapacityBytes} B)`,
+        );
+      }
+      startOffset = target;
+    } else {
+      startOffset = align64(prevCursor);
+      nextCursor = align64(startOffset + totalBytes);
+      if (startOffset + totalBytes > this.slabCapacityBytes) {
+        throw new RangeError(
+          `Audio sample slab exhausted: need ${totalBytes} B at ${startOffset}, capacity ${this.slabCapacityBytes} B`,
+        );
+      }
+      this.slabCursorBytes = nextCursor;
+    }
+
     const prevUploaded = this.hasUploadedAny;
     this.hasUploadedAny = true;
 
+    const effectiveTimeoutMs = params.timeoutMs ?? this.defaultTimeoutMs;
     const commitMeta: CommitAssetParams = {
       assetId: params.assetId,
       slabByteOffset: startOffset,
@@ -231,7 +362,7 @@ export class PcmBankUploader {
     };
 
     const rollbackCursor = (): void => {
-      if (this.slabCursorBytes === nextCursor) {
+      if (!isFixedOffset && this.slabCursorBytes === nextCursor) {
         this.slabCursorBytes = prevCursor;
         this.hasUploadedAny = prevUploaded;
       }
@@ -245,7 +376,11 @@ export class PcmBankUploader {
       while (sent < totalBytes) {
         const chunkLen = Math.min(PCM_CHUNK_MAX_PAYLOAD_BYTES, totalBytes - sent);
         const isFinalChunk = sent + chunkLen >= totalBytes;
-        const pageBuf = await this.acquireChunkBuffer();
+        const pageBuf = await this.acquireChunkBuffer(effectiveTimeoutMs);
+        if (this.disposed || this.faultError !== null) {
+          this.pool.push(pageBuf);
+          throw this.faultError ?? new Error('PcmBankUploader has been disposed');
+        }
 
         const hdrU32 = new Uint32Array(pageBuf, 0, 16);
         hdrU32[0] = PCM_CHUNK_TRANSFER_MAGIC;
@@ -265,12 +400,24 @@ export class PcmBankUploader {
           for (let w = 0; w < 8; w++) {
             hdrU32[8 + w] = pktWords[w]!;
           }
+          const activeToken = commitToken;
           commitAckPromise = new Promise<void>((resolve, reject) => {
-            this.pendingCommitAcks.set(commitToken, {
+            const entry: PendingCommitAck = {
               assetId: params.assetId,
               resolve,
               reject,
-            });
+            };
+            if (effectiveTimeoutMs > 0 && Number.isFinite(effectiveTimeoutMs)) {
+              entry.timer = setTimeout(() => {
+                this.pendingCommitAcks.delete(activeToken);
+                reject(
+                  new Error(
+                    `Timed out after ${effectiveTimeoutMs}ms waiting for AudioWorklet CommitAsset ack (assetId=${params.assetId})`,
+                  ),
+                );
+              }, effectiveTimeoutMs);
+            }
+            this.pendingCommitAcks.set(activeToken, entry);
           });
         }
 
@@ -281,6 +428,10 @@ export class PcmBankUploader {
           this.port.postMessage(pageBuf, [pageBuf]);
         } catch (err) {
           if (commitToken !== 0) {
+            const entry = this.pendingCommitAcks.get(commitToken);
+            if (entry?.timer !== undefined) {
+              clearTimeout(entry.timer);
+            }
             this.pendingCommitAcks.delete(commitToken);
           }
           if (pageBuf.byteLength === PCM_CHUNK_TOTAL_BYTES) {
@@ -313,6 +464,7 @@ export class PcmBankUploader {
   /**
    * Uploads an interleaved `Float32Array` or `Int16Array` PCM asset in `<= 64 KiB` recycled
    * Transferable pages and awaits worklet `CommitAsset` acknowledgment before resolving.
+   * Pass `targetSlabOffset` to overwrite a pre-allocated streaming slot in place without growing the slab cursor.
    */
   public async uploadPcmAsset(params: {
     assetId: number;
@@ -322,11 +474,26 @@ export class PcmBankUploader {
     loopStartFrame?: number;
     loopEndFrame?: number;
     streamSlot?: number;
+    targetSlabOffset?: number;
+    timeoutMs?: number;
   }): Promise<UploadedAudioBankHandle> {
+    const isFloat32 = params.pcmData instanceof Float32Array;
     const isInt16 = params.pcmData instanceof Int16Array;
+    if (!isFloat32 && !isInt16) {
+      throw new TypeError('uploadPcmAsset requires pcmData to be a Float32Array or Int16Array');
+    }
+    if (params.channels !== 1 && params.channels !== 2) {
+      throw new RangeError(`channels must be 1 or 2, got ${String(params.channels)}`);
+    }
+    if (params.channels === 2 && (params.pcmData.length & 1) !== 0) {
+      throw new RangeError(
+        `Stereo uploadPcmAsset requires an even sample count, got ${params.pcmData.length}`,
+      );
+    }
+
     const format = isInt16 ? AudioSampleFormat.PcmI16 : AudioSampleFormat.PcmF32;
     const bytesPerSample = isInt16 ? 2 : 4;
-    const sampleFrames = Math.floor(params.pcmData.length / params.channels);
+    const sampleFrames = params.pcmData.length / params.channels;
     if (sampleFrames <= 0) {
       throw new RangeError('uploadPcmAsset requires at least 1 sample frame');
     }
@@ -347,12 +514,15 @@ export class PcmBankUploader {
       loopStartFrame: params.loopStartFrame ?? 0,
       loopEndFrame: params.loopEndFrame ?? 0,
       streamSlot: params.streamSlot ?? 0xff,
+      targetSlabOffset: params.targetSlabOffset,
+      timeoutMs: params.timeoutMs,
     });
   }
 
   /**
    * Uploads a 4:1 compressed IMA-ADPCM asset (`36`-byte blocks per `64` frames per channel)
    * in `<= 64 KiB` recycled Transferable pages and awaits worklet `CommitAsset` acknowledgment.
+   * Pass `targetSlabOffset` to overwrite a pre-allocated streaming slot in place without growing the slab cursor.
    */
   public async uploadImaAdpcmAsset(params: {
     assetId: number;
@@ -363,7 +533,15 @@ export class PcmBankUploader {
     loopStartFrame?: number;
     loopEndFrame?: number;
     streamSlot?: number;
+    targetSlabOffset?: number;
+    timeoutMs?: number;
   }): Promise<UploadedAudioBankHandle> {
+    if (!(params.adpcmBlocks instanceof Uint8Array)) {
+      throw new TypeError('uploadImaAdpcmAsset requires adpcmBlocks to be a Uint8Array');
+    }
+    if (params.channels !== 1 && params.channels !== 2) {
+      throw new RangeError(`channels must be 1 or 2, got ${String(params.channels)}`);
+    }
     if (params.sampleFrames <= 0 || !Number.isInteger(params.sampleFrames)) {
       throw new RangeError('uploadImaAdpcmAsset requires a positive integer sampleFrames');
     }
@@ -390,6 +568,8 @@ export class PcmBankUploader {
       loopStartFrame: params.loopStartFrame ?? 0,
       loopEndFrame: params.loopEndFrame ?? 0,
       streamSlot: params.streamSlot ?? 0xff,
+      targetSlabOffset: params.targetSlabOffset,
+      timeoutMs: params.timeoutMs,
     });
   }
 }

@@ -109,21 +109,32 @@ pub fn fast_tan_pi(norm_freq: f32) -> f32 {
 }
 
 /// Fast `sin(x)` for arbitrary `x` in radians (`< 0.0005` absolute error).
+/// Uses exact `f64` range reduction on extreme arguments (`|x| > 1e7`) so `as i32` never saturates.
 #[inline(always)]
 pub fn fast_sin(x: f32) -> f32 {
     if !x.is_finite() {
         return 0.0;
     }
-    let inv_tau = 1.0 / TAU;
-    let k = {
+    let a = if x.abs() > 1.0e7 {
+        const TAU_F64: f64 = core::f64::consts::TAU;
+        let xf = x as f64;
+        let q = xf / TAU_F64;
+        let k = if q >= 0.0 {
+            (q + 0.5) as i64
+        } else {
+            (q - 0.5) as i64
+        };
+        (xf - (k as f64) * TAU_F64) as f32
+    } else {
+        let inv_tau = 1.0 / TAU;
         let q = x * inv_tau;
-        if q >= 0.0 {
+        let k = if q >= 0.0 {
             (q + 0.5) as i32
         } else {
             (q - 0.5) as i32
-        }
+        };
+        x - (k as f32) * TAU
     };
-    let a = x - (k as f32) * TAU;
     let u = if a > FRAC_PI_2 {
         PI - a
     } else if a < -FRAC_PI_2 {

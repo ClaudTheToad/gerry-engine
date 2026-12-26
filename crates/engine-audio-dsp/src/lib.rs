@@ -8,9 +8,10 @@
 //! - `16 + 2` `F32x4` `simd128` SoA voice batches (`64` active + `8` `8.0 ms` click-free steal-fade lanes).
 //! - 8×16-sample sub-quantum control loop with dirty-gated Cytomic Trapezoidal SVF (Obstruction
 //!   `800–1500 Hz` pre-SVF reverb vs Occlusion `<= 500 Hz` muffled reverb), zero-subnormal smoother &
-//!   FDN flushing, 1st-order Thiran all-pass Woodworth ITD + Duplex-Theory ILD + audibility-ranked
-//!   Top-8 32-tap Minimum-Phase HRIR FIR, 5-bus + dedicated Master mixer with `2.4 kHz` spectral notch,
-//!   8-line Jot proportional-damped Householder FDN stereo reverb with LFO modulation & 30 Hz DC blocker,
+//!   FDN flushing, unified 1st-order Thiran all-pass Woodworth ITD + Duplex-Theory ILD + audibility-ranked
+//!   Top-8 direct $O(1)$ 3-biquad Minimum-Phase Cytomic HRIR, 5-bus + dedicated Master mixer with
+//!   `2.4 kHz` spectral notch and sample-accurate ducked reverb sends, 8-line Jot proportional-damped
+//!   Householder FDN stereo reverb with linearly ramped LFO modulation & 30 Hz DC blocker,
 //!   and `1.5 ms` $O(1)$ sliding-max ITU-R BS.1770-4 4× polyphase true-peak lookahead brickwall limiter.
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
@@ -1746,8 +1747,831 @@ mod tests {
                     assert!(!is_subnormal(b.thiran_y_r[li]), "subnormal thiran_y_r");
                     assert!(!is_subnormal(b.svf.ic1eq[li]), "subnormal svf.ic1eq");
                     assert!(!is_subnormal(b.svf.ic2eq[li]), "subnormal svf.ic2eq");
+                    for ear in 0..2 {
+                        for st in 0..3 {
+                            assert!(
+                                !is_subnormal(b.hrtf_state[li].ic1[ear][st]),
+                                "subnormal hrtf ic1"
+                            );
+                            assert!(
+                                !is_subnormal(b.hrtf_state[li].ic2[ear][st]),
+                                "subnormal hrtf ic2"
+                            );
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn sample_rates_8khz_and_16khz_preserve_unmuffled_3d_passband_and_attenuate_aliasing() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
+
+        // 1. A 2,000 Hz 48 kHz 3D asset played at 8 kHz (step=6) & 16 kHz (step=3) must NOT be muffled
+        //    (old post-resampling SVF cap cut 8 kHz down to 560 Hz -> -22 dB loss!).
+        let measure_3d_rms_at_sr = |out_sr: f32, tone_hz: f32| -> f32 {
+            dsp_init(out_sr);
+            let off = dsp_user_slab_offset();
+            let frames = 48_000u32;
+            unsafe {
+                let dst = core::slice::from_raw_parts_mut(
+                    dsp_slab_ptr().add(off as usize) as *mut f32,
+                    frames as usize,
+                );
+                for (i, s) in dst.iter_mut().enumerate() {
+                    *s = 0.5 * (core::f32::consts::TAU * tone_hz * (i as f32 / 48_000.0)).sin();
+                }
+            }
+            assert_eq!(
+                dsp_commit_asset_direct(100, off, frames, 0, frames, 48_000, enc),
+                1
+            );
+            let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+            let mut p = make_play_packet(
+                1,
+                100,
+                AUDIO_BUS_COMBAT,
+                4,
+                true,
+                true,
+                [0.0, 0.0, -1.5],
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+            );
+            p.payload.voice.fade_samples_u16 = 16;
+            inbox[0] = p;
+            dsp_process_quantum(1);
+            for _ in 0..8 {
+                dsp_process_quantum(0);
+            }
+            let mut sum_sq = 0.0f32;
+            let mut count = 0usize;
+            for _ in 0..8 {
+                dsp_process_quantum(0);
+                let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+                for &s in ol {
+                    assert!(s.is_finite());
+                    sum_sq += s * s;
+                    count += 1;
+                }
+            }
+            (sum_sq / (count as f32)).sqrt()
+        };
+
+        let rms_8k_2k = measure_3d_rms_at_sr(8_000.0, 2_000.0);
+        let rms_8k_500 = measure_3d_rms_at_sr(8_000.0, 500.0);
+        let diff_8k_db = 20.0 * ((rms_8k_2k + 1e-9) / (rms_8k_500 + 1e-9)).log10();
+        assert!(
+            diff_8k_db > -4.0,
+            "At 8 kHz, 2 kHz 3D tone from 48 kHz asset must stay unmuffled (> -4 dB vs 500 Hz), got {diff_8k_db:.2} dB"
+        );
+
+        let rms_16k_3k = measure_3d_rms_at_sr(16_000.0, 3_000.0);
+        let rms_16k_500 = measure_3d_rms_at_sr(16_000.0, 500.0);
+        let diff_16k_db = 20.0 * ((rms_16k_3k + 1e-9) / (rms_16k_500 + 1e-9)).log10();
+        assert!(
+            diff_16k_db > -4.0,
+            "At 16 kHz, 3 kHz 3D tone from 48 kHz asset must stay unmuffled (> -4 dB vs 500 Hz), got {diff_16k_db:.2} dB"
+        );
+
+        // 2. Source-domain pre-decimation box filter must strongly reject an 8 kHz tone (fs_out alias) on 8 kHz output!
+        let rms_8k_alias = measure_3d_rms_at_sr(8_000.0, 8_000.0);
+        let alias_rej_db = 20.0 * ((rms_8k_alias + 1e-9) / (rms_8k_500 + 1e-9)).log10();
+        assert!(
+            alias_rej_db < -25.0,
+            "Pre-decimation filter must suppress 8 kHz alias on 8 kHz output by > 25 dB, got {alias_rej_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn hrtf_biquad_preserves_192khz_torso_boost_pinna_notch_and_tight_dc_spread() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bank = crate::spatial::MagLsHrtfBank::zeroed();
+
+        for &sr in &[8_000.0f32, 16_000.0, 48_000.0, 96_000.0, 192_000.0] {
+            bank.init(sr);
+            let mut min_dc_db = f32::MAX;
+            let mut max_dc_db = f32::MIN;
+            for bin in 0..crate::spatial::HRTF_TOTAL_BINS {
+                for ear in 0..2 {
+                    // For Cytomic Bell SVF, exact DC gain is 1.0, so overall DC gain == lf_norm!
+                    let dc_db = 20.0 * bank.targets[bin][ear].lf_norm.log10();
+                    min_dc_db = min_dc_db.min(dc_db);
+                    max_dc_db = max_dc_db.max(dc_db);
+                }
+            }
+            assert!(
+                (max_dc_db - min_dc_db) <= 0.15 && max_dc_db.abs() <= 0.15 && min_dc_db.abs() <= 0.15,
+                "Direct 3-biquad HRIR DC/LF spread at {sr} Hz must stay within +/-0.15 dB, got [{min_dc_db:+.3}, {max_dc_db:+.3}] dB"
+            );
+        }
+
+        // Verify 192 kHz impulse response preserves BOTH +1.8 kHz Low torso boost AND 7.8 kHz Level pinna notch!
+        let measure_192k_hrtf_db = |pos: [f32; 3], target_hz: f32| -> f32 {
+            dsp_init(192_000.0);
+            let off = dsp_user_slab_offset();
+            let frames = 1024u32;
+            unsafe {
+                let dst = core::slice::from_raw_parts_mut(
+                    dsp_slab_ptr().add(off as usize) as *mut f32,
+                    frames as usize,
+                );
+                dst.fill(0.0);
+                dst[64] = 0.5;
+            }
+            let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
+            assert_eq!(
+                dsp_commit_asset_direct(101, off, frames, 0, 0, 192_000, enc),
+                1
+            );
+            let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+            let mut p = make_play_packet(
+                1,
+                101,
+                AUDIO_BUS_COMBAT,
+                5,
+                false,
+                true,
+                pos,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+            );
+            p.payload.voice.fade_samples_u16 = 16;
+            inbox[0] = p;
+            dsp_process_quantum(1);
+            let mut ir = Vec::with_capacity(2048);
+            ir.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
+            for _ in 0..15 {
+                dsp_process_quantum(0);
+                ir.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
+            }
+            let dft_db = |freq: f32| -> f32 {
+                let mut re = 0.0f32;
+                let mut im = 0.0f32;
+                for (n, &s) in ir.iter().enumerate() {
+                    let a = core::f32::consts::TAU * freq * (n as f32) / 192_000.0;
+                    re += s * a.cos();
+                    im -= s * a.sin();
+                }
+                20.0 * (re.hypot(im) + 1.0e-12).log10()
+            };
+            dft_db(target_hz) - dft_db(200.0)
+        };
+
+        let torso_192k = measure_192k_hrtf_db([0.0, -4.0, -4.0], 1_800.0);
+        let notch_192k = measure_192k_hrtf_db([0.0, 0.0, -4.0], 7_800.0);
+        assert!(
+            torso_192k > 1.5,
+            "192 kHz Low-elevation HRIR must preserve +1.8 kHz torso boost (> +1.5 dB vs 200 Hz), got {torso_192k:+.2} dB"
+        );
+        assert!(
+            notch_192k < -7.0,
+            "192 kHz Level HRIR must preserve 7.8 kHz pinna notch (< -7.0 dB vs 200 Hz), got {notch_192k:+.2} dB"
+        );
+    }
+
+    #[test]
+    fn limiter_enforces_true_peak_ceiling_across_8khz_48khz_and_192khz_and_extreme_spikes() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lim = crate::reverb_limiter::LookaheadBrickwallLimiter::zeroed();
+
+        for &sr in &[8_000.0f32, 48_000.0, 192_000.0] {
+            lim.init(sr);
+            let mut in_l = [0.0f32; 128];
+            let mut in_r = [0.0f32; 128];
+            let mut out_l = [0.0f32; 128];
+            let mut out_r = [0.0f32; 128];
+            let mut cap = Vec::with_capacity(1024);
+
+            for q in 0..8 {
+                for n in 0..128 {
+                    let g_idx = q * 128 + n;
+                    let v = if (120..140).contains(&g_idx) {
+                        100_000.0 // Extreme +100 dBFS spike straddling quantum 0 -> 1 boundary!
+                    } else if g_idx >= 140 {
+                        if (g_idx & 2) == 0 {
+                            2.0
+                        } else {
+                            -2.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    in_l[n] = v;
+                    in_r[n] = v;
+                }
+                lim.process_quantum_128(&in_l, &in_r, &mut out_l, &mut out_r);
+                cap.extend_from_slice(&out_l);
+            }
+
+            let mut tp = 0.0f32;
+            for idx in 48..(cap.len() - 48) {
+                for sub in 0..16 {
+                    let f = (sub as f32) / 16.0;
+                    let mut acc = 0.0f32;
+                    for m in -20i32..=20i32 {
+                        let x = (m as f32) - f;
+                        let sinc = if x.abs() < 1e-6 {
+                            1.0
+                        } else {
+                            (core::f32::consts::PI * x).sin() / (core::f32::consts::PI * x)
+                        };
+                        let win = 0.54 + 0.46 * (core::f32::consts::PI * x / 20.0).cos();
+                        acc += cap[(idx as i32 + m) as usize] * sinc * win;
+                    }
+                    tp = tp.max(acc.abs());
+                }
+            }
+            assert!(
+                tp <= 0.967,
+                "Limiter 16x true peak at {sr} Hz exceeded -0.29 dBTP (0.967): got {tp:.5}"
+            );
+        }
+    }
+
+    #[test]
+    fn priority_tier_protects_higher_priority_voices_from_stealing() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        dsp_init(48_000.0);
+
+        // Fill all 64 primary slots with priority_tier = 5 voices (voice IDs 1..=64)
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 64) };
+        for (i, slot) in inbox.iter_mut().enumerate() {
+            *slot = make_play_packet(
+                (i as u16) + 1,
+                ASSET_MUSIC_COMBAT_STEM,
+                AUDIO_BUS_DIALOGUE,
+                5,
+                true,
+                false,
+                [0.0; 3],
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+            );
+        }
+        dsp_process_quantum(64);
+        assert_eq!(dsp_active_voice_count(), 64);
+
+        // Attempt to play a lower-priority voice (priority_tier = 2, voice_id = 999) -> MUST be rejected!
+        let inbox2 = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+        inbox2[0] = make_play_packet(
+            999,
+            ASSET_SFX_RIFLE_SHOT,
+            AUDIO_BUS_AMBIENCE,
+            2,
+            true,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        dsp_process_quantum(1);
+        unsafe {
+            let eng = &*DSP_ENGINE.0.get();
+            assert_eq!(
+                eng.voice_id_to_slot[999], 0,
+                "Lower priority_tier=2 voice must NOT steal any priority_tier=5 voice!"
+            );
+            for id in 1..=64 {
+                assert_ne!(
+                    eng.voice_id_to_slot[id], 0,
+                    "High-priority voice {id} must remain intact"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stereo_ima_adpcm_corrupt_step_idx_and_sub_region_loop_decode_safely() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        dsp_init(48_000.0);
+        let off = dsp_user_slab_offset();
+        let num_blocks = 4usize; // 256 frames stereo -> 4 * 2 * 36 = 288 bytes
+        let total_frames = (num_blocks * 64) as u32;
+
+        let mut ch_l = vec![0i16; total_frames as usize];
+        let mut ch_r = vec![0i16; total_frames as usize];
+        for i in 0..(total_frames as usize) {
+            ch_l[i] =
+                (crate::math::fast_sin(core::f32::consts::TAU * 500.0 * (i as f32 / 48_000.0))
+                    * 22_000.0) as i16;
+            ch_r[i] = 0; // Silence on R -> proves L/R stereo channel separation!
+        }
+
+        unsafe {
+            let slab_bytes = core::slice::from_raw_parts_mut(
+                dsp_slab_ptr().add(off as usize),
+                num_blocks * 2 * IMA_ADPCM_BLOCK_BYTES,
+            );
+            for b in 0..num_blocks {
+                let mut blk_l = [0u8; IMA_ADPCM_BLOCK_BYTES];
+                let mut blk_r = [0u8; IMA_ADPCM_BLOCK_BYTES];
+                encode_ima_adpcm_block_64(&ch_l[b * 64..(b + 1) * 64], &mut blk_l);
+                encode_ima_adpcm_block_64(&ch_r[b * 64..(b + 1) * 64], &mut blk_r);
+                let base_l = (b * 2) * IMA_ADPCM_BLOCK_BYTES;
+                let base_r = (b * 2 + 1) * IMA_ADPCM_BLOCK_BYTES;
+                slab_bytes[base_l..base_l + IMA_ADPCM_BLOCK_BYTES].copy_from_slice(&blk_l);
+                slab_bytes[base_r..base_r + IMA_ADPCM_BLOCK_BYTES].copy_from_slice(&blk_r);
+            }
+        }
+        let enc_stereo = 2 | ((AUDIO_FMT_IMA_ADPCM as u16) << 4) | (0xFF << 8);
+        assert_eq!(
+            dsp_commit_asset_direct(110, off, total_frames, 64, total_frames, 48_000, enc_stereo),
+            1
+        );
+
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+        let mut p = make_play_packet(
+            1,
+            110,
+            AUDIO_BUS_MUSIC,
+            4,
+            true,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        p.payload.voice.fade_samples_u16 = 16;
+        p.payload.voice.pitch_q8_8 = 272; // 1.0625x fractional pitch
+        inbox[0] = p;
+        dsp_process_quantum(1);
+        let mut e_l = 0.0f32;
+        let mut e_r = 0.0f32;
+        for _ in 0..4 {
+            dsp_process_quantum(0);
+            let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+            let or = unsafe { core::slice::from_raw_parts(dsp_out_r_ptr(), 128) };
+            for i in 0..128 {
+                assert!(ol[i].is_finite() && or[i].is_finite());
+                e_l += ol[i] * ol[i];
+                e_r += or[i] * or[i];
+            }
+        }
+        assert!(
+            e_l > 20.0 && e_r < 1.0e-5,
+            "Stereo IMA-ADPCM must decode L cleanly while keeping silent R at 0: L={e_l}, R={e_r}"
+        );
+
+        // Corrupt IMA-ADPCM block (step_idx = 255, all 0xFF nibbles) must never panic or emit NaN/Inf!
+        let corrupt_off = ((off as usize) + 1024 + 63) & !63;
+        unsafe {
+            let dst = core::slice::from_raw_parts_mut(
+                dsp_slab_ptr().add(corrupt_off),
+                IMA_ADPCM_BLOCK_BYTES,
+            );
+            dst.fill(0xFF);
+        }
+        let enc_mono = 1 | ((AUDIO_FMT_IMA_ADPCM as u16) << 4) | (0xFF << 8);
+        assert_eq!(
+            dsp_commit_asset_direct(111, corrupt_off as u32, 64, 0, 64, 48_000, enc_mono),
+            1
+        );
+        let inbox2 = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+        inbox2[0] = make_play_packet(
+            2,
+            111,
+            AUDIO_BUS_COMBAT,
+            4,
+            true,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        dsp_process_quantum(1);
+        for _ in 0..3 {
+            dsp_process_quantum(0);
+            let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+            assert!(ol.iter().all(|s| s.is_finite()));
+        }
+    }
+
+    #[test]
+    fn combat_bus_2400hz_notch_carves_under_dialogue_and_reverb_send_interpolates_without_lag() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
+
+        // 1. Measure 2.4 kHz vs 400 Hz on P2 Combat with and without P0 Dialogue active
+        let run_combat_tone = |freq_hz: f32, with_dialogue: bool| -> f32 {
+            dsp_init(48_000.0);
+            let off = dsp_user_slab_offset();
+            let frames = 4096u32;
+            unsafe {
+                let dst = core::slice::from_raw_parts_mut(
+                    dsp_slab_ptr().add(off as usize) as *mut f32,
+                    frames as usize,
+                );
+                for (i, s) in dst.iter_mut().enumerate() {
+                    *s = 0.2 * (core::f32::consts::TAU * freq_hz * (i as f32 / 48_000.0)).sin();
+                }
+            }
+            assert_eq!(
+                dsp_commit_asset_direct(120, off, frames, 0, frames, 48_000, enc),
+                1
+            );
+            let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 3) };
+            let mut p_c = make_play_packet(
+                1,
+                120,
+                AUDIO_BUS_COMBAT,
+                4,
+                true,
+                false,
+                [0.0; 3],
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+            );
+            p_c.payload.voice.fade_samples_u16 = 16;
+            inbox[0] = p_c;
+            if with_dialogue {
+                // Keep combined peak < 0.708 limiter soft-knee so we isolate pure 2.4 kHz notch response
+                inbox[1] = make_play_packet(
+                    2,
+                    ASSET_VO_SYNTH_DIALOGUE,
+                    AUDIO_BUS_DIALOGUE,
+                    5,
+                    false,
+                    false,
+                    [0.0; 3],
+                    0.45,
+                    0.0,
+                    0.0,
+                    0.0,
+                );
+                dsp_process_quantum(2);
+            } else {
+                dsp_process_quantum(1);
+            }
+            // Wait 0.52s (~195 quanta): Dialogue (0.50s) has just ended while 250ms notch release still holds!
+            for _ in 0..195 {
+                dsp_process_quantum(0);
+            }
+            let mut energy = 0.0f32;
+            for _ in 0..8 {
+                dsp_process_quantum(0);
+                let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+                for &s in ol {
+                    energy += s * s;
+                }
+            }
+            10.0 * (energy / (8.0 * 128.0) + 1e-18).log10()
+        };
+
+        let c_2400_open = run_combat_tone(2_400.0, false);
+        let c_2400_carved = run_combat_tone(2_400.0, true);
+        let c_400_open = run_combat_tone(400.0, false);
+        let c_400_carved = run_combat_tone(400.0, true);
+        assert!(
+            (c_2400_open - c_2400_carved) > 2.0,
+            "Dialogue must carve >= 2.0 dB @ 2.4 kHz on Combat bus: open={c_2400_open:.2}dB, carved={c_2400_carved:.2}dB"
+        );
+        assert!(
+            (c_400_open - c_400_carved).abs() < 0.8,
+            "2.4 kHz notch must leave 400 Hz Combat bass untouched (< 0.8 dB delta): open={c_400_open:.2}dB, carved={c_400_carved:.2}dB"
+        );
+
+        // 2. Verify reverb send responds immediately on the SAME quantum a bus gain changes (zero 1-quantum lag!)
+        dsp_init(48_000.0);
+        let off = dsp_user_slab_offset();
+        unsafe {
+            let dst =
+                core::slice::from_raw_parts_mut(dsp_slab_ptr().add(off as usize) as *mut f32, 512);
+            dst.fill(0.5);
+        }
+        assert_eq!(
+            dsp_commit_asset_direct(121, off, 512, 0, 512, 48_000, enc),
+            1
+        );
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
+        inbox[0] = make_bus_gain_packet(AUDIO_BUS_COMBAT, 0.0);
+        inbox[1] = make_play_packet(
+            10,
+            121,
+            AUDIO_BUS_COMBAT,
+            4,
+            true,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+        );
+        dsp_process_quantum(2);
+        unsafe {
+            let eng = &*DSP_ENGINE.0.get();
+            assert!(
+                eng.mixer.reverb_send[127].abs() < 1.0e-5,
+                "Reverb send must ramp to 0.0 by end of quantum 0 when bus is muted: got {}",
+                eng.mixer.reverb_send[127]
+            );
+        }
+    }
+
+    #[test]
+    fn stream_refill_mask_and_streaming_underrun_telemetry_fire_accurately() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        dsp_init(48_000.0);
+        let off = dsp_user_slab_offset();
+        let frames = 256u32; // < 1.0s (48,000 frames) -> triggers stream_refill_mask immediately!
+        unsafe {
+            let dst = core::slice::from_raw_parts_mut(
+                dsp_slab_ptr().add(off as usize) as *mut f32,
+                frames as usize,
+            );
+            dst.fill(0.25);
+        }
+        let stream_slot = 2u16;
+        let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (stream_slot << 8);
+        assert_eq!(
+            dsp_commit_asset_direct(130, off, frames, 0, 0, 48_000, enc),
+            1
+        );
+
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+        inbox[0] = make_play_packet(
+            5,
+            130,
+            AUDIO_BUS_MUSIC,
+            4,
+            false,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        dsp_process_quantum(1);
+        let telem = unsafe { &*dsp_telemetry_ptr() };
+        assert_ne!(
+            telem.load_stream_refill_mask() & (1 << 2),
+            0,
+            "Streaming asset with < 1.0s remaining must assert stream_refill_mask bit 2"
+        );
+        // Drain past 256 frames -> one-shot streaming slot EOF increments underrun_count!
+        dsp_process_quantum(0);
+        dsp_process_quantum(0);
+        assert!(
+            telem.load_underrun_count() >= 1,
+            "Exhausting streaming slot must increment underrun_count"
+        );
+    }
+
+    #[test]
+    fn stereo_bell_svf_set_bell_recomputes_on_center_q_and_sr_changes() {
+        let mut bell = crate::svf::StereoBellSvf::new();
+        let inv_48k = 1.0 / 48_000.0;
+        let measure_resp_at = |b: &mut crate::svf::StereoBellSvf, freq: f32, sr: f32| -> f32 {
+            // Reset filter by settling on tone
+            let mut sum_sq = 0.0f32;
+            for n in 0..1024 {
+                let x = (core::f32::consts::TAU * freq * (n as f32 / sr)).sin();
+                let y = b.process_mono_sample(x);
+                if n >= 512 {
+                    sum_sq += y * y;
+                }
+            }
+            (sum_sq / 512.0).sqrt()
+        };
+
+        bell.set_bell(1_000.0, 2.0, -9.0, inv_48k);
+        let r_1k_before = measure_resp_at(&mut bell, 1_000.0, 48_000.0);
+        let r_4k_before = measure_resp_at(&mut bell, 4_000.0, 48_000.0);
+        assert!(r_1k_before < r_4k_before * 0.55);
+
+        // Change ONLY center_hz (1 kHz -> 4 kHz) keeping gain_db == -9.0 unchanged!
+        bell.set_bell(4_000.0, 2.0, -9.0, inv_48k);
+        let r_1k_after = measure_resp_at(&mut bell, 1_000.0, 48_000.0);
+        let r_4k_after = measure_resp_at(&mut bell, 4_000.0, 48_000.0);
+        assert!(
+            r_4k_after < r_1k_after * 0.55,
+            "StereoBellSvf::set_bell must recompute when center_hz changes with same gain_db: @1k={r_1k_after}, @4k={r_4k_after}"
+        );
+
+        // Change ONLY inv_sample_rate (48 kHz -> 96 kHz) with same center_hz=4 kHz, q=2.0, gain_db=-9.0!
+        bell.set_bell(4_000.0, 2.0, -9.0, 1.0 / 96_000.0);
+        let r_4k_96k = measure_resp_at(&mut bell, 4_000.0, 96_000.0);
+        let r_8k_96k = measure_resp_at(&mut bell, 8_000.0, 96_000.0);
+        assert!(
+            r_4k_96k < r_8k_96k * 0.60,
+            "StereoBellSvf::set_bell must recompute when inv_sample_rate changes: @4k={r_4k_96k}, @8k={r_8k_96k}"
+        );
+    }
+
+    #[test]
+    fn exact_s15_eof_deactivates_cleanly_without_phantom_spike_or_double_underrun() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let stream_enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (1u16 << 8);
+
+        // 1. 3D one-shot at 48 kHz (`frames = 15`, `eof_tail_drain_samples = 161` -> ends on exact s == 15)
+        //    and 192 kHz (`frames = 16`, `eof_tail_drain_samples = 512` -> ends on exact s == 15)
+        for &(sr, frames) in &[(48_000.0f32, 15u32), (192_000.0f32, 16u32)] {
+            dsp_init(sr);
+            let off = dsp_user_slab_offset();
+            unsafe {
+                let dst = core::slice::from_raw_parts_mut(
+                    dsp_slab_ptr().add(off as usize) as *mut f32,
+                    frames as usize,
+                );
+                dst.fill(0.5);
+            }
+            assert_eq!(
+                dsp_commit_asset_direct(140, off, frames, 0, 0, sr as u32, stream_enc),
+                1
+            );
+            let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+            let mut p = make_play_packet(
+                1,
+                140,
+                AUDIO_BUS_COMBAT,
+                4,
+                false,
+                true,
+                [0.0, 0.0, -1.5],
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+            );
+            p.payload.voice.fade_samples_u16 = 4;
+            inbox[0] = p;
+            dsp_process_quantum(1);
+
+            let mut out = Vec::with_capacity(12 * 128);
+            out.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
+            for _ in 0..11 {
+                dsp_process_quantum(0);
+                out.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
+            }
+
+            let telem = unsafe { &*dsp_telemetry_ptr() };
+            assert_eq!(
+                dsp_active_voice_count(),
+                0,
+                "3D s==15 EOF at {sr} Hz must deactivate cleanly"
+            );
+            assert_eq!(
+                telem.load_underrun_count(),
+                1,
+                "3D s==15 EOF at {sr} Hz must increment underrun_count exactly once"
+            );
+            // After initial asset + tail drain + limiter lookahead, output must stay silent (no phantom spike!)
+            let tail_check_start = (frames as usize) + 600;
+            let max_late = out[tail_check_start..]
+                .iter()
+                .fold(0.0f32, |m, &s| m.max(s.abs()));
+            assert!(
+                max_late < 1.0e-3,
+                "3D s==15 EOF at {sr} Hz emitted phantom spike after drain: max_late={max_late}"
+            );
+        }
+
+        // 2. 2D one-shot at 48 kHz (`16` frames @ 0.25x pitch -> exact 64 samples, ends on s == 15)
+        dsp_init(48_000.0);
+        let off = dsp_user_slab_offset();
+        unsafe {
+            let dst =
+                core::slice::from_raw_parts_mut(dsp_slab_ptr().add(off as usize) as *mut f32, 16);
+            dst.fill(0.5);
+        }
+        assert_eq!(
+            dsp_commit_asset_direct(141, off, 16, 0, 0, 48_000, stream_enc),
+            1
+        );
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+        let mut p2d = make_play_packet(
+            2,
+            141,
+            AUDIO_BUS_MUSIC,
+            4,
+            false,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        p2d.payload.voice.pitch_q8_8 = 64; // 0.25x -> 64 output samples
+        p2d.payload.voice.fade_samples_u16 = 4;
+        inbox[0] = p2d;
+        dsp_process_quantum(1);
+        assert_eq!(
+            dsp_active_voice_count(),
+            0,
+            "2D s==15 EOF (64 samples) must deactivate inside quantum 0"
+        );
+        dsp_process_quantum(0);
+        let telem = unsafe { &*dsp_telemetry_ptr() };
+        assert_eq!(
+            telem.load_underrun_count(),
+            1,
+            "2D s==15 EOF must increment underrun_count exactly once"
+        );
+        // Check samples strictly past 64 + 72-sample limiter lookahead (= 136 -> index 8 of quantum 1) are silent
+        let ol_q1 = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+        let max_post_eof = ol_q1[16..].iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(
+            max_post_eof < 1.0e-5,
+            "2D s==15 EOF must not emit extra samples past 64 + lookahead: got {max_post_eof}"
+        );
+    }
+
+    #[test]
+    fn low_sample_rate_spatial_update_clamps_log2_fc_target_without_deadband() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        dsp_init(8_000.0);
+        let max_expected_log2 = crate::math::fast_log2(0.44 * 8_000.0);
+
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
+        inbox[0] = make_play_packet(
+            1,
+            ASSET_MUSIC_COMBAT_STEM,
+            AUDIO_BUS_COMBAT,
+            4,
+            true,
+            true,
+            [0.0, 0.0, -2.0],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let mut upd = make_play_packet(
+            1,
+            0,
+            AUDIO_BUS_COMBAT,
+            4,
+            true,
+            true,
+            [0.5, 0.0, -2.0],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        upd.opcode = AUDIO_OP_UPDATE_VOICE_SPATIAL;
+        inbox[1] = upd;
+        dsp_process_quantum(2);
+
+        unsafe {
+            let eng = &*DSP_ENGINE.0.get();
+            let target = eng.batches[0].svf.log2_fc_target[0];
+            assert!(
+                target <= max_expected_log2 + 0.02,
+                "8 kHz UpdateVoiceSpatial must keep log2_fc_target clamped to <= {max_expected_log2:.3}, got {target:.3}"
+            );
+        }
+
+        // Verify obs=1 (~801 Hz) and occ=1 (~351 Hz) cutoffs are preserved identically at 8 kHz!
+        let listener = crate::spatial::ListenerState::new();
+        let t_obs = crate::spatial::compute_3d_spatial_targets(
+            &listener,
+            [0.0, 0.0, -1.5],
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            8_000.0,
+            None,
+        );
+        let t_occ = crate::spatial::compute_3d_spatial_targets(
+            &listener,
+            [0.0, 0.0, -1.5],
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            8_000.0,
+            None,
+        );
+        let fc_obs = 2.0f32.powf(t_obs.log2_fc_target);
+        let fc_occ = 2.0f32.powf(t_occ.log2_fc_target);
+        assert!(
+            (750.0..=850.0).contains(&fc_obs),
+            "8 kHz obs=1 cutoff must stay ~801 Hz, got {fc_obs:.1} Hz"
+        );
+        assert!(
+            (320.0..=380.0).contains(&fc_occ),
+            "8 kHz occ=1 cutoff must stay ~351 Hz, got {fc_occ:.1} Hz"
+        );
     }
 }

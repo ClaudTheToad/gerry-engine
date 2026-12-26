@@ -1,4 +1,9 @@
 import {
+  type BrowserAudioGate04Options,
+  type BrowserAudioGate04Result,
+  runBrowserAudioWorkletGate04,
+} from './gate-0-4-browser';
+import {
   AudioPacketScratchEncoder,
   AudioSampleFormat,
   BuiltinProceduralAssetId,
@@ -8,10 +13,13 @@ import {
 } from './packets';
 import {
   DEFAULT_SLAB_CAPACITY_BYTES,
+  DEFAULT_UPLOAD_TIMEOUT_MS,
   DEFAULT_USER_SLAB_START_OFFSET,
   IMA_ADPCM_BLOCK_BYTES_CONST,
   IMA_ADPCM_BLOCK_FRAMES_CONST,
+  MAX_ASSET_SAMPLE_RATE_HZ,
   MAX_USER_ASSET_ID,
+  MIN_ASSET_SAMPLE_RATE_HZ,
   MIN_USER_ASSET_ID,
   PcmBankUploader,
   type UploadedAudioBankHandle,
@@ -26,19 +34,22 @@ import {
   createEmptyAudioTelemetry,
   createOptimalAudioTransport,
   f32ToU32Bits,
+  isSabHostSuspended,
   readSabAudioTelemetry,
+  setSabHostSuspendedFlag,
   u32BitsToF32,
   validateAudioSpscRingSab,
 } from './transports';
 import {
   type AudioDspWasmExports,
   type AudioDspWasmSource,
+  type CompiledAudioDspSource,
   compileAudioDspModule,
+  compileAudioDspModuleWithBytes,
   fetchAudioDspWasmBytes,
   instantiateAudioDspSync,
 } from './wasm-loader';
 import { AUDIO_QUANTUM_FRAMES_CONST } from './worklet-constants';
-import workletEntryUrl from './worklet-entry.ts?worker&url';
 import {
   AUDIO_WORKLET_PROCESSOR_SOURCE,
   ENGINE_AUDIO_WORKLET_PROCESSOR_NAME,
@@ -59,8 +70,9 @@ import {
   type WorkletSuspendedMessage,
   createAudioWorkletModuleBlobUrl,
 } from './worklet-processor';
+import { AUDIO_WORKLET_MODULE_URL } from './worklet-url';
 
-export const AUDIO_WORKLET_MODULE_URL: string = workletEntryUrl;
+export { AUDIO_WORKLET_MODULE_URL };
 
 export interface AudioEngineHostOptions {
   wasmUrlOrSource: AudioDspWasmSource;
@@ -72,17 +84,20 @@ export interface AudioEngineHostOptions {
   workletModuleUrl?: string | URL;
   /** Max milliseconds to wait for `DSP_READY` handshake from AudioWorklet (default `5000`). */
   readyTimeoutMs?: number;
+  /** Optional callback invoked if the AudioWorklet thread crashes (`processorerror`) or reports a post-init `DSP_ERROR`. */
+  onProcessorError?: (err: Error) => void;
 }
 
 /**
  * Browser `AudioContext` + `AudioWorkletNode` Lifecycle Coordinator (`AudioEngineHost`).
  *
- * - Compiles `engine_audio_dsp.wasm` off the audio thread via `WebAssembly.compileStreaming`.
+ * - Compiles `engine_audio_dsp.wasm` off the audio thread via single-fetch `WebAssembly.compileStreaming`.
  * - Loads the CSP-safe Vite 8 bundled `worklet-entry.ts?worker&url` ES module (zero `blob:` URLs).
  * - Automatically selects Mode A (`65,792 B` `SharedArrayBuffer` SPSC ring) when `crossOriginIsolated`
  *   is active, or gracefully falls back to Mode B (`4 × 4,160 B` Zero-GC Transferable `ArrayBuffer` pool).
- * - Fail-fast `DSP_READY` / `DSP_ERROR` / timeout handshake (never returns a silently dead host!).
- * - Syncs autoplay-suspended state to transport & worklet and cleanly terminates `process()` via `SHUTDOWN`.
+ * - Fail-fast `DSP_READY` / `DSP_ERROR` / `processorerror` / timeout handshake (never returns a silently dead host!).
+ * - Propagates autoplay-suspended state via atomic SAB `hostFlags` (even after `detachSabProducer()`)
+ *   and cleanly terminates `process()` via `SHUTDOWN`.
  */
 export class AudioEngineHost {
   public readonly context: AudioContext;
@@ -127,6 +142,9 @@ export class AudioEngineHost {
   private syncSuspendedState(): void {
     if (this.closed) return;
     const isSuspended = (this.context.state as string) !== 'running';
+    if (this.sabTelemetryView) {
+      setSabHostSuspendedFlag(this.sabTelemetryView, isSuspended);
+    }
     this.transport?.setSuspended?.(isSuspended);
     try {
       const msg: WorkletSuspendedMessage = { type: 'SUSPENDED', suspended: isSuspended };
@@ -149,6 +167,7 @@ export class AudioEngineHost {
     let uploader: PcmBankUploader | null = null;
     let workletNode: AudioWorkletNode | null = null;
     let transport: AudioCommandTransport | null = null;
+    let compiled: CompiledAudioDspSource | null = null;
 
     try {
       const moduleUrl = options.workletModuleUrl
@@ -156,7 +175,7 @@ export class AudioEngineHost {
         : AUDIO_WORKLET_MODULE_URL;
       await context.audioWorklet.addModule(moduleUrl);
 
-      const dspModule = await compileAudioDspModule(options.wasmUrlOrSource);
+      compiled = await compileAudioDspModuleWithBytes(options.wasmUrlOrSource);
       workletNode = new AudioWorkletNode(context, ENGINE_AUDIO_WORKLET_PROCESSOR_NAME, {
         numberOfInputs: 0,
         numberOfOutputs: 1,
@@ -173,17 +192,47 @@ export class AudioEngineHost {
 
       let resolveReady!: (msg: WorkletDspReadyMessage) => void;
       let rejectReady!: (err: Error) => void;
+      let readySettled = false;
       const readyPromise = new Promise<WorkletDspReadyMessage>((resolve, reject) => {
         resolveReady = resolve;
         rejectReady = reject;
       });
+      readyPromise.catch(() => {});
+
+      const handleWorkletFailure = (err: Error, permanent: boolean): void => {
+        uploader?.abortPending(err, permanent);
+        if (!readySettled) {
+          readySettled = true;
+          rejectReady(err);
+        } else {
+          options.onProcessorError?.(err);
+        }
+      };
+
+      workletNode.onprocessorerror = (ev: Event) => {
+        const detail =
+          ev &&
+          typeof ev === 'object' &&
+          'message' in ev &&
+          typeof (ev as { message?: unknown }).message === 'string'
+            ? (ev as { message: string }).message
+            : 'AudioWorkletProcessor crashed (processorerror)';
+        handleWorkletFailure(new Error(`AudioWorklet processor error: ${detail}`), true);
+      };
+
       const onControlPayload = (payload: unknown): void => {
         if (typeof payload === 'object' && payload !== null && 'type' in payload) {
           const typed = payload as WorkletDspReadyMessage | WorkletDspErrorMessage;
           if (typed.type === 'DSP_READY') {
-            resolveReady(typed);
+            if (!readySettled) {
+              readySettled = true;
+              resolveReady(typed);
+            }
           } else if (typed.type === 'DSP_ERROR') {
-            rejectReady(new Error(`AudioWorklet DSP initialization failed: ${typed.message}`));
+            const prefix = readySettled
+              ? 'AudioWorklet DSP runtime error'
+              : 'AudioWorklet DSP initialization failed';
+            handleWorkletFailure(new Error(`${prefix}: ${typed.message}`), false);
           }
         }
       };
@@ -203,9 +252,13 @@ export class AudioEngineHost {
       );
 
       const initialSuspended = (context.state as string) !== 'running';
+      if (transport.sharedRingBuffer !== null) {
+        setSabHostSuspendedFlag(new Uint32Array(transport.sharedRingBuffer), initialSuspended);
+      }
+
       const initMsg: WorkletInitMessage = {
         type: 'INIT_DSP',
-        dspModule,
+        dspModule: compiled.module,
         ringSab: transport.sharedRingBuffer,
         sampleRate: context.sampleRate,
         assetPort: assetChannel.port2 as unknown as TransferableMessagePortLike,
@@ -213,22 +266,34 @@ export class AudioEngineHost {
       };
 
       try {
-        workletNode.port.postMessage(initMsg, [assetChannel.port2]);
-      } catch {
-        // Safari / embedded WebView `DataCloneError` guard on `WebAssembly.Module`:
-        // works for ALL source types (`string` URL, `URL`, `Response`, `Uint8Array`, `ArrayBuffer`).
-        const rawBytes = await fetchAudioDspWasmBytes(options.wasmUrlOrSource);
-        workletNode.port.postMessage(
-          {
-            type: 'INIT_DSP',
-            wasmBytes: rawBytes,
-            ringSab: transport.sharedRingBuffer,
-            sampleRate: context.sampleRate,
-            assetPort: assetChannel.port2,
-            suspended: initialSuspended,
-          },
-          [rawBytes, assetChannel.port2],
-        );
+        try {
+          workletNode.port.postMessage(initMsg, [assetChannel.port2]);
+        } catch (postErr) {
+          // Safari / embedded WebView `DataCloneError` guard on `WebAssembly.Module`:
+          // reuses the single-fetch bytes without issuing a second network request.
+          const isDataCloneError =
+            typeof DOMException !== 'undefined' &&
+            postErr instanceof DOMException &&
+            postErr.name === 'DataCloneError';
+          if (!isDataCloneError) {
+            throw postErr;
+          }
+          const rawBytes = await compiled.getTransferableBytes();
+          workletNode.port.postMessage(
+            {
+              type: 'INIT_DSP',
+              wasmBytes: rawBytes,
+              ringSab: transport.sharedRingBuffer,
+              sampleRate: context.sampleRate,
+              assetPort: assetChannel.port2,
+              suspended: initialSuspended,
+            },
+            [rawBytes, assetChannel.port2],
+          );
+        }
+      } finally {
+        compiled.release();
+        compiled = null;
       }
 
       const timeoutMs = options.readyTimeoutMs ?? 5_000;
@@ -238,15 +303,14 @@ export class AudioEngineHost {
         readyMsg = await Promise.race([
           readyPromise,
           new Promise<WorkletDspReadyMessage>((_resolve, reject) => {
-            timeoutHandle = setTimeout(
-              () =>
-                reject(
-                  new Error(
-                    `Timed out after ${timeoutMs}ms waiting for AudioWorklet DSP_READY handshake`,
-                  ),
+            timeoutHandle = setTimeout(() => {
+              readySettled = true;
+              reject(
+                new Error(
+                  `Timed out after ${timeoutMs}ms waiting for AudioWorklet DSP_READY handshake`,
                 ),
-              timeoutMs,
-            );
+              );
+            }, timeoutMs);
           }),
         ]);
       } finally {
@@ -266,6 +330,7 @@ export class AudioEngineHost {
         assetChannel.port1,
       );
     } catch (err) {
+      compiled?.release();
       uploader?.dispose();
       transport?.dispose?.();
       if (workletNode) {
@@ -275,6 +340,7 @@ export class AudioEngineHost {
         } catch {
           // ignore
         }
+        workletNode.onprocessorerror = null;
         workletNode.port.onmessage = null;
         workletNode.port.close?.();
         workletNode.disconnect();
@@ -289,7 +355,7 @@ export class AudioEngineHost {
   /**
    * Relinquishes Main Thread SAB producer writes after handing `transport.sharedRingBuffer`
    * to a dedicated Engine Worker, enforcing strict SPSC single-producer ownership while
-   * keeping Main Thread `readTelemetry()` operational.
+   * keeping Main Thread `readTelemetry()` and atomic `AUDIO_HOST_FLAG_SUSPENDED` sync operational.
    */
   public detachSabProducer(): void {
     if (this.transport instanceof SabSpscAudioTransport) {
@@ -341,6 +407,7 @@ export class AudioEngineHost {
     } catch {
       // Port already closed
     }
+    this.workletNode.onprocessorerror = null;
     this.workletNode.port.onmessage = null;
     this.workletNode.port.close?.();
     this.assetPort1?.close();
@@ -358,12 +425,15 @@ export {
   AudioSampleFormat,
   BuiltinProceduralAssetId,
   DEFAULT_SLAB_CAPACITY_BYTES,
+  DEFAULT_UPLOAD_TIMEOUT_MS,
   DEFAULT_USER_SLAB_START_OFFSET,
   ENGINE_AUDIO_WORKLET_PROCESSOR_NAME,
   EngineAudioWorkletKernel,
   IMA_ADPCM_BLOCK_BYTES_CONST,
   IMA_ADPCM_BLOCK_FRAMES_CONST,
+  MAX_ASSET_SAMPLE_RATE_HZ,
   MAX_USER_ASSET_ID,
+  MIN_ASSET_SAMPLE_RATE_HZ,
   MIN_USER_ASSET_ID,
   PCM_CHUNK_ACK_OFFSET_WORDS,
   PCM_CHUNK_ACK_OK,
@@ -377,13 +447,17 @@ export {
   SabSpscAudioTransport,
   TransferablePoolAudioTransport,
   compileAudioDspModule,
+  compileAudioDspModuleWithBytes,
   createAudioWorkletModuleBlobUrl,
   createEmptyAudioTelemetry,
   createOptimalAudioTransport,
   f32ToU32Bits,
   fetchAudioDspWasmBytes,
   instantiateAudioDspSync,
+  isSabHostSuspended,
   readSabAudioTelemetry,
+  runBrowserAudioWorkletGate04,
+  setSabHostSuspendedFlag,
   supportsWebCodecsOpusDecoder,
   u32BitsToF32,
   validateAudioSpscRingSab,
@@ -391,7 +465,10 @@ export {
   type AudioDspWasmExports,
   type AudioDspWasmSource,
   type AudioTelemetrySnapshot,
+  type BrowserAudioGate04Options,
+  type BrowserAudioGate04Result,
   type CommitAssetParams,
+  type CompiledAudioDspSource,
   type PlayVoiceParams,
   type TransferableMessagePortLike,
   type UpdateVoiceSpatialParams,

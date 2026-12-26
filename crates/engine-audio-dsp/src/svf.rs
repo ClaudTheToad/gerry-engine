@@ -8,7 +8,7 @@
 //! - Also provides `StereoBellSvf` for the `P2 Combat` bus `-4.5 dB @ 2.4 kHz (Q = 1.2)`
 //!   dynamic vocal-masking spectral notch and minimum-phase HRIR synthesis.
 
-use crate::math::{clamp_f32, db_to_linear, fast_exp2, fast_tan_pi};
+use crate::math::{clamp_f32, db_to_linear, fast_exp2, fast_log2, fast_tan_pi};
 use crate::simd::{sanitize_scalar, F32x4};
 
 /// `log2(20400.0)` — Full-bandwidth unoccluded cutoff in log2-Hz.
@@ -69,13 +69,21 @@ impl SvfLowPassBatch4 {
     /// Resets all 4 filter lanes in place without allocating a temporary stack copy.
     #[inline]
     pub fn reset_all_open(&mut self) {
+        self.reset_all_open_for_max_fc(20_400.0);
+    }
+
+    /// Resets all 4 filter lanes in place, clamping initial `log2_fc` to `log2(max_fc_hz)`
+    /// so low sample rates (e.g. `8 kHz`) have zero initial multi-octave deadband.
+    #[inline]
+    pub fn reset_all_open_for_max_fc(&mut self, max_fc_hz: f32) {
+        let init_log2 = fast_log2(clamp_f32(max_fc_hz, 60.0, 20_400.0)).min(DEFAULT_LOG2_CUTOFF_HZ);
         self.ic1eq.fill(0.0);
         self.ic2eq.fill(0.0);
         self.a1.fill(0.25);
         self.a2.fill(0.25);
         self.a3.fill(0.25);
-        self.log2_fc_curr.fill(DEFAULT_LOG2_CUTOFF_HZ);
-        self.log2_fc_target.fill(DEFAULT_LOG2_CUTOFF_HZ);
+        self.log2_fc_curr.fill(init_log2);
+        self.log2_fc_target.fill(init_log2);
         self.coeffs_dirty.fill(1);
     }
 
@@ -89,11 +97,13 @@ impl SvfLowPassBatch4 {
 
     #[inline(always)]
     pub fn reset_lane(&mut self, lane: usize, log2_fc: f32, inv_sample_rate: f32, max_fc_hz: f32) {
+        let max_log2 = fast_log2(clamp_f32(max_fc_hz, 60.0, 20_400.0));
+        let clamped_log2 = clamp_f32(log2_fc, fast_log2(60.0), max_log2);
         self.ic1eq[lane] = 0.0;
         self.ic2eq[lane] = 0.0;
-        self.log2_fc_curr[lane] = log2_fc;
-        self.log2_fc_target[lane] = log2_fc;
-        let fc = clamp_f32(fast_exp2(log2_fc), 60.0, max_fc_hz);
+        self.log2_fc_curr[lane] = clamped_log2;
+        self.log2_fc_target[lane] = clamped_log2;
+        let fc = clamp_f32(fast_exp2(clamped_log2), 60.0, max_fc_hz);
         let g = fast_tan_pi(fc * inv_sample_rate);
         let a1 = 1.0 / (1.0 + g * (g + BUTTERWORTH_K));
         let a2 = g * a1;
@@ -199,7 +209,10 @@ pub struct StereoBellSvf {
     a2: f32,
     a3: f32,
     m1: f32,
+    last_center_hz: f32,
+    last_q: f32,
     last_gain_db: f32,
+    last_inv_sr: f32,
     initialized: bool,
 }
 
@@ -216,7 +229,10 @@ impl StereoBellSvf {
             a2: 0.0,
             a3: 0.0,
             m1: 0.0,
+            last_center_hz: 0.0,
+            last_q: 0.0,
             last_gain_db: 0.0,
+            last_inv_sr: 0.0,
             initialized: false,
         }
     }
@@ -227,7 +243,12 @@ impl StereoBellSvf {
     /// `m0 = 1, m1 = k * (A^2 - 1), m2 = 0`, `out = v0 + m1 * v1`.
     #[inline(always)]
     pub fn set_bell(&mut self, center_hz: f32, q: f32, gain_db: f32, inv_sample_rate: f32) {
-        if self.initialized && (gain_db - self.last_gain_db).abs() < 1.0e-4 {
+        if self.initialized
+            && (gain_db - self.last_gain_db).abs() < 1.0e-4
+            && (center_hz - self.last_center_hz).abs() < 1.0e-3
+            && (q - self.last_q).abs() < 1.0e-4
+            && (inv_sample_rate - self.last_inv_sr).abs() < 1.0e-9
+        {
             return;
         }
         let safe_q = if q > 0.1 { q } else { 0.1 };
@@ -240,7 +261,10 @@ impl StereoBellSvf {
         self.a2 = g * a1;
         self.a3 = g * self.a2;
         self.m1 = k * (a_amp * a_amp - 1.0);
+        self.last_center_hz = center_hz;
+        self.last_q = q;
         self.last_gain_db = gain_db;
+        self.last_inv_sr = inv_sample_rate;
         self.initialized = true;
     }
 

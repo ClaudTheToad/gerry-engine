@@ -1,13 +1,14 @@
 //! 3D Binaural Spatializer: Hybrid Listener, Pole-Safe Woodworth Spherical-Head ITD (`< 1.5 kHz`),
 //! Duplex-Theory ILD + Cranial Head-Shadow Shelf (`> 1.5 kHz`), Elevation Pinna Cues with
-//! Hysteresis & Top-8 Priority 32-Tap Minimum-Phase HRIR FIR Bank (`spatial.rs`).
+//! Hysteresis & Top-8 Priority Direct $O(1)$ 3-Biquad Minimum-Phase Cytomic HRIR Bank (`spatial.rs`).
 
 use crate::math::{
-    clamp_f32, db_to_linear, fast_asin_nonneg, fast_atan2, fast_cos, fast_log2, fast_sin, fast_sqrt,
+    clamp_f32, db_to_linear, fast_asin_nonneg, fast_atan2, fast_cos, fast_log2, fast_sin,
+    fast_sqrt, fast_tan_pi,
 };
-use crate::simd::F32x4;
-use crate::svf::{StereoBellSvf, DEFAULT_LOG2_CUTOFF_HZ};
-use core::f32::consts::{PI, TAU};
+use crate::simd::sanitize_scalar;
+use crate::svf::DEFAULT_LOG2_CUTOFF_HZ;
+use core::f32::consts::TAU;
 
 /// Human average effective head radius `a = 0.0875 m` divided by speed of sound `c = 343.0 m/s`.
 const WOODWORTH_HEAD_A_OVER_C: f32 = 0.0875 / 343.0; // 0.000255102 s (max ITD = 0.6558 ms)
@@ -256,11 +257,9 @@ pub fn compute_3d_spatial_targets(
 
     let total_oct_drop = 4.67 * obs_only + 5.86 * occ + rear_oct_drop + air_oct_drop;
     let min_log2 = fast_log2(250.0); // ~7.96578
-    let log2_fc_target = clamp_f32(
-        DEFAULT_LOG2_CUTOFF_HZ - total_oct_drop,
-        min_log2,
-        DEFAULT_LOG2_CUTOFF_HZ,
-    );
+    let max_log2 =
+        fast_log2(clamp_f32(0.44 * sample_rate_hz, 2_000.0, 20_400.0)).min(DEFAULT_LOG2_CUTOFF_HZ);
+    let log2_fc_target = clamp_f32(DEFAULT_LOG2_CUTOFF_HZ - total_oct_drop, min_log2, max_log2);
 
     let direct_occ_atten = (1.0 - 0.4988 * obs_only) * db_to_linear(-18.0 * occ);
     let rev_occ_atten = db_to_linear(-9.0 * occ); // Obstruction does NOT attenuate reverb!
@@ -346,41 +345,259 @@ pub fn quantize_azimuth_24(sin_az: f32, cos_az: f32) -> u8 {
     ((scaled as usize) % HRTF_AZIMUTH_BINS) as u8
 }
 
-/// 3-Elevation × 24-Azimuth (`72` directions) × Stereo × 32-Tap (`8 × F32x4`) Time-Indexed
-/// Minimum-Phase HRIR Kernel Bank used in series with Woodworth ITD for the Top-8 3D voices.
+/// 3-Elevation × 24-Azimuth (`72` directions) × Stereo × 3-Stage Direct Minimum-Phase
+/// Cytomic Bell HRIR Bank used in series after Thiran Woodworth ITD for the Top-8 3D voices.
 pub const HRTF_ELEVATION_BINS: usize = 3;
 pub const HRTF_AZIMUTH_BINS: usize = 24;
 pub const HRTF_TOTAL_BINS: usize = HRTF_ELEVATION_BINS * HRTF_AZIMUTH_BINS; // 72
-pub const HRTF_TAPS: usize = 32;
-pub const HRTF_VEC4_BLOCKS: usize = HRTF_TAPS / 4; // 8 SIMD F32x4 blocks
+pub const HRTF_BIQUAD_STAGES: usize = 3;
 
+/// Canonical Cytomic Bell SVF design parameters `(g, k, m1)` for one HRIR spectral stage.
+/// Smoothing `(g, k, m1)` directly guarantees exact passivity and unconditional stability
+/// at every intermediate sub-quantum crossfade point across `8_000..=192_000 Hz`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct HrtfBellTarget {
+    pub g: f32,
+    pub k: f32,
+    pub m1: f32,
+}
+
+impl HrtfBellTarget {
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            g: 0.0,
+            k: 0.0,
+            m1: 0.0,
+        }
+    }
+
+    #[inline]
+    fn from_bell(center_hz: f32, q: f32, gain_db: f32, inv_sr: f32) -> Self {
+        let safe_q = if q > 0.1 { q } else { 0.1 };
+        let a_amp = db_to_linear(gain_db * 0.5);
+        let norm_fc = clamp_f32(center_hz * inv_sr, 0.000_5, 0.44);
+        let g = fast_tan_pi(norm_fc);
+        let k = 1.0 / (safe_q * if a_amp > 0.05 { a_amp } else { 0.05 });
+        let m1 = k * (a_amp * a_amp - 1.0);
+        Self { g, k, m1 }
+    }
+
+    /// Exact digital bilinear magnitude squared `|H(j * omega)|^2` evaluated at `s_d = j * tan(pi * f / fs)`.
+    #[inline]
+    fn mag_sq_at_tan(&self, tan_w: f32) -> f32 {
+        // H_bell(j*w_d) = ((g^2 - w_d^2) + j * (k + m1) * g * w_d) / ((g^2 - w_d^2) + j * k * g * w_d)
+        let re = self.g * self.g - tan_w * tan_w;
+        let gw = self.g * tan_w;
+        let im_num = (self.k + self.m1) * gw;
+        let im_den = self.k * gw;
+        let den = re * re + im_den * im_den;
+        if den > 1.0e-18 {
+            (re * re + im_num * im_num) / den
+        } else {
+            1.0
+        }
+    }
+}
+
+/// Target 3-stage Cytomic Bell HRIR parameters + exact `|H(200 Hz)| == 1.0` passband normalization
+/// for one `(direction, ear)`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct HrtfEarTarget {
+    pub stages: [HrtfBellTarget; HRTF_BIQUAD_STAGES],
+    pub lf_norm: f32,
+}
+
+impl HrtfEarTarget {
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            stages: [HrtfBellTarget::zeroed(); HRTF_BIQUAD_STAGES],
+            lf_norm: 0.0,
+        }
+    }
+}
+
+/// Per-voice direct $O(1)$ 3-biquad stereo minimum-phase Cytomic HRIR filter state (`.bss`-zeroed).
+///
+/// Smoothly slews `(g, k, m1, lf_norm)` every 16-sample sub-quantum toward the active direction's
+/// `HrtfEarTarget`, recomputing exact passive trapezoidal coefficients `(a1, a2, a3)` only while
+/// dirty, and flushes all 12 integrator states every 16 samples to eliminate subnormals.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct HrtfBiquadVoiceState {
+    pub ic1: [[f32; HRTF_BIQUAD_STAGES]; 2],
+    pub ic2: [[f32; HRTF_BIQUAD_STAGES]; 2],
+    pub g: [[f32; HRTF_BIQUAD_STAGES]; 2],
+    pub k: [[f32; HRTF_BIQUAD_STAGES]; 2],
+    pub m1: [[f32; HRTF_BIQUAD_STAGES]; 2],
+    pub a1: [[f32; HRTF_BIQUAD_STAGES]; 2],
+    pub a2: [[f32; HRTF_BIQUAD_STAGES]; 2],
+    pub a3: [[f32; HRTF_BIQUAD_STAGES]; 2],
+    pub lf_norm: [f32; 2],
+    pub dirty: bool,
+}
+
+impl HrtfBiquadVoiceState {
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            ic1: [[0.0; HRTF_BIQUAD_STAGES]; 2],
+            ic2: [[0.0; HRTF_BIQUAD_STAGES]; 2],
+            g: [[0.0; HRTF_BIQUAD_STAGES]; 2],
+            k: [[0.0; HRTF_BIQUAD_STAGES]; 2],
+            m1: [[0.0; HRTF_BIQUAD_STAGES]; 2],
+            a1: [[0.0; HRTF_BIQUAD_STAGES]; 2],
+            a2: [[0.0; HRTF_BIQUAD_STAGES]; 2],
+            a3: [[0.0; HRTF_BIQUAD_STAGES]; 2],
+            lf_norm: [0.0; 2],
+            dirty: false,
+        }
+    }
+
+    #[inline]
+    pub fn reset_zero(&mut self) {
+        *self = Self::zeroed();
+    }
+
+    /// Snaps coefficients cleanly to `target` and clears integrator states (used on voice spawn).
+    #[inline]
+    pub fn snap_to(&mut self, target: &[HrtfEarTarget; 2]) {
+        self.ic1 = [[0.0; HRTF_BIQUAD_STAGES]; 2];
+        self.ic2 = [[0.0; HRTF_BIQUAD_STAGES]; 2];
+        for (ear, ear_t) in target.iter().enumerate() {
+            for s in 0..HRTF_BIQUAD_STAGES {
+                let st = ear_t.stages[s];
+                self.g[ear][s] = st.g;
+                self.k[ear][s] = st.k;
+                self.m1[ear][s] = st.m1;
+                let a1 = 1.0 / (1.0 + st.g * (st.g + st.k));
+                let a2 = st.g * a1;
+                let a3 = st.g * a2;
+                self.a1[ear][s] = a1;
+                self.a2[ear][s] = a2;
+                self.a3[ear][s] = a3;
+            }
+            self.lf_norm[ear] = ear_t.lf_norm;
+        }
+        self.dirty = false;
+    }
+
+    /// Sub-quantum control-rate coefficient smoother (`beta` ~ 8 ms). Skips in 1 branch when converged.
+    #[inline(always)]
+    pub fn update_subquantum(&mut self, target: &[HrtfEarTarget; 2], beta: f32) {
+        if !self.dirty {
+            return;
+        }
+        const SNAP_EPS: f32 = 1.0e-5;
+        let mut still_dirty = false;
+        for (ear, ear_t) in target.iter().enumerate() {
+            for s in 0..HRTF_BIQUAD_STAGES {
+                let st = ear_t.stages[s];
+                let mut g = self.g[ear][s] + beta * (st.g - self.g[ear][s]);
+                let mut k = self.k[ear][s] + beta * (st.k - self.k[ear][s]);
+                let mut m1 = self.m1[ear][s] + beta * (st.m1 - self.m1[ear][s]);
+                if (st.g - g).abs() <= SNAP_EPS
+                    && (st.k - k).abs() <= SNAP_EPS
+                    && (st.m1 - m1).abs() <= SNAP_EPS
+                {
+                    g = st.g;
+                    k = st.k;
+                    m1 = st.m1;
+                } else {
+                    still_dirty = true;
+                }
+                self.g[ear][s] = g;
+                self.k[ear][s] = k;
+                self.m1[ear][s] = m1;
+                let a1 = 1.0 / (1.0 + g * (g + k));
+                let a2 = g * a1;
+                let a3 = g * a2;
+                self.a1[ear][s] = a1;
+                self.a2[ear][s] = a2;
+                self.a3[ear][s] = a3;
+            }
+            let mut ln = self.lf_norm[ear] + beta * (ear_t.lf_norm - self.lf_norm[ear]);
+            if (ear_t.lf_norm - ln).abs() <= SNAP_EPS {
+                ln = ear_t.lf_norm;
+            } else {
+                still_dirty = true;
+            }
+            self.lf_norm[ear] = ln;
+        }
+        self.dirty = still_dirty;
+    }
+
+    /// Processes one post-Thiran-ITD stereo pair `(in_l, in_r)` through the 3-stage minimum-phase
+    /// Cytomic Bell cascade in $O(1)$ per sample with zero FIR truncation at any sample rate.
+    #[inline(always)]
+    pub fn process_stereo_sample(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let mut xl = in_l;
+        let mut xr = in_r;
+
+        let mut s = 0usize;
+        while s < HRTF_BIQUAD_STAGES {
+            let v3_l = xl - self.ic2[0][s];
+            let v1_l = self.a1[0][s] * self.ic1[0][s] + self.a2[0][s] * v3_l;
+            let v2_l = self.ic2[0][s] + self.a2[0][s] * self.ic1[0][s] + self.a3[0][s] * v3_l;
+            self.ic1[0][s] = v1_l + v1_l - self.ic1[0][s];
+            self.ic2[0][s] = v2_l + v2_l - self.ic2[0][s];
+            xl += self.m1[0][s] * v1_l;
+
+            let v3_r = xr - self.ic2[1][s];
+            let v1_r = self.a1[1][s] * self.ic1[1][s] + self.a2[1][s] * v3_r;
+            let v2_r = self.ic2[1][s] + self.a2[1][s] * self.ic1[1][s] + self.a3[1][s] * v3_r;
+            self.ic1[1][s] = v1_r + v1_r - self.ic1[1][s];
+            self.ic2[1][s] = v2_r + v2_r - self.ic2[1][s];
+            xr += self.m1[1][s] * v1_r;
+
+            s += 1;
+        }
+
+        (xl * self.lf_norm[0], xr * self.lf_norm[1])
+    }
+
+    #[inline(always)]
+    pub fn sanitize_states(&mut self) {
+        for ear in 0..2 {
+            for s in 0..HRTF_BIQUAD_STAGES {
+                self.ic1[ear][s] = sanitize_scalar(self.ic1[ear][s]);
+                self.ic2[ear][s] = sanitize_scalar(self.ic2[ear][s]);
+            }
+        }
+    }
+}
+
+/// 3-Elevation × 24-Azimuth (`72` directions) × Stereo 3-Stage Minimum-Phase Cytomic Bell
+/// Parametric HRIR Coefficient Bank (sample-rate invariant across `8_000..=192_000 Hz`).
 #[repr(C, align(64))]
 pub struct MagLsHrtfBank {
-    /// `[elev*24 + sector][ear (0=L, 1=R)][vec4_block (0..8)][lane (0..4)]` stored time-reversed
-    /// for direct SIMD dot-product against oldest->newest contiguous ITD-delayed ring history.
-    pub kernels_rev: [[[[f32; 4]; HRTF_VEC4_BLOCKS]; 2]; HRTF_TOTAL_BINS],
+    pub targets: [[HrtfEarTarget; 2]; HRTF_TOTAL_BINS],
 }
 
 impl MagLsHrtfBank {
     #[inline]
     pub const fn zeroed() -> Self {
         Self {
-            kernels_rev: [[[[0.0; 4]; HRTF_VEC4_BLOCKS]; 2]; HRTF_TOTAL_BINS],
+            targets: [[HrtfEarTarget::zeroed(); 2]; HRTF_TOTAL_BINS],
         }
     }
 
-    /// Synthesizes sample-rate-invariant (`8_000..=192_000 Hz`) minimum-phase 32-tap binaural
-    /// HRIRs by cascading exact minimum-phase Cytomic Bell SVFs (concha resonance, `-8..-14 dB`
-    /// elevation-dependent pinna spectral notch at `6.2 / 7.8 / 9.6 kHz`, and below-horizon torso
-    /// bounce), applying a smooth 4-tap tail window, and RMS-normalizing (`||h||_2 == 1.0`).
+    /// Precomputes exact sample-rate-invariant (`8_000..=192_000 Hz`) minimum-phase 3-stage
+    /// Cytomic Bell HRIR parameters (concha resonance, `-8..-14 dB` elevation-dependent pinna
+    /// spectral notch at `6.2 / 7.8 / 9.6 kHz`, and below-horizon `1.8 kHz` torso bounce)
+    /// normalized analytically to exact `|H(200 Hz)| == 1.0` (`< 0.02 dB` DC/LF spread).
     pub fn init(&mut self, sample_rate_hz: f32) {
         let sr = clamp_f32(sample_rate_hz, 8_000.0, 192_000.0);
         let inv_sr = 1.0 / sr;
         let nyq_guard_hz = 0.42 * sr;
+        let tan_200 = fast_tan_pi(200.0 * inv_sr);
 
         // Elevation parameters: (sin_elev, pinna_notch_hz, concha_high_boost_db, torso_boost_db)
         let elev_specs: [(f32, f32, f32, f32); HRTF_ELEVATION_BINS] = [
-            (-0.707, 6_200.0, -1.0, 2.5), // Low (-45 deg): 6.2 kHz pinna notch + torso reflection
+            (-0.707, 6_200.0, -1.0, 2.5), // Low (-45 deg): 6.2 kHz pinna notch + 1.8 kHz torso bounce
             (0.0, 7_800.0, 0.0, 0.0),     // Level (0 deg): 7.8 kHz canonical horizontal pinna notch
             (0.707, 9_600.0, 1.5, 0.0),   // High (+45 deg): 9.6 kHz elevated notch + presence lift
         ];
@@ -412,97 +629,27 @@ impl MagLsHrtfBank {
                         0.0
                     };
 
-                    let mut f_concha = StereoBellSvf::new();
-                    let mut f_pinna = StereoBellSvf::new();
-                    let mut f_torso = StereoBellSvf::new();
-                    f_concha.set_bell(concha_hz, 1.4, concha_db, inv_sr);
-                    f_pinna.set_bell(notch_hz, 2.6, pinna_notch_db, inv_sr);
-                    f_torso.set_bell(torso_hz, 1.8, torso_db, inv_sr);
+                    let s_concha = HrtfBellTarget::from_bell(concha_hz, 1.4, concha_db, inv_sr);
+                    let s_pinna = HrtfBellTarget::from_bell(notch_hz, 2.6, pinna_notch_db, inv_sr);
+                    let s_torso = HrtfBellTarget::from_bell(torso_hz, 1.8, torso_db, inv_sr);
 
-                    let mut taps = [0.0f32; HRTF_TAPS];
-                    for (k, tap) in taps.iter_mut().enumerate() {
-                        let x0 = if k == 0 { 1.0 } else { 0.0 };
-                        let x1 = f_concha.process_mono_sample(x0);
-                        let x2 = f_pinna.process_mono_sample(x1);
-                        let mut y = f_torso.process_mono_sample(x2);
-                        // Smooth 4-sample half-Hann tail taper eliminates truncation ripple at 96/192 kHz
-                        if k >= HRTF_TAPS - 4 {
-                            let idx = (k - (HRTF_TAPS - 4)) as f32;
-                            let w = 0.5 * (1.0 + fast_cos(PI * (idx + 1.0) * 0.25));
-                            y *= w;
-                        }
-                        *tap = y;
-                    }
+                    let mag_sq_200 = s_concha.mag_sq_at_tan(tan_200)
+                        * s_pinna.mag_sq_at_tan(tan_200)
+                        * s_torso.mag_sq_at_tan(tan_200);
+                    let lf_norm =
+                        1.0 / fast_sqrt(if mag_sq_200 > 1.0e-6 { mag_sq_200 } else { 1.0 });
 
-                    // Passband RMS energy normalization (`||h||_2 == 1.0`) preserves loudness across bins
-                    let mut energy = 0.0f32;
-                    for &v in &taps {
-                        energy += v * v;
-                    }
-                    let inv_rms = 1.0 / fast_sqrt(if energy > 1.0e-6 { energy } else { 1.0 });
-
-                    // Store reversed (`h[31 - m]`) so oldest->newest contiguous history dot-product
-                    // evaluates `sum_{k=0..31} h[k] * x[n - delay - k]` via 8 F32x4 FMAs.
-                    for m in 0..HRTF_TAPS {
-                        let rev_tap = taps[HRTF_TAPS - 1 - m] * inv_rms;
-                        self.kernels_rev[bin][ear][m >> 2][m & 3] = rev_tap;
-                    }
+                    self.targets[bin][ear] = HrtfEarTarget {
+                        stages: [s_concha, s_pinna, s_torso],
+                        lf_norm,
+                    };
                 }
             }
         }
     }
 
-    /// Convolves a 32-sample oldest->newest contiguous slice from a mirrored ITD ring buffer
-    /// (`ring[start .. start + 32]`, with `ring[start - 1]` for fractional delay `frac in [0, 1)`)
-    /// directly in SIMD with zero modulo ops and zero stack copies.
     #[inline(always)]
-    pub fn convolve_ear_mirrored(
-        &self,
-        hrtf_index: u8,
-        ear: usize,
-        ring_mirrored: &[f32],
-        start: usize,
-        frac: f32,
-    ) -> f32 {
-        let idx = (hrtf_index as usize) % HRTF_TOTAL_BINS;
-        let k = &self.kernels_rev[idx][ear & 1];
-
-        let mut acc = F32x4::splat(0.0);
-        if frac <= 1.0e-5 {
-            let mut b = 0usize;
-            while b < HRTF_VEC4_BLOCKS {
-                let off = start + (b << 2);
-                let x = F32x4::new(
-                    ring_mirrored[off],
-                    ring_mirrored[off + 1],
-                    ring_mirrored[off + 2],
-                    ring_mirrored[off + 3],
-                );
-                acc = acc.add(x.mul(F32x4::load_array(&k[b])));
-                b += 1;
-            }
-        } else {
-            let vf = F32x4::splat(frac);
-            let mut b = 0usize;
-            while b < HRTF_VEC4_BLOCKS {
-                let off = start + (b << 2);
-                let cur = F32x4::new(
-                    ring_mirrored[off],
-                    ring_mirrored[off + 1],
-                    ring_mirrored[off + 2],
-                    ring_mirrored[off + 3],
-                );
-                let older = F32x4::new(
-                    ring_mirrored[off - 1],
-                    ring_mirrored[off],
-                    ring_mirrored[off + 1],
-                    ring_mirrored[off + 2],
-                );
-                let interp = cur.add(vf.mul(older.sub(cur)));
-                acc = acc.add(interp.mul(F32x4::load_array(&k[b])));
-                b += 1;
-            }
-        }
-        acc.horizontal_sum()
+    pub fn get_bin(&self, hrtf_index: u8) -> &[HrtfEarTarget; 2] {
+        &self.targets[(hrtf_index as usize) % HRTF_TOTAL_BINS]
     }
 }
