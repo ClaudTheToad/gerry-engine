@@ -1,0 +1,14 @@
+# Cross-Origin Isolation headers for Cloudflare Pages / Netlify static hosting
+# Enables Mode A (Dedicated Worker + OffscreenCanvas + SharedArrayBuffer)
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Resource-Policy: same-origin
+
+/*.wasm
+  Content-Type: application/wasm
+  Cross-Origin-Resource-Policy: same-origin
+
+/wasm/*.wasm
+  Content-Type: application/wasm
+  Cross-Origin-Resource-Policy: same-origin

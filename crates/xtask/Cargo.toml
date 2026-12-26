@@ -1,0 +1,12 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Workspace ABI TypeScript codegen & zero-glue Wasm build orchestrator"
+
+[dependencies]
+engine-abi = { workspace = true }

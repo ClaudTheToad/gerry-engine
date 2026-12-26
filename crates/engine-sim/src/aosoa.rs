@@ -1,0 +1,457 @@
+//! Two-Stream 64-Byte Cache-Aligned `Chunk4` AoSoA World (`AoSoAWorld`).
+//!
+//! Splits hot frustum-culling bounding spheres (`SpatialBoundsChunk4`, 64 B = 1 cache line
+//! for 4 entities) from warm interpolation poses (`KinematicsTransformChunk4`, 192 B = 3 cache
+//! lines for 4 entities), eliminating pure-SoA 17-page TLB/prefetcher thrashing and skipping
+//! ~80% of cold transform memory reads on off-screen culled entities.
+//!
+//! Ref:
+//! - Richard Fabian, *Data-Oriented Design* (Ch. 8 §8.11.1–8.11.2, Ch. 9 §9.6 & §9.11)
+//! - Garney & Preisz, *Video Game Optimization* ("Fix Critical Stride Issues")
+
+use crate::hibitset::HiBitSet64;
+
+/// Maximum dynamic entities stored in `AoSoAWorld` (`51,200 = 50 * 1024`, multiple of `1024`).
+/// Accommodates the `50,000`-entity stress benchmark plus `1,200` dynamic runtime spawn slots
+/// while keeping static `.bss` well under the fixed `32.0 MiB` Wasm linear memory ceiling.
+pub const WORLD_MAX_ENTITIES: usize = 51_200;
+/// Number of 4-wide `Chunk4` SIMD blocks (`51,200 / 4 = 12,800`).
+pub const WORLD_MAX_CHUNKS4: usize = WORLD_MAX_ENTITIES / 4;
+/// Number of distinct `(mesh_id, material_id)` render cohort buckets (`32`).
+pub const WORLD_COHORT_BUCKETS: usize = 32;
+
+/// Sentinel radius (`-inf`) stored in inactive/tail `Chunk4` lanes so `-radius = +inf` and
+/// `dist >= -radius` evaluates to `false` across all finite frustum plane distances with zero branches.
+pub const INACTIVE_BOUND_RADIUS_SENTINEL: f32 = f32::NEG_INFINITY;
+
+/// Stream A (HOT): Scanned linearly for ALL active renderable chunks (`12,800 * 64 B = 800 KiB`).
+/// Exactly 1 CPU L1 cache line (64 bytes) for 4 entities -> 100% cache-line utilization!
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug)]
+pub struct SpatialBoundsChunk4 {
+    pub curr_px: [f32; 4],
+    pub curr_py: [f32; 4],
+    pub curr_pz: [f32; 4],
+    /// Conservative sphere radius (`base_radius * scale + motion_pad`), or `-1.0` if inactive.
+    pub bound_radius_padded: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<SpatialBoundsChunk4>() == 64);
+const _: () = assert!(core::mem::align_of::<SpatialBoundsChunk4>() == 64);
+
+impl SpatialBoundsChunk4 {
+    /// Strictly all-zero bit pattern so static `AoSoAWorld` resides in `.bss` (`SHT_NOBITS`).
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            curr_px: [0.0; 4],
+            curr_py: [0.0; 4],
+            curr_pz: [0.0; 4],
+            bound_radius_padded: [0.0; 4],
+        }
+    }
+
+    #[inline]
+    pub const fn inactive() -> Self {
+        Self {
+            curr_px: [0.0; 4],
+            curr_py: [0.0; 4],
+            curr_pz: [0.0; 4],
+            bound_radius_padded: [INACTIVE_BOUND_RADIUS_SENTINEL; 4],
+        }
+    }
+}
+
+/// Stream B (WARM): Fetched lazily ONLY when `SpatialBoundsChunk4` passes 6-plane frustum culling
+/// (`vis_mask != 0`), or during simulation tick integration (`12,800 * 192 B = 2.34 MiB`).
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug)]
+pub struct KinematicsTransformChunk4 {
+    // Cache Line 0 (64 B): Previous world position + strictly positive uniform scale (`> 0.0`).
+    pub prev_px: [f32; 4],
+    pub prev_py: [f32; 4],
+    pub prev_pz: [f32; 4],
+    pub uniform_scale: [f32; 4],
+    // Cache Line 1 (64 B): Previous unit orientation quaternion `(x, y, z, w)`.
+    pub prev_qx: [f32; 4],
+    pub prev_qy: [f32; 4],
+    pub prev_qz: [f32; 4],
+    pub prev_qw: [f32; 4],
+    // Cache Line 2 (64 B): Current unit orientation quaternion `(x, y, z, w)`.
+    pub curr_qx: [f32; 4],
+    pub curr_qy: [f32; 4],
+    pub curr_qz: [f32; 4],
+    pub curr_qw: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<KinematicsTransformChunk4>() == 192);
+const _: () = assert!(core::mem::align_of::<KinematicsTransformChunk4>() == 64);
+
+impl KinematicsTransformChunk4 {
+    /// Strictly all-zero bit pattern so static `AoSoAWorld` resides in `.bss` (`SHT_NOBITS`).
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            prev_px: [0.0; 4],
+            prev_py: [0.0; 4],
+            prev_pz: [0.0; 4],
+            uniform_scale: [0.0; 4],
+            prev_qx: [0.0; 4],
+            prev_qy: [0.0; 4],
+            prev_qz: [0.0; 4],
+            prev_qw: [0.0; 4],
+            curr_qx: [0.0; 4],
+            curr_qy: [0.0; 4],
+            curr_qz: [0.0; 4],
+            curr_qw: [0.0; 4],
+        }
+    }
+
+    #[inline]
+    pub const fn identity() -> Self {
+        Self {
+            prev_px: [0.0; 4],
+            prev_py: [0.0; 4],
+            prev_pz: [0.0; 4],
+            uniform_scale: [1.0; 4],
+            prev_qx: [0.0; 4],
+            prev_qy: [0.0; 4],
+            prev_qz: [0.0; 4],
+            prev_qw: [1.0; 4],
+            curr_qx: [0.0; 4],
+            curr_qy: [0.0; 4],
+            curr_qz: [0.0; 4],
+            curr_qw: [1.0; 4],
+        }
+    }
+}
+
+/// Stream C (SIMULATION): 4-wide velocity & steering/ballistic auxiliary parameters (`64 B`).
+#[repr(C, align(64))]
+#[derive(Copy, Clone, Debug)]
+pub struct MotionChunk4 {
+    pub vel_x: [f32; 4],
+    pub vel_y: [f32; 4],
+    pub vel_z: [f32; 4],
+    /// Angular spin rate (`rad/s`) for crowd/ballistic Tier-B entities.
+    pub spin_rate: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<MotionChunk4>() == 64);
+const _: () = assert!(core::mem::align_of::<MotionChunk4>() == 64);
+
+impl MotionChunk4 {
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            vel_x: [0.0; 4],
+            vel_y: [0.0; 4],
+            vel_z: [0.0; 4],
+            spin_rate: [0.0; 4],
+        }
+    }
+}
+
+/// Registered `(mesh_id, material_id)` pair for each of the `32` cohort draw buckets.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CohortArchetype {
+    pub mesh_id: u32,
+    pub material_id: u32,
+}
+
+/// Complete pre-allocated `.bss`-resident AoSoA Entity World (`~4.15 MiB` fixed footprint).
+#[repr(C, align(64))]
+pub struct AoSoAWorld {
+    pub bounds: [SpatialBoundsChunk4; WORLD_MAX_CHUNKS4],
+    pub transforms: [KinematicsTransformChunk4; WORLD_MAX_CHUNKS4],
+    pub motion: [MotionChunk4; WORLD_MAX_CHUNKS4],
+    /// Render cohort bucket index (`0..31`) per entity slot.
+    pub entity_bucket: [u8; WORLD_MAX_ENTITIES],
+    /// Base unpadded sphere radius per entity slot (used when syncing awake Rapier bodies).
+    pub base_radius: [f32; WORLD_MAX_ENTITIES],
+    /// Archetype `(mesh_id, material_id)` table indexed by `bucket_id` (`0..32`).
+    pub cohorts: [CohortArchetype; WORLD_COHORT_BUCKETS],
+
+    // Hierarchical Component & Tier Bitsets
+    pub mask_active: HiBitSet64,
+    pub mask_renderable: HiBitSet64,
+    /// Tier-A entities owned by the full Rapier rigid-body solver (`10,000` bodies).
+    pub mask_tier_a_physics: HiBitSet64,
+    /// Tier-B orbital/steering AI crowd entities (`32,000` entities).
+    pub mask_tier_b_crowd: HiBitSet64,
+    /// Tier-B ballistic/bouncing shard entities (`8,000` entities).
+    pub mask_tier_b_ballistic: HiBitSet64,
+}
+
+impl AoSoAWorld {
+    /// Strictly all-zero bit pattern so the static `~4.15 MiB` `AOSOA_WORLD` resides 100%
+    /// in `.bss` (`SHT_NOBITS`, 0 bytes in the `.wasm` `.data` section!).
+    /// Call `clear()` (done automatically in `sim_init`) before spawning entities.
+    pub const fn zeroed() -> Self {
+        Self {
+            bounds: [SpatialBoundsChunk4::zeroed(); WORLD_MAX_CHUNKS4],
+            transforms: [KinematicsTransformChunk4::zeroed(); WORLD_MAX_CHUNKS4],
+            motion: [MotionChunk4::zeroed(); WORLD_MAX_CHUNKS4],
+            entity_bucket: [0u8; WORLD_MAX_ENTITIES],
+            base_radius: [0.0f32; WORLD_MAX_ENTITIES],
+            cohorts: [CohortArchetype {
+                mesh_id: 0,
+                material_id: 0,
+            }; WORLD_COHORT_BUCKETS],
+            mask_active: HiBitSet64::new(),
+            mask_renderable: HiBitSet64::new(),
+            mask_tier_a_physics: HiBitSet64::new(),
+            mask_tier_b_crowd: HiBitSet64::new(),
+            mask_tier_b_ballistic: HiBitSet64::new(),
+        }
+    }
+
+    pub const fn new() -> Self {
+        let mut cohorts = [CohortArchetype {
+            mesh_id: 0,
+            material_id: 0,
+        }; WORLD_COHORT_BUCKETS];
+        let mut i = 0;
+        while i < WORLD_COHORT_BUCKETS {
+            // 4 base procedural PBR meshes (0=Crate, 1=Sphere, 2=Capsule/Drone, 3=Crystal/Projectile)
+            // paired across 8 distinct PBR material variants = 32 instanced draw buckets.
+            cohorts[i] = CohortArchetype {
+                mesh_id: (i as u32) & 0x3,
+                material_id: (i as u32) >> 2,
+            };
+            i += 1;
+        }
+
+        Self {
+            bounds: [SpatialBoundsChunk4::inactive(); WORLD_MAX_CHUNKS4],
+            transforms: [KinematicsTransformChunk4::identity(); WORLD_MAX_CHUNKS4],
+            motion: [MotionChunk4::zeroed(); WORLD_MAX_CHUNKS4],
+            entity_bucket: [0u8; WORLD_MAX_ENTITIES],
+            base_radius: [0.5f32; WORLD_MAX_ENTITIES],
+            cohorts,
+            mask_active: HiBitSet64::new(),
+            mask_renderable: HiBitSet64::new(),
+            mask_tier_a_physics: HiBitSet64::new(),
+            mask_tier_b_crowd: HiBitSet64::new(),
+            mask_tier_b_ballistic: HiBitSet64::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.bounds.fill(SpatialBoundsChunk4::inactive());
+        self.transforms.fill(KinematicsTransformChunk4::identity());
+        self.motion.fill(MotionChunk4::zeroed());
+        self.entity_bucket.fill(0);
+        self.base_radius.fill(0.5);
+        for (i, cohort) in self.cohorts.iter_mut().enumerate() {
+            *cohort = CohortArchetype {
+                mesh_id: (i as u32) & 0x3,
+                material_id: (i as u32) >> 2,
+            };
+        }
+        self.mask_active.clear();
+        self.mask_renderable.clear();
+        self.mask_tier_a_physics.clear();
+        self.mask_tier_b_crowd.clear();
+        self.mask_tier_b_ballistic.clear();
+    }
+
+    #[inline(always)]
+    pub const fn active_entity_count(&self) -> u32 {
+        self.mask_active.len()
+    }
+
+    /// Initializes an entity slot in AoSoA storage with identical `prev` and `curr` pose.
+    /// `bound_radius` is unscaled local bounding radius (scaled automatically by `scale`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn spawn_entity_at(
+        &mut self,
+        entity_id: u32,
+        pos: [f32; 3],
+        quat: [f32; 4],
+        scale: f32,
+        bound_radius: f32,
+        vel: [f32; 3],
+        spin_rate: f32,
+        bucket_id: u8,
+        renderable: bool,
+    ) {
+        let idx = entity_id as usize;
+        if idx >= WORLD_MAX_ENTITIES {
+            return;
+        }
+        let chunk = idx >> 2;
+        let lane = idx & 3;
+        let safe_scale = if scale > 1.0e-5 { scale } else { 1.0e-5 };
+        let scaled_radius = (bound_radius.max(0.05) * safe_scale).max(0.05);
+
+        let b = &mut self.bounds[chunk];
+        b.curr_px[lane] = pos[0];
+        b.curr_py[lane] = pos[1];
+        b.curr_pz[lane] = pos[2];
+        b.bound_radius_padded[lane] = if renderable {
+            scaled_radius
+        } else {
+            INACTIVE_BOUND_RADIUS_SENTINEL
+        };
+
+        let t = &mut self.transforms[chunk];
+        t.prev_px[lane] = pos[0];
+        t.prev_py[lane] = pos[1];
+        t.prev_pz[lane] = pos[2];
+        t.uniform_scale[lane] = safe_scale;
+        t.prev_qx[lane] = quat[0];
+        t.prev_qy[lane] = quat[1];
+        t.prev_qz[lane] = quat[2];
+        t.prev_qw[lane] = quat[3];
+        t.curr_qx[lane] = quat[0];
+        t.curr_qy[lane] = quat[1];
+        t.curr_qz[lane] = quat[2];
+        t.curr_qw[lane] = quat[3];
+
+        let m = &mut self.motion[chunk];
+        m.vel_x[lane] = vel[0];
+        m.vel_y[lane] = vel[1];
+        m.vel_z[lane] = vel[2];
+        m.spin_rate[lane] = spin_rate;
+
+        self.entity_bucket[idx] = bucket_id & ((WORLD_COHORT_BUCKETS - 1) as u8);
+        self.base_radius[idx] = scaled_radius;
+
+        self.mask_active.insert(entity_id);
+        if renderable {
+            self.mask_renderable.insert(entity_id);
+        } else {
+            self.mask_renderable.remove(entity_id);
+        }
+    }
+
+    /// Sets conservative motion padding (`base_radius * scale + motion_pad`) on an active entity
+    /// so `prev -> curr` interpolation never pops at frustum edges.
+    #[inline(always)]
+    pub fn set_motion_pad(&mut self, entity_id: u32, motion_pad: f32) {
+        let idx = entity_id as usize;
+        if idx >= WORLD_MAX_ENTITIES {
+            return;
+        }
+        let b = &mut self.bounds[idx >> 2];
+        let lane = idx & 3;
+        if b.bound_radius_padded[lane] >= 0.0 {
+            b.bound_radius_padded[lane] = self.base_radius[idx] + motion_pad.max(0.0);
+        }
+    }
+
+    /// Snapshots `curr -> prev` for a specific entity BEFORE advancing a fixed 60 Hz physics tick
+    /// (used selectively for ONLY the `<= 2,200` awake Rapier rigid bodies so sleeping bodies pay 0 cost!).
+    #[inline(always)]
+    pub fn snapshot_curr_to_prev_single(&mut self, entity_id: u32) {
+        let idx = entity_id as usize;
+        if idx >= WORLD_MAX_ENTITIES {
+            return;
+        }
+        let chunk = idx >> 2;
+        let lane = idx & 3;
+        let b = &self.bounds[chunk];
+        let t = &mut self.transforms[chunk];
+        t.prev_px[lane] = b.curr_px[lane];
+        t.prev_py[lane] = b.curr_py[lane];
+        t.prev_pz[lane] = b.curr_pz[lane];
+        t.prev_qx[lane] = t.curr_qx[lane];
+        t.prev_qy[lane] = t.curr_qy[lane];
+        t.prev_qz[lane] = t.curr_qz[lane];
+        t.prev_qw[lane] = t.curr_qw[lane];
+    }
+
+    /// Writes a newly solved current pose (`pos`, `quat`) for an awake entity.
+    #[inline(always)]
+    pub fn write_awake_pose(
+        &mut self,
+        entity_id: u32,
+        pos: [f32; 3],
+        quat: [f32; 4],
+        speed_pad: f32,
+    ) {
+        let idx = entity_id as usize;
+        if idx >= WORLD_MAX_ENTITIES {
+            return;
+        }
+        let chunk = idx >> 2;
+        let lane = idx & 3;
+        let b = &mut self.bounds[chunk];
+        b.curr_px[lane] = pos[0];
+        b.curr_py[lane] = pos[1];
+        b.curr_pz[lane] = pos[2];
+        if b.bound_radius_padded[lane] >= 0.0 {
+            b.bound_radius_padded[lane] = self.base_radius[idx] + speed_pad;
+        }
+        let t = &mut self.transforms[chunk];
+        t.curr_qx[lane] = quat[0];
+        t.curr_qy[lane] = quat[1];
+        t.curr_qz[lane] = quat[2];
+        t.curr_qw[lane] = quat[3];
+    }
+
+    /// Teleports an entity cleanly (e.g. recycled player projectile) so `prev == curr` (no lerp streak!).
+    #[inline]
+    pub fn teleport_entity(
+        &mut self,
+        entity_id: u32,
+        pos: [f32; 3],
+        quat: [f32; 4],
+        renderable: bool,
+    ) {
+        let idx = entity_id as usize;
+        if idx >= WORLD_MAX_ENTITIES {
+            return;
+        }
+        let chunk = idx >> 2;
+        let lane = idx & 3;
+        let b = &mut self.bounds[chunk];
+        b.curr_px[lane] = pos[0];
+        b.curr_py[lane] = pos[1];
+        b.curr_pz[lane] = pos[2];
+        b.bound_radius_padded[lane] = if renderable {
+            self.base_radius[idx] + 0.5
+        } else {
+            INACTIVE_BOUND_RADIUS_SENTINEL
+        };
+        let t = &mut self.transforms[chunk];
+        t.prev_px[lane] = pos[0];
+        t.prev_py[lane] = pos[1];
+        t.prev_pz[lane] = pos[2];
+        t.prev_qx[lane] = quat[0];
+        t.prev_qy[lane] = quat[1];
+        t.prev_qz[lane] = quat[2];
+        t.prev_qw[lane] = quat[3];
+        t.curr_qx[lane] = quat[0];
+        t.curr_qy[lane] = quat[1];
+        t.curr_qz[lane] = quat[2];
+        t.curr_qw[lane] = quat[3];
+
+        if renderable {
+            self.mask_renderable.insert(entity_id);
+        } else {
+            self.mask_renderable.remove(entity_id);
+        }
+    }
+
+    #[inline(always)]
+    pub fn entity_position(&self, entity_id: u32) -> [f32; 3] {
+        let idx = entity_id as usize;
+        if idx >= WORLD_MAX_ENTITIES {
+            return [0.0; 3];
+        }
+        let b = &self.bounds[idx >> 2];
+        let lane = idx & 3;
+        [b.curr_px[lane], b.curr_py[lane], b.curr_pz[lane]]
+    }
+}
+
+impl Default for AoSoAWorld {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}

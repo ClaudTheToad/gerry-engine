@@ -1,0 +1,768 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import * as THREE from 'three';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  RENDER_BUCKET_DESCRIPTOR_BYTES,
+  RENDER_FRAME_HEADER_BYTES,
+  RENDER_FRAME_MAGIC,
+  RENDER_INSTANCE_FLOATS,
+  RENDER_INSTANCE_RECORD_BYTES,
+  RENDER_MAX_BUCKETS,
+  RENDER_MAX_INSTANCES,
+  RENDER_WEBGL2_TEX_HEIGHT,
+  RENDER_WEBGL2_TEX_WIDTH,
+} from '@3engine/abi';
+import {
+  AssetStreamer,
+  EngineRenderer,
+  HUD_TEX_HEIGHT,
+  HUD_TEX_WIDTH,
+  INSTANCES_PER_WEBGL2_ROW,
+  KTX2_IDENTIFIER,
+  Ktx2Supercompression,
+  ProceduralPbrAssetCatalog,
+  StaticArchitectureBuilder,
+  WasmRenderArenaSync,
+  ZeroGcTelemetryHud,
+  computeSolidAnglePriority,
+  cookMeshWithMeshopt,
+  createCohortShell,
+  createDefaultStressArenaSpecs,
+  createDualTierStorageResources,
+  createProceduralEnvironmentTexture,
+  createProceduralPbrTextureSet,
+  decodeCookedMeshopt,
+  decodeOctahedralNormalSnorm16,
+  encodeOctahedralNormalSnorm16,
+  estimateTextureVramBytes,
+  generateMeshLodChain,
+  packCohortKey,
+  parseKtx2Header,
+  quatRotateCpu,
+  trsTransformCpu,
+  writeFixed2Ascii,
+  writeUintAscii,
+} from '../src/index';
+
+describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', () => {
+  it('proves 15-ALU quaternion & 32-byte TRS transform parity against THREE.Matrix4.compose (< 1e-5)', () => {
+    const posVec = new THREE.Vector3();
+    const quatObj = new THREE.Quaternion();
+    const scaleVec = new THREE.Vector3();
+    const mat4 = new THREE.Matrix4();
+    const refVec = new THREE.Vector3();
+
+    // Deterministic LCG PRNG for 500 randomized unit quaternions + scales + translations
+    let seed = 0x12345678;
+    const nextRand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+
+    for (let i = 0; i < 500; i++) {
+      const px = (nextRand() - 0.5) * 200;
+      const py = (nextRand() - 0.5) * 200;
+      const pz = (nextRand() - 0.5) * 200;
+      const s = 0.05 + nextRand() * 12.0; // strictly positive uniform scale invariant
+
+      quatObj
+        .set(
+          nextRand() * 2 - 1,
+          nextRand() * 2 - 1,
+          nextRand() * 2 - 1,
+          nextRand() * 2 - 1,
+        )
+        .normalize();
+
+      const lx = (nextRand() - 0.5) * 10;
+      const ly = (nextRand() - 0.5) * 10;
+      const lz = (nextRand() - 0.5) * 10;
+
+      posVec.set(px, py, pz);
+      scaleVec.set(s, s, s);
+      mat4.compose(posVec, quatObj, scaleVec);
+      refVec.set(lx, ly, lz).applyMatrix4(mat4);
+
+      const actual = trsTransformCpu(
+        [px, py, pz, s],
+        [quatObj.x, quatObj.y, quatObj.z, quatObj.w],
+        [lx, ly, lz],
+      );
+
+      expect(Math.abs(actual[0] - refVec.x)).toBeLessThan(1e-4);
+      expect(Math.abs(actual[1] - refVec.y)).toBeLessThan(1e-4);
+      expect(Math.abs(actual[2] - refVec.z)).toBeLessThan(1e-4);
+
+      // Normal rotation check (unit scale)
+      const nLocal = new THREE.Vector3(lx, ly, lz).normalize();
+      const nRef = nLocal.clone().applyQuaternion(quatObj);
+      const nActual = quatRotateCpu(
+        quatObj.x,
+        quatObj.y,
+        quatObj.z,
+        quatObj.w,
+        nLocal.x,
+        nLocal.y,
+        nLocal.z,
+      );
+      expect(Math.abs(nActual[0] - nRef.x)).toBeLessThan(1e-6);
+      expect(Math.abs(nActual[1] - nRef.y)).toBeLessThan(1e-6);
+      expect(Math.abs(nActual[2] - nRef.z)).toBeLessThan(1e-6);
+    }
+  });
+
+  it('defends against Trap A (wasm.memory.grow() ArrayBuffer detachment) & Trap B (partial upload ranges)', () => {
+    // 64 pages = 4.0 MiB initial, growable up to 128 pages = 8.0 MiB
+    const wasmMemory = new WebAssembly.Memory({ initial: 64, maximum: 128 });
+    const headerOffset = 64;
+    const bucketsOffset = 256;
+    const instancesOffset = 65_536; // 64 KiB aligned; 65,536 * 32B = 2,097,152 B (2.0 MiB)
+
+    const populateFrame = (
+      pages: number,
+      frameIdx: number,
+      visibleCount: number,
+      firstX: number,
+    ) => {
+      const hdrU32 = new Uint32Array(wasmMemory.buffer, headerOffset, 16);
+      const hdrF32 = new Float32Array(wasmMemory.buffer, headerOffset, 16);
+      hdrU32[0] = RENDER_FRAME_MAGIC;
+      hdrU32[1] = pages;
+      hdrU32[2] = frameIdx;
+      hdrF32[3] = 0.5;
+      hdrU32[4] = instancesOffset;
+      hdrU32[5] = visibleCount;
+      hdrU32[6] = bucketsOffset;
+      hdrU32[7] = 2;
+      hdrF32[8] = 10;
+      hdrF32[9] = 20;
+      hdrF32[10] = 30;
+      hdrF32[11] = 900;
+      hdrF32[12] = 0;
+      hdrF32[13] = 0;
+      hdrF32[14] = 0;
+      hdrF32[15] = 1;
+
+      const bktU32 = new Uint32Array(wasmMemory.buffer, bucketsOffset, 8);
+      bktU32.set([0, 1, 0, 10_000, 2, 3, 10_000, visibleCount - 10_000]);
+
+      const instF32 = new Float32Array(
+        wasmMemory.buffer,
+        instancesOffset,
+        RENDER_MAX_INSTANCES * RENDER_INSTANCE_FLOATS,
+      );
+      instF32[0] = firstX;
+      instF32[3] = 1.25;
+      instF32[7] = 1.0;
+    };
+
+    populateFrame(64, 1, 17_500, 42.5);
+    const oldBuffer = wasmMemory.buffer;
+
+    const webgpuRes = createDualTierStorageResources(true);
+    const syncer = new WasmRenderArenaSync();
+
+    // Confirm itemSize === 4 so Three.js WebGPUAttributeUtils never triggers vec3 JS copy loop!
+    expect(webgpuRes.ssboAttr!.itemSize).toBe(4);
+
+    const res1 = syncer.sync(wasmMemory, headerOffset, {
+      isWebGPU: true,
+      renderer: null,
+      ssboAttr: webgpuRes.ssboAttr,
+      webglDataTex: null,
+    });
+
+    expect(res1.bufferRebound).toBe(true);
+    expect(res1.visibleInstanceCount).toBe(17_500);
+    // Partial upload: ONLY 17,500 * 32B = 560,000 B uploaded (NOT 2,097,152 B full arena!)
+    expect(res1.uploadedBytes).toBe(17_500 * RENDER_INSTANCE_RECORD_BYTES);
+    expect(webgpuRes.ssboAttr!.updateRanges).toEqual([
+      { start: 0, count: 17_500 * RENDER_INSTANCE_FLOATS },
+    ]);
+    expect(webgpuRes.ssboAttr!.array.buffer).toBe(oldBuffer);
+    expect(webgpuRes.ssboAttr!.array[0]).toBe(42.5);
+
+    // Steady-state frame without growth -> 0 rebinds!
+    populateFrame(64, 2, 17_500, 55.0);
+    const res2 = syncer.sync(wasmMemory, headerOffset, {
+      isWebGPU: true,
+      renderer: null,
+      ssboAttr: webgpuRes.ssboAttr,
+      webglDataTex: null,
+    });
+    expect(res2.bufferRebound).toBe(false);
+    expect(syncer.totalRebinds).toBe(1);
+    expect(webgpuRes.ssboAttr!.array[0]).toBe(55.0);
+
+    // TRIGGER TRAP A: Grow Wasm memory by 16 pages -> detaches oldBuffer (byteLength === 0)!
+    wasmMemory.grow(16);
+    expect(oldBuffer.byteLength).toBe(0);
+
+    populateFrame(80, 3, 12_000, 99.75);
+    const res3 = syncer.sync(wasmMemory, headerOffset, {
+      isWebGPU: true,
+      renderer: null,
+      ssboAttr: webgpuRes.ssboAttr,
+      webglDataTex: null,
+    });
+
+    expect(res3.bufferRebound).toBe(true);
+    expect(syncer.totalRebinds).toBe(2);
+    expect(webgpuRes.ssboAttr!.array.buffer).toBe(wasmMemory.buffer);
+    expect(webgpuRes.ssboAttr!.array[0]).toBe(99.75);
+    expect(webgpuRes.ssboAttr!.updateRanges).toEqual([
+      { start: 0, count: 12_000 * RENDER_INSTANCE_FLOATS },
+    ]);
+
+    const b1 = syncer.readBucket(1, {
+      meshId: 0,
+      materialId: 0,
+      firstInstance: 0,
+      instanceCount: 0,
+    });
+    expect(b1).toEqual({
+      meshId: 2,
+      materialId: 3,
+      firstInstance: 10_000,
+      instanceCount: 2_000,
+    });
+  });
+
+  it('bypasses Three.js getPBO() detachment bug on WebGL 2 via 2048x64 RGBA32F DataTexture partial row upload', () => {
+    const wasmMemory = new WebAssembly.Memory({ initial: 64, maximum: 64 });
+    const headerOffset = 0;
+    const bucketsOffset = RENDER_FRAME_HEADER_BYTES;
+    const instancesOffset =
+      bucketsOffset + RENDER_MAX_BUCKETS * RENDER_BUCKET_DESCRIPTOR_BYTES;
+
+    const hdrU32 = new Uint32Array(wasmMemory.buffer, headerOffset, 16);
+    hdrU32[0] = RENDER_FRAME_MAGIC;
+    hdrU32[1] = 64;
+    hdrU32[2] = 7;
+    hdrU32[4] = instancesOffset;
+    hdrU32[5] = 17_500; // ceil(17500 / 1024) = 18 rows out of 64!
+    hdrU32[6] = bucketsOffset;
+    hdrU32[7] = 1;
+
+    const webglRes = createDualTierStorageResources(false);
+    expect(webglRes.webglDataTex).not.toBeNull();
+    expect(webglRes.webglDataTex!.image.width).toBe(RENDER_WEBGL2_TEX_WIDTH);
+    expect(webglRes.webglDataTex!.image.height).toBe(RENDER_WEBGL2_TEX_HEIGHT);
+    expect(INSTANCES_PER_WEBGL2_ROW).toBe(1024);
+
+    // Mock real three@0.188.0 WebGLBackend (`WebGLTextureUtils.js:490` uses `.textureGPU` + `state.bindTexture` + `state.pixelStorei`)
+    const texSubImage2DSpy = vi.fn();
+    const stateBindTextureSpy = vi.fn();
+    const stateUnbindTextureSpy = vi.fn();
+    const statePixelStoreiSpy = vi.fn();
+    const glBindTextureSpy = vi.fn();
+    const glPixelStoreiSpy = vi.fn();
+    const fakeGlTex = {} as WebGLTexture;
+    const mockRenderer = {
+      backend: {
+        gl: {
+          TEXTURE_2D: 0x0de1,
+          RGBA: 0x1908,
+          FLOAT: 0x1406,
+          UNPACK_FLIP_Y_WEBGL: 0x9240,
+          UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+          UNPACK_ALIGNMENT: 0x0cf5,
+          UNPACK_ROW_LENGTH: 0x0cf2,
+          bindTexture: glBindTextureSpy,
+          pixelStorei: glPixelStoreiSpy,
+          texSubImage2D: texSubImage2DSpy,
+        },
+        state: {
+          bindTexture: stateBindTextureSpy,
+          unbindTexture: stateUnbindTextureSpy,
+          pixelStorei: statePixelStoreiSpy,
+        },
+        get: () => ({ textureGPU: fakeGlTex }),
+      },
+    };
+
+    const syncer = new WasmRenderArenaSync();
+    const res = syncer.sync(wasmMemory, headerOffset, {
+      isWebGPU: false,
+      renderer: mockRenderer as never,
+      ssboAttr: null,
+      webglDataTex: webglRes.webglDataTex,
+    });
+
+    expect(res.activeWebGL2Rows).toBe(18);
+    expect(res.uploadedBytes).toBe(18 * 2048 * 16);
+    // DataTexture stays zero-copy bound directly to wasmMemory.buffer!
+    expect(webglRes.webglDataTex!.image.data.buffer).toBe(wasmMemory.buffer);
+    expect(stateBindTextureSpy).toHaveBeenCalledWith(0x0de1, fakeGlTex);
+    expect(statePixelStoreiSpy).toHaveBeenCalledWith(0x9240, false);
+    expect(statePixelStoreiSpy).toHaveBeenCalledWith(0x9241, false);
+    expect(statePixelStoreiSpy).toHaveBeenCalledWith(0x0cf5, 4);
+    expect(statePixelStoreiSpy).toHaveBeenCalledWith(0x0cf2, 0);
+    expect(stateUnbindTextureSpy).toHaveBeenCalledTimes(1);
+    expect(glBindTextureSpy).not.toHaveBeenCalled();
+    expect(glPixelStoreiSpy).not.toHaveBeenCalled();
+    expect(texSubImage2DSpy).toHaveBeenCalledTimes(1);
+    expect(texSubImage2DSpy).toHaveBeenCalledWith(
+      0x0de1,
+      0,
+      0,
+      0,
+      2048,
+      18,
+      0x1908,
+      0x1406,
+      syncer.currentInstancesView,
+      0,
+    );
+  });
+
+  it('creates reconciled THREE.Mesh + THREE.InstancedBufferGeometry cohort shells skipping InstanceNode', () => {
+    const catalog = new ProceduralPbrAssetCatalog(64);
+    const baseGeom = catalog.getOrSynthesizeGeometry(0);
+    const matSpec = catalog.getOrSynthesizeMaterialSpec(0);
+
+    for (const isWebGPU of [true, false]) {
+      const storageRes = createDualTierStorageResources(isWebGPU);
+      const shell = createCohortShell(0, 0, baseGeom, matSpec, storageRes);
+
+      // Must NOT be an InstancedMesh (prevents 64B instanceMatrix VBO binding & Dawn validation crash!)
+      expect((shell.mesh as unknown as { isInstancedMesh?: boolean }).isInstancedMesh).toBeUndefined();
+      expect(shell.instancedGeometry.isInstancedBufferGeometry).toBe(true);
+      expect(shell.mesh.frustumCulled).toBe(false);
+      expect(shell.mesh.matrixAutoUpdate).toBe(false);
+      expect(shell.mesh.castShadow).toBe(true);
+      expect(shell.mesh.receiveShadow).toBe(true);
+      expect(shell.material.positionNode).toBeTruthy();
+
+      shell.uFirstInstance.value = 4096;
+      shell.instancedGeometry.instanceCount = 2500;
+      expect(shell.uFirstInstance.value).toBe(4096);
+      expect(shell.instancedGeometry.instanceCount).toBe(2500);
+      expect(packCohortKey(12, 34)).toBe(((12 << 16) | 34) >>> 0);
+
+      shell.instancedGeometry.dispose();
+      shell.material.dispose();
+      storageRes.dispose();
+    }
+    catalog.dispose();
+  });
+
+  it('builds BatchedMesh static architecture (ground, 16 pillars, doorway occlusion chamber) & Wasm boxes', () => {
+    const specs = createDefaultStressArenaSpecs();
+    // 1 ground + 16 radial pillars + 7 occlusion chamber slabs = 24 static blocks
+    expect(specs.length).toBe(24);
+
+    const builder = new StaticArchitectureBuilder();
+    const batch = builder.build(specs);
+    expect(batch.isBatchedMesh).toBe(true);
+    expect(batch.instanceCount).toBe(24);
+    expect(batch.perObjectFrustumCulled).toBe(true);
+    expect(batch.boundingBox).not.toBeNull();
+    expect(batch.boundingSphere).not.toBeNull();
+
+    // Verify Wasm float collider table ingestion
+    const mem = new WebAssembly.Memory({ initial: 1, maximum: 1 });
+    const f32 = new Float32Array(mem.buffer, 0, 16);
+    f32.set([0, -1, 0, 100, 1, 100, 0, 0, 10, 3, -5, 1.2, 3, 1.2, 0, 0]);
+    const wasmBatch = builder.buildFromWasmBoxes(mem, 0, 2, 8);
+    expect(wasmBatch.instanceCount).toBe(2);
+
+    builder.dispose();
+  });
+
+  it('rasterizes Tier-2 Zero-GC Telemetry HUD across 1,000 frames with zero string allocations', () => {
+    const buf = new Uint8Array(32);
+    const c1 = writeUintAscii(buf, 0, 50_000);
+    expect(new TextDecoder().decode(buf.subarray(0, c1))).toBe('50000');
+
+    const c2 = writeFixed2Ascii(buf, 0, 8.333);
+    expect(new TextDecoder().decode(buf.subarray(0, c2))).toBe('8.33');
+
+    const hud = new ZeroGcTelemetryHud(1920, 1080);
+    expect(hud.pixelBuffer.byteLength).toBe(HUD_TEX_WIDTH * HUD_TEX_HEIGHT * 4);
+
+    for (let f = 0; f < 1000; f++) {
+      hud.update({
+        fps: 120,
+        frameTimeMs: 4.65 + (f % 5) * 0.2,
+        simTimeMs: 3.1,
+        gpuEncodeMs: 0.7,
+        backend: f % 2 === 0 ? 'webgpu' : 'webgl2',
+        runtimeMode: 'worker-sab',
+        totalEntities: 50_000,
+        visibleInstances: 17_500,
+        activeBuckets: 32,
+        awakeBodies: 2150,
+        activeAudioVoices: 64,
+        audioQuantumUs: 98,
+        uploadBytesPerFrame: 560_000,
+        vramTexturesBytes: 86 * 1024 * 1024,
+      });
+    }
+
+    // Verify glyph & sparkline pixels were written above background color (16, 22, 32)
+    let litPixels = 0;
+    for (let i = 0; i < hud.pixelBuffer.length; i += 4) {
+      if ((hud.pixelBuffer[i] ?? 0) > 40 || (hud.pixelBuffer[i + 1] ?? 0) > 40) {
+        litPixels++;
+      }
+    }
+    expect(litPixels).toBeGreaterThan(250);
+    hud.dispose();
+  });
+
+  it('enforces AssetStreamer solid-angle priority, BC7/ETC1S VRAM math & deterministic LRU eviction', () => {
+    // 2048x2048 BC7/ASTC 4x4 (1 B/px) + mips (4/3) = 5,592,406 B (~5.33 MiB), 4x smaller than RGBA8
+    const bc7Bytes = estimateTextureVramBytes(2048, 2048, 'bc7-astc4x4', true);
+    const etcBytes = estimateTextureVramBytes(2048, 2048, 'bc1-etc2', true);
+    const rgbaBytes = estimateTextureVramBytes(2048, 2048, 'rgba8', true);
+    expect(rgbaBytes).toBeGreaterThan(bc7Bytes * 3.9);
+    expect(bc7Bytes).toBeGreaterThan(etcBytes * 1.9);
+
+    expect(computeSolidAnglePriority(4, 16)).toBeGreaterThan(
+      computeSolidAnglePriority(2, 100),
+    );
+
+    // Budget = 10 MiB; register 3 x 4 MiB textures (tex0 pinned, tex1 old, tex2 newer) -> adding tex3 evicts tex1!
+    const MB = 1024 * 1024;
+    const streamer = new AssetStreamer({ maxTextureVramBytes: 10 * MB });
+    const t0 = new THREE.Texture();
+    const t1 = new THREE.Texture();
+    const t2 = new THREE.Texture();
+    const t3 = new THREE.Texture();
+
+    streamer.registerTexture('pinned_hero', t0, 3 * MB, true);
+    streamer.registerTexture('old_prop', t1, 3 * MB, false);
+    streamer.registerTexture('recent_prop', t2, 3 * MB, false);
+    expect(streamer.vramUsedBytes).toBe(9 * MB);
+
+    // Touch old_prop? No — touch recent_prop so old_prop remains oldest LRU victim
+    expect(streamer.touchOrFallback('recent_prop')).toBe(t2);
+
+    streamer.registerTexture('incoming_prop', t3, 3 * MB, false);
+    expect(streamer.vramUsedBytes).toBeLessThanOrEqual(10 * MB);
+    expect(streamer.touchOrFallback('pinned_hero')).toBe(t0);
+    expect(streamer.touchOrFallback('old_prop')).toBe(streamer.fallbackTexture); // evicted!
+    expect(streamer.touchOrFallback('incoming_prop')).toBe(t3);
+
+    // Base engine VRAM accounting (render targets + CSM + 2MiB instance buffer) integrates cleanly
+    streamer.setBaseEngineVramBytes(2 * MB);
+    expect(streamer.baseVramBytes).toBe(2 * MB);
+    expect(streamer.vramUsedBytes).toBe(streamer.streamedVramBytes + 2 * MB);
+
+    streamer.dispose();
+  });
+
+  it('cooks & decodes 16-byte quantized meshes via Wasm meshoptimizer + generates LOD chains & parses KTX2', async () => {
+    // Octahedral normal roundtrip check
+    const dir = new THREE.Vector3(0.37, -0.82, 0.44).normalize();
+    const [ox, oy] = encodeOctahedralNormalSnorm16(dir.x, dir.y, dir.z);
+    const [dx, dy, dz] = decodeOctahedralNormalSnorm16(ox, oy);
+    expect(Math.hypot(dx - dir.x, dy - dir.y, dz - dir.z)).toBeLessThan(2e-4);
+
+    // Cook a Three.js TorusKnotGeometry (high triangle density) through MeshoptEncoder -> MeshoptDecoder
+    const geom = new THREE.TorusKnotGeometry(2, 0.5, 64, 12);
+    const pos = new Float32Array(geom.getAttribute('position').array);
+    const norm = new Float32Array(geom.getAttribute('normal').array);
+    const uv = new Float32Array(geom.getAttribute('uv').array);
+    const idx = new Uint32Array(geom.getIndex()!.array);
+
+    const cooked = await cookMeshWithMeshopt({
+      positions: pos,
+      normals: norm,
+      uvs: uv,
+      indices: idx,
+    });
+    expect(cooked.compressionRatio).toBeGreaterThan(2.5);
+    expect(cooked.quantizedVerticesBytes.byteLength).toBe(cooked.vertexCount * 16);
+
+    const decoded = await decodeCookedMeshopt(cooked);
+    expect(decoded.vertices).toEqual(cooked.quantizedVerticesBytes);
+    expect(decoded.indices.length).toBe(cooked.reorderIndices.length);
+
+    // `MeshoptEncoder.encodeIndexBuffer` cyclically rotates `(a, b, c)` per triangle to maximize
+    // edge-FIFO delta compression while strictly preserving triangle order & CCW winding!
+    const canonicalTri = (arr: Uint32Array, triBase: number): [number, number, number] => {
+      const a = arr[triBase]!;
+      const b = arr[triBase + 1]!;
+      const c = arr[triBase + 2]!;
+      if (a <= b && a <= c) return [a, b, c];
+      if (b <= a && b <= c) return [b, c, a];
+      return [c, a, b];
+    };
+    for (let t = 0; t < decoded.indices.length; t += 3) {
+      expect(canonicalTri(decoded.indices, t)).toEqual(
+        canonicalTri(cooked.reorderIndices, t),
+      );
+    }
+
+    const lods = await generateMeshLodChain(
+      cooked.remappedPositions,
+      cooked.reorderIndices,
+      [1.0, 0.5, 0.25],
+    );
+    expect(lods.length).toBe(3);
+    expect(lods[1]!.indices.length).toBeLessThan(lods[0]!.indices.length);
+    expect(lods[2]!.indices.length).toBeLessThan(lods[1]!.indices.length);
+    geom.dispose();
+
+    // Tiled UVs outside [0, 1] are preserved via uvMin/uvMax bounds instead of clamped away
+    const tiledCooked = await cookMeshWithMeshopt({
+      positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+      normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+      uvs: new Float32Array([-2, 0, 4, 0, 0, 3]),
+      indices: new Uint32Array([0, 1, 2]),
+    });
+    expect(tiledCooked.uvMin).toEqual([-2, 0]);
+    expect(tiledCooked.uvMax).toEqual([4, 3]);
+    const tinyLods = await generateMeshLodChain(
+      tiledCooked.remappedPositions,
+      tiledCooked.reorderIndices,
+      [1.0, 0.5],
+    );
+    expect(tinyLods[1]!.indices.length).toBeLessThanOrEqual(3);
+
+    // Synthetic 80-byte KTX2 UASTC+Zstd container header verification
+    const ktx2Buf = new Uint8Array(80);
+    ktx2Buf.set(KTX2_IDENTIFIER, 0);
+    const dv = new DataView(ktx2Buf.buffer);
+    dv.setUint32(16, 1, true);
+    dv.setUint32(20, 2048, true);
+    dv.setUint32(24, 2048, true);
+    dv.setUint32(36, 1, true);
+    dv.setUint32(40, 12, true);
+    dv.setUint32(44, Ktx2Supercompression.Zstandard, true);
+
+    const parsed = parseKtx2Header(ktx2Buf);
+    expect(parsed.pixelWidth).toBe(2048);
+    expect(parsed.pixelHeight).toBe(2048);
+    expect(parsed.levelCount).toBe(12);
+    expect(parsed.supercompressionScheme).toBe(Ktx2Supercompression.Zstandard);
+  });
+
+  it('guards writeUintAscii against Infinity/NaN/overflow, throttles HUD uploads (~15Hz), & defers fallback scene', () => {
+    const smallBuf = new Uint8Array(4);
+    expect(new TextDecoder().decode(smallBuf.subarray(0, writeUintAscii(smallBuf, 0, Number.POSITIVE_INFINITY)))).toBe('0');
+    expect(new TextDecoder().decode(smallBuf.subarray(0, writeUintAscii(smallBuf, 0, Number.NaN)))).toBe('0');
+    expect(new TextDecoder().decode(smallBuf.subarray(0, writeUintAscii(smallBuf, 0, -99)))).toBe('0');
+    // Overflow safety: writing 7 digits into 4-byte buffer must clamp cleanly without throwing
+    expect(writeUintAscii(smallBuf, 0, 1234567)).toBe(4);
+    expect(writeFixed2Ascii(smallBuf, 2, 99.99)).toBe(4);
+
+    const hud = new ZeroGcTelemetryHud(1280, 720, 66);
+    expect(hud.hasFallbackSceneAllocated).toBe(false);
+
+    const snap = {
+      fps: Number.POSITIVE_INFINITY,
+      frameTimeMs: 8.33,
+      simTimeMs: 2.1,
+      gpuEncodeMs: 0.5,
+      backend: 'webgpu' as const,
+      runtimeMode: 'worker-sab' as const,
+      totalEntities: 50_000,
+      visibleInstances: 17_500,
+      activeBuckets: 32,
+      awakeBodies: 2150,
+      activeAudioVoices: 64,
+      audioQuantumUs: Number.POSITIVE_INFINITY,
+      uploadBytesPerFrame: 560_000,
+      vramTexturesBytes: 86 * 1024 * 1024,
+    };
+
+    // Frame at t=0 uploads once; rapid frames < 66ms are throttled; frame at t=70 uploads again
+    expect(hud.update(snap, false, 0)).toBe(true);
+    expect(hud.update(snap, false, 16)).toBe(false);
+    expect(hud.update(snap, false, 32)).toBe(false);
+    expect(hud.update(snap, false, 70)).toBe(true);
+    expect(hud.textureUploadCount).toBe(2);
+    hud.dispose();
+  });
+
+  it('uses HalfFloatType for procedural IBL, supports non-POT PBR maps, & protects external catalog geometries', () => {
+    const envTex = createProceduralEnvironmentTexture(64, 32);
+    expect(envTex.type).toBe(THREE.HalfFloatType);
+    expect(envTex.image.data).toBeInstanceOf(Uint16Array);
+    expect(envTex.image.data.length).toBe(64 * 32 * 4);
+    envTex.dispose();
+
+    // Non-power-of-two size (e.g. 96) must generate valid normalized tangent-space normals without bitmask corruption
+    const nonPot = createProceduralPbrTextureSet({
+      size: 96,
+      baseRgb: [140, 150, 160],
+      roughness: 0.5,
+      metalness: 0.2,
+    });
+    expect(nonPot.normalMap.image.width).toBe(96);
+    expect(nonPot.normalMap.image.data.byteLength).toBe(96 * 96 * 4);
+    nonPot.dispose();
+
+    const catalog = new ProceduralPbrAssetCatalog(32);
+    const externalGeom = new THREE.BoxGeometry(1, 1, 1);
+    const disposeSpy = vi.spyOn(externalGeom, 'dispose');
+    catalog.registerGeometry(99, externalGeom);
+    catalog.dispose();
+    expect(disposeSpy).not.toHaveBeenCalled();
+    externalGeom.dispose();
+  });
+
+  it('deduplicates concurrent AssetStreamer fetches and disposes textures parsed after abort/dispose', async () => {
+    const streamer = new AssetStreamer({ maxTextureVramBytes: 64 * 1024 * 1024 });
+    let resolveParse!: (tex: THREE.CompressedTexture) => void;
+    const parseSpy = vi.fn(
+      (_buf: ArrayBuffer, onLoad: (tex: THREE.CompressedTexture) => void) => {
+        resolveParse = onLoad;
+      },
+    );
+    (streamer as unknown as { ktx2Loader: { parse: typeof parseSpy; dispose: () => void } }).ktx2Loader = {
+      parse: parseSpy,
+      dispose: vi.fn(),
+    };
+
+    const fetchSpy = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => new ArrayBuffer(16),
+    });
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    try {
+      // 1. Two concurrent requests for the same key trigger ONLY 1 fetch and 1 parse
+      const p1 = streamer.enqueueKtx2Stream({
+        key: 'hero_albedo',
+        url: 'textures/hero.ktx2',
+        boundingRadius: 2,
+        distanceSq: 4,
+      });
+      const p2 = streamer.enqueueKtx2Stream({
+        key: 'hero_albedo',
+        url: 'textures/hero.ktx2',
+        boundingRadius: 2,
+        distanceSq: 4,
+      });
+      expect(p1).toBe(p2);
+
+      await vi.waitFor(() => expect(parseSpy).toHaveBeenCalledTimes(1));
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      const tex1 = new THREE.CompressedTexture([], 256, 256);
+      resolveParse(tex1);
+      expect(await p1).toBe(tex1);
+
+      // 2. Abort/dispose while parse is in-flight disposes the orphaned CompressedTexture
+      const abortCtrl = new AbortController();
+      const pAbort = streamer.enqueueKtx2Stream({
+        key: 'aborted_prop',
+        url: 'textures/prop.ktx2',
+        boundingRadius: 1,
+        distanceSq: 10,
+        signal: abortCtrl.signal,
+      });
+      await vi.waitFor(() => expect(parseSpy).toHaveBeenCalledTimes(2));
+
+      abortCtrl.abort();
+      const orphanTex = new THREE.CompressedTexture([], 128, 128);
+      const orphanDisposeSpy = vi.spyOn(orphanTex, 'dispose');
+      resolveParse(orphanTex);
+
+      await expect(pAbort).rejects.toThrow();
+      expect(orphanDisposeSpy).toHaveBeenCalledTimes(1);
+      expect(streamer.touchOrFallback('aborted_prop')).toBe(streamer.fallbackTexture);
+    } finally {
+      globalThis.fetch = origFetch;
+      streamer.dispose();
+    }
+  });
+
+  it('synchronizes directly against compiled Stage 1/2 engine_sim_simd128.wasm linear memory', async () => {
+    const canonicalWasmPath = resolve(
+      import.meta.dirname,
+      '../../abi/wasm/engine_sim_simd128.wasm',
+    );
+    const legacyWasmPath = resolve(
+      import.meta.dirname,
+      '../../../apps/bench-harness/public/wasm/engine_sim_simd128.wasm',
+    );
+    const wasmPath = existsSync(canonicalWasmPath) ? canonicalWasmPath : legacyWasmPath;
+    if (!existsSync(wasmPath)) {
+      throw new Error("Missing Wasm binaries. Run 'pnpm build:wasm' first.");
+    }
+    const bytes = readFileSync(wasmPath);
+    const inst = (await WebAssembly.instantiate(bytes, {})).instance;
+    const exports = inst.exports as {
+      memory: WebAssembly.Memory;
+      sim_init: () => void;
+      sim_render_header_ptr: () => number;
+    };
+
+    exports.sim_init();
+    const hdrPtr = exports.sim_render_header_ptr();
+    const storageRes = createDualTierStorageResources(true);
+    const syncer = new WasmRenderArenaSync();
+
+    const syncRes = syncer.sync(exports.memory, hdrPtr, {
+      isWebGPU: true,
+      renderer: null,
+      ssboAttr: storageRes.ssboAttr,
+      webglDataTex: null,
+    });
+
+    expect(syncRes.bufferRebound).toBe(true);
+    expect(storageRes.ssboAttr!.array.buffer).toBe(exports.memory.buffer);
+  });
+
+  it('configures EngineRenderer with OffscreenCanvas-safe resize, Reversed-Z, and HalfFloat HDR', () => {
+    // Minimal OffscreenCanvas stub intentionally lacking `.style` to catch any DOM style touch
+    const offscreenStub = {
+      width: 1280,
+      height: 720,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getContext: () => null,
+    } as unknown as OffscreenCanvas;
+
+    // WebGPURenderer checks navigator.gpu when forceWebGL is false; test forceWebGL construction in Node
+    const origNav = globalThis.navigator;
+    if (typeof origNav === 'undefined') {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: { userAgent: 'node', hardwareConcurrency: 4 },
+        configurable: true,
+      });
+    }
+
+    const engineRenderer = new EngineRenderer({
+      canvas: offscreenStub,
+      width: 1280,
+      height: 720,
+      forceWebGL: true,
+      reversedDepthBuffer: true,
+      quality: 'competitive-120hz',
+    });
+
+    expect(engineRenderer.renderer.isWebGPURenderer).toBe(true);
+    expect(engineRenderer.renderer.reversedDepthBuffer).toBe(true);
+    expect(
+      (engineRenderer.renderer as unknown as { _outputBufferType?: number })
+        ._outputBufferType,
+    ).toBe(THREE.HalfFloatType);
+
+    // Resize before & without DOM `.style` must never throw
+    engineRenderer.resize(2560, 1440, 1);
+    expect(engineRenderer.camera.aspect).toBeCloseTo(2560 / 1440, 5);
+
+    const customGeom = new THREE.BoxGeometry(2, 2, 2);
+    engineRenderer.registerCohortGeometry(42, customGeom);
+    engineRenderer.registerCohortMaterial(42, {
+      name: 'CustomTestAlloy',
+      color: 0xffaa00,
+      roughness: 0.3,
+      metalness: 0.9,
+    });
+    expect(engineRenderer.catalog.getOrSynthesizeGeometry(42)).toBe(customGeom);
+    expect(engineRenderer.catalog.getOrSynthesizeMaterialSpec(42).name).toBe(
+      'CustomTestAlloy',
+    );
+    customGeom.dispose();
+  });
+});

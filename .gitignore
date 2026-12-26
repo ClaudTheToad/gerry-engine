@@ -1,0 +1,32 @@
+# Rust / Cargo
+/target/
+target/
+**/*.rs.bk
+
+# Node / pnpm
+node_modules/
+.pnpm-store/
+dist/
+build/
+coverage/
+
+# Generated Wasm artifacts & TS build caches
+packages/abi/wasm/*.wasm
+apps/*/public/wasm/*.wasm
+packages/*/dist/
+*.tsbuildinfo
+**/*.tsbuildinfo
+
+# Playwright / Vitest
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+*.log
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json

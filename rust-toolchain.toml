@@ -1,0 +1,8 @@
+# Minimum Supported Rust Version (MSRV): 1.90 (enforced in Cargo.toml).
+# Uses the `stable` channel so contributors on Rust 1.90+ automatically get
+# wasm32-unknown-unknown, rustfmt, and clippy without downgrading.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "default"

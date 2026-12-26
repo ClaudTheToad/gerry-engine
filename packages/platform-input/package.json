@@ -1,0 +1,26 @@
+{
+  "name": "@3engine/platform-input",
+  "version": "0.1.0",
+  "description": "Low-latency coalesced pointer, physical scancode keyboard, W3C Gamepad, opt-in DualSense WebHID, and lock-free SAB input transport.",
+  "license": "Apache-2.0 OR MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OWNER/3.engine.git",
+    "directory": "packages/platform-input"
+  },
+  "homepage": "https://github.com/OWNER/3.engine",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run --root ../.. packages/platform-input/tests",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "@3engine/abi": "workspace:*"
+  }
+}

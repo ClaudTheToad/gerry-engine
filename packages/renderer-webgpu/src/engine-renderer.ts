@@ -1,0 +1,560 @@
+import * as THREE from 'three';
+import {
+  PMREMGenerator,
+  WebGPURenderer,
+  type MeshStandardNodeMaterial,
+} from 'three/webgpu';
+import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
+import {
+  RENDER_INSTANCE_RECORD_BYTES,
+  RENDER_MAX_BUCKETS,
+  RENDER_MAX_INSTANCES,
+} from '@3engine/abi';
+import { AssetStreamer } from './asset-streamer.js';
+import { EnginePostPipeline } from './post-pipeline.js';
+import {
+  ProceduralPbrAssetCatalog,
+  createProceduralEnvironmentTexture,
+} from './procedural-pbr-assets.js';
+import {
+  StaticArchitectureBuilder,
+  createDefaultStressArenaSpecs,
+} from './static-architecture.js';
+import { ZeroGcTelemetryHud } from './telemetry-hud.js';
+import {
+  createCohortShell,
+  createDualTierStorageResources,
+  packCohortKey,
+  type CohortShellHandle,
+  type DualTierStorageResources,
+} from './tsl-cohort-material.js';
+import type {
+  BucketDrawCommand,
+  EngineRendererOptions,
+  HudTelemetrySnapshot,
+  PbrMaterialSpec,
+  QualityPreset,
+  RenderBackendKind,
+  StaticBlockSpec,
+  WasmRenderSyncResult,
+} from './types.js';
+import { WasmRenderArenaSync } from './wasm-arena-sync.js';
+
+/**
+ * SOTA Dual-Tier WebGPU / WebGL 2 Engine Renderer (`three@0.188.0` / `r188`).
+ *
+ * Designed to execute identically on an `OffscreenCanvas` inside the Dedicated Engine Worker
+ * (Mode A) or an `HTMLCanvasElement` on the Main Thread (Mode B):
+ * - Native Reversed-Z (`reversedDepthBuffer: true`) + `HalfFloatType` HDR + `AgXToneMapping`
+ * - CSM directional shadows (`CSMShadowNode`) + procedural Split-Sum `PMREMGenerator` IBL
+ * - `THREE.BatchedMesh` static architecture (400m ground, 16 acoustic pillars, occlusion chamber)
+ * - Reconciled `THREE.Mesh` + `THREE.InstancedBufferGeometry` dynamic cohorts (`#17`) pulling
+ *   32-byte `RenderInstanceRecord`s from Wasm linear memory via `StorageBufferAttribute(..., 4)`
+ *   on WebGPU and an engine-owned `2048 x 64` `RGBA32F DataTexture` (`texelFetch`) on WebGL 2
+ * - `THREE.RenderPipeline` post-processing (`pass` -> `bloom` -> `renderOutput` AgX -> `fxaa`)
+ * - Zero-GC Tier-2 bitmap telemetry & crosshair HUD pass
+ */
+export class EngineRenderer {
+  public readonly scene = new THREE.Scene();
+  public readonly camera: THREE.PerspectiveCamera;
+  public readonly renderer: WebGPURenderer;
+  public readonly catalog: ProceduralPbrAssetCatalog;
+  public readonly staticArchitecture = new StaticArchitectureBuilder();
+  public readonly streamer: AssetStreamer;
+  public readonly arenaSync = new WasmRenderArenaSync(
+    RENDER_MAX_INSTANCES,
+    RENDER_MAX_BUCKETS,
+  );
+
+  private readonly options: EngineRendererOptions;
+  private readonly quality: QualityPreset;
+  private width: number;
+  private height: number;
+  private pixelRatio: number;
+
+  private initialized = false;
+  private deviceLost = false;
+  private backendKind: RenderBackendKind = 'webgpu';
+  private storageResources: DualTierStorageResources | null = null;
+  private postPipeline: EnginePostPipeline | null = null;
+  private hud: ZeroGcTelemetryHud | null = null;
+
+  private sunLight: THREE.DirectionalLight | null = null;
+  private csmShadowNode: CSMShadowNode | null = null;
+  private iblRenderTarget: THREE.RenderTarget | null = null;
+  private shadowCascades = 2;
+  private shadowMapSize = 2048;
+
+  private readonly cohortShells = new Map<number, CohortShellHandle>();
+  private readonly activeShellsPrevFrame: CohortShellHandle[] = [];
+  private readonly scratchBucket: BucketDrawCommand = {
+    meshId: 0,
+    materialId: 0,
+    firstInstance: 0,
+    instanceCount: 0,
+  };
+
+  constructor(options: EngineRendererOptions) {
+    this.options = options;
+    this.quality = options.quality ?? 'competitive-120hz';
+    this.width = Math.max(1, Math.floor(options.width));
+    this.height = Math.max(1, Math.floor(options.height));
+    this.pixelRatio = options.pixelRatio ?? 1;
+
+    const enablePost = options.enablePostProcessing ?? true;
+    const antialias = options.antialias ?? !enablePost;
+
+    this.camera = new THREE.PerspectiveCamera(
+      75,
+      this.width / this.height,
+      0.1,
+      1200,
+    );
+    this.camera.position.set(0, 6, 26);
+
+    this.renderer = new WebGPURenderer({
+      canvas: options.canvas as HTMLCanvasElement,
+      forceWebGL: options.forceWebGL ?? false,
+      reversedDepthBuffer: options.reversedDepthBuffer ?? true,
+      antialias,
+      alpha: false,
+      stencil: false,
+      powerPreference: 'high-performance',
+      outputBufferType: THREE.HalfFloatType,
+    });
+
+    this.catalog = new ProceduralPbrAssetCatalog(128);
+    this.streamer = new AssetStreamer({
+      maxTextureVramBytes: options.maxTextureVramBytes,
+      maxConcurrentLoads: options.ktx2WorkerLimit,
+      baseUrl: options.baseUrl,
+      basisTranscoderPath: options.transcoderPath,
+    });
+
+    // Hook unified Three.js r188 GPU device-loss & uncaptured error callbacks (WebGPU + WebGL 2)
+    const rendererHooks = this.renderer as unknown as {
+      onDeviceLost?: (info: { api?: string; message?: string; reason?: string | null }) => void;
+      onError?: (info: { api?: string; type?: string; message?: string }) => void;
+    };
+    const defaultDeviceLost = rendererHooks.onDeviceLost?.bind(this.renderer);
+    rendererHooks.onDeviceLost = (info) => {
+      this.deviceLost = true;
+      defaultDeviceLost?.(info);
+      this.options.onDeviceLost?.({
+        api: info?.api ?? this.backendKind,
+        message: info?.message ?? 'Unknown device loss',
+        reason: info?.reason ?? null,
+      });
+    };
+    const defaultError = rendererHooks.onError?.bind(this.renderer);
+    rendererHooks.onError = (info) => {
+      defaultError?.(info);
+      this.options.onError?.({
+        api: info?.api ?? this.backendKind,
+        type: info?.type ?? 'GPUError',
+        message: info?.message ?? 'Unknown uncaptured GPU error',
+      });
+    };
+  }
+
+  public get isInitialized(): boolean {
+    return this.initialized;
+  }
+
+  public get isDeviceLost(): boolean {
+    return this.deviceLost;
+  }
+
+  public get backend(): RenderBackendKind {
+    return this.backendKind;
+  }
+
+  public get activeCohortShellCount(): number {
+    return this.cohortShells.size;
+  }
+
+  public get dualTierStorage(): DualTierStorageResources | null {
+    return this.storageResources;
+  }
+
+  public get telemetryHud(): ZeroGcTelemetryHud | null {
+    return this.hud;
+  }
+
+  /**
+   * Negotiates GPU adapter/device (or WebGL 2 fallback), initializes KTX2/meshopt loaders,
+   * CSM shadows, procedural IBL, static `BatchedMesh`, `RenderPipeline`, and Tier-2 HUD.
+   */
+  public async init(): Promise<RenderBackendKind> {
+    if (this.initialized) return this.backendKind;
+
+    await this.renderer.init();
+
+    const rawBackend = (
+      this.renderer as unknown as {
+        backend?: { isWebGPUBackend?: boolean; isWebGLBackend?: boolean };
+      }
+    ).backend;
+    const isWebGPU = rawBackend?.isWebGPUBackend === true;
+    this.backendKind = isWebGPU ? 'webgpu' : 'webgl2';
+
+    this.renderer.setPixelRatio(this.pixelRatio);
+    // CRITICAL: `updateStyle = false` prevents crashing on `OffscreenCanvas` (which has no `.style`)!
+    this.renderer.setSize(this.width, this.height, false);
+
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+
+    this.scene.background = new THREE.Color(0x0b101b);
+
+    // Allocate dual-tier GPU backing (StorageBufferAttribute on WebGPU, 2048x64 RGBA32F DataTexture on WebGL2)
+    this.storageResources = createDualTierStorageResources(
+      isWebGPU,
+      undefined,
+      RENDER_MAX_INSTANCES,
+    );
+
+    this.setupLightingAndCsm();
+    this.setupProceduralIbl();
+
+    if (this.options.buildDefaultStaticArena ?? true) {
+      const staticMesh = this.staticArchitecture.build(
+        createDefaultStressArenaSpecs(),
+      );
+      this.scene.add(staticMesh);
+    }
+
+    if (this.options.enableHud ?? true) {
+      this.hud = new ZeroGcTelemetryHud(this.width, this.height);
+    }
+
+    if (this.options.enablePostProcessing ?? true) {
+      this.postPipeline = new EnginePostPipeline(
+        this.renderer,
+        this.scene,
+        this.camera,
+        {
+          quality: this.quality,
+          enableFxaa: this.options.enableFxaa ?? true,
+          hudOverlay: this.hud,
+        },
+      );
+      this.postPipeline.resize(
+        Math.floor(this.width * this.pixelRatio),
+        Math.floor(this.height * this.pixelRatio),
+      );
+    } else {
+      this.renderer.toneMapping = THREE.AgXToneMapping;
+      this.renderer.toneMappingExposure = 1.05;
+    }
+
+    if (this.options.transcoderPath) {
+      await this.streamer.initLoaders(
+        this.renderer,
+        this.options.transcoderPath,
+        this.options.ktx2WorkerLimit,
+      );
+    }
+
+    this.updateResidentEngineVramTelemetry();
+    this.initialized = true;
+    return this.backendKind;
+  }
+
+  /**
+   * Computes resident GPU VRAM footprint across HDR/Depth/Bloom render targets, CSM shadow maps,
+   * the `2.00 MiB` dynamic instance SSBO/`RGBA32F DataTexture`, procedural PBR maps, IBL, and HUD.
+   */
+  private updateResidentEngineVramTelemetry(): void {
+    const pxW = Math.max(1, Math.floor(this.width * this.pixelRatio));
+    const pxH = Math.max(1, Math.floor(this.height * this.pixelRatio));
+    const pixelCount = pxW * pxH;
+
+    // 1. Primary render targets: rgba16float (8 B/px) + depth32float (4 B/px) + Bloom mip pyramid (~35% HDR) + LDR pass (4 B/px)
+    const hdrColorBytes = pixelCount * 8;
+    const depthBytes = pixelCount * 4;
+    const postBytes = this.postPipeline
+      ? Math.ceil(hdrColorBytes * 0.35) + pixelCount * 4
+      : 0;
+
+    // 2. CSM Directional Shadow depth maps (`depth32float` = 4 B/texel per cascade)
+    const shadowBytes =
+      this.shadowCascades * this.shadowMapSize * this.shadowMapSize * 4;
+
+    // 3. Fixed 65,536 x 32 B = 2.00 MiB dynamic instance SSBO / 2048x64 RGBA32F DataTexture
+    const instanceArenaBytes =
+      RENDER_MAX_INSTANCES * RENDER_INSTANCE_RECORD_BYTES;
+
+    // 4. Procedural PBR texture sets (5 triplets x 3 maps x 128x128 RGBA8 x 4/3 mips = ~1.31 MiB) + PMREM IBL + VBOs + HUD
+    const fixedMapsAndBuffersBytes = Math.ceil(
+      5 * 3 * 128 * 128 * 4 * (4 / 3) + 1.85 * 1024 * 1024,
+    );
+
+    this.streamer.setBaseEngineVramBytes(
+      hdrColorBytes +
+        depthBytes +
+        postBytes +
+        shadowBytes +
+        instanceArenaBytes +
+        fixedMapsAndBuffersBytes,
+    );
+  }
+
+  private setupLightingAndCsm(): void {
+    const hemi = new THREE.HemisphereLight(0x93c5fd, 0x1e293b, 0.55);
+    this.scene.add(hemi);
+
+    const sun = new THREE.DirectionalLight(0xfff7ed, 2.8);
+    sun.position.set(45, 78, 43);
+    sun.castShadow = true;
+
+    const mapSize =
+      this.options.shadowMapSize ??
+      (this.quality === 'mobile-balanced' ? 1024 : 2048);
+    this.shadowMapSize = mapSize;
+    sun.shadow.mapSize.set(mapSize, mapSize);
+    sun.shadow.camera.near = 0.5;
+    sun.shadow.camera.far = 220;
+    sun.shadow.bias = -0.0004;
+    sun.shadow.normalBias = 0.025;
+
+    const cascades =
+      this.options.csmCascades ??
+      (this.quality === 'high-60hz'
+        ? 3
+        : this.quality === 'competitive-120hz'
+          ? 2
+          : 1);
+    this.shadowCascades = cascades;
+
+    if (cascades > 1) {
+      const csm = new CSMShadowNode(sun, {
+        cascades,
+        maxFar: 180,
+        mode: 'practical',
+        lightMargin: 80,
+      });
+      sun.shadow.shadowNode = csm;
+      this.csmShadowNode = csm;
+    }
+
+    this.scene.add(sun);
+    this.scene.add(sun.target);
+    this.sunLight = sun;
+  }
+
+  private setupProceduralIbl(): void {
+    try {
+      const equirect = createProceduralEnvironmentTexture(128, 64);
+      const pmrem = new PMREMGenerator(this.renderer);
+      this.iblRenderTarget = pmrem.fromEquirectangular(equirect);
+      this.scene.environment = this.iblRenderTarget.texture;
+      this.scene.environmentIntensity = 0.65;
+      equirect.dispose();
+      pmrem.dispose();
+    } catch {
+      // Headless or mocked unit-test contexts fall back gracefully to HemisphereLight
+    }
+  }
+
+  /** Replaces the static `BatchedMesh` architecture with custom block specs. */
+  public setStaticArchitecture(specs: readonly StaticBlockSpec[]): THREE.BatchedMesh {
+    const batch = this.staticArchitecture.build(specs);
+    this.scene.add(batch);
+    return batch;
+  }
+
+  /** Registers or overrides a dynamic cohort geometry for `mesh_id`. */
+  public registerCohortGeometry(meshId: number, geometry: THREE.BufferGeometry): void {
+    this.catalog.registerGeometry(meshId, geometry);
+  }
+
+  /** Registers or overrides a dynamic cohort PBR material spec for `material_id`. */
+  public registerCohortMaterial(materialId: number, spec: PbrMaterialSpec): void {
+    this.catalog.registerMaterialSpec(materialId, spec);
+  }
+
+  private getOrCreateCohortShell(
+    meshId: number,
+    materialId: number,
+  ): CohortShellHandle {
+    const key = packCohortKey(meshId, materialId);
+    const existing = this.cohortShells.get(key);
+    if (existing) return existing;
+
+    if (!this.storageResources) {
+      throw new Error('EngineRenderer.init() must complete before creating cohort shells');
+    }
+
+    const baseGeom = this.catalog.getOrSynthesizeGeometry(meshId);
+    const matSpec = this.catalog.getOrSynthesizeMaterialSpec(materialId);
+    const shell = createCohortShell(
+      meshId,
+      materialId,
+      baseGeom,
+      matSpec,
+      this.storageResources,
+      true,
+      true,
+    );
+    this.cohortShells.set(key, shell);
+    this.scene.add(shell.mesh);
+    return shell;
+  }
+
+  /**
+   * Executes one complete zero-GC render frame directly from `engine-sim.wasm` linear memory:
+   * 1. Detachment-safe Wasm arena sync + partial `queue.writeBuffer` / `gl.texSubImage2D` upload
+   * 2. Optional camera pose synchronization from `RenderFrameHeader`
+   * 3. O(activeBuckets) `THREE.InstancedBufferGeometry.instanceCount` & `uFirstInstance` dispatch
+   * 4. `RenderPipeline` HDR -> Bloom -> AgX -> FXAA pass (or direct render)
+   * 5. Optional zero-GC Tier-2 bitmap telemetry & crosshair HUD pass
+   */
+  public renderFromWasm(
+    wasmMemory: WebAssembly.Memory,
+    headerByteOffset: number,
+    options?: {
+      syncCamera?: boolean;
+      telemetry?: HudTelemetrySnapshot;
+    },
+  ): WasmRenderSyncResult {
+    if (!this.initialized || !this.storageResources) {
+      throw new Error('EngineRenderer.init() must be awaited before renderFromWasm()');
+    }
+
+    const syncRes = this.arenaSync.sync(wasmMemory, headerByteOffset, {
+      isWebGPU: this.storageResources.isWebGPU,
+      renderer: this.renderer,
+      ssboAttr: this.storageResources.ssboAttr,
+      webglDataTex: this.storageResources.webglDataTex,
+    });
+
+    if (options?.syncCamera ?? true) {
+      const projectionChanged = this.arenaSync.applyCameraFromHeader(this.camera);
+      if (projectionChanged) {
+        this.csmShadowNode?.updateFrustums();
+      }
+    }
+
+    // Hide only shells that were active on the previous frame in O(B_prev)
+    for (let i = 0; i < this.activeShellsPrevFrame.length; i++) {
+      const prev = this.activeShellsPrevFrame[i]!;
+      prev.instancedGeometry.instanceCount = 0;
+      prev.mesh.visible = false;
+    }
+    this.activeShellsPrevFrame.length = 0;
+
+    // Bind active buckets in O(B_curr) with zero allocations
+    const bucketCount = syncRes.activeBucketCount;
+    for (let b = 0; b < bucketCount; b++) {
+      const cmd = this.arenaSync.readBucket(b, this.scratchBucket);
+      if (cmd.instanceCount === 0) continue;
+
+      const shell = this.getOrCreateCohortShell(cmd.meshId, cmd.materialId);
+      shell.uFirstInstance.value = cmd.firstInstance;
+      shell.instancedGeometry.instanceCount = cmd.instanceCount;
+      shell.mesh.visible = true;
+      this.activeShellsPrevFrame.push(shell);
+    }
+
+    this.renderCurrentScene(options?.telemetry);
+    return syncRes;
+  }
+
+  /** Renders the currently configured scene + post-pipeline + optional HUD snapshot. */
+  public renderCurrentScene(telemetry?: HudTelemetrySnapshot): void {
+    if (this.deviceLost) return;
+
+    if (this.hud) {
+      this.hud.syncEnabledUniform();
+      if (this.hud.enabled && telemetry) {
+        this.hud.update(telemetry);
+      }
+    }
+
+    if (this.postPipeline) {
+      // HUD is composited directly inside `RenderPipeline.outputNode` in 0 extra passes!
+      this.postPipeline.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+      if (this.hud && this.hud.enabled) {
+        this.hud.render(this.renderer);
+      }
+    }
+  }
+
+  /** OffscreenCanvas-safe viewport resize (`setSize(..., false)` never touches DOM `.style`). */
+  public resize(width: number, height: number, pixelRatio = this.pixelRatio): void {
+    this.width = Math.max(1, Math.floor(width));
+    this.height = Math.max(1, Math.floor(height));
+    this.pixelRatio = pixelRatio;
+
+    this.camera.aspect = this.width / this.height;
+    this.camera.updateProjectionMatrix();
+
+    if (this.initialized) {
+      this.csmShadowNode?.updateFrustums();
+      this.renderer.setPixelRatio(this.pixelRatio);
+      this.renderer.setSize(this.width, this.height, false);
+      this.postPipeline?.resize(
+        Math.floor(this.width * this.pixelRatio),
+        Math.floor(this.height * this.pixelRatio),
+      );
+      this.hud?.resize(this.width, this.height);
+      this.updateResidentEngineVramTelemetry();
+    }
+  }
+
+  public async dispose(): Promise<void> {
+    for (const shell of this.cohortShells.values()) {
+      this.scene.remove(shell.mesh);
+      shell.instancedGeometry.dispose();
+      shell.material.dispose();
+    }
+    this.cohortShells.clear();
+    this.activeShellsPrevFrame.length = 0;
+
+    this.postPipeline?.dispose();
+    this.postPipeline = null;
+
+    this.hud?.dispose();
+    this.hud = null;
+
+    this.staticArchitecture.dispose();
+    this.catalog.dispose();
+    this.streamer.dispose();
+    this.storageResources?.dispose();
+    this.storageResources = null;
+
+    this.iblRenderTarget?.dispose();
+    this.iblRenderTarget = null;
+
+    if (this.csmShadowNode) {
+      // Dispose per-cascade ShadowNodes & depth maps (not released by CSMShadowNode.dispose() in r188)
+      const csmInternal = this.csmShadowNode as unknown as {
+        _shadowNodes?: Array<{ dispose?: () => void }>;
+        lights?: Array<{ shadow?: { map?: { dispose?: () => void } | null } }>;
+      };
+      if (Array.isArray(csmInternal._shadowNodes)) {
+        for (const sn of csmInternal._shadowNodes) {
+          sn?.dispose?.();
+        }
+      }
+      if (Array.isArray(csmInternal.lights)) {
+        for (const l of csmInternal.lights) {
+          l?.shadow?.map?.dispose?.();
+        }
+      }
+      this.csmShadowNode.dispose();
+      this.csmShadowNode = null;
+    }
+
+    if (this.sunLight) {
+      this.sunLight.shadow.map?.dispose();
+      this.sunLight = null;
+    }
+
+    await this.renderer.dispose();
+    this.initialized = false;
+  }
+}

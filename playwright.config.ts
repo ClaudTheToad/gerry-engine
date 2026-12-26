@@ -1,0 +1,76 @@
+import { defineConfig, devices } from '@playwright/test';
+
+const isWindows = process.platform === 'win32';
+const usePreviewServer = Boolean(process.env.CI || process.env.PLAYWRIGHT_USE_PREVIEW === '1');
+
+const hardwareGpuArgs = [
+  '--headless=new',
+  '--enable-unsafe-webgpu',
+  '--ignore-gpu-blocklist',
+  '--autoplay-policy=no-user-gesture-required',
+  '--disable-background-timer-throttling',
+  '--disable-renderer-backgrounding',
+  '--disable-backgrounding-occluded-windows',
+  ...(isWindows
+    ? ['--use-angle=d3d11']
+    : ['--use-angle=vulkan', '--enable-features=Vulkan', '--no-sandbox']),
+];
+
+const ciSoftwareArgs = [
+  '--headless=new',
+  '--use-gl=angle',
+  '--use-angle=swiftshader',
+  '--enable-unsafe-swiftshader',
+  '--ignore-gpu-blocklist',
+  '--autoplay-policy=no-user-gesture-required',
+  '--disable-background-timer-throttling',
+  '--disable-renderer-backgrounding',
+  '--disable-backgrounding-occluded-windows',
+  ...(isWindows ? [] : ['--no-sandbox']),
+];
+
+export default defineConfig({
+  testDir: './apps/bench-harness/e2e',
+  timeout: 90_000,
+  fullyParallel: false,
+  workers: 1,
+  retries: 0,
+  use: {
+    baseURL: 'http://127.0.0.1:4173',
+    viewport: { width: 1280, height: 720 },
+    deviceScaleFactor: 1,
+    trace: 'retain-on-failure',
+  },
+  webServer: {
+    command: usePreviewServer
+      ? 'pnpm --filter @3engine/sandbox preview --port 4173 --host 127.0.0.1 --strictPort'
+      : 'pnpm --filter @3engine/sandbox dev --port 4173 --host 127.0.0.1 --strictPort',
+    url: 'http://127.0.0.1:4173',
+    reuseExistingServer: !process.env.CI,
+    timeout: 60_000,
+  },
+  projects: [
+    {
+      name: 'hardware-gpu',
+      use: {
+        ...devices['Desktop Chrome'],
+        viewport: { width: 1280, height: 720 },
+        deviceScaleFactor: 1,
+        launchOptions: {
+          args: hardwareGpuArgs,
+        },
+      },
+    },
+    {
+      name: 'ci-software',
+      use: {
+        ...devices['Desktop Chrome'],
+        viewport: { width: 1280, height: 720 },
+        deviceScaleFactor: 1,
+        launchOptions: {
+          args: ciSoftwareArgs,
+        },
+      },
+    },
+  ],
+});

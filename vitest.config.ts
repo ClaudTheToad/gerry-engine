@@ -1,0 +1,21 @@
+import { defineConfig } from 'vitest/config';
+import { resolve } from 'node:path';
+
+export default defineConfig({
+  resolve: {
+    alias: {
+      '@3engine/abi': resolve(import.meta.dirname, 'packages/abi/src/index.ts'),
+      '@3engine/platform-input': resolve(import.meta.dirname, 'packages/platform-input/src/index.ts'),
+      '@3engine/ui-layer': resolve(import.meta.dirname, 'packages/ui-layer/src/index.ts'),
+      '@3engine/renderer-webgpu': resolve(import.meta.dirname, 'packages/renderer-webgpu/src/index.ts'),
+      '@3engine/audio-host': resolve(import.meta.dirname, 'packages/audio-host/src/index.ts'),
+      '@3engine/engine-runtime': resolve(import.meta.dirname, 'packages/engine-runtime/src/index.ts'),
+    },
+  },
+  test: {
+    include: ['packages/**/tests/**/*.test.ts'],
+    environment: 'node',
+    // Serialize test files to prevent cross-worker CPU contention during Gate 0.4 microsecond DSP timing
+    fileParallelism: false,
+  },
+});

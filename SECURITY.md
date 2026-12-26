@@ -1,0 +1,41 @@
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :---: |
+| `0.1.x` | Yes |
+| `< 0.1.0` | No |
+
+## Reporting a Vulnerability
+
+**Please do not report security vulnerabilities through public GitHub issues or pull requests.**
+
+Instead, report vulnerabilities privately via GitHub Security Advisories:
+
+- **Private Advisory URL:** `https://github.com/OWNER/3.engine/security/advisories/new`
+
+Please include:
+1. A clear description of the vulnerability and affected crate/package (`file:line` if known).
+2. Minimal reproduction steps or proof-of-concept inputs.
+3. Impact assessment (e.g., out-of-bounds Wasm linear memory access, CSP bypass, command/argument injection, XSS).
+4. Suggested mitigation or patch, if available.
+
+### Response Timeline
+
+- **Acknowledgement:** Within 3 business days.
+- **Triage & Severity Assessment:** Within 7 business days.
+- **Remediation & Coordinated Disclosure:** Target within 30 days for critical/high issues, coordinated with the reporter prior to public advisory publication.
+
+## Security Scope
+
+We prioritize security issues across the following boundaries:
+
+1. **Wasm Linear Memory Safety & Raw C-ABI Boundaries (`crates/engine-abi`, `crates/engine-sim`, `crates/engine-audio-dsp`)**:
+   - Out-of-bounds reads/writes in fixed `32 MiB` (`engine-sim`) or `64 MiB` (`engine-audio-dsp`) linear memory slabs, untrusted `AudioCommandPacket` / `CommitAsset` payload validation, and Rust `unsafe` soundness (aliasing, alignment, uninitialized reads).
+2. **Browser Isolation, CSP & AudioWorklet / Worker Boundaries (`packages/audio-host`, `packages/engine-runtime`, `packages/ui-layer`)**:
+   - Cross-Origin Isolation (`COOP`/`COEP`/`CORP`) handling for `SharedArrayBuffer`, `AudioWorklet` module loading under strict Content-Security-Policy (`script-src 'self'`), `WebHID` permission boundaries, and XSS prevention in UI overlays (strict DOM API usage, zero `innerHTML`).
+3. **Offline CLI Tooling (`tools/asset-cooker/cli.mjs`)**:
+   - Path validation, argument injection prevention when invoking external binaries (`toktx`, `gltfpack`), and safe parsing of untrusted `.ktx2` / `.glb` headers.
+
+Out of scope: denial-of-service caused purely by deliberately exhausting local GPU/CPU budgets in the stress sandbox with extreme user-supplied parameters.

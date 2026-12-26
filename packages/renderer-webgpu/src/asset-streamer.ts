@@ -1,0 +1,421 @@
+import * as THREE from 'three';
+import type { WebGPURenderer } from 'three/webgpu';
+import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
+import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
+import { MeshoptDecoder } from 'meshoptimizer';
+import { createFallbackMipTailTexture } from './procedural-pbr-assets.js';
+
+export type GpuCompressedBlockKind = 'bc7-astc4x4' | 'bc1-etc2' | 'rgba8' | 'rgba16f';
+
+export interface StreamedTextureRecord {
+  readonly key: string;
+  readonly texture: THREE.Texture;
+  readonly vramBytes: number;
+  lastUsedTick: number;
+  pinned: boolean;
+}
+
+export interface StreamRequestOptions {
+  readonly key: string;
+  readonly url: string;
+  /** Bounding sphere radius in world meters (for solid-angle priority). */
+  readonly boundingRadius: number;
+  /** Squared distance to camera in world meters^2. */
+  readonly distanceSq: number;
+  readonly blockKind?: GpuCompressedBlockKind;
+  readonly pinned?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Computes exact GPU VRAM footprint (including `4/3` full mipmap pyramid) for block-compressed
+ * and uncompressed textures (`RTR4` §6.2: BC7 / ASTC 4x4 = 8 bpp = 1 B/px; BC1 / ETC2 RGB = 4 bpp = 0.5 B/px).
+ */
+export function estimateTextureVramBytes(
+  width: number,
+  height: number,
+  kind: GpuCompressedBlockKind = 'bc7-astc4x4',
+  withMipmaps = true,
+): number {
+  const w = Math.max(4, width);
+  const h = Math.max(4, height);
+  let bytesPerPixel = 1.0;
+  if (kind === 'bc1-etc2') bytesPerPixel = 0.5;
+  else if (kind === 'rgba8') bytesPerPixel = 4.0;
+  else if (kind === 'rgba16f') bytesPerPixel = 8.0;
+
+  const baseBytes = Math.ceil(w * h * bytesPerPixel);
+  return withMipmaps ? Math.ceil((baseBytes * 4) / 3) : baseBytes;
+}
+
+/** Projected solid-angle streaming priority: `r^2 / max(d^2, 1e-3)`. */
+export function computeSolidAnglePriority(
+  boundingRadius: number,
+  distanceSq: number,
+): number {
+  const r = Math.max(0.01, boundingRadius);
+  const d2 = Math.max(1e-3, distanceSq);
+  return (r * r) / d2;
+}
+
+interface PendingTextureJob {
+  readonly options: StreamRequestOptions;
+  readonly priority: number;
+  readonly abortController: AbortController;
+  readonly cleanupExternalSignal: () => void;
+  readonly resolve: (tex: THREE.Texture) => void;
+  readonly reject: (err: unknown) => void;
+}
+
+function resolveDefaultTranscoderPath(baseUrl?: string, explicitPath?: string): string {
+  if (explicitPath) return explicitPath;
+  if (baseUrl) {
+    const normalized = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+    return `${normalized}basis/`;
+  }
+  return 'basis/';
+}
+
+/**
+ * SOTA KTX2 (Basis UASTC+Zstd / ETC1S -> BC7 / ASTC / ETC2 worker pool) + glTF (`EXT_meshopt_compression`)
+ * progressive asset streamer with resident `64x64` mip-tail fallback and deterministic LRU VRAM eviction.
+ */
+export class AssetStreamer {
+  private readonly maxVramBytes: number;
+  private readonly maxConcurrentLoads: number;
+  private readonly defaultTranscoderPath: string;
+  private baseEngineVramBytes = 0;
+  private residentVramBytes = 0;
+  private accessTick = 0;
+  private disposed = false;
+
+  private readonly cache = new Map<string, StreamedTextureRecord>();
+  private readonly inFlight = new Map<string, Promise<THREE.Texture>>();
+  private readonly activeControllers = new Set<AbortController>();
+  private readonly queue: PendingTextureJob[] = [];
+  private activeLoads = 0;
+
+  private ktx2Loader: KTX2Loader | null = null;
+  private gltfLoader: GLTFLoader | null = null;
+  private readonly fallbackMipTail: THREE.DataTexture;
+
+  constructor(options?: {
+    maxTextureVramBytes?: number;
+    maxConcurrentLoads?: number;
+    basisTranscoderPath?: string;
+    baseUrl?: string;
+  }) {
+    // Default 512 MiB VRAM cap (Desktop: 768 MiB, Mobile: 256 MiB)
+    this.maxVramBytes = options?.maxTextureVramBytes ?? 512 * 1024 * 1024;
+    this.maxConcurrentLoads = Math.max(1, options?.maxConcurrentLoads ?? 4);
+    this.defaultTranscoderPath = resolveDefaultTranscoderPath(
+      options?.baseUrl,
+      options?.basisTranscoderPath,
+    );
+    this.fallbackMipTail = createFallbackMipTailTexture();
+  }
+
+  public get vramUsedBytes(): number {
+    return this.baseEngineVramBytes + this.residentVramBytes;
+  }
+
+  public get baseVramBytes(): number {
+    return this.baseEngineVramBytes;
+  }
+
+  public get streamedVramBytes(): number {
+    return this.residentVramBytes;
+  }
+
+  /** Records fixed/resident GPU render-target, shadow-atlas, SSBO/DataTexture, and procedural PBR VRAM. */
+  public setBaseEngineVramBytes(bytes: number): void {
+    this.baseEngineVramBytes = Math.max(0, Math.floor(bytes));
+  }
+
+  public get vramBudgetBytes(): number {
+    return this.maxVramBytes;
+  }
+
+  public get fallbackTexture(): THREE.DataTexture {
+    return this.fallbackMipTail;
+  }
+
+  public get cachedCount(): number {
+    return this.cache.size;
+  }
+
+  /**
+   * Initializes `KTX2Loader` (using non-deprecated `r188` `.detectSupport(renderer)` AFTER
+   * `await renderer.init()`) and `GLTFLoader` wired to `MeshoptDecoder` Wasm SIMD.
+   */
+  public async initLoaders(
+    renderer: WebGPURenderer,
+    transcoderPath = this.defaultTranscoderPath,
+    workerLimit?: number,
+  ): Promise<void> {
+    await MeshoptDecoder.ready;
+
+    const hwThreads =
+      typeof navigator !== 'undefined' && navigator.hardwareConcurrency
+        ? navigator.hardwareConcurrency
+        : 4;
+    const workers = Math.max(1, Math.min(4, workerLimit ?? hwThreads));
+
+    const ktx2 = new KTX2Loader();
+    ktx2.setTranscoderPath(transcoderPath);
+    ktx2.setWorkerLimit(workers);
+    ktx2.detectSupport(renderer);
+
+    const gltf = new GLTFLoader();
+    gltf.setKTX2Loader(ktx2);
+    gltf.setMeshoptDecoder(MeshoptDecoder as unknown as Parameters<GLTFLoader['setMeshoptDecoder']>[0]);
+
+    this.ktx2Loader = ktx2;
+    this.gltfLoader = gltf;
+  }
+
+  /**
+   * Registers an already-loaded or transcoded texture into the LRU VRAM tracker,
+   * evicting least-recently-used unpinned textures if budget is exceeded.
+   */
+  public registerTexture(
+    key: string,
+    texture: THREE.Texture,
+    vramBytes: number,
+    pinned = false,
+  ): StreamedTextureRecord {
+    const existing = this.cache.get(key);
+    if (existing) {
+      existing.lastUsedTick = ++this.accessTick;
+      existing.pinned = existing.pinned || pinned;
+      return existing;
+    }
+
+    this.evictToFit(vramBytes);
+
+    const record: StreamedTextureRecord = {
+      key,
+      texture,
+      vramBytes,
+      lastUsedTick: ++this.accessTick,
+      pinned,
+    };
+    this.cache.set(key, record);
+    this.residentVramBytes += vramBytes;
+    return record;
+  }
+
+  /** Marks a cached texture as recently used (`O(1)` tick bump) and returns it, or fallback mip-tail. */
+  public touchOrFallback(key: string): THREE.Texture {
+    const rec = this.cache.get(key);
+    if (!rec) return this.fallbackMipTail;
+    rec.lastUsedTick = ++this.accessTick;
+    return rec.texture;
+  }
+
+  /** Evicts unpinned textures in strict ascending `lastUsedTick` (LRU) order until `incomingBytes` fits. */
+  public evictToFit(incomingBytes: number): number {
+    if (this.vramUsedBytes + incomingBytes <= this.maxVramBytes) {
+      return 0;
+    }
+
+    const candidates: StreamedTextureRecord[] = [];
+    for (const rec of this.cache.values()) {
+      if (!rec.pinned) {
+        candidates.push(rec);
+      }
+    }
+    candidates.sort((a, b) => a.lastUsedTick - b.lastUsedTick);
+
+    let evictedCount = 0;
+    for (const victim of candidates) {
+      if (this.vramUsedBytes + incomingBytes <= this.maxVramBytes) {
+        break;
+      }
+      this.cache.delete(victim.key);
+      this.residentVramBytes = Math.max(0, this.residentVramBytes - victim.vramBytes);
+      victim.texture.dispose();
+      evictedCount += 1;
+    }
+    return evictedCount;
+  }
+
+  /**
+   * Queues a KTX2 texture stream sorted by screen-space solid-angle priority, with
+   * concurrent key deduplication and leak-free `AbortController` cancellation.
+   */
+  public enqueueKtx2Stream(options: StreamRequestOptions): Promise<THREE.Texture> {
+    if (this.disposed) {
+      return Promise.reject(new DOMException('AssetStreamer disposed', 'AbortError'));
+    }
+
+    const existing = this.cache.get(options.key);
+    if (existing) {
+      existing.lastUsedTick = ++this.accessTick;
+      return Promise.resolve(existing.texture);
+    }
+
+    if (options.signal?.aborted) {
+      return Promise.reject(new DOMException('Stream aborted before enqueue', 'AbortError'));
+    }
+
+    // Deduplicate concurrent fetches for the same texture key
+    const existingFlight = this.inFlight.get(options.key);
+    if (existingFlight) {
+      const joinSignal = options.signal;
+      if (!joinSignal) return existingFlight;
+      return new Promise<THREE.Texture>((resolve, reject) => {
+        const onAbort = (): void => {
+          reject(new DOMException('Stream aborted while waiting for deduplicated fetch', 'AbortError'));
+        };
+        joinSignal.addEventListener('abort', onAbort, { once: true });
+        existingFlight.then(
+          (tex) => {
+            joinSignal.removeEventListener('abort', onAbort);
+            resolve(tex);
+          },
+          (err) => {
+            joinSignal.removeEventListener('abort', onAbort);
+            reject(err);
+          },
+        );
+      });
+    }
+
+    const priority = computeSolidAnglePriority(
+      options.boundingRadius,
+      options.distanceSq,
+    );
+    const abortController = new AbortController();
+    let cleanupExternalSignal = (): void => {};
+
+    if (options.signal) {
+      const extSignal = options.signal;
+      const onExternalAbort = (): void => abortController.abort();
+      extSignal.addEventListener('abort', onExternalAbort, { once: true });
+      cleanupExternalSignal = (): void => {
+        extSignal.removeEventListener('abort', onExternalAbort);
+      };
+    }
+
+    const promise = new Promise<THREE.Texture>((resolve, reject) => {
+      this.queue.push({
+        options,
+        priority,
+        abortController,
+        cleanupExternalSignal,
+        resolve,
+        reject,
+      });
+      // Descending priority sort so highest solid-angle pops from end in O(1)
+      this.queue.sort((a, b) => a.priority - b.priority);
+      this.pumpQueue();
+    });
+
+    this.inFlight.set(options.key, promise);
+    const cleanupInFlight = (): void => {
+      if (this.inFlight.get(options.key) === promise) {
+        this.inFlight.delete(options.key);
+      }
+    };
+    // Attach both fulfillment & rejection handlers so cleanup never creates an unhandled derived rejection
+    promise.then(cleanupInFlight, cleanupInFlight);
+    return promise;
+  }
+
+  private pumpQueue(): void {
+    while (this.activeLoads < this.maxConcurrentLoads && this.queue.length > 0) {
+      const job = this.queue.pop()!;
+      if (this.disposed || job.abortController.signal.aborted) {
+        job.cleanupExternalSignal();
+        job.reject(new DOMException('Stream aborted in queue', 'AbortError'));
+        continue;
+      }
+      this.activeLoads += 1;
+      void this.executeKtx2Job(job).finally(() => {
+        this.activeLoads -= 1;
+        this.pumpQueue();
+      });
+    }
+  }
+
+  private async executeKtx2Job(job: PendingTextureJob): Promise<void> {
+    this.activeControllers.add(job.abortController);
+    try {
+      if (!this.ktx2Loader) {
+        throw new Error('AssetStreamer.initLoaders(renderer) must be called before streaming KTX2');
+      }
+      const resp = await fetch(job.options.url, {
+        signal: job.abortController.signal,
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status} fetching KTX2 ${job.options.url}`);
+      }
+      const buf = await resp.arrayBuffer();
+      if (this.disposed || job.abortController.signal.aborted) {
+        throw new DOMException('Stream aborted after fetch', 'AbortError');
+      }
+
+      const tex = await new Promise<THREE.CompressedTexture>((res, rej) => {
+        this.ktx2Loader!.parse(buf, res, rej);
+      });
+
+      if (this.disposed || job.abortController.signal.aborted) {
+        tex.dispose();
+        throw new DOMException('Stream aborted after parse', 'AbortError');
+      }
+
+      const img = tex.image as { width?: number; height?: number } | undefined;
+      const vram = estimateTextureVramBytes(
+        img?.width ?? 1024,
+        img?.height ?? 1024,
+        job.options.blockKind ?? 'bc7-astc4x4',
+        true,
+      );
+      this.registerTexture(job.options.key, tex, vram, job.options.pinned ?? false);
+      job.resolve(tex);
+    } catch (err) {
+      job.reject(err);
+    } finally {
+      this.activeControllers.delete(job.abortController);
+      job.cleanupExternalSignal();
+    }
+  }
+
+  /** Loads an `EXT_meshopt_compression` + KTX2 `.glb` / `.gltf` asset via `GLTFLoader`. */
+  public async loadGltf(url: string): Promise<GLTF> {
+    if (!this.gltfLoader) {
+      throw new Error('AssetStreamer.initLoaders(renderer) must be called before loading glTF');
+    }
+    return this.gltfLoader.loadAsync(url);
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+
+    for (const ctrl of this.activeControllers) {
+      ctrl.abort();
+    }
+    this.activeControllers.clear();
+
+    for (const job of this.queue) {
+      job.abortController.abort();
+      job.cleanupExternalSignal();
+      job.reject(new DOMException('AssetStreamer disposed', 'AbortError'));
+    }
+    this.queue.length = 0;
+    this.inFlight.clear();
+
+    for (const rec of this.cache.values()) {
+      rec.texture.dispose();
+    }
+    this.cache.clear();
+    this.residentVramBytes = 0;
+    this.baseEngineVramBytes = 0;
+
+    this.ktx2Loader?.dispose();
+    this.ktx2Loader = null;
+    this.gltfLoader = null;
+    this.fallbackMipTail.dispose();
+  }
+}

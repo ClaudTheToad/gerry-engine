@@ -1,0 +1,98 @@
+import type * as THREE from 'three';
+
+export type RenderBackendKind = 'webgpu' | 'webgl2';
+
+export type QualityPreset = 'competitive-120hz' | 'high-60hz' | 'mobile-balanced';
+
+export interface EngineRendererOptions {
+  readonly canvas: HTMLCanvasElement | OffscreenCanvas;
+  readonly width: number;
+  readonly height: number;
+  readonly pixelRatio?: number;
+  readonly forceWebGL?: boolean;
+  readonly reversedDepthBuffer?: boolean;
+  readonly antialias?: boolean;
+  readonly quality?: QualityPreset;
+  readonly csmCascades?: number;
+  readonly shadowMapSize?: number;
+  readonly enablePostProcessing?: boolean;
+  readonly enableFxaa?: boolean;
+  readonly enableHud?: boolean;
+  readonly buildDefaultStaticArena?: boolean;
+  readonly transcoderPath?: string;
+  readonly baseUrl?: string;
+  readonly ktx2WorkerLimit?: number;
+  readonly maxTextureVramBytes?: number;
+  readonly onDeviceLost?: (info: {
+    api: string;
+    message: string;
+    reason: string | null;
+  }) => void;
+  readonly onError?: (info: {
+    api: string;
+    type: string;
+    message: string;
+  }) => void;
+}
+
+export interface PbrMaterialSpec {
+  readonly name?: string;
+  readonly color?: number | string;
+  readonly roughness?: number;
+  readonly metalness?: number;
+  readonly emissive?: number | string;
+  readonly emissiveIntensity?: number;
+  readonly albedoMap?: THREE.Texture | null;
+  readonly normalMap?: THREE.Texture | null;
+  readonly ormMap?: THREE.Texture | null;
+  readonly normalScale?: number;
+}
+
+export type StaticBlockKind = 'ground' | 'pillar' | 'wall' | 'roof' | 'prop';
+
+export interface StaticBlockSpec {
+  readonly id?: string;
+  readonly kind: StaticBlockKind;
+  readonly shape?: 'box' | 'cylinder';
+  readonly position: readonly [number, number, number];
+  readonly halfExtents: readonly [number, number, number];
+  readonly rotationQuat?: readonly [number, number, number, number];
+  readonly color?: number;
+}
+
+export interface BucketDrawCommand {
+  meshId: number;
+  materialId: number;
+  firstInstance: number;
+  instanceCount: number;
+}
+
+export interface WasmRenderSyncResult {
+  frameIndex: number;
+  interpAlpha: number;
+  visibleInstanceCount: number;
+  activeBucketCount: number;
+  bufferRebound: boolean;
+  uploadedBytes: number;
+  activeWebGL2Rows: number;
+  cameraPosition: [number, number, number];
+  cameraFar: number;
+  cameraQuat: [number, number, number, number];
+}
+
+export interface HudTelemetrySnapshot {
+  fps: number;
+  frameTimeMs: number;
+  simTimeMs: number;
+  gpuEncodeMs: number;
+  backend: RenderBackendKind;
+  runtimeMode: 'worker-sab' | 'main-fallback';
+  totalEntities: number;
+  visibleInstances: number;
+  activeBuckets: number;
+  awakeBodies: number;
+  activeAudioVoices: number;
+  audioQuantumUs: number;
+  uploadBytesPerFrame: number;
+  vramTexturesBytes: number;
+}

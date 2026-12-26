@@ -1,0 +1,436 @@
+import {
+  AUDIO_COMMAND_PACKET_U32_WORDS,
+  AUDIO_SPSC_CAPACITY,
+  AUDIO_SPSC_MAGIC,
+  AUDIO_SPSC_MASK,
+  AUDIO_SPSC_TOTAL_BYTES,
+  AUDIO_SPSC_U32_INDEX,
+  AUDIO_TRANSFER_BATCH_BYTE_OFFSETS,
+  AUDIO_TRANSFER_BATCH_CAPACITY,
+  AUDIO_TRANSFER_BATCH_TOTAL_BYTES,
+  AUDIO_TRANSFER_POOL_BUFFERS,
+} from '@3engine/abi';
+
+export interface AudioTelemetrySnapshot {
+  activeVoices: number;
+  quantumUs: number;
+  peakL: number;
+  peakR: number;
+  underrunCount: number;
+  streamRefillMask: number;
+  droppedPackets: number;
+}
+
+export function createEmptyAudioTelemetry(): AudioTelemetrySnapshot {
+  return {
+    activeVoices: 0,
+    quantumUs: 0,
+    peakL: 0,
+    peakR: 0,
+    underrunCount: 0,
+    streamRefillMask: 0,
+    droppedPackets: 0,
+  };
+}
+
+const F32_CONVERT_BUF = new ArrayBuffer(4);
+const F32_CONVERT_U32 = new Uint32Array(F32_CONVERT_BUF);
+const F32_CONVERT_F32 = new Float32Array(F32_CONVERT_BUF);
+
+export function u32BitsToF32(bits: number): number {
+  F32_CONVERT_U32[0] = bits >>> 0;
+  return F32_CONVERT_F32[0]!;
+}
+
+export function f32ToU32Bits(val: number): number {
+  F32_CONVERT_F32[0] = val;
+  return F32_CONVERT_U32[0]!;
+}
+
+/**
+ * Lock-free read-only telemetry reader for Mode A `AudioSpscRingBuffer` `SharedArrayBuffer`.
+ * Allows the Main Thread (`AudioEngineHost.readTelemetry()`) to inspect AudioWorklet metrics
+ * without touching producer `head`/`tail` indices (preserving strict SPSC single-producer ownership).
+ */
+export function readSabAudioTelemetry(
+  sabU32: Uint32Array,
+  out: AudioTelemetrySnapshot = createEmptyAudioTelemetry(),
+): AudioTelemetrySnapshot {
+  out.activeVoices = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.activeVoices) >>> 0;
+  out.quantumUs = (Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.quantumUsQ8) >>> 0) / 256;
+  out.peakL = u32BitsToF32(Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.peakLBits) >>> 0);
+  out.peakR = u32BitsToF32(Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.peakRBits) >>> 0);
+  out.underrunCount = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.underrunCount) >>> 0;
+  out.streamRefillMask = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.streamRefillMask) >>> 0;
+  out.droppedPackets = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.droppedPackets) >>> 0;
+  return out;
+}
+
+/** Minimal duck-typed `MessagePort` compatible with Browser `MessagePort` and Node `worker_threads.MessagePort`. */
+export interface TransferableMessagePortLike {
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+  onmessage?: ((ev: { data: unknown }) => void) | null;
+  on?(event: 'message', listener: (value: unknown) => void): unknown;
+  off?(event: 'message', listener: (value: unknown) => void): unknown;
+  close?(): void;
+}
+
+export interface AudioCommandTransport {
+  readonly mode: 'sab-spsc' | 'transferable-pool';
+  readonly sharedRingBuffer: SharedArrayBuffer | null;
+  enqueuePacketWords(packetWords8: Uint32Array, wordOffset?: number): boolean;
+  enqueueBatchFromWasmMemory(
+    wasmMemoryBuffer: ArrayBufferLike,
+    outboxByteOffset: number,
+    packetCount: number,
+  ): number;
+  flush(simTick?: number): number;
+  readTelemetry(out?: AudioTelemetrySnapshot): AudioTelemetrySnapshot;
+  dispose?(): void;
+}
+
+/**
+ * Mode A (`crossOriginIsolated === true`) Lock-Free SPSC Ring Buffer Transport (`65,792 B`).
+ *
+ * - Producer (`Sim` / `EngineWorker`): Caches `cachedTail` privately (Lamport/Rigtorp optimization),
+ *   executing `Atomics.load(u32, tail)` ONLY when `(localHead - cachedTail) === 2048`.
+ *   Publishes batch writes with a single `Atomics.store(u32, head, localHead)` (`SeqCst >= Release`).
+ * - Zero heap allocations across the lifetime of the engine.
+ */
+export class SabSpscAudioTransport implements AudioCommandTransport {
+  public readonly mode = 'sab-spsc' as const;
+  public readonly sharedRingBuffer: SharedArrayBuffer;
+  private readonly u32: Uint32Array;
+  private localHead = 0;
+  private cachedTail = 0;
+  private unflushedCount = 0;
+
+  private cachedSrcBuffer: ArrayBufferLike | null = null;
+  private cachedSrcU32: Uint32Array | null = null;
+
+  public constructor(existingSab?: SharedArrayBuffer) {
+    this.sharedRingBuffer = existingSab ?? new SharedArrayBuffer(AUDIO_SPSC_TOTAL_BYTES);
+    if (this.sharedRingBuffer.byteLength < AUDIO_SPSC_TOTAL_BYTES) {
+      throw new RangeError(
+        `AudioSpscRingBuffer requires ${AUDIO_SPSC_TOTAL_BYTES} B, got ${this.sharedRingBuffer.byteLength} B`,
+      );
+    }
+    this.u32 = new Uint32Array(this.sharedRingBuffer);
+    if (!existingSab) {
+      this.u32[AUDIO_SPSC_U32_INDEX.capacityMask] = AUDIO_SPSC_MASK;
+      this.u32[AUDIO_SPSC_U32_INDEX.magic] = AUDIO_SPSC_MAGIC;
+      Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.head, 0);
+      Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.tail, 0);
+      Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.droppedPackets, 0);
+    } else {
+      this.localHead = Atomics.load(this.u32, AUDIO_SPSC_U32_INDEX.head) >>> 0;
+      this.cachedTail = Atomics.load(this.u32, AUDIO_SPSC_U32_INDEX.tail) >>> 0;
+    }
+  }
+
+  public enqueuePacketWords(packetWords8: Uint32Array, wordOffset = 0): boolean {
+    const u32 = this.u32;
+    const nextHead = this.localHead >>> 0;
+    if (((nextHead - this.cachedTail) >>> 0) >= AUDIO_SPSC_CAPACITY) {
+      this.cachedTail = Atomics.load(u32, AUDIO_SPSC_U32_INDEX.tail) >>> 0;
+      if (((nextHead - this.cachedTail) >>> 0) >= AUDIO_SPSC_CAPACITY) {
+        Atomics.add(u32, AUDIO_SPSC_U32_INDEX.droppedPackets, 1);
+        return false;
+      }
+    }
+
+    const dst =
+      AUDIO_SPSC_U32_INDEX.slotsBase +
+      ((nextHead & AUDIO_SPSC_MASK) * AUDIO_COMMAND_PACKET_U32_WORDS);
+    u32[dst] = packetWords8[wordOffset]!;
+    u32[dst + 1] = packetWords8[wordOffset + 1]!;
+    u32[dst + 2] = packetWords8[wordOffset + 2]!;
+    u32[dst + 3] = packetWords8[wordOffset + 3]!;
+    u32[dst + 4] = packetWords8[wordOffset + 4]!;
+    u32[dst + 5] = packetWords8[wordOffset + 5]!;
+    u32[dst + 6] = packetWords8[wordOffset + 6]!;
+    u32[dst + 7] = packetWords8[wordOffset + 7]!;
+
+    this.localHead = (nextHead + 1) >>> 0;
+    this.unflushedCount++;
+    return true;
+  }
+
+  public enqueueBatchFromWasmMemory(
+    wasmMemoryBuffer: ArrayBufferLike,
+    outboxByteOffset: number,
+    packetCount: number,
+  ): number {
+    if (packetCount <= 0) return 0;
+    if (outboxByteOffset < 0 || (outboxByteOffset & 3) !== 0) {
+      throw new RangeError(
+        `Audio outboxByteOffset (${outboxByteOffset}) must be non-negative and 4-byte aligned`,
+      );
+    }
+    if (this.cachedSrcU32 === null || this.cachedSrcBuffer !== wasmMemoryBuffer) {
+      this.cachedSrcBuffer = wasmMemoryBuffer;
+      this.cachedSrcU32 = new Uint32Array(wasmMemoryBuffer);
+    }
+    const srcU32 = this.cachedSrcU32;
+    let srcWord = outboxByteOffset >>> 2;
+    let written = 0;
+    for (let i = 0; i < packetCount; i++) {
+      if (this.enqueuePacketWords(srcU32, srcWord)) {
+        written++;
+      }
+      srcWord += AUDIO_COMMAND_PACKET_U32_WORDS;
+    }
+    return written;
+  }
+
+  public flush(_simTick = 0): number {
+    const flushed = this.unflushedCount;
+    if (flushed > 0) {
+      // Single Sequentially-Consistent (`>= Release`) store publishes entire batch to AudioWorklet!
+      Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.head, this.localHead);
+      this.unflushedCount = 0;
+    }
+    return flushed;
+  }
+
+  public readTelemetry(
+    out: AudioTelemetrySnapshot = createEmptyAudioTelemetry(),
+  ): AudioTelemetrySnapshot {
+    return readSabAudioTelemetry(this.u32, out);
+  }
+}
+
+/**
+ * Mode B (`crossOriginIsolated === false`) Zero-GC Ping-Pong Pool of `4 × 4,160 B`
+ * Transferable `ArrayBuffer`s over `MessagePort`.
+ *
+ * - Never sends JS object graphs (`postMessage(buf, [buf])` transfers raw pointer ownership in $O(1)$).
+ * - Sends **0 messages** on quiet frames (`stagedCount === 0`).
+ * - Never allocates a 5th `ArrayBuffer`: if all 4 buffers are momentarily in flight, holds up to 128
+ *   packets in a fixed local staging slab and automatically drains them the instant any buffer recycles.
+ */
+export class TransferablePoolAudioTransport implements AudioCommandTransport {
+  public readonly mode = 'transferable-pool' as const;
+  public readonly sharedRingBuffer = null;
+
+  private readonly port: TransferableMessagePortLike;
+  private readonly freePool: Array<ArrayBuffer | null>;
+  private freeTop: number;
+  private readonly onNonBatchMessage?: (payload: unknown) => void;
+  private readonly boundMessageHandler: (payload: unknown) => void;
+
+  private readonly localStagingBuf: ArrayBuffer;
+  private readonly localStagingU32: Uint32Array;
+  private stagedCount = 0;
+  private lastSimTick = 0;
+  private droppedPackets = 0;
+
+  private lastActiveVoices = 0;
+  private lastQuantumUsQ8 = 0;
+  private lastPeakLBits = 0;
+  private lastPeakRBits = 0;
+  private lastUnderrunCount = 0;
+  private lastStreamRefillMask = 0;
+
+  private cachedSrcBuffer: ArrayBufferLike | null = null;
+  private cachedSrcU32: Uint32Array | null = null;
+
+  public constructor(
+    port: TransferableMessagePortLike,
+    onNonBatchMessage?: (payload: unknown) => void,
+  ) {
+    this.port = port;
+    this.onNonBatchMessage = onNonBatchMessage;
+    this.freePool = new Array<ArrayBuffer | null>(AUDIO_TRANSFER_POOL_BUFFERS);
+    for (let i = 0; i < AUDIO_TRANSFER_POOL_BUFFERS; i++) {
+      this.freePool[i] = new ArrayBuffer(AUDIO_TRANSFER_BATCH_TOTAL_BYTES);
+    }
+    this.freeTop = AUDIO_TRANSFER_POOL_BUFFERS;
+
+    this.localStagingBuf = new ArrayBuffer(AUDIO_TRANSFER_BATCH_TOTAL_BYTES);
+    this.localStagingU32 = new Uint32Array(this.localStagingBuf);
+
+    this.boundMessageHandler = (payload: unknown): void => {
+      if (
+        payload instanceof ArrayBuffer &&
+        payload.byteLength === AUDIO_TRANSFER_BATCH_TOTAL_BYTES
+      ) {
+        this.recycleReturnedBuffer(payload);
+      } else {
+        this.onNonBatchMessage?.(payload);
+      }
+    };
+
+    if (typeof port.on === 'function') {
+      port.on('message', this.boundMessageHandler);
+    } else {
+      port.onmessage = (ev: { data: unknown }) => this.boundMessageHandler(ev.data);
+    }
+  }
+
+  public get availableBuffers(): number {
+    return this.freeTop;
+  }
+
+  public get pendingStagedCount(): number {
+    return this.stagedCount;
+  }
+
+  private recycleReturnedBuffer(buf: ArrayBuffer): void {
+    const hdr = new Uint32Array(buf, 0, 16);
+    if (hdr[1] === AUDIO_SPSC_MAGIC) {
+      this.lastActiveVoices = hdr[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.activeVoices >>> 2]!;
+      this.lastQuantumUsQ8 = hdr[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.quantumUsQ8 >>> 2]!;
+      this.lastPeakLBits = hdr[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.peakLBits >>> 2]!;
+      this.lastPeakRBits = hdr[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.peakRBits >>> 2]!;
+      this.lastUnderrunCount = hdr[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.underrunCount >>> 2]!;
+      this.lastStreamRefillMask = hdr[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.streamRefillMask >>> 2]!;
+    }
+    if (this.freeTop < AUDIO_TRANSFER_POOL_BUFFERS) {
+      this.freePool[this.freeTop] = buf;
+      this.freeTop++;
+    }
+    // Drain any staged packets immediately so bursts never strand on quiet or paused frames!
+    if (this.stagedCount > 0 && this.freeTop > 0) {
+      this.flush(this.lastSimTick);
+    }
+  }
+
+  public enqueuePacketWords(packetWords8: Uint32Array, wordOffset = 0): boolean {
+    if (this.stagedCount >= AUDIO_TRANSFER_BATCH_CAPACITY) {
+      // Attempt immediate mid-frame flush preserving `lastSimTick` if a pool buffer is available
+      if (this.freeTop > 0) {
+        this.flush(this.lastSimTick);
+      }
+      if (this.stagedCount >= AUDIO_TRANSFER_BATCH_CAPACITY) {
+        this.droppedPackets++;
+        return false;
+      }
+    }
+
+    const dstBase =
+      (AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packets >>> 2) +
+      this.stagedCount * AUDIO_COMMAND_PACKET_U32_WORDS;
+    const dst = this.localStagingU32;
+    dst[dstBase] = packetWords8[wordOffset]!;
+    dst[dstBase + 1] = packetWords8[wordOffset + 1]!;
+    dst[dstBase + 2] = packetWords8[wordOffset + 2]!;
+    dst[dstBase + 3] = packetWords8[wordOffset + 3]!;
+    dst[dstBase + 4] = packetWords8[wordOffset + 4]!;
+    dst[dstBase + 5] = packetWords8[wordOffset + 5]!;
+    dst[dstBase + 6] = packetWords8[wordOffset + 6]!;
+    dst[dstBase + 7] = packetWords8[wordOffset + 7]!;
+    this.stagedCount++;
+    return true;
+  }
+
+  public enqueueBatchFromWasmMemory(
+    wasmMemoryBuffer: ArrayBufferLike,
+    outboxByteOffset: number,
+    packetCount: number,
+  ): number {
+    if (packetCount <= 0) return 0;
+    if (outboxByteOffset < 0 || (outboxByteOffset & 3) !== 0) {
+      throw new RangeError(
+        `Audio outboxByteOffset (${outboxByteOffset}) must be non-negative and 4-byte aligned`,
+      );
+    }
+    if (this.cachedSrcU32 === null || this.cachedSrcBuffer !== wasmMemoryBuffer) {
+      this.cachedSrcBuffer = wasmMemoryBuffer;
+      this.cachedSrcU32 = new Uint32Array(wasmMemoryBuffer);
+    }
+    const srcU32 = this.cachedSrcU32;
+    let srcWord = outboxByteOffset >>> 2;
+    let written = 0;
+    for (let i = 0; i < packetCount; i++) {
+      if (this.enqueuePacketWords(srcU32, srcWord)) {
+        written++;
+      }
+      srcWord += AUDIO_COMMAND_PACKET_U32_WORDS;
+    }
+    return written;
+  }
+
+  public flush(simTick = this.lastSimTick): number {
+    this.lastSimTick = simTick >>> 0;
+    if (this.stagedCount === 0 || this.freeTop === 0) {
+      return 0;
+    }
+    this.freeTop--;
+    const buf = this.freePool[this.freeTop]!;
+    this.freePool[this.freeTop] = null;
+
+    const outU32 = new Uint32Array(buf);
+    const count = this.stagedCount;
+    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packetCount >>> 2] = count;
+    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.magic >>> 2] = AUDIO_SPSC_MAGIC;
+    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.simTick >>> 2] = this.lastSimTick;
+    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2] = 0;
+
+    const pktWordStart = AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packets >>> 2;
+    const totalWords = count * AUDIO_COMMAND_PACKET_U32_WORDS;
+    const src = this.localStagingU32;
+    for (let w = 0; w < totalWords; w++) {
+      outU32[pktWordStart + w] = src[pktWordStart + w]!;
+    }
+
+    try {
+      this.port.postMessage(buf, [buf]);
+      this.stagedCount = 0;
+      return count;
+    } catch {
+      // Restore non-detached buffer to the pool so closed/failing ports never shrink capacity
+      if (buf.byteLength === AUDIO_TRANSFER_BATCH_TOTAL_BYTES && this.freeTop < AUDIO_TRANSFER_POOL_BUFFERS) {
+        this.freePool[this.freeTop] = buf;
+        this.freeTop++;
+      }
+      return 0;
+    }
+  }
+
+  public readTelemetry(
+    out: AudioTelemetrySnapshot = createEmptyAudioTelemetry(),
+  ): AudioTelemetrySnapshot {
+    out.activeVoices = this.lastActiveVoices;
+    out.quantumUs = this.lastQuantumUsQ8 / 256;
+    out.peakL = u32BitsToF32(this.lastPeakLBits);
+    out.peakR = u32BitsToF32(this.lastPeakRBits);
+    out.underrunCount = this.lastUnderrunCount;
+    out.streamRefillMask = this.lastStreamRefillMask;
+    out.droppedPackets = this.droppedPackets;
+    return out;
+  }
+
+  public dispose(): void {
+    if (typeof this.port.off === 'function') {
+      this.port.off('message', this.boundMessageHandler);
+    } else {
+      this.port.onmessage = null;
+    }
+  }
+}
+
+export function createOptimalAudioTransport(options: {
+  crossOriginIsolated?: boolean;
+  fallbackPort?: TransferableMessagePortLike;
+  existingSab?: SharedArrayBuffer;
+  onNonBatchMessage?: (payload: unknown) => void;
+}): AudioCommandTransport {
+  const canUseSab =
+    (options.crossOriginIsolated ??
+      Boolean(
+        (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated &&
+          typeof SharedArrayBuffer !== 'undefined',
+      )) &&
+    typeof SharedArrayBuffer !== 'undefined';
+
+  if (canUseSab) {
+    return new SabSpscAudioTransport(options.existingSab);
+  }
+  if (!options.fallbackPort) {
+    throw new Error(
+      'Mode B TransferablePoolAudioTransport requires a MessagePort when SharedArrayBuffer is unavailable',
+    );
+  }
+  return new TransferablePoolAudioTransport(options.fallbackPort, options.onNonBatchMessage);
+}

@@ -1,0 +1,157 @@
+// @vitest-environment jsdom
+import { describe, expect, it, vi } from 'vitest';
+import { AudioBusId, InputAction } from '@3engine/abi';
+import { KeybindRegistry } from '@3engine/platform-input';
+import { EngineUiOverlay, TIER1_COMPOSITOR_CSS } from '../src/index';
+
+describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
+  it('enforces strict compositor isolation invariants (contain: strict, zero backdrop-filter, display: none unpaused)', () => {
+    expect(TIER1_COMPOSITOR_CSS).toContain('contain: strict');
+    expect(TIER1_COMPOSITOR_CSS).toContain('pointer-events: none');
+    expect(TIER1_COMPOSITOR_CSS).toContain('display: none');
+    // Hard architectural ban: live backdrop-filter destroys 120 Hz WebGPU swapchain pacing
+    expect(TIER1_COMPOSITOR_CSS.toLowerCase()).not.toContain('backdrop-filter');
+  });
+
+  it('manages pause/resume state, physical scancode remapping, audio bus sliders, and Mode A/B badges', async () => {
+    document.body.innerHTML = '<div id="ui-layer"></div>';
+    const mountNode = document.getElementById('ui-layer')!;
+    const keybinds = new KeybindRegistry();
+    const onPauseChange = vi.fn();
+    const onAudioBusGainChange = vi.fn();
+    const onConnectWebHidRequested = vi.fn().mockResolvedValue(true);
+
+    const overlay = new EngineUiOverlay({
+      mountNode,
+      keybinds,
+      onPauseChange,
+      onAudioBusGainChange,
+      onConnectWebHidRequested,
+      initialStatus: {
+        graphicsBackend: 'webgpu',
+        threadingMode: 'mode-a-worker-sab',
+        simdTier: 'relaxed-simd',
+        webHidAvailable: true,
+      },
+    });
+
+    const scrim = mountNode.querySelector('.e3-pause-scrim')!;
+    expect(overlay.isPaused()).toBe(false);
+    expect(scrim.getAttribute('data-open')).toBe('false');
+    expect(scrim.getAttribute('aria-hidden')).toBe('true');
+
+    overlay.pause();
+    expect(overlay.isPaused()).toBe(true);
+    expect(scrim.getAttribute('data-open')).toBe('true');
+    expect(onPauseChange).toHaveBeenCalledWith(true);
+
+    // Remap Jump (Action 4) from Space to KeyG using physical KeyboardEvent.code
+    const jumpBtn = mountNode.querySelector<HTMLButtonElement>(
+      `button[data-rebind-action="${InputAction.Jump}"]`,
+    )!;
+    expect(jumpBtn.textContent).toBe('Space');
+    jumpBtn.click();
+
+    const listeningBtn = mountNode.querySelector<HTMLButtonElement>(
+      `button[data-rebind-action="${InputAction.Jump}"]`,
+    )!;
+    expect(listeningBtn.getAttribute('data-listening')).toBe('true');
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyG', bubbles: true }));
+    expect(keybinds.resolveCode('KeyG')).toBe(InputAction.Jump);
+    expect(keybinds.resolveCode('Space')).toBeUndefined();
+
+    // Audio bus slider adjustment (Combat Bus = 2)
+    const combatSlider = mountNode.querySelector<HTMLInputElement>(
+      `input[data-bus-id="${AudioBusId.Combat}"]`,
+    )!;
+    combatSlider.value = '65';
+    combatSlider.dispatchEvent(new Event('input'));
+    expect(onAudioBusGainChange).toHaveBeenCalledWith(AudioBusId.Combat, 0.65);
+
+    // Opt-in Tier-2 WebHID pairing button
+    const hidBtn = mountNode.querySelector<HTMLButtonElement>(
+      'button[data-action="connect-webhid"]',
+    )!;
+    hidBtn.click();
+    await Promise.resolve();
+    expect(onConnectWebHidRequested).toHaveBeenCalledOnce();
+    expect(hidBtn.textContent).toContain('Active');
+
+    // Mode B / WebGL 2 Fallback badge update
+    overlay.updatePlatformStatus({
+      graphicsBackend: 'webgl2',
+      threadingMode: 'mode-b-mainthread-fallback',
+      simdTier: 'simd128',
+      webHidAvailable: false,
+    });
+    expect(mountNode.textContent).toContain('WebGL 2 (DataTexture)');
+    expect(mountNode.textContent).toContain('Mode B (MainThread + Pool)');
+    expect(hidBtn.disabled).toBe(true);
+
+    overlay.resume();
+    expect(overlay.isPaused()).toBe(false);
+    expect(scrim.getAttribute('data-open')).toBe('false');
+    overlay.dispose();
+  });
+
+  it('traps focus in modal, restores focus on resume, isolates Escape remap, and ref-counts shared styles', () => {
+    document.body.innerHTML =
+      '<button id="outside-btn">Canvas Focus</button><div id="ui-1"></div><div id="ui-2"></div>';
+    const outsideBtn = document.getElementById('outside-btn') as HTMLButtonElement;
+    const mount1 = document.getElementById('ui-1')!;
+    const mount2 = document.getElementById('ui-2')!;
+
+    const kb1 = new KeybindRegistry();
+    const kb2 = new KeybindRegistry();
+    const overlay1 = new EngineUiOverlay({ mountNode: mount1, keybinds: kb1 });
+    const overlay2 = new EngineUiOverlay({ mountNode: mount2, keybinds: kb2 });
+
+    expect(document.getElementById('e3-tier1-ui-styles')).not.toBeNull();
+    expect(mount1.classList.contains('e3-ui-root')).toBe(true);
+
+    // Focus moves into modal on pause & restores to outsideBtn on resume
+    outsideBtn.focus();
+    expect(document.activeElement).toBe(outsideBtn);
+
+    overlay1.pause();
+    const resumeBtn = mount1.querySelector<HTMLButtonElement>('button[data-action="resume"]')!;
+    expect(document.activeElement).toBe(resumeBtn);
+
+    // Shift+Tab from first focusable wraps to last focusable inside modal
+    const scrim = mount1.querySelector<HTMLDivElement>('.e3-pause-scrim')!;
+    const shiftTabEvent = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    scrim.dispatchEvent(shiftTabEvent);
+    expect(shiftTabEvent.defaultPrevented).toBe(true);
+    expect(scrim.contains(document.activeElement)).toBe(true);
+
+    // Escape during keybind remap uses stopImmediatePropagation so sibling window listeners don't close pause
+    const siblingWindowKeydown = vi.fn();
+    window.addEventListener('keydown', siblingWindowKeydown);
+    const jumpBtn = mount1.querySelector<HTMLButtonElement>(
+      `button[data-rebind-action="${InputAction.Jump}"]`,
+    )!;
+    jumpBtn.click();
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', bubbles: true }));
+    expect(siblingWindowKeydown).not.toHaveBeenCalled();
+    expect(overlay1.isPaused()).toBe(true);
+    window.removeEventListener('keydown', siblingWindowKeydown);
+
+    overlay1.resume();
+    expect(document.activeElement).toBe(outsideBtn);
+
+    // Multi-instance style ref-counting: disposing overlay1 keeps shared stylesheet for overlay2
+    overlay1.dispose();
+    expect(mount1.classList.contains('e3-ui-root')).toBe(false);
+    expect(document.getElementById('e3-tier1-ui-styles')).not.toBeNull();
+
+    overlay2.dispose();
+    expect(mount2.classList.contains('e3-ui-root')).toBe(false);
+    expect(document.getElementById('e3-tier1-ui-styles')).toBeNull();
+  });
+});

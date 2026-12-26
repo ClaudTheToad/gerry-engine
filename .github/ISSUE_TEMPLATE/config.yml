@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/OWNER/3.engine/security/advisories/new
+    about: Privately report security vulnerabilities (do not open public issues).
+  - name: Contributing Guide
+    url: https://github.com/OWNER/3.engine/blob/main/CONTRIBUTING.md
+    about: Local setup, ABI codegen rules, feature matrix, and PR checklist.

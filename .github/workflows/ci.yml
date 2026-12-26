@@ -1,0 +1,163 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust Lint, Test Matrix & Wasm Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (wasm32, rustfmt, clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install native binaryen (wasm-opt)
+        run: sudo apt-get update && sudo apt-get install -y binaryen
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy across workspace & all targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace unit & ABI tests (dim3 default)
+        run: cargo test --workspace
+
+      - name: Test engine-sim feature matrix (dim2, deterministic, dim2+deterministic)
+        run: |
+          cargo test -p engine-sim --no-default-features --features dim2
+          cargo test -p engine-sim --features deterministic
+          cargo test -p engine-sim --no-default-features --features dim2,deterministic
+
+      - name: Verify generated TypeScript ABI bindings are up to date
+        run: cargo run -p xtask -- codegen-abi --check
+
+      - name: Build and optimize zero-glue Wasm artifacts
+        run: cargo run -p xtask -- build-wasm
+
+      - name: Upload compiled Wasm binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-wasm-artifacts
+          path: packages/abi/wasm/*.wasm
+          if-no-files-found: error
+          retention-days: 7
+
+  typescript-and-build:
+    name: TypeScript Typecheck, Vitest & Vite Build
+    runs-on: ubuntu-latest
+    needs: rust
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download compiled Wasm binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-wasm-artifacts
+          path: packages/abi/wasm
+
+      - name: Typecheck all TypeScript packages & apps
+        run: pnpm typecheck
+
+      - name: Run Vitest suites (ABI, Input, UI, Renderer, Runtime, Gate 0.4 DSP)
+        run: pnpm test:ts
+
+      - name: Run offline asset-cooker meshopt self-test
+        run: node tools/asset-cooker/cli.mjs --self-test
+
+      - name: Build production Vite bundles
+        run: pnpm build
+
+      - name: Upload sandbox production dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-dist
+          path: apps/sandbox/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  e2e-ci:
+    name: Playwright E2E (CI Software Profile on Vite Preview)
+    runs-on: ubuntu-latest
+    needs: typescript-and-build
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download compiled Wasm binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-wasm-artifacts
+          path: packages/abi/wasm
+
+      - name: Download sandbox production dist
+        uses: actions/download-artifact@v4
+        with:
+          name: sandbox-dist
+          path: apps/sandbox/dist
+
+      - name: Install Playwright Chromium & system dependencies
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run Playwright CI E2E gates against production vite preview
+        env:
+          CI: "1"
+        run: pnpm test:e2e -- --project=ci-software
+
+      - name: Upload Playwright test results on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-test-results
+          path: |
+            test-results/
+            playwright-report/
+          if-no-files-found: ignore
+          retention-days: 7

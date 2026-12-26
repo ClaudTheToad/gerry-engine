@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a reproducible bug, crash, rendering glitch, or performance regression in 3.engine.
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **3.engine**! Please fill out the details below so we can reproduce it quickly.
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Affected Subsystem
+      options:
+        - Cross-Layer ABI / xtask (engine-abi, @3engine/abi)
+        - Simulation & Physics (engine-sim)
+        - 3D Audio DSP / Worklet (engine-audio-dsp, @3engine/audio-host)
+        - WebGPU / WebGL 2 Renderer (@3engine/renderer-webgpu)
+        - Runtime / Input / UI (@3engine/engine-runtime, @3engine/platform-input, @3engine/ui-layer)
+        - Apps / E2E / Asset Cooker (sandbox, bench-harness, tools/asset-cooker)
+        - Build / CI / Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug, expected behavior, and actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Exact commands, URL query flags (e.g., `?forceWebGL=1`, `?forceModeB=1`), or minimal test case.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, browser + version, GPU + driver, Rust (`rustc --version`), Node (`node -v`), and pnpm (`pnpm -v`).
+      placeholder: |
+        - OS:
+        - Browser & Version:
+        - GPU & Driver:
+        - Mode (Mode A Worker+SAB / Mode B Main Thread) & Backend (WebGPU / WebGL 2):
+        - rustc / node / pnpm:
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console Errors / Logs / Screenshots
+      description: Paste any console errors, panics, or stack traces.
+      render: text

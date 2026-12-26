@@ -1,0 +1,29 @@
+name: Feature Request
+description: Propose a new engine capability, rendering feature, DSP module, or developer workflow improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement / Use Case
+      description: What problem does this solve or what capability does it unlock?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the API, ABI, shader, or architectural approach you envision.
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Performance & Invariant Considerations
+      description: Note any impact on fixed Wasm linear memory budgets, zero-GC hot paths, Mode A/B parity, or WebGPU/WebGL 2 parity.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Other designs or workarounds you considered.
