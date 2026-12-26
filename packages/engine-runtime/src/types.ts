@@ -48,6 +48,7 @@ export interface EngineRuntimeCoreOptions {
   readonly quality?: QualityPreset;
   readonly enablePostProcessing?: boolean;
   readonly enableHud?: boolean;
+  readonly audioSuspended?: boolean;
   /** Optional per-frame hook invoked immediately before `stepSingleFrame` (used by Mode B gamepad polling). */
   readonly onBeforeFrame?: () => void;
   /** Optional runtime error & GPU device-loss callback. */
@@ -103,6 +104,11 @@ export type WorkerIncomingMessage =
       readonly quality: QualityPreset;
       readonly enablePostProcessing: boolean;
       readonly enableHud: boolean;
+      readonly audioSuspended: boolean;
+    }
+  | {
+      readonly type: 'AUDIO_SUSPENDED';
+      readonly suspended: boolean;
     }
   | {
       readonly type: 'RESIZE';

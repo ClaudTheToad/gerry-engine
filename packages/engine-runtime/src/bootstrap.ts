@@ -17,7 +17,7 @@ import {
 } from '@3engine/platform-input';
 import type { QualityPreset, RenderBackendKind } from '@3engine/renderer-webgpu';
 import { EngineUiOverlay } from '@3engine/ui-layer';
-import { EngineRuntimeCore } from './runtime-core';
+import type { EngineRuntimeCore } from './runtime-core';
 import type {
   EngineHostMode,
   EngineRuntimeMetrics,
@@ -33,6 +33,7 @@ export interface ParsedEngineUrlFlags {
   readonly quality: QualityPreset;
   readonly disablePostProcessing: boolean;
   readonly disableHud: boolean;
+  readonly noBoot: boolean;
 }
 
 export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
@@ -56,6 +57,7 @@ export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
     quality,
     disablePostProcessing: flag('noPost'),
     disableHud: flag('noHud'),
+    noBoot: flag('noBoot'),
   };
 }
 
@@ -70,6 +72,8 @@ export interface BootstrapEngineOptions {
   readonly enablePostProcessing?: boolean;
   readonly enableHud?: boolean;
   readonly autoLockOnCanvasClick?: boolean;
+  /** Maximum milliseconds to await Mode A Engine Worker `READY` handshake (default `20_000`). */
+  readonly initTimeoutMs?: number;
   readonly onRuntimeError?: (err: Error) => void;
 }
 
@@ -185,6 +189,7 @@ export async function bootstrapEngine(
   const quality = options.quality ?? 'competitive-120hz';
   const enablePostProcessing = options.enablePostProcessing ?? true;
   const enableHud = options.enableHud ?? true;
+  const initTimeoutMs = options.initTimeoutMs ?? 20_000;
 
   const reportRuntimeError = (err: Error): void => {
     if (options.onRuntimeError) {
@@ -215,6 +220,7 @@ export async function bootstrapEngine(
       sampleRate: 48_000,
       latencyHint: 'interactive',
       forceTransferableFallback: !useModeA,
+      onProcessorError: (err) => reportRuntimeError(err),
     });
     audioTransport = audioHost.transport;
   } catch (err) {
@@ -226,6 +232,43 @@ export async function bootstrapEngine(
     audioTransport = silentAudioFallback.transport;
   }
 
+  let worker: Worker | null = null;
+  let mainThreadCore: EngineRuntimeCore | null = null;
+
+  const isAudioContextSuspended = (): boolean => {
+    const state = audioHost?.context?.state as string | undefined;
+    return state !== undefined && state !== 'running';
+  };
+
+  const syncAudioSuspendedToRuntime = (): void => {
+    const suspended = isAudioContextSuspended();
+    if (worker) {
+      const msg: WorkerIncomingMessage = { type: 'AUDIO_SUSPENDED', suspended };
+      worker.postMessage(msg);
+    } else if (mainThreadCore) {
+      mainThreadCore.setAudioSuspended(suspended);
+    }
+  };
+
+  const onAudioContextStateChange = (): void => {
+    syncAudioSuspendedToRuntime();
+  };
+  let audioStateListenerAttached = false;
+  if (audioHost?.context && typeof audioHost.context.addEventListener === 'function') {
+    audioHost.context.addEventListener('statechange', onAudioContextStateChange);
+    audioStateListenerAttached = true;
+  }
+  const detachAudioStateListener = (): void => {
+    if (
+      audioStateListenerAttached &&
+      audioHost?.context &&
+      typeof audioHost.context.removeEventListener === 'function'
+    ) {
+      audioHost.context.removeEventListener('statechange', onAudioContextStateChange);
+    }
+    audioStateListenerAttached = false;
+  };
+
   const suspendAudioSafe = (): void => {
     const host = audioHost as unknown as {
       suspend?: () => Promise<void>;
@@ -233,15 +276,24 @@ export async function bootstrapEngine(
     } | null;
     if (!host) return;
     if (typeof host.suspend === 'function') {
-      void host.suspend().catch(() => {});
+      void host
+        .suspend()
+        .then(() => syncAudioSuspendedToRuntime())
+        .catch(() => {});
     } else if (host.context?.state === 'running' && typeof host.context.suspend === 'function') {
-      void host.context.suspend().catch(() => {});
+      void host.context
+        .suspend()
+        .then(() => syncAudioSuspendedToRuntime())
+        .catch(() => {});
     }
   };
 
   const resumeAudioSafe = (): void => {
     if (!audioHost) return;
-    void audioHost.resume().catch(() => {});
+    void audioHost
+      .resume()
+      .then(() => syncAudioSuspendedToRuntime())
+      .catch(() => {});
   };
 
   // 2. Initialize Tier-1 & Tier-2 Input Controllers on Main Thread
@@ -250,10 +302,9 @@ export async function bootstrapEngine(
     : new LocalBufferInputTransport();
   const keybinds = new KeybindRegistry();
 
-  let worker: Worker | null = null;
-  let mainThreadCore: EngineRuntimeCore | null = null;
   let workerDisposedResolve: (() => void) | null = null;
   let nextMetricsReqId = 1;
+  const pendingBusGains = new Map<number, number>();
   const pendingMetrics = new Map<
     number,
     {
@@ -307,6 +358,8 @@ export async function bootstrapEngine(
       worker.postMessage(msg);
     } else if (mainThreadCore) {
       mainThreadCore.setBusGain(busId, linearGain);
+    } else {
+      pendingBusGains.set(busId, linearGain);
     }
   };
 
@@ -369,6 +422,24 @@ export async function bootstrapEngine(
     onConnectWebHidRequested: () => webHidDualSense.requestAndConnect(),
   });
 
+  const hasDocFocus = (): boolean =>
+    !win.document.hidden &&
+    (typeof win.document.hasFocus === 'function' ? win.document.hasFocus() : true);
+  let windowFocused = hasDocFocus();
+
+  const onWindowBlur = (): void => {
+    windowFocused = false;
+    gamepadPoller.poll(uiOverlay.isPaused(), false);
+    inputTransport.flushAllHeldActions(
+      typeof performance !== 'undefined' ? performance.now() * 1000 : Date.now() * 1000,
+    );
+  };
+  const onWindowFocus = (): void => {
+    windowFocused = !win.document.hidden;
+  };
+  win.addEventListener('blur', onWindowBlur);
+  win.addEventListener('focus', onWindowFocus);
+
   // 3. Measure initial physical viewport dimensions
   const rect = canvas.getBoundingClientRect();
   const dpr = Math.min(2, win.devicePixelRatio || 1);
@@ -391,11 +462,34 @@ export async function bootstrapEngine(
         simdTier: EngineSimdTier;
       }>((resolve, reject) => {
         if (!worker) return;
+        let readyTimer: ReturnType<typeof setTimeout> | undefined;
+        const clearReadyTimer = (): void => {
+          if (readyTimer !== undefined) {
+            clearTimeout(readyTimer);
+            readyTimer = undefined;
+          }
+        };
+        if (initTimeoutMs > 0 && Number.isFinite(initTimeoutMs)) {
+          readyTimer = setTimeout(() => {
+            if (!bootSettled) {
+              bootSettled = true;
+              const err = new Error(
+                `Timed out after ${initTimeoutMs}ms waiting for Engine Worker READY handshake`,
+              );
+              rejectAllPendingMetrics(err);
+              reject(err);
+            }
+          }, initTimeoutMs);
+        }
+
         worker.onmessage = (ev: MessageEvent<WorkerOutgoingMessage>): void => {
           const data = ev.data;
           if (data.type === 'READY') {
-            bootSettled = true;
-            resolve({ backend: data.backend, simdTier: data.simdTier });
+            if (!bootSettled) {
+              bootSettled = true;
+              clearReadyTimer();
+              resolve({ backend: data.backend, simdTier: data.simdTier });
+            }
           } else if (data.type === 'METRICS') {
             const waiter = pendingMetrics.get(data.requestId);
             if (waiter) {
@@ -420,6 +514,7 @@ export async function bootstrapEngine(
             rejectAllPendingMetrics(err);
             if (!bootSettled) {
               bootSettled = true;
+              clearReadyTimer();
               reject(err);
             } else {
               reportRuntimeError(err);
@@ -431,6 +526,7 @@ export async function bootstrapEngine(
           rejectAllPendingMetrics(err);
           if (!bootSettled) {
             bootSettled = true;
+            clearReadyTimer();
             reject(err);
           } else {
             reportRuntimeError(err);
@@ -441,6 +537,7 @@ export async function bootstrapEngine(
           rejectAllPendingMetrics(err);
           if (!bootSettled) {
             bootSettled = true;
+            clearReadyTimer();
             reject(err);
           } else {
             reportRuntimeError(err);
@@ -462,6 +559,7 @@ export async function bootstrapEngine(
         quality,
         enablePostProcessing,
         enableHud,
+        audioSuspended: isAudioContextSuspended(),
       };
       // Transfer exclusive SPSC SAB producer ownership to `engine.worker.ts` BEFORE posting `INIT`,
       // so Main Thread AudioContext resume/statechange can never race writes to SAB `head`.
@@ -475,6 +573,9 @@ export async function bootstrapEngine(
       negotiatedBackend = ready.backend;
       negotiatedSimd = ready.simdTier;
     } else {
+      // Lazy-load `EngineRuntimeCore` (and Three.js WebGPU renderer) ONLY on the Mode B Main-Thread path
+      // so Mode A keeps the Main Thread entry bundle lightweight.
+      const { EngineRuntimeCore } = await import('./runtime-core');
       mainThreadCore = new EngineRuntimeCore({
         canvas,
         width: initCssW,
@@ -489,8 +590,9 @@ export async function bootstrapEngine(
         quality,
         enablePostProcessing,
         enableHud,
+        audioSuspended: isAudioContextSuspended(),
         onBeforeFrame: () => {
-          gamepadPoller.poll(uiOverlay.isPaused());
+          gamepadPoller.poll(uiOverlay.isPaused(), windowFocused);
         },
         onRuntimeError: reportRuntimeError,
       });
@@ -499,6 +601,9 @@ export async function bootstrapEngine(
       mainThreadCore.startLoop();
     }
   } catch (bootErr) {
+    win.removeEventListener('blur', onWindowBlur);
+    win.removeEventListener('focus', onWindowFocus);
+    detachAudioStateListener();
     pointerKeyboard.detach();
     await webHidDualSense.disconnect();
     uiOverlay.dispose();
@@ -519,6 +624,26 @@ export async function bootstrapEngine(
       audioHost = null;
     }
     throw bootErr;
+  }
+
+  // Replay initial UI mixer slider bus gains (including Master) & any user adjustments made during boot
+  const initialSliderGains = new Map<number, number>();
+  for (const slider of uiMount.querySelectorAll<HTMLInputElement>('input[data-bus-id]')) {
+    const busId = Number(slider.getAttribute('data-bus-id'));
+    const pct = Number(slider.value);
+    if (Number.isInteger(busId) && Number.isFinite(pct)) {
+      initialSliderGains.set(busId, Math.max(0, Math.min(1, pct / 100)));
+    }
+  }
+  for (const [busId, gain] of pendingBusGains) {
+    initialSliderGains.set(busId, gain);
+  }
+  pendingBusGains.clear();
+  for (const [busId, gain] of initialSliderGains) {
+    setEngineBusGain(busId, gain);
+  }
+  if (uiOverlay.isPaused()) {
+    setEnginePaused(true);
   }
 
   uiOverlay.updatePlatformStatus({
@@ -643,7 +768,7 @@ export async function bootstrapEngine(
   const pollGamepadLoop = (): void => {
     gamepadRafId = 0;
     if (!shouldRunStandaloneGamepadLoop()) return;
-    gamepadPoller.poll(uiOverlay.isPaused());
+    gamepadPoller.poll(uiOverlay.isPaused(), windowFocused);
     if (shouldRunStandaloneGamepadLoop()) {
       gamepadRafId = win.requestAnimationFrame(pollGamepadLoop);
     }
@@ -664,7 +789,9 @@ export async function bootstrapEngine(
   // 5b. Tab visibility lifecycle: suspend audio, gamepad loop, & worker/core dt accumulator on hide/show
   const onVisibilityChange = (): void => {
     const hidden = Boolean(win.document.hidden);
+    windowFocused = !hidden && hasDocFocus();
     if (hidden) {
+      gamepadPoller.poll(uiOverlay.isPaused(), false);
       suspendAudioSafe();
     } else if (!uiOverlay.isPaused()) {
       resumeAudioSafe();
@@ -678,11 +805,15 @@ export async function bootstrapEngine(
     syncGamepadLoopState();
   };
   win.document.addEventListener('visibilitychange', onVisibilityChange);
+  // Propagate initial background-tab state immediately at boot instead of waiting for first toggle
+  if (win.document.hidden) {
+    onVisibilityChange();
+  }
 
   // 7. Canvas User Activation -> Raw Pointer Lock + AudioContext Resume
   const onCanvasClick = (): void => {
     if (uiOverlay.isPaused()) return;
-    void audioHost?.resume();
+    resumeAudioSafe();
     if (options.autoLockOnCanvasClick ?? true) {
       if (win.document.pointerLockElement !== canvas) {
         void pointerKeyboard.requestRawPointerLock(canvas);
@@ -723,6 +854,7 @@ export async function bootstrapEngine(
     },
     async resumeAudio(): Promise<void> {
       await audioHost?.resume();
+      syncAudioSuspendedToRuntime();
     },
     setPaused(paused: boolean): void {
       if (paused) {
@@ -740,7 +872,10 @@ export async function bootstrapEngine(
     async dispose(): Promise<void> {
       disposed = true;
       syncGamepadLoopState();
+      win.removeEventListener('blur', onWindowBlur);
+      win.removeEventListener('focus', onWindowFocus);
       win.document.removeEventListener('visibilitychange', onVisibilityChange);
+      detachAudioStateListener();
       cleanupDprWatch?.();
       cleanupDprWatch = null;
       canvas.removeEventListener('click', onCanvasClick);

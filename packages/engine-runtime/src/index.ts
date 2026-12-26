@@ -1,4 +1,8 @@
-import { INPUT_FRAME_STATE_BYTES, supportsWasmRelaxedSimd } from '@3engine/abi';
+import {
+  INPUT_FRAME_STATE_BYTES,
+  supportsWasmRelaxedSimd,
+  supportsWasmSimd128,
+} from '@3engine/abi';
 
 export interface EngineHostCapabilities {
   readonly crossOriginIsolated: boolean;
@@ -6,6 +10,7 @@ export interface EngineHostCapabilities {
   readonly supportsTransferControlToOffscreen: boolean;
   readonly supportsWorker: boolean;
   readonly supportsWebGPU: boolean;
+  readonly supportsSimd128: boolean;
   readonly supportsRelaxedSimd: boolean;
   readonly mode: 'mode-a-worker-sab' | 'mode-b-mainthread-fallback';
 }
@@ -37,6 +42,7 @@ export function detectEngineHostCapabilities(
       : offscreen;
   const nav = scope.navigator;
   const webgpu = Boolean(nav && 'gpu' in nav && nav.gpu);
+  const simd128 = supportsWasmSimd128();
   const relaxed = supportsWasmRelaxedSimd();
   const canModeA = isolated && offscreen && canTransfer && workerSupported;
   return {
@@ -45,6 +51,7 @@ export function detectEngineHostCapabilities(
     supportsTransferControlToOffscreen: canTransfer,
     supportsWorker: workerSupported,
     supportsWebGPU: webgpu,
+    supportsSimd128: simd128,
     supportsRelaxedSimd: relaxed,
     mode: canModeA ? 'mode-a-worker-sab' : 'mode-b-mainthread-fallback',
   };
@@ -53,5 +60,5 @@ export function detectEngineHostCapabilities(
 export const ENGINE_RUNTIME_INPUT_BYTES = INPUT_FRAME_STATE_BYTES;
 
 export * from './types';
-export * from './runtime-core';
+export { EngineRuntimeCore } from './runtime-core';
 export * from './bootstrap';

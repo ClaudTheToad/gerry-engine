@@ -41,6 +41,8 @@ export class WasmRenderArenaSync {
   private cachedWasmPages = -1;
   private cachedInstByteOffset = -1;
   private cachedBucketByteOffset = -1;
+  private cachedSsboAttr: StorageBufferAttribute | null = null;
+  private cachedWebglDataTex: THREE.DataTexture | null = null;
 
   private headerU32: Uint32Array | null = null;
   private headerF32: Float32Array | null = null;
@@ -87,6 +89,15 @@ export class WasmRenderArenaSync {
 
   public get currentBucketsView(): Uint32Array | null {
     return this.bucketsU32;
+  }
+
+  /**
+   * Resets cached GPU target bindings (e.g. after WebGL context loss/restoration or target recreation)
+   * so the next `sync()` rebinds linear memory views and forces full initial texture allocation.
+   */
+  public resetGpuTargets(): void {
+    this.cachedSsboAttr = null;
+    this.cachedWebglDataTex = null;
   }
 
   /**
@@ -181,10 +192,14 @@ export class WasmRenderArenaSync {
       this.instancesF32.buffer !== rawBuf ||
       this.instancesF32.byteLength === 0 ||
       this.cachedInstByteOffset !== instByteOffset ||
-      this.cachedWasmPages !== wasmPages
+      this.cachedWasmPages !== wasmPages ||
+      this.cachedSsboAttr !== targets.ssboAttr ||
+      this.cachedWebglDataTex !== targets.webglDataTex
     ) {
       this.cachedInstByteOffset = instByteOffset;
       this.cachedWasmPages = wasmPages;
+      this.cachedSsboAttr = targets.ssboAttr;
+      this.cachedWebglDataTex = targets.webglDataTex;
       this.instancesF32 = new Float32Array(
         rawBuf,
         instByteOffset,
@@ -221,6 +236,12 @@ export class WasmRenderArenaSync {
 
     if (visibleCount > 0) {
       if (targets.isWebGPU && targets.ssboAttr !== null) {
+        const minRequiredBytes = this.maxInstances * RENDER_INSTANCE_RECORD_BYTES;
+        if (targets.ssboAttr.array.byteLength < minRequiredBytes) {
+          throw new RangeError(
+            `WebGPU SSBO backing (${targets.ssboAttr.array.byteLength} B) is smaller than required arena (${minRequiredBytes} B)`,
+          );
+        }
         const activeFloats = visibleCount * RENDER_INSTANCE_FLOATS;
         targets.ssboAttr.clearUpdateRanges();
         targets.ssboAttr.addUpdateRange(0, activeFloats);
@@ -236,8 +257,11 @@ export class WasmRenderArenaSync {
           Math.ceil(visibleCount / INSTANCES_PER_WEBGL2_ROW),
         );
 
-        const backend = targets.renderer
+        const rendererInternal = targets.renderer
           ? (targets.renderer as unknown as {
+              _textures?: {
+                get?: (tex: THREE.Texture) => { isDefaultTexture?: boolean } | undefined;
+              };
               backend?: {
                 gl?: WebGL2RenderingContext;
                 state?: {
@@ -258,13 +282,24 @@ export class WasmRenderArenaSync {
                     }
                   | undefined;
               };
-            }).backend
+            })
           : undefined;
+        const backend = rendererInternal?.backend;
         const gl = backend?.gl;
         const texProps = backend?.get?.(targets.webglDataTex);
         const glTex = texProps?.textureGPU ?? texProps?.texture;
+        const isDefaultTexture =
+          rendererInternal?._textures?.get?.(targets.webglDataTex)?.isDefaultTexture === true;
 
-        if (gl && glTex) {
+        // Require `version > 0` and non-default texture so we never issue `gl.texSubImage2D`
+        // against Three.js WebGLTextureUtils' unallocated shared 1x1 placeholder texture!
+        if (gl && glTex && targets.webglDataTex.version > 0 && !isDefaultTexture) {
+          if (
+            typeof gl.PIXEL_UNPACK_BUFFER === 'number' &&
+            typeof gl.bindBuffer === 'function'
+          ) {
+            gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+          }
           if (backend?.state?.bindTexture) {
             backend.state.bindTexture(gl.TEXTURE_2D, glTex);
           } else {

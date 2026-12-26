@@ -111,7 +111,11 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
     const overlay1 = new EngineUiOverlay({ mountNode: mount1, keybinds: kb1 });
     const overlay2 = new EngineUiOverlay({ mountNode: mount2, keybinds: kb2 });
 
-    expect(document.getElementById('e3-tier1-ui-styles')).not.toBeNull();
+    // Prefers constructable CSSStyleSheet (`adoptedStyleSheets`, zero `<style>` tags for strict `style-src 'self'`)
+    const hasAdoptedSheet =
+      Array.isArray(document.adoptedStyleSheets) && document.adoptedStyleSheets.length > 0;
+    const hasFallbackStyleEl = document.getElementById('e3-tier1-ui-styles') !== null;
+    expect(hasAdoptedSheet || hasFallbackStyleEl).toBe(true);
     expect(mount1.classList.contains('e3-ui-root')).toBe(true);
 
     // Focus moves into modal on pause & restores to outsideBtn on resume
@@ -152,11 +156,15 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
     // Multi-instance style ref-counting: disposing overlay1 keeps shared stylesheet for overlay2
     overlay1.dispose();
     expect(mount1.classList.contains('e3-ui-root')).toBe(false);
-    expect(document.getElementById('e3-tier1-ui-styles')).not.toBeNull();
+    expect(
+      (Array.isArray(document.adoptedStyleSheets) && document.adoptedStyleSheets.length > 0) ||
+        document.getElementById('e3-tier1-ui-styles') !== null,
+    ).toBe(true);
 
     overlay2.dispose();
     expect(mount2.classList.contains('e3-ui-root')).toBe(false);
     expect(document.getElementById('e3-tier1-ui-styles')).toBeNull();
+    expect(document.adoptedStyleSheets?.length ?? 0).toBe(0);
   });
 
   it('closes pause modal via Escape even if PauseMenu is rebound, restores rebind button focus, and updates aria-valuetext & aria-live announcements', () => {
@@ -208,5 +216,84 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
     window.removeEventListener('keydown', windowBubbleKeydown);
 
     overlay.dispose();
+  });
+
+  it('includes Master slider, pushes initial bus gains, blurs before aria-hidden, guards PauseMenu nav-key rebinds, deduplicates onPauseChange, and supports nonce <style> fallback', () => {
+    document.body.innerHTML = '<div id="ui-w1b"></div>';
+    const mountNode = document.getElementById('ui-w1b')!;
+    const keybinds = new KeybindRegistry();
+    const onPauseChange = vi.fn();
+    const initialGains: Array<[number, number]> = [];
+
+    const overlay = new EngineUiOverlay({
+      mountNode,
+      keybinds,
+      onPauseChange,
+      onAudioBusGainChange: (busId, gain) => initialGains.push([busId, gain]),
+    });
+
+    // 1. Master slider exists & initial UI bus defaults were dispatched to DSP on mount
+    const masterSlider = mountNode.querySelector<HTMLInputElement>(
+      `input[data-bus-id="${AudioBusId.Master}"]`,
+    );
+    expect(masterSlider).not.toBeNull();
+    expect(initialGains).toContainEqual([AudioBusId.Master, 1.0]);
+    expect(initialGains).toContainEqual([AudioBusId.Combat, 0.9]);
+    expect(initialGains).toContainEqual([AudioBusId.Music, 0.75]);
+    expect(initialGains).toContainEqual([AudioBusId.Ambience, 0.8]);
+
+    // 2. Idempotent pause()/resume() does not emit redundant onPauseChange callbacks
+    overlay.pause();
+    overlay.pause();
+    expect(onPauseChange).toHaveBeenCalledTimes(1);
+
+    // 3. Disallow rebinding PauseMenu to reserved dialog navigation keys (Tab, Enter, Space)
+    const pauseRebindBtn = mountNode.querySelector<HTMLButtonElement>(
+      `button[data-rebind-action="${InputAction.PauseMenu}"]`,
+    )!;
+    pauseRebindBtn.click();
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Tab', bubbles: true }));
+    expect(keybinds.resolveCode('Tab')).toBeUndefined();
+    expect(keybinds.resolveCode('Escape')).toBe(InputAction.PauseMenu);
+
+    // 4. Closing modal blurs descendant BEFORE setting aria-hidden="true" (even when previouslyFocused is null/body)
+    const scrim = mountNode.querySelector<HTMLDivElement>('.e3-pause-scrim')!;
+    const origSetAttr = scrim.setAttribute.bind(scrim);
+    let activeInsideScrimWhenAriaHiddenSet = false;
+    scrim.setAttribute = (name: string, val: string) => {
+      if (name === 'aria-hidden' && val === 'true') {
+        activeInsideScrimWhenAriaHiddenSet = scrim.contains(document.activeElement);
+      }
+      origSetAttr(name, val);
+    };
+    overlay.resume();
+    expect(activeInsideScrimWhenAriaHiddenSet).toBe(false);
+    overlay.resume();
+    expect(onPauseChange).toHaveBeenCalledTimes(2);
+    overlay.dispose();
+
+    // 5. Fallback `<style nonce="...">` path when constructable adoptedStyleSheets is unavailable
+    const desc = Object.getOwnPropertyDescriptor(Document.prototype, 'adoptedStyleSheets');
+    Object.defineProperty(document, 'adoptedStyleSheets', {
+      value: undefined,
+      configurable: true,
+    });
+    try {
+      const fbOverlay = new EngineUiOverlay({
+        mountNode,
+        keybinds,
+        cspNonce: 'nonce-abc123',
+      });
+      const styleEl = document.getElementById('e3-tier1-ui-styles') as HTMLStyleElement | null;
+      expect(styleEl).not.toBeNull();
+      expect(styleEl!.nonce).toBe('nonce-abc123');
+      fbOverlay.dispose();
+      expect(document.getElementById('e3-tier1-ui-styles')).toBeNull();
+    } finally {
+      if (desc) {
+        Object.defineProperty(Document.prototype, 'adoptedStyleSheets', desc);
+        delete (document as unknown as { adoptedStyleSheets?: unknown }).adoptedStyleSheets;
+      }
+    }
   });
 });

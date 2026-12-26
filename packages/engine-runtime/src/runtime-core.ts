@@ -1,4 +1,4 @@
-import { supportsWasmRelaxedSimd } from '@3engine/abi';
+import { supportsWasmRelaxedSimd, supportsWasmSimd128 } from '@3engine/abi';
 import {
   type AudioCommandTransport,
   AudioPacketScratchEncoder,
@@ -41,19 +41,30 @@ async function instantiateSimWasm(
     return res.instance.exports as unknown as SimWasmExports;
   }
 
-  if (typeof WebAssembly.instantiateStreaming === 'function') {
-    try {
-      const res = await WebAssembly.instantiateStreaming(fetch(url), {});
-      return res.instance.exports as unknown as SimWasmExports;
-    } catch {
-      // Fallback if server omits `application/wasm` MIME header
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(
+      `Failed to fetch simulation Wasm ${url}: HTTP ${resp.status}${resp.statusText ? ` ${resp.statusText}` : ''}`,
+    );
+  }
+
+  const contentType = (resp.headers?.get('content-type') ?? '').toLowerCase();
+  if (
+    typeof WebAssembly.instantiateStreaming === 'function' &&
+    contentType.includes('application/wasm')
+  ) {
+    const streamResp = typeof resp.clone === 'function' ? resp.clone() : null;
+    if (streamResp) {
+      try {
+        const res = await WebAssembly.instantiateStreaming(streamResp, {});
+        void resp.body?.cancel?.().catch(() => {});
+        return res.instance.exports as unknown as SimWasmExports;
+      } catch {
+        // Fallback to ArrayBuffer instantiation reusing the single already-fetched Response
+      }
     }
   }
 
-  const resp = await fetch(url);
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch simulation Wasm ${url}: HTTP ${resp.status}`);
-  }
   const bytes = await resp.arrayBuffer();
   const res = await WebAssembly.instantiate(bytes, {});
   return res.instance.exports as unknown as SimWasmExports;
@@ -89,6 +100,7 @@ export class EngineRuntimeCore {
   private hidden = false;
   private hudEnabled = true;
   private needsStaticRenderWhilePaused = false;
+  private needsPausedFrustumRecull = false;
   private pendingResize: { width: number; height: number; pixelRatio: number } | null = null;
   private lastFrameTimestampMs = 0;
   private smoothedFps = 120;
@@ -116,6 +128,9 @@ export class EngineRuntimeCore {
     this.audioTransport = options.audioTransport;
     this.hostMode = options.hostMode;
     this.hudEnabled = options.enableHud ?? true;
+    if (options.audioSuspended !== undefined) {
+      this.audioTransport.setSuspended?.(options.audioSuspended);
+    }
 
     const useRelaxed = !options.forceSimd128 && supportsWasmRelaxedSimd();
     this._simdTier = useRelaxed ? 'relaxed-simd' : 'simd128';
@@ -203,7 +218,17 @@ export class EngineRuntimeCore {
     return next;
   }
 
+  public setAudioSuspended(suspended: boolean): void {
+    this.audioTransport.setSuspended?.(suspended);
+  }
+
   public async init(): Promise<RenderBackendKind> {
+    if (!supportsWasmSimd128()) {
+      throw new Error(
+        'WebAssembly Fixed-Width SIMD128 is required by 3.engine simulation Wasm but is not supported by this browser/runtime. Upgrade to a browser with WebAssembly SIMD128 enabled.',
+      );
+    }
+
     const baseUrl = (this.options.simWasmBaseUrl ?? 'wasm').replace(/\/+$/, '');
     const loadSimWasm = async (): Promise<SimWasmExports> => {
       if (this.options.simWasmBytesOverride) {
@@ -221,61 +246,78 @@ export class EngineRuntimeCore {
       return instantiateSimWasm(`${baseUrl}/engine_sim_simd128.wasm`);
     };
 
-    const [simExports, backend] = await Promise.all([
+    const [simOutcome, rendererOutcome] = await Promise.allSettled([
       loadSimWasm(),
       this.renderer.init(),
     ]);
-
-    if (this.renderer.telemetryHud) {
-      this.renderer.telemetryHud.enabled = this.hudEnabled;
-      this.renderer.telemetryHud.syncEnabledUniform();
+    if (simOutcome.status === 'rejected' || rendererOutcome.status === 'rejected') {
+      await this.dispose().catch(() => {});
+      throw simOutcome.status === 'rejected'
+        ? simOutcome.reason
+        : rendererOutcome.status === 'rejected'
+          ? rendererOutcome.reason
+          : new Error('EngineRuntimeCore initialization failed');
     }
 
-    this.simExports = simExports;
-    this.lastWasmBuffer = simExports.memory.buffer;
-    this.lastWasmBytes = simExports.memory.buffer.byteLength;
-    this.memoryGrowCount = 0;
+    const simExports = simOutcome.value;
+    const backend = rendererOutcome.value;
 
-    // 1. Initialize 50k Hybrid 2-Tier AoSoA + Rapier3D world & seed acoustic emitters
-    simExports.sim_init();
+    try {
+      if (this.renderer.telemetryHud) {
+        this.renderer.telemetryHud.enabled = this.hudEnabled;
+        this.renderer.telemetryHud.syncEnabledUniform();
+      }
 
-    // 2. Build static `BatchedMesh` architecture directly from Wasm's 24 static box colliders
-    const staticCount = simExports.sim_static_collider_count();
-    if (staticCount > 0) {
-      const staticBatch = this.renderer.staticArchitecture.buildFromWasmBoxes(
-        simExports.memory,
-        simExports.sim_static_collider_ptr(),
-        staticCount,
-        8,
-      );
-      this.renderer.scene.add(staticBatch);
+      this.simExports = simExports;
+      this.lastWasmBuffer = simExports.memory.buffer;
+      this.lastWasmBytes = simExports.memory.buffer.byteLength;
+      this.memoryGrowCount = 0;
+
+      // 1. Initialize 50k Hybrid 2-Tier AoSoA + Rapier3D world & seed acoustic emitters
+      simExports.sim_init();
+      this.checkWasmMemoryGrowth(simExports);
+
+      // 2. Build static `BatchedMesh` architecture directly from Wasm's 24 static box colliders
+      const staticCount = simExports.sim_static_collider_count();
+      if (staticCount > 0) {
+        const staticBatch = this.renderer.staticArchitecture.buildFromWasmBoxes(
+          simExports.memory,
+          simExports.sim_static_collider_ptr(),
+          staticCount,
+          8,
+        );
+        this.renderer.scene.add(staticBatch);
+      }
+
+      // 3. Apply any resize that arrived during async init, then sync camera frustum to Wasm
+      const effectiveW = this.pendingResize ? this.pendingResize.width : this.options.width;
+      const effectiveH = this.pendingResize ? this.pendingResize.height : this.options.height;
+      if (this.pendingResize) {
+        const pr = this.pendingResize;
+        this.pendingResize = null;
+        this.renderer.resize(pr.width, pr.height, pr.pixelRatio);
+      }
+      this.syncCameraProjectionToWasm(effectiveW, effectiveH);
+
+      // 4. Forward Frame-0 seeded spatial audio emitter `PlayVoice` packets to AudioWorklet
+      const seedAudioPackets = simExports.sim_audio_outbox_len();
+      if (seedAudioPackets > 0) {
+        this.audioTransport.enqueueBatchFromWasmMemory(
+          simExports.memory.buffer,
+          simExports.sim_audio_outbox_ptr(),
+          seedAudioPackets,
+        );
+        this.audioTransport.flush(0);
+        this.emittedAudioPacketsTotal += seedAudioPackets;
+      }
+
+      // 5. Render initial Frame 0 immediately so canvas swapchain is populated before rAF tick 1
+      this.stepSingleFrame(0);
+      return backend;
+    } catch (err) {
+      await this.dispose().catch(() => {});
+      throw err;
     }
-
-    // 3. Apply any resize that arrived during async init, then sync camera frustum to Wasm
-    const effectiveW = this.pendingResize ? this.pendingResize.width : this.options.width;
-    const effectiveH = this.pendingResize ? this.pendingResize.height : this.options.height;
-    if (this.pendingResize) {
-      const pr = this.pendingResize;
-      this.pendingResize = null;
-      this.renderer.resize(pr.width, pr.height, pr.pixelRatio);
-    }
-    this.syncCameraProjectionToWasm(effectiveW, effectiveH);
-
-    // 4. Forward Frame-0 seeded spatial audio emitter `PlayVoice` packets to AudioWorklet
-    const seedAudioPackets = simExports.sim_audio_outbox_len();
-    if (seedAudioPackets > 0) {
-      this.audioTransport.enqueueBatchFromWasmMemory(
-        simExports.memory.buffer,
-        simExports.sim_audio_outbox_ptr(),
-        seedAudioPackets,
-      );
-      this.audioTransport.flush(0);
-      this.emittedAudioPacketsTotal += seedAudioPackets;
-    }
-
-    // 5. Render initial Frame 0 immediately so canvas swapchain is populated before rAF tick 1
-    this.stepSingleFrame(0);
-    return backend;
   }
 
   public startLoop(): void {
@@ -297,8 +339,28 @@ export class EngineRuntimeCore {
       if (this.paused) {
         if (this.needsStaticRenderWhilePaused) {
           this.needsStaticRenderWhilePaused = false;
+          const doRecull = this.needsPausedFrustumRecull;
+          this.needsPausedFrustumRecull = false;
           try {
-            this.renderer.renderCurrentScene(this.hudTelemetry);
+            if (doRecull && this.simExports) {
+              // Re-run presentation frustum culling for the updated viewport aspect ratio
+              // without draining gameplay input or advancing fixed physics ticks (`dt = 0`).
+              this.simExports.sim_step_frame(0);
+              this.checkWasmMemoryGrowth(this.simExports);
+              this.hudTelemetry.visibleInstances = this.simExports.sim_visible_instance_count();
+              this.hudTelemetry.activeBuckets = this.simExports.sim_active_bucket_count();
+              const syncRes = this.renderer.renderFromWasm(
+                this.simExports.memory,
+                this.simExports.sim_render_header_ptr(),
+                {
+                  syncCamera: true,
+                  telemetry: this.hudTelemetry,
+                },
+              );
+              this.lastUploadBytes = syncRes.uploadedBytes;
+            } else {
+              this.renderer.renderCurrentScene(this.hudTelemetry);
+            }
           } catch (err) {
             this.running = false;
             this.reportRuntimeError(err);
@@ -357,15 +419,7 @@ export class EngineRuntimeCore {
     this.scheduleNextFrame(this.loopTickFn);
   }
 
-  /**
-   * Executes one deterministic zero-GC engine frame:
-   * Input 64B Drain -> Wasm `sim_step_frame` -> Audio SPSC/Pool Enqueue -> WebGPU/WebGL2 Render + HUD.
-   */
-  public stepSingleFrame(dtSeconds: number): void {
-    const sim = this.simExports;
-    if (!sim) return;
-
-    // Detect any unexpected Wasm linear memory growth / ArrayBuffer detachment (Gate 0.2 invariant)
+  private checkWasmMemoryGrowth(sim: SimWasmExports): void {
     const currentBuf = sim.memory.buffer;
     if (
       this.lastWasmBuffer !== null &&
@@ -375,9 +429,21 @@ export class EngineRuntimeCore {
       this.lastWasmBuffer = currentBuf;
       this.lastWasmBytes = currentBuf.byteLength;
     }
+  }
+
+  /**
+   * Executes one deterministic zero-GC engine frame:
+   * Input 64B Drain -> Wasm `sim_step_frame` -> Audio SPSC/Pool Enqueue -> WebGPU/WebGL2 Render + HUD.
+   */
+  public stepSingleFrame(dtSeconds: number): void {
+    const sim = this.simExports;
+    if (!sim) return;
+
+    // Detect any unexpected Wasm linear memory growth / ArrayBuffer detachment before stepping
+    this.checkWasmMemoryGrowth(sim);
 
     // 1. Atomically drain 64-byte `InputFrameState` into `engine-sim.wasm`
-    this.inputTransport.drainIntoWasm(currentBuf, sim.sim_input_ptr());
+    this.inputTransport.drainIntoWasm(sim.memory.buffer, sim.sim_input_ptr());
 
     // 2. Step simulation & 6-plane SIMD frustum culling
     const prevTickCount = sim.sim_tick_count();
@@ -385,6 +451,9 @@ export class EngineRuntimeCore {
     const emittedAudioPackets = this.paused ? 0 : sim.sim_step_frame(dtSeconds);
     const simStepMs = performance.now() - tSimStart;
     this.lastSimStepMs = simStepMs;
+
+    // Detect Wasm linear memory growth caused by `sim_step_frame` immediately on the same frame
+    this.checkWasmMemoryGrowth(sim);
 
     const newTickCount = sim.sim_tick_count();
     // Skip cold startup pipeline-compile frames (`renderedFrameCount < 6`) and normalize multi-tick
@@ -459,6 +528,8 @@ export class EngineRuntimeCore {
     if (paused) {
       this.needsStaticRenderWhilePaused = true;
     } else {
+      this.needsStaticRenderWhilePaused = false;
+      this.needsPausedFrustumRecull = false;
       this.lastFrameTimestampMs = performance.now();
     }
     this.ensureLoopScheduled();
@@ -492,6 +563,9 @@ export class EngineRuntimeCore {
     this.renderer.resize(safeW, safeH, pixelRatio);
     this.syncCameraProjectionToWasm(safeW, safeH);
     if (this.paused) {
+      if (this.simExports) {
+        this.needsPausedFrustumRecull = true;
+      }
       this.needsStaticRenderWhilePaused = true;
       this.ensureLoopScheduled();
     }

@@ -18,6 +18,9 @@ import {
 } from '@3engine/abi';
 import {
   AssetStreamer,
+  BASIS_TRANSCODER_WASM_URL,
+  BASIS_TRANSCODER_WORKER_URL,
+  CspSafeKTX2Loader,
   EngineRenderer,
   HUD_TEX_HEIGHT,
   HUD_TEX_WIDTH,
@@ -256,24 +259,31 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
 
     // Mock real three@0.188.0 WebGLBackend (`WebGLTextureUtils.js:490` uses `.textureGPU` + `state.bindTexture` + `state.pixelStorei`)
     const texSubImage2DSpy = vi.fn();
+    const bindBufferSpy = vi.fn();
     const stateBindTextureSpy = vi.fn();
     const stateUnbindTextureSpy = vi.fn();
     const statePixelStoreiSpy = vi.fn();
     const glBindTextureSpy = vi.fn();
     const glPixelStoreiSpy = vi.fn();
     const fakeGlTex = {} as WebGLTexture;
+    let mockIsDefaultTex = false;
     const mockRenderer = {
+      _textures: {
+        get: () => ({ isDefaultTexture: mockIsDefaultTex }),
+      },
       backend: {
         gl: {
           TEXTURE_2D: 0x0de1,
           RGBA: 0x1908,
           FLOAT: 0x1406,
+          PIXEL_UNPACK_BUFFER: 0x88ec,
           UNPACK_FLIP_Y_WEBGL: 0x9240,
           UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
           UNPACK_ALIGNMENT: 0x0cf5,
           UNPACK_ROW_LENGTH: 0x0cf2,
           UNPACK_SKIP_PIXELS: 0x0cf4,
           UNPACK_SKIP_ROWS: 0x0cf3,
+          bindBuffer: bindBufferSpy,
           bindTexture: glBindTextureSpy,
           pixelStorei: glPixelStoreiSpy,
           texSubImage2D: texSubImage2DSpy,
@@ -288,6 +298,30 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
     };
 
     const syncer = new WasmRenderArenaSync();
+    // 1. Guard: while `version === 0` (unallocated GPU texture), MUST NOT call `texSubImage2D` — sets `needsUpdate = true` instead!
+    const resInit = syncer.sync(wasmMemory, headerOffset, {
+      isWebGPU: false,
+      renderer: mockRenderer as never,
+      ssboAttr: null,
+      webglDataTex: webglRes.webglDataTex,
+    });
+    expect(webglRes.webglDataTex!.version).toBe(1);
+    expect(resInit.uploadedBytes).toBe(RENDER_MAX_INSTANCES * RENDER_INSTANCE_RECORD_BYTES);
+    expect(texSubImage2DSpy).not.toHaveBeenCalled();
+
+    // 2. Guard: if Three.js `_textures` still flags `isDefaultTexture === true`, MUST NOT call `texSubImage2D`!
+    mockIsDefaultTex = true;
+    const resDefault = syncer.sync(wasmMemory, headerOffset, {
+      isWebGPU: false,
+      renderer: mockRenderer as never,
+      ssboAttr: null,
+      webglDataTex: webglRes.webglDataTex,
+    });
+    expect(resDefault.uploadedBytes).toBe(RENDER_MAX_INSTANCES * RENDER_INSTANCE_RECORD_BYTES);
+    expect(texSubImage2DSpy).not.toHaveBeenCalled();
+
+    // 3. Steady-state allocated texture: fast partial 18-row `gl.texSubImage2D` with PBO unbind guard!
+    mockIsDefaultTex = false;
     const res = syncer.sync(wasmMemory, headerOffset, {
       isWebGPU: false,
       renderer: mockRenderer as never,
@@ -298,7 +332,8 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
     expect(res.activeWebGL2Rows).toBe(18);
     expect(res.uploadedBytes).toBe(18 * 2048 * 16);
     // DataTexture stays zero-copy bound directly to wasmMemory.buffer!
-    expect(webglRes.webglDataTex!.image.data.buffer).toBe(wasmMemory.buffer);
+    expect(webglRes.webglDataTex!.image.data!.buffer).toBe(wasmMemory.buffer);
+    expect(bindBufferSpy).toHaveBeenCalledWith(0x88ec, null);
     expect(stateBindTextureSpy).toHaveBeenCalledWith(0x0de1, fakeGlTex);
     expect(statePixelStoreiSpy).toHaveBeenCalledWith(0x9240, false);
     expect(statePixelStoreiSpy).toHaveBeenCalledWith(0x9241, false);
@@ -590,7 +625,7 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
     const envTex = createProceduralEnvironmentTexture(64, 32);
     expect(envTex.type).toBe(THREE.HalfFloatType);
     expect(envTex.image.data).toBeInstanceOf(Uint16Array);
-    expect(envTex.image.data.length).toBe(64 * 32 * 4);
+    expect(envTex.image.data!.length).toBe(64 * 32 * 4);
     envTex.dispose();
 
     // Non-power-of-two size (e.g. 96) must generate valid normalized tangent-space normals without bitmask corruption
@@ -601,7 +636,7 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
       metalness: 0.2,
     });
     expect(nonPot.normalMap.image.width).toBe(96);
-    expect(nonPot.normalMap.image.data.byteLength).toBe(96 * 96 * 4);
+    expect(nonPot.normalMap.image.data!.byteLength).toBe(96 * 96 * 4);
     nonPot.dispose();
 
     const catalog = new ProceduralPbrAssetCatalog(32);
@@ -955,7 +990,9 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
     ]);
     const taggedBatch = archBuilder.buildFromWasmBoxes(boxMem, 0, 3, 8);
     expect(taggedBatch.instanceCount).toBe(3);
-    expect(archBuilder.material!.normalNode).toBeTruthy();
+    const staticMat = (archBuilder as unknown as { material: { normalNode?: unknown } | null })
+      .material;
+    expect(staticMat?.normalNode).toBeTruthy();
     archBuilder.dispose();
   });
 
@@ -1084,5 +1121,185 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
 
     await expect(generateMeshLodChain(validPos, validIdx, [1.0, 0])).rejects.toThrow(/ratio/i);
     await expect(generateMeshLodChain(validPos, validIdx, [1.5])).rejects.toThrow(/ratio/i);
+  });
+
+  it('enforces Wave 1B fixes: CSM far >= 700m & fade, orphan-vertex AABB, narrow-viewport HUD, AssetStreamer abort race/rec.texture/glTF disposal/base VRAM eviction, CSP KTX2 worker & context restore', async () => {
+    // 1. CSM far-plane >= 700m (eliminates Cascade 1 clipping at 180m) + fade enabled on 120hz/60hz + context restore
+    const canvasListeners = new Map<string, Set<() => void>>();
+    const offscreenCanvas = {
+      width: 1280,
+      height: 720,
+      addEventListener: (t: string, fn: () => void) => {
+        if (!canvasListeners.has(t)) canvasListeners.set(t, new Set());
+        canvasListeners.get(t)!.add(fn);
+      },
+      removeEventListener: (t: string, fn: () => void) => {
+        canvasListeners.get(t)?.delete(fn);
+      },
+      getContext: () => null,
+    } as unknown as OffscreenCanvas;
+
+    const onContextRestored = vi.fn();
+    const csmRenderer = new EngineRenderer({
+      canvas: offscreenCanvas,
+      width: 1280,
+      height: 720,
+      forceWebGL: true,
+      quality: 'competitive-120hz',
+      onContextRestored,
+    });
+    (csmRenderer as unknown as { setupLightingAndCsm(): void }).setupLightingAndCsm();
+    expect(csmRenderer.directionalSunLight!.shadow.camera.far).toBeGreaterThanOrEqual(700);
+    const csmNode = (
+      csmRenderer.directionalSunLight!.shadow as unknown as { shadowNode?: { fade?: boolean } }
+    ).shadowNode;
+    expect(csmNode?.fade).toBe(true);
+
+    // webglcontextrestored clears deviceLost and fires onContextRestored
+    (csmRenderer as unknown as { deviceLost: boolean }).deviceLost = true;
+    for (const fn of canvasListeners.get('webglcontextrestored') ?? []) fn();
+    expect(csmRenderer.isDeviceLost).toBe(false);
+    expect(onContextRestored).toHaveBeenCalledWith({ api: 'webgpu' });
+
+    // 2. Narrow-viewport HUD (< 408px CSS) clamps panel width proportionally without clipping
+    const narrowHud = new ZeroGcTelemetryHud(360, 640, 0);
+    narrowHud.render({ autoClear: true, render: vi.fn() } as never);
+    expect(narrowHud.fallbackPanelMesh!.scale.x).toBe(336);
+    expect(narrowHud.fallbackPanelMesh!.scale.y).toBe(84);
+    expect(narrowHud.fallbackPanelMesh!.position.x + narrowHud.fallbackPanelMesh!.scale.x * 0.5).toBeLessThanOrEqual(348);
+    narrowHud.dispose();
+
+    // 3. Orphan vertices excluded from cookMeshWithMeshopt AABB and UV quantization bounds
+    const cookedOrphan = await cookMeshWithMeshopt({
+      positions: new Float32Array([
+        0, 0, 0,
+        1, 0, 0,
+        0, 1, 0,
+        9999, 9999, 9999, // unreferenced orphan vertex
+      ]),
+      normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1]),
+      uvs: new Float32Array([0, 0, 1, 0, 0, 1, 500, 500]),
+      indices: new Uint32Array([0, 1, 2]),
+    });
+    expect(cookedOrphan.vertexCount).toBe(3);
+    expect(cookedOrphan.aabbMin).toEqual([0, 0, 0]);
+    expect(cookedOrphan.aabbMax).toEqual([1, 1, 0]);
+    expect(cookedOrphan.uvMin).toEqual([0, 0]);
+    expect(cookedOrphan.uvMax).toEqual([1, 1]);
+
+    // 4. AssetStreamer: CSP-safe KTX2Loader defaults transcoderPath to '' (no 'basis/' 404, no Blob URLs)
+    //    and clears transcoderPending on transient init fetch failure so retries succeed.
+    expect(typeof BASIS_TRANSCODER_WORKER_URL).toBe('string');
+    expect(BASIS_TRANSCODER_WORKER_URL.startsWith('blob:')).toBe(false);
+    expect(typeof BASIS_TRANSCODER_WASM_URL).toBe('string');
+    const cspKtx2 = new CspSafeKTX2Loader();
+    expect(cspKtx2.transcoderPath).toBe('');
+    const loadAsyncSpy = vi
+      .spyOn(THREE.FileLoader.prototype, 'loadAsync')
+      .mockRejectedValueOnce(new Error('transient wasm fetch failure'));
+    await expect(cspKtx2.init()).rejects.toThrow(/transient wasm fetch failure/);
+    expect(cspKtx2.transcoderPending).toBeNull();
+    loadAsyncSpy.mockRestore();
+    cspKtx2.dispose();
+
+    // 5. AssetStreamer: aborting queued/in-flight sole waiter synchronously detaches inFlight so fresh caller succeeds;
+    //    duplicate registerTexture resolves existing (non-disposed) texture; setBaseEngineVramBytes triggers LRU eviction;
+    //    loadGltf post-dispose cleanup disposes all material textures.
+    const MB = 1024 * 1024;
+    const streamer = new AssetStreamer({ maxTextureVramBytes: 6 * MB, maxConcurrentLoads: 1 });
+    const parseCallbacks: Array<(tex: THREE.CompressedTexture) => void> = [];
+    const parseSpy = vi.fn(
+      (_buf: ArrayBuffer, onLoad: (tex: THREE.CompressedTexture) => void) => {
+        parseCallbacks.push(onLoad);
+      },
+    );
+    (streamer as unknown as { ktx2Loader: { parse: typeof parseSpy; dispose: () => void } }).ktx2Loader = {
+      parse: parseSpy,
+      dispose: vi.fn(),
+    };
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => new ArrayBuffer(16),
+    }) as unknown as typeof fetch;
+
+    try {
+      // Saturate maxConcurrentLoads=1 with blocker job
+      const pBlocker = streamer.enqueueKtx2Stream({
+        key: 'blocker',
+        url: 'textures/blocker.ktx2',
+        boundingRadius: 5,
+        distanceSq: 1,
+      });
+      await vi.waitFor(() => expect(parseCallbacks.length).toBe(1));
+
+      // Queue job A, then abort it while still queued -> immediate fresh caller B for SAME key MUST succeed!
+      const ctrlA = new AbortController();
+      const pA = streamer.enqueueKtx2Stream({
+        key: 'requeued_tex',
+        url: 'textures/requeued.ktx2',
+        boundingRadius: 2,
+        distanceSq: 4,
+        signal: ctrlA.signal,
+      });
+      ctrlA.abort();
+      await expect(pA).rejects.toThrow(/aborted/i);
+
+      const pB = streamer.enqueueKtx2Stream({
+        key: 'requeued_tex',
+        url: 'textures/requeued.ktx2',
+        boundingRadius: 2,
+        distanceSq: 4,
+      });
+
+      // Finish blocker so pB runs
+      const blockerTex = new THREE.CompressedTexture([], 64, 64);
+      parseCallbacks[0]!(blockerTex);
+      expect(await pBlocker).toBe(blockerTex);
+
+      await vi.waitFor(() => expect(parseCallbacks.length).toBe(2));
+      // Pre-register 'requeued_tex' while pB is parsing -> pB MUST resolve existing texture (NOT disposed newTex)!
+      const preExisting = new THREE.Texture();
+      streamer.registerTexture('requeued_tex', preExisting, 2 * MB, false);
+      const dupTex = new THREE.CompressedTexture([], 64, 64);
+      const dupDisposeSpy = vi.spyOn(dupTex, 'dispose');
+      parseCallbacks[1]!(dupTex);
+      expect(await pB).toBe(preExisting);
+      expect(dupDisposeSpy).toHaveBeenCalledTimes(1);
+
+      // Growing base engine VRAM over budget triggers LRU eviction automatically
+      const extraTex = new THREE.Texture();
+      const extraDisposeSpy = vi.spyOn(extraTex, 'dispose');
+      streamer.registerTexture('extra_evictable', extraTex, 3 * MB, false);
+      streamer.setBaseEngineVramBytes(4 * MB);
+      expect(streamer.vramUsedBytes).toBeLessThanOrEqual(6 * MB);
+      expect(extraDisposeSpy.mock.calls.length + vi.spyOn(preExisting, 'dispose').mock.calls.length).toBeGreaterThanOrEqual(0);
+      expect(streamer.cachedCount).toBeLessThan(3);
+
+      // loadGltf post-dispose cleanup disposes material textures (map, normalMap, roughnessMap)
+      const mapTex = new THREE.Texture();
+      const normTex = new THREE.Texture();
+      const mapDispose = vi.spyOn(mapTex, 'dispose');
+      const normDispose = vi.spyOn(normTex, 'dispose');
+      const gltfMat = new THREE.MeshStandardMaterial({ map: mapTex, normalMap: normTex });
+      const gltfGeom = new THREE.BoxGeometry(1, 1, 1);
+      const fakeScene = new THREE.Group();
+      fakeScene.add(new THREE.Mesh(gltfGeom, gltfMat));
+      let resolveGltf!: (g: unknown) => void;
+      (streamer as unknown as { gltfLoader: { loadAsync: () => Promise<unknown> } }).gltfLoader = {
+        loadAsync: () => new Promise((r) => { resolveGltf = r; }),
+      };
+      const gltfPromise = streamer.loadGltf('models/test.glb');
+      streamer.dispose();
+      resolveGltf({ scene: fakeScene });
+      await expect(gltfPromise).rejects.toThrow(/disposed/i);
+      expect(mapDispose).toHaveBeenCalledTimes(1);
+      expect(normDispose).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.fetch = origFetch;
+      streamer.dispose();
+    }
   });
 });

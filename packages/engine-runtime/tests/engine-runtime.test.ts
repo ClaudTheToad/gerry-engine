@@ -20,10 +20,11 @@ describe('@3engine/engine-runtime isometric core & URL configuration', () => {
       quality: 'competitive-120hz',
       disablePostProcessing: false,
       disableHud: false,
+      noBoot: false,
     });
 
     expect(
-      parseEngineUrlFlags('?forceWebGL=1&forceModeB=true&forceSimd128=1&preset=high'),
+      parseEngineUrlFlags('?forceWebGL=1&forceModeB=true&forceSimd128=1&preset=high&noBoot=1'),
     ).toEqual({
       forceWebGL: true,
       forceModeB: true,
@@ -31,6 +32,7 @@ describe('@3engine/engine-runtime isometric core & URL configuration', () => {
       quality: 'high-60hz',
       disablePostProcessing: false,
       disableHud: false,
+      noBoot: true,
     });
   });
 
@@ -73,6 +75,7 @@ describe('@3engine/engine-runtime isometric core & URL configuration', () => {
     const caps = detectEngineHostCapabilities(mockIsolatedScope);
     expect(caps.crossOriginIsolated).toBe(true);
     expect(caps.supportsWebGPU).toBe(true);
+    expect(caps.supportsSimd128).toBe(true);
     expect(caps.supportsRelaxedSimd).toBe(true);
 
     const nonIsolatedScope = {
@@ -172,6 +175,14 @@ describe('@3engine/engine-runtime isometric core & URL configuration', () => {
     core.stepSingleFrame(0.016);
     expect(core.getMetricsSnapshot().memoryGrowCount).toBe(1);
     expect(renderSpy).toHaveBeenCalledTimes(4);
+
+    // Grow Wasm memory *during* sim_step_frame -> detected immediately on that SAME frame (zero 1-frame lag)!
+    fakeSim.sim_step_frame.mockImplementationOnce(() => {
+      wasmMem.grow(1);
+      return 0;
+    });
+    core.stepSingleFrame(0.016);
+    expect(core.getMetricsSnapshot().memoryGrowCount).toBe(2);
 
     await core.dispose();
     expect(disposeSpy).toHaveBeenCalledTimes(1);
@@ -373,6 +384,7 @@ describe('@3engine/engine-runtime isometric core & URL configuration', () => {
     expect(workerSrc).toContain('messageQueue');
     expect(workerSrc).toContain('sessionGeneration');
     expect(workerSrc).toContain("case 'TOGGLE_HUD'");
+    expect(workerSrc).toContain("case 'AUDIO_SUSPENDED'");
 
     // Dynamically import worker against globalThis worker scope (`workerSelf = globalThis`)
     const posted: unknown[] = [];
@@ -404,6 +416,212 @@ describe('@3engine/engine-runtime isometric core & URL configuration', () => {
     } finally {
       g.onmessage = prevOnMessage;
       g.postMessage = prevPostMessage;
+    }
+  });
+
+  it('fails fast before fetching Wasm when supportsWasmSimd128() is false', async () => {
+    const offscreenStub = {
+      width: 640,
+      height: 360,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getContext: () => null,
+    } as unknown as OffscreenCanvas;
+
+    const core = new EngineRuntimeCore({
+      canvas: offscreenStub,
+      width: 640,
+      height: 360,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      simWasmBaseUrl: 'http://127.0.0.1/wasm',
+      forceWebGL: true,
+    });
+
+    const validateSpy = vi.spyOn(WebAssembly, 'validate').mockReturnValue(false);
+    const origFetch = globalThis.fetch;
+    const fetchSpy = vi.fn();
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    try {
+      await expect(core.init()).rejects.toThrow(/SIMD128/i);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      validateSpy.mockRestore();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('fetches simulation Wasm at most once per URL (even on 404 or non-wasm MIME) and disposes renderer on partial init failure', async () => {
+    const offscreenStub = {
+      width: 640,
+      height: 360,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getContext: () => null,
+    } as unknown as OffscreenCanvas;
+
+    const simdWasmBytes = readFileSync(
+      resolve(import.meta.dirname, '../../abi/wasm/engine_sim_simd128.wasm'),
+    );
+
+    // 1. Non-`application/wasm` MIME response succeeds with exactly ONE fetch (no duplicate fallback fetch)
+    const coreOk = new EngineRuntimeCore({
+      canvas: offscreenStub,
+      width: 640,
+      height: 360,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      simWasmBaseUrl: 'http://127.0.0.1/wasm',
+      forceSimd128: true,
+      forceWebGL: true,
+    });
+
+    vi.spyOn(coreOk.renderer, 'init').mockResolvedValue('webgl2');
+    vi.spyOn(coreOk.renderer, 'renderFromWasm').mockReturnValue({
+      frameIndex: 0,
+      interpAlpha: 0,
+      visibleInstanceCount: 0,
+      activeBucketCount: 0,
+      bufferRebound: false,
+      uploadedBytes: 0,
+      activeWebGL2Rows: 0,
+      cameraPosition: [0, 7.5, 30],
+      cameraFar: 1000,
+      cameraQuat: [0, 0, 0, 1],
+    });
+    vi.spyOn(coreOk.renderer, 'dispose').mockResolvedValue(undefined);
+
+    const origFetch = globalThis.fetch;
+    const fetchSpy = vi.fn(async () => {
+      return new Response(simdWasmBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      });
+    });
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    try {
+      await coreOk.init();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await coreOk.dispose();
+    }
+
+    // 2. HTTP 404 on forced simd128 triggers exactly ONE fetch and disposes initialized renderer cleanly
+    const coreFail = new EngineRuntimeCore({
+      canvas: offscreenStub,
+      width: 640,
+      height: 360,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      simWasmBaseUrl: 'http://127.0.0.1/wasm',
+      forceSimd128: true,
+      forceWebGL: true,
+    });
+
+    vi.spyOn(coreFail.renderer, 'init').mockResolvedValue('webgl2');
+    const disposeFailSpy = vi.spyOn(coreFail.renderer, 'dispose').mockResolvedValue(undefined);
+    const fetch404Spy = vi.fn(async () => new Response(null, { status: 404, statusText: 'Not Found' }));
+    globalThis.fetch = fetch404Spy as unknown as typeof fetch;
+
+    try {
+      await expect(coreFail.init()).rejects.toThrow(/HTTP 404/);
+      expect(fetch404Spy).toHaveBeenCalledTimes(1);
+      expect(disposeFailSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('re-culls visible instances via sim_step_frame(0) when resized while paused', () => {
+    vi.useFakeTimers();
+    const offscreenStub = {
+      width: 640,
+      height: 360,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getContext: () => null,
+    } as unknown as OffscreenCanvas;
+
+    const core = new EngineRuntimeCore({
+      canvas: offscreenStub,
+      width: 640,
+      height: 360,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      forceWebGL: true,
+    });
+
+    const wasmMem = new WebAssembly.Memory({ initial: 2, maximum: 2 });
+    const fakeSim = {
+      memory: wasmMem,
+      sim_init: vi.fn(),
+      sim_input_ptr: () => 0,
+      sim_input_state_ptr: () => 0,
+      sim_render_header_ptr: () => 64,
+      sim_audio_outbox_ptr: () => 128,
+      sim_audio_outbox_len: () => 0,
+      sim_step_frame: vi.fn(() => 0),
+      sim_step: vi.fn(() => 0),
+      sim_set_camera_projection: vi.fn(),
+      sim_total_entity_count: () => 50_000,
+      sim_awake_body_count: () => 100,
+      sim_tick_count: () => 10,
+      sim_visible_instance_count: () => 12_345,
+      sim_active_bucket_count: () => 12,
+      sim_static_collider_ptr: () => 0,
+      sim_static_collider_count: () => 0,
+      sim_frame_arena_used_bytes: () => 0,
+      sim_last_acoustic_rays_cast: () => 0,
+    };
+
+    const internal = core as unknown as {
+      simExports: typeof fakeSim;
+      lastWasmBuffer: ArrayBufferLike;
+      lastWasmBytes: number;
+    };
+    internal.simExports = fakeSim;
+    internal.lastWasmBuffer = wasmMem.buffer;
+    internal.lastWasmBytes = wasmMem.buffer.byteLength;
+
+    const renderFromWasmSpy = vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      frameIndex: 2,
+      interpAlpha: 0,
+      visibleInstanceCount: 12_345,
+      activeBucketCount: 12,
+      bufferRebound: false,
+      uploadedBytes: 1024,
+      activeWebGL2Rows: 1,
+      cameraPosition: [0, 7.5, 30],
+      cameraFar: 1000,
+      cameraQuat: [0, 0, 0, 1],
+    });
+    const renderCurrentSpy = vi
+      .spyOn(core.renderer, 'renderCurrentScene')
+      .mockImplementation(() => {});
+
+    try {
+      core.setPaused(true);
+      core.startLoop();
+      vi.advanceTimersByTime(25);
+      expect(renderCurrentSpy).toHaveBeenCalledTimes(1);
+      expect(fakeSim.sim_step_frame).not.toHaveBeenCalled();
+
+      // Resize while paused -> updates Wasm projection, runs dt=0 frustum cull, and renders via renderFromWasm
+      core.resize(1920, 800, 1);
+      vi.advanceTimersByTime(25);
+
+      expect(fakeSim.sim_set_camera_projection).toHaveBeenCalled();
+      expect(fakeSim.sim_step_frame).toHaveBeenCalledWith(0);
+      expect(renderFromWasmSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      core.stopLoop();
+      vi.useRealTimers();
     }
   });
 });

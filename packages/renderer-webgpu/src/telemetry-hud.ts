@@ -317,9 +317,9 @@ export class ZeroGcTelemetryHud {
     this.hudCamera.bottom = 0;
     this.hudCamera.updateProjectionMatrix();
 
-    // Scale 256x64 bitmap 1.5x -> 384x96 top-left panel at 12px inset (positive Y up)
-    const panelW = 384;
-    const panelH = 96;
+    // Scale 256x64 bitmap up to 1.5x (384x96), clamping cleanly on narrow viewports (< 408px CSS)
+    const panelW = Math.min(384, Math.max(64, w - 24));
+    const panelH = panelW * 0.25;
     this.panelMesh.scale.set(panelW, panelH, 1);
     this.panelMesh.position.set(12 + panelW * 0.5, h - 12 - panelH * 0.5, 0);
 
@@ -498,8 +498,10 @@ export class ZeroGcTelemetryHud {
     const cssCoord = screenCoordinate.div(screenDPR);
     const cssViewport = screenSize.div(screenDPR);
 
-    // Top-left 384x96 telemetry panel at (12, 12)
-    const panelUv = cssCoord.sub(vec2(12.0, 12.0)).div(vec2(384.0, 96.0));
+    // Top-left 384x96 telemetry panel at (12, 12), clamped proportionally on narrow viewports (< 408px CSS)
+    const panelW = cssViewport.x.sub(float(24.0)).max(float(64.0)).min(float(384.0));
+    const panelH = panelW.mul(float(0.25));
+    const panelUv = cssCoord.sub(vec2(12.0, 12.0)).div(vec2(panelW, panelH));
     const inPanel = step(float(0.0), panelUv.x)
       .mul(step(panelUv.x, float(1.0)))
       .mul(step(float(0.0), panelUv.y))

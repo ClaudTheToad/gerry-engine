@@ -28,6 +28,7 @@ export interface EngineRendererOptions {
     message: string;
     reason: string | null;
   }) => void;
+  readonly onContextRestored?: (info: { api: string }) => void;
   readonly onError?: (info: {
     api: string;
     type: string;

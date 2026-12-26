@@ -77,12 +77,17 @@ export function createEmptyInputSnapshot(): InputSnapshot {
   };
 }
 
+export const INPUT_SOURCE_DEFAULT = 1 as const;
+export const INPUT_SOURCE_KEYBOARD = 1 as const;
+export const INPUT_SOURCE_MOUSE = 2 as const;
+export const INPUT_SOURCE_GAMEPAD = 4 as const;
+
 export interface InputTransport {
   readonly buffer: SharedArrayBuffer | ArrayBuffer;
   readonly byteOffset: number;
   readonly isShared: boolean;
-  pressAction(actionId: number, timestampUs: number): void;
-  releaseAction(actionId: number, timestampUs: number): void;
+  pressAction(actionId: number, timestampUs: number, sourceBit?: number): void;
+  releaseAction(actionId: number, timestampUs: number, sourceBit?: number): void;
   flushAllHeldActions(timestampUs: number): void;
   addMouseDelta(dxPx: number, dyPx: number, timestampUs?: number): void;
   addWheelDelta(wheelTicks: number, timestampUs?: number): void;
@@ -114,6 +119,7 @@ export class SabAtomicInputTransport implements InputTransport {
   public readonly isShared = true as const;
 
   private readonly views: InputBufferViews;
+  private readonly actionSourceMasks = new Uint8Array(64);
   private residualQ8X = 0;
   private residualQ8Y = 0;
   private residualQ8Wheel = 0;
@@ -129,8 +135,14 @@ export class SabAtomicInputTransport implements InputTransport {
     this.views = createInputBufferViews(this.buffer, byteOffset);
   }
 
-  public pressAction(actionId: number, timestampUs: number): void {
+  public pressAction(
+    actionId: number,
+    timestampUs: number,
+    sourceBit: number = INPUT_SOURCE_DEFAULT,
+  ): void {
     if (actionId < 0 || actionId >= 64) return;
+    this.actionSourceMasks[actionId] =
+      (this.actionSourceMasks[actionId] ?? 0) | (sourceBit & 0xff);
     const bit = ACTION_BIT_MASKS[actionId]!;
     const u64 = this.views.u64;
     Atomics.or(u64, INPUT_U64_INDEX.buttonsHeld, bit);
@@ -138,8 +150,19 @@ export class SabAtomicInputTransport implements InputTransport {
     storeTimestampUsAtomic(u64, timestampUs);
   }
 
-  public releaseAction(actionId: number, timestampUs: number): void {
+  public releaseAction(
+    actionId: number,
+    timestampUs: number,
+    sourceBit: number = INPUT_SOURCE_DEFAULT,
+  ): void {
     if (actionId < 0 || actionId >= 64) return;
+    const prevMask = this.actionSourceMasks[actionId] ?? 0;
+    const nextMask = prevMask & ~(sourceBit & 0xff);
+    this.actionSourceMasks[actionId] = nextMask;
+    if (nextMask !== 0) {
+      // Another input device/source still holds this action — keep `buttonsHeld` set.
+      return;
+    }
     const bit = ACTION_BIT_MASKS[actionId]!;
     const invBit = ACTION_INV_BIT_MASKS[actionId]!;
     const u64 = this.views.u64;
@@ -150,10 +173,18 @@ export class SabAtomicInputTransport implements InputTransport {
 
   public flushAllHeldActions(timestampUs: number): void {
     const u64 = this.views.u64;
+    const i32 = this.views.i32;
+    this.actionSourceMasks.fill(0);
     const previouslyHeld = Atomics.exchange(u64, INPUT_U64_INDEX.buttonsHeld, 0n);
     if (previouslyHeld !== 0n) {
       Atomics.or(u64, INPUT_U64_INDEX.buttonsReleasedLatch, previouslyHeld);
     }
+    Atomics.store(i32, INPUT_I32_INDEX.mouseDxAccum, 0);
+    Atomics.store(i32, INPUT_I32_INDEX.mouseDyAccum, 0);
+    Atomics.store(i32, INPUT_I32_INDEX.wheelAccum, 0);
+    Atomics.store(i32, INPUT_I32_INDEX.gamepadAxesWord0, 0);
+    Atomics.store(i32, INPUT_I32_INDEX.gamepadAxesWord1, 0);
+    Atomics.store(i32, INPUT_I32_INDEX.gamepadAxesWord2, 0);
     this.residualQ8X = 0;
     this.residualQ8Y = 0;
     this.residualQ8Wheel = 0;
@@ -404,6 +435,7 @@ export class LocalBufferInputTransport implements InputTransport {
   public readonly isShared = false as const;
 
   private readonly views: InputBufferViews;
+  private readonly actionSourceMasks = new Uint8Array(64);
   private residualQ8X = 0;
   private residualQ8Y = 0;
   private residualQ8Wheel = 0;
@@ -419,8 +451,14 @@ export class LocalBufferInputTransport implements InputTransport {
     this.views = createInputBufferViews(this.buffer, byteOffset);
   }
 
-  public pressAction(actionId: number, timestampUs: number): void {
+  public pressAction(
+    actionId: number,
+    timestampUs: number,
+    sourceBit: number = INPUT_SOURCE_DEFAULT,
+  ): void {
     if (actionId < 0 || actionId >= 64) return;
+    this.actionSourceMasks[actionId] =
+      (this.actionSourceMasks[actionId] ?? 0) | (sourceBit & 0xff);
     const bit = ACTION_BIT_MASKS[actionId]!;
     const u64 = this.views.u64;
     u64[INPUT_U64_INDEX.buttonsHeld] = (u64[INPUT_U64_INDEX.buttonsHeld] ?? 0n) | bit;
@@ -429,8 +467,18 @@ export class LocalBufferInputTransport implements InputTransport {
     storeTimestampUsLocal(this.views.u32, timestampUs);
   }
 
-  public releaseAction(actionId: number, timestampUs: number): void {
+  public releaseAction(
+    actionId: number,
+    timestampUs: number,
+    sourceBit: number = INPUT_SOURCE_DEFAULT,
+  ): void {
     if (actionId < 0 || actionId >= 64) return;
+    const prevMask = this.actionSourceMasks[actionId] ?? 0;
+    const nextMask = prevMask & ~(sourceBit & 0xff);
+    this.actionSourceMasks[actionId] = nextMask;
+    if (nextMask !== 0) {
+      return;
+    }
     const bit = ACTION_BIT_MASKS[actionId]!;
     const invBit = ACTION_INV_BIT_MASKS[actionId]!;
     const u64 = this.views.u64;
@@ -442,12 +490,20 @@ export class LocalBufferInputTransport implements InputTransport {
 
   public flushAllHeldActions(timestampUs: number): void {
     const u64 = this.views.u64;
+    const i32 = this.views.i32;
+    this.actionSourceMasks.fill(0);
     const previouslyHeld = u64[INPUT_U64_INDEX.buttonsHeld] ?? 0n;
     u64[INPUT_U64_INDEX.buttonsHeld] = 0n;
     if (previouslyHeld !== 0n) {
       u64[INPUT_U64_INDEX.buttonsReleasedLatch] =
         (u64[INPUT_U64_INDEX.buttonsReleasedLatch] ?? 0n) | previouslyHeld;
     }
+    i32[INPUT_I32_INDEX.mouseDxAccum] = 0;
+    i32[INPUT_I32_INDEX.mouseDyAccum] = 0;
+    i32[INPUT_I32_INDEX.wheelAccum] = 0;
+    i32[INPUT_I32_INDEX.gamepadAxesWord0] = 0;
+    i32[INPUT_I32_INDEX.gamepadAxesWord1] = 0;
+    i32[INPUT_I32_INDEX.gamepadAxesWord2] = 0;
     this.residualQ8X = 0;
     this.residualQ8Y = 0;
     this.residualQ8Wheel = 0;

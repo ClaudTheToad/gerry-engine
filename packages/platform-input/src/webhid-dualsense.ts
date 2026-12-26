@@ -108,7 +108,10 @@ export class WebHidDualSenseModule {
         ],
       });
       const target = devices[0];
-      if (!target) return false;
+      if (!target) {
+        // User cancelled the device chooser: preserve existing active connection status!
+        return this.isConnected();
+      }
 
       // Close prior open HIDDevice handle to prevent device leaks on reconnect
       if (this.device && this.device !== target && this.device.opened) {
@@ -133,8 +136,9 @@ export class WebHidDualSenseModule {
       if (!this.isConnected()) {
         this.device = null;
         this.transport.updateStatusFlag(INPUT_STATUS_WEBHID_ACTIVE, false);
+        return false;
       }
-      return false;
+      return true;
     }
   }
 

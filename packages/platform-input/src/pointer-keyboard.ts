@@ -5,7 +5,23 @@ import {
   InputAction,
 } from '@3engine/abi';
 import { KeybindRegistry } from './keybinds';
-import type { InputTransport } from './transport';
+import {
+  INPUT_SOURCE_KEYBOARD,
+  INPUT_SOURCE_MOUSE,
+  type InputTransport,
+} from './transport';
+
+const MODAL_INTERACTIVE_TAGS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'A']);
+const MODAL_NAV_CODES = new Set([
+  'Tab',
+  'Enter',
+  'NumpadEnter',
+  'Space',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+]);
 
 export interface CoalescedPointerLike {
   readonly movementX: number;
@@ -26,6 +42,7 @@ export interface KeyboardEventLike {
   readonly code: string;
   readonly repeat: boolean;
   readonly timeStamp?: number;
+  readonly target?: EventTarget | null;
   preventDefault?: () => void;
 }
 
@@ -77,6 +94,10 @@ export class PointerKeyboardController {
   private uiCaptured = false;
   private pointerLocked = false;
   private primaryButtonHeld = false;
+  private readonly heldCodeToAction = new Map<string, number>();
+  private readonly heldButtonToAction = new Map<number, number>();
+  private readonly keyboardActionRefCount = new Uint8Array(64);
+  private readonly mouseActionRefCount = new Uint8Array(64);
   private attachedWindow: Window | null = null;
   private attachedTarget: HTMLElement | null = null;
 
@@ -107,6 +128,7 @@ export class PointerKeyboardController {
     this.pointerLocked = locked;
     this.transport.updateStatusFlag(INPUT_STATUS_POINTER_LOCKED, locked);
     if (!locked) {
+      this.clearLocalHeldState();
       this.transport.updateStatusFlag(INPUT_STATUS_UNADJUSTED_MOVEMENT, false);
       this.transport.flushAllHeldActions(this.nowUs());
       if (wasLocked && !this.uiCaptured) {
@@ -142,11 +164,19 @@ export class PointerKeyboardController {
     return this.attachedWindow?.document ?? (typeof document !== 'undefined' ? document : null);
   }
 
+  private clearLocalHeldState(): void {
+    this.primaryButtonHeld = false;
+    this.heldCodeToAction.clear();
+    this.heldButtonToAction.clear();
+    this.keyboardActionRefCount.fill(0);
+    this.mouseActionRefCount.fill(0);
+  }
+
   public setUiInputCaptured(captured: boolean): void {
     if (this.uiCaptured === captured) return;
     this.uiCaptured = captured;
     if (captured) {
-      this.primaryButtonHeld = false;
+      this.clearLocalHeldState();
       this.transport.flushAllHeldActions(this.nowUs());
     }
   }
@@ -165,6 +195,10 @@ export class PointerKeyboardController {
     this.attachedTarget = targetElement;
     this.pointerLocked = win.document.pointerLockElement === targetElement;
     this.transport.updateStatusFlag(INPUT_STATUS_POINTER_LOCKED, this.pointerLocked);
+    const hasFocusFn = win.document.hasFocus;
+    const isFocused =
+      !win.document.hidden && (typeof hasFocusFn === 'function' ? hasFocusFn.call(win.document) : true);
+    this.transport.updateStatusFlag(INPUT_STATUS_WINDOW_FOCUSED, isFocused);
 
     win.addEventListener('keydown', this.boundKeyDown);
     win.addEventListener('keyup', this.boundKeyUp);
@@ -202,7 +236,7 @@ export class PointerKeyboardController {
       this.attachedTarget.removeEventListener('contextmenu', this.boundContextMenu);
     }
     this.pointerLocked = false;
-    this.primaryButtonHeld = false;
+    this.clearLocalHeldState();
     this.attachedWindow = null;
     this.attachedTarget = null;
   }
@@ -330,17 +364,29 @@ export class PointerKeyboardController {
     return { locked: fallbackLocked, unadjustedMovement: false };
   }
 
+  private isInteractiveUiTarget(target: EventTarget | null | undefined): boolean {
+    if (!target || typeof target !== 'object') return false;
+    const tag = (target as { tagName?: string }).tagName;
+    return typeof tag === 'string' && MODAL_INTERACTIVE_TAGS.has(tag.toUpperCase());
+  }
+
   public handleKeyDown(e: KeyboardEventLike): void {
     if (e.repeat) return;
     const actionId = this.keybinds.resolveCode(e.code);
     if (actionId === undefined) return;
 
     if (actionId === InputAction.PauseMenu && this.onPauseToggleRequested) {
+      if (this.uiCaptured && this.isInteractiveUiTarget(e.target) && MODAL_NAV_CODES.has(e.code)) {
+        return;
+      }
       e.preventDefault?.();
       this.onPauseToggleRequested();
       return;
     }
     if (actionId === InputAction.DebugOverlay && this.onDebugOverlayToggleRequested) {
+      if (this.uiCaptured && this.isInteractiveUiTarget(e.target) && MODAL_NAV_CODES.has(e.code)) {
+        return;
+      }
       e.preventDefault?.();
       this.onDebugOverlayToggleRequested();
       return;
@@ -357,16 +403,44 @@ export class PointerKeyboardController {
     ) {
       e.preventDefault?.();
     }
-    this.transport.pressAction(actionId, this.eventTimeUs(e.timeStamp));
+
+    if (actionId >= 0 && actionId < 64) {
+      if (this.heldCodeToAction.has(e.code)) return;
+      this.heldCodeToAction.set(e.code, actionId);
+      const prev = this.keyboardActionRefCount[actionId] ?? 0;
+      this.keyboardActionRefCount[actionId] = Math.min(255, prev + 1);
+      if (prev === 0) {
+        this.transport.pressAction(actionId, this.eventTimeUs(e.timeStamp), INPUT_SOURCE_KEYBOARD);
+      }
+    }
   }
 
   public handleKeyUp(e: KeyboardEventLike): void {
+    const recordedAction = this.heldCodeToAction.get(e.code);
+    if (recordedAction !== undefined) {
+      this.heldCodeToAction.delete(e.code);
+      const prev = this.keyboardActionRefCount[recordedAction] ?? 0;
+      const next = prev > 0 ? prev - 1 : 0;
+      this.keyboardActionRefCount[recordedAction] = next;
+      if (!this.uiCaptured && next === 0) {
+        this.transport.releaseAction(
+          recordedAction,
+          this.eventTimeUs(e.timeStamp),
+          INPUT_SOURCE_KEYBOARD,
+        );
+      }
+      return;
+    }
+
     const actionId = this.keybinds.resolveCode(e.code);
     if (actionId === undefined) return;
     if (actionId === InputAction.PauseMenu && this.onPauseToggleRequested) return;
     if (actionId === InputAction.DebugOverlay && this.onDebugOverlayToggleRequested) return;
     if (this.uiCaptured) return;
-    this.transport.releaseAction(actionId, this.eventTimeUs(e.timeStamp));
+    if (actionId >= 0 && actionId < 64 && (this.keyboardActionRefCount[actionId] ?? 0) > 0) {
+      return;
+    }
+    this.transport.releaseAction(actionId, this.eventTimeUs(e.timeStamp), INPUT_SOURCE_KEYBOARD);
   }
 
   public handlePointerDown(e: PointerEventLike): void {
@@ -375,29 +449,82 @@ export class PointerKeyboardController {
       this.primaryButtonHeld = true;
     }
     const actionId = this.keybinds.resolveMouseButton(e.button);
-    if (actionId === undefined) return;
-    this.transport.pressAction(actionId, this.eventTimeUs(e.timeStamp));
+    if (actionId === undefined || actionId < 0 || actionId >= 64) return;
+    if (this.heldButtonToAction.has(e.button)) return;
+    this.heldButtonToAction.set(e.button, actionId);
+    const prev = this.mouseActionRefCount[actionId] ?? 0;
+    this.mouseActionRefCount[actionId] = Math.min(255, prev + 1);
+    if (prev === 0) {
+      this.transport.pressAction(actionId, this.eventTimeUs(e.timeStamp), INPUT_SOURCE_MOUSE);
+    }
   }
 
   public handlePointerUp(e: PointerEventLike): void {
     if (e.button === 0) {
       this.primaryButtonHeld = false;
     }
+    const recordedAction = this.heldButtonToAction.get(e.button);
+    if (recordedAction !== undefined) {
+      this.heldButtonToAction.delete(e.button);
+      const prev = this.mouseActionRefCount[recordedAction] ?? 0;
+      const next = prev > 0 ? prev - 1 : 0;
+      this.mouseActionRefCount[recordedAction] = next;
+      if (!this.uiCaptured && next === 0) {
+        this.transport.releaseAction(
+          recordedAction,
+          this.eventTimeUs(e.timeStamp),
+          INPUT_SOURCE_MOUSE,
+        );
+      }
+      return;
+    }
     if (this.uiCaptured) return;
     const actionId = this.keybinds.resolveMouseButton(e.button);
     if (actionId === undefined) return;
-    this.transport.releaseAction(actionId, this.eventTimeUs(e.timeStamp));
+    if (actionId >= 0 && actionId < 64 && (this.mouseActionRefCount[actionId] ?? 0) > 0) {
+      return;
+    }
+    this.transport.releaseAction(actionId, this.eventTimeUs(e.timeStamp), INPUT_SOURCE_MOUSE);
   }
 
   public handlePointerCancel(e: PointerEventLike): void {
     this.primaryButtonHeld = false;
-    if (this.uiCaptured) return;
     const ts = this.eventTimeUs(e.timeStamp);
+    const recordedAction = this.heldButtonToAction.get(e.button);
+    if (recordedAction !== undefined) {
+      this.heldButtonToAction.delete(e.button);
+      const prev = this.mouseActionRefCount[recordedAction] ?? 0;
+      const next = prev > 0 ? prev - 1 : 0;
+      this.mouseActionRefCount[recordedAction] = next;
+      if (!this.uiCaptured && next === 0) {
+        this.transport.releaseAction(recordedAction, ts, INPUT_SOURCE_MOUSE);
+      }
+      return;
+    }
+
+    // W3C Pointer Events typically fire `pointercancel` with `button === -1` and no subsequent `pointerup`.
+    // Drain all tracked held mouse buttons so `heldButtonToAction` never deadlocks future clicks.
+    if (this.heldButtonToAction.size > 0) {
+      const actionsToRelease = new Set<number>();
+      for (const actionId of this.heldButtonToAction.values()) {
+        actionsToRelease.add(actionId);
+      }
+      this.heldButtonToAction.clear();
+      this.mouseActionRefCount.fill(0);
+      if (!this.uiCaptured) {
+        for (const actionId of actionsToRelease) {
+          this.transport.releaseAction(actionId, ts, INPUT_SOURCE_MOUSE);
+        }
+      }
+      return;
+    }
+
+    if (this.uiCaptured) return;
     const actionId = this.keybinds.resolveMouseButton(e.button);
     if (actionId !== undefined) {
-      this.transport.releaseAction(actionId, ts);
+      this.transport.releaseAction(actionId, ts, INPUT_SOURCE_MOUSE);
     } else {
-      this.transport.releaseAction(InputAction.PrimaryFire, ts);
+      this.transport.releaseAction(InputAction.PrimaryFire, ts, INPUT_SOURCE_MOUSE);
     }
   }
 
@@ -452,7 +579,7 @@ export class PointerKeyboardController {
   }
 
   public handleFocusLost(): void {
-    this.primaryButtonHeld = false;
+    this.clearLocalHeldState();
     this.transport.updateStatusFlag(INPUT_STATUS_WINDOW_FOCUSED, false);
     this.transport.flushAllHeldActions(this.nowUs());
   }

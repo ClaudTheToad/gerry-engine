@@ -101,6 +101,10 @@ export class EnginePostPipeline {
     return this.fxaaEnabled;
   }
 
+  public get isBloomEnabled(): boolean {
+    return this.bloomNode !== null;
+  }
+
   /** Mutates bloom uniforms in-place with zero shader recompilation or object allocation. */
   public setBloomParameters(strength: number, radius: number, threshold: number): void {
     if (!this.bloomNode) return;

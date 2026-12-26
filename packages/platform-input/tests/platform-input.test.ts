@@ -393,15 +393,17 @@ describe('Gate 0.1 — Platform Input Sub-Frame Latching, 100k Coalesced Q24.8 &
       sendReport: vi.fn().mockResolvedValue(undefined),
     };
 
-    let disconnectListener: ((ev: { device?: typeof dev1 }) => void) | null = null;
+    const disconnectRef: { listener: ((ev: { device?: typeof dev1 }) => void) | null } = {
+      listener: null,
+    };
     let callCount = 0;
     const hid = new WebHidDualSenseModule(transport, {
       requestDevice: async () => (++callCount === 1 ? [dev1] : [dev2]),
       addEventListener: (_t, fn) => {
-        disconnectListener = fn as typeof disconnectListener;
+        disconnectRef.listener = fn as (ev: { device?: typeof dev1 }) => void;
       },
       removeEventListener: () => {
-        disconnectListener = null;
+        disconnectRef.listener = null;
       },
     });
 
@@ -410,7 +412,7 @@ describe('Gate 0.1 — Platform Input Sub-Frame Latching, 100k Coalesced Q24.8 &
     expect(close1).toHaveBeenCalledOnce();
 
     // Simulate physical USB disconnect -> clears INPUT_STATUS_WEBHID_ACTIVE
-    disconnectListener?.({ device: dev2 });
+    disconnectRef.listener?.({ device: dev2 });
     const snap = transport.drainToSnapshot();
     expect((snap.statusFlags & INPUT_STATUS_WEBHID_ACTIVE) !== 0).toBe(false);
     await hid.disconnect();
@@ -626,7 +628,7 @@ describe('Gate 0.1 — Platform Input Sub-Frame Latching, 100k Coalesced Q24.8 &
 
     // 4. WebHidDualSenseModule invokes onDisconnect & rejects Bluetooth collections lacking Output Report 0x02
     const onDisconnect = vi.fn();
-    let disconnectCb: ((ev: { device?: unknown }) => void) | null = null;
+    const disconnectCbRef: { fn: ((ev: { device?: unknown }) => void) | null } = { fn: null };
     const sendReport = vi.fn().mockResolvedValue(undefined);
     const btDevice = {
       opened: false,
@@ -647,10 +649,10 @@ describe('Gate 0.1 — Platform Input Sub-Frame Latching, 100k Coalesced Q24.8 &
       {
         requestDevice: async () => [btDevice],
         addEventListener: (_t, fn) => {
-          disconnectCb = fn as typeof disconnectCb;
+          disconnectCbRef.fn = fn as (ev: { device?: unknown }) => void;
         },
         removeEventListener: () => {
-          disconnectCb = null;
+          disconnectCbRef.fn = null;
         },
       },
       { onDisconnect },
@@ -664,8 +666,145 @@ describe('Gate 0.1 — Platform Input Sub-Frame Latching, 100k Coalesced Q24.8 &
     ).toBe(false);
     expect(sendReport).not.toHaveBeenCalled();
 
-    disconnectCb?.({ device: btDevice });
+    disconnectCbRef.fn?.({ device: btDevice });
     expect(onDisconnect).toHaveBeenCalledOnce();
     await btHid.disconnect();
+  });
+
+  it('zeroes gamepad axes & mouse deltas on flushAllHeldActions, ref-counts multi-binding/multi-device holds, syncs focus, gates unfocused gamepad & preserves WebHID on cancelled re-pair', async () => {
+    // 1. flushAllHeldActions clears gamepadAxesWord0..2 and mouse/wheel accumulators on both Mode A & Mode B
+    for (const transport of [new SabAtomicInputTransport(), new LocalBufferInputTransport()]) {
+      transport.addMouseDelta(42.5, -18.25, 1000);
+      transport.addWheelDelta(3.0, 1000);
+      transport.writeGamepadAxes(0.85, -0.75, 0.9, -0.5, 0.8, 1.0);
+      transport.pressAction(InputAction.MoveForward, 1000);
+      transport.flushAllHeldActions(2000);
+      const snap = transport.drainToSnapshot();
+      expect(snap.buttonsHeld).toBe(0n);
+      expect(snap.mouseDxPx).toBe(0);
+      expect(snap.mouseDyPx).toBe(0);
+      expect(snap.wheelTicks).toBe(0);
+      expect(snap.gamepadAxes).toEqual([0, 0, 0, 0, 0, 0]);
+    }
+
+    // 2. Multi-binding & multi-device ref-counting: releasing ArrowUp while KeyW is held keeps MoveForward held,
+    //    and releasing Gamepad A while Space is held keeps Jump held!
+    const transport = new SabAtomicInputTransport();
+    const pk = new PointerKeyboardController({ transport });
+    pk.handleKeyDown({ code: 'KeyW', repeat: false, timeStamp: 1 });
+    pk.handleKeyDown({ code: 'ArrowUp', repeat: false, timeStamp: 2 });
+    transport.drainToSnapshot();
+
+    pk.handleKeyUp({ code: 'ArrowUp', repeat: false, timeStamp: 3 });
+    let snap = transport.drainToSnapshot();
+    const fwdBit = 1n << BigInt(InputAction.MoveForward);
+    expect(snap.buttonsHeld & fwdBit).toBe(fwdBit);
+    expect(snap.buttonsReleasedLatch & fwdBit).toBe(0n);
+
+    pk.handleKeyUp({ code: 'KeyW', repeat: false, timeStamp: 4 });
+    snap = transport.drainToSnapshot();
+    expect(snap.buttonsHeld & fwdBit).toBe(0n);
+    expect(snap.buttonsReleasedLatch & fwdBit).toBe(fwdBit);
+
+    // Cross-device: Space (keyboard) + Gamepad A (gamepad) both hold Jump
+    let gpJumpDown = true;
+    const gp = new GamepadPoller({
+      transport,
+      getGamepads: () => [
+        {
+          index: 0,
+          connected: true,
+          axes: [0.9, 0, 0, 0],
+          buttons: Array.from({ length: 16 }, (_, idx) => ({
+            pressed: idx === 0 && gpJumpDown,
+            value: idx === 0 && gpJumpDown ? 1 : 0,
+          })),
+        },
+      ],
+    });
+    pk.handleKeyDown({ code: 'Space', repeat: false, timeStamp: 10 });
+    gp.poll(false, true);
+    transport.drainToSnapshot();
+
+    // Release Gamepad A while Space stays held -> Jump MUST stay held!
+    gpJumpDown = false;
+    gp.poll(false, true);
+    const jumpBit = 1n << BigInt(InputAction.Jump);
+    snap = transport.drainToSnapshot();
+    expect(snap.buttonsHeld & jumpBit).toBe(jumpBit);
+
+    // Unfocused window suppresses gamepad sticks & buttons
+    gpJumpDown = true;
+    gp.poll(false, false);
+    snap = transport.drainToSnapshot();
+    expect(snap.gamepadAxes).toEqual([0, 0, 0, 0, 0, 0]);
+
+    // Release Space -> Jump finally releases
+    pk.handleKeyUp({ code: 'Space', repeat: false, timeStamp: 12 });
+    snap = transport.drainToSnapshot();
+    expect(snap.buttonsHeld & jumpBit).toBe(0n);
+    expect(snap.buttonsReleasedLatch & jumpBit).toBe(jumpBit);
+
+    // 3. attach() syncs INPUT_STATUS_WINDOW_FOCUSED from document.hasFocus() / document.hidden
+    const unfocusedDoc = {
+      hidden: false,
+      pointerLockElement: null,
+      hasFocus: () => false,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    const mockWin = {
+      document: unfocusedDoc,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as Window;
+    const mockEl = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as HTMLElement;
+    pk.attach(mockWin, mockEl);
+    snap = transport.drainToSnapshot();
+    expect((snap.statusFlags & INPUT_STATUS_WINDOW_FOCUSED) !== 0).toBe(false);
+    pk.detach();
+
+    // 4. W3C pointercancel({ button: -1 }) drains tracked heldButtonToAction so subsequent pointerdown(0) still fires!
+    pk.handlePointerDown({ button: 0, movementX: 0, movementY: 0, timeStamp: 20 });
+    transport.drainToSnapshot();
+    pk.handlePointerCancel({ button: -1, movementX: 0, movementY: 0, timeStamp: 21 });
+    const fireBit = 1n << BigInt(InputAction.PrimaryFire);
+    snap = transport.drainToSnapshot();
+    expect(snap.buttonsHeld & fireBit).toBe(0n);
+    expect(snap.buttonsReleasedLatch & fireBit).toBe(fireBit);
+
+    pk.handlePointerDown({ button: 0, movementX: 0, movementY: 0, timeStamp: 22 });
+    snap = transport.drainToSnapshot();
+    expect(snap.buttonsHeld & fireBit).toBe(fireBit);
+    expect(snap.buttonsPressedLatch & fireBit).toBe(fireBit);
+    pk.handlePointerUp({ button: 0, movementX: 0, movementY: 0, timeStamp: 23 });
+    transport.drainToSnapshot();
+
+    // 5. WebHidDualSenseModule preserves true status when re-pair chooser is cancelled while already connected
+    const activeDev = {
+      opened: false,
+      vendorId: SONY_VENDOR_ID,
+      productId: DUALSENSE_PRODUCT_ID,
+      productName: 'DualSense Connected',
+      open: async () => {
+        activeDev.opened = true;
+      },
+      close: async () => {
+        activeDev.opened = false;
+      },
+      sendReport: vi.fn().mockResolvedValue(undefined),
+    };
+    let reqCalls = 0;
+    const hid = new WebHidDualSenseModule(transport, {
+      requestDevice: async () => (++reqCalls === 1 ? [activeDev] : []),
+    });
+    expect(await hid.requestAndConnect()).toBe(true);
+    // Second requestDevice returns [] (user pressed Cancel) -> MUST return true (still connected!)
+    expect(await hid.requestAndConnect()).toBe(true);
+    expect(hid.isConnected()).toBe(true);
+    await hid.disconnect();
   });
 });

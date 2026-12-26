@@ -9,23 +9,25 @@ const EXPECTED_WASM_FILES = [
 ];
 
 /**
- * Strict production Content-Security-Policy (zero `eval`, zero `blob:` scripts/workers).
+ * Strict production Content-Security-Policy (zero `eval`, zero `blob:` workers, zero `'unsafe-inline'` styles).
  * Allows `'wasm-unsafe-eval'` for `WebAssembly.compileStreaming` / `instantiateStreaming`.
  */
 export const ENGINE_CSP_HEADER =
-  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self';";
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self';";
 
 /**
  * Development Content-Security-Policy extending `connect-src` ONLY with loopback WebSocket HMR.
  */
 export const ENGINE_DEV_CSP_HEADER =
-  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:*;";
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self';";
 
 export function applySecurityAndIsolationHeaders(res, isDev = false) {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('Content-Security-Policy', isDev ? ENGINE_DEV_CSP_HEADER : ENGINE_CSP_HEADER);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
 }
 
 /**
@@ -124,15 +126,26 @@ export function createEngineVitePlugins(options) {
     },
     closeBundle() {
       if (!resolvedOutDir) return;
+      const allowMissing = process.env.ENGINE_ALLOW_MISSING_WASM === '1';
       if (!existsSync(wasmDir)) {
-        this.warn("packages/abi/wasm/ not found. Run 'pnpm build:wasm' before building.");
+        const msg = "packages/abi/wasm/ not found. Run 'pnpm build:wasm' before building.";
+        if (allowMissing) {
+          this.warn(msg);
+          return;
+        }
+        this.error(msg);
         return;
       }
       const present = readdirSync(wasmDir).filter((name) => name.endsWith('.wasm'));
       const presentSet = new Set(present);
-      for (const expected of EXPECTED_WASM_FILES) {
-        if (!presentSet.has(expected)) {
-          this.warn(`Missing ${expected} in packages/abi/wasm/. Run 'pnpm build:wasm'.`);
+      const missing = EXPECTED_WASM_FILES.filter((expected) => !presentSet.has(expected));
+      if (missing.length > 0) {
+        const msg = `Missing required Wasm binaries in packages/abi/wasm/: ${missing.join(', ')}. Run 'pnpm build:wasm' first.`;
+        if (allowMissing) {
+          this.warn(msg);
+        } else {
+          this.error(msg);
+          return;
         }
       }
       const dstDir = resolve(resolvedOutDir, 'wasm');
@@ -145,5 +158,26 @@ export function createEngineVitePlugins(options) {
     },
   };
 
-  return [isolationPlugin, sharedWasmPlugin];
+  // Expose Three.js's UMD `basis_transcoder.js` as a clean ES default export so static
+  // `{ type: 'module' }` KTX2 transcoder workers run with zero Blob URLs in both dev and build.
+  const basisEsmShimPlugin = {
+    name: `${prefix}-basis-esm-shim`,
+    transform(code, id) {
+      const cleanId = id.split('?')[0] ?? '';
+      if (
+        cleanId.endsWith('/libs/basis/basis_transcoder.js') ||
+        cleanId.endsWith('\\libs\\basis\\basis_transcoder.js')
+      ) {
+        if (!code.includes('export default')) {
+          return {
+            code: `${code}\nexport default BASIS;\n`,
+            map: null,
+          };
+        }
+      }
+      return null;
+    },
+  };
+
+  return [isolationPlugin, sharedWasmPlugin, basisEsmShimPlugin];
 }

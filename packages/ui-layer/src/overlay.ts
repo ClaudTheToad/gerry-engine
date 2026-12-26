@@ -1,6 +1,8 @@
-import { AudioBusId, type InputActionId } from '@3engine/abi';
+import { AudioBusId, InputAction, type InputActionId } from '@3engine/abi';
 import type { KeybindRegistry } from '@3engine/platform-input';
 import { TIER1_COMPOSITOR_CSS } from './styles';
+
+const RESERVED_MODAL_NAV_CODES = new Set(['Tab', 'Enter', 'NumpadEnter', 'Space']);
 
 export interface PlatformStatusSummary {
   readonly graphicsBackend: 'webgpu' | 'webgl2';
@@ -15,6 +17,8 @@ export interface EngineUiOverlayOptions {
   readonly keybinds: KeybindRegistry;
   readonly initialStatus?: PlatformStatusSummary;
   readonly initialPaused?: boolean;
+  /** Optional CSP nonce applied only if falling back to a `<style>` element when constructable `CSSStyleSheet` is unavailable. */
+  readonly cspNonce?: string;
   readonly onPauseChange?: (paused: boolean) => void;
   readonly onAudioBusGainChange?: (busId: number, linearGain: number) => void;
   readonly onConnectWebHidRequested?: () => Promise<boolean>;
@@ -27,6 +31,7 @@ interface BusControlEntry {
 }
 
 const AUDIO_BUS_CONTROLS: readonly BusControlEntry[] = [
+  { busId: AudioBusId.Master, label: 'Master Volume', defaultGain: 1.0 },
   { busId: AudioBusId.Dialogue, label: 'Dialogue (P0)', defaultGain: 1.0 },
   { busId: AudioBusId.Critical, label: 'Critical Cues (P1)', defaultGain: 1.0 },
   { busId: AudioBusId.Combat, label: 'Combat SFX (P2)', defaultGain: 0.9 },
@@ -35,7 +40,12 @@ const AUDIO_BUS_CONTROLS: readonly BusControlEntry[] = [
 ];
 
 const STYLE_ELEMENT_ID = 'e3-tier1-ui-styles';
-const DOCUMENT_STYLE_REF_COUNTS = new WeakMap<Document, number>();
+interface DocumentStyleRecord {
+  count: number;
+  sheet?: CSSStyleSheet;
+  styleEl?: HTMLStyleElement;
+}
+const DOCUMENT_STYLE_RECORDS = new WeakMap<Document, DocumentStyleRecord>();
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -60,6 +70,7 @@ export class EngineUiOverlay {
   private readonly onPauseChange?: (paused: boolean) => void;
   private readonly onAudioBusGainChange?: (busId: number, linearGain: number) => void;
   private readonly onConnectWebHidRequested?: () => Promise<boolean>;
+  private readonly cspNonce?: string;
 
   private paused = false;
   private disposed = false;
@@ -76,11 +87,18 @@ export class EngineUiOverlay {
     const targetActionId = this.listeningActionId;
     const binding = this.keybinds.listBindings().find((b) => b.actionId === targetActionId);
     const label = binding?.label ?? `Action ${targetActionId}`;
-    if (e.code !== 'Escape') {
+    if (e.code === 'Escape') {
+      this.announceLiveStatus(`Keybind remap for ${label} cancelled.`);
+    } else if (
+      (targetActionId === InputAction.PauseMenu || targetActionId === InputAction.DebugOverlay) &&
+      RESERVED_MODAL_NAV_CODES.has(e.code)
+    ) {
+      this.announceLiveStatus(
+        `${e.code} is reserved for dialog navigation and cannot be bound to ${label}.`,
+      );
+    } else {
       this.keybinds.rebindActionPrimary(targetActionId, e.code);
       this.announceLiveStatus(`Bound ${label} to ${e.code}.`);
-    } else {
-      this.announceLiveStatus(`Keybind remap for ${label} cancelled.`);
     }
     this.listeningActionId = null;
     this.doc.defaultView?.removeEventListener('keydown', this.boundRemapKeyListener, true);
@@ -127,6 +145,7 @@ export class EngineUiOverlay {
     this.onPauseChange = options.onPauseChange;
     this.onAudioBusGainChange = options.onAudioBusGainChange;
     this.onConnectWebHidRequested = options.onConnectWebHidRequested;
+    this.cspNonce = options.cspNonce;
     this.status = options.initialStatus ?? {
       graphicsBackend: 'webgpu',
       threadingMode: 'mode-a-worker-sab',
@@ -262,6 +281,11 @@ export class EngineUiOverlay {
     this.renderStatusBadges();
     this.renderKeybindRows();
     this.setPausedState(Boolean(options.initialPaused), false);
+
+    // Push initial UI bus mixer gains to DSP so runtime mix matches displayed slider values from Frame 0.
+    for (const bus of AUDIO_BUS_CONTROLS) {
+      this.onAudioBusGainChange?.(bus.busId, bus.defaultGain);
+    }
   }
 
   public isPaused(): boolean {
@@ -305,24 +329,34 @@ export class EngineUiOverlay {
   private setPausedState(nextPaused: boolean, emitCallback: boolean): void {
     const wasPaused = this.paused;
     this.paused = nextPaused;
-    this.scrim.setAttribute('data-open', nextPaused ? 'true' : 'false');
-    this.scrim.setAttribute('aria-hidden', nextPaused ? 'false' : 'true');
 
     if (nextPaused && !wasPaused) {
       const active = this.doc.activeElement;
       if (active instanceof HTMLElement && !this.scrim.contains(active)) {
         this.previouslyFocused = active;
       }
+      this.scrim.setAttribute('data-open', 'true');
+      this.scrim.setAttribute('aria-hidden', 'false');
       this.resumeBtn.focus?.();
     } else if (!nextPaused && wasPaused) {
+      // Move focus OUT of the dialog BEFORE setting `aria-hidden="true"` (Chromium 130+ WAI-ARIA compliance)
       const prev = this.previouslyFocused;
       this.previouslyFocused = null;
       if (prev && prev.isConnected) {
         prev.focus?.();
       }
+      const activeAfterRestore = this.doc.activeElement;
+      if (activeAfterRestore instanceof HTMLElement && this.scrim.contains(activeAfterRestore)) {
+        activeAfterRestore.blur?.();
+      }
+      this.scrim.setAttribute('data-open', 'false');
+      this.scrim.setAttribute('aria-hidden', 'true');
+    } else {
+      this.scrim.setAttribute('data-open', nextPaused ? 'true' : 'false');
+      this.scrim.setAttribute('aria-hidden', nextPaused ? 'false' : 'true');
     }
 
-    if (emitCallback) {
+    if (emitCallback && wasPaused !== nextPaused) {
       this.onPauseChange?.(nextPaused);
     }
   }
@@ -407,24 +441,62 @@ export class EngineUiOverlay {
   }
 
   private injectStylesOnce(): void {
-    const prevCount = DOCUMENT_STYLE_REF_COUNTS.get(this.doc) ?? 0;
-    DOCUMENT_STYLE_REF_COUNTS.set(this.doc, prevCount + 1);
-    const existing = this.doc.getElementById(STYLE_ELEMENT_ID);
-    if (existing) return;
+    const existingRecord = DOCUMENT_STYLE_RECORDS.get(this.doc);
+    if (existingRecord) {
+      existingRecord.count += 1;
+      return;
+    }
+
+    // Prefer constructable CSSStyleSheet (`adoptedStyleSheets`) so strict `style-src 'self'`
+    // passes with ZERO inline `<style>` tags or `'unsafe-inline'`.
+    const sheetCtor =
+      this.doc.defaultView?.CSSStyleSheet ??
+      (typeof CSSStyleSheet === 'function' ? CSSStyleSheet : undefined);
+    if (
+      sheetCtor &&
+      typeof sheetCtor.prototype?.replaceSync === 'function' &&
+      Array.isArray((this.doc as unknown as { adoptedStyleSheets?: unknown }).adoptedStyleSheets)
+    ) {
+      try {
+        const sheet = new sheetCtor();
+        sheet.replaceSync(TIER1_COMPOSITOR_CSS);
+        this.doc.adoptedStyleSheets = [...this.doc.adoptedStyleSheets, sheet];
+        DOCUMENT_STYLE_RECORDS.set(this.doc, { count: 1, sheet });
+        return;
+      } catch {
+        // Fall through to `<style>` fallback on legacy/jsdom hosts without constructable sheets
+      }
+    }
+
+    const existingEl = this.doc.getElementById(STYLE_ELEMENT_ID) as HTMLStyleElement | null;
+    if (existingEl) {
+      DOCUMENT_STYLE_RECORDS.set(this.doc, { count: 1, styleEl: existingEl });
+      return;
+    }
     const style = this.doc.createElement('style');
     style.id = STYLE_ELEMENT_ID;
+    if (this.cspNonce) {
+      style.nonce = this.cspNonce;
+    }
     style.textContent = TIER1_COMPOSITOR_CSS;
     this.doc.head.appendChild(style);
+    DOCUMENT_STYLE_RECORDS.set(this.doc, { count: 1, styleEl: style });
   }
 
   private releaseSharedStyles(): void {
-    const prevCount = DOCUMENT_STYLE_REF_COUNTS.get(this.doc) ?? 0;
-    const nextCount = Math.max(0, prevCount - 1);
-    if (nextCount === 0) {
-      DOCUMENT_STYLE_REF_COUNTS.delete(this.doc);
-      this.doc.getElementById(STYLE_ELEMENT_ID)?.remove();
-    } else {
-      DOCUMENT_STYLE_REF_COUNTS.set(this.doc, nextCount);
+    const rec = DOCUMENT_STYLE_RECORDS.get(this.doc);
+    if (!rec) return;
+    rec.count = Math.max(0, rec.count - 1);
+    if (rec.count === 0) {
+      DOCUMENT_STYLE_RECORDS.delete(this.doc);
+      if (rec.sheet && Array.isArray((this.doc as unknown as { adoptedStyleSheets?: unknown }).adoptedStyleSheets)) {
+        this.doc.adoptedStyleSheets = this.doc.adoptedStyleSheets.filter((s) => s !== rec.sheet);
+      }
+      if (rec.styleEl) {
+        rec.styleEl.remove();
+      } else {
+        this.doc.getElementById(STYLE_ELEMENT_ID)?.remove();
+      }
     }
   }
 }

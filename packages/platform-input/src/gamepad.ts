@@ -1,5 +1,5 @@
 import { INPUT_STATUS_GAMEPAD_ACTIVE, InputAction } from '@3engine/abi';
-import type { InputTransport } from './transport';
+import { INPUT_SOURCE_GAMEPAD, type InputTransport } from './transport';
 
 export interface GamepadButtonLike {
   readonly pressed: boolean;
@@ -136,11 +136,18 @@ export class GamepadPoller {
   }
 
   /**
-   * Polls W3C gamepads. Pass `uiCaptured = true` while a pause/settings modal is open so gameplay
-   * sticks/triggers/actions are suppressed while `PauseMenu` (Start/Options) edge transitions still
-   * toggle pause back off cleanly.
+   * Polls W3C gamepads.
+   * - Pass `uiCaptured = true` while a pause/settings modal is open so gameplay sticks/triggers/actions
+   *   are suppressed while `PauseMenu` (Start/Options) edge transitions still toggle pause cleanly.
+   * - Pass `windowFocused = false` when the browser window is unfocused (e.g. dual-monitor Alt-Tab)
+   *   so all gamepad buttons and axes are cleanly suppressed without driving background gameplay.
    */
-  public poll(uiCaptured = false): void {
+  public poll(uiCaptured = false, windowFocused = true): void {
+    if (!windowFocused) {
+      this.releaseAllGamepadButtons();
+      this.transport.writeGamepadAxes(0, 0, 0, 0, 0, 0);
+      return;
+    }
     let pads: readonly (GamepadLike | null)[];
     try {
       pads = this.getGamepadsFn();
@@ -246,9 +253,9 @@ export class GamepadPoller {
       }
 
       if (isDown && !wasDown) {
-        this.transport.pressAction(actionId, ts);
+        this.transport.pressAction(actionId, ts, INPUT_SOURCE_GAMEPAD);
       } else if (!isDown && wasDown) {
-        this.transport.releaseAction(actionId, ts);
+        this.transport.releaseAction(actionId, ts, INPUT_SOURCE_GAMEPAD);
       }
     }
     this.prevButtonMask = currentMask;
@@ -298,7 +305,7 @@ export class GamepadPoller {
       const actionId = W3C_BUTTON_TO_ACTION[i]![1];
       if (actionId === InputAction.PauseMenu) continue;
       if ((this.prevButtonMask & (1 << i)) !== 0) {
-        this.transport.releaseAction(actionId, ts);
+        this.transport.releaseAction(actionId, ts, INPUT_SOURCE_GAMEPAD);
       }
     }
   }
@@ -308,7 +315,7 @@ export class GamepadPoller {
     const ts = this.nowUs();
     for (let i = 0; i < W3C_BUTTON_TO_ACTION.length; i++) {
       if ((this.prevButtonMask & (1 << i)) !== 0) {
-        this.transport.releaseAction(W3C_BUTTON_TO_ACTION[i]![1], ts);
+        this.transport.releaseAction(W3C_BUTTON_TO_ACTION[i]![1], ts, INPUT_SOURCE_GAMEPAD);
       }
     }
     this.prevButtonMask = 0;

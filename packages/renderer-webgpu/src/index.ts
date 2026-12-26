@@ -50,6 +50,9 @@ export {
 
 export {
   AssetStreamer,
+  BASIS_TRANSCODER_WASM_URL,
+  BASIS_TRANSCODER_WORKER_URL,
+  CspSafeKTX2Loader,
   computeSolidAnglePriority,
   estimateTextureVramBytes,
   type GpuCompressedBlockKind,

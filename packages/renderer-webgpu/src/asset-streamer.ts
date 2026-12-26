@@ -3,7 +3,95 @@ import type { WebGPURenderer } from 'three/webgpu';
 import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'meshoptimizer';
+import basisWasmUrl from 'three/addons/libs/basis/basis_transcoder.wasm?url';
+import basisWorkerUrl from './basis-transcoder.worker.ts?worker&url';
 import { createFallbackMipTailTexture } from './procedural-pbr-assets.js';
+
+export const BASIS_TRANSCODER_WORKER_URL: string = basisWorkerUrl;
+export const BASIS_TRANSCODER_WASM_URL: string = basisWasmUrl;
+
+const MATERIAL_TEXTURE_SLOTS = [
+  'map',
+  'normalMap',
+  'roughnessMap',
+  'metalnessMap',
+  'aoMap',
+  'emissiveMap',
+  'alphaMap',
+  'bumpMap',
+  'displacementMap',
+  'lightMap',
+  'envMap',
+  'clearcoatMap',
+  'clearcoatNormalMap',
+  'clearcoatRoughnessMap',
+  'sheenColorMap',
+  'sheenRoughnessMap',
+  'specularMap',
+  'specularColorMap',
+  'specularIntensityMap',
+  'transmissionMap',
+  'thicknessMap',
+  'iridescenceMap',
+  'iridescenceThicknessMap',
+  'anisotropyMap',
+] as const;
+
+/**
+ * Strict-CSP `KTX2Loader` subclass that spawns the static Vite ES module worker
+ * (`basis-transcoder.worker.ts?worker&url`) with ZERO `URL.createObjectURL(new Blob(...))`
+ * calls, preserving strict `worker-src 'self'` compliance while using Vite-bundled
+ * `basis_transcoder.wasm` by default (`transcoderPath === ''`).
+ */
+export class CspSafeKTX2Loader extends KTX2Loader {
+  public override init(): Promise<void> {
+    if (!this.transcoderPending) {
+      const binaryLoader = new THREE.FileLoader(this.manager);
+      binaryLoader.setWithCredentials(this.withCredentials);
+      binaryLoader.setResponseType('arraybuffer');
+
+      let binaryPromise: Promise<ArrayBuffer>;
+      if (this.transcoderPath === '') {
+        binaryPromise = binaryLoader.loadAsync(BASIS_TRANSCODER_WASM_URL) as Promise<ArrayBuffer>;
+      } else {
+        binaryLoader.setPath(this.transcoderPath);
+        binaryPromise = binaryLoader.loadAsync('basis_transcoder.wasm') as Promise<ArrayBuffer>;
+      }
+
+      this.transcoderPending = binaryPromise.then(
+        (binaryContent) => {
+          this.transcoderBinary = binaryContent;
+          this.workerSourceURL = BASIS_TRANSCODER_WORKER_URL;
+
+          this.workerPool.setWorkerCreator(() => {
+            const worker = new Worker(BASIS_TRANSCODER_WORKER_URL, {
+              type: 'module',
+              name: '3engine-basis-transcoder',
+            });
+            const transcoderBinary = binaryContent.slice(0);
+            worker.postMessage(
+              { type: 'init', config: this.workerConfig, transcoderBinary },
+              [transcoderBinary],
+            );
+            return worker;
+          });
+        },
+        (err) => {
+          // Clear poisoned promise so a transient fetch failure can be retried cleanly
+          this.transcoderPending = null;
+          throw err;
+        },
+      );
+    }
+    return this.transcoderPending;
+  }
+
+  public override dispose(): void {
+    this.workerPool.dispose();
+    // Static module URL (not a Blob URL) — never call URL.revokeObjectURL
+    this.workerSourceURL = '';
+  }
+}
 
 export type GpuCompressedBlockKind = 'bc7-astc4x4' | 'bc1-etc2' | 'rgba8' | 'rgba16f';
 
@@ -67,19 +155,17 @@ interface PendingTextureJob {
 }
 
 interface InFlightStreamEntry {
+  readonly key: string;
   readonly promise: Promise<THREE.Texture>;
   readonly abortController: AbortController;
   activeWaiters: number;
   readonly cleanups: Set<() => void>;
 }
 
-function resolveDefaultTranscoderPath(baseUrl?: string, explicitPath?: string): string {
-  if (explicitPath) return explicitPath;
-  if (baseUrl) {
-    const normalized = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
-    return `${normalized}basis/`;
-  }
-  return 'basis/';
+function resolveDefaultTranscoderPath(_baseUrl?: string, explicitPath?: string): string {
+  // Default to '' so CspSafeKTX2Loader uses Vite-bundled `basis_transcoder.wasm` instead of a
+  // non-existent `basis/` directory; honor explicit non-empty overrides verbatim.
+  return explicitPath ? explicitPath : '';
 }
 
 /**
@@ -139,6 +225,7 @@ export class AssetStreamer {
   /** Records fixed/resident GPU render-target, shadow-atlas, SSBO/DataTexture, and procedural PBR VRAM. */
   public setBaseEngineVramBytes(bytes: number): void {
     this.baseEngineVramBytes = Math.max(0, Math.floor(bytes));
+    this.evictToFit(0);
   }
 
   public get vramBudgetBytes(): number {
@@ -176,8 +263,10 @@ export class AssetStreamer {
       this.ktx2Loader = null;
     }
 
-    const ktx2 = new KTX2Loader();
-    ktx2.setTranscoderPath(transcoderPath);
+    const ktx2 = new CspSafeKTX2Loader();
+    if (transcoderPath) {
+      ktx2.setTranscoderPath(transcoderPath);
+    }
     ktx2.setWorkerLimit(workers);
     ktx2.detectSupport(renderer);
 
@@ -279,9 +368,10 @@ export class AssetStreamer {
     }
 
     // Deduplicate concurrent fetches with ref-counted external AbortSignals:
-    // the shared fetch aborts ONLY when every waiting caller has aborted!
+    // the shared fetch aborts ONLY when every waiting caller has aborted, and
+    // already-aborted entries are never reused by subsequent fresh callers.
     const existingEntry = this.inFlight.get(options.key);
-    if (existingEntry) {
+    if (existingEntry && !existingEntry.abortController.signal.aborted) {
       return this.attachWaiterToInFlight(existingEntry, options.signal);
     }
 
@@ -305,6 +395,7 @@ export class AssetStreamer {
     });
 
     const entry: InFlightStreamEntry = {
+      key: options.key,
       promise: sharedPromise,
       abortController,
       activeWaiters: 0,
@@ -339,6 +430,17 @@ export class AssetStreamer {
         entry.cleanups.delete(cleanup);
         entry.activeWaiters = Math.max(0, entry.activeWaiters - 1);
         if (entry.activeWaiters === 0) {
+          // Synchronously detach dying entry from `inFlight` & `queue` before aborting
+          // so any subsequent fresh caller for the same key starts a clean fetch.
+          if (this.inFlight.get(entry.key) === entry) {
+            this.inFlight.delete(entry.key);
+          }
+          for (let qIdx = this.queue.length - 1; qIdx >= 0; qIdx--) {
+            if (this.queue[qIdx]?.abortController === entry.abortController) {
+              const [removed] = this.queue.splice(qIdx, 1);
+              removed?.reject(new DOMException('Stream aborted in queue', 'AbortError'));
+            }
+          }
           entry.abortController.abort();
         }
         reject(new DOMException('Stream aborted by caller signal', 'AbortError'));
@@ -416,8 +518,8 @@ export class AssetStreamer {
         job.options.blockKind ?? 'bc7-astc4x4',
         true,
       );
-      this.registerTexture(job.options.key, tex, vram, job.options.pinned ?? false);
-      job.resolve(tex);
+      const rec = this.registerTexture(job.options.key, tex, vram, job.options.pinned ?? false);
+      job.resolve(rec.texture);
     } catch (err) {
       job.reject(err);
     } finally {
@@ -435,12 +537,29 @@ export class AssetStreamer {
     }
     const gltf = await this.gltfLoader.loadAsync(url);
     if (this.disposed) {
+      const disposedTextures = new Set<THREE.Texture>();
       gltf.scene?.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
         mesh.geometry?.dispose?.();
-        const mats = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
+        const mats = Array.isArray(mesh.material)
+          ? mesh.material
+          : mesh.material
+            ? [mesh.material]
+            : [];
         for (const m of mats) {
-          m?.dispose?.();
+          if (!m) continue;
+          const rec = m as unknown as Record<string, unknown>;
+          for (const slot of MATERIAL_TEXTURE_SLOTS) {
+            const tex = rec[slot];
+            if (tex && typeof (tex as THREE.Texture).dispose === 'function') {
+              const t = tex as THREE.Texture;
+              if (!disposedTextures.has(t)) {
+                disposedTextures.add(t);
+                t.dispose();
+              }
+            }
+          }
+          m.dispose?.();
         }
       });
       throw new DOMException('AssetStreamer disposed while loading glTF', 'AbortError');

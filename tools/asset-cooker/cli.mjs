@@ -13,7 +13,7 @@
  * `ktx` / `toktx` + `gltfpack` when present on host `PATH`.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -49,8 +49,15 @@ function validateSafePathArg(label, rawPath, mustExist) {
     throw new Error(`Refusing ${label} starting with '-' (potential flag injection): ${rawPath}`);
   }
   const absPath = resolve(rawPath);
-  if (mustExist && !existsSync(absPath)) {
-    throw new Error(`${label} file not found: ${absPath}`);
+  if (mustExist) {
+    if (!existsSync(absPath)) {
+      throw new Error(`${label} file not found: ${absPath}`);
+    }
+    if (!statSync(absPath).isFile()) {
+      throw new Error(`${label} path must be a regular file, not a directory: ${absPath}`);
+    }
+  } else if (existsSync(absPath) && statSync(absPath).isDirectory()) {
+    throw new Error(`${label} path must be a file path, not an existing directory: ${absPath}`);
   }
   return absPath;
 }
@@ -152,7 +159,30 @@ async function runMeshoptSelfTest() {
 
   for (let i = 0; i < remappedQuant16B.length; i++) {
     if (decVerts[i] !== remappedQuant16B[i]) {
-      throw new Error(`Meshopt roundtrip mismatch at byte ${i}`);
+      throw new Error(`Meshopt vertex roundtrip mismatch at byte ${i}`);
+    }
+  }
+
+  const decIdxBytes = new Uint8Array(reordered.length * 4);
+  MeshoptDecoder.decodeIndexBuffer(decIdxBytes, reordered.length, 4, encIdx);
+  const decIndices = new Uint32Array(
+    decIdxBytes.buffer,
+    decIdxBytes.byteOffset,
+    reordered.length,
+  );
+  const canonicalTri = (arr, base) => {
+    const a = arr[base];
+    const b = arr[base + 1];
+    const c = arr[base + 2];
+    if (a <= b && a <= c) return [a, b, c];
+    if (b <= a && b <= c) return [b, c, a];
+    return [c, a, b];
+  };
+  for (let t = 0; t < reordered.length; t += 3) {
+    const [ea, eb, ec] = canonicalTri(reordered, t);
+    const [da, db, dc] = canonicalTri(decIndices, t);
+    if (ea !== da || eb !== db || ec !== dc) {
+      throw new Error(`Meshopt index roundtrip triangle mismatch at tri ${t / 3}`);
     }
   }
 
@@ -205,6 +235,7 @@ function cookKtx2External(inFileRaw, outFileRaw, options = {}) {
 
   const inFile = validateSafePathArg('input', inFileRaw, true);
   const outFile = validateSafePathArg('output', outFileRaw, false);
+  mkdirSync(dirname(outFile), { recursive: true });
 
   const args =
     mode === 'etc1s'
@@ -234,6 +265,7 @@ function cookKtx2External(inFileRaw, outFileRaw, options = {}) {
 function cookGltfExternal(inFileRaw, outFileRaw) {
   const inFile = validateSafePathArg('input', inFileRaw, true);
   const outFile = validateSafePathArg('output', outFileRaw, false);
+  mkdirSync(dirname(outFile), { recursive: true });
   const args = ['-i', inFile, '-o', outFile, '-cc', '-kn', '-km'];
   const res = spawnSync('gltfpack', args, { stdio: 'inherit' });
   if (res.error) {
@@ -263,8 +295,16 @@ function parseCliArgs(argv) {
     command = next;
   };
 
-  for (let i = 0; i < argv.length; i++) {
+  // Defensively skip pnpm/npm forwarded leading '--' separator token(s)
+  let startIndex = 0;
+  while (startIndex < argv.length && argv[startIndex] === '--') {
+    startIndex += 1;
+  }
+  for (let i = startIndex; i < argv.length; i++) {
     const arg = argv[i];
+    if (arg === '--') {
+      continue;
+    }
     if (arg === '--help' || arg === '-h') {
       setCommand('help');
     } else if (arg === '--self-test') {

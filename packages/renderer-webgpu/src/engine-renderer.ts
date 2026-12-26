@@ -85,6 +85,16 @@ export class EngineRenderer {
   private iblRenderTarget: THREE.RenderTarget | null = null;
   private shadowCascades = 2;
   private shadowMapSize = 2048;
+  private csmMaxFar = 180;
+  private csmLightMargin = 80;
+  private readonly boundContextRestored = (): void => {
+    this.deviceLost = false;
+    this.arenaSync.resetGpuTargets();
+    if (this.storageResources?.webglDataTex) {
+      this.storageResources.webglDataTex.needsUpdate = true;
+    }
+    this.options.onContextRestored?.({ api: this.backendKind });
+  };
 
   private readonly cohortShells = new Map<number, CohortShellHandle[]>();
   private readonly activeShellsPrevFrame: CohortShellHandle[] = [];
@@ -116,7 +126,9 @@ export class EngineRenderer {
     this.pixelRatio = options.pixelRatio ?? 1;
 
     const enablePost = options.enablePostProcessing ?? true;
-    const antialias = options.antialias ?? !enablePost;
+    const enableHud = options.enableHud ?? true;
+    const usesPipeline = enablePost || enableHud;
+    const antialias = options.antialias ?? !usesPipeline;
 
     this.camera = new THREE.PerspectiveCamera(
       75,
@@ -169,6 +181,11 @@ export class EngineRenderer {
         message: info?.message ?? 'Unknown uncaptured GPU error',
       });
     };
+
+    const canvasEvents = options.canvas as unknown as {
+      addEventListener?: (type: string, listener: () => void) => void;
+    };
+    canvasEvents.addEventListener?.('webglcontextrestored', this.boundContextRestored);
   }
 
   public get isInitialized(): boolean {
@@ -250,14 +267,20 @@ export class EngineRenderer {
       this.hud = new ZeroGcTelemetryHud(this.width, this.height);
     }
 
-    if (this.options.enablePostProcessing ?? true) {
+    const enablePost = this.options.enablePostProcessing ?? true;
+    if (enablePost || this.hud !== null) {
+      // Even when `?noPost=1` disables Bloom & FXAA, keep a minimal 1-pass `RenderPipeline`
+      // (`renderOutput(pass)` -> `hud.composeOverLdrNode`) whenever the HUD is enabled so the
+      // already-sRGB HUD avoids HalfFloat `_renderOutput` AgX tonemapping, double-gamma washout,
+      // and a redundant second full-screen HDR resolve pass.
       this.postPipeline = new EnginePostPipeline(
         this.renderer,
         this.scene,
         this.camera,
         {
           quality: this.quality,
-          enableFxaa: this.options.enableFxaa ?? true,
+          enableBloom: enablePost ? undefined : false,
+          enableFxaa: enablePost ? (this.options.enableFxaa ?? true) : false,
           hudOverlay: this.hud,
         },
       );
@@ -270,7 +293,7 @@ export class EngineRenderer {
       this.renderer.toneMappingExposure = 1.05;
     }
 
-    if (this.options.transcoderPath) {
+    if (this.options.transcoderPath !== undefined) {
       await this.streamer.initLoaders(
         this.renderer,
         this.options.transcoderPath,
@@ -292,12 +315,19 @@ export class EngineRenderer {
     const pxH = Math.max(1, Math.floor(this.height * this.pixelRatio));
     const pixelCount = pxW * pxH;
 
-    // 1. Primary render targets: rgba16float (8 B/px) + depth32float (4 B/px) + Bloom mip pyramid (~35% HDR) + LDR pass (4 B/px)
+    // 1. Primary render targets: rgba16float (8 B/px) + depth32float (4 B/px) +
+    //    BloomNode (11 HalfFloat mip RTs ~= 0.92 * HDR) + FXAA convertToTexture RTT (~8 B/px)
     const hdrColorBytes = pixelCount * 8;
     const depthBytes = pixelCount * 4;
-    const postBytes = this.postPipeline
-      ? Math.ceil(hdrColorBytes * 0.35) + pixelCount * 4
-      : 0;
+    let postBytes = 0;
+    if (this.postPipeline) {
+      if (this.postPipeline.isBloomEnabled) {
+        postBytes += Math.ceil(hdrColorBytes * 0.92);
+      }
+      if (this.postPipeline.isFxaaEnabled) {
+        postBytes += pixelCount * 8;
+      }
+    }
 
     // 2. CSM Directional Shadow depth maps (`depth32float` = 4 B/texel per cascade)
     const shadowBytes =
@@ -349,11 +379,12 @@ export class EngineRenderer {
           : 1);
     this.shadowCascades = cascades;
 
-    const csmMaxFar = 180;
-    const csmLightMargin = 80;
+    const csmMaxFar = this.csmMaxFar;
+    const csmLightMargin = this.csmLightMargin;
     if (cascades > 1) {
-      // Ensure shadow camera far plane covers worst-case diagonal cascade depth + lightMargin (>= 360m)
-      sun.shadow.camera.far = Math.max(360, csmMaxFar * 1.5 + csmLightMargin);
+      // Compute worst-case light-space frustum diagonal + lightMargin so distant Cascade 1 corners
+      // never clip across any camera yaw/aspect (Lengyel Vol. 2 Ch. 8.3.4; >= 700 m at maxFar=180).
+      sun.shadow.camera.far = this.computeCsmShadowFar(csmMaxFar, csmLightMargin);
       sun.shadow.camera.updateProjectionMatrix();
       const csm = new CSMShadowNode(sun, {
         cascades,
@@ -361,6 +392,7 @@ export class EngineRenderer {
         mode: 'practical',
         lightMargin: csmLightMargin,
       });
+      csm.fade = this.quality === 'high-60hz' || this.quality === 'competitive-120hz';
       sun.shadow.shadowNode = csm;
       this.csmShadowNode = csm;
     } else {
@@ -376,6 +408,13 @@ export class EngineRenderer {
     this.scene.add(sun);
     this.scene.add(sun.target);
     this.sunLight = sun;
+  }
+
+  private computeCsmShadowFar(maxFar: number, lightMargin: number): number {
+    const halfH = maxFar * Math.tan((this.camera.fov * Math.PI) / 360);
+    const halfW = halfH * Math.max(1, this.camera.aspect);
+    const frustumDiagonal = Math.hypot(halfW * 2, halfH * 2, maxFar);
+    return Math.max(700, Math.ceil(frustumDiagonal + lightMargin + 64));
   }
 
   private setupProceduralIbl(): void {
@@ -451,6 +490,16 @@ export class EngineRenderer {
 
     if (!this.storageResources) {
       throw new Error('EngineRenderer.init() must complete before creating cohort shells');
+    }
+    if (
+      this.storageResources.isWebGPU &&
+      this.storageResources.ssboAttr &&
+      this.storageResources.ssboAttr.array.byteLength <
+        RENDER_MAX_INSTANCES * RENDER_INSTANCE_RECORD_BYTES
+    ) {
+      throw new Error(
+        'WebGPU instance SSBO must be bound to full Wasm render arena via WasmRenderArenaSync.sync() before creating cohort shells',
+      );
     }
 
     const baseGeom = this.catalog.getOrSynthesizeGeometry(meshId);
@@ -573,6 +622,26 @@ export class EngineRenderer {
     this.camera.updateProjectionMatrix();
 
     if (this.initialized) {
+      if (this.sunLight && this.csmShadowNode) {
+        const nextFar = this.computeCsmShadowFar(this.csmMaxFar, this.csmLightMargin);
+        if (nextFar > this.sunLight.shadow.camera.far) {
+          this.sunLight.shadow.camera.far = nextFar;
+          this.sunLight.shadow.camera.updateProjectionMatrix();
+          const csmLights = (
+            this.csmShadowNode as unknown as {
+              lights?: Array<{ shadow?: { camera?: THREE.OrthographicCamera } }>;
+            }
+          ).lights;
+          if (Array.isArray(csmLights)) {
+            for (const l of csmLights) {
+              if (l?.shadow?.camera) {
+                l.shadow.camera.far = nextFar;
+                l.shadow.camera.updateProjectionMatrix();
+              }
+            }
+          }
+        }
+      }
       this.csmShadowNode?.updateFrustums();
       this.renderer.setPixelRatio(this.pixelRatio);
       this.renderer.setSize(this.width, this.height, false);
@@ -586,6 +655,11 @@ export class EngineRenderer {
   }
 
   public async dispose(): Promise<void> {
+    const canvasEvents = this.options.canvas as unknown as {
+      removeEventListener?: (type: string, listener: () => void) => void;
+    };
+    canvasEvents.removeEventListener?.('webglcontextrestored', this.boundContextRestored);
+
     for (const pool of this.cohortShells.values()) {
       for (const shell of pool) {
         this.scene.remove(shell.mesh);
@@ -631,6 +705,9 @@ export class EngineRenderer {
       }
       this.csmShadowNode.dispose();
       this.csmShadowNode = null;
+      if (this.sunLight) {
+        (this.sunLight.shadow as unknown as { shadowNode?: unknown }).shadowNode = null;
+      }
     }
 
     if (this.sunLight) {

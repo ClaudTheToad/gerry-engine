@@ -151,7 +151,8 @@ export async function cookMeshWithMeshopt(input: {
     true,
   );
 
-  // 2. Compute AABB for normalized SNORM16 position quantization and UV bounds for tiled UNORM16 UVs
+  // 2. Compute AABB for normalized SNORM16 position quantization and UV bounds for tiled UNORM16 UVs,
+  //    strictly over referenced vertices (`remap[i] < uniqueVertexCount`) so orphan vertices never inflate bounds.
   let minX = Infinity;
   let minY = Infinity;
   let minZ = Infinity;
@@ -163,6 +164,9 @@ export async function cookMeshWithMeshopt(input: {
   let maxU = -Infinity;
   let maxV = -Infinity;
   for (let i = 0; i < srcVertexCount; i++) {
+    const dst = remap[i] ?? 0xffffffff;
+    if (dst >= uniqueVertexCount) continue;
+
     const px = input.positions[i * 3] ?? 0;
     const py = input.positions[i * 3 + 1] ?? 0;
     const pz = input.positions[i * 3 + 2] ?? 0;

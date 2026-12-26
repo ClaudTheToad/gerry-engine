@@ -29,6 +29,7 @@ interface DecodedImageStats {
   height: number;
   analyzedPixels: number;
   meanLuma: number;
+  medianLuma: number;
   nonBlackRatio: number;
   uniqueBucketColors: number;
   diffPixelsVsPrev: number;
@@ -117,6 +118,7 @@ async function analyzePngScreenshotsInBrowser(
 
       let analyzedPixels = 0;
       let lumaSum = 0;
+      const lumaHist = new Uint32Array(256);
       let nonBlack = 0;
       let diffPixels = 0;
       const colorBuckets = new Set<number>();
@@ -140,6 +142,8 @@ async function analyzePngScreenshotsInBrowser(
           const b = dataA[i + 2]!;
           const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
           lumaSum += luma;
+          const lumaBin = Math.min(255, Math.max(0, Math.round(luma)));
+          lumaHist[lumaBin] = (lumaHist[lumaBin] ?? 0) + 1;
           if (r > 12 || g > 18 || b > 28) {
             nonBlack++;
           }
@@ -157,11 +161,23 @@ async function analyzePngScreenshotsInBrowser(
         }
       }
 
+      const medianTarget = Math.floor(analyzedPixels / 2);
+      let cumulative = 0;
+      let medianLuma = 0;
+      for (let bin = 0; bin < 256; bin++) {
+        cumulative += lumaHist[bin]!;
+        if (cumulative >= medianTarget) {
+          medianLuma = bin;
+          break;
+        }
+      }
+
       return {
         width: w,
         height: h,
         analyzedPixels,
         meanLuma: lumaSum / Math.max(1, analyzedPixels),
+        medianLuma,
         nonBlackRatio: nonBlack / Math.max(1, analyzedPixels),
         uniqueBucketColors: colorBuckets.size,
         diffPixelsVsPrev: diffPixels,
@@ -416,9 +432,34 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     expect(m1.visibleInstances).toBeGreaterThan(1_000);
 
     const webglShotPath = resolve(SCREENSHOT_DIR, 'sandbox-webgl2-fallback-50k.png');
-    const pngWebGl1 = await page.screenshot({ path: webglShotPath, type: 'png' });
+    const pngWebGlStaticA = await page.screenshot({ path: webglShotPath, type: 'png' });
 
-    // Real Playwright mouse drag + deterministic frame poll to prove `getPBO()` bug is bypassed past Frame 1!
+    // 1. Stationary-camera two-screenshot diff (EXCLUDING top-left HUD rect) proves WebGL 2
+    //    2048x64 RGBA32F DataTexture instance transforms are truly updating past Frame 1!
+    await expect
+      .poll(
+        async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+        { timeout: 20_000, intervals: [50, 100, 150] },
+      )
+      .toBeGreaterThanOrEqual(m1.frameIndex + 10);
+
+    const pngWebGlStaticB = await page.screenshot({ type: 'png' });
+    const stationaryWebglStats = await analyzePngScreenshotsInBrowser(
+      page,
+      pngWebGlStaticA,
+      pngWebGlStaticB,
+      { excludeRect: HUD_EXCLUSION_RECT },
+    );
+    expect(stationaryWebglStats.width).toBe(1280);
+    expect(stationaryWebglStats.height).toBe(720);
+    expect(stationaryWebglStats.meanLuma).toBeGreaterThan(10);
+    expect(stationaryWebglStats.nonBlackRatio).toBeGreaterThan(0.2);
+    expect(stationaryWebglStats.uniqueBucketColors).toBeGreaterThan(40);
+    expect(stationaryWebglStats.diffPixelsVsPrev).toBeGreaterThan(100);
+
+    // 2. Real Playwright mouse drag + deterministic frame poll verifies interactive WebGL 2 camera look
+    const beforeDragFrame = (await page.evaluate(() => window.__ENGINE__!.requestMetrics()))
+      .frameIndex;
     await page.mouse.move(640, 360);
     await page.mouse.down({ button: 'left' });
     await page.mouse.move(740, 345, { steps: 5 });
@@ -429,21 +470,19 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
         { timeout: 20_000, intervals: [50, 100, 150] },
       )
-      .toBeGreaterThanOrEqual(m1.frameIndex + 8);
+      .toBeGreaterThanOrEqual(beforeDragFrame + 8);
 
-    const pngWebGl2 = await page.screenshot({ type: 'png' });
-    const webglStats = await analyzePngScreenshotsInBrowser(page, pngWebGl1, pngWebGl2);
-
-    expect(webglStats.width).toBe(1280);
-    expect(webglStats.height).toBe(720);
-    expect(webglStats.meanLuma).toBeGreaterThan(10);
-    expect(webglStats.nonBlackRatio).toBeGreaterThan(0.2);
-    expect(webglStats.uniqueBucketColors).toBeGreaterThan(40);
-    expect(webglStats.diffPixelsVsPrev).toBeGreaterThan(1_000);
+    const pngWebGlAfterLook = await page.screenshot({ type: 'png' });
+    const webglLookStats = await analyzePngScreenshotsInBrowser(
+      page,
+      pngWebGlStaticB,
+      pngWebGlAfterLook,
+    );
+    expect(webglLookStats.diffPixelsVsPrev).toBeGreaterThan(1_000);
     await expectZeroErrorsAndCspViolations(page, errors);
   });
 
-  test('Gate 0.3C — No-Postprocessing Fallback HUD (?noPost=1) Renders Non-Culled Overlay & Toggles via F3', async ({
+  test('Gate 0.3C — No-Postprocessing Fallback HUD (?noPost=1) Renders Scene + Dark-Slate Overlay & Toggles via F3', async ({
     page,
   }, testInfo) => {
     const isCiSoftware = testInfo.project.name === 'ci-software';
@@ -463,11 +502,27 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
       .toBeGreaterThanOrEqual(6);
 
     const pngFallbackOn = await page.screenshot({ type: 'png' });
+
+    // Verify 3D scene rendered cleanly outside HUD bounds under ?noPost=1
+    const sceneOutsideHudStats = await analyzePngScreenshotsInBrowser(
+      page,
+      pngFallbackOn,
+      undefined,
+      { excludeRect: HUD_EXCLUSION_RECT },
+    );
+    expect(sceneOutsideHudStats.width).toBe(1280);
+    expect(sceneOutsideHudStats.height).toBe(720);
+    expect(sceneOutsideHudStats.meanLuma).toBeGreaterThan(10);
+    expect(sceneOutsideHudStats.nonBlackRatio).toBeGreaterThan(0.2);
+    expect(sceneOutsideHudStats.uniqueBucketColors).toBeGreaterThan(40);
+
+    // Verify HUD panel is visibly rendered AND has crisp dark-slate background (not double-gamma washed-out grey)
     const hudVisibleStats = await analyzePngScreenshotsInBrowser(page, pngFallbackOn, undefined, {
       includeRect: HUD_PANEL_RECT,
     });
     expect(hudVisibleStats.nonBlackRatio).toBeGreaterThan(0.15);
     expect(hudVisibleStats.uniqueBucketColors).toBeGreaterThan(3);
+    expect(hudVisibleStats.medianLuma).toBeLessThan(60);
 
     // Toggle HUD off via F3: proves the fallback orthographic HUD was actually drawn (not backface-culled!)
     const startFrame = (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex;
@@ -566,14 +621,94 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expectZeroErrorsAndCspViolations(page, errors);
   });
 
+  test('Gate 0.1C — Mode A Live Viewport Resize, Forced SIMD128 (?forceSimd128=1) & Strict CSP Zero-Inline-Style Verification', async ({
+    page,
+  }, testInfo) => {
+    const isCiSoftware = testInfo.project.name === 'ci-software';
+    const errors = await attachErrorCollectors(page);
+
+    await page.goto(isCiSoftware ? '/?forceSimd128=1&forceWebGL=1' : '/?forceSimd128=1');
+    await page.waitForFunction(() => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__), {
+      timeout: 45_000,
+    });
+    expect(await page.evaluate(() => window.__ENGINE_BOOT_ERROR__ ?? null)).toBeNull();
+
+    await expect
+      .poll(
+        async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+        { timeout: 25_000, intervals: [50, 100, 150] },
+      )
+      .toBeGreaterThanOrEqual(6);
+
+    // Verify forced SIMD128 tier, Mode A worker, and zero inline `<style>` tags under strict `style-src 'self'`
+    const bootState = await page.evaluate(async () => {
+      const m = await window.__ENGINE__!.requestMetrics();
+      return {
+        hostMode: m.hostMode,
+        simdTier: m.simdTier,
+        frameIndex: m.frameIndex,
+        inlineStyleTags: document.querySelectorAll('style').length,
+      };
+    });
+    expect(bootState.hostMode).toBe('worker-sab');
+    expect(bootState.simdTier).toBe('simd128');
+    expect(bootState.inlineStyleTags).toBe(0);
+
+    // 1. Live active Mode A viewport resize -> OffscreenCanvas swapchain & projection update cleanly
+    await page.setViewportSize({ width: 960, height: 540 });
+    await expect
+      .poll(
+        async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+        { timeout: 15_000, intervals: [50, 100, 150] },
+      )
+      .toBeGreaterThanOrEqual(bootState.frameIndex + 6);
+
+    const pngResized = await page.screenshot({ type: 'png' });
+    const resizedStats = await analyzePngScreenshotsInBrowser(page, pngResized, undefined, {
+      excludeRect: HUD_EXCLUSION_RECT,
+    });
+    expect(resizedStats.width).toBe(960);
+    expect(resizedStats.height).toBe(540);
+    expect(resizedStats.meanLuma).toBeGreaterThan(10);
+    expect(resizedStats.nonBlackRatio).toBeGreaterThan(0.2);
+    expect(resizedStats.uniqueBucketColors).toBeGreaterThan(40);
+
+    // 2. Paused viewport resize + resume verifies paused frustum re-cull & static re-render
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('.e3-pause-scrim[data-open="true"]', { state: 'visible' });
+    await page.setViewportSize({ width: 800, height: 600 });
+    await page.click('button[data-action="resume"]');
+    const afterResumeStart = (await page.evaluate(() => window.__ENGINE__!.requestMetrics()))
+      .frameIndex;
+    await expect
+      .poll(
+        async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+        { timeout: 15_000, intervals: [50, 100, 150] },
+      )
+      .toBeGreaterThanOrEqual(afterResumeStart + 4);
+
+    const pngResumed = await page.screenshot({ type: 'png' });
+    const resumedStats = await analyzePngScreenshotsInBrowser(page, pngResumed);
+    expect(resumedStats.width).toBe(800);
+    expect(resumedStats.height).toBe(600);
+    expect(resumedStats.meanLuma).toBeGreaterThan(10);
+    await expectZeroErrorsAndCspViolations(page, errors);
+  });
+
   test('Gate 0.4 — Real Chromium AudioWorklet #![no_std] 64-Voice Spatial Occluded DSP (Mode A SAB & Mode B Transferable)', async ({
     page,
   }, testInfo) => {
     const isCiSoftware = testInfo.project.name === 'ci-software';
     const errors = await attachErrorCollectors(page);
 
-    await page.goto(isCiSoftware ? '/?forceWebGL=1' : '/');
-    await page.waitForFunction(() => typeof window.__RUN_AUDIO_GATE_04__ === 'function');
+    // Use `/?noBoot=1` so the 50k render/sim worker does not contend with microsecond DSP benchmark timing
+    await page.goto('/?noBoot=1');
+    await page.waitForFunction(
+      () =>
+        typeof window.__RUN_AUDIO_GATE_04__ === 'function' &&
+        typeof window.__RUN_GATE_0_4_BROWSER_WORKLET__ === 'function',
+    );
+    expect(await page.evaluate(() => window.__ENGINE__ === undefined)).toBe(true);
 
     // 1. Mode A (SharedArrayBuffer SPSC Ring)
     const audioGateA = await page.evaluate(() => window.__RUN_AUDIO_GATE_04__!());
@@ -594,7 +729,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
 
     // 2. Mode B (4 x 4,160 B Transferable ArrayBuffer Pool — `?forceModeB=1` parity)
     const audioGateB = await page.evaluate(() =>
-      window.__RUN_AUDIO_GATE_04__!(undefined, { forceModeB: true }),
+      window.__RUN_GATE_0_4_BROWSER_WORKLET__!(undefined, { forceModeB: true }),
     );
     expect(audioGateB.transportMode).toBe('transferable-pool');
     expect(audioGateB.renderedFrames).toBe(57_600);

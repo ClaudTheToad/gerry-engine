@@ -45,6 +45,7 @@ async function handleWorkerMessage(
           quality: msg.quality,
           enablePostProcessing: msg.enablePostProcessing,
           enableHud: msg.enableHud,
+          audioSuspended: msg.audioSuspended,
           onRuntimeError: (err) => {
             const message =
               err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
@@ -69,6 +70,11 @@ async function handleWorkerMessage(
           hostMode: 'worker-sab',
           metrics: core.getMetricsSnapshot(),
         });
+        break;
+      }
+
+      case 'AUDIO_SUSPENDED': {
+        core?.setAudioSuspended(msg.suspended);
         break;
       }
 
