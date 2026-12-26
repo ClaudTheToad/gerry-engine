@@ -19,6 +19,8 @@ import type { QualityPreset, RenderBackendKind } from '@3engine/renderer-webgpu'
 import { EngineUiOverlay } from '@3engine/ui-layer';
 import type { EngineRuntimeCore } from './runtime-core';
 import type {
+  AssetStreamingProbeRequest,
+  AssetStreamingProbeResult,
   EngineHostMode,
   EngineRuntimeMetrics,
   EngineSimdTier,
@@ -90,6 +92,7 @@ export interface EngineBootstrapHandle {
   readonly uiOverlay: EngineUiOverlay;
   readonly audioHost: AudioEngineHost | null;
   requestMetrics(): Promise<EngineRuntimeMetrics>;
+  probeAssetStreaming(request: AssetStreamingProbeRequest): Promise<AssetStreamingProbeResult>;
   resumeAudio(): Promise<void>;
   setPaused(paused: boolean): void;
   toggleHud(): void;
@@ -233,7 +236,11 @@ export async function bootstrapEngine(
   }
 
   let worker: Worker | null = null;
+  let workerFailed = false;
+  let workerFailureError: Error | null = null;
   let mainThreadCore: EngineRuntimeCore | null = null;
+  let disposed = false;
+  let disposePromise: Promise<void> | null = null;
 
   const isAudioContextSuspended = (): boolean => {
     const state = audioHost?.context?.state as string | undefined;
@@ -241,6 +248,7 @@ export async function bootstrapEngine(
   };
 
   const syncAudioSuspendedToRuntime = (): void => {
+    if (disposed || workerFailed) return;
     const suspended = isAudioContextSuspended();
     if (worker) {
       const msg: WorkerIncomingMessage = { type: 'AUDIO_SUSPENDED', suspended };
@@ -270,6 +278,7 @@ export async function bootstrapEngine(
   };
 
   const suspendAudioSafe = (): void => {
+    if (disposed) return;
     const host = audioHost as unknown as {
       suspend?: () => Promise<void>;
       context?: { state?: string; suspend?: () => Promise<void> };
@@ -289,7 +298,7 @@ export async function bootstrapEngine(
   };
 
   const resumeAudioSafe = (): void => {
-    if (!audioHost) return;
+    if (disposed || !audioHost) return;
     void audioHost
       .resume()
       .then(() => syncAudioSuspendedToRuntime())
@@ -305,10 +314,19 @@ export async function bootstrapEngine(
   let workerDisposedResolve: (() => void) | null = null;
   let nextMetricsReqId = 1;
   const pendingBusGains = new Map<number, number>();
+  let pendingHudEnabled: boolean | null = null;
   const pendingMetrics = new Map<
     number,
     {
       resolve: (m: EngineRuntimeMetrics) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  const pendingAssetProbes = new Map<
+    number,
+    {
+      resolve: (res: AssetStreamingProbeResult) => void;
       reject: (err: Error) => void;
       timer: ReturnType<typeof setTimeout>;
     }
@@ -320,9 +338,32 @@ export async function bootstrapEngine(
       waiter.reject(err);
     }
     pendingMetrics.clear();
+    for (const [, waiter] of pendingAssetProbes) {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    }
+    pendingAssetProbes.clear();
   };
 
   let syncGamepadLoopState = (): void => {};
+
+  const markWorkerFailed = (err: Error): void => {
+    if (workerFailed) return;
+    workerFailed = true;
+    workerFailureError = err;
+    const deadWorker = worker;
+    worker = null;
+    if (deadWorker) {
+      deadWorker.onmessage = null;
+      deadWorker.onerror = null;
+      deadWorker.onmessageerror = null;
+      deadWorker.terminate();
+    }
+    workerDisposedResolve?.();
+    workerDisposedResolve = null;
+    rejectAllPendingMetrics(err);
+    syncGamepadLoopState();
+  };
 
   const setEnginePaused = (paused: boolean): void => {
     pointerKeyboard.setUiInputCaptured(paused);
@@ -334,7 +375,7 @@ export async function bootstrapEngine(
     } else if (!win.document.hidden) {
       resumeAudioSafe();
     }
-    if (worker) {
+    if (worker && !workerFailed) {
       const msg: WorkerIncomingMessage = { type: 'PAUSE', paused };
       worker.postMessage(msg);
     } else if (mainThreadCore) {
@@ -343,17 +384,30 @@ export async function bootstrapEngine(
     syncGamepadLoopState();
   };
 
+  const setEngineHudEnabled = (enabled: boolean): void => {
+    if (worker && !workerFailed) {
+      const msg: WorkerIncomingMessage = { type: 'TOGGLE_HUD', enabled };
+      worker.postMessage(msg);
+    } else if (mainThreadCore) {
+      mainThreadCore.setHudEnabled(enabled);
+    } else {
+      pendingHudEnabled = enabled;
+    }
+  };
+
   const toggleEngineHud = (): void => {
-    if (worker) {
+    if (worker && !workerFailed) {
       const msg: WorkerIncomingMessage = { type: 'TOGGLE_HUD' };
       worker.postMessage(msg);
     } else if (mainThreadCore) {
       mainThreadCore.toggleHud();
+    } else {
+      pendingHudEnabled = !(pendingHudEnabled ?? enableHud);
     }
   };
 
   const setEngineBusGain = (busId: number, linearGain: number): void => {
-    if (worker) {
+    if (worker && !workerFailed) {
       const msg: WorkerIncomingMessage = { type: 'SET_BUS_GAIN', busId, linearGain };
       worker.postMessage(msg);
     } else if (mainThreadCore) {
@@ -419,6 +473,8 @@ export async function bootstrapEngine(
     },
     onPauseChange: (paused) => setEnginePaused(paused),
     onAudioBusGainChange: (busId, gain) => setEngineBusGain(busId, gain),
+    onMouseSensitivityChange: (sens) => pointerKeyboard.setMouseSensitivity(sens),
+    onInvertYChange: (invertY) => pointerKeyboard.setInvertY(invertY),
     onConnectWebHidRequested: () => webHidDualSense.requestAndConnect(),
   });
 
@@ -497,49 +553,66 @@ export async function bootstrapEngine(
               pendingMetrics.delete(data.requestId);
               waiter.resolve(data.metrics);
             }
+          } else if (data.type === 'ASSET_STREAMING_PROBE') {
+            const waiter = pendingAssetProbes.get(data.requestId);
+            if (waiter) {
+              clearTimeout(waiter.timer);
+              pendingAssetProbes.delete(data.requestId);
+              waiter.resolve(data.result);
+            }
           } else if (data.type === 'DISPOSED') {
             workerDisposedResolve?.();
             workerDisposedResolve = null;
           } else if (data.type === 'ERROR') {
             const err = new Error(data.message);
             if (data.requestId !== undefined) {
-              const waiter = pendingMetrics.get(data.requestId);
-              if (waiter) {
-                clearTimeout(waiter.timer);
+              const metricsWaiter = pendingMetrics.get(data.requestId);
+              if (metricsWaiter) {
+                clearTimeout(metricsWaiter.timer);
                 pendingMetrics.delete(data.requestId);
-                waiter.reject(err);
+                metricsWaiter.reject(err);
+                return;
+              }
+              const probeWaiter = pendingAssetProbes.get(data.requestId);
+              if (probeWaiter) {
+                clearTimeout(probeWaiter.timer);
+                pendingAssetProbes.delete(data.requestId);
+                probeWaiter.reject(err);
               }
               return;
             }
-            rejectAllPendingMetrics(err);
             if (!bootSettled) {
               bootSettled = true;
               clearReadyTimer();
+              rejectAllPendingMetrics(err);
               reject(err);
             } else {
+              markWorkerFailed(err);
               reportRuntimeError(err);
             }
           }
         };
         worker.onerror = (ev) => {
           const err = new Error(ev.message || 'Engine Worker uncaught error');
-          rejectAllPendingMetrics(err);
           if (!bootSettled) {
             bootSettled = true;
             clearReadyTimer();
+            rejectAllPendingMetrics(err);
             reject(err);
           } else {
+            markWorkerFailed(err);
             reportRuntimeError(err);
           }
         };
         worker.onmessageerror = () => {
           const err = new Error('Engine Worker message deserialization failed (onmessageerror)');
-          rejectAllPendingMetrics(err);
           if (!bootSettled) {
             bootSettled = true;
             clearReadyTimer();
+            rejectAllPendingMetrics(err);
             reject(err);
           } else {
+            markWorkerFailed(err);
             reportRuntimeError(err);
           }
         };
@@ -642,6 +715,11 @@ export async function bootstrapEngine(
   for (const [busId, gain] of initialSliderGains) {
     setEngineBusGain(busId, gain);
   }
+  if (pendingHudEnabled !== null) {
+    const bufferedHud = pendingHudEnabled;
+    pendingHudEnabled = null;
+    setEngineHudEnabled(bufferedHud);
+  }
   if (uiOverlay.isPaused()) {
     setEnginePaused(true);
   }
@@ -682,7 +760,7 @@ export async function bootstrapEngine(
     lastCssH = safeH;
     lastDpr = nextDpr;
 
-    if (worker) {
+    if (worker && !workerFailed) {
       const msg: WorkerIncomingMessage = {
         type: 'RESIZE',
         width: safeW,
@@ -756,14 +834,13 @@ export async function bootstrapEngine(
   watchDevicePixelRatio();
 
   // 6. Main-Thread Gamepad Poll Loop:
-  //    - Active in Mode A whenever `!document.hidden` (passes `uiOverlay.isPaused()` so Start unpauses!)
+  //    - Active in Mode A whenever `!document.hidden` & worker healthy (passes `uiOverlay.isPaused()` so Start unpauses!)
   //    - Active in Mode B ONLY while paused & `!document.hidden` (active Mode B polls in `onBeforeFrame`)
-  //    - Suspended completely while `document.hidden` (zero background rAF spin!)
-  let disposed = false;
+  //    - Suspended completely while `document.hidden` or after worker crash/dispose (zero background rAF spin!)
   let gamepadRafId = 0;
 
   const shouldRunStandaloneGamepadLoop = (): boolean =>
-    !disposed && !win.document.hidden && (useModeA || uiOverlay.isPaused());
+    !disposed && !workerFailed && !win.document.hidden && (useModeA || uiOverlay.isPaused());
 
   const pollGamepadLoop = (): void => {
     gamepadRafId = 0;
@@ -796,7 +873,7 @@ export async function bootstrapEngine(
     } else if (!uiOverlay.isPaused()) {
       resumeAudioSafe();
     }
-    if (worker) {
+    if (worker && !workerFailed) {
       const msg: WorkerIncomingMessage = { type: 'VISIBILITY', hidden };
       worker.postMessage(msg);
     } else if (mainThreadCore) {
@@ -838,7 +915,10 @@ export async function bootstrapEngine(
       if (mainThreadCore) {
         return mainThreadCore.getMetricsSnapshot();
       }
-      if (!worker) {
+      if (workerFailed) {
+        throw workerFailureError ?? new Error('Engine worker crashed');
+      }
+      if (!worker || disposed) {
         throw new Error('Engine runtime has been disposed');
       }
       const requestId = nextMetricsReqId++;
@@ -852,7 +932,56 @@ export async function bootstrapEngine(
         worker!.postMessage(msg);
       });
     },
+    async probeAssetStreaming(
+      request: AssetStreamingProbeRequest,
+    ): Promise<AssetStreamingProbeResult> {
+      const baseHref = win.location?.href ?? 'http://localhost/';
+      const normalizedRequest: AssetStreamingProbeRequest = {
+        ...request,
+        ...(request.ktx2Url ? { ktx2Url: new URL(request.ktx2Url, baseHref).href } : {}),
+        ...(request.glbUrl ? { glbUrl: new URL(request.glbUrl, baseHref).href } : {}),
+      };
+      if (mainThreadCore) {
+        return mainThreadCore.probeAssetStreaming(normalizedRequest);
+      }
+      if (workerFailed) {
+        throw workerFailureError ?? new Error('Engine worker crashed');
+      }
+      if (!worker || disposed) {
+        throw new Error('Engine runtime has been disposed');
+      }
+      const requestId = nextMetricsReqId++;
+      return new Promise<AssetStreamingProbeResult>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pendingAssetProbes.delete(requestId);
+          reject(
+            new Error(
+              `Timed out waiting for worker asset streaming probe (requestId=${requestId})`,
+            ),
+          );
+        }, 15_000);
+        pendingAssetProbes.set(requestId, { resolve, reject, timer });
+        const transferables: Transferable[] = [];
+        if (normalizedRequest.ktx2Bytes instanceof ArrayBuffer) {
+          transferables.push(normalizedRequest.ktx2Bytes);
+        }
+        if (normalizedRequest.glbBytes instanceof ArrayBuffer) {
+          transferables.push(normalizedRequest.glbBytes);
+        }
+        const msg: WorkerIncomingMessage = {
+          type: 'PROBE_ASSET_STREAMING',
+          requestId,
+          request: normalizedRequest,
+        };
+        if (transferables.length > 0) {
+          worker!.postMessage(msg, transferables);
+        } else {
+          worker!.postMessage(msg);
+        }
+      });
+    },
     async resumeAudio(): Promise<void> {
+      if (disposed) return;
       await audioHost?.resume();
       syncAudioSuspendedToRuntime();
     },
@@ -869,52 +998,60 @@ export async function bootstrapEngine(
     setBusGain(busId: number, linearGain: number): void {
       setEngineBusGain(busId, linearGain);
     },
-    async dispose(): Promise<void> {
-      disposed = true;
-      syncGamepadLoopState();
-      win.removeEventListener('blur', onWindowBlur);
-      win.removeEventListener('focus', onWindowFocus);
-      win.document.removeEventListener('visibilitychange', onVisibilityChange);
-      detachAudioStateListener();
-      cleanupDprWatch?.();
-      cleanupDprWatch = null;
-      canvas.removeEventListener('click', onCanvasClick);
-      resizeObserver?.disconnect();
-      pointerKeyboard.detach();
-      await webHidDualSense.disconnect();
-      uiOverlay.dispose();
+    dispose(): Promise<void> {
+      if (disposePromise) return disposePromise;
+      disposePromise = (async () => {
+        disposed = true;
+        syncGamepadLoopState();
+        win.removeEventListener('blur', onWindowBlur);
+        win.removeEventListener('focus', onWindowFocus);
+        win.document.removeEventListener('visibilitychange', onVisibilityChange);
+        detachAudioStateListener();
+        cleanupDprWatch?.();
+        cleanupDprWatch = null;
+        canvas.removeEventListener('click', onCanvasClick);
+        resizeObserver?.disconnect();
+        pointerKeyboard.detach();
+        await webHidDualSense.disconnect();
+        uiOverlay.dispose();
 
-      rejectAllPendingMetrics(new Error('Engine runtime has been disposed'));
+        rejectAllPendingMetrics(new Error('Engine runtime has been disposed'));
 
-      if (worker) {
-        const activeWorker = worker;
-        worker = null;
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            workerDisposedResolve = null;
-            resolve();
-          }, 500);
-          workerDisposedResolve = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-          const msg: WorkerIncomingMessage = { type: 'DISPOSE' };
-          activeWorker.postMessage(msg);
-        });
-        activeWorker.terminate();
-      }
-      if (mainThreadCore) {
-        await mainThreadCore.dispose();
-        mainThreadCore = null;
-      }
-      if (silentAudioFallback) {
-        silentAudioFallback.close();
-        silentAudioFallback = null;
-      }
-      if (audioHost) {
-        await audioHost.close();
-        audioHost = null;
-      }
+        if (worker && !workerFailed) {
+          const activeWorker = worker;
+          worker = null;
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+              workerDisposedResolve = null;
+              resolve();
+            }, 500);
+            workerDisposedResolve = () => {
+              clearTimeout(timer);
+              resolve();
+            };
+            const msg: WorkerIncomingMessage = { type: 'DISPOSE' };
+            activeWorker.postMessage(msg);
+          });
+          activeWorker.terminate();
+        } else if (worker) {
+          const deadWorker = worker;
+          worker = null;
+          deadWorker.terminate();
+        }
+        if (mainThreadCore) {
+          await mainThreadCore.dispose();
+          mainThreadCore = null;
+        }
+        if (silentAudioFallback) {
+          silentAudioFallback.close();
+          silentAudioFallback = null;
+        }
+        if (audioHost) {
+          await audioHost.close();
+          audioHost = null;
+        }
+      })();
+      return disposePromise;
     },
   };
 }

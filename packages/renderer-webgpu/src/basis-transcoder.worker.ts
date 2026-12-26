@@ -360,7 +360,7 @@ function transcodeKtx2(buffer: ArrayBuffer): {
         mipHeight = levelCount > 1 ? info.origHeight : info.height;
 
         const dst = new Uint8Array(
-          ktx2File.getImageTranscodedSizeInBytes(mip, layer, 0, transcoderFormat),
+          ktx2File.getImageTranscodedSizeInBytes(mip, layer, face, transcoderFormat),
         );
         const ok = ktx2File.transcodeImage(dst, mip, layer, face, transcoderFormat, 0, -1, -1);
         if (!ok) {

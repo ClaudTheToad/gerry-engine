@@ -1,5 +1,6 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { deflateSync } from 'node:zlib';
 import { expect, test, type Page } from '@playwright/test';
 
 // Never dirty tracked `docs/screenshots/*.png` during normal E2E runs; only write there when explicitly requested.
@@ -7,6 +8,177 @@ const SCREENSHOT_DIR =
   process.env.UPDATE_DOCS_SCREENSHOTS === '1'
     ? resolve(import.meta.dirname, '../../../docs/screenshots')
     : resolve(import.meta.dirname, '../../../test-results/e2e-screenshots');
+
+const USE_PREVIEW_SERVER = Boolean(process.env.CI || process.env.PLAYWRIGHT_USE_PREVIEW === '1');
+const BENCH_HARNESS_SERVER_AVAILABLE =
+  !USE_PREVIEW_SERVER ||
+  existsSync(resolve(import.meta.dirname, '../../../apps/bench-harness/dist/index.html'));
+
+/** Synthesizes a minimal 176-byte spec-compliant 4x4 Basis UASTC KTX2 container (verified with basis_transcoder.wasm). */
+function buildMinimalValidUastcKtx2(): Buffer {
+  const buf = Buffer.alloc(176);
+  const magic = [0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a];
+  for (let i = 0; i < magic.length; i++) buf[i] = magic[i]!;
+
+  // 80-byte KTX2 header: vkFormat=0 (Basis Universal), typeSize=1, 4x4, faceCount=1, levelCount=1
+  buf.writeUInt32LE(0, 12);
+  buf.writeUInt32LE(1, 16);
+  buf.writeUInt32LE(4, 20);
+  buf.writeUInt32LE(4, 24);
+  buf.writeUInt32LE(0, 28);
+  buf.writeUInt32LE(0, 32);
+  buf.writeUInt32LE(1, 36);
+  buf.writeUInt32LE(1, 40);
+  buf.writeUInt32LE(0, 44); // supercompressionScheme = NONE
+  buf.writeUInt32LE(104, 48); // dfdByteOffset
+  buf.writeUInt32LE(44, 52); // dfdByteLength
+
+  // 24-byte level-0 index at offset 80 -> 16-byte UASTC block at offset 160
+  buf.writeBigUInt64LE(160n, 80);
+  buf.writeBigUInt64LE(16n, 88);
+  buf.writeBigUInt64LE(16n, 96);
+
+  // 44-byte Khronos DFD for UASTC (colorModel=0xa6, BT709, sRGB, 4x4 block, 16 bytesPlane0)
+  buf.writeUInt32LE(44, 104); // dfdTotalSize
+  buf.writeUInt16LE(0, 108); // vendorId
+  buf.writeUInt16LE(0, 110); // descriptorType = BASICFORMAT
+  buf.writeUInt16LE(2, 112); // versionNumber
+  buf.writeUInt16LE(40, 114); // descriptorBlockSize
+  buf[116] = 0xa6; // KHR_DF_MODEL_UASTC
+  buf[117] = 1; // KHR_DF_PRIMARIES_BT709
+  buf[118] = 2; // KHR_DF_TRANSFER_SRGB
+  buf[119] = 0; // flags
+  buf[120] = 3; // texelBlockDimension0 = 4-1
+  buf[121] = 3; // texelBlockDimension1 = 4-1
+  buf[122] = 0;
+  buf[123] = 0;
+  buf[124] = 16; // bytesPlane0
+  // Single 128-bit UASTC sample descriptor at offset 132
+  buf.writeUInt16LE(0, 132); // bitOffset
+  buf[134] = 127; // bitLength (128 - 1)
+  buf[135] = 0; // channelType = RGB
+  buf.writeUInt32LE(0, 140); // lower
+  buf.writeUInt32LE(0xffffffff, 144); // upper
+
+  // 16-byte UASTC Mode 8 solid-color block (r=96, g=240, b=208, a=255)
+  const r = 96;
+  const g = 240;
+  const b = 208;
+  const a = 255;
+  buf[160] = 8 | ((r & 7) << 5);
+  buf[161] = (r >> 3) | ((g & 7) << 5);
+  buf[162] = (g >> 3) | ((b & 7) << 5);
+  buf[163] = (b >> 3) | ((a & 7) << 5);
+  buf[164] = a >> 3;
+  return buf;
+}
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc ^= bytes[i]!;
+    for (let k = 0; k < 8; k++) {
+      crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const out = Buffer.alloc(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  out.write(type, 4, 4, 'ascii');
+  data.copy(out, 8);
+  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+  return out;
+}
+
+function buildMinimal2x2RgbaPng(): Buffer {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(2, 0);
+  ihdr.writeUInt32BE(2, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const rawScanlines = Buffer.from([
+    0, 255, 64, 32, 255, 32, 255, 128, 255,
+    0, 32, 128, 255, 255, 255, 224, 64, 255,
+  ]);
+  return Buffer.concat([
+    sig,
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', deflateSync(rawScanlines)),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+/** Synthesizes a valid glTF 2.0 binary (.glb) containing 1 textured triangle + embedded 2x2 RGBA PNG bufferView. */
+function buildMinimalEmbeddedPngGlb(): Buffer {
+  const pos = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const uv = new Float32Array([0, 0, 1, 0, 0, 1]);
+  const png = buildMinimal2x2RgbaPng();
+  const binRaw = Buffer.concat([Buffer.from(pos.buffer), Buffer.from(uv.buffer), png]);
+  const binPad = (4 - (binRaw.length % 4)) % 4;
+  const binChunk = binPad > 0 ? Buffer.concat([binRaw, Buffer.alloc(binPad)]) : binRaw;
+
+  const jsonObj = {
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ mesh: 0 }],
+    meshes: [
+      {
+        primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1 }, material: 0 }],
+      },
+    ],
+    materials: [
+      {
+        pbrMetallicRoughness: {
+          baseColorTexture: { index: 0 },
+        },
+      },
+    ],
+    textures: [{ source: 0 }],
+    images: [{ bufferView: 2, mimeType: 'image/png' }],
+    buffers: [{ byteLength: binRaw.length }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: 36, target: 34962 },
+      { buffer: 0, byteOffset: 36, byteLength: 24, target: 34962 },
+      { buffer: 0, byteOffset: 60, byteLength: png.length },
+    ],
+    accessors: [
+      {
+        bufferView: 0,
+        componentType: 5126,
+        count: 3,
+        type: 'VEC3',
+        min: [0, 0, 0],
+        max: [1, 1, 0],
+      },
+      { bufferView: 1, componentType: 5126, count: 3, type: 'VEC2' },
+    ],
+  };
+
+  let jsonBuf = Buffer.from(JSON.stringify(jsonObj), 'utf8');
+  const jsonPad = (4 - (jsonBuf.length % 4)) % 4;
+  if (jsonPad > 0) {
+    jsonBuf = Buffer.concat([jsonBuf, Buffer.alloc(jsonPad, 0x20)]);
+  }
+
+  const totalLen = 12 + 8 + jsonBuf.length + 8 + binChunk.length;
+  const out = Buffer.alloc(totalLen);
+  out.writeUInt32LE(0x46546c67, 0); // "glTF"
+  out.writeUInt32LE(2, 4);
+  out.writeUInt32LE(totalLen, 8);
+  out.writeUInt32LE(jsonBuf.length, 12);
+  out.writeUInt32LE(0x4e4f534a, 16); // "JSON"
+  jsonBuf.copy(out, 20);
+  const binOff = 20 + jsonBuf.length;
+  out.writeUInt32LE(binChunk.length, binOff);
+  out.writeUInt32LE(0x004e4942, binOff + 4); // "BIN\0"
+  binChunk.copy(out, binOff + 8);
+  return out;
+}
 
 // Top-left ZeroGcTelemetryHud bounds (12..396 x 12..108, padded by 8 px).
 const HUD_EXCLUSION_RECT = { x: 0, y: 0, width: 404, height: 116 } as const;
@@ -201,6 +373,11 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
 
     await page.goto(isCiSoftware ? '/?preset=120hz&forceWebGL=1' : '/?preset=120hz');
 
+    // Verify static SVG favicon resolves cleanly with 200 OK (no `/favicon.ico` 404 noise)
+    const faviconResp = await page.request.get('/favicon.svg');
+    expect(faviconResp.status()).toBe(200);
+    expect(faviconResp.headers()['content-type'] ?? '').toContain('svg');
+
     // 1. Verify Cross-Origin Isolation (COOP + COEP) & Hardware WebGPU Adapter (!SwiftShader in hardware-gpu)
     const platformProbe = await page.evaluate(async () => {
       const isolated = window.crossOriginIsolated;
@@ -303,6 +480,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     expect(mAfterGameplay.oddTickSampleCount).toBeGreaterThanOrEqual(targetOddTicks);
     if (!isCiSoftware) {
       expect(mAfterGameplay.p95SimStepMs).toBeLessThanOrEqual(5.5);
+    } else {
+      // Loose CI SwiftShader / shared-CPU sanity bound so severe regressions cannot slip through
+      expect(mAfterGameplay.p95SimStepMs).toBeLessThanOrEqual(80);
     }
 
     // 5. Gate 0.3A — Stationary-camera live 50k entity animation proof (EXCLUDING top-left HUD rect!)
@@ -353,6 +533,27 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     const lookStats = await analyzePngScreenshotsInBrowser(page, pngStaticB, pngAfterLook);
     expect(lookStats.diffPixelsVsPrev).toBeGreaterThan(1_000);
 
+    // 6b. Real WASD locomotion (`KeyW` hold -> verifiable world-space `cameraPosition` displacement)
+    const beforeMove = await page.evaluate(() => window.__ENGINE__!.requestMetrics());
+    await page.keyboard.down('KeyW');
+    try {
+      await expect
+        .poll(
+          async () => {
+            const m = await page.evaluate(() => window.__ENGINE__!.requestMetrics());
+            return Math.hypot(
+              m.cameraPosition[0] - beforeMove.cameraPosition[0],
+              m.cameraPosition[1] - beforeMove.cameraPosition[1],
+              m.cameraPosition[2] - beforeMove.cameraPosition[2],
+            );
+          },
+          { timeout: 10_000, intervals: [50, 100] },
+        )
+        .toBeGreaterThan(0.25);
+    } finally {
+      await page.keyboard.up('KeyW');
+    }
+
     // 7. Real keyboard interaction: `F3` visibly toggles HUD OFF and back ON
     const f3StartFrame = (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex;
     await page.keyboard.press('F3');
@@ -386,9 +587,13 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     );
     expect(hudRestoreStats.diffPixelsVsPrev).toBeGreaterThan(5_000);
 
-    // 8. `Escape` opens Tier-1 Pause UI
+    // 8. `Escape` opens Tier-1 Pause UI — wait for CSS opacity transition completion before screenshotting
     await page.keyboard.press('Escape');
     await page.waitForSelector('.e3-pause-scrim[data-open="true"]', { state: 'visible' });
+    await page.waitForFunction(() => {
+      const scrim = document.querySelector('.e3-pause-scrim');
+      return Boolean(scrim && parseFloat(window.getComputedStyle(scrim).opacity) >= 0.99);
+    });
 
     const pauseShotPath = resolve(SCREENSHOT_DIR, 'sandbox-webgpu-pause-ui.png');
     const pngPause = await page.screenshot({ path: pauseShotPath, type: 'png' });
@@ -396,6 +601,45 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     expect(pauseStats.width).toBe(1280);
     expect(pauseStats.height).toBe(720);
     expect(pauseStats.diffPixelsVsPrev).toBeGreaterThan(50_000);
+
+    // 8b. Verify WCAG ARIA wiring, live keybind remap, and audio bus slider interaction inside Pause UI
+    const ariaCheck = await page.evaluate(() => {
+      const dialog = document.querySelector<HTMLElement>('.e3-pause-scrim[role="dialog"]');
+      const labelledBy = dialog?.getAttribute('aria-labelledby') ?? '';
+      const heading = labelledBy ? document.getElementById(labelledBy) : null;
+      const rebindBtn = document.querySelector<HTMLButtonElement>(
+        'button.e3-btn[data-rebind-action="0"]',
+      );
+      const sliderVal = document.querySelector<HTMLElement>(
+        '.e3-slider-row > span[aria-hidden="true"]',
+      );
+      return {
+        hasHeadingLink: Boolean(heading && heading.tagName === 'H2'),
+        rebindAriaLabel: rebindBtn?.getAttribute('aria-label') ?? '',
+        sliderValAriaHidden: sliderVal?.getAttribute('aria-hidden') ?? '',
+      };
+    });
+    expect(ariaCheck.hasHeadingLink).toBe(true);
+    expect(ariaCheck.rebindAriaLabel).toContain('Move Forward');
+    expect(ariaCheck.sliderValAriaHidden).toBe('true');
+
+    // Interactive keybind remap: rebind Move Forward (action 0) to KeyI, then restore KeyW
+    const moveFwdBtn = page.locator('button.e3-btn[data-rebind-action="0"]');
+    await moveFwdBtn.click();
+    await page.keyboard.press('KeyI');
+    await expect(moveFwdBtn).toHaveText('KeyI');
+    expect(await page.evaluate(() => window.__ENGINE__!.keybinds.resolveCode('KeyI'))).toBe(0);
+    await moveFwdBtn.click();
+    await page.keyboard.press('KeyW');
+    await expect(moveFwdBtn).toHaveText('KeyW');
+
+    // Interactive audio slider adjustment: set Combat bus (bus 2) to 40%
+    const combatSlider = page.locator('input[data-bus-id="2"]');
+    await combatSlider.fill('40');
+    await expect(combatSlider).toHaveAttribute('aria-valuetext', '40%');
+    await expect(
+      combatSlider.locator('xpath=following-sibling::span[@aria-hidden="true"]'),
+    ).toHaveText('40%');
 
     // Resume via real button click and verify `display: none` (`0` compositor layers over gameplay swapchain)
     await page.click('button[data-action="resume"]');
@@ -724,6 +968,8 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     expect(audioGateA.decayRmsL).toBeLessThan(audioGateA.activeRmsL * 0.25);
     if (!isCiSoftware) {
       expect(audioGateA.p95QuantumUs).toBeLessThanOrEqual(450);
+    } else {
+      expect(audioGateA.p95QuantumUs).toBeLessThanOrEqual(5_000);
     }
     expect(audioGateA.underruns).toBe(0);
 
@@ -743,9 +989,230 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     expect(audioGateB.decayRmsL).toBeLessThan(audioGateB.activeRmsL * 0.25);
     if (!isCiSoftware) {
       expect(audioGateB.p95QuantumUs).toBeLessThanOrEqual(450);
+    } else {
+      expect(audioGateB.p95QuantumUs).toBeLessThanOrEqual(5_000);
     }
     expect(audioGateB.underruns).toBe(0);
 
     await expectZeroErrorsAndCspViolations(page, errors);
+  });
+
+  test('Gate 0.3D — Strict-CSP Real KTX2 Basis Transcoding & Embedded-PNG GLB Streaming in Mode A Worker', async ({
+    page,
+    context,
+  }, testInfo) => {
+    const isCiSoftware = testInfo.project.name === 'ci-software';
+    const errors = await attachErrorCollectors(page);
+    const ktx2Payload = buildMinimalValidUastcKtx2();
+    const glbPayload = buildMinimalEmbeddedPngGlb();
+
+    // Use `context.route` so Dedicated Worker (`engine.worker.ts`) same-origin fetches are intercepted cleanly
+    await context.route('**/e2e-assets/test.ktx2', async (route) => {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'content-type': 'image/ktx2',
+          'cross-origin-resource-policy': 'same-origin',
+        },
+        body: ktx2Payload,
+      });
+    });
+    await context.route('**/e2e-assets/test.glb', async (route) => {
+      await route.fulfill({
+        status: 200,
+        headers: {
+          'content-type': 'model/gltf-binary',
+          'cross-origin-resource-policy': 'same-origin',
+        },
+        body: glbPayload,
+      });
+    });
+
+    try {
+      await page.goto(isCiSoftware ? '/?forceWebGL=1' : '/');
+      await page.waitForFunction(() => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__), {
+        timeout: 45_000,
+      });
+      expect(await page.evaluate(() => window.__ENGINE_BOOT_ERROR__ ?? null)).toBeNull();
+      expect(await page.evaluate(() => window.__ENGINE__!.hostMode)).toBe('worker-sab');
+
+      const probe = await page.evaluate(() =>
+        window.__ENGINE__!.probeAssetStreaming({
+          ktx2Url: '/e2e-assets/test.ktx2',
+          glbUrl: '/e2e-assets/test.glb',
+        }),
+      );
+
+      expect(probe.loadersInitialized).toBe(true);
+      expect(probe.ktx2).toBeDefined();
+      expect(probe.ktx2!.width).toBe(4);
+      expect(probe.ktx2!.height).toBe(4);
+      expect(probe.ktx2!.mipLevels).toBeGreaterThanOrEqual(1);
+      expect(probe.ktx2!.streamedVramBytes).toBeGreaterThan(0);
+
+      expect(probe.glb).toBeDefined();
+      expect(probe.glb!.meshCount).toBe(1);
+      expect(probe.glb!.textureWidth).toBe(2);
+      expect(probe.glb!.textureHeight).toBe(2);
+      expect(probe.glb!.hasImageBitmap).toBe(true);
+
+      await expectZeroErrorsAndCspViolations(page, errors);
+    } finally {
+      await context.unroute('**/e2e-assets/test.ktx2');
+      await context.unroute('**/e2e-assets/test.glb');
+    }
+  });
+
+  test('Gate 0.1D — True Non-COOP/COEP (crossOriginIsolated === false) Auto-Fallback Mode B Boot', async ({
+    page,
+  }, testInfo) => {
+    const isCiSoftware = testInfo.project.name === 'ci-software';
+    const errors = await attachErrorCollectors(page);
+
+    // Strip COOP/COEP from the document response so Chromium genuinely sets `window.crossOriginIsolated === false`
+    await page.route('**/*', async (route) => {
+      if (route.request().resourceType() !== 'document') {
+        await route.continue();
+        return;
+      }
+      const resp = await route.fetch();
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(resp.headers())) {
+        const lower = k.toLowerCase();
+        if (lower === 'cross-origin-opener-policy' || lower === 'cross-origin-embedder-policy') {
+          continue;
+        }
+        headers[k] = v;
+      }
+      await route.fulfill({ response: resp, headers });
+    });
+
+    // No `?forceModeB=1` flag: Mode B must activate automatically when crossOriginIsolated === false
+    await page.goto(isCiSoftware ? '/?forceWebGL=1' : '/');
+    await page.waitForFunction(() => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__), {
+      timeout: 45_000,
+    });
+    expect(await page.evaluate(() => window.__ENGINE_BOOT_ERROR__ ?? null)).toBeNull();
+
+    await expect
+      .poll(
+        async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+        { timeout: 25_000, intervals: [50, 100, 150] },
+      )
+      .toBeGreaterThanOrEqual(6);
+
+    const state = await page.evaluate(async () => {
+      const eng = window.__ENGINE__!;
+      return {
+        windowIsolated: window.crossOriginIsolated,
+        handleIsolated: eng.crossOriginIsolated,
+        hostMode: eng.hostMode,
+        isSharedInput: eng.inputTransport.isShared,
+        audioMode: eng.audioHost?.transport.mode ?? 'fallback',
+        metrics: await eng.requestMetrics(),
+      };
+    });
+
+    expect(state.windowIsolated).toBe(false);
+    expect(state.handleIsolated).toBe(false);
+    expect(state.hostMode).toBe('main-fallback');
+    expect(state.isSharedInput).toBe(false);
+    expect(state.audioMode).toBe('transferable-pool');
+    expect(state.metrics.totalEntities).toBe(50_000);
+    expect(state.metrics.memoryGrowCount).toBe(0);
+
+    const png = await page.screenshot({ type: 'png' });
+    const stats = await analyzePngScreenshotsInBrowser(page, png);
+    expect(stats.meanLuma).toBeGreaterThan(10);
+    expect(stats.nonBlackRatio).toBeGreaterThan(0.2);
+    await expectZeroErrorsAndCspViolations(page, errors);
+  });
+
+  test('Gate 0.1E — GitHub Pages /3.engine/ Subpath Boot & @3engine/bench-harness Smoke Test', async ({
+    page,
+    context,
+  }, testInfo) => {
+    const isCiSoftware = testInfo.project.name === 'ci-software';
+    const errors = await attachErrorCollectors(page);
+
+    // 1. Subpath deployment verification (`/3.engine/`): proxies `/3.engine/*` to root server preserving COOP/COEP/CSP
+    await context.route('http://127.0.0.1:4173/3.engine/**', async (route) => {
+      const reqUrl = new URL(route.request().url());
+      reqUrl.pathname = reqUrl.pathname.replace(/^\/3\.engine(?=\/|$)/, '') || '/';
+      const resp = await route.fetch({ url: reqUrl.href });
+      await route.fulfill({ response: resp });
+    });
+
+    try {
+      await page.goto(
+        isCiSoftware
+          ? 'http://127.0.0.1:4173/3.engine/?forceWebGL=1'
+          : 'http://127.0.0.1:4173/3.engine/',
+      );
+      await page.waitForFunction(() => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__), {
+        timeout: 45_000,
+      });
+      expect(await page.evaluate(() => window.__ENGINE_BOOT_ERROR__ ?? null)).toBeNull();
+
+      await expect
+        .poll(
+          async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+          { timeout: 25_000, intervals: [50, 100, 150] },
+        )
+        .toBeGreaterThanOrEqual(6);
+
+      const subpathMetrics = await page.evaluate(() => window.__ENGINE__!.requestMetrics());
+      expect(subpathMetrics.hostMode).toBe('worker-sab');
+      expect(subpathMetrics.totalEntities).toBe(50_000);
+      expect(subpathMetrics.memoryGrowCount).toBe(0);
+      await expectZeroErrorsAndCspViolations(page, errors);
+    } finally {
+      // Tear down Part 1's 50k render/sim worker completely before starting Part 2 so two active
+      // SwiftShader WebGL2 OffscreenCanvas loops never contend under `--disable-renderer-backgrounding`.
+      await page.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
+      await page.goto('about:blank').catch(() => {});
+      await context.unroute('http://127.0.0.1:4173/3.engine/**');
+    }
+
+    // 2. `@3engine/bench-harness` dedicated server smoke test (runs whenever bench-harness server is active)
+    if (BENCH_HARNESS_SERVER_AVAILABLE) {
+      const benchPage = await context.newPage();
+      try {
+        const benchErrors = await attachErrorCollectors(benchPage);
+        const benchFavicon = await benchPage.request.get('http://127.0.0.1:4174/favicon.svg');
+        expect(benchFavicon.status()).toBe(200);
+
+        await benchPage.goto(
+          isCiSoftware ? 'http://127.0.0.1:4174/?forceWebGL=1' : 'http://127.0.0.1:4174/',
+        );
+        await benchPage.waitForFunction(
+          () => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__),
+          { timeout: 45_000 },
+        );
+        expect(await benchPage.evaluate(() => window.__ENGINE_BOOT_ERROR__ ?? null)).toBeNull();
+        await expect(benchPage.locator('#bench-canvas')).toBeVisible();
+
+        await expect
+          .poll(
+            async () =>
+              (await benchPage.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+            { timeout: 25_000, intervals: [50, 100, 150] },
+          )
+          .toBeGreaterThanOrEqual(6);
+
+        const benchMetrics = await benchPage.evaluate(() => window.__ENGINE__!.requestMetrics());
+        expect(benchMetrics.totalEntities).toBe(50_000);
+        expect(benchMetrics.memoryGrowCount).toBe(0);
+
+        const benchPng = await benchPage.screenshot({ type: 'png' });
+        const benchStats = await analyzePngScreenshotsInBrowser(benchPage, benchPng);
+        expect(benchStats.meanLuma).toBeGreaterThan(10);
+        expect(benchStats.nonBlackRatio).toBeGreaterThan(0.2);
+        await expectZeroErrorsAndCspViolations(benchPage, benchErrors);
+      } finally {
+        await benchPage.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
+        await benchPage.close();
+      }
+    }
   });
 });

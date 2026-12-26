@@ -1,7 +1,13 @@
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { defineConfig, devices } from '@playwright/test';
 
 const isWindows = process.platform === 'win32';
 const usePreviewServer = Boolean(process.env.CI || process.env.PLAYWRIGHT_USE_PREVIEW === '1');
+const hasBenchHarnessDist = existsSync(
+  resolve(import.meta.dirname, 'apps/bench-harness/dist/index.html'),
+);
+const includeBenchHarnessServer = !usePreviewServer || hasBenchHarnessDist;
 
 const hardwareGpuArgs = [
   '--headless=new',
@@ -42,14 +48,28 @@ export default defineConfig({
     deviceScaleFactor: 1,
     trace: 'retain-on-failure',
   },
-  webServer: {
-    command: usePreviewServer
-      ? 'pnpm --filter @3engine/sandbox preview --port 4173 --host 127.0.0.1 --strictPort'
-      : 'pnpm --filter @3engine/sandbox dev --port 4173 --host 127.0.0.1 --strictPort',
-    url: 'http://127.0.0.1:4173',
-    reuseExistingServer: !process.env.CI,
-    timeout: 60_000,
-  },
+  webServer: [
+    {
+      command: usePreviewServer
+        ? 'pnpm --filter @3engine/sandbox preview --port 4173 --host 127.0.0.1 --strictPort'
+        : 'pnpm --filter @3engine/sandbox dev --port 4173 --host 127.0.0.1 --strictPort',
+      url: 'http://127.0.0.1:4173',
+      reuseExistingServer: !process.env.CI,
+      timeout: 60_000,
+    },
+    ...(includeBenchHarnessServer
+      ? [
+          {
+            command: usePreviewServer
+              ? 'pnpm --filter @3engine/bench-harness preview --port 4174 --host 127.0.0.1 --strictPort'
+              : 'pnpm --filter @3engine/bench-harness dev --port 4174 --host 127.0.0.1 --strictPort',
+            url: 'http://127.0.0.1:4174',
+            reuseExistingServer: !process.env.CI,
+            timeout: 60_000,
+          },
+        ]
+      : []),
+  ],
   projects: [
     {
       name: 'hardware-gpu',

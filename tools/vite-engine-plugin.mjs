@@ -21,13 +21,67 @@ export const ENGINE_CSP_HEADER =
 export const ENGINE_DEV_CSP_HEADER =
   "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self';";
 
-export function applySecurityAndIsolationHeaders(res, isDev = false) {
+/**
+ * Isolated per-worker CSP scoped EXCLUSIVELY to the Basis Universal KTX2 transcoder worker
+ * (`basis-transcoder.worker*.js`). Three.js's Emscripten-Embind `basis_transcoder.js` invokes
+ * `new Function(...)` inside `craftInvokerFunction`, so `'unsafe-eval'` is quarantined strictly
+ * inside this stateless worker (`default-src 'none'; worker-src 'none'`) while keeping the main
+ * document and simulation/render worker 100% free of `'unsafe-eval'`.
+ */
+export const BASIS_WORKER_CSP_HEADER =
+  "default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none';";
+
+const BASIS_WORKER_PATH_RE = /(?:^|\/)basis-transcoder\.worker(?:-[a-zA-Z0-9_-]+)?\.(?:m?js|ts)$/;
+
+/**
+ * Returns `true` when `rawUrl` targets the isolated Basis transcoder worker script
+ * (built `/assets/basis-transcoder.worker-*.js`, subpath `/:subpath/assets/...`, or Vite dev `.ts`).
+ */
+export function isBasisTranscoderWorkerPath(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const pathname = rawUrl.split('?')[0] ?? '';
+  return BASIS_WORKER_PATH_RE.test(pathname);
+}
+
+export function applySecurityAndIsolationHeaders(res, isDev = false, options = {}) {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
-  res.setHeader('Content-Security-Policy', isDev ? ENGINE_DEV_CSP_HEADER : ENGINE_CSP_HEADER);
+  const csp = options?.isBasisWorker
+    ? BASIS_WORKER_CSP_HEADER
+    : isDev
+      ? ENGINE_DEV_CSP_HEADER
+      : ENGINE_CSP_HEADER;
+  res.setHeader('Content-Security-Policy', csp);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+}
+
+/**
+ * Creates a standalone Vite plugin exposing Three.js's UMD `basis_transcoder.js` as a clean ES
+ * default export so static `{ type: 'module' }` KTX2 transcoder workers run with zero Blob URLs.
+ * Must be passed to BOTH root `plugins` (for `vite dev`) and `worker.plugins: () => [...]`
+ * (for Vite 8 production worker bundles).
+ */
+export function createBasisEsmShimPlugin(namePrefix = '3engine') {
+  return {
+    name: `${namePrefix}-basis-esm-shim`,
+    transform(code, id) {
+      const cleanId = id.split('?')[0] ?? '';
+      if (
+        cleanId.endsWith('/libs/basis/basis_transcoder.js') ||
+        cleanId.endsWith('\\libs\\basis\\basis_transcoder.js')
+      ) {
+        if (!code.includes('export default')) {
+          return {
+            code: `${code}\nexport default BASIS;\n`,
+            map: null,
+          };
+        }
+      }
+      return null;
+    },
+  };
 }
 
 /**
@@ -35,7 +89,14 @@ export function applySecurityAndIsolationHeaders(res, isDev = false) {
  * Returns `null` if the filename is unsafe or escapes `wasmDir`.
  */
 export function resolveSafeWasmFilePath(wasmDir, fileName) {
-  if (!fileName || fileName.includes('..') || fileName.includes('/') || fileName.includes('\\')) {
+  if (
+    !fileName ||
+    fileName.includes('\0') ||
+    fileName.includes(':') ||
+    fileName.includes('..') ||
+    fileName.includes('/') ||
+    fileName.includes('\\')
+  ) {
     return null;
   }
   const normalizedRoot = resolve(wasmDir);
@@ -62,14 +123,18 @@ export function createEngineVitePlugins(options) {
   const isolationPlugin = {
     name: `${prefix}-coop-coep-csp-headers`,
     configureServer(server) {
-      server.middlewares.use((_req, res, next) => {
-        applySecurityAndIsolationHeaders(res, true);
+      server.middlewares.use((req, res, next) => {
+        applySecurityAndIsolationHeaders(res, true, {
+          isBasisWorker: isBasisTranscoderWorkerPath(req.url ?? ''),
+        });
         next();
       });
     },
     configurePreviewServer(server) {
-      server.middlewares.use((_req, res, next) => {
-        applySecurityAndIsolationHeaders(res, false);
+      server.middlewares.use((req, res, next) => {
+        applySecurityAndIsolationHeaders(res, false, {
+          isBasisWorker: isBasisTranscoderWorkerPath(req.url ?? ''),
+        });
         next();
       });
     },
@@ -158,26 +223,7 @@ export function createEngineVitePlugins(options) {
     },
   };
 
-  // Expose Three.js's UMD `basis_transcoder.js` as a clean ES default export so static
-  // `{ type: 'module' }` KTX2 transcoder workers run with zero Blob URLs in both dev and build.
-  const basisEsmShimPlugin = {
-    name: `${prefix}-basis-esm-shim`,
-    transform(code, id) {
-      const cleanId = id.split('?')[0] ?? '';
-      if (
-        cleanId.endsWith('/libs/basis/basis_transcoder.js') ||
-        cleanId.endsWith('\\libs\\basis\\basis_transcoder.js')
-      ) {
-        if (!code.includes('export default')) {
-          return {
-            code: `${code}\nexport default BASIS;\n`,
-            map: null,
-          };
-        }
-      }
-      return null;
-    },
-  };
+  const basisEsmShimPlugin = createBasisEsmShimPlugin(prefix);
 
   return [isolationPlugin, sharedWasmPlugin, basisEsmShimPlugin];
 }

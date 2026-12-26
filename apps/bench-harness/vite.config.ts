@@ -1,6 +1,9 @@
 import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
-import { createEngineVitePlugins } from '../../tools/vite-engine-plugin.mjs';
+import {
+  createBasisEsmShimPlugin,
+  createEngineVitePlugins,
+} from '../../tools/vite-engine-plugin.mjs';
 
 const monorepoRoot = resolve(import.meta.dirname, '../..');
 const sharedWasmDir = resolve(monorepoRoot, 'packages/abi/wasm');
@@ -23,6 +26,7 @@ export default defineConfig({
   },
   worker: {
     format: 'es',
+    plugins: () => [createBasisEsmShimPlugin('3engine-bench-worker')],
   },
   build: {
     assetsInlineLimit: 0,

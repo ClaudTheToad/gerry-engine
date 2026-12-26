@@ -44,6 +44,60 @@ function runBenchAudioGate04(
   return runBrowserAudioWorkletGate04(wasmUrl, options);
 }
 
+let primaryBenchErrorMessage: string | null = null;
+let additionalBenchErrorCount = 0;
+
+function showBenchRuntimeErrorBanner(message: string): void {
+  if (primaryBenchErrorMessage === null) {
+    primaryBenchErrorMessage = message;
+  } else {
+    additionalBenchErrorCount += 1;
+  }
+
+  let banner = document.getElementById('e3-runtime-error-banner');
+  let msgEl = document.getElementById('e3-runtime-error-text');
+  if (!banner) {
+    banner = document.createElement('div');
+    banner.id = 'e3-runtime-error-banner';
+    banner.className = 'e3-runtime-error-banner';
+    banner.setAttribute('role', 'alert');
+
+    msgEl = document.createElement('span');
+    msgEl.id = 'e3-runtime-error-text';
+    msgEl.className = 'e3-runtime-error-text';
+
+    const actions = document.createElement('div');
+    actions.className = 'e3-runtime-error-actions';
+
+    const reloadBtn = document.createElement('button');
+    reloadBtn.type = 'button';
+    reloadBtn.className = 'e3-runtime-error-btn';
+    reloadBtn.setAttribute('data-action', 'reload-engine');
+    reloadBtn.textContent = 'Reload';
+    reloadBtn.addEventListener('click', () => {
+      window.location.reload();
+    });
+
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'e3-runtime-error-btn';
+    dismissBtn.setAttribute('data-action', 'dismiss-error');
+    dismissBtn.textContent = 'Dismiss';
+    dismissBtn.addEventListener('click', () => {
+      banner?.remove();
+    });
+
+    actions.append(reloadBtn, dismissBtn);
+    banner.append(msgEl, actions);
+    document.body.appendChild(banner);
+  }
+  if (msgEl) {
+    const suffix =
+      additionalBenchErrorCount > 0 ? ` (+${additionalBenchErrorCount} more)` : '';
+    msgEl.textContent = `3.engine bench runtime notice: ${primaryBenchErrorMessage}${suffix}`;
+  }
+}
+
 window.__RUN_AUDIO_GATE_04__ = runBenchAudioGate04;
 window.__RUN_GATE_0_4_BROWSER_WORKLET__ = runBenchAudioGate04;
 window.__ENGINE_RUNTIME_ERRORS__ = [];
@@ -68,18 +122,26 @@ async function bootBenchHarness(flags: ParsedEngineUrlFlags): Promise<EngineBoot
     onRuntimeError: (err) => {
       const msg = err.message || String(err);
       window.__ENGINE_RUNTIME_ERRORS__?.push(msg);
+      showBenchRuntimeErrorBanner(msg);
       console.error('[3.engine bench runtime error]', err);
     },
   });
 
   window.__ENGINE__ = handle;
+  let disposedOnPageHide = false;
   window.addEventListener(
     'pagehide',
     () => {
+      disposedOnPageHide = true;
       void handle.dispose().catch(() => {});
     },
     { once: true },
   );
+  window.addEventListener('pageshow', (ev) => {
+    if (ev.persisted && disposedOnPageHide) {
+      window.location.reload();
+    }
+  });
   return handle;
 }
 
@@ -88,6 +150,7 @@ if (!initialFlags.noBoot) {
   window.__ENGINE_READY__ = bootBenchHarness(initialFlags).catch((err) => {
     const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
     window.__ENGINE_BOOT_ERROR__ = msg;
+    showBenchRuntimeErrorBanner(err instanceof Error ? err.message : String(err));
     console.error('[3.engine bench boot error]', err);
     throw err;
   });

@@ -24,16 +24,58 @@ function runSandboxAudioGate04(
   return runBrowserAudioWorkletGate04(wasmUrl, options);
 }
 
+let primaryErrorMessage: string | null = null;
+let additionalErrorCount = 0;
+
 function showRuntimeErrorBanner(message: string): void {
+  if (primaryErrorMessage === null) {
+    primaryErrorMessage = message;
+  } else {
+    additionalErrorCount += 1;
+  }
+
   let banner = document.getElementById('e3-runtime-error-banner');
+  let msgEl = document.getElementById('e3-runtime-error-text');
   if (!banner) {
     banner = document.createElement('div');
     banner.id = 'e3-runtime-error-banner';
     banner.className = 'e3-runtime-error-banner';
     banner.setAttribute('role', 'alert');
+
+    msgEl = document.createElement('span');
+    msgEl.id = 'e3-runtime-error-text';
+    msgEl.className = 'e3-runtime-error-text';
+
+    const actions = document.createElement('div');
+    actions.className = 'e3-runtime-error-actions';
+
+    const reloadBtn = document.createElement('button');
+    reloadBtn.type = 'button';
+    reloadBtn.className = 'e3-runtime-error-btn';
+    reloadBtn.setAttribute('data-action', 'reload-engine');
+    reloadBtn.textContent = 'Reload';
+    reloadBtn.addEventListener('click', () => {
+      window.location.reload();
+    });
+
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'e3-runtime-error-btn';
+    dismissBtn.setAttribute('data-action', 'dismiss-error');
+    dismissBtn.textContent = 'Dismiss';
+    dismissBtn.addEventListener('click', () => {
+      banner?.remove();
+    });
+
+    actions.append(reloadBtn, dismissBtn);
+    banner.append(msgEl, actions);
     document.body.appendChild(banner);
   }
-  banner.textContent = `3.engine runtime notice: ${message}`;
+  if (msgEl) {
+    const suffix =
+      additionalErrorCount > 0 ? ` (+${additionalErrorCount} more)` : '';
+    msgEl.textContent = `3.engine runtime notice: ${primaryErrorMessage}${suffix}`;
+  }
 }
 
 declare global {
@@ -83,13 +125,20 @@ async function startSandbox(flags: ParsedEngineUrlFlags): Promise<EngineBootstra
   });
 
   window.__ENGINE__ = handle;
+  let disposedOnPageHide = false;
   window.addEventListener(
     'pagehide',
     () => {
+      disposedOnPageHide = true;
       void handle.dispose().catch(() => {});
     },
     { once: true },
   );
+  window.addEventListener('pageshow', (ev) => {
+    if (ev.persisted && disposedOnPageHide) {
+      window.location.reload();
+    }
+  });
   return handle;
 }
 

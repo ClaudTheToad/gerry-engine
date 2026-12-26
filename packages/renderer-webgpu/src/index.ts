@@ -55,6 +55,8 @@ export {
   CspSafeKTX2Loader,
   computeSolidAnglePriority,
   estimateTextureVramBytes,
+  inferCompressedBlockKind,
+  registerCspSafeGlbImagePlugin,
   type GpuCompressedBlockKind,
   type StreamRequestOptions,
   type StreamedTextureRecord,

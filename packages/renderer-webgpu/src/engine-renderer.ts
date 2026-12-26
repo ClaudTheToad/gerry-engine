@@ -74,7 +74,7 @@ export class EngineRenderer {
 
   private initialized = false;
   private deviceLost = false;
-  private backendKind: RenderBackendKind = 'webgpu';
+  private backendKind: RenderBackendKind;
   private storageResources: DualTierStorageResources | null = null;
   private postPipeline: EnginePostPipeline | null = null;
   private hud: ZeroGcTelemetryHud | null = null;
@@ -87,13 +87,20 @@ export class EngineRenderer {
   private shadowMapSize = 2048;
   private csmMaxFar = 180;
   private csmLightMargin = 80;
+  /**
+   * Three.js r188 `Renderer._onDeviceLost` permanently latches `_isDeviceLost = true` and
+   * `WebGLBackend` does not rebuild destroyed GL textures/VAOs/programs on `webglcontextrestored`.
+   * Keep `deviceLost = true` so we never issue `gl.texSubImage2D` against stale GL handles,
+   * reset arena GPU bindings, and notify the host with `requiresReinit: true` so it can perform
+   * a clean full renderer teardown + recreation.
+   */
   private readonly boundContextRestored = (): void => {
-    this.deviceLost = false;
+    this.deviceLost = true;
     this.arenaSync.resetGpuTargets();
-    if (this.storageResources?.webglDataTex) {
-      this.storageResources.webglDataTex.needsUpdate = true;
-    }
-    this.options.onContextRestored?.({ api: this.backendKind });
+    this.options.onContextRestored?.({
+      api: this.backendKind,
+      requiresReinit: true,
+    });
   };
 
   private readonly cohortShells = new Map<number, CohortShellHandle[]>();
@@ -121,14 +128,13 @@ export class EngineRenderer {
   constructor(options: EngineRendererOptions) {
     this.options = options;
     this.quality = options.quality ?? 'competitive-120hz';
+    this.backendKind = options.forceWebGL ? 'webgl2' : 'webgpu';
     this.width = Math.max(1, Math.floor(options.width));
     this.height = Math.max(1, Math.floor(options.height));
     this.pixelRatio = options.pixelRatio ?? 1;
 
     const enablePost = options.enablePostProcessing ?? true;
-    const enableHud = options.enableHud ?? true;
-    const usesPipeline = enablePost || enableHud;
-    const antialias = options.antialias ?? !usesPipeline;
+    const antialias = options.antialias ?? !enablePost;
 
     this.camera = new THREE.PerspectiveCamera(
       75,
@@ -165,11 +171,15 @@ export class EngineRenderer {
     const defaultDeviceLost = rendererHooks.onDeviceLost?.bind(this.renderer);
     rendererHooks.onDeviceLost = (info) => {
       this.deviceLost = true;
+      this.arenaSync.resetGpuTargets();
       defaultDeviceLost?.(info);
+      const api = info?.api ?? this.backendKind;
+      const reason = info?.reason ?? null;
       this.options.onDeviceLost?.({
-        api: info?.api ?? this.backendKind,
+        api,
         message: info?.message ?? 'Unknown device loss',
-        reason: info?.reason ?? null,
+        reason,
+        recoverable: reason !== 'destroyed',
       });
     };
     const defaultError = rendererHooks.onError?.bind(this.renderer);
@@ -268,19 +278,14 @@ export class EngineRenderer {
     }
 
     const enablePost = this.options.enablePostProcessing ?? true;
-    if (enablePost || this.hud !== null) {
-      // Even when `?noPost=1` disables Bloom & FXAA, keep a minimal 1-pass `RenderPipeline`
-      // (`renderOutput(pass)` -> `hud.composeOverLdrNode`) whenever the HUD is enabled so the
-      // already-sRGB HUD avoids HalfFloat `_renderOutput` AgX tonemapping, double-gamma washout,
-      // and a redundant second full-screen HDR resolve pass.
+    if (enablePost) {
       this.postPipeline = new EnginePostPipeline(
         this.renderer,
         this.scene,
         this.camera,
         {
           quality: this.quality,
-          enableBloom: enablePost ? undefined : false,
-          enableFxaa: enablePost ? (this.options.enableFxaa ?? true) : false,
+          enableFxaa: this.options.enableFxaa ?? true,
           hudOverlay: this.hud,
         },
       );
@@ -289,10 +294,13 @@ export class EngineRenderer {
         Math.floor(this.height * this.pixelRatio),
       );
     } else {
+      // Truly skip `RenderPipeline` when `?noPost=1` so direct swapchain + MSAA rendering runs
+      // and `ZeroGcTelemetryHud.render()` executes directly onto the resolved sRGB swapchain.
       this.renderer.toneMapping = THREE.AgXToneMapping;
       this.renderer.toneMappingExposure = 1.05;
     }
 
+    this.streamer.bindRenderer(this.renderer);
     if (this.options.transcoderPath !== undefined) {
       await this.streamer.initLoaders(
         this.renderer,
@@ -367,7 +375,9 @@ export class EngineRenderer {
     this.shadowMapSize = mapSize;
     sun.shadow.mapSize.set(mapSize, mapSize);
     sun.shadow.camera.near = 0.5;
-    sun.shadow.bias = -0.0004;
+    // Lean constant bias (-0.0001 -> ~0.07 m at far=700) paired with world-space normalBias (0.025)
+    // eliminates Cascade 1/2 Peter Panning on 1m props (*RTR4* §7.4; *Lengyel Vol. 2* §8.3.4).
+    sun.shadow.bias = -0.0001;
     sun.shadow.normalBias = 0.025;
 
     const cascades =
@@ -624,7 +634,7 @@ export class EngineRenderer {
     if (this.initialized) {
       if (this.sunLight && this.csmShadowNode) {
         const nextFar = this.computeCsmShadowFar(this.csmMaxFar, this.csmLightMargin);
-        if (nextFar > this.sunLight.shadow.camera.far) {
+        if (Math.abs(nextFar - this.sunLight.shadow.camera.far) > 1e-3) {
           this.sunLight.shadow.camera.far = nextFar;
           this.sunLight.shadow.camera.updateProjectionMatrix();
           const csmLights = (
@@ -726,7 +736,11 @@ export class EngineRenderer {
       this.hemiLight = null;
     }
 
-    await this.renderer.dispose();
+    try {
+      await this.renderer.dispose();
+    } catch {
+      // Ignore backend disposal errors if the GPU device/context was already lost
+    }
     this.initialized = false;
   }
 }

@@ -13,7 +13,10 @@ import {
   packI16PairLE,
 } from '@3engine/abi';
 
-// Pre-computed 64-entry BigInt bitmask lookup tables so hot event handlers allocate ZERO BigInts.
+// Pre-computed 64-entry BigInt bitmask lookup tables so action latch ops allocate ZERO BigInts.
+// Note: `BigUint64Array` `Atomics.store` requires a `bigint` for tear-free 64-bit `timestamp_us`
+// across the 32-bit rollover boundary; `SabAtomicInputTransport` caches the last truncated value
+// to skip redundant stores/allocations on repeated identical timestamps.
 const ACTION_BIT_MASKS: readonly bigint[] = Array.from({ length: 64 }, (_, i) => 1n << BigInt(i));
 const U64_ALL_ONES = 0xffff_ffff_ffff_ffffn;
 const ACTION_INV_BIT_MASKS: readonly bigint[] = ACTION_BIT_MASKS.map(
@@ -27,16 +30,12 @@ const TIMESTAMP_HI_I32_INDEX = 7;
 const I32_MIN = -2147483648;
 const I32_MAX = 2147483647;
 
-/** Atomic 64-bit `timestamp_us` store matching `Atomics.load(u64, 3)` — eliminates 32-bit rollover tearing. */
-function storeTimestampUsAtomic(u64: BigUint64Array, timestampUs: number): void {
-  const safe =
-    Number.isFinite(timestampUs) && timestampUs > 0 ? Math.trunc(timestampUs) : 0;
-  Atomics.store(u64, INPUT_U64_INDEX.timestampUs, BigInt(safe));
+function sanitizeTimestampUs(timestampUs: number): number {
+  return Number.isFinite(timestampUs) && timestampUs > 0 ? Math.trunc(timestampUs) : 0;
 }
 
 function storeTimestampUsLocal(u32: Uint32Array, timestampUs: number): void {
-  const safe =
-    Number.isFinite(timestampUs) && timestampUs > 0 ? Math.trunc(timestampUs) : 0;
+  const safe = sanitizeTimestampUs(timestampUs);
   u32[TIMESTAMP_LO_I32_INDEX] = safe >>> 0;
   u32[TIMESTAMP_HI_I32_INDEX] = Math.floor(safe / 4294967296) >>> 0;
 }
@@ -124,6 +123,8 @@ export class SabAtomicInputTransport implements InputTransport {
   private residualQ8Y = 0;
   private residualQ8Wheel = 0;
   private frameEpoch = 0;
+  private lastTimestampUs = -1;
+  private lastTimestampBigInt = 0n;
 
   private cachedWasmBuffer: ArrayBufferLike | null = null;
   private cachedWasmOffset = -1;
@@ -133,6 +134,16 @@ export class SabAtomicInputTransport implements InputTransport {
     this.buffer = sab ?? new SharedArrayBuffer(byteOffset + INPUT_FRAME_STATE_BYTES);
     this.byteOffset = byteOffset;
     this.views = createInputBufferViews(this.buffer, byteOffset);
+  }
+
+  /** Atomic 64-bit `timestamp_us` store matching `Atomics.load(u64, 3)` — eliminates 32-bit rollover tearing. */
+  private storeTimestampUs(timestampUs: number): void {
+    const safe = sanitizeTimestampUs(timestampUs);
+    if (safe !== this.lastTimestampUs) {
+      this.lastTimestampUs = safe;
+      this.lastTimestampBigInt = safe === 0 ? 0n : BigInt(safe);
+    }
+    Atomics.store(this.views.u64, INPUT_U64_INDEX.timestampUs, this.lastTimestampBigInt);
   }
 
   public pressAction(
@@ -147,7 +158,7 @@ export class SabAtomicInputTransport implements InputTransport {
     const u64 = this.views.u64;
     Atomics.or(u64, INPUT_U64_INDEX.buttonsHeld, bit);
     Atomics.or(u64, INPUT_U64_INDEX.buttonsPressedLatch, bit);
-    storeTimestampUsAtomic(u64, timestampUs);
+    this.storeTimestampUs(timestampUs);
   }
 
   public releaseAction(
@@ -168,7 +179,7 @@ export class SabAtomicInputTransport implements InputTransport {
     const u64 = this.views.u64;
     Atomics.and(u64, INPUT_U64_INDEX.buttonsHeld, invBit);
     Atomics.or(u64, INPUT_U64_INDEX.buttonsReleasedLatch, bit);
-    storeTimestampUsAtomic(u64, timestampUs);
+    this.storeTimestampUs(timestampUs);
   }
 
   public flushAllHeldActions(timestampUs: number): void {
@@ -188,7 +199,7 @@ export class SabAtomicInputTransport implements InputTransport {
     this.residualQ8X = 0;
     this.residualQ8Y = 0;
     this.residualQ8Wheel = 0;
-    storeTimestampUsAtomic(u64, timestampUs);
+    this.storeTimestampUs(timestampUs);
   }
 
   public addMouseDelta(dxPx: number, dyPx: number, timestampUs?: number): void {
@@ -230,7 +241,7 @@ export class SabAtomicInputTransport implements InputTransport {
       }
     }
     if (timestampUs !== undefined) {
-      storeTimestampUsAtomic(this.views.u64, timestampUs);
+      this.storeTimestampUs(timestampUs);
     }
   }
 
@@ -254,7 +265,7 @@ export class SabAtomicInputTransport implements InputTransport {
       }
     }
     if (timestampUs !== undefined) {
-      storeTimestampUsAtomic(this.views.u64, timestampUs);
+      this.storeTimestampUs(timestampUs);
     }
   }
 

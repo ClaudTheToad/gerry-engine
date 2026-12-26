@@ -20,7 +20,10 @@ body {
   bottom: 16px;
   left: 50%;
   transform: translateX(-50%);
-  max-width: min(640px, 92vw);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: min(680px, 92vw);
   padding: 10px 16px;
   border-radius: 8px;
   background-color: #2c1218;
@@ -30,4 +33,32 @@ body {
   font-size: 13px;
   z-index: 20;
   pointer-events: auto;
+}
+
+.e3-runtime-error-text {
+  flex: 1 1 auto;
+  word-break: break-word;
+}
+
+.e3-runtime-error-actions {
+  display: inline-flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.e3-runtime-error-btn {
+  appearance: none;
+  background-color: #4c1d28;
+  color: #ffe4e6;
+  border: 1px solid #fb7185;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.e3-runtime-error-btn:focus-visible {
+  outline: 2px solid #5ef8d4;
+  outline-offset: 2px;
 }

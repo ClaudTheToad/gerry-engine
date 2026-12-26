@@ -296,4 +296,77 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
       }
     }
   });
+
+  it('enforces WCAG 2.1 AA ARIA semantics, rejects empty e.code remaps, restores focus on dispose while paused, and exposes mouse sensitivity/invert-Y & reduced-motion CSS', () => {
+    expect(TIER1_COMPOSITOR_CSS).toContain('prefers-reduced-motion: reduce');
+    expect(TIER1_COMPOSITOR_CSS).toContain('repeat(2, minmax(0, 1fr))');
+
+    document.body.innerHTML = '<button id="pre-focus">Play</button><div id="ui-wcag"></div>';
+    const preFocus = document.getElementById('pre-focus') as HTMLButtonElement;
+    const mountNode = document.getElementById('ui-wcag')!;
+    const keybinds = new KeybindRegistry();
+    const onSens = vi.fn();
+    const onInvert = vi.fn();
+
+    const overlay = new EngineUiOverlay({
+      mountNode,
+      keybinds,
+      initialMouseSensitivity: 1.25,
+      initialInvertY: false,
+      onMouseSensitivityChange: onSens,
+      onInvertYChange: onInvert,
+    });
+
+    // 1. Dialog uses aria-labelledby referencing the heading element (no duplicate hardcoded aria-label)
+    const scrim = mountNode.querySelector<HTMLDivElement>('.e3-pause-scrim')!;
+    const title = mountNode.querySelector<HTMLHeadingElement>('h2.e3-title')!;
+    expect(title.id).toBeTruthy();
+    expect(scrim.getAttribute('aria-labelledby')).toBe(title.id);
+    expect(scrim.getAttribute('aria-label')).toBeNull();
+
+    // 2. Dynamic percentage span inside slider <label> is aria-hidden="true" so accessible name stays stable
+    const masterSlider = mountNode.querySelector<HTMLInputElement>(
+      `input[data-bus-id="${AudioBusId.Master}"]`,
+    )!;
+    const pctSpan = masterSlider.parentElement!.querySelectorAll('span')[1]!;
+    expect(pctSpan.getAttribute('aria-hidden')).toBe('true');
+
+    // 3. Keybind buttons carry descriptive aria-label naming both action & bound key
+    const jumpBtn = mountNode.querySelector<HTMLButtonElement>(
+      `button[data-rebind-action="${InputAction.Jump}"]`,
+    )!;
+    expect(jumpBtn.getAttribute('aria-label')).toBe('Jump: Space');
+
+    // 4. Empty e.code (IME / synthetic mobile event) is rejected without false "Bound Jump to ." announcement
+    preFocus.focus();
+    overlay.pause();
+    jumpBtn.click();
+    const listeningBtn = mountNode.querySelector<HTMLButtonElement>(
+      `button[data-rebind-action="${InputAction.Jump}"]`,
+    )!;
+    expect(listeningBtn.getAttribute('aria-label')).toContain('Jump: listening');
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: '', bubbles: true }));
+    expect(keybinds.resolveCode('Space')).toBe(InputAction.Jump);
+    const liveStatus = mountNode.querySelector('[aria-live="polite"]')!;
+    expect(liveStatus.textContent).not.toContain('Bound Jump');
+    expect(liveStatus.textContent).toContain('physical keyboard key');
+
+    // 5. Mouse sensitivity & Invert Y controls emit updates
+    const sensSlider = mountNode.querySelector<HTMLInputElement>(
+      'input[data-setting="mouse-sensitivity"]',
+    )!;
+    expect(sensSlider.value).toBe('125');
+    sensSlider.value = '180';
+    sensSlider.dispatchEvent(new Event('input'));
+    expect(onSens).toHaveBeenCalledWith(1.8);
+
+    const invertBox = mountNode.querySelector<HTMLInputElement>('input[data-setting="invert-y"]')!;
+    invertBox.checked = true;
+    invertBox.dispatchEvent(new Event('change'));
+    expect(onInvert).toHaveBeenCalledWith(true);
+
+    // 6. Disposing while paused restores focus to previouslyFocused element cleanly
+    overlay.dispose();
+    expect(document.activeElement).toBe(preFocus);
+  });
 });

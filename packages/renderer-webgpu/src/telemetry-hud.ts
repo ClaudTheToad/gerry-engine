@@ -482,10 +482,52 @@ export class ZeroGcTelemetryHud {
     this.uEnabled.value = this.enabled ? 1.0 : 0.0;
     if (!this.enabled) return;
     this.ensureFallbackScene();
-    const prevAutoClear = renderer.autoClear;
-    renderer.autoClear = false;
-    renderer.render(this.hudScene!, this.hudCamera!);
-    renderer.autoClear = prevAutoClear;
+    // Temporarily mirror `RenderPipeline.render()`'s direct-to-swapchain state so the already-sRGB
+    // HUD overlay draws straight onto the resolved canvas surface (`needsFrameBufferTarget === false`,
+    // `samples === 0`), avoiding AgX tonemapping, double-gamma washout, and WebGPU MSAA attachment mismatch.
+    const rendererInternal = renderer as unknown as {
+      autoClear: boolean;
+      toneMapping?: THREE.ToneMapping;
+      outputColorSpace?: THREE.ColorSpace;
+      dithering?: boolean;
+      _samples?: number;
+    };
+    const prevAutoClear = rendererInternal.autoClear;
+    const hasToneMapping = 'toneMapping' in rendererInternal;
+    const hasOutputColorSpace = 'outputColorSpace' in rendererInternal;
+    const hasDithering = 'dithering' in rendererInternal;
+    const hasSamples = typeof rendererInternal._samples === 'number';
+    const prevToneMapping = rendererInternal.toneMapping;
+    const prevOutputColorSpace = rendererInternal.outputColorSpace;
+    const prevDithering = rendererInternal.dithering;
+    const prevSamples = rendererInternal._samples;
+
+    rendererInternal.autoClear = false;
+    if (hasToneMapping) rendererInternal.toneMapping = THREE.NoToneMapping;
+    if (hasOutputColorSpace) {
+      rendererInternal.outputColorSpace =
+        THREE.ColorManagement.workingColorSpace as THREE.ColorSpace;
+    }
+    if (hasDithering) rendererInternal.dithering = false;
+    if (hasSamples) rendererInternal._samples = 0;
+
+    try {
+      renderer.render(this.hudScene!, this.hudCamera!);
+    } finally {
+      rendererInternal.autoClear = prevAutoClear;
+      if (hasToneMapping && prevToneMapping !== undefined) {
+        rendererInternal.toneMapping = prevToneMapping;
+      }
+      if (hasOutputColorSpace && prevOutputColorSpace !== undefined) {
+        rendererInternal.outputColorSpace = prevOutputColorSpace;
+      }
+      if (hasDithering && prevDithering !== undefined) {
+        rendererInternal.dithering = prevDithering;
+      }
+      if (hasSamples && prevSamples !== undefined) {
+        rendererInternal._samples = prevSamples;
+      }
+    }
   }
 
   /**

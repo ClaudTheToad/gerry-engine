@@ -5,7 +5,7 @@ import {
   type PassNode,
   type WebGPURenderer,
 } from 'three/webgpu';
-import { pass, renderOutput } from 'three/tsl';
+import { pass, renderOutput, rtt } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import type BloomNode from 'three/addons/tsl/display/BloomNode.js';
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
@@ -31,13 +31,15 @@ export interface PostPipelineConfig {
  * 1. `pass(scene, camera)` -> `HalfFloatType` (`rgba16float`) linear HDR color + Reversed-Z depth
  * 2. Single-pass separable mipmap `bloom(sceneColor, strength, radius, threshold)` in linear HDR
  * 3. `renderOutput(hdrComposite)` -> applies `AgXToneMapping` + Linear-to-sRGB + dithering
- * 4. `fxaa(ldrSrgb)` -> perceptual LDR edge anti-aliasing (`outputColorTransform = false` prevents double tonemapping!)
+ * 4. `rtt(ldrOutput, null, null, { depthBuffer: false })` -> `fxaa(...)` -> perceptual LDR edge
+ *    anti-aliasing with ZERO unused depth attachment (`outputColorTransform = false` prevents double tonemapping!)
  */
 export class EnginePostPipeline {
   private readonly renderer: WebGPURenderer;
   private readonly pipeline: RenderPipeline;
   private readonly scenePass: PassNode;
   private readonly bloomNode: BloomNode | null;
+  private readonly fxaaInputRtt: (Node & { renderTarget?: THREE.RenderTarget | null; dispose?: () => void }) | null;
   private readonly fxaaNode: (Node & { textureNode?: { dispose?: () => void }; dispose?: () => void }) | null;
   private readonly fxaaEnabled: boolean;
 
@@ -78,13 +80,21 @@ export class EnginePostPipeline {
     const ldrOutput = renderOutput(hdrNode);
     let postAaOutput: Node = ldrOutput;
     if (enableFxaa) {
-      const fxaaNode = fxaa(ldrOutput) as unknown as Node & {
+      // Explicit depthBuffer: false avoids allocating an unused full-resolution depth attachment
+      // (~4 B/px: ~3.5 MiB at 1080p / ~16 MiB at 4K) inside FXAA's internal `convertToTexture` RTT.
+      const fxaaInputRtt = rtt(ldrOutput, null, null, { depthBuffer: false }) as unknown as Node & {
+        renderTarget?: THREE.RenderTarget | null;
+        dispose?: () => void;
+      };
+      this.fxaaInputRtt = fxaaInputRtt;
+      const fxaaNode = fxaa(fxaaInputRtt) as unknown as Node & {
         textureNode?: { dispose?: () => void };
         dispose?: () => void;
       };
       this.fxaaNode = fxaaNode;
       postAaOutput = fxaaNode;
     } else {
+      this.fxaaInputRtt = null;
       this.fxaaNode = null;
     }
     this.pipeline.outputNode = config?.hudOverlay
@@ -103,6 +113,10 @@ export class EnginePostPipeline {
 
   public get isBloomEnabled(): boolean {
     return this.bloomNode !== null;
+  }
+
+  public get fxaaRenderTarget(): THREE.RenderTarget | null {
+    return this.fxaaInputRtt?.renderTarget ?? null;
   }
 
   /** Mutates bloom uniforms in-place with zero shader recompilation or object allocation. */
@@ -135,7 +149,10 @@ export class EnginePostPipeline {
 
   public dispose(): void {
     this.bloomNode?.dispose();
-    this.fxaaNode?.textureNode?.dispose?.();
+    this.fxaaInputRtt?.dispose?.();
+    if (this.fxaaNode?.textureNode && this.fxaaNode.textureNode !== this.fxaaInputRtt) {
+      this.fxaaNode.textureNode.dispose?.();
+    }
     this.fxaaNode?.dispose?.();
     this.scenePass.dispose();
     this.pipeline.dispose();

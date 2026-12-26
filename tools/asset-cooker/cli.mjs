@@ -2,23 +2,33 @@
 /**
  * `@3engine` Offline Asset Cooker CLI (`tools/asset-cooker/cli.mjs`)
  *
- * Usage (Windows PowerShell 5.1 / Node v24.14.1+):
+ * Usage (Windows PowerShell 5.1 / Node ^22.22.2 || ^24.15.0 || >=26.0.0):
  *   node tools/asset-cooker/cli.mjs --self-test
- *   node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2>
- *   node tools/asset-cooker/cli.mjs --cook-gltf <in.glb> <out.glb>
- *   node tools/asset-cooker/cli.mjs --cook-ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s]
+ *   node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2> [--root <dir>]
+ *   node tools/asset-cooker/cli.mjs --cook-gltf <in.glb> <out.glb> [--root <dir>]
+ *   node tools/asset-cooker/cli.mjs --cook-ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s] [--colorspace srgb|linear] [--normal-map] [--root <dir>]
  *
  * Integrates Wasm `meshoptimizer` (`MeshoptEncoder`, `MeshoptDecoder`, `MeshoptSimplifier`)
  * directly from `packages/renderer-webgpu/node_modules/meshoptimizer`, and drives Khronos
- * `ktx` / `toktx` + `gltfpack` when present on host `PATH`.
+ * `toktx` + `gltfpack` when present on host `PATH`.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
 const repoRoot = resolve(__dirname, '../..');
 const rendererPkgJson = resolve(repoRoot, 'packages/renderer-webgpu/package.json');
 const requireFromRenderer = createRequire(rendererPkgJson);
@@ -29,26 +39,66 @@ const KTX2_MAGIC = new Uint8Array([
 
 const VALID_KTX2_MODES = new Set(['uastc', 'etc1s']);
 const VALID_COLORSPACES = new Set(['srgb', 'linear']);
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
-function printHelp() {
+export function printHelp() {
   console.log(`@3engine Offline Asset Cooker CLI
 
 Usage:
   node tools/asset-cooker/cli.mjs --help
   node tools/asset-cooker/cli.mjs --self-test
-  node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2>
-  node tools/asset-cooker/cli.mjs --cook-ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s] [--colorspace srgb|linear] [--normal-map]
-  node tools/asset-cooker/cli.mjs --cook-gltf <in.glb> <out.glb>`);
+  node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2> [--root <dir>]
+  node tools/asset-cooker/cli.mjs --cook-ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s] [--colorspace srgb|linear] [--normal-map] [--root <dir>]
+  node tools/asset-cooker/cli.mjs --cook-gltf <in.glb> <out.glb> [--root <dir>]`);
 }
 
-function validateSafePathArg(label, rawPath, mustExist) {
+function normalizeForComparison(filePath) {
+  return process.platform === 'win32' ? filePath.toLowerCase() : filePath;
+}
+
+function resolveCanonicalPath(targetPath) {
+  const absPath = resolve(targetPath);
+  if (existsSync(absPath)) {
+    return realpathSync(absPath);
+  }
+  const parent = dirname(absPath);
+  if (parent !== absPath && existsSync(parent)) {
+    return resolve(realpathSync(parent), basename(absPath));
+  }
+  return absPath;
+}
+
+function isPathWithinRoot(candidatePath, rootDir) {
+  const canonicalRoot = resolveCanonicalPath(rootDir);
+  const canonicalCandidate = resolveCanonicalPath(candidatePath);
+  const normRoot = normalizeForComparison(canonicalRoot);
+  const normCandidate = normalizeForComparison(canonicalCandidate);
+  const rootPrefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
+  return normCandidate === normRoot || normCandidate.startsWith(rootPrefix);
+}
+
+export function validateSafePathArg(label, rawPath, mustExist, rootDir) {
   if (!rawPath || typeof rawPath !== 'string') {
     throw new Error(`Missing required ${label} path.`);
+  }
+  if (CONTROL_CHAR_RE.test(rawPath)) {
+    throw new Error(`Refusing ${label} containing NUL or ASCII control characters.`);
   }
   if (rawPath.startsWith('-')) {
     throw new Error(`Refusing ${label} starting with '-' (potential flag injection): ${rawPath}`);
   }
   const absPath = resolve(rawPath);
+  if (rootDir !== undefined && rootDir !== null) {
+    if (typeof rootDir !== 'string' || rootDir.length === 0 || CONTROL_CHAR_RE.test(rootDir)) {
+      throw new Error('Invalid --root directory path.');
+    }
+    if (!isPathWithinRoot(absPath, rootDir)) {
+      throw new Error(
+        `Refusing ${label} outside allowed --root boundary (${resolve(rootDir)}): ${absPath}`,
+      );
+    }
+  }
   if (mustExist) {
     if (!existsSync(absPath)) {
       throw new Error(`${label} file not found: ${absPath}`);
@@ -62,31 +112,75 @@ function validateSafePathArg(label, rawPath, mustExist) {
   return absPath;
 }
 
-function inspectKtx2File(filePath) {
-  const bytes = new Uint8Array(readFileSync(filePath));
-  if (bytes.byteLength < 80) {
-    throw new Error(`File too small to be KTX2 (${bytes.byteLength} B)`);
+export function assertDistinctInOutPaths(inFile, outFile) {
+  const canonIn = normalizeForComparison(resolveCanonicalPath(inFile));
+  const canonOut = normalizeForComparison(resolveCanonicalPath(outFile));
+  if (canonIn === canonOut) {
+    throw new Error(`Refusing in-place overwrite: input and output refer to the same file (${inFile}).`);
+  }
+}
+
+export function inspectKtx2File(filePath) {
+  const fd = openSync(filePath, 'r');
+  let fileBytes = 0;
+  const header = new Uint8Array(80);
+  let bytesRead = 0;
+  try {
+    fileBytes = fstatSync(fd).size;
+    if (fileBytes < 80) {
+      throw new Error(`File too small to be KTX2 (${fileBytes} B)`);
+    }
+    bytesRead = readSync(fd, header, 0, 80, 0);
+  } finally {
+    closeSync(fd);
+  }
+
+  if (bytesRead < 80) {
+    throw new Error(`Short read while inspecting KTX2 header (${bytesRead} B)`);
   }
   for (let i = 0; i < 12; i++) {
-    if (bytes[i] !== KTX2_MAGIC[i]) {
+    if (header[i] !== KTX2_MAGIC[i]) {
       throw new Error(`Invalid KTX2 identifier in ${filePath}`);
     }
   }
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const dv = new DataView(header.buffer, header.byteOffset, header.byteLength);
+  const typeSize = dv.getUint32(16, true);
+  const width = dv.getUint32(20, true);
+  const height = dv.getUint32(24, true);
+  const layers = dv.getUint32(32, true);
+  const faces = dv.getUint32(36, true);
+  const mipLevels = dv.getUint32(40, true);
   const scheme = dv.getUint32(44, true);
+
+  if (typeSize === 0) {
+    throw new Error(`Invalid KTX2 typeSize (0) in ${filePath}`);
+  }
+  if (width === 0) {
+    throw new Error(`Invalid KTX2 pixelWidth (0) in ${filePath}`);
+  }
+  if (faces !== 1 && faces !== 6) {
+    throw new Error(`Invalid KTX2 faceCount (${faces}; expected 1 or 6) in ${filePath}`);
+  }
+  const minBytesForLevels = 80 + Math.max(1, mipLevels) * 24;
+  if (fileBytes < minBytesForLevels) {
+    throw new Error(
+      `KTX2 file truncated before end of level index table (${fileBytes} B < ${minBytesForLevels} B) in ${filePath}`,
+    );
+  }
+
   const schemeNames = ['NONE', 'BASIS_LZ (ETC1S)', 'ZSTANDARD (UASTC+Zstd)', 'ZLIB'];
   return {
-    width: dv.getUint32(20, true),
-    height: dv.getUint32(24, true),
-    layers: dv.getUint32(32, true),
-    faces: dv.getUint32(36, true),
-    mipLevels: dv.getUint32(40, true),
+    width,
+    height,
+    layers,
+    faces,
+    mipLevels,
     supercompression: schemeNames[scheme] ?? `UNKNOWN(${scheme})`,
-    fileBytes: bytes.byteLength,
+    fileBytes,
   };
 }
 
-async function runMeshoptSelfTest() {
+export async function runMeshoptSelfTest() {
   const meshoptPath = requireFromRenderer.resolve('meshoptimizer');
   const { MeshoptEncoder, MeshoptDecoder, MeshoptSimplifier } = await import(
     pathToFileURL(meshoptPath).href
@@ -200,28 +294,33 @@ async function runMeshoptSelfTest() {
 
   const rawBytes = uniqueVCount * 32 + reordered.byteLength;
   const cookedBytes = encVerts.byteLength + encIdx.byteLength;
-  console.log(
-    JSON.stringify(
-      {
-        status: 'ok',
-        vertices: uniqueVCount,
-        lod0Triangles: reordered.length / 3,
-        lod1Triangles: lod1Indices.length / 3,
-        lod1RelativeError: Number(lod1Err.toFixed(5)),
-        rawFloatBytes: rawBytes,
-        cookedMeshoptBytes: cookedBytes,
-        compressionRatio: Number((rawBytes / cookedBytes).toFixed(2)),
-      },
-      null,
-      2,
-    ),
-  );
+  const summary = {
+    status: 'ok',
+    vertices: uniqueVCount,
+    lod0Triangles: reordered.length / 3,
+    lod1Triangles: lod1Indices.length / 3,
+    lod1RelativeError: Number(lod1Err.toFixed(5)),
+    rawFloatBytes: rawBytes,
+    cookedMeshoptBytes: cookedBytes,
+    compressionRatio: Number((rawBytes / cookedBytes).toFixed(2)),
+  };
+  console.log(JSON.stringify(summary, null, 2));
+  return summary;
 }
 
-function cookKtx2External(inFileRaw, outFileRaw, options = {}) {
+/**
+ * Builds deterministic Khronos `toktx` CLI arguments.
+ *
+ * NOTE on `--normal-map`: Three.js `MeshStandardNodeMaterial.normalMap` samples standard 3-channel
+ * tangent-space RGB (`normal.xyz * 2 - 1`), NOT 2-channel swizzled `rrrg` (`--normal_mode`).
+ * Therefore `--normal-map` preserves 3-channel RGB, enforces `--assign_oetf linear`, adds
+ * `--normalize` so mipmaps keep unit-length normals, and disables UASTC RDO (`--uastc_rdo_l 0`)
+ * to avoid normal-map banding artifacts on glossy PBR surfaces.
+ */
+export function buildToktxArgs(inFile, outFile, options = {}) {
   const mode = options.mode ?? 'uastc';
-  const colorspace = options.colorspace ?? (options.normalMap ? 'linear' : 'srgb');
   const normalMap = Boolean(options.normalMap);
+  const colorspace = options.colorspace ?? (normalMap ? 'linear' : 'srgb');
 
   if (!VALID_KTX2_MODES.has(mode)) {
     throw new Error(`Invalid --mode '${mode}'. Allowed values: uastc, etc1s.`);
@@ -233,10 +332,6 @@ function cookKtx2External(inFileRaw, outFileRaw, options = {}) {
     throw new Error('--normal-map requires --colorspace linear.');
   }
 
-  const inFile = validateSafePathArg('input', inFileRaw, true);
-  const outFile = validateSafePathArg('output', outFileRaw, false);
-  mkdirSync(dirname(outFile), { recursive: true });
-
   const args =
     mode === 'etc1s'
       ? ['--t2', '--genmipmap', '--bcmp', '--clevel', '4', '--qlevel', '192']
@@ -244,9 +339,26 @@ function cookKtx2External(inFileRaw, outFileRaw, options = {}) {
 
   args.push('--assign_oetf', colorspace);
   if (normalMap) {
-    args.push('--normal_mode');
+    args.push('--normalize');
+    if (mode === 'uastc') {
+      args.push('--uastc_rdo_l', '0');
+    }
   }
   args.push(outFile, inFile);
+  return args;
+}
+
+export function buildGltfpackArgs(inFile, outFile) {
+  return ['-i', inFile, '-o', outFile, '-cc', '-kn', '-km'];
+}
+
+export function cookKtx2External(inFileRaw, outFileRaw, options = {}) {
+  const inFile = validateSafePathArg('input', inFileRaw, true, options.root);
+  const outFile = validateSafePathArg('output', outFileRaw, false, options.root);
+  assertDistinctInOutPaths(inFile, outFile);
+
+  const args = buildToktxArgs(inFile, outFile, options);
+  mkdirSync(dirname(outFile), { recursive: true });
 
   const res = spawnSync('toktx', args, { stdio: 'inherit' });
   if (res.error) {
@@ -262,11 +374,13 @@ function cookKtx2External(inFileRaw, outFileRaw, options = {}) {
   }
 }
 
-function cookGltfExternal(inFileRaw, outFileRaw) {
-  const inFile = validateSafePathArg('input', inFileRaw, true);
-  const outFile = validateSafePathArg('output', outFileRaw, false);
+export function cookGltfExternal(inFileRaw, outFileRaw, options = {}) {
+  const inFile = validateSafePathArg('input', inFileRaw, true, options.root);
+  const outFile = validateSafePathArg('output', outFileRaw, false, options.root);
+  assertDistinctInOutPaths(inFile, outFile);
   mkdirSync(dirname(outFile), { recursive: true });
-  const args = ['-i', inFile, '-o', outFile, '-cc', '-kn', '-km'];
+
+  const args = buildGltfpackArgs(inFile, outFile);
   const res = spawnSync('gltfpack', args, { stdio: 'inherit' });
   if (res.error) {
     console.error(
@@ -281,11 +395,12 @@ function cookGltfExternal(inFileRaw, outFileRaw) {
   }
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   let command = null;
   const positionals = [];
   let mode;
   let colorspace;
+  let root;
   let normalMap = false;
 
   const setCommand = (next) => {
@@ -295,16 +410,25 @@ function parseCliArgs(argv) {
     command = next;
   };
 
-  // Defensively skip pnpm/npm forwarded leading '--' separator token(s)
+  // Defensively skip pnpm/npm forwarded leading '--' separator token(s) BEFORE the command
   let startIndex = 0;
   while (startIndex < argv.length && argv[startIndex] === '--') {
     startIndex += 1;
   }
+
+  let parsingOptions = true;
   for (let i = startIndex; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--') {
+    if (parsingOptions && arg === '--') {
+      // Standard POSIX end-of-options sentinel: all remaining tokens are positional arguments
+      parsingOptions = false;
       continue;
     }
+    if (!parsingOptions) {
+      positionals.push(arg);
+      continue;
+    }
+
     if (arg === '--help' || arg === '-h') {
       setCommand('help');
     } else if (arg === '--self-test') {
@@ -320,17 +444,49 @@ function parseCliArgs(argv) {
       if (!val || val.startsWith('-')) {
         throw new Error('Missing value after --mode. Allowed values: uastc, etc1s.');
       }
+      if (mode !== undefined && mode !== val) {
+        throw new Error(`Conflicting duplicate --mode values '${mode}' and '${val}'.`);
+      }
       mode = val;
     } else if (arg.startsWith('--mode=')) {
-      mode = arg.slice('--mode='.length);
+      const val = arg.slice('--mode='.length);
+      if (mode !== undefined && mode !== val) {
+        throw new Error(`Conflicting duplicate --mode values '${mode}' and '${val}'.`);
+      }
+      mode = val;
     } else if (arg === '--colorspace') {
       const val = argv[++i];
       if (!val || val.startsWith('-')) {
         throw new Error('Missing value after --colorspace. Allowed values: srgb, linear.');
       }
+      if (colorspace !== undefined && colorspace !== val) {
+        throw new Error(`Conflicting duplicate --colorspace values '${colorspace}' and '${val}'.`);
+      }
       colorspace = val;
     } else if (arg.startsWith('--colorspace=')) {
-      colorspace = arg.slice('--colorspace='.length);
+      const val = arg.slice('--colorspace='.length);
+      if (colorspace !== undefined && colorspace !== val) {
+        throw new Error(`Conflicting duplicate --colorspace values '${colorspace}' and '${val}'.`);
+      }
+      colorspace = val;
+    } else if (arg === '--root') {
+      const val = argv[++i];
+      if (!val || val.startsWith('-')) {
+        throw new Error('Missing directory path after --root.');
+      }
+      if (root !== undefined && root !== val) {
+        throw new Error(`Conflicting duplicate --root values '${root}' and '${val}'.`);
+      }
+      root = val;
+    } else if (arg.startsWith('--root=')) {
+      const val = arg.slice('--root='.length);
+      if (!val || val.startsWith('-')) {
+        throw new Error('Missing directory path after --root=.');
+      }
+      if (root !== undefined && root !== val) {
+        throw new Error(`Conflicting duplicate --root values '${root}' and '${val}'.`);
+      }
+      root = val;
     } else if (arg === '--normal-map') {
       normalMap = true;
     } else if (arg.startsWith('-')) {
@@ -340,30 +496,48 @@ function parseCliArgs(argv) {
     }
   }
 
-  return { command, positionals, mode, colorspace, normalMap };
+  return { command, positionals, mode, colorspace, normalMap, root };
 }
 
-const argv = process.argv.slice(2);
-try {
-  if (argv.length === 0) {
-    await runMeshoptSelfTest();
-  } else {
+export async function main(argv = process.argv.slice(2)) {
+  try {
+    if (argv.length === 0) {
+      await runMeshoptSelfTest();
+      return;
+    }
     const parsed = parseCliArgs(argv);
     if (parsed.command === 'help') {
-      if (parsed.positionals.length > 0 || parsed.mode !== undefined || parsed.colorspace !== undefined || parsed.normalMap) {
+      if (
+        parsed.positionals.length > 0 ||
+        parsed.mode !== undefined ||
+        parsed.colorspace !== undefined ||
+        parsed.normalMap ||
+        parsed.root !== undefined
+      ) {
         throw new Error('--help does not accept additional arguments.');
       }
       printHelp();
     } else if (parsed.command === 'self-test') {
-      if (parsed.positionals.length > 0 || parsed.mode !== undefined || parsed.colorspace !== undefined || parsed.normalMap) {
+      if (
+        parsed.positionals.length > 0 ||
+        parsed.mode !== undefined ||
+        parsed.colorspace !== undefined ||
+        parsed.normalMap ||
+        parsed.root !== undefined
+      ) {
         throw new Error('--self-test does not accept additional arguments.');
       }
       await runMeshoptSelfTest();
     } else if (parsed.command === 'inspect-ktx2') {
-      if (parsed.positionals.length !== 1 || parsed.mode !== undefined || parsed.colorspace !== undefined || parsed.normalMap) {
-        throw new Error('--inspect-ktx2 expects exactly 1 file path and no extra flags.');
+      if (
+        parsed.positionals.length !== 1 ||
+        parsed.mode !== undefined ||
+        parsed.colorspace !== undefined ||
+        parsed.normalMap
+      ) {
+        throw new Error('--inspect-ktx2 expects exactly 1 file path and no KTX2 encode flags.');
       }
-      const filePath = validateSafePathArg('KTX2', parsed.positionals[0], true);
+      const filePath = validateSafePathArg('KTX2', parsed.positionals[0], true, parsed.root);
       console.log(JSON.stringify(inspectKtx2File(filePath), null, 2));
     } else if (parsed.command === 'cook-ktx2') {
       if (parsed.positionals.length !== 2) {
@@ -373,17 +547,41 @@ try {
         mode: parsed.mode,
         colorspace: parsed.colorspace,
         normalMap: parsed.normalMap,
+        root: parsed.root,
       });
     } else if (parsed.command === 'cook-gltf') {
-      if (parsed.positionals.length !== 2 || parsed.mode !== undefined || parsed.colorspace !== undefined || parsed.normalMap) {
+      if (
+        parsed.positionals.length !== 2 ||
+        parsed.mode !== undefined ||
+        parsed.colorspace !== undefined ||
+        parsed.normalMap
+      ) {
         throw new Error('--cook-gltf expects exactly <in.glb> <out.glb> and no KTX2 flags.');
       }
-      cookGltfExternal(parsed.positionals[0], parsed.positionals[1]);
+      cookGltfExternal(parsed.positionals[0], parsed.positionals[1], {
+        root: parsed.root,
+      });
     } else {
       throw new Error('Missing command flag. Run with --help for usage.');
     }
+  } catch (err) {
+    console.error(`[asset-cooker] ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
   }
-} catch (err) {
-  console.error(`[asset-cooker] ${err instanceof Error ? err.message : String(err)}`);
-  process.exitCode = 1;
+}
+
+const isInvokedDirectly = (() => {
+  if (typeof process.argv[1] !== 'string' || process.argv[1].length === 0) return false;
+  try {
+    return (
+      normalizeForComparison(realpathSync(resolve(process.argv[1]))) ===
+      normalizeForComparison(realpathSync(__filename))
+    );
+  } catch {
+    return import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+  }
+})();
+
+if (isInvokedDirectly) {
+  await main(process.argv.slice(2));
 }

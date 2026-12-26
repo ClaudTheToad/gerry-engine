@@ -126,6 +126,30 @@ async function handleWorkerMessage(
         break;
       }
 
+      case 'PROBE_ASSET_STREAMING': {
+        if (enqueuedGeneration !== sessionGeneration) {
+          return;
+        }
+        if (!core) {
+          workerSelf.postMessage({
+            type: 'ERROR',
+            requestId: msg.requestId,
+            message: 'Engine worker runtime core is not initialized or already disposed',
+          });
+          break;
+        }
+        const result = await core.probeAssetStreaming(msg.request);
+        if (enqueuedGeneration !== sessionGeneration) {
+          return;
+        }
+        workerSelf.postMessage({
+          type: 'ASSET_STREAMING_PROBE',
+          requestId: msg.requestId,
+          result,
+        });
+        break;
+      }
+
       case 'DISPOSE': {
         if (core) {
           await core.dispose();
@@ -137,7 +161,10 @@ async function handleWorkerMessage(
     }
   } catch (err) {
     const message = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
-    const requestId = msg.type === 'REQUEST_METRICS' ? msg.requestId : undefined;
+    const requestId =
+      msg.type === 'REQUEST_METRICS' || msg.type === 'PROBE_ASSET_STREAMING'
+        ? msg.requestId
+        : undefined;
     workerSelf.postMessage(
       requestId !== undefined ? { type: 'ERROR', requestId, message } : { type: 'ERROR', message },
     );

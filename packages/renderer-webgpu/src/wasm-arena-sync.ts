@@ -438,24 +438,44 @@ export class WasmRenderArenaSync {
 
   /**
    * Applies camera transform from the synchronized `RenderFrameHeader` directly to a Three.js camera.
+   * Guards against non-finite position/quaternion scalars or degenerate zero-length quaternions.
    * Returns `true` when `camera.far` changed and projection matrix was recomputed (so callers can
    * refresh `CSMShadowNode.updateFrustums()`).
    */
   public applyCameraFromHeader(camera: THREE.PerspectiveCamera): boolean {
     const res = this.syncResult;
-    camera.position.set(
-      res.cameraPosition[0],
-      res.cameraPosition[1],
-      res.cameraPosition[2],
-    );
-    camera.quaternion.set(
-      res.cameraQuat[0],
-      res.cameraQuat[1],
-      res.cameraQuat[2],
-      res.cameraQuat[3],
-    );
+    const px = res.cameraPosition[0];
+    const py = res.cameraPosition[1];
+    const pz = res.cameraPosition[2];
+    if (Number.isFinite(px) && Number.isFinite(py) && Number.isFinite(pz)) {
+      camera.position.set(px, py, pz);
+    }
+
+    const qx = res.cameraQuat[0];
+    const qy = res.cameraQuat[1];
+    const qz = res.cameraQuat[2];
+    const qw = res.cameraQuat[3];
+    if (
+      Number.isFinite(qx) &&
+      Number.isFinite(qy) &&
+      Number.isFinite(qz) &&
+      Number.isFinite(qw)
+    ) {
+      const qLen = Math.hypot(qx, qy, qz, qw);
+      if (qLen > 1e-6) {
+        const invLen = 1 / qLen;
+        camera.quaternion.set(qx * invLen, qy * invLen, qz * invLen, qw * invLen);
+      } else {
+        camera.quaternion.identity();
+      }
+    }
+
     let projectionChanged = false;
-    if (res.cameraFar > camera.near + 1 && Math.abs(camera.far - res.cameraFar) > 1e-3) {
+    if (
+      Number.isFinite(res.cameraFar) &&
+      res.cameraFar > camera.near + 1 &&
+      Math.abs(camera.far - res.cameraFar) > 1e-3
+    ) {
       camera.far = res.cameraFar;
       camera.updateProjectionMatrix();
       projectionChanged = true;

@@ -89,6 +89,31 @@ export interface EngineRuntimeMetrics {
   paused: boolean;
 }
 
+export interface AssetStreamingProbeRequest {
+  readonly ktx2Url?: string;
+  readonly ktx2Key?: string;
+  readonly ktx2Bytes?: ArrayBuffer;
+  readonly glbUrl?: string;
+  readonly glbBytes?: ArrayBuffer;
+}
+
+export interface AssetStreamingProbeResult {
+  readonly loadersInitialized: boolean;
+  readonly ktx2?: {
+    readonly width: number;
+    readonly height: number;
+    readonly format: number;
+    readonly mipLevels: number;
+    readonly streamedVramBytes: number;
+  };
+  readonly glb?: {
+    readonly meshCount: number;
+    readonly textureWidth: number;
+    readonly textureHeight: number;
+    readonly hasImageBitmap: boolean;
+  };
+}
+
 export type WorkerIncomingMessage =
   | {
       readonly type: 'INIT';
@@ -138,6 +163,11 @@ export type WorkerIncomingMessage =
       readonly requestId: number;
     }
   | {
+      readonly type: 'PROBE_ASSET_STREAMING';
+      readonly requestId: number;
+      readonly request: AssetStreamingProbeRequest;
+    }
+  | {
       readonly type: 'DISPOSE';
     };
 
@@ -153,6 +183,11 @@ export type WorkerOutgoingMessage =
       readonly type: 'METRICS';
       readonly requestId: number;
       readonly metrics: EngineRuntimeMetrics;
+    }
+  | {
+      readonly type: 'ASSET_STREAMING_PROBE';
+      readonly requestId: number;
+      readonly result: AssetStreamingProbeResult;
     }
   | {
       readonly type: 'DISPOSED';

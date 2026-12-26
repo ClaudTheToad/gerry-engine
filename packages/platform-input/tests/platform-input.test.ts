@@ -304,7 +304,7 @@ describe('Gate 0.1 — Platform Input Sub-Frame Latching, 100k Coalesced Q24.8 &
     expect(kb.resolveCode('KeyW')).toBe(InputAction.Jump);
   });
 
-  it('handles zero-BigInt finite/non-finite timestamps and latch-before-held ordering in SabAtomicInputTransport', () => {
+  it('handles tear-free 64-bit atomic finite/non-finite timestamps and latch-before-held ordering in SabAtomicInputTransport', () => {
     const transport = new SabAtomicInputTransport();
     // Non-finite timestamps must not throw RangeError (writes 0)
     expect(() => transport.pressAction(InputAction.Jump, Number.NaN)).not.toThrow();
@@ -806,5 +806,194 @@ describe('Gate 0.1 — Platform Input Sub-Frame Latching, 100k Coalesced Q24.8 &
     expect(await hid.requestAndConnect()).toBe(true);
     expect(hid.isConnected()).toBe(true);
     await hid.disconnect();
+  });
+
+  it('prevents R2/L2 trigger double-fire, prefers mapping="standard" gamepads, reconciles stuck mouse buttons, supports sensitivity/invertY, and hardens pointer-lock & WebHID re-pair errors', async () => {
+    const transport = new SabAtomicInputTransport();
+
+    // 1. Gamepad R2/L2 uses pure canonical > 0.45 analog threshold (ignoring early browser btn.pressed=true at value=0.2)
+    let r2Val = 0.2;
+    let l2Val = 0.2;
+    const triggerPoller = new GamepadPoller({
+      transport,
+      getGamepads: () => [
+        {
+          index: 0,
+          connected: true,
+          mapping: 'standard',
+          axes: [0, 0, 0, 0],
+          buttons: Array.from({ length: 16 }, (_, idx) => ({
+            pressed: idx === 6 || idx === 7,
+            value: idx === 6 ? l2Val : idx === 7 ? r2Val : 0,
+          })),
+        },
+      ],
+    });
+    triggerPoller.poll();
+    let snap = transport.drainToSnapshot();
+    const fireBit = 1n << BigInt(InputAction.PrimaryFire);
+    const altFireBit = 1n << BigInt(InputAction.SecondaryFire);
+    expect(snap.buttonsHeld & fireBit).toBe(0n);
+    expect(snap.buttonsPressedLatch & fireBit).toBe(0n);
+    expect(snap.buttonsHeld & altFireBit).toBe(0n);
+
+    // Crossing canonical 0.45 fires exactly ONCE
+    r2Val = 0.65;
+    l2Val = 0.65;
+    triggerPoller.poll();
+    snap = transport.drainToSnapshot();
+    expect(snap.buttonsHeld & fireBit).toBe(fireBit);
+    expect(snap.buttonsPressedLatch & fireBit).toBe(fireBit);
+    expect(snap.buttonsHeld & altFireBit).toBe(altFireBit);
+
+    // Continuing deeper travel does NOT re-fire pressed latch
+    r2Val = 0.95;
+    triggerPoller.poll();
+    snap = transport.drainToSnapshot();
+    expect(snap.buttonsHeld & fireBit).toBe(fireBit);
+    expect(snap.buttonsPressedLatch & fireBit).toBe(0n);
+
+    // Release back below 0.45 releases cleanly
+    r2Val = 0.1;
+    l2Val = 0.1;
+    triggerPoller.poll();
+    snap = transport.drainToSnapshot();
+    expect(snap.buttonsHeld & fireBit).toBe(0n);
+    expect(snap.buttonsReleasedLatch & fireBit).toBe(fireBit);
+
+    // 2. GamepadPoller prefers `mapping === 'standard'` in slot 1 over non-standard HID device in slot 0
+    const prefTransport = new SabAtomicInputTransport();
+    const prefPoller = new GamepadPoller({
+      transport: prefTransport,
+      getGamepads: () => [
+        {
+          index: 0,
+          connected: true,
+          mapping: '',
+          axes: [0.9, 0.9, 0, 0],
+          buttons: [],
+        },
+        {
+          index: 1,
+          connected: true,
+          mapping: 'standard',
+          axes: [0, 0, 0.8, 0],
+          buttons: Array.from({ length: 16 }, (_, idx) => ({
+            pressed: idx === 0,
+            value: idx === 0 ? 1 : 0,
+          })),
+        },
+      ],
+    });
+    prefPoller.poll();
+    const prefSnap = prefTransport.drainToSnapshot();
+    expect((prefSnap.buttonsHeld & (1n << BigInt(InputAction.Jump))) !== 0n).toBe(true);
+    expect(prefSnap.gamepadAxes[0]).toBe(0);
+    expect(prefSnap.gamepadAxes[2]).toBeGreaterThan(0.5);
+
+    // 3. Releasing mouse buttons outside viewport without blur reconciles cleanly via e.buttons in handlePointerMove
+    const pkTransport = new SabAtomicInputTransport();
+    const pk = new PointerKeyboardController({
+      transport: pkTransport,
+      mouseSensitivity: 1.5,
+      invertY: true,
+    });
+    pk.handlePointerDown({ button: 0, buttons: 1, movementX: 0, movementY: 0 });
+    pk.handlePointerDown({ button: 2, buttons: 3, movementX: 0, movementY: 0 });
+    pkTransport.drainToSnapshot();
+
+    // Active drag applies sensitivity (1.5) & invertY (negates dy)
+    pk.handlePointerMove({ button: -1, buttons: 3, movementX: 10, movementY: 4 });
+    snap = pkTransport.drainToSnapshot();
+    expect(snap.mouseDxPx).toBeCloseTo(15, 3);
+    expect(snap.mouseDyPx).toBeCloseTo(-6, 3);
+
+    // Returning to viewport with buttons === 0 clears stuck primaryButtonHeld & releases PrimaryFire + SecondaryFire,
+    // and suppresses unlocked hover camera spin immediately!
+    pk.handlePointerMove({ button: -1, buttons: 0, movementX: 80, movementY: -40 });
+    snap = pkTransport.drainToSnapshot();
+    expect(snap.buttonsHeld & (fireBit | altFireBit)).toBe(0n);
+    expect(snap.buttonsReleasedLatch & (fireBit | altFireBit)).toBe(fireBit | altFireBit);
+    expect(snap.mouseDxPx).toBe(0);
+    expect(snap.mouseDyPx).toBe(0);
+
+    // Runtime sensitivity & invertY mutators work cleanly
+    pk.setMouseSensitivity(0.5);
+    pk.setInvertY(false);
+    expect(pk.getMouseSensitivity()).toBe(0.5);
+    expect(pk.getInvertY()).toBe(false);
+    pk.handlePointerMove({ button: -1, buttons: 1, movementX: 10, movementY: 6 });
+    snap = pkTransport.drainToSnapshot();
+    expect(snap.mouseDxPx).toBeCloseTo(5, 3);
+    expect(snap.mouseDyPx).toBeCloseTo(3, 3);
+
+    // 4. requestRawPointerLock does NOT retry on SecurityError cooldown and aborts cleanly if detach() runs mid-await
+    const secCalls: Array<unknown> = [];
+    const secElement = {
+      async requestPointerLock(opts?: { unadjustedMovement?: boolean }): Promise<void> {
+        secCalls.push(opts);
+        throw new DOMException('Cooldown active', 'SecurityError');
+      },
+    };
+    const secRes = await pk.requestRawPointerLock(secElement);
+    expect(secRes).toEqual({ locked: false, unadjustedMovement: false });
+    expect(secCalls).toHaveLength(1);
+
+    let resolvePendingLock!: () => void;
+    const pendingEl = {
+      requestPointerLock: () =>
+        new Promise<void>((r) => {
+          resolvePendingLock = r;
+        }),
+    };
+    const pendingPromise = pk.requestRawPointerLock(pendingEl);
+    pk.detach(); // increments attachGeneration while request is in-flight
+    resolvePendingLock();
+    const detachedRes = await pendingPromise;
+    expect(detachedRes).toEqual({ locked: false, unadjustedMovement: false });
+    expect(pk.isPointerLocked()).toBe(false);
+
+    // 5. WebHidDualSenseModule invokes onDisconnect & removes disconnect listener when re-pair open() fails
+    const onDisconnect = vi.fn();
+    const removeListenerSpy = vi.fn();
+    const oldDev = {
+      opened: false,
+      vendorId: SONY_VENDOR_ID,
+      productId: DUALSENSE_PRODUCT_ID,
+      productName: 'Old DualSense',
+      open: async () => {
+        oldDev.opened = true;
+      },
+      close: async () => {
+        oldDev.opened = false;
+      },
+      sendReport: vi.fn().mockResolvedValue(undefined),
+    };
+    const brokenNewDev = {
+      opened: false,
+      vendorId: SONY_VENDOR_ID,
+      productId: DUALSENSE_PRODUCT_ID,
+      productName: 'Broken New DualSense',
+      open: async () => {
+        throw new Error('USB open failed');
+      },
+      close: async () => {},
+      sendReport: vi.fn().mockResolvedValue(undefined),
+    };
+    let pairAttempt = 0;
+    const hidRepair = new WebHidDualSenseModule(
+      pkTransport,
+      {
+        requestDevice: async () => (++pairAttempt === 1 ? [oldDev] : [brokenNewDev]),
+        addEventListener: vi.fn(),
+        removeEventListener: removeListenerSpy,
+      },
+      { onDisconnect },
+    );
+    expect(await hidRepair.requestAndConnect()).toBe(true);
+    expect(await hidRepair.requestAndConnect()).toBe(false);
+    expect(onDisconnect).toHaveBeenCalledOnce();
+    expect(removeListenerSpy).toHaveBeenCalledOnce();
+    expect(hidRepair.isConnected()).toBe(false);
   });
 });

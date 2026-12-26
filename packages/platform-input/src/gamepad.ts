@@ -157,9 +157,13 @@ export class GamepadPoller {
     let selected: GamepadLike | null = null;
     for (let i = 0; i < pads.length; i++) {
       const candidate = pads[i];
-      if (candidate && candidate.connected) {
+      if (!candidate || !candidate.connected) continue;
+      if (candidate.mapping === 'standard') {
         selected = candidate;
         break;
+      }
+      if (selected === null) {
+        selected = candidate;
       }
     }
 
@@ -237,9 +241,10 @@ export class GamepadPoller {
       const btnIdx = entry[0];
       const actionId = entry[1];
       const btn = selected.buttons[btnIdx];
-      // Single canonical 0.45 analog trigger threshold matching Wasm simulation (prevents double-fire)
+      // Single canonical 0.45 analog trigger threshold for L2/R2 (removes `btn.pressed ||` so
+      // low-travel browser digital thresholds ~0.10-0.25 never double-fire against Wasm simulation).
       const isDown = Boolean(
-        btn && (btn.pressed || (btnIdx === 6 ? l2 > 0.45 : btnIdx === 7 ? r2 > 0.45 : false)),
+        btn && (btnIdx === 6 ? l2 > 0.45 : btnIdx === 7 ? r2 > 0.45 : btn.pressed),
       );
       const bit = 1 << i;
       const wasDown = (this.prevButtonMask & bit) !== 0;

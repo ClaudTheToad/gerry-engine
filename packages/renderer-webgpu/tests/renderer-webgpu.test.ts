@@ -21,6 +21,7 @@ import {
   BASIS_TRANSCODER_WASM_URL,
   BASIS_TRANSCODER_WORKER_URL,
   CspSafeKTX2Loader,
+  EnginePostPipeline,
   EngineRenderer,
   HUD_TEX_HEIGHT,
   HUD_TEX_WIDTH,
@@ -43,9 +44,11 @@ import {
   encodeOctahedralNormalSnorm16,
   estimateTextureVramBytes,
   generateMeshLodChain,
+  inferCompressedBlockKind,
   packCohortKey,
   parseKtx2Header,
   quatRotateCpu,
+  registerCspSafeGlbImagePlugin,
   trsTransformCpu,
   writeFixed2Ascii,
   writeUintAscii,
@@ -565,8 +568,8 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
     );
     expect(tinyLods[1]!.indices.length).toBeLessThanOrEqual(3);
 
-    // Synthetic 80-byte KTX2 UASTC+Zstd container header verification
-    const ktx2Buf = new Uint8Array(80);
+    // Synthetic KTX2 UASTC+Zstd container header + 12-level index table (80 + 12 * 24 = 368 bytes)
+    const ktx2Buf = new Uint8Array(80 + 12 * 24);
     ktx2Buf.set(KTX2_IDENTIFIER, 0);
     const dv = new DataView(ktx2Buf.buffer);
     dv.setUint32(16, 1, true);
@@ -718,15 +721,10 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
   });
 
   it('synchronizes directly against compiled Stage 1/2 engine_sim_simd128.wasm linear memory', async () => {
-    const canonicalWasmPath = resolve(
+    const wasmPath = resolve(
       import.meta.dirname,
       '../../abi/wasm/engine_sim_simd128.wasm',
     );
-    const legacyWasmPath = resolve(
-      import.meta.dirname,
-      '../../../apps/bench-harness/public/wasm/engine_sim_simd128.wasm',
-    );
-    const wasmPath = existsSync(canonicalWasmPath) ? canonicalWasmPath : legacyWasmPath;
     if (!existsSync(wasmPath)) {
       throw new Error("Missing Wasm binaries. Run 'pnpm build:wasm' first.");
     }
@@ -1155,11 +1153,14 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
     ).shadowNode;
     expect(csmNode?.fade).toBe(true);
 
-    // webglcontextrestored clears deviceLost and fires onContextRestored
+    // webglcontextrestored keeps deviceLost = true (Three.js r188 WebGLBackend does not rebuild GL handles)
+    // and notifies onContextRestored with backend ('webgl2') + requiresReinit: true
+    expect(csmRenderer.backend).toBe('webgl2');
+    expect(csmRenderer.directionalSunLight!.shadow.bias).toBeCloseTo(-0.0001, 6);
     (csmRenderer as unknown as { deviceLost: boolean }).deviceLost = true;
     for (const fn of canvasListeners.get('webglcontextrestored') ?? []) fn();
-    expect(csmRenderer.isDeviceLost).toBe(false);
-    expect(onContextRestored).toHaveBeenCalledWith({ api: 'webgpu' });
+    expect(csmRenderer.isDeviceLost).toBe(true);
+    expect(onContextRestored).toHaveBeenCalledWith({ api: 'webgl2', requiresReinit: true });
 
     // 2. Narrow-viewport HUD (< 408px CSS) clamps panel width proportionally without clipping
     const narrowHud = new ZeroGcTelemetryHud(360, 640, 0);
@@ -1270,12 +1271,13 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
       expect(dupDisposeSpy).toHaveBeenCalledTimes(1);
 
       // Growing base engine VRAM over budget triggers LRU eviction automatically
+      const preExistingDisposeSpy = vi.spyOn(preExisting, 'dispose');
       const extraTex = new THREE.Texture();
       const extraDisposeSpy = vi.spyOn(extraTex, 'dispose');
       streamer.registerTexture('extra_evictable', extraTex, 3 * MB, false);
       streamer.setBaseEngineVramBytes(4 * MB);
       expect(streamer.vramUsedBytes).toBeLessThanOrEqual(6 * MB);
-      expect(extraDisposeSpy.mock.calls.length + vi.spyOn(preExisting, 'dispose').mock.calls.length).toBeGreaterThanOrEqual(0);
+      expect(extraDisposeSpy.mock.calls.length + preExistingDisposeSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
       expect(streamer.cachedCount).toBeLessThan(3);
 
       // loadGltf post-dispose cleanup disposes material textures (map, normalMap, roughnessMap)
@@ -1301,5 +1303,337 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
       globalThis.fetch = origFetch;
       streamer.dispose();
     }
+  });
+
+  it('verifies Wave 2 renderer fixes: post-pipeline depthless FXAA RTT, ?noPost=1 fallback HUD + MSAA, CSP GLB images, VRAM block inference, NaN camera guard & cooker validation', async () => {
+    // 1. EnginePostPipeline: depthless FXAA RTT (zero unused full-res depth attachment), mobile-balanced disables bloom,
+    //    setBloomParameters / setExposure / resize / dispose execute cleanly
+    const offscreenCanvas = {
+      width: 1280,
+      height: 720,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getContext: () => null,
+    } as unknown as OffscreenCanvas;
+
+    const postRenderer = new EngineRenderer({
+      canvas: offscreenCanvas,
+      width: 1280,
+      height: 720,
+      forceWebGL: true,
+      quality: 'competitive-120hz',
+      enablePostProcessing: true,
+      enableHud: false,
+    });
+    expect(
+      (postRenderer.renderer as unknown as { samples?: number; _samples?: number }).samples ?? 0,
+    ).toBe(0);
+
+    const post120 = new EnginePostPipeline(
+      postRenderer.renderer,
+      postRenderer.scene,
+      postRenderer.camera,
+      { quality: 'competitive-120hz', enableBloom: true, enableFxaa: true },
+    );
+    expect(post120.isBloomEnabled).toBe(true);
+    expect(post120.isFxaaEnabled).toBe(true);
+    expect(post120.fxaaRenderTarget).not.toBeNull();
+    expect(post120.fxaaRenderTarget!.depthBuffer).toBe(false);
+    expect(post120.fxaaRenderTarget!.stencilBuffer).toBe(false);
+    post120.setBloomParameters(0.42, 0.55, 1.05);
+    const bloomInternal = (
+      post120 as unknown as {
+        bloomNode: {
+          strength: { value: number };
+          radius: { value: number };
+          threshold: { value: number };
+        } | null;
+      }
+    ).bloomNode!;
+    expect(bloomInternal.strength.value).toBeCloseTo(0.42, 5);
+    expect(bloomInternal.radius.value).toBeCloseTo(0.55, 5);
+    expect(bloomInternal.threshold.value).toBeCloseTo(1.05, 5);
+    post120.setExposure(1.25);
+    expect(postRenderer.renderer.toneMappingExposure).toBeCloseTo(1.25, 5);
+    post120.resize(1920, 1080);
+    post120.dispose();
+
+    const postMobile = new EnginePostPipeline(
+      postRenderer.renderer,
+      postRenderer.scene,
+      postRenderer.camera,
+      { quality: 'mobile-balanced', enableBloom: true, enableFxaa: false },
+    );
+    expect(postMobile.isBloomEnabled).toBe(true);
+    const postMobileDefault = new EnginePostPipeline(
+      postRenderer.renderer,
+      postRenderer.scene,
+      postRenderer.camera,
+      { quality: 'mobile-balanced', enableFxaa: false },
+    );
+    expect(postMobileDefault.isBloomEnabled).toBe(false);
+    expect(postMobileDefault.isFxaaEnabled).toBe(false);
+    expect(postMobileDefault.fxaaRenderTarget).toBeNull();
+    postMobileDefault.dispose();
+    postMobile.dispose();
+    postRenderer.dispose();
+
+    // 2. ?noPost=1 (enablePostProcessing: false) with telemetry HUD: enables MSAA by default,
+    //    bypasses EnginePostPipeline in init(), binds streamer, and ZeroGcTelemetryHud.render() restores swapchain state
+    const onDeviceLost = vi.fn();
+    const noPostRenderer = new EngineRenderer({
+      canvas: offscreenCanvas,
+      width: 1280,
+      height: 720,
+      forceWebGL: true,
+      enablePostProcessing: false,
+      enableHud: true,
+      buildDefaultStaticArena: false,
+      onDeviceLost,
+    });
+    expect(
+      (noPostRenderer.renderer as unknown as { _samples?: number })._samples,
+    ).toBeGreaterThan(0);
+
+    vi.spyOn(noPostRenderer.renderer, 'init').mockResolvedValue(noPostRenderer.renderer);
+    vi.spyOn(noPostRenderer.renderer, 'setPixelRatio').mockImplementation(() => {});
+    vi.spyOn(noPostRenderer.renderer, 'setSize').mockImplementation(() => {});
+    const resolvedBackend = await noPostRenderer.init();
+    expect(resolvedBackend).toBe('webgl2');
+    expect((noPostRenderer as unknown as { postPipeline: unknown }).postPipeline).toBeNull();
+    expect(noPostRenderer.telemetryHud).not.toBeNull();
+
+    const mockSwapchainRenderer = {
+      autoClear: true,
+      toneMapping: THREE.AgXToneMapping,
+      outputColorSpace: THREE.SRGBColorSpace,
+      dithering: true,
+      _samples: 4,
+      render: vi.fn(() => {
+        expect(mockSwapchainRenderer.autoClear).toBe(false);
+        expect(mockSwapchainRenderer.toneMapping).toBe(THREE.NoToneMapping);
+        expect(mockSwapchainRenderer.outputColorSpace).toBe(
+          THREE.ColorManagement.workingColorSpace,
+        );
+        expect(mockSwapchainRenderer.dithering).toBe(false);
+        expect(mockSwapchainRenderer._samples).toBe(0);
+      }),
+    };
+    noPostRenderer.telemetryHud!.render(mockSwapchainRenderer as never);
+    expect(mockSwapchainRenderer.render).toHaveBeenCalledTimes(1);
+    expect(mockSwapchainRenderer.autoClear).toBe(true);
+    expect(mockSwapchainRenderer.toneMapping).toBe(THREE.AgXToneMapping);
+    expect(mockSwapchainRenderer.outputColorSpace).toBe(THREE.SRGBColorSpace);
+    expect(mockSwapchainRenderer.dithering).toBe(true);
+    expect(mockSwapchainRenderer._samples).toBe(4);
+
+    // onDeviceLost reports recoverable: true for transient/unknown reasons and false for 'destroyed'
+    const rawHooks = noPostRenderer.renderer as unknown as {
+      onDeviceLost?: (info: { api?: string; message?: string; reason?: string }) => void;
+    };
+    rawHooks.onDeviceLost?.({ api: 'webgl2', message: 'driver reset', reason: 'unknown' });
+    expect(onDeviceLost).toHaveBeenCalledWith({
+      api: 'webgl2',
+      message: 'driver reset',
+      reason: 'unknown',
+      recoverable: true,
+    });
+    rawHooks.onDeviceLost?.({ api: 'webgl2', message: 'explicit destroy', reason: 'destroyed' });
+    expect(onDeviceLost).toHaveBeenLastCalledWith({
+      api: 'webgl2',
+      message: 'explicit destroy',
+      reason: 'destroyed',
+      recoverable: false,
+    });
+
+    // 3. Bidirectional CSM sun.shadow.camera.far update on resize() (grows on ultrawide, shrinks on narrow portrait)
+    const sunCam = noPostRenderer.directionalSunLight!.shadow.camera;
+    noPostRenderer.resize(3440, 1440, 1);
+    const ultrawideFar = sunCam.far;
+    noPostRenderer.resize(720, 1280, 1);
+    const portraitFar = sunCam.far;
+    expect(ultrawideFar).toBeGreaterThan(portraitFar);
+    expect(portraitFar).toBeGreaterThanOrEqual(700);
+    await noPostRenderer.dispose();
+
+    // 4. CspSafeKTX2Loader.dispose() clears transcoderPending and transcoderBinary cleanly
+    const loader = new CspSafeKTX2Loader();
+    (loader as unknown as { transcoderBinary: ArrayBuffer | null }).transcoderBinary =
+      new ArrayBuffer(32);
+    loader.transcoderPending = Promise.resolve();
+    loader.dispose();
+    expect(loader.transcoderPending).toBeNull();
+    expect(
+      (loader as unknown as { transcoderBinary: ArrayBuffer | null }).transcoderBinary,
+    ).toBeNull();
+
+    // 5. registerCspSafeGlbImagePlugin decodes embedded bufferView & data:image URIs via createImageBitmap
+    //    without calling URL.createObjectURL or fetch
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    const origCreateObjectURL = URL.createObjectURL;
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL');
+    const fakeBitmap = { width: 4, height: 4, close: vi.fn() } as unknown as ImageBitmap;
+    const createBitmapSpy = vi.fn(async () => fakeBitmap);
+    globalThis.createImageBitmap = createBitmapSpy as unknown as typeof createImageBitmap;
+    try {
+      const plugins: Array<(parser: unknown) => { name: string; loadTexture?: (idx: number) => Promise<THREE.Texture> | null }> = [];
+      const fakeGltfLoader = {
+        register: (cb: (parser: unknown) => { name: string; loadTexture?: (idx: number) => Promise<THREE.Texture> | null }) => {
+          plugins.push(cb);
+          return fakeGltfLoader;
+        },
+      };
+      registerCspSafeGlbImagePlugin(fakeGltfLoader as never);
+      expect(plugins.length).toBe(1);
+
+      const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]).buffer;
+      const fakeParser = {
+        json: {
+          textures: [
+            { source: 0, sampler: 0, name: 'embedded_albedo' },
+            { source: 1, name: 'data_uri_albedo' },
+            { extensions: { KHR_texture_basisu: { source: 2 } } },
+          ],
+          images: [
+            { bufferView: 0, mimeType: 'image/png', name: 'img0' },
+            { uri: 'data:image/png;base64,iVBORw0KGgo=', name: 'img1' },
+            { bufferView: 1, mimeType: 'image/ktx2' },
+          ],
+          samplers: [{ magFilter: 9728, minFilter: 9728, wrapS: 33071, wrapT: 33071 }],
+        },
+        sourceCache: {} as Record<number, Promise<THREE.Texture>>,
+        textureCache: {} as Record<string, Promise<THREE.Texture | null>>,
+        associations: new Map<unknown, unknown>(),
+        getDependency: vi.fn(async () => pngBytes),
+      };
+      const plugin = plugins[0]!(fakeParser);
+      const tex0 = await plugin.loadTexture!(0);
+      expect(tex0).toBeInstanceOf(THREE.Texture);
+      expect(tex0!.image).toBe(fakeBitmap);
+      expect(tex0!.magFilter).toBe(THREE.NearestFilter);
+      expect(tex0!.wrapS).toBe(THREE.ClampToEdgeWrapping);
+      expect(tex0!.generateMipmaps).toBe(false);
+
+      const tex1 = await plugin.loadTexture!(1);
+      expect(tex1).toBeInstanceOf(THREE.Texture);
+      expect(tex1!.image).toBe(fakeBitmap);
+
+      // KHR_texture_basisu must be left to GLTFTextureBasisUExtension -> CspSafeKTX2Loader
+      expect(plugin.loadTexture!(2)).toBeNull();
+      expect(createBitmapSpy).toHaveBeenCalledTimes(2);
+      expect(createObjectUrlSpy).not.toHaveBeenCalled();
+    } finally {
+      globalThis.createImageBitmap = origCreateImageBitmap;
+      createObjectUrlSpy.mockRestore();
+      void origCreateObjectURL;
+    }
+
+    // 6. inferCompressedBlockKind accurately maps WebGPU/WebGL2 texture formats for VRAM accounting
+    const bc7Tex = new THREE.CompressedTexture([], 256, 256, THREE.RGBA_BPTC_Format);
+    const bc1Tex = new THREE.CompressedTexture([], 256, 256, THREE.RGB_S3TC_DXT1_Format);
+    const rgbaTex = new THREE.DataTexture(null, 256, 256, THREE.RGBAFormat);
+    const rgbaHalfTex = new THREE.DataTexture(null, 256, 256, THREE.RGBAFormat, THREE.HalfFloatType);
+    expect(inferCompressedBlockKind(bc7Tex)).toBe('bc7-astc4x4');
+    expect(inferCompressedBlockKind(bc1Tex)).toBe('bc1-etc2');
+    expect(inferCompressedBlockKind(rgbaTex)).toBe('rgba8');
+    expect(inferCompressedBlockKind(rgbaHalfTex)).toBe('rgba16f');
+    bc7Tex.dispose();
+    bc1Tex.dispose();
+    rgbaTex.dispose();
+    rgbaHalfTex.dispose();
+
+    // 7. WasmRenderArenaSync.applyCameraFromHeader guards against NaN/Infinity & zero-length quaternions
+    const syncer = new WasmRenderArenaSync();
+    const cam = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 1000);
+    cam.position.set(1, 2, 3);
+    cam.quaternion.set(0.5, 0.5, 0.5, 0.5);
+    const badMem = new WebAssembly.Memory({ initial: 64, maximum: 64 });
+    const badBktOffset = RENDER_FRAME_HEADER_BYTES;
+    const badInstOffset = badBktOffset + RENDER_MAX_BUCKETS * RENDER_BUCKET_DESCRIPTOR_BYTES;
+    const badU32 = new Uint32Array(badMem.buffer, 0, 16);
+    badU32[0] = RENDER_FRAME_MAGIC;
+    badU32[1] = 64;
+    badU32[2] = 1;
+    badU32[4] = badInstOffset;
+    badU32[5] = 0;
+    badU32[6] = badBktOffset;
+    badU32[7] = 0;
+    const badF32 = new Float32Array(badMem.buffer, 0, 16);
+    badF32[8] = Number.NaN;
+    badF32[9] = Number.POSITIVE_INFINITY;
+    badF32[10] = 5;
+    badF32[11] = Number.POSITIVE_INFINITY; // non-finite cameraFar -> preserved
+    badF32[12] = 0;
+    badF32[13] = 0;
+    badF32[14] = 0;
+    badF32[15] = 0; // zero-length quaternion -> must reset to identity (0,0,0,1)
+    syncer.sync(badMem, 0, {
+      isWebGPU: true,
+      renderer: null,
+      ssboAttr: null,
+      webglDataTex: null,
+    });
+    expect(syncer.applyCameraFromHeader(cam)).toBe(false);
+    expect(cam.position.x).toBe(1);
+    expect(cam.position.y).toBe(2);
+    expect(cam.position.z).toBe(3);
+    expect(cam.quaternion.x).toBe(0);
+    expect(cam.quaternion.y).toBe(0);
+    expect(cam.quaternion.z).toBe(0);
+    expect(cam.quaternion.w).toBe(1);
+    expect(cam.far).toBe(1000);
+
+    // 8. asset-cooker-core validation: positionHalfExtent, decodeCookedMeshopt invalid stride/count,
+    //    generateMeshLodChain OOB index, parseKtx2Header zero width / invalid faceCount / truncated level index
+    const unitTri = await cookMeshWithMeshopt({
+      positions: new Float32Array([-2, -1, 0, 4, 3, 2, 0, 1, 0]),
+      normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+      uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
+      indices: new Uint32Array([0, 1, 2]),
+    });
+    expect(unitTri.positionHalfExtent).toBeCloseTo(3, 5);
+    await expect(
+      decodeCookedMeshopt({ ...unitTri, vertexStrideBytes: 3 }),
+    ).rejects.toThrow(/vertexStrideBytes/i);
+    await expect(
+      decodeCookedMeshopt({ ...unitTri, vertexCount: 0 }),
+    ).rejects.toThrow(/vertexCount/i);
+    await expect(
+      decodeCookedMeshopt({ ...unitTri, compressedVertices: new Uint8Array(0) }),
+    ).rejects.toThrow(/compressedVertices/i);
+    await expect(
+      generateMeshLodChain(
+        new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+        new Uint32Array([0, 1, 99]),
+        [0.5],
+      ),
+    ).rejects.toThrow(/out of bounds/i);
+
+    // KTX2 truncated level-index table (< 80 + levelCount * 24)
+    const truncKtx2 = new Uint8Array(80);
+    truncKtx2.set(KTX2_IDENTIFIER, 0);
+    const tdv = new DataView(truncKtx2.buffer);
+    tdv.setUint32(16, 1, true);
+    tdv.setUint32(20, 512, true);
+    tdv.setUint32(24, 512, true);
+    tdv.setUint32(36, 1, true);
+    tdv.setUint32(40, 10, true); // needs 80 + 240 = 320 bytes
+    expect(() => parseKtx2Header(truncKtx2)).toThrow(/level index/i);
+
+    // KTX2 invalid faceCount = 3
+    const badFaceKtx2 = new Uint8Array(80 + 24);
+    badFaceKtx2.set(KTX2_IDENTIFIER, 0);
+    const fdv = new DataView(badFaceKtx2.buffer);
+    fdv.setUint32(16, 1, true);
+    fdv.setUint32(20, 64, true);
+    fdv.setUint32(24, 64, true);
+    fdv.setUint32(36, 3, true); // invalid faceCount
+    fdv.setUint32(40, 1, true);
+    expect(() => parseKtx2Header(badFaceKtx2)).toThrow(/faceCount/i);
+
+    // KTX2 pixelWidth === 0
+    fdv.setUint32(36, 1, true);
+    fdv.setUint32(20, 0, true);
+    expect(() => parseKtx2Header(badFaceKtx2)).toThrow(/pixelWidth/i);
   });
 });

@@ -17,10 +17,16 @@ export interface EngineUiOverlayOptions {
   readonly keybinds: KeybindRegistry;
   readonly initialStatus?: PlatformStatusSummary;
   readonly initialPaused?: boolean;
+  /** Optional initial mouse look sensitivity (`0.2..3.0`, default `1.0`). */
+  readonly initialMouseSensitivity?: number;
+  /** Optional initial vertical look inversion (default `false`). */
+  readonly initialInvertY?: boolean;
   /** Optional CSP nonce applied only if falling back to a `<style>` element when constructable `CSSStyleSheet` is unavailable. */
   readonly cspNonce?: string;
   readonly onPauseChange?: (paused: boolean) => void;
   readonly onAudioBusGainChange?: (busId: number, linearGain: number) => void;
+  readonly onMouseSensitivityChange?: (sensitivity: number) => void;
+  readonly onInvertYChange?: (invertY: boolean) => void;
   readonly onConnectWebHidRequested?: () => Promise<boolean>;
 }
 
@@ -40,6 +46,7 @@ const AUDIO_BUS_CONTROLS: readonly BusControlEntry[] = [
 ];
 
 const STYLE_ELEMENT_ID = 'e3-tier1-ui-styles';
+let NEXT_OVERLAY_ID = 1;
 interface DocumentStyleRecord {
   count: number;
   sheet?: CSSStyleSheet;
@@ -69,6 +76,8 @@ export class EngineUiOverlay {
 
   private readonly onPauseChange?: (paused: boolean) => void;
   private readonly onAudioBusGainChange?: (busId: number, linearGain: number) => void;
+  private readonly onMouseSensitivityChange?: (sensitivity: number) => void;
+  private readonly onInvertYChange?: (invertY: boolean) => void;
   private readonly onConnectWebHidRequested?: () => Promise<boolean>;
   private readonly cspNonce?: string;
 
@@ -89,6 +98,10 @@ export class EngineUiOverlay {
     const label = binding?.label ?? `Action ${targetActionId}`;
     if (e.code === 'Escape') {
       this.announceLiveStatus(`Keybind remap for ${label} cancelled.`);
+    } else if (!e.code) {
+      this.announceLiveStatus(
+        `Could not capture key for ${label}; press a physical keyboard key.`,
+      );
     } else if (
       (targetActionId === InputAction.PauseMenu || targetActionId === InputAction.DebugOverlay) &&
       RESERVED_MODAL_NAV_CODES.has(e.code)
@@ -144,6 +157,8 @@ export class EngineUiOverlay {
     this.keybinds = options.keybinds;
     this.onPauseChange = options.onPauseChange;
     this.onAudioBusGainChange = options.onAudioBusGainChange;
+    this.onMouseSensitivityChange = options.onMouseSensitivityChange;
+    this.onInvertYChange = options.onInvertYChange;
     this.onConnectWebHidRequested = options.onConnectWebHidRequested;
     this.cspNonce = options.cspNonce;
     this.status = options.initialStatus ?? {
@@ -157,11 +172,13 @@ export class EngineUiOverlay {
     this.injectStylesOnce();
     this.root.classList.add('e3-ui-root');
 
+    const titleId = `e3-dialog-title-${NEXT_OVERLAY_ID++}`;
+
     this.scrim = this.doc.createElement('div');
     this.scrim.className = 'e3-pause-scrim';
     this.scrim.setAttribute('role', 'dialog');
     this.scrim.setAttribute('aria-modal', 'true');
-    this.scrim.setAttribute('aria-label', 'Engine Settings & Controls');
+    this.scrim.setAttribute('aria-labelledby', titleId);
 
     const card = this.doc.createElement('div');
     card.className = 'e3-modal-card';
@@ -170,6 +187,7 @@ export class EngineUiOverlay {
     header.className = 'e3-header-row';
 
     const title = this.doc.createElement('h2');
+    title.id = titleId;
     title.className = 'e3-title';
     title.textContent = '3.engine — Platform & Controls';
 
@@ -192,6 +210,7 @@ export class EngineUiOverlay {
     audioHeading.textContent = 'Audio Priority Buses';
 
     const audioBox = this.doc.createElement('div');
+    audioBox.className = 'e3-audio-grid';
     for (const bus of AUDIO_BUS_CONTROLS) {
       const row = this.doc.createElement('label');
       row.className = 'e3-slider-row';
@@ -201,6 +220,7 @@ export class EngineUiOverlay {
 
       const defaultPct = Math.round(bus.defaultGain * 100);
       const pctSpan = this.doc.createElement('span');
+      pctSpan.setAttribute('aria-hidden', 'true');
       pctSpan.textContent = `${defaultPct}%`;
 
       const slider = this.doc.createElement('input');
@@ -220,6 +240,53 @@ export class EngineUiOverlay {
       row.append(nameSpan, slider, pctSpan);
       audioBox.appendChild(row);
     }
+
+    // Mouse Look Sensitivity & Invert-Y Row
+    const mouseRow = this.doc.createElement('div');
+    mouseRow.className = 'e3-mouse-row';
+
+    const sensLabel = this.doc.createElement('label');
+    sensLabel.className = 'e3-slider-row';
+    const sensName = this.doc.createElement('span');
+    sensName.textContent = 'Mouse Sensitivity';
+    const initSens = Math.max(
+      0.2,
+      Math.min(3.0, Number.isFinite(options.initialMouseSensitivity) ? options.initialMouseSensitivity! : 1.0),
+    );
+    const initSensPct = Math.round(initSens * 100);
+    const sensValSpan = this.doc.createElement('span');
+    sensValSpan.setAttribute('aria-hidden', 'true');
+    sensValSpan.textContent = `${initSens.toFixed(2)}x`;
+    const sensSlider = this.doc.createElement('input');
+    sensSlider.type = 'range';
+    sensSlider.min = '20';
+    sensSlider.max = '300';
+    sensSlider.step = '5';
+    sensSlider.value = String(initSensPct);
+    sensSlider.setAttribute('data-setting', 'mouse-sensitivity');
+    sensSlider.setAttribute('aria-valuetext', `${initSens.toFixed(2)}x`);
+    sensSlider.addEventListener('input', () => {
+      const nextSens = Number(sensSlider.value) / 100;
+      sensValSpan.textContent = `${nextSens.toFixed(2)}x`;
+      sensSlider.setAttribute('aria-valuetext', `${nextSens.toFixed(2)}x`);
+      this.onMouseSensitivityChange?.(nextSens);
+    });
+    sensLabel.append(sensName, sensSlider, sensValSpan);
+
+    const invertLabel = this.doc.createElement('label');
+    invertLabel.className = 'e3-checkbox-row';
+    const invertBox = this.doc.createElement('input');
+    invertBox.type = 'checkbox';
+    invertBox.checked = Boolean(options.initialInvertY);
+    invertBox.setAttribute('data-setting', 'invert-y');
+    invertBox.addEventListener('change', () => {
+      this.onInvertYChange?.(invertBox.checked);
+    });
+    const invertText = this.doc.createElement('span');
+    invertText.textContent = 'Invert Y';
+    invertLabel.append(invertBox, invertText);
+
+    mouseRow.append(sensLabel, invertLabel);
 
     // Physical Scancode Keybind Remapper Section
     const keyHeading = this.doc.createElement('div');
@@ -268,6 +335,7 @@ export class EngineUiOverlay {
       this.badgeStrip,
       audioHeading,
       audioBox,
+      mouseRow,
       keyHeading,
       this.keybindContainer,
       this.liveStatus,
@@ -318,11 +386,16 @@ export class EngineUiOverlay {
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    const wasPaused = this.paused;
+    const prevFocus = this.previouslyFocused;
+    this.previouslyFocused = null;
     this.cancelPendingRemap();
     this.doc.removeEventListener('keydown', this.boundModalKeyListener);
+    if (wasPaused && prevFocus && prevFocus.isConnected) {
+      prevFocus.focus?.();
+    }
     this.scrim.remove();
     this.root.classList.remove('e3-ui-root');
-    this.previouslyFocused = null;
     this.releaseSharedStyles();
   }
 
@@ -406,6 +479,9 @@ export class EngineUiOverlay {
     this.keybindContainer.replaceChildren();
     let buttonToFocus: HTMLButtonElement | null = null;
     for (const binding of this.keybinds.listBindings()) {
+      const item = this.doc.createElement('div');
+      item.className = 'e3-keybind-item';
+
       const label = this.doc.createElement('span');
       label.textContent = binding.label;
 
@@ -415,9 +491,14 @@ export class EngineUiOverlay {
       btn.setAttribute('data-rebind-action', String(binding.actionId));
       const isListening = this.listeningActionId === binding.actionId;
       btn.setAttribute('data-listening', isListening ? 'true' : 'false');
-      btn.textContent = isListening
-        ? 'Press key...'
-        : binding.primaryCode || 'Unbound';
+      const boundText = binding.primaryCode || 'Unbound';
+      btn.textContent = isListening ? 'Press key...' : boundText;
+      btn.setAttribute(
+        'aria-label',
+        isListening
+          ? `${binding.label}: listening for key, press Escape to cancel`
+          : `${binding.label}: ${boundText}`,
+      );
 
       if (focusActionId === binding.actionId) {
         buttonToFocus = btn;
@@ -433,7 +514,8 @@ export class EngineUiOverlay {
         this.doc.defaultView?.addEventListener('keydown', this.boundRemapKeyListener, true);
       });
 
-      this.keybindContainer.append(label, btn);
+      item.append(label, btn);
+      this.keybindContainer.appendChild(item);
     }
     if (buttonToFocus && this.paused) {
       buttonToFocus.focus?.();

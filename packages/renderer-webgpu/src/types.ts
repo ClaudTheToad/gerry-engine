@@ -27,8 +27,12 @@ export interface EngineRendererOptions {
     api: string;
     message: string;
     reason: string | null;
+    recoverable: boolean;
   }) => void;
-  readonly onContextRestored?: (info: { api: string }) => void;
+  readonly onContextRestored?: (info: {
+    api: string;
+    requiresReinit: boolean;
+  }) => void;
   readonly onError?: (info: {
     api: string;
     type: string;

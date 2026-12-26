@@ -38,6 +38,11 @@ export interface CookedMeshoptPayload {
   readonly compressionRatio: number;
   readonly aabbMin: readonly [number, number, number];
   readonly aabbMax: readonly [number, number, number];
+  /**
+   * Uniform isotropic quantization half-extent (`max(1e-5, (maxX-minX)/2, (maxY-minY)/2, (maxZ-minZ)/2)`).
+   * Dequantize `pos_snorm16x4` via `center + (snorm16 / 32767) * positionHalfExtent`.
+   */
+  readonly positionHalfExtent: number;
   /** UV quantization bounds `(uMin, vMin)` -> `(uMax, vMax)` preserving tiled/repeating UVs outside `[0, 1]`. */
   readonly uvMin: readonly [number, number];
   readonly uvMax: readonly [number, number];
@@ -288,6 +293,7 @@ export async function cookMeshWithMeshopt(input: {
     compressionRatio: rawBytes / Math.max(1, compressedBytes),
     aabbMin: [minX, minY, minZ],
     aabbMax: [maxX, maxY, maxZ],
+    positionHalfExtent: halfExtent,
     uvMin: [uvMinU, uvMinV],
     uvMax: [uvMaxU, uvMaxV],
   };
@@ -304,8 +310,34 @@ export async function decodeCookedMeshopt(payload: {
   compressedIndices: Uint8Array;
   vertexStrideBytes?: number;
 }): Promise<{ vertices: Uint8Array; indices: Uint32Array }> {
-  await MeshoptDecoder.ready;
   const stride = payload.vertexStrideBytes ?? 16;
+  if (!Number.isInteger(payload.vertexCount) || payload.vertexCount <= 0) {
+    throw new RangeError(
+      `decodeCookedMeshopt vertexCount (${payload.vertexCount}) must be a positive integer`,
+    );
+  }
+  if (
+    !Number.isInteger(payload.indexCount) ||
+    payload.indexCount <= 0 ||
+    payload.indexCount % 3 !== 0
+  ) {
+    throw new RangeError(
+      `decodeCookedMeshopt indexCount (${payload.indexCount}) must be a positive multiple of 3`,
+    );
+  }
+  if (!Number.isInteger(stride) || stride < 4 || stride > 256 || stride % 4 !== 0) {
+    throw new RangeError(
+      `decodeCookedMeshopt vertexStrideBytes (${stride}) must be a multiple of 4 within [4, 256]`,
+    );
+  }
+  if (payload.compressedVertices.byteLength === 0) {
+    throw new RangeError('decodeCookedMeshopt compressedVertices must be non-empty');
+  }
+  if (payload.compressedIndices.byteLength === 0) {
+    throw new RangeError('decodeCookedMeshopt compressedIndices must be non-empty');
+  }
+
+  await MeshoptDecoder.ready;
   const vertices = new Uint8Array(payload.vertexCount * stride);
   const indexBuf = new Uint8Array(payload.indexCount * 4);
 
@@ -345,6 +377,15 @@ export async function generateMeshLodChain(
     throw new RangeError(
       `generateMeshLodChain requires non-empty 3D vertex positions (got ${positions.length} floats)`,
     );
+  }
+  const vertexCount = positions.length / 3;
+  for (let i = 0; i < indices.length; i++) {
+    const idx = indices[i]!;
+    if (idx >= vertexCount) {
+      throw new RangeError(
+        `generateMeshLodChain index[${i}] (${idx}) out of bounds for vertexCount ${vertexCount}`,
+      );
+    }
   }
   await Promise.all([MeshoptSimplifier.ready, MeshoptEncoder.ready]);
   const chain: CookedMeshLodLevel[] = [];
@@ -421,15 +462,43 @@ export function parseKtx2Header(bytes: Uint8Array): Ktx2HeaderSummary {
   }
 
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const vkFormat = dv.getUint32(12, true);
+  const typeSize = dv.getUint32(16, true);
+  const pixelWidth = dv.getUint32(20, true);
+  const pixelHeight = dv.getUint32(24, true);
+  const pixelDepth = dv.getUint32(28, true);
+  const layerCount = dv.getUint32(32, true);
+  const faceCount = dv.getUint32(36, true);
+  const levelCount = dv.getUint32(40, true);
+  const supercompressionScheme = dv.getUint32(44, true);
+
+  if (pixelWidth === 0) {
+    throw new RangeError('Invalid KTX2 header: pixelWidth must be > 0');
+  }
+  if (faceCount !== 1 && faceCount !== 6) {
+    throw new RangeError(`Invalid KTX2 header: faceCount (${faceCount}) must be 1 or 6`);
+  }
+  if (typeSize === 0) {
+    throw new RangeError('Invalid KTX2 header: typeSize must be > 0');
+  }
+  // Khronos KTX 2.0 spec §3.1: Level Index follows the 80-byte header with max(1, levelCount) x 24-byte entries.
+  const effectiveLevels = Math.max(1, levelCount);
+  const minContainerBytes = 80 + effectiveLevels * 24;
+  if (bytes.byteLength < minContainerBytes) {
+    throw new RangeError(
+      `Truncated KTX2 container: need at least ${minContainerBytes} B for ${effectiveLevels} level index entries (got ${bytes.byteLength} B)`,
+    );
+  }
+
   return {
-    vkFormat: dv.getUint32(12, true),
-    typeSize: dv.getUint32(16, true),
-    pixelWidth: dv.getUint32(20, true),
-    pixelHeight: dv.getUint32(24, true),
-    pixelDepth: dv.getUint32(28, true),
-    layerCount: dv.getUint32(32, true),
-    faceCount: dv.getUint32(36, true),
-    levelCount: dv.getUint32(40, true),
-    supercompressionScheme: dv.getUint32(44, true),
+    vkFormat,
+    typeSize,
+    pixelWidth,
+    pixelHeight,
+    pixelDepth,
+    layerCount,
+    faceCount,
+    levelCount,
+    supercompressionScheme,
   };
 }

@@ -1,5 +1,6 @@
 # Cross-Origin Isolation & Strict CSP headers for Cloudflare Pages / Netlify static hosting
 # Enables Mode A (Dedicated Worker + OffscreenCanvas + SharedArrayBuffer)
+# Follows Cloudflare Pages `_headers` syntax (single trailing `*` splat or named `:placeholder`).
 /*
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp
@@ -12,18 +13,28 @@
   Cache-Control: public, max-age=31536000, immutable
   Cross-Origin-Resource-Policy: same-origin
 
-/*/assets/*
+/:subpath/assets/*
   Cache-Control: public, max-age=31536000, immutable
   Cross-Origin-Resource-Policy: same-origin
 
-/*.wasm
+# Isolated CSP strictly for the stateless Basis Universal KTX2 transcoder worker
+# (Emscripten Embind invokes `new Function(...)` inside `basis_transcoder.js`)
+/assets/basis-transcoder.worker*
+  Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Resource-Policy: same-origin
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'
+
+/:subpath/assets/basis-transcoder.worker*
+  Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Resource-Policy: same-origin
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'
+
+/wasm/*
   Content-Type: application/wasm
   Cross-Origin-Resource-Policy: same-origin
 
-/wasm/*.wasm
-  Content-Type: application/wasm
-  Cross-Origin-Resource-Policy: same-origin
-
-/*/wasm/*.wasm
+/:subpath/wasm/*
   Content-Type: application/wasm
   Cross-Origin-Resource-Policy: same-origin

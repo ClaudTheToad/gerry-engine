@@ -612,16 +612,345 @@ describe('@3engine/engine-runtime isometric core & URL configuration', () => {
       expect(renderCurrentSpy).toHaveBeenCalledTimes(1);
       expect(fakeSim.sim_step_frame).not.toHaveBeenCalled();
 
-      // Resize while paused -> updates Wasm projection, runs dt=0 frustum cull, and renders via renderFromWasm
+      // Resize while paused -> zeroes Wasm InputFrameState, updates projection, runs dt=0 frustum cull, and renders via renderFromWasm
+      new Uint8Array(wasmMem.buffer, 0, 64).fill(0xab);
       core.resize(1920, 800, 1);
       vi.advanceTimersByTime(25);
 
       expect(fakeSim.sim_set_camera_projection).toHaveBeenCalled();
       expect(fakeSim.sim_step_frame).toHaveBeenCalledWith(0);
+      expect(Array.from(new Uint8Array(wasmMem.buffer, 0, 64)).every((b) => b === 0)).toBe(true);
       expect(renderFromWasmSpy).toHaveBeenCalledTimes(1);
     } finally {
       core.stopLoop();
       vi.useRealTimers();
     }
+  });
+
+  it('seeds smoothedFps from first valid rAF sample without 120-FPS bias, clamps >=250ms hitches, and uses rAF timestamp domain', () => {
+    const rafCallbacks: Array<(ts: number) => void> = [];
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancelRaf = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = vi.fn();
+
+    const offscreenStub = {
+      width: 640,
+      height: 360,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getContext: () => null,
+    } as unknown as OffscreenCanvas;
+
+    const core = new EngineRuntimeCore({
+      canvas: offscreenStub,
+      width: 640,
+      height: 360,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      forceWebGL: true,
+    });
+    const stepSpy = vi.spyOn(core, 'stepSingleFrame').mockImplementation(() => {});
+
+    try {
+      core.startLoop();
+      // Frame 0: rAF timestamp (even if behind performance.now()) seeds clock cleanly with dt = 0
+      rafCallbacks.shift()!(1000);
+      expect(stepSpy).toHaveBeenLastCalledWith(0);
+
+      // Frame 1: 16.667ms later -> smoothedFps seeds directly at ~60 FPS (NOT 114/84 FPS!)
+      rafCallbacks.shift()!(1016.6667);
+      const m60 = core.getMetricsSnapshot();
+      expect(m60.fps).toBeCloseTo(60, 0);
+      expect(m60.frameTimeMs).toBeCloseTo(16.6667, 2);
+
+      // Frame 2: 400ms hitch -> recorded as clamped 250ms (NOT dropped silently!)
+      rafCallbacks.shift()!(1416.6667);
+      const mHitch = core.getMetricsSnapshot();
+      expect(mHitch.frameTimeMs).toBe(250);
+    } finally {
+      core.stopLoop();
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancelRaf;
+    }
+  });
+
+  it('exercises engine.worker.ts sessionGeneration mid-INIT DISPOSE cancellation and RESIZE/PAUSE/VISIBILITY/SET_BUS_GAIN/TOGGLE_HUD handlers', async () => {
+    const posted: unknown[] = [];
+    const g = globalThis as unknown as {
+      onmessage?: ((ev: MessageEvent) => void) | null;
+      postMessage?: (msg: unknown) => void;
+    };
+    const prevOnMessage = g.onmessage;
+    const prevPostMessage = g.postMessage;
+    g.onmessage = null;
+    g.postMessage = (msg: unknown) => {
+      posted.push(msg);
+    };
+
+    try {
+      vi.resetModules();
+      const runtimeCoreMod = await import('../src/runtime-core');
+      let resolveFirstInit!: (b: 'webgl2') => void;
+      const initSpy = vi
+        .spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'init')
+        .mockImplementationOnce(
+          () =>
+            new Promise<'webgl2'>((r) => {
+              resolveFirstInit = r;
+            }),
+        )
+        .mockResolvedValueOnce('webgl2');
+      const startLoopSpy = vi
+        .spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'startLoop')
+        .mockImplementation(() => {});
+      const resizeSpy = vi
+        .spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'resize')
+        .mockImplementation(() => {});
+      const pauseSpy = vi
+        .spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'setPaused')
+        .mockImplementation(() => {});
+      const visSpy = vi
+        .spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'setVisibilityHidden')
+        .mockImplementation(() => {});
+      const busSpy = vi
+        .spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'setBusGain')
+        .mockImplementation(() => {});
+      const toggleHudSpy = vi
+        .spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'toggleHud')
+        .mockReturnValue(false);
+      const setHudSpy = vi
+        .spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'setHudEnabled')
+        .mockImplementation(() => {});
+      const probeSpy = vi
+        .spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'probeAssetStreaming')
+        .mockResolvedValue({
+          loadersInitialized: true,
+          ktx2: {
+            width: 4,
+            height: 4,
+            format: 1023,
+            mipLevels: 1,
+            streamedVramBytes: 64,
+          },
+        });
+      const disposeSpy = vi
+        .spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'dispose')
+        .mockResolvedValue(undefined);
+
+      await import('../src/engine.worker');
+
+      const dummyCanvas = {
+        width: 640,
+        height: 360,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      } as unknown as OffscreenCanvas;
+      const inputSab = new SharedArrayBuffer(64);
+
+      // 1. Mid-INIT DISPOSE increments sessionGeneration -> cancels INIT without posting READY and disposes nextCore
+      g.onmessage!({
+        data: {
+          type: 'INIT',
+          canvas: dummyCanvas,
+          width: 640,
+          height: 360,
+          pixelRatio: 1,
+          inputSab,
+          audioRingSab: null,
+          simWasmBaseUrl: 'http://127.0.0.1/wasm',
+          forceSimd128: true,
+          forceWebGL: true,
+          quality: 'competitive-120hz',
+          enablePostProcessing: true,
+          enableHud: true,
+          audioSuspended: false,
+        },
+      } as MessageEvent);
+
+      await vi.waitFor(() => expect(initSpy).toHaveBeenCalledTimes(1));
+      g.onmessage!({ data: { type: 'DISPOSE' } } as MessageEvent);
+      resolveFirstInit('webgl2');
+
+      await vi.waitFor(() =>
+        expect(posted.some((m) => (m as { type?: string }).type === 'DISPOSED')).toBe(true),
+      );
+      expect(posted.some((m) => (m as { type?: string }).type === 'READY')).toBe(false);
+      expect(disposeSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Clean second INIT + all runtime control messages
+      g.onmessage!({
+        data: {
+          type: 'INIT',
+          canvas: dummyCanvas,
+          width: 640,
+          height: 360,
+          pixelRatio: 1,
+          inputSab,
+          audioRingSab: null,
+          simWasmBaseUrl: 'http://127.0.0.1/wasm',
+          forceSimd128: true,
+          forceWebGL: true,
+          quality: 'competitive-120hz',
+          enablePostProcessing: true,
+          enableHud: true,
+          audioSuspended: false,
+        },
+      } as MessageEvent);
+
+      await vi.waitFor(() =>
+        expect(posted.some((m) => (m as { type?: string }).type === 'READY')).toBe(true),
+      );
+      expect(startLoopSpy).toHaveBeenCalledTimes(1);
+
+      g.onmessage!({ data: { type: 'RESIZE', width: 1280, height: 720, pixelRatio: 1.5 } } as MessageEvent);
+      g.onmessage!({ data: { type: 'PAUSE', paused: true } } as MessageEvent);
+      g.onmessage!({ data: { type: 'VISIBILITY', hidden: true } } as MessageEvent);
+      g.onmessage!({ data: { type: 'SET_BUS_GAIN', busId: 2, linearGain: 0.5 } } as MessageEvent);
+      g.onmessage!({ data: { type: 'TOGGLE_HUD' } } as MessageEvent);
+      g.onmessage!({ data: { type: 'TOGGLE_HUD', enabled: true } } as MessageEvent);
+      g.onmessage!({ data: { type: 'REQUEST_METRICS', requestId: 99 } } as MessageEvent);
+      g.onmessage!({
+        data: {
+          type: 'PROBE_ASSET_STREAMING',
+          requestId: 100,
+          request: { ktx2Url: 'http://127.0.0.1/e2e-assets/test.ktx2' },
+        },
+      } as MessageEvent);
+
+      await vi.waitFor(() =>
+        expect(
+          posted.some(
+            (m) =>
+              (m as { type?: string; requestId?: number }).type === 'ASSET_STREAMING_PROBE' &&
+              (m as { requestId?: number }).requestId === 100,
+          ),
+        ).toBe(true),
+      );
+
+      g.onmessage!({ data: { type: 'DISPOSE' } } as MessageEvent);
+      await vi.waitFor(() => expect(disposeSpy).toHaveBeenCalledTimes(2));
+
+      expect(resizeSpy).toHaveBeenCalledWith(1280, 720, 1.5);
+      expect(pauseSpy).toHaveBeenCalledWith(true);
+      expect(visSpy).toHaveBeenCalledWith(true);
+      expect(busSpy).toHaveBeenCalledWith(2, 0.5);
+      expect(toggleHudSpy).toHaveBeenCalledOnce();
+      expect(setHudSpy).toHaveBeenCalledWith(true);
+      expect(probeSpy).toHaveBeenCalledWith({ ktx2Url: 'http://127.0.0.1/e2e-assets/test.ktx2' });
+    } finally {
+      g.onmessage = prevOnMessage;
+      g.postMessage = prevPostMessage;
+    }
+  });
+
+  it('forwards renderer onDeviceLost (recoverable/destroyed) & onContextRestored (requiresReinit) to onRuntimeError and cleans up probeAssetStreaming', async () => {
+    const errors: Error[] = [];
+    const canvasListeners = new Map<string, () => void>();
+    const mockCanvas = {
+      width: 640,
+      height: 360,
+      addEventListener: (type: string, fn: () => void) => {
+        canvasListeners.set(type, fn);
+      },
+      removeEventListener: (type: string) => {
+        canvasListeners.delete(type);
+      },
+    } as unknown as HTMLCanvasElement;
+
+    const core = new EngineRuntimeCore({
+      canvas: mockCanvas,
+      width: 640,
+      height: 360,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      forceWebGL: true,
+      onRuntimeError: (err) => errors.push(err),
+    });
+
+    // Trigger renderer's internal hooked onDeviceLost (recoverable + destroyed)
+    const innerRenderer = core.renderer.renderer as unknown as {
+      onDeviceLost?: (info: { api?: string; message?: string; reason?: string | null }) => void;
+    };
+    innerRenderer.onDeviceLost?.({
+      api: 'webgl2',
+      message: 'Context lost by GPU reset',
+      reason: 'unknown',
+    });
+    expect(errors[0]?.message).toContain('GPU device lost (webgl2)');
+    expect(errors[0]?.message).toContain('reload to re-initialize GPU context');
+
+    innerRenderer.onDeviceLost?.({
+      api: 'webgpu',
+      message: 'Explicitly destroyed',
+      reason: 'destroyed',
+    });
+    expect(errors[1]?.message).toContain('GPU device destroyed');
+
+    // Trigger webglcontextrestored on canvas -> onContextRestored({ requiresReinit: true })
+    canvasListeners.get('webglcontextrestored')?.();
+    expect(errors[2]?.message).toContain('GPU context restored');
+    expect(errors[2]?.message).toContain('reload');
+
+    // Exercise probeAssetStreaming() across both KTX2 & GLB paths and verify resource disposal
+    const closeBitmapSpy = vi.fn();
+    const disposeTexSpy = vi.fn();
+    const disposeMatSpy = vi.fn();
+    const disposeGeomSpy = vi.fn();
+    vi.spyOn(core.renderer.streamer, 'enqueueKtx2Stream').mockResolvedValue({
+      image: { width: 4, height: 4 },
+      format: 1023,
+      mipmaps: [{ width: 4, height: 4 }],
+    } as never);
+    vi.spyOn(core.renderer.streamer, 'streamedVramBytes', 'get').mockReturnValue(64);
+    vi.spyOn(core.renderer.streamer, 'isLoadersInitialized', 'get').mockReturnValue(true);
+    vi.spyOn(core.renderer.streamer, 'loadGltf').mockResolvedValue({
+      scene: {
+        traverse(cb: (obj: unknown) => void) {
+          cb({
+            isMesh: true,
+            geometry: { dispose: disposeGeomSpy },
+            material: {
+              map: {
+                isTexture: true,
+                image: { width: 2, height: 2, close: closeBitmapSpy },
+                dispose: disposeTexSpy,
+              },
+              dispose: disposeMatSpy,
+            },
+          });
+        },
+      },
+    } as never);
+
+    const probe = await core.probeAssetStreaming({
+      ktx2Url: 'http://127.0.0.1/e2e-assets/test.ktx2',
+      glbUrl: 'http://127.0.0.1/e2e-assets/test.glb',
+    });
+    expect(probe.loadersInitialized).toBe(true);
+    expect(probe.ktx2).toEqual({
+      width: 4,
+      height: 4,
+      format: 1023,
+      mipLevels: 1,
+      streamedVramBytes: 64,
+    });
+    expect(probe.glb).toEqual({
+      meshCount: 1,
+      textureWidth: 2,
+      textureHeight: 2,
+      hasImageBitmap: false,
+    });
+    expect(disposeGeomSpy).toHaveBeenCalledOnce();
+    expect(disposeMatSpy).toHaveBeenCalledOnce();
+    expect(disposeTexSpy).toHaveBeenCalledOnce();
+    expect(closeBitmapSpy).toHaveBeenCalledOnce();
+
+    await core.dispose();
   });
 });

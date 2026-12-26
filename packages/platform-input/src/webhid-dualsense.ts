@@ -114,16 +114,33 @@ export class WebHidDualSenseModule {
       }
 
       // Close prior open HIDDevice handle to prevent device leaks on reconnect
-      if (this.device && this.device !== target && this.device.opened) {
+      const hadPriorDevice = this.device !== null && this.device !== target;
+      if (hadPriorDevice && this.device!.opened) {
         try {
-          await this.device.close();
+          await this.device!.close();
         } catch {
           // Best-effort close on stale device
         }
       }
 
       if (!target.opened) {
-        await target.open();
+        try {
+          await target.open();
+        } catch (openErr) {
+          if (hadPriorDevice) {
+            if (
+              this.disconnectSubscribed &&
+              typeof this.hidApi.removeEventListener === 'function'
+            ) {
+              this.hidApi.removeEventListener('disconnect', this.boundOnDisconnect);
+              this.disconnectSubscribed = false;
+            }
+            this.device = null;
+            this.transport.updateStatusFlag(INPUT_STATUS_WEBHID_ACTIVE, false);
+            this.onDisconnect?.();
+          }
+          throw openErr;
+        }
       }
       this.device = target;
       if (!this.disconnectSubscribed && typeof this.hidApi.addEventListener === 'function') {
@@ -134,6 +151,14 @@ export class WebHidDualSenseModule {
       return true;
     } catch {
       if (!this.isConnected()) {
+        if (
+          this.disconnectSubscribed &&
+          this.hidApi &&
+          typeof this.hidApi.removeEventListener === 'function'
+        ) {
+          this.hidApi.removeEventListener('disconnect', this.boundOnDisconnect);
+          this.disconnectSubscribed = false;
+        }
         this.device = null;
         this.transport.updateStatusFlag(INPUT_STATUS_WEBHID_ACTIVE, false);
         return false;

@@ -1,4 +1,8 @@
-import { supportsWasmRelaxedSimd, supportsWasmSimd128 } from '@3engine/abi';
+import {
+  INPUT_FRAME_STATE_BYTES,
+  supportsWasmRelaxedSimd,
+  supportsWasmSimd128,
+} from '@3engine/abi';
 import {
   type AudioCommandTransport,
   AudioPacketScratchEncoder,
@@ -11,6 +15,8 @@ import {
   type RenderBackendKind,
 } from '@3engine/renderer-webgpu';
 import type {
+  AssetStreamingProbeRequest,
+  AssetStreamingProbeResult,
   EngineHostMode,
   EngineRuntimeCoreOptions,
   EngineRuntimeMetrics,
@@ -102,9 +108,10 @@ export class EngineRuntimeCore {
   private needsStaticRenderWhilePaused = false;
   private needsPausedFrustumRecull = false;
   private pendingResize: { width: number; height: number; pixelRatio: number } | null = null;
-  private lastFrameTimestampMs = 0;
-  private smoothedFps = 120;
-  private lastFrameTimeMs = 8.33;
+  private lastFrameTimestampMs: number | null = null;
+  private hasFpsSample = false;
+  private smoothedFps = 60;
+  private lastFrameTimeMs = 16.67;
   private lastSimStepMs = 0;
   private lastGpuEncodeMs = 0;
   private lastUploadBytes = 0;
@@ -147,11 +154,24 @@ export class EngineRuntimeCore {
       buildDefaultStaticArena: false, // Built directly from Wasm static collider table below!
       onDeviceLost: (info) => {
         this.stopLoop();
+        const recoveryHint = info.recoverable
+          ? ' — reload to re-initialize GPU context'
+          : ' — GPU device destroyed';
         this.reportRuntimeError(
           new Error(
-            `GPU device lost (${info.api}): ${info.message}${info.reason ? ` [reason: ${info.reason}]` : ''}`,
+            `GPU device lost (${info.api}): ${info.message}${info.reason ? ` [reason: ${info.reason}]` : ''}${recoveryHint}`,
           ),
         );
+      },
+      onContextRestored: (info) => {
+        if (info.requiresReinit) {
+          this.stopLoop();
+          this.reportRuntimeError(
+            new Error(
+              `GPU context restored (${info.api}) — reload to re-initialize rendering pipeline`,
+            ),
+          );
+        }
       },
       onError: (info) => {
         this.reportRuntimeError(
@@ -161,8 +181,8 @@ export class EngineRuntimeCore {
     });
 
     this.hudTelemetry = {
-      fps: 120,
-      frameTimeMs: 8.33,
+      fps: 60,
+      frameTimeMs: 16.67,
       simTimeMs: 0,
       gpuEncodeMs: 0,
       backend: 'webgpu',
@@ -323,12 +343,15 @@ export class EngineRuntimeCore {
   public startLoop(): void {
     if (this.running) return;
     this.running = true;
-    this.lastFrameTimestampMs = performance.now();
+    // Seed frame clock from the first `rAF(nowMs)` callback to avoid `performance.now()` vs
+    // document/worker rAF timeline skew on the first frame after boot, resume, or tab unhide.
+    this.lastFrameTimestampMs = null;
 
     const tick = (nowMs: number): void => {
       this.rafHandle = null;
       if (!this.running) return;
-      const rawDtMs = Math.max(0, nowMs - this.lastFrameTimestampMs);
+      const rawDtMs =
+        this.lastFrameTimestampMs === null ? 0 : Math.max(0, nowMs - this.lastFrameTimestampMs);
       this.lastFrameTimestampMs = nowMs;
 
       if (this.hidden) {
@@ -343,8 +366,13 @@ export class EngineRuntimeCore {
           this.needsPausedFrustumRecull = false;
           try {
             if (doRecull && this.simExports) {
-              // Re-run presentation frustum culling for the updated viewport aspect ratio
-              // without draining gameplay input or advancing fixed physics ticks (`dt = 0`).
+              // Zero stale Wasm `InputFrameState` before paused `dt = 0` recull so pre-pause
+              // analog triggers / held latches can never re-trigger during viewport resize.
+              const inputPtr = this.simExports.sim_input_ptr();
+              const memBuf = this.simExports.memory.buffer;
+              if (inputPtr >= 0 && inputPtr + INPUT_FRAME_STATE_BYTES <= memBuf.byteLength) {
+                new Uint8Array(memBuf, inputPtr, INPUT_FRAME_STATE_BYTES).fill(0);
+              }
               this.simExports.sim_step_frame(0);
               this.checkWasmMemoryGrowth(this.simExports);
               this.hudTelemetry.visibleInstances = this.simExports.sim_visible_instance_count();
@@ -371,10 +399,16 @@ export class EngineRuntimeCore {
         return;
       }
 
-      if (rawDtMs > 0.1 && rawDtMs < 250) {
-        this.lastFrameTimeMs = rawDtMs;
-        const instFps = 1000 / rawDtMs;
-        this.smoothedFps = this.smoothedFps * 0.9 + instFps * 0.1;
+      if (rawDtMs > 0.1) {
+        const clampedFrameMs = Math.min(250, rawDtMs);
+        this.lastFrameTimeMs = clampedFrameMs;
+        const instFps = 1000 / clampedFrameMs;
+        if (!this.hasFpsSample) {
+          this.smoothedFps = instFps;
+          this.hasFpsSample = true;
+        } else {
+          this.smoothedFps = this.smoothedFps * 0.9 + instFps * 0.1;
+        }
       }
 
       const dtSeconds = Math.min(0.1, rawDtMs * 0.001);
@@ -530,7 +564,7 @@ export class EngineRuntimeCore {
     } else {
       this.needsStaticRenderWhilePaused = false;
       this.needsPausedFrustumRecull = false;
-      this.lastFrameTimestampMs = performance.now();
+      this.lastFrameTimestampMs = null;
     }
     this.ensureLoopScheduled();
   }
@@ -538,7 +572,7 @@ export class EngineRuntimeCore {
   public setVisibilityHidden(hidden: boolean): void {
     this.hidden = hidden;
     if (!hidden) {
-      this.lastFrameTimestampMs = performance.now();
+      this.lastFrameTimestampMs = null;
       if (this.paused) {
         this.needsStaticRenderWhilePaused = true;
       }
@@ -606,6 +640,110 @@ export class EngineRuntimeCore {
       simdTier: this.simdTier,
       hostMode: this.hostMode,
       paused: this.paused,
+    };
+  }
+
+  /**
+   * Exercises the real CSP-safe KTX2 (`CspSafeKTX2Loader` + `basis-transcoder.worker.ts`)
+   * and embedded-image GLB (`GLTFLoader` + `registerCspSafeGlbImagePlugin`) streaming paths
+   * on the active renderer backend without leaking temporary GLTF GPU resources.
+   */
+  public async probeAssetStreaming(
+    req: AssetStreamingProbeRequest,
+  ): Promise<AssetStreamingProbeResult> {
+    let ktx2Result: AssetStreamingProbeResult['ktx2'];
+    let glbResult: AssetStreamingProbeResult['glb'];
+
+    if (req.ktx2Bytes || req.ktx2Url) {
+      const key = req.ktx2Key ?? req.ktx2Url ?? '__probe_ktx2__';
+      const tex = req.ktx2Bytes
+        ? await this.renderer.streamer.parseKtx2Buffer(key, req.ktx2Bytes)
+        : await this.renderer.streamer.enqueueKtx2Stream({
+            key,
+            url: req.ktx2Url!,
+            boundingRadius: 1,
+            distanceSq: 1,
+          });
+      const img = tex.image as { width?: number; height?: number } | undefined;
+      const mipmaps = (tex as { mipmaps?: Array<{ width?: number; height?: number }> }).mipmaps;
+      const mip0 = Array.isArray(mipmaps) ? mipmaps[0] : undefined;
+      ktx2Result = {
+        width: img?.width ?? mip0?.width ?? 0,
+        height: img?.height ?? mip0?.height ?? 0,
+        format: Number(tex.format),
+        mipLevels: Array.isArray(mipmaps) ? mipmaps.length : 0,
+        streamedVramBytes: this.renderer.streamer.streamedVramBytes,
+      };
+    }
+
+    if (req.glbBytes || req.glbUrl) {
+      const gltf = req.glbBytes
+        ? await this.renderer.streamer.parseGltf(req.glbBytes)
+        : await this.renderer.streamer.loadGltf(req.glbUrl!);
+      let meshCount = 0;
+      let textureWidth = 0;
+      let textureHeight = 0;
+      let hasImageBitmap = false;
+      const disposedTextures = new Set<object>();
+
+      gltf.scene?.traverse((obj) => {
+        const mesh = obj as {
+          isMesh?: boolean;
+          geometry?: { dispose?: () => void };
+          material?: unknown;
+        };
+        if (mesh.isMesh) {
+          meshCount += 1;
+        }
+        const mats = Array.isArray(mesh.material)
+          ? mesh.material
+          : mesh.material
+            ? [mesh.material]
+            : [];
+        for (const mat of mats) {
+          if (!mat || typeof mat !== 'object') continue;
+          const rec = mat as Record<string, unknown>;
+          const primaryMap = rec.map as
+            | { image?: { width?: number; height?: number } }
+            | undefined;
+          if (textureWidth === 0 && primaryMap?.image) {
+            textureWidth = primaryMap.image.width ?? 0;
+            textureHeight = primaryMap.image.height ?? 0;
+            hasImageBitmap =
+              typeof ImageBitmap !== 'undefined' && primaryMap.image instanceof ImageBitmap;
+          }
+          for (const val of Object.values(rec)) {
+            if (val && typeof val === 'object' && (val as { isTexture?: boolean }).isTexture) {
+              if (!disposedTextures.has(val)) {
+                disposedTextures.add(val);
+                const texObj = val as {
+                  image?: { close?: () => void };
+                  dispose?: () => void;
+                };
+                texObj.dispose?.();
+                if (typeof texObj.image?.close === 'function') {
+                  texObj.image.close();
+                }
+              }
+            }
+          }
+          (mat as { dispose?: () => void }).dispose?.();
+        }
+        mesh.geometry?.dispose?.();
+      });
+
+      glbResult = {
+        meshCount,
+        textureWidth,
+        textureHeight,
+        hasImageBitmap,
+      };
+    }
+
+    return {
+      loadersInitialized: this.renderer.streamer.isLoadersInitialized,
+      ...(ktx2Result ? { ktx2: ktx2Result } : {}),
+      ...(glbResult ? { glb: glbResult } : {}),
     };
   }
 
