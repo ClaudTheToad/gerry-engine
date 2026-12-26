@@ -1,0 +1,1027 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { MessageChannel } from 'node:worker_threads';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+
+import {
+  AUDIO_PACKET_BYTE_OFFSETS,
+  AUDIO_SPSC_CAPACITY,
+  AUDIO_TRANSFER_BATCH_BYTE_OFFSETS,
+  AUDIO_TRANSFER_BATCH_CAPACITY,
+  AUDIO_TRANSFER_POOL_BUFFERS,
+  AUDIO_WASM_MEMORY_PAGES,
+  AudioBusId,
+  AudioOpcode,
+} from '@3engine/abi';
+import {
+  AUDIO_WORKLET_PROCESSOR_SOURCE,
+  AudioEngineHost,
+  AudioPacketScratchEncoder,
+  BuiltinProceduralAssetId,
+  ENGINE_AUDIO_WORKLET_PROCESSOR_NAME,
+  EngineAudioWorkletKernel,
+  PcmBankUploader,
+  SabSpscAudioTransport,
+  TransferablePoolAudioTransport,
+  instantiateAudioDspSync,
+  isSabHostSuspended,
+  type TransferableMessagePortLike,
+} from '../src/index';
+
+const WASM_PATH = resolve(import.meta.dirname, '../../abi/wasm/engine_audio_dsp.wasm');
+
+async function flushMicrotasks(turns = 8): Promise<void> {
+  for (let i = 0; i < turns; i++) {
+    await new Promise((r) => setImmediate(r));
+  }
+}
+
+/**
+ * Encodes an unsigned LEB128 integer into `out`.
+ */
+function pushUleb(out: number[], value: number): void {
+  let v = value >>> 0;
+  do {
+    let byte = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) byte |= 0x80;
+    out.push(byte);
+  } while (v !== 0);
+}
+
+/**
+ * Encodes a signed LEB128 i32 integer into `out`.
+ */
+function pushSleb(out: number[], value: number): void {
+  let v = value | 0;
+  let more = true;
+  while (more) {
+    let byte = v & 0x7f;
+    v >>= 7;
+    if ((v === 0 && (byte & 0x40) === 0) || (v === -1 && (byte & 0x40) !== 0)) {
+      more = false;
+    } else {
+      byte |= 0x80;
+    }
+    out.push(byte);
+  }
+}
+
+function pushSection(out: number[], id: number, payload: number[]): void {
+  out.push(id);
+  pushUleb(out, payload.length);
+  out.push(...payload);
+}
+
+function encodeAscii(str: string): number[] {
+  const bytes: number[] = [];
+  pushUleb(bytes, str.length);
+  for (let i = 0; i < str.length; i++) {
+    bytes.push(str.charCodeAt(i));
+  }
+  return bytes;
+}
+
+/**
+ * Builds a minimal valid Wasm module exporting a 1024-page (64 MiB) memory and configurable
+ * DSP ABI functions so `instantiateAudioDspSync` slab validation can be tested deterministically.
+ */
+function buildSyntheticDspWasm(opts: {
+  includeSlabPtr?: boolean;
+  slabPtr?: number;
+  slabCap?: number;
+  userOffset?: number;
+}): WebAssembly.Module {
+  const includeSlabPtr = opts.includeSlabPtr ?? true;
+  const slabPtr = opts.slabPtr ?? 65_536;
+  const slabCap = opts.slabCap ?? 1024 * 1024;
+  const userOffset = opts.userOffset ?? 65_536;
+
+  const out: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+  // Type section: 0: (i32)->(), 1: ()->i32
+  const typeSec: number[] = [2, 0x60, 1, 0x7f, 0, 0x60, 0, 1, 0x7f];
+  pushSection(out, 1, typeSec);
+
+  // Functions:
+  // 0: dsp_init(i32) -> ()          [type 0]
+  // 1: dsp_process_quantum(i32)->() [type 0]
+  // 2: const0 ()->i32 (inbox/telem/outL/outR/active) [type 1]
+  // 3: dsp_slab_ptr ()->i32         [type 1]
+  // 4: dsp_slab_capacity_bytes      [type 1]
+  // 5: dsp_user_slab_offset         [type 1]
+  pushSection(out, 3, [6, 0, 0, 1, 1, 1, 1]);
+
+  // Memory section: 1 memory, min=max=AUDIO_WASM_MEMORY_PAGES (1024 pages = 64 MiB)
+  const memSec: number[] = [1, 0x01];
+  pushUleb(memSec, AUDIO_WASM_MEMORY_PAGES);
+  pushUleb(memSec, AUDIO_WASM_MEMORY_PAGES);
+  pushSection(out, 5, memSec);
+
+  // Export section
+  const exportsList: Array<{ name: string; kind: number; idx: number }> = [
+    { name: 'memory', kind: 0x02, idx: 0 },
+    { name: 'dsp_init', kind: 0x00, idx: 0 },
+    { name: 'dsp_process_quantum', kind: 0x00, idx: 1 },
+    { name: 'dsp_inbox_ptr', kind: 0x00, idx: 2 },
+    { name: 'dsp_telemetry_ptr', kind: 0x00, idx: 2 },
+    { name: 'dsp_out_l_ptr', kind: 0x00, idx: 2 },
+    { name: 'dsp_out_r_ptr', kind: 0x00, idx: 2 },
+    { name: 'dsp_active_voice_count', kind: 0x00, idx: 2 },
+    { name: 'dsp_slab_capacity_bytes', kind: 0x00, idx: 4 },
+    { name: 'dsp_user_slab_offset', kind: 0x00, idx: 5 },
+  ];
+  if (includeSlabPtr) {
+    exportsList.push({ name: 'dsp_slab_ptr', kind: 0x00, idx: 3 });
+  }
+  const expSec: number[] = [];
+  pushUleb(expSec, exportsList.length);
+  for (const e of exportsList) {
+    expSec.push(...encodeAscii(e.name), e.kind);
+    pushUleb(expSec, e.idx);
+  }
+  pushSection(out, 7, expSec);
+
+  // Code section
+  const makeConstBody = (val: number): number[] => {
+    const body = [0x00, 0x41];
+    pushSleb(body, val);
+    body.push(0x0b);
+    const wrapped: number[] = [];
+    pushUleb(wrapped, body.length);
+    wrapped.push(...body);
+    return wrapped;
+  };
+  const emptyBody = [2, 0x00, 0x0b];
+  const codeSec: number[] = [
+    6,
+    ...emptyBody,
+    ...emptyBody,
+    ...makeConstBody(0),
+    ...makeConstBody(slabPtr),
+    ...makeConstBody(slabCap),
+    ...makeConstBody(userOffset),
+  ];
+  pushSection(out, 10, codeSec);
+
+  return new WebAssembly.Module(new Uint8Array(out));
+}
+
+describe('Audio Host Phase 2 — Lifecycle, Coalescing, Mode B Burst, Worklet Entry & Slab Guards', () => {
+  let wasmBytes: Uint8Array;
+  let dspModule: WebAssembly.Module;
+
+  beforeAll(async () => {
+    wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
+    dspModule = await WebAssembly.compile(wasmBytes);
+  });
+
+  it('worklet-entry.ts prefers authoritative global sampleRate, processes stereo/mono/empty outputs, and closes port on SHUTDOWN', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const origProcessor = g.AudioWorkletProcessor;
+    const origRegister = g.registerProcessor;
+    const origSampleRate = g.sampleRate;
+
+    // Reference userSlabOffset at 48 kHz vs 96 kHz from real Wasm DSP
+    const ref48 = new EngineAudioWorkletKernel().initFromModule(dspModule, 48_000, null);
+    const ref96 = new EngineAudioWorkletKernel().initFromModule(dspModule, 96_000, null);
+    expect(ref96.dsp_user_slab_offset()).toBeGreaterThan(ref48.dsp_user_slab_offset());
+
+    let registeredName = '';
+    let RegisteredCtor:
+      | (new () => {
+          port: {
+            onmessage: ((ev: { data: unknown }) => void) | null;
+            postMessage: (msg: unknown) => void;
+            close: () => void;
+            closed: boolean;
+          };
+          process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
+        })
+      | null = null;
+    const posted: unknown[] = [];
+
+    try {
+      class MockAudioWorkletProcessor {
+        public port = {
+          closed: false,
+          onmessage: null as ((ev: { data: unknown }) => void) | null,
+          postMessage: (msg: unknown) => {
+            posted.push(msg);
+          },
+          close() {
+            this.closed = true;
+          },
+        };
+      }
+
+      g.AudioWorkletProcessor = MockAudioWorkletProcessor;
+      g.sampleRate = 96_000;
+      g.registerProcessor = (name: string, ctor: typeof RegisteredCtor) => {
+        registeredName = name;
+        RegisteredCtor = ctor;
+      };
+
+      vi.resetModules();
+      await import('../src/worklet-entry');
+
+      expect(registeredName).toBe(ENGINE_AUDIO_WORKLET_PROCESSOR_NAME);
+      expect(RegisteredCtor).not.toBeNull();
+
+      const proc = new RegisteredCtor!();
+      // Pass mismatched msg.sampleRate=48_000 — global sampleRate=96_000 must win!
+      const initPayload = {
+        type: 'INIT_DSP',
+        dspModule,
+        sampleRate: 48_000,
+        ringSab: null,
+      };
+      proc.port.onmessage?.({ data: initPayload });
+      // Must NOT mutate caller's payload object
+      expect(initPayload.sampleRate).toBe(48_000);
+
+      const ready = posted.find(
+        (m): m is { type: 'DSP_READY'; userSlabOffset: number; slabCapacityBytes: number } =>
+          typeof m === 'object' && m !== null && (m as { type?: string }).type === 'DSP_READY',
+      );
+      expect(ready).toBeDefined();
+      expect(ready!.userSlabOffset).toBe(ref96.dsp_user_slab_offset());
+
+      // Stereo, mono, and empty/sparse output channels all process safely
+      const outL = new Float32Array(128);
+      const outR = new Float32Array(128);
+      expect(proc.process([], [[outL, outR]])).toBe(true);
+      expect(proc.process([], [[outL]])).toBe(true);
+      expect(proc.process([], [[]])).toBe(true);
+      expect(proc.process([], [[undefined as unknown as Float32Array]])).toBe(true);
+
+      // SHUTDOWN detaches onmessage, closes port, and causes process() to return false
+      proc.port.onmessage?.({ data: { type: 'SHUTDOWN' } });
+      expect(proc.port.onmessage).toBeNull();
+      expect(proc.port.closed).toBe(true);
+      expect(proc.process([], [[outL, outR]])).toBe(false);
+    } finally {
+      if (origProcessor === undefined) delete g.AudioWorkletProcessor;
+      else g.AudioWorkletProcessor = origProcessor;
+      if (origRegister === undefined) delete g.registerProcessor;
+      else g.registerProcessor = origRegister;
+      if (origSampleRate === undefined) delete g.sampleRate;
+      else g.sampleRate = origSampleRate;
+    }
+  });
+
+  it('coalesces StopVoice floods while suspended, kills superseded pre-suspend loops, and retries backpressured Mode A & Mode B replays with zero drops', () => {
+    const enc = new AudioPacketScratchEncoder();
+
+    // --- 1. StopVoice flood + non-looping retrigger cancels pre-suspend looping voice ---
+    const sab = new SabSpscAudioTransport();
+    const kernel = new EngineAudioWorkletKernel();
+    kernel.initFromModule(dspModule, 48_000, sab.sharedRingBuffer);
+
+    // Start a pre-suspend looping voice on id=500
+    expect(
+      sab.enqueuePacketWords(
+        enc.encodePlayVoice({
+          voiceId: 500,
+          assetId: BuiltinProceduralAssetId.CombatMusicStem,
+          busId: AudioBusId.Music,
+          priorityTier: 2,
+          looping: true,
+          spatial3d: false,
+          gain: 0.8,
+        }),
+      ),
+    ).toBe(true);
+    expect(sab.flush(1)).toBe(1);
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    kernel.processQuantum(outL, outR);
+    expect(sab.readTelemetry().activeVoices).toBe(1);
+
+    // Suspend -> flood 500 StopVoices + 200 transient one-shots + non-looping PlayVoice(500)
+    sab.setSuspended(true);
+    for (let i = 0; i < 500; i++) {
+      expect(sab.enqueuePacketWords(enc.encodeStopVoice(600 + (i % 80), 0))).toBe(false);
+    }
+    for (let i = 0; i < 200; i++) {
+      expect(
+        sab.enqueuePacketWords(
+          enc.encodePlayVoice({
+            voiceId: 1000 + (i % 64),
+            assetId: BuiltinProceduralAssetId.RifleShot,
+            busId: AudioBusId.Combat,
+            priorityTier: 3,
+            looping: false,
+          }),
+        ),
+      ).toBe(false);
+    }
+    // Non-looping PlayVoice on id=500 supersedes the pre-suspend loop on 500!
+    expect(
+      sab.enqueuePacketWords(
+        enc.encodePlayVoice({
+          voiceId: 500,
+          assetId: BuiltinProceduralAssetId.RifleShot,
+          busId: AudioBusId.Combat,
+          priorityTier: 3,
+          looping: false,
+        }),
+      ),
+    ).toBe(false);
+    // Zero packets leaked to SPSC ring while suspended!
+    expect(sab.flush(2)).toBe(0);
+    expect(sab.readTelemetry().droppedPackets).toBe(0);
+
+    // Resume -> bounded coalesced stops replay (including synthetic StopVoice(500)), zero zombie loop!
+    sab.setSuspended(false);
+    for (let q = 0; q < 16; q++) {
+      kernel.processQuantum(outL, outR);
+    }
+    expect(sab.readTelemetry().activeVoices).toBe(0);
+    expect(sab.readTelemetry().droppedPackets).toBe(0);
+
+    // --- 2. Mode A SPSC backpressure retry during resume ---
+    const fullSab = new SabSpscAudioTransport();
+    const fullKernel = new EngineAudioWorkletKernel();
+    fullKernel.initFromModule(dspModule, 48_000, fullSab.sharedRingBuffer);
+    const nopWords = new Uint32Array(8);
+    for (let i = 0; i < AUDIO_SPSC_CAPACITY; i++) {
+      expect(fullSab.enqueuePacketWords(nopWords)).toBe(true);
+    }
+    expect(fullSab.flush(1)).toBe(AUDIO_SPSC_CAPACITY);
+
+    // Suspend while ring is 100% full, coalesce 5 state entries
+    fullSab.setSuspended(true);
+    fullSab.enqueuePacketWords(enc.encodeSetListenerPos(1, 2, 3, 10));
+    fullSab.enqueuePacketWords(enc.encodeSetListenerRot(0, 0, 0, 1, 10));
+    fullSab.enqueuePacketWords(enc.encodeSetBusGain(AudioBusId.Music, 0.75));
+    fullSab.enqueuePacketWords(enc.encodeStopVoice(999, 0));
+    fullSab.enqueuePacketWords(
+      enc.encodePlayVoice({
+        voiceId: 777,
+        assetId: BuiltinProceduralAssetId.CombatMusicStem,
+        busId: AudioBusId.Music,
+        priorityTier: 2,
+        looping: true,
+        spatial3d: false,
+        gain: 0.8,
+      }),
+    );
+
+    // Resume while ring is STILL completely full -> replay hits backpressure without dropping!
+    fullSab.setSuspended(false);
+    expect(fullSab.readTelemetry().droppedPackets).toBe(0);
+
+    // Drain the 2,048 NOPs in worklet (8 quanta × 256/quantum), then flush retries remaining replay
+    for (let q = 0; q < 8; q++) {
+      fullKernel.processQuantum(outL, outR);
+    }
+    const retried = fullSab.flush(2);
+    expect(retried).toBe(5);
+    expect(fullSab.readTelemetry().droppedPackets).toBe(0);
+
+    fullKernel.processQuantum(outL, outR);
+    expect(fullSab.readTelemetry().activeVoices).toBe(1);
+
+    // --- 3. Mode B backpressure retry on recycleReturnedBuffer ---
+    const inFlight: ArrayBuffer[] = [];
+    const deliveredOpcodes: number[] = [];
+    const portState: { onmessage: ((ev: { data: unknown }) => void) | null } = {
+      onmessage: null,
+    };
+    const mockPort: TransferableMessagePortLike = {
+      postMessage: (msg: unknown) => {
+        if (msg instanceof ArrayBuffer) {
+          const u32 = new Uint32Array(msg);
+          const count = u32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packetCount >>> 2]!;
+          const base = AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packets >>> 2;
+          for (let i = 0; i < count; i++) {
+            deliveredOpcodes.push(u32[base + i * 8]! & 0xff);
+          }
+          inFlight.push(msg);
+        }
+      },
+      get onmessage() {
+        return portState.onmessage;
+      },
+      set onmessage(fn) {
+        portState.onmessage = fn;
+      },
+    };
+    const pool = new TransferablePoolAudioTransport(mockPort);
+
+    // Exhaust all 4 pool buffers + fill 128-packet local staging buffer
+    for (let b = 0; b < AUDIO_TRANSFER_POOL_BUFFERS; b++) {
+      expect(pool.enqueuePacketWords(nopWords)).toBe(true);
+      expect(pool.flush(b + 1)).toBe(1);
+    }
+    expect(pool.availableBuffers).toBe(0);
+    for (let i = 0; i < AUDIO_TRANSFER_BATCH_CAPACITY; i++) {
+      expect(pool.enqueuePacketWords(nopWords)).toBe(true);
+    }
+    expect(pool.pendingStagedCount).toBe(AUDIO_TRANSFER_BATCH_CAPACITY);
+
+    // Suspend while pool=0 and staging=128/128, coalesce 4 packets, then resume under backpressure
+    pool.setSuspended(true);
+    pool.enqueuePacketWords(enc.encodeSetListenerPos(2, 3, 4, 20));
+    pool.enqueuePacketWords(enc.encodeSetBusGain(AudioBusId.Combat, 0.9));
+    pool.enqueuePacketWords(enc.encodeStopVoice(12, 0));
+    pool.enqueuePacketWords(
+      enc.encodePlayVoice({
+        voiceId: 888,
+        assetId: BuiltinProceduralAssetId.CombatMusicStem,
+        busId: AudioBusId.Music,
+        priorityTier: 2,
+        looping: true,
+        spatial3d: false,
+      }),
+    );
+    pool.setSuspended(false);
+    expect(pool.readTelemetry().droppedPackets).toBe(0);
+
+    // Recycle buffers -> auto-drains staged batch first, then replays all 4 coalesced packets in order!
+    deliveredOpcodes.length = 0;
+    while (inFlight.length > 0 && deliveredOpcodes.length < AUDIO_TRANSFER_BATCH_CAPACITY + 4) {
+      const returned = inFlight.shift()!;
+      portState.onmessage?.({ data: returned });
+    }
+    expect(pool.readTelemetry().droppedPackets).toBe(0);
+    expect(deliveredOpcodes.slice(-4)).toEqual([
+      AudioOpcode.SetListenerPos,
+      AudioOpcode.SetBusGain,
+      AudioOpcode.StopVoice,
+      AudioOpcode.PlayVoice,
+    ]);
+  });
+
+  it('enforces single-writer AUDIO_HOST_FLAG_SUSPENDED on Mode A SAB so worker setSuspended never clobbers Main Thread authority', () => {
+    const enc = new AudioPacketScratchEncoder();
+    const hostTransport = new SabSpscAudioTransport();
+    const sabU32 = new Uint32Array(hostTransport.sharedRingBuffer);
+
+    hostTransport.setSuspended(true);
+    hostTransport.detachProducer();
+    expect(isSabHostSuspended(sabU32)).toBe(true);
+
+    const workerTransport = new SabSpscAudioTransport(hostTransport.sharedRingBuffer);
+    const kernel = new EngineAudioWorkletKernel();
+    kernel.initFromModule(dspModule, 48_000, hostTransport.sharedRingBuffer);
+
+    // Stale worker setSuspended(false) while Main Thread is suspended must NOT clear hostFlags!
+    workerTransport.setSuspended(false);
+    expect(isSabHostSuspended(sabU32)).toBe(true);
+    expect(
+      workerTransport.enqueuePacketWords(
+        enc.encodePlayVoice({
+          voiceId: 1,
+          assetId: BuiltinProceduralAssetId.RifleShot,
+          busId: AudioBusId.Combat,
+          priorityTier: 3,
+        }),
+      ),
+    ).toBe(false);
+
+    // Main Thread resumes -> stale worker setSuspended(true) must NOT re-set hostFlags!
+    hostTransport.setSuspended(false);
+    expect(isSabHostSuspended(sabU32)).toBe(false);
+    workerTransport.setSuspended(true);
+    expect(isSabHostSuspended(sabU32)).toBe(false);
+
+    // Worker packets flow immediately because authoritative SAB hostFlags is 0!
+    expect(
+      workerTransport.enqueuePacketWords(
+        enc.encodePlayVoice({
+          voiceId: 2,
+          assetId: BuiltinProceduralAssetId.RifleShot,
+          busId: AudioBusId.Combat,
+          priorityTier: 3,
+        }),
+      ),
+    ).toBe(true);
+    expect(workerTransport.flush(1)).toBe(1);
+
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    kernel.processQuantum(outL, outR);
+    expect(hostTransport.readTelemetry().activeVoices).toBe(1);
+  });
+
+  it('absorbs full 512-packet Mode B burst (4x128) without drops and keeps Mode B telemetry heartbeat alive during FDN reverb tail decay', async () => {
+    const enc = new AudioPacketScratchEncoder();
+    const ch = new MessageChannel();
+    const portProducer = ch.port1 as unknown as TransferableMessagePortLike;
+    const portConsumer = ch.port2 as unknown as TransferableMessagePortLike;
+    const pool = new TransferablePoolAudioTransport(portProducer, undefined, 2);
+    const kernel = new EngineAudioWorkletKernel();
+    const exp = kernel.initFromModule(dspModule, 48_000, null);
+    kernel.attachControlPort(portConsumer);
+
+    try {
+      const nopWords = new Uint32Array(8);
+      // Enqueue and flush all 4 × 128 = 512 packets BEFORE a single processQuantum() runs!
+      for (let b = 0; b < 4; b++) {
+        for (let i = 0; i < AUDIO_TRANSFER_BATCH_CAPACITY - 1; i++) {
+          expect(pool.enqueuePacketWords(nopWords)).toBe(true);
+        }
+        expect(
+          pool.enqueuePacketWords(
+            enc.encodePlayVoice({
+              voiceId: 10 + b,
+              assetId: BuiltinProceduralAssetId.CombatMusicStem,
+              busId: AudioBusId.Music,
+              priorityTier: 2,
+              looping: true,
+              spatial3d: false,
+              gain: 0.5,
+            }),
+          ),
+        ).toBe(true);
+        expect(pool.flush(b + 1)).toBe(AUDIO_TRANSFER_BATCH_CAPACITY);
+      }
+      await flushMicrotasks();
+
+      // All 4 buffers returned immediately to pool (512 packets buffered in modeBQueue, 0 drops!)
+      expect(pool.availableBuffers).toBe(AUDIO_TRANSFER_POOL_BUFFERS);
+      expect(pool.readTelemetry().droppedPackets).toBe(0);
+
+      const outL = new Float32Array(128);
+      const outR = new Float32Array(128);
+      // Quantum 1 drains first 256 packets (batches 0 & 1 -> 2 voices)
+      kernel.processQuantum(outL, outR);
+      // Quantum 2 drains remaining 256 packets (batches 2 & 3 -> 4 voices total!)
+      kernel.processQuantum(outL, outR);
+      expect(exp.dsp_active_voice_count()).toBe(4);
+
+      // Now test Mode B reverb-tail telemetry heartbeat: stop the 4 dry voices, play 1 wet 3D shot, stop it
+      for (let b = 0; b < 4; b++) {
+        pool.enqueuePacketWords(enc.encodeStopVoice(10 + b, 0));
+      }
+      pool.enqueuePacketWords(
+        enc.encodePlayVoice({
+          voiceId: 99,
+          assetId: BuiltinProceduralAssetId.Explosion,
+          busId: AudioBusId.Combat,
+          priorityTier: 4,
+          posX: 0,
+          posY: 0,
+          posZ: -2,
+          gain: 1.0,
+          reverbSend: 1.0,
+        }),
+      );
+      pool.flush(10);
+      await flushMicrotasks();
+      for (let q = 0; q < 12; q++) {
+        kernel.processQuantum(outL, outR);
+      }
+
+      // Stop voice 99 while FDN reverb tail is still loud
+      pool.enqueuePacketWords(enc.encodeStopVoice(99, 0));
+      pool.flush(11);
+      await flushMicrotasks();
+      for (let q = 0; q < 8; q++) {
+        kernel.processQuantum(outL, outR);
+      }
+
+      // Trigger quiet-frame probe -> should report activeVoices === 0 AND non-zero reverb peak!
+      pool.flush(12);
+      pool.flush(13);
+      await flushMicrotasks();
+      const midTail = pool.readTelemetry();
+      expect(midTail.activeVoices).toBe(0);
+      expect(Math.max(midTail.peakL, midTail.peakR)).toBeGreaterThan(1e-4);
+
+      // Run ~4 seconds of silence so FDN reverb tail fully decays, then quiet-frame heartbeats MUST
+      // still fire (not frozen!) and drop reported peakL/peakR below 1e-4!
+      for (let q = 0; q < 1600; q++) {
+        kernel.processQuantum(outL, outR);
+      }
+      pool.flush(14);
+      pool.flush(15);
+      await flushMicrotasks();
+      const postDecay = pool.readTelemetry();
+      expect(postDecay.activeVoices).toBe(0);
+      expect(Math.max(postDecay.peakL, postDecay.peakR)).toBeLessThan(1e-4);
+    } finally {
+      pool.dispose();
+      kernel.handleControlMessage({ type: 'SHUTDOWN' });
+      ch.port1.close();
+      ch.port2.close();
+    }
+  });
+
+  it('detaches & closes both ports on SHUTDOWN (kernel & inline source), wires onmessageerror, and orders AudioEngineHost.close() cleanly', async () => {
+    // --- 1. EngineAudioWorkletKernel SHUTDOWN detaches + closes both controlPort & assetPort ---
+    const kernel = new EngineAudioWorkletKernel();
+    let controlOffCalls = 0;
+    let controlClosed = false;
+    let assetOffCalls = 0;
+    let assetClosed = false;
+    const spyControl: TransferableMessagePortLike = {
+      postMessage: () => {},
+      on: () => {},
+      off: () => {
+        controlOffCalls++;
+      },
+      close: () => {
+        controlClosed = true;
+      },
+    };
+    const spyAsset: TransferableMessagePortLike = {
+      postMessage: () => {},
+      on: () => {},
+      off: () => {
+        assetOffCalls++;
+      },
+      close: () => {
+        assetClosed = true;
+      },
+    };
+    kernel.attachControlPort(spyControl);
+    kernel.handleControlMessage({
+      type: 'INIT_DSP',
+      dspModule,
+      sampleRate: 48_000,
+      assetPort: spyAsset,
+    });
+    kernel.handleControlMessage({ type: 'SHUTDOWN' });
+    expect(controlOffCalls).toBe(1);
+    expect(controlClosed).toBe(true);
+    expect(assetOffCalls).toBe(1);
+    expect(assetClosed).toBe(true);
+
+    // --- 2. Legacy AUDIO_WORKLET_PROCESSOR_SOURCE: global sampleRate override + SHUTDOWN closes both ports ---
+    let InlineCtor: (new () => {
+      port: {
+        onmessage: ((ev: { data: unknown }) => void) | null;
+        postMessage: (d: unknown) => void;
+        close: () => void;
+        closed: boolean;
+      };
+      process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
+    }) | null = null;
+    const inlinePosted: unknown[] = [];
+    class MockInlineBase {
+      public port = {
+        closed: false,
+        onmessage: null as ((ev: { data: unknown }) => void) | null,
+        postMessage: (d: unknown) => {
+          inlinePosted.push(d);
+        },
+        close() {
+          this.closed = true;
+        },
+      };
+    }
+    const runInline = new Function(
+      'AudioWorkletProcessor',
+      'registerProcessor',
+      'sampleRate',
+      AUDIO_WORKLET_PROCESSOR_SOURCE,
+    );
+    runInline(
+      MockInlineBase,
+      (_name: string, ctor: typeof InlineCtor) => {
+        InlineCtor = ctor;
+      },
+      96_000,
+    );
+    const inlineProc = new InlineCtor!();
+    const inlineAssetPort = {
+      closed: false,
+      onmessage: null as ((ev: { data: unknown }) => void) | null,
+      postMessage: () => {},
+      close() {
+        this.closed = true;
+      },
+    };
+    inlineProc.port.onmessage?.({
+      data: {
+        type: 'INIT_DSP',
+        dspModule,
+        sampleRate: 48_000,
+        assetPort: inlineAssetPort,
+      },
+    });
+    const ref96 = new EngineAudioWorkletKernel().initFromModule(dspModule, 96_000, null);
+    const inlineReady = inlinePosted.find(
+      (m): m is { type: 'DSP_READY'; userSlabOffset: number } =>
+        typeof m === 'object' && m !== null && (m as { type?: string }).type === 'DSP_READY',
+    );
+    expect(inlineReady?.userSlabOffset).toBe(ref96.dsp_user_slab_offset());
+
+    inlineProc.port.onmessage?.({ data: { type: 'SHUTDOWN' } });
+    expect(inlineProc.port.onmessage).toBeNull();
+    expect(inlineProc.port.closed).toBe(true);
+    expect(inlineAssetPort.onmessage).toBeNull();
+    expect(inlineAssetPort.closed).toBe(true);
+
+    // --- 3. AudioEngineHost: onmessageerror handling + SHUTDOWN -> await context.close() -> port.close() order ---
+    const g = globalThis as Record<string, unknown>;
+    const origAudioContext = g.AudioContext;
+    const origAudioWorkletNode = g.AudioWorkletNode;
+    const events: string[] = [];
+    let capturedNode: FakeNode | null = null;
+    const liveKernel = new EngineAudioWorkletKernel();
+
+    class FakeContext {
+      public state: AudioContextState = 'running';
+      public sampleRate = 48_000;
+      public destination = {};
+      public onstatechange: (() => void) | null = null;
+      public audioWorklet = {
+        addModule: async () => {},
+      };
+      public async resume(): Promise<void> {}
+      public async suspend(): Promise<void> {}
+      public async close(): Promise<void> {
+        events.push('context.close:start');
+        await Promise.resolve();
+        events.push('context.close:end');
+        this.state = 'closed';
+      }
+    }
+
+    class FakeNode {
+      public onprocessorerror: ((ev: Event) => void) | null = null;
+      public port = {
+        onmessage: null as ((ev: { data: unknown }) => void) | null,
+        onmessageerror: null as ((ev: Event) => void) | null,
+        postMessage: (msg: unknown) => {
+          if (typeof msg === 'object' && msg !== null && 'type' in msg) {
+            const typed = msg as { type: string };
+            if (typed.type === 'INIT_DSP') {
+              liveKernel.attachControlPort({
+                postMessage: (reply: unknown) => {
+                  this.port.onmessage?.({ data: reply });
+                },
+              });
+              // Omit assetPort so upload stays in-flight to verify onmessageerror aborts it!
+              liveKernel.handleControlMessage({ ...typed, assetPort: undefined });
+            } else if (typed.type === 'SHUTDOWN') {
+              events.push('port.postMessage:SHUTDOWN');
+              liveKernel.handleControlMessage(msg);
+            }
+          }
+        },
+        close: () => {
+          events.push('port.close');
+        },
+      };
+      public constructor() {
+        capturedNode = this;
+      }
+      public connect(): void {}
+      public disconnect(): void {
+        events.push('node.disconnect');
+      }
+    }
+
+    try {
+      g.AudioContext = FakeContext;
+      g.AudioWorkletNode = FakeNode;
+      const runtimeErrors: Error[] = [];
+      const host = await AudioEngineHost.create({
+        wasmUrlOrSource: wasmBytes,
+        workletModuleUrl: 'fake://worklet.js',
+        readyTimeoutMs: 1_000,
+        onProcessorError: (err) => runtimeErrors.push(err),
+      });
+
+      expect(capturedNode!.port.onmessageerror).not.toBeNull();
+      const pendingUpload = host.uploader.uploadPcmAsset({
+        assetId: 60,
+        pcmData: new Float32Array(128),
+        channels: 1,
+        timeoutMs: 5_000,
+      });
+      await Promise.resolve();
+      capturedNode!.port.onmessageerror?.({} as Event);
+      await expect(pendingUpload).rejects.toThrow(/onmessageerror/);
+      expect(runtimeErrors.length).toBe(1);
+      expect(runtimeErrors[0]!.message).toContain('onmessageerror');
+
+      await host.close();
+      expect(capturedNode!.port.onmessageerror).toBeNull();
+      expect(events).toEqual([
+        'port.postMessage:SHUTDOWN',
+        'node.disconnect',
+        'context.close:start',
+        'context.close:end',
+        'port.close',
+      ]);
+    } finally {
+      g.AudioContext = origAudioContext;
+      g.AudioWorkletNode = origAudioWorkletNode;
+    }
+  });
+
+  it('defaults fadeSamples=0, validates Wasm slab exports/alignment/bounds, guards PcmBankUploader ping-pong overlaps, and avoids 1ms coarse-timer false underruns at 192kHz', async () => {
+    // --- 1. packets.ts default fadeSamples === 0 ---
+    const enc = new AudioPacketScratchEncoder();
+    enc.encodePlayVoice({
+      voiceId: 42,
+      assetId: 0,
+      busId: AudioBusId.Combat,
+      priorityTier: 3,
+    });
+    const dv = new DataView(enc.buffer);
+    expect(dv.getUint16(AUDIO_PACKET_BYTE_OFFSETS.voiceFadeSamplesU16, true)).toBe(0);
+    enc.encodeStopVoice(42);
+    expect(dv.getUint16(AUDIO_PACKET_BYTE_OFFSETS.voiceFadeSamplesU16, true)).toBe(0);
+
+    // --- 2. wasm-loader.ts slab export, alignment & bounds validation ---
+    const validSynthetic = buildSyntheticDspWasm({
+      includeSlabPtr: true,
+      slabPtr: 65_536,
+      slabCap: 1024 * 1024,
+      userOffset: 65_536,
+    });
+    expect(() => instantiateAudioDspSync(validSynthetic)).not.toThrow();
+
+    const missingSlabPtr = buildSyntheticDspWasm({ includeSlabPtr: false });
+    expect(() => instantiateAudioDspSync(missingSlabPtr)).toThrow(/Missing mandatory C-ABI exports/);
+
+    const misalignedSlab = buildSyntheticDspWasm({ slabPtr: 65_540 });
+    expect(() => instantiateAudioDspSync(misalignedSlab)).toThrow(/Unaligned static buffer pointer/);
+
+    const oobSlab = buildSyntheticDspWasm({
+      slabPtr: 64 * 1024 * 1024 - 1024,
+      slabCap: 4096,
+      userOffset: 0,
+    });
+    expect(() => instantiateAudioDspSync(oobSlab)).toThrow(/Invalid sample slab bounds/);
+
+    // --- 3. PcmBankUploader.allocatePingPongPair + concurrent overlap rejection ---
+    const heldPages: Array<{ data: ArrayBuffer; resolveReturn: () => void }> = [];
+    let uploaderOnMsg: ((ev: { data: unknown }) => void) | null = null;
+    const controlledPort: TransferableMessagePortLike = {
+      postMessage: (msg: unknown) => {
+        if (msg instanceof ArrayBuffer) {
+          heldPages.push({
+            data: msg,
+            resolveReturn: () => {
+              const hdr = new Uint32Array(msg, 0, 16);
+              hdr[4] = 1; // PCM_CHUNK_ACK_OK
+              uploaderOnMsg?.({ data: msg });
+            },
+          });
+        }
+      },
+      get onmessage() {
+        return uploaderOnMsg;
+      },
+      set onmessage(fn) {
+        uploaderOnMsg = fn;
+      },
+    };
+    const uploader = new PcmBankUploader(controlledPort, 4_718_592);
+    const [offsetA, offsetB] = uploader.allocatePingPongPair(8_192);
+    expect(offsetA % 64).toBe(0);
+    expect(offsetB % 64).toBe(0);
+    expect(offsetB - offsetA).toBe(8_192);
+
+    // Start upload into offsetA (held in-flight)
+    const uploadA = uploader.uploadPcmAsset({
+      assetId: 80,
+      pcmData: new Float32Array(2_048), // 8,192 B
+      channels: 1,
+      targetSlabOffset: offsetA,
+      timeoutMs: 5_000,
+    });
+    await Promise.resolve();
+
+    // Concurrent overlapping upload into [offsetA + 64 .. offsetA + 1088) MUST reject with RangeError!
+    await expect(
+      uploader.uploadPcmAsset({
+        assetId: 81,
+        pcmData: new Float32Array(256),
+        channels: 1,
+        targetSlabOffset: offsetA + 64,
+        timeoutMs: 5_000,
+      }),
+    ).rejects.toThrow(RangeError);
+
+    // Concurrent non-overlapping ping-pong upload into offsetB MUST succeed!
+    const uploadB = uploader.uploadPcmAsset({
+      assetId: 82,
+      pcmData: new Float32Array(2_048),
+      channels: 1,
+      targetSlabOffset: offsetB,
+      timeoutMs: 5_000,
+    });
+    await Promise.resolve();
+
+    // Return held buffers so both ping-pong uploads complete cleanly
+    while (heldPages.length > 0) {
+      heldPages.shift()!.resolveReturn();
+    }
+    const [resA, resB] = await Promise.all([uploadA, uploadB]);
+    expect(resA.slabByteOffset).toBe(offsetA);
+    expect(resB.slabByteOffset).toBe(offsetB);
+    uploader.dispose();
+
+    // --- 4. Coarsened 1ms timer at 192 kHz (budget = 666.7 us) produces 0 false underruns, real 3ms stall detected ---
+    const sab192 = new SabSpscAudioTransport();
+    const kernel192 = new EngineAudioWorkletKernel();
+    kernel192.initFromModule(dspModule, 192_000, sab192.sharedRingBuffer);
+
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    let fakeMs = 100;
+    let callIdx = 0;
+    const perfSpy = vi.spyOn(performance, 'now').mockImplementation(() => {
+      // Simulate Firefox/Safari 1 ms coarsened timer: 4 quanta report 0 ms, 5th reports 1 ms (avg 200 us << 667 us budget)
+      const q = Math.floor(callIdx / 2);
+      const isEnd = callIdx % 2 === 1;
+      callIdx++;
+      if (isEnd && q % 5 === 4) {
+        fakeMs += 1.0;
+      }
+      return fakeMs;
+    });
+
+    try {
+      for (let q = 0; q < 20; q++) {
+        kernel192.processQuantum(outL, outR);
+      }
+      expect(sab192.readTelemetry().underrunCount).toBe(0);
+
+      // Now inject a genuine 3.0 ms single-quantum stall (>= 1500 us coarse floor) -> must count underrun!
+      perfSpy.mockImplementation(() => {
+        const isEnd = callIdx % 2 === 1;
+        callIdx++;
+        if (isEnd) fakeMs += 3.0;
+        return fakeMs;
+      });
+      kernel192.processQuantum(outL, outR);
+      expect(sab192.readTelemetry().underrunCount).toBeGreaterThanOrEqual(1);
+    } finally {
+      perfSpy.mockRestore();
+    }
+
+    // --- 5. Chromium AudioWorklet Date.now() fallback (no performance.now()): tolerates cold Quantum 0
+    // startup & 3ms integer tick straddles, while catching severe single-quantum stalls & sustained overloads ---
+    const origPerf = globalThis.performance;
+    let fakeDateMs = 1_000;
+    let dateCallIdx = 0;
+    const dateNowSpy = vi.spyOn(Date, 'now');
+    try {
+      Object.defineProperty(globalThis, 'performance', {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
+      const sabDate = new SabSpscAudioTransport();
+      const kernelDate = new EngineAudioWorkletKernel();
+      kernelDate.initFromModule(dspModule, 48_000, sabDate.sharedRingBuffer);
+
+      // Quantum 0 = 6ms cold JIT/64-voice burst, Quantum 1 = 4ms warmup, Quantum 5 = 3ms tick straddle -> 0 underruns!
+      dateNowSpy.mockImplementation(() => {
+        const q = Math.floor(dateCallIdx / 2);
+        const isEnd = dateCallIdx % 2 === 1;
+        dateCallIdx++;
+        if (isEnd) {
+          if (q === 0) fakeDateMs += 6;
+          else if (q === 1) fakeDateMs += 4;
+          else if (q === 5) fakeDateMs += 3;
+        }
+        return fakeDateMs;
+      });
+      for (let q = 0; q < 12; q++) {
+        kernelDate.processQuantum(outL, outR);
+      }
+      expect(sabDate.readTelemetry().underrunCount).toBe(0);
+
+      // Severe single-quantum 8ms stall (> 2× 2667 us budget) -> immediately counted!
+      dateNowSpy.mockImplementation(() => {
+        const isEnd = dateCallIdx % 2 === 1;
+        dateCallIdx++;
+        if (isEnd) fakeDateMs += 8;
+        return fakeDateMs;
+      });
+      kernelDate.processQuantum(outL, outR);
+      const afterSingleStall = sabDate.readTelemetry().underrunCount;
+      expect(afterSingleStall).toBe(1);
+
+      // Sustained 4ms/quantum overload across 8 quanta (rolling avg 4000 > 2667 us) -> caught cleanly!
+      dateNowSpy.mockImplementation(() => {
+        const isEnd = dateCallIdx % 2 === 1;
+        dateCallIdx++;
+        if (isEnd) fakeDateMs += 4;
+        return fakeDateMs;
+      });
+      for (let q = 0; q < 8; q++) {
+        kernelDate.processQuantum(outL, outR);
+      }
+      expect(sabDate.readTelemetry().underrunCount).toBeGreaterThan(afterSingleStall);
+    } finally {
+      dateNowSpy.mockRestore();
+      Object.defineProperty(globalThis, 'performance', {
+        value: origPerf,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+});

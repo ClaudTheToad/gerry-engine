@@ -96,7 +96,7 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
     expect(exp.dsp_user_slab_offset() % 64).toBe(0);
   });
 
-  it('achieves bit-exact waveform parity between Mode A (65,792B SAB SPSC) and Mode B (4x4,160B Transferable Pool) + wrap-around safety', async () => {
+  it('achieves bit-exact waveform parity between Mode A (65,920B SAB SPSC) and Mode B (4x4,160B Transferable Pool) + wrap-around safety', async () => {
     const enc = new AudioPacketScratchEncoder();
 
     // --- Mode A: SharedArrayBuffer SPSC Ring Buffer (including >2048 slot wrap-around test) ---
@@ -1266,9 +1266,9 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
     hostTransport.setSuspended(false);
     expect(isSabHostSuspended(sabU32)).toBe(false);
 
-    // Worker's quiet flush automatically detects suspended->running and replays Listener/Bus + looping 501!
+    // Worker's quiet flush automatically detects suspended->running and replays SetBusGain + coalesced StopVoice(502) + looping PlayVoice(501)!
     const replayed = workerTransport.flush(2);
-    expect(replayed).toBe(2); // SetBusGain + looping PlayVoice(501)
+    expect(replayed).toBe(3); // SetBusGain + coalesced StopVoice(502) + looping PlayVoice(501)
 
     const outL = new Float32Array(128);
     const outR = new Float32Array(128);

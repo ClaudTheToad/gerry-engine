@@ -32,6 +32,9 @@ fn newton_sqrt(x: f32) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
+    if !x.is_finite() {
+        return f32::INFINITY;
+    }
     let i = 0x5f37_59df_u32.wrapping_sub(x.to_bits() >> 1);
     let mut y = f32::from_bits(i);
     y = y * (1.5 - 0.5 * x * y * y);
@@ -50,7 +53,8 @@ pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
     }
 }
 
-/// Fast IEEE-754 bit-extracted `log2(x)` for positive finite `x > 0` (`< 0.0015` octave max error).
+/// Fast IEEE-754 bit-extracted `log2(x)` for positive finite `x > 0` (`< 0.009` octave max error;
+/// endpoint-exact at powers of two, max `-0.0088` oct at mantissa `1.5`).
 #[inline(always)]
 pub fn fast_log2(x: f32) -> f32 {
     let safe_x = if x > 1.0e-12 { x } else { 1.0e-12 };
@@ -64,7 +68,8 @@ pub fn fast_log2(x: f32) -> f32 {
     (exp as f32) + frac
 }
 
-/// Fast `2^x` for `x in [-120.0, 120.0]` (`< 0.03%` relative error across audio frequency octaves).
+/// Fast `2^x` for `x in [-120.0, 120.0]` (`< 0.06%` max relative error across audio frequency octaves;
+/// endpoint-exact at integers, max `+0.053%` at `f = 0.5`).
 #[inline(always)]
 pub fn fast_exp2(x: f32) -> f32 {
     let cx = clamp_f32(x, -120.0, 120.0);

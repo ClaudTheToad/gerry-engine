@@ -170,7 +170,7 @@ export class AudioPacketScratchEncoder {
     );
     dv.setUint16(
       AUDIO_PACKET_BYTE_OFFSETS.voiceFadeSamplesU16,
-      (p.fadeSamples ?? 64) & 0xffff,
+      (p.fadeSamples ?? 0) & 0xffff,
       true,
     );
     return this.u32;
@@ -209,7 +209,7 @@ export class AudioPacketScratchEncoder {
     return this.u32;
   }
 
-  public encodeStopVoice(voiceId: number, fadeSamples = 384): Uint32Array {
+  public encodeStopVoice(voiceId: number, fadeSamples = 0): Uint32Array {
     this.clear();
     const dv = this.view;
     dv.setUint8(AUDIO_PACKET_BYTE_OFFSETS.opcode, AudioOpcode.StopVoice);

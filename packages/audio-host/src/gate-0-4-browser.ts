@@ -359,6 +359,11 @@ export async function runBrowserAudioWorkletGate04(
   } finally {
     compiled.release();
     if (readyTimeout !== undefined) clearTimeout(readyTimeout);
+    try {
+      workletNode.port.postMessage({ type: 'SHUTDOWN' });
+    } catch {
+      // Port already closed
+    }
     workletNode.onprocessorerror = null;
     workletNode.port.onmessage = null;
     workletNode.port.onmessageerror = null;

@@ -2,13 +2,14 @@
 //! Shadow Steal-Fade Lanes) (`voices.rs`).
 //!
 //! Processes 8 sub-quanta of 16 samples per 128-sample Web Audio quantum (`8_000..=192_000 Hz`),
-//! executing mono-first 4-point Catmull-Rom cubic `pitch_q8_8` resampling (with source-domain
-//! pre-decimation averaging when `step_ratio > 1.25` for both 3D & 2D voices), $O(1)$ 2-slot
-//! block-cached IMA-ADPCM decoding, dirty-gated 4-wide Cytomic SVF occlusion filtering,
-//! zero-subnormal smoother flushing, unified Thiran all-pass Woodworth ITD + Duplex-Theory ILD +
-//! cranial head-shadow shelf, audibility-ranked Top-8 direct $O(1)$ 3-biquad minimum-phase Cytomic
-//! HRIR filtering, pre-SVF Obstruction / sample-accurate post-fader & ducked reverb send,
-//! and 5-bus + Master + FDN + ITU-R BS.1770-4 limiter mixdown.
+//! executing mono-first 4-point Catmull-Rom cubic `pitch_q8_8` resampling (with Hann-weighted
+//! multi-tap source-domain pre-decimation up to 24 taps when `step_ratio > 1.05` for both 3D & 2D
+//! voices), $O(1)$ 2-slot block-cached IMA-ADPCM decoding, dirty-gated 4-wide Cytomic SVF occlusion
+//! filtering, zero-subnormal smoother flushing, unified 4-point cubic Lagrange FIR Woodworth ITD +
+//! Duplex-Theory ILD + cranial head-shadow shelf, audibility-ranked Top-8 continuous $C^1$ direct
+//! $O(1)$ 3-biquad minimum-phase Cytomic HRIR filtering, pre-SVF Obstruction / sample-accurate
+//! post-fader & ducked reverb send, and 5-bus + Master + FDN + ITU-R BS.1770-4 Annex 2 adaptive
+//! (`4×`/`2×`/`1×`) true-peak brickwall limiter mixdown.
 
 use crate::assets::{
     fetch_asset_frame_mono_cached, fetch_asset_frame_stereo_cached, AssetEntry, AssetRegistry,
@@ -20,7 +21,7 @@ use crate::reverb_limiter::{
 };
 use crate::simd::{sanitize_scalar, F32x4};
 use crate::spatial::{
-    compute_3d_spatial_targets, HrtfBiquadVoiceState, ListenerState, MagLsHrtfBank,
+    compute_3d_spatial_targets, HrtfBiquadVoiceState, HrtfEarTarget, ListenerState, MagLsHrtfBank,
     MAX_ITD_DELAY_SAMPLES,
 };
 use crate::svf::{SvfLowPassBatch4, DEFAULT_LOG2_CUTOFF_HZ};
@@ -42,15 +43,18 @@ pub const TOTAL_VOICE_LANES: usize = TOTAL_BATCHES * 4;
 /// Mapped primary slots `0..63` are stored as `(slot + 1) as u8` (`1..=64`).
 const UNMAPPED_SLOT: u8 = 0;
 
-/// Power-of-two ITD ring length (`256` covers `128` max ITD @ 192 kHz + `32` HRTF taps + margin).
-/// Mirrored to `ITD_RING_MIRRORED_LEN = 512` floats so SIMD HRTF reads are contiguous with 0 modulo ops!
+/// Power-of-two ITD ring length (`256` covers `128` max ITD @ 192 kHz + 4-point cubic margin).
+/// Mirrored to `ITD_RING_MIRRORED_LEN = 512` floats so cubic Lagrange reads never wrap!
 const ITD_BUF_LEN: usize = 256;
 const ITD_BUF_MASK: usize = ITD_BUF_LEN - 1;
 const ITD_RING_MIRRORED_LEN: usize = ITD_BUF_LEN * 2;
 
-/// Common fractional delay base offset (`0.5` samples on both L & R ears) keeps Thiran 1st-order
-/// all-pass delay strictly inside `[0.5, 1.5)` (`|a| <= 0.3333`) with flat 0 dB HF response!
-const THIRAN_BASE_DELAY: f32 = 0.5;
+/// Common integer base delay (`1.0` sample on both L & R ears) for centered 4-point cubic Lagrange
+/// FIR fractional ITD (`u[n - d_int + 1 ..= u[n - d_int - 2]`, zero recursive state, zero click!).
+const CUBIC_ITD_BASE_DELAY: f32 = 1.0;
+
+/// Maximum streaming slot index (`0..=31` matching 32-bit `stream_refill_mask`).
+const MAX_STREAM_SLOTS: u8 = 32;
 
 /// Default click-free voice-steal / stop micro-fade duration @ 48 kHz (`384 samples = 8.0 ms`).
 const DEFAULT_STEAL_FADE_48K: f32 = 384.0;
@@ -75,11 +79,11 @@ pub struct VoiceBatch4 {
     pub spatial_3d: [bool; 4],
     pub bus_id: [u8; 4],
     pub priority_tier: [u8; 4],
-    pub hrtf_index: [u8; 4],
     pub shadow_use_hrtf: [bool; 4],
     pub voice_handle: [u16; 4],
     pub asset_id: [u16; 4],
     pub eof_tail_remaining: [u16; 4],
+    pub eof_extra_drain_budget: [u16; 4],
     pub spawn_order: [u32; 4],
 
     // Split integer + fractional playback cursor prevents f32 precision degradation on long tracks
@@ -109,13 +113,11 @@ pub struct VoiceBatch4 {
     pub stopping: [bool; 4],
     pub hrtf_wet: [f32; 4],
 
-    // Woodworth ITD delay line + Thiran all-pass states + smoothed 1-pole cranial head-shadow states
+    // Woodworth ITD delay line (4-point cubic Lagrange FIR) + smoothed 1-pole cranial head-shadow states
     pub delay_l_curr: [f32; 4],
     pub delay_l_target: [f32; 4],
     pub delay_r_curr: [f32; 4],
     pub delay_r_target: [f32; 4],
-    pub thiran_y_l: [f32; 4],
-    pub thiran_y_r: [f32; 4],
     pub shadow_mix_l_curr: [f32; 4],
     pub shadow_mix_l_target: [f32; 4],
     pub shadow_mix_r_curr: [f32; 4],
@@ -125,7 +127,8 @@ pub struct VoiceBatch4 {
     pub itd_write_idx: [usize; 4],
     pub itd_ring: [[f32; ITD_RING_MIRRORED_LEN]; 4],
 
-    // Per-lane direct O(1) 3-biquad minimum-phase Cytomic HRIR state (Top-8 active)
+    // Per-lane continuous C^1 3-biquad minimum-phase Cytomic HRIR targets & filter state (Top-8 active)
+    pub hrtf_target: [[HrtfEarTarget; 2]; 4],
     pub hrtf_state: [HrtfBiquadVoiceState; 4],
 
     // Per-lane O(1) 2-slot LRU decoded 64-frame IMA-ADPCM block cache
@@ -145,11 +148,11 @@ impl VoiceBatch4 {
             spatial_3d: [false; 4],
             bus_id: [0; 4],
             priority_tier: [0; 4],
-            hrtf_index: [0; 4],
             shadow_use_hrtf: [false; 4],
             voice_handle: [0; 4],
             asset_id: [0; 4],
             eof_tail_remaining: [0; 4],
+            eof_extra_drain_budget: [0; 4],
             spawn_order: [0; 4],
             frame_int: [0; 4],
             frame_frac: [0.0; 4],
@@ -175,8 +178,6 @@ impl VoiceBatch4 {
             delay_l_target: [0.0; 4],
             delay_r_curr: [0.0; 4],
             delay_r_target: [0.0; 4],
-            thiran_y_l: [0.0; 4],
-            thiran_y_r: [0.0; 4],
             shadow_mix_l_curr: [0.0; 4],
             shadow_mix_l_target: [0.0; 4],
             shadow_mix_r_curr: [0.0; 4],
@@ -185,6 +186,7 @@ impl VoiceBatch4 {
             shadow_lp_r: [0.0; 4],
             itd_write_idx: [0; 4],
             itd_ring: [[0.0; ITD_RING_MIRRORED_LEN]; 4],
+            hrtf_target: [[HrtfEarTarget::zeroed(); 2]; 4],
             hrtf_state: [HrtfBiquadVoiceState::zeroed(); 4],
             adpcm_cache: [ImaAdpcmBlockCache::zeroed(); 4],
             svf: SvfLowPassBatch4::zeroed(),
@@ -199,11 +201,11 @@ impl VoiceBatch4 {
         self.spatial_3d.fill(false);
         self.bus_id.fill(0);
         self.priority_tier.fill(0);
-        self.hrtf_index.fill(0);
         self.shadow_use_hrtf.fill(false);
         self.voice_handle.fill(0);
         self.asset_id.fill(0);
         self.eof_tail_remaining.fill(0);
+        self.eof_extra_drain_budget.fill(0);
         self.spawn_order.fill(0);
         self.frame_int.fill(0);
         self.frame_frac.fill(0.0);
@@ -229,8 +231,6 @@ impl VoiceBatch4 {
         self.delay_l_target.fill(0.0);
         self.delay_r_curr.fill(0.0);
         self.delay_r_target.fill(0.0);
-        self.thiran_y_l.fill(0.0);
-        self.thiran_y_r.fill(0.0);
         self.shadow_mix_l_curr.fill(0.0);
         self.shadow_mix_l_target.fill(0.0);
         self.shadow_mix_r_curr.fill(0.0);
@@ -240,6 +240,9 @@ impl VoiceBatch4 {
         self.itd_write_idx.fill(0);
         for ring in &mut self.itd_ring {
             ring.fill(0.0);
+        }
+        for ht in &mut self.hrtf_target {
+            *ht = [HrtfEarTarget::zeroed(); 2];
         }
         for hs in &mut self.hrtf_state {
             hs.reset_zero();
@@ -262,6 +265,7 @@ pub struct DspEngine {
     pub hrtf_xfade_step: f32,
     pub hrtf_biquad_beta: f32,
     pub eof_tail_drain_samples: u16,
+    pub eof_max_extra_drain_samples: u16,
     pub default_steal_fade_samples: u32,
     pub attack_fade_samples: u32,
 
@@ -305,6 +309,7 @@ impl DspEngine {
             hrtf_xfade_step: 0.0,
             hrtf_biquad_beta: 0.0,
             eof_tail_drain_samples: 0,
+            eof_max_extra_drain_samples: 0,
             default_steal_fade_samples: 0,
             attack_fade_samples: 0,
             listener: ListenerState::zeroed(),
@@ -366,6 +371,11 @@ impl DspEngine {
             48.0,
             512.0,
         ) as u16;
+        // Additional occluded 3D SVF/HRIR decay drain budget (up to 10 ms total, capped at 1536 samples)
+        // engaged dynamically only while filter state energy >= 1e-4 (`250 Hz` Butterworth `-60 dB` = ~6.2 ms).
+        let max_total_drain = clamp_f32(ceil_f32(0.010 * sr), 64.0, 1536.0) as u16;
+        self.eof_max_extra_drain_samples =
+            max_total_drain.saturating_sub(self.eof_tail_drain_samples);
         self.default_steal_fade_samples =
             (((DEFAULT_STEAL_FADE_48K * (sr / 48_000.0)) + 0.5) as u32).clamp(64, 4096);
         self.attack_fade_samples = (((64.0 * (sr / 48_000.0)) + 0.5) as u32).clamp(16, 512);
@@ -394,7 +404,15 @@ impl DspEngine {
 
     #[inline]
     pub fn commit_asset_direct(&mut self, asset_id: u32, meta: AudioAssetCommitPayload) -> bool {
-        self.assets.commit_asset(asset_id, meta)
+        let ok = self.assets.commit_asset(asset_id, meta);
+        if ok {
+            let stream_slot = ((meta.encoding_and_channels >> 8) & 0xFF) as u8;
+            if stream_slot < MAX_STREAM_SLOTS {
+                // Refill acknowledged: clear the latched refill request bit for this streaming slot.
+                self.stream_refill_mask &= !(1u32 << stream_slot);
+            }
+        }
+        ok
     }
 
     #[inline]
@@ -402,14 +420,16 @@ impl DspEngine {
         self.underrun_count = self.underrun_count.saturating_add(delta);
     }
 
-    /// Marks a voice's direct 3-biquad HRIR filter dirty when azimuth/elevation bin changes
-    /// so its `(g, k, m1, lf_norm)` parameters slew smoothly on the next 16-sample sub-quantum.
+    /// Updates a voice's continuous 3-biquad HRIR target and marks its filter dirty iff any
+    /// stage parameter diverged beyond deadband (`1e-4`), slewing smoothly on the next sub-quantum.
     #[inline(always)]
-    fn update_voice_hrtf_index(batch: &mut VoiceBatch4, li: usize, new_idx: u8) {
-        if new_idx != batch.hrtf_index[li] {
-            batch.hrtf_index[li] = new_idx;
-            batch.hrtf_state[li].dirty = true;
-        }
+    fn update_voice_hrtf_target(
+        batch: &mut VoiceBatch4,
+        li: usize,
+        new_target: [HrtfEarTarget; 2],
+    ) {
+        batch.hrtf_target[li] = new_target;
+        batch.hrtf_state[li].mark_dirty_if_changed(&new_target);
     }
 
     /// Dispatches one 32-byte `AudioCommandPacket` (validated per *Rustonomicon* §2.3 — no enum UB).
@@ -443,7 +463,7 @@ impl DspEngine {
             }
             AUDIO_OP_COMMIT_ASSET => {
                 let meta = unsafe { pkt.payload.asset_commit };
-                self.assets.commit_asset(pkt.asset_or_tick, meta);
+                self.commit_asset_direct(pkt.asset_or_tick, meta);
             }
             _ => {
                 // Unknown raw u8 opcode safely ignored (zero UB).
@@ -516,7 +536,7 @@ impl DspEngine {
             },
         ];
 
-        let (gl, gr, grev, dl, dr, sml, smr, log2_fc, hrtf_idx) = if spatial_3d {
+        let (gl, gr, grev, dl, dr, sml, smr, log2_fc, hrtf_target) = if spatial_3d {
             let t = compute_3d_spatial_targets(
                 &self.listener,
                 clean_pos,
@@ -536,7 +556,7 @@ impl DspEngine {
                 t.shadow_mix_l,
                 t.shadow_mix_r,
                 t.log2_fc_target,
-                t.hrtf_index,
+                t.hrtf_targets,
             )
         } else {
             // 2D / Non-diegetic / Hamasaki diffuse ambience bed: bypasses point-source panner
@@ -549,13 +569,17 @@ impl DspEngine {
                 0.0,
                 0.0,
                 DEFAULT_LOG2_CUTOFF_HZ,
-                24, // Level, Front
+                *self.hrtf_bank.get_bin(24), // Level, Front neutral reference
             )
         };
 
+        // Starting a fresh streaming chunk with >= 1.0s audio clears any prior latched refill bit.
+        if entry.stream_slot < MAX_STREAM_SLOTS && entry.sample_frames >= entry.sample_rate_hz {
+            self.stream_refill_mask &= !(1u32 << entry.stream_slot);
+        }
+
         let max_fc = self.max_svf_fc_hz;
         let inv_sr = self.inv_sample_rate;
-        let hrtf_target = *self.hrtf_bank.get_bin(hrtf_idx);
         let batch = &mut self.batches[bi];
         batch.active[li] = true;
         batch.looping[li] = looping;
@@ -563,11 +587,11 @@ impl DspEngine {
         batch.spatial_3d[li] = spatial_3d;
         batch.bus_id[li] = bus_id;
         batch.priority_tier[li] = priority_tier;
-        batch.hrtf_index[li] = hrtf_idx;
         batch.shadow_use_hrtf[li] = false;
         batch.voice_handle[li] = pkt.voice_id;
         batch.asset_id[li] = asset_idx as u16;
         batch.eof_tail_remaining[li] = 0;
+        batch.eof_extra_drain_budget[li] = self.eof_max_extra_drain_samples;
         batch.spawn_order[li] = self.spawn_clock;
         batch.frame_int[li] = 0;
         batch.frame_frac[li] = 0.0;
@@ -603,8 +627,6 @@ impl DspEngine {
         batch.delay_l_target[li] = dl;
         batch.delay_r_curr[li] = dr;
         batch.delay_r_target[li] = dr;
-        batch.thiran_y_l[li] = 0.0;
-        batch.thiran_y_r[li] = 0.0;
         batch.shadow_mix_l_curr[li] = sml;
         batch.shadow_mix_l_target[li] = sml;
         batch.shadow_mix_r_curr[li] = smr;
@@ -613,6 +635,7 @@ impl DspEngine {
         batch.shadow_lp_r[li] = 0.0;
         batch.itd_write_idx[li] = 0;
         batch.itd_ring[li].fill(0.0);
+        batch.hrtf_target[li] = hrtf_target;
         batch.hrtf_state[li].snap_to(&hrtf_target);
         batch.adpcm_cache[li].invalidate();
         batch.svf.reset_lane(li, log2_fc, inv_sr, max_fc);
@@ -660,7 +683,6 @@ impl DspEngine {
                 self.batches[bi].pos_y[li],
                 self.batches[bi].pos_z[li],
             ];
-            let prev_idx = self.batches[bi].hrtf_index[li];
             let t = compute_3d_spatial_targets(
                 &self.listener,
                 pos,
@@ -669,7 +691,7 @@ impl DspEngine {
                 occ,
                 rev,
                 self.sample_rate_hz,
-                Some(prev_idx),
+                None,
             );
             let batch = &mut self.batches[bi];
             batch.gain_l_target[li] = t.gain_l;
@@ -680,7 +702,7 @@ impl DspEngine {
             batch.shadow_mix_l_target[li] = t.shadow_mix_l;
             batch.shadow_mix_r_target[li] = t.shadow_mix_r;
             batch.svf.set_target_log2_fc(li, t.log2_fc_target);
-            Self::update_voice_hrtf_index(batch, li, t.hrtf_index);
+            Self::update_voice_hrtf_target(batch, li, t.hrtf_targets);
         } else {
             let batch = &mut self.batches[bi];
             batch.gain_l_target[li] = base_gain;
@@ -830,11 +852,11 @@ impl DspEngine {
         sb.spatial_3d[s_li] = pb.spatial_3d[p_li];
         sb.bus_id[s_li] = pb.bus_id[p_li];
         sb.priority_tier[s_li] = 0;
-        sb.hrtf_index[s_li] = pb.hrtf_index[p_li];
         sb.shadow_use_hrtf[s_li] = pb.hrtf_wet[p_li] > 0.01;
         sb.hrtf_wet[s_li] = pb.hrtf_wet[p_li];
         sb.asset_id[s_li] = pb.asset_id[p_li];
         sb.eof_tail_remaining[s_li] = pb.eof_tail_remaining[p_li];
+        sb.eof_extra_drain_budget[s_li] = pb.eof_extra_drain_budget[p_li];
         sb.frame_int[s_li] = pb.frame_int[p_li];
         sb.frame_frac[s_li] = pb.frame_frac[p_li];
         sb.step_ratio[s_li] = pb.step_ratio[p_li];
@@ -853,8 +875,6 @@ impl DspEngine {
         sb.delay_l_target[s_li] = pb.delay_l_curr[p_li];
         sb.delay_r_curr[s_li] = pb.delay_r_curr[p_li];
         sb.delay_r_target[s_li] = pb.delay_r_curr[p_li];
-        sb.thiran_y_l[s_li] = pb.thiran_y_l[p_li];
-        sb.thiran_y_r[s_li] = pb.thiran_y_r[p_li];
         sb.shadow_mix_l_curr[s_li] = pb.shadow_mix_l_curr[p_li];
         sb.shadow_mix_l_target[s_li] = pb.shadow_mix_l_curr[p_li];
         sb.shadow_mix_r_curr[s_li] = pb.shadow_mix_r_curr[p_li];
@@ -863,6 +883,7 @@ impl DspEngine {
         sb.shadow_lp_r[s_li] = pb.shadow_lp_r[p_li];
         sb.itd_write_idx[s_li] = pb.itd_write_idx[p_li];
         sb.itd_ring[s_li].copy_from_slice(&pb.itd_ring[p_li]);
+        sb.hrtf_target[s_li] = pb.hrtf_target[p_li];
         sb.hrtf_state[s_li] = pb.hrtf_state[p_li];
         sb.hrtf_state[s_li].dirty = false;
         sb.adpcm_cache[s_li] = pb.adpcm_cache[p_li];
@@ -894,7 +915,7 @@ impl DspEngine {
                         batch.occlusion[li],
                         batch.reverb_send[li],
                         sr,
-                        Some(batch.hrtf_index[li]),
+                        None,
                     );
 
                     batch.gain_l_target[li] = t.gain_l;
@@ -905,7 +926,7 @@ impl DspEngine {
                     batch.shadow_mix_l_target[li] = t.shadow_mix_l;
                     batch.shadow_mix_r_target[li] = t.shadow_mix_r;
                     batch.svf.set_target_log2_fc(li, t.log2_fc_target);
-                    Self::update_voice_hrtf_index(batch, li, t.hrtf_index);
+                    Self::update_voice_hrtf_target(batch, li, t.hrtf_targets);
                 }
             }
         }
@@ -914,7 +935,7 @@ impl DspEngine {
 
     /// Selects up to 8 highest-ranked active, non-stopping 3D voices (`64-bit` mask over slots `0..63`)
     /// by `(priority_tier, estimated_audibility)` with `+15%` retention hysteresis to receive
-    /// 32-tap series Minimum-Phase HRIR binaural convolution.
+    /// continuous $C^1$ direct 3-biquad Minimum-Phase Cytomic HRIR filtering.
     fn select_top8_hrtf_mask(&mut self) -> u64 {
         let mut top_slots = [0usize; 8];
         let mut top_scores = [-1.0f32; 8];
@@ -989,7 +1010,9 @@ impl DspEngine {
         }
 
         self.mixer.clear_buffers();
-        self.stream_refill_mask = 0;
+        // NOTE: `self.stream_refill_mask` stays latched across quanta until a streaming slot is
+        // re-committed via `commit_asset_direct` / `AUDIO_OP_COMMIT_ASSET` (or re-triggered full),
+        // preventing short chunks from being missed between 60 Hz / 250 ms telemetry polls!
 
         let hrtf_mask = self.select_top8_hrtf_mask();
 
@@ -1106,9 +1129,32 @@ impl DspEngine {
                             stereo_2d_r[li][s] = 0.0;
                         }
                         if batch.eof_tail_remaining[li] == 0 {
-                            lane_finished_at[li] = s + 1;
-                            raw_mono_pre_svf[li][(s + 1)..16].fill(0.0);
-                            break;
+                            // Extend occluded 3D tail drain dynamically (up to 10 ms / 1536 samples)
+                            // while SVF/shadow/HRIR integrator energy remains audible (>= 1e-4).
+                            let mut tail_energy = batch.svf.ic1eq[li].abs()
+                                + batch.svf.ic2eq[li].abs()
+                                + batch.shadow_lp_l[li].abs()
+                                + batch.shadow_lp_r[li].abs();
+                            if batch.hrtf_wet[li] > 0.001 {
+                                for ear in 0..2 {
+                                    for st in 0..3 {
+                                        tail_energy += batch.hrtf_state[li].ic1[ear][st].abs()
+                                            + batch.hrtf_state[li].ic2[ear][st].abs();
+                                    }
+                                }
+                            }
+                            if is_3d
+                                && tail_energy >= 1.0e-4
+                                && batch.eof_extra_drain_budget[li] > 0
+                            {
+                                let ext = batch.eof_extra_drain_budget[li].min(16);
+                                batch.eof_extra_drain_budget[li] -= ext;
+                                batch.eof_tail_remaining[li] = ext;
+                            } else {
+                                lane_finished_at[li] = s + 1;
+                                raw_mono_pre_svf[li][(s + 1)..16].fill(0.0);
+                                break;
+                            }
                         }
                         continue;
                     }
@@ -1124,7 +1170,7 @@ impl DspEngine {
                     let has_looped = batch.has_looped[li];
 
                     if is_stereo_2d {
-                        let (sl, sr_val) = if step > 1.25 {
+                        let (sl, sr_val) = if step > 1.05 {
                             fetch_decimated_stereo(
                                 slab,
                                 entry,
@@ -1182,7 +1228,7 @@ impl DspEngine {
                         stereo_2d_r[li][s] = clean_r;
                     } else {
                         // Fast mono-first path: 3D voices and mono 2D assets execute only 1x resampler!
-                        let mono = if step > 1.25 {
+                        let mono = if step > 1.05 {
                             fetch_decimated_mono(
                                 slab,
                                 entry,
@@ -1238,8 +1284,8 @@ impl DspEngine {
                         }
                     }
 
-                    // Streaming stem low-watermark telemetry (< 1.0s remaining)
-                    if entry.stream_slot < 4
+                    // Streaming stem low-watermark telemetry (< 1.0s remaining across all 32 slots `0..=31`)
+                    if entry.stream_slot < MAX_STREAM_SLOTS
                         && entry.sample_frames.saturating_sub(f0) < entry.sample_rate_hz
                     {
                         self.stream_refill_mask |= 1u32 << entry.stream_slot;
@@ -1256,7 +1302,7 @@ impl DspEngine {
                             next_int = start_limit + ((next_int - start_limit) % span);
                             batch.frame_int[li] = next_int;
                         } else {
-                            if entry.stream_slot < 4 {
+                            if entry.stream_slot < MAX_STREAM_SLOTS {
                                 self.underrun_count = self.underrun_count.saturating_add(1);
                             }
                             if is_3d {
@@ -1295,24 +1341,26 @@ impl DspEngine {
                 }
             }
 
-            // 3. Spatialize (Series Mirrored-Ring Woodworth ITD with 1st-Order Thiran All-Pass ->
-            //    Optional Audibility-Ranked Top-8 32-Tap Minimum-Phase HRIR -> Cranial Head-Shadow
-            //    Shelf) and accumulate into 5 priority buses + post-fader pre-SVF Obstruction reverb!
+            // 3. Spatialize (Series Mirrored-Ring Woodworth ITD with 4-Point Cubic Lagrange FIR ->
+            //    Optional Audibility-Ranked Top-8 Continuous 3-Biquad Minimum-Phase Cytomic HRIR ->
+            //    Cranial Head-Shadow Shelf) and accumulate into 5 priority buses + reverb send!
             for li in 0..4 {
                 if !batch.active[li] {
                     continue;
                 }
 
                 let global_slot = (bi << 2) + li;
+                // Stopping primary voices that were ALREADY in HRTF keep HRTF through fade-out
+                // (consistent with stolen shadow lanes) without stealing a Top-8 active slot!
                 let want_hrtf = if global_slot < MAX_PRIMARY_VOICES {
                     ((hrtf_mask >> global_slot) & 1) != 0
+                        || (batch.stopping[li] && batch.hrtf_wet[li] > 0.01)
                 } else {
                     batch.shadow_use_hrtf[li]
                 };
                 let bus = (batch.bus_id[li] as usize).min(NUM_MIX_BUSES - 1);
                 let is_3d = batch.spatial_3d[li];
                 let occ = batch.occlusion[li];
-                let hrtf_idx = batch.hrtf_index[li];
 
                 let gl_target = batch.gain_l_target[li];
                 let gr_target = batch.gain_r_target[li];
@@ -1327,8 +1375,6 @@ impl DspEngine {
                 let mut grev = batch.rev_curr[li];
                 let mut dl = batch.delay_l_curr[li];
                 let mut dr = batch.delay_r_curr[li];
-                let mut th_y_l = batch.thiran_y_l[li];
-                let mut th_y_r = batch.thiran_y_r[li];
                 let mut sm_l = batch.shadow_mix_l_curr[li];
                 let mut sm_r = batch.shadow_mix_r_curr[li];
                 let mut env = batch.env_curr[li];
@@ -1343,15 +1389,16 @@ impl DspEngine {
                     hrtf_w = if want_hrtf { 1.0 } else { 0.0 };
                 }
 
-                // Update 3-biquad Cytomic HRIR coefficients once per 16-sample sub-quantum when dirty.
-                // When re-entering Top-8 from faded-out (`hrtf_w <= 0.001`), snap cleanly to the new
-                // target bin and clear stale `ic1`/`ic2` integrator states before fading `0 -> 1`.
+                // Update continuous 3-biquad Cytomic HRIR coefficients once per 16-sample sub-quantum.
+                // When re-entering Top-8 from faded-out (`hrtf_w <= 0.001`), snap cleanly to the
+                // target and clear stale `ic1`/`ic2` integrator states before fading `0 -> 1`.
                 let hrtf_active = is_3d && (want_hrtf || hrtf_w > 0.001);
                 if is_3d && want_hrtf && hrtf_w <= 0.001 {
-                    batch.hrtf_state[li].snap_to(self.hrtf_bank.get_bin(hrtf_idx));
+                    let target = batch.hrtf_target[li];
+                    batch.hrtf_state[li].snap_to(&target);
                 } else if hrtf_active {
-                    batch.hrtf_state[li]
-                        .update_subquantum(self.hrtf_bank.get_bin(hrtf_idx), hrtf_biquad_beta);
+                    let target = batch.hrtf_target[li];
+                    batch.hrtf_state[li].update_subquantum(&target, hrtf_biquad_beta);
                 }
 
                 let stop_s = lane_finished_at[li];
@@ -1407,14 +1454,14 @@ impl DspEngine {
 
                         let filt_sample = filtered_lanes[li][s_idx];
                         let ring = &mut batch.itd_ring[li];
-                        // Double-write into mirrored ring (`[w]` & `[w + 256]`) for branchless Thiran reads
+                        // Double-write into mirrored ring (`[w]` & `[w + 256]`) for branchless cubic reads
                         ring[w_idx] = filt_sample;
                         ring[w_idx + ITD_BUF_LEN] = filt_sample;
 
-                        // Unified phase-aligned Thiran all-pass Woodworth ITD (`THIRAN_BASE_DELAY = 0.5`,
-                        // 0.00 dB flat HF magnitude) shared by BOTH Top-8 HRTF and voices 9..64!
-                        let itd_l = read_thiran_itd(ring, w_idx, dl, &mut th_y_l);
-                        let itd_r = read_thiran_itd(ring, w_idx, dr, &mut th_y_r);
+                        // Unified phase-aligned 4-point cubic Lagrange FIR Woodworth ITD
+                        // (zero IIR feedback state -> zero integer-hop clicks & zero subnormal decay!)
+                        let itd_l = read_cubic_lagrange_itd(ring, w_idx, dl);
+                        let itd_r = read_cubic_lagrange_itd(ring, w_idx, dr);
 
                         // Smooth sample-rate-scaled ~3 ms Top-8 HRTF entry/exit crossfade
                         if want_hrtf && hrtf_w < 1.0 {
@@ -1423,8 +1470,8 @@ impl DspEngine {
                             hrtf_w = (hrtf_w - hrtf_xfade_step).max(0.0);
                         }
 
-                        // Series pipeline: Thiran Woodworth ITD -> Optional Top-8 direct O(1) 3-Biquad
-                        // Minimum-Phase Cytomic HRIR (0.00-sample crossfade mismatch!) -> Cranial ILD shelf
+                        // Series pipeline: Cubic Lagrange Woodworth ITD -> Optional Top-8 continuous
+                        // 3-Biquad Minimum-Phase Cytomic HRIR -> Cranial ILD shelf
                         let (post_hrtf_l, post_hrtf_r) = if hrtf_w > 0.001 {
                             let (hl, hr) = batch.hrtf_state[li].process_stereo_sample(itd_l, itd_r);
                             if hrtf_w >= 0.999 {
@@ -1476,8 +1523,6 @@ impl DspEngine {
                 }
                 batch.shadow_lp_l[li] = sanitize_scalar(sh_lp_l);
                 batch.shadow_lp_r[li] = sanitize_scalar(sh_lp_r);
-                batch.thiran_y_l[li] = sanitize_scalar(th_y_l);
-                batch.thiran_y_r[li] = sanitize_scalar(th_y_r);
                 batch.gain_l_curr[li] = snap_and_sanitize(gl, gl_target);
                 batch.gain_r_curr[li] = snap_and_sanitize(gr, gr_target);
                 batch.rev_curr[li] = snap_and_sanitize(grev, rev_target);
@@ -1495,11 +1540,10 @@ impl DspEngine {
                     batch.has_looped[li] = false;
                     batch.shadow_use_hrtf[li] = false;
                     batch.eof_tail_remaining[li] = 0;
+                    batch.eof_extra_drain_budget[li] = 0;
                     batch.env_curr[li] = 0.0;
                     batch.env_step[li] = 0.0;
                     batch.hrtf_wet[li] = 0.0;
-                    batch.thiran_y_l[li] = 0.0;
-                    batch.thiran_y_r[li] = 0.0;
                     batch.hrtf_state[li].reset_zero();
                     if bi < PRIMARY_BATCHES {
                         let h = batch.voice_handle[li] as usize;
@@ -1661,10 +1705,113 @@ fn sample_linear_stereo_offset(
     (l0 + t * (l1 - l0), r0 + t * (r1 - r0))
 }
 
-/// Source-domain pre-decimation averaging for `step_ratio > 1.25` (mono / 3D path).
-/// Uses a 2-tap symmetric box (`±0.25*step`, null at `fs_out`) for `1.25 < step <= 2.5`
-/// and a 4-tap uniform box (`±0.125*step, ±0.375*step`, nulls at `1/2/3 * fs_out`) for `step > 2.5`,
-/// attenuating alias foldback BEFORE decimation while preserving full legitimate passband!
+// Normalized symmetric Hann window weights `w[k] = 0.5*(1 + cos(pi*(2*(k+0.5)/K - 1))) / sum`
+// over `[-step, +step]`: `-15.4 dB @ 0.75*fs_out`, exact null at `1.0*fs_out`, zero grating lobes!
+const HANN4_OFFS: [f32; 4] = [-0.75, -0.25, 0.25, 0.75];
+const HANN4_W: [f32; 4] = [0.073_223_3, 0.426_776_7, 0.426_776_7, 0.073_223_3];
+
+const HANN8_OFFS: [f32; 8] = [-0.875, -0.625, -0.375, -0.125, 0.125, 0.375, 0.625, 0.875];
+const HANN8_W: [f32; 8] = [
+    0.009_516_4,
+    0.077_163_9,
+    0.172_836_1,
+    0.240_483_6,
+    0.240_483_6,
+    0.172_836_1,
+    0.077_163_9,
+    0.009_516_4,
+];
+
+const HANN16_OFFS: [f32; 16] = [
+    -0.9375, -0.8125, -0.6875, -0.5625, -0.4375, -0.3125, -0.1875, -0.0625, 0.0625, 0.1875, 0.3125,
+    0.4375, 0.5625, 0.6875, 0.8125, 0.9375,
+];
+const HANN16_W: [f32; 16] = [
+    0.001_201_0,
+    0.010_529_8,
+    0.027_747_4,
+    0.050_307_0,
+    0.074_693_0,
+    0.097_252_6,
+    0.114_470_2,
+    0.123_799,
+    0.123_799,
+    0.114_470_2,
+    0.097_252_6,
+    0.074_693_0,
+    0.050_307_0,
+    0.027_747_4,
+    0.010_529_8,
+    0.001_201_0,
+];
+
+const HANN24_OFFS: [f32; 24] = [
+    -23.0 / 24.0,
+    -21.0 / 24.0,
+    -19.0 / 24.0,
+    -17.0 / 24.0,
+    -15.0 / 24.0,
+    -13.0 / 24.0,
+    -11.0 / 24.0,
+    -9.0 / 24.0,
+    -7.0 / 24.0,
+    -5.0 / 24.0,
+    -3.0 / 24.0,
+    -1.0 / 24.0,
+    1.0 / 24.0,
+    3.0 / 24.0,
+    5.0 / 24.0,
+    7.0 / 24.0,
+    9.0 / 24.0,
+    11.0 / 24.0,
+    13.0 / 24.0,
+    15.0 / 24.0,
+    17.0 / 24.0,
+    19.0 / 24.0,
+    21.0 / 24.0,
+    23.0 / 24.0,
+];
+const HANN24_W: [f32; 24] = [
+    0.000_356_7,
+    0.003_173_8,
+    0.008_613_3,
+    0.016_307_3,
+    0.025_726_0,
+    0.036_228_9,
+    0.047_104_4,
+    0.057_607_3,
+    0.067_026_0,
+    0.074_720_0,
+    0.080_159_5,
+    0.082_976_6,
+    0.082_976_6,
+    0.080_159_5,
+    0.074_720_0,
+    0.067_026_0,
+    0.057_607_3,
+    0.047_104_4,
+    0.036_228_9,
+    0.025_726_0,
+    0.016_307_3,
+    0.008_613_3,
+    0.003_173_8,
+    0.000_356_7,
+];
+
+#[inline(always)]
+fn round_offset_i32(x: f32) -> i32 {
+    if x >= 0.0 {
+        (x + 0.5) as i32
+    } else {
+        (x - 0.5) as i32
+    }
+}
+
+/// Source-domain Hann-weighted multi-tap pre-decimation anti-aliasing for `step_ratio > 1.05`
+/// (mono / 3D path). Smoothly blends from Catmull-Rom over `1.05..1.50` (eliminating HF timbre
+/// steps), scales from 4 -> 8 linear taps (`1.05..6.0`) to 16/24 nearest taps (`6.0..16.0`),
+/// suppressing `-15.4 dB @ 0.75*fs_out`, exact null at `fs_out`, and eliminating grating lobes
+/// across the full `step_ratio <= 16.0` range.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn fetch_decimated_mono(
@@ -1681,94 +1828,98 @@ fn fetch_decimated_mono(
     cache: &mut ImaAdpcmBlockCache,
 ) -> f32 {
     if step <= 2.5 {
-        let d = 0.25 * step;
-        let a = sample_linear_mono_offset(
-            slab,
-            entry,
-            f0,
-            frac,
-            -d,
-            start_limit,
-            end_limit,
-            span,
-            is_loop,
-            has_looped,
-            cache,
-        );
-        let b = sample_linear_mono_offset(
-            slab,
-            entry,
-            f0,
-            frac,
-            d,
-            start_limit,
-            end_limit,
-            span,
-            is_loop,
-            has_looped,
-            cache,
-        );
-        0.5 * (a + b)
+        let mut dec = 0.0f32;
+        for k in 0..4 {
+            let s = sample_linear_mono_offset(
+                slab,
+                entry,
+                f0,
+                frac,
+                HANN4_OFFS[k] * step,
+                start_limit,
+                end_limit,
+                span,
+                is_loop,
+                has_looped,
+                cache,
+            );
+            dec += HANN4_W[k] * s;
+        }
+        if step < 1.5 {
+            let blend = (step - 1.05) * (1.0 / 0.45);
+            let fm1 =
+                resolve_source_frame_idx(f0, -1, start_limit, end_limit, span, is_loop, has_looped);
+            let f1 =
+                resolve_source_frame_idx(f0, 1, start_limit, end_limit, span, is_loop, has_looped);
+            let f2 =
+                resolve_source_frame_idx(f0, 2, start_limit, end_limit, span, is_loop, has_looped);
+            let cr = catmull_rom(
+                fetch_asset_frame_mono_cached(slab, entry, fm1, cache),
+                fetch_asset_frame_mono_cached(slab, entry, f0, cache),
+                fetch_asset_frame_mono_cached(slab, entry, f1, cache),
+                fetch_asset_frame_mono_cached(slab, entry, f2, cache),
+                frac,
+            );
+            cr + blend * (dec - cr)
+        } else {
+            dec
+        }
+    } else if step <= 6.0 {
+        let mut acc = 0.0f32;
+        for k in 0..8 {
+            let s = sample_linear_mono_offset(
+                slab,
+                entry,
+                f0,
+                frac,
+                HANN8_OFFS[k] * step,
+                start_limit,
+                end_limit,
+                span,
+                is_loop,
+                has_looped,
+                cache,
+            );
+            acc += HANN8_W[k] * s;
+        }
+        acc
+    } else if step <= 12.0 {
+        let mut acc = 0.0f32;
+        for k in 0..16 {
+            let delta = round_offset_i32(frac + HANN16_OFFS[k] * step);
+            let idx = resolve_source_frame_idx(
+                f0,
+                delta,
+                start_limit,
+                end_limit,
+                span,
+                is_loop,
+                has_looped,
+            );
+            acc += HANN16_W[k] * fetch_asset_frame_mono_cached(slab, entry, idx, cache);
+        }
+        acc
     } else {
-        let d1 = 0.125 * step;
-        let d3 = 0.375 * step;
-        let s0 = sample_linear_mono_offset(
-            slab,
-            entry,
-            f0,
-            frac,
-            -d3,
-            start_limit,
-            end_limit,
-            span,
-            is_loop,
-            has_looped,
-            cache,
-        );
-        let s1 = sample_linear_mono_offset(
-            slab,
-            entry,
-            f0,
-            frac,
-            -d1,
-            start_limit,
-            end_limit,
-            span,
-            is_loop,
-            has_looped,
-            cache,
-        );
-        let s2 = sample_linear_mono_offset(
-            slab,
-            entry,
-            f0,
-            frac,
-            d1,
-            start_limit,
-            end_limit,
-            span,
-            is_loop,
-            has_looped,
-            cache,
-        );
-        let s3 = sample_linear_mono_offset(
-            slab,
-            entry,
-            f0,
-            frac,
-            d3,
-            start_limit,
-            end_limit,
-            span,
-            is_loop,
-            has_looped,
-            cache,
-        );
-        0.25 * (s0 + s1 + s2 + s3)
+        let mut acc = 0.0f32;
+        for k in 0..24 {
+            let delta = round_offset_i32(frac + HANN24_OFFS[k] * step);
+            let idx = resolve_source_frame_idx(
+                f0,
+                delta,
+                start_limit,
+                end_limit,
+                span,
+                is_loop,
+                has_looped,
+            );
+            acc += HANN24_W[k] * fetch_asset_frame_mono_cached(slab, entry, idx, cache);
+        }
+        acc
     }
 }
 
-/// Source-domain pre-decimation averaging for `step_ratio > 1.25` (2D stereo path).
+/// Source-domain Hann-weighted multi-tap pre-decimation anti-aliasing for `step_ratio > 1.05`
+/// (2D stereo path).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn fetch_decimated_stereo(
@@ -1785,116 +1936,134 @@ fn fetch_decimated_stereo(
     cache: &mut ImaAdpcmBlockCache,
 ) -> (f32, f32) {
     if step <= 2.5 {
-        let d = 0.25 * step;
-        let (l0, r0) = sample_linear_stereo_offset(
-            slab,
-            entry,
-            f0,
-            frac,
-            -d,
-            start_limit,
-            end_limit,
-            span,
-            is_loop,
-            has_looped,
-            cache,
-        );
-        let (l1, r1) = sample_linear_stereo_offset(
-            slab,
-            entry,
-            f0,
-            frac,
-            d,
-            start_limit,
-            end_limit,
-            span,
-            is_loop,
-            has_looped,
-            cache,
-        );
-        (0.5 * (l0 + l1), 0.5 * (r0 + r1))
+        let mut dec_l = 0.0f32;
+        let mut dec_r = 0.0f32;
+        for k in 0..4 {
+            let (sl, sr) = sample_linear_stereo_offset(
+                slab,
+                entry,
+                f0,
+                frac,
+                HANN4_OFFS[k] * step,
+                start_limit,
+                end_limit,
+                span,
+                is_loop,
+                has_looped,
+                cache,
+            );
+            dec_l += HANN4_W[k] * sl;
+            dec_r += HANN4_W[k] * sr;
+        }
+        if step < 1.5 {
+            let blend = (step - 1.05) * (1.0 / 0.45);
+            let fm1 =
+                resolve_source_frame_idx(f0, -1, start_limit, end_limit, span, is_loop, has_looped);
+            let f1 =
+                resolve_source_frame_idx(f0, 1, start_limit, end_limit, span, is_loop, has_looped);
+            let f2 =
+                resolve_source_frame_idx(f0, 2, start_limit, end_limit, span, is_loop, has_looped);
+            let (l0, r0) = fetch_asset_frame_stereo_cached(slab, entry, fm1, cache);
+            let (l1, r1) = fetch_asset_frame_stereo_cached(slab, entry, f0, cache);
+            let (l2, r2) = fetch_asset_frame_stereo_cached(slab, entry, f1, cache);
+            let (l3, r3) = fetch_asset_frame_stereo_cached(slab, entry, f2, cache);
+            let cr_l = catmull_rom(l0, l1, l2, l3, frac);
+            let cr_r = catmull_rom(r0, r1, r2, r3, frac);
+            (cr_l + blend * (dec_l - cr_l), cr_r + blend * (dec_r - cr_r))
+        } else {
+            (dec_l, dec_r)
+        }
+    } else if step <= 6.0 {
+        let mut acc_l = 0.0f32;
+        let mut acc_r = 0.0f32;
+        for k in 0..8 {
+            let (sl, sr) = sample_linear_stereo_offset(
+                slab,
+                entry,
+                f0,
+                frac,
+                HANN8_OFFS[k] * step,
+                start_limit,
+                end_limit,
+                span,
+                is_loop,
+                has_looped,
+                cache,
+            );
+            acc_l += HANN8_W[k] * sl;
+            acc_r += HANN8_W[k] * sr;
+        }
+        (acc_l, acc_r)
+    } else if step <= 12.0 {
+        let mut acc_l = 0.0f32;
+        let mut acc_r = 0.0f32;
+        for k in 0..16 {
+            let delta = round_offset_i32(frac + HANN16_OFFS[k] * step);
+            let idx = resolve_source_frame_idx(
+                f0,
+                delta,
+                start_limit,
+                end_limit,
+                span,
+                is_loop,
+                has_looped,
+            );
+            let (sl, sr) = fetch_asset_frame_stereo_cached(slab, entry, idx, cache);
+            acc_l += HANN16_W[k] * sl;
+            acc_r += HANN16_W[k] * sr;
+        }
+        (acc_l, acc_r)
     } else {
-        let d1 = 0.125 * step;
-        let d3 = 0.375 * step;
-        let (l0, r0) = sample_linear_stereo_offset(
-            slab,
-            entry,
-            f0,
-            frac,
-            -d3,
-            start_limit,
-            end_limit,
-            span,
-            is_loop,
-            has_looped,
-            cache,
-        );
-        let (l1, r1) = sample_linear_stereo_offset(
-            slab,
-            entry,
-            f0,
-            frac,
-            -d1,
-            start_limit,
-            end_limit,
-            span,
-            is_loop,
-            has_looped,
-            cache,
-        );
-        let (l2, r2) = sample_linear_stereo_offset(
-            slab,
-            entry,
-            f0,
-            frac,
-            d1,
-            start_limit,
-            end_limit,
-            span,
-            is_loop,
-            has_looped,
-            cache,
-        );
-        let (l3, r3) = sample_linear_stereo_offset(
-            slab,
-            entry,
-            f0,
-            frac,
-            d3,
-            start_limit,
-            end_limit,
-            span,
-            is_loop,
-            has_looped,
-            cache,
-        );
-        (0.25 * (l0 + l1 + l2 + l3), 0.25 * (r0 + r1 + r2 + r3))
+        let mut acc_l = 0.0f32;
+        let mut acc_r = 0.0f32;
+        for k in 0..24 {
+            let delta = round_offset_i32(frac + HANN24_OFFS[k] * step);
+            let idx = resolve_source_frame_idx(
+                f0,
+                delta,
+                start_limit,
+                end_limit,
+                span,
+                is_loop,
+                has_looped,
+            );
+            let (sl, sr) = fetch_asset_frame_stereo_cached(slab, entry, idx, cache);
+            acc_l += HANN24_W[k] * sl;
+            acc_r += HANN24_W[k] * sr;
+        }
+        (acc_l, acc_r)
     }
 }
 
-/// 1st-order Thiran all-pass fractional ITD reader on mirrored ring buffer.
+/// 4-point centered cubic Lagrange FIR fractional ITD reader on mirrored ring buffer.
 ///
-/// Applies a common `+0.5`-sample base offset to both ears so the all-pass fractional delay
-/// `delta = (delay + 0.5) - d_int` stays strictly in `[0.5, 1.5)` (`a = (1-delta)/(1+delta)`
-/// in `(-0.2, 0.3333]`), guaranteeing 0.00 dB flat HF magnitude response across all frequencies
-/// (eliminating the `-3.01 dB @ fs/4` linear-interpolation comb notch) and unconditional stability.
+/// Applies a common `+1.0`-sample base offset to both L & R ears (`d_int >= 1`, `t in [0, 1)`),
+/// reading `u[n - (d_int - 1)] .. u[n - (d_int + 2)]` strictly from the upper half (`253..=511`)
+/// with zero wrapping, zero recursive IIR feedback state (eliminating Laakso/Välimäki integer-hop
+/// click transients AND inner-loop subnormal decay around `delta ≈ 1.0`), and exact group delay!
 #[inline(always)]
-fn read_thiran_itd(
+fn read_cubic_lagrange_itd(
     ring: &[f32; ITD_RING_MIRRORED_LEN],
     write_idx: usize,
     delay_samples: f32,
-    y_prev: &mut f32,
 ) -> f32 {
-    let total_d = delay_samples + THIRAN_BASE_DELAY;
-    let d_int = (total_d - 0.5) as usize;
-    let delta = total_d - (d_int as f32); // Strictly in [0.5, 1.5)
-    let a = (1.0 - delta) / (1.0 + delta); // Strictly in (-0.2, 0.3333]
+    let total_d = delay_samples + CUBIC_ITD_BASE_DELAY;
+    let d_int = total_d as usize; // >= 1
+    let t = total_d - (d_int as f32); // Strictly in [0.0, 1.0)
 
-    // Use upper half of mirrored ring (`+ ITD_BUF_LEN`) so `idx0 - 1` never wraps!
-    let idx0 = ((write_idx + ITD_BUF_LEN - d_int) & ITD_BUF_MASK) + ITD_BUF_LEN;
-    let x_in = ring[idx0];
-    let x_prev = ring[idx0 - 1];
-    let y = a * (x_in - *y_prev) + x_prev;
-    *y_prev = y;
-    y
+    // `idx0` points to `u[n - (d_int - 1)]` in `[256..=511]`, so `idx0 - 3 >= 253` never wraps!
+    let idx0 = ((write_idx + ITD_BUF_LEN - (d_int - 1)) & ITD_BUF_MASK) + ITD_BUF_LEN;
+    let y0 = ring[idx0];
+    let y1 = ring[idx0 - 1];
+    let y2 = ring[idx0 - 2];
+    let y3 = ring[idx0 - 3];
+
+    let tm1 = t - 1.0;
+    let tm2 = t - 2.0;
+    let tp1 = t + 1.0;
+    let c0 = -t * tm1 * tm2 * (1.0 / 6.0);
+    let c1 = tp1 * tm1 * tm2 * 0.5;
+    let c2 = -tp1 * t * tm2 * 0.5;
+    let c3 = tp1 * t * tm1 * (1.0 / 6.0);
+    c0 * y0 + c1 * y1 + c2 * y2 + c3 * y3
 }

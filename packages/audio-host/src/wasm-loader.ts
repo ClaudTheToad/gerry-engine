@@ -242,18 +242,29 @@ export function instantiateAudioDspSync(
     typeof exports.dsp_inbox_ptr !== 'function' ||
     typeof exports.dsp_telemetry_ptr !== 'function' ||
     typeof exports.dsp_out_l_ptr !== 'function' ||
-    typeof exports.dsp_out_r_ptr !== 'function'
+    typeof exports.dsp_out_r_ptr !== 'function' ||
+    typeof exports.dsp_slab_ptr !== 'function' ||
+    typeof exports.dsp_slab_capacity_bytes !== 'function' ||
+    typeof exports.dsp_user_slab_offset !== 'function'
   ) {
     throw new Error('Missing mandatory C-ABI exports on engine_audio_dsp.wasm');
   }
 
+  const slabPtr = exports.dsp_slab_ptr() >>> 0;
+  const slabCap = exports.dsp_slab_capacity_bytes() >>> 0;
   if (
     exports.dsp_inbox_ptr() % 32 !== 0 ||
     exports.dsp_telemetry_ptr() % 64 !== 0 ||
     exports.dsp_out_l_ptr() % 64 !== 0 ||
-    exports.dsp_out_r_ptr() % 64 !== 0
+    exports.dsp_out_r_ptr() % 64 !== 0 ||
+    slabPtr % 64 !== 0
   ) {
     throw new Error('Unaligned static buffer pointer in engine_audio_dsp.wasm');
+  }
+  if (slabCap === 0 || slabPtr + slabCap > AUDIO_WASM_MEMORY_BYTES) {
+    throw new Error(
+      `Invalid sample slab bounds in engine_audio_dsp.wasm: [${slabPtr}..${slabPtr + slabCap}) exceeds ${AUDIO_WASM_MEMORY_BYTES} B`,
+    );
   }
 
   return exports;

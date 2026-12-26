@@ -34,7 +34,8 @@ class EngineAudioDspWorkletProcessor extends AudioWorkletProcessor {
     super();
     const controlPort = this.port as unknown as TransferableMessagePortLike;
     this.kernel.attachControlPort(controlPort);
-    // Override onmessage wrapper to inject authoritative AudioWorkletGlobalScope `sampleRate` fallback
+    // Override onmessage wrapper to prefer authoritative AudioWorkletGlobalScope `sampleRate`
+    // over caller-supplied `msg.sampleRate` (avoiding sample-rate mismatch on OS/hardware fallback).
     this.port.onmessage = (ev: MessageEvent<unknown>) => {
       const data = ev.data;
       if (
@@ -44,9 +45,14 @@ class EngineAudioDspWorkletProcessor extends AudioWorkletProcessor {
         (data as WorkletInitMessage).type === 'INIT_DSP'
       ) {
         const msg = data as WorkletInitMessage;
-        if (!msg.sampleRate && typeof sampleRate === 'number') {
-          msg.sampleRate = sampleRate;
-        }
+        const authoritativeSr =
+          typeof sampleRate === 'number' && Number.isFinite(sampleRate) && sampleRate > 0
+            ? sampleRate
+            : Number.isFinite(msg.sampleRate) && msg.sampleRate > 0
+              ? msg.sampleRate
+              : 48_000;
+        this.kernel.handleControlMessage({ ...msg, sampleRate: authoritativeSr });
+        return;
       }
       this.kernel.handleControlMessage(data);
     };

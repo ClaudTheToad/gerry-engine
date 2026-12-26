@@ -1,6 +1,6 @@
 //! 3D Binaural Spatializer: Hybrid Listener, Pole-Safe Woodworth Spherical-Head ITD (`< 1.5 kHz`),
-//! Duplex-Theory ILD + Cranial Head-Shadow Shelf (`> 1.5 kHz`), Elevation Pinna Cues with
-//! Hysteresis & Top-8 Priority Direct $O(1)$ 3-Biquad Minimum-Phase Cytomic HRIR Bank (`spatial.rs`).
+//! Duplex-Theory ILD + Cranial Head-Shadow Shelf (`> 1.5 kHz`), and Continuous $C^1$ On-Sphere
+//! Top-8 Direct $O(1)$ 3-Biquad Minimum-Phase Cytomic Parametric HRIR Synthesis (`spatial.rs`).
 
 use crate::math::{
     clamp_f32, db_to_linear, fast_asin_nonneg, fast_atan2, fast_cos, fast_log2, fast_sin,
@@ -19,14 +19,6 @@ const MAX_DISTANCE_M: f32 = 120.0;
 
 /// Maximum ITD delay in samples (`128.0` covers `0.6558 ms * 192 kHz = 125.92` without clipping).
 pub const MAX_ITD_DELAY_SAMPLES: f32 = 128.0;
-
-/// Elevation hysteresis band (`±0.03` around `±0.35`) preventing bin chatter near `±20.5°`.
-const ELEV_ENTER_THRESH: f32 = 0.38;
-const ELEV_EXIT_THRESH: f32 = 0.32;
-
-/// Pole azimuth-snap hysteresis band (`±0.03` around `0.15`) preventing zenith/nadir chatter.
-const POLE_ENTER_HORIZ: f32 = 0.12;
-const POLE_EXIT_HORIZ: f32 = 0.18;
 
 #[derive(Copy, Clone)]
 pub struct ListenerState {
@@ -126,13 +118,12 @@ pub struct ComputedSpatialTargets {
     pub shadow_mix_l: f32,
     pub shadow_mix_r: f32,
     pub log2_fc_target: f32,
-    pub hrtf_index: u8,
+    pub hrtf_targets: [HrtfEarTarget; 2],
 }
 
-/// Evaluates full 3D psychoacoustic parameters for one spatial emitter relative to `listener`.
-///
-/// Pass `prev_hrtf_index` (`Some(idx)` for updates, `None` for initial spawn) to apply
-/// `±0.03` elevation and pole-azimuth hysteresis and eliminate boundary bin chatter.
+/// Evaluates full 3D psychoacoustic parameters for one spatial emitter relative to `listener`,
+/// including continuous $C^1$ on-sphere 3-biquad minimum-phase Cytomic HRIR targets (`sin_lat`,
+/// `sin_elev`, `fwd_proj = cos_az * cos_elev`) with zero elevation/azimuth bin jumps or zenith snap.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_3d_spatial_targets(
     listener: &ListenerState,
@@ -142,7 +133,7 @@ pub fn compute_3d_spatial_targets(
     occlusion: f32,
     reverb_send: f32,
     sample_rate_hz: f32,
-    prev_hrtf_index: Option<u8>,
+    _prev_hrtf_index: Option<u8>,
 ) -> ComputedSpatialTargets {
     // Sanitize non-finite source coordinates consistently to world origin `[0, 0, 0]`
     // before computing relative offset (never snap NaN emitters on top of listener!).
@@ -184,21 +175,11 @@ pub fn compute_3d_spatial_targets(
     let far_fade = clamp_f32(1.0 - (dist / MAX_DISTANCE_M), 0.0, 1.0);
     let dist_gain = inv_att * far_fade;
 
-    // Pole-safe interaural lateral sine `sin_lat = x_right / dist` (C^1 continuous overhead/underfoot)
+    // Pole-safe orthonormal direction cosines on the unit sphere (C^1 continuous everywhere,
+    // including zenith/nadir where `sin_lat -> 0` and `fwd_proj -> 0` smoothly!).
     let sin_lat = clamp_f32(x_right * inv_dist, -1.0, 1.0);
     let sin_elev = clamp_f32(y_up * inv_dist, -1.0, 1.0);
-
-    let horiz_sq = x_right * x_right + z_fwd * z_fwd;
-    let horiz_dist = fast_sqrt(horiz_sq);
-    let horiz_weight = clamp_f32(horiz_dist * inv_dist, 0.0, 1.0);
-    let (sin_az, cos_az) = if horiz_dist > 1.0e-4 {
-        (
-            clamp_f32(x_right / horiz_dist, -1.0, 1.0),
-            clamp_f32(z_fwd / horiz_dist, -1.0, 1.0),
-        )
-    } else {
-        (0.0, 1.0)
-    };
+    let fwd_proj = clamp_f32(z_fwd * inv_dist, -1.0, 1.0);
 
     // Near-field dual-mono spread (prevents hard in-head lateralization at dist < 1.75 m)
     let spread = clamp_f32((dist - 0.25) * (1.0 / 1.50), 0.0, 1.0);
@@ -245,12 +226,9 @@ pub fn compute_3d_spatial_targets(
     let occ = clamp_f32(occlusion, 0.0, 1.0);
     let obs_only = obs * (1.0 - occ);
 
-    // Rear-hemisphere pinna shadow (-0.48 oct when behind on horizontal plane, smoothly fading at poles)
-    let rear_factor = if cos_az < 0.0 {
-        -cos_az * horiz_weight
-    } else {
-        0.0
-    };
+    // Rear-hemisphere pinna shadow (-0.48 oct when behind on horizontal plane, smoothly fading to 0 at poles
+    // since `fwd_proj = cos_az * cos_elev` vanishes smoothly at zenith/nadir!)
+    let rear_factor = if fwd_proj < 0.0 { -fwd_proj } else { 0.0 };
     let rear_oct_drop = 0.48 * rear_factor * spread;
     // Atmospheric HF absorption (-0.012 oct/m)
     let air_oct_drop = 0.012 * dist;
@@ -269,59 +247,10 @@ pub fn compute_3d_spatial_targets(
     // Reverb gain intentionally omits `inv_att` so Direct-to-Reverb ratio cues physical distance.
     let reverb_gain = clean_base * clamp_f32(reverb_send, 0.0, 1.0) * far_fade * rev_occ_atten;
 
-    // Quantize elevation (3 bands: 0=Low, 1=Level, 2=High) × 24 azimuth sectors (`0..71`)
-    // with `±0.03` hysteresis on elevation and zenith/nadir pole thresholds.
-    let elev_bin: u8 = match prev_hrtf_index.map(|p| p / (HRTF_AZIMUTH_BINS as u8)) {
-        Some(0) => {
-            if sin_elev > ELEV_ENTER_THRESH {
-                2
-            } else if sin_elev > -ELEV_EXIT_THRESH {
-                1
-            } else {
-                0
-            }
-        }
-        Some(2) => {
-            if sin_elev < -ELEV_ENTER_THRESH {
-                0
-            } else if sin_elev < ELEV_EXIT_THRESH {
-                1
-            } else {
-                2
-            }
-        }
-        Some(_) => {
-            if sin_elev < -ELEV_ENTER_THRESH {
-                0
-            } else if sin_elev > ELEV_ENTER_THRESH {
-                2
-            } else {
-                1
-            }
-        }
-        None => {
-            if sin_elev < -0.35 {
-                0
-            } else if sin_elev > 0.35 {
-                2
-            } else {
-                1
-            }
-        }
-    };
-
-    let prev_az = prev_hrtf_index.map(|p| p % (HRTF_AZIMUTH_BINS as u8));
-    let in_pole = match prev_az {
-        Some(0) => horiz_weight < POLE_EXIT_HORIZ,
-        Some(_) => horiz_weight < POLE_ENTER_HORIZ,
-        None => horiz_weight < 0.15,
-    };
-    let az_sector = if in_pole {
-        0
-    } else {
-        quantize_azimuth_24(sin_az, cos_az)
-    };
-    let hrtf_index = elev_bin * (HRTF_AZIMUTH_BINS as u8) + az_sector;
+    // Continuous C^1 parametric 3-biquad Cytomic Bell HRIR targets directly from unit-sphere cosines
+    // (`panned_lat` applies near-field spread; `fwd_proj * spread` & `sin_elev` stay pole-safe everywhere).
+    let hrtf_targets =
+        compute_continuous_hrtf_targets(panned_lat, sin_elev, fwd_proj * spread, sample_rate_hz);
 
     ComputedSpatialTargets {
         gain_l: direct_amp * pan_l,
@@ -332,7 +261,7 @@ pub fn compute_3d_spatial_targets(
         shadow_mix_l,
         shadow_mix_r,
         log2_fc_target,
-        hrtf_index,
+        hrtf_targets,
     }
 }
 
@@ -485,6 +414,29 @@ impl HrtfBiquadVoiceState {
         self.dirty = false;
     }
 
+    /// Marks `dirty` iff any stage parameter or `lf_norm` diverges from `target` beyond `1e-4`
+    /// (deadband against sub-millimeter physics micro-jitter without discrete bin quantization!).
+    #[inline(always)]
+    pub fn mark_dirty_if_changed(&mut self, target: &[HrtfEarTarget; 2]) {
+        const DIRTY_EPS: f32 = 1.0e-4;
+        for (ear, ear_t) in target.iter().enumerate() {
+            if (ear_t.lf_norm - self.lf_norm[ear]).abs() > DIRTY_EPS {
+                self.dirty = true;
+                return;
+            }
+            for s in 0..HRTF_BIQUAD_STAGES {
+                let st = ear_t.stages[s];
+                if (st.g - self.g[ear][s]).abs() > DIRTY_EPS
+                    || (st.k - self.k[ear][s]).abs() > DIRTY_EPS
+                    || (st.m1 - self.m1[ear][s]).abs() > DIRTY_EPS
+                {
+                    self.dirty = true;
+                    return;
+                }
+            }
+        }
+    }
+
     /// Sub-quantum control-rate coefficient smoother (`beta` ~ 8 ms). Skips in 1 branch when converged.
     #[inline(always)]
     pub fn update_subquantum(&mut self, target: &[HrtfEarTarget; 2], beta: f32) {
@@ -570,8 +522,77 @@ impl HrtfBiquadVoiceState {
     }
 }
 
-/// 3-Elevation × 24-Azimuth (`72` directions) × Stereo 3-Stage Minimum-Phase Cytomic Bell
+/// Evaluates continuous $C^1$ minimum-phase 3-stage Cytomic Bell HRIR parameters directly from
+/// orthonormal unit-sphere direction cosines (`sin_lat = sin(az)*cos(el)`, `sin_elev = sin(el)`,
+/// `fwd_proj = cos(az)*cos(el)`), normalized analytically to exact `|H(200 Hz)| == 1.0`.
+///
+/// - Smoothly spans all elevations `[-90°..+90°]` with zero discrete bin steps (`-45° -> 6.2 kHz`,
+///   `0° -> 7.8 kHz`, `+45° -> 9.6 kHz`, `+90° -> 10.4 kHz` pinna notch; smoothstep `+2.5 dB`
+///   below-horizon `1.8 kHz` torso bounce).
+/// - Azimuth-neutral at zenith/nadir (`sin_lat = 0, fwd_proj = 0`), eliminating overhead pole jumps.
+/// - Sample-rate invariant across `8_000..=192_000 Hz` with smooth Nyquist notch roll-out.
+pub fn compute_continuous_hrtf_targets(
+    sin_lat: f32,
+    sin_elev: f32,
+    fwd_proj: f32,
+    sample_rate_hz: f32,
+) -> [HrtfEarTarget; 2] {
+    let sr = clamp_f32(sample_rate_hz, 8_000.0, 192_000.0);
+    let inv_sr = 1.0 / sr;
+    let nyq_guard_hz = 0.42 * sr;
+    let tan_200 = fast_tan_pi(200.0 * inv_sr);
+
+    let sl = clamp_f32(sin_lat, -1.0, 1.0);
+    let se = clamp_f32(sin_elev, -1.0, 1.0);
+    let fp = clamp_f32(fwd_proj, -1.0, 1.0);
+    let se2 = se * se;
+
+    // C^inf quadratic hitting exact -45° (6.2k / -1.0dB), 0° (7.8k / 0dB), +45° (9.6k / +1.5dB)
+    let notch_hz_raw = 7_800.0 + 2_404.163 * se + 200.0 * se2;
+    let high_boost_db = 1.767_767 * se + 0.5 * se2;
+
+    // C^1 cubic smoothstep for below-horizon 1.8 kHz torso reflection (+2.5 dB at <= -45°)
+    let low_w = clamp_f32(-se * core::f32::consts::SQRT_2, 0.0, 1.0);
+    let torso_db = 2.5 * low_w * low_w * (3.0 - 2.0 * low_w);
+
+    // Smooth Nyquist fade-out for pinna notch across [0.38*sr .. 0.42*sr] (continuous on 16/22 kHz)
+    let notch_fade_lo = 0.38 * sr;
+    let notch_fade = if notch_hz_raw <= notch_fade_lo {
+        1.0
+    } else if notch_hz_raw >= nyq_guard_hz {
+        0.0
+    } else {
+        (nyq_guard_hz - notch_hz_raw) / (nyq_guard_hz - notch_fade_lo)
+    };
+    let notch_hz = clamp_f32(notch_hz_raw, 1_500.0, nyq_guard_hz);
+    let concha_hz = clamp_f32(3_200.0 + 400.0 * se, 1_200.0, nyq_guard_hz);
+    let torso_hz = clamp_f32(1_800.0, 600.0, nyq_guard_hz);
+
+    // Realistic -8.25..-13.75 dB pinna spectral notch (deepest for rear incidence, neutral -11 dB at zenith)
+    let pinna_notch_db = -11.0 * (1.0 - 0.25 * fp) * notch_fade;
+    let s_pinna = HrtfBellTarget::from_bell(notch_hz, 2.6, pinna_notch_db, inv_sr);
+    let s_torso = HrtfBellTarget::from_bell(torso_hz, 1.8, torso_db, inv_sr);
+    let mag_sq_pinna_torso = s_pinna.mag_sq_at_tan(tan_200) * s_torso.mag_sq_at_tan(tan_200);
+
+    let mut ears = [HrtfEarTarget::zeroed(); 2];
+    for (ear, dst) in ears.iter_mut().enumerate() {
+        let ear_sign = if ear == 0 { -1.0 } else { 1.0 };
+        let ipsi = sl * ear_sign;
+        let concha_db = 2.4 * ipsi + 1.2 * fp + high_boost_db;
+        let s_concha = HrtfBellTarget::from_bell(concha_hz, 1.4, concha_db, inv_sr);
+        let mag_sq_200 = s_concha.mag_sq_at_tan(tan_200) * mag_sq_pinna_torso;
+        let lf_norm = 1.0 / fast_sqrt(if mag_sq_200 > 1.0e-6 { mag_sq_200 } else { 1.0 });
+        *dst = HrtfEarTarget {
+            stages: [s_concha, s_pinna, s_torso],
+            lf_norm,
+        };
+    }
+    ears
+}
+
+/// 3-Elevation × 24-Azimuth (`72` reference directions) Stereo 3-Stage Minimum-Phase Cytomic Bell
 /// Parametric HRIR Coefficient Bank (sample-rate invariant across `8_000..=192_000 Hz`).
+/// Populated via `compute_continuous_hrtf_targets` for reference inspection & default neutral targets.
 #[repr(C, align(64))]
 pub struct MagLsHrtfBank {
     pub targets: [[HrtfEarTarget; 2]; HRTF_TOTAL_BINS],
@@ -585,65 +606,20 @@ impl MagLsHrtfBank {
         }
     }
 
-    /// Precomputes exact sample-rate-invariant (`8_000..=192_000 Hz`) minimum-phase 3-stage
-    /// Cytomic Bell HRIR parameters (concha resonance, `-8..-14 dB` elevation-dependent pinna
-    /// spectral notch at `6.2 / 7.8 / 9.6 kHz`, and below-horizon `1.8 kHz` torso bounce)
-    /// normalized analytically to exact `|H(200 Hz)| == 1.0` (`< 0.02 dB` DC/LF spread).
+    /// Precomputes the `72` reference directions via `compute_continuous_hrtf_targets` across
+    /// `8_000..=192_000 Hz`, preserving exact `|H(200 Hz)| == 1.0` (`< 0.02 dB` DC/LF spread).
     pub fn init(&mut self, sample_rate_hz: f32) {
         let sr = clamp_f32(sample_rate_hz, 8_000.0, 192_000.0);
-        let inv_sr = 1.0 / sr;
-        let nyq_guard_hz = 0.42 * sr;
-        let tan_200 = fast_tan_pi(200.0 * inv_sr);
+        let elev_sines: [f32; HRTF_ELEVATION_BINS] = [-0.707_106_77, 0.0, 0.707_106_77];
 
-        // Elevation parameters: (sin_elev, pinna_notch_hz, concha_high_boost_db, torso_boost_db)
-        let elev_specs: [(f32, f32, f32, f32); HRTF_ELEVATION_BINS] = [
-            (-0.707, 6_200.0, -1.0, 2.5), // Low (-45 deg): 6.2 kHz pinna notch + 1.8 kHz torso bounce
-            (0.0, 7_800.0, 0.0, 0.0),     // Level (0 deg): 7.8 kHz canonical horizontal pinna notch
-            (0.707, 9_600.0, 1.5, 0.0),   // High (+45 deg): 9.6 kHz elevated notch + presence lift
-        ];
-
-        for (e_idx, &(sin_el, notch_hz_raw, high_boost_db, torso_db)) in
-            elev_specs.iter().enumerate()
-        {
+        for (e_idx, &sin_el) in elev_sines.iter().enumerate() {
             let cos_el = fast_sqrt(clamp_f32(1.0 - sin_el * sin_el, 0.0, 1.0));
-            let notch_active = notch_hz_raw <= nyq_guard_hz;
-            let notch_hz = clamp_f32(notch_hz_raw, 1_500.0, nyq_guard_hz);
-            let concha_hz = clamp_f32(3_200.0 + 400.0 * sin_el, 1_200.0, nyq_guard_hz);
-            let torso_hz = clamp_f32(1_800.0, 600.0, nyq_guard_hz);
-
             for sec in 0..HRTF_AZIMUTH_BINS {
                 let az = (sec as f32) * (TAU / (HRTF_AZIMUTH_BINS as f32));
-                let sin_az = fast_sin(az) * cos_el;
-                let cos_az = fast_cos(az) * cos_el;
+                let sin_lat = fast_sin(az) * cos_el;
+                let fwd_proj = fast_cos(az) * cos_el;
                 let bin = e_idx * HRTF_AZIMUTH_BINS + sec;
-
-                for ear in 0..2 {
-                    let ear_sign = if ear == 0 { -1.0 } else { 1.0 };
-                    let ipsi = sin_az * ear_sign;
-
-                    let concha_db = 2.4 * ipsi + 1.2 * cos_az + high_boost_db;
-                    // Realistic -8..-14 dB pinna spectral notch (deepest for lateral/rear incidence)
-                    let pinna_notch_db = if notch_active {
-                        -11.0 * (1.0 - 0.25 * cos_az)
-                    } else {
-                        0.0
-                    };
-
-                    let s_concha = HrtfBellTarget::from_bell(concha_hz, 1.4, concha_db, inv_sr);
-                    let s_pinna = HrtfBellTarget::from_bell(notch_hz, 2.6, pinna_notch_db, inv_sr);
-                    let s_torso = HrtfBellTarget::from_bell(torso_hz, 1.8, torso_db, inv_sr);
-
-                    let mag_sq_200 = s_concha.mag_sq_at_tan(tan_200)
-                        * s_pinna.mag_sq_at_tan(tan_200)
-                        * s_torso.mag_sq_at_tan(tan_200);
-                    let lf_norm =
-                        1.0 / fast_sqrt(if mag_sq_200 > 1.0e-6 { mag_sq_200 } else { 1.0 });
-
-                    self.targets[bin][ear] = HrtfEarTarget {
-                        stages: [s_concha, s_pinna, s_torso],
-                        lf_norm,
-                    };
-                }
+                self.targets[bin] = compute_continuous_hrtf_targets(sin_lat, sin_el, fwd_proj, sr);
             }
         }
     }

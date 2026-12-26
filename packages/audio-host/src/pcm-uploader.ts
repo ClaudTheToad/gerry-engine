@@ -69,6 +69,7 @@ export class PcmBankUploader {
   private readonly pool: Array<ArrayBuffer>;
   private readonly waiters: Array<PendingBufferWaiter> = [];
   private readonly pendingCommitAcks = new Map<number, PendingCommitAck>();
+  private readonly inFlightSlabRanges: Array<{ start: number; end: number }> = [];
   private readonly encoder = new AudioPacketScratchEncoder();
   private readonly boundReturnHandler: (data: unknown) => void;
 
@@ -165,6 +166,32 @@ export class PcmBankUploader {
     if (!this.hasUploadedAny || aligned > this.slabCursorBytes) {
       this.slabCursorBytes = aligned;
     }
+  }
+
+  /**
+   * Reserves two non-overlapping 64-byte-aligned ping-pong slab offsets `[offsetA, offsetB]`
+   * sized for `slotByteLength` bytes each.
+   *
+   * Live streaming refills (`streamSlot` `0..=31`) MUST alternate across a ping-pong pair of
+   * `(targetSlabOffset, assetId)` slots so async 64 KiB `MessagePort` page writes never overwrite
+   * PCM memory currently being read by an active playing voice between `process()` quanta!
+   */
+  public allocatePingPongPair(slotByteLength: number): [number, number] {
+    if (!Number.isSafeInteger(slotByteLength) || slotByteLength <= 0) {
+      throw new RangeError(`slotByteLength (${slotByteLength}) must be a positive integer`);
+    }
+    const stride = align64(slotByteLength);
+    const offsetA = align64(this.slabCursorBytes);
+    const offsetB = offsetA + stride;
+    const end = offsetB + stride;
+    if (end > this.slabCapacityBytes) {
+      throw new RangeError(
+        `Audio sample slab exhausted: need ${stride * 2} B for ping-pong pair at ${offsetA}, capacity ${this.slabCapacityBytes} B`,
+      );
+    }
+    this.slabCursorBytes = end;
+    this.hasUploadedAny = true;
+    return [offsetA, offsetB];
   }
 
   /**
@@ -333,6 +360,14 @@ export class PcmBankUploader {
           `targetSlabOffset range [${target}..${target + totalBytes}) exceeds slab capacity (${this.slabCapacityBytes} B)`,
         );
       }
+      const targetEnd = target + totalBytes;
+      for (const active of this.inFlightSlabRanges) {
+        if (target < active.end && targetEnd > active.start) {
+          throw new RangeError(
+            `targetSlabOffset range [${target}..${targetEnd}) overlaps an in-flight upload [${active.start}..${active.end}); use allocatePingPongPair() for concurrent double-buffered streaming refills`,
+          );
+        }
+      }
       startOffset = target;
     } else {
       startOffset = align64(prevCursor);
@@ -344,6 +379,9 @@ export class PcmBankUploader {
       }
       this.slabCursorBytes = nextCursor;
     }
+
+    const activeRange = { start: startOffset, end: startOffset + totalBytes };
+    this.inFlightSlabRanges.push(activeRange);
 
     const prevUploaded = this.hasUploadedAny;
     this.hasUploadedAny = true;
@@ -448,6 +486,11 @@ export class PcmBankUploader {
     } catch (err) {
       rollbackCursor();
       throw err;
+    } finally {
+      const idx = this.inFlightSlabRanges.indexOf(activeRange);
+      if (idx >= 0) {
+        this.inFlightSlabRanges.splice(idx, 1);
+      }
     }
 
     return {
@@ -464,7 +507,11 @@ export class PcmBankUploader {
   /**
    * Uploads an interleaved `Float32Array` or `Int16Array` PCM asset in `<= 64 KiB` recycled
    * Transferable pages and awaits worklet `CommitAsset` acknowledgment before resolving.
-   * Pass `targetSlabOffset` to overwrite a pre-allocated streaming slot in place without growing the slab cursor.
+   *
+   * **Double-Buffering Contract**: For live streaming refills (`streamSlot` `0..=31`), reserve a
+   * ping-pong pair via `allocatePingPongPair()` and alternate `(targetSlabOffset, assetId)` so
+   * async 64 KiB page transfers never overwrite PCM currently being read by a playing voice.
+   * Only reuse a single `targetSlabOffset` once playback of that region has stopped.
    */
   public async uploadPcmAsset(params: {
     assetId: number;
@@ -522,7 +569,9 @@ export class PcmBankUploader {
   /**
    * Uploads a 4:1 compressed IMA-ADPCM asset (`36`-byte blocks per `64` frames per channel)
    * in `<= 64 KiB` recycled Transferable pages and awaits worklet `CommitAsset` acknowledgment.
-   * Pass `targetSlabOffset` to overwrite a pre-allocated streaming slot in place without growing the slab cursor.
+   *
+   * **Double-Buffering Contract**: For live streaming refills (`streamSlot` `0..=31`), alternate
+   * across a `allocatePingPongPair()` slab pair so active playback is never torn mid-transfer.
    */
   public async uploadImaAdpcmAsset(params: {
     assetId: number;

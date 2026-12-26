@@ -220,6 +220,13 @@ export class AudioEngineHost {
         handleWorkletFailure(new Error(`AudioWorklet processor error: ${detail}`), true);
       };
 
+      workletNode.port.onmessageerror = () => {
+        handleWorkletFailure(
+          new Error('AudioWorklet MessagePort deserialization error (onmessageerror)'),
+          true,
+        );
+      };
+
       const onControlPayload = (payload: unknown): void => {
         if (typeof payload === 'object' && payload !== null && 'type' in payload) {
           const typed = payload as WorkletDspReadyMessage | WorkletDspErrorMessage;
@@ -342,6 +349,7 @@ export class AudioEngineHost {
         }
         workletNode.onprocessorerror = null;
         workletNode.port.onmessage = null;
+        workletNode.port.onmessageerror = null;
         workletNode.port.close?.();
         workletNode.disconnect();
       }
@@ -409,12 +417,15 @@ export class AudioEngineHost {
     }
     this.workletNode.onprocessorerror = null;
     this.workletNode.port.onmessage = null;
-    this.workletNode.port.close?.();
-    this.assetPort1?.close();
+    this.workletNode.port.onmessageerror = null;
     this.workletNode.disconnect();
+    // Close AudioContext before closing workletNode.port so the queued SHUTDOWN message is
+    // never dropped by synchronous port disentanglement on WebKit / Node runtimes.
     if (this.context.state !== 'closed') {
       await this.context.close();
     }
+    this.workletNode.port.close?.();
+    this.assetPort1?.close();
   }
 }
 

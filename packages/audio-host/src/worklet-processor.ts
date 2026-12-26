@@ -28,6 +28,17 @@ export const PCM_CHUNK_TOKEN_OFFSET_WORDS = 5 as const;
 export const PCM_CHUNK_ACK_OK = 1 as const;
 export const PCM_CHUNK_ACK_REJECTED = 2 as const;
 
+/** Zero-alloc Mode B circular command queue capacity (`512` packets = all 4 × 128 in-flight pool batches). */
+const MODE_B_QUEUE_CAPACITY = 512 as const;
+const MODE_B_QUEUE_MASK = MODE_B_QUEUE_CAPACITY - 1;
+const QUANTUM_AVG_WINDOW = 8 as const;
+/** Minimum single-quantum threshold (µs) above coarsened 1 ms Firefox/Safari Mode B timers before firing single-shot underrun. */
+const COARSE_TIMER_FLOOR_US = 1_500 as const;
+/** Single-quantum stall floor (µs) for integer 1 ms `Date.now()` fallback (Chromium AudioWorkletGlobalScope). */
+const DATE_NOW_STALL_FLOOR_US = 4_000 as const;
+/** Skip underrun accounting on the first 2 cold startup/JIT quanta (Liftoff/TurboFan + 64-voice burst). */
+const UNDERRUN_WARMUP_QUANTA = 2 as const;
+
 export interface WorkletInitMessage {
   type: 'INIT_DSP';
   dspModule?: WebAssembly.Module;
@@ -86,6 +97,20 @@ export class EngineAudioWorkletKernel {
   private readonly remR = new Float32Array(AUDIO_QUANTUM_FRAMES_CONST);
   private remPos: number = AUDIO_QUANTUM_FRAMES_CONST;
 
+  // Zero-alloc 512-packet (16 KiB) Mode B circular queue absorbing all 4 × 128 in-flight batches
+  private readonly modeBQueue = new Uint32Array(
+    MODE_B_QUEUE_CAPACITY * AUDIO_COMMAND_PACKET_U32_WORDS,
+  );
+  private modeBHead = 0;
+  private modeBTail = 0;
+
+  // Rolling 8-quantum timing ring hardening underrun detection against coarsened 1 ms Mode B clocks
+  private readonly recentUsRing = new Float64Array(QUANTUM_AVG_WINDOW);
+  private recentUsIdx = 0;
+  private recentUsCount = 0;
+  private recentUsSum = 0;
+  private warmupQuantaRemaining = UNDERRUN_WARMUP_QUANTA;
+
   private inboxU32Base = 0;
   private telemU32Base = 0;
   private slabByteBase = 0;
@@ -105,6 +130,8 @@ export class EngineAudioWorkletKernel {
 
   private controlPort: TransferableMessagePortLike | null = null;
   private assetPort: TransferableMessagePortLike | null = null;
+  private boundControlListener: ((data: unknown) => void) | null = null;
+  private boundAssetListener: ((data: unknown) => void) | null = null;
 
   public get minUserSlabOffset(): number {
     return this.userSlabOffset;
@@ -146,6 +173,13 @@ export class EngineAudioWorkletKernel {
       this.localTail = 0;
     }
     this.pendingInboxCount = 0;
+    this.modeBHead = 0;
+    this.modeBTail = 0;
+    this.recentUsRing.fill(0);
+    this.recentUsIdx = 0;
+    this.recentUsCount = 0;
+    this.recentUsSum = 0;
+    this.warmupQuantaRemaining = UNDERRUN_WARMUP_QUANTA;
     this.lastQuantumUsQ8 = 0;
     this.emaQuantumMs = 0.12;
     this.shutdownRequested = false;
@@ -153,8 +187,10 @@ export class EngineAudioWorkletKernel {
   }
 
   public attachControlPort(port: TransferableMessagePortLike): void {
+    this.detachControlPort();
     this.controlPort = port;
     const onMsg = (data: unknown): void => this.handleControlMessage(data);
+    this.boundControlListener = onMsg;
     if (typeof port.on === 'function') {
       port.on('message', onMsg);
     } else {
@@ -163,13 +199,45 @@ export class EngineAudioWorkletKernel {
   }
 
   public attachAssetPort(port: TransferableMessagePortLike): void {
+    this.detachAssetPort();
     this.assetPort = port;
     const onMsg = (data: unknown): void => this.handleAssetChunkMessage(data);
+    this.boundAssetListener = onMsg;
     if (typeof port.on === 'function') {
       port.on('message', onMsg);
     } else {
       port.onmessage = (ev: { data: unknown }) => onMsg(ev.data);
     }
+  }
+
+  private detachControlPort(closePort = false): void {
+    const port = this.controlPort;
+    if (!port) return;
+    if (typeof port.off === 'function' && this.boundControlListener) {
+      port.off('message', this.boundControlListener);
+    } else {
+      port.onmessage = null;
+    }
+    if (closePort) {
+      port.close?.();
+    }
+    this.controlPort = null;
+    this.boundControlListener = null;
+  }
+
+  private detachAssetPort(closePort = false): void {
+    const port = this.assetPort;
+    if (!port) return;
+    if (typeof port.off === 'function' && this.boundAssetListener) {
+      port.off('message', this.boundAssetListener);
+    } else {
+      port.onmessage = null;
+    }
+    if (closePort) {
+      port.close?.();
+    }
+    this.assetPort = null;
+    this.boundAssetListener = null;
   }
 
   /**
@@ -193,12 +261,16 @@ export class EngineAudioWorkletKernel {
       if (msg.type === 'SHUTDOWN') {
         this.shutdownRequested = true;
         this.pendingInboxCount = 0;
+        this.modeBHead = 0;
+        this.modeBTail = 0;
         this.exports = null;
         this.wasmU32 = null;
         this.wasmU8 = null;
         this.outLView = null;
         this.outRView = null;
         this.sabU32 = null;
+        this.detachAssetPort(true);
+        this.detachControlPort(true);
         return;
       }
       if (msg.type === 'SUSPENDED') {
@@ -259,48 +331,59 @@ export class EngineAudioWorkletKernel {
         const count =
           rawCount > AUDIO_TRANSFER_BATCH_CAPACITY ? AUDIO_TRANSFER_BATCH_CAPACITY : rawCount;
         const srcBase = AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packets >>> 2;
+        const q = this.modeBQueue;
+        let head = this.modeBHead >>> 0;
+        const tail = this.modeBTail >>> 0;
+        let dropped = 0;
 
         if (!this.suspended) {
-          const room = AUDIO_WASM_INBOX_CAPACITY - this.pendingInboxCount;
-          const toCopy = count < room ? count : room;
-          if (toCopy > 0) {
-            const dstBase =
-              this.inboxU32Base + this.pendingInboxCount * AUDIO_COMMAND_PACKET_U32_WORDS;
-            const totalWords = toCopy * AUDIO_COMMAND_PACKET_U32_WORDS;
-            for (let w = 0; w < totalWords; w++) {
-              wasmU32[dstBase + w] = batchU32[srcBase + w]!;
+          for (let p = 0; p < count; p++) {
+            if (((head - tail) >>> 0) >= MODE_B_QUEUE_CAPACITY) {
+              dropped += count - p;
+              break;
             }
-            this.pendingInboxCount += toCopy;
-          }
-          if (count > toCopy) {
-            this.exports?.dsp_report_underrun?.(count - toCopy);
+            const src = srcBase + (p << 3);
+            const dst = (head & MODE_B_QUEUE_MASK) << 3;
+            q[dst] = batchU32[src]!;
+            q[dst + 1] = batchU32[src + 1]!;
+            q[dst + 2] = batchU32[src + 2]!;
+            q[dst + 3] = batchU32[src + 3]!;
+            q[dst + 4] = batchU32[src + 4]!;
+            q[dst + 5] = batchU32[src + 5]!;
+            q[dst + 6] = batchU32[src + 6]!;
+            q[dst + 7] = batchU32[src + 7]!;
+            head = (head + 1) >>> 0;
           }
         } else {
-          // While suspended, filter out transient PlayVoice/UpdateVoiceSpatial so inbox never floods,
-          // and report any overflow past 256 packets instead of dropping silently.
-          let droppedWhileSuspended = 0;
+          // While suspended, filter out transient PlayVoice/UpdateVoiceSpatial so queue never floods,
+          // and report any overflow past 512 packets instead of dropping silently.
           for (let p = 0; p < count; p++) {
-            const pOff = srcBase + p * AUDIO_COMMAND_PACKET_U32_WORDS;
-            const word0 = batchU32[pOff]! >>> 0;
+            const src = srcBase + (p << 3);
+            const word0 = batchU32[src]! >>> 0;
             const op = word0 & 0xff;
             const isTransientPlay = op === AudioOpcode.PlayVoice && ((word0 >>> 14) & 1) === 0;
             if (isTransientPlay || op === AudioOpcode.UpdateVoiceSpatial || op === AudioOpcode.Nop) {
               continue;
             }
-            if (this.pendingInboxCount < AUDIO_WASM_INBOX_CAPACITY) {
-              const dst =
-                this.inboxU32Base + this.pendingInboxCount * AUDIO_COMMAND_PACKET_U32_WORDS;
-              for (let w = 0; w < AUDIO_COMMAND_PACKET_U32_WORDS; w++) {
-                wasmU32[dst + w] = batchU32[pOff + w]!;
-              }
-              this.pendingInboxCount++;
+            if (((head - tail) >>> 0) < MODE_B_QUEUE_CAPACITY) {
+              const dst = (head & MODE_B_QUEUE_MASK) << 3;
+              q[dst] = word0;
+              q[dst + 1] = batchU32[src + 1]!;
+              q[dst + 2] = batchU32[src + 2]!;
+              q[dst + 3] = batchU32[src + 3]!;
+              q[dst + 4] = batchU32[src + 4]!;
+              q[dst + 5] = batchU32[src + 5]!;
+              q[dst + 6] = batchU32[src + 6]!;
+              q[dst + 7] = batchU32[src + 7]!;
+              head = (head + 1) >>> 0;
             } else {
-              droppedWhileSuspended++;
+              dropped++;
             }
           }
-          if (droppedWhileSuspended > 0) {
-            this.exports?.dsp_report_underrun?.(droppedWhileSuspended);
-          }
+        }
+        this.modeBHead = head;
+        if (dropped > 0) {
+          this.exports?.dsp_report_underrun?.(dropped);
         }
 
         // Stamp latest AudioWorklet telemetry into bytes 16..40 before returning ownership
@@ -403,6 +486,34 @@ export class EngineAudioWorkletKernel {
     const exp = this.exports!;
     const wasmU32 = this.wasmU32!;
     let packetCount = this.pendingInboxCount;
+
+    // Drain Mode B 512-slot circular queue (up to `room` = 256 per quantum, preserving surplus bursts!)
+    const modeBAvail = (this.modeBHead - this.modeBTail) >>> 0;
+    if (modeBAvail > 0) {
+      const roomB = AUDIO_WASM_INBOX_CAPACITY - packetCount;
+      const toReadB = modeBAvail > roomB ? roomB : modeBAvail;
+      if (toReadB > 0) {
+        const q = this.modeBQueue;
+        let tailB = this.modeBTail >>> 0;
+        let dst = this.inboxU32Base + (packetCount << 3);
+        for (let p = 0; p < toReadB; p++) {
+          const src = (tailB & MODE_B_QUEUE_MASK) << 3;
+          wasmU32[dst] = q[src]!;
+          wasmU32[dst + 1] = q[src + 1]!;
+          wasmU32[dst + 2] = q[src + 2]!;
+          wasmU32[dst + 3] = q[src + 3]!;
+          wasmU32[dst + 4] = q[src + 4]!;
+          wasmU32[dst + 5] = q[src + 5]!;
+          wasmU32[dst + 6] = q[src + 6]!;
+          wasmU32[dst + 7] = q[src + 7]!;
+          dst += 8;
+          tailB = (tailB + 1) >>> 0;
+        }
+        this.modeBTail = tailB;
+        packetCount += toReadB;
+      }
+    }
+
     const sabU32 = this.sabU32;
 
     if (sabU32 !== null) {
@@ -469,26 +580,53 @@ export class EngineAudioWorkletKernel {
     this.pendingInboxCount = 0;
 
     let measuredUs: number;
+    let rawElapsedUs: number;
     if (overrideElapsedUs !== undefined) {
       exp.dsp_process_quantum(packetCount);
-      measuredUs = overrideElapsedUs;
+      rawElapsedUs = Math.max(0, overrideElapsedUs);
+      measuredUs = rawElapsedUs;
     } else if (this.hasPerfNow) {
       const t0 = performance.now();
       exp.dsp_process_quantum(packetCount);
-      const dtUs = (performance.now() - t0) * 1000;
-      measuredUs = dtUs > 1 ? dtUs : 1;
+      rawElapsedUs = Math.max(0, (performance.now() - t0) * 1000);
+      measuredUs = rawElapsedUs > 1 ? rawElapsedUs : 1;
     } else {
       const t0 = Date.now();
       exp.dsp_process_quantum(packetCount);
       const dtMs = Math.max(0, Date.now() - t0);
-      // Cap at 20 ms (not 2 ms!) so real budget overruns (> 2.666 ms) remain observable on Safari/WebKit!
+      rawElapsedUs = dtMs * 1000;
+      // Cap EMA contribution at 20 ms while keeping raw `dtMs` for immediate single-stall detection!
       this.emaQuantumMs = this.emaQuantumMs * (127 / 128) + Math.min(dtMs, 20) * (1 / 128);
       const estUs = this.emaQuantumMs * 1000;
       measuredUs = estUs > 1 ? estUs : 1;
     }
 
-    if (measuredUs > this.quantumBudgetUs) {
-      exp.dsp_report_underrun?.(1);
+    // Skip underrun accounting during the first 2 cold startup/JIT quanta (Quantum 0 page-faults +
+    // initial 64-voice burst in OfflineAudioContext / cold AudioWorklet), then track both 8-quantum
+    // rolling average (catches sustained overload) and severe single-quantum stalls.
+    if (this.warmupQuantaRemaining > 0) {
+      this.warmupQuantaRemaining--;
+    } else {
+      const oldVal = this.recentUsRing[this.recentUsIdx]!;
+      this.recentUsRing[this.recentUsIdx] = rawElapsedUs;
+      this.recentUsSum += rawElapsedUs - oldVal;
+      this.recentUsIdx = (this.recentUsIdx + 1) % QUANTUM_AVG_WINDOW;
+      if (this.recentUsCount < QUANTUM_AVG_WINDOW) {
+        this.recentUsCount++;
+      }
+      const rollingAvgUs = this.recentUsSum / this.recentUsCount;
+      const singleStallThresholdUs =
+        overrideElapsedUs !== undefined
+          ? this.quantumBudgetUs
+          : this.hasPerfNow
+            ? Math.max(this.quantumBudgetUs, COARSE_TIMER_FLOOR_US)
+            : Math.max(this.quantumBudgetUs * 2, DATE_NOW_STALL_FLOOR_US);
+      if (
+        rawElapsedUs > singleStallThresholdUs ||
+        (this.recentUsCount === QUANTUM_AVG_WINDOW && rollingAvgUs > this.quantumBudgetUs)
+      ) {
+        exp.dsp_report_underrun?.(1);
+      }
     }
 
     const qUsQ8 = Math.round(Math.max(0, measuredUs) * 256) >>> 0;
@@ -637,6 +775,14 @@ class EngineAudioDspProcessor extends AudioWorkletProcessor {
     this.remL = new Float32Array(128);
     this.remR = new Float32Array(128);
     this.remPos = 128;
+    this.modeBQueue = new Uint32Array(${MODE_B_QUEUE_CAPACITY * AUDIO_COMMAND_PACKET_U32_WORDS});
+    this.modeBHead = 0;
+    this.modeBTail = 0;
+    this.recentUsRing = new Float64Array(${QUANTUM_AVG_WINDOW});
+    this.recentUsIdx = 0;
+    this.recentUsCount = 0;
+    this.recentUsSum = 0;
+    this.warmupQuantaRemaining = ${UNDERRUN_WARMUP_QUANTA};
     this.inboxU32Base = 0;
     this.telemU32Base = 0;
     this.slabByteBase = 0;
@@ -662,12 +808,21 @@ class EngineAudioDspProcessor extends AudioWorkletProcessor {
     if (data && data.type === 'SHUTDOWN') {
       this.shutdown = true;
       this.pendingInboxCount = 0;
+      this.modeBHead = 0;
+      this.modeBTail = 0;
       this.exports = null;
       this.wasmU32 = null;
       this.wasmU8 = null;
       this.outLView = null;
       this.outRView = null;
       this.sabU32 = null;
+      if (this.assetPort) {
+        this.assetPort.onmessage = null;
+        if (typeof this.assetPort.close === 'function') this.assetPort.close();
+        this.assetPort = null;
+      }
+      this.port.onmessage = null;
+      if (typeof this.port.close === 'function') this.port.close();
       return;
     }
     if (data && data.type === 'SUSPENDED') {
@@ -697,19 +852,29 @@ class EngineAudioDspProcessor extends AudioWorkletProcessor {
           typeof exp.dsp_inbox_ptr !== 'function' ||
           typeof exp.dsp_telemetry_ptr !== 'function' ||
           typeof exp.dsp_out_l_ptr !== 'function' ||
-          typeof exp.dsp_out_r_ptr !== 'function'
+          typeof exp.dsp_out_r_ptr !== 'function' ||
+          typeof exp.dsp_slab_ptr !== 'function' ||
+          typeof exp.dsp_slab_capacity_bytes !== 'function' ||
+          typeof exp.dsp_user_slab_offset !== 'function'
         ) {
           throw new Error('Missing mandatory C-ABI exports on engine_audio_dsp.wasm');
         }
+        const slabPtr = exp.dsp_slab_ptr() >>> 0;
+        const slabCap = exp.dsp_slab_capacity_bytes() >>> 0;
         if (
           exp.dsp_inbox_ptr() % 32 !== 0 ||
           exp.dsp_telemetry_ptr() % 64 !== 0 ||
           exp.dsp_out_l_ptr() % 64 !== 0 ||
-          exp.dsp_out_r_ptr() % 64 !== 0
+          exp.dsp_out_r_ptr() % 64 !== 0 ||
+          slabPtr % 64 !== 0 ||
+          slabCap === 0 ||
+          slabPtr + slabCap > ${AUDIO_WASM_MEMORY_BYTES}
         ) {
-          throw new Error('Unaligned static buffer pointer in engine_audio_dsp.wasm');
+          throw new Error('Unaligned or out-of-bounds static buffer pointer in engine_audio_dsp.wasm');
         }
-        const sr = Number.isFinite(data.sampleRate) && data.sampleRate > 0 ? data.sampleRate : sampleRate;
+        const sr = (typeof sampleRate === 'number' && Number.isFinite(sampleRate) && sampleRate > 0)
+          ? sampleRate
+          : (Number.isFinite(data.sampleRate) && data.sampleRate > 0 ? data.sampleRate : 48000);
         exp.dsp_init(sr);
         const buf = exp.memory.buffer;
         this.exports = exp;
@@ -718,14 +883,21 @@ class EngineAudioDspProcessor extends AudioWorkletProcessor {
         this.wasmU8 = new Uint8Array(buf);
         this.inboxU32Base = exp.dsp_inbox_ptr() >>> 2;
         this.telemU32Base = exp.dsp_telemetry_ptr() >>> 2;
-        this.slabByteBase = exp.dsp_slab_ptr() >>> 0;
-        this.slabCapacityBytes = exp.dsp_slab_capacity_bytes() >>> 0;
+        this.slabByteBase = slabPtr;
+        this.slabCapacityBytes = slabCap;
         this.userSlabOffset = exp.dsp_user_slab_offset() >>> 0;
         this.outLView = new Float32Array(buf, exp.dsp_out_l_ptr(), 128);
         this.outRView = new Float32Array(buf, exp.dsp_out_r_ptr(), 128);
         this.sabU32 = validatedSab;
         this.localTail = validatedSab !== null ? (Atomics.load(validatedSab, ${AUDIO_SPSC_U32_INDEX.tail}) >>> 0) : 0;
         this.pendingInboxCount = 0;
+        this.modeBHead = 0;
+        this.modeBTail = 0;
+        this.recentUsRing.fill(0);
+        this.recentUsIdx = 0;
+        this.recentUsCount = 0;
+        this.recentUsSum = 0;
+        this.warmupQuantaRemaining = ${UNDERRUN_WARMUP_QUANTA};
         this.lastQuantumUsQ8 = 0;
         this.emaQuantumMs = 0.12;
         this.remPos = 128;
@@ -750,47 +922,48 @@ class EngineAudioDspProcessor extends AudioWorkletProcessor {
     const wasmU32 = this.wasmU32;
     if (wasmU32 !== null) {
       const b = new Uint32Array(buf);
-      if (b[1] === ${AUDIO_SPSC_MAGIC}) {
-        const rawCount = b[0] >>> 0;
+      if (b[${AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.magic >>> 2}] === ${AUDIO_SPSC_MAGIC}) {
+        const rawCount = b[${AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packetCount >>> 2}] >>> 0;
         const count = rawCount > ${AUDIO_TRANSFER_BATCH_CAPACITY} ? ${AUDIO_TRANSFER_BATCH_CAPACITY} : rawCount;
+        const q = this.modeBQueue;
+        let head = this.modeBHead >>> 0;
+        const tail = this.modeBTail >>> 0;
+        let dropped = 0;
+        const pktBase = ${AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packets >>> 2};
         if (!this.suspended) {
-          const room = ${AUDIO_WASM_INBOX_CAPACITY} - this.pendingInboxCount;
-          const n = count < room ? count : room;
-          if (n > 0) {
-            const dst = this.inboxU32Base + (this.pendingInboxCount << 3);
-            const words = n << 3;
-            for (let w = 0; w < words; w++) wasmU32[dst + w] = b[16 + w];
-            this.pendingInboxCount += n;
-          }
-          if (count > n && this.exports && typeof this.exports.dsp_report_underrun === 'function') {
-            this.exports.dsp_report_underrun(count - n);
+          for (let p = 0; p < count; p++) {
+            if (((head - tail) >>> 0) >= ${MODE_B_QUEUE_CAPACITY}) { dropped += count - p; break; }
+            const src = pktBase + (p << 3);
+            const dst = (head & ${MODE_B_QUEUE_MASK}) << 3;
+            for (let w = 0; w < 8; w++) q[dst + w] = b[src + w];
+            head = (head + 1) >>> 0;
           }
         } else {
-          let dropped = 0;
           for (let p = 0; p < count; p++) {
-            const off = 16 + (p << 3);
+            const off = pktBase + (p << 3);
             const w0 = b[off] >>> 0;
             const op = w0 & 0xff;
-            if ((op === 3 && ((w0 >>> 14) & 1) === 0) || op === 4 || op === 0) continue;
-            if (this.pendingInboxCount < ${AUDIO_WASM_INBOX_CAPACITY}) {
-              const dst = this.inboxU32Base + (this.pendingInboxCount << 3);
-              for (let w = 0; w < 8; w++) wasmU32[dst + w] = b[off + w];
-              this.pendingInboxCount++;
+            if ((op === ${AudioOpcode.PlayVoice} && ((w0 >>> 14) & 1) === 0) || op === ${AudioOpcode.UpdateVoiceSpatial} || op === ${AudioOpcode.Nop}) continue;
+            if (((head - tail) >>> 0) < ${MODE_B_QUEUE_CAPACITY}) {
+              const dst = (head & ${MODE_B_QUEUE_MASK}) << 3;
+              for (let w = 0; w < 8; w++) q[dst + w] = b[off + w];
+              head = (head + 1) >>> 0;
             } else {
               dropped++;
             }
           }
-          if (dropped > 0 && this.exports && typeof this.exports.dsp_report_underrun === 'function') {
-            this.exports.dsp_report_underrun(dropped);
-          }
+        }
+        this.modeBHead = head;
+        if (dropped > 0 && this.exports && typeof this.exports.dsp_report_underrun === 'function') {
+          this.exports.dsp_report_underrun(dropped);
         }
         const t = this.telemU32Base;
-        b[4] = wasmU32[t];
-        b[5] = this.lastQuantumUsQ8;
-        b[6] = wasmU32[t + 2];
-        b[7] = wasmU32[t + 3];
-        b[8] = wasmU32[t + 4];
-        b[9] = wasmU32[t + 5];
+        b[${AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.activeVoices >>> 2}] = wasmU32[t];
+        b[${AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.quantumUsQ8 >>> 2}] = this.lastQuantumUsQ8;
+        b[${AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.peakLBits >>> 2}] = wasmU32[t + 2];
+        b[${AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.peakRBits >>> 2}] = wasmU32[t + 3];
+        b[${AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.underrunCount >>> 2}] = wasmU32[t + 4];
+        b[${AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.streamRefillMask >>> 2}] = wasmU32[t + 5];
       }
     }
     this.port.postMessage(buf, [buf]);
@@ -832,6 +1005,24 @@ class EngineAudioDspProcessor extends AudioWorkletProcessor {
   _run128() {
     const exp = this.exports, wasmU32 = this.wasmU32;
     let packetCount = this.pendingInboxCount;
+    const modeBAvail = (this.modeBHead - this.modeBTail) >>> 0;
+    if (modeBAvail > 0) {
+      const roomB = ${AUDIO_WASM_INBOX_CAPACITY} - packetCount;
+      const toReadB = modeBAvail > roomB ? roomB : modeBAvail;
+      if (toReadB > 0) {
+        const q = this.modeBQueue;
+        let tailB = this.modeBTail >>> 0;
+        let dst = this.inboxU32Base + (packetCount << 3);
+        for (let p = 0; p < toReadB; p++) {
+          const src = (tailB & ${MODE_B_QUEUE_MASK}) << 3;
+          for (let w = 0; w < 8; w++) wasmU32[dst + w] = q[src + w];
+          dst += 8;
+          tailB = (tailB + 1) >>> 0;
+        }
+        this.modeBTail = tailB;
+        packetCount += toReadB;
+      }
+    }
     const sabU32 = this.sabU32;
     if (sabU32 !== null) {
       const head = Atomics.load(sabU32, ${AUDIO_SPSC_U32_INDEX.head}) >>> 0;
@@ -858,7 +1049,7 @@ class EngineAudioDspProcessor extends AudioWorkletProcessor {
             const src = ${AUDIO_SPSC_U32_INDEX.slotsBase} + (((tail + p) & ${AUDIO_SPSC_MASK}) << 3);
             const w0 = sabU32[src] >>> 0;
             const op = w0 & 0xff;
-            if ((op === 3 && ((w0 >>> 14) & 1) === 0) || op === 4 || op === 0) continue;
+            if ((op === ${AudioOpcode.PlayVoice} && ((w0 >>> 14) & 1) === 0) || op === ${AudioOpcode.UpdateVoiceSpatial} || op === ${AudioOpcode.Nop}) continue;
             wasmU32[dst]     = w0;              wasmU32[dst + 1] = sabU32[src + 1];
             wasmU32[dst + 2] = sabU32[src + 2]; wasmU32[dst + 3] = sabU32[src + 3];
             wasmU32[dst + 4] = sabU32[src + 4]; wasmU32[dst + 5] = sabU32[src + 5];
@@ -875,21 +1066,36 @@ class EngineAudioDspProcessor extends AudioWorkletProcessor {
     }
     this.pendingInboxCount = 0;
     let measuredUs = 1;
+    let rawElapsedUs = 0;
     if (this.hasPerfNow) {
       const t0 = performance.now();
       exp.dsp_process_quantum(packetCount);
-      const us = (performance.now() - t0) * 1000;
-      measuredUs = us > 1 ? us : 1;
+      rawElapsedUs = Math.max(0, (performance.now() - t0) * 1000);
+      measuredUs = rawElapsedUs > 1 ? rawElapsedUs : 1;
     } else {
       const t0 = Date.now();
       exp.dsp_process_quantum(packetCount);
       const dtMs = Math.max(0, Date.now() - t0);
+      rawElapsedUs = dtMs * 1000;
       this.emaQuantumMs = this.emaQuantumMs * (127 / 128) + Math.min(dtMs, 20) * (1 / 128);
       const estUs = this.emaQuantumMs * 1000;
       measuredUs = estUs > 1 ? estUs : 1;
     }
-    if (measuredUs > this.quantumBudgetUs && typeof exp.dsp_report_underrun === 'function') {
-      exp.dsp_report_underrun(1);
+    if (this.warmupQuantaRemaining > 0) {
+      this.warmupQuantaRemaining--;
+    } else {
+      const oldVal = this.recentUsRing[this.recentUsIdx];
+      this.recentUsRing[this.recentUsIdx] = rawElapsedUs;
+      this.recentUsSum += rawElapsedUs - oldVal;
+      this.recentUsIdx = (this.recentUsIdx + 1) % ${QUANTUM_AVG_WINDOW};
+      if (this.recentUsCount < ${QUANTUM_AVG_WINDOW}) this.recentUsCount++;
+      const rollingAvgUs = this.recentUsSum / this.recentUsCount;
+      const singleThreshUs = this.hasPerfNow
+        ? Math.max(this.quantumBudgetUs, ${COARSE_TIMER_FLOOR_US})
+        : Math.max(this.quantumBudgetUs * 2, ${DATE_NOW_STALL_FLOOR_US});
+      if ((rawElapsedUs > singleThreshUs || (this.recentUsCount === ${QUANTUM_AVG_WINDOW} && rollingAvgUs > this.quantumBudgetUs)) && typeof exp.dsp_report_underrun === 'function') {
+        exp.dsp_report_underrun(1);
+      }
     }
     const qUsQ8 = Math.round(Math.max(0, measuredUs) * 256) >>> 0;
     this.lastQuantumUsQ8 = qUsQ8;

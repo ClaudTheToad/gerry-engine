@@ -13,6 +13,9 @@ import {
   AUDIO_TRANSFER_BATCH_TOTAL_BYTES,
   AUDIO_TRANSFER_POOL_BUFFERS,
   AudioOpcode,
+  isAudioFlagLooping,
+  unpackAudioBusId,
+  unpackAudioPriorityTier,
 } from '@3engine/abi';
 
 export interface AudioTelemetrySnapshot {
@@ -112,12 +115,14 @@ export function validateAudioSpscRingSab(sab: SharedArrayBuffer): Uint32Array {
 
 /**
  * Zero-GC coalescing scratch state held while `AudioContext.state !== 'running'` (autoplay suspended).
- * Drops transient one-shot `PlayVoice` / `UpdateVoiceSpatial` commands while preserving the latest
- * `SetListenerPos`, `SetListenerRot`, per-bus/Master `SetBusGain`, and active looping `PlayVoice`
- * states (music stems, ambient beds, persistent emitters) to replay seamlessly on resume.
+ * Drops transient one-shot `PlayVoice` / `UpdateVoiceSpatial` commands while coalescing the latest
+ * `SetListenerPos`, `SetListenerRot`, per-bus/Master `SetBusGain`, bounded `StopVoice` IDs (so
+ * suspended pauses never flood the ring/inbox and non-looping retriggers cancel pre-suspend loops),
+ * and active looping `PlayVoice` states to replay cleanly with backpressure retry on resume.
  */
 const SUSPENDED_BUS_SLOTS = AUDIO_BUS_MASTER + 1; // 0..=4 + Master (5)
 const MAX_COALESCED_LOOPING_VOICES = 64;
+const MAX_COALESCED_STOP_VOICES = 64;
 const MODE_B_FLAG_TELEMETRY_PROBE = 1 as const;
 const DEFAULT_MODE_B_HEARTBEAT_INTERVAL_FLUSHES = 15 as const;
 
@@ -125,14 +130,54 @@ class SuspendedStateCoalescer {
   private readonly listenerPos = new Uint32Array(AUDIO_COMMAND_PACKET_U32_WORDS);
   private readonly listenerRot = new Uint32Array(AUDIO_COMMAND_PACKET_U32_WORDS);
   private readonly busGains = new Uint32Array(SUSPENDED_BUS_SLOTS * AUDIO_COMMAND_PACKET_U32_WORDS);
+  private readonly stopVoiceIds = new Uint16Array(MAX_COALESCED_STOP_VOICES);
+  private readonly stopVoicePackets = new Uint32Array(
+    MAX_COALESCED_STOP_VOICES * AUDIO_COMMAND_PACKET_U32_WORDS,
+  );
   private readonly loopingVoiceIds = new Uint16Array(MAX_COALESCED_LOOPING_VOICES);
   private readonly loopingVoicePackets = new Uint32Array(
     MAX_COALESCED_LOOPING_VOICES * AUDIO_COMMAND_PACKET_U32_WORDS,
   );
+  // 8 KiB exact zero-GC bitset tracking all 65,536 u16 voice IDs currently sent as looping voices
+  // while running, so transient non-looping PlayVoice floods while suspended never create spurious
+  // synthetic StopVoice entries or evict legitimate StopVoice commands.
+  private readonly knownLoopingBits = new Uint32Array(2048);
   private hasListenerPos = false;
   private hasListenerRot = false;
   private busGainMask = 0;
+  private stopVoiceCount = 0;
+  private stopReplaceCursor = 0;
   private loopingVoiceCount = 0;
+
+  public observeSentPacket(packetWords8: Uint32Array, wordOffset: number): void {
+    const word0 = packetWords8[wordOffset]! >>> 0;
+    const opcode = word0 & 0xff;
+    if (opcode === AudioOpcode.PlayVoice) {
+      const voiceId = (word0 >>> 16) & 0xffff;
+      const idx = voiceId >>> 5;
+      const bit = 1 << (voiceId & 31);
+      if (isAudioFlagLooping((word0 >>> 8) & 0xff)) {
+        this.knownLoopingBits[idx] = (this.knownLoopingBits[idx]! | bit) >>> 0;
+      } else {
+        this.knownLoopingBits[idx] = (this.knownLoopingBits[idx]! & ~bit) >>> 0;
+      }
+    } else if (opcode === AudioOpcode.StopVoice) {
+      const voiceId = (word0 >>> 16) & 0xffff;
+      const idx = voiceId >>> 5;
+      const bit = 1 << (voiceId & 31);
+      this.knownLoopingBits[idx] = (this.knownLoopingBits[idx]! & ~bit) >>> 0;
+    }
+  }
+
+  public hasPendingReplay(): boolean {
+    return (
+      this.hasListenerPos ||
+      this.hasListenerRot ||
+      this.busGainMask !== 0 ||
+      this.stopVoiceCount > 0 ||
+      this.loopingVoiceCount > 0
+    );
+  }
 
   private findLoopingVoiceSlot(voiceId: number): number {
     const ids = this.loopingVoiceIds;
@@ -157,6 +202,70 @@ class SuspendedStateCoalescer {
     this.loopingVoiceCount = last;
   }
 
+  private findStopVoiceSlot(voiceId: number): number {
+    const ids = this.stopVoiceIds;
+    const count = this.stopVoiceCount;
+    for (let i = 0; i < count; i++) {
+      if (ids[i] === voiceId) return i;
+    }
+    return -1;
+  }
+
+  private removeStopVoiceSlot(slot: number): void {
+    const last = this.stopVoiceCount - 1;
+    if (slot < 0 || slot > last) return;
+    if (slot !== last) {
+      this.stopVoiceIds[slot] = this.stopVoiceIds[last]!;
+      const dst = slot * AUDIO_COMMAND_PACKET_U32_WORDS;
+      const src = last * AUDIO_COMMAND_PACKET_U32_WORDS;
+      for (let w = 0; w < AUDIO_COMMAND_PACKET_U32_WORDS; w++) {
+        this.stopVoicePackets[dst + w] = this.stopVoicePackets[src + w]!;
+      }
+    }
+    this.stopVoiceCount = last;
+  }
+
+  private upsertStopVoiceWords(
+    voiceId: number,
+    packetWords8: Uint32Array,
+    wordOffset: number,
+  ): void {
+    const cleanId = voiceId & 0xffff;
+    let slot = this.findStopVoiceSlot(cleanId);
+    if (slot < 0) {
+      if (this.stopVoiceCount < MAX_COALESCED_STOP_VOICES) {
+        slot = this.stopVoiceCount++;
+      } else {
+        slot = this.stopReplaceCursor % MAX_COALESCED_STOP_VOICES;
+        this.stopReplaceCursor = (slot + 1) % MAX_COALESCED_STOP_VOICES;
+      }
+    }
+    this.stopVoiceIds[slot] = cleanId;
+    const dst = slot * AUDIO_COMMAND_PACKET_U32_WORDS;
+    for (let w = 0; w < AUDIO_COMMAND_PACKET_U32_WORDS; w++) {
+      this.stopVoicePackets[dst + w] = packetWords8[wordOffset + w]!;
+    }
+  }
+
+  private upsertSyntheticStopVoice(voiceId: number): void {
+    const cleanId = voiceId & 0xffff;
+    let slot = this.findStopVoiceSlot(cleanId);
+    if (slot < 0) {
+      if (this.stopVoiceCount < MAX_COALESCED_STOP_VOICES) {
+        slot = this.stopVoiceCount++;
+      } else {
+        slot = this.stopReplaceCursor % MAX_COALESCED_STOP_VOICES;
+        this.stopReplaceCursor = (slot + 1) % MAX_COALESCED_STOP_VOICES;
+      }
+    }
+    this.stopVoiceIds[slot] = cleanId;
+    const dst = slot * AUDIO_COMMAND_PACKET_U32_WORDS;
+    this.stopVoicePackets[dst] = (AudioOpcode.StopVoice | (cleanId << 16)) >>> 0;
+    for (let w = 1; w < AUDIO_COMMAND_PACKET_U32_WORDS; w++) {
+      this.stopVoicePackets[dst + w] = 0;
+    }
+  }
+
   private upsertLoopingVoice(
     voiceId: number,
     packetWords8: Uint32Array,
@@ -168,12 +277,13 @@ class SuspendedStateCoalescer {
         slot = this.loopingVoiceCount++;
       } else {
         // Evict the lowest priority tier entry if incoming priority >= lowest
-        const incomingPri = ((packetWords8[wordOffset]! >>> 8) >>> 3) & 0x07;
+        const incomingPri = unpackAudioPriorityTier((packetWords8[wordOffset]! >>> 8) & 0xff);
         let victim = -1;
         let lowestPri = 8;
         for (let i = 0; i < MAX_COALESCED_LOOPING_VOICES; i++) {
-          const pri =
-            ((this.loopingVoicePackets[i * AUDIO_COMMAND_PACKET_U32_WORDS]! >>> 8) >>> 3) & 0x07;
+          const pri = unpackAudioPriorityTier(
+            (this.loopingVoicePackets[i * AUDIO_COMMAND_PACKET_U32_WORDS]! >>> 8) & 0xff,
+          );
           if (pri < lowestPri) {
             lowestPri = pri;
             victim = i;
@@ -194,7 +304,7 @@ class SuspendedStateCoalescer {
 
   /**
    * Returns `true` if the packet was absorbed (dropped or coalesced) while suspended,
-   * or `false` if the packet must pass through immediately (e.g. `CommitAsset`, `StopVoice`).
+   * or `false` if the packet must pass through immediately (e.g. `CommitAsset`).
    */
   public absorbWhileSuspended(packetWords8: Uint32Array, wordOffset: number): boolean {
     const word0 = packetWords8[wordOffset]! >>> 0;
@@ -202,14 +312,28 @@ class SuspendedStateCoalescer {
     switch (opcode) {
       case AudioOpcode.PlayVoice: {
         const busAndFlags = (word0 >>> 8) & 0xff;
-        const looping = ((busAndFlags >>> 6) & 1) !== 0;
+        const looping = isAudioFlagLooping(busAndFlags);
         const voiceId = (word0 >>> 16) & 0xffff;
         if (looping) {
+          // Re-triggering a looping voice supersedes any earlier StopVoice for the same ID.
+          const stopSlot = this.findStopVoiceSlot(voiceId);
+          if (stopSlot >= 0) {
+            this.removeStopVoiceSlot(stopSlot);
+          }
           this.upsertLoopingVoice(voiceId, packetWords8, wordOffset);
         } else {
           const existing = this.findLoopingVoiceSlot(voiceId);
           if (existing >= 0) {
             this.removeLoopingVoiceSlot(existing);
+          }
+          // Only record a synthetic StopVoice if `voiceId` was actually sent as a looping voice
+          // before suspension — prevents pre-suspend zombie loops without letting transient one-shot
+          // floods pollute or evict genuine StopVoice entries.
+          const idx = voiceId >>> 5;
+          const bit = 1 << (voiceId & 31);
+          if (((this.knownLoopingBits[idx]! & bit) >>> 0) !== 0) {
+            this.knownLoopingBits[idx] = (this.knownLoopingBits[idx]! & ~bit) >>> 0;
+            this.upsertSyntheticStopVoice(voiceId);
           }
         }
         return true;
@@ -245,8 +369,11 @@ class SuspendedStateCoalescer {
         if (slot >= 0) {
           this.removeLoopingVoiceSlot(slot);
         }
-        // Still pass StopVoice through so any voice active prior to suspend stops cleanly.
-        return false;
+        const idx = voiceId >>> 5;
+        this.knownLoopingBits[idx] = (this.knownLoopingBits[idx]! & ~(1 << (voiceId & 31))) >>> 0;
+        // Coalesce StopVoice into a bounded fixed table so suspended pauses never flood the ring/inbox.
+        this.upsertStopVoiceWords(voiceId, packetWords8, wordOffset);
+        return true;
       }
       case AudioOpcode.SetListenerPos:
         for (let w = 0; w < AUDIO_COMMAND_PACKET_U32_WORDS; w++) {
@@ -261,7 +388,7 @@ class SuspendedStateCoalescer {
         this.hasListenerRot = true;
         return true;
       case AudioOpcode.SetBusGain: {
-        const busId = (word0 >>> 8) & 0x07;
+        const busId = unpackAudioBusId((word0 >>> 8) & 0xff);
         if (busId < SUSPENDED_BUS_SLOTS) {
           const base = busId * AUDIO_COMMAND_PACKET_U32_WORDS;
           for (let w = 0; w < AUDIO_COMMAND_PACKET_U32_WORDS; w++) {
@@ -277,30 +404,46 @@ class SuspendedStateCoalescer {
     }
   }
 
-  public replayTo(enqueueFn: (words: Uint32Array, offset?: number) => boolean): void {
+  /**
+   * Replays all coalesced state in deterministic order (`ListenerPos`, `ListenerRot`, `BusGains`,
+   * `StopVoices`, `LoopingVoices`). Respects backpressure: if `enqueueFn` returns `false`, retains
+   * the rejected entry and all remaining entries so the next `flush()` / buffer recycle retries.
+   * Returns `true` when every coalesced entry has been accepted.
+   */
+  public replayTo(enqueueFn: (words: Uint32Array, offset?: number) => boolean): boolean {
     if (this.hasListenerPos) {
-      enqueueFn(this.listenerPos, 0);
+      if (!enqueueFn(this.listenerPos, 0)) return false;
       this.hasListenerPos = false;
     }
     if (this.hasListenerRot) {
-      enqueueFn(this.listenerRot, 0);
+      if (!enqueueFn(this.listenerRot, 0)) return false;
       this.hasListenerRot = false;
     }
     if (this.busGainMask !== 0) {
       for (let b = 0; b < SUSPENDED_BUS_SLOTS; b++) {
         if ((this.busGainMask & (1 << b)) !== 0) {
-          enqueueFn(this.busGains, b * AUDIO_COMMAND_PACKET_U32_WORDS);
+          if (!enqueueFn(this.busGains, b * AUDIO_COMMAND_PACKET_U32_WORDS)) {
+            return false;
+          }
+          this.busGainMask &= ~(1 << b);
         }
       }
-      this.busGainMask = 0;
     }
-    if (this.loopingVoiceCount > 0) {
-      const count = this.loopingVoiceCount;
-      this.loopingVoiceCount = 0;
-      for (let i = 0; i < count; i++) {
-        enqueueFn(this.loopingVoicePackets, i * AUDIO_COMMAND_PACKET_U32_WORDS);
+    while (this.stopVoiceCount > 0) {
+      const idx = this.stopVoiceCount - 1;
+      if (!enqueueFn(this.stopVoicePackets, idx * AUDIO_COMMAND_PACKET_U32_WORDS)) {
+        return false;
       }
+      this.stopVoiceCount = idx;
     }
+    while (this.loopingVoiceCount > 0) {
+      const idx = this.loopingVoiceCount - 1;
+      if (!enqueueFn(this.loopingVoicePackets, idx * AUDIO_COMMAND_PACKET_U32_WORDS)) {
+        return false;
+      }
+      this.loopingVoiceCount = idx;
+    }
+    return true;
   }
 }
 
@@ -329,23 +472,26 @@ export interface AudioCommandTransport {
 }
 
 /**
- * Mode A (`crossOriginIsolated === true`) Lock-Free SPSC Ring Buffer Transport (`65,792 B`).
+ * Mode A (`crossOriginIsolated === true`) Lock-Free SPSC Ring Buffer Transport (`65,920 B`,
+ * 128 B Apple Silicon isolated `SpscHostControlLine` for `AUDIO_HOST_FLAG_SUSPENDED`).
  *
  * - Producer (`Sim` / `EngineWorker`): Caches `cachedTail` privately (Lamport/Rigtorp optimization),
  *   executing `Atomics.load(u32, tail)` ONLY when `(localHead - cachedTail) === 2048`.
  *   Publishes batch writes with a single `Atomics.store(u32, head, localHead)` (`SeqCst >= Release`).
- * - Supports `setSuspended()` coalescing while `AudioContext` is suspended and `detachProducer()`
- *   to enforce strict single-producer ownership when `sharedRingBuffer` is handed to a Worker.
+ * - Single-writer `AUDIO_HOST_FLAG_SUSPENDED` authority: ONLY the SAB-creating host instance
+ *   (`ownsHostFlags === true`, Main Thread `AudioEngineHost`) mutates `hostFlags`. Worker-attached
+ *   instances (`new SabSpscAudioTransport(existingSab)`) treat atomic `isSabHostSuspended(u32)` as
+ *   sole truth (polled once per batch/flush) and NEVER overwrite `hostFlags` with stale state.
  */
 export class SabSpscAudioTransport implements AudioCommandTransport {
   public readonly mode = 'sab-spsc' as const;
   public readonly sharedRingBuffer: SharedArrayBuffer;
   private readonly u32: Uint32Array;
   private readonly coalescer = new SuspendedStateCoalescer();
+  private readonly ownsHostFlags: boolean;
   private localHead = 0;
   private cachedTail = 0;
   private unflushedCount = 0;
-  private suspended = false;
   private observedSuspended = false;
   private producerDetached = false;
 
@@ -354,6 +500,7 @@ export class SabSpscAudioTransport implements AudioCommandTransport {
 
   public constructor(existingSab?: SharedArrayBuffer) {
     if (!existingSab) {
+      this.ownsHostFlags = true;
       this.sharedRingBuffer = new SharedArrayBuffer(AUDIO_SPSC_TOTAL_BYTES);
       this.u32 = new Uint32Array(this.sharedRingBuffer);
       Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.capacityMask, AUDIO_SPSC_MASK);
@@ -364,6 +511,7 @@ export class SabSpscAudioTransport implements AudioCommandTransport {
       Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.hostFlags, 0);
       this.observedSuspended = false;
     } else {
+      this.ownsHostFlags = false;
       this.sharedRingBuffer = existingSab;
       this.u32 = validateAudioSpscRingSab(existingSab);
       this.localHead = Atomics.load(this.u32, AUDIO_SPSC_U32_INDEX.head) >>> 0;
@@ -385,10 +533,10 @@ export class SabSpscAudioTransport implements AudioCommandTransport {
   }
 
   private syncObservedSuspendedState(): boolean {
-    const effectiveSuspended = this.suspended || isSabHostSuspended(this.u32);
-    if (this.observedSuspended && !effectiveSuspended) {
+    const effectiveSuspended = isSabHostSuspended(this.u32);
+    if (!effectiveSuspended && (this.observedSuspended || this.coalescer.hasPendingReplay())) {
       this.observedSuspended = false;
-      this.coalescer.replayTo((words, off = 0) => this.enqueueRawPacketWords(words, off));
+      this.coalescer.replayTo((words, off = 0) => this.enqueueRawPacketWords(words, off, false));
     } else if (!this.observedSuspended && effectiveSuspended) {
       this.observedSuspended = true;
     }
@@ -396,16 +544,18 @@ export class SabSpscAudioTransport implements AudioCommandTransport {
   }
 
   public setSuspended(suspended: boolean): void {
-    setSabHostSuspendedFlag(this.u32, suspended);
+    // Strictly enforce single-writer ownership of `AUDIO_HOST_FLAG_SUSPENDED` in SAB:
+    // ONLY the Main Thread host instance (`ownsHostFlags === true`) writes `hostFlags`.
+    // Worker-attached instances never clobber `hostFlags` with stale async messages!
+    if (this.ownsHostFlags) {
+      setSabHostSuspendedFlag(this.u32, suspended);
+    }
     if (this.producerDetached) {
-      this.suspended = suspended;
+      this.observedSuspended = isSabHostSuspended(this.u32);
       return;
     }
-    const wasSuspended = this.suspended || this.observedSuspended;
-    this.suspended = suspended;
-    this.observedSuspended = suspended;
-    if (wasSuspended && !suspended) {
-      this.coalescer.replayTo((words, off = 0) => this.enqueueRawPacketWords(words, off));
+    const stillSuspended = this.syncObservedSuspendedState();
+    if (!stillSuspended && this.unflushedCount > 0) {
       this.flush();
     }
   }
@@ -418,13 +568,19 @@ export class SabSpscAudioTransport implements AudioCommandTransport {
     }
   }
 
-  private enqueueRawPacketWords(packetWords8: Uint32Array, wordOffset = 0): boolean {
+  private enqueueRawPacketWords(
+    packetWords8: Uint32Array,
+    wordOffset = 0,
+    countDropOnFull = true,
+  ): boolean {
     const u32 = this.u32;
     const nextHead = this.localHead >>> 0;
     if (((nextHead - this.cachedTail) >>> 0) >= AUDIO_SPSC_CAPACITY) {
       this.cachedTail = Atomics.load(u32, AUDIO_SPSC_U32_INDEX.tail) >>> 0;
       if (((nextHead - this.cachedTail) >>> 0) >= AUDIO_SPSC_CAPACITY) {
-        Atomics.add(u32, AUDIO_SPSC_U32_INDEX.droppedPackets, 1);
+        if (countDropOnFull) {
+          Atomics.add(u32, AUDIO_SPSC_U32_INDEX.droppedPackets, 1);
+        }
         return false;
       }
     }
@@ -443,6 +599,7 @@ export class SabSpscAudioTransport implements AudioCommandTransport {
 
     this.localHead = (nextHead + 1) >>> 0;
     this.unflushedCount++;
+    this.coalescer.observeSentPacket(packetWords8, wordOffset);
     return true;
   }
 
@@ -614,7 +771,7 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
     const wasSuspended = this.suspended;
     this.suspended = suspended;
     if (wasSuspended && !suspended) {
-      this.coalescer.replayTo((words, off = 0) => this.enqueueRawPacketWords(words, off));
+      this.coalescer.replayTo((words, off = 0) => this.enqueueRawPacketWords(words, off, false));
       this.flush(this.lastSimTick);
     }
   }
@@ -629,7 +786,15 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
       this.lastPeakRBits = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.peakRBits >>> 2]!;
       this.lastUnderrunCount = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.underrunCount >>> 2]!;
       this.lastStreamRefillMask = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.streamRefillMask >>> 2]!;
-      if (this.lastActiveVoices > 0 || this.lastStreamRefillMask !== 0) {
+      const peakL = u32BitsToF32(this.lastPeakLBits);
+      const peakR = u32BitsToF32(this.lastPeakRBits);
+      // Keep quiet-frame telemetry heartbeat active while FDN reverb tails decay so Mode B
+      // VU meters never freeze at a non-zero reading after voices stop!
+      if (
+        this.lastActiveVoices > 0 ||
+        this.lastStreamRefillMask !== 0 ||
+        Math.max(Math.abs(peakL), Math.abs(peakR)) > 1e-4
+      ) {
         this.needsTelemetryHeartbeat = true;
       } else if ((flags & MODE_B_FLAG_TELEMETRY_PROBE) !== 0) {
         this.needsTelemetryHeartbeat = false;
@@ -640,20 +805,72 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
       this.freePoolViews[this.freeTop] = view;
       this.freeTop++;
     }
-    // Drain any staged packets immediately so bursts never strand on quiet or paused frames!
+    // Retry any backpressured suspended-state replay first, then drain staged packets immediately!
+    if (!this.suspended && this.coalescer.hasPendingReplay()) {
+      this.coalescer.replayTo((words, off = 0) => this.enqueueRawPacketWords(words, off, false));
+    }
     if (this.stagedCount > 0 && this.freeTop > 0) {
-      this.flush(this.lastSimTick);
+      this.flushStagedBatch(this.lastSimTick);
     }
   }
 
-  private enqueueRawPacketWords(packetWords8: Uint32Array, wordOffset = 0): boolean {
+  private flushStagedBatch(simTick: number): number {
+    if (this.freeTop === 0 || this.stagedCount === 0) {
+      return 0;
+    }
+    this.freeTop--;
+    const buf = this.freePool[this.freeTop]!;
+    const outU32 = this.freePoolViews[this.freeTop]!;
+    this.freePool[this.freeTop] = null;
+    this.freePoolViews[this.freeTop] = null;
+
+    const count = this.stagedCount;
+    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packetCount >>> 2] = count;
+    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.magic >>> 2] = AUDIO_SPSC_MAGIC;
+    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.simTick >>> 2] = simTick >>> 0;
+    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2] = 0;
+
+    const pktWordStart = AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packets >>> 2;
+    const totalWords = count * AUDIO_COMMAND_PACKET_U32_WORDS;
+    const src = this.localStagingU32;
+    for (let w = 0; w < totalWords; w++) {
+      outU32[pktWordStart + w] = src[pktWordStart + w]!;
+    }
+
+    try {
+      this.port.postMessage(buf, [buf]);
+      this.stagedCount = 0;
+      this.quietFlushesSinceSend = 0;
+      this.needsTelemetryHeartbeat = true;
+      return count;
+    } catch {
+      // Restore non-detached buffer to the pool so closed/failing ports never shrink capacity
+      if (
+        buf.byteLength === AUDIO_TRANSFER_BATCH_TOTAL_BYTES &&
+        this.freeTop < AUDIO_TRANSFER_POOL_BUFFERS
+      ) {
+        this.freePool[this.freeTop] = buf;
+        this.freePoolViews[this.freeTop] = outU32;
+        this.freeTop++;
+      }
+      return 0;
+    }
+  }
+
+  private enqueueRawPacketWords(
+    packetWords8: Uint32Array,
+    wordOffset = 0,
+    countDropOnFull = true,
+  ): boolean {
     if (this.stagedCount >= AUDIO_TRANSFER_BATCH_CAPACITY) {
-      // Attempt immediate mid-frame flush preserving `lastSimTick` if a pool buffer is available
+      // Attempt immediate mid-frame flush preserving `lastSimTick` without re-entering `replayTo`
       if (this.freeTop > 0) {
-        this.flush(this.lastSimTick);
+        this.flushStagedBatch(this.lastSimTick);
       }
       if (this.stagedCount >= AUDIO_TRANSFER_BATCH_CAPACITY) {
-        this.droppedPackets++;
+        if (countDropOnFull) {
+          this.droppedPackets++;
+        }
         return false;
       }
     }
@@ -671,6 +888,7 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
     dst[dstBase + 6] = packetWords8[wordOffset + 6]!;
     dst[dstBase + 7] = packetWords8[wordOffset + 7]!;
     this.stagedCount++;
+    this.coalescer.observeSentPacket(packetWords8, wordOffset);
     return true;
   }
 
@@ -720,10 +938,24 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
 
   public flush(simTick = this.lastSimTick): number {
     this.lastSimTick = simTick >>> 0;
+    let replayAutoFlushed = 0;
+    if (!this.suspended && this.coalescer.hasPendingReplay()) {
+      const prevStaged = this.stagedCount;
+      this.coalescer.replayTo((words, off = 0) => {
+        if (this.stagedCount >= AUDIO_TRANSFER_BATCH_CAPACITY && this.freeTop > 0) {
+          replayAutoFlushed += this.flushStagedBatch(this.lastSimTick);
+        }
+        return this.enqueueRawPacketWords(words, off, false);
+      });
+      void prevStaged;
+    }
     if (this.freeTop === 0) {
-      return 0;
+      return replayAutoFlushed;
     }
     if (this.stagedCount === 0) {
+      if (replayAutoFlushed > 0) {
+        return replayAutoFlushed;
+      }
       // During quiet passages while voices/streams are active, periodically recycle a 0-packet
       // probe buffer (~4 Hz at 60 Hz sim tick) so telemetry and streamRefillMask stay live.
       if (this.suspended || !this.needsTelemetryHeartbeat) {
@@ -757,43 +989,7 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
       }
       return 0;
     }
-    this.freeTop--;
-    const buf = this.freePool[this.freeTop]!;
-    const outU32 = this.freePoolViews[this.freeTop]!;
-    this.freePool[this.freeTop] = null;
-    this.freePoolViews[this.freeTop] = null;
-
-    const count = this.stagedCount;
-    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packetCount >>> 2] = count;
-    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.magic >>> 2] = AUDIO_SPSC_MAGIC;
-    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.simTick >>> 2] = this.lastSimTick;
-    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2] = 0;
-
-    const pktWordStart = AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packets >>> 2;
-    const totalWords = count * AUDIO_COMMAND_PACKET_U32_WORDS;
-    const src = this.localStagingU32;
-    for (let w = 0; w < totalWords; w++) {
-      outU32[pktWordStart + w] = src[pktWordStart + w]!;
-    }
-
-    try {
-      this.port.postMessage(buf, [buf]);
-      this.stagedCount = 0;
-      this.quietFlushesSinceSend = 0;
-      this.needsTelemetryHeartbeat = true;
-      return count;
-    } catch {
-      // Restore non-detached buffer to the pool so closed/failing ports never shrink capacity
-      if (
-        buf.byteLength === AUDIO_TRANSFER_BATCH_TOTAL_BYTES &&
-        this.freeTop < AUDIO_TRANSFER_POOL_BUFFERS
-      ) {
-        this.freePool[this.freeTop] = buf;
-        this.freePoolViews[this.freeTop] = outU32;
-        this.freeTop++;
-      }
-      return 0;
-    }
+    return replayAutoFlushed + this.flushStagedBatch(this.lastSimTick);
   }
 
   public readTelemetry(

@@ -89,6 +89,9 @@ impl SvfLowPassBatch4 {
 
     #[inline(always)]
     pub fn set_target_log2_fc(&mut self, lane: usize, log2_fc: f32) {
+        if !log2_fc.is_finite() {
+            return;
+        }
         self.log2_fc_target[lane] = log2_fc;
         if (log2_fc - self.log2_fc_curr[lane]).abs() > LOG2_FC_SNAP_EPS {
             self.coeffs_dirty[lane] = 1;
