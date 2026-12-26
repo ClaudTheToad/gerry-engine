@@ -2,6 +2,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  AUDIO_BUS_COUNT,
+  AUDIO_BUS_MASTER,
   AUDIO_COMMAND_PACKET_BYTES,
   AUDIO_FMT_IMA_ADPCM,
   AUDIO_FMT_PCM_F32,
@@ -13,6 +15,7 @@ import {
   AUDIO_SPSC_MAGIC,
   AUDIO_SPSC_MASK,
   AUDIO_SPSC_TOTAL_BYTES,
+  AUDIO_SPSC_U32_INDEX,
   AUDIO_TRANSFER_BATCH_BYTE_OFFSETS,
   AUDIO_TRANSFER_BATCH_CAPACITY,
   AUDIO_TRANSFER_BATCH_HEADER_BYTES,
@@ -20,6 +23,7 @@ import {
   AUDIO_TRANSFER_POOL_BUFFERS,
   AUDIO_WASM_MEMORY_BYTES,
   AUDIO_WASM_MEMORY_PAGES,
+  AudioBusId,
   AudioOpcode,
   AudioSampleFormat,
   INPUT_BYTE_OFFSETS,
@@ -39,6 +43,14 @@ import {
   RENDER_WEBGL2_TEX_WIDTH,
   SIM_WASM_MEMORY_BYTES,
   SIM_WASM_MEMORY_PAGES,
+  STATIC_BOX_COLLIDER_BYTE_OFFSETS,
+  STATIC_BOX_COLLIDER_DESC_ALIGN,
+  STATIC_BOX_COLLIDER_DESC_FLOATS,
+  STATIC_BOX_COLLIDER_DESC_SIZE,
+  STATIC_MAT_FLOOR,
+  STATIC_MAT_OCCLUSION_WALL,
+  STATIC_MAT_PILLAR,
+  STATIC_SCENE_BOX_COUNT,
   createInputBufferViews,
   decodeQ24_8,
   decodeSnorm16,
@@ -118,6 +130,19 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       posScale: 0,
       rotQuat: 16,
     });
+
+    expect(STATIC_SCENE_BOX_COUNT).toBe(24);
+    expect(STATIC_BOX_COLLIDER_DESC_SIZE).toBe(32);
+    expect(STATIC_BOX_COLLIDER_DESC_ALIGN).toBe(16);
+    expect(STATIC_BOX_COLLIDER_DESC_FLOATS).toBe(8);
+    expect(STATIC_MAT_FLOOR).toBe(0);
+    expect(STATIC_MAT_PILLAR).toBe(1);
+    expect(STATIC_MAT_OCCLUSION_WALL).toBe(2);
+    expect(STATIC_BOX_COLLIDER_BYTE_OFFSETS).toEqual({
+      center: 0,
+      halfExtents: 12,
+      meta: 24,
+    });
   });
 
   it('matches AudioSpscRingBuffer (65,792B), Mode B Transferable Pool (4 x 4,160B), and AudioCommandPacket (32B)', () => {
@@ -129,23 +154,41 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(AUDIO_WASM_MEMORY_PAGES).toBe(1024);
     expect(AUDIO_WASM_MEMORY_BYTES).toBe(67_108_864);
 
+    expect(AUDIO_BUS_COUNT).toBe(5);
+    expect(AUDIO_BUS_MASTER).toBe(5);
+    expect(AudioBusId.Master).toBe(5);
+
     expect(AUDIO_SPSC_BYTE_OFFSETS).toEqual({
       producerLine: 0,
       head: 0,
       capacityMask: 4,
       magic: 8,
       droppedPackets: 12,
-      consumerLine: 64,
-      tail: 64,
-      telemetryLine: 128,
-      activeVoices: 128,
-      quantumUsQ8: 132,
-      peakLBits: 136,
-      peakRBits: 140,
-      underrunCount: 144,
-      streamRefillMask: 148,
-      appleL2Guard: 192,
+      appleL2Guard: 64,
+      consumerLine: 128,
+      tail: 128,
+      telemetryLine: 192,
+      activeVoices: 192,
+      quantumUsQ8: 196,
+      peakLBits: 200,
+      peakRBits: 204,
+      underrunCount: 208,
+      streamRefillMask: 212,
       slots: 256,
+    });
+    expect(AUDIO_SPSC_U32_INDEX).toEqual({
+      head: 0,
+      capacityMask: 1,
+      magic: 2,
+      droppedPackets: 3,
+      tail: 32,
+      activeVoices: 48,
+      quantumUsQ8: 49,
+      peakLBits: 50,
+      peakRBits: 51,
+      underrunCount: 52,
+      streamRefillMask: 53,
+      slotsBase: 64,
     });
 
     expect(AUDIO_TRANSFER_POOL_BUFFERS).toBe(4);
@@ -174,9 +217,13 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(encodeQ24_8(-1e12)).toBe(-2147483648);
     expect(encodeQ24_8(Number.NaN)).toBe(0);
 
-    const buf = new ArrayBuffer(64);
-    expect(() => createInputBufferViews(buf, -8)).toThrow(RangeError);
+    const buf = new ArrayBuffer(128);
+    expect(() => createInputBufferViews(buf, -64)).toThrow(RangeError);
     expect(() => createInputBufferViews(buf, 4)).toThrow(RangeError);
+    expect(() => createInputBufferViews(buf, 8)).toThrow(RangeError);
+    expect(() => createInputBufferViews(buf, Number.NaN)).toThrow(RangeError);
+    const aligned64 = createInputBufferViews(buf, 64);
+    expect(aligned64.byteOffset).toBe(64);
     const views = createInputBufferViews(buf);
     views.i32[INPUT_I32_INDEX.gamepadAxesWord0] = packI16PairLE(
       encodeSnorm16(-1.0),

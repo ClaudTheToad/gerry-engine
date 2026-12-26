@@ -64,6 +64,17 @@ fn verify_render_abi_byte_exact_layout() {
     assert_eq!(align_of::<RenderInstanceRecord>(), 16);
     assert_eq!(offset_of!(RenderInstanceRecord, pos_scale), 0);
     assert_eq!(offset_of!(RenderInstanceRecord, rot_quat), 16);
+
+    assert_eq!(STATIC_SCENE_BOX_COUNT, 24);
+    assert_eq!(STATIC_BOX_COLLIDER_DESC_FLOATS, 8);
+    assert_eq!(STATIC_MAT_FLOOR, 0.0);
+    assert_eq!(STATIC_MAT_PILLAR, 1.0);
+    assert_eq!(STATIC_MAT_OCCLUSION_WALL, 2.0);
+    assert_eq!(size_of::<StaticBoxColliderDesc>(), 32);
+    assert_eq!(align_of::<StaticBoxColliderDesc>(), 16);
+    assert_eq!(offset_of!(StaticBoxColliderDesc, center), 0);
+    assert_eq!(offset_of!(StaticBoxColliderDesc, half_extents), 12);
+    assert_eq!(offset_of!(StaticBoxColliderDesc, meta), 24);
 }
 
 #[test]
@@ -122,7 +133,9 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
     );
     assert_eq!(8 + offset_of!(AudioAssetCommitPayload, _reserved), 30);
 
-    // 65,792-byte AudioSpscRingBuffer
+    // 65,792-byte AudioSpscRingBuffer (128B Apple Silicon / L2 spatial prefetcher separation)
+    assert_eq!(AUDIO_BUS_COUNT, 5);
+    assert_eq!(AUDIO_BUS_MASTER, 5);
     assert_eq!(size_of::<AudioSpscRingBuffer>(), 65_792);
     assert_eq!(align_of::<AudioSpscRingBuffer>(), 64);
     assert_eq!(offset_of!(AudioSpscRingBuffer, producer), 0);
@@ -130,19 +143,19 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
     assert_eq!(offset_of!(SpscProducerLine, capacity_mask), 4);
     assert_eq!(offset_of!(SpscProducerLine, magic), 8);
     assert_eq!(offset_of!(SpscProducerLine, dropped_packets), 12);
-    assert_eq!(offset_of!(AudioSpscRingBuffer, consumer), 64);
-    assert_eq!(64 + offset_of!(SpscConsumerLine, tail), 64);
-    assert_eq!(offset_of!(AudioSpscRingBuffer, telemetry), 128);
-    assert_eq!(128 + offset_of!(AudioTelemetryLine, active_voices), 128);
-    assert_eq!(128 + offset_of!(AudioTelemetryLine, quantum_us_q8), 132);
-    assert_eq!(128 + offset_of!(AudioTelemetryLine, peak_l_bits), 136);
-    assert_eq!(128 + offset_of!(AudioTelemetryLine, peak_r_bits), 140);
-    assert_eq!(128 + offset_of!(AudioTelemetryLine, underrun_count), 144);
+    assert_eq!(offset_of!(AudioSpscRingBuffer, _apple_l2_guard), 64);
+    assert_eq!(offset_of!(AudioSpscRingBuffer, consumer), 128);
+    assert_eq!(128 + offset_of!(SpscConsumerLine, tail), 128);
+    assert_eq!(offset_of!(AudioSpscRingBuffer, telemetry), 192);
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, active_voices), 192);
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, quantum_us_q8), 196);
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, peak_l_bits), 200);
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, peak_r_bits), 204);
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, underrun_count), 208);
     assert_eq!(
-        128 + offset_of!(AudioTelemetryLine, stream_refill_mask),
-        148
+        192 + offset_of!(AudioTelemetryLine, stream_refill_mask),
+        212
     );
-    assert_eq!(offset_of!(AudioSpscRingBuffer, _apple_l2_guard), 192);
     assert_eq!(offset_of!(AudioSpscRingBuffer, slots), 256);
 
     // Mode B 4,160-byte Transferable Batch Buffer
@@ -187,6 +200,9 @@ fn verify_pod_zeroable_and_strict_bss_zeroed_constructors() {
         .iter()
         .all(|&b| b == 0));
     assert!(bytemuck::bytes_of(&RenderInstanceRecord::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&StaticBoxColliderDesc::zeroed())
         .iter()
         .all(|&b| b == 0));
     assert!(bytemuck::bytes_of(&AudioVoiceSpatialPayload::zeroed())

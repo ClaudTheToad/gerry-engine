@@ -54,19 +54,24 @@ pub const AUDIO_OP_STOP_VOICE: u8 = 5;
 pub const AUDIO_OP_SET_BUS_GAIN: u8 = 6;
 pub const AUDIO_OP_COMMIT_ASSET: u8 = 7;
 
-// Priority Mixing Bus IDs (0..=4) stored in `bus_and_flags` bits `0..2`.
+// Priority Mixing Bus IDs (`0..=4`) stored in `bus_and_flags` bits `0..2`.
+/// Number of voice priority mixing buses (`0..=4`: Dialogue, Critical, Combat, Music, Ambience).
+pub const AUDIO_BUS_COUNT: usize = 5;
 pub const AUDIO_BUS_DIALOGUE: u8 = 0;
 pub const AUDIO_BUS_CRITICAL: u8 = 1;
 pub const AUDIO_BUS_COMBAT: u8 = 2;
 pub const AUDIO_BUS_MUSIC: u8 = 3;
 pub const AUDIO_BUS_AMBIENCE: u8 = 4;
+/// Master gain control target (`5`) accepted by `AUDIO_OP_SET_BUS_GAIN` to scale all mix buses.
+pub const AUDIO_BUS_MASTER: u8 = 5;
 
 // Sample format nibbles in `AudioAssetCommitPayload::encoding_and_channels` (`bits 4..7`).
 pub const AUDIO_FMT_PCM_F32: u8 = 0;
 pub const AUDIO_FMT_PCM_I16: u8 = 1;
 pub const AUDIO_FMT_IMA_ADPCM: u8 = 2;
 
-/// Packs `bus_id` (`0..=5`), `priority_tier` (`0..=5`), `looping`, and `spatial_3d` into `bus_and_flags`.
+/// Packs `bus_id` (`0..=4` voice mix buses, or `5` = `AUDIO_BUS_MASTER` for `AUDIO_OP_SET_BUS_GAIN`),
+/// `priority_tier` (`0..=5`), `looping`, and `spatial_3d` into `bus_and_flags`.
 #[inline]
 pub const fn pack_bus_and_flags(
     bus_id: u8,
@@ -225,38 +230,42 @@ pub struct SpscProducerLine {
 const _: () = assert!(core::mem::size_of::<SpscProducerLine>() == 64);
 const _: () = assert!(core::mem::align_of::<SpscProducerLine>() == 64);
 
-/// Cache line 1 (`64..128` inside `AudioSpscRingBuffer`): Owned by Consumer (`AudioWorklet`).
+/// Cache line 2 (`128..192` inside `AudioSpscRingBuffer`): Owned by Consumer (`AudioWorklet`).
+///
+/// Separated from `SpscProducerLine` (`0..64`) by `_apple_l2_guard` (`64..128`) so producer and
+/// consumer never share a 128-byte Apple Silicon cache line or Intel L2 spatial prefetcher pair.
 #[repr(C, align(64))]
 pub struct SpscConsumerLine {
-    /// Offset `64..68` (local `0..4`): Monotonic read index (Consumer `Release` store).
+    /// Offset `128..132` (local `0..4`): Monotonic read index (Consumer `Release` store).
     pub tail: AtomicU32,
-    /// Offset `68..128` (local `4..64`): Cache-line isolation padding.
+    /// Offset `132..192` (local `4..64`): Cache-line isolation padding.
     pub _pad1: [u8; 60],
 }
 
 const _: () = assert!(core::mem::size_of::<SpscConsumerLine>() == 64);
 const _: () = assert!(core::mem::align_of::<SpscConsumerLine>() == 64);
 
-/// Cache line 2 (`128..192` inside `AudioSpscRingBuffer`): Worklet -> UI/Engine telemetry.
+/// Cache line 3 (`192..256` inside `AudioSpscRingBuffer`): Worklet -> UI/Engine telemetry.
 ///
 /// Uses `AtomicU32` fields to match concurrent `Atomics.load`/`Atomics.store` across
-/// `SharedArrayBuffer` without Rust data races.
+/// `SharedArrayBuffer` without Rust data races. Co-located in the consumer-written 128B block
+/// (`128..256`) alongside `SpscConsumerLine` so Engine Worker writes (`0..64`) never false-share.
 #[repr(C, align(64))]
 #[derive(Debug)]
 pub struct AudioTelemetryLine {
-    /// Offset `128..132` (local `0..4`): Active mixed voices (`0..=64`).
+    /// Offset `192..196` (local `0..4`): Active mixed voices (`0..=64`).
     pub active_voices: AtomicU32,
-    /// Offset `132..136` (local `4..8`): Last quantum DSP duration in Q24.8 microseconds.
+    /// Offset `196..200` (local `4..8`): Last quantum DSP duration in Q24.8 microseconds.
     pub quantum_us_q8: AtomicU32,
-    /// Offset `136..140` (local `8..12`): Left master peak (`f32::to_bits`).
+    /// Offset `200..204` (local `8..12`): Left master peak (`f32::to_bits`).
     pub peak_l_bits: AtomicU32,
-    /// Offset `140..144` (local `12..16`): Right master peak (`f32::to_bits`).
+    /// Offset `204..208` (local `12..16`): Right master peak (`f32::to_bits`).
     pub peak_r_bits: AtomicU32,
-    /// Offset `144..148` (local `16..20`): Cumulative ring/stream underrun counter.
+    /// Offset `208..212` (local `16..20`): Cumulative ring/stream underrun counter.
     pub underrun_count: AtomicU32,
-    /// Offset `148..152` (local `20..24`): Bitmask of streaming slots requesting chunk refill.
+    /// Offset `212..216` (local `20..24`): Bitmask of streaming slots requesting chunk refill.
     pub stream_refill_mask: AtomicU32,
-    /// Offset `152..192` (local `24..64`): Cache-line isolation padding.
+    /// Offset `216..256` (local `24..64`): Cache-line isolation padding.
     pub _pad2: [u8; 40],
 }
 
@@ -349,16 +358,19 @@ impl Default for AudioTelemetryLine {
 }
 
 /// Complete `65,792`-byte (`256 B` 4-line header + `2048 * 32 B` slots) Audio SPSC Ring Buffer.
+///
+/// Header layout enforces full 128-byte Apple Silicon / Intel L2 spatial prefetcher isolation
+/// between Producer (`0..64`, Engine Worker) and Consumer/Telemetry (`128..256`, AudioWorklet).
 #[repr(C, align(64))]
 pub struct AudioSpscRingBuffer {
-    /// Bytes `0..64`: Producer-owned cache line.
+    /// Bytes `0..64`: Producer-owned cache line (Engine Worker writes `head` & `dropped_packets`).
     pub producer: SpscProducerLine,
-    /// Bytes `64..128`: Consumer-owned cache line.
-    pub consumer: SpscConsumerLine,
-    /// Bytes `128..192`: Worklet-published telemetry line.
-    pub telemetry: AudioTelemetryLine,
-    /// Bytes `192..256`: Apple Silicon M-series 128B L2 spatial prefetcher false-sharing guard.
+    /// Bytes `64..128`: Apple Silicon M-series 128B / Intel L2 spatial prefetcher false-sharing guard.
     pub _apple_l2_guard: [u8; 64],
+    /// Bytes `128..192`: Consumer-owned cache line (`AudioWorklet` writes `tail`).
+    pub consumer: SpscConsumerLine,
+    /// Bytes `192..256`: Worklet-published telemetry line (`AudioWorklet` writes metrics).
+    pub telemetry: AudioTelemetryLine,
     /// Bytes `256..65792`: `2048` fixed 32-byte command packet slots.
     pub slots: [AudioCommandPacket; AUDIO_SPSC_CAPACITY],
 }

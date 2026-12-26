@@ -9,9 +9,9 @@ export const INPUT_FRAME_STATE_ALIGN = 64 as const;
 
 export const INPUT_FIXED_SHIFT = 8 as const;
 export const INPUT_FIXED_SCALE = 256 as const;
-export const INPUT_FIXED_INV_SCALE = 1 / 256;
+export const INPUT_FIXED_INV_SCALE = 1 / INPUT_FIXED_SCALE;
 export const GAMEPAD_SNORM16_SCALE = 32767 as const;
-export const GAMEPAD_SNORM16_INV_SCALE = 1 / 32767;
+export const GAMEPAD_SNORM16_INV_SCALE = 1 / GAMEPAD_SNORM16_SCALE;
 
 export const INPUT_STATUS_POINTER_LOCKED = 0x00000001 as const;
 export const INPUT_STATUS_UNADJUSTED_MOVEMENT = 0x00000002 as const;
@@ -104,9 +104,13 @@ export function createInputBufferViews(
   buffer: ArrayBufferLike,
   byteOffset = 0,
 ): InputBufferViews {
-  if (byteOffset < 0 || byteOffset % 8 !== 0) {
+  if (
+    !Number.isSafeInteger(byteOffset) ||
+    byteOffset < 0 ||
+    byteOffset % INPUT_FRAME_STATE_ALIGN !== 0
+  ) {
     throw new RangeError(
-      `InputFrameState byteOffset (${byteOffset}) must be non-negative and 8-byte aligned`,
+      `InputFrameState byteOffset (${byteOffset}) must be a non-negative integer and ${INPUT_FRAME_STATE_ALIGN}-byte aligned`,
     );
   }
   return {
@@ -152,7 +156,7 @@ export function packI16PairLE(lo16: number, hi16: number): number {
 }
 
 // ============================================================================
-// 2. RENDER BOUNDARY ABI (`RenderFrameHeader`, `RenderBucketDescriptor`, `RenderInstanceRecord`)
+// 2. RENDER BOUNDARY ABI (`RenderFrameHeader`, `RenderBucketDescriptor`, `RenderInstanceRecord`, `StaticBoxColliderDesc`)
 // ============================================================================
 export const RENDER_FRAME_MAGIC = 0x33454e47 as const;
 export const RENDER_MAX_INSTANCES = 65536 as const;
@@ -194,6 +198,19 @@ export const RENDER_INSTANCE_BYTE_OFFSETS = {
   rotQuat: 16,
 } as const;
 
+export const STATIC_SCENE_BOX_COUNT = 24 as const;
+export const STATIC_BOX_COLLIDER_DESC_SIZE = 32 as const;
+export const STATIC_BOX_COLLIDER_DESC_ALIGN = 16 as const;
+export const STATIC_BOX_COLLIDER_DESC_FLOATS = 8 as const;
+export const STATIC_MAT_FLOOR = 0 as const;
+export const STATIC_MAT_PILLAR = 1 as const;
+export const STATIC_MAT_OCCLUSION_WALL = 2 as const;
+export const STATIC_BOX_COLLIDER_BYTE_OFFSETS = {
+  center: 0,
+  halfExtents: 12,
+  meta: 24,
+} as const;
+
 // ============================================================================
 // 3. AUDIO BOUNDARY ABI (`AudioSpscRingBuffer`, `AudioTransferBatchBuffer`, `AudioCommandPacket`)
 // ============================================================================
@@ -224,12 +241,16 @@ export const AudioOpcode = {
   CommitAsset: 7,
 } as const;
 
+export const AUDIO_BUS_COUNT = 5 as const;
+export const AUDIO_BUS_MASTER = 5 as const;
+
 export const AudioBusId = {
   Dialogue: 0,
   Critical: 1,
   Combat: 2,
   Music: 3,
   Ambience: 4,
+  Master: 5,
 } as const;
 
 export const AUDIO_FMT_PCM_F32 = 0 as const;
@@ -248,16 +269,16 @@ export const AUDIO_SPSC_BYTE_OFFSETS = {
   capacityMask: 4,
   magic: 8,
   droppedPackets: 12,
-  consumerLine: 64,
-  tail: 64,
-  telemetryLine: 128,
-  activeVoices: 128,
-  quantumUsQ8: 132,
-  peakLBits: 136,
-  peakRBits: 140,
-  underrunCount: 144,
-  streamRefillMask: 148,
-  appleL2Guard: 192,
+  appleL2Guard: 64,
+  consumerLine: 128,
+  tail: 128,
+  telemetryLine: 192,
+  activeVoices: 192,
+  quantumUsQ8: 196,
+  peakLBits: 200,
+  peakRBits: 204,
+  underrunCount: 208,
+  streamRefillMask: 212,
   slots: 256,
 } as const;
 
@@ -266,13 +287,13 @@ export const AUDIO_SPSC_U32_INDEX = {
   capacityMask: 1,
   magic: 2,
   droppedPackets: 3,
-  tail: 16,
-  activeVoices: 32,
-  quantumUsQ8: 33,
-  peakLBits: 34,
-  peakRBits: 35,
-  underrunCount: 36,
-  streamRefillMask: 37,
+  tail: 32,
+  activeVoices: 48,
+  quantumUsQ8: 49,
+  peakLBits: 50,
+  peakRBits: 51,
+  underrunCount: 52,
+  streamRefillMask: 53,
   slotsBase: 64,
 } as const;
 

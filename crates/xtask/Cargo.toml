@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
+publish = false
 description = "Workspace ABI TypeScript codegen & zero-glue Wasm build orchestrator"
 
 [dependencies]

@@ -188,3 +188,55 @@ impl Default for RenderInstanceRecord {
         Self::identity()
     }
 }
+
+/// Canonical static architectural box collider count shared between `engine-sim` and `@3engine/renderer-webgpu`:
+/// 1 floor (`400m x 2m x 400m`) + 16 radial acoustic pillars + 7 acoustic occlusion chamber slabs = `24`.
+pub const STATIC_SCENE_BOX_COUNT: usize = 24;
+
+/// `f32` scalar count per `StaticBoxColliderDesc` (`8` floats = `32 B`).
+pub const STATIC_BOX_COLLIDER_DESC_FLOATS: usize = 8;
+
+// Static architecture material tags stored in `StaticBoxColliderDesc::meta[0]`.
+pub const STATIC_MAT_FLOOR: f32 = 0.0;
+pub const STATIC_MAT_PILLAR: f32 = 1.0;
+pub const STATIC_MAT_OCCLUSION_WALL: f32 = 2.0;
+
+/// Exact 32-byte (`8 * f32`) exported static architecture box descriptor layout-compatible
+/// with `@3engine/renderer-webgpu` `StaticArchitectureBuilder.buildFromWasmBoxes(mem, ptr, 24, 8)`:
+/// `[cx, cy, cz, hx, hy, hz, material_tag, acoustic_absorption]`.
+#[repr(C, align(16))]
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+pub struct StaticBoxColliderDesc {
+    /// Offset `0..12`: World-space box center `[center_x, center_y, center_z]`.
+    pub center: [f32; 3],
+    /// Offset `12..24`: Half-extents `[half_x, half_y, half_z]`.
+    pub half_extents: [f32; 3],
+    /// Offset `24..32`: `[material_tag_f32, acoustic_absorption_0_to_1]`.
+    pub meta: [f32; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<StaticBoxColliderDesc>() == 32);
+const _: () = assert!(core::mem::align_of::<StaticBoxColliderDesc>() == 16);
+
+impl StaticBoxColliderDesc {
+    pub const SIZE: usize = 32;
+    pub const ALIGN: usize = 16;
+    pub const FLOATS: usize = STATIC_BOX_COLLIDER_DESC_FLOATS;
+
+    /// Strictly all-zero bit pattern so static `STATIC_BOXES` resides in `.bss` (`SHT_NOBITS`).
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            center: [0.0; 3],
+            half_extents: [0.0; 3],
+            meta: [0.0; 2],
+        }
+    }
+}
+
+impl Default for StaticBoxColliderDesc {
+    #[inline]
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
