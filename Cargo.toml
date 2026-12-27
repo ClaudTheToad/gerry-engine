@@ -24,7 +24,7 @@ rapier3d = { version = "0.36.1", default-features = false, features = ["dim3", "
 parry3d = { version = "0.31.1", default-features = false, features = ["required-features", "std"] }
 rapier2d = { version = "0.36.1", default-features = false, features = ["dim2", "f32", "std"] }
 parry2d = { version = "0.31.1", default-features = false, features = ["required-features", "std"] }
-glam = { version = "0.33", default-features = false, features = ["std"] }
+glam = { version = "0.34", default-features = false, features = ["std"] }
 bytemuck = { version = "1.25.2", default-features = false, features = ["derive", "min_const_generics"] }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 
