@@ -1,10 +1,41 @@
+export type CookerCommand =
+  | 'help'
+  | 'self-test'
+  | 'inspect-ktx2'
+  | 'cook-ktx2'
+  | 'cook-gltf'
+  | 'cook-collision'
+  | 'cook-vat'
+  | 'inspect-vat'
+  | null;
+
 export interface ParsedCookerArgs {
-  command: 'help' | 'self-test' | 'inspect-ktx2' | 'cook-ktx2' | 'cook-gltf' | null;
+  command: CookerCommand;
   positionals: string[];
   mode: string | undefined;
   colorspace: string | undefined;
   normalMap: boolean;
   root: string | undefined;
+  dim?: number | undefined;
+  profile?: string | undefined;
+  ppm?: number | undefined;
+  ldtkMap?: string | undefined;
+  materials?: string | undefined;
+  collisionLayer?: string | undefined;
+  check?: boolean | undefined;
+  clips?: string | undefined;
+  fps?: string | undefined;
+  maxVerts?: number | undefined;
+  budget?: string | undefined;
+  normals?: string | undefined;
+  precision?: string | undefined;
+  supercompression?: string | undefined;
+  rootMotion?: string | undefined;
+  events?: string[] | undefined;
+  lodMesh?: string | undefined;
+  emitRust?: string | undefined;
+  forceLoop?: boolean | undefined;
+  jsonOnly?: boolean | undefined;
 }
 
 export interface Ktx2InspectionResult {
@@ -17,6 +48,29 @@ export interface Ktx2InspectionResult {
   fileBytes: number;
 }
 
+export interface GcolSelfTestSummary {
+  status: 'ok';
+  shapes: number;
+  boxes: number;
+  hulls: number;
+  trimeshes: number;
+  tris: number;
+  totalBytes: number;
+  hash: string;
+}
+
+export interface VatSelfTestSummary {
+  status: 'ok';
+  fixtureBytes: number;
+  vertexCount: number;
+  clips: number;
+  totalFrames: number;
+  cullRadius: number;
+  clipTableHash: string;
+  supercompression: string;
+  maxRoundtripErrorMm: number;
+}
+
 export interface MeshoptSelfTestSummary {
   status: 'ok';
   vertices: number;
@@ -26,6 +80,8 @@ export interface MeshoptSelfTestSummary {
   rawFloatBytes: number;
   cookedMeshoptBytes: number;
   compressionRatio: number;
+  gcol: GcolSelfTestSummary;
+  vat: VatSelfTestSummary;
 }
 
 export interface CookKtx2Options {
@@ -37,6 +93,110 @@ export interface CookKtx2Options {
 
 export interface CookGltfOptions {
   root?: string;
+}
+
+export interface CookCollisionCliOptions {
+  dim?: number;
+  profile?: string;
+  ppm?: number;
+  ldtkMap?: string;
+  materials?: string;
+  collisionLayer?: string;
+  check?: boolean;
+  root?: string;
+}
+
+export interface CookCollisionCliResult {
+  status: 'ok';
+  checked: boolean;
+  outPath: string;
+  manifestPath: string;
+  hash: string;
+  dim: number;
+  profile: string;
+  counts: {
+    shapes: number;
+    boxes: number;
+    trimeshes: number;
+    hulls: number;
+    convexPolys2D: number;
+    polylines2D: number;
+    tris: number;
+    verts: number;
+    indices: number;
+    materials: number;
+  };
+  warnings: string[];
+}
+
+export interface CookVatCliOptions {
+  clips?: string;
+  fps?: string;
+  maxVerts?: number;
+  budget?: string;
+  normals?: string;
+  precision?: string;
+  supercompression?: string;
+  rootMotion?: string;
+  events?: string[];
+  lodMesh?: string;
+  emitRust?: string;
+  forceLoop?: boolean;
+  jsonOnly?: boolean;
+  check?: boolean;
+  root?: string;
+}
+
+export interface CookVatCliResult {
+  status: 'ok';
+  checked: boolean;
+  jsonPath: string;
+  mesh: {
+    file: string;
+    vertexCount: number;
+    triangleCount: number;
+    bindBounds: [[number, number, number], [number, number, number]];
+    cullRadius: number;
+  };
+  clipTableHash: string;
+  clips: number;
+  payloadSha256: {
+    pos: string;
+    nrm?: string;
+  };
+  warnings: string[];
+}
+
+export interface InspectVatResult {
+  schema: string;
+  mesh: {
+    file: string;
+    vertexCount: number;
+    triangleCount: number;
+    bindBounds: [[number, number, number], [number, number, number]];
+    cullRadius: number;
+  };
+  clipTableHash: string;
+  clips: Array<{
+    id: number;
+    name: string;
+    fps: number;
+    firstFrame: number;
+    frameCount: number;
+    durationSec: number;
+    loop: boolean;
+    hold: boolean;
+    rootMotion: string;
+    strideMeters: number;
+    speedMps: number;
+    rootDisplacement: [number, number, number];
+    events: Array<{ name: string; phase: number }>;
+    seamErrorMm: number;
+  }>;
+  textures: {
+    position: Record<string, unknown>;
+    normal: Record<string, unknown> | null;
+  };
 }
 
 export function printHelp(): void;
@@ -65,5 +225,19 @@ export function cookGltfExternal(
   outFileRaw: string,
   options?: CookGltfOptions,
 ): void;
+export function cookCollisionCli(
+  inFileRaw: string,
+  outFileRaw: string,
+  options?: CookCollisionCliOptions,
+): Promise<CookCollisionCliResult>;
+export function cookVatCli(
+  inFileRaw: string,
+  outPrefixRaw: string,
+  options?: CookVatCliOptions,
+): Promise<CookVatCliResult>;
+export function inspectVatCli(
+  vatJsonRaw: string,
+  options?: { root?: string },
+): Promise<InspectVatResult>;
 export function parseCliArgs(argv: string[]): ParsedCookerArgs;
 export function main(argv?: string[]): Promise<void>;
