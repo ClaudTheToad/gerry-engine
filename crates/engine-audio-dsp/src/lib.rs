@@ -1858,10 +1858,10 @@ mod tests {
             bank.init(sr);
             let mut min_dc_db = f32::MAX;
             let mut max_dc_db = f32::MIN;
-            for bin in 0..crate::spatial::HRTF_TOTAL_BINS {
-                for ear in 0..2 {
+            for bin_targets in &bank.targets {
+                for ear_target in bin_targets {
                     // For Cytomic Bell SVF, exact DC gain is 1.0, so overall DC gain == lf_norm!
-                    let dc_db = 20.0 * bank.targets[bin][ear].lf_norm.log10();
+                    let dc_db = 20.0 * ear_target.lf_norm.log10();
                     min_dc_db = min_dc_db.min(dc_db);
                     max_dc_db = max_dc_db.max(dc_db);
                 }
@@ -2056,11 +2056,8 @@ mod tests {
                 eng.voice_id_to_slot[999], 0,
                 "Lower priority_tier=2 voice must NOT steal any priority_tier=5 voice!"
             );
-            for id in 1..=64 {
-                assert_ne!(
-                    eng.voice_id_to_slot[id], 0,
-                    "High-priority voice {id} must remain intact"
-                );
+            for (id, &slot) in eng.voice_id_to_slot.iter().enumerate().take(65).skip(1) {
+                assert_ne!(slot, 0, "High-priority voice {id} must remain intact");
             }
         }
     }
