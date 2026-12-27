@@ -11,6 +11,10 @@ use core::ptr::NonNull;
 pub const FRAME_ARENA_BYTES: usize = 256 * 1024;
 const CACHE_LINE_ALIGN: usize = 64;
 
+/// O(1) rewind checkpoint inside [`FrameBumpArena`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ArenaMark(usize);
+
 /// 64-byte cache-line aligned backing slab for `FrameBumpArena`.
 #[repr(C, align(64))]
 pub struct FrameBumpArena {
@@ -54,6 +58,28 @@ impl FrameBumpArena {
             self.high_water_mark = self.offset;
         }
         self.offset = 0;
+    }
+
+    /// Captures the current byte cursor so temporary sub-step scratch can be reclaimed via [`Self::rewind`].
+    #[inline]
+    pub const fn mark(&self) -> ArenaMark {
+        ArenaMark(self.offset)
+    }
+
+    /// Rewinds the arena cursor back to `mark` in O(1), updating [`Self::high_water_mark_bytes`]
+    /// so sub-step scratch peaks remain visible after reclamation.
+    #[inline]
+    pub fn rewind(&mut self, mark: ArenaMark) {
+        debug_assert!(
+            mark.0 <= self.offset,
+            "ArenaMark outlived reset or moved forward"
+        );
+        if self.offset > self.high_water_mark {
+            self.high_water_mark = self.offset;
+        }
+        if mark.0 <= self.offset {
+            self.offset = mark.0;
+        }
     }
 
     #[inline]
@@ -129,6 +155,35 @@ impl FrameBumpArena {
             }
             Some(core::slice::from_raw_parts_mut(ptr, len))
         }
+    }
+
+    /// Allocates an uninitialized slice of `len` `Copy` elements aligned to
+    /// `max(align_of::<T>(), 64)` bytes without an upfront zero-fill pass.
+    #[inline]
+    pub fn alloc_uninit_slice<T: Copy>(
+        &mut self,
+        len: usize,
+    ) -> Option<&mut [core::mem::MaybeUninit<T>]> {
+        if len == 0 {
+            return Some(&mut []);
+        }
+        if size_of::<T>() == 0 {
+            if len > isize::MAX as usize {
+                return None;
+            }
+            // SAFETY: For a ZST, a non-null aligned dangling pointer is valid for any slice
+            // of length `<= isize::MAX` without touching backing memory.
+            return Some(unsafe {
+                core::slice::from_raw_parts_mut(
+                    NonNull::<core::mem::MaybeUninit<T>>::dangling().as_ptr(),
+                    len,
+                )
+            });
+        }
+        let ptr = self.alloc_aligned_ptr::<core::mem::MaybeUninit<T>>(len)?;
+        // SAFETY: `ptr` points to `len` writable, properly aligned `MaybeUninit<T>` slots
+        // exclusively borrowed from `self.buf`.
+        Some(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
     }
 
     /// Allocates an uninitialized bounded write cursor of `max_len` `Copy` elements aligned to

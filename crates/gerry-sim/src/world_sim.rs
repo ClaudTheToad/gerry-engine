@@ -6,12 +6,14 @@
 use crate::acoustics::AcousticScheduler;
 use crate::aosoa::AoSoAWorld;
 use crate::arena::FrameBumpArena;
+use crate::nav::{NavCmdQueue, NavWorld};
 use crate::physics::{det_cos_sin, PhysicsBackend, TIER_A_RIGID_BODY_COUNT};
 use crate::simd_kernels::{
-    cull_and_compact_visible_instances, step_tier_b_entities_simd, FrustumPlanes,
-    MAX_CAMERA_ASPECT, MAX_CAMERA_FOV_Y_RAD, MIN_CAMERA_ASPECT, MIN_CAMERA_FAR_SPAN,
+    cull_and_compact_visible_instances, step_tier_b_entities_simd, step_tier_b_nav_entities_simd,
+    FrustumPlanes, MAX_CAMERA_ASPECT, MAX_CAMERA_FOV_Y_RAD, MIN_CAMERA_ASPECT, MIN_CAMERA_FAR_SPAN,
     MIN_CAMERA_FOV_Y_RAD, MIN_CAMERA_NEAR,
 };
+use crate::static_scene::StaticScene;
 use gerry_abi::{
     AudioCommandPacket, InputFrameState, RenderBucketDescriptor, RenderFrameHeader,
     RenderInstanceRecord, StaticBoxColliderDesc, ACTION_CROUCH, ACTION_JUMP, ACTION_MOVE_BACKWARD,
@@ -261,6 +263,7 @@ impl PlayerCameraState {
 pub struct WorldSimulation<B: PhysicsBackend> {
     pub physics: B,
     pub acoustics: AcousticScheduler,
+    pub nav: Option<Box<NavWorld>>,
     pub camera: PlayerCameraState,
     pub accumulator_s: f64,
     pub tick_count: u32,
@@ -278,6 +281,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         Self {
             physics,
             acoustics: AcousticScheduler::new(),
+            nav: None,
             last_listener_pos: camera.curr_pos,
             last_listener_rot: camera.orientation(),
             camera,
@@ -286,6 +290,16 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             frame_count: 0,
             pending_pressed_latch: 0,
         }
+    }
+
+    /// Lazily allocates [`NavWorld`] on the heap (zero `.bss` cost in Stress mode) and bakes its grid.
+    pub fn ensure_nav(&mut self) -> &mut NavWorld {
+        if self.nav.is_none() {
+            let mut nav = NavWorld::boxed_new();
+            nav.grid.bake_static(self.physics.static_scene_mut());
+            self.nav = Some(nav);
+        }
+        self.nav.as_mut().expect("nav initialized")
     }
 
     /// Initializes the complete 50,000-entity Hybrid 2-Tier stress world (`10k` Rapier + `40k` AoSoA)
@@ -303,6 +317,38 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
         wasm_memory_pages: u32,
     ) {
+        let scene = StaticScene::from_default_boxes(static_boxes);
+        self.init_world_with_scene(
+            &scene,
+            pending_projection,
+            None,
+            aosoa,
+            arena,
+            render_header,
+            render_instances,
+            render_buckets,
+            audio_outbox,
+            wasm_memory_pages,
+        );
+    }
+
+    /// Initializes the world from an explicit [`StaticScene`] and optional pending [`NavCmdQueue`],
+    /// dropping any prior [`NavWorld`] before allocating fresh solver slabs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_world_with_scene(
+        &mut self,
+        scene: &StaticScene,
+        pending_projection: Option<CameraProjection>,
+        nav_queue: Option<&mut NavCmdQueue>,
+        aosoa: &mut AoSoAWorld,
+        arena: &mut FrameBumpArena,
+        render_header: &mut RenderFrameHeader,
+        render_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
+        render_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+        audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
+        wasm_memory_pages: u32,
+    ) {
+        self.nav = None;
         aosoa.clear();
         arena.reset();
         self.acoustics.reset();
@@ -317,8 +363,9 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         self.frame_count = 0;
         self.pending_pressed_latch = 0;
 
-        // 1. Populate Tier-A (`0..10,000`): 10,000 Rapier Rigid Bodies + 24 Static Slabs + PLOC BVH
-        self.physics.init_stress_world(static_boxes, aosoa);
+        // 1. Populate Tier-A (`0..10,000`): Static Colliders + Acoustic BVH + 10k Rapier Dynamic Bodies
+        self.physics.init_static_scene(scene);
+        self.physics.populate_stress_bodies(aosoa);
 
         // 2. Populate Tier-B Crowd (`10,000..42,000` = `32,000` orbital/flocking drones across Buckets 8..16)
         let crowd_start = TIER_A_RIGID_BODY_COUNT;
@@ -395,7 +442,17 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             aosoa.mask_tier_b_ballistic.insert(entity_id);
         }
 
-        // 4. Seed spatialized 3D audio emitters into `audio_outbox`
+        // 4. Optional on-demand NavWorld hydration when queued via `sim_nav_*` before `sim_init()`
+        if let Some(queue) = nav_queue {
+            if !queue.is_empty() {
+                let mut nav = NavWorld::boxed_new();
+                nav.grid.bake_static(self.physics.static_scene_mut());
+                nav.apply_queue(queue, self.physics.static_scene_mut(), aosoa);
+                self.nav = Some(nav);
+            }
+        }
+
+        // 5. Seed spatialized 3D audio emitters into `audio_outbox`
         self.acoustics.begin_frame_outbox();
         self.acoustics.seed_scene_emitters(
             &self.physics,
@@ -404,7 +461,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             audio_outbox,
         );
 
-        // 5. Run initial Frame-0 SIMD frustum cull & compaction so `RenderFrameHeader` is valid immediately
+        // 6. Run initial Frame-0 SIMD frustum cull & compaction so `RenderFrameHeader` is valid immediately
         self.publish_render_frame(
             0.0,
             aosoa,
@@ -542,7 +599,17 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                 // of any tick-emitted `PLAY_VOICE` / `STOP_VOICE` events.
                 self.acoustics.reserve_listener_slots(audio_outbox);
             }
-            self.step_fixed_60hz_tick(input.buttons_held, lx, ly, rx, ry, aosoa, audio_outbox);
+            self.step_fixed_60hz_tick(
+                input.buttons_held,
+                lx,
+                ly,
+                rx,
+                ry,
+                steps_taken,
+                aosoa,
+                arena,
+                audio_outbox,
+            );
             self.accumulator_s -= FIXED_DT_F64;
             steps_taken += 1;
         }
@@ -607,7 +674,9 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         ly: f32,
         rx: f32,
         ry: f32,
+        substep_index: u32,
         aosoa: &mut AoSoAWorld,
+        arena: &mut FrameBumpArena,
         audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
     ) {
         self.tick_count = self.tick_count.wrapping_add(1);
@@ -635,8 +704,28 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         // C. Tier-A Full Rigid-Body Physics Step + Awake-Only Sync (`10k` bodies, `<= 2.2k` awake)
         self.physics.step_and_sync_awake(FIXED_DT_F32, aosoa);
 
-        // D. Tier-B Strict IEEE-754 SIMD128 Crowd & Ballistic Integration (`40k` AoSoA entities)
-        step_tier_b_entities_simd(aosoa, FIXED_DT_F32);
+        // D1. Optional Flow-Field Navigation & Near-Field Avoidance (`arena.mark/rewind` guaranteed!)
+        let nav_active = if let Some(nav) = self.nav.as_mut() {
+            let run_avoidance = substep_index == 0;
+            nav.step_tick(
+                self.physics.static_scene_mut(),
+                aosoa,
+                arena,
+                self.tick_count,
+                FIXED_DT_F32,
+                run_avoidance,
+            );
+            nav.has_active_agents()
+        } else {
+            false
+        };
+
+        // D2. Tier-B Strict IEEE-754 SIMD128 Crowd & Ballistic Integration (`40k` AoSoA entities)
+        if nav_active {
+            step_tier_b_nav_entities_simd(aosoa, FIXED_DT_F32);
+        } else {
+            step_tier_b_entities_simd(aosoa, FIXED_DT_F32);
+        }
 
         // E. Wright-Phased 5-Ray Cross-Aperture BVH Acoustic Occlusion Tick (`<= 200` rays/tick)
         self.acoustics.step_60hz_acoustics_tick(
