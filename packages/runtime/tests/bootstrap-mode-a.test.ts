@@ -259,7 +259,7 @@ describe('@gerry-engine/runtime Mode A SPSC SAB producer ownership & lifecycle',
     const mockCtx = createMockAudioContext('suspended');
     const transport = new SabSpscAudioTransport();
     const createAudioSpy = vi.spyOn(AudioEngineHost, 'create').mockImplementation(async (opts) => {
-      capturedOnProcessorError = opts.onProcessorError;
+      capturedOnProcessorError = opts?.onProcessorError;
       return {
         context: mockCtx,
         transport,

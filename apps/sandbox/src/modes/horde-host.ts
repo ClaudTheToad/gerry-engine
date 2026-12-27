@@ -157,11 +157,12 @@ export function createHordeGameHost(opts: {
       // Configure deterministic flow field (`128x128 @ 1.0m`) + stamp circular obstacles
       if (typeof ctx.sim.sim_nav_configure === 'function') {
         ctx.sim.sim_nav_configure(-64, -64, 1.0, 128, 128);
-        for (const p of HORDE_PILLARS) {
-          ctx.sim.sim_nav_stamp_circle?.(p.x, p.z, p.r + 0.5, 255);
+        for (let i = 0; i < HORDE_PILLARS.length; i++) {
+          const p = HORDE_PILLARS[i]!;
+          ctx.sim.sim_nav_stamp_circle?.(i + 1, p.x, p.z, p.r + 0.5, 255);
         }
-        ctx.sim.sim_nav_set_goal?.(0, 0);
-        ctx.sim.sim_nav_set_avoidance?.(1);
+        ctx.sim.sim_nav_set_goal?.(0, 0, 0, 0);
+        ctx.sim.sim_nav_set_avoidance?.(38, 4096, 1);
         navConfiguredFlag = 1;
       }
     },

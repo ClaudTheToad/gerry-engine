@@ -45,9 +45,13 @@ export interface SimWasmExports {
   sim_build_tables_ptr?(): number;
   sim_init_configured?(): void;
   sim_scene_stage_alloc?(byteLen: number): number;
-  sim_scene_commit?(ptr: number, byteLen: number): number;
+  sim_scene_commit?(byteLen: number): number;
   sim_scene_clear?(): void;
   sim_scene_info_ptr?(): number;
+  sim_scene_hash_lo?(): number;
+  sim_scene_hash_hi?(): number;
+  sim_scene_group_set?(groupId: number, enabled: number, gainQ8: number): void;
+  sim_audio_outbox_dropped?(): number;
   sim_cmd_ptr?(): number;
   sim_event_ptr?(): number;
   sim_ui_state_ptr?(): number;
@@ -56,7 +60,13 @@ export interface SimWasmExports {
   sim_entity_pose?(id: number, outPtr: number): number;
   sim_scratch_ptr?(): number;
   sim_anim_header_ptr?(): number;
+  sim_hero_table_ptr?(): number;
   sim_slice_state_ptr?(): number;
+  sim_slice_restart?(): void;
+  sim_step_ticks?(ticks: number): number;
+  sim_state_hash_lo?(): number;
+  sim_state_hash_hi?(): number;
+  sim_set_seed?(seed: number): void;
   sim_nav_configure?(
     originX: number,
     originZ: number,
@@ -64,15 +74,19 @@ export interface SimWasmExports {
     w: number,
     h: number,
   ): number;
-  sim_nav_set_goal?(x: number, z: number): number;
-  sim_nav_goal_add?(slot: number, x: number, z: number, flags: number): number;
+  sim_nav_set_goal?(slot: number, x: number, z: number, flags: number): number;
+  sim_nav_goal_add?(slot: number, x: number, z: number): number;
   sim_nav_release?(slot: number): void;
-  sim_nav_stamp_circle?(cx: number, cz: number, r: number, cost: number): void;
+  sim_nav_assign?(firstEntity: number, count: number, slot: number, speedQ: number): void;
+  sim_nav_assign_bucket?(bucketId: number, slot: number, speed: number): void;
+  sim_nav_stamp_circle?(id: number, x: number, z: number, r: number, cost: number): void;
   sim_nav_unstamp?(id: number): void;
-  sim_nav_set_avoidance?(enabled: number): void;
+  sim_nav_set_avoidance?(nearRadius: number, maxAgents: number, flags: number): void;
   sim_nav_info_ptr?(): number;
   sim_nav_stats_ptr?(): number;
-  sim_nav_debug_layer_ptr?(layer: number): number;
+  sim_nav_debug_layer_ptr?(slot: number, layer: number): number;
+  sim_nav_sample?(slot: number, x: number, z: number, outPtr: number): number;
+  sim_nav_sample_batch?(slot: number, xzInPtr: number, n: number, outPtr: number): number;
 }
 
 export interface SimFeatureEntry {
@@ -113,12 +127,12 @@ export interface EngineSliceStateSnapshot {
 
 export interface EngineNavApi {
   configure(originX: number, originZ: number, cellM: number, w: number, h: number): number;
-  setGoal(x: number, z: number): number;
-  addGoal(slot: number, x: number, z: number, flags?: number): number;
+  setGoal(x: number, z: number, slot?: number, flags?: number): number;
+  addGoal(slot: number, x: number, z: number): number;
   releaseGoal(slot: number): void;
-  stampCircle(cx: number, cz: number, r: number, cost: number): void;
+  stampCircle(cx: number, cz: number, r: number, cost: number, id?: number): void;
   unstamp(id: number): void;
-  setAvoidance(enabled: boolean): void;
+  setAvoidance(enabled: boolean, nearRadius?: number, maxAgents?: number): void;
   readInfo(): NavInfoSnapshot | null;
   readStats(): EngineNavStatsSnapshot | null;
 }

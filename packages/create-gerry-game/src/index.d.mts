@@ -29,8 +29,26 @@ export interface ScaffoldResult {
   readonly installed: boolean;
 }
 
+export interface ParsedScaffoldArgs {
+  readonly projectDir: string;
+  readonly yes: boolean;
+  readonly pm: string;
+  readonly mode: '3d' | '2d';
+  readonly noInstall: boolean;
+  readonly noGit: boolean;
+  readonly force: boolean;
+  readonly manifestPath?: string;
+  readonly quiet: boolean;
+  readonly help: boolean;
+  readonly version: boolean;
+}
+
 export function detectPackageManager(env?: Record<string, string | undefined>): string;
 export function sanitizePackageName(rawName: string): string;
+export function parseScaffoldArgs(
+  argv: readonly string[],
+  env?: Record<string, string | undefined>,
+): ParsedScaffoldArgs;
 export function buildLockJsonFromManifest(
   manifest: Record<string, unknown>,
   mode?: '3d' | '2d',

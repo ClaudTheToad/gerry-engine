@@ -27,22 +27,34 @@ function dispatchNavCommand(
       nav.configure(args[0] ?? 0, args[1] ?? 0, args[2] ?? 1, args[3] ?? 64, args[4] ?? 64);
       break;
     case 'setGoal':
-      nav.setGoal(args[0] ?? 0, args[1] ?? 0);
+      if (args.length <= 2) {
+        nav.setGoal(args[0] ?? 0, args[1] ?? 0);
+      } else {
+        nav.setGoal(args[1] ?? 0, args[2] ?? 0, args[0] ?? 0, args[3] ?? 0);
+      }
       break;
     case 'addGoal':
-      nav.addGoal(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0, args[3] ?? 0);
+      nav.addGoal(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
       break;
     case 'releaseGoal':
       nav.releaseGoal(args[0] ?? 0);
       break;
     case 'stampCircle':
-      nav.stampCircle(args[0] ?? 0, args[1] ?? 0, args[2] ?? 1, args[3] ?? 255);
+      if (args.length <= 4) {
+        nav.stampCircle(args[0] ?? 0, args[1] ?? 0, args[2] ?? 1, args[3] ?? 255);
+      } else {
+        nav.stampCircle(args[1] ?? 0, args[2] ?? 0, args[3] ?? 1, args[4] ?? 255, args[0] ?? 1);
+      }
       break;
     case 'unstamp':
       nav.unstamp(args[0] ?? 0);
       break;
     case 'setAvoidance':
-      nav.setAvoidance((args[0] ?? 0) !== 0);
+      if (args.length <= 1) {
+        nav.setAvoidance((args[0] ?? 0) !== 0);
+      } else {
+        nav.setAvoidance((args[2] ?? 0) !== 0, args[0] ?? 38, args[1] ?? 4096);
+      }
       break;
   }
 }

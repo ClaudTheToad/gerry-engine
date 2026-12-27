@@ -297,8 +297,8 @@ export function createSliceGameHost(opts: {
 
       if (typeof ctx.sim.sim_nav_configure === 'function') {
         ctx.sim.sim_nav_configure(-32, -64, 1.0, 64, 96);
-        ctx.sim.sim_nav_set_goal?.(0, 12);
-        ctx.sim.sim_nav_set_avoidance?.(1);
+        ctx.sim.sim_nav_set_goal?.(0, 0, 12, 0);
+        ctx.sim.sim_nav_set_avoidance?.(38, 4096, 1);
       }
     },
     afterStep(_dtSeconds: number, ctx: EngineGameHostContext): void {

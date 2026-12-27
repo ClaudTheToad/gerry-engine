@@ -89,8 +89,9 @@ export async function startHordeMode(
 
   // Also dispatch nav configuration over EngineNavApi cleanly in both Mode A and Mode B
   handle.nav.configure(-64, -64, 1.0, 128, 128);
-  for (const p of HORDE_PILLARS) {
-    handle.nav.stampCircle(p.x, p.z, p.r + 0.5, 255);
+  for (let i = 0; i < HORDE_PILLARS.length; i++) {
+    const p = HORDE_PILLARS[i]!;
+    handle.nav.stampCircle(p.x, p.z, p.r + 0.5, 255, i + 1);
   }
   handle.nav.setGoal(0, 0);
   handle.nav.setAvoidance(true);

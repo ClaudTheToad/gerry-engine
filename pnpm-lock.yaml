@@ -133,6 +133,13 @@ importers:
       '@gerry-engine/audio':
         specifier: ^0.2.0
         version: link:../audio
+    devDependencies:
+      '@types/three':
+        specifier: 0.188.0
+        version: 0.188.0
+      three:
+        specifier: 0.188.0
+        version: 0.188.0
 
   packages/cli: {}
 

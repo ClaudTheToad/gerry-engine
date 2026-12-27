@@ -64,9 +64,16 @@ export function applySecurityAndIsolationHeaders(res, isDev = false, options = {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
 }
 
+const ZSTD_DATA_FETCH_RE =
+  /fetch\(\s*(["'`])data:application\/wasm;base64,\$\{wasm\}\1\s*\)\.then\(\s*\(?([A-Za-z_$][\w$]*)\)?\s*=>\s*\2\.arrayBuffer\(\)\s*\)/g;
+const ZSTD_CSP_SAFE_DECODE_EXPR =
+  'Promise.resolve(Uint8Array.from(atob(wasm), (c) => c.charCodeAt(0)).buffer)';
+
 /**
  * Creates a standalone Vite plugin exposing Three.js's UMD `basis_transcoder.js` as a clean ES
- * default export so static `{ type: 'module' }` KTX2 transcoder workers run with zero Blob URLs.
+ * default export so static `{ type: 'module' }` KTX2 transcoder workers run with zero Blob URLs,
+ * and rewrites `zstddec.module.js`'s `fetch("data:application/wasm;base64,...")` to CSP-safe
+ * `atob` decoding (`connect-src 'self'` compliant).
  * Must be passed to BOTH root `plugins` (for `vite dev`) and `worker.plugins: () => [...]`
  * (for Vite 8 production worker bundles).
  */
@@ -82,6 +89,19 @@ export function createBasisEsmShimPlugin(namePrefix = 'gerry-engine') {
         if (!code.includes('export default')) {
           return {
             code: `${code}\nexport default BASIS;\n`,
+            map: null,
+          };
+        }
+      }
+      if (
+        cleanId.endsWith('/libs/zstddec.module.js') ||
+        cleanId.endsWith('\\libs\\zstddec.module.js')
+      ) {
+        ZSTD_DATA_FETCH_RE.lastIndex = 0;
+        const replaced = code.replace(ZSTD_DATA_FETCH_RE, ZSTD_CSP_SAFE_DECODE_EXPR);
+        if (replaced !== code) {
+          return {
+            code: replaced,
             map: null,
           };
         }
@@ -278,6 +298,13 @@ export function createEngineVitePlugins(options = {}) {
 
   const isolationPlugin = {
     name: `${prefix}-coop-coep-csp-headers`,
+    config() {
+      return {
+        optimizeDeps: {
+          exclude: ['three/addons/libs/zstddec.module.js'],
+        },
+      };
+    },
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         applySecurityAndIsolationHeaders(res, true, {

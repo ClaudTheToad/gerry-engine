@@ -20,6 +20,8 @@
     ".": "./src/index.ts"
   },
   "publishConfig": {
+    "access": "public",
+    "provenance": true,
     "main": "./dist/index.js",
     "types": "./dist/index.d.ts",
     "exports": {
@@ -45,6 +47,10 @@
     "@gerry-engine/audio": "^0.2.0"
   },
   "peerDependencies": {
-    "three": ">=0.150.0"
+    "three": ">=0.170.0"
+  },
+  "devDependencies": {
+    "@types/three": "0.188.0",
+    "three": "0.188.0"
   }
 }

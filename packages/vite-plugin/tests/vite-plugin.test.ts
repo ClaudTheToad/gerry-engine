@@ -8,6 +8,7 @@ import {
   ENGINE_DEV_CSP_HEADER,
   EXPECTED_WASM_FILES,
   applySecurityAndIsolationHeaders,
+  createBasisEsmShimPlugin,
   createEngineVitePlugins,
   gerryEngine,
   resolveEngineWasmDir,
@@ -215,5 +216,60 @@ describe('@gerry-engine/vite-plugin', () => {
     const h = new Map<string, string>();
     applySecurityAndIsolationHeaders({ setHeader: (k, v) => h.set(k, v) }, false);
     expect(h.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+  });
+
+  it('transforms Three.js zstddec.module.js to CSP-safe atob() Wasm decoding without data: fetch()', async () => {
+    const plugin = createBasisEsmShimPlugin('csp-zstd') as unknown as {
+      transform: (code: string, id: string) => { code: string; map: null } | null;
+    };
+
+    // Exercise against the real installed Three.js zstddec.module.js source
+    const zstdModulePath = resolve(
+      import.meta.dirname,
+      '../../renderer-webgpu/node_modules/three/examples/jsm/libs/zstddec.module.js',
+    );
+    expect(existsSync(zstdModulePath)).toBe(true);
+    const rawZstdSource = readFileSync(zstdModulePath, 'utf8');
+
+    expect(rawZstdSource).toContain('data:application/wasm;base64,');
+
+    const posixRes = plugin.transform(
+      rawZstdSource,
+      '/repo/node_modules/three/examples/jsm/libs/zstddec.module.js?v=123',
+    );
+    expect(posixRes).not.toBeNull();
+    expect(posixRes!.code).not.toContain('data:application/wasm;base64,');
+    expect(posixRes!.code).not.toContain('fetch(`data:');
+    expect(posixRes!.code).toContain(
+      'Promise.resolve(Uint8Array.from(atob(wasm), (c) => c.charCodeAt(0)).buffer)',
+    );
+
+    const winRes = plugin.transform(
+      rawZstdSource,
+      'C:\\repo\\node_modules\\three\\examples\\jsm\\libs\\zstddec.module.js',
+    );
+    expect(winRes).not.toBeNull();
+    expect(winRes!.code).not.toContain('data:application/wasm;base64,');
+
+    // Idempotent on already-transformed code & ignores unrelated modules
+    expect(plugin.transform(posixRes!.code, '/libs/zstddec.module.js')).toBeNull();
+    expect(plugin.transform(rawZstdSource, '/src/other.js')).toBeNull();
+
+    // Runtime verification: transformed module instantiates ZSTDDecoder cleanly even when fetch throws
+    if (existsSync(zstdModulePath)) {
+      const tmpDir = makeTempDir('gerry-zstd-csp-');
+      const patchedFile = join(tmpDir, 'zstddec.patched.mjs');
+      writeFileSync(patchedFile, posixRes!.code, 'utf8');
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+        throw new Error('CSP connect-src violation: fetch(data:) must never be called');
+      });
+      const modUrl = new URL(`file://${patchedFile.replace(/\\/g, '/')}`).href;
+      const { ZSTDDecoder } = (await import(/* @vite-ignore */ modUrl)) as {
+        ZSTDDecoder: new () => { init(): Promise<void>; decode(arr: Uint8Array, sz?: number): Uint8Array };
+      };
+      const dec = new ZSTDDecoder();
+      await dec.init();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    }
   });
 });

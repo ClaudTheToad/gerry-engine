@@ -340,7 +340,7 @@ describe('@gerry-engine/gameplay SDK, Encoder Parity & Zero-GC Runtime', () => {
       sim_event_ptr: () => evOff,
       sim_ui_state_ptr: () => uiOff,
       sim_scene_stage_alloc: () => 65536,
-      sim_scene_commit: () => GcolStatus.Ok,
+      sim_scene_commit: (byteLen: number) => (byteLen > 0 ? GcolStatus.Ok : GcolStatus.SizeMismatch),
     };
 
     const collisions: Array<[number, number]> = [];

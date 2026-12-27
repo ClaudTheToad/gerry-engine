@@ -12,11 +12,13 @@
   "bugs": {
     "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
   },
-  "private": true,
   "type": "module",
   "sideEffects": false,
   "files": [
     "dist",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "THIRD_PARTY_NOTICES.md",
     "README.md"
   ],
   "main": "./src/index.ts",

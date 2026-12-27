@@ -1005,6 +1005,7 @@ export async function bootstrapEngine(
     }
   };
 
+  let nextNavStampId = 1;
   const navApi: EngineNavApi = mainThreadCore
     ? mainThreadCore.getNavApi()
     : {
@@ -1012,18 +1013,26 @@ export async function bootstrapEngine(
           postNavCommand('configure', [originX, originZ, cellM, w, h]);
           return 0;
         },
-        setGoal: (x, z) => {
-          postNavCommand('setGoal', [x, z]);
+        setGoal: (x, z, slot = 0, flags = 0) => {
+          postNavCommand('setGoal', [slot, x, z, flags]);
           return 0;
         },
-        addGoal: (slot, x, z, flags = 0) => {
-          postNavCommand('addGoal', [slot, x, z, flags]);
+        addGoal: (slot, x, z) => {
+          postNavCommand('addGoal', [slot, x, z]);
           return 0;
         },
         releaseGoal: (slot) => postNavCommand('releaseGoal', [slot]),
-        stampCircle: (cx, cz, r, cost) => postNavCommand('stampCircle', [cx, cz, r, cost]),
+        stampCircle: (cx, cz, r, cost, id) => {
+          const stampId = id ?? nextNavStampId++;
+          postNavCommand('stampCircle', [stampId, cx, cz, r, cost]);
+        },
         unstamp: (id) => postNavCommand('unstamp', [id]),
-        setAvoidance: (enabled) => postNavCommand('setAvoidance', [enabled ? 1 : 0]),
+        setAvoidance: (enabled, nearRadius = 38, maxAgents = 4096) =>
+          postNavCommand('setAvoidance', [
+            nearRadius,
+            enabled ? maxAgents : 0,
+            enabled ? 1 : 0,
+          ]),
         readInfo: () => null,
         readStats: () => null,
       };

@@ -291,7 +291,7 @@ export function createGameplayHost<M extends GameManifest>(
         if (stagePtr > 0) {
           views.refresh(ctx.sim.memory);
           views.u8.set(gcol, stagePtr);
-          const status = ctx.sim.sim_scene_commit(stagePtr, gcol.byteLength);
+          const status = ctx.sim.sim_scene_commit(gcol.byteLength);
           if (status !== GcolStatus.Ok) {
             throw new Error(`setup() addStaticBox GCOL commit failed (status=${status})`);
           }

@@ -21,6 +21,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, resolve } from 'node:path';
@@ -91,12 +92,24 @@ function resolveThreeBasisWasm(repoRoot) {
   return null;
 }
 
+const ZSTD_DATA_FETCH_RE =
+  /fetch\(\s*(["'`])data:application\/wasm;base64,\$\{wasm\}\1\s*\)\.then\(\s*\(?([A-Za-z_$][\w$]*)\)?\s*=>\s*\2\.arrayBuffer\(\)\s*\)/g;
+const ZSTD_CSP_SAFE_DECODE_EXPR =
+  'Promise.resolve(Uint8Array.from(atob(wasm), (c) => c.charCodeAt(0)).buffer)';
+
 /**
  * Rolldown plugin converting Vite-only `?worker&url`, `basis_transcoder.wasm?url`, and `.ts`
  * worker `new URL('./foo.ts', import.meta.url)` references into pure standard ESM `dist/` code
  * without mutating any source files on disk.
  */
 export function createStandardEsmRewritePlugin({ pkgDir, repoRoot, onBasisWasmUsed }) {
+  const audioHostWasmUrlPath = resolve(repoRoot, 'packages/audio-host/src/wasm-url.ts')
+    .replace(/\\/g, '/')
+    .toLowerCase();
+  const audioHostWorkletUrlPath = resolve(repoRoot, 'packages/audio-host/src/worklet-url.ts')
+    .replace(/\\/g, '/')
+    .toLowerCase();
+
   return {
     name: 'gerry-esm-dist-rewrite',
     resolveId(source) {
@@ -114,6 +127,13 @@ export function createStandardEsmRewritePlugin({ pkgDir, repoRoot, onBasisWasmUs
       return null;
     },
     load(id) {
+      const norm = id.split('?')[0].replace(/\\/g, '/').toLowerCase();
+      if (norm === audioHostWasmUrlPath) {
+        return `export function resolveDefaultAudioWasmUrl(profile = 'full') {\n  return new URL(profile === 'lite' ? './gerry_audio_dsp.lite.wasm' : './gerry_audio_dsp.wasm', import.meta.url).href;\n}\n`;
+      }
+      if (norm === audioHostWorkletUrlPath) {
+        return `export const AUDIO_WORKLET_MODULE_URL = new URL('./worklet-entry.js', import.meta.url).href;\n`;
+      }
       if (id.startsWith('\0gerry-worker-url:')) {
         const jsFile = id.slice('\0gerry-worker-url:'.length);
         return `export default new URL('./${jsFile}', import.meta.url).href;\n`;
@@ -125,6 +145,16 @@ export function createStandardEsmRewritePlugin({ pkgDir, repoRoot, onBasisWasmUs
     },
     transform(code, id) {
       const cleanId = id.split('?')[0] ?? '';
+      if (
+        cleanId.endsWith('/libs/zstddec.module.js') ||
+        cleanId.endsWith('\\libs\\zstddec.module.js')
+      ) {
+        ZSTD_DATA_FETCH_RE.lastIndex = 0;
+        const replaced = code.replace(ZSTD_DATA_FETCH_RE, ZSTD_CSP_SAFE_DECODE_EXPR);
+        if (replaced !== code) {
+          return { code: replaced, map: null };
+        }
+      }
       if (!cleanId.endsWith('.ts') && !cleanId.endsWith('.mts')) {
         return null;
       }
@@ -156,7 +186,7 @@ export function discoverBuildInputs(pkgDir, pkgJson) {
     inputs.index = resolve(srcDir, 'index.ts');
   }
 
-  // Add exports subpaths from package.json (e.g. ./worker -> src/worker.ts)
+  // Add exports subpaths from package.json (e.g. ./worker -> src/worker.ts, ./occlusion -> src/occlusion/index.ts)
   const effectiveExports = pkgJson.publishConfig?.exports ?? pkgJson.exports;
   if (effectiveExports && typeof effectiveExports === 'object') {
     for (const [subpath, target] of Object.entries(effectiveExports)) {
@@ -164,8 +194,37 @@ export function discoverBuildInputs(pkgDir, pkgJson) {
       const entryName = subpath.slice(2);
       const rawTarget =
         typeof target === 'string' ? target : target?.import ?? target?.default ?? '';
+      if (rawTarget.endsWith('.json') || rawTarget.endsWith('.wasm')) continue;
+
+      const distMatch = /^\.?\/dist\/(.+)\.js$/.exec(rawTarget);
+      if (distMatch) {
+        const outStem = distMatch[1];
+        const tsFromTarget = resolve(srcDir, `${outStem}.ts`);
+        if (existsSync(tsFromTarget)) {
+          inputs[outStem] = tsFromTarget;
+          continue;
+        }
+      }
+      const tsFlat = resolve(srcDir, `${entryName}.ts`);
+      const tsNested = resolve(srcDir, entryName, 'index.ts');
+      if (existsSync(tsFlat)) {
+        inputs[entryName] = tsFlat;
+      } else if (existsSync(tsNested)) {
+        inputs[`${entryName}/index`] = tsNested;
+      }
+    }
+  }
+
+  // Add bin entries when mapped into dist/ (e.g. ./dist/cli.js -> src/cli.ts)
+  const effectiveBin = pkgJson.publishConfig?.bin ?? pkgJson.bin;
+  if (effectiveBin && typeof effectiveBin === 'object') {
+    for (const target of Object.values(effectiveBin)) {
+      if (typeof target !== 'string') continue;
+      const m = /^\.?\/dist\/(.+)\.js$/.exec(target);
+      if (!m) continue;
+      const entryName = m[1];
       const tsCandidate = resolve(srcDir, `${entryName}.ts`);
-      if (existsSync(tsCandidate) && !rawTarget.endsWith('.json')) {
+      if (existsSync(tsCandidate)) {
         inputs[entryName] = tsCandidate;
       }
     }
@@ -309,6 +368,12 @@ export async function buildPackages({
     selected.push({ dirName, pkgDir, pkgJson });
   }
 
+  // Preserve pre-built audio-host lite wasm across tsc --force dist cleanup when present
+  const audioHostLiteWasmPath = resolve(repoRoot, 'packages/audio-host/dist/gerry_audio_dsp.lite.wasm');
+  const stashedAudioHostLiteWasm = existsSync(audioHostLiteWasmPath)
+    ? readFileSync(audioHostLiteWasmPath)
+    : null;
+
   if (emitDts) {
     const tsDirs = selected
       .filter((p) => existsSync(resolve(p.pkgDir, 'src/index.ts')) && existsSync(resolve(p.pkgDir, 'tsconfig.json')))
@@ -370,6 +435,46 @@ export async function buildPackages({
       sourcemap: true,
     });
     await bundle.close();
+
+    // Ensure bin entrypoints start with a Node shebang
+    const effectiveBin = pkgJson.publishConfig?.bin ?? pkgJson.bin;
+    if (effectiveBin && typeof effectiveBin === 'object') {
+      for (const target of Object.values(effectiveBin)) {
+        if (typeof target !== 'string') continue;
+        const absBin = resolve(pkgDir, target);
+        if (existsSync(absBin)) {
+          const binSrc = readFileSync(absBin, 'utf8');
+          if (!binSrc.startsWith('#!')) {
+            writeFileSync(absBin, `#!/usr/bin/env node\n${binSrc}`, 'utf8');
+          }
+        }
+      }
+    }
+
+    // Ensure audio-host dist includes canonical gerry_audio_dsp.wasm & gerry_audio_dsp.lite.wasm
+    if (dirName === 'audio-host') {
+      const fullAudioWasm = resolve(repoRoot, 'packages/abi/wasm/gerry_audio_dsp.wasm');
+      if (existsSync(fullAudioWasm)) {
+        copyFileSync(fullAudioWasm, resolve(distDir, 'gerry_audio_dsp.wasm'));
+      }
+      const dstLite = resolve(distDir, 'gerry_audio_dsp.lite.wasm');
+      if (stashedAudioHostLiteWasm) {
+        writeFileSync(dstLite, stashedAudioHostLiteWasm);
+      } else if (!existsSync(dstLite)) {
+        const audioHostBuildScript = resolve(pkgDir, 'scripts/build.mjs');
+        if (existsSync(audioHostBuildScript)) {
+          const buildRes = spawnSync(process.execPath, [audioHostBuildScript], {
+            cwd: repoRoot,
+            encoding: 'utf8',
+          });
+          if (buildRes.status !== 0 && existsSync(fullAudioWasm) && !existsSync(dstLite)) {
+            throw new Error(
+              `Failed to build audio-host lite wasm via '${audioHostBuildScript}':\n${buildRes.stderr || buildRes.stdout}`,
+            );
+          }
+        }
+      }
+    }
 
     assertCleanDistOutput(distDir);
     built.push({

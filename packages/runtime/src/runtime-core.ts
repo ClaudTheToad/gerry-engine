@@ -145,6 +145,7 @@ export class EngineRuntimeCore {
   private lastUploadBytes = 0;
   private emittedAudioPacketsTotal = 0;
   private renderedFrameCount = 0;
+  private nextNavStampId = 1;
 
   // Pre-allocated zero-GC telemetry rings for odd (60Hz tick+cull) and even (interp+cull) frames
   private readonly oddSimStepRing = new Float32Array(SAMPLE_RING_CAPACITY);
@@ -381,7 +382,7 @@ export class EngineRuntimeCore {
           throw new Error(`sim_scene_stage_alloc(${gcolBytes.byteLength}) failed`);
         }
         new Uint8Array(simExports.memory.buffer, stagePtr, gcolBytes.byteLength).set(gcolBytes);
-        const commitStatus = simExports.sim_scene_commit(stagePtr, gcolBytes.byteLength);
+        const commitStatus = simExports.sim_scene_commit(gcolBytes.byteLength);
         if (commitStatus !== GcolStatus.Ok) {
           throw new Error(`sim_scene_commit rejected GCOL scene (status=${commitStatus})`);
         }
@@ -680,7 +681,7 @@ export class EngineRuntimeCore {
       typeof sim.sim_nav_info_ptr === 'function' ? sim.sim_nav_info_ptr() : 0;
     const navLayerPtr =
       typeof sim.sim_nav_debug_layer_ptr === 'function'
-        ? sim.sim_nav_debug_layer_ptr(NavDebugLayer.Flow)
+        ? sim.sim_nav_debug_layer_ptr(0, NavDebugLayer.Flow)
         : 0;
 
     const tGpuStart = performance.now();
@@ -799,20 +800,26 @@ export class EngineRuntimeCore {
     return {
       configure: (originX, originZ, cellM, w, h) =>
         this.simExports?.sim_nav_configure?.(originX, originZ, cellM, w, h) ?? 0,
-      setGoal: (x, z) => this.simExports?.sim_nav_set_goal?.(x, z) ?? 0,
-      addGoal: (slot, x, z, flags = 0) =>
-        this.simExports?.sim_nav_goal_add?.(slot, x, z, flags) ?? 0,
+      setGoal: (x, z, slot = 0, flags = 0) =>
+        this.simExports?.sim_nav_set_goal?.(slot, x, z, flags) ?? 0,
+      addGoal: (slot, x, z) =>
+        this.simExports?.sim_nav_goal_add?.(slot, x, z) ?? 0,
       releaseGoal: (slot) => {
         this.simExports?.sim_nav_release?.(slot);
       },
-      stampCircle: (cx, cz, r, cost) => {
-        this.simExports?.sim_nav_stamp_circle?.(cx, cz, r, cost);
+      stampCircle: (cx, cz, r, cost, id) => {
+        const stampId = id ?? this.nextNavStampId++;
+        this.simExports?.sim_nav_stamp_circle?.(stampId, cx, cz, r, cost);
       },
       unstamp: (id) => {
         this.simExports?.sim_nav_unstamp?.(id);
       },
-      setAvoidance: (enabled) => {
-        this.simExports?.sim_nav_set_avoidance?.(enabled ? 1 : 0);
+      setAvoidance: (enabled, nearRadius = 38, maxAgents = 4096) => {
+        this.simExports?.sim_nav_set_avoidance?.(
+          nearRadius,
+          enabled ? maxAgents : 0,
+          enabled ? 1 : 0,
+        );
       },
       readInfo: (): NavInfoSnapshot | null => {
         const sim = this.simExports;

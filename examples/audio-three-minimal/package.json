@@ -10,7 +10,7 @@
   "dependencies": {
     "@gerry-engine/audio": "^0.2.0",
     "@gerry-engine/audio-three": "^0.2.0",
-    "three": ">=0.160.0"
+    "three": ">=0.170.0"
   },
   "devDependencies": {
     "vite": ">=6.0.0"

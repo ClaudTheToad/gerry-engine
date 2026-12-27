@@ -9,6 +9,7 @@ import {
   NAV_INFO_MAGIC,
   NAV_STATS_BYTE_OFFSETS,
   NAV_STATS_BYTES,
+  NavDebugLayer,
   SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS,
   SIM_FEATURE_TABLE_ENTRY_BYTES,
   SLICE_STATE_HEADER_BYTE_OFFSETS,
@@ -129,7 +130,7 @@ function makeRichFakeSim(mem: WebAssembly.Memory, abiVersion: number = GERRY_ABI
       order.push('sim_scene_stage_alloc');
       return sceneStageOff;
     }),
-    sim_scene_commit: vi.fn((_ptr: number, _len: number) => {
+    sim_scene_commit: vi.fn((_len: number) => {
       order.push('sim_scene_commit');
       return GcolStatus.Ok;
     }),
@@ -141,7 +142,7 @@ function makeRichFakeSim(mem: WebAssembly.Memory, abiVersion: number = GERRY_ABI
     sim_anim_header_ptr: () => animHdrOff,
     sim_nav_info_ptr: () => navInfoOff,
     sim_nav_stats_ptr: () => navStatsOff,
-    sim_nav_debug_layer_ptr: () => navLayerOff,
+    sim_nav_debug_layer_ptr: vi.fn((_slot: number, _layer: number) => navLayerOff),
     sim_nav_configure: vi.fn(() => 1),
     sim_nav_set_goal: vi.fn(() => 0),
     sim_nav_goal_add: vi.fn(() => 0),
@@ -260,6 +261,8 @@ describe('@gerry-engine/runtime v0.2 ABI, GCOL staging, GameHost, Nav & Mode A/B
       'sim_scene_commit',
       'sim_init_configured',
     ]);
+    expect(fake.sim.sim_scene_commit).toHaveBeenCalledWith(gcolBytes.byteLength);
+    expect(fake.sim.sim_nav_debug_layer_ptr).toHaveBeenCalledWith(0, NavDebugLayer.Flow);
     expect(new Uint8Array(mem.buffer, fake.sceneStageOff, gcolBytes.length)).toEqual(gcolBytes);
     expect(hooksCalled).toEqual([
       'onBeforeInit:2',
@@ -280,6 +283,14 @@ describe('@gerry-engine/runtime v0.2 ABI, GCOL staging, GameHost, Nav & Mode A/B
     expect(core.getGameBridgeApi().readSliceState()?.bulletsAlive).toBe(4200);
     expect(core.getNavApi().readInfo()?.width).toBe(64);
     expect(core.getNavApi().readStats()?.cellsExpanded).toBe(1234);
+    core.getNavApi().setGoal(10, -20);
+    expect(fake.sim.sim_nav_set_goal).toHaveBeenCalledWith(0, 10, -20, 0);
+    core.getNavApi().addGoal(1, 5, 8);
+    expect(fake.sim.sim_nav_goal_add).toHaveBeenCalledWith(1, 5, 8);
+    core.getNavApi().stampCircle(2, 3, 1.5, 255);
+    expect(fake.sim.sim_nav_stamp_circle).toHaveBeenCalledWith(1, 2, 3, 1.5, 255);
+    core.getNavApi().setAvoidance(true);
+    expect(fake.sim.sim_nav_set_avoidance).toHaveBeenCalledWith(38, 4096, 1);
 
     // Paused frame skips BOTH beforeStep, sim_step_frame, and afterStep!
     hooksCalled.length = 0;
