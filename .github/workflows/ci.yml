@@ -523,8 +523,11 @@ jobs:
           curl -fsS http://127.0.0.1:4873/-/ping >/dev/null
 
           export NPM_CONFIG_USERCONFIG="${VERDACCIO_DIR}/npmrc"
-          pnpm -r --filter "!@gerry-engine/sandbox" --filter "!@gerry-engine/bench-harness" \
-            publish --registry http://127.0.0.1:4873 --no-git-checks --force --provenance=false
+          mkdir -p "${VERDACCIO_DIR}/packs"
+          pnpm --filter "./packages/*" pack --pack-destination "${VERDACCIO_DIR}/packs"
+          for tgz in "${VERDACCIO_DIR}"/packs/*.tgz; do
+            npm publish "${tgz}" --registry http://127.0.0.1:4873 --provenance=false
+          done
 
           node packages/create-gerry-game/bin/create-gerry-game.mjs "${GAME_DIR}" \
             --yes --pm pnpm --mode 3d --no-install --no-git
