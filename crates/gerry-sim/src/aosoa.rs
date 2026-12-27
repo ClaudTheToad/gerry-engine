@@ -247,6 +247,10 @@ pub struct AoSoAWorld {
     pub mask_tier_b_crowd: HiBitSet64,
     /// Tier-B ballistic/bouncing shard entities (`8,000` entities).
     pub mask_tier_b_ballistic: HiBitSet64,
+    /// Entities participating in Pass-1 `d^2` 2-bit LOD packing (`VisibleChunkEntry._pad`).
+    pub mask_lod_crowd: HiBitSet64,
+    /// Vertical Slice Tier-B high-density projectile entities (strict IEEE 4-wide step).
+    pub mask_tier_b_bullets: HiBitSet64,
 }
 
 impl AoSoAWorld {
@@ -268,6 +272,8 @@ impl AoSoAWorld {
             mask_renderable: HiBitSet64::new(),
             mask_tier_b_crowd: HiBitSet64::new(),
             mask_tier_b_ballistic: HiBitSet64::new(),
+            mask_lod_crowd: HiBitSet64::new(),
+            mask_tier_b_bullets: HiBitSet64::new(),
         }
     }
 
@@ -314,6 +320,8 @@ impl AoSoAWorld {
         self.mask_renderable.clear();
         self.mask_tier_b_crowd.clear();
         self.mask_tier_b_ballistic.clear();
+        self.mask_lod_crowd.clear();
+        self.mask_tier_b_bullets.clear();
     }
 
     #[inline(always)]
@@ -568,5 +576,83 @@ impl AoSoAWorld {
         let b = &self.bounds[idx >> 2];
         let lane = idx & 3;
         [b.curr_px[lane], b.curr_py[lane], b.curr_pz[lane]]
+    }
+
+    /// Reads an entity's current `(pos, quat)` pose `[px, py, pz]` and `[qx, qy, qz, qw]`.
+    #[inline(always)]
+    pub fn entity_pose(&self, entity_id: u32) -> ([f32; 3], [f32; 4]) {
+        let idx = entity_id as usize;
+        if idx >= WORLD_MAX_ENTITIES {
+            return ([0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        }
+        let chunk = idx >> 2;
+        let lane = idx & 3;
+        let b = &self.bounds[chunk];
+        let t = &self.transforms[chunk];
+        (
+            [b.curr_px[lane], b.curr_py[lane], b.curr_pz[lane]],
+            [
+                t.curr_qx[lane],
+                t.curr_qy[lane],
+                t.curr_qz[lane],
+                t.curr_qw[lane],
+            ],
+        )
+    }
+
+    /// Clears all component/tier masks and resets sentinel bounds on `entity_id` without heap allocations.
+    #[inline]
+    pub fn despawn_entity(&mut self, entity_id: u32) {
+        let idx = entity_id as usize;
+        if idx >= WORLD_MAX_ENTITIES {
+            return;
+        }
+        let chunk = idx >> 2;
+        let lane = idx & 3;
+        self.bounds[chunk].bound_radius_padded[lane] = INACTIVE_BOUND_RADIUS_SENTINEL;
+        self.motion[chunk].vel_x[lane] = 0.0;
+        self.motion[chunk].vel_y[lane] = 0.0;
+        self.motion[chunk].vel_z[lane] = 0.0;
+        self.motion[chunk].spin_rate[lane] = 0.0;
+        self.entity_bucket[idx] = 0;
+        self.base_radius[idx] = 0.0;
+        self.mask_active.remove(entity_id);
+        self.mask_renderable.remove(entity_id);
+        self.mask_tier_b_crowd.remove(entity_id);
+        self.mask_tier_b_ballistic.remove(entity_id);
+        self.mask_lod_crowd.remove(entity_id);
+        self.mask_tier_b_bullets.remove(entity_id);
+    }
+
+    /// Toggles renderable culling participation for an already-spawned entity.
+    #[inline]
+    pub fn set_renderable(&mut self, entity_id: u32, renderable: bool) {
+        let idx = entity_id as usize;
+        if idx >= WORLD_MAX_ENTITIES {
+            return;
+        }
+        let b = &mut self.bounds[idx >> 2];
+        let lane = idx & 3;
+        if renderable {
+            b.bound_radius_padded[lane] = self.base_radius[idx].max(0.05);
+            self.mask_renderable.insert(entity_id);
+        } else {
+            b.bound_radius_padded[lane] = INACTIVE_BOUND_RADIUS_SENTINEL;
+            self.mask_renderable.remove(entity_id);
+        }
+    }
+
+    /// Updates `vel_*` for a Tier-B / light entity directly.
+    #[inline]
+    pub fn set_entity_velocity(&mut self, entity_id: u32, vel: [f32; 3]) {
+        let idx = entity_id as usize;
+        if idx >= WORLD_MAX_ENTITIES {
+            return;
+        }
+        let m = &mut self.motion[idx >> 2];
+        let lane = idx & 3;
+        m.vel_x[lane] = if vel[0].is_finite() { vel[0] } else { 0.0 };
+        m.vel_y[lane] = if vel[1].is_finite() { vel[1] } else { 0.0 };
+        m.vel_z[lane] = if vel[2].is_finite() { vel[2] } else { 0.0 };
     }
 }

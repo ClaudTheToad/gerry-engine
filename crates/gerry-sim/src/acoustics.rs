@@ -330,7 +330,7 @@ impl AcousticScheduler {
         }
         Self {
             slots,
-            ended_voices: Vec::with_capacity(MAX_SPATIAL_VOICES),
+            ended_voices: Vec::with_capacity(256),
             outbox_count: 0,
             outbox_dropped_count: 0,
             last_tick_rays_cast: 0,
@@ -425,6 +425,17 @@ impl AcousticScheduler {
         } else {
             None
         }
+    }
+
+    /// Returns normalized cached occlusion `[0.0..=1.0]` for any active slot matching `voice_token`.
+    #[inline]
+    pub fn cached_occlusion_for_token(&self, voice_token: u16) -> Option<f32> {
+        for s in &self.slots {
+            if s.active && s.voice_token == voice_token {
+                return Some((s.cached_occlusion as f32) * (1.0 / 65535.0));
+            }
+        }
+        None
     }
 
     #[inline]

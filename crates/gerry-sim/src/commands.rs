@@ -1,0 +1,721 @@
+//! Zero-Allocation Gameplay Command Ring Drain & Simulation Event Emission (`commands.rs`).
+
+use crate::acoustics::{AcousticScheduler, EndedVoiceEvent};
+use crate::anim::{
+    push_game_event, AnimWorld, ANIM_FLAG_EMIT_EVENTS, ANIM_FLAG_HERO, ANIM_FLAG_LOOP,
+    ANIM_FLAG_PLAYING,
+};
+use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
+use crate::entities::EntityRegistry;
+use crate::nav::grid::{NavGridDesc, NAV_DEFAULT_INFLATE_M, NAV_MASK_DEFAULT};
+use crate::nav::{NavCommand, NavWorld};
+use crate::physics::{PhysicsBackend, PhysicsCollisionEvent};
+use crate::slice::SliceWorld;
+use crate::world_sim::PlayerCameraState;
+use gerry_abi::{
+    AudioCommandPacket, DynamicShapeSpec, GameCommand, GameCommandBuffer, GameEvent,
+    GameEventBuffer, AUDIO_WASM_INBOX_CAPACITY, DYNAMIC_SHAPE_CAPSULE, DYNAMIC_SHAPE_CYLINDER,
+    DYNAMIC_SHAPE_SPHERE, GAME_CMD_CAPACITY, GAME_CMD_MAGIC, GAME_EVENT_CAPACITY,
+    GAME_EVENT_COLLISION_START, GAME_EVENT_COLLISION_STOP, GAME_EVENT_MAGIC,
+    GAME_EVENT_SPAWN_FAILED, GAME_EVENT_VOICE_ENDED, GAME_MAX_DYNAMIC_SHAPES, GAME_NONE_ENTITY,
+    GAME_OP_APPLY_IMPULSE, GAME_OP_DESPAWN, GAME_OP_NAV_ASSIGN, GAME_OP_NAV_CONFIGURE,
+    GAME_OP_NAV_GOAL_ADD, GAME_OP_NAV_RELEASE, GAME_OP_NAV_SET_AVOIDANCE, GAME_OP_NAV_SET_GOAL,
+    GAME_OP_NAV_STAMP_CIRCLE, GAME_OP_NAV_UNSTAMP, GAME_OP_NOP, GAME_OP_PLAY_SOUND_3D,
+    GAME_OP_SCENE_GROUP_SET, GAME_OP_SET_ANG_VEL, GAME_OP_SET_CAMERA_MODE, GAME_OP_SET_CAMERA_POSE,
+    GAME_OP_SET_ENTITY_FLAGS, GAME_OP_SET_GRAVITY, GAME_OP_SET_LIN_VEL, GAME_OP_SLICE_BREACH_DOOR,
+    GAME_OP_SLICE_RESTART, GAME_OP_SPAWN_BODY, GAME_OP_SPAWN_LIGHT, GAME_OP_STOP_VOICE,
+    GAME_OP_TELEPORT, GERRY_ABI_VERSION, SPAWN_FLAG_COLLISION_EVENTS, SPAWN_FLAG_RENDERABLE,
+    SPAWN_FLAG_SLEEPING, SPAWN_FLAG_TIER_B, WORLD_FLAG_BUILTIN_PLAYER,
+};
+use glam::{Quat, Vec3};
+
+/// Custom gameplay command opcode (`14`, inside `0..=63` API domain) setting an entity's VAT clip.
+pub const GAME_OP_SET_ANIM_CLIP: u8 = 14;
+/// Extended entity flag (`SetEntityFlags` bit 4) promoting an entity to `mask_lod_crowd`.
+pub const ENTITY_FLAG_EXT_LOD_CROWD: u32 = 1 << 4;
+/// Extended entity flag (`SetEntityFlags` bit 5) marking an entity hero-eligible for `RenderHeroTable`.
+pub const ENTITY_FLAG_EXT_HERO: u32 = 1 << 5;
+
+#[inline]
+fn decode_snorm16_quat(q16: [i16; 4]) -> [f32; 4] {
+    let raw = [
+        (q16[0] as f32) * (1.0 / 32767.0),
+        (q16[1] as f32) * (1.0 / 32767.0),
+        (q16[2] as f32) * (1.0 / 32767.0),
+        (q16[3] as f32) * (1.0 / 32767.0),
+    ];
+    let len_sq = raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3];
+    if !len_sq.is_finite() || len_sq <= 1.0e-12 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    [raw[0] * inv, raw[1] * inv, raw[2] * inv, raw[3] * inv]
+}
+
+#[inline]
+fn bounding_radius_for_shape(spec: &DynamicShapeSpec) -> f32 {
+    let h = spec.half_extents;
+    let raw = match spec.kind {
+        DYNAMIC_SHAPE_SPHERE => h[0],
+        DYNAMIC_SHAPE_CAPSULE => h[0] + h[1],
+        DYNAMIC_SHAPE_CYLINDER => (h[0] * h[0] + h[1] * h[1]).sqrt(),
+        _ => (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt(),
+    };
+    if raw.is_finite() && raw > 0.1 {
+        raw
+    } else {
+        0.5
+    }
+}
+
+/// Initializes a fresh frame event buffer header once at the start of `sim_step_frame`.
+#[inline]
+pub fn reset_event_buffer_frame(events: &mut GameEventBuffer, frame_epoch: u32) {
+    events.header.magic = GAME_EVENT_MAGIC;
+    events.header.abi_version = GERRY_ABI_VERSION;
+    events.header.capacity = GAME_EVENT_CAPACITY as u32;
+    events.header.count = 0;
+    events.header.dropped = 0;
+    events.header.frame_epoch = frame_epoch;
+}
+
+/// Drains `cmd_buf` in deterministic ring order and applies every command to simulation subsystems.
+#[allow(clippy::too_many_arguments)]
+pub fn drain_and_apply_commands<B: PhysicsBackend>(
+    cmd_buf: &mut GameCommandBuffer,
+    events: &mut GameEventBuffer,
+    entities: Option<&mut EntityRegistry>,
+    aosoa: &mut AoSoAWorld,
+    physics: &mut B,
+    acoustics: &mut AcousticScheduler,
+    nav: Option<&mut NavWorld>,
+    anim: Option<&mut AnimWorld>,
+    slice: Option<&mut SliceWorld>,
+    camera: &mut PlayerCameraState,
+    world_flags: &mut u32,
+    shape_specs: &[DynamicShapeSpec; GAME_MAX_DYNAMIC_SHAPES],
+    shape_count: usize,
+    outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
+    tick: u32,
+    pending_slice_restart: &mut bool,
+) -> u32 {
+    if cmd_buf.header.magic != GAME_CMD_MAGIC {
+        cmd_buf.header.magic = GAME_CMD_MAGIC;
+        cmd_buf.header.abi_version = GERRY_ABI_VERSION;
+        cmd_buf.header.capacity = GAME_CMD_CAPACITY as u32;
+        cmd_buf.header.count = 0;
+        return 0;
+    }
+
+    let cap = (cmd_buf.header.capacity as usize).min(GAME_CMD_CAPACITY);
+    let count = (cmd_buf.header.count as usize).min(cap);
+    if count == 0 {
+        cmd_buf.header.count = 0;
+        return 0;
+    }
+
+    let mut applied = 0u32;
+    let mut entities_opt = entities;
+    let mut nav_opt = nav;
+    let mut anim_opt = anim;
+    let mut slice_opt = slice;
+
+    for i in 0..count {
+        let cmd: GameCommand = cmd_buf.slots[i];
+        applied += 1;
+
+        match cmd.opcode {
+            GAME_OP_NOP => {}
+
+            GAME_OP_SPAWN_BODY => {
+                // SAFETY: `SpawnPayload` is `Pod` union arm covering bytes `8..32`.
+                let sp = unsafe { cmd.payload.spawn };
+                let shape_id = cmd.aux16;
+                let Some(reg) = entities_opt.as_deref_mut() else {
+                    push_game_event(
+                        events,
+                        GameEvent {
+                            kind: GAME_EVENT_SPAWN_FAILED,
+                            flags: 0,
+                            aux16: shape_id,
+                            a: cmd.target,
+                            b: shape_id as u32,
+                            pos: sp.pos,
+                            magnitude: 0.0,
+                            tick,
+                        },
+                    );
+                    continue;
+                };
+                let Some(entity_idx) = reg.index_of_live(cmd.target) else {
+                    push_game_event(
+                        events,
+                        GameEvent {
+                            kind: GAME_EVENT_SPAWN_FAILED,
+                            flags: 1,
+                            aux16: shape_id,
+                            a: cmd.target,
+                            b: shape_id as u32,
+                            pos: sp.pos,
+                            magnitude: 0.0,
+                            tick,
+                        },
+                    );
+                    continue;
+                };
+                if (shape_id as usize) >= shape_count
+                    || (shape_id as usize) >= GAME_MAX_DYNAMIC_SHAPES
+                {
+                    reg.free(cmd.target, aosoa, physics, nav_opt.as_deref_mut());
+                    push_game_event(
+                        events,
+                        GameEvent {
+                            kind: GAME_EVENT_SPAWN_FAILED,
+                            flags: 2,
+                            aux16: shape_id,
+                            a: cmd.target,
+                            b: shape_id as u32,
+                            pos: sp.pos,
+                            magnitude: 0.0,
+                            tick,
+                        },
+                    );
+                    continue;
+                }
+                let Some(pool_slot) = reg.alloc_body_slot(entity_idx) else {
+                    reg.free(cmd.target, aosoa, physics, nav_opt.as_deref_mut());
+                    push_game_event(
+                        events,
+                        GameEvent {
+                            kind: GAME_EVENT_SPAWN_FAILED,
+                            flags: 3,
+                            aux16: shape_id,
+                            a: cmd.target,
+                            b: shape_id as u32,
+                            pos: sp.pos,
+                            magnitude: 0.0,
+                            tick,
+                        },
+                    );
+                    continue;
+                };
+
+                let col_evts = (sp.spawn_flags & SPAWN_FLAG_COLLISION_EVENTS) != 0;
+                let sleeping = (sp.spawn_flags & SPAWN_FLAG_SLEEPING) != 0;
+                let renderable = (sp.spawn_flags & SPAWN_FLAG_RENDERABLE) != 0;
+                let scale = if sp.scale.is_finite() && sp.scale > 0.0 {
+                    sp.scale
+                } else {
+                    1.0
+                };
+
+                if !physics.activate_pooled_body_for_entity(
+                    pool_slot,
+                    entity_idx,
+                    shape_id,
+                    sp.pos,
+                    [0.0, 0.0, 0.0, 1.0],
+                    col_evts,
+                    sleeping,
+                ) {
+                    reg.rollback_body_slot(entity_idx);
+                    reg.free(cmd.target, aosoa, physics, nav_opt.as_deref_mut());
+                    push_game_event(
+                        events,
+                        GameEvent {
+                            kind: GAME_EVENT_SPAWN_FAILED,
+                            flags: 4,
+                            aux16: shape_id,
+                            a: cmd.target,
+                            b: shape_id as u32,
+                            pos: sp.pos,
+                            magnitude: 0.0,
+                            tick,
+                        },
+                    );
+                    continue;
+                }
+
+                let bound_r = bounding_radius_for_shape(&shape_specs[shape_id as usize]);
+                aosoa.spawn_entity_at(
+                    entity_idx,
+                    sp.pos,
+                    [0.0, 0.0, 0.0, 1.0],
+                    scale,
+                    bound_r,
+                    [0.0; 3],
+                    0.0,
+                    sp.cohort_bucket,
+                    renderable,
+                );
+                reg.tags[entity_idx as usize] = sp.tags;
+                reg.flags[entity_idx as usize] = sp.spawn_flags;
+            }
+
+            GAME_OP_SPAWN_LIGHT => {
+                let sp = unsafe { cmd.payload.spawn };
+                let Some(reg) = entities_opt.as_deref_mut() else {
+                    push_game_event(
+                        events,
+                        GameEvent {
+                            kind: GAME_EVENT_SPAWN_FAILED,
+                            flags: 0,
+                            aux16: cmd.aux16,
+                            a: cmd.target,
+                            b: cmd.aux16 as u32,
+                            pos: sp.pos,
+                            magnitude: 0.0,
+                            tick,
+                        },
+                    );
+                    continue;
+                };
+                let Some(entity_idx) = reg.index_of_live(cmd.target) else {
+                    push_game_event(
+                        events,
+                        GameEvent {
+                            kind: GAME_EVENT_SPAWN_FAILED,
+                            flags: 1,
+                            aux16: cmd.aux16,
+                            a: cmd.target,
+                            b: cmd.aux16 as u32,
+                            pos: sp.pos,
+                            magnitude: 0.0,
+                            tick,
+                        },
+                    );
+                    continue;
+                };
+
+                let renderable = (sp.spawn_flags & SPAWN_FLAG_RENDERABLE) != 0;
+                let scale = if sp.scale.is_finite() && sp.scale > 0.0 {
+                    sp.scale
+                } else {
+                    1.0
+                };
+                aosoa.spawn_entity_at(
+                    entity_idx,
+                    sp.pos,
+                    [0.0, 0.0, 0.0, 1.0],
+                    scale,
+                    0.5,
+                    [0.0; 3],
+                    0.0,
+                    sp.cohort_bucket,
+                    renderable,
+                );
+                if cmd.aux16 == 1 {
+                    aosoa.mask_tier_b_crowd.insert(entity_idx);
+                } else {
+                    aosoa.mask_tier_b_ballistic.insert(entity_idx);
+                }
+                reg.tags[entity_idx as usize] = sp.tags;
+                reg.flags[entity_idx as usize] = sp.spawn_flags;
+            }
+
+            GAME_OP_DESPAWN => {
+                if let Some(reg) = entities_opt.as_deref_mut() {
+                    if let Some(entity_idx) = reg.index_of_live(cmd.target) {
+                        if let Some(a) = anim_opt.as_deref_mut() {
+                            a.despawn_entity(entity_idx);
+                        }
+                        reg.free(cmd.target, aosoa, physics, nav_opt.as_deref_mut());
+                    }
+                }
+            }
+
+            GAME_OP_TELEPORT => {
+                let pq = unsafe { cmd.payload.pose };
+                let Some(reg) = entities_opt.as_deref() else {
+                    continue;
+                };
+                let Some(entity_idx) = reg.index_of_live(cmd.target) else {
+                    continue;
+                };
+                let raw_q = decode_snorm16_quat(pq.quat_snorm16);
+                let preserve = (cmd.flags & 0x80) != 0 && pq.quat_snorm16 == [0, 0, 0, 32767];
+                let quat = if preserve {
+                    aosoa.entity_pose(entity_idx).1
+                } else {
+                    raw_q
+                };
+                aosoa.teleport_entity(
+                    entity_idx,
+                    pq.pos,
+                    quat,
+                    aosoa.mask_renderable.contains(entity_idx),
+                );
+                if let Some(slot) = reg.body_slot(entity_idx) {
+                    physics.teleport_pooled_body(slot, pq.pos, quat, true);
+                }
+            }
+
+            GAME_OP_SET_LIN_VEL => {
+                let vp = unsafe { cmd.payload.vec3 };
+                let Some(reg) = entities_opt.as_deref() else {
+                    continue;
+                };
+                let Some(entity_idx) = reg.index_of_live(cmd.target) else {
+                    continue;
+                };
+                aosoa.set_entity_velocity(entity_idx, vp.v);
+                if let Some(slot) = reg.body_slot(entity_idx) {
+                    physics.set_body_velocity(slot, Some(vp.v), None);
+                }
+            }
+
+            GAME_OP_SET_ANG_VEL => {
+                let vp = unsafe { cmd.payload.vec3 };
+                let Some(reg) = entities_opt.as_deref() else {
+                    continue;
+                };
+                let Some(entity_idx) = reg.index_of_live(cmd.target) else {
+                    continue;
+                };
+                let idx = entity_idx as usize;
+                aosoa.motion[idx >> 2].spin_rate[idx & 3] =
+                    if vp.v[1].is_finite() { vp.v[1] } else { 0.0 };
+                if let Some(slot) = reg.body_slot(entity_idx) {
+                    physics.set_body_velocity(slot, None, Some(vp.v));
+                }
+            }
+
+            GAME_OP_APPLY_IMPULSE => {
+                let vp = unsafe { cmd.payload.vec3 };
+                let Some(reg) = entities_opt.as_deref() else {
+                    continue;
+                };
+                let Some(entity_idx) = reg.index_of_live(cmd.target) else {
+                    continue;
+                };
+                if let Some(slot) = reg.body_slot(entity_idx) {
+                    let pt = if vp.p == [0.0; 3] { None } else { Some(vp.p) };
+                    physics.apply_body_impulse(slot, vp.v, pt);
+                } else {
+                    let idx = entity_idx as usize;
+                    let c = idx >> 2;
+                    let l = idx & 3;
+                    if vp.v[0].is_finite() && vp.v[1].is_finite() && vp.v[2].is_finite() {
+                        aosoa.motion[c].vel_x[l] += vp.v[0];
+                        aosoa.motion[c].vel_y[l] += vp.v[1];
+                        aosoa.motion[c].vel_z[l] += vp.v[2];
+                    }
+                }
+            }
+
+            GAME_OP_PLAY_SOUND_3D => {
+                let sp = unsafe { cmd.payload.sound };
+                let bus_id = cmd.flags & 0x07;
+                let priority = (cmd.flags >> 3) & 0x07;
+                let looping = (cmd.flags & 0x40) != 0;
+                let duration_ticks = if looping { 0 } else { sp.duration_ticks.max(1) };
+                let base_gain = (sp.gain_unorm16 as f32) * (1.0 / 65535.0);
+                let fade_samples =
+                    (sp.fade_ms as u32).saturating_mul(48).min(u16::MAX as u32) as u16;
+                let voice_token = (cmd.target & 0xFFFF) as u16;
+                let attached_idx = if sp.attach_entity == GAME_NONE_ENTITY {
+                    u32::MAX
+                } else {
+                    entities_opt
+                        .as_deref()
+                        .and_then(|r| r.index_of_live(sp.attach_entity))
+                        .unwrap_or(u32::MAX)
+                };
+                acoustics.register_voice(
+                    voice_token,
+                    cmd.aux16 as u32,
+                    bus_id,
+                    priority,
+                    attached_idx,
+                    sp.pos,
+                    base_gain,
+                    sp.pitch_q8_8,
+                    duration_ticks,
+                    fade_samples,
+                    tick,
+                    physics,
+                    camera.curr_pos,
+                    outbox,
+                );
+            }
+
+            GAME_OP_STOP_VOICE => {
+                let voice_token = if cmd.target != 0 {
+                    (cmd.target & 0xFFFF) as u16
+                } else {
+                    cmd.aux16
+                };
+                acoustics.stop_voice(voice_token, tick, outbox);
+            }
+
+            GAME_OP_SET_CAMERA_POSE => {
+                let pq = unsafe { cmd.payload.pose };
+                let quat = decode_snorm16_quat(pq.quat_snorm16);
+                camera.set_external_pose(
+                    Vec3::from_array(pq.pos),
+                    Quat::from_xyzw(quat[0], quat[1], quat[2], quat[3]),
+                );
+            }
+
+            GAME_OP_SET_CAMERA_MODE => {
+                let fp = unsafe { cmd.payload.flags };
+                let builtin = (cmd.flags & 1) != 0 || (fp.set_mask & 1) != 0;
+                if builtin {
+                    *world_flags |= WORLD_FLAG_BUILTIN_PLAYER;
+                } else {
+                    *world_flags &= !WORLD_FLAG_BUILTIN_PLAYER;
+                }
+                camera.set_builtin_mode(builtin);
+            }
+
+            GAME_OP_SET_ENTITY_FLAGS => {
+                let fp = unsafe { cmd.payload.flags };
+                let Some(reg) = entities_opt.as_deref_mut() else {
+                    continue;
+                };
+                let Some(entity_idx) = reg.index_of_live(cmd.target) else {
+                    continue;
+                };
+                let cur = reg.flags[entity_idx as usize] as u32;
+                let next = (cur | fp.set_mask) & !fp.clear_mask;
+                reg.flags[entity_idx as usize] = next as u16;
+                aosoa.set_renderable(entity_idx, (next & (SPAWN_FLAG_RENDERABLE as u32)) != 0);
+                if (fp.clear_mask & (SPAWN_FLAG_TIER_B as u32)) != 0 {
+                    aosoa.mask_tier_b_crowd.remove(entity_idx);
+                    aosoa.mask_tier_b_ballistic.remove(entity_idx);
+                }
+                if (next & ENTITY_FLAG_EXT_LOD_CROWD) != 0 {
+                    aosoa.mask_lod_crowd.insert(entity_idx);
+                } else if (fp.clear_mask & ENTITY_FLAG_EXT_LOD_CROWD) != 0 {
+                    aosoa.mask_lod_crowd.remove(entity_idx);
+                }
+                if let Some(a) = anim_opt.as_deref_mut() {
+                    if (next & ENTITY_FLAG_EXT_HERO) != 0 {
+                        a.mask_hero_eligible.insert(entity_idx);
+                    } else if (fp.clear_mask & ENTITY_FLAG_EXT_HERO) != 0 {
+                        a.mask_hero_eligible.remove(entity_idx);
+                    }
+                }
+            }
+
+            GAME_OP_SET_GRAVITY => {
+                let vp = unsafe { cmd.payload.vec3 };
+                physics.set_gravity(vp.v);
+            }
+
+            GAME_OP_SET_ANIM_CLIP => {
+                if let Some(a) = anim_opt.as_deref_mut() {
+                    let target_idx = entities_opt
+                        .as_deref()
+                        .and_then(|r| r.index_of_live(cmd.target))
+                        .or(if (cmd.target as usize) < WORLD_MAX_ENTITIES {
+                            Some(cmd.target)
+                        } else {
+                            None
+                        });
+                    if let Some(entity_idx) = target_idx {
+                        let words = unsafe { cmd.payload.raw_words };
+                        let rate = f32::from_bits(words[0]);
+                        let phase_or_blend = f32::from_bits(words[1]);
+                        let clip_a = (cmd.aux16 & 0xFF) as u8;
+                        let clip_b = (cmd.aux16 >> 8) as u8;
+                        let looping = (cmd.flags & ANIM_FLAG_LOOP) != 0;
+                        let hero = (cmd.flags & ANIM_FLAG_HERO) != 0;
+                        let emit = (cmd.flags & ANIM_FLAG_EMIT_EVENTS) != 0;
+                        let mut a_flags = ANIM_FLAG_PLAYING;
+                        if looping {
+                            a_flags |= ANIM_FLAG_LOOP;
+                        }
+                        if hero {
+                            a_flags |= ANIM_FLAG_HERO;
+                        }
+                        if emit {
+                            a_flags |= ANIM_FLAG_EMIT_EVENTS;
+                        }
+                        let (phase, blend) = if (cmd.flags & 0x80) != 0 {
+                            (0.0, phase_or_blend)
+                        } else {
+                            (phase_or_blend, 0.0)
+                        };
+                        a.set_entity_clip(
+                            entity_idx,
+                            clip_a,
+                            clip_b,
+                            phase,
+                            if rate == 0.0 { 1.0 } else { rate },
+                            blend,
+                            words[2] as f32,
+                            a_flags,
+                            (words[3] & 0xFF) as u8,
+                        );
+                    }
+                }
+            }
+
+            #[cfg(feature = "dim3")]
+            GAME_OP_SLICE_BREACH_DOOR => {
+                if let Some(sw) = slice_opt.as_deref_mut() {
+                    sw.director.request_breach();
+                }
+            }
+            #[cfg(not(feature = "dim3"))]
+            GAME_OP_SLICE_BREACH_DOOR => {
+                let _ = &mut slice_opt;
+            }
+
+            GAME_OP_SLICE_RESTART => {
+                *pending_slice_restart = true;
+            }
+
+            GAME_OP_NAV_CONFIGURE..=GAME_OP_NAV_SET_AVOIDANCE => {
+                if let Some(n) = nav_opt.as_deref_mut() {
+                    let np = unsafe { cmd.payload.nav };
+                    let resolve_target = |raw: u32| -> u32 {
+                        entities_opt
+                            .as_deref()
+                            .and_then(|r| r.index_of_live(raw))
+                            .unwrap_or(raw)
+                    };
+                    let nav_cmd = match cmd.opcode {
+                        GAME_OP_NAV_CONFIGURE => Some(NavCommand::Configure(NavGridDesc {
+                            origin: [np.coords[0], np.coords[1]],
+                            cell_m: np.coords[2],
+                            w: np.arg0 as u16,
+                            h: np.arg1 as u16,
+                            y_lo: 0.05,
+                            y_hi: 2.2,
+                            inflate_m: NAV_DEFAULT_INFLATE_M,
+                            flags_mask: NAV_MASK_DEFAULT,
+                        })),
+                        GAME_OP_NAV_SET_GOAL => Some(NavCommand::SetGoal {
+                            slot: (cmd.target & 0xFF) as u8,
+                            x: np.coords[0],
+                            z: np.coords[1],
+                            flags: np.arg0,
+                        }),
+                        GAME_OP_NAV_GOAL_ADD => Some(NavCommand::GoalAdd {
+                            slot: (cmd.target & 0xFF) as u8,
+                            x: np.coords[0],
+                            z: np.coords[1],
+                        }),
+                        GAME_OP_NAV_RELEASE => Some(NavCommand::Release {
+                            slot: (cmd.target & 0xFF) as u8,
+                        }),
+                        GAME_OP_NAV_ASSIGN => Some(NavCommand::Assign {
+                            entity_id: resolve_target(cmd.target),
+                            slot: (np.arg0 & 0xFF) as u8,
+                            speed: np.coords[3],
+                        }),
+                        GAME_OP_NAV_STAMP_CIRCLE => Some(NavCommand::StampCircle {
+                            stamp_id: cmd.target,
+                            x: np.coords[0],
+                            z: np.coords[1],
+                            radius: np.coords[2],
+                            cost: (np.arg0 & 0xFF) as u8,
+                        }),
+                        GAME_OP_NAV_UNSTAMP => Some(NavCommand::Unstamp {
+                            stamp_id: cmd.target,
+                        }),
+                        GAME_OP_NAV_SET_AVOIDANCE => Some(NavCommand::SetAvoidance {
+                            enabled: np.arg1 != 0 || cmd.flags != 0,
+                            focus_x: np.coords[0],
+                            focus_z: np.coords[1],
+                            radius: np.coords[2],
+                            max_near: np.arg0,
+                        }),
+                        _ => None,
+                    };
+                    if let Some(nc) = nav_cmd {
+                        let scene = physics.static_scene_mut();
+                        n.apply_command(nc, scene, aosoa);
+                    }
+                }
+            }
+
+            GAME_OP_SCENE_GROUP_SET => {
+                let fp = unsafe { cmd.payload.flags };
+                let group_id = (cmd.target & 0xFFFF) as u16;
+                let enabled = cmd.aux16 != 0 || cmd.flags != 0;
+                let gain_q8 = fp.set_mask.min(255) as u8;
+                let changed = physics.set_static_group_enabled(group_id, enabled, gain_q8);
+                acoustics.mark_all_dirty();
+                if changed {
+                    if let Some(n) = nav_opt.as_deref_mut() {
+                        n.on_group_set(physics.static_scene_mut());
+                    }
+                }
+            }
+
+            _ => {}
+        }
+    }
+
+    cmd_buf.header.count = 0;
+    cmd_buf.header.applied_total = cmd_buf.header.applied_total.wrapping_add(applied);
+    applied
+}
+
+/// Drains buffered physics collision events & acoustic ended voices into [`GameEventBuffer`]
+/// using caller-owned pre-allocated scratch `Vec`s (`0` steady-state heap allocations).
+#[allow(clippy::too_many_arguments)]
+pub fn flush_collision_and_voice_events<B: PhysicsBackend>(
+    physics: &mut B,
+    acoustics: &mut AcousticScheduler,
+    entities: Option<&EntityRegistry>,
+    col_scratch: &mut Vec<PhysicsCollisionEvent>,
+    voice_scratch: &mut Vec<EndedVoiceEvent>,
+    events: &mut GameEventBuffer,
+    tick: u32,
+) {
+    col_scratch.clear();
+    let dropped_cols = physics.drain_collision_events(col_scratch);
+    events.header.dropped = events.header.dropped.saturating_add(dropped_cols);
+
+    let resolve_handle = |raw_idx: u32| -> u32 {
+        if raw_idx == GAME_NONE_ENTITY {
+            GAME_NONE_ENTITY
+        } else if let Some(reg) = entities {
+            reg.handle_at(raw_idx)
+        } else {
+            raw_idx
+        }
+    };
+
+    for ce in col_scratch.drain(..) {
+        push_game_event(
+            events,
+            GameEvent {
+                kind: if ce.started {
+                    GAME_EVENT_COLLISION_START
+                } else {
+                    GAME_EVENT_COLLISION_STOP
+                },
+                flags: 0,
+                aux16: 0,
+                a: resolve_handle(ce.entity_a),
+                b: resolve_handle(ce.entity_b),
+                pos: ce.contact_pos,
+                magnitude: ce.impulse_mag,
+                tick,
+            },
+        );
+    }
+
+    voice_scratch.clear();
+    acoustics.drain_ended_voices(voice_scratch);
+    for ve in voice_scratch.drain(..) {
+        push_game_event(
+            events,
+            GameEvent {
+                kind: GAME_EVENT_VOICE_ENDED,
+                flags: 0,
+                aux16: ve.voice_token,
+                a: ve.voice_id as u32,
+                b: ve.voice_token as u32,
+                pos: [0.0; 3],
+                magnitude: 0.0,
+                tick: ve.tick,
+            },
+        );
+    }
+}

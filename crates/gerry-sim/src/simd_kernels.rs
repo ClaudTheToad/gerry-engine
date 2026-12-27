@@ -8,13 +8,20 @@
 //!   culling/interpolation when built with `--features relaxed-simd` on `wasm32`, guaranteeing
 //!   zero `relaxed_*` opcodes leak into Rapier3D, Parry3D, or Tier-B physics.
 
+use crate::anim::{
+    AnimWorld, ANIM_FLAG_EMIT_EVENTS, ANIM_FLAG_FINISHED, ANIM_FLAG_LOOP, ANIM_FLAG_PLAYING,
+    VAT_MAX_PHASE_F32,
+};
 use crate::aosoa::{
     AoSoAWorld, KinematicsTransformChunk4, NavChunk4, SpatialBoundsChunk4, WORLD_COHORT_BUCKETS,
     WORLD_MAX_CHUNKS4,
 };
 use crate::arena::FrameBumpArena;
+use crate::entities::EntityRegistry;
 use gerry_abi::{
-    RenderBucketDescriptor, RenderInstanceRecord, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
+    GameEvent, GameEventBuffer, RenderAnimHeader, RenderBucketDescriptor, RenderHeroRecord,
+    RenderInstanceRecord, GAME_EVENT_ANIM_CLIP_MARKER, GAME_NONE_ENTITY, RENDER_ANIM_MAX_INSTANCES,
+    RENDER_HERO_MAX_COUNT, RENDER_HERO_TABLE_MAGIC, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
 };
 use glam::{Mat4, Quat, Vec2, Vec3};
 
@@ -145,12 +152,143 @@ impl FrustumPlanes {
 }
 
 /// Compact 4-byte arena entry recording a surviving `Chunk4` from Pass 1 hot frustum culling.
+/// `_pad` packs 4 x 2-bit distance LODs `(lod << (lane * 2))` for `mask_lod_crowd` lanes.
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct VisibleChunkEntry {
     chunk_idx: u16,
     vis_mask: u8,
     _pad: u8,
+}
+
+#[derive(Copy, Clone)]
+struct HeroCandidate {
+    dist_sq: f32,
+    entity_id: u32,
+    eff_bucket: u8,
+}
+
+impl HeroCandidate {
+    const EMPTY: Self = Self {
+        dist_sq: f32::INFINITY,
+        entity_id: u32::MAX,
+        eff_bucket: 0,
+    };
+}
+
+#[inline(always)]
+fn hero_is_better(a: &HeroCandidate, b: &HeroCandidate) -> bool {
+    a.dist_sq < b.dist_sq || (a.dist_sq == b.dist_sq && a.entity_id < b.entity_id)
+}
+
+#[inline(never)]
+fn sort_and_publish_heroes(
+    world: &AoSoAWorld,
+    anim: &mut AnimWorld,
+    entities: Option<&EntityRegistry>,
+    top: &mut [HeroCandidate; RENDER_HERO_MAX_COUNT],
+    count: usize,
+    safe_alpha: f32,
+    out_promoted_ids: &mut [u32; RENDER_HERO_MAX_COUNT],
+) -> usize {
+    let n = count.min(RENDER_HERO_MAX_COUNT);
+    for i in 1..n {
+        let key = top[i];
+        let mut j = i;
+        while j > 0 && hero_is_better(&key, &top[j - 1]) {
+            top[j] = top[j - 1];
+            j -= 1;
+        }
+        top[j] = key;
+    }
+
+    anim.hero_table.magic = RENDER_HERO_TABLE_MAGIC;
+    anim.hero_table.max_heroes = RENDER_HERO_MAX_COUNT as u32;
+    anim.hero_table.count = n as u32;
+    anim.promoted_hero_entities.fill(u32::MAX);
+
+    for i in 0..n {
+        let eid = top[i].entity_id;
+        out_promoted_ids[i] = eid;
+        anim.promoted_hero_entities[i] = eid;
+
+        let idx = eid as usize;
+        let chunk = idx >> 2;
+        let lane = idx & 3;
+        let b = &world.bounds[chunk];
+        let t = &world.transforms[chunk];
+
+        let px = t.prev_px[lane] + (b.curr_px[lane] - t.prev_px[lane]) * safe_alpha;
+        let py = t.prev_py[lane] + (b.curr_py[lane] - t.prev_py[lane]) * safe_alpha;
+        let pz = t.prev_pz[lane] + (b.curr_pz[lane] - t.prev_pz[lane]) * safe_alpha;
+        let sc = t.uniform_scale[lane];
+
+        let pq = [
+            t.prev_qx[lane],
+            t.prev_qy[lane],
+            t.prev_qz[lane],
+            t.prev_qw[lane],
+        ];
+        let mut cq = [
+            t.curr_qx[lane],
+            t.curr_qy[lane],
+            t.curr_qz[lane],
+            t.curr_qw[lane],
+        ];
+        let dot = pq[0] * cq[0] + pq[1] * cq[1] + pq[2] * cq[2] + pq[3] * cq[3];
+        if dot < 0.0 {
+            cq = [-cq[0], -cq[1], -cq[2], -cq[3]];
+        }
+        let mut q = [
+            pq[0] + (cq[0] - pq[0]) * safe_alpha,
+            pq[1] + (cq[1] - pq[1]) * safe_alpha,
+            pq[2] + (cq[2] - pq[2]) * safe_alpha,
+            pq[3] + (cq[3] - pq[3]) * safe_alpha,
+        ];
+        let qn = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+        if qn.is_finite() && qn >= 1.0e-12 {
+            let inv = 1.0 / qn.sqrt();
+            q = [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv];
+        } else {
+            q = [0.0, 0.0, 0.0, 1.0];
+        }
+        if q[3] < 0.0 {
+            q = [-q[0], -q[1], -q[2], -q[3]];
+        }
+
+        let (arch, h_flags) = if let Some(local) = anim.anim_index_of(eid) {
+            let ch = &anim.chunks[local >> 2];
+            let l = local & 3;
+            (ch.archetype_id[l] as u32, ch.flags[l] as u32)
+        } else {
+            (0, 0)
+        };
+        let handle = entities
+            .map(|r| {
+                let h = r.handle_at(eid);
+                if h == GAME_NONE_ENTITY {
+                    eid
+                } else {
+                    h
+                }
+            })
+            .unwrap_or(eid);
+
+        anim.hero_table.heroes[i] = RenderHeroRecord {
+            pos_scale: [px, py, pz, sc],
+            rot_quat: q,
+            anim: anim.encode_record(eid, safe_alpha),
+            entity_id: handle,
+            archetype_id: arch,
+            flags: h_flags,
+            _reserved: 0,
+        };
+    }
+
+    for i in n..RENDER_HERO_MAX_COUNT {
+        anim.hero_table.heroes[i] = RenderHeroRecord::zeroed();
+    }
+    n
 }
 
 const _: () = assert!(WORLD_MAX_CHUNKS4 <= u16::MAX as usize);
@@ -1348,9 +1486,43 @@ pub fn cull_and_compact_visible_instances(
             world,
             frustum,
             interp_alpha,
+            [0.0; 3],
             arena,
             out_instances,
             out_buckets,
+            None,
+            None,
+            None,
+        )
+    }
+}
+
+/// Culls and compacts visible instances AND scatters parallel [`RenderAnimRecord`] + [`RenderHeroTable`] streams.
+#[allow(clippy::too_many_arguments)]
+pub fn cull_and_compact_visible_instances_with_anim(
+    world: &AoSoAWorld,
+    frustum: &FrustumPlanes,
+    interp_alpha: f32,
+    camera_pos: [f32; 3],
+    arena: &mut FrameBumpArena,
+    out_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
+    out_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+    anim: Option<&mut AnimWorld>,
+    anim_header: Option<&mut RenderAnimHeader>,
+    entities: Option<&EntityRegistry>,
+) -> (u32, u32) {
+    unsafe {
+        cull_and_compact_visible_instances_inner(
+            world,
+            frustum,
+            interp_alpha,
+            camera_pos,
+            arena,
+            out_instances,
+            out_buckets,
+            anim,
+            anim_header,
+            entities,
         )
     }
 }
@@ -1360,13 +1532,18 @@ pub fn cull_and_compact_visible_instances(
     target_feature(enable = "relaxed-simd")
 )]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn cull_and_compact_visible_instances_inner(
     world: &AoSoAWorld,
     frustum: &FrustumPlanes,
     interp_alpha: f32,
+    camera_pos: [f32; 3],
     arena: &mut FrameBumpArena,
     out_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
     out_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+    mut anim_opt: Option<&mut AnimWorld>,
+    anim_header_opt: Option<&mut RenderAnimHeader>,
+    entities: Option<&EntityRegistry>,
 ) -> (u32, u32) {
     let p_nx = [
         simd4::splat(frustum.planes[0][0]),
@@ -1408,41 +1585,186 @@ unsafe fn cull_and_compact_visible_instances_inner(
         return (0, 0);
     };
 
-    // PASS 1: Scan ONLY Hot Stream A (`SpatialBoundsChunk4`, 64 B / 4 entities).
-    // Off-screen chunks (~75-85% of world) NEVER pull `KinematicsTransformChunk4` (192 B) into L1D!
     let bounds = &world.bounds;
     let entity_bucket = &world.entity_bucket;
+    let has_lod = !world.mask_lod_crowd.is_empty();
+    let has_hero = anim_opt
+        .as_ref()
+        .is_some_and(|a| !a.mask_hero_eligible.is_empty());
 
-    world
-        .mask_renderable
-        .for_each_chunk4(|chunk_idx, active_lane_mask| {
-            if chunk_idx >= WORLD_MAX_CHUNKS4 {
-                return;
-            }
-            let frustum_mask =
-                test_chunk4_frustum_simd(&bounds[chunk_idx], &p_nx, &p_ny, &p_nz, &p_d);
-            let vis_mask = frustum_mask & active_lane_mask;
-            if vis_mask != 0 {
-                let _ = visible_chunks.push(VisibleChunkEntry {
-                    chunk_idx: chunk_idx as u16,
-                    vis_mask,
-                    _pad: 0,
-                });
+    let [lod_t1_sq, lod_t2_sq] = anim_opt
+        .as_ref()
+        .map_or(crate::anim::DEFAULT_LOD_DIST_SQ, |a| {
+            a.lod_dist_sq_thresholds
+        });
+    let cam_x_v = simd4::splat(camera_pos[0]);
+    let cam_y_v = simd4::splat(camera_pos[1]);
+    let cam_z_v = simd4::splat(camera_pos[2]);
+
+    let mut top_heroes = [HeroCandidate::EMPTY; RENDER_HERO_MAX_COUNT];
+    let mut top_hero_len: usize = 0;
+    let mut worst_hero_idx: usize = 0;
+
+    // PASS 1: Scan ONLY Hot Stream A (`SpatialBoundsChunk4`, 64 B / 4 entities).
+    if !has_lod && !has_hero {
+        world
+            .mask_renderable
+            .for_each_chunk4(|chunk_idx, active_lane_mask| {
+                if chunk_idx >= WORLD_MAX_CHUNKS4 {
+                    return;
+                }
+                let frustum_mask =
+                    test_chunk4_frustum_simd(&bounds[chunk_idx], &p_nx, &p_ny, &p_nz, &p_d);
+                let vis_mask = frustum_mask & active_lane_mask;
+                if vis_mask != 0 {
+                    let _ = visible_chunks.push(VisibleChunkEntry {
+                        chunk_idx: chunk_idx as u16,
+                        vis_mask,
+                        _pad: 0,
+                    });
+                    let base_entity = chunk_idx << 2;
+                    let mut m = vis_mask;
+                    while m != 0 {
+                        let lane = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let b_id = (entity_bucket[base_entity + lane] as usize)
+                            & (WORLD_COHORT_BUCKETS - 1);
+                        bucket_counts[b_id] += 1;
+                    }
+                }
+            });
+    } else {
+        let anim_ref = anim_opt.as_deref();
+        world
+            .mask_renderable
+            .for_each_chunk4(|chunk_idx, active_lane_mask| {
+                if chunk_idx >= WORLD_MAX_CHUNKS4 {
+                    return;
+                }
+                let frustum_mask =
+                    test_chunk4_frustum_simd(&bounds[chunk_idx], &p_nx, &p_ny, &p_nz, &p_d);
+                let vis_mask = frustum_mask & active_lane_mask;
+                if vis_mask == 0 {
+                    return;
+                }
+
+                let lod_mask = if has_lod {
+                    world.mask_lod_crowd.chunk4_lane_mask(chunk_idx) & vis_mask
+                } else {
+                    0
+                };
+                let hero_mask = if let Some(a) = anim_ref {
+                    a.mask_hero_eligible.chunk4_lane_mask(chunk_idx) & vis_mask
+                } else {
+                    0
+                };
+
+                let mut dist_sq_4 = [0.0f32; 4];
+                if (lod_mask | hero_mask) != 0 {
+                    let b = &bounds[chunk_idx];
+                    let dx = simd4::sub(simd4::load(&b.curr_px), cam_x_v);
+                    let dy = simd4::sub(simd4::load(&b.curr_py), cam_y_v);
+                    let dz = simd4::sub(simd4::load(&b.curr_pz), cam_z_v);
+                    let d2 = simd4::add(
+                        simd4::add(simd4::mul(dx, dx), simd4::mul(dy, dy)),
+                        simd4::mul(dz, dz),
+                    );
+                    simd4::store(&mut dist_sq_4, d2);
+                }
+
+                let mut packed_lods: u8 = 0;
                 let base_entity = chunk_idx << 2;
                 let mut m = vis_mask;
                 while m != 0 {
                     let lane = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    let b_id =
+                    let lane_bit = 1u8 << lane;
+                    let entity_id = (base_entity + lane) as u32;
+                    let base_b =
                         (entity_bucket[base_entity + lane] as usize) & (WORLD_COHORT_BUCKETS - 1);
-                    bucket_counts[b_id] += 1;
+
+                    let lod = if (lod_mask & lane_bit) != 0 {
+                        let d2 = dist_sq_4[lane];
+                        let l = if d2 < lod_t1_sq {
+                            0u8
+                        } else if d2 < lod_t2_sq {
+                            1u8
+                        } else {
+                            2u8
+                        };
+                        packed_lods |= l << (lane * 2);
+                        l as usize
+                    } else {
+                        0
+                    };
+                    let eff_b = (base_b + lod).min(WORLD_COHORT_BUCKETS - 1);
+
+                    if (hero_mask & lane_bit) != 0 {
+                        let cand = HeroCandidate {
+                            dist_sq: dist_sq_4[lane],
+                            entity_id,
+                            eff_bucket: eff_b as u8,
+                        };
+                        if top_hero_len < RENDER_HERO_MAX_COUNT {
+                            top_heroes[top_hero_len] = cand;
+                            if top_hero_len == 0
+                                || hero_is_better(&top_heroes[worst_hero_idx], &cand)
+                            {
+                                worst_hero_idx = top_hero_len;
+                            }
+                            top_hero_len += 1;
+                        } else if hero_is_better(&cand, &top_heroes[worst_hero_idx]) {
+                            let evicted = top_heroes[worst_hero_idx];
+                            bucket_counts[evicted.eff_bucket as usize] += 1;
+                            top_heroes[worst_hero_idx] = cand;
+                            worst_hero_idx = 0;
+                            for k in 1..RENDER_HERO_MAX_COUNT {
+                                if hero_is_better(&top_heroes[worst_hero_idx], &top_heroes[k]) {
+                                    worst_hero_idx = k;
+                                }
+                            }
+                        } else {
+                            bucket_counts[eff_b] += 1;
+                        }
+                    } else {
+                        bucket_counts[eff_b] += 1;
+                    }
                 }
-            }
-        });
+
+                let _ = visible_chunks.push(VisibleChunkEntry {
+                    chunk_idx: chunk_idx as u16,
+                    vis_mask,
+                    _pad: packed_lods,
+                });
+            });
+    }
+
+    let safe_alpha = if interp_alpha.is_finite() {
+        interp_alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let mut promoted_ids = [u32::MAX; RENDER_HERO_MAX_COUNT];
+    let promoted_count = if let Some(anim) = anim_opt.as_deref_mut() {
+        sort_and_publish_heroes(
+            world,
+            anim,
+            entities,
+            &mut top_heroes,
+            top_hero_len,
+            safe_alpha,
+            &mut promoted_ids,
+        )
+    } else {
+        0
+    };
 
     // Prefix sum across the 32 cohort buckets, clamping gracefully to `RENDER_MAX_INSTANCES`.
     let mut bucket_cursors = [0u32; WORLD_COHORT_BUCKETS];
     let mut bucket_limits = [0u32; WORLD_COHORT_BUCKETS];
+    let mut bucket_firsts = [0u32; WORLD_COHORT_BUCKETS];
+    let mut bucket_clamped = [0u32; WORLD_COHORT_BUCKETS];
     let mut total_visible: u32 = 0;
     let mut active_buckets: usize = 0;
 
@@ -1459,6 +1781,8 @@ unsafe fn cull_and_compact_visible_instances_inner(
         let first = total_visible;
         bucket_cursors[b_id] = first;
         bucket_limits[b_id] = first + clamped_count;
+        bucket_firsts[b_id] = first;
+        bucket_clamped[b_id] = clamped_count;
 
         let archetype = world.cohorts[b_id];
         out_buckets[active_buckets] = RenderBucketDescriptor {
@@ -1471,19 +1795,48 @@ unsafe fn cull_and_compact_visible_instances_inner(
         total_visible += clamped_count;
     }
 
+    let (anim_first_instance, anim_instance_count) = if let Some(anim) = anim_opt.as_deref() {
+        let (c_first, c_end) = if anim.anim_cohort_count > 0 {
+            let f = (anim.anim_cohort_first as usize).min(WORLD_COHORT_BUCKETS);
+            let e = f
+                .saturating_add(anim.anim_cohort_count as usize)
+                .min(WORLD_COHORT_BUCKETS);
+            (f, e)
+        } else {
+            (0, WORLD_COHORT_BUCKETS)
+        };
+        let mut first_anim = u32::MAX;
+        let mut count_anim = 0u32;
+        for b_id in c_first..c_end {
+            if bucket_clamped[b_id] > 0 {
+                if first_anim == u32::MAX {
+                    first_anim = bucket_firsts[b_id];
+                }
+                count_anim = count_anim.saturating_add(bucket_clamped[b_id]);
+            }
+        }
+        if first_anim == u32::MAX {
+            (0, 0)
+        } else {
+            (first_anim, count_anim.min(RENDER_ANIM_MAX_INSTANCES as u32))
+        }
+    } else {
+        (0, 0)
+    };
+
+    if let (Some(anim), Some(hdr)) = (anim_opt.as_deref(), anim_header_opt) {
+        anim.write_header(hdr, anim_first_instance, anim_instance_count);
+    }
+
     if total_visible == 0 {
         return (0, 0);
     }
 
     // PASS 2: Lazy fetch of `KinematicsTransformChunk4` ONLY for surviving visible chunks,
     // SIMD `lerp` + shortest-path `nlerp` + 4x4 transpose + scatter into contiguous bucket slices!
-    let safe_alpha = if interp_alpha.is_finite() {
-        interp_alpha.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
     let alpha_v = simd4::splat(safe_alpha);
     let transforms = &world.transforms;
+    let mut anim_mut = anim_opt;
 
     for entry in visible_chunks.as_slice() {
         let chunk_idx = entry.chunk_idx as usize;
@@ -1493,20 +1846,187 @@ unsafe fn cull_and_compact_visible_instances_inner(
             alpha_v,
         );
         let base_entity = chunk_idx << 2;
+        let chunk_has_hero = promoted_count > 0
+            && anim_mut
+                .as_deref()
+                .is_some_and(|a| a.mask_hero_eligible.chunk4_lane_mask(chunk_idx) != 0);
+
         let mut m = entry.vis_mask;
         while m != 0 {
             let lane = m.trailing_zeros() as usize;
             m &= m - 1;
-            let b_id = (entity_bucket[base_entity + lane] as usize) & (WORLD_COHORT_BUCKETS - 1);
+            let entity_idx = (base_entity + lane) as u32;
+
+            if chunk_has_hero {
+                let mut is_promoted = false;
+                for &hid in &promoted_ids[..promoted_count] {
+                    if hid == entity_idx {
+                        is_promoted = true;
+                        break;
+                    }
+                }
+                if is_promoted {
+                    continue;
+                }
+            }
+
+            let base_b = (entity_bucket[base_entity + lane] as usize) & (WORLD_COHORT_BUCKETS - 1);
+            let lod = ((entry._pad >> (lane * 2)) & 3) as usize;
+            let b_id = (base_b + lod).min(WORLD_COHORT_BUCKETS - 1);
             let dst = bucket_cursors[b_id];
             if dst < bucket_limits[b_id] {
                 out_instances[dst as usize] = records4[lane];
+                if let Some(anim) = anim_mut.as_deref_mut() {
+                    if dst >= anim_first_instance {
+                        let anim_slot = (dst - anim_first_instance) as usize;
+                        if anim_slot < anim_instance_count as usize {
+                            anim.records[anim_slot] = anim.encode_record(entity_idx, safe_alpha);
+                        }
+                    }
+                }
                 bucket_cursors[b_id] = dst + 1;
             }
         }
     }
 
     (total_visible, active_buckets as u32)
+}
+
+/// Deterministic strict-IEEE 4-wide SIMD animation phase stepper (`#[inline(never)]`, ZERO FMA).
+/// Advances active `AnimChunk4` slots in `anim`, wraps looping clips `[0, 1)`, clamps non-looping
+/// clips to [`VAT_MAX_PHASE_F32`], and emits [`GAME_EVENT_ANIM_CLIP_MARKER`] for one-shot
+/// completions and event-enabled clip marker crossings.
+#[inline(never)]
+pub fn step_anim_phase_simd(
+    anim: &mut AnimWorld,
+    dt: f32,
+    tick: u32,
+    mut out_events: Option<&mut GameEventBuffer>,
+) {
+    if !dt.is_finite() || dt <= 0.0 {
+        return;
+    }
+    let dt_v = simd4::splat(dt);
+    let zero_v = simd4::splat(0.0);
+    let one_v = simd4::splat(1.0);
+    let max_phase_v = simd4::splat(VAT_MAX_PHASE_F32);
+
+    let anim_base_ent = anim.anim_chunk_base.saturating_mul(4);
+    let active_mask_chunks = &anim.mask_anim_active;
+    let marker_phases = &anim.clip_marker_phase;
+    let marker_ids = &anim.clip_marker_id;
+
+    // Collect chunk indices first using active HiBitSet words without borrowing `anim.chunks`.
+    let anim_chunks = &mut anim.chunks;
+    active_mask_chunks.for_each_chunk4(|chunk_idx, lane_mask| {
+        if chunk_idx >= crate::anim::ANIM_MAX_CHUNKS4 {
+            return;
+        }
+        let ch = &mut anim_chunks[chunk_idx];
+
+        let mut play_bits = 0u8;
+        let mut loop_bits = 0u8;
+        for l in 0..4 {
+            if (lane_mask & (1 << l)) != 0 && (ch.flags[l] & ANIM_FLAG_PLAYING) != 0 {
+                play_bits |= 1 << l;
+                if (ch.flags[l] & ANIM_FLAG_LOOP) != 0 {
+                    loop_bits |= 1 << l;
+                }
+            }
+        }
+        if play_bits == 0 {
+            return;
+        }
+
+        let prev = simd4::load(&ch.phase_curr);
+        let rate = simd4::max(simd4::load(&ch.rate), zero_v);
+        let play_m = simd4::lane_mask4(play_bits);
+        let loop_m = simd4::lane_mask4(loop_bits);
+
+        let next_raw = simd4::add(prev, simd4::mul(rate, dt_v));
+        let ge1 = simd4::cmp_ge_mask(next_raw, one_v);
+
+        // Looping wrap modulo 1.0 (handles rates cleanly up to 2.0 cycles/tick without scalar division).
+        let wrap1 = simd4::sub(next_raw, one_v);
+        let ge1_b = simd4::cmp_ge_mask(wrap1, one_v);
+        let wrap2 = simd4::blend_mask(ge1_b, simd4::sub(wrap1, one_v), wrap1);
+        let looped = simd4::min(
+            simd4::max(simd4::blend_mask(ge1, wrap2, next_raw), zero_v),
+            max_phase_v,
+        );
+
+        // Non-looping clamp to `VAT_MAX_PHASE_F32`.
+        let clamped = simd4::min(simd4::max(next_raw, zero_v), max_phase_v);
+        let computed = simd4::blend_mask(loop_m, looped, clamped);
+        let final_curr = simd4::blend_mask(play_m, computed, prev);
+
+        simd4::store(&mut ch.phase_prev, prev);
+        simd4::store(&mut ch.phase_curr, final_curr);
+
+        // Detect one-shot finish (`playing & !looping & ge1`) and hero/marked clip events.
+        let one_shot_finish_mask =
+            simd4::movemask4(simd4::bit_and(simd4::and_not(play_m, loop_m), ge1)) & play_bits;
+        let wrap_mask = simd4::movemask4(simd4::bit_and(loop_m, ge1)) & play_bits;
+
+        let mut pm = play_bits;
+        while pm != 0 {
+            let l = pm.trailing_zeros() as usize;
+            pm &= pm - 1;
+            let l_bit = 1u8 << l;
+            let clip = ch.clip_a[l];
+            let ent_idx = anim_base_ent + ((chunk_idx as u32) << 2) + (l as u32);
+            let p_old = ch.phase_prev[l];
+            let p_new = ch.phase_curr[l];
+
+            if (one_shot_finish_mask & l_bit) != 0 && (ch.flags[l] & ANIM_FLAG_FINISHED) == 0 {
+                ch.flags[l] |= ANIM_FLAG_FINISHED;
+                if let Some(buf) = out_events.as_deref_mut() {
+                    crate::anim::push_game_event(
+                        buf,
+                        GameEvent {
+                            kind: GAME_EVENT_ANIM_CLIP_MARKER,
+                            flags: 1, // ClipFinished
+                            aux16: clip as u16,
+                            a: ent_idx,
+                            b: clip as u32,
+                            pos: [0.0; 3],
+                            magnitude: p_new,
+                            tick,
+                        },
+                    );
+                }
+            }
+
+            if (ch.flags[l] & ANIM_FLAG_EMIT_EVENTS) != 0 {
+                let mp = marker_phases[clip as usize];
+                if (0.0..1.0).contains(&mp) {
+                    let wrapped = (wrap_mask & l_bit) != 0;
+                    let crossed = if wrapped {
+                        p_old < mp || p_new >= mp
+                    } else {
+                        p_old < mp && p_new >= mp
+                    };
+                    if crossed {
+                        if let Some(buf) = out_events.as_deref_mut() {
+                            crate::anim::push_game_event(
+                                buf,
+                                GameEvent {
+                                    kind: GAME_EVENT_ANIM_CLIP_MARKER,
+                                    flags: 2, // MarkerHit
+                                    aux16: clip as u16,
+                                    a: ent_idx,
+                                    b: marker_ids[clip as usize] as u32,
+                                    pos: [0.0; 3],
+                                    magnitude: p_new,
+                                    tick,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 // ============================================================================
@@ -2012,4 +2532,174 @@ pub fn nav_flowgen_row_simd_u16x8(
         }
         ix += 1;
     }
+}
+
+/// Summary returned by strict-IEEE 4-wide [`step_bullets_simd`].
+#[derive(Copy, Clone, Debug, Default)]
+pub struct BulletSimStepSummary {
+    pub wall_or_bounds_hits: u32,
+    pub player_hits: u32,
+    pub player_hit_pos: [f32; 3],
+    pub despawn_count: usize,
+}
+
+/// Strict IEEE-754 4-wide SIMD projectile integration + static solid-grid / door collision +
+/// SIMD player squared-distance `movemask4` hit detection (0 `relaxed-simd`, 0 allocations).
+#[cfg(feature = "dim3")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn step_bullets_simd(
+    world: &mut AoSoAWorld,
+    dt: f32,
+    solid_grid: &[u8],
+    grid_origin_x: f32,
+    grid_origin_z: f32,
+    grid_inv_cell: f32,
+    grid_w: usize,
+    grid_h: usize,
+    door_closed: bool,
+    door_min: [f32; 3],
+    door_max: [f32; 3],
+    arena_bounds: [f32; 4],
+    player_pos: [f32; 3],
+    player_hit_r_sq: f32,
+    despawn_out: &mut [u32],
+) -> BulletSimStepSummary {
+    let mut summary = BulletSimStepSummary::default();
+    if !dt.is_finite() || dt <= 0.0 || grid_w == 0 || grid_h == 0 {
+        return summary;
+    }
+
+    let dt_v = simd4::splat(dt);
+    let px_target = simd4::splat(player_pos[0]);
+    let pz_target = simd4::splat(player_pos[2]);
+    let py_target = simd4::splat(player_pos[1]);
+    let r2_v = simd4::splat(player_hit_r_sq);
+    let py_tol = simd4::splat(1.25);
+
+    let min_x = simd4::splat(arena_bounds[0]);
+    let max_x = simd4::splat(arena_bounds[1]);
+    let min_z = simd4::splat(arena_bounds[2]);
+    let max_z = simd4::splat(arena_bounds[3]);
+    let zero_v = simd4::splat(0.0);
+    let roof_y = simd4::splat(8.5);
+
+    let bounds = &mut world.bounds;
+    let transforms = &mut world.transforms;
+    let motion = &world.motion;
+
+    world
+        .mask_tier_b_bullets
+        .for_each_chunk4(|chunk_idx, active_mask| {
+            if chunk_idx >= WORLD_MAX_CHUNKS4 {
+                return;
+            }
+            let b = &mut bounds[chunk_idx];
+            let t = &mut transforms[chunk_idx];
+            let m = &motion[chunk_idx];
+
+            let px = simd4::load(&b.curr_px);
+            let py = simd4::load(&b.curr_py);
+            let pz = simd4::load(&b.curr_pz);
+            let vx = simd4::load(&m.vel_x);
+            let vy = simd4::load(&m.vel_y);
+            let vz = simd4::load(&m.vel_z);
+
+            let nx = simd4::add(px, simd4::mul(vx, dt_v));
+            let ny = simd4::add(py, simd4::mul(vy, dt_v));
+            let nz = simd4::add(pz, simd4::mul(vz, dt_v));
+
+            // Bounds check in SIMD (`nx < min_x | nx > max_x | nz < min_z | nz > max_z | ny <= 0 | ny >= 8.5`)
+            let oob_x = simd4::movemask4(simd4::cmp_lt_mask(nx, min_x))
+                | simd4::movemask4(simd4::cmp_lt_mask(max_x, nx));
+            let oob_z = simd4::movemask4(simd4::cmp_lt_mask(nz, min_z))
+                | simd4::movemask4(simd4::cmp_lt_mask(max_z, nz));
+            let oob_y = simd4::movemask4(simd4::cmp_lt_mask(ny, zero_v))
+                | simd4::movemask4(simd4::cmp_lt_mask(roof_y, ny));
+            let oob_mask = (oob_x | oob_z | oob_y) & active_mask;
+
+            // Player squared-distance + height band hit check in SIMD -> `movemask4`
+            let dx = simd4::sub(nx, px_target);
+            let dz = simd4::sub(nz, pz_target);
+            let dy = simd4::abs(simd4::sub(ny, py_target));
+            let d2 = simd4::add(simd4::mul(dx, dx), simd4::mul(dz, dz));
+            let hit_rad = simd4::cmp_lt_mask(d2, r2_v);
+            let hit_y = simd4::cmp_lt_mask(dy, py_tol);
+            let player_hit_mask =
+                simd4::movemask4(simd4::bit_and(hit_rad, hit_y)) & active_mask & !oob_mask;
+
+            if active_mask == 0b1111 {
+                simd4::store(&mut t.prev_px, px);
+                simd4::store(&mut t.prev_py, py);
+                simd4::store(&mut t.prev_pz, pz);
+                simd4::store(&mut b.curr_px, nx);
+                simd4::store(&mut b.curr_py, ny);
+                simd4::store(&mut b.curr_pz, nz);
+            } else {
+                let lm = simd4::lane_mask4(active_mask);
+                let old_ppx = simd4::load(&t.prev_px);
+                let old_ppy = simd4::load(&t.prev_py);
+                let old_ppz = simd4::load(&t.prev_pz);
+                simd4::store(&mut t.prev_px, simd4::blend_mask(lm, px, old_ppx));
+                simd4::store(&mut t.prev_py, simd4::blend_mask(lm, py, old_ppy));
+                simd4::store(&mut t.prev_pz, simd4::blend_mask(lm, pz, old_ppz));
+                simd4::store(&mut b.curr_px, simd4::blend_mask(lm, nx, px));
+                simd4::store(&mut b.curr_py, simd4::blend_mask(lm, ny, py));
+                simd4::store(&mut b.curr_pz, simd4::blend_mask(lm, nz, pz));
+            }
+
+            let base_id = (chunk_idx as u32) << 2;
+            let mut m_active = active_mask;
+            while m_active != 0 {
+                let lane = m_active.trailing_zeros() as usize;
+                m_active &= m_active - 1;
+                let lbit = 1u8 << lane;
+
+                let mut kill = (oob_mask & lbit) != 0;
+                let bx = b.curr_px[lane];
+                let by = b.curr_py[lane];
+                let bz = b.curr_pz[lane];
+
+                if !kill {
+                    if (player_hit_mask & lbit) != 0 {
+                        summary.player_hits += 1;
+                        if summary.player_hits == 1 {
+                            summary.player_hit_pos = [bx, by, bz];
+                        }
+                        kill = true;
+                    } else if door_closed
+                        && bx >= door_min[0]
+                        && bx <= door_max[0]
+                        && by >= door_min[1]
+                        && by <= door_max[1]
+                        && bz >= door_min[2]
+                        && bz <= door_max[2]
+                    {
+                        summary.wall_or_bounds_hits += 1;
+                        kill = true;
+                    } else if by < 3.6 {
+                        let gx = ((bx - grid_origin_x) * grid_inv_cell) as isize;
+                        let gz = ((bz - grid_origin_z) * grid_inv_cell) as isize;
+                        if gx >= 0
+                            && (gx as usize) < grid_w
+                            && gz >= 0
+                            && (gz as usize) < grid_h
+                            && solid_grid[(gz as usize) * grid_w + (gx as usize)] != 0
+                        {
+                            summary.wall_or_bounds_hits += 1;
+                            kill = true;
+                        }
+                    }
+                } else {
+                    summary.wall_or_bounds_hits += 1;
+                }
+
+                if kill && summary.despawn_count < despawn_out.len() {
+                    despawn_out[summary.despawn_count] = base_id + (lane as u32);
+                    summary.despawn_count += 1;
+                }
+            }
+        });
+
+    summary
 }
