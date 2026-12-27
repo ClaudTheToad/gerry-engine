@@ -902,8 +902,7 @@ impl DspEngine {
     fn refresh_all_spatial_targets_for_listener(&mut self) {
         let listener = self.listener;
         let sr = self.sample_rate_hz;
-        for bi in 0..PRIMARY_BATCHES {
-            let batch = &mut self.batches[bi];
+        for batch in &mut self.batches[..PRIMARY_BATCHES] {
             for li in 0..4 {
                 if batch.active[li] && batch.spatial_3d[li] {
                     let pos = [batch.pos_x[li], batch.pos_y[li], batch.pos_z[li]];
@@ -1061,8 +1060,8 @@ impl DspEngine {
     #[inline]
     pub fn count_active_primary_voices(&self) -> u32 {
         let mut count = 0u32;
-        for bi in 0..PRIMARY_BATCHES {
-            let a = &self.batches[bi].active;
+        for batch in &self.batches[..PRIMARY_BATCHES] {
+            let a = &batch.active;
             count += (a[0] as u32) + (a[1] as u32) + (a[2] as u32) + (a[3] as u32);
         }
         count
