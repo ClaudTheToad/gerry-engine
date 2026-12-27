@@ -1,8 +1,12 @@
+import * as THREE from 'three';
 import {
-  AUDIO_COMMAND_PACKET_BYTES,
-  AUDIO_PACKET_BYTE_OFFSETS,
-  AudioOpcode,
+  COHORT_ARCHETYPE_BYTE_OFFSETS,
+  COHORT_ARCHETYPE_BYTES,
+  GAME_COMMAND_BUFFER_BYTE_OFFSETS,
+  GAME_COMMAND_BYTE_OFFSETS,
+  GAME_COMMAND_BYTES,
   GAME_UI_SLOTS,
+  GERRY_ABI_VERSION,
   GameEventKind,
   GameOpcode,
   GameWorldMode,
@@ -12,6 +16,8 @@ import {
   SLICE_STATE_HEADER_BYTES,
   SLICE_STATE_MAGIC,
   SlicePhase,
+  WORLD_BUILD_TABLES_BYTE_OFFSETS,
+  WORLD_BUILD_TABLES_BYTES,
   WORLD_CONFIG_BYTE_OFFSETS,
   WORLD_CONFIG_BYTES,
   WORLD_FLAG_BUILTIN_PLAYER,
@@ -24,11 +30,13 @@ import {
   createLowPolyBulletPreset,
 } from '@gerry-engine/renderer-webgpu';
 import { AudioOutboxTap, SANDBOX_TAP_SLOTS, wrapSandboxGameHost } from './sandbox-tap';
-import {
-  type LoadedCookedVatHero,
-  loadCookedVatAndHeroAsset,
-  resolveAssetsRootFromWasmBase,
-} from './vat-loader';
+
+export const SLICE_BUCKET_DOOR = 25;
+export const SLICE_BUCKET_ENEMY = 26;
+export const SLICE_BUCKET_TURRET = 27;
+export const SLICE_BUCKET_BOSS = 28;
+export const SLICE_BUCKET_PICKUP = 29;
+export const SLICE_BUCKET_BULLET = 30;
 
 export const SLICE_CTL_CHANNEL = 'gerry-sandbox-slice-ctl';
 
@@ -136,13 +144,6 @@ export function createSliceGameDefinition(opts: { seed?: number; difficultyCode?
       g.behavior('sliceConductor', {
         start() {
           g.camera.useBuiltinFps(true);
-          // Seed initial spatial acoustic alarm behind the Vault Door `(0, 1.7, -30)`
-          g.audio.play3d(g.audio.builtin.ping, 0, 1.7, -30, {
-            loop: true,
-            bus: 'critical',
-            gain: 0.9,
-            priority: 1,
-          });
         },
         update() {
           const autoFire = g.ui.state.autoFire > 0.5;
@@ -195,7 +196,6 @@ export function createSliceGameHost(opts: {
   });
   const inner = createGameplayHost(game, { onUiEvent: opts.onUiEvent });
   const tap = new AudioOutboxTap();
-  let loadedVatHero: LoadedCookedVatHero | null = null;
   let doorOpenedSent = false;
   let doorOpenStartTick = 0;
   let pendingDifficulty = opts.difficultyCode ?? 1;
@@ -205,7 +205,11 @@ export function createSliceGameHost(opts: {
   let ctlChannel: BroadcastChannel | null = null;
 
   const bulletPreset = createLowPolyBulletPreset(0.16, 0x38bdf8, 1.7);
-  const doorPreset = createDynamicDoorCohortPreset(3.2, 3.8, 0.6);
+  const doorPreset = createDynamicDoorCohortPreset(1.2, 3.4, 3.0);
+  const enemyGeom = new THREE.CapsuleGeometry(0.45, 0.7, 4, 8);
+  const turretGeom = new THREE.CylinderGeometry(0.45, 0.55, 1.0, 10);
+  const bossGeom = new THREE.BoxGeometry(1.4, 1.8, 1.4);
+  const pickupGeom = new THREE.OctahedronGeometry(0.55, 0);
 
   if (opts.listenBroadcast && typeof BroadcastChannel !== 'undefined') {
     ctlChannel = new BroadcastChannel(SLICE_CTL_CHANNEL);
@@ -223,104 +227,113 @@ export function createSliceGameHost(opts: {
     };
   }
 
-  const sendSceneGroupDoorOpen = (sim: SimWasmExports): void => {
-    const cmdPtr = typeof sim.sim_cmd_ptr === 'function' ? sim.sim_cmd_ptr() : 0;
-    if (cmdPtr <= 0 || cmdPtr + 128 > sim.memory.buffer.byteLength) return;
-    // Append a SceneGroupSet command disabling group 1 ("vault_door") in Wasm scene
+  const sendSliceBreachDoor = (sim: SimWasmExports): void => {
+    const cmdPtr = typeof sim.sim_cmd_ptr === 'function' ? sim.sim_cmd_ptr() >>> 0 : 0;
+    if (cmdPtr === 0 || cmdPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.slots + GAME_COMMAND_BYTES > sim.memory.buffer.byteLength) {
+      return;
+    }
     const u32 = new Uint32Array(sim.memory.buffer, cmdPtr, 16);
-    const u8 = new Uint8Array(sim.memory.buffer);
-    const cap = u32[2] ?? 0;
-    const count = u32[3] ?? 0;
+    const cap = u32[GAME_COMMAND_BUFFER_BYTE_OFFSETS.capacity >>> 2] ?? 0;
+    const count = u32[GAME_COMMAND_BUFFER_BYTE_OFFSETS.count >>> 2] ?? 0;
     if (cap === 0 || count >= cap) return;
-    const slotOff = cmdPtr + 64 + count * 32;
-    if (slotOff + 32 > sim.memory.buffer.byteLength) return;
-    u8[slotOff] = GameOpcode.SceneGroupSet;
-    u8[slotOff + 1] = 0; // enabled = 0 (open door!)
-    const dv = new DataView(sim.memory.buffer, slotOff, 32);
-    dv.setUint16(2, 1, true); // groupId = 1 (vault_door)
-    dv.setUint32(4, 0, true);
-    u32[3] = count + 1;
+    const slotOff = cmdPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.slots + count * GAME_COMMAND_BYTES;
+    if (slotOff + GAME_COMMAND_BYTES > sim.memory.buffer.byteLength) return;
+    new Uint8Array(sim.memory.buffer, slotOff, GAME_COMMAND_BYTES).fill(0);
+    new DataView(sim.memory.buffer, slotOff, GAME_COMMAND_BYTES).setUint8(
+      GAME_COMMAND_BYTE_OFFSETS.opcode,
+      GameOpcode.SliceBreachDoor,
+    );
+    u32[GAME_COMMAND_BUFFER_BYTE_OFFSETS.count >>> 2] = count + 1;
   };
 
   return wrapSandboxGameHost(inner, {
     tap,
-    async onBeforeInit(ctx: EngineGameHostContext): Promise<void> {
-      const assetsBase = `${resolveAssetsRootFromWasmBase(opts.wasmBaseUrl)}assets/`;
-      loadedVatHero = await loadCookedVatAndHeroAsset(
-        ctx.renderer,
-        assetsBase,
-        'horde-worm',
-        true,
-      ).catch(() => null);
-
-      if (loadedVatHero) {
-        ctx.renderer.registerVatCohort(
-          2,
-          0,
-          loadedVatHero.vatGeometry,
-          {
-            name: 'SliceHuskVAT',
-            color: 0xf43f5e,
-            roughness: 0.45,
-            metalness: 0.18,
-            castShadow: true,
-            receiveShadow: true,
-          },
-          loadedVatHero.vatBinding,
-        );
-        if (loadedVatHero.heroSource) {
-          ctx.renderer.registerHeroArchetype({
-            archetypeId: 0,
-            source: loadedVatHero.heroSource,
-            clips: loadedVatHero.heroClips,
-            maxPoolSize: 32,
-          });
-        }
-      }
-
-      // Register crisp low-poly bullet-curtain geometry and Vault Door cohort preset
-      ctx.renderer.registerCohortGeometry(0, bulletPreset.geometry);
-      ctx.renderer.registerCohortMaterial(0, bulletPreset.material);
-      ctx.renderer.registerCohortGeometry(1, doorPreset.geometry);
-      ctx.renderer.registerCohortMaterial(1, doorPreset.material);
-    },
-    onInit(ctx: EngineGameHostContext): void {
+    onBeforeInit(ctx: EngineGameHostContext): void {
       const cfgPtr =
-        typeof ctx.sim.sim_config_ptr === 'function' ? ctx.sim.sim_config_ptr() : 0;
+        typeof ctx.sim.sim_config_ptr === 'function' ? ctx.sim.sim_config_ptr() >>> 0 : 0;
       if (cfgPtr > 0 && cfgPtr + WORLD_CONFIG_BYTES <= ctx.sim.memory.buffer.byteLength) {
         const dv = new DataView(ctx.sim.memory.buffer, cfgPtr, WORLD_CONFIG_BYTES);
+        dv.setUint32(WORLD_CONFIG_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
         dv.setUint32(WORLD_CONFIG_BYTE_OFFSETS.mode, GameWorldMode.Slice, true);
         dv.setUint32(WORLD_CONFIG_BYTE_OFFSETS.flags, WORLD_FLAG_BUILTIN_PLAYER, true);
         dv.setUint32(WORLD_CONFIG_BYTE_OFFSETS.bodyCapacity, 12_000, true);
+        dv.setUint32(WORLD_CONFIG_BYTE_OFFSETS.cohortCount, 31, true);
+        dv.setUint32(WORLD_CONFIG_BYTE_OFFSETS.seed, (opts.seed ?? 1337) >>> 0, true);
         dv.setUint32(WORLD_CONFIG_BYTE_OFFSETS.difficulty, pendingDifficulty >>> 0, true);
       }
 
-      if (typeof ctx.sim.sim_nav_configure === 'function') {
-        ctx.sim.sim_nav_configure(-32, -64, 1.0, 64, 96);
-        ctx.sim.sim_nav_set_goal?.(0, 0, 12, 0);
-        ctx.sim.sim_nav_set_avoidance?.(38, 4096, 1);
+      const tblPtr =
+        typeof ctx.sim.sim_build_tables_ptr === 'function'
+          ? ctx.sim.sim_build_tables_ptr() >>> 0
+          : 0;
+      if (tblPtr > 0 && tblPtr + WORLD_BUILD_TABLES_BYTES <= ctx.sim.memory.buffer.byteLength) {
+        const dv = new DataView(ctx.sim.memory.buffer, tblPtr, WORLD_BUILD_TABLES_BYTES);
+        for (const bucket of [
+          SLICE_BUCKET_DOOR,
+          SLICE_BUCKET_ENEMY,
+          SLICE_BUCKET_TURRET,
+          SLICE_BUCKET_BOSS,
+          SLICE_BUCKET_PICKUP,
+          SLICE_BUCKET_BULLET,
+        ]) {
+          const cOff = WORLD_BUILD_TABLES_BYTE_OFFSETS.cohorts + bucket * COHORT_ARCHETYPE_BYTES;
+          dv.setUint32(cOff + COHORT_ARCHETYPE_BYTE_OFFSETS.meshId, bucket, true);
+          dv.setUint32(cOff + COHORT_ARCHETYPE_BYTE_OFFSETS.materialId, bucket, true);
+          dv.setUint32(cOff + COHORT_ARCHETYPE_BYTE_OFFSETS.flags, 0, true);
+        }
       }
+
+      // Bind dedicated non-overlapping geometries/materials for all Slice buckets (25..30)
+      ctx.renderer.registerCohortGeometry(SLICE_BUCKET_DOOR, doorPreset.geometry);
+      ctx.renderer.registerCohortMaterial(SLICE_BUCKET_DOOR, doorPreset.material);
+
+      ctx.renderer.registerCohortGeometry(SLICE_BUCKET_ENEMY, enemyGeom);
+      ctx.renderer.registerCohortMaterial(SLICE_BUCKET_ENEMY, {
+        name: 'SliceHuskPBR',
+        color: 0xf43f5e,
+        roughness: 0.48,
+        metalness: 0.2,
+      });
+
+      ctx.renderer.registerCohortGeometry(SLICE_BUCKET_TURRET, turretGeom);
+      ctx.renderer.registerCohortMaterial(SLICE_BUCKET_TURRET, {
+        name: 'SliceTurretPBR',
+        color: 0xf59e0b,
+        roughness: 0.35,
+        metalness: 0.75,
+      });
+
+      ctx.renderer.registerCohortGeometry(SLICE_BUCKET_BOSS, bossGeom);
+      ctx.renderer.registerCohortMaterial(SLICE_BUCKET_BOSS, {
+        name: 'SliceBossWardenPBR',
+        color: 0xc084fc,
+        emissive: 0xa855f7,
+        emissiveIntensity: 0.85,
+        roughness: 0.3,
+        metalness: 0.8,
+      });
+
+      ctx.renderer.registerCohortGeometry(SLICE_BUCKET_PICKUP, pickupGeom);
+      ctx.renderer.registerCohortMaterial(SLICE_BUCKET_PICKUP, {
+        name: 'SlicePickupPBR',
+        color: 0x34d399,
+        emissive: 0x10b981,
+        emissiveIntensity: 1.2,
+        roughness: 0.3,
+        metalness: 0.25,
+      });
+
+      ctx.renderer.registerCohortGeometry(SLICE_BUCKET_BULLET, bulletPreset.geometry);
+      ctx.renderer.registerCohortMaterial(SLICE_BUCKET_BULLET, bulletPreset.material);
     },
-    afterStep(_dtSeconds: number, ctx: EngineGameHostContext): void {
+    beforeStep(_dtSeconds: number, ctx: EngineGameHostContext): void {
       if (pendingDoorOpen && !doorOpenedSent) {
         doorOpenedSent = true;
         doorOpenStartTick = ctx.sim.sim_tick_count();
-        sendSceneGroupDoorOpen(ctx.sim);
-      }
-      // Track acoustic occlusion directly from slice alarm voices behind vault_door
-      const count = Math.min(256, ctx.sim.sim_audio_outbox_len() >>> 0);
-      const ptr = ctx.sim.sim_audio_outbox_ptr() >>> 0;
-      if (count > 0 && ptr > 0 && ptr + count * AUDIO_COMMAND_PACKET_BYTES <= ctx.sim.memory.buffer.byteLength) {
-        const dv = new DataView(ctx.sim.memory.buffer, ptr, count * AUDIO_COMMAND_PACKET_BYTES);
-        for (let i = 0; i < count; i++) {
-          const off = i * AUDIO_COMMAND_PACKET_BYTES;
-          const op = dv.getUint8(off + AUDIO_PACKET_BYTE_OFFSETS.opcode);
-          if (op === AudioOpcode.PlayVoice || op === AudioOpcode.UpdateVoiceSpatial) {
-            // Track any voice packets even before slice wasm lands
-          }
-        }
+        sendSliceBreachDoor(ctx.sim);
       }
     },
+    afterStep(_dtSeconds: number, _ctx: EngineGameHostContext): void {},
     readUiState(ctx: EngineGameHostContext, outSlots: Float32Array): void {
       if (outSlots.length < GAME_UI_SLOTS) return;
       outSlots[SLICE_UI_SLOTS.difficultyCode] = pendingDifficulty;
@@ -362,10 +375,12 @@ export function createSliceGameHost(opts: {
     dispose(): void {
       ctlChannel?.close();
       ctlChannel = null;
-      loadedVatHero?.dispose();
-      loadedVatHero = null;
       bulletPreset.geometry.dispose();
       doorPreset.geometry.dispose();
+      enemyGeom.dispose();
+      turretGeom.dispose();
+      bossGeom.dispose();
+      pickupGeom.dispose();
     },
   });
 }

@@ -9,6 +9,9 @@ import {
   NAV_STATS_BYTE_OFFSETS,
   NAV_STATS_BYTES,
   NavDebugLayer,
+  RENDER_ANIM_HEADER_BYTE_OFFSETS,
+  RENDER_ANIM_HEADER_BYTES,
+  RENDER_ANIM_MAGIC,
   SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS,
   SIM_FEATURE_TABLE_ENTRY_BYTES,
   SIM_FEATURE_TABLE_MAX_ENTRIES,
@@ -125,6 +128,8 @@ export class EngineRuntimeCore {
   private lastUiEmitMs = -1;
   private lastWasmBuffer: ArrayBufferLike | null = null;
   private lastWasmBytes = 0;
+  private cachedMagicBuffer: ArrayBufferLike | null = null;
+  private cachedMagicDv: DataView | null = null;
   private memoryGrowCount = 0;
 
   private rafHandle: number | null = null;
@@ -331,32 +336,7 @@ export class EngineRuntimeCore {
         this.abiVersion = reportedAbi;
       }
 
-      if (
-        typeof simExports.sim_feature_table_ptr === 'function' &&
-        typeof simExports.sim_feature_table_len === 'function'
-      ) {
-        const tablePtr = simExports.sim_feature_table_ptr();
-        const tableLen = Math.min(
-          SIM_FEATURE_TABLE_MAX_ENTRIES,
-          simExports.sim_feature_table_len() >>> 0,
-        );
-        const memBuf = simExports.memory.buffer;
-        if (
-          tablePtr > 0 &&
-          tableLen > 0 &&
-          tablePtr + tableLen * SIM_FEATURE_TABLE_ENTRY_BYTES <= memBuf.byteLength
-        ) {
-          const dv = new DataView(memBuf, tablePtr, tableLen * SIM_FEATURE_TABLE_ENTRY_BYTES);
-          for (let i = 0; i < tableLen; i++) {
-            const base = i * SIM_FEATURE_TABLE_ENTRY_BYTES;
-            const featureId = dv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.featureId, true);
-            const version = dv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.version, true);
-            const ptr = dv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.ptr, true);
-            const len = dv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.len, true);
-            this.featureTable.set(featureId, { featureId, version, ptr, len });
-          }
-        }
-      }
+      this.refreshFeatureTable(simExports);
 
       this.lastWasmBuffer = simExports.memory.buffer;
       this.lastWasmBytes = simExports.memory.buffer.byteLength;
@@ -411,6 +391,7 @@ export class EngineRuntimeCore {
         simExports.sim_init();
       }
       this.checkWasmMemoryGrowth(simExports);
+      this.refreshFeatureTable(simExports);
 
       await this.options.gameHost?.onInit?.(this.gameContext);
 
@@ -513,12 +494,16 @@ export class EngineRuntimeCore {
               this.checkWasmMemoryGrowth(this.simExports);
               this.hudTelemetry.visibleInstances = this.simExports.sim_visible_instance_count();
               this.hudTelemetry.activeBuckets = this.simExports.sim_active_bucket_count();
+              const animHeaderByteOffset = this.getValidAnimHeaderOffset(this.simExports);
+              const navOffsets = this.getValidNavDebugOffsets(this.simExports);
               const syncRes = this.renderer.renderFromWasm(
                 this.simExports.memory,
                 this.simExports.sim_render_header_ptr(),
                 {
                   syncCamera: true,
                   telemetry: this.hudTelemetry,
+                  ...(animHeaderByteOffset !== undefined ? { animHeaderByteOffset } : {}),
+                  ...(navOffsets ?? {}),
                 },
               );
               this.lastUploadBytes = syncRes.uploadedBytes;
@@ -675,14 +660,8 @@ export class EngineRuntimeCore {
     hud.vramTexturesBytes = this.renderer.streamer.vramUsedBytes;
 
     // 5. Execute zero-copy Wasm arena sync + VAT/Hero sync + WebGPU/WebGL2 draw + Tier-2 HUD pass
-    const animHdrPtr =
-      typeof sim.sim_anim_header_ptr === 'function' ? sim.sim_anim_header_ptr() : 0;
-    const navInfoPtr =
-      typeof sim.sim_nav_info_ptr === 'function' ? sim.sim_nav_info_ptr() : 0;
-    const navLayerPtr =
-      typeof sim.sim_nav_debug_layer_ptr === 'function'
-        ? sim.sim_nav_debug_layer_ptr(0, NavDebugLayer.Flow)
-        : 0;
+    const animHeaderByteOffset = this.getValidAnimHeaderOffset(sim);
+    const navOffsets = this.getValidNavDebugOffsets(sim);
 
     const tGpuStart = performance.now();
     const syncRes = this.renderer.renderFromWasm(
@@ -691,10 +670,8 @@ export class EngineRuntimeCore {
       {
         syncCamera: true,
         telemetry: hud,
-        ...(animHdrPtr > 0 ? { animHeaderByteOffset: animHdrPtr } : {}),
-        ...(navInfoPtr > 0 && navLayerPtr > 0
-          ? { navInfoByteOffset: navInfoPtr, navLayerByteOffset: navLayerPtr }
-          : {}),
+        ...(animHeaderByteOffset !== undefined ? { animHeaderByteOffset } : {}),
+        ...(navOffsets ?? {}),
       },
     );
     this.lastGpuEncodeMs = performance.now() - tGpuStart;
@@ -1055,6 +1032,93 @@ export class EngineRuntimeCore {
     this.gameContext = null;
     await this.renderer.dispose();
     this.simExports = null;
+  }
+
+  private refreshFeatureTable(simExports: SimWasmExports): void {
+    this.featureTable.clear();
+    if (
+      typeof simExports.sim_feature_table_ptr !== 'function' ||
+      typeof simExports.sim_feature_table_len !== 'function'
+    ) {
+      return;
+    }
+    const tablePtr = simExports.sim_feature_table_ptr() >>> 0;
+    const tableLen = Math.min(
+      SIM_FEATURE_TABLE_MAX_ENTRIES,
+      simExports.sim_feature_table_len() >>> 0,
+    );
+    const memBuf = simExports.memory.buffer;
+    if (
+      tablePtr > 0 &&
+      tableLen > 0 &&
+      tablePtr + tableLen * SIM_FEATURE_TABLE_ENTRY_BYTES <= memBuf.byteLength
+    ) {
+      const dv = this.getMemoryDataView(memBuf);
+      for (let i = 0; i < tableLen; i++) {
+        const base = tablePtr + i * SIM_FEATURE_TABLE_ENTRY_BYTES;
+        const featureId = dv.getUint32(
+          base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.featureId,
+          true,
+        );
+        const version = dv.getUint32(
+          base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.version,
+          true,
+        );
+        const ptr = dv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.ptr, true);
+        const len = dv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.len, true);
+        this.featureTable.set(featureId, { featureId, version, ptr, len });
+      }
+    }
+  }
+
+  private getMemoryDataView(memBuf: ArrayBufferLike): DataView {
+    if (this.cachedMagicBuffer !== memBuf || this.cachedMagicDv === null) {
+      this.cachedMagicBuffer = memBuf;
+      this.cachedMagicDv = new DataView(memBuf);
+    }
+    return this.cachedMagicDv;
+  }
+
+  private getValidAnimHeaderOffset(sim: SimWasmExports): number | undefined {
+    if (typeof sim.sim_anim_header_ptr !== 'function') return undefined;
+    const ptr = sim.sim_anim_header_ptr() >>> 0;
+    const memBuf = sim.memory.buffer;
+    if (ptr === 0 || ptr + RENDER_ANIM_HEADER_BYTES > memBuf.byteLength) {
+      return undefined;
+    }
+    const magic = this.getMemoryDataView(memBuf).getUint32(
+      ptr + RENDER_ANIM_HEADER_BYTE_OFFSETS.magic,
+      true,
+    );
+    return magic === RENDER_ANIM_MAGIC ? ptr : undefined;
+  }
+
+  private getValidNavDebugOffsets(
+    sim: SimWasmExports,
+  ): { navInfoByteOffset: number; navLayerByteOffset: number } | undefined {
+    if (
+      typeof sim.sim_nav_info_ptr !== 'function' ||
+      typeof sim.sim_nav_debug_layer_ptr !== 'function'
+    ) {
+      return undefined;
+    }
+    const navInfoPtr = sim.sim_nav_info_ptr() >>> 0;
+    const memBuf = sim.memory.buffer;
+    if (navInfoPtr === 0 || navInfoPtr + NAV_INFO_BYTES > memBuf.byteLength) {
+      return undefined;
+    }
+    const magic = this.getMemoryDataView(memBuf).getUint32(
+      navInfoPtr + NAV_INFO_BYTE_OFFSETS.magic,
+      true,
+    );
+    if (magic !== NAV_INFO_MAGIC) {
+      return undefined;
+    }
+    const navLayerPtr = sim.sim_nav_debug_layer_ptr(0, NavDebugLayer.Flow) >>> 0;
+    if (navLayerPtr === 0 || navLayerPtr >= memBuf.byteLength) {
+      return undefined;
+    }
+    return { navInfoByteOffset: navInfoPtr, navLayerByteOffset: navLayerPtr };
   }
 
   private reportRuntimeError(err: unknown): void {

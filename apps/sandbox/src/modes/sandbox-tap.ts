@@ -203,6 +203,7 @@ export interface WrapSandboxHostOptions {
   readonly tap?: AudioOutboxTap;
   readonly onBeforeInit?: (ctx: EngineGameHostContext) => void | Promise<void>;
   readonly onInit?: (ctx: EngineGameHostContext) => void | Promise<void>;
+  readonly beforeStep?: (dtSeconds: number, ctx: EngineGameHostContext) => void;
   readonly afterStep?: (dtSeconds: number, ctx: EngineGameHostContext) => void;
   readonly readUiState?: (ctx: EngineGameHostContext, outSlots: Float32Array) => void;
   readonly dispose?: () => void | Promise<void>;
@@ -215,8 +216,8 @@ export function wrapSandboxGameHost(
   const tap = opts.tap ?? new AudioOutboxTap();
   return {
     async onBeforeInit(ctx: EngineGameHostContext): Promise<void> {
-      await opts.onBeforeInit?.(ctx);
       await inner.onBeforeInit?.(ctx);
+      await opts.onBeforeInit?.(ctx);
     },
     async onInit(ctx: EngineGameHostContext): Promise<void> {
       await inner.onInit?.(ctx);
@@ -226,6 +227,7 @@ export function wrapSandboxGameHost(
     },
     beforeStep(dtSeconds: number, ctx: EngineGameHostContext): void {
       inner.beforeStep?.(dtSeconds, ctx);
+      opts.beforeStep?.(dtSeconds, ctx);
     },
     afterStep(dtSeconds: number, ctx: EngineGameHostContext): void {
       inner.afterStep?.(dtSeconds, ctx);

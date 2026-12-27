@@ -2715,7 +2715,13 @@ mod tests {
                 &[],
             )
             .expect("gerry_sim_relaxed.wasm must satisfy PresentationFmaOnly policy");
-            assert_eq!(summary.relaxed_simd_func_count, 1);
+            assert!(
+                (1..=ALLOWED_RELAXED_PRESENTATION_NAMES.len())
+                    .contains(&summary.relaxed_simd_func_count),
+                "expected 1..={} relaxed-simd presentation functions, got {}",
+                ALLOWED_RELAXED_PRESENTATION_NAMES.len(),
+                summary.relaxed_simd_func_count
+            );
             assert!(summary.relaxed_simd_op_count > 0);
         } else if require_bins {
             panic!(

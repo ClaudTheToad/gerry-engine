@@ -111,6 +111,50 @@ test.describe('THE VAULT DOOR — Vertical Slice (?mode=slice)', () => {
       await expect(page.locator('.ge-hud-layer')).toHaveAttribute('data-visible', 'true');
       await expect(page.locator('.ge-sound-radar')).toHaveAttribute('data-enabled', 'true');
 
+      // Walk from Hall A (-8, 36) into Corridor B (-3.2, -2.5) facing closed Door D
+      // while staying strictly at x < -2.5 so SliceDirector does not auto-breach prematurely.
+      await page.keyboard.down('KeyD');
+      try {
+        await expect
+          .poll(
+            async () =>
+              page.evaluate(async () => {
+                const m = await (
+                  window as unknown as {
+                    __ENGINE__: { requestMetrics(): Promise<{ cameraPosition: number[] }> };
+                  }
+                ).__ENGINE__.requestMetrics();
+                return m.cameraPosition[0] ?? -8;
+              }),
+            { timeout: isCiSoftware ? 20_000 : 10_000, intervals: [50] },
+          )
+          .toBeGreaterThanOrEqual(-3.45);
+      } finally {
+        await page.keyboard.up('KeyD');
+      }
+
+      await page.keyboard.down('ShiftLeft');
+      await page.keyboard.down('KeyW');
+      try {
+        await expect
+          .poll(
+            async () =>
+              page.evaluate(async () => {
+                const m = await (
+                  window as unknown as {
+                    __ENGINE__: { requestMetrics(): Promise<{ cameraPosition: number[] }> };
+                  }
+                ).__ENGINE__.requestMetrics();
+                return m.cameraPosition[2] ?? 36;
+              }),
+            { timeout: isCiSoftware ? 35_000 : 15_000, intervals: [80] },
+          )
+          .toBeLessThanOrEqual(-2.0);
+      } finally {
+        await page.keyboard.up('KeyW');
+        await page.keyboard.up('ShiftLeft');
+      }
+
       // Poll until closed-door audio tap registers heavy acoustic occlusion (>= 0.85)
       await expect
         .poll(async () => {
@@ -121,32 +165,29 @@ test.describe('THE VAULT DOOR — Vertical Slice (?mode=slice)', () => {
         }, framePollOpts(isCiSoftware, 20_000, 60_000))
         .toBeGreaterThanOrEqual(0.85);
 
-      const tickBeforeOpen = await page.evaluate(
-        async () =>
-          (
-            await (
-              window as unknown as { __SLICE_TEST__: SliceTestBridge }
-            ).__SLICE_TEST__.getState()
-          ).slice.tick,
-      );
-
       // Breach / open vault_door group and verify acoustic occlusion drops <= 0.1 within 60 ticks
-      await page.evaluate(() =>
-        (window as unknown as { __SLICE_TEST__: SliceTestBridge }).__SLICE_TEST__.openDoor(),
-      );
+      const tickBeforeOpen = await page.evaluate(async () => {
+        const bridge = (window as unknown as { __SLICE_TEST__: SliceTestBridge }).__SLICE_TEST__;
+        const st = await bridge.getState();
+        bridge.openDoor();
+        return st.slice.tick;
+      });
 
       await expect
-        .poll(async () => {
-          const res = await page.evaluate(async (startTick: number) => {
-            const bridge = (window as unknown as { __SLICE_TEST__: SliceTestBridge }).__SLICE_TEST__;
-            const [st, tap] = await Promise.all([bridge.getState(), bridge.getAudioTap()]);
-            return {
-              occ: tap.latestOcclusion,
-              deltaTicks: st.slice.tick - startTick,
-            };
-          }, tickBeforeOpen);
-          return res.occ <= 0.1 && res.deltaTicks <= 60;
-        }, framePollOpts(isCiSoftware, 20_000, 60_000))
+        .poll(
+          async () => {
+            const res = await page.evaluate(async (startTick: number) => {
+              const bridge = (window as unknown as { __SLICE_TEST__: SliceTestBridge }).__SLICE_TEST__;
+              const [st, tap] = await Promise.all([bridge.getState(), bridge.getAudioTap()]);
+              return {
+                occ: tap.latestOcclusion,
+                deltaTicks: st.slice.tick - startTick,
+              };
+            }, tickBeforeOpen);
+            return res.occ <= 0.1 && res.deltaTicks <= 60;
+          },
+          { timeout: isCiSoftware ? 60_000 : 20_000, intervals: [80] },
+        )
         .toBe(true);
 
       // 10,800-tick deterministic replay checksum + Gate 0.6 sim budget check
@@ -245,7 +286,7 @@ test.describe('THE VAULT DOOR — Vertical Slice (?mode=slice)', () => {
 
       const touchControls = page.locator('.ge-touch-controls');
       await expect(touchControls).toHaveAttribute('data-visible', 'true');
-      const fireBox = await page.locator('.ge-touch-btn[data-trigger="PrimaryFire"]').boundingBox();
+      const fireBox = await page.locator('.ge-touch-btn[data-touch-trigger="PrimaryFire"]').boundingBox();
       expect(fireBox).not.toBeNull();
       expect(fireBox!.width).toBeGreaterThanOrEqual(48);
       expect(fireBox!.height).toBeGreaterThanOrEqual(48);

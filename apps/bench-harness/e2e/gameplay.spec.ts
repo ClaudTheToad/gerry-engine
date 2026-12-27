@@ -118,9 +118,11 @@ test.describe('Gate 10 — Quickstart Declarative Gameplay SDK (Mode A & Mode B)
         await page.keyboard.up('KeyD');
         await page.keyboard.press('KeyG');
 
+        let peakActiveAudioVoices = 0;
         await expect
           .poll(async () => {
             const snap = await readSnapshot(page);
+            peakActiveAudioVoices = Math.max(peakActiveAudioVoices, snap.activeAudioVoices);
             return snap.totalEntities > before.totalEntities && snap.activeAudioVoices >= 1;
           }, framePollOpts(isCiSoftware, 15_000, 45_000))
           .toBe(true);
@@ -131,7 +133,9 @@ test.describe('Gate 10 — Quickstart Declarative Gameplay SDK (Mode A & Mode B)
 
         const after = await readSnapshot(page);
         expect(after.totalEntities).toBeGreaterThan(before.totalEntities);
-        expect(after.activeAudioVoices).toBeGreaterThanOrEqual(1);
+        expect(peakActiveAudioVoices).toBeGreaterThanOrEqual(1);
+        expect(after.totalVoicePackets).toBeGreaterThan(before.totalVoicePackets);
+        expect(after.emittedAudioPacketsTotal).toBeGreaterThan(before.emittedAudioPacketsTotal);
         expect(after.maxOcclusion).toBeGreaterThan(0);
 
         await expectZeroErrors(page, errors);

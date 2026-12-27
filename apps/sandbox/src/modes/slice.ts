@@ -1,10 +1,16 @@
 import {
   GAME_UI_SLOTS,
+  GERRY_ABI_VERSION,
   GameEventKind,
+  GameWorldMode,
   INPUT_FRAME_STATE_BYTES,
+  InputAction,
   RENDER_FRAME_HEADER_BYTES,
   SLICE_STATE_HEADER_BYTES,
   SlicePhase,
+  WORLD_CONFIG_BYTE_OFFSETS,
+  WORLD_CONFIG_BYTES,
+  WORLD_FLAG_BUILTIN_PLAYER,
 } from '@gerry-engine/abi';
 import { resolveManifestTables } from '@gerry-engine/gameplay/unstable';
 import { TouchInputController } from '@gerry-engine/platform-input';
@@ -152,9 +158,16 @@ async function executeIsolatedReplay(
     const sim = instance.exports as unknown as SimWasmExports;
     if (typeof sim.sim_config_ptr === 'function' && typeof sim.sim_init_configured === 'function') {
       const cfgPtr = sim.sim_config_ptr() >>> 0;
-      if (cfgPtr > 0 && cfgPtr + 128 <= sim.memory.buffer.byteLength) {
-        const dv = new DataView(sim.memory.buffer, cfgPtr, 128);
-        dv.setUint32(8, seed >>> 0, true);
+      if (cfgPtr > 0 && cfgPtr + WORLD_CONFIG_BYTES <= sim.memory.buffer.byteLength) {
+        new Uint8Array(sim.memory.buffer, cfgPtr, WORLD_CONFIG_BYTES).fill(0);
+        const dv = new DataView(sim.memory.buffer, cfgPtr, WORLD_CONFIG_BYTES);
+        dv.setUint32(WORLD_CONFIG_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
+        dv.setUint32(WORLD_CONFIG_BYTE_OFFSETS.mode, GameWorldMode.Slice, true);
+        dv.setUint32(WORLD_CONFIG_BYTE_OFFSETS.flags, WORLD_FLAG_BUILTIN_PLAYER, true);
+        dv.setUint32(WORLD_CONFIG_BYTE_OFFSETS.bodyCapacity, 12_000, true);
+        dv.setUint32(WORLD_CONFIG_BYTE_OFFSETS.seed, seed >>> 0, true);
+        dv.setUint32(WORLD_CONFIG_BYTE_OFFSETS.difficulty, 1, true);
+        dv.setFloat32(WORLD_CONFIG_BYTE_OFFSETS.cameraQuat + 12, 1.0, true);
       }
       sim.sim_init_configured();
     } else {
@@ -170,11 +183,11 @@ async function executeIsolatedReplay(
     );
     const dt = 1 / 60;
     for (let t = 0; t < ticks; t++) {
-      // Deterministic scripted input schedule (move forward, toggle fire/strafe)
-      let maskLo = 1; // MoveForward
-      if ((t & 31) < 8) maskLo |= 1 << 4; // PrimaryFire burst
-      if (t % 240 === 120) maskLo |= 1 << 7; // Pulse
+      // Deterministic scripted input schedule (move forward, toggle fire/pulse)
+      let maskLo = 1 << InputAction.MoveForward;
+      if ((t & 31) < 8) maskLo |= 1 << InputAction.PrimaryFire;
       inputWords[0] = maskLo;
+      inputWords[2] = t % 240 === 120 ? 1 << InputAction.Ability1 : 0;
       inputWords[15] = t;
 
       const t0 = performance.now();
@@ -212,8 +225,6 @@ export async function startSliceMode(
   let activeDifficulty: SliceDifficulty = opts.flags.difficulty;
   const diffValues = difficultyPresetToSliceValues(activeDifficulty);
   const seed = opts.flags.seed ?? 1337;
-  const assetsBase = opts.wasmBaseUrl.replace(/\/wasm\/?$/, '/assets/');
-  const sceneUrl = `${assetsBase}slice-showcase.gcol`;
   const navDebugEnabled = opts.flags.navdebug || opts.flags.nav;
   const collisionDebugEnabled = opts.flags.debug === 'collision';
 
@@ -313,7 +324,6 @@ export async function startSliceMode(
     quality: opts.flags.quality,
     enablePostProcessing: !opts.flags.disablePostProcessing,
     enableHud: !opts.flags.disableHud,
-    sceneUrl,
     useConfiguredInit: true,
     collisionDebug: collisionDebugEnabled,
     navDebug: navDebugEnabled,

@@ -1497,7 +1497,7 @@ pub fn cull_and_compact_visible_instances(
     }
 }
 
-/// Culls and compacts visible instances AND scatters parallel [`RenderAnimRecord`] + [`RenderHeroTable`] streams.
+/// Culls and compacts visible instances AND scatters parallel `RenderAnimRecord` + `RenderHeroTable` streams.
 #[allow(clippy::too_many_arguments)]
 pub fn cull_and_compact_visible_instances_with_anim(
     world: &AoSoAWorld,

@@ -49,14 +49,16 @@ async function analyzeTwoFrames(page: Page, pngA: Buffer, pngB: Buffer) {
       const decode = async (b64: string) => {
         const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
         const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+        const width = bmp.width;
+        const height = bmp.height;
         const cvs = document.createElement('canvas');
-        cvs.width = bmp.width;
-        cvs.height = bmp.height;
+        cvs.width = width;
+        cvs.height = height;
         const ctx = cvs.getContext('2d')!;
         ctx.drawImage(bmp, 0, 0);
-        const img = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
+        const img = ctx.getImageData(0, 0, width, height).data;
         bmp.close();
-        return { width: bmp.width, height: bmp.height, img };
+        return { width, height, img };
       };
       const [a, b] = await Promise.all([decode(aB64), decode(bB64)]);
       let nonBlack = 0;

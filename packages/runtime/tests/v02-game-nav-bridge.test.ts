@@ -10,6 +10,9 @@ import {
   NAV_STATS_BYTE_OFFSETS,
   NAV_STATS_BYTES,
   NavDebugLayer,
+  RENDER_ANIM_HEADER_BYTE_OFFSETS,
+  RENDER_ANIM_HEADER_BYTES,
+  RENDER_ANIM_MAGIC,
   SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS,
   SIM_FEATURE_TABLE_ENTRY_BYTES,
   SLICE_STATE_HEADER_BYTE_OFFSETS,
@@ -95,6 +98,9 @@ function makeRichFakeSim(mem: WebAssembly.Memory, abiVersion: number = GERRY_ABI
   sliceF32[SLICE_STATE_HEADER_BYTE_OFFSETS.hp >>> 2] = 85;
   sliceF32[SLICE_STATE_HEADER_BYTE_OFFSETS.hpMax >>> 2] = 100;
   sliceU32[SLICE_STATE_HEADER_BYTE_OFFSETS.bulletsAlive >>> 2] = 4200;
+
+  const animHdrU32 = new Uint32Array(mem.buffer, animHdrOff, RENDER_ANIM_HEADER_BYTES >>> 2);
+  animHdrU32[RENDER_ANIM_HEADER_BYTE_OFFSETS.magic >>> 2] = RENDER_ANIM_MAGIC;
 
   let ticks = 0;
   const sim: SimWasmExports = {
@@ -299,6 +305,65 @@ describe('@gerry-engine/runtime v0.2 ABI, GCOL staging, GameHost, Nav & Mode A/B
     expect(hooksCalled).toEqual([]);
     expect(fake.sim.sim_step_frame).toHaveBeenCalledTimes(1); // Only initial frame 0
 
+    await core.dispose();
+  });
+
+  it('omits invalid-magic anim/nav headers and refreshes featureTable after sim_init_configured()', async () => {
+    const mem = new WebAssembly.Memory({ initial: 2 });
+    const fake = makeRichFakeSim(mem);
+
+    // Start with uninitialized (0-magic) anim/nav headers and empty feature table pre-init
+    new Uint32Array(mem.buffer, fake.animHdrOff, RENDER_ANIM_HEADER_BYTES >>> 2).fill(0);
+    new Uint32Array(mem.buffer, fake.navInfoOff, NAV_INFO_BYTES >>> 2).fill(0);
+    let featureLen = 0;
+    fake.sim.sim_feature_table_len = () => featureLen;
+    fake.sim.sim_init_configured = vi.fn(() => {
+      featureLen = 2;
+    });
+
+    vi.spyOn(WebAssembly, 'instantiate').mockImplementation((() =>
+      Promise.resolve({ instance: { exports: fake.sim } })) as never);
+
+    const core = new EngineRuntimeCore({
+      canvas: makeStubCanvas(),
+      width: 640,
+      height: 360,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      simWasmBytesOverride: WASM_SIMD128_PROBE_BYTES,
+      forceWebGL: true,
+      useConfiguredInit: true,
+      gameHost: {
+        onBeforeInit: (ctx) => {
+          expect(ctx.features.size).toBe(0);
+        },
+        onInit: (ctx) => {
+          expect(ctx.features.size).toBe(2);
+        },
+      },
+    });
+
+    vi.spyOn(core.renderer, 'init').mockResolvedValue('webgl2');
+    const renderSpy = vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      frameIndex: 1,
+      interpAlpha: 0,
+      visibleInstanceCount: 0,
+      activeBucketCount: 0,
+      bufferRebound: false,
+      uploadedBytes: 0,
+      activeWebGL2Rows: 0,
+      cameraPosition: [0, 0, 0],
+      cameraFar: 1000,
+      cameraQuat: [0, 0, 0, 1],
+    });
+    vi.spyOn(core.renderer, 'dispose').mockResolvedValue(undefined);
+
+    await core.init();
+    expect(core.getGameBridgeApi().features.size).toBe(2);
+    expect(renderSpy.mock.calls[0]?.[2]?.animHeaderByteOffset).toBeUndefined();
+    expect(renderSpy.mock.calls[0]?.[2]?.navInfoByteOffset).toBeUndefined();
+    expect(renderSpy.mock.calls[0]?.[2]?.navLayerByteOffset).toBeUndefined();
     await core.dispose();
   });
 
