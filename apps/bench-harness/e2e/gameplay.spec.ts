@@ -73,6 +73,7 @@ test.describe('Gate 10 — Quickstart Declarative Gameplay SDK (Mode A & Mode B)
       if (isCiSoftware) {
         query.set('forceWebGL', '1');
         query.set('preset', 'mobile');
+        query.set('noPost', '1');
       }
 
       await page.goto(`/?${query.toString()}`);
@@ -101,30 +102,49 @@ test.describe('Gate 10 — Quickstart Declarative Gameplay SDK (Mode A & Mode B)
         await page.mouse.click(640, 360);
         await page.keyboard.press('Escape').catch(() => {});
         await page.locator('button[data-action="resume"]').click().catch(() => {});
+        await page
+          .evaluate(() =>
+            (
+              window as unknown as { __ENGINE__?: { resumeAudio?: () => Promise<void> } }
+            ).__ENGINE__?.resumeAudio?.(),
+          )
+          .catch(() => {});
 
         const before = await readSnapshot(page);
         expect(before.hostMode).toBe(variant === 'mode-a' ? 'worker-sab' : 'main-fallback');
 
-        // Rotate toward +X static wall `(8, 2, -6)` and toss multiple crates over/behind wall
+        // Rotate toward +X static wall `(8, 2, -6)`, strafe briefly, then toss crates while polling
+        // so the 0.85s procedural Explosion voice cannot decay before slow SwiftShader poll ticks.
         await page.mouse.move(640, 360);
         await page.mouse.down({ button: 'left' });
         await page.mouse.move(880, 300, { steps: 8 });
         await page.mouse.up({ button: 'left' });
 
-        await page.keyboard.press('KeyG');
-        await page.waitForTimeout(120);
         await page.keyboard.down('KeyD');
         await page.waitForTimeout(220);
         await page.keyboard.up('KeyD');
-        await page.keyboard.press('KeyG');
 
         let peakActiveAudioVoices = 0;
+        let lastTossMs = 0;
         await expect
-          .poll(async () => {
-            const snap = await readSnapshot(page);
-            peakActiveAudioVoices = Math.max(peakActiveAudioVoices, snap.activeAudioVoices);
-            return snap.totalEntities > before.totalEntities && snap.activeAudioVoices >= 1;
-          }, framePollOpts(isCiSoftware, 15_000, 45_000))
+          .poll(
+            async () => {
+              const now = Date.now();
+              if (now - lastTossMs >= 700) {
+                lastTossMs = now;
+                await page.keyboard.down('KeyG');
+                await page.waitForTimeout(80);
+                await page.keyboard.up('KeyG');
+              }
+              const snap = await readSnapshot(page);
+              peakActiveAudioVoices = Math.max(peakActiveAudioVoices, snap.activeAudioVoices);
+              return snap.totalEntities > before.totalEntities && snap.activeAudioVoices >= 1;
+            },
+            {
+              timeout: isCiSoftware ? 45_000 : 15_000,
+              intervals: isCiSoftware ? [150] : [50],
+            },
+          )
           .toBe(true);
 
         await expect

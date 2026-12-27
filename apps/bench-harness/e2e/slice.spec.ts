@@ -83,6 +83,9 @@ test.describe('THE VAULT DOOR — Vertical Slice (?mode=slice)', () => {
     page,
   }, testInfo) => {
     const isCiSoftware = testInfo.project.name === 'ci-software';
+    if (isCiSoftware) {
+      test.setTimeout(300_000);
+    }
     const errors = await attachErrorCollectors(page);
 
     const query = new URLSearchParams({ mode: 'slice' });
@@ -112,6 +115,11 @@ test.describe('THE VAULT DOOR — Vertical Slice (?mode=slice)', () => {
       await expect(page.locator('.ge-hud-layer')).toHaveAttribute('data-visible', 'true');
       await expect(page.locator('.ge-sound-radar')).toHaveAttribute('data-enabled', 'true');
 
+      if (isCiSoftware) {
+        // Reduce software rasterization load 4x on 2-vCPU SwiftShader runners during corridor walk
+        await page.setViewportSize({ width: 640, height: 360 });
+      }
+
       // Walk from Hall A (-8, 36) into Corridor B (-3.1, -2.5) facing closed Door D
       // while staying strictly at x < -2.5 so SliceDirector does not auto-breach prematurely.
       await page.keyboard.down('KeyD');
@@ -127,7 +135,7 @@ test.describe('THE VAULT DOOR — Vertical Slice (?mode=slice)', () => {
                 ).__ENGINE__.requestMetrics();
                 return m.cameraPosition[0] ?? -8;
               }),
-            { timeout: isCiSoftware ? 45_000 : 10_000, intervals: isCiSoftware ? [250] : [50] },
+            { timeout: isCiSoftware ? 45_000 : 10_000, intervals: isCiSoftware ? [500] : [50] },
           )
           .toBeGreaterThanOrEqual(-3.1);
       } finally {
@@ -148,7 +156,7 @@ test.describe('THE VAULT DOOR — Vertical Slice (?mode=slice)', () => {
                 ).__ENGINE__.requestMetrics();
                 return m.cameraPosition[2] ?? 36;
               }),
-            { timeout: isCiSoftware ? 120_000 : 15_000, intervals: isCiSoftware ? [250] : [80] },
+            { timeout: isCiSoftware ? 160_000 : 15_000, intervals: isCiSoftware ? [500] : [80] },
           )
           .toBeLessThanOrEqual(-2.0);
       } finally {
