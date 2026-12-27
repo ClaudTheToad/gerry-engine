@@ -15,7 +15,7 @@
 //!   stereo reverb with cubic Lagrange LFO modulation & 30 Hz DC blocker, and `1.5 ms` $O(1)$
 //!   sliding-max ITU-R BS.1770-4 Annex 2 adaptive (`4×`/`2×`/`1×`) true-peak lookahead brickwall limiter.
 
-#![cfg_attr(target_arch = "wasm32", no_std)]
+#![cfg_attr(all(target_arch = "wasm32", not(test)), no_std)]
 
 pub mod assets;
 pub mod math;
@@ -26,262 +26,426 @@ pub mod svf;
 pub mod voices;
 
 use assets::{SampleSlab, DSP_SLAB_CAPACITY_BYTES};
-use core::cell::UnsafeCell;
-use core::sync::atomic::Ordering;
-use gerry_abi::{
-    AudioAssetCommitPayload, AudioCommandPacket, AudioTelemetryLine, AUDIO_WASM_INBOX_CAPACITY,
-};
+use gerry_abi::{AudioAssetCommitPayload, AudioCommandPacket, AudioTelemetryLine};
 use voices::DspEngine;
 
 pub const AUDIO_QUANTUM_FRAMES: usize = 128;
 
-/// Static interior-mutability wrapper.
-/// - On single-threaded `wasm32` (`not(target_feature = "atomics")`), zero-overhead single-thread access.
-/// - On `wasm32 +atomics`, serialized via a `#![no_std]` `AtomicBool` spinlock.
-/// - On native multi-threaded targets (`rlib`), all C-ABI entrypoints acquire `NATIVE_DSP_LOCK`
-///   to uphold *Rustonomicon* §3.2/§8.2 aliasing & `Sync` soundness.
-struct SyncCell<T>(UnsafeCell<T>);
+/// Required fixed Wasm linear memory pages (`64 KiB` per page):
+/// - Default (`full`): `1,024` pages (`64.0 MiB`).
+/// - `slab-mib-16` (`lite`): `320` pages (`20.0 MiB` covering the `16 MiB` sample slab + `.bss` engine + stack).
+#[cfg(not(feature = "slab-mib-16"))]
+pub const DSP_WASM_MEMORY_PAGES: u32 = gerry_abi::AUDIO_WASM_MEMORY_PAGES;
+#[cfg(feature = "slab-mib-16")]
+pub const DSP_WASM_MEMORY_PAGES: u32 = 320;
 
-// SAFETY: Single-threaded `wasm32` executes strictly on one audio render thread; multi-threaded
-// targets (`native` and `wasm32 +atomics`) serialize all mutable access via `lock_dsp()`.
-unsafe impl<T> Sync for SyncCell<T> {}
+#[cfg(feature = "encoder")]
+pub use assets::{encode_ima_adpcm_block_64, IMA_ADPCM_BLOCK_BYTES, IMA_ADPCM_BLOCK_FRAMES};
 
 #[cfg(not(target_arch = "wasm32"))]
-static NATIVE_DSP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[inline]
+unsafe fn alloc_zeroed_box<T>() -> Box<T> {
+    let layout = core::alloc::Layout::new::<T>();
+    assert!(layout.size() > 0, "zero-sized allocation unsupported");
+    // SAFETY: Caller guarantees all-zero bytes form a valid bit representation for `T`,
+    // and any sentinel values are initialized via `init()` before observation.
+    let ptr = std::alloc::alloc_zeroed(layout) as *mut T;
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    Box::from_raw(ptr)
+}
 
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-static WASM_ATOMIC_LOCK: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+/// Safe, zero-global-static heap-owned DSP instance for native Rust engines & desktop consumers.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct AudioDsp {
+    slab: Box<SampleSlab>,
+    engine: Box<DspEngine>,
+    out_l: [f32; AUDIO_QUANTUM_FRAMES],
+    out_r: [f32; AUDIO_QUANTUM_FRAMES],
+    telemetry: AudioTelemetryLine,
+}
 
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-struct WasmSpinGuard;
+#[cfg(not(target_arch = "wasm32"))]
+impl AudioDsp {
+    /// Creates and initializes a standalone heap-allocated DSP engine at `sample_rate_hz`.
+    pub fn new(sample_rate_hz: f32) -> Self {
+        let mut slab: Box<SampleSlab> = unsafe { alloc_zeroed_box() };
+        let mut engine: Box<DspEngine> = unsafe { alloc_zeroed_box() };
+        let telemetry = AudioTelemetryLine::zeroed();
+        telemetry.reset();
+        engine.init(&mut slab, sample_rate_hz);
+        Self {
+            slab,
+            engine,
+            out_l: [0.0; AUDIO_QUANTUM_FRAMES],
+            out_r: [0.0; AUDIO_QUANTUM_FRAMES],
+            telemetry,
+        }
+    }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-impl Drop for WasmSpinGuard {
+    /// Re-initializes the DSP state at `sample_rate_hz`.
+    pub fn reset(&mut self, sample_rate_hz: f32) {
+        self.telemetry.reset();
+        self.out_l.fill(0.0);
+        self.out_r.fill(0.0);
+        self.engine.init(&mut self.slab, sample_rate_hz);
+    }
+
     #[inline]
-    fn drop(&mut self) {
-        WASM_ATOMIC_LOCK.store(false, Ordering::Release);
+    pub const fn abi_version() -> u32 {
+        gerry_abi::DSP_ABI_VERSION
+    }
+
+    #[inline]
+    pub fn slab(&self) -> &[u8] {
+        &self.slab.0
+    }
+
+    #[inline]
+    pub fn slab_mut(&mut self) -> &mut [u8] {
+        &mut self.slab.0
+    }
+
+    #[inline]
+    pub fn slab_capacity_bytes(&self) -> u32 {
+        DSP_SLAB_CAPACITY_BYTES as u32
+    }
+
+    #[inline]
+    pub fn user_slab_offset(&self) -> u32 {
+        self.engine.assets.user_slab_offset
+    }
+
+    #[inline]
+    pub fn active_voice_count(&self) -> u32 {
+        self.engine.count_active_primary_voices()
+    }
+
+    #[inline]
+    pub fn commit_asset_direct(&mut self, asset_id: u32, meta: AudioAssetCommitPayload) -> bool {
+        self.engine.commit_asset_direct(asset_id, meta)
+    }
+
+    #[inline]
+    pub fn record_underrun(&mut self, delta: u32) {
+        use core::sync::atomic::Ordering;
+        self.engine.record_underrun(delta);
+        self.telemetry
+            .underrun_count
+            .store(self.engine.underrun_count, Ordering::Relaxed);
+    }
+
+    /// Processes up to `AUDIO_WASM_INBOX_CAPACITY` command packets and renders one 128-sample stereo quantum.
+    pub fn process_quantum(&mut self, packets: &[AudioCommandPacket]) {
+        self.engine.process_quantum(
+            &self.slab,
+            packets,
+            &mut self.out_l,
+            &mut self.out_r,
+            &self.telemetry,
+        );
+    }
+
+    #[inline]
+    pub fn out_l(&self) -> &[f32; AUDIO_QUANTUM_FRAMES] {
+        &self.out_l
+    }
+
+    #[inline]
+    pub fn out_r(&self) -> &[f32; AUDIO_QUANTUM_FRAMES] {
+        &self.out_r
+    }
+
+    #[inline]
+    pub fn telemetry(&self) -> &AudioTelemetryLine {
+        &self.telemetry
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-fn lock_dsp() -> std::sync::MutexGuard<'static, ()> {
-    NATIVE_DSP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
+#[cfg(feature = "c-abi")]
+mod c_abi {
+    use super::*;
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::Ordering;
+    use gerry_abi::AUDIO_WASM_INBOX_CAPACITY;
 
-#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
-#[inline]
-fn lock_dsp() -> WasmSpinGuard {
-    while WASM_ATOMIC_LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
+    /// Static interior-mutability wrapper.
+    /// - On single-threaded `wasm32` (`not(target_feature = "atomics")`), zero-overhead single-thread access.
+    /// - On `wasm32 +atomics`, serialized via a `#![no_std]` `AtomicBool` spinlock.
+    /// - On native multi-threaded targets (`rlib`), all C-ABI entrypoints acquire `NATIVE_DSP_LOCK`
+    ///   to uphold *Rustonomicon* §3.2/§8.2 aliasing & `Sync` soundness.
+    pub(crate) struct SyncCell<T>(pub(crate) UnsafeCell<T>);
+
+    // SAFETY: Single-threaded `wasm32` executes strictly on one audio render thread; multi-threaded
+    // targets (`native` and `wasm32 +atomics`) serialize all mutable access via `lock_dsp()`.
+    unsafe impl<T> Sync for SyncCell<T> {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    static NATIVE_DSP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    static WASM_ATOMIC_LOCK: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    struct WasmSpinGuard;
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    impl Drop for WasmSpinGuard {
+        #[inline]
+        fn drop(&mut self) {
+            WASM_ATOMIC_LOCK.store(false, Ordering::Release);
+        }
     }
-    WasmSpinGuard
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    fn lock_dsp() -> std::sync::MutexGuard<'static, ()> {
+        NATIVE_DSP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    #[inline]
+    fn lock_dsp() -> WasmSpinGuard {
+        while WASM_ATOMIC_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        WasmSpinGuard
+    }
+
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    struct NoopGuard;
+
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    #[inline(always)]
+    fn lock_dsp() -> NoopGuard {
+        NoopGuard
+    }
+
+    #[repr(C, align(64))]
+    struct QuantumBuffer([f32; AUDIO_QUANTUM_FRAMES]);
+
+    #[repr(C, align(64))]
+    struct AlignedInbox([AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY]);
+
+    // All static buffers are strictly all-zero so they live in `.bss` (`SHT_NOBITS`, 0 bytes in `.wasm`)!
+    static DSP_INBOX: SyncCell<AlignedInbox> = SyncCell(UnsafeCell::new(AlignedInbox(
+        [AudioCommandPacket::nop(); AUDIO_WASM_INBOX_CAPACITY],
+    )));
+    static DSP_TELEMETRY: SyncCell<AudioTelemetryLine> =
+        SyncCell(UnsafeCell::new(AudioTelemetryLine::zeroed()));
+    static DSP_OUT_L: SyncCell<QuantumBuffer> =
+        SyncCell(UnsafeCell::new(QuantumBuffer([0.0; AUDIO_QUANTUM_FRAMES])));
+    static DSP_OUT_R: SyncCell<QuantumBuffer> =
+        SyncCell(UnsafeCell::new(QuantumBuffer([0.0; AUDIO_QUANTUM_FRAMES])));
+    static DSP_SAMPLE_SLAB: SyncCell<SampleSlab> =
+        SyncCell(UnsafeCell::new(SampleSlab([0u8; DSP_SLAB_CAPACITY_BYTES])));
+    #[cfg(test)]
+    pub(crate) static DSP_ENGINE: SyncCell<DspEngine> =
+        SyncCell(UnsafeCell::new(DspEngine::zeroed()));
+    #[cfg(not(test))]
+    static DSP_ENGINE: SyncCell<DspEngine> = SyncCell(UnsafeCell::new(DspEngine::zeroed()));
+
+    /// Returns the Audio DSP ABI version (`gerry_abi::DSP_ABI_VERSION`).
+    #[no_mangle]
+    pub extern "C" fn dsp_abi_version() -> u32 {
+        gerry_abi::DSP_ABI_VERSION
+    }
+
+    /// Initializes the DSP engine across `8_000..=192_000 Hz`, precomputes continuous 3-biquad
+    /// Minimum-Phase Cytomic HRIR reference tables & pairwise-prime FDN delay lengths, and populates
+    /// built-in procedural SFX/VO/Music/Ambience assets when `procedural-bank` is enabled.
+    #[no_mangle]
+    pub extern "C" fn dsp_init(sample_rate_hz: f32) {
+        let _guard = lock_dsp();
+
+        unsafe {
+            (*DSP_TELEMETRY.0.get()).reset();
+            (*DSP_OUT_L.0.get()).0.fill(0.0);
+            (*DSP_OUT_R.0.get()).0.fill(0.0);
+            let slab = &mut *DSP_SAMPLE_SLAB.0.get();
+            let engine = &mut *DSP_ENGINE.0.get();
+            engine.init(slab, sample_rate_hz);
+        }
+    }
+
+    /// 64-byte aligned pointer to the `256`-packet (`8,192 B`) static command inbox.
+    /// Uses raw pointer `.cast()` to avoid creating intermediate `&mut` references into `UnsafeCell`.
+    #[no_mangle]
+    pub extern "C" fn dsp_inbox_ptr() -> *mut AudioCommandPacket {
+        DSP_INBOX.0.get().cast::<AudioCommandPacket>()
+    }
+
+    /// 64-byte aligned pointer to the `64 B` `AudioTelemetryLine`.
+    #[no_mangle]
+    pub extern "C" fn dsp_telemetry_ptr() -> *const AudioTelemetryLine {
+        DSP_TELEMETRY.0.get().cast_const()
+    }
+
+    /// 64-byte aligned pointer to the `128`-sample (`512 B`) Left output buffer.
+    #[no_mangle]
+    pub extern "C" fn dsp_out_l_ptr() -> *const f32 {
+        DSP_OUT_L.0.get().cast::<f32>().cast_const()
+    }
+
+    /// 64-byte aligned pointer to the `128`-sample (`512 B`) Right output buffer.
+    #[no_mangle]
+    pub extern "C" fn dsp_out_r_ptr() -> *const f32 {
+        DSP_OUT_R.0.get().cast::<f32>().cast_const()
+    }
+
+    /// 64-byte aligned base pointer to the static sample slab (`56 MiB` default, `16 MiB` under `slab-mib-16`).
+    #[no_mangle]
+    pub extern "C" fn dsp_slab_ptr() -> *mut u8 {
+        DSP_SAMPLE_SLAB.0.get().cast::<u8>()
+    }
+
+    /// Total capacity in bytes of the static sample slab (`58,720,256 B` default or `16,777,216 B` for `lite`).
+    #[no_mangle]
+    pub extern "C" fn dsp_slab_capacity_bytes() -> u32 {
+        DSP_SLAB_CAPACITY_BYTES as u32
+    }
+
+    /// First free 64-byte-aligned byte offset inside `dsp_slab_ptr()` above the built-in procedural SFX bank.
+    #[no_mangle]
+    pub extern "C" fn dsp_user_slab_offset() -> u32 {
+        let _guard = lock_dsp();
+
+        unsafe { (*DSP_ENGINE.0.get()).assets.user_slab_offset }
+    }
+
+    /// Current active primary voice count (`0..=64`).
+    #[no_mangle]
+    pub extern "C" fn dsp_active_voice_count() -> u32 {
+        let _guard = lock_dsp();
+
+        unsafe { (*DSP_ENGINE.0.get()).count_active_primary_voices() }
+    }
+
+    /// Immediately registers an uploaded PCM/IMA-ADPCM asset directly on the worklet message thread
+    /// (ensures `CommitAsset` never drops when `AudioContext.state === 'suspended'` or inbox is full).
+    /// Returns `1` on success, `0` if rejected by built-in bank protection or bounds/alignment checks.
+    #[no_mangle]
+    pub extern "C" fn dsp_commit_asset_direct(
+        asset_id: u32,
+        slab_byte_offset: u32,
+        sample_frames: u32,
+        loop_start_frame: u32,
+        loop_end_frame: u32,
+        sample_rate_hz: u32,
+        encoding_and_channels: u16,
+    ) -> u32 {
+        let _guard = lock_dsp();
+
+        let meta = AudioAssetCommitPayload {
+            slab_byte_offset,
+            sample_frames,
+            loop_start_frame,
+            loop_end_frame,
+            sample_rate_hz,
+            encoding_and_channels,
+            _reserved: 0,
+        };
+        unsafe {
+            if (*DSP_ENGINE.0.get()).commit_asset_direct(asset_id, meta) {
+                1
+            } else {
+                0
+            }
+        }
+    }
+
+    /// Increments the real-time underrun telemetry counter (called by worklet host on quantum budget
+    /// overrun or Mode B inbox overflow).
+    #[no_mangle]
+    pub extern "C" fn dsp_report_underrun(delta: u32) {
+        let _guard = lock_dsp();
+
+        unsafe {
+            let engine = &mut *DSP_ENGINE.0.get();
+            engine.record_underrun(delta);
+            (*DSP_TELEMETRY.0.get())
+                .underrun_count
+                .store(engine.underrun_count, Ordering::Relaxed);
+        }
+    }
+
+    /// Executes one 128-sample Web Audio quantum (`2.666 ms` @ 48 kHz), draining `packet_count`
+    /// commands from `dsp_inbox_ptr()` and writing 4× true-peak brickwall-limited stereo PCM to `dsp_out_l/r_ptr()`.
+    #[no_mangle]
+    pub extern "C" fn dsp_process_quantum(packet_count: u32) {
+        let _guard = lock_dsp();
+
+        let truncated = (packet_count as usize) > AUDIO_WASM_INBOX_CAPACITY;
+        let count = (packet_count as usize).min(AUDIO_WASM_INBOX_CAPACITY);
+        unsafe {
+            let inbox = core::slice::from_raw_parts((*DSP_INBOX.0.get()).0.as_ptr(), count);
+            let slab = &*DSP_SAMPLE_SLAB.0.get();
+            let out_l = &mut (*DSP_OUT_L.0.get()).0;
+            let out_r = &mut (*DSP_OUT_R.0.get()).0;
+            let telemetry = &*DSP_TELEMETRY.0.get();
+            let engine = &mut *DSP_ENGINE.0.get();
+            if truncated {
+                engine.record_underrun(1);
+            }
+            engine.process_quantum(slab, inbox, out_l, out_r, telemetry);
+        }
+    }
 }
 
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-struct NoopGuard;
+#[cfg(feature = "c-abi")]
+pub use c_abi::*;
 
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-#[inline(always)]
-fn lock_dsp() -> NoopGuard {
-    NoopGuard
-}
-
-#[repr(C, align(64))]
-struct QuantumBuffer([f32; AUDIO_QUANTUM_FRAMES]);
-
-#[repr(C, align(64))]
-struct AlignedInbox([AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY]);
-
-// All static buffers are strictly all-zero so they live in `.bss` (`SHT_NOBITS`, 0 bytes in `.wasm`)!
-static DSP_INBOX: SyncCell<AlignedInbox> = SyncCell(UnsafeCell::new(AlignedInbox(
-    [AudioCommandPacket::nop(); AUDIO_WASM_INBOX_CAPACITY],
-)));
-static DSP_TELEMETRY: SyncCell<AudioTelemetryLine> =
-    SyncCell(UnsafeCell::new(AudioTelemetryLine::zeroed()));
-static DSP_OUT_L: SyncCell<QuantumBuffer> =
-    SyncCell(UnsafeCell::new(QuantumBuffer([0.0; AUDIO_QUANTUM_FRAMES])));
-static DSP_OUT_R: SyncCell<QuantumBuffer> =
-    SyncCell(UnsafeCell::new(QuantumBuffer([0.0; AUDIO_QUANTUM_FRAMES])));
-static DSP_SAMPLE_SLAB: SyncCell<SampleSlab> =
-    SyncCell(UnsafeCell::new(SampleSlab([0u8; DSP_SLAB_CAPACITY_BYTES])));
-static DSP_ENGINE: SyncCell<DspEngine> = SyncCell(UnsafeCell::new(DspEngine::zeroed()));
-
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "c-abi", not(test)))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
 }
 
-/// Returns the Audio DSP ABI version (`gerry_abi::DSP_ABI_VERSION`).
-#[no_mangle]
-pub extern "C" fn dsp_abi_version() -> u32 {
-    gerry_abi::DSP_ABI_VERSION
-}
-
-/// Initializes the DSP engine across `8_000..=192_000 Hz`, precomputes continuous 3-biquad
-/// Minimum-Phase Cytomic HRIR reference tables & pairwise-prime FDN delay lengths, and populates
-/// the 8 built-in procedural SFX/VO/Music/Ambience assets.
-#[no_mangle]
-pub extern "C" fn dsp_init(sample_rate_hz: f32) {
-    let _guard = lock_dsp();
-
-    unsafe {
-        (*DSP_TELEMETRY.0.get()).reset();
-        (*DSP_OUT_L.0.get()).0.fill(0.0);
-        (*DSP_OUT_R.0.get()).0.fill(0.0);
-        let slab = &mut *DSP_SAMPLE_SLAB.0.get();
-        let engine = &mut *DSP_ENGINE.0.get();
-        engine.init(slab, sample_rate_hz);
-    }
-}
-
-/// 64-byte aligned pointer to the `256`-packet (`8,192 B`) static command inbox.
-/// Uses raw pointer `.cast()` to avoid creating intermediate `&mut` references into `UnsafeCell`.
-#[no_mangle]
-pub extern "C" fn dsp_inbox_ptr() -> *mut AudioCommandPacket {
-    DSP_INBOX.0.get().cast::<AudioCommandPacket>()
-}
-
-/// 64-byte aligned pointer to the `64 B` `AudioTelemetryLine`.
-#[no_mangle]
-pub extern "C" fn dsp_telemetry_ptr() -> *const AudioTelemetryLine {
-    DSP_TELEMETRY.0.get().cast_const()
-}
-
-/// 64-byte aligned pointer to the `128`-sample (`512 B`) Left output buffer.
-#[no_mangle]
-pub extern "C" fn dsp_out_l_ptr() -> *const f32 {
-    DSP_OUT_L.0.get().cast::<f32>().cast_const()
-}
-
-/// 64-byte aligned pointer to the `128`-sample (`512 B`) Right output buffer.
-#[no_mangle]
-pub extern "C" fn dsp_out_r_ptr() -> *const f32 {
-    DSP_OUT_R.0.get().cast::<f32>().cast_const()
-}
-
-/// 64-byte aligned base pointer to the `56.0 MiB` (`58,720,256 B`) static sample slab.
-#[no_mangle]
-pub extern "C" fn dsp_slab_ptr() -> *mut u8 {
-    DSP_SAMPLE_SLAB.0.get().cast::<u8>()
-}
-
-/// Total capacity in bytes of the static sample slab (`58,720,256 B`).
-#[no_mangle]
-pub extern "C" fn dsp_slab_capacity_bytes() -> u32 {
-    DSP_SLAB_CAPACITY_BYTES as u32
-}
-
-/// First free 64-byte-aligned byte offset inside `dsp_slab_ptr()` above the built-in procedural SFX bank.
-#[no_mangle]
-pub extern "C" fn dsp_user_slab_offset() -> u32 {
-    let _guard = lock_dsp();
-
-    unsafe { (*DSP_ENGINE.0.get()).assets.user_slab_offset }
-}
-
-/// Current active primary voice count (`0..=64`).
-#[no_mangle]
-pub extern "C" fn dsp_active_voice_count() -> u32 {
-    let _guard = lock_dsp();
-
-    unsafe { (*DSP_ENGINE.0.get()).count_active_primary_voices() }
-}
-
-/// Immediately registers an uploaded PCM/IMA-ADPCM asset directly on the worklet message thread
-/// (ensures `CommitAsset` never drops when `AudioContext.state === 'suspended'` or inbox is full).
-/// Returns `1` on success, `0` if rejected by built-in bank protection or bounds/alignment checks.
-#[no_mangle]
-pub extern "C" fn dsp_commit_asset_direct(
-    asset_id: u32,
-    slab_byte_offset: u32,
-    sample_frames: u32,
-    loop_start_frame: u32,
-    loop_end_frame: u32,
-    sample_rate_hz: u32,
-    encoding_and_channels: u16,
-) -> u32 {
-    let _guard = lock_dsp();
-
-    let meta = AudioAssetCommitPayload {
-        slab_byte_offset,
-        sample_frames,
-        loop_start_frame,
-        loop_end_frame,
-        sample_rate_hz,
-        encoding_and_channels,
-        _reserved: 0,
-    };
-    unsafe {
-        if (*DSP_ENGINE.0.get()).commit_asset_direct(asset_id, meta) {
-            1
-        } else {
-            0
-        }
-    }
-}
-
-/// Increments the real-time underrun telemetry counter (called by worklet host on quantum budget
-/// overrun or Mode B inbox overflow).
-#[no_mangle]
-pub extern "C" fn dsp_report_underrun(delta: u32) {
-    let _guard = lock_dsp();
-
-    unsafe {
-        let engine = &mut *DSP_ENGINE.0.get();
-        engine.record_underrun(delta);
-        (*DSP_TELEMETRY.0.get())
-            .underrun_count
-            .store(engine.underrun_count, Ordering::Relaxed);
-    }
-}
-
-/// Executes one 128-sample Web Audio quantum (`2.666 ms` @ 48 kHz), draining `packet_count`
-/// commands from `dsp_inbox_ptr()` and writing 4× true-peak brickwall-limited stereo PCM to `dsp_out_l/r_ptr()`.
-#[no_mangle]
-pub extern "C" fn dsp_process_quantum(packet_count: u32) {
-    let _guard = lock_dsp();
-
-    let truncated = (packet_count as usize) > AUDIO_WASM_INBOX_CAPACITY;
-    let count = (packet_count as usize).min(AUDIO_WASM_INBOX_CAPACITY);
-    unsafe {
-        let inbox = core::slice::from_raw_parts((*DSP_INBOX.0.get()).0.as_ptr(), count);
-        let slab = &*DSP_SAMPLE_SLAB.0.get();
-        let out_l = &mut (*DSP_OUT_L.0.get()).0;
-        let out_r = &mut (*DSP_OUT_R.0.get()).0;
-        let telemetry = &*DSP_TELEMETRY.0.get();
-        let engine = &mut *DSP_ENGINE.0.get();
-        if truncated {
-            engine.record_underrun(1);
-        }
-        engine.process_quantum(slab, inbox, out_l, out_r, telemetry);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "c-abi")]
+    use crate::assets::{encode_ima_adpcm_block_64, IMA_ADPCM_BLOCK_BYTES};
+    #[cfg(all(feature = "c-abi", feature = "procedural-bank"))]
     use crate::assets::{
-        encode_ima_adpcm_block_64, ASSET_AMB_DECORRELATED_WIND, ASSET_MUSIC_COMBAT_STEM,
-        ASSET_SFX_EXPLOSION, ASSET_SFX_RIFLE_SHOT, ASSET_VO_SYNTH_DIALOGUE, IMA_ADPCM_BLOCK_BYTES,
+        ASSET_AMB_DECORRELATED_WIND, ASSET_MUSIC_COMBAT_STEM, ASSET_SFX_EXPLOSION,
+        ASSET_SFX_RIFLE_SHOT, ASSET_VO_SYNTH_DIALOGUE,
     };
-    use crate::reverb_limiter::{HouseholderFdnReverb8, LIMITER_CEILING_LINEAR};
+    use crate::reverb_limiter::HouseholderFdnReverb8;
+    #[cfg(all(feature = "c-abi", feature = "procedural-bank"))]
+    use crate::reverb_limiter::LIMITER_CEILING_LINEAR;
+    #[cfg(feature = "c-abi")]
     use gerry_abi::{
         pack_bus_and_flags, AudioAssetCommitPayload, AudioCommandPayload, AudioListenerRotPayload,
-        AudioVoiceSpatialPayload, AUDIO_BUS_AMBIENCE, AUDIO_BUS_COMBAT, AUDIO_BUS_DIALOGUE,
-        AUDIO_BUS_MASTER, AUDIO_BUS_MUSIC, AUDIO_FMT_IMA_ADPCM, AUDIO_FMT_PCM_F32,
-        AUDIO_FMT_PCM_I16, AUDIO_OP_COMMIT_ASSET, AUDIO_OP_PLAY_VOICE, AUDIO_OP_SET_BUS_GAIN,
-        AUDIO_OP_SET_LISTENER_ROT, AUDIO_OP_STOP_VOICE, AUDIO_OP_UPDATE_VOICE_SPATIAL,
+        AudioParamPayload, AudioVoiceSpatialPayload, AUDIO_BUS_COMBAT, AUDIO_BUS_MASTER,
+        AUDIO_BUS_MUSIC, AUDIO_FMT_IMA_ADPCM, AUDIO_FMT_PCM_F32, AUDIO_FMT_PCM_I16,
+        AUDIO_OP_COMMIT_ASSET, AUDIO_OP_PLAY_VOICE, AUDIO_OP_SET_BUS_GAIN,
+        AUDIO_OP_SET_LISTENER_ROT, AUDIO_OP_SET_PARAM, AUDIO_OP_STOP_VOICE,
+        AUDIO_OP_UPDATE_VOICE_SPATIAL, AUDIO_PARAM_DIST_MAX_M, AUDIO_PARAM_DIST_MODEL,
+        AUDIO_PARAM_DIST_REF_M, AUDIO_PARAM_DIST_ROLLOFF, AUDIO_PARAM_DUCK_ATTACK_MS,
+        AUDIO_PARAM_DUCK_CARVE_DB, AUDIO_PARAM_DUCK_DEPTH_DB, AUDIO_PARAM_DUCK_RELEASE_MS,
+        AUDIO_PARAM_REVERB_DAMPING, AUDIO_PARAM_REVERB_PRE_DELAY_MS,
+        AUDIO_PARAM_REVERB_RETURN_GAIN, AUDIO_PARAM_REVERB_RT60_DC, AUDIO_PARAM_REVERB_RT60_HF,
     };
+    #[cfg(all(not(feature = "c-abi"), not(target_arch = "wasm32")))]
+    use gerry_abi::{
+        pack_bus_and_flags, AudioAssetCommitPayload, AudioCommandPayload, AudioParamPayload,
+        AudioVoiceSpatialPayload, AUDIO_BUS_COMBAT, AUDIO_FMT_PCM_F32, AUDIO_OP_PLAY_VOICE,
+        AUDIO_OP_SET_PARAM, AUDIO_OP_STOP_VOICE, AUDIO_PARAM_REVERB_RETURN_GAIN,
+    };
+    #[cfg(all(feature = "c-abi", feature = "procedural-bank"))]
+    use gerry_abi::{AUDIO_BUS_AMBIENCE, AUDIO_BUS_DIALOGUE};
     use std::sync::Mutex;
 
+    #[cfg(feature = "c-abi")]
     static C_ABI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    #[cfg(any(feature = "c-abi", not(target_arch = "wasm32")))]
     #[allow(clippy::too_many_arguments)]
     fn make_play_packet(
         voice_id: u16,
@@ -315,6 +479,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c-abi")]
     fn make_bus_gain_packet(bus_id: u8, gain: f32) -> AudioCommandPacket {
         let mut p = AudioCommandPacket::nop();
         p.opcode = AUDIO_OP_SET_BUS_GAIN;
@@ -333,6 +498,34 @@ mod tests {
         p
     }
 
+    #[cfg(any(feature = "c-abi", not(target_arch = "wasm32")))]
+    fn make_set_param_packet(
+        param_id: u16,
+        flags: u16,
+        value_f32: f32,
+        smooth_ms: f32,
+        value_u32: u32,
+    ) -> AudioCommandPacket {
+        let mut p = AudioCommandPacket::nop();
+        p.opcode = AUDIO_OP_SET_PARAM;
+        p.payload = AudioCommandPayload {
+            param: AudioParamPayload {
+                param_id,
+                flags,
+                value_f32,
+                smooth_ms,
+                value_u32,
+                _reserved: [0; 2],
+            },
+        };
+        p
+    }
+
+    #[cfg(all(
+        feature = "c-abi",
+        feature = "procedural-bank",
+        not(feature = "slab-mib-16")
+    ))]
     #[test]
     fn dsp_c_abi_pointers_are_aligned_and_procedural_bank_ready() {
         assert_eq!(dsp_abi_version(), gerry_abi::DSP_ABI_VERSION);
@@ -369,6 +562,7 @@ mod tests {
         dsp_process_quantum(0);
     }
 
+    #[cfg(all(feature = "c-abi", feature = "procedural-bank"))]
     #[test]
     fn binaural_itd_ild_lateralizes_left_and_right_sources_correctly() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -461,6 +655,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn series_top8_hrtf_preserves_woodworth_itd_without_zero_delay_pre_echo() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -528,6 +723,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "c-abi", feature = "procedural-bank"))]
     #[test]
     fn hard_90_deg_preserves_contralateral_ear_and_overhead_zenith_is_symmetric() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -601,6 +797,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn nan_and_inf_in_uploaded_f32_pcm_never_poison_healthy_voices() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -680,6 +877,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn limiter_catches_fs4_fs3_fs25_inter_sample_overs_and_has_zero_soft_knee_boost_ripple() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -904,6 +1102,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn ima_adpcm_block_cache_round_trips_fractional_pitch_and_commit_gen_invalidates() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -983,6 +1182,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn steal_fade_uses_full_8ms_even_when_incoming_voice_has_short_attack_fade() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1053,6 +1253,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn obstruction_preserves_4khz_reverb_hf_while_occlusion_cuts_both_direct_and_reverb() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1124,6 +1325,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "c-abi", feature = "procedural-bank"))]
     #[test]
     fn voice_stealing_64_plus_8_shadow_fades_and_brickwall_limiter_never_clip() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1217,6 +1419,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn commit_asset_opcode7_plays_uploaded_pcm_and_flushes_subnormal_tails() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1315,6 +1518,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn sample_rates_16khz_and_192khz_preserve_exact_pitch_and_occlusion_cutoff() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1436,6 +1640,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "c-abi", feature = "procedural-bank"))]
     #[test]
     fn master_mute_silences_reverb_completely_and_preserves_bus_gains_on_unmute() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1494,6 +1699,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn sub_region_loop_preserves_intro_waveform_under_fractional_pitch() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1548,6 +1754,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn pcm_i16_decodes_cleanly_and_listener_rotation_swaps_ears() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1616,6 +1823,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn hrtf_pinna_notches_are_realistic_and_consistent_across_48_and_96_khz() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1684,6 +1892,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "c-abi", feature = "procedural-bank"))]
     #[test]
     fn internal_dsp_engine_state_has_zero_active_subnormals_during_gain_and_fdn_decay() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1773,6 +1982,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn sample_rates_8khz_and_16khz_preserve_unmuffled_3d_passband_and_attenuate_aliasing() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1856,6 +2066,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn hrtf_biquad_preserves_192khz_torso_boost_pinna_notch_and_tight_dc_spread() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1945,6 +2156,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn limiter_enforces_true_peak_ceiling_across_8khz_48khz_and_192khz_and_extreme_spikes() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2016,6 +2228,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "c-abi", feature = "procedural-bank"))]
     #[test]
     fn priority_tier_protects_higher_priority_voices_from_stealing() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2069,6 +2282,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn stereo_ima_adpcm_corrupt_step_idx_and_sub_region_loop_decode_safely() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2179,6 +2393,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "c-abi", feature = "procedural-bank"))]
     #[test]
     fn combat_bus_2400hz_notch_carves_under_dialogue_and_reverb_send_interpolates_without_lag() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2320,6 +2535,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn stream_refill_mask_and_streaming_underrun_telemetry_fire_accurately() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2411,6 +2627,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn exact_s15_eof_deactivates_cleanly_without_phantom_spike_or_double_underrun() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2530,6 +2747,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "c-abi", feature = "procedural-bank"))]
     #[test]
     fn low_sample_rate_spatial_update_clamps_log2_fc_target_without_deadband() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2610,6 +2828,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn cubic_lagrange_itd_sweep_across_integer_boundaries_has_zero_hop_transient_and_zero_subnormals(
     ) {
@@ -2722,6 +2941,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn sr_invariant_exponential_fader_ramps_smoothly_at_192khz() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2762,6 +2982,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn stream_refill_mask_supports_32_slots_latches_across_eof_and_clears_on_refill_commit() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2826,6 +3047,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn continuous_hrtf_sweeps_smoothly_across_horizon_and_zenith_without_pole_jump() {
         let listener = crate::spatial::ListenerState::new();
@@ -2898,6 +3120,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn hann_pre_decimation_rejects_075_fs_out_and_step10_grating_lobe_aliases() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2974,6 +3197,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "c-abi")]
     #[test]
     fn occluded_3d_eof_drains_svf_tail_cleanly_at_192khz_and_svf_ignores_nan_cutoff() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3025,6 +3249,395 @@ mod tests {
             dsp_active_voice_count(),
             0,
             "Occluded 3D voice at 192 kHz must deactivate cleanly within 10 ms max drain"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn audio_dsp_heap_instance_processes_audio_without_static_globals() {
+        let mut dsp = AudioDsp::new(48_000.0);
+        assert_eq!(AudioDsp::abi_version(), gerry_abi::DSP_ABI_VERSION);
+        let off = dsp.user_slab_offset() as usize;
+        let frames = 1024u32;
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(
+                dsp.slab_mut().as_mut_ptr().add(off) as *mut f32,
+                frames as usize,
+            )
+        };
+        for (i, s) in dst.iter_mut().enumerate() {
+            *s = (core::f32::consts::TAU * 440.0 * (i as f32 / 48_000.0)).sin() * 0.5;
+        }
+        let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
+        assert!(dsp.commit_asset_direct(
+            200,
+            AudioAssetCommitPayload {
+                slab_byte_offset: off as u32,
+                sample_frames: frames,
+                loop_start_frame: 0,
+                loop_end_frame: frames,
+                sample_rate_hz: 48_000,
+                encoding_and_channels: enc,
+                _reserved: 0,
+            }
+        ));
+        let pkts = [
+            make_set_param_packet(AUDIO_PARAM_REVERB_RETURN_GAIN, 0, 0.25, 0.0, 0),
+            make_play_packet(
+                77,
+                200,
+                AUDIO_BUS_COMBAT,
+                3,
+                true,
+                false,
+                [0.0; 3],
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+            ),
+        ];
+        dsp.process_quantum(&pkts);
+        assert_eq!(dsp.active_voice_count(), 1);
+        let rms: f32 = dsp.out_l().iter().map(|x| x * x).sum();
+        assert!(rms > 1e-3);
+
+        let mut stop = AudioCommandPacket::nop();
+        stop.opcode = AUDIO_OP_STOP_VOICE;
+        stop.voice_id = 77;
+        dsp.process_quantum(&[stop]);
+        for _ in 0..8 {
+            dsp.process_quantum(&[]);
+        }
+        assert_eq!(dsp.active_voice_count(), 0);
+        assert_eq!(
+            dsp.telemetry()
+                .voice_ended_seq
+                .load(core::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            dsp.telemetry()
+                .last_ended_voice_id
+                .load(core::sync::atomic::Ordering::Relaxed),
+            77
+        );
+    }
+
+    #[cfg(feature = "encoder")]
+    #[test]
+    fn exported_ima_adpcm_encoder_round_trips_block_64() {
+        let mut pcm = [0i16; IMA_ADPCM_BLOCK_FRAMES];
+        for (i, s) in pcm.iter_mut().enumerate() {
+            *s = ((core::f32::consts::TAU * 520.0 * (i as f32 / 48_000.0)).sin() * 14_000.0) as i16;
+        }
+        let mut blk = [0u8; IMA_ADPCM_BLOCK_BYTES];
+        encode_ima_adpcm_block_64(&pcm, &mut blk);
+        let hdr = i16::from_le_bytes([blk[0], blk[1]]);
+        assert_eq!(hdr, pcm[0]);
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[test]
+    fn dsp_c_abi_slab_profile_matches_features_and_abi_version() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(dsp_abi_version(), gerry_abi::DSP_ABI_VERSION);
+        dsp_init(48_000.0);
+        #[cfg(feature = "slab-mib-16")]
+        assert_eq!(dsp_slab_capacity_bytes(), 16 * 1024 * 1024);
+        #[cfg(not(feature = "slab-mib-16"))]
+        assert_eq!(dsp_slab_capacity_bytes(), 56 * 1024 * 1024);
+
+        let user_off = dsp_user_slab_offset();
+        assert_eq!(user_off % 64, 0);
+        #[cfg(feature = "procedural-bank")]
+        assert!(user_off > 64_000);
+        #[cfg(not(feature = "procedural-bank"))]
+        assert_eq!(user_off, 0);
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[test]
+    fn audio_op_set_param_controls_reverb_distance_and_ducking() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        dsp_init(48_000.0);
+        let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
+        let off = dsp_user_slab_offset();
+        let frames = 2048u32;
+        unsafe {
+            let dst = core::slice::from_raw_parts_mut(
+                dsp_slab_ptr().add(off as usize) as *mut f32,
+                frames as usize,
+            );
+            for (i, s) in dst.iter_mut().enumerate() {
+                *s = (core::f32::consts::TAU * 660.0 * (i as f32 / 48_000.0)).sin() * 0.6;
+            }
+        }
+        assert_eq!(
+            dsp_commit_asset_direct(210, off, frames, 0, frames, 48_000, enc),
+            1
+        );
+
+        // 1. Test distance model LINEAR vs INVERSE_CLAMPED via SET_PARAM
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 5) };
+        inbox[0] = make_set_param_packet(AUDIO_PARAM_DIST_REF_M, 0, 1.0, 0.0, 0);
+        inbox[1] = make_set_param_packet(AUDIO_PARAM_DIST_MAX_M, 0, 10.0, 0.0, 0);
+        inbox[2] = make_set_param_packet(AUDIO_PARAM_DIST_ROLLOFF, 0, 1.0, 0.0, 0);
+        inbox[3] = make_set_param_packet(AUDIO_PARAM_DIST_MODEL, 0, 2.0, 0.0, 2); // LINEAR
+        inbox[4] = make_play_packet(
+            10,
+            210,
+            AUDIO_BUS_COMBAT,
+            3,
+            true,
+            true,
+            [0.0, 0.0, -12.0], // beyond max_m = 10 -> 0 in LINEAR
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        dsp_process_quantum(5);
+        for _ in 0..8 {
+            dsp_process_quantum(0);
+        }
+        let rms_linear_far: f32 = unsafe {
+            core::slice::from_raw_parts(dsp_out_l_ptr(), AUDIO_QUANTUM_FRAMES)
+                .iter()
+                .map(|x| x * x)
+                .sum()
+        };
+        assert!(
+            rms_linear_far < 1e-6,
+            "LINEAR beyond max distance must silence: {rms_linear_far}"
+        );
+
+        // Switch distance model to INVERSE (1, unclamped past max_m) at runtime -> source becomes audible
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+        inbox[0] = make_set_param_packet(AUDIO_PARAM_DIST_MODEL, 1, 1.0, 0.0, 1);
+        dsp_process_quantum(1);
+        for _ in 0..16 {
+            dsp_process_quantum(0);
+        }
+        let rms_inv_far: f32 = unsafe {
+            core::slice::from_raw_parts(dsp_out_l_ptr(), AUDIO_QUANTUM_FRAMES)
+                .iter()
+                .map(|x| x * x)
+                .sum()
+        };
+        assert!(
+            rms_inv_far > 1e-4,
+            "INVERSE at 12m must stay audible past max_m=10: {rms_inv_far}"
+        );
+
+        // 2. Test reverb RT60, damping, pre-delay, return gain & ducking params execute cleanly and visibly shape tail
+        dsp_init(48_000.0);
+        unsafe {
+            let dst = core::slice::from_raw_parts_mut(
+                dsp_slab_ptr().add(off as usize) as *mut f32,
+                frames as usize,
+            );
+            for (i, s) in dst.iter_mut().enumerate() {
+                *s = (core::f32::consts::TAU * 660.0 * (i as f32 / 48_000.0)).sin() * 0.6;
+            }
+        }
+        assert_eq!(
+            dsp_commit_asset_direct(210, off, frames, 0, frames, 48_000, enc),
+            1
+        );
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 10) };
+        inbox[0] = make_set_param_packet(AUDIO_PARAM_REVERB_RT60_DC, 0, 2.5, 5.0, 0);
+        inbox[1] = make_set_param_packet(AUDIO_PARAM_REVERB_RT60_HF, 0, 1.8, 5.0, 0);
+        inbox[2] = make_set_param_packet(AUDIO_PARAM_REVERB_DAMPING, 0, 0.2, 5.0, 0);
+        inbox[3] = make_set_param_packet(AUDIO_PARAM_REVERB_RETURN_GAIN, 0, 1.2, 0.0, 0);
+        inbox[4] = make_set_param_packet(AUDIO_PARAM_REVERB_PRE_DELAY_MS, 0, 20.0, 0.0, 0);
+        inbox[5] = make_set_param_packet(AUDIO_PARAM_DUCK_DEPTH_DB, 0, -12.0, 0.0, 0);
+        inbox[6] = make_set_param_packet(AUDIO_PARAM_DUCK_ATTACK_MS, 0, 10.0, 0.0, 0);
+        inbox[7] = make_set_param_packet(AUDIO_PARAM_DUCK_RELEASE_MS, 0, 80.0, 0.0, 0);
+        inbox[8] = make_set_param_packet(AUDIO_PARAM_DUCK_CARVE_DB, 0, -6.0, 0.0, 0);
+        inbox[9] = make_play_packet(
+            11,
+            210,
+            AUDIO_BUS_COMBAT,
+            3,
+            true,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+        );
+        dsp_process_quantum(10);
+        for _ in 0..24 {
+            dsp_process_quantum(0);
+        }
+        let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), AUDIO_QUANTUM_FRAMES) };
+        assert!(ol.iter().all(|x| x.is_finite()));
+        assert!(ol.iter().map(|x| x * x).sum::<f32>() > 1e-3);
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[test]
+    fn voice_ended_seq_tracks_eof_stop_and_steal() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        dsp_init(48_000.0);
+        let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
+        let off = dsp_user_slab_offset();
+        let short_frames = 128u32;
+        let long_frames = 4096u32;
+        unsafe {
+            let p_short = core::slice::from_raw_parts_mut(
+                dsp_slab_ptr().add(off as usize) as *mut f32,
+                short_frames as usize,
+            );
+            p_short.fill(0.4);
+            let p_long = core::slice::from_raw_parts_mut(
+                dsp_slab_ptr().add(off as usize + 1024) as *mut f32,
+                long_frames as usize,
+            );
+            p_long.fill(0.3);
+        }
+        assert_eq!(
+            dsp_commit_asset_direct(220, off, short_frames, 0, 0, 48_000, enc),
+            1
+        );
+        assert_eq!(
+            dsp_commit_asset_direct(221, off + 1024, long_frames, 0, long_frames, 48_000, enc),
+            1
+        );
+
+        let telem = unsafe { &*dsp_telemetry_ptr() };
+        assert_eq!(
+            telem
+                .voice_ended_seq
+                .load(core::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        // 1. Natural EOF
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+        let mut p1 = make_play_packet(
+            101,
+            220,
+            AUDIO_BUS_COMBAT,
+            3,
+            false,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        p1.payload.voice.fade_samples_u16 = 8;
+        inbox[0] = p1;
+        dsp_process_quantum(1);
+        for _ in 0..8 {
+            dsp_process_quantum(0);
+        }
+        assert_eq!(
+            telem
+                .voice_ended_seq
+                .load(core::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            telem
+                .last_ended_voice_id
+                .load(core::sync::atomic::Ordering::Relaxed),
+            101
+        );
+
+        // 2. Explicit STOP_VOICE
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+        inbox[0] = make_play_packet(
+            202,
+            221,
+            AUDIO_BUS_COMBAT,
+            3,
+            true,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        dsp_process_quantum(1);
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+        let mut stop = AudioCommandPacket::nop();
+        stop.opcode = AUDIO_OP_STOP_VOICE;
+        stop.voice_id = 202;
+        inbox[0] = stop;
+        dsp_process_quantum(1);
+        for _ in 0..8 {
+            dsp_process_quantum(0);
+        }
+        assert_eq!(
+            telem
+                .voice_ended_seq
+                .load(core::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            telem
+                .last_ended_voice_id
+                .load(core::sync::atomic::Ordering::Relaxed),
+            202
+        );
+
+        // 3. Stealing when filling all 64 primary slots + 1 higher-priority incoming voice
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 64) };
+        for (i, slot) in inbox.iter_mut().enumerate() {
+            let pri = if i == 0 { 1 } else { 3 };
+            *slot = make_play_packet(
+                (300 + i) as u16,
+                221,
+                AUDIO_BUS_COMBAT,
+                pri,
+                true,
+                false,
+                [0.0; 3],
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+            );
+        }
+        dsp_process_quantum(64);
+        assert_eq!(dsp_active_voice_count(), 64);
+        let seq_before_steal = telem
+            .voice_ended_seq
+            .load(core::sync::atomic::Ordering::Relaxed);
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+        inbox[0] = make_play_packet(
+            500,
+            221,
+            AUDIO_BUS_COMBAT,
+            5,
+            true,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        dsp_process_quantum(1);
+        assert!(
+            telem
+                .voice_ended_seq
+                .load(core::sync::atomic::Ordering::Relaxed)
+                > seq_before_steal,
+            "Stealing a voice must increment voice_ended_seq"
+        );
+        let stolen_id = telem
+            .last_ended_voice_id
+            .load(core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            stolen_id, 300,
+            "Lowest-priority (tier 1) voice 300 should be stolen"
         );
     }
 }

@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "./src",
+    "outDir": "./dist",
+    "emitDeclarationOnly": true,
+    "paths": {
+      "@gerry-engine/audio-host": ["../audio-host/dist/index.d.ts"]
+    }
+  },
+  "references": [{ "path": "../audio-host" }],
+  "include": ["src/**/*.ts"]
+}

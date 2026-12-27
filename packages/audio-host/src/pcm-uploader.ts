@@ -75,7 +75,7 @@ export class PcmBankUploader {
 
   private userSlabBaseOffset: number;
   private slabCursorBytes: number;
-  private readonly slabCapacityBytes: number;
+  private slabCapacityBytes: number;
   private readonly defaultTimeoutMs: number;
   private nextCommitToken = 1;
   private hasUploadedAny = false;
@@ -165,6 +165,12 @@ export class PcmBankUploader {
     this.userSlabBaseOffset = aligned;
     if (!this.hasUploadedAny || aligned > this.slabCursorBytes) {
       this.slabCursorBytes = aligned;
+    }
+  }
+
+  public setSlabCapacityBytes(capacityBytes: number): void {
+    if (Number.isFinite(capacityBytes) && capacityBytes > 0) {
+      this.slabCapacityBytes = capacityBytes >>> 0;
     }
   }
 

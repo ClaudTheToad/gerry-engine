@@ -14,10 +14,10 @@ import {
   AUDIO_TRANSFER_POOL_BUFFERS,
   AUDIO_WASM_MEMORY_BYTES,
   AudioBusId,
-} from '@gerry-engine/abi';
+  DSP_ABI_VERSION,
+} from '../src/abi.generated';
 import {
   AUDIO_QUANTUM_FRAMES_CONST,
-  AUDIO_WORKLET_PROCESSOR_SOURCE,
   AudioEngineHost,
   AudioPacketScratchEncoder,
   AudioSampleFormat,
@@ -62,12 +62,13 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
     dspModule = await compileAudioDspModule(wasmBytes);
   });
 
-  it('verifies zero-glue #![no_std] Wasm module (0 imports, fixed 64 MiB) & 0-subarray worklet source', () => {
+  it('verifies zero-glue #![no_std] Wasm module (0 imports, fixed 64 MiB, ABI v2) & zero-alloc worklet kernel', () => {
     expect(WebAssembly.Module.imports(dspModule)).toEqual([]);
     const exportNames = WebAssembly.Module.exports(dspModule).map((e) => e.name);
     expect(exportNames).toEqual(
       expect.arrayContaining([
         'memory',
+        'dsp_abi_version',
         'dsp_init',
         'dsp_inbox_ptr',
         'dsp_telemetry_ptr',
@@ -81,15 +82,14 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
       ]),
     );
 
-    expect(AUDIO_WORKLET_PROCESSOR_SOURCE).not.toContain('TextDecoder');
-    expect(AUDIO_WORKLET_PROCESSOR_SOURCE).not.toContain('fetch(');
-    expect(AUDIO_WORKLET_PROCESSOR_SOURCE).not.toContain('.subarray(');
-    // Verify legacy inline worklet mirrors Wave 1 128B Apple Silicon SPSC offsets (`tail@32`, `telemetry@48..53`)
-    expect(AUDIO_WORKLET_PROCESSOR_SOURCE).toContain(`Atomics.store(sabU32, ${AUDIO_SPSC_U32_INDEX.tail}, newTail)`);
-    expect(AUDIO_WORKLET_PROCESSOR_SOURCE).toContain(`Atomics.store(sabU32, ${AUDIO_SPSC_U32_INDEX.activeVoices}, wasmU32[t])`);
+    const wpSource = readFileSync(resolve(import.meta.dirname, '../src/worklet-processor.ts'), 'utf8');
+    expect(wpSource).not.toContain('TextDecoder');
+    expect(wpSource).not.toContain('fetch(');
+    expect(wpSource).not.toContain('AUDIO_WORKLET_PROCESSOR_SOURCE');
 
     const kernel = new EngineAudioWorkletKernel();
     const exp = kernel.initFromModule(dspModule, 48_000, null);
+    expect(exp.dsp_abi_version()).toBe(DSP_ABI_VERSION);
     expect(exp.memory.buffer.byteLength).toBe(AUDIO_WASM_MEMORY_BYTES);
     expect(exp.dsp_slab_capacity_bytes()).toBe(56 * 1024 * 1024);
     expect(exp.dsp_user_slab_offset()).toBeGreaterThan(64_000);
@@ -1705,78 +1705,43 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
     }
   });
 
-  it('executes legacy AUDIO_WORKLET_PROCESSOR_SOURCE cleanly (SHUTDOWN nulls views, missing chL safe, null-exports PCM rejected)', () => {
-    let RegisteredCtor: (new () => {
-      port: { onmessage: ((ev: { data: unknown }) => void) | null; postMessage: (d: unknown) => void };
-      exports: unknown;
-      outLView: unknown;
-      outRView: unknown;
-      pendingInboxCount: number;
-      lastQuantumUsQ8: number;
-      process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
-    }) | null = null;
-
+  it('executes EngineAudioWorkletKernel cleanly (SHUTDOWN resets views, mono-safe, null-exports PCM rejected)', () => {
     const posted: unknown[] = [];
-    class MockAudioWorkletProcessor {
-      public port = {
-        onmessage: null as ((ev: { data: unknown }) => void) | null,
-        postMessage: (d: unknown) => {
-          posted.push(d);
-        },
-      };
-    }
-
-    const runSource = new Function(
-      'AudioWorkletProcessor',
-      'registerProcessor',
-      'sampleRate',
-      AUDIO_WORKLET_PROCESSOR_SOURCE,
-    );
-    runSource(
-      MockAudioWorkletProcessor,
-      (_name: string, ctor: typeof RegisteredCtor) => {
-        RegisteredCtor = ctor;
+    const ctrlPort: TransferableMessagePortLike = {
+      postMessage: (d: unknown) => {
+        posted.push(d);
       },
-      48_000,
-    );
-
-    expect(RegisteredCtor).not.toBeNull();
-    const proc = new RegisteredCtor!();
-    expect(proc.lastQuantumUsQ8).toBe(0);
+      close: () => {},
+    };
+    const kernel = new EngineAudioWorkletKernel();
+    kernel.attachControlPort(ctrlPort);
 
     // 1. PCM commit before INIT_DSP must stamp PCM_CHUNK_ACK_REJECTED instead of silently returning 0!
     const earlyPage = new ArrayBuffer(PCM_CHUNK_TOTAL_BYTES);
     const earlyHdr = new Uint32Array(earlyPage, 0, 16);
     earlyHdr[0] = PCM_CHUNK_TRANSFER_MAGIC;
     earlyHdr[3] = 1;
-    proc.port.onmessage?.({ data: earlyPage });
+    kernel.handleAssetChunkMessage(earlyPage);
     expect(new Uint32Array(earlyPage, 0, 16)[PCM_CHUNK_ACK_OFFSET_WORDS]).toBe(
       PCM_CHUNK_ACK_REJECTED,
     );
 
-    // 2. INIT_DSP -> DSP_READY, missing chL in outputs does NOT throw, and SHUTDOWN clears outLView/outRView!
-    proc.port.onmessage?.({ data: { type: 'INIT_DSP', dspModule, sampleRate: 48_000 } });
+    // 2. INIT_DSP -> DSP_READY, mono-only output works, and SHUTDOWN flips isShutdown + returns false!
+    kernel.handleControlMessage({ type: 'INIT_DSP', dspModule, sampleRate: 48_000 });
     const ready = posted.find(
       (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'DSP_READY',
     );
     expect(ready).toBeDefined();
-    expect(proc.outLView).not.toBeNull();
-    expect(proc.outRView).not.toBeNull();
+    expect(kernel.exports).not.toBeNull();
 
-    // Sparse outputs `[ [undefined] ]` must not throw!
-    expect(proc.process([], [[undefined as unknown as Float32Array]])).toBe(true);
-
-    // Normal 128-frame stereo process runs cleanly
     const l = new Float32Array(128);
     const r = new Float32Array(128);
-    expect(proc.process([], [[l, r]])).toBe(true);
+    expect(kernel.processQuantum(l)).toBe(true);
+    expect(kernel.processQuantum(l, r)).toBe(true);
 
-    // SHUTDOWN must null outLView, outRView, exports and return false from process()!
-    proc.port.onmessage?.({ data: { type: 'SHUTDOWN' } });
-    expect(proc.exports).toBeNull();
-    expect(proc.outLView).toBeNull();
-    expect(proc.outRView).toBeNull();
-    expect(proc.pendingInboxCount).toBe(0);
-    expect(proc.process([], [[l, r]])).toBe(false);
+    kernel.handleControlMessage({ type: 'SHUTDOWN' });
+    expect(kernel.exports).toBeNull();
+    expect(kernel.isShutdown).toBe(true);
+    expect(kernel.processQuantum(l, r)).toBe(false);
   });
 });

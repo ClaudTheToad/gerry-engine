@@ -21,16 +21,22 @@ use crate::reverb_limiter::{
 };
 use crate::simd::{sanitize_scalar, F32x4};
 use crate::spatial::{
-    compute_3d_spatial_targets, HrtfBiquadVoiceState, HrtfEarTarget, ListenerState, MagLsHrtfBank,
-    MAX_ITD_DELAY_SAMPLES,
+    compute_3d_spatial_targets_with_distance, DistanceParams, HrtfBiquadVoiceState, HrtfEarTarget,
+    ListenerState, MagLsHrtfBank, MAX_ITD_DELAY_SAMPLES,
 };
 use crate::svf::{SvfLowPassBatch4, DEFAULT_LOG2_CUTOFF_HZ};
 use crate::AUDIO_QUANTUM_FRAMES;
+use core::sync::atomic::Ordering;
 use gerry_abi::{
     is_flag_looping, is_flag_spatial_3d, unpack_bus_id, unpack_priority_tier,
-    AudioAssetCommitPayload, AudioCommandPacket, AudioTelemetryLine, AUDIO_OP_COMMIT_ASSET,
-    AUDIO_OP_NOP, AUDIO_OP_PLAY_VOICE, AUDIO_OP_SET_BUS_GAIN, AUDIO_OP_SET_LISTENER_POS,
-    AUDIO_OP_SET_LISTENER_ROT, AUDIO_OP_STOP_VOICE, AUDIO_OP_UPDATE_VOICE_SPATIAL,
+    AudioAssetCommitPayload, AudioCommandPacket, AudioParamPayload, AudioTelemetryLine,
+    AUDIO_OP_COMMIT_ASSET, AUDIO_OP_NOP, AUDIO_OP_PLAY_VOICE, AUDIO_OP_SET_BUS_GAIN,
+    AUDIO_OP_SET_LISTENER_POS, AUDIO_OP_SET_LISTENER_ROT, AUDIO_OP_SET_PARAM, AUDIO_OP_STOP_VOICE,
+    AUDIO_OP_UPDATE_VOICE_SPATIAL, AUDIO_PARAM_DIST_MAX_M, AUDIO_PARAM_DIST_MODEL,
+    AUDIO_PARAM_DIST_REF_M, AUDIO_PARAM_DIST_ROLLOFF, AUDIO_PARAM_DUCK_ATTACK_MS,
+    AUDIO_PARAM_DUCK_CARVE_DB, AUDIO_PARAM_DUCK_DEPTH_DB, AUDIO_PARAM_DUCK_RELEASE_MS,
+    AUDIO_PARAM_REVERB_DAMPING, AUDIO_PARAM_REVERB_PRE_DELAY_MS, AUDIO_PARAM_REVERB_RETURN_GAIN,
+    AUDIO_PARAM_REVERB_RT60_DC, AUDIO_PARAM_REVERB_RT60_HF,
 };
 
 pub const PRIMARY_BATCHES: usize = 16; // 16 * 4 = 64 active voices
@@ -271,11 +277,14 @@ pub struct DspEngine {
 
     pub listener: ListenerState,
     pub listener_dirty: bool,
+    pub distance_params: DistanceParams,
     pub prev_hrtf_mask: u64,
     pub spawn_clock: u32,
     pub shadow_rr_cursor: usize,
     pub underrun_count: u32,
     pub stream_refill_mask: u32,
+    pub voice_ended_seq: u32,
+    pub last_ended_voice_id: u32,
 
     /// O(1) direct map from `u16` `voice_id` -> `slot + 1` (`1..=64`; `0` = unmapped in `.bss`).
     pub voice_id_to_slot: [u8; 65_536],
@@ -314,11 +323,14 @@ impl DspEngine {
             attack_fade_samples: 0,
             listener: ListenerState::zeroed(),
             listener_dirty: false,
+            distance_params: DistanceParams::zeroed(),
             prev_hrtf_mask: 0,
             spawn_clock: 0,
             shadow_rr_cursor: 0,
             underrun_count: 0,
             stream_refill_mask: 0,
+            voice_ended_seq: 0,
+            last_ended_voice_id: 0,
             voice_id_to_slot: [UNMAPPED_SLOT; 65_536],
             batches: [const { VoiceBatch4::zeroed() }; TOTAL_BATCHES],
             hrtf_bank: MagLsHrtfBank::zeroed(),
@@ -335,6 +347,7 @@ impl DspEngine {
         }
     }
 
+    #[cfg_attr(not(feature = "procedural-bank"), allow(unused_variables))]
     pub fn init(&mut self, slab: &mut SampleSlab, sample_rate_hz: f32) {
         let sr = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
             clamp_f32(sample_rate_hz, 8_000.0, 192_000.0)
@@ -382,11 +395,14 @@ impl DspEngine {
 
         self.listener.reset();
         self.listener_dirty = false;
+        self.distance_params.reset();
         self.prev_hrtf_mask = 0;
         self.spawn_clock = 0;
         self.shadow_rr_cursor = 0;
         self.underrun_count = 0;
         self.stream_refill_mask = 0;
+        self.voice_ended_seq = 0;
+        self.last_ended_voice_id = 0;
         self.voice_id_to_slot.fill(UNMAPPED_SLOT);
 
         let max_fc = self.max_svf_fc_hz;
@@ -396,10 +412,75 @@ impl DspEngine {
 
         self.hrtf_bank.init(sr);
         self.assets.reset();
+        #[cfg(feature = "procedural-bank")]
         self.assets.init_procedural_bank(slab, sr);
         self.mixer.init(sr);
         self.reverb.init(sr);
         self.limiter.init(sr);
+    }
+
+    #[inline]
+    fn record_voice_ended(&mut self, voice_id: u16) {
+        self.voice_ended_seq = self.voice_ended_seq.wrapping_add(1);
+        self.last_ended_voice_id = voice_id as u32;
+    }
+
+    /// Applies one `AUDIO_OP_SET_PARAM` (`opcode = 8`) runtime parameter update.
+    pub fn handle_set_param(&mut self, param: AudioParamPayload) {
+        if !self.initialized {
+            return;
+        }
+        let smooth_ms = if param.smooth_ms.is_finite() {
+            param.smooth_ms
+        } else {
+            0.0
+        };
+        match param.param_id {
+            AUDIO_PARAM_REVERB_RT60_DC => self.reverb.set_rt60_dc(param.value_f32, smooth_ms),
+            AUDIO_PARAM_REVERB_RT60_HF => self.reverb.set_rt60_hf(param.value_f32, smooth_ms),
+            AUDIO_PARAM_REVERB_DAMPING => self.reverb.set_damping(param.value_f32, smooth_ms),
+            AUDIO_PARAM_REVERB_RETURN_GAIN => {
+                self.reverb.set_return_gain(param.value_f32, smooth_ms);
+            }
+            AUDIO_PARAM_REVERB_PRE_DELAY_MS => {
+                self.reverb.set_pre_delay_ms(param.value_f32, smooth_ms);
+            }
+            AUDIO_PARAM_DUCK_DEPTH_DB => self.mixer.set_duck_depth_db(param.value_f32),
+            AUDIO_PARAM_DUCK_ATTACK_MS => self.mixer.set_duck_attack_ms(param.value_f32),
+            AUDIO_PARAM_DUCK_RELEASE_MS => self.mixer.set_duck_release_ms(param.value_f32),
+            AUDIO_PARAM_DUCK_CARVE_DB => self.mixer.set_duck_carve_db(param.value_f32),
+            AUDIO_PARAM_DIST_REF_M => {
+                if param.value_f32.is_finite() {
+                    self.distance_params.ref_m = clamp_f32(param.value_f32, 0.05, 1_000.0);
+                    self.listener_dirty = true;
+                }
+            }
+            AUDIO_PARAM_DIST_MAX_M => {
+                if param.value_f32.is_finite() {
+                    self.distance_params.max_m = clamp_f32(param.value_f32, 0.1, 10_000.0);
+                    self.listener_dirty = true;
+                }
+            }
+            AUDIO_PARAM_DIST_ROLLOFF => {
+                if param.value_f32.is_finite() {
+                    self.distance_params.rolloff = clamp_f32(param.value_f32, 0.0, 8.0);
+                    self.listener_dirty = true;
+                }
+            }
+            AUDIO_PARAM_DIST_MODEL => {
+                let m = if (param.flags & 1) != 0
+                    && param.value_f32.is_finite()
+                    && param.value_f32 >= 0.0
+                {
+                    (param.value_f32 as u32).min(3)
+                } else {
+                    param.value_u32.min(3)
+                };
+                self.distance_params.model = m;
+                self.listener_dirty = true;
+            }
+            _ => {}
+        }
     }
 
     #[inline]
@@ -464,6 +545,10 @@ impl DspEngine {
             AUDIO_OP_COMMIT_ASSET => {
                 let meta = unsafe { pkt.payload.asset_commit };
                 self.commit_asset_direct(pkt.asset_or_tick, meta);
+            }
+            AUDIO_OP_SET_PARAM => {
+                let param = unsafe { pkt.payload.param };
+                self.handle_set_param(param);
             }
             _ => {
                 // Unknown raw u8 opcode safely ignored (zero UB).
@@ -537,7 +622,7 @@ impl DspEngine {
         ];
 
         let (gl, gr, grev, dl, dr, sml, smr, log2_fc, hrtf_target) = if spatial_3d {
-            let t = compute_3d_spatial_targets(
+            let t = compute_3d_spatial_targets_with_distance(
                 &self.listener,
                 clean_pos,
                 base_gain,
@@ -546,6 +631,7 @@ impl DspEngine {
                 rev,
                 self.sample_rate_hz,
                 None,
+                self.distance_params,
             );
             (
                 t.gain_l,
@@ -683,7 +769,7 @@ impl DspEngine {
                 self.batches[bi].pos_y[li],
                 self.batches[bi].pos_z[li],
             ];
-            let t = compute_3d_spatial_targets(
+            let t = compute_3d_spatial_targets_with_distance(
                 &self.listener,
                 pos,
                 base_gain,
@@ -692,6 +778,7 @@ impl DspEngine {
                 rev,
                 self.sample_rate_hz,
                 None,
+                self.distance_params,
             );
             let batch = &mut self.batches[bi];
             batch.gain_l_target[li] = t.gain_l;
@@ -797,6 +884,7 @@ impl DspEngine {
                 self.voice_id_to_slot[old_handle as usize] = UNMAPPED_SLOT;
             }
             self.migrate_primary_to_shadow_fade(victim);
+            self.record_voice_ended(old_handle);
             Some(victim)
         } else {
             None
@@ -902,11 +990,12 @@ impl DspEngine {
     fn refresh_all_spatial_targets_for_listener(&mut self) {
         let listener = self.listener;
         let sr = self.sample_rate_hz;
+        let dist_params = self.distance_params;
         for batch in &mut self.batches[..PRIMARY_BATCHES] {
             for li in 0..4 {
                 if batch.active[li] && batch.spatial_3d[li] {
                     let pos = [batch.pos_x[li], batch.pos_y[li], batch.pos_z[li]];
-                    let t = compute_3d_spatial_targets(
+                    let t = compute_3d_spatial_targets_with_distance(
                         &listener,
                         pos,
                         batch.base_gain[li],
@@ -915,6 +1004,7 @@ impl DspEngine {
                         batch.reverb_send[li],
                         sr,
                         None,
+                        dist_params,
                     );
 
                     batch.gain_l_target[li] = t.gain_l;
@@ -1021,7 +1111,10 @@ impl DspEngine {
                 || self.batches[bi].active[2]
                 || self.batches[bi].active[3];
             if any_active {
-                self.render_voice_batch4(slab, bi, hrtf_mask);
+                let (ended_ids, ended_len) = self.render_voice_batch4(slab, bi, hrtf_mask);
+                for &vid in &ended_ids[..ended_len] {
+                    self.record_voice_ended(vid);
+                }
             }
         }
 
@@ -1055,6 +1148,12 @@ impl DspEngine {
             self.underrun_count,
             self.stream_refill_mask,
         );
+        telemetry
+            .voice_ended_seq
+            .store(self.voice_ended_seq, Ordering::Relaxed);
+        telemetry
+            .last_ended_voice_id
+            .store(self.last_ended_voice_id, Ordering::Relaxed);
     }
 
     #[inline]
@@ -1067,7 +1166,14 @@ impl DspEngine {
         count
     }
 
-    fn render_voice_batch4(&mut self, slab: &SampleSlab, bi: usize, hrtf_mask: u64) {
+    fn render_voice_batch4(
+        &mut self,
+        slab: &SampleSlab,
+        bi: usize,
+        hrtf_mask: u64,
+    ) -> ([u16; 4], usize) {
+        let mut ended_voices = [0u16; 4];
+        let mut ended_count = 0usize;
         let batch = &mut self.batches[bi];
         let beta = self.svf_subquantum_beta;
         let inv_sr = self.inv_sample_rate;
@@ -1549,10 +1655,15 @@ impl DspEngine {
                         if self.voice_id_to_slot[h] == ((bi << 2) + li + 1) as u8 {
                             self.voice_id_to_slot[h] = UNMAPPED_SLOT;
                         }
+                        if ended_count < 4 {
+                            ended_voices[ended_count] = batch.voice_handle[li];
+                            ended_count += 1;
+                        }
                     }
                 }
             }
         }
+        (ended_voices, ended_count)
     }
 }
 

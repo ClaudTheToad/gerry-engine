@@ -3,8 +3,8 @@
 //! Top-8 Direct $O(1)$ 3-Biquad Minimum-Phase Cytomic Parametric HRIR Synthesis (`spatial.rs`).
 
 use crate::math::{
-    clamp_f32, db_to_linear, fast_asin_nonneg, fast_atan2, fast_cos, fast_log2, fast_sin,
-    fast_sqrt, fast_tan_pi,
+    clamp_f32, db_to_linear, fast_asin_nonneg, fast_atan2, fast_cos, fast_exp2, fast_log2,
+    fast_sin, fast_sqrt, fast_tan_pi,
 };
 use crate::simd::sanitize_scalar;
 use crate::svf::DEFAULT_LOG2_CUTOFF_HZ;
@@ -13,9 +13,103 @@ use core::f32::consts::TAU;
 /// Human average effective head radius `a = 0.0875 m` divided by speed of sound `c = 343.0 m/s`.
 const WOODWORTH_HEAD_A_OVER_C: f32 = 0.0875 / 343.0; // 0.000255102 s (max ITD = 0.6558 ms)
 
-/// Distance model constants (meters). `gerry-audio-dsp` is the sole authority for distance rolloff.
-const REF_DISTANCE_M: f32 = 1.5;
-const MAX_DISTANCE_M: f32 = 120.0;
+/// Default distance model constants (meters).
+pub const DEFAULT_REF_DISTANCE_M: f32 = 1.5;
+pub const DEFAULT_MAX_DISTANCE_M: f32 = 120.0;
+pub const DEFAULT_DISTANCE_ROLLOFF: f32 = 1.0;
+
+/// Supported runtime distance attenuation models for `AUDIO_PARAM_DIST_MODEL`.
+pub const DIST_MODEL_INVERSE_CLAMPED: u32 = 0;
+pub const DIST_MODEL_INVERSE: u32 = 1;
+pub const DIST_MODEL_LINEAR: u32 = 2;
+pub const DIST_MODEL_EXPONENTIAL: u32 = 3;
+
+/// Runtime-tunable 3D distance attenuation configuration (`.bss`-zeroable).
+#[derive(Copy, Clone, Debug)]
+pub struct DistanceParams {
+    pub ref_m: f32,
+    pub max_m: f32,
+    pub rolloff: f32,
+    pub model: u32,
+}
+
+impl DistanceParams {
+    /// Strictly all-zero `.bss` constructor (call `reset()` inside `DspEngine::init`).
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            ref_m: 0.0,
+            max_m: 0.0,
+            rolloff: 0.0,
+            model: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn default_params() -> Self {
+        Self {
+            ref_m: DEFAULT_REF_DISTANCE_M,
+            max_m: DEFAULT_MAX_DISTANCE_M,
+            rolloff: DEFAULT_DISTANCE_ROLLOFF,
+            model: DIST_MODEL_INVERSE_CLAMPED,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        *self = Self::default_params();
+    }
+
+    #[inline]
+    pub fn evaluate_gain(&self, dist: f32) -> (f32, f32) {
+        let ref_d = clamp_f32(self.ref_m, 0.05, 1_000.0);
+        let max_d = clamp_f32(self.max_m, ref_d + 0.05, 10_000.0);
+        let rolloff = clamp_f32(self.rolloff, 0.0, 8.0);
+        let eff_d = if dist > ref_d { dist } else { ref_d };
+        let far_fade = clamp_f32(1.0 - (dist / max_d), 0.0, 1.0);
+
+        let dist_gain = match self.model {
+            DIST_MODEL_INVERSE => {
+                let denom = ref_d + rolloff * (eff_d - ref_d);
+                if denom > 1.0e-5 {
+                    clamp_f32(ref_d / denom, 0.0, 1.0)
+                } else {
+                    1.0
+                }
+            }
+            DIST_MODEL_LINEAR => {
+                let clamped_d = clamp_f32(dist, ref_d, max_d);
+                let span = (max_d - ref_d).max(1.0e-4);
+                clamp_f32(1.0 - rolloff * ((clamped_d - ref_d) / span), 0.0, 1.0)
+            }
+            DIST_MODEL_EXPONENTIAL => {
+                let ratio = eff_d / ref_d;
+                if rolloff <= 1.0e-6 || ratio <= 1.0 {
+                    1.0
+                } else {
+                    clamp_f32(fast_exp2(-rolloff * fast_log2(ratio)), 0.0, 1.0)
+                }
+            }
+            _ => {
+                let denom = ref_d + rolloff * (eff_d - ref_d);
+                let inv_att = if denom > 1.0e-5 {
+                    clamp_f32(ref_d / denom, 0.0, 1.0)
+                } else {
+                    1.0
+                };
+                inv_att * far_fade
+            }
+        };
+        (dist_gain, far_fade)
+    }
+}
+
+impl Default for DistanceParams {
+    #[inline]
+    fn default() -> Self {
+        Self::default_params()
+    }
+}
 
 /// Maximum ITD delay in samples (`128.0` covers `0.6558 ms * 192 kHz = 125.92` without clipping).
 pub const MAX_ITD_DELAY_SAMPLES: f32 = 128.0;
@@ -121,9 +215,8 @@ pub struct ComputedSpatialTargets {
     pub hrtf_targets: [HrtfEarTarget; 2],
 }
 
-/// Evaluates full 3D psychoacoustic parameters for one spatial emitter relative to `listener`,
-/// including continuous $C^1$ on-sphere 3-biquad minimum-phase Cytomic HRIR targets (`sin_lat`,
-/// `sin_elev`, `fwd_proj = cos_az * cos_elev`) with zero elevation/azimuth bin jumps or zenith snap.
+/// Evaluates full 3D psychoacoustic parameters for one spatial emitter relative to `listener`
+/// using the default distance model (`ref = 1.5 m`, `max = 120 m`).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_3d_spatial_targets(
     listener: &ListenerState,
@@ -133,7 +226,35 @@ pub fn compute_3d_spatial_targets(
     occlusion: f32,
     reverb_send: f32,
     sample_rate_hz: f32,
+    prev_hrtf_index: Option<u8>,
+) -> ComputedSpatialTargets {
+    compute_3d_spatial_targets_with_distance(
+        listener,
+        src_pos,
+        base_gain,
+        obstruction,
+        occlusion,
+        reverb_send,
+        sample_rate_hz,
+        prev_hrtf_index,
+        DistanceParams::default_params(),
+    )
+}
+
+/// Evaluates full 3D psychoacoustic parameters for one spatial emitter relative to `listener`,
+/// including continuous $C^1$ on-sphere 3-biquad minimum-phase Cytomic HRIR targets (`sin_lat`,
+/// `sin_elev`, `fwd_proj = cos_az * cos_elev`) and runtime-configurable `DistanceParams`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_3d_spatial_targets_with_distance(
+    listener: &ListenerState,
+    src_pos: [f32; 3],
+    base_gain: f32,
+    obstruction: f32,
+    occlusion: f32,
+    reverb_send: f32,
+    sample_rate_hz: f32,
     _prev_hrtf_index: Option<u8>,
+    distance_params: DistanceParams,
 ) -> ComputedSpatialTargets {
     // Sanitize non-finite source coordinates consistently to world origin `[0, 0, 0]`
     // before computing relative offset (never snap NaN emitters on top of listener!).
@@ -165,15 +286,8 @@ pub fn compute_3d_spatial_targets(
     let y_up = dx * listener.up[0] + dy * listener.up[1] + dz * listener.up[2];
     let z_fwd = dx * listener.forward[0] + dy * listener.forward[1] + dz * listener.forward[2];
 
-    // Single-authority clamped inverse-distance attenuation + smooth zero rolloff at MAX_DISTANCE_M
-    let eff_d = if dist > REF_DISTANCE_M {
-        dist
-    } else {
-        REF_DISTANCE_M
-    };
-    let inv_att = REF_DISTANCE_M / eff_d;
-    let far_fade = clamp_f32(1.0 - (dist / MAX_DISTANCE_M), 0.0, 1.0);
-    let dist_gain = inv_att * far_fade;
+    // Runtime-tunable distance attenuation model (`AUDIO_PARAM_DIST_*`)
+    let (dist_gain, far_fade) = distance_params.evaluate_gain(dist);
 
     // Pole-safe orthonormal direction cosines on the unit sphere (C^1 continuous everywhere,
     // including zenith/nadir where `sin_lat -> 0` and `fwd_proj -> 0` smoothly!).

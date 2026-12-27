@@ -4,15 +4,22 @@
 //! Zero heap allocation, zero `memory.grow()`. All resident SFX and 4-stream circular staging
 //! buffers reside inside `SampleSlab` (`56 MiB = 58,720,256 B`, 64-byte aligned in `.bss`).
 
+#[cfg(feature = "procedural-bank")]
 use crate::math::{clamp_f32, fast_cos, fast_exp, fast_sin, XorShift32};
 use crate::simd::sanitize_scalar;
+#[cfg(feature = "procedural-bank")]
 use core::f32::consts::{PI, TAU};
 use gerry_abi::{
     AudioAssetCommitPayload, AUDIO_FMT_IMA_ADPCM, AUDIO_FMT_PCM_F32, AUDIO_FMT_PCM_I16,
 };
 
-/// 56.0 MiB static sample slab inside the fixed 64.0 MiB Audio Wasm linear memory.
+/// Static sample slab capacity inside Audio Wasm linear memory:
+/// - Default (`full`): `56.0 MiB` (`58,720,256 B`) inside `64.0 MiB` Wasm memory.
+/// - `slab-mib-16` (`lite`): `16.0 MiB` (`16,777,216 B`) for mobile memory budgets.
+#[cfg(not(feature = "slab-mib-16"))]
 pub const DSP_SLAB_CAPACITY_BYTES: usize = 56 * 1024 * 1024;
+#[cfg(feature = "slab-mib-16")]
+pub const DSP_SLAB_CAPACITY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum registered audio assets (`0..7` built-in procedural SFX, `8..511` runtime `CommitAsset`).
 pub const MAX_AUDIO_ASSETS: usize = 512;
@@ -217,6 +224,7 @@ impl AssetRegistry {
 
     /// Synthesizes 8 multi-layer Ciné-Réel SFX/VO/Music/Ambience assets (`Assets 0..=7`)
     /// directly into the bottom of `slab` at `dsp_init(sample_rate)` across `8_000..=192_000 Hz`.
+    #[cfg(feature = "procedural-bank")]
     pub fn init_procedural_bank(&mut self, slab: &mut SampleSlab, sample_rate_hz: f32) {
         let sr = clamp_f32(sample_rate_hz, 8_000.0, 192_000.0);
         let sr_u32 = sr as u32;
@@ -752,6 +760,7 @@ fn decode_ima_channel_block(
 /// Encodes up to 64 mono `i16` samples into one 36-byte IMA-ADPCM block matching
 /// `decode_ima_channel_block` and `commit_asset` framing (header `pred_i16` = sample 0,
 /// nibbles `0..62` = samples `1..=63`, nibble `63` = `0`).
+#[cfg(any(test, feature = "encoder"))]
 pub fn encode_ima_adpcm_block_64(samples: &[i16], dst: &mut [u8; IMA_ADPCM_BLOCK_BYTES]) {
     dst.fill(0);
     if samples.is_empty() {

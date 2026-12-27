@@ -1,14 +1,27 @@
 import {
+  AUDIO_SPSC_CAPACITY,
+  AUDIO_SPSC_HEADER_BYTES,
+  AUDIO_SPSC_TOTAL_BYTES,
+  AUDIO_WASM_INBOX_CAPACITY,
+  AUDIO_WASM_MEMORY_BYTES,
+  AUDIO_WASM_MEMORY_PAGES,
+  AudioOpcode,
+  DSP_ABI_VERSION,
+} from './abi.generated';
+import {
   type BrowserAudioGate04Options,
   type BrowserAudioGate04Result,
   runBrowserAudioWorkletGate04,
 } from './gate-0-4-browser';
 import {
+  AudioBusId,
   AudioPacketScratchEncoder,
+  AudioParamId,
   AudioSampleFormat,
   BuiltinProceduralAssetId,
   type CommitAssetParams,
   type PlayVoiceParams,
+  type SetParamParams,
   type UpdateVoiceSpatialParams,
 } from './packets';
 import {
@@ -44,14 +57,15 @@ import {
   type AudioDspWasmExports,
   type AudioDspWasmSource,
   type CompiledAudioDspSource,
+  LITE_WASM_MIN_MEMORY_BYTES,
   compileAudioDspModule,
   compileAudioDspModuleWithBytes,
   fetchAudioDspWasmBytes,
   instantiateAudioDspSync,
 } from './wasm-loader';
+import { type AudioDspProfile, resolveDefaultAudioWasmUrl } from './wasm-url';
 import { AUDIO_QUANTUM_FRAMES_CONST } from './worklet-constants';
 import {
-  AUDIO_WORKLET_PROCESSOR_SOURCE,
   ENGINE_AUDIO_WORKLET_PROCESSOR_NAME,
   EngineAudioWorkletKernel,
   PCM_CHUNK_ACK_OFFSET_WORDS,
@@ -68,24 +82,32 @@ import {
   type WorkletInitMessage,
   type WorkletShutdownMessage,
   type WorkletSuspendedMessage,
-  createAudioWorkletModuleBlobUrl,
 } from './worklet-processor';
 import { AUDIO_WORKLET_MODULE_URL } from './worklet-url';
 
 export { AUDIO_WORKLET_MODULE_URL };
 
 export interface AudioEngineHostOptions {
-  wasmUrlOrSource: AudioDspWasmSource;
-  /** Optional explicit AudioContext sample rate; omit to use the OS/hardware native sample rate (`8..192 kHz`). */
+  /** Wasm binary URL/bytes/Response. Omit to load the default packaged binary for `profile`. */
+  wasmUrlOrSource?: AudioDspWasmSource;
+  /** Slab memory profile (`'full'` = 56 MiB / 64 MiB Wasm; `'lite'` = 16 MiB mobile slab). Defaults `'full'`. */
+  profile?: AudioDspProfile;
+  /** Optional external `AudioContext` owned by the caller (never closed by `close()`/`dispose()`). */
+  context?: AudioContext;
+  /** Optional destination node on `context` (defaults to `context.destination`). */
+  destination?: AudioNode;
+  /** Optional explicit AudioContext sample rate when `AudioEngineHost` creates the `AudioContext`. */
   sampleRate?: number;
   latencyHint?: AudioContextLatencyCategory | number;
   forceTransferableFallback?: boolean;
-  /** Optional custom worklet URL override; defaults to Vite 8 bundled CSP-safe `worklet-entry.ts?worker&url`. */
+  /** Optional custom worklet URL override; defaults to standard ESM `AUDIO_WORKLET_MODULE_URL`. */
   workletModuleUrl?: string | URL;
   /** Max milliseconds to wait for `DSP_READY` handshake from AudioWorklet (default `5000`). */
   readyTimeoutMs?: number;
   /** Optional callback invoked if the AudioWorklet thread crashes (`processorerror`) or reports a post-init `DSP_ERROR`. */
   onProcessorError?: (err: Error) => void;
+  /** Optional callback invoked when `voiceEndedSeq` advances on telemetry polls. */
+  onVoiceEnded?: (voiceId: number, seq: number) => void;
 }
 
 /**
@@ -106,29 +128,41 @@ export class AudioEngineHost {
   public readonly uploader: PcmBankUploader;
   public readonly encoder = new AudioPacketScratchEncoder();
   public readonly userSlabOffset: number;
+  public readonly slabCapacityBytes: number;
+  public readonly ownsContext: boolean;
 
   private readonly sabTelemetryView: Uint32Array | null;
   private readonly assetPort1: MessagePort | null;
   private readonly stateChangeListener: (() => void) | null;
+  private readonly onVoiceEndedListeners = new Set<(voiceId: number, seq: number) => void>();
+  private lastObservedVoiceEndedSeq = 0;
   private closed = false;
 
   private constructor(
     context: AudioContext,
+    ownsContext: boolean,
     workletNode: AudioWorkletNode,
     transport: AudioCommandTransport,
     uploader: PcmBankUploader,
     userSlabOffset: number,
+    slabCapacityBytes: number,
     assetPort1: MessagePort | null,
+    initialVoiceEndedCb?: (voiceId: number, seq: number) => void,
   ) {
     this.context = context;
+    this.ownsContext = ownsContext;
     this.workletNode = workletNode;
     this.transport = transport;
     this.uploader = uploader;
     this.userSlabOffset = userSlabOffset;
+    this.slabCapacityBytes = slabCapacityBytes;
     this.assetPort1 = assetPort1;
     this.sabTelemetryView = transport.sharedRingBuffer
       ? new Uint32Array(transport.sharedRingBuffer)
       : null;
+    if (initialVoiceEndedCb) {
+      this.onVoiceEndedListeners.add(initialVoiceEndedCb);
+    }
 
     this.syncSuspendedState();
     if (typeof context.addEventListener === 'function') {
@@ -154,14 +188,20 @@ export class AudioEngineHost {
     }
   }
 
-  public static async create(options: AudioEngineHostOptions): Promise<AudioEngineHost> {
-    const ctxOpts: AudioContextOptions = {
-      latencyHint: options.latencyHint ?? 'interactive',
-    };
-    if (options.sampleRate !== undefined) {
-      ctxOpts.sampleRate = options.sampleRate;
-    }
-    const context = new AudioContext(ctxOpts);
+  public static async create(options: AudioEngineHostOptions = {}): Promise<AudioEngineHost> {
+    const profile: AudioDspProfile = options.profile ?? 'full';
+    const ownsContext = !options.context;
+    const context =
+      options.context ??
+      (() => {
+        const ctxOpts: AudioContextOptions = {
+          latencyHint: options.latencyHint ?? 'interactive',
+        };
+        if (options.sampleRate !== undefined) {
+          ctxOpts.sampleRate = options.sampleRate;
+        }
+        return new AudioContext(ctxOpts);
+      })();
 
     let assetChannel: MessageChannel | null = null;
     let uploader: PcmBankUploader | null = null;
@@ -175,13 +215,14 @@ export class AudioEngineHost {
         : AUDIO_WORKLET_MODULE_URL;
       await context.audioWorklet.addModule(moduleUrl);
 
-      compiled = await compileAudioDspModuleWithBytes(options.wasmUrlOrSource);
+      const wasmSource = options.wasmUrlOrSource ?? resolveDefaultAudioWasmUrl(profile);
+      compiled = await compileAudioDspModuleWithBytes(wasmSource);
       workletNode = new AudioWorkletNode(context, ENGINE_AUDIO_WORKLET_PROCESSOR_NAME, {
         numberOfInputs: 0,
         numberOfOutputs: 1,
         outputChannelCount: [2],
       });
-      workletNode.connect(context.destination);
+      workletNode.connect(options.destination ?? context.destination);
 
       const canUseSab =
         !options.forceTransferableFallback &&
@@ -268,6 +309,7 @@ export class AudioEngineHost {
         dspModule: compiled.module,
         ringSab: transport.sharedRingBuffer,
         sampleRate: context.sampleRate,
+        profile,
         assetPort: assetChannel.port2 as unknown as TransferableMessagePortLike,
         suspended: initialSuspended,
       };
@@ -292,6 +334,7 @@ export class AudioEngineHost {
               wasmBytes: rawBytes,
               ringSab: transport.sharedRingBuffer,
               sampleRate: context.sampleRate,
+              profile,
               assetPort: assetChannel.port2,
               suspended: initialSuspended,
             },
@@ -327,14 +370,18 @@ export class AudioEngineHost {
       }
 
       uploader.setUserSlabBaseOffset(readyMsg.userSlabOffset);
+      uploader.setSlabCapacityBytes(readyMsg.slabCapacityBytes);
 
       return new AudioEngineHost(
         context,
+        ownsContext,
         workletNode,
         transport,
         uploader,
         readyMsg.userSlabOffset,
+        readyMsg.slabCapacityBytes,
         assetChannel.port1,
+        options.onVoiceEnded,
       );
     } catch (err) {
       compiled?.release();
@@ -355,7 +402,9 @@ export class AudioEngineHost {
       }
       assetChannel?.port1.close();
       assetChannel?.port2.close();
-      await context.close().catch(() => {});
+      if (ownsContext) {
+        await context.close().catch(() => {});
+      }
       throw err;
     }
   }
@@ -392,18 +441,41 @@ export class AudioEngineHost {
   /**
    * Lock-free read-only telemetry snapshot (in Mode A reads SAB atomically without touching producer `head`).
    */
+  public onVoiceEnded(cb: (voiceId: number, seq: number) => void): () => void {
+    this.onVoiceEndedListeners.add(cb);
+    return () => {
+      this.onVoiceEndedListeners.delete(cb);
+    };
+  }
+
+  /**
+   * Lock-free read-only telemetry snapshot (in Mode A reads SAB atomically without touching producer `head`).
+   * Also triggers registered `onVoiceEnded` callbacks when `voiceEndedSeq` has advanced.
+   */
   public readTelemetry(
     out: AudioTelemetrySnapshot = createEmptyAudioTelemetry(),
   ): AudioTelemetrySnapshot {
-    if (this.sabTelemetryView !== null) {
-      return readSabAudioTelemetry(this.sabTelemetryView, out);
+    const snap =
+      this.sabTelemetryView !== null
+        ? readSabAudioTelemetry(this.sabTelemetryView, out)
+        : this.transport.readTelemetry(out);
+    if (snap.voiceEndedSeq !== this.lastObservedVoiceEndedSeq) {
+      this.lastObservedVoiceEndedSeq = snap.voiceEndedSeq;
+      for (const listener of this.onVoiceEndedListeners) {
+        listener(snap.lastEndedVoiceId, snap.voiceEndedSeq);
+      }
     }
-    return this.transport.readTelemetry(out);
+    return snap;
+  }
+
+  public dispose(): Promise<void> {
+    return this.close();
   }
 
   public async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.onVoiceEndedListeners.clear();
     if (this.stateChangeListener && typeof this.context.removeEventListener === 'function') {
       this.context.removeEventListener('statechange', this.stateChangeListener);
     }
@@ -419,9 +491,10 @@ export class AudioEngineHost {
     this.workletNode.port.onmessage = null;
     this.workletNode.port.onmessageerror = null;
     this.workletNode.disconnect();
-    // Close AudioContext before closing workletNode.port so the queued SHUTDOWN message is
+    // Close owned AudioContext before closing workletNode.port so the queued SHUTDOWN message is
     // never dropped by synchronous port disentanglement on WebKit / Node runtimes.
-    if (this.context.state !== 'closed') {
+    // Foreign caller-supplied AudioContexts are never closed here.
+    if (this.ownsContext && this.context.state !== 'closed') {
       await this.context.close();
     }
     this.workletNode.port.close?.();
@@ -431,17 +504,27 @@ export class AudioEngineHost {
 
 export {
   AUDIO_QUANTUM_FRAMES_CONST,
-  AUDIO_WORKLET_PROCESSOR_SOURCE,
+  AUDIO_SPSC_CAPACITY,
+  AUDIO_SPSC_HEADER_BYTES,
+  AUDIO_SPSC_TOTAL_BYTES,
+  AUDIO_WASM_INBOX_CAPACITY,
+  AUDIO_WASM_MEMORY_BYTES,
+  AUDIO_WASM_MEMORY_PAGES,
+  AudioBusId,
+  AudioOpcode,
   AudioPacketScratchEncoder,
+  AudioParamId,
   AudioSampleFormat,
   BuiltinProceduralAssetId,
   DEFAULT_SLAB_CAPACITY_BYTES,
   DEFAULT_UPLOAD_TIMEOUT_MS,
   DEFAULT_USER_SLAB_START_OFFSET,
+  DSP_ABI_VERSION,
   ENGINE_AUDIO_WORKLET_PROCESSOR_NAME,
   EngineAudioWorkletKernel,
   IMA_ADPCM_BLOCK_BYTES_CONST,
   IMA_ADPCM_BLOCK_FRAMES_CONST,
+  LITE_WASM_MIN_MEMORY_BYTES,
   MAX_ASSET_SAMPLE_RATE_HZ,
   MAX_USER_ASSET_ID,
   MIN_ASSET_SAMPLE_RATE_HZ,
@@ -459,7 +542,6 @@ export {
   TransferablePoolAudioTransport,
   compileAudioDspModule,
   compileAudioDspModuleWithBytes,
-  createAudioWorkletModuleBlobUrl,
   createEmptyAudioTelemetry,
   createOptimalAudioTransport,
   f32ToU32Bits,
@@ -467,12 +549,14 @@ export {
   instantiateAudioDspSync,
   isSabHostSuspended,
   readSabAudioTelemetry,
+  resolveDefaultAudioWasmUrl,
   runBrowserAudioWorkletGate04,
   setSabHostSuspendedFlag,
   supportsWebCodecsOpusDecoder,
   u32BitsToF32,
   validateAudioSpscRingSab,
   type AudioCommandTransport,
+  type AudioDspProfile,
   type AudioDspWasmExports,
   type AudioDspWasmSource,
   type AudioTelemetrySnapshot,
@@ -481,6 +565,7 @@ export {
   type CommitAssetParams,
   type CompiledAudioDspSource,
   type PlayVoiceParams,
+  type SetParamParams,
   type TransferableMessagePortLike,
   type UpdateVoiceSpatialParams,
   type UploadedAudioBankHandle,

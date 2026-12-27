@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Gerry Spatial Audio — Zero-Build CDN Demo</title>
+    <script type="importmap">
+      {
+        "imports": {
+          "@gerry-engine/audio": "https://cdn.jsdelivr.net/npm/@gerry-engine/audio@0.2.0/dist/index.js",
+          "@gerry-engine/audio-host": "https://cdn.jsdelivr.net/npm/@gerry-engine/audio-host@0.2.0/dist/index.js"
+        }
+      }
+    </script>
+  </head>
+  <body style="font-family:system-ui,sans-serif;padding:2rem;background:#0e1116;color:#e6edf3">
+    <h1>@gerry-engine/audio — Zero-Build ESM CDN Demo</h1>
+    <button id="play">Play Orbiting Beacon</button>
+    <pre id="stats"></pre>
+    <script type="module">
+      import { BuiltinProceduralAssetId, createSpatialAudio } from '@gerry-engine/audio';
+
+      const btn = document.getElementById('play');
+      const stats = document.getElementById('stats');
+      let audio = null;
+
+      btn.addEventListener('click', async () => {
+        if (!audio) {
+          audio = await createSpatialAudio({
+            occlusion: {
+              boxes: [
+                {
+                  min: [-2, 0, -0.3],
+                  max: [2, 3, 0.3],
+                  absorption: 0.9,
+                  enclosureWall: true,
+                },
+              ],
+            },
+          });
+          audio.listener.setPosition(0, 1.7, 3.5);
+          const beacon = audio.createSource(BuiltinProceduralAssetId.CriticalPing, {
+            position: [0, 1.7, -3],
+            loop: true,
+            autoplay: true,
+          });
+          let prev = performance.now();
+          const tick = (now) => {
+            const dt = (now - prev) / 1000;
+            prev = now;
+            const a = now * 0.0012;
+            beacon.setPosition(Math.sin(a) * 4, 1.7, Math.cos(a) * 4 - 1);
+            const telem = audio.update(dt);
+            stats.textContent = `activeVoices=${telem.activeVoices} quantumUs=${telem.quantumUs.toFixed(1)}us mode=${audio.host.transport.mode}`;
+            requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+        }
+        await audio.resume();
+      });
+    </script>
+  </body>
+</html>
