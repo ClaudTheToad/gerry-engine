@@ -13,6 +13,7 @@ import {
   AudioBusId,
   AudioOpcode,
 } from '@gerry-engine/abi';
+import * as AudioHostAbiGenerated from '../src/abi.generated';
 import {
   AUDIO_WORKLET_PROCESSOR_SOURCE,
   AudioEngineHost,
@@ -1023,5 +1024,25 @@ describe('Audio Host Phase 2 — Lifecycle, Coalescing, Mode B Burst, Worklet En
         writable: true,
       });
     }
+  });
+
+  it('emits standalone src/abi.generated.ts with audio + version constants only', () => {
+    expect(AudioHostAbiGenerated.GERRY_ABI_VERSION).toBe(0x0002_0000);
+    expect(AudioHostAbiGenerated.DSP_ABI_VERSION).toBe(0x0002_0000);
+    expect(AudioHostAbiGenerated.AudioOpcode.SetParam).toBe(8);
+    expect(AudioHostAbiGenerated.AUDIO_PARAM_DIST_MODEL).toBe(12);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.voiceEndedSeq).toBe(216);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.lastEndedVoiceId).toBe(220);
+    expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.voiceEndedSeq).toBe(40);
+    expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.lastEndedVoiceId).toBe(44);
+    expect(AudioHostAbiGenerated.AUDIO_PACKET_BYTE_OFFSETS.paramId).toBe(8);
+    expect(AudioHostAbiGenerated.AUDIO_PACKET_BYTE_OFFSETS.paramValueU32).toBe(20);
+    const exportedKeys = new Set(Object.keys(AudioHostAbiGenerated));
+    expect(exportedKeys.has('INPUT_FRAME_STATE_BYTES')).toBe(false);
+    expect(exportedKeys.has('RENDER_FRAME_MAGIC')).toBe(false);
+    expect(exportedKeys.has('GAME_CMD_MAGIC')).toBe(false);
+    expect(exportedKeys.has('GCOL_MAGIC')).toBe(false);
+    expect(exportedKeys.has('NAV_INFO_MAGIC')).toBe(false);
+    expect(exportedKeys.has('SLICE_STATE_MAGIC')).toBe(false);
   });
 });

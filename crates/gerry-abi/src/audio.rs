@@ -8,6 +8,13 @@
 use bytemuck::{Pod, Zeroable};
 use core::sync::atomic::{AtomicU32, Ordering};
 
+/// Audio DSP ABI major version (`v0.2` => `2`).
+pub const DSP_ABI_VERSION_MAJOR: u32 = 2;
+/// Audio DSP ABI minor version (`v0.2.0` => `0`).
+pub const DSP_ABI_VERSION_MINOR: u32 = 0;
+/// Packed Audio DSP ABI version `(major << 16) | minor` (`0x0002_0000`).
+pub const DSP_ABI_VERSION: u32 = (DSP_ABI_VERSION_MAJOR << 16) | DSP_ABI_VERSION_MINOR;
+
 /// Magic identifier `"AUD1"` (`0x4155_4431`) stored in `SpscProducerLine` and `AudioTransferBatchHeader`.
 pub const AUDIO_SPSC_MAGIC: u32 = 0x4155_4431;
 
@@ -45,7 +52,7 @@ pub const AUDIO_WASM_MEMORY_PAGES: u32 = 1024;
 /// Fixed Audio DSP Wasm linear memory size in bytes (`67,108,864 B`).
 pub const AUDIO_WASM_MEMORY_BYTES: u32 = 67_108_864;
 
-// Raw `u8` Audio Command Opcodes (0..=7).
+// Raw `u8` Audio Command Opcodes (0..=8).
 pub const AUDIO_OP_NOP: u8 = 0;
 pub const AUDIO_OP_SET_LISTENER_POS: u8 = 1;
 pub const AUDIO_OP_SET_LISTENER_ROT: u8 = 2;
@@ -54,6 +61,22 @@ pub const AUDIO_OP_UPDATE_VOICE_SPATIAL: u8 = 4;
 pub const AUDIO_OP_STOP_VOICE: u8 = 5;
 pub const AUDIO_OP_SET_BUS_GAIN: u8 = 6;
 pub const AUDIO_OP_COMMIT_ASSET: u8 = 7;
+pub const AUDIO_OP_SET_PARAM: u8 = 8;
+
+// Runtime DSP parameter IDs for `AUDIO_OP_SET_PARAM` (`AudioParamPayload::param_id`).
+pub const AUDIO_PARAM_REVERB_RT60_DC: u16 = 0;
+pub const AUDIO_PARAM_REVERB_RT60_HF: u16 = 1;
+pub const AUDIO_PARAM_REVERB_DAMPING: u16 = 2;
+pub const AUDIO_PARAM_REVERB_RETURN_GAIN: u16 = 3;
+pub const AUDIO_PARAM_REVERB_PRE_DELAY_MS: u16 = 4;
+pub const AUDIO_PARAM_DUCK_DEPTH_DB: u16 = 5;
+pub const AUDIO_PARAM_DUCK_ATTACK_MS: u16 = 6;
+pub const AUDIO_PARAM_DUCK_RELEASE_MS: u16 = 7;
+pub const AUDIO_PARAM_DUCK_CARVE_DB: u16 = 8;
+pub const AUDIO_PARAM_DIST_REF_M: u16 = 9;
+pub const AUDIO_PARAM_DIST_MAX_M: u16 = 10;
+pub const AUDIO_PARAM_DIST_ROLLOFF: u16 = 11;
+pub const AUDIO_PARAM_DIST_MODEL: u16 = 12;
 
 // Priority Mixing Bus IDs (`0..=4`) stored in `bus_and_flags` bits `0..2`.
 /// Number of voice priority mixing buses (`0..=4`: Dialogue, Critical, Combat, Music, Ambience).
@@ -172,6 +195,27 @@ pub struct AudioAssetCommitPayload {
 const _: () = assert!(core::mem::size_of::<AudioAssetCommitPayload>() == 24);
 const _: () = assert!(core::mem::align_of::<AudioAssetCommitPayload>() == 4);
 
+/// Arm D (`24 B`, offsets `8..32`): Runtime DSP parameter update payload for opcode `8` (`SetParam`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+pub struct AudioParamPayload {
+    /// Offset `8..10` (local `0..2`): Parameter identifier (`AUDIO_PARAM_*`).
+    pub param_id: u16,
+    /// Offset `10..12` (local `2..4`): Parameter-specific target or flags.
+    pub flags: u16,
+    /// Offset `12..16` (local `4..8`): Continuous floating-point target value.
+    pub value_f32: f32,
+    /// Offset `16..20` (local `8..12`): Smoothing time in milliseconds (`0.0` = immediate).
+    pub smooth_ms: f32,
+    /// Offset `20..24` (local `12..16`): Discrete `u32` parameter value (e.g., distance model enum).
+    pub value_u32: u32,
+    /// Offset `24..32` (local `16..24`): Zero-filled padding.
+    pub _reserved: [u32; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<AudioParamPayload>() == 24);
+const _: () = assert!(core::mem::align_of::<AudioParamPayload>() == 4);
+
 /// 24-byte aligned payload union at offset `8..32` inside `AudioCommandPacket`.
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -179,6 +223,7 @@ pub union AudioCommandPayload {
     pub voice: AudioVoiceSpatialPayload,
     pub rot: AudioListenerRotPayload,
     pub asset_commit: AudioAssetCommitPayload,
+    pub param: AudioParamPayload,
     pub raw_words: [u32; 6],
 }
 
@@ -189,10 +234,12 @@ const _: () = {
     assert_pod::<AudioVoiceSpatialPayload>();
     assert_pod::<AudioListenerRotPayload>();
     assert_pod::<AudioAssetCommitPayload>();
+    assert_pod::<AudioParamPayload>();
     assert_pod::<[u32; 6]>();
     assert!(core::mem::size_of::<AudioVoiceSpatialPayload>() == 24);
     assert!(core::mem::size_of::<AudioListenerRotPayload>() == 24);
     assert!(core::mem::size_of::<AudioAssetCommitPayload>() == 24);
+    assert!(core::mem::size_of::<AudioParamPayload>() == 24);
     assert!(core::mem::size_of::<[u32; 6]>() == 24);
 };
 
@@ -305,8 +352,12 @@ pub struct AudioTelemetryLine {
     pub underrun_count: AtomicU32,
     /// Offset `212..216` (local `20..24`): Bitmask of streaming slots requesting chunk refill.
     pub stream_refill_mask: AtomicU32,
-    /// Offset `216..256` (local `24..64`): Cache-line isolation padding.
-    pub _pad2: [u8; 40],
+    /// Offset `216..220` (local `24..28`): Monotonic sequence counter bumped when a voice naturally finishes.
+    pub voice_ended_seq: AtomicU32,
+    /// Offset `220..224` (local `28..32`): Most recently ended logical `voice_id` (`0..=65535`).
+    pub last_ended_voice_id: AtomicU32,
+    /// Offset `224..256` (local `32..64`): Cache-line isolation padding.
+    pub _pad2: [u8; 32],
 }
 
 const _: () = assert!(core::mem::size_of::<AudioTelemetryLine>() == 64);
@@ -323,7 +374,9 @@ impl AudioTelemetryLine {
             peak_r_bits: AtomicU32::new(0),
             underrun_count: AtomicU32::new(0),
             stream_refill_mask: AtomicU32::new(0),
-            _pad2: [0; 40],
+            voice_ended_seq: AtomicU32::new(0),
+            last_ended_voice_id: AtomicU32::new(0),
+            _pad2: [0; 32],
         }
     }
 
@@ -340,6 +393,8 @@ impl AudioTelemetryLine {
         self.peak_r_bits.store(0, Ordering::Relaxed);
         self.underrun_count.store(0, Ordering::Relaxed);
         self.stream_refill_mask.store(0, Ordering::Relaxed);
+        self.voice_ended_seq.store(0, Ordering::Relaxed);
+        self.last_ended_voice_id.store(0, Ordering::Relaxed);
     }
 
     #[inline]
@@ -387,6 +442,16 @@ impl AudioTelemetryLine {
     #[inline]
     pub fn load_stream_refill_mask(&self) -> u32 {
         self.stream_refill_mask.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn load_voice_ended_seq(&self) -> u32 {
+        self.voice_ended_seq.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn load_last_ended_voice_id(&self) -> u32 {
+        self.last_ended_voice_id.load(Ordering::Relaxed)
     }
 }
 
@@ -506,8 +571,12 @@ pub struct AudioTransferBatchHeader {
     pub underrun_count: u32,
     /// Offset `36..40`: Returned telemetry `stream_refill_mask`.
     pub stream_refill_mask: u32,
-    /// Offset `40..64`: Reserved padding.
-    pub _pad: [u8; 24],
+    /// Offset `40..44`: Returned telemetry `voice_ended_seq`.
+    pub voice_ended_seq: u32,
+    /// Offset `44..48`: Returned telemetry `last_ended_voice_id`.
+    pub last_ended_voice_id: u32,
+    /// Offset `48..64`: Reserved padding.
+    pub _pad: [u8; 16],
 }
 
 const _: () = assert!(core::mem::size_of::<AudioTransferBatchHeader>() == 64);

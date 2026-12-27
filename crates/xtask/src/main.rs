@@ -1,4 +1,5 @@
-use core::mem::{align_of, offset_of, size_of};
+mod codegen;
+
 use gerry_abi::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -17,6 +18,10 @@ const MAX_VERIFIED_DATA_SEGMENTS: u32 = 255;
 /// from silently leaking into a single merged active `.data` segment!
 const MAX_SIM_DATA_BYTES: usize = 131_072;
 
+/// Maximum permitted single function body size in `gerry-sim` Wasm binaries (`128 KiB`).
+/// Guards modular JIT tier-up so neither `rustc` LTO nor `wasm-opt` mega-inlines into a monolith.
+const MAX_SIM_FN_BYTES: usize = 131_072;
+
 /// Maximum permitted `.data` section payload in `gerry-audio-dsp` Wasm binary (`64 KiB`).
 const MAX_DSP_DATA_BYTES: usize = 65_536;
 
@@ -29,26 +34,11 @@ const ALLOWED_RELAXED_PRESENTATION_NAMES: &[&str] = &[
     "frustum_cull",
 ];
 
-/// Non-culling simulation/control Wasm exports whose entire transitive call subgraph MUST NEVER
-/// reach any `relaxed-simd` opcode (`0x100..=0x114`) in `gerry_sim_relaxed.wasm`.
-const FORBIDDEN_NON_CULL_EXPORTS: &[&str] = &[
-    "sim_set_camera_projection",
-    "sim_input_ptr",
-    "sim_input_state_ptr",
-    "sim_render_header_ptr",
-    "sim_audio_outbox_ptr",
-    "sim_audio_outbox_len",
-    "sim_audio_outbox_dropped",
-    "sim_total_entity_count",
-    "sim_awake_body_count",
-    "sim_tick_count",
-    "sim_visible_instance_count",
-    "sim_active_bucket_count",
-    "sim_static_collider_ptr",
-    "sim_static_collider_count",
-    "sim_frame_arena_used_bytes",
-    "sim_last_acoustic_rays_cast",
-];
+/// Allowlist-by-construction: ONLY these exported `gerry-sim` Wasm functions may transitively
+/// reach presentation-only `relaxed-simd` opcodes (`0x105`/`0x106` via `publish_render_frame`).
+/// EVERY other exported function in `gerry_sim_relaxed.wasm` is automatically verified to have
+/// zero transitive `relaxed-simd` reachability.
+const ALLOWED_RELAXED_EXPORTS: &[&str] = &["sim_init", "sim_step", "sim_step_frame"];
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliCommand {
@@ -71,14 +61,16 @@ enum RelaxedSimdPolicy<'a> {
     ///   exported and internal function.
     /// - When a Wasm `name` section is present, requires every function containing `0x105`/`0x106`
     ///   to match `allowed_name_substrings`, rejecting any internal physics/simulation callee.
-    /// - Walks the full call graph (`call`, `return_call`, `ref.func`) from every export in
-    ///   `forbidden_non_cull_exports` and rejects if any transitive callee contains relaxed ops.
+    /// - Allowlist-by-construction: walks the full call graph (`call`, `return_call`, `ref.func`,
+    ///   and type-matched `call_indirect`) from EVERY exported function NOT in
+    ///   `allowed_relaxed_exports` (plus `<start>`) and rejects if any transitive callee contains
+    ///   relaxed ops.
     /// - Optionally caps total relaxed-containing functions and total relaxed ops (e.g. from the
     ///   unstripped `raw_wasm` baseline) so `wasm-opt -O4` cannot synthesize new relaxed ops in
     ///   stripped physics functions while remaining immune to culling-helper inlining.
     PresentationFmaOnly {
         allowed_name_substrings: &'a [&'a str],
-        forbidden_non_cull_exports: &'a [&'a str],
+        allowed_relaxed_exports: &'a [&'a str],
         max_relaxed_funcs: Option<usize>,
         max_relaxed_ops: Option<usize>,
     },
@@ -209,588 +201,53 @@ fn main() -> ExitCode {
 
 fn run_codegen_abi(check_only: bool) -> Result<(), String> {
     let root = workspace_root();
-    let out_dir = root.join("packages").join("abi").join("src");
-    let out_path = out_dir.join("index.ts");
-    let expected = generate_abi_typescript();
+    let targets = [
+        (
+            root.join("packages")
+                .join("abi")
+                .join("src")
+                .join("index.ts"),
+            codegen::generate_abi_typescript(),
+        ),
+        (
+            root.join("packages")
+                .join("audio-host")
+                .join("src")
+                .join("abi.generated.ts"),
+            codegen::generate_audio_host_abi_typescript(),
+        ),
+    ];
 
     if check_only {
-        let actual = fs::read_to_string(&out_path)
-            .map_err(|e| format!("Failed to read {} for --check: {e}", out_path.display()))?;
-        let norm_actual = actual.replace("\r\n", "\n");
-        let norm_expected = expected.replace("\r\n", "\n");
-        if norm_actual != norm_expected {
+        let mut stale = Vec::new();
+        for (out_path, expected) in &targets {
+            let actual = fs::read_to_string(out_path)
+                .map_err(|e| format!("Failed to read {} for --check: {e}", out_path.display()))?;
+            let norm_actual = actual.replace("\r\n", "\n");
+            let norm_expected = expected.replace("\r\n", "\n");
+            if norm_actual != norm_expected {
+                stale.push(out_path.display().to_string());
+            } else {
+                println!("[xtask] ABI parity OK: {}", out_path.display());
+            }
+        }
+        if !stale.is_empty() {
             return Err(format!(
-                "{} is out of date with crates/gerry-abi; run `cargo run -p xtask -- codegen-abi`",
-                out_path.display()
+                "{} out of date with crates/gerry-abi; run `cargo run -p xtask -- codegen-abi`",
+                stale.join(", ")
             ));
         }
-        println!("[xtask] ABI parity OK: {}", out_path.display());
         return Ok(());
     }
 
-    fs::create_dir_all(&out_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
-    atomic_write_file(&out_path, expected.as_bytes())?;
-    println!("[xtask] Generated {}", out_path.display());
+    for (out_path, expected) in &targets {
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+        }
+        atomic_write_file(out_path, expected.as_bytes())?;
+        println!("[xtask] Generated {}", out_path.display());
+    }
     Ok(())
-}
-
-fn generate_abi_typescript() -> String {
-    let input_size = size_of::<InputFrameState>();
-    let input_align = align_of::<InputFrameState>();
-    let input_fixed_scale = INPUT_FIXED_SCALE as u32;
-    let gamepad_snorm16_scale = GAMEPAD_SNORM16_SCALE as u32;
-    let off_held = offset_of!(InputFrameState, buttons_held);
-    let off_pressed = offset_of!(InputFrameState, buttons_pressed_latch);
-    let off_released = offset_of!(InputFrameState, buttons_released_latch);
-    let off_ts = offset_of!(InputFrameState, timestamp_us);
-    let off_dx = offset_of!(InputFrameState, mouse_dx_accum);
-    let off_dy = offset_of!(InputFrameState, mouse_dy_accum);
-    let off_wheel = offset_of!(InputFrameState, wheel_accum);
-    let off_status = offset_of!(InputFrameState, status_flags);
-    let off_axes = offset_of!(InputFrameState, gamepad_axes_snorm16);
-    let off_epoch = offset_of!(InputFrameState, frame_epoch);
-
-    let r_hdr_size = size_of::<RenderFrameHeader>();
-    let r_hdr_align = align_of::<RenderFrameHeader>();
-    let off_r_magic = offset_of!(RenderFrameHeader, magic_version);
-    let off_r_pages = offset_of!(RenderFrameHeader, wasm_memory_pages);
-    let off_r_frame = offset_of!(RenderFrameHeader, frame_index);
-    let off_r_alpha = offset_of!(RenderFrameHeader, interp_alpha);
-    let off_r_inst_off = offset_of!(RenderFrameHeader, instance_buf_byte_offset);
-    let off_r_inst_cnt = offset_of!(RenderFrameHeader, visible_instance_count);
-    let off_r_bkt_off = offset_of!(RenderFrameHeader, bucket_buf_byte_offset);
-    let off_r_bkt_cnt = offset_of!(RenderFrameHeader, active_bucket_count);
-    let off_r_cam_pos = offset_of!(RenderFrameHeader, camera_origin_and_far);
-    let off_r_cam_rot = offset_of!(RenderFrameHeader, camera_rot_quat);
-
-    let r_bkt_size = size_of::<RenderBucketDescriptor>();
-    let r_bkt_align = align_of::<RenderBucketDescriptor>();
-    let off_b_mesh = offset_of!(RenderBucketDescriptor, mesh_id);
-    let off_b_mat = offset_of!(RenderBucketDescriptor, material_id);
-    let off_b_first = offset_of!(RenderBucketDescriptor, first_instance);
-    let off_b_cnt = offset_of!(RenderBucketDescriptor, instance_count);
-
-    let r_inst_size = size_of::<RenderInstanceRecord>();
-    let r_inst_align = align_of::<RenderInstanceRecord>();
-    let off_i_pos = offset_of!(RenderInstanceRecord, pos_scale);
-    let off_i_rot = offset_of!(RenderInstanceRecord, rot_quat);
-
-    let s_box_size = size_of::<StaticBoxColliderDesc>();
-    let s_box_align = align_of::<StaticBoxColliderDesc>();
-    let off_sb_center = offset_of!(StaticBoxColliderDesc, center);
-    let off_sb_half = offset_of!(StaticBoxColliderDesc, half_extents);
-    let off_sb_meta = offset_of!(StaticBoxColliderDesc, meta);
-    let static_mat_floor = STATIC_MAT_FLOOR as u32;
-    let static_mat_pillar = STATIC_MAT_PILLAR as u32;
-    let static_mat_occlusion_wall = STATIC_MAT_OCCLUSION_WALL as u32;
-
-    let a_ring_size = size_of::<AudioSpscRingBuffer>();
-    let a_ring_align = align_of::<AudioSpscRingBuffer>();
-    let off_a_prod = offset_of!(AudioSpscRingBuffer, producer);
-    let off_a_head = off_a_prod + offset_of!(SpscProducerLine, head);
-    let off_a_mask = off_a_prod + offset_of!(SpscProducerLine, capacity_mask);
-    let off_a_magic = off_a_prod + offset_of!(SpscProducerLine, magic);
-    let off_a_drop = off_a_prod + offset_of!(SpscProducerLine, dropped_packets);
-    let off_a_guard = offset_of!(AudioSpscRingBuffer, _apple_l2_guard);
-    let off_a_cons = offset_of!(AudioSpscRingBuffer, consumer);
-    let off_a_tail = off_a_cons + offset_of!(SpscConsumerLine, tail);
-    let off_a_telem = offset_of!(AudioSpscRingBuffer, telemetry);
-    let off_a_voices = off_a_telem + offset_of!(AudioTelemetryLine, active_voices);
-    let off_a_qus = off_a_telem + offset_of!(AudioTelemetryLine, quantum_us_q8);
-    let off_a_pl = off_a_telem + offset_of!(AudioTelemetryLine, peak_l_bits);
-    let off_a_pr = off_a_telem + offset_of!(AudioTelemetryLine, peak_r_bits);
-    let off_a_under = off_a_telem + offset_of!(AudioTelemetryLine, underrun_count);
-    let off_a_refill = off_a_telem + offset_of!(AudioTelemetryLine, stream_refill_mask);
-    let off_a_host_ctrl = offset_of!(AudioSpscRingBuffer, host_control);
-    let off_a_host_flags = off_a_host_ctrl + offset_of!(SpscHostControlLine, host_flags);
-    let off_a_slots = offset_of!(AudioSpscRingBuffer, slots);
-
-    let a_batch_hdr_size = size_of::<AudioTransferBatchHeader>();
-    let a_batch_total_size = size_of::<AudioTransferBatchBuffer>();
-    let off_tb_count = offset_of!(AudioTransferBatchHeader, packet_count);
-    let off_tb_magic = offset_of!(AudioTransferBatchHeader, magic);
-    let off_tb_tick = offset_of!(AudioTransferBatchHeader, sim_tick);
-    let off_tb_flags = offset_of!(AudioTransferBatchHeader, flags);
-    let off_tb_voices = offset_of!(AudioTransferBatchHeader, active_voices);
-    let off_tb_qus = offset_of!(AudioTransferBatchHeader, quantum_us_q8);
-    let off_tb_pl = offset_of!(AudioTransferBatchHeader, peak_l_bits);
-    let off_tb_pr = offset_of!(AudioTransferBatchHeader, peak_r_bits);
-    let off_tb_under = offset_of!(AudioTransferBatchHeader, underrun_count);
-    let off_tb_refill = offset_of!(AudioTransferBatchHeader, stream_refill_mask);
-    let off_tb_packets = offset_of!(AudioTransferBatchBuffer, packets);
-
-    let a_pkt_size = size_of::<AudioCommandPacket>();
-    let a_pkt_align = align_of::<AudioCommandPacket>();
-    let off_p_op = offset_of!(AudioCommandPacket, opcode);
-    let off_p_flags = offset_of!(AudioCommandPacket, bus_and_flags);
-    let off_p_voice = offset_of!(AudioCommandPacket, voice_id);
-    let off_p_asset = offset_of!(AudioCommandPacket, asset_or_tick);
-    let off_p_payload = offset_of!(AudioCommandPacket, payload);
-
-    let off_vp_pos = off_p_payload + offset_of!(AudioVoiceSpatialPayload, pos_xyz);
-    let off_vp_gain = off_p_payload + offset_of!(AudioVoiceSpatialPayload, gain_unorm16);
-    let off_vp_pitch = off_p_payload + offset_of!(AudioVoiceSpatialPayload, pitch_q8_8);
-    let off_vp_obst = off_p_payload + offset_of!(AudioVoiceSpatialPayload, obstruction_unorm16);
-    let off_vp_occl = off_p_payload + offset_of!(AudioVoiceSpatialPayload, occlusion_unorm16);
-    let off_vp_rev = off_p_payload + offset_of!(AudioVoiceSpatialPayload, reverb_send_unorm16);
-    let off_vp_fade = off_p_payload + offset_of!(AudioVoiceSpatialPayload, fade_samples_u16);
-
-    let off_rp_quat = off_p_payload + offset_of!(AudioListenerRotPayload, quat_xyzw);
-
-    let off_cp_slab = off_p_payload + offset_of!(AudioAssetCommitPayload, slab_byte_offset);
-    let off_cp_frames = off_p_payload + offset_of!(AudioAssetCommitPayload, sample_frames);
-    let off_cp_lstart = off_p_payload + offset_of!(AudioAssetCommitPayload, loop_start_frame);
-    let off_cp_lend = off_p_payload + offset_of!(AudioAssetCommitPayload, loop_end_frame);
-    let off_cp_rate = off_p_payload + offset_of!(AudioAssetCommitPayload, sample_rate_hz);
-    let off_cp_enc = off_p_payload + offset_of!(AudioAssetCommitPayload, encoding_and_channels);
-
-    format!(
-        r#"// AUTO-GENERATED BY `cargo run -p xtask -- codegen-abi` FROM `crates/gerry-abi`.
-// DO NOT EDIT BY HAND — ZERO BYTE DRIFT GUARANTEED BY RUST `core::mem::offset_of!`.
-
-// ============================================================================
-// 1. INPUT BOUNDARY ABI (`InputFrameState` — {input_size} Bytes, Align {input_align})
-// ============================================================================
-export const INPUT_FRAME_STATE_BYTES = {input_size} as const;
-export const INPUT_FRAME_STATE_ALIGN = {input_align} as const;
-
-export const INPUT_FIXED_SHIFT = {INPUT_FIXED_SHIFT} as const;
-export const INPUT_FIXED_SCALE = {input_fixed_scale} as const;
-export const INPUT_FIXED_INV_SCALE = 1 / INPUT_FIXED_SCALE;
-export const GAMEPAD_SNORM16_SCALE = {gamepad_snorm16_scale} as const;
-export const GAMEPAD_SNORM16_INV_SCALE = 1 / GAMEPAD_SNORM16_SCALE;
-
-export const INPUT_STATUS_POINTER_LOCKED = 0x{INPUT_STATUS_POINTER_LOCKED:08x} as const;
-export const INPUT_STATUS_UNADJUSTED_MOVEMENT = 0x{INPUT_STATUS_UNADJUSTED_MOVEMENT:08x} as const;
-export const INPUT_STATUS_GAMEPAD_ACTIVE = 0x{INPUT_STATUS_GAMEPAD_ACTIVE:08x} as const;
-export const INPUT_STATUS_WEBHID_ACTIVE = 0x{INPUT_STATUS_WEBHID_ACTIVE:08x} as const;
-export const INPUT_STATUS_WINDOW_FOCUSED = 0x{INPUT_STATUS_WINDOW_FOCUSED:08x} as const;
-export const INPUT_STATUS_GAMEPAD_IDX_SHIFT = {INPUT_STATUS_GAMEPAD_IDX_SHIFT} as const;
-export const INPUT_STATUS_GAMEPAD_IDX_MASK = 0x{INPUT_STATUS_GAMEPAD_IDX_MASK:08x} as const;
-
-export const InputAction = {{
-  MoveForward: {ACTION_MOVE_FORWARD},
-  MoveBackward: {ACTION_MOVE_BACKWARD},
-  MoveLeft: {ACTION_MOVE_LEFT},
-  MoveRight: {ACTION_MOVE_RIGHT},
-  Jump: {ACTION_JUMP},
-  Crouch: {ACTION_CROUCH},
-  Sprint: {ACTION_SPRINT},
-  Interact: {ACTION_INTERACT},
-  PrimaryFire: {ACTION_PRIMARY_FIRE},
-  SecondaryFire: {ACTION_SECONDARY_FIRE},
-  Reload: {ACTION_RELOAD},
-  Melee: {ACTION_MELEE},
-  Ability1: {ACTION_ABILITY_1},
-  Ability2: {ACTION_ABILITY_2},
-  WeaponNext: {ACTION_WEAPON_NEXT},
-  WeaponPrev: {ACTION_WEAPON_PREV},
-  PauseMenu: {ACTION_PAUSE_MENU},
-  DebugOverlay: {ACTION_DEBUG_OVERLAY},
-  DpadUp: {ACTION_DPAD_UP},
-  DpadDown: {ACTION_DPAD_DOWN},
-  DpadLeft: {ACTION_DPAD_LEFT},
-  DpadRight: {ACTION_DPAD_RIGHT},
-}} as const;
-export type InputActionId = number;
-
-export const GamepadAxis = {{
-  LeftX: {GAMEPAD_AXIS_LEFT_X},
-  LeftY: {GAMEPAD_AXIS_LEFT_Y},
-  RightX: {GAMEPAD_AXIS_RIGHT_X},
-  RightY: {GAMEPAD_AXIS_RIGHT_Y},
-  LeftTrigger: {GAMEPAD_AXIS_LEFT_TRIGGER},
-  RightTrigger: {GAMEPAD_AXIS_RIGHT_TRIGGER},
-}} as const;
-
-export const INPUT_BYTE_OFFSETS = {{
-  buttonsHeld: {off_held},
-  buttonsPressedLatch: {off_pressed},
-  buttonsReleasedLatch: {off_released},
-  timestampUs: {off_ts},
-  mouseDxAccum: {off_dx},
-  mouseDyAccum: {off_dy},
-  wheelAccum: {off_wheel},
-  statusFlags: {off_status},
-  gamepadAxesSnorm16: {off_axes},
-  frameEpoch: {off_epoch},
-}} as const;
-
-export const INPUT_U64_INDEX = {{
-  buttonsHeld: {u64_held},
-  buttonsPressedLatch: {u64_pressed},
-  buttonsReleasedLatch: {u64_released},
-  timestampUs: {u64_ts},
-}} as const;
-
-export const INPUT_I32_INDEX = {{
-  mouseDxAccum: {i32_dx},
-  mouseDyAccum: {i32_dy},
-  wheelAccum: {i32_wheel},
-  statusFlags: {i32_status},
-  gamepadAxesWord0: {i32_ax0},
-  gamepadAxesWord1: {i32_ax1},
-  gamepadAxesWord2: {i32_ax2},
-  frameEpoch: {i32_epoch},
-}} as const;
-
-export const INPUT_I16_INDEX = {{
-  gamepadAxesBase: {i16_axes},
-}} as const;
-
-export interface InputBufferViews {{
-  readonly buffer: ArrayBufferLike;
-  readonly byteOffset: number;
-  readonly u64: BigUint64Array;
-  readonly i32: Int32Array;
-  readonly u32: Uint32Array;
-  readonly i16: Int16Array;
-}}
-
-export function createInputBufferViews(
-  buffer: ArrayBufferLike,
-  byteOffset = 0,
-): InputBufferViews {{
-  if (
-    !Number.isSafeInteger(byteOffset) ||
-    byteOffset < 0 ||
-    byteOffset % INPUT_FRAME_STATE_ALIGN !== 0
-  ) {{
-    throw new RangeError(
-      `InputFrameState byteOffset (${{byteOffset}}) must be a non-negative integer and ${{INPUT_FRAME_STATE_ALIGN}}-byte aligned`,
-    );
-  }}
-  return {{
-    buffer,
-    byteOffset,
-    u64: new BigUint64Array(buffer, byteOffset, 4),
-    i32: new Int32Array(buffer, byteOffset, 16),
-    u32: new Uint32Array(buffer, byteOffset, 16),
-    i16: new Int16Array(buffer, byteOffset, 32),
-  }};
-}}
-
-/** Quantizes a floating-point pixel/wheel delta into saturated Q24.8 signed 32-bit fixed-point. */
-export function encodeQ24_8(delta: number): number {{
-  if (!Number.isFinite(delta)) return 0;
-  const scaled = Math.round(delta * INPUT_FIXED_SCALE);
-  if (scaled >= 2147483647) return 2147483647;
-  if (scaled <= -2147483648) return -2147483648;
-  return scaled | 0;
-}}
-
-/** Decodes a Q24.8 signed 32-bit fixed-point delta back into floating-point pixels/ticks. */
-export function decodeQ24_8(raw: number): number {{
-  return (raw | 0) * INPUT_FIXED_INV_SCALE;
-}}
-
-/** Quantizes a normalized axis `[-1.0..1.0]` into SNORM16 `[-32767..32767]`. */
-export function encodeSnorm16(val: number): number {{
-  if (!Number.isFinite(val)) return 0;
-  const clamped = val < -1 ? -1 : val > 1 ? 1 : val;
-  return Math.round(clamped * GAMEPAD_SNORM16_SCALE) | 0;
-}}
-
-/** Decodes an SNORM16 integer `[-32767..32767]` back into `[-1.0..1.0]` (returns `0` on non-finite). */
-export function decodeSnorm16(raw: number): number {{
-  if (!Number.isFinite(raw)) return 0;
-  const clamped = raw < -32767 ? -32767 : raw > 32767 ? 32767 : raw;
-  return clamped * GAMEPAD_SNORM16_INV_SCALE;
-}}
-
-/** Packs two signed 16-bit integers (`lo16`, `hi16`) into one little-endian `i32` word for `Atomics.store`. */
-export function packI16PairLE(lo16: number, hi16: number): number {{
-  return ((hi16 & 0xffff) << 16) | (lo16 & 0xffff);
-}}
-
-// ============================================================================
-// 2. RENDER BOUNDARY ABI (`RenderFrameHeader`, `RenderBucketDescriptor`, `RenderInstanceRecord`, `StaticBoxColliderDesc`)
-// ============================================================================
-export const RENDER_FRAME_MAGIC = 0x{RENDER_FRAME_MAGIC:08x} as const;
-export const RENDER_MAX_INSTANCES = {RENDER_MAX_INSTANCES} as const;
-export const RENDER_MAX_BUCKETS = {RENDER_MAX_BUCKETS} as const;
-export const RENDER_INSTANCE_FLOATS = {RENDER_INSTANCE_FLOATS} as const;
-export const RENDER_WEBGL2_TEX_WIDTH = {RENDER_WEBGL2_TEX_WIDTH} as const;
-export const RENDER_WEBGL2_TEX_HEIGHT = {RENDER_WEBGL2_TEX_HEIGHT} as const;
-export const SIM_WASM_MEMORY_PAGES = {SIM_WASM_MEMORY_PAGES} as const;
-export const SIM_WASM_MEMORY_BYTES = {SIM_WASM_MEMORY_BYTES} as const;
-
-export const RENDER_FRAME_HEADER_BYTES = {r_hdr_size} as const;
-export const RENDER_FRAME_HEADER_ALIGN = {r_hdr_align} as const;
-export const RENDER_HEADER_BYTE_OFFSETS = {{
-  magicVersion: {off_r_magic},
-  wasmMemoryPages: {off_r_pages},
-  frameIndex: {off_r_frame},
-  interpAlpha: {off_r_alpha},
-  instanceBufByteOffset: {off_r_inst_off},
-  visibleInstanceCount: {off_r_inst_cnt},
-  bucketBufByteOffset: {off_r_bkt_off},
-  activeBucketCount: {off_r_bkt_cnt},
-  cameraOriginAndFar: {off_r_cam_pos},
-  cameraRotQuat: {off_r_cam_rot},
-}} as const;
-
-export const RENDER_BUCKET_DESCRIPTOR_BYTES = {r_bkt_size} as const;
-export const RENDER_BUCKET_DESCRIPTOR_ALIGN = {r_bkt_align} as const;
-export const RENDER_BUCKET_BYTE_OFFSETS = {{
-  meshId: {off_b_mesh},
-  materialId: {off_b_mat},
-  firstInstance: {off_b_first},
-  instanceCount: {off_b_cnt},
-}} as const;
-
-export const RENDER_INSTANCE_RECORD_BYTES = {r_inst_size} as const;
-export const RENDER_INSTANCE_RECORD_ALIGN = {r_inst_align} as const;
-export const RENDER_INSTANCE_BYTE_OFFSETS = {{
-  posScale: {off_i_pos},
-  rotQuat: {off_i_rot},
-}} as const;
-
-export const STATIC_SCENE_BOX_COUNT = {STATIC_SCENE_BOX_COUNT} as const;
-export const STATIC_BOX_COLLIDER_DESC_SIZE = {s_box_size} as const;
-export const STATIC_BOX_COLLIDER_DESC_ALIGN = {s_box_align} as const;
-export const STATIC_BOX_COLLIDER_DESC_FLOATS = {STATIC_BOX_COLLIDER_DESC_FLOATS} as const;
-export const STATIC_MAT_FLOOR = {static_mat_floor} as const;
-export const STATIC_MAT_PILLAR = {static_mat_pillar} as const;
-export const STATIC_MAT_OCCLUSION_WALL = {static_mat_occlusion_wall} as const;
-export const STATIC_BOX_COLLIDER_BYTE_OFFSETS = {{
-  center: {off_sb_center},
-  halfExtents: {off_sb_half},
-  meta: {off_sb_meta},
-}} as const;
-
-// ============================================================================
-// 3. AUDIO BOUNDARY ABI (`AudioSpscRingBuffer`, `AudioTransferBatchBuffer`, `AudioCommandPacket`)
-// ============================================================================
-export const AUDIO_SPSC_MAGIC = 0x{AUDIO_SPSC_MAGIC:08x} as const;
-export const AUDIO_SPSC_CAPACITY = {AUDIO_SPSC_CAPACITY} as const;
-export const AUDIO_SPSC_MASK = {AUDIO_SPSC_MASK} as const;
-export const AUDIO_SPSC_HEADER_BYTES = {AUDIO_SPSC_HEADER_BYTES} as const;
-export const AUDIO_SPSC_TOTAL_BYTES = {a_ring_size} as const;
-export const AUDIO_SPSC_ALIGN = {a_ring_align} as const;
-
-export const AUDIO_TRANSFER_POOL_BUFFERS = {AUDIO_TRANSFER_POOL_BUFFERS} as const;
-export const AUDIO_TRANSFER_BATCH_CAPACITY = {AUDIO_TRANSFER_BATCH_CAPACITY} as const;
-export const AUDIO_TRANSFER_BATCH_HEADER_BYTES = {a_batch_hdr_size} as const;
-export const AUDIO_TRANSFER_BATCH_TOTAL_BYTES = {a_batch_total_size} as const;
-
-export const AUDIO_WASM_INBOX_CAPACITY = {AUDIO_WASM_INBOX_CAPACITY} as const;
-export const AUDIO_WASM_MEMORY_PAGES = {AUDIO_WASM_MEMORY_PAGES} as const;
-export const AUDIO_WASM_MEMORY_BYTES = {AUDIO_WASM_MEMORY_BYTES} as const;
-
-export const AudioOpcode = {{
-  Nop: {AUDIO_OP_NOP},
-  SetListenerPos: {AUDIO_OP_SET_LISTENER_POS},
-  SetListenerRot: {AUDIO_OP_SET_LISTENER_ROT},
-  PlayVoice: {AUDIO_OP_PLAY_VOICE},
-  UpdateVoiceSpatial: {AUDIO_OP_UPDATE_VOICE_SPATIAL},
-  StopVoice: {AUDIO_OP_STOP_VOICE},
-  SetBusGain: {AUDIO_OP_SET_BUS_GAIN},
-  CommitAsset: {AUDIO_OP_COMMIT_ASSET},
-}} as const;
-
-export const AUDIO_BUS_COUNT = {AUDIO_BUS_COUNT} as const;
-export const AUDIO_BUS_MASTER = {AUDIO_BUS_MASTER} as const;
-
-export const AudioBusId = {{
-  Dialogue: {AUDIO_BUS_DIALOGUE},
-  Critical: {AUDIO_BUS_CRITICAL},
-  Combat: {AUDIO_BUS_COMBAT},
-  Music: {AUDIO_BUS_MUSIC},
-  Ambience: {AUDIO_BUS_AMBIENCE},
-  Master: {AUDIO_BUS_MASTER},
-}} as const;
-
-export const AUDIO_FMT_PCM_F32 = {AUDIO_FMT_PCM_F32} as const;
-export const AUDIO_FMT_PCM_I16 = {AUDIO_FMT_PCM_I16} as const;
-export const AUDIO_FMT_IMA_ADPCM = {AUDIO_FMT_IMA_ADPCM} as const;
-
-export const AUDIO_HOST_FLAG_SUSPENDED = {AUDIO_HOST_FLAG_SUSPENDED} as const;
-export const AUDIO_SPSC_HOST_FLAGS_OFFSET = {off_a_host_flags} as const;
-export const AUDIO_SPSC_HOST_FLAGS_U32_INDEX = {u32_a_host_flags} as const;
-
-export const AudioSampleFormat = {{
-  PcmF32: AUDIO_FMT_PCM_F32,
-  PcmI16: AUDIO_FMT_PCM_I16,
-  ImaAdpcm: AUDIO_FMT_IMA_ADPCM,
-}} as const;
-
-export const AUDIO_SPSC_BYTE_OFFSETS = {{
-  producerLine: {off_a_prod},
-  head: {off_a_head},
-  capacityMask: {off_a_mask},
-  magic: {off_a_magic},
-  droppedPackets: {off_a_drop},
-  appleL2Guard: {off_a_guard},
-  consumerLine: {off_a_cons},
-  tail: {off_a_tail},
-  telemetryLine: {off_a_telem},
-  activeVoices: {off_a_voices},
-  quantumUsQ8: {off_a_qus},
-  peakLBits: {off_a_pl},
-  peakRBits: {off_a_pr},
-  underrunCount: {off_a_under},
-  streamRefillMask: {off_a_refill},
-  hostControlLine: {off_a_host_ctrl},
-  hostFlags: {off_a_host_flags},
-  slots: {off_a_slots},
-}} as const;
-
-export const AUDIO_SPSC_U32_INDEX = {{
-  head: {u32_a_head},
-  capacityMask: {u32_a_mask},
-  magic: {u32_a_magic},
-  droppedPackets: {u32_a_drop},
-  tail: {u32_a_tail},
-  activeVoices: {u32_a_voices},
-  quantumUsQ8: {u32_a_qus},
-  peakLBits: {u32_a_pl},
-  peakRBits: {u32_a_pr},
-  underrunCount: {u32_a_under},
-  streamRefillMask: {u32_a_refill},
-  hostFlags: {u32_a_host_flags},
-  slotsBase: {u32_a_slots},
-}} as const;
-
-export const AUDIO_TRANSFER_BATCH_BYTE_OFFSETS = {{
-  packetCount: {off_tb_count},
-  magic: {off_tb_magic},
-  simTick: {off_tb_tick},
-  flags: {off_tb_flags},
-  activeVoices: {off_tb_voices},
-  quantumUsQ8: {off_tb_qus},
-  peakLBits: {off_tb_pl},
-  peakRBits: {off_tb_pr},
-  underrunCount: {off_tb_under},
-  streamRefillMask: {off_tb_refill},
-  packets: {off_tb_packets},
-}} as const;
-
-export const AUDIO_COMMAND_PACKET_BYTES = {a_pkt_size} as const;
-export const AUDIO_COMMAND_PACKET_ALIGN = {a_pkt_align} as const;
-export const AUDIO_COMMAND_PACKET_U32_WORDS = {a_pkt_u32} as const;
-
-export const AUDIO_PACKET_BYTE_OFFSETS = {{
-  opcode: {off_p_op},
-  busAndFlags: {off_p_flags},
-  voiceId: {off_p_voice},
-  assetOrTick: {off_p_asset},
-  payload: {off_p_payload},
-  // Arm A: AudioVoiceSpatialPayload
-  voicePosXyz: {off_vp_pos},
-  voiceGainUnorm16: {off_vp_gain},
-  voicePitchQ8_8: {off_vp_pitch},
-  voiceObstructionUnorm16: {off_vp_obst},
-  voiceOcclusionUnorm16: {off_vp_occl},
-  voiceReverbSendUnorm16: {off_vp_rev},
-  voiceFadeSamplesU16: {off_vp_fade},
-  // Arm B: AudioListenerRotPayload
-  listenerRotQuatXyzw: {off_rp_quat},
-  // Arm C: AudioAssetCommitPayload
-  commitSlabByteOffset: {off_cp_slab},
-  commitSampleFrames: {off_cp_frames},
-  commitLoopStartFrame: {off_cp_lstart},
-  commitLoopEndFrame: {off_cp_lend},
-  commitSampleRateHz: {off_cp_rate},
-  commitEncodingAndChannels: {off_cp_enc},
-}} as const;
-
-export function packAudioBusAndFlags(
-  busId: number,
-  priorityTier: number,
-  looping: boolean,
-  spatial3d: boolean,
-): number {{
-  return (
-    (busId & 0x07) |
-    ((priorityTier & 0x07) << 3) |
-    (looping ? 1 << 6 : 0) |
-    (spatial3d ? 1 << 7 : 0)
-  );
-}}
-
-export function unpackAudioBusId(busAndFlags: number): number {{
-  return busAndFlags & 0x07;
-}}
-
-export function unpackAudioPriorityTier(busAndFlags: number): number {{
-  return (busAndFlags >>> 3) & 0x07;
-}}
-
-export function isAudioFlagLooping(busAndFlags: number): boolean {{
-  return (busAndFlags & (1 << 6)) !== 0;
-}}
-
-export function isAudioFlagSpatial3d(busAndFlags: number): boolean {{
-  return (busAndFlags & (1 << 7)) !== 0;
-}}
-
-/** 43-byte minimal Wasm module probing runtime baseline `simd128` support (`v128.const`). */
-export const WASM_SIMD128_PROBE_BYTES = new Uint8Array([
-  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
-  0x03, 0x02, 0x01, 0x00,
-  0x0a, 0x16, 0x01, 0x14, 0x00,
-  0xfd, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x0b,
-]);
-
-export function supportsWasmSimd128(): boolean {{
-  try {{
-    return typeof WebAssembly !== 'undefined' && WebAssembly.validate(WASM_SIMD128_PROBE_BYTES);
-  }} catch {{
-    return false;
-  }}
-}}
-
-/** 46-byte minimal Wasm module probing runtime `relaxed-simd` support (`i32x4.relaxed_trunc_f32x4_s`). */
-export const WASM_RELAXED_SIMD_PROBE_BYTES = new Uint8Array([
-  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
-  0x03, 0x02, 0x01, 0x00,
-  0x0a, 0x19, 0x01, 0x17, 0x00,
-  0xfd, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0xfd, 0x81, 0x02, 0x0b,
-]);
-
-export function supportsWasmRelaxedSimd(): boolean {{
-  try {{
-    return typeof WebAssembly !== 'undefined' && WebAssembly.validate(WASM_RELAXED_SIMD_PROBE_BYTES);
-  }} catch {{
-    return false;
-  }}
-}}
-"#,
-        u64_held = off_held / 8,
-        u64_pressed = off_pressed / 8,
-        u64_released = off_released / 8,
-        u64_ts = off_ts / 8,
-        i32_dx = off_dx / 4,
-        i32_dy = off_dy / 4,
-        i32_wheel = off_wheel / 4,
-        i32_status = off_status / 4,
-        i32_ax0 = off_axes / 4,
-        i32_ax1 = (off_axes / 4) + 1,
-        i32_ax2 = (off_axes / 4) + 2,
-        i32_epoch = off_epoch / 4,
-        i16_axes = off_axes / 2,
-        u32_a_head = off_a_head / 4,
-        u32_a_mask = off_a_mask / 4,
-        u32_a_magic = off_a_magic / 4,
-        u32_a_drop = off_a_drop / 4,
-        u32_a_tail = off_a_tail / 4,
-        u32_a_voices = off_a_voices / 4,
-        u32_a_qus = off_a_qus / 4,
-        u32_a_pl = off_a_pl / 4,
-        u32_a_pr = off_a_pr / 4,
-        u32_a_under = off_a_under / 4,
-        u32_a_refill = off_a_refill / 4,
-        u32_a_host_flags = off_a_host_flags / 4,
-        u32_a_slots = off_a_slots / 4,
-        a_pkt_u32 = a_pkt_size / 4,
-    )
 }
 
 struct WasmArtifactSpec<'a> {
@@ -802,6 +259,8 @@ struct WasmArtifactSpec<'a> {
     memory_pages: u32,
     memory_bytes: u32,
     max_data_bytes: usize,
+    max_func_body_bytes: Option<usize>,
+    required_exports: &'a [&'a str],
     relaxed_simd: bool,
     supports_deterministic: bool,
 }
@@ -948,6 +407,8 @@ fn run_build_wasm(
             memory_pages: SIM_WASM_MEMORY_PAGES,
             memory_bytes: SIM_WASM_MEMORY_BYTES,
             max_data_bytes: MAX_SIM_DATA_BYTES,
+            max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
+            required_exports: &["sim_abi_version"],
             relaxed_simd: false,
             supports_deterministic: true,
         },
@@ -961,6 +422,8 @@ fn run_build_wasm(
             memory_pages: SIM_WASM_MEMORY_PAGES,
             memory_bytes: SIM_WASM_MEMORY_BYTES,
             max_data_bytes: MAX_SIM_DATA_BYTES,
+            max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
+            required_exports: &["sim_abi_version"],
             relaxed_simd: true,
             supports_deterministic: true,
         },
@@ -974,6 +437,8 @@ fn run_build_wasm(
             memory_pages: AUDIO_WASM_MEMORY_PAGES,
             memory_bytes: AUDIO_WASM_MEMORY_BYTES,
             max_data_bytes: MAX_DSP_DATA_BYTES,
+            max_func_body_bytes: None,
+            required_exports: &["dsp_abi_version"],
             relaxed_simd: false,
             supports_deterministic: false,
         },
@@ -1107,9 +572,11 @@ fn run_build_wasm(
                 &raw_bytes,
                 spec.memory_pages,
                 spec.max_data_bytes,
+                None,
+                spec.required_exports,
                 RelaxedSimdPolicy::PresentationFmaOnly {
                     allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
-                    forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                    allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
                     max_relaxed_funcs: None,
                     max_relaxed_ops: None,
                 },
@@ -1134,7 +601,7 @@ fn run_build_wasm(
             };
             RelaxedSimdPolicy::PresentationFmaOnly {
                 allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
-                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
                 max_relaxed_funcs: max_funcs,
                 max_relaxed_ops: max_ops,
             }
@@ -1192,6 +659,8 @@ fn run_build_wasm(
                     &opt_bytes,
                     spec.memory_pages,
                     spec.max_data_bytes,
+                    spec.max_func_body_bytes,
+                    spec.required_exports,
                     relaxed_policy,
                     &[],
                 )?;
@@ -1251,6 +720,8 @@ fn run_build_wasm(
             &wasm_bytes,
             spec.memory_pages,
             spec.max_data_bytes,
+            spec.max_func_body_bytes,
+            spec.required_exports,
             relaxed_policy,
             &forbidden_paths,
         )?;
@@ -1845,11 +1316,14 @@ fn verify_no_leaked_paths(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_wasm_binary(
     name: &str,
     bytes: &[u8],
     expected_pages: u32,
     max_data_bytes: usize,
+    max_func_body_bytes_cap: Option<usize>,
+    required_exports: &[&str],
     relaxed_policy: RelaxedSimdPolicy<'_>,
     forbidden_paths: &[&Path],
 ) -> Result<WasmBinarySummary, String> {
@@ -2068,6 +1542,25 @@ fn verify_wasm_binary(
         ));
     }
 
+    if let Some(cap) = max_func_body_bytes_cap {
+        if max_func_body_bytes > cap {
+            return Err(format!(
+                "{name}: max function body size {max_func_body_bytes} B exceeds limit {cap} B"
+            ));
+        }
+    }
+
+    for &req_export in required_exports {
+        let found = export_func_names
+            .values()
+            .any(|names| names.iter().any(|n| n == req_export));
+        if !found {
+            return Err(format!(
+                "{name}: missing required Wasm function export `{req_export}`"
+            ));
+        }
+    }
+
     // Format helper for diagnostics
     let describe_func = |fi: u32| -> String {
         if let Some(exps) = export_func_names.get(&fi) {
@@ -2104,7 +1597,7 @@ fn verify_wasm_binary(
         }
         RelaxedSimdPolicy::PresentationFmaOnly {
             allowed_name_substrings,
-            forbidden_non_cull_exports,
+            allowed_relaxed_exports,
             max_relaxed_funcs,
             max_relaxed_ops,
         } => {
@@ -2163,19 +1656,19 @@ fn verify_wasm_binary(
                 }
             }
 
-            // 3. Call-graph BFS reachability (direct + `ref.func` + type-matched `call_indirect`)
-            //    from every non-culling simulation/control export AND any `start` section root:
-            //    no direct, indirect, or transitive callee may contain ANY relaxed-simd op.
+            // 3. Allowlist-by-construction BFS reachability (`call`, `return_call`, `ref.func`,
+            //    and type-matched `call_indirect`) from EVERY exported function NOT in
+            //    `allowed_relaxed_exports` AND any `start` section root: no direct, indirect, or
+            //    transitive callee may contain ANY relaxed-simd op.
             let mut forbidden_roots: Vec<(u32, String)> = Vec::new();
             if let Some(start_idx) = start_func_idx {
                 forbidden_roots.push((start_idx, "<start>".to_string()));
             }
             for (&root_idx, exp_names) in &export_func_names {
-                if let Some(matched_export) = exp_names
-                    .iter()
-                    .find(|n| forbidden_non_cull_exports.contains(&n.as_str()))
-                {
-                    forbidden_roots.push((root_idx, matched_export.clone()));
+                for exp_name in exp_names {
+                    if !allowed_relaxed_exports.contains(&exp_name.as_str()) {
+                        forbidden_roots.push((root_idx, exp_name.clone()));
+                    }
                 }
             }
             for (root_idx, root_label) in &forbidden_roots {
@@ -2546,6 +2039,8 @@ mod tests {
             &malformed,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::ForbidAll,
             &[],
         )
@@ -2561,6 +2056,8 @@ mod tests {
             &wasm,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::ForbidAll,
             &[],
         )
@@ -2587,6 +2084,8 @@ mod tests {
             &shared_mem,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::ForbidAll,
             &[],
         )
@@ -2613,6 +2112,8 @@ mod tests {
             &mem64,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::ForbidAll,
             &[],
         )
@@ -2639,6 +2140,8 @@ mod tests {
             &multi_mem,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::ForbidAll,
             &[],
         )
@@ -2665,6 +2168,8 @@ mod tests {
             &no_mem_exp,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::ForbidAll,
             &[],
         )
@@ -2682,6 +2187,8 @@ mod tests {
             &bloated_bss,
             512,
             1024, // 1 KiB limit
+            None,
+            &[],
             RelaxedSimdPolicy::ForbidAll,
             &[],
         )
@@ -2706,6 +2213,8 @@ mod tests {
             &wasm,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::ForbidAll,
             &[Path::new(r"C:\Dev\3.engine")],
         )
@@ -2727,6 +2236,8 @@ mod tests {
             &wasm_cargo,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::ForbidAll,
             &[Path::new(r"d:\ci_cache\cargo_home")],
         )
@@ -2761,6 +2272,8 @@ mod tests {
             &safe_wasm,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::ForbidAll,
             &[],
         )
@@ -2790,9 +2303,11 @@ mod tests {
             &bad_non_fma,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::PresentationFmaOnly {
                 allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
-                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
                 max_relaxed_funcs: None,
                 max_relaxed_ops: None,
             },
@@ -2827,9 +2342,11 @@ mod tests {
             &leaked_internal_physics,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::PresentationFmaOnly {
                 allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
-                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
                 max_relaxed_funcs: None,
                 max_relaxed_ops: None,
             },
@@ -2859,9 +2376,11 @@ mod tests {
             &leaked_transitive,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::PresentationFmaOnly {
                 allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
-                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
                 max_relaxed_funcs: Some(1),
                 max_relaxed_ops: Some(1),
             },
@@ -2891,9 +2410,11 @@ mod tests {
             &synthesized_opt,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::PresentationFmaOnly {
                 allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
-                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
                 max_relaxed_funcs: Some(1),
                 max_relaxed_ops: Some(1),
             },
@@ -2929,9 +2450,11 @@ mod tests {
             &valid_raw,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::PresentationFmaOnly {
                 allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
-                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
                 max_relaxed_funcs: None,
                 max_relaxed_ops: None,
             },
@@ -2950,9 +2473,11 @@ mod tests {
             &inlined_opt,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             RelaxedSimdPolicy::PresentationFmaOnly {
                 allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
-                forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
                 max_relaxed_funcs: Some(raw_sum.relaxed_simd_func_count),
                 max_relaxed_ops: Some(raw_sum.relaxed_simd_op_count),
             },
@@ -2974,7 +2499,7 @@ mod tests {
 
         let policy = RelaxedSimdPolicy::PresentationFmaOnly {
             allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
-            forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+            allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
             max_relaxed_funcs: Some(4),
             max_relaxed_ops: None,
         };
@@ -2998,6 +2523,8 @@ mod tests {
             &with_start,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             policy,
             &[],
         )
@@ -3031,6 +2558,8 @@ mod tests {
             &with_elem_relaxed,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             policy,
             &[],
         )
@@ -3065,6 +2594,8 @@ mod tests {
             &with_call_indirect,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             policy,
             &[],
         )
@@ -3108,6 +2639,8 @@ mod tests {
             &named_with_meta,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             policy,
             &[],
         )
@@ -3123,6 +2656,8 @@ mod tests {
             &stripped,
             512,
             MAX_SIM_DATA_BYTES,
+            None,
+            &[],
             policy,
             &[],
         )
@@ -3147,6 +2682,8 @@ mod tests {
                 &bytes,
                 SIM_WASM_MEMORY_PAGES,
                 MAX_SIM_DATA_BYTES,
+                Some(MAX_SIM_FN_BYTES),
+                &["sim_abi_version"],
                 RelaxedSimdPolicy::ForbidAll,
                 &[],
             )
@@ -3167,9 +2704,11 @@ mod tests {
                 &bytes,
                 SIM_WASM_MEMORY_PAGES,
                 MAX_SIM_DATA_BYTES,
+                Some(MAX_SIM_FN_BYTES),
+                &["sim_abi_version"],
                 RelaxedSimdPolicy::PresentationFmaOnly {
                     allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
-                    forbidden_non_cull_exports: FORBIDDEN_NON_CULL_EXPORTS,
+                    allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
                     max_relaxed_funcs: Some(ALLOWED_RELAXED_PRESENTATION_NAMES.len()),
                     max_relaxed_ops: None,
                 },
@@ -3192,6 +2731,8 @@ mod tests {
                 &bytes,
                 AUDIO_WASM_MEMORY_PAGES,
                 MAX_DSP_DATA_BYTES,
+                None,
+                &["dsp_abi_version"],
                 RelaxedSimdPolicy::ForbidAll,
                 &[],
             )
@@ -3202,6 +2743,138 @@ mod tests {
             panic!(
                 "XTASK_REQUIRE_WASM_BINARIES=1 set, but {} is missing",
                 dsp_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn wasm_allowlist_by_construction_rejects_unlisted_export_reaching_0x105() {
+        let mut fma_instrs = Vec::new();
+        for _ in 0..3 {
+            fma_instrs.extend_from_slice(&[0xfd, 0x0c]);
+            fma_instrs.extend_from_slice(&[0u8; 16]);
+        }
+        fma_instrs.extend_from_slice(&[0xfd, 0x85, 0x02, 0x1a]); // 0x105 f32x4.relaxed_madd + drop
+
+        // Unlisted export `sim_unlisted_new_export` (stripped binary, no name section) calling
+        // internal helper #1 containing `0x105` must be rejected by allowlist-by-construction!
+        let unlisted = build_synthetic_wasm(
+            1,
+            0x01,
+            512,
+            true,
+            false,
+            &[("sim_unlisted_new_export", 0), ("sim_step_frame", 2)],
+            &[&[0x10, 0x01], &fma_instrs, &[0x01]],
+            None,
+            None,
+        );
+        let err = verify_wasm_binary(
+            "unlisted_export.wasm",
+            &unlisted,
+            512,
+            MAX_SIM_DATA_BYTES,
+            Some(MAX_SIM_FN_BYTES),
+            &[],
+            RelaxedSimdPolicy::PresentationFmaOnly {
+                allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
+                allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
+                max_relaxed_funcs: Some(1),
+                max_relaxed_ops: None,
+            },
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("sim_unlisted_new_export") && err.contains("0x105"),
+            "Expected allowlist-by-construction rejection for unlisted export reaching 0x105, got: {err}"
+        );
+    }
+
+    #[test]
+    fn verify_wasm_binary_enforces_max_sim_fn_bytes_cap_and_required_exports() {
+        let oversized_body = vec![0x01u8; MAX_SIM_FN_BYTES]; // +2 bytes header/end => > MAX_SIM_FN_BYTES
+        let oversized_wasm =
+            build_minimal_wasm(512, false, "sim_abi_version", &oversized_body, None);
+        let err_cap = verify_wasm_binary(
+            "oversized_fn.wasm",
+            &oversized_wasm,
+            512,
+            MAX_SIM_DATA_BYTES,
+            Some(MAX_SIM_FN_BYTES),
+            &["sim_abi_version"],
+            RelaxedSimdPolicy::ForbidAll,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_cap.contains("max function body size")
+                && err_cap.contains(&MAX_SIM_FN_BYTES.to_string()),
+            "Expected MAX_SIM_FN_BYTES cap error, got: {err_cap}"
+        );
+
+        let missing_export_wasm = build_minimal_wasm(512, false, "sim_init", &[], None);
+        let err_missing = verify_wasm_binary(
+            "missing_abi_ver.wasm",
+            &missing_export_wasm,
+            512,
+            MAX_SIM_DATA_BYTES,
+            Some(MAX_SIM_FN_BYTES),
+            &["sim_abi_version"],
+            RelaxedSimdPolicy::ForbidAll,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_missing.contains("sim_abi_version"),
+            "Expected missing sim_abi_version error, got: {err_missing}"
+        );
+
+        let ok_wasm = build_minimal_wasm(512, false, "dsp_abi_version", &[], None);
+        let ok = verify_wasm_binary(
+            "ok_dsp.wasm",
+            &ok_wasm,
+            512,
+            MAX_SIM_DATA_BYTES,
+            Some(MAX_SIM_FN_BYTES),
+            &["dsp_abi_version"],
+            RelaxedSimdPolicy::ForbidAll,
+            &[],
+        )
+        .expect("module exporting required dsp_abi_version within cap must pass");
+        assert!(ok.max_func_body_bytes <= MAX_SIM_FN_BYTES);
+    }
+
+    #[test]
+    fn codegen_audio_host_abi_contains_only_audio_subset_and_versions() {
+        let ts = codegen::generate_audio_host_abi_typescript();
+        for required in [
+            "GERRY_ABI_VERSION",
+            "DSP_ABI_VERSION",
+            "SetParam: 8,",
+            "AUDIO_PARAM_REVERB_RT60_DC",
+            "AUDIO_PARAM_DIST_MODEL",
+            "AudioParamId",
+            "voiceEndedSeq",
+            "lastEndedVoiceId",
+        ] {
+            assert!(
+                ts.contains(required),
+                "audio-host ABI subset missing `{required}`"
+            );
+        }
+        for forbidden in [
+            "INPUT_FRAME_STATE_BYTES",
+            "RENDER_FRAME_MAGIC",
+            "GAME_CMD_MAGIC",
+            "GCOL_MAGIC",
+            "RENDER_ANIM_MAGIC",
+            "NAV_INFO_MAGIC",
+            "SLICE_STATE_MAGIC",
+        ] {
+            assert!(
+                !ts.contains(forbidden),
+                "audio-host ABI subset leaked private symbol `{forbidden}`"
             );
         }
     }

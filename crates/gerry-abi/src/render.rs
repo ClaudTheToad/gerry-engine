@@ -240,3 +240,209 @@ impl Default for StaticBoxColliderDesc {
         Self::zeroed()
     }
 }
+
+// ============================================================================
+// v0.2 Crowd VAT Animation & Hero Skinning Streams (Additive; Existing Render ABI Untouched)
+// ============================================================================
+
+/// Magic identifier `"3ANM"` little-endian (`0x4D4E_4133`) for `RenderAnimHeader`.
+pub const RENDER_ANIM_MAGIC: u32 = 0x4D4E_4133;
+
+/// Magic identifier `"3HRO"` little-endian (`0x4F52_4833`) for `RenderHeroTable`.
+pub const RENDER_HERO_TABLE_MAGIC: u32 = 0x4F52_4833;
+
+/// `f32` scalar count per `RenderAnimRecord` (`1 * vec4<f32> = 4` floats = `16 B`).
+pub const RENDER_ANIM_RECORD_FLOATS: usize = 4;
+
+/// Fixed capacity of the animated VAT crowd instance stream (`40,960 * 16 B = 640 KiB`).
+pub const RENDER_ANIM_MAX_INSTANCES: usize = 40_960;
+
+/// Maximum hero `SkinnedMesh` instances promoted out of the VAT crowd (`32`).
+pub const RENDER_HERO_MAX_COUNT: usize = 32;
+
+/// Exact 16-byte (`4 * f32` = `1 * vec4<f32>`) pure-IEEE-754 crowd VAT animation record.
+///
+/// Parallel to `RenderInstanceRecord` over `[anim_first_instance..anim_first_instance + anim_instance_count)`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct RenderAnimRecord {
+    /// Offset `0..4`: `clipA_id + phaseA` (`floor = clip id 0..=255`, `fract = phase in [0, 1 - 2^-15]`).
+    pub clip_phase_a: f32,
+    /// Offset `4..8`: `clipB_id + blend` (`floor = clip id 0..=255`, `fract = blend in [0, 1 - 2^-15]`).
+    pub clip_blend_b: f32,
+    /// Offset `8..12`: Integer-valued variation seed `0.0..=255.0` (tint / scale / rate jitter).
+    pub variation: f32,
+    /// Offset `12..16`: Scalar effect intensity `[0.0..=1.0]` (hit flash / dissolve).
+    pub fx: f32,
+}
+
+const _: () = assert!(core::mem::size_of::<RenderAnimRecord>() == 16);
+const _: () = assert!(core::mem::align_of::<RenderAnimRecord>() == 16);
+
+impl RenderAnimRecord {
+    pub const SIZE: usize = 16;
+    pub const ALIGN: usize = 16;
+    pub const FLOATS: usize = RENDER_ANIM_RECORD_FLOATS;
+
+    /// Strictly all-zero bit pattern so static anim buffers reside in `.bss` (`SHT_NOBITS`).
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            clip_phase_a: 0.0,
+            clip_blend_b: 0.0,
+            variation: 0.0,
+            fx: 0.0,
+        }
+    }
+}
+
+impl Default for RenderAnimRecord {
+    #[inline]
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+/// Exact 64-byte (`align(64)`) per-frame VAT crowd & hero skinning header.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct RenderAnimHeader {
+    /// Offset `0..4`: Must equal `RENDER_ANIM_MAGIC` (`0x4D4E_4133`).
+    pub magic: u32,
+    /// Offset `4..8`: Animation stream feature/status flags.
+    pub flags: u32,
+    /// Offset `8..12`: 16B-aligned byte offset of `[RenderAnimRecord; RENDER_ANIM_MAX_INSTANCES]`.
+    pub anim_buf_byte_offset: u32,
+    /// Offset `12..16`: First compacted `RenderInstanceRecord` index holding an animated instance.
+    pub anim_first_instance: u32,
+    /// Offset `16..20`: Contiguous animated instance count (`<= RENDER_ANIM_MAX_INSTANCES`).
+    pub anim_instance_count: u32,
+    /// Offset `20..24`: FNV-1a-32 hash of the cooked VAT clip table JSON.
+    pub clip_table_hash: u32,
+    /// Offset `24..28`: 64B-aligned byte offset of `RenderHeroTable` (`0` when inactive).
+    pub hero_table_byte_offset: u32,
+    /// Offset `28..32`: Active hero count (`<= RENDER_HERO_MAX_COUNT`).
+    pub hero_count: u32,
+    /// Offset `32..64`: Reserved padding (must be `0`).
+    pub _reserved: [u32; 8],
+}
+
+const _: () = assert!(core::mem::size_of::<RenderAnimHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<RenderAnimHeader>() == 64);
+
+impl RenderAnimHeader {
+    pub const SIZE: usize = 64;
+    pub const ALIGN: usize = 64;
+
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            magic: 0,
+            flags: 0,
+            anim_buf_byte_offset: 0,
+            anim_first_instance: 0,
+            anim_instance_count: 0,
+            clip_table_hash: 0,
+            hero_table_byte_offset: 0,
+            hero_count: 0,
+            _reserved: [0; 8],
+        }
+    }
+}
+
+impl Default for RenderAnimHeader {
+    #[inline]
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+/// Exact 64-byte (`align(16)`) hero `SkinnedMesh` instance descriptor.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct RenderHeroRecord {
+    /// Offset `0..16`: `[world_x, world_y, world_z, uniform_scale]`.
+    pub pos_scale: [f32; 4],
+    /// Offset `16..32`: Unit orientation quaternion `[qx, qy, qz, qw]`.
+    pub rot_quat: [f32; 4],
+    /// Offset `32..48`: Current clip/phase/blend/variation/fx state.
+    pub anim: RenderAnimRecord,
+    /// Offset `48..52`: Simulation entity slot/handle ID driving skeleton persistence.
+    pub entity_id: u32,
+    /// Offset `52..56`: Hero archetype index (`SkinnedMesh` template).
+    pub archetype_id: u32,
+    /// Offset `56..60`: Hero flags.
+    pub flags: u32,
+    /// Offset `60..64`: Reserved padding (must be `0`).
+    pub _reserved: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<RenderHeroRecord>() == 64);
+const _: () = assert!(core::mem::align_of::<RenderHeroRecord>() == 16);
+
+impl RenderHeroRecord {
+    pub const SIZE: usize = 64;
+    pub const ALIGN: usize = 16;
+
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            pos_scale: [0.0; 4],
+            rot_quat: [0.0; 4],
+            anim: RenderAnimRecord::zeroed(),
+            entity_id: 0,
+            archetype_id: 0,
+            flags: 0,
+            _reserved: 0,
+        }
+    }
+}
+
+impl Default for RenderHeroRecord {
+    #[inline]
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+/// Exact `2,112`-byte (`64 B` cache-aligned header + `32 * 64 B` hero records) table.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct RenderHeroTable {
+    /// Offset `0..4`: Must equal `RENDER_HERO_TABLE_MAGIC` (`0x4F52_4833` `"3HRO"` LE).
+    pub magic: u32,
+    /// Offset `4..8`: Active hero count (`<= max_heroes`).
+    pub count: u32,
+    /// Offset `8..12`: Hero capacity (`RENDER_HERO_MAX_COUNT = 32`).
+    pub max_heroes: u32,
+    /// Offset `12..64`: Cache-line header alignment padding (must be `0`).
+    pub _pad: [u32; 13],
+    /// Offset `64..2112`: Up to `32` 64-byte `RenderHeroRecord` entries.
+    pub heroes: [RenderHeroRecord; RENDER_HERO_MAX_COUNT],
+}
+
+const _: () = assert!(core::mem::size_of::<RenderHeroTable>() == 2112);
+const _: () = assert!(core::mem::align_of::<RenderHeroTable>() == 64);
+
+impl RenderHeroTable {
+    pub const SIZE: usize = 2112;
+    pub const ALIGN: usize = 64;
+
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            magic: 0,
+            count: 0,
+            max_heroes: 0,
+            _pad: [0; 13],
+            heroes: [RenderHeroRecord::zeroed(); RENDER_HERO_MAX_COUNT],
+        }
+    }
+}
+
+impl Default for RenderHeroTable {
+    #[inline]
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}

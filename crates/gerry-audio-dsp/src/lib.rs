@@ -117,6 +117,12 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
 }
 
+/// Returns the Audio DSP ABI version (`gerry_abi::DSP_ABI_VERSION`).
+#[no_mangle]
+pub extern "C" fn dsp_abi_version() -> u32 {
+    gerry_abi::DSP_ABI_VERSION
+}
+
 /// Initializes the DSP engine across `8_000..=192_000 Hz`, precomputes continuous 3-biquad
 /// Minimum-Phase Cytomic HRIR reference tables & pairwise-prime FDN delay lengths, and populates
 /// the 8 built-in procedural SFX/VO/Music/Ambience assets.
@@ -329,6 +335,7 @@ mod tests {
 
     #[test]
     fn dsp_c_abi_pointers_are_aligned_and_procedural_bank_ready() {
+        assert_eq!(dsp_abi_version(), gerry_abi::DSP_ABI_VERSION);
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         dsp_init(48_000.0);
         assert_eq!((dsp_inbox_ptr() as usize) % 64, 0);

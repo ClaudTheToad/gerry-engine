@@ -34,8 +34,9 @@ mod runtime {
     use gerry_abi::SIM_WASM_MEMORY_PAGES;
     use gerry_abi::{
         AudioCommandPacket, InputFrameState, RenderBucketDescriptor, RenderFrameHeader,
-        RenderInstanceRecord, StaticBoxColliderDesc, AUDIO_WASM_INBOX_CAPACITY, RENDER_MAX_BUCKETS,
-        RENDER_MAX_INSTANCES, STATIC_SCENE_BOX_COUNT,
+        RenderInstanceRecord, SimFeatureTableEntry, StaticBoxColliderDesc,
+        AUDIO_WASM_INBOX_CAPACITY, GERRY_ABI_VERSION, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
+        SIM_FEATURE_TABLE_MAX_ENTRIES, STATIC_SCENE_BOX_COUNT,
     };
 
     struct SyncArena<T>(UnsafeCell<T>);
@@ -105,6 +106,10 @@ mod runtime {
     static STATIC_BOXES: SyncArena<[StaticBoxColliderDesc; STATIC_SCENE_BOX_COUNT]> = SyncArena(
         UnsafeCell::new([StaticBoxColliderDesc::zeroed(); STATIC_SCENE_BOX_COUNT]),
     );
+    static SIM_FEATURE_TABLE: SyncArena<[SimFeatureTableEntry; SIM_FEATURE_TABLE_MAX_ENTRIES]> =
+        SyncArena(UnsafeCell::new(
+            [SimFeatureTableEntry::zeroed(); SIM_FEATURE_TABLE_MAX_ENTRIES],
+        ));
 
     /// Fixed `.bss` AoSoA World (`~4.15 MiB`, strictly zero-initialized at link time!).
     static AOSOA_WORLD: SyncArena<AoSoAWorld> = SyncArena(UnsafeCell::new(AoSoAWorld::zeroed()));
@@ -398,6 +403,24 @@ mod runtime {
                 .map(|s| s.acoustics.last_tick_rays_cast())
                 .unwrap_or(0)
         }
+    }
+
+    /// Returns the unified cross-layer simulation ABI version (`GERRY_ABI_VERSION`).
+    #[no_mangle]
+    pub extern "C" fn sim_abi_version() -> u32 {
+        GERRY_ABI_VERSION
+    }
+
+    /// Pointer to the 16-byte-aligned `.bss` `SimFeatureTableEntry` table.
+    #[no_mangle]
+    pub extern "C" fn sim_feature_table_ptr() -> *const SimFeatureTableEntry {
+        SIM_FEATURE_TABLE.0.get() as *const SimFeatureTableEntry
+    }
+
+    /// Number of active entries populated in `sim_feature_table_ptr()`.
+    #[no_mangle]
+    pub extern "C" fn sim_feature_table_len() -> u32 {
+        0
     }
 
     // ============================================================================
@@ -970,6 +993,15 @@ mod runtime {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn sim_abi_version_and_feature_table_stubs_are_valid() {
+            assert_eq!(sim_abi_version(), GERRY_ABI_VERSION);
+            let ptr = sim_feature_table_ptr();
+            assert!(!ptr.is_null());
+            assert_eq!((ptr as usize) % 16, 0);
+            assert_eq!(sim_feature_table_len(), 0);
         }
 
         #[test]
