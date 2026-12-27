@@ -232,9 +232,9 @@ impl NavFieldSolver {
         let mut cx = 0.0f32;
         let mut cz = 0.0f32;
         let n = job.seed_count as usize;
-        for i in 0..n {
-            cx += job.seed_world[i][0];
-            cz += job.seed_world[i][1];
+        for &[sx, sz] in &job.seed_world[..n] {
+            cx += sx;
+            cz += sz;
         }
         job.goal_center = [cx / (n as f32), cz / (n as f32)];
         true
@@ -267,8 +267,8 @@ impl NavFieldSolver {
         job.building = true;
         job.expanded_so_far = 0;
 
-        for i in 0..(job.seed_count as usize) {
-            let (sx, sz) = job.seeds[i];
+        let seed_count = job.seed_count as usize;
+        for &(sx, sz) in &job.seeds[..seed_count] {
             let Some((px, pz)) = Self::snap_seed_to_passable(grid, sx as usize, sz as usize) else {
                 continue;
             };

@@ -79,8 +79,8 @@ impl EntityRegistry {
         let cap = (body_capacity as usize).min(MAX_ENTITY_BODY_POOL);
         self.body_cap = cap as u32;
         self.free_body_len = cap;
-        for slot in 0..cap {
-            self.free_body_slots[slot] = (cap - 1 - slot) as u16;
+        for (slot, dst) in self.free_body_slots[..cap].iter_mut().enumerate() {
+            *dst = (cap - 1 - slot) as u16;
         }
     }
 

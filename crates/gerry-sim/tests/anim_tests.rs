@@ -130,8 +130,8 @@ fn horde_40k_pass2_scatter_hero_exclusion_and_golden_hash() {
             // Verify hero distances are sorted monotonically ascending from camera
             let cam = cfg.camera_pos;
             let mut prev_d2 = -1.0f32;
-            for i in 0..hero_tbl.count as usize {
-                let p = hero_tbl.heroes[i].pos_scale;
+            for hero in &hero_tbl.heroes[..hero_tbl.count as usize] {
+                let p = hero.pos_scale;
                 let dx = p[0] - cam[0];
                 let dy = p[1] - cam[1];
                 let dz = p[2] - cam[2];
@@ -141,7 +141,7 @@ fn horde_40k_pass2_scatter_hero_exclusion_and_golden_hash() {
                     "hero table must be sorted nearest-first"
                 );
                 prev_d2 = d2;
-                let clip_floor = hero_tbl.heroes[i].anim.clip_phase_a.floor();
+                let clip_floor = hero.anim.clip_phase_a.floor();
                 assert!((0.0..=255.0).contains(&clip_floor));
             }
 

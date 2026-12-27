@@ -329,15 +329,15 @@ impl SliceEnemies {
             _ => 50.0,
         };
         let end = (start_idx + count).min(MAX_HUSKS);
-        for i in start_idx..end {
-            if self.husks[i].alive {
+        for (i, husk) in self.husks.iter_mut().enumerate().take(end).skip(start_idx) {
+            if husk.alive {
                 continue;
             }
             let row = (i - start_idx) / 8;
             let col = (i - start_idx) % 8;
             let x = 16.5 + (row as f32) * 1.9;
             let z = -12.0 + (col as f32) * 2.8;
-            self.husks[i] = HuskState {
+            *husk = HuskState {
                 alive: true,
                 pos: [x, 1.0, z],
                 vel: [0.0; 2],

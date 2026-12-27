@@ -356,11 +356,11 @@ pub fn init_horde_world(
             };
         }
     }
-    for b in 8..14usize {
-        if aosoa.cohorts[b].mesh_id == 0 && aosoa.cohorts[b].material_id == 0 {
-            aosoa.cohorts[b] = crate::aosoa::CohortArchetype {
-                mesh_id: (b as u32) - 8,
-                material_id: b as u32,
+    for (offset, cohort) in aosoa.cohorts[8..14].iter_mut().enumerate() {
+        if cohort.mesh_id == 0 && cohort.material_id == 0 {
+            *cohort = crate::aosoa::CohortArchetype {
+                mesh_id: offset as u32,
+                material_id: (8 + offset) as u32,
             };
         }
     }

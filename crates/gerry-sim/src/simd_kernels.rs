@@ -285,9 +285,7 @@ fn sort_and_publish_heroes(
         };
     }
 
-    for i in n..RENDER_HERO_MAX_COUNT {
-        anim.hero_table.heroes[i] = RenderHeroRecord::zeroed();
-    }
+    anim.hero_table.heroes[n..RENDER_HERO_MAX_COUNT].fill(RenderHeroRecord::zeroed());
     n
 }
 
@@ -1926,10 +1924,10 @@ pub fn step_anim_phase_simd(
 
         let mut play_bits = 0u8;
         let mut loop_bits = 0u8;
-        for l in 0..4 {
-            if (lane_mask & (1 << l)) != 0 && (ch.flags[l] & ANIM_FLAG_PLAYING) != 0 {
+        for (l, &flags) in ch.flags.iter().enumerate() {
+            if (lane_mask & (1 << l)) != 0 && (flags & ANIM_FLAG_PLAYING) != 0 {
                 play_bits |= 1 << l;
-                if (ch.flags[l] & ANIM_FLAG_LOOP) != 0 {
+                if (flags & ANIM_FLAG_LOOP) != 0 {
                     loop_bits |= 1 << l;
                 }
             }
