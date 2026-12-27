@@ -1,26 +1,220 @@
 import type * as THREE from 'three';
 import type { StorageBufferAttribute, WebGPURenderer } from 'three/webgpu';
 import {
+  RENDER_ANIM_HEADER_ALIGN,
+  RENDER_ANIM_HEADER_BYTE_OFFSETS,
+  RENDER_ANIM_HEADER_BYTES,
+  RENDER_ANIM_MAGIC,
+  RENDER_ANIM_MAX_INSTANCES,
+  RENDER_ANIM_RECORD_ALIGN,
+  RENDER_ANIM_RECORD_BYTES,
+  RENDER_ANIM_RECORD_FLOATS,
   RENDER_BUCKET_DESCRIPTOR_BYTES,
   RENDER_FRAME_HEADER_BYTES,
   RENDER_FRAME_MAGIC,
+  RENDER_HERO_MAX_COUNT,
+  RENDER_HERO_RECORD_BYTE_OFFSETS,
+  RENDER_HERO_RECORD_BYTES,
+  RENDER_HERO_TABLE_ALIGN,
+  RENDER_HERO_TABLE_BYTE_OFFSETS,
+  RENDER_HERO_TABLE_BYTES,
+  RENDER_HERO_TABLE_MAGIC,
   RENDER_INSTANCE_FLOATS,
   RENDER_INSTANCE_RECORD_BYTES,
   RENDER_MAX_BUCKETS,
   RENDER_MAX_INSTANCES,
   RENDER_WEBGL2_TEX_HEIGHT,
   RENDER_WEBGL2_TEX_WIDTH,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 import type { BucketDrawCommand, WasmRenderSyncResult } from './types.js';
 
 /** Instances packed per 2048-texel RGBA32F row (`2048 / 2 texels per record = 1024`). */
 export const INSTANCES_PER_WEBGL2_ROW = RENDER_WEBGL2_TEX_WIDTH >>> 1;
+
+/** Animated VAT records packed per 2048-texel RGBA32F row (`2048 / 1 texel per record = 2048`). */
+export const ANIM_INSTANCES_PER_WEBGL2_ROW = RENDER_WEBGL2_TEX_WIDTH;
+
+/** Height (`20` rows) for a 2048-wide RGBA32F DataTexture holding `RENDER_ANIM_MAX_INSTANCES` (`40,960`). */
+export const RENDER_ANIM_WEBGL2_TEX_HEIGHT = Math.ceil(
+  RENDER_ANIM_MAX_INSTANCES / ANIM_INSTANCES_PER_WEBGL2_ROW,
+);
 
 export interface DualTierGpuTargets {
   readonly isWebGPU: boolean;
   readonly renderer: WebGPURenderer | null;
   readonly ssboAttr: StorageBufferAttribute | null;
   readonly webglDataTex: THREE.DataTexture | null;
+}
+
+export interface DualTierAnimGpuTargets {
+  readonly isWebGPU: boolean;
+  readonly renderer: WebGPURenderer | null;
+  readonly animSsboAttr: StorageBufferAttribute | null;
+  readonly animWebglDataTex: THREE.DataTexture | null;
+}
+
+export interface WasmAnimSyncResult {
+  flags: number;
+  animFirstInstance: number;
+  animInstanceCount: number;
+  clipTableHash: number;
+  heroCount: number;
+  bufferRebound: boolean;
+  uploadedBytes: number;
+  activeWebGL2Rows: number;
+}
+
+export interface RenderHeroSample {
+  posScale: [number, number, number, number];
+  rotQuat: [number, number, number, number];
+  clipPhaseA: number;
+  clipBlendB: number;
+  variation: number;
+  fx: number;
+  entityId: number;
+  archetypeId: number;
+  flags: number;
+}
+
+function uploadWebgl2FloatRows(
+  renderer: WebGPURenderer | null,
+  webglDataTex: THREE.DataTexture,
+  dataF32: Float32Array,
+  activeRows: number,
+  fallbackFullBytes: number,
+): number {
+  const rendererInternal = renderer
+    ? (renderer as unknown as {
+        _textures?: {
+          get?: (tex: THREE.Texture) => { isDefaultTexture?: boolean } | undefined;
+        };
+        backend?: {
+          gl?: WebGL2RenderingContext;
+          state?: {
+            bindTexture?: (
+              webglType: number,
+              webglTexture: WebGLTexture,
+              webglSlot?: number,
+            ) => void;
+            unbindTexture?: () => void;
+            pixelStorei?: (pname: number, param: number | boolean) => void;
+          };
+          get?: (
+            tex: THREE.Texture,
+          ) =>
+            | {
+                textureGPU?: WebGLTexture | null;
+                texture?: WebGLTexture | null;
+              }
+            | undefined;
+        };
+      })
+    : undefined;
+  const backend = rendererInternal?.backend;
+  const gl = backend?.gl;
+  const texProps = backend?.get?.(webglDataTex);
+  const glTex = texProps?.textureGPU ?? texProps?.texture;
+  const isDefaultTexture =
+    rendererInternal?._textures?.get?.(webglDataTex)?.isDefaultTexture === true;
+
+  // Require `version > 0` and non-default texture so we never issue `gl.texSubImage2D`
+  // against Three.js WebGLTextureUtils' unallocated shared 1x1 placeholder texture!
+  if (gl && glTex && webglDataTex.version > 0 && !isDefaultTexture) {
+    if (typeof gl.PIXEL_UNPACK_BUFFER === 'number' && typeof gl.bindBuffer === 'function') {
+      gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+    }
+    if (backend?.state?.bindTexture) {
+      backend.state.bindTexture(gl.TEXTURE_2D, glTex);
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, glTex);
+    }
+
+    const hasStatePixelStore = typeof backend?.state?.pixelStorei === 'function';
+    let prevFlipY: unknown;
+    let prevPremul: unknown;
+    let prevAlign: unknown;
+    let prevRowLen: unknown;
+    let prevSkipPixels: unknown;
+    let prevSkipRows: unknown;
+    const hasGetParam = !hasStatePixelStore && typeof gl.getParameter === 'function';
+
+    if (hasStatePixelStore) {
+      backend!.state!.pixelStorei!(gl.UNPACK_FLIP_Y_WEBGL, false);
+      backend!.state!.pixelStorei!(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      backend!.state!.pixelStorei!(gl.UNPACK_ALIGNMENT, 4);
+      if (typeof gl.UNPACK_ROW_LENGTH === 'number') {
+        backend!.state!.pixelStorei!(gl.UNPACK_ROW_LENGTH, 0);
+      }
+      if (typeof gl.UNPACK_SKIP_PIXELS === 'number') {
+        backend!.state!.pixelStorei!(gl.UNPACK_SKIP_PIXELS, 0);
+      }
+      if (typeof gl.UNPACK_SKIP_ROWS === 'number') {
+        backend!.state!.pixelStorei!(gl.UNPACK_SKIP_ROWS, 0);
+      }
+    } else {
+      if (hasGetParam) {
+        prevFlipY = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
+        prevPremul = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
+        prevAlign = gl.getParameter(gl.UNPACK_ALIGNMENT);
+        if (typeof gl.UNPACK_ROW_LENGTH === 'number') {
+          prevRowLen = gl.getParameter(gl.UNPACK_ROW_LENGTH);
+        }
+        if (typeof gl.UNPACK_SKIP_PIXELS === 'number') {
+          prevSkipPixels = gl.getParameter(gl.UNPACK_SKIP_PIXELS);
+        }
+        if (typeof gl.UNPACK_SKIP_ROWS === 'number') {
+          prevSkipRows = gl.getParameter(gl.UNPACK_SKIP_ROWS);
+        }
+      }
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      if (typeof gl.UNPACK_ROW_LENGTH === 'number') {
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+      }
+      if (typeof gl.UNPACK_SKIP_PIXELS === 'number') {
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+      }
+      if (typeof gl.UNPACK_SKIP_ROWS === 'number') {
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+      }
+    }
+
+    gl.texSubImage2D(
+      gl.TEXTURE_2D,
+      0,
+      0,
+      0,
+      RENDER_WEBGL2_TEX_WIDTH,
+      activeRows,
+      gl.RGBA,
+      gl.FLOAT,
+      dataF32,
+      0,
+    );
+
+    if (!hasStatePixelStore && hasGetParam) {
+      if (prevFlipY !== undefined) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, prevFlipY ? 1 : 0);
+      if (prevPremul !== undefined) {
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, prevPremul ? 1 : 0);
+      }
+      if (typeof prevAlign === 'number') gl.pixelStorei(gl.UNPACK_ALIGNMENT, prevAlign);
+      if (typeof gl.UNPACK_ROW_LENGTH === 'number' && typeof prevRowLen === 'number') {
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, prevRowLen);
+      }
+      if (typeof gl.UNPACK_SKIP_PIXELS === 'number' && typeof prevSkipPixels === 'number') {
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, prevSkipPixels);
+      }
+      if (typeof gl.UNPACK_SKIP_ROWS === 'number' && typeof prevSkipRows === 'number') {
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, prevSkipRows);
+      }
+    }
+    backend?.state?.unbindTexture?.();
+    return activeRows * RENDER_WEBGL2_TEX_WIDTH * 16;
+  }
+
+  webglDataTex.needsUpdate = true;
+  return fallbackFullBytes;
 }
 
 /**
@@ -49,9 +243,34 @@ export class WasmRenderArenaSync {
   private instancesF32: Float32Array | null = null;
   private bucketsU32: Uint32Array | null = null;
 
+  // v0.2 VAT crowd anim + Hero skinning views
+  private cachedAnimBuffer: ArrayBufferLike | null = null;
+  private cachedAnimHeaderByteOffset = -1;
+  private cachedAnimBufByteOffset = -1;
+  private cachedHeroTableByteOffset = -1;
+  private cachedAnimSsboAttr: StorageBufferAttribute | null = null;
+  private cachedAnimWebglDataTex: THREE.DataTexture | null = null;
+
+  private animHeaderU32: Uint32Array | null = null;
+  private animF32: Float32Array | null = null;
+  private heroTableU32: Uint32Array | null = null;
+  private heroTableF32: Float32Array | null = null;
+
+  private readonly animSyncResult: WasmAnimSyncResult = {
+    flags: 0,
+    animFirstInstance: 0,
+    animInstanceCount: 0,
+    clipTableHash: 0,
+    heroCount: 0,
+    bufferRebound: false,
+    uploadedBytes: 0,
+    activeWebGL2Rows: 0,
+  };
+
   private readonly maxInstances: number;
   private readonly maxBuckets: number;
   private rebindCount = 0;
+  private animRebindCount = 0;
 
   private readonly syncResult: WasmRenderSyncResult = {
     frameIndex: 0,
@@ -83,6 +302,10 @@ export class WasmRenderArenaSync {
     return this.rebindCount;
   }
 
+  public get totalAnimRebinds(): number {
+    return this.animRebindCount;
+  }
+
   public get currentInstancesView(): Float32Array | null {
     return this.instancesF32;
   }
@@ -91,13 +314,19 @@ export class WasmRenderArenaSync {
     return this.bucketsU32;
   }
 
+  public get currentAnimView(): Float32Array | null {
+    return this.animF32;
+  }
+
   /**
    * Resets cached GPU target bindings (e.g. after WebGL context loss/restoration or target recreation)
-   * so the next `sync()` rebinds linear memory views and forces full initial texture allocation.
+   * so the next `sync()` / `syncAnim()` rebinds linear memory views and forces full initial texture allocation.
    */
   public resetGpuTargets(): void {
     this.cachedSsboAttr = null;
     this.cachedWebglDataTex = null;
+    this.cachedAnimSsboAttr = null;
+    this.cachedAnimWebglDataTex = null;
   }
 
   /**
@@ -256,143 +485,13 @@ export class WasmRenderArenaSync {
           maxRows,
           Math.ceil(visibleCount / INSTANCES_PER_WEBGL2_ROW),
         );
-
-        const rendererInternal = targets.renderer
-          ? (targets.renderer as unknown as {
-              _textures?: {
-                get?: (tex: THREE.Texture) => { isDefaultTexture?: boolean } | undefined;
-              };
-              backend?: {
-                gl?: WebGL2RenderingContext;
-                state?: {
-                  bindTexture?: (
-                    webglType: number,
-                    webglTexture: WebGLTexture,
-                    webglSlot?: number,
-                  ) => void;
-                  unbindTexture?: () => void;
-                  pixelStorei?: (pname: number, param: number | boolean) => void;
-                };
-                get?: (
-                  tex: THREE.Texture,
-                ) =>
-                  | {
-                      textureGPU?: WebGLTexture | null;
-                      texture?: WebGLTexture | null;
-                    }
-                  | undefined;
-              };
-            })
-          : undefined;
-        const backend = rendererInternal?.backend;
-        const gl = backend?.gl;
-        const texProps = backend?.get?.(targets.webglDataTex);
-        const glTex = texProps?.textureGPU ?? texProps?.texture;
-        const isDefaultTexture =
-          rendererInternal?._textures?.get?.(targets.webglDataTex)?.isDefaultTexture === true;
-
-        // Require `version > 0` and non-default texture so we never issue `gl.texSubImage2D`
-        // against Three.js WebGLTextureUtils' unallocated shared 1x1 placeholder texture!
-        if (gl && glTex && targets.webglDataTex.version > 0 && !isDefaultTexture) {
-          if (
-            typeof gl.PIXEL_UNPACK_BUFFER === 'number' &&
-            typeof gl.bindBuffer === 'function'
-          ) {
-            gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
-          }
-          if (backend?.state?.bindTexture) {
-            backend.state.bindTexture(gl.TEXTURE_2D, glTex);
-          } else {
-            gl.bindTexture(gl.TEXTURE_2D, glTex);
-          }
-
-          const hasStatePixelStore = typeof backend?.state?.pixelStorei === 'function';
-          let prevFlipY: unknown;
-          let prevPremul: unknown;
-          let prevAlign: unknown;
-          let prevRowLen: unknown;
-          let prevSkipPixels: unknown;
-          let prevSkipRows: unknown;
-          const hasGetParam = !hasStatePixelStore && typeof gl.getParameter === 'function';
-
-          if (hasStatePixelStore) {
-            backend!.state!.pixelStorei!(gl.UNPACK_FLIP_Y_WEBGL, false);
-            backend!.state!.pixelStorei!(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-            backend!.state!.pixelStorei!(gl.UNPACK_ALIGNMENT, 4);
-            if (typeof gl.UNPACK_ROW_LENGTH === 'number') {
-              backend!.state!.pixelStorei!(gl.UNPACK_ROW_LENGTH, 0);
-            }
-            if (typeof gl.UNPACK_SKIP_PIXELS === 'number') {
-              backend!.state!.pixelStorei!(gl.UNPACK_SKIP_PIXELS, 0);
-            }
-            if (typeof gl.UNPACK_SKIP_ROWS === 'number') {
-              backend!.state!.pixelStorei!(gl.UNPACK_SKIP_ROWS, 0);
-            }
-          } else {
-            if (hasGetParam) {
-              prevFlipY = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
-              prevPremul = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
-              prevAlign = gl.getParameter(gl.UNPACK_ALIGNMENT);
-              if (typeof gl.UNPACK_ROW_LENGTH === 'number') {
-                prevRowLen = gl.getParameter(gl.UNPACK_ROW_LENGTH);
-              }
-              if (typeof gl.UNPACK_SKIP_PIXELS === 'number') {
-                prevSkipPixels = gl.getParameter(gl.UNPACK_SKIP_PIXELS);
-              }
-              if (typeof gl.UNPACK_SKIP_ROWS === 'number') {
-                prevSkipRows = gl.getParameter(gl.UNPACK_SKIP_ROWS);
-              }
-            }
-            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-            gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-            if (typeof gl.UNPACK_ROW_LENGTH === 'number') {
-              gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
-            }
-            if (typeof gl.UNPACK_SKIP_PIXELS === 'number') {
-              gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
-            }
-            if (typeof gl.UNPACK_SKIP_ROWS === 'number') {
-              gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
-            }
-          }
-
-          gl.texSubImage2D(
-            gl.TEXTURE_2D,
-            0,
-            0,
-            0,
-            RENDER_WEBGL2_TEX_WIDTH,
-            activeRows,
-            gl.RGBA,
-            gl.FLOAT,
-            this.instancesF32,
-            0,
-          );
-
-          if (!hasStatePixelStore && hasGetParam) {
-            if (prevFlipY !== undefined) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, prevFlipY ? 1 : 0);
-            if (prevPremul !== undefined) {
-              gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, prevPremul ? 1 : 0);
-            }
-            if (typeof prevAlign === 'number') gl.pixelStorei(gl.UNPACK_ALIGNMENT, prevAlign);
-            if (typeof gl.UNPACK_ROW_LENGTH === 'number' && typeof prevRowLen === 'number') {
-              gl.pixelStorei(gl.UNPACK_ROW_LENGTH, prevRowLen);
-            }
-            if (typeof gl.UNPACK_SKIP_PIXELS === 'number' && typeof prevSkipPixels === 'number') {
-              gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, prevSkipPixels);
-            }
-            if (typeof gl.UNPACK_SKIP_ROWS === 'number' && typeof prevSkipRows === 'number') {
-              gl.pixelStorei(gl.UNPACK_SKIP_ROWS, prevSkipRows);
-            }
-          }
-          backend?.state?.unbindTexture?.();
-          uploadedBytes = activeRows * RENDER_WEBGL2_TEX_WIDTH * 16;
-        } else {
-          // Initial frame before WebGLBackend creates the underlying WebGLTexture handle
-          targets.webglDataTex.needsUpdate = true;
-          uploadedBytes = this.maxInstances * RENDER_INSTANCE_RECORD_BYTES;
-        }
+        uploadedBytes = uploadWebgl2FloatRows(
+          targets.renderer,
+          targets.webglDataTex,
+          this.instancesF32,
+          activeRows,
+          this.maxInstances * RENDER_INSTANCE_RECORD_BYTES,
+        );
       }
     }
 
@@ -482,5 +581,250 @@ export class WasmRenderArenaSync {
     }
     camera.updateMatrixWorld(true);
     return projectionChanged;
+  }
+
+  /**
+   * Synchronizes the v0.2 `RenderAnimHeader`, `[RenderAnimRecord; 40960]`, and `RenderHeroTable`
+   * streams from Wasm linear memory to WebGPU SSBO / WebGL 2 RGBA32F `DataTexture`.
+   * Rebinds cleanly on `wasm.memory.grow()` detachment with zero steady-state allocations.
+   */
+  public syncAnim(
+    wasmMemory: WebAssembly.Memory,
+    animHeaderByteOffset: number,
+    targets: DualTierAnimGpuTargets,
+  ): WasmAnimSyncResult {
+    const rawBuf = wasmMemory.buffer;
+    if (animHeaderByteOffset < 0 || animHeaderByteOffset % RENDER_ANIM_HEADER_ALIGN !== 0) {
+      throw new RangeError(
+        `RenderAnimHeader offset (${animHeaderByteOffset}) must be ${RENDER_ANIM_HEADER_ALIGN}-byte aligned`,
+      );
+    }
+    if (animHeaderByteOffset + RENDER_ANIM_HEADER_BYTES > rawBuf.byteLength) {
+      throw new RangeError(
+        `RenderAnimHeader offset (${animHeaderByteOffset}) exceeds Wasm memory (${rawBuf.byteLength} B)`,
+      );
+    }
+
+    let bufferRebound = false;
+    if (
+      this.cachedAnimBuffer !== rawBuf ||
+      this.cachedAnimHeaderByteOffset !== animHeaderByteOffset ||
+      this.animHeaderU32 === null ||
+      this.animHeaderU32.byteLength === 0
+    ) {
+      this.cachedAnimBuffer = rawBuf;
+      this.cachedAnimHeaderByteOffset = animHeaderByteOffset;
+      this.animHeaderU32 = new Uint32Array(
+        rawBuf,
+        animHeaderByteOffset,
+        RENDER_ANIM_HEADER_BYTES >>> 2,
+      );
+      this.animF32 = null;
+      this.heroTableU32 = null;
+      this.heroTableF32 = null;
+      bufferRebound = true;
+    }
+
+    const hdr = this.animHeaderU32;
+    const magic = hdr[RENDER_ANIM_HEADER_BYTE_OFFSETS.magic >>> 2] ?? 0;
+    if (magic !== RENDER_ANIM_MAGIC) {
+      throw new Error(
+        `Invalid RenderAnimHeader magic: expected 0x${RENDER_ANIM_MAGIC.toString(16)}, got 0x${magic.toString(16)}`,
+      );
+    }
+
+    const flags = hdr[RENDER_ANIM_HEADER_BYTE_OFFSETS.flags >>> 2] ?? 0;
+    const animBufByteOffset =
+      hdr[RENDER_ANIM_HEADER_BYTE_OFFSETS.animBufByteOffset >>> 2] ?? 0;
+    const animFirstInstance =
+      hdr[RENDER_ANIM_HEADER_BYTE_OFFSETS.animFirstInstance >>> 2] ?? 0;
+    const rawAnimCount =
+      hdr[RENDER_ANIM_HEADER_BYTE_OFFSETS.animInstanceCount >>> 2] ?? 0;
+    const clipTableHash =
+      hdr[RENDER_ANIM_HEADER_BYTE_OFFSETS.clipTableHash >>> 2] ?? 0;
+    const heroTableByteOffset =
+      hdr[RENDER_ANIM_HEADER_BYTE_OFFSETS.heroTableByteOffset >>> 2] ?? 0;
+    const rawHeroCount = hdr[RENDER_ANIM_HEADER_BYTE_OFFSETS.heroCount >>> 2] ?? 0;
+
+    const animInstanceCount = Math.min(rawAnimCount, RENDER_ANIM_MAX_INSTANCES);
+
+    if (animBufByteOffset % RENDER_ANIM_RECORD_ALIGN !== 0) {
+      throw new RangeError(
+        `anim_buf_byte_offset (${animBufByteOffset}) violates ${RENDER_ANIM_RECORD_ALIGN}-byte alignment`,
+      );
+    }
+    const maxAnimBytes = RENDER_ANIM_MAX_INSTANCES * RENDER_ANIM_RECORD_BYTES;
+    if (animBufByteOffset + maxAnimBytes > rawBuf.byteLength) {
+      throw new RangeError(
+        `Anim arena [${animBufByteOffset}..${animBufByteOffset + maxAnimBytes}) exceeds Wasm memory (${rawBuf.byteLength} B)`,
+      );
+    }
+
+    if (
+      this.animF32 === null ||
+      this.animF32.buffer !== rawBuf ||
+      this.animF32.byteLength === 0 ||
+      this.cachedAnimBufByteOffset !== animBufByteOffset ||
+      this.cachedAnimSsboAttr !== targets.animSsboAttr ||
+      this.cachedAnimWebglDataTex !== targets.animWebglDataTex
+    ) {
+      this.cachedAnimBufByteOffset = animBufByteOffset;
+      this.cachedAnimSsboAttr = targets.animSsboAttr;
+      this.cachedAnimWebglDataTex = targets.animWebglDataTex;
+      this.animF32 = new Float32Array(
+        rawBuf,
+        animBufByteOffset,
+        RENDER_ANIM_MAX_INSTANCES * RENDER_ANIM_RECORD_FLOATS,
+      );
+      if (targets.animSsboAttr !== null) {
+        targets.animSsboAttr.array = this.animF32;
+        (targets.animSsboAttr as { count: number }).count =
+          this.animF32.length / targets.animSsboAttr.itemSize;
+      }
+      if (targets.animWebglDataTex !== null) {
+        targets.animWebglDataTex.image.data = this.animF32;
+      }
+      bufferRebound = true;
+    }
+
+    let heroCount = 0;
+    if (heroTableByteOffset !== 0) {
+      if (heroTableByteOffset % RENDER_HERO_TABLE_ALIGN !== 0) {
+        throw new RangeError(
+          `hero_table_byte_offset (${heroTableByteOffset}) violates ${RENDER_HERO_TABLE_ALIGN}-byte alignment`,
+        );
+      }
+      if (heroTableByteOffset + RENDER_HERO_TABLE_BYTES > rawBuf.byteLength) {
+        throw new RangeError(
+          `RenderHeroTable [${heroTableByteOffset}..${heroTableByteOffset + RENDER_HERO_TABLE_BYTES}) exceeds Wasm memory`,
+        );
+      }
+      if (
+        this.heroTableU32 === null ||
+        this.heroTableF32 === null ||
+        this.heroTableU32.buffer !== rawBuf ||
+        this.heroTableU32.byteLength === 0 ||
+        this.cachedHeroTableByteOffset !== heroTableByteOffset
+      ) {
+        this.cachedHeroTableByteOffset = heroTableByteOffset;
+        const words = RENDER_HERO_TABLE_BYTES >>> 2;
+        this.heroTableU32 = new Uint32Array(rawBuf, heroTableByteOffset, words);
+        this.heroTableF32 = new Float32Array(rawBuf, heroTableByteOffset, words);
+        bufferRebound = true;
+      }
+      const heroMagic = this.heroTableU32[RENDER_HERO_TABLE_BYTE_OFFSETS.magic >>> 2] ?? 0;
+      if (heroMagic !== RENDER_HERO_TABLE_MAGIC) {
+        throw new Error(
+          `Invalid RenderHeroTable magic: expected 0x${RENDER_HERO_TABLE_MAGIC.toString(16)}, got 0x${heroMagic.toString(16)}`,
+        );
+      }
+      const tableHeroCount =
+        this.heroTableU32[RENDER_HERO_TABLE_BYTE_OFFSETS.count >>> 2] ?? 0;
+      heroCount = Math.min(rawHeroCount, tableHeroCount, RENDER_HERO_MAX_COUNT);
+    } else {
+      this.cachedHeroTableByteOffset = 0;
+      this.heroTableU32 = null;
+      this.heroTableF32 = null;
+    }
+
+    if (bufferRebound) {
+      this.animRebindCount += 1;
+    }
+
+    let uploadedBytes = 0;
+    let activeRows = 0;
+
+    if (animInstanceCount > 0) {
+      if (targets.isWebGPU && targets.animSsboAttr !== null) {
+        if (targets.animSsboAttr.array.byteLength < maxAnimBytes) {
+          throw new RangeError(
+            `WebGPU anim SSBO (${targets.animSsboAttr.array.byteLength} B) < required ${maxAnimBytes} B`,
+          );
+        }
+        targets.animSsboAttr.clearUpdateRanges();
+        targets.animSsboAttr.addUpdateRange(
+          0,
+          animInstanceCount * RENDER_ANIM_RECORD_FLOATS,
+        );
+        targets.animSsboAttr.needsUpdate = true;
+        uploadedBytes = animInstanceCount * RENDER_ANIM_RECORD_BYTES;
+      } else if (targets.animWebglDataTex !== null) {
+        activeRows = Math.min(
+          RENDER_ANIM_WEBGL2_TEX_HEIGHT,
+          Math.ceil(animInstanceCount / ANIM_INSTANCES_PER_WEBGL2_ROW),
+        );
+        uploadedBytes = uploadWebgl2FloatRows(
+          targets.renderer,
+          targets.animWebglDataTex,
+          this.animF32,
+          activeRows,
+          maxAnimBytes,
+        );
+      }
+    }
+
+    const out = this.animSyncResult;
+    out.flags = flags;
+    out.animFirstInstance = animFirstInstance;
+    out.animInstanceCount = animInstanceCount;
+    out.clipTableHash = clipTableHash;
+    out.heroCount = heroCount;
+    out.bufferRebound = bufferRebound;
+    out.uploadedBytes = uploadedBytes;
+    out.activeWebGL2Rows = activeRows;
+    return out;
+  }
+
+  /**
+   * Zero-GC readback of hero `index` from the active `RenderHeroTable` into caller-owned `out`.
+   */
+  public readHero(index: number, out: RenderHeroSample): RenderHeroSample {
+    const u32 = this.heroTableU32;
+    const f32 = this.heroTableF32;
+    if (!u32 || !f32 || index < 0 || index >= this.animSyncResult.heroCount) {
+      out.posScale[0] = 0;
+      out.posScale[1] = 0;
+      out.posScale[2] = 0;
+      out.posScale[3] = 1;
+      out.rotQuat[0] = 0;
+      out.rotQuat[1] = 0;
+      out.rotQuat[2] = 0;
+      out.rotQuat[3] = 1;
+      out.clipPhaseA = 0;
+      out.clipBlendB = 0;
+      out.variation = 0;
+      out.fx = 0;
+      out.entityId = 0;
+      out.archetypeId = 0;
+      out.flags = 0;
+      return out;
+    }
+
+    const baseWord =
+      (RENDER_HERO_TABLE_BYTE_OFFSETS.heroes + index * RENDER_HERO_RECORD_BYTES) >>> 2;
+    const posOff = baseWord + (RENDER_HERO_RECORD_BYTE_OFFSETS.posScale >>> 2);
+    const rotOff = baseWord + (RENDER_HERO_RECORD_BYTE_OFFSETS.rotQuat >>> 2);
+    const animOff = baseWord + (RENDER_HERO_RECORD_BYTE_OFFSETS.anim >>> 2);
+
+    out.posScale[0] = f32[posOff] ?? 0;
+    out.posScale[1] = f32[posOff + 1] ?? 0;
+    out.posScale[2] = f32[posOff + 2] ?? 0;
+    out.posScale[3] = f32[posOff + 3] ?? 1;
+
+    out.rotQuat[0] = f32[rotOff] ?? 0;
+    out.rotQuat[1] = f32[rotOff + 1] ?? 0;
+    out.rotQuat[2] = f32[rotOff + 2] ?? 0;
+    out.rotQuat[3] = f32[rotOff + 3] ?? 1;
+
+    out.clipPhaseA = f32[animOff] ?? 0;
+    out.clipBlendB = f32[animOff + 1] ?? 0;
+    out.variation = f32[animOff + 2] ?? 0;
+    out.fx = f32[animOff + 3] ?? 0;
+
+    out.entityId = u32[baseWord + (RENDER_HERO_RECORD_BYTE_OFFSETS.entityId >>> 2)] ?? 0;
+    out.archetypeId =
+      u32[baseWord + (RENDER_HERO_RECORD_BYTE_OFFSETS.archetypeId >>> 2)] ?? 0;
+    out.flags = u32[baseWord + (RENDER_HERO_RECORD_BYTE_OFFSETS.flags >>> 2)] ?? 0;
+    return out;
   }
 }

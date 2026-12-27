@@ -1,0 +1,167 @@
+import { SabSpscAudioTransport } from '@gerry-engine/audio-host';
+import { SabAtomicInputTransport } from '@gerry-engine/platform-input';
+import {
+  EngineRuntimeCore,
+  type WorkerIncomingMessage,
+  type WorkerOutgoingMessage,
+} from '@gerry-engine/runtime';
+import { createGameplayHost } from './host';
+import type { GameDefinition, GameManifest } from './types';
+
+interface WorkerScopeLike {
+  onmessage: ((event: MessageEvent<WorkerIncomingMessage>) => void) | null;
+  postMessage(message: WorkerOutgoingMessage | Record<string, unknown>, transfer?: Transferable[]): void;
+}
+
+/**
+ * Installs the Mode A Dedicated Engine Worker message loop and hosts `game.setup` + per-frame
+ * behaviors directly on the sim worker thread with zero-copy Wasm linear memory access.
+ */
+export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>): void {
+  const workerSelf = globalThis as unknown as WorkerScopeLike;
+  let core: EngineRuntimeCore | null = null;
+  let sessionGeneration = 0;
+  let messageQueue: Promise<void> = Promise.resolve();
+
+  const handleMessage = async (
+    msg: WorkerIncomingMessage,
+    enqueuedGeneration: number,
+  ): Promise<void> => {
+    try {
+      switch (msg.type) {
+        case 'INIT': {
+          if (enqueuedGeneration !== sessionGeneration) return;
+          if (core) {
+            await core.dispose();
+            core = null;
+          }
+
+          const inputTransport = new SabAtomicInputTransport(msg.inputSab);
+          const audioTransport = new SabSpscAudioTransport(msg.audioRingSab ?? undefined);
+          const gameHost = createGameplayHost(game, {
+            onUiEvent: (kind, payload) => {
+              workerSelf.postMessage({ type: 'UI_EVENT', kind, payload });
+            },
+          });
+
+          const nextCore = new EngineRuntimeCore({
+            canvas: msg.canvas,
+            width: msg.width,
+            height: msg.height,
+            pixelRatio: msg.pixelRatio,
+            inputTransport,
+            audioTransport,
+            hostMode: 'worker-sab',
+            simWasmBaseUrl: msg.simWasmBaseUrl,
+            forceSimd128: msg.forceSimd128,
+            forceWebGL: msg.forceWebGL,
+            quality: msg.quality,
+            enablePostProcessing: msg.enablePostProcessing,
+            enableHud: msg.enableHud,
+            audioSuspended: msg.audioSuspended,
+            sceneUrl: msg.sceneUrl,
+            sceneGcolBytes: msg.sceneGcolBytes,
+            useConfiguredInit: msg.useConfiguredInit ?? true,
+            collisionDebug: msg.collisionDebug,
+            navDebug: msg.navDebug,
+            gameHost,
+            onUiStateSnapshot: (slots) => {
+              workerSelf.postMessage({ type: 'UI_STATE', slots }, [slots.buffer]);
+            },
+            onRuntimeError: (err) => {
+              const message =
+                err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
+              workerSelf.postMessage({ type: 'ERROR', message });
+            },
+          });
+
+          const backend = await nextCore.init();
+          if (enqueuedGeneration !== sessionGeneration) {
+            await nextCore.dispose();
+            return;
+          }
+
+          core = nextCore;
+          core.startLoop();
+
+          workerSelf.postMessage({
+            type: 'READY',
+            backend,
+            simdTier: core.simdTier,
+            hostMode: 'worker-sab',
+            metrics: core.getMetricsSnapshot(),
+          });
+          break;
+        }
+
+        case 'AUDIO_SUSPENDED':
+          core?.setAudioSuspended(msg.suspended);
+          break;
+        case 'RESIZE':
+          core?.resize(msg.width, msg.height, msg.pixelRatio);
+          break;
+        case 'PAUSE':
+          core?.setPaused(msg.paused);
+          break;
+        case 'VISIBILITY':
+          core?.setVisibilityHidden(msg.hidden);
+          break;
+        case 'SET_BUS_GAIN':
+          core?.setBusGain(msg.busId, msg.linearGain);
+          break;
+        case 'SET_COLLISION_DEBUG':
+          core?.setCollisionDebug(msg.enabled);
+          break;
+        case 'SET_NAV_DEBUG':
+          core?.setNavDebug(msg.enabled);
+          break;
+        case 'TOGGLE_HUD':
+          if (core) {
+            if (msg.enabled === undefined) core.toggleHud();
+            else core.setHudEnabled(msg.enabled);
+          }
+          break;
+        case 'REQUEST_METRICS':
+          if (core) {
+            workerSelf.postMessage({
+              type: 'METRICS',
+              requestId: msg.requestId,
+              metrics: core.getMetricsSnapshot(),
+            });
+          } else {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Gameplay worker runtime core is not initialized or already disposed',
+            });
+          }
+          break;
+        case 'DISPOSE':
+          if (core) {
+            await core.dispose();
+            core = null;
+          }
+          workerSelf.postMessage({ type: 'DISPOSED' });
+          break;
+      }
+    } catch (err) {
+      const message = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
+      const requestId =
+        msg.type === 'REQUEST_METRICS' || msg.type === 'PROBE_ASSET_STREAMING'
+          ? msg.requestId
+          : undefined;
+      workerSelf.postMessage(
+        requestId !== undefined ? { type: 'ERROR', requestId, message } : { type: 'ERROR', message },
+      );
+    }
+  };
+
+  workerSelf.onmessage = (event: MessageEvent<WorkerIncomingMessage>): void => {
+    const msg = event.data;
+    if (msg.type === 'INIT' || msg.type === 'DISPOSE') {
+      sessionGeneration += 1;
+    }
+    const gen = sessionGeneration;
+    messageQueue = messageQueue.then(() => handleMessage(msg, gen));
+  };
+}

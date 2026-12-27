@@ -1,4 +1,4 @@
-import { INPUT_STATUS_WEBHID_ACTIVE } from '@3engine/abi';
+import { INPUT_STATUS_WEBHID_ACTIVE } from '@gerry-engine/abi';
 import type { InputTransport } from './transport';
 
 export const SONY_VENDOR_ID = 0x054c;

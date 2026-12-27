@@ -1,7 +1,6 @@
 {
-  "name": "@3engine/audio-host",
-  "version": "0.1.0",
-  "private": true,
+  "name": "@gerry-engine/audio-host",
+  "version": "0.2.0",
   "license": "Apache-2.0 OR MIT",
   "description": "Gerry Engine zero-GC AudioWorklet host, lock-free SAB SPSC & mobile-ready transferable pool transports, and chunked PCM bank uploader.",
   "repository": {
@@ -14,16 +13,44 @@
     "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
   },
   "type": "module",
+  "sideEffects": [
+    "./src/worklet-entry.ts",
+    "./dist/worklet-entry.js"
+  ],
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./worklet-entry": "./src/worklet-entry.ts"
   },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      },
+      "./worklet-entry": {
+        "types": "./dist/worklet-entry.d.ts",
+        "import": "./dist/worklet-entry.js"
+      },
+      "./wasm/gerry_audio_dsp.wasm": "./dist/gerry_audio_dsp.wasm",
+      "./wasm/gerry_audio_dsp.lite.wasm": "./dist/gerry_audio_dsp.lite.wasm"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md"
+  ],
   "scripts": {
+    "build": "node scripts/build.mjs",
     "test": "vitest run --root ../.. packages/audio-host/tests",
     "typecheck": "tsc -b"
-  },
-  "dependencies": {
-    "@3engine/abi": "workspace:*"
   }
 }

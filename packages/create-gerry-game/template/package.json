@@ -1,0 +1,42 @@
+{
+  "name": "{{PROJECT_NAME}}",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
+  "scripts": {
+    "predev": "gerry wasm ensure",
+    "prebuild": "gerry wasm ensure",
+    "pretest:e2e": "gerry wasm ensure",
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test:e2e": "playwright test",
+    "wasm:ensure": "gerry wasm ensure",
+    "wasm:verify": "gerry wasm verify --attestation",
+    "upgrade": "gerry upgrade",
+    "doctor": "gerry doctor"
+  },
+  "dependencies": {
+    "@gerry-engine/abi": "{{ENGINE_VERSION}}",
+    "@gerry-engine/audio-host": "{{ENGINE_VERSION}}",
+    "@gerry-engine/gameplay": "{{ENGINE_VERSION}}",
+    "@gerry-engine/platform-input": "{{ENGINE_VERSION}}",
+    "@gerry-engine/renderer-webgpu": "{{ENGINE_VERSION}}",
+    "@gerry-engine/runtime": "{{ENGINE_VERSION}}",
+    "@gerry-engine/ui-layer": "{{ENGINE_VERSION}}",
+    "three": "0.188.0"
+  },
+  "devDependencies": {
+    "@gerry-engine/cli": "{{ENGINE_VERSION}}",
+    "@gerry-engine/vite-plugin": "{{ENGINE_VERSION}}",
+    "@playwright/test": "1.66.1",
+    "@types/three": "0.188.0",
+    "@webgpu/types": "0.1.74",
+    "typescript": "5.8.3",
+    "vite": "8.4.6"
+  }
+}

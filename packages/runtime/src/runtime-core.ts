@@ -1,0 +1,1152 @@
+import {
+  GAME_UI_SLOTS,
+  GERRY_ABI_VERSION,
+  GcolStatus,
+  INPUT_FRAME_STATE_BYTES,
+  NAV_INFO_BYTE_OFFSETS,
+  NAV_INFO_BYTES,
+  NAV_INFO_MAGIC,
+  NAV_STATS_BYTE_OFFSETS,
+  NAV_STATS_BYTES,
+  NavDebugLayer,
+  RENDER_ANIM_HEADER_BYTE_OFFSETS,
+  RENDER_ANIM_HEADER_BYTES,
+  RENDER_ANIM_MAGIC,
+  SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS,
+  SIM_FEATURE_TABLE_ENTRY_BYTES,
+  SIM_FEATURE_TABLE_MAX_ENTRIES,
+  SLICE_STATE_HEADER_BYTE_OFFSETS,
+  SLICE_STATE_HEADER_BYTES,
+  SLICE_STATE_MAGIC,
+  SimFeatureId,
+  supportsWasmRelaxedSimd,
+  supportsWasmSimd128,
+} from '@gerry-engine/abi';
+import {
+  type AudioCommandTransport,
+  AudioPacketScratchEncoder,
+  createEmptyAudioTelemetry,
+} from '@gerry-engine/audio-host';
+import type { InputTransport } from '@gerry-engine/platform-input';
+import {
+  EngineRenderer,
+  type HudTelemetrySnapshot,
+  type NavInfoSnapshot,
+  type RenderBackendKind,
+} from '@gerry-engine/renderer-webgpu';
+import type {
+  AssetStreamingProbeRequest,
+  AssetStreamingProbeResult,
+  EngineGameBridgeApi,
+  EngineGameHostContext,
+  EngineHostMode,
+  EngineNavApi,
+  EngineNavStatsSnapshot,
+  EngineRuntimeCoreOptions,
+  EngineRuntimeMetrics,
+  EngineSimdTier,
+  EngineSliceStateSnapshot,
+  SimFeatureEntry,
+  SimWasmExports,
+} from './types';
+
+const SAMPLE_RING_CAPACITY = 512;
+
+function computePercentileFromRing(
+  ring: Float32Array,
+  validCount: number,
+  percentile: number,
+): number {
+  const n = Math.min(validCount, ring.length);
+  if (n <= 0) return 0;
+  const sorted = Array.from(ring.subarray(0, n)).sort((a, b) => a - b);
+  const idx = Math.min(n - 1, Math.max(0, Math.floor(percentile * (n - 1))));
+  return sorted[idx] ?? 0;
+}
+
+async function instantiateSimWasm(
+  url: string,
+  bytesOverride?: BufferSource,
+): Promise<SimWasmExports> {
+  if (bytesOverride) {
+    const res = await WebAssembly.instantiate(bytesOverride, {});
+    return res.instance.exports as unknown as SimWasmExports;
+  }
+
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(
+      `Failed to fetch simulation Wasm ${url}: HTTP ${resp.status}${resp.statusText ? ` ${resp.statusText}` : ''}`,
+    );
+  }
+
+  const contentType = (resp.headers?.get('content-type') ?? '').toLowerCase();
+  if (
+    typeof WebAssembly.instantiateStreaming === 'function' &&
+    contentType.includes('application/wasm')
+  ) {
+    const streamResp = typeof resp.clone === 'function' ? resp.clone() : null;
+    if (streamResp) {
+      try {
+        const res = await WebAssembly.instantiateStreaming(streamResp, {});
+        void resp.body?.cancel?.().catch(() => {});
+        return res.instance.exports as unknown as SimWasmExports;
+      } catch {
+        // Fallback to ArrayBuffer instantiation reusing the single already-fetched Response
+      }
+    }
+  }
+
+  const bytes = await resp.arrayBuffer();
+  const res = await WebAssembly.instantiate(bytes, {});
+  return res.instance.exports as unknown as SimWasmExports;
+}
+
+/**
+ * Isometric Engine Execution Core (`EngineRuntimeCore`).
+ *
+ * ZERO `window` or `document` dependencies: runs identically inside `engine.worker.ts` on an
+ * `OffscreenCanvas` (Mode A `crossOriginIsolated === true`) AND directly on the Main Thread
+ * `HTMLCanvasElement` (Mode B fallback when `SharedArrayBuffer` / COOP-COEP is absent).
+ */
+export class EngineRuntimeCore {
+  public readonly renderer: EngineRenderer;
+  public readonly inputTransport: InputTransport;
+  public readonly audioTransport: AudioCommandTransport;
+  public readonly hostMode: EngineHostMode;
+  private _simdTier: EngineSimdTier;
+
+  private readonly options: EngineRuntimeCoreOptions;
+  private readonly audioEncoder = new AudioPacketScratchEncoder();
+  private readonly audioTelemetry = createEmptyAudioTelemetry();
+
+  private simExports: SimWasmExports | null = null;
+  private abiVersion = GERRY_ABI_VERSION;
+  private readonly featureTable = new Map<number, SimFeatureEntry>();
+  private gameContext: EngineGameHostContext | null = null;
+  private readonly uiStateScratch = new Float32Array(GAME_UI_SLOTS);
+  private lastUiEmitMs = -1;
+  private lastWasmBuffer: ArrayBufferLike | null = null;
+  private lastWasmBytes = 0;
+  private cachedMagicBuffer: ArrayBufferLike | null = null;
+  private cachedMagicDv: DataView | null = null;
+  private memoryGrowCount = 0;
+
+  private rafHandle: number | null = null;
+  private loopTickFn: ((nowMs: number) => void) | null = null;
+  private running = false;
+  private paused = false;
+  private hidden = false;
+  private hudEnabled = true;
+  private needsStaticRenderWhilePaused = false;
+  private needsPausedFrustumRecull = false;
+  private pendingResize: { width: number; height: number; pixelRatio: number } | null = null;
+  private lastFrameTimestampMs: number | null = null;
+  private hasFpsSample = false;
+  private smoothedFps = 60;
+  private lastFrameTimeMs = 16.67;
+  private lastSimStepMs = 0;
+  private lastGpuEncodeMs = 0;
+  private lastUploadBytes = 0;
+  private emittedAudioPacketsTotal = 0;
+  private renderedFrameCount = 0;
+  private nextNavStampId = 1;
+
+  // Pre-allocated zero-GC telemetry rings for odd (60Hz tick+cull) and even (interp+cull) frames
+  private readonly oddSimStepRing = new Float32Array(SAMPLE_RING_CAPACITY);
+  private oddSimStepCount = 0;
+  private readonly evenInterpRing = new Float32Array(SAMPLE_RING_CAPACITY);
+  private evenInterpCount = 0;
+
+  // Pre-allocated HUD telemetry object mutated in-place every frame (0 heap allocations)
+  private readonly hudTelemetry: HudTelemetrySnapshot;
+  private lastCameraPos: [number, number, number] = [0, 7.5, 30];
+  private lastCameraQuat: [number, number, number, number] = [0, 0, 0, 1];
+
+  public constructor(options: EngineRuntimeCoreOptions) {
+    this.options = options;
+    this.inputTransport = options.inputTransport;
+    this.audioTransport = options.audioTransport;
+    this.hostMode = options.hostMode;
+    this.hudEnabled = options.enableHud ?? true;
+    if (options.audioSuspended !== undefined) {
+      this.audioTransport.setSuspended?.(options.audioSuspended);
+    }
+
+    const useRelaxed = !options.forceSimd128 && supportsWasmRelaxedSimd();
+    this._simdTier = useRelaxed ? 'relaxed-simd' : 'simd128';
+
+    this.renderer = new EngineRenderer({
+      canvas: options.canvas,
+      width: options.width,
+      height: options.height,
+      pixelRatio: options.pixelRatio ?? 1,
+      forceWebGL: options.forceWebGL ?? false,
+      quality: options.quality ?? 'competitive-120hz',
+      enablePostProcessing: options.enablePostProcessing ?? true,
+      enableHud: options.enableHud ?? true,
+      buildDefaultStaticArena: false, // Built directly from Wasm static collider table below!
+      onDeviceLost: (info) => {
+        this.stopLoop();
+        const recoveryHint = info.recoverable
+          ? ' — reload to re-initialize GPU context'
+          : ' — GPU device destroyed';
+        this.reportRuntimeError(
+          new Error(
+            `GPU device lost (${info.api}): ${info.message}${info.reason ? ` [reason: ${info.reason}]` : ''}${recoveryHint}`,
+          ),
+        );
+      },
+      onContextRestored: (info) => {
+        if (info.requiresReinit) {
+          this.stopLoop();
+          this.reportRuntimeError(
+            new Error(
+              `GPU context restored (${info.api}) — reload to re-initialize rendering pipeline`,
+            ),
+          );
+        }
+      },
+      onError: (info) => {
+        this.reportRuntimeError(
+          new Error(`Uncaptured GPU ${info.type} (${info.api}): ${info.message}`),
+        );
+      },
+    });
+
+    this.hudTelemetry = {
+      fps: 60,
+      frameTimeMs: 16.67,
+      simTimeMs: 0,
+      gpuEncodeMs: 0,
+      backend: 'webgpu',
+      runtimeMode: options.hostMode,
+      totalEntities: 0,
+      visibleInstances: 0,
+      activeBuckets: 0,
+      awakeBodies: 0,
+      activeAudioVoices: 0,
+      audioQuantumUs: 0,
+      uploadBytesPerFrame: 0,
+      vramTexturesBytes: 0,
+    };
+  }
+
+  public get simdTier(): EngineSimdTier {
+    return this._simdTier;
+  }
+
+  public get backend(): RenderBackendKind {
+    return this.renderer.backend;
+  }
+
+  public get wasmExports(): SimWasmExports | null {
+    return this.simExports;
+  }
+
+  public isPaused(): boolean {
+    return this.paused;
+  }
+
+  public isHudEnabled(): boolean {
+    return this.renderer.telemetryHud ? this.renderer.telemetryHud.enabled : this.hudEnabled;
+  }
+
+  public setHudEnabled(enabled: boolean): void {
+    const prev = this.isHudEnabled();
+    this.hudEnabled = enabled;
+    const hud = this.renderer.telemetryHud;
+    if (hud) {
+      hud.enabled = enabled;
+      hud.syncEnabledUniform();
+    }
+    if (prev !== enabled && this.paused) {
+      this.needsStaticRenderWhilePaused = true;
+      this.ensureLoopScheduled();
+    }
+  }
+
+  public toggleHud(): boolean {
+    const next = !this.isHudEnabled();
+    this.setHudEnabled(next);
+    return next;
+  }
+
+  public setAudioSuspended(suspended: boolean): void {
+    this.audioTransport.setSuspended?.(suspended);
+  }
+
+  public async init(): Promise<RenderBackendKind> {
+    if (!supportsWasmSimd128()) {
+      throw new Error(
+        'WebAssembly Fixed-Width SIMD128 is required by Gerry Engine simulation Wasm but is not supported by this browser/runtime. Upgrade to a browser with WebAssembly SIMD128 enabled.',
+      );
+    }
+
+    const baseUrl = (this.options.simWasmBaseUrl ?? 'wasm').replace(/\/+$/, '');
+    const loadSimWasm = async (): Promise<SimWasmExports> => {
+      if (this.options.simWasmBytesOverride) {
+        return instantiateSimWasm('', this.options.simWasmBytesOverride);
+      }
+      if (this._simdTier === 'relaxed-simd') {
+        try {
+          return await instantiateSimWasm(`${baseUrl}/gerry_sim_relaxed.wasm`);
+        } catch {
+          // Graceful degradation to strict IEEE SIMD128 if relaxed binary is absent or unsupported
+          this._simdTier = 'simd128';
+          return instantiateSimWasm(`${baseUrl}/gerry_sim_simd128.wasm`);
+        }
+      }
+      return instantiateSimWasm(`${baseUrl}/gerry_sim_simd128.wasm`);
+    };
+
+    const [simOutcome, rendererOutcome] = await Promise.allSettled([
+      loadSimWasm(),
+      this.renderer.init(),
+    ]);
+    if (simOutcome.status === 'rejected' || rendererOutcome.status === 'rejected') {
+      await this.dispose().catch(() => {});
+      throw simOutcome.status === 'rejected'
+        ? simOutcome.reason
+        : rendererOutcome.status === 'rejected'
+          ? rendererOutcome.reason
+          : new Error('EngineRuntimeCore initialization failed');
+    }
+
+    const simExports = simOutcome.value;
+    const backend = rendererOutcome.value;
+
+    try {
+      if (this.renderer.telemetryHud) {
+        this.renderer.telemetryHud.enabled = this.hudEnabled;
+        this.renderer.telemetryHud.syncEnabledUniform();
+      }
+
+      this.simExports = simExports;
+      this.featureTable.clear();
+      this.abiVersion = GERRY_ABI_VERSION;
+
+      if (typeof simExports.sim_abi_version === 'function') {
+        const reportedAbi = simExports.sim_abi_version() >>> 0;
+        if (reportedAbi !== GERRY_ABI_VERSION) {
+          throw new Error(
+            `Wasm ABI version mismatch: runtime expects 0x${GERRY_ABI_VERSION.toString(16)}, Wasm reported 0x${reportedAbi.toString(16)}`,
+          );
+        }
+        this.abiVersion = reportedAbi;
+      }
+
+      this.refreshFeatureTable(simExports);
+
+      this.lastWasmBuffer = simExports.memory.buffer;
+      this.lastWasmBytes = simExports.memory.buffer.byteLength;
+      this.memoryGrowCount = 0;
+
+      // Stage optional GCOL scene collision blob before sim_init_configured()
+      let gcolBytes = this.options.sceneGcolBytes;
+      if (!gcolBytes && this.options.sceneUrl) {
+        const resp = await fetch(this.options.sceneUrl);
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch GCOL scene ${this.options.sceneUrl}: HTTP ${resp.status}`);
+        }
+        gcolBytes = new Uint8Array(await resp.arrayBuffer());
+      }
+      if (
+        gcolBytes &&
+        gcolBytes.byteLength > 0 &&
+        typeof simExports.sim_scene_stage_alloc === 'function' &&
+        typeof simExports.sim_scene_commit === 'function'
+      ) {
+        const stagePtr = simExports.sim_scene_stage_alloc(gcolBytes.byteLength);
+        if (stagePtr === 0) {
+          throw new Error(`sim_scene_stage_alloc(${gcolBytes.byteLength}) failed`);
+        }
+        new Uint8Array(simExports.memory.buffer, stagePtr, gcolBytes.byteLength).set(gcolBytes);
+        const commitStatus = simExports.sim_scene_commit(gcolBytes.byteLength);
+        if (commitStatus !== GcolStatus.Ok) {
+          throw new Error(`sim_scene_commit rejected GCOL scene (status=${commitStatus})`);
+        }
+        this.checkWasmMemoryGrowth(simExports);
+      }
+
+      this.gameContext = {
+        sim: simExports,
+        renderer: this.renderer,
+        inputTransport: this.inputTransport,
+        audioTransport: this.audioTransport,
+        hostMode: this.hostMode,
+        abiVersion: this.abiVersion,
+        features: this.featureTable,
+      };
+
+      await this.options.gameHost?.onBeforeInit?.(this.gameContext);
+
+      // 1. Initialize world (`sim_init_configured` when game/scene configured and exported, else back-compatible `sim_init`)
+      if (
+        typeof simExports.sim_init_configured === 'function' &&
+        (this.options.useConfiguredInit || gcolBytes !== undefined || this.options.gameHost !== undefined)
+      ) {
+        simExports.sim_init_configured();
+      } else {
+        simExports.sim_init();
+      }
+      this.checkWasmMemoryGrowth(simExports);
+      this.refreshFeatureTable(simExports);
+
+      await this.options.gameHost?.onInit?.(this.gameContext);
+
+      // 2. Build static `BatchedMesh` architecture directly from Wasm's static box colliders
+      const staticCount = simExports.sim_static_collider_count();
+      if (staticCount > 0) {
+        const staticBatch = this.renderer.staticArchitecture.buildFromWasmBoxes(
+          simExports.memory,
+          simExports.sim_static_collider_ptr(),
+          staticCount,
+          8,
+        );
+        this.renderer.scene.add(staticBatch);
+      }
+
+      if (this.options.collisionDebug) {
+        if (gcolBytes) {
+          this.renderer.setCollisionDebug(true, gcolBytes);
+        } else {
+          if (staticCount > 0) {
+            this.renderer.collisionDebug.buildFromWasmBoxes(
+              simExports.memory,
+              simExports.sim_static_collider_ptr(),
+              staticCount,
+              8,
+            );
+          }
+          this.renderer.setCollisionDebug(true);
+        }
+      }
+      if (this.options.navDebug) {
+        this.renderer.setNavDebug(true);
+      }
+
+      // 3. Apply any resize that arrived during async init, then sync camera frustum to Wasm
+      const effectiveW = this.pendingResize ? this.pendingResize.width : this.options.width;
+      const effectiveH = this.pendingResize ? this.pendingResize.height : this.options.height;
+      if (this.pendingResize) {
+        const pr = this.pendingResize;
+        this.pendingResize = null;
+        this.renderer.resize(pr.width, pr.height, pr.pixelRatio);
+      }
+      this.syncCameraProjectionToWasm(effectiveW, effectiveH);
+
+      // 4. Forward Frame-0 seeded spatial audio emitter `PlayVoice` packets to AudioWorklet
+      const seedAudioPackets = simExports.sim_audio_outbox_len();
+      if (seedAudioPackets > 0) {
+        this.audioTransport.enqueueBatchFromWasmMemory(
+          simExports.memory.buffer,
+          simExports.sim_audio_outbox_ptr(),
+          seedAudioPackets,
+        );
+        this.audioTransport.flush(0);
+        this.emittedAudioPacketsTotal += seedAudioPackets;
+      }
+
+      // 5. Render initial Frame 0 immediately so canvas swapchain is populated before rAF tick 1
+      this.stepSingleFrame(0);
+      return backend;
+    } catch (err) {
+      await this.dispose().catch(() => {});
+      throw err;
+    }
+  }
+
+  public startLoop(): void {
+    if (this.running) return;
+    this.running = true;
+    // Seed frame clock from the first `rAF(nowMs)` callback to avoid `performance.now()` vs
+    // document/worker rAF timeline skew on the first frame after boot, resume, or tab unhide.
+    this.lastFrameTimestampMs = null;
+
+    const tick = (nowMs: number): void => {
+      this.rafHandle = null;
+      if (!this.running) return;
+      const rawDtMs =
+        this.lastFrameTimestampMs === null ? 0 : Math.max(0, nowMs - this.lastFrameTimestampMs);
+      this.lastFrameTimestampMs = nowMs;
+
+      if (this.hidden) {
+        // Suspend timer/rAF scheduling completely while tab is hidden (zero busy spin)
+        return;
+      }
+
+      if (this.paused) {
+        if (this.needsStaticRenderWhilePaused) {
+          this.needsStaticRenderWhilePaused = false;
+          const doRecull = this.needsPausedFrustumRecull;
+          this.needsPausedFrustumRecull = false;
+          try {
+            if (doRecull && this.simExports) {
+              // Zero stale Wasm `InputFrameState` before paused `dt = 0` recull so pre-pause
+              // analog triggers / held latches can never re-trigger during viewport resize.
+              const inputPtr = this.simExports.sim_input_ptr();
+              const memBuf = this.simExports.memory.buffer;
+              if (inputPtr >= 0 && inputPtr + INPUT_FRAME_STATE_BYTES <= memBuf.byteLength) {
+                new Uint8Array(memBuf, inputPtr, INPUT_FRAME_STATE_BYTES).fill(0);
+              }
+              this.simExports.sim_step_frame(0);
+              this.checkWasmMemoryGrowth(this.simExports);
+              this.hudTelemetry.visibleInstances = this.simExports.sim_visible_instance_count();
+              this.hudTelemetry.activeBuckets = this.simExports.sim_active_bucket_count();
+              const animHeaderByteOffset = this.getValidAnimHeaderOffset(this.simExports);
+              const navOffsets = this.getValidNavDebugOffsets(this.simExports);
+              const syncRes = this.renderer.renderFromWasm(
+                this.simExports.memory,
+                this.simExports.sim_render_header_ptr(),
+                {
+                  syncCamera: true,
+                  telemetry: this.hudTelemetry,
+                  ...(animHeaderByteOffset !== undefined ? { animHeaderByteOffset } : {}),
+                  ...(navOffsets ?? {}),
+                },
+              );
+              this.lastUploadBytes = syncRes.uploadedBytes;
+            } else {
+              this.renderer.renderCurrentScene(this.hudTelemetry);
+            }
+          } catch (err) {
+            this.running = false;
+            this.reportRuntimeError(err);
+            return;
+          }
+        }
+        // Suspend scheduling while paused until resumed, resized, or HUD toggled
+        return;
+      }
+
+      if (rawDtMs > 0.1) {
+        const clampedFrameMs = Math.min(250, rawDtMs);
+        this.lastFrameTimeMs = clampedFrameMs;
+        const instFps = 1000 / clampedFrameMs;
+        if (!this.hasFpsSample) {
+          this.smoothedFps = instFps;
+          this.hasFpsSample = true;
+        } else {
+          this.smoothedFps = this.smoothedFps * 0.9 + instFps * 0.1;
+        }
+      }
+
+      const dtSeconds = Math.min(0.1, rawDtMs * 0.001);
+      try {
+        this.options.onBeforeFrame?.();
+        this.stepSingleFrame(dtSeconds);
+      } catch (err) {
+        this.running = false;
+        this.reportRuntimeError(err);
+        return;
+      }
+      this.ensureLoopScheduled();
+    };
+
+    this.loopTickFn = tick;
+    this.ensureLoopScheduled();
+  }
+
+  public stopLoop(): void {
+    this.running = false;
+    this.loopTickFn = null;
+    if (this.rafHandle !== null) {
+      if (typeof globalThis.cancelAnimationFrame === 'function') {
+        globalThis.cancelAnimationFrame(this.rafHandle);
+      } else {
+        clearTimeout(this.rafHandle);
+      }
+      this.rafHandle = null;
+    }
+  }
+
+  private ensureLoopScheduled(): void {
+    if (
+      !this.running ||
+      this.rafHandle !== null ||
+      this.loopTickFn === null ||
+      this.hidden ||
+      (this.paused && !this.needsStaticRenderWhilePaused)
+    ) {
+      return;
+    }
+    this.scheduleNextFrame(this.loopTickFn);
+  }
+
+  private checkWasmMemoryGrowth(sim: SimWasmExports): void {
+    const currentBuf = sim.memory.buffer;
+    if (
+      this.lastWasmBuffer !== null &&
+      (currentBuf !== this.lastWasmBuffer || currentBuf.byteLength !== this.lastWasmBytes)
+    ) {
+      this.memoryGrowCount += 1;
+      this.lastWasmBuffer = currentBuf;
+      this.lastWasmBytes = currentBuf.byteLength;
+    }
+  }
+
+  /**
+   * Executes one deterministic zero-GC engine frame:
+   * Input 64B Drain -> Wasm `sim_step_frame` -> Audio SPSC/Pool Enqueue -> WebGPU/WebGL2 Render + HUD.
+   */
+  public stepSingleFrame(dtSeconds: number): void {
+    const sim = this.simExports;
+    if (!sim) return;
+
+    // Detect any unexpected Wasm linear memory growth / ArrayBuffer detachment before stepping
+    this.checkWasmMemoryGrowth(sim);
+
+    // 1. Atomically drain 64-byte `InputFrameState` into `gerry-sim.wasm`
+    this.inputTransport.drainIntoWasm(sim.memory.buffer, sim.sim_input_ptr());
+
+    // 2. Pre-step TS gameplay hook (skipped while paused) -> Wasm `sim_step_frame` -> Post-step hook
+    const prevTickCount = sim.sim_tick_count();
+    const tSimStart = performance.now();
+    if (!this.paused && this.gameContext) {
+      this.options.gameHost?.beforeStep?.(dtSeconds, this.gameContext);
+    }
+    const emittedAudioPackets = this.paused ? 0 : sim.sim_step_frame(dtSeconds);
+    this.checkWasmMemoryGrowth(sim);
+    if (!this.paused && this.gameContext) {
+      this.options.gameHost?.afterStep?.(dtSeconds, this.gameContext);
+    }
+    const simStepMs = performance.now() - tSimStart;
+    this.lastSimStepMs = simStepMs;
+
+    const newTickCount = sim.sim_tick_count();
+    // Skip cold startup pipeline-compile frames (`renderedFrameCount < 6`) and normalize multi-tick
+    // catch-up frames by `ticksExecuted` so `p95SimStepMs` tracks steady-state single-tick cost.
+    if (!this.paused && dtSeconds > 0 && this.renderedFrameCount >= 6) {
+      const ticksExecuted = (newTickCount - prevTickCount) >>> 0;
+      if (ticksExecuted > 0) {
+        this.oddSimStepRing[this.oddSimStepCount % SAMPLE_RING_CAPACITY] =
+          simStepMs / ticksExecuted;
+        this.oddSimStepCount += 1;
+      } else {
+        this.evenInterpRing[this.evenInterpCount % SAMPLE_RING_CAPACITY] = simStepMs;
+        this.evenInterpCount += 1;
+      }
+    }
+
+    // 3. Forward outgoing 32-byte `AudioCommandPacket`s to sole-producer Audio transport
+    if (emittedAudioPackets > 0) {
+      this.audioTransport.enqueueBatchFromWasmMemory(
+        sim.memory.buffer,
+        sim.sim_audio_outbox_ptr(),
+        emittedAudioPackets,
+      );
+      this.emittedAudioPacketsTotal += emittedAudioPackets;
+    }
+    this.audioTransport.flush(newTickCount);
+
+    // 4. Sample lock-free AudioWorklet telemetry & update Zero-GC HUD snapshot in-place
+    this.audioTransport.readTelemetry(this.audioTelemetry);
+
+    const hud = this.hudTelemetry;
+    hud.fps = this.smoothedFps;
+    hud.frameTimeMs = this.lastFrameTimeMs;
+    hud.simTimeMs = simStepMs;
+    hud.gpuEncodeMs = this.lastGpuEncodeMs;
+    hud.backend = this.renderer.backend;
+    hud.runtimeMode = this.hostMode;
+    hud.totalEntities = sim.sim_total_entity_count();
+    hud.visibleInstances = sim.sim_visible_instance_count();
+    hud.activeBuckets = sim.sim_active_bucket_count();
+    hud.awakeBodies = sim.sim_awake_body_count();
+    hud.activeAudioVoices = this.audioTelemetry.activeVoices;
+    hud.audioQuantumUs = this.audioTelemetry.quantumUs;
+    hud.uploadBytesPerFrame = this.lastUploadBytes;
+    hud.vramTexturesBytes = this.renderer.streamer.vramUsedBytes;
+
+    // 5. Execute zero-copy Wasm arena sync + VAT/Hero sync + WebGPU/WebGL2 draw + Tier-2 HUD pass
+    const animHeaderByteOffset = this.getValidAnimHeaderOffset(sim);
+    const navOffsets = this.getValidNavDebugOffsets(sim);
+
+    const tGpuStart = performance.now();
+    const syncRes = this.renderer.renderFromWasm(
+      sim.memory,
+      sim.sim_render_header_ptr(),
+      {
+        syncCamera: true,
+        telemetry: hud,
+        ...(animHeaderByteOffset !== undefined ? { animHeaderByteOffset } : {}),
+        ...(navOffsets ?? {}),
+      },
+    );
+    this.lastGpuEncodeMs = performance.now() - tGpuStart;
+    this.lastUploadBytes = syncRes.uploadedBytes;
+    this.lastCameraPos[0] = syncRes.cameraPosition[0];
+    this.lastCameraPos[1] = syncRes.cameraPosition[1];
+    this.lastCameraPos[2] = syncRes.cameraPosition[2];
+    this.lastCameraQuat[0] = syncRes.cameraQuat[0];
+    this.lastCameraQuat[1] = syncRes.cameraQuat[1];
+    this.lastCameraQuat[2] = syncRes.cameraQuat[2];
+    this.lastCameraQuat[3] = syncRes.cameraQuat[3];
+    this.renderedFrameCount += 1;
+
+    // 6. Optional <=30 Hz UI state snapshot emission (Mode A worker bridge / host callback)
+    if (this.options.onUiStateSnapshot) {
+      const nowMs = performance.now();
+      if (this.lastUiEmitMs < 0 || nowMs - this.lastUiEmitMs >= 33.3) {
+        this.lastUiEmitMs = nowMs;
+        this.readUiStateInto(this.uiStateScratch);
+        this.options.onUiStateSnapshot(new Float32Array(this.uiStateScratch));
+      }
+    }
+  }
+
+  public setCollisionDebug(enabled: boolean): void {
+    if (enabled && this.simExports && this.renderer.collisionDebug.lineSegmentCount === 0) {
+      const count = this.simExports.sim_static_collider_count();
+      if (count > 0) {
+        this.renderer.collisionDebug.buildFromWasmBoxes(
+          this.simExports.memory,
+          this.simExports.sim_static_collider_ptr(),
+          count,
+          8,
+        );
+      }
+    }
+    this.renderer.setCollisionDebug(enabled);
+  }
+
+  public setNavDebug(enabled: boolean): void {
+    this.renderer.setNavDebug(enabled);
+  }
+
+  public readUiStateInto(out: Float32Array = new Float32Array(GAME_UI_SLOTS)): Float32Array {
+    if (
+      this.gameContext &&
+      this.options.gameHost?.readUiState?.(this.gameContext, out) === true
+    ) {
+      return out;
+    }
+    const sim = this.simExports;
+    if (!sim) return out;
+    let uiPtr = typeof sim.sim_ui_state_ptr === 'function' ? sim.sim_ui_state_ptr() : 0;
+    if (uiPtr === 0) {
+      uiPtr = this.featureTable.get(SimFeatureId.Game)?.ptr ?? 0;
+    }
+    if (uiPtr > 0 && uiPtr + GAME_UI_SLOTS * 4 <= sim.memory.buffer.byteLength) {
+      out.set(new Float32Array(sim.memory.buffer, uiPtr, GAME_UI_SLOTS));
+    }
+    return out;
+  }
+
+  public getGameBridgeApi(): EngineGameBridgeApi {
+    return {
+      sim: this.simExports,
+      abiVersion: this.abiVersion,
+      features: this.featureTable,
+      readUiState: (out) => this.readUiStateInto(out),
+      readSliceState: (): EngineSliceStateSnapshot | null => {
+        const sim = this.simExports;
+        if (!sim || typeof sim.sim_slice_state_ptr !== 'function') return null;
+        const ptr = sim.sim_slice_state_ptr();
+        if (ptr <= 0 || ptr + SLICE_STATE_HEADER_BYTES > sim.memory.buffer.byteLength) {
+          return null;
+        }
+        const u32 = new Uint32Array(sim.memory.buffer, ptr, SLICE_STATE_HEADER_BYTES >>> 2);
+        const f32 = new Float32Array(sim.memory.buffer, ptr, SLICE_STATE_HEADER_BYTES >>> 2);
+        const magic = u32[SLICE_STATE_HEADER_BYTE_OFFSETS.magic >>> 2] ?? 0;
+        if (magic !== SLICE_STATE_MAGIC) return null;
+        return {
+          magic,
+          tick: u32[SLICE_STATE_HEADER_BYTE_OFFSETS.tick >>> 2] ?? 0,
+          phase: u32[SLICE_STATE_HEADER_BYTE_OFFSETS.phase >>> 2] ?? 0,
+          hp: f32[SLICE_STATE_HEADER_BYTE_OFFSETS.hp >>> 2] ?? 0,
+          hpMax: f32[SLICE_STATE_HEADER_BYTE_OFFSETS.hpMax >>> 2] ?? 0,
+          score: u32[SLICE_STATE_HEADER_BYTE_OFFSETS.score >>> 2] ?? 0,
+          kills: u32[SLICE_STATE_HEADER_BYTE_OFFSETS.kills >>> 2] ?? 0,
+          bulletsAlive: u32[SLICE_STATE_HEADER_BYTE_OFFSETS.bulletsAlive >>> 2] ?? 0,
+          wave: u32[SLICE_STATE_HEADER_BYTE_OFFSETS.wave >>> 2] ?? 0,
+          bossHp: f32[SLICE_STATE_HEADER_BYTE_OFFSETS.bossHp >>> 2] ?? 0,
+          bossHpMax: f32[SLICE_STATE_HEADER_BYTE_OFFSETS.bossHpMax >>> 2] ?? 0,
+          pulseCdS: f32[SLICE_STATE_HEADER_BYTE_OFFSETS.pulseCdS >>> 2] ?? 0,
+          dashCdS: f32[SLICE_STATE_HEADER_BYTE_OFFSETS.dashCdS >>> 2] ?? 0,
+          doorProgress: f32[SLICE_STATE_HEADER_BYTE_OFFSETS.doorProgress >>> 2] ?? 0,
+          flags: u32[SLICE_STATE_HEADER_BYTE_OFFSETS.flags >>> 2] ?? 0,
+          enemiesAlive: u32[SLICE_STATE_HEADER_BYTE_OFFSETS.enemiesAlive >>> 2] ?? 0,
+        };
+      },
+    };
+  }
+
+  public getNavApi(): EngineNavApi {
+    return {
+      configure: (originX, originZ, cellM, w, h) =>
+        this.simExports?.sim_nav_configure?.(originX, originZ, cellM, w, h) ?? 0,
+      setGoal: (x, z, slot = 0, flags = 0) =>
+        this.simExports?.sim_nav_set_goal?.(slot, x, z, flags) ?? 0,
+      addGoal: (slot, x, z) =>
+        this.simExports?.sim_nav_goal_add?.(slot, x, z) ?? 0,
+      releaseGoal: (slot) => {
+        this.simExports?.sim_nav_release?.(slot);
+      },
+      stampCircle: (cx, cz, r, cost, id) => {
+        const stampId = id ?? this.nextNavStampId++;
+        this.simExports?.sim_nav_stamp_circle?.(stampId, cx, cz, r, cost);
+      },
+      unstamp: (id) => {
+        this.simExports?.sim_nav_unstamp?.(id);
+      },
+      setAvoidance: (enabled, nearRadius = 38, maxAgents = 4096) => {
+        this.simExports?.sim_nav_set_avoidance?.(
+          nearRadius,
+          enabled ? maxAgents : 0,
+          enabled ? 1 : 0,
+        );
+      },
+      readInfo: (): NavInfoSnapshot | null => {
+        const sim = this.simExports;
+        if (!sim || typeof sim.sim_nav_info_ptr !== 'function') return null;
+        const ptr = sim.sim_nav_info_ptr();
+        if (ptr <= 0 || ptr + NAV_INFO_BYTES > sim.memory.buffer.byteLength) return null;
+        const u32 = new Uint32Array(sim.memory.buffer, ptr, NAV_INFO_BYTES >>> 2);
+        const f32 = new Float32Array(sim.memory.buffer, ptr, NAV_INFO_BYTES >>> 2);
+        if ((u32[NAV_INFO_BYTE_OFFSETS.magic >>> 2] ?? 0) !== NAV_INFO_MAGIC) return null;
+        return {
+          width: u32[NAV_INFO_BYTE_OFFSETS.w >>> 2] ?? 0,
+          height: u32[NAV_INFO_BYTE_OFFSETS.h >>> 2] ?? 0,
+          cellMeters: f32[NAV_INFO_BYTE_OFFSETS.cellM >>> 2] ?? 1,
+          originX: f32[NAV_INFO_BYTE_OFFSETS.originX >>> 2] ?? 0,
+          originZ: f32[NAV_INFO_BYTE_OFFSETS.originZ >>> 2] ?? 0,
+          slotsLive: u32[NAV_INFO_BYTE_OFFSETS.slotsLive >>> 2] ?? 0,
+          flags: u32[NAV_INFO_BYTE_OFFSETS.flags >>> 2] ?? 0,
+        };
+      },
+      readStats: (): EngineNavStatsSnapshot | null => {
+        const sim = this.simExports;
+        if (!sim || typeof sim.sim_nav_stats_ptr !== 'function') return null;
+        const ptr = sim.sim_nav_stats_ptr();
+        if (ptr <= 0 || ptr + NAV_STATS_BYTES > sim.memory.buffer.byteLength) return null;
+        const u32 = new Uint32Array(sim.memory.buffer, ptr, NAV_STATS_BYTES >>> 2);
+        return {
+          cellsExpanded: u32[NAV_STATS_BYTE_OFFSETS.cellsExpanded >>> 2] ?? 0,
+          flowCells: u32[NAV_STATS_BYTE_OFFSETS.flowCells >>> 2] ?? 0,
+          slicesPending: u32[NAV_STATS_BYTE_OFFSETS.slicesPending >>> 2] ?? 0,
+          nearAgents: u32[NAV_STATS_BYTE_OFFSETS.nearAgents >>> 2] ?? 0,
+          hashCandidates: u32[NAV_STATS_BYTE_OFFSETS.hashCandidates >>> 2] ?? 0,
+          arenaPeakBytes: u32[NAV_STATS_BYTE_OFFSETS.arenaPeakBytes >>> 2] ?? 0,
+          tick: u32[NAV_STATS_BYTE_OFFSETS.tick >>> 2] ?? 0,
+        };
+      },
+    };
+  }
+
+  public setPaused(paused: boolean): void {
+    if (this.paused === paused) return;
+    this.paused = paused;
+    if (paused) {
+      this.needsStaticRenderWhilePaused = true;
+    } else {
+      this.needsStaticRenderWhilePaused = false;
+      this.needsPausedFrustumRecull = false;
+      this.lastFrameTimestampMs = null;
+    }
+    this.ensureLoopScheduled();
+  }
+
+  public setVisibilityHidden(hidden: boolean): void {
+    this.hidden = hidden;
+    if (!hidden) {
+      this.lastFrameTimestampMs = null;
+      if (this.paused) {
+        this.needsStaticRenderWhilePaused = true;
+      }
+      this.ensureLoopScheduled();
+    }
+  }
+
+  /** Sole-producer audio bus gain dispatch (preserves SPSC single-writer invariant). */
+  public setBusGain(busId: number, linearGain: number): void {
+    const words = this.audioEncoder.encodeSetBusGain(busId, linearGain);
+    this.audioTransport.enqueuePacketWords(words, 0);
+    const tick = this.simExports ? this.simExports.sim_tick_count() : 0;
+    this.audioTransport.flush(tick);
+  }
+
+  public resize(width: number, height: number, pixelRatio = 1): void {
+    const safeW = Math.max(1, width);
+    const safeH = Math.max(1, height);
+    if (!this.renderer.isInitialized || !this.simExports) {
+      this.pendingResize = { width: safeW, height: safeH, pixelRatio };
+    }
+    this.renderer.resize(safeW, safeH, pixelRatio);
+    this.syncCameraProjectionToWasm(safeW, safeH);
+    if (this.paused) {
+      if (this.simExports) {
+        this.needsPausedFrustumRecull = true;
+      }
+      this.needsStaticRenderWhilePaused = true;
+      this.ensureLoopScheduled();
+    }
+  }
+
+  public getMetricsSnapshot(): EngineRuntimeMetrics {
+    const sim = this.simExports;
+    this.audioTransport.readTelemetry(this.audioTelemetry);
+    return {
+      fps: this.smoothedFps,
+      frameTimeMs: this.lastFrameTimeMs,
+      simStepMs: this.lastSimStepMs,
+      gpuEncodeMs: this.lastGpuEncodeMs,
+      p50SimStepMs: computePercentileFromRing(this.oddSimStepRing, this.oddSimStepCount, 0.5),
+      p95SimStepMs: computePercentileFromRing(this.oddSimStepRing, this.oddSimStepCount, 0.95),
+      oddTickSampleCount: this.oddSimStepCount,
+      evenInterpSampleCount: this.evenInterpCount,
+      p95EvenInterpMs: computePercentileFromRing(this.evenInterpRing, this.evenInterpCount, 0.95),
+      frameIndex: this.renderedFrameCount,
+      simTickCount: sim ? sim.sim_tick_count() : 0,
+      totalEntities: sim ? sim.sim_total_entity_count() : 0,
+      visibleInstances: sim ? sim.sim_visible_instance_count() : 0,
+      activeBuckets: sim ? sim.sim_active_bucket_count() : 0,
+      awakeBodies: sim ? sim.sim_awake_body_count() : 0,
+      frameArenaUsedBytes: sim ? sim.sim_frame_arena_used_bytes() : 0,
+      lastAcousticRaysCast: sim ? sim.sim_last_acoustic_rays_cast() : 0,
+      wasmMemoryBytes: sim ? sim.memory.buffer.byteLength : 0,
+      memoryGrowCount: this.memoryGrowCount,
+      emittedAudioPacketsTotal: this.emittedAudioPacketsTotal,
+      activeAudioVoices: this.audioTelemetry.activeVoices,
+      audioQuantumUs: this.audioTelemetry.quantumUs,
+      audioUnderruns: this.audioTelemetry.underrunCount,
+      uploadBytesPerFrame: this.lastUploadBytes,
+      vramTexturesBytes: this.renderer.streamer.vramUsedBytes,
+      cameraPosition: [...this.lastCameraPos],
+      cameraQuat: [...this.lastCameraQuat],
+      backend: this.renderer.backend,
+      simdTier: this.simdTier,
+      hostMode: this.hostMode,
+      paused: this.paused,
+    };
+  }
+
+  /**
+   * Exercises the real CSP-safe KTX2 (`CspSafeKTX2Loader` + `basis-transcoder.worker.ts`)
+   * and embedded-image GLB (`GLTFLoader` + `registerCspSafeGlbImagePlugin`) streaming paths
+   * on the active renderer backend without leaking temporary GLTF GPU resources.
+   */
+  public async probeAssetStreaming(
+    req: AssetStreamingProbeRequest,
+  ): Promise<AssetStreamingProbeResult> {
+    let ktx2Result: AssetStreamingProbeResult['ktx2'];
+    let glbResult: AssetStreamingProbeResult['glb'];
+
+    if (req.ktx2Bytes || req.ktx2Url) {
+      const key = req.ktx2Key ?? req.ktx2Url ?? '__probe_ktx2__';
+      const tex = req.ktx2Bytes
+        ? await this.renderer.streamer.parseKtx2Buffer(key, req.ktx2Bytes)
+        : await this.renderer.streamer.enqueueKtx2Stream({
+            key,
+            url: req.ktx2Url!,
+            boundingRadius: 1,
+            distanceSq: 1,
+          });
+      const img = tex.image as { width?: number; height?: number } | undefined;
+      const mipmaps = (tex as { mipmaps?: Array<{ width?: number; height?: number }> }).mipmaps;
+      const mip0 = Array.isArray(mipmaps) ? mipmaps[0] : undefined;
+      ktx2Result = {
+        width: img?.width ?? mip0?.width ?? 0,
+        height: img?.height ?? mip0?.height ?? 0,
+        format: Number(tex.format),
+        mipLevels: Array.isArray(mipmaps) ? mipmaps.length : 0,
+        streamedVramBytes: this.renderer.streamer.streamedVramBytes,
+      };
+    }
+
+    if (req.glbBytes || req.glbUrl) {
+      const gltf = req.glbBytes
+        ? await this.renderer.streamer.parseGltf(req.glbBytes)
+        : await this.renderer.streamer.loadGltf(req.glbUrl!);
+      let meshCount = 0;
+      let textureWidth = 0;
+      let textureHeight = 0;
+      let hasImageBitmap = false;
+      const disposedTextures = new Set<object>();
+
+      gltf.scene?.traverse((obj) => {
+        const mesh = obj as {
+          isMesh?: boolean;
+          geometry?: { dispose?: () => void };
+          material?: unknown;
+        };
+        if (mesh.isMesh) {
+          meshCount += 1;
+        }
+        const mats = Array.isArray(mesh.material)
+          ? mesh.material
+          : mesh.material
+            ? [mesh.material]
+            : [];
+        for (const mat of mats) {
+          if (!mat || typeof mat !== 'object') continue;
+          const rec = mat as Record<string, unknown>;
+          const primaryMap = rec.map as
+            | { image?: { width?: number; height?: number } }
+            | undefined;
+          if (textureWidth === 0 && primaryMap?.image) {
+            textureWidth = primaryMap.image.width ?? 0;
+            textureHeight = primaryMap.image.height ?? 0;
+            hasImageBitmap =
+              typeof ImageBitmap !== 'undefined' && primaryMap.image instanceof ImageBitmap;
+          }
+          for (const val of Object.values(rec)) {
+            if (val && typeof val === 'object' && (val as { isTexture?: boolean }).isTexture) {
+              if (!disposedTextures.has(val)) {
+                disposedTextures.add(val);
+                const texObj = val as {
+                  image?: { close?: () => void };
+                  dispose?: () => void;
+                };
+                texObj.dispose?.();
+                if (typeof texObj.image?.close === 'function') {
+                  texObj.image.close();
+                }
+              }
+            }
+          }
+          (mat as { dispose?: () => void }).dispose?.();
+        }
+        mesh.geometry?.dispose?.();
+      });
+
+      glbResult = {
+        meshCount,
+        textureWidth,
+        textureHeight,
+        hasImageBitmap,
+      };
+    }
+
+    return {
+      loadersInitialized: this.renderer.streamer.isLoadersInitialized,
+      ...(ktx2Result ? { ktx2: ktx2Result } : {}),
+      ...(glbResult ? { glb: glbResult } : {}),
+    };
+  }
+
+  public async dispose(): Promise<void> {
+    this.stopLoop();
+    await this.options.gameHost?.dispose?.();
+    this.gameContext = null;
+    await this.renderer.dispose();
+    this.simExports = null;
+  }
+
+  private refreshFeatureTable(simExports: SimWasmExports): void {
+    this.featureTable.clear();
+    if (
+      typeof simExports.sim_feature_table_ptr !== 'function' ||
+      typeof simExports.sim_feature_table_len !== 'function'
+    ) {
+      return;
+    }
+    const tablePtr = simExports.sim_feature_table_ptr() >>> 0;
+    const tableLen = Math.min(
+      SIM_FEATURE_TABLE_MAX_ENTRIES,
+      simExports.sim_feature_table_len() >>> 0,
+    );
+    const memBuf = simExports.memory.buffer;
+    if (
+      tablePtr > 0 &&
+      tableLen > 0 &&
+      tablePtr + tableLen * SIM_FEATURE_TABLE_ENTRY_BYTES <= memBuf.byteLength
+    ) {
+      const dv = this.getMemoryDataView(memBuf);
+      for (let i = 0; i < tableLen; i++) {
+        const base = tablePtr + i * SIM_FEATURE_TABLE_ENTRY_BYTES;
+        const featureId = dv.getUint32(
+          base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.featureId,
+          true,
+        );
+        const version = dv.getUint32(
+          base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.version,
+          true,
+        );
+        const ptr = dv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.ptr, true);
+        const len = dv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.len, true);
+        this.featureTable.set(featureId, { featureId, version, ptr, len });
+      }
+    }
+  }
+
+  private getMemoryDataView(memBuf: ArrayBufferLike): DataView {
+    if (this.cachedMagicBuffer !== memBuf || this.cachedMagicDv === null) {
+      this.cachedMagicBuffer = memBuf;
+      this.cachedMagicDv = new DataView(memBuf);
+    }
+    return this.cachedMagicDv;
+  }
+
+  private getValidAnimHeaderOffset(sim: SimWasmExports): number | undefined {
+    if (typeof sim.sim_anim_header_ptr !== 'function') return undefined;
+    const ptr = sim.sim_anim_header_ptr() >>> 0;
+    const memBuf = sim.memory.buffer;
+    if (ptr === 0 || ptr + RENDER_ANIM_HEADER_BYTES > memBuf.byteLength) {
+      return undefined;
+    }
+    const magic = this.getMemoryDataView(memBuf).getUint32(
+      ptr + RENDER_ANIM_HEADER_BYTE_OFFSETS.magic,
+      true,
+    );
+    return magic === RENDER_ANIM_MAGIC ? ptr : undefined;
+  }
+
+  private getValidNavDebugOffsets(
+    sim: SimWasmExports,
+  ): { navInfoByteOffset: number; navLayerByteOffset: number } | undefined {
+    if (
+      typeof sim.sim_nav_info_ptr !== 'function' ||
+      typeof sim.sim_nav_debug_layer_ptr !== 'function'
+    ) {
+      return undefined;
+    }
+    const navInfoPtr = sim.sim_nav_info_ptr() >>> 0;
+    const memBuf = sim.memory.buffer;
+    if (navInfoPtr === 0 || navInfoPtr + NAV_INFO_BYTES > memBuf.byteLength) {
+      return undefined;
+    }
+    const magic = this.getMemoryDataView(memBuf).getUint32(
+      navInfoPtr + NAV_INFO_BYTE_OFFSETS.magic,
+      true,
+    );
+    if (magic !== NAV_INFO_MAGIC) {
+      return undefined;
+    }
+    const navLayerPtr = sim.sim_nav_debug_layer_ptr(0, NavDebugLayer.Flow) >>> 0;
+    if (navLayerPtr === 0 || navLayerPtr >= memBuf.byteLength) {
+      return undefined;
+    }
+    return { navInfoByteOffset: navInfoPtr, navLayerByteOffset: navLayerPtr };
+  }
+
+  private reportRuntimeError(err: unknown): void {
+    const errorObj = err instanceof Error ? err : new Error(String(err));
+    if (this.options.onRuntimeError) {
+      this.options.onRuntimeError(errorObj);
+    } else {
+      console.error('[EngineRuntimeCore runtime error]', errorObj);
+    }
+  }
+
+  private syncCameraProjectionToWasm(width: number, height: number): void {
+    if (!this.simExports) return;
+    const aspect = Math.max(0.1, width / Math.max(1, height));
+    const fovRad = (this.renderer.camera.fov * Math.PI) / 180;
+    this.simExports.sim_set_camera_projection(
+      fovRad,
+      aspect,
+      this.renderer.camera.near,
+      this.renderer.camera.far,
+    );
+  }
+
+  private scheduleNextFrame(cb: (nowMs: number) => void): void {
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+      this.rafHandle = globalThis.requestAnimationFrame(cb);
+    } else {
+      this.rafHandle = setTimeout(() => cb(performance.now()), 8) as unknown as number;
+    }
+  }
+}

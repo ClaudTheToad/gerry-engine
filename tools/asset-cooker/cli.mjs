@@ -1,16 +1,15 @@
 #!/usr/bin/env node
 /**
- * `@3engine` Offline Asset Cooker CLI (`tools/asset-cooker/cli.mjs`)
+ * `@gerry-engine` Offline Asset Cooker CLI (`tools/asset-cooker/cli.mjs`)
  *
  * Usage (Windows PowerShell 5.1 / Node ^22.22.2 || ^24.15.0 || >=26.0.0):
  *   node tools/asset-cooker/cli.mjs --self-test
  *   node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2> [--root <dir>]
  *   node tools/asset-cooker/cli.mjs --cook-gltf <in.glb> <out.glb> [--root <dir>]
  *   node tools/asset-cooker/cli.mjs --cook-ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s] [--colorspace srgb|linear] [--normal-map] [--root <dir>]
- *
- * Integrates Wasm `meshoptimizer` (`MeshoptEncoder`, `MeshoptDecoder`, `MeshoptSimplifier`)
- * directly from `packages/renderer-webgpu/node_modules/meshoptimizer`, and drives Khronos
- * `toktx` + `gltfpack` when present on host `PATH`.
+ *   node tools/asset-cooker/cli.mjs --cook-collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--ppm <n>] [--ldtk-map <spec>] [--materials <path>] [--check] [--root <dir>]
+ *   node tools/asset-cooker/cli.mjs --cook-vat <in.glb> <outDir>/<name> --clips <spec> [--fps <n|clip=n>] [--max-verts <n>] [--budget desktop|mobile] [--normals oct8|none] [--precision f16|f32] [--supercompression zstd|none] [--root-motion strip-xz|strip-xyz|keep] [--event <clip:name@phase>] [--lod-mesh <lod1.glb>] [--emit-rust <path>] [--force-loop] [--json-only] [--check] [--root <dir>]
+ *   node tools/asset-cooker/cli.mjs --inspect-vat <name.vat.json> [--root <dir>]
  */
 import { spawnSync } from 'node:child_process';
 import {
@@ -18,14 +17,29 @@ import {
   existsSync,
   fstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
+  readFileSync,
   readSync,
   realpathSync,
+  rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { basename, dirname, resolve, sep } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import * as zlib from 'node:zlib';
+import { cookCollision, inspectGcolBuffer } from './gcol/index.mjs';
+import { parseGlb } from './gltf/read-glb.mjs';
+import {
+  buildProceduralCapsuleWormGlb,
+  buildProceduralCollisionGlb,
+} from './gltf/synth-fixtures.mjs';
+import { cookVat, inspectVatFile } from './vat/bake.mjs';
+import { evaluateVatAnimationClips } from './vat/eval.mjs';
+import { decodeF16 } from './vat/f16.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -43,14 +57,17 @@ const VALID_COLORSPACES = new Set(['srgb', 'linear']);
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 export function printHelp() {
-  console.log(`@3engine Offline Asset Cooker CLI
+  console.log(`@gerry-engine Offline Asset Cooker CLI
 
 Usage:
   node tools/asset-cooker/cli.mjs --help
   node tools/asset-cooker/cli.mjs --self-test
   node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2> [--root <dir>]
   node tools/asset-cooker/cli.mjs --cook-ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s] [--colorspace srgb|linear] [--normal-map] [--root <dir>]
-  node tools/asset-cooker/cli.mjs --cook-gltf <in.glb> <out.glb> [--root <dir>]`);
+  node tools/asset-cooker/cli.mjs --cook-gltf <in.glb> <out.glb> [--root <dir>]
+  node tools/asset-cooker/cli.mjs --cook-collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--ppm <n>] [--ldtk-map <spec>] [--materials <path>] [--collision-layer <name>] [--check] [--root <dir>]
+  node tools/asset-cooker/cli.mjs --cook-vat <in.glb> <outDir>/<name> --clips <spec> [--fps <n|clip=n>] [--max-verts <n>] [--budget desktop|mobile] [--normals oct8|none] [--precision f16|f32] [--supercompression zstd|none] [--root-motion strip-xz|strip-xyz|keep] [--event <clip:name@phase>] [--lod-mesh <lod1.glb>] [--emit-rust <path>] [--force-loop] [--json-only] [--check] [--root <dir>]
+  node tools/asset-cooker/cli.mjs --inspect-vat <name.vat.json> [--root <dir>]`);
 }
 
 function normalizeForComparison(filePath) {
@@ -58,15 +75,18 @@ function normalizeForComparison(filePath) {
 }
 
 function resolveCanonicalPath(targetPath) {
-  const absPath = resolve(targetPath);
-  if (existsSync(absPath)) {
-    return realpathSync(absPath);
+  let current = resolve(targetPath);
+  const tail = [];
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) {
+      return resolve(targetPath);
+    }
+    tail.unshift(basename(current));
+    current = parent;
   }
-  const parent = dirname(absPath);
-  if (parent !== absPath && existsSync(parent)) {
-    return resolve(realpathSync(parent), basename(absPath));
-  }
-  return absPath;
+  const realBase = realpathSync(current);
+  return tail.length === 0 ? realBase : resolve(realBase, ...tail);
 }
 
 function isPathWithinRoot(candidatePath, rootDir) {
@@ -180,7 +200,7 @@ export function inspectKtx2File(filePath) {
   };
 }
 
-export async function runMeshoptSelfTest() {
+async function runMeshoptCheck() {
   const meshoptPath = requireFromRenderer.resolve('meshoptimizer');
   const { MeshoptEncoder, MeshoptDecoder, MeshoptSimplifier } = await import(
     pathToFileURL(meshoptPath).href
@@ -191,7 +211,6 @@ export async function runMeshoptSelfTest() {
     MeshoptSimplifier.ready,
   ]);
 
-  // Synthesize a 32x16 UV sphere (561 vertices, 3072 indices) for deterministic verification
   const rings = 16;
   const segs = 32;
   const vCount = (rings + 1) * (segs + 1);
@@ -294,8 +313,7 @@ export async function runMeshoptSelfTest() {
 
   const rawBytes = uniqueVCount * 32 + reordered.byteLength;
   const cookedBytes = encVerts.byteLength + encIdx.byteLength;
-  const summary = {
-    status: 'ok',
+  return {
     vertices: uniqueVCount,
     lod0Triangles: reordered.length / 3,
     lod1Triangles: lod1Indices.length / 3,
@@ -304,8 +322,178 @@ export async function runMeshoptSelfTest() {
     cookedMeshoptBytes: cookedBytes,
     compressionRatio: Number((rawBytes / cookedBytes).toFixed(2)),
   };
-  console.log(JSON.stringify(summary, null, 2));
-  return summary;
+}
+
+async function runGcolSelfTest(tmpDir) {
+  const glbBytes = buildProceduralCollisionGlb();
+  const inGlb = join(tmpDir, 'selftest_scene.glb');
+  const outGcol = join(tmpDir, 'selftest_scene.gcol');
+  writeFileSync(inGlb, glbBytes);
+
+  const res = await cookCollision(inGlb, outGcol, { dim: 3, profile: 'desktop' });
+  await cookCollision(inGlb, outGcol, { dim: 3, profile: 'desktop', check: true });
+  const parsed = inspectGcolBuffer(readFileSync(outGcol));
+  if (parsed.shapeCount !== 4) {
+    throw new Error(`GCOL self-test expected 4 shapes, got ${parsed.shapeCount}`);
+  }
+  return {
+    status: 'ok',
+    shapes: res.manifest.counts.shapes,
+    boxes: res.manifest.counts.boxes,
+    hulls: res.manifest.counts.hulls,
+    trimeshes: res.manifest.counts.trimeshes,
+    tris: res.manifest.counts.tris,
+    totalBytes: res.manifest.totalBytes,
+    hash: res.manifest.hash,
+  };
+}
+
+async function runVatSelfTest(tmpDir) {
+  const wormBytes = buildProceduralCapsuleWormGlb();
+  if (wormBytes.byteLength >= 30_000) {
+    throw new Error(`Procedural worm GLB (${wormBytes.byteLength} B) exceeds 30 KB limit`);
+  }
+  const inGlb = join(tmpDir, 'worm.glb');
+  const outPrefix = join(tmpDir, 'worm_cooked');
+  writeFileSync(inGlb, wormBytes);
+
+  const scMode = typeof zlib.zstdCompressSync === 'function' ? 'zstd' : 'none';
+  const vatRes = await cookVat(inGlb, outPrefix, {
+    clips: 'idle:loop,walk:loop,attack:once',
+    fps: '30',
+    budget: 'desktop',
+    normals: 'oct8',
+    precision: 'f16',
+    supercompression: scMode,
+    rootMotion: 'strip-xz',
+  });
+  await cookVat(inGlb, outPrefix, {
+    clips: 'idle:loop,walk:loop,attack:once',
+    fps: '30',
+    budget: 'desktop',
+    normals: 'oct8',
+    precision: 'f16',
+    supercompression: scMode,
+    rootMotion: 'strip-xz',
+    check: true,
+  });
+  const inspected = await inspectVatFile(vatRes.jsonPath);
+
+  // Verify decompressed KTX2 + mesh.glb positions on disk vs float64 LBS reference <= 0.6 mm
+  const posKtx2 = readFileSync(`${outPrefix}.vat.pos.ktx2`);
+  const ktxDv = new DataView(posKtx2.buffer, posKtx2.byteOffset, posKtx2.byteLength);
+  const lvlOff = Number(ktxDv.getBigUint64(80, true));
+  const lvlLen = Number(ktxDv.getBigUint64(88, true));
+  const scheme = ktxDv.getUint32(44, true);
+  const rawSlice = posKtx2.subarray(lvlOff, lvlOff + lvlLen);
+  const decodedPayload =
+    scheme === 2 ? new Uint8Array(zlib.zstdDecompressSync(rawSlice)) : rawSlice;
+  const f16U16 = new Uint16Array(
+    decodedPayload.buffer,
+    decodedPayload.byteOffset,
+    decodedPayload.byteLength / 2,
+  );
+
+  const cookedMeshGlb = await parseGlb(readFileSync(`${outPrefix}.mesh.glb`));
+  const diskBindPos = cookedMeshGlb.meshes[0].primitives[0].positions;
+  const parsedIn = await parseGlb(wormBytes);
+  const meshNodeIdx = parsedIn.nodes.findIndex((n) => n.skin !== null);
+  const skin = parsedIn.skins[parsedIn.nodes[meshNodeIdx].skin];
+  const { loadMeshoptimizer } = await import('./gltf/read-glb.mjs');
+  const { MeshoptEncoder } = await loadMeshoptimizer();
+  const inPrim = parsedIn.meshes[parsedIn.nodes[meshNodeIdx].mesh].primitives[0];
+  const reIdx = new Uint32Array(inPrim.indices);
+  const [remap, uniqueV] = MeshoptEncoder.reorderMesh(reIdx, true, true);
+  const dstToSrc = new Uint32Array(uniqueV);
+  for (let s = 0; s < inPrim.vertexCount; s++) {
+    if (remap[s] < uniqueV) dstToSrc[remap[s]] = s;
+  }
+  const ordPos = new Float64Array(uniqueV * 3);
+  const ordNrm = new Float64Array(uniqueV * 3);
+  const ordJnt = new Uint32Array(uniqueV * 4);
+  const ordWgt = new Float64Array(uniqueV * 4);
+  for (let d = 0; d < uniqueV; d++) {
+    const s = dstToSrc[d];
+    ordPos.set(inPrim.positions.subarray(s * 3, s * 3 + 3), d * 3);
+    ordNrm.set(inPrim.normals.subarray(s * 3, s * 3 + 3), d * 3);
+    ordJnt.set(inPrim.joints.subarray(s * 4, s * 4 + 4), d * 4);
+    ordWgt.set(inPrim.weights.subarray(s * 4, s * 4 + 4), d * 4);
+  }
+  const evalRef = evaluateVatAnimationClips({
+    glb: parsedIn,
+    meshNodeIndex: meshNodeIdx,
+    skin,
+    orderedBindPositions: ordPos,
+    orderedBindNormals: ordNrm,
+    orderedJoints: ordJnt,
+    orderedWeights: ordWgt,
+    dequantisedBindPos: new Float32Array(diskBindPos),
+    clipsSpec: [
+      { name: 'idle', loop: true, hold: false },
+      { name: 'walk', loop: true, hold: false },
+      { name: 'attack', loop: false, hold: false },
+    ],
+    fpsMap: new Map(),
+    defaultFps: 30,
+    rootMotionMode: 'strip-xz',
+    eventsByClip: new Map(),
+    forceLoop: false,
+  });
+
+  const V = vatRes.manifest.mesh.vertexCount;
+  const totalFrames = evalRef.totalFrames;
+  let maxErrMm = 0;
+  for (let f = 0; f < totalFrames; f++) {
+    const refDeltas = evalRef.allPosDeltas[f];
+    for (let v = 0; v < V; v++) {
+      const texelIdx = (f * V + v) * 4;
+      const dx = decodeF16(f16U16[texelIdx + 0]);
+      const dy = decodeF16(f16U16[texelIdx + 1]);
+      const dz = decodeF16(f16U16[texelIdx + 2]);
+      const gx = diskBindPos[v * 3 + 0] + dx;
+      const gy = diskBindPos[v * 3 + 1] + dy;
+      const gz = diskBindPos[v * 3 + 2] + dz;
+      const rx = diskBindPos[v * 3 + 0] + refDeltas[v * 3 + 0];
+      const ry = diskBindPos[v * 3 + 1] + refDeltas[v * 3 + 1];
+      const rz = diskBindPos[v * 3 + 2] + refDeltas[v * 3 + 2];
+      const errMm = Math.hypot(gx - rx, gy - ry, gz - rz) * 1000;
+      if (errMm > maxErrMm) maxErrMm = errMm;
+    }
+  }
+  if (maxErrMm > 0.6) {
+    throw new Error(`VAT self-test max error ${maxErrMm.toFixed(4)} mm > 0.6 mm`);
+  }
+
+  return {
+    status: 'ok',
+    fixtureBytes: wormBytes.byteLength,
+    vertexCount: inspected.mesh.vertexCount,
+    clips: inspected.clips.length,
+    totalFrames,
+    cullRadius: inspected.mesh.cullRadius,
+    clipTableHash: inspected.clipTableHash,
+    supercompression: scMode,
+    maxRoundtripErrorMm: Number(maxErrMm.toFixed(4)),
+  };
+}
+
+export async function runMeshoptSelfTest() {
+  const meshopt = await runMeshoptCheck();
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gerry-cooker-selftest-'));
+  try {
+    const gcol = await runGcolSelfTest(tmpDir);
+    const vat = await runVatSelfTest(tmpDir);
+    const summary = {
+      status: 'ok',
+      ...meshopt,
+      gcol,
+      vat,
+    };
+    console.log(JSON.stringify(summary, null, 2));
+    return summary;
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -313,9 +501,6 @@ export async function runMeshoptSelfTest() {
  *
  * NOTE on `--normal-map`: Three.js `MeshStandardNodeMaterial.normalMap` samples standard 3-channel
  * tangent-space RGB (`normal.xyz * 2 - 1`), NOT 2-channel swizzled `rrrg` (`--normal_mode`).
- * Therefore `--normal-map` preserves 3-channel RGB, enforces `--assign_oetf linear`, adds
- * `--normalize` so mipmaps keep unit-length normals, and disables UASTC RDO (`--uastc_rdo_l 0`)
- * to avoid normal-map banding artifacts on glossy PBR surfaces.
  */
 export function buildToktxArgs(inFile, outFile, options = {}) {
   const mode = options.mode ?? 'uastc';
@@ -403,6 +588,33 @@ export function parseCliArgs(argv) {
   let root;
   let normalMap = false;
 
+  // GCOL flags
+  let dim;
+  let profile;
+  let ppm;
+  let ldtkMap;
+  let materials;
+  let collisionLayer;
+  let check = false;
+
+  // VAT flags
+  let clips;
+  let fps;
+  let maxVerts;
+  let budget;
+  let normals;
+  let precision;
+  let supercompression;
+  let rootMotion;
+  const events = [];
+  let lodMesh;
+  let emitRust;
+  let forceLoop = false;
+  let jsonOnly = false;
+
+  let usedGcolFlags = false;
+  let usedVatFlags = false;
+
   const setCommand = (next) => {
     if (command !== null && command !== next) {
       throw new Error(`Conflicting commands '${command}' and '${next}'.`);
@@ -410,17 +622,37 @@ export function parseCliArgs(argv) {
     command = next;
   };
 
-  // Defensively skip pnpm/npm forwarded leading '--' separator token(s) BEFORE the command
   let startIndex = 0;
   while (startIndex < argv.length && argv[startIndex] === '--') {
     startIndex += 1;
   }
 
   let parsingOptions = true;
-  for (let i = startIndex; i < argv.length; i++) {
+  let i = startIndex;
+
+  const readOptValue = (flag, inlineVal) => {
+    let val = inlineVal;
+    if (val === undefined) {
+      val = argv[++i];
+      if (!val || val.startsWith('-')) {
+        throw new Error(`Missing value after ${flag}.`);
+      }
+    } else if (val.length === 0) {
+      throw new Error(`Missing value after ${flag}=.`);
+    }
+    return val;
+  };
+
+  const setUnique = (current, next, flag) => {
+    if (current !== undefined && current !== next) {
+      throw new Error(`Conflicting duplicate ${flag} values '${current}' and '${next}'.`);
+    }
+    return next;
+  };
+
+  for (; i < argv.length; i++) {
     const arg = argv[i];
     if (parsingOptions && arg === '--') {
-      // Standard POSIX end-of-options sentinel: all remaining tokens are positional arguments
       parsingOptions = false;
       continue;
     }
@@ -428,6 +660,10 @@ export function parseCliArgs(argv) {
       positionals.push(arg);
       continue;
     }
+
+    const eqIdx = arg.indexOf('=');
+    const flagName = eqIdx !== -1 && arg.startsWith('--') ? arg.slice(0, eqIdx) : arg;
+    const inlineVal = eqIdx !== -1 && arg.startsWith('--') ? arg.slice(eqIdx + 1) : undefined;
 
     if (arg === '--help' || arg === '-h') {
       setCommand('help');
@@ -439,56 +675,141 @@ export function parseCliArgs(argv) {
       setCommand('cook-ktx2');
     } else if (arg === '--cook-gltf') {
       setCommand('cook-gltf');
-    } else if (arg === '--mode') {
-      const val = argv[++i];
+    } else if (arg === '--cook-collision') {
+      setCommand('cook-collision');
+    } else if (arg === '--cook-vat') {
+      setCommand('cook-vat');
+    } else if (arg === '--inspect-vat') {
+      setCommand('inspect-vat');
+    } else if (flagName === '--mode') {
+      const val = inlineVal !== undefined ? inlineVal : argv[++i];
       if (!val || val.startsWith('-')) {
         throw new Error('Missing value after --mode. Allowed values: uastc, etc1s.');
       }
-      if (mode !== undefined && mode !== val) {
-        throw new Error(`Conflicting duplicate --mode values '${mode}' and '${val}'.`);
-      }
-      mode = val;
-    } else if (arg.startsWith('--mode=')) {
-      const val = arg.slice('--mode='.length);
-      if (mode !== undefined && mode !== val) {
-        throw new Error(`Conflicting duplicate --mode values '${mode}' and '${val}'.`);
-      }
-      mode = val;
-    } else if (arg === '--colorspace') {
-      const val = argv[++i];
+      mode = setUnique(mode, val, '--mode');
+    } else if (flagName === '--colorspace') {
+      const val = inlineVal !== undefined ? inlineVal : argv[++i];
       if (!val || val.startsWith('-')) {
         throw new Error('Missing value after --colorspace. Allowed values: srgb, linear.');
       }
-      if (colorspace !== undefined && colorspace !== val) {
-        throw new Error(`Conflicting duplicate --colorspace values '${colorspace}' and '${val}'.`);
-      }
-      colorspace = val;
-    } else if (arg.startsWith('--colorspace=')) {
-      const val = arg.slice('--colorspace='.length);
-      if (colorspace !== undefined && colorspace !== val) {
-        throw new Error(`Conflicting duplicate --colorspace values '${colorspace}' and '${val}'.`);
-      }
-      colorspace = val;
-    } else if (arg === '--root') {
-      const val = argv[++i];
+      colorspace = setUnique(colorspace, val, '--colorspace');
+    } else if (flagName === '--root') {
+      const val = inlineVal !== undefined ? inlineVal : argv[++i];
       if (!val || val.startsWith('-')) {
-        throw new Error('Missing directory path after --root.');
+        throw new Error(
+          inlineVal !== undefined ? 'Missing directory path after --root=.' : 'Missing directory path after --root.',
+        );
       }
-      if (root !== undefined && root !== val) {
-        throw new Error(`Conflicting duplicate --root values '${root}' and '${val}'.`);
-      }
-      root = val;
-    } else if (arg.startsWith('--root=')) {
-      const val = arg.slice('--root='.length);
-      if (!val || val.startsWith('-')) {
-        throw new Error('Missing directory path after --root=.');
-      }
-      if (root !== undefined && root !== val) {
-        throw new Error(`Conflicting duplicate --root values '${root}' and '${val}'.`);
-      }
-      root = val;
+      root = setUnique(root, val, '--root');
     } else if (arg === '--normal-map') {
       normalMap = true;
+    } else if (flagName === '--dim') {
+      usedGcolFlags = true;
+      const val = readOptValue('--dim', inlineVal);
+      if (val !== '2' && val !== '3') {
+        throw new Error(`Invalid --dim '${val}'. Allowed values: 2, 3.`);
+      }
+      dim = setUnique(dim, Number(val), '--dim');
+    } else if (flagName === '--profile') {
+      usedGcolFlags = true;
+      const val = readOptValue('--profile', inlineVal);
+      if (val !== 'desktop' && val !== 'mobile') {
+        throw new Error(`Invalid --profile '${val}'. Allowed values: desktop, mobile.`);
+      }
+      profile = setUnique(profile, val, '--profile');
+    } else if (flagName === '--ppm') {
+      usedGcolFlags = true;
+      const val = readOptValue('--ppm', inlineVal);
+      const num = Number(val);
+      if (!Number.isFinite(num) || num <= 0) {
+        throw new Error(`Invalid --ppm '${val}'; must be a positive finite number.`);
+      }
+      ppm = setUnique(ppm, num, '--ppm');
+    } else if (flagName === '--ldtk-map') {
+      usedGcolFlags = true;
+      ldtkMap = setUnique(ldtkMap, readOptValue('--ldtk-map', inlineVal), '--ldtk-map');
+    } else if (flagName === '--materials') {
+      usedGcolFlags = true;
+      materials = setUnique(materials, readOptValue('--materials', inlineVal), '--materials');
+    } else if (flagName === '--collision-layer') {
+      usedGcolFlags = true;
+      collisionLayer = setUnique(
+        collisionLayer,
+        readOptValue('--collision-layer', inlineVal),
+        '--collision-layer',
+      );
+    } else if (arg === '--check') {
+      check = true;
+    } else if (flagName === '--clips') {
+      usedVatFlags = true;
+      clips = setUnique(clips, readOptValue('--clips', inlineVal), '--clips');
+    } else if (flagName === '--fps') {
+      usedVatFlags = true;
+      fps = setUnique(fps, readOptValue('--fps', inlineVal), '--fps');
+    } else if (flagName === '--max-verts') {
+      usedVatFlags = true;
+      const val = readOptValue('--max-verts', inlineVal);
+      const num = Number(val);
+      if (!Number.isInteger(num) || num <= 0) {
+        throw new Error(`Invalid --max-verts '${val}'; must be a positive integer.`);
+      }
+      maxVerts = setUnique(maxVerts, num, '--max-verts');
+    } else if (flagName === '--budget') {
+      usedVatFlags = true;
+      const val = readOptValue('--budget', inlineVal);
+      if (val !== 'desktop' && val !== 'mobile' && val !== 'mobile-balanced') {
+        throw new Error(`Invalid --budget '${val}'. Allowed values: desktop, mobile.`);
+      }
+      budget = setUnique(budget, val, '--budget');
+    } else if (flagName === '--normals') {
+      usedVatFlags = true;
+      const val = readOptValue('--normals', inlineVal);
+      if (val !== 'oct8' && val !== 'none') {
+        throw new Error(`Invalid --normals '${val}'. Allowed values: oct8, none.`);
+      }
+      normals = setUnique(normals, val, '--normals');
+    } else if (flagName === '--precision') {
+      usedVatFlags = true;
+      const val = readOptValue('--precision', inlineVal);
+      if (val !== 'f16' && val !== 'f32') {
+        throw new Error(`Invalid --precision '${val}'. Allowed values: f16, f32.`);
+      }
+      precision = setUnique(precision, val, '--precision');
+    } else if (flagName === '--supercompression') {
+      usedVatFlags = true;
+      const val = readOptValue('--supercompression', inlineVal);
+      if (val !== 'zstd' && val !== 'none') {
+        throw new Error(`Invalid --supercompression '${val}'. Allowed values: zstd, none.`);
+      }
+      supercompression = setUnique(
+        supercompression,
+        val,
+        '--supercompression',
+      );
+    } else if (flagName === '--root-motion') {
+      usedVatFlags = true;
+      const val = readOptValue('--root-motion', inlineVal);
+      if (val !== 'strip-xz' && val !== 'strip-xyz' && val !== 'keep') {
+        throw new Error(
+          `Invalid --root-motion '${val}'. Allowed values: strip-xz, strip-xyz, keep.`,
+        );
+      }
+      rootMotion = setUnique(rootMotion, val, '--root-motion');
+    } else if (flagName === '--event') {
+      usedVatFlags = true;
+      events.push(readOptValue('--event', inlineVal));
+    } else if (flagName === '--lod-mesh') {
+      usedVatFlags = true;
+      lodMesh = setUnique(lodMesh, readOptValue('--lod-mesh', inlineVal), '--lod-mesh');
+    } else if (flagName === '--emit-rust') {
+      usedVatFlags = true;
+      emitRust = setUnique(emitRust, readOptValue('--emit-rust', inlineVal), '--emit-rust');
+    } else if (arg === '--force-loop') {
+      usedVatFlags = true;
+      forceLoop = true;
+    } else if (arg === '--json-only') {
+      usedVatFlags = true;
+      jsonOnly = true;
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown flag '${arg}'. Run with --help for usage.`);
     } else {
@@ -496,7 +817,201 @@ export function parseCliArgs(argv) {
     }
   }
 
-  return { command, positionals, mode, colorspace, normalMap, root };
+  // Keep original 6-key object shape when running legacy commands with legacy flags
+  if (
+    command !== 'cook-collision' &&
+    command !== 'cook-vat' &&
+    command !== 'inspect-vat' &&
+    !usedGcolFlags &&
+    !usedVatFlags &&
+    !check
+  ) {
+    return { command, positionals, mode, colorspace, normalMap, root };
+  }
+
+  return {
+    command,
+    positionals,
+    mode,
+    colorspace,
+    normalMap,
+    root,
+    dim,
+    profile,
+    ppm,
+    ldtkMap,
+    materials,
+    collisionLayer,
+    check,
+    clips,
+    fps,
+    maxVerts,
+    budget,
+    normals,
+    precision,
+    supercompression,
+    rootMotion,
+    events,
+    lodMesh,
+    emitRust,
+    forceLoop,
+    jsonOnly,
+  };
+}
+
+export async function cookCollisionCli(inFileRaw, outFileRaw, options = {}) {
+  const inPath = validateSafePathArg('input', inFileRaw, true, options.root);
+  const outPath = validateSafePathArg('output', outFileRaw, false, options.root);
+  const manifestPath = validateSafePathArg('output manifest', `${outPath}.json`, false, options.root);
+  assertDistinctInOutPaths(inPath, outPath);
+  assertDistinctInOutPaths(inPath, manifestPath);
+
+  let materialsPath;
+  if (options.materials !== undefined) {
+    materialsPath = validateSafePathArg('materials', options.materials, true, options.root);
+  }
+
+  const res = await cookCollision(inPath, outPath, {
+    dim: options.dim,
+    profile: options.profile,
+    ppm: options.ppm,
+    ldtkMap: options.ldtkMap,
+    materialsPath,
+    collisionLayer: options.collisionLayer,
+    check: Boolean(options.check),
+  });
+  return {
+    status: 'ok',
+    checked: res.checked,
+    outPath: res.outPath,
+    manifestPath: res.manifestPath,
+    hash: res.manifest.hash,
+    dim: res.manifest.dim,
+    profile: res.manifest.profile,
+    counts: res.manifest.counts,
+    warnings: res.manifest.warnings,
+  };
+}
+
+export async function cookVatCli(inFileRaw, outPrefixRaw, options = {}) {
+  const inPath = validateSafePathArg('input', inFileRaw, true, options.root);
+  const outPrefix = validateSafePathArg('output prefix', outPrefixRaw, false, options.root);
+
+  const derivedOutputs = [
+    `${outPrefix}.mesh.glb`,
+    `${outPrefix}.vat.pos.ktx2`,
+    `${outPrefix}.vat.nrm.ktx2`,
+    `${outPrefix}.vat.json`,
+  ];
+  for (const outItem of derivedOutputs) {
+    const safeOut = validateSafePathArg('derived output', outItem, false, options.root);
+    assertDistinctInOutPaths(inPath, safeOut);
+  }
+
+  let lodMeshPath;
+  if (options.lodMesh !== undefined) {
+    lodMeshPath = validateSafePathArg('lod-mesh', options.lodMesh, true, options.root);
+    for (const suffix of ['.lod1.mesh.glb', '.lod1.vat.pos.ktx2']) {
+      const derivedLod = validateSafePathArg('lod1 output', `${outPrefix}${suffix}`, false, options.root);
+      assertDistinctInOutPaths(lodMeshPath, derivedLod);
+    }
+  }
+
+  let emitRustPath;
+  if (options.emitRust !== undefined) {
+    emitRustPath = validateSafePathArg('emit-rust', options.emitRust, false, options.root);
+    assertDistinctInOutPaths(inPath, emitRustPath);
+  }
+
+  const res = await cookVat(inPath, outPrefix, {
+    clips: options.clips,
+    fps: options.fps,
+    maxVerts: options.maxVerts,
+    budget: options.budget,
+    normals: options.normals,
+    precision: options.precision,
+    supercompression: options.supercompression,
+    rootMotion: options.rootMotion,
+    events: options.events,
+    lodMesh: lodMeshPath,
+    emitRust: emitRustPath,
+    forceLoop: Boolean(options.forceLoop),
+    jsonOnly: Boolean(options.jsonOnly),
+    check: Boolean(options.check),
+  });
+
+  return {
+    status: 'ok',
+    checked: res.checked,
+    jsonPath: res.jsonPath,
+    mesh: res.manifest.mesh,
+    clipTableHash: `0x${res.manifest.clipTableHash.toString(16).padStart(8, '0')}`,
+    clips: res.manifest.clips.length,
+    payloadSha256: res.manifest.payloadSha256,
+    warnings: res.manifest.warnings,
+  };
+}
+
+export async function inspectVatCli(vatJsonRaw, options = {}) {
+  const vatPath = validateSafePathArg('VAT manifest', vatJsonRaw, true, options.root);
+  if (options.root !== undefined) {
+    const parsed = JSON.parse(readFileSync(vatPath, 'utf8'));
+    const baseDir = dirname(vatPath);
+    if (parsed?.mesh?.file) {
+      validateSafePathArg('VAT mesh', resolve(baseDir, parsed.mesh.file), true, options.root);
+    }
+    if (parsed?.textures?.position?.file) {
+      validateSafePathArg(
+        'VAT position texture',
+        resolve(baseDir, parsed.textures.position.file),
+        true,
+        options.root,
+      );
+    }
+    if (parsed?.textures?.normal?.file) {
+      validateSafePathArg(
+        'VAT normal texture',
+        resolve(baseDir, parsed.textures.normal.file),
+        true,
+        options.root,
+      );
+    }
+  }
+  return inspectVatFile(vatPath);
+}
+
+function assertNoOtherFlags(parsed, allowed) {
+  const flags = {
+    mode: parsed.mode !== undefined,
+    colorspace: parsed.colorspace !== undefined,
+    normalMap: Boolean(parsed.normalMap),
+    root: parsed.root !== undefined,
+    dim: parsed.dim !== undefined,
+    profile: parsed.profile !== undefined,
+    ppm: parsed.ppm !== undefined,
+    ldtkMap: parsed.ldtkMap !== undefined,
+    materials: parsed.materials !== undefined,
+    collisionLayer: parsed.collisionLayer !== undefined,
+    check: Boolean(parsed.check),
+    clips: parsed.clips !== undefined,
+    fps: parsed.fps !== undefined,
+    maxVerts: parsed.maxVerts !== undefined,
+    budget: parsed.budget !== undefined,
+    normals: parsed.normals !== undefined,
+    precision: parsed.precision !== undefined,
+    supercompression: parsed.supercompression !== undefined,
+    rootMotion: parsed.rootMotion !== undefined,
+    events: Array.isArray(parsed.events) && parsed.events.length > 0,
+    lodMesh: parsed.lodMesh !== undefined,
+    emitRust: parsed.emitRust !== undefined,
+    forceLoop: Boolean(parsed.forceLoop),
+    jsonOnly: Boolean(parsed.jsonOnly),
+  };
+  for (const [k, isSet] of Object.entries(flags)) {
+    if (isSet && !allowed.has(k)) {
+      throw new Error(`Flag '${k}' is not supported for --${parsed.command}.`);
+    }
+  }
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -507,42 +1022,29 @@ export async function main(argv = process.argv.slice(2)) {
     }
     const parsed = parseCliArgs(argv);
     if (parsed.command === 'help') {
-      if (
-        parsed.positionals.length > 0 ||
-        parsed.mode !== undefined ||
-        parsed.colorspace !== undefined ||
-        parsed.normalMap ||
-        parsed.root !== undefined
-      ) {
+      if (parsed.positionals.length > 0) {
         throw new Error('--help does not accept additional arguments.');
       }
+      assertNoOtherFlags(parsed, new Set());
       printHelp();
     } else if (parsed.command === 'self-test') {
-      if (
-        parsed.positionals.length > 0 ||
-        parsed.mode !== undefined ||
-        parsed.colorspace !== undefined ||
-        parsed.normalMap ||
-        parsed.root !== undefined
-      ) {
+      if (parsed.positionals.length > 0) {
         throw new Error('--self-test does not accept additional arguments.');
       }
+      assertNoOtherFlags(parsed, new Set());
       await runMeshoptSelfTest();
     } else if (parsed.command === 'inspect-ktx2') {
-      if (
-        parsed.positionals.length !== 1 ||
-        parsed.mode !== undefined ||
-        parsed.colorspace !== undefined ||
-        parsed.normalMap
-      ) {
+      if (parsed.positionals.length !== 1) {
         throw new Error('--inspect-ktx2 expects exactly 1 file path and no KTX2 encode flags.');
       }
+      assertNoOtherFlags(parsed, new Set(['root']));
       const filePath = validateSafePathArg('KTX2', parsed.positionals[0], true, parsed.root);
       console.log(JSON.stringify(inspectKtx2File(filePath), null, 2));
     } else if (parsed.command === 'cook-ktx2') {
       if (parsed.positionals.length !== 2) {
         throw new Error('--cook-ktx2 expects exactly <in.png> <out.ktx2>.');
       }
+      assertNoOtherFlags(parsed, new Set(['mode', 'colorspace', 'normalMap', 'root']));
       cookKtx2External(parsed.positionals[0], parsed.positionals[1], {
         mode: parsed.mode,
         colorspace: parsed.colorspace,
@@ -550,17 +1052,56 @@ export async function main(argv = process.argv.slice(2)) {
         root: parsed.root,
       });
     } else if (parsed.command === 'cook-gltf') {
-      if (
-        parsed.positionals.length !== 2 ||
-        parsed.mode !== undefined ||
-        parsed.colorspace !== undefined ||
-        parsed.normalMap
-      ) {
+      if (parsed.positionals.length !== 2) {
         throw new Error('--cook-gltf expects exactly <in.glb> <out.glb> and no KTX2 flags.');
       }
+      assertNoOtherFlags(parsed, new Set(['root']));
       cookGltfExternal(parsed.positionals[0], parsed.positionals[1], {
         root: parsed.root,
       });
+    } else if (parsed.command === 'cook-collision') {
+      if (parsed.positionals.length !== 2) {
+        throw new Error('--cook-collision expects exactly <in.glb|in.tmj|in.ldtk> <out.gcol>.');
+      }
+      assertNoOtherFlags(
+        parsed,
+        new Set(['dim', 'profile', 'ppm', 'ldtkMap', 'materials', 'collisionLayer', 'check', 'root']),
+      );
+      const summary = await cookCollisionCli(parsed.positionals[0], parsed.positionals[1], parsed);
+      console.log(JSON.stringify(summary, null, 2));
+    } else if (parsed.command === 'cook-vat') {
+      if (parsed.positionals.length !== 2) {
+        throw new Error('--cook-vat expects exactly <in.glb> <outDir>/<name>.');
+      }
+      assertNoOtherFlags(
+        parsed,
+        new Set([
+          'clips',
+          'fps',
+          'maxVerts',
+          'budget',
+          'normals',
+          'precision',
+          'supercompression',
+          'rootMotion',
+          'events',
+          'lodMesh',
+          'emitRust',
+          'forceLoop',
+          'jsonOnly',
+          'check',
+          'root',
+        ]),
+      );
+      const summary = await cookVatCli(parsed.positionals[0], parsed.positionals[1], parsed);
+      console.log(JSON.stringify(summary, null, 2));
+    } else if (parsed.command === 'inspect-vat') {
+      if (parsed.positionals.length !== 1) {
+        throw new Error('--inspect-vat expects exactly <name.vat.json>.');
+      }
+      assertNoOtherFlags(parsed, new Set(['root']));
+      const summary = await inspectVatCli(parsed.positionals[0], parsed);
+      console.log(JSON.stringify(summary, null, 2));
     } else {
       throw new Error('Missing command flag. Run with --help for usage.');
     }

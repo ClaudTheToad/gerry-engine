@@ -616,9 +616,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
 
     // 8. `Escape` opens Tier-1 Pause UI — wait for CSS opacity transition completion before screenshotting
     await page.keyboard.press('Escape');
-    await page.waitForSelector('.e3-pause-scrim[data-open="true"]', { state: 'visible' });
+    await page.waitForSelector('.ge-pause-scrim[data-open="true"]', { state: 'visible' });
     await page.waitForFunction(() => {
-      const scrim = document.querySelector('.e3-pause-scrim');
+      const scrim = document.querySelector('.ge-pause-scrim');
       return Boolean(scrim && parseFloat(window.getComputedStyle(scrim).opacity) >= 0.99);
     });
 
@@ -631,14 +631,14 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
 
     // 8b. Verify WCAG ARIA wiring, live keybind remap, and audio bus slider interaction inside Pause UI
     const ariaCheck = await page.evaluate(() => {
-      const dialog = document.querySelector<HTMLElement>('.e3-pause-scrim[role="dialog"]');
+      const dialog = document.querySelector<HTMLElement>('.ge-pause-scrim[role="dialog"]');
       const labelledBy = dialog?.getAttribute('aria-labelledby') ?? '';
       const heading = labelledBy ? document.getElementById(labelledBy) : null;
       const rebindBtn = document.querySelector<HTMLButtonElement>(
-        'button.e3-btn[data-rebind-action="0"]',
+        'button.ge-btn[data-rebind-action="0"]',
       );
       const sliderVal = document.querySelector<HTMLElement>(
-        '.e3-slider-row > span[aria-hidden="true"]',
+        '.ge-slider-row > span[aria-hidden="true"]',
       );
       return {
         hasHeadingLink: Boolean(heading && heading.tagName === 'H2'),
@@ -653,7 +653,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     expect(ariaCheck.sliderValAriaHidden).toBe('true');
 
     // Interactive keybind remap: rebind Move Forward (action 0) to KeyI, then restore KeyW
-    const moveFwdBtn = page.locator('button.e3-btn[data-rebind-action="0"]');
+    const moveFwdBtn = page.locator('button.ge-btn[data-rebind-action="0"]');
     await moveFwdBtn.click();
     await page.keyboard.press('KeyI');
     await expect(moveFwdBtn).toHaveText('KeyI');
@@ -673,7 +673,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     // Resume via real button click and verify `display: none` (`0` compositor layers over gameplay swapchain)
     await page.click('button[data-action="resume"]');
     const scrimDisplay = await page.evaluate(() => {
-      const scrim = document.querySelector('.e3-pause-scrim')!;
+      const scrim = document.querySelector('.ge-pause-scrim')!;
       return window.getComputedStyle(scrim).display;
     });
     expect(scrimDisplay).toBe('none');
@@ -953,7 +953,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
 
     // 2. Paused viewport resize + resume verifies paused frustum re-cull & static re-render
     await page.keyboard.press('Escape');
-    await page.waitForSelector('.e3-pause-scrim[data-open="true"]', { state: 'visible' });
+    await page.waitForSelector('.ge-pause-scrim[data-open="true"]', { state: 'visible' });
     await page.setViewportSize({ width: 800, height: 600 });
     await page.click('button[data-action="resume"]');
     const afterResumeStart = (await page.evaluate(() => window.__ENGINE__!.requestMetrics()))
@@ -1162,7 +1162,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expectZeroErrorsAndCspViolations(page, errors);
   });
 
-  test('Gate 0.1E — GitHub Pages /gerry-engine/ Subpath Boot & @3engine/bench-harness Smoke Test', async ({
+  test('Gate 0.1E — GitHub Pages /gerry-engine/ Subpath Boot & @gerry-engine/bench-harness Smoke Test', async ({
     page,
     context,
   }, testInfo) => {
@@ -1216,7 +1216,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
       await context.unroute('http://127.0.0.1:4173/gerry-engine/**');
     }
 
-    // 2. `@3engine/bench-harness` dedicated server smoke test (runs whenever bench-harness server is active)
+    // 2. `@gerry-engine/bench-harness` dedicated server smoke test (runs whenever bench-harness server is active)
     if (BENCH_HARNESS_SERVER_AVAILABLE) {
       const benchPage = await context.newPage();
       try {

@@ -515,7 +515,7 @@ export class CspSafeKTX2Loader extends THREE.Loader {
           this.workerPool.setWorkerCreator(() => {
             const worker = new Worker(BASIS_TRANSCODER_WORKER_URL, {
               type: 'module',
-              name: '3engine-basis-transcoder',
+              name: 'gerry-engine-basis-transcoder',
             });
             const transcoderBinary = binaryContent.slice(0);
             worker.postMessage(
@@ -719,7 +719,7 @@ export function registerCspSafeGlbImagePlugin(gltfLoader: GLTFLoader): void {
   gltfLoader.register((rawParser) => {
     const parser = rawParser as unknown as GltfParserLike;
     return {
-      name: '3engine-csp-safe-glb-images',
+      name: 'gerry-engine-csp-safe-glb-images',
       loadTexture(textureIndex: number): Promise<THREE.Texture> | null {
         if (typeof createImageBitmap !== 'function') {
           return null;

@@ -1,0 +1,340 @@
+{
+  "schema": "gerry.gcol/1",
+  "dim": 3,
+  "profile": "desktop",
+  "hash": "0xeb11ad2c0bbeeeef",
+  "hashLo": 197062383,
+  "hashHi": 3943804204,
+  "totalBytes": 4288,
+  "counts": {
+    "shapes": 24,
+    "boxes": 20,
+    "trimeshes": 0,
+    "hulls": 4,
+    "convexPolys2D": 0,
+    "polylines2D": 0,
+    "tris": 120,
+    "verts": 68,
+    "indices": 360,
+    "materials": 7
+  },
+  "worldAabb": {
+    "min": [
+      -200,
+      -2,
+      -200
+    ],
+    "max": [
+      200,
+      5,
+      200
+    ]
+  },
+  "materials": [
+    {
+      "id": 0,
+      "name": "concrete",
+      "nameHash": "0x722143be"
+    },
+    {
+      "id": 1,
+      "name": "cover",
+      "nameHash": "0xbacd0480"
+    },
+    {
+      "id": 2,
+      "name": "door",
+      "nameHash": "0x21f5b729"
+    },
+    {
+      "id": 3,
+      "name": "floor",
+      "nameHash": "0xb8e70c1d"
+    },
+    {
+      "id": 4,
+      "name": "hall",
+      "nameHash": "0xd0bebf32"
+    },
+    {
+      "id": 5,
+      "name": "occlusion_wall",
+      "nameHash": "0x4aafe363"
+    },
+    {
+      "id": 6,
+      "name": "pillar",
+      "nameHash": "0x49473311"
+    }
+  ],
+  "groups": {
+    "vault_door": 1
+  },
+  "shapes": [
+    {
+      "name": "COL_BOX_arena_back",
+      "nameHash": "0x86ff0863",
+      "kind": "box",
+      "material": "hall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_arena_east",
+      "nameHash": "0x56917f25",
+      "kind": "box",
+      "material": "hall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_arena_west",
+      "nameHash": "0xabcde5ef",
+      "kind": "box",
+      "material": "hall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_boss_dais",
+      "nameHash": "0x4e1c6fc9",
+      "kind": "box",
+      "material": "concrete",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_corridor_east",
+      "nameHash": "0x20d79752",
+      "kind": "box",
+      "material": "hall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_corridor_west",
+      "nameHash": "0x46918af0",
+      "kind": "box",
+      "material": "hall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_cover_tut_0",
+      "nameHash": "0xe5c8807e",
+      "kind": "box",
+      "material": "cover",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_cover_tut_1",
+      "nameHash": "0xe6c88211",
+      "kind": "box",
+      "material": "cover",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_door_lintel",
+      "nameHash": "0xb1e44c7d",
+      "kind": "box",
+      "material": "occlusion_wall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_floor",
+      "nameHash": "0xf2b7a3ee",
+      "kind": "box",
+      "material": "floor",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_hall_east",
+      "nameHash": "0xaa972601",
+      "kind": "box",
+      "material": "hall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_hall_north_l",
+      "nameHash": "0x0ab75e5c",
+      "kind": "box",
+      "material": "hall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_hall_north_r",
+      "nameHash": "0x00b74e9e",
+      "kind": "box",
+      "material": "hall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_hall_south",
+      "nameHash": "0xf5cc1495",
+      "kind": "box",
+      "material": "hall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_hall_west",
+      "nameHash": "0x6fb8a283",
+      "kind": "box",
+      "material": "hall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_shared_wall_left",
+      "nameHash": "0x7d53278a",
+      "kind": "box",
+      "material": "occlusion_wall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_shared_wall_right",
+      "nameHash": "0xb88f2dd7",
+      "kind": "box",
+      "material": "occlusion_wall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_shared_wall_slit_hi",
+      "nameHash": "0xda23ca45",
+      "kind": "box",
+      "material": "occlusion_wall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_shared_wall_slit_low",
+      "nameHash": "0x5aba9d68",
+      "kind": "box",
+      "material": "occlusion_wall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_vault_door",
+      "nameHash": "0x4f659ea5",
+      "kind": "box",
+      "material": "door",
+      "group": "vault_door",
+      "groupId": 1,
+      "flags": 203,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_HULL_arena_pillar_0",
+      "nameHash": "0x27851d49",
+      "kind": "hull",
+      "material": "pillar",
+      "group": null,
+      "groupId": 0,
+      "flags": 67,
+      "tris": 30,
+      "verts": 17
+    },
+    {
+      "name": "COL_HULL_arena_pillar_1",
+      "nameHash": "0x26851bb6",
+      "kind": "hull",
+      "material": "pillar",
+      "group": null,
+      "groupId": 0,
+      "flags": 67,
+      "tris": 30,
+      "verts": 17
+    },
+    {
+      "name": "COL_HULL_arena_pillar_2",
+      "nameHash": "0x25851a23",
+      "kind": "hull",
+      "material": "pillar",
+      "group": null,
+      "groupId": 0,
+      "flags": 67,
+      "tris": 30,
+      "verts": 17
+    },
+    {
+      "name": "COL_HULL_arena_pillar_3",
+      "nameHash": "0x24851890",
+      "kind": "hull",
+      "material": "pillar",
+      "group": null,
+      "groupId": 0,
+      "flags": 67,
+      "tris": 30,
+      "verts": 17
+    }
+  ],
+  "warnings": []
+}

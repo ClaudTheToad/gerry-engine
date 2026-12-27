@@ -5,6 +5,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
   AUDIO_PACKET_BYTE_OFFSETS,
+  AUDIO_PARAM_REVERB_RETURN_GAIN,
   AUDIO_SPSC_CAPACITY,
   AUDIO_TRANSFER_BATCH_BYTE_OFFSETS,
   AUDIO_TRANSFER_BATCH_CAPACITY,
@@ -12,9 +13,10 @@ import {
   AUDIO_WASM_MEMORY_PAGES,
   AudioBusId,
   AudioOpcode,
-} from '@3engine/abi';
+  DSP_ABI_VERSION,
+} from '../src/abi.generated';
+import * as AudioHostAbiGenerated from '../src/abi.generated';
 import {
-  AUDIO_WORKLET_PROCESSOR_SOURCE,
   AudioEngineHost,
   AudioPacketScratchEncoder,
   BuiltinProceduralAssetId,
@@ -28,7 +30,7 @@ import {
   type TransferableMessagePortLike,
 } from '../src/index';
 
-const WASM_PATH = resolve(import.meta.dirname, '../../abi/wasm/engine_audio_dsp.wasm');
+const WASM_PATH = resolve(import.meta.dirname, '../../abi/wasm/gerry_audio_dsp.wasm');
 
 async function flushMicrotasks(turns = 8): Promise<void> {
   for (let i = 0; i < turns; i++) {
@@ -88,11 +90,15 @@ function encodeAscii(str: string): number[] {
  */
 function buildSyntheticDspWasm(opts: {
   includeSlabPtr?: boolean;
+  includeAbiVersion?: boolean;
+  abiVersion?: number;
   slabPtr?: number;
   slabCap?: number;
   userOffset?: number;
 }): WebAssembly.Module {
   const includeSlabPtr = opts.includeSlabPtr ?? true;
+  const includeAbiVersion = opts.includeAbiVersion ?? true;
+  const abiVersion = opts.abiVersion ?? DSP_ABI_VERSION;
   const slabPtr = opts.slabPtr ?? 65_536;
   const slabCap = opts.slabCap ?? 1024 * 1024;
   const userOffset = opts.userOffset ?? 65_536;
@@ -110,7 +116,8 @@ function buildSyntheticDspWasm(opts: {
   // 3: dsp_slab_ptr ()->i32         [type 1]
   // 4: dsp_slab_capacity_bytes      [type 1]
   // 5: dsp_user_slab_offset         [type 1]
-  pushSection(out, 3, [6, 0, 0, 1, 1, 1, 1]);
+  // 6: dsp_abi_version              [type 1]
+  pushSection(out, 3, [7, 0, 0, 1, 1, 1, 1, 1]);
 
   // Memory section: 1 memory, min=max=AUDIO_WASM_MEMORY_PAGES (1024 pages = 64 MiB)
   const memSec: number[] = [1, 0x01];
@@ -134,6 +141,9 @@ function buildSyntheticDspWasm(opts: {
   if (includeSlabPtr) {
     exportsList.push({ name: 'dsp_slab_ptr', kind: 0x00, idx: 3 });
   }
+  if (includeAbiVersion) {
+    exportsList.push({ name: 'dsp_abi_version', kind: 0x00, idx: 6 });
+  }
   const expSec: number[] = [];
   pushUleb(expSec, exportsList.length);
   for (const e of exportsList) {
@@ -154,13 +164,14 @@ function buildSyntheticDspWasm(opts: {
   };
   const emptyBody = [2, 0x00, 0x0b];
   const codeSec: number[] = [
-    6,
+    7,
     ...emptyBody,
     ...emptyBody,
     ...makeConstBody(0),
     ...makeConstBody(slabPtr),
     ...makeConstBody(slabCap),
     ...makeConstBody(userOffset),
+    ...makeConstBody(abiVersion),
   ];
   pushSection(out, 10, codeSec);
 
@@ -650,71 +661,36 @@ describe('Audio Host Phase 2 — Lifecycle, Coalescing, Mode B Burst, Worklet En
     expect(assetOffCalls).toBe(1);
     expect(assetClosed).toBe(true);
 
-    // --- 2. Legacy AUDIO_WORKLET_PROCESSOR_SOURCE: global sampleRate override + SHUTDOWN closes both ports ---
-    let InlineCtor: (new () => {
-      port: {
-        onmessage: ((ev: { data: unknown }) => void) | null;
-        postMessage: (d: unknown) => void;
-        close: () => void;
-        closed: boolean;
-      };
-      process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
-    }) | null = null;
-    const inlinePosted: unknown[] = [];
-    class MockInlineBase {
-      public port = {
-        closed: false,
-        onmessage: null as ((ev: { data: unknown }) => void) | null,
-        postMessage: (d: unknown) => {
-          inlinePosted.push(d);
-        },
-        close() {
-          this.closed = true;
-        },
-      };
-    }
-    const runInline = new Function(
-      'AudioWorkletProcessor',
-      'registerProcessor',
-      'sampleRate',
-      AUDIO_WORKLET_PROCESSOR_SOURCE,
-    );
-    runInline(
-      MockInlineBase,
-      (_name: string, ctor: typeof InlineCtor) => {
-        InlineCtor = ctor;
-      },
-      96_000,
-    );
-    const inlineProc = new InlineCtor!();
-    const inlineAssetPort = {
+    // --- 2. EngineAudioWorkletKernel: wasmBytes INIT_DSP + SHUTDOWN closes both ports cleanly ---
+    const directKernel = new EngineAudioWorkletKernel();
+    const directPosted: unknown[] = [];
+    const spyDirectCtrl: TransferableMessagePortLike = {
+      postMessage: (m) => directPosted.push(m),
+      close: () => {},
+    };
+    const directAssetPort: TransferableMessagePortLike & { closed: boolean } = {
       closed: false,
-      onmessage: null as ((ev: { data: unknown }) => void) | null,
       postMessage: () => {},
       close() {
         this.closed = true;
       },
     };
-    inlineProc.port.onmessage?.({
-      data: {
-        type: 'INIT_DSP',
-        dspModule,
-        sampleRate: 48_000,
-        assetPort: inlineAssetPort,
-      },
+    directKernel.attachControlPort(spyDirectCtrl);
+    directKernel.handleControlMessage({
+      type: 'INIT_DSP',
+      wasmBytes: wasmBytes.slice().buffer,
+      sampleRate: 96_000,
+      assetPort: directAssetPort,
     });
     const ref96 = new EngineAudioWorkletKernel().initFromModule(dspModule, 96_000, null);
-    const inlineReady = inlinePosted.find(
+    const directReady = directPosted.find(
       (m): m is { type: 'DSP_READY'; userSlabOffset: number } =>
         typeof m === 'object' && m !== null && (m as { type?: string }).type === 'DSP_READY',
     );
-    expect(inlineReady?.userSlabOffset).toBe(ref96.dsp_user_slab_offset());
-
-    inlineProc.port.onmessage?.({ data: { type: 'SHUTDOWN' } });
-    expect(inlineProc.port.onmessage).toBeNull();
-    expect(inlineProc.port.closed).toBe(true);
-    expect(inlineAssetPort.onmessage).toBeNull();
-    expect(inlineAssetPort.closed).toBe(true);
+    expect(directReady?.userSlabOffset).toBe(ref96.dsp_user_slab_offset());
+    directKernel.handleControlMessage({ type: 'SHUTDOWN' });
+    expect(directAssetPort.closed).toBe(true);
+    expect(directKernel.isShutdown).toBe(true);
 
     // --- 3. AudioEngineHost: onmessageerror handling + SHUTDOWN -> await context.close() -> port.close() order ---
     const g = globalThis as Record<string, unknown>;
@@ -851,6 +827,23 @@ describe('Audio Host Phase 2 — Lifecycle, Coalescing, Mode B Burst, Worklet En
       userOffset: 0,
     });
     expect(() => instantiateAudioDspSync(oobSlab)).toThrow(/Invalid sample slab bounds/);
+
+    const missingAbi = buildSyntheticDspWasm({ includeAbiVersion: false });
+    expect(() => instantiateAudioDspSync(missingAbi)).toThrow(/dsp_abi_version/);
+
+    const staleAbi = buildSyntheticDspWasm({ abiVersion: 0x0001_0000 });
+    expect(() => instantiateAudioDspSync(staleAbi)).toThrow(/Incompatible gerry_audio_dsp\.wasm ABI version/);
+
+    // Verify encodeSetParam writes expected opcode/paramId/valueF32/smoothMs
+    enc.encodeSetParam({
+      paramId: AUDIO_PARAM_REVERB_RETURN_GAIN,
+      value: 0.75,
+      smoothMs: 12.5,
+    });
+    expect(dv.getUint8(AUDIO_PACKET_BYTE_OFFSETS.opcode)).toBe(AudioOpcode.SetParam);
+    expect(dv.getUint16(AUDIO_PACKET_BYTE_OFFSETS.paramId, true)).toBe(AUDIO_PARAM_REVERB_RETURN_GAIN);
+    expect(dv.getFloat32(AUDIO_PACKET_BYTE_OFFSETS.paramValueF32, true)).toBeCloseTo(0.75, 5);
+    expect(dv.getFloat32(AUDIO_PACKET_BYTE_OFFSETS.paramSmoothMs, true)).toBeCloseTo(12.5, 5);
 
     // --- 3. PcmBankUploader.allocatePingPongPair + concurrent overlap rejection ---
     const heldPages: Array<{ data: ArrayBuffer; resolveReturn: () => void }> = [];
@@ -1023,5 +1016,195 @@ describe('Audio Host Phase 2 — Lifecycle, Coalescing, Mode B Burst, Worklet En
         writable: true,
       });
     }
+  });
+
+  it('emits standalone src/abi.generated.ts with audio + version constants only', () => {
+    expect(AudioHostAbiGenerated.GERRY_ABI_VERSION).toBe(0x0002_0000);
+    expect(AudioHostAbiGenerated.DSP_ABI_VERSION).toBe(0x0002_0000);
+    expect(AudioHostAbiGenerated.AudioOpcode.SetParam).toBe(8);
+    expect(AudioHostAbiGenerated.AUDIO_PARAM_DIST_MODEL).toBe(12);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.voiceEndedSeq).toBe(216);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.lastEndedVoiceId).toBe(220);
+    expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.voiceEndedSeq).toBe(40);
+    expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.lastEndedVoiceId).toBe(44);
+    expect(AudioHostAbiGenerated.AUDIO_PACKET_BYTE_OFFSETS.paramId).toBe(8);
+    expect(AudioHostAbiGenerated.AUDIO_PACKET_BYTE_OFFSETS.paramValueU32).toBe(20);
+    const exportedKeys = new Set(Object.keys(AudioHostAbiGenerated));
+    expect(exportedKeys.has('INPUT_FRAME_STATE_BYTES')).toBe(false);
+    expect(exportedKeys.has('RENDER_FRAME_MAGIC')).toBe(false);
+    expect(exportedKeys.has('GAME_CMD_MAGIC')).toBe(false);
+    expect(exportedKeys.has('GCOL_MAGIC')).toBe(false);
+    expect(exportedKeys.has('NAV_INFO_MAGIC')).toBe(false);
+    expect(exportedKeys.has('SLICE_STATE_MAGIC')).toBe(false);
+  });
+
+  it('accepts external AudioContext/destination without closing it, defaults Mode B off-isolation, and fires onVoiceEnded in Mode A & B', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const origCtx = g.AudioContext;
+    const origNode = g.AudioWorkletNode;
+    const origCrossOrigin = g.crossOriginIsolated;
+
+    const liteWasmPath = resolve(import.meta.dirname, '../dist/gerry_audio_dsp.lite.wasm');
+    const liteBytes = new Uint8Array(readFileSync(liteWasmPath));
+
+    let foreignClosed = false;
+    const customDestination = { label: 'custom-master-gain' } as unknown as AudioNode;
+    let connectedTo: unknown = null;
+    const listeners = new Map<string, Set<() => void>>();
+    const externalContext = {
+      state: 'running' as AudioContextState,
+      sampleRate: 48_000,
+      destination: { label: 'default-ctx-dest' } as unknown as AudioNode,
+      audioWorklet: {
+        addModule: vi.fn(async () => {}),
+      },
+      addEventListener(type: string, cb: () => void) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(cb);
+      },
+      removeEventListener(type: string, cb: () => void) {
+        listeners.get(type)?.delete(cb);
+      },
+      close: vi.fn(async () => {
+        foreignClosed = true;
+      }),
+      resume: vi.fn(async () => {}),
+      suspend: vi.fn(async () => {}),
+    } as unknown as AudioContext;
+
+    const kernel = new EngineAudioWorkletKernel();
+    const endedEvents: Array<{ voiceId: number; seq: number }> = [];
+
+    class MockWorkletNode {
+      public readonly port: TransferableMessagePortLike;
+      public onprocessorerror: ((ev: Event) => void) | null = null;
+      private readonly peerPort: TransferableMessagePortLike;
+
+      public constructor() {
+        const ch = new MessageChannel();
+        ch.port1.start();
+        ch.port2.start();
+        this.port = ch.port1 as unknown as TransferableMessagePortLike;
+        this.peerPort = ch.port2 as unknown as TransferableMessagePortLike;
+        kernel.attachControlPort(this.peerPort);
+      }
+      public connect(target: unknown) {
+        connectedTo = target;
+      }
+      public disconnect() {}
+    }
+
+    Object.defineProperty(g, 'crossOriginIsolated', {
+      value: false,
+      configurable: true,
+      writable: true,
+    });
+    g.AudioContext = function () {
+      throw new Error('AudioEngineHost must NOT construct AudioContext when context is provided');
+    };
+    g.AudioWorkletNode = MockWorkletNode;
+
+    try {
+      const host = await AudioEngineHost.create({
+        context: externalContext,
+        destination: customDestination,
+        profile: 'lite',
+        wasmUrlOrSource: liteBytes,
+        onVoiceEnded: (voiceId, seq) => {
+          endedEvents.push({ voiceId, seq });
+        },
+      });
+
+      expect(host.ownsContext).toBe(false);
+      expect(host.transport.mode).toBe('transferable-pool');
+      expect(connectedTo).toBe(customDestination);
+      expect(host.slabCapacityBytes).toBe(16 * 1024 * 1024);
+
+      // Upload short 128-frame mono F32 sound into lite Wasm via Mode B and verify voiceEndedSeq!
+      const pcm = new Float32Array(128).fill(0.25);
+      const handle = await host.uploader.uploadPcmAsset({
+        assetId: 10,
+        pcmData: pcm,
+        channels: 1,
+        sampleRateHz: 48_000,
+      });
+      const pkt = host.encoder.encodePlayVoice({
+        voiceId: 77,
+        assetId: handle.assetId,
+        busId: AudioBusId.Combat,
+        priorityTier: 3,
+        looping: false,
+        spatial3d: false,
+        gain: 1,
+        fadeSamples: 8,
+      });
+      host.transport.enqueuePacketWords(pkt);
+      host.transport.flush(1);
+
+      await flushMicrotasks(8);
+      const outL = new Float32Array(128);
+      const outR = new Float32Array(128);
+      for (let q = 0; q < 10; q++) {
+        kernel.processQuantum(outL, outR);
+      }
+      // Flush heartbeat/probe to deliver telemetry back across Mode B port
+      for (let t = 0; t < 20; t++) {
+        host.transport.flush(t + 2);
+        await flushMicrotasks(4);
+      }
+      const telem = host.readTelemetry();
+      expect(telem.voiceEndedSeq).toBe(1);
+      expect(telem.lastEndedVoiceId).toBe(77);
+      expect(endedEvents).toEqual([{ voiceId: 77, seq: 1 }]);
+
+      await host.dispose();
+      expect(foreignClosed).toBe(false);
+      expect((externalContext.close as ReturnType<typeof vi.fn>).mock.calls.length).toBe(0);
+    } finally {
+      Object.defineProperty(g, 'crossOriginIsolated', {
+        value: origCrossOrigin,
+        configurable: true,
+        writable: true,
+      });
+      g.AudioContext = origCtx;
+      g.AudioWorkletNode = origNode;
+    }
+
+    // Also verify Mode A SAB SPSC voiceEndedSeq propagation
+    const sabTransport = new SabSpscAudioTransport();
+    const sabKernel = new EngineAudioWorkletKernel();
+    sabKernel.initFromModule(dspModule, 48_000, sabTransport.sharedRingBuffer);
+    const enc = new AudioPacketScratchEncoder();
+    const sabPlayWords = enc.encodePlayVoice({
+      voiceId: 88,
+      assetId: BuiltinProceduralAssetId.CriticalPing,
+      busId: AudioBusId.Combat,
+      priorityTier: 4,
+      looping: false,
+      spatial3d: false,
+      gain: 1,
+      fadeSamples: 8,
+    });
+    sabTransport.enqueuePacketWords(sabPlayWords);
+    sabTransport.flush(1);
+    const sabOutL = new Float32Array(128);
+    const sabOutR = new Float32Array(128);
+    sabKernel.processQuantum(sabOutL, sabOutR);
+    const sabStopWords = enc.encodeStopVoice(88, 16);
+    sabTransport.enqueuePacketWords(sabStopWords);
+    sabTransport.flush(2);
+    for (let q = 0; q < 6; q++) {
+      sabKernel.processQuantum(sabOutL, sabOutR);
+    }
+    const sabTelem = sabTransport.readTelemetry();
+    expect(sabTelem.voiceEndedSeq).toBe(1);
+    expect(sabTelem.lastEndedVoiceId).toBe(88);
+
+    // Verify dist/ ESM build outputs contain zero Vite ?worker&url query strings
+    const distIndexJs = readFileSync(resolve(import.meta.dirname, '../dist/index.js'), 'utf8');
+    const distWorkletJs = readFileSync(resolve(import.meta.dirname, '../dist/worklet-entry.js'), 'utf8');
+    expect(distIndexJs).not.toContain('worker&url');
+    expect(distWorkletJs).not.toContain('worker&url');
+    expect(distIndexJs).toContain('worklet-entry.js');
   });
 });

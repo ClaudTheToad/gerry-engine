@@ -1,0 +1,115 @@
+{
+  "schema": "gerry.vat/1",
+  "source": {
+    "name": "capsule-worm.glb",
+    "sha256": "98738bfe4c8711805286c45f2e39d837ff5aae8b37c0ca02eccd7d345a855c6f"
+  },
+  "mesh": {
+    "file": "horde-worm.mesh.glb",
+    "vertexCount": 74,
+    "triangleCount": 144,
+    "bindBounds": [
+      [
+        -0.1400146484375,
+        0,
+        -0.1400146484375
+      ],
+      [
+        0.1400146484375,
+        1.4000244140625,
+        0.1400146484375
+      ]
+    ],
+    "cullRadius": 1.418631672859192
+  },
+  "textures": {
+    "position": {
+      "file": "horde-worm.vat.pos.ktx2",
+      "vkFormat": "R16G16B16A16_SFLOAT",
+      "width": 2048,
+      "height": 3,
+      "precision": "f16",
+      "supercompression": "zstd",
+      "encoding": "delta-from-bind-model-space-metres",
+      "layout": "texel=frame*V+v, W=2048"
+    },
+    "normal": {
+      "file": "horde-worm.vat.nrm.ktx2",
+      "vkFormat": "R8G8B8A8_UNORM",
+      "width": 2048,
+      "height": 3,
+      "supercompression": "zstd",
+      "encoding": "oct-unorm8-RG",
+      "layout": "texel=frame*V+v, W=2048"
+    }
+  },
+  "fps": 30,
+  "clipTableHash": 173026028,
+  "clips": [
+    {
+      "id": 0,
+      "name": "idle",
+      "fps": 30,
+      "firstFrame": 0,
+      "frameCount": 30,
+      "durationSec": 1,
+      "loop": true,
+      "hold": false,
+      "rootMotion": "strip-xz",
+      "strideMeters": 0,
+      "speedMps": 0,
+      "rootDisplacement": [
+        0,
+        0,
+        0
+      ],
+      "events": [],
+      "seamErrorMm": 0
+    },
+    {
+      "id": 1,
+      "name": "walk",
+      "fps": 30,
+      "firstFrame": 30,
+      "frameCount": 24,
+      "durationSec": 0.8,
+      "loop": true,
+      "hold": false,
+      "rootMotion": "strip-xz",
+      "strideMeters": 1.2,
+      "speedMps": 1.5,
+      "rootDisplacement": [
+        0,
+        0,
+        1.2
+      ],
+      "events": [],
+      "seamErrorMm": 0
+    },
+    {
+      "id": 2,
+      "name": "attack",
+      "fps": 30,
+      "firstFrame": 54,
+      "frameCount": 16,
+      "durationSec": 0.5,
+      "loop": false,
+      "hold": false,
+      "rootMotion": "strip-xz",
+      "strideMeters": 0,
+      "speedMps": 0,
+      "rootDisplacement": [
+        0,
+        0,
+        0
+      ],
+      "events": [],
+      "seamErrorMm": 0
+    }
+  ],
+  "payloadSha256": {
+    "pos": "634cf07c0fd2cf8f17efb1bda496485d46db4095a9a4b0036207cb9b01b9130d",
+    "nrm": "7d44917f8b720a4356b108f7b15ee9a026daec4679c81fcb180b3493666c78a5"
+  },
+  "warnings": []
+}

@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Gerry Engine">
+  <title>Gerry Engine</title>
+  <defs>
+    <linearGradient id="ge-bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#131D31"/>
+      <stop offset="55%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#070A12"/>
+    </linearGradient>
+    <linearGradient id="ge-frame" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.55"/>
+      <stop offset="48%" stop-color="#1E293B" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.5"/>
+    </linearGradient>
+    <radialGradient id="ge-ambient" cx="32" cy="31" r="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#06B6D4" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#090D16" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ge-cyan-hi" x1="12" y1="9" x2="34" y2="26" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="ge-cyan-mid" x1="32" y1="9" x2="52" y2="26" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="ge-cyan-left" x1="12" y1="20" x2="22" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#0891B2"/>
+    </linearGradient>
+    <linearGradient id="ge-cyan-deep" x1="12" y1="43" x2="32" y2="55" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0891B2"/>
+      <stop offset="100%" stop-color="#0E7490"/>
+    </linearGradient>
+    <linearGradient id="ge-cyan-base" x1="32" y1="44" x2="52" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#0E7490"/>
+    </linearGradient>
+    <linearGradient id="ge-amber-top" x1="27" y1="30" x2="52" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="45%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="ge-amber-bot" x1="27" y1="34" x2="52" y2="39" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Obsidian Badge -->
+  <rect width="64" height="64" rx="14" fill="url(#ge-bg)"/>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.25" fill="none" stroke="url(#ge-frame)" stroke-width="1.5"/>
+  <circle cx="32" cy="31" r="24" fill="url(#ge-ambient)"/>
+
+  <!-- Inner Subtle Isometric Grid Accent -->
+  <polygon points="32,20 42.5,26 42.5,38 32,44 21.5,38 21.5,26" fill="#090D16" fill-opacity="0.6" stroke="#1E293B" stroke-width="0.75"/>
+
+  <!-- Hexagonal Isometric "G" Prism Facets (exact symmetric x=12..52) -->
+  <!-- Top-Left Roof -->
+  <polygon points="12,20.5 32,9 32,20 21.5,26" fill="url(#ge-cyan-hi)"/>
+  <!-- Top-Right Wing (symmetric outer corner 52,20.5) -->
+  <polygon points="32,9 52,20.5 42.5,26 32,20" fill="url(#ge-cyan-mid)"/>
+  <!-- Left Spine -->
+  <polygon points="12,20.5 21.5,26 21.5,38 12,43.5" fill="url(#ge-cyan-left)"/>
+  <!-- Bottom-Left Under-Bevel -->
+  <polygon points="12,43.5 21.5,38 32,44 32,55" fill="url(#ge-cyan-deep)"/>
+  <!-- Bottom-Right Base -->
+  <polygon points="32,55 32,44 42.5,38 52,43.5" fill="url(#ge-cyan-base)"/>
+  <!-- Lower-Right Pillar -->
+  <polygon points="42.5,38 52,43.5 52,37 42.5,37" fill="#06B6D4"/>
+
+  <!-- Crisp Specular Prism Ridges -->
+  <polyline points="12,20.5 32,9 52,20.5" fill="none" stroke="#CFFAFE" stroke-width="0.9" stroke-opacity="0.68" stroke-linejoin="round"/>
+  <line x1="32" y1="9" x2="32" y2="20" stroke="#A5F3FC" stroke-width="0.75" stroke-opacity="0.45"/>
+  <line x1="12" y1="20.5" x2="21.5" y2="26" stroke="#A5F3FC" stroke-width="0.75" stroke-opacity="0.35"/>
+
+  <!-- Forge Amber Vector-Thrust "G" Crossbar & GPU Core Prism -->
+  <polygon points="30.5,30.2 52,30.2 52,34.1 27.6,34.1" fill="url(#ge-amber-top)"/>
+  <polygon points="27.6,34.1 52,34.1 52,38 30.5,38" fill="url(#ge-amber-bot)"/>
+  <!-- Specular Thrust Edge & GPU Core Node -->
+  <line x1="30.5" y1="30.2" x2="52" y2="30.2" stroke="#FEF3C7" stroke-width="0.9" stroke-opacity="0.75"/>
+  <polygon points="27.6,34.1 31.2,31.75 33.4,34.1 31.2,36.45" fill="#FEF3C7" fill-opacity="0.92"/>
+</svg>

@@ -1,0 +1,94 @@
+import {
+  INPUT_FRAME_STATE_BYTES,
+  supportsWasmRelaxedSimd,
+  supportsWasmSimd128,
+} from '@gerry-engine/abi';
+
+export interface EngineHostCapabilities {
+  readonly crossOriginIsolated: boolean;
+  readonly supportsOffscreenCanvas: boolean;
+  readonly supportsTransferControlToOffscreen: boolean;
+  readonly supportsWorker: boolean;
+  readonly supportsWebGPU: boolean;
+  readonly supportsSimd128: boolean;
+  readonly supportsRelaxedSimd: boolean;
+  readonly mode: 'mode-a-worker-sab' | 'mode-b-mainthread-fallback';
+}
+
+export function detectEngineHostCapabilities(
+  globalScope: typeof globalThis = globalThis,
+): EngineHostCapabilities {
+  const scope = globalScope as {
+    crossOriginIsolated?: boolean;
+    OffscreenCanvas?: unknown;
+    Worker?: unknown;
+    HTMLCanvasElement?: { prototype?: { transferControlToOffscreen?: unknown } };
+    navigator?: { gpu?: unknown };
+  };
+  const isolated = Boolean(
+    scope.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined',
+  );
+  const offscreen =
+    typeof scope.OffscreenCanvas !== 'undefined' ||
+    typeof OffscreenCanvas !== 'undefined';
+  const workerSupported =
+    typeof scope.Worker !== 'undefined' || typeof Worker !== 'undefined';
+  const htmlCanvasProto =
+    scope.HTMLCanvasElement?.prototype ??
+    (typeof HTMLCanvasElement !== 'undefined' ? HTMLCanvasElement.prototype : undefined);
+  const canTransfer =
+    htmlCanvasProto !== undefined
+      ? typeof htmlCanvasProto.transferControlToOffscreen === 'function'
+      : offscreen;
+  const nav = scope.navigator;
+  const webgpu = Boolean(nav && 'gpu' in nav && nav.gpu);
+  const simd128 = supportsWasmSimd128();
+  const relaxed = supportsWasmRelaxedSimd();
+  const canModeA = isolated && offscreen && canTransfer && workerSupported;
+  return {
+    crossOriginIsolated: isolated,
+    supportsOffscreenCanvas: offscreen,
+    supportsTransferControlToOffscreen: canTransfer,
+    supportsWorker: workerSupported,
+    supportsWebGPU: webgpu,
+    supportsSimd128: simd128,
+    supportsRelaxedSimd: relaxed,
+    mode: canModeA ? 'mode-a-worker-sab' : 'mode-b-mainthread-fallback',
+  };
+}
+
+export const ENGINE_RUNTIME_INPUT_BYTES = INPUT_FRAME_STATE_BYTES;
+
+export type {
+  AssetStreamingProbeRequest,
+  AssetStreamingProbeResult,
+  EngineGameBridgeApi,
+  EngineGameHost,
+  EngineGameHostContext,
+  EngineHostMode,
+  EngineNavApi,
+  EngineNavStatsSnapshot,
+  EngineRuntimeCoreOptions,
+  EngineRuntimeMetrics,
+  EngineSimdTier,
+  EngineSliceStateSnapshot,
+  SimFeatureEntry,
+  SimWasmExports,
+  WorkerIncomingMessage,
+  WorkerOutgoingMessage,
+} from './types';
+
+export { EngineRuntimeCore } from './runtime-core';
+
+export type { WorkerSessionHooks } from './engine.worker';
+
+export {
+  bootstrapEngine,
+  parseEngineUrlFlags,
+  resolveWasmBaseUrl,
+  type BootstrapEngineOptions,
+  type EngineBootstrapHandle,
+  type EngineDifficultyPreset,
+  type EngineRunMode,
+  type ParsedEngineUrlFlags,
+} from './bootstrap';

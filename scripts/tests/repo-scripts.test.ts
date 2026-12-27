@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   parseArgs,
@@ -124,10 +125,10 @@ describe('scripts/configure-repo.mjs', () => {
   it('atomically replaces all placeholders in an isolated temp repo and passes --check afterwards', () => {
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const tmpRepo = makeTempDir('3engine-cfg-test-');
+    const tmpRepo = makeTempDir('gerry-engine-cfg-test-');
     mkdirSync(join(tmpRepo, '.github'), { recursive: true });
     mkdirSync(join(tmpRepo, 'stage-wasm'), { recursive: true });
-    mkdirSync(join(tmpRepo, 'packages/engine-runtime/tests'), { recursive: true });
+    mkdirSync(join(tmpRepo, 'packages/runtime/tests'), { recursive: true });
 
     writeFileSync(
       join(tmpRepo, 'README.md'),
@@ -138,7 +139,7 @@ describe('scripts/configure-repo.mjs', () => {
         '> **Maintainer Note:** Remove me before publish.',
         '',
         'pnpm configure:repo --owner <owner> --repo 3.engine --email <email>',
-        `gh attestation verify 3engine-wasm-v0.1.0.tar.gz --repo ${SLUG_PH}`,
+        `gh attestation verify gerry-engine-wasm-v0.1.0.tar.gz --repo ${SLUG_PH}`,
         '',
       ].join('\n'),
       'utf8',
@@ -167,7 +168,7 @@ describe('scripts/configure-repo.mjs', () => {
     );
     // Lowercase GitHub Pages test fixture must NEVER be mutated or flagged by --check
     writeFileSync(
-      join(tmpRepo, 'packages/engine-runtime/tests/fixture.test.ts'),
+      join(tmpRepo, 'packages/runtime/tests/fixture.test.ts'),
       "const url = 'https://owner.github.io/3.engine/';\n",
       'utf8',
     );
@@ -231,7 +232,7 @@ describe('scripts/configure-repo.mjs', () => {
     expect(coc).not.toContain('configured before publication');
 
     // Lowercase fixture preserved intact
-    expect(readFileSync(join(tmpRepo, 'packages/engine-runtime/tests/fixture.test.ts'), 'utf8')).toBe(
+    expect(readFileSync(join(tmpRepo, 'packages/runtime/tests/fixture.test.ts'), 'utf8')).toBe(
       "const url = 'https://owner.github.io/3.engine/';\n",
     );
 
@@ -357,7 +358,7 @@ describe('scripts/run-env.mjs', () => {
       expect(() => quoteForCmdExe('bad\rline')).toThrow(/Refusing Windows cmd\.exe/);
       expect(() => quoteForCmdExe('bad\0nul')).toThrow(/Refusing Windows cmd\.exe/);
 
-      const cmdDir = makeTempDir('3engine-runenv-cmd-');
+      const cmdDir = makeTempDir('gerry-engine-runenv-cmd-');
       const batPath = join(cmdDir, 'echo-args.cmd');
       writeFileSync(
         batPath,
@@ -398,4 +399,55 @@ describe('scripts/run-env.mjs', () => {
       expect(quoteForCmdExe('%SECRET_VAR%')).toContain('^%');
     },
   );
+});
+
+describe('README.md quickstart compile guard', () => {
+  it('compiles the top-level 30-line TypeScript quickstart block strictly with 0 errors', () => {
+    const readme = readFileSync(resolve(REPO_ROOT, 'README.md'), 'utf8');
+    const quickstartSectionMatch = readme.match(
+      /## Quickstart in 30 lines[\s\S]*?```ts\r?\n([\s\S]*?)\r?\n```/,
+    );
+    expect(quickstartSectionMatch).not.toBeNull();
+    const snippetSource = quickstartSectionMatch![1]!;
+    expect(snippetSource).toContain("import { defineGame, shapes } from '@gerry-engine/gameplay'");
+
+    const virtualGamePath = resolve(REPO_ROOT, '__readme_quickstart_verify__.ts');
+    const baseCfg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'tsconfig.base.json'), 'utf8'));
+    const testCfg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'tsconfig.test.json'), 'utf8'));
+
+    const converted = ts.convertCompilerOptionsFromJson(
+      {
+        ...baseCfg.compilerOptions,
+        ...testCfg.compilerOptions,
+        baseUrl: '.',
+        noEmit: true,
+        skipLibCheck: true,
+      },
+      REPO_ROOT,
+    );
+    expect(converted.errors).toEqual([]);
+
+    const host = ts.createCompilerHost(converted.options, true);
+    const origGetSourceFile = host.getSourceFile.bind(host);
+    const origFileExists = host.fileExists.bind(host);
+    host.fileExists = (fileName) =>
+      resolve(fileName) === virtualGamePath ? true : origFileExists(fileName);
+    host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
+      if (resolve(fileName) === virtualGamePath) {
+        return ts.createSourceFile(fileName, snippetSource, languageVersion);
+      }
+      return origGetSourceFile(fileName, languageVersion, onError, shouldCreate);
+    };
+
+    const program = ts.createProgram([virtualGamePath], converted.options, host);
+    const sourceFile = program.getSourceFile(virtualGamePath)!;
+    const diagnostics = [
+      ...program.getSyntacticDiagnostics(sourceFile),
+      ...program.getSemanticDiagnostics(sourceFile),
+    ];
+
+    expect(
+      diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n')),
+    ).toEqual([]);
+  });
 });

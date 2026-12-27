@@ -1,0 +1,370 @@
+use core::mem::{align_of, offset_of, size_of};
+use gerry_abi::*;
+
+pub fn generate_ts() -> String {
+    let cmd_size = size_of::<GameCommand>();
+    let cmd_align = align_of::<GameCommand>();
+    let cmd_u32 = cmd_size / 4;
+    let off_c_op = offset_of!(GameCommand, opcode);
+    let off_c_flags = offset_of!(GameCommand, flags);
+    let off_c_aux = offset_of!(GameCommand, aux16);
+    let off_c_target = offset_of!(GameCommand, target);
+    let off_c_payload = offset_of!(GameCommand, payload);
+
+    let off_sp_pos = off_c_payload + offset_of!(SpawnPayload, pos);
+    let off_sp_scale = off_c_payload + offset_of!(SpawnPayload, scale);
+    let off_sp_tags = off_c_payload + offset_of!(SpawnPayload, tags);
+    let off_sp_bucket = off_c_payload + offset_of!(SpawnPayload, cohort_bucket);
+    let off_sp_mat = off_c_payload + offset_of!(SpawnPayload, phys_material);
+    let off_sp_flags = off_c_payload + offset_of!(SpawnPayload, spawn_flags);
+
+    let off_v3_v = off_c_payload + offset_of!(Vec3Payload, v);
+    let off_v3_p = off_c_payload + offset_of!(Vec3Payload, p);
+
+    let off_pq_pos = off_c_payload + offset_of!(PoseQuatPayload, pos);
+    let off_pq_quat = off_c_payload + offset_of!(PoseQuatPayload, quat_snorm16);
+
+    let off_s3_pos = off_c_payload + offset_of!(Sound3DPayload, pos);
+    let off_s3_gain = off_c_payload + offset_of!(Sound3DPayload, gain_unorm16);
+    let off_s3_pitch = off_c_payload + offset_of!(Sound3DPayload, pitch_q8_8);
+    let off_s3_dur = off_c_payload + offset_of!(Sound3DPayload, duration_ticks);
+    let off_s3_fade = off_c_payload + offset_of!(Sound3DPayload, fade_ms);
+    let off_s3_attach = off_c_payload + offset_of!(Sound3DPayload, attach_entity);
+
+    let off_fl_set = off_c_payload + offset_of!(FlagsPayload, set_mask);
+    let off_fl_clear = off_c_payload + offset_of!(FlagsPayload, clear_mask);
+
+    let off_nv_coords = off_c_payload + offset_of!(NavPayload, coords);
+    let off_nv_arg0 = off_c_payload + offset_of!(NavPayload, arg0);
+    let off_nv_arg1 = off_c_payload + offset_of!(NavPayload, arg1);
+
+    let chdr_size = size_of::<GameCommandBufferHeader>();
+    let chdr_align = align_of::<GameCommandBufferHeader>();
+    let cbuf_size = size_of::<GameCommandBuffer>();
+    let cbuf_align = align_of::<GameCommandBuffer>();
+    let off_ch_magic = offset_of!(GameCommandBufferHeader, magic);
+    let off_ch_ver = offset_of!(GameCommandBufferHeader, abi_version);
+    let off_ch_cap = offset_of!(GameCommandBufferHeader, capacity);
+    let off_ch_cnt = offset_of!(GameCommandBufferHeader, count);
+    let off_ch_drop = offset_of!(GameCommandBufferHeader, dropped);
+    let off_ch_app = offset_of!(GameCommandBufferHeader, applied_total);
+    let off_ch_epoch = offset_of!(GameCommandBufferHeader, frame_epoch);
+    let off_ch_dt = offset_of!(GameCommandBufferHeader, frame_dt_bits);
+    let off_cb_slots = offset_of!(GameCommandBuffer, slots);
+
+    let ev_size = size_of::<GameEvent>();
+    let ev_align = align_of::<GameEvent>();
+    let ev_u32 = ev_size / 4;
+    let off_ev_kind = offset_of!(GameEvent, kind);
+    let off_ev_flags = offset_of!(GameEvent, flags);
+    let off_ev_aux = offset_of!(GameEvent, aux16);
+    let off_ev_a = offset_of!(GameEvent, a);
+    let off_ev_b = offset_of!(GameEvent, b);
+    let off_ev_pos = offset_of!(GameEvent, pos);
+    let off_ev_mag = offset_of!(GameEvent, magnitude);
+    let off_ev_tick = offset_of!(GameEvent, tick);
+
+    let ehdr_size = size_of::<GameEventBufferHeader>();
+    let ehdr_align = align_of::<GameEventBufferHeader>();
+    let ebuf_size = size_of::<GameEventBuffer>();
+    let ebuf_align = align_of::<GameEventBuffer>();
+    let off_eh_magic = offset_of!(GameEventBufferHeader, magic);
+    let off_eh_ver = offset_of!(GameEventBufferHeader, abi_version);
+    let off_eh_cap = offset_of!(GameEventBufferHeader, capacity);
+    let off_eh_cnt = offset_of!(GameEventBufferHeader, count);
+    let off_eh_drop = offset_of!(GameEventBufferHeader, dropped);
+    let off_eh_epoch = offset_of!(GameEventBufferHeader, frame_epoch);
+    let off_eb_slots = offset_of!(GameEventBuffer, slots);
+
+    let wc_size = size_of::<WorldConfig>();
+    let wc_align = align_of::<WorldConfig>();
+    let off_wc_ver = offset_of!(WorldConfig, abi_version);
+    let off_wc_mode = offset_of!(WorldConfig, mode);
+    let off_wc_flags = offset_of!(WorldConfig, flags);
+    let off_wc_body_cap = offset_of!(WorldConfig, body_capacity);
+    let off_wc_light_cap = offset_of!(WorldConfig, light_capacity);
+    let off_wc_grav = offset_of!(WorldConfig, gravity);
+    let off_wc_shapes = offset_of!(WorldConfig, dynamic_shape_count);
+    let off_wc_cohorts = offset_of!(WorldConfig, cohort_count);
+    let off_wc_seed = offset_of!(WorldConfig, seed);
+    let off_wc_diff = offset_of!(WorldConfig, difficulty);
+    let off_wc_cam_pos = offset_of!(WorldConfig, camera_pos);
+    let off_wc_anim_first = offset_of!(WorldConfig, anim_cohort_first);
+    let off_wc_cam_quat = offset_of!(WorldConfig, camera_quat);
+    let off_wc_hash_lo = offset_of!(WorldConfig, scene_hash_lo);
+    let off_wc_hash_hi = offset_of!(WorldConfig, scene_hash_hi);
+    let off_wc_anim_cnt = offset_of!(WorldConfig, anim_cohort_count);
+    let off_wc_anim_base = offset_of!(WorldConfig, anim_chunk_base);
+
+    let ds_size = size_of::<DynamicShapeSpec>();
+    let ds_align = align_of::<DynamicShapeSpec>();
+    let off_ds_kind = offset_of!(DynamicShapeSpec, kind);
+    let off_ds_mat = offset_of!(DynamicShapeSpec, phys_material);
+    let off_ds_bucket = offset_of!(DynamicShapeSpec, cohort_bucket);
+    let off_ds_flags = offset_of!(DynamicShapeSpec, flags);
+    let off_ds_half = offset_of!(DynamicShapeSpec, half_extents);
+    let off_ds_density = offset_of!(DynamicShapeSpec, density);
+    let off_ds_friction = offset_of!(DynamicShapeSpec, friction);
+    let off_ds_restitution = offset_of!(DynamicShapeSpec, restitution);
+
+    let ca_size = size_of::<CohortArchetype>();
+    let ca_align = align_of::<CohortArchetype>();
+    let off_ca_mesh = offset_of!(CohortArchetype, mesh_id);
+    let off_ca_mat = offset_of!(CohortArchetype, material_id);
+    let off_ca_flags = offset_of!(CohortArchetype, flags);
+
+    let wt_size = size_of::<WorldBuildTables>();
+    let wt_align = align_of::<WorldBuildTables>();
+    let off_wt_shapes = offset_of!(WorldBuildTables, shapes);
+    let off_wt_cohorts = offset_of!(WorldBuildTables, cohorts);
+
+    let ui_size = size_of::<GameUiStateBuffer>();
+    let ui_align = align_of::<GameUiStateBuffer>();
+    let off_ui_slots = offset_of!(GameUiStateBuffer, slots);
+
+    format!(
+        r#"
+// ============================================================================
+// 4. GAMEPLAY BOUNDARY ABI (`GameCommand`, `GameEvent`, `WorldConfig`, `GameUiStateBuffer`)
+// ============================================================================
+export const GAME_CMD_MAGIC = 0x{GAME_CMD_MAGIC:08x} as const;
+export const GAME_EVENT_MAGIC = 0x{GAME_EVENT_MAGIC:08x} as const;
+export const GAME_UI_STATE_MAGIC = 0x{GAME_UI_STATE_MAGIC:08x} as const;
+export const GAME_CMD_CAPACITY = {GAME_CMD_CAPACITY} as const;
+export const GAME_EVENT_CAPACITY = {GAME_EVENT_CAPACITY} as const;
+export const GAME_MAX_DYNAMIC_SHAPES = {GAME_MAX_DYNAMIC_SHAPES} as const;
+export const GAME_MAX_COHORTS = {GAME_MAX_COHORTS} as const;
+export const GAME_UI_SLOTS = {GAME_UI_SLOTS} as const;
+export const GAME_NONE_ENTITY = 0x{GAME_NONE_ENTITY:08x} as const;
+
+export const GameWorldMode = {{
+  Stress: {GAME_WORLD_MODE_STRESS},
+  Empty: {GAME_WORLD_MODE_EMPTY},
+  Slice: {GAME_WORLD_MODE_SLICE},
+  Horde: {GAME_WORLD_MODE_HORDE},
+}} as const;
+
+export const WORLD_FLAG_STRESS_DEMO = 0x{WORLD_FLAG_STRESS_DEMO:08x} as const;
+export const WORLD_FLAG_BUILTIN_PLAYER = 0x{WORLD_FLAG_BUILTIN_PLAYER:08x} as const;
+export const WORLD_FLAG_BUILTIN_FIRE = 0x{WORLD_FLAG_BUILTIN_FIRE:08x} as const;
+export const WORLD_FLAG_BUILTIN_SLICE = 0x{WORLD_FLAG_BUILTIN_SLICE:08x} as const;
+export const WORLD_FLAG_BUILTIN_HORDE = 0x{WORLD_FLAG_BUILTIN_HORDE:08x} as const;
+export const WORLD_FLAG_NAV_ENABLED = 0x{WORLD_FLAG_NAV_ENABLED:08x} as const;
+
+export const SPAWN_FLAG_RENDERABLE = 0x{SPAWN_FLAG_RENDERABLE:04x} as const;
+export const SPAWN_FLAG_COLLISION_EVENTS = 0x{SPAWN_FLAG_COLLISION_EVENTS:04x} as const;
+export const SPAWN_FLAG_SLEEPING = 0x{SPAWN_FLAG_SLEEPING:04x} as const;
+export const SPAWN_FLAG_TIER_B = 0x{SPAWN_FLAG_TIER_B:04x} as const;
+
+export const DynamicShapeKind = {{
+  Sphere: {DYNAMIC_SHAPE_SPHERE},
+  Box: {DYNAMIC_SHAPE_BOX},
+  Capsule: {DYNAMIC_SHAPE_CAPSULE},
+  Cylinder: {DYNAMIC_SHAPE_CYLINDER},
+}} as const;
+
+export const COHORT_FLAG_ANIMATED = 0x{COHORT_FLAG_ANIMATED:08x} as const;
+export const COHORT_FLAG_NO_SHADOW = 0x{COHORT_FLAG_NO_SHADOW:08x} as const;
+
+export const GAME_OP_RANGE_API_MIN = {GAME_OP_RANGE_API_MIN} as const;
+export const GAME_OP_RANGE_API_MAX = {GAME_OP_RANGE_API_MAX} as const;
+export const GAME_OP_RANGE_SLICE_MIN = {GAME_OP_RANGE_SLICE_MIN} as const;
+export const GAME_OP_RANGE_SLICE_MAX = {GAME_OP_RANGE_SLICE_MAX} as const;
+export const GAME_OP_RANGE_NAV_MIN = {GAME_OP_RANGE_NAV_MIN} as const;
+export const GAME_OP_RANGE_NAV_MAX = {GAME_OP_RANGE_NAV_MAX} as const;
+export const GAME_OP_RANGE_SCENE_MIN = {GAME_OP_RANGE_SCENE_MIN} as const;
+export const GAME_OP_RANGE_SCENE_MAX = {GAME_OP_RANGE_SCENE_MAX} as const;
+
+export const GameOpcode = {{
+  Nop: {GAME_OP_NOP},
+  SpawnBody: {GAME_OP_SPAWN_BODY},
+  SpawnLight: {GAME_OP_SPAWN_LIGHT},
+  Despawn: {GAME_OP_DESPAWN},
+  Teleport: {GAME_OP_TELEPORT},
+  SetLinVel: {GAME_OP_SET_LIN_VEL},
+  SetAngVel: {GAME_OP_SET_ANG_VEL},
+  ApplyImpulse: {GAME_OP_APPLY_IMPULSE},
+  PlaySound3D: {GAME_OP_PLAY_SOUND_3D},
+  StopVoice: {GAME_OP_STOP_VOICE},
+  SetCameraPose: {GAME_OP_SET_CAMERA_POSE},
+  SetCameraMode: {GAME_OP_SET_CAMERA_MODE},
+  SetEntityFlags: {GAME_OP_SET_ENTITY_FLAGS},
+  SetGravity: {GAME_OP_SET_GRAVITY},
+  SliceBreachDoor: {GAME_OP_SLICE_BREACH_DOOR},
+  SliceRestart: {GAME_OP_SLICE_RESTART},
+  NavConfigure: {GAME_OP_NAV_CONFIGURE},
+  NavSetGoal: {GAME_OP_NAV_SET_GOAL},
+  NavGoalAdd: {GAME_OP_NAV_GOAL_ADD},
+  NavRelease: {GAME_OP_NAV_RELEASE},
+  NavAssign: {GAME_OP_NAV_ASSIGN},
+  NavStampCircle: {GAME_OP_NAV_STAMP_CIRCLE},
+  NavUnstamp: {GAME_OP_NAV_UNSTAMP},
+  NavSetAvoidance: {GAME_OP_NAV_SET_AVOIDANCE},
+  SceneGroupSet: {GAME_OP_SCENE_GROUP_SET},
+}} as const;
+
+export const GAME_EVENT_RANGE_API_MIN = {GAME_EVENT_RANGE_API_MIN} as const;
+export const GAME_EVENT_RANGE_API_MAX = {GAME_EVENT_RANGE_API_MAX} as const;
+export const GAME_EVENT_RANGE_SLICE_MIN = {GAME_EVENT_RANGE_SLICE_MIN} as const;
+export const GAME_EVENT_RANGE_SLICE_MAX = {GAME_EVENT_RANGE_SLICE_MAX} as const;
+export const GAME_EVENT_RANGE_ANIM_MIN = {GAME_EVENT_RANGE_ANIM_MIN} as const;
+export const GAME_EVENT_RANGE_ANIM_MAX = {GAME_EVENT_RANGE_ANIM_MAX} as const;
+
+export const GameEventKind = {{
+  None: {GAME_EVENT_NONE},
+  CollisionStart: {GAME_EVENT_COLLISION_START},
+  CollisionStop: {GAME_EVENT_COLLISION_STOP},
+  VoiceEnded: {GAME_EVENT_VOICE_ENDED},
+  SpawnFailed: {GAME_EVENT_SPAWN_FAILED},
+  CommandDropped: {GAME_EVENT_COMMAND_DROPPED},
+  SliceDoorOpen: {GAME_EVENT_SLICE_DOOR_OPEN},
+  SlicePlayerHit: {GAME_EVENT_SLICE_PLAYER_HIT},
+  SliceEnemyKilled: {GAME_EVENT_SLICE_ENEMY_KILLED},
+  SlicePickup: {GAME_EVENT_SLICE_PICKUP},
+  SlicePhaseChange: {GAME_EVENT_SLICE_PHASE_CHANGE},
+  SliceWin: {GAME_EVENT_SLICE_WIN},
+  SliceLose: {GAME_EVENT_SLICE_LOSE},
+  SliceSoundCaption: {GAME_EVENT_SLICE_SOUND_CAPTION},
+  AnimClipMarker: {GAME_EVENT_ANIM_CLIP_MARKER},
+}} as const;
+
+export const GAME_COMMAND_BYTES = {cmd_size} as const;
+export const GAME_COMMAND_ALIGN = {cmd_align} as const;
+export const GAME_COMMAND_U32_WORDS = {cmd_u32} as const;
+export const GAME_COMMAND_BYTE_OFFSETS = {{
+  opcode: {off_c_op},
+  flags: {off_c_flags},
+  aux16: {off_c_aux},
+  target: {off_c_target},
+  payload: {off_c_payload},
+  // Arm A: SpawnPayload
+  spawnPos: {off_sp_pos},
+  spawnScale: {off_sp_scale},
+  spawnTags: {off_sp_tags},
+  spawnCohortBucket: {off_sp_bucket},
+  spawnPhysMaterial: {off_sp_mat},
+  spawnFlags: {off_sp_flags},
+  // Arm B: Vec3Payload
+  vec3V: {off_v3_v},
+  vec3P: {off_v3_p},
+  // Arm C: PoseQuatPayload
+  posePos: {off_pq_pos},
+  poseQuatSnorm16: {off_pq_quat},
+  // Arm D: Sound3DPayload
+  soundPos: {off_s3_pos},
+  soundGainUnorm16: {off_s3_gain},
+  soundPitchQ8_8: {off_s3_pitch},
+  soundDurationTicks: {off_s3_dur},
+  soundFadeMs: {off_s3_fade},
+  soundAttachEntity: {off_s3_attach},
+  // Arm E: FlagsPayload
+  flagsSetMask: {off_fl_set},
+  flagsClearMask: {off_fl_clear},
+  // Arm F: NavPayload
+  navCoords: {off_nv_coords},
+  navArg0: {off_nv_arg0},
+  navArg1: {off_nv_arg1},
+}} as const;
+
+export const GAME_COMMAND_BUFFER_HEADER_BYTES = {chdr_size} as const;
+export const GAME_COMMAND_BUFFER_HEADER_ALIGN = {chdr_align} as const;
+export const GAME_COMMAND_BUFFER_BYTES = {cbuf_size} as const;
+export const GAME_COMMAND_BUFFER_ALIGN = {cbuf_align} as const;
+export const GAME_COMMAND_BUFFER_BYTE_OFFSETS = {{
+  magic: {off_ch_magic},
+  abiVersion: {off_ch_ver},
+  capacity: {off_ch_cap},
+  count: {off_ch_cnt},
+  dropped: {off_ch_drop},
+  appliedTotal: {off_ch_app},
+  frameEpoch: {off_ch_epoch},
+  frameDtBits: {off_ch_dt},
+  slots: {off_cb_slots},
+}} as const;
+
+export const GAME_EVENT_BYTES = {ev_size} as const;
+export const GAME_EVENT_ALIGN = {ev_align} as const;
+export const GAME_EVENT_U32_WORDS = {ev_u32} as const;
+export const GAME_EVENT_BYTE_OFFSETS = {{
+  kind: {off_ev_kind},
+  flags: {off_ev_flags},
+  aux16: {off_ev_aux},
+  a: {off_ev_a},
+  b: {off_ev_b},
+  pos: {off_ev_pos},
+  magnitude: {off_ev_mag},
+  tick: {off_ev_tick},
+}} as const;
+
+export const GAME_EVENT_BUFFER_HEADER_BYTES = {ehdr_size} as const;
+export const GAME_EVENT_BUFFER_HEADER_ALIGN = {ehdr_align} as const;
+export const GAME_EVENT_BUFFER_BYTES = {ebuf_size} as const;
+export const GAME_EVENT_BUFFER_ALIGN = {ebuf_align} as const;
+export const GAME_EVENT_BUFFER_BYTE_OFFSETS = {{
+  magic: {off_eh_magic},
+  abiVersion: {off_eh_ver},
+  capacity: {off_eh_cap},
+  count: {off_eh_cnt},
+  dropped: {off_eh_drop},
+  frameEpoch: {off_eh_epoch},
+  slots: {off_eb_slots},
+}} as const;
+
+export const WORLD_CONFIG_BYTES = {wc_size} as const;
+export const WORLD_CONFIG_ALIGN = {wc_align} as const;
+export const WORLD_CONFIG_BYTE_OFFSETS = {{
+  abiVersion: {off_wc_ver},
+  mode: {off_wc_mode},
+  flags: {off_wc_flags},
+  bodyCapacity: {off_wc_body_cap},
+  lightCapacity: {off_wc_light_cap},
+  gravity: {off_wc_grav},
+  dynamicShapeCount: {off_wc_shapes},
+  cohortCount: {off_wc_cohorts},
+  seed: {off_wc_seed},
+  difficulty: {off_wc_diff},
+  cameraPos: {off_wc_cam_pos},
+  animCohortFirst: {off_wc_anim_first},
+  cameraQuat: {off_wc_cam_quat},
+  sceneHashLo: {off_wc_hash_lo},
+  sceneHashHi: {off_wc_hash_hi},
+  animCohortCount: {off_wc_anim_cnt},
+  animChunkBase: {off_wc_anim_base},
+}} as const;
+
+export const DYNAMIC_SHAPE_SPEC_BYTES = {ds_size} as const;
+export const DYNAMIC_SHAPE_SPEC_ALIGN = {ds_align} as const;
+export const DYNAMIC_SHAPE_SPEC_BYTE_OFFSETS = {{
+  kind: {off_ds_kind},
+  physMaterial: {off_ds_mat},
+  cohortBucket: {off_ds_bucket},
+  flags: {off_ds_flags},
+  halfExtents: {off_ds_half},
+  density: {off_ds_density},
+  friction: {off_ds_friction},
+  restitution: {off_ds_restitution},
+}} as const;
+
+export const COHORT_ARCHETYPE_BYTES = {ca_size} as const;
+export const COHORT_ARCHETYPE_ALIGN = {ca_align} as const;
+export const COHORT_ARCHETYPE_BYTE_OFFSETS = {{
+  meshId: {off_ca_mesh},
+  materialId: {off_ca_mat},
+  flags: {off_ca_flags},
+}} as const;
+
+export const WORLD_BUILD_TABLES_BYTES = {wt_size} as const;
+export const WORLD_BUILD_TABLES_ALIGN = {wt_align} as const;
+export const WORLD_BUILD_TABLES_BYTE_OFFSETS = {{
+  shapes: {off_wt_shapes},
+  cohorts: {off_wt_cohorts},
+}} as const;
+
+export const GAME_UI_STATE_BUFFER_BYTES = {ui_size} as const;
+export const GAME_UI_STATE_BUFFER_ALIGN = {ui_align} as const;
+export const GAME_UI_STATE_BUFFER_BYTE_OFFSETS = {{
+  slots: {off_ui_slots},
+}} as const;
+"#
+    )
+}

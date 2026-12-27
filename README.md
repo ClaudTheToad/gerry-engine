@@ -19,10 +19,54 @@
   <a href="./.nvmrc"><img src="https://img.shields.io/badge/node-%5E22.22.2%20%7C%20%5E24.15.0%20%7C%20%3E%3D26-brightgreen.svg" alt="Node: ^22.22.2 | ^24.15.0 | >=26" /></a>
 </p>
 
+## Quickstart in 30 lines
+
+Scaffold a standalone WebGPU + Rust/Wasm project (`npm create gerry-game@latest my-game`) and author gameplay on the simulation thread without raw ABI offsets:
+
+```bash
+npm create gerry-game@latest my-game
+cd my-game && pnpm install && pnpm dev
+```
+
+```ts
+// src/game.ts — runs on the simulation thread (Worker in Mode A). Zero ABI offsets required.
+import { defineGame, shapes } from '@gerry-engine/gameplay';
+
+export default defineGame(
+  {
+    actions: { toss: { keys: ['KeyG'] } },
+    shapes: { crate: shapes.box(0.5, 0.5, 0.5) },
+  },
+  (g) => {
+    g.world.addStaticBox({ x: 8, y: 2, z: -6, hx: 0.5, hy: 2, hz: 6 });
+    g.behavior('toss', {
+      update() {
+        if (!g.input.pressed(g.actions.toss)) return;
+        const { x, y, z, fx, fy, fz } = g.camera.pose;
+        const crate = g.world.spawnBody({
+          shape: g.shapes.crate,
+          x: x + fx * 2,
+          y: y + fy * 2,
+          z: z + fz * 2,
+          vx: fx * 18,
+          vy: fy * 18 + 4,
+          vz: fz * 18,
+        });
+        g.audio.play3d(g.audio.builtin.explosion, x, y, z, { attach: crate });
+      },
+    });
+  },
+);
+```
+
+Try it directly in the sandbox via [`?mode=quickstart`](https://alexandrecoutu82-source.github.io/gerry-engine/?mode=quickstart).
+
+---
+
 **Gerry Engine** is a data-oriented 3D and 2D game engine engineered in **Rust (`>= 1.90` MSRV, `wasm32-unknown-unknown` `simd128` + call-graph-verified presentation-only `relaxed-simd`)**, **Three.js `r188` (`WebGPURenderer` + TSL + automatic WebGL 2 `RGBA32F DataTexture` fallback)**, a **`#![no_std]` `AudioWorklet` 3D Psychoacoustic DSP (`8–192 kHz`)**, and **lock-free cache-aligned Shared Memory ABIs** — built to ship high-frame-rate **mobile games**, installable PWAs, instant web games, and desktop 3D/2D experiences from a single zero-GC core.
 
 - **Live Interactive Demo (Desktop & Mobile — GitHub Pages):** [https://alexandrecoutu82-source.github.io/gerry-engine/](https://alexandrecoutu82-source.github.io/gerry-engine/)
-- **Mobile-Balanced Preset Direct Link:** [https://alexandrecoutu82-source.github.io/gerry-engine/?preset=mobile](https://alexandrecoutu82-source.github.io/gerry-engine/?preset=mobile)
+- **Playable Showcases:** [`?mode=slice` (The Vault Door Vertical Slice)](https://alexandrecoutu82-source.github.io/gerry-engine/?mode=slice) · [`?mode=horde` (40k VAT + Hero Skinning + Flow Field)](https://alexandrecoutu82-source.github.io/gerry-engine/?mode=horde) · [`?mode=quickstart` (30-Line SDK)](https://alexandrecoutu82-source.github.io/gerry-engine/?mode=quickstart) · [`?preset=mobile` (Mobile-Balanced)](https://alexandrecoutu82-source.github.io/gerry-engine/?preset=mobile)
 
 ---
 
@@ -33,7 +77,7 @@ Gerry Engine combines native-grade Rust data-oriented simulation and audio DSP w
 - **50,000-Entity 3D & 2D Simulation Core**: Fixed-memory Rust `.bss` AoSoA ECS (`10,000` `rapier3d` or `rapier2d` rigid bodies + `40,000` `simd128` crowd/ballistic entities) with `0` steady-state heap allocations, 6-plane Gribb-Hartmann SIMD frustum culling, and `223.8 µs` full 60 Hz simulation + culling on native Criterion release benchmarks.
 - **Next-Gen WebGPU + Seamless WebGL 2 Rendering**: Three.js `r188` `WebGPURenderer` with TSL node shaders, `reversedDepthBuffer`, `HalfFloatType` HDR/IBL, `CSMShadowNode` cascaded shadows, Bloom -> AgX -> FXAA `RenderPipeline`, 15-ALU TSL `quatRotate` SSBO instancing, and an automatic `2048 × 64` `RGBA32F DataTexture` WebGL 2 fallback.
 - **True 2D & 3D Physics + Optional Determinism**: Compile with `dim3` (`rapier3d`/`parry3d`) or `dim2` (`rapier2d`/`parry2d`) with Tick-0 spawn parity, and enable the `deterministic` feature (`glam/libm` + `glam/scalar-math` + Rapier/Parry `enhanced-determinism` + verified `0` `relaxed-simd` ops in simulation/physics/acoustics) for lockstep multiplayer, replays, and killcams.
-- **Studio-Grade 3D Psychoacoustic Audio (`8–192 kHz`)**: `#![no_std]` zero-glue `AudioWorklet` Wasm DSP (`23.4 KB` brotli-11) supporting `64` active + `8` click-free steal-fade SIMD voices, 5-ray `parry::Bvh` acoustic obstruction & occlusion, cubic Lagrange FIR Woodworth ITD + Cytomic MagLS HRTF, Jot 8-line Householder FDN reverb, 5-bus priority ducking + `Master` mute, and an adaptive ITU-R BS.1770-4 true-peak brickwall limiter (`p99 = 0.356 ms`, `13.3%` of the `2.667 ms` audio budget).
+- **Studio-Grade 3D Psychoacoustic Audio (`8–192 kHz`)**: `#![no_std]` zero-glue `AudioWorklet` Wasm DSP (`25.0 KB` brotli-11) supporting `64` active + `8` click-free steal-fade SIMD voices, 5-ray `parry::Bvh` acoustic obstruction & occlusion, cubic Lagrange FIR Woodworth ITD + Cytomic MagLS HRTF, Jot 8-line Householder FDN reverb, 5-bus priority ducking + `Master` mute, and an adaptive ITU-R BS.1770-4 true-peak brickwall limiter (`p99 = 0.356 ms`, `13.3%` of the `2.667 ms` audio budget).
 - **GPU-Native Asset Pipeline & VRAM Streaming**: Offline `tools/asset-cooker` (`KTX2` Basis Universal `ETC1S`/`UASTC` + `meshoptimizer` 16-byte quantized `.glb`), strict-CSP `CspSafeKTX2Loader`, zero-`blob:` GLB `createImageBitmap` decoding, and LRU VRAM budget enforcement via `AssetStreamer`.
 - **Multi-Modal Input & Zero-Reflow UI**: Coalesced `PointerEvent` (touch, stylus, mouse) with unlocked drag capture, physical `KeyboardEvent.code`, W3C Gamepad with shortest-angle 120/240 Hz look interpolation, opt-in `WebHID` DualSense, and a WCAG 2.1 AA `contain: strict` HUD/Pause overlay (`0` active-gameplay DOM reflows, `0` `backdrop-filter`, `0` inline `<style>` tags).
 - **Hardened Strict-CSP & Zero-Glue Wasm Isolation**: `0` Wasm JS imports, `0` custom metadata sections, non-shared fixed 32-bit linear memory (`32 MiB` sim / `64 MiB` DSP), and layered strict Content-Security-Policy separating the Basis transcoder worker from the document and engine worker.
@@ -48,7 +92,7 @@ Gerry Engine combines native-grade Rust data-oriented simulation and audio DSP w
 | :--- | :--- |
 | **No COOP/COEP in Mobile WebViews & Portals** | **Dual-Mode Execution (Mode A & Mode B)**: Automatically runs on a Dedicated Worker + `OffscreenCanvas` + `SharedArrayBuffer` (**Mode A**) when COOP/COEP headers are present, and seamlessly falls back with zero configuration to **Mode B** (lazily loaded Main-Thread `EngineRuntimeCore` + zero-alloc `4 × 4,160 B` Transferable `MessagePort` pool) inside iOS/Android WebViews, Capacitor/Cordova/TWA shells, instant-game portals, and GitHub Pages. |
 | **Fragmented Mobile GPUs (iOS & Android)** | **WebGPU + Automatic WebGL 2 Fallback + Mobile Quality Tier**: Harnesses WebGPU on flagship mobile devices and automatically falls back to `WebGLBackend` + `RGBA32F DataTexture` instancing on older GPUs, paired with the `?preset=mobile` (`mobile-balanced`) shadow & post-processing preset and optional `?noPost=1` direct swapchain path. |
-| **Cellular Downloads & Tight Mobile VRAM** | **Mobile-Scale Network & VRAM Footprint**: `~509 KB` brotli-11 simulation Wasm + `~23.4 KB` brotli-11 3D audio DSP + `108.0 kB` (`29.8 kB` gzip-9 / `26.3 kB` brotli-11) main-thread bundle for fast cold boot over 4G/5G. Offline `asset-cooker` compiles KTX2 Basis Universal textures (`ETC1S`/`UASTC`) that transcode directly to mobile-native **ASTC / ETC2** GPU blocks, paired with `meshoptimizer` quantized geometry and `AssetStreamer` LRU VRAM eviction. |
+| **Cellular Downloads & Tight Mobile VRAM** | **Mobile-Scale Network & VRAM Footprint**: `~564 KB` brotli-11 simulation Wasm + `~25.0 KB` brotli-11 3D audio DSP + `151.6 kB` (`41.3 kB` gzip-9 / `36.0 kB` brotli-11) main-thread bundle for fast cold boot over 4G/5G. Offline `asset-cooker` compiles KTX2 Basis Universal textures (`ETC1S`/`UASTC`) that transcode directly to mobile-native **ASTC / ETC2** GPU blocks, paired with `meshoptimizer` quantized geometry and `AssetStreamer` LRU VRAM eviction. |
 | **GC Stutter, Battery Drain & Thermal Throttling** | **Zero-GC Frame Pacing**: Fixed-memory Rust `.bss` AoSoA ECS (`0` steady-state heap allocations, `0` `memory.grow`), zero-allocation TypeScript render/audio loops, and `contain: strict` zero-reflow HUD/Pause UI eliminate JavaScript garbage-collection hitches and layout thrashing on mobile CPUs. |
 | **Touch, Mobile Controllers & Responsive Viewport** | **Mobile-Ready Input & PWA Shell**: Coalesced `PointerEvent` handling (touch, drag look, stylus, mouse) works seamlessly alongside Bluetooth W3C Gamepads (Backbone, Xbox, PlayStation), paired with mobile `viewport-fit=cover`, `100dvw`/`100dvh`, `touch-action: none`, `overscroll-behavior: none`, `theme-color`, an installable CSP-safe [`manifest.webmanifest`](./apps/sandbox/public/manifest.webmanifest), and coarse-pointer touch targets in the Pause UI. |
 
@@ -58,7 +102,7 @@ Gerry Engine combines native-grade Rust data-oriented simulation and audio DSP w
 
 | Target Genre / Use Case | Engine Strengths Leveraged |
 | :--- | :--- |
-| **Mobile Web, PWA & Hybrid App-Store Games** | Mode B WebView auto-fallback, `?preset=mobile`, KTX2 Basis ASTC/ETC2 VRAM budgets, `~532 KB` brotli Wasm core, zero-GC pacing, Capacitor/Cordova/TWA ready |
+| **Mobile Web, PWA & Hybrid App-Store Games** | Mode B WebView auto-fallback, `?preset=mobile`, KTX2 Basis ASTC/ETC2 VRAM budgets, `~589 KB` brotli Wasm core, zero-GC pacing, Capacitor/Cordova/TWA ready |
 | **3D Action, FPS & Arena Combat** | `dim3` (`rapier3d`/`parry3d`), CSM shadows, HDR/Bloom/AgX pipeline, 5-ray BVH occluded 3D HRTF spatial audio, coalesced look & 120/240 Hz gamepad slerp |
 | **2D & 2.5D Physics, Platformers & Arcade Games** | `dim2` (`rapier2d`/`parry2d`) feature with full Tick-0 & projectile parity, crisp deterministic physics, lightweight 64-voice spatial/bus-mixed audio |
 | **Massive Crowd, Horde, RTS & Bullet-Hell Sims** | `50,000`-entity `.bss` AoSoA + SIMD128 update/cull loop (`223.8 µs` native 60 Hz tick) with single-draw SSBO / `RGBA32F DataTexture` GPU instancing |
@@ -77,15 +121,13 @@ Gerry Engine combines native-grade Rust data-oriented simulation and audio DSP w
 
 ## Architecture Overview
 
-> **Package & Crate Scope Stability (`0.1.0`):** For zero-breakage ABI and import compatibility in `0.1.0`, internal Rust crates retain `engine-*` names and workspace TypeScript packages retain the `@3engine/*` scope.
-
 | Domain | Crate / Package | Key Mechanisms |
 | :--- | :--- | :--- |
-| **Cross-Layer ABI** | `crates/engine-abi` (`#![no_std]`)<br>`@3engine/abi` (auto-generated)<br>`crates/xtask` | Byte-exact `#[repr(C)]` contracts verified by `offset_of!` & `xtask codegen-abi --check`: `InputFrameState` (`64 B`, 64B-aligned), `RenderFrameHeader` (`64 B`), `RenderBucketDescriptor` (`16 B`), `RenderInstanceRecord` (`32 B` TRS+Quat), `StaticBoxColliderDesc` (`32 B`, `24` unified static boxes), `AudioSpscRingBuffer` (`65,920 B`, `128 B`-aligned with Apple Silicon / L2 prefetcher isolation and a dedicated `128 B`-isolated `SpscHostControlLine` placing atomic `host_flags` / `AUDIO_HOST_FLAG_SUSPENDED` at offset `256`), `AudioTransferBatchBuffer` (`4,160 B`), `bytemuck::Pod` `AudioCommandPacket` (`32 B`), `AudioBusId.Master = 5`, generated bitfield unpack helpers, and `supportsWasmSimd128()` / `supportsWasmRelaxedSimd()` runtime probes. `xtask` runs two-pass `wasm-opt -O3` (bounded inline caps → `max_fn = 78.6 KiB`, down `4.64×`) + post-opt `name`-verified Section 3/8/9 (`Start`/`Element`/`call_indirect`) call-graph `relaxed-simd` isolation + zero-optimization metadata stripping (`0` `name`/`producers`/`target_features` custom sections), non-shared 32-bit memory & `0`-import checks, `.data` caps (`<= 128 KiB` sim / `<= 64 KiB` DSP) + `<= 255` segments, and case-insensitive path scrubbing. All workspace crates set `publish = false` for `0.1.0`. |
-| **Simulation & Physics** | `crates/engine-sim` (`cdylib`, fixed `32 MiB` Wasm memory) | `50,000`-entity 2-stream `Chunk4` (`64 B` hot bounds + `192 B` lazy transforms) `.bss` AoSoA world, 3-level `HiBitSet64`, `256 KiB` `FrameBumpArena` (`0` steady-state heap allocs), `rapier3d`/`rapier2d 0.36.1` (`10,000` bodies, zero tick-0 pillar/target interpenetration in both `dim3` & `dim2`, `just_slept` post-sleep zero-jitter interpolation, single-allocation `init_stress_world()`, `dim2` projectile parity, `glam/libm`+`glam/scalar-math` in `deterministic`) + `40,000` `simd128` crowd/ballistic entities, Lengyel orthonormal rigid-inverse 6-plane Gribb-Hartmann SIMD culling, interpolated 60 Hz gamepad look (`prev_yaw_rad`/`prev_pitch_rad` shortest-angle slerp on 120/240 Hz displays), `leaf_id`-filtered 5-ray `parry::Bvh` acoustics with `reserve_listener_slots()` ordering, `NaN`/`Inf` API guards, and verified **`0`** `relaxed-simd` ops in physics/acoustics/simulation. |
-| **Rendering & Shaders** | `@3engine/renderer-webgpu`<br>`tools/asset-cooker` | `three@0.188.0` `WebGPURenderer` (`reversedDepthBuffer: true`, `HalfFloatType` HDR/IBL, `CSMShadowNode` with bidirectional resize `far` + `-0.0001` bias + cascade `fade`, `RenderPipeline` Bloom -> AgX -> FXAA over depthless `rtt` target, genuine `?noPost=1` direct swapchain + MSAA fallback HUD + `F3` toggle, `onDeviceLost`/`onContextRestored` recovery hooks), `THREE.Mesh` + `InstancedBufferGeometry` + 15-ALU TSL `quatRotate` over `StorageBufferAttribute(..., 4)` SSBO (WebGPU) or `2048 × 64` `RGBA32F DataTexture` (WebGL 2, with `isDefaultTexture` + PBO-unbind guards), Mikkelsen triplanar normal-mapped `BatchedMesh` static arena, standalone `CspSafeKTX2Loader` (`basis-transcoder.worker.ts`, zero `blob:` workers, zero dead `basis_transcoder-*.js` emission) + zero-`blob:` GLB `createImageBitmap` image decoder (`registerCspSafeGlbImagePlugin`) + `AssetStreamer` LRU VRAM manager, `ZeroGcTelemetryHud`, and strict document/engine-worker CSP (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; worker-src 'self'`) paired with an isolated Basis worker CSP (`default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'`). |
-| **3D Audio DSP** | `crates/engine-audio-dsp` (`#![no_std]`, fixed `64 MiB` Wasm)<br>`@3engine/audio-host` | Zero-glue synchronous `WebAssembly.Instance(mod, {})` inside a CSP-safe bundled ES `AudioWorkletProcessor` (zero `blob:` URLs, authoritative `sampleRate` priority, full `SHUTDOWN` port teardown), full **`8–192 kHz`** sample-rate support with Hann-weighted multi-tap pre-decimation anti-aliasing, `64` active + `8` click-free steal-fade SIMD voices with occluded 3D EOF tail drain (`0` zombie tail), 2-slot IMA-ADPCM block cache, Cytomic Trapezoidal SVF (Obstruction `800–1500 Hz` with `0.00 dB` reverb HF error vs Occlusion `<= 500 Hz`), `0` internal/output subnormals, zero-state 4-point centered cubic Lagrange FIR Woodworth ITD + ILD + continuous elevation-smooth O(1) 3-biquad minimum-phase Cytomic MagLS HRTF (`<= 0.02 dB` LF spread across `8–192 kHz`, azimuth-neutral zenith), Jot proportional-damping 8-line Householder FDN reverb with cubic Lagrange modulated lines & sample-interpolated per-bus sends, 5-bus priority ducking/notch + `AudioBusId.Master = 5` (`0.00000` mute) with SR-invariant `10 ms` exponential faders, adaptive ITU-R BS.1770-4 Annex 2 true-peak `1.5 ms` lookahead brickwall limiter (`4×`/`2×`/`1×` oversampling, `<= -0.30 dBTP`), strict single-writer Mode A `AUDIO_HOST_FLAG_SUSPENDED` + `StopVoice`-coalescing `SuspendedStateCoalescer`, zero-alloc 512-packet Mode B burst queue, `32`-slot latched `stream_refill_mask`, `onProcessorError`, and ping-pong guarded `PcmBankUploader` streaming refills. |
-| **Platform, Input & UI** | `@3engine/platform-input`<br>`@3engine/ui-layer`<br>`@3engine/engine-runtime` | Isometric `EngineRuntimeCore` running in Dedicated Worker + `OffscreenCanvas` + SABs (**Mode A**, `108.0 kB` Main-Thread bundle via lazy Mode B `runtime-core` dynamic import, `initTimeoutMs`, post-READY crash teardown & idempotent `dispose()`, `pageshow` BFCache recovery, sole-producer SAB ownership) or Main Thread + `4 × 4,160 B` Transferable `MessagePort` pool (**Mode B**). `supportsWasmSimd128()` fail-fast + single-fetch `instantiateSimWasm()`, multi-device ref-counted input masks + canonical `> 0.45` L2/R2 trigger gating + unlocked drag pointer capture + `focus`/`blur` gamepad gating, coalesced `PointerEvent` (touch/mouse/stylus) + `unadjustedMovement` + configurable mouse sensitivity / invert-Y + physical `KeyboardEvent.code` (`F3` HUD toggle, `Escape` pause) + opt-in `WebHID` DualSense; WCAG 2.1 AA Tier-1 `contain: strict` 2-column 720p Pause UI with constructable `CSSStyleSheet` (`adoptedStyleSheets`, zero `<style>` tags), `Master` + 5-bus mixer sliders, `prefers-reduced-motion`, Chromium 130+ ARIA focus restoration, `0` `backdrop-filter`, and `0` active-gameplay DOM reflows. |
+| **Cross-Layer ABI** | `crates/gerry-abi` (`#![no_std]`)<br>`@gerry-engine/abi` (auto-generated)<br>`crates/xtask` | Byte-exact `#[repr(C)]` contracts verified by `offset_of!` & `xtask codegen-abi --check`: `InputFrameState` (`64 B`, 64B-aligned), `RenderFrameHeader` (`64 B`), `RenderBucketDescriptor` (`16 B`), `RenderInstanceRecord` (`32 B` TRS+Quat), `StaticBoxColliderDesc` (`32 B`, `24` unified static boxes), `AudioSpscRingBuffer` (`65,920 B`, `128 B`-aligned with Apple Silicon / L2 prefetcher isolation and a dedicated `128 B`-isolated `SpscHostControlLine` placing atomic `host_flags` / `AUDIO_HOST_FLAG_SUSPENDED` at offset `256`), `AudioTransferBatchBuffer` (`4,160 B`), `bytemuck::Pod` `AudioCommandPacket` (`32 B`), `AudioBusId.Master = 5`, generated bitfield unpack helpers, and `supportsWasmSimd128()` / `supportsWasmRelaxedSimd()` runtime probes. `xtask` runs two-pass `wasm-opt -O3` (bounded inline caps → `max_fn = 78.6 KB` (`78,605 B`)) + post-opt `name`-verified Section 3/8/9 (`Start`/`Element`/`call_indirect`) call-graph `relaxed-simd` isolation + zero-optimization metadata stripping (`0` `name`/`producers`/`target_features` custom sections), non-shared 32-bit memory & `0`-import checks, `.data` caps (`<= 128 KiB` sim / `<= 64 KiB` DSP) + `<= 255` segments, and case-insensitive path scrubbing. |
+| **Simulation & Physics** | `crates/gerry-sim` (`cdylib`, fixed `32 MiB` Wasm memory) | `50,000`-entity 2-stream `Chunk4` (`64 B` hot bounds + `192 B` lazy transforms) `.bss` AoSoA world, 3-level `HiBitSet64`, `256 KiB` `FrameBumpArena` (`0` steady-state heap allocs), `rapier3d`/`rapier2d 0.36.1` (`10,000` bodies, zero tick-0 pillar/target interpenetration in both `dim3` & `dim2`, `just_slept` post-sleep zero-jitter interpolation, single-allocation `init_stress_world()`, `dim2` projectile parity, `glam/libm`+`glam/scalar-math` in `deterministic`) + `40,000` `simd128` crowd/ballistic entities, Lengyel orthonormal rigid-inverse 6-plane Gribb-Hartmann SIMD culling, interpolated 60 Hz gamepad look (`prev_yaw_rad`/`prev_pitch_rad` shortest-angle slerp on 120/240 Hz displays), `leaf_id`-filtered 5-ray `parry::Bvh` acoustics with `reserve_listener_slots()` ordering, `NaN`/`Inf` API guards, and verified **`0`** `relaxed-simd` ops in physics/acoustics/simulation. |
+| **Rendering & Shaders** | `@gerry-engine/renderer-webgpu`<br>`tools/asset-cooker` | `three@0.188.0` `WebGPURenderer` (`reversedDepthBuffer: true`, `HalfFloatType` HDR/IBL, `CSMShadowNode` with bidirectional resize `far` + `-0.0001` bias + cascade `fade`, `RenderPipeline` Bloom -> AgX -> FXAA over depthless `rtt` target, genuine `?noPost=1` direct swapchain + MSAA fallback HUD + `F3` toggle, `onDeviceLost`/`onContextRestored` recovery hooks), `THREE.Mesh` + `InstancedBufferGeometry` + 15-ALU TSL `quatRotate` over `StorageBufferAttribute(..., 4)` SSBO (WebGPU) or `2048 × 64` `RGBA32F DataTexture` (WebGL 2, with `isDefaultTexture` + PBO-unbind guards), Mikkelsen triplanar normal-mapped `BatchedMesh` static arena, standalone `CspSafeKTX2Loader` (`basis-transcoder.worker.ts`, zero `blob:` workers, zero dead `basis_transcoder-*.js` emission) + zero-`blob:` GLB `createImageBitmap` image decoder (`registerCspSafeGlbImagePlugin`) + `AssetStreamer` LRU VRAM manager, `ZeroGcTelemetryHud`, and strict document/engine-worker CSP (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; worker-src 'self'`) paired with an isolated Basis worker CSP (`default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'`). |
+| **3D Audio DSP** | `crates/gerry-audio-dsp` (`#![no_std]`, fixed `64 MiB` Wasm)<br>`@gerry-engine/audio-host` | Zero-glue synchronous `WebAssembly.Instance(mod, {})` inside a CSP-safe bundled ES `AudioWorkletProcessor` (zero `blob:` URLs, authoritative `sampleRate` priority, full `SHUTDOWN` port teardown), full **`8–192 kHz`** sample-rate support with Hann-weighted multi-tap pre-decimation anti-aliasing, `64` active + `8` click-free steal-fade SIMD voices with occluded 3D EOF tail drain (`0` zombie tail), 2-slot IMA-ADPCM block cache, Cytomic Trapezoidal SVF (Obstruction `800–1500 Hz` with `0.00 dB` reverb HF error vs Occlusion `<= 500 Hz`), `0` internal/output subnormals, zero-state 4-point centered cubic Lagrange FIR Woodworth ITD + ILD + continuous elevation-smooth O(1) 3-biquad minimum-phase Cytomic MagLS HRTF (`<= 0.02 dB` LF spread across `8–192 kHz`, azimuth-neutral zenith), Jot proportional-damping 8-line Householder FDN reverb with cubic Lagrange modulated lines & sample-interpolated per-bus sends, 5-bus priority ducking/notch + `AudioBusId.Master = 5` (`0.00000` mute) with SR-invariant `10 ms` exponential faders, adaptive ITU-R BS.1770-4 Annex 2 true-peak `1.5 ms` lookahead brickwall limiter (`4×`/`2×`/`1×` oversampling, `<= -0.30 dBTP`), strict single-writer Mode A `AUDIO_HOST_FLAG_SUSPENDED` + `StopVoice`-coalescing `SuspendedStateCoalescer`, zero-alloc 512-packet Mode B burst queue, `32`-slot latched `stream_refill_mask`, `onProcessorError`, and ping-pong guarded `PcmBankUploader` streaming refills. |
+| **Platform, Input & UI** | `@gerry-engine/platform-input`<br>`@gerry-engine/ui-layer`<br>`@gerry-engine/runtime` | Isometric `EngineRuntimeCore` running in Dedicated Worker + `OffscreenCanvas` + SABs (**Mode A**, `151.6 kB` Main-Thread bundle via lazy Mode B `runtime-core` dynamic import, `initTimeoutMs`, post-READY crash teardown & idempotent `dispose()`, `pageshow` BFCache recovery, sole-producer SAB ownership) or Main Thread + `4 × 4,160 B` Transferable `MessagePort` pool (**Mode B**). `supportsWasmSimd128()` fail-fast + single-fetch `instantiateSimWasm()`, multi-device ref-counted input masks + canonical `> 0.45` L2/R2 trigger gating + unlocked drag pointer capture + `focus`/`blur` gamepad gating, coalesced `PointerEvent` (touch/mouse/stylus) + `unadjustedMovement` + configurable mouse sensitivity / invert-Y + physical `KeyboardEvent.code` (`F3` HUD toggle, `Escape` pause) + opt-in `WebHID` DualSense; WCAG 2.1 AA Tier-1 `contain: strict` 2-column 720p Pause UI with constructable `CSSStyleSheet` (`adoptedStyleSheets`, zero `<style>` tags), `Master` + 5-bus mixer sliders, `prefers-reduced-motion`, Chromium 130+ ARIA focus restoration, `0` `backdrop-filter`, and `0` active-gameplay DOM reflows. |
 
 ---
 
@@ -95,14 +137,76 @@ Measured empirically on `rustc 1.98.1`, `pnpm 10.22.0` (targeting `Node ^22.22.2
 
 | Artifact / Gate | Verified Measurement |
 | :--- | :--- |
-| `packages/abi/wasm/engine_sim_simd128.wasm` | **`1,820,581 B` (`1.82 MB`)** raw \| `680.5 KB` (`664.5 KiB`) gzip-9 \| **`509.2 KB` (`497.3 KiB`)** brotli-11 \| **`37`** data segments (`66,007 B`) \| **`max_fn = 78.6 KiB`** (`78,602 B`, down `4.64×`) \| `0` imports \| `0` custom metadata sections \| fixed `512` pages (`32 MiB`) \| **`0`** `relaxed_*` ops |
-| `packages/abi/wasm/engine_sim_relaxed.wasm` | **`1,825,381 B` (`1.83 MB`)** raw \| `680.6 KB` (`664.6 KiB`) gzip-9 \| **`509.1 KB` (`497.1 KiB`)** brotli-11 \| **`37`** data segments (`66,007 B`) \| **`max_fn = 78.6 KiB`** \| `0` custom metadata sections \| **`1`** post-opt `name`-verified presentation-culling function (**`313`** FMA ops; **`0`** in physics/acoustics/simulation/table via Section 3/8/9 call-graph verifier) |
-| `packages/abi/wasm/engine_audio_dsp.wasm` | **`117,444 B` (`117.4 KB`)** raw \| `29.2 KB` (`28.5 KiB`) gzip-9 \| **`23.4 KB` (`22.9 KiB`)** brotli-11 \| **`1`** data segment (`1,802 B`) \| `0` imports \| `0` custom metadata sections \| fixed `1,024` pages (`64 MiB`) \| **`0`** `relaxed_*` ops |
-| **Production Main-Thread Bundle (`apps/sandbox`)** | `assets/index-*.js` = **`108.0 kB` (`29.8 kB` gzip-9 / `26.3 kB` brotli-11)** in Mode A (down **92%** via lazy Mode B `runtime-core` split, **`0`** dead `basis_transcoder-*.js` duplicates, static `favicon.svg`) \| strict document/engine-worker CSP (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; worker-src 'self'`) + isolated Basis worker CSP (`default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'`) + zero-`blob:` GLB `createImageBitmap` decoder |
+| `packages/abi/wasm/gerry_sim_simd128.wasm` | **`2,039,523 B` (`2.04 MB`)** raw \| `753.7 KB` (`736.0 KiB`) gzip-9 \| **`564.4 KB` (`551.2 KiB`)** brotli-11 \| **`103`** data segments (`70,994 B`) \| **`max_fn = 78.6 KB`** (`78,605 B`) \| `0` imports \| `0` custom metadata sections \| fixed `512` pages (`32 MiB`) \| **`0`** `relaxed_*` ops |
+| `packages/abi/wasm/gerry_sim_relaxed.wasm` | **`2,046,177 B` (`2.05 MB`)** raw \| `753.9 KB` (`736.3 KiB`) gzip-9 \| **`564.2 KB` (`550.9 KiB`)** brotli-11 \| **`103`** data segments (`70,994 B`) \| **`max_fn = 78.6 KB`** (`78,605 B`) \| `0` custom metadata sections \| **`2`** post-opt `name`-verified presentation-culling functions (**`331`** FMA ops; **`0`** in physics/acoustics/simulation/table via Section 3/8/9 call-graph verifier) |
+| `packages/abi/wasm/gerry_audio_dsp.wasm` | **`123,105 B` (`123.1 KB`)** raw \| `31.5 KB` (`30.8 KiB`) gzip-9 \| **`25.0 KB` (`24.4 KiB`)** brotli-11 \| **`1`** data segment (`1,830 B`) \| `0` imports \| `0` custom metadata sections \| fixed `1,024` pages (`64 MiB`) \| **`0`** `relaxed_*` ops |
+| **Production Main-Thread Bundle (`apps/sandbox`)** | `assets/index-*.js` = **`151.6 kB` (`41.3 kB` gzip-9 / `36.0 kB` brotli-11)** in Mode A (via lazy Mode B `runtime-core` split, **`0`** dead `basis_transcoder-*.js` duplicates, static `favicon.svg`) \| strict document/engine-worker CSP (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; worker-src 'self'`) + isolated Basis worker CSP (`default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'`) + zero-`blob:` GLB `createImageBitmap` decoder |
 | **Native Criterion 50k Release Bench (`sim_gate_02`)** | `full_60hz_sim_tick_and_cull_50k` = **`223.8 µs`** (`[220.7, 226.7 µs]`), `even_120hz_cull_and_nlerp_only_50k` = **`168.6 µs`** (`[166.4, 171.1 µs]`), `256 KiB` `FrameBumpArena` |
 | **Gate 0.4 — 64-Voice Occluded 3D Audio DSP** (`22,500` quanta / 60s @ 48 kHz, strict `bench:dsp`) | Active **`median = 0.237 ms`**, **`p95 = 0.332 ms`**, **`p99 = 0.356 ms`** (`13.3%` of `2.667 ms` budget, `<= 0.45 ms` strict gate); silence-decay ratio **`0.036×`** (**`0`** internal/output subnormals, **`0`** underruns/drops, `peak = 0.48340`) |
 | **DSP Psychoacoustic, Limiter & Codec Probes (`8–192 kHz`)** | Continuous 3-biquad Cytomic HRTF **`<= 0.02 dB`** LF spread & azimuth-neutral zenith \| 4-point cubic Lagrange FIR ITD \| Hann-weighted pre-decimation anti-aliasing \| adaptive BS.1770-4 Annex 2 true-peak (`4×`/`2×`/`1×`, **`<= -0.30 dBTP`**) \| SR-invariant `10 ms` exponential faders \| Obstruction reverb 4 kHz HF error **`0.00 dB`** \| `Master` mute **`0.00000`** \| `32`-slot latched streaming refills |
-| **Automated Verification Suites** | **`69`** Rust workspace tests (`engine-abi` 4, `engine-audio-dsp` 34, `engine-sim` 20, `xtask` 11) + `dim2` (`20`) + `deterministic` (`20`) + `dim2,deterministic` (`20`) \| **`106`** Vitest tests across **`10`** suites (incl. `tools/tests/asset-cooker-vite-plugin.test.ts`, `packages/audio-host/tests/audio-host-lifecycle.test.ts`, `scripts/tests/repo-scripts.test.ts` + `tsconfig.test.json` covering `playwright.config.ts` & `vitest.config.ts`) \| **`9`** Playwright E2E gates × 2 profiles (`hardware-gpu` & `ci-software` `vite preview`, incl. strict-CSP KTX2/GLB, true `crossOriginIsolated === false` Mode B, `/gerry-engine/` subpath & `@3engine/bench-harness`, `0` console/page/CSP/404 errors) |
+| **Automated Verification Suites** | **`104`** Rust workspace tests (`gerry-abi` 6, `gerry-audio-dsp` 40, `gerry-sim` 44, `xtask` 14) + `dim2` (`41`) + `deterministic` (`44`) + `dim2,deterministic` (`41`) \| **`187`** Vitest tests across **`29`** suites (incl. `tools/tests/asset-cooker-vite-plugin.test.ts`, `packages/audio-host/tests/audio-host-lifecycle.test.ts`, `scripts/tests/repo-scripts.test.ts` + `tsconfig.test.json` covering `playwright.config.ts` & `vitest.config.ts`) \| **`16`** Playwright E2E tests across `5` specs (`gates`, `gameplay`, `horde`, `slice`, `audio-standalone`) verified on `ci-software` `vite preview` (incl. strict-CSP KTX2/GLB, true `crossOriginIsolated === false` Mode B, `/gerry-engine/` subpath & `@gerry-engine/bench-harness`, `0` console/page/CSP/404 errors) |
+
+---
+
+### Playable Vertical Slice (`?mode=slice`) & 40k Horde (`?mode=horde`)
+
+- **THE VAULT DOOR (`?mode=slice`)**: 3-minute vertical slice built with `@gerry-engine/gameplay` (`defineGame`, `g.ui.state`, `GameEvent`), `@gerry-engine/ui-layer` (`GameHud`, `CaptionBox`, `SoundRadar`, `TitleCard`, `EndCard`, `TouchControls`, `localStorage` personal-best persistence), `@gerry-engine/platform-input` touch stick + drag look, low-poly bullet-curtain cohorts, and procedural/GCOL static scene collision. Acoustic raycast occlusion adapts live as the Vault Door seals (`>= 0.85`) and opens (`<= 0.1` within 60 ticks).
+- **40k VAT + Hero Skinning + Flow Field (`?mode=horde`)**: Combines cooked `gerry.vat/1` zstd-compressed KTX2 vertex animation textures (`apps/sandbox/public/assets/horde-worm.*`), up to `32` promoted `THREE.SkinnedMesh` hero instances (`HeroSkinningManager`), scalar Dijkstra/BFS flow-field pathfinding paired with `simd128` separation/avoidance steering, and live `?navdebug=1` / `?debug=collision` wireframes.
+
+---
+
+## Standalone 3D Audio Engine (`@gerry-engine/audio*`)
+
+Use the `#![no_std]` `AudioWorklet` 3D psychoacoustic DSP standalone in any **Three.js** or **Babylon.js** app (automatic Mode A SAB + Mode B `TransferablePoolAudioTransport` fallback when COOP/COEP headers are absent; see [`docs/audio/README.md`](./docs/audio/README.md)):
+
+```ts
+// Three.js integration (`@gerry-engine/audio-three`)
+import { BuiltinProceduralAssetId } from '@gerry-engine/audio';
+import { createThreeAudio } from '@gerry-engine/audio-three';
+
+const audio = await createThreeAudio({ camera, raycaster, occluders: [wall] });
+audio.attach(emitterMesh, BuiltinProceduralAssetId.CombatMusicStem, {
+  autoplay: true,
+  loop: true,
+  bus: 'combat',
+});
+// In render loop: audio.update(dt);
+```
+
+```ts
+// Babylon.js integration (`@gerry-engine/audio-babylon` — auto right-handed/left-handed Z-mirroring)
+import { BuiltinProceduralAssetId } from '@gerry-engine/audio';
+import { createBabylonAudio } from '@gerry-engine/audio-babylon';
+
+const audio = await createBabylonAudio({ scene, camera });
+audio.attach(emitterNode, BuiltinProceduralAssetId.DecorrelatedWindAmbience, {
+  autoplay: true,
+  loop: true,
+  bus: 'ambience',
+});
+// In render loop: audio.update(engine.getDeltaTime() / 1000);
+```
+
+- Pack custom WAV assets (`8/16/24/32-bit PCM` & `IEEE float`) into 4:1 IMA-ADPCM `.gab` banks with [`@gerry-engine/audio-pack`](./packages/audio-pack/README.md).
+- Standalone audio package payload telemetry is tracked in [`docs/audio/README.md`](./docs/audio/README.md): the `gerry_audio_dsp.wasm` DSP module alone is **`117.4 KB` raw / `23.4 KB` brotli-11** (host JS + `@gerry-engine/audio` + adapter + Wasm combined is **`~48–51 KiB` brotli-11**, distinct from the raw `.wasm` size alone).
+
+---
+
+## Content Pipeline (`tools/asset-cooker`)
+
+Condition 3D/2D assets cleanly before shipping (see [`tools/asset-cooker/README.md`](./tools/asset-cooker/README.md)):
+
+- **GCOL Static Collision (`--cook-collision`)**: Compiles Blender `.glb` (`COL_BOX_*`, `COL_HULL_*`, `COL_TRI_*`, `COL_ACU_*`, `COL_PHYS_*`, `COL_SENS_*`, `toggleable` doors) and 2D **Tiled `.tmj` / LDtk `.ldtk`** maps (`--dim 2 --ppm 32`) into deterministic binary `.gcol` collision blobs staged before `sim_init_configured()`.
+- **Soft-Body Vertex Animation Textures (`--cook-vat`)**: Bakes skinned indexed `.glb` animations (`--clips idle:loop,walk:loop,... --supercompression zstd`) into meshopt-compressed `.mesh.glb`, `R16G16B16A16_SFLOAT` `.vat.pos.ktx2`, `R8G8B8A8_UNORM` `.vat.nrm.ktx2`, and `gerry.vat/1` `.vat.json` manifests validated against TSL `vertexIndex`.
+
+---
+
+## Honest Performance & Memory Disclosures
+
+- **Native Criterion vs. Wasm Browser/Node Full-Tick Benchmarks**: Native Criterion benchmarks (`cargo bench -p gerry-sim`, e.g. `223.8 µs` full 60 Hz sim + cull on settled ticks) measure native machine instructions on a settled scene and are faster than in-browser WebAssembly execution. Measure actual WebAssembly `sim_step` cost via **`pnpm bench:wasm`** (`scripts/bench-sim-wasm.mjs`) and Chromium `requestMetrics().p95SimStepMs`.
+- **Flow-Field Scalar Integration + SIMD Steering**: Grid cell cost updates and Dijkstra/BFS breadth-first wavefront propagation in `crates/gerry-sim` run as deterministic scalar kernels, while per-agent spatial-hash crowd avoidance and steering force integration execute via `wasm32` `simd128` vector loops.
+- **Standalone Audio Wasm vs. Full Stack Footprint**: The `23.4 KB` brotli-11 (`117.4 KB` raw) measurement covers `gerry_audio_dsp.wasm` alone; including `@gerry-engine/audio-host`, `@gerry-engine/audio`, and a Three/Babylon adapter totals `~48–51 KiB` brotli-11 (`docs/audio/README.md`).
+- **Zero-Alloc Scope**: "Zero steady-state heap allocations" applies strictly to the hot fixed-timestep Rust `sim_step` loop (`256 KiB` bump arena), AudioWorklet DSP `process()`, and steady-state JS render/audio frame loops — **not** one-time startup initialization (`init_stress_world`, asset cooking/decoding, GCOL staging) or discrete Pause/Card DOM state updates.
 
 ---
 
@@ -142,23 +246,26 @@ pnpm build:wasm
 # 3. Rust formatting, strict Clippy (host + wasm32 + feature matrix), tests, bench & docs
 pnpm fmt:rust:check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo clippy --locked -p engine-sim --target wasm32-unknown-unknown -- -D warnings
-cargo clippy --locked -p engine-sim --target wasm32-unknown-unknown --features relaxed-simd -- -D warnings
-cargo clippy --locked -p engine-audio-dsp --target wasm32-unknown-unknown -- -D warnings
-cargo clippy --locked -p engine-sim --no-default-features --features dim2 --all-targets -- -D warnings
-cargo clippy --locked -p engine-sim --features deterministic --all-targets -- -D warnings
-cargo clippy --locked -p engine-sim --no-default-features --features dim2,deterministic --all-targets -- -D warnings
+cargo clippy --locked -p gerry-sim --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --locked -p gerry-sim --target wasm32-unknown-unknown --features relaxed-simd -- -D warnings
+cargo clippy --locked -p gerry-audio-dsp --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --locked -p gerry-sim --no-default-features --features dim2 --all-targets -- -D warnings
+cargo clippy --locked -p gerry-sim --features deterministic --all-targets -- -D warnings
+cargo clippy --locked -p gerry-sim --no-default-features --features dim2,deterministic --all-targets -- -D warnings
 cargo test --locked --workspace                                             # dim3 default (69 tests)
-cargo test --locked -p engine-sim --no-default-features --features dim2     # 2D Rapier/Parry (20 tests)
-cargo test --locked -p engine-sim --features deterministic                  # enhanced-determinism (20 tests)
-cargo test --locked -p engine-sim --no-default-features --features dim2,deterministic
-cargo bench --locked -p engine-sim --no-run                                 # verify Criterion bench builds
+cargo test --locked -p gerry-sim --no-default-features --features dim2     # 2D Rapier/Parry (20 tests)
+cargo test --locked -p gerry-sim --features deterministic                  # enhanced-determinism (20 tests)
+cargo test --locked -p gerry-sim --no-default-features --features dim2,deterministic
+cargo bench --locked -p gerry-sim --no-run                                 # verify Criterion bench builds
 $env:RUSTDOCFLAGS="-D warnings"; cargo doc --locked --workspace --no-deps   # Linux/macOS: RUSTDOCFLAGS="-D warnings" cargo doc ...
 
-# 4. Full TypeScript typecheck (6 packages + 2 apps + tsconfig.test.json), Vitest suites & audit
+# 4. Full TypeScript typecheck (packages + .d.mts + apps + tsconfig.test.json), package builds, Vitest & audit
 pnpm typecheck
+pnpm build:packages
+pnpm verify:packages
 pnpm test:ts
 pnpm bench:dsp                       # Strict Gate 0.4 wall-clock p99 <= 0.45 ms DSP benchmark (run on idle CPU)
+pnpm bench:wasm                      # Measure compiled .wasm footprint & steady-state Wasm step timings
 pnpm audit --audit-level=high
 
 # 5. Offline asset cooker meshoptimizer self-test (see tools/asset-cooker/README.md)
@@ -171,11 +278,12 @@ pnpm build
 pnpm test:e2e --project=hardware-gpu      # Local hardware WebGPU + WebGL 2 + AudioWorklet + CDP Reflow
 pnpm test:e2e:ci                          # Cross-platform CI SwiftShader profile against production `vite preview`
 
-# 8. Verify zero unresolved publication placeholders (or reconfigure a fork)
+# 8. Verify canonical naming & zero unresolved publication placeholders (or reconfigure a fork)
+pnpm check:names
 pnpm configure:repo --check
 
 # 9. Native Criterion 50k simulation micro-benchmark (optional)
-cargo bench -p engine-sim
+cargo bench -p gerry-sim
 
 # 10. Launch interactive 50,000-entity 3D Stress Arena (http://127.0.0.1:5173)
 pnpm dev
@@ -185,10 +293,14 @@ pnpm dev
 
 ## Sandbox URL Query Flags (`apps/sandbox`)
 
+- `?mode=stress` *(default)*, `?mode=slice` ("The Vault Door" 3-minute vertical slice), `?mode=horde` (40,000 VAT crowd + Hero Skinning + Flow Field), or `?mode=quickstart` (exact 30-line `@gerry-engine/gameplay` demo): Selects the active sandbox mode.
+- `?difficulty=story|normal|stress|mobile` & `?seed=<u32>`: Selects Slice/Horde difficulty budget (`3k`–`10k` bullets) and deterministic RNG seed.
+- `?nav=1` / `?navdebug=1`: Enables the Flow-Field navigation grid & vector debug overlay.
+- `?debug=collision`: Renders live GCOL static collision physics/acoustic wireframes.
 - `?preset=120hz` *(default)*, `?preset=high` (`high-60hz`), or `?preset=mobile` (`mobile-balanced`): Selects CSM shadow cascade & post-process quality tier (use `?preset=mobile` on phones, tablets, and low-power GPUs).
 - `?forceWebGL=1`: Forces `WebGLBackend` + `2048 × 64` `RGBA32F DataTexture` vertex-texture-fetch fallback.
 - `?forceModeB=1`: Forces Mode B Main-Thread + `LocalBufferInputTransport` + `4 × 4,160 B` `TransferablePoolAudioTransport` (simulating mobile WebViews and non-COOP/COEP embedded portals without `SharedArrayBuffer`).
-- `?forceSimd128=1`: Forces strict IEEE-754 `engine_sim_simd128.wasm` even when `relaxed-simd` is supported.
+- `?forceSimd128=1`: Forces strict IEEE-754 `gerry_sim_simd128.wasm` even when `relaxed-simd` is supported.
 - `?noPost=1`: Skips `EnginePostPipeline` (Bloom & FXAA) and renders directly to the swapchain with MSAA and the fallback `ZeroGcTelemetryHud` pass.
 - `?noHud=1`: Disables the `ZeroGcTelemetryHud` overlay (`F3` toggles HUD visibility live during gameplay).
 - `?noBoot=1`: Skips automatic 50k engine boot while exposing `window.__RUN_AUDIO_GATE_04__` for isolated Chromium AudioWorklet Gate 0.4 verification.
@@ -213,15 +325,14 @@ pnpm dev
   - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) pins 100% of Actions to live-verified Node 24 / shell-composite 40-char commit SHAs with `persist-credentials: false`, uses PR-only `cancel-in-progress`, downloads SHA-256-verified Binaryen `version_134.a`, verifies Rust MSRV `1.90.0` via explicit `RUSTUP_TOOLCHAIN=1.90.0` + `rustc --version` assertion across all host/feature/`wasm32` targets (including `dim2,deterministic`), runs full 7-target Clippy + tests + post-build `XTASK_REQUIRE_WASM_BINARIES=1` Wasm binary verification + benches + rustdoc, audits Rust (`cargo audit` via `rustsec/actions/cargo-audit-install`) & JS/TS (`pnpm audit --audit-level=high`), runs Windows & macOS smoke matrices, uploads both `sandbox-dist` & `bench-harness-dist` (verifying `dist/wasm/` & `favicon.svg`), and executes all 9 Playwright E2E gates against production `vite preview`.
   - [`.github/workflows/pages.yml`](./.github/workflows/pages.yml) deploys `apps/sandbox` to GitHub Pages (`https://alexandrecoutu82-source.github.io/gerry-engine/`) only after a `push` run of `CI` succeeds on `main` in the same repository (blocking fork-PR `workflow_run` triggers), with `pages: read` on `build`, `actions/configure-pages` `base_path` normalization, and pre-upload verification of `dist/index.html` asset paths, `favicon.svg`, and `dist/wasm/*.wasm`.
 - **Two-Job Isolated Signed Draft Tag Releases (`v*.*.*`)**:
-  - Pushing a semver tag (`git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml):
-    1. **`build`** (`permissions: { contents: read }`, `persist-credentials: false`): validates strict semver & parity across `Cargo.toml`, all 9 workspace `package.json` manifests, and `CHANGELOG.md`, enforces `node scripts/configure-repo.mjs --check`, runs `pnpm audit`, Rust fmt + 7-target Clippy + full feature tests + Wasm build + `XTASK_REQUIRE_WASM_BINARIES=1` verification, TS typecheck/tests, asset-cooker self-test, and standalone sandbox build, then packages deterministic `-I 'gzip -n'` tarballs (`gerry-engine-wasm-<ver>.tar.gz` and `gerry-engine-sandbox-<ver>.tar.gz`, each bundling `LICENSE-MIT`, `LICENSE-APACHE`, and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)) alongside raw `.wasm` binaries and `SHA256SUMS.txt`.
+  - Pushing a semver tag (`git tag v0.2.0 && git push origin v0.2.0`) triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml):
+    1. **`build`** (`permissions: { contents: read }`, `persist-credentials: false`): validates strict semver & parity across `Cargo.toml`, all 9 workspace `package.json` manifests, and `CHANGELOG.md`, enforces `pnpm check:names` and `node scripts/configure-repo.mjs --check`, runs `pnpm audit`, Rust fmt + 7-target Clippy + full feature tests + Wasm build + `XTASK_REQUIRE_WASM_BINARIES=1` verification, TS typecheck/tests, asset-cooker self-test, and standalone sandbox build, then packages deterministic `-I 'gzip -n'` tarballs (`gerry-engine-wasm-<ver>.tar.gz` and `gerry-engine-sandbox-<ver>.tar.gz`, each bundling `LICENSE-MIT`, `LICENSE-APACHE`, and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)) alongside raw `.wasm` binaries and `SHA256SUMS.txt`.
     2. **`publish`** (`permissions: { contents: write, id-token: write, attestations: write }`, zero repo checkout / zero build-code execution): downloads the release bundle, re-verifies `SHA256SUMS.txt`, generates Sigstore OIDC build provenance via `actions/attest-build-provenance`, synthesizes release notes via `gh api /repos/.../releases/generate-notes` appended to the verification header, and creates a `--draft` GitHub Release titled `Gerry Engine <ver>` ready for maintainer review and one-click publication.
-  - All Rust workspace crates specify `publish = false` for `0.1.0`.
   - Downstream verification:
     ```bash
     sha256sum --check SHA256SUMS.txt
-    gh attestation verify gerry-engine-wasm-v0.1.0.tar.gz --repo alexandrecoutu82-source/gerry-engine
-    gh attestation verify gerry-engine-sandbox-v0.1.0.tar.gz --repo alexandrecoutu82-source/gerry-engine
+    gh attestation verify gerry-engine-wasm-v0.2.0.tar.gz --repo alexandrecoutu82-source/gerry-engine
+    gh attestation verify gerry-engine-sandbox-v0.2.0.tar.gz --repo alexandrecoutu82-source/gerry-engine
     ```
 - **Brand Assets & GitHub Social Preview**: Vector and raster brand assets live in `docs/branding/` ([`gerry-engine-logo.svg`](./docs/branding/gerry-engine-logo.svg), [`gerry-engine-banner.png`](./docs/branding/gerry-engine-banner.png) / [`.svg`](./docs/branding/gerry-engine-banner.svg), and the 1280×640 GitHub Social Preview [`gerry-engine-social-preview.png`](./docs/branding/gerry-engine-social-preview.png)).
 - **Fork Configuration Utility**: Downstream forks using template placeholders can run `pnpm configure:repo --owner <owner> --repo gerry-engine --email <email>` (followed by `pnpm configure:repo --check`) to configure repository metadata, GitHub Pages Live Demo links, `CODEOWNERS`, and private contacts.

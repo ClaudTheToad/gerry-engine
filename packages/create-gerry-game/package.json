@@ -1,0 +1,49 @@
+{
+  "name": "create-gerry-game",
+  "version": "0.2.0",
+  "description": "Zero-dependency project scaffolder for standalone Gerry Engine 3D/2D WebGPU + Rust/Wasm games.",
+  "license": "Apache-2.0 OR MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git",
+    "directory": "packages/create-gerry-game"
+  },
+  "homepage": "https://alexandrecoutu82-source.github.io/gerry-engine/",
+  "bugs": {
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
+  },
+  "type": "module",
+  "bin": {
+    "create-gerry-game": "./bin/create-gerry-game.mjs"
+  },
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.mts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.mts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "files": [
+    "bin",
+    "src",
+    "template",
+    "release-manifest.json",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
+  "dependencies": {},
+  "scripts": {
+    "test": "vitest run --root ../.. packages/create-gerry-game/tests",
+    "typecheck": "tsc --noEmit packages/create-gerry-game/src/index.d.mts"
+  }
+}

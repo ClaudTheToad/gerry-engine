@@ -2,14 +2,18 @@ import {
   type BrowserAudioGate04Options,
   type BrowserAudioGate04Result,
   runBrowserAudioWorkletGate04,
-} from '@3engine/audio-host';
+} from '@gerry-engine/audio-host';
 import {
   type EngineBootstrapHandle,
   type ParsedEngineUrlFlags,
   bootstrapEngine,
   parseEngineUrlFlags,
   resolveWasmBaseUrl,
-} from '@3engine/engine-runtime';
+} from '@gerry-engine/runtime';
+import {
+  attachPauseModeSwitcher,
+  resolveRequestedSandboxMode,
+} from './modes/mode-switcher';
 
 export type { BrowserAudioGate04Options, BrowserAudioGate04Result };
 
@@ -18,7 +22,7 @@ function resolveAppWasmBaseUrl(): string {
 }
 
 function runSandboxAudioGate04(
-  wasmUrl = `${resolveAppWasmBaseUrl()}/engine_audio_dsp.wasm`,
+  wasmUrl = `${resolveAppWasmBaseUrl()}/gerry_audio_dsp.wasm`,
   options?: BrowserAudioGate04Options,
 ): Promise<BrowserAudioGate04Result> {
   return runBrowserAudioWorkletGate04(wasmUrl, options);
@@ -34,24 +38,24 @@ function showRuntimeErrorBanner(message: string): void {
     additionalErrorCount += 1;
   }
 
-  let banner = document.getElementById('e3-runtime-error-banner');
-  let msgEl = document.getElementById('e3-runtime-error-text');
+  let banner = document.getElementById('ge-runtime-error-banner');
+  let msgEl = document.getElementById('ge-runtime-error-text');
   if (!banner) {
     banner = document.createElement('div');
-    banner.id = 'e3-runtime-error-banner';
-    banner.className = 'e3-runtime-error-banner';
+    banner.id = 'ge-runtime-error-banner';
+    banner.className = 'ge-runtime-error-banner';
     banner.setAttribute('role', 'alert');
 
     msgEl = document.createElement('span');
-    msgEl.id = 'e3-runtime-error-text';
-    msgEl.className = 'e3-runtime-error-text';
+    msgEl.id = 'ge-runtime-error-text';
+    msgEl.className = 'ge-runtime-error-text';
 
     const actions = document.createElement('div');
-    actions.className = 'e3-runtime-error-actions';
+    actions.className = 'ge-runtime-error-actions';
 
     const reloadBtn = document.createElement('button');
     reloadBtn.type = 'button';
-    reloadBtn.className = 'e3-runtime-error-btn';
+    reloadBtn.className = 'ge-runtime-error-btn';
     reloadBtn.setAttribute('data-action', 'reload-engine');
     reloadBtn.textContent = 'Reload';
     reloadBtn.addEventListener('click', () => {
@@ -60,7 +64,7 @@ function showRuntimeErrorBanner(message: string): void {
 
     const dismissBtn = document.createElement('button');
     dismissBtn.type = 'button';
-    dismissBtn.className = 'e3-runtime-error-btn';
+    dismissBtn.className = 'ge-runtime-error-btn';
     dismissBtn.setAttribute('data-action', 'dismiss-error');
     dismissBtn.textContent = 'Dismiss';
     dismissBtn.addEventListener('click', () => {
@@ -106,24 +110,61 @@ async function startSandbox(flags: ParsedEngineUrlFlags): Promise<EngineBootstra
     throw new Error('Missing #engine-canvas or #ui-layer mount elements');
   }
 
-  const handle = await bootstrapEngine({
-    canvas,
-    uiMount,
-    wasmBaseUrl: resolveAppWasmBaseUrl(),
-    forceWebGL: flags.forceWebGL,
-    forceModeB: flags.forceModeB,
-    forceSimd128: flags.forceSimd128,
-    quality: flags.quality,
-    enablePostProcessing: !flags.disablePostProcessing,
-    enableHud: !flags.disableHud,
-    onRuntimeError: (err) => {
-      const msg = err.message || String(err);
-      window.__ENGINE_RUNTIME_ERRORS__?.push(msg);
-      showRuntimeErrorBanner(msg);
-      console.error('[Gerry Engine runtime error]', err);
-    },
-  });
+  const wasmBaseUrl = resolveAppWasmBaseUrl();
+  const requestedMode = resolveRequestedSandboxMode(window.location.search);
+  const onRuntimeError = (err: Error): void => {
+    const msg = err.message || String(err);
+    window.__ENGINE_RUNTIME_ERRORS__?.push(msg);
+    showRuntimeErrorBanner(msg);
+    console.error('[Gerry Engine runtime error]', err);
+  };
 
+  let handle: EngineBootstrapHandle;
+  if (requestedMode === 'quickstart') {
+    const { startQuickstartMode } = await import('./modes/quickstart');
+    handle = await startQuickstartMode({
+      canvas,
+      uiMount,
+      flags,
+      wasmBaseUrl,
+      onRuntimeError,
+    });
+  } else if (requestedMode === 'horde') {
+    const { startHordeMode } = await import('./modes/horde');
+    handle = await startHordeMode({
+      canvas,
+      uiMount,
+      flags,
+      wasmBaseUrl,
+      onRuntimeError,
+    });
+  } else if (requestedMode === 'slice') {
+    const { startSliceMode } = await import('./modes/slice');
+    handle = await startSliceMode({
+      canvas,
+      uiMount,
+      flags,
+      wasmBaseUrl,
+      onRuntimeError,
+    });
+  } else {
+    handle = await bootstrapEngine({
+      canvas,
+      uiMount,
+      wasmBaseUrl,
+      forceWebGL: flags.forceWebGL,
+      forceModeB: flags.forceModeB,
+      forceSimd128: flags.forceSimd128,
+      quality: flags.quality,
+      enablePostProcessing: !flags.disablePostProcessing,
+      enableHud: !flags.disableHud,
+      collisionDebug: flags.debug === 'collision',
+      navDebug: flags.navdebug || flags.nav,
+      onRuntimeError,
+    });
+  }
+
+  attachPauseModeSwitcher(uiMount, requestedMode);
   window.__ENGINE__ = handle;
   let disposedOnPageHide = false;
   window.addEventListener(

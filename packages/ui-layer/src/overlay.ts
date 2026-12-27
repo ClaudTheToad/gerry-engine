@@ -1,6 +1,11 @@
-import { AudioBusId, InputAction, type InputActionId } from '@3engine/abi';
-import type { KeybindRegistry } from '@3engine/platform-input';
-import { TIER1_COMPOSITOR_CSS } from './styles';
+import { AudioBusId, InputAction, type InputActionId } from '@gerry-engine/abi';
+import type { KeybindRegistry } from '@gerry-engine/platform-input';
+import {
+  type CaptionScale,
+  SLICE_STRINGS,
+  type SliceDifficulty,
+} from './slice-strings';
+import { acquireSharedStyles, releaseSharedStyles } from './style-manager';
 
 const RESERVED_MODAL_NAV_CODES = new Set(['Tab', 'Enter', 'NumpadEnter', 'Space']);
 
@@ -21,6 +26,13 @@ export interface EngineUiOverlayOptions {
   readonly initialMouseSensitivity?: number;
   /** Optional initial vertical look inversion (default `false`). */
   readonly initialInvertY?: boolean;
+  /** Optional initial difficulty preset (`'story' | 'normal' | 'stress' | 'mobile'`). */
+  readonly initialDifficulty?: SliceDifficulty;
+  /** Optional initial accessibility flags & caption scale. */
+  readonly initialReduceEffects?: boolean;
+  readonly initialAutoFire?: boolean;
+  readonly initialAimAssist?: boolean;
+  readonly initialCaptionScale?: CaptionScale;
   /** Optional CSP nonce applied only if falling back to a `<style>` element when constructable `CSSStyleSheet` is unavailable. */
   readonly cspNonce?: string;
   readonly onPauseChange?: (paused: boolean) => void;
@@ -28,6 +40,12 @@ export interface EngineUiOverlayOptions {
   readonly onMouseSensitivityChange?: (sensitivity: number) => void;
   readonly onInvertYChange?: (invertY: boolean) => void;
   readonly onConnectWebHidRequested?: () => Promise<boolean>;
+  readonly onRestartRequested?: () => void;
+  readonly onDifficultyChange?: (difficulty: SliceDifficulty) => void;
+  readonly onReduceEffectsChange?: (reduced: boolean) => void;
+  readonly onAutoFireChange?: (enabled: boolean) => void;
+  readonly onAimAssistChange?: (enabled: boolean) => void;
+  readonly onCaptionScaleChange?: (scale: CaptionScale) => void;
 }
 
 interface BusControlEntry {
@@ -45,14 +63,7 @@ const AUDIO_BUS_CONTROLS: readonly BusControlEntry[] = [
   { busId: AudioBusId.Ambience, label: '3D Ambience (P4)', defaultGain: 0.8 },
 ];
 
-const STYLE_ELEMENT_ID = 'e3-tier1-ui-styles';
 let NEXT_OVERLAY_ID = 1;
-interface DocumentStyleRecord {
-  count: number;
-  sheet?: CSSStyleSheet;
-  styleEl?: HTMLStyleElement;
-}
-const DOCUMENT_STYLE_RECORDS = new WeakMap<Document, DocumentStyleRecord>();
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -170,63 +181,77 @@ export class EngineUiOverlay {
     };
 
     this.injectStylesOnce();
-    this.root.classList.add('e3-ui-root');
+    this.root.classList.add('ge-ui-root');
 
-    const titleId = `e3-dialog-title-${NEXT_OVERLAY_ID++}`;
+    const titleId = `ge-dialog-title-${NEXT_OVERLAY_ID++}`;
 
     this.scrim = this.doc.createElement('div');
-    this.scrim.className = 'e3-pause-scrim';
+    this.scrim.className = 'ge-pause-scrim';
     this.scrim.setAttribute('role', 'dialog');
     this.scrim.setAttribute('aria-modal', 'true');
     this.scrim.setAttribute('aria-labelledby', titleId);
 
     const card = this.doc.createElement('div');
-    card.className = 'e3-modal-card';
+    card.className = 'ge-modal-card';
 
     const header = this.doc.createElement('div');
-    header.className = 'e3-header-row';
+    header.className = 'ge-header-row';
 
     const title = this.doc.createElement('h2');
     title.id = titleId;
-    title.className = 'e3-title';
+    title.className = 'ge-title';
 
     const brandName = this.doc.createElement('span');
-    brandName.className = 'e3-brand-name';
+    brandName.className = 'ge-brand-name';
     brandName.textContent = 'Gerry Engine';
 
     const brandSep = this.doc.createElement('span');
-    brandSep.className = 'e3-brand-sep';
+    brandSep.className = 'ge-brand-sep';
     brandSep.textContent = ' — ';
 
     const brandSub = this.doc.createElement('span');
-    brandSub.className = 'e3-brand-sub';
+    brandSub.className = 'ge-brand-sub';
     brandSub.textContent = 'Platform & Controls';
 
     title.append(brandName, brandSep, brandSub);
 
+    const headerActions = this.doc.createElement('div');
+    headerActions.className = 'ge-header-actions';
+
+    const restartBtn = this.doc.createElement('button');
+    restartBtn.type = 'button';
+    restartBtn.className = 'ge-btn ge-btn--danger';
+    restartBtn.setAttribute('data-action', 'restart');
+    restartBtn.textContent = SLICE_STRINGS.pause.restart;
+    restartBtn.addEventListener('click', () => {
+      options.onRestartRequested?.();
+      this.resume();
+    });
+
     const resumeBtn = this.doc.createElement('button');
     resumeBtn.type = 'button';
-    resumeBtn.className = 'e3-btn e3-btn--primary';
+    resumeBtn.className = 'ge-btn ge-btn--primary';
     resumeBtn.setAttribute('data-action', 'resume');
     resumeBtn.textContent = 'Resume Game';
     resumeBtn.addEventListener('click', () => this.resume());
     this.resumeBtn = resumeBtn;
 
-    header.append(title, resumeBtn);
+    headerActions.append(resumeBtn, restartBtn);
+    header.append(title, headerActions);
 
     this.badgeStrip = this.doc.createElement('div');
-    this.badgeStrip.className = 'e3-badge-strip';
+    this.badgeStrip.className = 'ge-badge-strip';
 
     // Audio Bus Section
     const audioHeading = this.doc.createElement('div');
-    audioHeading.className = 'e3-section-title';
+    audioHeading.className = 'ge-section-title';
     audioHeading.textContent = 'Audio Priority Buses';
 
     const audioBox = this.doc.createElement('div');
-    audioBox.className = 'e3-audio-grid';
+    audioBox.className = 'ge-audio-grid';
     for (const bus of AUDIO_BUS_CONTROLS) {
       const row = this.doc.createElement('label');
-      row.className = 'e3-slider-row';
+      row.className = 'ge-slider-row';
 
       const nameSpan = this.doc.createElement('span');
       nameSpan.textContent = bus.label;
@@ -256,10 +281,10 @@ export class EngineUiOverlay {
 
     // Mouse Look Sensitivity & Invert-Y Row
     const mouseRow = this.doc.createElement('div');
-    mouseRow.className = 'e3-mouse-row';
+    mouseRow.className = 'ge-mouse-row';
 
     const sensLabel = this.doc.createElement('label');
-    sensLabel.className = 'e3-slider-row';
+    sensLabel.className = 'ge-slider-row';
     const sensName = this.doc.createElement('span');
     sensName.textContent = 'Mouse Sensitivity';
     const initSens = Math.max(
@@ -287,7 +312,7 @@ export class EngineUiOverlay {
     sensLabel.append(sensName, sensSlider, sensValSpan);
 
     const invertLabel = this.doc.createElement('label');
-    invertLabel.className = 'e3-checkbox-row';
+    invertLabel.className = 'ge-checkbox-row';
     const invertBox = this.doc.createElement('input');
     invertBox.type = 'checkbox';
     invertBox.checked = Boolean(options.initialInvertY);
@@ -301,28 +326,124 @@ export class EngineUiOverlay {
 
     mouseRow.append(sensLabel, invertLabel);
 
+    // Difficulty & Accessibility Section
+    const a11yHeading = this.doc.createElement('div');
+    a11yHeading.className = 'ge-section-title';
+    a11yHeading.textContent = SLICE_STRINGS.pause.accessibilityHeading;
+
+    const a11yGrid = this.doc.createElement('div');
+    a11yGrid.className = 'ge-a11y-grid';
+
+    const diffLabel = this.doc.createElement('label');
+    diffLabel.className = 'ge-checkbox-row';
+    const diffName = this.doc.createElement('span');
+    diffName.textContent = SLICE_STRINGS.pause.difficultyLabel;
+    const diffSelect = this.doc.createElement('select');
+    diffSelect.className = 'ge-select';
+    diffSelect.setAttribute('data-setting', 'difficulty');
+    for (const key of ['story', 'normal', 'stress', 'mobile'] as const) {
+      const opt = this.doc.createElement('option');
+      opt.value = key;
+      opt.textContent = SLICE_STRINGS.difficulties[key];
+      diffSelect.appendChild(opt);
+    }
+    diffSelect.value = options.initialDifficulty ?? 'normal';
+    diffSelect.addEventListener('change', () => {
+      options.onDifficultyChange?.(diffSelect.value as SliceDifficulty);
+    });
+    diffLabel.append(diffName, diffSelect);
+
+    const makeToggle = (
+      setting: string,
+      label: string,
+      initial: boolean,
+      onChange?: (val: boolean) => void,
+    ): HTMLLabelElement => {
+      const lbl = this.doc.createElement('label');
+      lbl.className = 'ge-checkbox-row';
+      const box = this.doc.createElement('input');
+      box.type = 'checkbox';
+      box.checked = initial;
+      box.setAttribute('data-setting', setting);
+      box.addEventListener('change', () => onChange?.(box.checked));
+      const txt = this.doc.createElement('span');
+      txt.textContent = label;
+      lbl.append(box, txt);
+      return lbl;
+    };
+
+    const reduceEffectsToggle = makeToggle(
+      'reduce-effects',
+      SLICE_STRINGS.pause.reduceEffects,
+      Boolean(options.initialReduceEffects),
+      options.onReduceEffectsChange,
+    );
+    const autoFireToggle = makeToggle(
+      'auto-fire',
+      SLICE_STRINGS.pause.autoFire,
+      Boolean(options.initialAutoFire),
+      options.onAutoFireChange,
+    );
+    const aimAssistToggle = makeToggle(
+      'aim-assist',
+      SLICE_STRINGS.pause.aimAssist,
+      Boolean(options.initialAimAssist),
+      options.onAimAssistChange,
+    );
+
+    const captionLabel = this.doc.createElement('label');
+    captionLabel.className = 'ge-checkbox-row';
+    const captionName = this.doc.createElement('span');
+    captionName.textContent = SLICE_STRINGS.pause.captionScale;
+    const captionSelect = this.doc.createElement('select');
+    captionSelect.className = 'ge-select';
+    captionSelect.setAttribute('data-setting', 'caption-scale');
+    for (const [val, txt] of [
+      ['sm', 'Small (15px)'],
+      ['md', 'Medium (18px)'],
+      ['lg', 'Large (22px)'],
+    ] as const) {
+      const opt = this.doc.createElement('option');
+      opt.value = val;
+      opt.textContent = txt;
+      captionSelect.appendChild(opt);
+    }
+    captionSelect.value = options.initialCaptionScale ?? 'md';
+    captionSelect.addEventListener('change', () => {
+      options.onCaptionScaleChange?.(captionSelect.value as CaptionScale);
+    });
+    captionLabel.append(captionName, captionSelect);
+
+    a11yGrid.append(
+      diffLabel,
+      reduceEffectsToggle,
+      autoFireToggle,
+      aimAssistToggle,
+      captionLabel,
+    );
+
     // Physical Scancode Keybind Remapper Section
     const keyHeading = this.doc.createElement('div');
-    keyHeading.className = 'e3-section-title';
+    keyHeading.className = 'ge-section-title';
     keyHeading.textContent = 'Physical Scancode Keybinds (Layout-Independent)';
 
     this.keybindContainer = this.doc.createElement('div');
-    this.keybindContainer.className = 'e3-grid';
+    this.keybindContainer.className = 'ge-grid';
 
     this.liveStatus = this.doc.createElement('div');
-    this.liveStatus.className = 'e3-sr-only';
+    this.liveStatus.className = 'ge-sr-only';
     this.liveStatus.setAttribute('role', 'status');
     this.liveStatus.setAttribute('aria-live', 'polite');
     this.liveStatus.setAttribute('aria-atomic', 'true');
 
     // Tier-2 Opt-In WebHID Section
     const hidHeading = this.doc.createElement('div');
-    hidHeading.className = 'e3-section-title';
+    hidHeading.className = 'ge-section-title';
     hidHeading.textContent = 'Pro Peripherals (Opt-In Tier 2)';
 
     this.webHidBtn = this.doc.createElement('button');
     this.webHidBtn.type = 'button';
-    this.webHidBtn.className = 'e3-btn';
+    this.webHidBtn.className = 'ge-btn';
     this.webHidBtn.setAttribute('data-action', 'connect-webhid');
     this.webHidBtn.addEventListener('click', () => {
       if (this.disposed || this.webHidConnecting || !this.onConnectWebHidRequested) return;
@@ -349,6 +470,8 @@ export class EngineUiOverlay {
       audioHeading,
       audioBox,
       mouseRow,
+      a11yHeading,
+      a11yGrid,
       keyHeading,
       this.keybindContainer,
       this.liveStatus,
@@ -408,7 +531,7 @@ export class EngineUiOverlay {
       prevFocus.focus?.();
     }
     this.scrim.remove();
-    this.root.classList.remove('e3-ui-root');
+    this.root.classList.remove('ge-ui-root');
     this.releaseSharedStyles();
   }
 
@@ -482,7 +605,7 @@ export class EngineUiOverlay {
 
     for (const badge of badges) {
       const span = this.doc.createElement('span');
-      span.className = badge.accent === 'amber' ? 'e3-badge e3-badge--amber' : 'e3-badge';
+      span.className = badge.accent === 'amber' ? 'ge-badge ge-badge--amber' : 'ge-badge';
       span.textContent = badge.text;
       this.badgeStrip.appendChild(span);
     }
@@ -508,14 +631,14 @@ export class EngineUiOverlay {
     let buttonToFocus: HTMLButtonElement | null = null;
     for (const binding of this.keybinds.listBindings()) {
       const item = this.doc.createElement('div');
-      item.className = 'e3-keybind-item';
+      item.className = 'ge-keybind-item';
 
       const label = this.doc.createElement('span');
       label.textContent = binding.label;
 
       const btn = this.doc.createElement('button');
       btn.type = 'button';
-      btn.className = 'e3-btn';
+      btn.className = 'ge-btn';
       btn.setAttribute('data-rebind-action', String(binding.actionId));
       const isListening = this.listeningActionId === binding.actionId;
       btn.setAttribute('data-listening', isListening ? 'true' : 'false');
@@ -551,62 +674,10 @@ export class EngineUiOverlay {
   }
 
   private injectStylesOnce(): void {
-    const existingRecord = DOCUMENT_STYLE_RECORDS.get(this.doc);
-    if (existingRecord) {
-      existingRecord.count += 1;
-      return;
-    }
-
-    // Prefer constructable CSSStyleSheet (`adoptedStyleSheets`) so strict `style-src 'self'`
-    // passes with ZERO inline `<style>` tags or `'unsafe-inline'`.
-    const sheetCtor =
-      this.doc.defaultView?.CSSStyleSheet ??
-      (typeof CSSStyleSheet === 'function' ? CSSStyleSheet : undefined);
-    if (
-      sheetCtor &&
-      typeof sheetCtor.prototype?.replaceSync === 'function' &&
-      Array.isArray((this.doc as unknown as { adoptedStyleSheets?: unknown }).adoptedStyleSheets)
-    ) {
-      try {
-        const sheet = new sheetCtor();
-        sheet.replaceSync(TIER1_COMPOSITOR_CSS);
-        this.doc.adoptedStyleSheets = [...this.doc.adoptedStyleSheets, sheet];
-        DOCUMENT_STYLE_RECORDS.set(this.doc, { count: 1, sheet });
-        return;
-      } catch {
-        // Fall through to `<style>` fallback on legacy/jsdom hosts without constructable sheets
-      }
-    }
-
-    const existingEl = this.doc.getElementById(STYLE_ELEMENT_ID) as HTMLStyleElement | null;
-    if (existingEl) {
-      DOCUMENT_STYLE_RECORDS.set(this.doc, { count: 1, styleEl: existingEl });
-      return;
-    }
-    const style = this.doc.createElement('style');
-    style.id = STYLE_ELEMENT_ID;
-    if (this.cspNonce) {
-      style.nonce = this.cspNonce;
-    }
-    style.textContent = TIER1_COMPOSITOR_CSS;
-    this.doc.head.appendChild(style);
-    DOCUMENT_STYLE_RECORDS.set(this.doc, { count: 1, styleEl: style });
+    acquireSharedStyles(this.doc, this.cspNonce);
   }
 
   private releaseSharedStyles(): void {
-    const rec = DOCUMENT_STYLE_RECORDS.get(this.doc);
-    if (!rec) return;
-    rec.count = Math.max(0, rec.count - 1);
-    if (rec.count === 0) {
-      DOCUMENT_STYLE_RECORDS.delete(this.doc);
-      if (rec.sheet && Array.isArray((this.doc as unknown as { adoptedStyleSheets?: unknown }).adoptedStyleSheets)) {
-        this.doc.adoptedStyleSheets = this.doc.adoptedStyleSheets.filter((s) => s !== rec.sheet);
-      }
-      if (rec.styleEl) {
-        rec.styleEl.remove();
-      } else {
-        this.doc.getElementById(STYLE_ELEMENT_ID)?.remove();
-      }
-    }
+    releaseSharedStyles(this.doc);
   }
 }

@@ -10,6 +10,19 @@ import {
   AUDIO_FMT_PCM_I16,
   AUDIO_HOST_FLAG_SUSPENDED,
   AUDIO_PACKET_BYTE_OFFSETS,
+  AUDIO_PARAM_DIST_MAX_M,
+  AUDIO_PARAM_DIST_MODEL,
+  AUDIO_PARAM_DIST_REF_M,
+  AUDIO_PARAM_DIST_ROLLOFF,
+  AUDIO_PARAM_DUCK_ATTACK_MS,
+  AUDIO_PARAM_DUCK_CARVE_DB,
+  AUDIO_PARAM_DUCK_DEPTH_DB,
+  AUDIO_PARAM_DUCK_RELEASE_MS,
+  AUDIO_PARAM_REVERB_DAMPING,
+  AUDIO_PARAM_REVERB_PRE_DELAY_MS,
+  AUDIO_PARAM_REVERB_RETURN_GAIN,
+  AUDIO_PARAM_REVERB_RT60_DC,
+  AUDIO_PARAM_REVERB_RT60_HF,
   AUDIO_SPSC_ALIGN,
   AUDIO_SPSC_BYTE_OFFSETS,
   AUDIO_SPSC_CAPACITY,
@@ -29,33 +42,221 @@ import {
   AUDIO_WASM_MEMORY_PAGES,
   AudioBusId,
   AudioOpcode,
+  AudioParamId,
   AudioSampleFormat,
+  COHORT_ARCHETYPE_ALIGN,
+  COHORT_ARCHETYPE_BYTES,
+  COHORT_ARCHETYPE_BYTE_OFFSETS,
+  COHORT_FLAG_ANIMATED,
+  COHORT_FLAG_NO_SHADOW,
+  DSP_ABI_VERSION,
+  DSP_ABI_VERSION_MAJOR,
+  DSP_ABI_VERSION_MINOR,
+  DYNAMIC_SHAPE_SPEC_ALIGN,
+  DYNAMIC_SHAPE_SPEC_BYTES,
+  DYNAMIC_SHAPE_SPEC_BYTE_OFFSETS,
+  DynamicShapeKind,
+  GAME_CMD_CAPACITY,
+  GAME_CMD_MAGIC,
+  GAME_COMMAND_ALIGN,
+  GAME_COMMAND_BUFFER_ALIGN,
+  GAME_COMMAND_BUFFER_BYTES,
+  GAME_COMMAND_BUFFER_BYTE_OFFSETS,
+  GAME_COMMAND_BUFFER_HEADER_ALIGN,
+  GAME_COMMAND_BUFFER_HEADER_BYTES,
+  GAME_COMMAND_BYTES,
+  GAME_COMMAND_BYTE_OFFSETS,
+  GAME_COMMAND_U32_WORDS,
+  GAME_EVENT_BUFFER_ALIGN,
+  GAME_EVENT_BUFFER_BYTES,
+  GAME_EVENT_BUFFER_BYTE_OFFSETS,
+  GAME_EVENT_BUFFER_HEADER_ALIGN,
+  GAME_EVENT_BUFFER_HEADER_BYTES,
+  GAME_EVENT_ALIGN,
+  GAME_EVENT_BYTES,
+  GAME_EVENT_BYTE_OFFSETS,
+  GAME_EVENT_CAPACITY,
+  GAME_EVENT_MAGIC,
+  GAME_EVENT_RANGE_ANIM_MAX,
+  GAME_EVENT_RANGE_ANIM_MIN,
+  GAME_EVENT_RANGE_API_MAX,
+  GAME_EVENT_RANGE_API_MIN,
+  GAME_EVENT_RANGE_SLICE_MAX,
+  GAME_EVENT_RANGE_SLICE_MIN,
+  GAME_EVENT_U32_WORDS,
+  GAME_MAX_COHORTS,
+  GAME_MAX_DYNAMIC_SHAPES,
+  GAME_NONE_ENTITY,
+  GAME_OP_RANGE_API_MAX,
+  GAME_OP_RANGE_API_MIN,
+  GAME_OP_RANGE_NAV_MAX,
+  GAME_OP_RANGE_NAV_MIN,
+  GAME_OP_RANGE_SCENE_MAX,
+  GAME_OP_RANGE_SCENE_MIN,
+  GAME_OP_RANGE_SLICE_MAX,
+  GAME_OP_RANGE_SLICE_MIN,
+  GAME_UI_SLOTS,
+  GAME_UI_STATE_BUFFER_ALIGN,
+  GAME_UI_STATE_BUFFER_BYTES,
+  GAME_UI_STATE_BUFFER_BYTE_OFFSETS,
+  GAME_UI_STATE_MAGIC,
+  GCOL_BOX_ALIGN,
+  GCOL_BOX_BYTES,
+  GCOL_BOX_BYTE_OFFSETS,
+  GCOL_FLAG_DETERMINISTIC_COOK,
+  GCOL_FLAG_DIM2,
+  GCOL_FLAG_HAS_GRID_RESERVED,
+  GCOL_FLAG_QUANT_POS_RESERVED,
+  GCOL_HEADER_ALIGN,
+  GCOL_HEADER_BYTES,
+  GCOL_HEADER_BYTE_OFFSETS,
+  GCOL_HEADER_STRUCT_BYTES,
+  GCOL_MAGIC,
+  GCOL_MATERIAL_ALIGN,
+  GCOL_MATERIAL_BYTES,
+  GCOL_MATERIAL_BYTE_OFFSETS,
+  GCOL_MAT_FLAG_ENCLOSURE_WALL,
+  GCOL_MAX_BLOB_BYTES,
+  GCOL_MAX_HULL_VERTS,
+  GCOL_MAX_MATERIALS,
+  GCOL_MAX_SECTIONS,
+  GCOL_MAX_SHAPES,
+  GCOL_MAX_TRIS,
+  GCOL_MAX_TRIS_MOBILE,
+  GCOL_NO_BOX_REF,
+  GCOL_SECTION_ENTRY_ALIGN,
+  GCOL_SECTION_ENTRY_BYTES,
+  GCOL_SECTION_ENTRY_BYTE_OFFSETS,
+  GCOL_SHAPE_ALIGN,
+  GCOL_SHAPE_BYTES,
+  GCOL_SHAPE_BYTE_OFFSETS,
+  GCOL_SHAPE_FLAG_ACOUSTIC,
+  GCOL_SHAPE_FLAG_AXIS_ALIGNED,
+  GCOL_SHAPE_FLAG_CLOSED,
+  GCOL_SHAPE_FLAG_ONE_WAY,
+  GCOL_SHAPE_FLAG_PHYS,
+  GCOL_SHAPE_FLAG_SENSOR,
+  GCOL_SHAPE_FLAG_SMOOTH,
+  GCOL_SHAPE_FLAG_START_DISABLED,
+  GCOL_SHAPE_FLAG_THIN_SHELL,
+  GCOL_SHAPE_FLAG_TOGGLEABLE,
+  GCOL_VERSION_MAJOR,
+  GCOL_VERSION_MINOR,
+  GERRY_ABI_VERSION,
+  GERRY_ABI_VERSION_MAJOR,
+  GERRY_ABI_VERSION_MINOR,
+  GameEventKind,
+  GameOpcode,
+  GameWorldMode,
+  GcolSectionTag,
+  GcolShapeKind,
+  GcolStatus,
   INPUT_BYTE_OFFSETS,
   INPUT_FRAME_STATE_ALIGN,
   INPUT_FRAME_STATE_BYTES,
   INPUT_I32_INDEX,
   INPUT_U64_INDEX,
+  NAV_AT_GOAL,
+  NAV_DIR_E,
+  NAV_DIR_N,
+  NAV_DIR_NE,
+  NAV_DIR_NW,
+  NAV_DIR_S,
+  NAV_DIR_SE,
+  NAV_DIR_SW,
+  NAV_DIR_W,
+  NAV_GOAL_FLAG_MULTI,
+  NAV_GOAL_FLAG_REGION_LIMIT,
+  NAV_GOAL_FLAG_STATIC,
+  NAV_INFO_ALIGN,
+  NAV_INFO_BYTES,
+  NAV_INFO_BYTE_OFFSETS,
+  NAV_INFO_MAGIC,
+  NAV_MAX_CELLS,
+  NAV_MAX_SLOTS,
+  NAV_STATS_ALIGN,
+  NAV_STATS_BYTES,
+  NAV_STATS_BYTE_OFFSETS,
+  NAV_UNREACHED,
+  NAV_WALL,
+  NavDebugLayer,
+  NavSampleStatus,
+  RENDER_ANIM_HEADER_ALIGN,
+  RENDER_ANIM_HEADER_BYTES,
+  RENDER_ANIM_HEADER_BYTE_OFFSETS,
+  RENDER_ANIM_MAGIC,
+  RENDER_ANIM_MAX_INSTANCES,
+  RENDER_ANIM_RECORD_ALIGN,
+  RENDER_ANIM_RECORD_BYTES,
+  RENDER_ANIM_RECORD_BYTE_OFFSETS,
+  RENDER_ANIM_RECORD_FLOATS,
   RENDER_BUCKET_BYTE_OFFSETS,
   RENDER_BUCKET_DESCRIPTOR_BYTES,
   RENDER_FRAME_HEADER_BYTES,
   RENDER_FRAME_MAGIC,
   RENDER_HEADER_BYTE_OFFSETS,
+  RENDER_HERO_MAX_COUNT,
+  RENDER_HERO_RECORD_ALIGN,
+  RENDER_HERO_RECORD_BYTES,
+  RENDER_HERO_RECORD_BYTE_OFFSETS,
+  RENDER_HERO_TABLE_ALIGN,
+  RENDER_HERO_TABLE_BYTES,
+  RENDER_HERO_TABLE_BYTE_OFFSETS,
+  RENDER_HERO_TABLE_MAGIC,
   RENDER_INSTANCE_BYTE_OFFSETS,
   RENDER_INSTANCE_RECORD_BYTES,
   RENDER_MAX_INSTANCES,
   RENDER_WEBGL2_TEX_HEIGHT,
   RENDER_WEBGL2_TEX_WIDTH,
+  SCENE_INFO_ALIGN,
+  SCENE_INFO_BYTES,
+  SCENE_INFO_BYTE_OFFSETS,
+  SIM_FEATURE_TABLE_ENTRY_ALIGN,
+  SIM_FEATURE_TABLE_ENTRY_BYTES,
+  SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS,
+  SIM_FEATURE_TABLE_MAX_ENTRIES,
   SIM_WASM_MEMORY_BYTES,
   SIM_WASM_MEMORY_PAGES,
+  SLICE_FLAG_BOSS_ENRAGED,
+  SLICE_FLAG_BOSS_VULNERABLE,
+  SLICE_FLAG_DOOR_OPEN,
+  SLICE_FLAG_DOOR_OPENING,
+  SLICE_FLAG_PLAYER_INVULN,
+  SLICE_STATE_HEADER_ALIGN,
+  SLICE_STATE_HEADER_BYTES,
+  SLICE_STATE_HEADER_BYTE_OFFSETS,
+  SLICE_STATE_MAGIC,
+  SPAWN_FLAG_COLLISION_EVENTS,
+  SPAWN_FLAG_RENDERABLE,
+  SPAWN_FLAG_SLEEPING,
+  SPAWN_FLAG_TIER_B,
+  STATIC_BOX_CAPACITY,
   STATIC_BOX_COLLIDER_BYTE_OFFSETS,
   STATIC_BOX_COLLIDER_DESC_ALIGN,
   STATIC_BOX_COLLIDER_DESC_FLOATS,
   STATIC_BOX_COLLIDER_DESC_SIZE,
+  STATIC_MAT_COVER,
+  STATIC_MAT_DOOR,
   STATIC_MAT_FLOOR,
+  STATIC_MAT_HALL,
   STATIC_MAT_OCCLUSION_WALL,
   STATIC_MAT_PILLAR,
   STATIC_SCENE_BOX_COUNT,
+  SlicePhase,
+  SimFeatureId,
   WASM_SIMD128_PROBE_BYTES,
+  WORLD_BUILD_TABLES_ALIGN,
+  WORLD_BUILD_TABLES_BYTES,
+  WORLD_BUILD_TABLES_BYTE_OFFSETS,
+  WORLD_CONFIG_ALIGN,
+  WORLD_CONFIG_BYTES,
+  WORLD_CONFIG_BYTE_OFFSETS,
+  WORLD_FLAG_BUILTIN_FIRE,
+  WORLD_FLAG_BUILTIN_HORDE,
+  WORLD_FLAG_BUILTIN_PLAYER,
+  WORLD_FLAG_BUILTIN_SLICE,
+  WORLD_FLAG_NAV_ENABLED,
+  WORLD_FLAG_STRESS_DEMO,
   createInputBufferViews,
   decodeQ24_8,
   decodeSnorm16,
@@ -172,6 +373,10 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(AUDIO_BUS_MASTER).toBe(5);
     expect(AudioBusId.Master).toBe(5);
 
+    expect(DSP_ABI_VERSION_MAJOR).toBe(2);
+    expect(DSP_ABI_VERSION_MINOR).toBe(0);
+    expect(DSP_ABI_VERSION).toBe(0x0002_0000);
+
     expect(AUDIO_SPSC_BYTE_OFFSETS).toEqual({
       producerLine: 0,
       head: 0,
@@ -188,6 +393,8 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       peakRBits: 204,
       underrunCount: 208,
       streamRefillMask: 212,
+      voiceEndedSeq: 216,
+      lastEndedVoiceId: 220,
       hostControlLine: 256,
       hostFlags: 256,
       slots: 384,
@@ -204,6 +411,8 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       peakRBits: 51,
       underrunCount: 52,
       streamRefillMask: 53,
+      voiceEndedSeq: 54,
+      lastEndedVoiceId: 55,
       hostFlags: 64,
       slotsBase: 96,
     });
@@ -212,10 +421,40 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(AUDIO_TRANSFER_BATCH_CAPACITY).toBe(128);
     expect(AUDIO_TRANSFER_BATCH_HEADER_BYTES).toBe(64);
     expect(AUDIO_TRANSFER_BATCH_TOTAL_BYTES).toBe(4_160);
-    expect(AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packets).toBe(64);
+    expect(AUDIO_TRANSFER_BATCH_BYTE_OFFSETS).toEqual({
+      packetCount: 0,
+      magic: 4,
+      simTick: 8,
+      flags: 12,
+      activeVoices: 16,
+      quantumUsQ8: 20,
+      peakLBits: 24,
+      peakRBits: 28,
+      underrunCount: 32,
+      streamRefillMask: 36,
+      voiceEndedSeq: 40,
+      lastEndedVoiceId: 44,
+      packets: 64,
+    });
 
     expect(AUDIO_COMMAND_PACKET_BYTES).toBe(32);
     expect(AudioOpcode.CommitAsset).toBe(7);
+    expect(AudioOpcode.SetParam).toBe(8);
+    expect(AUDIO_PARAM_REVERB_RT60_DC).toBe(0);
+    expect(AUDIO_PARAM_REVERB_RT60_HF).toBe(1);
+    expect(AUDIO_PARAM_REVERB_DAMPING).toBe(2);
+    expect(AUDIO_PARAM_REVERB_RETURN_GAIN).toBe(3);
+    expect(AUDIO_PARAM_REVERB_PRE_DELAY_MS).toBe(4);
+    expect(AUDIO_PARAM_DUCK_DEPTH_DB).toBe(5);
+    expect(AUDIO_PARAM_DUCK_ATTACK_MS).toBe(6);
+    expect(AUDIO_PARAM_DUCK_RELEASE_MS).toBe(7);
+    expect(AUDIO_PARAM_DUCK_CARVE_DB).toBe(8);
+    expect(AUDIO_PARAM_DIST_REF_M).toBe(9);
+    expect(AUDIO_PARAM_DIST_MAX_M).toBe(10);
+    expect(AUDIO_PARAM_DIST_ROLLOFF).toBe(11);
+    expect(AUDIO_PARAM_DIST_MODEL).toBe(12);
+    expect(AudioParamId.ReverbRt60Dc).toBe(0);
+    expect(AudioParamId.DistModel).toBe(12);
     expect(AUDIO_FMT_PCM_F32).toBe(0);
     expect(AUDIO_FMT_PCM_I16).toBe(1);
     expect(AUDIO_FMT_IMA_ADPCM).toBe(2);
@@ -224,6 +463,11 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(AUDIO_PACKET_BYTE_OFFSETS.payload).toBe(8);
     expect(AUDIO_PACKET_BYTE_OFFSETS.voiceFadeSamplesU16).toBe(30);
     expect(AUDIO_PACKET_BYTE_OFFSETS.commitEncodingAndChannels).toBe(28);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.paramId).toBe(8);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.paramFlags).toBe(10);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.paramValueF32).toBe(12);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.paramSmoothMs).toBe(16);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.paramValueU32).toBe(20);
     const packed = packAudioBusAndFlags(2, 3, true, true);
     expect(packed).toBe(0xda);
     expect(unpackAudioBusId(packed)).toBe(2);
@@ -267,10 +511,10 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(supportsWasmRelaxedSimd()).toBe(true);
   });
 
-  it('instantiates zero-glue engine_sim_simd128.wasm (32 MiB) & engine_audio_dsp.wasm (64 MiB) with {} imports', async () => {
+  it('instantiates zero-glue gerry_sim_simd128.wasm (32 MiB) & gerry_audio_dsp.wasm (64 MiB) with {} imports', async () => {
     const wasmDir = resolve(import.meta.dirname, '../wasm');
-    const simPath = resolve(wasmDir, 'engine_sim_simd128.wasm');
-    const dspPath = resolve(wasmDir, 'engine_audio_dsp.wasm');
+    const simPath = resolve(wasmDir, 'gerry_sim_simd128.wasm');
+    const dspPath = resolve(wasmDir, 'gerry_audio_dsp.wasm');
     if (!existsSync(simPath) || !existsSync(dspPath)) {
       throw new Error(
         `Missing Wasm binaries in ${wasmDir}. Run 'pnpm build:wasm' first.`,
@@ -284,6 +528,9 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
 
     const simExports = simInst.exports as {
       memory: WebAssembly.Memory;
+      sim_abi_version: () => number;
+      sim_feature_table_ptr: () => number;
+      sim_feature_table_len: () => number;
       sim_init: () => void;
       sim_input_state_ptr: () => number;
       sim_render_header_ptr: () => number;
@@ -291,6 +538,7 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     };
     const dspExports = dspInst.exports as {
       memory: WebAssembly.Memory;
+      dsp_abi_version: () => number;
       dsp_init: (sr: number) => void;
       dsp_inbox_ptr: () => number;
       dsp_telemetry_ptr: () => number;
@@ -299,6 +547,10 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
 
     expect(simExports.memory.buffer.byteLength).toBe(SIM_WASM_MEMORY_BYTES);
     expect(dspExports.memory.buffer.byteLength).toBe(AUDIO_WASM_MEMORY_BYTES);
+    expect(simExports.sim_abi_version() >>> 0).toBe(GERRY_ABI_VERSION);
+    expect(simExports.sim_feature_table_ptr() % 16).toBe(0);
+    expect(simExports.sim_feature_table_len()).toBe(0);
+    expect(dspExports.dsp_abi_version() >>> 0).toBe(DSP_ABI_VERSION);
 
     simExports.sim_init();
     const hdrOffset = simExports.sim_render_header_ptr();
@@ -313,5 +565,454 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(dspExports.dsp_inbox_ptr() % 32).toBe(0);
     expect(dspExports.dsp_telemetry_ptr() % 64).toBe(0);
     dspExports.dsp_process_quantum(0);
+  });
+
+  it('matches unified v0.2 ABI version and SimFeatureTableEntry layout', () => {
+    expect(GERRY_ABI_VERSION_MAJOR).toBe(2);
+    expect(GERRY_ABI_VERSION_MINOR).toBe(0);
+    expect(GERRY_ABI_VERSION).toBe(0x0002_0000);
+    expect(SimFeatureId).toEqual({
+      Game: 1,
+      Collision: 2,
+      Anim: 3,
+      Nav: 4,
+      Slice: 5,
+      Hero: 6,
+    });
+    expect(SIM_FEATURE_TABLE_MAX_ENTRIES).toBe(16);
+    expect(SIM_FEATURE_TABLE_ENTRY_BYTES).toBe(16);
+    expect(SIM_FEATURE_TABLE_ENTRY_ALIGN).toBe(16);
+    expect(SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS).toEqual({
+      featureId: 0,
+      version: 4,
+      ptr: 8,
+      len: 12,
+    });
+  });
+
+  it('matches v0.2 Gameplay ABI (GameCommand, GameEvent, WorldConfig, BuildTables, UI State)', () => {
+    expect(GAME_CMD_MAGIC).toBe(0x444d_4347);
+    expect(GAME_EVENT_MAGIC).toBe(0x5456_4547);
+    expect(GAME_UI_STATE_MAGIC).toBe(0x5349_5547);
+    expect(GAME_CMD_CAPACITY).toBe(1024);
+    expect(GAME_EVENT_CAPACITY).toBe(512);
+    expect(GAME_MAX_DYNAMIC_SHAPES).toBe(32);
+    expect(GAME_MAX_COHORTS).toBe(32);
+    expect(GAME_UI_SLOTS).toBe(64);
+    expect(GAME_NONE_ENTITY).toBe(0xffff_ffff);
+
+    expect(GameWorldMode).toEqual({ Stress: 0, Empty: 1, Slice: 2, Horde: 3 });
+    expect(WORLD_FLAG_STRESS_DEMO).toBe(0x0000_0001);
+    expect(WORLD_FLAG_BUILTIN_PLAYER).toBe(0x0000_0002);
+    expect(WORLD_FLAG_BUILTIN_FIRE).toBe(0x0000_0004);
+    expect(WORLD_FLAG_BUILTIN_SLICE).toBe(0x0000_0008);
+    expect(WORLD_FLAG_BUILTIN_HORDE).toBe(0x0000_0010);
+    expect(WORLD_FLAG_NAV_ENABLED).toBe(0x0000_0020);
+    expect(SPAWN_FLAG_RENDERABLE).toBe(0x0001);
+    expect(SPAWN_FLAG_COLLISION_EVENTS).toBe(0x0002);
+    expect(SPAWN_FLAG_SLEEPING).toBe(0x0004);
+    expect(SPAWN_FLAG_TIER_B).toBe(0x0008);
+    expect(DynamicShapeKind).toEqual({ Sphere: 0, Box: 1, Capsule: 2, Cylinder: 3 });
+    expect(COHORT_FLAG_ANIMATED).toBe(0x0000_0001);
+    expect(COHORT_FLAG_NO_SHADOW).toBe(0x0000_0002);
+
+    expect([GAME_OP_RANGE_API_MIN, GAME_OP_RANGE_API_MAX]).toEqual([0, 63]);
+    expect([GAME_OP_RANGE_SLICE_MIN, GAME_OP_RANGE_SLICE_MAX]).toEqual([64, 127]);
+    expect([GAME_OP_RANGE_NAV_MIN, GAME_OP_RANGE_NAV_MAX]).toEqual([128, 191]);
+    expect([GAME_OP_RANGE_SCENE_MIN, GAME_OP_RANGE_SCENE_MAX]).toEqual([192, 223]);
+    expect(GameOpcode.SpawnBody).toBe(1);
+    expect(GameOpcode.SetGravity).toBe(13);
+    expect(GameOpcode.SliceBreachDoor).toBe(64);
+    expect(GameOpcode.NavConfigure).toBe(128);
+    expect(GameOpcode.SceneGroupSet).toBe(192);
+
+    expect([GAME_EVENT_RANGE_API_MIN, GAME_EVENT_RANGE_API_MAX]).toEqual([1, 63]);
+    expect([GAME_EVENT_RANGE_SLICE_MIN, GAME_EVENT_RANGE_SLICE_MAX]).toEqual([64, 127]);
+    expect([GAME_EVENT_RANGE_ANIM_MIN, GAME_EVENT_RANGE_ANIM_MAX]).toEqual([128, 159]);
+    expect(GameEventKind.CollisionStart).toBe(1);
+    expect(GameEventKind.SliceDoorOpen).toBe(64);
+    expect(GameEventKind.AnimClipMarker).toBe(128);
+
+    expect(GAME_COMMAND_BYTES).toBe(32);
+    expect(GAME_COMMAND_ALIGN).toBe(32);
+    expect(GAME_COMMAND_U32_WORDS).toBe(8);
+    expect(GAME_COMMAND_BYTE_OFFSETS).toEqual({
+      opcode: 0,
+      flags: 1,
+      aux16: 2,
+      target: 4,
+      payload: 8,
+      spawnPos: 8,
+      spawnScale: 20,
+      spawnTags: 24,
+      spawnCohortBucket: 28,
+      spawnPhysMaterial: 29,
+      spawnFlags: 30,
+      vec3V: 8,
+      vec3P: 20,
+      posePos: 8,
+      poseQuatSnorm16: 20,
+      soundPos: 8,
+      soundGainUnorm16: 20,
+      soundPitchQ8_8: 22,
+      soundDurationTicks: 24,
+      soundFadeMs: 26,
+      soundAttachEntity: 28,
+      flagsSetMask: 8,
+      flagsClearMask: 12,
+      navCoords: 8,
+      navArg0: 24,
+      navArg1: 28,
+    });
+
+    expect(GAME_COMMAND_BUFFER_HEADER_BYTES).toBe(64);
+    expect(GAME_COMMAND_BUFFER_HEADER_ALIGN).toBe(64);
+    expect(GAME_COMMAND_BUFFER_BYTES).toBe(32_832);
+    expect(GAME_COMMAND_BUFFER_ALIGN).toBe(64);
+    expect(GAME_COMMAND_BUFFER_BYTE_OFFSETS).toEqual({
+      magic: 0,
+      abiVersion: 4,
+      capacity: 8,
+      count: 12,
+      dropped: 16,
+      appliedTotal: 20,
+      frameEpoch: 24,
+      frameDtBits: 28,
+      slots: 64,
+    });
+
+    expect(GAME_EVENT_BYTES).toBe(32);
+    expect(GAME_EVENT_ALIGN).toBe(32);
+    expect(GAME_EVENT_U32_WORDS).toBe(8);
+    expect(GAME_EVENT_BYTE_OFFSETS).toEqual({
+      kind: 0,
+      flags: 1,
+      aux16: 2,
+      a: 4,
+      b: 8,
+      pos: 12,
+      magnitude: 24,
+      tick: 28,
+    });
+
+    expect(GAME_EVENT_BUFFER_HEADER_BYTES).toBe(64);
+    expect(GAME_EVENT_BUFFER_HEADER_ALIGN).toBe(64);
+    expect(GAME_EVENT_BUFFER_BYTES).toBe(16_448);
+    expect(GAME_EVENT_BUFFER_ALIGN).toBe(64);
+    expect(GAME_EVENT_BUFFER_BYTE_OFFSETS).toEqual({
+      magic: 0,
+      abiVersion: 4,
+      capacity: 8,
+      count: 12,
+      dropped: 16,
+      frameEpoch: 20,
+      slots: 64,
+    });
+
+    expect(WORLD_CONFIG_BYTES).toBe(128);
+    expect(WORLD_CONFIG_ALIGN).toBe(64);
+    expect(WORLD_CONFIG_BYTE_OFFSETS).toEqual({
+      abiVersion: 0,
+      mode: 4,
+      flags: 8,
+      bodyCapacity: 12,
+      lightCapacity: 16,
+      gravity: 20,
+      dynamicShapeCount: 32,
+      cohortCount: 36,
+      seed: 40,
+      difficulty: 44,
+      cameraPos: 48,
+      animCohortFirst: 60,
+      cameraQuat: 64,
+      sceneHashLo: 80,
+      sceneHashHi: 84,
+      animCohortCount: 88,
+      animChunkBase: 92,
+    });
+
+    expect(DYNAMIC_SHAPE_SPEC_BYTES).toBe(32);
+    expect(DYNAMIC_SHAPE_SPEC_ALIGN).toBe(16);
+    expect(DYNAMIC_SHAPE_SPEC_BYTE_OFFSETS).toEqual({
+      kind: 0,
+      physMaterial: 1,
+      cohortBucket: 2,
+      flags: 3,
+      halfExtents: 4,
+      density: 16,
+      friction: 20,
+      restitution: 24,
+    });
+
+    expect(COHORT_ARCHETYPE_BYTES).toBe(16);
+    expect(COHORT_ARCHETYPE_ALIGN).toBe(16);
+    expect(COHORT_ARCHETYPE_BYTE_OFFSETS).toEqual({
+      meshId: 0,
+      materialId: 4,
+      flags: 8,
+    });
+
+    expect(WORLD_BUILD_TABLES_BYTES).toBe(1536);
+    expect(WORLD_BUILD_TABLES_ALIGN).toBe(64);
+    expect(WORLD_BUILD_TABLES_BYTE_OFFSETS).toEqual({
+      shapes: 0,
+      cohorts: 1024,
+    });
+
+    expect(GAME_UI_STATE_BUFFER_BYTES).toBe(256);
+    expect(GAME_UI_STATE_BUFFER_ALIGN).toBe(64);
+    expect(GAME_UI_STATE_BUFFER_BYTE_OFFSETS).toEqual({ slots: 0 });
+  });
+
+  it('matches v0.2 GCOL v1 Collision, Anim, Nav, and Slice State ABIs', () => {
+    expect(GCOL_MAGIC).toBe(0x4c4f_4347);
+    expect(GCOL_VERSION_MAJOR).toBe(1);
+    expect(GCOL_VERSION_MINOR).toBe(0);
+    expect(GCOL_HEADER_BYTES).toBe(64);
+    expect(GCOL_MAX_BLOB_BYTES).toBe(4_194_304);
+    expect(GCOL_MAX_SECTIONS).toBe(16);
+    expect(GCOL_MAX_SHAPES).toBe(1024);
+    expect(GCOL_MAX_TRIS).toBe(32_768);
+    expect(GCOL_MAX_TRIS_MOBILE).toBe(16_384);
+    expect(GCOL_MAX_HULL_VERTS).toBe(64);
+    expect(GCOL_MAX_MATERIALS).toBe(64);
+    expect(STATIC_BOX_CAPACITY).toBe(1024);
+    expect(GCOL_NO_BOX_REF).toBe(0xffff_ffff);
+    expect(STATIC_MAT_DOOR).toBe(3);
+    expect(STATIC_MAT_COVER).toBe(4);
+    expect(STATIC_MAT_HALL).toBe(5);
+    expect(GcolSectionTag.Matl).toBe(0x4c54_414d);
+    expect(GcolSectionTag.Shap).toBe(0x5041_4853);
+    expect(GcolSectionTag.Boxs).toBe(0x5358_4f42);
+    expect(GcolSectionTag.Vert).toBe(0x5452_4556);
+    expect(GcolSectionTag.Indx).toBe(0x5844_4e49);
+    expect(GcolSectionTag.Grid).toBe(0x4449_5247);
+    expect(GCOL_FLAG_DIM2).toBe(0x0000_0001);
+    expect(GCOL_FLAG_QUANT_POS_RESERVED).toBe(0x0000_0002);
+    expect(GCOL_FLAG_HAS_GRID_RESERVED).toBe(0x0000_0004);
+    expect(GCOL_FLAG_DETERMINISTIC_COOK).toBe(0x0000_0008);
+    expect(GCOL_MAT_FLAG_ENCLOSURE_WALL).toBe(0x01);
+    expect(GcolShapeKind).toEqual({
+      Box: 0,
+      Trimesh: 1,
+      Hull: 2,
+      Polyline2D: 3,
+      ConvexPoly2D: 4,
+      CylinderReserved: 5,
+      SphereReserved: 6,
+      CapsuleReserved: 7,
+    });
+    expect(GCOL_SHAPE_FLAG_PHYS).toBe(0x0001);
+    expect(GCOL_SHAPE_FLAG_ACOUSTIC).toBe(0x0002);
+    expect(GCOL_SHAPE_FLAG_SENSOR).toBe(0x0004);
+    expect(GCOL_SHAPE_FLAG_TOGGLEABLE).toBe(0x0008);
+    expect(GCOL_SHAPE_FLAG_START_DISABLED).toBe(0x0010);
+    expect(GCOL_SHAPE_FLAG_THIN_SHELL).toBe(0x0020);
+    expect(GCOL_SHAPE_FLAG_CLOSED).toBe(0x0040);
+    expect(GCOL_SHAPE_FLAG_AXIS_ALIGNED).toBe(0x0080);
+    expect(GCOL_SHAPE_FLAG_SMOOTH).toBe(0x0100);
+    expect(GCOL_SHAPE_FLAG_ONE_WAY).toBe(0x0200);
+    expect(GcolStatus.Ok).toBe(0);
+    expect(GcolStatus.Oom).toBe(11);
+
+    expect(GCOL_HEADER_STRUCT_BYTES).toBe(64);
+    expect(GCOL_HEADER_ALIGN).toBe(8);
+    expect(GCOL_HEADER_BYTE_OFFSETS).toEqual({
+      magic: 0,
+      versionMajor: 4,
+      versionMinor: 6,
+      flags: 8,
+      sectionCount: 12,
+      headerBytes: 14,
+      totalBytes: 16,
+      shapeCount: 20,
+      worldAabbMin: 24,
+      worldAabbMax: 36,
+      payloadHash: 48,
+      cookInfo: 56,
+    });
+    expect(GCOL_SECTION_ENTRY_BYTES).toBe(16);
+    expect(GCOL_SECTION_ENTRY_ALIGN).toBe(4);
+    expect(GCOL_SECTION_ENTRY_BYTE_OFFSETS).toEqual({ tag: 0, offset: 4, size: 8, count: 12 });
+    expect(GCOL_MATERIAL_BYTES).toBe(16);
+    expect(GCOL_MATERIAL_ALIGN).toBe(4);
+    expect(GCOL_MATERIAL_BYTE_OFFSETS).toEqual({
+      absorptionU16: 0,
+      tauMm: 2,
+      frictionU8: 4,
+      restitutionU8: 5,
+      surfaceClass: 6,
+      matFlags: 7,
+      nameHash: 8,
+    });
+    expect(GCOL_SHAPE_BYTES).toBe(64);
+    expect(GCOL_SHAPE_ALIGN).toBe(4);
+    expect(GCOL_SHAPE_BYTE_OFFSETS).toEqual({
+      nameHash: 0,
+      kind: 4,
+      materialId: 5,
+      flags: 6,
+      groupId: 8,
+      thicknessOverrideMm: 10,
+      aabbMin: 16,
+      aabbMax: 28,
+      vertFirst: 40,
+      vertCount: 44,
+      idxFirst: 48,
+      idxCount: 52,
+      boxRef: 56,
+    });
+    expect(GCOL_BOX_BYTES).toBe(48);
+    expect(GCOL_BOX_ALIGN).toBe(4);
+    expect(GCOL_BOX_BYTE_OFFSETS).toEqual({
+      center: 0,
+      halfExtents: 12,
+      quatXyzw: 24,
+      angleRad: 40,
+    });
+    expect(SCENE_INFO_BYTES).toBe(32);
+    expect(SCENE_INFO_ALIGN).toBe(16);
+    expect(SCENE_INFO_BYTE_OFFSETS).toEqual({
+      status: 0,
+      shapeCount: 4,
+      triCount: 8,
+      hullCount: 12,
+      boxCount: 14,
+      heapEstBytes: 16,
+      hashLo: 20,
+      hashHi: 24,
+      epoch: 28,
+    });
+
+    expect(RENDER_ANIM_MAGIC).toBe(0x4d4e_4133);
+    expect(RENDER_HERO_TABLE_MAGIC).toBe(0x4f52_4833);
+    expect(RENDER_ANIM_RECORD_FLOATS).toBe(4);
+    expect(RENDER_ANIM_MAX_INSTANCES).toBe(40_960);
+    expect(RENDER_HERO_MAX_COUNT).toBe(32);
+    expect(RENDER_ANIM_RECORD_BYTES).toBe(16);
+    expect(RENDER_ANIM_RECORD_ALIGN).toBe(16);
+    expect(RENDER_ANIM_RECORD_BYTE_OFFSETS).toEqual({
+      clipPhaseA: 0,
+      clipBlendB: 4,
+      variation: 8,
+      fx: 12,
+    });
+    expect(RENDER_ANIM_HEADER_BYTES).toBe(64);
+    expect(RENDER_ANIM_HEADER_ALIGN).toBe(64);
+    expect(RENDER_ANIM_HEADER_BYTE_OFFSETS).toEqual({
+      magic: 0,
+      flags: 4,
+      animBufByteOffset: 8,
+      animFirstInstance: 12,
+      animInstanceCount: 16,
+      clipTableHash: 20,
+      heroTableByteOffset: 24,
+      heroCount: 28,
+    });
+    expect(RENDER_HERO_RECORD_BYTES).toBe(64);
+    expect(RENDER_HERO_RECORD_ALIGN).toBe(16);
+    expect(RENDER_HERO_RECORD_BYTE_OFFSETS).toEqual({
+      posScale: 0,
+      rotQuat: 16,
+      anim: 32,
+      entityId: 48,
+      archetypeId: 52,
+      flags: 56,
+    });
+    expect(RENDER_HERO_TABLE_BYTES).toBe(2112);
+    expect(RENDER_HERO_TABLE_ALIGN).toBe(64);
+    expect(RENDER_HERO_TABLE_BYTE_OFFSETS).toEqual({
+      magic: 0,
+      count: 4,
+      maxHeroes: 8,
+      heroes: 64,
+    });
+
+    expect(NAV_INFO_MAGIC).toBe(0x3156_414e);
+    expect(NAV_MAX_CELLS).toBe(65_536);
+    expect(NAV_MAX_SLOTS).toBe(4);
+    expect([
+      NAV_DIR_E,
+      NAV_DIR_SE,
+      NAV_DIR_S,
+      NAV_DIR_SW,
+      NAV_DIR_W,
+      NAV_DIR_NW,
+      NAV_DIR_N,
+      NAV_DIR_NE,
+      NAV_AT_GOAL,
+      NAV_UNREACHED,
+      NAV_WALL,
+    ]).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 254, 255]);
+    expect([NAV_GOAL_FLAG_MULTI, NAV_GOAL_FLAG_REGION_LIMIT, NAV_GOAL_FLAG_STATIC]).toEqual([
+      1, 2, 4,
+    ]);
+    expect(NavSampleStatus).toEqual({ Dir: 0, AtGoal: 1, Unreached: 2, Wall: 3 });
+    expect(NavDebugLayer).toEqual({ Cost: 0, Flow: 1, Integ: 2, Overlay: 3 });
+    expect(NAV_INFO_BYTES).toBe(48);
+    expect(NAV_INFO_ALIGN).toBe(16);
+    expect(NAV_INFO_BYTE_OFFSETS).toEqual({
+      magic: 0,
+      version: 4,
+      originX: 8,
+      originZ: 12,
+      cellM: 16,
+      w: 20,
+      h: 24,
+      slotsLive: 28,
+      gridHashLo: 32,
+      gridHashHi: 36,
+      flags: 40,
+    });
+    expect(NAV_STATS_BYTES).toBe(48);
+    expect(NAV_STATS_ALIGN).toBe(16);
+    expect(NAV_STATS_BYTE_OFFSETS).toEqual({
+      cellsExpanded: 0,
+      flowCells: 4,
+      slicesPending: 8,
+      nearAgents: 24,
+      hashCandidates: 28,
+      arenaPeakBytes: 32,
+      tick: 36,
+    });
+
+    expect(SLICE_STATE_MAGIC).toBe(0x4543_4c53);
+    expect(SlicePhase).toEqual({
+      Tutorial: 0,
+      Corridor: 1,
+      DoorBreach: 2,
+      Wave1Curtain: 3,
+      Wave2Rush: 4,
+      BossWarden: 5,
+      Win: 6,
+      Lose: 7,
+    });
+    expect([
+      SLICE_FLAG_DOOR_OPEN,
+      SLICE_FLAG_DOOR_OPENING,
+      SLICE_FLAG_PLAYER_INVULN,
+      SLICE_FLAG_BOSS_VULNERABLE,
+      SLICE_FLAG_BOSS_ENRAGED,
+    ]).toEqual([1, 2, 4, 8, 16]);
+    expect(SLICE_STATE_HEADER_BYTES).toBe(64);
+    expect(SLICE_STATE_HEADER_ALIGN).toBe(64);
+    expect(SLICE_STATE_HEADER_BYTE_OFFSETS).toEqual({
+      magic: 0,
+      tick: 4,
+      phase: 8,
+      hp: 12,
+      hpMax: 16,
+      score: 20,
+      kills: 24,
+      bulletsAlive: 28,
+      wave: 32,
+      bossHp: 36,
+      bossHpMax: 40,
+      pulseCdS: 44,
+      dashCdS: 48,
+      doorProgress: 52,
+      flags: 56,
+      enemiesAlive: 60,
+    });
   });
 });

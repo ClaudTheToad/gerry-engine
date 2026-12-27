@@ -20,7 +20,7 @@ body {
   -webkit-tap-highlight-color: transparent;
 }
 
-.e3-runtime-error-banner {
+.ge-runtime-error-banner {
   position: fixed;
   bottom: calc(16px + env(safe-area-inset-bottom, 0px));
   left: 50%;
@@ -40,18 +40,18 @@ body {
   pointer-events: auto;
 }
 
-.e3-runtime-error-text {
+.ge-runtime-error-text {
   flex: 1 1 auto;
   word-break: break-word;
 }
 
-.e3-runtime-error-actions {
+.ge-runtime-error-actions {
   display: inline-flex;
   gap: 8px;
   flex-shrink: 0;
 }
 
-.e3-runtime-error-btn {
+.ge-runtime-error-btn {
   appearance: none;
   background-color: #4c1d28;
   color: #ffe4e6;
@@ -64,14 +64,61 @@ body {
   touch-action: manipulation;
 }
 
-.e3-runtime-error-btn:focus-visible {
+.ge-runtime-error-btn:focus-visible {
   outline: 2px solid #22d3ee;
   outline-offset: 2px;
 }
 
 @media (pointer: coarse) {
-  .e3-runtime-error-btn {
+  .ge-runtime-error-btn {
     min-height: 40px;
     padding: 8px 14px;
   }
+}
+
+.ge-mode-switcher {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(148, 163, 184, 0.25);
+}
+
+.ge-mode-switcher-label {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #94a3b8;
+}
+
+.ge-mode-switcher-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ge-mode-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background-color: #1e293b;
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.ge-mode-link:hover {
+  border-color: #38bdf8;
+  color: #f8fafc;
+}
+
+.ge-mode-link[aria-current='page'] {
+  border-color: #22d3ee;
+  background-color: #0e7490;
+  color: #ffffff;
 }

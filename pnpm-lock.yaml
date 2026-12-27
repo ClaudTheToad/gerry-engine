@@ -1,7 +1,7 @@
 lockfileVersion: '9.0'
 
 settings:
-  autoInstallPeers: true
+  autoInstallPeers: false
   excludeLinksFromLockfile: false
 
 importers:
@@ -38,81 +38,143 @@ importers:
 
   apps/bench-harness:
     dependencies:
-      '@3engine/abi':
+      '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../../packages/abi
-      '@3engine/audio-host':
+      '@gerry-engine/audio':
+        specifier: workspace:*
+        version: link:../../packages/audio
+      '@gerry-engine/audio-host':
         specifier: workspace:*
         version: link:../../packages/audio-host
-      '@3engine/engine-runtime':
+      '@gerry-engine/audio-three':
         specifier: workspace:*
-        version: link:../../packages/engine-runtime
-      '@3engine/platform-input':
+        version: link:../../packages/audio-three
+      '@gerry-engine/gameplay':
+        specifier: workspace:*
+        version: link:../../packages/gameplay
+      '@gerry-engine/platform-input':
         specifier: workspace:*
         version: link:../../packages/platform-input
-      '@3engine/renderer-webgpu':
+      '@gerry-engine/renderer-webgpu':
         specifier: workspace:*
         version: link:../../packages/renderer-webgpu
-      '@3engine/ui-layer':
+      '@gerry-engine/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@gerry-engine/ui-layer':
         specifier: workspace:*
         version: link:../../packages/ui-layer
+      three:
+        specifier: 0.188.0
+        version: 0.188.0
+    devDependencies:
+      '@types/three':
+        specifier: 0.188.0
+        version: 0.188.0
 
   apps/sandbox:
     dependencies:
-      '@3engine/abi':
+      '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../../packages/abi
-      '@3engine/audio-host':
+      '@gerry-engine/audio':
+        specifier: workspace:*
+        version: link:../../packages/audio
+      '@gerry-engine/audio-host':
         specifier: workspace:*
         version: link:../../packages/audio-host
-      '@3engine/engine-runtime':
+      '@gerry-engine/audio-three':
         specifier: workspace:*
-        version: link:../../packages/engine-runtime
-      '@3engine/platform-input':
+        version: link:../../packages/audio-three
+      '@gerry-engine/gameplay':
+        specifier: workspace:*
+        version: link:../../packages/gameplay
+      '@gerry-engine/platform-input':
         specifier: workspace:*
         version: link:../../packages/platform-input
-      '@3engine/renderer-webgpu':
+      '@gerry-engine/renderer-webgpu':
         specifier: workspace:*
         version: link:../../packages/renderer-webgpu
-      '@3engine/ui-layer':
+      '@gerry-engine/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@gerry-engine/ui-layer':
         specifier: workspace:*
         version: link:../../packages/ui-layer
+      three:
+        specifier: 0.188.0
+        version: 0.188.0
+    devDependencies:
+      '@types/three':
+        specifier: 0.188.0
+        version: 0.188.0
 
   packages/abi: {}
 
-  packages/audio-host:
+  packages/audio:
     dependencies:
-      '@3engine/abi':
-        specifier: workspace:*
-        version: link:../abi
+      '@gerry-engine/audio-host':
+        specifier: ^0.2.0
+        version: link:../audio-host
 
-  packages/engine-runtime:
+  packages/audio-babylon:
     dependencies:
-      '@3engine/abi':
+      '@gerry-engine/audio':
+        specifier: ^0.2.0
+        version: link:../audio
+
+  packages/audio-host: {}
+
+  packages/audio-pack: {}
+
+  packages/audio-three:
+    dependencies:
+      '@gerry-engine/audio':
+        specifier: ^0.2.0
+        version: link:../audio
+    devDependencies:
+      '@types/three':
+        specifier: 0.188.0
+        version: 0.188.0
+      three:
+        specifier: 0.188.0
+        version: 0.188.0
+
+  packages/cli: {}
+
+  packages/create-gerry-game: {}
+
+  packages/gameplay:
+    dependencies:
+      '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../abi
-      '@3engine/audio-host':
+      '@gerry-engine/audio-host':
         specifier: workspace:*
         version: link:../audio-host
-      '@3engine/platform-input':
+      '@gerry-engine/platform-input':
         specifier: workspace:*
         version: link:../platform-input
-      '@3engine/renderer-webgpu':
+      '@gerry-engine/renderer-webgpu':
         specifier: workspace:*
         version: link:../renderer-webgpu
-      '@3engine/ui-layer':
+      '@gerry-engine/runtime':
+        specifier: workspace:*
+        version: link:../runtime
+      '@gerry-engine/ui-layer':
         specifier: workspace:*
         version: link:../ui-layer
 
   packages/platform-input:
     dependencies:
-      '@3engine/abi':
+      '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../abi
 
   packages/renderer-webgpu:
     dependencies:
-      '@3engine/abi':
+      '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../abi
       meshoptimizer:
@@ -129,14 +191,38 @@ importers:
         specifier: 0.1.74
         version: 0.1.74
 
-  packages/ui-layer:
+  packages/runtime:
     dependencies:
-      '@3engine/abi':
+      '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../abi
-      '@3engine/platform-input':
+      '@gerry-engine/audio-host':
+        specifier: workspace:*
+        version: link:../audio-host
+      '@gerry-engine/platform-input':
         specifier: workspace:*
         version: link:../platform-input
+      '@gerry-engine/renderer-webgpu':
+        specifier: workspace:*
+        version: link:../renderer-webgpu
+      '@gerry-engine/ui-layer':
+        specifier: workspace:*
+        version: link:../ui-layer
+
+  packages/ui-layer:
+    dependencies:
+      '@gerry-engine/abi':
+        specifier: workspace:*
+        version: link:../abi
+      '@gerry-engine/platform-input':
+        specifier: workspace:*
+        version: link:../platform-input
+
+  packages/vite-plugin:
+    dependencies:
+      '@gerry-engine/cli':
+        specifier: workspace:*
+        version: link:../cli
 
 packages:
 

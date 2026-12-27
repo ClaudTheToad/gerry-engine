@@ -16,7 +16,7 @@ Fixes #
 
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --locked --workspace --all-targets -- -D warnings` (plus `wasm32-unknown-unknown` targets and `dim2` / `deterministic` / `relaxed-simd` features if Rust code changed)
-- [ ] `cargo test --locked --workspace` (plus `dim2` and `deterministic` feature tests if `engine-sim` changed)
+- [ ] `cargo test --locked --workspace` (plus `dim2` and `deterministic` feature tests if `gerry-sim` changed)
 - [ ] `cargo run --locked -p xtask -- codegen-abi --check`
 - [ ] `pnpm build:wasm`
 - [ ] `pnpm typecheck`

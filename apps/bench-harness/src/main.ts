@@ -2,7 +2,7 @@ import {
   type BrowserAudioGate04Options,
   type BrowserAudioGate04Result,
   runBrowserAudioWorkletGate04,
-} from '@3engine/audio-host';
+} from '@gerry-engine/audio-host';
 import {
   type EngineBootstrapHandle,
   type ParsedEngineUrlFlags,
@@ -10,7 +10,7 @@ import {
   detectEngineHostCapabilities,
   parseEngineUrlFlags,
   resolveWasmBaseUrl,
-} from '@3engine/engine-runtime';
+} from '@gerry-engine/runtime';
 
 export type { BrowserAudioGate04Options, BrowserAudioGate04Result };
 
@@ -38,7 +38,7 @@ function resolveBenchWasmBaseUrl(): string {
 }
 
 function runBenchAudioGate04(
-  wasmUrl = `${resolveBenchWasmBaseUrl()}/engine_audio_dsp.wasm`,
+  wasmUrl = `${resolveBenchWasmBaseUrl()}/gerry_audio_dsp.wasm`,
   options?: BrowserAudioGate04Options,
 ): Promise<BrowserAudioGate04Result> {
   return runBrowserAudioWorkletGate04(wasmUrl, options);
@@ -54,24 +54,24 @@ function showBenchRuntimeErrorBanner(message: string): void {
     additionalBenchErrorCount += 1;
   }
 
-  let banner = document.getElementById('e3-runtime-error-banner');
-  let msgEl = document.getElementById('e3-runtime-error-text');
+  let banner = document.getElementById('ge-runtime-error-banner');
+  let msgEl = document.getElementById('ge-runtime-error-text');
   if (!banner) {
     banner = document.createElement('div');
-    banner.id = 'e3-runtime-error-banner';
-    banner.className = 'e3-runtime-error-banner';
+    banner.id = 'ge-runtime-error-banner';
+    banner.className = 'ge-runtime-error-banner';
     banner.setAttribute('role', 'alert');
 
     msgEl = document.createElement('span');
-    msgEl.id = 'e3-runtime-error-text';
-    msgEl.className = 'e3-runtime-error-text';
+    msgEl.id = 'ge-runtime-error-text';
+    msgEl.className = 'ge-runtime-error-text';
 
     const actions = document.createElement('div');
-    actions.className = 'e3-runtime-error-actions';
+    actions.className = 'ge-runtime-error-actions';
 
     const reloadBtn = document.createElement('button');
     reloadBtn.type = 'button';
-    reloadBtn.className = 'e3-runtime-error-btn';
+    reloadBtn.className = 'ge-runtime-error-btn';
     reloadBtn.setAttribute('data-action', 'reload-engine');
     reloadBtn.textContent = 'Reload';
     reloadBtn.addEventListener('click', () => {
@@ -80,7 +80,7 @@ function showBenchRuntimeErrorBanner(message: string): void {
 
     const dismissBtn = document.createElement('button');
     dismissBtn.type = 'button';
-    dismissBtn.className = 'e3-runtime-error-btn';
+    dismissBtn.className = 'ge-runtime-error-btn';
     dismissBtn.setAttribute('data-action', 'dismiss-error');
     dismissBtn.textContent = 'Dismiss';
     dismissBtn.addEventListener('click', () => {
@@ -146,7 +146,24 @@ async function bootBenchHarness(flags: ParsedEngineUrlFlags): Promise<EngineBoot
 }
 
 const initialFlags = parseEngineUrlFlags(window.location.search);
-if (!initialFlags.noBoot) {
+const isStandaloneAudio =
+  new URLSearchParams(window.location.search).get('standaloneAudio') === '1';
+
+if (isStandaloneAudio) {
+  const canvas = document.getElementById('bench-canvas') as HTMLCanvasElement | null;
+  if (!canvas) {
+    throw new Error('Missing #bench-canvas element for standalone audio harness');
+  }
+  window.__STANDALONE_AUDIO_READY__ = import('./standalone-audio')
+    .then(({ startStandaloneAudioHarness }) => startStandaloneAudioHarness(canvas))
+    .catch((err) => {
+    const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
+    window.__STANDALONE_AUDIO_ERROR__ = msg;
+    showBenchRuntimeErrorBanner(err instanceof Error ? err.message : String(err));
+    console.error('[Gerry Engine standalone audio boot error]', err);
+    throw err;
+  });
+} else if (!initialFlags.noBoot) {
   window.__ENGINE_READY__ = bootBenchHarness(initialFlags).catch((err) => {
     const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
     window.__ENGINE_BOOT_ERROR__ = msg;

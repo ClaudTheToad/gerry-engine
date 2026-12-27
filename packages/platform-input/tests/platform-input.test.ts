@@ -8,7 +8,7 @@ import {
   INPUT_STATUS_WINDOW_FOCUSED,
   InputAction,
   createInputBufferViews,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 import {
   DUALSENSE_PRODUCT_ID,
   GamepadPoller,

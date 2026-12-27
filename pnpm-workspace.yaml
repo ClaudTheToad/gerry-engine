@@ -5,3 +5,5 @@ packages:
 # Block all third-party install/postinstall lifecycle scripts by default (pnpm 10).
 # Currently zero dependencies in pnpm-lock.yaml require native build scripts.
 onlyBuiltDependencies: []
+autoInstallPeers: false
+linkWorkspacePackages: true

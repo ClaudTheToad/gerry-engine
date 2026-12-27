@@ -1,17 +1,17 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
-import { AudioBusId, InputAction } from '@3engine/abi';
-import { KeybindRegistry } from '@3engine/platform-input';
+import { AudioBusId, InputAction } from '@gerry-engine/abi';
+import { KeybindRegistry } from '@gerry-engine/platform-input';
 import { EngineUiOverlay, TIER1_COMPOSITOR_CSS } from '../src/index';
 
-describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
+describe('Tier-1 Compositor-Isolated UI Overlay (@gerry-engine/ui-layer)', () => {
   it('enforces strict compositor isolation invariants (contain: strict, zero backdrop-filter, display: none unpaused)', () => {
     expect(TIER1_COMPOSITOR_CSS).toContain('contain: strict');
     expect(TIER1_COMPOSITOR_CSS).toContain('pointer-events: none');
     expect(TIER1_COMPOSITOR_CSS).toContain('display: none');
     // Resume MUST snap immediately to display: none without a 140 ms allow-discrete exit hold over the swapchain
     expect(TIER1_COMPOSITOR_CSS).toMatch(
-      /\.e3-pause-scrim\[data-open="false"\][\s\S]*?transition:\s*none;/,
+      /\.ge-pause-scrim\[data-open="false"\][\s\S]*?transition:\s*none;/,
     );
     // Hard architectural ban: live backdrop-filter destroys 120 Hz WebGPU swapchain pacing
     expect(TIER1_COMPOSITOR_CSS.toLowerCase()).not.toContain('backdrop-filter');
@@ -39,7 +39,7 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
       },
     });
 
-    const scrim = mountNode.querySelector('.e3-pause-scrim')!;
+    const scrim = mountNode.querySelector('.ge-pause-scrim')!;
     expect(overlay.isPaused()).toBe(false);
     expect(scrim.getAttribute('data-open')).toBe('false');
     expect(scrim.getAttribute('aria-hidden')).toBe('true');
@@ -114,9 +114,9 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
     // Prefers constructable CSSStyleSheet (`adoptedStyleSheets`, zero `<style>` tags for strict `style-src 'self'`)
     const hasAdoptedSheet =
       Array.isArray(document.adoptedStyleSheets) && document.adoptedStyleSheets.length > 0;
-    const hasFallbackStyleEl = document.getElementById('e3-tier1-ui-styles') !== null;
+    const hasFallbackStyleEl = document.getElementById('ge-tier1-ui-styles') !== null;
     expect(hasAdoptedSheet || hasFallbackStyleEl).toBe(true);
-    expect(mount1.classList.contains('e3-ui-root')).toBe(true);
+    expect(mount1.classList.contains('ge-ui-root')).toBe(true);
 
     // Focus moves into modal on pause & restores to outsideBtn on resume
     outsideBtn.focus();
@@ -127,7 +127,7 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
     expect(document.activeElement).toBe(resumeBtn);
 
     // Shift+Tab from first focusable wraps to last focusable inside modal
-    const scrim = mount1.querySelector<HTMLDivElement>('.e3-pause-scrim')!;
+    const scrim = mount1.querySelector<HTMLDivElement>('.ge-pause-scrim')!;
     const shiftTabEvent = new KeyboardEvent('keydown', {
       key: 'Tab',
       shiftKey: true,
@@ -155,15 +155,15 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
 
     // Multi-instance style ref-counting: disposing overlay1 keeps shared stylesheet for overlay2
     overlay1.dispose();
-    expect(mount1.classList.contains('e3-ui-root')).toBe(false);
+    expect(mount1.classList.contains('ge-ui-root')).toBe(false);
     expect(
       (Array.isArray(document.adoptedStyleSheets) && document.adoptedStyleSheets.length > 0) ||
-        document.getElementById('e3-tier1-ui-styles') !== null,
+        document.getElementById('ge-tier1-ui-styles') !== null,
     ).toBe(true);
 
     overlay2.dispose();
-    expect(mount2.classList.contains('e3-ui-root')).toBe(false);
-    expect(document.getElementById('e3-tier1-ui-styles')).toBeNull();
+    expect(mount2.classList.contains('ge-ui-root')).toBe(false);
+    expect(document.getElementById('ge-tier1-ui-styles')).toBeNull();
     expect(document.adoptedStyleSheets?.length ?? 0).toBe(0);
   });
 
@@ -257,7 +257,7 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
     expect(keybinds.resolveCode('Escape')).toBe(InputAction.PauseMenu);
 
     // 4. Closing modal blurs descendant BEFORE setting aria-hidden="true" (even when previouslyFocused is null/body)
-    const scrim = mountNode.querySelector<HTMLDivElement>('.e3-pause-scrim')!;
+    const scrim = mountNode.querySelector<HTMLDivElement>('.ge-pause-scrim')!;
     const origSetAttr = scrim.setAttribute.bind(scrim);
     let activeInsideScrimWhenAriaHiddenSet = false;
     scrim.setAttribute = (name: string, val: string) => {
@@ -284,11 +284,11 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
         keybinds,
         cspNonce: 'nonce-abc123',
       });
-      const styleEl = document.getElementById('e3-tier1-ui-styles') as HTMLStyleElement | null;
+      const styleEl = document.getElementById('ge-tier1-ui-styles') as HTMLStyleElement | null;
       expect(styleEl).not.toBeNull();
       expect(styleEl!.nonce).toBe('nonce-abc123');
       fbOverlay.dispose();
-      expect(document.getElementById('e3-tier1-ui-styles')).toBeNull();
+      expect(document.getElementById('ge-tier1-ui-styles')).toBeNull();
     } finally {
       if (desc) {
         Object.defineProperty(Document.prototype, 'adoptedStyleSheets', desc);
@@ -318,8 +318,8 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
     });
 
     // 1. Dialog uses aria-labelledby referencing the Gerry Engine heading element (no duplicate hardcoded aria-label)
-    const scrim = mountNode.querySelector<HTMLDivElement>('.e3-pause-scrim')!;
-    const title = mountNode.querySelector<HTMLHeadingElement>('h2.e3-title')!;
+    const scrim = mountNode.querySelector<HTMLDivElement>('.ge-pause-scrim')!;
+    const title = mountNode.querySelector<HTMLHeadingElement>('h2.ge-title')!;
     expect(title.id).toBeTruthy();
     expect(title.textContent).toBe('Gerry Engine — Platform & Controls');
     expect(scrim.getAttribute('aria-labelledby')).toBe(title.id);

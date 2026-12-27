@@ -1,0 +1,69 @@
+import type { Plugin } from 'vite';
+
+export const EXPECTED_WASM_FILES: readonly [
+  'gerry_sim_simd128.wasm',
+  'gerry_sim_relaxed.wasm',
+  'gerry_audio_dsp.wasm',
+];
+
+export const ENGINE_CSP_HEADER: string;
+export const ENGINE_DEV_CSP_HEADER: string;
+export const BASIS_WORKER_CSP_HEADER: string;
+
+export interface EngineWasmPluginOptions {
+  readonly dir?: string;
+  readonly configPath?: string;
+  readonly lockPath?: string;
+  readonly cacheDir?: string;
+  readonly mirror?: string;
+  readonly offline?: boolean;
+  readonly strict?: boolean;
+  readonly allowUnattested?: boolean;
+  readonly quiet?: boolean;
+}
+
+export interface EngineVitePluginOptions {
+  readonly wasmDir?: string;
+  readonly wasm?: string | EngineWasmPluginOptions;
+  readonly namePrefix?: string;
+  readonly projectRoot?: string;
+  readonly expectedWasmFiles?: readonly string[];
+  readonly env?: Record<string, string | undefined>;
+  readonly ensureWasm?: (options: Record<string, unknown>) => Promise<{ readonly wasmDir: string }>;
+}
+
+export interface ResolvedWasmDirResult {
+  readonly wasmDir: string;
+  readonly source:
+    | 'option:wasmDir'
+    | 'option:wasm'
+    | 'option:wasm.dir'
+    | 'env:GERRY_WASM_DIR'
+    | 'config:gerry.config.json'
+    | 'cli:ensureWasm';
+  readonly ensureResult?: unknown;
+}
+
+export function isBasisTranscoderWorkerPath(rawUrl: string): boolean;
+
+export function applySecurityAndIsolationHeaders(
+  res: { setHeader(name: string, value: string): void },
+  isDev?: boolean,
+  options?: { readonly isBasisWorker?: boolean },
+): void;
+
+export function resolveSafeWasmFilePath(wasmDir: string, fileName: string): string | null;
+
+export function resolveExplicitOrConfiguredWasmDir(
+  options?: EngineVitePluginOptions,
+): ResolvedWasmDirResult | null;
+
+export function resolveEngineWasmDir(
+  options?: EngineVitePluginOptions,
+): Promise<ResolvedWasmDirResult>;
+
+export function createBasisEsmShimPlugin(namePrefix?: string): Plugin;
+
+export function createEngineVitePlugins(options?: EngineVitePluginOptions): Plugin[];
+
+export function gerryEngine(options?: EngineVitePluginOptions): Plugin[];

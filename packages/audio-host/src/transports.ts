@@ -16,7 +16,7 @@ import {
   isAudioFlagLooping,
   unpackAudioBusId,
   unpackAudioPriorityTier,
-} from '@3engine/abi';
+} from './abi.generated';
 
 export interface AudioTelemetrySnapshot {
   activeVoices: number;
@@ -26,6 +26,8 @@ export interface AudioTelemetrySnapshot {
   underrunCount: number;
   streamRefillMask: number;
   droppedPackets: number;
+  voiceEndedSeq: number;
+  lastEndedVoiceId: number;
 }
 
 export function createEmptyAudioTelemetry(): AudioTelemetrySnapshot {
@@ -37,6 +39,8 @@ export function createEmptyAudioTelemetry(): AudioTelemetrySnapshot {
     underrunCount: 0,
     streamRefillMask: 0,
     droppedPackets: 0,
+    voiceEndedSeq: 0,
+    lastEndedVoiceId: 0,
   };
 }
 
@@ -70,6 +74,8 @@ export function readSabAudioTelemetry(
   out.underrunCount = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.underrunCount) >>> 0;
   out.streamRefillMask = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.streamRefillMask) >>> 0;
   out.droppedPackets = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.droppedPackets) >>> 0;
+  out.voiceEndedSeq = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.voiceEndedSeq) >>> 0;
+  out.lastEndedVoiceId = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.lastEndedVoiceId) >>> 0;
   return out;
 }
 
@@ -714,6 +720,8 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
   private lastPeakRBits = 0;
   private lastUnderrunCount = 0;
   private lastStreamRefillMask = 0;
+  private lastVoiceEndedSeq = 0;
+  private lastEndedVoiceId = 0;
 
   private cachedSrcBuffer: ArrayBufferLike | null = null;
   private cachedSrcU32: Uint32Array | null = null;
@@ -786,6 +794,8 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
       this.lastPeakRBits = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.peakRBits >>> 2]!;
       this.lastUnderrunCount = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.underrunCount >>> 2]!;
       this.lastStreamRefillMask = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.streamRefillMask >>> 2]!;
+      this.lastVoiceEndedSeq = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.voiceEndedSeq >>> 2]! >>> 0;
+      this.lastEndedVoiceId = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.lastEndedVoiceId >>> 2]! >>> 0;
       const peakL = u32BitsToF32(this.lastPeakLBits);
       const peakR = u32BitsToF32(this.lastPeakRBits);
       // Keep quiet-frame telemetry heartbeat active while FDN reverb tails decay so Mode B
@@ -1002,6 +1012,8 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
     out.underrunCount = this.lastUnderrunCount;
     out.streamRefillMask = this.lastStreamRefillMask;
     out.droppedPackets = this.droppedPackets;
+    out.voiceEndedSeq = this.lastVoiceEndedSeq;
+    out.lastEndedVoiceId = this.lastEndedVoiceId;
     return out;
   }
 

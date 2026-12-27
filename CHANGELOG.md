@@ -5,6 +5,23 @@ All notable changes to **Gerry Engine** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - Unreleased
+
+### Added
+- **Declarative Gameplay SDK, Standalone 3D Audio Packages, Scaffolding CLI & Showcase Modes (`apps/sandbox`, `apps/bench-harness/e2e/`)**:
+  - Added `?mode=quickstart` (30-line `@gerry-engine/gameplay` crate toss + wall occlusion demo), `?mode=slice` ("The Vault Door" 3-minute Vertical Slice using `@gerry-engine/ui-layer` `GameHud`/`CaptionBox`/`SoundRadar`/`TitleCard`/`EndCard`/`TouchControls`, `@gerry-engine/platform-input` multi-touch controls, cooked `slice-showcase.gcol`, and pause-menu mode launcher), `?mode=horde` (40,000 VAT crowd + <= 32 `SkinnedMesh` heroes + Flow Field + `?navdebug=1` / `?debug=collision` using cooked `horde-worm` VAT/hero assets), and `?nav=1` support on Stress mode while keeping bare `/` & `?mode=stress` 100% backwards-compatible with all 9 existing `gates.spec.ts`.
+  - Added Playwright E2E coverage (`apps/bench-harness/e2e/{gameplay,slice,horde,audio-standalone}.spec.ts`) covering Quickstart Mode A/B, non-isolated Mode B Slice preview fallback, audio tap wall-occlusion closed -> open transitions, 10,800-tick replay determinism, mobile touch profile, Gate 0.6 sim budget, Horde VAT/Hero/Nav visual motion, and standalone `@gerry-engine/audio` + `@gerry-engine/audio-three` Mode B verification without COOP/COEP headers.
+  - Updated `README.md` with the 30-line Quickstart (typechecked in CI via Vitest `scripts/tests/repo-scripts.test.ts`), standalone Three.js/Babylon.js audio guides, GCOL/VAT asset-cooker usage, and empirical Wasm/Criterion/audio-stack disclosures.
+- **Repository Naming Guard & Lockstep Versioning Tooling (`scripts/rename-codemod.mjs`, `scripts/rename-map.json`, `scripts/bump-version.mjs`, `pnpm check:names`)**:
+  - Added deterministic, zero-dependency, CRLF-preserving rename codemod and CI guard (`pnpm check:names`) enforcing canonical `@gerry-engine/*`, `gerry-*`, and `ge-*` naming across CI lint and release workflows while preserving historical `[0.1.0]` changelog records and path-leak test sentinels.
+  - Added `scripts/bump-version.mjs` with `--check` parity verification across `Cargo.toml`, workspace crate pins, all workspace `package.json` manifests, and `CHANGELOG.md`.
+
+### Changed
+- **BREAKING (Pre-Publication) Unified Package, Crate & UI Naming**:
+  - Unified TypeScript workspace packages under `@gerry-engine/*` (renaming the runtime package to `@gerry-engine/runtime` at `packages/runtime` and root manifest to `gerry-engine-monorepo`).
+  - Renamed Rust workspace crates and compiled Wasm artifacts to `crates/gerry-abi` (`gerry-abi` / `gerry_abi`), `crates/gerry-sim` (`gerry-sim` / `gerry_sim`, `gerry_sim_simd128.wasm`, `gerry_sim_relaxed.wasm`), and `crates/gerry-audio-dsp` (`gerry-audio-dsp` / `gerry_audio_dsp`, `gerry_audio_dsp.wasm`), updating mangled-symbol test assertions (`_ZN9gerry_sim...`) and keeping `crates/xtask` internal.
+  - Migrated public UI CSS/DOM classes to `ge-*`, AudioWorklet processor identifier to `gerry-audio-dsp-processor`, Vite/worker prefixes to `gerry-engine-*` (`namePrefix = 'gerry-engine'`), and workspace version in lockstep to `0.2.0`.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

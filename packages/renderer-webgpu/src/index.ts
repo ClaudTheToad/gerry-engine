@@ -1,4 +1,4 @@
-import { RENDER_FRAME_MAGIC, RENDER_MAX_INSTANCES } from '@3engine/abi';
+import { RENDER_FRAME_MAGIC, RENDER_MAX_INSTANCES } from '@gerry-engine/abi';
 
 export const RENDERER_STAGE1_READY = {
   magic: RENDER_FRAME_MAGIC,
@@ -18,22 +18,74 @@ export type {
 } from './types.js';
 
 export {
+  ANIM_INSTANCES_PER_WEBGL2_ROW,
   INSTANCES_PER_WEBGL2_ROW,
+  RENDER_ANIM_WEBGL2_TEX_HEIGHT,
   WasmRenderArenaSync,
+  type DualTierAnimGpuTargets,
   type DualTierGpuTargets,
+  type RenderHeroSample,
+  type WasmAnimSyncResult,
 } from './wasm-arena-sync.js';
 
 export {
   createCohortNodeMaterial,
   createCohortShell,
+  createDualTierAnimStorageResources,
   createDualTierStorageResources,
   packCohortKey,
   quatRotateCpu,
   quatRotateTSL,
   trsTransformCpu,
   type CohortShellHandle,
+  type DualTierAnimStorageResources,
   type DualTierStorageResources,
 } from './tsl-cohort-material.js';
+
+export {
+  VAT_ASSET_FORMAT,
+  VAT_DEFAULT_TEX_WIDTH,
+  VAT_MAX_CLIPS,
+  VAT_MAX_PHASE_F32,
+  buildVatClipTableArray,
+  computeVatClipTableHash,
+  configureVatDataTexture,
+  createVatAssetFromArrays,
+  decodeAnimClipPhase,
+  decodeOctNormalUNorm,
+  encodeAnimClipPhase,
+  encodeOctNormalUNorm8,
+  loadVatKtx2DataTexture,
+  parseVatMetadata,
+  vatSampleCpu,
+  type VatAssetMetadata,
+  type VatAssetTextures,
+  type VatClipMeta,
+} from './vat-asset.js';
+
+export {
+  createVatBindingFromAsset,
+  createVatSampleNodes,
+  decodeOctNormalUNorm8TSL,
+  validateIndexedVatGeometry,
+  type VatMaterialBinding,
+  type VatSampleNodes,
+} from './tsl-vat.js';
+
+export {
+  HeroSkinningManager,
+  type HeroArchetypeDescriptor,
+} from './hero-skinning.js';
+
+export {
+  NavDebugOverlay,
+  type NavInfoSnapshot,
+} from './nav-debug.js';
+
+export {
+  createLowPolyBulletPreset,
+  type LowPolyBulletPreset,
+} from './procedural-pbr-assets.js';
 
 export {
   ProceduralPbrAssetCatalog,
@@ -44,8 +96,10 @@ export {
 } from './procedural-pbr-assets.js';
 
 export {
+  CollisionDebugOverlay,
   StaticArchitectureBuilder,
   createDefaultStressArenaSpecs,
+  createDynamicDoorCohortPreset,
 } from './static-architecture.js';
 
 export {

@@ -1,4 +1,4 @@
-import { INPUT_STATUS_GAMEPAD_ACTIVE, InputAction } from '@3engine/abi';
+import { INPUT_STATUS_GAMEPAD_ACTIVE, InputAction } from '@gerry-engine/abi';
 import { INPUT_SOURCE_GAMEPAD, type InputTransport } from './transport';
 
 export interface GamepadButtonLike {

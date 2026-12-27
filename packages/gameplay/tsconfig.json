@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "./src",
+    "outDir": "./dist",
+    "types": ["@webgpu/types"]
+  },
+  "references": [
+    { "path": "../abi" },
+    { "path": "../audio-host" },
+    { "path": "../platform-input" },
+    { "path": "../renderer-webgpu" },
+    { "path": "../runtime" },
+    { "path": "../ui-layer" }
+  ],
+  "include": ["src/**/*.ts"]
+}

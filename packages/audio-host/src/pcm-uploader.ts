@@ -56,7 +56,7 @@ interface PendingCommitAck {
  * Zero-Lock Pooled `64 KiB` Transferable Page Uploader (`PcmBankUploader`).
  *
  * - Transfers decoded PCM (`Float32Array` / `Int16Array`) or 4:1 `IMA-ADPCM` (`Uint8Array`) banks
- *   from `AssetWorker` / Main Thread into `engine_audio_dsp.wasm`'s fixed `56 MiB` static sample slab
+ *   from `AssetWorker` / Main Thread into `gerry_audio_dsp.wasm`'s fixed `56 MiB` static sample slab
  *   using a recycled pool of `4 × 65,600 B` Transferable `ArrayBuffer`s (`0` GC growth, `0` locks).
  * - Embeds `opcode = 7 (CommitAsset)` on the final page and **awaits the worklet's commit-ack**
  *   in the recycled buffer header (`hdrU32[4] === PCM_CHUNK_ACK_OK`), eliminating Mode A SAB SPSC
@@ -75,7 +75,7 @@ export class PcmBankUploader {
 
   private userSlabBaseOffset: number;
   private slabCursorBytes: number;
-  private readonly slabCapacityBytes: number;
+  private slabCapacityBytes: number;
   private readonly defaultTimeoutMs: number;
   private nextCommitToken = 1;
   private hasUploadedAny = false;
@@ -165,6 +165,12 @@ export class PcmBankUploader {
     this.userSlabBaseOffset = aligned;
     if (!this.hasUploadedAny || aligned > this.slabCursorBytes) {
       this.slabCursorBytes = aligned;
+    }
+  }
+
+  public setSlabCapacityBytes(capacityBytes: number): void {
+    if (Number.isFinite(capacityBytes) && capacityBytes > 0) {
+      this.slabCapacityBytes = capacityBytes >>> 0;
     }
   }
 

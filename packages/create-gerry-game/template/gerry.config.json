@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "mode": "{{MODE}}",
+  "wasm": {
+    "source": "release",
+    "cacheDir": "node_modules/.cache/gerry-engine/wasm/{{ENGINE_VERSION}}",
+    "strict": false
+  }
+}

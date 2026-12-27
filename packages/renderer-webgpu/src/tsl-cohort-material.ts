@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import {
+  MeshBasicNodeMaterial,
   MeshStandardNodeMaterial,
   StorageBufferAttribute,
   type Node,
@@ -24,14 +25,25 @@ import {
   vec4,
 } from 'three/tsl';
 import {
+  RENDER_ANIM_MAX_INSTANCES,
+  RENDER_ANIM_RECORD_FLOATS,
   RENDER_INSTANCE_FLOATS,
   RENDER_MAX_INSTANCES,
   RENDER_WEBGL2_TEX_HEIGHT,
   RENDER_WEBGL2_TEX_WIDTH,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 import type { PbrMaterialSpec } from './types.js';
+import { createVatSampleNodes } from './tsl-vat.js';
 
 export interface DualTierStorageResources {
+  readonly isWebGPU: boolean;
+  readonly ssboAttr: StorageBufferAttribute | null;
+  readonly ssboNode: StorageBufferNode<'vec4'> | null;
+  readonly webglDataTex: THREE.DataTexture | null;
+  dispose(): void;
+}
+
+export interface DualTierAnimStorageResources {
   readonly isWebGPU: boolean;
   readonly ssboAttr: StorageBufferAttribute | null;
   readonly ssboNode: StorageBufferNode<'vec4'> | null;
@@ -47,6 +59,8 @@ export interface CohortShellHandle {
   readonly instancedGeometry: THREE.InstancedBufferGeometry;
   readonly material: MeshStandardNodeMaterial;
   readonly uFirstInstance: UniformNode<number>;
+  readonly uAnimFirst: UniformNode<number> | null;
+  readonly isVatAnimated: boolean;
 }
 
 /**
@@ -121,6 +135,32 @@ export const quatRotateTSL = Fn(([q, v]: [Node<'vec4'>, Node<'vec3'>]) => {
  * - **WebGL 2 Fallback**: Engine-owned `2048 x 64` `RGBA32F DataTexture` (`NearestFilter`, `NoColorSpace`),
  *   bypassing `WebGLAttributeUtils.getPBO()`'s destructive `attribute.array = newArray` overwrite.
  */
+function createWebgl2FloatDataTexture(
+  name: string,
+  width: number,
+  height: number,
+  initialBackingF32?: Float32Array,
+): THREE.DataTexture {
+  const tex = new THREE.DataTexture(
+    initialBackingF32 ?? null,
+    width,
+    height,
+    THREE.RGBAFormat,
+    THREE.FloatType,
+  );
+  tex.name = name;
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = false;
+  tex.flipY = false;
+  tex.premultiplyAlpha = false;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = Boolean(initialBackingF32);
+  return tex;
+}
+
 export function createDualTierStorageResources(
   isWebGPU: boolean,
   initialBackingF32?: Float32Array,
@@ -148,24 +188,56 @@ export function createDualTierStorageResources(
     maxInstances === RENDER_MAX_INSTANCES ? RENDER_WEBGL2_TEX_HEIGHT : height;
 
   // Defer backing pointer to Wasm linear memory via `WasmRenderArenaSync.sync()` unless explicitly supplied.
-  const webglDataTex = new THREE.DataTexture(
-    initialBackingF32 ?? null,
+  const webglDataTex = createWebgl2FloatDataTexture(
+    'EngineWebGL2InstanceTRSDataTex',
     RENDER_WEBGL2_TEX_WIDTH,
     expectedHeight,
-    THREE.RGBAFormat,
-    THREE.FloatType,
+    initialBackingF32,
   );
-  webglDataTex.name = 'EngineWebGL2InstanceTRSDataTex';
-  webglDataTex.minFilter = THREE.NearestFilter;
-  webglDataTex.magFilter = THREE.NearestFilter;
-  webglDataTex.wrapS = THREE.ClampToEdgeWrapping;
-  webglDataTex.wrapT = THREE.ClampToEdgeWrapping;
-  webglDataTex.generateMipmaps = false;
-  webglDataTex.flipY = false;
-  webglDataTex.premultiplyAlpha = false;
-  webglDataTex.colorSpace = THREE.NoColorSpace;
-  webglDataTex.needsUpdate = Boolean(initialBackingF32);
 
+  return {
+    isWebGPU: false,
+    ssboAttr: null,
+    ssboNode: null,
+    webglDataTex,
+    dispose() {
+      webglDataTex.dispose();
+    },
+  };
+}
+
+/**
+ * Allocates the dual-tier GPU animation backing for `RenderAnimRecord` (`16 B = 1 * vec4<f32>` per instance):
+ * - **WebGPU**: read-only SSBO `storage(ssboAttr, 'vec4')`
+ * - **WebGL 2 Fallback**: `2048 x 20` `RGBA32F DataTexture` (`NearestFilter`, `flipY=false`, `NoColorSpace`)
+ */
+export function createDualTierAnimStorageResources(
+  isWebGPU: boolean,
+  initialBackingF32?: Float32Array,
+  maxAnimInstances: number = RENDER_ANIM_MAX_INSTANCES,
+): DualTierAnimStorageResources {
+  if (isWebGPU) {
+    const backing = initialBackingF32 ?? new Float32Array(RENDER_ANIM_RECORD_FLOATS);
+    const ssboAttr = new StorageBufferAttribute(backing, 4);
+    const ssboNode = storage(ssboAttr, 'vec4').toReadOnly();
+    return {
+      isWebGPU: true,
+      ssboAttr,
+      ssboNode,
+      webglDataTex: null,
+      dispose() {
+        // Managed by WebGPUBackend WeakMap
+      },
+    };
+  }
+
+  const height = Math.max(1, Math.ceil(maxAnimInstances / RENDER_WEBGL2_TEX_WIDTH));
+  const webglDataTex = createWebgl2FloatDataTexture(
+    'EngineWebGL2AnimDataTex',
+    RENDER_WEBGL2_TEX_WIDTH,
+    height,
+    initialBackingF32,
+  );
   return {
     isWebGPU: false,
     ssboAttr: null,
@@ -186,34 +258,47 @@ export function createDualTierStorageResources(
 export function createCohortNodeMaterial(
   spec: PbrMaterialSpec,
   storageRes: DualTierStorageResources,
+  animStorageRes?: DualTierAnimStorageResources | null,
 ): {
   material: MeshStandardNodeMaterial;
   uFirstInstance: UniformNode<number>;
+  uAnimFirst: UniformNode<number> | null;
 } {
   const uFirstInstance = uniform(0, 'uint') as unknown as UniformNode<number>;
+  const hasVat = Boolean(spec.vat && animStorageRes);
+  const uAnimFirst = hasVat ? (uniform(0, 'uint') as unknown as UniformNode<number>) : null;
 
-  const mat = new MeshStandardNodeMaterial({
-    name: spec.name ?? 'CohortPbrTSLMaterial',
-    color: spec.color ?? 0xd8dee9,
-    roughness: spec.roughness ?? 0.55,
-    metalness: spec.metalness ?? 0.25,
-    emissive: spec.emissive ?? 0x000000,
-    emissiveIntensity: spec.emissiveIntensity ?? 0.0,
-  });
+  const mat = (
+    spec.unlit
+      ? new MeshBasicNodeMaterial({
+          name: spec.name ?? 'CohortUnlitTSLMaterial',
+          color: spec.emissive ?? spec.color ?? 0xffffff,
+        })
+      : new MeshStandardNodeMaterial({
+          name: spec.name ?? 'CohortPbrTSLMaterial',
+          color: spec.color ?? 0xd8dee9,
+          roughness: spec.roughness ?? 0.55,
+          metalness: spec.metalness ?? 0.25,
+          emissive: spec.emissive ?? 0x000000,
+          emissiveIntensity: spec.emissiveIntensity ?? 0.0,
+        })
+  ) as MeshStandardNodeMaterial;
 
-  if (spec.albedoMap) {
-    mat.map = spec.albedoMap;
-  }
-  if (spec.normalMap) {
-    mat.normalMap = spec.normalMap;
-    const ns = spec.normalScale ?? 1.0;
-    mat.normalScale = new THREE.Vector2(ns, ns);
-  }
-  if (spec.ormMap) {
-    const ormTexNode = texture(spec.ormMap);
-    mat.aoNode = ormTexNode.r;
-    mat.roughnessNode = ormTexNode.g.mul(float(spec.roughness ?? 1.0));
-    mat.metalnessNode = ormTexNode.b.mul(float(spec.metalness ?? 1.0));
+  if (!spec.unlit) {
+    if (spec.albedoMap) {
+      mat.map = spec.albedoMap;
+    }
+    if (spec.normalMap) {
+      mat.normalMap = spec.normalMap;
+      const ns = spec.normalScale ?? 1.0;
+      mat.normalScale = new THREE.Vector2(ns, ns);
+    }
+    if (spec.ormMap) {
+      const ormTexNode = texture(spec.ormMap);
+      mat.aoNode = ormTexNode.r;
+      mat.roughnessNode = ormTexNode.g.mul(float(spec.roughness ?? 1.0));
+      mat.metalnessNode = ormTexNode.b.mul(float(spec.metalness ?? 1.0));
+    }
   }
 
   const isWebGPU = storageRes.isWebGPU;
@@ -242,8 +327,8 @@ export function createCohortNodeMaterial(
         nextTexel.shiftRight(uint(11)).toInt(),
       );
       return {
-        posScale: textureLoad(webglTex, uv0, 0) as unknown as Node<'vec4'>,
-        rotQuat: textureLoad(webglTex, uv1, 0) as unknown as Node<'vec4'>,
+        posScale: textureLoad(webglTex, uv0) as unknown as Node<'vec4'>,
+        rotQuat: textureLoad(webglTex, uv1) as unknown as Node<'vec4'>,
       };
     }
     return {
@@ -252,34 +337,63 @@ export function createCohortNodeMaterial(
     };
   };
 
+  let vatNodes: ReturnType<typeof createVatSampleNodes> | null = null;
+  if (spec.vat && animStorageRes && uAnimFirst) {
+    const pullAnimRecord = (): Node<'vec4'> => {
+      // Relative addressing inside RenderAnimRecord stream: uFirstInstance + instanceIndex - uAnimFirst
+      const animIdx = (uFirstInstance as unknown as Node<'uint'>)
+        .add(instanceIndex)
+        .sub(uAnimFirst as unknown as Node<'uint'>);
+
+      if (animStorageRes.isWebGPU && animStorageRes.ssboNode !== null) {
+        return animStorageRes.ssboNode.element(animIdx) as unknown as Node<'vec4'>;
+      }
+      if (animStorageRes.webglDataTex !== null) {
+        const animUv = ivec2(
+          animIdx.bitAnd(uint(2047)).toInt(),
+          animIdx.shiftRight(uint(11)).toInt(),
+        );
+        return textureLoad(animStorageRes.webglDataTex, animUv) as unknown as Node<'vec4'>;
+      }
+      return vec4(0, 0, 0, 0);
+    };
+
+    const animRec = pullAnimRecord();
+    vatNodes = createVatSampleNodes(spec.vat, animRec.x, animRec.y);
+  }
+
   mat.positionNode = Fn((builder: NodeBuilder) => {
     const { posScale, rotQuat } = pullInstanceRecord();
 
     const nb = builder as unknown as {
       hasGeometryAttribute?: (name: string) => boolean;
     };
-    // Rotate normalLocal & tangentLocal in-place before view/TBN normal mapping (strictly posScale.w > 0)
+    const localPos = vatNodes
+      ? positionLocal.add(vatNodes.positionDeltaNode)
+      : positionLocal;
+
     if (nb?.hasGeometryAttribute?.('normal') !== false) {
-      normalLocal.assign(quatRotateTSL(rotQuat, normalLocal));
+      const baseNrm = vatNodes?.normalNode ?? normalLocal;
+      normalLocal.assign(quatRotateTSL(rotQuat, baseNrm));
     }
     if (nb?.hasGeometryAttribute?.('tangent') === true) {
       tangentLocal.assign(quatRotateTSL(rotQuat, tangentLocal));
     }
 
-    return quatRotateTSL(rotQuat, positionLocal.mul(posScale.w)).add(
-      posScale.xyz,
-    );
+    return quatRotateTSL(rotQuat, localPos.mul(posScale.w)).add(posScale.xyz);
   })();
 
-  // Lean position-only TRS vertex pull for CSM shadow depth passes (skips unused normal/tangent rotations)
+  // Lean position-only TRS(+VAT posDelta) pull for CSM shadow depth passes:
+  // skips normal rotation and NEVER touches vatNodes.normalNode / octahedral normal texture fetches.
   mat.castShadowPositionNode = Fn(() => {
     const { posScale, rotQuat } = pullInstanceRecord();
-    return quatRotateTSL(rotQuat, positionLocal.mul(posScale.w)).add(
-      posScale.xyz,
-    );
+    const localPos = vatNodes
+      ? positionLocal.add(vatNodes.positionDeltaNode)
+      : positionLocal;
+    return quatRotateTSL(rotQuat, localPos.mul(posScale.w)).add(posScale.xyz);
   })();
 
-  return { material: mat, uFirstInstance };
+  return { material: mat, uFirstInstance, uAnimFirst };
 }
 
 /** Packs `(meshId, materialId)` (`0..65535` each) into a zero-alloc 32-bit unsigned map key. */
@@ -305,6 +419,7 @@ export function createCohortShell(
   storageRes: DualTierStorageResources,
   castShadow = true,
   receiveShadow = true,
+  animStorageRes?: DualTierAnimStorageResources | null,
 ): CohortShellHandle {
   const instGeom = new THREE.InstancedBufferGeometry();
   instGeom.name = `CohortInstGeom_m${meshId}_mat${materialId}`;
@@ -317,14 +432,18 @@ export function createCohortShell(
   }
   instGeom.instanceCount = 0;
 
-  const { material, uFirstInstance } = createCohortNodeMaterial(spec, storageRes);
+  const { material, uFirstInstance, uAnimFirst } = createCohortNodeMaterial(
+    spec,
+    storageRes,
+    animStorageRes,
+  );
 
   const mesh = new THREE.Mesh(instGeom, material);
   mesh.name = `CohortShell_m${meshId}_mat${materialId}`;
   mesh.frustumCulled = false;
   mesh.matrixAutoUpdate = false;
-  mesh.castShadow = castShadow;
-  mesh.receiveShadow = receiveShadow;
+  mesh.castShadow = spec.castShadow ?? castShadow;
+  mesh.receiveShadow = spec.receiveShadow ?? receiveShadow;
   mesh.visible = false;
 
   return {
@@ -335,5 +454,7 @@ export function createCohortShell(
     instancedGeometry: instGeom,
     material,
     uFirstInstance,
+    uAnimFirst,
+    isVatAnimated: uAnimFirst !== null,
   };
 }

@@ -1,0 +1,728 @@
+use bytemuck::Zeroable;
+use core::mem::{align_of, offset_of, size_of};
+use core::sync::atomic::Ordering;
+use gerry_abi::*;
+
+#[test]
+fn verify_input_frame_state_byte_exact_layout() {
+    assert_eq!(size_of::<InputFrameState>(), 64);
+    assert_eq!(align_of::<InputFrameState>(), 64);
+
+    assert_eq!(offset_of!(InputFrameState, buttons_held), 0);
+    assert_eq!(offset_of!(InputFrameState, buttons_pressed_latch), 8);
+    assert_eq!(offset_of!(InputFrameState, buttons_released_latch), 16);
+    assert_eq!(offset_of!(InputFrameState, timestamp_us), 24);
+    assert_eq!(offset_of!(InputFrameState, mouse_dx_accum), 32);
+    assert_eq!(offset_of!(InputFrameState, mouse_dy_accum), 36);
+    assert_eq!(offset_of!(InputFrameState, wheel_accum), 40);
+    assert_eq!(offset_of!(InputFrameState, status_flags), 44);
+    assert_eq!(offset_of!(InputFrameState, gamepad_axes_snorm16), 48);
+    assert_eq!(offset_of!(InputFrameState, frame_epoch), 60);
+
+    let mut state = InputFrameState::zeroed();
+    state.buttons_pressed_latch = 1u64 << ACTION_PRIMARY_FIRE;
+    state.buttons_released_latch = 1u64 << ACTION_PRIMARY_FIRE;
+    state.mouse_dx_accum = 384; // 1.5 px in Q24.8
+    state.gamepad_axes_snorm16[GAMEPAD_AXIS_LEFT_X] = -32767;
+    state.status_flags = INPUT_STATUS_POINTER_LOCKED | (2u32 << INPUT_STATUS_GAMEPAD_IDX_SHIFT);
+
+    // Sub-frame click tap: held is false, yet both pressed and released latches are true!
+    assert!(!state.is_held(ACTION_PRIMARY_FIRE));
+    assert!(state.was_pressed(ACTION_PRIMARY_FIRE));
+    assert!(state.was_released(ACTION_PRIMARY_FIRE));
+    assert!((state.mouse_dx_px() - 1.5).abs() < 1e-6);
+    assert!((state.gamepad_axis_f32(GAMEPAD_AXIS_LEFT_X) + 1.0).abs() < 1e-6);
+    assert_eq!(state.active_gamepad_index(), 2);
+}
+
+#[test]
+fn verify_render_abi_byte_exact_layout() {
+    assert_eq!(RENDER_FRAME_MAGIC, 0x3345_4E47);
+    assert_eq!(RENDER_MAX_INSTANCES, 65_536);
+
+    assert_eq!(size_of::<RenderFrameHeader>(), 64);
+    assert_eq!(align_of::<RenderFrameHeader>(), 64);
+    assert_eq!(offset_of!(RenderFrameHeader, magic_version), 0);
+    assert_eq!(offset_of!(RenderFrameHeader, wasm_memory_pages), 4);
+    assert_eq!(offset_of!(RenderFrameHeader, frame_index), 8);
+    assert_eq!(offset_of!(RenderFrameHeader, interp_alpha), 12);
+    assert_eq!(offset_of!(RenderFrameHeader, instance_buf_byte_offset), 16);
+    assert_eq!(offset_of!(RenderFrameHeader, visible_instance_count), 20);
+    assert_eq!(offset_of!(RenderFrameHeader, bucket_buf_byte_offset), 24);
+    assert_eq!(offset_of!(RenderFrameHeader, active_bucket_count), 28);
+    assert_eq!(offset_of!(RenderFrameHeader, camera_origin_and_far), 32);
+    assert_eq!(offset_of!(RenderFrameHeader, camera_rot_quat), 48);
+
+    assert_eq!(size_of::<RenderBucketDescriptor>(), 16);
+    assert_eq!(align_of::<RenderBucketDescriptor>(), 16);
+    assert_eq!(offset_of!(RenderBucketDescriptor, mesh_id), 0);
+    assert_eq!(offset_of!(RenderBucketDescriptor, material_id), 4);
+    assert_eq!(offset_of!(RenderBucketDescriptor, first_instance), 8);
+    assert_eq!(offset_of!(RenderBucketDescriptor, instance_count), 12);
+
+    assert_eq!(size_of::<RenderInstanceRecord>(), 32);
+    assert_eq!(align_of::<RenderInstanceRecord>(), 16);
+    assert_eq!(offset_of!(RenderInstanceRecord, pos_scale), 0);
+    assert_eq!(offset_of!(RenderInstanceRecord, rot_quat), 16);
+
+    assert_eq!(STATIC_SCENE_BOX_COUNT, 24);
+    assert_eq!(STATIC_BOX_COLLIDER_DESC_FLOATS, 8);
+    assert_eq!(STATIC_MAT_FLOOR, 0.0);
+    assert_eq!(STATIC_MAT_PILLAR, 1.0);
+    assert_eq!(STATIC_MAT_OCCLUSION_WALL, 2.0);
+    assert_eq!(size_of::<StaticBoxColliderDesc>(), 32);
+    assert_eq!(align_of::<StaticBoxColliderDesc>(), 16);
+    assert_eq!(offset_of!(StaticBoxColliderDesc, center), 0);
+    assert_eq!(offset_of!(StaticBoxColliderDesc, half_extents), 12);
+    assert_eq!(offset_of!(StaticBoxColliderDesc, meta), 24);
+}
+
+#[test]
+fn verify_audio_spsc_and_packet_byte_exact_layout() {
+    assert_eq!(AUDIO_SPSC_MAGIC, 0x4155_4431);
+    assert_eq!(AUDIO_SPSC_CAPACITY, 2048);
+    assert_eq!(AUDIO_SPSC_MASK, 2047);
+
+    // 32-byte AudioCommandPacket
+    assert_eq!(size_of::<AudioCommandPacket>(), 32);
+    assert_eq!(align_of::<AudioCommandPacket>(), 32);
+    assert_eq!(offset_of!(AudioCommandPacket, opcode), 0);
+    assert_eq!(offset_of!(AudioCommandPacket, bus_and_flags), 1);
+    assert_eq!(offset_of!(AudioCommandPacket, voice_id), 2);
+    assert_eq!(offset_of!(AudioCommandPacket, asset_or_tick), 4);
+    assert_eq!(offset_of!(AudioCommandPacket, payload), 8);
+
+    // Union Arms (each 24B, sitting at packet offset 8..32)
+    assert_eq!(size_of::<AudioVoiceSpatialPayload>(), 24);
+    assert_eq!(8 + offset_of!(AudioVoiceSpatialPayload, pos_xyz), 8);
+    assert_eq!(8 + offset_of!(AudioVoiceSpatialPayload, gain_unorm16), 20);
+    assert_eq!(8 + offset_of!(AudioVoiceSpatialPayload, pitch_q8_8), 22);
+    assert_eq!(
+        8 + offset_of!(AudioVoiceSpatialPayload, obstruction_unorm16),
+        24
+    );
+    assert_eq!(
+        8 + offset_of!(AudioVoiceSpatialPayload, occlusion_unorm16),
+        26
+    );
+    assert_eq!(
+        8 + offset_of!(AudioVoiceSpatialPayload, reverb_send_unorm16),
+        28
+    );
+    assert_eq!(
+        8 + offset_of!(AudioVoiceSpatialPayload, fade_samples_u16),
+        30
+    );
+
+    assert_eq!(size_of::<AudioListenerRotPayload>(), 24);
+    assert_eq!(8 + offset_of!(AudioListenerRotPayload, quat_xyzw), 8);
+    assert_eq!(8 + offset_of!(AudioListenerRotPayload, _reserved), 24);
+
+    assert_eq!(size_of::<AudioAssetCommitPayload>(), 24);
+    assert_eq!(8 + offset_of!(AudioAssetCommitPayload, slab_byte_offset), 8);
+    assert_eq!(8 + offset_of!(AudioAssetCommitPayload, sample_frames), 12);
+    assert_eq!(
+        8 + offset_of!(AudioAssetCommitPayload, loop_start_frame),
+        16
+    );
+    assert_eq!(8 + offset_of!(AudioAssetCommitPayload, loop_end_frame), 20);
+    assert_eq!(8 + offset_of!(AudioAssetCommitPayload, sample_rate_hz), 24);
+    assert_eq!(
+        8 + offset_of!(AudioAssetCommitPayload, encoding_and_channels),
+        28
+    );
+    assert_eq!(8 + offset_of!(AudioAssetCommitPayload, _reserved), 30);
+
+    // 65,920-byte AudioSpscRingBuffer (3 × 128B Apple Silicon / L2 spatial prefetcher separation)
+    assert_eq!(AUDIO_BUS_COUNT, 5);
+    assert_eq!(AUDIO_BUS_MASTER, 5);
+    assert_eq!(AUDIO_HOST_FLAG_SUSPENDED, 1);
+    assert_eq!(AUDIO_SPSC_HEADER_BYTES, 384);
+    assert_eq!(AUDIO_SPSC_TOTAL_BYTES, 65_920);
+    assert_eq!(size_of::<AudioSpscRingBuffer>(), 65_920);
+    assert_eq!(align_of::<AudioSpscRingBuffer>(), 128);
+    assert_eq!(size_of::<SpscHostControlLine>(), 128);
+    assert_eq!(align_of::<SpscHostControlLine>(), 128);
+    assert_eq!(offset_of!(AudioSpscRingBuffer, producer), 0);
+    assert_eq!(offset_of!(SpscProducerLine, head), 0);
+    assert_eq!(offset_of!(SpscProducerLine, capacity_mask), 4);
+    assert_eq!(offset_of!(SpscProducerLine, magic), 8);
+    assert_eq!(offset_of!(SpscProducerLine, dropped_packets), 12);
+    assert_eq!(offset_of!(AudioSpscRingBuffer, _apple_l2_guard), 64);
+    assert_eq!(offset_of!(AudioSpscRingBuffer, consumer), 128);
+    assert_eq!(128 + offset_of!(SpscConsumerLine, tail), 128);
+    assert_eq!(offset_of!(AudioSpscRingBuffer, telemetry), 192);
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, active_voices), 192);
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, quantum_us_q8), 196);
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, peak_l_bits), 200);
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, peak_r_bits), 204);
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, underrun_count), 208);
+    assert_eq!(
+        192 + offset_of!(AudioTelemetryLine, stream_refill_mask),
+        212
+    );
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, voice_ended_seq), 216);
+    assert_eq!(
+        192 + offset_of!(AudioTelemetryLine, last_ended_voice_id),
+        220
+    );
+    assert_eq!(offset_of!(AudioSpscRingBuffer, host_control), 256);
+    assert_eq!(256 + offset_of!(SpscHostControlLine, host_flags), 256);
+    assert_eq!(offset_of!(AudioSpscRingBuffer, slots), 384);
+
+    // Mode B 4,160-byte Transferable Batch Buffer
+    assert_eq!(size_of::<AudioTransferBatchHeader>(), 64);
+    assert_eq!(align_of::<AudioTransferBatchHeader>(), 64);
+    assert_eq!(offset_of!(AudioTransferBatchHeader, stream_refill_mask), 36);
+    assert_eq!(offset_of!(AudioTransferBatchHeader, voice_ended_seq), 40);
+    assert_eq!(
+        offset_of!(AudioTransferBatchHeader, last_ended_voice_id),
+        44
+    );
+    assert_eq!(size_of::<AudioTransferBatchBuffer>(), 4_160);
+    assert_eq!(align_of::<AudioTransferBatchBuffer>(), 64);
+    assert_eq!(offset_of!(AudioTransferBatchBuffer, header), 0);
+    assert_eq!(offset_of!(AudioTransferBatchBuffer, packets), 64);
+
+    // Arm D: AudioParamPayload (24B @ packet offset 8..32) and AUDIO_OP_SET_PARAM = 8
+    assert_eq!(DSP_ABI_VERSION, 0x0002_0000);
+    assert_eq!(AUDIO_OP_SET_PARAM, 8);
+    assert_eq!(AUDIO_PARAM_REVERB_RT60_DC, 0);
+    assert_eq!(AUDIO_PARAM_DIST_MODEL, 12);
+    assert_eq!(size_of::<AudioParamPayload>(), 24);
+    assert_eq!(align_of::<AudioParamPayload>(), 4);
+    assert_eq!(8 + offset_of!(AudioParamPayload, param_id), 8);
+    assert_eq!(8 + offset_of!(AudioParamPayload, flags), 10);
+    assert_eq!(8 + offset_of!(AudioParamPayload, value_f32), 12);
+    assert_eq!(8 + offset_of!(AudioParamPayload, smooth_ms), 16);
+    assert_eq!(8 + offset_of!(AudioParamPayload, value_u32), 20);
+    assert_eq!(8 + offset_of!(AudioParamPayload, _reserved), 24);
+
+    // Flag bitpacking roundtrip
+    let flags = pack_bus_and_flags(AUDIO_BUS_COMBAT, 3, true, true);
+    assert_eq!(unpack_bus_id(flags), AUDIO_BUS_COMBAT);
+    assert_eq!(unpack_priority_tier(flags), 3);
+    assert!(is_flag_looping(flags));
+    assert!(is_flag_spatial_3d(flags));
+
+    // AudioTelemetryLine atomic store/load & reset (completely decoupled from SpscHostControlLine)
+    let telem = AudioTelemetryLine::zeroed();
+    assert_eq!(telem.load_active_voices(), 0);
+    telem.store_quantum_metrics(12, 0x3f00_0000, 0x3f40_0000, 2, 0b101);
+    telem.quantum_us_q8.store(128 * 256, Ordering::Relaxed);
+    assert_eq!(telem.load_active_voices(), 12);
+    assert_eq!(telem.load_quantum_us_q8(), 128 * 256);
+    assert_eq!(telem.load_peak_l_bits(), 0x3f00_0000);
+    assert_eq!(telem.load_peak_r_bits(), 0x3f40_0000);
+    assert_eq!(telem.load_underrun_count(), 2);
+    assert_eq!(telem.load_stream_refill_mask(), 0b101);
+    telem.reset();
+    assert_eq!(telem.load_active_voices(), 0);
+
+    // SpscHostControlLine dedicated 128B atomic Acquire/Release host_flags isolation
+    let host_ctrl = SpscHostControlLine::zeroed();
+    assert_eq!(host_ctrl.load_host_flags(), 0);
+    host_ctrl.store_host_flags(AUDIO_HOST_FLAG_SUSPENDED);
+    assert_eq!(host_ctrl.load_host_flags(), AUDIO_HOST_FLAG_SUSPENDED);
+    host_ctrl.clear_host_flag(AUDIO_HOST_FLAG_SUSPENDED);
+    assert_eq!(host_ctrl.load_host_flags(), 0);
+    host_ctrl.set_host_flag(AUDIO_HOST_FLAG_SUSPENDED);
+    assert_eq!(host_ctrl.load_host_flags(), AUDIO_HOST_FLAG_SUSPENDED);
+}
+
+#[test]
+fn verify_pod_zeroable_and_strict_bss_zeroed_constructors() {
+    assert!(bytemuck::bytes_of(&InputFrameState::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&RenderFrameHeader::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&RenderBucketDescriptor::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&RenderInstanceRecord::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&StaticBoxColliderDesc::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&AudioVoiceSpatialPayload::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&AudioListenerRotPayload::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&AudioAssetCommitPayload::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&AudioTransferBatchHeader::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&AudioCommandPacket::nop())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&AudioCommandPacket::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+
+    // Verified `bytemuck::Pod` byte-exact roundtrip on `AudioCommandPacket`
+    let pkt = AudioCommandPacket {
+        opcode: AUDIO_OP_PLAY_VOICE,
+        bus_and_flags: pack_bus_and_flags(AUDIO_BUS_COMBAT, 4, false, true),
+        voice_id: 17,
+        asset_or_tick: 3,
+        payload: AudioCommandPayload {
+            voice: AudioVoiceSpatialPayload {
+                pos_xyz: [1.5, -2.25, 10.0],
+                gain_unorm16: 60_000,
+                pitch_q8_8: 0x0104,
+                obstruction_unorm16: 12_345,
+                occlusion_unorm16: 23_456,
+                reverb_send_unorm16: 34_567,
+                fade_samples_u16: 384,
+            },
+        },
+    };
+    let raw = bytemuck::bytes_of(&pkt);
+    assert_eq!(raw.len(), 32);
+    let roundtrip: AudioCommandPacket = bytemuck::pod_read_unaligned(raw);
+    assert_eq!(roundtrip.opcode, AUDIO_OP_PLAY_VOICE);
+    assert_eq!(roundtrip.voice_id, 17);
+    assert_eq!(roundtrip.asset_or_tick, 3);
+    assert_eq!(
+        unsafe { roundtrip.payload.voice.pos_xyz },
+        [1.5, -2.25, 10.0]
+    );
+    assert_eq!(unsafe { roundtrip.payload.voice.fade_samples_u16 }, 384);
+
+    let init_hdr = RenderFrameHeader::initial();
+    assert_eq!(init_hdr.magic_version, RENDER_FRAME_MAGIC);
+    assert_eq!(init_hdr.camera_rot_quat, [0.0, 0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn verify_unified_v02_feature_table_and_game_abi_layouts() {
+    assert_eq!(GERRY_ABI_VERSION, 0x0002_0000);
+    assert_eq!(GERRY_ABI_VERSION_MAJOR, 2);
+    assert_eq!(GERRY_ABI_VERSION_MINOR, 0);
+    assert_eq!(FEATURE_GAME, 1);
+    assert_eq!(FEATURE_COLLISION, 2);
+    assert_eq!(FEATURE_ANIM, 3);
+    assert_eq!(FEATURE_NAV, 4);
+    assert_eq!(FEATURE_SLICE, 5);
+    assert_eq!(FEATURE_HERO, 6);
+
+    assert_eq!(size_of::<SimFeatureTableEntry>(), 16);
+    assert_eq!(align_of::<SimFeatureTableEntry>(), 16);
+    assert_eq!(offset_of!(SimFeatureTableEntry, feature_id), 0);
+    assert_eq!(offset_of!(SimFeatureTableEntry, version), 4);
+    assert_eq!(offset_of!(SimFeatureTableEntry, ptr), 8);
+    assert_eq!(offset_of!(SimFeatureTableEntry, len), 12);
+
+    // GameCommand (32B / 32) and all 6 union arms (24B @ 8..32)
+    assert_eq!(size_of::<GameCommand>(), 32);
+    assert_eq!(align_of::<GameCommand>(), 32);
+    assert_eq!(offset_of!(GameCommand, opcode), 0);
+    assert_eq!(offset_of!(GameCommand, flags), 1);
+    assert_eq!(offset_of!(GameCommand, aux16), 2);
+    assert_eq!(offset_of!(GameCommand, target), 4);
+    assert_eq!(offset_of!(GameCommand, payload), 8);
+
+    assert_eq!(size_of::<SpawnPayload>(), 24);
+    assert_eq!(8 + offset_of!(SpawnPayload, pos), 8);
+    assert_eq!(8 + offset_of!(SpawnPayload, scale), 20);
+    assert_eq!(8 + offset_of!(SpawnPayload, tags), 24);
+    assert_eq!(8 + offset_of!(SpawnPayload, cohort_bucket), 28);
+    assert_eq!(8 + offset_of!(SpawnPayload, phys_material), 29);
+    assert_eq!(8 + offset_of!(SpawnPayload, spawn_flags), 30);
+
+    assert_eq!(size_of::<Vec3Payload>(), 24);
+    assert_eq!(8 + offset_of!(Vec3Payload, v), 8);
+    assert_eq!(8 + offset_of!(Vec3Payload, p), 20);
+
+    assert_eq!(size_of::<PoseQuatPayload>(), 24);
+    assert_eq!(8 + offset_of!(PoseQuatPayload, pos), 8);
+    assert_eq!(8 + offset_of!(PoseQuatPayload, quat_snorm16), 20);
+    assert_eq!(8 + offset_of!(PoseQuatPayload, _reserved), 28);
+
+    assert_eq!(size_of::<Sound3DPayload>(), 24);
+    assert_eq!(8 + offset_of!(Sound3DPayload, pos), 8);
+    assert_eq!(8 + offset_of!(Sound3DPayload, gain_unorm16), 20);
+    assert_eq!(8 + offset_of!(Sound3DPayload, pitch_q8_8), 22);
+    assert_eq!(8 + offset_of!(Sound3DPayload, duration_ticks), 24);
+    assert_eq!(8 + offset_of!(Sound3DPayload, fade_ms), 26);
+    assert_eq!(8 + offset_of!(Sound3DPayload, attach_entity), 28);
+
+    assert_eq!(size_of::<FlagsPayload>(), 24);
+    assert_eq!(8 + offset_of!(FlagsPayload, set_mask), 8);
+    assert_eq!(8 + offset_of!(FlagsPayload, clear_mask), 12);
+    assert_eq!(8 + offset_of!(FlagsPayload, _reserved), 16);
+
+    assert_eq!(size_of::<NavPayload>(), 24);
+    assert_eq!(8 + offset_of!(NavPayload, coords), 8);
+    assert_eq!(8 + offset_of!(NavPayload, arg0), 24);
+    assert_eq!(8 + offset_of!(NavPayload, arg1), 28);
+
+    // GameCommandBufferHeader (64B / 64) & GameCommandBuffer (32,832B / 64)
+    assert_eq!(size_of::<GameCommandBufferHeader>(), 64);
+    assert_eq!(align_of::<GameCommandBufferHeader>(), 64);
+    assert_eq!(offset_of!(GameCommandBufferHeader, magic), 0);
+    assert_eq!(offset_of!(GameCommandBufferHeader, abi_version), 4);
+    assert_eq!(offset_of!(GameCommandBufferHeader, capacity), 8);
+    assert_eq!(offset_of!(GameCommandBufferHeader, count), 12);
+    assert_eq!(offset_of!(GameCommandBufferHeader, dropped), 16);
+    assert_eq!(offset_of!(GameCommandBufferHeader, applied_total), 20);
+    assert_eq!(offset_of!(GameCommandBufferHeader, frame_epoch), 24);
+    assert_eq!(offset_of!(GameCommandBufferHeader, frame_dt_bits), 28);
+    assert_eq!(offset_of!(GameCommandBufferHeader, _reserved), 32);
+
+    assert_eq!(size_of::<GameCommandBuffer>(), 32_832);
+    assert_eq!(align_of::<GameCommandBuffer>(), 64);
+    assert_eq!(offset_of!(GameCommandBuffer, header), 0);
+    assert_eq!(offset_of!(GameCommandBuffer, slots), 64);
+
+    // GameEvent (32B / 32), GameEventBufferHeader (64B / 64), GameEventBuffer (16,448B / 64)
+    assert_eq!(size_of::<GameEvent>(), 32);
+    assert_eq!(align_of::<GameEvent>(), 32);
+    assert_eq!(offset_of!(GameEvent, kind), 0);
+    assert_eq!(offset_of!(GameEvent, flags), 1);
+    assert_eq!(offset_of!(GameEvent, aux16), 2);
+    assert_eq!(offset_of!(GameEvent, a), 4);
+    assert_eq!(offset_of!(GameEvent, b), 8);
+    assert_eq!(offset_of!(GameEvent, pos), 12);
+    assert_eq!(offset_of!(GameEvent, magnitude), 24);
+    assert_eq!(offset_of!(GameEvent, tick), 28);
+
+    assert_eq!(size_of::<GameEventBufferHeader>(), 64);
+    assert_eq!(align_of::<GameEventBufferHeader>(), 64);
+    assert_eq!(offset_of!(GameEventBufferHeader, magic), 0);
+    assert_eq!(offset_of!(GameEventBufferHeader, abi_version), 4);
+    assert_eq!(offset_of!(GameEventBufferHeader, capacity), 8);
+    assert_eq!(offset_of!(GameEventBufferHeader, count), 12);
+    assert_eq!(offset_of!(GameEventBufferHeader, dropped), 16);
+    assert_eq!(offset_of!(GameEventBufferHeader, frame_epoch), 20);
+    assert_eq!(offset_of!(GameEventBufferHeader, _reserved), 24);
+
+    assert_eq!(size_of::<GameEventBuffer>(), 16_448);
+    assert_eq!(align_of::<GameEventBuffer>(), 64);
+    assert_eq!(offset_of!(GameEventBuffer, header), 0);
+    assert_eq!(offset_of!(GameEventBuffer, slots), 64);
+
+    // WorldConfig (128B / 64), DynamicShapeSpec (32B / 16), CohortArchetype (16B / 16),
+    // WorldBuildTables (1,536B / 64), GameUiStateBuffer (256B / 64)
+    assert_eq!(size_of::<WorldConfig>(), 128);
+    assert_eq!(align_of::<WorldConfig>(), 64);
+    assert_eq!(offset_of!(WorldConfig, abi_version), 0);
+    assert_eq!(offset_of!(WorldConfig, mode), 4);
+    assert_eq!(offset_of!(WorldConfig, flags), 8);
+    assert_eq!(offset_of!(WorldConfig, body_capacity), 12);
+    assert_eq!(offset_of!(WorldConfig, light_capacity), 16);
+    assert_eq!(offset_of!(WorldConfig, gravity), 20);
+    assert_eq!(offset_of!(WorldConfig, dynamic_shape_count), 32);
+    assert_eq!(offset_of!(WorldConfig, cohort_count), 36);
+    assert_eq!(offset_of!(WorldConfig, seed), 40);
+    assert_eq!(offset_of!(WorldConfig, difficulty), 44);
+    assert_eq!(offset_of!(WorldConfig, camera_pos), 48);
+    assert_eq!(offset_of!(WorldConfig, anim_cohort_first), 60);
+    assert_eq!(offset_of!(WorldConfig, camera_quat), 64);
+    assert_eq!(offset_of!(WorldConfig, scene_hash_lo), 80);
+    assert_eq!(offset_of!(WorldConfig, scene_hash_hi), 84);
+    assert_eq!(offset_of!(WorldConfig, anim_cohort_count), 88);
+    assert_eq!(offset_of!(WorldConfig, anim_chunk_base), 92);
+    assert_eq!(offset_of!(WorldConfig, _reserved), 96);
+
+    assert_eq!(size_of::<DynamicShapeSpec>(), 32);
+    assert_eq!(align_of::<DynamicShapeSpec>(), 16);
+    assert_eq!(offset_of!(DynamicShapeSpec, kind), 0);
+    assert_eq!(offset_of!(DynamicShapeSpec, phys_material), 1);
+    assert_eq!(offset_of!(DynamicShapeSpec, cohort_bucket), 2);
+    assert_eq!(offset_of!(DynamicShapeSpec, flags), 3);
+    assert_eq!(offset_of!(DynamicShapeSpec, half_extents), 4);
+    assert_eq!(offset_of!(DynamicShapeSpec, density), 16);
+    assert_eq!(offset_of!(DynamicShapeSpec, friction), 20);
+    assert_eq!(offset_of!(DynamicShapeSpec, restitution), 24);
+    assert_eq!(offset_of!(DynamicShapeSpec, _reserved), 28);
+
+    assert_eq!(size_of::<CohortArchetype>(), 16);
+    assert_eq!(align_of::<CohortArchetype>(), 16);
+    assert_eq!(offset_of!(CohortArchetype, mesh_id), 0);
+    assert_eq!(offset_of!(CohortArchetype, material_id), 4);
+    assert_eq!(offset_of!(CohortArchetype, flags), 8);
+    assert_eq!(offset_of!(CohortArchetype, _reserved), 12);
+
+    assert_eq!(size_of::<WorldBuildTables>(), 1536);
+    assert_eq!(align_of::<WorldBuildTables>(), 64);
+    assert_eq!(offset_of!(WorldBuildTables, shapes), 0);
+    assert_eq!(offset_of!(WorldBuildTables, cohorts), 1024);
+
+    assert_eq!(size_of::<GameUiStateBuffer>(), 256);
+    assert_eq!(align_of::<GameUiStateBuffer>(), 64);
+    assert_eq!(offset_of!(GameUiStateBuffer, slots), 0);
+
+    // Zeroed constructors
+    assert!(bytemuck::bytes_of(&SimFeatureTableEntry::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&GameCommand::nop())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&GameCommandBufferHeader::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&GameEvent::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&GameEventBufferHeader::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&WorldConfig::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&DynamicShapeSpec::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&CohortArchetype::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&WorldBuildTables::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&GameUiStateBuffer::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+}
+
+#[test]
+fn verify_unified_v02_collision_anim_nav_and_slice_abi_layouts() {
+    // GCOL collision container & SceneInfo
+    assert_eq!(GCOL_MAGIC, 0x4C4F_4347);
+    assert_eq!(STATIC_BOX_CAPACITY, 1024);
+    assert_eq!(STATIC_MAT_DOOR, 3.0);
+    assert_eq!(STATIC_MAT_COVER, 4.0);
+    assert_eq!(STATIC_MAT_HALL, 5.0);
+
+    assert_eq!(size_of::<GcolHeader>(), 64);
+    assert_eq!(align_of::<GcolHeader>(), 8);
+    assert_eq!(offset_of!(GcolHeader, magic), 0);
+    assert_eq!(offset_of!(GcolHeader, version_major), 4);
+    assert_eq!(offset_of!(GcolHeader, version_minor), 6);
+    assert_eq!(offset_of!(GcolHeader, flags), 8);
+    assert_eq!(offset_of!(GcolHeader, section_count), 12);
+    assert_eq!(offset_of!(GcolHeader, header_bytes), 14);
+    assert_eq!(offset_of!(GcolHeader, total_bytes), 16);
+    assert_eq!(offset_of!(GcolHeader, shape_count), 20);
+    assert_eq!(offset_of!(GcolHeader, world_aabb_min), 24);
+    assert_eq!(offset_of!(GcolHeader, world_aabb_max), 36);
+    assert_eq!(offset_of!(GcolHeader, payload_hash), 48);
+    assert_eq!(offset_of!(GcolHeader, cook_info), 56);
+    assert_eq!(offset_of!(GcolHeader, _reserved), 60);
+
+    // GCOL payload_hash covers entire blob with bytes 48..56 zeroed
+    let mut hdr = GcolHeader::zeroed();
+    hdr.magic = GCOL_MAGIC;
+    hdr.version_major = GCOL_VERSION_MAJOR;
+    hdr.header_bytes = GCOL_HEADER_BYTES as u16;
+    hdr.total_bytes = 64;
+    let mut blob = bytemuck::bytes_of(&hdr).to_vec();
+    let h0 = gcol_compute_blob_hash(&blob);
+    // Writing hash into bytes 48..56 must NOT alter computed hash; mutating header field MUST alter it
+    blob[48..56].copy_from_slice(&h0.to_le_bytes());
+    assert_eq!(gcol_compute_blob_hash(&blob), h0);
+    blob[8] ^= 1;
+    assert_ne!(gcol_compute_blob_hash(&blob), h0);
+
+    assert_eq!(size_of::<GcolSectionEntry>(), 16);
+    assert_eq!(align_of::<GcolSectionEntry>(), 4);
+    assert_eq!(offset_of!(GcolSectionEntry, tag), 0);
+    assert_eq!(offset_of!(GcolSectionEntry, offset), 4);
+    assert_eq!(offset_of!(GcolSectionEntry, size), 8);
+    assert_eq!(offset_of!(GcolSectionEntry, count), 12);
+
+    assert_eq!(size_of::<GcolMaterial>(), 16);
+    assert_eq!(align_of::<GcolMaterial>(), 4);
+    assert_eq!(offset_of!(GcolMaterial, absorption_u16), 0);
+    assert_eq!(offset_of!(GcolMaterial, tau_mm), 2);
+    assert_eq!(offset_of!(GcolMaterial, friction_u8), 4);
+    assert_eq!(offset_of!(GcolMaterial, restitution_u8), 5);
+    assert_eq!(offset_of!(GcolMaterial, surface_class), 6);
+    assert_eq!(offset_of!(GcolMaterial, mat_flags), 7);
+    assert_eq!(offset_of!(GcolMaterial, name_hash), 8);
+    assert_eq!(offset_of!(GcolMaterial, _reserved), 12);
+
+    assert_eq!(size_of::<GcolShape>(), 64);
+    assert_eq!(align_of::<GcolShape>(), 4);
+    assert_eq!(offset_of!(GcolShape, name_hash), 0);
+    assert_eq!(offset_of!(GcolShape, kind), 4);
+    assert_eq!(offset_of!(GcolShape, material_id), 5);
+    assert_eq!(offset_of!(GcolShape, flags), 6);
+    assert_eq!(offset_of!(GcolShape, group_id), 8);
+    assert_eq!(offset_of!(GcolShape, thickness_override_mm), 10);
+    assert_eq!(offset_of!(GcolShape, _reserved0), 12);
+    assert_eq!(offset_of!(GcolShape, aabb_min), 16);
+    assert_eq!(offset_of!(GcolShape, aabb_max), 28);
+    assert_eq!(offset_of!(GcolShape, vert_first), 40);
+    assert_eq!(offset_of!(GcolShape, vert_count), 44);
+    assert_eq!(offset_of!(GcolShape, idx_first), 48);
+    assert_eq!(offset_of!(GcolShape, idx_count), 52);
+    assert_eq!(offset_of!(GcolShape, box_ref), 56);
+    assert_eq!(offset_of!(GcolShape, _reserved1), 60);
+
+    assert_eq!(size_of::<GcolBox>(), 48);
+    assert_eq!(align_of::<GcolBox>(), 4);
+    assert_eq!(offset_of!(GcolBox, center), 0);
+    assert_eq!(offset_of!(GcolBox, half_extents), 12);
+    assert_eq!(offset_of!(GcolBox, quat_xyzw), 24);
+    assert_eq!(offset_of!(GcolBox, angle_rad), 40);
+    assert_eq!(offset_of!(GcolBox, _reserved), 44);
+
+    assert_eq!(size_of::<SceneInfo>(), 32);
+    assert_eq!(align_of::<SceneInfo>(), 16);
+    assert_eq!(offset_of!(SceneInfo, status), 0);
+    assert_eq!(offset_of!(SceneInfo, shape_count), 4);
+    assert_eq!(offset_of!(SceneInfo, tri_count), 8);
+    assert_eq!(offset_of!(SceneInfo, hull_count), 12);
+    assert_eq!(offset_of!(SceneInfo, box_count), 14);
+    assert_eq!(offset_of!(SceneInfo, heap_est_bytes), 16);
+    assert_eq!(offset_of!(SceneInfo, hash_lo), 20);
+    assert_eq!(offset_of!(SceneInfo, hash_hi), 24);
+    assert_eq!(offset_of!(SceneInfo, epoch), 28);
+
+    // RenderAnim & RenderHero
+    assert_eq!(RENDER_ANIM_MAGIC, 0x4D4E_4133);
+    assert_eq!(RENDER_HERO_TABLE_MAGIC, 0x4F52_4833);
+    assert_eq!(RENDER_ANIM_MAX_INSTANCES, 40_960);
+    assert_eq!(RENDER_HERO_MAX_COUNT, 32);
+
+    assert_eq!(size_of::<RenderAnimRecord>(), 16);
+    assert_eq!(align_of::<RenderAnimRecord>(), 16);
+    assert_eq!(offset_of!(RenderAnimRecord, clip_phase_a), 0);
+    assert_eq!(offset_of!(RenderAnimRecord, clip_blend_b), 4);
+    assert_eq!(offset_of!(RenderAnimRecord, variation), 8);
+    assert_eq!(offset_of!(RenderAnimRecord, fx), 12);
+
+    assert_eq!(size_of::<RenderAnimHeader>(), 64);
+    assert_eq!(align_of::<RenderAnimHeader>(), 64);
+    assert_eq!(offset_of!(RenderAnimHeader, magic), 0);
+    assert_eq!(offset_of!(RenderAnimHeader, flags), 4);
+    assert_eq!(offset_of!(RenderAnimHeader, anim_buf_byte_offset), 8);
+    assert_eq!(offset_of!(RenderAnimHeader, anim_first_instance), 12);
+    assert_eq!(offset_of!(RenderAnimHeader, anim_instance_count), 16);
+    assert_eq!(offset_of!(RenderAnimHeader, clip_table_hash), 20);
+    assert_eq!(offset_of!(RenderAnimHeader, hero_table_byte_offset), 24);
+    assert_eq!(offset_of!(RenderAnimHeader, hero_count), 28);
+    assert_eq!(offset_of!(RenderAnimHeader, _reserved), 32);
+
+    assert_eq!(size_of::<RenderHeroRecord>(), 64);
+    assert_eq!(align_of::<RenderHeroRecord>(), 16);
+    assert_eq!(offset_of!(RenderHeroRecord, pos_scale), 0);
+    assert_eq!(offset_of!(RenderHeroRecord, rot_quat), 16);
+    assert_eq!(offset_of!(RenderHeroRecord, anim), 32);
+    assert_eq!(offset_of!(RenderHeroRecord, entity_id), 48);
+    assert_eq!(offset_of!(RenderHeroRecord, archetype_id), 52);
+    assert_eq!(offset_of!(RenderHeroRecord, flags), 56);
+    assert_eq!(offset_of!(RenderHeroRecord, _reserved), 60);
+
+    assert_eq!(size_of::<RenderHeroTable>(), 2112);
+    assert_eq!(align_of::<RenderHeroTable>(), 64);
+    assert_eq!(offset_of!(RenderHeroTable, magic), 0);
+    assert_eq!(offset_of!(RenderHeroTable, count), 4);
+    assert_eq!(offset_of!(RenderHeroTable, max_heroes), 8);
+    assert_eq!(offset_of!(RenderHeroTable, _pad), 12);
+    assert_eq!(offset_of!(RenderHeroTable, heroes), 64);
+
+    // NavInfo (48B / 16) & NavStats (48B / 16)
+    assert_eq!(NAV_MAX_CELLS, 65_536);
+    assert_eq!(NAV_MAX_SLOTS, 4);
+    assert_eq!(NAV_AT_GOAL, 8);
+    assert_eq!(NAV_UNREACHED, 254);
+    assert_eq!(NAV_WALL, 255);
+
+    assert_eq!(size_of::<NavInfo>(), 48);
+    assert_eq!(align_of::<NavInfo>(), 16);
+    assert_eq!(offset_of!(NavInfo, magic), 0);
+    assert_eq!(offset_of!(NavInfo, version), 4);
+    assert_eq!(offset_of!(NavInfo, origin_x), 8);
+    assert_eq!(offset_of!(NavInfo, origin_z), 12);
+    assert_eq!(offset_of!(NavInfo, cell_m), 16);
+    assert_eq!(offset_of!(NavInfo, w), 20);
+    assert_eq!(offset_of!(NavInfo, h), 24);
+    assert_eq!(offset_of!(NavInfo, slots_live), 28);
+    assert_eq!(offset_of!(NavInfo, grid_hash_lo), 32);
+    assert_eq!(offset_of!(NavInfo, grid_hash_hi), 36);
+    assert_eq!(offset_of!(NavInfo, flags), 40);
+    assert_eq!(offset_of!(NavInfo, _reserved), 44);
+
+    assert_eq!(size_of::<NavStats>(), 48);
+    assert_eq!(align_of::<NavStats>(), 16);
+    assert_eq!(offset_of!(NavStats, cells_expanded), 0);
+    assert_eq!(offset_of!(NavStats, flow_cells), 4);
+    assert_eq!(offset_of!(NavStats, slices_pending), 8);
+    assert_eq!(offset_of!(NavStats, near_agents), 24);
+    assert_eq!(offset_of!(NavStats, hash_candidates), 28);
+    assert_eq!(offset_of!(NavStats, arena_peak_bytes), 32);
+    assert_eq!(offset_of!(NavStats, tick), 36);
+    assert_eq!(offset_of!(NavStats, _reserved), 40);
+
+    // SliceStateHeader (64B / 64)
+    assert_eq!(SLICE_STATE_MAGIC, 0x4543_4C53);
+    assert_eq!(size_of::<SliceStateHeader>(), 64);
+    assert_eq!(align_of::<SliceStateHeader>(), 64);
+    assert_eq!(offset_of!(SliceStateHeader, magic), 0);
+    assert_eq!(offset_of!(SliceStateHeader, tick), 4);
+    assert_eq!(offset_of!(SliceStateHeader, phase), 8);
+    assert_eq!(offset_of!(SliceStateHeader, hp), 12);
+    assert_eq!(offset_of!(SliceStateHeader, hp_max), 16);
+    assert_eq!(offset_of!(SliceStateHeader, score), 20);
+    assert_eq!(offset_of!(SliceStateHeader, kills), 24);
+    assert_eq!(offset_of!(SliceStateHeader, bullets_alive), 28);
+    assert_eq!(offset_of!(SliceStateHeader, wave), 32);
+    assert_eq!(offset_of!(SliceStateHeader, boss_hp), 36);
+    assert_eq!(offset_of!(SliceStateHeader, boss_hp_max), 40);
+    assert_eq!(offset_of!(SliceStateHeader, pulse_cd_s), 44);
+    assert_eq!(offset_of!(SliceStateHeader, dash_cd_s), 48);
+    assert_eq!(offset_of!(SliceStateHeader, door_progress), 52);
+    assert_eq!(offset_of!(SliceStateHeader, flags), 56);
+    assert_eq!(offset_of!(SliceStateHeader, enemies_alive), 60);
+
+    // Zeroed constructors
+    assert!(bytemuck::bytes_of(&GcolHeader::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&GcolSectionEntry::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&GcolMaterial::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&GcolShape::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&GcolBox::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&SceneInfo::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&RenderAnimRecord::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&RenderAnimHeader::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&RenderHeroRecord::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&RenderHeroTable::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&NavInfo::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&NavStats::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&SliceStateHeader::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+}

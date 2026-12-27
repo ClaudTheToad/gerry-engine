@@ -6,12 +6,25 @@
     "allowJs": true,
     "types": ["node", "@webgpu/types", "vite/client"],
     "paths": {
-      "@3engine/abi": ["./packages/abi/src/index.ts"],
-      "@3engine/platform-input": ["./packages/platform-input/src/index.ts"],
-      "@3engine/ui-layer": ["./packages/ui-layer/src/index.ts"],
-      "@3engine/renderer-webgpu": ["./packages/renderer-webgpu/src/index.ts"],
-      "@3engine/audio-host": ["./packages/audio-host/src/index.ts"],
-      "@3engine/engine-runtime": ["./packages/engine-runtime/src/index.ts"]
+      "@gerry-engine/abi": ["./packages/abi/src/index.ts"],
+      "@gerry-engine/platform-input": ["./packages/platform-input/src/index.ts"],
+      "@gerry-engine/ui-layer": ["./packages/ui-layer/src/index.ts"],
+      "@gerry-engine/renderer-webgpu": ["./packages/renderer-webgpu/src/index.ts"],
+      "@gerry-engine/audio-host/worklet-entry": ["./packages/audio-host/src/worklet-entry.ts"],
+      "@gerry-engine/audio-host": ["./packages/audio-host/src/index.ts"],
+      "@gerry-engine/audio/occlusion": ["./packages/audio/src/occlusion/index.ts"],
+      "@gerry-engine/audio/strings": ["./packages/audio/src/strings.ts"],
+      "@gerry-engine/audio": ["./packages/audio/src/index.ts"],
+      "@gerry-engine/audio-three": ["./packages/audio-three/src/index.ts"],
+      "@gerry-engine/audio-babylon": ["./packages/audio-babylon/src/index.ts"],
+      "@gerry-engine/audio-pack": ["./packages/audio-pack/src/index.ts"],
+      "@gerry-engine/runtime": ["./packages/runtime/src/index.ts"],
+      "@gerry-engine/gameplay/worker": ["./packages/gameplay/src/worker.ts"],
+      "@gerry-engine/gameplay/unstable": ["./packages/gameplay/src/unstable.ts"],
+      "@gerry-engine/gameplay": ["./packages/gameplay/src/index.ts"],
+      "@gerry-engine/vite-plugin": ["./packages/vite-plugin/src/index.d.mts"],
+      "@gerry-engine/cli": ["./packages/cli/src/index.d.mts"],
+      "create-gerry-game": ["./packages/create-gerry-game/src/index.d.mts"]
     }
   },
   "include": [
@@ -20,5 +33,8 @@
     "tools/tests/**/*.test.ts",
     "playwright.config.ts",
     "vitest.config.ts"
+  ],
+  "exclude": [
+    "packages/create-gerry-game/template/**"
   ]
 }
