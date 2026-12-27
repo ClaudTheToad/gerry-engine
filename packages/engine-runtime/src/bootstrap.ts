@@ -74,7 +74,7 @@ export interface BootstrapEngineOptions {
   readonly enablePostProcessing?: boolean;
   readonly enableHud?: boolean;
   readonly autoLockOnCanvasClick?: boolean;
-  /** Maximum milliseconds to await Mode A Engine Worker `READY` handshake (default `20_000`). */
+  /** Maximum milliseconds to await Mode A Engine Worker `READY` handshake (default `30_000`). */
   readonly initTimeoutMs?: number;
   readonly onRuntimeError?: (err: Error) => void;
 }
@@ -91,7 +91,7 @@ export interface EngineBootstrapHandle {
   readonly webHidDualSense: WebHidDualSenseModule;
   readonly uiOverlay: EngineUiOverlay;
   readonly audioHost: AudioEngineHost | null;
-  requestMetrics(): Promise<EngineRuntimeMetrics>;
+  requestMetrics(timeoutMs?: number): Promise<EngineRuntimeMetrics>;
   probeAssetStreaming(request: AssetStreamingProbeRequest): Promise<AssetStreamingProbeResult>;
   resumeAudio(): Promise<void>;
   setPaused(paused: boolean): void;
@@ -192,7 +192,7 @@ export async function bootstrapEngine(
   const quality = options.quality ?? 'competitive-120hz';
   const enablePostProcessing = options.enablePostProcessing ?? true;
   const enableHud = options.enableHud ?? true;
-  const initTimeoutMs = options.initTimeoutMs ?? 20_000;
+  const initTimeoutMs = options.initTimeoutMs ?? 30_000;
 
   const reportRuntimeError = (err: Error): void => {
     if (options.onRuntimeError) {
@@ -911,7 +911,7 @@ export async function bootstrapEngine(
     webHidDualSense,
     uiOverlay,
     audioHost,
-    async requestMetrics(): Promise<EngineRuntimeMetrics> {
+    async requestMetrics(timeoutMs = 20_000): Promise<EngineRuntimeMetrics> {
       if (mainThreadCore) {
         return mainThreadCore.getMetricsSnapshot();
       }
@@ -921,12 +921,14 @@ export async function bootstrapEngine(
       if (!worker || disposed) {
         throw new Error('Engine runtime has been disposed');
       }
+      const safeTimeoutMs =
+        Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
       const requestId = nextMetricsReqId++;
       return new Promise<EngineRuntimeMetrics>((resolve, reject) => {
         const timer = setTimeout(() => {
           pendingMetrics.delete(requestId);
           reject(new Error(`Timed out waiting for worker metrics response (requestId=${requestId})`));
-        }, 5_000);
+        }, safeTimeoutMs);
         pendingMetrics.set(requestId, { resolve, reject, timer });
         const msg: WorkerIncomingMessage = { type: 'REQUEST_METRICS', requestId };
         worker!.postMessage(msg);
@@ -959,7 +961,7 @@ export async function bootstrapEngine(
               `Timed out waiting for worker asset streaming probe (requestId=${requestId})`,
             ),
           );
-        }, 15_000);
+        }, 30_000);
         pendingAssetProbes.set(requestId, { resolve, reject, timer });
         const transferables: Transferable[] = [];
         if (normalizedRequest.ktx2Bytes instanceof ArrayBuffer) {

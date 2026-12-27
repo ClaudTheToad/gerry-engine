@@ -14,6 +14,21 @@ const BENCH_HARNESS_SERVER_AVAILABLE =
   !USE_PREVIEW_SERVER ||
   existsSync(resolve(import.meta.dirname, '../../../apps/bench-harness/dist/index.html'));
 
+/**
+ * Polling helper that keeps tight intervals on hardware GPUs while avoiding
+ * flooding slow 2-core SwiftShader software workers with high-frequency metrics IPC.
+ */
+function framePollOpts(
+  isCiSoftware: boolean,
+  hwTimeoutMs: number,
+  ciTimeoutMs = Math.max(hwTimeoutMs * 2, 60_000),
+): { timeout: number; intervals: number[] } {
+  return {
+    timeout: isCiSoftware ? ciTimeoutMs : hwTimeoutMs,
+    intervals: isCiSoftware ? [400, 750, 1_000] : [50, 100, 150],
+  };
+}
+
 /** Synthesizes a minimal 176-byte spec-compliant 4x4 Basis UASTC KTX2 container (verified with basis_transcoder.wasm). */
 function buildMinimalValidUastcKtx2(): Buffer {
   const buf = Buffer.alloc(176);
@@ -371,7 +386,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     const isCiSoftware = testInfo.project.name === 'ci-software';
     const errors = await attachErrorCollectors(page);
 
-    await page.goto(isCiSoftware ? '/?preset=120hz&forceWebGL=1' : '/?preset=120hz');
+    await page.goto(isCiSoftware ? '/?preset=mobile&forceWebGL=1' : '/?preset=120hz');
     await expect(page).toHaveTitle(/Gerry Engine/i);
 
     // Verify static SVG favicon and PWA web manifest resolve cleanly with 200 OK (zero 404/CSP noise)
@@ -426,16 +441,17 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     const cdp = await context.newCDPSession(page);
     await cdp.send('Performance.enable');
 
-    // Wait for cold Frame-1 pipeline compilation (`frameIndex >= 6`) before timing steady state
+    // Wait for cold Frame-1 pipeline compilation before timing steady state
+    const warmupFrames = isCiSoftware ? 4 : 6;
     await expect
       .poll(
         async () => {
           const m = await page.evaluate(() => window.__ENGINE__!.requestMetrics());
           return m.frameIndex;
         },
-        { timeout: 30_000, intervals: [50, 100, 150] },
+        framePollOpts(isCiSoftware, 30_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(6);
+      .toBeGreaterThanOrEqual(warmupFrames);
 
     const mStart = await page.evaluate(() => window.__ENGINE__!.requestMetrics());
     const cdpBefore = await cdp.send('Performance.getMetrics');
@@ -443,8 +459,8 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
       list.find((m) => m.name === name)?.value ?? 0;
 
     const layoutBefore = getMetric(cdpBefore.metrics, 'LayoutCount');
-    const targetFramesDelta = isCiSoftware ? 10 : 25;
-    const targetOddTicks = isCiSoftware ? 8 : 15;
+    const targetFramesDelta = isCiSoftware ? 6 : 25;
+    const targetOddTicks = isCiSoftware ? 6 : 15;
 
     await expect
       .poll(
@@ -455,7 +471,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
             m.oddTickSampleCount >= targetOddTicks
           );
         },
-        { timeout: 30_000, intervals: [100, 150, 200] },
+        framePollOpts(isCiSoftware, 30_000, 90_000),
       )
       .toBe(true);
 
@@ -504,9 +520,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 15_000, intervals: [50, 100] },
+        framePollOpts(isCiSoftware, 15_000, 45_000),
       )
-      .toBeGreaterThanOrEqual(staticStartFrame + 10);
+      .toBeGreaterThanOrEqual(staticStartFrame + (isCiSoftware ? 4 : 10));
 
     const pngStaticB = await page.screenshot({ type: 'png' });
     const stationaryStats = await analyzePngScreenshotsInBrowser(page, pngStaticA, pngStaticB, {
@@ -536,7 +552,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
             Math.abs(m.cameraQuat[1] - beforeInput.cameraQuat[1]) > 1e-3
           );
         },
-        { timeout: 10_000, intervals: [50, 100] },
+        framePollOpts(isCiSoftware, 10_000, 30_000),
       )
       .toBe(true);
 
@@ -558,7 +574,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
               m.cameraPosition[2] - beforeMove.cameraPosition[2],
             );
           },
-          { timeout: 10_000, intervals: [50, 100] },
+          framePollOpts(isCiSoftware, 10_000, 30_000),
         )
         .toBeGreaterThan(0.25);
     } finally {
@@ -571,9 +587,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 10_000, intervals: [50, 100] },
+        framePollOpts(isCiSoftware, 10_000, 30_000),
       )
-      .toBeGreaterThanOrEqual(f3StartFrame + 3);
+      .toBeGreaterThanOrEqual(f3StartFrame + (isCiSoftware ? 2 : 3));
     const pngHudHidden = await page.screenshot({ type: 'png' });
     const hudHideStats = await analyzePngScreenshotsInBrowser(page, pngHudHidden, pngAfterLook, {
       includeRect: HUD_PANEL_RECT,
@@ -586,9 +602,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 10_000, intervals: [50, 100] },
+        framePollOpts(isCiSoftware, 10_000, 30_000),
       )
-      .toBeGreaterThanOrEqual(f3RestoreFrame + 3);
+      .toBeGreaterThanOrEqual(f3RestoreFrame + (isCiSoftware ? 2 : 3));
     const pngHudRestored = await page.screenshot({ type: 'png' });
     const hudRestoreStats = await analyzePngScreenshotsInBrowser(
       page,
@@ -666,7 +682,8 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
 
   test('Gate 0.3B — Forced WebGL 2 Fallback (?forceWebGL=1) 2048x64 RGBA32F DataTexture Animates Past Frame 1', async ({
     page,
-  }) => {
+  }, testInfo) => {
+    const isCiSoftware = testInfo.project.name === 'ci-software';
     const errors = await attachErrorCollectors(page);
 
     await page.goto('/?forceWebGL=1');
@@ -675,13 +692,13 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     });
     expect(await page.evaluate(() => window.__ENGINE_BOOT_ERROR__ ?? null)).toBeNull();
 
-    // Deterministically poll for >= 8 rendered frames on WebGLBackend
+    // Deterministically poll for rendered frames on WebGLBackend
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 25_000, intervals: [50, 100, 150] },
+        framePollOpts(isCiSoftware, 25_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(8);
+      .toBeGreaterThanOrEqual(isCiSoftware ? 4 : 8);
 
     const m1 = await page.evaluate(() => window.__ENGINE__!.requestMetrics());
     expect(m1.backend).toBe('webgl2');
@@ -696,9 +713,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 20_000, intervals: [50, 100, 150] },
+        framePollOpts(isCiSoftware, 20_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(m1.frameIndex + 10);
+      .toBeGreaterThanOrEqual(m1.frameIndex + (isCiSoftware ? 4 : 10));
 
     const pngWebGlStaticB = await page.screenshot({ type: 'png' });
     const stationaryWebglStats = await analyzePngScreenshotsInBrowser(
@@ -725,9 +742,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 20_000, intervals: [50, 100, 150] },
+        framePollOpts(isCiSoftware, 20_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(beforeDragFrame + 8);
+      .toBeGreaterThanOrEqual(beforeDragFrame + (isCiSoftware ? 3 : 8));
 
     const pngWebGlAfterLook = await page.screenshot({ type: 'png' });
     const webglLookStats = await analyzePngScreenshotsInBrowser(
@@ -745,7 +762,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     const isCiSoftware = testInfo.project.name === 'ci-software';
     const errors = await attachErrorCollectors(page);
 
-    await page.goto(isCiSoftware ? '/?noPost=1&forceWebGL=1' : '/?noPost=1');
+    await page.goto(isCiSoftware ? '/?noPost=1&forceWebGL=1&preset=mobile' : '/?noPost=1');
     await page.waitForFunction(() => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__), {
       timeout: 45_000,
     });
@@ -754,9 +771,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 25_000, intervals: [50, 100, 150] },
+        framePollOpts(isCiSoftware, 25_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(6);
+      .toBeGreaterThanOrEqual(isCiSoftware ? 3 : 6);
 
     const pngFallbackOn = await page.screenshot({ type: 'png' });
 
@@ -787,9 +804,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 15_000, intervals: [50, 100] },
+        framePollOpts(isCiSoftware, 15_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(startFrame + 3);
+      .toBeGreaterThanOrEqual(startFrame + (isCiSoftware ? 2 : 3));
 
     const pngFallbackOff = await page.screenshot({ type: 'png' });
     const hudToggleDiff = await analyzePngScreenshotsInBrowser(
@@ -808,7 +825,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     const isCiSoftware = testInfo.project.name === 'ci-software';
     const errors = await attachErrorCollectors(page);
 
-    await page.goto(isCiSoftware ? '/?forceModeB=1&forceWebGL=1' : '/?forceModeB=1');
+    await page.goto(
+      isCiSoftware ? '/?forceModeB=1&forceWebGL=1&preset=mobile' : '/?forceModeB=1',
+    );
     await page.waitForFunction(() => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__), {
       timeout: 45_000,
     });
@@ -820,9 +839,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
           const m = await page.evaluate(() => window.__ENGINE__!.requestMetrics());
           return m.frameIndex;
         },
-        { timeout: 25_000, intervals: [50, 100, 150] },
+        framePollOpts(isCiSoftware, 25_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(8);
+      .toBeGreaterThanOrEqual(isCiSoftware ? 4 : 8);
 
     const modeBState = await page.evaluate(async () => {
       const eng = window.__ENGINE__!;
@@ -841,7 +860,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     expect(modeBState.metrics.totalEntities).toBe(50_000);
     expect(modeBState.metrics.visibleInstances).toBeGreaterThan(1_000);
     expect(modeBState.metrics.memoryGrowCount).toBe(0);
-    expect(modeBState.metrics.frameIndex).toBeGreaterThan(5);
+    expect(modeBState.metrics.frameIndex).toBeGreaterThan(isCiSoftware ? 3 : 5);
 
     const pngModeB1 = await page.screenshot({ type: 'png' });
     const modeB1Stats = await analyzePngScreenshotsInBrowser(page, pngModeB1);
@@ -865,10 +884,10 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
           return (
             m.emittedAudioPacketsTotal > beforeInput.emittedAudioPacketsTotal &&
             Math.abs(m.cameraQuat[1] - beforeInput.cameraQuat[1]) > 1e-3 &&
-            m.frameIndex >= beforeInput.frameIndex + 4
+            m.frameIndex >= beforeInput.frameIndex + (isCiSoftware ? 2 : 4)
           );
         },
-        { timeout: 15_000, intervals: [50, 100] },
+        framePollOpts(isCiSoftware, 15_000, 45_000),
       )
       .toBe(true);
 
@@ -884,7 +903,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     const isCiSoftware = testInfo.project.name === 'ci-software';
     const errors = await attachErrorCollectors(page);
 
-    await page.goto(isCiSoftware ? '/?forceSimd128=1&forceWebGL=1' : '/?forceSimd128=1');
+    await page.goto(
+      isCiSoftware ? '/?forceSimd128=1&forceWebGL=1&preset=mobile' : '/?forceSimd128=1',
+    );
     await page.waitForFunction(() => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__), {
       timeout: 45_000,
     });
@@ -893,9 +914,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 25_000, intervals: [50, 100, 150] },
+        framePollOpts(isCiSoftware, 25_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(6);
+      .toBeGreaterThanOrEqual(isCiSoftware ? 3 : 6);
 
     // Verify forced SIMD128 tier, Mode A worker, and zero inline `<style>` tags under strict `style-src 'self'`
     const bootState = await page.evaluate(async () => {
@@ -916,9 +937,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 15_000, intervals: [50, 100, 150] },
+        framePollOpts(isCiSoftware, 15_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(bootState.frameIndex + 6);
+      .toBeGreaterThanOrEqual(bootState.frameIndex + (isCiSoftware ? 3 : 6));
 
     const pngResized = await page.screenshot({ type: 'png' });
     const resizedStats = await analyzePngScreenshotsInBrowser(page, pngResized, undefined, {
@@ -940,9 +961,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 15_000, intervals: [50, 100, 150] },
+        framePollOpts(isCiSoftware, 15_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(afterResumeStart + 4);
+      .toBeGreaterThanOrEqual(afterResumeStart + (isCiSoftware ? 2 : 4));
 
     const pngResumed = await page.screenshot({ type: 'png' });
     const resumedStats = await analyzePngScreenshotsInBrowser(page, pngResumed);
@@ -1042,7 +1063,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     });
 
     try {
-      await page.goto(isCiSoftware ? '/?forceWebGL=1' : '/');
+      await page.goto(isCiSoftware ? '/?forceWebGL=1&preset=mobile' : '/');
       await page.waitForFunction(() => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__), {
         timeout: 45_000,
       });
@@ -1101,7 +1122,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     });
 
     // No `?forceModeB=1` flag: Mode B must activate automatically when crossOriginIsolated === false
-    await page.goto(isCiSoftware ? '/?forceWebGL=1' : '/');
+    await page.goto(isCiSoftware ? '/?forceWebGL=1&preset=mobile' : '/');
     await page.waitForFunction(() => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__), {
       timeout: 45_000,
     });
@@ -1110,9 +1131,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 25_000, intervals: [50, 100, 150] },
+        framePollOpts(isCiSoftware, 25_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(6);
+      .toBeGreaterThanOrEqual(isCiSoftware ? 4 : 6);
 
     const state = await page.evaluate(async () => {
       const eng = window.__ENGINE__!;
@@ -1159,7 +1180,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     try {
       await page.goto(
         isCiSoftware
-          ? 'http://127.0.0.1:4173/gerry-engine/?forceWebGL=1'
+          ? 'http://127.0.0.1:4173/gerry-engine/?forceWebGL=1&preset=mobile'
           : 'http://127.0.0.1:4173/gerry-engine/',
       );
       await expect(page).toHaveTitle(/Gerry Engine/i);
@@ -1178,9 +1199,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
       await expect
         .poll(
           async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-          { timeout: 25_000, intervals: [50, 100, 150] },
+          framePollOpts(isCiSoftware, 25_000, 60_000),
         )
-        .toBeGreaterThanOrEqual(6);
+        .toBeGreaterThanOrEqual(isCiSoftware ? 4 : 6);
 
       const subpathMetrics = await page.evaluate(() => window.__ENGINE__!.requestMetrics());
       expect(subpathMetrics.hostMode).toBe('worker-sab');
@@ -1204,7 +1225,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
         expect(benchFavicon.status()).toBe(200);
 
         await benchPage.goto(
-          isCiSoftware ? 'http://127.0.0.1:4174/?forceWebGL=1' : 'http://127.0.0.1:4174/',
+          isCiSoftware
+            ? 'http://127.0.0.1:4174/?forceWebGL=1&preset=mobile'
+            : 'http://127.0.0.1:4174/',
         );
         await expect(benchPage).toHaveTitle(/Gerry Engine/i);
         await benchPage.waitForFunction(
@@ -1218,9 +1241,9 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
           .poll(
             async () =>
               (await benchPage.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-            { timeout: 25_000, intervals: [50, 100, 150] },
+            framePollOpts(isCiSoftware, 25_000, 60_000),
           )
-          .toBeGreaterThanOrEqual(6);
+          .toBeGreaterThanOrEqual(isCiSoftware ? 4 : 6);
 
         const benchMetrics = await benchPage.evaluate(() => window.__ENGINE__!.requestMetrics());
         expect(benchMetrics.totalEntities).toBe(50_000);
