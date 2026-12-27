@@ -405,6 +405,65 @@ describe('@gerry-engine/cli', () => {
     expect(existsSync(join(projectRoot, '.gerry/verified.json'))).toBe(true);
   });
 
+  it('enforces CI attestation by default and permits unattested ensureWasm ONLY when GERRY_WASM_ALLOW_UNATTESTED === "1"', async () => {
+    const projectRoot = makeTempDir('gerry-cli-ci-attest-');
+    const dspBytes = makeSyntheticAbiWasm('dsp_abi_version', 0x00020000);
+    writeTestLockProject(projectRoot, { 'gerry_audio_dsp.wasm': dspBytes });
+    const cacheDir = join(projectRoot, 'node_modules/.cache/gerry-engine/wasm/0.2.0');
+    mkdirSync(cacheDir, { recursive: true });
+    writeFileSync(join(cacheDir, 'gerry_audio_dsp.wasm'), dspBytes);
+
+    const failSpawn = vi.fn(() => ({
+      status: 1,
+      stdout: '',
+      stderr: 'no attestation found for artifact',
+    }));
+
+    // Real user projects under CI=true MUST still fail without GERRY_WASM_ALLOW_UNATTESTED=1
+    await expect(
+      ensureWasm({
+        projectRoot,
+        env: { CI: 'true' },
+        spawnSync: failSpawn,
+        quiet: true,
+      }),
+    ).rejects.toThrow(/Sigstore attestation verification failed/i);
+    expect(failSpawn).toHaveBeenCalledTimes(1);
+
+    // Non-"1" truthy values must NOT bypass CI attestation
+    await expect(
+      ensureWasm({
+        projectRoot,
+        env: { CI: 'true', GERRY_WASM_ALLOW_UNATTESTED: 'true' },
+        spawnSync: failSpawn,
+        quiet: true,
+      }),
+    ).rejects.toThrow(/Sigstore attestation verification failed/i);
+    expect(failSpawn).toHaveBeenCalledTimes(2);
+
+    // Explicit opt-in GERRY_WASM_ALLOW_UNATTESTED === '1' skips gh attestation verify in ensureWasm
+    const allowed = await ensureWasm({
+      projectRoot,
+      env: { CI: 'true', GERRY_WASM_ALLOW_UNATTESTED: '1' },
+      spawnSync: failSpawn,
+      quiet: true,
+    });
+    expect(allowed.cacheHit).toBe(true);
+    expect(allowed.attested).toBe(false);
+    expect(failSpawn).toHaveBeenCalledTimes(2);
+    expect(existsSync(join(projectRoot, '.gerry/verified.json'))).toBe(false);
+
+    // Explicit verifyWasm({ attestation: true }) remains strict even if GERRY_WASM_ALLOW_UNATTESTED === '1'
+    await expect(
+      verifyWasm({
+        projectRoot,
+        env: { GERRY_WASM_ALLOW_UNATTESTED: '1' },
+        attestation: true,
+        spawnSync: failSpawn,
+      }),
+    ).rejects.toThrow(/Sigstore attestation verification failed/i);
+  });
+
   it('runs gerry doctor (Node, headers, lock parity, ABI export) and gerry upgrade', async () => {
     const projectRoot = makeTempDir('gerry-cli-doctor-');
     const simBytes = makeSyntheticAbiWasm('sim_abi_version', 0x00020000);

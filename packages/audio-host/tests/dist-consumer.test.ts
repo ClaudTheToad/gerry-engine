@@ -19,6 +19,9 @@ describe('Published dist/ Standard ESM & Vite 8 Consumer Integration', () => {
     expect(indexJs).toContain('gerry_audio_dsp.lite.wasm');
     expect(workletJs).not.toContain('AudioContext');
     expect(workletJs).not.toContain('?worker&url');
+    expect(workletJs).not.toContain('./chunks/');
+    expect(workletJs).not.toMatch(/(?:^|[;\n])\s*import\s*(?:[\w*{]|["'])/);
+    expect(existsSync(resolve(HOST_DIST, 'chunks'))).toBe(false);
     expect(existsSync(resolve(HOST_DIST, 'gerry_audio_dsp.wasm'))).toBe(true);
     expect(existsSync(resolve(HOST_DIST, 'gerry_audio_dsp.lite.wasm'))).toBe(true);
 
@@ -106,7 +109,11 @@ describe('Published dist/ Standard ESM & Vite 8 Consumer Integration', () => {
       const assetFiles = readdirSync(assetsDir);
       expect(assetFiles.some((f) => f.endsWith('.js'))).toBe(true);
       expect(assetFiles.some((f) => f.includes('gerry_audio_dsp') && f.endsWith('.wasm'))).toBe(true);
-      expect(assetFiles.some((f) => f.includes('worklet-entry') && f.endsWith('.js'))).toBe(true);
+      const workletAsset = assetFiles.find((f) => f.includes('worklet-entry') && f.endsWith('.js'));
+      expect(workletAsset).toBeDefined();
+      const copiedWorklet = readFileSync(join(assetsDir, workletAsset!), 'utf8');
+      expect(copiedWorklet).not.toContain('./chunks/');
+      expect(copiedWorklet).not.toMatch(/(?:^|[;\n])\s*import\s*(?:[\w*{]|["'])/);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

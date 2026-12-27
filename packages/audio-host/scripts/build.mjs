@@ -12,31 +12,75 @@ const require = createRequire(import.meta.url);
 const rolldownPath = createRequire(import.meta.resolve('vite')).resolve('rolldown');
 const { rolldown } = await import(`file://${rolldownPath.replace(/\\/g, '/')}`);
 
+function parseCliWasmDir(argv) {
+  let wasmDirArg = '';
+  for (let i = 0; i < argv.length; i++) {
+    const raw = argv[i];
+    if (raw === '--wasm-dir') {
+      wasmDirArg = argv[i + 1] ?? '';
+      i++;
+    } else if (raw.startsWith('--wasm-dir=')) {
+      wasmDirArg = raw.slice('--wasm-dir='.length);
+    }
+  }
+  const resolved = wasmDirArg || process.env.GERRY_WASM_DIR?.trim() || 'packages/abi/wasm';
+  return resolve(repoRoot, resolved);
+}
+
 function locateCargoTargetDir() {
-  if (process.env.CARGO_TARGET_DIR) {
-    return process.env.CARGO_TARGET_DIR;
+  const envTarget = process.env.CARGO_TARGET_DIR?.trim();
+  if (envTarget) {
+    return resolve(repoRoot, envTarget);
   }
   const configToml = resolve(repoRoot, '.cargo/config.toml');
   if (existsSync(configToml)) {
     const m = readFileSync(configToml, 'utf8').match(/target-dir\s*=\s*"([^"]+)"/);
-    if (m?.[1]) return m[1];
+    if (m?.[1]) return resolve(repoRoot, m[1]);
   }
-  return 'C:\\.cargo-target';
+  try {
+    const metadataRaw = execFileSync('cargo', ['metadata', '--format-version', '1', '--no-deps'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    });
+    const metadata = JSON.parse(metadataRaw);
+    if (typeof metadata?.target_directory === 'string' && metadata.target_directory.length > 0) {
+      return metadata.target_directory;
+    }
+  } catch {
+    // Fall through if cargo is unavailable
+  }
+  if (process.platform === 'win32' && existsSync('C:\\.cargo-target')) {
+    return 'C:\\.cargo-target';
+  }
+  return resolve(repoRoot, 'target');
 }
 
-function buildWasmVariants() {
+function buildWasmVariants(wasmDir) {
   mkdirSync(distDir, { recursive: true });
-  const fullSrc = resolve(repoRoot, 'packages/abi/wasm/gerry_audio_dsp.wasm');
-  if (!existsSync(fullSrc)) {
+  const defaultWasmDir = resolve(repoRoot, 'packages/abi/wasm');
+  const fullSrc = resolve(wasmDir, 'gerry_audio_dsp.wasm');
+  const liteSrc = resolve(wasmDir, 'gerry_audio_dsp.lite.wasm');
+
+  if ((!existsSync(fullSrc) || !existsSync(liteSrc)) && wasmDir === defaultWasmDir) {
     execFileSync(
       'cargo',
       ['run', '--locked', '-p', 'xtask', '--', 'build-wasm', '--package=gerry-audio-dsp'],
       { cwd: repoRoot, stdio: 'inherit' },
     );
   }
+
+  if (!existsSync(fullSrc)) {
+    throw new Error(`Missing compiled audio DSP Wasm binary at '${fullSrc}'.`);
+  }
   copyFileSync(fullSrc, resolve(distDir, 'gerry_audio_dsp.wasm'));
 
-  // Build lite 16 MiB slab / 20 MiB (320-page) fixed-memory Wasm variant
+  const distLite = resolve(distDir, 'gerry_audio_dsp.lite.wasm');
+  if (existsSync(liteSrc)) {
+    copyFileSync(liteSrc, distLite);
+    return;
+  }
+
+  // Fallback for custom --wasm-dir that provides only gerry_audio_dsp.wasm
   const rustflags = [
     '-Ctarget-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals',
     '-Clink-arg=--initial-memory=20971520',
@@ -66,7 +110,6 @@ function buildWasmVariants() {
 
   const cargoTarget = locateCargoTargetDir();
   const rawLite = resolve(cargoTarget, 'wasm32-unknown-unknown/release/gerry_audio_dsp.wasm');
-  const distLite = resolve(distDir, 'gerry_audio_dsp.lite.wasm');
   const wasmOptBin = resolve(repoRoot, 'node_modules/binaryen/bin/wasm-opt');
   if (existsSync(wasmOptBin)) {
     execFileSync(
@@ -87,6 +130,8 @@ function buildWasmVariants() {
         '--enable-mutable-globals',
         '--enable-simd',
         '--strip-debug',
+        '--strip-producers',
+        '--strip-target-features',
       ],
       { cwd: repoRoot, stdio: 'inherit' },
     );
@@ -112,11 +157,13 @@ const audioHostDistUrlsPlugin = {
   },
 };
 
+const wasmDir = parseCliWasmDir(process.argv.slice(2));
+
 rmSync(distDir, { recursive: true, force: true });
 rmSync(resolve(pkgDir, 'tsconfig.tsbuildinfo'), { force: true });
 mkdirSync(distDir, { recursive: true });
 
-buildWasmVariants();
+buildWasmVariants(wasmDir);
 
 // Build TypeScript declaration files first
 const tscJs = require.resolve('typescript/bin/tsc');
@@ -125,10 +172,28 @@ execFileSync('node', [tscJs, '-p', resolve(pkgDir, 'tsconfig.json'), '--emitDecl
   stdio: 'inherit',
 });
 
-// Build minified standard ESM entries (`index.js` + `worklet-entry.js`) with zero Vite `?worker&url`
-const bundle = await rolldown({
+// Build minified standard ESM entries (`index.js` + self-contained `worklet-entry.js`) with zero Vite `?worker&url`
+const indexBundle = await rolldown({
   input: {
     index: resolve(pkgDir, 'src/index.ts'),
+  },
+  platform: 'browser',
+  plugins: [audioHostDistUrlsPlugin],
+  treeshake: true,
+});
+
+await indexBundle.write({
+  dir: distDir,
+  format: 'esm',
+  minify: true,
+  entryFileNames: '[name].js',
+  sourcemap: false,
+});
+await indexBundle.close();
+
+// Bundle worklet-entry.js completely standalone (no ./chunks/ imports) so Vite consumers never 404 chunks
+const workletBundle = await rolldown({
+  input: {
     'worklet-entry': resolve(pkgDir, 'src/worklet-entry.ts'),
   },
   platform: 'browser',
@@ -136,21 +201,24 @@ const bundle = await rolldown({
   treeshake: true,
 });
 
-await bundle.write({
+await workletBundle.write({
   dir: distDir,
   format: 'esm',
   minify: true,
   entryFileNames: '[name].js',
-  chunkFileNames: 'chunks/[name]-[hash].js',
+  codeSplitting: false,
   sourcemap: false,
 });
-await bundle.close();
+await workletBundle.close();
 
-// Fail build loudly if any dist JS artifact contains `?worker&url`
+// Fail build loudly if any dist JS artifact contains `?worker&url` or split worklet chunks
 const distIndex = readFileSync(resolve(distDir, 'index.js'), 'utf8');
 const distWorklet = readFileSync(resolve(distDir, 'worklet-entry.js'), 'utf8');
 if (distIndex.includes('worker&url') || distWorklet.includes('worker&url')) {
   throw new Error('Built dist/ contains disallowed Vite ?worker&url query');
+}
+if (distWorklet.includes('./chunks/') || /(?:^|[;\n])\s*import\s*(?:[\w*{]|["'])/.test(distWorklet)) {
+  throw new Error('Built dist/worklet-entry.js must be self-contained without chunk imports');
 }
 
 // Keep a copy of compiled wasm-loader signature check

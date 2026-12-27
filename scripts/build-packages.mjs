@@ -11,7 +11,7 @@
  * - Optionally copies `LICENSE-MIT`, `LICENSE-APACHE`, `THIRD_PARTY_NOTICES.md` (`--copy-notices`).
  *
  * Usage:
- *   node scripts/build-packages.mjs [--packages pkg1,pkg2] [--all] [--copy-notices] [--no-minify] [--no-dts]
+ *   node scripts/build-packages.mjs [--packages pkg1,pkg2] [--wasm-dir <dir>] [--all] [--copy-notices] [--no-minify] [--no-dts]
  */
 import { spawnSync } from 'node:child_process';
 import {
@@ -313,6 +313,12 @@ export function assertCleanDistOutput(distDir) {
         if (text.includes('data:application/wasm;base64,')) {
           throw new Error(`Forbidden base64-inlined Wasm found in built dist file '${abs}'.`);
         }
+        if (
+          entry.name === 'worklet-entry.js' &&
+          (text.includes('./chunks/') || /(?:^|[;\n])\s*import\s*(?:[\w*{]|["'])/.test(text))
+        ) {
+          throw new Error(`Built dist/worklet-entry.js '${abs}' must be self-contained without chunk imports.`);
+        }
       }
     }
   }
@@ -331,6 +337,7 @@ export function copyNoticesToPackage(repoRoot, pkgDir) {
 export async function buildPackages({
   repoRoot = DEFAULT_REPO_ROOT,
   packageNames = null,
+  wasmDir = null,
   includePrivate = false,
   copyNotices = false,
   minify = true,
@@ -340,6 +347,10 @@ export async function buildPackages({
   if (!existsSync(packagesDir)) {
     throw new Error(`Missing packages directory at '${packagesDir}'.`);
   }
+  const resolvedWasmDir = resolve(
+    repoRoot,
+    wasmDir || process.env.GERRY_WASM_DIR?.trim() || 'packages/abi/wasm',
+  );
 
   const allDirs = readdirSync(packagesDir, { withFileTypes: true })
     .filter((e) => e.isDirectory() && existsSync(resolve(packagesDir, e.name, 'package.json')))
@@ -404,37 +415,64 @@ export async function buildPackages({
     mkdirSync(distDir, { recursive: true });
 
     let copiedBasisWasm = false;
-    const bundle = await rolldown({
-      input: inputs,
-      external: collectPackageExternals(pkgJson),
-      plugins: [
-        createStandardEsmRewritePlugin({
-          pkgDir,
-          repoRoot,
-          onBasisWasmUsed: () => {
-            if (!copiedBasisWasm) {
-              const wasmSrc = resolveThreeBasisWasm(repoRoot);
-              if (!wasmSrc) {
-                throw new Error(
-                  `Package '${pkgJson.name}' imports basis_transcoder.wasm?url, but Three.js basis_transcoder.wasm was not found.`,
-                );
-              }
-              copyFileSync(wasmSrc, resolve(distDir, 'basis_transcoder.wasm'));
-              copiedBasisWasm = true;
-            }
-          },
-        }),
-      ],
+    const sharedRewritePlugin = createStandardEsmRewritePlugin({
+      pkgDir,
+      repoRoot,
+      onBasisWasmUsed: () => {
+        if (!copiedBasisWasm) {
+          const wasmSrc = resolveThreeBasisWasm(repoRoot);
+          if (!wasmSrc) {
+            throw new Error(
+              `Package '${pkgJson.name}' imports basis_transcoder.wasm?url, but Three.js basis_transcoder.wasm was not found.`,
+            );
+          }
+          copyFileSync(wasmSrc, resolve(distDir, 'basis_transcoder.wasm'));
+          copiedBasisWasm = true;
+        }
+      },
     });
-    await bundle.write({
-      dir: distDir,
-      format: 'es',
-      entryFileNames: '[name].js',
-      chunkFileNames: 'chunks/[name]-[hash].js',
-      minify,
-      sourcemap: true,
-    });
-    await bundle.close();
+    const externals = collectPackageExternals(pkgJson);
+
+    // Bundle `worklet-entry` standalone so Vite consumers referencing `./worklet-entry.js` never 404 chunks
+    const mainInputs = { ...inputs };
+    const workletEntryInput = mainInputs['worklet-entry'];
+    if (workletEntryInput) {
+      delete mainInputs['worklet-entry'];
+    }
+
+    if (Object.keys(mainInputs).length > 0) {
+      const bundle = await rolldown({
+        input: mainInputs,
+        external: externals,
+        plugins: [sharedRewritePlugin],
+      });
+      await bundle.write({
+        dir: distDir,
+        format: 'es',
+        entryFileNames: '[name].js',
+        chunkFileNames: 'chunks/[name]-[hash].js',
+        minify,
+        sourcemap: true,
+      });
+      await bundle.close();
+    }
+
+    if (workletEntryInput) {
+      const workletBundle = await rolldown({
+        input: { 'worklet-entry': workletEntryInput },
+        external: externals,
+        plugins: [sharedRewritePlugin],
+      });
+      await workletBundle.write({
+        dir: distDir,
+        format: 'es',
+        entryFileNames: '[name].js',
+        codeSplitting: false,
+        minify,
+        sourcemap: true,
+      });
+      await workletBundle.close();
+    }
 
     // Ensure bin entrypoints start with a Node shebang
     const effectiveBin = pkgJson.publishConfig?.bin ?? pkgJson.bin;
@@ -453,20 +491,24 @@ export async function buildPackages({
 
     // Ensure audio-host dist includes canonical gerry_audio_dsp.wasm & gerry_audio_dsp.lite.wasm
     if (dirName === 'audio-host') {
-      const fullAudioWasm = resolve(repoRoot, 'packages/abi/wasm/gerry_audio_dsp.wasm');
+      const fullAudioWasm = resolve(resolvedWasmDir, 'gerry_audio_dsp.wasm');
+      const liteAudioWasm = resolve(resolvedWasmDir, 'gerry_audio_dsp.lite.wasm');
       if (existsSync(fullAudioWasm)) {
         copyFileSync(fullAudioWasm, resolve(distDir, 'gerry_audio_dsp.wasm'));
       }
       const dstLite = resolve(distDir, 'gerry_audio_dsp.lite.wasm');
-      if (stashedAudioHostLiteWasm) {
+      if (existsSync(liteAudioWasm)) {
+        copyFileSync(liteAudioWasm, dstLite);
+      } else if (stashedAudioHostLiteWasm && !wasmDir) {
         writeFileSync(dstLite, stashedAudioHostLiteWasm);
       } else if (!existsSync(dstLite)) {
         const audioHostBuildScript = resolve(pkgDir, 'scripts/build.mjs');
         if (existsSync(audioHostBuildScript)) {
-          const buildRes = spawnSync(process.execPath, [audioHostBuildScript], {
-            cwd: repoRoot,
-            encoding: 'utf8',
-          });
+          const buildRes = spawnSync(
+            process.execPath,
+            [audioHostBuildScript, '--wasm-dir', resolvedWasmDir],
+            { cwd: repoRoot, encoding: 'utf8' },
+          );
           if (buildRes.status !== 0 && existsSync(fullAudioWasm) && !existsSync(dstLite)) {
             throw new Error(
               `Failed to build audio-host lite wasm via '${audioHostBuildScript}':\n${buildRes.stderr || buildRes.stdout}`,
@@ -493,6 +535,7 @@ export function parseArgs(argv) {
   const opts = {
     root: DEFAULT_REPO_ROOT,
     packages: [],
+    wasmDir: '',
     includePrivate: false,
     copyNotices: false,
     minify: true,
@@ -511,6 +554,10 @@ export function parseArgs(argv) {
       const val = raw.includes('=') ? raw.slice(raw.indexOf('=') + 1) : argv[++i];
       if (!val) throw new Error('Missing value for --root');
       opts.root = resolve(val);
+    } else if (raw === '--wasm-dir' || raw.startsWith('--wasm-dir=')) {
+      const val = raw.includes('=') ? raw.slice(raw.indexOf('=') + 1) : argv[++i];
+      if (!val) throw new Error('Missing value for --wasm-dir');
+      opts.wasmDir = val;
     } else if (raw === '--packages' || raw.startsWith('--packages=')) {
       const val = raw.includes('=') ? raw.slice(raw.indexOf('=') + 1) : argv[++i];
       if (!val) throw new Error('Missing value for --packages');
@@ -533,13 +580,14 @@ if (isMain) {
     const opts = parseArgs(process.argv.slice(2));
     if (opts.help) {
       console.log(
-        'Usage: node scripts/build-packages.mjs [--packages a,b] [--all] [--copy-notices] [--no-minify] [--no-dts]',
+        'Usage: node scripts/build-packages.mjs [--packages a,b] [--wasm-dir <dir>] [--all] [--copy-notices] [--no-minify] [--no-dts]',
       );
       process.exit(0);
     }
     const built = await buildPackages({
       repoRoot: opts.root,
       packageNames: opts.packages.length > 0 ? opts.packages : null,
+      wasmDir: opts.wasmDir || null,
       includePrivate: opts.includePrivate,
       copyNotices: opts.copyNotices,
       minify: opts.minify,

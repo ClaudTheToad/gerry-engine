@@ -455,7 +455,9 @@ export async function ensureWasm(options = {}) {
       isTruthyFlag(env.GERRY_STRICT) ||
       isTruthyFlag(env.CI),
   );
-  const allowUnattested = Boolean(options.allowUnattested);
+  const allowUnattested = Boolean(
+    options.allowUnattested || env.GERRY_WASM_ALLOW_UNATTESTED === '1',
+  );
   const requireAttestation = Boolean(options.attestation || (strict && !allowUnattested));
   const forceDownload = Boolean(options.force);
   const quiet = Boolean(options.quiet);

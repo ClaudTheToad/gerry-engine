@@ -13,7 +13,10 @@ export interface VerifyPackagesReport {
 
 export function verifySinglePackage(
   pkgDir: string,
-  options?: { readonly allowMissingNotices?: boolean },
+  options?: {
+    readonly allowMissingNotices?: boolean;
+    readonly allowMissingDist?: boolean;
+  },
 ): PackageVerificationResult;
 
 export function verifyPackages(options?: {
@@ -21,6 +24,7 @@ export function verifyPackages(options?: {
   readonly packageNames?: readonly string[] | null;
   readonly includePrivate?: boolean;
   readonly allowMissingNotices?: boolean;
+  readonly allowMissingDist?: boolean;
 }): VerifyPackagesReport;
 
 export function parseArgs(argv: readonly string[]): {
@@ -28,6 +32,7 @@ export function parseArgs(argv: readonly string[]): {
   packages: string[];
   includePrivate: boolean;
   allowMissingNotices: boolean;
+  allowMissingDist: boolean;
   json: boolean;
   help: boolean;
 };

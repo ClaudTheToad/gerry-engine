@@ -116,6 +116,47 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
     const badRes = verifySinglePackage(tmpPkg);
     expect(badRes.ok).toBe(false);
     expect(badRes.errors.length).toBeGreaterThan(3);
+
+    // Pre-build --allow-missing-dist skips ./dist/* existence checks while validating metadata & non-dist paths
+    const cleanCheckoutReport = verifyPackages({
+      repoRoot: REPO_ROOT,
+      allowMissingNotices: true,
+      allowMissingDist: true,
+    });
+    expect(cleanCheckoutReport.ok).toBe(true);
+
+    const prebuildPkg = makeTempDir('gerry-prebuild-pkg-');
+    mkdirSync(join(prebuildPkg, 'src'), { recursive: true });
+    writeFileSync(
+      join(prebuildPkg, 'package.json'),
+      JSON.stringify({
+        name: '@gerry-engine/test-prebuild',
+        type: 'module',
+        license: 'Apache-2.0 OR MIT',
+        repository: {
+          type: 'git',
+          url: 'https://github.com/alexandrecoutu82-source/gerry-engine.git',
+        },
+        main: './src/index.ts',
+        types: './src/index.ts',
+        exports: { '.': './src/index.ts' },
+        publishConfig: {
+          access: 'public',
+          provenance: true,
+          main: './dist/index.js',
+          types: './dist/index.d.ts',
+          exports: { '.': { types: './dist/index.d.ts', import: './dist/index.js' } },
+        },
+        files: ['dist', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES.md'],
+      }),
+      'utf8',
+    );
+    expect(verifySinglePackage(prebuildPkg, { allowMissingNotices: true, allowMissingDist: false }).ok).toBe(
+      false,
+    );
+    expect(verifySinglePackage(prebuildPkg, { allowMissingNotices: true, allowMissingDist: true }).ok).toBe(
+      true,
+    );
   });
 
   it('measures sizes and updates/checks generated claims markers', () => {

@@ -7,7 +7,7 @@
  * - Zero `postinstall` scripts and zero `?worker&url` / base64 Wasm inside `dist/`
  *
  * Usage:
- *   node scripts/verify-packages.mjs [--packages a,b] [--all] [--allow-missing-notices] [--json]
+ *   node scripts/verify-packages.mjs [--packages a,b] [--all] [--allow-missing-notices] [--allow-missing-dist] [--json]
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -32,6 +32,12 @@ function extractExportTargets(exportsField, acc = []) {
     }
   }
   return acc;
+}
+
+function isDistRelativeTarget(target) {
+  if (typeof target !== 'string') return false;
+  const normalized = target.replace(/^\.\//, '');
+  return normalized === 'dist' || normalized.startsWith('dist/');
 }
 
 export function verifySinglePackage(pkgDir, options = {}) {
@@ -77,11 +83,15 @@ export function verifySinglePackage(pkgDir, options = {}) {
   const effectiveMain = pkg.publishConfig?.main ?? pkg.main;
   const effectiveTypes = pkg.publishConfig?.types ?? pkg.types;
 
+  const allowMissingDist = Boolean(options.allowMissingDist);
+  const shouldRequireTargetOnDisk = (target) => !allowMissingDist || !isDistRelativeTarget(target);
+
   if (!effectiveExports || typeof effectiveExports !== 'object' || !effectiveExports['.']) {
     errors.push('Missing "exports" map with "." entry.');
   } else {
     const targets = extractExportTargets(effectiveExports);
     for (const target of targets) {
+      if (!shouldRequireTargetOnDisk(target)) continue;
       const absTarget = resolve(pkgDir, target);
       if (!existsSync(absTarget)) {
         errors.push(`Export target '${target}' does not exist on disk.`);
@@ -91,17 +101,17 @@ export function verifySinglePackage(pkgDir, options = {}) {
 
   if (!effectiveTypes || typeof effectiveTypes !== 'string') {
     errors.push('Missing "types" declaration entrypoint.');
-  } else if (!existsSync(resolve(pkgDir, effectiveTypes))) {
+  } else if (shouldRequireTargetOnDisk(effectiveTypes) && !existsSync(resolve(pkgDir, effectiveTypes))) {
     errors.push(`Types file '${effectiveTypes}' does not exist on disk.`);
   }
 
-  if (effectiveMain && !existsSync(resolve(pkgDir, effectiveMain))) {
+  if (effectiveMain && shouldRequireTargetOnDisk(effectiveMain) && !existsSync(resolve(pkgDir, effectiveMain))) {
     errors.push(`Main entrypoint '${effectiveMain}' does not exist on disk.`);
   }
 
   if (pkg.bin && typeof pkg.bin === 'object') {
     for (const [binName, binPath] of Object.entries(pkg.bin)) {
-      if (!existsSync(resolve(pkgDir, binPath))) {
+      if (shouldRequireTargetOnDisk(binPath) && !existsSync(resolve(pkgDir, binPath))) {
         errors.push(`Bin '${binName}' target '${binPath}' does not exist on disk.`);
       }
     }
@@ -140,6 +150,7 @@ export function verifyPackages({
   packageNames = null,
   includePrivate = false,
   allowMissingNotices = false,
+  allowMissingDist = false,
 } = {}) {
   const packagesDir = resolve(repoRoot, 'packages');
   const results = [];
@@ -161,7 +172,7 @@ export function verifyPackages({
       continue;
     }
 
-    results.push(verifySinglePackage(pkgDir, { allowMissingNotices }));
+    results.push(verifySinglePackage(pkgDir, { allowMissingNotices, allowMissingDist }));
   }
 
   const ok = results.every((r) => r.ok);
@@ -174,6 +185,7 @@ export function parseArgs(argv) {
     packages: [],
     includePrivate: false,
     allowMissingNotices: false,
+    allowMissingDist: false,
     json: false,
     help: false,
   };
@@ -183,6 +195,7 @@ export function parseArgs(argv) {
     if (raw === '--help' || raw === '-h') opts.help = true;
     else if (raw === '--all' || raw === '--include-private') opts.includePrivate = true;
     else if (raw === '--allow-missing-notices') opts.allowMissingNotices = true;
+    else if (raw === '--allow-missing-dist') opts.allowMissingDist = true;
     else if (raw === '--json') opts.json = true;
     else if (raw === '--root' || raw.startsWith('--root=')) {
       const val = raw.includes('=') ? raw.slice(raw.indexOf('=') + 1) : argv[++i];
@@ -210,7 +223,7 @@ if (isMain) {
     const opts = parseArgs(process.argv.slice(2));
     if (opts.help) {
       console.log(
-        'Usage: node scripts/verify-packages.mjs [--packages a,b] [--all] [--allow-missing-notices] [--json]',
+        'Usage: node scripts/verify-packages.mjs [--packages a,b] [--all] [--allow-missing-notices] [--allow-missing-dist] [--json]',
       );
       process.exit(0);
     }
@@ -219,6 +232,7 @@ if (isMain) {
       packageNames: opts.packages.length > 0 ? opts.packages : null,
       includePrivate: opts.includePrivate,
       allowMissingNotices: opts.allowMissingNotices,
+      allowMissingDist: opts.allowMissingDist,
     });
     if (opts.json) {
       console.log(JSON.stringify(report, null, 2));

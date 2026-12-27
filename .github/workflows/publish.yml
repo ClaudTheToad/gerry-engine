@@ -97,6 +97,7 @@ jobs:
 
           for artifact in \
             ${WASM_FILES} \
+            gerry_audio_dsp.lite.wasm \
             "gerry-engine-wasm-${TAG}.tar.gz" \
             "gerry-engine-sandbox-${TAG}.tar.gz" \
             "gerry-engine-template-${TAG}.tar.gz" \
@@ -231,7 +232,7 @@ jobs:
             --wasm-dir release-dist \
             --release-dir release-dist \
             --sync-cli
-          node scripts/build-packages.mjs --copy-notices
+          node scripts/build-packages.mjs --wasm-dir release-dist --copy-notices
           node scripts/verify-packages.mjs
 
       - name: Dry-run npm pack when workflow_dispatch dry_run=true

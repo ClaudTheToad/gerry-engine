@@ -190,9 +190,10 @@ jobs:
           VITE_BASE_PATH: "./"
         run: |
           pnpm typecheck
+          node scripts/build-packages.mjs --copy-notices
+          node scripts/verify-packages.mjs
           pnpm test:ts
           pnpm cook:asset --self-test
-          node scripts/verify-packages.mjs --allow-missing-notices
           pnpm --filter @gerry-engine/sandbox build
           test -f apps/sandbox/dist/favicon.svg
           test -f apps/sandbox/dist/manifest.webmanifest
@@ -212,6 +213,8 @@ jobs:
             cp "packages/abi/wasm/${wasm}" release-dist/
             cp "packages/abi/wasm/${wasm}" stage-wasm/
           done
+          cp "packages/abi/wasm/gerry_audio_dsp.lite.wasm" release-dist/
+          cp "packages/abi/wasm/gerry_audio_dsp.lite.wasm" stage-wasm/
           cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md stage-wasm/
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -I 'gzip -n' -cf "release-dist/gerry-engine-wasm-${VERSION}.tar.gz" -C stage-wasm .
@@ -240,6 +243,7 @@ jobs:
             cd release-dist
             sha256sum \
               ${WASM_FILES} \
+              gerry_audio_dsp.lite.wasm \
               "gerry-engine-wasm-${VERSION}.tar.gz" \
               "gerry-engine-sandbox-${VERSION}.tar.gz" \
               "gerry-engine-template-${VERSION}.tar.gz" \
@@ -332,6 +336,7 @@ jobs:
             ASSET_PATHS+=("release-dist/${wasm}")
           done
           ASSET_PATHS+=(
+            "release-dist/gerry_audio_dsp.lite.wasm"
             "release-dist/gerry-engine-wasm-${VERSION}.tar.gz"
             "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz"
             "release-dist/gerry-engine-template-${VERSION}.tar.gz"

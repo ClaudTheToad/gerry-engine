@@ -1,6 +1,7 @@
 export interface BuildPackagesOptions {
   readonly repoRoot?: string;
   readonly packageNames?: readonly string[] | null;
+  readonly wasmDir?: string | null;
   readonly includePrivate?: boolean;
   readonly copyNotices?: boolean;
   readonly minify?: boolean;
@@ -32,6 +33,7 @@ export function buildPackages(options?: BuildPackagesOptions): Promise<BuiltPack
 export function parseArgs(argv: readonly string[]): {
   root: string;
   packages: string[];
+  wasmDir: string;
   includePrivate: boolean;
   copyNotices: boolean;
   minify: boolean;

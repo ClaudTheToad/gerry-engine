@@ -46,7 +46,7 @@ jobs:
         run: pnpm configure:repo --check
 
       - name: Verify publishable npm package manifests
-        run: node scripts/verify-packages.mjs --allow-missing-notices
+        run: node scripts/verify-packages.mjs --allow-missing-notices --allow-missing-dist
 
   rust-wasm:
     name: Rust Lint, Test Matrix & Wasm Build
@@ -234,13 +234,13 @@ jobs:
       - name: Typecheck all TypeScript packages & apps
         run: pnpm typecheck
 
-      - name: Run Vitest suites (Engine, CLI, Vite Plugin, Template, Scripts & Tooling)
-        run: pnpm test:ts
-
       - name: Verify publishable package ESM dist build & manifest hygiene
         run: |
           node scripts/build-packages.mjs --copy-notices
           node scripts/verify-packages.mjs
+
+      - name: Run Vitest suites (Engine, CLI, Vite Plugin, Template, Scripts & Tooling)
+        run: pnpm test:ts
 
       - name: Run offline asset-cooker meshopt self-test
         run: pnpm cook:asset --self-test
@@ -320,6 +320,11 @@ jobs:
 
       - name: Typecheck all TypeScript packages & apps
         run: pnpm typecheck
+
+      - name: Build and verify publishable ESM packages
+        run: |
+          node scripts/build-packages.mjs --copy-notices
+          node scripts/verify-packages.mjs
 
       - name: Run Vitest suites (including Wasm DSP Gate 0.4)
         run: pnpm test:ts
@@ -470,6 +475,8 @@ jobs:
         run: pnpm exec playwright install-deps chromium
 
       - name: Publish workspace packages to local Verdaccio and run scaffold + typecheck + build + smoke E2E
+        env:
+          GERRY_WASM_ALLOW_UNATTESTED: "1"
         run: |
           set -euo pipefail
           VERDACCIO_DIR="${RUNNER_TEMP}/verdaccio"

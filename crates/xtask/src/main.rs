@@ -254,6 +254,7 @@ struct WasmArtifactSpec<'a> {
     package: &'a str,
     lib_filename: &'a str,
     output_filename: &'a str,
+    no_default_features: bool,
     extra_features: &'a [&'a str],
     target_features: &'a str,
     memory_pages: u32,
@@ -401,6 +402,7 @@ fn run_build_wasm(
             package: "gerry-sim",
             lib_filename: "gerry_sim.wasm",
             output_filename: "gerry_sim_simd128.wasm",
+            no_default_features: false,
             extra_features: &[],
             target_features:
                 "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals",
@@ -416,6 +418,7 @@ fn run_build_wasm(
             package: "gerry-sim",
             lib_filename: "gerry_sim.wasm",
             output_filename: "gerry_sim_relaxed.wasm",
+            no_default_features: false,
             extra_features: &["relaxed-simd"],
             target_features:
                 "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals",
@@ -431,11 +434,28 @@ fn run_build_wasm(
             package: "gerry-audio-dsp",
             lib_filename: "gerry_audio_dsp.wasm",
             output_filename: "gerry_audio_dsp.wasm",
+            no_default_features: false,
             extra_features: &[],
             target_features:
                 "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals",
             memory_pages: AUDIO_WASM_MEMORY_PAGES,
             memory_bytes: AUDIO_WASM_MEMORY_BYTES,
+            max_data_bytes: MAX_DSP_DATA_BYTES,
+            max_func_body_bytes: None,
+            required_exports: &["dsp_abi_version"],
+            relaxed_simd: false,
+            supports_deterministic: false,
+        },
+        WasmArtifactSpec {
+            package: "gerry-audio-dsp",
+            lib_filename: "gerry_audio_dsp.wasm",
+            output_filename: "gerry_audio_dsp.lite.wasm",
+            no_default_features: true,
+            extra_features: &["c-abi", "slab-mib-16"],
+            target_features:
+                "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals",
+            memory_pages: 320,
+            memory_bytes: 320 * 65_536,
             max_data_bytes: MAX_DSP_DATA_BYTES,
             max_func_body_bytes: None,
             required_exports: &["dsp_abi_version"],
@@ -545,6 +565,10 @@ fn run_build_wasm(
         // is verified on BOTH the pre-opt and post-opt binaries before final metadata stripping.
         if spec.relaxed_simd {
             cmd.arg("--config").arg("profile.release.strip=\"none\"");
+        }
+
+        if spec.no_default_features {
+            cmd.arg("--no-default-features");
         }
 
         if !features.is_empty() {
@@ -2749,6 +2773,28 @@ mod tests {
             panic!(
                 "XTASK_REQUIRE_WASM_BINARIES=1 set, but {} is missing",
                 dsp_path.display()
+            );
+        }
+        let dsp_lite_path = wasm_dir.join("gerry_audio_dsp.lite.wasm");
+        if dsp_lite_path.is_file() {
+            let bytes = fs::read(&dsp_lite_path).expect("read gerry_audio_dsp.lite.wasm");
+            let summary = verify_wasm_binary(
+                "gerry_audio_dsp.lite.wasm",
+                &bytes,
+                320,
+                MAX_DSP_DATA_BYTES,
+                None,
+                &["dsp_abi_version"],
+                RelaxedSimdPolicy::ForbidAll,
+                &[],
+            )
+            .expect("gerry_audio_dsp.lite.wasm must parse with 0 relaxed-simd opcodes");
+            assert_eq!(summary.relaxed_simd_op_count, 0);
+            assert!(summary.function_count >= 10);
+        } else if require_bins {
+            panic!(
+                "XTASK_REQUIRE_WASM_BINARIES=1 set, but {} is missing",
+                dsp_lite_path.display()
             );
         }
     }
