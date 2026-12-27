@@ -1,0 +1,50 @@
+{
+  "name": "@gerry-engine/audio-pack",
+  "version": "0.2.0",
+  "license": "Apache-2.0 OR MIT",
+  "description": "Zero-dependency Node CLI & library to pack WAV audio assets into 4:1 IMA-ADPCM .gab soundbanks matching @gerry-engine/audio & gerry-audio-dsp.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git",
+    "directory": "packages/audio-pack"
+  },
+  "homepage": "https://alexandrecoutu82-source.github.io/gerry-engine/",
+  "bugs": {
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "bin": {
+    "gerry-audio-pack": "./dist/cli.js"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "bin": {
+      "gerry-audio-pack": "./dist/cli.js"
+    },
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "vitest run --root ../.. packages/audio-pack/tests",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

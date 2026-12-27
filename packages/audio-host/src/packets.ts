@@ -2,12 +2,14 @@ import {
   AUDIO_COMMAND_PACKET_BYTES,
   AUDIO_COMMAND_PACKET_U32_WORDS,
   AUDIO_PACKET_BYTE_OFFSETS,
+  AudioBusId,
   AudioOpcode,
+  AudioParamId,
   AudioSampleFormat,
   packAudioBusAndFlags,
-} from '@gerry-engine/abi';
+} from './abi.generated';
 
-export { AudioSampleFormat };
+export { AudioBusId, AudioParamId, AudioSampleFormat };
 
 export const BuiltinProceduralAssetId = {
   RifleShot: 0,
@@ -49,6 +51,14 @@ export interface UpdateVoiceSpatialParams {
   obstruction?: number;
   occlusion?: number;
   reverbSend?: number;
+}
+
+export interface SetParamParams {
+  paramId: number;
+  value: number;
+  smoothMs?: number;
+  valueU32?: number;
+  isU32?: boolean;
 }
 
 export interface CommitAssetParams {
@@ -254,6 +264,30 @@ export class AudioPacketScratchEncoder {
       true,
     );
     dv.setUint16(AUDIO_PACKET_BYTE_OFFSETS.commitEncodingAndChannels, enc & 0xffff, true);
+    return this.u32;
+  }
+
+  public encodeSetParam(p: SetParamParams): Uint32Array {
+    this.clear();
+    const dv = this.view;
+    const f32Val = Number.isFinite(p.value) ? p.value : 0;
+    const u32Val =
+      p.valueU32 !== undefined
+        ? p.valueU32 >>> 0
+        : f32Val >= 0
+          ? Math.trunc(f32Val) >>> 0
+          : 0;
+    const flags = p.isU32 ? 0 : p.valueU32 === undefined ? 1 : 0;
+    dv.setUint8(AUDIO_PACKET_BYTE_OFFSETS.opcode, AudioOpcode.SetParam);
+    dv.setUint16(AUDIO_PACKET_BYTE_OFFSETS.paramId, p.paramId & 0xffff, true);
+    dv.setUint16(AUDIO_PACKET_BYTE_OFFSETS.paramFlags, flags & 0xffff, true);
+    dv.setFloat32(AUDIO_PACKET_BYTE_OFFSETS.paramValueF32, f32Val, true);
+    dv.setFloat32(
+      AUDIO_PACKET_BYTE_OFFSETS.paramSmoothMs,
+      Number.isFinite(p.smoothMs) ? (p.smoothMs ?? 0) : 0,
+      true,
+    );
+    dv.setUint32(AUDIO_PACKET_BYTE_OFFSETS.paramValueU32, u32Val, true);
     return this.u32;
   }
 }

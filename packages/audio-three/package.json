@@ -1,0 +1,50 @@
+{
+  "name": "@gerry-engine/audio-three",
+  "version": "0.2.0",
+  "license": "Apache-2.0 OR MIT",
+  "description": "Three.js adapter for @gerry-engine/audio (camera sync, Object3D attachments, and zero-GC raycast occlusion).",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git",
+    "directory": "packages/audio-three"
+  },
+  "homepage": "https://alexandrecoutu82-source.github.io/gerry-engine/",
+  "bugs": {
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "THIRD_PARTY_NOTICES.md",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "vitest run --root ../.. packages/audio-three/tests",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@gerry-engine/audio": "^0.2.0"
+  },
+  "peerDependencies": {
+    "three": ">=0.150.0"
+  }
+}

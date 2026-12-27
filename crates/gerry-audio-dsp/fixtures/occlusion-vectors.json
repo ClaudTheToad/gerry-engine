@@ -1,0 +1,109 @@
+{
+  "apertureRadius": 1.45,
+  "floorClearanceY": 0.15,
+  "thicknessHalfTauM": 0.4,
+  "cases": [
+    {
+      "name": "co_located_bypass",
+      "model": "engine-v1",
+      "listener": [0.000000, 1.600000, 0.000000],
+      "emitter": [0.100000, 1.600000, -0.150000],
+      "boxes": [
+        { "id": 2, "min": [-8.000000, 0.000000, -0.500000], "max": [8.000000, 4.500000, 0.500000], "absorption": 0.950000, "enclosureWall": true }
+      ],
+      "expected": { "obstruction": 0.00000000, "occlusion": 0.00000000, "reverbSend": 0.38000000, "raysCast": 0, "centerHit": false, "lateralHits": 0, "enclosureWallHits": 0 }
+    },
+    {
+      "name": "open_unobstructed",
+      "model": "engine-v1",
+      "listener": [-3.000000, 1.700000, 4.000000],
+      "emitter": [3.000000, 1.700000, 4.000000],
+      "boxes": [
+        { "id": 1, "min": [-0.600000, 0.000000, -0.600000], "max": [0.600000, 4.000000, 0.600000], "absorption": 0.920000, "enclosureWall": false }
+      ],
+      "expected": { "obstruction": 0.00000000, "occlusion": 0.00000000, "reverbSend": 0.38000000, "raysCast": 5, "centerHit": false, "lateralHits": 0, "enclosureWallHits": 0 }
+    },
+    {
+      "name": "pillar_diffraction",
+      "model": "engine-v1",
+      "listener": [0.000000, 1.700000, 3.000000],
+      "emitter": [0.000000, 1.700000, -3.000000],
+      "boxes": [
+        { "id": 1, "min": [-0.600000, 0.000000, -0.600000], "max": [0.600000, 4.000000, 0.600000], "absorption": 0.920000, "enclosureWall": false }
+      ],
+      "expected": { "obstruction": 0.72679996, "occlusion": 0.10000000, "reverbSend": 0.35036001, "raysCast": 5, "centerHit": true, "lateralHits": 2, "enclosureWallHits": 0 }
+    },
+    {
+      "name": "full_chamber_wall",
+      "model": "engine-v1",
+      "listener": [0.000000, 1.700000, 4.000000],
+      "emitter": [0.000000, 1.700000, -4.000000],
+      "boxes": [
+        { "id": 2, "min": [-8.000000, 0.000000, -0.500000], "max": [8.000000, 4.500000, 0.500000], "absorption": 0.950000, "enclosureWall": true }
+      ],
+      "expected": { "obstruction": 0.94999999, "occlusion": 0.94999999, "reverbSend": 0.09842002, "raysCast": 5, "centerHit": true, "lateralHits": 4, "enclosureWallHits": 5 }
+    },
+    {
+      "name": "doorway_partial_bleed",
+      "model": "engine-v1",
+      "listener": [0.000000, 1.700000, 3.500000],
+      "emitter": [0.000000, 1.700000, -3.500000],
+      "boxes": [
+        { "id": 3, "min": [-8.000000, 0.000000, -0.400000], "max": [-0.900000, 4.000000, 0.400000], "absorption": 0.950000, "enclosureWall": true },
+        { "id": 4, "min": [0.900000, 0.000000, -0.400000], "max": [8.000000, 4.000000, 0.400000], "absorption": 0.950000, "enclosureWall": true }
+      ],
+      "expected": { "obstruction": 0.11000000, "occlusion": 0.02000000, "reverbSend": 0.37407199, "raysCast": 5, "centerHit": false, "lateralHits": 2, "enclosureWallHits": 2 }
+    },
+    {
+      "name": "crouch_floor_clamp",
+      "model": "engine-v1",
+      "listener": [0.000000, 0.550000, 3.000000],
+      "emitter": [0.000000, 0.550000, -3.000000],
+      "boxes": [
+        { "id": 2, "min": [-8.000000, 0.000000, -0.500000], "max": [8.000000, 4.500000, 0.500000], "absorption": 0.950000, "enclosureWall": true }
+      ],
+      "expected": { "obstruction": 0.94999999, "occlusion": 0.94999999, "reverbSend": 0.09842002, "raysCast": 5, "centerHit": true, "lateralHits": 4, "enclosureWallHits": 5 }
+    },
+    {
+      "name": "wall_embedded_emitter",
+      "model": "engine-v1",
+      "listener": [0.000000, 1.700000, 3.000000],
+      "emitter": [0.000000, 1.700000, 0.000000],
+      "boxes": [
+        { "id": 2, "min": [-8.000000, 0.000000, -0.500000], "max": [8.000000, 4.500000, 0.500000], "absorption": 0.950000, "enclosureWall": true }
+      ],
+      "expected": { "obstruction": 0.94999999, "occlusion": 0.94999999, "reverbSend": 0.09842002, "raysCast": 5, "centerHit": true, "lateralHits": 4, "enclosureWallHits": 5 }
+    },
+    {
+      "name": "oblique_wall_hug_self_clip_guard",
+      "model": "engine-v1",
+      "listener": [-0.350000, 1.700000, 4.000000],
+      "emitter": [-2.000000, 1.700000, -4.000000],
+      "boxes": [
+        { "id": 7, "min": [0.000000, 0.000000, -6.000000], "max": [0.600000, 4.000000, 6.000000], "absorption": 0.900000, "enclosureWall": true },
+        { "id": 1, "min": [-0.600000, 0.000000, -0.600000], "max": [0.600000, 4.000000, 0.600000], "absorption": 0.920000, "enclosureWall": false }
+      ],
+      "expected": { "obstruction": 0.05500000, "occlusion": 0.01000000, "reverbSend": 0.37703601, "raysCast": 5, "centerHit": false, "lateralHits": 1, "enclosureWallHits": 1 }
+    },
+    {
+      "name": "thin_wall_v2_thickness",
+      "model": "engine-v2-thickness",
+      "listener": [0.000000, 1.700000, 3.000000],
+      "emitter": [0.000000, 1.700000, -3.000000],
+      "boxes": [
+        { "id": 5, "min": [-6.000000, 0.000000, -0.050000], "max": [6.000000, 4.000000, 0.050000], "absorption": 0.450000, "enclosureWall": true }
+      ],
+      "expected": { "obstruction": 0.83300006, "occlusion": 0.48235288, "reverbSend": 0.23703061, "raysCast": 5, "centerHit": true, "lateralHits": 4, "enclosureWallHits": 5 }
+    },
+    {
+      "name": "thick_bunker_v2_thickness",
+      "model": "engine-v2-thickness",
+      "listener": [0.000000, 1.700000, 3.000000],
+      "emitter": [0.000000, 1.700000, -3.000000],
+      "boxes": [
+        { "id": 6, "min": [-6.000000, 0.000000, -1.000000], "max": [6.000000, 4.000000, 1.000000], "absorption": 0.450000, "enclosureWall": true }
+      ],
+      "expected": { "obstruction": 0.97884619, "occlusion": 0.97884619, "reverbSend": 0.08987001, "raysCast": 5, "centerHit": true, "lateralHits": 4, "enclosureWallHits": 5 }
+    }
+  ]
+}
