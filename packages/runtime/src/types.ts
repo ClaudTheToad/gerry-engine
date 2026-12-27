@@ -1,6 +1,11 @@
 import type { AudioCommandTransport } from '@gerry-engine/audio-host';
 import type { InputTransport } from '@gerry-engine/platform-input';
-import type { QualityPreset, RenderBackendKind } from '@gerry-engine/renderer-webgpu';
+import type {
+  EngineRenderer,
+  NavInfoSnapshot,
+  QualityPreset,
+  RenderBackendKind,
+} from '@gerry-engine/renderer-webgpu';
 
 export type EngineHostMode = 'worker-sab' | 'main-fallback';
 export type EngineSimdTier = 'relaxed-simd' | 'simd128';
@@ -31,6 +36,118 @@ export interface SimWasmExports {
   sim_static_collider_count(): number;
   sim_frame_arena_used_bytes(): number;
   sim_last_acoustic_rays_cast(): number;
+
+  // Optional v0.2 ABI / feature table / configured world / GCOL scene / anim / nav / slice exports
+  sim_abi_version?(): number;
+  sim_feature_table_ptr?(): number;
+  sim_feature_table_len?(): number;
+  sim_config_ptr?(): number;
+  sim_build_tables_ptr?(): number;
+  sim_init_configured?(): void;
+  sim_scene_stage_alloc?(byteLen: number): number;
+  sim_scene_commit?(ptr: number, byteLen: number): number;
+  sim_scene_clear?(): void;
+  sim_scene_info_ptr?(): number;
+  sim_cmd_ptr?(): number;
+  sim_event_ptr?(): number;
+  sim_ui_state_ptr?(): number;
+  sim_entity_alloc?(): number;
+  sim_entity_alive?(id: number): number;
+  sim_entity_pose?(id: number, outPtr: number): number;
+  sim_scratch_ptr?(): number;
+  sim_anim_header_ptr?(): number;
+  sim_slice_state_ptr?(): number;
+  sim_nav_configure?(
+    originX: number,
+    originZ: number,
+    cellM: number,
+    w: number,
+    h: number,
+  ): number;
+  sim_nav_set_goal?(x: number, z: number): number;
+  sim_nav_goal_add?(slot: number, x: number, z: number, flags: number): number;
+  sim_nav_release?(slot: number): void;
+  sim_nav_stamp_circle?(cx: number, cz: number, r: number, cost: number): void;
+  sim_nav_unstamp?(id: number): void;
+  sim_nav_set_avoidance?(enabled: number): void;
+  sim_nav_info_ptr?(): number;
+  sim_nav_stats_ptr?(): number;
+  sim_nav_debug_layer_ptr?(layer: number): number;
+}
+
+export interface SimFeatureEntry {
+  readonly featureId: number;
+  readonly version: number;
+  readonly ptr: number;
+  readonly len: number;
+}
+
+export interface EngineNavStatsSnapshot {
+  readonly cellsExpanded: number;
+  readonly flowCells: number;
+  readonly slicesPending: number;
+  readonly nearAgents: number;
+  readonly hashCandidates: number;
+  readonly arenaPeakBytes: number;
+  readonly tick: number;
+}
+
+export interface EngineSliceStateSnapshot {
+  readonly magic: number;
+  readonly tick: number;
+  readonly phase: number;
+  readonly hp: number;
+  readonly hpMax: number;
+  readonly score: number;
+  readonly kills: number;
+  readonly bulletsAlive: number;
+  readonly wave: number;
+  readonly bossHp: number;
+  readonly bossHpMax: number;
+  readonly pulseCdS: number;
+  readonly dashCdS: number;
+  readonly doorProgress: number;
+  readonly flags: number;
+  readonly enemiesAlive: number;
+}
+
+export interface EngineNavApi {
+  configure(originX: number, originZ: number, cellM: number, w: number, h: number): number;
+  setGoal(x: number, z: number): number;
+  addGoal(slot: number, x: number, z: number, flags?: number): number;
+  releaseGoal(slot: number): void;
+  stampCircle(cx: number, cz: number, r: number, cost: number): void;
+  unstamp(id: number): void;
+  setAvoidance(enabled: boolean): void;
+  readInfo(): NavInfoSnapshot | null;
+  readStats(): EngineNavStatsSnapshot | null;
+}
+
+export interface EngineGameBridgeApi {
+  readonly sim: SimWasmExports | null;
+  readonly abiVersion: number;
+  readonly features: ReadonlyMap<number, SimFeatureEntry>;
+  readUiState(out?: Float32Array): Float32Array;
+  readSliceState(): EngineSliceStateSnapshot | null;
+}
+
+export interface EngineGameHostContext {
+  readonly sim: SimWasmExports;
+  readonly renderer: EngineRenderer;
+  readonly inputTransport: InputTransport;
+  readonly audioTransport: AudioCommandTransport;
+  readonly hostMode: EngineHostMode;
+  readonly abiVersion: number;
+  readonly features: ReadonlyMap<number, SimFeatureEntry>;
+}
+
+export interface EngineGameHost {
+  onBeforeInit?(ctx: EngineGameHostContext): void | Promise<void>;
+  onInit?(ctx: EngineGameHostContext): void | Promise<void>;
+  beforeStep?(dtSeconds: number, ctx: EngineGameHostContext): void;
+  afterStep?(dtSeconds: number, ctx: EngineGameHostContext): void;
+  readUiState?(ctx: EngineGameHostContext, outSlots: Float32Array): boolean | void;
+  dispose?(): void | Promise<void>;
 }
 
 export interface EngineRuntimeCoreOptions {
@@ -49,6 +166,13 @@ export interface EngineRuntimeCoreOptions {
   readonly enablePostProcessing?: boolean;
   readonly enableHud?: boolean;
   readonly audioSuspended?: boolean;
+  readonly sceneUrl?: string;
+  readonly sceneGcolBytes?: Uint8Array;
+  readonly useConfiguredInit?: boolean;
+  readonly collisionDebug?: boolean;
+  readonly navDebug?: boolean;
+  readonly gameHost?: EngineGameHost;
+  readonly onUiStateSnapshot?: (slots: Float32Array) => void;
   /** Optional per-frame hook invoked immediately before `stepSingleFrame` (used by Mode B gamepad polling). */
   readonly onBeforeFrame?: () => void;
   /** Optional runtime error & GPU device-loss callback. */
@@ -130,6 +254,31 @@ export type WorkerIncomingMessage =
       readonly enablePostProcessing: boolean;
       readonly enableHud: boolean;
       readonly audioSuspended: boolean;
+      readonly sceneUrl?: string;
+      readonly sceneGcolBytes?: Uint8Array;
+      readonly useConfiguredInit?: boolean;
+      readonly collisionDebug?: boolean;
+      readonly navDebug?: boolean;
+    }
+  | {
+      readonly type: 'SET_COLLISION_DEBUG';
+      readonly enabled: boolean;
+    }
+  | {
+      readonly type: 'SET_NAV_DEBUG';
+      readonly enabled: boolean;
+    }
+  | {
+      readonly type: 'NAV_COMMAND';
+      readonly op:
+        | 'configure'
+        | 'setGoal'
+        | 'addGoal'
+        | 'releaseGoal'
+        | 'stampCircle'
+        | 'unstamp'
+        | 'setAvoidance';
+      readonly args: readonly number[];
     }
   | {
       readonly type: 'AUDIO_SUSPENDED';
@@ -183,6 +332,10 @@ export type WorkerOutgoingMessage =
       readonly type: 'METRICS';
       readonly requestId: number;
       readonly metrics: EngineRuntimeMetrics;
+    }
+  | {
+      readonly type: 'UI_STATE';
+      readonly slots: Float32Array;
     }
   | {
       readonly type: 'ASSET_STREAMING_PROBE';

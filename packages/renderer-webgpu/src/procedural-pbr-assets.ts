@@ -422,3 +422,58 @@ export class ProceduralPbrAssetCatalog {
     this.ownedTextures.length = 0;
   }
 }
+
+export interface LowPolyBulletPreset {
+  readonly geometry: THREE.BufferGeometry;
+  readonly material: PbrMaterialSpec;
+}
+
+/**
+ * Creates an 8-triangle indexed octahedron mesh + cheap unlit emissive material
+ * (`castShadow: false`, `receiveShadow: false`) for dense bullet-curtain cohorts (`5,000-10,000` rounds).
+ */
+export function createLowPolyBulletPreset(
+  radius = 0.16,
+  colorHex = 0x38bdf8,
+  emissiveIntensity = 1.65,
+): LowPolyBulletPreset {
+  const geom = new THREE.BufferGeometry();
+  geom.name = 'LowPolyBulletOctahedron';
+
+  const r = Math.max(0.02, radius);
+  const positions = new Float32Array([
+    0, r, 0, // +Y top (0)
+    r, 0, 0, // +X (1)
+    0, 0, r, // +Z (2)
+    -r, 0, 0, // -X (3)
+    0, 0, -r, // -Z (4)
+    0, -r, 0, // -Y bottom (5)
+  ]);
+  const indices = new Uint16Array([
+    0, 2, 1,
+    0, 1, 4,
+    0, 4, 3,
+    0, 3, 2,
+    5, 1, 2,
+    5, 4, 1,
+    5, 3, 4,
+    5, 2, 3,
+  ]);
+  geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geom.setIndex(new THREE.BufferAttribute(indices, 1));
+  geom.computeVertexNormals();
+  geom.computeBoundingSphere();
+
+  return {
+    geometry: geom,
+    material: {
+      name: 'LowPolyBulletEmissive',
+      color: colorHex,
+      emissive: colorHex,
+      emissiveIntensity,
+      unlit: true,
+      castShadow: false,
+      receiveShadow: false,
+    },
+  };
+}
