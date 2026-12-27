@@ -59,14 +59,12 @@ export default defineGame(
 );
 ```
 
-Try it directly in the sandbox via [`?mode=quickstart`](https://alexandrecoutu82-source.github.io/gerry-engine/?mode=quickstart).
-
 ---
 
 **Gerry Engine** is a data-oriented 3D and 2D game engine engineered in **Rust (`>= 1.90` MSRV, `wasm32-unknown-unknown` `simd128` + call-graph-verified presentation-only `relaxed-simd`)**, **Three.js `r188` (`WebGPURenderer` + TSL + automatic WebGL 2 `RGBA32F DataTexture` fallback)**, a **`#![no_std]` `AudioWorklet` 3D Psychoacoustic DSP (`8–192 kHz`)**, and **lock-free cache-aligned Shared Memory ABIs** — built to ship high-frame-rate **mobile games**, installable PWAs, instant web games, and desktop 3D/2D experiences from a single zero-GC core.
 
-- **Live Interactive Demo (Desktop & Mobile — GitHub Pages):** [https://alexandrecoutu82-source.github.io/gerry-engine/](https://alexandrecoutu82-source.github.io/gerry-engine/)
-- **Playable Showcases:** [`?mode=slice` (The Vault Door Vertical Slice)](https://alexandrecoutu82-source.github.io/gerry-engine/?mode=slice) · [`?mode=horde` (40k VAT + Hero Skinning + Flow Field)](https://alexandrecoutu82-source.github.io/gerry-engine/?mode=horde) · [`?mode=quickstart` (30-Line SDK)](https://alexandrecoutu82-source.github.io/gerry-engine/?mode=quickstart) · [`?preset=mobile` (Mobile-Balanced)](https://alexandrecoutu82-source.github.io/gerry-engine/?preset=mobile)
+- **Live Showcase — *The Foundry Breach* (Desktop & Mobile — GitHub Pages):** [https://alexandrecoutu82-source.github.io/gerry-engine/](https://alexandrecoutu82-source.github.io/gerry-engine/)
+- **Showcase Presets & Flags:** [`?tour=1` (Guided Camera Tour)](https://alexandrecoutu82-source.github.io/gerry-engine/?tour=1) · [`?preset=mobile` (Mobile-Balanced)](https://alexandrecoutu82-source.github.io/gerry-engine/?preset=mobile) · [`?forceWebGL=1` (WebGL 2 Fallback)](https://alexandrecoutu82-source.github.io/gerry-engine/?forceWebGL=1) · [`?forceModeB=1` (Main-Thread Fallback)](https://alexandrecoutu82-source.github.io/gerry-engine/?forceModeB=1) · [`?noPost=1` (Direct Swapchain)](https://alexandrecoutu82-source.github.io/gerry-engine/?noPost=1)
 
 ---
 
@@ -113,9 +111,9 @@ Gerry Engine combines native-grade Rust data-oriented simulation and audio DSP w
 
 ## Visual Showcase
 
-| WebGPU 50,000-Entity Stress Arena | WebGL 2 `RGBA32F DataTexture` Fallback | Tier-1 `contain: strict` Pause UI |
+| WebGPU *The Foundry Breach* Showcase | WebGL 2 `RGBA32F DataTexture` Fallback | Tier-1 `contain: strict` Pause & Mobile UI |
 | :---: | :---: | :---: |
-| ![Gerry Engine WebGPU 50k Active Arena](docs/screenshots/sandbox-webgpu-50k-active.png) | ![Gerry Engine WebGL 2 Fallback 50k Arena](docs/screenshots/sandbox-webgl2-fallback-50k.png) | ![Gerry Engine Tier-1 Pause UI Overlay](docs/screenshots/sandbox-webgpu-pause-ui.png) |
+| ![The Foundry Breach WebGPU Showcase](docs/screenshots/foundry-webgpu-showcase.png) | ![The Foundry Breach WebGL 2 Fallback](docs/screenshots/foundry-webgl2-fallback.png) | ![The Foundry Breach Pause and Mobile UI](docs/screenshots/foundry-pause-mobile-ui.png) |
 
 ---
 
@@ -144,14 +142,15 @@ Measured empirically on `rustc 1.98.1`, `pnpm 10.22.0` (targeting `Node ^22.22.2
 | **Native Criterion 50k Release Bench (`sim_gate_02`)** | `full_60hz_sim_tick_and_cull_50k` = **`223.8 µs`** (`[220.7, 226.7 µs]`), `even_120hz_cull_and_nlerp_only_50k` = **`168.6 µs`** (`[166.4, 171.1 µs]`), `256 KiB` `FrameBumpArena` |
 | **Gate 0.4 — 64-Voice Occluded 3D Audio DSP** (`22,500` quanta / 60s @ 48 kHz, strict `bench:dsp`) | Active **`median = 0.237 ms`**, **`p95 = 0.332 ms`**, **`p99 = 0.356 ms`** (`13.3%` of `2.667 ms` budget, `<= 0.45 ms` strict gate); silence-decay ratio **`0.036×`** (**`0`** internal/output subnormals, **`0`** underruns/drops, `peak = 0.48340`) |
 | **DSP Psychoacoustic, Limiter & Codec Probes (`8–192 kHz`)** | Continuous 3-biquad Cytomic HRTF **`<= 0.02 dB`** LF spread & azimuth-neutral zenith \| 4-point cubic Lagrange FIR ITD \| Hann-weighted pre-decimation anti-aliasing \| adaptive BS.1770-4 Annex 2 true-peak (`4×`/`2×`/`1×`, **`<= -0.30 dBTP`**) \| SR-invariant `10 ms` exponential faders \| Obstruction reverb 4 kHz HF error **`0.00 dB`** \| `Master` mute **`0.00000`** \| `32`-slot latched streaming refills |
-| **Automated Verification Suites** | **`104`** Rust workspace tests (`gerry-abi` 6, `gerry-audio-dsp` 40, `gerry-sim` 44, `xtask` 14) + `dim2` (`41`) + `deterministic` (`44`) + `dim2,deterministic` (`41`) \| **`187`** Vitest tests across **`29`** suites (incl. `tools/tests/asset-cooker-vite-plugin.test.ts`, `packages/audio-host/tests/audio-host-lifecycle.test.ts`, `scripts/tests/repo-scripts.test.ts` + `tsconfig.test.json` covering `playwright.config.ts` & `vitest.config.ts`) \| **`16`** Playwright E2E tests across `5` specs (`gates`, `gameplay`, `horde`, `slice`, `audio-standalone`) verified on `ci-software` `vite preview` (incl. strict-CSP KTX2/GLB, true `crossOriginIsolated === false` Mode B, `/gerry-engine/` subpath & `@gerry-engine/bench-harness`, `0` console/page/CSP/404 errors) |
+| **Automated Verification Suites** | **`104`** Rust workspace tests (`gerry-abi` 6, `gerry-audio-dsp` 40, `gerry-sim` 44, `xtask` 14) + `dim2` (`41`) + `deterministic` (`44`) + `dim2,deterministic` (`41`) \| **`188`** Vitest tests across **`29`** suites (incl. `tools/tests/asset-cooker-vite-plugin.test.ts`, `packages/audio-host/tests/audio-host-lifecycle.test.ts`, `scripts/tests/repo-scripts.test.ts` + `tsconfig.test.json` covering `playwright.config.ts` & `vitest.config.ts`) \| **`13`** Playwright E2E tests across `3` specs (`audio-standalone`, `foundry`, `gates`) verified on `ci-software` `vite preview` (incl. *The Foundry Breach* WebGPU/WebGL2/Mode B/mobile `TouchControls`, strict-CSP KTX2/GLB, `/gerry-engine/` subpath & `@gerry-engine/bench-harness`, `0` console/page/CSP/404 errors) |
 
 ---
 
-### Playable Vertical Slice (`?mode=slice`) & 40k Horde (`?mode=horde`)
+### *The Foundry Breach* Showcase (`apps/sandbox`)
 
-- **THE VAULT DOOR (`?mode=slice`)**: 3-minute vertical slice built with `@gerry-engine/gameplay` (`defineGame`, `g.ui.state`, `GameEvent`), `@gerry-engine/ui-layer` (`GameHud`, `CaptionBox`, `SoundRadar`, `TitleCard`, `EndCard`, `TouchControls`, `localStorage` personal-best persistence), `@gerry-engine/platform-input` touch stick + drag look, low-poly bullet-curtain cohorts, and procedural/GCOL static scene collision. Acoustic raycast occlusion adapts live as the Vault Door seals (`>= 0.85`) and opens (`<= 0.1` within 60 ticks).
-- **40k VAT + Hero Skinning + Flow Field (`?mode=horde`)**: Combines cooked `gerry.vat/1` zstd-compressed KTX2 vertex animation textures (`apps/sandbox/public/assets/horde-worm.*`), up to `32` promoted `THREE.SkinnedMesh` hero instances (`HeroSkinningManager`), scalar Dijkstra/BFS flow-field pathfinding paired with `simd128` separation/avoidance steering, and live `?navdebug=1` / `?debug=collision` wireframes.
+- **3-Zone Architectural Storytelling & PBR Lighting**: Framed as a three-zone Prospect & Refuge sequence — **Zone 1 (Entry Airlock Refuge)** with warm practical sconces, diegetic `CORE BREACH` CRT telemetry, and Mikkelsen surface-gradient breach decals; **Zone 2 (60×60 m Foundry Hall Prospect)** with wet/dry floor roughness contrast, `CSMShadowNode` cascades, `AgX` + selective `Bloom`, and a focal Teleporter Dais; and **Zone 3 (Elevated Catwalk & Alcove)** showcasing height-separated silhouettes and `512×256` HDRI IBL (`PMREMGenerator`).
+- **Toggleable Vault Door & Psychoacoustic Contrast**: Opening the armored Vault Door updates `sim_scene_group_set` across Rapier3D physics, `NavWorld`, and 5-ray `parry::Bvh` acoustic occlusion (`>= 0.85` sealed -> `<= 0.1` open), paired with live Jot FDN room-contrast reverb and HRTF elevation cues.
+- **Cooked VAT Drone Ribbons, `SkinnedMesh` Heroes & Rapier3D Props**: Combines `gerry.vat/1` zstd-compressed KTX2 vertex animation textures (`Military Drone Low-Poly`) navigating structured Flow-Field ribbons around GCOL pillars, `HeroSkinningManager` (`P.U.C. security bot #7`, `Sci-fi Turret 3`, `Buster Drone`), interactive `Rapier3D` physics crates/barrels, `?tour=1` guided camera tour, and `?preset=mobile` `TouchControls`.
 
 ---
 
@@ -285,7 +284,7 @@ pnpm configure:repo --check
 # 9. Native Criterion 50k simulation micro-benchmark (optional)
 cargo bench -p gerry-sim
 
-# 10. Launch interactive 50,000-entity 3D Stress Arena (http://127.0.0.1:5173)
+# 10. Launch The Foundry Breach 3D Showcase (http://127.0.0.1:5173)
 pnpm dev
 ```
 
@@ -293,17 +292,16 @@ pnpm dev
 
 ## Sandbox URL Query Flags (`apps/sandbox`)
 
-- `?mode=stress` *(default)*, `?mode=slice` ("The Vault Door" 3-minute vertical slice), `?mode=horde` (40,000 VAT crowd + Hero Skinning + Flow Field), or `?mode=quickstart` (exact 30-line `@gerry-engine/gameplay` demo): Selects the active sandbox mode.
-- `?difficulty=story|normal|stress|mobile` & `?seed=<u32>`: Selects Slice/Horde difficulty budget (`3k`–`10k` bullets) and deterministic RNG seed.
-- `?nav=1` / `?navdebug=1`: Enables the Flow-Field navigation grid & vector debug overlay.
-- `?debug=collision`: Renders live GCOL static collision physics/acoustic wireframes.
-- `?preset=120hz` *(default)*, `?preset=high` (`high-60hz`), or `?preset=mobile` (`mobile-balanced`): Selects CSM shadow cascade & post-process quality tier (use `?preset=mobile` on phones, tablets, and low-power GPUs).
+- `?tour=1`: Starts *The Foundry Breach* in guided cinematic camera tour mode across the Airlock, Breach Threshold, Foundry Overview, and Catwalk vantage points (toggles cleanly with Free Play).
+- `?preset=120hz` *(default)*, `?preset=high` (`high-60hz`), or `?preset=mobile` (`mobile-balanced`): Selects CSM shadow cascade & post-process quality tier, mobile VAT/VRAM budgets, and `TouchControls` (use `?preset=mobile` on phones, tablets, and low-power GPUs).
 - `?forceWebGL=1`: Forces `WebGLBackend` + `2048 × 64` `RGBA32F DataTexture` vertex-texture-fetch fallback.
 - `?forceModeB=1`: Forces Mode B Main-Thread + `LocalBufferInputTransport` + `4 × 4,160 B` `TransferablePoolAudioTransport` (simulating mobile WebViews and non-COOP/COEP embedded portals without `SharedArrayBuffer`).
-- `?forceSimd128=1`: Forces strict IEEE-754 `gerry_sim_simd128.wasm` even when `relaxed-simd` is supported.
 - `?noPost=1`: Skips `EnginePostPipeline` (Bloom & FXAA) and renders directly to the swapchain with MSAA and the fallback `ZeroGcTelemetryHud` pass.
+- `?forceSimd128=1`: Forces strict IEEE-754 `gerry_sim_simd128.wasm` even when `relaxed-simd` is supported.
+- `?nav=1` / `?navdebug=1`: Enables the Flow-Field navigation grid & vector debug overlay.
+- `?debug=collision`: Renders live GCOL static collision physics/acoustic wireframes.
 - `?noHud=1`: Disables the `ZeroGcTelemetryHud` overlay (`F3` toggles HUD visibility live during gameplay).
-- `?noBoot=1`: Skips automatic 50k engine boot while exposing `window.__RUN_AUDIO_GATE_04__` for isolated Chromium AudioWorklet Gate 0.4 verification.
+- `?noBoot=1`: Skips automatic showcase boot while exposing `window.__RUN_AUDIO_GATE_04__` for isolated Chromium AudioWorklet Gate 0.4 verification.
 
 ---
 

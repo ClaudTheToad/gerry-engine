@@ -124,6 +124,7 @@ export interface BootstrapEngineOptions {
   readonly useConfiguredInit?: boolean;
   readonly collisionDebug?: boolean;
   readonly navDebug?: boolean;
+  readonly skipDefaultStaticArchitectureMesh?: boolean;
   /** Receives `g.ui.state` Float32Array snapshots (`<= 30 Hz` in Mode A worker bridge). */
   readonly onUiState?: (slots: Float32Array) => void;
   /** Maximum milliseconds to await Mode A Engine Worker `READY` handshake (default `30_000`). */
@@ -705,6 +706,9 @@ export async function bootstrapEngine(
         ...(options.useConfiguredInit ? { useConfiguredInit: true } : {}),
         ...(options.collisionDebug ? { collisionDebug: true } : {}),
         ...(options.navDebug ? { navDebug: true } : {}),
+        ...(options.skipDefaultStaticArchitectureMesh
+          ? { skipDefaultStaticArchitectureMesh: true }
+          : {}),
       };
       // Transfer exclusive SPSC SAB producer ownership to `engine.worker.ts` BEFORE posting `INIT`,
       // so Main Thread AudioContext resume/statechange can never race writes to SAB `head`.
@@ -741,6 +745,7 @@ export async function bootstrapEngine(
         useConfiguredInit: options.useConfiguredInit,
         collisionDebug: options.collisionDebug,
         navDebug: options.navDebug,
+        skipDefaultStaticArchitectureMesh: options.skipDefaultStaticArchitectureMesh,
         gameHost: options.gameHost,
         onUiStateSnapshot: (slots) => {
           latestUiState.set(slots.subarray(0, GAME_UI_SLOTS));

@@ -1,0 +1,376 @@
+{
+  "schema": "gerry.gcol/1",
+  "dim": 3,
+  "profile": "mobile",
+  "hash": "0x0b1f636a3898976d",
+  "hashLo": 949524333,
+  "hashHi": 186606442,
+  "totalBytes": 3760,
+  "counts": {
+    "shapes": 30,
+    "boxes": 28,
+    "trimeshes": 0,
+    "hulls": 2,
+    "convexPolys2D": 0,
+    "polylines2D": 0,
+    "tris": 24,
+    "verts": 16,
+    "indices": 72,
+    "materials": 1
+  },
+  "worldAabb": {
+    "min": [
+      -33.5,
+      -0.5,
+      -31
+    ],
+    "max": [
+      33.5,
+      16.599998474121094,
+      34.5
+    ]
+  },
+  "materials": [
+    {
+      "id": 0,
+      "name": "default",
+      "nameHash": "0x933b5bde"
+    }
+  ],
+  "groups": {
+    "vault_door": 1
+  },
+  "shapes": [
+    {
+      "name": "COL_BOX_Bulkhead_E",
+      "nameHash": "0x2153e4da",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Bulkhead_Header",
+      "nameHash": "0x3c2f98ba",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Bulkhead_W",
+      "nameHash": "0x0f53c884",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Catwalk_Bridge",
+      "nameHash": "0x2e9fe4df",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Catwalk_Wing_E",
+      "nameHash": "0xf5d191f1",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Catwalk_Wing_W",
+      "nameHash": "0x03d1a7fb",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Ceiling_Airlock",
+      "nameHash": "0xc9459f23",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Dais_Center",
+      "nameHash": "0x9ec11d6d",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Floor_Airlock",
+      "nameHash": "0x8349f8ca",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Floor_Hall",
+      "nameHash": "0x51e1b2c8",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_0",
+      "nameHash": "0xf280b30b",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_1",
+      "nameHash": "0xf180b178",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_2",
+      "nameHash": "0xf480b631",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_3",
+      "nameHash": "0xf380b49e",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_4",
+      "nameHash": "0xf680b957",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_5",
+      "nameHash": "0xf580b7c4",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_6",
+      "nameHash": "0xf880bc7d",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_7",
+      "nameHash": "0xf780baea",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Roof_Slab_E",
+      "nameHash": "0x9217613f",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Roof_Slab_W",
+      "nameHash": "0xa4177d95",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_VaultDoor_L",
+      "nameHash": "0xc47233b7",
+      "kind": "box",
+      "material": "default",
+      "group": "vault_door",
+      "groupId": 1,
+      "flags": 203,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_VaultDoor_R",
+      "nameHash": "0xca723d29",
+      "kind": "box",
+      "material": "default",
+      "group": "vault_door",
+      "groupId": 1,
+      "flags": 203,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Wall_Airlock_E",
+      "nameHash": "0x609a7984",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Wall_Airlock_S",
+      "nameHash": "0x6e9a8f8e",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Wall_Airlock_W",
+      "nameHash": "0x729a95da",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Wall_Hall_E",
+      "nameHash": "0x97826a5a",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Wall_Hall_N",
+      "nameHash": "0x8e825c2f",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Wall_Hall_W",
+      "nameHash": "0x85824e04",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_HULL_Catwalk_Ramp_0",
+      "nameHash": "0x6ae559af",
+      "kind": "hull",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 67,
+      "tris": 12,
+      "verts": 8
+    },
+    {
+      "name": "COL_HULL_Catwalk_Ramp_1",
+      "nameHash": "0x69e5581c",
+      "kind": "hull",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 67,
+      "tris": 12,
+      "verts": 8
+    }
+  ],
+  "warnings": []
+}

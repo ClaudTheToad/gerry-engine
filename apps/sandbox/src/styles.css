@@ -69,56 +69,173 @@ body {
   outline-offset: 2px;
 }
 
-@media (pointer: coarse) {
-  .ge-runtime-error-btn {
-    min-height: 40px;
-    padding: 8px 14px;
-  }
-}
-
-.ge-mode-switcher {
+.ge-foundry-panel {
+  position: fixed;
+  top: max(12px, env(safe-area-inset-top, 0px));
+  right: max(12px, env(safe-area-inset-right, 0px));
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid rgba(148, 163, 184, 0.25);
+  max-width: min(440px, 92vw);
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid #1e293b;
+  background-color: rgba(17, 24, 39, 0.92);
+  color: #f8fafc;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  pointer-events: auto;
+  contain: layout style paint;
+  z-index: 9;
 }
 
-.ge-mode-switcher-label {
-  font-size: 12px;
-  font-weight: 600;
+.ge-foundry-panel[data-paused='true'] {
+  display: none;
+  pointer-events: none;
+}
+
+.ge-foundry-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ge-foundry-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #22d3ee;
+}
+
+.ge-foundry-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(34, 211, 238, 0.45);
+  background-color: #0b1622;
+  color: #e2e8f0;
+  font-size: 10px;
+  font-weight: 700;
   letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: #94a3b8;
+  white-space: nowrap;
 }
 
-.ge-mode-switcher-links {
+.ge-foundry-stats {
+  margin: 0;
+  font-size: 11.5px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
+.ge-foundry-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
-.ge-mode-link {
-  display: inline-flex;
-  align-items: center;
-  padding: 5px 10px;
+.ge-foundry-btn {
+  appearance: none;
+  padding: 6px 10px;
   border-radius: 6px;
   border: 1px solid rgba(148, 163, 184, 0.35);
   background-color: #1e293b;
-  color: #e2e8f0;
+  color: #f8fafc;
   font-size: 12px;
   font-weight: 600;
-  text-decoration: none;
+  cursor: pointer;
+  touch-action: manipulation;
 }
 
-.ge-mode-link:hover {
-  border-color: #38bdf8;
+.ge-foundry-btn:hover {
+  border-color: #22d3ee;
+}
+
+.ge-foundry-btn-primary {
+  border-color: #f59e0b;
+  background-color: #78350f;
+  color: #fef3c7;
+}
+
+.ge-foundry-btn:focus-visible {
+  outline: 2px solid #22d3ee;
+  outline-offset: 2px;
+}
+
+.ge-foundry-scrim {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background-color: rgba(9, 13, 22, 0.88);
+  pointer-events: auto;
+  contain: layout style paint;
+  z-index: 25;
+}
+
+.ge-foundry-scrim[data-open='false'] {
+  display: none;
+  pointer-events: none;
+}
+
+.ge-foundry-dialog {
+  width: min(620px, 100%);
+  max-height: 84vh;
+  overflow-y: auto;
+  padding: 18px 20px;
+  border-radius: 10px;
+  border: 1px solid #1e293b;
+  background-color: #111827;
   color: #f8fafc;
 }
 
-.ge-mode-link[aria-current='page'] {
-  border-color: #22d3ee;
-  background-color: #0e7490;
-  color: #ffffff;
+.ge-foundry-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.ge-foundry-dialog-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #22d3ee;
+}
+
+.ge-foundry-credit-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  color: #cbd5e1;
+}
+
+.ge-foundry-credit-link {
+  color: #38bdf8;
+  text-decoration: underline;
+}
+
+.ge-foundry-credit-meta {
+  color: #94a3b8;
+}
+
+@media (pointer: coarse) {
+  .ge-runtime-error-btn,
+  .ge-foundry-btn {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+
+  .ge-foundry-panel {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    bottom: auto;
+    top: max(12px, env(safe-area-inset-top, 0px));
+  }
 }

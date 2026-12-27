@@ -397,7 +397,7 @@ export class EngineRuntimeCore {
 
       // 2. Build static `BatchedMesh` architecture directly from Wasm's static box colliders
       const staticCount = simExports.sim_static_collider_count();
-      if (staticCount > 0) {
+      if (staticCount > 0 && !this.options.skipDefaultStaticArchitectureMesh) {
         const staticBatch = this.renderer.staticArchitecture.buildFromWasmBoxes(
           simExports.memory,
           simExports.sim_static_collider_ptr(),

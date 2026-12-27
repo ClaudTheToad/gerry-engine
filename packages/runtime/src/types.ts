@@ -185,6 +185,7 @@ export interface EngineRuntimeCoreOptions {
   readonly useConfiguredInit?: boolean;
   readonly collisionDebug?: boolean;
   readonly navDebug?: boolean;
+  readonly skipDefaultStaticArchitectureMesh?: boolean;
   readonly gameHost?: EngineGameHost;
   readonly onUiStateSnapshot?: (slots: Float32Array) => void;
   /** Optional per-frame hook invoked immediately before `stepSingleFrame` (used by Mode B gamepad polling). */
@@ -273,6 +274,7 @@ export type WorkerIncomingMessage =
       readonly useConfiguredInit?: boolean;
       readonly collisionDebug?: boolean;
       readonly navDebug?: boolean;
+      readonly skipDefaultStaticArchitectureMesh?: boolean;
     }
   | {
       readonly type: 'SET_COLLISION_DEBUG';

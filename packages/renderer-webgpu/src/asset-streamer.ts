@@ -716,7 +716,7 @@ function decodeDataUriToBlob(uri: string): Blob | null {
  * `connect-src 'self'` compliance on both Main Thread and Dedicated Workers.
  */
 export function registerCspSafeGlbImagePlugin(gltfLoader: GLTFLoader): void {
-  gltfLoader.register((rawParser) => {
+  const pluginFactory = (rawParser: unknown) => {
     const parser = rawParser as unknown as GltfParserLike;
     return {
       name: 'gerry-engine-csp-safe-glb-images',
@@ -810,7 +810,14 @@ export function registerCspSafeGlbImagePlugin(gltfLoader: GLTFLoader): void {
         return texturePromise as Promise<THREE.Texture>;
       },
     };
-  });
+  };
+  const withCallbacks = gltfLoader as unknown as { pluginCallbacks?: Array<(p: unknown) => unknown> };
+  if (Array.isArray(withCallbacks.pluginCallbacks)) {
+    // Run BEFORE Three's built-in GLTFTextureWebPExtension / GLTFTextureAVIFExtension so WEBP/AVIF GLBs avoid `blob:` URLs too.
+    withCallbacks.pluginCallbacks.unshift(pluginFactory);
+  } else {
+    gltfLoader.register(pluginFactory as unknown as Parameters<GLTFLoader['register']>[0]);
+  }
 }
 
 export type GpuCompressedBlockKind = 'bc7-astc4x4' | 'bc1-etc2' | 'rgba8' | 'rgba16f';
