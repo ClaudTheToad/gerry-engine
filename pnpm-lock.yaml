@@ -1,7 +1,7 @@
 lockfileVersion: '9.0'
 
 settings:
-  autoInstallPeers: true
+  autoInstallPeers: false
   excludeLinksFromLockfile: false
 
 importers:
@@ -41,9 +41,18 @@ importers:
       '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../../packages/abi
+      '@gerry-engine/audio':
+        specifier: workspace:*
+        version: link:../../packages/audio
       '@gerry-engine/audio-host':
         specifier: workspace:*
         version: link:../../packages/audio-host
+      '@gerry-engine/audio-three':
+        specifier: workspace:*
+        version: link:../../packages/audio-three
+      '@gerry-engine/gameplay':
+        specifier: workspace:*
+        version: link:../../packages/gameplay
       '@gerry-engine/platform-input':
         specifier: workspace:*
         version: link:../../packages/platform-input
@@ -56,15 +65,31 @@ importers:
       '@gerry-engine/ui-layer':
         specifier: workspace:*
         version: link:../../packages/ui-layer
+      three:
+        specifier: 0.188.0
+        version: 0.188.0
+    devDependencies:
+      '@types/three':
+        specifier: 0.188.0
+        version: 0.188.0
 
   apps/sandbox:
     dependencies:
       '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../../packages/abi
+      '@gerry-engine/audio':
+        specifier: workspace:*
+        version: link:../../packages/audio
       '@gerry-engine/audio-host':
         specifier: workspace:*
         version: link:../../packages/audio-host
+      '@gerry-engine/audio-three':
+        specifier: workspace:*
+        version: link:../../packages/audio-three
+      '@gerry-engine/gameplay':
+        specifier: workspace:*
+        version: link:../../packages/gameplay
       '@gerry-engine/platform-input':
         specifier: workspace:*
         version: link:../../packages/platform-input
@@ -77,14 +102,62 @@ importers:
       '@gerry-engine/ui-layer':
         specifier: workspace:*
         version: link:../../packages/ui-layer
+      three:
+        specifier: 0.188.0
+        version: 0.188.0
+    devDependencies:
+      '@types/three':
+        specifier: 0.188.0
+        version: 0.188.0
 
   packages/abi: {}
 
-  packages/audio-host:
+  packages/audio:
+    dependencies:
+      '@gerry-engine/audio-host':
+        specifier: ^0.2.0
+        version: link:../audio-host
+
+  packages/audio-babylon:
+    dependencies:
+      '@gerry-engine/audio':
+        specifier: ^0.2.0
+        version: link:../audio
+
+  packages/audio-host: {}
+
+  packages/audio-pack: {}
+
+  packages/audio-three:
+    dependencies:
+      '@gerry-engine/audio':
+        specifier: ^0.2.0
+        version: link:../audio
+
+  packages/cli: {}
+
+  packages/create-gerry-game: {}
+
+  packages/gameplay:
     dependencies:
       '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../abi
+      '@gerry-engine/audio-host':
+        specifier: workspace:*
+        version: link:../audio-host
+      '@gerry-engine/platform-input':
+        specifier: workspace:*
+        version: link:../platform-input
+      '@gerry-engine/renderer-webgpu':
+        specifier: workspace:*
+        version: link:../renderer-webgpu
+      '@gerry-engine/runtime':
+        specifier: workspace:*
+        version: link:../runtime
+      '@gerry-engine/ui-layer':
+        specifier: workspace:*
+        version: link:../ui-layer
 
   packages/platform-input:
     dependencies:
@@ -137,6 +210,12 @@ importers:
       '@gerry-engine/platform-input':
         specifier: workspace:*
         version: link:../platform-input
+
+  packages/vite-plugin:
+    dependencies:
+      '@gerry-engine/cli':
+        specifier: workspace:*
+        version: link:../cli
 
 packages:
 

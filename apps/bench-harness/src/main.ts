@@ -146,7 +146,24 @@ async function bootBenchHarness(flags: ParsedEngineUrlFlags): Promise<EngineBoot
 }
 
 const initialFlags = parseEngineUrlFlags(window.location.search);
-if (!initialFlags.noBoot) {
+const isStandaloneAudio =
+  new URLSearchParams(window.location.search).get('standaloneAudio') === '1';
+
+if (isStandaloneAudio) {
+  const canvas = document.getElementById('bench-canvas') as HTMLCanvasElement | null;
+  if (!canvas) {
+    throw new Error('Missing #bench-canvas element for standalone audio harness');
+  }
+  window.__STANDALONE_AUDIO_READY__ = import('./standalone-audio')
+    .then(({ startStandaloneAudioHarness }) => startStandaloneAudioHarness(canvas))
+    .catch((err) => {
+    const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
+    window.__STANDALONE_AUDIO_ERROR__ = msg;
+    showBenchRuntimeErrorBanner(err instanceof Error ? err.message : String(err));
+    console.error('[Gerry Engine standalone audio boot error]', err);
+    throw err;
+  });
+} else if (!initialFlags.noBoot) {
   window.__ENGINE_READY__ = bootBenchHarness(initialFlags).catch((err) => {
     const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
     window.__ENGINE_BOOT_ERROR__ = msg;

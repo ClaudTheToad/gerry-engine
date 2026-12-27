@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   parseArgs,
@@ -398,4 +399,55 @@ describe('scripts/run-env.mjs', () => {
       expect(quoteForCmdExe('%SECRET_VAR%')).toContain('^%');
     },
   );
+});
+
+describe('README.md quickstart compile guard', () => {
+  it('compiles the top-level 30-line TypeScript quickstart block strictly with 0 errors', () => {
+    const readme = readFileSync(resolve(REPO_ROOT, 'README.md'), 'utf8');
+    const quickstartSectionMatch = readme.match(
+      /## Quickstart in 30 lines[\s\S]*?```ts\r?\n([\s\S]*?)\r?\n```/,
+    );
+    expect(quickstartSectionMatch).not.toBeNull();
+    const snippetSource = quickstartSectionMatch![1]!;
+    expect(snippetSource).toContain("import { defineGame, shapes } from '@gerry-engine/gameplay'");
+
+    const virtualGamePath = resolve(REPO_ROOT, '__readme_quickstart_verify__.ts');
+    const baseCfg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'tsconfig.base.json'), 'utf8'));
+    const testCfg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'tsconfig.test.json'), 'utf8'));
+
+    const converted = ts.convertCompilerOptionsFromJson(
+      {
+        ...baseCfg.compilerOptions,
+        ...testCfg.compilerOptions,
+        baseUrl: '.',
+        noEmit: true,
+        skipLibCheck: true,
+      },
+      REPO_ROOT,
+    );
+    expect(converted.errors).toEqual([]);
+
+    const host = ts.createCompilerHost(converted.options, true);
+    const origGetSourceFile = host.getSourceFile.bind(host);
+    const origFileExists = host.fileExists.bind(host);
+    host.fileExists = (fileName) =>
+      resolve(fileName) === virtualGamePath ? true : origFileExists(fileName);
+    host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
+      if (resolve(fileName) === virtualGamePath) {
+        return ts.createSourceFile(fileName, snippetSource, languageVersion);
+      }
+      return origGetSourceFile(fileName, languageVersion, onError, shouldCreate);
+    };
+
+    const program = ts.createProgram([virtualGamePath], converted.options, host);
+    const sourceFile = program.getSourceFile(virtualGamePath)!;
+    const diagnostics = [
+      ...program.getSyntacticDiagnostics(sourceFile),
+      ...program.getSemanticDiagnostics(sourceFile),
+    ];
+
+    expect(
+      diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n')),
+    ).toEqual([]);
+  });
 });

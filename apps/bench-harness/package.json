@@ -22,10 +22,17 @@
   },
   "dependencies": {
     "@gerry-engine/abi": "workspace:*",
+    "@gerry-engine/audio": "workspace:*",
     "@gerry-engine/audio-host": "workspace:*",
+    "@gerry-engine/audio-three": "workspace:*",
+    "@gerry-engine/gameplay": "workspace:*",
     "@gerry-engine/runtime": "workspace:*",
     "@gerry-engine/platform-input": "workspace:*",
     "@gerry-engine/renderer-webgpu": "workspace:*",
-    "@gerry-engine/ui-layer": "workspace:*"
+    "@gerry-engine/ui-layer": "workspace:*",
+    "three": "0.188.0"
+  },
+  "devDependencies": {
+    "@types/three": "0.188.0"
   }
 }
