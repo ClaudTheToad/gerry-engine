@@ -10,7 +10,7 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 publish = false
-description = "#![no_std] Zero-Glue Raw C-ABI AudioWorklet 3D Spatial & Psychoacoustic Wasm DSP Engine"
+description = "Gerry Engine #![no_std] Zero-Glue Raw C-ABI AudioWorklet 3D Spatial & Psychoacoustic Wasm DSP Engine"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

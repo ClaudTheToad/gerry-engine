@@ -245,7 +245,7 @@ export class EngineRuntimeCore {
   public async init(): Promise<RenderBackendKind> {
     if (!supportsWasmSimd128()) {
       throw new Error(
-        'WebAssembly Fixed-Width SIMD128 is required by 3.engine simulation Wasm but is not supported by this browser/runtime. Upgrade to a browser with WebAssembly SIMD128 enabled.',
+        'WebAssembly Fixed-Width SIMD128 is required by Gerry Engine simulation Wasm but is not supported by this browser/runtime. Upgrade to a browser with WebAssembly SIMD128 enabled.',
       );
     }
 

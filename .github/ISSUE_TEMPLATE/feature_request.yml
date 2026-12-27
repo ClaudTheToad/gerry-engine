@@ -1,5 +1,5 @@
 name: Feature Request
-description: Propose a new engine capability, rendering feature, DSP module, or developer workflow improvement.
+description: Propose a new Gerry Engine capability, desktop/mobile feature, rendering/DSP module, or developer workflow improvement.
 title: "[Feature]: "
 labels: ["enhancement"]
 body:

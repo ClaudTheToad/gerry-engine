@@ -1,12 +1,12 @@
 name: Bug Report
-description: Report a reproducible bug, crash, rendering glitch, or performance regression in 3.engine.
+description: Report a reproducible bug, crash, rendering glitch, or performance regression in Gerry Engine.
 title: "[Bug]: "
 labels: ["bug", "triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug in **3.engine**! Please fill out the details below so we can reproduce it quickly.
+        Thanks for reporting a bug in **Gerry Engine**! Please fill out the details below so we can reproduce it quickly.
   - type: dropdown
     id: subsystem
     attributes:
@@ -39,9 +39,9 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: OS, browser + version, GPU + driver, Rust (`rustc --version`), Node (`node -v`), and pnpm (`pnpm -v`).
+      description: OS / mobile platform, browser + version, GPU + driver, Rust (`rustc --version`), Node (`node -v`), and pnpm (`pnpm -v`).
       placeholder: |
-        - OS:
+        - OS / Device (Desktop, iOS, Android, PWA/WebView):
         - Browser & Version:
         - GPU & Driver:
         - Mode (Mode A Worker+SAB / Mode B Main Thread) & Backend (WebGPU / WebGL 2):

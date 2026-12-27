@@ -1,8 +1,8 @@
-# Contributing to 3.engine
+# Contributing to Gerry Engine
 
-Thank you for your interest in contributing to **3.engine**!
+Thank you for your interest in contributing to **Gerry Engine**!
 
-> **Maintainer Note:** Before publishing your repository or fork, run `node scripts/configure-repo.mjs --owner <org-or-user> --repo <repo-name> --email <private-contact-email>` (use `--dry-run` first and `--check` afterwards) to replace all repository, CODEOWNERS, and private contact placeholders atomically across the entire workspace.
+> **ABI & Package Naming Note:** For `0.1.0` ABI stability, internal Rust crates (`engine-*`) and TypeScript workspace packages (`@3engine/*`) retain their original technical identifiers.
 
 ## Prerequisites
 
@@ -118,4 +118,4 @@ When publishing a new fork or repository instance:
 
 ## License
 
-By contributing to 3.engine, you agree that your contributions will be dual-licensed under the [Apache License, Version 2.0](./LICENSE-APACHE) or the [MIT License](./LICENSE-MIT), at your option.
+By contributing to Gerry Engine, you agree that your contributions will be dual-licensed under the [Apache License, Version 2.0](./LICENSE-APACHE) or the [MIT License](./LICENSE-MIT), at your option.

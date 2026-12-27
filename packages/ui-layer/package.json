@@ -1,16 +1,16 @@
 {
   "name": "@3engine/ui-layer",
   "version": "0.1.0",
-  "description": "Tier-1 compositor-isolated HTML/CSS pause, keybind remapper, and audio mixer overlay with zero per-frame DOM reflows.",
+  "description": "Gerry Engine Tier-1 compositor-isolated HTML/CSS pause, keybind remapper, and audio mixer overlay with zero per-frame DOM reflows.",
   "license": "Apache-2.0 OR MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/OWNER/3.engine.git",
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git",
     "directory": "packages/ui-layer"
   },
-  "homepage": "https://github.com/OWNER/3.engine",
+  "homepage": "https://github.com/alexandrecoutu82-source/gerry-engine",
   "bugs": {
-    "url": "https://github.com/OWNER/3.engine/issues"
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
   },
   "private": true,
   "type": "module",

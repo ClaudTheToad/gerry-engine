@@ -1,12 +1,12 @@
 # Third-Party Notices
 
-**3.engine** source code is dual-licensed under the [Apache License, Version 2.0](./LICENSE-APACHE) or the [MIT License](./LICENSE-MIT), at your option.
+**Gerry Engine** source code is dual-licensed under the [Apache License, Version 2.0](./LICENSE-APACHE) or the [MIT License](./LICENSE-MIT), at your option.
 
-Compiled binary release artifacts (`3engine-wasm-*.tar.gz`, standalone `.wasm` binaries) and bundled web application distributions (`3engine-sandbox-*.tar.gz`) statically link or minify third-party open-source components listed below. When redistributing compiled `engine_sim_*.wasm` binaries (which statically link Apache-2.0-only physics/math crates such as `rapier3d`, `parry3d`, `nalgebra`, `simba`, and `approx`) or minified sandbox bundles, you must comply with the applicable Apache-2.0, MIT, BSD-3-Clause, and Zlib license conditions and retain these notices.
+Compiled binary release artifacts (`gerry-engine-wasm-*.tar.gz`, standalone `.wasm` binaries) and bundled web application distributions (`gerry-engine-sandbox-*.tar.gz`) statically link or minify third-party open-source components listed below. When redistributing compiled `engine_sim_*.wasm` binaries (which statically link Apache-2.0-only physics/math crates such as `rapier3d`, `parry3d`, `nalgebra`, `simba`, and `approx`) or minified sandbox bundles, you must comply with the applicable Apache-2.0, MIT, BSD-3-Clause, and Zlib license conditions and retain these notices.
 
 ---
 
-## 1. Bundled JavaScript & WebAssembly Runtime Dependencies (`3engine-sandbox-*.tar.gz`)
+## 1. Bundled JavaScript & WebAssembly Runtime Dependencies (`gerry-engine-sandbox-*.tar.gz`)
 
 | Package | Version | License | Upstream |
 | :--- | :--- | :--- | :--- |

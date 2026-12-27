@@ -198,7 +198,7 @@ export async function bootstrapEngine(
     if (options.onRuntimeError) {
       options.onRuntimeError(err);
     } else {
-      console.error('[3.engine runtime error]', err);
+      console.error('[Gerry Engine runtime error]', err);
     }
   };
 
@@ -228,7 +228,7 @@ export async function bootstrapEngine(
     audioTransport = audioHost.transport;
   } catch (err) {
     console.warn(
-      '[3.engine] AudioEngineHost initialization failed; continuing with silent audio transport:',
+      '[Gerry Engine] AudioEngineHost initialization failed; continuing with silent audio transport:',
       err,
     );
     silentAudioFallback = createSilentFallbackAudioTransport(useModeA);

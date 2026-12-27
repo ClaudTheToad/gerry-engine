@@ -317,12 +317,17 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@3engine/ui-layer)', () => {
       onInvertYChange: onInvert,
     });
 
-    // 1. Dialog uses aria-labelledby referencing the heading element (no duplicate hardcoded aria-label)
+    // 1. Dialog uses aria-labelledby referencing the Gerry Engine heading element (no duplicate hardcoded aria-label)
     const scrim = mountNode.querySelector<HTMLDivElement>('.e3-pause-scrim')!;
     const title = mountNode.querySelector<HTMLHeadingElement>('h2.e3-title')!;
     expect(title.id).toBeTruthy();
+    expect(title.textContent).toBe('Gerry Engine — Platform & Controls');
     expect(scrim.getAttribute('aria-labelledby')).toBe(title.id);
     expect(scrim.getAttribute('aria-label')).toBeNull();
+    expect(mountNode.textContent).toContain('Desktop & Mobile');
+    expect(TIER1_COMPOSITOR_CSS).toContain('safe-area-inset');
+    expect(TIER1_COMPOSITOR_CSS).toContain('pointer: coarse');
+    expect(TIER1_COMPOSITOR_CSS).toContain('touch-action: manipulation');
 
     // 2. Dynamic percentage span inside slider <label> is aria-hidden="true" so accessible name stays stable
     const masterSlider = mountNode.querySelector<HTMLInputElement>(

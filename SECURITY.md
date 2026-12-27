@@ -1,4 +1,4 @@
-# Security Policy
+# Security Policy — Gerry Engine
 
 ## Supported Versions
 
@@ -13,8 +13,8 @@
 
 Instead, report vulnerabilities privately via GitHub Security Advisories or private maintainer email:
 
-- **Private Advisory URL:** `https://github.com/OWNER/3.engine/security/advisories/new`
-- **Private Security Contact:** `security@example.invalid` *(configured before publication via `scripts/configure-repo.mjs`)*
+- **Private Advisory URL:** `https://github.com/alexandrecoutu82-source/gerry-engine/security/advisories/new`
+- **Private Security Contact:** `alexandre.coutu82@gmail.com`
 
 Please include:
 1. A clear description of the vulnerability and affected crate/package (`file:line` if known).

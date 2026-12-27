@@ -1,0 +1,20 @@
+{
+  "name": "Gerry Engine — WebGPU & Rust/Wasm Stress Arena",
+  "short_name": "Gerry Engine",
+  "description": "High-Throughput 3D/2D WebGPU & Rust/Wasm Game Engine — Built for Desktop & Mobile.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#090D16",
+  "theme_color": "#090D16",
+  "categories": ["games", "entertainment", "developer"],
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

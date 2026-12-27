@@ -1,16 +1,16 @@
 {
   "name": "@3engine/bench-harness",
   "version": "0.1.0",
-  "description": "Falsifiable Phase 0 micro-benchmark harness and Playwright E2E hardware/software verification suite for 3.engine.",
+  "description": "Gerry Engine falsifiable Phase 0 micro-benchmark harness and Playwright E2E hardware/software verification suite.",
   "license": "Apache-2.0 OR MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/OWNER/3.engine.git",
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git",
     "directory": "apps/bench-harness"
   },
-  "homepage": "https://github.com/OWNER/3.engine",
+  "homepage": "https://github.com/alexandrecoutu82-source/gerry-engine",
   "bugs": {
-    "url": "https://github.com/OWNER/3.engine/issues"
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
   },
   "private": true,
   "type": "module",

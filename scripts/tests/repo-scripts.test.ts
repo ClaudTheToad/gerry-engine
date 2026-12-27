@@ -21,7 +21,9 @@ const RUN_ENV_SCRIPT = resolve(REPO_ROOT, 'scripts/run-env.mjs');
 
 // Build sentinel strings dynamically so `configure-repo.mjs --check` never flags this test file.
 const SLUG_PH = ['OWNER', '3.engine'].join('/');
+const GERRY_SLUG_PH = ['OWNER', 'gerry-engine'].join('/');
 const PAGES_DEMO_PH = [['OWNER', 'github', 'io'].join('.'), '3.engine'].join('/');
+const GERRY_PAGES_DEMO_PH = [['OWNER', 'github', 'io'].join('.'), 'gerry-engine'].join('/');
 const HANDLE_PH = ['@', 'OWNER'].join('');
 const SEC_EMAIL_PH = ['security', 'example.invalid'].join('@');
 const COND_EMAIL_PH = ['conduct', 'example.invalid'].join('@');
@@ -262,6 +264,36 @@ describe('scripts/configure-repo.mjs', () => {
     ]);
     expect(rerunAllowed.exitCode).toBe(0);
     expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('Warning: zero publication placeholders matched'));
+  });
+
+  it('also replaces gerry-engine slug, Pages demo URL, and --repo flag placeholders cleanly', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const tmpRepo = makeTempDir('gerry-cfg-test-');
+    writeFileSync(
+      join(tmpRepo, 'README.md'),
+      [
+        `Repo: https://github.com/${GERRY_SLUG_PH}`,
+        `Demo: https://${GERRY_PAGES_DEMO_PH}/`,
+        'pnpm configure:repo --owner <owner> --repo gerry-engine --email <email>',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    expect(runConfigureRepo(['--check', `--root=${tmpRepo}`]).exitCode).toBe(1);
+    const res = runConfigureRepo([
+      '--owner=studio-x',
+      '--repo=mobile-blast',
+      '--email=dev@studio-x.dev',
+      `--root=${tmpRepo}`,
+    ]);
+    expect(res.exitCode).toBe(0);
+    const readme = readFileSync(join(tmpRepo, 'README.md'), 'utf8');
+    expect(readme).toContain('Repo: https://github.com/studio-x/mobile-blast');
+    expect(readme).toContain('Demo: https://studio-x.github.io/mobile-blast/');
+    expect(readme).toContain('--repo mobile-blast');
+    expect(runConfigureRepo(['--check', `--root=${tmpRepo}`]).exitCode).toBe(0);
   });
 });
 

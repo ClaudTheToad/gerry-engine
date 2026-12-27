@@ -94,7 +94,7 @@ function showBenchRuntimeErrorBanner(message: string): void {
   if (msgEl) {
     const suffix =
       additionalBenchErrorCount > 0 ? ` (+${additionalBenchErrorCount} more)` : '';
-    msgEl.textContent = `3.engine bench runtime notice: ${primaryBenchErrorMessage}${suffix}`;
+    msgEl.textContent = `Gerry Engine bench runtime notice: ${primaryBenchErrorMessage}${suffix}`;
   }
 }
 
@@ -123,7 +123,7 @@ async function bootBenchHarness(flags: ParsedEngineUrlFlags): Promise<EngineBoot
       const msg = err.message || String(err);
       window.__ENGINE_RUNTIME_ERRORS__?.push(msg);
       showBenchRuntimeErrorBanner(msg);
-      console.error('[3.engine bench runtime error]', err);
+      console.error('[Gerry Engine bench runtime error]', err);
     },
   });
 
@@ -151,7 +151,7 @@ if (!initialFlags.noBoot) {
     const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
     window.__ENGINE_BOOT_ERROR__ = msg;
     showBenchRuntimeErrorBanner(err instanceof Error ? err.message : String(err));
-    console.error('[3.engine bench boot error]', err);
+    console.error('[Gerry Engine bench boot error]', err);
     throw err;
   });
 }

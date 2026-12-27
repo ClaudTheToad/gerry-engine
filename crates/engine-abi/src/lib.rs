@@ -1,4 +1,4 @@
-//! `#![no_std]` Cross-Layer Binary ABI Contracts for the 3.engine Web Game Engine.
+//! `#![no_std]` Cross-Layer Binary ABI Contracts for Gerry Engine.
 //!
 //! Every structure in this crate is `#[repr(C)]` with explicit cache-line or SIMD
 //! alignment, verified at compile time and unit-test time via `size_of`, `align_of`,
@@ -8,7 +8,7 @@
 #![cfg_attr(not(test), no_std)]
 
 #[cfg(not(target_endian = "little"))]
-compile_error!("3.engine ABI requires little-endian memory layout");
+compile_error!("Gerry Engine ABI requires little-endian memory layout");
 
 pub mod audio;
 pub mod input;

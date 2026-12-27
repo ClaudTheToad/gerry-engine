@@ -189,11 +189,24 @@ export class EngineUiOverlay {
     const title = this.doc.createElement('h2');
     title.id = titleId;
     title.className = 'e3-title';
-    title.textContent = '3.engine — Platform & Controls';
+
+    const brandName = this.doc.createElement('span');
+    brandName.className = 'e3-brand-name';
+    brandName.textContent = 'Gerry Engine';
+
+    const brandSep = this.doc.createElement('span');
+    brandSep.className = 'e3-brand-sep';
+    brandSep.textContent = ' — ';
+
+    const brandSub = this.doc.createElement('span');
+    brandSub.className = 'e3-brand-sub';
+    brandSub.textContent = 'Platform & Controls';
+
+    title.append(brandName, brandSep, brandSub);
 
     const resumeBtn = this.doc.createElement('button');
     resumeBtn.type = 'button';
-    resumeBtn.className = 'e3-btn';
+    resumeBtn.className = 'e3-btn e3-btn--primary';
     resumeBtn.setAttribute('data-action', 'resume');
     resumeBtn.textContent = 'Resume Game';
     resumeBtn.addEventListener('click', () => this.resume());
@@ -444,18 +457,33 @@ export class EngineUiOverlay {
 
   private renderStatusBadges(): void {
     this.badgeStrip.replaceChildren();
-    const badges = [
-      this.status.graphicsBackend === 'webgpu' ? 'GPU: WebGPU (SSBO)' : 'GPU: WebGL 2 (DataTexture)',
-      this.status.threadingMode === 'mode-a-worker-sab'
-        ? 'Topology: Mode A (Worker + SAB)'
-        : 'Topology: Mode B (MainThread + Pool)',
-      this.status.simdTier === 'relaxed-simd' ? 'Wasm: Relaxed-SIMD' : 'Wasm: IEEE SIMD128',
+    const badges: Array<{ readonly text: string; readonly accent?: 'amber' }> = [
+      {
+        text:
+          this.status.graphicsBackend === 'webgpu'
+            ? 'GPU: WebGPU (SSBO)'
+            : 'GPU: WebGL 2 (DataTexture)',
+      },
+      {
+        text:
+          this.status.threadingMode === 'mode-a-worker-sab'
+            ? 'Topology: Mode A (Worker + SAB)'
+            : 'Topology: Mode B (MainThread + Pool)',
+      },
+      {
+        text:
+          this.status.simdTier === 'relaxed-simd' ? 'Wasm: Relaxed-SIMD' : 'Wasm: IEEE SIMD128',
+      },
+      {
+        text: 'Desktop & Mobile',
+        accent: 'amber',
+      },
     ];
 
-    for (const text of badges) {
+    for (const badge of badges) {
       const span = this.doc.createElement('span');
-      span.className = 'e3-badge';
-      span.textContent = text;
+      span.className = badge.accent === 'amber' ? 'e3-badge e3-badge--amber' : 'e3-badge';
+      span.textContent = badge.text;
       this.badgeStrip.appendChild(span);
     }
 

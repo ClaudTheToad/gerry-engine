@@ -10,7 +10,7 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 publish = false
-description = "AoSoA Simulation, Tiered Rapier/Parry Physics, SIMD128 Culling & Acoustic Raycasts (Zero-Glue Wasm cdylib)"
+description = "Gerry Engine AoSoA Simulation, Tiered Rapier 3D/2D & Parry Physics, SIMD128 Culling & Acoustic Raycasts (Zero-Glue Wasm cdylib)"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Repository publication configurator for 3.engine (Node >= 22, zero dependencies).
+ * Repository publication configurator for Gerry Engine (Node >= 22, zero dependencies).
  *
  * Atomically replaces repository owner/name placeholders, CODEOWNERS handles/teams, and
  * private security/conduct contact emails across all repository manifests, docs,
@@ -21,8 +21,14 @@ const __dirname = dirname(__filename);
 const DEFAULT_REPO_ROOT = resolve(__dirname, '..');
 
 // Construct sentinel needles dynamically so this script never triggers raw repo scans on itself.
-const SLUG_NEEDLE = ['OWNER', '3.engine'].join('/');
-const PAGES_DEMO_NEEDLE = [['OWNER', 'github', 'io'].join('.'), '3.engine'].join('/');
+const SLUG_NEEDLES = [
+  ['OWNER', 'gerry-engine'].join('/'),
+  ['OWNER', '3.engine'].join('/'),
+];
+const PAGES_DEMO_NEEDLES = [
+  [['OWNER', 'github', 'io'].join('.'), 'gerry-engine'].join('/'),
+  [['OWNER', 'github', 'io'].join('.'), '3.engine'].join('/'),
+];
 const HANDLE_NEEDLE = ['@', 'OWNER'].join('');
 const CONDUCT_EMAIL_NEEDLE = ['conduct', 'example.invalid'].join('@');
 const SECURITY_EMAIL_NEEDLE = ['security', 'example.invalid'].join('@');
@@ -84,7 +90,7 @@ const RESERVED_EMAIL_TLDS = ['.invalid', '.test', '.localhost', '.example'];
 const RESERVED_EMAIL_DOMAINS = ['example.com', 'example.org', 'example.net'];
 
 function printHelp() {
-  console.log(`3.engine Repository Configurator
+  console.log(`Gerry Engine Repository Configurator
 
 Usage:
   node scripts/configure-repo.mjs --owner <owner> --repo <repo> --email <email> [options]
@@ -93,7 +99,7 @@ Usage:
 
 Options:
   --owner <owner>             GitHub organization or username (1-39 chars, no leading/trailing/double '-')
-  --repo <repo>               GitHub repository name (e.g. 3.engine)
+  --repo <repo>               GitHub repository name (e.g. gerry-engine)
   --email <email>             Private maintainer email for Code of Conduct & Security contact
   --security-email <email>    Optional override for SECURITY.md contact email
   --conduct-email <email>     Optional override for CODE_OF_CONDUCT.md contact email
@@ -286,8 +292,8 @@ export function findRemainingPlaceholders(relPath, content) {
     const line = lines[i];
     HANDLE_RE.lastIndex = 0;
     if (
-      line.includes(SLUG_NEEDLE) ||
-      line.includes(PAGES_DEMO_NEEDLE) ||
+      SLUG_NEEDLES.some((needle) => line.includes(needle)) ||
+      PAGES_DEMO_NEEDLES.some((needle) => line.includes(needle)) ||
       HANDLE_RE.test(line) ||
       line.includes(CONDUCT_EMAIL_NEEDLE) ||
       line.includes(SECURITY_EMAIL_NEEDLE)
@@ -332,16 +338,20 @@ export function transformContent(relPath, content, opts) {
   }
   CONFIGURED_NOTE_RE.lastIndex = 0;
 
-  if (updated.includes(SLUG_NEEDLE)) {
-    const parts = updated.split(SLUG_NEEDLE);
-    replacements += parts.length - 1;
-    updated = parts.join(targetSlug);
+  for (const slugNeedle of SLUG_NEEDLES) {
+    if (updated.includes(slugNeedle)) {
+      const parts = updated.split(slugNeedle);
+      replacements += parts.length - 1;
+      updated = parts.join(targetSlug);
+    }
   }
 
-  if (updated.includes(PAGES_DEMO_NEEDLE)) {
-    const parts = updated.split(PAGES_DEMO_NEEDLE);
-    replacements += parts.length - 1;
-    updated = parts.join(targetPagesDemo);
+  for (const pagesDemoNeedle of PAGES_DEMO_NEEDLES) {
+    if (updated.includes(pagesDemoNeedle)) {
+      const parts = updated.split(pagesDemoNeedle);
+      replacements += parts.length - 1;
+      updated = parts.join(targetPagesDemo);
+    }
   }
 
   HANDLE_RE.lastIndex = 0;
@@ -366,12 +376,15 @@ export function transformContent(relPath, content, opts) {
     updated = parts.join(securityEmail);
   }
 
-  if (relPath === 'README.md' && opts.repo !== '3.engine') {
-    const repoFlagNeedle = '--repo 3.engine';
-    if (updated.includes(repoFlagNeedle)) {
-      const parts = updated.split(repoFlagNeedle);
-      replacements += parts.length - 1;
-      updated = parts.join(`--repo ${opts.repo}`);
+  if (relPath === 'README.md') {
+    for (const defaultRepo of ['gerry-engine', '3.engine']) {
+      if (opts.repo === defaultRepo) continue;
+      const repoFlagNeedle = `--repo ${defaultRepo}`;
+      if (updated.includes(repoFlagNeedle)) {
+        const parts = updated.split(repoFlagNeedle);
+        replacements += parts.length - 1;
+        updated = parts.join(`--repo ${opts.repo}`);
+      }
     }
   }
 

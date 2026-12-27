@@ -90,6 +90,7 @@ const LBL_US = encodeLabel('US');
 const LBL_UPL = encodeLabel('UPL:');
 const LBL_KB = encodeLabel('KB VRAM:');
 const LBL_MB = encodeLabel('MB');
+const LBL_BRAND = encodeLabel('GERRY ENGINE');
 
 /**
  * Writes an unsigned integer into `buf` starting at `cursor` with **0 string allocations**.
@@ -215,14 +216,14 @@ export class ZeroGcTelemetryHud {
       if (i === 7 || i === 8) continue; // center gap
       const hOff = (8 * 16 + i) << 2;
       const vOff = (i * 16 + 8) << 2;
-      chPixels[hOff] = 94;
-      chPixels[hOff + 1] = 248;
-      chPixels[hOff + 2] = 212;
-      chPixels[hOff + 3] = 230;
-      chPixels[vOff] = 94;
-      chPixels[vOff + 1] = 248;
-      chPixels[vOff + 2] = 212;
-      chPixels[vOff + 3] = 230;
+      chPixels[hOff] = 34;
+      chPixels[hOff + 1] = 211;
+      chPixels[hOff + 2] = 238;
+      chPixels[hOff + 3] = 235;
+      chPixels[vOff] = 34;
+      chPixels[vOff + 1] = 211;
+      chPixels[vOff + 2] = 238;
+      chPixels[vOff + 3] = 235;
     }
     this.crosshairTex = new THREE.DataTexture(
       chPixels,
@@ -353,21 +354,27 @@ export class ZeroGcTelemetryHud {
     this.lastRasterizeMs = nowMs;
     this.uploadCount += 1;
 
-    // Dark translucent background (16, 22, 32, 205) — NO backdrop-filter swapchain readback!
+    // Dark obsidian-slate translucent background (16, 22, 34, 210) — NO backdrop-filter swapchain readback!
     const px = this.pixels;
     for (let i = 0; i < px.length; i += 4) {
       px[i] = 16;
       px[i + 1] = 22;
-      px[i + 2] = 32;
-      px[i + 3] = 205;
+      px[i + 2] = 34;
+      px[i + 3] = 210;
     }
 
-    // 1px accent top border
+    // 1px brand accent top border: Electric Cyan (#22D3EE) -> Forge Amber (#F59E0B) right accent
     for (let x = 0; x < HUD_TEX_WIDTH; x++) {
       const o = x << 2;
-      px[o] = 56;
-      px[o + 1] = 189;
-      px[o + 2] = 248;
+      if (x < 180) {
+        px[o] = 34;
+        px[o + 1] = 211;
+        px[o + 2] = 238;
+      } else {
+        px[o] = 245;
+        px[o + 1] = 158;
+        px[o + 2] = 11;
+      }
       px[o + 3] = 255;
     }
 
@@ -381,7 +388,7 @@ export class ZeroGcTelemetryHud {
     len = writeBytes(lb, len, LBL_FT);
     len = writeFixed2Ascii(lb, len, snap.frameTimeMs);
     len = writeBytes(lb, len, LBL_MS);
-    this.blitAsciiLine(lb, len, 4, 4, 94, 248, 212);
+    this.blitAsciiLine(lb, len, 4, 4, 34, 211, 238);
 
     // Line 2 (y = 14): "ENT:50000 VIS:17500 BKT:32"
     len = 0;
@@ -391,7 +398,7 @@ export class ZeroGcTelemetryHud {
     len = writeUintAscii(lb, len, snap.visibleInstances);
     len = writeBytes(lb, len, LBL_BKT);
     len = writeUintAscii(lb, len, snap.activeBuckets);
-    this.blitAsciiLine(lb, len, 4, 14, 226, 232, 240);
+    this.blitAsciiLine(lb, len, 4, 14, 248, 250, 252);
 
     // Line 3 (y = 24): "AWK:2200 VOX:64 DSP:98US"
     len = 0;
@@ -402,16 +409,17 @@ export class ZeroGcTelemetryHud {
     len = writeBytes(lb, len, LBL_DSP);
     len = writeUintAscii(lb, len, Math.round(snap.audioQuantumUs));
     len = writeBytes(lb, len, LBL_US);
-    this.blitAsciiLine(lb, len, 4, 24, 226, 232, 240);
+    this.blitAsciiLine(lb, len, 4, 24, 248, 250, 252);
 
-    // Line 4 (y = 34): "UPL:560KB VRAM:86MB"
+    // Line 4 (y = 34): "UPL:560KB VRAM:86MB" + right-aligned "GERRY ENGINE" brand tag (Forge Amber #FB923C)
     len = 0;
     len = writeBytes(lb, len, LBL_UPL);
     len = writeUintAscii(lb, len, Math.round(snap.uploadBytesPerFrame / 1024));
     len = writeBytes(lb, len, LBL_KB);
     len = writeUintAscii(lb, len, Math.round(snap.vramTexturesBytes / (1024 * 1024)));
     len = writeBytes(lb, len, LBL_MB);
-    this.blitAsciiLine(lb, len, 4, 34, 194, 208, 228);
+    this.blitAsciiLine(lb, len, 4, 34, 186, 204, 226);
+    this.blitAsciiLine(LBL_BRAND, LBL_BRAND.length, 181, 34, 251, 146, 60);
 
     // Rolling 120-frame frame-time sparkline bar graph (y = 45..61, x = 4..243, 2px per bar)
     const graphBaseY = 61;
@@ -421,13 +429,13 @@ export class ZeroGcTelemetryHud {
       const idx = (this.historyWriteIdx + s) % histLen;
       const ft = this.frameHistoryMs[idx] ?? 0;
       if (ft <= 0) continue;
-      // 16.66 ms maps to full 16px bar; 8.33 ms (120Hz budget) maps to 8px green/cyan
+      // 16.66 ms maps to full 16px bar; 8.33 ms (120Hz budget) maps to 8px Electric Cyan
       const barH = Math.max(1, Math.min(maxBarH, Math.round(ft)));
       const over120 = ft > 8.5;
       const over60 = ft > 16.8;
-      const r = over60 ? 244 : over120 ? 250 : 52;
-      const g = over60 ? 63 : over120 ? 204 : 211;
-      const b = over60 ? 94 : over120 ? 21 : 153;
+      const r = over60 ? 244 : over120 ? 245 : 34;
+      const g = over60 ? 63 : over120 ? 158 : 211;
+      const b = over60 ? 94 : over120 ? 11 : 238;
 
       const x0 = 4 + s * 2;
       for (let dy = 0; dy < barH; dy++) {

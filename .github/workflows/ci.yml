@@ -215,9 +215,10 @@ jobs:
       - name: Build production Vite bundles
         run: pnpm build
 
-      - name: Verify production dist/wasm & favicon artifacts exist
+      - name: Verify production dist/wasm, favicon & manifest artifacts exist
         run: |
           test -f apps/sandbox/dist/favicon.svg
+          test -f apps/sandbox/dist/manifest.webmanifest
           test -f apps/sandbox/dist/wasm/engine_sim_simd128.wasm
           test -f apps/sandbox/dist/wasm/engine_sim_relaxed.wasm
           test -f apps/sandbox/dist/wasm/engine_audio_dsp.wasm
@@ -336,6 +337,7 @@ jobs:
       - name: Verify sandbox & bench-harness dist/wasm artifacts are present
         run: |
           test -f apps/sandbox/dist/favicon.svg
+          test -f apps/sandbox/dist/manifest.webmanifest
           test -f apps/sandbox/dist/wasm/engine_sim_simd128.wasm
           test -f apps/sandbox/dist/wasm/engine_sim_relaxed.wasm
           test -f apps/sandbox/dist/wasm/engine_audio_dsp.wasm

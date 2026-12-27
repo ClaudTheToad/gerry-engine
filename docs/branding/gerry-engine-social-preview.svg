@@ -1,0 +1,260 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-label="Gerry Engine — High-Throughput 3D/2D WebGPU and Rust/Wasm Game Engine Built for Desktop and Mobile">
+  <title>Gerry Engine — High-Throughput 3D/2D WebGPU &amp; Rust/Wasm Game Engine — Built for Desktop &amp; Mobile</title>
+  <defs>
+    <!-- Background & Atmospheric Lighting -->
+    <linearGradient id="sp-bg" x1="0" y1="0" x2="1280" y2="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1222"/>
+      <stop offset="50%" stop-color="#090D16"/>
+      <stop offset="100%" stop-color="#060911"/>
+    </linearGradient>
+    <radialGradient id="sp-glow-cyan" cx="215" cy="255" r="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#06B6D4" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#090D16" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sp-glow-amber" cx="1095" cy="490" r="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.20"/>
+      <stop offset="48%" stop-color="#FB923C" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#090D16" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sp-glow-top" cx="760" cy="40" r="460" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#090D16" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Grid & Accents -->
+    <linearGradient id="sp-grid-fade" x1="0" y1="390" x2="0" y2="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0"/>
+      <stop offset="30%" stop-color="#22D3EE" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0.24"/>
+    </linearGradient>
+    <linearGradient id="sp-horizon" x1="0" y1="0" x2="1280" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#22D3EE" stop-opacity="0.30"/>
+      <stop offset="75%" stop-color="#F59E0B" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="sp-top-bar" x1="0" y1="0" x2="1280" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="55%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="sp-word-engine" x1="630" y1="185" x2="1040" y2="265" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="45%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="sp-amber-text" x1="500" y1="330" x2="760" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="50%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+    <linearGradient id="sp-rule" x1="348" y1="0" x2="710" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="60%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+
+    <!-- Logo Mark Gradients -->
+    <linearGradient id="sp-lm-bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#152238"/>
+      <stop offset="55%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#070A12"/>
+    </linearGradient>
+    <linearGradient id="sp-lm-frame" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#334155" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0.62"/>
+    </linearGradient>
+    <linearGradient id="sp-lm-cyan-hi" x1="12" y1="9" x2="34" y2="26" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="sp-lm-cyan-mid" x1="32" y1="9" x2="52" y2="25" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="sp-lm-cyan-left" x1="12" y1="20" x2="22" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#0891B2"/>
+    </linearGradient>
+    <linearGradient id="sp-lm-cyan-deep" x1="12" y1="43" x2="32" y2="55" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0891B2"/>
+      <stop offset="100%" stop-color="#0E7490"/>
+    </linearGradient>
+    <linearGradient id="sp-lm-cyan-base" x1="32" y1="44" x2="52" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#0E7490"/>
+    </linearGradient>
+    <linearGradient id="sp-lm-amber-top" x1="27" y1="30" x2="52" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="45%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="sp-lm-amber-bot" x1="27" y1="34" x2="52" y2="39" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+
+    <pattern id="sp-dots" width="30" height="30" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.1" fill="#334155" fill-opacity="0.35"/>
+    </pattern>
+  </defs>
+
+  <!-- Base Obsidian Canvas & Atmospheric Glows -->
+  <rect width="1280" height="640" fill="url(#sp-bg)"/>
+  <rect width="1280" height="400" fill="url(#sp-dots)" opacity="0.7"/>
+  <rect width="1280" height="640" fill="url(#sp-glow-cyan)"/>
+  <rect width="1280" height="640" fill="url(#sp-glow-amber)"/>
+  <rect width="1280" height="640" fill="url(#sp-glow-top)"/>
+
+  <!-- 3D Perspective Floor Grid -->
+  <g stroke="url(#sp-grid-fade)" stroke-width="1" fill="none">
+    <line x1="640" y1="400" x2="640" y2="640"/>
+    <line x1="590" y1="400" x2="440" y2="640"/>
+    <line x1="690" y1="400" x2="840" y2="640"/>
+    <line x1="540" y1="400" x2="240" y2="640"/>
+    <line x1="740" y1="400" x2="1040" y2="640"/>
+    <line x1="490" y1="400" x2="40" y2="640"/>
+    <line x1="790" y1="400" x2="1240" y2="640"/>
+    <line x1="440" y1="400" x2="-160" y2="640"/>
+    <line x1="840" y1="400" x2="1440" y2="640"/>
+  </g>
+  <g fill="none">
+    <line x1="0" y1="400" x2="1280" y2="400" stroke="url(#sp-horizon)" stroke-width="1"/>
+    <line x1="0" y1="432" x2="1280" y2="432" stroke="#22D3EE" stroke-opacity="0.07" stroke-width="1"/>
+    <line x1="0" y1="474" x2="1280" y2="474" stroke="#22D3EE" stroke-opacity="0.09" stroke-width="1"/>
+    <line x1="0" y1="530" x2="1280" y2="530" stroke="#22D3EE" stroke-opacity="0.12" stroke-width="1"/>
+    <line x1="0" y1="596" x2="1280" y2="596" stroke="#06B6D4" stroke-opacity="0.15" stroke-width="1"/>
+  </g>
+
+  <!-- Subtle Right-Side Isometric Prism Cluster -->
+  <g transform="translate(1038, 128)" opacity="0.82">
+    <line x1="100" y1="60" x2="162" y2="96" stroke="#22D3EE" stroke-opacity="0.22" stroke-width="1.2" stroke-dasharray="3 3"/>
+    <line x1="100" y1="142" x2="162" y2="178" stroke="#F59E0B" stroke-opacity="0.24" stroke-width="1.2" stroke-dasharray="3 3"/>
+    <polygon points="100,16 158,50 158,118 100,152 42,118 42,50" fill="#0B1324" fill-opacity="0.45" stroke="#22D3EE" stroke-opacity="0.22" stroke-width="1.2"/>
+    <polyline points="42,50 100,84 158,50" fill="none" stroke="#22D3EE" stroke-opacity="0.26" stroke-width="1.2"/>
+    <line x1="100" y1="84" x2="100" y2="152" stroke="#22D3EE" stroke-opacity="0.24" stroke-width="1.2"/>
+    <polygon points="100,54 125,69 100,84 75,69" fill="#F59E0B" fill-opacity="0.22" stroke="#FB923C" stroke-opacity="0.55" stroke-width="1"/>
+    <polygon points="75,69 100,84 100,114 75,99" fill="#F59E0B" fill-opacity="0.12" stroke="#F59E0B" stroke-opacity="0.35" stroke-width="1"/>
+    <polygon points="125,69 100,84 100,114 125,99" fill="#06B6D4" fill-opacity="0.16" stroke="#22D3EE" stroke-opacity="0.4" stroke-width="1"/>
+    <circle cx="100" cy="16" r="3.2" fill="#22D3EE" fill-opacity="0.75"/>
+    <circle cx="158" cy="50" r="2.8" fill="#F59E0B" fill-opacity="0.8"/>
+    <circle cx="42" cy="118" r="2.8" fill="#22D3EE" fill-opacity="0.6"/>
+    <circle cx="100" cy="84" r="3.2" fill="#FEF3C7" fill-opacity="0.85"/>
+  </g>
+
+  <!-- Top Accent Line -->
+  <rect x="0" y="0" width="1280" height="4" fill="url(#sp-top-bar)"/>
+
+  <!-- Top Header Strip (inside 64px safe margin) -->
+  <g transform="translate(84, 58)">
+    <g>
+      <rect x="0" y="0" width="336" height="32" rx="16" fill="#0F172A" fill-opacity="0.92" stroke="#1E293B" stroke-width="1.2"/>
+      <circle cx="18" cy="16" r="4" fill="#22D3EE"/>
+      <text x="32" y="20.5" fill="#22D3EE" font-family="'Cascadia Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12.5" font-weight="700" letter-spacing="1.6">OPEN-SOURCE 3D / 2D GAME ENGINE</text>
+    </g>
+
+    <g transform="translate(878, 0)">
+      <rect x="0" y="0" width="234" height="32" rx="16" fill="#0F172A" fill-opacity="0.92" stroke="#1E293B" stroke-width="1.2"/>
+      <circle cx="18" cy="16" r="4" fill="#F59E0B"/>
+      <text x="32" y="20.5" fill="#F8FAFC" font-family="'Cascadia Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12.5" font-weight="700" letter-spacing="1.2">RUST + WASM + WEBGPU</text>
+    </g>
+  </g>
+
+  <!-- Hero Focal Section (y = 148..388) -->
+  <!-- Orbital Reticle + Large Gerry Engine Logomark (192x192 centered at 186, 256, clears reticle cleanly) -->
+  <g transform="translate(186, 256)">
+    <circle cx="0" cy="0" r="142" fill="none" stroke="#1E293B" stroke-width="1" stroke-dasharray="4 6"/>
+    <circle cx="0" cy="0" r="128" fill="none" stroke="#06B6D4" stroke-opacity="0.22" stroke-width="1.2"/>
+    <path d="M -128 -26 A 128 128 0 0 1 -26 -128" fill="none" stroke="#22D3EE" stroke-opacity="0.7" stroke-width="2.2" stroke-linecap="round"/>
+    <path d="M 128 26 A 128 128 0 0 1 26 128" fill="none" stroke="#F59E0B" stroke-opacity="0.65" stroke-width="2.2" stroke-linecap="round"/>
+    <circle cx="-128" cy="0" r="2.8" fill="#22D3EE" fill-opacity="0.7"/>
+    <circle cx="128" cy="0" r="2.8" fill="#F59E0B" fill-opacity="0.7"/>
+  </g>
+  <g transform="translate(90, 160) scale(3)">
+    <rect width="64" height="64" rx="14" fill="url(#sp-lm-bg)"/>
+    <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.25" fill="none" stroke="url(#sp-lm-frame)" stroke-width="1.3"/>
+    <polygon points="32,20 42.5,26 42.5,38 32,44 21.5,38 21.5,26" fill="#090D16" fill-opacity="0.65" stroke="#1E293B" stroke-width="0.65"/>
+    <polygon points="12,20.5 32,9 32,20 21.5,26" fill="url(#sp-lm-cyan-hi)"/>
+    <polygon points="32,9 52,20.5 42.5,26 32,20" fill="url(#sp-lm-cyan-mid)"/>
+    <polygon points="12,20.5 21.5,26 21.5,38 12,43.5" fill="url(#sp-lm-cyan-left)"/>
+    <polygon points="12,43.5 21.5,38 32,44 32,55" fill="url(#sp-lm-cyan-deep)"/>
+    <polygon points="32,55 32,44 42.5,38 52,43.5" fill="url(#sp-lm-cyan-base)"/>
+    <polygon points="42.5,38 52,43.5 52,37 42.5,37" fill="#06B6D4"/>
+    <polyline points="12,20.5 32,9 52,20.5" fill="none" stroke="#CFFAFE" stroke-width="0.75" stroke-opacity="0.68" stroke-linejoin="round"/>
+    <line x1="32" y1="9" x2="32" y2="20" stroke="#A5F3FC" stroke-width="0.65" stroke-opacity="0.45"/>
+    <polygon points="30.5,30.2 52,30.2 52,34.1 27.6,34.1" fill="url(#sp-lm-amber-top)"/>
+    <polygon points="27.6,34.1 52,34.1 52,38 30.5,38" fill="url(#sp-lm-amber-bot)"/>
+    <line x1="30.5" y1="30.2" x2="52" y2="30.2" stroke="#FEF3C7" stroke-width="0.75" stroke-opacity="0.75"/>
+    <polygon points="27.6,34.1 31.2,31.75 33.4,34.1 31.2,36.45" fill="#FEF3C7" fill-opacity="0.92"/>
+  </g>
+
+  <!-- Primary Brand Lockup (x = 348) -->
+  <text x="346" y="236" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="80" font-weight="900" letter-spacing="4">
+    <tspan fill="#F8FAFC">GERRY </tspan><tspan fill="url(#sp-word-engine)">ENGINE</tspan>
+  </text>
+
+  <rect x="348" y="256" width="340" height="4" rx="2" fill="url(#sp-rule)"/>
+
+  <!-- 2-Line High-Impact Tagline -->
+  <text x="348" y="306" fill="#E2E8F0" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="24" font-weight="600" letter-spacing="0.2">
+    High-Throughput 3D/2D WebGPU &amp; Rust/Wasm Game Engine
+  </text>
+  <text x="348" y="344" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="24" font-weight="600" letter-spacing="0.2">
+    <tspan fill="#94A3B8">Built for </tspan><tspan fill="url(#sp-amber-text)" font-weight="700">Desktop &amp; Mobile</tspan><tspan fill="#94A3B8">  •  50,000+ SIMD Entities at 60 FPS</tspan>
+  </text>
+
+  <!-- 4 Glass Capability Cards (x = 84..1196, 4 × 260px + 3 × 24px = 1112px) -->
+  <g transform="translate(84, 424)">
+    <!-- Card 1: WebGPU & WebGL 2 -->
+    <g>
+      <rect x="0" y="0" width="260" height="114" rx="14" fill="#111827" fill-opacity="0.92" stroke="#263449" stroke-width="1.2"/>
+      <rect x="18" y="0" width="84" height="3" rx="1.5" fill="#22D3EE"/>
+      <circle cx="24" cy="34" r="5" fill="#22D3EE"/>
+      <text x="38" y="39" fill="#F8FAFC" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700">WebGPU &amp; WebGL 2</text>
+      <text x="20" y="68" fill="#94A3B8" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500">Three.js TSL shaders with</text>
+      <text x="20" y="90" fill="#CBD5E1" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500">automatic WebGL 2 fallback</text>
+    </g>
+
+    <!-- Card 2: Rust Wasm SIMD128 -->
+    <g transform="translate(284, 0)">
+      <rect x="0" y="0" width="260" height="114" rx="14" fill="#111827" fill-opacity="0.92" stroke="#263449" stroke-width="1.2"/>
+      <rect x="18" y="0" width="84" height="3" rx="1.5" fill="#F59E0B"/>
+      <circle cx="24" cy="34" r="5" fill="#F59E0B"/>
+      <text x="38" y="39" fill="#F8FAFC" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700">Rust Wasm SIMD128</text>
+      <text x="20" y="68" fill="#94A3B8" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500">Zero-GC AoSoA ECS &amp; Rapier</text>
+      <text x="20" y="90" fill="#CBD5E1" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500">2D/3D physics in ~509 KB</text>
+    </g>
+
+    <!-- Card 3: 3D Spatial DSP -->
+    <g transform="translate(568, 0)">
+      <rect x="0" y="0" width="260" height="114" rx="14" fill="#111827" fill-opacity="0.92" stroke="#263449" stroke-width="1.2"/>
+      <rect x="18" y="0" width="84" height="3" rx="1.5" fill="#06B6D4"/>
+      <circle cx="24" cy="34" r="5" fill="#06B6D4"/>
+      <text x="38" y="39" fill="#F8FAFC" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700">3D Spatial DSP</text>
+      <text x="20" y="68" fill="#94A3B8" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500">#![no_std] AudioWorklet HRTF,</text>
+      <text x="20" y="90" fill="#CBD5E1" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500">occlusion &amp; reverb in ~23 KB</text>
+    </g>
+
+    <!-- Card 4: Mobile & PWA Ready -->
+    <g transform="translate(852, 0)">
+      <rect x="0" y="0" width="260" height="114" rx="14" fill="#111827" fill-opacity="0.92" stroke="#263449" stroke-width="1.2"/>
+      <rect x="18" y="0" width="84" height="3" rx="1.5" fill="#FB923C"/>
+      <circle cx="24" cy="34" r="5" fill="#FB923C"/>
+      <text x="38" y="39" fill="#F8FAFC" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700">Mobile &amp; PWA Ready</text>
+      <text x="20" y="68" fill="#94A3B8" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500">Dual-Mode A/B execution for</text>
+      <text x="20" y="90" fill="#CBD5E1" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500">iOS, Android, WebViews &amp; PWA</text>
+    </g>
+  </g>
+
+  <!-- Clean Footer Strip (inside 64px safe margin) -->
+  <g transform="translate(84, 586)">
+    <text x="0" y="0" fill="#94A3B8" font-family="'Cascadia Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="14" font-weight="600">
+      github.com/alexandrecoutu82-source/gerry-engine
+    </text>
+    <text x="1112" y="0" text-anchor="end" fill="#22D3EE" font-family="'Cascadia Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="14" font-weight="600" letter-spacing="0.8">
+      APACHE-2.0 / MIT  <tspan fill="#475569">|</tspan>  <tspan fill="#FBBF24">DESKTOP • MOBILE • WEB</tspan>
+    </text>
+  </g>
+</svg>

@@ -3,15 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "license": "Apache-2.0 OR MIT",
-  "description": "Zero-GC AudioWorklet host, lock-free SAB SPSC & transferable pool transports, and chunked PCM bank uploader for 3.engine",
+  "description": "Gerry Engine zero-GC AudioWorklet host, lock-free SAB SPSC & mobile-ready transferable pool transports, and chunked PCM bank uploader.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/OWNER/3.engine.git",
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git",
     "directory": "packages/audio-host"
   },
-  "homepage": "https://github.com/OWNER/3.engine",
+  "homepage": "https://github.com/alexandrecoutu82-source/gerry-engine",
   "bugs": {
-    "url": "https://github.com/OWNER/3.engine/issues"
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
   },
   "type": "module",
   "main": "./src/index.ts",

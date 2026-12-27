@@ -190,6 +190,7 @@ jobs:
           pnpm cook:asset --self-test
           pnpm --filter @3engine/sandbox build
           test -f apps/sandbox/dist/favicon.svg
+          test -f apps/sandbox/dist/manifest.webmanifest
           test -f apps/sandbox/dist/wasm/engine_sim_simd128.wasm
           test -f apps/sandbox/dist/wasm/engine_sim_relaxed.wasm
           test -f apps/sandbox/dist/wasm/engine_audio_dsp.wasm
@@ -212,12 +213,12 @@ jobs:
              LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md \
              stage-wasm/
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
-            -I 'gzip -n' -cf "release-dist/3engine-wasm-${VERSION}.tar.gz" -C stage-wasm .
+            -I 'gzip -n' -cf "release-dist/gerry-engine-wasm-${VERSION}.tar.gz" -C stage-wasm .
 
           cp -R apps/sandbox/dist/. stage-sandbox/
           cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md stage-sandbox/
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
-            -I 'gzip -n' -cf "release-dist/3engine-sandbox-${VERSION}.tar.gz" -C stage-sandbox .
+            -I 'gzip -n' -cf "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz" -C stage-sandbox .
 
           (
             cd release-dist
@@ -225,8 +226,8 @@ jobs:
               engine_sim_simd128.wasm \
               engine_sim_relaxed.wasm \
               engine_audio_dsp.wasm \
-              "3engine-wasm-${VERSION}.tar.gz" \
-              "3engine-sandbox-${VERSION}.tar.gz" > SHA256SUMS.txt
+              "gerry-engine-wasm-${VERSION}.tar.gz" \
+              "gerry-engine-sandbox-${VERSION}.tar.gz" > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
@@ -287,8 +288,8 @@ jobs:
 
           \`\`\`bash
           sha256sum --check SHA256SUMS.txt
-          gh attestation verify "3engine-wasm-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}"
-          gh attestation verify "3engine-sandbox-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}"
+          gh attestation verify "gerry-engine-wasm-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}"
+          gh attestation verify "gerry-engine-sandbox-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}"
           \`\`\`
           EOF
 
@@ -303,9 +304,9 @@ jobs:
             release-dist/engine_sim_simd128.wasm \
             release-dist/engine_sim_relaxed.wasm \
             release-dist/engine_audio_dsp.wasm \
-            "release-dist/3engine-wasm-${VERSION}.tar.gz" \
-            "release-dist/3engine-sandbox-${VERSION}.tar.gz" \
+            "release-dist/gerry-engine-wasm-${VERSION}.tar.gz" \
+            "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz" \
             release-dist/SHA256SUMS.txt \
-            --title "3.engine ${VERSION}" \
+            --title "Gerry Engine ${VERSION}" \
             --notes-file release-notes.md \
             "${EXTRA_FLAGS[@]}"

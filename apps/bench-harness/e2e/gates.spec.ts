@@ -372,11 +372,22 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     const errors = await attachErrorCollectors(page);
 
     await page.goto(isCiSoftware ? '/?preset=120hz&forceWebGL=1' : '/?preset=120hz');
+    await expect(page).toHaveTitle(/Gerry Engine/i);
 
-    // Verify static SVG favicon resolves cleanly with 200 OK (no `/favicon.ico` 404 noise)
+    // Verify static SVG favicon and PWA web manifest resolve cleanly with 200 OK (zero 404/CSP noise)
     const faviconResp = await page.request.get('/favicon.svg');
     expect(faviconResp.status()).toBe(200);
     expect(faviconResp.headers()['content-type'] ?? '').toContain('svg');
+
+    const manifestResp = await page.request.get('/manifest.webmanifest');
+    expect(manifestResp.status()).toBe(200);
+    const manifestJson = (await manifestResp.json()) as {
+      name?: string;
+      short_name?: string;
+      theme_color?: string;
+    };
+    expect(manifestJson.short_name).toBe('Gerry Engine');
+    expect(manifestJson.theme_color).toBe('#090D16');
 
     // 1. Verify Cross-Origin Isolation (COOP + COEP) & Hardware WebGPU Adapter (!SwiftShader in hardware-gpu)
     const platformProbe = await page.evaluate(async () => {
@@ -615,11 +626,13 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
       );
       return {
         hasHeadingLink: Boolean(heading && heading.tagName === 'H2'),
+        headingText: heading?.textContent ?? '',
         rebindAriaLabel: rebindBtn?.getAttribute('aria-label') ?? '',
         sliderValAriaHidden: sliderVal?.getAttribute('aria-hidden') ?? '',
       };
     });
     expect(ariaCheck.hasHeadingLink).toBe(true);
+    expect(ariaCheck.headingText).toContain('Gerry Engine');
     expect(ariaCheck.rebindAriaLabel).toContain('Move Forward');
     expect(ariaCheck.sliderValAriaHidden).toBe('true');
 
@@ -1128,17 +1141,17 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     await expectZeroErrorsAndCspViolations(page, errors);
   });
 
-  test('Gate 0.1E — GitHub Pages /3.engine/ Subpath Boot & @3engine/bench-harness Smoke Test', async ({
+  test('Gate 0.1E — GitHub Pages /gerry-engine/ Subpath Boot & @3engine/bench-harness Smoke Test', async ({
     page,
     context,
   }, testInfo) => {
     const isCiSoftware = testInfo.project.name === 'ci-software';
     const errors = await attachErrorCollectors(page);
 
-    // 1. Subpath deployment verification (`/3.engine/`): proxies `/3.engine/*` to root server preserving COOP/COEP/CSP
-    await context.route('http://127.0.0.1:4173/3.engine/**', async (route) => {
+    // 1. Subpath deployment verification (`/gerry-engine/`): proxies `/gerry-engine/*` to root server preserving COOP/COEP/CSP
+    await context.route('http://127.0.0.1:4173/gerry-engine/**', async (route) => {
       const reqUrl = new URL(route.request().url());
-      reqUrl.pathname = reqUrl.pathname.replace(/^\/3\.engine(?=\/|$)/, '') || '/';
+      reqUrl.pathname = reqUrl.pathname.replace(/^\/gerry-engine(?=\/|$)/, '') || '/';
       const resp = await route.fetch({ url: reqUrl.href });
       await route.fulfill({ response: resp });
     });
@@ -1146,9 +1159,17 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     try {
       await page.goto(
         isCiSoftware
-          ? 'http://127.0.0.1:4173/3.engine/?forceWebGL=1'
-          : 'http://127.0.0.1:4173/3.engine/',
+          ? 'http://127.0.0.1:4173/gerry-engine/?forceWebGL=1'
+          : 'http://127.0.0.1:4173/gerry-engine/',
       );
+      await expect(page).toHaveTitle(/Gerry Engine/i);
+      const subpathManifestOk = await page.evaluate(async () => {
+        const res = await fetch('./manifest.webmanifest');
+        if (!res.ok) return false;
+        const json = (await res.json()) as { short_name?: string };
+        return json.short_name === 'Gerry Engine';
+      });
+      expect(subpathManifestOk).toBe(true);
       await page.waitForFunction(() => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__), {
         timeout: 45_000,
       });
@@ -1171,7 +1192,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
       // SwiftShader WebGL2 OffscreenCanvas loops never contend under `--disable-renderer-backgrounding`.
       await page.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
       await page.goto('about:blank').catch(() => {});
-      await context.unroute('http://127.0.0.1:4173/3.engine/**');
+      await context.unroute('http://127.0.0.1:4173/gerry-engine/**');
     }
 
     // 2. `@3engine/bench-harness` dedicated server smoke test (runs whenever bench-harness server is active)
@@ -1185,6 +1206,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
         await benchPage.goto(
           isCiSoftware ? 'http://127.0.0.1:4174/?forceWebGL=1' : 'http://127.0.0.1:4174/',
         );
+        await expect(benchPage).toHaveTitle(/Gerry Engine/i);
         await benchPage.waitForFunction(
           () => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__),
           { timeout: 45_000 },

@@ -1,16 +1,16 @@
 {
   "name": "@3engine/engine-runtime",
   "version": "0.1.0",
-  "description": "Isometric Mode A (Dedicated Worker + OffscreenCanvas + SAB) and Mode B (Main-Thread fallback) engine runtime host & bootstrapper.",
+  "description": "Gerry Engine isometric Mode A (Dedicated Worker + OffscreenCanvas + SAB) and Mode B (Main-Thread & mobile WebView fallback) runtime host & bootstrapper.",
   "license": "Apache-2.0 OR MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/OWNER/3.engine.git",
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git",
     "directory": "packages/engine-runtime"
   },
-  "homepage": "https://github.com/OWNER/3.engine",
+  "homepage": "https://github.com/alexandrecoutu82-source/gerry-engine",
   "bugs": {
-    "url": "https://github.com/OWNER/3.engine/issues"
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
   },
   "private": true,
   "type": "module",

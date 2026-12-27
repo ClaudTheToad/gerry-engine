@@ -12,10 +12,10 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 rust-version = "1.90"
-repository = "https://github.com/OWNER/3.engine"
-homepage = "https://github.com/OWNER/3.engine"
+repository = "https://github.com/alexandrecoutu82-source/gerry-engine"
+homepage = "https://github.com/alexandrecoutu82-source/gerry-engine"
 readme = "README.md"
-keywords = ["game-engine", "webgpu", "wasm", "simd", "physics"]
+keywords = ["gerry-engine", "game-engine", "webgpu", "wasm", "mobile-games"]
 categories = ["game-engines", "wasm"]
 
 [workspace.dependencies]

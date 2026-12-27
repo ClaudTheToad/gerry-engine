@@ -1,18 +1,34 @@
 {
   "name": "3engine-monorepo",
   "version": "0.1.0",
-  "description": "WebGPU + Zero-Glue Wasm SIMD128 3D Game Engine monorepo (Rust simulation & #![no_std] psychoacoustic DSP + Three.js r188 WebGPU/TSL renderer).",
+  "description": "Gerry Engine — High-throughput 3D/2D WebGPU + Zero-Glue Rust/Wasm SIMD128 Game Engine for desktop, web, PWA, and mobile games.",
+  "keywords": [
+    "gerry-engine",
+    "game-engine",
+    "mobile-games",
+    "webgpu",
+    "webgl2",
+    "wasm",
+    "rust",
+    "simd128",
+    "threejs",
+    "3d-audio",
+    "audioworklet",
+    "rapier",
+    "pwa",
+    "html5-games"
+  ],
   "license": "Apache-2.0 OR MIT",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.22.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/OWNER/3.engine.git"
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git"
   },
-  "homepage": "https://github.com/OWNER/3.engine",
+  "homepage": "https://github.com/alexandrecoutu82-source/gerry-engine",
   "bugs": {
-    "url": "https://github.com/OWNER/3.engine/issues"
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
   },
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"

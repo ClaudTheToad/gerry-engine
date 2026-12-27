@@ -74,7 +74,7 @@ function showRuntimeErrorBanner(message: string): void {
   if (msgEl) {
     const suffix =
       additionalErrorCount > 0 ? ` (+${additionalErrorCount} more)` : '';
-    msgEl.textContent = `3.engine runtime notice: ${primaryErrorMessage}${suffix}`;
+    msgEl.textContent = `Gerry Engine runtime notice: ${primaryErrorMessage}${suffix}`;
   }
 }
 
@@ -120,7 +120,7 @@ async function startSandbox(flags: ParsedEngineUrlFlags): Promise<EngineBootstra
       const msg = err.message || String(err);
       window.__ENGINE_RUNTIME_ERRORS__?.push(msg);
       showRuntimeErrorBanner(msg);
-      console.error('[3.engine runtime error]', err);
+      console.error('[Gerry Engine runtime error]', err);
     },
   });
 
@@ -148,7 +148,7 @@ if (!initialFlags.noBoot) {
     const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
     window.__ENGINE_BOOT_ERROR__ = msg;
     showRuntimeErrorBanner(err instanceof Error ? err.message : String(err));
-    console.error('[3.engine boot error]', err);
+    console.error('[Gerry Engine boot error]', err);
     throw err;
   });
 }

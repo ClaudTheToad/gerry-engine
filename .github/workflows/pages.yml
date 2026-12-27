@@ -1,4 +1,4 @@
-name: Deploy Sandbox to GitHub Pages
+name: Deploy Gerry Engine Sandbox to GitHub Pages
 
 on:
   workflow_run:
@@ -98,7 +98,7 @@ jobs:
             echo "VITE_BASE_PATH=${PAGES_BASE_PATH%/}/" >> "${GITHUB_ENV}"
           fi
 
-      - name: Build @3engine/sandbox with GitHub Pages base path
+      - name: Build Gerry Engine sandbox (@3engine/sandbox) with GitHub Pages base path
         run: pnpm --filter @3engine/sandbox build
 
       - name: Verify sandbox dist/wasm artifacts & Pages base-path asset links
@@ -106,6 +106,7 @@ jobs:
           set -euo pipefail
           test -f apps/sandbox/dist/index.html
           test -f apps/sandbox/dist/favicon.svg
+          test -f apps/sandbox/dist/manifest.webmanifest
           test -f apps/sandbox/dist/wasm/engine_sim_simd128.wasm
           test -f apps/sandbox/dist/wasm/engine_sim_relaxed.wasm
           test -f apps/sandbox/dist/wasm/engine_audio_dsp.wasm
@@ -113,6 +114,7 @@ jobs:
           grep -qE "src=\"${ESCAPED_BASE}assets/index-[^\"]+\.js\"" apps/sandbox/dist/index.html
           grep -qE "href=\"${ESCAPED_BASE}assets/index-[^\"]+\.css\"" apps/sandbox/dist/index.html
           grep -qE "href=\"(${ESCAPED_BASE}|\./)favicon\.svg\"" apps/sandbox/dist/index.html
+          grep -qE "href=\"(${ESCAPED_BASE}|\./)manifest\.webmanifest\"" apps/sandbox/dist/index.html
 
       - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1

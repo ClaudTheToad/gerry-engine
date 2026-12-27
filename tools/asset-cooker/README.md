@@ -1,6 +1,6 @@
-# `@3engine` Offline Asset Cooker (`tools/asset-cooker`)
+# Gerry Engine Offline Asset Cooker (`tools/asset-cooker`)
 
-Conditioning pipeline for GPU-ready `.glb` (`EXT_meshopt_compression` + `KHR_mesh_quantization`) and `.ktx2` (Basis Universal UASTC+Zstd & ETC1S) streaming assets consumed by `@3engine/renderer-webgpu`.
+Conditioning pipeline for desktop & mobile GPU-ready `.glb` (`EXT_meshopt_compression` + `KHR_mesh_quantization`) and `.ktx2` (Basis Universal UASTC+Zstd & ETC1S — transcoded at runtime to mobile ASTC/ETC2 or desktop BC7/BC1/BC3) streaming assets consumed by `@3engine/renderer-webgpu`.
 
 ## Prerequisites
 

@@ -1,16 +1,16 @@
 {
   "name": "@3engine/abi",
   "version": "0.1.0",
-  "description": "Auto-generated zero-drift binary ABI definitions shared between Rust Wasm crates and TypeScript runtime packages.",
+  "description": "Gerry Engine auto-generated zero-drift binary ABI definitions shared between Rust Wasm crates and TypeScript runtime packages.",
   "license": "Apache-2.0 OR MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/OWNER/3.engine.git",
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git",
     "directory": "packages/abi"
   },
-  "homepage": "https://github.com/OWNER/3.engine",
+  "homepage": "https://github.com/alexandrecoutu82-source/gerry-engine",
   "bugs": {
-    "url": "https://github.com/OWNER/3.engine/issues"
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
   },
   "private": true,
   "type": "module",

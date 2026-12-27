@@ -9,10 +9,11 @@ const monorepoRoot = resolve(import.meta.dirname, '../..');
 const sharedWasmDir = resolve(monorepoRoot, 'packages/abi/wasm');
 
 export default defineConfig({
+  // Relative `./` keeps local/preview/Cloudflare builds relocatable; GitHub Pages passes VITE_BASE_PATH=/gerry-engine/
   base: process.env.VITE_BASE_PATH ?? './',
   plugins: createEngineVitePlugins({
     wasmDir: sharedWasmDir,
-    namePrefix: '3engine-sandbox',
+    namePrefix: 'gerry-engine-sandbox',
   }),
   resolve: {
     alias: {
@@ -26,7 +27,7 @@ export default defineConfig({
   },
   worker: {
     format: 'es',
-    plugins: () => [createBasisEsmShimPlugin('3engine-sandbox-worker')],
+    plugins: () => [createBasisEsmShimPlugin('gerry-engine-sandbox-worker')],
   },
   build: {
     assetsInlineLimit: 0,

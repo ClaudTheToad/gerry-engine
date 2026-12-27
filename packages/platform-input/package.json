@@ -1,16 +1,16 @@
 {
   "name": "@3engine/platform-input",
   "version": "0.1.0",
-  "description": "Low-latency coalesced pointer, physical scancode keyboard, W3C Gamepad, opt-in DualSense WebHID, and lock-free SAB input transport.",
+  "description": "Gerry Engine low-latency coalesced touch/mouse/stylus pointer, physical scancode keyboard, W3C Gamepad, opt-in DualSense WebHID, and lock-free SAB input transport.",
   "license": "Apache-2.0 OR MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/OWNER/3.engine.git",
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git",
     "directory": "packages/platform-input"
   },
-  "homepage": "https://github.com/OWNER/3.engine",
+  "homepage": "https://github.com/alexandrecoutu82-source/gerry-engine",
   "bugs": {
-    "url": "https://github.com/OWNER/3.engine/issues"
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
   },
   "private": true,
   "type": "module",
