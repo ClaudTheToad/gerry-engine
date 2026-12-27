@@ -292,9 +292,10 @@ jobs:
           subject-checksums: release-dist/SHA256SUMS.txt
 
       - name: Capture offline Sigstore attestation bundle (E1)
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
         run: |
           set -euo pipefail
-          BUNDLE="${{ steps.attest.outputs.bundle-path }}"
           if [ -z "${BUNDLE}" ] || [ ! -f "${BUNDLE}" ]; then
             echo "Missing attestation bundle at '${BUNDLE}'." >&2
             exit 1
