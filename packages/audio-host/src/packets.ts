@@ -5,7 +5,7 @@ import {
   AudioOpcode,
   AudioSampleFormat,
   packAudioBusAndFlags,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 
 export { AudioSampleFormat };
 

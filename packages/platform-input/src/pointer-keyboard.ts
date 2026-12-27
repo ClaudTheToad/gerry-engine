@@ -3,7 +3,7 @@ import {
   INPUT_STATUS_UNADJUSTED_MOVEMENT,
   INPUT_STATUS_WINDOW_FOCUSED,
   InputAction,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 import { KeybindRegistry } from './keybinds';
 import {
   INPUT_SOURCE_KEYBOARD,

@@ -10,14 +10,14 @@
  * Architectural Invariants (Gate 0.5):
  * 1. `contain: strict` + `pointer-events: none` on `#ui-layer` root so active gameplay events
  *    pass directly to `<canvas>` with zero hit-test or layout coupling.
- * 2. When unpaused, `.e3-pause-scrim[data-open="false"]` applies `display: none` so ZERO DOM
+ * 2. When unpaused, `.ge-pause-scrim[data-open="false"]` applies `display: none` so ZERO DOM
  *    compositor layers sit above the WebGPU swapchain (preserving OS Direct Composition / MPO overlays).
  * 3. HARD BAN on `backdrop-filter` / `-webkit-backdrop-filter` (avoids 2.5–6.0 ms/frame 4K swapchain
  *    readback/blur passes on live 120 Hz WebGPU surfaces).
  * 4. Animations mutate ONLY compositor-thread properties (`transform`, `opacity`).
  */
 export const TIER1_COMPOSITOR_CSS = `
-.e3-ui-root {
+.ge-ui-root {
   position: fixed;
   inset: 0;
   width: 100%;
@@ -31,7 +31,7 @@ export const TIER1_COMPOSITOR_CSS = `
   user-select: none;
 }
 
-.e3-pause-scrim {
+.ge-pause-scrim {
   position: absolute;
   inset: 0;
   display: flex;
@@ -47,19 +47,19 @@ export const TIER1_COMPOSITOR_CSS = `
 }
 
 @starting-style {
-  .e3-pause-scrim[data-open="true"] {
+  .ge-pause-scrim[data-open="true"] {
     opacity: 0;
   }
 }
 
-.e3-pause-scrim[data-open="false"] {
+.ge-pause-scrim[data-open="false"] {
   display: none;
   opacity: 0;
   pointer-events: none;
   transition: none;
 }
 
-.e3-sr-only {
+.ge-sr-only {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -71,7 +71,7 @@ export const TIER1_COMPOSITOR_CSS = `
   border: 0;
 }
 
-.e3-modal-card {
+.ge-modal-card {
   width: min(760px, 100%);
   max-height: min(90vh, 90dvh);
   overflow-y: auto;
@@ -91,7 +91,7 @@ export const TIER1_COMPOSITOR_CSS = `
   transition: transform 140ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 140ms linear;
 }
 
-.e3-header-row {
+.ge-header-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -101,7 +101,7 @@ export const TIER1_COMPOSITOR_CSS = `
   border-bottom: 1px solid #1e293b;
 }
 
-.e3-title {
+.ge-title {
   margin: 0;
   font-size: 17px;
   font-weight: 700;
@@ -109,28 +109,28 @@ export const TIER1_COMPOSITOR_CSS = `
   color: #f8fafc;
 }
 
-.e3-brand-name {
+.ge-brand-name {
   color: #22d3ee;
 }
 
-.e3-brand-sep {
+.ge-brand-sep {
   color: #f59e0b;
   font-weight: 600;
 }
 
-.e3-brand-sub {
+.ge-brand-sub {
   color: #f8fafc;
   font-weight: 600;
 }
 
-.e3-badge-strip {
+.ge-badge-strip {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 10px;
 }
 
-.e3-badge {
+.ge-badge {
   font-size: 11px;
   font-weight: 600;
   padding: 2px 8px;
@@ -140,13 +140,13 @@ export const TIER1_COMPOSITOR_CSS = `
   color: #67e8f9;
 }
 
-.e3-badge--amber {
+.ge-badge--amber {
   background-color: #2c1d09;
   border-color: #d97706;
   color: #fde68a;
 }
 
-.e3-section-title {
+.ge-section-title {
   margin: 10px 0 6px;
   font-size: 11px;
   font-weight: 700;
@@ -155,13 +155,13 @@ export const TIER1_COMPOSITOR_CSS = `
   color: #94a3b8;
 }
 
-.e3-audio-grid {
+.ge-audio-grid {
   display: grid;
   grid-template-columns: 1fr;
   gap: 4px 16px;
 }
 
-.e3-mouse-row {
+.ge-mouse-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -172,12 +172,12 @@ export const TIER1_COMPOSITOR_CSS = `
   border-top: 1px solid #1e293b;
 }
 
-.e3-mouse-row .e3-slider-row {
+.ge-mouse-row .ge-slider-row {
   flex: 1 1 280px;
   margin-bottom: 0;
 }
 
-.e3-checkbox-row {
+.ge-checkbox-row {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -187,19 +187,19 @@ export const TIER1_COMPOSITOR_CSS = `
   touch-action: manipulation;
 }
 
-.e3-checkbox-row input[type="checkbox"],
-.e3-slider-row input[type="range"] {
+.ge-checkbox-row input[type="checkbox"],
+.ge-slider-row input[type="range"] {
   accent-color: #22d3ee;
 }
 
-.e3-grid {
+.ge-grid {
   display: grid;
   grid-template-columns: 1fr;
   gap: 5px 18px;
   align-items: center;
 }
 
-.e3-keybind-item {
+.ge-keybind-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -208,7 +208,7 @@ export const TIER1_COMPOSITOR_CSS = `
   color: #e2e8f0;
 }
 
-.e3-btn {
+.ge-btn {
   appearance: none;
   background-color: #1e293b;
   color: #f8fafc;
@@ -222,18 +222,18 @@ export const TIER1_COMPOSITOR_CSS = `
   transition: opacity 100ms linear, transform 100ms linear;
 }
 
-.e3-btn--primary {
+.ge-btn--primary {
   background-color: #22d3ee;
   color: #090d16;
   border-color: #06b6d4;
   font-weight: 700;
 }
 
-.e3-btn:hover {
+.ge-btn:hover {
   opacity: 0.92;
 }
 
-.e3-btn:disabled {
+.ge-btn:disabled {
   background-color: #151e2e;
   border-color: #283548;
   color: #94a3b8;
@@ -241,24 +241,24 @@ export const TIER1_COMPOSITOR_CSS = `
   opacity: 1;
 }
 
-.e3-btn:focus-visible,
-.e3-slider-row input[type="range"]:focus-visible,
-.e3-checkbox-row input[type="checkbox"]:focus-visible {
+.ge-btn:focus-visible,
+.ge-slider-row input[type="range"]:focus-visible,
+.ge-checkbox-row input[type="checkbox"]:focus-visible {
   outline: 2px solid #22d3ee;
   outline-offset: 2px;
 }
 
-.e3-btn--primary:focus-visible {
+.ge-btn--primary:focus-visible {
   outline-color: #f59e0b;
 }
 
-.e3-btn[data-listening="true"] {
+.ge-btn[data-listening="true"] {
   background-color: #3a2308;
   border-color: #f59e0b;
   color: #fde68a;
 }
 
-.e3-slider-row {
+.ge-slider-row {
   display: grid;
   grid-template-columns: 124px 1fr 42px;
   gap: 8px;
@@ -269,50 +269,50 @@ export const TIER1_COMPOSITOR_CSS = `
 }
 
 @media (max-width: 619px) {
-  .e3-modal-card {
+  .ge-modal-card {
     padding: 16px 14px 14px;
   }
 
-  .e3-header-row {
+  .ge-header-row {
     flex-wrap: wrap;
   }
 
-  .e3-slider-row {
+  .ge-slider-row {
     grid-template-columns: minmax(96px, 118px) 1fr 40px;
   }
 }
 
 @media (min-width: 620px) {
-  .e3-audio-grid,
-  .e3-grid {
+  .ge-audio-grid,
+  .ge-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (pointer: coarse) {
-  .e3-btn {
+  .ge-btn {
     min-height: 40px;
     padding: 8px 14px;
   }
 
-  .e3-checkbox-row {
+  .ge-checkbox-row {
     min-height: 40px;
     padding: 4px 0;
   }
 
-  .e3-slider-row {
+  .ge-slider-row {
     min-height: 36px;
   }
 
-  .e3-slider-row input[type="range"] {
+  .ge-slider-row input[type="range"] {
     min-height: 32px;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .e3-pause-scrim,
-  .e3-modal-card,
-  .e3-btn {
+  .ge-pause-scrim,
+  .ge-modal-card,
+  .ge-btn {
     transition: none;
   }
 }

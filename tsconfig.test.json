@@ -6,12 +6,12 @@
     "allowJs": true,
     "types": ["node", "@webgpu/types", "vite/client"],
     "paths": {
-      "@3engine/abi": ["./packages/abi/src/index.ts"],
-      "@3engine/platform-input": ["./packages/platform-input/src/index.ts"],
-      "@3engine/ui-layer": ["./packages/ui-layer/src/index.ts"],
-      "@3engine/renderer-webgpu": ["./packages/renderer-webgpu/src/index.ts"],
-      "@3engine/audio-host": ["./packages/audio-host/src/index.ts"],
-      "@3engine/engine-runtime": ["./packages/engine-runtime/src/index.ts"]
+      "@gerry-engine/abi": ["./packages/abi/src/index.ts"],
+      "@gerry-engine/platform-input": ["./packages/platform-input/src/index.ts"],
+      "@gerry-engine/ui-layer": ["./packages/ui-layer/src/index.ts"],
+      "@gerry-engine/renderer-webgpu": ["./packages/renderer-webgpu/src/index.ts"],
+      "@gerry-engine/audio-host": ["./packages/audio-host/src/index.ts"],
+      "@gerry-engine/runtime": ["./packages/runtime/src/index.ts"]
     }
   },
   "include": [

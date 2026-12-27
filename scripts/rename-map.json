@@ -1,0 +1,218 @@
+{
+  "version": 1,
+  "description": "Gerry Engine canonical identifier migration (@3engine/* -> @gerry-engine/*, engine-* -> gerry-*, e3-* -> ge-*).",
+  "skipFiles": [
+    "Cargo.lock",
+    "pnpm-lock.yaml",
+    "scripts/rename-map.json",
+    "scripts/rename-codemod.mjs",
+    "scripts/tests/rename-codemod.test.ts"
+  ],
+  "skipDirs": [
+    ".git",
+    ".pnpm-store",
+    ".venv",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "coverage",
+    "test-results",
+    "playwright-report",
+    "blob-report",
+    "release-dist",
+    "stage-wasm",
+    "stage-sandbox"
+  ],
+  "skipRelDirs": [
+    "playwright/.cache"
+  ],
+  "binaryExts": [
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".svg",
+    ".ico",
+    ".wasm",
+    ".ktx2",
+    ".glb",
+    ".woff2",
+    ".gz",
+    ".zip",
+    ".tsbuildinfo"
+  ],
+  "moves": [
+    { "from": "crates/engine-abi", "to": "crates/gerry-abi" },
+    { "from": "crates/engine-sim", "to": "crates/gerry-sim" },
+    { "from": "crates/engine-audio-dsp", "to": "crates/gerry-audio-dsp" },
+    { "from": "packages/engine-runtime", "to": "packages/runtime" }
+  ],
+  "allowLegacy": {
+    "changelogFile": "CHANGELOG.md",
+    "changelogSkipSections": ["0.1.0"],
+    "legacySentinelRuleIds": ["legacy-dot-repo"],
+    "legacySentinelAllowList": [
+      { "file": "scripts/configure-repo.mjs" },
+      { "file": "scripts/tests/repo-scripts.test.ts" },
+      {
+        "file": "crates/xtask/src/main.rs",
+        "linePattern": "(?:[Cc]:[\\\\/]+(?:[Dd]ev)[\\\\/]+|/workspace/)3\\.engine"
+      },
+      {
+        "file": "packages/runtime/src/bootstrap.ts",
+        "linePattern": "/3\\.engine"
+      },
+      {
+        "file": "packages/engine-runtime/src/bootstrap.ts",
+        "linePattern": "/3\\.engine"
+      },
+      {
+        "file": "packages/runtime/tests/engine-runtime.test.ts",
+        "linePattern": "3\\.engine"
+      },
+      {
+        "file": "packages/engine-runtime/tests/engine-runtime.test.ts",
+        "linePattern": "3\\.engine"
+      },
+      {
+        "file": "tools/tests/asset-cooker-vite-plugin.test.ts",
+        "linePattern": "(?:/3\\.engine/|[Cc]:[\\\\/]+(?:[Dd]ev)[\\\\/]+3\\.engine)"
+      }
+    ]
+  },
+  "rules": [
+    {
+      "id": "scope-runtime",
+      "kind": "regex",
+      "pattern": "@3engine/engine-runtime\\b",
+      "flags": "g",
+      "replacement": "@gerry-engine/runtime"
+    },
+    {
+      "id": "scope",
+      "kind": "regex",
+      "pattern": "@3engine/",
+      "flags": "g",
+      "replacement": "@gerry-engine/"
+    },
+    {
+      "id": "scope-bare",
+      "kind": "regex",
+      "pattern": "@3engine\\b(?!/)",
+      "flags": "g",
+      "replacement": "@gerry-engine"
+    },
+    {
+      "id": "root-name",
+      "kind": "regex",
+      "pattern": "\\b3engine-monorepo\\b",
+      "flags": "g",
+      "replacement": "gerry-engine-monorepo"
+    },
+    {
+      "id": "3engine-prefix",
+      "kind": "regex",
+      "pattern": "\\b3engine-(?!monorepo\\b)",
+      "flags": "g",
+      "replacement": "gerry-engine-"
+    },
+    {
+      "id": "plugin-default",
+      "kind": "regex",
+      "pattern": "(namePrefix\\s*(?:=|\\?\\?)\\s*)'3engine'",
+      "flags": "g",
+      "replacement": "$1'gerry-engine'"
+    },
+    {
+      "id": "worklet-processor-name",
+      "kind": "regex",
+      "pattern": "(?<![\\w-])engine-audio-dsp-processor(?![\\w-])",
+      "flags": "g",
+      "replacement": "gerry-audio-dsp-processor"
+    },
+    {
+      "id": "crate-abi-kebab",
+      "kind": "regex",
+      "pattern": "(?<![\\w-])engine-abi(?![\\w-])",
+      "flags": "g",
+      "replacement": "gerry-abi"
+    },
+    {
+      "id": "mangled-abi",
+      "kind": "rust-mangled",
+      "fromIdent": "engine_abi",
+      "toIdent": "gerry_abi"
+    },
+    {
+      "id": "crate-abi-snake",
+      "kind": "regex",
+      "pattern": "(?<![\\w])engine_abi(?=_|\\b|\\.)",
+      "flags": "g",
+      "replacement": "gerry_abi"
+    },
+    {
+      "id": "crate-sim-kebab",
+      "kind": "regex",
+      "pattern": "(?<![\\w-])engine-sim(?![\\w-])(?!-render)",
+      "flags": "g",
+      "replacement": "gerry-sim"
+    },
+    {
+      "id": "mangled-sim",
+      "kind": "rust-mangled",
+      "fromIdent": "engine_sim",
+      "toIdent": "gerry_sim"
+    },
+    {
+      "id": "crate-sim-snake",
+      "kind": "regex",
+      "pattern": "(?<![\\w])engine_sim(?=_|\\b|\\.)",
+      "flags": "g",
+      "replacement": "gerry_sim"
+    },
+    {
+      "id": "crate-dsp-kebab",
+      "kind": "regex",
+      "pattern": "(?<![\\w-])engine-audio-dsp(?![\\w-])",
+      "flags": "g",
+      "replacement": "gerry-audio-dsp"
+    },
+    {
+      "id": "mangled-dsp",
+      "kind": "rust-mangled",
+      "fromIdent": "engine_audio_dsp",
+      "toIdent": "gerry_audio_dsp"
+    },
+    {
+      "id": "crate-dsp-snake",
+      "kind": "regex",
+      "pattern": "(?<![\\w])engine_audio_dsp(?=_|\\b|\\.)",
+      "flags": "g",
+      "replacement": "gerry_audio_dsp"
+    },
+    {
+      "id": "dir-runtime",
+      "kind": "regex",
+      "pattern": "packages([\\\\/])engine-runtime(?![\\w-])",
+      "flags": "g",
+      "replacement": "packages$1runtime"
+    },
+    {
+      "id": "css-e3",
+      "kind": "regex",
+      "pattern": "(?<![\\w-])e3-(?=[a-z])",
+      "flags": "g",
+      "replacement": "ge-"
+    }
+  ],
+  "checkOnlyRules": [
+    {
+      "id": "legacy-dot-repo",
+      "kind": "regex",
+      "pattern": "\\b3\\.engine\\b",
+      "flags": "g",
+      "note": "Legacy repository slug '3.engine'; permitted only in configured sentinel and path-leak fixtures."
+    }
+  ]
+}

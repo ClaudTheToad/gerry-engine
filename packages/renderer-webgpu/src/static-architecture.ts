@@ -16,7 +16,7 @@ import {
   STATIC_MAT_FLOOR,
   STATIC_MAT_OCCLUSION_WALL,
   STATIC_MAT_PILLAR,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 import {
   createProceduralPbrTextureSet,
   type ProceduralPbrTextureSet,

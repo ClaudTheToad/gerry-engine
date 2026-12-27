@@ -11,7 +11,7 @@ import {
   AUDIO_WASM_INBOX_CAPACITY,
   AUDIO_WASM_MEMORY_BYTES,
   AudioOpcode,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 import {
   type TransferableMessagePortLike,
   validateAudioSpscRingSab,
@@ -754,7 +754,7 @@ export class EngineAudioWorkletKernel {
   }
 }
 
-export const ENGINE_AUDIO_WORKLET_PROCESSOR_NAME = 'engine-audio-dsp-processor' as const;
+export const ENGINE_AUDIO_WORKLET_PROCESSOR_NAME = 'gerry-audio-dsp-processor' as const;
 
 /**
  * Legacy inline JS worklet source retained only for backward compatibility when callers cannot
@@ -844,7 +844,7 @@ class EngineAudioDspProcessor extends AudioWorkletProcessor {
         const inst = new WebAssembly.Instance(mod, {});
         const exp = inst.exports;
         if (!exp.memory || exp.memory.buffer.byteLength !== ${AUDIO_WASM_MEMORY_BYTES}) {
-          throw new Error('Invalid engine_audio_dsp.wasm memory size');
+          throw new Error('Invalid gerry_audio_dsp.wasm memory size');
         }
         if (
           typeof exp.dsp_init !== 'function' ||
@@ -857,7 +857,7 @@ class EngineAudioDspProcessor extends AudioWorkletProcessor {
           typeof exp.dsp_slab_capacity_bytes !== 'function' ||
           typeof exp.dsp_user_slab_offset !== 'function'
         ) {
-          throw new Error('Missing mandatory C-ABI exports on engine_audio_dsp.wasm');
+          throw new Error('Missing mandatory C-ABI exports on gerry_audio_dsp.wasm');
         }
         const slabPtr = exp.dsp_slab_ptr() >>> 0;
         const slabCap = exp.dsp_slab_capacity_bytes() >>> 0;
@@ -870,7 +870,7 @@ class EngineAudioDspProcessor extends AudioWorkletProcessor {
           slabCap === 0 ||
           slabPtr + slabCap > ${AUDIO_WASM_MEMORY_BYTES}
         ) {
-          throw new Error('Unaligned or out-of-bounds static buffer pointer in engine_audio_dsp.wasm');
+          throw new Error('Unaligned or out-of-bounds static buffer pointer in gerry_audio_dsp.wasm');
         }
         const sr = (typeof sampleRate === 'number' && Number.isFinite(sampleRate) && sampleRate > 0)
           ? sampleRate

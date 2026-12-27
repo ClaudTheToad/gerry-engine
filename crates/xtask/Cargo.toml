@@ -10,4 +10,4 @@ publish = false
 description = "Gerry Engine workspace ABI TypeScript codegen & zero-glue Wasm build orchestrator"
 
 [dependencies]
-engine-abi = { workspace = true }
+gerry-abi = { workspace = true }

@@ -28,7 +28,7 @@ import {
   RENDER_MAX_INSTANCES,
   RENDER_WEBGL2_TEX_HEIGHT,
   RENDER_WEBGL2_TEX_WIDTH,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 import type { PbrMaterialSpec } from './types.js';
 
 export interface DualTierStorageResources {

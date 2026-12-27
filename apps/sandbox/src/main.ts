@@ -2,14 +2,14 @@ import {
   type BrowserAudioGate04Options,
   type BrowserAudioGate04Result,
   runBrowserAudioWorkletGate04,
-} from '@3engine/audio-host';
+} from '@gerry-engine/audio-host';
 import {
   type EngineBootstrapHandle,
   type ParsedEngineUrlFlags,
   bootstrapEngine,
   parseEngineUrlFlags,
   resolveWasmBaseUrl,
-} from '@3engine/engine-runtime';
+} from '@gerry-engine/runtime';
 
 export type { BrowserAudioGate04Options, BrowserAudioGate04Result };
 
@@ -18,7 +18,7 @@ function resolveAppWasmBaseUrl(): string {
 }
 
 function runSandboxAudioGate04(
-  wasmUrl = `${resolveAppWasmBaseUrl()}/engine_audio_dsp.wasm`,
+  wasmUrl = `${resolveAppWasmBaseUrl()}/gerry_audio_dsp.wasm`,
   options?: BrowserAudioGate04Options,
 ): Promise<BrowserAudioGate04Result> {
   return runBrowserAudioWorkletGate04(wasmUrl, options);
@@ -34,24 +34,24 @@ function showRuntimeErrorBanner(message: string): void {
     additionalErrorCount += 1;
   }
 
-  let banner = document.getElementById('e3-runtime-error-banner');
-  let msgEl = document.getElementById('e3-runtime-error-text');
+  let banner = document.getElementById('ge-runtime-error-banner');
+  let msgEl = document.getElementById('ge-runtime-error-text');
   if (!banner) {
     banner = document.createElement('div');
-    banner.id = 'e3-runtime-error-banner';
-    banner.className = 'e3-runtime-error-banner';
+    banner.id = 'ge-runtime-error-banner';
+    banner.className = 'ge-runtime-error-banner';
     banner.setAttribute('role', 'alert');
 
     msgEl = document.createElement('span');
-    msgEl.id = 'e3-runtime-error-text';
-    msgEl.className = 'e3-runtime-error-text';
+    msgEl.id = 'ge-runtime-error-text';
+    msgEl.className = 'ge-runtime-error-text';
 
     const actions = document.createElement('div');
-    actions.className = 'e3-runtime-error-actions';
+    actions.className = 'ge-runtime-error-actions';
 
     const reloadBtn = document.createElement('button');
     reloadBtn.type = 'button';
-    reloadBtn.className = 'e3-runtime-error-btn';
+    reloadBtn.className = 'ge-runtime-error-btn';
     reloadBtn.setAttribute('data-action', 'reload-engine');
     reloadBtn.textContent = 'Reload';
     reloadBtn.addEventListener('click', () => {
@@ -60,7 +60,7 @@ function showRuntimeErrorBanner(message: string): void {
 
     const dismissBtn = document.createElement('button');
     dismissBtn.type = 'button';
-    dismissBtn.className = 'e3-runtime-error-btn';
+    dismissBtn.className = 'ge-runtime-error-btn';
     dismissBtn.setAttribute('data-action', 'dismiss-error');
     dismissBtn.textContent = 'Dismiss';
     dismissBtn.addEventListener('click', () => {

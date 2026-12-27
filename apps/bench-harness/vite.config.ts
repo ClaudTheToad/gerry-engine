@@ -17,12 +17,12 @@ export default defineConfig({
   }),
   resolve: {
     alias: {
-      '@3engine/abi': resolve(monorepoRoot, 'packages/abi/src/index.ts'),
-      '@3engine/platform-input': resolve(monorepoRoot, 'packages/platform-input/src/index.ts'),
-      '@3engine/ui-layer': resolve(monorepoRoot, 'packages/ui-layer/src/index.ts'),
-      '@3engine/renderer-webgpu': resolve(monorepoRoot, 'packages/renderer-webgpu/src/index.ts'),
-      '@3engine/audio-host': resolve(monorepoRoot, 'packages/audio-host/src/index.ts'),
-      '@3engine/engine-runtime': resolve(monorepoRoot, 'packages/engine-runtime/src/index.ts'),
+      '@gerry-engine/abi': resolve(monorepoRoot, 'packages/abi/src/index.ts'),
+      '@gerry-engine/platform-input': resolve(monorepoRoot, 'packages/platform-input/src/index.ts'),
+      '@gerry-engine/ui-layer': resolve(monorepoRoot, 'packages/ui-layer/src/index.ts'),
+      '@gerry-engine/renderer-webgpu': resolve(monorepoRoot, 'packages/renderer-webgpu/src/index.ts'),
+      '@gerry-engine/audio-host': resolve(monorepoRoot, 'packages/audio-host/src/index.ts'),
+      '@gerry-engine/runtime': resolve(monorepoRoot, 'packages/runtime/src/index.ts'),
     },
   },
   worker: {

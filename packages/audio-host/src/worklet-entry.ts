@@ -23,7 +23,7 @@ declare const sampleRate: number;
  *
  * - Loaded via `import workletModuleUrl from './worklet-entry.ts?worker&url'` (zero `blob:` URLs,
  *   full strict CSP `script-src 'self'` / `'strict-dynamic'` compliance).
- * - Shares `EngineAudioWorkletKernel` and `@3engine/abi` directly — zero duplicated ABI magic offsets!
+ * - Shares `EngineAudioWorkletKernel` and `@gerry-engine/abi` directly — zero duplicated ABI magic offsets!
  * - Zero JS heap allocations inside `process()`; supports arbitrary Web Audio 1.1 `renderSizeHint`
  *   with accurate per-128-frame internal timing, mono downmix, and clean `SHUTDOWN` termination.
  */

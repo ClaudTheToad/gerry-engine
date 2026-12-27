@@ -1,0 +1,34 @@
+{
+  "name": "@gerry-engine/runtime",
+  "version": "0.2.0",
+  "description": "Gerry Engine isometric Mode A (Dedicated Worker + OffscreenCanvas + SAB) and Mode B (Main-Thread & mobile WebView fallback) runtime host & bootstrapper.",
+  "license": "Apache-2.0 OR MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git",
+    "directory": "packages/runtime"
+  },
+  "homepage": "https://alexandrecoutu82-source.github.io/gerry-engine/",
+  "bugs": {
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
+  },
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run --root ../.. packages/runtime/tests",
+    "typecheck": "tsc -b"
+  },
+  "dependencies": {
+    "@gerry-engine/abi": "workspace:*",
+    "@gerry-engine/audio-host": "workspace:*",
+    "@gerry-engine/platform-input": "workspace:*",
+    "@gerry-engine/renderer-webgpu": "workspace:*",
+    "@gerry-engine/ui-layer": "workspace:*"
+  }
+}

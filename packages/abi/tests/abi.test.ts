@@ -267,10 +267,10 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(supportsWasmRelaxedSimd()).toBe(true);
   });
 
-  it('instantiates zero-glue engine_sim_simd128.wasm (32 MiB) & engine_audio_dsp.wasm (64 MiB) with {} imports', async () => {
+  it('instantiates zero-glue gerry_sim_simd128.wasm (32 MiB) & gerry_audio_dsp.wasm (64 MiB) with {} imports', async () => {
     const wasmDir = resolve(import.meta.dirname, '../wasm');
-    const simPath = resolve(wasmDir, 'engine_sim_simd128.wasm');
-    const dspPath = resolve(wasmDir, 'engine_audio_dsp.wasm');
+    const simPath = resolve(wasmDir, 'gerry_sim_simd128.wasm');
+    const dspPath = resolve(wasmDir, 'gerry_audio_dsp.wasm');
     if (!existsSync(simPath) || !existsSync(dspPath)) {
       throw new Error(
         `Missing Wasm binaries in ${wasmDir}. Run 'pnpm build:wasm' first.`,

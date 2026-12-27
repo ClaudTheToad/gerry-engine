@@ -11,7 +11,7 @@ import {
   decodeSnorm16,
   encodeSnorm16,
   packI16PairLE,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 
 // Pre-computed 64-entry BigInt bitmask lookup tables so action latch ops allocate ZERO BigInts.
 // Note: `BigUint64Array` `Atomics.store` requires a `bigint` for tear-free 64-bit `timestamp_us`
@@ -110,7 +110,7 @@ export interface InputTransport {
  * - Producer (Main Thread): Uses `Atomics.or`/`Atomics.and` on `BigUint64Array` action latches and
  *   error-diffused Q24.8 `Atomics.add` on `Int32Array` mouse/wheel accumulators (0 cumulative drift).
  * - Consumer (Dedicated Engine Worker): Atomically reads & clears latches and delta accumulators via
- *   `Atomics.exchange(..., 0)` directly into `engine-sim.wasm` private linear memory (0 allocations).
+ *   `Atomics.exchange(..., 0)` directly into `gerry-sim.wasm` private linear memory (0 allocations).
  */
 export class SabAtomicInputTransport implements InputTransport {
   public readonly buffer: SharedArrayBuffer;

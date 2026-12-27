@@ -1,0 +1,45 @@
+[package]
+name = "gerry-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+description = "Gerry Engine AoSoA Simulation, Tiered Rapier 3D/2D & Parry Physics, SIMD128 Culling & Acoustic Raycasts (Zero-Glue Wasm cdylib)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["dim3"]
+dim3 = ["dep:rapier3d", "dep:parry3d"]
+dim2 = ["dep:rapier2d", "dep:parry2d"]
+deterministic = [
+    "glam/libm",
+    "glam/scalar-math",
+    "rapier3d?/enhanced-determinism",
+    "parry3d?/enhanced-determinism",
+    "rapier2d?/enhanced-determinism",
+    "parry2d?/enhanced-determinism",
+]
+relaxed-simd = []
+
+[dependencies]
+gerry-abi = { workspace = true }
+glam = { workspace = true }
+rapier3d = { workspace = true, optional = true }
+parry3d = { workspace = true, optional = true }
+rapier2d = { workspace = true, optional = true }
+parry2d = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "sim_gate_02"
+harness = false

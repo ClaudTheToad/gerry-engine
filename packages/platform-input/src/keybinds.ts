@@ -1,4 +1,4 @@
-import { InputAction, type InputActionId } from '@3engine/abi';
+import { InputAction, type InputActionId } from '@gerry-engine/abi';
 
 export interface ActionKeyBinding {
   readonly actionId: InputActionId;

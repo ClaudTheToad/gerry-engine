@@ -9,7 +9,7 @@ import {
   RENDER_INSTANCE_RECORD_BYTES,
   RENDER_MAX_BUCKETS,
   RENDER_MAX_INSTANCES,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 import { AssetStreamer } from './asset-streamer.js';
 import { EnginePostPipeline } from './post-pipeline.js';
 import {
@@ -529,7 +529,7 @@ export class EngineRenderer {
   }
 
   /**
-   * Executes one complete zero-GC render frame directly from `engine-sim.wasm` linear memory:
+   * Executes one complete zero-GC render frame directly from `gerry-sim.wasm` linear memory:
    * 1. Detachment-safe Wasm arena sync + partial `queue.writeBuffer` / `gl.texSubImage2D` upload
    * 2. Optional camera pose synchronization from `RenderFrameHeader`
    * 3. O(activeBuckets) `THREE.InstancedBufferGeometry.instanceCount` & `uFirstInstance` dispatch

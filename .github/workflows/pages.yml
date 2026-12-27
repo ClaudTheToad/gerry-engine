@@ -98,8 +98,8 @@ jobs:
             echo "VITE_BASE_PATH=${PAGES_BASE_PATH%/}/" >> "${GITHUB_ENV}"
           fi
 
-      - name: Build Gerry Engine sandbox (@3engine/sandbox) with GitHub Pages base path
-        run: pnpm --filter @3engine/sandbox build
+      - name: Build Gerry Engine sandbox (@gerry-engine/sandbox) with GitHub Pages base path
+        run: pnpm --filter @gerry-engine/sandbox build
 
       - name: Verify sandbox dist/wasm artifacts & Pages base-path asset links
         run: |
@@ -107,9 +107,9 @@ jobs:
           test -f apps/sandbox/dist/index.html
           test -f apps/sandbox/dist/favicon.svg
           test -f apps/sandbox/dist/manifest.webmanifest
-          test -f apps/sandbox/dist/wasm/engine_sim_simd128.wasm
-          test -f apps/sandbox/dist/wasm/engine_sim_relaxed.wasm
-          test -f apps/sandbox/dist/wasm/engine_audio_dsp.wasm
+          test -f apps/sandbox/dist/wasm/gerry_sim_simd128.wasm
+          test -f apps/sandbox/dist/wasm/gerry_sim_relaxed.wasm
+          test -f apps/sandbox/dist/wasm/gerry_audio_dsp.wasm
           ESCAPED_BASE=$(printf '%s' "${VITE_BASE_PATH}" | sed 's/[.[\\*^$()+?{|]/\\&/g')
           grep -qE "src=\"${ESCAPED_BASE}assets/index-[^\"]+\.js\"" apps/sandbox/dist/index.html
           grep -qE "href=\"${ESCAPED_BASE}assets/index-[^\"]+\.css\"" apps/sandbox/dist/index.html

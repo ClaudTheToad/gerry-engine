@@ -2,8 +2,6 @@
 
 Thank you for your interest in contributing to **Gerry Engine**!
 
-> **ABI & Package Naming Note:** For `0.1.0` ABI stability, internal Rust crates (`engine-*`) and TypeScript workspace packages (`@3engine/*`) retain their original technical identifiers.
-
 ## Prerequisites
 
 - **Rust** (`>= 1.90` MSRV; `stable` toolchain configured via [`rust-toolchain.toml`](./rust-toolchain.toml)) with the `wasm32-unknown-unknown` target, `rustfmt`, and `clippy`:
@@ -52,29 +50,29 @@ pnpm dev
 
 ### Feature Matrix & Wasm Target Verification (Rust)
 
-Because `cargo test --workspace` only compiles the default `dim3` host target of `engine-sim`, run the full feature and `wasm32-unknown-unknown` Clippy/test matrix when touching simulation, physics, acoustics, or DSP code:
+Because `cargo test --workspace` only compiles the default `dim3` host target of `gerry-sim`, run the full feature and `wasm32-unknown-unknown` Clippy/test matrix when touching simulation, physics, acoustics, or DSP code:
 
 ```bash
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo clippy --locked -p engine-sim --target wasm32-unknown-unknown -- -D warnings
-cargo clippy --locked -p engine-sim --target wasm32-unknown-unknown --features relaxed-simd -- -D warnings
-cargo clippy --locked -p engine-audio-dsp --target wasm32-unknown-unknown -- -D warnings
-cargo clippy --locked -p engine-sim --no-default-features --features dim2 --all-targets -- -D warnings
-cargo clippy --locked -p engine-sim --features deterministic --all-targets -- -D warnings
-cargo clippy --locked -p engine-sim --no-default-features --features dim2,deterministic --all-targets -- -D warnings
+cargo clippy --locked -p gerry-sim --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --locked -p gerry-sim --target wasm32-unknown-unknown --features relaxed-simd -- -D warnings
+cargo clippy --locked -p gerry-audio-dsp --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --locked -p gerry-sim --no-default-features --features dim2 --all-targets -- -D warnings
+cargo clippy --locked -p gerry-sim --features deterministic --all-targets -- -D warnings
+cargo clippy --locked -p gerry-sim --no-default-features --features dim2,deterministic --all-targets -- -D warnings
 
-cargo test --locked -p engine-sim --no-default-features --features dim2
-cargo test --locked -p engine-sim --features deterministic
-cargo test --locked -p engine-sim --no-default-features --features dim2,deterministic
-cargo bench --locked -p engine-sim --no-run
+cargo test --locked -p gerry-sim --no-default-features --features dim2
+cargo test --locked -p gerry-sim --features deterministic
+cargo test --locked -p gerry-sim --no-default-features --features dim2,deterministic
+cargo bench --locked -p gerry-sim --no-run
 ```
 
 ## Cross-Layer ABI Codegen Rule
 
-`packages/abi/src/index.ts` is **auto-generated** from Rust `#[repr(C)]` definitions and `core::mem::offset_of!` assertions in `crates/engine-abi`.
+`packages/abi/src/index.ts` is **auto-generated** from Rust `#[repr(C)]` definitions and `core::mem::offset_of!` assertions in `crates/gerry-abi`.
 
 - **Never edit `packages/abi/src/index.ts` by hand.**
-- After changing any struct, constant, or offset in `crates/engine-abi`, regenerate and verify:
+- After changing any struct, constant, or offset in `crates/gerry-abi`, regenerate and verify:
   ```bash
   cargo run -p xtask -- codegen-abi
   cargo run -p xtask -- codegen-abi --check
@@ -87,12 +85,12 @@ cargo bench --locked -p engine-sim --no-run
   - Format all crates with `cargo fmt --all` (CI enforces `cargo fmt --all -- --check`).
   - Zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`.
   - Keep fixed-memory static arenas genuinely zero-initialized (`.bss`) so Wasm binaries stay compact and well below the W3C/V8 data-segment limit.
-  - Keep `crates/engine-abi` and `crates/engine-audio-dsp` strictly `#![no_std]` on `wasm32-unknown-unknown` with zero JS imports.
+  - Keep `crates/gerry-abi` and `crates/gerry-audio-dsp` strictly `#![no_std]` on `wasm32-unknown-unknown` with zero JS imports.
   - Never enable global `+relaxed-simd` on deterministic simulation/physics code paths.
 - **TypeScript / WebGPU / AudioWorklet**:
   - Maintain strict zero-allocation invariants inside `processQuantum()`, render loops, and `ZeroGcTelemetryHud`.
-  - Keep `packages/engine-runtime/src/runtime-core.ts` strictly DOM-free (isometric Worker + Main Thread parity).
-  - Never introduce `backdrop-filter` or active-gameplay DOM layout reflows in `@3engine/ui-layer`.
+  - Keep `packages/runtime/src/runtime-core.ts` strictly DOM-free (isometric Worker + Main Thread parity).
+  - Never introduce `backdrop-filter` or active-gameplay DOM layout reflows in `@gerry-engine/ui-layer`.
   - Follow [`.editorconfig`](./.editorconfig) (UTF-8, LF line endings, 4 spaces for Rust, 2 spaces for TS/JS/JSON/YAML/MD).
 
 ## Pull Request Checklist

@@ -1,6 +1,6 @@
 {
-  "name": "@3engine/sandbox",
-  "version": "0.1.0",
+  "name": "@gerry-engine/sandbox",
+  "version": "0.2.0",
   "description": "Gerry Engine interactive 50,000-entity WebGPU + Wasm SIMD128 stress-arena sandbox for desktop and mobile browsers.",
   "license": "Apache-2.0 OR MIT",
   "repository": {
@@ -21,11 +21,11 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@3engine/abi": "workspace:*",
-    "@3engine/audio-host": "workspace:*",
-    "@3engine/engine-runtime": "workspace:*",
-    "@3engine/platform-input": "workspace:*",
-    "@3engine/renderer-webgpu": "workspace:*",
-    "@3engine/ui-layer": "workspace:*"
+    "@gerry-engine/abi": "workspace:*",
+    "@gerry-engine/audio-host": "workspace:*",
+    "@gerry-engine/runtime": "workspace:*",
+    "@gerry-engine/platform-input": "workspace:*",
+    "@gerry-engine/renderer-webgpu": "workspace:*",
+    "@gerry-engine/ui-layer": "workspace:*"
   }
 }

@@ -3,9 +3,9 @@ import { resolve, sep } from 'node:path';
 
 const WASM_PATH_RE = /\/wasm\/([a-zA-Z0-9._-]+\.wasm)$/;
 const EXPECTED_WASM_FILES = [
-  'engine_sim_simd128.wasm',
-  'engine_sim_relaxed.wasm',
-  'engine_audio_dsp.wasm',
+  'gerry_sim_simd128.wasm',
+  'gerry_sim_relaxed.wasm',
+  'gerry_audio_dsp.wasm',
 ];
 
 /**
@@ -63,7 +63,7 @@ export function applySecurityAndIsolationHeaders(res, isDev = false, options = {
  * Must be passed to BOTH root `plugins` (for `vite dev`) and `worker.plugins: () => [...]`
  * (for Vite 8 production worker bundles).
  */
-export function createBasisEsmShimPlugin(namePrefix = '3engine') {
+export function createBasisEsmShimPlugin(namePrefix = 'gerry-engine') {
   return {
     name: `${namePrefix}-basis-esm-shim`,
     transform(code, id) {
@@ -109,7 +109,7 @@ export function resolveSafeWasmFilePath(wasmDir, fileName) {
 }
 
 /**
- * Creates the shared Vite 8 COOP/COEP/CORP + CSP + canonical Wasm plugins for `@3engine` apps.
+ * Creates the shared Vite 8 COOP/COEP/CORP + CSP + canonical Wasm plugins for `@gerry-engine` apps.
  *
  * - `vite dev` (`configureServer`): serves canonical `packages/abi/wasm/*.wasm` with strict path checks.
  * - `vite build` (`closeBundle`): copies canonical `.wasm` artifacts into `<outDir>/wasm/`.
@@ -118,7 +118,7 @@ export function resolveSafeWasmFilePath(wasmDir, fileName) {
  */
 export function createEngineVitePlugins(options) {
   const wasmDir = resolve(options.wasmDir);
-  const prefix = options.namePrefix ?? '3engine';
+  const prefix = options.namePrefix ?? 'gerry-engine';
 
   const isolationPlugin = {
     name: `${prefix}-coop-coep-csp-headers`,

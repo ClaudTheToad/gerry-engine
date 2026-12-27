@@ -91,7 +91,7 @@ export interface AudioEngineHostOptions {
 /**
  * Browser `AudioContext` + `AudioWorkletNode` Lifecycle Coordinator (`AudioEngineHost`).
  *
- * - Compiles `engine_audio_dsp.wasm` off the audio thread via single-fetch `WebAssembly.compileStreaming`.
+ * - Compiles `gerry_audio_dsp.wasm` off the audio thread via single-fetch `WebAssembly.compileStreaming`.
  * - Loads the CSP-safe Vite 8 bundled `worklet-entry.ts?worker&url` ES module (zero `blob:` URLs).
  * - Automatically selects Mode A (`65,792 B` `SharedArrayBuffer` SPSC ring) when `crossOriginIsolated`
  *   is active, or gracefully falls back to Mode B (`4 × 4,160 B` Zero-GC Transferable `ArrayBuffer` pool).

@@ -100,8 +100,8 @@ describe('tools/asset-cooker/cli.mjs — CLI Validation, Normal Maps & KTX2 Insp
   });
 
   it('rejects control chars, flag injection, --root escapes, and in-place overwrites', () => {
-    const tmpRoot = mkdtempSync(join(tmpdir(), '3engine-cooker-'));
-    const siblingDir = mkdtempSync(join(tmpdir(), '3engine-cooker-evil-'));
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'gerry-engine-cooker-'));
+    const siblingDir = mkdtempSync(join(tmpdir(), 'gerry-engine-cooker-evil-'));
     try {
       const insideFile = join(tmpRoot, 'albedo.png');
       const outFile = join(tmpRoot, 'albedo.ktx2');
@@ -183,7 +183,7 @@ describe('tools/asset-cooker/cli.mjs — CLI Validation, Normal Maps & KTX2 Insp
   });
 
   it('inspects KTX2 headers with bounded 80-byte reads and rejects malformed/truncated files', () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), '3engine-ktx2-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'gerry-engine-ktx2-'));
     try {
       const validFile = join(tmpDir, 'valid.ktx2');
       writeFileSync(validFile, makeSyntheticKtx2Bytes({ width: 2048, height: 1024, mipLevels: 11, scheme: 2 }));
@@ -240,7 +240,7 @@ describe('tools/asset-cooker/cli.mjs — CLI Validation, Normal Maps & KTX2 Insp
     expect(summary.lod1Triangles).toBeLessThan(summary.lod0Triangles);
     expect(summary.compressionRatio).toBeGreaterThan(1);
 
-    const tmpDir = mkdtempSync(join(tmpdir(), '3engine-cli-sub-'));
+    const tmpDir = mkdtempSync(join(tmpdir(), 'gerry-engine-cli-sub-'));
     try {
       const ktx2Path = join(tmpDir, 'sample.ktx2');
       writeFileSync(ktx2Path, makeSyntheticKtx2Bytes({ width: 512, height: 512, mipLevels: 3, scheme: 1 }));
@@ -298,7 +298,7 @@ describe('tools/vite-engine-plugin.mjs & apps/*/public/_headers — Strict CSP, 
     ).toBe(true);
     expect(isBasisTranscoderWorkerPath('/assets/engine.worker-AbC123.js')).toBe(false);
     expect(isBasisTranscoderWorkerPath('/index.html')).toBe(false);
-    expect(isBasisTranscoderWorkerPath('/wasm/engine_sim_simd128.wasm')).toBe(false);
+    expect(isBasisTranscoderWorkerPath('/wasm/gerry_sim_simd128.wasm')).toBe(false);
     expect(isBasisTranscoderWorkerPath('')).toBe(false);
 
     // Header application sets COOP/COEP/CORP + right CSP variant
@@ -327,8 +327,8 @@ describe('tools/vite-engine-plugin.mjs & apps/*/public/_headers — Strict CSP, 
 
   it('rejects Wasm path traversal and shims basis_transcoder.js idempotently across POSIX and Windows paths', () => {
     const wasmDir = resolve(REPO_ROOT, 'packages/abi/wasm');
-    expect(resolveSafeWasmFilePath(wasmDir, 'engine_sim_simd128.wasm')).toBe(
-      resolve(wasmDir, 'engine_sim_simd128.wasm'),
+    expect(resolveSafeWasmFilePath(wasmDir, 'gerry_sim_simd128.wasm')).toBe(
+      resolve(wasmDir, 'gerry_sim_simd128.wasm'),
     );
     expect(resolveSafeWasmFilePath(wasmDir, '../secret.wasm')).toBeNull();
     expect(resolveSafeWasmFilePath(wasmDir, 'sub/engine.wasm')).toBeNull();

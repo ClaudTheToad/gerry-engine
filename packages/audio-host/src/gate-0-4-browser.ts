@@ -3,7 +3,7 @@ import {
   AUDIO_TRANSFER_BATCH_BYTE_OFFSETS,
   AUDIO_TRANSFER_BATCH_TOTAL_BYTES,
   AudioBusId,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 import { AudioPacketScratchEncoder, BuiltinProceduralAssetId } from './packets';
 import { SabSpscAudioTransport } from './transports';
 import { compileAudioDspModuleWithBytes } from './wasm-loader';

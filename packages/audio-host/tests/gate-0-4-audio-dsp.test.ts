@@ -14,7 +14,7 @@ import {
   AUDIO_TRANSFER_POOL_BUFFERS,
   AUDIO_WASM_MEMORY_BYTES,
   AudioBusId,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 import {
   AUDIO_QUANTUM_FRAMES_CONST,
   AUDIO_WORKLET_PROCESSOR_SOURCE,
@@ -42,7 +42,7 @@ import {
 
 const WASM_PATH = resolve(
   import.meta.dirname,
-  '../../abi/wasm/engine_audio_dsp.wasm',
+  '../../abi/wasm/gerry_audio_dsp.wasm',
 );
 
 async function flushMicrotasksAndPorts(): Promise<void> {
@@ -1582,7 +1582,7 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
 
       await expect(
         AudioEngineHost.create({
-          wasmUrlOrSource: 'https://example.test/engine_audio_dsp.wasm',
+          wasmUrlOrSource: 'https://example.test/gerry_audio_dsp.wasm',
           workletModuleUrl: 'fake://worklet.js',
           readyTimeoutMs: 200,
         }),
@@ -1659,7 +1659,7 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
 
       const runtimeErrors: Error[] = [];
       const host = await AudioEngineHost.create({
-        wasmUrlOrSource: 'https://example.test/engine_audio_dsp.wasm',
+        wasmUrlOrSource: 'https://example.test/gerry_audio_dsp.wasm',
         workletModuleUrl: 'fake://worklet.js',
         readyTimeoutMs: 1_000,
         onProcessorError: (err) => runtimeErrors.push(err),

@@ -20,6 +20,30 @@ env:
   BINARYEN_SHA256: "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
 
 jobs:
+  lint:
+    name: Naming & Placeholder Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Verify zero legacy crate or package names remain
+        run: pnpm check:names
+
+      - name: Verify zero repository publication placeholders remain
+        run: pnpm configure:repo --check
+
   rust-wasm:
     name: Rust Lint, Test Matrix & Wasm Build
     runs-on: ubuntu-latest
@@ -71,24 +95,24 @@ jobs:
       - name: Run Clippy across workspace, wasm32 & feature matrix
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo clippy --locked -p engine-sim --target wasm32-unknown-unknown -- -D warnings
-          cargo clippy --locked -p engine-sim --target wasm32-unknown-unknown --features relaxed-simd -- -D warnings
-          cargo clippy --locked -p engine-audio-dsp --target wasm32-unknown-unknown -- -D warnings
-          cargo clippy --locked -p engine-sim --no-default-features --features dim2 --all-targets -- -D warnings
-          cargo clippy --locked -p engine-sim --features deterministic --all-targets -- -D warnings
-          cargo clippy --locked -p engine-sim --no-default-features --features dim2,deterministic --all-targets -- -D warnings
+          cargo clippy --locked -p gerry-sim --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p gerry-sim --target wasm32-unknown-unknown --features relaxed-simd -- -D warnings
+          cargo clippy --locked -p gerry-audio-dsp --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p gerry-sim --no-default-features --features dim2 --all-targets -- -D warnings
+          cargo clippy --locked -p gerry-sim --features deterministic --all-targets -- -D warnings
+          cargo clippy --locked -p gerry-sim --no-default-features --features dim2,deterministic --all-targets -- -D warnings
 
       - name: Run Rust workspace unit & ABI tests (dim3 default)
         run: cargo test --locked --workspace
 
-      - name: Test engine-sim feature matrix (dim2, deterministic, dim2+deterministic)
+      - name: Test gerry-sim feature matrix (dim2, deterministic, dim2+deterministic)
         run: |
-          cargo test --locked -p engine-sim --no-default-features --features dim2
-          cargo test --locked -p engine-sim --features deterministic
-          cargo test --locked -p engine-sim --no-default-features --features dim2,deterministic
+          cargo test --locked -p gerry-sim --no-default-features --features dim2
+          cargo test --locked -p gerry-sim --features deterministic
+          cargo test --locked -p gerry-sim --no-default-features --features dim2,deterministic
 
       - name: Verify Criterion benchmark target compiles
-        run: cargo bench --locked -p engine-sim --no-run
+        run: cargo bench --locked -p gerry-sim --no-run
 
       - name: Verify Rustdoc builds cleanly without warnings
         env:
@@ -146,12 +170,12 @@ jobs:
       - name: Check workspace, feature matrix & wasm32 targets on Rust 1.90.0
         run: |
           cargo check --locked --workspace --all-targets
-          cargo check --locked -p engine-sim --no-default-features --features dim2 --all-targets
-          cargo check --locked -p engine-sim --features deterministic --all-targets
-          cargo check --locked -p engine-sim --no-default-features --features dim2,deterministic --all-targets
-          cargo check --locked -p engine-sim --target wasm32-unknown-unknown
-          cargo check --locked -p engine-sim --target wasm32-unknown-unknown --features relaxed-simd
-          cargo check --locked -p engine-audio-dsp --target wasm32-unknown-unknown
+          cargo check --locked -p gerry-sim --no-default-features --features dim2 --all-targets
+          cargo check --locked -p gerry-sim --features deterministic --all-targets
+          cargo check --locked -p gerry-sim --no-default-features --features dim2,deterministic --all-targets
+          cargo check --locked -p gerry-sim --target wasm32-unknown-unknown
+          cargo check --locked -p gerry-sim --target wasm32-unknown-unknown --features relaxed-simd
+          cargo check --locked -p gerry-audio-dsp --target wasm32-unknown-unknown
 
   rust-audit:
     name: Rust Security Advisory Audit (Cargo.lock)
@@ -219,13 +243,13 @@ jobs:
         run: |
           test -f apps/sandbox/dist/favicon.svg
           test -f apps/sandbox/dist/manifest.webmanifest
-          test -f apps/sandbox/dist/wasm/engine_sim_simd128.wasm
-          test -f apps/sandbox/dist/wasm/engine_sim_relaxed.wasm
-          test -f apps/sandbox/dist/wasm/engine_audio_dsp.wasm
+          test -f apps/sandbox/dist/wasm/gerry_sim_simd128.wasm
+          test -f apps/sandbox/dist/wasm/gerry_sim_relaxed.wasm
+          test -f apps/sandbox/dist/wasm/gerry_audio_dsp.wasm
           test -f apps/bench-harness/dist/favicon.svg
-          test -f apps/bench-harness/dist/wasm/engine_sim_simd128.wasm
-          test -f apps/bench-harness/dist/wasm/engine_sim_relaxed.wasm
-          test -f apps/bench-harness/dist/wasm/engine_audio_dsp.wasm
+          test -f apps/bench-harness/dist/wasm/gerry_sim_simd128.wasm
+          test -f apps/bench-harness/dist/wasm/gerry_sim_relaxed.wasm
+          test -f apps/bench-harness/dist/wasm/gerry_audio_dsp.wasm
 
       - name: Upload sandbox production dist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -338,13 +362,13 @@ jobs:
         run: |
           test -f apps/sandbox/dist/favicon.svg
           test -f apps/sandbox/dist/manifest.webmanifest
-          test -f apps/sandbox/dist/wasm/engine_sim_simd128.wasm
-          test -f apps/sandbox/dist/wasm/engine_sim_relaxed.wasm
-          test -f apps/sandbox/dist/wasm/engine_audio_dsp.wasm
+          test -f apps/sandbox/dist/wasm/gerry_sim_simd128.wasm
+          test -f apps/sandbox/dist/wasm/gerry_sim_relaxed.wasm
+          test -f apps/sandbox/dist/wasm/gerry_audio_dsp.wasm
           test -f apps/bench-harness/dist/favicon.svg
-          test -f apps/bench-harness/dist/wasm/engine_sim_simd128.wasm
-          test -f apps/bench-harness/dist/wasm/engine_sim_relaxed.wasm
-          test -f apps/bench-harness/dist/wasm/engine_audio_dsp.wasm
+          test -f apps/bench-harness/dist/wasm/gerry_sim_simd128.wasm
+          test -f apps/bench-harness/dist/wasm/gerry_sim_relaxed.wasm
+          test -f apps/bench-harness/dist/wasm/gerry_audio_dsp.wasm
 
       - name: Resolve Playwright version for browser cache key
         id: pw-version

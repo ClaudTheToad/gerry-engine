@@ -1,4 +1,4 @@
-import { RENDER_FRAME_MAGIC, RENDER_MAX_INSTANCES } from '@3engine/abi';
+import { RENDER_FRAME_MAGIC, RENDER_MAX_INSTANCES } from '@gerry-engine/abi';
 
 export const RENDERER_STAGE1_READY = {
   magic: RENDER_FRAME_MAGIC,

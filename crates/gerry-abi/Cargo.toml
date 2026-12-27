@@ -1,0 +1,16 @@
+[package]
+name = "gerry-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+description = "Gerry Engine byte-exact #![no_std] cross-layer ABI contracts for Input (64B), Render Arena, and Audio SPSC Ring Buffer"
+
+[dependencies]
+bytemuck = { workspace = true }

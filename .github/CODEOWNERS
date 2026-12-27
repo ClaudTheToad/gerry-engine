@@ -3,13 +3,13 @@
 *                                @alexandrecoutu82-source
 
 # Cross-layer binary ABI contracts & build/codegen orchestrator
-/crates/engine-abi/              @alexandrecoutu82-source
+/crates/gerry-abi/              @alexandrecoutu82-source
 /crates/xtask/                   @alexandrecoutu82-source
 /packages/abi/                   @alexandrecoutu82-source
 
 # Fixed-memory Wasm simulation & #![no_std] AudioWorklet DSP engines
-/crates/engine-sim/              @alexandrecoutu82-source
-/crates/engine-audio-dsp/        @alexandrecoutu82-source
+/crates/gerry-sim/              @alexandrecoutu82-source
+/crates/gerry-audio-dsp/        @alexandrecoutu82-source
 /packages/audio-host/            @alexandrecoutu82-source
 
 # CI/CD workflows, release signing, governance & security policy

@@ -1,0 +1,2062 @@
+//! `crates/gerry-sim`: Zero-Glue Wasm `cdylib` Simulation, AoSoA World, Tiered Rapier/Parry
+//! Physics, SIMD128 / Relaxed-SIMD Frustum Culling & Wright-Phased 5-Ray Acoustic Occlusion.
+//!
+//! Exports raw `#[no_mangle] pub extern "C"` entrypoints over a fixed `32.0 MiB` (`512` pages)
+//! non-shared Wasm linear memory (`0` `wasm-bindgen` JS glue, `0` steady-state heap allocations,
+//! `0` `memory.grow()` calls).
+
+#[cfg(not(any(feature = "dim3", feature = "dim2")))]
+compile_error!("Enable either `dim3` or `dim2` feature on `gerry-sim`.");
+
+#[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod acoustics;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod aosoa;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod arena;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod hibitset;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod physics;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod simd_kernels;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod world_sim;
+
+#[cfg(any(feature = "dim3", feature = "dim2"))]
+mod runtime {
+    use crate::aosoa::AoSoAWorld;
+    use crate::arena::FrameBumpArena;
+    use crate::physics::{build_static_scene_boxes, DefaultPhysicsBackend, PhysicsBackend};
+    use crate::world_sim::{CameraProjection, WorldSimulation};
+    use core::cell::UnsafeCell;
+    #[cfg(not(target_arch = "wasm32"))]
+    use gerry_abi::SIM_WASM_MEMORY_PAGES;
+    use gerry_abi::{
+        AudioCommandPacket, InputFrameState, RenderBucketDescriptor, RenderFrameHeader,
+        RenderInstanceRecord, StaticBoxColliderDesc, AUDIO_WASM_INBOX_CAPACITY, RENDER_MAX_BUCKETS,
+        RENDER_MAX_INSTANCES, STATIC_SCENE_BOX_COUNT,
+    };
+
+    struct SyncArena<T>(UnsafeCell<T>);
+
+    // SAFETY:
+    // - `T: Send` ensures transferring ownership/dropping `T` across threads via `NATIVE_SIM_LOCK`
+    //   is sound (*The Rustonomicon* §8.2).
+    // - On single-threaded `wasm32` (`not(target_feature = "atomics")`), `gerry-sim.wasm` executes
+    //   exclusively on a single thread over private non-shared linear memory (`shared: false`).
+    // - On native multi-threaded `rlib` hosts (and any atomic target), every C-ABI entrypoint that
+    //   reads or mutates the global arena state acquires `NATIVE_SIM_LOCK`. Raw-pointer exports
+    //   (`sim_*_ptr`) follow the single-threaded Wasm linear-memory protocol and must be externally
+    //   synchronized with `sim_init`/`sim_step_frame` by any multi-threaded native host.
+    unsafe impl<T: Send> Sync for SyncArena<T> {}
+
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    static NATIVE_SIM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    #[inline]
+    fn lock_sim_host() -> std::sync::MutexGuard<'static, ()> {
+        match NATIVE_SIM_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                // Recover from unwinding panic by resetting global state to a clean uninitialized
+                // state before releasing the lock, preventing callers from observing torn invariants.
+                let guard = poisoned.into_inner();
+                // SAFETY: Exclusive access is held via `guard`; no references into statics are live.
+                unsafe {
+                    drop((*WORLD_SIM.0.get()).take());
+                    (*AOSOA_WORLD.0.get()).clear();
+                    (*FRAME_ARENA.0.get()).reset();
+                    *RENDER_HEADER.0.get() = RenderFrameHeader::zeroed();
+                }
+                NATIVE_SIM_LOCK.clear_poison();
+                guard
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    struct WasmSimGuard;
+
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    #[inline(always)]
+    fn lock_sim_host() -> WasmSimGuard {
+        WasmSimGuard
+    }
+
+    // ============================================================================
+    // Pre-Allocated Strictly All-Zero `.bss` Arenas (0 Bytes in `.wasm` `.data`!)
+    // ============================================================================
+
+    static INPUT_FRAME: SyncArena<InputFrameState> =
+        SyncArena(UnsafeCell::new(InputFrameState::zeroed()));
+    static RENDER_HEADER: SyncArena<RenderFrameHeader> =
+        SyncArena(UnsafeCell::new(RenderFrameHeader::zeroed()));
+    static RENDER_INSTANCES: SyncArena<[RenderInstanceRecord; RENDER_MAX_INSTANCES]> = SyncArena(
+        UnsafeCell::new([RenderInstanceRecord::zeroed(); RENDER_MAX_INSTANCES]),
+    );
+    static RENDER_BUCKETS: SyncArena<[RenderBucketDescriptor; RENDER_MAX_BUCKETS]> = SyncArena(
+        UnsafeCell::new([RenderBucketDescriptor::zeroed(); RENDER_MAX_BUCKETS]),
+    );
+    static AUDIO_OUTBOX: SyncArena<[AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY]> = SyncArena(
+        UnsafeCell::new([AudioCommandPacket::nop(); AUDIO_WASM_INBOX_CAPACITY]),
+    );
+    static STATIC_BOXES: SyncArena<[StaticBoxColliderDesc; STATIC_SCENE_BOX_COUNT]> = SyncArena(
+        UnsafeCell::new([StaticBoxColliderDesc::zeroed(); STATIC_SCENE_BOX_COUNT]),
+    );
+
+    /// Fixed `.bss` AoSoA World (`~4.15 MiB`, strictly zero-initialized at link time!).
+    static AOSOA_WORLD: SyncArena<AoSoAWorld> = SyncArena(UnsafeCell::new(AoSoAWorld::zeroed()));
+    /// Fixed `.bss` 256 KiB Per-Frame Bump Arena (`0` runtime heap allocs!).
+    static FRAME_ARENA: SyncArena<FrameBumpArena> =
+        SyncArena(UnsafeCell::new(FrameBumpArena::new()));
+    /// Lazily initialized monomorphized `WorldSimulation<DefaultPhysicsBackend>`.
+    static WORLD_SIM: SyncArena<Option<Box<WorldSimulation<DefaultPhysicsBackend>>>> =
+        SyncArena(UnsafeCell::new(None));
+    /// Persisted camera projection applied on `sim_init()` so pre-init resize calls are never lost.
+    static PENDING_CAMERA_PROJ: SyncArena<Option<CameraProjection>> =
+        SyncArena(UnsafeCell::new(None));
+
+    #[inline]
+    fn current_wasm_memory_pages() -> u32 {
+        #[cfg(target_arch = "wasm32")]
+        {
+            core::arch::wasm32::memory_size(0) as u32
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            SIM_WASM_MEMORY_PAGES
+        }
+    }
+
+    /// Internal unlocked initializer (`#[inline(never)]` keeps cold startup code out of
+    /// hot `sim_step_frame`, slashing Wasm `.code` size and avoiding `&mut` re-entrancy UB).
+    ///
+    /// # Safety
+    /// Caller must hold exclusive access via `lock_sim_host()` and must NOT hold any live
+    /// reference into `WORLD_SIM`, `AOSOA_WORLD`, `FRAME_ARENA`, `RENDER_*`, `INPUT_FRAME`,
+    /// `AUDIO_OUTBOX`, or `STATIC_BOXES`.
+    #[inline(never)]
+    unsafe fn sim_init_unlocked(preserve_input: bool) {
+        if !preserve_input {
+            *INPUT_FRAME.0.get() = InputFrameState::zeroed();
+        }
+        *STATIC_BOXES.0.get() = build_static_scene_boxes();
+        (*RENDER_INSTANCES.0.get()).fill(RenderInstanceRecord::identity());
+
+        // CRITICAL 32 MiB FIXED-MEMORY GUARD: Drop any previous solver instance BEFORE
+        // constructing/re-initializing so two ~11 MiB Rapier worlds never coexist in RAM!
+        let sim_slot = &mut *WORLD_SIM.0.get();
+        drop(sim_slot.take());
+
+        let mut sim = Box::new(WorldSimulation::new(DefaultPhysicsBackend::new()));
+        sim.init_world(
+            &*STATIC_BOXES.0.get(),
+            *PENDING_CAMERA_PROJ.0.get(),
+            &mut *AOSOA_WORLD.0.get(),
+            &mut *FRAME_ARENA.0.get(),
+            &mut *RENDER_HEADER.0.get(),
+            &mut *RENDER_INSTANCES.0.get(),
+            &mut *RENDER_BUCKETS.0.get(),
+            &mut *AUDIO_OUTBOX.0.get(),
+            current_wasm_memory_pages(),
+        );
+        *sim_slot = Some(sim);
+    }
+
+    // ============================================================================
+    // Raw Zero-Glue `extern "C"` Wasm ABI Exports
+    // ============================================================================
+
+    /// Initializes (or cleanly resets in-place without double-allocation!) the 50,000-entity
+    /// Hybrid 2-Tier world (`10,000` Rapier bodies + `40,000` AoSoA `simd128` entities + `24`
+    /// static architectural slabs + spatialized occluded audio beacons).
+    #[inline(never)]
+    #[no_mangle]
+    pub extern "C" fn sim_init() {
+        let _guard = lock_sim_host();
+        // SAFETY: Protected by `lock_sim_host()`; no references to static arenas are live.
+        unsafe {
+            sim_init_unlocked(false);
+        }
+    }
+
+    /// Canonical pointer to the 64-byte `InputFrameState` in `gerry-sim.wasm` linear memory.
+    ///
+    /// Follows the single-threaded Wasm linear-memory protocol; multi-threaded native `rlib`
+    /// hosts must externally synchronize dereferences against `sim_init()` / `sim_step_frame()`.
+    #[no_mangle]
+    pub extern "C" fn sim_input_state_ptr() -> *mut InputFrameState {
+        INPUT_FRAME.0.get()
+    }
+
+    /// Alias to `sim_input_state_ptr` matching the C-ABI export list.
+    #[no_mangle]
+    pub extern "C" fn sim_input_ptr() -> *mut InputFrameState {
+        INPUT_FRAME.0.get()
+    }
+
+    /// Pointer to the 64-byte `RenderFrameHeader` in `gerry-sim.wasm` linear memory.
+    ///
+    /// Multi-threaded native `rlib` hosts must externally synchronize reads against `sim_step_frame()`.
+    #[no_mangle]
+    pub extern "C" fn sim_render_header_ptr() -> *const RenderFrameHeader {
+        RENDER_HEADER.0.get()
+    }
+
+    /// Pointer to the 256-slot (`8,192 B`) outgoing `AudioCommandPacket` staging buffer.
+    ///
+    /// Multi-threaded native `rlib` hosts must externally synchronize reads against `sim_step_frame()`.
+    #[no_mangle]
+    pub extern "C" fn sim_audio_outbox_ptr() -> *const AudioCommandPacket {
+        AUDIO_OUTBOX.0.get() as *const AudioCommandPacket
+    }
+
+    /// Number of `AudioCommandPacket`s emitted during the most recent `sim_init()` or `sim_step_frame()`.
+    #[no_mangle]
+    pub extern "C" fn sim_audio_outbox_len() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            (*WORLD_SIM.0.get())
+                .as_ref()
+                .map(|s| s.acoustics.outbox_len())
+                .unwrap_or(0)
+        }
+    }
+
+    /// Cumulative count of `AudioCommandPacket`s dropped due to `AUDIO_WASM_INBOX_CAPACITY` overflow.
+    #[no_mangle]
+    pub extern "C" fn sim_audio_outbox_dropped() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            (*WORLD_SIM.0.get())
+                .as_ref()
+                .map(|s| s.acoustics.outbox_dropped_count())
+                .unwrap_or(0)
+        }
+    }
+
+    /// Advances the engine by `dt_seconds` (running Fiedler fixed-timestep 60 Hz physics/AI/acoustics
+    /// + per-frame 120Hz+ camera look & SIMD 6-plane frustum culling/interpolation compaction).
+    ///
+    /// Returns the number of outgoing `AudioCommandPacket`s written to `sim_audio_outbox_ptr()`.
+    #[no_mangle]
+    pub extern "C" fn sim_step_frame(dt_seconds: f32) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            // Check initialization BEFORE forming `&mut WorldSimulation` so `sim_init_unlocked()`
+            // never aliases a live `&mut *WORLD_SIM.0.get()` reference (Rustonomicon §3.2).
+            let auto_initialized = if (*WORLD_SIM.0.get()).is_none() {
+                sim_init_unlocked(true);
+                true
+            } else {
+                false
+            };
+            let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
+                return 0;
+            };
+            if auto_initialized {
+                sim.step_frame_preserving_outbox(
+                    dt_seconds,
+                    &mut *INPUT_FRAME.0.get(),
+                    &mut *AOSOA_WORLD.0.get(),
+                    &mut *FRAME_ARENA.0.get(),
+                    &mut *RENDER_HEADER.0.get(),
+                    &mut *RENDER_INSTANCES.0.get(),
+                    &mut *RENDER_BUCKETS.0.get(),
+                    &mut *AUDIO_OUTBOX.0.get(),
+                    current_wasm_memory_pages(),
+                )
+            } else {
+                sim.step_frame(
+                    dt_seconds,
+                    &mut *INPUT_FRAME.0.get(),
+                    &mut *AOSOA_WORLD.0.get(),
+                    &mut *FRAME_ARENA.0.get(),
+                    &mut *RENDER_HEADER.0.get(),
+                    &mut *RENDER_INSTANCES.0.get(),
+                    &mut *RENDER_BUCKETS.0.get(),
+                    &mut *AUDIO_OUTBOX.0.get(),
+                    current_wasm_memory_pages(),
+                )
+            }
+        }
+    }
+
+    /// Backwards-compatible alias to `sim_step_frame(dt_seconds)`.
+    #[no_mangle]
+    pub extern "C" fn sim_step(dt_seconds: f32) -> u32 {
+        sim_step_frame(dt_seconds)
+    }
+
+    /// Updates camera perspective projection parameters used for 6-plane Gribb-Hartmann frustum culling.
+    ///
+    /// Validates all four parameters atomically before mutating state and persists valid projections
+    /// across `sim_init()`, ensuring pre-init resize calls are never lost and invalid `(near, far)`
+    /// pairs can never corrupt `near > far`.
+    #[no_mangle]
+    pub extern "C" fn sim_set_camera_projection(
+        fov_y_radians: f32,
+        aspect_ratio: f32,
+        near_plane: f32,
+        far_plane: f32,
+    ) {
+        let Some(proj) =
+            CameraProjection::try_new(fov_y_radians, aspect_ratio, near_plane, far_plane)
+        else {
+            return;
+        };
+        let _guard = lock_sim_host();
+        unsafe {
+            *PENDING_CAMERA_PROJ.0.get() = Some(proj);
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                sim.camera.apply_projection(proj);
+            }
+        }
+    }
+
+    /// Total active dynamic entities in `AoSoAWorld` (`50,000` after `sim_init()`).
+    #[no_mangle]
+    pub extern "C" fn sim_total_entity_count() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe { (*AOSOA_WORLD.0.get()).active_entity_count() }
+    }
+
+    /// Currently awake (non-sleeping) Rapier rigid bodies (`<= 2,200` steady-state).
+    #[no_mangle]
+    pub extern "C" fn sim_awake_body_count() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            (*WORLD_SIM.0.get())
+                .as_ref()
+                .map(|s| s.physics.awake_body_count())
+                .unwrap_or(0)
+        }
+    }
+
+    /// Cumulative 60 Hz fixed simulation ticks executed since `sim_init()`.
+    #[no_mangle]
+    pub extern "C" fn sim_tick_count() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            (*WORLD_SIM.0.get())
+                .as_ref()
+                .map(|s| s.tick_count)
+                .unwrap_or(0)
+        }
+    }
+
+    /// Visible culled instance count written to `RENDER_INSTANCES` on the last frame.
+    #[no_mangle]
+    pub extern "C" fn sim_visible_instance_count() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe { (*RENDER_HEADER.0.get()).visible_instance_count }
+    }
+
+    /// Active compacted draw bucket count written to `RENDER_BUCKETS` on the last frame.
+    #[no_mangle]
+    pub extern "C" fn sim_active_bucket_count() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe { (*RENDER_HEADER.0.get()).active_bucket_count }
+    }
+
+    /// Pointer to the 24 `StaticBoxColliderDesc` (`32 B` each) architectural geometry descriptors
+    /// (ground, 16 acoustic diffraction pillars, and 7 sealed occlusion chamber walls/doorway/roof).
+    #[no_mangle]
+    pub extern "C" fn sim_static_collider_ptr() -> *const StaticBoxColliderDesc {
+        STATIC_BOXES.0.get() as *const StaticBoxColliderDesc
+    }
+
+    /// Number of initialized static architectural box descriptors (`24` after `sim_init()`, `0` pre-init).
+    #[no_mangle]
+    pub extern "C" fn sim_static_collider_count() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            if (*WORLD_SIM.0.get()).is_some() {
+                STATIC_SCENE_BOX_COUNT as u32
+            } else {
+                0
+            }
+        }
+    }
+
+    /// Bytes consumed in the 256 KiB zero-alloc `FrameBumpArena` during the last frame.
+    #[no_mangle]
+    pub extern "C" fn sim_frame_arena_used_bytes() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe { (*FRAME_ARENA.0.get()).used_bytes() as u32 }
+    }
+
+    /// Number of BVH acoustic occlusion rays cast during the most recent 60 Hz tick (`<= 200`).
+    #[no_mangle]
+    pub extern "C" fn sim_last_acoustic_rays_cast() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            (*WORLD_SIM.0.get())
+                .as_ref()
+                .map(|s| s.acoustics.last_tick_rays_cast())
+                .unwrap_or(0)
+        }
+    }
+
+    // ============================================================================
+    // Unit & Empirical Invariant Verification Suite (`cargo test -p gerry-sim`)
+    // ============================================================================
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::acoustics::{probe_5ray_cross_aperture, MAX_ACOUSTIC_RAYS_PER_TICK};
+        use crate::hibitset::{HiBitSet64, HIBITSET_MAX_CHUNKS4};
+        use crate::physics::{ray_intersect_aabb_3d, INITIAL_AWAKE_DYNAMIC_COUNT};
+        use crate::simd_kernels::{
+            step_tier_b_entities_simd, test_chunk4_frustum_simd, FrustumPlanes,
+        };
+        use crate::world_sim::STRESS_TOTAL_ENTITIES;
+        use core::num::NonZeroU32;
+        use gerry_abi::{
+            ACTION_MOVE_FORWARD, ACTION_PRIMARY_FIRE, AUDIO_OP_PLAY_VOICE,
+            AUDIO_TRANSFER_BATCH_CAPACITY, INPUT_FIXED_SCALE, RENDER_FRAME_MAGIC,
+        };
+        use glam::{Quat, Vec3};
+        use std::sync::Mutex;
+
+        // Serialize global static C-ABI multi-step sequences when Cargo runs unit tests in parallel.
+        static C_ABI_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+        /// Allocates an all-zero `Box<T>` directly on the heap without staging megabyte structs
+        /// (`AoSoAWorld` ~4.15 MiB, `FrameBumpArena` 1.0 MiB) on the 1 MiB Windows test stack.
+        unsafe fn alloc_boxed_zeroed<T>() -> Box<T> {
+            let layout = std::alloc::Layout::new::<T>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut T;
+            assert!(!ptr.is_null(), "alloc_zeroed failed");
+            Box::from_raw(ptr)
+        }
+
+        fn new_test_world() -> Box<AoSoAWorld> {
+            AoSoAWorld::boxed_initialized()
+        }
+
+        fn new_test_arena() -> Box<FrameBumpArena> {
+            FrameBumpArena::boxed_zeroed()
+        }
+
+        #[test]
+        fn hibitset64_sparse_join_range_and_oob_safety() {
+            let mut a = HiBitSet64::new();
+            let mut b = HiBitSet64::new();
+
+            a.insert(3);
+            a.insert(4097);
+            a.insert(49_999);
+            b.insert(3);
+            b.insert(2);
+            b.insert(49_999);
+
+            assert_eq!(a.len(), 3);
+            assert!(a.contains(4097));
+            assert!(!b.contains(4097));
+
+            let mut joined = Vec::new();
+            a.for_each_joined_chunk4(&b, |chunk_idx, mask| {
+                joined.push((chunk_idx, mask));
+            });
+            // Entity 3 -> chunk 0, bit 3 (`0b1000`); Entity 49_999 -> chunk 12_499, bit 3 (`0b1000`)
+            assert_eq!(joined, vec![(0, 0b1000), (12_499, 0b1000)]);
+
+            assert!(a.remove(4097));
+            assert_eq!(a.len(), 2);
+
+            // OOB chunk4_lane_mask must return 0 without panicking
+            assert_eq!(a.chunk4_lane_mask(HIBITSET_MAX_CHUNKS4), 0);
+            assert_eq!(a.chunk4_lane_mask(usize::MAX), 0);
+
+            // insert_range fast path (aligned 64-entity word chunks)
+            let mut r = HiBitSet64::new();
+            r.insert_range(64, 192);
+            assert_eq!(r.len(), 192);
+            let mut chunks = 0usize;
+            r.for_each_chunk4(|c, mask| {
+                assert!((16..64).contains(&c));
+                assert_eq!(mask, 0b1111);
+                chunks += 1;
+            });
+            assert_eq!(chunks, 48);
+        }
+
+        #[test]
+        fn frame_bump_arena_handles_over_alignment_and_niche_copy_types_soundly() {
+            #[repr(C, align(128))]
+            #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+            struct Align128([u64; 16]);
+
+            let mut arena = new_test_arena();
+
+            // Dirty arena bytes with non-bool / zero patterns first, then reset!
+            let raw = arena.alloc_slice_fill::<u8>(256, 0xFF).unwrap();
+            raw[0] = 0x02; // Invalid bool bit pattern!
+            raw[1] = 0x00; // Invalid NonZeroU32 bit pattern!
+            arena.reset();
+
+            // Niche Copy types (`bool`, `NonZeroU32`) must initialize via ptr::write BEFORE creating `&mut [T]`
+            let bools = arena.alloc_slice_fill::<bool>(16, true).unwrap();
+            assert!(bools.iter().all(|&b| b));
+
+            let nz = arena
+                .alloc_slice_fill::<NonZeroU32>(16, NonZeroU32::new(7).unwrap())
+                .unwrap();
+            assert!(nz.iter().all(|&v| v.get() == 7));
+
+            // Over-aligned type (`align_of == 128 > CACHE_LINE_ALIGN == 64`) MUST be 128-byte aligned!
+            let aligned = arena
+                .alloc_slice_fill::<Align128>(4, Align128([42; 16]))
+                .unwrap();
+            assert_eq!((aligned.as_ptr() as usize) % 128, 0);
+            assert_eq!(aligned[3].0[15], 42);
+
+            let mut cursor = arena.alloc_uninit_cursor::<Align128>(2).unwrap();
+            assert!(cursor.push(Align128([9; 16])));
+            assert_eq!((cursor.as_slice().as_ptr() as usize) % 128, 0);
+            assert_eq!(cursor.as_slice()[0].0[0], 9);
+        }
+
+        #[test]
+        fn aosoa_zeroed_is_strictly_all_zero_and_inactive_sentinel_self_rejects() {
+            static TEST_ZERO_WORLD: AoSoAWorld = AoSoAWorld::zeroed();
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (&TEST_ZERO_WORLD as *const AoSoAWorld) as *const u8,
+                    core::mem::size_of::<AoSoAWorld>(),
+                )
+            };
+            assert!(
+                bytes.iter().all(|&b| b == 0),
+                "AoSoAWorld::zeroed() must contain 0 non-zero bytes so static lands in .bss!"
+            );
+
+            // Verify INACTIVE_BOUND_RADIUS_SENTINEL (`-inf`) rejects even at origin inside frustum
+            let frustum = FrustumPlanes::from_camera(
+                Vec3::new(0.0, 5.0, 20.0),
+                Quat::IDENTITY,
+                65.0f32.to_radians(),
+                16.0 / 9.0,
+                0.15,
+                320.0,
+                3.5,
+            );
+            // Create an inactive chunk sitting at `(0, 5, 0)` (dead center of frustum!)
+            let mut chunk = crate::aosoa::SpatialBoundsChunk4::inactive();
+            chunk.curr_py = [5.0; 4];
+            let mut world = new_test_world();
+            world.bounds[0] = chunk;
+            // Even if lane 0 is forcibly marked in mask_renderable with `-inf` sentinel, it MUST cull!
+            world.mask_renderable.insert(0);
+            let mut arena = new_test_arena();
+            let mut out_inst: Box<[RenderInstanceRecord; RENDER_MAX_INSTANCES]> =
+                unsafe { alloc_boxed_zeroed() };
+            let mut out_bkt = [RenderBucketDescriptor::zeroed(); RENDER_MAX_BUCKETS];
+            let (vis, _) = crate::simd_kernels::cull_and_compact_visible_instances(
+                &world,
+                &frustum,
+                0.0,
+                &mut arena,
+                &mut out_inst,
+                &mut out_bkt,
+            );
+            assert_eq!(
+                vis, 0,
+                "NEG_INFINITY sentinel must reject even dead-center lanes"
+            );
+            let _ = test_chunk4_frustum_simd;
+        }
+
+        #[test]
+        fn partial_chunk4_tier_b_simd_does_not_corrupt_other_lanes() {
+            let mut world = new_test_world();
+            // Chunk 0 mixes lane 0 (Tier-A sentinel), lane 1 (Tier-B crowd), lane 2 (Tier-B ballistic), lane 3 (inactive)
+            world.spawn_entity_at(
+                0,
+                [11.0, 22.0, 33.0],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                0.5,
+                [1.0, 2.0, 3.0],
+                0.0,
+                0,
+                true,
+            );
+
+            world.spawn_entity_at(
+                1,
+                [20.0, 5.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                0.5,
+                0.5,
+                [0.0, 0.0, 6.0],
+                1.5,
+                8,
+                true,
+            );
+            world.mask_tier_b_crowd.insert(1);
+
+            world.spawn_entity_at(
+                2,
+                [-10.0, 8.0, 4.0],
+                [0.0, 0.0, 0.0, 1.0],
+                0.5,
+                0.5,
+                [3.0, 2.0, -1.0],
+                2.0,
+                16,
+                true,
+            );
+            world.mask_tier_b_ballistic.insert(2);
+
+            step_tier_b_entities_simd(&mut world, 1.0 / 60.0);
+
+            // Lane 0 (Tier-A) MUST be 100% untouched!
+            assert_eq!(world.bounds[0].curr_px[0], 11.0);
+            assert_eq!(world.bounds[0].curr_py[0], 22.0);
+            assert_eq!(world.bounds[0].curr_pz[0], 33.0);
+            assert_eq!(world.motion[0].vel_x[0], 1.0);
+            assert_eq!(world.motion[0].vel_y[0], 2.0);
+            assert_eq!(world.motion[0].vel_z[0], 3.0);
+
+            // Lane 3 (inactive) MUST remain untouched at zero!
+            assert_eq!(world.bounds[0].curr_px[3], 0.0);
+            assert_eq!(world.bounds[0].curr_py[3], 0.0);
+            assert_eq!(world.motion[0].vel_y[3], 0.0);
+
+            // Lane 1 (crowd) and Lane 2 (ballistic) MUST have integrated cleanly!
+            assert!((world.bounds[0].curr_pz[1] - 0.1).abs() < 1e-4);
+            assert!(world.bounds[0].curr_py[2] != 8.0);
+        }
+
+        #[test]
+        fn parallel_ray_aabb_slab_does_not_false_hit() {
+            // Roof slab at y in [5.2, 5.9], horizontal ray strictly below at y = 5.199999 (`dir.y == 0.0`)
+            let hit = ray_intersect_aabb_3d(
+                [20.0, 5.199_999, -30.0],
+                [1.0, 0.0, 0.0],
+                [23.2, 5.2, -36.8],
+                [36.8, 5.9, -23.2],
+                50.0,
+            );
+            assert!(
+                hit.is_none(),
+                "Parallel ray strictly outside slab must never false-hit (got {hit:?})"
+            );
+
+            // Parallel ray strictly inside slab Y/Z intervals MUST still hit X face accurately
+            let hit_in = ray_intersect_aabb_3d(
+                [20.0, 5.5, -30.0],
+                [1.0, 0.0, 0.0],
+                [23.2, 5.2, -36.8],
+                [36.8, 5.9, -23.2],
+                50.0,
+            );
+            assert!((hit_in.unwrap() - 3.2).abs() < 1e-4);
+        }
+
+        #[test]
+        fn sim_step_frame_auto_init_and_repeated_sim_init_are_safe() {
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap();
+            // Reset global slot to None, stage first-frame input, then call sim_step_frame directly.
+            unsafe {
+                let _l = lock_sim_host();
+                drop((*WORLD_SIM.0.get()).take());
+                *INPUT_FRAME.0.get() = InputFrameState::zeroed();
+                let inp = &mut *INPUT_FRAME.0.get();
+                inp.buttons_pressed_latch = 1u64 << ACTION_PRIMARY_FIRE;
+                inp.mouse_dx_accum = (10.0 * INPUT_FIXED_SCALE) as i32;
+            }
+            // P2-4: Static collider count must report 0 prior to initialization.
+            assert_eq!(sim_static_collider_count(), 0);
+
+            let pkts = sim_step_frame(1.0 / 60.0);
+            assert_eq!(sim_static_collider_count(), STATIC_SCENE_BOX_COUNT as u32);
+            assert_eq!(sim_total_entity_count(), STRESS_TOTAL_ENTITIES);
+            assert!(sim_visible_instance_count() > 1_000);
+
+            // P1-2: Auto-init MUST preserve all 24 seeded persistent PLAY_VOICE beacons AND staged
+            // primary-fire input, and P2-6 requires listener pose packets before projectile fire!
+            let outbox = unsafe { &*AUDIO_OUTBOX.0.get() };
+            let slice = &outbox[0..(pkts as usize)];
+            let seeded_beacons = slice
+                .iter()
+                .filter(|p| p.opcode == AUDIO_OP_PLAY_VOICE && p.voice_id < 24)
+                .count();
+            assert_eq!(
+                seeded_beacons, 24,
+                "Auto-init sim_step_frame must preserve all 24 seeded PLAY_VOICE beacon packets"
+            );
+            let proj_fire_idx = slice
+                .iter()
+                .position(|p| {
+                    p.opcode == AUDIO_OP_PLAY_VOICE
+                        && p.asset_or_tick == crate::acoustics::SFX_ASSET_PROJECTILE_FIRE
+                })
+                .expect("Auto-init sim_step_frame must preserve staged ACTION_PRIMARY_FIRE input");
+            let listener_pos_idx = slice
+                .iter()
+                .position(|p| p.opcode == gerry_abi::AUDIO_OP_SET_LISTENER_POS)
+                .expect("Expected SET_LISTENER_POS in auto-init frame");
+            let listener_rot_idx = slice
+                .iter()
+                .position(|p| p.opcode == gerry_abi::AUDIO_OP_SET_LISTENER_ROT)
+                .expect("Expected SET_LISTENER_ROT in auto-init frame");
+            assert!(
+                listener_pos_idx < proj_fire_idx && listener_rot_idx < proj_fire_idx,
+                "SET_LISTENER_POS/ROT must precede projectile PLAY_VOICE"
+            );
+
+            // Repeated sim_init must drop prior world cleanly and report accurate Frame-0 awake count
+            sim_init();
+            assert_eq!(sim_tick_count(), 0);
+            assert_eq!(sim_awake_body_count(), INITIAL_AWAKE_DYNAMIC_COUNT);
+            assert_eq!(sim_static_collider_count(), STATIC_SCENE_BOX_COUNT as u32);
+
+            // Multi-substep lag spike (dt = 0.1s -> 3 fixed ticks) must emit coalesced spatial packets <= 128!
+            let lag_pkts = sim_step_frame(0.1);
+            assert_eq!(sim_tick_count(), 3);
+            assert!(
+                (lag_pkts as usize) <= AUDIO_TRANSFER_BATCH_CAPACITY,
+                "Multi-substep frame emitted {lag_pkts} packets (> Mode B 128-packet batch cap!)"
+            );
+            assert_eq!(sim_audio_outbox_dropped(), 0);
+        }
+
+        #[cfg(feature = "dim3")]
+        #[test]
+        fn rapier3d_sleep_transition_syncs_final_settled_pose_and_clears_speed_pad() {
+            let mut world = new_test_world();
+            let boxes = build_static_scene_boxes();
+            let mut physics = crate::physics::backend_3d::Rapier3DBackend::new();
+            physics.init_stress_world(&boxes, &mut world);
+
+            assert_eq!(physics.awake_body_count(), INITIAL_AWAKE_DYNAMIC_COUNT);
+
+            // Step once so islands populate active_bodies and entity 64 gets non-zero speed_pad
+            physics.step_and_sync_awake(1.0 / 60.0, &mut world);
+            let entity_id = 64u32;
+            let idx = entity_id as usize;
+            assert!(
+                world.bounds[idx >> 2].bound_radius_padded[idx & 3] >= world.base_radius[idx],
+                "Active body must have conservative speed_pad"
+            );
+
+            // Force entity 64 to transition awake -> sleeping at an isolated zero-gravity settled pose
+            let settled = [150.25, 10.75, 150.5];
+            assert!(physics.test_put_body_to_sleep_at(entity_id, settled));
+
+            // Next step sees entity 64 in pre_step_awake and sleeping post-step -> must sync final pose & clear speed_pad!
+            physics.step_and_sync_awake(1.0 / 60.0, &mut world);
+            let pos = world.entity_position(entity_id);
+            assert!(
+                (pos[0] - settled[0]).abs() < 1e-4,
+                "Expected settled pos {settled:?}, got {pos:?}"
+            );
+            assert!((pos[1] - settled[1]).abs() < 1e-4);
+            assert!((pos[2] - settled[2]).abs() < 1e-4);
+            assert!(
+                (world.bounds[idx >> 2].bound_radius_padded[idx & 3] - world.base_radius[idx])
+                    .abs()
+                    < 1e-6,
+                "Sleeping body must clear speed_pad to 0.0"
+            );
+
+            // Step one more tick (`T+1`): `just_slept` MUST pin `prev == curr` so settled sleeping
+            // bodies never permanently jitter-oscillate at 60 Hz under 120Hz+ `alpha` interpolation!
+            physics.step_and_sync_awake(1.0 / 60.0, &mut world);
+            let chunk = idx >> 2;
+            let lane = idx & 3;
+            assert_eq!(
+                world.transforms[chunk].prev_px[lane],
+                world.bounds[chunk].curr_px[lane]
+            );
+            assert_eq!(
+                world.transforms[chunk].prev_py[lane],
+                world.bounds[chunk].curr_py[lane]
+            );
+            assert_eq!(
+                world.transforms[chunk].prev_pz[lane],
+                world.bounds[chunk].curr_pz[lane]
+            );
+            assert_eq!(
+                world.transforms[chunk].prev_qx[lane],
+                world.transforms[chunk].curr_qx[lane]
+            );
+            assert_eq!(
+                world.transforms[chunk].prev_qy[lane],
+                world.transforms[chunk].curr_qy[lane]
+            );
+            assert_eq!(
+                world.transforms[chunk].prev_qz[lane],
+                world.transforms[chunk].curr_qz[lane]
+            );
+            assert_eq!(
+                world.transforms[chunk].prev_qw[lane],
+                world.transforms[chunk].curr_qw[lane]
+            );
+        }
+
+        #[cfg(all(feature = "dim2", not(feature = "dim3")))]
+        #[test]
+        fn rapier2d_sleep_transition_pins_prev_to_curr_and_projectile_parity() {
+            let mut world = new_test_world();
+            let boxes = build_static_scene_boxes();
+            let mut physics = crate::physics::backend_2d::Rapier2DBackend::new();
+            physics.init_stress_world(&boxes, &mut world);
+
+            // 1. Projectile parity: 3D default forward aim `-Z` maps to full horizontal XY speed & 0.35 gravity
+            let pid = physics.fire_projectile([0.0, 7.5, 28.65], [0.0, -5.7, -43.3], &mut world);
+            let (vel2, grav) = physics.test_projectile_velocity_and_gravity(pid as usize);
+            assert!(
+                vel2[0] > 43.0,
+                "2D projectile firing along -Z must retain horizontal XY velocity, got {vel2:?}"
+            );
+            assert!((grav - 0.35).abs() < 1e-6);
+            assert_eq!(world.entity_position(pid)[2], 0.0);
+
+            // 1B. Smooth continuity around yaw == 0 (tiny negative vx along -Z must NOT sign-flip to -X)
+            let pid_l =
+                physics.fire_projectile([0.0, 7.5, 28.65], [-0.0044, -5.7, -43.3], &mut world);
+            let (vel_l, _) = physics.test_projectile_velocity_and_gravity(pid_l as usize);
+            assert!(
+                vel_l[0] > 43.0,
+                "Tiny yaw perturbation around 0 must not flip 2D projectile sign (got {vel_l:?})"
+            );
+            let pid_xy = physics.fire_projectile([0.0, 7.5, 0.0], [-12.0, 3.0, 0.0], &mut world);
+            let (vel_xy, _) = physics.test_projectile_velocity_and_gravity(pid_xy as usize);
+            assert!((vel_xy[0] - (-12.0)).abs() < 1e-4 && (vel_xy[1] - 3.0).abs() < 1e-4);
+
+            // 2. Sleep transition & next-tick zero-jitter `prev == curr` pinning
+            physics.step_and_sync_awake(1.0 / 60.0, &mut world);
+            let entity_id = 64u32;
+            let idx = entity_id as usize;
+            // Isolated zero-gravity settled pose well clear of the 88x22 awake grid (`y <= 39.4`)
+            let settled = [0.25, 150.75];
+            assert!(physics.test_put_body_to_sleep_at(entity_id, settled));
+
+            physics.step_and_sync_awake(1.0 / 60.0, &mut world);
+            let pos = world.entity_position(entity_id);
+            assert!((pos[0] - settled[0]).abs() < 1e-4);
+            assert!((pos[1] - settled[1]).abs() < 1e-4);
+
+            physics.step_and_sync_awake(1.0 / 60.0, &mut world);
+            let chunk = idx >> 2;
+            let lane = idx & 3;
+            assert_eq!(
+                world.transforms[chunk].prev_px[lane],
+                world.bounds[chunk].curr_px[lane]
+            );
+            assert_eq!(
+                world.transforms[chunk].prev_py[lane],
+                world.bounds[chunk].curr_py[lane]
+            );
+            assert_eq!(
+                world.transforms[chunk].prev_qz[lane],
+                world.transforms[chunk].curr_qz[lane]
+            );
+            assert_eq!(
+                world.transforms[chunk].prev_qw[lane],
+                world.transforms[chunk].curr_qw[lane]
+            );
+        }
+
+        #[cfg(all(feature = "dim2", not(feature = "dim3")))]
+        #[test]
+        fn rapier2d_initial_spawn_has_zero_pillar_sleeping_or_awake_overlaps() {
+            let mut world = new_test_world();
+            let boxes = build_static_scene_boxes();
+            let mut physics = crate::physics::backend_2d::Rapier2DBackend::new();
+            physics.init_stress_world(&boxes, &mut world);
+
+            let awake_start = crate::physics::PROJECTILE_POOL_COUNT;
+            let awake_end = awake_start + INITIAL_AWAKE_DYNAMIC_COUNT;
+            let mut awake_aabbs = Vec::with_capacity(INITIAL_AWAKE_DYNAMIC_COUNT as usize);
+
+            // Static boxes intersecting the 2D Z = 0 plane
+            let static_2d: Vec<_> = boxes
+                .iter()
+                .enumerate()
+                .filter(|(_, sb)| {
+                    (sb.center[2] - sb.half_extents[2]) <= 0.0
+                        && (sb.center[2] + sb.half_extents[2]) >= 0.0
+                })
+                .collect();
+
+            for eid in awake_start..awake_end {
+                let p = world.entity_position(eid);
+                let half = 0.40f32;
+                assert!(
+                    p[0].abs() < 95.0,
+                    "2D awake body {eid} spawned too close to sleeping banks at x={}",
+                    p[0]
+                );
+                for &(bi, sb) in &static_2d {
+                    let overlaps = (p[0] - sb.center[0]).abs() < (sb.half_extents[0] + half)
+                        && (p[1] - sb.center[1]).abs() < (sb.half_extents[1] + half);
+                    assert!(
+                        !overlaps,
+                        "2D awake body {eid} at {p:?} interpenetrates static box #{bi} (c={:?}, h={:?})",
+                        sb.center, sb.half_extents
+                    );
+                }
+                awake_aabbs.push((eid, p, half));
+            }
+
+            for i in 0..awake_aabbs.len() {
+                let (ea, pa, ha) = awake_aabbs[i];
+                for &(eb, pb, hb) in &awake_aabbs[(i + 1)..] {
+                    let sum = ha + hb;
+                    if (pa[0] - pb[0]).abs() < sum && (pa[1] - pb[1]).abs() < sum {
+                        panic!("2D awake bodies {ea} ({pa:?}) and {eb} ({pb:?}) overlap at t=0!");
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "dim3")]
+        #[test]
+        fn rapier3d_initial_spawn_has_zero_pillar_chamber_sleeping_or_awake_overlaps() {
+            let mut world = new_test_world();
+            let boxes = build_static_scene_boxes();
+            let mut physics = crate::physics::backend_3d::Rapier3DBackend::new();
+            physics.init_stress_world(&boxes, &mut world);
+
+            let awake_start = crate::physics::PROJECTILE_POOL_COUNT;
+            let awake_end = awake_start + INITIAL_AWAKE_DYNAMIC_COUNT;
+            let mut awake_aabbs = Vec::with_capacity(INITIAL_AWAKE_DYNAMIC_COUNT as usize);
+
+            for eid in awake_start..awake_end {
+                let p = world.entity_position(eid);
+                let half = if ((eid - awake_start) & 1) == 0 {
+                    0.45
+                } else {
+                    0.42
+                };
+                // Must stay clear of sleeping target Z-bands (`|z| >= 44.58`)
+                assert!(
+                    p[2].abs() < 40.0,
+                    "Awake body {eid} spawned too close to sleeping bank at z={}",
+                    p[2]
+                );
+                // Zero static box overlaps (floor, 16 pillars, 7 chamber slabs)
+                for (bi, sb) in boxes.iter().enumerate() {
+                    let overlaps = (p[0] - sb.center[0]).abs() < (sb.half_extents[0] + half)
+                        && (p[1] - sb.center[1]).abs() < (sb.half_extents[1] + half)
+                        && (p[2] - sb.center[2]).abs() < (sb.half_extents[2] + half);
+                    assert!(
+                        !overlaps,
+                        "Awake body {eid} at {p:?} interpenetrates static box #{bi} (c={:?}, h={:?})",
+                        sb.center, sb.half_extents
+                    );
+                }
+                awake_aabbs.push((eid, p, half));
+            }
+
+            // Zero awake-vs-awake overlaps
+            for i in 0..awake_aabbs.len() {
+                let (ea, pa, ha) = awake_aabbs[i];
+                for &(eb, pb, hb) in &awake_aabbs[(i + 1)..] {
+                    let sum = ha + hb;
+                    if (pa[0] - pb[0]).abs() < sum
+                        && (pa[1] - pb[1]).abs() < sum
+                        && (pa[2] - pb[2]).abs() < sum
+                    {
+                        panic!("Awake bodies {ea} ({pa:?}) and {eb} ({pb:?}) overlap at t=0!");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn sim_abi_50k_hybrid_world_culls_and_steps_within_invariants() {
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap();
+            sim_init();
+
+            let hdr = unsafe { *sim_render_header_ptr() };
+            assert_eq!(hdr.magic_version, RENDER_FRAME_MAGIC);
+            assert!(!sim_input_state_ptr().is_null());
+            assert_eq!(sim_input_ptr(), sim_input_state_ptr());
+            assert!(!sim_audio_outbox_ptr().is_null());
+            assert_eq!(sim_static_collider_count(), STATIC_SCENE_BOX_COUNT as u32);
+
+            // 49,936 initially renderable + 64 pooled non-renderable projectiles = 50,000 active slots!
+            assert_eq!(sim_total_entity_count(), STRESS_TOTAL_ENTITIES);
+            let awake0 = sim_awake_body_count();
+            assert_eq!(awake0, INITIAL_AWAKE_DYNAMIC_COUNT);
+            assert!(
+                awake0 <= 2_200,
+                "Awake Rapier bodies ({awake0}) must stay <= 2,200 budget"
+            );
+
+            // Initial Frame-0 culling must reject off-screen entities while emitting valid buckets
+            assert!(hdr.visible_instance_count > 1_000);
+            assert!(
+                hdr.visible_instance_count < STRESS_TOTAL_ENTITIES,
+                "6-plane SIMD frustum culling must cull off-screen entities (visible={})",
+                hdr.visible_instance_count
+            );
+            assert!(hdr.active_bucket_count > 0 && hdr.active_bucket_count <= 32);
+
+            // Verify strictly positive uniform scale & normalized unit quaternions on compacted records
+            let instances = unsafe { &*RENDER_INSTANCES.0.get() };
+            for rec in instances
+                .iter()
+                .take((hdr.visible_instance_count as usize).min(512))
+            {
+                assert!(
+                    rec.pos_scale[3] > 0.0,
+                    "RenderInstanceRecord pos_scale.w must be strictly positive"
+                );
+                let q = rec.rot_quat;
+                let q_len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+                assert!(
+                    (q_len - 1.0).abs() < 1.0e-3,
+                    "Quaternion not unit length: {q_len}"
+                );
+                assert!(
+                    q[3] >= -1.0e-6,
+                    "Quaternion must lie in canonical w >= 0 hemisphere"
+                );
+            }
+
+            // Verify Bucket contiguity (`sum(instance_count) == visible_instance_count`)
+            let buckets = unsafe { &*RENDER_BUCKETS.0.get() };
+            let mut cursor = 0u32;
+            for bkt in buckets.iter().take(hdr.active_bucket_count as usize) {
+                assert_eq!(bkt.first_instance, cursor);
+                assert!(bkt.instance_count > 0);
+                cursor += bkt.instance_count;
+            }
+            assert_eq!(cursor, hdr.visible_instance_count);
+
+            // Step 120 Hz even frame (`dt = 1/120 s` -> 0 physics ticks, interpolation-only `alpha ~ 0.5`)
+            // WITH a sub-frame `< 2 ms` primary-fire click tap latched AND mouse look delta!
+            // Mouse look rotation must immediately flush 2 listener packets (`SetListenerPos` + `SetListenerRot`).
+            unsafe {
+                let inp = &mut *sim_input_ptr();
+                inp.buttons_held = 1u64 << ACTION_MOVE_FORWARD;
+                inp.buttons_pressed_latch = 1u64 << ACTION_PRIMARY_FIRE;
+                inp.mouse_dx_accum = (12.5 * INPUT_FIXED_SCALE) as i32;
+            }
+            let pkts_even = sim_step_frame(1.0 / 120.0);
+            assert_eq!(sim_tick_count(), 0);
+            assert_eq!(
+                pkts_even, 2,
+                "120Hz even frame with camera rotation must emit SetListenerPos + SetListenerRot"
+            );
+            let outbox_even = unsafe { &*AUDIO_OUTBOX.0.get() };
+            assert_eq!(outbox_even[0].opcode, gerry_abi::AUDIO_OP_SET_LISTENER_POS);
+            assert_eq!(outbox_even[1].opcode, gerry_abi::AUDIO_OP_SET_LISTENER_ROT);
+            // Stationary 0-dt presentation frame with unchanged camera pose must emit 0 packets
+            assert_eq!(sim_step_frame(0.0), 0);
+            let hdr_even = unsafe { *sim_render_header_ptr() };
+            assert!((hdr_even.interp_alpha - 0.5).abs() < 0.02);
+
+            // Step 120 Hz odd frame (`dt = 1/120 s` -> accumulator reaches `1/60 s`, 1 physics tick runs!)
+            // Must consume the preserved sub-frame `ACTION_PRIMARY_FIRE` latch, fire projectile `0`,
+            // emit `AUDIO_OP_PLAY_VOICE`, and run <= 200 acoustic rays!
+            let pkts_odd = sim_step_frame(1.0 / 120.0);
+            assert_eq!(sim_tick_count(), 1);
+            assert!(
+                pkts_odd >= 3,
+                "Expected ListenerPos + ListenerRot + PlayVoice + Spatial updates"
+            );
+            assert!(sim_last_acoustic_rays_cast() <= MAX_ACOUSTIC_RAYS_PER_TICK);
+            assert!(sim_frame_arena_used_bytes() > 0 && sim_frame_arena_used_bytes() < 256 * 1024);
+
+            let outbox = unsafe { &*AUDIO_OUTBOX.0.get() };
+            // P2-6: Listener pose packets must occupy outbox[0..2] ahead of tick-emitted PLAY_VOICE!
+            assert_eq!(outbox[0].opcode, gerry_abi::AUDIO_OP_SET_LISTENER_POS);
+            assert_eq!(outbox[1].opcode, gerry_abi::AUDIO_OP_SET_LISTENER_ROT);
+            let fired_play_pkt = outbox[2..(pkts_odd as usize)].iter().any(|p| {
+                p.opcode == AUDIO_OP_PLAY_VOICE
+                    && p.asset_or_tick == crate::acoustics::SFX_ASSET_PROJECTILE_FIRE
+            });
+            assert!(
+                fired_play_pkt,
+                "Sub-frame click tap across 120Hz half-tick must emit projectile AUDIO_OP_PLAY_VOICE after listener pose!"
+            );
+        }
+
+        #[test]
+        fn acoustic_5ray_aperture_distinguishes_open_crouch_vs_pillar_vs_chamber() {
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap();
+            sim_init();
+            let sim = unsafe { (*WORLD_SIM.0.get()).as_ref().unwrap() };
+
+            // 1. Open line-of-sight (`(0, 2, 5) -> (0, 2, 10)`)
+            let open = probe_5ray_cross_aperture(
+                &sim.physics,
+                Vec3::new(0.0, 2.0, 5.0),
+                Vec3::new(0.0, 2.0, 10.0),
+            );
+            assert_eq!(open.obstruction, 0.0);
+            assert_eq!(open.occlusion, 0.0);
+            assert!(open.reverb_send > 0.35);
+
+            // 1B. Crouching open line-of-sight (`y = 1.2m` -> floor emitter `y = 0.45m`):
+            // `-up` aperture ray MUST clamp above floor `y = 0.0` so zero phantom floor occlusion occurs!
+            let crouch_open = probe_5ray_cross_aperture(
+                &sim.physics,
+                Vec3::new(0.0, 1.2, 30.0),
+                Vec3::new(0.0, 0.45, 25.0),
+            );
+            assert_eq!(
+                crouch_open.obstruction, 0.0,
+                "Crouching open-LOS must not self-hit floor (got obs={})",
+                crouch_open.obstruction
+            );
+            assert_eq!(
+                crouch_open.occlusion, 0.0,
+                "Crouching open-LOS must not self-hit floor (got occ={})",
+                crouch_open.occlusion
+            );
+
+            // 2. Behind Inner Pillar #0 at `(22.0, 4.0, 0.0)` (`half_z = 1.10m < 1.45m` aperture):
+            // Center ray hits pillar, lateral aperture rays diffract cleanly around it!
+            let pillar = probe_5ray_cross_aperture(
+                &sim.physics,
+                Vec3::new(14.0, 2.0, 0.0),
+                Vec3::new(28.0, 2.0, 0.0),
+            );
+            assert!(
+                pillar.obstruction > 0.55,
+                "Expected strong direct-path pillar obstruction, got {}",
+                pillar.obstruction
+            );
+            assert!(
+                pillar.occlusion < 0.25,
+                "Expected low room occlusion for thin pillar diffraction, got {}",
+                pillar.occlusion
+            );
+            assert!(
+                pillar.reverb_send > 0.30,
+                "Obstruction must preserve room reverb send ({})",
+                pillar.reverb_send
+            );
+
+            // 3. Inside Concrete Occlusion Chamber at `(30.0, 2.0, -30.0)` from West side `(15.0, 2.0, -30.0)`:
+            // All 5 cross-aperture rays hit the `12m x 5.2m` West enclosure wall -> high Occlusion + reverb cut!
+            let chamber = probe_5ray_cross_aperture(
+                &sim.physics,
+                Vec3::new(15.0, 2.0, -30.0),
+                Vec3::new(30.0, 2.0, -30.0),
+            );
+            assert!(
+                chamber.occlusion > 0.80,
+                "Expected sealed chamber occlusion > 0.80, got {}",
+                chamber.occlusion
+            );
+            assert!(
+                chamber.reverb_send < 0.16,
+                "Sealed chamber occlusion must attenuate reverb send, got {}",
+                chamber.reverb_send
+            );
+
+            // 4. Facing the `+Z` Doorway Portal `(30.0, 2.0, -18.0)` into `(30.0, 2.0, -30.0)`:
+            // Center ray passes cleanly through the doorway opening -> open/partially-diffracted portal!
+            let doorway = probe_5ray_cross_aperture(
+                &sim.physics,
+                Vec3::new(30.0, 2.0, -18.0),
+                Vec3::new(30.0, 2.0, -30.0),
+            );
+            assert!(
+                doorway.occlusion < chamber.occlusion * 0.35,
+                "Doorway portal view ({}) must be drastically less occluded than solid wall ({})",
+                doorway.occlusion,
+                chamber.occlusion
+            );
+
+            // 5. Behind Outer Monolithic Pillar #0 (`half = 1.6m > 1.45m` aperture, `enclosure_wall = false`):
+            // All 5 rays hit the wide standalone pillar, yet it MUST be classified as heavy
+            // Obstruction (preserving diffuse room reverb), NOT a sealed concrete enclosure!
+            let (c0, s0) = crate::physics::det_cos_sin(0.5 * (core::f32::consts::TAU / 8.0));
+            let outer_dir = Vec3::new(c0, 0.0, s0);
+            let outer_pillar = probe_5ray_cross_aperture(
+                &sim.physics,
+                outer_dir * 38.0 + Vec3::new(0.0, 3.0, 0.0),
+                outer_dir * 54.0 + Vec3::new(0.0, 3.0, 0.0),
+            );
+            assert!(
+                outer_pillar.obstruction > 0.65,
+                "Expected strong direct obstruction behind outer pillar, got {}",
+                outer_pillar.obstruction
+            );
+            assert!(
+                outer_pillar.occlusion <= 0.22,
+                "Standalone outer pillar must NOT trigger sealed-chamber occlusion (got {})",
+                outer_pillar.occlusion
+            );
+            assert!(
+                outer_pillar.reverb_send > 0.28,
+                "Standalone outer pillar must preserve diffuse reverb send (got {})",
+                outer_pillar.reverb_send
+            );
+
+            // 6A. Wall-embedded lateral offset on open LOS: listener at `(22.2, 2.0, -30.0)`
+            // looking along clear corridor `(22.2, 2.0, -22.0)` puts `-right` (`x=23.65`) directly
+            // inside the West chamber wall `[23.2, 24.0]` -> `toi == 0.0` guard prevents self-hit!
+            let wall_embedded = probe_5ray_cross_aperture(
+                &sim.physics,
+                Vec3::new(22.2, 2.0, -30.0),
+                Vec3::new(22.2, 2.0, -22.0),
+            );
+            assert_eq!(wall_embedded.obstruction, 0.0);
+            assert_eq!(wall_embedded.occlusion, 0.0);
+
+            // 6B. Grazing corridor outside West wall `(22.8, 2.0, -30.0) -> (22.8, 2.0, -22.0)`:
+            // subtle lateral edge grazing only, zero phantom enclosure occlusion.
+            let wall_hug = probe_5ray_cross_aperture(
+                &sim.physics,
+                Vec3::new(22.8, 2.0, -30.0),
+                Vec3::new(22.8, 2.0, -22.0),
+            );
+            assert!(wall_hug.obstruction <= 0.06);
+            assert!(wall_hug.occlusion <= 0.02);
+
+            // 6C. Wall-embedded lateral offset WITH `has_center == true`: listener at `(22.2, 2.0, -24.0)`
+            // looking `+Z` at `(22.2, 2.0, 6.0)` is blocked by inner pillar #0 `(22.0, 4.0, 0.0)` while
+            // `-right` (`x = 23.65`) starts embedded inside West chamber wall `[23.2, 24.0]` (`toi == 0`).
+            // Must remain pillar Obstruction (reverb preserved), NOT sealed-chamber Occlusion!
+            let pillar_near_wall = probe_5ray_cross_aperture(
+                &sim.physics,
+                Vec3::new(22.2, 2.0, -24.0),
+                Vec3::new(22.2, 2.0, 6.0),
+            );
+            assert!(
+                pillar_near_wall.obstruction > 0.55,
+                "Expected pillar obstruction, got {}",
+                pillar_near_wall.obstruction
+            );
+            assert!(
+                pillar_near_wall.occlusion <= 0.22,
+                "Embedded lateral wall self-hit with has_center==true must not trigger chamber occlusion (got {})",
+                pillar_near_wall.occlusion
+            );
+            assert!(
+                pillar_near_wall.reverb_send > 0.30,
+                "Expected preserved reverb send, got {}",
+                pillar_near_wall.reverb_send
+            );
+
+            // 6D. NaN listener/emitter guard casts 0 rays safely
+            let nan_probe = probe_5ray_cross_aperture(
+                &sim.physics,
+                Vec3::new(f32::NAN, 2.0, 0.0),
+                Vec3::new(0.0, 2.0, 10.0),
+            );
+            assert_eq!(nan_probe.rays_cast, 0);
+            assert_eq!(nan_probe.obstruction, 0.0);
+            assert_eq!(nan_probe.occlusion, 0.0);
+
+            // 6E. P2-3 Oblique wall-hug regression: listener 0.5 m outside West chamber wall
+            // `(22.7, 2.0, -25.0)` looking obliquely (45°) into chamber emitter `(30.0, 2.0, -32.3)`
+            // puts `+right` inside the SAME West wall (`toi == 0`) that blocks center (`toi = 0.71m`).
+            // Same-leaf lateral hit MUST be retained -> full sealed-chamber occlusion (`> 0.80`)!
+            let oblique_wall_hug = probe_5ray_cross_aperture(
+                &sim.physics,
+                Vec3::new(22.7, 2.0, -25.0),
+                Vec3::new(30.0, 2.0, -32.3),
+            );
+            assert!(
+                oblique_wall_hug.occlusion > 0.80,
+                "Oblique wall-hug against same chamber slab must retain full occlusion (got {})",
+                oblique_wall_hug.occlusion
+            );
+            assert!(
+                oblique_wall_hug.reverb_send < 0.16,
+                "Oblique wall-hug against same chamber slab must keep reverb attenuated (got {})",
+                oblique_wall_hug.reverb_send
+            );
+        }
+
+        #[test]
+        fn frame_bump_arena_exhaustion_cursor_cap_and_zst_guards() {
+            let mut arena = new_test_arena();
+            // Requesting more than 256 KiB fails cleanly with `None`
+            assert!(arena
+                .alloc_slice_fill::<u8>(crate::arena::FRAME_ARENA_BYTES + 1, 0)
+                .is_none());
+            // ZST `len > isize::MAX` returns `None` immediately for BOTH slice and uninit cursor
+            assert!(arena.alloc_slice_fill::<()>(usize::MAX, ()).is_none());
+            assert!(arena.alloc_uninit_cursor::<()>(usize::MAX).is_none());
+            // Reasonable ZST allocation succeeds in O(1) without consuming arena bytes
+            let zst = arena.alloc_slice_fill::<()>(1024, ()).unwrap();
+            assert_eq!(zst.len(), 1024);
+            assert_eq!(arena.used_bytes(), 0);
+            let mut zst_cur = arena.alloc_uninit_cursor::<()>(4).unwrap();
+            assert!(zst_cur.push(()));
+            assert!(zst_cur.push(()));
+            assert_eq!(zst_cur.as_slice().len(), 2);
+            assert_eq!(arena.used_bytes(), 0);
+            // Zero-length slice succeeds
+            assert!(arena.alloc_slice_fill::<u32>(0, 99).unwrap().is_empty());
+
+            // ArenaCursor enforces capacity cleanly (`push` returns `false` on overflow)
+            let mut cursor = arena.alloc_uninit_cursor::<u32>(3).unwrap();
+            assert!(cursor.push(10));
+            assert!(cursor.push(20));
+            assert!(cursor.push(30));
+            assert!(!cursor.push(40));
+            assert_eq!(cursor.as_slice(), &[10, 20, 30]);
+
+            // Exhaust remaining space and confirm next allocation returns `None`
+            let rem = arena.capacity_bytes() - arena.used_bytes();
+            let _ = arena.alloc_slice_fill::<u8>(rem - 64, 0xAA).unwrap();
+            assert!(arena.alloc_slice_fill::<u8>(128, 0).is_none());
+        }
+
+        #[test]
+        fn hibitset64_for_each_entity_unaligned_range_and_full_remove_cascade() {
+            let mut set = HiBitSet64::new();
+            set.insert_range(61, 134); // Spans partial word 0, full word 1, partial word 2 & 3
+            assert_eq!(set.len(), 134);
+
+            let mut collected = Vec::new();
+            set.for_each_entity(|id| collected.push(id));
+            let expected: Vec<u32> = (61..195).collect();
+            assert_eq!(collected, expected);
+
+            for id in 61..195 {
+                assert!(set.remove(id));
+            }
+            assert!(set.is_empty());
+            assert_eq!(set.len(), 0);
+            let mut any_left = false;
+            set.for_each_entity(|_| any_left = true);
+            set.for_each_chunk4(|_, _| any_left = true);
+            assert!(
+                !any_left,
+                "Full remove must cascade all L1/L2 summary bits to 0"
+            );
+        }
+
+        #[test]
+        fn frustum_nan_infinite_far_and_camera_projection_persistence_atomicity() {
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap();
+            let mut world = new_test_world();
+            world.spawn_entity_at(
+                0,
+                [0.0, 5.0, -50.0],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                1.0,
+                [0.0; 3],
+                0.0,
+                0,
+                true,
+            );
+            // Very distant entity at `z = -5000m`: visible under infinite far, culled under finite `far = 300m`
+            world.spawn_entity_at(
+                1,
+                [0.0, 5.0, -5_000.0],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                1.0,
+                [0.0; 3],
+                0.0,
+                0,
+                true,
+            );
+
+            let mut arena = new_test_arena();
+            let mut out_inst: Box<[RenderInstanceRecord; RENDER_MAX_INSTANCES]> =
+                unsafe { alloc_boxed_zeroed() };
+            let mut out_bkt = [RenderBucketDescriptor::zeroed(); RENDER_MAX_BUCKETS];
+
+            // 1. NaN frustum input must safely cull 0 visible instances without panicking
+            let nan_frustum = FrustumPlanes::from_camera(
+                Vec3::new(0.0, 5.0, 0.0),
+                Quat::IDENTITY,
+                f32::NAN,
+                16.0 / 9.0,
+                0.15,
+                300.0,
+                0.0,
+            );
+            let (vis_nan, _) = crate::simd_kernels::cull_and_compact_visible_instances(
+                &world,
+                &nan_frustum,
+                0.0,
+                &mut arena,
+                &mut out_inst,
+                &mut out_bkt,
+            );
+            assert_eq!(vis_nan, 0);
+
+            // 2. Infinite far plane (reversed-Z equivalent) keeps distant entity at -5000m visible
+            //    even if a caller passes a negative `shadow_pad_meters` (must clamp to 0.0)!
+            arena.reset();
+            let inf_frustum = FrustumPlanes::from_camera(
+                Vec3::new(0.0, 5.0, 0.0),
+                Quat::IDENTITY,
+                65.0f32.to_radians(),
+                16.0 / 9.0,
+                0.15,
+                f32::INFINITY,
+                -10.0,
+            );
+            let (vis_inf, _) = crate::simd_kernels::cull_and_compact_visible_instances(
+                &world,
+                &inf_frustum,
+                0.0,
+                &mut arena,
+                &mut out_inst,
+                &mut out_bkt,
+            );
+            assert_eq!(
+                vis_inf, 2,
+                "Infinite far frustum with negative shadow pad must still retain distant entity at -5000m"
+            );
+
+            // 2B. Zero camera rotation (`Quat::from_xyzw(0, 0, 0, 0)`) must NOT panic in debug builds
+            //     and must safely cull 0 visible instances.
+            arena.reset();
+            let zero_rot_frustum = FrustumPlanes::from_camera(
+                Vec3::new(0.0, 5.0, 0.0),
+                Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+                65.0f32.to_radians(),
+                16.0 / 9.0,
+                0.15,
+                300.0,
+                0.0,
+            );
+            let (vis_zero_rot, _) = crate::simd_kernels::cull_and_compact_visible_instances(
+                &world,
+                &zero_rot_frustum,
+                0.0,
+                &mut arena,
+                &mut out_inst,
+                &mut out_bkt,
+            );
+            assert_eq!(vis_zero_rot, 0);
+
+            // 2C. Zero-quaternion lane in AoSoA interpolates to identity `[0, 0, 0, 1]` (never `[0, 0, 0, 0]`)
+            //     and `spawn_entity_at` sanitizes `Inf`/`NaN` inputs cleanly.
+            world.spawn_entity_at(
+                2,
+                [0.0, 5.0, -25.0],
+                [0.0, 0.0, 0.0, 0.0],
+                f32::INFINITY,
+                f32::NAN,
+                [f32::NAN, 0.0, 0.0],
+                f32::INFINITY,
+                0,
+                true,
+            );
+            assert!(world.transforms[0].uniform_scale[2].is_finite());
+            assert_eq!(world.transforms[0].curr_qw[2], 1.0);
+            // Manually inject degenerate all-zero quaternion to verify SIMD kernel fallback directly
+            world.transforms[0].prev_qw[2] = 0.0;
+            world.transforms[0].curr_qw[2] = 0.0;
+            arena.reset();
+            let (vis_dq, _) = crate::simd_kernels::cull_and_compact_visible_instances(
+                &world,
+                &inf_frustum,
+                0.5,
+                &mut arena,
+                &mut out_inst,
+                &mut out_bkt,
+            );
+            assert_eq!(vis_dq, 3);
+            assert_eq!(out_inst[2].rot_quat, [0.0, 0.0, 0.0, 1.0]);
+
+            // 3. Pre-init `sim_set_camera_projection` persists into `sim_init()`, and invalid
+            // `(near=500, far=200)` is atomically rejected without collapsing visibility!
+            unsafe {
+                let _l = lock_sim_host();
+                drop((*WORLD_SIM.0.get()).take());
+                *PENDING_CAMERA_PROJ.0.get() = None;
+            }
+            sim_set_camera_projection(1.2, 2.0, 0.25, 450.0);
+            sim_init();
+            let hdr_pre = unsafe { *sim_render_header_ptr() };
+            assert!((hdr_pre.camera_origin_and_far[3] - 450.0).abs() < 1e-4);
+
+            // Attempt invalid pair `near=500 > far=200` -> MUST be atomically rejected!
+            sim_set_camera_projection(1.1, 16.0 / 9.0, 500.0, 200.0);
+            let _ = sim_step_frame(0.0);
+            let hdr_after_bad = unsafe { *sim_render_header_ptr() };
+            assert!(
+                (hdr_after_bad.camera_origin_and_far[3] - 450.0).abs() < 1e-4,
+                "Invalid projection pair must leave prior far intact"
+            );
+            assert!(
+                hdr_after_bad.visible_instance_count > 1_000,
+                "Invalid near>far must NEVER collapse visibility to 0 (got {})",
+                hdr_after_bad.visible_instance_count
+            );
+
+            // Reset pending projection so subsequent tests see defaults
+            unsafe {
+                let _l = lock_sim_host();
+                *PENDING_CAMERA_PROJ.0.get() = None;
+            }
+        }
+
+        #[test]
+        fn acoustic_scheduler_pitch_preservation_saturation_expiry_and_outbox_overflow() {
+            let mut world = new_test_world();
+            let boxes = build_static_scene_boxes();
+            let mut physics = DefaultPhysicsBackend::new();
+            physics.init_stress_world(&boxes, &mut world);
+
+            let mut sched = crate::acoustics::AcousticScheduler::new();
+            let mut outbox = [AudioCommandPacket::nop(); AUDIO_WASM_INBOX_CAPACITY];
+            let listener = Vec3::new(0.0, 7.5, 30.0);
+
+            sched.seed_scene_emitters(&physics, &world, listener, &mut outbox);
+            sched.begin_frame_outbox();
+
+            // Fire 40 projectiles filling all slots `24..64` (total 64 active voices!)
+            let mut proj_vids = Vec::new();
+            for i in 0..40u32 {
+                let vid = sched.emit_projectile_fire_voice(i, [0.0, 4.0, 10.0], &mut outbox);
+                proj_vids.push(vid);
+            }
+
+            // Step 1 tick + flush spatial packets: verify <= 200 ray budget AND preserved `0x0104` pitch!
+            sched.begin_frame_outbox();
+            sched.step_60hz_acoustics(1, listener, Quat::IDENTITY, &physics, &world, &mut outbox);
+            assert!(sched.last_tick_rays_cast() <= MAX_ACOUSTIC_RAYS_PER_TICK);
+            assert!(sched.last_tick_rays_cast() > 0);
+
+            let mut saw_proj_pitch = false;
+            for pkt in outbox.iter().take(sched.outbox_len() as usize) {
+                if pkt.opcode == gerry_abi::AUDIO_OP_UPDATE_VOICE_SPATIAL
+                    && proj_vids.contains(&pkt.voice_id)
+                {
+                    let pitch = unsafe { pkt.payload.voice.pitch_q8_8 };
+                    assert_eq!(
+                        pitch, 0x0104,
+                        "Projectile spatial update must preserve 0x0104 pitch (got 0x{pitch:04x})"
+                    );
+                    saw_proj_pitch = true;
+                }
+            }
+            assert!(
+                saw_proj_pitch,
+                "Expected at least one projectile spatial update"
+            );
+
+            // Step remaining 119 ticks -> one-shot projectile voices expire at tick 120 emitting STOP_VOICE
+            let mut stop_count = 0usize;
+            for tick in 2..=120u32 {
+                sched.begin_frame_outbox();
+                sched.step_60hz_acoustics_tick(tick, listener, &physics, &world, &mut outbox);
+                for pkt in outbox.iter().take(sched.outbox_len() as usize) {
+                    if pkt.opcode == gerry_abi::AUDIO_OP_STOP_VOICE {
+                        stop_count += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                stop_count, 40,
+                "All 40 one-shot projectile voices must emit STOP_VOICE"
+            );
+
+            // Outbox overflow (> 256 packets in one frame) increments dropped counter without panicking
+            sched.begin_frame_outbox();
+            for i in 0..300u32 {
+                let _ = sched.emit_projectile_fire_voice(i % 64, [0.0, 2.0, 0.0], &mut outbox);
+            }
+            assert_eq!(sched.outbox_len() as usize, AUDIO_WASM_INBOX_CAPACITY);
+            assert_eq!(
+                sched.outbox_dropped_count(),
+                300 - AUDIO_WASM_INBOX_CAPACITY as u32
+            );
+        }
+
+        #[test]
+        fn projectile_65th_shot_recycle_resets_rotation_and_forces() {
+            let mut world = new_test_world();
+            let boxes = build_static_scene_boxes();
+            let mut physics = DefaultPhysicsBackend::new();
+            physics.init_stress_world(&boxes, &mut world);
+
+            // Fire 64 shots so slot 0 is next to be recycled on the 65th shot
+            for _ in 0..crate::physics::PROJECTILE_POOL_COUNT {
+                let _ = physics.fire_projectile([0.0, 5.0, 0.0], [10.0, 0.0, 0.0], &mut world);
+            }
+            // Dirty slot 0 with non-identity rotation, external force, and torque
+            physics.test_apply_dirty_projectile_state(0);
+
+            // 65th shot recycles slot 0 -> MUST reset rotation to identity and zero forces/torques!
+            let recycled_id =
+                physics.fire_projectile([1.0, 6.0, 2.0], [0.0, 0.0, -40.0], &mut world);
+            assert_eq!(recycled_id, 0);
+
+            #[cfg(feature = "dim3")]
+            {
+                let (rot, force, torque) = physics.test_projectile_rotation_and_force(0);
+                assert!((rot[0]).abs() < 1e-6 && (rot[1]).abs() < 1e-6 && (rot[2]).abs() < 1e-6);
+                assert!((rot[3] - 1.0).abs() < 1e-6);
+                assert_eq!(force, [0.0, 0.0, 0.0]);
+                assert_eq!(torque, [0.0, 0.0, 0.0]);
+            }
+            #[cfg(all(feature = "dim2", not(feature = "dim3")))]
+            {
+                let (rot, force, torque) = physics.test_projectile_rotation_and_force(0);
+                assert!((rot[2]).abs() < 1e-6 && (rot[3] - 1.0).abs() < 1e-6);
+                assert_eq!(force, [0.0, 0.0]);
+                assert_eq!(torque, 0.0);
+            }
+        }
+
+        #[test]
+        fn sim_step_frame_clamps_nan_negative_and_spiral_of_death_dt() {
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap();
+            sim_init();
+            assert_eq!(sim_tick_count(), 0);
+
+            let _ = sim_step_frame(f32::NAN);
+            assert_eq!(sim_tick_count(), 0, "NaN dt must advance 0 ticks");
+            let _ = sim_step_frame(-1.0);
+            assert_eq!(sim_tick_count(), 0, "Negative dt must advance 0 ticks");
+            let _ = sim_step_frame(f32::INFINITY);
+            assert_eq!(sim_tick_count(), 0, "Infinite dt must advance 0 ticks");
+
+            // Huge 10.0s stall must clamp to MAX_SIM_STEPS_PER_FRAME == 3 ticks
+            let _ = sim_step_frame(10.0);
+            assert_eq!(
+                sim_tick_count(),
+                crate::world_sim::MAX_SIM_STEPS_PER_FRAME,
+                "10s lag spike must clamp to 3 fixed ticks"
+            );
+        }
+
+        #[test]
+        fn multi_tick_world_awake_stability_and_deterministic_pose_hash_repeatability() {
+            fn run_scripted_sim_hash(ticks: u32) -> (u64, u32, u32) {
+                let boxes = build_static_scene_boxes();
+                let mut world = new_test_world();
+                let mut arena = new_test_arena();
+                let mut hdr = RenderFrameHeader::zeroed();
+                let mut inst: Box<[RenderInstanceRecord; RENDER_MAX_INSTANCES]> =
+                    unsafe { alloc_boxed_zeroed() };
+                let mut bkt = [RenderBucketDescriptor::zeroed(); RENDER_MAX_BUCKETS];
+                let mut outbox = [AudioCommandPacket::nop(); AUDIO_WASM_INBOX_CAPACITY];
+                let mut input = InputFrameState::zeroed();
+
+                let mut sim = WorldSimulation::new(DefaultPhysicsBackend::new());
+                sim.init_world(
+                    &boxes,
+                    None,
+                    &mut world,
+                    &mut arena,
+                    &mut hdr,
+                    &mut inst,
+                    &mut bkt,
+                    &mut outbox,
+                    SIM_WASM_MEMORY_PAGES,
+                );
+
+                let mut max_awake = sim.physics.awake_body_count();
+                for t in 0..ticks {
+                    input.buttons_held = 1u64 << ACTION_MOVE_FORWARD;
+                    if t == 2 || t == 8 {
+                        input.buttons_pressed_latch = 1u64 << ACTION_PRIMARY_FIRE;
+                    }
+                    input.mouse_dx_accum = (3.5 * INPUT_FIXED_SCALE) as i32;
+                    let _ = sim.step_frame(
+                        1.0 / 60.0,
+                        &mut input,
+                        &mut world,
+                        &mut arena,
+                        &mut hdr,
+                        &mut inst,
+                        &mut bkt,
+                        &mut outbox,
+                        SIM_WASM_MEMORY_PAGES,
+                    );
+                    max_awake = max_awake.max(sim.physics.awake_body_count());
+                }
+
+                // FNV-1a 64-bit hash across all 50,000 entity bounds + visible compacted records
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                let mix = |hash: &mut u64, bits: u32| {
+                    *hash ^= bits as u64;
+                    *hash = hash.wrapping_mul(0x0100_0000_01b3);
+                };
+                for c in world
+                    .bounds
+                    .iter()
+                    .take((STRESS_TOTAL_ENTITIES as usize) / 4)
+                {
+                    for lane in 0..4 {
+                        mix(&mut h, c.curr_px[lane].to_bits());
+                        mix(&mut h, c.curr_py[lane].to_bits());
+                        mix(&mut h, c.curr_pz[lane].to_bits());
+                    }
+                }
+                for rec in inst.iter().take(hdr.visible_instance_count as usize) {
+                    for f in rec.pos_scale {
+                        mix(&mut h, f.to_bits());
+                    }
+                    for f in rec.rot_quat {
+                        mix(&mut h, f.to_bits());
+                    }
+                }
+                (h, max_awake, hdr.visible_instance_count)
+            }
+
+            let (hash_a, max_awake_a, vis_a) = run_scripted_sim_hash(20);
+            let (hash_b, max_awake_b, vis_b) = run_scripted_sim_hash(20);
+
+            assert_eq!(
+                hash_a, hash_b,
+                "Two independent 20-tick runs must produce bit-exact identical pose hashes!"
+            );
+            assert_eq!(vis_a, vis_b);
+            assert_eq!(max_awake_a, max_awake_b);
+            assert!(
+                max_awake_a <= 2_200,
+                "Multi-tick awake body count ({max_awake_a}) must stay <= 2,200 budget (no sleeping detonation!)"
+            );
+        }
+
+        #[test]
+        fn gamepad_right_stick_look_is_60hz_vs_120hz_deterministic_and_stall_bounded() {
+            fn run_gamepad_look(frames: u32, dt: f32) -> (f32, f32, Vec3, u32) {
+                let boxes = build_static_scene_boxes();
+                let mut world = new_test_world();
+                let mut arena = new_test_arena();
+                let mut hdr = RenderFrameHeader::zeroed();
+                let mut inst: Box<[RenderInstanceRecord; RENDER_MAX_INSTANCES]> =
+                    unsafe { alloc_boxed_zeroed() };
+                let mut bkt = [RenderBucketDescriptor::zeroed(); RENDER_MAX_BUCKETS];
+                let mut outbox = [AudioCommandPacket::nop(); AUDIO_WASM_INBOX_CAPACITY];
+                let mut input = InputFrameState::zeroed();
+                input.buttons_held = 1u64 << ACTION_MOVE_FORWARD;
+                input.gamepad_axes_snorm16[gerry_abi::GAMEPAD_AXIS_RIGHT_X] = 24_000;
+                input.gamepad_axes_snorm16[gerry_abi::GAMEPAD_AXIS_RIGHT_Y] = -8_000;
+
+                let mut sim = WorldSimulation::new(DefaultPhysicsBackend::new());
+                sim.init_world(
+                    &boxes,
+                    None,
+                    &mut world,
+                    &mut arena,
+                    &mut hdr,
+                    &mut inst,
+                    &mut bkt,
+                    &mut outbox,
+                    SIM_WASM_MEMORY_PAGES,
+                );
+
+                for _ in 0..frames {
+                    let _ = sim.step_frame(
+                        dt,
+                        &mut input,
+                        &mut world,
+                        &mut arena,
+                        &mut hdr,
+                        &mut inst,
+                        &mut bkt,
+                        &mut outbox,
+                        SIM_WASM_MEMORY_PAGES,
+                    );
+                }
+                (
+                    sim.camera.yaw_rad,
+                    sim.camera.pitch_rad,
+                    sim.camera.curr_pos,
+                    sim.tick_count,
+                )
+            }
+
+            // 10 frames @ 60 Hz vs 20 frames @ 120 Hz -> identical 10 fixed ticks, bit-exact identical camera!
+            let (yaw60, pitch60, pos60, ticks60) = run_gamepad_look(10, 1.0 / 60.0);
+            let (yaw120, pitch120, pos120, ticks120) = run_gamepad_look(20, 1.0 / 120.0);
+            assert_eq!(ticks60, 10);
+            assert_eq!(ticks120, 10);
+            assert_eq!(yaw60.to_bits(), yaw120.to_bits());
+            assert_eq!(pitch60.to_bits(), pitch120.to_bits());
+            assert_eq!(pos60, pos120);
+
+            // 250 ms lag spike -> capped at 3 ticks (0.05s of turn, NOT 5x 0.25s over-rotation!)
+            let (yaw_stall, _, _, ticks_stall) = run_gamepad_look(1, 0.25);
+            let (yaw_3ticks, _, _, ticks_3) = run_gamepad_look(3, 1.0 / 60.0);
+            assert_eq!(ticks_stall, 3);
+            assert_eq!(ticks_3, 3);
+            assert_eq!(yaw_stall.to_bits(), yaw_3ticks.to_bits());
+        }
+
+        #[test]
+        fn gamepad_stick_120hz_interpolation_and_r2_double_fire_guard() {
+            let boxes = build_static_scene_boxes();
+            let mut world = new_test_world();
+            let mut arena = new_test_arena();
+            let mut hdr = RenderFrameHeader::zeroed();
+            let mut inst: Box<[RenderInstanceRecord; RENDER_MAX_INSTANCES]> =
+                unsafe { alloc_boxed_zeroed() };
+            let mut bkt = [RenderBucketDescriptor::zeroed(); RENDER_MAX_BUCKETS];
+            let mut outbox = [AudioCommandPacket::nop(); AUDIO_WASM_INBOX_CAPACITY];
+            let mut input = InputFrameState::zeroed();
+            input.gamepad_axes_snorm16[gerry_abi::GAMEPAD_AXIS_RIGHT_X] = 32_767;
+
+            let mut sim = WorldSimulation::new(DefaultPhysicsBackend::new());
+            sim.init_world(
+                &boxes,
+                None,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+
+            // Step 1 full tick (`alpha = 0.0`), then 1 half-tick (`dt = 1/120`, `alpha = 0.5`).
+            let _ = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            let q_at_0 = Quat::from_array(hdr.camera_rot_quat);
+            let q_prev = Quat::from_rotation_y(sim.camera.prev_yaw_rad)
+                * Quat::from_rotation_x(sim.camera.prev_pitch_rad);
+            let q_curr = sim.camera.orientation();
+            assert!(
+                q_at_0.dot(q_prev).abs() > 0.999_99,
+                "At alpha=0.0, rendered rotation should match prev orientation"
+            );
+
+            let _ = sim.step_frame(
+                1.0 / 120.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            assert!((hdr.interp_alpha - 0.5).abs() < 0.02);
+            let q_mid = Quat::from_array(hdr.camera_rot_quat);
+            // Midpoint quaternion must strictly sit halfway between `q_prev` and `q_curr`!
+            let d_prev = q_mid.angle_between(q_prev);
+            let d_curr = q_mid.angle_between(q_curr);
+            assert!(
+                d_prev > 0.01 && d_curr > 0.01 && (d_prev - d_curr).abs() < 1e-3,
+                "120Hz even frame must smoothly interpolate stick rotation (d_prev={d_prev}, d_curr={d_curr})"
+            );
+
+            // Shortest-angle yaw wrap-around across ±PI must interpolate through ±PI (not 0.0)
+            sim.camera.prev_yaw_rad = core::f32::consts::PI - 0.02;
+            sim.camera.yaw_rad = -core::f32::consts::PI + 0.02;
+            sim.camera.prev_pitch_rad = 0.0;
+            sim.camera.pitch_rad = 0.0;
+            let q_wrap = sim.camera.interpolated_orientation(0.5);
+            let fwd_wrap = q_wrap * (-Vec3::Z);
+            assert!(
+                fwd_wrap.z > 0.99,
+                "Shortest-angle wrap across ±PI must face +Z (got {fwd_wrap:?})"
+            );
+
+            // R2 double-fire guard:
+            // (a) Simultaneous button press latch + held + R2 > 0.45 fires exactly ONCE
+            let count_fire_pkts = |out: &[AudioCommandPacket], n: u32| -> usize {
+                out[0..(n as usize)]
+                    .iter()
+                    .filter(|p| {
+                        p.opcode == AUDIO_OP_PLAY_VOICE
+                            && p.asset_or_tick == crate::acoustics::SFX_ASSET_PROJECTILE_FIRE
+                    })
+                    .count()
+            };
+            input = InputFrameState::zeroed();
+            input.buttons_held = 1u64 << ACTION_PRIMARY_FIRE;
+            input.buttons_pressed_latch = 1u64 << ACTION_PRIMARY_FIRE;
+            input.gamepad_axes_snorm16[gerry_abi::GAMEPAD_AXIS_RIGHT_TRIGGER] = 28_000;
+            let n1 = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            assert_eq!(count_fire_pkts(&outbox, n1), 1);
+
+            // (b) Trigger released while button press/held started at R2 = 0.2, then R2 crosses 0.45 on next tick -> 0 extra shots!
+            input = InputFrameState::zeroed();
+            let _ = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            input.buttons_held = 1u64 << ACTION_PRIMARY_FIRE;
+            input.buttons_pressed_latch = 1u64 << ACTION_PRIMARY_FIRE;
+            input.gamepad_axes_snorm16[gerry_abi::GAMEPAD_AXIS_RIGHT_TRIGGER] = 6_000; // ~0.18
+            let n2 = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            assert_eq!(count_fire_pkts(&outbox, n2), 1);
+            // Next tick: button still held, R2 crosses > 0.45 -> MUST NOT double-fire!
+            input.gamepad_axes_snorm16[gerry_abi::GAMEPAD_AXIS_RIGHT_TRIGGER] = 28_000;
+            let n3 = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            assert_eq!(
+                count_fire_pkts(&outbox, n3),
+                0,
+                "Analog R2 crossing 0.45 while ACTION_PRIMARY_FIRE is already held must not double-fire"
+            );
+
+            // (c) Pure analog R2 (no button mask) still edge-triggers 1 shot cleanly
+            input = InputFrameState::zeroed();
+            let _ = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            input.gamepad_axes_snorm16[gerry_abi::GAMEPAD_AXIS_RIGHT_TRIGGER] = 28_000;
+            let n4 = sim.step_frame(
+                1.0 / 60.0,
+                &mut input,
+                &mut world,
+                &mut arena,
+                &mut hdr,
+                &mut inst,
+                &mut bkt,
+                &mut outbox,
+                SIM_WASM_MEMORY_PAGES,
+            );
+            assert_eq!(count_fire_pkts(&outbox, n4), 1);
+        }
+
+        #[test]
+        fn nan_inf_guards_on_pose_teleport_projectile_cull_tier_b_and_infinite_far() {
+            let mut world = new_test_world();
+            world.spawn_entity_at(
+                0,
+                [1.0, 2.0, -10.0],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                0.5,
+                [1.0, 0.0, 0.0],
+                1.0,
+                0,
+                true,
+            );
+            world.mask_tier_b_crowd.insert(0);
+
+            // 1. write_awake_pose rejects NaN/Inf pos without corrupting prior valid pose,
+            //    and sanitizes NaN quat & NaN speed_pad cleanly
+            world.write_awake_pose(0, [f32::NAN, 2.0, -10.0], [0.0, 0.0, 0.0, 1.0], 0.5);
+            assert_eq!(world.entity_position(0), [1.0, 2.0, -10.0]);
+            world.write_awake_pose(0, [2.0, 3.0, -12.0], [f32::NAN, 0.0, 0.0, 0.0], f32::NAN);
+            assert_eq!(world.entity_position(0), [2.0, 3.0, -12.0]);
+            assert_eq!(world.transforms[0].curr_qw[0], 1.0);
+            assert!(world.bounds[0].bound_radius_padded[0].is_finite());
+
+            // 2. teleport_entity sanitizes NaN/Inf pos and degenerate quat
+            world.teleport_entity(0, [f32::INFINITY, f32::NAN, -5.0], [0.0; 4], true);
+            assert_eq!(world.entity_position(0), [0.0, 0.0, -5.0]);
+            assert_eq!(world.transforms[0].curr_qw[0], 1.0);
+
+            // 3. step_tier_b_entities_simd ignores NaN / negative dt cleanly
+            step_tier_b_entities_simd(&mut world, f32::NAN);
+            step_tier_b_entities_simd(&mut world, -0.5);
+            assert_eq!(world.entity_position(0), [0.0, 0.0, -5.0]);
+
+            // 4. cull_and_compact_visible_instances sanitizes NaN interp_alpha
+            //    and infinite far plane stays exact even at huge camera distances
+            let far_cam = FrustumPlanes::from_camera(
+                Vec3::new(0.0, 5.0, 2_000_000.0),
+                Quat::IDENTITY,
+                65.0f32.to_radians(),
+                16.0 / 9.0,
+                0.15,
+                f32::INFINITY,
+                0.0,
+            );
+            assert_eq!(far_cam.planes[5], [0.0, 0.0, 0.0, 0.15]);
+
+            let near_cam = FrustumPlanes::from_camera(
+                Vec3::new(0.0, 0.0, 5.0),
+                Quat::IDENTITY,
+                65.0f32.to_radians(),
+                16.0 / 9.0,
+                0.15,
+                300.0,
+                0.0,
+            );
+            let mut arena = new_test_arena();
+            let mut out_inst: Box<[RenderInstanceRecord; RENDER_MAX_INSTANCES]> =
+                unsafe { alloc_boxed_zeroed() };
+            let mut out_bkt = [RenderBucketDescriptor::zeroed(); RENDER_MAX_BUCKETS];
+            let (vis, _) = crate::simd_kernels::cull_and_compact_visible_instances(
+                &world,
+                &near_cam,
+                f32::NAN,
+                &mut arena,
+                &mut out_inst,
+                &mut out_bkt,
+            );
+            assert_eq!(vis, 1);
+            assert!(out_inst[0].pos_scale.iter().all(|v| v.is_finite()));
+            assert!(out_inst[0].rot_quat.iter().all(|v| v.is_finite()));
+
+            // 5. PhysicsBackend::fire_projectile sanitizes NaN/Inf origin & velocity before Rapier step
+            let boxes = build_static_scene_boxes();
+            let mut physics = DefaultPhysicsBackend::new();
+            physics.init_stress_world(&boxes, &mut world);
+            let pid = physics.fire_projectile(
+                [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+                [f32::NAN, f32::INFINITY, -f32::INFINITY],
+                &mut world,
+            );
+            physics.step_and_sync_awake(1.0 / 60.0, &mut world);
+            assert!(world.entity_position(pid).iter().all(|v| v.is_finite()));
+        }
+    }
+}
+
+#[cfg(any(feature = "dim3", feature = "dim2"))]
+pub use runtime::*;

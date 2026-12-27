@@ -12,11 +12,11 @@ body:
     attributes:
       label: Affected Subsystem
       options:
-        - Cross-Layer ABI / xtask (engine-abi, @3engine/abi)
-        - Simulation & Physics (engine-sim)
-        - 3D Audio DSP / Worklet (engine-audio-dsp, @3engine/audio-host)
-        - WebGPU / WebGL 2 Renderer (@3engine/renderer-webgpu)
-        - Runtime / Input / UI (@3engine/engine-runtime, @3engine/platform-input, @3engine/ui-layer)
+        - Cross-Layer ABI / xtask (gerry-abi, @gerry-engine/abi)
+        - Simulation & Physics (gerry-sim)
+        - 3D Audio DSP / Worklet (gerry-audio-dsp, @gerry-engine/audio-host)
+        - WebGPU / WebGL 2 Renderer (@gerry-engine/renderer-webgpu)
+        - Runtime / Input / UI (@gerry-engine/runtime, @gerry-engine/platform-input, @gerry-engine/ui-layer)
         - Apps / E2E / Asset Cooker (sandbox, bench-harness, tools/asset-cooker)
         - Build / CI / Documentation
     validations:

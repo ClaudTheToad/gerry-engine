@@ -2,7 +2,7 @@
 
 **Gerry Engine** source code is dual-licensed under the [Apache License, Version 2.0](./LICENSE-APACHE) or the [MIT License](./LICENSE-MIT), at your option.
 
-Compiled binary release artifacts (`gerry-engine-wasm-*.tar.gz`, standalone `.wasm` binaries) and bundled web application distributions (`gerry-engine-sandbox-*.tar.gz`) statically link or minify third-party open-source components listed below. When redistributing compiled `engine_sim_*.wasm` binaries (which statically link Apache-2.0-only physics/math crates such as `rapier3d`, `parry3d`, `nalgebra`, `simba`, and `approx`) or minified sandbox bundles, you must comply with the applicable Apache-2.0, MIT, BSD-3-Clause, and Zlib license conditions and retain these notices.
+Compiled binary release artifacts (`gerry-engine-wasm-*.tar.gz`, standalone `.wasm` binaries) and bundled web application distributions (`gerry-engine-sandbox-*.tar.gz`) statically link or minify third-party open-source components listed below. When redistributing compiled `gerry_sim_*.wasm` binaries (which statically link Apache-2.0-only physics/math crates such as `rapier3d`, `parry3d`, `nalgebra`, `simba`, and `approx`) or minified sandbox bundles, you must comply with the applicable Apache-2.0, MIT, BSD-3-Clause, and Zlib license conditions and retain these notices.
 
 ---
 
@@ -16,9 +16,9 @@ Compiled binary release artifacts (`gerry-engine-wasm-*.tar.gz`, standalone `.wa
 
 ---
 
-## 2. Statically Linked Rust Crates (`engine_sim_*.wasm` & `engine_audio_dsp.wasm`)
+## 2. Statically Linked Rust Crates (`gerry_sim_*.wasm` & `gerry_audio_dsp.wasm`)
 
-Generated from locked `Cargo.lock` via `cargo tree --locked --target wasm32-unknown-unknown -e normal` across default `dim3`, optional `dim2`, optional `deterministic`, and `engine-audio-dsp` (compile-time proc-macro crates used during Wasm codegen are also listed for completeness; optional `dim2` crates `rapier2d@0.36.1` / `parry2d@0.31.1` share the same `Apache-2.0` license as `rapier3d` / `parry3d`):
+Generated from locked `Cargo.lock` via `cargo tree --locked --target wasm32-unknown-unknown -e normal` across default `dim3`, optional `dim2`, optional `deterministic`, and `gerry-audio-dsp` (compile-time proc-macro crates used during Wasm codegen are also listed for completeness; optional `dim2` crates `rapier2d@0.36.1` / `parry2d@0.31.1` share the same `Apache-2.0` license as `rapier3d` / `parry3d`):
 
 | Crate | Version | License | Upstream |
 | :--- | :--- | :--- | :--- |
@@ -70,7 +70,7 @@ Generated from locked `Cargo.lock` via `cargo tree --locked --target wasm32-unkn
 | `unicode-ident` | `1.0.27` | `(MIT OR Apache-2.0) AND Unicode-3.0` | https://github.com/dtolnay/unicode-ident |
 | `wide` | `1.8.0` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/Lokathor/wide |
 
-Note: `engine_audio_dsp.wasm` (`#![no_std]`) statically links only `engine-abi` and `bytemuck@1.25.2` (plus compile-time derive macros `bytemuck_derive`, `proc-macro2`, `quote`, `syn`, `unicode-ident`).
+Note: `gerry_audio_dsp.wasm` (`#![no_std]`) statically links only `gerry-abi` and `bytemuck@1.25.2` (plus compile-time derive macros `bytemuck_derive`, `proc-macro2`, `quote`, `syn`, `unicode-ident`).
 
 ---
 

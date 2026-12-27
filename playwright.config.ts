@@ -51,8 +51,8 @@ export default defineConfig({
   webServer: [
     {
       command: usePreviewServer
-        ? 'pnpm --filter @3engine/sandbox preview --port 4173 --host 127.0.0.1 --strictPort'
-        : 'pnpm --filter @3engine/sandbox dev --port 4173 --host 127.0.0.1 --strictPort',
+        ? 'pnpm --filter @gerry-engine/sandbox preview --port 4173 --host 127.0.0.1 --strictPort'
+        : 'pnpm --filter @gerry-engine/sandbox dev --port 4173 --host 127.0.0.1 --strictPort',
       url: 'http://127.0.0.1:4173',
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
@@ -61,8 +61,8 @@ export default defineConfig({
       ? [
           {
             command: usePreviewServer
-              ? 'pnpm --filter @3engine/bench-harness preview --port 4174 --host 127.0.0.1 --strictPort'
-              : 'pnpm --filter @3engine/bench-harness dev --port 4174 --host 127.0.0.1 --strictPort',
+              ? 'pnpm --filter @gerry-engine/bench-harness preview --port 4174 --host 127.0.0.1 --strictPort'
+              : 'pnpm --filter @gerry-engine/bench-harness dev --port 4174 --host 127.0.0.1 --strictPort',
             url: 'http://127.0.0.1:4174',
             reuseExistingServer: !process.env.CI,
             timeout: 60_000,

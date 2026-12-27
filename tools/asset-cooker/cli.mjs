@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * `@3engine` Offline Asset Cooker CLI (`tools/asset-cooker/cli.mjs`)
+ * `@gerry-engine` Offline Asset Cooker CLI (`tools/asset-cooker/cli.mjs`)
  *
  * Usage (Windows PowerShell 5.1 / Node ^22.22.2 || ^24.15.0 || >=26.0.0):
  *   node tools/asset-cooker/cli.mjs --self-test
@@ -43,7 +43,7 @@ const VALID_COLORSPACES = new Set(['srgb', 'linear']);
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 export function printHelp() {
-  console.log(`@3engine Offline Asset Cooker CLI
+  console.log(`@gerry-engine Offline Asset Cooker CLI
 
 Usage:
   node tools/asset-cooker/cli.mjs --help

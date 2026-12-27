@@ -1,7 +1,7 @@
 import {
   AUDIO_WASM_MEMORY_BYTES,
   AUDIO_WASM_MEMORY_PAGES,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 
 export interface AudioDspWasmExports {
   readonly memory: WebAssembly.Memory;
@@ -205,7 +205,7 @@ export async function compileAudioDspModuleWithBytes(
 }
 
 /**
- * Compiles `engine_audio_dsp.wasm` off the real-time audio thread (`Main` or `Worker`)
+ * Compiles `gerry_audio_dsp.wasm` off the real-time audio thread (`Main` or `Worker`)
  * into a structured-cloneable `WebAssembly.Module` ready for `workletNode.port.postMessage`.
  *
  * Uses `WebAssembly.compileStreaming` for URLs/`Response`s and always consumes clones of caller
@@ -221,7 +221,7 @@ export async function compileAudioDspModule(
 }
 
 /**
- * Synchronously instantiates the `#![no_std]` raw C-ABI `engine_audio_dsp.wasm` module
+ * Synchronously instantiates the `#![no_std]` raw C-ABI `gerry_audio_dsp.wasm` module
  * with `{}` zero imports (`0` `wasm-bindgen` glue, `0` `TextDecoder` / `fetch` globals required)
  * and verifies the fixed `64.0 MiB` (`1,024` pages) linear memory and 64B-aligned ABI pointers.
  */
@@ -233,7 +233,7 @@ export function instantiateAudioDspSync(
 
   if (!exports.memory || exports.memory.buffer.byteLength !== AUDIO_WASM_MEMORY_BYTES) {
     throw new Error(
-      `Invalid engine_audio_dsp.wasm memory size: expected ${AUDIO_WASM_MEMORY_BYTES} B (${AUDIO_WASM_MEMORY_PAGES} pages), got ${exports.memory?.buffer.byteLength ?? 0} B`,
+      `Invalid gerry_audio_dsp.wasm memory size: expected ${AUDIO_WASM_MEMORY_BYTES} B (${AUDIO_WASM_MEMORY_PAGES} pages), got ${exports.memory?.buffer.byteLength ?? 0} B`,
     );
   }
   if (
@@ -247,7 +247,7 @@ export function instantiateAudioDspSync(
     typeof exports.dsp_slab_capacity_bytes !== 'function' ||
     typeof exports.dsp_user_slab_offset !== 'function'
   ) {
-    throw new Error('Missing mandatory C-ABI exports on engine_audio_dsp.wasm');
+    throw new Error('Missing mandatory C-ABI exports on gerry_audio_dsp.wasm');
   }
 
   const slabPtr = exports.dsp_slab_ptr() >>> 0;
@@ -259,11 +259,11 @@ export function instantiateAudioDspSync(
     exports.dsp_out_r_ptr() % 64 !== 0 ||
     slabPtr % 64 !== 0
   ) {
-    throw new Error('Unaligned static buffer pointer in engine_audio_dsp.wasm');
+    throw new Error('Unaligned static buffer pointer in gerry_audio_dsp.wasm');
   }
   if (slabCap === 0 || slabPtr + slabCap > AUDIO_WASM_MEMORY_BYTES) {
     throw new Error(
-      `Invalid sample slab bounds in engine_audio_dsp.wasm: [${slabPtr}..${slabPtr + slabCap}) exceeds ${AUDIO_WASM_MEMORY_BYTES} B`,
+      `Invalid sample slab bounds in gerry_audio_dsp.wasm: [${slabPtr}..${slabPtr + slabCap}) exceeds ${AUDIO_WASM_MEMORY_BYTES} B`,
     );
   }
 

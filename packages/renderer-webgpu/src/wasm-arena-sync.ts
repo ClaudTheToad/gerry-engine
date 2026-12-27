@@ -10,7 +10,7 @@ import {
   RENDER_MAX_INSTANCES,
   RENDER_WEBGL2_TEX_HEIGHT,
   RENDER_WEBGL2_TEX_WIDTH,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 import type { BucketDrawCommand, WasmRenderSyncResult } from './types.js';
 
 /** Instances packed per 2048-texel RGBA32F row (`2048 / 2 texels per record = 1024`). */

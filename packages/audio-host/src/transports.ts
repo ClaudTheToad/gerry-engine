@@ -16,7 +16,7 @@ import {
   isAudioFlagLooping,
   unpackAudioBusId,
   unpackAudioPriorityTier,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 
 export interface AudioTelemetrySnapshot {
   activeVoices: number;

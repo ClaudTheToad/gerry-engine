@@ -5,6 +5,19 @@ All notable changes to **Gerry Engine** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - Unreleased
+
+### Added
+- **Repository Naming Guard & Lockstep Versioning Tooling (`scripts/rename-codemod.mjs`, `scripts/rename-map.json`, `scripts/bump-version.mjs`, `pnpm check:names`)**:
+  - Added deterministic, zero-dependency, CRLF-preserving rename codemod and CI guard (`pnpm check:names`) enforcing canonical `@gerry-engine/*`, `gerry-*`, and `ge-*` naming across CI lint and release workflows while preserving historical `[0.1.0]` changelog records and path-leak test sentinels.
+  - Added `scripts/bump-version.mjs` with `--check` parity verification across `Cargo.toml`, workspace crate pins, all workspace `package.json` manifests, and `CHANGELOG.md`.
+
+### Changed
+- **BREAKING (Pre-Publication) Unified Package, Crate & UI Naming**:
+  - Unified TypeScript workspace packages under `@gerry-engine/*` (renaming the runtime package to `@gerry-engine/runtime` at `packages/runtime` and root manifest to `gerry-engine-monorepo`).
+  - Renamed Rust workspace crates and compiled Wasm artifacts to `crates/gerry-abi` (`gerry-abi` / `gerry_abi`), `crates/gerry-sim` (`gerry-sim` / `gerry_sim`, `gerry_sim_simd128.wasm`, `gerry_sim_relaxed.wasm`), and `crates/gerry-audio-dsp` (`gerry-audio-dsp` / `gerry_audio_dsp`, `gerry_audio_dsp.wasm`), updating mangled-symbol test assertions (`_ZN9gerry_sim...`) and keeping `crates/xtask` internal.
+  - Migrated public UI CSS/DOM classes to `ge-*`, AudioWorklet processor identifier to `gerry-audio-dsp-processor`, Vite/worker prefixes to `gerry-engine-*` (`namePrefix = 'gerry-engine'`), and workspace version in lockstep to `0.2.0`.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

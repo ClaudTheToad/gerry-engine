@@ -12,7 +12,7 @@ import {
   AUDIO_WASM_MEMORY_PAGES,
   AudioBusId,
   AudioOpcode,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 import {
   AUDIO_WORKLET_PROCESSOR_SOURCE,
   AudioEngineHost,
@@ -28,7 +28,7 @@ import {
   type TransferableMessagePortLike,
 } from '../src/index';
 
-const WASM_PATH = resolve(import.meta.dirname, '../../abi/wasm/engine_audio_dsp.wasm');
+const WASM_PATH = resolve(import.meta.dirname, '../../abi/wasm/gerry_audio_dsp.wasm');
 
 async function flushMicrotasks(turns = 8): Promise<void> {
   for (let i = 0; i < turns; i++) {

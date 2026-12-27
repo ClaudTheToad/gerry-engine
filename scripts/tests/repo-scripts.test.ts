@@ -124,10 +124,10 @@ describe('scripts/configure-repo.mjs', () => {
   it('atomically replaces all placeholders in an isolated temp repo and passes --check afterwards', () => {
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const tmpRepo = makeTempDir('3engine-cfg-test-');
+    const tmpRepo = makeTempDir('gerry-engine-cfg-test-');
     mkdirSync(join(tmpRepo, '.github'), { recursive: true });
     mkdirSync(join(tmpRepo, 'stage-wasm'), { recursive: true });
-    mkdirSync(join(tmpRepo, 'packages/engine-runtime/tests'), { recursive: true });
+    mkdirSync(join(tmpRepo, 'packages/runtime/tests'), { recursive: true });
 
     writeFileSync(
       join(tmpRepo, 'README.md'),
@@ -138,7 +138,7 @@ describe('scripts/configure-repo.mjs', () => {
         '> **Maintainer Note:** Remove me before publish.',
         '',
         'pnpm configure:repo --owner <owner> --repo 3.engine --email <email>',
-        `gh attestation verify 3engine-wasm-v0.1.0.tar.gz --repo ${SLUG_PH}`,
+        `gh attestation verify gerry-engine-wasm-v0.1.0.tar.gz --repo ${SLUG_PH}`,
         '',
       ].join('\n'),
       'utf8',
@@ -167,7 +167,7 @@ describe('scripts/configure-repo.mjs', () => {
     );
     // Lowercase GitHub Pages test fixture must NEVER be mutated or flagged by --check
     writeFileSync(
-      join(tmpRepo, 'packages/engine-runtime/tests/fixture.test.ts'),
+      join(tmpRepo, 'packages/runtime/tests/fixture.test.ts'),
       "const url = 'https://owner.github.io/3.engine/';\n",
       'utf8',
     );
@@ -231,7 +231,7 @@ describe('scripts/configure-repo.mjs', () => {
     expect(coc).not.toContain('configured before publication');
 
     // Lowercase fixture preserved intact
-    expect(readFileSync(join(tmpRepo, 'packages/engine-runtime/tests/fixture.test.ts'), 'utf8')).toBe(
+    expect(readFileSync(join(tmpRepo, 'packages/runtime/tests/fixture.test.ts'), 'utf8')).toBe(
       "const url = 'https://owner.github.io/3.engine/';\n",
     );
 
@@ -357,7 +357,7 @@ describe('scripts/run-env.mjs', () => {
       expect(() => quoteForCmdExe('bad\rline')).toThrow(/Refusing Windows cmd\.exe/);
       expect(() => quoteForCmdExe('bad\0nul')).toThrow(/Refusing Windows cmd\.exe/);
 
-      const cmdDir = makeTempDir('3engine-runenv-cmd-');
+      const cmdDir = makeTempDir('gerry-engine-runenv-cmd-');
       const batPath = join(cmdDir, 'echo-args.cmd');
       writeFileSync(
         batPath,

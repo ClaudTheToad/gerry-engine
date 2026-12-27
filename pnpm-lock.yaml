@@ -38,43 +38,43 @@ importers:
 
   apps/bench-harness:
     dependencies:
-      '@3engine/abi':
+      '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../../packages/abi
-      '@3engine/audio-host':
+      '@gerry-engine/audio-host':
         specifier: workspace:*
         version: link:../../packages/audio-host
-      '@3engine/engine-runtime':
-        specifier: workspace:*
-        version: link:../../packages/engine-runtime
-      '@3engine/platform-input':
+      '@gerry-engine/platform-input':
         specifier: workspace:*
         version: link:../../packages/platform-input
-      '@3engine/renderer-webgpu':
+      '@gerry-engine/renderer-webgpu':
         specifier: workspace:*
         version: link:../../packages/renderer-webgpu
-      '@3engine/ui-layer':
+      '@gerry-engine/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@gerry-engine/ui-layer':
         specifier: workspace:*
         version: link:../../packages/ui-layer
 
   apps/sandbox:
     dependencies:
-      '@3engine/abi':
+      '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../../packages/abi
-      '@3engine/audio-host':
+      '@gerry-engine/audio-host':
         specifier: workspace:*
         version: link:../../packages/audio-host
-      '@3engine/engine-runtime':
-        specifier: workspace:*
-        version: link:../../packages/engine-runtime
-      '@3engine/platform-input':
+      '@gerry-engine/platform-input':
         specifier: workspace:*
         version: link:../../packages/platform-input
-      '@3engine/renderer-webgpu':
+      '@gerry-engine/renderer-webgpu':
         specifier: workspace:*
         version: link:../../packages/renderer-webgpu
-      '@3engine/ui-layer':
+      '@gerry-engine/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@gerry-engine/ui-layer':
         specifier: workspace:*
         version: link:../../packages/ui-layer
 
@@ -82,37 +82,19 @@ importers:
 
   packages/audio-host:
     dependencies:
-      '@3engine/abi':
+      '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../abi
-
-  packages/engine-runtime:
-    dependencies:
-      '@3engine/abi':
-        specifier: workspace:*
-        version: link:../abi
-      '@3engine/audio-host':
-        specifier: workspace:*
-        version: link:../audio-host
-      '@3engine/platform-input':
-        specifier: workspace:*
-        version: link:../platform-input
-      '@3engine/renderer-webgpu':
-        specifier: workspace:*
-        version: link:../renderer-webgpu
-      '@3engine/ui-layer':
-        specifier: workspace:*
-        version: link:../ui-layer
 
   packages/platform-input:
     dependencies:
-      '@3engine/abi':
+      '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../abi
 
   packages/renderer-webgpu:
     dependencies:
-      '@3engine/abi':
+      '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../abi
       meshoptimizer:
@@ -129,12 +111,30 @@ importers:
         specifier: 0.1.74
         version: 0.1.74
 
-  packages/ui-layer:
+  packages/runtime:
     dependencies:
-      '@3engine/abi':
+      '@gerry-engine/abi':
         specifier: workspace:*
         version: link:../abi
-      '@3engine/platform-input':
+      '@gerry-engine/audio-host':
+        specifier: workspace:*
+        version: link:../audio-host
+      '@gerry-engine/platform-input':
+        specifier: workspace:*
+        version: link:../platform-input
+      '@gerry-engine/renderer-webgpu':
+        specifier: workspace:*
+        version: link:../renderer-webgpu
+      '@gerry-engine/ui-layer':
+        specifier: workspace:*
+        version: link:../ui-layer
+
+  packages/ui-layer:
+    dependencies:
+      '@gerry-engine/abi':
+        specifier: workspace:*
+        version: link:../abi
+      '@gerry-engine/platform-input':
         specifier: workspace:*
         version: link:../platform-input
 

@@ -226,33 +226,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "engine-abi"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
-name = "engine-audio-dsp"
-version = "0.1.0"
-dependencies = [
- "engine-abi",
-]
-
-[[package]]
-name = "engine-sim"
-version = "0.1.0"
-dependencies = [
- "criterion",
- "engine-abi",
- "glam 0.33.12",
- "parry2d",
- "parry3d",
- "rapier2d",
- "rapier3d",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -269,6 +242,33 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "gerry-abi"
+version = "0.2.0"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
+name = "gerry-audio-dsp"
+version = "0.2.0"
+dependencies = [
+ "gerry-abi",
+]
+
+[[package]]
+name = "gerry-sim"
+version = "0.2.0"
+dependencies = [
+ "criterion",
+ "gerry-abi",
+ "glam 0.33.12",
+ "parry2d",
+ "parry3d",
+ "rapier2d",
+ "rapier3d",
+]
 
 [[package]]
 name = "glam"
@@ -965,9 +965,9 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
- "engine-abi",
+ "gerry-abi",
 ]
 
 [[package]]

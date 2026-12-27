@@ -15,7 +15,7 @@ import {
   STATIC_MAT_FLOOR,
   STATIC_MAT_OCCLUSION_WALL,
   STATIC_MAT_PILLAR,
-} from '@3engine/abi';
+} from '@gerry-engine/abi';
 import {
   AssetStreamer,
   BASIS_TRANSCODER_WASM_URL,
@@ -54,7 +54,7 @@ import {
   writeUintAscii,
 } from '../src/index';
 
-describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', () => {
+describe('Stage 2 — @gerry-engine/renderer-webgpu Empirical Verification Suite', () => {
   it('proves 15-ALU quaternion & 32-byte TRS transform parity against THREE.Matrix4.compose (< 1e-5)', () => {
     const posVec = new THREE.Vector3();
     const quatObj = new THREE.Quaternion();
@@ -720,10 +720,10 @@ describe('Stage 2 — @3engine/renderer-webgpu Empirical Verification Suite', ()
     }
   });
 
-  it('synchronizes directly against compiled Stage 1/2 engine_sim_simd128.wasm linear memory', async () => {
+  it('synchronizes directly against compiled Stage 1/2 gerry_sim_simd128.wasm linear memory', async () => {
     const wasmPath = resolve(
       import.meta.dirname,
-      '../../abi/wasm/engine_sim_simd128.wasm',
+      '../../abi/wasm/gerry_sim_simd128.wasm',
     );
     if (!existsSync(wasmPath)) {
       throw new Error("Missing Wasm binaries. Run 'pnpm build:wasm' first.");

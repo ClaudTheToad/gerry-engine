@@ -1,6 +1,6 @@
 {
-  "name": "@3engine/ui-layer",
-  "version": "0.1.0",
+  "name": "@gerry-engine/ui-layer",
+  "version": "0.2.0",
   "description": "Gerry Engine Tier-1 compositor-isolated HTML/CSS pause, keybind remapper, and audio mixer overlay with zero per-frame DOM reflows.",
   "license": "Apache-2.0 OR MIT",
   "repository": {
@@ -24,7 +24,7 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
-    "@3engine/abi": "workspace:*",
-    "@3engine/platform-input": "workspace:*"
+    "@gerry-engine/abi": "workspace:*",
+    "@gerry-engine/platform-input": "workspace:*"
   }
 }
