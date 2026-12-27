@@ -17,9 +17,13 @@ pub mod arena;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod hibitset;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod nav;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod physics;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod simd_kernels;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod static_scene;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod world_sim;
 
@@ -27,16 +31,22 @@ pub mod world_sim;
 mod runtime {
     use crate::aosoa::AoSoAWorld;
     use crate::arena::FrameBumpArena;
+    use crate::nav::grid::NavGridDesc;
+    use crate::nav::{FlowQuery, NavCmdQueue, NavCommand};
     use crate::physics::{build_static_scene_boxes, DefaultPhysicsBackend, PhysicsBackend};
+    use crate::static_scene::StaticScene;
     use crate::world_sim::{CameraProjection, WorldSimulation};
     use core::cell::UnsafeCell;
     #[cfg(not(target_arch = "wasm32"))]
     use gerry_abi::SIM_WASM_MEMORY_PAGES;
     use gerry_abi::{
-        AudioCommandPacket, InputFrameState, RenderBucketDescriptor, RenderFrameHeader,
-        RenderInstanceRecord, SimFeatureTableEntry, StaticBoxColliderDesc,
-        AUDIO_WASM_INBOX_CAPACITY, GERRY_ABI_VERSION, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
-        SIM_FEATURE_TABLE_MAX_ENTRIES, STATIC_SCENE_BOX_COUNT,
+        AudioCommandPacket, InputFrameState, NavInfo, NavStats, RenderBucketDescriptor,
+        RenderFrameHeader, RenderInstanceRecord, SceneInfo, SimFeatureTableEntry,
+        StaticBoxColliderDesc, AUDIO_WASM_INBOX_CAPACITY, GCOL_MAX_BLOB_BYTES,
+        GCOL_STATUS_LIMIT_EXCEEDED, GCOL_STATUS_OK, GCOL_STATUS_OOM, GCOL_STATUS_SIZE_MISMATCH,
+        GERRY_ABI_VERSION, NAV_INFO_MAGIC, NAV_MAX_SLOTS, NAV_SAMPLE_UNREACHED, NAV_WALL,
+        RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES, SIM_FEATURE_TABLE_MAX_ENTRIES,
+        STATIC_BOX_CAPACITY,
     };
 
     struct SyncArena<T>(UnsafeCell<T>);
@@ -70,6 +80,11 @@ mod runtime {
                     (*AOSOA_WORLD.0.get()).clear();
                     (*FRAME_ARENA.0.get()).reset();
                     *RENDER_HEADER.0.get() = RenderFrameHeader::zeroed();
+                    *LIVE_STATIC_BOX_COUNT.0.get() = 0;
+                    *SCENE_INFO.0.get() = SceneInfo::zeroed();
+                    *NAV_INFO.0.get() = NavInfo::zeroed();
+                    *NAV_STATS.0.get() = NavStats::zeroed();
+                    (*PENDING_NAV_QUEUE.0.get()).clear();
                 }
                 NATIVE_SIM_LOCK.clear_poison();
                 guard
@@ -103,9 +118,13 @@ mod runtime {
     static AUDIO_OUTBOX: SyncArena<[AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY]> = SyncArena(
         UnsafeCell::new([AudioCommandPacket::nop(); AUDIO_WASM_INBOX_CAPACITY]),
     );
-    static STATIC_BOXES: SyncArena<[StaticBoxColliderDesc; STATIC_SCENE_BOX_COUNT]> = SyncArena(
-        UnsafeCell::new([StaticBoxColliderDesc::zeroed(); STATIC_SCENE_BOX_COUNT]),
+    static STATIC_BOXES: SyncArena<[StaticBoxColliderDesc; STATIC_BOX_CAPACITY]> = SyncArena(
+        UnsafeCell::new([StaticBoxColliderDesc::zeroed(); STATIC_BOX_CAPACITY]),
     );
+    static LIVE_STATIC_BOX_COUNT: SyncArena<u32> = SyncArena(UnsafeCell::new(0));
+    static SCENE_INFO: SyncArena<SceneInfo> = SyncArena(UnsafeCell::new(SceneInfo::zeroed()));
+    static NAV_INFO: SyncArena<NavInfo> = SyncArena(UnsafeCell::new(NavInfo::zeroed()));
+    static NAV_STATS: SyncArena<NavStats> = SyncArena(UnsafeCell::new(NavStats::zeroed()));
     static SIM_FEATURE_TABLE: SyncArena<[SimFeatureTableEntry; SIM_FEATURE_TABLE_MAX_ENTRIES]> =
         SyncArena(UnsafeCell::new(
             [SimFeatureTableEntry::zeroed(); SIM_FEATURE_TABLE_MAX_ENTRIES],
@@ -113,7 +132,7 @@ mod runtime {
 
     /// Fixed `.bss` AoSoA World (`~4.15 MiB`, strictly zero-initialized at link time!).
     static AOSOA_WORLD: SyncArena<AoSoAWorld> = SyncArena(UnsafeCell::new(AoSoAWorld::zeroed()));
-    /// Fixed `.bss` 256 KiB Per-Frame Bump Arena (`0` runtime heap allocs!).
+    /// Fixed `.bss` 1 MiB Per-Frame Bump Arena (`0` runtime heap allocs!).
     static FRAME_ARENA: SyncArena<FrameBumpArena> =
         SyncArena(UnsafeCell::new(FrameBumpArena::new()));
     /// Lazily initialized monomorphized `WorldSimulation<DefaultPhysicsBackend>`.
@@ -122,6 +141,26 @@ mod runtime {
     /// Persisted camera projection applied on `sim_init()` so pre-init resize calls are never lost.
     static PENDING_CAMERA_PROJ: SyncArena<Option<CameraProjection>> =
         SyncArena(UnsafeCell::new(None));
+    /// Pre-init queued navigation setup commands applied on `sim_init()` when non-empty.
+    static PENDING_NAV_QUEUE: SyncArena<NavCmdQueue> =
+        SyncArena(UnsafeCell::new(NavCmdQueue::new()));
+    /// Staged GCOL v1 upload buffer (dropped immediately inside `sim_scene_commit`).
+    static STAGED_GCOL: SyncArena<Vec<u8>> = SyncArena(UnsafeCell::new(Vec::new()));
+    /// Validated GCOL v1 scene template consumed cleanly on `sim_init()`.
+    static COMMITTED_SCENE: SyncArena<Option<StaticScene>> = SyncArena(UnsafeCell::new(None));
+
+    #[inline]
+    unsafe fn sync_nav_telemetry_unlocked() {
+        if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
+            if let Some(nav) = sim.nav.as_ref() {
+                *NAV_INFO.0.get() = nav.info();
+                *NAV_STATS.0.get() = nav.stats();
+                return;
+            }
+        }
+        *NAV_INFO.0.get() = NavInfo::zeroed();
+        *NAV_STATS.0.get() = NavStats::zeroed();
+    }
 
     #[inline]
     fn current_wasm_memory_pages() -> u32 {
@@ -147,18 +186,29 @@ mod runtime {
         if !preserve_input {
             *INPUT_FRAME.0.get() = InputFrameState::zeroed();
         }
-        *STATIC_BOXES.0.get() = build_static_scene_boxes();
         (*RENDER_INSTANCES.0.get()).fill(RenderInstanceRecord::identity());
 
         // CRITICAL 32 MiB FIXED-MEMORY GUARD: Drop any previous solver instance BEFORE
-        // constructing/re-initializing so two ~11 MiB Rapier worlds never coexist in RAM!
+        // constructing/re-initializing so two ~11 MiB Rapier worlds + NavWorlds never coexist in RAM!
         let sim_slot = &mut *WORLD_SIM.0.get();
         drop(sim_slot.take());
 
+        let scene = if let Some(committed) = (*COMMITTED_SCENE.0.get()).as_ref() {
+            committed.clone_reset()
+        } else {
+            StaticScene::from_default_boxes(&build_static_scene_boxes())
+        };
+        let box_count = scene.write_box_descs(&mut *STATIC_BOXES.0.get());
+        *LIVE_STATIC_BOX_COUNT.0.get() = box_count as u32;
+        *SCENE_INFO.0.get() = scene.info();
+
         let mut sim = Box::new(WorldSimulation::new(DefaultPhysicsBackend::new()));
-        sim.init_world(
-            &*STATIC_BOXES.0.get(),
+        let nav_q = &mut *PENDING_NAV_QUEUE.0.get();
+        let nav_opt = if nav_q.is_empty() { None } else { Some(nav_q) };
+        sim.init_world_with_scene(
+            &scene,
             *PENDING_CAMERA_PROJ.0.get(),
+            nav_opt,
             &mut *AOSOA_WORLD.0.get(),
             &mut *FRAME_ARENA.0.get(),
             &mut *RENDER_HEADER.0.get(),
@@ -168,6 +218,7 @@ mod runtime {
             current_wasm_memory_pages(),
         );
         *sim_slot = Some(sim);
+        sync_nav_telemetry_unlocked();
     }
 
     // ============================================================================
@@ -261,7 +312,7 @@ mod runtime {
             let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
                 return 0;
             };
-            if auto_initialized {
+            let out = if auto_initialized {
                 sim.step_frame_preserving_outbox(
                     dt_seconds,
                     &mut *INPUT_FRAME.0.get(),
@@ -285,7 +336,9 @@ mod runtime {
                     &mut *AUDIO_OUTBOX.0.get(),
                     current_wasm_memory_pages(),
                 )
-            }
+            };
+            sync_nav_telemetry_unlocked();
+            out
         }
     }
 
@@ -373,13 +426,13 @@ mod runtime {
         STATIC_BOXES.0.get() as *const StaticBoxColliderDesc
     }
 
-    /// Number of initialized static architectural box descriptors (`24` after `sim_init()`, `0` pre-init).
+    /// Number of active live box-kind static collider descriptors (`24` on default arena, `0` pre-init).
     #[no_mangle]
     pub extern "C" fn sim_static_collider_count() -> u32 {
         let _guard = lock_sim_host();
         unsafe {
             if (*WORLD_SIM.0.get()).is_some() {
-                STATIC_SCENE_BOX_COUNT as u32
+                *LIVE_STATIC_BOX_COUNT.0.get()
             } else {
                 0
             }
@@ -424,6 +477,472 @@ mod runtime {
     }
 
     // ============================================================================
+    // GCOL v1 StaticScene Staging & Runtime Group Toggle Exports
+    // ============================================================================
+
+    /// Allocates a temporary GCOL v1 staging buffer (`0 < len <= GCOL_MAX_BLOB_BYTES`).
+    /// Returns null on invalid size or allocation failure without panicking.
+    #[inline(never)]
+    #[no_mangle]
+    pub extern "C" fn sim_scene_stage_alloc(len: u32) -> *mut u8 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let staged = &mut *STAGED_GCOL.0.get();
+            *staged = Vec::new();
+            if len == 0 || (len as usize) > GCOL_MAX_BLOB_BYTES {
+                *SCENE_INFO.0.get() = SceneInfo {
+                    status: GCOL_STATUS_LIMIT_EXCEEDED,
+                    ..SceneInfo::zeroed()
+                };
+                return core::ptr::null_mut();
+            }
+            let target = len as usize;
+            let mut buf = Vec::new();
+            if buf.try_reserve_exact(target).is_err() {
+                *SCENE_INFO.0.get() = SceneInfo {
+                    status: GCOL_STATUS_OOM,
+                    ..SceneInfo::zeroed()
+                };
+                return core::ptr::null_mut();
+            }
+            buf.resize(target, 0);
+            *staged = buf;
+            staged.as_mut_ptr()
+        }
+    }
+
+    /// Validates the staged GCOL v1 blob, updates `SceneInfo`, commits `StaticScene` for the next
+    /// `sim_init()`, and unconditionally drops the temporary staging buffer (`0` = `GCOL_STATUS_OK`).
+    #[inline(never)]
+    #[no_mangle]
+    pub extern "C" fn sim_scene_commit(len: u32) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let staged = core::mem::take(&mut *STAGED_GCOL.0.get());
+            if len == 0 || staged.is_empty() || (len as usize) != staged.len() {
+                let mut info = SceneInfo::zeroed();
+                info.status = GCOL_STATUS_SIZE_MISMATCH;
+                *SCENE_INFO.0.get() = info;
+                return GCOL_STATUS_SIZE_MISMATCH;
+            }
+            match StaticScene::from_gcol(&staged) {
+                Ok(scene) => {
+                    *SCENE_INFO.0.get() = scene.info();
+                    *COMMITTED_SCENE.0.get() = Some(scene);
+                    GCOL_STATUS_OK
+                }
+                Err(code) => {
+                    let mut info = SceneInfo::zeroed();
+                    info.status = code;
+                    *SCENE_INFO.0.get() = info;
+                    code
+                }
+            }
+        }
+    }
+
+    /// Clears staged and committed GCOL scenes so the next `sim_init()` reverts to the default 24-box arena.
+    #[no_mangle]
+    pub extern "C" fn sim_scene_clear() {
+        let _guard = lock_sim_host();
+        unsafe {
+            *STAGED_GCOL.0.get() = Vec::new();
+            *COMMITTED_SCENE.0.get() = None;
+            *SCENE_INFO.0.get() = SceneInfo::zeroed();
+        }
+    }
+
+    /// Pointer to the 48-byte `SceneInfo` summary in static `.bss`.
+    #[no_mangle]
+    pub extern "C" fn sim_scene_info_ptr() -> *const SceneInfo {
+        SCENE_INFO.0.get()
+    }
+
+    /// Low 32 bits of the active/committed scene hash (`0` on default arena).
+    #[no_mangle]
+    pub extern "C" fn sim_scene_hash_lo() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe { (*SCENE_INFO.0.get()).hash_lo }
+    }
+
+    /// High 32 bits of the active/committed scene hash (`0` on default arena).
+    #[no_mangle]
+    pub extern "C" fn sim_scene_hash_hi() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe { (*SCENE_INFO.0.get()).hash_hi }
+    }
+
+    /// Toggles all shapes in `group_id != 0` across Rapier (waking resting sleeping bodies),
+    /// acoustic occlusion BVH (`gain_q8`), and navigation flow grids (`epoch` / dirty AABB).
+    #[no_mangle]
+    pub extern "C" fn sim_scene_group_set(group_id: u32, enabled: u32, gain_q8: u32) {
+        if group_id == 0 || group_id > (u16::MAX as u32) {
+            return;
+        }
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
+                return;
+            };
+            let nav_changed = sim.physics.set_static_group_enabled(
+                group_id as u16,
+                enabled != 0,
+                gain_q8.min(255) as u8,
+            );
+            sim.acoustics.mark_all_dirty();
+            if nav_changed {
+                if let Some(nav) = sim.nav.as_mut() {
+                    nav.on_group_set(sim.physics.static_scene_mut());
+                }
+            }
+            *SCENE_INFO.0.get() = sim.physics.static_scene().info();
+            sync_nav_telemetry_unlocked();
+        }
+    }
+
+    // ============================================================================
+    // Flow-Field Navigation & Crowd Avoidance Exports (`sim_nav_*`)
+    // ============================================================================
+
+    #[inline(never)]
+    #[no_mangle]
+    pub extern "C" fn sim_nav_configure(
+        origin_x: f32,
+        origin_z: f32,
+        cell_m: f32,
+        w: u32,
+        h: u32,
+    ) -> u32 {
+        if w > (u16::MAX as u32) || h > (u16::MAX as u32) {
+            return 1;
+        }
+        let desc = NavGridDesc {
+            origin: [origin_x, origin_z],
+            cell_m,
+            w: w as u16,
+            h: h as u16,
+            y_lo: 0.05,
+            y_hi: 2.2,
+            inflate_m: crate::nav::grid::NAV_DEFAULT_INFLATE_M,
+            flags_mask: crate::nav::grid::NAV_MASK_DEFAULT,
+        };
+        if !desc.is_valid() {
+            return 1;
+        }
+        let _guard = lock_sim_host();
+        unsafe {
+            let cmd = NavCommand::Configure(desc);
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                let WorldSimulation { physics, nav, .. } = sim.as_mut();
+                if nav.is_none() {
+                    let mut nw = crate::nav::NavWorld::boxed_new();
+                    nw.apply_command(cmd, physics.static_scene_mut(), &*AOSOA_WORLD.0.get());
+                    *nav = Some(nw);
+                } else if let Some(nw) = nav.as_mut() {
+                    nw.apply_command(cmd, physics.static_scene_mut(), &*AOSOA_WORLD.0.get());
+                }
+                sync_nav_telemetry_unlocked();
+                0
+            } else if (*PENDING_NAV_QUEUE.0.get()).push(cmd) {
+                0
+            } else {
+                1
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_nav_set_goal(slot: u32, x: f32, z: f32, flags: u32) -> u32 {
+        if (slot as usize) >= NAV_MAX_SLOTS || !x.is_finite() || !z.is_finite() {
+            return 1;
+        }
+        let _guard = lock_sim_host();
+        unsafe {
+            let cmd = NavCommand::SetGoal {
+                slot: slot as u8,
+                x,
+                z,
+                flags,
+            };
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                sim.ensure_nav();
+                let WorldSimulation { physics, nav, .. } = sim.as_mut();
+                if let Some(nw) = nav.as_mut() {
+                    nw.apply_command(cmd, physics.static_scene_mut(), &*AOSOA_WORLD.0.get());
+                }
+                sync_nav_telemetry_unlocked();
+                0
+            } else if (*PENDING_NAV_QUEUE.0.get()).push(cmd) {
+                0
+            } else {
+                1
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_nav_goal_add(slot: u32, x: f32, z: f32) -> u32 {
+        if (slot as usize) >= NAV_MAX_SLOTS || !x.is_finite() || !z.is_finite() {
+            return 1;
+        }
+        let _guard = lock_sim_host();
+        unsafe {
+            let cmd = NavCommand::GoalAdd {
+                slot: slot as u8,
+                x,
+                z,
+            };
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                sim.ensure_nav();
+                let WorldSimulation { physics, nav, .. } = sim.as_mut();
+                if let Some(nw) = nav.as_mut() {
+                    nw.apply_command(cmd, physics.static_scene_mut(), &*AOSOA_WORLD.0.get());
+                }
+                sync_nav_telemetry_unlocked();
+                0
+            } else if (*PENDING_NAV_QUEUE.0.get()).push(cmd) {
+                0
+            } else {
+                1
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_nav_release(slot: u32) {
+        if (slot as usize) >= NAV_MAX_SLOTS {
+            return;
+        }
+        let _guard = lock_sim_host();
+        unsafe {
+            let cmd = NavCommand::Release { slot: slot as u8 };
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                let WorldSimulation { physics, nav, .. } = sim.as_mut();
+                if let Some(nw) = nav.as_mut() {
+                    nw.apply_command(cmd, physics.static_scene_mut(), &*AOSOA_WORLD.0.get());
+                }
+                sync_nav_telemetry_unlocked();
+            } else {
+                (*PENDING_NAV_QUEUE.0.get()).push(cmd);
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_nav_assign(first_entity: u32, count: u32, slot: u32, speed_q: u32) {
+        if (slot as usize) >= NAV_MAX_SLOTS || count == 0 {
+            return;
+        }
+        let speed = (speed_q.min(255) as f32) * 0.1;
+        let _guard = lock_sim_host();
+        unsafe {
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                let nw = sim.ensure_nav();
+                let end = first_entity.saturating_add(count);
+                for eid in first_entity..end {
+                    nw.assign_entity(eid, slot as u8, speed);
+                }
+                sync_nav_telemetry_unlocked();
+            } else {
+                let cap = count.min(32);
+                for i in 0..cap {
+                    (*PENDING_NAV_QUEUE.0.get()).push(NavCommand::Assign {
+                        entity_id: first_entity + i,
+                        slot: slot as u8,
+                        speed,
+                    });
+                }
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_nav_assign_bucket(bucket_id: u32, slot: u32, speed: f32) {
+        if bucket_id >= 32 || (slot as usize) >= NAV_MAX_SLOTS || !speed.is_finite() {
+            return;
+        }
+        let _guard = lock_sim_host();
+        unsafe {
+            let cmd = NavCommand::AssignBucket {
+                bucket_id: bucket_id as u8,
+                slot: slot as u8,
+                speed,
+            };
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                sim.ensure_nav();
+                let WorldSimulation { physics, nav, .. } = sim.as_mut();
+                if let Some(nw) = nav.as_mut() {
+                    nw.apply_command(cmd, physics.static_scene_mut(), &*AOSOA_WORLD.0.get());
+                }
+                sync_nav_telemetry_unlocked();
+            } else {
+                (*PENDING_NAV_QUEUE.0.get()).push(cmd);
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_nav_stamp_circle(id: u32, x: f32, z: f32, r: f32, cost: u32) {
+        let _guard = lock_sim_host();
+        unsafe {
+            let cmd = NavCommand::StampCircle {
+                stamp_id: id,
+                x,
+                z,
+                radius: r,
+                cost: cost.min(NAV_WALL as u32) as u8,
+            };
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                sim.ensure_nav();
+                let WorldSimulation { physics, nav, .. } = sim.as_mut();
+                if let Some(nw) = nav.as_mut() {
+                    nw.apply_command(cmd, physics.static_scene_mut(), &*AOSOA_WORLD.0.get());
+                }
+                sync_nav_telemetry_unlocked();
+            } else {
+                (*PENDING_NAV_QUEUE.0.get()).push(cmd);
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_nav_unstamp(id: u32) {
+        let _guard = lock_sim_host();
+        unsafe {
+            let cmd = NavCommand::Unstamp { stamp_id: id };
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                let WorldSimulation { physics, nav, .. } = sim.as_mut();
+                if let Some(nw) = nav.as_mut() {
+                    nw.apply_command(cmd, physics.static_scene_mut(), &*AOSOA_WORLD.0.get());
+                }
+                sync_nav_telemetry_unlocked();
+            } else {
+                (*PENDING_NAV_QUEUE.0.get()).push(cmd);
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_nav_set_avoidance(near_radius: f32, max_agents: u32, flags: u32) {
+        let _guard = lock_sim_host();
+        unsafe {
+            let focus = (*WORLD_SIM.0.get())
+                .as_ref()
+                .map(|s| [s.camera.curr_pos.x, s.camera.curr_pos.z])
+                .unwrap_or([0.0, 0.0]);
+            let cmd = NavCommand::SetAvoidance {
+                enabled: flags != 0 && max_agents != 0,
+                focus_x: focus[0],
+                focus_z: focus[1],
+                radius: near_radius,
+                max_near: max_agents,
+            };
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                sim.ensure_nav();
+                let WorldSimulation { physics, nav, .. } = sim.as_mut();
+                if let Some(nw) = nav.as_mut() {
+                    nw.apply_command(cmd, physics.static_scene_mut(), &*AOSOA_WORLD.0.get());
+                }
+                sync_nav_telemetry_unlocked();
+            } else {
+                (*PENDING_NAV_QUEUE.0.get()).push(cmd);
+            }
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_nav_info_ptr() -> *const NavInfo {
+        let _guard = lock_sim_host();
+        unsafe {
+            if (*NAV_INFO.0.get()).magic != NAV_INFO_MAGIC {
+                sync_nav_telemetry_unlocked();
+            }
+        }
+        NAV_INFO.0.get()
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_nav_stats_ptr() -> *const NavStats {
+        let _guard = lock_sim_host();
+        unsafe {
+            sync_nav_telemetry_unlocked();
+        }
+        NAV_STATS.0.get()
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_nav_debug_layer_ptr(slot: u32, layer: u32) -> *const u8 {
+        let _guard = lock_sim_host();
+        unsafe {
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                if let Some(nav) = sim.nav.as_mut() {
+                    return nav.debug_layer_ptr(slot as usize, layer);
+                }
+            }
+        }
+        core::ptr::null()
+    }
+
+    /// Samples navigation direction `[dx, dz]` for world `(x, z)` into caller-provided `out[0..2]`.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    #[no_mangle]
+    pub extern "C" fn sim_nav_sample(slot: u32, x: f32, z: f32, out: *mut f32) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
+                if let Some(nav) = sim.nav.as_ref() {
+                    let (status, dir) = nav.sample_status(slot as usize, x, z);
+                    if !out.is_null() {
+                        *out = dir[0];
+                        *out.add(1) = dir[1];
+                    }
+                    return status;
+                }
+            }
+            if !out.is_null() {
+                *out = 0.0;
+                *out.add(1) = 0.0;
+            }
+        }
+        NAV_SAMPLE_UNREACHED
+    }
+
+    /// Batch-samples navigation directions for `n` `(x, z)` pairs into caller-provided `out`.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    #[no_mangle]
+    pub extern "C" fn sim_nav_sample_batch(
+        slot: u32,
+        xz_in: *const f32,
+        n: u32,
+        out: *mut f32,
+    ) -> u32 {
+        if xz_in.is_null() || out.is_null() || n == 0 {
+            return 0;
+        }
+        let count = (n as usize).min(65_536);
+        let _guard = lock_sim_host();
+        unsafe {
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
+                if let Some(nav) = sim.nav.as_ref() {
+                    for i in 0..count {
+                        let x = *xz_in.add(i * 2);
+                        let z = *xz_in.add(i * 2 + 1);
+                        let (_code, dir) = nav.sample_flow(slot as usize, x, z);
+                        *out.add(i * 2) = dir[0];
+                        *out.add(i * 2 + 1) = dir[1];
+                    }
+                    return count as u32;
+                }
+            }
+            for i in 0..count {
+                *out.add(i * 2) = 0.0;
+                *out.add(i * 2 + 1) = 0.0;
+            }
+        }
+        0
+    }
+
+    // ============================================================================
     // Unit & Empirical Invariant Verification Suite (`cargo test -p gerry-sim`)
     // ============================================================================
 
@@ -441,6 +960,7 @@ mod runtime {
         use gerry_abi::{
             ACTION_MOVE_FORWARD, ACTION_PRIMARY_FIRE, AUDIO_OP_PLAY_VOICE,
             AUDIO_TRANSFER_BATCH_CAPACITY, INPUT_FIXED_SCALE, RENDER_FRAME_MAGIC,
+            STATIC_SCENE_BOX_COUNT,
         };
         use glam::{Quat, Vec3};
         use std::sync::Mutex;

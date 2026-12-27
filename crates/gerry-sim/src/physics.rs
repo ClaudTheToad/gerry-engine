@@ -1,4 +1,5 @@
-//! Monomorphized `PhysicsBackend` Trait, Static Scene PLOC `Bvh` Occluders,
+//! Monomorphized `PhysicsBackend` Trait, Unified `StaticScene` Integrator,
+//! Pre-Allocated Dynamic Body Pool, Zero-Alloc Collision Event Queue,
 //! and Tier-A `rapier3d 0.36.1` / `rapier2d 0.36.1` Solver Integration.
 //!
 //! Enforces the 2-Tier Simulation Budget:
@@ -6,14 +7,19 @@
 //!   `1,936` active awake dynamic bodies + `8,000` island-sleeping destructible stack bodies).
 //! - O(N_awake) synchronization via `IslandManager::active_bodies()` (`<= 2,200` awake bodies),
 //!   including final settled pose & zeroed motion-pad sync on awake->sleeping transitions.
-//! - Dedicated PLOC `parry::partitioning::Bvh` over the `24` static architectural slabs for
-//!   sub-50-microsecond 200-ray/tick 5-ray cross-aperture acoustic occlusion probes.
+//! - Dedicated 2-level PLOC `parry::partitioning::Bvh` via [`StaticScene`] for sub-50us
+//!   acoustic occlusion probes and shared navigation rasterization.
 
 use crate::aosoa::AoSoAWorld;
+use crate::static_scene::StaticScene;
 pub use gerry_abi::{
-    StaticBoxColliderDesc, STATIC_MAT_FLOOR, STATIC_MAT_OCCLUSION_WALL, STATIC_MAT_PILLAR,
-    STATIC_SCENE_BOX_COUNT,
+    DynamicShapeSpec, StaticBoxColliderDesc, DYNAMIC_SHAPE_BOX, DYNAMIC_SHAPE_CAPSULE,
+    DYNAMIC_SHAPE_CYLINDER, DYNAMIC_SHAPE_SPHERE, GAME_EVENT_CAPACITY, GAME_MAX_DYNAMIC_SHAPES,
+    GAME_NONE_ENTITY, GCOL_SHAPE_FLAG_PHYS, GCOL_SHAPE_FLAG_SENSOR, GCOL_SHAPE_FLAG_TOGGLEABLE,
+    STATIC_MAT_FLOOR, STATIC_MAT_OCCLUSION_WALL, STATIC_MAT_PILLAR, STATIC_SCENE_BOX_COUNT,
 };
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
 /// Deterministic `(cos(angle), sin(angle))` routing through `glam::Vec2::from_angle`,
 /// which delegates to `libm::sincosf` whenever `--features deterministic` enables `glam/libm`.
@@ -126,12 +132,67 @@ pub fn build_static_scene_boxes() -> [StaticBoxColliderDesc; STATIC_SCENE_BOX_CO
 }
 
 /// Result of a single acoustic raycast against the static occluder BVH.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct AcousticRayHit {
     pub leaf_id: u32,
     pub toi: f32,
     pub absorption: f32,
     pub is_enclosure_wall: bool,
+    pub thickness_m: f32,
+    pub tau_m: f32,
+}
+
+/// Pre-buffered collision/sensor event emitted by Rapier with zero steady-state allocations.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct PhysicsCollisionEvent {
+    pub started: bool,
+    pub is_sensor: bool,
+    pub entity_a: u32,
+    pub entity_b: u32,
+    pub contact_pos: [f32; 3],
+    pub impulse_mag: f32,
+}
+
+/// Fixed-capacity pre-reserved queue fed by Rapier's `EventHandler` (replaces `ChannelEventCollector`).
+struct CollisionEventQueue {
+    ring: Mutex<Vec<PhysicsCollisionEvent>>,
+    dropped: AtomicU32,
+}
+
+impl CollisionEventQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            ring: Mutex::new(Vec::with_capacity(capacity)),
+            dropped: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn clear(&self) {
+        if let Ok(mut guard) = self.ring.lock() {
+            guard.clear();
+        }
+        self.dropped.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn push(&self, event: PhysicsCollisionEvent) {
+        if let Ok(mut guard) = self.ring.lock() {
+            if guard.len() < guard.capacity() {
+                guard.push(event);
+            } else {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn drain_into(&self, out: &mut Vec<PhysicsCollisionEvent>) -> u32 {
+        if let Ok(mut guard) = self.ring.lock() {
+            out.extend(guard.drain(..));
+        }
+        self.dropped.swap(0, Ordering::Relaxed)
+    }
 }
 
 /// Exact Kay-Kajiya ray vs axis-aligned box slab intersection (`t in [0, max_toi]`)
@@ -172,6 +233,41 @@ pub fn ray_intersect_aabb_3d(
     Some(tmin)
 }
 
+#[inline]
+fn sanitize_vec3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    [
+        if v[0].is_finite() { v[0] } else { fallback[0] },
+        if v[1].is_finite() { v[1] } else { fallback[1] },
+        if v[2].is_finite() { v[2] } else { fallback[2] },
+    ]
+}
+
+#[inline]
+fn sanitize_quat(q: [f32; 4]) -> [f32; 4] {
+    let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if !len_sq.is_finite() || len_sq <= 1.0e-12 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+/// Evaluates whether a static shape represents an elevated obstacle (pillar/wall/platform)
+/// rather than the vast ground slab or a sensor, used for generic non-overlapping stress spawn.
+#[cfg(feature = "dim3")]
+#[inline]
+fn is_spawn_elevating_obstacle(s: &crate::static_scene::StaticShape) -> bool {
+    if (s.flags & GCOL_SHAPE_FLAG_PHYS) == 0 || (s.flags & GCOL_SHAPE_FLAG_SENSOR) != 0 {
+        return false;
+    }
+    let span_x = s.aabb_max[0] - s.aabb_min[0];
+    let span_z = s.aabb_max[2] - s.aabb_min[2];
+    if s.aabb_max[1] <= 0.05 && span_x >= 100.0 && span_z >= 100.0 {
+        return false;
+    }
+    s.aabb_max[1] > 0.05
+}
+
 /// Monomorphized Zero-Vtable Physics Solver Trait supporting 3D (`Rapier3DBackend`)
 /// and 2D (`Rapier2DBackend`) compilation modes.
 pub trait PhysicsBackend {
@@ -183,6 +279,84 @@ pub trait PhysicsBackend {
         static_boxes: &[StaticBoxColliderDesc; STATIC_SCENE_BOX_COUNT],
         aosoa: &mut AoSoAWorld,
     );
+
+    /// Initializes physics colliders from a unified [`StaticScene`] and reserves `TIER_A_RIGID_BODY_COUNT`
+    /// solver slots without populating dynamic bodies.
+    fn init_static_scene(&mut self, scene: &StaticScene);
+
+    /// Initializes physics colliders from a unified [`StaticScene`] with an explicit dynamic body capacity.
+    fn init_static_scene_with_capacity(&mut self, scene: &StaticScene, dynamic_capacity: usize);
+
+    /// Populates the 10,000 Tier-A stress rigid bodies (64 pooled projectiles, 1,936 awake,
+    /// and 8,000 sleeping) over the already-initialized [`StaticScene`], elevating bodies clear of
+    /// arbitrary enabled physical obstacle AABBs.
+    fn populate_stress_bodies(&mut self, aosoa: &mut AoSoAWorld);
+
+    /// Pre-allocates a dormant pool of `body_capacity` dynamic rigid bodies and builds up to
+    /// `GAME_MAX_DYNAMIC_SHAPES` cached `SharedShape` presets for zero-allocation runtime activation.
+    fn init_dynamic_body_pool(&mut self, body_capacity: u32, shapes: &[DynamicShapeSpec]);
+
+    /// Activates a pre-allocated pooled body at `(pos, quat)` with cached `shape_id`, zero allocations.
+    fn activate_pooled_body(
+        &mut self,
+        entity_id: u32,
+        shape_id: u16,
+        pos: [f32; 3],
+        quat: [f32; 4],
+        collision_events: bool,
+        sleeping: bool,
+    ) -> bool;
+
+    /// Deactivates a pooled body, disabling both rigid body and collider without freeing slots.
+    fn deactivate_pooled_body(&mut self, entity_id: u32) -> bool;
+
+    /// Moves a pooled rigid body to `(pos, quat)`, optionally waking it.
+    fn teleport_pooled_body(
+        &mut self,
+        entity_id: u32,
+        pos: [f32; 3],
+        quat: [f32; 4],
+        wake: bool,
+    ) -> bool;
+
+    /// Sets linear and/or angular velocity on an active pooled rigid body.
+    fn set_body_velocity(
+        &mut self,
+        entity_id: u32,
+        linvel: Option<[f32; 3]>,
+        angvel: Option<[f32; 3]>,
+    ) -> bool;
+
+    /// Applies a linear impulse (at center of mass or world `point`) on a pooled rigid body.
+    fn apply_body_impulse(
+        &mut self,
+        entity_id: u32,
+        impulse: [f32; 3],
+        point: Option<[f32; 3]>,
+    ) -> bool;
+
+    /// Updates world gravity in m/s^2.
+    fn set_gravity(&mut self, gravity: [f32; 3]);
+
+    /// Drains buffered collision start/stop events into `out` and returns overflow drop count.
+    fn drain_collision_events(&mut self, out: &mut Vec<PhysicsCollisionEvent>) -> u32;
+
+    /// Toggles all toggleable static shapes matching `group_id` in both Rapier and [`StaticScene`],
+    /// waking any sleeping dynamic bodies resting on disabled colliders. Returns `true` if nav/state changed.
+    fn set_static_group_enabled(&mut self, group_id: u16, enabled: bool, gain_q8: u8) -> bool;
+
+    /// Read-only access to the active [`StaticScene`].
+    fn static_scene(&self) -> &StaticScene;
+
+    /// Mutable access to the active [`StaticScene`] (e.g. `take_dirty_aabb()`).
+    fn static_scene_mut(&mut self) -> &mut StaticScene;
+
+    /// Active ground plane axes (`[0, 2]` XZ or `[0, 1]` XY).
+    fn ground_axes(&self) -> [usize; 2];
+
+    /// Worst-case acoustic rays consumed by a single probe in this scene (`5` for legacy XZ,
+    /// `3` for XY, or up to `8` when non-box `tau_mm != 0` materials are present).
+    fn acoustic_probe_worst_case_rays(&self) -> u32;
 
     /// Steps the rigid-body solver by fixed `dt` and copies ONLY awake solver poses
     /// (`IslandManager::active_bodies()`) into `AoSoAWorld`.
@@ -205,7 +379,17 @@ pub trait PhysicsBackend {
         max_dist: f32,
     ) -> Option<AcousticRayHit>;
 
-    /// Total dynamic rigid bodies currently registered (`10,000`).
+    /// Casts an acoustic ray against the active [`StaticScene`], optionally resolving wall
+    /// thickness (`Box`: 0 extra, `Hull`: +1, `TriMesh`: <= 3 extra) and returning `(hit, rays_cast)`.
+    fn cast_acoustic_ray_with_thickness(
+        &self,
+        origin: [f32; 3],
+        dir_norm: [f32; 3],
+        max_dist: f32,
+        measure_thickness: bool,
+    ) -> (Option<AcousticRayHit>, u32);
+
+    /// Total dynamic rigid bodies currently registered.
     fn total_dynamic_bodies(&self) -> u32;
 
     /// Number of currently awake (non-sleeping) rigid bodies (`<= 2,200` steady-state).
@@ -218,10 +402,132 @@ pub trait PhysicsBackend {
 #[cfg(feature = "dim3")]
 pub mod backend_3d {
     use super::*;
-    use parry3d::bounding_volume::Aabb;
-    use parry3d::partitioning::{Bvh, BvhBuildStrategy};
-    use parry3d::query::Ray;
+    use rapier3d::geometry::ContactPair;
+    use rapier3d::pipeline::EventHandler;
     use rapier3d::prelude::*;
+
+    struct ZeroAllocEventHandler3D {
+        queue: CollisionEventQueue,
+    }
+
+    impl ZeroAllocEventHandler3D {
+        fn new(cap: usize) -> Self {
+            Self {
+                queue: CollisionEventQueue::new(cap),
+            }
+        }
+    }
+
+    impl EventHandler for ZeroAllocEventHandler3D {
+        fn handle_collision_event(
+            &self,
+            bodies: &RigidBodySet,
+            colliders: &ColliderSet,
+            event: CollisionEvent,
+            contact_pair: Option<&ContactPair>,
+        ) {
+            let (started, h1, h2, flags) = match event {
+                CollisionEvent::Started(a, b, f) => (true, a, b, f),
+                CollisionEvent::Stopped(a, b, f) => (false, a, b, f),
+            };
+            let entity_of = |h: ColliderHandle| -> u32 {
+                colliders
+                    .get(h)
+                    .and_then(|c| c.parent())
+                    .and_then(|p| bodies.get(p))
+                    .map(|rb| {
+                        if rb.is_fixed() {
+                            GAME_NONE_ENTITY
+                        } else {
+                            rb.user_data as u32
+                        }
+                    })
+                    .unwrap_or(GAME_NONE_ENTITY)
+            };
+            let entity_a = entity_of(h1);
+            let entity_b = entity_of(h2);
+            if entity_a == GAME_NONE_ENTITY && entity_b == GAME_NONE_ENTITY {
+                return;
+            }
+
+            let mut contact_pos = [0.0f32; 3];
+            let mut impulse_mag = 0.0f32;
+            if let Some(cp) = contact_pair {
+                impulse_mag = cp.total_impulse_magnitude();
+                if let Some((_, contact)) = cp.find_deepest_contact() {
+                    if let Some(c1) = colliders.get(cp.collider1) {
+                        let wp = *c1.position() * contact.local_p1;
+                        contact_pos = [wp.x, wp.y, wp.z];
+                    }
+                }
+            } else if let (Some(c1), Some(c2)) = (colliders.get(h1), colliders.get(h2)) {
+                let p1 = c1.translation();
+                let p2 = c2.translation();
+                contact_pos = [
+                    0.5 * (p1.x + p2.x),
+                    0.5 * (p1.y + p2.y),
+                    0.5 * (p1.z + p2.z),
+                ];
+            }
+
+            self.queue.push(PhysicsCollisionEvent {
+                started,
+                is_sensor: flags.contains(CollisionEventFlags::SENSOR),
+                entity_a,
+                entity_b,
+                contact_pos,
+                impulse_mag,
+            });
+        }
+
+        fn handle_contact_force_event(
+            &self,
+            _dt: Real,
+            _bodies: &RigidBodySet,
+            _colliders: &ColliderSet,
+            _contact_pair: &ContactPair,
+            _total_force_magnitude: Real,
+        ) {
+        }
+
+        fn handle_soft_body_tear_event(
+            &self,
+            _soft_bodies: &SoftBodySet,
+            _event: &SoftBodyTearEvent,
+        ) {
+        }
+    }
+
+    #[derive(Clone)]
+    struct PooledShape3D {
+        shape: SharedShape,
+        density: f32,
+        friction: f32,
+        restitution: f32,
+    }
+
+    fn build_dynamic_shape_3d(spec: &DynamicShapeSpec) -> PooledShape3D {
+        let hx = spec.half_extents[0].max(0.02);
+        let hy = spec.half_extents[1].max(0.02);
+        let hz = spec.half_extents[2].max(0.02);
+        let shape = match spec.kind {
+            DYNAMIC_SHAPE_SPHERE => SharedShape::ball(hx),
+            DYNAMIC_SHAPE_BOX => SharedShape::cuboid(hx, hy, hz),
+            DYNAMIC_SHAPE_CAPSULE => SharedShape::capsule_y(hy, hx),
+            DYNAMIC_SHAPE_CYLINDER => SharedShape::cylinder(hy, hx),
+            _ => SharedShape::ball(hx),
+        };
+        PooledShape3D {
+            shape,
+            density: if spec.density > 0.0 {
+                spec.density
+            } else {
+                1.0
+            },
+            friction: spec.friction.clamp(0.0, 2.0),
+            restitution: spec.restitution.clamp(0.0, 1.0),
+        }
+    }
 
     pub struct Rapier3DBackend {
         gravity: Vector,
@@ -236,9 +542,14 @@ pub mod backend_3d {
         multibody_joints: MultibodyJointSet,
         soft_bodies: SoftBodySet,
         ccd_solver: CCDSolver,
+        collision_handler: ZeroAllocEventHandler3D,
 
         projectile_handles: [RigidBodyHandle; PROJECTILE_POOL_COUNT as usize],
         projectile_cursor: usize,
+        pool_handles: Vec<(RigidBodyHandle, ColliderHandle)>,
+        dynamic_shapes: Vec<PooledShape3D>,
+        static_collider_handles: Vec<Option<ColliderHandle>>,
+        wake_scratch: Vec<RigidBodyHandle>,
         total_dynamic: u32,
         has_stepped: bool,
         /// Reusable pre-allocated scratch buffer capturing pre-step awake body handles
@@ -248,9 +559,7 @@ pub mod backend_3d {
         /// of the next tick to pin `prev = curr`, eliminating permanent 60 Hz sleep jitter!
         just_slept: Vec<u32>,
 
-        // Dedicated L1-resident PLOC BVH over static architectural occluders
-        acoustic_bvh: Bvh,
-        static_min_max: [([f32; 3], [f32; 3], f32, bool); STATIC_SCENE_BOX_COUNT],
+        static_scene: StaticScene,
     }
 
     impl Rapier3DBackend {
@@ -261,8 +570,8 @@ pub mod backend_3d {
                 ..Default::default()
             };
 
-            // Start with zero-allocation empty sets so `init_stress_world()` never double-allocates
-            // ~7–11 MiB inside the hard-capped 32.0 MiB Wasm linear memory slab!
+            // Start with zero-allocation empty sets so `init_*()` never double-allocates
+            // inside the hard-capped 32.0 MiB Wasm linear memory slab!
             Self {
                 gravity: Vector::new(0.0, -9.81, 0.0),
                 integration_parameters,
@@ -276,14 +585,28 @@ pub mod backend_3d {
                 multibody_joints: MultibodyJointSet::new(),
                 soft_bodies: SoftBodySet::new(),
                 ccd_solver: CCDSolver::new(),
+                collision_handler: ZeroAllocEventHandler3D::new(GAME_EVENT_CAPACITY),
                 projectile_handles: [RigidBodyHandle::invalid(); PROJECTILE_POOL_COUNT as usize],
                 projectile_cursor: 0,
+                pool_handles: Vec::new(),
+                dynamic_shapes: Vec::new(),
+                static_collider_handles: Vec::new(),
+                wake_scratch: Vec::with_capacity(256),
                 total_dynamic: 0,
                 has_stepped: false,
                 pre_step_awake: Vec::new(),
                 just_slept: Vec::new(),
-                acoustic_bvh: Bvh::new(),
-                static_min_max: [([0.0; 3], [0.0; 3], 0.5, false); STATIC_SCENE_BOX_COUNT],
+                static_scene: StaticScene::empty(),
+            }
+        }
+
+        #[inline]
+        fn wake_body_handle(&mut self, handle: RigidBodyHandle) {
+            if let Some(rb) = self.bodies.get_mut(handle) {
+                rb.wake_up(true);
+            }
+            if self.has_stepped {
+                self.islands.wake_up(&mut self.bodies, handle, true);
             }
         }
 
@@ -325,6 +648,16 @@ pub mod backend_3d {
             let t = rb.user_torque();
             (r, [f.x, f.y, f.z], [t.x, t.y, t.z])
         }
+
+        #[cfg(test)]
+        pub fn test_is_body_sleeping(&self, entity_id: u32) -> Option<bool> {
+            for (_, rb) in self.bodies.iter() {
+                if rb.is_dynamic() && (rb.user_data as u32) == entity_id {
+                    return Some(rb.is_sleeping());
+                }
+            }
+            None
+        }
     }
 
     impl Default for Rapier3DBackend {
@@ -339,7 +672,22 @@ pub mod backend_3d {
             static_boxes: &[StaticBoxColliderDesc; STATIC_SCENE_BOX_COUNT],
             aosoa: &mut AoSoAWorld,
         ) {
-            let cap = (TIER_A_RIGID_BODY_COUNT as usize) + STATIC_SCENE_BOX_COUNT + 32;
+            let scene = StaticScene::from_default_boxes(static_boxes);
+            self.init_static_scene_with_capacity(&scene, TIER_A_RIGID_BODY_COUNT as usize);
+            self.populate_stress_bodies(aosoa);
+        }
+
+        fn init_static_scene(&mut self, scene: &StaticScene) {
+            self.init_static_scene_with_capacity(scene, TIER_A_RIGID_BODY_COUNT as usize);
+        }
+
+        fn init_static_scene_with_capacity(
+            &mut self,
+            scene: &StaticScene,
+            dynamic_capacity: usize,
+        ) {
+            let dyn_cap = dynamic_capacity.min(TIER_A_RIGID_BODY_COUNT as usize);
+            let cap = dyn_cap + scene.shape_count() + 32;
             // CRITICAL 32 MiB FIXED-MEMORY GUARD: Drop existing populated solver arenas BEFORE
             // allocating fresh `with_capacity(cap)` slabs (Rust evaluates RHS before dropping LHS).
             self.islands = IslandManager::new();
@@ -351,52 +699,66 @@ pub mod backend_3d {
             self.multibody_joints = MultibodyJointSet::new();
             self.soft_bodies = SoftBodySet::new();
             self.ccd_solver = CCDSolver::new();
+            self.pool_handles.clear();
+            self.dynamic_shapes.clear();
+            self.collision_handler.queue.clear();
+            self.total_dynamic = 0;
 
             self.bodies = RigidBodySet::with_capacity(cap);
             self.colliders = ColliderSet::with_capacity(cap);
+            self.projectile_handles = [RigidBodyHandle::invalid(); PROJECTILE_POOL_COUNT as usize];
             self.projectile_cursor = 0;
             self.has_stepped = false;
             self.pre_step_awake.clear();
-            if self.pre_step_awake.capacity() < (TIER_A_RIGID_BODY_COUNT as usize) {
-                self.pre_step_awake
-                    .reserve_exact(TIER_A_RIGID_BODY_COUNT as usize);
+            if self.pre_step_awake.capacity() < dyn_cap {
+                self.pre_step_awake.reserve_exact(dyn_cap);
             }
             self.just_slept.clear();
-            if self.just_slept.capacity() < (TIER_A_RIGID_BODY_COUNT as usize) {
-                self.just_slept
-                    .reserve_exact(TIER_A_RIGID_BODY_COUNT as usize);
+            if self.just_slept.capacity() < dyn_cap {
+                self.just_slept.reserve_exact(dyn_cap);
             }
 
-            // 1. Insert Static Architectural Colliders + Build PLOC Acoustic BVH
-            let fixed_root = self.bodies.insert(RigidBodyBuilder::fixed().build());
-            let mut aabbs = Vec::with_capacity(STATIC_SCENE_BOX_COUNT);
+            self.static_scene = scene.clone();
+            self.static_collider_handles.clear();
+            self.static_collider_handles
+                .resize(scene.shape_count(), None);
 
-            for (i, sb) in static_boxes.iter().enumerate() {
-                let c = sb.center;
-                let h = sb.half_extents;
-                let col = ColliderBuilder::cuboid(h[0], h[1], h[2])
-                    .translation(Vector::new(c[0], c[1], c[2]))
-                    .friction(0.75)
-                    .restitution(0.20)
-                    .build();
-                self.colliders
+            let fixed_root = self.bodies.insert(
+                RigidBodyBuilder::fixed()
+                    .user_data(u32::MAX as u128)
+                    .build(),
+            );
+
+            for (idx, shape) in scene.shapes().iter().enumerate() {
+                let is_phys = (shape.flags & GCOL_SHAPE_FLAG_PHYS) != 0;
+                let is_sensor = (shape.flags & GCOL_SHAPE_FLAG_SENSOR) != 0;
+                if !is_phys && !is_sensor {
+                    continue;
+                }
+                let mat = scene.material(shape.material_id);
+                let enabled = scene.is_shape_enabled(idx);
+                let mut builder = ColliderBuilder::new(shape.rapier_shape().clone())
+                    .position(shape.rapier_pose())
+                    .friction(mat.friction)
+                    .restitution(mat.restitution)
+                    .sensor(is_sensor)
+                    .enabled(enabled)
+                    .user_data(idx as u128);
+                if is_sensor {
+                    builder = builder.active_events(ActiveEvents::COLLISION_EVENTS);
+                }
+                let col = builder.build();
+                let ch = self
+                    .colliders
                     .insert_with_parent(col, fixed_root, &mut self.bodies);
-
-                let min = [c[0] - h[0], c[1] - h[1], c[2] - h[2]];
-                let max = [c[0] + h[0], c[1] + h[1], c[2] + h[2]];
-                let is_wall = (sb.meta[0] - STATIC_MAT_OCCLUSION_WALL).abs() < 0.1;
-                self.static_min_max[i] = (min, max, sb.meta[1], is_wall);
-                aabbs.push(Aabb::new(
-                    Vector::new(min[0], min[1], min[2]),
-                    Vector::new(max[0], max[1], max[2]),
-                ));
+                self.static_collider_handles[idx] = Some(ch);
             }
-            self.acoustic_bvh = Bvh::from_leaves(BvhBuildStrategy::Ploc, &aabbs);
+        }
 
-            // Shared geometry Arcs (allocated ONCE for all 10,000 rigid bodies!)
-            let proj_shape = SharedShape::ball(0.30);
+        fn populate_stress_bodies(&mut self, aosoa: &mut AoSoAWorld) {
             let ball_shape = SharedShape::ball(0.45);
             let box_shape = SharedShape::cuboid(0.42, 0.42, 0.42);
+            let proj_shape = SharedShape::ball(0.30);
 
             // 2A. Entities 0..64: Pre-allocated Pooled Player Projectiles (asleep & hidden until fired)
             for p_idx in 0..PROJECTILE_POOL_COUNT {
@@ -431,13 +793,9 @@ pub mod backend_3d {
             }
 
             // 2B. Entities 64..2,000: `1,936` Active Awake Dynamic Bodies (`<= 2,200` awake budget!)
-            // Distributed across a 44x44 grid (`1.75m` pitch -> `[-37.75, +37.75]`, strictly clear
-            // of the `|z| >= 45m` sleeping target banks and `r = 46m` outer pillars, with minimum
-            // center spacing `1.51m >> 0.90m` so zero awake bodies interpenetrate each other).
-            // Any column overlapping an inner pillar or occlusion chamber slab is elevated strictly
-            // above that slab's roof so ZERO awake bodies start embedded in static geometry at `t=0`.
             let awake_start = PROJECTILE_POOL_COUNT;
             let awake_end = PROJECTILE_POOL_COUNT + INITIAL_AWAKE_DYNAMIC_COUNT;
+            let scene_shapes = self.static_scene.shapes();
             for entity_id in awake_start..awake_end {
                 let local = entity_id - awake_start;
                 let gx = (local % 44) as f32 - 21.5;
@@ -450,19 +808,24 @@ pub mod backend_3d {
                 let body_half = if is_sphere { 0.45 } else { 0.42 };
                 let clear_pad = body_half + 0.15;
                 let mut base_y = 1.6f32;
-                // Check static pillars & occlusion chamber slabs (`static_boxes[1..]`, skip floor `[0]`)
-                for sb in &static_boxes[1..] {
-                    if (px - sb.center[0]).abs() < (sb.half_extents[0] + clear_pad)
-                        && (pz - sb.center[2]).abs() < (sb.half_extents[2] + clear_pad)
+                for (s_idx, s) in scene_shapes.iter().enumerate() {
+                    if !self.static_scene.is_shape_enabled(s_idx) || !is_spawn_elevating_obstacle(s)
                     {
-                        let roof_clearance = sb.center[1] + sb.half_extents[1] + clear_pad + 0.10;
+                        continue;
+                    }
+                    let min_x = s.aabb_min[0] - clear_pad;
+                    let max_x = s.aabb_max[0] + clear_pad;
+                    let min_z = s.aabb_min[2] - clear_pad;
+                    let max_z = s.aabb_max[2] + clear_pad;
+                    if px > min_x && px < max_x && pz > min_z && pz < max_z {
+                        let roof_clearance = s.aabb_max[1] + clear_pad + 0.10;
                         if roof_clearance > base_y {
                             base_y = roof_clearance;
                         }
                     }
                 }
                 let py = base_y + ((local % 6) as f32) * 1.15;
-                let bucket_id = (local & 3) as u8; // Buckets 0..4
+                let bucket_id = (local & 3) as u8;
 
                 let rb = RigidBodyBuilder::dynamic()
                     .translation(Vector::new(px, py, pz))
@@ -499,10 +862,6 @@ pub mod backend_3d {
             }
 
             // 2C. Entities 2,000..10,000: `8,000` Island-Sleeping Destructible Target Bodies
-            // Suspended in 3D destructible target formations (`y = 2.5..18.5`, clear of the giant
-            // 400m floor AABB so BroadPhaseBvh/NarrowPhase does not pre-allocate 8,000 floor
-            // contact manifolds at boot!). Woken dynamically on projectile/body collision, at
-            // which point gravity immediately drops the woken target cluster onto the arena floor!
             for entity_id in awake_end..TIER_A_RIGID_BODY_COUNT {
                 let local = entity_id - awake_end; // 0..8,000
                 let col_idx = local % 100;
@@ -515,7 +874,7 @@ pub mod backend_3d {
                 };
                 let py = 2.5 + ((local % 8) as f32) * 2.0;
 
-                let bucket_id = 4 + ((local & 3) as u8); // Buckets 4..8
+                let bucket_id = 4 + ((local & 3) as u8);
                 let rb = RigidBodyBuilder::dynamic()
                     .translation(Vector::new(px, py, pz))
                     .sleeping(true)
@@ -545,6 +904,278 @@ pub mod backend_3d {
             self.total_dynamic = TIER_A_RIGID_BODY_COUNT;
         }
 
+        fn init_dynamic_body_pool(&mut self, body_capacity: u32, shapes: &[DynamicShapeSpec]) {
+            let cap = (body_capacity as usize).min(TIER_A_RIGID_BODY_COUNT as usize);
+            self.dynamic_shapes.clear();
+            let count = shapes.len().min(GAME_MAX_DYNAMIC_SHAPES);
+            if count == 0 {
+                self.dynamic_shapes.push(PooledShape3D {
+                    shape: SharedShape::ball(0.45),
+                    density: 1.0,
+                    friction: 0.55,
+                    restitution: 0.35,
+                });
+            } else {
+                self.dynamic_shapes.reserve(count);
+                for s in &shapes[..count] {
+                    self.dynamic_shapes.push(build_dynamic_shape_3d(s));
+                }
+            }
+
+            self.pool_handles.clear();
+            self.pool_handles.reserve(cap);
+            let default_entry = self.dynamic_shapes[0].clone();
+            for entity_id in 0..cap {
+                let parked = Vector::new(0.0, -500.0 - (entity_id as f32) * 2.0, 0.0);
+                let rb = RigidBodyBuilder::dynamic()
+                    .translation(parked)
+                    .enabled(false)
+                    .sleeping(true)
+                    .user_data(entity_id as u128)
+                    .build();
+                let rb_h = self.bodies.insert(rb);
+                let col = ColliderBuilder::new(default_entry.shape.clone())
+                    .density(default_entry.density)
+                    .friction(default_entry.friction)
+                    .restitution(default_entry.restitution)
+                    .enabled(false)
+                    .build();
+                let col_h = self
+                    .colliders
+                    .insert_with_parent(col, rb_h, &mut self.bodies);
+                self.pool_handles.push((rb_h, col_h));
+            }
+            self.total_dynamic = cap as u32;
+        }
+
+        fn activate_pooled_body(
+            &mut self,
+            entity_id: u32,
+            shape_id: u16,
+            pos: [f32; 3],
+            quat: [f32; 4],
+            collision_events: bool,
+            sleeping: bool,
+        ) -> bool {
+            let Some(&(rb_h, col_h)) = self.pool_handles.get(entity_id as usize) else {
+                return false;
+            };
+            let s_idx = shape_id as usize;
+            if s_idx >= self.dynamic_shapes.len() {
+                return false;
+            }
+            let entry = &self.dynamic_shapes[s_idx];
+            if let Some(col) = self.colliders.get_mut(col_h) {
+                col.set_shape(entry.shape.clone());
+                col.set_density(entry.density);
+                col.set_friction(entry.friction);
+                col.set_restitution(entry.restitution);
+                col.set_active_events(if collision_events {
+                    ActiveEvents::COLLISION_EVENTS
+                } else {
+                    ActiveEvents::empty()
+                });
+                col.set_enabled(true);
+            }
+
+            let safe_p = sanitize_vec3(pos, [0.0, 2.0, 0.0]);
+            let safe_q = sanitize_quat(quat);
+            if let Some(rb) = self.bodies.get_mut(rb_h) {
+                rb.set_enabled(true);
+                rb.set_translation(Vector::new(safe_p[0], safe_p[1], safe_p[2]), !sleeping);
+                rb.set_rotation(
+                    Rotation::from_xyzw(safe_q[0], safe_q[1], safe_q[2], safe_q[3]),
+                    !sleeping,
+                );
+                rb.set_linvel(Vector::ZERO, false);
+                rb.set_angvel(Vector::ZERO, false);
+                rb.reset_forces(false);
+                rb.reset_torques(false);
+                if sleeping {
+                    rb.sleep();
+                } else {
+                    rb.wake_up(true);
+                }
+            }
+            true
+        }
+
+        fn deactivate_pooled_body(&mut self, entity_id: u32) -> bool {
+            let Some(&(rb_h, col_h)) = self.pool_handles.get(entity_id as usize) else {
+                return false;
+            };
+            if let Some(col) = self.colliders.get_mut(col_h) {
+                col.set_active_events(ActiveEvents::empty());
+                col.set_enabled(false);
+            }
+            if let Some(rb) = self.bodies.get_mut(rb_h) {
+                rb.set_linvel(Vector::ZERO, false);
+                rb.set_angvel(Vector::ZERO, false);
+                rb.reset_forces(false);
+                rb.reset_torques(false);
+                rb.set_translation(
+                    Vector::new(0.0, -500.0 - (entity_id as f32) * 2.0, 0.0),
+                    false,
+                );
+                rb.sleep();
+                rb.set_enabled(false);
+            }
+            true
+        }
+
+        fn teleport_pooled_body(
+            &mut self,
+            entity_id: u32,
+            pos: [f32; 3],
+            quat: [f32; 4],
+            wake: bool,
+        ) -> bool {
+            let Some(&(rb_h, _)) = self.pool_handles.get(entity_id as usize) else {
+                return false;
+            };
+            let safe_p = sanitize_vec3(pos, [0.0, 2.0, 0.0]);
+            let safe_q = sanitize_quat(quat);
+            if let Some(rb) = self.bodies.get_mut(rb_h) {
+                rb.set_translation(Vector::new(safe_p[0], safe_p[1], safe_p[2]), wake);
+                rb.set_rotation(
+                    Rotation::from_xyzw(safe_q[0], safe_q[1], safe_q[2], safe_q[3]),
+                    wake,
+                );
+                if wake {
+                    rb.wake_up(true);
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        fn set_body_velocity(
+            &mut self,
+            entity_id: u32,
+            linvel: Option<[f32; 3]>,
+            angvel: Option<[f32; 3]>,
+        ) -> bool {
+            let Some(&(rb_h, _)) = self.pool_handles.get(entity_id as usize) else {
+                return false;
+            };
+            let Some(rb) = self.bodies.get_mut(rb_h) else {
+                return false;
+            };
+            if let Some(lv) = linvel {
+                let sv = sanitize_vec3(lv, [0.0; 3]);
+                rb.set_linvel(Vector::new(sv[0], sv[1], sv[2]), true);
+            }
+            if let Some(av) = angvel {
+                let sa = sanitize_vec3(av, [0.0; 3]);
+                rb.set_angvel(Vector::new(sa[0], sa[1], sa[2]), true);
+            }
+            true
+        }
+
+        fn apply_body_impulse(
+            &mut self,
+            entity_id: u32,
+            impulse: [f32; 3],
+            point: Option<[f32; 3]>,
+        ) -> bool {
+            let Some(&(rb_h, _)) = self.pool_handles.get(entity_id as usize) else {
+                return false;
+            };
+            let Some(rb) = self.bodies.get_mut(rb_h) else {
+                return false;
+            };
+            let si = sanitize_vec3(impulse, [0.0; 3]);
+            let imp = Vector::new(si[0], si[1], si[2]);
+            if let Some(pt) = point {
+                let sp = sanitize_vec3(pt, [0.0; 3]);
+                rb.apply_impulse_at_point(imp, Vector::new(sp[0], sp[1], sp[2]), true);
+            } else {
+                rb.apply_impulse(imp, true);
+            }
+            true
+        }
+
+        fn set_gravity(&mut self, gravity: [f32; 3]) {
+            let sg = sanitize_vec3(gravity, [0.0, -9.81, 0.0]);
+            self.gravity = Vector::new(sg[0], sg[1], sg[2]);
+        }
+
+        fn drain_collision_events(&mut self, out: &mut Vec<PhysicsCollisionEvent>) -> u32 {
+            self.collision_handler.queue.drain_into(out)
+        }
+
+        fn set_static_group_enabled(&mut self, group_id: u16, enabled: bool, gain_q8: u8) -> bool {
+            let changed = self
+                .static_scene
+                .set_group_state(group_id, enabled, gain_q8);
+            if group_id == 0 {
+                return false;
+            }
+            self.wake_scratch.clear();
+            let shape_count = self.static_scene.shape_count();
+            for idx in 0..shape_count {
+                let s = &self.static_scene.shapes()[idx];
+                if s.group_id != group_id {
+                    continue;
+                }
+                let Some(ch) = self.static_collider_handles.get(idx).copied().flatten() else {
+                    continue;
+                };
+                if !enabled {
+                    for cp in self.narrow_phase.contact_pairs_with(ch) {
+                        for h in [cp.collider1, cp.collider2] {
+                            if h == ch {
+                                continue;
+                            }
+                            if let Some(col) = self.colliders.get(h) {
+                                if let Some(parent) = col.parent() {
+                                    if let Some(rb) = self.bodies.get(parent) {
+                                        if rb.is_dynamic() && rb.is_sleeping() {
+                                            self.wake_scratch.push(parent);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(col) = self.colliders.get_mut(ch) {
+                    col.set_enabled(enabled);
+                }
+            }
+            for i in 0..self.wake_scratch.len() {
+                let h = self.wake_scratch[i];
+                self.wake_body_handle(h);
+            }
+            self.wake_scratch.clear();
+            changed
+        }
+
+        #[inline]
+        fn static_scene(&self) -> &StaticScene {
+            &self.static_scene
+        }
+
+        #[inline]
+        fn static_scene_mut(&mut self) -> &mut StaticScene {
+            &mut self.static_scene
+        }
+
+        #[inline]
+        fn ground_axes(&self) -> [usize; 2] {
+            self.static_scene.ground_axes()
+        }
+
+        #[inline]
+        fn acoustic_probe_worst_case_rays(&self) -> u32 {
+            if self.static_scene.has_non_box_thickness_materials() {
+                8
+            } else {
+                5
+            }
+        }
+
         #[inline(never)]
         fn step_and_sync_awake(&mut self, dt: f32, aosoa: &mut AoSoAWorld) {
             self.integration_parameters.dt = dt;
@@ -560,8 +1191,13 @@ pub mod backend_3d {
             self.pre_step_awake.extend(self.islands.active_bodies());
             for &handle in &self.pre_step_awake {
                 if let Some(rb) = self.bodies.get(handle) {
+                    if !rb.is_enabled() || rb.is_fixed() {
+                        continue;
+                    }
                     let entity_id = rb.user_data as u32;
-                    aosoa.snapshot_curr_to_prev_single(entity_id);
+                    if entity_id != u32::MAX {
+                        aosoa.snapshot_curr_to_prev_single(entity_id);
+                    }
                 }
             }
 
@@ -579,16 +1215,22 @@ pub mod backend_3d {
                 &mut self.soft_bodies,
                 &mut self.ccd_solver,
                 &(),
-                &(),
+                &self.collision_handler,
             );
             self.has_stepped = true;
 
             // 3. Pull solved poses for all post-step awake bodies (`O(N_awake)`)
             for handle in self.islands.active_bodies() {
                 if let Some(rb) = self.bodies.get(handle) {
+                    if !rb.is_enabled() || rb.is_fixed() {
+                        continue;
+                    }
                     let entity_id = rb.user_data as u32;
+                    if entity_id == u32::MAX {
+                        continue;
+                    }
                     let t = rb.translation();
-                    let r = rb.rotation().to_array(); // `[x, y, z, w]`
+                    let r = rb.rotation().to_array();
                     let lv = rb.linvel();
                     let speed_pad = (lv.length() * dt).min(2.5);
                     aosoa.write_awake_pose(entity_id, [t.x, t.y, t.z], r, speed_pad);
@@ -596,12 +1238,14 @@ pub mod backend_3d {
             }
 
             // 4. Sync final settled pose & zero `speed_pad` for bodies that transitioned awake -> sleeping
-            // during this step (they left `islands.active_bodies()` before step 3), and enqueue them
-            // in `just_slept` so `prev` pins to `curr` on the start of the next tick.
+            // during this step, and enqueue them in `just_slept` so `prev` pins to `curr` next tick.
             for &handle in &self.pre_step_awake {
                 if let Some(rb) = self.bodies.get(handle) {
-                    if rb.is_sleeping() {
+                    if rb.is_enabled() && rb.is_sleeping() {
                         let entity_id = rb.user_data as u32;
+                        if entity_id == u32::MAX {
+                            continue;
+                        }
                         let t = rb.translation();
                         let r = rb.rotation().to_array();
                         aosoa.write_awake_pose(entity_id, [t.x, t.y, t.z], r, 0.0);
@@ -622,40 +1266,8 @@ pub mod backend_3d {
             let handle = self.projectile_handles[slot];
             let entity_id = slot as u32;
 
-            let safe_origin = [
-                if origin[0].is_finite() {
-                    origin[0]
-                } else {
-                    0.0
-                },
-                if origin[1].is_finite() {
-                    origin[1]
-                } else {
-                    2.0
-                },
-                if origin[2].is_finite() {
-                    origin[2]
-                } else {
-                    0.0
-                },
-            ];
-            let safe_vel = [
-                if velocity[0].is_finite() {
-                    velocity[0]
-                } else {
-                    0.0
-                },
-                if velocity[1].is_finite() {
-                    velocity[1]
-                } else {
-                    0.0
-                },
-                if velocity[2].is_finite() {
-                    velocity[2]
-                } else {
-                    0.0
-                },
-            ];
+            let safe_origin = sanitize_vec3(origin, [0.0, 2.0, 0.0]);
+            let safe_vel = sanitize_vec3(velocity, [0.0; 3]);
 
             if let Some(rb) = self.bodies.get_mut(handle) {
                 rb.set_translation(
@@ -680,28 +1292,25 @@ pub mod backend_3d {
             dir_norm: [f32; 3],
             max_dist: f32,
         ) -> Option<AcousticRayHit> {
-            if !max_dist.is_finite() || max_dist <= 1.0e-4 {
-                return None;
-            }
-            let ray = Ray::new(
-                Vector::new(origin[0], origin[1], origin[2]),
-                Vector::new(dir_norm[0], dir_norm[1], dir_norm[2]),
-            );
+            self.static_scene
+                .cast_acoustic_ray_with_thickness(origin, dir_norm, max_dist, true)
+                .0
+        }
 
-            let (leaf_idx, toi) = self
-                .acoustic_bvh
-                .cast_ray(&ray, max_dist, |leaf_id, best| {
-                    let (min, max, _, _) = self.static_min_max[leaf_id as usize];
-                    ray_intersect_aabb_3d(origin, dir_norm, min, max, best)
-                })?;
-
-            let (_, _, absorption, is_enclosure_wall) = self.static_min_max[leaf_idx as usize];
-            Some(AcousticRayHit {
-                leaf_id: leaf_idx,
-                toi,
-                absorption,
-                is_enclosure_wall,
-            })
+        #[inline]
+        fn cast_acoustic_ray_with_thickness(
+            &self,
+            origin: [f32; 3],
+            dir_norm: [f32; 3],
+            max_dist: f32,
+            measure_thickness: bool,
+        ) -> (Option<AcousticRayHit>, u32) {
+            self.static_scene.cast_acoustic_ray_with_thickness(
+                origin,
+                dir_norm,
+                max_dist,
+                measure_thickness,
+            )
         }
 
         #[inline]
@@ -726,13 +1335,129 @@ pub mod backend_3d {
 // ============================================================================
 // 2D Feature Backend: `rapier2d 0.36.1` + `parry2d 0.31.1` (`--features dim2`)
 // ============================================================================
-#[cfg(feature = "dim2")]
+#[cfg(all(feature = "dim2", not(feature = "dim3")))]
 pub mod backend_2d {
     use super::*;
-    use parry2d::bounding_volume::Aabb;
-    use parry2d::partitioning::{Bvh, BvhBuildStrategy};
-    use parry2d::query::Ray;
+    use rapier2d::geometry::ContactPair;
+    use rapier2d::pipeline::EventHandler;
     use rapier2d::prelude::*;
+
+    struct ZeroAllocEventHandler2D {
+        queue: CollisionEventQueue,
+    }
+
+    impl ZeroAllocEventHandler2D {
+        fn new(cap: usize) -> Self {
+            Self {
+                queue: CollisionEventQueue::new(cap),
+            }
+        }
+    }
+
+    impl EventHandler for ZeroAllocEventHandler2D {
+        fn handle_collision_event(
+            &self,
+            bodies: &RigidBodySet,
+            colliders: &ColliderSet,
+            event: CollisionEvent,
+            contact_pair: Option<&ContactPair>,
+        ) {
+            let (started, h1, h2, flags) = match event {
+                CollisionEvent::Started(a, b, f) => (true, a, b, f),
+                CollisionEvent::Stopped(a, b, f) => (false, a, b, f),
+            };
+            let entity_of = |h: ColliderHandle| -> u32 {
+                colliders
+                    .get(h)
+                    .and_then(|c| c.parent())
+                    .and_then(|p| bodies.get(p))
+                    .map(|rb| {
+                        if rb.is_fixed() {
+                            GAME_NONE_ENTITY
+                        } else {
+                            rb.user_data as u32
+                        }
+                    })
+                    .unwrap_or(GAME_NONE_ENTITY)
+            };
+            let entity_a = entity_of(h1);
+            let entity_b = entity_of(h2);
+            if entity_a == GAME_NONE_ENTITY && entity_b == GAME_NONE_ENTITY {
+                return;
+            }
+
+            let mut contact_pos = [0.0f32; 3];
+            let mut impulse_mag = 0.0f32;
+            if let Some(cp) = contact_pair {
+                impulse_mag = cp.total_impulse_magnitude();
+                if let Some((_, contact)) = cp.find_deepest_contact() {
+                    if let Some(c1) = colliders.get(cp.collider1) {
+                        let wp = *c1.position() * contact.local_p1;
+                        contact_pos = [wp.x, wp.y, 0.0];
+                    }
+                }
+            } else if let (Some(c1), Some(c2)) = (colliders.get(h1), colliders.get(h2)) {
+                let p1 = c1.translation();
+                let p2 = c2.translation();
+                contact_pos = [0.5 * (p1.x + p2.x), 0.5 * (p1.y + p2.y), 0.0];
+            }
+
+            self.queue.push(PhysicsCollisionEvent {
+                started,
+                is_sensor: flags.contains(CollisionEventFlags::SENSOR),
+                entity_a,
+                entity_b,
+                contact_pos,
+                impulse_mag,
+            });
+        }
+
+        fn handle_contact_force_event(
+            &self,
+            _dt: Real,
+            _bodies: &RigidBodySet,
+            _colliders: &ColliderSet,
+            _contact_pair: &ContactPair,
+            _total_force_magnitude: Real,
+        ) {
+        }
+
+        fn handle_soft_body_tear_event(
+            &self,
+            _soft_bodies: &SoftBodySet,
+            _event: &SoftBodyTearEvent,
+        ) {
+        }
+    }
+
+    #[derive(Clone)]
+    struct PooledShape2D {
+        shape: SharedShape,
+        density: f32,
+        friction: f32,
+        restitution: f32,
+    }
+
+    fn build_dynamic_shape_2d(spec: &DynamicShapeSpec) -> PooledShape2D {
+        let hx = spec.half_extents[0].max(0.02);
+        let hy = spec.half_extents[1].max(0.02);
+        let shape = match spec.kind {
+            DYNAMIC_SHAPE_SPHERE => SharedShape::ball(hx),
+            DYNAMIC_SHAPE_BOX | DYNAMIC_SHAPE_CYLINDER => SharedShape::cuboid(hx, hy),
+            DYNAMIC_SHAPE_CAPSULE => SharedShape::capsule_y(hy, hx),
+            _ => SharedShape::ball(hx),
+        };
+        PooledShape2D {
+            shape,
+            density: if spec.density > 0.0 {
+                spec.density
+            } else {
+                1.0
+            },
+            friction: spec.friction.clamp(0.0, 2.0),
+            restitution: spec.restitution.clamp(0.0, 1.0),
+        }
+    }
 
     pub struct Rapier2DBackend {
         gravity: Vector,
@@ -747,15 +1472,18 @@ pub mod backend_2d {
         multibody_joints: MultibodyJointSet,
         soft_bodies: SoftBodySet,
         ccd_solver: CCDSolver,
+        collision_handler: ZeroAllocEventHandler2D,
         projectile_handles: [RigidBodyHandle; PROJECTILE_POOL_COUNT as usize],
         projectile_cursor: usize,
+        pool_handles: Vec<(RigidBodyHandle, ColliderHandle)>,
+        dynamic_shapes: Vec<PooledShape2D>,
+        static_collider_handles: Vec<Option<ColliderHandle>>,
+        wake_scratch: Vec<RigidBodyHandle>,
         total_dynamic: u32,
         has_stepped: bool,
         pre_step_awake: Vec<RigidBodyHandle>,
         just_slept: Vec<u32>,
-        /// Dedicated PLOC `parry2d::Bvh` indexing the horizontal XZ footprint of all 24 static slabs.
-        acoustic_bvh: Bvh,
-        static_min_max_3d: [([f32; 3], [f32; 3], f32, bool); STATIC_SCENE_BOX_COUNT],
+        static_scene: StaticScene,
     }
 
     impl Rapier2DBackend {
@@ -778,14 +1506,28 @@ pub mod backend_2d {
                 multibody_joints: MultibodyJointSet::new(),
                 soft_bodies: SoftBodySet::new(),
                 ccd_solver: CCDSolver::new(),
+                collision_handler: ZeroAllocEventHandler2D::new(GAME_EVENT_CAPACITY),
                 projectile_handles: [RigidBodyHandle::invalid(); PROJECTILE_POOL_COUNT as usize],
                 projectile_cursor: 0,
+                pool_handles: Vec::new(),
+                dynamic_shapes: Vec::new(),
+                static_collider_handles: Vec::new(),
+                wake_scratch: Vec::with_capacity(256),
                 total_dynamic: 0,
                 has_stepped: false,
                 pre_step_awake: Vec::new(),
                 just_slept: Vec::new(),
-                acoustic_bvh: Bvh::new(),
-                static_min_max_3d: [([0.0; 3], [0.0; 3], 0.5, false); STATIC_SCENE_BOX_COUNT],
+                static_scene: StaticScene::empty(),
+            }
+        }
+
+        #[inline]
+        fn wake_body_handle(&mut self, handle: RigidBodyHandle) {
+            if let Some(rb) = self.bodies.get_mut(handle) {
+                rb.wake_up(true);
+            }
+            if self.has_stepped {
+                self.islands.wake_up(&mut self.bodies, handle, true);
             }
         }
 
@@ -843,12 +1585,16 @@ pub mod backend_2d {
 
     #[inline(always)]
     fn rot2_to_quat(rot: &Rotation) -> [f32; 4] {
-        // Exact branchless unit-length half-angle conversion from unit complex `(re=cos a, im=sin a)`
-        // guaranteeing `z^2 + w^2 == 1` and canonical `w >= 0` with zero division singularity at `-pi`.
         let re = rot.re.clamp(-1.0, 1.0);
         let w = (0.5 * (1.0 + re)).sqrt();
         let z = (0.5 * (1.0 - re)).sqrt().copysign(rot.im);
         [0.0, 0.0, z, w]
+    }
+
+    #[inline(always)]
+    fn quat_to_rot2_angle(q: [f32; 4]) -> f32 {
+        let sq = sanitize_quat(q);
+        2.0 * sq[2].atan2(sq[3])
     }
 
     impl PhysicsBackend for Rapier2DBackend {
@@ -857,7 +1603,22 @@ pub mod backend_2d {
             static_boxes: &[StaticBoxColliderDesc; STATIC_SCENE_BOX_COUNT],
             aosoa: &mut AoSoAWorld,
         ) {
-            let cap = (TIER_A_RIGID_BODY_COUNT as usize) + STATIC_SCENE_BOX_COUNT + 32;
+            let scene = StaticScene::from_default_boxes(static_boxes);
+            self.init_static_scene_with_capacity(&scene, TIER_A_RIGID_BODY_COUNT as usize);
+            self.populate_stress_bodies(aosoa);
+        }
+
+        fn init_static_scene(&mut self, scene: &StaticScene) {
+            self.init_static_scene_with_capacity(scene, TIER_A_RIGID_BODY_COUNT as usize);
+        }
+
+        fn init_static_scene_with_capacity(
+            &mut self,
+            scene: &StaticScene,
+            dynamic_capacity: usize,
+        ) {
+            let dyn_cap = dynamic_capacity.min(TIER_A_RIGID_BODY_COUNT as usize);
+            let cap = dyn_cap + scene.shape_count() + 32;
             self.islands = IslandManager::new();
             self.broad_phase = BroadPhaseBvh::new();
             self.narrow_phase = NarrowPhase::new();
@@ -867,50 +1628,70 @@ pub mod backend_2d {
             self.multibody_joints = MultibodyJointSet::new();
             self.soft_bodies = SoftBodySet::new();
             self.ccd_solver = CCDSolver::new();
+            self.pool_handles.clear();
+            self.dynamic_shapes.clear();
+            self.collision_handler.queue.clear();
+            self.total_dynamic = 0;
 
             self.bodies = RigidBodySet::with_capacity(cap);
             self.colliders = ColliderSet::with_capacity(cap);
+            self.projectile_handles = [RigidBodyHandle::invalid(); PROJECTILE_POOL_COUNT as usize];
             self.projectile_cursor = 0;
             self.has_stepped = false;
             self.pre_step_awake.clear();
-            if self.pre_step_awake.capacity() < (TIER_A_RIGID_BODY_COUNT as usize) {
-                self.pre_step_awake
-                    .reserve_exact(TIER_A_RIGID_BODY_COUNT as usize);
+            if self.pre_step_awake.capacity() < dyn_cap {
+                self.pre_step_awake.reserve_exact(dyn_cap);
             }
             self.just_slept.clear();
-            if self.just_slept.capacity() < (TIER_A_RIGID_BODY_COUNT as usize) {
-                self.just_slept
-                    .reserve_exact(TIER_A_RIGID_BODY_COUNT as usize);
+            if self.just_slept.capacity() < dyn_cap {
+                self.just_slept.reserve_exact(dyn_cap);
             }
 
-            let fixed_root = self.bodies.insert(RigidBodyBuilder::fixed().build());
-            let mut aabbs_xz = Vec::with_capacity(STATIC_SCENE_BOX_COUNT);
-            for (i, sb) in static_boxes.iter().enumerate() {
-                let c = sb.center;
-                let h = sb.half_extents;
-                let min = [c[0] - h[0], c[1] - h[1], c[2] - h[2]];
-                let max = [c[0] + h[0], c[1] + h[1], c[2] + h[2]];
-                let is_wall = (sb.meta[0] - STATIC_MAT_OCCLUSION_WALL).abs() < 0.1;
-                self.static_min_max_3d[i] = (min, max, sb.meta[1], is_wall);
-                aabbs_xz.push(Aabb::new(
-                    Vector::new(min[0], min[2]),
-                    Vector::new(max[0], max[2]),
-                ));
+            self.static_scene = scene.clone();
+            self.static_collider_handles.clear();
+            self.static_collider_handles
+                .resize(scene.shape_count(), None);
 
-                // Register every static slab whose Z-interval intersects the 2D `Z = 0` plane
-                // (arena floor + left/right inner acoustic pillars at `x = ±22`).
-                if min[2] <= 0.0 && max[2] >= 0.0 {
-                    let col = ColliderBuilder::cuboid(h[0], h[1])
-                        .translation(Vector::new(c[0], c[1]))
-                        .friction(0.75)
-                        .restitution(0.20)
-                        .build();
-                    self.colliders
-                        .insert_with_parent(col, fixed_root, &mut self.bodies);
+            let fixed_root = self.bodies.insert(
+                RigidBodyBuilder::fixed()
+                    .user_data(u32::MAX as u128)
+                    .build(),
+            );
+
+            let is_dim2_scene = scene.is_dim2_scene();
+            for (idx, shape) in scene.shapes().iter().enumerate() {
+                let is_phys = (shape.flags & GCOL_SHAPE_FLAG_PHYS) != 0;
+                let is_sensor = (shape.flags & GCOL_SHAPE_FLAG_SENSOR) != 0;
+                if !is_phys && !is_sensor {
+                    continue;
                 }
+                // For legacy 3D-authored boxes running in dim2 build, register colliders whose
+                // Z-interval cuts the `Z = 0` plane so floor & pillars at `z = 0` interact identically.
+                if !is_dim2_scene && !(shape.aabb_min[2] <= 0.0 && shape.aabb_max[2] >= 0.0) {
+                    continue;
+                }
+                let mat = scene.material(shape.material_id);
+                let enabled = scene.is_shape_enabled(idx);
+                let mut builder = ColliderBuilder::new(shape.rapier_shape().clone())
+                    .position(shape.rapier_pose())
+                    .friction(mat.friction)
+                    .restitution(mat.restitution)
+                    .sensor(is_sensor)
+                    .enabled(enabled)
+                    .user_data(idx as u128);
+                if is_sensor {
+                    builder = builder.active_events(ActiveEvents::COLLISION_EVENTS);
+                }
+                let ch = self.colliders.insert_with_parent(
+                    builder.build(),
+                    fixed_root,
+                    &mut self.bodies,
+                );
+                self.static_collider_handles[idx] = Some(ch);
             }
-            self.acoustic_bvh = Bvh::from_leaves(BvhBuildStrategy::Ploc, &aabbs_xz);
+        }
 
+        fn populate_stress_bodies(&mut self, aosoa: &mut AoSoAWorld) {
             let proj_shape = SharedShape::ball(0.30);
             let ball_shape = SharedShape::ball(0.40);
             let box_shape = SharedShape::cuboid(0.40, 0.40);
@@ -948,8 +1729,6 @@ pub mod backend_2d {
                 );
             }
 
-            // Entities 64..2,000: `1,936` active awake bodies in a non-overlapping central 88x22 grid
-            // (`x in [-87..+87]`, `y >= 10.0` clear of the `y = 0..8` inner pillars).
             let awake_start = PROJECTILE_POOL_COUNT;
             let awake_end = PROJECTILE_POOL_COUNT + INITIAL_AWAKE_DYNAMIC_COUNT;
             for entity_id in awake_start..awake_end {
@@ -992,14 +1771,11 @@ pub mod backend_2d {
                 );
             }
 
-            // Entities 2,000..10,000: `8,000` island-sleeping bodies split across two non-overlapping
-            // elevated target banks (`x in [-195..-100.2]` and `[+100.2..+195]`, `80 cols x 50 rows`
-            // each, `1.2m` pitch for `0.8m` boxes, `y >= 2.5m` clear of floor & central awake drop zone).
             for entity_id in awake_end..TIER_A_RIGID_BODY_COUNT {
-                let local = entity_id - awake_end; // 0..8,000
+                let local = entity_id - awake_end;
                 let side_idx = local % 4_000;
                 let col = side_idx % 80;
-                let row = side_idx / 80; // 0..50
+                let row = side_idx / 80;
                 let px = if local < 4_000 {
                     -195.0 + (col as f32) * 1.2
                 } else {
@@ -1038,6 +1814,274 @@ pub mod backend_2d {
             self.total_dynamic = TIER_A_RIGID_BODY_COUNT;
         }
 
+        fn init_dynamic_body_pool(&mut self, body_capacity: u32, shapes: &[DynamicShapeSpec]) {
+            let cap = (body_capacity as usize).min(TIER_A_RIGID_BODY_COUNT as usize);
+            self.dynamic_shapes.clear();
+            let count = shapes.len().min(GAME_MAX_DYNAMIC_SHAPES);
+            if count == 0 {
+                self.dynamic_shapes.push(PooledShape2D {
+                    shape: SharedShape::ball(0.40),
+                    density: 1.0,
+                    friction: 0.55,
+                    restitution: 0.35,
+                });
+            } else {
+                self.dynamic_shapes.reserve(count);
+                for s in &shapes[..count] {
+                    self.dynamic_shapes.push(build_dynamic_shape_2d(s));
+                }
+            }
+
+            self.pool_handles.clear();
+            self.pool_handles.reserve(cap);
+            let default_entry = self.dynamic_shapes[0].clone();
+            for entity_id in 0..cap {
+                let parked = Vector::new(0.0, -500.0 - (entity_id as f32) * 2.0);
+                let rb = RigidBodyBuilder::dynamic()
+                    .translation(parked)
+                    .enabled(false)
+                    .sleeping(true)
+                    .user_data(entity_id as u128)
+                    .build();
+                let rb_h = self.bodies.insert(rb);
+                let col = ColliderBuilder::new(default_entry.shape.clone())
+                    .density(default_entry.density)
+                    .friction(default_entry.friction)
+                    .restitution(default_entry.restitution)
+                    .enabled(false)
+                    .build();
+                let col_h = self
+                    .colliders
+                    .insert_with_parent(col, rb_h, &mut self.bodies);
+                self.pool_handles.push((rb_h, col_h));
+            }
+            self.total_dynamic = cap as u32;
+        }
+
+        fn activate_pooled_body(
+            &mut self,
+            entity_id: u32,
+            shape_id: u16,
+            pos: [f32; 3],
+            quat: [f32; 4],
+            collision_events: bool,
+            sleeping: bool,
+        ) -> bool {
+            let Some(&(rb_h, col_h)) = self.pool_handles.get(entity_id as usize) else {
+                return false;
+            };
+            let s_idx = shape_id as usize;
+            if s_idx >= self.dynamic_shapes.len() {
+                return false;
+            }
+            let entry = &self.dynamic_shapes[s_idx];
+            if let Some(col) = self.colliders.get_mut(col_h) {
+                col.set_shape(entry.shape.clone());
+                col.set_density(entry.density);
+                col.set_friction(entry.friction);
+                col.set_restitution(entry.restitution);
+                col.set_active_events(if collision_events {
+                    ActiveEvents::COLLISION_EVENTS
+                } else {
+                    ActiveEvents::empty()
+                });
+                col.set_enabled(true);
+            }
+
+            let safe_p = sanitize_vec3(pos, [0.0, 2.0, 0.0]);
+            let angle = quat_to_rot2_angle(quat);
+            if let Some(rb) = self.bodies.get_mut(rb_h) {
+                rb.set_enabled(true);
+                rb.set_translation(Vector::new(safe_p[0], safe_p[1]), !sleeping);
+                rb.set_rotation(Rotation::from_angle(angle), !sleeping);
+                rb.set_linvel(Vector::ZERO, false);
+                rb.set_angvel(0.0, false);
+                rb.reset_forces(false);
+                rb.reset_torques(false);
+                if sleeping {
+                    rb.sleep();
+                } else {
+                    rb.wake_up(true);
+                }
+            }
+            true
+        }
+
+        fn deactivate_pooled_body(&mut self, entity_id: u32) -> bool {
+            let Some(&(rb_h, col_h)) = self.pool_handles.get(entity_id as usize) else {
+                return false;
+            };
+            if let Some(col) = self.colliders.get_mut(col_h) {
+                col.set_active_events(ActiveEvents::empty());
+                col.set_enabled(false);
+            }
+            if let Some(rb) = self.bodies.get_mut(rb_h) {
+                rb.set_linvel(Vector::ZERO, false);
+                rb.set_angvel(0.0, false);
+                rb.reset_forces(false);
+                rb.reset_torques(false);
+                rb.set_translation(Vector::new(0.0, -500.0 - (entity_id as f32) * 2.0), false);
+                rb.sleep();
+                rb.set_enabled(false);
+            }
+            true
+        }
+
+        fn teleport_pooled_body(
+            &mut self,
+            entity_id: u32,
+            pos: [f32; 3],
+            quat: [f32; 4],
+            wake: bool,
+        ) -> bool {
+            let Some(&(rb_h, _)) = self.pool_handles.get(entity_id as usize) else {
+                return false;
+            };
+            let safe_p = sanitize_vec3(pos, [0.0, 2.0, 0.0]);
+            let angle = quat_to_rot2_angle(quat);
+            if let Some(rb) = self.bodies.get_mut(rb_h) {
+                rb.set_translation(Vector::new(safe_p[0], safe_p[1]), wake);
+                rb.set_rotation(Rotation::from_angle(angle), wake);
+                if wake {
+                    rb.wake_up(true);
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        fn set_body_velocity(
+            &mut self,
+            entity_id: u32,
+            linvel: Option<[f32; 3]>,
+            angvel: Option<[f32; 3]>,
+        ) -> bool {
+            let Some(&(rb_h, _)) = self.pool_handles.get(entity_id as usize) else {
+                return false;
+            };
+            let Some(rb) = self.bodies.get_mut(rb_h) else {
+                return false;
+            };
+            if let Some(lv) = linvel {
+                let sv = sanitize_vec3(lv, [0.0; 3]);
+                rb.set_linvel(Vector::new(sv[0], sv[1]), true);
+            }
+            if let Some(av) = angvel {
+                let sa = sanitize_vec3(av, [0.0; 3]);
+                rb.set_angvel(sa[2], true);
+            }
+            true
+        }
+
+        fn apply_body_impulse(
+            &mut self,
+            entity_id: u32,
+            impulse: [f32; 3],
+            point: Option<[f32; 3]>,
+        ) -> bool {
+            let Some(&(rb_h, _)) = self.pool_handles.get(entity_id as usize) else {
+                return false;
+            };
+            let Some(rb) = self.bodies.get_mut(rb_h) else {
+                return false;
+            };
+            let si = sanitize_vec3(impulse, [0.0; 3]);
+            let imp = Vector::new(si[0], si[1]);
+            if let Some(pt) = point {
+                let sp = sanitize_vec3(pt, [0.0; 3]);
+                rb.apply_impulse_at_point(imp, Vector::new(sp[0], sp[1]), true);
+            } else {
+                rb.apply_impulse(imp, true);
+            }
+            true
+        }
+
+        fn set_gravity(&mut self, gravity: [f32; 3]) {
+            let sg = sanitize_vec3(gravity, [0.0, -9.81, 0.0]);
+            self.gravity = Vector::new(sg[0], sg[1]);
+        }
+
+        fn drain_collision_events(&mut self, out: &mut Vec<PhysicsCollisionEvent>) -> u32 {
+            self.collision_handler.queue.drain_into(out)
+        }
+
+        fn set_static_group_enabled(&mut self, group_id: u16, enabled: bool, gain_q8: u8) -> bool {
+            let changed = self
+                .static_scene
+                .set_group_state(group_id, enabled, gain_q8);
+            if group_id == 0 {
+                return false;
+            }
+            self.wake_scratch.clear();
+            let shape_count = self.static_scene.shape_count();
+            for idx in 0..shape_count {
+                let s = &self.static_scene.shapes()[idx];
+                if s.group_id != group_id {
+                    continue;
+                }
+                let Some(ch) = self.static_collider_handles.get(idx).copied().flatten() else {
+                    continue;
+                };
+                if !enabled {
+                    for cp in self.narrow_phase.contact_pairs_with(ch) {
+                        for h in [cp.collider1, cp.collider2] {
+                            if h == ch {
+                                continue;
+                            }
+                            if let Some(col) = self.colliders.get(h) {
+                                if let Some(parent) = col.parent() {
+                                    if let Some(rb) = self.bodies.get(parent) {
+                                        if rb.is_dynamic() && rb.is_sleeping() {
+                                            self.wake_scratch.push(parent);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(col) = self.colliders.get_mut(ch) {
+                    col.set_enabled(enabled);
+                }
+            }
+            for i in 0..self.wake_scratch.len() {
+                let h = self.wake_scratch[i];
+                self.wake_body_handle(h);
+            }
+            self.wake_scratch.clear();
+            changed
+        }
+
+        #[inline]
+        fn static_scene(&self) -> &StaticScene {
+            &self.static_scene
+        }
+
+        #[inline]
+        fn static_scene_mut(&mut self) -> &mut StaticScene {
+            &mut self.static_scene
+        }
+
+        #[inline]
+        fn ground_axes(&self) -> [usize; 2] {
+            self.static_scene.ground_axes()
+        }
+
+        #[inline]
+        fn acoustic_probe_worst_case_rays(&self) -> u32 {
+            let base = if self.static_scene.ground_axes()[1] == 1 {
+                3
+            } else {
+                5
+            };
+            if self.static_scene.has_non_box_thickness_materials() {
+                base + 3
+            } else {
+                base
+            }
+        }
+
         #[inline(never)]
         fn step_and_sync_awake(&mut self, dt: f32, aosoa: &mut AoSoAWorld) {
             self.integration_parameters.dt = dt;
@@ -1048,7 +2092,13 @@ pub mod backend_2d {
             self.pre_step_awake.extend(self.islands.active_bodies());
             for &handle in &self.pre_step_awake {
                 if let Some(rb) = self.bodies.get(handle) {
-                    aosoa.snapshot_curr_to_prev_single(rb.user_data as u32);
+                    if !rb.is_enabled() || rb.is_fixed() {
+                        continue;
+                    }
+                    let entity_id = rb.user_data as u32;
+                    if entity_id != u32::MAX {
+                        aosoa.snapshot_curr_to_prev_single(entity_id);
+                    }
                 }
             }
             self.physics_pipeline.step(
@@ -1064,12 +2114,18 @@ pub mod backend_2d {
                 &mut self.soft_bodies,
                 &mut self.ccd_solver,
                 &(),
-                &(),
+                &self.collision_handler,
             );
             self.has_stepped = true;
             for handle in self.islands.active_bodies() {
                 if let Some(rb) = self.bodies.get(handle) {
+                    if !rb.is_enabled() || rb.is_fixed() {
+                        continue;
+                    }
                     let entity_id = rb.user_data as u32;
+                    if entity_id == u32::MAX {
+                        continue;
+                    }
                     let t = rb.translation();
                     let q = rot2_to_quat(rb.rotation());
                     let speed_pad = (rb.linvel().length() * dt).min(2.5);
@@ -1078,8 +2134,11 @@ pub mod backend_2d {
             }
             for &handle in &self.pre_step_awake {
                 if let Some(rb) = self.bodies.get(handle) {
-                    if rb.is_sleeping() {
+                    if rb.is_enabled() && rb.is_sleeping() {
                         let entity_id = rb.user_data as u32;
+                        if entity_id == u32::MAX {
+                            continue;
+                        }
                         let t = rb.translation();
                         let q = rot2_to_quat(rb.rotation());
                         aosoa.write_awake_pose(entity_id, [t.x, t.y, 0.0], q, 0.0);
@@ -1100,54 +2159,23 @@ pub mod backend_2d {
             let handle = self.projectile_handles[slot];
             let entity_id = slot as u32;
 
-            let safe_origin = [
-                if origin[0].is_finite() {
-                    origin[0]
-                } else {
-                    0.0
-                },
-                if origin[1].is_finite() {
-                    origin[1]
-                } else {
-                    2.0
-                },
-                if origin[2].is_finite() {
-                    origin[2]
-                } else {
-                    0.0
-                },
-            ];
-            let safe_vel = [
-                if velocity[0].is_finite() {
-                    velocity[0]
-                } else {
-                    0.0
-                },
-                if velocity[1].is_finite() {
-                    velocity[1]
-                } else {
-                    0.0
-                },
-                if velocity[2].is_finite() {
-                    velocity[2]
-                } else {
-                    0.0
-                },
-            ];
+            let safe_origin = sanitize_vec3(origin, [0.0, 2.0, 0.0]);
+            let safe_vel = sanitize_vec3(velocity, [0.0; 3]);
 
-            // Project 3D camera aim velocity onto the active 2D XY plane without losing forward
-            // speed along `-Z` AND without a sign-flip discontinuity around `yaw == 0`:
-            // across the entire forward ±45° cone (`|vz| > |vx|`), `-Z` maps smoothly to `+X`,
-            // while lateral/pure-XY shots (`|vx| >= |vz|`) preserve `vx`'s sign verbatim.
-            let horiz_speed = (safe_vel[0] * safe_vel[0] + safe_vel[2] * safe_vel[2]).sqrt();
-            let vx2 = if safe_vel[0].abs() >= safe_vel[2].abs() {
-                horiz_speed.copysign(safe_vel[0])
+            // When running an authored DIM2 XY scene, use XY coordinates verbatim;
+            // on the legacy 3D-authored arena in dim2 builds, project -Z forward aim onto +X.
+            let (vx2, vy2, spawn_y) = if self.static_scene.is_dim2_scene() {
+                (safe_vel[0], safe_vel[1], safe_origin[1])
             } else {
-                horiz_speed.copysign(-safe_vel[2])
+                let horiz_speed = (safe_vel[0] * safe_vel[0] + safe_vel[2] * safe_vel[2]).sqrt();
+                let vx = if safe_vel[0].abs() >= safe_vel[2].abs() {
+                    horiz_speed.copysign(safe_vel[0])
+                } else {
+                    horiz_speed.copysign(-safe_vel[2])
+                };
+                (vx, safe_vel[1], safe_origin[1].max(0.5))
             };
-            let vy2 = safe_vel[1];
             let spawn_x = safe_origin[0];
-            let spawn_y = safe_origin[1].max(0.5);
 
             if let Some(rb) = self.bodies.get_mut(handle) {
                 rb.set_translation(Vector::new(spawn_x, spawn_y), true);
@@ -1167,57 +2195,32 @@ pub mod backend_2d {
             entity_id
         }
 
+        #[inline]
         fn cast_acoustic_ray(
             &self,
             origin: [f32; 3],
             dir_norm: [f32; 3],
             max_dist: f32,
         ) -> Option<AcousticRayHit> {
-            if !max_dist.is_finite() || max_dist <= 1.0e-4 {
-                return None;
-            }
-            let dxz_sq = dir_norm[0] * dir_norm[0] + dir_norm[2] * dir_norm[2];
-            if dxz_sq > 1.0e-12 {
-                // Unnormalized XZ direction preserves exact 3D `t` parameterization along the ray
-                // while accelerating candidate slab lookup via the `parry2d` PLOC BVH.
-                let ray_2d = Ray::new(
-                    Vector::new(origin[0], origin[2]),
-                    Vector::new(dir_norm[0], dir_norm[2]),
-                );
-                let (leaf_idx, toi) =
-                    self.acoustic_bvh
-                        .cast_ray(&ray_2d, max_dist, |leaf_id, best| {
-                            let (min, max, _, _) = self.static_min_max_3d[leaf_id as usize];
-                            ray_intersect_aabb_3d(origin, dir_norm, min, max, best)
-                        })?;
-                let (_, _, absorption, is_enclosure_wall) =
-                    self.static_min_max_3d[leaf_idx as usize];
-                Some(AcousticRayHit {
-                    leaf_id: leaf_idx,
-                    toi,
-                    absorption,
-                    is_enclosure_wall,
-                })
-            } else {
-                let pt = Vector::new(origin[0], origin[2]);
-                let query = Aabb::new(pt, pt);
-                let mut best_toi = max_dist;
-                let mut hit: Option<AcousticRayHit> = None;
-                for leaf_id in self.acoustic_bvh.intersect_aabb(&query) {
-                    let (min, max, absorption, is_enclosure_wall) =
-                        self.static_min_max_3d[leaf_id as usize];
-                    if let Some(toi) = ray_intersect_aabb_3d(origin, dir_norm, min, max, best_toi) {
-                        best_toi = toi;
-                        hit = Some(AcousticRayHit {
-                            leaf_id,
-                            toi,
-                            absorption,
-                            is_enclosure_wall,
-                        });
-                    }
-                }
-                hit
-            }
+            self.static_scene
+                .cast_acoustic_ray_with_thickness(origin, dir_norm, max_dist, true)
+                .0
+        }
+
+        #[inline]
+        fn cast_acoustic_ray_with_thickness(
+            &self,
+            origin: [f32; 3],
+            dir_norm: [f32; 3],
+            max_dist: f32,
+            measure_thickness: bool,
+        ) -> (Option<AcousticRayHit>, u32) {
+            self.static_scene.cast_acoustic_ray_with_thickness(
+                origin,
+                dir_norm,
+                max_dist,
+                measure_thickness,
+            )
         }
 
         #[inline]

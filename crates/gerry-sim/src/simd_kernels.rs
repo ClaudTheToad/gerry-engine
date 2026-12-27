@@ -9,7 +9,7 @@
 //!   zero `relaxed_*` opcodes leak into Rapier3D, Parry3D, or Tier-B physics.
 
 use crate::aosoa::{
-    AoSoAWorld, KinematicsTransformChunk4, SpatialBoundsChunk4, WORLD_COHORT_BUCKETS,
+    AoSoAWorld, KinematicsTransformChunk4, NavChunk4, SpatialBoundsChunk4, WORLD_COHORT_BUCKETS,
     WORLD_MAX_CHUNKS4,
 };
 use crate::arena::FrameBumpArena;
@@ -186,6 +186,7 @@ static LANE_MASK4_LUT: LaneMaskLut = LaneMaskLut([
 // ============================================================================
 
 #[cfg(target_arch = "wasm32")]
+#[allow(dead_code)]
 mod simd4 {
     use super::LANE_MASK4_LUT;
     use core::arch::wasm32::*;
@@ -296,6 +297,116 @@ mod simd4 {
         i32x4_bitmask(mask)
     }
 
+    #[inline(always)]
+    pub fn div(a: F32x4, b: F32x4) -> F32x4 {
+        f32x4_div(a, b)
+    }
+
+    /// Strict IEEE-754 lane-wise min (NEVER `f32x4_pmin`, preventing relaxed-simd rewrite).
+    #[inline(always)]
+    pub fn min(a: F32x4, b: F32x4) -> F32x4 {
+        f32x4_min(a, b)
+    }
+
+    /// Strict IEEE-754 lane-wise max (NEVER `f32x4_pmax`, preventing relaxed-simd rewrite).
+    #[inline(always)]
+    pub fn max(a: F32x4, b: F32x4) -> F32x4 {
+        f32x4_max(a, b)
+    }
+
+    #[inline(always)]
+    pub fn bitmask(mask: F32x4) -> u8 {
+        i32x4_bitmask(mask)
+    }
+
+    #[inline(always)]
+    pub fn and_not(keep: F32x4, clear_mask: F32x4) -> F32x4 {
+        v128_andnot(keep, clear_mask)
+    }
+
+    #[inline(always)]
+    pub fn hsum(a: F32x4) -> f32 {
+        (f32x4_extract_lane::<0>(a) + f32x4_extract_lane::<1>(a))
+            + (f32x4_extract_lane::<2>(a) + f32x4_extract_lane::<3>(a))
+    }
+
+    /// Loads 4 packed `(x16 | z16 << 16)` positions and unpacks them to `(F32x4, F32x4)`.
+    ///
+    /// # Safety
+    /// `ptr` must be valid to read 16 bytes (4 contiguous `u32` words).
+    #[inline(always)]
+    pub unsafe fn load_packed_xz(
+        ptr: *const u32,
+        inv_scale: F32x4,
+        off_x: F32x4,
+        off_z: F32x4,
+    ) -> (F32x4, F32x4) {
+        let v = unsafe { v128_load(ptr as *const v128) };
+        let xi = v128_and(v, u32x4_splat(0xFFFF));
+        let zi = u32x4_shr(v, 16);
+        let xf = f32x4_convert_u32x4(xi);
+        let zf = f32x4_convert_u32x4(zi);
+        (
+            add(mul(xf, inv_scale), off_x),
+            add(mul(zf, inv_scale), off_z),
+        )
+    }
+
+    pub type U16x8 = v128;
+
+    #[inline(always)]
+    pub fn u16x8_splat(val: u16) -> U16x8 {
+        core::arch::wasm32::u16x8_splat(val)
+    }
+
+    #[inline(always)]
+    pub unsafe fn u16x8_load_unaligned(ptr: *const u16) -> U16x8 {
+        unsafe { v128_load(ptr as *const v128) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn u16x8_load_u8_zero_ext(ptr: *const u8) -> U16x8 {
+        unsafe { u16x8_extend_low_u8x16(v128_load64_zero(ptr as *const u64)) }
+    }
+
+    #[inline(always)]
+    pub fn u16x8_min(a: U16x8, b: U16x8) -> U16x8 {
+        core::arch::wasm32::u16x8_min(a, b)
+    }
+
+    #[inline(always)]
+    pub fn u16x8_eq(a: U16x8, b: U16x8) -> U16x8 {
+        core::arch::wasm32::u16x8_eq(a, b)
+    }
+
+    #[inline(always)]
+    pub fn u16x8_lt(a: U16x8, b: U16x8) -> U16x8 {
+        core::arch::wasm32::u16x8_lt(a, b)
+    }
+
+    #[inline(always)]
+    pub fn u16x8_or(a: U16x8, b: U16x8) -> U16x8 {
+        v128_or(a, b)
+    }
+
+    #[inline(always)]
+    pub fn u16x8_and(a: U16x8, b: U16x8) -> U16x8 {
+        v128_and(a, b)
+    }
+
+    #[inline(always)]
+    pub fn u16x8_bitselect(mask: U16x8, if_true: U16x8, if_false: U16x8) -> U16x8 {
+        v128_bitselect(if_true, if_false, mask)
+    }
+
+    #[inline(always)]
+    pub unsafe fn u16x8_store_low_bytes(out_ptr: *mut u8, v: U16x8) {
+        let packed = u8x16_narrow_i16x8(v, v);
+        unsafe {
+            v128_store64_lane::<0>(packed, out_ptr as *mut u64);
+        }
+    }
+
     /// 4x4 `f32x4` register transpose (AoSoA `[X0..3], [Y0..3], [Z0..3], [W0..3]` -> 4 AoS `vec4`s).
     #[inline(always)]
     pub fn transpose4x4(c0: F32x4, c1: F32x4, c2: F32x4, c3: F32x4) -> [F32x4; 4] {
@@ -313,6 +424,7 @@ mod simd4 {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 mod simd4 {
     use super::LANE_MASK4_LUT;
     use core::arch::x86_64::*;
@@ -408,6 +520,130 @@ mod simd4 {
     }
 
     #[inline(always)]
+    pub fn div(a: F32x4, b: F32x4) -> F32x4 {
+        unsafe { _mm_div_ps(a, b) }
+    }
+
+    #[inline(always)]
+    pub fn min(a: F32x4, b: F32x4) -> F32x4 {
+        unsafe { _mm_min_ps(a, b) }
+    }
+
+    #[inline(always)]
+    pub fn max(a: F32x4, b: F32x4) -> F32x4 {
+        unsafe { _mm_max_ps(a, b) }
+    }
+
+    #[inline(always)]
+    pub fn bitmask(mask: F32x4) -> u8 {
+        movemask4(mask)
+    }
+
+    #[inline(always)]
+    pub fn and_not(keep: F32x4, clear_mask: F32x4) -> F32x4 {
+        unsafe { _mm_andnot_ps(clear_mask, keep) }
+    }
+
+    #[inline(always)]
+    pub fn hsum(a: F32x4) -> f32 {
+        let mut tmp = [0.0f32; 4];
+        store(&mut tmp, a);
+        (tmp[0] + tmp[1]) + (tmp[2] + tmp[3])
+    }
+
+    #[inline(always)]
+    pub unsafe fn load_packed_xz(
+        ptr: *const u32,
+        inv_scale: F32x4,
+        off_x: F32x4,
+        off_z: F32x4,
+    ) -> (F32x4, F32x4) {
+        unsafe {
+            let v = _mm_loadu_si128(ptr as *const __m128i);
+            let mask16 = _mm_set1_epi32(0xFFFF);
+            let xi = _mm_and_si128(v, mask16);
+            let zi = _mm_srli_epi32(v, 16);
+            let xf = _mm_cvtepi32_ps(xi);
+            let zf = _mm_cvtepi32_ps(zi);
+            (
+                add(mul(xf, inv_scale), off_x),
+                add(mul(zf, inv_scale), off_z),
+            )
+        }
+    }
+
+    pub type U16x8 = __m128i;
+
+    #[inline(always)]
+    pub fn u16x8_splat(val: u16) -> U16x8 {
+        unsafe { _mm_set1_epi16(val as i16) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn u16x8_load_unaligned(ptr: *const u16) -> U16x8 {
+        unsafe { _mm_loadu_si128(ptr as *const __m128i) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn u16x8_load_u8_zero_ext(ptr: *const u8) -> U16x8 {
+        unsafe {
+            let v = _mm_loadl_epi64(ptr as *const __m128i);
+            _mm_unpacklo_epi8(v, _mm_setzero_si128())
+        }
+    }
+
+    #[inline(always)]
+    pub fn u16x8_min(a: U16x8, b: U16x8) -> U16x8 {
+        unsafe {
+            let bias = _mm_set1_epi16(i16::MIN);
+            let sa = _mm_xor_si128(a, bias);
+            let sb = _mm_xor_si128(b, bias);
+            _mm_xor_si128(_mm_min_epi16(sa, sb), bias)
+        }
+    }
+
+    #[inline(always)]
+    pub fn u16x8_eq(a: U16x8, b: U16x8) -> U16x8 {
+        unsafe { _mm_cmpeq_epi16(a, b) }
+    }
+
+    #[inline(always)]
+    pub fn u16x8_lt(a: U16x8, b: U16x8) -> U16x8 {
+        unsafe {
+            let bias = _mm_set1_epi16(i16::MIN);
+            _mm_cmplt_epi16(_mm_xor_si128(a, bias), _mm_xor_si128(b, bias))
+        }
+    }
+
+    #[inline(always)]
+    pub fn u16x8_or(a: U16x8, b: U16x8) -> U16x8 {
+        unsafe { _mm_or_si128(a, b) }
+    }
+
+    #[inline(always)]
+    pub fn u16x8_and(a: U16x8, b: U16x8) -> U16x8 {
+        unsafe { _mm_and_si128(a, b) }
+    }
+
+    #[inline(always)]
+    pub fn u16x8_bitselect(mask: U16x8, if_true: U16x8, if_false: U16x8) -> U16x8 {
+        unsafe {
+            _mm_or_si128(
+                _mm_and_si128(mask, if_true),
+                _mm_andnot_si128(mask, if_false),
+            )
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn u16x8_store_low_bytes(out_ptr: *mut u8, v: U16x8) {
+        unsafe {
+            let packed = _mm_packus_epi16(v, v);
+            _mm_storel_epi64(out_ptr as *mut __m128i, packed);
+        }
+    }
+
+    #[inline(always)]
     pub fn transpose4x4(mut r0: F32x4, mut r1: F32x4, mut r2: F32x4, mut r3: F32x4) -> [F32x4; 4] {
         unsafe {
             _MM_TRANSPOSE4_PS(&mut r0, &mut r1, &mut r2, &mut r3);
@@ -417,6 +653,7 @@ mod simd4 {
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_arch = "x86_64")))]
+#[allow(dead_code)]
 mod simd4 {
     use super::LANE_MASK4_LUT;
     pub type F32x4 = [f32; 4];
@@ -545,6 +782,144 @@ mod simd4 {
             | (((mask[3].to_bits() >> 31) as u8) << 3)
     }
     #[inline(always)]
+    pub fn div(a: F32x4, b: F32x4) -> F32x4 {
+        [a[0] / b[0], a[1] / b[1], a[2] / b[2], a[3] / b[3]]
+    }
+    #[inline(always)]
+    pub fn min(a: F32x4, b: F32x4) -> F32x4 {
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].min(b[2]),
+            a[3].min(b[3]),
+        ]
+    }
+    #[inline(always)]
+    pub fn max(a: F32x4, b: F32x4) -> F32x4 {
+        [
+            a[0].max(b[0]),
+            a[1].max(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]
+    }
+    #[inline(always)]
+    pub fn bitmask(mask: F32x4) -> u8 {
+        movemask4(mask)
+    }
+    #[inline(always)]
+    pub fn and_not(keep: F32x4, clear_mask: F32x4) -> F32x4 {
+        [
+            f32::from_bits(keep[0].to_bits() & !clear_mask[0].to_bits()),
+            f32::from_bits(keep[1].to_bits() & !clear_mask[1].to_bits()),
+            f32::from_bits(keep[2].to_bits() & !clear_mask[2].to_bits()),
+            f32::from_bits(keep[3].to_bits() & !clear_mask[3].to_bits()),
+        ]
+    }
+    #[inline(always)]
+    pub fn hsum(a: F32x4) -> f32 {
+        (a[0] + a[1]) + (a[2] + a[3])
+    }
+    #[inline(always)]
+    pub unsafe fn load_packed_xz(
+        ptr: *const u32,
+        inv_scale: F32x4,
+        off_x: F32x4,
+        off_z: F32x4,
+    ) -> (F32x4, F32x4) {
+        let mut x = [0.0f32; 4];
+        let mut z = [0.0f32; 4];
+        for i in 0..4 {
+            let v = unsafe { *ptr.add(i) };
+            x[i] = (v & 0xFFFF) as f32;
+            z[i] = (v >> 16) as f32;
+        }
+        (add(mul(x, inv_scale), off_x), add(mul(z, inv_scale), off_z))
+    }
+
+    pub type U16x8 = [u16; 8];
+
+    #[inline(always)]
+    pub fn u16x8_splat(val: u16) -> U16x8 {
+        [val; 8]
+    }
+    #[inline(always)]
+    pub unsafe fn u16x8_load_unaligned(ptr: *const u16) -> U16x8 {
+        let mut out = [0u16; 8];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = unsafe { *ptr.add(i) };
+        }
+        out
+    }
+    #[inline(always)]
+    pub unsafe fn u16x8_load_u8_zero_ext(ptr: *const u8) -> U16x8 {
+        let mut out = [0u16; 8];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = unsafe { *ptr.add(i) } as u16;
+        }
+        out
+    }
+    #[inline(always)]
+    pub fn u16x8_min(a: U16x8, b: U16x8) -> U16x8 {
+        let mut out = [0u16; 8];
+        for i in 0..8 {
+            out[i] = a[i].min(b[i]);
+        }
+        out
+    }
+    #[inline(always)]
+    pub fn u16x8_eq(a: U16x8, b: U16x8) -> U16x8 {
+        let mut out = [0u16; 8];
+        for i in 0..8 {
+            out[i] = if a[i] == b[i] { u16::MAX } else { 0 };
+        }
+        out
+    }
+    #[inline(always)]
+    pub fn u16x8_lt(a: U16x8, b: U16x8) -> U16x8 {
+        let mut out = [0u16; 8];
+        for i in 0..8 {
+            out[i] = if a[i] < b[i] { u16::MAX } else { 0 };
+        }
+        out
+    }
+    #[inline(always)]
+    pub fn u16x8_or(a: U16x8, b: U16x8) -> U16x8 {
+        let mut out = [0u16; 8];
+        for i in 0..8 {
+            out[i] = a[i] | b[i];
+        }
+        out
+    }
+    #[inline(always)]
+    pub fn u16x8_and(a: U16x8, b: U16x8) -> U16x8 {
+        let mut out = [0u16; 8];
+        for i in 0..8 {
+            out[i] = a[i] & b[i];
+        }
+        out
+    }
+    #[inline(always)]
+    pub fn u16x8_bitselect(mask: U16x8, if_true: U16x8, if_false: U16x8) -> U16x8 {
+        let mut out = [0u16; 8];
+        for i in 0..8 {
+            out[i] = if mask[i] != 0 {
+                if_true[i]
+            } else {
+                if_false[i]
+            };
+        }
+        out
+    }
+    #[inline(always)]
+    pub unsafe fn u16x8_store_low_bytes(out_ptr: *mut u8, v: U16x8) {
+        for (i, &val) in v.iter().enumerate() {
+            unsafe {
+                *out_ptr.add(i) = val as u8;
+            }
+        }
+    }
+    #[inline(always)]
     pub fn transpose4x4(c0: F32x4, c1: F32x4, c2: F32x4, c3: F32x4) -> [F32x4; 4] {
         [
             [c0[0], c1[0], c2[0], c3[0]],
@@ -564,6 +939,19 @@ mod simd4 {
 /// Marked `#[inline(never)]` so `sim_step_frame` stays modular for fast Wasm JIT tier-up.
 #[inline(never)]
 pub fn step_tier_b_entities_simd(world: &mut AoSoAWorld, dt: f32) {
+    step_tier_b_entities_inner(world, dt, true);
+}
+
+/// Integrates Tier-B AoSoA entities when navigation steering/avoidance drives `mask_tier_b_crowd`
+/// velocities directly (disables the demo centripetal swirl on crowd entities while keeping
+/// ballistic shard physics and strict IEEE-754 determinism identical).
+#[inline(never)]
+pub fn step_tier_b_nav_entities_simd(world: &mut AoSoAWorld, dt: f32) {
+    step_tier_b_entities_inner(world, dt, false);
+}
+
+#[inline(always)]
+fn step_tier_b_entities_inner(world: &mut AoSoAWorld, dt: f32, orbit_swirl: bool) {
     if !dt.is_finite() || dt <= 0.0 {
         return;
     }
@@ -601,8 +989,14 @@ pub fn step_tier_b_entities_simd(world: &mut AoSoAWorld, dt: f32) {
             let old_vx = simd4::load(&m.vel_x);
             let vy = simd4::load(&m.vel_y);
             let old_vz = simd4::load(&m.vel_z);
-            let vx = simd4::add(old_vx, simd4::mul(px, swirl_k));
-            let vz = simd4::add(old_vz, simd4::mul(pz, swirl_k));
+            let (vx, vz) = if orbit_swirl {
+                (
+                    simd4::add(old_vx, simd4::mul(px, swirl_k)),
+                    simd4::add(old_vz, simd4::mul(pz, swirl_k)),
+                )
+            } else {
+                (old_vx, old_vz)
+            };
 
             let nx = simd4::add(px, simd4::mul(vx, dt_v));
             let ny = simd4::add(py, simd4::mul(vy, dt_v));
@@ -1113,4 +1507,509 @@ unsafe fn cull_and_compact_visible_instances_inner(
     }
 
     (total_visible, active_buckets as u32)
+}
+
+// ============================================================================
+// 3. DETERMINISTIC IEEE-754 NAVIGATION SIMD128 KERNELS (0 relaxed-simd!)
+// ============================================================================
+
+/// Selects up to `max_agents` near-field crowd agents within `radius_sq` of `focus` using
+/// strict IEEE-754 `simd4` comparisons and `bitmask`, storing packed `(chunk_idx | mask << 16)`
+/// entries in `out_near`. Returns `(chunks_written, selected_agents)`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn nav_select_near_simd(
+    world: &AoSoAWorld,
+    agents: &[NavChunk4; WORLD_MAX_CHUNKS4],
+    focus: [f32; 2],
+    radius_sq: f32,
+    ground_axes: [usize; 2],
+    max_agents: usize,
+    out_near: &mut [u32],
+) -> (usize, u32) {
+    if max_agents == 0 || out_near.is_empty() || !radius_sq.is_finite() || radius_sq <= 0.0 {
+        return (0, 0);
+    }
+    let fx = simd4::splat(focus[0]);
+    let fz = simd4::splat(focus[1]);
+    let r2v = simd4::splat(radius_sq);
+    let use_xy = ground_axes[1] == 1;
+    let bounds = &world.bounds;
+
+    let mut chunk_count = 0usize;
+    let mut total_agents = 0usize;
+
+    world
+        .mask_tier_b_crowd
+        .for_each_chunk4(|chunk_idx, active_mask| {
+            if chunk_idx >= WORLD_MAX_CHUNKS4
+                || chunk_count >= out_near.len()
+                || total_agents >= max_agents
+            {
+                return;
+            }
+            let enabled = agents[chunk_idx].enabled_mask() & active_mask;
+            if enabled == 0 {
+                return;
+            }
+            let b = &bounds[chunk_idx];
+            let px = simd4::load(&b.curr_px);
+            let pz = if use_xy {
+                simd4::load(&b.curr_py)
+            } else {
+                simd4::load(&b.curr_pz)
+            };
+            let dx = simd4::sub(px, fx);
+            let dz = simd4::sub(pz, fz);
+            let d2 = simd4::add(simd4::mul(dx, dx), simd4::mul(dz, dz));
+            let mut mk = simd4::bitmask(simd4::cmp_lt_mask(d2, r2v)) & enabled;
+            if mk == 0 {
+                return;
+            }
+            let pop = mk.count_ones() as usize;
+            if total_agents + pop > max_agents {
+                let mut trimmed = 0u8;
+                let mut rem = max_agents - total_agents;
+                let mut m = mk;
+                while m != 0 && rem > 0 {
+                    let l = m.trailing_zeros();
+                    m &= m - 1;
+                    trimmed |= 1u8 << l;
+                    rem -= 1;
+                }
+                mk = trimmed;
+            }
+            if mk != 0 {
+                out_near[chunk_count] = (chunk_idx as u32) | ((mk as u32) << 16);
+                chunk_count += 1;
+                total_agents += mk.count_ones() as usize;
+            }
+        });
+
+    (chunk_count, total_agents as u32)
+}
+
+/// Lane-staggered scalar flow sampling & velocity steering (`1` lane of `4` per tick, 15 Hz),
+/// including wall-penetration velocity guard and subnormal flush (`|v| < 1e-4 => 0.0`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn nav_sample_steer_simd(
+    world: &mut AoSoAWorld,
+    agents: &[NavChunk4; WORLD_MAX_CHUNKS4],
+    cost: &[u8],
+    flow_slots: &[&[u8]; gerry_abi::NAV_MAX_SLOTS],
+    goal_centers: &[[f32; 2]; gerry_abi::NAV_MAX_SLOTS],
+    lut_x: &[f32; 16],
+    lut_z: &[f32; 16],
+    origin: [f32; 2],
+    inv_cell: f32,
+    w: usize,
+    h: usize,
+    ground_axes: [usize; 2],
+    tick: u32,
+    dt_step: f32,
+    dt4: f32,
+    steer_gain: f32,
+) -> u32 {
+    if w < 3 || h < 3 || !inv_cell.is_finite() || inv_cell <= 0.0 || dt4 <= 0.0 {
+        return 0;
+    }
+    let lane = (tick & 3) as usize;
+    let k = (steer_gain * dt4).clamp(0.0, 1.0);
+    let max_x_f = (w - 2) as f32;
+    let max_z_f = (h - 2) as f32;
+    let max_x_i = (w - 2) as i32;
+    let max_z_i = (h - 2) as i32;
+    let use_xy = ground_axes[1] == 1;
+    let ox = origin[0];
+    let oz = origin[1];
+
+    let bounds = &world.bounds;
+    let motion = &mut world.motion;
+    let mut updated = 0u32;
+
+    world
+        .mask_tier_b_crowd
+        .for_each_chunk4(|chunk_idx, lane_mask| {
+            if chunk_idx >= WORLD_MAX_CHUNKS4 {
+                return;
+            }
+            if ((lane_mask >> lane) & 1) == 0 {
+                return;
+            }
+            let nav_agent = &agents[chunk_idx];
+            if !nav_agent.is_enabled(lane) {
+                return;
+            }
+            let b = &bounds[chunk_idx];
+            let x = b.curr_px[lane];
+            let z = if use_xy {
+                b.curr_py[lane]
+            } else {
+                b.curr_pz[lane]
+            };
+            if !x.is_finite() || !z.is_finite() {
+                return;
+            }
+
+            // Clamp in float domain BEFORE float->int truncation for cross-ISA determinism!
+            let fx = ((x - ox) * inv_cell).clamp(1.0, max_x_f);
+            let fz = ((z - oz) * inv_cell).clamp(1.0, max_z_f);
+            let ix = (fx as i32).clamp(1, max_x_i) as usize;
+            let iz = (fz as i32).clamp(1, max_z_i) as usize;
+            let cell = iz * w + ix;
+
+            let slot = nav_agent.slot(lane);
+            let f = flow_slots[slot][cell];
+            let (dx, dz) = if f < 8 {
+                (lut_x[f as usize], lut_z[f as usize])
+            } else {
+                let goal = goal_centers[slot];
+                let gx = goal[0] - x;
+                let gz = goal[1] - z;
+                let d2 = gx * gx + gz * gz;
+                if f == gerry_abi::NAV_AT_GOAL && d2 <= 0.0625 {
+                    (0.0, 0.0)
+                } else if d2 > 1.0e-8 {
+                    let inv = 1.0 / d2.sqrt();
+                    (gx * inv, gz * inv)
+                } else {
+                    (0.0, 0.0)
+                }
+            };
+
+            let spd = nav_agent.speed(lane);
+            let m = &mut motion[chunk_idx];
+            let old_vx = m.vel_x[lane];
+            let old_vz = if use_xy { m.vel_y[lane] } else { m.vel_z[lane] };
+
+            let mut nvx = old_vx + (dx * spd - old_vx) * k;
+            let mut nvz = old_vz + (dz * spd - old_vz) * k;
+
+            // Deterministic denormal flush (`|v| < 1e-4 => 0.0`)
+            if nvx.abs() < 1.0e-4 {
+                nvx = 0.0;
+            }
+            if nvz.abs() < 1.0e-4 {
+                nvz = 0.0;
+            }
+
+            // Wall penetration guard along predicted next tick step
+            let pred_x = x + nvx * dt_step;
+            let pred_z = z + nvz * dt_step;
+            let nix = (((pred_x - ox) * inv_cell).clamp(0.0, (w - 1) as f32) as i32)
+                .clamp(0, (w - 1) as i32) as usize;
+            let niz = (((pred_z - oz) * inv_cell).clamp(0.0, (h - 1) as f32) as i32)
+                .clamp(0, (h - 1) as i32) as usize;
+            let next_cell = niz * w + nix;
+            if cost[next_cell] == gerry_abi::NAV_WALL {
+                let block_x = cost[iz * w + nix] == gerry_abi::NAV_WALL;
+                let block_z = cost[niz * w + ix] == gerry_abi::NAV_WALL;
+                if block_x {
+                    nvx = 0.0;
+                }
+                if block_z {
+                    nvz = 0.0;
+                }
+                if !block_x && !block_z {
+                    nvx = 0.0;
+                    nvz = 0.0;
+                }
+            }
+
+            m.vel_x[lane] = nvx;
+            if use_xy {
+                m.vel_y[lane] = nvz;
+            } else {
+                m.vel_z[lane] = nvz;
+            }
+            updated += 1;
+        });
+
+    updated
+}
+
+/// Evaluates Millington inverse-square-law local separation in 4-wide SIMD *over neighbors*
+/// for near-field agents on active lane `(tick & 3)` (15 Hz per agent), bounded by `k_cand`.
+/// Uses strictly IEEE-754 `simd4` ops (`0` relaxed-simd!) and fixed reduction order `(l0+l1)+(l2+l3)`.
+///
+/// # Safety / Preconditions
+/// `sorted_pos` MUST have at least 4 padding elements beyond the max `e0` stored in `cell_start`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn nav_separation_simd(
+    world: &mut AoSoAWorld,
+    near: &[u32],
+    sorted_pos: &[u32],
+    cell_start: &[u16],
+    tick: u32,
+    dt4: f32,
+    ground_axes: [usize; 2],
+    win_ox: f32,
+    win_oz: f32,
+    inv_hcell: f32,
+    hw: usize,
+    k_cand: usize,
+) -> u32 {
+    if near.is_empty() || hw < 3 || k_cand == 0 || !dt4.is_finite() || dt4 <= 0.0 {
+        return 0;
+    }
+    let lane = (tick & 3) as usize;
+    let use_xy = ground_axes[1] == 1;
+
+    const SEP_RADIUS: f32 = 1.2;
+    const SEP_R2: f32 = SEP_RADIUS * SEP_RADIUS;
+    const SEP_K: f32 = 0.8;
+    const SEP_EPS: f32 = 0.02;
+    const SEP_KR: f32 = SEP_K / (SEP_R2 + SEP_EPS);
+    const INV_PACK_SCALE: f32 = 1.0 / 128.0;
+
+    let r2v = simd4::splat(SEP_R2);
+    let kv = simd4::splat(SEP_K);
+    let ev = simd4::splat(SEP_EPS);
+    let krv = simd4::splat(SEP_KR);
+    let eps_d2 = simd4::splat(1.0e-6);
+    let inv_s = simd4::splat(INV_PACK_SCALE);
+    let off_x = simd4::splat(win_ox);
+    let off_z = simd4::splat(win_oz);
+    let iota = simd4::load(&[0.0, 1.0, 2.0, 3.0]);
+
+    let max_cell_i = (hw as i32) - 3;
+    let max_cell_f = max_cell_i as f32;
+    let mut cand_evals = 0u32;
+
+    for &entry in near {
+        let c = (entry & 0xFFFF) as usize;
+        let mk = (entry >> 16) as u8;
+        if ((mk >> lane) & 1) == 0 || c >= WORLD_MAX_CHUNKS4 {
+            continue;
+        }
+        let b = &world.bounds[c];
+        let x = b.curr_px[lane];
+        let z = if use_xy {
+            b.curr_py[lane]
+        } else {
+            b.curr_pz[lane]
+        };
+        if !x.is_finite() || !z.is_finite() {
+            continue;
+        }
+
+        let cx = (((x - win_ox) * inv_hcell).clamp(0.0, max_cell_f) as i32).clamp(0, max_cell_i)
+            as usize
+            + 1;
+        let cz = (((z - win_oz) * inv_hcell).clamp(0.0, max_cell_f) as i32).clamp(0, max_cell_i)
+            as usize
+            + 1;
+        let cell = cz * hw + cx;
+
+        // Quantise self through the EXACT same 1/128 m packer so `self - self == 0` exactly.
+        let qx = (((x - win_ox) * 128.0).clamp(0.0, 32767.0)) as u32;
+        let qz = (((z - win_oz) * 128.0).clamp(0.0, 32767.0)) as u32;
+        let sx = simd4::splat((qx as f32) * INV_PACK_SCALE + win_ox);
+        let sz = simd4::splat((qz as f32) * INV_PACK_SCALE + win_oz);
+
+        let mut ax = simd4::splat(0.0);
+        let mut az = simd4::splat(0.0);
+        let mut budget = k_cand as i32;
+
+        for row in [cell - hw, cell, cell + hw] {
+            let mut s = cell_start[row - 1] as usize;
+            let e0 = cell_start[row + 2] as usize;
+            if s >= e0 || budget <= 0 {
+                continue;
+            }
+            let ev_limit = simd4::splat(e0 as f32);
+            while s < e0 && budget > 0 {
+                let (nx, nz) = unsafe {
+                    debug_assert!(s + 4 <= sorted_pos.len());
+                    simd4::load_packed_xz(sorted_pos.as_ptr().add(s), inv_s, off_x, off_z)
+                };
+                let valid_idx =
+                    simd4::cmp_lt_mask(simd4::add(simd4::splat(s as f32), iota), ev_limit);
+                let valid_bud = simd4::cmp_lt_mask(iota, simd4::splat(budget as f32));
+                let valid = simd4::bit_and(valid_idx, valid_bud);
+
+                let dx = simd4::sub(sx, nx);
+                let dz = simd4::sub(sz, nz);
+                let d2 = simd4::add(simd4::mul(dx, dx), simd4::mul(dz, dz));
+
+                let in_rad = simd4::cmp_lt_mask(d2, r2v);
+                let not_self = simd4::cmp_lt_mask(eps_d2, d2);
+                let mask = simd4::bit_and(simd4::bit_and(valid, in_rad), not_self);
+
+                let raw_w = simd4::sub(simd4::div(kv, simd4::add(d2, ev)), krv);
+                let w = simd4::bit_and(mask, raw_w);
+
+                ax = simd4::add(ax, simd4::mul(dx, w));
+                az = simd4::add(az, simd4::mul(dz, w));
+
+                let step_c = (e0 - s).min(budget as usize).min(4) as u32;
+                cand_evals = cand_evals.wrapping_add(step_c);
+                s += 4;
+                budget -= 4;
+            }
+        }
+
+        let fx = simd4::hsum(ax) * dt4;
+        let fz = simd4::hsum(az) * dt4;
+        let m = &mut world.motion[c];
+        m.vel_x[lane] += fx;
+        if use_xy {
+            m.vel_y[lane] += fz;
+        } else {
+            m.vel_z[lane] += fz;
+        }
+    }
+
+    cand_evals
+}
+
+/// Computes one interior row (`iz in 1..h-1`) of the 8-direction flow field using `U16x8` SIMD
+/// (zero corner cutting across blocked orthogonal neighbors, deterministic `DIRS` tie-break,
+/// bit-identical to scalar reference).
+#[inline(never)]
+pub fn nav_flowgen_row_simd_u16x8(
+    cost: &[u8],
+    integ: &[u16],
+    flow_out: &mut [u8],
+    w: usize,
+    iz: usize,
+) {
+    if w < 3 {
+        return;
+    }
+    let row_base = iz * w;
+    let wall255 = simd4::u16x8_splat(gerry_abi::NAV_WALL as u16);
+    let unreached_u16 = simd4::u16x8_splat(u16::MAX);
+    let at_goal_u16 = simd4::u16x8_splat(gerry_abi::NAV_AT_GOAL as u16);
+    let unreached_flow = simd4::u16x8_splat(gerry_abi::NAV_UNREACHED as u16);
+
+    let mut ix = 1usize;
+    while ix + 8 < w {
+        let c = row_base + ix;
+        unsafe {
+            let center_i = simd4::u16x8_load_unaligned(integ.as_ptr().add(c));
+            let center_c = simd4::u16x8_load_u8_zero_ext(cost.as_ptr().add(c));
+
+            let cost_e = simd4::u16x8_load_u8_zero_ext(cost.as_ptr().add(c + 1));
+            let cost_s = simd4::u16x8_load_u8_zero_ext(cost.as_ptr().add(c + w));
+            let cost_w = simd4::u16x8_load_u8_zero_ext(cost.as_ptr().add(c - 1));
+            let cost_n = simd4::u16x8_load_u8_zero_ext(cost.as_ptr().add(c - w));
+
+            let blk_e = simd4::u16x8_eq(cost_e, wall255);
+            let blk_s = simd4::u16x8_eq(cost_s, wall255);
+            let blk_w = simd4::u16x8_eq(cost_w, wall255);
+            let blk_n = simd4::u16x8_eq(cost_n, wall255);
+
+            let mut best = center_i;
+            let mut best_dir = at_goal_u16;
+
+            // 0: E (+1, 0)
+            let cand_e = simd4::u16x8_load_unaligned(integ.as_ptr().add(c + 1));
+            let lt_e = simd4::u16x8_lt(cand_e, best);
+            best = simd4::u16x8_bitselect(lt_e, cand_e, best);
+            best_dir = simd4::u16x8_bitselect(lt_e, simd4::u16x8_splat(0), best_dir);
+
+            // 1: SE (+1, +1) guarded by blk_e | blk_s
+            let raw_se = simd4::u16x8_load_unaligned(integ.as_ptr().add(c + w + 1));
+            let cand_se =
+                simd4::u16x8_bitselect(simd4::u16x8_or(blk_e, blk_s), unreached_u16, raw_se);
+            let lt_se = simd4::u16x8_lt(cand_se, best);
+            best = simd4::u16x8_bitselect(lt_se, cand_se, best);
+            best_dir = simd4::u16x8_bitselect(lt_se, simd4::u16x8_splat(1), best_dir);
+
+            // 2: S (0, +1)
+            let cand_s = simd4::u16x8_load_unaligned(integ.as_ptr().add(c + w));
+            let lt_s = simd4::u16x8_lt(cand_s, best);
+            best = simd4::u16x8_bitselect(lt_s, cand_s, best);
+            best_dir = simd4::u16x8_bitselect(lt_s, simd4::u16x8_splat(2), best_dir);
+
+            // 3: SW (-1, +1) guarded by blk_w | blk_s
+            let raw_sw = simd4::u16x8_load_unaligned(integ.as_ptr().add(c + w - 1));
+            let cand_sw =
+                simd4::u16x8_bitselect(simd4::u16x8_or(blk_w, blk_s), unreached_u16, raw_sw);
+            let lt_sw = simd4::u16x8_lt(cand_sw, best);
+            best = simd4::u16x8_bitselect(lt_sw, cand_sw, best);
+            best_dir = simd4::u16x8_bitselect(lt_sw, simd4::u16x8_splat(3), best_dir);
+
+            // 4: W (-1, 0)
+            let cand_w = simd4::u16x8_load_unaligned(integ.as_ptr().add(c - 1));
+            let lt_w = simd4::u16x8_lt(cand_w, best);
+            best = simd4::u16x8_bitselect(lt_w, cand_w, best);
+            best_dir = simd4::u16x8_bitselect(lt_w, simd4::u16x8_splat(4), best_dir);
+
+            // 5: NW (-1, -1) guarded by blk_w | blk_n
+            let raw_nw = simd4::u16x8_load_unaligned(integ.as_ptr().add(c - w - 1));
+            let cand_nw =
+                simd4::u16x8_bitselect(simd4::u16x8_or(blk_w, blk_n), unreached_u16, raw_nw);
+            let lt_nw = simd4::u16x8_lt(cand_nw, best);
+            best = simd4::u16x8_bitselect(lt_nw, cand_nw, best);
+            best_dir = simd4::u16x8_bitselect(lt_nw, simd4::u16x8_splat(5), best_dir);
+
+            // 6: N (0, -1)
+            let cand_n = simd4::u16x8_load_unaligned(integ.as_ptr().add(c - w));
+            let lt_n = simd4::u16x8_lt(cand_n, best);
+            best = simd4::u16x8_bitselect(lt_n, cand_n, best);
+            best_dir = simd4::u16x8_bitselect(lt_n, simd4::u16x8_splat(6), best_dir);
+
+            // 7: NE (+1, -1) guarded by blk_e | blk_n
+            let raw_ne = simd4::u16x8_load_unaligned(integ.as_ptr().add(c - w + 1));
+            let cand_ne =
+                simd4::u16x8_bitselect(simd4::u16x8_or(blk_e, blk_n), unreached_u16, raw_ne);
+            let lt_ne = simd4::u16x8_lt(cand_ne, best);
+            best_dir = simd4::u16x8_bitselect(lt_ne, simd4::u16x8_splat(7), best_dir);
+
+            let is_unreached = simd4::u16x8_eq(center_i, unreached_u16);
+            let is_wall = simd4::u16x8_eq(center_c, wall255);
+            let res = simd4::u16x8_bitselect(is_unreached, unreached_flow, best_dir);
+            let res = simd4::u16x8_bitselect(is_wall, wall255, res);
+            simd4::u16x8_store_low_bytes(flow_out.as_mut_ptr().add(c), res);
+        }
+        ix += 8;
+    }
+
+    // Scalar tail for remaining `< 8` columns in `[1..w-1)`
+    const DIRS: [(isize, isize); 8] = [
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+    ];
+    let wi = w as isize;
+    while ix < w - 1 {
+        let c = row_base + ix;
+        if cost[c] == gerry_abi::NAV_WALL {
+            flow_out[c] = gerry_abi::NAV_WALL;
+        } else {
+            let ic = integ[c];
+            if ic == u16::MAX {
+                flow_out[c] = gerry_abi::NAV_UNREACHED;
+            } else {
+                let mut best = ic;
+                let mut bd = gerry_abi::NAV_AT_GOAL;
+                for (k, &(dx, dz)) in DIRS.iter().enumerate() {
+                    if dx != 0 && dz != 0 {
+                        let a = (c as isize + dx) as usize;
+                        let b = (c as isize + dz * wi) as usize;
+                        if cost[a] == gerry_abi::NAV_WALL || cost[b] == gerry_abi::NAV_WALL {
+                            continue;
+                        }
+                    }
+                    let m = (c as isize + dz * wi + dx) as usize;
+                    let v = integ[m];
+                    if v < best {
+                        best = v;
+                        bd = k as u8;
+                    }
+                }
+                flow_out[c] = bd;
+            }
+        }
+        ix += 1;
+    }
 }

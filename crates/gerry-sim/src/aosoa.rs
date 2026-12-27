@@ -153,6 +153,72 @@ impl MotionChunk4 {
     }
 }
 
+/// Compact 8-byte per-chunk4 navigation state (`8` chunks per 64 B cache line).
+///
+/// `slot_flags[lane]` packs:
+/// - bit 7 (`0x80`): active/nav-enabled lane flag (`0` = disabled / unassigned / freed)
+/// - bits `0..=1` (`0x03`): goal slot index (`0..NAV_MAX_SLOTS`)
+///
+/// `speed_q[lane]` encodes target speed in `0.1 m/s` increments (`0..=255` -> `0.0..=25.5 m/s`).
+#[repr(C, align(8))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NavChunk4 {
+    pub slot_flags: [u8; 4],
+    pub speed_q: [u8; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<NavChunk4>() == 8);
+const _: () = assert!(core::mem::align_of::<NavChunk4>() == 8);
+
+impl NavChunk4 {
+    pub const ENABLED_BIT: u8 = 0x80;
+    pub const SLOT_MASK: u8 = 0x03;
+
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            slot_flags: [0; 4],
+            speed_q: [0; 4],
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_enabled(&self, lane: usize) -> bool {
+        (self.slot_flags[lane] & Self::ENABLED_BIT) != 0
+    }
+
+    #[inline(always)]
+    pub const fn enabled_mask(&self) -> u8 {
+        let m0 = (self.slot_flags[0] >> 7) & 1;
+        let m1 = ((self.slot_flags[1] >> 7) & 1) << 1;
+        let m2 = ((self.slot_flags[2] >> 7) & 1) << 2;
+        let m3 = ((self.slot_flags[3] >> 7) & 1) << 3;
+        m0 | m1 | m2 | m3
+    }
+
+    #[inline(always)]
+    pub const fn slot(&self, lane: usize) -> usize {
+        (self.slot_flags[lane] & Self::SLOT_MASK) as usize
+    }
+
+    #[inline(always)]
+    pub const fn speed(&self, lane: usize) -> f32 {
+        (self.speed_q[lane] as f32) * 0.1
+    }
+
+    #[inline(always)]
+    pub fn assign_lane(&mut self, lane: usize, slot: u8, speed_q: u8) {
+        self.slot_flags[lane] = Self::ENABLED_BIT | (slot & Self::SLOT_MASK);
+        self.speed_q[lane] = speed_q;
+    }
+
+    #[inline(always)]
+    pub fn clear_lane(&mut self, lane: usize) {
+        self.slot_flags[lane] = 0;
+        self.speed_q[lane] = 0;
+    }
+}
+
 /// Registered `(mesh_id, material_id)` pair for each of the `32` cohort draw buckets.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
