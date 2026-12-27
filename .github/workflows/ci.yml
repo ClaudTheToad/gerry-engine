@@ -18,10 +18,11 @@ env:
   CARGO_TERM_COLOR: always
   BINARYEN_VERSION: "version_134.a"
   BINARYEN_SHA256: "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
+  WASM_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_audio_dsp.wasm"
 
 jobs:
   lint:
-    name: Naming & Placeholder Guard
+    name: Naming, Placeholder & Package Guard
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -44,10 +45,13 @@ jobs:
       - name: Verify zero repository publication placeholders remain
         run: pnpm configure:repo --check
 
+      - name: Verify publishable npm package manifests
+        run: node scripts/verify-packages.mjs --allow-missing-notices
+
   rust-wasm:
     name: Rust Lint, Test Matrix & Wasm Build
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -230,8 +234,13 @@ jobs:
       - name: Typecheck all TypeScript packages & apps
         run: pnpm typecheck
 
-      - name: Run Vitest suites (ABI, Input, UI, Renderer, Runtime, Gate 0.4 DSP)
+      - name: Run Vitest suites (Engine, CLI, Vite Plugin, Template, Scripts & Tooling)
         run: pnpm test:ts
+
+      - name: Verify publishable package ESM dist build & manifest hygiene
+        run: |
+          node scripts/build-packages.mjs --copy-notices
+          node scripts/verify-packages.mjs
 
       - name: Run offline asset-cooker meshopt self-test
         run: pnpm cook:asset --self-test
@@ -243,13 +252,11 @@ jobs:
         run: |
           test -f apps/sandbox/dist/favicon.svg
           test -f apps/sandbox/dist/manifest.webmanifest
-          test -f apps/sandbox/dist/wasm/gerry_sim_simd128.wasm
-          test -f apps/sandbox/dist/wasm/gerry_sim_relaxed.wasm
-          test -f apps/sandbox/dist/wasm/gerry_audio_dsp.wasm
           test -f apps/bench-harness/dist/favicon.svg
-          test -f apps/bench-harness/dist/wasm/gerry_sim_simd128.wasm
-          test -f apps/bench-harness/dist/wasm/gerry_sim_relaxed.wasm
-          test -f apps/bench-harness/dist/wasm/gerry_audio_dsp.wasm
+          for wasm in ${WASM_FILES}; do
+            test -f "apps/sandbox/dist/wasm/${wasm}"
+            test -f "apps/bench-harness/dist/wasm/${wasm}"
+          done
 
       - name: Upload sandbox production dist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -271,7 +278,7 @@ jobs:
     name: Cross-Platform Smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     needs: rust-wasm
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -362,13 +369,11 @@ jobs:
         run: |
           test -f apps/sandbox/dist/favicon.svg
           test -f apps/sandbox/dist/manifest.webmanifest
-          test -f apps/sandbox/dist/wasm/gerry_sim_simd128.wasm
-          test -f apps/sandbox/dist/wasm/gerry_sim_relaxed.wasm
-          test -f apps/sandbox/dist/wasm/gerry_audio_dsp.wasm
           test -f apps/bench-harness/dist/favicon.svg
-          test -f apps/bench-harness/dist/wasm/gerry_sim_simd128.wasm
-          test -f apps/bench-harness/dist/wasm/gerry_sim_relaxed.wasm
-          test -f apps/bench-harness/dist/wasm/gerry_audio_dsp.wasm
+          for wasm in ${WASM_FILES}; do
+            test -f "apps/sandbox/dist/wasm/${wasm}"
+            test -f "apps/bench-harness/dist/wasm/${wasm}"
+          done
 
       - name: Resolve Playwright version for browser cache key
         id: pw-version
@@ -407,3 +412,126 @@ jobs:
             playwright-report/
           if-no-files-found: ignore
           retention-days: 7
+
+  template-e2e:
+    name: Standalone Template E2E (Local Verdaccio + Wasm Mirror)
+    runs-on: ubuntu-latest
+    needs: rust-wasm
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ".nvmrc"
+          cache: "pnpm"
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download compiled Wasm binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-wasm-artifacts
+          path: packages/abi/wasm
+
+      - name: Generate manifest, build multi-entry ESM packages, and verify publishability
+        run: |
+          node scripts/gen-release-manifest.mjs --wasm-dir packages/abi/wasm --sync-cli
+          node scripts/build-packages.mjs --copy-notices
+          node scripts/verify-packages.mjs
+
+      - name: Resolve Playwright version for browser cache key
+        id: pw-version
+        run: |
+          PW_VER=$(node -p "require('./package.json').devDependencies['@playwright/test']")
+          echo "version=${PW_VER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache Playwright Chromium binaries
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ steps.pw-version.outputs.version }}
+
+      - name: Install Playwright Chromium & system dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Install Playwright Chromium OS dependencies (cache hit)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: pnpm exec playwright install-deps chromium
+
+      - name: Publish workspace packages to local Verdaccio and run scaffold + typecheck + build + smoke E2E
+        run: |
+          set -euo pipefail
+          VERDACCIO_DIR="${RUNNER_TEMP}/verdaccio"
+          GAME_DIR="${RUNNER_TEMP}/my-template-game"
+          rm -rf "${VERDACCIO_DIR}" "${GAME_DIR}"
+          mkdir -p "${VERDACCIO_DIR}/storage"
+
+          cat > "${VERDACCIO_DIR}/config.yaml" <<EOF
+          storage: ${VERDACCIO_DIR}/storage
+          auth:
+            htpasswd:
+              file: ${VERDACCIO_DIR}/htpasswd
+          uplinks:
+            npmjs:
+              url: https://registry.npmjs.org/
+          packages:
+            '@gerry-engine/*':
+              access: \$all
+              publish: \$all
+            'create-gerry-game':
+              access: \$all
+              publish: \$all
+            '**':
+              access: \$all
+              proxy: npmjs
+          listen: 127.0.0.1:4873
+          EOF
+
+          cat > "${VERDACCIO_DIR}/npmrc" <<'EOF'
+          registry=http://127.0.0.1:4873/
+          //127.0.0.1:4873/:_authToken="ci-local-verdaccio-token"
+          EOF
+
+          npx --yes verdaccio@6.0.5 --config "${VERDACCIO_DIR}/config.yaml" > "${VERDACCIO_DIR}/verdaccio.log" 2>&1 &
+          VERDACCIO_PID=$!
+          trap 'kill "${VERDACCIO_PID}" >/dev/null 2>&1 || true' EXIT
+
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4873/-/ping >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:4873/-/ping >/dev/null
+
+          export NPM_CONFIG_USERCONFIG="${VERDACCIO_DIR}/npmrc"
+          pnpm -r --filter "!@gerry-engine/sandbox" --filter "!@gerry-engine/bench-harness" \
+            publish --registry http://127.0.0.1:4873 --no-git-checks --force
+
+          node packages/create-gerry-game/bin/create-gerry-game.mjs "${GAME_DIR}" \
+            --yes --pm pnpm --mode 3d --no-install --no-git
+
+          (
+            cd "${GAME_DIR}"
+            pnpm install --registry http://127.0.0.1:4873 --no-frozen-lockfile
+            export GERRY_WASM_MIRROR="file://${GITHUB_WORKSPACE}/packages/abi/wasm"
+            pnpm exec gerry wasm ensure --allow-unattested
+            pnpm typecheck
+            pnpm build
+            for wasm in ${WASM_FILES}; do
+              test -f "dist/wasm/${wasm}"
+            done
+            pnpm exec gerry doctor
+            pnpm test:e2e
+          )

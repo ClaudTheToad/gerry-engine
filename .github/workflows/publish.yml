@@ -1,0 +1,249 @@
+name: Publish Crates & npm Packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify and dry-run pack (e.g. v0.2.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Run verification and dry-run packing without publishing"
+        required: false
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: publish-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  WASM_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_audio_dsp.wasm"
+
+jobs:
+  verify-assets:
+    name: Verify Signed Release Assets & Attestation
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft && !contains(github.event.release.tag_name, '-'))
+      || (github.event_name == 'workflow_dispatch' && (inputs.dry_run || !contains(inputs.tag, '-')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - name: Resolve tag and enforce non-prerelease publish guard
+        id: meta
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            TAG="${RELEASE_TAG}"
+            DRY_RUN="false"
+          else
+            TAG="${INPUT_TAG}"
+            DRY_RUN="${INPUT_DRY_RUN:-true}"
+          fi
+
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag '${TAG}'." >&2
+            exit 1
+          fi
+          if [[ "${TAG}" == *-* ]] && [ "${DRY_RUN}" != "true" ]; then
+            echo "Refusing to publish prerelease tag '${TAG}' to crates.io or npm." >&2
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${TAG#v}" >> "${GITHUB_OUTPUT}"
+          echo "dry_run=${DRY_RUN}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-dist
+          gh release download "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir release-dist
+
+      - name: Verify SHA256SUMS, release-manifest.json, and Sigstore OIDC attestation
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (
+            cd release-dist
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          BUNDLE_ARG=()
+          if [ -f release-dist/attestation.sigstore.json ]; then
+            BUNDLE_ARG=(--bundle release-dist/attestation.sigstore.json)
+          fi
+
+          for artifact in \
+            ${WASM_FILES} \
+            "gerry-engine-wasm-${TAG}.tar.gz" \
+            "gerry-engine-sandbox-${TAG}.tar.gz" \
+            "gerry-engine-template-${TAG}.tar.gz" \
+            "release-manifest.json"; do
+            gh attestation verify "release-dist/${artifact}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" \
+              --source-ref "refs/tags/${TAG}" \
+              --deny-self-hosted-runners \
+              "${BUNDLE_ARG[@]}"
+          done
+
+      - name: Upload verified release bundle for downstream publish jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-release-dist-${{ steps.meta.outputs.tag }}
+          path: release-dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-crates:
+    name: Publish Rust Crates to crates.io
+    needs: verify-assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout tagged release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.verify-assets.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Authenticate with crates.io via OIDC Trusted Publishing
+        if: ${{ needs.verify-assets.outputs.dry_run != 'true' }}
+        id: crates_auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Dry-run crate packaging when workflow_dispatch dry_run=true
+        if: ${{ needs.verify-assets.outputs.dry_run == 'true' }}
+        run: |
+          cargo package --locked -p gerry-abi
+          cargo package --locked --no-verify -p gerry-audio-dsp
+          cargo package --locked --no-verify -p gerry-sim
+
+      - name: Publish gerry-abi, then gerry-audio-dsp and gerry-sim to crates.io
+        if: ${{ needs.verify-assets.outputs.dry_run != 'true' }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates_auth.outputs.token }}
+          VERSION: ${{ needs.verify-assets.outputs.version }}
+        run: |
+          set -euo pipefail
+          publish_if_missing() {
+            local crate="$1"
+            local status
+            status=$(curl -s -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/${crate}/${VERSION}")
+            if [ "${status}" = "200" ]; then
+              echo "${crate}@${VERSION} already exists on crates.io; skipping."
+              return 0
+            fi
+            cargo publish --locked -p "${crate}"
+          }
+
+          publish_if_missing gerry-abi
+
+          # Wait for crates.io sparse index visibility before publishing dependent crates
+          for _ in $(seq 1 24); do
+            if cargo info "gerry-abi@${VERSION}" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 5
+          done
+
+          publish_if_missing gerry-audio-dsp
+          publish_if_missing gerry-sim
+
+  publish-npm:
+    name: Build Standard ESM & Publish npm Packages
+    needs: [verify-assets, publish-crates]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout tagged release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.verify-assets.outputs.tag }}
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node.js 24 (npm Trusted Publishing OIDC)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          cache: "pnpm"
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-release-dist-${{ needs.verify-assets.outputs.tag }}
+          path: release-dist
+
+      - name: Sync verified release-manifest.json into CLI & create-gerry-game, build ESM dist, and verify
+        env:
+          TAG: ${{ needs.verify-assets.outputs.tag }}
+          VERSION: ${{ needs.verify-assets.outputs.version }}
+        run: |
+          set -euo pipefail
+          node scripts/gen-release-manifest.mjs \
+            --version "${VERSION}" \
+            --tag "${TAG}" \
+            --wasm-dir release-dist \
+            --release-dir release-dist \
+            --sync-cli
+          node scripts/build-packages.mjs --copy-notices
+          node scripts/verify-packages.mjs
+
+      - name: Dry-run npm pack when workflow_dispatch dry_run=true
+        if: ${{ needs.verify-assets.outputs.dry_run == 'true' }}
+        run: |
+          mkdir -p npm-packs
+          pnpm -r --filter "!@gerry-engine/sandbox" --filter "!@gerry-engine/bench-harness" \
+            pack --pack-destination "${GITHUB_WORKSPACE}/npm-packs"
+          ls -lh npm-packs
+
+      - name: Publish packages with npm OIDC provenance
+        if: ${{ needs.verify-assets.outputs.dry_run != 'true' }}
+        run: |
+          pnpm -r --filter "!@gerry-engine/sandbox" --filter "!@gerry-engine/bench-harness" \
+            publish --access public --provenance --no-git-checks

@@ -22,6 +22,7 @@ env:
   CARGO_TERM_COLOR: always
   BINARYEN_VERSION: "version_134.a"
   BINARYEN_SHA256: "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
+  WASM_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_audio_dsp.wasm"
 
 jobs:
   build:
@@ -191,30 +192,27 @@ jobs:
           pnpm typecheck
           pnpm test:ts
           pnpm cook:asset --self-test
+          node scripts/verify-packages.mjs --allow-missing-notices
           pnpm --filter @gerry-engine/sandbox build
           test -f apps/sandbox/dist/favicon.svg
           test -f apps/sandbox/dist/manifest.webmanifest
-          test -f apps/sandbox/dist/wasm/gerry_sim_simd128.wasm
-          test -f apps/sandbox/dist/wasm/gerry_sim_relaxed.wasm
-          test -f apps/sandbox/dist/wasm/gerry_audio_dsp.wasm
+          for wasm in ${WASM_FILES}; do
+            test -f "apps/sandbox/dist/wasm/${wasm}"
+          done
 
-      - name: Package deterministic release artifacts and compute SHA-256 checksums
+      - name: Package deterministic release artifacts, release-manifest.json, template tarball, and SHA-256 checksums
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          rm -rf release-dist stage-wasm stage-sandbox
-          mkdir -p release-dist stage-wasm stage-sandbox
+          rm -rf release-dist stage-wasm stage-sandbox stage-template
+          mkdir -p release-dist stage-wasm stage-sandbox stage-template
 
-          cp packages/abi/wasm/gerry_sim_simd128.wasm release-dist/
-          cp packages/abi/wasm/gerry_sim_relaxed.wasm release-dist/
-          cp packages/abi/wasm/gerry_audio_dsp.wasm release-dist/
-
-          cp packages/abi/wasm/gerry_sim_simd128.wasm \
-             packages/abi/wasm/gerry_sim_relaxed.wasm \
-             packages/abi/wasm/gerry_audio_dsp.wasm \
-             LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md \
-             stage-wasm/
+          for wasm in ${WASM_FILES}; do
+            cp "packages/abi/wasm/${wasm}" release-dist/
+            cp "packages/abi/wasm/${wasm}" stage-wasm/
+          done
+          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md stage-wasm/
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -I 'gzip -n' -cf "release-dist/gerry-engine-wasm-${VERSION}.tar.gz" -C stage-wasm .
 
@@ -223,14 +221,29 @@ jobs:
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -I 'gzip -n' -cf "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz" -C stage-sandbox .
 
+          cp -R packages/create-gerry-game/template/. stage-template/
+          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md stage-template/
+          tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
+            -I 'gzip -n' -cf "release-dist/gerry-engine-template-${VERSION}.tar.gz" -C stage-template .
+
+          MANIFEST_VERSION="${VERSION#v}"
+          MANIFEST_VERSION="${MANIFEST_VERSION%%-*}"
+          node scripts/gen-release-manifest.mjs \
+            --version "${MANIFEST_VERSION}" \
+            --tag "${VERSION}" \
+            --wasm-dir release-dist \
+            --release-dir release-dist \
+            --out release-dist/release-manifest.json
+          node scripts/measure-sizes.mjs --wasm-dir release-dist --out release-dist/size-report.json
+
           (
             cd release-dist
             sha256sum \
-              gerry_sim_simd128.wasm \
-              gerry_sim_relaxed.wasm \
-              gerry_audio_dsp.wasm \
+              ${WASM_FILES} \
               "gerry-engine-wasm-${VERSION}.tar.gz" \
-              "gerry-engine-sandbox-${VERSION}.tar.gz" > SHA256SUMS.txt
+              "gerry-engine-sandbox-${VERSION}.tar.gz" \
+              "gerry-engine-template-${VERSION}.tar.gz" \
+              release-manifest.json > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
@@ -269,9 +282,20 @@ jobs:
           )
 
       - name: Generate Sigstore OIDC build provenance attestation
+        id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: release-dist/SHA256SUMS.txt
+
+      - name: Capture offline Sigstore attestation bundle (E1)
+        run: |
+          set -euo pipefail
+          BUNDLE="${{ steps.attest.outputs.bundle-path }}"
+          if [ -z "${BUNDLE}" ] || [ ! -f "${BUNDLE}" ]; then
+            echo "Missing attestation bundle at '${BUNDLE}'." >&2
+            exit 1
+          fi
+          cp "${BUNDLE}" release-dist/attestation.sigstore.json
 
       - name: Create Draft GitHub Release
         env:
@@ -287,12 +311,13 @@ jobs:
           cat > release-notes-header.md <<EOF
           ## Release Artifacts & Verification
 
-          Verify integrity using \`SHA256SUMS.txt\` and GitHub Artifact Attestations (Sigstore OIDC provenance):
+          Verify integrity using \`SHA256SUMS.txt\`, \`release-manifest.json\`, and GitHub Artifact Attestations (Sigstore OIDC provenance, including offline \`--bundle attestation.sigstore.json\`):
 
           \`\`\`bash
           sha256sum --check SHA256SUMS.txt
-          gh attestation verify "gerry-engine-wasm-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}"
-          gh attestation verify "gerry-engine-sandbox-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}"
+          gh attestation verify "gerry-engine-wasm-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" --bundle attestation.sigstore.json
+          gh attestation verify "gerry-engine-sandbox-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" --bundle attestation.sigstore.json
+          gh attestation verify "gerry-engine-template-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" --bundle attestation.sigstore.json
           \`\`\`
           EOF
 
@@ -302,14 +327,23 @@ jobs:
             printf '\n%s\n' "${AUTO_NOTES}" >> release-notes.md
           fi
 
+          ASSET_PATHS=()
+          for wasm in ${WASM_FILES}; do
+            ASSET_PATHS+=("release-dist/${wasm}")
+          done
+          ASSET_PATHS+=(
+            "release-dist/gerry-engine-wasm-${VERSION}.tar.gz"
+            "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz"
+            "release-dist/gerry-engine-template-${VERSION}.tar.gz"
+            "release-dist/release-manifest.json"
+            "release-dist/size-report.json"
+            "release-dist/attestation.sigstore.json"
+            "release-dist/SHA256SUMS.txt"
+          )
+
           gh release create "${VERSION}" \
             --repo "${GITHUB_REPOSITORY}" \
-            release-dist/gerry_sim_simd128.wasm \
-            release-dist/gerry_sim_relaxed.wasm \
-            release-dist/gerry_audio_dsp.wasm \
-            "release-dist/gerry-engine-wasm-${VERSION}.tar.gz" \
-            "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz" \
-            release-dist/SHA256SUMS.txt \
+            "${ASSET_PATHS[@]}" \
             --title "Gerry Engine ${VERSION}" \
             --notes-file release-notes.md \
             "${EXTRA_FLAGS[@]}"

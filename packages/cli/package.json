@@ -1,0 +1,47 @@
+{
+  "name": "@gerry-engine/cli",
+  "version": "0.2.0",
+  "description": "Gerry Engine CLI for verified Wasm fetching & Sigstore attestation (gerry wasm), project diagnostics (gerry doctor), and lockstep upgrades (gerry upgrade).",
+  "license": "Apache-2.0 OR MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://alexandrecoutu82-source.github.io/gerry-engine/",
+  "bugs": {
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
+  },
+  "type": "module",
+  "bin": {
+    "gerry": "./bin/gerry.mjs"
+  },
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.mts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.mts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "files": [
+    "bin",
+    "src",
+    "release-manifest.json",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
+  "scripts": {
+    "test": "vitest run --root ../.. packages/cli/tests",
+    "typecheck": "tsc --noEmit packages/cli/src/index.d.mts"
+  }
+}

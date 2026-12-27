@@ -7,10 +7,15 @@ rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
+documentation = "https://docs.rs/gerry-sim"
 keywords.workspace = true
 categories.workspace = true
-publish = false
+exclude = ["tests/golden/*"]
 description = "Gerry Engine AoSoA Simulation, Tiered Rapier 3D/2D & Parry Physics, SIMD128 Culling & Acoustic Raycasts (Zero-Glue Wasm cdylib)"
+
+[package.metadata.docs.rs]
+features = ["dim3", "deterministic"]
+targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

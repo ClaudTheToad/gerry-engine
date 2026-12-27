@@ -7,10 +7,15 @@ rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
+documentation = "https://docs.rs/gerry-abi"
 keywords.workspace = true
 categories.workspace = true
-publish = false
+exclude = [".DS_Store"]
 description = "Gerry Engine byte-exact #![no_std] cross-layer ABI contracts for Input (64B), Render Arena, and Audio SPSC Ring Buffer"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 bytemuck = { workspace = true }

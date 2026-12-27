@@ -17,13 +17,14 @@ env:
   CARGO_TERM_COLOR: always
   BINARYEN_VERSION: "version_134.a"
   BINARYEN_SHA256: "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
+  WASM_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_audio_dsp.wasm"
 
 jobs:
   build:
     name: Build Wasm & Sandbox for GitHub Pages
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     permissions:
       contents: read
       pages: read
@@ -107,9 +108,9 @@ jobs:
           test -f apps/sandbox/dist/index.html
           test -f apps/sandbox/dist/favicon.svg
           test -f apps/sandbox/dist/manifest.webmanifest
-          test -f apps/sandbox/dist/wasm/gerry_sim_simd128.wasm
-          test -f apps/sandbox/dist/wasm/gerry_sim_relaxed.wasm
-          test -f apps/sandbox/dist/wasm/gerry_audio_dsp.wasm
+          for wasm in ${WASM_FILES}; do
+            test -f "apps/sandbox/dist/wasm/${wasm}"
+          done
           ESCAPED_BASE=$(printf '%s' "${VITE_BASE_PATH}" | sed 's/[.[\\*^$()+?{|]/\\&/g')
           grep -qE "src=\"${ESCAPED_BASE}assets/index-[^\"]+\.js\"" apps/sandbox/dist/index.html
           grep -qE "href=\"${ESCAPED_BASE}assets/index-[^\"]+\.css\"" apps/sandbox/dist/index.html

@@ -1,0 +1,53 @@
+export const DEFAULT_REPO = 'alexandrecoutu82-source/gerry-engine';
+export const DEFAULT_SIGNER_WORKFLOW =
+  'alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml';
+
+export const ALLOWED_DOWNLOAD_HOSTS = new Set([
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+export const MAX_REDIRECTS = 3;
+export const DOWNLOAD_SIZE_HEADROOM = 1.01;
+export const DEFAULT_TIMEOUT_MS = 60_000;
+export const DEFAULT_MAX_RETRIES = 3;
+export const DEFAULT_ATTESTATION_BUNDLE_MAX_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_FALLBACK_MAX_BYTES = 64 * 1024 * 1024;
+
+export const EXIT_OK = 0;
+export const EXIT_ERROR = 1;
+export const EXIT_INTEGRITY_MISMATCH = 2;
+export const EXIT_OFFLINE = 3;
+
+export const EXPECTED_ABI_VERSION = 0x00020000;
+export const EXPECTED_ABI_VERSION_MAJOR = 2;
+
+export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+export const SEMVER_RE = /^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?$/;
+export const SAFE_FILENAME_RE = /^[A-Za-z0-9._-]+$/;
+
+export const WINDOWS_RESERVED_BASENAMES = new Set([
+  'CON',
+  'PRN',
+  'AUX',
+  'NUL',
+  'COM1',
+  'COM2',
+  'COM3',
+  'COM4',
+  'COM5',
+  'COM6',
+  'COM7',
+  'COM8',
+  'COM9',
+  'LPT1',
+  'LPT2',
+  'LPT3',
+  'LPT4',
+  'LPT5',
+  'LPT6',
+  'LPT7',
+  'LPT8',
+  'LPT9',
+]);
