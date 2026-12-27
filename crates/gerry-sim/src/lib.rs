@@ -11,9 +11,15 @@ compile_error!("Enable either `dim3` or `dim2` feature on `gerry-sim`.");
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod acoustics;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod anim;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod aosoa;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod arena;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod commands;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod entities;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod hibitset;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
@@ -22,6 +28,8 @@ pub mod nav;
 pub mod physics;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod simd_kernels;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod slice;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod static_scene;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
@@ -35,18 +43,20 @@ mod runtime {
     use crate::nav::{FlowQuery, NavCmdQueue, NavCommand};
     use crate::physics::{build_static_scene_boxes, DefaultPhysicsBackend, PhysicsBackend};
     use crate::static_scene::StaticScene;
-    use crate::world_sim::{CameraProjection, WorldSimulation};
+    use crate::world_sim::{ApiRuntimeBuffers, CameraProjection, WorldSimulation};
     use core::cell::UnsafeCell;
     #[cfg(not(target_arch = "wasm32"))]
     use gerry_abi::SIM_WASM_MEMORY_PAGES;
     use gerry_abi::{
-        AudioCommandPacket, InputFrameState, NavInfo, NavStats, RenderBucketDescriptor,
-        RenderFrameHeader, RenderInstanceRecord, SceneInfo, SimFeatureTableEntry,
-        StaticBoxColliderDesc, AUDIO_WASM_INBOX_CAPACITY, GCOL_MAX_BLOB_BYTES,
-        GCOL_STATUS_LIMIT_EXCEEDED, GCOL_STATUS_OK, GCOL_STATUS_OOM, GCOL_STATUS_SIZE_MISMATCH,
-        GERRY_ABI_VERSION, NAV_INFO_MAGIC, NAV_MAX_SLOTS, NAV_SAMPLE_UNREACHED, NAV_WALL,
-        RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES, SIM_FEATURE_TABLE_MAX_ENTRIES,
-        STATIC_BOX_CAPACITY,
+        AudioCommandPacket, GameCommandBuffer, GameEventBuffer, GameUiStateBuffer, InputFrameState,
+        NavInfo, NavStats, RenderAnimHeader, RenderBucketDescriptor, RenderFrameHeader,
+        RenderHeroTable, RenderInstanceRecord, SceneInfo, SimFeatureTableEntry, SliceStateHeader,
+        StaticBoxColliderDesc, WorldBuildTables, WorldConfig, AUDIO_WASM_INBOX_CAPACITY,
+        FEATURE_ANIM, FEATURE_COLLISION, FEATURE_GAME, FEATURE_HERO, FEATURE_NAV, FEATURE_SLICE,
+        GAME_NONE_ENTITY, GCOL_MAX_BLOB_BYTES, GCOL_STATUS_LIMIT_EXCEEDED, GCOL_STATUS_OK,
+        GCOL_STATUS_OOM, GCOL_STATUS_SIZE_MISMATCH, GERRY_ABI_VERSION, NAV_INFO_MAGIC,
+        NAV_MAX_SLOTS, NAV_SAMPLE_UNREACHED, NAV_WALL, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
+        SIM_FEATURE_TABLE_MAX_ENTRIES, SLICE_STATE_MAGIC, STATIC_BOX_CAPACITY,
     };
 
     struct SyncArena<T>(UnsafeCell<T>);
@@ -79,11 +89,17 @@ mod runtime {
                     drop((*WORLD_SIM.0.get()).take());
                     (*AOSOA_WORLD.0.get()).clear();
                     (*FRAME_ARENA.0.get()).reset();
-                    *RENDER_HEADER.0.get() = RenderFrameHeader::zeroed();
+                    (*RENDER_HEADER.0.get()) = RenderFrameHeader::zeroed();
                     *LIVE_STATIC_BOX_COUNT.0.get() = 0;
                     *SCENE_INFO.0.get() = SceneInfo::zeroed();
                     *NAV_INFO.0.get() = NavInfo::zeroed();
                     *NAV_STATS.0.get() = NavStats::zeroed();
+                    *GAME_COMMAND_BUFFER.0.get() = GameCommandBuffer::zeroed();
+                    *GAME_EVENT_BUFFER.0.get() = GameEventBuffer::zeroed();
+                    *GAME_UI_STATE_BUFFER.0.get() = GameUiStateBuffer::zeroed();
+                    *RENDER_ANIM_HEADER.0.get() = RenderAnimHeader::zeroed();
+                    *SLICE_STATE_HEADER.0.get() = SliceStateHeader::zeroed();
+                    *SIM_FEATURE_TABLE_LEN.0.get() = 0;
                     (*PENDING_NAV_QUEUE.0.get()).clear();
                 }
                 NATIVE_SIM_LOCK.clear_poison();
@@ -129,6 +145,23 @@ mod runtime {
         SyncArena(UnsafeCell::new(
             [SimFeatureTableEntry::zeroed(); SIM_FEATURE_TABLE_MAX_ENTRIES],
         ));
+    static SIM_FEATURE_TABLE_LEN: SyncArena<u32> = SyncArena(UnsafeCell::new(0));
+    static WORLD_CONFIG: SyncArena<WorldConfig> = SyncArena(UnsafeCell::new(WorldConfig::zeroed()));
+    static WORLD_BUILD_TABLES: SyncArena<WorldBuildTables> =
+        SyncArena(UnsafeCell::new(WorldBuildTables::zeroed()));
+    static GAME_COMMAND_BUFFER: SyncArena<GameCommandBuffer> =
+        SyncArena(UnsafeCell::new(GameCommandBuffer::zeroed()));
+    static GAME_EVENT_BUFFER: SyncArena<GameEventBuffer> =
+        SyncArena(UnsafeCell::new(GameEventBuffer::zeroed()));
+    static GAME_UI_STATE_BUFFER: SyncArena<GameUiStateBuffer> =
+        SyncArena(UnsafeCell::new(GameUiStateBuffer::zeroed()));
+    static RENDER_ANIM_HEADER: SyncArena<RenderAnimHeader> =
+        SyncArena(UnsafeCell::new(RenderAnimHeader::zeroed()));
+    static EMPTY_HERO_TABLE: SyncArena<RenderHeroTable> =
+        SyncArena(UnsafeCell::new(RenderHeroTable::zeroed()));
+    static SLICE_STATE_HEADER: SyncArena<SliceStateHeader> =
+        SyncArena(UnsafeCell::new(SliceStateHeader::zeroed()));
+    static SIM_SCRATCH: SyncArena<[f32; 64]> = SyncArena(UnsafeCell::new([0.0; 64]));
 
     /// Fixed `.bss` AoSoA World (`~4.15 MiB`, strictly zero-initialized at link time!).
     static AOSOA_WORLD: SyncArena<AoSoAWorld> = SyncArena(UnsafeCell::new(AoSoAWorld::zeroed()));
@@ -160,6 +193,103 @@ mod runtime {
         }
         *NAV_INFO.0.get() = NavInfo::zeroed();
         *NAV_STATS.0.get() = NavStats::zeroed();
+    }
+
+    #[inline]
+    unsafe fn sync_feature_table_unlocked() {
+        let table = &mut *SIM_FEATURE_TABLE.0.get();
+        table.fill(SimFeatureTableEntry::zeroed());
+        let mut count = 0usize;
+
+        let mut push_entry = |feature_id: u32, ptr: usize, len: u32| {
+            if count < SIM_FEATURE_TABLE_MAX_ENTRIES {
+                table[count] = SimFeatureTableEntry {
+                    feature_id,
+                    version: GERRY_ABI_VERSION,
+                    ptr: ptr as u32,
+                    len,
+                };
+                count += 1;
+            }
+        };
+
+        push_entry(
+            FEATURE_GAME,
+            GAME_COMMAND_BUFFER.0.get() as usize,
+            GameCommandBuffer::SIZE as u32,
+        );
+        push_entry(
+            FEATURE_COLLISION,
+            SCENE_INFO.0.get() as usize,
+            SceneInfo::SIZE as u32,
+        );
+
+        if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
+            if let Some(anim) = sim.anim.as_ref() {
+                push_entry(
+                    FEATURE_ANIM,
+                    RENDER_ANIM_HEADER.0.get() as usize,
+                    RenderAnimHeader::SIZE as u32,
+                );
+                push_entry(
+                    FEATURE_HERO,
+                    (&anim.hero_table as *const RenderHeroTable) as usize,
+                    RenderHeroTable::SIZE as u32,
+                );
+            }
+            if sim.nav.is_some() {
+                push_entry(FEATURE_NAV, NAV_INFO.0.get() as usize, NavInfo::SIZE as u32);
+            }
+            if sim.slice.is_some() {
+                push_entry(
+                    FEATURE_SLICE,
+                    SLICE_STATE_HEADER.0.get() as usize,
+                    SliceStateHeader::SIZE as u32,
+                );
+            }
+        }
+        *SIM_FEATURE_TABLE_LEN.0.get() = count as u32;
+    }
+
+    #[inline]
+    unsafe fn compute_world_state_hash_unlocked() -> u64 {
+        let Some(sim) = (*WORLD_SIM.0.get()).as_ref() else {
+            return 0;
+        };
+        #[cfg(feature = "dim3")]
+        if let Some(sw) = sim.slice.as_ref() {
+            return sw.state_hash;
+        }
+        let aosoa = &*AOSOA_WORLD.0.get();
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        let mix_u32 = |h: &mut u64, v: u32| {
+            *h ^= v as u64;
+            *h = h.wrapping_mul(0x0100_0000_01B3);
+        };
+        mix_u32(&mut h, sim.tick_count);
+        mix_u32(&mut h, sim.mode);
+        mix_u32(&mut h, aosoa.active_entity_count());
+        if let Some(reg) = sim.entities.as_ref() {
+            mix_u32(&mut h, reg.live_count());
+        }
+        aosoa.mask_active.for_each_entity(|eid| {
+            let (p, q) = aosoa.entity_pose(eid);
+            mix_u32(&mut h, eid);
+            mix_u32(&mut h, p[0].to_bits());
+            mix_u32(&mut h, p[1].to_bits());
+            mix_u32(&mut h, p[2].to_bits());
+            mix_u32(&mut h, q[1].to_bits());
+        });
+        if let Some(anim) = sim.anim.as_ref() {
+            anim.mask_anim_active.for_each_entity(|aid| {
+                let c = (aid as usize) >> 2;
+                let l = (aid as usize) & 3;
+                mix_u32(&mut h, aid);
+                mix_u32(&mut h, anim.chunks[c].phase_curr[l].to_bits());
+                mix_u32(&mut h, anim.chunks[c].clip_a[l] as u32);
+            });
+        }
+        h
     }
 
     #[inline]
@@ -219,6 +349,54 @@ mod runtime {
         );
         *sim_slot = Some(sim);
         sync_nav_telemetry_unlocked();
+        sync_feature_table_unlocked();
+    }
+
+    #[inline(never)]
+    unsafe fn sim_init_configured_unlocked() {
+        (*RENDER_INSTANCES.0.get()).fill(RenderInstanceRecord::identity());
+        let sim_slot = &mut *WORLD_SIM.0.get();
+        drop(sim_slot.take());
+
+        let cfg = *WORLD_CONFIG.0.get();
+        let tables = *WORLD_BUILD_TABLES.0.get();
+        let committed_ref = (*COMMITTED_SCENE.0.get()).as_ref();
+        let default_boxes = build_static_scene_boxes();
+
+        let mut sim = Box::new(WorldSimulation::new(DefaultPhysicsBackend::new()));
+        let nav_q = &mut *PENDING_NAV_QUEUE.0.get();
+        let nav_opt = if nav_q.is_empty() { None } else { Some(nav_q) };
+
+        sim.init_configured(
+            &cfg,
+            &tables,
+            committed_ref,
+            &default_boxes,
+            *PENDING_CAMERA_PROJ.0.get(),
+            nav_opt,
+            &mut *AOSOA_WORLD.0.get(),
+            &mut *FRAME_ARENA.0.get(),
+            &mut *RENDER_HEADER.0.get(),
+            &mut *RENDER_INSTANCES.0.get(),
+            &mut *RENDER_BUCKETS.0.get(),
+            &mut *AUDIO_OUTBOX.0.get(),
+            &mut *RENDER_ANIM_HEADER.0.get(),
+            &mut *SLICE_STATE_HEADER.0.get(),
+            &mut *GAME_UI_STATE_BUFFER.0.get(),
+            &mut *GAME_COMMAND_BUFFER.0.get(),
+            &mut *GAME_EVENT_BUFFER.0.get(),
+            current_wasm_memory_pages(),
+        );
+
+        let box_count = sim
+            .physics
+            .static_scene()
+            .write_box_descs(&mut *STATIC_BOXES.0.get());
+        *LIVE_STATIC_BOX_COUNT.0.get() = box_count as u32;
+        *SCENE_INFO.0.get() = sim.physics.static_scene().info();
+        *sim_slot = Some(sim);
+        sync_nav_telemetry_unlocked();
+        sync_feature_table_unlocked();
     }
 
     // ============================================================================
@@ -312,7 +490,31 @@ mod runtime {
             let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
                 return 0;
             };
-            let out = if auto_initialized {
+            let has_api = sim.entities.is_some()
+                || sim.anim.is_some()
+                || sim.slice.is_some()
+                || (*GAME_COMMAND_BUFFER.0.get()).header.count != 0;
+            let out = if has_api {
+                sim.step_frame_with_api(
+                    dt_seconds,
+                    &mut *INPUT_FRAME.0.get(),
+                    &mut *AOSOA_WORLD.0.get(),
+                    &mut *FRAME_ARENA.0.get(),
+                    &mut *RENDER_HEADER.0.get(),
+                    &mut *RENDER_INSTANCES.0.get(),
+                    &mut *RENDER_BUCKETS.0.get(),
+                    &mut *AUDIO_OUTBOX.0.get(),
+                    current_wasm_memory_pages(),
+                    auto_initialized,
+                    ApiRuntimeBuffers {
+                        cmd_buf: &mut *GAME_COMMAND_BUFFER.0.get(),
+                        event_buf: &mut *GAME_EVENT_BUFFER.0.get(),
+                        ui_state: &mut *GAME_UI_STATE_BUFFER.0.get(),
+                        anim_header: &mut *RENDER_ANIM_HEADER.0.get(),
+                        slice_header: &mut *SLICE_STATE_HEADER.0.get(),
+                    },
+                )
+            } else if auto_initialized {
                 sim.step_frame_preserving_outbox(
                     dt_seconds,
                     &mut *INPUT_FRAME.0.get(),
@@ -337,6 +539,7 @@ mod runtime {
                     current_wasm_memory_pages(),
                 )
             };
+            *SCENE_INFO.0.get() = sim.physics.static_scene().info();
             sync_nav_telemetry_unlocked();
             out
         }
@@ -473,7 +676,220 @@ mod runtime {
     /// Number of active entries populated in `sim_feature_table_ptr()`.
     #[no_mangle]
     pub extern "C" fn sim_feature_table_len() -> u32 {
-        0
+        let _guard = lock_sim_host();
+        unsafe { *SIM_FEATURE_TABLE_LEN.0.get() }
+    }
+
+    // ============================================================================
+    // Gameplay API, Animation / Hero Skinning & Vertical Slice Exports
+    // ============================================================================
+
+    #[no_mangle]
+    pub extern "C" fn sim_config_ptr() -> *mut WorldConfig {
+        WORLD_CONFIG.0.get()
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_build_tables_ptr() -> *mut WorldBuildTables {
+        WORLD_BUILD_TABLES.0.get()
+    }
+
+    #[inline(never)]
+    #[no_mangle]
+    pub extern "C" fn sim_init_configured() {
+        let _guard = lock_sim_host();
+        unsafe {
+            sim_init_configured_unlocked();
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_cmd_ptr() -> *mut GameCommandBuffer {
+        GAME_COMMAND_BUFFER.0.get()
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_event_ptr() -> *const GameEventBuffer {
+        GAME_EVENT_BUFFER.0.get()
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_ui_state_ptr() -> *mut GameUiStateBuffer {
+        GAME_UI_STATE_BUFFER.0.get()
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_scratch_ptr() -> *mut f32 {
+        SIM_SCRATCH.0.get() as *mut f32
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_entity_alloc() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
+                return GAME_NONE_ENTITY;
+            };
+            sim.entities
+                .as_mut()
+                .map_or(GAME_NONE_ENTITY, |r| r.alloc())
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_entity_alive(id: u32) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_ref() else {
+                return 0;
+            };
+            u32::from(sim.entities.as_ref().is_some_and(|r| r.is_alive(id)))
+        }
+    }
+
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    #[no_mangle]
+    pub extern "C" fn sim_entity_pose(id: u32, out_ptr: *mut f32) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_ref() else {
+                return 0;
+            };
+            let Some(reg) = sim.entities.as_ref() else {
+                return 0;
+            };
+            let mut pose = [0.0f32; 7];
+            if !reg.read_pose(id, &*AOSOA_WORLD.0.get(), &mut pose) {
+                return 0;
+            }
+            let dst = if out_ptr.is_null() {
+                SIM_SCRATCH.0.get() as *mut f32
+            } else {
+                out_ptr
+            };
+            for (k, val) in pose.iter().enumerate() {
+                *dst.add(k) = *val;
+            }
+            1
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_anim_header_ptr() -> *const RenderAnimHeader {
+        RENDER_ANIM_HEADER.0.get()
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_hero_table_ptr() -> *const RenderHeroTable {
+        let _guard = lock_sim_host();
+        unsafe {
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
+                if let Some(anim) = sim.anim.as_ref() {
+                    return &anim.hero_table as *const RenderHeroTable;
+                }
+            }
+            EMPTY_HERO_TABLE.0.get()
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_slice_state_ptr() -> *const SliceStateHeader {
+        SLICE_STATE_HEADER.0.get()
+    }
+
+    #[inline(never)]
+    #[no_mangle]
+    pub extern "C" fn sim_slice_restart() {
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
+                return;
+            };
+            sim.restart_slice(
+                &mut *AOSOA_WORLD.0.get(),
+                &mut *FRAME_ARENA.0.get(),
+                &mut *AUDIO_OUTBOX.0.get(),
+                &mut *SLICE_STATE_HEADER.0.get(),
+                &mut *GAME_UI_STATE_BUFFER.0.get(),
+                &mut *GAME_EVENT_BUFFER.0.get(),
+            );
+            *SCENE_INFO.0.get() = sim.physics.static_scene().info();
+            sync_nav_telemetry_unlocked();
+            sync_feature_table_unlocked();
+        }
+    }
+
+    #[inline(never)]
+    #[no_mangle]
+    pub extern "C" fn sim_step_ticks(n: u32) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
+                return 0;
+            };
+            let ticks = sim.step_ticks_configured(
+                n,
+                &mut *INPUT_FRAME.0.get(),
+                &mut *AOSOA_WORLD.0.get(),
+                &mut *FRAME_ARENA.0.get(),
+                &mut *AUDIO_OUTBOX.0.get(),
+                ApiRuntimeBuffers {
+                    cmd_buf: &mut *GAME_COMMAND_BUFFER.0.get(),
+                    event_buf: &mut *GAME_EVENT_BUFFER.0.get(),
+                    ui_state: &mut *GAME_UI_STATE_BUFFER.0.get(),
+                    anim_header: &mut *RENDER_ANIM_HEADER.0.get(),
+                    slice_header: &mut *SLICE_STATE_HEADER.0.get(),
+                },
+            );
+            *SCENE_INFO.0.get() = sim.physics.static_scene().info();
+            sync_nav_telemetry_unlocked();
+            ticks
+        }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_state_hash_lo() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe { compute_world_state_hash_unlocked() as u32 }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_state_hash_hi() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe { (compute_world_state_hash_unlocked() >> 32) as u32 }
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_set_seed(seed: u32) {
+        let _guard = lock_sim_host();
+        unsafe {
+            (*WORLD_CONFIG.0.get()).seed = seed;
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                sim.seed = seed.max(1);
+                #[cfg(feature = "dim3")]
+                if let Some(sw) = sim.slice.as_mut() {
+                    sw.set_seed(seed.max(1));
+                }
+            }
+        }
+    }
+
+    /// Unused helper guard keeping `SLICE_STATE_MAGIC` imported across both `dim3` and `dim2`.
+    #[inline(always)]
+    fn _check_slice_magic_imported() -> u32 {
+        SLICE_STATE_MAGIC
+    }
+
+    /// Read-only inspection helper returning `(player_pos, nearest_enemy_pos)` for integration tests.
+    #[cfg(feature = "dim3")]
+    #[doc(hidden)]
+    pub fn slice_debug_player_and_target() -> Option<([f32; 3], Option<[f32; 3]>)> {
+        let _guard = lock_sim_host();
+        unsafe {
+            let sim = (*WORLD_SIM.0.get()).as_ref()?;
+            let sw = sim.slice.as_ref()?;
+            Some((sw.player.pos, sw.enemies.nearest_target_pos(sw.player.pos)))
+        }
     }
 
     // ============================================================================
@@ -1516,12 +1932,25 @@ mod runtime {
         }
 
         #[test]
-        fn sim_abi_version_and_feature_table_stubs_are_valid() {
+        fn sim_abi_version_and_feature_table_are_valid() {
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap();
             assert_eq!(sim_abi_version(), GERRY_ABI_VERSION);
             let ptr = sim_feature_table_ptr();
             assert!(!ptr.is_null());
             assert_eq!((ptr as usize) % 16, 0);
-            assert_eq!(sim_feature_table_len(), 0);
+            sim_init();
+            let len = sim_feature_table_len();
+            assert!(
+                (2..=SIM_FEATURE_TABLE_MAX_ENTRIES as u32).contains(&len),
+                "expected active feature table length in 2..=16, got {len}"
+            );
+            let slice = unsafe { core::slice::from_raw_parts(ptr, len as usize) };
+            assert!(slice
+                .iter()
+                .any(|e| e.feature_id == FEATURE_GAME && e.ptr != 0));
+            assert!(slice
+                .iter()
+                .any(|e| e.feature_id == FEATURE_COLLISION && e.ptr != 0));
         }
 
         #[test]

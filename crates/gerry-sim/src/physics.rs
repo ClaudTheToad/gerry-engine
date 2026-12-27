@@ -307,6 +307,20 @@ pub trait PhysicsBackend {
         sleeping: bool,
     ) -> bool;
 
+    /// Activates a pre-allocated pooled body at `pool_slot` bound to AoSoA `entity_idx`
+    /// (`rb.user_data = entity_idx`), zero heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    fn activate_pooled_body_for_entity(
+        &mut self,
+        pool_slot: u32,
+        entity_idx: u32,
+        shape_id: u16,
+        pos: [f32; 3],
+        quat: [f32; 4],
+        collision_events: bool,
+        sleeping: bool,
+    ) -> bool;
+
     /// Deactivates a pooled body, disabling both rigid body and collider without freeing slots.
     fn deactivate_pooled_body(&mut self, entity_id: u32) -> bool;
 
@@ -957,7 +971,28 @@ pub mod backend_3d {
             collision_events: bool,
             sleeping: bool,
         ) -> bool {
-            let Some(&(rb_h, col_h)) = self.pool_handles.get(entity_id as usize) else {
+            self.activate_pooled_body_for_entity(
+                entity_id,
+                entity_id,
+                shape_id,
+                pos,
+                quat,
+                collision_events,
+                sleeping,
+            )
+        }
+
+        fn activate_pooled_body_for_entity(
+            &mut self,
+            pool_slot: u32,
+            entity_idx: u32,
+            shape_id: u16,
+            pos: [f32; 3],
+            quat: [f32; 4],
+            collision_events: bool,
+            sleeping: bool,
+        ) -> bool {
+            let Some(&(rb_h, col_h)) = self.pool_handles.get(pool_slot as usize) else {
                 return false;
             };
             let s_idx = shape_id as usize;
@@ -981,6 +1016,7 @@ pub mod backend_3d {
             let safe_p = sanitize_vec3(pos, [0.0, 2.0, 0.0]);
             let safe_q = sanitize_quat(quat);
             if let Some(rb) = self.bodies.get_mut(rb_h) {
+                rb.user_data = entity_idx as u128;
                 rb.set_enabled(true);
                 rb.set_translation(Vector::new(safe_p[0], safe_p[1], safe_p[2]), !sleeping);
                 rb.set_rotation(
@@ -1009,6 +1045,7 @@ pub mod backend_3d {
                 col.set_enabled(false);
             }
             if let Some(rb) = self.bodies.get_mut(rb_h) {
+                rb.user_data = GAME_NONE_ENTITY as u128;
                 rb.set_linvel(Vector::ZERO, false);
                 rb.set_angvel(Vector::ZERO, false);
                 rb.reset_forces(false);
@@ -1867,7 +1904,28 @@ pub mod backend_2d {
             collision_events: bool,
             sleeping: bool,
         ) -> bool {
-            let Some(&(rb_h, col_h)) = self.pool_handles.get(entity_id as usize) else {
+            self.activate_pooled_body_for_entity(
+                entity_id,
+                entity_id,
+                shape_id,
+                pos,
+                quat,
+                collision_events,
+                sleeping,
+            )
+        }
+
+        fn activate_pooled_body_for_entity(
+            &mut self,
+            pool_slot: u32,
+            entity_idx: u32,
+            shape_id: u16,
+            pos: [f32; 3],
+            quat: [f32; 4],
+            collision_events: bool,
+            sleeping: bool,
+        ) -> bool {
+            let Some(&(rb_h, col_h)) = self.pool_handles.get(pool_slot as usize) else {
                 return false;
             };
             let s_idx = shape_id as usize;
@@ -1891,6 +1949,7 @@ pub mod backend_2d {
             let safe_p = sanitize_vec3(pos, [0.0, 2.0, 0.0]);
             let angle = quat_to_rot2_angle(quat);
             if let Some(rb) = self.bodies.get_mut(rb_h) {
+                rb.user_data = entity_idx as u128;
                 rb.set_enabled(true);
                 rb.set_translation(Vector::new(safe_p[0], safe_p[1]), !sleeping);
                 rb.set_rotation(Rotation::from_angle(angle), !sleeping);
@@ -1916,6 +1975,7 @@ pub mod backend_2d {
                 col.set_enabled(false);
             }
             if let Some(rb) = self.bodies.get_mut(rb_h) {
+                rb.user_data = GAME_NONE_ENTITY as u128;
                 rb.set_linvel(Vector::ZERO, false);
                 rb.set_angvel(0.0, false);
                 rb.reset_forces(false);

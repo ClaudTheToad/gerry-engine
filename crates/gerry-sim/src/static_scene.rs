@@ -410,6 +410,114 @@ impl StaticScene {
         }
     }
 
+    /// Builds a configured [`StaticScene`] from arbitrary `(StaticBoxColliderDesc, shape_flags, group_id)`
+    /// box tuples (used by the Vertical Slice `"THE VAULT DOOR"`), sharing the unified BVH, Rapier,
+    /// acoustic enclosure-wall (`STATIC_MAT_OCCLUSION_WALL` | `STATIC_MAT_DOOR`), and nav pipeline.
+    #[inline(never)]
+    pub fn from_boxes_configured(boxes: &[(StaticBoxColliderDesc, u16, u16)]) -> Self {
+        let count = boxes.len().min(GCOL_MAX_SHAPES);
+        let mut shapes = Vec::with_capacity(count);
+        let mut materials = [StaticMaterial::default(); GCOL_MAX_MATERIALS];
+        let mut aabbs = Vec::with_capacity(count);
+        let mut initial_enabled = [0u64; 16];
+        let mut initial_gain_q8 = [0u8; GCOL_MAX_SHAPES];
+
+        for (i, &(sb, extra_flags, group_id)) in boxes[..count].iter().enumerate() {
+            let c = sb.center;
+            let h = sb.half_extents;
+            let min = [c[0] - h[0], c[1] - h[1], c[2] - h[2]];
+            let max = [c[0] + h[0], c[1] + h[1], c[2] + h[2]];
+            let is_wall = (sb.meta[0] - STATIC_MAT_OCCLUSION_WALL).abs() < 0.1
+                || (sb.meta[0] - STATIC_MAT_DOOR).abs() < 0.1;
+
+            let mat_idx = i.min(GCOL_MAX_MATERIALS - 1);
+            materials[mat_idx] = StaticMaterial {
+                absorption: sb.meta[1].clamp(0.0, 1.0),
+                tau_mm: 0,
+                friction: 0.75,
+                restitution: 0.15,
+                surface_class: sb.meta[0].round().clamp(0.0, 255.0) as u8,
+                is_enclosure_wall: is_wall,
+                name_hash: i as u32,
+            };
+
+            #[cfg(feature = "dim3")]
+            let shared = SharedShape::cuboid(h[0], h[1], h[2]);
+            #[cfg(all(feature = "dim2", not(feature = "dim3")))]
+            let shared = SharedShape::cuboid(h[0], h[1]);
+
+            #[cfg(feature = "dim3")]
+            aabbs.push(Aabb::new(
+                Vector::new(min[0], min[1], min[2]),
+                Vector::new(max[0], max[1], max[2]),
+            ));
+            #[cfg(all(feature = "dim2", not(feature = "dim3")))]
+            aabbs.push(Aabb::new(
+                Vector::new(min[0], min[2]),
+                Vector::new(max[0], max[2]),
+            ));
+
+            shapes.push(StaticShape {
+                name_hash: i as u32,
+                kind: GCOL_SHAPE_BOX,
+                material_id: mat_idx as u8,
+                flags: extra_flags
+                    | GCOL_SHAPE_FLAG_PHYS
+                    | GCOL_SHAPE_FLAG_ACOUSTIC
+                    | GCOL_SHAPE_FLAG_AXIS_ALIGNED,
+                group_id,
+                thickness_override_mm: 0,
+                aabb_min: min,
+                aabb_max: max,
+                box_center: c,
+                box_half_extents: h,
+                geom: LeafGeom::Aabb {
+                    min,
+                    max,
+                    center: c,
+                    shape: shared,
+                },
+            });
+            initial_enabled[i >> 6] |= 1u64 << (i & 63);
+            initial_gain_q8[i] = 255;
+        }
+
+        let bvh = Bvh::from_leaves(BvhBuildStrategy::Ploc, &aabbs);
+        let info = SceneInfo {
+            status: GCOL_STATUS_OK,
+            shape_count: count as u32,
+            tri_count: 0,
+            hull_count: 0,
+            box_count: count as u16,
+            heap_est_bytes: (shapes.len() * core::mem::size_of::<StaticShape>() + aabbs.len() * 80)
+                as u32,
+            hash_lo: 0,
+            hash_hi: 0,
+            epoch: 0,
+        };
+
+        let data = Arc::new(StaticSceneData {
+            shapes,
+            materials,
+            material_count: count.min(GCOL_MAX_MATERIALS),
+            bvh,
+            ground_plane: GroundPlane::Xz,
+            is_dim2_scene: false,
+            info,
+            has_non_box_thickness: false,
+            initial_enabled,
+            initial_gain_q8,
+        });
+
+        Self {
+            enabled: data.initial_enabled,
+            gain_q8: data.initial_gain_q8,
+            data,
+            epoch: 0,
+            dirty_aabb: None,
+        }
+    }
+
     /// Validates and constructs a [`StaticScene`] from a staged GCOL v1 binary blob.
     /// Never panics on malformed input; returns deterministic `GCOL_STATUS_*` (`1..=11`) on error.
     #[inline(never)]
