@@ -1,4 +1,5 @@
 import type * as THREE from 'three';
+import type { VatMaterialBinding } from './tsl-vat.js';
 
 export type RenderBackendKind = 'webgpu' | 'webgl2';
 
@@ -51,6 +52,10 @@ export interface PbrMaterialSpec {
   readonly normalMap?: THREE.Texture | null;
   readonly ormMap?: THREE.Texture | null;
   readonly normalScale?: number;
+  readonly vat?: VatMaterialBinding;
+  readonly unlit?: boolean;
+  readonly castShadow?: boolean;
+  readonly receiveShadow?: boolean;
 }
 
 export type StaticBlockKind = 'ground' | 'pillar' | 'wall' | 'roof' | 'prop';

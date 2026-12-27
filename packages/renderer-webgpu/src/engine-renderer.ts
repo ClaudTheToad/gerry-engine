@@ -6,28 +6,41 @@ import {
 } from 'three/webgpu';
 import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import {
+  RENDER_ANIM_MAX_INSTANCES,
   RENDER_INSTANCE_RECORD_BYTES,
   RENDER_MAX_BUCKETS,
   RENDER_MAX_INSTANCES,
 } from '@gerry-engine/abi';
 import { AssetStreamer } from './asset-streamer.js';
+import {
+  HeroSkinningManager,
+  type HeroArchetypeDescriptor,
+} from './hero-skinning.js';
+import { NavDebugOverlay } from './nav-debug.js';
 import { EnginePostPipeline } from './post-pipeline.js';
 import {
   ProceduralPbrAssetCatalog,
   createProceduralEnvironmentTexture,
 } from './procedural-pbr-assets.js';
 import {
+  CollisionDebugOverlay,
   StaticArchitectureBuilder,
   createDefaultStressArenaSpecs,
 } from './static-architecture.js';
 import { ZeroGcTelemetryHud } from './telemetry-hud.js';
 import {
   createCohortShell,
+  createDualTierAnimStorageResources,
   createDualTierStorageResources,
   packCohortKey,
   type CohortShellHandle,
+  type DualTierAnimStorageResources,
   type DualTierStorageResources,
 } from './tsl-cohort-material.js';
+import {
+  validateIndexedVatGeometry,
+  type VatMaterialBinding,
+} from './tsl-vat.js';
 import type {
   BucketDrawCommand,
   EngineRendererOptions,
@@ -60,6 +73,9 @@ export class EngineRenderer {
   public readonly renderer: WebGPURenderer;
   public readonly catalog: ProceduralPbrAssetCatalog;
   public readonly staticArchitecture = new StaticArchitectureBuilder();
+  public readonly heroSkinning = new HeroSkinningManager(this.scene);
+  public readonly collisionDebug = new CollisionDebugOverlay();
+  public readonly navDebug = new NavDebugOverlay();
   public readonly streamer: AssetStreamer;
   public readonly arenaSync = new WasmRenderArenaSync(
     RENDER_MAX_INSTANCES,
@@ -76,6 +92,7 @@ export class EngineRenderer {
   private deviceLost = false;
   private backendKind: RenderBackendKind;
   private storageResources: DualTierStorageResources | null = null;
+  private animStorageResources: DualTierAnimStorageResources | null = null;
   private postPipeline: EnginePostPipeline | null = null;
   private hud: ZeroGcTelemetryHud | null = null;
 
@@ -104,6 +121,10 @@ export class EngineRenderer {
   };
 
   private readonly cohortShells = new Map<number, CohortShellHandle[]>();
+  private readonly cohortShadowPolicy = new Map<
+    number,
+    { readonly castShadow?: boolean; readonly receiveShadow?: boolean }
+  >();
   private readonly activeShellsPrevFrame: CohortShellHandle[] = [];
   private readonly bucketCursorByKey = new Map<number, number>();
   private readonly deviceLostSyncResult: WasmRenderSyncResult = {
@@ -226,6 +247,10 @@ export class EngineRenderer {
     return this.storageResources;
   }
 
+  public get dualTierAnimStorage(): DualTierAnimStorageResources | null {
+    return this.animStorageResources;
+  }
+
   public get telemetryHud(): ZeroGcTelemetryHud | null {
     return this.hud;
   }
@@ -262,6 +287,14 @@ export class EngineRenderer {
       undefined,
       RENDER_MAX_INSTANCES,
     );
+    this.animStorageResources = createDualTierAnimStorageResources(
+      isWebGPU,
+      undefined,
+      RENDER_ANIM_MAX_INSTANCES,
+    );
+
+    this.scene.add(this.collisionDebug.object3d);
+    this.scene.add(this.navDebug.object3d);
 
     this.setupLightingAndCsm();
     this.setupProceduralIbl();
@@ -454,6 +487,96 @@ export class EngineRenderer {
     return batch;
   }
 
+  /** Builds static architecture directly from Wasm `StaticBoxColliderDesc` boxes (`?debug=collision` aware). */
+  public setStaticArchitectureFromWasm(
+    wasmMemory: WebAssembly.Memory,
+    byteOffset: number,
+    boxCount: number,
+    strideFloats?: number,
+    skipIndices?: ReadonlySet<number>,
+  ): THREE.BatchedMesh {
+    const batch = this.staticArchitecture.buildFromWasmBoxes(
+      wasmMemory,
+      byteOffset,
+      boxCount,
+      strideFloats,
+      skipIndices,
+    );
+    this.scene.add(batch);
+    if (this.collisionDebug.isVisible()) {
+      this.collisionDebug.buildFromWasmBoxes(wasmMemory, byteOffset, boxCount, strideFloats);
+    }
+    return batch;
+  }
+
+  /** Configures per-cohort `castShadow` / `receiveShadow` overrides (e.g. `castShadow: false` on bullets). */
+  public registerCohortShadowPolicy(
+    meshId: number,
+    policy: { readonly castShadow?: boolean; readonly receiveShadow?: boolean },
+    materialId?: number,
+  ): void {
+    const mId = meshId >>> 0;
+    const key =
+      materialId === undefined ? packCohortKey(mId, 0xffff) : packCohortKey(mId, materialId);
+    this.cohortShadowPolicy.set(key, policy);
+    for (const pool of this.cohortShells.values()) {
+      for (const shell of pool) {
+        if (shell.meshId !== mId) continue;
+        if (materialId !== undefined && shell.materialId !== (materialId >>> 0)) continue;
+        if (policy.castShadow !== undefined) shell.mesh.castShadow = policy.castShadow;
+        if (policy.receiveShadow !== undefined) shell.mesh.receiveShadow = policy.receiveShadow;
+      }
+    }
+  }
+
+  /** Registers an animated GLTF / SkinnedMesh hierarchy + clips for the <=32 GPU hero pool. */
+  public registerHeroArchetype(desc: HeroArchetypeDescriptor): void {
+    this.heroSkinning.registerArchetype(desc);
+  }
+
+  /**
+   * Registers an indexed VAT crowd mesh + `gerry.vat/1` binding for `(meshId, materialId)`.
+   * Enforces S1 indexed-geometry invariant (`geometry.index !== null`) and configures shadow policy.
+   */
+  public registerVatCohort(
+    meshId: number,
+    materialId: number,
+    geometry: THREE.BufferGeometry,
+    materialSpec: PbrMaterialSpec,
+    vat: VatMaterialBinding,
+  ): void {
+    validateIndexedVatGeometry(geometry);
+    this.registerCohortGeometry(meshId, geometry);
+    this.registerCohortMaterial(materialId, {
+      ...materialSpec,
+      vat,
+    });
+    if (
+      materialSpec.castShadow !== undefined ||
+      materialSpec.receiveShadow !== undefined
+    ) {
+      this.registerCohortShadowPolicy(
+        meshId,
+        {
+          castShadow: materialSpec.castShadow,
+          receiveShadow: materialSpec.receiveShadow,
+        },
+        materialId,
+      );
+    }
+  }
+
+  public setCollisionDebug(enabled: boolean, gcolBytes?: Uint8Array): void {
+    if (gcolBytes) {
+      this.collisionDebug.buildFromGcolBlob(gcolBytes);
+    }
+    this.collisionDebug.setVisible(enabled);
+  }
+
+  public setNavDebug(enabled: boolean): void {
+    this.navDebug.setVisible(enabled);
+  }
+
   private evictCohortShellsMatching(predicate: (shell: CohortShellHandle) => boolean): void {
     for (const [key, pool] of this.cohortShells) {
       if (pool.length === 0 || !predicate(pool[0]!)) continue;
@@ -514,14 +637,21 @@ export class EngineRenderer {
 
     const baseGeom = this.catalog.getOrSynthesizeGeometry(meshId);
     const matSpec = this.catalog.getOrSynthesizeMaterialSpec(materialId);
+    const exactPolicy = this.cohortShadowPolicy.get(packCohortKey(meshId, materialId));
+    const meshPolicy = this.cohortShadowPolicy.get(packCohortKey(meshId, 0xffff));
+    const castShadow =
+      exactPolicy?.castShadow ?? meshPolicy?.castShadow ?? matSpec.castShadow ?? true;
+    const receiveShadow =
+      exactPolicy?.receiveShadow ?? meshPolicy?.receiveShadow ?? matSpec.receiveShadow ?? true;
     const shell = createCohortShell(
       meshId,
       materialId,
       baseGeom,
       matSpec,
       this.storageResources,
-      true,
-      true,
+      castShadow,
+      receiveShadow,
+      this.animStorageResources,
     );
     pool[slotIndex] = shell;
     this.scene.add(shell.mesh);
@@ -533,8 +663,9 @@ export class EngineRenderer {
    * 1. Detachment-safe Wasm arena sync + partial `queue.writeBuffer` / `gl.texSubImage2D` upload
    * 2. Optional camera pose synchronization from `RenderFrameHeader`
    * 3. O(activeBuckets) `THREE.InstancedBufferGeometry.instanceCount` & `uFirstInstance` dispatch
-   * 4. `RenderPipeline` HDR -> Bloom -> AgX -> FXAA pass (or direct render)
-   * 5. Optional zero-GC Tier-2 bitmap telemetry & crosshair HUD pass
+   * 4. Optional v0.2 VAT anim stream (`RenderAnimHeader`) & `HeroSkinningManager` (`RenderHeroTable`)
+   * 5. `RenderPipeline` HDR -> Bloom -> AgX -> FXAA pass (or direct render)
+   * 6. Optional zero-GC Tier-2 bitmap telemetry & crosshair HUD pass
    */
   public renderFromWasm(
     wasmMemory: WebAssembly.Memory,
@@ -542,6 +673,9 @@ export class EngineRenderer {
     options?: {
       syncCamera?: boolean;
       telemetry?: HudTelemetrySnapshot;
+      animHeaderByteOffset?: number;
+      navInfoByteOffset?: number;
+      navLayerByteOffset?: number;
     },
   ): WasmRenderSyncResult {
     if (!this.initialized || !this.storageResources) {
@@ -557,6 +691,36 @@ export class EngineRenderer {
       ssboAttr: this.storageResources.ssboAttr,
       webglDataTex: this.storageResources.webglDataTex,
     });
+
+    let animFirstInstance = 0;
+    if (
+      options?.animHeaderByteOffset !== undefined &&
+      options.animHeaderByteOffset !== 0 &&
+      this.animStorageResources
+    ) {
+      const animRes = this.arenaSync.syncAnim(wasmMemory, options.animHeaderByteOffset, {
+        isWebGPU: this.animStorageResources.isWebGPU,
+        renderer: this.renderer,
+        animSsboAttr: this.animStorageResources.ssboAttr,
+        animWebglDataTex: this.animStorageResources.webglDataTex,
+      });
+      animFirstInstance = animRes.animFirstInstance;
+      this.heroSkinning.syncFromArena(this.arenaSync, animRes.heroCount);
+    }
+
+    if (
+      this.navDebug.isVisible() &&
+      options?.navInfoByteOffset !== undefined &&
+      options.navInfoByteOffset !== 0 &&
+      options?.navLayerByteOffset !== undefined &&
+      options.navLayerByteOffset !== 0
+    ) {
+      this.navDebug.updateFromWasm(
+        wasmMemory,
+        options.navInfoByteOffset,
+        options.navLayerByteOffset,
+      );
+    }
 
     if (options?.syncCamera ?? true) {
       const projectionChanged = this.arenaSync.applyCameraFromHeader(this.camera);
@@ -589,6 +753,9 @@ export class EngineRenderer {
 
       const shell = this.getOrCreateCohortShell(cmd.meshId, cmd.materialId, slotIndex);
       shell.uFirstInstance.value = cmd.firstInstance;
+      if (shell.uAnimFirst) {
+        shell.uAnimFirst.value = animFirstInstance;
+      }
       shell.instancedGeometry.instanceCount = clampedCount;
       shell.mesh.visible = true;
       this.activeShellsPrevFrame.push(shell);
@@ -688,10 +855,15 @@ export class EngineRenderer {
     this.hud = null;
 
     this.staticArchitecture.dispose();
+    this.heroSkinning.dispose();
+    this.collisionDebug.dispose();
+    this.navDebug.dispose();
     this.catalog.dispose();
     this.streamer.dispose();
     this.storageResources?.dispose();
     this.storageResources = null;
+    this.animStorageResources?.dispose();
+    this.animStorageResources = null;
 
     this.iblRenderTarget?.dispose();
     this.iblRenderTarget = null;

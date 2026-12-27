@@ -21,10 +21,20 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       disablePostProcessing: false,
       disableHud: false,
       noBoot: false,
+      mode: 'stress',
+      difficulty: 'normal',
+      seed: null,
+      nav: false,
+      navdebug: false,
+      debug: null,
+      replay: null,
+      e2e: false,
     });
 
     expect(
-      parseEngineUrlFlags('?forceWebGL=1&forceModeB=true&forceSimd128=1&preset=high&noBoot=1'),
+      parseEngineUrlFlags(
+        '?forceWebGL=1&forceModeB=true&forceSimd128=1&preset=high&noBoot=1&mode=slice&difficulty=stress&seed=42&nav=1&navdebug=1&debug=collision&replay=run1&e2e=1',
+      ),
     ).toEqual({
       forceWebGL: true,
       forceModeB: true,
@@ -33,6 +43,14 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       disablePostProcessing: false,
       disableHud: false,
       noBoot: true,
+      mode: 'slice',
+      difficulty: 'stress',
+      seed: 42,
+      nav: true,
+      navdebug: true,
+      debug: 'collision',
+      replay: 'run1',
+      e2e: true,
     });
   });
 

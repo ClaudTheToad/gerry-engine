@@ -1,0 +1,61 @@
+{
+  "name": "@gerry-engine/gameplay",
+  "version": "0.2.0",
+  "description": "High-level zero-GC TypeScript gameplay authoring SDK for Gerry Engine (defineGame, defineBehavior, world, audio, input, camera, ui, worker host).",
+  "license": "Apache-2.0 OR MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git",
+    "directory": "packages/gameplay"
+  },
+  "homepage": "https://alexandrecoutu82-source.github.io/gerry-engine/",
+  "bugs": {
+    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
+  },
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./worker": "./src/worker.ts",
+    "./unstable": "./src/unstable.ts"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      },
+      "./worker": {
+        "types": "./dist/worker.d.ts",
+        "import": "./dist/worker.js"
+      },
+      "./unstable": {
+        "types": "./dist/unstable.d.ts",
+        "import": "./dist/unstable.js"
+      }
+    }
+  },
+  "scripts": {
+    "test": "vitest run --root ../.. packages/gameplay/tests",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@gerry-engine/abi": "workspace:*",
+    "@gerry-engine/audio-host": "workspace:*",
+    "@gerry-engine/platform-input": "workspace:*",
+    "@gerry-engine/renderer-webgpu": "workspace:*",
+    "@gerry-engine/runtime": "workspace:*",
+    "@gerry-engine/ui-layer": "workspace:*"
+  }
+}

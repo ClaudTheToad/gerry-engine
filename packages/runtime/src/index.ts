@@ -59,6 +59,36 @@ export function detectEngineHostCapabilities(
 
 export const ENGINE_RUNTIME_INPUT_BYTES = INPUT_FRAME_STATE_BYTES;
 
-export * from './types';
+export type {
+  AssetStreamingProbeRequest,
+  AssetStreamingProbeResult,
+  EngineGameBridgeApi,
+  EngineGameHost,
+  EngineGameHostContext,
+  EngineHostMode,
+  EngineNavApi,
+  EngineNavStatsSnapshot,
+  EngineRuntimeCoreOptions,
+  EngineRuntimeMetrics,
+  EngineSimdTier,
+  EngineSliceStateSnapshot,
+  SimFeatureEntry,
+  SimWasmExports,
+  WorkerIncomingMessage,
+  WorkerOutgoingMessage,
+} from './types';
+
 export { EngineRuntimeCore } from './runtime-core';
-export * from './bootstrap';
+
+export type { WorkerSessionHooks } from './engine.worker';
+
+export {
+  bootstrapEngine,
+  parseEngineUrlFlags,
+  resolveWasmBaseUrl,
+  type BootstrapEngineOptions,
+  type EngineBootstrapHandle,
+  type EngineDifficultyPreset,
+  type EngineRunMode,
+  type ParsedEngineUrlFlags,
+} from './bootstrap';

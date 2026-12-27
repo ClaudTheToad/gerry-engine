@@ -1,4 +1,4 @@
-import { supportsWasmRelaxedSimd } from '@gerry-engine/abi';
+import { GAME_UI_SLOTS, GERRY_ABI_VERSION, supportsWasmRelaxedSimd } from '@gerry-engine/abi';
 import {
   type AudioCommandTransport,
   AudioEngineHost,
@@ -21,12 +21,18 @@ import type { EngineRuntimeCore } from './runtime-core';
 import type {
   AssetStreamingProbeRequest,
   AssetStreamingProbeResult,
+  EngineGameBridgeApi,
+  EngineGameHost,
   EngineHostMode,
+  EngineNavApi,
   EngineRuntimeMetrics,
   EngineSimdTier,
   WorkerIncomingMessage,
   WorkerOutgoingMessage,
 } from './types';
+
+export type EngineRunMode = 'stress' | 'slice' | 'horde';
+export type EngineDifficultyPreset = 'story' | 'normal' | 'stress' | 'mobile';
 
 export interface ParsedEngineUrlFlags {
   readonly forceWebGL: boolean;
@@ -36,6 +42,14 @@ export interface ParsedEngineUrlFlags {
   readonly disablePostProcessing: boolean;
   readonly disableHud: boolean;
   readonly noBoot: boolean;
+  readonly mode: EngineRunMode;
+  readonly difficulty: EngineDifficultyPreset;
+  readonly seed: number | null;
+  readonly nav: boolean;
+  readonly navdebug: boolean;
+  readonly debug: string | null;
+  readonly replay: string | null;
+  readonly e2e: boolean;
 }
 
 export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
@@ -52,6 +66,23 @@ export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
         ? 'mobile-balanced'
         : 'competitive-120hz';
 
+  const modeRaw = (params.get('mode') ?? 'stress').toLowerCase();
+  const mode: EngineRunMode =
+    modeRaw === 'slice' ? 'slice' : modeRaw === 'horde' ? 'horde' : 'stress';
+
+  const diffRaw = (params.get('difficulty') ?? 'normal').toLowerCase();
+  const difficulty: EngineDifficultyPreset =
+    diffRaw === 'story' || diffRaw === 'stress' || diffRaw === 'mobile' ? diffRaw : 'normal';
+
+  const seedRaw = params.get('seed');
+  let seed: number | null = null;
+  if (seedRaw !== null && seedRaw.trim() !== '') {
+    const parsed = Number(seedRaw);
+    if (Number.isInteger(parsed) && parsed >= 0) {
+      seed = parsed >>> 0;
+    }
+  }
+
   return {
     forceWebGL: flag('forceWebGL'),
     forceModeB: flag('forceModeB'),
@@ -60,6 +91,14 @@ export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
     disablePostProcessing: flag('noPost'),
     disableHud: flag('noHud'),
     noBoot: flag('noBoot'),
+    mode,
+    difficulty,
+    seed,
+    nav: flag('nav'),
+    navdebug: flag('navdebug'),
+    debug: params.get('debug'),
+    replay: params.get('replay'),
+    e2e: flag('e2e'),
   };
 }
 
@@ -74,6 +113,19 @@ export interface BootstrapEngineOptions {
   readonly enablePostProcessing?: boolean;
   readonly enableHud?: boolean;
   readonly autoLockOnCanvasClick?: boolean;
+  /** Optional custom Worker factory for Mode A (`hostGameWorker`). */
+  readonly workerFactory?: () => Worker;
+  /** Optional TS Gameplay host (runs in Mode B when `workerFactory` is omitted). */
+  readonly gameHost?: EngineGameHost;
+  /** Optional `.gcol` collision blob URL staged/committed before `sim_init_configured()`. */
+  readonly sceneUrl?: string;
+  /** Optional raw `.gcol` bytes staged/committed before `sim_init_configured()`. */
+  readonly sceneGcolBytes?: Uint8Array;
+  readonly useConfiguredInit?: boolean;
+  readonly collisionDebug?: boolean;
+  readonly navDebug?: boolean;
+  /** Receives `g.ui.state` Float32Array snapshots (`<= 30 Hz` in Mode A worker bridge). */
+  readonly onUiState?: (slots: Float32Array) => void;
   /** Maximum milliseconds to await Mode A Engine Worker `READY` handshake (default `30_000`). */
   readonly initTimeoutMs?: number;
   readonly onRuntimeError?: (err: Error) => void;
@@ -91,12 +143,16 @@ export interface EngineBootstrapHandle {
   readonly webHidDualSense: WebHidDualSenseModule;
   readonly uiOverlay: EngineUiOverlay;
   readonly audioHost: AudioEngineHost | null;
+  readonly game: EngineGameBridgeApi;
+  readonly nav: EngineNavApi;
   requestMetrics(timeoutMs?: number): Promise<EngineRuntimeMetrics>;
   probeAssetStreaming(request: AssetStreamingProbeRequest): Promise<AssetStreamingProbeResult>;
   resumeAudio(): Promise<void>;
   setPaused(paused: boolean): void;
   toggleHud(): void;
   setBusGain(busId: number, linearGain: number): void;
+  setCollisionDebug(enabled: boolean): void;
+  setNavDebug(enabled: boolean): void;
   dispose(): Promise<void>;
 }
 
@@ -210,8 +266,14 @@ export async function bootstrapEngine(
   const hasWorker = typeof Worker !== 'undefined';
   const canTransferOffscreen = typeof canvas.transferControlToOffscreen === 'function';
   const useModeA =
-    isIsolated && !forceModeB && hasOffscreenCanvas && hasWorker && canTransferOffscreen;
+    isIsolated &&
+    !forceModeB &&
+    (!options.gameHost || Boolean(options.workerFactory)) &&
+    hasOffscreenCanvas &&
+    hasWorker &&
+    canTransferOffscreen;
   const hostMode: EngineHostMode = useModeA ? 'worker-sab' : 'main-fallback';
+  const latestUiState = new Float32Array(GAME_UI_SLOTS);
 
   // 1. Initialize AudioEngineHost (`AudioContext` + `#![no_std]` `AudioWorkletNode`) on Main Thread
   let audioHost: AudioEngineHost | null = null;
@@ -507,10 +569,12 @@ export async function bootstrapEngine(
   try {
     if (useModeA) {
       const offscreen = canvas.transferControlToOffscreen();
-      worker = new Worker(new URL('./engine.worker.ts', import.meta.url), {
-        type: 'module',
-        name: 'gerry-engine-sim-render-worker',
-      });
+      worker = options.workerFactory
+        ? options.workerFactory()
+        : new Worker(new URL('./engine.worker.ts', import.meta.url), {
+            type: 'module',
+            name: 'gerry-engine-sim-render-worker',
+          });
 
       let bootSettled = false;
       const readyPromise = new Promise<{
@@ -560,6 +624,9 @@ export async function bootstrapEngine(
               pendingAssetProbes.delete(data.requestId);
               waiter.resolve(data.result);
             }
+          } else if (data.type === 'UI_STATE') {
+            latestUiState.set(data.slots.subarray(0, GAME_UI_SLOTS));
+            options.onUiState?.(latestUiState);
           } else if (data.type === 'DISPOSED') {
             workerDisposedResolve?.();
             workerDisposedResolve = null;
@@ -633,6 +700,11 @@ export async function bootstrapEngine(
         enablePostProcessing,
         enableHud,
         audioSuspended: isAudioContextSuspended(),
+        ...(options.sceneUrl ? { sceneUrl: options.sceneUrl } : {}),
+        ...(options.sceneGcolBytes ? { sceneGcolBytes: options.sceneGcolBytes } : {}),
+        ...(options.useConfiguredInit ? { useConfiguredInit: true } : {}),
+        ...(options.collisionDebug ? { collisionDebug: true } : {}),
+        ...(options.navDebug ? { navDebug: true } : {}),
       };
       // Transfer exclusive SPSC SAB producer ownership to `engine.worker.ts` BEFORE posting `INIT`,
       // so Main Thread AudioContext resume/statechange can never race writes to SAB `head`.
@@ -664,6 +736,16 @@ export async function bootstrapEngine(
         enablePostProcessing,
         enableHud,
         audioSuspended: isAudioContextSuspended(),
+        sceneUrl: options.sceneUrl,
+        sceneGcolBytes: options.sceneGcolBytes,
+        useConfiguredInit: options.useConfiguredInit,
+        collisionDebug: options.collisionDebug,
+        navDebug: options.navDebug,
+        gameHost: options.gameHost,
+        onUiStateSnapshot: (slots) => {
+          latestUiState.set(slots.subarray(0, GAME_UI_SLOTS));
+          options.onUiState?.(latestUiState);
+        },
         onBeforeFrame: () => {
           gamepadPoller.poll(uiOverlay.isPaused(), windowFocused);
         },
@@ -899,6 +981,53 @@ export async function bootstrapEngine(
   };
   canvas.addEventListener('click', onCanvasClick);
 
+  const workerFeaturesFallback = new Map();
+  const gameApi: EngineGameBridgeApi = mainThreadCore
+    ? mainThreadCore.getGameBridgeApi()
+    : {
+        sim: null,
+        abiVersion: GERRY_ABI_VERSION,
+        features: workerFeaturesFallback,
+        readUiState: (out = new Float32Array(GAME_UI_SLOTS)) => {
+          out.set(latestUiState.subarray(0, out.length));
+          return out;
+        },
+        readSliceState: () => null,
+      };
+
+  const postNavCommand = (
+    op: Extract<WorkerIncomingMessage, { type: 'NAV_COMMAND' }>['op'],
+    args: readonly number[],
+  ): void => {
+    if (worker && !workerFailed) {
+      const msg: WorkerIncomingMessage = { type: 'NAV_COMMAND', op, args };
+      worker.postMessage(msg);
+    }
+  };
+
+  const navApi: EngineNavApi = mainThreadCore
+    ? mainThreadCore.getNavApi()
+    : {
+        configure: (originX, originZ, cellM, w, h) => {
+          postNavCommand('configure', [originX, originZ, cellM, w, h]);
+          return 0;
+        },
+        setGoal: (x, z) => {
+          postNavCommand('setGoal', [x, z]);
+          return 0;
+        },
+        addGoal: (slot, x, z, flags = 0) => {
+          postNavCommand('addGoal', [slot, x, z, flags]);
+          return 0;
+        },
+        releaseGoal: (slot) => postNavCommand('releaseGoal', [slot]),
+        stampCircle: (cx, cz, r, cost) => postNavCommand('stampCircle', [cx, cz, r, cost]),
+        unstamp: (id) => postNavCommand('unstamp', [id]),
+        setAvoidance: (enabled) => postNavCommand('setAvoidance', [enabled ? 1 : 0]),
+        readInfo: () => null,
+        readStats: () => null,
+      };
+
   return {
     hostMode,
     backend: negotiatedBackend,
@@ -911,6 +1040,8 @@ export async function bootstrapEngine(
     webHidDualSense,
     uiOverlay,
     audioHost,
+    game: gameApi,
+    nav: navApi,
     async requestMetrics(timeoutMs = 20_000): Promise<EngineRuntimeMetrics> {
       if (mainThreadCore) {
         return mainThreadCore.getMetricsSnapshot();
@@ -999,6 +1130,22 @@ export async function bootstrapEngine(
     },
     setBusGain(busId: number, linearGain: number): void {
       setEngineBusGain(busId, linearGain);
+    },
+    setCollisionDebug(enabled: boolean): void {
+      if (worker && !workerFailed) {
+        const msg: WorkerIncomingMessage = { type: 'SET_COLLISION_DEBUG', enabled };
+        worker.postMessage(msg);
+      } else if (mainThreadCore) {
+        mainThreadCore.setCollisionDebug(enabled);
+      }
+    },
+    setNavDebug(enabled: boolean): void {
+      if (worker && !workerFailed) {
+        const msg: WorkerIncomingMessage = { type: 'SET_NAV_DEBUG', enabled };
+        worker.postMessage(msg);
+      } else if (mainThreadCore) {
+        mainThreadCore.setNavDebug(enabled);
+      }
     },
     dispose(): Promise<void> {
       if (disposePromise) return disposePromise;

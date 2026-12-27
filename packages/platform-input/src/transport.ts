@@ -80,6 +80,7 @@ export const INPUT_SOURCE_DEFAULT = 1 as const;
 export const INPUT_SOURCE_KEYBOARD = 1 as const;
 export const INPUT_SOURCE_MOUSE = 2 as const;
 export const INPUT_SOURCE_GAMEPAD = 4 as const;
+export const INPUT_SOURCE_TOUCH = 8 as const;
 
 export interface InputTransport {
   readonly buffer: SharedArrayBuffer | ArrayBuffer;
