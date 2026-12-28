@@ -1,11 +1,17 @@
 import { InputAction } from '@gerry-engine/abi';
+import type { GameHandle } from '@gerry-engine/gameplay';
 import { TouchInputController } from '@gerry-engine/platform-input';
-import type { EngineBootstrapHandle, ParsedEngineUrlFlags } from '@gerry-engine/runtime';
+import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime';
 import { TouchControls } from '@gerry-engine/ui-layer';
+
+export type FoundryUiHandle = Pick<
+  GameHandle,
+  'backend' | 'hostMode' | 'inputTransport' | 'uiOverlay' | 'resumeAudio' | 'setPaused'
+>;
 
 export interface FoundryUiOptions {
   readonly uiMount: HTMLElement;
-  readonly handle: EngineBootstrapHandle;
+  readonly handle: FoundryUiHandle;
   readonly flags: ParsedEngineUrlFlags;
   readonly initialTour: boolean;
   readonly mobilePreset: boolean;
@@ -83,7 +89,7 @@ const FOUNDRY_CREDITS: readonly CreditEntry[] = [
 
 const INPUT_SOURCE_HUD_UI = 16;
 
-function pulseAction(handle: EngineBootstrapHandle, actionId: number): void {
+function pulseAction(handle: FoundryUiHandle, actionId: number): void {
   const nowUs = Math.round(performance.now() * 1000);
   handle.inputTransport.pressAction(actionId, nowUs, INPUT_SOURCE_HUD_UI);
   window.setTimeout(() => {
@@ -259,21 +265,26 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
   const coarsePointer =
     typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
   const showTouch = mobilePreset || coarsePointer;
+  const existingTouchEl = uiMount.querySelector<HTMLElement>('.ge-touch-controls');
   let touchController: TouchInputController | null = null;
   let touchControls: TouchControls | null = null;
 
   if (showTouch) {
-    touchController = new TouchInputController({
-      transport: handle.inputTransport,
-      onPauseToggleRequested: () => {
-        handle.setPaused(!handle.uiOverlay.isPaused());
-      },
-    });
-    touchControls = new TouchControls({
-      mountNode: uiMount,
-      controller: touchController,
-      initialVisible: true,
-    });
+    if (existingTouchEl) {
+      existingTouchEl.setAttribute('data-visible', 'true');
+    } else {
+      touchController = new TouchInputController({
+        transport: handle.inputTransport,
+        onPauseToggleRequested: () => {
+          handle.setPaused(!handle.uiOverlay.isPaused());
+        },
+      });
+      touchControls = new TouchControls({
+        mountNode: uiMount,
+        controller: touchController,
+        initialVisible: true,
+      });
+    }
   }
 
   let lastSummaryKey = '';
