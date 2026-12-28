@@ -12,6 +12,7 @@ import {
   GAB_HEADER_BYTES,
   GAB_MAGIC,
   GAB_VERSION,
+  STREAM_PING_PONG_HALF_BYTES,
   computeDopplerPitch,
   createDefaultDopplerSettings,
   createSpatialAudio,
@@ -25,10 +26,27 @@ const LITE_WASM_PATH = resolve(
   '../../audio-host/dist/gerry_audio_dsp.lite.wasm',
 );
 
-async function flushMessages(turns = 8): Promise<void> {
+async function flushMessages(turns = 4): Promise<void> {
   for (let i = 0; i < turns; i++) {
-    await new Promise<void>((r) => setTimeout(r, 4));
+    await new Promise<void>((r) => setTimeout(r, 1));
   }
+}
+
+async function pumpAudioFrames(
+  audio: { update(dtSeconds?: number): unknown },
+  kernel: EngineAudioWorkletKernel,
+  outL: Float32Array,
+  outR: Float32Array,
+  frames = 18,
+  dt = 1 / 60,
+): Promise<void> {
+  for (let i = 0; i < frames; i++) {
+    audio.update(dt);
+    await flushMessages(2);
+    kernel.processQuantum(outL, outR);
+    await flushMessages(2);
+  }
+  audio.update(dt);
 }
 
 function buildMinimalGabBank(name: string, sampleFrames = 64): Uint8Array {
@@ -322,6 +340,403 @@ describe('@gerry-engine/audio — Facade, Buses, Zones, Doppler, Loader, Strings
     expect(audio.profile).toBe('lite');
     expect(audio.host.slabCapacityBytes).toBe(16 * 1024 * 1024);
     expect(kernel.exports?.dsp_slab_capacity_bytes()).toBe(16 * 1024 * 1024);
+    await audio.dispose();
+  });
+
+  it('survives 100 load/unload cycles on 16 MiB lite slab with 0 B leaked & defers unload while voices play', async () => {
+    const { kernel } = installMockWebAudio('running');
+    const liteBytes = new Uint8Array(readFileSync(LITE_WASM_PATH));
+
+    const audio = await createSpatialAudio({
+      profile: 'lite',
+      wasmUrl: liteBytes,
+      autoUnlock: false,
+    });
+
+    const baselineStats = audio.host.uploader.getSlabStats();
+    expect(baselineStats.usedBytes).toBe(0);
+
+    // 1. Safe ref-counted unload while 2 voices are active
+    const pcm256k = new Int16Array(128 * 1024); // 256 KiB
+    for (let i = 0; i < pcm256k.length; i++) {
+      pcm256k[i] = Math.round(Math.sin(i * 0.05) * 12000);
+    }
+    const assetActive = await audio.load({ pcmData: pcm256k, channels: 1, sampleRateHz: 48_000 });
+    const v1 = audio.play(assetActive, { loop: true, spatial3d: false });
+    const v2 = audio.play(assetActive, { loop: true, spatial3d: false });
+    audio.update(1 / 60);
+    await flushMessages(3);
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    kernel.processQuantum(outL, outR);
+    await flushMessages(2);
+
+    audio.unload(assetActive);
+    expect(audio.host.uploader.getSlabStats().usedBytes).toBeGreaterThan(0); // Must NOT free while playing!
+    expect(() => audio.play(assetActive)).toThrow();
+
+    v1.stop(16);
+    await pumpAudioFrames(audio, kernel, outL, outR, 18);
+    await expect(v1.ended).resolves.toBe('stopped');
+    expect(audio.host.uploader.getSlabStats().usedBytes).toBeGreaterThan(0); // Still 1 ref (v2) active!
+
+    v2.stop(16);
+    await pumpAudioFrames(audio, kernel, outL, outR, 18);
+    await expect(v2.ended).resolves.toBe('stopped');
+    expect(audio.host.uploader.getSlabStats().usedBytes).toBe(0); // Freed immediately when refCount hits 0!
+
+    // 2. 100 cumulative load/unload cycles totaling > 32 MiB across 16 MiB lite slab (mixed sizes prove coalescing)
+    const pcm192k = new Int16Array(96 * 1024); // 192 KiB
+    const pcm320k = new Int16Array(160 * 1024); // 320 KiB
+    const pcm512k = new Int16Array(256 * 1024); // 512 KiB
+    const shapes = [pcm192k, pcm320k, pcm512k] as const;
+    for (let cycle = 0; cycle < 100; cycle++) {
+      const pcm = shapes[cycle % shapes.length]!;
+      const a = await audio.load({ pcmData: pcm, channels: 1, sampleRateHz: 48_000 });
+      expect(a.byteLength).toBe(pcm.byteLength);
+      audio.unload(a);
+    }
+
+    const endStats = audio.host.uploader.getSlabStats();
+    expect(endStats.usedBytes).toBe(0);
+    expect(endStats.freeBytes).toBe(baselineStats.freeBytes);
+    expect(endStats.freeBlockCount).toBe(1);
+    await audio.dispose();
+  }, 15_000);
+
+  it('handles 64-voice simultaneous stop burst with 0 missed voice finals and defers spawn-burst occlusion probes (>4/frame)', async () => {
+    let customRayCalls = 0;
+    const { kernel } = installMockWebAudio('running');
+    const wasmBytes = new Uint8Array(readFileSync(FULL_WASM_PATH));
+
+    const audio = await createSpatialAudio({
+      profile: 'full',
+      wasmUrl: wasmBytes,
+      autoUnlock: false,
+      occlusion: {
+        maxRaysPerFrame: 20, // 4 targets * 5 rays per update()
+        raycast: (_ox, _oy, _oz, _dx, _dy, _dz, _maxDist, outHit) => {
+          customRayCalls++;
+          outHit.toi = 2.0;
+          outHit.exitToi = 2.5;
+          outHit.absorption = 0.85;
+          outHit.enclosureWall = true;
+          outHit.occluderId = 1;
+          return true;
+        },
+      },
+    });
+
+    // 1. Spawn 64 spatial voices in one frame: only first 4 probe synchronously (<= 20 rays); remaining 60 defer!
+    const voices = [];
+    for (let i = 0; i < 64; i++) {
+      voices.push(
+        audio.play(BuiltinProceduralAssetId.CombatMusicStem, {
+          position: [5 + (i & 7), 1.7, -5],
+          loop: true,
+        }),
+      );
+    }
+    expect(customRayCalls).toBe(4 * 5);
+    expect(audio.activeVoiceCount).toBe(64);
+
+    // Next update() drains deferred targets within maxRaysPerFrame budget
+    audio.update(1 / 60);
+    expect(customRayCalls).toBeGreaterThan(20);
+    expect(customRayCalls).toBeLessThanOrEqual(45);
+
+    await flushMessages(3);
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    kernel.processQuantum(outL, outR);
+    await flushMessages(3);
+
+    // 2. Simultaneous 64-voice stop burst in one frame (> 32 ring capacity!)
+    for (let i = 0; i < voices.length; i++) {
+      voices[i]!.stop(0);
+    }
+    await pumpAudioFrames(audio, kernel, outL, outR, 18);
+
+    const telem = audio.update(1 / 60);
+    expect(telem.activeVoices).toBe(0);
+    expect(audio.activeVoiceCount).toBe(0);
+
+    const resolvedReasons = await Promise.all(voices.map((v) => v.ended));
+    expect(resolvedReasons.every((r) => r === 'stopped')).toBe(true);
+
+    // Also verify exact 30-voice burst (<= 32 ring) leaves zero ghosts alongside 10 surviving voices
+    const cohortB = [];
+    for (let i = 0; i < 40; i++) {
+      cohortB.push(
+        audio.play(BuiltinProceduralAssetId.CombatMusicStem, {
+          position: [3, 1.7, -3],
+          loop: true,
+          obstruction: 0,
+          occlusion: 0,
+          reverbSend: 0.2,
+        }),
+      );
+    }
+    await pumpAudioFrames(audio, kernel, outL, outR, 4);
+
+    for (let i = 0; i < 30; i++) {
+      cohortB[i]!.stop(0);
+    }
+    await pumpAudioFrames(audio, kernel, outL, outR, 18);
+
+    const telem2 = audio.update(1 / 60);
+    expect(telem2.activeVoices).toBe(10);
+    expect(audio.activeVoiceCount).toBe(10);
+    await Promise.all(cohortB.slice(0, 30).map((v) => v.ended));
+    for (let i = 30; i < 40; i++) {
+      expect(cohortB[i]!.active).toBe(true);
+    }
+
+    await audio.dispose();
+  });
+
+  it('streams 4 concurrent .gab IMA-ADPCM tracks within <= 2.0 MiB ping-pong slab, 0 underruns, 8 ms crossfade & clean unload', async () => {
+    const { kernel } = installMockWebAudio('running');
+    const wasmBytes = new Uint8Array(readFileSync(FULL_WASM_PATH));
+
+    const audio = await createSpatialAudio({
+      profile: 'full',
+      wasmUrl: wasmBytes,
+      autoUnlock: false,
+    });
+
+    // Build a 1.8 s 48 kHz mono IMA-ADPCM .gab stream split into 0.9 s chunks (<= 256 KiB half slab)
+    const sampleFrames = 86_400; // 1.8 s @ 48 kHz -> triggers low watermark on chunk 0 immediately (< 1.0 s remaining)
+    const gabBytes = buildMinimalGabBank('stream_loop', sampleFrames);
+    // Fill each 36-byte block with non-zero alternating step/nibble energy
+    for (let off = GAB_HEADER_BYTES + GAB_ENTRY_BYTES + 16; off < gabBytes.length - 36; off += 36) {
+      gabBytes[off] = 0x20;
+      gabBytes[off + 1] = 0x10;
+      gabBytes[off + 2] = 12;
+      gabBytes.fill(0x77, off + 4, off + 36);
+    }
+
+    const streams = [];
+    for (let i = 0; i < 4; i++) {
+      const s = await audio.stream(gabBytes, {
+        bus: 'music',
+        spatial3d: false,
+        chunkFrames: 43_200, // 0.9 s per ping-pong half -> cleanly alternates A -> B
+      });
+      streams.push(s);
+    }
+
+    expect(STREAM_PING_PONG_HALF_BYTES).toBe(256 * 1024);
+    const slabWhileStreaming = audio.host.uploader.getSlabStats();
+    expect(slabWhileStreaming.usedBytes).toBeLessThanOrEqual(2 * 1024 * 1024); // 4 * 512 KiB = 2.0 MiB
+
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    const dt = 0.025; // advance 25 ms per simulation step
+
+    // Run until all 4 streams have received streamRefillMask refills and executed >= 1 crossfade handoff
+    for (let step = 0; step < 60; step++) {
+      audio.update(dt);
+      await flushMessages(3);
+      for (let q = 0; q < 9; q++) {
+        kernel.processQuantum(outL, outR);
+      }
+      await flushMessages(3);
+      if (streams.every((s) => s.chunkCountCommitted >= 2 && s.crossfadesExecuted >= 1)) {
+        break;
+      }
+    }
+
+    for (const s of streams) {
+      expect(s.chunkCountCommitted).toBeGreaterThanOrEqual(2);
+      expect(s.crossfadesExecuted).toBeGreaterThanOrEqual(1);
+    }
+
+    // Wait for natural EOF of non-looping streams -> final chunk committed with streamSlot=0xff => 0 underruns!
+    for (let step = 0; step < 60; step++) {
+      const t = audio.update(dt);
+      if (streams.every((s) => s.isSlabFreed)) {
+        expect(t.underrunCount).toBe(0);
+        break;
+      }
+      await flushMessages(3);
+      for (let q = 0; q < 9; q++) {
+        kernel.processQuantum(outL, outR);
+      }
+      await flushMessages(3);
+    }
+    audio.update(dt);
+    expect(streams.every((s) => s.isSlabFreed)).toBe(true);
+
+    // Also explicitly test stop() + unload() freeing ping-pong slabs safely after fade-out
+    const streamStop = await audio.stream(gabBytes, {
+      bus: 'ambience',
+      loop: true,
+      chunkFrames: 43_200,
+    });
+    const streamUnload = await audio.stream(gabBytes, {
+      bus: 'ambience',
+      loop: true,
+      chunkFrames: 43_200,
+    });
+    audio.update(1 / 60);
+    await flushMessages(3);
+    kernel.processQuantum(outL, outR);
+    await flushMessages(3);
+    expect(audio.host.uploader.getSlabStats().usedBytes).toBe(1024 * 1024);
+
+    streamStop.stop(32);
+    audio.unload(streamUnload);
+    expect(streamStop.isSlabFreed).toBe(false); // Waiting for fade-out confirmation!
+
+    await pumpAudioFrames(audio, kernel, outL, outR, 20);
+    expect(streamStop.isSlabFreed).toBe(true);
+    expect(streamUnload.isSlabFreed).toBe(true);
+    expect(audio.host.uploader.getSlabStats().usedBytes).toBe(0);
+
+    const endTelem = audio.readTelemetry();
+    expect(endTelem.underrunCount).toBe(0);
+    await audio.dispose();
+  }, 15_000);
+
+  it('decodes WebCodecs AudioDecoder Opus packets into PCM_I16 ping-pong slabs and applies MixSnapshotManager transitions', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const origAudioDecoder = g.AudioDecoder;
+    const origEncodedChunk = g.EncodedAudioChunk;
+    cleanups.push(() => {
+      g.AudioDecoder = origAudioDecoder;
+      g.EncodedAudioChunk = origEncodedChunk;
+    });
+
+    g.EncodedAudioChunk = class MockEncodedAudioChunk {
+      public readonly timestamp: number;
+      public readonly data: Uint8Array;
+      public constructor(init: { timestamp: number; data: AllowSharedBufferSource }) {
+        this.timestamp = init.timestamp;
+        this.data = init.data instanceof Uint8Array ? init.data : new Uint8Array(init.data as ArrayBuffer);
+      }
+    };
+    g.AudioDecoder = class MockAudioDecoder {
+      public static async isConfigSupported() {
+        return { supported: true };
+      }
+      public state = 'configured';
+      private readonly output: (d: unknown) => void;
+      public constructor(init: { output: (d: unknown) => void }) {
+        this.output = init.output;
+      }
+      public configure() {}
+      public decode() {
+        const frames = 960; // 20 ms Opus packet @ 48 kHz
+        const pcmL = new Float32Array(frames);
+        const pcmR = new Float32Array(frames);
+        for (let i = 0; i < frames; i++) {
+          pcmL[i] = 0.5 * Math.sin((2 * Math.PI * 1000 * i) / 48_000);
+          pcmR[i] = pcmL[i]!;
+        }
+        this.output({
+          numberOfFrames: frames,
+          numberOfChannels: 2,
+          sampleRate: 48_000,
+          format: 'f32-planar',
+          copyTo(dst: Float32Array, opts: { planeIndex: number }) {
+            dst.set(opts.planeIndex === 0 ? pcmL : pcmR);
+          },
+          close() {},
+        });
+      }
+      public async flush() {}
+      public close() {
+        this.state = 'closed';
+      }
+    };
+
+    const { kernel } = installMockWebAudio('running');
+    const wasmBytes = new Uint8Array(readFileSync(FULL_WASM_PATH));
+    const audio = await createSpatialAudio({
+      profile: 'full',
+      wasmUrl: wasmBytes,
+      autoUnlock: false,
+    });
+
+    const opusStream = await audio.stream(
+      {
+        codec: 'opus',
+        sampleRateHz: 48_000,
+        channels: 2,
+        packets: Array.from({ length: 4 }, (_, idx) => ({
+          data: new Uint8Array([0xfc, idx]),
+          timestampUs: idx * 20_000,
+          durationUs: 20_000,
+        })),
+      },
+      { bus: 'dialogue', spatial3d: false, chunkFrames: 1920 },
+    );
+
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    audio.update(1 / 60);
+    await flushMessages(3);
+    kernel.processQuantum(outL, outR);
+    kernel.processQuantum(outL, outR);
+    await flushMessages(3);
+    const peakOpus = outL.reduce((m, x) => Math.max(m, Math.abs(x)), 0);
+    expect(peakOpus).toBeGreaterThan(0.05);
+    opusStream.unload();
+    await pumpAudioFrames(audio, kernel, outL, outR, 20);
+    expect(opusStream.isSlabFreed).toBe(true);
+
+    // MixSnapshotManager transitions: additive bus dB + per-bus LPF (16..=20) + reverb override
+    const hfFrames = 4096;
+    const hfPcm = new Int16Array(hfFrames);
+    for (let i = 0; i < hfFrames; i++) {
+      hfPcm[i] = Math.round(0.45 * Math.sin((2 * Math.PI * 6_000 * i) / 48_000) * 32767);
+    }
+    const hfAsset = await audio.load({ pcmData: hfPcm, channels: 1, sampleRateHz: 48_000 });
+    const hfVoice = audio.play(hfAsset, { bus: 'combat', loop: true, spatial3d: false });
+    audio.update(1 / 60);
+    await flushMessages(2);
+    for (let q = 0; q < 4; q++) kernel.processQuantum(outL, outR);
+    const rmsOpen = Math.sqrt(outL.reduce((s, x) => s + x * x, 0) / outL.length);
+
+    audio.snapshots.push(
+      'paused',
+      {
+        buses: {
+          combat: { gainDb: -6, lpfHz: 200 },
+          music: { gainDb: -12 },
+        },
+        reverb: { rt60Dc: 3.6, returnGain: 1.5 },
+        priority: 10,
+      },
+      100,
+    );
+    audio.update(0.05);
+    expect(audio.snapshots.getWeight('paused')).toBeCloseTo(0.5, 4);
+    expect(audio.snapshots.getBusDbOffset('music')).toBeCloseTo(-6, 3);
+    expect(audio.snapshots.getBusLpfHz('combat')).toBeCloseTo(2000, 1); // log2 geometric midpoint of 20_000 -> 200
+
+    audio.update(0.06);
+    expect(audio.snapshots.getWeight('paused')).toBeCloseTo(1, 4);
+    expect(audio.snapshots.getBusLpfHz('combat')).toBeCloseTo(200, 1);
+    await flushMessages(3);
+    for (let q = 0; q < 10; q++) kernel.processQuantum(outL, outR);
+    const rmsFiltered = Math.sqrt(outL.reduce((s, x) => s + x * x, 0) / outL.length);
+    // -6 dB bus attenuation + 12 dB/oct Cytomic LPF @ 200 Hz on 6 kHz tone -> massive attenuation!
+    expect(rmsFiltered).toBeLessThan(rmsOpen * 0.1);
+
+    audio.snapshots.pop('paused', 50);
+    audio.update(0.06);
+    expect(audio.snapshots.count).toBe(0);
+    expect(audio.snapshots.getBusDbOffset('combat')).toBe(0);
+    expect(audio.snapshots.getBusLpfHz('combat')).toBe(20_000);
+    await flushMessages(3);
+    for (let q = 0; q < 10; q++) kernel.processQuantum(outL, outR);
+    const rmsRestored = Math.sqrt(outL.reduce((s, x) => s + x * x, 0) / outL.length);
+    expect(rmsRestored).toBeGreaterThan(rmsOpen * 0.75);
+
+    hfVoice.stop(0);
+    audio.unload(hfAsset);
     await audio.dispose();
   });
 });

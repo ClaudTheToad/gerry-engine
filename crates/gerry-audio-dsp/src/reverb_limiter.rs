@@ -13,7 +13,7 @@ use crate::math::{
     clamp_f32, db_to_linear, fast_cos, fast_exp, fast_exp2, fast_sin, fast_sqrt, next_prime,
 };
 use crate::simd::{sanitize_scalar, F32x4};
-use crate::svf::StereoBellSvf;
+use crate::svf::{BusLpfSvf, StereoBellSvf, BUS_LPF_BYPASS_HZ};
 use crate::AUDIO_QUANTUM_FRAMES;
 use core::f32::consts::TAU;
 use gerry_abi::{AUDIO_BUS_COUNT, AUDIO_BUS_MASTER};
@@ -701,7 +701,10 @@ pub struct PriorityBusMixer5 {
     fader_smooth_alpha: f32,
     inv_sample_rate: f32,
     sample_rate_hz: f32,
+    max_lpf_fc_hz: f32,
+    bus_lpf_active_mask: u8,
     combat_notch_svf: StereoBellSvf,
+    bus_lpf: [BusLpfSvf; NUM_MIX_BUSES],
 }
 
 impl PriorityBusMixer5 {
@@ -727,7 +730,10 @@ impl PriorityBusMixer5 {
             fader_smooth_alpha: 0.0,
             inv_sample_rate: 0.0,
             sample_rate_hz: 0.0,
+            max_lpf_fc_hz: 0.0,
+            bus_lpf_active_mask: 0,
             combat_notch_svf: StereoBellSvf::new(),
+            bus_lpf: [BusLpfSvf::zeroed(); NUM_MIX_BUSES],
         }
     }
 
@@ -735,6 +741,8 @@ impl PriorityBusMixer5 {
         let sr = clamp_f32(sample_rate_hz, 8_000.0, 192_000.0);
         self.sample_rate_hz = sr;
         self.inv_sample_rate = 1.0 / sr;
+        self.max_lpf_fc_hz = clamp_f32(0.44 * sr, 2_000.0, 19_999.0);
+        self.bus_lpf_active_mask = 0;
         self.bus_gain_curr = [1.0; NUM_MIX_BUSES];
         self.bus_gain_target = [1.0; NUM_MIX_BUSES];
         self.master_gain_curr = 1.0;
@@ -754,7 +762,38 @@ impl PriorityBusMixer5 {
         self.combat_notch_svf = StereoBellSvf::new();
         self.combat_notch_svf
             .set_bell(2400.0, 1.2, 0.0, self.inv_sample_rate);
+        for lpf in &mut self.bus_lpf {
+            lpf.init(sr);
+        }
         self.clear_buffers();
+    }
+
+    #[inline]
+    pub fn set_bus_lpf_hz(&mut self, bus_idx: usize, hz: f32, smooth_ms: f32) {
+        if bus_idx >= NUM_MIX_BUSES || self.sample_rate_hz <= 0.0 {
+            return;
+        }
+        self.bus_lpf[bus_idx].set_cutoff_hz(
+            hz,
+            smooth_ms,
+            self.sample_rate_hz,
+            self.inv_sample_rate,
+            self.max_lpf_fc_hz,
+        );
+        if self.bus_lpf[bus_idx].is_active() {
+            self.bus_lpf_active_mask |= 1u8 << bus_idx;
+        } else {
+            self.bus_lpf_active_mask &= !(1u8 << bus_idx);
+        }
+    }
+
+    #[inline]
+    pub fn bus_lpf_cutoff_hz(&self, bus_idx: usize) -> f32 {
+        if bus_idx < NUM_MIX_BUSES {
+            self.bus_lpf[bus_idx].cutoff_hz_target()
+        } else {
+            BUS_LPF_BYPASS_HZ
+        }
     }
 
     #[inline]
@@ -833,6 +872,30 @@ impl PriorityBusMixer5 {
         }
     }
 
+    #[cold]
+    fn apply_bus_lpfs_quantum(&mut self) {
+        let mut mask = self.bus_lpf_active_mask;
+        for b in 0..NUM_MIX_BUSES {
+            if ((mask >> b) & 1) == 0 {
+                continue;
+            }
+            for sub in 0..8 {
+                if !self.bus_lpf[b].update_subquantum(self.inv_sample_rate, self.max_lpf_fc_hz) {
+                    mask &= !(1u8 << b);
+                    break;
+                }
+                let start = sub * 16;
+                let end = start + 16;
+                self.bus_lpf[b].process_subquantum_16_dry_rev(
+                    &mut self.bus_l[b][start..end],
+                    &mut self.bus_r[b][start..end],
+                    &mut self.bus_rev[b][start..end],
+                );
+            }
+        }
+        self.bus_lpf_active_mask = mask;
+    }
+
     /// Pass 1: Mixes all 5 priority buses with SR-invariant `10 ms` exponential fader smoothing,
     /// `-7.5 dB` Music/Ambience ducking, and `-4.5 dB @ 2.4 kHz` Combat spectral carving into
     /// `dry_l` / `dry_r` AND simultaneously constructs `self.reverb_send` with identical
@@ -842,6 +905,10 @@ impl PriorityBusMixer5 {
         dry_l: &mut [f32; AUDIO_QUANTUM_FRAMES],
         dry_r: &mut [f32; AUDIO_QUANTUM_FRAMES],
     ) {
+        if self.bus_lpf_active_mask != 0 {
+            self.apply_bus_lpfs_quantum();
+        }
+
         const FADER_SNAP_EPS: f32 = 1.0e-5;
         let alpha = self.fader_smooth_alpha;
         let t0 = self.bus_gain_target[0];
@@ -892,10 +959,16 @@ impl PriorityBusMixer5 {
                     g4 += alpha * (t4 - g4);
                 }
 
-                let p0_l = self.bus_l[0][n] * g0;
-                let p0_r = self.bus_r[0][n] * g0;
-                let p1_l = self.bus_l[1][n] * g1;
-                let p1_r = self.bus_r[1][n] * g1;
+                let c0 = g0;
+                let c1 = g1;
+                let c2 = g2;
+                let c3 = g3;
+                let c4 = g4;
+
+                let p0_l = self.bus_l[0][n] * c0;
+                let p0_r = self.bus_r[0][n] * c0;
+                let p1_l = self.bus_l[1][n] * c1;
+                let p1_r = self.bus_r[1][n] * c1;
 
                 // Track P0 Dialogue peak & P0+P1 priority peak
                 let vo_peak = p0_l.abs().max(p0_r.abs());
@@ -925,8 +998,8 @@ impl PriorityBusMixer5 {
                 };
 
                 // Apply dynamic 2.4 kHz vocal-presence notch to P2 Combat bus (bypassed when unity & idle)
-                let raw_c_l = self.bus_l[2][n] * g2;
-                let raw_c_r = self.bus_r[2][n] * g2;
+                let raw_c_l = self.bus_l[2][n] * c2;
+                let raw_c_r = self.bus_r[2][n] * c2;
                 let (p2_l, p2_r) = if notch_active {
                     self.combat_notch_svf
                         .process_stereo_sample(raw_c_l, raw_c_r)
@@ -934,8 +1007,8 @@ impl PriorityBusMixer5 {
                     (raw_c_l, raw_c_r)
                 };
 
-                let g3_eff = g3 * duck_gain;
-                let g4_eff = g4 * duck_gain;
+                let g3_eff = c3 * duck_gain;
+                let g4_eff = c4 * duck_gain;
                 let p3_l = self.bus_l[3][n] * g3_eff;
                 let p3_r = self.bus_r[3][n] * g3_eff;
                 let p4_l = self.bus_l[4][n] * g4_eff;
@@ -945,9 +1018,9 @@ impl PriorityBusMixer5 {
                 dry_r[n] = p0_r + p1_r + p2_r + p3_r + p4_r;
 
                 // Sample-accurate interpolated reverb send across all 5 buses (including P3/P4 ducking)
-                self.reverb_send[n] = self.bus_rev[0][n] * g0
-                    + self.bus_rev[1][n] * g1
-                    + self.bus_rev[2][n] * g2
+                self.reverb_send[n] = self.bus_rev[0][n] * c0
+                    + self.bus_rev[1][n] * c1
+                    + self.bus_rev[2][n] * c2
                     + self.bus_rev[3][n] * g3_eff
                     + self.bus_rev[4][n] * g4_eff;
             }

@@ -41,11 +41,31 @@ export class AudioBuses {
 
   private isMuted = false;
   private preMuteMasterGain = 1;
+  private snapshotDbOffsets: Float32Array | null = null;
 
   public constructor(
     private readonly encoder: AudioPacketScratchEncoder,
     private readonly transport: AudioCommandTransport,
   ) {}
+
+  public attachSnapshotDbOffsets(offsets: Float32Array | null): void {
+    this.snapshotDbOffsets = offsets;
+  }
+
+  public getEffectiveGain(bus: AudioBusName | number): number {
+    const id = resolveAudioBusId(bus);
+    if (id === AudioBusId.Master && this.isMuted) {
+      return 0;
+    }
+    return this.computeEffectiveGain(id, this.gains[id]!);
+  }
+
+  private computeEffectiveGain(id: number, baseGain: number): number {
+    const db = this.snapshotDbOffsets ? (this.snapshotDbOffsets[id] ?? 0) : 0;
+    if (Math.abs(db) <= 1e-6) return baseGain;
+    const scaled = baseGain * Math.pow(10, db / 20);
+    return scaled < 0 ? 0 : scaled > 1 ? 1 : scaled;
+  }
 
   public get muted(): boolean {
     return this.isMuted;
@@ -75,7 +95,7 @@ export class AudioBuses {
     if (Math.abs(this.gains[id]! - clamped) > 1e-6) {
       this.gains[id] = clamped;
       this.dirty[id] = 1;
-      const words = this.encoder.encodeSetBusGain(id, clamped);
+      const words = this.encoder.encodeSetBusGain(id, this.computeEffectiveGain(id, clamped));
       this.transport.enqueuePacketWords(words);
       this.dirty[id] = 0;
     }
@@ -117,7 +137,10 @@ export class AudioBuses {
     this.isMuted = false;
     const restored = this.preMuteMasterGain;
     this.gains[AudioBusId.Master] = restored;
-    const words = this.encoder.encodeSetBusGain(AudioBusId.Master, restored);
+    const words = this.encoder.encodeSetBusGain(
+      AudioBusId.Master,
+      this.computeEffectiveGain(AudioBusId.Master, restored),
+    );
     this.transport.enqueuePacketWords(words);
   }
 
@@ -155,7 +178,7 @@ export class AudioBuses {
         this.preMuteMasterGain = nextGain;
       }
       this.gains[id] = nextGain;
-      const words = this.encoder.encodeSetBusGain(id, nextGain);
+      const words = this.encoder.encodeSetBusGain(id, this.computeEffectiveGain(id, nextGain));
       this.transport.enqueuePacketWords(words);
     }
   }

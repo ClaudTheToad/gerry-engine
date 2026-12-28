@@ -115,7 +115,7 @@ export class ReverbZoneManager {
     this.pushConfig(this.baseConfig, smoothMs);
   }
 
-  public step(lxM: number, lyM: number, lzM: number, invScale: number): void {
+  public step(lxM: number, lyM: number, lzM: number, invScale: number, skipSend = false): void {
     if (this.zones.length === 0) return;
 
     let bestZone: ReverbZone | null = null;
@@ -165,7 +165,9 @@ export class ReverbZoneManager {
     this.lastEvaluated.returnGain = targetRet;
     this.lastEvaluated.preDelayMs = targetPre;
 
-    this.pushConfig(this.lastEvaluated, 100);
+    if (!skipSend) {
+      this.pushConfig(this.lastEvaluated, 100);
+    }
   }
 
   private pushConfig(cfg: Readonly<ReverbConfig>, smoothMs: number): void {

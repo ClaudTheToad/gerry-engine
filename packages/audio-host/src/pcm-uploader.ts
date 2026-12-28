@@ -39,6 +39,22 @@ export interface UploadedAudioBankHandle {
   readonly format: number;
 }
 
+export interface SlabFreeBlock {
+  offset: number;
+  size: number;
+}
+
+export interface SlabAllocatorStats {
+  readonly baseOffsetBytes: number;
+  readonly capacityBytes: number;
+  readonly totalManagedBytes: number;
+  readonly usedBytes: number;
+  readonly freeBytes: number;
+  readonly largestFreeBlockBytes: number;
+  readonly freeBlockCount: number;
+  readonly fragmentationRatio: number;
+}
+
 interface PendingBufferWaiter {
   resolve: (buf: ArrayBuffer) => void;
   reject: (err: Error) => void;
@@ -72,10 +88,11 @@ export class PcmBankUploader {
   private readonly inFlightSlabRanges: Array<{ start: number; end: number }> = [];
   private readonly encoder = new AudioPacketScratchEncoder();
   private readonly boundReturnHandler: (data: unknown) => void;
+  private readonly freeBlocks: Array<SlabFreeBlock> = [];
 
   private userSlabBaseOffset: number;
-  private slabCursorBytes: number;
   private slabCapacityBytes: number;
+  private usedSlabBytes = 0;
   private readonly defaultTimeoutMs: number;
   private nextCommitToken = 1;
   private hasUploadedAny = false;
@@ -90,8 +107,8 @@ export class PcmBankUploader {
   ) {
     this.port = port;
     this.userSlabBaseOffset = align64(Math.max(0, initialUserSlabOffset));
-    this.slabCursorBytes = this.userSlabBaseOffset;
     this.slabCapacityBytes = slabCapacityBytes;
+    this.resetFreeList();
     this.defaultTimeoutMs = defaultTimeoutMs;
     this.pool = [];
     for (let i = 0; i < CHUNK_POOL_SIZE; i++) {
@@ -143,8 +160,17 @@ export class PcmBankUploader {
     }
   }
 
+  private resetFreeList(): void {
+    this.freeBlocks.length = 0;
+    this.usedSlabBytes = 0;
+    const avail = Math.max(0, this.slabCapacityBytes - this.userSlabBaseOffset);
+    if (avail >= 64) {
+      this.freeBlocks.push({ offset: this.userSlabBaseOffset, size: avail & ~63 });
+    }
+  }
+
   public get allocatedBytes(): number {
-    return this.slabCursorBytes;
+    return this.userSlabBaseOffset + this.usedSlabBytes;
   }
 
   public get minUserSlabOffset(): number {
@@ -155,23 +181,202 @@ export class PcmBankUploader {
     return this.pool.length;
   }
 
+  public getSlabStats(): SlabAllocatorStats {
+    const totalManagedBytes = Math.max(0, (this.slabCapacityBytes & ~63) - this.userSlabBaseOffset);
+    let freeBytes = 0;
+    let largestFreeBlockBytes = 0;
+    for (let i = 0; i < this.freeBlocks.length; i++) {
+      const sz = this.freeBlocks[i]!.size;
+      freeBytes += sz;
+      if (sz > largestFreeBlockBytes) {
+        largestFreeBlockBytes = sz;
+      }
+    }
+    const fragmentationRatio = freeBytes > 0 ? 1 - largestFreeBlockBytes / freeBytes : 0;
+    return {
+      baseOffsetBytes: this.userSlabBaseOffset,
+      capacityBytes: this.slabCapacityBytes,
+      totalManagedBytes,
+      usedBytes: this.usedSlabBytes,
+      freeBytes,
+      largestFreeBlockBytes,
+      freeBlockCount: this.freeBlocks.length,
+      fragmentationRatio,
+    };
+  }
+
   /**
-   * Synchronizes the user slab base & cursor to `dsp_user_slab_offset()` returned by `DSP_READY`.
-   * Before any user uploads occur, allows lowering below the `4.5 MiB` default (e.g. `~1.0 MiB` @ 48 kHz)
-   * to reclaim slab space; once uploads have started, only raises `slabCursorBytes` to prevent overlaps.
+   * Synchronizes the user slab base to `dsp_user_slab_offset()` returned by `DSP_READY`.
+   * Before any user uploads occur, rebuilds the free-list covering `[userSlabBaseOffset, slabCapacityBytes)`.
+   * Once allocations exist, trims any free blocks below the raised base offset.
    */
   public setUserSlabBaseOffset(offsetBytes: number): void {
     const aligned = align64(Math.max(0, offsetBytes));
     this.userSlabBaseOffset = aligned;
-    if (!this.hasUploadedAny || aligned > this.slabCursorBytes) {
-      this.slabCursorBytes = aligned;
+    if (!this.hasUploadedAny) {
+      this.resetFreeList();
+      return;
+    }
+    while (this.freeBlocks.length > 0 && this.freeBlocks[0]!.offset < aligned) {
+      const blk = this.freeBlocks[0]!;
+      const blkEnd = blk.offset + blk.size;
+      if (blkEnd <= aligned) {
+        this.freeBlocks.shift();
+      } else {
+        blk.offset = aligned;
+        blk.size = blkEnd - aligned;
+        break;
+      }
     }
   }
 
   public setSlabCapacityBytes(capacityBytes: number): void {
-    if (Number.isFinite(capacityBytes) && capacityBytes > 0) {
-      this.slabCapacityBytes = capacityBytes >>> 0;
+    if (!Number.isFinite(capacityBytes) || capacityBytes <= 0) return;
+    const newCap = (capacityBytes >>> 0) & ~63;
+    const oldCap = this.slabCapacityBytes & ~63;
+    this.slabCapacityBytes = capacityBytes >>> 0;
+    if (!this.hasUploadedAny) {
+      this.resetFreeList();
+      return;
     }
+    if (newCap < oldCap) {
+      while (this.freeBlocks.length > 0) {
+        const last = this.freeBlocks[this.freeBlocks.length - 1]!;
+        if (last.offset >= newCap) {
+          this.freeBlocks.pop();
+        } else if (last.offset + last.size > newCap) {
+          last.size = newCap - last.offset;
+          break;
+        } else {
+          break;
+        }
+      }
+    } else if (newCap > oldCap) {
+      const delta = newCap - oldCap;
+      if (delta >= 64) {
+        const last = this.freeBlocks[this.freeBlocks.length - 1];
+        if (last && last.offset + last.size === oldCap) {
+          last.size += delta;
+        } else {
+          this.freeBlocks.push({ offset: oldCap, size: delta });
+        }
+      }
+    }
+  }
+
+  /**
+   * Allocates a 64-byte aligned block from the address-sorted free-list using best-fit splitting
+   * in O(F), throwing a descriptive RangeError with fragmentation diagnostics when exhausted.
+   */
+  private allocateSlabBlock(byteLength: number): number {
+    const needed = align64(byteLength);
+    let bestIdx = -1;
+    let bestSize = Infinity;
+    for (let i = 0; i < this.freeBlocks.length; i++) {
+      const sz = this.freeBlocks[i]!.size;
+      if (sz >= needed && sz < bestSize) {
+        bestSize = sz;
+        bestIdx = i;
+        if (sz === needed) break;
+      }
+    }
+    if (bestIdx < 0) {
+      const stats = this.getSlabStats();
+      throw new RangeError(
+        `Audio sample slab exhausted: need ${needed} B (64B-aligned), largestFreeBlock=${stats.largestFreeBlockBytes} B, totalFree=${stats.freeBytes} B, used=${stats.usedBytes} B, freeBlocks=${stats.freeBlockCount}, fragmentation=${(stats.fragmentationRatio * 100).toFixed(1)}%, capacity=${stats.capacityBytes} B`,
+      );
+    }
+
+    const chosen = this.freeBlocks[bestIdx]!;
+    const allocOffset = chosen.offset;
+    if (chosen.size === needed) {
+      this.freeBlocks.splice(bestIdx, 1);
+    } else {
+      chosen.offset += needed;
+      chosen.size -= needed;
+    }
+    this.usedSlabBytes += needed;
+    this.hasUploadedAny = true;
+    return allocOffset;
+  }
+
+  /**
+   * Frees a previously allocated slab range `[offset, offset + align64(byteLength))` and coalesces
+   * with adjacent left/right free blocks in O(F), preserving address-sorted order.
+   */
+  public freeSlab(offset: number, byteLength: number): void {
+    if (
+      !Number.isSafeInteger(offset) ||
+      offset < this.userSlabBaseOffset ||
+      (offset & 63) !== 0
+    ) {
+      throw new RangeError(
+        `freeSlab offset (${offset}) must be 64-byte aligned and >= userSlabBaseOffset (${this.userSlabBaseOffset})`,
+      );
+    }
+    if (!Number.isSafeInteger(byteLength) || byteLength <= 0) {
+      throw new RangeError(`freeSlab byteLength (${byteLength}) must be a positive integer`);
+    }
+    const alignedSize = align64(byteLength);
+    const end = offset + alignedSize;
+    if (end > this.slabCapacityBytes) {
+      throw new RangeError(
+        `freeSlab range [${offset}..${end}) exceeds slab capacity (${this.slabCapacityBytes} B)`,
+      );
+    }
+    for (let i = 0; i < this.inFlightSlabRanges.length; i++) {
+      const active = this.inFlightSlabRanges[i]!;
+      if (offset < active.end && end > active.start) {
+        throw new RangeError(
+          `freeSlab range [${offset}..${end}) overlaps an in-flight upload [${active.start}..${active.end})`,
+        );
+      }
+    }
+
+    // Binary or linear scan to insertion point in address-sorted freeBlocks (O(F))
+    let insertIdx = 0;
+    while (insertIdx < this.freeBlocks.length && this.freeBlocks[insertIdx]!.offset < offset) {
+      insertIdx++;
+    }
+    if (insertIdx > 0) {
+      const prev = this.freeBlocks[insertIdx - 1]!;
+      if (prev.offset + prev.size > offset) {
+        throw new RangeError(
+          `Double-free or overlapping freeSlab [${offset}..${end}) overlaps free block [${prev.offset}..${prev.offset + prev.size})`,
+        );
+      }
+    }
+    if (insertIdx < this.freeBlocks.length) {
+      const next = this.freeBlocks[insertIdx]!;
+      if (end > next.offset) {
+        throw new RangeError(
+          `Double-free or overlapping freeSlab [${offset}..${end}) overlaps free block [${next.offset}..${next.offset + next.size})`,
+        );
+      }
+    }
+
+    const mergeLeft =
+      insertIdx > 0 &&
+      this.freeBlocks[insertIdx - 1]!.offset + this.freeBlocks[insertIdx - 1]!.size === offset;
+    const mergeRight =
+      insertIdx < this.freeBlocks.length && end === this.freeBlocks[insertIdx]!.offset;
+
+    if (mergeLeft && mergeRight) {
+      const left = this.freeBlocks[insertIdx - 1]!;
+      const right = this.freeBlocks[insertIdx]!;
+      left.size += alignedSize + right.size;
+      this.freeBlocks.splice(insertIdx, 1);
+    } else if (mergeLeft) {
+      this.freeBlocks[insertIdx - 1]!.size += alignedSize;
+    } else if (mergeRight) {
+      const right = this.freeBlocks[insertIdx]!;
+      right.offset = offset;
+      right.size += alignedSize;
+    } else {
+      this.freeBlocks.splice(insertIdx, 0, { offset, size: alignedSize });
+    }
+
+    this.usedSlabBytes = Math.max(0, this.usedSlabBytes - alignedSize);
   }
 
   /**
@@ -187,17 +392,8 @@ export class PcmBankUploader {
       throw new RangeError(`slotByteLength (${slotByteLength}) must be a positive integer`);
     }
     const stride = align64(slotByteLength);
-    const offsetA = align64(this.slabCursorBytes);
-    const offsetB = offsetA + stride;
-    const end = offsetB + stride;
-    if (end > this.slabCapacityBytes) {
-      throw new RangeError(
-        `Audio sample slab exhausted: need ${stride * 2} B for ping-pong pair at ${offsetA}, capacity ${this.slabCapacityBytes} B`,
-      );
-    }
-    this.slabCursorBytes = end;
-    this.hasUploadedAny = true;
-    return [offsetA, offsetB];
+    const offsetA = this.allocateSlabBlock(stride * 2);
+    return [offsetA, offsetA + stride];
   }
 
   /**
@@ -346,9 +542,8 @@ export class PcmBankUploader {
 
     const totalBytes = params.srcBytes.byteLength;
     const isFixedOffset = params.targetSlabOffset !== undefined;
-    const prevCursor = this.slabCursorBytes;
+    const prevUploaded = this.hasUploadedAny;
     let startOffset: number;
-    let nextCursor = prevCursor;
 
     if (isFixedOffset) {
       const target = params.targetSlabOffset!;
@@ -375,22 +570,13 @@ export class PcmBankUploader {
         }
       }
       startOffset = target;
+      this.hasUploadedAny = true;
     } else {
-      startOffset = align64(prevCursor);
-      nextCursor = align64(startOffset + totalBytes);
-      if (startOffset + totalBytes > this.slabCapacityBytes) {
-        throw new RangeError(
-          `Audio sample slab exhausted: need ${totalBytes} B at ${startOffset}, capacity ${this.slabCapacityBytes} B`,
-        );
-      }
-      this.slabCursorBytes = nextCursor;
+      startOffset = this.allocateSlabBlock(totalBytes);
     }
 
     const activeRange = { start: startOffset, end: startOffset + totalBytes };
     this.inFlightSlabRanges.push(activeRange);
-
-    const prevUploaded = this.hasUploadedAny;
-    this.hasUploadedAny = true;
 
     const effectiveTimeoutMs = params.timeoutMs ?? this.defaultTimeoutMs;
     const commitMeta: CommitAssetParams = {
@@ -405,9 +591,13 @@ export class PcmBankUploader {
       streamSlot: params.streamSlot,
     };
 
-    const rollbackCursor = (): void => {
-      if (!isFixedOffset && this.slabCursorBytes === nextCursor) {
-        this.slabCursorBytes = prevCursor;
+    const rollbackAlloc = (): void => {
+      const idx = this.inFlightSlabRanges.indexOf(activeRange);
+      if (idx >= 0) {
+        this.inFlightSlabRanges.splice(idx, 1);
+      }
+      if (!isFixedOffset) {
+        this.freeSlab(startOffset, totalBytes);
         this.hasUploadedAny = prevUploaded;
       }
     };
@@ -490,7 +680,7 @@ export class PcmBankUploader {
         await commitAckPromise;
       }
     } catch (err) {
-      rollbackCursor();
+      rollbackAlloc();
       throw err;
     } finally {
       const idx = this.inFlightSlabRanges.indexOf(activeRange);

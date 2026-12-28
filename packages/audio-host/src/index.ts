@@ -1,7 +1,21 @@
 import {
+  AUDIO_BUS_COUNT,
+  AUDIO_BUS_MASTER,
+  AUDIO_PARAM_BUS_LPF_AMBIENCE,
+  AUDIO_PARAM_BUS_LPF_COMBAT,
+  AUDIO_PARAM_BUS_LPF_CRITICAL,
+  AUDIO_PARAM_BUS_LPF_DIALOGUE,
+  AUDIO_PARAM_BUS_LPF_HZ_BASE,
+  AUDIO_PARAM_BUS_LPF_MUSIC,
   AUDIO_SPSC_CAPACITY,
   AUDIO_SPSC_HEADER_BYTES,
   AUDIO_SPSC_TOTAL_BYTES,
+  AUDIO_TRANSFER_BATCH_BYTE_OFFSETS,
+  AUDIO_TRANSFER_BATCH_CAPACITY,
+  AUDIO_TRANSFER_BATCH_HEADER_BYTES,
+  AUDIO_TRANSFER_BATCH_TOTAL_BYTES,
+  AUDIO_VOICE_ENDED_RING_CAPACITY,
+  AUDIO_VOICE_ENDED_RING_MASK,
   AUDIO_WASM_INBOX_CAPACITY,
   AUDIO_WASM_MEMORY_BYTES,
   AUDIO_WASM_MEMORY_PAGES,
@@ -35,6 +49,8 @@ import {
   MIN_ASSET_SAMPLE_RATE_HZ,
   MIN_USER_ASSET_ID,
   PcmBankUploader,
+  type SlabAllocatorStats,
+  type SlabFreeBlock,
   type UploadedAudioBankHandle,
   supportsWebCodecsOpusDecoder,
 } from './pcm-uploader';
@@ -44,11 +60,13 @@ import {
   SabSpscAudioTransport,
   type TransferableMessagePortLike,
   TransferablePoolAudioTransport,
+  type VoiceEndedRangeResult,
   createEmptyAudioTelemetry,
   createOptimalAudioTransport,
   f32ToU32Bits,
   isSabHostSuspended,
   readSabAudioTelemetry,
+  readSabVoiceEndedRange,
   setSabHostSuspendedFlag,
   u32BitsToF32,
   validateAudioSpscRingSab,
@@ -135,6 +153,11 @@ export class AudioEngineHost {
   private readonly assetPort1: MessagePort | null;
   private readonly stateChangeListener: (() => void) | null;
   private readonly onVoiceEndedListeners = new Set<(voiceId: number, seq: number) => void>();
+  private readonly voiceEndedScratch = new Uint16Array(32);
+  private readonly voiceEndedRangeScratch: VoiceEndedRangeResult = {
+    seq: 0,
+    ids: new Uint16Array(0),
+  };
   private lastObservedVoiceEndedSeq = 0;
   private closed = false;
 
@@ -449,6 +472,23 @@ export class AudioEngineHost {
   }
 
   /**
+   * Lock-free 32-entry voice-ended ring reader since `lastSeq`.
+   */
+  public readVoiceEndedRange(
+    lastSeq: number,
+    scratchIds?: Uint16Array,
+    out?: VoiceEndedRangeResult,
+  ): VoiceEndedRangeResult {
+    if (this.sabTelemetryView !== null) {
+      return readSabVoiceEndedRange(this.sabTelemetryView, lastSeq, scratchIds, out);
+    }
+    if (typeof this.transport.readVoiceEndedRange === 'function') {
+      return this.transport.readVoiceEndedRange(lastSeq, scratchIds, out);
+    }
+    return { seq: this.lastObservedVoiceEndedSeq, ids: new Uint16Array(0) };
+  }
+
+  /**
    * Lock-free read-only telemetry snapshot (in Mode A reads SAB atomically without touching producer `head`).
    * Also triggers registered `onVoiceEnded` callbacks when `voiceEndedSeq` has advanced.
    */
@@ -460,9 +500,23 @@ export class AudioEngineHost {
         ? readSabAudioTelemetry(this.sabTelemetryView, out)
         : this.transport.readTelemetry(out);
     if (snap.voiceEndedSeq !== this.lastObservedVoiceEndedSeq) {
-      this.lastObservedVoiceEndedSeq = snap.voiceEndedSeq;
-      for (const listener of this.onVoiceEndedListeners) {
-        listener(snap.lastEndedVoiceId, snap.voiceEndedSeq);
+      if (this.onVoiceEndedListeners.size > 0) {
+        const range = this.readVoiceEndedRange(
+          this.lastObservedVoiceEndedSeq,
+          this.voiceEndedScratch,
+          this.voiceEndedRangeScratch,
+        );
+        const startSeq = (range.seq - range.ids.length) >>> 0;
+        for (let i = 0; i < range.ids.length; i++) {
+          const voiceId = range.ids[i]!;
+          const seq = (startSeq + i + 1) >>> 0;
+          for (const listener of this.onVoiceEndedListeners) {
+            listener(voiceId, seq);
+          }
+        }
+        this.lastObservedVoiceEndedSeq = range.seq;
+      } else {
+        this.lastObservedVoiceEndedSeq = snap.voiceEndedSeq;
       }
     }
     return snap;
@@ -503,10 +557,24 @@ export class AudioEngineHost {
 }
 
 export {
+  AUDIO_BUS_COUNT,
+  AUDIO_BUS_MASTER,
+  AUDIO_PARAM_BUS_LPF_AMBIENCE,
+  AUDIO_PARAM_BUS_LPF_COMBAT,
+  AUDIO_PARAM_BUS_LPF_CRITICAL,
+  AUDIO_PARAM_BUS_LPF_DIALOGUE,
+  AUDIO_PARAM_BUS_LPF_HZ_BASE,
+  AUDIO_PARAM_BUS_LPF_MUSIC,
   AUDIO_QUANTUM_FRAMES_CONST,
   AUDIO_SPSC_CAPACITY,
   AUDIO_SPSC_HEADER_BYTES,
   AUDIO_SPSC_TOTAL_BYTES,
+  AUDIO_TRANSFER_BATCH_BYTE_OFFSETS,
+  AUDIO_TRANSFER_BATCH_CAPACITY,
+  AUDIO_TRANSFER_BATCH_HEADER_BYTES,
+  AUDIO_TRANSFER_BATCH_TOTAL_BYTES,
+  AUDIO_VOICE_ENDED_RING_CAPACITY,
+  AUDIO_VOICE_ENDED_RING_MASK,
   AUDIO_WASM_INBOX_CAPACITY,
   AUDIO_WASM_MEMORY_BYTES,
   AUDIO_WASM_MEMORY_PAGES,
@@ -549,6 +617,7 @@ export {
   instantiateAudioDspSync,
   isSabHostSuspended,
   readSabAudioTelemetry,
+  readSabVoiceEndedRange,
   resolveDefaultAudioWasmUrl,
   runBrowserAudioWorkletGate04,
   setSabHostSuspendedFlag,
@@ -566,9 +635,12 @@ export {
   type CompiledAudioDspSource,
   type PlayVoiceParams,
   type SetParamParams,
+  type SlabAllocatorStats,
+  type SlabFreeBlock,
   type TransferableMessagePortLike,
   type UpdateVoiceSpatialParams,
   type UploadedAudioBankHandle,
+  type VoiceEndedRangeResult,
   type WorkletControlMessage,
   type WorkletDspErrorMessage,
   type WorkletDspReadyMessage,

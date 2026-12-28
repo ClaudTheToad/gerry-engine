@@ -19,7 +19,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./occlusion": "./src/occlusion/index.ts",
-    "./strings": "./src/strings.ts"
+    "./strings": "./src/strings.ts",
+    "./opus-decoder.worker": "./src/opus-decoder.worker.ts"
   },
   "publishConfig": {
     "access": "public",
@@ -38,6 +39,10 @@
       "./strings": {
         "types": "./dist/strings.d.ts",
         "import": "./dist/strings.js"
+      },
+      "./opus-decoder.worker": {
+        "types": "./dist/opus-decoder.worker.d.ts",
+        "import": "./dist/opus-decoder.worker.js"
       }
     }
   },

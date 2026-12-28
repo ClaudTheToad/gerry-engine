@@ -12,11 +12,20 @@ import {
   AUDIO_TRANSFER_BATCH_CAPACITY,
   AUDIO_TRANSFER_BATCH_TOTAL_BYTES,
   AUDIO_TRANSFER_POOL_BUFFERS,
+  AUDIO_VOICE_ENDED_RING_CAPACITY,
+  AUDIO_VOICE_ENDED_RING_MASK,
   AudioOpcode,
   isAudioFlagLooping,
   unpackAudioBusId,
   unpackAudioPriorityTier,
 } from './abi.generated';
+
+export interface VoiceEndedRangeResult {
+  seq: number;
+  ids: Uint16Array;
+}
+
+const EMPTY_VOICE_ENDED_IDS = new Uint16Array(0);
 
 export interface AudioTelemetrySnapshot {
   activeVoices: number;
@@ -76,6 +85,72 @@ export function readSabAudioTelemetry(
   out.droppedPackets = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.droppedPackets) >>> 0;
   out.voiceEndedSeq = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.voiceEndedSeq) >>> 0;
   out.lastEndedVoiceId = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.lastEndedVoiceId) >>> 0;
+  return out;
+}
+
+/**
+ * Lock-free reader for the 32-entry packed `voice_ended_ring_packed` inside Mode A SAB.
+ * Drains `0..min(delta, 32)` chronologically ordered voice IDs since `lastSeq` using
+ * `Atomics.load` with a ring-lap consistency check.
+ */
+export function readSabVoiceEndedRange(
+  sabU32: Uint32Array,
+  lastSeq: number,
+  scratchIds?: Uint16Array,
+  out: VoiceEndedRangeResult = { seq: 0, ids: EMPTY_VOICE_ENDED_IDS },
+): VoiceEndedRangeResult {
+  const prevSeq = lastSeq >>> 0;
+  const ringBase = AUDIO_SPSC_U32_INDEX.voiceEndedRingPackedBase;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const seq1 = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.voiceEndedSeq) >>> 0;
+    const delta = (seq1 - prevSeq) >>> 0;
+    if (delta === 0) {
+      out.seq = seq1;
+      out.ids = EMPTY_VOICE_ENDED_IDS;
+      return out;
+    }
+    const count =
+      delta > AUDIO_VOICE_ENDED_RING_CAPACITY ? AUDIO_VOICE_ENDED_RING_CAPACITY : delta;
+    const startSeq = (seq1 - count) >>> 0;
+    const ids =
+      scratchIds && scratchIds.length >= count
+        ? scratchIds.subarray(0, count)
+        : new Uint16Array(count);
+
+    for (let i = 0; i < count; i++) {
+      const slot = (startSeq + i) & AUDIO_VOICE_ENDED_RING_MASK;
+      const word = Atomics.load(sabU32, ringBase + (slot >>> 1)) >>> 0;
+      ids[i] = (word >>> ((slot & 1) << 4)) & 0xffff;
+    }
+
+    const seq2 = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.voiceEndedSeq) >>> 0;
+    if (((seq2 - startSeq) >>> 0) <= AUDIO_VOICE_ENDED_RING_CAPACITY) {
+      out.seq = seq1;
+      out.ids = ids;
+      return out;
+    }
+  }
+
+  const seqFinal = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.voiceEndedSeq) >>> 0;
+  const deltaFinal = (seqFinal - prevSeq) >>> 0;
+  const countFinal =
+    deltaFinal > AUDIO_VOICE_ENDED_RING_CAPACITY ? AUDIO_VOICE_ENDED_RING_CAPACITY : deltaFinal;
+  const startFinal = (seqFinal - countFinal) >>> 0;
+  const idsFinal =
+    countFinal === 0
+      ? EMPTY_VOICE_ENDED_IDS
+      : scratchIds && scratchIds.length >= countFinal
+        ? scratchIds.subarray(0, countFinal)
+        : new Uint16Array(countFinal);
+
+  for (let i = 0; i < countFinal; i++) {
+    const slot = (startFinal + i) & AUDIO_VOICE_ENDED_RING_MASK;
+    const word = Atomics.load(sabU32, ringBase + (slot >>> 1)) >>> 0;
+    idsFinal[i] = (word >>> ((slot & 1) << 4)) & 0xffff;
+  }
+  out.seq = seqFinal;
+  out.ids = idsFinal;
   return out;
 }
 
@@ -473,12 +548,17 @@ export interface AudioCommandTransport {
   ): number;
   flush(simTick?: number): number;
   readTelemetry(out?: AudioTelemetrySnapshot): AudioTelemetrySnapshot;
+  readVoiceEndedRange?(
+    lastSeq: number,
+    scratchIds?: Uint16Array,
+    out?: VoiceEndedRangeResult,
+  ): VoiceEndedRangeResult;
   setSuspended?(suspended: boolean): void;
   dispose?(): void;
 }
 
 /**
- * Mode A (`crossOriginIsolated === true`) Lock-Free SPSC Ring Buffer Transport (`65,920 B`,
+ * Mode A (`crossOriginIsolated === true`) Lock-Free SPSC Ring Buffer Transport (`66,048 B`,
  * 128 B Apple Silicon isolated `SpscHostControlLine` for `AUDIO_HOST_FLAG_SUSPENDED`).
  *
  * - Producer (`Sim` / `EngineWorker`): Caches `cachedTail` privately (Lamport/Rigtorp optimization),
@@ -680,10 +760,18 @@ export class SabSpscAudioTransport implements AudioCommandTransport {
   ): AudioTelemetrySnapshot {
     return readSabAudioTelemetry(this.u32, out);
   }
+
+  public readVoiceEndedRange(
+    lastSeq: number,
+    scratchIds?: Uint16Array,
+    out?: VoiceEndedRangeResult,
+  ): VoiceEndedRangeResult {
+    return readSabVoiceEndedRange(this.u32, lastSeq, scratchIds, out);
+  }
 }
 
 /**
- * Mode B (`crossOriginIsolated === false`) Zero-GC Ping-Pong Pool of `4 × 4,160 B`
+ * Mode B (`crossOriginIsolated === false`) Zero-GC Ping-Pong Pool of `4 × 4,224 B`
  * Transferable `ArrayBuffer`s over `MessagePort`.
  *
  * - Never sends JS object graphs (`postMessage(buf, [buf])` transfers raw pointer ownership in $O(1)$).
@@ -722,6 +810,7 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
   private lastStreamRefillMask = 0;
   private lastVoiceEndedSeq = 0;
   private lastEndedVoiceId = 0;
+  private readonly lastVoiceEndedRingPacked = new Uint32Array(16);
 
   private cachedSrcBuffer: ArrayBufferLike | null = null;
   private cachedSrcU32: Uint32Array | null = null;
@@ -796,6 +885,10 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
       this.lastStreamRefillMask = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.streamRefillMask >>> 2]!;
       this.lastVoiceEndedSeq = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.voiceEndedSeq >>> 2]! >>> 0;
       this.lastEndedVoiceId = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.lastEndedVoiceId >>> 2]! >>> 0;
+      const ringSrcBase = AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.voiceEndedRingPacked >>> 2;
+      for (let i = 0; i < 16; i++) {
+        this.lastVoiceEndedRingPacked[i] = view[ringSrcBase + i]! >>> 0;
+      }
       const peakL = u32BitsToF32(this.lastPeakLBits);
       const peakR = u32BitsToF32(this.lastPeakRBits);
       // Keep quiet-frame telemetry heartbeat active while FDN reverb tails decay so Mode B
@@ -1014,6 +1107,37 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
     out.droppedPackets = this.droppedPackets;
     out.voiceEndedSeq = this.lastVoiceEndedSeq;
     out.lastEndedVoiceId = this.lastEndedVoiceId;
+    return out;
+  }
+
+  public readVoiceEndedRange(
+    lastSeq: number,
+    scratchIds?: Uint16Array,
+    out: VoiceEndedRangeResult = { seq: 0, ids: EMPTY_VOICE_ENDED_IDS },
+  ): VoiceEndedRangeResult {
+    const seq = this.lastVoiceEndedSeq >>> 0;
+    const prevSeq = lastSeq >>> 0;
+    const delta = (seq - prevSeq) >>> 0;
+    if (delta === 0) {
+      out.seq = seq;
+      out.ids = EMPTY_VOICE_ENDED_IDS;
+      return out;
+    }
+    const count =
+      delta > AUDIO_VOICE_ENDED_RING_CAPACITY ? AUDIO_VOICE_ENDED_RING_CAPACITY : delta;
+    const startSeq = (seq - count) >>> 0;
+    const ids =
+      scratchIds && scratchIds.length >= count
+        ? scratchIds.subarray(0, count)
+        : new Uint16Array(count);
+
+    for (let i = 0; i < count; i++) {
+      const slot = (startSeq + i) & AUDIO_VOICE_ENDED_RING_MASK;
+      const word = this.lastVoiceEndedRingPacked[slot >>> 1]! >>> 0;
+      ids[i] = (word >>> ((slot & 1) << 4)) & 0xffff;
+    }
+    out.seq = seq;
+    out.ids = ids;
     return out;
   }
 

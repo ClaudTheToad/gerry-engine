@@ -5,11 +5,15 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
   AUDIO_PACKET_BYTE_OFFSETS,
+  AUDIO_PARAM_BUS_LPF_HZ_BASE,
   AUDIO_PARAM_REVERB_RETURN_GAIN,
   AUDIO_SPSC_CAPACITY,
+  AUDIO_SPSC_TOTAL_BYTES,
   AUDIO_TRANSFER_BATCH_BYTE_OFFSETS,
   AUDIO_TRANSFER_BATCH_CAPACITY,
+  AUDIO_TRANSFER_BATCH_TOTAL_BYTES,
   AUDIO_TRANSFER_POOL_BUFFERS,
+  AUDIO_VOICE_ENDED_RING_CAPACITY,
   AUDIO_WASM_MEMORY_PAGES,
   AudioBusId,
   AudioOpcode,
@@ -1018,15 +1022,21 @@ describe('Audio Host Phase 2 — Lifecycle, Coalescing, Mode B Burst, Worklet En
     }
   });
 
-  it('emits standalone src/abi.generated.ts with audio + version constants only', () => {
-    expect(AudioHostAbiGenerated.GERRY_ABI_VERSION).toBe(0x0002_0000);
-    expect(AudioHostAbiGenerated.DSP_ABI_VERSION).toBe(0x0002_0000);
+  it('emits standalone src/abi.generated.ts with audio + version v0.3.0 constants only', () => {
+    expect(AudioHostAbiGenerated.GERRY_ABI_VERSION).toBe(0x0003_0000);
+    expect(AudioHostAbiGenerated.DSP_ABI_VERSION).toBe(0x0003_0000);
+    expect(AUDIO_SPSC_TOTAL_BYTES).toBe(66_048);
+    expect(AUDIO_TRANSFER_BATCH_TOTAL_BYTES).toBe(4_224);
+    expect(AUDIO_VOICE_ENDED_RING_CAPACITY).toBe(32);
+    expect(AUDIO_PARAM_BUS_LPF_HZ_BASE).toBe(16);
     expect(AudioHostAbiGenerated.AudioOpcode.SetParam).toBe(8);
     expect(AudioHostAbiGenerated.AUDIO_PARAM_DIST_MODEL).toBe(12);
     expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.voiceEndedSeq).toBe(216);
     expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.lastEndedVoiceId).toBe(220);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.voiceEndedRingPacked).toBe(224);
     expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.voiceEndedSeq).toBe(40);
     expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.lastEndedVoiceId).toBe(44);
+    expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.voiceEndedRingPacked).toBe(48);
     expect(AudioHostAbiGenerated.AUDIO_PACKET_BYTE_OFFSETS.paramId).toBe(8);
     expect(AudioHostAbiGenerated.AUDIO_PACKET_BYTE_OFFSETS.paramValueU32).toBe(20);
     const exportedKeys = new Set(Object.keys(AudioHostAbiGenerated));
@@ -1206,5 +1216,220 @@ describe('Audio Host Phase 2 — Lifecycle, Coalescing, Mode B Burst, Worklet En
     expect(distIndexJs).not.toContain('worker&url');
     expect(distWorkletJs).not.toContain('worker&url');
     expect(distIndexJs).toContain('worklet-entry.js');
+  });
+
+  it('coalesces free-list blocks across 100 load/unload cycles on 16 MiB lite slab with 0 B leaked and descriptive exhaustion RangeError', async () => {
+    const liteWasmPath = resolve(import.meta.dirname, '../dist/gerry_audio_dsp.lite.wasm');
+    const liteModule = await WebAssembly.compile(new Uint8Array(readFileSync(liteWasmPath)));
+    const kernel = new EngineAudioWorkletKernel();
+    const exp = kernel.initFromModule(liteModule, 48_000, null, 'lite');
+    const assetCh = new MessageChannel();
+    kernel.attachAssetPort(assetCh.port2 as unknown as TransferableMessagePortLike);
+    const uploader = new PcmBankUploader(
+      assetCh.port1 as unknown as TransferableMessagePortLike,
+      exp.dsp_user_slab_offset(),
+      exp.dsp_slab_capacity_bytes(),
+    );
+
+    try {
+      const initialStats = uploader.getSlabStats();
+      expect(initialStats.capacityBytes).toBe(16 * 1024 * 1024);
+      expect(initialStats.usedBytes).toBe(0);
+      expect(initialStats.freeBlockCount).toBe(1);
+      expect(initialStats.fragmentationRatio).toBe(0);
+
+      // 100 load/unload cycles of 1 MiB PCM each (= 100 MiB cumulative > 16 MiB slab!)
+      const oneMibF32 = new Float32Array(256 * 1024);
+      oneMibF32.fill(0.1);
+      for (let cycle = 0; cycle < 100; cycle++) {
+        const h = await uploader.uploadPcmAsset({
+          assetId: 10 + (cycle % 400),
+          pcmData: oneMibF32,
+          channels: 1,
+          sampleRateHz: 48_000,
+        });
+        expect(uploader.getSlabStats().usedBytes).toBe(1024 * 1024);
+        uploader.freeSlab(h.slabByteOffset, h.byteLength);
+        const s = uploader.getSlabStats();
+        expect(s.usedBytes).toBe(0);
+        expect(s.freeBlockCount).toBe(1);
+        expect(s.fragmentationRatio).toBe(0);
+      }
+
+      // Best-fit split + adjacent coalescing test (A | B | C -> free A, free C, free B -> 1 contiguous block)
+      const hA = await uploader.uploadPcmAsset({
+        assetId: 20,
+        pcmData: new Float32Array(1024), // 4096 B
+        channels: 1,
+      });
+      const hB = await uploader.uploadPcmAsset({
+        assetId: 21,
+        pcmData: new Float32Array(2048), // 8192 B
+        channels: 1,
+      });
+      const hC = await uploader.uploadPcmAsset({
+        assetId: 22,
+        pcmData: new Float32Array(1024), // 4096 B
+        channels: 1,
+      });
+      uploader.freeSlab(hA.slabByteOffset, hA.byteLength);
+      expect(uploader.getSlabStats().freeBlockCount).toBe(2);
+
+      // Best-fit picks exact 4096 B hole left by hA rather than splitting the 16 MiB tail!
+      const hReuseA = await uploader.uploadPcmAsset({
+        assetId: 23,
+        pcmData: new Float32Array(1024),
+        channels: 1,
+      });
+      expect(hReuseA.slabByteOffset).toBe(hA.slabByteOffset);
+      expect(uploader.getSlabStats().freeBlockCount).toBe(1);
+
+      // Free in order A -> C -> B to test mergeLeft, mergeRight, and mergeLeft+Right
+      uploader.freeSlab(hReuseA.slabByteOffset, hReuseA.byteLength);
+      uploader.freeSlab(hC.slabByteOffset, hC.byteLength);
+      expect(uploader.getSlabStats().freeBlockCount).toBe(2); // [A] + [C..end]
+      uploader.freeSlab(hB.slabByteOffset, hB.byteLength);
+      expect(uploader.getSlabStats().freeBlockCount).toBe(1); // Coalesced all!
+      expect(uploader.getSlabStats().usedBytes).toBe(0);
+
+      // Fragmentation & descriptive RangeError on true exhaustion
+      const big4M = new Float32Array(1024 * 1024); // 4 MiB
+      const keep1 = await uploader.uploadPcmAsset({ assetId: 30, pcmData: big4M, channels: 1 });
+      const hole1 = await uploader.uploadPcmAsset({ assetId: 31, pcmData: big4M, channels: 1 });
+      const keep2 = await uploader.uploadPcmAsset({ assetId: 32, pcmData: big4M, channels: 1 });
+      const hole2 = await uploader.uploadPcmAsset({ assetId: 33, pcmData: big4M, channels: 1 });
+      uploader.freeSlab(hole1.slabByteOffset, hole1.byteLength);
+      uploader.freeSlab(hole2.slabByteOffset, hole2.byteLength);
+      const fragStats = uploader.getSlabStats();
+      expect(fragStats.freeBytes).toBe(8 * 1024 * 1024);
+      expect(fragStats.largestFreeBlockBytes).toBe(4 * 1024 * 1024);
+      expect(fragStats.fragmentationRatio).toBeCloseTo(0.5, 4);
+
+      // Requesting 5 MiB (even though 8 MiB total is free across 2x 4 MiB holes) throws descriptive RangeError!
+      await expect(
+        uploader.uploadPcmAsset({
+          assetId: 34,
+          pcmData: new Float32Array(1280 * 1024), // 5 MiB
+          channels: 1,
+        }),
+      ).rejects.toThrow(/fragmentation=50\.0%/);
+
+      expect(() => uploader.allocatePingPongPair(3 * 1024 * 1024)).toThrow(
+        /largestFreeBlock=4194304 B/,
+      );
+
+      // Double-free rejected cleanly
+      expect(() => uploader.freeSlab(hole1.slabByteOffset, hole1.byteLength)).toThrow(RangeError);
+      uploader.freeSlab(keep1.slabByteOffset, keep1.byteLength);
+      uploader.freeSlab(keep2.slabByteOffset, keep2.byteLength);
+      expect(uploader.getSlabStats().usedBytes).toBe(0);
+      expect(uploader.getSlabStats().freeBlockCount).toBe(1);
+    } finally {
+      uploader.dispose();
+      assetCh.port1.close();
+      assetCh.port2.close();
+    }
+  });
+
+  it('drains full 32-entry voice-ended ring via readVoiceEndedRange in both Mode A SAB and Mode B Transferable Pool', async () => {
+    const enc = new AudioPacketScratchEncoder();
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+
+    // Upload a tiny 64-frame asset in both Mode A and Mode B
+    const setupKernel = async (sab: SharedArrayBuffer | null, port?: TransferableMessagePortLike) => {
+      const k = new EngineAudioWorkletKernel();
+      const exp = k.initFromModule(dspModule, 48_000, sab);
+      if (port) k.attachControlPort(port);
+      const assetCh = new MessageChannel();
+      k.attachAssetPort(assetCh.port2 as unknown as TransferableMessagePortLike);
+      const up = new PcmBankUploader(
+        assetCh.port1 as unknown as TransferableMessagePortLike,
+        exp.dsp_user_slab_offset(),
+        exp.dsp_slab_capacity_bytes(),
+      );
+      await up.uploadPcmAsset({
+        assetId: 50,
+        pcmData: new Float32Array(64).fill(0.25),
+        channels: 1,
+      });
+      up.dispose();
+      assetCh.port1.close();
+      assetCh.port2.close();
+      return k;
+    };
+
+    // --- Mode A: 64-voice simultaneous stop burst (two 32-voice waves, 0 missed IDs!) ---
+    const sab = new SabSpscAudioTransport();
+    const kA = await setupKernel(sab.sharedRingBuffer);
+    let lastSeqA = 0;
+    const seenA: number[] = [];
+
+    for (let wave = 0; wave < 2; wave++) {
+      for (let i = 0; i < 32; i++) {
+        sab.enqueuePacketWords(
+          enc.encodePlayVoice({
+            voiceId: wave * 32 + i + 1,
+            assetId: 50,
+            busId: AudioBusId.Combat,
+            priorityTier: 3,
+            looping: false,
+            spatial3d: false,
+            fadeSamples: 16,
+          }),
+        );
+      }
+      sab.flush(wave + 1);
+      kA.processQuantum(outL, outR);
+      const range = sab.readVoiceEndedRange(lastSeqA);
+      lastSeqA = range.seq;
+      for (let i = 0; i < range.ids.length; i++) {
+        seenA.push(range.ids[i]!);
+      }
+    }
+    expect(seenA.length).toBe(64);
+    expect(new Set(seenA).size).toBe(64);
+
+    // --- Mode B: 32-voice simultaneous stop burst + 40-voice ring wrap ---
+    const chB = new MessageChannel();
+    const pool = new TransferablePoolAudioTransport(
+      chB.port1 as unknown as TransferableMessagePortLike,
+      undefined,
+      1,
+    );
+    const kB = await setupKernel(null, chB.port2 as unknown as TransferableMessagePortLike);
+    try {
+      for (let i = 0; i < 32; i++) {
+        pool.enqueuePacketWords(
+          enc.encodePlayVoice({
+            voiceId: 200 + i,
+            assetId: 50,
+            busId: AudioBusId.Combat,
+            priorityTier: 3,
+            looping: false,
+            spatial3d: false,
+            fadeSamples: 16,
+          }),
+        );
+      }
+      pool.flush(1);
+      await flushMicrotasks(6);
+      kB.processQuantum(outL, outR);
+      // Trigger heartbeat probe to pull back Mode B telemetry + 32-entry ring
+      pool.flush(2);
+      await flushMicrotasks(6);
+
+      const rangeB = pool.readVoiceEndedRange(0);
+      expect(rangeB.seq).toBe(32);
+      expect(rangeB.ids.length).toBe(32);
+      expect(Array.from(rangeB.ids).sort((a, b) => a - b)).toEqual(
+        Array.from({ length: 32 }, (_, i) => 200 + i),
+      );
+    } finally {
+      pool.dispose();
+      kB.handleControlMessage({ type: 'SHUTDOWN' });
+      chB.port1.close();
+      chB.port2.close();
+    }
   });
 });

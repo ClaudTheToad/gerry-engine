@@ -8,11 +8,17 @@
 //! - Also provides `StereoBellSvf` for the `P2 Combat` bus `-4.5 dB @ 2.4 kHz (Q = 1.2)`
 //!   dynamic vocal-masking spectral notch and minimum-phase HRIR synthesis.
 
-use crate::math::{clamp_f32, db_to_linear, fast_exp2, fast_log2, fast_tan_pi};
+use crate::math::{clamp_f32, db_to_linear, fast_exp, fast_exp2, fast_log2, fast_tan_pi};
 use crate::simd::{sanitize_scalar, F32x4};
 
 /// `log2(20400.0)` — Full-bandwidth unoccluded cutoff in log2-Hz.
 pub const DEFAULT_LOG2_CUTOFF_HZ: f32 = 14.316_282;
+
+/// Cutoff frequency at or above which per-bus LPF filters bypass with zero math (`20_000 Hz`).
+pub const BUS_LPF_BYPASS_HZ: f32 = 20_000.0;
+const BUS_LPF_MIN_HZ: f32 = 40.0;
+const BUS_LPF_MAX_INPUT_HZ: f32 = 24_000.0;
+const BUS_LPF_SNAP_EPS: f32 = 1.0e-4;
 
 /// Butterworth damping `k = 1 / Q = sqrt(2)` (`Q = 0.70710678`).
 const BUTTERWORTH_K: f32 = core::f32::consts::SQRT_2;
@@ -325,5 +331,240 @@ impl Default for StereoBellSvf {
     #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Dirty-gated Stereo + Reverb-Send Cytomic 12 dB/oct Butterworth LPF (`PriorityBusMixer5`).
+///
+/// Controlled by `AUDIO_PARAM_BUS_LPF_HZ_BASE ..= +4` (`param_id = 16..=20`, smoothable via
+/// `smooth_ms`). Completely bypassed with zero inner-loop math when cutoff `>= 20_000 Hz`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct BusLpfSvf {
+    ic1_l: f32,
+    ic2_l: f32,
+    ic1_r: f32,
+    ic2_r: f32,
+    ic1_rev: f32,
+    ic2_rev: f32,
+    a1: f32,
+    a2: f32,
+    a3: f32,
+    cutoff_hz_target: f32,
+    log2_fc_curr: f32,
+    log2_fc_target: f32,
+    smooth_alpha: f32,
+    dirty: bool,
+    active: bool,
+}
+
+impl BusLpfSvf {
+    /// Strictly all-zero `.bss` constructor (`0` static bytes in `.wasm`).
+    #[inline]
+    pub const fn zeroed() -> Self {
+        Self {
+            ic1_l: 0.0,
+            ic2_l: 0.0,
+            ic1_r: 0.0,
+            ic2_r: 0.0,
+            ic1_rev: 0.0,
+            ic2_rev: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            a3: 0.0,
+            cutoff_hz_target: 0.0,
+            log2_fc_curr: 0.0,
+            log2_fc_target: 0.0,
+            smooth_alpha: 0.0,
+            dirty: false,
+            active: false,
+        }
+    }
+
+    #[inline]
+    pub fn reset_states(&mut self) {
+        self.ic1_l = 0.0;
+        self.ic2_l = 0.0;
+        self.ic1_r = 0.0;
+        self.ic2_r = 0.0;
+        self.ic1_rev = 0.0;
+        self.ic2_rev = 0.0;
+    }
+
+    pub fn init(&mut self, _sample_rate_hz: f32) {
+        self.reset_states();
+        self.a1 = 0.25;
+        self.a2 = 0.25;
+        self.a3 = 0.25;
+        self.cutoff_hz_target = BUS_LPF_BYPASS_HZ;
+        let open_log2 = fast_log2(BUS_LPF_BYPASS_HZ);
+        self.log2_fc_curr = open_log2;
+        self.log2_fc_target = open_log2;
+        self.smooth_alpha = 1.0;
+        self.dirty = false;
+        self.active = false;
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub fn cutoff_hz_target(&self) -> f32 {
+        self.cutoff_hz_target
+    }
+
+    #[inline]
+    fn compute_coeffs(&mut self, inv_sample_rate: f32, max_fc_hz: f32) {
+        let fc = clamp_f32(fast_exp2(self.log2_fc_curr), BUS_LPF_MIN_HZ, max_fc_hz);
+        let g = fast_tan_pi(fc * inv_sample_rate);
+        let a1 = 1.0 / (1.0 + g * (g + BUTTERWORTH_K));
+        self.a1 = a1;
+        self.a2 = g * a1;
+        self.a3 = g * self.a2;
+    }
+
+    /// Sets bus LPF cutoff in Hz (`< 20_000` activates; `>= 20_000` bypasses with zero math).
+    pub fn set_cutoff_hz(
+        &mut self,
+        hz: f32,
+        smooth_ms: f32,
+        sample_rate_hz: f32,
+        inv_sample_rate: f32,
+        max_fc_hz: f32,
+    ) {
+        if !hz.is_finite() || sample_rate_hz <= 0.0 {
+            return;
+        }
+        let clamped_hz = clamp_f32(hz, BUS_LPF_MIN_HZ, BUS_LPF_MAX_INPUT_HZ);
+        let target_bypass = clamped_hz >= BUS_LPF_BYPASS_HZ;
+        let eff_target_hz = if target_bypass {
+            BUS_LPF_BYPASS_HZ
+        } else {
+            clamped_hz
+        };
+        let new_log2 = fast_log2(eff_target_hz);
+        self.cutoff_hz_target = eff_target_hz;
+        self.log2_fc_target = new_log2;
+
+        if !smooth_ms.is_finite() || smooth_ms <= 0.0 {
+            self.log2_fc_curr = new_log2;
+            self.smooth_alpha = 1.0;
+            self.dirty = false;
+            if target_bypass {
+                self.active = false;
+                self.reset_states();
+            } else {
+                if !self.active {
+                    self.reset_states();
+                }
+                self.active = true;
+                self.compute_coeffs(inv_sample_rate, max_fc_hz);
+            }
+            return;
+        }
+
+        if !self.active && target_bypass {
+            return;
+        }
+        if !self.active && !target_bypass {
+            let start_hz = clamp_f32(0.44 * sample_rate_hz, BUS_LPF_MIN_HZ, BUS_LPF_BYPASS_HZ);
+            self.log2_fc_curr = fast_log2(start_hz);
+            self.reset_states();
+            self.active = true;
+        }
+        let tau_s = clamp_f32(smooth_ms, 0.5, 10_000.0) * 0.001;
+        self.smooth_alpha = 1.0 - fast_exp(-16.0 / (tau_s * sample_rate_hz));
+        self.dirty = true;
+        self.compute_coeffs(inv_sample_rate, max_fc_hz);
+    }
+
+    /// Control-rate update executed once per 16-sample sub-quantum when active.
+    /// Returns `true` if filtering should run on this sub-quantum, `false` if bypassed.
+    #[inline(always)]
+    pub fn update_subquantum(&mut self, inv_sample_rate: f32, max_fc_hz: f32) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.dirty {
+            let diff = self.log2_fc_target - self.log2_fc_curr;
+            if diff.abs() <= BUS_LPF_SNAP_EPS || self.smooth_alpha >= 0.999 {
+                self.log2_fc_curr = self.log2_fc_target;
+                self.dirty = false;
+                if self.cutoff_hz_target >= BUS_LPF_BYPASS_HZ {
+                    self.active = false;
+                    self.reset_states();
+                    return false;
+                }
+            } else {
+                self.log2_fc_curr += self.smooth_alpha * diff;
+                if (self.log2_fc_target - self.log2_fc_curr).abs() <= BUS_LPF_SNAP_EPS {
+                    self.log2_fc_curr = self.log2_fc_target;
+                    self.dirty = false;
+                    if self.cutoff_hz_target >= BUS_LPF_BYPASS_HZ {
+                        self.active = false;
+                        self.reset_states();
+                        return false;
+                    }
+                }
+            }
+            self.compute_coeffs(inv_sample_rate, max_fc_hz);
+        }
+        true
+    }
+
+    #[inline(always)]
+    pub fn process_subquantum_16_dry_rev(&mut self, l: &mut [f32], r: &mut [f32], rev: &mut [f32]) {
+        let a1 = self.a1;
+        let a2 = self.a2;
+        let a3 = self.a3;
+
+        let mut ic1_l = sanitize_scalar(self.ic1_l);
+        let mut ic2_l = sanitize_scalar(self.ic2_l);
+        let mut ic1_r = sanitize_scalar(self.ic1_r);
+        let mut ic2_r = sanitize_scalar(self.ic2_r);
+        let mut ic1_rev = sanitize_scalar(self.ic1_rev);
+        let mut ic2_rev = sanitize_scalar(self.ic2_rev);
+
+        for i in 0..16 {
+            let xl = sanitize_scalar(l[i]);
+            let v3_l = xl - ic2_l;
+            let v1_l = a1 * ic1_l + a2 * v3_l;
+            let v2_l = ic2_l + a2 * ic1_l + a3 * v3_l;
+            ic1_l = v1_l + v1_l - ic1_l;
+            ic2_l = v2_l + v2_l - ic2_l;
+            l[i] = v2_l;
+
+            let xr = sanitize_scalar(r[i]);
+            let v3_r = xr - ic2_r;
+            let v1_r = a1 * ic1_r + a2 * v3_r;
+            let v2_r = ic2_r + a2 * ic1_r + a3 * v3_r;
+            ic1_r = v1_r + v1_r - ic1_r;
+            ic2_r = v2_r + v2_r - ic2_r;
+            r[i] = v2_r;
+
+            let xrev = sanitize_scalar(rev[i]);
+            let v3_rev = xrev - ic2_rev;
+            let v1_rev = a1 * ic1_rev + a2 * v3_rev;
+            let v2_rev = ic2_rev + a2 * ic1_rev + a3 * v3_rev;
+            ic1_rev = v1_rev + v1_rev - ic1_rev;
+            ic2_rev = v2_rev + v2_rev - ic2_rev;
+            rev[i] = v2_rev;
+        }
+
+        self.ic1_l = sanitize_scalar(ic1_l);
+        self.ic2_l = sanitize_scalar(ic2_l);
+        self.ic1_r = sanitize_scalar(ic1_r);
+        self.ic2_r = sanitize_scalar(ic2_r);
+        self.ic1_rev = sanitize_scalar(ic1_rev);
+        self.ic2_rev = sanitize_scalar(ic2_rev);
+    }
+}
+
+impl Default for BusLpfSvf {
+    #[inline]
+    fn default() -> Self {
+        Self::zeroed()
     }
 }
