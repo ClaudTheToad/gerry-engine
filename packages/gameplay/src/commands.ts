@@ -1289,7 +1289,7 @@ export function writeWorldConfigAndTables(
     let flags = 0;
     if (world.stressDemo) flags |= WORLD_FLAG_STRESS_DEMO;
     if (world.builtinPlayer !== false) flags |= WORLD_FLAG_BUILTIN_PLAYER;
-    if (world.nav) flags |= WORLD_FLAG_NAV_ENABLED;
+    if (world.nav || world.tiledNav) flags |= WORLD_FLAG_NAV_ENABLED;
     if (world.ai) flags |= WORLD_FLAG_AI_ENABLED;
     if (world.hierarchy) flags |= WORLD_FLAG_HIERARCHY_ENABLED;
     u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.flags >>> 2)] = flags;

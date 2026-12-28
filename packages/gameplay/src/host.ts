@@ -284,6 +284,7 @@ export function createGameplayHost<M extends GameManifest>(
   const camera = new GameplayCamera(encoder, views);
   const ui = new GameplayUi<M>(views, resolved.uiSlots, opts?.onUiEvent);
   const ai = new GameplayAi(encoder, views);
+  ai.setTiledNavEnabled(Boolean(game.manifest.world?.tiledNav));
   const disposables: DisposableHandle[] = [];
   const scene = new GameplayScene({
     encoder,
@@ -485,6 +486,7 @@ export function createGameplayHost<M extends GameManifest>(
     time.frame = frameEpoch;
 
     input.snapshotFrame();
+    ai.syncTiledIfPending();
     camera.syncFromRenderHeader();
     if (preserveStartupCmds) {
       preserveStartupCmds = false;
@@ -541,6 +543,7 @@ export function createGameplayHost<M extends GameManifest>(
         registerSimpleCohortMaterials(ctx, resolved.shapeList);
         world.setSetupPhase(false);
         scheduler.startAll();
+        ai.syncTiledIfPending();
         preserveStartupCmds = encoder.hasPendingCommands();
         world.syncStats();
         return;
@@ -555,23 +558,27 @@ export function createGameplayHost<M extends GameManifest>(
         );
         await uploadManifestSounds(ctx, game.manifest, resolved, ctx.sceneUrl);
 
+        const hasPrecommittedGcol = Boolean(
+          ctx.sceneGcolBytes && ctx.sceneGcolBytes.byteLength > 0,
+        );
         if (
           ctx.sceneData &&
           typeof ctx.sceneData === 'object' &&
           (ctx.sceneData as { schema?: unknown }).schema === 'gerry.scene/1'
         ) {
-          scene.markPrecommittedSceneUrl(ctx.sceneUrl);
+          scene.markPrecommittedBootScene(ctx.sceneUrl, hasPrecommittedGcol);
           await scene.load(ctx.sceneData as GerrySceneV1);
         } else if (
           ctx.sceneUrl &&
           ctx.sceneUrl.split(/[?#]/)[0]?.toLowerCase().endsWith('.gscene.json')
         ) {
-          scene.markPrecommittedSceneUrl(ctx.sceneUrl);
+          scene.markPrecommittedBootScene(ctx.sceneUrl, hasPrecommittedGcol);
           await scene.load(ctx.sceneUrl);
         }
 
         world.setSetupPhase(false);
         scheduler.startAll();
+        ai.syncTiledIfPending();
         preserveStartupCmds = encoder.hasPendingCommands();
         world.syncStats();
       })();
@@ -593,6 +600,7 @@ export function createGameplayHost<M extends GameManifest>(
     onAfterFixedTick(_fixedDtSeconds: number, _tickIndex: number, ctx: EngineGameHostContext): void {
       views.refresh(ctx.sim.memory);
       flushEvents(ctx.sim);
+      ai.syncTiledIfPending();
     },
 
     onAfterFrame(_dtSeconds: number, _ticksExecuted: number, ctx: EngineGameHostContext): void {

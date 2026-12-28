@@ -420,7 +420,6 @@ export interface EngineRuntimeCoreOptions {
   readonly probe?: boolean;
   readonly gameHost?: EngineGameHost;
   readonly uploadSounds?: (requests: readonly EngineAudioUploadRequest[]) => Promise<void>;
-  readonly onAnimMarker?: (marker: EngineAnimMarkerPayload) => void;
   readonly onUiStateSnapshot?: (slots: Float32Array) => void;
   readonly onNavSnapshot?: (snapshot: EngineNavSnapshot) => void;
   readonly onAiSnapshot?: (snapshot: EngineAiSnapshot) => void;

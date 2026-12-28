@@ -101,6 +101,46 @@ function computePercentileFromRing(
   return sorted[idx] ?? 0;
 }
 
+function resolveRuntimeAssetUrl(relOrAbs: string, baseUrl?: string): string {
+  if (/^(?:data:|blob:|https?:)/i.test(relOrAbs)) {
+    return relOrAbs;
+  }
+  const locHref =
+    typeof globalThis.location === 'object' &&
+    typeof globalThis.location?.href === 'string' &&
+    /^https?:/i.test(globalThis.location.href)
+      ? globalThis.location.href
+      : undefined;
+  if (baseUrl) {
+    try {
+      const absBase = /^(?:data:|blob:|https?:)/i.test(baseUrl)
+        ? baseUrl
+        : locHref
+          ? new URL(baseUrl, locHref).href
+          : new URL(baseUrl, 'http://__rel__/').href;
+      const resolved = new URL(relOrAbs, absBase);
+      if (
+        !locHref &&
+        !/^(?:data:|blob:|https?:)/i.test(baseUrl) &&
+        resolved.origin === 'http://__rel__'
+      ) {
+        return `${resolved.pathname}${resolved.search}${resolved.hash}`;
+      }
+      return resolved.href;
+    } catch {
+      return relOrAbs;
+    }
+  }
+  if (locHref) {
+    try {
+      return new URL(relOrAbs, locHref).href;
+    } catch {
+      return relOrAbs;
+    }
+  }
+  return relOrAbs;
+}
+
 /**
  * Isometric Engine Execution Core (`EngineRuntimeCore`).
  *
@@ -354,13 +394,15 @@ export class EngineRuntimeCore {
       // overwrites `sceneUrl`/`sceneGcolBytes`.
       let gcolBytes = this.options.sceneGcolBytes;
       let sceneData: unknown;
-      if (this.options.sceneUrl) {
-        const sceneUrlStr = this.options.sceneUrl;
-        const cleanPath = sceneUrlStr.split(/[?#]/)[0]?.toLowerCase() ?? '';
+      const resolvedSceneUrl = this.options.sceneUrl
+        ? resolveRuntimeAssetUrl(this.options.sceneUrl)
+        : undefined;
+      if (resolvedSceneUrl) {
+        const cleanPath = resolvedSceneUrl.split(/[?#]/)[0]?.toLowerCase() ?? '';
         if (cleanPath.endsWith('.gscene.json')) {
-          const sceneResp = await fetch(sceneUrlStr);
+          const sceneResp = await fetch(resolvedSceneUrl);
           if (!sceneResp.ok) {
-            throw new Error(`Failed to fetch scene ${sceneUrlStr}: HTTP ${sceneResp.status}`);
+            throw new Error(`Failed to fetch scene ${resolvedSceneUrl}: HTTP ${sceneResp.status}`);
           }
           const parsed = (await sceneResp.json()) as {
             schema?: string;
@@ -383,12 +425,7 @@ export class EngineRuntimeCore {
               parsed?.collision?.file ??
               parsed?.gcol;
             if (typeof gcolRef === 'string' && gcolRef.length > 0) {
-              let resolvedGcolUrl: string;
-              try {
-                resolvedGcolUrl = new URL(gcolRef, sceneUrlStr).href;
-              } catch {
-                resolvedGcolUrl = gcolRef;
-              }
+              const resolvedGcolUrl = resolveRuntimeAssetUrl(gcolRef, resolvedSceneUrl);
               const gcolResp = await fetch(resolvedGcolUrl);
               if (!gcolResp.ok) {
                 throw new Error(
@@ -399,9 +436,9 @@ export class EngineRuntimeCore {
             }
           }
         } else if (!gcolBytes) {
-          const resp = await fetch(sceneUrlStr);
+          const resp = await fetch(resolvedSceneUrl);
           if (!resp.ok) {
-            throw new Error(`Failed to fetch GCOL scene ${sceneUrlStr}: HTTP ${resp.status}`);
+            throw new Error(`Failed to fetch GCOL scene ${resolvedSceneUrl}: HTTP ${resp.status}`);
           }
           gcolBytes = new Uint8Array(await resp.arrayBuffer());
         }
@@ -418,7 +455,7 @@ export class EngineRuntimeCore {
         features: this.featureTable,
         dim: this.options.dim ?? 3,
         audioSampleRateHz: this.options.audioSampleRateHz ?? 48_000,
-        sceneUrl: this.options.sceneUrl,
+        sceneUrl: resolvedSceneUrl,
         sceneGcolBytes: gcolBytes,
         sceneData,
         setStagedSceneGcolBytes: (bytes: Uint8Array | undefined) => {

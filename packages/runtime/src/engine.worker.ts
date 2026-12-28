@@ -125,9 +125,6 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             skipDefaultStaticArchitectureMesh: msg.skipDefaultStaticArchitectureMesh,
             gameHost,
             uploadSounds: (requests) => soundUploader.uploadSounds(requests),
-            onAnimMarker: (marker) => {
-              workerSelf.postMessage({ type: 'ANIM_MARKER', marker });
-            },
             onUiStateSnapshot: (slots) => {
               workerSelf.postMessage({ type: 'UI_STATE', slots }, [slots.buffer]);
             },

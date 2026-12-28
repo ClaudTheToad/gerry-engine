@@ -16,6 +16,10 @@ import {
   GERRY_ABI_VERSION,
   GcolSectionTag,
   GameOpcode,
+  NAV_INFO_BYTE_OFFSETS,
+  NAV_INFO_BYTES,
+  NAV_INFO_FLAG_TILED_CACHE,
+  NAV_INFO_MAGIC,
   packCollisionGroups,
 } from '@gerry-engine/abi';
 import {
@@ -44,7 +48,7 @@ import {
   type GerrySceneV1,
   type RayHit,
 } from '../src/index';
-import { registerManifestAssets } from '../src/assets';
+import { registerManifestAssets, resolveAssetUrl } from '../src/assets';
 import {
   GameCommandRingEncoder,
   buildGcolBlobFromStaticBoxes,
@@ -53,7 +57,7 @@ import {
 import { GameplayAudio } from '../src/audio';
 import { createGameplayHost } from '../src/host';
 import { resolveManifestTables } from '../src/manifest';
-import { GameplayScene } from '../src/scene';
+import { GameplayScene, computeLookAtQuaternion } from '../src/scene';
 import { hostGameWorker } from '../src/worker';
 
 async function loadRealSimWasm(): Promise<SimWasmExports> {
@@ -871,6 +875,7 @@ describe('@gerry-engine/gameplay Wave 3A SDK v1.0 & .gscene v1', () => {
         {
           id: 'foundry-shell',
           url: 'https://scene.test/foundry.glb',
+          lodUrls: ['foundry_lod1.glb', 'foundry_lod2.glb'],
           materialOverrides: { WallMat: { roughness: 0.42 } },
         },
       ],
@@ -896,6 +901,9 @@ describe('@gerry-engine/gameplay Wave 3A SDK v1.0 & .gscene v1', () => {
           hall: { rt60Dc: 2.6, rt60Hf: 1.7, damping: 0.25, returnGain: 0.48, preDelayMs: 28 },
         },
         defaultReverbZone: 'airlock',
+        emitters: {
+          ventLoop: { sound: 'builtin:ping', bus: 'ambience', gain: 0.4, loop: true },
+        },
       },
       prefabs: {
         grunt: {
@@ -904,12 +912,20 @@ describe('@gerry-engine/gameplay Wave 3A SDK v1.0 & .gscene v1', () => {
         },
       },
       entities: [
-        { id: 'turretBase', shape: 'crate', position: [6, 1, 0], tags: ['boss'] },
+        {
+          id: 'turretBase',
+          shape: 'crate',
+          position: [6, 1, 0],
+          tags: ['boss'],
+          collisionGroup: 'airlockDoor',
+          emitter: 'ventLoop',
+        },
         {
           id: 'turretHead',
           prefab: 'grunt',
           parent: 'turretBase',
           localPose: { x: 0, y: 1.5, z: 0 },
+          audio: 'builtin:ping',
         },
       ],
       cameras: {
@@ -929,12 +945,12 @@ describe('@gerry-engine/gameplay Wave 3A SDK v1.0 & .gscene v1', () => {
       status: 200,
       json: async () => sceneDoc,
     };
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string) =>
-        String(url).endsWith('.gcol') ? (gcolResp as Response) : (sceneResp as Response),
-      ),
+    const fetchSpy = vi.fn(async (url: string) =>
+      String(url).endsWith('.gcol') ? (gcolResp as Response) : (sceneResp as Response),
     );
+    vi.stubGlobal('fetch', fetchSpy);
+    const loadGltfMock = vi.fn(async () => ({ scene: {} }));
+    (renderer.streamer as unknown as Record<string, unknown>).loadGltf = loadGltfMock;
 
     const packetsSent: Uint32Array[] = [];
     const spyTransport: AudioCommandTransport = {
@@ -950,25 +966,36 @@ describe('@gerry-engine/gameplay Wave 3A SDK v1.0 & .gscene v1', () => {
     };
 
     let sceneFacade!: GameplayScene;
+    let tiledNavTickCmdCount = 0;
     const game = defineGame(
       {
         shapes: { crate: shapes.box(0.5, 0.5, 0.5) },
-        world: { bodyCapacity: 64, hierarchy: true },
+        world: { bodyCapacity: 64, hierarchy: true, tiledNav: true },
       },
       (g) => {
         sceneFacade = g.scene as GameplayScene;
+        g.behavior('tiled-check', {
+          start() {
+            g.ai.nav.configure(-16, -16, 1.0, 32, 32);
+            tiledNavTickCmdCount += 1;
+          },
+        });
       },
     );
     void encoder;
+    void tiledNavTickCmdCount;
 
     const host = createGameplayHost(game);
-    const p = sim.sim_scene_stage_alloc!(gcolBytes.byteLength);
-    new Uint8Array(sim.memory.buffer, p, gcolBytes.byteLength).set(gcolBytes);
-    sim.sim_scene_commit!(gcolBytes.byteLength);
-    sim.sim_init_configured!();
+    const commitSpy = vi.fn((n: number) => sim.sim_scene_commit!(n));
+    const initSpy = vi.fn(() => sim.sim_init_configured!());
+    const trackedSim = {
+      ...(sim as unknown as Record<string, unknown>),
+      sim_scene_commit: commitSpy,
+      sim_init_configured: initSpy,
+    } as unknown as SimWasmExports;
 
     const ctx: EngineGameHostContext = {
-      sim,
+      sim: trackedSim,
       renderer: renderer as never,
       inputTransport: new LocalBufferInputTransport(),
       audioTransport: spyTransport,
@@ -981,10 +1008,43 @@ describe('@gerry-engine/gameplay Wave 3A SDK v1.0 & .gscene v1', () => {
     };
 
     await host.onBeforeInit?.(ctx);
+    const p = sim.sim_scene_stage_alloc!(gcolBytes.byteLength);
+    new Uint8Array(sim.memory.buffer, p, gcolBytes.byteLength).set(gcolBytes);
+    sim.sim_scene_commit!(gcolBytes.byteLength);
+    sim.sim_init_configured!();
+
+    commitSpy.mockClear();
+    initSpy.mockClear();
     await host.onInit?.(ctx);
+
+    // Boot path with pre-committed ctx.sceneGcolBytes MUST NOT redundantly re-fetch or re-commit GCOL
+    expect(commitSpy).not.toHaveBeenCalled();
+    expect(fetchSpy.mock.calls.some(([u]) => String(u).endsWith('.gcol'))).toBe(false);
+
+    // Step 1 frame so queued nav.configure activates + tiledNav automatically engages
+    host.onBeforeFrame?.(1 / 60, ctx);
+    host.stepFixedTick?.(1 / 60, 0, ctx);
+    sim.sim_step_ticks!(1);
+    host.onAfterFixedTick?.(1 / 60, 0, ctx);
+    sim.sim_step_frame(0);
+    host.onAfterFrame?.(1 / 60, 1, ctx);
+    host.onBeforeFrame?.(1 / 60, ctx);
+    const navInfoPtr = sim.sim_nav_info_ptr?.() ?? 0;
+    expect(navInfoPtr).toBeGreaterThan(0);
+    const navDv = new DataView(sim.memory.buffer);
+    expect(navDv.getUint32(navInfoPtr + NAV_INFO_BYTE_OFFSETS.magic, true)).toBe(NAV_INFO_MAGIC);
+    expect(navDv.getUint32(navInfoPtr + NAV_INFO_BYTE_OFFSETS.flags, true) & NAV_INFO_FLAG_TILED_CACHE).toBe(
+      NAV_INFO_FLAG_TILED_CACHE,
+    );
 
     expect(sceneFacade.data?.schema).toBe('gerry.scene/1');
     expect(renderer.loadStaticWorldChunk).toHaveBeenCalledTimes(1);
+    expect(sceneFacade.getChunkLodUrls('foundry-shell')).toEqual([
+      'https://scene.test/foundry_lod1.glb',
+      'https://scene.test/foundry_lod2.glb',
+    ]);
+    expect(loadGltfMock).toHaveBeenCalledWith('https://scene.test/foundry_lod1.glb');
+    expect(loadGltfMock).toHaveBeenCalledWith('https://scene.test/foundry_lod2.glb');
     expect(renderer.setDynamicLights).toHaveBeenCalledTimes(1);
     expect(renderer.setProjectedDecals).toHaveBeenCalledTimes(1);
     expect(sceneFacade.entity('turretBase')).toBeDefined();
@@ -1001,6 +1061,16 @@ describe('@gerry-engine/gameplay Wave 3A SDK v1.0 & .gscene v1', () => {
     expect(packetsSent.length).toBe(5);
     expect(sceneFacade.setReverbZone('unknown')).toBe(false);
 
+    // Dynamic inline g.scene.load with a new GCOL MUST fetch, commit, and call sim_init_configured
+    await sceneFacade.load({
+      schema: 'gerry.scene/1',
+      dim: 3,
+      collision: { gcolUrl: 'dynamic2.gcol' },
+    });
+    expect(fetchSpy).toHaveBeenCalledWith('https://scene.test/dynamic2.gcol');
+    expect(commitSpy).toHaveBeenCalledTimes(1);
+    expect(initSpy).toHaveBeenCalledTimes(1);
+
     // Out-of-order parent/child rejects cleanly
     await expect(
       sceneFacade.load({
@@ -1016,5 +1086,91 @@ describe('@gerry-engine/gameplay Wave 3A SDK v1.0 & .gscene v1', () => {
     host.dispose?.();
     void GAME_UI_SLOTS;
     void AudioEngineHost;
+    void NAV_INFO_BYTES;
+  });
+
+  it('computes exact right-handed -Z lookAt quaternions across all 4 matrix branches and preserves relative asset URLs', () => {
+    const rotateNegZ = (q: readonly [number, number, number, number]): [number, number, number] => {
+      const [qx, qy, qz, qw] = q;
+      const tx = -2 * qy;
+      const ty = 2 * qx;
+      const tz = 0;
+      return [
+        qw * tx + (qy * tz - qz * ty),
+        qw * ty + (qz * tx - qx * tz),
+        -1 + (qx * ty - qy * tx),
+      ];
+    };
+
+    // Identity -Z (trace > 0 branch)
+    const qId = computeLookAtQuaternion([0, 0, 10], [0, 0, 0]);
+    expect(qId[0]).toBeCloseTo(0, 6);
+    expect(qId[1]).toBeCloseTo(0, 6);
+    expect(qId[2]).toBeCloseTo(0, 6);
+    expect(qId[3]).toBeCloseTo(1, 6);
+
+    // Cardinal +Z (m11 > m22 branch)
+    const qPosZ = computeLookAtQuaternion([0, 0, 0], [0, 0, 10]);
+    const dirPosZ = rotateNegZ(qPosZ);
+    expect(dirPosZ[0]).toBeCloseTo(0, 5);
+    expect(dirPosZ[1]).toBeCloseTo(0, 5);
+    expect(dirPosZ[2]).toBeCloseTo(1, 5);
+
+    // Vertical +Y (m00 > m11 && m00 > m22 branch)
+    const qUp = computeLookAtQuaternion([0, 0, 0], [0, 10, 0]);
+    const dirUp = rotateNegZ(qUp);
+    expect(dirUp[0]).toBeCloseTo(0, 5);
+    expect(dirUp[1]).toBeCloseTo(1, 5);
+    expect(dirUp[2]).toBeCloseTo(0, 5);
+
+    // Cardinal +X, -X, and oblique pitch/yaw
+    const cases: Array<{
+      pos: [number, number, number];
+      target: [number, number, number];
+    }> = [
+      { pos: [0, 0, 0], target: [10, 0, 0] },
+      { pos: [0, 0, 0], target: [-10, 0, 0] },
+      { pos: [0, 2, 10], target: [0, 1, 0] },
+      { pos: [5, -3, 4], target: [-2, 6, -8] },
+    ];
+    for (const c of cases) {
+      const q = computeLookAtQuaternion(c.pos, c.target);
+      const len = Math.hypot(q[0], q[1], q[2], q[3]);
+      expect(len).toBeCloseTo(1, 5);
+      const fwd = rotateNegZ(q);
+      const dx = c.target[0] - c.pos[0];
+      const dy = c.target[1] - c.pos[1];
+      const dz = c.target[2] - c.pos[2];
+      const dLen = Math.hypot(dx, dy, dz);
+      expect(fwd[0]).toBeCloseTo(dx / dLen, 4);
+      expect(fwd[1]).toBeCloseTo(dy / dLen, 4);
+      expect(fwd[2]).toBeCloseTo(dz / dLen, 4);
+    }
+
+    // Relative sceneUrl resolution preserves directory prefix
+    const prevLoc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    try {
+      Object.defineProperty(globalThis, 'location', {
+        configurable: true,
+        value: { href: 'https://game.test/app/index.html' },
+      });
+      expect(resolveAssetUrl('foundry.gcol', '/scenes/foundry.gscene.json')).toBe(
+        'https://game.test/scenes/foundry.gcol',
+      );
+      expect(resolveAssetUrl('./meshes/wall.glb', '/scenes/foundry.gscene.json')).toBe(
+        'https://game.test/scenes/meshes/wall.glb',
+      );
+      Object.defineProperty(globalThis, 'location', {
+        configurable: true,
+        value: undefined,
+      });
+      expect(resolveAssetUrl('foundry.gcol', '/scenes/foundry.gscene.json')).toBe(
+        '/scenes/foundry.gcol',
+      );
+    } finally {
+      if (prevLoc) {
+        Object.defineProperty(globalThis, 'location', prevLoc);
+      }
+    }
   });
 });

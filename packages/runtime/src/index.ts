@@ -120,6 +120,7 @@ export {
 export {
   bootstrapEngine,
   parseEngineUrlFlags,
+  resolveSceneUrl,
   resolveWasmBaseUrl,
   type BootstrapEngineOptions,
   type EngineBootstrapHandle,

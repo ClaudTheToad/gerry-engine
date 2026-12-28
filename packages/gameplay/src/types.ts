@@ -821,6 +821,7 @@ export interface SceneEntitySpec {
   readonly collisionEvents?: boolean;
   readonly collisionGroup?: string;
   readonly group?: string;
+  readonly collision?: { readonly group?: string };
   readonly bodyConfig?: BodyConfigOptions;
   readonly ai?: AiAgentOptions & { readonly autoTarget?: boolean; readonly faction?: number; readonly threatWeight?: number };
   readonly anim?: {
@@ -845,7 +846,16 @@ export interface SceneEntitySpec {
         readonly loop?: boolean;
         readonly durationTicks?: number;
       };
-  readonly audio?: string;
+  readonly audio?:
+    | string
+    | {
+        readonly sound: string;
+        readonly bus?: BusName;
+        readonly gain?: number;
+        readonly pitch?: number;
+        readonly loop?: boolean;
+        readonly durationTicks?: number;
+      };
 }
 
 export interface SceneCameraSpec {

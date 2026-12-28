@@ -312,6 +312,32 @@ export function resolveWasmBaseUrl(
 }
 
 /**
+ * Resolves an optional scene URL (`.gcol` or `.gscene.json`) against the Main Thread page
+ * directory URL so relative paths such as `/scenes/foundry.gscene.json` or `./scenes/...`
+ * keep their origin and directory prefix when forwarded into Dedicated Workers.
+ */
+export function resolveSceneUrl(
+  win: Pick<Window, 'location'> | undefined,
+  explicit?: string,
+): string | undefined {
+  if (!explicit) return undefined;
+  if (/^(?:data:|blob:|https?:)/i.test(explicit)) {
+    return explicit;
+  }
+  const rawLoc = win?.location?.href;
+  const originHref =
+    rawLoc && rawLoc !== 'about:blank' && /^https?:/i.test(rawLoc)
+      ? rawLoc
+      : 'http://localhost/';
+  const pageDirHref = normalizeDirectoryHref(originHref);
+  try {
+    return new URL(explicit, pageDirHref).href;
+  } catch {
+    return explicit;
+  }
+}
+
+/**
  * Unified Browser Host Bootstrapper (`bootstrapEngine`).
  *
  * Automatically selects:
@@ -436,6 +462,7 @@ export async function bootstrapEngine(
   const { canvas, uiMount } = options;
   const win = canvas.ownerDocument.defaultView ?? window;
   const wasmBaseUrl = resolveWasmBaseUrl(win, options.wasmBaseUrl);
+  const resolvedSceneUrl = resolveSceneUrl(win, options.sceneUrl);
   const dim = options.dim === 2 ? 2 : 3;
   const probeEnabled =
     options.probe ?? parseProbeUrlFlag(win.location?.search ?? '');
@@ -1200,7 +1227,7 @@ export async function bootstrapEngine(
         enablePostProcessing,
         enableHud,
         audioSuspended: isAudioContextSuspended(),
-        ...(options.sceneUrl ? { sceneUrl: options.sceneUrl } : {}),
+        ...(resolvedSceneUrl ? { sceneUrl: resolvedSceneUrl } : {}),
         ...(options.sceneGcolBytes ? { sceneGcolBytes: options.sceneGcolBytes } : {}),
         ...(options.useConfiguredInit ? { useConfiguredInit: true } : {}),
         ...(options.collisionDebug ? { collisionDebug: true } : {}),
@@ -1256,7 +1283,7 @@ export async function bootstrapEngine(
         enablePostProcessing,
         enableHud,
         audioSuspended: isAudioContextSuspended(),
-        sceneUrl: options.sceneUrl,
+        sceneUrl: resolvedSceneUrl,
         sceneGcolBytes: options.sceneGcolBytes,
         useConfiguredInit: options.useConfiguredInit,
         collisionDebug: options.collisionDebug,
@@ -1270,7 +1297,6 @@ export async function bootstrapEngine(
         probe: probeEnabled,
         gameHost: resolvedGameHost,
         uploadSounds: uploadAudioRequests,
-        onAnimMarker: options.onAnimMarker,
         onUiStateSnapshot: (slots) => {
           latestUiState.set(slots.subarray(0, GAME_UI_SLOTS));
           options.onUiState?.(latestUiState);

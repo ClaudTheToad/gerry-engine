@@ -10,6 +10,7 @@ import {
   attachEngineWorkerSession,
   bootstrapEngine,
   loadSimWasmModule,
+  resolveSceneUrl,
   type EngineAudioUploadRequest,
   type EngineGameHost,
   type EngineRuntimeMetrics,
@@ -656,6 +657,103 @@ describe('@gerry-engine/runtime Wave 3A upgrades', () => {
     } finally {
       origScope.onmessage = prevOnMsg;
       origScope.postMessage = prevPostMsg;
+    }
+  });
+
+  it('resolves relative sceneUrl cleanly in bootstrapEngine and preserves sibling directory prefix for .gcol in EngineRuntimeCore', async () => {
+    const fakeWin = {
+      location: { href: 'https://game.example.com/subpath/index.html' },
+    } as unknown as Window;
+    expect(resolveSceneUrl(fakeWin, '/scenes/foundry.gscene.json')).toBe(
+      'https://game.example.com/scenes/foundry.gscene.json',
+    );
+    expect(resolveSceneUrl(fakeWin, './levels/foundry.gscene.json')).toBe(
+      'https://game.example.com/subpath/levels/foundry.gscene.json',
+    );
+
+    const fetchedUrls: string[] = [];
+    const minimalGcol = new Uint8Array(64);
+    const origLoc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    const origFetch = globalThis.fetch;
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      value: { href: 'https://game.example.com/app/worker.js' },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        fetchedUrls.push(String(url));
+        if (String(url).endsWith('.gscene.json')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              schema: 'gerry.scene/1',
+              dim: 3,
+              collision: { gcolUrl: 'foundry.gcol' },
+            }),
+          } as Response;
+        }
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => minimalGcol.buffer.slice(0),
+        } as Response;
+      }),
+    );
+
+    const realWasmBytes = readFileSync(
+      resolve(import.meta.dirname, '../../abi/wasm/gerry_sim_simd128.wasm'),
+    );
+    let capturedSceneUrl: string | undefined;
+    const core = new EngineRuntimeCore({
+      canvas: makeStubOffscreenCanvas(),
+      width: 320,
+      height: 240,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      forceWebGL: true,
+      enablePostProcessing: false,
+      enableHud: false,
+      simWasmBytesOverride: realWasmBytes,
+      sceneUrl: '/scenes/foundry.gscene.json',
+      gameHost: {
+        onBeforeInit(ctx) {
+          capturedSceneUrl = ctx.sceneUrl;
+          // Clear synthetic zeroed stub before sim_scene_commit validates magic
+          ctx.setStagedSceneGcolBytes?.(undefined);
+        },
+      },
+    });
+    vi.spyOn(core.renderer, 'init').mockResolvedValue('webgl2');
+    vi.spyOn(core.renderer, 'resize').mockImplementation(() => {});
+    vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      frameIndex: 0,
+      interpAlpha: 0,
+      visibleInstanceCount: 0,
+      activeBucketCount: 0,
+      bufferRebound: false,
+      uploadedBytes: 0,
+      activeWebGL2Rows: 0,
+      cameraPosition: [0, 0, 0],
+      cameraFar: 1000,
+      cameraQuat: [0, 0, 0, 1],
+    });
+    vi.spyOn(core.renderer, 'dispose').mockResolvedValue(undefined);
+    try {
+      await core.init();
+      expect(capturedSceneUrl).toBe('https://game.example.com/scenes/foundry.gscene.json');
+      expect(fetchedUrls).toEqual([
+        'https://game.example.com/scenes/foundry.gscene.json',
+        'https://game.example.com/scenes/foundry.gcol',
+      ]);
+    } finally {
+      await core.dispose().catch(() => {});
+      vi.stubGlobal('fetch', origFetch);
+      if (origLoc) {
+        Object.defineProperty(globalThis, 'location', origLoc);
+      }
     }
   });
 });

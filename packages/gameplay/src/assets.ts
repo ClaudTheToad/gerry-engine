@@ -33,16 +33,40 @@ export function resolveAssetUrl(rawUrl: string, baseUrl?: string): string {
   if (/^(?:data:|blob:|https?:)/i.test(rawUrl)) {
     return rawUrl;
   }
-  const base =
-    baseUrl ??
-    (typeof globalThis.location === 'object' && globalThis.location?.href
+  const locHref =
+    typeof globalThis.location === 'object' &&
+    typeof globalThis.location?.href === 'string' &&
+    /^https?:/i.test(globalThis.location.href)
       ? globalThis.location.href
-      : 'http://localhost/');
-  try {
-    return new URL(rawUrl, base).href;
-  } catch {
-    return rawUrl;
+      : undefined;
+  if (baseUrl) {
+    try {
+      const absBase = /^(?:data:|blob:|https?:)/i.test(baseUrl)
+        ? baseUrl
+        : locHref
+          ? new URL(baseUrl, locHref).href
+          : new URL(baseUrl, 'http://__rel__/').href;
+      const resolved = new URL(rawUrl, absBase);
+      if (
+        !locHref &&
+        !/^(?:data:|blob:|https?:)/i.test(baseUrl) &&
+        resolved.origin === 'http://__rel__'
+      ) {
+        return `${resolved.pathname}${resolved.search}${resolved.hash}`;
+      }
+      return resolved.href;
+    } catch {
+      return rawUrl;
+    }
   }
+  if (locHref) {
+    try {
+      return new URL(rawUrl, locHref).href;
+    } catch {
+      return rawUrl;
+    }
+  }
+  return rawUrl;
 }
 
 export function parseColorHex(

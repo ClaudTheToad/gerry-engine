@@ -22,6 +22,7 @@ import type { GameplayCamera } from './camera';
 import type { GameCommandRingEncoder } from './commands';
 import type {
   AudioReverbParams,
+  BusName,
   Entity,
   GerrySceneV1,
   SceneCameraSpec,
@@ -35,7 +36,7 @@ import type {
 } from './types';
 import type { GameplayWorld } from './world';
 
-function computeLookAtQuaternion(
+export function computeLookAtQuaternion(
   pos: readonly [number, number, number],
   target: readonly [number, number, number],
 ): [number, number, number, number] {
@@ -47,17 +48,14 @@ function computeLookAtQuaternion(
   fx /= fLen;
   fy /= fLen;
   fz /= fLen;
-  // Local camera forward is -Z
+  // Camera local forward is -Z, so local +Z points away from target.
   const zx = -fx;
   const zy = -fy;
   const zz = -fz;
-  let rx = 1;
+  // right = normalize(worldUp(0,1,0) x z) = [zz, 0, -zx]
+  let rx = zz;
   let ry = 0;
-  let rz = 0;
-  // up (0,1,0) x z
-  rx = 1 * zz - 0 * zy;
-  ry = 0 * zx - 0 * zz;
-  rz = 0 * zy - 1 * zx;
+  let rz = -zx;
   const rLen = Math.hypot(rx, ry, rz);
   if (rLen > 1e-6) {
     rx /= rLen;
@@ -68,25 +66,53 @@ function computeLookAtQuaternion(
     ry = 0;
     rz = 0;
   }
+  // up = z x right
   const ux = zy * rz - zz * ry;
   const uy = zz * rx - zx * rz;
   const uz = zx * ry - zy * rx;
 
+  // 3x3 rotation matrix columns: [r | u | z]
+  // m00=rx m01=ux m02=zx
+  // m10=ry m11=uy m12=zy
+  // m20=rz m21=uz m22=zz
+  let qx: number;
+  let qy: number;
+  let qz: number;
+  let qw: number;
   const trace = rx + uy + zz;
   if (trace > 0) {
-    const s = 0.5 / Math.sqrt(trace + 1);
-    return [(uz - ry) * s, (rx - uz) * s, (ry - rx) * s, 0.25 / s];
+    const s = 0.5 / Math.sqrt(trace + 1.0);
+    qw = 0.25 / s;
+    qx = (uz - zy) * s;
+    qy = (zx - rz) * s;
+    qz = (ry - ux) * s;
+  } else if (rx > uy && rx > zz) {
+    const s = 2.0 * Math.sqrt(1.0 + rx - uy - zz);
+    qw = (uz - zy) / s;
+    qx = 0.25 * s;
+    qy = (ux + ry) / s;
+    qz = (zx + rz) / s;
+  } else if (uy > zz) {
+    const s = 2.0 * Math.sqrt(1.0 + uy - rx - zz);
+    qw = (zx - rz) / s;
+    qx = (ux + ry) / s;
+    qy = 0.25 * s;
+    qz = (zy + uz) / s;
+  } else {
+    const s = 2.0 * Math.sqrt(1.0 + zz - rx - uy);
+    qw = (ry - ux) / s;
+    qx = (zx + rz) / s;
+    qy = (zy + uz) / s;
+    qz = 0.25 * s;
   }
-  if (rx > uy && rx > zz) {
-    const s = 2 * Math.sqrt(1 + rx - uy - zz);
-    return [0.25 * s, (rx + uy) / s, (zx + rx) / s, (uz - ry) / s];
+  const qLen = Math.hypot(qx, qy, qz, qw);
+  if (qLen > 1e-8) {
+    qx /= qLen;
+    qy /= qLen;
+    qz /= qLen;
+    qw /= qLen;
   }
-  if (uy > zz) {
-    const s = 2 * Math.sqrt(1 + uy - rx - zz);
-    return [(rx + uy) / s, 0.25 * s, (ry + uz) / s, (zx - rx) / s];
-  }
-  const s = 2 * Math.sqrt(1 + zz - rx - uy);
-  return [(zx + rx) / s, (ry + uz) / s, 0.25 * s, (ry - rx) / s];
+  return [qx, qy, qz, qw];
 }
 
 function normalizeColorTupleOrHex(
@@ -163,12 +189,17 @@ export class GameplayScene implements SceneFacade {
   private sceneBaseUrl: string | undefined;
 
   private readonly groupNameToId = new Map<string, number>();
+  private readonly groupEnabledState = new Map<number, boolean>();
+  private readonly entityIdsByGroup = new Map<number, Entity[]>();
   private readonly reverbZones = new Map<string, AudioReverbParams>();
   private readonly entityById = new Map<string, Entity>();
   private readonly entitiesByStringTag = new Map<string, Entity[]>();
+  private readonly chunkLodUrls = new Map<string, readonly string[]>();
   private readonly loadedCameras: Record<string, SceneCameraSpec> = {};
   private loadedWaypoints: SceneCameraWaypoint[] = [];
-  private gcolAlreadyCommittedForUrl: string | null = null;
+  private committedGcolHref: string | null = null;
+  private precommittedBootGcol = false;
+  private precommittedBootSceneUrl: string | null = null;
 
   constructor(deps: GameplaySceneDeps) {
     this.deps = deps;
@@ -178,8 +209,16 @@ export class GameplayScene implements SceneFacade {
     this.hostCtx = ctx;
   }
 
-  public markPrecommittedSceneUrl(url: string | undefined): void {
-    this.gcolAlreadyCommittedForUrl = url ?? null;
+  public markPrecommittedBootScene(
+    sceneUrl: string | undefined,
+    gcolPrecommitted: boolean,
+  ): void {
+    this.precommittedBootSceneUrl = sceneUrl ? resolveAssetUrl(sceneUrl) : null;
+    this.precommittedBootGcol = gcolPrecommitted;
+  }
+
+  public getChunkLodUrls(chunkId: string): readonly string[] | undefined {
+    return this.chunkLodUrls.get(chunkId);
   }
 
   public get data(): GerrySceneV1 | null {
@@ -215,6 +254,16 @@ export class GameplayScene implements SceneFacade {
         ? nameOrId & 0xffff
         : this.groupNameToId.get(nameOrId);
     if (groupId === undefined) return false;
+    this.groupEnabledState.set(groupId, enabled);
+    const dynamicEnts = this.entityIdsByGroup.get(groupId);
+    if (dynamicEnts) {
+      const collisionGroups = enabled
+        ? { membership: (1 << (groupId & 15)) & 0xffff, filter: 0xffff }
+        : { membership: 0, filter: 0 };
+      for (let i = 0; i < dynamicEnts.length; i++) {
+        this.deps.world.setBodyConfig(dynamicEnts[i]!, { collisionGroups });
+      }
+    }
     const gainQ8 = Math.max(0, Math.min(255, Math.round(gain * 255)));
     const encoded = this.deps.encoder.encodeSceneGroupSet(groupId, enabled, gainQ8);
     if (this.hostCtx?.sim && typeof this.hostCtx.sim.sim_scene_group_set === 'function') {
@@ -234,8 +283,11 @@ export class GameplayScene implements SceneFacade {
   public async load(urlOrData: string | GerrySceneV1): Promise<GerrySceneV1> {
     let scene: GerrySceneV1;
     let resolvedUrl: string | undefined;
+    const hostSceneHref = this.hostCtx?.sceneUrl
+      ? resolveAssetUrl(this.hostCtx.sceneUrl)
+      : undefined;
     if (typeof urlOrData === 'string') {
-      resolvedUrl = resolveAssetUrl(urlOrData, this.hostCtx?.sceneUrl);
+      resolvedUrl = resolveAssetUrl(urlOrData, hostSceneHref);
       const resp = await fetch(resolvedUrl);
       if (!resp.ok) {
         throw new Error(`Failed to fetch .gscene.json (${resolvedUrl}): HTTP ${resp.status}`);
@@ -244,7 +296,7 @@ export class GameplayScene implements SceneFacade {
       this.sceneBaseUrl = resolvedUrl;
     } else {
       scene = urlOrData;
-      this.sceneBaseUrl = this.hostCtx?.sceneUrl;
+      this.sceneBaseUrl = hostSceneHref;
     }
 
     if (!scene || scene.schema !== 'gerry.scene/1') {
@@ -257,11 +309,20 @@ export class GameplayScene implements SceneFacade {
       validateSceneTopologicalEntities(scene.entities);
     }
 
+    const isInitialBootWithPrecommittedGcol =
+      this.precommittedBootGcol &&
+      ((typeof urlOrData !== 'string' && urlOrData === this.hostCtx?.sceneData) ||
+        (resolvedUrl !== undefined && resolvedUrl === this.precommittedBootSceneUrl));
+    this.precommittedBootGcol = false;
+
     this.sceneData = scene;
     this.groupNameToId.clear();
+    this.groupEnabledState.clear();
+    this.entityIdsByGroup.clear();
     this.reverbZones.clear();
     this.entityById.clear();
     this.entitiesByStringTag.clear();
+    this.chunkLodUrls.clear();
     for (const key of Object.keys(this.loadedCameras)) {
       delete this.loadedCameras[key];
     }
@@ -270,7 +331,8 @@ export class GameplayScene implements SceneFacade {
     const ctx = this.hostCtx;
     const baseUrl = this.sceneBaseUrl;
 
-    // 1. Collision GCOL (when invoked dynamically and not pre-committed in runtime-core)
+    // 1. Collision GCOL (skip redundant re-fetch/commit on pre-committed initial boot;
+    //    when dynamically loaded via URL or inline scene object, stage, commit, and re-init)
     const gcolRef =
       scene.collision?.gcolUrl ??
       scene.collision?.gcol ??
@@ -279,32 +341,28 @@ export class GameplayScene implements SceneFacade {
       scene.collision?.file ??
       scene.gcol;
 
-    if (
-      gcolRef &&
-      ctx?.sim &&
-      (!resolvedUrl || resolvedUrl !== this.gcolAlreadyCommittedForUrl)
-    ) {
+    if (gcolRef) {
       const gcolHref = resolveAssetUrl(gcolRef, baseUrl);
-      const gcolResp = await fetch(gcolHref);
-      if (!gcolResp.ok) {
-        throw new Error(`Failed to fetch scene collision ${gcolHref}: HTTP ${gcolResp.status}`);
-      }
-      const gcolBytes = new Uint8Array(await gcolResp.arrayBuffer());
-      if (ctx.setStagedSceneGcolBytes && typeof urlOrData !== 'string') {
-        // Check if onBeforeInit hasn't committed yet -> let runtime-core commit cleanly
-      }
-      if (
-        typeof ctx.sim.sim_scene_stage_alloc === 'function' &&
-        typeof ctx.sim.sim_scene_commit === 'function'
-      ) {
-        const ptr = ctx.sim.sim_scene_stage_alloc(gcolBytes.byteLength);
-        if (ptr > 0) {
-          new Uint8Array(ctx.sim.memory.buffer, ptr, gcolBytes.byteLength).set(gcolBytes);
-          const status = ctx.sim.sim_scene_commit(gcolBytes.byteLength);
-          if (status !== GcolStatus.Ok) {
-            throw new Error(`sim_scene_commit failed for ${gcolHref} (status=${status})`);
-          }
-          if (resolvedUrl && resolvedUrl !== this.gcolAlreadyCommittedForUrl) {
+      if (isInitialBootWithPrecommittedGcol) {
+        this.committedGcolHref = gcolHref;
+      } else if (ctx?.sim && gcolHref !== this.committedGcolHref) {
+        const gcolResp = await fetch(gcolHref);
+        if (!gcolResp.ok) {
+          throw new Error(`Failed to fetch scene collision ${gcolHref}: HTTP ${gcolResp.status}`);
+        }
+        const gcolBytes = new Uint8Array(await gcolResp.arrayBuffer());
+        if (
+          typeof ctx.sim.sim_scene_stage_alloc === 'function' &&
+          typeof ctx.sim.sim_scene_commit === 'function'
+        ) {
+          const ptr = ctx.sim.sim_scene_stage_alloc(gcolBytes.byteLength);
+          if (ptr > 0) {
+            new Uint8Array(ctx.sim.memory.buffer, ptr, gcolBytes.byteLength).set(gcolBytes);
+            const status = ctx.sim.sim_scene_commit(gcolBytes.byteLength);
+            if (status !== GcolStatus.Ok) {
+              throw new Error(`sim_scene_commit failed for ${gcolHref} (status=${status})`);
+            }
+            this.committedGcolHref = gcolHref;
             ctx.sim.sim_init_configured?.();
           }
         }
@@ -348,11 +406,28 @@ export class GameplayScene implements SceneFacade {
 
     // 4. Static World Chunks
     if (scene.staticChunks && ctx?.renderer && typeof ctx.renderer.loadStaticWorldChunk === 'function') {
+      const streamer = (ctx.renderer as {
+        streamer?: { loadGltf?: (url: string) => Promise<unknown> };
+      }).streamer;
       for (let i = 0; i < scene.staticChunks.length; i++) {
         const chunk = scene.staticChunks[i]!;
-        const chunkUrl = resolveAssetUrl(chunk.url, baseUrl);
+        const chunkId = chunk.id ?? `scene_chunk_${i}`;
+        const rawPrimary = chunk.url ?? chunk.lodUrls?.[0];
+        if (!rawPrimary) continue;
+        const chunkUrl = resolveAssetUrl(rawPrimary, baseUrl);
+        if (chunk.lodUrls && chunk.lodUrls.length > 0) {
+          const resolvedLods = chunk.lodUrls.map((u) => resolveAssetUrl(u, baseUrl));
+          this.chunkLodUrls.set(chunkId, resolvedLods);
+          if (streamer && typeof streamer.loadGltf === 'function') {
+            for (const lodUrl of resolvedLods) {
+              if (lodUrl !== chunkUrl) {
+                await streamer.loadGltf(lodUrl);
+              }
+            }
+          }
+        }
         const handle = await ctx.renderer.loadStaticWorldChunk(chunkUrl, {
-          chunkId: chunk.id ?? `scene_chunk_${i}`,
+          chunkId,
           castShadow: chunk.castShadow,
           receiveShadow: chunk.receiveShadow,
         });
@@ -613,7 +688,54 @@ export class GameplayScene implements SceneFacade {
       }
     }
 
-    // 9. Prefab expansion & Topological Entity Spawning
+    // 9. Prefab expansion, emitter index & Topological Entity Spawning
+    type EmitterSpecEntry = {
+      readonly id?: string;
+      readonly sound?: string;
+      readonly asset?: string;
+      readonly builtin?: boolean | string;
+      readonly position?: readonly [number, number, number];
+      readonly entity?: string;
+      readonly attach?: string;
+      readonly bus?: BusName;
+      readonly gain?: number;
+      readonly pitch?: number;
+      readonly loop?: boolean;
+      readonly durationTicks?: number;
+    };
+    const emitterDefById = new Map<string, EmitterSpecEntry>();
+    if (scene.audio?.emitters) {
+      if (Array.isArray(scene.audio.emitters)) {
+        for (const em of scene.audio.emitters) {
+          if (em.id) emitterDefById.set(em.id, em);
+        }
+      } else {
+        for (const [key, em] of Object.entries(scene.audio.emitters)) {
+          emitterDefById.set(em.id ?? key, em);
+        }
+      }
+    }
+    const attachedEmitterKeys = new Set<string>();
+
+    const resolveSceneSoundId = (ref: string | undefined): SoundId | undefined => {
+      if (!ref) return undefined;
+      return (
+        this.deps.soundIds[ref] ??
+        (sceneSoundIds[ref] as SoundId | undefined) ??
+        (ref === 'builtin:rifleShot'
+          ? this.deps.audio.builtin.rifleShot
+          : ref === 'builtin:ricochet'
+            ? this.deps.audio.builtin.ricochet
+            : ref === 'builtin:footstep'
+              ? this.deps.audio.builtin.footstep
+              : ref === 'builtin:explosion'
+                ? this.deps.audio.builtin.explosion
+                : ref === 'builtin:ping'
+                  ? this.deps.audio.builtin.ping
+                  : undefined)
+      );
+    };
+
     const prefabs = scene.prefabs ?? {};
     if (scene.entities) {
       for (const rawEnt of scene.entities) {
@@ -648,6 +770,18 @@ export class GameplayScene implements SceneFacade {
           }
         }
 
+        const groupRef = ent.collisionGroup ?? ent.group ?? ent.collision?.group;
+        const groupId = groupRef !== undefined ? this.groupNameToId.get(groupRef) : undefined;
+        const groupEnabled =
+          groupId !== undefined ? (this.groupEnabledState.get(groupId) ?? true) : true;
+        const resolvedCollisionGroups =
+          ent.bodyConfig?.collisionGroups ??
+          (groupId !== undefined
+            ? groupEnabled
+              ? { membership: (1 << (groupId & 15)) & 0xffff, filter: 0xffff }
+              : { membership: 0, filter: 0 }
+            : undefined);
+
         const pos = ent.position ?? [0, 0, 0];
         const rot = ent.rotation;
         const body = this.deps.world.spawnBody({
@@ -663,8 +797,19 @@ export class GameplayScene implements SceneFacade {
           tags: numericTags,
           collisionEvents: ent.collisionEvents,
           ...ent.bodyConfig,
+          ...(resolvedCollisionGroups !== undefined
+            ? { collisionGroups: resolvedCollisionGroups }
+            : {}),
         });
         this.entityById.set(ent.id, body);
+        if (groupId !== undefined) {
+          let groupList = this.entityIdsByGroup.get(groupId);
+          if (!groupList) {
+            groupList = [];
+            this.entityIdsByGroup.set(groupId, groupList);
+          }
+          groupList.push(body);
+        }
         for (const tagName of stringTags) {
           let list = this.entitiesByStringTag.get(tagName);
           if (!list) {
@@ -709,47 +854,82 @@ export class GameplayScene implements SceneFacade {
           );
         }
 
-        if (ent.emitter && typeof ent.emitter === 'object') {
-          const sid =
-            this.deps.soundIds[ent.emitter.sound] ??
-            (sceneSoundIds[ent.emitter.sound] as SoundId | undefined);
-          if (sid !== undefined) {
-            this.deps.audio.play3d(sid, pos[0], pos[1], pos[2], {
+        const attachEntityEmitter = (
+          specOrRef:
+            | string
+            | {
+                readonly sound: string;
+                readonly bus?: BusName;
+                readonly gain?: number;
+                readonly pitch?: number;
+                readonly loop?: boolean;
+                readonly durationTicks?: number;
+              }
+            | undefined,
+        ): void => {
+          if (!specOrRef) return;
+          if (typeof specOrRef === 'object') {
+            const sid = resolveSceneSoundId(specOrRef.sound);
+            if (sid !== undefined) {
+              this.deps.audio.play3d(sid, pos[0], pos[1], pos[2], {
+                attach: body,
+                bus: specOrRef.bus ?? 'ambience',
+                gain: specOrRef.gain,
+                pitch: specOrRef.pitch,
+                loop: specOrRef.loop ?? true,
+                durationTicks: specOrRef.durationTicks,
+              });
+            }
+            return;
+          }
+          const emitterSpec = emitterDefById.get(specOrRef);
+          if (emitterSpec) {
+            const soundRef = emitterSpec.sound ?? emitterSpec.asset;
+            const sid = resolveSceneSoundId(soundRef);
+            if (sid !== undefined) {
+              this.deps.audio.play3d(sid, pos[0], pos[1], pos[2], {
+                attach: body,
+                bus: emitterSpec.bus ?? 'ambience',
+                gain: emitterSpec.gain,
+                pitch: emitterSpec.pitch,
+                loop: emitterSpec.loop ?? true,
+                durationTicks: emitterSpec.durationTicks,
+              });
+            }
+            attachedEmitterKeys.add(`${specOrRef}:${ent.id}`);
+            if (!emitterSpec.position && !emitterSpec.entity && !emitterSpec.attach) {
+              attachedEmitterKeys.add(specOrRef);
+            }
+            return;
+          }
+          const directSid = resolveSceneSoundId(specOrRef);
+          if (directSid !== undefined) {
+            this.deps.audio.play3d(directSid, pos[0], pos[1], pos[2], {
               attach: body,
-              bus: ent.emitter.bus ?? 'ambience',
-              gain: ent.emitter.gain,
-              pitch: ent.emitter.pitch,
-              loop: ent.emitter.loop ?? true,
-              durationTicks: ent.emitter.durationTicks,
+              bus: 'ambience',
+              loop: true,
             });
           }
-        }
+        };
+
+        attachEntityEmitter(ent.emitter);
+        attachEntityEmitter(ent.audio);
       }
     }
 
     // 10. Scene Audio Emitters
     if (scene.audio?.emitters) {
-      const list = Array.isArray(scene.audio.emitters)
-        ? scene.audio.emitters
-        : Object.values(scene.audio.emitters);
-      for (const em of list) {
-        const ref = em.sound ?? em.asset ?? '';
-        const sid =
-          this.deps.soundIds[ref] ??
-          (sceneSoundIds[ref] as SoundId | undefined) ??
-          (ref === 'builtin:rifleShot'
-            ? this.deps.audio.builtin.rifleShot
-            : ref === 'builtin:ricochet'
-              ? this.deps.audio.builtin.ricochet
-              : ref === 'builtin:footstep'
-                ? this.deps.audio.builtin.footstep
-                : ref === 'builtin:explosion'
-                  ? this.deps.audio.builtin.explosion
-                  : ref === 'builtin:ping'
-                    ? this.deps.audio.builtin.ping
-                    : undefined);
-        if (sid === undefined) continue;
+      const entries: Array<[string, EmitterSpecEntry]> = Array.isArray(scene.audio.emitters)
+        ? scene.audio.emitters.map((em, idx) => [em.id ?? `idx_${idx}`, em])
+        : Object.entries(scene.audio.emitters);
+      for (const [key, em] of entries) {
+        const emKey = em.id ?? key;
+        if (attachedEmitterKeys.has(emKey)) continue;
         const attachRef = em.entity ?? em.attach;
+        if (attachRef && attachedEmitterKeys.has(`${emKey}:${attachRef}`)) continue;
+        const ref = em.sound ?? em.asset ?? '';
+        const sid = resolveSceneSoundId(ref);
+        if (sid === undefined) continue;
         const attachEnt = attachRef ? this.entityById.get(attachRef) : undefined;
         const p = em.position ?? [0, 0, 0];
         this.deps.audio.play3d(sid, p[0], p[1], p[2], {

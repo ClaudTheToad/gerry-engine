@@ -25,6 +25,10 @@ import {
   DEBUG_MASK_NONE,
   GAME_NONE_ENTITY,
   GameEventKind,
+  NAV_INFO_BYTE_OFFSETS,
+  NAV_INFO_BYTES,
+  NAV_INFO_FLAG_TILED_CACHE,
+  NAV_INFO_MAGIC,
   SimFeatureId,
   packAiAgentWord,
 } from '@gerry-engine/abi';
@@ -72,6 +76,8 @@ export class GameplayAi implements AiFacade {
 
   private nextStampSeq = 1;
   private nextTacticalReqId = 1;
+  private tiledNavEnabled = false;
+  private pendingTiledSync = false;
 
   private readonly anyListeners: AiEventListener[] = [];
   private readonly kindListeners = new Map<number, AiEventListener[]>();
@@ -128,8 +134,10 @@ export class GameplayAi implements AiFacade {
     this.views = views;
 
     this.nav = {
-      configure: (originX, originZ, cellM, w, h) =>
-        this.encoder.encodeNavConfigure(originX, originZ, cellM, w, h),
+      configure: (originX, originZ, cellM, w, h) => {
+        if (this.tiledNavEnabled) this.pendingTiledSync = true;
+        return this.encoder.encodeNavConfigure(originX, originZ, cellM, w, h);
+      },
       setGoal: (slot, x, z, flags = 0) =>
         this.encoder.encodeNavSetGoal(slot, x, z, flags),
       addGoal: (slot, x, z) => this.encoder.encodeNavGoalAdd(slot, x, z),
@@ -564,6 +572,33 @@ export class GameplayAi implements AiFacade {
 
   public bindSim(sim: SimWasmExports | null): void {
     this.sim = sim;
+  }
+
+  public setTiledNavEnabled(enabled: boolean): void {
+    this.tiledNavEnabled = enabled;
+    if (enabled) this.pendingTiledSync = true;
+  }
+
+  /** Lazily initializes Wasm tiled nav sector caches once `NavInfo` has a configured grid. */
+  public syncTiledIfPending(): void {
+    if (!this.tiledNavEnabled || !this.pendingTiledSync) return;
+    const sim = this.sim;
+    if (!sim || typeof sim.sim_nav_are_connected !== 'function') return;
+    const infoPtr =
+      (typeof sim.sim_nav_info_ptr === 'function' ? sim.sim_nav_info_ptr() >>> 0 : 0) ||
+      (this.hostCtx?.features.get(SimFeatureId.Nav)?.ptr ?? 0);
+    if (infoPtr <= 0 || infoPtr + NAV_INFO_BYTES > sim.memory.buffer.byteLength) return;
+    const dv = this.getDataView(sim.memory.buffer);
+    if (dv.getUint32(infoPtr + NAV_INFO_BYTE_OFFSETS.magic, true) !== NAV_INFO_MAGIC) return;
+    const w = dv.getUint32(infoPtr + NAV_INFO_BYTE_OFFSETS.w, true);
+    const h = dv.getUint32(infoPtr + NAV_INFO_BYTE_OFFSETS.h, true);
+    if (w === 0 || h === 0) return;
+    const flags = dv.getUint32(infoPtr + NAV_INFO_BYTE_OFFSETS.flags, true);
+    if ((flags & NAV_INFO_FLAG_TILED_CACHE) === 0) {
+      sim.sim_nav_are_connected(0, 0, 0, 0);
+      sim.sim_nav_stats_ptr?.();
+    }
+    this.pendingTiledSync = false;
   }
 
   /** Dispatches a raw `GameEvent` (`160..=191`) into subscribed `g.ai.events` listeners with 0 allocations. */
