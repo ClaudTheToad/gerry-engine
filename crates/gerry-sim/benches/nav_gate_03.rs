@@ -6,13 +6,13 @@ use gerry_abi::{
     AI_AGENT_FLAG_USES_ATTACK_TOKENS, AI_BRAIN_BEHAVIOR_TREE, AI_BRAIN_CROWD_FSM, AI_BRAIN_UTILITY,
     AI_LOD_AUTO, AI_LOD_FULL, AI_RELATION_HOSTILE, AI_TACTICAL_QUERY_COVER,
 };
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 use gerry_abi::{
     AudioCommandPacket, GameUiStateBuffer, InputFrameState, SliceStateHeader,
     AUDIO_WASM_INBOX_CAPACITY, SLICE_PHASE_BOSS_WARDEN,
 };
 use gerry_sim::acoustics::probe_5ray_cross_aperture;
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 use gerry_sim::acoustics::AcousticScheduler;
 use gerry_sim::ai::AiWorld;
 use gerry_sim::aosoa::AoSoAWorld;
@@ -24,17 +24,17 @@ use gerry_sim::nav::hash::build_spatial_hash;
 use gerry_sim::nav::steer::{nav_select_near, NAV_MAX_NEAR_AGENTS};
 use gerry_sim::nav::NavWorld;
 use gerry_sim::physics::{build_static_scene_boxes, DefaultPhysicsBackend, PhysicsBackend};
-use gerry_sim::simd_kernels::{nav_flowgen_row_simd_u16x8, step_tier_b_nav_entities_simd};
-#[cfg(feature = "dim3")]
+use gerry_sim::simd_kernels::{nav_flowgen_row_simd_i32x4, step_tier_b_nav_entities_simd};
+#[cfg(feature = "vertical-slice")]
 use gerry_sim::slice::bullets::SliceBullets;
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 use gerry_sim::slice::enemies::SliceEnemies;
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 use gerry_sim::slice::level::{
     build_slice_static_scene, SLICE_DOOR_GROUP_ID, SLICE_SOLID_CELL_M, SLICE_SOLID_H,
     SLICE_SOLID_ORIGIN, SLICE_SOLID_W,
 };
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 use gerry_sim::slice::SliceWorld;
 use gerry_sim::static_scene::StaticScene;
 use gerry_sim::{
@@ -44,7 +44,7 @@ use gerry_sim::{
 use glam::Vec3;
 use std::hint::black_box;
 use std::time::Duration;
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 use std::time::Instant;
 
 fn setup_40k_nav_bench() -> (
@@ -124,10 +124,10 @@ fn bench_nav_gate_03(c: &mut Criterion) {
     group.bench_function("nav_flowgen_65k", |b| {
         let mut out = vec![0u8; 256 * 256];
         let cost = &nav.grid.cost[..256 * 256];
-        let integ = &nav.solver.integ[..256 * 256];
+        let integ = &nav.solver.integ32[..256 * 256];
         b.iter(|| {
             for iz in 1..255 {
-                nav_flowgen_row_simd_u16x8(cost, integ, &mut out, 256, iz);
+                nav_flowgen_row_simd_i32x4(cost, integ, &mut out, 256, iz);
             }
             black_box(out[256 + 1])
         });
@@ -215,7 +215,7 @@ impl SlotReadyExt for NavFieldSolver {
     }
 }
 
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 fn bench_slice_ai_combat(c: &mut Criterion) {
     use gerry_abi::ACTION_PRIMARY_FIRE;
     use gerry_sim::nav::grid::{NAV_DEFAULT_INFLATE_M, NAV_MASK_DEFAULT};
@@ -478,7 +478,7 @@ fn bench_slice_ai_combat(c: &mut Criterion) {
     group.finish();
 }
 
-#[cfg(not(feature = "dim3"))]
+#[cfg(not(feature = "vertical-slice"))]
 fn bench_slice_ai_combat(_c: &mut Criterion) {}
 
 struct AiCrowdBenchEnv {

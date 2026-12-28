@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import zlib from 'node:zlib';
 
 const WASM_DIR = new URL('../packages/abi/wasm/', import.meta.url);
@@ -159,11 +160,18 @@ function fmtSummary(s) {
   return `n=${s.n} min=${s.min.toFixed(1)} med=${s.median.toFixed(1)} mean=${s.mean.toFixed(1)} p95=${s.p95.toFixed(1)} max=${s.max.toFixed(1)} us`;
 }
 
-async function benchWasm(filename) {
-  const wasmUrl = new URL(filename, WASM_DIR);
+function resolveWasmPath(spec) {
+  if (path.isAbsolute(spec) || spec.startsWith('.') || spec.includes('/') || spec.includes('\\')) {
+    return path.resolve(process.cwd(), spec);
+  }
+  return new URL(spec, WASM_DIR);
+}
+
+async function benchWasm(filename, label = filename) {
+  const wasmUrl = resolveWasmPath(filename);
   const buf = fs.readFileSync(wasmUrl);
   const meta = parseWasmMetadata(buf);
-  console.log(`\n=== ${filename} ===`);
+  console.log(`\n=== ${label} ===`);
   console.log(
     `Size: raw=${meta.rawBytes} B, gzip-9=${meta.gzip9Bytes} B, brotli-11=${meta.brotli11Bytes} B`,
   );
@@ -190,8 +198,10 @@ async function benchWasm(filename) {
   const tInit0 = process.hrtime.bigint();
   e1.sim_init();
   const tInit1 = process.hrtime.bigint();
+  const heapStr =
+    typeof e1.sim_heap_used_bytes === 'function' ? ` heap=${e1.sim_heap_used_bytes()} B` : '';
   console.log(
-    `Cold sim_init(): ${(Number(tInit1 - tInit0) / 1e6).toFixed(2)} ms | awake=${e1.sim_awake_body_count()} vis=${e1.sim_visible_instance_count()} rays=${e1.sim_last_acoustic_rays_cast()} arena=${e1.sim_frame_arena_used_bytes()} B`,
+    `Cold sim_init(): ${(Number(tInit1 - tInit0) / 1e6).toFixed(2)} ms | awake=${e1.sim_awake_body_count()} vis=${e1.sim_visible_instance_count()} rays=${e1.sim_last_acoustic_rays_cast()} arena=${e1.sim_frame_arena_used_bytes()} B${heapStr}`,
   );
 
   const coldTicks = [];
@@ -263,26 +273,80 @@ async function benchWasm(filename) {
   const batch2 = process.hrtime.bigint();
   for (let i = 240; i < 300; i++) e1.sim_step_frame(1 / 60);
   const batch3 = process.hrtime.bigint();
+  const batch030MeanUs = Number(batch1 - batch0) / 1e3 / 30;
+  const batch30_240MeanUs = Number(batch2 - batch1) / 1e3 / 210;
+  const batch240_300MeanUs = Number(batch3 - batch2) / 1e3 / 60;
   console.log(
-    `Batched means: ticks 0..30=${(Number(batch1 - batch0) / 1e3 / 30).toFixed(1)} us, ticks 30..240=${(Number(batch2 - batch1) / 1e3 / 210).toFixed(1)} us, ticks 240..300=${(Number(batch3 - batch2) / 1e3 / 60).toFixed(1)} us`,
+    `Batched means: ticks 0..30=${batch030MeanUs.toFixed(1)} us, ticks 30..240=${batch30_240MeanUs.toFixed(1)} us, ticks 240..300=${batch240_300MeanUs.toFixed(1)} us`,
   );
 
   // Verify fixed-memory contract (pages did not grow)
   console.log(`Final memory pages: ${e1.memory.buffer.byteLength / 65536} (${e1.memory.buffer.byteLength} B)`);
+
+  return {
+    meta,
+    warm120_239: summarizeUs(warmTicks.slice(120, 240)),
+    warm240_300: summarizeUs(warmTicks.slice(240, 300)),
+    cullOnly: summarizeUs(cullOnly),
+    batch30_240MeanUs,
+    batch240_300MeanUs,
+  };
+}
+
+function pctDelta(cand, base) {
+  return base > 0 ? ((cand - base) / base) * 100 : 0;
 }
 
 console.log(`Node ${process.version} (${process.arch} ${process.platform})`);
-await benchWasm('gerry_sim_simd128.wasm');
-await benchWasm('gerry_sim_relaxed.wasm');
+const argv = process.argv.slice(2);
+const cmpIdx = argv.indexOf('--compare');
+if (cmpIdx !== -1) {
+  const basePath = argv[cmpIdx + 1];
+  const candPath = argv[cmpIdx + 2];
+  if (!basePath || !candPath) {
+    throw new Error('Usage: node scripts/bench-sim-wasm.mjs --compare <baseline.wasm> <candidate.wasm>');
+  }
+  const base = await benchWasm(basePath, `BASELINE: ${basePath}`);
+  const cand = await benchWasm(candPath, `CANDIDATE: ${candPath}`);
+  const dBatchSteady = pctDelta(cand.batch30_240MeanUs, base.batch30_240MeanUs);
+  const dBatchSleep = pctDelta(cand.batch240_300MeanUs, base.batch240_300MeanUs);
+  const dWarm = pctDelta(cand.warm120_239.mean, base.warm120_239.mean);
+  const dCull = pctDelta(cand.cullOnly.mean, base.cullOnly.mean);
+  const dSize = pctDelta(cand.meta.rawBytes, base.meta.rawBytes);
+  console.log('\n=== COMPARISON SUMMARY (Candidate vs Baseline) ===');
+  console.log(
+    `Size raw: ${base.meta.rawBytes} B -> ${cand.meta.rawBytes} B (${dSize >= 0 ? '+' : ''}${dSize.toFixed(2)}%)`,
+  );
+  console.log(
+    `Batched ticks 30..240: ${base.batch30_240MeanUs.toFixed(1)} us -> ${cand.batch30_240MeanUs.toFixed(1)} us (${dBatchSteady >= 0 ? '+' : ''}${dBatchSteady.toFixed(2)}%)`,
+  );
+  console.log(
+    `Batched ticks 240..300: ${base.batch240_300MeanUs.toFixed(1)} us -> ${cand.batch240_300MeanUs.toFixed(1)} us (${dBatchSleep >= 0 ? '+' : ''}${dBatchSleep.toFixed(2)}%)`,
+  );
+  console.log(
+    `Warm JIT 120..239: ${base.warm120_239.mean.toFixed(1)} us -> ${cand.warm120_239.mean.toFixed(1)} us (${dWarm >= 0 ? '+' : ''}${dWarm.toFixed(2)}%)`,
+  );
+  console.log(
+    `Cull/interp 0.0dt: ${base.cullOnly.mean.toFixed(1)} us -> ${cand.cullOnly.mean.toFixed(1)} us (${dCull >= 0 ? '+' : ''}${dCull.toFixed(2)}%)`,
+  );
+} else {
+  await benchWasm('gerry_sim_simd128.wasm');
+  await benchWasm('gerry_sim_relaxed.wasm');
+  for (const extra of ['gerry_sim_2d_simd128.wasm', 'gerry_sim_2d_relaxed.wasm']) {
+    if (fs.existsSync(new URL(extra, WASM_DIR))) {
+      await benchWasm(extra);
+    }
+  }
 
-const dspBuf = fs.readFileSync(new URL('gerry_audio_dsp.wasm', WASM_DIR));
-const dspMod = await WebAssembly.compile(dspBuf);
-const dspInst = await WebAssembly.instantiate(dspMod, {});
-const dspVer =
-  typeof dspInst.exports.dsp_abi_version === 'function'
-    ? `0x${(dspInst.exports.dsp_abi_version() >>> 0).toString(16).padStart(8, '0')}`
-    : 'missing';
-console.log('\n=== gerry_audio_dsp.wasm ===');
-console.log(
-  `raw=${dspBuf.length} B, gzip-9=${zlib.gzipSync(dspBuf, { level: 9 }).length} B, brotli-11=${zlib.brotliCompressSync(dspBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }).length} B, dsp_abi_version=${dspVer}`,
-);
+  const dspBuf = fs.readFileSync(new URL('gerry_audio_dsp.wasm', WASM_DIR));
+  const dspMod = await WebAssembly.compile(dspBuf);
+  const dspInst = await WebAssembly.instantiate(dspMod, {});
+  const dspVer =
+    typeof dspInst.exports.dsp_abi_version === 'function'
+      ? `0x${(dspInst.exports.dsp_abi_version() >>> 0).toString(16).padStart(8, '0')}`
+      : 'missing';
+  console.log('\n=== gerry_audio_dsp.wasm ===');
+  console.log(
+    `raw=${dspBuf.length} B, gzip-9=${zlib.gzipSync(dspBuf, { level: 9 }).length} B, brotli-11=${zlib.brotliCompressSync(dspBuf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }).length} B, dsp_abi_version=${dspVer}`,
+  );
+}

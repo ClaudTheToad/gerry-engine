@@ -1,14 +1,14 @@
-//! Vertical Slice Player Capsule Controller (`run`, `dash` w/ i-frames, swept AABB slide, HP).
+//! Vertical Slice Player Capsule Controller (`run`, `dash` w/ i-frames, Rapier KCC slide & autostep, HP).
 
-use crate::physics::det_cos_sin;
-use crate::static_scene::StaticScene;
+use crate::physics::{det_cos_sin, PhysicsBackend};
 use gerry_abi::{
     InputFrameState, ACTION_ABILITY_2, ACTION_MOVE_BACKWARD, ACTION_MOVE_FORWARD, ACTION_MOVE_LEFT,
     ACTION_MOVE_RIGHT, ACTION_SECONDARY_FIRE, ACTION_SPRINT, GAMEPAD_AXIS_LEFT_X,
-    GAMEPAD_AXIS_LEFT_Y, GAMEPAD_SNORM16_INV_SCALE, GCOL_SHAPE_FLAG_PHYS,
+    GAMEPAD_AXIS_LEFT_Y, GAMEPAD_SNORM16_INV_SCALE,
 };
 
 pub const PLAYER_RADIUS_M: f32 = 0.42;
+pub const PLAYER_HALF_HEIGHT_M: f32 = 0.58;
 pub const PLAYER_EYE_HEIGHT_M: f32 = 1.6;
 pub const PLAYER_RUN_SPEED: f32 = 7.5;
 pub const PLAYER_SPRINT_SPEED: f32 = 9.5;
@@ -22,6 +22,8 @@ pub struct SlicePlayer {
     pub prev_pos: [f32; 3],
     pub yaw_rad: f32,
     pub pitch_rad: f32,
+    pub vel_y: f32,
+    pub grounded: bool,
     pub hp: f32,
     pub hp_max: f32,
     pub invuln_ticks: u32,
@@ -44,6 +46,8 @@ impl SlicePlayer {
             prev_pos: spawn,
             yaw_rad: 0.0,
             pitch_rad: 0.0,
+            vel_y: 0.0,
+            grounded: true,
             hp: hp_max,
             hp_max,
             invuln_ticks: 0,
@@ -59,15 +63,16 @@ impl SlicePlayer {
         self.invuln_ticks > 0 || self.dash_ticks > 0
     }
 
-    /// Steps player movement using `InputFrameState`, orientation, and swept X/Z static AABB slide.
-    pub fn step(
+    /// Steps player movement using `InputFrameState`, orientation, and Rapier capsule KCC
+    /// (`radius = 0.42`, `half_h = 0.58`, `autostep(max_h = 0.80, min_w = 0.35)`).
+    pub fn step<B: PhysicsBackend>(
         &mut self,
         dt: f32,
         input: &InputFrameState,
         pressed_edges: u64,
         yaw_rad: f32,
         pitch_rad: f32,
-        scene: &StaticScene,
+        physics: &mut B,
     ) {
         self.prev_pos = self.pos;
         self.yaw_rad = yaw_rad;
@@ -138,66 +143,37 @@ impl SlicePlayer {
             (wish_x * speed, wish_z * speed)
         };
 
-        let mut nx = self.pos[0] + vx * dt;
-        let mut nz = self.pos[2] + vz * dt;
-        let r = PLAYER_RADIUS_M;
-
-        // Axis-separated Minkowski AABB push-out against enabled tall walls/pillars/closed Door D
-        let shapes = scene.shapes();
-        for (i, s) in shapes.iter().enumerate() {
-            if !scene.is_shape_enabled(i) || (s.flags & GCOL_SHAPE_FLAG_PHYS) == 0 {
-                continue;
-            }
-            // Ignore ground slab and low 0.7m Boss Dais (player walks onto dais cleanly).
-            if s.aabb_max[1] <= 0.75 || s.aabb_min[1] >= 3.0 {
-                continue;
-            }
-            let min_x = s.aabb_min[0] - r;
-            let max_x = s.aabb_max[0] + r;
-            let min_z = s.aabb_min[2] - r;
-            let max_z = s.aabb_max[2] + r;
-
-            if nx > min_x && nx < max_x && self.pos[2] > min_z && self.pos[2] < max_z {
-                let dl = (nx - min_x).abs();
-                let dr = (max_x - nx).abs();
-                nx = if dl < dr {
-                    min_x - 1.0e-3
-                } else {
-                    max_x + 1.0e-3
-                };
-            }
-        }
-        for (i, s) in shapes.iter().enumerate() {
-            if !scene.is_shape_enabled(i) || (s.flags & GCOL_SHAPE_FLAG_PHYS) == 0 {
-                continue;
-            }
-            if s.aabb_max[1] <= 0.75 || s.aabb_min[1] >= 3.0 {
-                continue;
-            }
-            let min_x = s.aabb_min[0] - r;
-            let max_x = s.aabb_max[0] + r;
-            let min_z = s.aabb_min[2] - r;
-            let max_z = s.aabb_max[2] + r;
-
-            if nx > min_x && nx < max_x && nz > min_z && nz < max_z {
-                let db = (nz - min_z).abs();
-                let dt_z = (max_z - nz).abs();
-                nz = if db < dt_z {
-                    min_z - 1.0e-3
-                } else {
-                    max_z + 1.0e-3
-                };
-            }
-        }
-
-        self.pos[0] = nx.clamp(-15.5, 30.8);
-        self.pos[2] = nz.clamp(-21.5, 39.5);
-        // Step smoothly onto Boss Dais if inside `[16.5..23.5, -6.5..0.5]`
-        let on_dais = (16.5..=23.5).contains(&self.pos[0]) && (-6.5..=0.5).contains(&self.pos[2]);
-        self.pos[1] = if on_dais {
-            0.7 + PLAYER_EYE_HEIGHT_M
+        const EYE_ABOVE_CENTER: f32 =
+            PLAYER_EYE_HEIGHT_M - (PLAYER_HALF_HEIGHT_M + PLAYER_RADIUS_M);
+        let capsule_center = [self.pos[0], self.pos[1] - EYE_ABOVE_CENTER, self.pos[2]];
+        let sim_vy = if self.grounded {
+            -0.5
         } else {
-            PLAYER_EYE_HEIGHT_M
+            (self.vel_y - 19.62 * dt).max(-20.0)
+        };
+        let desired = [vx * dt, sim_vy * dt, vz * dt];
+        let (eff, grounded, _sliding) = physics.step_capsule_character(
+            capsule_center,
+            desired,
+            PLAYER_RADIUS_M,
+            PLAYER_HALF_HEIGHT_M,
+            0.80,
+            0.35,
+            0.25,
+            dt,
+        );
+        self.pos = [
+            capsule_center[0] + eff[0],
+            capsule_center[1] + eff[1] + EYE_ABOVE_CENTER,
+            capsule_center[2] + eff[2],
+        ];
+        self.grounded = grounded;
+        self.vel_y = if grounded {
+            0.0
+        } else if dt > 1.0e-6 {
+            (eff[1] / dt).min(0.0)
+        } else {
+            sim_vy
         };
     }
 

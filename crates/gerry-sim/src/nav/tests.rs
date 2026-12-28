@@ -104,7 +104,7 @@ fn nav_bfs_sliced_matches_full_sync_and_descends_around_u_wall() {
     }
     assert!(ticks >= 1 && nav.slot_is_ready(0));
     let sliced_flow = nav.solver.front_flow(0)[..w * h].to_vec();
-    let sliced_integ = nav.solver.integ[..w * h].to_vec();
+    let sliced_integ = nav.solver.integ32[..w * h].to_vec();
 
     // Re-build synchronously via fresh solver
     let mut nav2 = NavWorld::boxed_new();
@@ -114,7 +114,7 @@ fn nav_bfs_sliced_matches_full_sync_and_descends_around_u_wall() {
     nav2.solver.set_goal(0, 10.0, 0.0, 0, &nav2.grid);
     nav2.solver.build_all_sync(&nav2.grid);
     assert_eq!(sliced_flow, nav2.solver.front_flow(0)[..w * h]);
-    assert_eq!(sliced_integ, nav2.solver.integ[..w * h]);
+    assert_eq!(sliced_integ, nav2.solver.integ32[..w * h]);
 
     // Walk inside the U-pocket at (-5.5, 0.5) and verify monotonic descent to NAV_AT_GOAL
     let mut cur = (-5.5f32, 0.5f32);

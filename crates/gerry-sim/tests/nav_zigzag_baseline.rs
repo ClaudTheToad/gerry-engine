@@ -519,7 +519,7 @@ fn build_all_10_maps() -> Vec<MapCase> {
     }
 
     // 9. Foundry slice layout (actual build_slice_static_scene with Door D open, 0.5m grid)
-    #[cfg(feature = "dim3")]
+    #[cfg(all(feature = "dim3", feature = "vertical-slice"))]
     {
         use gerry_sim::nav::grid::{NAV_DEFAULT_INFLATE_M, NAV_MASK_DEFAULT};
         use gerry_sim::physics::{DefaultPhysicsBackend, PhysicsBackend};
@@ -553,7 +553,7 @@ fn build_all_10_maps() -> Vec<MapCase> {
         });
     }
 
-    #[cfg(not(feature = "dim3"))]
+    #[cfg(not(all(feature = "dim3", feature = "vertical-slice")))]
     {
         let nav = make_slice_grid_nav(|_, _, _| {});
         let start = cell_center_world(&nav, 10, 12);

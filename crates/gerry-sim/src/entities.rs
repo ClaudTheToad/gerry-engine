@@ -6,6 +6,7 @@
 
 use crate::ai::AiWorld;
 use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
+use crate::hierarchy::TransformHierarchy;
 use crate::nav::NavWorld;
 use crate::physics::PhysicsBackend;
 use gerry_abi::GAME_NONE_ENTITY;
@@ -250,7 +251,8 @@ impl EntityRegistry {
     }
 
     /// Despawns `handle`, deactivating any bound Tier-A rigid body, clearing AoSoA masks,
-    /// freeing both `NavWorld` and `AiWorld` state (`on_entity_freed`), and bumping the generation.
+    /// freeing `NavWorld`, `AiWorld`, and `TransformHierarchy` state (`on_entity_freed`),
+    /// and bumping the generation.
     pub fn free_with_ai<B: PhysicsBackend>(
         &mut self,
         handle: u32,
@@ -258,6 +260,19 @@ impl EntityRegistry {
         physics: &mut B,
         nav: Option<&mut NavWorld>,
         ai: Option<&mut AiWorld>,
+    ) -> bool {
+        self.free_with_subsystems(handle, aosoa, physics, nav, ai, None)
+    }
+
+    /// Full despawn helper additionally detaching children/parent edges in `TransformHierarchy`.
+    pub fn free_with_subsystems<B: PhysicsBackend>(
+        &mut self,
+        handle: u32,
+        aosoa: &mut AoSoAWorld,
+        physics: &mut B,
+        nav: Option<&mut NavWorld>,
+        ai: Option<&mut AiWorld>,
+        hierarchy: Option<&mut TransformHierarchy>,
     ) -> bool {
         let Some(entity_idx) = self.index_of_live(handle) else {
             return false;
@@ -283,6 +298,9 @@ impl EntityRegistry {
         }
         if let Some(a) = ai {
             a.on_entity_freed(entity_idx);
+        }
+        if let Some(h) = hierarchy {
+            h.on_entity_freed(entity_idx);
         }
 
         self.tags[idx] = 0;

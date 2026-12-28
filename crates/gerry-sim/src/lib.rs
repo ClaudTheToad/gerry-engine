@@ -25,12 +25,14 @@ pub mod entities;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod hibitset;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod hierarchy;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod nav;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod physics;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod simd_kernels;
-#[cfg(any(feature = "dim3", feature = "dim2"))]
+#[cfg(feature = "vertical-slice")]
 pub mod slice;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod static_scene;
@@ -41,8 +43,9 @@ pub mod world_sim;
 mod runtime {
     use crate::aosoa::AoSoAWorld;
     use crate::arena::FrameBumpArena;
+    use crate::hierarchy::TransformHierarchy;
     use crate::nav::grid::NavGridDesc;
-    use crate::nav::{FlowQuery, NavCmdQueue, NavCommand};
+    use crate::nav::{FlowQuery, GoalKey, NavCmdQueue, NavCommand};
     use crate::physics::{build_static_scene_boxes, DefaultPhysicsBackend, PhysicsBackend};
     use crate::static_scene::StaticScene;
     use crate::world_sim::{ApiRuntimeBuffers, CameraProjection, WorldSimulation};
@@ -51,17 +54,21 @@ mod runtime {
     use gerry_abi::SIM_WASM_MEMORY_PAGES;
     use gerry_abi::{
         AiFlightRecord, AiInfo, AiStats, AudioCommandPacket, DebugDrawBuffer, GameCommandBuffer,
-        GameEventBuffer, GameUiStateBuffer, InputFrameState, NavInfo, NavStats, RenderAnimHeader,
-        RenderBucketDescriptor, RenderFrameHeader, RenderHeroTable, RenderInstanceRecord,
-        SceneInfo, SimFeatureTableEntry, SliceStateHeader, StaticBoxColliderDesc, WorldBuildTables,
-        WorldConfig, AI_ABI_VERSION, AI_FLIGHT_RECORD_CAPACITY, AUDIO_WASM_INBOX_CAPACITY,
-        FEATURE_AI, FEATURE_ANIM, FEATURE_COLLISION, FEATURE_DEBUG_DRAW, FEATURE_GAME,
-        FEATURE_HERO, FEATURE_NAV, FEATURE_SLICE, GAME_NONE_ENTITY, GCOL_MAX_BLOB_BYTES,
-        GCOL_STATUS_LIMIT_EXCEEDED, GCOL_STATUS_OK, GCOL_STATUS_OOM, GCOL_STATUS_SIZE_MISMATCH,
-        GERRY_ABI_VERSION, NAV_INFO_FLAG_QUEUE_DROPPED, NAV_INFO_MAGIC, NAV_MAX_SLOTS,
-        NAV_SAMPLE_UNREACHED, NAV_WALL, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
-        SIM_FEATURE_TABLE_MAX_ENTRIES, SLICE_STATE_MAGIC, STATIC_BOX_CAPACITY,
+        GameEventBuffer, GameUiStateBuffer, InputFrameState, NavInfo, NavStats, PhysicsQueryBuffer,
+        RenderAnimHeader, RenderBucketDescriptor, RenderFrameHeader, RenderHeroTable,
+        RenderInstanceRecord, SceneInfo, SimFeatureTableEntry, StaticBoxColliderDesc,
+        WorldBuildTables, WorldConfig, AI_ABI_VERSION, AI_FLIGHT_RECORD_CAPACITY,
+        AUDIO_WASM_INBOX_CAPACITY, FEATURE_AI, FEATURE_ANIM, FEATURE_COLLISION, FEATURE_DEBUG_DRAW,
+        FEATURE_GAME, FEATURE_HERO, FEATURE_HIERARCHY, FEATURE_NAV, FEATURE_PHYSICS_QUERY,
+        GAME_NONE_ENTITY, GCOL_MAX_BLOB_BYTES, GCOL_STATUS_LIMIT_EXCEEDED, GCOL_STATUS_OK,
+        GCOL_STATUS_OOM, GCOL_STATUS_SIZE_MISMATCH, GERRY_ABI_VERSION, NAV_AT_GOAL,
+        NAV_INFO_FLAG_QUEUE_DROPPED, NAV_INFO_MAGIC, NAV_MAX_SLOTS, NAV_SAMPLE_AT_GOAL,
+        NAV_SAMPLE_DIR, NAV_SAMPLE_UNREACHED, NAV_SAMPLE_WALL, NAV_WALL, PHYSICS_QUERY_HIT_CAP,
+        PHYSICS_QUERY_MAGIC, PHYSICS_QUERY_REQ_CAP, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
+        SIM_FEATURE_TABLE_MAX_ENTRIES, STATIC_BOX_CAPACITY,
     };
+    #[cfg(feature = "vertical-slice")]
+    use gerry_abi::{SliceStateHeader, FEATURE_SLICE, SLICE_STATE_MAGIC};
 
     struct SyncArena<T>(UnsafeCell<T>);
 
@@ -104,8 +111,12 @@ mod runtime {
                     *GAME_EVENT_BUFFER.0.get() = GameEventBuffer::zeroed();
                     *GAME_UI_STATE_BUFFER.0.get() = GameUiStateBuffer::zeroed();
                     *RENDER_ANIM_HEADER.0.get() = RenderAnimHeader::zeroed();
-                    *SLICE_STATE_HEADER.0.get() = SliceStateHeader::zeroed();
+                    #[cfg(feature = "vertical-slice")]
+                    {
+                        *SLICE_STATE_HEADER.0.get() = SliceStateHeader::zeroed();
+                    }
                     *SIM_FEATURE_TABLE_LEN.0.get() = 0;
+                    *PHYSICS_QUERY_BUFFER.0.get() = PhysicsQueryBuffer::zeroed();
                     (*PENDING_NAV_QUEUE.0.get()).clear();
                 }
                 NATIVE_SIM_LOCK.clear_poison();
@@ -167,8 +178,11 @@ mod runtime {
         SyncArena(UnsafeCell::new(RenderAnimHeader::zeroed()));
     static EMPTY_HERO_TABLE: SyncArena<RenderHeroTable> =
         SyncArena(UnsafeCell::new(RenderHeroTable::zeroed()));
+    #[cfg(feature = "vertical-slice")]
     static SLICE_STATE_HEADER: SyncArena<SliceStateHeader> =
         SyncArena(UnsafeCell::new(SliceStateHeader::zeroed()));
+    static PHYSICS_QUERY_BUFFER: SyncArena<PhysicsQueryBuffer> =
+        SyncArena(UnsafeCell::new(PhysicsQueryBuffer::zeroed()));
     static SIM_SCRATCH: SyncArena<[f32; 64]> = SyncArena(UnsafeCell::new([0.0; 64]));
 
     /// Fixed `.bss` AoSoA World (`~4.15 MiB`, strictly zero-initialized at link time!).
@@ -254,6 +268,12 @@ mod runtime {
             SCENE_INFO.0.get() as usize,
             SceneInfo::SIZE as u32,
         );
+        push_entry(
+            FEATURE_PHYSICS_QUERY,
+            GERRY_ABI_VERSION,
+            PHYSICS_QUERY_BUFFER.0.get() as usize,
+            PhysicsQueryBuffer::SIZE as u32,
+        );
 
         if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
             if let Some(anim) = sim.anim.as_ref() {
@@ -278,6 +298,7 @@ mod runtime {
                     NavInfo::SIZE as u32,
                 );
             }
+            #[cfg(feature = "vertical-slice")]
             if sim.slice.is_some() {
                 push_entry(
                     FEATURE_SLICE,
@@ -300,6 +321,14 @@ mod runtime {
                     DebugDrawBuffer::SIZE as u32,
                 );
             }
+            if let Some(h) = sim.hierarchy.as_ref() {
+                push_entry(
+                    FEATURE_HIERARCHY,
+                    GERRY_ABI_VERSION,
+                    (h.as_ref() as *const TransformHierarchy) as usize,
+                    core::mem::size_of::<TransformHierarchy>() as u32,
+                );
+            }
         }
         *SIM_FEATURE_TABLE_LEN.0.get() = count as u32;
     }
@@ -309,43 +338,71 @@ mod runtime {
         let Some(sim) = (*WORLD_SIM.0.get()).as_ref() else {
             return 0;
         };
-        #[cfg(feature = "dim3")]
+        #[cfg(feature = "vertical-slice")]
         if let Some(sw) = sim.slice.as_ref() {
             return sw.state_hash;
         }
         let aosoa = &*AOSOA_WORLD.0.get();
         let mut h = 0xCBF2_9CE4_8422_2325u64;
-        let mix_u32 = |h: &mut u64, v: u32| {
-            *h ^= v as u64;
-            *h = h.wrapping_mul(0x0100_0000_01B3);
+        let mut mix_u32 = |v: u32| {
+            h ^= v as u64;
+            h = h.wrapping_mul(0x0100_0000_01B3);
         };
-        mix_u32(&mut h, sim.tick_count);
-        mix_u32(&mut h, sim.mode);
-        mix_u32(&mut h, aosoa.active_entity_count());
+        #[inline]
+        fn f_bits(v: f32) -> u32 {
+            if v == 0.0 {
+                0
+            } else {
+                v.to_bits()
+            }
+        }
+        mix_u32(sim.tick_count);
+        mix_u32(sim.mode);
+        mix_u32(aosoa.active_entity_count());
         if let Some(reg) = sim.entities.as_ref() {
-            mix_u32(&mut h, reg.live_count());
+            mix_u32(reg.live_count());
         }
         aosoa.mask_active.for_each_entity(|eid| {
-            let (p, q) = aosoa.entity_pose(eid);
-            mix_u32(&mut h, eid);
-            mix_u32(&mut h, p[0].to_bits());
-            mix_u32(&mut h, p[1].to_bits());
-            mix_u32(&mut h, p[2].to_bits());
-            mix_u32(&mut h, q[1].to_bits());
+            let (p, q, s) = aosoa.entity_pose_scale(eid);
+            let v = aosoa.entity_vel(eid);
+            mix_u32(eid);
+            mix_u32(f_bits(p[0]));
+            mix_u32(f_bits(p[1]));
+            mix_u32(f_bits(p[2]));
+            mix_u32(f_bits(q[0]));
+            mix_u32(f_bits(q[1]));
+            mix_u32(f_bits(q[2]));
+            mix_u32(f_bits(q[3]));
+            mix_u32(f_bits(s));
+            mix_u32(f_bits(v[0]));
+            mix_u32(f_bits(v[1]));
+            mix_u32(f_bits(v[2]));
         });
+        sim.physics.hash_awake_bodies(&mut mix_u32);
+        if let Some(nav) = sim.nav.as_ref() {
+            let ninfo = nav.info();
+            mix_u32(ninfo.grid_hash_lo);
+            mix_u32(ninfo.grid_hash_hi);
+            mix_u32(ninfo.flags);
+        }
+        if let Some(hier) = sim.hierarchy.as_ref() {
+            let hh = hier.compute_state_hash();
+            mix_u32(hh as u32);
+            mix_u32((hh >> 32) as u32);
+        }
         if let Some(anim) = sim.anim.as_ref() {
             anim.mask_anim_active.for_each_entity(|aid| {
                 let c = (aid as usize) >> 2;
                 let l = (aid as usize) & 3;
-                mix_u32(&mut h, aid);
-                mix_u32(&mut h, anim.chunks[c].phase_curr[l].to_bits());
-                mix_u32(&mut h, anim.chunks[c].clip_a[l] as u32);
+                mix_u32(aid);
+                mix_u32(f_bits(anim.chunks[c].phase_curr[l]));
+                mix_u32(anim.chunks[c].clip_a[l] as u32);
             });
         }
         if let Some(ai) = sim.ai.as_ref() {
             let ah = ai.compute_state_hash();
-            mix_u32(&mut h, ah as u32);
-            mix_u32(&mut h, (ah >> 32) as u32);
+            mix_u32(ah as u32);
+            mix_u32((ah >> 32) as u32);
         }
         h
     }
@@ -440,6 +497,7 @@ mod runtime {
             &mut *RENDER_BUCKETS.0.get(),
             &mut *AUDIO_OUTBOX.0.get(),
             &mut *RENDER_ANIM_HEADER.0.get(),
+            #[cfg(feature = "vertical-slice")]
             &mut *SLICE_STATE_HEADER.0.get(),
             &mut *GAME_UI_STATE_BUFFER.0.get(),
             &mut *GAME_COMMAND_BUFFER.0.get(),
@@ -552,9 +610,11 @@ mod runtime {
             };
             let had_ai = sim.ai.is_some();
             let had_nav = sim.nav.is_some();
+            let had_hierarchy = sim.hierarchy.is_some();
             let has_api = sim.entities.is_some()
                 || sim.anim.is_some()
-                || sim.slice.is_some()
+                || sim.hierarchy.is_some()
+                || sim.is_slice_active()
                 || sim.ai.is_some()
                 || (*GAME_COMMAND_BUFFER.0.get()).header.count != 0;
             let out = if has_api {
@@ -574,6 +634,7 @@ mod runtime {
                         event_buf: &mut *GAME_EVENT_BUFFER.0.get(),
                         ui_state: &mut *GAME_UI_STATE_BUFFER.0.get(),
                         anim_header: &mut *RENDER_ANIM_HEADER.0.get(),
+                        #[cfg(feature = "vertical-slice")]
                         slice_header: &mut *SLICE_STATE_HEADER.0.get(),
                     },
                 )
@@ -605,7 +666,10 @@ mod runtime {
             *SCENE_INFO.0.get() = sim.physics.static_scene().info();
             sync_nav_telemetry_unlocked();
             sync_ai_telemetry_unlocked();
-            if had_ai != sim.ai.is_some() || had_nav != sim.nav.is_some() {
+            if had_ai != sim.ai.is_some()
+                || had_nav != sim.nav.is_some()
+                || had_hierarchy != sim.hierarchy.is_some()
+            {
                 sync_feature_table_unlocked();
             }
             out
@@ -859,11 +923,13 @@ mod runtime {
         }
     }
 
+    #[cfg(feature = "vertical-slice")]
     #[no_mangle]
     pub extern "C" fn sim_slice_state_ptr() -> *const SliceStateHeader {
         SLICE_STATE_HEADER.0.get()
     }
 
+    #[cfg(feature = "vertical-slice")]
     #[inline(never)]
     #[no_mangle]
     pub extern "C" fn sim_slice_restart() {
@@ -897,6 +963,7 @@ mod runtime {
             };
             let had_ai = sim.ai.is_some();
             let had_nav = sim.nav.is_some();
+            let had_hierarchy = sim.hierarchy.is_some();
             let ticks = sim.step_ticks_configured(
                 n,
                 &mut *INPUT_FRAME.0.get(),
@@ -908,13 +975,17 @@ mod runtime {
                     event_buf: &mut *GAME_EVENT_BUFFER.0.get(),
                     ui_state: &mut *GAME_UI_STATE_BUFFER.0.get(),
                     anim_header: &mut *RENDER_ANIM_HEADER.0.get(),
+                    #[cfg(feature = "vertical-slice")]
                     slice_header: &mut *SLICE_STATE_HEADER.0.get(),
                 },
             );
             *SCENE_INFO.0.get() = sim.physics.static_scene().info();
             sync_nav_telemetry_unlocked();
             sync_ai_telemetry_unlocked();
-            if had_ai != sim.ai.is_some() || had_nav != sim.nav.is_some() {
+            if had_ai != sim.ai.is_some()
+                || had_nav != sim.nav.is_some()
+                || had_hierarchy != sim.hierarchy.is_some()
+            {
                 sync_feature_table_unlocked();
             }
             ticks
@@ -940,7 +1011,7 @@ mod runtime {
             (*WORLD_CONFIG.0.get()).seed = seed;
             if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
                 sim.seed = seed.max(1);
-                #[cfg(feature = "dim3")]
+                #[cfg(feature = "vertical-slice")]
                 if let Some(sw) = sim.slice.as_mut() {
                     sw.set_seed(seed.max(1));
                 }
@@ -948,14 +1019,15 @@ mod runtime {
         }
     }
 
-    /// Unused helper guard keeping `SLICE_STATE_MAGIC` imported across both `dim3` and `dim2`.
+    /// Unused helper guard keeping `SLICE_STATE_MAGIC` imported when `vertical-slice` is enabled.
+    #[cfg(feature = "vertical-slice")]
     #[inline(always)]
     fn _check_slice_magic_imported() -> u32 {
         SLICE_STATE_MAGIC
     }
 
     /// Read-only inspection helper returning `(player_pos, nearest_enemy_pos)` for integration tests.
-    #[cfg(feature = "dim3")]
+    #[cfg(feature = "vertical-slice")]
     #[doc(hidden)]
     pub fn slice_debug_player_and_target() -> Option<([f32; 3], Option<[f32; 3]>)> {
         let _guard = lock_sim_host();
@@ -1015,6 +1087,9 @@ mod runtime {
                 *SCENE_INFO.0.get() = info;
                 return GCOL_STATUS_SIZE_MISMATCH;
             }
+            // Drop any previously committed StaticScene BEFORE building the new one so
+            // consecutive level swaps never peak at `old_scene + new_scene + staged_gcol`.
+            *COMMITTED_SCENE.0.get() = None;
             match StaticScene::from_gcol(&staged) {
                 Ok(scene) => {
                     *SCENE_INFO.0.get() = scene.info();
@@ -1493,6 +1568,225 @@ mod runtime {
             }
         }
         core::ptr::null()
+    }
+
+    // ============================================================================
+    // Wave 2 Physics Queries, KCC State, Tiled Nav, Heap & Occlusion Exports
+    // ============================================================================
+
+    /// Pointer to `.bss`-resident [`PhysicsQueryBuffer`] (`36,928 B`, `FEATURE_PHYSICS_QUERY`).
+    #[no_mangle]
+    pub extern "C" fn sim_physics_query_ptr() -> *mut PhysicsQueryBuffer {
+        let _guard = lock_sim_host();
+        unsafe {
+            let buf = &mut *PHYSICS_QUERY_BUFFER.0.get();
+            if buf.header.magic != PHYSICS_QUERY_MAGIC {
+                buf.header.magic = PHYSICS_QUERY_MAGIC;
+                buf.header.abi_version = GERRY_ABI_VERSION;
+                buf.header.req_cap = PHYSICS_QUERY_REQ_CAP as u32;
+                buf.header.hit_cap = PHYSICS_QUERY_HIT_CAP as u32;
+            }
+        }
+        PHYSICS_QUERY_BUFFER.0.get()
+    }
+
+    /// Executes `count` batched spatial queries in [`PhysicsQueryBuffer`] with zero heap allocs.
+    #[no_mangle]
+    pub extern "C" fn sim_physics_query_exec(count: u32) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
+                return 0;
+            };
+            let buf = &mut *PHYSICS_QUERY_BUFFER.0.get();
+            buf.header.req_count = count.min(PHYSICS_QUERY_REQ_CAP as u32);
+            sim.physics.execute_physics_queries(
+                buf,
+                sim.entities.as_deref(),
+                &mut *FRAME_ARENA.0.get(),
+                sim.tick_count,
+            )
+        }
+    }
+
+    /// Single-shot zero-alloc raycast writing the 48-byte `PhysicsQueryHit` to `out_ptr`
+    /// (or `sim_scratch_ptr()` when null). Returns `1` on hit, `0` on miss.
+    #[allow(clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
+    #[no_mangle]
+    pub extern "C" fn sim_physics_raycast(
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        max_toi: f32,
+        flags: u32,
+        groups_u32: u32,
+        exclude_entity: u32,
+        out_ptr: *mut f32,
+    ) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
+                return 0;
+            };
+            let Some(hit) = sim.physics.raycast_single(
+                [ox, oy, oz],
+                [dx, dy, dz],
+                max_toi,
+                flags,
+                groups_u32,
+                exclude_entity,
+                sim.entities.as_deref(),
+            ) else {
+                return 0;
+            };
+            let dst = if out_ptr.is_null() {
+                SIM_SCRATCH.0.get() as *mut u8
+            } else {
+                out_ptr as *mut u8
+            };
+            core::ptr::copy_nonoverlapping(
+                (&hit as *const gerry_abi::PhysicsQueryHit) as *const u8,
+                dst,
+                gerry_abi::PhysicsQueryHit::SIZE,
+            );
+            1
+        }
+    }
+
+    /// Writes `[pos_x, pos_y, pos_z, trans_x, trans_y, trans_z, grounded, sliding]` (`8 * f32`)
+    /// for character controller bound to `entity_handle` into `out_ptr` (or `sim_scratch_ptr()`).
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    #[no_mangle]
+    pub extern "C" fn sim_char_state(entity_handle: u32, out_ptr: *mut f32) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_ref() else {
+                return 0;
+            };
+            let Some(reg) = sim.entities.as_ref() else {
+                return 0;
+            };
+            let Some(slot) = reg
+                .index_of_live(entity_handle)
+                .and_then(|idx| reg.body_slot(idx))
+            else {
+                return 0;
+            };
+            let Some((pos, trans, grounded, sliding)) = sim.physics.char_state(slot) else {
+                return 0;
+            };
+            let dst = if out_ptr.is_null() {
+                SIM_SCRATCH.0.get() as *mut f32
+            } else {
+                out_ptr
+            };
+            let vals = [
+                pos[0],
+                pos[1],
+                pos[2],
+                trans[0],
+                trans[1],
+                trans[2],
+                if grounded { 1.0 } else { 0.0 },
+                if sliding { 1.0 } else { 0.0 },
+            ];
+            core::ptr::copy_nonoverlapping(vals.as_ptr(), dst, vals.len());
+            1
+        }
+    }
+
+    /// O(1) topological reachability query (`1` = connected, `0` = disconnected/wall/missing nav).
+    #[no_mangle]
+    pub extern "C" fn sim_nav_are_connected(x0: f32, z0: f32, x1: f32, z1: f32) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
+                return 0;
+            };
+            let Some(nav) = sim.nav.as_mut() else {
+                return 0;
+            };
+            if !nav.tiled_enabled
+                || nav.tiles.sector_count == 0
+                || nav.tiles.seen_grid_hash != nav.grid.grid_hash
+            {
+                nav.sync_tiles();
+            }
+            u32::from(nav.are_points_connected(x0, z0, x1, z1))
+        }
+    }
+
+    /// Samples hierarchical on-demand flow tile `(goal_id, gx, gz)` at agent `(ax, az)`.
+    /// Writes `[dx, dz]` into `out` (or `sim_scratch_ptr()`), returns `NAV_SAMPLE_*` status code.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    #[no_mangle]
+    pub extern "C" fn sim_nav_sample_tiled(
+        goal_id: u32,
+        gx: f32,
+        gz: f32,
+        ax: f32,
+        az: f32,
+        out: *mut f32,
+    ) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let dst = if out.is_null() {
+                SIM_SCRATCH.0.get() as *mut f32
+            } else {
+                out
+            };
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                if let Some(nav) = sim.nav.as_mut() {
+                    if let Some(key) = GoalKey::from_world(goal_id as u64, gx, gz, &nav.grid) {
+                        let (code, dir) = nav.sample_cached_goal_flow(key, ax, az);
+                        *dst = dir[0];
+                        *dst.add(1) = dir[1];
+                        return if code < 8 {
+                            NAV_SAMPLE_DIR
+                        } else if code == NAV_AT_GOAL {
+                            NAV_SAMPLE_AT_GOAL
+                        } else if code == NAV_WALL {
+                            NAV_SAMPLE_WALL
+                        } else {
+                            NAV_SAMPLE_UNREACHED
+                        };
+                    }
+                }
+            }
+            *dst = 0.0;
+            *dst.add(1) = 0.0;
+        }
+        NAV_SAMPLE_UNREACHED
+    }
+
+    /// Returns estimated dynamic heap bytes currently held by simulation subsystems & staging.
+    #[no_mangle]
+    pub extern "C" fn sim_heap_used_bytes() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let sim_bytes = (*WORLD_SIM.0.get())
+                .as_ref()
+                .map_or(0u64, |s| s.estimated_heap_bytes() as u64);
+            let staged_bytes = (*STAGED_GCOL.0.get()).capacity() as u64;
+            let committed_bytes = (*COMMITTED_SCENE.0.get())
+                .as_ref()
+                .map_or(0u64, |sc| (sc.shape_count() * 256) as u64);
+            (sim_bytes + staged_bytes + committed_bytes).min(u32::MAX as u64) as u32
+        }
+    }
+
+    /// Reads the latest 5-ray BVH acoustic occlusion factor (`0.0..=1.0`) for `voice_token_or_id`.
+    #[no_mangle]
+    pub extern "C" fn sim_voice_occlusion(voice_token_or_id: u32) -> f32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            (*WORLD_SIM.0.get()).as_ref().map_or(0.0, |s| {
+                s.acoustics.occlusion_for_token_or_id(voice_token_or_id)
+            })
+        }
     }
 
     // ============================================================================

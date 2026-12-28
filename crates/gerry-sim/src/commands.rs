@@ -8,9 +8,11 @@ use crate::anim::{
 };
 use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
 use crate::entities::EntityRegistry;
+use crate::hierarchy::TransformHierarchy;
 use crate::nav::grid::{NavGridDesc, NAV_DEFAULT_INFLATE_M, NAV_MASK_DEFAULT};
 use crate::nav::{NavCommand, NavWorld};
 use crate::physics::{PhysicsBackend, PhysicsCollisionEvent};
+#[cfg(feature = "vertical-slice")]
 use crate::slice::SliceWorld;
 use crate::world_sim::PlayerCameraState;
 use gerry_abi::{
@@ -23,11 +25,14 @@ use gerry_abi::{
     GAME_CMD_CAPACITY, GAME_CMD_MAGIC, GAME_EVENT_CAPACITY, GAME_EVENT_COLLISION_START,
     GAME_EVENT_COLLISION_STOP, GAME_EVENT_MAGIC, GAME_EVENT_SPAWN_FAILED, GAME_EVENT_VOICE_ENDED,
     GAME_MAX_COHORTS, GAME_MAX_DYNAMIC_SHAPES, GAME_NONE_ENTITY, GAME_OP_AI_CONFIGURE,
-    GAME_OP_AI_SET_LOD_TIER, GAME_OP_APPLY_IMPULSE, GAME_OP_DESPAWN, GAME_OP_NAV_ASSIGN,
-    GAME_OP_NAV_CONFIGURE, GAME_OP_NAV_GOAL_ADD, GAME_OP_NAV_RELEASE, GAME_OP_NAV_SET_AVOIDANCE,
-    GAME_OP_NAV_SET_GOAL, GAME_OP_NAV_STAMP_CIRCLE, GAME_OP_NAV_UNSTAMP, GAME_OP_NOP,
-    GAME_OP_PLAY_SOUND_3D, GAME_OP_SCENE_GROUP_SET, GAME_OP_SET_ANG_VEL, GAME_OP_SET_CAMERA_MODE,
-    GAME_OP_SET_CAMERA_POSE, GAME_OP_SET_ENTITY_FLAGS, GAME_OP_SET_GRAVITY, GAME_OP_SET_LIN_VEL,
+    GAME_OP_AI_SET_LOD_TIER, GAME_OP_APPLY_IMPULSE, GAME_OP_CHAR_CREATE, GAME_OP_CHAR_MOVE,
+    GAME_OP_CHAR_REMOVE, GAME_OP_DESPAWN, GAME_OP_JOINT_CREATE, GAME_OP_JOINT_REMOVE,
+    GAME_OP_JOINT_SET_MOTOR, GAME_OP_NAV_ASSIGN, GAME_OP_NAV_CONFIGURE, GAME_OP_NAV_GOAL_ADD,
+    GAME_OP_NAV_RELEASE, GAME_OP_NAV_SET_AVOIDANCE, GAME_OP_NAV_SET_GOAL,
+    GAME_OP_NAV_SET_TILED_GOAL, GAME_OP_NAV_STAMP_CIRCLE, GAME_OP_NAV_UNSTAMP, GAME_OP_NOP,
+    GAME_OP_PLAY_SOUND_3D, GAME_OP_SCENE_GROUP_SET, GAME_OP_SET_ANG_VEL, GAME_OP_SET_BODY_CONFIG,
+    GAME_OP_SET_CAMERA_MODE, GAME_OP_SET_CAMERA_POSE, GAME_OP_SET_ENTITY_FLAGS,
+    GAME_OP_SET_GRAVITY, GAME_OP_SET_LIN_VEL, GAME_OP_SET_LOCAL_POSE, GAME_OP_SET_PARENT,
     GAME_OP_SLICE_BREACH_DOOR, GAME_OP_SLICE_RESTART, GAME_OP_SPAWN_BODY, GAME_OP_SPAWN_LIGHT,
     GAME_OP_STOP_VOICE, GAME_OP_TELEPORT, GERRY_ABI_VERSION, SPAWN_FLAG_COLLISION_EVENTS,
     SPAWN_FLAG_RENDERABLE, SPAWN_FLAG_SLEEPING, SPAWN_FLAG_TIER_B, WORLD_FLAG_BUILTIN_PLAYER,
@@ -149,13 +154,14 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
     aosoa: &mut AoSoAWorld,
     physics: &mut B,
     acoustics: &mut AcousticScheduler,
-    nav: Option<&mut NavWorld>,
+    nav: &mut Option<Box<NavWorld>>,
     ai: &mut Option<Box<AiWorld>>,
     ai_budget: AiBudgetConfig,
     seed: u32,
     cohort_ai_words: &[u32; GAME_MAX_COHORTS],
     anim: Option<&mut AnimWorld>,
-    slice: Option<&mut SliceWorld>,
+    hierarchy: &mut Option<Box<TransformHierarchy>>,
+    #[cfg(feature = "vertical-slice")] slice: Option<&mut SliceWorld>,
     camera: &mut PlayerCameraState,
     world_flags: &mut u32,
     shape_specs: &[DynamicShapeSpec; GAME_MAX_DYNAMIC_SHAPES],
@@ -181,8 +187,8 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
 
     let mut applied = 0u32;
     let mut entities_opt = entities;
-    let mut nav_opt = nav;
     let mut anim_opt = anim;
+    #[cfg(feature = "vertical-slice")]
     let mut slice_opt = slice;
 
     for &cmd in &cmd_buf.slots[..count] {
@@ -230,7 +236,14 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                 if (shape_id as usize) >= shape_count
                     || (shape_id as usize) >= GAME_MAX_DYNAMIC_SHAPES
                 {
-                    reg.free(cmd.target, aosoa, physics, nav_opt.as_deref_mut());
+                    reg.free_with_subsystems(
+                        cmd.target,
+                        aosoa,
+                        physics,
+                        nav.as_deref_mut(),
+                        ai.as_deref_mut(),
+                        hierarchy.as_deref_mut(),
+                    );
                     push_game_event(
                         events,
                         GameEvent {
@@ -247,7 +260,14 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                     continue;
                 }
                 let Some(pool_slot) = reg.alloc_body_slot(entity_idx) else {
-                    reg.free(cmd.target, aosoa, physics, nav_opt.as_deref_mut());
+                    reg.free_with_subsystems(
+                        cmd.target,
+                        aosoa,
+                        physics,
+                        nav.as_deref_mut(),
+                        ai.as_deref_mut(),
+                        hierarchy.as_deref_mut(),
+                    );
                     push_game_event(
                         events,
                         GameEvent {
@@ -283,7 +303,14 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                     sleeping,
                 ) {
                     reg.rollback_body_slot(entity_idx);
-                    reg.free(cmd.target, aosoa, physics, nav_opt.as_deref_mut());
+                    reg.free_with_subsystems(
+                        cmd.target,
+                        aosoa,
+                        physics,
+                        nav.as_deref_mut(),
+                        ai.as_deref_mut(),
+                        hierarchy.as_deref_mut(),
+                    );
                     push_game_event(
                         events,
                         GameEvent {
@@ -401,12 +428,13 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                         if let Some(a) = anim_opt.as_deref_mut() {
                             a.despawn_entity(entity_idx);
                         }
-                        reg.free_with_ai(
+                        reg.free_with_subsystems(
                             cmd.target,
                             aosoa,
                             physics,
-                            nav_opt.as_deref_mut(),
+                            nav.as_deref_mut(),
                             ai.as_deref_mut(),
+                            hierarchy.as_deref_mut(),
                         );
                     }
                 }
@@ -640,23 +668,169 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                 }
             }
 
-            #[cfg(feature = "dim3")]
+            GAME_OP_SET_BODY_CONFIG => {
+                let words = unsafe { cmd.payload.raw_words };
+                let Some(slot) = entities_opt
+                    .as_deref()
+                    .and_then(|r| r.index_of_live(cmd.target))
+                    .and_then(|idx| entities_opt.as_deref().and_then(|r| r.body_slot(idx)))
+                else {
+                    continue;
+                };
+                let _ = physics.set_body_config(slot, cmd.aux16, words);
+            }
+
+            GAME_OP_CHAR_CREATE => {
+                let words = unsafe { cmd.payload.raw_words };
+                let Some(slot) = entities_opt
+                    .as_deref()
+                    .and_then(|r| r.index_of_live(cmd.target))
+                    .and_then(|idx| entities_opt.as_deref().and_then(|r| r.body_slot(idx)))
+                else {
+                    continue;
+                };
+                let _ = physics.char_create(
+                    slot,
+                    cmd.aux16,
+                    f32::from_bits(words[0]),
+                    f32::from_bits(words[1]),
+                    f32::from_bits(words[2]),
+                    f32::from_bits(words[3]),
+                    f32::from_bits(words[4]),
+                    words[5],
+                );
+            }
+
+            GAME_OP_CHAR_MOVE => {
+                let vp = unsafe { cmd.payload.vec3 };
+                let Some(slot) = entities_opt
+                    .as_deref()
+                    .and_then(|r| r.index_of_live(cmd.target))
+                    .and_then(|idx| entities_opt.as_deref().and_then(|r| r.body_slot(idx)))
+                else {
+                    continue;
+                };
+                let _ = physics.char_move(slot, vp.v, 1.0 / 60.0);
+            }
+
+            GAME_OP_CHAR_REMOVE => {
+                let Some(slot) = entities_opt
+                    .as_deref()
+                    .and_then(|r| r.index_of_live(cmd.target))
+                    .and_then(|idx| entities_opt.as_deref().and_then(|r| r.body_slot(idx)))
+                else {
+                    continue;
+                };
+                let _ = physics.char_remove(slot);
+            }
+
+            GAME_OP_JOINT_CREATE => {
+                let jp = unsafe { cmd.payload.joint };
+                let Some(reg) = entities_opt.as_deref() else {
+                    continue;
+                };
+                let Some(slot_a) = reg
+                    .index_of_live(cmd.target)
+                    .and_then(|idx| reg.body_slot(idx))
+                else {
+                    continue;
+                };
+                let slot_b = if jp.entity_b == GAME_NONE_ENTITY {
+                    None
+                } else {
+                    let Some(sb) = reg
+                        .index_of_live(jp.entity_b)
+                        .and_then(|idx| reg.body_slot(idx))
+                    else {
+                        continue;
+                    };
+                    Some(sb)
+                };
+                let _ = physics.joint_create(cmd.aux16, slot_a, slot_b, cmd.flags, jp);
+            }
+
+            GAME_OP_JOINT_SET_MOTOR => {
+                let words = unsafe { cmd.payload.raw_words };
+                let _ = physics.joint_set_motor(cmd.target as u16, cmd.flags, words);
+            }
+
+            GAME_OP_JOINT_REMOVE => {
+                let _ = physics.joint_remove(cmd.target as u16);
+            }
+
+            GAME_OP_SET_PARENT => {
+                let words = unsafe { cmd.payload.raw_words };
+                let Some(reg) = entities_opt.as_deref() else {
+                    continue;
+                };
+                let Some(child_idx) = reg.index_of_live(cmd.target) else {
+                    continue;
+                };
+                let parent_idx = if words[0] == GAME_NONE_ENTITY {
+                    GAME_NONE_ENTITY
+                } else {
+                    let Some(pi) = reg.index_of_live(words[0]) else {
+                        continue;
+                    };
+                    pi
+                };
+                if parent_idx == GAME_NONE_ENTITY && hierarchy.is_none() {
+                    continue;
+                }
+                let h = hierarchy.get_or_insert_with(TransformHierarchy::boxed_new);
+                let _ = h.set_parent(child_idx, parent_idx, cmd.aux16, aosoa);
+            }
+
+            GAME_OP_SET_LOCAL_POSE => {
+                let pq = unsafe { cmd.payload.pose };
+                let Some(reg) = entities_opt.as_deref() else {
+                    continue;
+                };
+                let Some(child_idx) = reg.index_of_live(cmd.target) else {
+                    continue;
+                };
+                if let Some(h) = hierarchy.as_deref_mut() {
+                    let rot = decode_snorm16_quat(pq.quat_snorm16);
+                    let scale = if pq._reserved == 0 {
+                        1.0
+                    } else {
+                        f32::from_bits(pq._reserved)
+                    };
+                    let _ = h.set_local_pose(child_idx, pq.pos, rot, scale);
+                }
+            }
+
+            GAME_OP_NAV_SET_TILED_GOAL => {
+                let np = unsafe { cmd.payload.nav };
+                let n = nav.get_or_insert_with(|| {
+                    let mut nw = NavWorld::boxed_new();
+                    nw.grid.bake_static(physics.static_scene_mut());
+                    nw
+                });
+                let nc = NavCommand::SetTiledGoal {
+                    goal_id: cmd.target,
+                    x: np.coords[0],
+                    z: np.coords[1],
+                };
+                let scene = physics.static_scene_mut();
+                n.apply_command(nc, scene, aosoa);
+            }
+
+            #[cfg(feature = "vertical-slice")]
             GAME_OP_SLICE_BREACH_DOOR => {
                 if let Some(sw) = slice_opt.as_deref_mut() {
                     sw.director.request_breach();
                 }
             }
-            #[cfg(not(feature = "dim3"))]
-            GAME_OP_SLICE_BREACH_DOOR => {
-                let _ = &mut slice_opt;
-            }
+            #[cfg(not(feature = "vertical-slice"))]
+            GAME_OP_SLICE_BREACH_DOOR => {}
 
             GAME_OP_SLICE_RESTART => {
                 *pending_slice_restart = true;
             }
 
             GAME_OP_NAV_CONFIGURE..=GAME_OP_NAV_SET_AVOIDANCE => {
-                if let Some(n) = nav_opt.as_deref_mut() {
+                if let Some(n) = nav.as_deref_mut() {
                     let np = unsafe { cmd.payload.nav };
                     let resolve_target = |raw: u32| -> u32 {
                         entities_opt
@@ -734,7 +908,7 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                 let changed = physics.set_static_group_enabled(group_id, enabled, gain_q8);
                 acoustics.mark_all_dirty();
                 if changed {
-                    if let Some(n) = nav_opt.as_deref_mut() {
+                    if let Some(n) = nav.as_deref_mut() {
                         n.on_group_set(physics.static_scene_mut());
                     }
                 }

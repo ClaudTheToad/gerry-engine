@@ -12,6 +12,7 @@ use crate::commands::{
     drain_and_apply_commands, flush_collision_and_voice_events, reset_event_buffer_frame,
 };
 use crate::entities::EntityRegistry;
+use crate::hierarchy::TransformHierarchy;
 use crate::nav::{NavCmdQueue, NavWorld};
 use crate::physics::{det_cos_sin, PhysicsBackend, PhysicsCollisionEvent, TIER_A_RIGID_BODY_COUNT};
 use crate::simd_kernels::{
@@ -19,25 +20,27 @@ use crate::simd_kernels::{
     step_tier_b_nav_entities_simd, FrustumPlanes, MAX_CAMERA_ASPECT, MAX_CAMERA_FOV_Y_RAD,
     MIN_CAMERA_ASPECT, MIN_CAMERA_FAR_SPAN, MIN_CAMERA_FOV_Y_RAD, MIN_CAMERA_NEAR,
 };
+#[cfg(feature = "vertical-slice")]
 use crate::slice::SliceWorld;
 use crate::static_scene::StaticScene;
-#[cfg(not(feature = "dim3"))]
-use gerry_abi::WORLD_FLAG_AI_ENABLED;
+#[cfg(feature = "vertical-slice")]
+use gerry_abi::SliceStateHeader;
+#[cfg(feature = "vertical-slice")]
+use gerry_abi::WORLD_FLAG_BUILTIN_SLICE;
 use gerry_abi::{
     AiBudgetConfig, AudioCommandPacket, DynamicShapeSpec, GameCommandBuffer, GameEventBuffer,
     GameUiStateBuffer, InputFrameState, RenderAnimHeader, RenderBucketDescriptor,
-    RenderFrameHeader, RenderInstanceRecord, SliceStateHeader, StaticBoxColliderDesc,
-    WorldBuildTables, WorldConfig, ACTION_CROUCH, ACTION_JUMP, ACTION_MOVE_BACKWARD,
-    ACTION_MOVE_FORWARD, ACTION_MOVE_LEFT, ACTION_MOVE_RIGHT, ACTION_PRIMARY_FIRE, ACTION_SPRINT,
-    AUDIO_WASM_INBOX_CAPACITY, COHORT_FLAG_ANIMATED, GAMEPAD_AXIS_LEFT_X, GAMEPAD_AXIS_LEFT_Y,
-    GAMEPAD_AXIS_RIGHT_TRIGGER, GAMEPAD_AXIS_RIGHT_X, GAMEPAD_AXIS_RIGHT_Y, GAME_EVENT_CAPACITY,
-    GAME_MAX_COHORTS, GAME_MAX_DYNAMIC_SHAPES, GAME_WORLD_MODE_EMPTY, GAME_WORLD_MODE_HORDE,
-    GAME_WORLD_MODE_SLICE, GAME_WORLD_MODE_STRESS, RENDER_FRAME_MAGIC, RENDER_MAX_BUCKETS,
-    RENDER_MAX_INSTANCES, STATIC_SCENE_BOX_COUNT, WORLD_FLAG_BUILTIN_FIRE,
-    WORLD_FLAG_BUILTIN_PLAYER, WORLD_FLAG_NAV_ENABLED, WORLD_FLAG_STRESS_DEMO,
+    RenderFrameHeader, RenderInstanceRecord, StaticBoxColliderDesc, WorldBuildTables, WorldConfig,
+    ACTION_CROUCH, ACTION_JUMP, ACTION_MOVE_BACKWARD, ACTION_MOVE_FORWARD, ACTION_MOVE_LEFT,
+    ACTION_MOVE_RIGHT, ACTION_PRIMARY_FIRE, ACTION_SPRINT, AUDIO_WASM_INBOX_CAPACITY,
+    COHORT_FLAG_ANIMATED, GAMEPAD_AXIS_LEFT_X, GAMEPAD_AXIS_LEFT_Y, GAMEPAD_AXIS_RIGHT_TRIGGER,
+    GAMEPAD_AXIS_RIGHT_X, GAMEPAD_AXIS_RIGHT_Y, GAME_EVENT_CAPACITY, GAME_MAX_COHORTS,
+    GAME_MAX_DYNAMIC_SHAPES, GAME_WORLD_MODE_EMPTY, GAME_WORLD_MODE_HORDE, GAME_WORLD_MODE_SLICE,
+    GAME_WORLD_MODE_STRESS, RENDER_FRAME_MAGIC, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
+    STATIC_SCENE_BOX_COUNT, WORLD_FLAG_AI_ENABLED, WORLD_FLAG_BUILTIN_FIRE,
+    WORLD_FLAG_BUILTIN_PLAYER, WORLD_FLAG_HIERARCHY_ENABLED, WORLD_FLAG_NAV_ENABLED,
+    WORLD_FLAG_STRESS_DEMO,
 };
-#[cfg(feature = "dim3")]
-use gerry_abi::{WORLD_FLAG_AI_ENABLED, WORLD_FLAG_BUILTIN_SLICE};
 use glam::{Quat, Vec3};
 
 /// Exact 50,000 dynamic entities (`10,000` Tier-A Rapier bodies + `40,000` Tier-B SIMD AoSoA).
@@ -314,6 +317,7 @@ pub struct ApiRuntimeBuffers<'a> {
     pub event_buf: &'a mut GameEventBuffer,
     pub ui_state: &'a mut GameUiStateBuffer,
     pub anim_header: &'a mut RenderAnimHeader,
+    #[cfg(feature = "vertical-slice")]
     pub slice_header: &'a mut SliceStateHeader,
 }
 
@@ -328,6 +332,8 @@ pub struct WorldSimulation<B: PhysicsBackend> {
     pub cohort_ai_words: [u32; GAME_MAX_COHORTS],
     pub entities: Option<Box<EntityRegistry>>,
     pub anim: Option<Box<AnimWorld>>,
+    pub hierarchy: Option<Box<TransformHierarchy>>,
+    #[cfg(feature = "vertical-slice")]
     pub slice: Option<Box<SliceWorld>>,
     pub mode: u32,
     pub world_flags: u32,
@@ -361,6 +367,8 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             cohort_ai_words: [0; GAME_MAX_COHORTS],
             entities: None,
             anim: None,
+            hierarchy: None,
+            #[cfg(feature = "vertical-slice")]
             slice: None,
             mode: GAME_WORLD_MODE_STRESS,
             world_flags: WORLD_FLAG_STRESS_DEMO
@@ -383,22 +391,64 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         }
     }
 
+    #[inline(always)]
+    pub fn is_slice_active(&self) -> bool {
+        #[cfg(feature = "vertical-slice")]
+        {
+            self.slice.is_some()
+        }
+        #[cfg(not(feature = "vertical-slice"))]
+        {
+            false
+        }
+    }
+
     /// Lazily allocates [`NavWorld`] on the heap (zero `.bss` cost in Stress mode) and bakes its grid.
     pub fn ensure_nav(&mut self) -> &mut NavWorld {
-        if self.nav.is_none() {
+        let physics = &mut self.physics;
+        self.nav.get_or_insert_with(|| {
             let mut nav = NavWorld::boxed_new();
-            nav.grid.bake_static(self.physics.static_scene_mut());
-            self.nav = Some(nav);
-        }
-        self.nav.as_mut().expect("nav initialized")
+            nav.grid.bake_static(physics.static_scene_mut());
+            nav
+        })
     }
 
     /// Lazily allocates [`AiWorld`] on the heap (zero `.bss` cost in Stress mode).
     pub fn ensure_ai(&mut self) -> &mut AiWorld {
-        if self.ai.is_none() {
-            self.ai = Some(AiWorld::boxed_with_budget(self.ai_budget, self.seed));
+        let budget = self.ai_budget;
+        let seed = self.seed;
+        self.ai
+            .get_or_insert_with(|| AiWorld::boxed_with_budget(budget, seed))
+    }
+
+    /// Estimates dynamic heap bytes held by simulation subsystems (zero-alloc read-only helper).
+    pub fn estimated_heap_bytes(&self) -> u32 {
+        let mut total = self.physics.estimated_heap_bytes() as u64;
+        if self.nav.is_some() {
+            total = total.saturating_add(core::mem::size_of::<NavWorld>() as u64);
         }
-        self.ai.as_mut().expect("ai initialized")
+        if self.ai.is_some() {
+            total = total.saturating_add(core::mem::size_of::<AiWorld>() as u64);
+        }
+        if self.entities.is_some() {
+            total = total.saturating_add(core::mem::size_of::<EntityRegistry>() as u64);
+        }
+        if self.anim.is_some() {
+            total = total.saturating_add(core::mem::size_of::<AnimWorld>() as u64);
+        }
+        if self.hierarchy.is_some() {
+            total = total.saturating_add(core::mem::size_of::<TransformHierarchy>() as u64);
+        }
+        #[cfg(feature = "vertical-slice")]
+        if self.slice.is_some() {
+            total = total.saturating_add(core::mem::size_of::<SliceWorld>() as u64);
+        }
+        total = total.saturating_add(
+            (self.col_events_scratch.capacity() * core::mem::size_of::<PhysicsCollisionEvent>()
+                + self.ended_voices_scratch.capacity() * core::mem::size_of::<EndedVoiceEvent>())
+                as u64,
+        );
+        total.min(u32::MAX as u64) as u32
     }
 
     /// Configures a world from [`WorldConfig`] and [`WorldBuildTables`], cleanly dropping any prior
@@ -423,7 +473,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         render_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
         audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
         anim_header: &mut RenderAnimHeader,
-        slice_header: &mut SliceStateHeader,
+        #[cfg(feature = "vertical-slice")] slice_header: &mut SliceStateHeader,
         ui_state: &mut GameUiStateBuffer,
         cmd_buf: &mut GameCommandBuffer,
         event_buf: &mut GameEventBuffer,
@@ -434,7 +484,12 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         self.ai = None;
         self.entities = None;
         self.anim = None;
-        self.slice = None;
+        self.hierarchy = None;
+        #[cfg(feature = "vertical-slice")]
+        {
+            self.slice = None;
+            *slice_header = SliceStateHeader::zeroed();
+        }
         self.physics.init_static_scene(&StaticScene::empty());
 
         aosoa.clear();
@@ -444,7 +499,6 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         render_instances.fill(RenderInstanceRecord::identity());
         render_buckets.fill(RenderBucketDescriptor::zeroed());
         *anim_header = RenderAnimHeader::zeroed();
-        *slice_header = SliceStateHeader::zeroed();
         *ui_state = GameUiStateBuffer::zeroed();
         cmd_buf.header.count = 0;
         cmd_buf.header.dropped = 0;
@@ -630,7 +684,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             }
 
             GAME_WORLD_MODE_SLICE => {
-                #[cfg(feature = "dim3")]
+                #[cfg(feature = "vertical-slice")]
                 {
                     let slice_scene = crate::slice::level::build_slice_static_scene();
                     self.physics.init_static_scene_with_capacity(
@@ -672,7 +726,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                     self.ai = Some(ai);
                     self.slice = Some(slice_world);
                 }
-                #[cfg(not(feature = "dim3"))]
+                #[cfg(not(feature = "vertical-slice"))]
                 {
                     self.physics.init_static_scene_with_capacity(
                         base_scene,
@@ -682,6 +736,9 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                         config.body_capacity,
                         &tables.shapes[..shape_count],
                     );
+                    if has_gravity {
+                        self.physics.set_gravity(config.gravity);
+                    }
                     self.entities = Some(EntityRegistry::boxed_with_pool(config.body_capacity));
                 }
             }
@@ -756,8 +813,27 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             }
         }
 
-        if (config.flags & WORLD_FLAG_AI_ENABLED) != 0 && self.ai.is_none() {
+        // Explicit Wasm headroom guard (reserve ~10 MiB for `.bss` + stack on default 32 MiB slab).
+        let linear_cap_bytes = wasm_memory_pages.max(16).saturating_mul(65_536);
+        let heap_budget = linear_cap_bytes.saturating_sub(10 * 1024 * 1024);
+
+        if (config.flags & WORLD_FLAG_AI_ENABLED) != 0
+            && self.ai.is_none()
+            && self
+                .estimated_heap_bytes()
+                .saturating_add(core::mem::size_of::<AiWorld>() as u32)
+                <= heap_budget
+        {
             self.ai = Some(AiWorld::boxed_with_budget(self.ai_budget, self.seed));
+        }
+        if (config.flags & WORLD_FLAG_HIERARCHY_ENABLED) != 0
+            && self.hierarchy.is_none()
+            && self
+                .estimated_heap_bytes()
+                .saturating_add(core::mem::size_of::<TransformHierarchy>() as u32)
+                <= heap_budget
+        {
+            self.hierarchy = Some(TransformHierarchy::boxed_new());
         }
 
         self.last_listener_pos = self.camera.curr_pos;
@@ -804,7 +880,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
     }
 
     /// Restarts the active Vertical Slice encounter cleanly with zero extra `.bss` bloat.
-    #[cfg(feature = "dim3")]
+    #[cfg(feature = "vertical-slice")]
     #[allow(clippy::too_many_arguments)]
     pub fn restart_slice(
         &mut self,
@@ -868,19 +944,6 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         self.slice = Some(slice_world);
     }
 
-    #[cfg(not(feature = "dim3"))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn restart_slice(
-        &mut self,
-        _aosoa: &mut AoSoAWorld,
-        _arena: &mut FrameBumpArena,
-        _audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
-        _slice_header: &mut SliceStateHeader,
-        _ui_state: &mut GameUiStateBuffer,
-        _event_buf: &mut GameEventBuffer,
-    ) {
-    }
-
     /// Headlessly executes `n` fixed 60 Hz ticks (used by `sim_step_ticks` for deterministic
     /// replay tests without triggering relaxed-SIMD presentation culling).
     #[allow(clippy::too_many_arguments)]
@@ -929,12 +992,14 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                     aosoa,
                     &mut self.physics,
                     &mut self.acoustics,
-                    self.nav.as_deref_mut(),
+                    &mut self.nav,
                     &mut self.ai,
                     self.ai_budget,
                     self.seed,
                     &self.cohort_ai_words,
                     self.anim.as_deref_mut(),
+                    &mut self.hierarchy,
+                    #[cfg(feature = "vertical-slice")]
                     self.slice.as_deref_mut(),
                     &mut self.camera,
                     &mut self.world_flags,
@@ -944,6 +1009,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                     self.tick_count,
                     &mut self.pending_slice_restart,
                 );
+                #[cfg(feature = "vertical-slice")]
                 if self.pending_slice_restart {
                     self.restart_slice(
                         aosoa,
@@ -953,6 +1019,10 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                         api.ui_state,
                         api.event_buf,
                     );
+                }
+                #[cfg(not(feature = "vertical-slice"))]
+                {
+                    self.pending_slice_restart = false;
                 }
             }
             self.step_fixed_60hz_tick_with_api(
@@ -1054,7 +1124,11 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         self.cohort_ai_words.fill(0);
         self.entities = None;
         self.anim = None;
-        self.slice = None;
+        self.hierarchy = None;
+        #[cfg(feature = "vertical-slice")]
+        {
+            self.slice = None;
+        }
         self.mode = GAME_WORLD_MODE_STRESS;
         self.world_flags =
             WORLD_FLAG_STRESS_DEMO | WORLD_FLAG_BUILTIN_PLAYER | WORLD_FLAG_BUILTIN_FIRE;
@@ -1281,12 +1355,14 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                 aosoa,
                 &mut self.physics,
                 &mut self.acoustics,
-                self.nav.as_deref_mut(),
+                &mut self.nav,
                 &mut self.ai,
                 self.ai_budget,
                 self.seed,
                 &self.cohort_ai_words,
                 self.anim.as_deref_mut(),
+                &mut self.hierarchy,
+                #[cfg(feature = "vertical-slice")]
                 self.slice.as_deref_mut(),
                 &mut self.camera,
                 &mut self.world_flags,
@@ -1296,6 +1372,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                 self.tick_count,
                 &mut self.pending_slice_restart,
             );
+            #[cfg(feature = "vertical-slice")]
             if self.pending_slice_restart {
                 self.restart_slice(
                     aosoa,
@@ -1305,6 +1382,10 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                     api.ui_state,
                     api.event_buf,
                 );
+            }
+            #[cfg(not(feature = "vertical-slice"))]
+            {
+                self.pending_slice_restart = false;
             }
         }
 
@@ -1383,6 +1464,11 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
 
         // Flush any remaining zero-tick voice stop events (e.g. dt==0 StopVoice tests)
         if steps_taken == 0 {
+            if let Some(h) = self.hierarchy.as_mut() {
+                if h.dirty {
+                    h.propagate(aosoa, arena, true);
+                }
+            }
             if let Some(ref mut api) = api_opt {
                 flush_collision_and_voice_events(
                     &mut self.physics,
@@ -1490,7 +1576,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             && self.camera.external_quat.is_none();
         if builtin_player {
             self.camera.step_fixed_stick_look(rx, ry, FIXED_DT_F32);
-            if self.slice.is_none() {
+            if !self.is_slice_active() {
                 self.camera
                     .step_fixed_locomotion(held_mask, lx, ly, FIXED_DT_F32);
             }
@@ -1515,8 +1601,8 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         let latched = self.pending_pressed_latch;
         self.pending_pressed_latch = 0;
 
-        // B2. Vertical Slice encounter step (`dim3` only)
-        #[cfg(feature = "dim3")]
+        // B2. Vertical Slice encounter step (`vertical-slice` only)
+        #[cfg(feature = "vertical-slice")]
         if let Some(slice) = self.slice.as_mut() {
             let yaw = self.camera.yaw_rad;
             let pitch = self.camera.pitch_rad;
@@ -1570,7 +1656,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             self.camera.prev_pos = Vec3::from_array(slice.player.prev_pos);
             self.camera.curr_pos = Vec3::from_array(slice.player.pos);
         }
-        #[cfg(not(feature = "dim3"))]
+        #[cfg(not(feature = "vertical-slice"))]
         {
             let _ = latched;
         }
@@ -1582,7 +1668,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         //     (When SliceWorld is active, SliceWorld::step_tick drives NavWorld & AiWorld in lockstep.)
         let mut nav_active = false;
         let mut ai_has_agents = false;
-        if self.slice.is_none() {
+        if !self.is_slice_active() {
             let focus_2d = [self.camera.curr_pos.x, self.camera.curr_pos.z];
             let (slice_cells, max_near, k_cand) = if let Some(ai) = self.ai.as_ref() {
                 (
@@ -1650,7 +1736,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         }
 
         // D2. Tier-B Strict IEEE-754 SIMD128 Crowd & Ballistic Integration (`40k` AoSoA entities)
-        if self.slice.is_none() {
+        if !self.is_slice_active() {
             let ai_integrates_empty = self.mode == GAME_WORLD_MODE_EMPTY && ai_has_agents;
             if !ai_integrates_empty {
                 if nav_active || ai_has_agents {
@@ -1659,6 +1745,12 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                     step_tier_b_entities_simd(aosoa, FIXED_DT_F32);
                 }
             }
+        }
+
+        // D2b. Flat Topological Parent-Child Hierarchy Propagation (`TransformHierarchy`)
+        //      Runs post Physics / Nav / AI / Tier-B and strictly pre-Culling (`prev <- curr`!).
+        if let Some(h) = self.hierarchy.as_mut() {
+            h.propagate(aosoa, arena, false);
         }
 
         // D3. Strict IEEE-754 4-Wide VAT Animation Phase Step
