@@ -1,4 +1,5 @@
 import { INPUT_STATUS_GAMEPAD_ACTIVE, InputAction } from '@gerry-engine/abi';
+import { KeybindRegistry } from './keybinds';
 import { INPUT_SOURCE_GAMEPAD, type InputTransport } from './transport';
 
 export interface GamepadButtonLike {
@@ -29,6 +30,7 @@ export interface GamepadLike {
 
 export interface GamepadPollerOptions {
   readonly transport: InputTransport;
+  readonly keybinds?: KeybindRegistry;
   readonly stickInnerDeadzone?: number;
   readonly stickOuterDeadzone?: number;
   readonly triggerInnerDeadzone?: number;
@@ -73,29 +75,15 @@ export function applyTriggerDeadzone(rawVal: number, inner = 0.05, outer = 0.98)
   return Math.min(1, (rawVal - inner) / span);
 }
 
-// W3C Standard Gamepad button index -> `InputActionId` table
-const W3C_BUTTON_TO_ACTION: ReadonlyArray<readonly [buttonIdx: number, actionId: number]> = [
-  [0, InputAction.Jump], // A / Cross
-  [1, InputAction.Crouch], // B / Circle
-  [2, InputAction.Reload], // X / Square
-  [3, InputAction.Interact], // Y / Triangle
-  [4, InputAction.Ability1], // LB / L1
-  [5, InputAction.Ability2], // RB / R1
-  [6, InputAction.SecondaryFire], // LT / L2 digital threshold
-  [7, InputAction.PrimaryFire], // RT / R2 digital threshold
-  [9, InputAction.PauseMenu], // Start / Options
-  [10, InputAction.Sprint], // L3
-  [11, InputAction.Melee], // R3
-  [12, InputAction.DpadUp],
-  [13, InputAction.DpadDown],
-  [14, InputAction.DpadLeft],
-  [15, InputAction.DpadRight],
-];
+const MAX_TRACKED_GAMEPAD_BUTTONS = 32;
+const STANDARD_GAMEPAD_BUTTON_COUNT = 16;
 
 /**
  * Main-Thread W3C Gamepad Poller (`navigator.getGamepads()` is `Window`-only).
  */
 export class GamepadPoller {
+  public readonly keybinds: KeybindRegistry;
+
   private readonly transport: InputTransport;
   private readonly stickInner: number;
   private readonly stickOuter: number;
@@ -107,11 +95,14 @@ export class GamepadPoller {
 
   private readonly scratchLeft: [number, number] = [0, 0];
   private readonly scratchRight: [number, number] = [0, 0];
-  private prevButtonMask = 0;
+  private readonly heldPadButtonAction = new Int16Array(MAX_TRACKED_GAMEPAD_BUTTONS).fill(-1);
+  private readonly padActionRefCount = new Uint8Array(64);
+  private pauseButtonsDownMask = 0;
   private activeGamepadIdx = -1;
 
   public constructor(options: GamepadPollerOptions) {
     this.transport = options.transport;
+    this.keybinds = options.keybinds ?? new KeybindRegistry();
     this.stickInner = options.stickInnerDeadzone ?? 0.12;
     this.stickOuter = options.stickOuterDeadzone ?? 0.95;
     this.triggerInner = options.triggerInnerDeadzone ?? 0.05;
@@ -145,6 +136,7 @@ export class GamepadPoller {
   public poll(uiCaptured = false, windowFocused = true): void {
     if (!windowFocused) {
       this.releaseAllGamepadButtons();
+      this.pauseButtonsDownMask = 0;
       this.transport.writeGamepadAxes(0, 0, 0, 0, 0, 0);
       return;
     }
@@ -170,6 +162,7 @@ export class GamepadPoller {
     if (!selected) {
       if (this.activeGamepadIdx !== -1) {
         this.releaseAllGamepadButtons();
+        this.pauseButtonsDownMask = 0;
         this.transport.writeGamepadAxes(0, 0, 0, 0, 0, 0);
         this.transport.updateStatusFlag(INPUT_STATUS_GAMEPAD_ACTIVE, false);
         this.activeGamepadIdx = -1;
@@ -180,30 +173,36 @@ export class GamepadPoller {
     if (this.activeGamepadIdx !== selected.index) {
       if (this.activeGamepadIdx !== -1) {
         this.releaseAllGamepadButtons();
+        this.pauseButtonsDownMask = 0;
       }
       this.activeGamepadIdx = selected.index;
       this.transport.setActiveGamepadIndex(selected.index);
       this.transport.updateStatusFlag(INPUT_STATUS_GAMEPAD_ACTIVE, true);
     }
 
+    const buttonCount = Math.min(
+      MAX_TRACKED_GAMEPAD_BUTTONS,
+      Math.max(STANDARD_GAMEPAD_BUTTON_COUNT, selected.buttons.length),
+    );
+
     if (uiCaptured) {
-      // Suppress gameplay axes & release any non-pause held buttons while still edge-detecting Start
+      // Suppress gameplay axes & release any non-pause held buttons while still edge-detecting PauseMenu
       this.releaseNonPauseButtons();
       this.transport.writeGamepadAxes(0, 0, 0, 0, 0, 0);
-      let nextMask = 0;
-      for (let i = 0; i < W3C_BUTTON_TO_ACTION.length; i++) {
-        const entry = W3C_BUTTON_TO_ACTION[i]!;
-        if (entry[1] !== InputAction.PauseMenu) continue;
-        const btn = selected.buttons[entry[0]];
+      let nextPauseMask = 0;
+      for (let btnIdx = 0; btnIdx < buttonCount; btnIdx++) {
+        const actionId = this.keybinds.resolveGamepadButton(btnIdx);
+        if (actionId !== InputAction.PauseMenu) continue;
+        const btn = selected.buttons[btnIdx];
         const isDown = Boolean(btn?.pressed);
-        const bit = 1 << i;
-        const wasDown = (this.prevButtonMask & bit) !== 0;
-        if (isDown) nextMask |= bit;
+        const bit = 1 << btnIdx;
+        const wasDown = (this.pauseButtonsDownMask & bit) !== 0;
+        if (isDown) nextPauseMask |= bit;
         if (isDown && !wasDown && this.onPauseToggleRequested) {
           this.onPauseToggleRequested();
         }
       }
-      this.prevButtonMask = nextMask;
+      this.pauseButtonsDownMask = nextPauseMask;
       return;
     }
 
@@ -235,35 +234,50 @@ export class GamepadPoller {
     this.transport.writeGamepadAxes(left[0], left[1], right[0], right[1], l2, r2);
 
     const ts = this.nowUs();
-    let currentMask = 0;
-    for (let i = 0; i < W3C_BUTTON_TO_ACTION.length; i++) {
-      const entry = W3C_BUTTON_TO_ACTION[i]!;
-      const btnIdx = entry[0];
-      const actionId = entry[1];
+    let nextPauseMask = 0;
+    for (let btnIdx = 0; btnIdx < buttonCount; btnIdx++) {
+      const actionId = this.keybinds.resolveGamepadButton(btnIdx);
       const btn = selected.buttons[btnIdx];
       // Single canonical 0.45 analog trigger threshold for L2/R2 (removes `btn.pressed ||` so
       // low-travel browser digital thresholds ~0.10-0.25 never double-fire against Wasm simulation).
       const isDown = Boolean(
         btn && (btnIdx === 6 ? l2 > 0.45 : btnIdx === 7 ? r2 > 0.45 : btn.pressed),
       );
-      const bit = 1 << i;
-      const wasDown = (this.prevButtonMask & bit) !== 0;
-      if (isDown) currentMask |= bit;
+      const prevAction = this.heldPadButtonAction[btnIdx]!;
 
       if (actionId === InputAction.PauseMenu && this.onPauseToggleRequested) {
-        if (isDown && !wasDown) {
+        if (prevAction !== -1) {
+          this.releaseButtonSlot(btnIdx, prevAction, ts);
+        }
+        const bit = 1 << btnIdx;
+        const wasPauseDown = (this.pauseButtonsDownMask & bit) !== 0;
+        if (isDown) nextPauseMask |= bit;
+        if (isDown && !wasPauseDown) {
           this.onPauseToggleRequested();
         }
         continue;
       }
 
-      if (isDown && !wasDown) {
-        this.transport.pressAction(actionId, ts, INPUT_SOURCE_GAMEPAD);
-      } else if (!isDown && wasDown) {
-        this.transport.releaseAction(actionId, ts, INPUT_SOURCE_GAMEPAD);
+      if (prevAction !== -1 && (!isDown || actionId !== prevAction)) {
+        this.releaseButtonSlot(btnIdx, prevAction, ts);
+      }
+
+      if (
+        isDown &&
+        actionId !== undefined &&
+        actionId >= 0 &&
+        actionId < 64 &&
+        this.heldPadButtonAction[btnIdx] === -1
+      ) {
+        this.heldPadButtonAction[btnIdx] = actionId;
+        const prevCount = this.padActionRefCount[actionId] ?? 0;
+        this.padActionRefCount[actionId] = Math.min(255, prevCount + 1);
+        if (prevCount === 0) {
+          this.transport.pressAction(actionId, ts, INPUT_SOURCE_GAMEPAD);
+        }
       }
     }
-    this.prevButtonMask = currentMask;
+    this.pauseButtonsDownMask = nextPauseMask;
   }
 
   /**
@@ -303,26 +317,31 @@ export class GamepadPoller {
     }
   }
 
+  private releaseButtonSlot(btnIdx: number, actionId: number, ts: number): void {
+    this.heldPadButtonAction[btnIdx] = -1;
+    const prevCount = this.padActionRefCount[actionId] ?? 0;
+    const nextCount = prevCount > 0 ? prevCount - 1 : 0;
+    this.padActionRefCount[actionId] = nextCount;
+    if (nextCount === 0) {
+      this.transport.releaseAction(actionId, ts, INPUT_SOURCE_GAMEPAD);
+    }
+  }
+
   private releaseNonPauseButtons(): void {
-    if (this.prevButtonMask === 0) return;
     const ts = this.nowUs();
-    for (let i = 0; i < W3C_BUTTON_TO_ACTION.length; i++) {
-      const actionId = W3C_BUTTON_TO_ACTION[i]![1];
-      if (actionId === InputAction.PauseMenu) continue;
-      if ((this.prevButtonMask & (1 << i)) !== 0) {
-        this.transport.releaseAction(actionId, ts, INPUT_SOURCE_GAMEPAD);
-      }
+    for (let btnIdx = 0; btnIdx < MAX_TRACKED_GAMEPAD_BUTTONS; btnIdx++) {
+      const actionId = this.heldPadButtonAction[btnIdx]!;
+      if (actionId === -1 || actionId === InputAction.PauseMenu) continue;
+      this.releaseButtonSlot(btnIdx, actionId, ts);
     }
   }
 
   private releaseAllGamepadButtons(): void {
-    if (this.prevButtonMask === 0) return;
     const ts = this.nowUs();
-    for (let i = 0; i < W3C_BUTTON_TO_ACTION.length; i++) {
-      if ((this.prevButtonMask & (1 << i)) !== 0) {
-        this.transport.releaseAction(W3C_BUTTON_TO_ACTION[i]![1], ts, INPUT_SOURCE_GAMEPAD);
-      }
+    for (let btnIdx = 0; btnIdx < MAX_TRACKED_GAMEPAD_BUTTONS; btnIdx++) {
+      const actionId = this.heldPadButtonAction[btnIdx]!;
+      if (actionId === -1) continue;
+      this.releaseButtonSlot(btnIdx, actionId, ts);
     }
-    this.prevButtonMask = 0;
   }
 }

@@ -254,7 +254,7 @@ describe('Vertical Slice UI Components (@gerry-engine/ui-layer)', () => {
     endCard.dispose();
   });
 
-  it('wires TouchControls to TouchInputController with zero inline styles', () => {
+  it('wires TouchControls with setPointerCapture drag-out recovery, custom buttons, and zero inline styles', () => {
     const mountNode = document.createElement('div');
     document.body.appendChild(mountNode);
 
@@ -289,26 +289,162 @@ describe('Vertical Slice UI Components (@gerry-engine/ui-layer)', () => {
       transport.drainIntoWasm(drained, 0);
       return new Uint32Array(drained)[0]!;
     };
+    const readHeldHi = (): number => {
+      transport.drainIntoWasm(drained, 0);
+      return new Uint32Array(drained)[1]!;
+    };
 
     fireBtn.dispatchEvent(makePtrEvent('pointerdown', 11, 200, 200));
     expect((readHeldLo() & (1 << InputAction.PrimaryFire)) !== 0).toBe(true);
     fireBtn.dispatchEvent(makePtrEvent('pointerup', 11, 200, 200));
     expect((readHeldLo() & (1 << InputAction.PrimaryFire)) !== 0).toBe(false);
 
+    // Stick pad pointer capture + drag-out + pointerup / pointercancel recovery
     const stickPad = mountNode.querySelector<HTMLElement>('[data-touch-zone="stick"]')!;
+    const lookZone = mountNode.querySelector<HTMLElement>('[data-touch-zone="look"]')!;
+    const stickSetCap = vi.fn();
+    const stickRelCap = vi.fn();
+    const lookSetCap = vi.fn();
+    const lookRelCap = vi.fn();
+    stickPad.setPointerCapture = stickSetCap;
+    stickPad.releasePointerCapture = stickRelCap;
+    lookZone.setPointerCapture = lookSetCap;
+    lookZone.releasePointerCapture = lookRelCap;
+
     stickPad.getBoundingClientRect = () =>
       ({ left: 0, top: 0, width: 120, height: 120, right: 120, bottom: 120, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
     stickPad.dispatchEvent(makePtrEvent('pointerdown', 12, 60, 60));
-    stickPad.dispatchEvent(makePtrEvent('pointermove', 12, 110, 10));
+    expect(stickSetCap).toHaveBeenCalledWith(12);
+    // Drag far outside stickPad bounds (x=400, y=-200) -> clamped vector stays active, then pointerup releases cleanly
+    stickPad.dispatchEvent(makePtrEvent('pointermove', 12, 400, -200));
     const [lx, ly] = touchController.stickAxes;
     expect(lx).toBeGreaterThan(0.5);
     expect(ly).toBeLessThan(-0.5);
-    stickPad.dispatchEvent(makePtrEvent('pointerup', 12, 110, 10));
+    stickPad.dispatchEvent(makePtrEvent('pointerup', 12, 400, -200));
+    expect(stickRelCap).toHaveBeenCalledWith(12);
+    expect(touchController.stickAxes).toEqual([0, 0]);
+    expect(mountNode.querySelector('.ge-touch-stick-thumb')?.getAttribute('data-sx')).toBe('0');
+    expect(mountNode.querySelector('.ge-touch-stick-thumb')?.getAttribute('data-sy')).toBe('0');
+
+    // Stick pointercancel & throwing pointer capture (synthetic jsdom/Playwright safety) never throw or stick
+    stickPad.setPointerCapture = () => {
+      throw new DOMException('InvalidPointerId', 'NotFoundError');
+    };
+    stickPad.releasePointerCapture = () => {
+      throw new DOMException('InvalidPointerId', 'NotFoundError');
+    };
+    expect(() => stickPad.dispatchEvent(makePtrEvent('pointerdown', 13, 60, 60))).not.toThrow();
+    stickPad.dispatchEvent(makePtrEvent('pointermove', 13, 110, 60));
+    expect(touchController.stickAxes[0]).toBeGreaterThan(0.5);
+    expect(() => stickPad.dispatchEvent(makePtrEvent('pointercancel', 13, 500, 500))).not.toThrow();
+    expect(touchController.stickAxes).toEqual([0, 0]);
+
+    // Look zone pointer capture + drag-out release + lostpointercapture
+    lookZone.dispatchEvent(makePtrEvent('pointerdown', 14, 700, 300));
+    expect(lookSetCap).toHaveBeenCalledWith(14);
+    lookZone.dispatchEvent(makePtrEvent('pointermove', 14, 720, 290));
+    lookZone.dispatchEvent(makePtrEvent('pointercancel', 14, -50, -50));
+    expect(lookRelCap).toHaveBeenCalledWith(14);
+    const lookSnap = transport.drainToSnapshot();
+    expect(lookSnap.mouseDxPx).toBeGreaterThan(0);
+
+    // Subsequent look move after release must NOT emit residual deltas
+    lookZone.dispatchEvent(makePtrEvent('pointermove', 14, 800, 300));
+    expect(transport.drainToSnapshot().mouseDxPx).toBe(0);
 
     touchUi.setVisible(false);
     expect(touchUi.isVisible()).toBe(false);
     assertZeroInlineStyles(mountNode);
     touchUi.dispose();
+
+    // Custom configurable TouchControls buttons (e.g., Foundry Breach / custom InputActionId >= 22)
+    const customMount = document.createElement('div');
+    document.body.appendChild(customMount);
+    const customTossId = 22;
+    const customDashId = 35; // bit 3 in high u32 word (35 - 32 = 3)
+    const customUi = new TouchControls({
+      mountNode: customMount,
+      controller: touchController,
+      initialVisible: true,
+      buttons: [
+        { trigger: customTossId, label: 'TOSS', primary: true },
+        { trigger: customDashId, label: 'BLINK' },
+      ],
+    });
+
+    expect(customUi.getTriggerButton('PrimaryFire')).toBeUndefined();
+    expect(customUi.getTriggerButton('Ability1')).toBeUndefined();
+    expect(customUi.getTriggerButton('PauseMenu')).toBeDefined();
+    const tossBtn = customUi.getTriggerButton(customTossId)!;
+    const blinkBtn = customUi.getTriggerButton(customDashId)!;
+    expect(tossBtn.textContent).toBe('TOSS');
+    expect(tossBtn.classList.contains('ge-touch-btn--fire')).toBe(true);
+    expect(blinkBtn.textContent).toBe('BLINK');
+    expect(blinkBtn.classList.contains('ge-touch-btn--fire')).toBe(false);
+
+    tossBtn.dispatchEvent(makePtrEvent('pointerdown', 21, 100, 100));
+    blinkBtn.dispatchEvent(makePtrEvent('pointerdown', 22, 120, 100));
+    expect((readHeldLo() & (1 << customTossId)) !== 0).toBe(true);
+    expect((readHeldHi() & (1 << (customDashId - 32))) !== 0).toBe(true);
+
+    tossBtn.dispatchEvent(makePtrEvent('pointerup', 21, 100, 100));
+    blinkBtn.dispatchEvent(makePtrEvent('pointerup', 22, 120, 100));
+    expect((readHeldLo() & (1 << customTossId)) !== 0).toBe(false);
+    expect((readHeldHi() & (1 << (customDashId - 32))) !== 0).toBe(false);
+
+    assertZeroInlineStyles(customMount);
+    customUi.dispose();
+  });
+
+  it('strips legacy ?mode=slice controls from default EngineUiOverlay while rendering provided or showSliceControls controls', () => {
+    const defaultMount = document.createElement('div');
+    document.body.appendChild(defaultMount);
+    const keybinds = new KeybindRegistry();
+
+    const defaultOverlay = new EngineUiOverlay({
+      mountNode: defaultMount,
+      keybinds,
+    });
+    expect(defaultMount.querySelector('button[data-action="restart"]')).toBeNull();
+    expect(defaultMount.querySelector('select[data-setting="difficulty"]')).toBeNull();
+    expect(defaultMount.querySelector('input[data-setting="reduce-effects"]')).toBeNull();
+    expect(defaultMount.querySelector('input[data-setting="auto-fire"]')).toBeNull();
+    expect(defaultMount.querySelector('input[data-setting="aim-assist"]')).toBeNull();
+    expect(defaultMount.querySelector('select[data-setting="caption-scale"]')).toBeNull();
+    expect(defaultMount.querySelector('.ge-a11y-grid')).toBeNull();
+    expect(defaultMount.querySelector('button[data-action="resume"]')).not.toBeNull();
+    assertZeroInlineStyles(defaultMount);
+    defaultOverlay.dispose();
+
+    // showSliceControls: true renders all slice controls even without handlers
+    const sliceMount = document.createElement('div');
+    document.body.appendChild(sliceMount);
+    const sliceOverlay = new EngineUiOverlay({
+      mountNode: sliceMount,
+      keybinds,
+      showSliceControls: true,
+    });
+    expect(sliceMount.querySelector('button[data-action="restart"]')).not.toBeNull();
+    expect(sliceMount.querySelector('select[data-setting="difficulty"]')).not.toBeNull();
+    expect(sliceMount.querySelector('input[data-setting="reduce-effects"]')).not.toBeNull();
+    expect(sliceMount.querySelector('input[data-setting="auto-fire"]')).not.toBeNull();
+    expect(sliceMount.querySelector('input[data-setting="aim-assist"]')).not.toBeNull();
+    expect(sliceMount.querySelector('select[data-setting="caption-scale"]')).not.toBeNull();
+    sliceOverlay.dispose();
+
+    // Partial handler opt-in renders ONLY the matching control
+    const partialMount = document.createElement('div');
+    document.body.appendChild(partialMount);
+    const partialOverlay = new EngineUiOverlay({
+      mountNode: partialMount,
+      keybinds,
+      onReduceEffectsChange: () => {},
+    });
+    expect(partialMount.querySelector('button[data-action="restart"]')).toBeNull();
+    expect(partialMount.querySelector('select[data-setting="difficulty"]')).toBeNull();
+    expect(partialMount.querySelector('input[data-setting="reduce-effects"]')).not.toBeNull();
+    expect(partialMount.querySelector('input[data-setting="auto-fire"]')).toBeNull();
+    partialOverlay.dispose();
   });
 
   it('exposes Pause menu Restart, Difficulty, and Accessibility controls on EngineUiOverlay', () => {

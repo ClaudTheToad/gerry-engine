@@ -1,12 +1,53 @@
-import type { TouchInputController, TouchTriggerName } from '@gerry-engine/platform-input';
+import { InputAction, type InputActionId } from '@gerry-engine/abi';
+import {
+  TOUCH_TRIGGER_ACTIONS,
+  type TouchInputController,
+  type TouchTriggerName,
+} from '@gerry-engine/platform-input';
 import { SLICE_STRINGS } from './slice-strings';
 import { acquireSharedStyles, releaseSharedStyles } from './style-manager';
+
+export interface TouchControlButtonConfig {
+  readonly trigger: TouchTriggerName | InputActionId;
+  readonly label: string;
+  readonly primary?: boolean;
+}
 
 export interface TouchControlsOptions {
   readonly mountNode: HTMLElement;
   readonly controller: TouchInputController;
   readonly initialVisible?: boolean;
   readonly cspNonce?: string;
+  readonly buttons?: ReadonlyArray<TouchControlButtonConfig>;
+  readonly showPauseButton?: boolean;
+  readonly pauseLabel?: string;
+}
+
+const DEFAULT_ACTION_BUTTONS: readonly TouchControlButtonConfig[] = [
+  { trigger: 'Ability1', label: SLICE_STRINGS.touch.pulse },
+  { trigger: 'PrimaryFire', label: SLICE_STRINGS.touch.fire, primary: true },
+  { trigger: 'Ability2', label: SLICE_STRINGS.touch.dash },
+  { trigger: 'Interact', label: SLICE_STRINGS.touch.interact },
+];
+
+function resolveActionId(trigger: TouchTriggerName | InputActionId): InputActionId {
+  return typeof trigger === 'number' ? trigger : TOUCH_TRIGGER_ACTIONS[trigger];
+}
+
+function trySetPointerCapture(el: HTMLElement, pointerId: number): void {
+  try {
+    el.setPointerCapture?.(pointerId);
+  } catch {
+    // Guard against synthetic jsdom / Playwright events lacking an active native pointer
+  }
+}
+
+function tryReleasePointerCapture(el: HTMLElement, pointerId: number): void {
+  try {
+    el.releasePointerCapture?.(pointerId);
+  } catch {
+    // Guard against InvalidPointerId / synthetic event errors
+  }
 }
 
 function quantizeStickAxis(val: number): string {
@@ -19,9 +60,9 @@ function quantizeStickAxis(val: number): string {
 
 /**
  * Virtual mobile touch overlay (`>= 48px` targets, zero inline styles, `contain: strict`):
- * - Left virtual stick pad -> `controller.startStick/moveStick/endStick`
- * - Right-half drag-look zone -> `controller.startLook/moveLook/endLook`
- * - Action triggers -> `PrimaryFire`, `Ability1`, `Ability2`, `Interact`, `PauseMenu`
+ * - Left virtual stick pad -> `controller.startStick/moveStick/endStick` (with `setPointerCapture`)
+ * - Right-half drag-look zone -> `controller.startLook/moveLook/endLook` (with `setPointerCapture`)
+ * - Configurable action triggers -> custom `InputActionId`s or default `PrimaryFire`/`Ability1`/`Ability2`/`Interact`/`PauseMenu`
  */
 export class TouchControls {
   private readonly doc: Document;
@@ -30,7 +71,8 @@ export class TouchControls {
   private readonly stickPad: HTMLDivElement;
   private readonly stickThumb: HTMLDivElement;
   private readonly lookZone: HTMLDivElement;
-  private readonly buttons = new Map<TouchTriggerName, HTMLButtonElement>();
+  private readonly buttons = new Map<TouchTriggerName | InputActionId, HTMLButtonElement>();
+  private readonly buttonsByActionId = new Map<InputActionId, HTMLButtonElement>();
   private readonly cleanupHandlers: Array<() => void> = [];
 
   private visible: boolean;
@@ -55,6 +97,7 @@ export class TouchControls {
 
     const onLookDown = (e: PointerEvent): void => {
       e.preventDefault();
+      trySetPointerCapture(this.lookZone, e.pointerId);
       this.controller.startLook(e.pointerId, e.clientX, e.clientY);
     };
     const onLookMove = (e: PointerEvent): void => {
@@ -62,17 +105,23 @@ export class TouchControls {
       this.controller.moveLook(e.pointerId, e.clientX, e.clientY, e.timeStamp);
     };
     const onLookUp = (e: PointerEvent): void => {
+      tryReleasePointerCapture(this.lookZone, e.pointerId);
+      this.controller.endLook(e.pointerId);
+    };
+    const onLookLostCapture = (e: PointerEvent): void => {
       this.controller.endLook(e.pointerId);
     };
     this.lookZone.addEventListener('pointerdown', onLookDown);
     this.lookZone.addEventListener('pointermove', onLookMove);
     this.lookZone.addEventListener('pointerup', onLookUp);
     this.lookZone.addEventListener('pointercancel', onLookUp);
+    this.lookZone.addEventListener('lostpointercapture', onLookLostCapture);
     this.cleanupHandlers.push(() => {
       this.lookZone.removeEventListener('pointerdown', onLookDown);
       this.lookZone.removeEventListener('pointermove', onLookMove);
       this.lookZone.removeEventListener('pointerup', onLookUp);
       this.lookZone.removeEventListener('pointercancel', onLookUp);
+      this.lookZone.removeEventListener('lostpointercapture', onLookLostCapture);
     });
 
     // Left virtual stick pad
@@ -90,6 +139,7 @@ export class TouchControls {
 
     const onStickDown = (e: PointerEvent): void => {
       e.preventDefault();
+      trySetPointerCapture(this.stickPad, e.pointerId);
       const rect = this.stickPad.getBoundingClientRect();
       const cx = rect.width > 0 ? rect.left + rect.width * 0.5 : e.clientX;
       const cy = rect.height > 0 ? rect.top + rect.height * 0.5 : e.clientY;
@@ -102,6 +152,11 @@ export class TouchControls {
       this.syncThumbVisual();
     };
     const onStickEnd = (e: PointerEvent): void => {
+      tryReleasePointerCapture(this.stickPad, e.pointerId);
+      this.controller.endStick(e.pointerId);
+      this.syncThumbVisual();
+    };
+    const onStickLostCapture = (e: PointerEvent): void => {
       this.controller.endStick(e.pointerId);
       this.syncThumbVisual();
     };
@@ -109,57 +164,94 @@ export class TouchControls {
     this.stickPad.addEventListener('pointermove', onStickMove);
     this.stickPad.addEventListener('pointerup', onStickEnd);
     this.stickPad.addEventListener('pointercancel', onStickEnd);
+    this.stickPad.addEventListener('lostpointercapture', onStickLostCapture);
     this.cleanupHandlers.push(() => {
       this.stickPad.removeEventListener('pointerdown', onStickDown);
       this.stickPad.removeEventListener('pointermove', onStickMove);
       this.stickPad.removeEventListener('pointerup', onStickEnd);
       this.stickPad.removeEventListener('pointercancel', onStickEnd);
+      this.stickPad.removeEventListener('lostpointercapture', onStickLostCapture);
     });
+
+    const removeStickVisualListener = this.controller.addStickVisualListener((_nx, _ny, active) => {
+      if (!active) {
+        this.stickThumb.setAttribute('data-sx', '0');
+        this.stickThumb.setAttribute('data-sy', '0');
+      }
+    });
+    this.cleanupHandlers.push(removeStickVisualListener);
 
     // Action buttons grid
     const actionsCluster = this.doc.createElement('div');
     actionsCluster.className = 'ge-touch-actions';
 
     const makeTriggerBtn = (
-      trigger: TouchTriggerName,
+      trigger: TouchTriggerName | InputActionId,
       label: string,
       extraClass = '',
     ): HTMLButtonElement => {
       const btn = this.doc.createElement('button');
       btn.type = 'button';
       btn.className = extraClass ? `ge-touch-btn ${extraClass}` : 'ge-touch-btn';
-      btn.setAttribute('data-touch-trigger', trigger);
+      btn.setAttribute('data-touch-trigger', String(trigger));
       btn.setAttribute('aria-label', label);
       btn.textContent = label;
 
       const onDown = (e: PointerEvent): void => {
         e.preventDefault();
+        trySetPointerCapture(btn, e.pointerId);
         this.controller.pressTrigger(trigger, e.pointerId, e.timeStamp);
       };
       const onUp = (e: PointerEvent): void => {
         e.preventDefault();
+        tryReleasePointerCapture(btn, e.pointerId);
+        this.controller.releaseTrigger(trigger, e.pointerId, e.timeStamp);
+      };
+      const onLostCapture = (e: PointerEvent): void => {
         this.controller.releaseTrigger(trigger, e.pointerId, e.timeStamp);
       };
       btn.addEventListener('pointerdown', onDown);
       btn.addEventListener('pointerup', onUp);
       btn.addEventListener('pointercancel', onUp);
+      btn.addEventListener('lostpointercapture', onLostCapture);
       this.cleanupHandlers.push(() => {
         btn.removeEventListener('pointerdown', onDown);
         btn.removeEventListener('pointerup', onUp);
         btn.removeEventListener('pointercancel', onUp);
+        btn.removeEventListener('lostpointercapture', onLostCapture);
       });
       this.buttons.set(trigger, btn);
+      this.buttonsByActionId.set(resolveActionId(trigger), btn);
       return btn;
     };
 
-    const fireBtn = makeTriggerBtn('PrimaryFire', SLICE_STRINGS.touch.fire, 'ge-touch-btn--fire');
-    const pulseBtn = makeTriggerBtn('Ability1', SLICE_STRINGS.touch.pulse);
-    const dashBtn = makeTriggerBtn('Ability2', SLICE_STRINGS.touch.dash);
-    const interactBtn = makeTriggerBtn('Interact', SLICE_STRINGS.touch.interact);
-    const pauseBtn = makeTriggerBtn('PauseMenu', SLICE_STRINGS.touch.pause, 'ge-touch-btn--pause');
+    const buttonConfigs = options.buttons ?? DEFAULT_ACTION_BUTTONS;
+    let customPauseBtn: HTMLButtonElement | null = null;
+    for (const cfg of buttonConfigs) {
+      const actionId = resolveActionId(cfg.trigger);
+      if (actionId === InputAction.PauseMenu) {
+        customPauseBtn = makeTriggerBtn(cfg.trigger, cfg.label, 'ge-touch-btn--pause');
+        continue;
+      }
+      const btn = makeTriggerBtn(
+        cfg.trigger,
+        cfg.label,
+        cfg.primary ? 'ge-touch-btn--fire' : '',
+      );
+      actionsCluster.appendChild(btn);
+    }
 
-    actionsCluster.append(pulseBtn, fireBtn, dashBtn, interactBtn);
-    this.container.append(this.lookZone, this.stickPad, actionsCluster, pauseBtn);
+    this.container.append(this.lookZone, this.stickPad, actionsCluster);
+    if (customPauseBtn) {
+      this.container.appendChild(customPauseBtn);
+    } else if (options.showPauseButton !== false) {
+      const pauseBtn = makeTriggerBtn(
+        'PauseMenu',
+        options.pauseLabel ?? SLICE_STRINGS.touch.pause,
+        'ge-touch-btn--pause',
+      );
+      this.container.appendChild(pauseBtn);
+    }
     options.mountNode.appendChild(this.container);
   }
 
@@ -183,8 +275,10 @@ export class TouchControls {
     }
   }
 
-  public getTriggerButton(trigger: TouchTriggerName): HTMLButtonElement | undefined {
-    return this.buttons.get(trigger);
+  public getTriggerButton(
+    trigger: TouchTriggerName | InputActionId,
+  ): HTMLButtonElement | undefined {
+    return this.buttons.get(trigger) ?? this.buttonsByActionId.get(resolveActionId(trigger));
   }
 
   public dispose(): void {
