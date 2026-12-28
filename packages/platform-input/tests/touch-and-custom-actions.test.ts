@@ -215,6 +215,39 @@ describe('Platform Input — Custom Action Registry (22..63), Mouse/Pad Bindings
     touch.setUiInputCaptured(false);
     expect(touch.isUiInputCaptured()).toBe(false);
     void snap;
+
+    // Tracked pointer releaseTrigger(pointerId >= 0) is strictly idempotent:
+    // two pointers sharing an actionId + duplicate release on pointer 10 (e.g. pointerup + lostpointercapture)
+    // must NOT double-decrement refcount or emit spurious releaseAction.
+    const sharedActionId = 25;
+    const sharedBit = 1n << BigInt(sharedActionId);
+    touch.pressTrigger(sharedActionId, 10, 100);
+    touch.pressTrigger(sharedActionId, 11, 101);
+    snap = transport.drainToSnapshot();
+    expect((snap.buttonsHeld & sharedBit) !== 0n).toBe(true);
+
+    touch.releaseTrigger(sharedActionId, 10, 102);
+    touch.releaseTrigger(sharedActionId, 10, 103); // duplicate release for pointerId 10
+    snap = transport.drainToSnapshot();
+    expect((snap.buttonsHeld & sharedBit) !== 0n).toBe(true);
+    expect((snap.buttonsReleasedLatch & sharedBit) !== 0n).toBe(false);
+
+    touch.releaseTrigger(sharedActionId, 11, 104);
+    snap = transport.drainToSnapshot();
+    expect((snap.buttonsHeld & sharedBit) !== 0n).toBe(false);
+    expect((snap.buttonsReleasedLatch & sharedBit) !== 0n).toBe(true);
+
+    // Duplicate release after full release emits zero extra release latches
+    touch.releaseTrigger(sharedActionId, 11, 105);
+    snap = transport.drainToSnapshot();
+    expect((snap.buttonsReleasedLatch & sharedBit) !== 0n).toBe(false);
+
+    // Press + release while uiCaptured === true with pointerId >= 0 is a clean no-op
+    touch.setUiInputCaptured(true);
+    touch.pressTrigger(sharedActionId, 12, 106);
+    touch.releaseTrigger(sharedActionId, 12, 107);
+    snap = transport.drainToSnapshot();
+    expect((snap.buttonsReleasedLatch & sharedBit) !== 0n).toBe(false);
   });
 
   it('drives virtual left stick (writeGamepadAxes), right-half drag-look (addMouseDelta), and multi-touch action triggers', () => {

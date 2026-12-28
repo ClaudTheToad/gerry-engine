@@ -394,6 +394,50 @@ describe('Vertical Slice UI Components (@gerry-engine/ui-layer)', () => {
 
     assertZeroInlineStyles(customMount);
     customUi.dispose();
+
+    // Two-button shared-actionId + lostpointercapture-after-pointerup regression test
+    const sharedMount = document.createElement('div');
+    document.body.appendChild(sharedMount);
+    const sharedActionId = 26;
+    const sharedUi = new TouchControls({
+      mountNode: sharedMount,
+      controller: touchController,
+      initialVisible: true,
+      buttons: [
+        { trigger: sharedActionId, label: 'BTN A', primary: true },
+        { trigger: sharedActionId, label: 'BTN B' },
+      ],
+    });
+    const [btnA, btnB] = Array.from(
+      sharedMount.querySelectorAll<HTMLButtonElement>(`[data-touch-trigger="${sharedActionId}"]`),
+    );
+    expect(btnA).toBeDefined();
+    expect(btnB).toBeDefined();
+
+    btnA!.dispatchEvent(makePtrEvent('pointerdown', 31, 100, 100));
+    btnB!.dispatchEvent(makePtrEvent('pointerdown', 32, 150, 100));
+    transport.drainToSnapshot();
+
+    // pointerup followed by lostpointercapture on btnA must decrement refcount ONCE, keeping sharedActionId held via btnB
+    btnA!.dispatchEvent(makePtrEvent('pointerup', 31, 100, 100));
+    btnA!.dispatchEvent(makePtrEvent('lostpointercapture', 31, 100, 100));
+    let sharedSnap = transport.drainToSnapshot();
+    const sharedMask = 1n << BigInt(sharedActionId);
+    expect((sharedSnap.buttonsHeld & sharedMask) !== 0n).toBe(true);
+    expect((sharedSnap.buttonsReleasedLatch & sharedMask) !== 0n).toBe(false);
+
+    // Releasing btnB + lostpointercapture releases sharedActionId cleanly once
+    btnB!.dispatchEvent(makePtrEvent('pointerup', 32, 150, 100));
+    sharedSnap = transport.drainToSnapshot();
+    expect((sharedSnap.buttonsHeld & sharedMask) !== 0n).toBe(false);
+    expect((sharedSnap.buttonsReleasedLatch & sharedMask) !== 0n).toBe(true);
+
+    btnB!.dispatchEvent(makePtrEvent('lostpointercapture', 32, 150, 100));
+    sharedSnap = transport.drainToSnapshot();
+    expect((sharedSnap.buttonsReleasedLatch & sharedMask) !== 0n).toBe(false);
+
+    assertZeroInlineStyles(sharedMount);
+    sharedUi.dispose();
   });
 
   it('strips legacy ?mode=slice controls from default EngineUiOverlay while rendering provided or showSliceControls controls', () => {

@@ -371,7 +371,7 @@ export class TouchInputController {
     pointerId = -1,
     timeStampMs?: number,
   ): void {
-    if (pointerId >= 0 && this.activeTriggerPointers.has(pointerId)) {
+    if (pointerId >= 0) {
       this.releaseTriggerPointer(pointerId, timeStampMs);
       return;
     }
