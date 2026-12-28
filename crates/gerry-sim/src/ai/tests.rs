@@ -33,7 +33,10 @@ fn ai_world_footprint_within_2_6_mib_budget() {
     let ai = AiWorld::boxed_new();
     assert_eq!(ai.info().magic, AI_INFO_MAGIC);
     assert!(ai.rich.used_count() == 0);
-    println!("Box<AiWorld> size_of = {sz} bytes ({:.2} MiB)", sz as f64 / (1024.0 * 1024.0));
+    println!(
+        "Box<AiWorld> size_of = {sz} bytes ({:.2} MiB)",
+        sz as f64 / (1024.0 * 1024.0)
+    );
 }
 
 #[test]
@@ -389,7 +392,16 @@ fn crowd_fsm_noise_and_state_hash_consistency() {
     );
     assert_eq!(ai.hot.state[0], 0);
 
-    assert!(ai.emit_noise(GAME_NONE_ENTITY, 2, [6.0, 0.5, 0.0], 18.0, 3, 1, None, &aosoa));
+    assert!(ai.emit_noise(
+        GAME_NONE_ENTITY,
+        2,
+        [6.0, 0.5, 0.0],
+        18.0,
+        3,
+        1,
+        None,
+        &aosoa
+    ));
     ai.step_tick(
         &scene,
         None,

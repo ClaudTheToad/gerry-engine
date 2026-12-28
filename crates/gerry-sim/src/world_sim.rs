@@ -21,8 +21,8 @@ use crate::simd_kernels::{
 };
 use crate::slice::SliceWorld;
 use crate::static_scene::StaticScene;
-#[cfg(feature = "dim3")]
-use gerry_abi::{WORLD_FLAG_AI_ENABLED, WORLD_FLAG_BUILTIN_SLICE};
+#[cfg(not(feature = "dim3"))]
+use gerry_abi::WORLD_FLAG_AI_ENABLED;
 use gerry_abi::{
     AiBudgetConfig, AudioCommandPacket, DynamicShapeSpec, GameCommandBuffer, GameEventBuffer,
     GameUiStateBuffer, InputFrameState, RenderAnimHeader, RenderBucketDescriptor,
@@ -36,8 +36,8 @@ use gerry_abi::{
     RENDER_MAX_INSTANCES, STATIC_SCENE_BOX_COUNT, WORLD_FLAG_BUILTIN_FIRE,
     WORLD_FLAG_BUILTIN_PLAYER, WORLD_FLAG_NAV_ENABLED, WORLD_FLAG_STRESS_DEMO,
 };
-#[cfg(not(feature = "dim3"))]
-use gerry_abi::WORLD_FLAG_AI_ENABLED;
+#[cfg(feature = "dim3")]
+use gerry_abi::{WORLD_FLAG_AI_ENABLED, WORLD_FLAG_BUILTIN_SLICE};
 use glam::{Quat, Vec3};
 
 /// Exact 50,000 dynamic entities (`10,000` Tier-A Rapier bodies + `40,000` Tier-B SIMD AoSoA).

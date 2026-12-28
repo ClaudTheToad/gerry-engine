@@ -2555,7 +2555,9 @@ mod nav_simd_i32 {
 
     #[inline(always)]
     pub unsafe fn load_u8_zero_ext(ptr: *const u8) -> I32x4 {
-        unsafe { u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(v128_load32_zero(ptr as *const u32))) }
+        unsafe {
+            u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(v128_load32_zero(ptr as *const u32)))
+        }
     }
 
     #[inline(always)]
@@ -2703,10 +2705,26 @@ mod nav_simd_i32 {
     #[inline(always)]
     pub fn bitselect(mask: I32x4, if_true: I32x4, if_false: I32x4) -> I32x4 {
         [
-            if mask[0] != 0 { if_true[0] } else { if_false[0] },
-            if mask[1] != 0 { if_true[1] } else { if_false[1] },
-            if mask[2] != 0 { if_true[2] } else { if_false[2] },
-            if mask[3] != 0 { if_true[3] } else { if_false[3] },
+            if mask[0] != 0 {
+                if_true[0]
+            } else {
+                if_false[0]
+            },
+            if mask[1] != 0 {
+                if_true[1]
+            } else {
+                if_false[1]
+            },
+            if mask[2] != 0 {
+                if_true[2]
+            } else {
+                if_false[2]
+            },
+            if mask[3] != 0 {
+                if_true[3]
+            } else {
+                if_false[3]
+            },
         ]
     }
 

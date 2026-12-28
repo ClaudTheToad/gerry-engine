@@ -108,8 +108,12 @@ fn true_octile_shortest_distance_m(
     let cells = w * h;
     let cost = &nav.grid.cost[..cells];
 
-    let (sx, sz) = nav.grid.world_to_cell_interior(start_world[0], start_world[1]);
-    let (gx, gz) = nav.grid.world_to_cell_interior(goal_world[0], goal_world[1]);
+    let (sx, sz) = nav
+        .grid
+        .world_to_cell_interior(start_world[0], start_world[1]);
+    let (gx, gz) = nav
+        .grid
+        .world_to_cell_interior(goal_world[0], goal_world[1]);
     let start_c = sz * w + sx;
     let goal_c = gz * w + gx;
     assert_ne!(cost[start_c], NAV_WALL, "start cell is wall");
@@ -170,16 +174,16 @@ fn true_octile_shortest_distance_m(
 }
 
 /// Walks the discrete `front_flow` grid cell-by-cell from start cell to goal cell.
-fn discrete_cell_flow_length_m(
-    nav: &NavWorld,
-    start_world: [f32; 2],
-    goal_world: [f32; 2],
-) -> f64 {
+fn discrete_cell_flow_length_m(nav: &NavWorld, start_world: [f32; 2], goal_world: [f32; 2]) -> f64 {
     let w = nav.grid.desc.w as usize;
     let h = nav.grid.desc.h as usize;
     let flow = nav.solver.front_flow(0);
-    let (mut ix, mut iz) = nav.grid.world_to_cell_interior(start_world[0], start_world[1]);
-    let (gx, gz) = nav.grid.world_to_cell_interior(goal_world[0], goal_world[1]);
+    let (mut ix, mut iz) = nav
+        .grid
+        .world_to_cell_interior(start_world[0], start_world[1]);
+    let (gx, gz) = nav
+        .grid
+        .world_to_cell_interior(goal_world[0], goal_world[1]);
 
     let mut total_cells = 0.0f64;
     let max_hops = w * h;
@@ -294,8 +298,7 @@ fn measure_flow_walk_mode(case: &mut MapCase, smooth: bool) -> MapZigzagMetrics 
         fnv_mix_f64(&mut path_hash, cur[0] as f64);
         fnv_mix_f64(&mut path_hash, cur[1] as f64);
 
-        let dist_to_goal =
-            ((goal_world[0] - cur[0]) as f64).hypot((goal_world[1] - cur[1]) as f64);
+        let dist_to_goal = ((goal_world[0] - cur[0]) as f64).hypot((goal_world[1] - cur[1]) as f64);
         if dist_to_goal <= (0.25 * cell_m as f64) {
             cont_flow_m += dist_to_goal;
             reached = true;
@@ -823,7 +826,11 @@ fn nav_zigzag_smooth_10_maps_beats_baseline() {
             a.name,
             a.cont_vs_euclidean
         );
-        assert_eq!(a.path_hash, b.path_hash, "{}: smooth path non-deterministic", a.name);
+        assert_eq!(
+            a.path_hash, b.path_hash,
+            "{}: smooth path non-deterministic",
+            a.name
+        );
         assert_eq!(
             a.cont_flow_m.to_bits(),
             b.cont_flow_m.to_bits(),

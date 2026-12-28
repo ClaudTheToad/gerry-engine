@@ -16,15 +16,7 @@ pub fn nav_separation(
     dt_step: f32,
     ground_axes: [usize; 2],
 ) -> u32 {
-    nav_separation_with_k(
-        world,
-        near,
-        hash,
-        tick,
-        dt_step,
-        ground_axes,
-        NAV_K_CAND,
-    )
+    nav_separation_with_k(world, near, hash, tick, dt_step, ground_axes, NAV_K_CAND)
 }
 
 #[inline]

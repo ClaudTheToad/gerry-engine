@@ -56,7 +56,7 @@ impl AiScheduler {
     }
 }
 
-/// Output slice backed by [`FrameBumpArena`] containing scheduled agent indices (`u16`).
+/// Output slice backed by [`FrameBumpArena`](crate::arena::FrameBumpArena) containing scheduled agent indices (`u16`).
 pub struct ScheduledAgents<'a> {
     pub think_batch: &'a [u16],
     pub lod_counts: [u32; AI_LOD_TIER_COUNT],
@@ -130,8 +130,8 @@ pub fn schedule_agents_single_pass<'a>(
     let fx = focus_pos[0];
     let fz = if use_xy { focus_pos[1] } else { focus_pos[2] };
     let rover_eid = (*think_rover) % (WORLD_MAX_ENTITIES as u32);
-    let can_single_pass = (rover_eid == 0 && temp_raw.len() >= think_cap)
-        || temp_raw.len() >= think_cap * 3;
+    let can_single_pass =
+        (rover_eid == 0 && temp_raw.len() >= think_cap) || temp_raw.len() >= think_cap * 3;
 
     let mut lod_counts = [0u32; AI_LOD_TIER_COUNT];
     let mut high_due_total = 0usize;
@@ -355,12 +355,11 @@ pub fn schedule_agents_single_pass<'a>(
                 };
                 let state = hot.state[idx];
                 let rslot = hot.rich_slot[idx];
-                let is_critical =
-                    matches!(state, AI_STATE_ATTACK | AI_STATE_FLEE | AI_STATE_COVER)
-                        || (rslot != NO_RICH_SLOT
-                            && rich
-                                .get(rslot)
-                                .is_some_and(|r| (r.mem_flags & RICH_MEM_HAS_LOS) != 0));
+                let is_critical = matches!(state, AI_STATE_ATTACK | AI_STATE_FLEE | AI_STATE_COVER)
+                    || (rslot != NO_RICH_SLOT
+                        && rich
+                            .get(rslot)
+                            .is_some_and(|r| (r.mem_flags & RICH_MEM_HAS_LOS) != 0));
                 if ovr == AI_LOD_AUTO && is_critical && lod > AI_LOD_FULL {
                     lod -= 1;
                 }
@@ -482,7 +481,10 @@ pub fn schedule_agents_in_slice<'a>(
 ) -> ScheduledAgents<'a> {
     // SAFETY: `MaybeUninit<u16>` has identical layout to `u16`.
     let raw_out = unsafe {
-        core::slice::from_raw_parts_mut(scratch.as_mut_ptr() as *mut MaybeUninit<u16>, scratch.len())
+        core::slice::from_raw_parts_mut(
+            scratch.as_mut_ptr() as *mut MaybeUninit<u16>,
+            scratch.len(),
+        )
     };
     schedule_agents_single_pass(
         raw_out,

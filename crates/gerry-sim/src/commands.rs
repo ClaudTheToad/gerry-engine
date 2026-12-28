@@ -123,7 +123,9 @@ fn apply_cohort_ai_on_spawn(
         );
     } else if (w & COHORT_AI_FLAG_TARGETABLE) != 0 {
         let ai_world = ai.get_or_insert_with(|| AiWorld::boxed_with_budget(ai_budget, seed));
-        ai_world.factions.mark_targetable(entity_idx, faction, true, 1.0);
+        ai_world
+            .factions
+            .mark_targetable(entity_idx, faction, true, 1.0);
     }
 }
 
@@ -719,7 +721,8 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
             }
 
             GAME_OP_AI_CONFIGURE..=GAME_OP_AI_SET_LOD_TIER => {
-                let ai_world = ai.get_or_insert_with(|| AiWorld::boxed_with_budget(ai_budget, seed));
+                let ai_world =
+                    ai.get_or_insert_with(|| AiWorld::boxed_with_budget(ai_budget, seed));
                 let _ = ai_world.apply_command(&cmd, entities_opt.as_deref(), aosoa, events, tick);
             }
 

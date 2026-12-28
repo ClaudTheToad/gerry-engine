@@ -151,7 +151,10 @@ impl HotAgentArrays {
     #[inline(always)]
     pub fn desired_vel(&self, idx: usize) -> [f32; 2] {
         let q = self.desired_vel_q[idx];
-        [(q[0] as f32) * INV_VEL_Q_SCALE, (q[1] as f32) * INV_VEL_Q_SCALE]
+        [
+            (q[0] as f32) * INV_VEL_Q_SCALE,
+            (q[1] as f32) * INV_VEL_Q_SCALE,
+        ]
     }
 
     #[inline(always)]

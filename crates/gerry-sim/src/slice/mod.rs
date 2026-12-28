@@ -450,7 +450,9 @@ mod inner {
                 aosoa,
             );
             if let Some(ai_w) = ai.as_deref() {
-                sh ^= ai_w.compute_state_hash().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                sh ^= ai_w
+                    .compute_state_hash()
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
             }
             self.state_hash = sh;
             self.publish(aosoa, out_hdr, out_ui);

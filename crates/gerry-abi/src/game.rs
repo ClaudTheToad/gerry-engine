@@ -91,7 +91,13 @@ pub const COHORT_AI_LOD_MASK: u32 = 0x3 << COHORT_AI_LOD_SHIFT;
 
 /// Packs a `CohortArchetype::_reserved` AI word.
 #[inline]
-pub const fn pack_cohort_ai_word(flags: u32, brain: u8, faction: u8, archetype: u8, lod: u8) -> u32 {
+pub const fn pack_cohort_ai_word(
+    flags: u32,
+    brain: u8,
+    faction: u8,
+    archetype: u8,
+    lod: u8,
+) -> u32 {
     (flags & 0xFF)
         | (((brain as u32) << COHORT_AI_BRAIN_SHIFT) & COHORT_AI_BRAIN_MASK)
         | (((faction as u32) << COHORT_AI_FACTION_SHIFT) & COHORT_AI_FACTION_MASK)

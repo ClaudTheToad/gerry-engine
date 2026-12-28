@@ -52,8 +52,8 @@ mod runtime {
     use gerry_abi::{
         AiFlightRecord, AiInfo, AiStats, AudioCommandPacket, DebugDrawBuffer, GameCommandBuffer,
         GameEventBuffer, GameUiStateBuffer, InputFrameState, NavInfo, NavStats, RenderAnimHeader,
-        RenderBucketDescriptor, RenderFrameHeader, RenderHeroTable, RenderInstanceRecord, SceneInfo,
-        SimFeatureTableEntry, SliceStateHeader, StaticBoxColliderDesc, WorldBuildTables,
+        RenderBucketDescriptor, RenderFrameHeader, RenderHeroTable, RenderInstanceRecord,
+        SceneInfo, SimFeatureTableEntry, SliceStateHeader, StaticBoxColliderDesc, WorldBuildTables,
         WorldConfig, AI_ABI_VERSION, AI_FLIGHT_RECORD_CAPACITY, AUDIO_WASM_INBOX_CAPACITY,
         FEATURE_AI, FEATURE_ANIM, FEATURE_COLLISION, FEATURE_DEBUG_DRAW, FEATURE_GAME,
         FEATURE_HERO, FEATURE_NAV, FEATURE_SLICE, GAME_NONE_ENTITY, GCOL_MAX_BLOB_BYTES,

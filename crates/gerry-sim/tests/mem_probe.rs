@@ -651,16 +651,7 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
                 16.0,
             );
             nav.assign_entity(churn_idx, 0, 4.0);
-            ai.emit_noise(
-                target_e,
-                0,
-                [0.0, 1.0, 0.0],
-                30.0,
-                1,
-                t,
-                Some(&reg),
-                &aosoa,
-            );
+            ai.emit_noise(target_e, 0, [0.0, 1.0, 0.0], 30.0, 1, t, Some(&reg), &aosoa);
             ai.request_tactical_query(
                 reg.index_of_live(agents[0]).unwrap(),
                 AI_TACTICAL_QUERY_COVER,
@@ -695,7 +686,13 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
                 t,
                 t,
             );
-            assert!(reg.free_with_ai(churn, &mut aosoa, &mut backend, Some(&mut nav), Some(&mut ai)));
+            assert!(reg.free_with_ai(
+                churn,
+                &mut aosoa,
+                &mut backend,
+                Some(&mut nav),
+                Some(&mut ai)
+            ));
         }
 
         let ai0 = reset_and_snap();
@@ -724,16 +721,7 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
                 16.0,
             );
             nav.assign_entity(churn_idx, 0, 4.0);
-            ai.emit_noise(
-                target_e,
-                0,
-                [0.0, 1.0, 0.0],
-                30.0,
-                1,
-                t,
-                Some(&reg),
-                &aosoa,
-            );
+            ai.emit_noise(target_e, 0, [0.0, 1.0, 0.0], 30.0, 1, t, Some(&reg), &aosoa);
             ai.request_tactical_query(
                 reg.index_of_live(agents[(t as usize) & 63]).unwrap(),
                 AI_TACTICAL_QUERY_COVER,
@@ -771,7 +759,13 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
                 t,
                 t,
             );
-            assert!(reg.free_with_ai(churn, &mut aosoa, &mut backend, Some(&mut nav), Some(&mut ai)));
+            assert!(reg.free_with_ai(
+                churn,
+                &mut aosoa,
+                &mut backend,
+                Some(&mut nav),
+                Some(&mut ai)
+            ));
         }
         let ai1 = snap();
         assert_eq!(
@@ -816,7 +810,9 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
             "Empty+AI+Nav live heap {} B exceeded expected headroom",
             after_ai.live_bytes
         );
-        let transition_peak = after_ai.peak_live_bytes.saturating_sub(base_snap.live_bytes);
+        let transition_peak = after_ai
+            .peak_live_bytes
+            .saturating_sub(base_snap.live_bytes);
         assert!(
             after_ai.peak_live_bytes < 26 * 1024 * 1024,
             "Stress -> Empty+AI+Nav peak heap {} B threatens 32 MiB Wasm budget (delta={transition_peak})",

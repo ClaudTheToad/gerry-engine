@@ -756,13 +756,19 @@ fn verify_ai_command_event_ranges_world_config_overrides_and_cohort_ai_word() {
         GAME_OP_AI_DEF_SET,
         GAME_OP_AI_SET_LOD_TIER,
     ];
-    assert_eq!(ai_ops, [136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146]);
+    assert_eq!(
+        ai_ops,
+        [136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146]
+    );
     assert!(ai_ops
         .iter()
         .all(|op| (GAME_OP_RANGE_AI_MIN..=GAME_OP_RANGE_AI_MAX).contains(op)));
     const { assert!(GAME_OP_NAV_SET_AVOIDANCE < GAME_OP_RANGE_AI_MIN) };
 
-    assert_eq!((GAME_EVENT_RANGE_AI_MIN, GAME_EVENT_RANGE_AI_MAX), (160, 191));
+    assert_eq!(
+        (GAME_EVENT_RANGE_AI_MIN, GAME_EVENT_RANGE_AI_MAX),
+        (160, 191)
+    );
     let ai_events = [
         GAME_EVENT_AI_TARGET_ACQUIRED,
         GAME_EVENT_AI_TARGET_LOST,
@@ -793,12 +799,27 @@ fn verify_ai_command_event_ranges_world_config_overrides_and_cohort_ai_word() {
     let bytes = bytemuck::bytes_of(&cfg);
     let word_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
     assert_eq!(word_at(96 + 4 * WORLD_CONFIG_RESERVED_AI_QUALITY_TIER), 1);
-    assert_eq!(word_at(96 + 4 * WORLD_CONFIG_RESERVED_AI_THINK_PER_TICK), 300);
-    assert_eq!(word_at(96 + 4 * WORLD_CONFIG_RESERVED_LOS_RAYS_PER_TICK), 64);
-    assert_eq!(word_at(96 + 4 * WORLD_CONFIG_RESERVED_NAV_SLICE_CELLS), 1024);
-    assert_eq!(word_at(96 + 4 * WORLD_CONFIG_RESERVED_ASTAR_EXPANSIONS_PER_TICK), 2048);
+    assert_eq!(
+        word_at(96 + 4 * WORLD_CONFIG_RESERVED_AI_THINK_PER_TICK),
+        300
+    );
+    assert_eq!(
+        word_at(96 + 4 * WORLD_CONFIG_RESERVED_LOS_RAYS_PER_TICK),
+        64
+    );
+    assert_eq!(
+        word_at(96 + 4 * WORLD_CONFIG_RESERVED_NAV_SLICE_CELLS),
+        1024
+    );
+    assert_eq!(
+        word_at(96 + 4 * WORLD_CONFIG_RESERVED_ASTAR_EXPANSIONS_PER_TICK),
+        2048
+    );
     assert_eq!(word_at(96 + 4 * WORLD_CONFIG_RESERVED_AVOID_MAX_NEAR), 9999);
-    assert_eq!(word_at(96 + 4 * WORLD_CONFIG_RESERVED_AI_MAX_AGENTS), 1_000_000);
+    assert_eq!(
+        word_at(96 + 4 * WORLD_CONFIG_RESERVED_AI_MAX_AGENTS),
+        1_000_000
+    );
     assert_eq!(
         word_at(96 + 4 * WORLD_CONFIG_RESERVED_AI_DEBUG_MASK),
         DEBUG_MASK_LOS | DEBUG_MASK_TARGETS
@@ -816,7 +837,10 @@ fn verify_ai_command_event_ranges_world_config_overrides_and_cohort_ai_word() {
     assert_eq!(eff.debug_mask, DEBUG_MASK_LOS | DEBUG_MASK_TARGETS);
     cfg.clear_ai_budget_overrides();
     assert_eq!(cfg._reserved, [0; 8]);
-    assert_eq!(AiBudgetConfig::from_world_config(&cfg), AiBudgetConfig::balanced());
+    assert_eq!(
+        AiBudgetConfig::from_world_config(&cfg),
+        AiBudgetConfig::balanced()
+    );
 
     // CohortArchetype keeps 16 B; AI binding word lives in `_reserved` (@12).
     let mut ca = CohortArchetype::zeroed();
@@ -840,10 +864,20 @@ fn verify_ai_command_event_ranges_world_config_overrides_and_cohort_ai_word() {
     );
 
     // Agent word round trip.
-    let aw = pack_ai_agent_word(AI_BRAIN_BEHAVIOR_TREE, 17, AI_LOD_REDUCED, AI_AGENT_FLAG_NAV);
+    let aw = pack_ai_agent_word(
+        AI_BRAIN_BEHAVIOR_TREE,
+        17,
+        AI_LOD_REDUCED,
+        AI_AGENT_FLAG_NAV,
+    );
     assert_eq!(
         unpack_ai_agent_word(aw),
-        (AI_BRAIN_BEHAVIOR_TREE, 17, AI_LOD_REDUCED, AI_AGENT_FLAG_NAV)
+        (
+            AI_BRAIN_BEHAVIOR_TREE,
+            17,
+            AI_LOD_REDUCED,
+            AI_AGENT_FLAG_NAV
+        )
     );
 }
 
@@ -942,7 +976,10 @@ fn verify_ai_budget_stats_info_debug_draw_and_flight_record_layouts() {
         assert!(w[0].astar_expansions_per_tick <= w[1].astar_expansions_per_tick);
         assert!(w[0].max_agents <= w[1].max_agents);
     }
-    assert_eq!(AiBudgetConfig::preset(AI_QUALITY_AUTO), AiBudgetConfig::balanced());
+    assert_eq!(
+        AiBudgetConfig::preset(AI_QUALITY_AUTO),
+        AiBudgetConfig::balanced()
+    );
     assert_eq!(AiBudgetConfig::preset(99), AiBudgetConfig::balanced());
     assert_eq!(AiBudgetConfig::default(), AiBudgetConfig::balanced());
 
@@ -1059,8 +1096,12 @@ fn verify_ai_budget_stats_info_debug_draw_and_flight_record_layouts() {
     assert!(bytemuck::bytes_of(&AiBudgetConfig::zeroed())
         .iter()
         .all(|&b| b == 0));
-    assert!(bytemuck::bytes_of(&AiStats::zeroed()).iter().all(|&b| b == 0));
-    assert!(bytemuck::bytes_of(&AiInfo::zeroed()).iter().all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&AiStats::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&AiInfo::zeroed())
+        .iter()
+        .all(|&b| b == 0));
     assert!(bytemuck::bytes_of(&DebugDrawPrimitive::zeroed())
         .iter()
         .all(|&b| b == 0));
@@ -1085,8 +1126,12 @@ fn verify_ai_budget_stats_info_debug_draw_and_flight_record_layouts() {
     assert_eq!(ring.header.capacity, DEBUG_DRAW_MAX_PRIMITIVES as u32);
     let los_cat = DEBUG_MASK_LOS.trailing_zeros() as u16;
     let nav_cat = DEBUG_MASK_NAV_PATH.trailing_zeros() as u16;
-    assert!(ring.push(DebugDrawPrimitive::line(los_cat, 0xFF00FF00, [0.0; 3], [1.0; 3])));
-    assert!(!ring.push(DebugDrawPrimitive::sphere(nav_cat, 0xFFFFFFFF, [0.0; 3], 1.0)));
+    assert!(ring.push(DebugDrawPrimitive::line(
+        los_cat, 0xFF00FF00, [0.0; 3], [1.0; 3]
+    )));
+    assert!(!ring.push(DebugDrawPrimitive::sphere(
+        nav_cat, 0xFFFFFFFF, [0.0; 3], 1.0
+    )));
     assert!(!ring.push(DebugDrawPrimitive::line(99, 0, [0.0; 3], [0.0; 3])));
     assert_eq!(ring.header.count, 1);
     assert_eq!(ring.prims[0].kind, DEBUG_PRIM_LINE);

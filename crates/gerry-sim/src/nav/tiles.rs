@@ -152,7 +152,8 @@ pub struct NavTileCache {
     pub edge_portal_count: [u8; NAV_MAX_SECTOR_EDGES],
     pub sector_portals: [[u16; NAV_MAX_SECTOR_PORTALS]; NAV_MAX_SECTORS],
     pub sector_portal_count: [u8; NAV_MAX_SECTORS],
-    pub sector_portal_dist: [[[u16; NAV_MAX_SECTOR_PORTALS]; NAV_MAX_SECTOR_PORTALS]; NAV_MAX_SECTORS],
+    pub sector_portal_dist:
+        [[[u16; NAV_MAX_SECTOR_PORTALS]; NAV_MAX_SECTOR_PORTALS]; NAV_MAX_SECTORS],
 
     // Multi-goal LRU + tile pool
     pub goals: [GoalCacheEntry; NAV_GOAL_CACHE_CAP],
@@ -263,7 +264,12 @@ impl NavTileCache {
     }
 
     #[inline(always)]
-    pub const fn sector_bounds(&self, sector: usize, w: usize, h: usize) -> (usize, usize, usize, usize) {
+    pub const fn sector_bounds(
+        &self,
+        sector: usize,
+        w: usize,
+        h: usize,
+    ) -> (usize, usize, usize, usize) {
         let sx = sector % self.sectors_w;
         let sz = sector / self.sectors_w;
         let x0 = sx * NAV_SECTOR_SIZE;
@@ -558,9 +564,9 @@ impl NavTileCache {
             let old_isl = self.goals[g_idx].goal_island;
             self.goals[g_idx].goal_island = cur_isl;
 
-            let is_dirty_sec = gs < NAV_MAX_SECTORS
-                && ((work_mask[gs >> 6] >> (gs & 63)) & 1) != 0;
-            let touched_island = (old_isl != 0 && pre_dirty_islands[..pre_island_cnt].contains(&old_isl))
+            let is_dirty_sec = gs < NAV_MAX_SECTORS && ((work_mask[gs >> 6] >> (gs & 63)) & 1) != 0;
+            let touched_island = (old_isl != 0
+                && pre_dirty_islands[..pre_island_cnt].contains(&old_isl))
                 || (cur_isl != 0 && post_dirty_islands[..post_island_cnt].contains(&cur_isl));
 
             if all_impacted || is_dirty_sec || touched_island || old_isl != cur_isl {
@@ -581,11 +587,9 @@ impl NavTileCache {
             }
             let gs = self.tile_meta[ti].goal_slot as usize;
             let sec = self.tile_meta[ti].sector as usize;
-            let sec_dirty = sec < NAV_MAX_SECTORS
-                && ((work_mask[sec >> 6] >> (sec & 63)) & 1) != 0;
-            let goal_dirty = gs < NAV_GOAL_CACHE_CAP
-                && self.goals[gs].active
-                && self.goals[gs].dirty_portals;
+            let sec_dirty = sec < NAV_MAX_SECTORS && ((work_mask[sec >> 6] >> (sec & 63)) & 1) != 0;
+            let goal_dirty =
+                gs < NAV_GOAL_CACHE_CAP && self.goals[gs].active && self.goals[gs].dirty_portals;
             if self.tile_meta[ti].dirty || sec_dirty || goal_dirty {
                 self.tile_meta[ti].dirty = true;
                 if self.dirty_tile_tail < NAV_TILE_POOL_CAP {
@@ -1271,7 +1275,8 @@ impl NavTileCache {
             return None;
         }
 
-        if let Some(idx) = (0..NAV_GOAL_CACHE_CAP).find(|&i| self.goals[i].active && self.goals[i].key == key)
+        if let Some(idx) =
+            (0..NAV_GOAL_CACHE_CAP).find(|&i| self.goals[i].active && self.goals[i].key == key)
         {
             self.goal_lru_touch(idx);
             return Some(idx);
@@ -1358,7 +1363,8 @@ impl NavTileCache {
                 || self.portal_graphs[cur_pg].goal_slot as usize == goal_slot)
         {
             cur_pg
-        } else if let Some(free) = (0..NAV_PORTAL_GRAPH_CACHE_CAP).find(|&i| !self.portal_graphs[i].active)
+        } else if let Some(free) =
+            (0..NAV_PORTAL_GRAPH_CACHE_CAP).find(|&i| !self.portal_graphs[i].active)
         {
             free
         } else {

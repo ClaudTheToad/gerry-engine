@@ -15,8 +15,8 @@ use crate::static_scene::StaticScene;
 use gerry_abi::{
     AiBudgetConfig, AiFlightRecord, GameEvent, GameEventBuffer, AI_FLIGHT_TACTICAL,
     AI_TACTICAL_QUERY_AMBUSH, AI_TACTICAL_QUERY_COVER, AI_TACTICAL_QUERY_FLANK,
-    AI_TACTICAL_QUERY_RETREAT, GAME_EVENT_AI_TACTICAL_RESULT, GCOL_SHAPE_FLAG_PHYS,
-    NAV_MAX_CELLS, NAV_WALL,
+    AI_TACTICAL_QUERY_RETREAT, GAME_EVENT_AI_TACTICAL_RESULT, GCOL_SHAPE_FLAG_PHYS, NAV_MAX_CELLS,
+    NAV_WALL,
 };
 
 /// Coarse tactical influence grid dimension (`64 x 64 = 4096` cells).
@@ -154,7 +154,7 @@ impl TacticalInfluenceMaps {
         self.sample_layer(&self.danger, x, z)
     }
 
-    /// Propagates and decays [`INFLUENCE_ROWS_PER_TICK`] rows per tick across all 3 layers.
+    /// Propagates and decays `INFLUENCE_ROWS_PER_TICK` (`16`) rows per tick across all 3 layers.
     pub fn step_sliced_propagation(&mut self) {
         for _ in 0..INFLUENCE_ROWS_PER_TICK {
             let r = self.slice_row;
@@ -318,7 +318,13 @@ impl TacticalAStar {
         self.paths_completed = 0;
     }
 
-    pub fn enqueue(&mut self, agent_idx: u32, rich_slot: u16, goal: [f32; 2], rich: &mut RichAgentPool) -> bool {
+    pub fn enqueue(
+        &mut self,
+        agent_idx: u32,
+        rich_slot: u16,
+        goal: [f32; 2],
+        rich: &mut RichAgentPool,
+    ) -> bool {
         if rich_slot == NO_RICH_SLOT || !goal[0].is_finite() || !goal[1].is_finite() {
             return false;
         }
@@ -626,7 +632,8 @@ impl TacticalAStar {
                         let ddx = unx as f32 - px as f32;
                         let ddz = unz as f32 - pz as f32;
                         let euclid_5 = ((ddx * ddx + ddz * ddz).sqrt() * 5.0 + 0.5) as u32;
-                        let theta_g = (self.g_score[p_cur as usize] as u32).saturating_add(euclid_5);
+                        let theta_g =
+                            (self.g_score[p_cur as usize] as u32).saturating_add(euclid_5);
                         if theta_g < cand_g {
                             cand_g = theta_g;
                             cand_parent = p_cur;
@@ -940,11 +947,13 @@ impl TacticalWorld {
                         if !has_los {
                             continue;
                         }
-                        flank_align * 40.0 - (dist_t - ta_len * 0.85).abs() * 0.8
+                        flank_align * 40.0
+                            - (dist_t - ta_len * 0.85).abs() * 0.8
                             - (inf_danger * 6.0)
                     }
                     AI_TACTICAL_QUERY_RETREAT => {
-                        dist_t * 2.5 + inf_ally * 6.0 - (inf_threat + inf_danger) * 10.0
+                        dist_t * 2.5 + inf_ally * 6.0
+                            - (inf_threat + inf_danger) * 10.0
                             - rad * 0.25
                     }
                     AI_TACTICAL_QUERY_AMBUSH => {

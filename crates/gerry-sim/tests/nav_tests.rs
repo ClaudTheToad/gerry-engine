@@ -226,7 +226,11 @@ fn nav_smooth_flow_and_info_flags_integration() {
     let _ = sim_step_frame(0.050);
     let info1 = unsafe { *sim_nav_info_ptr() };
     assert_ne!(info1.flags & 1, 0, "slot 0 ready bit 0 should be set");
-    assert_eq!(info1.flags & (1 << 4), 0, "slot 0 building bit 4 should clear");
+    assert_eq!(
+        info1.flags & (1 << 4),
+        0,
+        "slot 0 building bit 4 should clear"
+    );
     assert_eq!(info1.flags & (1 << 8), 0, "no overflow expected");
     assert_eq!(info1.flags & (1 << 9), 0, "goal should be reachable");
 

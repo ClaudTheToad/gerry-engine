@@ -372,7 +372,8 @@ impl NavGrid {
         let ox = self.desc.origin[0];
         let oz = self.desc.origin[1];
         let cell_m = self.desc.cell_m;
-        let mut active_rects = [(0usize, 0usize, 0usize, 0usize, 0.0f32, 0.0f32, 0.0f32, 1u8); NAV_MAX_STAMPS];
+        let mut active_rects =
+            [(0usize, 0usize, 0usize, 0usize, 0.0f32, 0.0f32, 0.0f32, 1u8); NAV_MAX_STAMPS];
         let mut active_cnt = 0usize;
         for s in &self.stamps {
             if let Some((sx0, sz0, sx1, sz1)) = self.stamp_interior_rect(s) {

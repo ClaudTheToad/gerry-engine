@@ -454,9 +454,11 @@ impl NavWorld {
         } else {
             NAV_SLICE_CELLS
         };
-        let (expanded, flow_cells) =
-            self.solver
-                .step_build_slice_with_budget(&self.grid, slice_budget, NAV_FLOWGEN_ROWS_PER_SLICE);
+        let (expanded, flow_cells) = self.solver.step_build_slice_with_budget(
+            &self.grid,
+            slice_budget,
+            NAV_FLOWGEN_ROWS_PER_SLICE,
+        );
         let mut near_agents = 0u32;
         let mut hash_candidates = 0u32;
         let mut arena_peak_bytes = 0u32;

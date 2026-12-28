@@ -43,9 +43,9 @@ use gerry_sim::{
 };
 use glam::Vec3;
 use std::hint::black_box;
+use std::time::Duration;
 #[cfg(feature = "dim3")]
 use std::time::Instant;
-use std::time::Duration;
 
 fn setup_40k_nav_bench() -> (
     StaticScene,
@@ -327,8 +327,12 @@ fn bench_slice_ai_combat(c: &mut Criterion) {
         slice.director.tick = 8100;
         slice.player.pos = [6.0, 1.6, -3.0];
         slice.player.prev_pos = [6.0, 1.6, -3.0];
-        slice.enemies.spawn_wave1(&mut aosoa, Some(&mut ai), Some(&mut nav));
-        slice.enemies.spawn_wave2(&mut aosoa, Some(&mut ai), Some(&mut nav));
+        slice
+            .enemies
+            .spawn_wave1(&mut aosoa, Some(&mut ai), Some(&mut nav));
+        slice
+            .enemies
+            .spawn_wave2(&mut aosoa, Some(&mut ai), Some(&mut nav));
         slice.enemies.activate_boss(&mut aosoa, Some(&mut ai));
 
         let init_husks = slice.enemies.husks;
@@ -787,7 +791,10 @@ fn bench_ai_gate_04(c: &mut Criterion) {
                     tick,
                 );
                 tick = tick.wrapping_add(1);
-                black_box((ai.stats().los_rays_this_tick, ai.stats().astar_expansions_this_tick))
+                black_box((
+                    ai.stats().los_rays_this_tick,
+                    ai.stats().astar_expansions_this_tick,
+                ))
             });
         });
     }

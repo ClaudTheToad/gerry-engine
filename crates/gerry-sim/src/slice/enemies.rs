@@ -13,9 +13,9 @@ use crate::nav::{FlowQuery, NavWorld};
 use crate::physics::det_cos_sin;
 use crate::static_scene::StaticScene;
 use gerry_abi::{
-    GameEventBuffer, AI_AGENT_FLAG_ALERTS_SQUAD, AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_USES_ATTACK_TOKENS,
-    AI_BRAIN_BEHAVIOR_TREE, AI_BRAIN_FSM, AI_LOD_AUTO, AI_LOD_FULL, AI_RELATION_HOSTILE,
-    NAV_AT_GOAL, NAV_UNREACHED, NAV_WALL,
+    GameEventBuffer, AI_AGENT_FLAG_ALERTS_SQUAD, AI_AGENT_FLAG_NAV,
+    AI_AGENT_FLAG_USES_ATTACK_TOKENS, AI_BRAIN_BEHAVIOR_TREE, AI_BRAIN_FSM, AI_LOD_AUTO,
+    AI_LOD_FULL, AI_RELATION_HOSTILE, NAV_AT_GOAL, NAV_UNREACHED, NAV_WALL,
 };
 
 pub const SLICE_PLAYER_ENTITY_ID: u32 = 97;
@@ -298,8 +298,12 @@ impl SliceEnemies {
 
     /// Configures Slice faction hostility, player targetability, and Husk/Turret/Boss archetypes in `AiWorld`.
     pub fn configure_ai(&self, ai: &mut AiWorld) {
-        ai.factions
-            .set_relation(SLICE_FACTION_ENEMY, SLICE_FACTION_PLAYER, AI_RELATION_HOSTILE, true);
+        ai.factions.set_relation(
+            SLICE_FACTION_ENEMY,
+            SLICE_FACTION_PLAYER,
+            AI_RELATION_HOSTILE,
+            true,
+        );
         ai.factions
             .mark_targetable(SLICE_PLAYER_ENTITY_ID, SLICE_FACTION_PLAYER, true, 1.0);
 
@@ -823,7 +827,9 @@ impl SliceEnemies {
                     let st = ai_w.hot.state[idx];
                     let dv = ai_w.hot.desired_vel(idx);
                     let dv2 = dv[0] * dv[0] + dv[1] * dv[1];
-                    if st != AI_STATE_IDLE && (dv2 > 1.0e-4 || (st == AI_STATE_ATTACK && dist_sq < 1.8)) {
+                    if st != AI_STATE_IDLE
+                        && (dv2 > 1.0e-4 || (st == AI_STATE_ATTACK && dist_sq < 1.8))
+                    {
                         h.vel[0] = dv[0].clamp(-5.0, 5.0);
                         h.vel[1] = dv[1].clamp(-5.0, 5.0);
                         used_ai_vel = true;
@@ -836,7 +842,10 @@ impl SliceEnemies {
                 if let Some(n) = nav {
                     if n.slot_is_ready(0) {
                         let (code, dir) = n.sample_flow_smooth(0, h.pos[0], h.pos[2]);
-                        if code != NAV_WALL && code != NAV_UNREACHED && (code < 8 || code == NAV_AT_GOAL) {
+                        if code != NAV_WALL
+                            && code != NAV_UNREACHED
+                            && (code < 8 || code == NAV_AT_GOAL)
+                        {
                             gx = dir[0];
                             gz = dir[1];
                         }
@@ -1039,10 +1048,8 @@ impl SliceEnemies {
             if self.boss.active_ticks.is_multiple_of(boss_period) {
                 if self.difficulty != 2
                     && self.boss.fsm_state == (BossFsmState::AimedSalvo as u8)
-                    && scene.has_line_of_sight(
-                        [self.boss.pos[0], 1.6, self.boss.pos[2]],
-                        player_pos,
-                    )
+                    && scene
+                        .has_line_of_sight([self.boss.pos[0], 1.6, self.boss.pos[2]], player_pos)
                 {
                     let dx = player_pos[0] - self.boss.pos[0];
                     let dz = player_pos[2] - self.boss.pos[2];

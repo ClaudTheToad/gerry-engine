@@ -165,7 +165,8 @@ impl AgentDef {
         self.hearing_range = sane_nonneg(self.hearing_range, 18.0).min(256.0);
         self.peripheral_radius = sane_nonneg(self.peripheral_radius, 2.5).min(32.0);
         self.attack_range = sane_nonneg(self.attack_range, 2.1).min(256.0);
-        self.preferred_range = sane_nonneg(self.preferred_range, 1.6).min(self.attack_range.max(1.6));
+        self.preferred_range =
+            sane_nonneg(self.preferred_range, 1.6).min(self.attack_range.max(1.6));
         self.max_hp = sane_pos(self.max_hp, 100.0).min(1.0e6);
         self.attack_damage = sane_nonneg(self.attack_damage, 15.0).min(1.0e5);
         self.separation_radius = sane_pos(self.separation_radius, 1.15).min(8.0);

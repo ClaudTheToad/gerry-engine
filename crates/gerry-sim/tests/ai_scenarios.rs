@@ -7,10 +7,11 @@ use gerry_abi::{
     GcolSectionEntry, GcolShape, AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_USES_ATTACK_TOKENS,
     AI_BRAIN_BEHAVIOR_TREE, AI_BRAIN_CROWD_FSM, AI_BRAIN_FSM, AI_BRAIN_UTILITY,
     AI_INFO_FLAG_BUDGET_SATURATED, AI_LOD_AUTO, AI_LOD_FULL, AI_RELATION_HOSTILE,
-    AI_TACTICAL_QUERY_COVER, AI_TACTICAL_QUERY_FLANK, DEBUG_MASK_ALL, GAME_EVENT_AI_TARGET_ACQUIRED,
-    GAME_NONE_ENTITY, GCOL_FLAG_DIM2, GCOL_HEADER_BYTES, GCOL_MAGIC, GCOL_MAT_FLAG_ENCLOSURE_WALL,
-    GCOL_SHAPE_BOX, GCOL_SHAPE_FLAG_ACOUSTIC, GCOL_SHAPE_FLAG_AXIS_ALIGNED, GCOL_SHAPE_FLAG_PHYS,
-    GCOL_SHAPE_FLAG_TOGGLEABLE, GCOL_TAG_BOXS, GCOL_TAG_MATL, GCOL_TAG_SHAP, GCOL_VERSION_MAJOR,
+    AI_TACTICAL_QUERY_COVER, AI_TACTICAL_QUERY_FLANK, DEBUG_MASK_ALL,
+    GAME_EVENT_AI_TARGET_ACQUIRED, GAME_NONE_ENTITY, GCOL_FLAG_DIM2, GCOL_HEADER_BYTES, GCOL_MAGIC,
+    GCOL_MAT_FLAG_ENCLOSURE_WALL, GCOL_SHAPE_BOX, GCOL_SHAPE_FLAG_ACOUSTIC,
+    GCOL_SHAPE_FLAG_AXIS_ALIGNED, GCOL_SHAPE_FLAG_PHYS, GCOL_SHAPE_FLAG_TOGGLEABLE, GCOL_TAG_BOXS,
+    GCOL_TAG_MATL, GCOL_TAG_SHAP, GCOL_VERSION_MAJOR,
 };
 use gerry_sim::ai::archetype::{AgentDef, ARCHETYPE_FLAG_CAN_COVER, ARCHETYPE_FLAG_CAN_FLANK};
 use gerry_sim::ai::blackboard::{
@@ -313,7 +314,9 @@ fn setup_nav_slice(scene: &mut StaticScene) -> Box<NavWorld> {
 
 #[test]
 fn doorway_squeeze() {
-    let _g = SCENARIO_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SCENARIO_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut scene = make_doorway_scene(false);
     let use_xy = scene.ground_axes()[1] == 1;
     let mut nav = setup_nav_slice(&mut scene);
@@ -405,7 +408,9 @@ fn doorway_squeeze() {
 
 #[test]
 fn head_on_swap() {
-    let _g = SCENARIO_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SCENARIO_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let boxes = build_static_scene_boxes();
     let scene = StaticScene::from_default_boxes(&boxes);
     let use_xy = scene.ground_axes()[1] == 1;
@@ -534,7 +539,9 @@ fn head_on_swap() {
 
 #[test]
 fn u_trap() {
-    let _g = SCENARIO_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SCENARIO_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut scene = make_u_trap_scene();
     let use_xy = scene.ground_axes()[1] == 1;
     let mut nav = setup_nav_slice(&mut scene);
@@ -615,7 +622,9 @@ fn u_trap() {
 
 #[test]
 fn convergence_crowd() {
-    let _g = SCENARIO_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SCENARIO_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let boxes = build_static_scene_boxes();
     let mut scene = StaticScene::from_default_boxes(&boxes);
     let use_xy = scene.ground_axes()[1] == 1;
@@ -653,7 +662,17 @@ fn convergence_crowd() {
         let r = 18.0 + ((i % 7) as f32) * 1.5;
         let (c, s) = (ang.cos(), ang.sin());
         let pos = make_pos(c * r, s * r, use_xy);
-        aosoa.spawn_entity_at(i, pos, [0.0, 0.0, 0.0, 1.0], 1.0, 0.45, [0.0; 3], 0.0, 0, true);
+        aosoa.spawn_entity_at(
+            i,
+            pos,
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+            0.45,
+            [0.0; 3],
+            0.0,
+            0,
+            true,
+        );
         ai.set_agent(
             i,
             0,
@@ -702,7 +721,9 @@ fn convergence_crowd() {
 
 #[test]
 fn wall_los_occlusion() {
-    let _g = SCENARIO_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SCENARIO_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut scene = make_doorway_scene(true);
     let use_xy = scene.ground_axes()[1] == 1;
 
@@ -794,12 +815,17 @@ fn wall_los_occlusion() {
     assert_eq!(ai.hot.target_handle[0], 1);
     let has_acq = (0..events.header.count as usize)
         .any(|i| events.slots[i].kind == GAME_EVENT_AI_TARGET_ACQUIRED && events.slots[i].b == 1);
-    assert!(has_acq, "Expected GAME_EVENT_AI_TARGET_ACQUIRED on door open");
+    assert!(
+        has_acq,
+        "Expected GAME_EVENT_AI_TARGET_ACQUIRED on door open"
+    );
 }
 
 #[test]
 fn noise_investigation() {
-    let _g = SCENARIO_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SCENARIO_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let scene = make_doorway_scene(true);
     let use_xy = scene.ground_axes()[1] == 1;
 
@@ -817,7 +843,17 @@ fn noise_investigation() {
     let p1 = make_pos(-6.0, 0.0, use_xy);
     let p2 = make_pos(-1.5, 0.0, use_xy);
     for (id, p) in [(0u32, p0), (1u32, p1), (2u32, p2)] {
-        aosoa.spawn_entity_at(id, p, [0.0, 0.0, 0.0, 1.0], 1.0, 0.5, [0.0; 3], 0.0, 0, true);
+        aosoa.spawn_entity_at(
+            id,
+            p,
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+            0.5,
+            [0.0; 3],
+            0.0,
+            0,
+            true,
+        );
         ai.set_agent(id, 1, Some(AI_BRAIN_FSM), 1, AI_LOD_FULL as u16, 0, p, 30.0);
     }
 
@@ -856,7 +892,9 @@ fn noise_investigation() {
 
 #[test]
 fn attack_token_arbitration() {
-    let _g = SCENARIO_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SCENARIO_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let boxes = build_static_scene_boxes();
     let scene = StaticScene::from_default_boxes(&boxes);
     let use_xy = scene.ground_axes()[1] == 1;
@@ -922,7 +960,9 @@ fn attack_token_arbitration() {
     assert!(ai.stats().attack_tokens_active <= 2);
 
     // Free token holder 0 -> another waiting attacker claims the freed token
-    let first_holder = (0..8u32).find(|&i| ai.factions.tokens.holds_token(99, i)).unwrap();
+    let first_holder = (0..8u32)
+        .find(|&i| ai.factions.tokens.holds_token(99, i))
+        .unwrap();
     ai.apply_damage(first_holder, 99, 500.0, &aosoa, None, &mut events, 2);
     assert_eq!(ai.hot.state[first_holder as usize], AI_STATE_DEAD);
 
@@ -945,7 +985,9 @@ fn attack_token_arbitration() {
 
 #[test]
 fn tactical_cover_flank() {
-    let _g = SCENARIO_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SCENARIO_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let specs = [BoxSpec {
         center: [0.0, 1.0, 0.0],
         half: [2.5, 1.5, 0.8],
@@ -1010,7 +1052,11 @@ fn tactical_cover_flank() {
     let cover_eye = if use_xy {
         r.tactical_pos
     } else {
-        [r.tactical_pos[0], r.tactical_pos[1] + 1.2, r.tactical_pos[2]]
+        [
+            r.tactical_pos[0],
+            r.tactical_pos[1] + 1.2,
+            r.tactical_pos[2],
+        ]
     };
     let threat_eye = if use_xy {
         threat_pos
@@ -1043,7 +1089,11 @@ fn tactical_cover_flank() {
     let flank_eye = if use_xy {
         r2.tactical_pos
     } else {
-        [r2.tactical_pos[0], r2.tactical_pos[1] + 1.2, r2.tactical_pos[2]]
+        [
+            r2.tactical_pos[0],
+            r2.tactical_pos[1] + 1.2,
+            r2.tactical_pos[2],
+        ]
     };
     assert!(
         !scene.segment_blocked(flank_eye, threat_eye, GCOL_SHAPE_FLAG_PHYS, 0),
@@ -1053,7 +1103,9 @@ fn tactical_cover_flank() {
 
 #[test]
 fn multi_faction_50k_target_registry() {
-    let _g = SCENARIO_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SCENARIO_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let boxes = build_static_scene_boxes();
     let scene = StaticScene::from_default_boxes(&boxes);
     let use_xy = scene.ground_axes()[1] == 1;
@@ -1074,7 +1126,17 @@ fn multi_faction_50k_target_registry() {
         let gx = ((eid % 250) as f32 - 125.0) * 0.9;
         let gz = ((eid / 250) as f32 - 100.0) * 0.9;
         let p = make_pos(gx, gz, use_xy);
-        aosoa.spawn_entity_at(eid, p, [0.0, 0.0, 0.0, 1.0], 1.0, 0.4, [0.0; 3], 0.0, 0, false);
+        aosoa.spawn_entity_at(
+            eid,
+            p,
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+            0.4,
+            [0.0; 3],
+            0.0,
+            0,
+            false,
+        );
         let fac = (eid % 8) as u8;
         if eid < 40_000 {
             assert!(ai.set_agent(
@@ -1088,7 +1150,8 @@ fn multi_faction_50k_target_registry() {
                 0.0
             ));
         } else {
-            ai.factions.mark_targetable(eid, fac, true, 1.0 + (fac as f32) * 0.25);
+            ai.factions
+                .mark_targetable(eid, fac, true, 1.0 + (fac as f32) * 0.25);
         }
     }
 
@@ -1119,7 +1182,9 @@ fn multi_faction_50k_target_registry() {
 
 #[test]
 fn mobile_vs_ultra_budget_determinism() {
-    let _g = SCENARIO_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SCENARIO_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let boxes = build_static_scene_boxes();
     let mut scene = StaticScene::from_default_boxes(&boxes);
     let use_xy = scene.ground_axes()[1] == 1;
@@ -1160,7 +1225,11 @@ fn mobile_vs_ultra_budget_determinism() {
                 0,
                 Some(brain),
                 1,
-                if i < 32 { AI_LOD_FULL as u16 } else { AI_LOD_AUTO },
+                if i < 32 {
+                    AI_LOD_FULL as u16
+                } else {
+                    AI_LOD_AUTO
+                },
                 0,
                 p,
                 0.0,
@@ -1204,7 +1273,10 @@ fn mobile_vs_ultra_budget_determinism() {
 
     let mob1 = run_preset(AiBudgetConfig::mobile());
     let mob2 = run_preset(AiBudgetConfig::mobile());
-    assert_eq!(mob1, mob2, "Mobile preset must be bit-identical across runs");
+    assert_eq!(
+        mob1, mob2,
+        "Mobile preset must be bit-identical across runs"
+    );
     assert!(mob1.1 <= AiBudgetConfig::mobile().ai_think_per_tick);
     assert!(mob1.2 <= AiBudgetConfig::mobile().los_rays_per_tick);
 
@@ -1223,7 +1295,9 @@ fn mobile_vs_ultra_budget_determinism() {
 
 #[test]
 fn zero_alloc_counting_allocator() {
-    let _g = SCENARIO_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SCENARIO_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut scene = make_doorway_scene(false);
     let use_xy = scene.ground_axes()[1] == 1;
     let mut nav = setup_nav_slice(&mut scene);
@@ -1254,8 +1328,22 @@ fn zero_alloc_counting_allocator() {
     ai.factions.mark_targetable(200, 2, true, 1.0);
 
     for i in 0..128u32 {
-        let pos = make_pos(-12.0 + (i % 8) as f32 * 0.8, ((i / 8) as f32 - 8.0) * 1.1, use_xy);
-        aosoa.spawn_entity_at(i, pos, [0.0, 0.0, 0.0, 1.0], 1.0, 0.45, [0.0; 3], 0.0, 0, true);
+        let pos = make_pos(
+            -12.0 + (i % 8) as f32 * 0.8,
+            ((i / 8) as f32 - 8.0) * 1.1,
+            use_xy,
+        );
+        aosoa.spawn_entity_at(
+            i,
+            pos,
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+            0.45,
+            [0.0; 3],
+            0.0,
+            0,
+            true,
+        );
         let brain = match i % 4 {
             0 => AI_BRAIN_BEHAVIOR_TREE,
             1 => AI_BRAIN_UTILITY,
@@ -1352,7 +1440,9 @@ fn zero_alloc_counting_allocator() {
 
 #[test]
 fn astar_theta_any_angle() {
-    let _g = SCENARIO_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = SCENARIO_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let specs = [BoxSpec {
         center: [0.0, 1.0, 0.0],
         half: [1.5, 1.0, 4.5],
@@ -1371,8 +1461,27 @@ fn astar_theta_any_angle() {
     ai.budget.astar_expansions_per_tick = 16; // Small budget forces multi-tick resumption!
 
     let start = make_pos(-12.0, -10.0, use_xy);
-    aosoa.spawn_entity_at(0, start, [0.0, 0.0, 0.0, 1.0], 1.0, 0.45, [0.0; 3], 0.0, 0, true);
-    ai.set_agent(0, 1, Some(AI_BRAIN_FSM), 1, AI_LOD_FULL as u16, 0, start, 0.0);
+    aosoa.spawn_entity_at(
+        0,
+        start,
+        [0.0, 0.0, 0.0, 1.0],
+        1.0,
+        0.45,
+        [0.0; 3],
+        0.0,
+        0,
+        true,
+    );
+    ai.set_agent(
+        0,
+        1,
+        Some(AI_BRAIN_FSM),
+        1,
+        AI_LOD_FULL as u16,
+        0,
+        start,
+        0.0,
+    );
 
     assert!(ai.request_astar_path(0, [12.0, 10.0]));
 
@@ -1414,7 +1523,10 @@ fn astar_theta_any_angle() {
             break;
         }
     }
-    assert!(ready, "Resumable A*/Theta* failed to finish path within 64 ticks");
+    assert!(
+        ready,
+        "Resumable A*/Theta* failed to finish path within 64 ticks"
+    );
 
     let r = ai.rich.get(rs).unwrap();
     assert!(

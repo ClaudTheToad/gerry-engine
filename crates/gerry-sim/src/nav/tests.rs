@@ -464,7 +464,10 @@ fn nav_deterministic_golden_hash_and_entity_freed() {
 #[test]
 fn nav_world_heap_size_within_2_5_mib_ceiling() {
     let bytes = core::mem::size_of::<NavWorld>();
-    eprintln!("Box<NavWorld> size = {bytes} B ({:.3} MiB)", (bytes as f64) / (1024.0 * 1024.0));
+    eprintln!(
+        "Box<NavWorld> size = {bytes} B ({:.3} MiB)",
+        (bytes as f64) / (1024.0 * 1024.0)
+    );
     assert!(
         bytes <= 2_621_440,
         "NavWorld size {bytes} B exceeded 2.5 MiB (2,621,440 B) ceiling!"
@@ -493,7 +496,11 @@ fn nav_phase1_ring_overflow_guard_cmd_drop_unreachable_goal_and_flags() {
     nav.apply_queue(&mut q, &mut scene, &aosoa);
     assert_eq!(q.dropped(), 0);
     assert_eq!(nav.cmd_queue_dropped, 6);
-    assert_ne!(nav.info().flags & (1 << 10), 0, "cmd queue drop bit 10 must be set");
+    assert_ne!(
+        nav.info().flags & (1 << 10),
+        0,
+        "cmd queue drop bit 10 must be set"
+    );
 
     // 2. Unreachable goal tracking (`snap_seed_to_passable` fails inside solid wall block -> bit 9)
     let w = nav.grid.desc.w as usize;
@@ -505,7 +512,11 @@ fn nav_phase1_ring_overflow_guard_cmd_drop_unreachable_goal_and_flags() {
     }
     nav.grid.rebuild_effective_cost();
     assert!(nav.solver.set_goal(1, -16.0, -16.0, 0, &nav.grid));
-    assert_ne!(nav.info().flags & (1 << 9), 0, "unreachable goal bit 9 must be set");
+    assert_ne!(
+        nav.info().flags & (1 << 9),
+        0,
+        "unreachable goal bit 9 must be set"
+    );
 
     // 3. Ready (0..4) & Building (4..8) flags + Sliced flowgen (64 rows/tick) on 256x256
     let mut nav256 = NavWorld::boxed_new();
@@ -513,13 +524,24 @@ fn nav_phase1_ring_overflow_guard_cmd_drop_unreachable_goal_and_flags() {
     nav256.grid.rebuild_effective_cost();
     nav256.solver.set_goal(0, 0.0, 0.0, 0, &nav256.grid);
     assert_eq!(nav256.info().flags & 1, 0, "slot 0 not ready before build");
-    assert_ne!(nav256.info().flags & (1 << 4), 0, "slot 0 building bit 4 must be set");
+    assert_ne!(
+        nav256.info().flags & (1 << 4),
+        0,
+        "slot 0 building bit 4 must be set"
+    );
 
     let mut flow_ticks = 0u32;
     let mut aosoa_mut = AoSoAWorld::boxed_initialized();
     while nav256.solver.has_pending_work() {
         arena.reset();
-        nav256.step_tick(&mut scene, &mut aosoa_mut, &mut arena, flow_ticks, 1.0 / 60.0, true);
+        nav256.step_tick(
+            &mut scene,
+            &mut aosoa_mut,
+            &mut arena,
+            flow_ticks,
+            1.0 / 60.0,
+            true,
+        );
         let st = nav256.stats();
         if st.flow_cells > 0 {
             assert!(
@@ -530,9 +552,20 @@ fn nav_phase1_ring_overflow_guard_cmd_drop_unreachable_goal_and_flags() {
             flow_ticks += 1;
         }
     }
-    assert!(flow_ticks >= 4, "256x256 flowgen must slice across >= 4 ticks, got {flow_ticks}");
-    assert_ne!(nav256.info().flags & 1, 0, "slot 0 ready bit 0 must be set after completion");
-    assert_eq!(nav256.info().flags & (1 << 4), 0, "slot 0 building bit 4 must clear after completion");
+    assert!(
+        flow_ticks >= 4,
+        "256x256 flowgen must slice across >= 4 ticks, got {flow_ticks}"
+    );
+    assert_ne!(
+        nav256.info().flags & 1,
+        0,
+        "slot 0 ready bit 0 must be set after completion"
+    );
+    assert_eq!(
+        nav256.info().flags & (1 << 4),
+        0,
+        "slot 0 building bit 4 must clear after completion"
+    );
 
     // 4. Ring/queue capacity check BEFORE writing integ[nb] -> zero unexpanded holes & telemetry bit 8
     let mut nav_ov = NavWorld::boxed_new();
@@ -565,7 +598,11 @@ fn nav_phase1_ring_overflow_guard_cmd_drop_unreachable_goal_and_flags() {
     arena.reset();
     nav_ov.step_tick(&mut scene, &mut aosoa_mut, &mut arena, 0, 1.0 / 60.0, false);
     assert_eq!(nav_ov.stats()._reserved[0], nav_ov.solver.overflow_dropped);
-    assert_ne!(nav_ov.info().flags & (1 << 8), 0, "overflow bit 8 must be set");
+    assert_ne!(
+        nav_ov.info().flags & (1 << 8),
+        0,
+        "overflow bit 8 must be set"
+    );
 }
 
 #[test]
@@ -585,12 +622,18 @@ fn nav_phase1_incremental_stamp_hash_matches_full_recompute_bitwise() {
         assert!(nav.grid.stamp_circle(1, x, z, 3.5, 25));
         let inc = nav.grid.grid_hash;
         nav.grid.recompute_hash();
-        assert_eq!(inc, nav.grid.grid_hash, "incremental moving stamp hash mismatch at step {step}");
+        assert_eq!(
+            inc, nav.grid.grid_hash,
+            "incremental moving stamp hash mismatch at step {step}"
+        );
 
         assert!(nav.grid.stamp_circle(2, x + 2.0, z - 1.5, 2.5, NAV_WALL));
         let inc2 = nav.grid.grid_hash;
         nav.grid.recompute_hash();
-        assert_eq!(inc2, nav.grid.grid_hash, "overlapping stamp hash mismatch at step {step}");
+        assert_eq!(
+            inc2, nav.grid.grid_hash,
+            "overlapping stamp hash mismatch at step {step}"
+        );
     }
 
     assert!(nav.grid.unstamp(2));
@@ -599,7 +642,10 @@ fn nav_phase1_incremental_stamp_hash_matches_full_recompute_bitwise() {
     assert_eq!(inc_u2, nav.grid.grid_hash);
 
     assert!(nav.grid.unstamp(1));
-    assert_eq!(nav.grid.grid_hash, baseline_hash, "unstamp all must restore baseline hash bit-for-bit");
+    assert_eq!(
+        nav.grid.grid_hash, baseline_hash,
+        "unstamp all must restore baseline hash bit-for-bit"
+    );
 }
 
 #[test]
@@ -633,8 +679,28 @@ fn nav_phase1_avoid_seq_radius_clamp_and_row_rotation_parity() {
         let row = (i / 10) as f32;
         let col = (i % 10) as f32;
         let pos = [-1.0 + col * 0.25, 0.5, -1.6 + row * 1.1];
-        world.spawn_entity_at(i, pos, [0.0, 0.0, 0.0, 1.0], 0.5, 0.5, [0.0; 3], 0.0, 8, true);
-        world_ref.spawn_entity_at(i, pos, [0.0, 0.0, 0.0, 1.0], 0.5, 0.5, [0.0; 3], 0.0, 8, true);
+        world.spawn_entity_at(
+            i,
+            pos,
+            [0.0, 0.0, 0.0, 1.0],
+            0.5,
+            0.5,
+            [0.0; 3],
+            0.0,
+            8,
+            true,
+        );
+        world_ref.spawn_entity_at(
+            i,
+            pos,
+            [0.0, 0.0, 0.0, 1.0],
+            0.5,
+            0.5,
+            [0.0; 3],
+            0.0,
+            8,
+            true,
+        );
         world.mask_tier_b_crowd.insert(i);
         world_ref.mask_tier_b_crowd.insert(i);
         nav.assign_entity(i, 0, 4.0);
@@ -651,8 +717,15 @@ fn nav_phase1_avoid_seq_radius_clamp_and_row_rotation_parity() {
         &mut near,
     );
     let mut arena = FrameBumpArena::boxed_zeroed();
-    let hash = build_spatial_hash(&mut arena, &world, &near[..chunk_cnt], n_agents, [0.0, 0.0], [0, 2])
-        .expect("hash");
+    let hash = build_spatial_hash(
+        &mut arena,
+        &world,
+        &near[..chunk_cnt],
+        n_agents,
+        [0.0, 0.0],
+        [0, 2],
+    )
+    .expect("hash");
 
     // Verify bitwise match across all 3 row rotations (tick % 3) and odd k_cand=7
     for tick in 0..6u32 {
@@ -688,8 +761,14 @@ fn nav_phase1_avoid_seq_radius_clamp_and_row_rotation_parity() {
     }
     for c in 0..10usize {
         for l in 0..4usize {
-            assert_eq!(world.motion[c].vel_x[l].to_bits(), world_ref.motion[c].vel_x[l].to_bits());
-            assert_eq!(world.motion[c].vel_z[l].to_bits(), world_ref.motion[c].vel_z[l].to_bits());
+            assert_eq!(
+                world.motion[c].vel_x[l].to_bits(),
+                world_ref.motion[c].vel_x[l].to_bits()
+            );
+            assert_eq!(
+                world.motion[c].vel_z[l].to_bits(),
+                world_ref.motion[c].vel_z[l].to_bits()
+            );
         }
     }
 
@@ -818,7 +897,10 @@ fn nav_phase2_i32_flowgen_simd_parity_and_weighted_stamp_detour() {
             p[0] += dir[0] * 0.25;
             p[1] += dir[1] * 0.25;
         }
-        assert!(reached, "weighted detour failed to reach goal (smooth={use_smooth})");
+        assert!(
+            reached,
+            "weighted detour failed to reach goal (smooth={use_smooth})"
+        );
         assert!(
             max_z > 14.0,
             "agent took cost=100 doorway instead of z=+16 bypass (max_z={max_z:.2}, smooth={use_smooth})!"
@@ -829,7 +911,10 @@ fn nav_phase2_i32_flowgen_simd_parity_and_weighted_stamp_detour() {
     assert!(nav.grid_line_of_sight(-15.0, 0.5, 15.0, 0.5)); // pure wall LOS ignores cost=100
     let (_c, dir_around) = nav.sample_flow_toward(0, -15.0, 0.5, 15.0, 0.5);
     // Because cost=100 sits on direct line, sample_flow_toward respects cost_cap and detours toward z=+16!
-    assert!(dir_around[1] > 0.1, "expected +Z bypass detour away from cost=100 doorway, got {dir_around:?}");
+    assert!(
+        dir_around[1] > 0.1,
+        "expected +Z bypass detour away from cost=100 doorway, got {dir_around:?}"
+    );
 }
 
 #[test]

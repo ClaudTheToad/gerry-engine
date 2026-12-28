@@ -8,13 +8,13 @@
 use gerry_abi::{
     pack_ai_agent_word, pack_bus_and_flags, AiBudgetConfig, AiPayload, DebugDrawBuffer,
     DynamicShapeSpec, GameCommand, GameCommandPayload, PoseQuatPayload, Sound3DPayload,
-    SpawnPayload, Vec3Payload, ACTION_MOVE_FORWARD, ACTION_PRIMARY_FIRE, AUDIO_BUS_COMBAT,
-    AI_ABI_VERSION, AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_TARGETABLE, AI_BRAIN_BEHAVIOR_TREE,
+    SpawnPayload, Vec3Payload, ACTION_MOVE_FORWARD, ACTION_PRIMARY_FIRE, AI_ABI_VERSION,
+    AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_TARGETABLE, AI_BRAIN_BEHAVIOR_TREE,
     AI_BUDGET_WORD_LOS_RAYS_PER_TICK, AI_CONFIGURE_APPLY_PRESET, AI_DEBUG_MAGIC,
     AI_DEF_FIELD_MOVE_SPEED, AI_INFO_FLAG_ENABLED, AI_INFO_MAGIC, AI_LOD_AUTO, AI_LOD_FULL,
     AI_LOD_REDUCED, AI_QUALITY_BALANCED, AI_QUALITY_MOBILE, AI_QUALITY_ULTRA, AI_RELATION_HOSTILE,
-    AI_TACTICAL_QUERY_COVER, DEBUG_MASK_ALL, DYNAMIC_SHAPE_SPHERE, FEATURE_AI, FEATURE_COLLISION,
-    FEATURE_DEBUG_DRAW, FEATURE_GAME, GAME_CMD_MAGIC, GAME_EVENT_AI_NOISE_HEARD,
+    AI_TACTICAL_QUERY_COVER, AUDIO_BUS_COMBAT, DEBUG_MASK_ALL, DYNAMIC_SHAPE_SPHERE, FEATURE_AI,
+    FEATURE_COLLISION, FEATURE_DEBUG_DRAW, FEATURE_GAME, GAME_CMD_MAGIC, GAME_EVENT_AI_NOISE_HEARD,
     GAME_EVENT_AI_TACTICAL_RESULT, GAME_EVENT_COLLISION_START, GAME_EVENT_MAGIC,
     GAME_EVENT_SPAWN_FAILED, GAME_EVENT_VOICE_ENDED, GAME_NONE_ENTITY, GAME_OP_AI_AGENT_REMOVE,
     GAME_OP_AI_AGENT_SET, GAME_OP_AI_CONFIGURE, GAME_OP_AI_DEF_SET, GAME_OP_AI_EMIT_NOISE,
@@ -672,9 +672,7 @@ fn gameplay_api_ai_opcodes_features_budgets_and_determinism() {
         let stress_ft =
             std::slice::from_raw_parts(sim_feature_table_ptr(), sim_feature_table_len() as usize);
         assert!(!stress_ft.iter().any(|e| e.feature_id == FEATURE_AI));
-        assert!(!stress_ft
-            .iter()
-            .any(|e| e.feature_id == FEATURE_DEBUG_DRAW));
+        assert!(!stress_ft.iter().any(|e| e.feature_id == FEATURE_DEBUG_DRAW));
         assert_eq!((*sim_ai_info_ptr()).magic, 0);
         assert!(sim_ai_flight_ptr().is_null());
         assert_eq!(sim_ai_flight_len(), 0);
@@ -833,8 +831,11 @@ fn gameplay_api_ai_opcodes_features_budgets_and_determinism() {
             let target_e = sim_entity_alloc();
             let agent_a = sim_entity_alloc();
             let agent_b = sim_entity_alloc();
-            for (e, px, pz) in [(target_e, 0.0f32, 0.0f32), (agent_a, 8.0, 0.0), (agent_b, 12.0, 4.0)]
-            {
+            for (e, px, pz) in [
+                (target_e, 0.0f32, 0.0f32),
+                (agent_a, 8.0, 0.0),
+                (agent_b, 12.0, 4.0),
+            ] {
                 push_cmd(GameCommand {
                     opcode: GAME_OP_SPAWN_LIGHT,
                     flags: 0,
@@ -972,7 +973,9 @@ fn gameplay_api_ai_opcodes_features_budgets_and_determinism() {
                 let ev = &*sim_event_ptr();
                 let slots = &ev.slots[..ev.header.count as usize];
                 saw_noise |= slots.iter().any(|e| e.kind == GAME_EVENT_AI_NOISE_HEARD);
-                saw_tactical |= slots.iter().any(|e| e.kind == GAME_EVENT_AI_TACTICAL_RESULT);
+                saw_tactical |= slots
+                    .iter()
+                    .any(|e| e.kind == GAME_EVENT_AI_TACTICAL_RESULT);
             }
             assert!(saw_noise, "expected GAME_EVENT_AI_NOISE_HEARD");
             assert!(saw_tactical, "expected GAME_EVENT_AI_TACTICAL_RESULT");

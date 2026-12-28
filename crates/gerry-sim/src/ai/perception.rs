@@ -9,8 +9,8 @@
 use super::archetype::{AgentDefTable, ARCHETYPE_FLAG_PERIPHERAL_SENSE};
 use super::blackboard::{
     HotAgentArrays, RichAgentData, RichAgentPool, AI_STATE_DEAD, AI_STATE_IDLE,
-    AI_STATE_INVESTIGATE, AI_STATE_PATROL, NO_RICH_SLOT, RICH_MEM_BT_INTERRUPTED,
-    RICH_MEM_HAS_LOS, RICH_MEM_LKP_VALID, RICH_MEM_NOISE_VALID, RICH_MEM_TLS_VALID,
+    AI_STATE_INVESTIGATE, AI_STATE_PATROL, NO_RICH_SLOT, RICH_MEM_BT_INTERRUPTED, RICH_MEM_HAS_LOS,
+    RICH_MEM_LKP_VALID, RICH_MEM_NOISE_VALID, RICH_MEM_TLS_VALID,
 };
 use super::factions::{FactionRegistry, TargetIndex};
 use crate::anim::push_game_event;
@@ -406,11 +406,10 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
         }
 
         // Validate existing target handle first
-        let prev_target_idx = resolve_live_idx(prev_target_handle, entities, aosoa)
-            .filter(|&ti| {
-                factions.mask_targetable.contains(ti)
-                    && factions.is_hostile(hot.faction[a_idx], factions.target_faction[ti as usize])
-            });
+        let prev_target_idx = resolve_live_idx(prev_target_handle, entities, aosoa).filter(|&ti| {
+            factions.mask_targetable.contains(ti)
+                && factions.is_hostile(hot.faction[a_idx], factions.target_faction[ti as usize])
+        });
         if prev_target_handle != GAME_NONE_ENTITY && prev_target_idx.is_none() {
             let a_pos = aosoa.entity_position(agent_idx);
             hot.target_handle[a_idx] = GAME_NONE_ENTITY;
@@ -564,9 +563,8 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
             if let Some(r) = rich.get_mut(rslot) {
                 r.mem_flags &= !RICH_MEM_HAS_LOS;
                 if hot.target_handle[a_idx] != GAME_NONE_ENTITY {
-                    let period = budget.lod_period_ticks
-                        [(hot.lod_tier(a_idx) as usize).min(3)]
-                    .max(1) as u16;
+                    let period = budget.lod_period_ticks[(hot.lod_tier(a_idx) as usize).min(3)]
+                        .max(1) as u16;
                     r.forget_ttl_ticks = r.forget_ttl_ticks.saturating_sub(period);
                     if r.forget_ttl_ticks == 0 {
                         let lost_h = hot.target_handle[a_idx];

@@ -11,9 +11,7 @@
 use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
 use crate::arena::FrameBumpArena;
 use crate::hibitset::HiBitSet64;
-use gerry_abi::{
-    AI_MAX_FACTIONS, AI_RELATION_FRIENDLY, AI_RELATION_HOSTILE, AI_RELATION_NEUTRAL,
-};
+use gerry_abi::{AI_MAX_FACTIONS, AI_RELATION_FRIENDLY, AI_RELATION_HOSTILE, AI_RELATION_NEUTRAL};
 
 /// Maximum targets tracked simultaneously in [`AttackTokenPool`] (`1024`).
 pub const AI_MAX_TOKEN_TARGETS: usize = 1024;
@@ -254,9 +252,7 @@ impl AttackTokenPool {
             slot.holders[vi] = AttackTokenHolder::empty();
             slot.used_tokens = slot.used_tokens.saturating_sub(removed_cost);
             slot.holder_count = slot.holder_count.saturating_sub(1);
-            self.total_active_tokens = self
-                .total_active_tokens
-                .saturating_sub(removed_cost as u32);
+            self.total_active_tokens = self.total_active_tokens.saturating_sub(removed_cost as u32);
         }
 
         if slot.used_tokens.saturating_add(req_cost) > slot.max_tokens {

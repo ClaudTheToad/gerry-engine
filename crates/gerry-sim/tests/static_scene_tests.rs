@@ -949,7 +949,13 @@ fn raycast_known_pillar_floor_and_inside_start_geometry() {
 
     // Inner pillar #1 at (22, 4, 0), half = [1.1, 4.0, 1.1] -> entry face at x = 20.9.
     let (idx, toi) = scene
-        .raycast_closest([14.0, 2.0, 0.0], [1.0, 0.0, 0.0], 20.0, GCOL_SHAPE_FLAG_PHYS, 0)
+        .raycast_closest(
+            [14.0, 2.0, 0.0],
+            [1.0, 0.0, 0.0],
+            20.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0,
+        )
         .expect("pillar hit");
     assert_eq!(idx, 1);
     assert!((toi - 6.9).abs() < 1.0e-4, "toi={toi}");
@@ -960,19 +966,43 @@ fn raycast_known_pillar_floor_and_inside_start_geometry() {
 
     // Straight down onto the floor (top y = 0) from y = 2 (2D builds use the point fallback).
     let (fidx, ftoi) = scene
-        .raycast_closest([0.0, 2.0, 5.0], [0.0, -1.0, 0.0], 10.0, GCOL_SHAPE_FLAG_PHYS, 0)
+        .raycast_closest(
+            [0.0, 2.0, 5.0],
+            [0.0, -1.0, 0.0],
+            10.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0,
+        )
         .expect("floor hit");
     assert_eq!(fidx, 0);
     assert!((ftoi - 2.0).abs() < 1.0e-4);
-    assert!(scene.raycast_any([0.0, 2.0, 5.0], [0.0, -1.0, 0.0], 10.0, GCOL_SHAPE_FLAG_PHYS, 0));
+    assert!(scene.raycast_any(
+        [0.0, 2.0, 5.0],
+        [0.0, -1.0, 0.0],
+        10.0,
+        GCOL_SHAPE_FLAG_PHYS,
+        0
+    ));
     // Straight up into open sky -> nothing.
     assert!(scene
-        .raycast_closest([0.0, 2.0, 5.0], [0.0, 1.0, 0.0], 50.0, GCOL_SHAPE_FLAG_PHYS, 0)
+        .raycast_closest(
+            [0.0, 2.0, 5.0],
+            [0.0, 1.0, 0.0],
+            50.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0
+        )
         .is_none());
 
     // Ray starting inside the solid pillar reports toi = 0.
     let (iidx, itoi) = scene
-        .raycast_closest([22.0, 2.0, 0.0], [0.0, 0.0, 1.0], 10.0, GCOL_SHAPE_FLAG_PHYS, 0)
+        .raycast_closest(
+            [22.0, 2.0, 0.0],
+            [0.0, 0.0, 1.0],
+            10.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0,
+        )
         .expect("inside start");
     assert_eq!(iidx, 1);
     assert_eq!(itoi, 0.0);
@@ -1012,7 +1042,13 @@ fn raycast_door_group_toggle_exclude_group_and_flag_filters() {
         .raycast_closest(a, [0.0, 0.0, 1.0], 10.0, GCOL_SHAPE_FLAG_PHYS, 0)
         .is_none());
     let (fidx, ftoi) = scene
-        .raycast_closest([0.0, 1.0, 0.0], [0.0, -1.0, 0.0], 5.0, GCOL_SHAPE_FLAG_PHYS, 0)
+        .raycast_closest(
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            5.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0,
+        )
         .expect("floor");
     assert_eq!(fidx, 0);
     assert!((ftoi - 1.0).abs() < 1.0e-4);
@@ -1103,7 +1139,13 @@ fn dim3_raycast_obb_hull_and_trimesh_leaf_paths() {
     );
     let sc_obb = StaticScene::from_gcol(&blob_obb).expect("obb scene");
     let (oi, ot) = sc_obb
-        .raycast_closest([0.0, 1.0, -5.0], [0.0, 0.0, 1.0], 10.0, GCOL_SHAPE_FLAG_PHYS, 0)
+        .raycast_closest(
+            [0.0, 1.0, -5.0],
+            [0.0, 0.0, 1.0],
+            10.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0,
+        )
         .expect("obb hit");
     assert_eq!(oi, 0);
     assert!((ot - 3.0).abs() < 1.0e-3, "obb toi={ot}");
@@ -1149,11 +1191,23 @@ fn dim3_raycast_obb_hull_and_trimesh_leaf_paths() {
         );
         let sc = StaticScene::from_gcol(&blob).expect("mesh scene");
         let (mi, mt) = sc
-            .raycast_closest([0.0, 2.0, 3.0], [0.0, 0.0, -1.0], 10.0, GCOL_SHAPE_FLAG_PHYS, 0)
+            .raycast_closest(
+                [0.0, 2.0, 3.0],
+                [0.0, 0.0, -1.0],
+                10.0,
+                GCOL_SHAPE_FLAG_PHYS,
+                0,
+            )
             .expect("mesh hit");
         assert_eq!(mi, 0);
         assert!((mt - 2.7).abs() < 1.0e-3, "kind {kind} toi={mt}");
-        assert!(sc.raycast_any([0.0, 2.0, 3.0], [0.0, 0.0, -1.0], 10.0, GCOL_SHAPE_FLAG_PHYS, 0));
+        assert!(sc.raycast_any(
+            [0.0, 2.0, 3.0],
+            [0.0, 0.0, -1.0],
+            10.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0
+        ));
         assert!(!sc.has_line_of_sight([0.0, 2.0, 3.0], [0.0, 2.0, -3.0]));
         assert!(sc.has_line_of_sight([0.0, 7.0, 3.0], [0.0, 7.0, -3.0]));
     }

@@ -27,8 +27,8 @@ use blackboard::{
 use factions::{FactionRegistry, TargetIndex};
 use locomotion::step_locomotion_with_hint;
 use perception::{
-    resolve_handle_for_idx, resolve_live_idx, step_noise_events, step_vision_and_memory, NoiseEvent,
-    PerceptionState,
+    resolve_handle_for_idx, resolve_live_idx, step_noise_events, step_vision_and_memory,
+    NoiseEvent, PerceptionState,
 };
 use scheduler::{
     emit_debug_draw, record_budget_deferral, required_sched_scratch_u16,
@@ -46,14 +46,14 @@ use gerry_abi::{
     unpack_ai_agent_word, AiBudgetConfig, AiFlightRecord, AiInfo, AiStats, DebugDrawBuffer,
     GameCommand, GameEvent, GameEventBuffer, AI_ABI_VERSION, AI_AGENT_FLAG_NAV,
     AI_AGENT_FLAG_TARGETABLE, AI_BRAIN_CROWD_FSM, AI_BRAIN_NONE, AI_BUDGET_WORD_COUNT,
-    AI_CONFIGURE_APPLY_PRESET, AI_FLIGHT_DAMAGED, AI_FLIGHT_RECORD_CAPACITY, AI_INFO_FLAG_DEBUG_DRAW,
-    AI_INFO_FLAG_BUDGET_SATURATED, AI_INFO_FLAG_ENABLED, AI_INFO_FLAG_FLIGHT_RECORDER,
-    AI_INFO_MAGIC, AI_LOD_AUTO, AI_LOD_CROWD, AI_LOD_FULL, AI_LOD_REDUCED, AI_MAX_ARCHETYPES,
-    AI_MAX_AGENTS, GAME_EVENT_AI_DAMAGED, GAME_EVENT_AI_KILLED, GAME_NONE_ENTITY,
-    GAME_OP_AI_AGENT_REMOVE, GAME_OP_AI_AGENT_SET, GAME_OP_AI_CONFIGURE, GAME_OP_AI_DEF_SET,
-    GAME_OP_AI_EMIT_NOISE, GAME_OP_AI_FACTION_RELATION, GAME_OP_AI_MARK_TARGETABLE,
-    GAME_OP_AI_SET_DEBUG_MASK, GAME_OP_AI_SET_LOD_TIER, GAME_OP_AI_SET_TARGET,
-    GAME_OP_AI_TACTICAL_QUERY,
+    AI_CONFIGURE_APPLY_PRESET, AI_FLIGHT_DAMAGED, AI_FLIGHT_RECORD_CAPACITY,
+    AI_INFO_FLAG_BUDGET_SATURATED, AI_INFO_FLAG_DEBUG_DRAW, AI_INFO_FLAG_ENABLED,
+    AI_INFO_FLAG_FLIGHT_RECORDER, AI_INFO_MAGIC, AI_LOD_AUTO, AI_LOD_CROWD, AI_LOD_FULL,
+    AI_LOD_REDUCED, AI_MAX_AGENTS, AI_MAX_ARCHETYPES, GAME_EVENT_AI_DAMAGED, GAME_EVENT_AI_KILLED,
+    GAME_NONE_ENTITY, GAME_OP_AI_AGENT_REMOVE, GAME_OP_AI_AGENT_SET, GAME_OP_AI_CONFIGURE,
+    GAME_OP_AI_DEF_SET, GAME_OP_AI_EMIT_NOISE, GAME_OP_AI_FACTION_RELATION,
+    GAME_OP_AI_MARK_TARGETABLE, GAME_OP_AI_SET_DEBUG_MASK, GAME_OP_AI_SET_LOD_TIER,
+    GAME_OP_AI_SET_TARGET, GAME_OP_AI_TACTICAL_QUERY,
 };
 
 /// Maximum `Box<AiWorld>` footprint (`2.6 MiB = 2,726,297 B`, well below `2,750,000 B`).
@@ -128,8 +128,7 @@ impl AiWorld {
         self.tactical.reset_in_place();
         self.scheduler.reset_in_place();
         self.debug_draw = DebugDrawBuffer::zeroed();
-        self.debug_draw
-            .begin_frame(self.budget.debug_mask, 0, 0);
+        self.debug_draw.begin_frame(self.budget.debug_mask, 0, 0);
     }
 
     /// Registers or updates an AI agent on `entity_idx` (`0..51,200`).
@@ -577,7 +576,10 @@ impl AiWorld {
                 sched_u16
             };
             let total_u16 = sched_u16 + temp_cap.max(target_u16);
-            let avail_u16 = arena.capacity_bytes().saturating_sub(arena.used_bytes() + 64) / 2;
+            let avail_u16 = arena
+                .capacity_bytes()
+                .saturating_sub(arena.used_bytes() + 64)
+                / 2;
             let alloc_u16 = if total_u16 <= avail_u16 {
                 total_u16
             } else {
@@ -605,23 +607,24 @@ impl AiWorld {
                 let def_cnt = sched.deferred_count;
                 let ctx_orca = sched.has_context_orca;
 
-                let target_index = if target_u16 > 0 && !think_batch.is_empty() && tail_raw.len() >= target_u16 {
-                    // SAFETY: `TargetIndex::build_in_slice` initializes `counts`/`cell_start` or `ids`.
-                    let target_buf = unsafe {
-                        core::slice::from_raw_parts_mut(
-                            tail_raw.as_mut_ptr() as *mut u16,
-                            target_u16,
+                let target_index =
+                    if target_u16 > 0 && !think_batch.is_empty() && tail_raw.len() >= target_u16 {
+                        // SAFETY: `TargetIndex::build_in_slice` initializes `counts`/`cell_start` or `ids`.
+                        let target_buf = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                tail_raw.as_mut_ptr() as *mut u16,
+                                target_u16,
+                            )
+                        };
+                        TargetIndex::build_in_slice(
+                            target_buf,
+                            &self.factions,
+                            aosoa,
+                            scene.ground_axes(),
                         )
+                    } else {
+                        TargetIndex::Empty
                     };
-                    TargetIndex::build_in_slice(
-                        target_buf,
-                        &self.factions,
-                        aosoa,
-                        scene.ground_axes(),
-                    )
-                } else {
-                    TargetIndex::Empty
-                };
 
                 let flight_ring = &mut self.scheduler;
 
@@ -782,7 +785,10 @@ impl AiWorld {
         mix(&mut h, self.scheduler.stats.tick as u64);
         mix(&mut h, self.scheduler.stats.thinks_this_tick as u64);
         mix(&mut h, self.scheduler.stats.los_rays_this_tick as u64);
-        mix(&mut h, self.scheduler.stats.astar_expansions_this_tick as u64);
+        mix(
+            &mut h,
+            self.scheduler.stats.astar_expansions_this_tick as u64,
+        );
 
         self.factions.mask_ai_active.for_each_entity(|eid| {
             let i = eid as usize;

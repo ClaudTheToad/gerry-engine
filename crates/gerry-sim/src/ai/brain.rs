@@ -203,7 +203,11 @@ pub enum ResponseCurve {
 impl ResponseCurve {
     #[inline]
     pub fn eval(self, x: f32) -> f32 {
-        let cx = if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
+        let cx = if x.is_finite() {
+            x.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let y = match self {
             ResponseCurve::Linear { m, b } => m * cx + b,
             ResponseCurve::Quadratic { m, k, c } => {
@@ -452,8 +456,7 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
             let d = self.defs.get(arch_id);
             (d.flags, d.attack_range)
         };
-        let low_hp =
-            (flags & ARCHETYPE_FLAG_CAN_FLEE) != 0 && self.hot.hp[idx] < max_hp * 0.2;
+        let low_hp = (flags & ARCHETYPE_FLAG_CAN_FLEE) != 0 && self.hot.hp[idx] < max_hp * 0.2;
 
         let target_h = self.hot.target_handle[idx];
         if low_hp && target_h != GAME_NONE_ENTITY {
@@ -510,13 +513,9 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
             .filter(|r| r.max_hp_override > 0.0)
             .map_or(max_hp, |r| r.max_hp_override);
         if (def.flags & ARCHETYPE_FLAG_CAN_FLEE) != 0 && self.hot.hp[idx] < eff_max * 0.25 {
-            if let Some((t_pos, _)) = agent_known_target_pos(
-                idx,
-                self.hot,
-                rich_copy.as_ref(),
-                self.entities,
-                self.aosoa,
-            ) {
+            if let Some((t_pos, _)) =
+                agent_known_target_pos(idx, self.hot, rich_copy.as_ref(), self.entities, self.aosoa)
+            {
                 self.request_tactical_if_ready(
                     agent_idx,
                     rslot,
@@ -598,13 +597,8 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
             max_hp
         };
         let hp_ratio = (self.hot.hp[idx] / eff_max).clamp(0.0, 1.0);
-        let known = agent_known_target_pos(
-            idx,
-            self.hot,
-            Some(&rich_copy),
-            self.entities,
-            self.aosoa,
-        );
+        let known =
+            agent_known_target_pos(idx, self.hot, Some(&rich_copy), self.entities, self.aosoa);
         let (has_target, has_los, dist) = match known {
             Some((tp, los)) => (true, los, self.dist_to_pos_sq(a_pos, tp).sqrt()),
             None => (false, false, def.sight_range * 2.0),
@@ -613,7 +607,11 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
 
         // 0: Idle/Patrol, 1: Attack, 2: Chase, 3: TakeCover, 4: Flank, 5: Investigate
         let mut scores = [0.0f32; 6];
-        scores[0] = if !has_target && !has_noise { 0.35 } else { 0.05 };
+        scores[0] = if !has_target && !has_noise {
+            0.35
+        } else {
+            0.05
+        };
 
         if has_target {
             let norm_d = (dist / def.attack_range.max(1.0)).clamp(0.0, 1.0);
@@ -630,9 +628,8 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
                 0.0
             };
 
-            let chase_dist = ResponseCurve::Logistic { k: 6.0, mid: 0.4 }.eval(
-                (dist / def.sight_range.max(1.0)).clamp(0.0, 1.0),
-            );
+            let chase_dist = ResponseCurve::Logistic { k: 6.0, mid: 0.4 }
+                .eval((dist / def.sight_range.max(1.0)).clamp(0.0, 1.0));
             scores[2] = iaus_compensate(&[chase_dist, 0.85]);
 
             if (def.flags & ARCHETYPE_FLAG_CAN_COVER) != 0 {
@@ -757,12 +754,13 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
         }
 
         // If an action node is running and waiting, resume directly WITHOUT traversing root!
-        let period = self.budget.lod_period_ticks[(self.hot.lod_tier(idx) as usize).min(3)].max(1)
-            as u16;
+        let period =
+            self.budget.lod_period_ticks[(self.hot.lod_tier(idx) as usize).min(3)].max(1) as u16;
         if r.bt_wait_ticks > 0 && (r.bt_active_node as usize) < DEFAULT_TACTICAL_BT.len() {
             r.bt_wait_ticks = r.bt_wait_ticks.saturating_sub(period);
             if r.bt_wait_ticks > 0 {
-                if let BtNode::Action { action, .. } = DEFAULT_TACTICAL_BT[r.bt_active_node as usize]
+                if let BtNode::Action { action, .. } =
+                    DEFAULT_TACTICAL_BT[r.bt_active_node as usize]
                 {
                     if let Some(rm) = self.rich.get_mut(rslot) {
                         *rm = r;
@@ -945,7 +943,9 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
                     false
                 }
             }
-            BtCond::HasLkpOrNoise => (r.mem_flags & (RICH_MEM_LKP_VALID | RICH_MEM_NOISE_VALID)) != 0,
+            BtCond::HasLkpOrNoise => {
+                (r.mem_flags & (RICH_MEM_LKP_VALID | RICH_MEM_NOISE_VALID)) != 0
+            }
             BtCond::HasCoverPos => (r.mem_flags & RICH_MEM_TACTICAL_VALID) != 0,
             BtCond::OutsideLeash => {
                 (r.mem_flags & RICH_MEM_HOME_VALID) != 0
@@ -1075,7 +1075,11 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
         if self.nav.is_none() || rslot == NO_RICH_SLOT {
             return;
         }
-        let gz = if self.use_xy { goal_pos[1] } else { goal_pos[2] };
+        let gz = if self.use_xy {
+            goal_pos[1]
+        } else {
+            goal_pos[2]
+        };
         let goal_2d = [goal_pos[0], gz];
         let need_req = if let Some(r) = self.rich.get(rslot) {
             let dx = r.astar_goal[0] - goal_2d[0];

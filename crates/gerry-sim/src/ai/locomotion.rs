@@ -10,8 +10,8 @@ use super::archetype::AgentDefTable;
 use super::blackboard::{
     HotAgentArrays, RichAgentData, RichAgentPool, AI_STATE_ATTACK, AI_STATE_CHASE, AI_STATE_COVER,
     AI_STATE_DEAD, AI_STATE_FLANK, AI_STATE_FLEE, AI_STATE_IDLE, AI_STATE_INVESTIGATE,
-    AI_STATE_PATROL, AI_STATE_RETURN_HOME, ASTAR_STATUS_READY, NO_RICH_SLOT,
-    RICH_MEM_HOME_VALID, RICH_MEM_LKP_VALID, RICH_MEM_NOISE_VALID, RICH_MEM_TACTICAL_VALID,
+    AI_STATE_PATROL, AI_STATE_RETURN_HOME, ASTAR_STATUS_READY, NO_RICH_SLOT, RICH_MEM_HOME_VALID,
+    RICH_MEM_LKP_VALID, RICH_MEM_NOISE_VALID, RICH_MEM_TACTICAL_VALID,
 };
 use super::factions::FactionRegistry;
 use super::perception::{agent_known_target_pos, resolve_live_idx};
@@ -465,10 +465,10 @@ impl<'a> LocomotionNeighborIndex<'a> {
     fn for_each_neighbor(&self, x: f32, z: f32, mut f: impl FnMut(u32)) {
         let max_c = (self.hw as i32) - 1;
         let max_f = max_c as f32;
-        let cx = (((x - self.win_ox) * self.inv_cell + 1.0).clamp(0.0, max_f) as i32)
-            .clamp(0, max_c);
-        let cz = (((z - self.win_oz) * self.inv_cell + 1.0).clamp(0.0, max_f) as i32)
-            .clamp(0, max_c);
+        let cx =
+            (((x - self.win_ox) * self.inv_cell + 1.0).clamp(0.0, max_f) as i32).clamp(0, max_c);
+        let cz =
+            (((z - self.win_oz) * self.inv_cell + 1.0).clamp(0.0, max_f) as i32).clamp(0, max_c);
         let x0 = (cx - 1).max(0) as usize;
         let x1 = (cx + 1).min(max_c) as usize;
         let z0 = (cz - 1).max(0) as usize;
@@ -604,8 +604,8 @@ pub fn step_locomotion_with_hint(
     }
 
     let orca_cap = budget.avoid_max_near;
-    let need_neighbor_idx =
-        orca_cap > 0 && has_context_orca_hint.unwrap_or_else(|| has_any_context_orca(factions, hot));
+    let need_neighbor_idx = orca_cap > 0
+        && has_context_orca_hint.unwrap_or_else(|| has_any_context_orca(factions, hot));
 
     let mark = arena.mark();
     let neighbor_idx = if need_neighbor_idx {
@@ -723,23 +723,11 @@ pub fn step_locomotion_with_hint(
                 let az = if use_xy { apos[1] } else { apos[2] };
 
                 let (goal_dir, desired_speed) = compute_goal_direction(
-                    agent_idx,
-                    a_idx,
-                    state,
-                    ax,
-                    az,
-                    def,
-                    hot,
-                    rich,
-                    entities,
-                    aosoa,
-                    nav,
-                    use_xy,
+                    agent_idx, a_idx, state, ax, az, def, hot, rich, entities, aosoa, nav, use_xy,
                 );
 
-                let do_context_orca = lod <= AI_LOD_REDUCED
-                    && near_orca_evals < orca_cap
-                    && slot_dirs.is_some();
+                let do_context_orca =
+                    lod <= AI_LOD_REDUCED && near_orca_evals < orca_cap && slot_dirs.is_some();
 
                 let (mut vx, mut vz) = if desired_speed <= 1.0e-4 {
                     (0.0f32, 0.0f32)
@@ -772,7 +760,11 @@ pub fn step_locomotion_with_hint(
                         if speed_sq < (desired_speed * 0.22) * (desired_speed * 0.22) {
                             r.stuck_ticks = r.stuck_ticks.saturating_add(1);
                             if r.stuck_ticks >= 4 {
-                                let sign = if (agent_idx & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                                let sign = if (agent_idx & 1) == 0 {
+                                    1.0f32
+                                } else {
+                                    -1.0f32
+                                };
                                 let perp_x = -goal_dir[1] * sign;
                                 let perp_z = goal_dir[0] * sign;
                                 vx = (goal_dir[0] * 0.7 + perp_x * 0.65) * desired_speed * 0.85;
@@ -835,13 +827,7 @@ pub fn step_locomotion_with_hint(
 
                 if auto_integrate_positions {
                     integrate_agent_with_wall_slide(
-                        aosoa,
-                        agent_idx,
-                        vx,
-                        vz,
-                        dt_step,
-                        nav_grid,
-                        use_xy,
+                        aosoa, agent_idx, vx, vz, dt_step, nav_grid, use_xy,
                     );
                 }
             }
@@ -866,7 +852,11 @@ fn steer_crowd_lane(
 ) {
     let b = &aosoa.bounds[chunk_idx];
     let ax = b.curr_px[lane];
-    let az = if use_xy { b.curr_py[lane] } else { b.curr_pz[lane] };
+    let az = if use_xy {
+        b.curr_py[lane]
+    } else {
+        b.curr_pz[lane]
+    };
 
     let mut face_override: Option<[f32; 2]> = None;
     let (vx, vz) = match state {
@@ -900,7 +890,11 @@ fn steer_crowd_lane(
                 let tl = ti as usize & 3;
                 let tb = &aosoa.bounds[tc];
                 let tx = tb.curr_px[tl];
-                let tz = if use_xy { tb.curr_py[tl] } else { tb.curr_pz[tl] };
+                let tz = if use_xy {
+                    tb.curr_py[tl]
+                } else {
+                    tb.curr_pz[tl]
+                };
                 let dx = tx - ax;
                 let dz = tz - az;
                 let d2 = dx * dx + dz * dz;
@@ -921,7 +915,11 @@ fn steer_crowd_lane(
                 let tl = ti as usize & 3;
                 let tb = &aosoa.bounds[tc];
                 let tx = tb.curr_px[tl];
-                let tz = if use_xy { tb.curr_py[tl] } else { tb.curr_pz[tl] };
+                let tz = if use_xy {
+                    tb.curr_py[tl]
+                } else {
+                    tb.curr_pz[tl]
+                };
                 let dx = tx - ax;
                 let dz = tz - az;
                 let d2 = dx * dx + dz * dz;
@@ -959,7 +957,11 @@ fn steer_crowd_lane(
                 let tl = ti as usize & 3;
                 let tb = &aosoa.bounds[tc];
                 let tx = tb.curr_px[tl];
-                let tz = if use_xy { tb.curr_py[tl] } else { tb.curr_pz[tl] };
+                let tz = if use_xy {
+                    tb.curr_py[tl]
+                } else {
+                    tb.curr_pz[tl]
+                };
                 let dx = ax - tx;
                 let dz = az - tz;
                 let d2 = dx * dx + dz * dz;
@@ -1113,15 +1115,7 @@ fn step_crowd_chunk4(
             let lod = hot.lod_tier(a_idx);
             if lod != AI_LOD_DORMANT || ((tick >> 2) & 3) as usize == (chunk_idx & 3) {
                 steer_crowd_lane(
-                    chunk_idx,
-                    steer_lane,
-                    a_idx,
-                    state,
-                    use_xy,
-                    aosoa,
-                    entities,
-                    hot,
-                    defs,
+                    chunk_idx, steer_lane, a_idx, state, use_xy, aosoa, entities, hot, defs,
                     nav_view,
                 );
             }
@@ -1336,7 +1330,9 @@ fn compute_goal_direction(
                 }
             });
             if let Some(tp) = tac_pt {
-                return follow_astar_or_direct(tp, ax, az, speed, rslot, rich, nav, nav_slot, use_xy);
+                return follow_astar_or_direct(
+                    tp, ax, az, speed, rslot, rich, nav, nav_slot, use_xy,
+                );
             }
             if let Some((tp, _)) =
                 agent_known_target_pos(a_idx, hot, rich.get(rslot), entities, aosoa)
@@ -1355,7 +1351,9 @@ fn compute_goal_direction(
                 }
             });
             if let Some(tp) = tac_pt {
-                return follow_astar_or_direct(tp, ax, az, speed, rslot, rich, nav, nav_slot, use_xy);
+                return follow_astar_or_direct(
+                    tp, ax, az, speed, rslot, rich, nav, nav_slot, use_xy,
+                );
             }
             if let Some((tp, _)) =
                 agent_known_target_pos(a_idx, hot, rich.get(rslot), entities, aosoa)
