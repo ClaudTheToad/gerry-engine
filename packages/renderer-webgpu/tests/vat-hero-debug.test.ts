@@ -24,6 +24,16 @@ const { createDefaultContainer, write: writeKtx2Container } = ktxParse as unknow
 };
 import type { StorageBufferAttribute, WebGPURenderer } from 'three/webgpu';
 import {
+  AI_ABI_VERSION,
+  AI_DEBUG_MAGIC,
+  DEBUG_DRAW_BUFFER_BYTE_OFFSETS,
+  DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS,
+  DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS,
+  DEBUG_DRAW_PRIMITIVE_BYTES,
+  DEBUG_MASK_ALL,
+  DEBUG_MASK_LOS,
+  DEBUG_MASK_PERCEPTION,
+  DebugPrimitiveKind,
   GCOL_BOX_BYTE_OFFSETS,
   GCOL_BOX_BYTES,
   GCOL_HEADER_BYTE_OFFSETS,
@@ -39,6 +49,7 @@ import {
   GCOL_VERSION_MINOR,
   GcolSectionTag,
   GcolShapeKind,
+  GERRY_ABI_VERSION,
   NAV_AT_GOAL,
   NAV_DIR_E,
   NAV_INFO_BYTE_OFFSETS,
@@ -46,6 +57,7 @@ import {
   NAV_INFO_MAGIC,
   NAV_UNREACHED,
   NAV_WALL,
+  NavDebugLayer,
   RENDER_ANIM_HEADER_BYTE_OFFSETS,
   RENDER_ANIM_HEADER_BYTES,
   RENDER_ANIM_MAGIC,
@@ -67,6 +79,7 @@ import {
 import {
   ANIM_INSTANCES_PER_WEBGL2_ROW,
   CollisionDebugOverlay,
+  DebugDrawOverlay,
   HeroSkinningManager,
   KTX2_IDENTIFIER,
   NavDebugOverlay,
@@ -588,11 +601,14 @@ describe('VAT + Hero Skinning + Collision/Nav Debug (@gerry-engine/renderer-webg
     const nu32 = new Uint32Array(navMem.buffer, navInfoOff, NAV_INFO_BYTES >>> 2);
     const nf32 = new Float32Array(navMem.buffer, navInfoOff, NAV_INFO_BYTES >>> 2);
     nu32[NAV_INFO_BYTE_OFFSETS.magic >>> 2] = NAV_INFO_MAGIC;
+    nu32[NAV_INFO_BYTE_OFFSETS.version >>> 2] = GERRY_ABI_VERSION;
     nf32[NAV_INFO_BYTE_OFFSETS.originX >>> 2] = -8;
     nf32[NAV_INFO_BYTE_OFFSETS.originZ >>> 2] = -8;
     nf32[NAV_INFO_BYTE_OFFSETS.cellM >>> 2] = 1;
     nu32[NAV_INFO_BYTE_OFFSETS.w >>> 2] = 16;
     nu32[NAV_INFO_BYTE_OFFSETS.h >>> 2] = 16;
+    nu32[NAV_INFO_BYTE_OFFSETS.gridHashLo >>> 2] = 0x11223344;
+    nu32[NAV_INFO_BYTE_OFFSETS.gridHashHi >>> 2] = 0x55667788;
 
     const cells = new Uint8Array(navMem.buffer, navCellsOff, 16 * 16);
     cells.fill(NAV_DIR_E);
@@ -603,12 +619,132 @@ describe('VAT + Hero Skinning + Collision/Nav Debug (@gerry-engine/renderer-webg
     navDebug.setVisible(true);
     const snap = navDebug.updateFromWasm(navMem, navInfoOff, navCellsOff);
     expect(snap.width).toBe(16);
+    expect(snap.uploaded).toBe(true);
+    expect(navDebug.uploadCount).toBe(1);
     expect(navDebug.dataTexture?.format).toBe(THREE.RedFormat);
     expect(navDebug.dataTexture?.flipY).toBe(false);
     expect(navDebug.object3d.visible).toBe(true);
 
+    // Steady-state frame with unchanged grid_hash & flags skips re-uploading Uint8Array
+    const snap2 = navDebug.updateFromWasm(navMem, navInfoOff, navCellsOff);
+    expect(snap2.uploaded).toBe(false);
+    expect(navDebug.uploadCount).toBe(1);
+
+    // Changing grid_hash triggers a fresh upload
+    nu32[NAV_INFO_BYTE_OFFSETS.gridHashLo >>> 2] = 0x99aabbcc;
+    const snap3 = navDebug.updateFromWasm(navMem, navInfoOff, navCellsOff);
+    expect(snap3.uploaded).toBe(true);
+    expect(navDebug.uploadCount).toBe(2);
+
+    // Layer/slot/yOffset configuration forces layer re-upload across Cost/Flow/Integ/Overlay
+    navDebug.setLayerConfig({ slot: 2, layer: NavDebugLayer.Cost, yOffset: 0.25 });
+    expect(navDebug.slot).toBe(2);
+    expect(navDebug.layer).toBe(NavDebugLayer.Cost);
+    expect(navDebug.yOffset).toBe(0.25);
+    const snapCost = navDebug.updateFromWasm(navMem, navInfoOff, navCellsOff);
+    expect(snapCost.uploaded).toBe(true);
+    expect(navDebug.uploadCount).toBe(3);
+
+    // Cost layer ignores goal-only slotsLive changes when cost grid_hash stays unchanged
+    nu32[NAV_INFO_BYTE_OFFSETS.slotsLive >>> 2] = 3;
+    expect(navDebug.updateFromWasm(navMem, navInfoOff, navCellsOff).uploaded).toBe(false);
+
+    // Integ and Overlay layers upload when switched
+    navDebug.setLayerConfig({ layer: NavDebugLayer.Integ });
+    expect(navDebug.updateFromWasm(navMem, navInfoOff, navCellsOff).uploaded).toBe(true);
+    navDebug.setLayerConfig({ layer: NavDebugLayer.Overlay });
+    expect(navDebug.updateFromWasm(navMem, navInfoOff, navCellsOff).uploaded).toBe(true);
+
+    // Version mismatch fails loudly
+    nu32[NAV_INFO_BYTE_OFFSETS.version >>> 2] = GERRY_ABI_VERSION + 1;
+    expect(() => navDebug.updateFromWasm(navMem, navInfoOff, navCellsOff)).toThrow(/version/i);
+
     colDebug.dispose();
     navDebug.dispose();
     builder.dispose();
+  });
+
+  it('DebugDrawOverlay parses all primitive kinds into a single pre-allocated LineSegments draw call with category filtering', () => {
+    const overlay = new DebugDrawOverlay(2048);
+    const mem = new WebAssembly.Memory({ initial: 3 });
+    const dv = new DataView(mem.buffer);
+    const base = 64;
+    const count = 6;
+
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.magic, AI_DEBUG_MAGIC, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.version, AI_ABI_VERSION, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.capacity, 4096, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.count, count, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.dropped, 0, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.categoryMask, DEBUG_MASK_ALL, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.frameEpoch, 42, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.tick, 99, true);
+
+    const writePrim = (
+      idx: number,
+      kind: number,
+      categoryBitIndex: number,
+      rgba8: number,
+      p0: [number, number, number],
+      p1: [number, number, number],
+    ) => {
+      const off =
+        base + DEBUG_DRAW_BUFFER_BYTE_OFFSETS.prims + idx * DEBUG_DRAW_PRIMITIVE_BYTES;
+      dv.setUint8(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.kind, kind);
+      dv.setUint8(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.flags, 0);
+      dv.setUint16(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.category, categoryBitIndex, true);
+      dv.setUint32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.colorRgba8, rgba8, true);
+      dv.setFloat32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p0, p0[0], true);
+      dv.setFloat32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p0 + 4, p0[1], true);
+      dv.setFloat32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p0 + 8, p0[2], true);
+      dv.setFloat32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p1, p1[0], true);
+      dv.setFloat32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p1 + 4, p1[1], true);
+      dv.setFloat32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p1 + 8, p1[2], true);
+    };
+
+    // category 0 = DEBUG_MASK_PERCEPTION (bit 0), category 1 = DEBUG_MASK_LOS (bit 1)
+    writePrim(0, DebugPrimitiveKind.Line, 0, 0xff0000ff, [0, 0, 0], [1, 2, 3]); // 2 verts (red)
+    writePrim(1, DebugPrimitiveKind.Sphere, 1, 0xff00ff00, [4, 5, 6], [2, 0, 0]); // 48 verts (green)
+    writePrim(2, DebugPrimitiveKind.Aabb, 0, 0xffff0000, [-1, 0, -1], [1, 2, 1]); // 24 verts (blue)
+    writePrim(3, DebugPrimitiveKind.Arrow, 1, 0xffffffff, [0, 1, 0], [3, 1, 0]); // 6 verts
+    writePrim(4, DebugPrimitiveKind.Point, 0, 0xffffffff, [5, 0, 5], [0.25, 0, 0]); // 6 verts
+    writePrim(5, DebugPrimitiveKind.Circle, 1, 0xffffffff, [2, 0, 2], [3, 0, 0]); // 32 verts
+
+    const posArrBefore = overlay.object3d.geometry.getAttribute('position').array;
+    const colArrBefore = overlay.object3d.geometry.getAttribute('color').array;
+
+    overlay.setVisible(true);
+    const statsAll = overlay.updateFromWasm(mem, base, DEBUG_MASK_ALL);
+    expect(statsAll.tick).toBe(99);
+    expect(statsAll.frameEpoch).toBe(42);
+    expect(statsAll.renderedPrimitives).toBe(6);
+    expect(statsAll.vertexCount).toBe(2 + 48 + 24 + 6 + 6 + 32);
+    expect(overlay.object3d.geometry.drawRange.start).toBe(0);
+    expect(overlay.object3d.geometry.drawRange.count).toBe(118);
+    expect(overlay.object3d.visible).toBe(true);
+    // Color unpacking: 0xAABBGGRR -> first Line vertex is (r=1, g=0, b=0)
+    expect((colArrBefore as Float32Array)[0]).toBeCloseTo(1, 5);
+    expect((colArrBefore as Float32Array)[1]).toBeCloseTo(0, 5);
+    expect((colArrBefore as Float32Array)[2]).toBeCloseTo(0, 5);
+
+    // Filter to LOS only (category 1 -> Sphere 48 + Arrow 6 + Circle 32 = 86 verts) without re-allocating buffers
+    const statsLos = overlay.updateFromWasm(mem, base, DEBUG_MASK_LOS);
+    expect(statsLos.renderedPrimitives).toBe(3);
+    expect(statsLos.vertexCount).toBe(48 + 6 + 32);
+    expect(overlay.object3d.geometry.drawRange.count).toBe(86);
+    expect(overlay.object3d.geometry.getAttribute('position').array).toBe(posArrBefore);
+    expect(overlay.object3d.geometry.getAttribute('color').array).toBe(colArrBefore);
+
+    // Filter to Perception only -> Line 2 + Aabb 24 + Point 6 = 32 verts
+    overlay.setCategoryMask(DEBUG_MASK_PERCEPTION);
+    const statsPercept = overlay.updateFromWasm(mem, base);
+    expect(statsPercept.renderedPrimitives).toBe(3);
+    expect(statsPercept.vertexCount).toBe(32);
+
+    // Bad version fails cleanly
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.version, AI_ABI_VERSION + 1, true);
+    expect(() => overlay.updateFromWasm(mem, base)).toThrow(/version/i);
+
+    overlay.dispose();
   });
 });

@@ -2,6 +2,7 @@ import type { AudioCommandTransport } from '@gerry-engine/audio-host';
 import type { InputTransport } from '@gerry-engine/platform-input';
 import type {
   EngineRenderer,
+  NavDebugLayerOptions,
   NavInfoSnapshot,
   QualityPreset,
   RenderBackendKind,
@@ -9,6 +10,7 @@ import type {
 
 export type EngineHostMode = 'worker-sab' | 'main-fallback';
 export type EngineSimdTier = 'relaxed-simd' | 'simd128';
+export type AiQualityTierName = 'auto' | 'mobile' | 'balanced' | 'desktop' | 'ultra';
 
 /** Raw zero-glue `extern "C"` exports from `crates/gerry-sim` (`gerry_sim_*.wasm`). */
 export interface SimWasmExports {
@@ -37,7 +39,7 @@ export interface SimWasmExports {
   sim_frame_arena_used_bytes(): number;
   sim_last_acoustic_rays_cast(): number;
 
-  // Optional v0.2 ABI / feature table / configured world / GCOL scene / anim / nav / slice exports
+  // Optional v0.2 ABI / feature table / configured world / GCOL scene / anim / nav / slice / AI exports
   sim_abi_version?(): number;
   sim_feature_table_ptr?(): number;
   sim_feature_table_len?(): number;
@@ -87,6 +89,12 @@ export interface SimWasmExports {
   sim_nav_debug_layer_ptr?(slot: number, layer: number): number;
   sim_nav_sample?(slot: number, x: number, z: number, outPtr: number): number;
   sim_nav_sample_batch?(slot: number, xzInPtr: number, n: number, outPtr: number): number;
+
+  // Optional AI & DebugDraw feature inspection exports (may also be discovered via SimFeatureTable)
+  sim_ai_info_ptr?(): number;
+  sim_ai_stats_ptr?(): number;
+  sim_ai_flight_ptr?(): number;
+  sim_debug_draw_ptr?(): number;
 }
 
 export interface SimFeatureEntry {
@@ -99,11 +107,97 @@ export interface SimFeatureEntry {
 export interface EngineNavStatsSnapshot {
   readonly cellsExpanded: number;
   readonly flowCells: number;
+  /** Pending slice cells for slot 0 (backward-compatible scalar). */
   readonly slicesPending: number;
+  /** Pending slice cells across all 4 flow-field slots (`[slot0, slot1, slot2, slot3]`). */
+  readonly slicesPendingAll: readonly [number, number, number, number];
   readonly nearAgents: number;
   readonly hashCandidates: number;
   readonly arenaPeakBytes: number;
   readonly tick: number;
+  readonly ringOverflowDropped: number;
+  readonly cmdQueueDropped: number;
+}
+
+export interface EngineNavSnapshot {
+  readonly info: NavInfoSnapshot | null;
+  readonly stats: EngineNavStatsSnapshot | null;
+}
+
+export interface EngineAiBudgetSnapshot {
+  readonly qualityTier: number;
+  readonly losRaysPerTick: number;
+  readonly aiThinkPerTick: number;
+  readonly astarExpansionsPerTick: number;
+  readonly navSliceCells: number;
+  readonly avoidMaxNear: number;
+  readonly avoidKCand: number;
+  readonly maxAgents: number;
+  readonly noiseEventsPerTick: number;
+  readonly attackTokens: number;
+  readonly lodFullRadiusM: number;
+  readonly lodReducedRadiusM: number;
+  readonly lodCrowdRadiusM: number;
+  readonly lodPeriodTicks: readonly [number, number, number, number];
+  readonly debugMask: number;
+}
+
+export interface EngineAiStatsSnapshot {
+  readonly activeAgents: number;
+  readonly targetableEntities: number;
+  readonly thinksThisTick: number;
+  readonly losRaysThisTick: number;
+  readonly noiseEventsThisTick: number;
+  readonly astarExpansionsThisTick: number;
+  readonly attackTokensActive: number;
+  readonly tick: number;
+  readonly lodCounts: readonly [number, number, number, number];
+  readonly flightRecordCursor: number;
+  readonly debugPrimitivesWritten: number;
+  readonly thinksDeferred: number;
+}
+
+export interface EngineAiInfoSnapshot {
+  readonly magic: number;
+  readonly version: number;
+  readonly flags: number;
+  readonly agentCapacity: number;
+  readonly factionCount: number;
+  readonly archetypeCount: number;
+  readonly debugMask: number;
+  readonly flightRecordCapacity: number;
+  readonly budget: EngineAiBudgetSnapshot;
+  readonly stats: EngineAiStatsSnapshot;
+}
+
+export interface EngineAiFlightRecord {
+  readonly tick: number;
+  readonly entity: number;
+  readonly kind: number;
+  readonly brainKind: number;
+  readonly fromState: number;
+  readonly toState: number;
+  readonly target: number;
+  readonly pos: readonly [number, number, number];
+  readonly value: number;
+}
+
+export interface EngineAiSnapshot {
+  readonly info: EngineAiInfoSnapshot | null;
+  readonly stats: EngineAiStatsSnapshot | null;
+  readonly flightRecords: readonly EngineAiFlightRecord[];
+}
+
+export interface EngineRuntimeUiEventPayload {
+  readonly a: number;
+  readonly b: number;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly magnitude: number;
+  readonly flags?: number;
+  readonly aux16?: number;
+  readonly tick?: number;
 }
 
 export interface EngineSliceStateSnapshot {
@@ -130,11 +224,18 @@ export interface EngineNavApi {
   setGoal(x: number, z: number, slot?: number, flags?: number): number;
   addGoal(slot: number, x: number, z: number): number;
   releaseGoal(slot: number): void;
-  stampCircle(cx: number, cz: number, r: number, cost: number, id?: number): void;
+  /** Stamps a circular nav cost modifier and returns the allocated (or explicit) stamp ID. */
+  stampCircle(cx: number, cz: number, r: number, cost: number, id?: number): number;
   unstamp(id: number): void;
   setAvoidance(enabled: boolean, nearRadius?: number, maxAgents?: number): void;
   readInfo(): NavInfoSnapshot | null;
   readStats(): EngineNavStatsSnapshot | null;
+}
+
+export interface EngineAiBridgeApi {
+  readInfo(): EngineAiInfoSnapshot | null;
+  readStats(): EngineAiStatsSnapshot | null;
+  readFlightRecords(out?: EngineAiFlightRecord[]): EngineAiFlightRecord[];
 }
 
 export interface EngineGameBridgeApi {
@@ -143,6 +244,9 @@ export interface EngineGameBridgeApi {
   readonly features: ReadonlyMap<number, SimFeatureEntry>;
   readUiState(out?: Float32Array): Float32Array;
   readSliceState(): EngineSliceStateSnapshot | null;
+  readAiInfo(): EngineAiInfoSnapshot | null;
+  readAiStats(): EngineAiStatsSnapshot | null;
+  readFlightRecords(out?: EngineAiFlightRecord[]): EngineAiFlightRecord[];
 }
 
 export interface EngineGameHostContext {
@@ -177,6 +281,7 @@ export interface EngineRuntimeCoreOptions {
   readonly forceSimd128?: boolean;
   readonly forceWebGL?: boolean;
   readonly quality?: QualityPreset;
+  readonly aiQuality?: AiQualityTierName;
   readonly enablePostProcessing?: boolean;
   readonly enableHud?: boolean;
   readonly audioSuspended?: boolean;
@@ -185,9 +290,16 @@ export interface EngineRuntimeCoreOptions {
   readonly useConfiguredInit?: boolean;
   readonly collisionDebug?: boolean;
   readonly navDebug?: boolean;
+  readonly navDebugSlot?: number;
+  readonly navDebugLayer?: number;
+  readonly navDebugYOffset?: number;
+  readonly debugDraw?: boolean;
+  readonly debugDrawMask?: number;
   readonly skipDefaultStaticArchitectureMesh?: boolean;
   readonly gameHost?: EngineGameHost;
   readonly onUiStateSnapshot?: (slots: Float32Array) => void;
+  readonly onNavSnapshot?: (snapshot: EngineNavSnapshot) => void;
+  readonly onAiSnapshot?: (snapshot: EngineAiSnapshot) => void;
   /** Optional per-frame hook invoked immediately before `stepSingleFrame` (used by Mode B gamepad polling). */
   readonly onBeforeFrame?: () => void;
   /** Optional runtime error & GPU device-loss callback. */
@@ -253,6 +365,72 @@ export interface AssetStreamingProbeResult {
   };
 }
 
+export type WorkerNavCommandMessage =
+  | {
+      readonly type: 'NAV_COMMAND';
+      readonly op: 'configure';
+      readonly originX: number;
+      readonly originZ: number;
+      readonly cellM: number;
+      readonly w: number;
+      readonly h: number;
+      /** @deprecated Legacy positional args retained for unmigrated workers */
+      readonly args: readonly number[];
+    }
+  | {
+      readonly type: 'NAV_COMMAND';
+      readonly op: 'setGoal';
+      readonly x: number;
+      readonly z: number;
+      readonly slot: number;
+      readonly flags: number;
+      /** @deprecated Legacy positional args retained for unmigrated workers */
+      readonly args: readonly number[];
+    }
+  | {
+      readonly type: 'NAV_COMMAND';
+      readonly op: 'addGoal';
+      readonly slot: number;
+      readonly x: number;
+      readonly z: number;
+      /** @deprecated Legacy positional args retained for unmigrated workers */
+      readonly args: readonly number[];
+    }
+  | {
+      readonly type: 'NAV_COMMAND';
+      readonly op: 'releaseGoal';
+      readonly slot: number;
+      /** @deprecated Legacy positional args retained for unmigrated workers */
+      readonly args: readonly number[];
+    }
+  | {
+      readonly type: 'NAV_COMMAND';
+      readonly op: 'stampCircle';
+      readonly id: number;
+      readonly cx: number;
+      readonly cz: number;
+      readonly r: number;
+      readonly cost: number;
+      /** @deprecated Legacy positional args retained for unmigrated workers */
+      readonly args: readonly number[];
+    }
+  | {
+      readonly type: 'NAV_COMMAND';
+      readonly op: 'unstamp';
+      readonly id: number;
+      /** @deprecated Legacy positional args retained for unmigrated workers */
+      readonly args: readonly number[];
+    }
+  | {
+      readonly type: 'NAV_COMMAND';
+      readonly op: 'setAvoidance';
+      readonly enabled: boolean;
+      readonly nearRadius: number;
+      readonly maxAgents: number;
+      /** @deprecated Legacy positional args retained for unmigrated workers */
+      readonly args: readonly number[];
+    };
+
 export type WorkerIncomingMessage =
   | {
       readonly type: 'INIT';
@@ -266,6 +444,7 @@ export type WorkerIncomingMessage =
       readonly forceSimd128: boolean;
       readonly forceWebGL: boolean;
       readonly quality: QualityPreset;
+      readonly aiQuality?: AiQualityTierName;
       readonly enablePostProcessing: boolean;
       readonly enableHud: boolean;
       readonly audioSuspended: boolean;
@@ -274,28 +453,27 @@ export type WorkerIncomingMessage =
       readonly useConfiguredInit?: boolean;
       readonly collisionDebug?: boolean;
       readonly navDebug?: boolean;
+      readonly navDebugSlot?: number;
+      readonly navDebugLayer?: number;
+      readonly navDebugYOffset?: number;
+      readonly debugDraw?: boolean;
+      readonly debugDrawMask?: number;
       readonly skipDefaultStaticArchitectureMesh?: boolean;
     }
   | {
       readonly type: 'SET_COLLISION_DEBUG';
       readonly enabled: boolean;
     }
+  | ({ readonly type: 'SET_NAV_DEBUG'; readonly enabled: boolean } & Omit<
+      NavDebugLayerOptions,
+      'enabled'
+    >)
   | {
-      readonly type: 'SET_NAV_DEBUG';
+      readonly type: 'SET_DEBUG_DRAW';
       readonly enabled: boolean;
+      readonly categoryMask?: number;
     }
-  | {
-      readonly type: 'NAV_COMMAND';
-      readonly op:
-        | 'configure'
-        | 'setGoal'
-        | 'addGoal'
-        | 'releaseGoal'
-        | 'stampCircle'
-        | 'unstamp'
-        | 'setAvoidance';
-      readonly args: readonly number[];
-    }
+  | WorkerNavCommandMessage
   | {
       readonly type: 'AUDIO_SUSPENDED';
       readonly suspended: boolean;
@@ -328,6 +506,14 @@ export type WorkerIncomingMessage =
       readonly requestId: number;
     }
   | {
+      readonly type: 'REQUEST_NAV_SNAPSHOT';
+      readonly requestId: number;
+    }
+  | {
+      readonly type: 'REQUEST_AI_SNAPSHOT';
+      readonly requestId: number;
+    }
+  | {
       readonly type: 'PROBE_ASSET_STREAMING';
       readonly requestId: number;
       readonly request: AssetStreamingProbeRequest;
@@ -343,6 +529,8 @@ export type WorkerOutgoingMessage =
       readonly simdTier: EngineSimdTier;
       readonly hostMode: EngineHostMode;
       readonly metrics: EngineRuntimeMetrics;
+      readonly nav?: EngineNavSnapshot;
+      readonly ai?: EngineAiSnapshot;
     }
   | {
       readonly type: 'METRICS';
@@ -350,8 +538,26 @@ export type WorkerOutgoingMessage =
       readonly metrics: EngineRuntimeMetrics;
     }
   | {
+      readonly type: 'NAV_SNAPSHOT';
+      readonly requestId?: number;
+      readonly info: NavInfoSnapshot | null;
+      readonly stats: EngineNavStatsSnapshot | null;
+    }
+  | {
+      readonly type: 'AI_SNAPSHOT';
+      readonly requestId?: number;
+      readonly info: EngineAiInfoSnapshot | null;
+      readonly stats: EngineAiStatsSnapshot | null;
+      readonly flightRecords: readonly EngineAiFlightRecord[];
+    }
+  | {
       readonly type: 'UI_STATE';
       readonly slots: Float32Array;
+    }
+  | {
+      readonly type: 'UI_EVENT';
+      readonly kind: number;
+      readonly payload: EngineRuntimeUiEventPayload;
     }
   | {
       readonly type: 'ASSET_STREAMING_PROBE';

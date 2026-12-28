@@ -11,6 +11,8 @@ compile_error!("Enable either `dim3` or `dim2` feature on `gerry-sim`.");
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod acoustics;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod ai;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod anim;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod aosoa;
@@ -48,14 +50,16 @@ mod runtime {
     #[cfg(not(target_arch = "wasm32"))]
     use gerry_abi::SIM_WASM_MEMORY_PAGES;
     use gerry_abi::{
-        AudioCommandPacket, GameCommandBuffer, GameEventBuffer, GameUiStateBuffer, InputFrameState,
-        NavInfo, NavStats, RenderAnimHeader, RenderBucketDescriptor, RenderFrameHeader,
-        RenderHeroTable, RenderInstanceRecord, SceneInfo, SimFeatureTableEntry, SliceStateHeader,
-        StaticBoxColliderDesc, WorldBuildTables, WorldConfig, AUDIO_WASM_INBOX_CAPACITY,
-        FEATURE_ANIM, FEATURE_COLLISION, FEATURE_GAME, FEATURE_HERO, FEATURE_NAV, FEATURE_SLICE,
-        GAME_NONE_ENTITY, GCOL_MAX_BLOB_BYTES, GCOL_STATUS_LIMIT_EXCEEDED, GCOL_STATUS_OK,
-        GCOL_STATUS_OOM, GCOL_STATUS_SIZE_MISMATCH, GERRY_ABI_VERSION, NAV_INFO_MAGIC,
-        NAV_MAX_SLOTS, NAV_SAMPLE_UNREACHED, NAV_WALL, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
+        AiFlightRecord, AiInfo, AiStats, AudioCommandPacket, DebugDrawBuffer, GameCommandBuffer,
+        GameEventBuffer, GameUiStateBuffer, InputFrameState, NavInfo, NavStats, RenderAnimHeader,
+        RenderBucketDescriptor, RenderFrameHeader, RenderHeroTable, RenderInstanceRecord,
+        SceneInfo, SimFeatureTableEntry, SliceStateHeader, StaticBoxColliderDesc, WorldBuildTables,
+        WorldConfig, AI_ABI_VERSION, AI_FLIGHT_RECORD_CAPACITY, AUDIO_WASM_INBOX_CAPACITY,
+        FEATURE_AI, FEATURE_ANIM, FEATURE_COLLISION, FEATURE_DEBUG_DRAW, FEATURE_GAME,
+        FEATURE_HERO, FEATURE_NAV, FEATURE_SLICE, GAME_NONE_ENTITY, GCOL_MAX_BLOB_BYTES,
+        GCOL_STATUS_LIMIT_EXCEEDED, GCOL_STATUS_OK, GCOL_STATUS_OOM, GCOL_STATUS_SIZE_MISMATCH,
+        GERRY_ABI_VERSION, NAV_INFO_FLAG_QUEUE_DROPPED, NAV_INFO_MAGIC, NAV_MAX_SLOTS,
+        NAV_SAMPLE_UNREACHED, NAV_WALL, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
         SIM_FEATURE_TABLE_MAX_ENTRIES, SLICE_STATE_MAGIC, STATIC_BOX_CAPACITY,
     };
 
@@ -94,6 +98,8 @@ mod runtime {
                     *SCENE_INFO.0.get() = SceneInfo::zeroed();
                     *NAV_INFO.0.get() = NavInfo::zeroed();
                     *NAV_STATS.0.get() = NavStats::zeroed();
+                    *AI_INFO.0.get() = AiInfo::zeroed();
+                    *AI_STATS.0.get() = AiStats::zeroed();
                     *GAME_COMMAND_BUFFER.0.get() = GameCommandBuffer::zeroed();
                     *GAME_EVENT_BUFFER.0.get() = GameEventBuffer::zeroed();
                     *GAME_UI_STATE_BUFFER.0.get() = GameUiStateBuffer::zeroed();
@@ -141,6 +147,8 @@ mod runtime {
     static SCENE_INFO: SyncArena<SceneInfo> = SyncArena(UnsafeCell::new(SceneInfo::zeroed()));
     static NAV_INFO: SyncArena<NavInfo> = SyncArena(UnsafeCell::new(NavInfo::zeroed()));
     static NAV_STATS: SyncArena<NavStats> = SyncArena(UnsafeCell::new(NavStats::zeroed()));
+    static AI_INFO: SyncArena<AiInfo> = SyncArena(UnsafeCell::new(AiInfo::zeroed()));
+    static AI_STATS: SyncArena<AiStats> = SyncArena(UnsafeCell::new(AiStats::zeroed()));
     static SIM_FEATURE_TABLE: SyncArena<[SimFeatureTableEntry; SIM_FEATURE_TABLE_MAX_ENTRIES]> =
         SyncArena(UnsafeCell::new(
             [SimFeatureTableEntry::zeroed(); SIM_FEATURE_TABLE_MAX_ENTRIES],
@@ -186,8 +194,16 @@ mod runtime {
     unsafe fn sync_nav_telemetry_unlocked() {
         if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
             if let Some(nav) = sim.nav.as_ref() {
-                *NAV_INFO.0.get() = nav.info();
-                *NAV_STATS.0.get() = nav.stats();
+                let mut info = nav.info();
+                let mut stats = nav.stats();
+                let pending_dropped = (*PENDING_NAV_QUEUE.0.get()).dropped();
+                let total_dropped = nav.cmd_queue_dropped.saturating_add(pending_dropped);
+                stats.set_cmd_queue_dropped(total_dropped);
+                if total_dropped > 0 {
+                    info.flags |= NAV_INFO_FLAG_QUEUE_DROPPED;
+                }
+                *NAV_INFO.0.get() = info;
+                *NAV_STATS.0.get() = stats;
                 return;
             }
         }
@@ -196,16 +212,29 @@ mod runtime {
     }
 
     #[inline]
+    unsafe fn sync_ai_telemetry_unlocked() {
+        if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
+            if let Some(ai) = sim.ai.as_ref() {
+                *AI_INFO.0.get() = ai.info();
+                *AI_STATS.0.get() = ai.stats();
+                return;
+            }
+        }
+        *AI_INFO.0.get() = AiInfo::zeroed();
+        *AI_STATS.0.get() = AiStats::zeroed();
+    }
+
+    #[inline]
     unsafe fn sync_feature_table_unlocked() {
         let table = &mut *SIM_FEATURE_TABLE.0.get();
         table.fill(SimFeatureTableEntry::zeroed());
         let mut count = 0usize;
 
-        let mut push_entry = |feature_id: u32, ptr: usize, len: u32| {
+        let mut push_entry = |feature_id: u32, version: u32, ptr: usize, len: u32| {
             if count < SIM_FEATURE_TABLE_MAX_ENTRIES {
                 table[count] = SimFeatureTableEntry {
                     feature_id,
-                    version: GERRY_ABI_VERSION,
+                    version,
                     ptr: ptr as u32,
                     len,
                 };
@@ -215,11 +244,13 @@ mod runtime {
 
         push_entry(
             FEATURE_GAME,
+            GERRY_ABI_VERSION,
             GAME_COMMAND_BUFFER.0.get() as usize,
             GameCommandBuffer::SIZE as u32,
         );
         push_entry(
             FEATURE_COLLISION,
+            GERRY_ABI_VERSION,
             SCENE_INFO.0.get() as usize,
             SceneInfo::SIZE as u32,
         );
@@ -228,23 +259,45 @@ mod runtime {
             if let Some(anim) = sim.anim.as_ref() {
                 push_entry(
                     FEATURE_ANIM,
+                    GERRY_ABI_VERSION,
                     RENDER_ANIM_HEADER.0.get() as usize,
                     RenderAnimHeader::SIZE as u32,
                 );
                 push_entry(
                     FEATURE_HERO,
+                    GERRY_ABI_VERSION,
                     (&anim.hero_table as *const RenderHeroTable) as usize,
                     RenderHeroTable::SIZE as u32,
                 );
             }
             if sim.nav.is_some() {
-                push_entry(FEATURE_NAV, NAV_INFO.0.get() as usize, NavInfo::SIZE as u32);
+                push_entry(
+                    FEATURE_NAV,
+                    GERRY_ABI_VERSION,
+                    NAV_INFO.0.get() as usize,
+                    NavInfo::SIZE as u32,
+                );
             }
             if sim.slice.is_some() {
                 push_entry(
                     FEATURE_SLICE,
+                    GERRY_ABI_VERSION,
                     SLICE_STATE_HEADER.0.get() as usize,
                     SliceStateHeader::SIZE as u32,
+                );
+            }
+            if let Some(ai) = sim.ai.as_ref() {
+                push_entry(
+                    FEATURE_AI,
+                    AI_ABI_VERSION,
+                    AI_INFO.0.get() as usize,
+                    AiInfo::SIZE as u32,
+                );
+                push_entry(
+                    FEATURE_DEBUG_DRAW,
+                    AI_ABI_VERSION,
+                    (&ai.debug_draw as *const DebugDrawBuffer) as usize,
+                    DebugDrawBuffer::SIZE as u32,
                 );
             }
         }
@@ -288,6 +341,11 @@ mod runtime {
                 mix_u32(&mut h, anim.chunks[c].phase_curr[l].to_bits());
                 mix_u32(&mut h, anim.chunks[c].clip_a[l] as u32);
             });
+        }
+        if let Some(ai) = sim.ai.as_ref() {
+            let ah = ai.compute_state_hash();
+            mix_u32(&mut h, ah as u32);
+            mix_u32(&mut h, (ah >> 32) as u32);
         }
         h
     }
@@ -349,6 +407,7 @@ mod runtime {
         );
         *sim_slot = Some(sim);
         sync_nav_telemetry_unlocked();
+        sync_ai_telemetry_unlocked();
         sync_feature_table_unlocked();
     }
 
@@ -396,6 +455,7 @@ mod runtime {
         *SCENE_INFO.0.get() = sim.physics.static_scene().info();
         *sim_slot = Some(sim);
         sync_nav_telemetry_unlocked();
+        sync_ai_telemetry_unlocked();
         sync_feature_table_unlocked();
     }
 
@@ -490,9 +550,12 @@ mod runtime {
             let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
                 return 0;
             };
+            let had_ai = sim.ai.is_some();
+            let had_nav = sim.nav.is_some();
             let has_api = sim.entities.is_some()
                 || sim.anim.is_some()
                 || sim.slice.is_some()
+                || sim.ai.is_some()
                 || (*GAME_COMMAND_BUFFER.0.get()).header.count != 0;
             let out = if has_api {
                 sim.step_frame_with_api(
@@ -541,6 +604,10 @@ mod runtime {
             };
             *SCENE_INFO.0.get() = sim.physics.static_scene().info();
             sync_nav_telemetry_unlocked();
+            sync_ai_telemetry_unlocked();
+            if had_ai != sim.ai.is_some() || had_nav != sim.nav.is_some() {
+                sync_feature_table_unlocked();
+            }
             out
         }
     }
@@ -815,6 +882,7 @@ mod runtime {
             );
             *SCENE_INFO.0.get() = sim.physics.static_scene().info();
             sync_nav_telemetry_unlocked();
+            sync_ai_telemetry_unlocked();
             sync_feature_table_unlocked();
         }
     }
@@ -827,6 +895,8 @@ mod runtime {
             let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
                 return 0;
             };
+            let had_ai = sim.ai.is_some();
+            let had_nav = sim.nav.is_some();
             let ticks = sim.step_ticks_configured(
                 n,
                 &mut *INPUT_FRAME.0.get(),
@@ -843,6 +913,10 @@ mod runtime {
             );
             *SCENE_INFO.0.get() = sim.physics.static_scene().info();
             sync_nav_telemetry_unlocked();
+            sync_ai_telemetry_unlocked();
+            if had_ai != sim.ai.is_some() || had_nav != sim.nav.is_some() {
+                sync_feature_table_unlocked();
+            }
             ticks
         }
     }
@@ -1356,6 +1430,69 @@ mod runtime {
             }
         }
         0
+    }
+
+    // ============================================================================
+    // Generic AI Director & Debug-Draw Telemetry Exports (`sim_ai_*`, `sim_debug_draw_ptr`)
+    // ============================================================================
+
+    #[no_mangle]
+    pub extern "C" fn sim_ai_info_ptr() -> *const AiInfo {
+        let _guard = lock_sim_host();
+        unsafe {
+            sync_ai_telemetry_unlocked();
+        }
+        AI_INFO.0.get()
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_ai_stats_ptr() -> *const AiStats {
+        let _guard = lock_sim_host();
+        unsafe {
+            sync_ai_telemetry_unlocked();
+        }
+        AI_STATS.0.get()
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_ai_flight_ptr() -> *const AiFlightRecord {
+        let _guard = lock_sim_host();
+        unsafe {
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
+                if let Some(ai) = sim.ai.as_ref() {
+                    return ai.flight_records().as_ptr();
+                }
+            }
+        }
+        core::ptr::null()
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_ai_flight_len() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
+                if let Some(ai) = sim.ai.as_ref() {
+                    return ai
+                        .flight_record_cursor()
+                        .min(AI_FLIGHT_RECORD_CAPACITY as u32);
+                }
+            }
+        }
+        0
+    }
+
+    #[no_mangle]
+    pub extern "C" fn sim_debug_draw_ptr() -> *const DebugDrawBuffer {
+        let _guard = lock_sim_host();
+        unsafe {
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
+                if let Some(ai) = sim.ai.as_ref() {
+                    return ai.debug_draw() as *const DebugDrawBuffer;
+                }
+            }
+        }
+        core::ptr::null()
     }
 
     // ============================================================================

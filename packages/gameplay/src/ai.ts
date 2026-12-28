@@ -1,0 +1,808 @@
+import {
+  AI_ABI_VERSION,
+  AI_AGENT_FLAG_NAV,
+  AI_AGENT_FLAG_TARGETABLE,
+  AI_BUDGET_CONFIG_BYTE_OFFSETS,
+  AI_COMMAND_BYTE_OFFSETS,
+  AI_DEF_FIELD_COUNT,
+  AI_FLIGHT_RECORD_BYTE_OFFSETS,
+  AI_FLIGHT_RECORD_BYTES,
+  AI_FLIGHT_RECORD_CAPACITY,
+  AI_INFO_BYTE_OFFSETS,
+  AI_INFO_BYTES,
+  AI_INFO_MAGIC,
+  AI_LOD_AUTO,
+  AI_STATS_BYTE_OFFSETS,
+  AI_STATS_BYTES,
+  AiBrainKind,
+  AiBudgetWord,
+  AiDefField,
+  AiFlightRecordKind,
+  AiQualityTier,
+  AiRelation,
+  AiTacticalQueryKind,
+  DEBUG_MASK_ALL,
+  DEBUG_MASK_NONE,
+  GAME_NONE_ENTITY,
+  GameEventKind,
+  SimFeatureId,
+  packAiAgentWord,
+} from '@gerry-engine/abi';
+import {
+  type AiQualityTierName,
+  type EngineAiBudgetSnapshot,
+  type EngineAiFlightRecord,
+  type EngineAiInfoSnapshot,
+  type EngineAiSnapshot,
+  type EngineAiStatsSnapshot,
+  type EngineGameHostContext,
+  type SimWasmExports,
+  aiQualityTierToEnum,
+  resolveAiBudgetPreset,
+} from '@gerry-engine/runtime';
+import type { GameCommandRingEncoder } from './commands';
+import { NONE_ENTITY } from './manifest';
+import type {
+  AiAgentOptions,
+  AiArchetypeDefSpec,
+  AiBudgetOverrides,
+  AiEvent,
+  AiEventListener,
+  AiFacade,
+  Entity,
+  NavSampleResult,
+} from './types';
+import type { WasmMemoryViews } from './views';
+
+const GAMEPLAY_NAV_STAMP_NAMESPACE = 0xa000_0000;
+
+/**
+ * Zero-GC `g.ai` facade exposing Navigation (`NavWorld`), Factions, Targets, Agents,
+ * Archetype Definitions, Noise, Tactical Queries, Quality/Work-Unit Budgets, Debug/Flight Recorder,
+ * and `GameEventKind.Ai*` dispatch (`160..=191`).
+ */
+export class GameplayAi implements AiFacade {
+  private readonly encoder: GameCommandRingEncoder;
+  private readonly views: WasmMemoryViews;
+  private sim: SimWasmExports | null = null;
+  private hostCtx: EngineGameHostContext | null = null;
+
+  private cachedBuf: ArrayBufferLike | null = null;
+  private cachedDv: DataView | null = null;
+
+  private nextStampSeq = 1;
+  private nextTacticalReqId = 1;
+
+  private readonly anyListeners: AiEventListener[] = [];
+  private readonly kindListeners = new Map<number, AiEventListener[]>();
+  private readonly scratchEvent: {
+    kind: number;
+    flags: number;
+    aux16: number;
+    a: number;
+    b: number;
+    x: number;
+    y: number;
+    z: number;
+    magnitude: number;
+    tick: number;
+  } = {
+    kind: 0,
+    flags: 0,
+    aux16: 0,
+    a: 0,
+    b: 0,
+    x: 0,
+    y: 0,
+    z: 0,
+    magnitude: 0,
+    tick: 0,
+  };
+
+  private readonly scratchSampleDir: [number, number] = [0, 0];
+  private readonly scratchSampleResult: {
+    status: number;
+    dx: number;
+    dz: number;
+    dir: readonly [number, number];
+  } = {
+    status: 0,
+    dx: 0,
+    dz: 0,
+    dir: this.scratchSampleDir,
+  };
+
+  public readonly nav: AiFacade['nav'];
+  public readonly factions: AiFacade['factions'];
+  public readonly targets: AiFacade['targets'];
+  public readonly agents: AiFacade['agents'];
+  public readonly defs: AiFacade['defs'];
+  public readonly noise: AiFacade['noise'];
+  public readonly tactical: AiFacade['tactical'];
+  public readonly budget: AiFacade['budget'];
+  public readonly debug: AiFacade['debug'];
+  public readonly events: AiFacade['events'];
+
+  constructor(encoder: GameCommandRingEncoder, views: WasmMemoryViews) {
+    this.encoder = encoder;
+    this.views = views;
+
+    this.nav = {
+      configure: (originX, originZ, cellM, w, h) =>
+        this.encoder.encodeNavConfigure(originX, originZ, cellM, w, h),
+      setGoal: (slot, x, z, flags = 0) =>
+        this.encoder.encodeNavSetGoal(slot, x, z, flags),
+      addGoal: (slot, x, z) => this.encoder.encodeNavGoalAdd(slot, x, z),
+      releaseGoal: (slot) => this.encoder.encodeNavRelease(slot),
+      assign: (entity, slot, speed) =>
+        this.encoder.encodeNavAssign(entity, slot, speed),
+      stampCircle: (x, z, radius, cost, id): number => {
+        let stampId: number;
+        if (id !== undefined) {
+          stampId = id >>> 0;
+        } else {
+          const seq = this.nextStampSeq;
+          this.nextStampSeq = seq >= 0x1fff_ffff ? 1 : seq + 1;
+          stampId = (GAMEPLAY_NAV_STAMP_NAMESPACE | seq) >>> 0;
+        }
+        this.encoder.encodeNavStampCircle(stampId, x, z, radius, cost);
+        return stampId;
+      },
+      unstamp: (id) => this.encoder.encodeNavUnstamp(id),
+      setAvoidance: (enabled, focusX = 0, focusZ = 0, radius = 38, maxNear = 4096) =>
+        this.encoder.encodeNavSetAvoidance(enabled, focusX, focusZ, radius, maxNear),
+      sample: (slot, x, z): NavSampleResult | null => this.sampleNavFlow(slot, x, z),
+    };
+
+    this.factions = {
+      setRelation: (factionA, factionB, relation, symmetric = true) =>
+        this.encoder.encodeAiFactionRelation(factionA, factionB, relation, symmetric),
+      hostile: (factionA, factionB, symmetric = true) =>
+        this.encoder.encodeAiFactionRelation(
+          factionA,
+          factionB,
+          AiRelation.Hostile,
+          symmetric,
+        ),
+      friendly: (factionA, factionB, symmetric = true) =>
+        this.encoder.encodeAiFactionRelation(
+          factionA,
+          factionB,
+          AiRelation.Friendly,
+          symmetric,
+        ),
+      neutral: (factionA, factionB, symmetric = true) =>
+        this.encoder.encodeAiFactionRelation(
+          factionA,
+          factionB,
+          AiRelation.Neutral,
+          symmetric,
+        ),
+    };
+
+    this.targets = {
+      mark: (entity, faction = 0, targetable = true, threatWeight = 1.0) =>
+        this.encoder.encodeAiMarkTargetable(entity, faction, targetable, threatWeight),
+      unmark: (entity, faction = 0) =>
+        this.encoder.encodeAiMarkTargetable(entity, faction, false, 0),
+      setTarget: (
+        agent,
+        target,
+        priority = 0,
+        fallbackX = 0,
+        fallbackY = 0,
+        fallbackZ = 0,
+      ) =>
+        this.encoder.encodeAiSetTarget(
+          agent,
+          target,
+          priority,
+          fallbackX,
+          fallbackY,
+          fallbackZ,
+        ),
+      clearTarget: (agent) =>
+        this.encoder.encodeAiSetTarget(agent, NONE_ENTITY, 0, 0, 0, 0),
+    };
+
+    this.agents = {
+      set: (agent: Entity, opts: AiAgentOptions = {}) =>
+        this.encoder.encodeAiAgentSet(
+          agent,
+          opts.archetype ?? 0,
+          opts.brain ?? AiBrainKind.Fsm,
+          opts.faction ?? 0,
+          opts.lod === undefined ? AI_LOD_AUTO & 0xff : opts.lod,
+          opts.flags ?? (AI_AGENT_FLAG_TARGETABLE | AI_AGENT_FLAG_NAV),
+          opts.homeX ?? 0,
+          opts.homeY ?? 0,
+          opts.homeZ ?? 0,
+          opts.leashRadiusM ?? 0,
+        ),
+      remove: (agent: Entity) => this.encoder.encodeAiAgentRemove(agent),
+      setLod: (agent: Entity, lod: number | 'auto') =>
+        this.encoder.encodeAiSetLodTier(
+          agent,
+          lod === 'auto' ? AI_LOD_AUTO : lod & 0xff,
+        ),
+    };
+
+    this.defs = {
+      setField: (archetypeId, fieldId, value, isFloat = false) => {
+        if (fieldId < 0 || fieldId >= AI_DEF_FIELD_COUNT) return false;
+        return isFloat
+          ? this.encoder.encodeAiDefSetF32(archetypeId, fieldId, value)
+          : this.encoder.encodeAiDefSetU32(archetypeId, fieldId, value);
+      },
+      configure: (archetypeId: number, spec: AiArchetypeDefSpec): boolean => {
+        let ok = true;
+        if (spec.brainKind !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetU32(
+              archetypeId,
+              AiDefField.BrainKind,
+              spec.brainKind,
+            ) && ok;
+        }
+        if (spec.moveSpeed !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetF32(
+              archetypeId,
+              AiDefField.MoveSpeed,
+              spec.moveSpeed,
+            ) && ok;
+        }
+        if (spec.sightRange !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetF32(
+              archetypeId,
+              AiDefField.SightRange,
+              spec.sightRange,
+            ) && ok;
+        }
+        if (spec.sightFovCos !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetF32(
+              archetypeId,
+              AiDefField.SightFovCos,
+              spec.sightFovCos,
+            ) && ok;
+        }
+        if (spec.hearingRange !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetF32(
+              archetypeId,
+              AiDefField.HearingRange,
+              spec.hearingRange,
+            ) && ok;
+        }
+        if (spec.attackRange !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetF32(
+              archetypeId,
+              AiDefField.AttackRange,
+              spec.attackRange,
+            ) && ok;
+        }
+        if (spec.attackCooldownTicks !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetU32(
+              archetypeId,
+              AiDefField.AttackCooldownTicks,
+              spec.attackCooldownTicks,
+            ) && ok;
+        }
+        if (spec.maxHp !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetF32(
+              archetypeId,
+              AiDefField.MaxHp,
+              spec.maxHp,
+            ) && ok;
+        }
+        if (spec.preferredRange !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetF32(
+              archetypeId,
+              AiDefField.PreferredRange,
+              spec.preferredRange,
+            ) && ok;
+        }
+        if (spec.flags !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetU32(
+              archetypeId,
+              AiDefField.Flags,
+              spec.flags,
+            ) && ok;
+        }
+        return ok;
+      },
+    };
+
+    this.noise = {
+      emit: (x, y, z, loudnessM, opts) =>
+        this.encoder.encodeAiEmitNoise(
+          opts?.source ?? GAME_NONE_ENTITY,
+          opts?.faction ?? 0,
+          x,
+          y,
+          z,
+          loudnessM,
+          opts?.kind ?? 0,
+        ),
+    };
+
+    this.tactical = {
+      query: (agent, queryKind, threatX, threatY, threatZ, searchRadiusM, requestId): number => {
+        let reqId: number;
+        if (requestId !== undefined) {
+          reqId = requestId >>> 0;
+        } else {
+          reqId = this.nextTacticalReqId++;
+          if (this.nextTacticalReqId > 0xffff_fffe) this.nextTacticalReqId = 1;
+        }
+        this.encoder.encodeAiTacticalQuery(
+          agent,
+          queryKind,
+          threatX,
+          threatY,
+          threatZ,
+          searchRadiusM,
+          reqId,
+        );
+        return reqId;
+      },
+      cover: (agent, threatX, threatY, threatZ, searchRadiusM, requestId) =>
+        this.tactical.query(
+          agent,
+          AiTacticalQueryKind.Cover,
+          threatX,
+          threatY,
+          threatZ,
+          searchRadiusM,
+          requestId,
+        ),
+      flank: (agent, threatX, threatY, threatZ, searchRadiusM, requestId) =>
+        this.tactical.query(
+          agent,
+          AiTacticalQueryKind.Flank,
+          threatX,
+          threatY,
+          threatZ,
+          searchRadiusM,
+          requestId,
+        ),
+      retreat: (agent, threatX, threatY, threatZ, searchRadiusM, requestId) =>
+        this.tactical.query(
+          agent,
+          AiTacticalQueryKind.Retreat,
+          threatX,
+          threatY,
+          threatZ,
+          searchRadiusM,
+          requestId,
+        ),
+      ambush: (agent, threatX, threatY, threatZ, searchRadiusM, requestId) =>
+        this.tactical.query(
+          agent,
+          AiTacticalQueryKind.Ambush,
+          threatX,
+          threatY,
+          threatZ,
+          searchRadiusM,
+          requestId,
+        ),
+    };
+
+    this.budget = {
+      applyPreset: (tier: AiQualityTierName) => {
+        const enumVal =
+          tier === 'auto'
+            ? resolveAiBudgetPreset('auto').qualityTier
+            : aiQualityTierToEnum(tier);
+        return this.encoder.encodeAiApplyPreset(enumVal);
+      },
+      setWord: (wordIndex, valueBits, isFloat = false) =>
+        isFloat
+          ? this.encoder.encodeAiConfigureFloatWord(wordIndex, valueBits)
+          : this.encoder.encodeAiConfigureWord(wordIndex, valueBits),
+      setLimits: (overrides: AiBudgetOverrides): boolean => {
+        let ok = true;
+        if (overrides.qualityTier !== undefined) {
+          const tierVal =
+            typeof overrides.qualityTier === 'string'
+              ? aiQualityTierToEnum(overrides.qualityTier)
+              : overrides.qualityTier;
+          ok = this.encoder.encodeAiConfigureWord(AiBudgetWord.QualityTier, tierVal) && ok;
+        }
+        if (overrides.losRaysPerTick !== undefined) {
+          ok =
+            this.encoder.encodeAiConfigureWord(
+              AiBudgetWord.LosRaysPerTick,
+              overrides.losRaysPerTick,
+            ) && ok;
+        }
+        if (overrides.aiThinkPerTick !== undefined) {
+          ok =
+            this.encoder.encodeAiConfigureWord(
+              AiBudgetWord.AiThinkPerTick,
+              overrides.aiThinkPerTick,
+            ) && ok;
+        }
+        if (overrides.astarExpansionsPerTick !== undefined) {
+          ok =
+            this.encoder.encodeAiConfigureWord(
+              AiBudgetWord.AstarExpansionsPerTick,
+              overrides.astarExpansionsPerTick,
+            ) && ok;
+        }
+        if (overrides.navSliceCells !== undefined) {
+          ok =
+            this.encoder.encodeAiConfigureWord(
+              AiBudgetWord.NavSliceCells,
+              overrides.navSliceCells,
+            ) && ok;
+        }
+        if (overrides.avoidMaxNear !== undefined) {
+          ok =
+            this.encoder.encodeAiConfigureWord(
+              AiBudgetWord.AvoidMaxNear,
+              overrides.avoidMaxNear,
+            ) && ok;
+        }
+        if (overrides.avoidKCand !== undefined) {
+          ok =
+            this.encoder.encodeAiConfigureWord(AiBudgetWord.AvoidKCand, overrides.avoidKCand) &&
+            ok;
+        }
+        if (overrides.maxAgents !== undefined) {
+          ok =
+            this.encoder.encodeAiConfigureWord(AiBudgetWord.MaxAgents, overrides.maxAgents) && ok;
+        }
+        if (overrides.noiseEventsPerTick !== undefined) {
+          ok =
+            this.encoder.encodeAiConfigureWord(
+              AiBudgetWord.NoiseEventsPerTick,
+              overrides.noiseEventsPerTick,
+            ) && ok;
+        }
+        if (overrides.attackTokens !== undefined) {
+          ok =
+            this.encoder.encodeAiConfigureWord(
+              AiBudgetWord.AttackTokens,
+              overrides.attackTokens,
+            ) && ok;
+        }
+        if (overrides.lodFullRadiusM !== undefined) {
+          ok =
+            this.encoder.encodeAiConfigureFloatWord(
+              AiBudgetWord.LodFullRadiusM,
+              overrides.lodFullRadiusM,
+            ) && ok;
+        }
+        if (overrides.lodReducedRadiusM !== undefined) {
+          ok =
+            this.encoder.encodeAiConfigureFloatWord(
+              AiBudgetWord.LodReducedRadiusM,
+              overrides.lodReducedRadiusM,
+            ) && ok;
+        }
+        if (overrides.lodCrowdRadiusM !== undefined) {
+          ok =
+            this.encoder.encodeAiConfigureFloatWord(
+              AiBudgetWord.LodCrowdRadiusM,
+              overrides.lodCrowdRadiusM,
+            ) && ok;
+        }
+        if (overrides.debugMask !== undefined) {
+          ok =
+            this.encoder.encodeAiConfigureWord(AiBudgetWord.DebugMask, overrides.debugMask) && ok;
+        }
+        return ok;
+      },
+      readInfo: () => this.readInfo(),
+      readStats: () => this.readStats(),
+    };
+
+    this.debug = {
+      setMask: (mask, agentFilter = GAME_NONE_ENTITY) =>
+        this.encoder.encodeAiSetDebugMask(mask, agentFilter),
+      enable: (mask = DEBUG_MASK_ALL, agentFilter = GAME_NONE_ENTITY) =>
+        this.encoder.encodeAiSetDebugMask(mask, agentFilter),
+      disable: () => this.encoder.encodeAiSetDebugMask(DEBUG_MASK_NONE, GAME_NONE_ENTITY),
+      readFlightRecords: (out) => this.readFlightRecords(out),
+    };
+
+    const subscribeKind = (kind: number, listener: AiEventListener): (() => void) => {
+      let arr = this.kindListeners.get(kind);
+      if (!arr) {
+        arr = [];
+        this.kindListeners.set(kind, arr);
+      }
+      arr.push(listener);
+      return () => {
+        const list = this.kindListeners.get(kind);
+        if (!list) return;
+        const idx = list.indexOf(listener);
+        if (idx >= 0) list.splice(idx, 1);
+      };
+    };
+
+    this.events = {
+      on: subscribeKind,
+      onAny: (listener) => {
+        this.anyListeners.push(listener);
+        return () => {
+          const idx = this.anyListeners.indexOf(listener);
+          if (idx >= 0) this.anyListeners.splice(idx, 1);
+        };
+      },
+      onTargetAcquired: (fn) => subscribeKind(GameEventKind.AiTargetAcquired, fn),
+      onTargetLost: (fn) => subscribeKind(GameEventKind.AiTargetLost, fn),
+      onStateChanged: (fn) => subscribeKind(GameEventKind.AiStateChanged, fn),
+      onAttackStarted: (fn) => subscribeKind(GameEventKind.AiAttackStarted, fn),
+      onDamaged: (fn) => subscribeKind(GameEventKind.AiDamaged, fn),
+      onKilled: (fn) => subscribeKind(GameEventKind.AiKilled, fn),
+      onNoiseHeard: (fn) => subscribeKind(GameEventKind.AiNoiseHeard, fn),
+      onTacticalResult: (fn) => subscribeKind(GameEventKind.AiTacticalResult, fn),
+    };
+  }
+
+  public bindContext(ctx: EngineGameHostContext | null): void {
+    this.hostCtx = ctx;
+    this.sim = ctx?.sim ?? null;
+  }
+
+  public bindSim(sim: SimWasmExports | null): void {
+    this.sim = sim;
+  }
+
+  /** Dispatches a raw `GameEvent` (`160..=191`) into subscribed `g.ai.events` listeners with 0 allocations. */
+  public dispatchEvent(
+    kind: number,
+    flags: number,
+    aux16: number,
+    a: number,
+    b: number,
+    x: number,
+    y: number,
+    z: number,
+    magnitude: number,
+    tick: number,
+  ): void {
+    const kindList = this.kindListeners.get(kind);
+    const hasKind = kindList !== undefined && kindList.length > 0;
+    const hasAny = this.anyListeners.length > 0;
+    if (!hasKind && !hasAny) return;
+
+    const ev = this.scratchEvent;
+    ev.kind = kind;
+    ev.flags = flags;
+    ev.aux16 = aux16;
+    ev.a = a;
+    ev.b = b;
+    ev.x = x;
+    ev.y = y;
+    ev.z = z;
+    ev.magnitude = magnitude;
+    ev.tick = tick;
+
+    if (kindList) {
+      for (let i = 0; i < kindList.length; i++) {
+        kindList[i]!(ev);
+      }
+    }
+    for (let i = 0; i < this.anyListeners.length; i++) {
+      this.anyListeners[i]!(ev);
+    }
+  }
+
+  private getDataView(buf: ArrayBufferLike): DataView {
+    if (this.cachedBuf !== buf || !this.cachedDv) {
+      this.cachedBuf = buf;
+      this.cachedDv = new DataView(buf);
+    }
+    return this.cachedDv;
+  }
+
+  private resolveAiInfoPtr(sim: SimWasmExports): number {
+    const directPtr = typeof sim.sim_ai_info_ptr === 'function' ? sim.sim_ai_info_ptr() >>> 0 : 0;
+    if (directPtr > 0) return directPtr;
+    return this.hostCtx?.features.get(SimFeatureId.Ai)?.ptr ?? 0;
+  }
+
+  private sampleNavFlow(slot: number, x: number, z: number): NavSampleResult | null {
+    const sim = this.sim;
+    if (
+      !sim ||
+      typeof sim.sim_nav_sample !== 'function' ||
+      typeof sim.sim_scratch_ptr !== 'function' ||
+      !this.views.isBound()
+    ) {
+      return null;
+    }
+    const scratchPtr = sim.sim_scratch_ptr() >>> 0;
+    if (scratchPtr === 0 || scratchPtr + 8 > this.views.u8.byteLength) return null;
+    const status = sim.sim_nav_sample(slot & 0xff, x, z, scratchPtr);
+    const w = scratchPtr >>> 2;
+    this.scratchSampleDir[0] = this.views.f32[w] ?? 0;
+    this.scratchSampleDir[1] = this.views.f32[w + 1] ?? 0;
+    this.scratchSampleResult.status = status;
+    this.scratchSampleResult.dx = this.scratchSampleDir[0];
+    this.scratchSampleResult.dz = this.scratchSampleDir[1];
+    return this.scratchSampleResult;
+  }
+
+  public readInfo(): EngineAiInfoSnapshot | null {
+    const sim = this.sim;
+    if (!sim) return null;
+    const ptr = this.resolveAiInfoPtr(sim);
+    const memBuf = sim.memory.buffer;
+    if (ptr <= 0 || ptr + AI_INFO_BYTES > memBuf.byteLength) return null;
+    const dv = this.getDataView(memBuf);
+    const magic = dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.magic, true);
+    const version = dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.version, true);
+    if (magic !== AI_INFO_MAGIC || version !== AI_ABI_VERSION) return null;
+
+    return {
+      magic,
+      version,
+      flags: dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.flags, true),
+      agentCapacity: dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.agentCapacity, true),
+      factionCount: dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.factionCount, true),
+      archetypeCount: dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.archetypeCount, true),
+      debugMask: dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.debugMask, true),
+      flightRecordCapacity: dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.flightRecordCapacity, true),
+      budget: this.readBudgetAt(dv, ptr + AI_INFO_BYTE_OFFSETS.budget),
+      stats: this.readStatsAt(dv, ptr + AI_INFO_BYTE_OFFSETS.stats),
+    };
+  }
+
+  public readStats(): EngineAiStatsSnapshot | null {
+    const sim = this.sim;
+    if (!sim) return null;
+    const memBuf = sim.memory.buffer;
+    const directStatsPtr =
+      typeof sim.sim_ai_stats_ptr === 'function' ? sim.sim_ai_stats_ptr() >>> 0 : 0;
+    if (directStatsPtr > 0 && directStatsPtr + AI_STATS_BYTES <= memBuf.byteLength) {
+      return this.readStatsAt(this.getDataView(memBuf), directStatsPtr);
+    }
+    const info = this.readInfo();
+    return info ? info.stats : null;
+  }
+
+  public readFlightRecords(out: EngineAiFlightRecord[] = []): EngineAiFlightRecord[] {
+    out.length = 0;
+    const sim = this.sim;
+    if (!sim) return out;
+    const memBuf = sim.memory.buffer;
+    const info = this.readInfo();
+    const stats = info?.stats ?? this.readStats();
+
+    let ringPtr = typeof sim.sim_ai_flight_ptr === 'function' ? sim.sim_ai_flight_ptr() >>> 0 : 0;
+    let cap = Math.min(
+      info && info.flightRecordCapacity > 0
+        ? info.flightRecordCapacity
+        : AI_FLIGHT_RECORD_CAPACITY,
+      AI_FLIGHT_RECORD_CAPACITY,
+    );
+
+    if (ringPtr === 0) {
+      const feat = this.hostCtx?.features.get(SimFeatureId.Ai);
+      if (feat && feat.ptr > 0 && feat.len >= AI_INFO_BYTES + AI_FLIGHT_RECORD_BYTES) {
+        ringPtr = feat.ptr + AI_INFO_BYTES;
+        cap = Math.min(cap, Math.floor((feat.len - AI_INFO_BYTES) / AI_FLIGHT_RECORD_BYTES));
+      }
+    }
+
+    if (ringPtr <= 0 || cap <= 0 || ringPtr + cap * AI_FLIGHT_RECORD_BYTES > memBuf.byteLength) {
+      return out;
+    }
+
+    const dv = this.getDataView(memBuf);
+    const cursor = stats ? stats.flightRecordCursor >>> 0 : cap;
+    const valid = Math.min(cursor, cap);
+    const startIdx = cursor - valid;
+
+    for (let i = 0; i < valid; i++) {
+      const slot = (startIdx + i) % cap;
+      const off = ringPtr + slot * AI_FLIGHT_RECORD_BYTES;
+      const kind = dv.getUint8(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.kind);
+      if (kind === AiFlightRecordKind.None) continue;
+      const posOff = off + AI_FLIGHT_RECORD_BYTE_OFFSETS.pos;
+      out.push({
+        tick: dv.getUint32(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.tick, true),
+        entity: dv.getUint32(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.entity, true),
+        kind,
+        brainKind: dv.getUint8(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.brainKind),
+        fromState: dv.getUint8(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.fromState),
+        toState: dv.getUint8(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.toState),
+        target: dv.getUint32(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.target, true),
+        pos: [
+          dv.getFloat32(posOff, true),
+          dv.getFloat32(posOff + 4, true),
+          dv.getFloat32(posOff + 8, true),
+        ],
+        value: dv.getFloat32(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.value, true),
+      });
+    }
+    return out;
+  }
+
+  private readBudgetAt(dv: DataView, budgetOff: number): EngineAiBudgetSnapshot {
+    const pOff = budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.lodPeriodTicks;
+    return {
+      qualityTier: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.qualityTier, true),
+      losRaysPerTick: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.losRaysPerTick, true),
+      aiThinkPerTick: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.aiThinkPerTick, true),
+      astarExpansionsPerTick: dv.getUint32(
+        budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.astarExpansionsPerTick,
+        true,
+      ),
+      navSliceCells: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.navSliceCells, true),
+      avoidMaxNear: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.avoidMaxNear, true),
+      avoidKCand: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.avoidKCand, true),
+      maxAgents: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.maxAgents, true),
+      noiseEventsPerTick: dv.getUint32(
+        budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.noiseEventsPerTick,
+        true,
+      ),
+      attackTokens: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.attackTokens, true),
+      lodFullRadiusM: dv.getFloat32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.lodFullRadiusM, true),
+      lodReducedRadiusM: dv.getFloat32(
+        budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.lodReducedRadiusM,
+        true,
+      ),
+      lodCrowdRadiusM: dv.getFloat32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.lodCrowdRadiusM, true),
+      lodPeriodTicks: [
+        dv.getUint8(pOff),
+        dv.getUint8(pOff + 1),
+        dv.getUint8(pOff + 2),
+        dv.getUint8(pOff + 3),
+      ],
+      debugMask: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.debugMask, true),
+    };
+  }
+
+  private readStatsAt(dv: DataView, statsOff: number): EngineAiStatsSnapshot {
+    const lOff = statsOff + AI_STATS_BYTE_OFFSETS.lodCounts;
+    return {
+      activeAgents: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.activeAgents, true),
+      targetableEntities: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.targetableEntities, true),
+      thinksThisTick: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.thinksThisTick, true),
+      losRaysThisTick: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.losRaysThisTick, true),
+      noiseEventsThisTick: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.noiseEventsThisTick, true),
+      astarExpansionsThisTick: dv.getUint32(
+        statsOff + AI_STATS_BYTE_OFFSETS.astarExpansionsThisTick,
+        true,
+      ),
+      attackTokensActive: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.attackTokensActive, true),
+      tick: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.tick, true),
+      lodCounts: [
+        dv.getUint32(lOff, true),
+        dv.getUint32(lOff + 4, true),
+        dv.getUint32(lOff + 8, true),
+        dv.getUint32(lOff + 12, true),
+      ],
+      flightRecordCursor: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.flightRecordCursor, true),
+      debugPrimitivesWritten: dv.getUint32(
+        statsOff + AI_STATS_BYTE_OFFSETS.debugPrimitivesWritten,
+        true,
+      ),
+      thinksDeferred: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.thinksDeferred, true),
+    };
+  }
+}
+
+export {
+  AI_COMMAND_BYTE_OFFSETS,
+  AiBrainKind,
+  AiBudgetWord,
+  AiDefField,
+  AiQualityTier,
+  AiRelation,
+  AiTacticalQueryKind,
+  packAiAgentWord,
+  type EngineAiSnapshot,
+};

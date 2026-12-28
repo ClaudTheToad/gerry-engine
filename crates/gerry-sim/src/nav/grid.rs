@@ -91,6 +91,8 @@ pub struct NavGrid {
     pub scene_epoch_seen: u32,
     pub ground_axes: [usize; 2],
     pub grid_hash: u64,
+    pub unreachable_snaps: u32,
+    pub dirty_sector_mask: [u64; 4],
 }
 
 impl NavGrid {
@@ -104,6 +106,8 @@ impl NavGrid {
         self.stamp_epoch = 0;
         self.scene_epoch_seen = u32::MAX;
         self.ground_axes = [0, 2];
+        self.unreachable_snaps = 0;
+        self.dirty_sector_mask = [u64::MAX; 4];
         self.enforce_border_walls();
         self.recompute_hash();
     }
@@ -125,6 +129,7 @@ impl NavGrid {
         self.cost[..count].fill(1);
         self.enforce_border_walls();
         self.scene_epoch_seen = u32::MAX;
+        self.dirty_sector_mask = [u64::MAX; 4];
         self.recompute_hash();
         true
     }
@@ -215,9 +220,11 @@ impl NavGrid {
                         }
                     }
                 }
+                self.scene_epoch_seen = sc_epoch;
+                let _ = self.rebuild_cost_rect_incremental(x0, z0, x1 - 1, z1 - 1);
+            } else {
+                self.scene_epoch_seen = sc_epoch;
             }
-            self.scene_epoch_seen = sc_epoch;
-            self.rebuild_effective_cost();
         } else {
             self.bake_static(scene);
         }
@@ -293,7 +300,126 @@ impl NavGrid {
             self.cost[iz * w] = NAV_WALL;
             self.cost[iz * w + (w - 1)] = NAV_WALL;
         }
+        self.dirty_sector_mask = [u64::MAX; 4];
         self.recompute_hash();
+    }
+
+    #[inline]
+    fn mark_sector_dirty(&mut self, ix: usize, iz: usize) {
+        let sw = (self.desc.w as usize).div_ceil(16);
+        let sh = (self.desc.h as usize).div_ceil(16);
+        let sx = ix >> 4;
+        let sz = iz >> 4;
+        if sx < sw && sz < sh {
+            let sid = sz * sw + sx;
+            if sid < 256 {
+                self.dirty_sector_mask[sid >> 6] |= 1u64 << (sid & 63);
+            }
+        }
+    }
+
+    #[inline]
+    fn stamp_interior_rect(&self, stamp: &NavCircleStamp) -> Option<(usize, usize, usize, usize)> {
+        if !stamp.active || !stamp.radius.is_finite() || stamp.radius <= 0.0 {
+            return None;
+        }
+        let w = self.desc.w as usize;
+        let h = self.desc.h as usize;
+        if w < 3 || h < 3 {
+            return None;
+        }
+        let ox = self.desc.origin[0];
+        let oz = self.desc.origin[1];
+        let r_eff = stamp.radius + 0.5 * self.desc.cell_m;
+        let x0 = (((stamp.x - r_eff - ox) * self.inv_cell).floor() as isize)
+            .clamp(1, (w - 2) as isize) as usize;
+        let x1 = (((stamp.x + r_eff - ox) * self.inv_cell).ceil() as isize)
+            .clamp(1, (w - 2) as isize) as usize;
+        let z0 = (((stamp.z - r_eff - oz) * self.inv_cell).floor() as isize)
+            .clamp(1, (h - 2) as isize) as usize;
+        let z1 = (((stamp.z + r_eff - oz) * self.inv_cell).ceil() as isize)
+            .clamp(1, (h - 2) as isize) as usize;
+        if x0 <= x1 && z0 <= z1 {
+            Some((x0, z0, x1, z1))
+        } else {
+            None
+        }
+    }
+
+    /// Incrementally updates `cost`, `grid_hash`, and `dirty_sector_mask` ONLY inside the
+    /// bounded interior cell rectangle `[x0..=x1, z0..=z1]`. Bit-identical to `recompute_hash()`.
+    fn rebuild_cost_rect_incremental(
+        &mut self,
+        x0: usize,
+        z0: usize,
+        x1: usize,
+        z1: usize,
+    ) -> bool {
+        let w = self.desc.w as usize;
+        let h = self.desc.h as usize;
+        if w < 3 || h < 3 {
+            return false;
+        }
+        let rx0 = x0.max(1);
+        let rx1 = x1.min(w - 2);
+        let rz0 = z0.max(1);
+        let rz1 = z1.min(h - 2);
+        if rx0 > rx1 || rz0 > rz1 {
+            return false;
+        }
+
+        // Gather only active stamps whose AABB overlaps `[rx0..=rx1, rz0..=rz1]`.
+        let ox = self.desc.origin[0];
+        let oz = self.desc.origin[1];
+        let cell_m = self.desc.cell_m;
+        let mut active_rects =
+            [(0usize, 0usize, 0usize, 0usize, 0.0f32, 0.0f32, 0.0f32, 1u8); NAV_MAX_STAMPS];
+        let mut active_cnt = 0usize;
+        for s in &self.stamps {
+            if let Some((sx0, sz0, sx1, sz1)) = self.stamp_interior_rect(s) {
+                if sx1 >= rx0 && sx0 <= rx1 && sz1 >= rz0 && sz0 <= rz1 {
+                    let r_eff = s.radius + 0.5 * cell_m;
+                    active_rects[active_cnt] =
+                        (sx0, sz0, sx1, sz1, s.x, s.z, r_eff * r_eff, s.cost.max(1));
+                    active_cnt += 1;
+                }
+            }
+        }
+
+        let mut any_changed = false;
+        for iz in rz0..=rz1 {
+            let cz = oz + ((iz as f32) + 0.5) * cell_m;
+            for ix in rx0..=rx1 {
+                let c = iz * w + ix;
+                let mut new_cost = self.static_cost[c];
+                if new_cost != NAV_WALL && active_cnt > 0 {
+                    let cx = ox + ((ix as f32) + 0.5) * cell_m;
+                    for &(sx0, sz0, sx1, sz1, sx, sz, r2, scost) in &active_rects[..active_cnt] {
+                        if ix >= sx0 && ix <= sx1 && iz >= sz0 && iz <= sz1 {
+                            let dx = cx - sx;
+                            let dz = cz - sz;
+                            if (dx * dx + dz * dz) <= r2 {
+                                if scost == NAV_WALL {
+                                    new_cost = NAV_WALL;
+                                    break;
+                                } else {
+                                    new_cost = new_cost.max(scost);
+                                }
+                            }
+                        }
+                    }
+                }
+                let old_cost = self.cost[c];
+                if new_cost != old_cost {
+                    self.grid_hash ^=
+                        Self::mix_cell_hash(c, old_cost) ^ Self::mix_cell_hash(c, new_cost);
+                    self.cost[c] = new_cost;
+                    self.mark_sector_dirty(ix, iz);
+                    any_changed = true;
+                }
+            }
+        }
+        any_changed
     }
 
     pub fn stamp_circle(&mut self, stamp_id: u32, x: f32, z: f32, radius: f32, cost: u8) -> bool {
@@ -315,8 +441,9 @@ impl NavGrid {
         let Some(idx) = target_idx.or(free_idx) else {
             return false;
         };
+        let old_rect = self.stamp_interior_rect(&self.stamps[idx]);
         let eff_cost = if cost == 254 { NAV_WALL } else { cost.max(1) };
-        self.stamps[idx] = NavCircleStamp {
+        let new_stamp = NavCircleStamp {
             active: true,
             stamp_id,
             x,
@@ -324,17 +451,32 @@ impl NavGrid {
             radius,
             cost: eff_cost,
         };
+        let new_rect = self.stamp_interior_rect(&new_stamp);
+        self.stamps[idx] = new_stamp;
         self.stamp_epoch = self.stamp_epoch.wrapping_add(1);
+
         let prev_hash = self.grid_hash;
-        self.rebuild_effective_cost();
-        self.grid_hash != prev_hash
+        let mut changed = false;
+        if let Some((x0, z0, x1, z1)) = old_rect {
+            changed |= self.rebuild_cost_rect_incremental(x0, z0, x1, z1);
+        }
+        if let Some((x0, z0, x1, z1)) = new_rect {
+            changed |= self.rebuild_cost_rect_incremental(x0, z0, x1, z1);
+        }
+        changed || self.grid_hash != prev_hash
     }
 
     pub fn unstamp(&mut self, stamp_id: u32) -> bool {
+        let mut rects = [(0usize, 0usize, 0usize, 0usize); NAV_MAX_STAMPS];
+        let mut rect_cnt = 0usize;
         let mut found = false;
-        for s in &mut self.stamps {
-            if s.active && s.stamp_id == stamp_id {
-                *s = NavCircleStamp::default();
+        for i in 0..NAV_MAX_STAMPS {
+            if self.stamps[i].active && self.stamps[i].stamp_id == stamp_id {
+                if let Some(r) = self.stamp_interior_rect(&self.stamps[i]) {
+                    rects[rect_cnt] = r;
+                    rect_cnt += 1;
+                }
+                self.stamps[i] = NavCircleStamp::default();
                 found = true;
             }
         }
@@ -343,8 +485,11 @@ impl NavGrid {
         }
         self.stamp_epoch = self.stamp_epoch.wrapping_add(1);
         let prev_hash = self.grid_hash;
-        self.rebuild_effective_cost();
-        self.grid_hash != prev_hash
+        let mut changed = false;
+        for &(x0, z0, x1, z1) in &rects[..rect_cnt] {
+            changed |= self.rebuild_cost_rect_incremental(x0, z0, x1, z1);
+        }
+        changed || self.grid_hash != prev_hash
     }
 
     /// Maps world `(x, z)` into interior cell `[1..w-2] x [1..h-2]`, clamping in float domain
@@ -384,7 +529,210 @@ impl NavGrid {
         Some((fx as usize, fz as usize))
     }
 
-    fn recompute_hash(&mut self) {
+    /// Snaps cell `(ix, iz)` to the nearest interior non-wall cell within radius `<= 3`.
+    pub fn snap_seed_to_passable(&self, ix: usize, iz: usize) -> Option<(u16, u16)> {
+        let w = self.desc.w as usize;
+        let h = self.desc.h as usize;
+        if ix > 0 && ix + 1 < w && iz > 0 && iz + 1 < h && self.cost[iz * w + ix] != NAV_WALL {
+            return Some((ix as u16, iz as u16));
+        }
+        for r in 1isize..=3 {
+            for dz in -r..=r {
+                for dx in -r..=r {
+                    let nx = ix as isize + dx;
+                    let nz = iz as isize + dz;
+                    if nx >= 1 && nx < (w as isize - 1) && nz >= 1 && nz < (h as isize - 1) {
+                        let ux = nx as usize;
+                        let uz = nz as usize;
+                        if self.cost[uz * w + ux] != NAV_WALL {
+                            return Some((ux as u16, uz as u16));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Snaps cell `(ix, iz)` to passable and increments `unreachable_snaps` telemetry on failure.
+    pub fn snap_seed_to_passable_tracked(&mut self, ix: usize, iz: usize) -> Option<(u16, u16)> {
+        let res = self.snap_seed_to_passable(ix, iz);
+        if res.is_none() {
+            self.unreachable_snaps = self.unreachable_snaps.saturating_add(1);
+        }
+        res
+    }
+
+    /// Deterministic integer (`i64`) Amanatides-Woo supercover grid DDA line-of-sight check.
+    /// Returns `true` iff every crossed cell along the segment `(x0, z0) -> (x1, z1)` (including
+    /// both orthogonal bridge cells on exact vertex crossings) is passable (`cost != NAV_WALL`).
+    #[inline]
+    pub fn grid_line_of_sight(&self, x0: f32, z0: f32, x1: f32, z1: f32) -> bool {
+        self.grid_line_of_sight_max_cost(x0, z0, x1, z1, NAV_WALL - 1)
+    }
+
+    /// Same as [`Self::grid_line_of_sight`], additionally requiring every visited cell to have
+    /// traversal cost `<= max_cost` (prevents straight shortcuts across high-cost terrain stamps).
+    pub fn grid_line_of_sight_max_cost(
+        &self,
+        x0: f32,
+        z0: f32,
+        x1: f32,
+        z1: f32,
+        max_cost: u8,
+    ) -> bool {
+        let Some((ix0, iz0)) = self.world_to_cell_raw(x0, z0) else {
+            return false;
+        };
+        let Some((ix1, iz1)) = self.world_to_cell_raw(x1, z1) else {
+            return false;
+        };
+        let w = self.desc.w as usize;
+        let h = self.desc.h as usize;
+        if w < 3 || h < 3 {
+            return false;
+        }
+        let c0 = self.cost[iz0 * w + ix0];
+        let c1 = self.cost[iz1 * w + ix1];
+        if c0 == NAV_WALL || c1 == NAV_WALL || c1 > max_cost {
+            return false;
+        }
+        if ix0 == ix1 && iz0 == iz1 {
+            return true;
+        }
+
+        let ox = self.desc.origin[0];
+        let oz = self.desc.origin[1];
+        let fx0 = ((x0 - ox) * self.inv_cell).clamp(0.0, (w as f32) - 1.0e-4);
+        let fz0 = ((z0 - oz) * self.inv_cell).clamp(0.0, (h as f32) - 1.0e-4);
+        let fx1 = ((x1 - ox) * self.inv_cell).clamp(0.0, (w as f32) - 1.0e-4);
+        let fz1 = ((z1 - oz) * self.inv_cell).clamp(0.0, (h as f32) - 1.0e-4);
+
+        let sub_x0 = (((fx0 - (ix0 as f32)) * 256.0) as i64).clamp(0, 255);
+        let sub_z0 = (((fz0 - (iz0 as f32)) * 256.0) as i64).clamp(0, 255);
+        let sub_x1 = (((fx1 - (ix1 as f32)) * 256.0) as i64).clamp(0, 255);
+        let sub_z1 = (((fz1 - (iz1 as f32)) * 256.0) as i64).clamp(0, 255);
+
+        let px0 = (ix0 as i64) * 256 + sub_x0;
+        let pz0 = (iz0 as i64) * 256 + sub_z0;
+        let px1 = (ix1 as i64) * 256 + sub_x1;
+        let pz1 = (iz1 as i64) * 256 + sub_z1;
+
+        let dx = px1 - px0;
+        let dz = pz1 - pz0;
+        let adx = dx.abs();
+        let adz = dz.abs();
+
+        let mut ix = ix0 as isize;
+        let mut iz = iz0 as isize;
+        let ex = ix1 as isize;
+        let ez = iz1 as isize;
+
+        let cell_ok = |cx: isize, cz: isize| -> bool {
+            if cx < 0 || cz < 0 || (cx as usize) >= w || (cz as usize) >= h {
+                return false;
+            }
+            let cv = self.cost[(cz as usize) * w + (cx as usize)];
+            cv != NAV_WALL && cv <= max_cost
+        };
+
+        if adx == 0 {
+            let sz: isize = if ez > iz { 1 } else { -1 };
+            while iz != ez {
+                iz += sz;
+                if !cell_ok(ix, iz) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if adz == 0 {
+            let sx: isize = if ex > ix { 1 } else { -1 };
+            while ix != ex {
+                ix += sx;
+                if !cell_ok(ix, iz) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        let step_x: isize = if dx > 0 { 1 } else { -1 };
+        let step_z: isize = if dz > 0 { 1 } else { -1 };
+        let mut rx: i64 = if dx > 0 {
+            ((ix as i64) + 1) * 256 - px0
+        } else {
+            px0 - (ix as i64) * 256
+        };
+        let mut rz: i64 = if dz > 0 {
+            ((iz as i64) + 1) * 256 - pz0
+        } else {
+            pz0 - (iz as i64) * 256
+        };
+
+        let max_steps = ix0.abs_diff(ix1) + iz0.abs_diff(iz1) + 4;
+        for _ in 0..max_steps {
+            if ix == ex && iz == ez {
+                return true;
+            }
+            let can_x = ix != ex;
+            let can_z = iz != ez;
+            if !can_x {
+                iz += step_z;
+                rz += 256;
+                if !cell_ok(ix, iz) {
+                    return false;
+                }
+                continue;
+            }
+            if !can_z {
+                ix += step_x;
+                rx += 256;
+                if !cell_ok(ix, iz) {
+                    return false;
+                }
+                continue;
+            }
+
+            let lhs = rx * adz;
+            let rhs = rz * adx;
+            if lhs < rhs {
+                ix += step_x;
+                rx += 256;
+                if !cell_ok(ix, iz) {
+                    return false;
+                }
+            } else if rhs < lhs {
+                iz += step_z;
+                rz += 256;
+                if !cell_ok(ix, iz) {
+                    return false;
+                }
+            } else {
+                if !cell_ok(ix + step_x, iz) || !cell_ok(ix, iz + step_z) {
+                    return false;
+                }
+                ix += step_x;
+                iz += step_z;
+                rx += 256;
+                rz += 256;
+                if !cell_ok(ix, iz) {
+                    return false;
+                }
+            }
+        }
+        ix == ex && iz == ez
+    }
+
+    #[inline(always)]
+    const fn mix_cell_hash(cell: usize, val: u8) -> u64 {
+        let mut z = (((cell as u64) << 8) | (val as u64)).wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn mix_header_hash(&self) -> u64 {
         let mut h = 0xCBF2_9CE4_8422_2325u64;
         #[inline(always)]
         fn mix(h: &mut u64, bytes: &[u8]) {
@@ -398,8 +746,15 @@ impl NavGrid {
         mix(&mut h, &self.desc.origin[0].to_bits().to_le_bytes());
         mix(&mut h, &self.desc.origin[1].to_bits().to_le_bytes());
         mix(&mut h, &self.desc.cell_m.to_bits().to_le_bytes());
+        h
+    }
+
+    pub fn recompute_hash(&mut self) {
+        let mut h = self.mix_header_hash();
         let count = self.cell_count();
-        mix(&mut h, &self.cost[..count]);
+        for (c, &v) in self.cost[..count].iter().enumerate() {
+            h ^= Self::mix_cell_hash(c, v);
+        }
         self.grid_hash = h;
     }
 }

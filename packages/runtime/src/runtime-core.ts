@@ -1,4 +1,21 @@
 import {
+  AI_ABI_VERSION,
+  AI_BUDGET_CONFIG_BYTE_OFFSETS,
+  AI_BUDGET_PRESETS,
+  AI_DEBUG_MAGIC,
+  AI_FLIGHT_RECORD_BYTE_OFFSETS,
+  AI_FLIGHT_RECORD_BYTES,
+  AI_FLIGHT_RECORD_CAPACITY,
+  AI_INFO_BYTE_OFFSETS,
+  AI_INFO_BYTES,
+  AI_INFO_MAGIC,
+  AI_STATS_BYTE_OFFSETS,
+  AI_STATS_BYTES,
+  AiFlightRecordKind,
+  AiQualityTier,
+  DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS,
+  DEBUG_DRAW_BUFFER_HEADER_BYTES,
+  DEBUG_MASK_ALL,
   GAME_UI_SLOTS,
   GERRY_ABI_VERSION,
   GcolStatus,
@@ -8,6 +25,7 @@ import {
   NAV_INFO_MAGIC,
   NAV_STATS_BYTE_OFFSETS,
   NAV_STATS_BYTES,
+  NAV_STATS_EXT_BYTE_OFFSETS,
   NavDebugLayer,
   RENDER_ANIM_HEADER_BYTE_OFFSETS,
   RENDER_ANIM_HEADER_BYTES,
@@ -31,16 +49,26 @@ import type { InputTransport } from '@gerry-engine/platform-input';
 import {
   EngineRenderer,
   type HudTelemetrySnapshot,
+  type NavDebugLayerOptions,
   type NavInfoSnapshot,
+  type QualityPreset,
   type RenderBackendKind,
 } from '@gerry-engine/renderer-webgpu';
 import type {
+  AiQualityTierName,
   AssetStreamingProbeRequest,
   AssetStreamingProbeResult,
+  EngineAiBridgeApi,
+  EngineAiBudgetSnapshot,
+  EngineAiFlightRecord,
+  EngineAiInfoSnapshot,
+  EngineAiSnapshot,
+  EngineAiStatsSnapshot,
   EngineGameBridgeApi,
   EngineGameHostContext,
   EngineHostMode,
   EngineNavApi,
+  EngineNavSnapshot,
   EngineNavStatsSnapshot,
   EngineRuntimeCoreOptions,
   EngineRuntimeMetrics,
@@ -51,6 +79,127 @@ import type {
 } from './types';
 
 const SAMPLE_RING_CAPACITY = 512;
+const CORE_STAMP_ID_NAMESPACE = 0xc000_0000;
+
+export interface ResolvedAiBudgetSelection {
+  readonly qualityTierName: Exclude<AiQualityTierName, 'auto'>;
+  readonly qualityTier: number;
+  readonly preset: EngineAiBudgetSnapshot;
+}
+
+export function aiQualityTierToEnum(tier: AiQualityTierName): number {
+  switch (tier) {
+    case 'mobile':
+      return AiQualityTier.Mobile;
+    case 'balanced':
+      return AiQualityTier.Balanced;
+    case 'desktop':
+      return AiQualityTier.Desktop;
+    case 'ultra':
+      return AiQualityTier.Ultra;
+    case 'auto':
+    default:
+      return AiQualityTier.Auto;
+  }
+}
+
+/**
+ * Resolves Pixel-6-to-9950X3D quality tiers cleanly inside both Window and Worker contexts.
+ */
+export function resolveAiQualityTier(
+  requested: AiQualityTierName = 'auto',
+  qualityPreset?: QualityPreset,
+  globalScope: typeof globalThis = globalThis,
+): Exclude<AiQualityTierName, 'auto'> {
+  if (requested !== 'auto') return requested;
+  if (qualityPreset === 'mobile-balanced') return 'mobile';
+
+  const nav = (globalScope as {
+    navigator?: { hardwareConcurrency?: number; deviceMemory?: number; userAgent?: string };
+  }).navigator;
+  const ua = nav?.userAgent ?? '';
+  const mem = typeof nav?.deviceMemory === 'number' ? nav.deviceMemory : undefined;
+  const cores =
+    typeof nav?.hardwareConcurrency === 'number' ? nav.hardwareConcurrency : undefined;
+
+  if (/android|iphone|ipad|ipod|mobile/i.test(ua) || (mem !== undefined && mem <= 4)) {
+    return 'mobile';
+  }
+  if (cores !== undefined && cores >= 16) {
+    return 'ultra';
+  }
+  if ((cores !== undefined && cores >= 8) || qualityPreset === 'high-60hz') {
+    return 'desktop';
+  }
+  return 'balanced';
+}
+
+export function resolveAiBudgetPreset(
+  requested: AiQualityTierName = 'auto',
+  qualityPreset?: QualityPreset,
+  globalScope: typeof globalThis = globalThis,
+): ResolvedAiBudgetSelection {
+  const tierName = resolveAiQualityTier(requested, qualityPreset, globalScope);
+  switch (tierName) {
+    case 'mobile':
+      return {
+        qualityTierName: 'mobile',
+        qualityTier: AiQualityTier.Mobile,
+        preset: {
+          ...AI_BUDGET_PRESETS.Mobile,
+          lodPeriodTicks: [
+            AI_BUDGET_PRESETS.Mobile.lodPeriodTicks[0],
+            AI_BUDGET_PRESETS.Mobile.lodPeriodTicks[1],
+            AI_BUDGET_PRESETS.Mobile.lodPeriodTicks[2],
+            AI_BUDGET_PRESETS.Mobile.lodPeriodTicks[3],
+          ],
+        },
+      };
+    case 'desktop':
+      return {
+        qualityTierName: 'desktop',
+        qualityTier: AiQualityTier.Desktop,
+        preset: {
+          ...AI_BUDGET_PRESETS.Desktop,
+          lodPeriodTicks: [
+            AI_BUDGET_PRESETS.Desktop.lodPeriodTicks[0],
+            AI_BUDGET_PRESETS.Desktop.lodPeriodTicks[1],
+            AI_BUDGET_PRESETS.Desktop.lodPeriodTicks[2],
+            AI_BUDGET_PRESETS.Desktop.lodPeriodTicks[3],
+          ],
+        },
+      };
+    case 'ultra':
+      return {
+        qualityTierName: 'ultra',
+        qualityTier: AiQualityTier.Ultra,
+        preset: {
+          ...AI_BUDGET_PRESETS.Ultra,
+          lodPeriodTicks: [
+            AI_BUDGET_PRESETS.Ultra.lodPeriodTicks[0],
+            AI_BUDGET_PRESETS.Ultra.lodPeriodTicks[1],
+            AI_BUDGET_PRESETS.Ultra.lodPeriodTicks[2],
+            AI_BUDGET_PRESETS.Ultra.lodPeriodTicks[3],
+          ],
+        },
+      };
+    case 'balanced':
+    default:
+      return {
+        qualityTierName: 'balanced',
+        qualityTier: AiQualityTier.Balanced,
+        preset: {
+          ...AI_BUDGET_PRESETS.Balanced,
+          lodPeriodTicks: [
+            AI_BUDGET_PRESETS.Balanced.lodPeriodTicks[0],
+            AI_BUDGET_PRESETS.Balanced.lodPeriodTicks[1],
+            AI_BUDGET_PRESETS.Balanced.lodPeriodTicks[2],
+            AI_BUDGET_PRESETS.Balanced.lodPeriodTicks[3],
+          ],
+        },
+      };
+  }
+}
 
 function computePercentileFromRing(
   ring: Float32Array,
@@ -126,6 +275,11 @@ export class EngineRuntimeCore {
   private gameContext: EngineGameHostContext | null = null;
   private readonly uiStateScratch = new Float32Array(GAME_UI_SLOTS);
   private lastUiEmitMs = -1;
+  private lastNavEmitMs = -1;
+  private lastAiEmitMs = -1;
+  private navDebugSlot = 0;
+  private navDebugLayer: number = NavDebugLayer.Flow;
+  private debugDrawMask: number = DEBUG_MASK_ALL;
   private lastWasmBuffer: ArrayBufferLike | null = null;
   private lastWasmBytes = 0;
   private cachedMagicBuffer: ArrayBufferLike | null = null;
@@ -422,8 +576,25 @@ export class EngineRuntimeCore {
           this.renderer.setCollisionDebug(true);
         }
       }
-      if (this.options.navDebug) {
-        this.renderer.setNavDebug(true);
+      if (
+        this.options.navDebug ||
+        this.options.navDebugSlot !== undefined ||
+        this.options.navDebugLayer !== undefined ||
+        this.options.navDebugYOffset !== undefined
+      ) {
+        this.setNavDebug({
+          enabled: this.options.navDebug ?? false,
+          ...(this.options.navDebugSlot !== undefined ? { slot: this.options.navDebugSlot } : {}),
+          ...(this.options.navDebugLayer !== undefined
+            ? { layer: this.options.navDebugLayer }
+            : {}),
+          ...(this.options.navDebugYOffset !== undefined
+            ? { yOffset: this.options.navDebugYOffset }
+            : {}),
+        });
+      }
+      if (this.options.debugDraw || this.options.debugDrawMask !== undefined) {
+        this.setDebugDraw(this.options.debugDraw ?? false, this.options.debugDrawMask);
       }
 
       // 3. Apply any resize that arrived during async init, then sync camera frustum to Wasm
@@ -496,6 +667,7 @@ export class EngineRuntimeCore {
               this.hudTelemetry.activeBuckets = this.simExports.sim_active_bucket_count();
               const animHeaderByteOffset = this.getValidAnimHeaderOffset(this.simExports);
               const navOffsets = this.getValidNavDebugOffsets(this.simExports);
+              const debugDrawByteOffset = this.getValidDebugDrawOffset(this.simExports);
               const syncRes = this.renderer.renderFromWasm(
                 this.simExports.memory,
                 this.simExports.sim_render_header_ptr(),
@@ -504,6 +676,9 @@ export class EngineRuntimeCore {
                   telemetry: this.hudTelemetry,
                   ...(animHeaderByteOffset !== undefined ? { animHeaderByteOffset } : {}),
                   ...(navOffsets ?? {}),
+                  ...(debugDrawByteOffset !== undefined
+                    ? { debugDrawByteOffset, debugCategoryMask: this.debugDrawMask }
+                    : {}),
                 },
               );
               this.lastUploadBytes = syncRes.uploadedBytes;
@@ -659,9 +834,10 @@ export class EngineRuntimeCore {
     hud.uploadBytesPerFrame = this.lastUploadBytes;
     hud.vramTexturesBytes = this.renderer.streamer.vramUsedBytes;
 
-    // 5. Execute zero-copy Wasm arena sync + VAT/Hero sync + WebGPU/WebGL2 draw + Tier-2 HUD pass
+    // 5. Execute zero-copy Wasm arena sync + VAT/Hero sync + WebGPU/WebGL2 draw + Debug overlays + Tier-2 HUD pass
     const animHeaderByteOffset = this.getValidAnimHeaderOffset(sim);
     const navOffsets = this.getValidNavDebugOffsets(sim);
+    const debugDrawByteOffset = this.getValidDebugDrawOffset(sim);
 
     const tGpuStart = performance.now();
     const syncRes = this.renderer.renderFromWasm(
@@ -672,6 +848,9 @@ export class EngineRuntimeCore {
         telemetry: hud,
         ...(animHeaderByteOffset !== undefined ? { animHeaderByteOffset } : {}),
         ...(navOffsets ?? {}),
+        ...(debugDrawByteOffset !== undefined
+          ? { debugDrawByteOffset, debugCategoryMask: this.debugDrawMask }
+          : {}),
       },
     );
     this.lastGpuEncodeMs = performance.now() - tGpuStart;
@@ -685,13 +864,36 @@ export class EngineRuntimeCore {
     this.lastCameraQuat[3] = syncRes.cameraQuat[3];
     this.renderedFrameCount += 1;
 
-    // 6. Optional <=30 Hz UI state snapshot emission (Mode A worker bridge / host callback)
-    if (this.options.onUiStateSnapshot) {
+    // 6. Optional <=30 Hz UI state & <=15 Hz Nav/AI snapshot emissions (Mode A worker bridge / host callbacks)
+    if (this.options.onUiStateSnapshot || this.options.onNavSnapshot || this.options.onAiSnapshot) {
       const nowMs = performance.now();
-      if (this.lastUiEmitMs < 0 || nowMs - this.lastUiEmitMs >= 33.3) {
+      if (
+        this.options.onUiStateSnapshot &&
+        (this.lastUiEmitMs < 0 || nowMs - this.lastUiEmitMs >= 33.3)
+      ) {
         this.lastUiEmitMs = nowMs;
         this.readUiStateInto(this.uiStateScratch);
         this.options.onUiStateSnapshot(new Float32Array(this.uiStateScratch));
+      }
+      if (
+        this.options.onNavSnapshot &&
+        (this.lastNavEmitMs < 0 || nowMs - this.lastNavEmitMs >= 66.7)
+      ) {
+        this.lastNavEmitMs = nowMs;
+        const navSnap = this.getNavSnapshot();
+        if (navSnap.info !== null || navSnap.stats !== null) {
+          this.options.onNavSnapshot(navSnap);
+        }
+      }
+      if (
+        this.options.onAiSnapshot &&
+        (this.lastAiEmitMs < 0 || nowMs - this.lastAiEmitMs >= 66.7)
+      ) {
+        this.lastAiEmitMs = nowMs;
+        const aiSnap = this.getAiSnapshot();
+        if (aiSnap.info !== null || aiSnap.stats !== null) {
+          this.options.onAiSnapshot(aiSnap);
+        }
       }
     }
   }
@@ -711,8 +913,26 @@ export class EngineRuntimeCore {
     this.renderer.setCollisionDebug(enabled);
   }
 
-  public setNavDebug(enabled: boolean): void {
-    this.renderer.setNavDebug(enabled);
+  public setNavDebug(config: boolean | NavDebugLayerOptions): void {
+    if (typeof config !== 'boolean') {
+      if (config.slot !== undefined) {
+        this.navDebugSlot = Math.max(0, Math.min(3, config.slot | 0));
+      }
+      if (config.layer !== undefined) {
+        this.navDebugLayer = Math.max(
+          NavDebugLayer.Cost,
+          Math.min(NavDebugLayer.Overlay, config.layer | 0),
+        );
+      }
+    }
+    this.renderer.setNavDebug(config);
+  }
+
+  public setDebugDraw(enabled: boolean, categoryMask?: number): void {
+    if (categoryMask !== undefined) {
+      this.debugDrawMask = categoryMask >>> 0;
+    }
+    this.renderer.setDebugDraw(enabled, categoryMask);
   }
 
   public readUiStateInto(out: Float32Array = new Float32Array(GAME_UI_SLOTS)): Float32Array {
@@ -734,12 +954,213 @@ export class EngineRuntimeCore {
     return out;
   }
 
+  private readAiBudgetAt(dv: DataView, budgetOff: number): EngineAiBudgetSnapshot {
+    const pOff = budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.lodPeriodTicks;
+    return {
+      qualityTier: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.qualityTier, true),
+      losRaysPerTick: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.losRaysPerTick, true),
+      aiThinkPerTick: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.aiThinkPerTick, true),
+      astarExpansionsPerTick: dv.getUint32(
+        budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.astarExpansionsPerTick,
+        true,
+      ),
+      navSliceCells: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.navSliceCells, true),
+      avoidMaxNear: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.avoidMaxNear, true),
+      avoidKCand: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.avoidKCand, true),
+      maxAgents: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.maxAgents, true),
+      noiseEventsPerTick: dv.getUint32(
+        budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.noiseEventsPerTick,
+        true,
+      ),
+      attackTokens: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.attackTokens, true),
+      lodFullRadiusM: dv.getFloat32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.lodFullRadiusM, true),
+      lodReducedRadiusM: dv.getFloat32(
+        budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.lodReducedRadiusM,
+        true,
+      ),
+      lodCrowdRadiusM: dv.getFloat32(
+        budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.lodCrowdRadiusM,
+        true,
+      ),
+      lodPeriodTicks: [
+        dv.getUint8(pOff),
+        dv.getUint8(pOff + 1),
+        dv.getUint8(pOff + 2),
+        dv.getUint8(pOff + 3),
+      ],
+      debugMask: dv.getUint32(budgetOff + AI_BUDGET_CONFIG_BYTE_OFFSETS.debugMask, true),
+    };
+  }
+
+  private readAiStatsAt(dv: DataView, statsOff: number): EngineAiStatsSnapshot {
+    const lOff = statsOff + AI_STATS_BYTE_OFFSETS.lodCounts;
+    return {
+      activeAgents: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.activeAgents, true),
+      targetableEntities: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.targetableEntities, true),
+      thinksThisTick: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.thinksThisTick, true),
+      losRaysThisTick: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.losRaysThisTick, true),
+      noiseEventsThisTick: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.noiseEventsThisTick, true),
+      astarExpansionsThisTick: dv.getUint32(
+        statsOff + AI_STATS_BYTE_OFFSETS.astarExpansionsThisTick,
+        true,
+      ),
+      attackTokensActive: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.attackTokensActive, true),
+      tick: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.tick, true),
+      lodCounts: [
+        dv.getUint32(lOff, true),
+        dv.getUint32(lOff + 4, true),
+        dv.getUint32(lOff + 8, true),
+        dv.getUint32(lOff + 12, true),
+      ],
+      flightRecordCursor: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.flightRecordCursor, true),
+      debugPrimitivesWritten: dv.getUint32(
+        statsOff + AI_STATS_BYTE_OFFSETS.debugPrimitivesWritten,
+        true,
+      ),
+      thinksDeferred: dv.getUint32(statsOff + AI_STATS_BYTE_OFFSETS.thinksDeferred, true),
+    };
+  }
+
+  private resolveAiInfoPtr(sim: SimWasmExports): number {
+    const directPtr = typeof sim.sim_ai_info_ptr === 'function' ? sim.sim_ai_info_ptr() >>> 0 : 0;
+    if (directPtr > 0) return directPtr;
+    return this.featureTable.get(SimFeatureId.Ai)?.ptr ?? 0;
+  }
+
+  public readAiInfo(): EngineAiInfoSnapshot | null {
+    const sim = this.simExports;
+    if (!sim) return null;
+    const ptr = this.resolveAiInfoPtr(sim);
+    const memBuf = sim.memory.buffer;
+    if (ptr <= 0 || ptr + AI_INFO_BYTES > memBuf.byteLength) return null;
+    const dv = this.getMemoryDataView(memBuf);
+    const magic = dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.magic, true);
+    const version = dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.version, true);
+    if (magic !== AI_INFO_MAGIC || version !== AI_ABI_VERSION) return null;
+    return {
+      magic,
+      version,
+      flags: dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.flags, true),
+      agentCapacity: dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.agentCapacity, true),
+      factionCount: dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.factionCount, true),
+      archetypeCount: dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.archetypeCount, true),
+      debugMask: dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.debugMask, true),
+      flightRecordCapacity: dv.getUint32(ptr + AI_INFO_BYTE_OFFSETS.flightRecordCapacity, true),
+      budget: this.readAiBudgetAt(dv, ptr + AI_INFO_BYTE_OFFSETS.budget),
+      stats: this.readAiStatsAt(dv, ptr + AI_INFO_BYTE_OFFSETS.stats),
+    };
+  }
+
+  public readAiStats(): EngineAiStatsSnapshot | null {
+    const sim = this.simExports;
+    if (!sim) return null;
+    const memBuf = sim.memory.buffer;
+    const directStatsPtr =
+      typeof sim.sim_ai_stats_ptr === 'function' ? sim.sim_ai_stats_ptr() >>> 0 : 0;
+    if (directStatsPtr > 0 && directStatsPtr + AI_STATS_BYTES <= memBuf.byteLength) {
+      return this.readAiStatsAt(this.getMemoryDataView(memBuf), directStatsPtr);
+    }
+    const info = this.readAiInfo();
+    return info ? info.stats : null;
+  }
+
+  public readFlightRecords(out: EngineAiFlightRecord[] = []): EngineAiFlightRecord[] {
+    out.length = 0;
+    const sim = this.simExports;
+    if (!sim) return out;
+    const memBuf = sim.memory.buffer;
+    const aiInfo = this.readAiInfo();
+    const aiStats = aiInfo?.stats ?? this.readAiStats();
+
+    let ringPtr = typeof sim.sim_ai_flight_ptr === 'function' ? sim.sim_ai_flight_ptr() >>> 0 : 0;
+    let ringCap = Math.min(
+      aiInfo && aiInfo.flightRecordCapacity > 0
+        ? aiInfo.flightRecordCapacity
+        : AI_FLIGHT_RECORD_CAPACITY,
+      AI_FLIGHT_RECORD_CAPACITY,
+    );
+
+    if (ringPtr === 0) {
+      const feature = this.featureTable.get(SimFeatureId.Ai);
+      if (
+        feature &&
+        feature.ptr > 0 &&
+        feature.len >= AI_INFO_BYTES + AI_FLIGHT_RECORD_BYTES
+      ) {
+        ringPtr = feature.ptr + AI_INFO_BYTES;
+        ringCap = Math.min(
+          ringCap,
+          Math.floor((feature.len - AI_INFO_BYTES) / AI_FLIGHT_RECORD_BYTES),
+        );
+      }
+    }
+
+    if (ringPtr <= 0 || ringCap <= 0 || ringPtr + ringCap * AI_FLIGHT_RECORD_BYTES > memBuf.byteLength) {
+      return out;
+    }
+
+    const dv = this.getMemoryDataView(memBuf);
+    const cursor = aiStats ? aiStats.flightRecordCursor >>> 0 : ringCap;
+    const validCount = Math.min(cursor, ringCap);
+    const startIdx = cursor - validCount;
+
+    for (let i = 0; i < validCount; i++) {
+      const slot = (startIdx + i) % ringCap;
+      const off = ringPtr + slot * AI_FLIGHT_RECORD_BYTES;
+      const kind = dv.getUint8(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.kind);
+      if (kind === AiFlightRecordKind.None) continue;
+      const posOff = off + AI_FLIGHT_RECORD_BYTE_OFFSETS.pos;
+      out.push({
+        tick: dv.getUint32(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.tick, true),
+        entity: dv.getUint32(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.entity, true),
+        kind,
+        brainKind: dv.getUint8(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.brainKind),
+        fromState: dv.getUint8(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.fromState),
+        toState: dv.getUint8(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.toState),
+        target: dv.getUint32(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.target, true),
+        pos: [
+          dv.getFloat32(posOff, true),
+          dv.getFloat32(posOff + 4, true),
+          dv.getFloat32(posOff + 8, true),
+        ],
+        value: dv.getFloat32(off + AI_FLIGHT_RECORD_BYTE_OFFSETS.value, true),
+      });
+    }
+    return out;
+  }
+
+  public getAiSnapshot(): EngineAiSnapshot {
+    const info = this.readAiInfo();
+    const stats = info?.stats ?? this.readAiStats();
+    const flightRecords = stats !== null ? this.readFlightRecords() : [];
+    return { info, stats, flightRecords };
+  }
+
+  public getAiApi(): EngineAiBridgeApi {
+    return {
+      readInfo: () => this.readAiInfo(),
+      readStats: () => this.readAiStats(),
+      readFlightRecords: (out) => this.readFlightRecords(out),
+    };
+  }
+
+  public getNavSnapshot(): EngineNavSnapshot {
+    const nav = this.getNavApi();
+    return {
+      info: nav.readInfo(),
+      stats: nav.readStats(),
+    };
+  }
+
   public getGameBridgeApi(): EngineGameBridgeApi {
     return {
       sim: this.simExports,
       abiVersion: this.abiVersion,
       features: this.featureTable,
       readUiState: (out) => this.readUiStateInto(out),
+      readAiInfo: () => this.readAiInfo(),
+      readAiStats: () => this.readAiStats(),
+      readFlightRecords: (out) => this.readFlightRecords(out),
       readSliceState: (): EngineSliceStateSnapshot | null => {
         const sim = this.simExports;
         if (!sim || typeof sim.sim_slice_state_ptr !== 'function') return null;
@@ -784,9 +1205,17 @@ export class EngineRuntimeCore {
       releaseGoal: (slot) => {
         this.simExports?.sim_nav_release?.(slot);
       },
-      stampCircle: (cx, cz, r, cost, id) => {
-        const stampId = id ?? this.nextNavStampId++;
+      stampCircle: (cx, cz, r, cost, id): number => {
+        let stampId: number;
+        if (id !== undefined) {
+          stampId = id >>> 0;
+        } else {
+          const seq = this.nextNavStampId;
+          this.nextNavStampId = seq >= 0x3fff_ffff ? 1 : seq + 1;
+          stampId = (CORE_STAMP_ID_NAMESPACE | seq) >>> 0;
+        }
         this.simExports?.sim_nav_stamp_circle?.(stampId, cx, cz, r, cost);
+        return stampId;
       },
       unstamp: (id) => {
         this.simExports?.sim_nav_unstamp?.(id);
@@ -800,36 +1229,55 @@ export class EngineRuntimeCore {
       },
       readInfo: (): NavInfoSnapshot | null => {
         const sim = this.simExports;
-        if (!sim || typeof sim.sim_nav_info_ptr !== 'function') return null;
-        const ptr = sim.sim_nav_info_ptr();
+        if (!sim) return null;
+        const ptr =
+          (typeof sim.sim_nav_info_ptr === 'function' ? sim.sim_nav_info_ptr() >>> 0 : 0) ||
+          (this.featureTable.get(SimFeatureId.Nav)?.ptr ?? 0);
         if (ptr <= 0 || ptr + NAV_INFO_BYTES > sim.memory.buffer.byteLength) return null;
-        const u32 = new Uint32Array(sim.memory.buffer, ptr, NAV_INFO_BYTES >>> 2);
-        const f32 = new Float32Array(sim.memory.buffer, ptr, NAV_INFO_BYTES >>> 2);
-        if ((u32[NAV_INFO_BYTE_OFFSETS.magic >>> 2] ?? 0) !== NAV_INFO_MAGIC) return null;
+        const dv = this.getMemoryDataView(sim.memory.buffer);
+        const magic = dv.getUint32(ptr + NAV_INFO_BYTE_OFFSETS.magic, true);
+        const version = dv.getUint32(ptr + NAV_INFO_BYTE_OFFSETS.version, true);
+        if (magic !== NAV_INFO_MAGIC || version !== GERRY_ABI_VERSION) return null;
         return {
-          width: u32[NAV_INFO_BYTE_OFFSETS.w >>> 2] ?? 0,
-          height: u32[NAV_INFO_BYTE_OFFSETS.h >>> 2] ?? 0,
-          cellMeters: f32[NAV_INFO_BYTE_OFFSETS.cellM >>> 2] ?? 1,
-          originX: f32[NAV_INFO_BYTE_OFFSETS.originX >>> 2] ?? 0,
-          originZ: f32[NAV_INFO_BYTE_OFFSETS.originZ >>> 2] ?? 0,
-          slotsLive: u32[NAV_INFO_BYTE_OFFSETS.slotsLive >>> 2] ?? 0,
-          flags: u32[NAV_INFO_BYTE_OFFSETS.flags >>> 2] ?? 0,
+          width: dv.getUint32(ptr + NAV_INFO_BYTE_OFFSETS.w, true),
+          height: dv.getUint32(ptr + NAV_INFO_BYTE_OFFSETS.h, true),
+          cellMeters: dv.getFloat32(ptr + NAV_INFO_BYTE_OFFSETS.cellM, true),
+          originX: dv.getFloat32(ptr + NAV_INFO_BYTE_OFFSETS.originX, true),
+          originZ: dv.getFloat32(ptr + NAV_INFO_BYTE_OFFSETS.originZ, true),
+          slotsLive: dv.getUint32(ptr + NAV_INFO_BYTE_OFFSETS.slotsLive, true),
+          flags: dv.getUint32(ptr + NAV_INFO_BYTE_OFFSETS.flags, true),
+          version,
+          gridHashLo: dv.getUint32(ptr + NAV_INFO_BYTE_OFFSETS.gridHashLo, true),
+          gridHashHi: dv.getUint32(ptr + NAV_INFO_BYTE_OFFSETS.gridHashHi, true),
         };
       },
       readStats: (): EngineNavStatsSnapshot | null => {
         const sim = this.simExports;
         if (!sim || typeof sim.sim_nav_stats_ptr !== 'function') return null;
-        const ptr = sim.sim_nav_stats_ptr();
+        const ptr = sim.sim_nav_stats_ptr() >>> 0;
         if (ptr <= 0 || ptr + NAV_STATS_BYTES > sim.memory.buffer.byteLength) return null;
-        const u32 = new Uint32Array(sim.memory.buffer, ptr, NAV_STATS_BYTES >>> 2);
+        const dv = this.getMemoryDataView(sim.memory.buffer);
+        const slicesBase = ptr + NAV_STATS_BYTE_OFFSETS.slicesPending;
+        const slicesPendingAll: readonly [number, number, number, number] = [
+          dv.getUint32(slicesBase, true),
+          dv.getUint32(slicesBase + 4, true),
+          dv.getUint32(slicesBase + 8, true),
+          dv.getUint32(slicesBase + 12, true),
+        ];
         return {
-          cellsExpanded: u32[NAV_STATS_BYTE_OFFSETS.cellsExpanded >>> 2] ?? 0,
-          flowCells: u32[NAV_STATS_BYTE_OFFSETS.flowCells >>> 2] ?? 0,
-          slicesPending: u32[NAV_STATS_BYTE_OFFSETS.slicesPending >>> 2] ?? 0,
-          nearAgents: u32[NAV_STATS_BYTE_OFFSETS.nearAgents >>> 2] ?? 0,
-          hashCandidates: u32[NAV_STATS_BYTE_OFFSETS.hashCandidates >>> 2] ?? 0,
-          arenaPeakBytes: u32[NAV_STATS_BYTE_OFFSETS.arenaPeakBytes >>> 2] ?? 0,
-          tick: u32[NAV_STATS_BYTE_OFFSETS.tick >>> 2] ?? 0,
+          cellsExpanded: dv.getUint32(ptr + NAV_STATS_BYTE_OFFSETS.cellsExpanded, true),
+          flowCells: dv.getUint32(ptr + NAV_STATS_BYTE_OFFSETS.flowCells, true),
+          slicesPending: slicesPendingAll[0],
+          slicesPendingAll,
+          nearAgents: dv.getUint32(ptr + NAV_STATS_BYTE_OFFSETS.nearAgents, true),
+          hashCandidates: dv.getUint32(ptr + NAV_STATS_BYTE_OFFSETS.hashCandidates, true),
+          arenaPeakBytes: dv.getUint32(ptr + NAV_STATS_BYTE_OFFSETS.arenaPeakBytes, true),
+          tick: dv.getUint32(ptr + NAV_STATS_BYTE_OFFSETS.tick, true),
+          ringOverflowDropped: dv.getUint32(
+            ptr + NAV_STATS_EXT_BYTE_OFFSETS.ringOverflowDropped,
+            true,
+          ),
+          cmdQueueDropped: dv.getUint32(ptr + NAV_STATS_EXT_BYTE_OFFSETS.cmdQueueDropped, true),
         };
       },
     };
@@ -1095,30 +1543,60 @@ export class EngineRuntimeCore {
 
   private getValidNavDebugOffsets(
     sim: SimWasmExports,
-  ): { navInfoByteOffset: number; navLayerByteOffset: number } | undefined {
-    if (
-      typeof sim.sim_nav_info_ptr !== 'function' ||
-      typeof sim.sim_nav_debug_layer_ptr !== 'function'
-    ) {
+  ):
+    | {
+        navInfoByteOffset: number;
+        navLayerByteOffset: number;
+        navSlot: number;
+        navLayer: number;
+      }
+    | undefined {
+    if (typeof sim.sim_nav_debug_layer_ptr !== 'function') {
       return undefined;
     }
-    const navInfoPtr = sim.sim_nav_info_ptr() >>> 0;
+    const navInfoPtr =
+      (typeof sim.sim_nav_info_ptr === 'function' ? sim.sim_nav_info_ptr() >>> 0 : 0) ||
+      (this.featureTable.get(SimFeatureId.Nav)?.ptr ?? 0);
     const memBuf = sim.memory.buffer;
     if (navInfoPtr === 0 || navInfoPtr + NAV_INFO_BYTES > memBuf.byteLength) {
       return undefined;
     }
-    const magic = this.getMemoryDataView(memBuf).getUint32(
-      navInfoPtr + NAV_INFO_BYTE_OFFSETS.magic,
-      true,
-    );
-    if (magic !== NAV_INFO_MAGIC) {
+    const dv = this.getMemoryDataView(memBuf);
+    const magic = dv.getUint32(navInfoPtr + NAV_INFO_BYTE_OFFSETS.magic, true);
+    const version = dv.getUint32(navInfoPtr + NAV_INFO_BYTE_OFFSETS.version, true);
+    if (magic !== NAV_INFO_MAGIC || version !== GERRY_ABI_VERSION) {
       return undefined;
     }
-    const navLayerPtr = sim.sim_nav_debug_layer_ptr(0, NavDebugLayer.Flow) >>> 0;
+    const navLayerPtr = sim.sim_nav_debug_layer_ptr(this.navDebugSlot, this.navDebugLayer) >>> 0;
     if (navLayerPtr === 0 || navLayerPtr >= memBuf.byteLength) {
       return undefined;
     }
-    return { navInfoByteOffset: navInfoPtr, navLayerByteOffset: navLayerPtr };
+    return {
+      navInfoByteOffset: navInfoPtr,
+      navLayerByteOffset: navLayerPtr,
+      navSlot: this.navDebugSlot,
+      navLayer: this.navDebugLayer,
+    };
+  }
+
+  private getValidDebugDrawOffset(sim: SimWasmExports): number | undefined {
+    const ptr =
+      (typeof sim.sim_debug_draw_ptr === 'function' ? sim.sim_debug_draw_ptr() >>> 0 : 0) ||
+      (this.featureTable.get(SimFeatureId.DebugDraw)?.ptr ?? 0);
+    const memBuf = sim.memory.buffer;
+    if (ptr === 0 || ptr + DEBUG_DRAW_BUFFER_HEADER_BYTES > memBuf.byteLength) {
+      return undefined;
+    }
+    const dv = this.getMemoryDataView(memBuf);
+    const magic = dv.getUint32(
+      ptr + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.magic,
+      true,
+    );
+    const version = dv.getUint32(
+      ptr + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.version,
+      true,
+    );
+    return magic === AI_DEBUG_MAGIC && version === AI_ABI_VERSION ? ptr : undefined;
   }
 
   private reportRuntimeError(err: unknown): void {

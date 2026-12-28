@@ -1,4 +1,15 @@
 import type { GAME_UI_SLOTS } from '@gerry-engine/abi';
+import type { NavDebugLayerOptions } from '@gerry-engine/renderer-webgpu';
+import type {
+  AiQualityTierName,
+  EngineAiBridgeApi,
+  EngineAiFlightRecord,
+  EngineAiInfoSnapshot,
+  EngineAiStatsSnapshot,
+  EngineNavApi,
+  EngineNavSnapshot,
+  EngineAiSnapshot,
+} from '@gerry-engine/runtime';
 
 declare const brand: unique symbol;
 type Brand<T, B extends string> = T & { readonly [brand]: B };
@@ -12,6 +23,16 @@ export type VoiceId = Brand<number, 'VoiceId'>;
 
 export type BusName = 'dialogue' | 'critical' | 'combat' | 'music' | 'ambience';
 export type Axis = 'moveX' | 'moveY' | 'lookX' | 'lookY' | 'triggerL' | 'triggerR';
+
+export interface ShapeAiSpec {
+  readonly enabled?: boolean;
+  readonly targetable?: boolean;
+  readonly nav?: boolean;
+  readonly brain?: number;
+  readonly faction?: number;
+  readonly archetype?: number;
+  readonly lod?: number;
+}
 
 export interface ShapeSpec {
   readonly kind: 'box' | 'sphere' | 'capsule' | 'light';
@@ -27,6 +48,7 @@ export interface ShapeSpec {
     readonly emissive?: number;
     readonly emissiveIntensity?: number;
   };
+  readonly ai?: ShapeAiSpec;
 }
 
 export interface ActionSpec {
@@ -44,6 +66,23 @@ export type SoundSource =
       readonly gain?: number;
     };
 
+export interface AiBudgetOverrides {
+  readonly qualityTier?: AiQualityTierName | number;
+  readonly losRaysPerTick?: number;
+  readonly aiThinkPerTick?: number;
+  readonly astarExpansionsPerTick?: number;
+  readonly navSliceCells?: number;
+  readonly avoidMaxNear?: number;
+  readonly avoidKCand?: number;
+  readonly maxAgents?: number;
+  readonly noiseEventsPerTick?: number;
+  readonly attackTokens?: number;
+  readonly lodFullRadiusM?: number;
+  readonly lodReducedRadiusM?: number;
+  readonly lodCrowdRadiusM?: number;
+  readonly debugMask?: number;
+}
+
 export interface WorldOptions {
   readonly gravity?: readonly [number, number, number];
   readonly bodyCapacity?: number;
@@ -52,11 +91,15 @@ export interface WorldOptions {
   readonly stressDemo?: boolean;
   readonly seed?: number;
   readonly difficulty?: number;
+  readonly nav?: boolean;
+  readonly ai?: boolean;
+  readonly quality?: AiQualityTierName;
 }
 
 export interface BudgetOptions {
   readonly gameplayMs?: number;
   readonly warnCooldownMs?: number;
+  readonly ai?: AiBudgetOverrides;
 }
 
 export interface GameManifest {
@@ -245,6 +288,203 @@ export interface Camera {
   useBuiltinFps(enabled: boolean): void;
 }
 
+export interface NavSampleResult {
+  readonly status: number;
+  readonly dx: number;
+  readonly dz: number;
+  readonly dir: readonly [number, number];
+}
+
+export interface AiAgentOptions {
+  readonly archetype?: number;
+  readonly brain?: number;
+  readonly faction?: number;
+  readonly lod?: number;
+  readonly flags?: number;
+  readonly homeX?: number;
+  readonly homeY?: number;
+  readonly homeZ?: number;
+  readonly leashRadiusM?: number;
+}
+
+export interface AiArchetypeDefSpec {
+  readonly brainKind?: number;
+  readonly moveSpeed?: number;
+  readonly sightRange?: number;
+  readonly sightFovCos?: number;
+  readonly hearingRange?: number;
+  readonly attackRange?: number;
+  readonly attackCooldownTicks?: number;
+  readonly maxHp?: number;
+  readonly preferredRange?: number;
+  readonly flags?: number;
+}
+
+export interface AiEvent {
+  readonly kind: number;
+  readonly flags: number;
+  readonly aux16: number;
+  readonly a: number;
+  readonly b: number;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly magnitude: number;
+  readonly tick: number;
+}
+
+export type AiEventListener = (ev: AiEvent) => void;
+
+export interface AnimMarkerEvent {
+  readonly kind: number;
+  readonly flags: number;
+  readonly aux16: number;
+  readonly entity: number;
+  readonly markerOrClip: number;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly magnitude: number;
+  readonly tick: number;
+}
+
+export type AnimMarkerListener = (ev: AnimMarkerEvent) => void;
+
+export interface AiFacade {
+  readonly nav: {
+    configure(originX: number, originZ: number, cellM: number, w: number, h: number): boolean;
+    setGoal(slot: number, x: number, z: number, flags?: number): boolean;
+    addGoal(slot: number, x: number, z: number): boolean;
+    releaseGoal(slot: number): boolean;
+    assign(entity: Entity, slot: number, speed: number): boolean;
+    stampCircle(x: number, z: number, radius: number, cost: number, id?: number): number;
+    unstamp(id: number): boolean;
+    setAvoidance(
+      enabled: boolean,
+      focusX?: number,
+      focusZ?: number,
+      radius?: number,
+      maxNear?: number,
+    ): boolean;
+    sample(slot: number, x: number, z: number): NavSampleResult | null;
+  };
+  readonly factions: {
+    setRelation(
+      factionA: number,
+      factionB: number,
+      relation: number,
+      symmetric?: boolean,
+    ): boolean;
+    hostile(factionA: number, factionB: number, symmetric?: boolean): boolean;
+    friendly(factionA: number, factionB: number, symmetric?: boolean): boolean;
+    neutral(factionA: number, factionB: number, symmetric?: boolean): boolean;
+  };
+  readonly targets: {
+    mark(
+      entity: Entity,
+      faction?: number,
+      targetable?: boolean,
+      threatWeight?: number,
+    ): boolean;
+    unmark(entity: Entity, faction?: number): boolean;
+    setTarget(
+      agent: Entity,
+      target: Entity | number,
+      priority?: number,
+      fallbackX?: number,
+      fallbackY?: number,
+      fallbackZ?: number,
+    ): boolean;
+    clearTarget(agent: Entity): boolean;
+  };
+  readonly agents: {
+    set(agent: Entity, opts?: AiAgentOptions): boolean;
+    remove(agent: Entity): boolean;
+    setLod(agent: Entity, lod: number | 'auto'): boolean;
+  };
+  readonly defs: {
+    setField(archetypeId: number, fieldId: number, value: number, isFloat?: boolean): boolean;
+    configure(archetypeId: number, spec: AiArchetypeDefSpec): boolean;
+  };
+  readonly noise: {
+    emit(
+      x: number,
+      y: number,
+      z: number,
+      loudnessM: number,
+      opts?: { readonly source?: Entity | number; readonly faction?: number; readonly kind?: number },
+    ): boolean;
+  };
+  readonly tactical: {
+    query(
+      agent: Entity,
+      queryKind: number,
+      threatX: number,
+      threatY: number,
+      threatZ: number,
+      searchRadiusM: number,
+      requestId?: number,
+    ): number;
+    cover(
+      agent: Entity,
+      threatX: number,
+      threatY: number,
+      threatZ: number,
+      searchRadiusM: number,
+      requestId?: number,
+    ): number;
+    flank(
+      agent: Entity,
+      threatX: number,
+      threatY: number,
+      threatZ: number,
+      searchRadiusM: number,
+      requestId?: number,
+    ): number;
+    retreat(
+      agent: Entity,
+      threatX: number,
+      threatY: number,
+      threatZ: number,
+      searchRadiusM: number,
+      requestId?: number,
+    ): number;
+    ambush(
+      agent: Entity,
+      threatX: number,
+      threatY: number,
+      threatZ: number,
+      searchRadiusM: number,
+      requestId?: number,
+    ): number;
+  };
+  readonly budget: {
+    applyPreset(tier: AiQualityTierName): boolean;
+    setWord(wordIndex: number, valueBits: number, isFloat?: boolean): boolean;
+    setLimits(overrides: AiBudgetOverrides): boolean;
+    readInfo(): EngineAiInfoSnapshot | null;
+    readStats(): EngineAiStatsSnapshot | null;
+  };
+  readonly debug: {
+    setMask(mask: number, agentFilter?: Entity | number): boolean;
+    enable(mask?: number, agentFilter?: Entity | number): boolean;
+    disable(): boolean;
+    readFlightRecords(out?: EngineAiFlightRecord[]): EngineAiFlightRecord[];
+  };
+  readonly events: {
+    on(kind: number, listener: AiEventListener): () => void;
+    onAny(listener: AiEventListener): () => void;
+    onTargetAcquired(listener: AiEventListener): () => void;
+    onTargetLost(listener: AiEventListener): () => void;
+    onStateChanged(listener: AiEventListener): () => void;
+    onAttackStarted(listener: AiEventListener): () => void;
+    onDamaged(listener: AiEventListener): () => void;
+    onKilled(listener: AiEventListener): () => void;
+    onNoiseHeard(listener: AiEventListener): () => void;
+    onTacticalResult(listener: AiEventListener): () => void;
+  };
+}
+
 export interface Time {
   readonly dt: number;
   readonly fixedDt: number;
@@ -267,11 +507,13 @@ export interface GameContext<M extends GameManifest = GameManifest> {
   readonly camera: Camera;
   readonly time: Time;
   readonly ui: UiFacade<M>;
+  readonly ai: AiFacade;
   readonly sounds: M extends { readonly sounds: infer S } ? IdsOf<S, SoundId> : {};
   readonly actions: M extends { readonly actions: infer A } ? IdsOf<A, ActionId> : {};
   readonly shapes: M extends { readonly shapes: infer S } ? IdsOf<S, ShapeId> : {};
   behavior(name: string, hooks: BehaviorHooks): void;
   use(b: BehaviorFactory<M>): void;
+  onAnimMarker(fn: AnimMarkerListener): () => void;
 }
 
 export type BehaviorFactory<M extends GameManifest = GameManifest> = ((
@@ -289,17 +531,27 @@ export interface CreateGameOptions<M extends GameManifest = GameManifest> {
   readonly worker?: () => Worker;
   readonly wasmBaseUrl?: string;
   readonly uiMount?: HTMLElement;
+  readonly aiQuality?: AiQualityTierName;
   readonly sceneUrl?: string;
   readonly sceneGcolBytes?: Uint8Array;
+  readonly navDebugSlot?: number;
+  readonly navDebugLayer?: number;
   readonly onUiState?: (slots: Float32Array) => void;
   readonly onUiEvent?: (kind: number | string, payload?: unknown) => void;
+  readonly onAnimMarker?: AnimMarkerListener;
   readonly onRuntimeError?: (err: Error) => void;
 }
 
 export interface GameHandle {
   readonly hostMode: 'worker-sab' | 'main-fallback';
   readonly ready: Promise<void>;
+  readonly nav: EngineNavApi;
+  readonly ai: EngineAiBridgeApi;
   readUiState(out?: Float32Array): Float32Array;
+  requestNavSnapshot(timeoutMs?: number): Promise<EngineNavSnapshot>;
+  requestAiSnapshot(timeoutMs?: number): Promise<EngineAiSnapshot>;
+  setNavDebug(config: boolean | NavDebugLayerOptions): void;
+  setDebugDraw(enabled: boolean, categoryMask?: number): void;
   setPaused(paused: boolean): void;
   dispose(): Promise<void>;
 }

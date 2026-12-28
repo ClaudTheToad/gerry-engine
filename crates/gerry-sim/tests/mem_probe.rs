@@ -7,23 +7,32 @@
 //! 5. Dynamic `set_static_group_enabled` door toggle waking resting sleeping bodies
 
 use gerry_abi::{
-    gcol_compute_blob_hash, AudioCommandPacket, DynamicShapeSpec, GcolBox, GcolHeader,
-    GcolMaterial, GcolSectionEntry, GcolShape, AUDIO_BUS_COMBAT, AUDIO_WASM_INBOX_CAPACITY,
-    DYNAMIC_SHAPE_BOX, DYNAMIC_SHAPE_SPHERE, GCOL_FLAG_DIM2, GCOL_HEADER_BYTES, GCOL_MAGIC,
-    GCOL_MAT_FLAG_ENCLOSURE_WALL, GCOL_SHAPE_BOX, GCOL_SHAPE_FLAG_ACOUSTIC,
-    GCOL_SHAPE_FLAG_AXIS_ALIGNED, GCOL_SHAPE_FLAG_PHYS, GCOL_SHAPE_FLAG_TOGGLEABLE, GCOL_STATUS_OK,
-    GCOL_TAG_BOXS, GCOL_TAG_MATL, GCOL_TAG_SHAP, GCOL_VERSION_MAJOR,
+    gcol_compute_blob_hash, AiBudgetConfig, AudioCommandPacket, DynamicShapeSpec, GameEventBuffer,
+    GcolBox, GcolHeader, GcolMaterial, GcolSectionEntry, GcolShape, WorldConfig,
+    AI_AGENT_FLAG_ALERTS_SQUAD, AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_USES_ATTACK_TOKENS,
+    AI_BRAIN_BEHAVIOR_TREE, AI_LOD_FULL, AI_QUALITY_BALANCED, AI_RELATION_HOSTILE,
+    AI_TACTICAL_QUERY_COVER, AUDIO_BUS_COMBAT, AUDIO_WASM_INBOX_CAPACITY, DYNAMIC_SHAPE_BOX,
+    DYNAMIC_SHAPE_SPHERE, GAME_NONE_ENTITY, GAME_WORLD_MODE_EMPTY, GCOL_FLAG_DIM2,
+    GCOL_HEADER_BYTES, GCOL_MAGIC, GCOL_MAT_FLAG_ENCLOSURE_WALL, GCOL_SHAPE_BOX,
+    GCOL_SHAPE_FLAG_ACOUSTIC, GCOL_SHAPE_FLAG_AXIS_ALIGNED, GCOL_SHAPE_FLAG_PHYS,
+    GCOL_SHAPE_FLAG_TOGGLEABLE, GCOL_STATUS_OK, GCOL_TAG_BOXS, GCOL_TAG_MATL, GCOL_TAG_SHAP,
+    GCOL_VERSION_MAJOR, GERRY_ABI_VERSION, WORLD_FLAG_AI_ENABLED, WORLD_FLAG_NAV_ENABLED,
 };
 use gerry_sim::acoustics::AcousticScheduler;
+use gerry_sim::ai::AiWorld;
 use gerry_sim::aosoa::AoSoAWorld;
 use gerry_sim::arena::FrameBumpArena;
+use gerry_sim::entities::EntityRegistry;
 use gerry_sim::nav::grid::NavGridDesc;
 use gerry_sim::nav::NavWorld;
 use gerry_sim::physics::{
     build_static_scene_boxes, DefaultPhysicsBackend, PhysicsBackend, PhysicsCollisionEvent,
 };
 use gerry_sim::static_scene::StaticScene;
-use gerry_sim::{sim_init, sim_scene_clear, sim_scene_commit, sim_scene_stage_alloc};
+use gerry_sim::{
+    sim_build_tables_ptr, sim_config_ptr, sim_init, sim_init_configured, sim_scene_clear,
+    sim_scene_commit, sim_scene_stage_alloc, sim_step_frame,
+};
 use glam::Vec3;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -550,4 +559,266 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
         "Steady-state nav + acoustics + door toggle reallocated {} times!",
         n1.reallocs - n0.reallocs
     );
+
+    // 4. AiWorld + NavWorld + EntityRegistry steady-state: 0 heap allocs / 0 reallocs
+    {
+        let mut reg = EntityRegistry::boxed_with_pool(128);
+        let mut ai = AiWorld::boxed_with_budget(AiBudgetConfig::balanced(), 77);
+        let mut ev = Box::new(GameEventBuffer::zeroed());
+
+        backend.init_static_scene_with_capacity(&default_scene, 256);
+        backend.init_dynamic_body_pool(128, &specs);
+        mut_scene = default_scene.clone();
+        nav.reset_in_place();
+        nav.grid.configure(NavGridDesc::default_stress());
+        nav.grid.bake_static(&mut mut_scene);
+        nav.solver.set_goal(0, 0.0, 0.0, 0, &nav.grid);
+        nav.solver.build_all_sync(&nav.grid);
+        aosoa.clear();
+
+        ai.factions.set_relation(1, 0, AI_RELATION_HOSTILE, true);
+        let target_e = reg.alloc();
+        assert_ne!(target_e, GAME_NONE_ENTITY);
+        let target_idx = reg.index_of_live(target_e).unwrap();
+        aosoa.spawn_entity_at(
+            target_idx,
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+            0.5,
+            [0.0; 3],
+            0.0,
+            0,
+            true,
+        );
+        ai.factions.mark_targetable(target_idx, 0, true, 1.0);
+
+        let mut agents = Vec::with_capacity(64);
+        for i in 0..64u32 {
+            let e = reg.alloc();
+            let idx = reg.index_of_live(e).unwrap();
+            let ang = (i as f32) * (core::f32::consts::TAU / 64.0);
+            let pos = [ang.cos() * 14.0, 1.0, ang.sin() * 14.0];
+            aosoa.spawn_entity_at(
+                idx,
+                pos,
+                [0.0, 0.0, 0.0, 1.0],
+                0.6,
+                0.6,
+                [0.0; 3],
+                0.0,
+                8,
+                true,
+            );
+            aosoa.mask_tier_b_crowd.insert(idx);
+            ai.set_agent(
+                idx,
+                3,
+                Some(AI_BRAIN_BEHAVIOR_TREE),
+                1,
+                AI_LOD_FULL as u16,
+                AI_AGENT_FLAG_NAV | AI_AGENT_FLAG_USES_ATTACK_TOKENS | AI_AGENT_FLAG_ALERTS_SQUAD,
+                pos,
+                32.0,
+            );
+            nav.assign_entity(idx, 0, 5.0);
+            agents.push(e);
+        }
+
+        // Warm up 8 ticks + one alloc/free_with_ai cycle before measuring strict zero-alloc
+        for t in 0..8u32 {
+            let churn = reg.alloc();
+            let churn_idx = reg.index_of_live(churn).unwrap();
+            aosoa.spawn_entity_at(
+                churn_idx,
+                [6.0, 1.0, 6.0],
+                [0.0, 0.0, 0.0, 1.0],
+                0.6,
+                0.6,
+                [0.0; 3],
+                0.0,
+                8,
+                true,
+            );
+            ai.set_agent(
+                churn_idx,
+                3,
+                Some(AI_BRAIN_BEHAVIOR_TREE),
+                1,
+                AI_LOD_FULL as u16,
+                AI_AGENT_FLAG_NAV,
+                [6.0, 1.0, 6.0],
+                16.0,
+            );
+            nav.assign_entity(churn_idx, 0, 4.0);
+            ai.emit_noise(target_e, 0, [0.0, 1.0, 0.0], 30.0, 1, t, Some(&reg), &aosoa);
+            ai.request_tactical_query(
+                reg.index_of_live(agents[0]).unwrap(),
+                AI_TACTICAL_QUERY_COVER,
+                [0.0, 1.0, 0.0],
+                16.0,
+                t,
+            );
+            ai.request_astar_path(reg.index_of_live(agents[1]).unwrap(), [0.0, 0.0]);
+            arena.reset();
+            ev.header.count = 0;
+            nav.step_tick_with_budget(
+                &mut mut_scene,
+                &mut aosoa,
+                &mut arena,
+                t,
+                1.0 / 60.0,
+                true,
+                Some([0.0, 0.0]),
+                ai.budget.nav_slice_cells,
+                ai.budget.avoid_max_near,
+                ai.budget.avoid_k_cand,
+            );
+            ai.step_tick(
+                &mut_scene,
+                Some(&mut nav),
+                &mut aosoa,
+                &mut arena,
+                Some(&reg),
+                &mut ev,
+                [0.0, 1.0, 0.0],
+                1.0 / 60.0,
+                t,
+                t,
+            );
+            assert!(reg.free_with_ai(
+                churn,
+                &mut aosoa,
+                &mut backend,
+                Some(&mut nav),
+                Some(&mut ai)
+            ));
+        }
+
+        let ai0 = reset_and_snap();
+        for t in 8..40u32 {
+            let churn = reg.alloc();
+            let churn_idx = reg.index_of_live(churn).unwrap();
+            aosoa.spawn_entity_at(
+                churn_idx,
+                [6.0, 1.0, 6.0],
+                [0.0, 0.0, 0.0, 1.0],
+                0.6,
+                0.6,
+                [0.0; 3],
+                0.0,
+                8,
+                true,
+            );
+            ai.set_agent(
+                churn_idx,
+                3,
+                Some(AI_BRAIN_BEHAVIOR_TREE),
+                1,
+                AI_LOD_FULL as u16,
+                AI_AGENT_FLAG_NAV,
+                [6.0, 1.0, 6.0],
+                16.0,
+            );
+            nav.assign_entity(churn_idx, 0, 4.0);
+            ai.emit_noise(target_e, 0, [0.0, 1.0, 0.0], 30.0, 1, t, Some(&reg), &aosoa);
+            ai.request_tactical_query(
+                reg.index_of_live(agents[(t as usize) & 63]).unwrap(),
+                AI_TACTICAL_QUERY_COVER,
+                [0.0, 1.0, 0.0],
+                16.0,
+                t,
+            );
+            ai.request_astar_path(
+                reg.index_of_live(agents[((t + 1) as usize) & 63]).unwrap(),
+                [0.0, 0.0],
+            );
+            arena.reset();
+            ev.header.count = 0;
+            nav.step_tick_with_budget(
+                &mut mut_scene,
+                &mut aosoa,
+                &mut arena,
+                t,
+                1.0 / 60.0,
+                true,
+                Some([0.0, 0.0]),
+                ai.budget.nav_slice_cells,
+                ai.budget.avoid_max_near,
+                ai.budget.avoid_k_cand,
+            );
+            ai.step_tick(
+                &mut_scene,
+                Some(&mut nav),
+                &mut aosoa,
+                &mut arena,
+                Some(&reg),
+                &mut ev,
+                [0.0, 1.0, 0.0],
+                1.0 / 60.0,
+                t,
+                t,
+            );
+            assert!(reg.free_with_ai(
+                churn,
+                &mut aosoa,
+                &mut backend,
+                Some(&mut nav),
+                Some(&mut ai)
+            ));
+        }
+        let ai1 = snap();
+        assert_eq!(
+            ai1.allocs - ai0.allocs,
+            0,
+            "Steady-state AiWorld + NavWorld + EntityRegistry allocated {} times!",
+            ai1.allocs - ai0.allocs
+        );
+        assert_eq!(
+            ai1.reallocs - ai0.reallocs,
+            0,
+            "Steady-state AiWorld + NavWorld + EntityRegistry reallocated {} times!",
+            ai1.reallocs - ai0.reallocs
+        );
+    }
+
+    // 5. sim_init_configured drop-before-allocate fits cleanly within 32 MiB Wasm budget
+    unsafe {
+        sim_scene_clear();
+        sim_init();
+        let _ = sim_step_frame(1.0 / 60.0);
+        let base_snap = reset_and_snap();
+
+        let cfg = &mut *sim_config_ptr();
+        *cfg = WorldConfig::zeroed();
+        cfg.abi_version = GERRY_ABI_VERSION;
+        cfg.mode = GAME_WORLD_MODE_EMPTY;
+        cfg.flags = WORLD_FLAG_AI_ENABLED | WORLD_FLAG_NAV_ENABLED;
+        cfg.body_capacity = 64;
+        cfg.light_capacity = 256;
+        cfg.seed = 99;
+        cfg.camera_quat = [0.0, 0.0, 0.0, 1.0];
+        cfg.set_ai_quality_tier(AI_QUALITY_BALANCED);
+        *sim_build_tables_ptr() = gerry_abi::WorldBuildTables::zeroed();
+        sim_init_configured();
+        let _ = sim_step_frame(1.0 / 60.0);
+
+        let after_ai = snap();
+        // ~5 MiB .bss + live heap + peak delta must remain well within 32 MiB linear memory!
+        assert!(
+            after_ai.live_bytes < 16 * 1024 * 1024,
+            "Empty+AI+Nav live heap {} B exceeded expected headroom",
+            after_ai.live_bytes
+        );
+        let transition_peak = after_ai
+            .peak_live_bytes
+            .saturating_sub(base_snap.live_bytes);
+        assert!(
+            after_ai.peak_live_bytes < 26 * 1024 * 1024,
+            "Stress -> Empty+AI+Nav peak heap {} B threatens 32 MiB Wasm budget (delta={transition_peak})",
+            after_ai.peak_live_bytes
+        );
+        let _ = transition_peak;
+        sim_init();
+    }
 }

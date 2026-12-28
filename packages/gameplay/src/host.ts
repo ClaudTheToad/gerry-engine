@@ -1,4 +1,10 @@
 import {
+  GAME_EVENT_RANGE_AI_MAX,
+  GAME_EVENT_RANGE_AI_MIN,
+  GAME_EVENT_RANGE_ANIM_MAX,
+  GAME_EVENT_RANGE_ANIM_MIN,
+  GAME_EVENT_RANGE_SLICE_MAX,
+  GAME_EVENT_RANGE_SLICE_MIN,
   GAME_UI_SLOTS,
   GcolStatus,
   GameEventKind,
@@ -8,6 +14,7 @@ import type {
   EngineGameHostContext,
   SimWasmExports,
 } from '@gerry-engine/runtime';
+import { GameplayAi } from './ai';
 import { GameplayAudio } from './audio';
 import { GameplayCamera } from './camera';
 import {
@@ -19,6 +26,8 @@ import {
 import { GameplayInput } from './input';
 import { resolveManifestTables } from './manifest';
 import type {
+  AnimMarkerEvent,
+  AnimMarkerListener,
   BehaviorFactory,
   BehaviorHooks,
   GameContext,
@@ -169,6 +178,7 @@ function registerManifestCohortMeshes(
 
 export interface CreateGameplayHostOptions {
   readonly onUiEvent?: UiEventEmitter;
+  readonly onAnimMarker?: AnimMarkerListener;
   readonly onBudgetExceeded?: (ms: number, budgetMs: number) => void;
 }
 
@@ -190,6 +200,32 @@ export function createGameplayHost<M extends GameManifest>(
   const input = new GameplayInput(views, 0);
   const camera = new GameplayCamera(encoder, views);
   const ui = new GameplayUi<M>(views, resolved.uiSlots, opts?.onUiEvent);
+  const ai = new GameplayAi(encoder, views);
+
+  const animMarkerListeners: AnimMarkerListener[] = [];
+  const scratchAnimMarker: {
+    kind: number;
+    flags: number;
+    aux16: number;
+    entity: number;
+    markerOrClip: number;
+    x: number;
+    y: number;
+    z: number;
+    magnitude: number;
+    tick: number;
+  } = {
+    kind: 0,
+    flags: 0,
+    aux16: 0,
+    entity: 0,
+    markerOrClip: 0,
+    x: 0,
+    y: 0,
+    z: 0,
+    magnitude: 0,
+    tick: 0,
+  };
 
   const time = {
     dt: 0,
@@ -212,6 +248,7 @@ export function createGameplayHost<M extends GameManifest>(
     camera,
     time,
     ui,
+    ai,
     sounds: resolved.soundIds as GameContext<M>['sounds'],
     actions: resolved.actionIds as GameContext<M>['actions'],
     shapes: resolved.shapeIds as GameContext<M>['shapes'],
@@ -221,6 +258,13 @@ export function createGameplayHost<M extends GameManifest>(
     use(factory: BehaviorFactory<M>): void {
       const hooks = factory(gameContext);
       scheduler.add(factory.behaviorName ?? factory.name ?? 'behavior', hooks);
+    },
+    onAnimMarker(fn: AnimMarkerListener): () => void {
+      animMarkerListeners.push(fn);
+      return () => {
+        const idx = animMarkerListeners.indexOf(fn);
+        if (idx >= 0) animMarkerListeners.splice(idx, 1);
+      };
     },
   };
 
@@ -232,6 +276,7 @@ export function createGameplayHost<M extends GameManifest>(
     views.refresh(sim.memory);
     world.bindSim(sim);
     audio.bindSim(sim);
+    ai.bindSim(sim);
     input.bind(sim.sim_input_ptr());
     camera.bind(sim.sim_render_header_ptr());
     if (typeof sim.sim_cmd_ptr === 'function') {
@@ -244,23 +289,72 @@ export function createGameplayHost<M extends GameManifest>(
     }
   };
 
+  const dispatchAnimMarker = (
+    kind: number,
+    flags: number,
+    aux16: number,
+    a: number,
+    b: number,
+    x: number,
+    y: number,
+    z: number,
+    magnitude: number,
+    tick: number,
+  ): void => {
+    if (animMarkerListeners.length === 0 && !opts?.onAnimMarker) return;
+    const ev = scratchAnimMarker;
+    ev.kind = kind;
+    ev.flags = flags;
+    ev.aux16 = aux16;
+    ev.entity = a;
+    ev.markerOrClip = b;
+    ev.x = x;
+    ev.y = y;
+    ev.z = z;
+    ev.magnitude = magnitude;
+    ev.tick = tick;
+    const roEv: AnimMarkerEvent = ev;
+    opts?.onAnimMarker?.(roEv);
+    for (let i = 0; i < animMarkerListeners.length; i++) {
+      animMarkerListeners[i]!(roEv);
+    }
+  };
+
   const flushEvents = (sim: SimWasmExports): void => {
     if (typeof sim.sim_event_ptr !== 'function') return;
     const evPtr = sim.sim_event_ptr();
     if (evPtr <= 0) return;
-    drainGameEvents(views, evPtr, (kind, _flags, _aux16, a, b, x, y, z, magnitude) => {
-      if (kind === GameEventKind.CollisionStart) {
-        world.emitCollisionEvent(a, b, x, y, z, magnitude);
-      } else if (kind >= GameEventKind.SliceDoorOpen) {
-        ui.emit(kind, { a, b, x, y, z, magnitude });
-      }
-    });
+    drainGameEvents(
+      views,
+      evPtr,
+      (kind, flags, aux16, a, b, x, y, z, magnitude, tick) => {
+        if (kind === GameEventKind.CollisionStart) {
+          world.emitCollisionEvent(a, b, x, y, z, magnitude);
+        } else if (
+          kind >= GAME_EVENT_RANGE_SLICE_MIN &&
+          kind <= GAME_EVENT_RANGE_SLICE_MAX
+        ) {
+          ui.emit(kind, { a, b, x, y, z, magnitude, flags, aux16, tick });
+        } else if (
+          kind >= GAME_EVENT_RANGE_ANIM_MIN &&
+          kind <= GAME_EVENT_RANGE_ANIM_MAX
+        ) {
+          dispatchAnimMarker(kind, flags, aux16, a, b, x, y, z, magnitude, tick);
+        } else if (
+          kind >= GAME_EVENT_RANGE_AI_MIN &&
+          kind <= GAME_EVENT_RANGE_AI_MAX
+        ) {
+          ai.dispatchEvent(kind, flags, aux16, a, b, x, y, z, magnitude, tick);
+        }
+      },
+    );
   };
 
   return {
     onBeforeInit(ctx: EngineGameHostContext): void {
       boundSim = ctx.sim;
       views.refresh(ctx.sim.memory);
+      ai.bindContext(ctx);
       audio.bindTransport(ctx.audioTransport);
 
       const cfgPtr =
@@ -301,6 +395,7 @@ export function createGameplayHost<M extends GameManifest>(
 
     onInit(ctx: EngineGameHostContext): void {
       boundSim = ctx.sim;
+      ai.bindContext(ctx);
       bindPointers(ctx.sim);
       world.setSetupPhase(false);
       scheduler.startAll();
@@ -309,6 +404,7 @@ export function createGameplayHost<M extends GameManifest>(
 
     beforeStep(dtSeconds: number, ctx: EngineGameHostContext): void {
       boundSim = ctx.sim;
+      ai.bindContext(ctx);
       bindPointers(ctx.sim);
       flushEvents(ctx.sim);
 
@@ -344,6 +440,7 @@ export function createGameplayHost<M extends GameManifest>(
 
     dispose(): void {
       scheduler.stopAll();
+      ai.bindContext(null);
       if (boundSim) {
         world.bindSim(null);
         audio.bindSim(null);

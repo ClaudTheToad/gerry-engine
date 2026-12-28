@@ -39,14 +39,27 @@ import {
   GcolShapeKind,
   SPAWN_FLAG_COLLISION_EVENTS,
   SPAWN_FLAG_RENDERABLE,
+  AI_COMMAND_BYTE_OFFSETS,
+  AI_CONFIGURE_APPLY_PRESET,
+  AiLodTier,
+  COHORT_AI_FLAG_ENABLED,
+  COHORT_AI_FLAG_NAV,
+  COHORT_AI_FLAG_TARGETABLE,
+  COHORT_ARCHETYPE_AI_WORD_BYTE_OFFSET,
   SPAWN_FLAG_TIER_B,
   WORLD_BUILD_TABLES_BYTE_OFFSETS,
+  WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS,
   WORLD_CONFIG_BYTE_OFFSETS,
   WORLD_CONFIG_BYTES,
+  WORLD_FLAG_AI_ENABLED,
   WORLD_FLAG_BUILTIN_PLAYER,
+  WORLD_FLAG_NAV_ENABLED,
   WORLD_FLAG_STRESS_DEMO,
+  packAiAgentWord,
   packAudioBusAndFlags,
+  packCohortAiWord,
 } from '@gerry-engine/abi';
+import { aiQualityTierToEnum, resolveAiBudgetPreset } from '@gerry-engine/runtime';
 import type { ResolvedManifestTables } from './manifest';
 import type { Entity, GameManifest, StaticBoxDesc } from './types';
 import type { WasmMemoryViews } from './views';
@@ -368,6 +381,518 @@ export class GameCommandRingEncoder {
     u32[w + 1] = 0;
     return true;
   }
+
+  public encodeSetAngVel(
+    target: Entity,
+    wx: number,
+    wy: number,
+    wz: number,
+    tickIndex = 0,
+  ): boolean {
+    const base = this.allocSlot(GameOpcode.SetAngVel, tickIndex & 0xff, 0, target);
+    if (base < 0) return false;
+    const f32 = this.views!.f32;
+    const vw = (base + GAME_COMMAND_BYTE_OFFSETS.vec3V) >>> 2;
+    f32[vw] = wx;
+    f32[vw + 1] = wy;
+    f32[vw + 2] = wz;
+    const pw = (base + GAME_COMMAND_BYTE_OFFSETS.vec3P) >>> 2;
+    f32[pw] = 0;
+    f32[pw + 1] = 0;
+    f32[pw + 2] = 0;
+    return true;
+  }
+
+  public encodeStopVoice(voiceTokenOrTarget: number, auxToken?: number): boolean {
+    const targetVal = voiceTokenOrTarget >>> 0;
+    const aux = (auxToken ?? voiceTokenOrTarget) & 0xffff;
+    const base = this.allocSlot(GameOpcode.StopVoice, 0, aux, targetVal);
+    if (base < 0) return false;
+    const u32 = this.views!.u32;
+    const w = (base + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2;
+    u32[w] = 0;
+    u32[w + 1] = 0;
+    u32[w + 2] = 0;
+    u32[w + 3] = 0;
+    u32[w + 4] = 0;
+    u32[w + 5] = 0;
+    return true;
+  }
+
+  public encodeSetEntityFlags(
+    target: Entity,
+    setMask: number,
+    clearMask = 0,
+  ): boolean {
+    const base = this.allocSlot(GameOpcode.SetEntityFlags, 0, 0, target);
+    if (base < 0) return false;
+    const u32 = this.views!.u32;
+    const w = (base + GAME_COMMAND_BYTE_OFFSETS.flagsSetMask) >>> 2;
+    u32[w] = setMask >>> 0;
+    u32[w + 1] = clearMask >>> 0;
+    return true;
+  }
+
+  public encodeSetGravity(gx: number, gy: number, gz: number): boolean {
+    const base = this.allocSlot(GameOpcode.SetGravity, 0, 0, 0);
+    if (base < 0) return false;
+    const f32 = this.views!.f32;
+    const vw = (base + GAME_COMMAND_BYTE_OFFSETS.vec3V) >>> 2;
+    f32[vw] = gx;
+    f32[vw + 1] = gy;
+    f32[vw + 2] = gz;
+    const pw = (base + GAME_COMMAND_BYTE_OFFSETS.vec3P) >>> 2;
+    f32[pw] = 0;
+    f32[pw + 1] = 0;
+    f32[pw + 2] = 0;
+    return true;
+  }
+
+  public encodeSetAnimClip(
+    target: Entity,
+    clipA: number,
+    clipB = 0,
+    opts?: {
+      readonly rate?: number;
+      readonly phase?: number;
+      readonly blend?: number;
+      readonly variation?: number;
+      readonly archetype?: number;
+      readonly loop?: boolean;
+      readonly hero?: boolean;
+      readonly emitEvents?: boolean;
+    },
+  ): boolean {
+    const aux16 = (clipA & 0xff) | ((clipB & 0xff) << 8);
+    const useBlend = opts?.blend !== undefined;
+    // Mirror `crates/gerry-sim/src/anim.rs`: LOOP=1, HERO=4, PLAYING=8, EMIT_EVENTS=16, BIT7=blend
+    const flags =
+      (opts?.loop !== false ? 1 : 0) |
+      (opts?.hero ? 4 : 0) |
+      8 |
+      (opts?.emitEvents ? 16 : 0) |
+      (useBlend ? 0x80 : 0);
+    const base = this.allocSlot(GameOpcode.SetAnimClip, flags, aux16, target);
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2;
+    views.f32[pw] = opts?.rate ?? 1;
+    views.f32[pw + 1] = useBlend ? (opts?.blend ?? 0) : (opts?.phase ?? 0);
+    views.u32[pw + 2] = (opts?.variation ?? 0) >>> 0;
+    views.u32[pw + 3] = (opts?.archetype ?? 0) & 0xff;
+    views.u32[pw + 4] = 0;
+    views.u32[pw + 5] = 0;
+    return true;
+  }
+
+  public encodeSceneGroupSet(groupId: number, enabled: boolean, gainQ8 = 255): boolean {
+    const flagBit = enabled ? 1 : 0;
+    const base = this.allocSlot(
+      GameOpcode.SceneGroupSet,
+      flagBit,
+      flagBit,
+      groupId & 0xffff,
+    );
+    if (base < 0) return false;
+    const u32 = this.views!.u32;
+    const w = (base + GAME_COMMAND_BYTE_OFFSETS.flagsSetMask) >>> 2;
+    u32[w] = Math.max(0, Math.min(255, gainQ8 | 0));
+    u32[w + 1] = 0;
+    return true;
+  }
+
+  public encodeNavConfigure(
+    originX: number,
+    originZ: number,
+    cellM: number,
+    w: number,
+    h: number,
+  ): boolean {
+    const base = this.allocSlot(GameOpcode.NavConfigure, 0, 0, 0);
+    if (base < 0) return false;
+    const views = this.views!;
+    const cw = (base + GAME_COMMAND_BYTE_OFFSETS.navCoords) >>> 2;
+    views.f32[cw] = originX;
+    views.f32[cw + 1] = originZ;
+    views.f32[cw + 2] = cellM;
+    views.f32[cw + 3] = 0;
+    views.u32[(base + GAME_COMMAND_BYTE_OFFSETS.navArg0) >>> 2] = w >>> 0;
+    views.u32[(base + GAME_COMMAND_BYTE_OFFSETS.navArg1) >>> 2] = h >>> 0;
+    return true;
+  }
+
+  public encodeNavSetGoal(slot: number, x: number, z: number, flags = 0): boolean {
+    const base = this.allocSlot(GameOpcode.NavSetGoal, 0, 0, slot & 0xff);
+    if (base < 0) return false;
+    const views = this.views!;
+    const cw = (base + GAME_COMMAND_BYTE_OFFSETS.navCoords) >>> 2;
+    views.f32[cw] = x;
+    views.f32[cw + 1] = z;
+    views.f32[cw + 2] = 0;
+    views.f32[cw + 3] = 0;
+    views.u32[(base + GAME_COMMAND_BYTE_OFFSETS.navArg0) >>> 2] = flags >>> 0;
+    views.u32[(base + GAME_COMMAND_BYTE_OFFSETS.navArg1) >>> 2] = 0;
+    return true;
+  }
+
+  public encodeNavGoalAdd(slot: number, x: number, z: number): boolean {
+    const base = this.allocSlot(GameOpcode.NavGoalAdd, 0, 0, slot & 0xff);
+    if (base < 0) return false;
+    const views = this.views!;
+    const cw = (base + GAME_COMMAND_BYTE_OFFSETS.navCoords) >>> 2;
+    views.f32[cw] = x;
+    views.f32[cw + 1] = z;
+    views.f32[cw + 2] = 0;
+    views.f32[cw + 3] = 0;
+    views.u32[(base + GAME_COMMAND_BYTE_OFFSETS.navArg0) >>> 2] = 0;
+    views.u32[(base + GAME_COMMAND_BYTE_OFFSETS.navArg1) >>> 2] = 0;
+    return true;
+  }
+
+  public encodeNavRelease(slot: number): boolean {
+    const base = this.allocSlot(GameOpcode.NavRelease, 0, 0, slot & 0xff);
+    if (base < 0) return false;
+    const w = (base + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2;
+    const u32 = this.views!.u32;
+    u32[w] = 0;
+    u32[w + 1] = 0;
+    u32[w + 2] = 0;
+    u32[w + 3] = 0;
+    u32[w + 4] = 0;
+    u32[w + 5] = 0;
+    return true;
+  }
+
+  public encodeNavAssign(target: Entity, slot: number, speed: number): boolean {
+    const base = this.allocSlot(GameOpcode.NavAssign, 0, 0, target);
+    if (base < 0) return false;
+    const views = this.views!;
+    const cw = (base + GAME_COMMAND_BYTE_OFFSETS.navCoords) >>> 2;
+    views.f32[cw] = 0;
+    views.f32[cw + 1] = 0;
+    views.f32[cw + 2] = 0;
+    views.f32[cw + 3] = speed;
+    views.u32[(base + GAME_COMMAND_BYTE_OFFSETS.navArg0) >>> 2] = slot & 0xff;
+    views.u32[(base + GAME_COMMAND_BYTE_OFFSETS.navArg1) >>> 2] = 0;
+    return true;
+  }
+
+  public encodeNavStampCircle(
+    stampId: number,
+    x: number,
+    z: number,
+    radius: number,
+    cost: number,
+  ): boolean {
+    const base = this.allocSlot(GameOpcode.NavStampCircle, 0, 0, stampId >>> 0);
+    if (base < 0) return false;
+    const views = this.views!;
+    const cw = (base + GAME_COMMAND_BYTE_OFFSETS.navCoords) >>> 2;
+    views.f32[cw] = x;
+    views.f32[cw + 1] = z;
+    views.f32[cw + 2] = radius;
+    views.f32[cw + 3] = 0;
+    views.u32[(base + GAME_COMMAND_BYTE_OFFSETS.navArg0) >>> 2] = cost & 0xff;
+    views.u32[(base + GAME_COMMAND_BYTE_OFFSETS.navArg1) >>> 2] = 0;
+    return true;
+  }
+
+  public encodeNavUnstamp(stampId: number): boolean {
+    const base = this.allocSlot(GameOpcode.NavUnstamp, 0, 0, stampId >>> 0);
+    if (base < 0) return false;
+    const w = (base + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2;
+    const u32 = this.views!.u32;
+    u32[w] = 0;
+    u32[w + 1] = 0;
+    u32[w + 2] = 0;
+    u32[w + 3] = 0;
+    u32[w + 4] = 0;
+    u32[w + 5] = 0;
+    return true;
+  }
+
+  public encodeNavSetAvoidance(
+    enabled: boolean,
+    focusX = 0,
+    focusZ = 0,
+    radius = 38,
+    maxNear = 4096,
+  ): boolean {
+    const base = this.allocSlot(GameOpcode.NavSetAvoidance, enabled ? 1 : 0, 0, 0);
+    if (base < 0) return false;
+    const views = this.views!;
+    const cw = (base + GAME_COMMAND_BYTE_OFFSETS.navCoords) >>> 2;
+    views.f32[cw] = focusX;
+    views.f32[cw + 1] = focusZ;
+    views.f32[cw + 2] = radius;
+    views.f32[cw + 3] = 0;
+    views.u32[(base + GAME_COMMAND_BYTE_OFFSETS.navArg0) >>> 2] = maxNear >>> 0;
+    views.u32[(base + GAME_COMMAND_BYTE_OFFSETS.navArg1) >>> 2] = enabled ? 1 : 0;
+    return true;
+  }
+
+  public encodeAiConfigureWord(budgetWordIndex: number, valueBits: number): boolean {
+    const base = this.allocSlot(GameOpcode.AiConfigure, 0, budgetWordIndex & 0xffff, 0);
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2;
+    views.u32[pw] = 0;
+    views.u32[pw + 1] = 0;
+    views.u32[pw + 2] = 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2] = 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2] = valueBits >>> 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = 0;
+    return true;
+  }
+
+  public encodeAiConfigureFloatWord(budgetWordIndex: number, valueF32: number): boolean {
+    const base = this.allocSlot(GameOpcode.AiConfigure, 0, budgetWordIndex & 0xffff, 0);
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2;
+    views.u32[pw] = 0;
+    views.u32[pw + 1] = 0;
+    views.u32[pw + 2] = 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2] = 0;
+    views.f32[(base + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2] = valueF32;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = 0;
+    return true;
+  }
+
+  public encodeAiApplyPreset(qualityTier: number): boolean {
+    return this.encodeAiConfigureWord(AI_CONFIGURE_APPLY_PRESET, qualityTier >>> 0);
+  }
+
+  public encodeAiAgentSet(
+    agent: Entity,
+    archetypeId: number,
+    brain: number,
+    faction: number,
+    lod: number,
+    flags: number,
+    homeX = 0,
+    homeY = 0,
+    homeZ = 0,
+    leashRadiusM = 0,
+  ): boolean {
+    const base = this.allocSlot(GameOpcode.AiAgentSet, 0, archetypeId & 0xffff, agent);
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2;
+    views.f32[pw] = homeX;
+    views.f32[pw + 1] = homeY;
+    views.f32[pw + 2] = homeZ;
+    views.f32[(base + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2] = leashRadiusM;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2] = packAiAgentWord(
+      brain,
+      faction,
+      lod,
+      flags,
+    );
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = 0;
+    return true;
+  }
+
+  public encodeAiAgentRemove(agent: Entity): boolean {
+    const base = this.allocSlot(GameOpcode.AiAgentRemove, 0, 0, agent);
+    if (base < 0) return false;
+    const u32 = this.views!.u32;
+    const w = (base + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2;
+    u32[w] = 0;
+    u32[w + 1] = 0;
+    u32[w + 2] = 0;
+    u32[w + 3] = 0;
+    u32[w + 4] = 0;
+    u32[w + 5] = 0;
+    return true;
+  }
+
+  public encodeAiFactionRelation(
+    factionA: number,
+    factionB: number,
+    relation: number,
+    symmetric = true,
+  ): boolean {
+    const base = this.allocSlot(
+      GameOpcode.AiFactionRelation,
+      symmetric ? 1 : 0,
+      factionA & 0x3f,
+      0,
+    );
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2;
+    views.u32[pw] = 0;
+    views.u32[pw + 1] = 0;
+    views.u32[pw + 2] = 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2] = 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2] = factionB & 0x3f;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = relation >>> 0;
+    return true;
+  }
+
+  public encodeAiSetTarget(
+    agent: Entity,
+    targetEntity: number,
+    priority = 0,
+    fallbackX = 0,
+    fallbackY = 0,
+    fallbackZ = 0,
+  ): boolean {
+    const base = this.allocSlot(GameOpcode.AiSetTarget, 0, priority & 0xffff, agent);
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2;
+    views.f32[pw] = fallbackX;
+    views.f32[pw + 1] = fallbackY;
+    views.f32[pw + 2] = fallbackZ;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2] = 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2] = targetEntity >>> 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = 0;
+    return true;
+  }
+
+  public encodeAiMarkTargetable(
+    entity: Entity,
+    faction: number,
+    targetable: boolean,
+    threatWeight = 1.0,
+  ): boolean {
+    const base = this.allocSlot(
+      GameOpcode.AiMarkTargetable,
+      0,
+      faction & 0x3f,
+      entity,
+    );
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2;
+    views.u32[pw] = 0;
+    views.u32[pw + 1] = 0;
+    views.u32[pw + 2] = 0;
+    views.f32[(base + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2] = threatWeight;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2] = targetable ? 1 : 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = 0;
+    return true;
+  }
+
+  public encodeAiEmitNoise(
+    sourceEntity: number,
+    faction: number,
+    x: number,
+    y: number,
+    z: number,
+    loudnessM: number,
+    noiseKind = 0,
+  ): boolean {
+    const base = this.allocSlot(
+      GameOpcode.AiEmitNoise,
+      0,
+      faction & 0x3f,
+      sourceEntity >>> 0,
+    );
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2;
+    views.f32[pw] = x;
+    views.f32[pw + 1] = y;
+    views.f32[pw + 2] = z;
+    views.f32[(base + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2] = loudnessM;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2] = noiseKind >>> 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = 0;
+    return true;
+  }
+
+  public encodeAiTacticalQuery(
+    agent: Entity,
+    queryKind: number,
+    threatX: number,
+    threatY: number,
+    threatZ: number,
+    searchRadiusM: number,
+    requestId: number,
+  ): boolean {
+    const base = this.allocSlot(
+      GameOpcode.AiTacticalQuery,
+      0,
+      queryKind & 0xffff,
+      agent,
+    );
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2;
+    views.f32[pw] = threatX;
+    views.f32[pw + 1] = threatY;
+    views.f32[pw + 2] = threatZ;
+    views.f32[(base + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2] = searchRadiusM;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2] = requestId >>> 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = 0;
+    return true;
+  }
+
+  public encodeAiSetDebugMask(debugMask: number, agentFilter: number): boolean {
+    const base = this.allocSlot(GameOpcode.AiSetDebugMask, 0, 0, 0);
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2;
+    views.u32[pw] = 0;
+    views.u32[pw + 1] = 0;
+    views.u32[pw + 2] = 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2] = 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2] = debugMask >>> 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = agentFilter >>> 0;
+    return true;
+  }
+
+  public encodeAiDefSetU32(
+    archetypeId: number,
+    fieldId: number,
+    valueU32: number,
+  ): boolean {
+    const base = this.allocSlot(GameOpcode.AiDefSet, 0, archetypeId & 0xffff, 0);
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2;
+    views.u32[pw] = 0;
+    views.u32[pw + 1] = 0;
+    views.u32[pw + 2] = 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2] = 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2] = fieldId >>> 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = valueU32 >>> 0;
+    return true;
+  }
+
+  public encodeAiDefSetF32(
+    archetypeId: number,
+    fieldId: number,
+    valueF32: number,
+  ): boolean {
+    const base = this.allocSlot(GameOpcode.AiDefSet, 0, archetypeId & 0xffff, 0);
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2;
+    views.u32[pw] = 0;
+    views.u32[pw + 1] = 0;
+    views.u32[pw + 2] = 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2] = 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2] = fieldId >>> 0;
+    views.f32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = valueF32;
+    return true;
+  }
+
+  public encodeAiSetLodTier(agent: Entity, lodTier: number): boolean {
+    const base = this.allocSlot(GameOpcode.AiSetLodTier, 0, lodTier & 0xffff, agent);
+    if (base < 0) return false;
+    const u32 = this.views!.u32;
+    const w = (base + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2;
+    u32[w] = 0;
+    u32[w + 1] = 0;
+    u32[w + 2] = 0;
+    u32[w + 3] = 0;
+    u32[w + 4] = 0;
+    u32[w + 5] = 0;
+    return true;
+  }
 }
 
 /** Writes `WorldConfig` (128 B) and `WorldBuildTables` (1536 B) into Wasm before `sim_init_configured()`. */
@@ -394,6 +919,8 @@ export function writeWorldConfigAndTables(
     let flags = 0;
     if (world.stressDemo) flags |= WORLD_FLAG_STRESS_DEMO;
     if (world.builtinPlayer !== false) flags |= WORLD_FLAG_BUILTIN_PLAYER;
+    if (world.nav) flags |= WORLD_FLAG_NAV_ENABLED;
+    if (world.ai) flags |= WORLD_FLAG_AI_ENABLED;
     u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.flags >>> 2)] = flags;
     u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.bodyCapacity >>> 2)] = world.bodyCapacity ?? 512;
     u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.lightCapacity >>> 2)] = world.lightCapacity ?? 8192;
@@ -411,6 +938,54 @@ export function writeWorldConfigAndTables(
 
     const qW = (configByteOffset + WORLD_CONFIG_BYTE_OFFSETS.cameraQuat) >>> 2;
     f32[qW + 3] = 1.0;
+
+    // Optional deterministic AI/Nav work-unit budgets (`0` leaves Rust preset defaults intact)
+    const aiBudget = manifest.budget?.ai;
+    let tierWord = 0;
+    if (aiBudget?.qualityTier !== undefined) {
+      tierWord =
+        typeof aiBudget.qualityTier === 'string'
+          ? aiQualityTierToEnum(aiBudget.qualityTier)
+          : aiBudget.qualityTier >>> 0;
+    } else if (world.quality !== undefined) {
+      tierWord =
+        world.quality === 'auto'
+          ? resolveAiBudgetPreset('auto').qualityTier
+          : aiQualityTierToEnum(world.quality);
+    }
+    if (tierWord !== 0) {
+      u32[cw + (WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.qualityTier >>> 2)] = tierWord;
+    }
+    if (aiBudget) {
+      if (aiBudget.aiThinkPerTick !== undefined) {
+        u32[cw + (WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.aiThinkPerTick >>> 2)] =
+          aiBudget.aiThinkPerTick >>> 0;
+      }
+      if (aiBudget.losRaysPerTick !== undefined) {
+        u32[cw + (WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.losRaysPerTick >>> 2)] =
+          aiBudget.losRaysPerTick >>> 0;
+      }
+      if (aiBudget.navSliceCells !== undefined) {
+        u32[cw + (WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.navSliceCells >>> 2)] =
+          aiBudget.navSliceCells >>> 0;
+      }
+      if (aiBudget.astarExpansionsPerTick !== undefined) {
+        u32[cw + (WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.astarExpansionsPerTick >>> 2)] =
+          aiBudget.astarExpansionsPerTick >>> 0;
+      }
+      if (aiBudget.avoidMaxNear !== undefined) {
+        u32[cw + (WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.avoidMaxNear >>> 2)] =
+          aiBudget.avoidMaxNear >>> 0;
+      }
+      if (aiBudget.maxAgents !== undefined) {
+        u32[cw + (WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.aiMaxAgents >>> 2)] =
+          aiBudget.maxAgents >>> 0;
+      }
+      if (aiBudget.debugMask !== undefined) {
+        u32[cw + (WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.aiDebugMask >>> 2)] =
+          aiBudget.debugMask >>> 0;
+      }
+    }
   }
 
   if (tablesByteOffset > 0 && tablesByteOffset + 1536 <= u8.byteLength) {
@@ -446,6 +1021,21 @@ export function writeWorldConfigAndTables(
       u32[(cOff + COHORT_ARCHETYPE_BYTE_OFFSETS.materialId) >>> 2] = id;
       u32[(cOff + COHORT_ARCHETYPE_BYTE_OFFSETS.flags) >>> 2] =
         spec.kind === 'light' ? COHORT_FLAG_NO_SHADOW : 0;
+      let cohortAiWord = 0;
+      if (spec.ai) {
+        let aiFlags = 0;
+        if (spec.ai.enabled ?? true) aiFlags |= COHORT_AI_FLAG_ENABLED;
+        if (spec.ai.targetable) aiFlags |= COHORT_AI_FLAG_TARGETABLE;
+        if (spec.ai.nav ?? true) aiFlags |= COHORT_AI_FLAG_NAV;
+        cohortAiWord = packCohortAiWord(
+          aiFlags,
+          spec.ai.brain ?? 0,
+          spec.ai.faction ?? 0,
+          spec.ai.archetype ?? 0,
+          spec.ai.lod ?? AiLodTier.Full,
+        );
+      }
+      u32[(cOff + COHORT_ARCHETYPE_AI_WORD_BYTE_OFFSET) >>> 2] = cohortAiWord;
     }
   }
 }

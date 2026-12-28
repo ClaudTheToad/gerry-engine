@@ -4,6 +4,7 @@ import { EngineRuntimeCore } from './runtime-core';
 import type {
   EngineGameHost,
   WorkerIncomingMessage,
+  WorkerNavCommandMessage,
   WorkerOutgoingMessage,
 } from './types';
 
@@ -16,45 +17,32 @@ interface WorkerScopeLike {
   postMessage(message: WorkerOutgoingMessage, transfer?: Transferable[]): void;
 }
 
-function dispatchNavCommand(
+export function dispatchNavCommand(
   activeCore: EngineRuntimeCore,
-  op: Extract<WorkerIncomingMessage, { type: 'NAV_COMMAND' }>['op'],
-  args: readonly number[],
+  msg: WorkerNavCommandMessage,
 ): void {
   const nav = activeCore.getNavApi();
-  switch (op) {
+  switch (msg.op) {
     case 'configure':
-      nav.configure(args[0] ?? 0, args[1] ?? 0, args[2] ?? 1, args[3] ?? 64, args[4] ?? 64);
+      nav.configure(msg.originX, msg.originZ, msg.cellM, msg.w, msg.h);
       break;
     case 'setGoal':
-      if (args.length <= 2) {
-        nav.setGoal(args[0] ?? 0, args[1] ?? 0);
-      } else {
-        nav.setGoal(args[1] ?? 0, args[2] ?? 0, args[0] ?? 0, args[3] ?? 0);
-      }
+      nav.setGoal(msg.x, msg.z, msg.slot, msg.flags);
       break;
     case 'addGoal':
-      nav.addGoal(args[0] ?? 0, args[1] ?? 0, args[2] ?? 0);
+      nav.addGoal(msg.slot, msg.x, msg.z);
       break;
     case 'releaseGoal':
-      nav.releaseGoal(args[0] ?? 0);
+      nav.releaseGoal(msg.slot);
       break;
     case 'stampCircle':
-      if (args.length <= 4) {
-        nav.stampCircle(args[0] ?? 0, args[1] ?? 0, args[2] ?? 1, args[3] ?? 255);
-      } else {
-        nav.stampCircle(args[1] ?? 0, args[2] ?? 0, args[3] ?? 1, args[4] ?? 255, args[0] ?? 1);
-      }
+      nav.stampCircle(msg.cx, msg.cz, msg.r, msg.cost, msg.id);
       break;
     case 'unstamp':
-      nav.unstamp(args[0] ?? 0);
+      nav.unstamp(msg.id);
       break;
     case 'setAvoidance':
-      if (args.length <= 1) {
-        nav.setAvoidance((args[0] ?? 0) !== 0);
-      } else {
-        nav.setAvoidance((args[2] ?? 0) !== 0, args[0] ?? 38, args[1] ?? 4096);
-      }
+      nav.setAvoidance(msg.enabled, msg.nearRadius, msg.maxAgents);
       break;
   }
 }
@@ -64,6 +52,27 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
   let core: EngineRuntimeCore | null = null;
   let sessionGeneration = 0;
   let messageQueue: Promise<void> = Promise.resolve();
+
+  const postNavSnapshot = (activeCore: EngineRuntimeCore, requestId?: number): void => {
+    const snap = activeCore.getNavSnapshot();
+    workerSelf.postMessage({
+      type: 'NAV_SNAPSHOT',
+      ...(requestId !== undefined ? { requestId } : {}),
+      info: snap.info,
+      stats: snap.stats,
+    });
+  };
+
+  const postAiSnapshot = (activeCore: EngineRuntimeCore, requestId?: number): void => {
+    const snap = activeCore.getAiSnapshot();
+    workerSelf.postMessage({
+      type: 'AI_SNAPSHOT',
+      ...(requestId !== undefined ? { requestId } : {}),
+      info: snap.info,
+      stats: snap.stats,
+      flightRecords: snap.flightRecords,
+    });
+  };
 
   async function handleWorkerMessage(
     msg: WorkerIncomingMessage,
@@ -95,6 +104,7 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             forceSimd128: msg.forceSimd128,
             forceWebGL: msg.forceWebGL,
             quality: msg.quality,
+            aiQuality: msg.aiQuality,
             enablePostProcessing: msg.enablePostProcessing,
             enableHud: msg.enableHud,
             audioSuspended: msg.audioSuspended,
@@ -103,10 +113,30 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             useConfiguredInit: msg.useConfiguredInit,
             collisionDebug: msg.collisionDebug,
             navDebug: msg.navDebug,
+            navDebugSlot: msg.navDebugSlot,
+            navDebugLayer: msg.navDebugLayer,
+            navDebugYOffset: msg.navDebugYOffset,
+            debugDraw: msg.debugDraw,
+            debugDrawMask: msg.debugDrawMask,
             skipDefaultStaticArchitectureMesh: msg.skipDefaultStaticArchitectureMesh,
             gameHost,
             onUiStateSnapshot: (slots) => {
               workerSelf.postMessage({ type: 'UI_STATE', slots }, [slots.buffer]);
+            },
+            onNavSnapshot: (snap) => {
+              workerSelf.postMessage({
+                type: 'NAV_SNAPSHOT',
+                info: snap.info,
+                stats: snap.stats,
+              });
+            },
+            onAiSnapshot: (snap) => {
+              workerSelf.postMessage({
+                type: 'AI_SNAPSHOT',
+                info: snap.info,
+                stats: snap.stats,
+                flightRecords: snap.flightRecords,
+              });
             },
             onRuntimeError: (err) => {
               const message =
@@ -130,6 +160,8 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             simdTier: core.simdTier,
             hostMode: 'worker-sab',
             metrics: core.getMetricsSnapshot(),
+            nav: core.getNavSnapshot(),
+            ai: core.getAiSnapshot(),
           });
           break;
         }
@@ -159,11 +191,24 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
           break;
 
         case 'SET_NAV_DEBUG':
-          core?.setNavDebug(msg.enabled);
+          core?.setNavDebug({
+            enabled: msg.enabled,
+            ...(msg.slot !== undefined ? { slot: msg.slot } : {}),
+            ...(msg.layer !== undefined ? { layer: msg.layer } : {}),
+            ...(msg.yOffset !== undefined ? { yOffset: msg.yOffset } : {}),
+          });
+          if (core) postNavSnapshot(core);
+          break;
+
+        case 'SET_DEBUG_DRAW':
+          core?.setDebugDraw(msg.enabled, msg.categoryMask);
           break;
 
         case 'NAV_COMMAND':
-          if (core) dispatchNavCommand(core, msg.op, msg.args);
+          if (core) {
+            dispatchNavCommand(core, msg);
+            postNavSnapshot(core);
+          }
           break;
 
         case 'TOGGLE_HUD': {
@@ -184,6 +229,32 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
               requestId: msg.requestId,
               metrics: core.getMetricsSnapshot(),
             });
+          } else {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Engine worker runtime core is not initialized or already disposed',
+            });
+          }
+          break;
+        }
+
+        case 'REQUEST_NAV_SNAPSHOT': {
+          if (core) {
+            postNavSnapshot(core, msg.requestId);
+          } else {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Engine worker runtime core is not initialized or already disposed',
+            });
+          }
+          break;
+        }
+
+        case 'REQUEST_AI_SNAPSHOT': {
+          if (core) {
+            postAiSnapshot(core, msg.requestId);
           } else {
             workerSelf.postMessage({
               type: 'ERROR',
@@ -226,7 +297,10 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
     } catch (err) {
       const message = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
       const requestId =
-        msg.type === 'REQUEST_METRICS' || msg.type === 'PROBE_ASSET_STREAMING'
+        msg.type === 'REQUEST_METRICS' ||
+        msg.type === 'REQUEST_NAV_SNAPSHOT' ||
+        msg.type === 'REQUEST_AI_SNAPSHOT' ||
+        msg.type === 'PROBE_ASSET_STREAMING'
           ? msg.requestId
           : undefined;
       workerSelf.postMessage(

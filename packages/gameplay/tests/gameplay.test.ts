@@ -1,9 +1,32 @@
 // @vitest-environment jsdom
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
+  AI_ABI_VERSION,
+  AI_AGENT_FLAG_NAV,
+  AI_AGENT_FLAG_TARGETABLE,
+  AI_COMMAND_BYTE_OFFSETS,
+  AI_CONFIGURE_APPLY_PRESET,
+  AI_FLIGHT_RECORD_BYTE_OFFSETS,
+  AI_FLIGHT_RECORD_BYTES,
+  AI_INFO_BYTE_OFFSETS,
+  AI_INFO_BYTES,
+  AI_INFO_MAGIC,
+  AI_LOD_AUTO,
+  AI_STATS_BYTE_OFFSETS,
   AUDIO_BUS_MASTER,
+  AiBrainKind,
+  AiBudgetWord,
+  AiDefField,
+  AiFlightRecordKind,
+  AiLodTier,
+  AiQualityTier,
+  AiRelation,
+  AiTacticalQueryKind,
   AudioBusId,
+  COHORT_ARCHETYPE_AI_WORD_BYTE_OFFSET,
   COHORT_ARCHETYPE_BYTE_OFFSETS,
+  DEBUG_MASK_ALL,
+  DEBUG_MASK_LOS,
   DYNAMIC_SHAPE_SPEC_BYTE_OFFSETS,
   GAME_CMD_CAPACITY,
   GAME_COMMAND_BUFFER_BYTE_OFFSETS,
@@ -12,6 +35,7 @@ import {
   GAME_EVENT_BUFFER_BYTE_OFFSETS,
   GAME_EVENT_BYTE_OFFSETS,
   GAME_EVENT_MAGIC,
+  GAME_NONE_ENTITY,
   GAME_UI_SLOTS,
   GCOL_HEADER_BYTE_OFFSETS,
   GCOL_MAGIC,
@@ -24,12 +48,21 @@ import {
   INPUT_FRAME_STATE_BYTES,
   INPUT_STATUS_POINTER_LOCKED,
   InputAction,
+  NAV_AT_GOAL,
+  NAV_DIR_N,
   RENDER_HEADER_BYTE_OFFSETS,
+  SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS,
+  SIM_FEATURE_TABLE_ENTRY_BYTES,
   SPAWN_FLAG_COLLISION_EVENTS,
   SPAWN_FLAG_RENDERABLE,
+  SimFeatureId,
   WORLD_BUILD_TABLES_BYTE_OFFSETS,
+  WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS,
   WORLD_CONFIG_BYTE_OFFSETS,
   WORLD_CONFIG_BYTES,
+  WORLD_FLAG_AI_ENABLED,
+  WORLD_FLAG_NAV_ENABLED,
+  packAiAgentWord,
 } from '@gerry-engine/abi';
 import { SabSpscAudioTransport } from '@gerry-engine/audio-host';
 import { LocalBufferInputTransport } from '@gerry-engine/platform-input';
@@ -478,5 +511,316 @@ describe('@gerry-engine/gameplay SDK, Encoder Parity & Zero-GC Runtime', () => {
     } finally {
       g.onmessage = prevOnMessage;
     }
+  });
+
+  it('encodes SetAngVel, StopVoice, SetEntityFlags, SetGravity, SetAnimClip, SceneGroupSet, Nav* (128..135) & AI* (136..146) opcodes matching ABI', () => {
+    const mem = new WebAssembly.Memory({ initial: 4 });
+    const views = new WasmMemoryViews(mem);
+    const enc = new GameCommandRingEncoder();
+    const cmdOff = 256;
+    enc.bind(views, cmdOff);
+    enc.beginFrame(1, 1 / 60);
+
+    const e = ((2 << 16) | 9) as Entity;
+    const target = ((3 << 16) | 4) as Entity;
+
+    expect(enc.encodeSetAngVel(e, 0, 3.5, 0)).toBe(true);
+    expect(enc.encodeStopVoice(77)).toBe(true);
+    expect(enc.encodeSetEntityFlags(e, 0x20, 0x08)).toBe(true);
+    expect(enc.encodeSetGravity(0, -19.6, 0)).toBe(true);
+    expect(
+      enc.encodeSetAnimClip(e, 2, 5, {
+        rate: 1.25,
+        blend: 0.4,
+        variation: 9,
+        archetype: 3,
+        loop: true,
+        hero: true,
+        emitEvents: true,
+      }),
+    ).toBe(true);
+    expect(enc.encodeSceneGroupSet(4, true, 128)).toBe(true);
+
+    // Nav ops 128..135
+    expect(enc.encodeNavConfigure(-16, -16, 0.5, 64, 64)).toBe(true);
+    expect(enc.encodeNavSetGoal(1, 10, -12, 2)).toBe(true);
+    expect(enc.encodeNavGoalAdd(1, 14, -8)).toBe(true);
+    expect(enc.encodeNavRelease(1)).toBe(true);
+    expect(enc.encodeNavAssign(e, 1, 6.5)).toBe(true);
+    expect(enc.encodeNavStampCircle(0x8000_0007, 2, 3, 1.5, 220)).toBe(true);
+    expect(enc.encodeNavUnstamp(0x8000_0007)).toBe(true);
+    expect(enc.encodeNavSetAvoidance(true, 1, 2, 32, 1024)).toBe(true);
+
+    // AI ops 136..146
+    expect(enc.encodeAiApplyPreset(AiQualityTier.Ultra)).toBe(true);
+    expect(
+      enc.encodeAiAgentSet(
+        e,
+        7,
+        AiBrainKind.Utility,
+        3,
+        AiLodTier.Reduced,
+        AI_AGENT_FLAG_TARGETABLE | AI_AGENT_FLAG_NAV,
+        10,
+        0,
+        -5,
+        25,
+      ),
+    ).toBe(true);
+    expect(enc.encodeAiAgentRemove(e)).toBe(true);
+    expect(enc.encodeAiFactionRelation(1, 2, AiRelation.Hostile, true)).toBe(true);
+    expect(enc.encodeAiSetTarget(e, target, 3, 1, 2, 3)).toBe(true);
+    expect(enc.encodeAiMarkTargetable(target, 2, true, 4.5)).toBe(true);
+    expect(enc.encodeAiEmitNoise(e, 1, 7, 1, 8, 22, 5)).toBe(true);
+    expect(enc.encodeAiTacticalQuery(e, AiTacticalQueryKind.Cover, 12, 0, -4, 15, 42)).toBe(true);
+    expect(enc.encodeAiSetDebugMask(DEBUG_MASK_ALL, GAME_NONE_ENTITY)).toBe(true);
+    expect(enc.encodeAiDefSetF32(7, AiDefField.MoveSpeed, 8.5)).toBe(true);
+    expect(enc.encodeAiSetLodTier(e, AI_LOD_AUTO)).toBe(true);
+
+    const slotBase = (idx: number) => cmdOff + GAME_COMMAND_BUFFER_BYTE_OFFSETS.slots + idx * 32;
+
+    // SetAnimClip @ idx 4
+    const sAnim = slotBase(4);
+    expect(views.u8[sAnim + GAME_COMMAND_BYTE_OFFSETS.opcode]).toBe(GameOpcode.SetAnimClip);
+    expect(views.u16[(sAnim + GAME_COMMAND_BYTE_OFFSETS.aux16) >>> 1]).toBe(2 | (5 << 8));
+    expect(views.u8[sAnim + GAME_COMMAND_BYTE_OFFSETS.flags]).toBe(1 | 4 | 8 | 16 | 0x80);
+    expect(views.f32[(sAnim + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2]).toBeCloseTo(1.25, 5);
+    expect(views.f32[((sAnim + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2) + 1]).toBeCloseTo(0.4, 5);
+    expect(views.u32[((sAnim + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2) + 2]).toBe(9);
+    expect(views.u32[((sAnim + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2) + 3]).toBe(3);
+
+    // SceneGroupSet @ idx 5
+    const sGrp = slotBase(5);
+    expect(views.u8[sGrp + GAME_COMMAND_BYTE_OFFSETS.opcode]).toBe(GameOpcode.SceneGroupSet);
+    expect(views.u32[(sGrp + GAME_COMMAND_BYTE_OFFSETS.target) >>> 2]).toBe(4);
+    expect(views.u32[(sGrp + GAME_COMMAND_BYTE_OFFSETS.flagsSetMask) >>> 2]).toBe(128);
+
+    // NavStampCircle @ idx 11
+    const sStamp = slotBase(11);
+    expect(views.u8[sStamp + GAME_COMMAND_BYTE_OFFSETS.opcode]).toBe(GameOpcode.NavStampCircle);
+    expect(views.u32[(sStamp + GAME_COMMAND_BYTE_OFFSETS.target) >>> 2]).toBe(0x8000_0007);
+    expect(views.f32[(sStamp + GAME_COMMAND_BYTE_OFFSETS.navCoords) >>> 2]).toBe(2);
+    expect(views.f32[((sStamp + GAME_COMMAND_BYTE_OFFSETS.navCoords) >>> 2) + 2]).toBe(1.5);
+    expect(views.u32[(sStamp + GAME_COMMAND_BYTE_OFFSETS.navArg0) >>> 2]).toBe(220);
+
+    // AiConfigure applyPreset @ idx 14
+    const sAiCfg = slotBase(14);
+    expect(views.u8[sAiCfg + GAME_COMMAND_BYTE_OFFSETS.opcode]).toBe(GameOpcode.AiConfigure);
+    expect(views.u16[(sAiCfg + GAME_COMMAND_BYTE_OFFSETS.aux16) >>> 1]).toBe(
+      AI_CONFIGURE_APPLY_PRESET,
+    );
+    expect(views.u32[(sAiCfg + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2]).toBe(AiQualityTier.Ultra);
+
+    // AiAgentSet @ idx 15
+    const sAiSet = slotBase(15);
+    expect(views.u8[sAiSet + GAME_COMMAND_BYTE_OFFSETS.opcode]).toBe(GameOpcode.AiAgentSet);
+    expect(views.u16[(sAiSet + GAME_COMMAND_BYTE_OFFSETS.aux16) >>> 1]).toBe(7);
+    expect(views.f32[(sAiSet + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2]).toBe(25);
+    expect(views.u32[(sAiSet + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2]).toBe(
+      packAiAgentWord(AiBrainKind.Utility, 3, AiLodTier.Reduced, AI_AGENT_FLAG_TARGETABLE | AI_AGENT_FLAG_NAV),
+    );
+
+    // AiDefSetF32 @ idx 23
+    const sDef = slotBase(23);
+    expect(views.u8[sDef + GAME_COMMAND_BYTE_OFFSETS.opcode]).toBe(GameOpcode.AiDefSet);
+    expect(views.u32[(sDef + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2]).toBe(AiDefField.MoveSpeed);
+    expect(views.f32[(sDef + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2]).toBeCloseTo(8.5, 5);
+
+    // WorldConfig AI flags, quality preset & CohortArchetype AI word
+    const cfgOff = 8192;
+    const tblOff = 8448;
+    const aiManifest = {
+      shapes: {
+        grunt: {
+          ...shapes.capsule(0.9, 0.4),
+          ai: {
+            enabled: true,
+            targetable: true,
+            nav: true,
+            brain: AiBrainKind.Fsm,
+            faction: 2,
+            archetype: 5,
+            lod: AiLodTier.Full,
+          },
+        },
+      },
+      world: { nav: true, ai: true, quality: 'desktop' as const },
+      budget: { ai: { aiThinkPerTick: 2048, debugMask: DEBUG_MASK_LOS } },
+    };
+    writeWorldConfigAndTables(views, cfgOff, tblOff, aiManifest, resolveManifestTables(aiManifest));
+    const wFlags = views.u32[(cfgOff + WORLD_CONFIG_BYTE_OFFSETS.flags) >>> 2]!;
+    expect((wFlags & WORLD_FLAG_NAV_ENABLED) !== 0).toBe(true);
+    expect((wFlags & WORLD_FLAG_AI_ENABLED) !== 0).toBe(true);
+    expect(views.u32[(cfgOff + WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.qualityTier) >>> 2]).toBe(
+      AiQualityTier.Desktop,
+    );
+    expect(views.u32[(cfgOff + WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.aiThinkPerTick) >>> 2]).toBe(
+      2048,
+    );
+    expect(views.u32[(cfgOff + WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.aiDebugMask) >>> 2]).toBe(
+      DEBUG_MASK_LOS,
+    );
+    expect(
+      views.u32[
+        (tblOff + WORLD_BUILD_TABLES_BYTE_OFFSETS.cohorts + COHORT_ARCHETYPE_AI_WORD_BYTE_OFFSET) >>>
+          2
+      ],
+    ).not.toBe(0);
+  });
+
+  it('routes GameEvent kinds cleanly (64..127 -> ui.emit, 128 -> animMarker, 160..191 -> g.ai.events) and exposes g.ai facade', () => {
+    const mem = new WebAssembly.Memory({ initial: 4 });
+    const evOff = 256;
+    const cmdOff = 20480;
+    const scratchOff = 19000;
+    const featOff = 19200;
+    const aiInfoOff = 19600;
+    const flightOff = aiInfoOff + AI_INFO_BYTES;
+
+    const eu32 = new Uint32Array(mem.buffer, evOff, 64);
+    const eu8 = new Uint8Array(mem.buffer, evOff, 256);
+    const ef32 = new Float32Array(mem.buffer, evOff, 64);
+    eu32[GAME_EVENT_BUFFER_BYTE_OFFSETS.magic >>> 2] = GAME_EVENT_MAGIC;
+    eu32[GAME_EVENT_BUFFER_BYTE_OFFSETS.capacity >>> 2] = 512;
+    eu32[GAME_EVENT_BUFFER_BYTE_OFFSETS.count >>> 2] = 3;
+
+    const writeEv = (slot: number, kind: number, a: number, b: number, mag: number) => {
+      const base = evOff + GAME_EVENT_BUFFER_BYTE_OFFSETS.slots + slot * 32;
+      eu8[base - evOff + GAME_EVENT_BYTE_OFFSETS.kind] = kind;
+      eu32[((base - evOff) >>> 2) + (GAME_EVENT_BYTE_OFFSETS.a >>> 2)] = a;
+      eu32[((base - evOff) >>> 2) + (GAME_EVENT_BYTE_OFFSETS.b >>> 2)] = b;
+      ef32[((base - evOff) >>> 2) + (GAME_EVENT_BYTE_OFFSETS.magnitude >>> 2)] = mag;
+    };
+    writeEv(0, GameEventKind.SliceDoorOpen, 1, 0, 1);
+    writeEv(1, GameEventKind.AnimClipMarker, 12, 3, 0.5);
+    writeEv(2, GameEventKind.AiTargetAcquired, 15, 99, 14.2);
+
+    // Populate AiInfo + flight record in FeatureTable entry SimFeatureId.Ai
+    const fdv = new DataView(mem.buffer);
+    fdv.setUint32(featOff + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.featureId, SimFeatureId.Ai, true);
+    fdv.setUint32(featOff + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.version, AI_ABI_VERSION, true);
+    fdv.setUint32(featOff + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.ptr, aiInfoOff, true);
+    fdv.setUint32(
+      featOff + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.len,
+      AI_INFO_BYTES + 4 * AI_FLIGHT_RECORD_BYTES,
+      true,
+    );
+
+    fdv.setUint32(aiInfoOff + AI_INFO_BYTE_OFFSETS.magic, AI_INFO_MAGIC, true);
+    fdv.setUint32(aiInfoOff + AI_INFO_BYTE_OFFSETS.version, AI_ABI_VERSION, true);
+    fdv.setUint32(aiInfoOff + AI_INFO_BYTE_OFFSETS.agentCapacity, 1024, true);
+    fdv.setUint32(aiInfoOff + AI_INFO_BYTE_OFFSETS.flightRecordCapacity, 4, true);
+    fdv.setUint32(
+      aiInfoOff + AI_INFO_BYTE_OFFSETS.stats + AI_STATS_BYTE_OFFSETS.activeAgents,
+      19,
+      true,
+    );
+    fdv.setUint32(
+      aiInfoOff + AI_INFO_BYTE_OFFSETS.stats + AI_STATS_BYTE_OFFSETS.flightRecordCursor,
+      1,
+      true,
+    );
+    fdv.setUint32(flightOff + AI_FLIGHT_RECORD_BYTE_OFFSETS.tick, 11, true);
+    fdv.setUint32(flightOff + AI_FLIGHT_RECORD_BYTE_OFFSETS.entity, 15, true);
+    fdv.setUint8(
+      flightOff + AI_FLIGHT_RECORD_BYTE_OFFSETS.kind,
+      AiFlightRecordKind.TargetAcquired,
+    );
+
+    const sim: SimWasmExports = {
+      memory: mem,
+      sim_init: vi.fn(),
+      sim_input_ptr: () => 0,
+      sim_input_state_ptr: () => 0,
+      sim_render_header_ptr: () => 64,
+      sim_audio_outbox_ptr: () => 0,
+      sim_audio_outbox_len: () => 0,
+      sim_step_frame: () => 0,
+      sim_step: () => 0,
+      sim_set_camera_projection: vi.fn(),
+      sim_total_entity_count: () => 1,
+      sim_awake_body_count: () => 0,
+      sim_tick_count: () => 11,
+      sim_visible_instance_count: () => 0,
+      sim_active_bucket_count: () => 0,
+      sim_static_collider_ptr: () => 0,
+      sim_static_collider_count: () => 0,
+      sim_frame_arena_used_bytes: () => 0,
+      sim_last_acoustic_rays_cast: () => 0,
+      sim_cmd_ptr: () => cmdOff,
+      sim_event_ptr: () => evOff,
+      sim_scratch_ptr: () => scratchOff,
+      sim_nav_sample: (_slot, _x, _z, outPtr) => {
+        fdv.setFloat32(outPtr, 0, true);
+        fdv.setFloat32(outPtr + 4, -1, true);
+        return NAV_AT_GOAL;
+      },
+    };
+
+    const uiKinds: Array<number | string> = [];
+    const animKinds: Array<[number, number]> = [];
+    const aiEvents: Array<[number, number, number]> = [];
+    let stampId = 0;
+
+    const def = defineGame(
+      { shapes: { bot: shapes.capsule(0.9, 0.4) } },
+      (g) => {
+        g.onAnimMarker((ev) => animKinds.push([ev.kind, ev.entity]));
+        g.ai.events.onTargetAcquired((ev) => aiEvents.push([ev.kind, ev.a, ev.b]));
+        g.behavior('ai-controller', {
+          start() {
+            g.ai.factions.hostile(1, 2);
+            g.ai.defs.configure(1, { brainKind: AiBrainKind.Fsm, moveSpeed: 6 });
+            g.ai.budget.applyPreset('mobile');
+            g.ai.budget.setLimits({ losRaysPerTick: 64, maxAgents: 4096 });
+            g.ai.budget.setWord(AiBudgetWord.AttackTokens, 8);
+            stampId = g.ai.nav.stampCircle(4, 5, 2, 200);
+            expect(g.ai.budget.readInfo()?.agentCapacity).toBe(1024);
+            expect(g.ai.budget.readStats()?.activeAgents).toBe(19);
+            expect(g.ai.debug.readFlightRecords()[0]?.entity).toBe(15);
+            expect(g.ai.nav.sample(0, 0, 0)?.status).toBe(NAV_AT_GOAL);
+            expect(NAV_DIR_N).toBeGreaterThanOrEqual(0);
+          },
+        });
+      },
+    );
+
+    const host = createGameplayHost(def, {
+      onUiEvent: (kind) => uiKinds.push(kind),
+    });
+
+    const features = new Map([
+      [
+        SimFeatureId.Ai,
+        {
+          featureId: SimFeatureId.Ai,
+          version: AI_ABI_VERSION,
+          ptr: aiInfoOff,
+          len: AI_INFO_BYTES + 4 * AI_FLIGHT_RECORD_BYTES,
+        },
+      ],
+    ]);
+
+    const ctx: EngineGameHostContext = {
+      sim,
+      renderer: {} as never,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      abiVersion: GERRY_ABI_VERSION,
+      features,
+    };
+
+    host.onBeforeInit?.(ctx);
+    host.onInit?.(ctx);
+    host.beforeStep?.(1 / 60, ctx);
+
+    // Slice event 64 -> UI; 128 -> animMarker ONLY; 160 -> g.ai.events ONLY!
+    expect(uiKinds).toEqual([GameEventKind.SliceDoorOpen]);
+    expect(animKinds).toEqual([[GameEventKind.AnimClipMarker, 12]]);
+    expect(aiEvents).toEqual([[GameEventKind.AiTargetAcquired, 15, 99]]);
+    expect(stampId).toBe(0xa000_0001);
+
+    host.dispose?.();
   });
 });

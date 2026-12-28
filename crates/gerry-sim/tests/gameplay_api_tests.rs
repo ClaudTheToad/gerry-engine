@@ -6,23 +6,34 @@
 //! 5. `WORLD_FLAG_BUILTIN_PLAYER` / `WORLD_FLAG_BUILTIN_FIRE` gating
 
 use gerry_abi::{
-    pack_bus_and_flags, DynamicShapeSpec, GameCommand, GameCommandPayload, PoseQuatPayload,
-    Sound3DPayload, SpawnPayload, Vec3Payload, ACTION_MOVE_FORWARD, ACTION_PRIMARY_FIRE,
-    AUDIO_BUS_COMBAT, DYNAMIC_SHAPE_SPHERE, FEATURE_COLLISION, FEATURE_GAME, GAME_CMD_MAGIC,
-    GAME_EVENT_COLLISION_START, GAME_EVENT_MAGIC, GAME_EVENT_SPAWN_FAILED, GAME_EVENT_VOICE_ENDED,
-    GAME_NONE_ENTITY, GAME_OP_DESPAWN, GAME_OP_NAV_ASSIGN, GAME_OP_NAV_CONFIGURE,
-    GAME_OP_NAV_SET_GOAL, GAME_OP_PLAY_SOUND_3D, GAME_OP_SET_CAMERA_MODE, GAME_OP_SET_CAMERA_POSE,
-    GAME_OP_SET_GRAVITY, GAME_OP_SET_LIN_VEL, GAME_OP_SPAWN_BODY, GAME_OP_SPAWN_LIGHT,
-    GAME_OP_STOP_VOICE, GAME_OP_TELEPORT, GAME_WORLD_MODE_EMPTY, GAME_WORLD_MODE_HORDE,
-    GAME_WORLD_MODE_STRESS, GERRY_ABI_VERSION, NAV_INFO_MAGIC, SPAWN_FLAG_COLLISION_EVENTS,
-    SPAWN_FLAG_RENDERABLE, SPAWN_FLAG_TIER_B, WORLD_FLAG_BUILTIN_FIRE, WORLD_FLAG_BUILTIN_PLAYER,
+    pack_ai_agent_word, pack_bus_and_flags, AiBudgetConfig, AiPayload, DebugDrawBuffer,
+    DynamicShapeSpec, GameCommand, GameCommandPayload, PoseQuatPayload, Sound3DPayload,
+    SpawnPayload, Vec3Payload, ACTION_MOVE_FORWARD, ACTION_PRIMARY_FIRE, AI_ABI_VERSION,
+    AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_TARGETABLE, AI_BRAIN_BEHAVIOR_TREE,
+    AI_BUDGET_WORD_LOS_RAYS_PER_TICK, AI_CONFIGURE_APPLY_PRESET, AI_DEBUG_MAGIC,
+    AI_DEF_FIELD_MOVE_SPEED, AI_INFO_FLAG_ENABLED, AI_INFO_MAGIC, AI_LOD_AUTO, AI_LOD_FULL,
+    AI_LOD_REDUCED, AI_QUALITY_BALANCED, AI_QUALITY_MOBILE, AI_QUALITY_ULTRA, AI_RELATION_HOSTILE,
+    AI_TACTICAL_QUERY_COVER, AUDIO_BUS_COMBAT, DEBUG_MASK_ALL, DYNAMIC_SHAPE_SPHERE, FEATURE_AI,
+    FEATURE_COLLISION, FEATURE_DEBUG_DRAW, FEATURE_GAME, GAME_CMD_MAGIC, GAME_EVENT_AI_NOISE_HEARD,
+    GAME_EVENT_AI_TACTICAL_RESULT, GAME_EVENT_COLLISION_START, GAME_EVENT_MAGIC,
+    GAME_EVENT_SPAWN_FAILED, GAME_EVENT_VOICE_ENDED, GAME_NONE_ENTITY, GAME_OP_AI_AGENT_REMOVE,
+    GAME_OP_AI_AGENT_SET, GAME_OP_AI_CONFIGURE, GAME_OP_AI_DEF_SET, GAME_OP_AI_EMIT_NOISE,
+    GAME_OP_AI_FACTION_RELATION, GAME_OP_AI_MARK_TARGETABLE, GAME_OP_AI_SET_DEBUG_MASK,
+    GAME_OP_AI_SET_LOD_TIER, GAME_OP_AI_SET_TARGET, GAME_OP_AI_TACTICAL_QUERY, GAME_OP_DESPAWN,
+    GAME_OP_NAV_ASSIGN, GAME_OP_NAV_CONFIGURE, GAME_OP_NAV_SET_GOAL, GAME_OP_PLAY_SOUND_3D,
+    GAME_OP_SET_CAMERA_MODE, GAME_OP_SET_CAMERA_POSE, GAME_OP_SET_GRAVITY, GAME_OP_SET_LIN_VEL,
+    GAME_OP_SPAWN_BODY, GAME_OP_SPAWN_LIGHT, GAME_OP_STOP_VOICE, GAME_OP_TELEPORT,
+    GAME_WORLD_MODE_EMPTY, GAME_WORLD_MODE_HORDE, GAME_WORLD_MODE_STRESS, GERRY_ABI_VERSION,
+    NAV_INFO_MAGIC, SPAWN_FLAG_COLLISION_EVENTS, SPAWN_FLAG_RENDERABLE, SPAWN_FLAG_TIER_B,
+    WORLD_FLAG_AI_ENABLED, WORLD_FLAG_BUILTIN_FIRE, WORLD_FLAG_BUILTIN_PLAYER,
     WORLD_FLAG_NAV_ENABLED,
 };
 use gerry_sim::{
-    sim_build_tables_ptr, sim_cmd_ptr, sim_config_ptr, sim_entity_alive, sim_entity_alloc,
-    sim_entity_pose, sim_event_ptr, sim_feature_table_len, sim_feature_table_ptr, sim_init,
-    sim_init_configured, sim_input_ptr, sim_nav_stats_ptr, sim_scratch_ptr, sim_set_seed,
-    sim_state_hash_hi, sim_state_hash_lo, sim_step_frame, sim_total_entity_count, sim_ui_state_ptr,
+    sim_ai_flight_len, sim_ai_flight_ptr, sim_ai_info_ptr, sim_build_tables_ptr, sim_cmd_ptr,
+    sim_config_ptr, sim_debug_draw_ptr, sim_entity_alive, sim_entity_alloc, sim_entity_pose,
+    sim_event_ptr, sim_feature_table_len, sim_feature_table_ptr, sim_init, sim_init_configured,
+    sim_input_ptr, sim_nav_stats_ptr, sim_scratch_ptr, sim_set_seed, sim_state_hash_hi,
+    sim_state_hash_lo, sim_step_frame, sim_total_entity_count, sim_ui_state_ptr,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -649,5 +660,396 @@ fn gameplay_api_builtin_gating_and_deterministic_replay_hash() {
         let cfg = &*sim_config_ptr();
         assert_eq!(cfg.abi_version, cfg.abi_version);
         assert_eq!(GAME_WORLD_MODE_STRESS, 0);
+    }
+}
+
+#[test]
+fn gameplay_api_ai_opcodes_features_budgets_and_determinism() {
+    let _guard = API_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        // 1. Legacy Stress mode has 0 B AI overhead and no FEATURE_AI / FEATURE_DEBUG_DRAW
+        sim_init();
+        let stress_ft =
+            std::slice::from_raw_parts(sim_feature_table_ptr(), sim_feature_table_len() as usize);
+        assert!(!stress_ft.iter().any(|e| e.feature_id == FEATURE_AI));
+        assert!(!stress_ft.iter().any(|e| e.feature_id == FEATURE_DEBUG_DRAW));
+        assert_eq!((*sim_ai_info_ptr()).magic, 0);
+        assert!(sim_ai_flight_ptr().is_null());
+        assert_eq!(sim_ai_flight_len(), 0);
+        assert!(sim_debug_draw_ptr().is_null());
+
+        // 2. Quality presets: AI_QUALITY_MOBILE vs AI_QUALITY_ULTRA via WorldConfig
+        {
+            let cfg = &mut *sim_config_ptr();
+            *cfg = gerry_abi::WorldConfig::zeroed();
+            cfg.abi_version = GERRY_ABI_VERSION;
+            cfg.mode = GAME_WORLD_MODE_EMPTY;
+            cfg.flags = WORLD_FLAG_AI_ENABLED | WORLD_FLAG_NAV_ENABLED | WORLD_FLAG_BUILTIN_PLAYER;
+            cfg.body_capacity = 32;
+            cfg.seed = 101;
+            cfg.camera_quat = [0.0, 0.0, 0.0, 1.0];
+            cfg.set_ai_quality_tier(AI_QUALITY_MOBILE);
+            *sim_build_tables_ptr() = gerry_abi::WorldBuildTables::zeroed();
+            sim_init_configured();
+
+            let mobile_info = *sim_ai_info_ptr();
+            assert_eq!(mobile_info.magic, AI_INFO_MAGIC);
+            assert_eq!(mobile_info.version, AI_ABI_VERSION);
+            assert_eq!(mobile_info.budget, AiBudgetConfig::mobile());
+
+            let ft = std::slice::from_raw_parts(
+                sim_feature_table_ptr(),
+                sim_feature_table_len() as usize,
+            );
+            let ai_entry = ft
+                .iter()
+                .find(|e| e.feature_id == FEATURE_AI)
+                .expect("FEATURE_AI");
+            assert_eq!(ai_entry.version, AI_ABI_VERSION);
+            assert_eq!(ai_entry.len as usize, gerry_abi::AiInfo::SIZE);
+            let dbg_entry = ft
+                .iter()
+                .find(|e| e.feature_id == FEATURE_DEBUG_DRAW)
+                .expect("FEATURE_DEBUG_DRAW");
+            assert_eq!(dbg_entry.version, AI_ABI_VERSION);
+            assert_eq!(dbg_entry.len as usize, DebugDrawBuffer::SIZE);
+        }
+        {
+            let cfg = &mut *sim_config_ptr();
+            cfg.set_ai_quality_tier(AI_QUALITY_ULTRA);
+            sim_init_configured();
+            let ultra_info = *sim_ai_info_ptr();
+            assert_eq!(ultra_info.budget, AiBudgetConfig::ultra());
+            assert_eq!(ultra_info.budget.los_rays_per_tick, 1024);
+            assert_eq!(ultra_info.budget.ai_think_per_tick, 16_384);
+        }
+
+        // 3. Lazy ensure_ai() via GAME_OP_AI_* when WORLD_FLAG_AI_ENABLED was initially 0
+        setup_empty_world(16, WORLD_FLAG_BUILTIN_PLAYER, 55);
+        let pre_ft =
+            std::slice::from_raw_parts(sim_feature_table_ptr(), sim_feature_table_len() as usize);
+        assert!(!pre_ft.iter().any(|e| e.feature_id == FEATURE_AI));
+        push_cmd(GameCommand {
+            opcode: GAME_OP_AI_CONFIGURE,
+            flags: 0,
+            aux16: AI_CONFIGURE_APPLY_PRESET,
+            target: 0,
+            payload: GameCommandPayload {
+                ai: AiPayload {
+                    pos: [0.0; 3],
+                    scalar: 0.0,
+                    arg0: AI_QUALITY_BALANCED,
+                    arg1: 0,
+                },
+            },
+        });
+        let _ = sim_step_frame(1.0 / 60.0);
+        let post_ft =
+            std::slice::from_raw_parts(sim_feature_table_ptr(), sim_feature_table_len() as usize);
+        assert!(post_ft.iter().any(|e| e.feature_id == FEATURE_AI));
+        assert!(post_ft.iter().any(|e| e.feature_id == FEATURE_DEBUG_DRAW));
+        assert_eq!((*sim_ai_info_ptr()).magic, AI_INFO_MAGIC);
+        assert_ne!((*sim_ai_info_ptr()).flags & AI_INFO_FLAG_ENABLED, 0);
+
+        // 4. Exercise all GAME_OP_AI_* (136..=146), DebugDrawBuffer, FlightRecorder & DESPAWN cleanup
+        let run_ai_script = || -> (u32, u32) {
+            setup_empty_world(
+                32,
+                WORLD_FLAG_AI_ENABLED | WORLD_FLAG_NAV_ENABLED | WORLD_FLAG_BUILTIN_PLAYER,
+                2026,
+            );
+            sim_set_seed(2026);
+            push_cmd(GameCommand {
+                opcode: GAME_OP_NAV_CONFIGURE,
+                flags: 0,
+                aux16: 0,
+                target: 0,
+                payload: GameCommandPayload {
+                    nav: gerry_abi::NavPayload {
+                        coords: [-32.0, -32.0, 1.0, 0.0],
+                        arg0: 64,
+                        arg1: 64,
+                    },
+                },
+            });
+            push_cmd(GameCommand {
+                opcode: GAME_OP_NAV_SET_GOAL,
+                flags: 0,
+                aux16: 0,
+                target: 0,
+                payload: GameCommandPayload {
+                    nav: gerry_abi::NavPayload {
+                        coords: [0.0, 0.0, 0.0, 0.0],
+                        arg0: 0,
+                        arg1: 0,
+                    },
+                },
+            });
+            push_cmd(GameCommand {
+                opcode: GAME_OP_AI_CONFIGURE,
+                flags: 0,
+                aux16: AI_BUDGET_WORD_LOS_RAYS_PER_TICK,
+                target: 0,
+                payload: GameCommandPayload {
+                    ai: AiPayload {
+                        pos: [0.0; 3],
+                        scalar: 0.0,
+                        arg0: 256,
+                        arg1: 0,
+                    },
+                },
+            });
+            push_cmd(GameCommand {
+                opcode: GAME_OP_AI_DEF_SET,
+                flags: 0,
+                aux16: 3,
+                target: 0,
+                payload: GameCommandPayload {
+                    ai: AiPayload {
+                        pos: [0.0; 3],
+                        scalar: 0.0,
+                        arg0: AI_DEF_FIELD_MOVE_SPEED,
+                        arg1: 6.25f32.to_bits(),
+                    },
+                },
+            });
+            push_cmd(GameCommand {
+                opcode: GAME_OP_AI_FACTION_RELATION,
+                flags: 1,
+                aux16: 1,
+                target: 0,
+                payload: GameCommandPayload {
+                    ai: AiPayload {
+                        pos: [0.0; 3],
+                        scalar: 0.0,
+                        arg0: 0,
+                        arg1: AI_RELATION_HOSTILE,
+                    },
+                },
+            });
+
+            let target_e = sim_entity_alloc();
+            let agent_a = sim_entity_alloc();
+            let agent_b = sim_entity_alloc();
+            for (e, px, pz) in [
+                (target_e, 0.0f32, 0.0f32),
+                (agent_a, 8.0, 0.0),
+                (agent_b, 12.0, 4.0),
+            ] {
+                push_cmd(GameCommand {
+                    opcode: GAME_OP_SPAWN_LIGHT,
+                    flags: 0,
+                    aux16: 1,
+                    target: e,
+                    payload: GameCommandPayload {
+                        spawn: SpawnPayload {
+                            pos: [px, 1.0, pz],
+                            scale: 1.0,
+                            tags: 0,
+                            cohort_bucket: 8,
+                            phys_material: 0,
+                            spawn_flags: SPAWN_FLAG_RENDERABLE | SPAWN_FLAG_TIER_B,
+                        },
+                    },
+                });
+            }
+            push_cmd(GameCommand {
+                opcode: GAME_OP_AI_MARK_TARGETABLE,
+                flags: 0,
+                aux16: 0,
+                target: target_e,
+                payload: GameCommandPayload {
+                    ai: AiPayload {
+                        pos: [0.0; 3],
+                        scalar: 1.5,
+                        arg0: 1,
+                        arg1: 0,
+                    },
+                },
+            });
+            let packed = pack_ai_agent_word(
+                AI_BRAIN_BEHAVIOR_TREE,
+                1,
+                AI_LOD_FULL,
+                AI_AGENT_FLAG_TARGETABLE | AI_AGENT_FLAG_NAV,
+            );
+            for (e, px, pz) in [(agent_a, 8.0f32, 0.0f32), (agent_b, 12.0, 4.0)] {
+                push_cmd(GameCommand {
+                    opcode: GAME_OP_AI_AGENT_SET,
+                    flags: 0,
+                    aux16: 3,
+                    target: e,
+                    payload: GameCommandPayload {
+                        ai: AiPayload {
+                            pos: [px, 1.0, pz],
+                            scalar: 40.0,
+                            arg0: packed,
+                            arg1: 0,
+                        },
+                    },
+                });
+                push_cmd(GameCommand {
+                    opcode: GAME_OP_NAV_ASSIGN,
+                    flags: 0,
+                    aux16: 0,
+                    target: e,
+                    payload: GameCommandPayload {
+                        nav: gerry_abi::NavPayload {
+                            coords: [0.0, 0.0, 0.0, 5.0],
+                            arg0: 0,
+                            arg1: 0,
+                        },
+                    },
+                });
+            }
+            push_cmd(GameCommand {
+                opcode: GAME_OP_AI_SET_TARGET,
+                flags: 0,
+                aux16: 1,
+                target: agent_a,
+                payload: GameCommandPayload {
+                    ai: AiPayload {
+                        pos: [0.0, 1.0, 0.0],
+                        scalar: 0.0,
+                        arg0: target_e,
+                        arg1: 0,
+                    },
+                },
+            });
+            push_cmd(GameCommand {
+                opcode: GAME_OP_AI_SET_LOD_TIER,
+                flags: 0,
+                aux16: AI_LOD_REDUCED as u16,
+                target: agent_b,
+                payload: GameCommandPayload { raw_words: [0; 6] },
+            });
+            push_cmd(GameCommand {
+                opcode: GAME_OP_AI_SET_DEBUG_MASK,
+                flags: 0,
+                aux16: 0,
+                target: 0,
+                payload: GameCommandPayload {
+                    ai: AiPayload {
+                        pos: [0.0; 3],
+                        scalar: 0.0,
+                        arg0: DEBUG_MASK_ALL,
+                        arg1: GAME_NONE_ENTITY,
+                    },
+                },
+            });
+            push_cmd(GameCommand {
+                opcode: GAME_OP_AI_EMIT_NOISE,
+                flags: 0,
+                aux16: 0,
+                target: target_e,
+                payload: GameCommandPayload {
+                    ai: AiPayload {
+                        pos: [0.0, 1.0, 0.0],
+                        scalar: 35.0,
+                        arg0: 7,
+                        arg1: 0,
+                    },
+                },
+            });
+            push_cmd(GameCommand {
+                opcode: GAME_OP_AI_TACTICAL_QUERY,
+                flags: 0,
+                aux16: AI_TACTICAL_QUERY_COVER,
+                target: agent_a,
+                payload: GameCommandPayload {
+                    ai: AiPayload {
+                        pos: [0.0, 1.0, 0.0],
+                        scalar: 18.0,
+                        arg0: 99,
+                        arg1: 0,
+                    },
+                },
+            });
+
+            let mut saw_noise = false;
+            let mut saw_tactical = false;
+            let _ = sim_step_frame(1.0 / 60.0);
+            {
+                let ev = &*sim_event_ptr();
+                let slots = &ev.slots[..ev.header.count as usize];
+                saw_noise |= slots.iter().any(|e| e.kind == GAME_EVENT_AI_NOISE_HEARD);
+                saw_tactical |= slots
+                    .iter()
+                    .any(|e| e.kind == GAME_EVENT_AI_TACTICAL_RESULT);
+            }
+            assert!(saw_noise, "expected GAME_EVENT_AI_NOISE_HEARD");
+            assert!(saw_tactical, "expected GAME_EVENT_AI_TACTICAL_RESULT");
+
+            let info1 = *sim_ai_info_ptr();
+            assert_eq!(info1.budget.los_rays_per_tick, 256);
+            assert_eq!(info1.stats.active_agents, 2);
+            assert_eq!(info1.stats.lod_counts[AI_LOD_REDUCED as usize], 1);
+            let dbg_ptr = sim_debug_draw_ptr();
+            assert!(!dbg_ptr.is_null());
+            let dbg = &*dbg_ptr;
+            assert_eq!(dbg.header.magic, AI_DEBUG_MAGIC);
+            assert_eq!(dbg.header.version, AI_ABI_VERSION);
+            assert!(dbg.header.count > 0);
+            assert!(!sim_ai_flight_ptr().is_null());
+            assert!(sim_ai_flight_len() > 0);
+
+            // Reset LOD back to auto, remove agent_b, and despawn agent_a -> verifies cleanup
+            push_cmd(GameCommand {
+                opcode: GAME_OP_AI_SET_LOD_TIER,
+                flags: 0,
+                aux16: AI_LOD_AUTO,
+                target: agent_b,
+                payload: GameCommandPayload { raw_words: [0; 6] },
+            });
+            push_cmd(GameCommand {
+                opcode: GAME_OP_AI_AGENT_REMOVE,
+                flags: 0,
+                aux16: 0,
+                target: agent_b,
+                payload: GameCommandPayload { raw_words: [0; 6] },
+            });
+            push_cmd(GameCommand {
+                opcode: GAME_OP_DESPAWN,
+                flags: 0,
+                aux16: 0,
+                target: agent_a,
+                payload: GameCommandPayload { raw_words: [0; 6] },
+            });
+            push_cmd(GameCommand {
+                opcode: GAME_OP_AI_SET_DEBUG_MASK,
+                flags: 0,
+                aux16: 0,
+                target: 0,
+                payload: GameCommandPayload {
+                    ai: AiPayload {
+                        pos: [0.0; 3],
+                        scalar: 0.0,
+                        arg0: 0,
+                        arg1: GAME_NONE_ENTITY,
+                    },
+                },
+            });
+            let _ = sim_step_frame(1.0 / 60.0);
+            assert_eq!((*sim_ai_info_ptr()).stats.active_agents, 0);
+            // agent_a was despawned (removed from both AiWorld and NavWorld); agent_b only had AI removed
+            assert_eq!((*sim_nav_stats_ptr()).near_agents, 1);
+            assert_eq!((*sim_debug_draw_ptr()).header.count, 0);
+
+            push_cmd(GameCommand {
+                opcode: GAME_OP_DESPAWN,
+                flags: 0,
+                aux16: 0,
+                target: agent_b,
+                payload: GameCommandPayload { raw_words: [0; 6] },
+            });
+            let _ = sim_step_frame(1.0 / 60.0);
+            assert_eq!((*sim_nav_stats_ptr()).near_agents, 0);
+
+            (sim_state_hash_lo(), sim_state_hash_hi())
+        };
+
+        let h1 = run_ai_script();
+        let h2 = run_ai_script();
+        assert_eq!(h1, h2, "AiWorld deterministic replay hash mismatch");
     }
 }

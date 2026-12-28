@@ -1,20 +1,27 @@
-//! Time-Sliced 4-Neighbour Deterministic Integer BFS + Double-Buffered `u16x8` Flow Fields.
+//! Time-Sliced Cost-Aware Octile Bucketed Dijkstra + Sliced Double-Buffered `i32x4` Flow Fields.
 
 use super::grid::NavGrid;
-use crate::simd_kernels::nav_flowgen_row_simd_u16x8;
+use crate::simd_kernels::nav_flowgen_row_simd_i32x4;
 use gerry_abi::{
     NAV_AT_GOAL, NAV_GOAL_FLAG_REGION_LIMIT, NAV_MAX_CELLS, NAV_MAX_SLOTS, NAV_UNREACHED, NAV_WALL,
 };
 
 /// Maximum goal seeds supported per slot (`8`).
 pub const NAV_MAX_SEEDS: usize = 8;
-/// BFS expansions allowed per 60 Hz simulation tick (`4096`).
+/// Dijkstra expansions allowed per 60 Hz simulation tick (`4096`).
 pub const NAV_SLICE_CELLS: u32 = 4096;
-/// Fixed power-of-two BFS circular queue capacity (`8192` cells, zero allocation).
+/// Flowgen rows processed per 60 Hz simulation tick (`64` rows -> ~4x spike reduction at 256x256).
+pub const NAV_FLOWGEN_ROWS_PER_SLICE: usize = 64;
+/// Fixed power-of-two capacity constant retained for caller compatibility (`8192`).
 pub const NAV_RING_CAP: usize = 8192;
-const NAV_RING_MASK: usize = NAV_RING_CAP - 1;
+/// Dial's circular bucket count (`4096 > 14 * 255 = 3570` max octile edge weight).
+pub const NAV_DIJKSTRA_BUCKETS: usize = 4096;
+const NAV_DIJKSTRA_MASK: usize = NAV_DIJKSTRA_BUCKETS - 1;
 /// Total double-buffered flow buffers (`4` active front buffers + `1` back build buffer = `5`).
 pub const NAV_FLOW_BUF_COUNT: usize = NAV_MAX_SLOTS + 1;
+
+const CARD_W: i32 = 10;
+const DIAG_W: i32 = 14;
 
 /// Canonical 8-direction movement lookup vectors `(x, z)` matching `NAV_DIR_E..NAV_DIR_NE`.
 pub const fn default_dir_luts() -> ([f32; 16], [f32; 16]) {
@@ -34,6 +41,7 @@ pub struct GoalBuildJob {
     pub ready: bool,
     pub pending_reset: bool,
     pub building: bool,
+    pub unreachable_goal: bool,
     pub seeds: [(u16, u16); NAV_MAX_SEEDS],
     pub seed_world: [[f32; 2]; NAV_MAX_SEEDS],
     pub seed_count: u8,
@@ -52,6 +60,7 @@ impl Default for GoalBuildJob {
             ready: false,
             pending_reset: false,
             building: false,
+            unreachable_goal: false,
             seeds: [(0, 0); NAV_MAX_SEEDS],
             seed_world: [[0.0; 2]; NAV_MAX_SEEDS],
             seed_count: 0,
@@ -65,13 +74,23 @@ impl Default for GoalBuildJob {
     }
 }
 
-/// Time-sliced 4-neighbor integer BFS + `u16x8` SIMD flow generator across 4 goal slots.
+/// Time-sliced cost-aware octile Dial's Bucketed Dijkstra + sliced `i32x4` SIMD flow generator
+/// across 4 goal slots (zero heap allocations).
 pub struct NavFieldSolver {
     pub flow_bufs: [[u8; NAV_MAX_CELLS]; NAV_FLOW_BUF_COUNT],
     pub integ: [u16; NAV_MAX_CELLS],
-    pub ring: [u16; NAV_RING_CAP],
-    pub ring_head: usize,
-    pub ring_tail: usize,
+    pub integ32: [i32; NAV_MAX_CELLS],
+    bucket_head: [u16; NAV_DIJKSTRA_BUCKETS],
+    bucket_nonempty: [u64; NAV_DIJKSTRA_BUCKETS / 64],
+    ll_prev: [u16; NAV_MAX_CELLS],
+    ll_next: [u16; NAV_MAX_CELLS],
+    cur_dist: i32,
+    queued_count: usize,
+    max_queue_cap: usize,
+    flowgen_row: usize,
+    pub overflow_dropped: u32,
+    pub unreachable_goal_mask: u8,
+    pub unreachable_goal_count: u32,
     pub slot_flow_idx: [u8; NAV_MAX_SLOTS],
     pub back_flow_idx: u8,
     pub current_build_slot: Option<usize>,
@@ -86,9 +105,18 @@ impl NavFieldSolver {
             buf.fill(NAV_UNREACHED);
         }
         self.integ.fill(u16::MAX);
-        self.ring.fill(0);
-        self.ring_head = 0;
-        self.ring_tail = 0;
+        self.integ32.fill(i32::MAX);
+        self.bucket_head.fill(u16::MAX);
+        self.bucket_nonempty.fill(0);
+        self.ll_prev.fill(u16::MAX);
+        self.ll_next.fill(u16::MAX);
+        self.cur_dist = 0;
+        self.queued_count = 0;
+        self.max_queue_cap = NAV_MAX_CELLS;
+        self.flowgen_row = 0;
+        self.overflow_dropped = 0;
+        self.unreachable_goal_mask = 0;
+        self.unreachable_goal_count = 0;
         self.slot_flow_idx = [0, 1, 2, 3];
         self.back_flow_idx = 4;
         self.current_build_slot = None;
@@ -96,6 +124,11 @@ impl NavFieldSolver {
         let (lx, lz) = default_dir_luts();
         self.lut_x = lx;
         self.lut_z = lz;
+    }
+
+    #[inline]
+    pub fn set_max_queue_cap(&mut self, cap: usize) {
+        self.max_queue_cap = cap.min(NAV_MAX_CELLS);
     }
 
     #[inline(always)]
@@ -116,6 +149,28 @@ impl NavFieldSolver {
     }
 
     #[inline]
+    pub fn slots_ready_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (i, j) in self.jobs.iter().enumerate() {
+            if j.active && j.ready {
+                mask |= 1u32 << i;
+            }
+        }
+        mask
+    }
+
+    #[inline]
+    pub fn slots_building_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (i, j) in self.jobs.iter().enumerate() {
+            if j.active && (j.building || j.pending_reset) {
+                mask |= 1u32 << i;
+            }
+        }
+        mask
+    }
+
+    #[inline]
     pub fn has_pending_work(&self) -> bool {
         self.current_build_slot.is_some() || self.jobs.iter().any(|j| j.active && j.pending_reset)
     }
@@ -124,8 +179,10 @@ impl NavFieldSolver {
     /// the double-buffered readable front flow field during rebuild slices.
     pub fn invalidate_active_slots(&mut self) {
         self.current_build_slot = None;
-        self.ring_head = 0;
-        self.ring_tail = 0;
+        self.queued_count = 0;
+        self.flowgen_row = 0;
+        self.cur_dist = 0;
+        self.bucket_nonempty.fill(0);
         for job in &mut self.jobs {
             if job.active {
                 job.pending_reset = true;
@@ -136,28 +193,17 @@ impl NavFieldSolver {
         }
     }
 
+    /// Invalidates active slots after grid dimension/origin reconfiguration (clears `ready`).
+    pub fn invalidate_for_reconfigure(&mut self) {
+        self.invalidate_active_slots();
+        for job in &mut self.jobs {
+            job.ready = false;
+        }
+    }
+
+    #[inline]
     fn snap_seed_to_passable(grid: &NavGrid, ix: usize, iz: usize) -> Option<(u16, u16)> {
-        let w = grid.desc.w as usize;
-        let h = grid.desc.h as usize;
-        if ix > 0 && ix + 1 < w && iz > 0 && iz + 1 < h && grid.cost[iz * w + ix] != NAV_WALL {
-            return Some((ix as u16, iz as u16));
-        }
-        for r in 1isize..=3 {
-            for dz in -r..=r {
-                for dx in -r..=r {
-                    let nx = ix as isize + dx;
-                    let nz = iz as isize + dz;
-                    if nx >= 1 && nx < (w as isize - 1) && nz >= 1 && nz < (h as isize - 1) {
-                        let ux = nx as usize;
-                        let uz = nz as usize;
-                        if grid.cost[uz * w + ux] != NAV_WALL {
-                            return Some((ux as u16, uz as u16));
-                        }
-                    }
-                }
-            }
-        }
-        None
+        grid.snap_seed_to_passable(ix, iz)
     }
 
     pub fn set_goal(&mut self, slot: usize, x: f32, z: f32, flags: u32, grid: &NavGrid) -> bool {
@@ -166,8 +212,10 @@ impl NavFieldSolver {
         }
         if self.current_build_slot == Some(slot) {
             self.current_build_slot = None;
-            self.ring_head = 0;
-            self.ring_tail = 0;
+            self.queued_count = 0;
+            self.flowgen_row = 0;
+            self.cur_dist = 0;
+            self.bucket_nonempty.fill(0);
         }
         let (ix, iz) = grid.world_to_cell_interior(x, z);
         let seed_cell = Self::snap_seed_to_passable(grid, ix, iz);
@@ -176,6 +224,7 @@ impl NavFieldSolver {
             ready: self.jobs[slot].ready,
             pending_reset: true,
             building: false,
+            unreachable_goal: seed_cell.is_none(),
             seeds: [(0, 0); NAV_MAX_SEEDS],
             seed_world: [[0.0; 2]; NAV_MAX_SEEDS],
             seed_count: 0,
@@ -194,6 +243,10 @@ impl NavFieldSolver {
             job.seeds[0] = (sx, sz);
             job.seed_world[0] = [x, z];
             job.seed_count = 1;
+            self.unreachable_goal_mask &= !(1u8 << slot);
+        } else {
+            self.unreachable_goal_mask |= 1u8 << slot;
+            self.unreachable_goal_count = self.unreachable_goal_count.saturating_add(1);
         }
         self.jobs[slot] = job;
         true
@@ -212,17 +265,24 @@ impl NavFieldSolver {
         }
         let (ix, iz) = grid.world_to_cell_interior(x, z);
         let Some((sx, sz)) = Self::snap_seed_to_passable(grid, ix, iz) else {
+            self.jobs[slot].unreachable_goal = true;
+            self.unreachable_goal_mask |= 1u8 << slot;
+            self.unreachable_goal_count = self.unreachable_goal_count.saturating_add(1);
             return false;
         };
         if self.current_build_slot == Some(slot) {
             self.current_build_slot = None;
-            self.ring_head = 0;
-            self.ring_tail = 0;
+            self.queued_count = 0;
+            self.flowgen_row = 0;
+            self.cur_dist = 0;
+            self.bucket_nonempty.fill(0);
         }
         let job = &mut self.jobs[slot];
         job.seeds[count] = (sx, sz);
         job.seed_world[count] = [x, z];
         job.seed_count = (count + 1) as u8;
+        job.unreachable_goal = false;
+        self.unreachable_goal_mask &= !(1u8 << slot);
         job.pending_reset = true;
         job.building = false;
         job.expanded_so_far = 0;
@@ -246,52 +306,196 @@ impl NavFieldSolver {
         }
         if self.current_build_slot == Some(slot) {
             self.current_build_slot = None;
-            self.ring_head = 0;
-            self.ring_tail = 0;
+            self.queued_count = 0;
+            self.flowgen_row = 0;
+            self.cur_dist = 0;
+            self.bucket_nonempty.fill(0);
         }
+        self.unreachable_goal_mask &= !(1u8 << slot);
         self.jobs[slot] = GoalBuildJob::default();
         let fidx = self.slot_flow_idx[slot] as usize;
         self.flow_bufs[fidx].fill(NAV_UNREACHED);
         true
     }
 
+    #[inline(always)]
+    fn bucket_insert(&mut self, cell: usize, dist: i32) {
+        let b = (dist as usize) & NAV_DIJKSTRA_MASK;
+        let head = self.bucket_head[b];
+        self.ll_prev[cell] = u16::MAX;
+        self.ll_next[cell] = head;
+        if head != u16::MAX {
+            self.ll_prev[head as usize] = cell as u16;
+        } else {
+            self.bucket_nonempty[b >> 6] |= 1u64 << (b & 63);
+        }
+        self.bucket_head[b] = cell as u16;
+        self.queued_count += 1;
+    }
+
+    #[inline(always)]
+    fn bucket_remove(&mut self, cell: usize, old_dist: i32) {
+        let b = (old_dist as usize) & NAV_DIJKSTRA_MASK;
+        let prev = self.ll_prev[cell];
+        let next = self.ll_next[cell];
+        if prev != u16::MAX {
+            self.ll_next[prev as usize] = next;
+        } else {
+            self.bucket_head[b] = next;
+            if next == u16::MAX {
+                self.bucket_nonempty[b >> 6] &= !(1u64 << (b & 63));
+            }
+        }
+        if next != u16::MAX {
+            self.ll_prev[next as usize] = prev;
+        }
+        self.ll_prev[cell] = u16::MAX;
+        self.ll_next[cell] = u16::MAX;
+        self.queued_count -= 1;
+    }
+
+    /// Checks queue capacity BEFORE writing `integ32[nb]` / `integ[nb]` so overflow never
+    /// leaves unexpanded holes in the distance field.
+    #[inline(always)]
+    fn bucket_try_enqueue_new(&mut self, nb: usize, nd: i32) -> bool {
+        if self.queued_count >= self.max_queue_cap || nb >= u16::MAX as usize {
+            self.overflow_dropped = self.overflow_dropped.saturating_add(1);
+            return false;
+        }
+        self.integ32[nb] = nd;
+        self.integ[nb] = (nd as u32).min((u16::MAX as u32) - 1) as u16;
+        self.bucket_insert(nb, nd);
+        true
+    }
+
+    #[inline(always)]
+    fn bucket_decrease_key(&mut self, nb: usize, old_dist: i32, new_dist: i32) {
+        self.bucket_remove(nb, old_dist);
+        self.integ32[nb] = new_dist;
+        self.integ[nb] = (new_dist as u32).min((u16::MAX as u32) - 1) as u16;
+        self.bucket_insert(nb, new_dist);
+    }
+
+    #[inline(always)]
+    fn bucket_pop_min(&mut self) -> Option<(usize, i32)> {
+        if self.queued_count == 0 {
+            return None;
+        }
+        let start_b = (self.cur_dist as usize) & NAV_DIJKSTRA_MASK;
+        let w0 = start_b >> 6;
+        let bit0 = start_b & 63;
+        let masked0 = self.bucket_nonempty[w0] & (!0u64 << bit0);
+        let found_b = if masked0 != 0 {
+            (w0 << 6) | (masked0.trailing_zeros() as usize)
+        } else {
+            let mut found = None;
+            for step in 1..64usize {
+                let wi = (w0 + step) & 63;
+                let word = self.bucket_nonempty[wi];
+                if word != 0 {
+                    found = Some((wi << 6) | (word.trailing_zeros() as usize));
+                    break;
+                }
+            }
+            if let Some(fb) = found {
+                fb
+            } else {
+                let low_mask = (1u64 << bit0).wrapping_sub(1);
+                let low_w0 = self.bucket_nonempty[w0] & low_mask;
+                if low_w0 != 0 {
+                    (w0 << 6) | (low_w0.trailing_zeros() as usize)
+                } else {
+                    return None;
+                }
+            }
+        };
+        let offset = found_b.wrapping_sub(start_b) & NAV_DIJKSTRA_MASK;
+        self.cur_dist += offset as i32;
+        let cell = self.bucket_head[found_b] as usize;
+        let next = self.ll_next[cell];
+        self.bucket_head[found_b] = next;
+        if next != u16::MAX {
+            self.ll_prev[next as usize] = u16::MAX;
+        } else {
+            self.bucket_nonempty[found_b >> 6] &= !(1u64 << (found_b & 63));
+        }
+        self.ll_prev[cell] = u16::MAX;
+        self.ll_next[cell] = u16::MAX;
+        self.queued_count -= 1;
+        Some((cell, self.cur_dist))
+    }
+
     fn begin_slot_job(&mut self, slot: usize, grid: &NavGrid) {
         let cells = grid.cell_count();
         let w = grid.desc.w as usize;
         self.integ[..cells].fill(u16::MAX);
-        self.ring_head = 0;
-        self.ring_tail = 0;
+        self.integ32[..cells].fill(i32::MAX);
+        self.bucket_head.fill(u16::MAX);
+        self.bucket_nonempty.fill(0);
+        self.ll_prev[..cells].fill(u16::MAX);
+        self.ll_next[..cells].fill(u16::MAX);
+        self.cur_dist = 0;
+        self.queued_count = 0;
+        self.flowgen_row = 0;
 
-        let job = &mut self.jobs[slot];
-        job.pending_reset = false;
-        job.building = true;
-        job.expanded_so_far = 0;
+        let seeds_copy = self.jobs[slot].seeds;
+        let seed_count = self.jobs[slot].seed_count as usize;
+        self.jobs[slot].pending_reset = false;
+        self.jobs[slot].building = true;
+        self.jobs[slot].expanded_so_far = 0;
 
-        let seed_count = job.seed_count as usize;
-        for &(sx, sz) in &job.seeds[..seed_count] {
+        let mut pushed_any = false;
+        for &(sx, sz) in &seeds_copy[..seed_count] {
             let Some((px, pz)) = Self::snap_seed_to_passable(grid, sx as usize, sz as usize) else {
                 continue;
             };
             let cell = (pz as usize) * w + (px as usize);
-            if self.integ[cell] == u16::MAX {
-                self.integ[cell] = 0;
-                self.ring[self.ring_tail & NAV_RING_MASK] = cell as u16;
-                self.ring_tail = self.ring_tail.wrapping_add(1);
+            if self.integ32[cell] == i32::MAX && self.bucket_try_enqueue_new(cell, 0) {
+                pushed_any = true;
             }
+        }
+        if !pushed_any {
+            self.jobs[slot].unreachable_goal = true;
+            self.unreachable_goal_mask |= 1u8 << slot;
+            self.unreachable_goal_count = self.unreachable_goal_count.saturating_add(1);
+        } else {
+            self.jobs[slot].unreachable_goal = false;
+            self.unreachable_goal_mask &= !(1u8 << slot);
         }
         self.current_build_slot = Some(slot);
     }
 
-    /// Advances up to `NAV_SLICE_CELLS` (4096) BFS expansions across the active job; generates
-    /// the flow field via `nav_flowgen_row_simd_u16x8` upon BFS completion and swaps O(1).
+    /// Advances up to `NAV_SLICE_CELLS` (4096) Cost-Aware Octile Dijkstra expansions, then
+    /// slices `nav_flowgen_row_simd_i32x4` across ticks (`64` rows/tick) before swapping O(1).
     /// Returns `(cells_expanded, flow_cells_generated)`.
     pub fn step_build_slice(&mut self, grid: &NavGrid) -> (u32, u32) {
+        self.step_build_slice_with_budget(grid, NAV_SLICE_CELLS, NAV_FLOWGEN_ROWS_PER_SLICE)
+    }
+
+    /// Budget-parameterized variant of [`Self::step_build_slice`].
+    pub fn step_build_slice_with_budget(
+        &mut self,
+        grid: &NavGrid,
+        slice_cells_budget: u32,
+        flowgen_rows_budget: usize,
+    ) -> (u32, u32) {
         let cells = grid.cell_count();
         let w = grid.desc.w as usize;
         let h = grid.desc.h as usize;
         if w < 3 || h < 3 || cells == 0 {
             return (0, 0);
         }
+
+        let slice_cells = if slice_cells_budget > 0 {
+            slice_cells_budget
+        } else {
+            NAV_SLICE_CELLS
+        };
+        let flowgen_rows = if flowgen_rows_budget > 0 {
+            flowgen_rows_budget
+        } else {
+            NAV_FLOWGEN_ROWS_PER_SLICE
+        };
 
         if self.current_build_slot.is_none() {
             if let Some(next_slot) =
@@ -308,76 +512,191 @@ impl NavFieldSolver {
         };
 
         let cost = &grid.cost[..cells];
-        let region_limit = if (self.jobs[slot].flags & NAV_GOAL_FLAG_REGION_LIMIT) != 0 {
-            self.jobs[slot].region_limit
+        let region_limit_cost: i32 = if (self.jobs[slot].flags & NAV_GOAL_FLAG_REGION_LIMIT) != 0 {
+            (self.jobs[slot].region_limit as i32).saturating_mul(CARD_W)
         } else {
             0
         };
 
         let mut expanded = 0u32;
-        while self.ring_head != self.ring_tail && expanded < NAV_SLICE_CELLS {
-            let c = self.ring[self.ring_head & NAV_RING_MASK] as usize;
-            self.ring_head = self.ring_head.wrapping_add(1);
-            expanded += 1;
+        if self.flowgen_row == 0 {
+            let wi = w as isize;
+            const CARD_OFFS: [isize; 4] = [1, 0, -1, 0];
+            while self.queued_count > 0 && expanded < slice_cells {
+                let Some((c, d)) = self.bucket_pop_min() else {
+                    break;
+                };
+                expanded += 1;
 
-            let d = self.integ[c];
-            if region_limit > 0 && (d as u32) >= region_limit {
-                continue;
-            }
-            let nd = d.saturating_add(1).min(u16::MAX - 1);
+                if region_limit_cost > 0 && d >= region_limit_cost {
+                    continue;
+                }
 
-            // Deterministic 4-neighbor order matching canonical N/E/S/W checks: (+1, +w, -1, -w).
-            // All reachable cells strictly lie in `[1..w-1] x [1..h-1]` due to border NAV_WALL.
-            let nbs = [c + 1, c + w, c - 1, c - w];
-            for nb in nbs {
-                if cost[nb] != NAV_WALL && self.integ[nb] == u16::MAX {
-                    self.integ[nb] = nd;
-                    if self.ring_tail.wrapping_sub(self.ring_head) < NAV_RING_CAP {
-                        self.ring[self.ring_tail & NAV_RING_MASK] = nb as u16;
-                        self.ring_tail = self.ring_tail.wrapping_add(1);
+                // 4 Cardinal neighbors (cost = 10 * cell_cost)
+                let card_nbs = [c + 1, c + w, c - 1, c - w];
+                for nb in card_nbs {
+                    let cv = cost[nb];
+                    if cv == NAV_WALL {
+                        continue;
+                    }
+                    let nd = d + CARD_W * (cv as i32).max(1);
+                    let prev_d = self.integ32[nb];
+                    if nd < prev_d {
+                        if prev_d == i32::MAX {
+                            let _ = self.bucket_try_enqueue_new(nb, nd);
+                        } else {
+                            self.bucket_decrease_key(nb, prev_d, nd);
+                        }
+                    }
+                }
+
+                // 4 Diagonal neighbors (cost = 14 * cell_cost) with strict corner-cutting guard
+                let diag_specs: [(isize, isize); 4] = [(1, 1), (-1, 1), (-1, -1), (1, -1)];
+                let _ = CARD_OFFS;
+                for (dx, dz) in diag_specs {
+                    let adj_x = (c as isize + dx) as usize;
+                    let adj_z = (c as isize + dz * wi) as usize;
+                    if cost[adj_x] == NAV_WALL || cost[adj_z] == NAV_WALL {
+                        continue;
+                    }
+                    let nb = (c as isize + dz * wi + dx) as usize;
+                    let cv = cost[nb];
+                    if cv == NAV_WALL {
+                        continue;
+                    }
+                    let nd = d + DIAG_W * (cv as i32).max(1);
+                    let prev_d = self.integ32[nb];
+                    if nd < prev_d {
+                        if prev_d == i32::MAX {
+                            let _ = self.bucket_try_enqueue_new(nb, nd);
+                        } else {
+                            self.bucket_decrease_key(nb, prev_d, nd);
+                        }
                     }
                 }
             }
+
+            self.jobs[slot].expanded_so_far =
+                self.jobs[slot].expanded_so_far.saturating_add(expanded);
         }
 
-        self.jobs[slot].expanded_so_far = self.jobs[slot].expanded_so_far.saturating_add(expanded);
-
-        if self.ring_head == self.ring_tail {
-            // BFS complete -> generate flow field into back buffer with `u16x8` SIMD and O(1) swap!
-            let back_idx = self.back_flow_idx as usize;
-            {
+        let mut flow_generated = 0u32;
+        if self.queued_count == 0 {
+            if self.flowgen_row == 0 {
+                self.flowgen_row = 1;
+                let back_idx = self.back_flow_idx as usize;
                 let back_flow = &mut self.flow_bufs[back_idx][..cells];
                 back_flow[..w].fill(NAV_WALL);
                 back_flow[(h - 1) * w..h * w].fill(NAV_WALL);
-                for iz in 1..(h - 1) {
-                    nav_flowgen_row_simd_u16x8(cost, &self.integ[..cells], back_flow, w, iz);
+            }
+
+            // Slice flowgen (`64` rows/tick) on dedicated flowgen ticks (`expanded == 0`) so
+            // no single tick pays both a full Dijkstra wave and a full 65k flowgen pass.
+            if expanded == 0 {
+                let end_row = (self.flowgen_row + flowgen_rows).min(h - 1);
+                let back_idx = self.back_flow_idx as usize;
+                let back_flow = &mut self.flow_bufs[back_idx][..cells];
+                for iz in self.flowgen_row..end_row {
+                    nav_flowgen_row_simd_i32x4(cost, &self.integ32[..cells], back_flow, w, iz);
                     back_flow[iz * w] = NAV_WALL;
                     back_flow[iz * w + (w - 1)] = NAV_WALL;
                 }
+                let rows_done = end_row.saturating_sub(self.flowgen_row);
+                flow_generated = (rows_done * (w - 2)) as u32;
+                self.flowgen_row = end_row;
             }
 
-            core::mem::swap(&mut self.slot_flow_idx[slot], &mut self.back_flow_idx);
+            if self.flowgen_row >= h - 1 {
+                core::mem::swap(&mut self.slot_flow_idx[slot], &mut self.back_flow_idx);
 
-            self.jobs[slot].building = false;
-            self.jobs[slot].ready = true;
-            self.jobs[slot].slices_remaining = 0;
-            self.jobs[slot].built_grid_hash = grid.grid_hash;
-            self.current_build_slot = None;
-
-            (expanded, ((w - 2) * (h - 2)) as u32)
-        } else {
-            let rem_est = (cells as u32).saturating_sub(self.jobs[slot].expanded_so_far);
-            self.jobs[slot].slices_remaining = rem_est.div_ceil(NAV_SLICE_CELLS).max(1);
-            (expanded, 0)
+                self.jobs[slot].building = false;
+                self.jobs[slot].ready = !self.jobs[slot].unreachable_goal;
+                self.jobs[slot].slices_remaining = 0;
+                self.jobs[slot].built_grid_hash = grid.grid_hash;
+                self.current_build_slot = None;
+                self.flowgen_row = 0;
+                return (expanded, flow_generated);
+            }
         }
+
+        let rem_cells = (cells as u32).saturating_sub(self.jobs[slot].expanded_so_far);
+        let dijk_slices = if self.queued_count > 0 {
+            rem_cells.div_ceil(slice_cells).max(1)
+        } else {
+            0
+        };
+        let rem_rows = if self.flowgen_row == 0 {
+            h - 2
+        } else {
+            (h - 1).saturating_sub(self.flowgen_row)
+        };
+        let flow_slices = rem_rows.div_ceil(flowgen_rows).max(1) as u32;
+        self.jobs[slot].slices_remaining = dijk_slices + flow_slices;
+        (expanded, flow_generated)
     }
 
     /// Synchronously finishes rebuilding any active/pending slots until `has_pending_work() == false`.
     pub fn build_all_sync(&mut self, grid: &NavGrid) {
-        let mut safety = (NAV_MAX_SLOTS * 32) + 8;
+        let mut safety = (NAV_MAX_SLOTS * 256) + 16;
         while self.has_pending_work() && safety > 0 {
             self.step_build_slice(grid);
             safety -= 1;
+        }
+    }
+
+    /// Scalar flow field reference matching `nav_flowgen_row_simd_i32x4` bit-for-bit.
+    pub fn generate_flow_scalar_ref_i32(
+        cost: &[u8],
+        integ: &[i32],
+        flow_out: &mut [u8],
+        w: usize,
+        h: usize,
+    ) {
+        const DIRS: [(isize, isize); 8] = [
+            (1, 0),
+            (1, 1),
+            (0, 1),
+            (-1, 1),
+            (-1, 0),
+            (-1, -1),
+            (0, -1),
+            (1, -1),
+        ];
+        if w < 3 || h < 3 {
+            return;
+        }
+        flow_out[..w].fill(NAV_WALL);
+        flow_out[(h - 1) * w..h * w].fill(NAV_WALL);
+        let wi = w as isize;
+        for iz in 1..(h - 1) {
+            flow_out[iz * w] = NAV_WALL;
+            flow_out[iz * w + (w - 1)] = NAV_WALL;
+            for ix in 1..(w - 1) {
+                let c = iz * w + ix;
+                if cost[c] == NAV_WALL {
+                    flow_out[c] = NAV_WALL;
+                } else if integ[c] == i32::MAX {
+                    flow_out[c] = NAV_UNREACHED;
+                } else {
+                    let mut best = integ[c];
+                    let mut bd = NAV_AT_GOAL;
+                    for (k, &(dx, dz)) in DIRS.iter().enumerate() {
+                        if dx != 0 && dz != 0 {
+                            let a = (c as isize + dx) as usize;
+                            let b = (c as isize + dz * wi) as usize;
+                            if cost[a] == NAV_WALL || cost[b] == NAV_WALL {
+                                continue;
+                            }
+                        }
+                        let nb = (c as isize + dz * wi + dx) as usize;
+                        if integ[nb] < best {
+                            best = integ[nb];
+                            bd = k as u8;
+                        }
+                    }
+                    flow_out[c] = bd;
+                }
+            }
         }
     }
 

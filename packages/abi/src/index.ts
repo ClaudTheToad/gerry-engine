@@ -12,6 +12,8 @@ export const SimFeatureId = {
   Nav: 4,
   Slice: 5,
   Hero: 6,
+  Ai: 7,
+  DebugDraw: 8,
 } as const;
 
 export const SIM_FEATURE_TABLE_MAX_ENTRIES = 16 as const;
@@ -474,6 +476,7 @@ export const WORLD_FLAG_BUILTIN_FIRE = 0x00000004 as const;
 export const WORLD_FLAG_BUILTIN_SLICE = 0x00000008 as const;
 export const WORLD_FLAG_BUILTIN_HORDE = 0x00000010 as const;
 export const WORLD_FLAG_NAV_ENABLED = 0x00000020 as const;
+export const WORLD_FLAG_AI_ENABLED = 0x00000040 as const;
 
 export const SPAWN_FLAG_RENDERABLE = 0x0001 as const;
 export const SPAWN_FLAG_COLLISION_EVENTS = 0x0002 as const;
@@ -490,12 +493,46 @@ export const DynamicShapeKind = {
 export const COHORT_FLAG_ANIMATED = 0x00000001 as const;
 export const COHORT_FLAG_NO_SHADOW = 0x00000002 as const;
 
+/** `CohortArchetype._reserved` AI binding word layout (`0` = no AI binding). */
+export const COHORT_AI_FLAG_ENABLED = 0x00000001 as const;
+export const COHORT_AI_FLAG_TARGETABLE = 0x00000002 as const;
+export const COHORT_AI_FLAG_NAV = 0x00000004 as const;
+export const COHORT_AI_BRAIN_SHIFT = 8 as const;
+export const COHORT_AI_BRAIN_MASK = 0x0000ff00 as const;
+export const COHORT_AI_FACTION_SHIFT = 16 as const;
+export const COHORT_AI_FACTION_MASK = 0x003f0000 as const;
+export const COHORT_AI_ARCHETYPE_SHIFT = 24 as const;
+export const COHORT_AI_ARCHETYPE_MASK = 0x3f000000 as const;
+export const COHORT_AI_LOD_SHIFT = 30 as const;
+export const COHORT_AI_LOD_MASK = 0xc0000000 as const;
+export const COHORT_ARCHETYPE_AI_WORD_BYTE_OFFSET = 12 as const;
+
+/** Packs a `CohortArchetype._reserved` AI binding word (mirrors Rust `pack_cohort_ai_word`). */
+export function packCohortAiWord(
+  flags: number,
+  brain: number,
+  faction: number,
+  archetype: number,
+  lod: number,
+): number {
+  return (
+    ((flags & 0xff) |
+      ((brain << COHORT_AI_BRAIN_SHIFT) & COHORT_AI_BRAIN_MASK) |
+      ((faction << COHORT_AI_FACTION_SHIFT) & COHORT_AI_FACTION_MASK) |
+      ((archetype << COHORT_AI_ARCHETYPE_SHIFT) & COHORT_AI_ARCHETYPE_MASK) |
+      ((lod << COHORT_AI_LOD_SHIFT) & COHORT_AI_LOD_MASK)) >>>
+    0
+  );
+}
+
 export const GAME_OP_RANGE_API_MIN = 0 as const;
 export const GAME_OP_RANGE_API_MAX = 63 as const;
 export const GAME_OP_RANGE_SLICE_MIN = 64 as const;
 export const GAME_OP_RANGE_SLICE_MAX = 127 as const;
 export const GAME_OP_RANGE_NAV_MIN = 128 as const;
 export const GAME_OP_RANGE_NAV_MAX = 191 as const;
+export const GAME_OP_RANGE_AI_MIN = 136 as const;
+export const GAME_OP_RANGE_AI_MAX = 159 as const;
 export const GAME_OP_RANGE_SCENE_MIN = 192 as const;
 export const GAME_OP_RANGE_SCENE_MAX = 223 as const;
 
@@ -514,6 +551,7 @@ export const GameOpcode = {
   SetCameraMode: 11,
   SetEntityFlags: 12,
   SetGravity: 13,
+  SetAnimClip: 14,
   SliceBreachDoor: 64,
   SliceRestart: 65,
   NavConfigure: 128,
@@ -524,6 +562,17 @@ export const GameOpcode = {
   NavStampCircle: 133,
   NavUnstamp: 134,
   NavSetAvoidance: 135,
+  AiConfigure: 136,
+  AiAgentSet: 137,
+  AiAgentRemove: 138,
+  AiFactionRelation: 139,
+  AiSetTarget: 140,
+  AiMarkTargetable: 141,
+  AiEmitNoise: 142,
+  AiTacticalQuery: 143,
+  AiSetDebugMask: 144,
+  AiDefSet: 145,
+  AiSetLodTier: 146,
   SceneGroupSet: 192,
 } as const;
 
@@ -533,6 +582,8 @@ export const GAME_EVENT_RANGE_SLICE_MIN = 64 as const;
 export const GAME_EVENT_RANGE_SLICE_MAX = 127 as const;
 export const GAME_EVENT_RANGE_ANIM_MIN = 128 as const;
 export const GAME_EVENT_RANGE_ANIM_MAX = 159 as const;
+export const GAME_EVENT_RANGE_AI_MIN = 160 as const;
+export const GAME_EVENT_RANGE_AI_MAX = 191 as const;
 
 export const GameEventKind = {
   None: 0,
@@ -550,6 +601,14 @@ export const GameEventKind = {
   SliceLose: 70,
   SliceSoundCaption: 71,
   AnimClipMarker: 128,
+  AiTargetAcquired: 160,
+  AiTargetLost: 161,
+  AiStateChanged: 162,
+  AiAttackStarted: 163,
+  AiDamaged: 164,
+  AiKilled: 165,
+  AiNoiseHeard: 166,
+  AiTacticalResult: 167,
 } as const;
 
 export const GAME_COMMAND_BYTES = 32 as const;
@@ -654,6 +713,18 @@ export const WORLD_CONFIG_BYTE_OFFSETS = {
   sceneHashHi: 84,
   animCohortCount: 88,
   animChunkBase: 92,
+} as const;
+
+/** `WorldConfig._reserved` deterministic AI/nav work-unit budget override words (`0` = preset). */
+export const WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS = {
+  qualityTier: 96,
+  aiThinkPerTick: 100,
+  losRaysPerTick: 104,
+  navSliceCells: 108,
+  astarExpansionsPerTick: 112,
+  avoidMaxNear: 116,
+  aiMaxAgents: 120,
+  aiDebugMask: 124,
 } as const;
 
 export const DYNAMIC_SHAPE_SPEC_BYTES = 32 as const;
@@ -900,6 +971,16 @@ export const RENDER_HERO_TABLE_BYTE_OFFSETS = {
 export const NAV_INFO_MAGIC = 0x3156414e as const;
 export const NAV_MAX_CELLS = 65536 as const;
 export const NAV_MAX_SLOTS = 4 as const;
+export const NAV_MAX_DYNAMIC_GOALS = 32 as const;
+
+/** `NavInfo.flags` bit layout (bits 0..4 slot ready, 4..8 slot building, 8.. status). */
+export const NAV_INFO_FLAG_SLOT_READY_MASK = 0x0000000f as const;
+export const NAV_INFO_FLAG_SLOT_BUILDING_SHIFT = 4 as const;
+export const NAV_INFO_FLAG_SLOT_BUILDING_MASK = 0x000000f0 as const;
+export const NAV_INFO_FLAG_RING_OVERFLOW = 0x00000100 as const;
+export const NAV_INFO_FLAG_UNREACHABLE_GOAL = 0x00000200 as const;
+export const NAV_INFO_FLAG_QUEUE_DROPPED = 0x00000400 as const;
+export const NAV_INFO_FLAG_TILED_CACHE = 0x00000800 as const;
 
 export const NAV_DIR_E = 0 as const;
 export const NAV_DIR_SE = 1 as const;
@@ -957,6 +1038,12 @@ export const NAV_STATS_BYTE_OFFSETS = {
   hashCandidates: 28,
   arenaPeakBytes: 32,
   tick: 36,
+} as const;
+
+/** `NavStats._reserved` extension telemetry words (`NavTelemetryExt`). */
+export const NAV_STATS_EXT_BYTE_OFFSETS = {
+  ringOverflowDropped: 40,
+  cmdQueueDropped: 44,
 } as const;
 
 // ============================================================================
@@ -1042,3 +1129,272 @@ export function supportsWasmRelaxedSimd(): boolean {
     return false;
   }
 }
+
+// ============================================================================
+// 10. AI DIRECTOR, BUDGET, TELEMETRY, DEBUG-DRAW & FLIGHT RECORDER ABI (`AiInfo`, `DebugDrawBuffer`)
+// ============================================================================
+export const AI_ABI_VERSION_MAJOR = 1 as const;
+export const AI_ABI_VERSION_MINOR = 0 as const;
+export const AI_ABI_VERSION = 0x00010000 as const;
+export const AI_INFO_MAGIC = 0x31494941 as const;
+export const AI_DEBUG_MAGIC = 0x31474244 as const;
+
+/** Deterministic device quality tiers (Mobile = Pixel 6 class, Ultra = Ryzen 9 9950X3D class). */
+export const AiQualityTier = {
+  Auto: 0,
+  Mobile: 1,
+  Balanced: 2,
+  Desktop: 3,
+  Ultra: 4,
+} as const;
+
+export const AI_MAX_FACTIONS = 64 as const;
+export const AI_MAX_ARCHETYPES = 64 as const;
+export const AI_MAX_AGENTS = 51200 as const;
+export const AI_AVOID_MAX_NEAR_CAP = 4096 as const;
+export const AI_AVOID_K_CAND_CAP = 24 as const;
+export const AI_NAV_SLICE_CELLS_MIN = 256 as const;
+export const AI_NAV_SLICE_CELLS_MAX = 65536 as const;
+export const AI_LOD_TIER_COUNT = 4 as const;
+export const AI_LOD_AUTO = 0x00ff as const;
+export const AI_FLIGHT_RECORD_CAPACITY = 1024 as const;
+export const DEBUG_DRAW_MAX_PRIMITIVES = 4096 as const;
+
+export const AiBrainKind = {
+  None: 0,
+  CrowdFsm: 1,
+  Fsm: 2,
+  Utility: 3,
+  BehaviorTree: 4,
+} as const;
+
+export const AiLodTier = {
+  Full: 0,
+  Reduced: 1,
+  Crowd: 2,
+  Dormant: 3,
+} as const;
+
+export const AiRelation = {
+  Neutral: 0,
+  Hostile: 1,
+  Friendly: 2,
+} as const;
+
+export const AiTacticalQueryKind = {
+  Cover: 1,
+  Flank: 2,
+  Retreat: 3,
+  Ambush: 4,
+} as const;
+
+export const AiDefField = {
+  BrainKind: 0,
+  MoveSpeed: 1,
+  SightRange: 2,
+  SightFovCos: 3,
+  HearingRange: 4,
+  AttackRange: 5,
+  AttackCooldownTicks: 6,
+  MaxHp: 7,
+  PreferredRange: 8,
+  Flags: 9,
+} as const;
+export const AI_DEF_FIELD_COUNT = 10 as const;
+
+/** `GAME_OP_AI_CONFIGURE` `aux16` budget word indices (`AiBudgetConfig` u32 words). */
+export const AiBudgetWord = {
+  QualityTier: 0,
+  LosRaysPerTick: 1,
+  AiThinkPerTick: 2,
+  AstarExpansionsPerTick: 3,
+  NavSliceCells: 4,
+  AvoidMaxNear: 5,
+  AvoidKCand: 6,
+  MaxAgents: 7,
+  NoiseEventsPerTick: 8,
+  AttackTokens: 9,
+  LodFullRadiusM: 10,
+  LodReducedRadiusM: 11,
+  LodCrowdRadiusM: 12,
+  LodPeriodTicks: 13,
+  DebugMask: 14,
+} as const;
+export const AI_BUDGET_WORD_COUNT = 15 as const;
+export const AI_CONFIGURE_APPLY_PRESET = 0xffff as const;
+
+export const AI_AGENT_WORD_BRAIN_SHIFT = 0 as const;
+export const AI_AGENT_WORD_FACTION_SHIFT = 8 as const;
+export const AI_AGENT_WORD_LOD_SHIFT = 16 as const;
+export const AI_AGENT_WORD_FLAGS_SHIFT = 24 as const;
+export const AI_AGENT_FLAG_TARGETABLE = 0x01 as const;
+export const AI_AGENT_FLAG_NAV = 0x02 as const;
+export const AI_AGENT_FLAG_USES_ATTACK_TOKENS = 0x04 as const;
+export const AI_AGENT_FLAG_ALERTS_SQUAD = 0x08 as const;
+
+/** Packs the `GAME_OP_AI_AGENT_SET` `arg0` agent word (mirrors Rust `pack_ai_agent_word`). */
+export function packAiAgentWord(brain: number, faction: number, lod: number, flags: number): number {
+  return (
+    (((brain & 0xff) << AI_AGENT_WORD_BRAIN_SHIFT) |
+      ((faction & 0x3f) << AI_AGENT_WORD_FACTION_SHIFT) |
+      ((lod & 0xff) << AI_AGENT_WORD_LOD_SHIFT) |
+      ((flags & 0xff) << AI_AGENT_WORD_FLAGS_SHIFT)) >>>
+    0
+  );
+}
+
+export const AI_INFO_FLAG_ENABLED = 0x00000001 as const;
+export const AI_INFO_FLAG_DEBUG_DRAW = 0x00000002 as const;
+export const AI_INFO_FLAG_FLIGHT_RECORDER = 0x00000004 as const;
+export const AI_INFO_FLAG_BUDGET_SATURATED = 0x00000008 as const;
+
+export const DEBUG_MASK_NONE = 0x00000000 as const;
+export const DEBUG_MASK_PERCEPTION = 0x00000001 as const;
+export const DEBUG_MASK_LOS = 0x00000002 as const;
+export const DEBUG_MASK_NAV_PATH = 0x00000004 as const;
+export const DEBUG_MASK_FLOW_FIELD = 0x00000008 as const;
+export const DEBUG_MASK_AVOIDANCE = 0x00000010 as const;
+export const DEBUG_MASK_TARGETS = 0x00000020 as const;
+export const DEBUG_MASK_BRAIN_STATE = 0x00000040 as const;
+export const DEBUG_MASK_NOISE = 0x00000080 as const;
+export const DEBUG_MASK_TACTICAL = 0x00000100 as const;
+export const DEBUG_MASK_LOD = 0x00000200 as const;
+export const DEBUG_MASK_ATTACK_TOKENS = 0x00000400 as const;
+export const DEBUG_MASK_ALL = 0x000007ff as const;
+
+export const DebugPrimitiveKind = {
+  None: 0,
+  Line: 1,
+  Sphere: 2,
+  Aabb: 3,
+  Arrow: 4,
+  Point: 5,
+  Circle: 6,
+} as const;
+export const DEBUG_PRIM_FLAG_NO_DEPTH = 0x01 as const;
+export const DEBUG_PRIM_FLAG_PERSIST = 0x02 as const;
+
+export const AiFlightRecordKind = {
+  None: 0,
+  StateChange: 1,
+  TargetAcquired: 2,
+  TargetLost: 3,
+  Attack: 4,
+  Damaged: 5,
+  Noise: 6,
+  BudgetDeferred: 7,
+  Tactical: 8,
+} as const;
+
+/** `GameCommand` byte offsets of payload arm G (`AiPayload`, opcodes `136..=159`). */
+export const AI_COMMAND_BYTE_OFFSETS = {
+  pos: 8,
+  scalar: 20,
+  arg0: 24,
+  arg1: 28,
+} as const;
+
+export const AI_BUDGET_CONFIG_BYTES = 64 as const;
+export const AI_BUDGET_CONFIG_ALIGN = 16 as const;
+export const AI_BUDGET_CONFIG_BYTE_OFFSETS = {
+  qualityTier: 0,
+  losRaysPerTick: 4,
+  aiThinkPerTick: 8,
+  astarExpansionsPerTick: 12,
+  navSliceCells: 16,
+  avoidMaxNear: 20,
+  avoidKCand: 24,
+  maxAgents: 28,
+  noiseEventsPerTick: 32,
+  attackTokens: 36,
+  lodFullRadiusM: 40,
+  lodReducedRadiusM: 44,
+  lodCrowdRadiusM: 48,
+  lodPeriodTicks: 52,
+  debugMask: 56,
+} as const;
+
+/** Deterministic integer work-unit presets generated from Rust `AiBudgetConfig::{mobile,balanced,desktop,ultra}()`. */
+export const AI_BUDGET_PRESETS = {
+  Mobile: { qualityTier: 1, losRaysPerTick: 48, aiThinkPerTick: 256, astarExpansionsPerTick: 1024, navSliceCells: 2048, avoidMaxNear: 512, avoidKCand: 12, maxAgents: 2048, noiseEventsPerTick: 16, attackTokens: 4, lodFullRadiusM: 18, lodReducedRadiusM: 40, lodCrowdRadiusM: 80, lodPeriodTicks: [2, 8, 16, 64], debugMask: 0 },
+  Balanced: { qualityTier: 2, losRaysPerTick: 128, aiThinkPerTick: 1024, astarExpansionsPerTick: 4096, navSliceCells: 4096, avoidMaxNear: 2048, avoidKCand: 16, maxAgents: 8192, noiseEventsPerTick: 32, attackTokens: 6, lodFullRadiusM: 24, lodReducedRadiusM: 56, lodCrowdRadiusM: 110, lodPeriodTicks: [1, 4, 8, 32], debugMask: 0 },
+  Desktop: { qualityTier: 3, losRaysPerTick: 256, aiThinkPerTick: 4096, astarExpansionsPerTick: 8192, navSliceCells: 4096, avoidMaxNear: 4096, avoidKCand: 24, maxAgents: 32768, noiseEventsPerTick: 64, attackTokens: 8, lodFullRadiusM: 32, lodReducedRadiusM: 72, lodCrowdRadiusM: 140, lodPeriodTicks: [1, 2, 8, 32], debugMask: 0 },
+  Ultra: { qualityTier: 4, losRaysPerTick: 1024, aiThinkPerTick: 16384, astarExpansionsPerTick: 32768, navSliceCells: 8192, avoidMaxNear: 4096, avoidKCand: 24, maxAgents: 51200, noiseEventsPerTick: 128, attackTokens: 12, lodFullRadiusM: 48, lodReducedRadiusM: 96, lodCrowdRadiusM: 180, lodPeriodTicks: [1, 2, 4, 16], debugMask: 0 },
+} as const;
+
+export const AI_STATS_BYTES = 64 as const;
+export const AI_STATS_ALIGN = 16 as const;
+export const AI_STATS_BYTE_OFFSETS = {
+  activeAgents: 0,
+  targetableEntities: 4,
+  thinksThisTick: 8,
+  losRaysThisTick: 12,
+  noiseEventsThisTick: 16,
+  astarExpansionsThisTick: 20,
+  attackTokensActive: 24,
+  tick: 28,
+  lodCounts: 32,
+  flightRecordCursor: 48,
+  debugPrimitivesWritten: 52,
+  thinksDeferred: 56,
+} as const;
+
+export const AI_INFO_BYTES = 160 as const;
+export const AI_INFO_ALIGN = 16 as const;
+export const AI_INFO_BYTE_OFFSETS = {
+  magic: 0,
+  version: 4,
+  flags: 8,
+  agentCapacity: 12,
+  factionCount: 16,
+  archetypeCount: 20,
+  debugMask: 24,
+  flightRecordCapacity: 28,
+  budget: 32,
+  stats: 96,
+} as const;
+
+export const DEBUG_DRAW_PRIMITIVE_BYTES = 32 as const;
+export const DEBUG_DRAW_PRIMITIVE_ALIGN = 16 as const;
+export const DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS = {
+  kind: 0,
+  flags: 1,
+  category: 2,
+  colorRgba8: 4,
+  p0: 8,
+  p1: 20,
+} as const;
+
+export const DEBUG_DRAW_BUFFER_HEADER_BYTES = 64 as const;
+export const DEBUG_DRAW_BUFFER_HEADER_ALIGN = 64 as const;
+export const DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS = {
+  magic: 0,
+  version: 4,
+  capacity: 8,
+  count: 12,
+  dropped: 16,
+  categoryMask: 20,
+  frameEpoch: 24,
+  tick: 28,
+} as const;
+
+export const DEBUG_DRAW_BUFFER_BYTES = 131136 as const;
+export const DEBUG_DRAW_BUFFER_ALIGN = 64 as const;
+export const DEBUG_DRAW_BUFFER_BYTE_OFFSETS = {
+  header: 0,
+  prims: 64,
+} as const;
+
+export const AI_FLIGHT_RECORD_BYTES = 32 as const;
+export const AI_FLIGHT_RECORD_ALIGN = 16 as const;
+export const AI_FLIGHT_RECORD_BYTE_OFFSETS = {
+  tick: 0,
+  entity: 4,
+  kind: 8,
+  brainKind: 9,
+  fromState: 10,
+  toState: 11,
+  target: 12,
+  pos: 16,
+  value: 28,
+} as const;

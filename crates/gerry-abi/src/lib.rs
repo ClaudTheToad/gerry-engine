@@ -13,6 +13,7 @@ compile_error!("Gerry Engine ABI requires little-endian memory layout");
 
 use bytemuck::{Pod, Zeroable};
 
+pub mod ai;
 pub mod audio;
 pub mod collision;
 pub mod game;
@@ -21,6 +22,7 @@ pub mod nav;
 pub mod render;
 pub mod slice_state;
 
+pub use ai::*;
 pub use audio::*;
 pub use collision::*;
 pub use game::*;
@@ -43,6 +45,10 @@ pub const FEATURE_ANIM: u32 = 3;
 pub const FEATURE_NAV: u32 = 4;
 pub const FEATURE_SLICE: u32 = 5;
 pub const FEATURE_HERO: u32 = 6;
+/// AI director descriptor (`AiInfo`, version `AI_ABI_VERSION`).
+pub const FEATURE_AI: u32 = 7;
+/// AI/nav debug-draw primitive ring (`DebugDrawBuffer`, version `AI_ABI_VERSION`).
+pub const FEATURE_DEBUG_DRAW: u32 = 8;
 
 /// Maximum number of entries in `gerry-sim`'s static feature table.
 pub const SIM_FEATURE_TABLE_MAX_ENTRIES: usize = 16;

@@ -12,6 +12,30 @@ pub const NAV_INFO_MAGIC: u32 = 0x3156_414E;
 pub const NAV_MAX_CELLS: usize = 65_536;
 /// Maximum concurrent navigation goal slots (`4`).
 pub const NAV_MAX_SLOTS: usize = 4;
+/// Maximum cached dynamic squad/agent goals in the tiled flow-field LRU cache (`32`).
+pub const NAV_MAX_DYNAMIC_GOALS: usize = 32;
+
+// `NavInfo::flags` bit layout (additive; struct size unchanged at 48 B).
+/// Bits `0..4`: per-slot "flow field ready" mask (bit `s` = slot `s` has a completed flow build).
+pub const NAV_INFO_FLAG_SLOT_READY_MASK: u32 = 0x0000_000F;
+/// Shift of the per-slot "rebuild in progress" mask.
+pub const NAV_INFO_FLAG_SLOT_BUILDING_SHIFT: u32 = 4;
+/// Bits `4..8`: per-slot "rebuild in progress" mask.
+pub const NAV_INFO_FLAG_SLOT_BUILDING_MASK: u32 = 0x0000_00F0;
+/// Bit 8: the BFS/Dijkstra frontier ring overflowed at least once (see `NavStats` ext word 0).
+pub const NAV_INFO_FLAG_RING_OVERFLOW: u32 = 1 << 8;
+/// Bit 9: at least one active goal could not be snapped to a passable cell.
+pub const NAV_INFO_FLAG_UNREACHABLE_GOAL: u32 = 1 << 9;
+/// Bit 10: at least one queued nav command was dropped (see `NavStats` ext word 1).
+pub const NAV_INFO_FLAG_QUEUE_DROPPED: u32 = 1 << 10;
+/// Bit 11: tiled sector flow-field cache (`nav::tiles`) is active.
+pub const NAV_INFO_FLAG_TILED_CACHE: u32 = 1 << 11;
+
+// `NavStats::_reserved` extension word indices (`NavTelemetryExt`, byte offset `40 + 4 * index`).
+/// Cumulative frontier cells dropped due to ring overflow.
+pub const NAV_STATS_EXT_RING_OVERFLOW_DROPPED: usize = 0;
+/// Cumulative nav commands dropped by the pre-init / runtime command queue.
+pub const NAV_STATS_EXT_CMD_QUEUE_DROPPED: usize = 1;
 
 // Flow direction cell values (`0..=7` clockwise from +X East, plus sentinel states).
 pub const NAV_DIR_E: u8 = 0;
@@ -99,6 +123,29 @@ impl NavInfo {
     }
 }
 
+impl NavInfo {
+    /// Per-slot ready mask (`flags & NAV_INFO_FLAG_SLOT_READY_MASK`).
+    #[inline]
+    pub const fn slot_ready_mask(&self) -> u32 {
+        self.flags & NAV_INFO_FLAG_SLOT_READY_MASK
+    }
+
+    /// Per-slot building mask (`(flags & NAV_INFO_FLAG_SLOT_BUILDING_MASK) >> 4`).
+    #[inline]
+    pub const fn slot_building_mask(&self) -> u32 {
+        (self.flags & NAV_INFO_FLAG_SLOT_BUILDING_MASK) >> NAV_INFO_FLAG_SLOT_BUILDING_SHIFT
+    }
+
+    /// Packs per-slot ready/building masks and status bits into a `NavInfo::flags` word.
+    #[inline]
+    pub const fn pack_flags(ready_mask: u32, building_mask: u32, status_bits: u32) -> u32 {
+        (ready_mask & NAV_INFO_FLAG_SLOT_READY_MASK)
+            | ((building_mask << NAV_INFO_FLAG_SLOT_BUILDING_SHIFT)
+                & NAV_INFO_FLAG_SLOT_BUILDING_MASK)
+            | (status_bits & !(NAV_INFO_FLAG_SLOT_READY_MASK | NAV_INFO_FLAG_SLOT_BUILDING_MASK))
+    }
+}
+
 impl Default for NavInfo {
     #[inline]
     fn default() -> Self {
@@ -147,6 +194,29 @@ impl NavStats {
             tick: 0,
             _reserved: [0; 2],
         }
+    }
+}
+
+/// Typed accessors over the `NavStats::_reserved` extension words (`NavTelemetryExt`).
+impl NavStats {
+    /// Cumulative frontier cells dropped due to ring overflow (ext word 0).
+    #[inline]
+    pub const fn ring_overflow_dropped(&self) -> u32 {
+        self._reserved[NAV_STATS_EXT_RING_OVERFLOW_DROPPED]
+    }
+    #[inline]
+    pub fn set_ring_overflow_dropped(&mut self, v: u32) {
+        self._reserved[NAV_STATS_EXT_RING_OVERFLOW_DROPPED] = v;
+    }
+
+    /// Cumulative nav commands dropped by the command queue (ext word 1).
+    #[inline]
+    pub const fn cmd_queue_dropped(&self) -> u32 {
+        self._reserved[NAV_STATS_EXT_CMD_QUEUE_DROPPED]
+    }
+    #[inline]
+    pub fn set_cmd_queue_dropped(&mut self, v: u32) {
+        self._reserved[NAV_STATS_EXT_CMD_QUEUE_DROPPED] = v;
     }
 }
 

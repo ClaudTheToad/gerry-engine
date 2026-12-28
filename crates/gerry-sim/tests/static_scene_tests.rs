@@ -816,3 +816,476 @@ fn body_pool_and_collision_events_round_trip() {
     backend.step_and_sync_awake(1.0 / 60.0, &mut aosoa);
     assert_eq!(backend.awake_body_count(), 0);
 }
+
+// ============================================================================
+// Fast Generic Static Raycasts (`raycast_closest` / `raycast_any` / `segment_blocked`)
+// ============================================================================
+
+fn lcg_unit(state: &mut u64) -> f32 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    ((*state >> 40) as u32 as f32) * (1.0 / (1u32 << 24) as f32)
+}
+
+/// Brute-force reference over every enabled shape's world AABB (exact for the all-box default arena).
+fn brute_force_closest_aabb(
+    scene: &StaticScene,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+    flags_mask: u16,
+    exclude_group: u16,
+) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for (idx, s) in scene.shapes().iter().enumerate() {
+        if !scene.is_shape_enabled(idx) || (s.flags & flags_mask) == 0 {
+            continue;
+        }
+        if exclude_group != 0 && s.group_id == exclude_group {
+            continue;
+        }
+        if let Some(t) =
+            gerry_sim::physics::ray_intersect_aabb_3d(origin, dir, s.aabb_min, s.aabb_max, max_dist)
+        {
+            best = Some(best.map_or(t, |b: f32| b.min(t)));
+        }
+    }
+    best
+}
+
+fn seg_dir_and_len(a: [f32; 3], b: [f32; 3]) -> ([f32; 3], f32) {
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let inv = 1.0 / dist;
+    ([d[0] * inv, d[1] * inv, d[2] * inv], dist)
+}
+
+#[test]
+fn raycast_any_closest_and_segment_parity_vs_brute_force_on_default_arena() {
+    let boxes = build_static_scene_boxes();
+    let scene = StaticScene::from_default_boxes(&boxes);
+    let mut rng = 0x1234_5678_9ABC_DEF0u64;
+    let (mut hits, mut misses) = (0u32, 0u32);
+
+    for _ in 0..4000 {
+        let origin = [
+            (lcg_unit(&mut rng) * 2.0 - 1.0) * 80.0,
+            0.2 + lcg_unit(&mut rng) * 14.0,
+            (lcg_unit(&mut rng) * 2.0 - 1.0) * 80.0,
+        ];
+        let raw = [
+            lcg_unit(&mut rng) * 2.0 - 1.0,
+            (lcg_unit(&mut rng) * 2.0 - 1.0) * 0.35,
+            lcg_unit(&mut rng) * 2.0 - 1.0,
+        ];
+        let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+        if len < 1.0e-3 {
+            continue;
+        }
+        let dir = [raw[0] / len, raw[1] / len, raw[2] / len];
+        let max_dist = 5.0 + lcg_unit(&mut rng) * 120.0;
+
+        let closest = scene.raycast_closest(origin, dir, max_dist, GCOL_SHAPE_FLAG_PHYS, 0);
+        let any = scene.raycast_any(origin, dir, max_dist, GCOL_SHAPE_FLAG_PHYS, 0);
+        assert_eq!(
+            any,
+            closest.is_some(),
+            "raycast_any must equal raycast_closest().is_some() (o={origin:?}, d={dir:?})"
+        );
+
+        let bf = brute_force_closest_aabb(&scene, origin, dir, max_dist, GCOL_SHAPE_FLAG_PHYS, 0);
+        match (bf, closest) {
+            (Some(t_bf), Some((leaf, t))) => {
+                hits += 1;
+                assert!(
+                    (t - t_bf).abs() < 1.0e-4,
+                    "closest toi {t} != brute force {t_bf} (o={origin:?}, d={dir:?})"
+                );
+                let s = &scene.shapes()[leaf as usize];
+                let t_leaf = gerry_sim::physics::ray_intersect_aabb_3d(
+                    origin, dir, s.aabb_min, s.aabb_max, max_dist,
+                )
+                .expect("reported leaf must intersect");
+                assert!((t_leaf - t).abs() < 1.0e-4);
+            }
+            (None, None) => misses += 1,
+            // BVH best-first uses strict `toi < max_dist`; only an exact-boundary hit may differ.
+            (Some(t_bf), None) => assert!(
+                (t_bf - max_dist).abs() < 1.0e-3,
+                "missed hit at {t_bf} < {max_dist} (o={origin:?}, d={dir:?})"
+            ),
+            (None, Some(hit)) => panic!("phantom hit {hit:?} (o={origin:?}, d={dir:?})"),
+        }
+
+        // Segment parity with identical direction/length arithmetic.
+        let end = [
+            origin[0] + dir[0] * max_dist,
+            origin[1] + dir[1] * max_dist,
+            origin[2] + dir[2] * max_dist,
+        ];
+        let (sd, sl) = seg_dir_and_len(origin, end);
+        assert_eq!(
+            scene.segment_blocked(origin, end, GCOL_SHAPE_FLAG_PHYS, 0),
+            scene
+                .raycast_closest(origin, sd, sl, GCOL_SHAPE_FLAG_PHYS, 0)
+                .is_some()
+        );
+        assert_eq!(
+            scene.has_line_of_sight(origin, end),
+            !scene.segment_blocked(origin, end, GCOL_SHAPE_FLAG_PHYS, 0)
+        );
+    }
+    assert!(
+        hits > 200 && misses > 200,
+        "fan must exercise both hits ({hits}) and misses ({misses})"
+    );
+}
+
+#[test]
+fn raycast_known_pillar_floor_and_inside_start_geometry() {
+    let boxes = build_static_scene_boxes();
+    let scene = StaticScene::from_default_boxes(&boxes);
+
+    // Inner pillar #1 at (22, 4, 0), half = [1.1, 4.0, 1.1] -> entry face at x = 20.9.
+    let (idx, toi) = scene
+        .raycast_closest(
+            [14.0, 2.0, 0.0],
+            [1.0, 0.0, 0.0],
+            20.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0,
+        )
+        .expect("pillar hit");
+    assert_eq!(idx, 1);
+    assert!((toi - 6.9).abs() < 1.0e-4, "toi={toi}");
+    assert!(!scene.has_line_of_sight([14.0, 2.0, 0.0], [28.0, 2.0, 0.0]));
+    assert!(scene.has_line_of_sight([0.0, 2.0, 5.0], [0.0, 2.0, 10.0]));
+    // Short of the pillar face -> not blocked.
+    assert!(!scene.segment_blocked([14.0, 2.0, 0.0], [20.5, 2.0, 0.0], GCOL_SHAPE_FLAG_PHYS, 0));
+
+    // Straight down onto the floor (top y = 0) from y = 2 (2D builds use the point fallback).
+    let (fidx, ftoi) = scene
+        .raycast_closest(
+            [0.0, 2.0, 5.0],
+            [0.0, -1.0, 0.0],
+            10.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0,
+        )
+        .expect("floor hit");
+    assert_eq!(fidx, 0);
+    assert!((ftoi - 2.0).abs() < 1.0e-4);
+    assert!(scene.raycast_any(
+        [0.0, 2.0, 5.0],
+        [0.0, -1.0, 0.0],
+        10.0,
+        GCOL_SHAPE_FLAG_PHYS,
+        0
+    ));
+    // Straight up into open sky -> nothing.
+    assert!(scene
+        .raycast_closest(
+            [0.0, 2.0, 5.0],
+            [0.0, 1.0, 0.0],
+            50.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0
+        )
+        .is_none());
+
+    // Ray starting inside the solid pillar reports toi = 0.
+    let (iidx, itoi) = scene
+        .raycast_closest(
+            [22.0, 2.0, 0.0],
+            [0.0, 0.0, 1.0],
+            10.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0,
+        )
+        .expect("inside start");
+    assert_eq!(iidx, 1);
+    assert_eq!(itoi, 0.0);
+}
+
+#[test]
+fn raycast_door_group_toggle_exclude_group_and_flag_filters() {
+    let blob = default_valid_box_gcol();
+    let mut scene = StaticScene::from_gcol(&blob).expect("valid door scene");
+    let a = [0.0, 1.0, -5.0];
+    let b = [0.0, 1.0, 5.0];
+
+    // Door (group 3) spans z in [-0.5, 0.5].
+    assert!(scene.segment_blocked(a, b, GCOL_SHAPE_FLAG_PHYS, 0));
+    assert!(!scene.has_line_of_sight(a, b));
+    let (idx, toi) = scene
+        .raycast_closest(a, [0.0, 0.0, 1.0], 10.0, GCOL_SHAPE_FLAG_PHYS, 0)
+        .expect("door hit");
+    assert_eq!(idx, 1);
+    assert!((toi - 4.5).abs() < 1.0e-4, "toi={toi}");
+
+    // exclude_group skips the door; an unrelated group id does not.
+    assert!(!scene.segment_blocked(a, b, GCOL_SHAPE_FLAG_PHYS, 3));
+    assert!(!scene.raycast_any(a, [0.0, 0.0, 1.0], 10.0, GCOL_SHAPE_FLAG_PHYS, 3));
+    assert!(scene.segment_blocked(a, b, GCOL_SHAPE_FLAG_PHYS, 7));
+
+    // Flag filtering: acoustic matches, sensor-only / empty masks never block.
+    assert!(scene.segment_blocked(a, b, GCOL_SHAPE_FLAG_ACOUSTIC, 0));
+    assert!(!scene.segment_blocked(a, b, gerry_abi::GCOL_SHAPE_FLAG_SENSOR, 0));
+    assert!(!scene.segment_blocked(a, b, 0, 0));
+
+    // Runtime door toggle (group 3 disabled) clears line of sight; floor stays solid.
+    assert!(scene.set_group_state(3, false, 0));
+    assert!(!scene.segment_blocked(a, b, GCOL_SHAPE_FLAG_PHYS, 0));
+    assert!(scene.has_line_of_sight(a, b));
+    assert!(scene
+        .raycast_closest(a, [0.0, 0.0, 1.0], 10.0, GCOL_SHAPE_FLAG_PHYS, 0)
+        .is_none());
+    let (fidx, ftoi) = scene
+        .raycast_closest(
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            5.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0,
+        )
+        .expect("floor");
+    assert_eq!(fidx, 0);
+    assert!((ftoi - 1.0).abs() < 1.0e-4);
+
+    // Re-enable -> blocked again; `clone_reset` restores the authored initial state.
+    assert!(scene.set_group_state(3, true, 255));
+    assert!(scene.segment_blocked(a, b, GCOL_SHAPE_FLAG_PHYS, 0));
+    assert!(scene.set_group_state(3, false, 0));
+    let reset = scene.clone_reset();
+    assert!(reset.segment_blocked(a, b, GCOL_SHAPE_FLAG_PHYS, 0));
+}
+
+#[test]
+fn raycast_finite_and_degenerate_input_guards() {
+    let boxes = build_static_scene_boxes();
+    let scene = StaticScene::from_default_boxes(&boxes);
+    let o = [0.0, 2.0, 5.0];
+    let d = [0.0, -1.0, 0.0];
+    let phys = GCOL_SHAPE_FLAG_PHYS;
+
+    // Non-finite origin / direction.
+    assert!(scene
+        .raycast_closest([f32::NAN, 2.0, 5.0], d, 10.0, phys, 0)
+        .is_none());
+    assert!(!scene.raycast_any([f32::NAN, 2.0, 5.0], d, 10.0, phys, 0));
+    assert!(!scene.raycast_any(o, [f32::INFINITY, 0.0, 0.0], 10.0, phys, 0));
+    // Zero-length direction.
+    assert!(scene.raycast_closest(o, [0.0; 3], 10.0, phys, 0).is_none());
+    // Invalid max distances.
+    for bad in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+        assert!(scene.raycast_closest(o, d, bad, phys, 0).is_none());
+        assert!(!scene.raycast_any(o, d, bad, phys, 0));
+    }
+
+    // Segments: non-finite endpoints are conservatively blocked, degenerate ones are clear.
+    assert!(scene.segment_blocked([f32::NAN, 1.0, 0.0], [0.0, 1.0, 0.0], phys, 0));
+    assert!(scene.segment_blocked([0.0, 1.0, 0.0], [0.0, f32::INFINITY, 0.0], phys, 0));
+    assert!(!scene.has_line_of_sight([f32::NAN, 1.0, 0.0], [0.0, 1.0, 0.0]));
+    assert!(!scene.segment_blocked(o, o, phys, 0));
+    assert!(!scene.segment_blocked(o, [o[0] + 1.0e-5, o[1], o[2]], phys, 0));
+    // Even a coincident point inside a pillar is "not blocked" (degenerate segment).
+    assert!(!scene.segment_blocked([22.0, 2.0, 0.0], [22.0, 2.0, 0.0], phys, 0));
+
+    // Empty scene never blocks.
+    let empty = StaticScene::empty();
+    assert!(empty.raycast_closest(o, d, 10.0, phys, 0).is_none());
+    assert!(!empty.segment_blocked(o, [0.0, -5.0, 5.0], phys, 0));
+    assert!(empty.has_line_of_sight(o, [0.0, -5.0, 5.0]));
+}
+
+#[cfg(feature = "dim3")]
+#[test]
+fn dim3_raycast_obb_hull_and_trimesh_leaf_paths() {
+    let mat = GcolMaterial {
+        name_hash: 1,
+        absorption_u16: 30_000,
+        tau_mm: 0,
+        friction_u8: 75,
+        restitution_u8: 25,
+        mat_flags: 0,
+        surface_class: 1,
+        _reserved: 0,
+    };
+
+    // OBB: half [2, 2, 0.5] rotated 90 deg about +Y -> world extents [0.5, 2, 2] at (0, 2, 0).
+    let s = core::f32::consts::FRAC_1_SQRT_2;
+    let blob_obb = build_gcol_blob(
+        0,
+        &[mat],
+        &[GcolShape {
+            name_hash: 1,
+            kind: GCOL_SHAPE_BOX,
+            material_id: 0,
+            flags: GCOL_SHAPE_FLAG_PHYS | GCOL_SHAPE_FLAG_ACOUSTIC,
+            box_ref: 0,
+            aabb_min: [-0.5, 0.0, -2.0],
+            aabb_max: [0.5, 4.0, 2.0],
+            ..GcolShape::zeroed()
+        }],
+        &[GcolBox {
+            center: [0.0, 2.0, 0.0],
+            half_extents: [2.0, 2.0, 0.5],
+            quat_xyzw: [0.0, s, 0.0, s],
+            ..GcolBox::zeroed()
+        }],
+        &[],
+        &[],
+    );
+    let sc_obb = StaticScene::from_gcol(&blob_obb).expect("obb scene");
+    let (oi, ot) = sc_obb
+        .raycast_closest(
+            [0.0, 1.0, -5.0],
+            [0.0, 0.0, 1.0],
+            10.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0,
+        )
+        .expect("obb hit");
+    assert_eq!(oi, 0);
+    assert!((ot - 3.0).abs() < 1.0e-3, "obb toi={ot}");
+    assert!(!sc_obb.has_line_of_sight([-3.0, 1.0, -1.5], [3.0, 1.0, -1.5]));
+    assert!(sc_obb.has_line_of_sight([-3.0, 1.0, -2.6], [3.0, 1.0, -2.6]));
+
+    // Closed box hull / trimesh: half [2, 3, 0.3] centered (0, 3, 0) -> +Z face at z = 0.3.
+    let hx = 2.0f32;
+    let hy = 3.0f32;
+    let cy = 3.0f32;
+    let hz = 0.3f32;
+    #[rustfmt::skip]
+    let verts = [
+        -hx, cy - hy, -hz,  hx, cy - hy, -hz,  hx, cy + hy, -hz, -hx, cy + hy, -hz,
+        -hx, cy - hy,  hz,  hx, cy - hy,  hz,  hx, cy + hy,  hz, -hx, cy + hy,  hz,
+    ];
+    #[rustfmt::skip]
+    let tris: [u16; 36] = [
+        0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 4, 7, 0, 7, 3,
+        1, 2, 6, 1, 6, 5, 0, 1, 5, 0, 5, 4, 3, 7, 6, 3, 6, 2,
+    ];
+    for kind in [GCOL_SHAPE_HULL, GCOL_SHAPE_TRIMESH] {
+        let blob = build_gcol_blob(
+            0,
+            &[mat],
+            &[GcolShape {
+                name_hash: 2,
+                kind,
+                material_id: 0,
+                flags: GCOL_SHAPE_FLAG_PHYS | GCOL_SHAPE_FLAG_CLOSED,
+                vert_first: 0,
+                vert_count: 8,
+                idx_first: 0,
+                idx_count: 36,
+                box_ref: GCOL_NO_BOX_REF,
+                aabb_min: [-hx, 0.0, -hz],
+                aabb_max: [hx, 6.0, hz],
+                ..GcolShape::zeroed()
+            }],
+            &[],
+            &verts,
+            &tris,
+        );
+        let sc = StaticScene::from_gcol(&blob).expect("mesh scene");
+        let (mi, mt) = sc
+            .raycast_closest(
+                [0.0, 2.0, 3.0],
+                [0.0, 0.0, -1.0],
+                10.0,
+                GCOL_SHAPE_FLAG_PHYS,
+                0,
+            )
+            .expect("mesh hit");
+        assert_eq!(mi, 0);
+        assert!((mt - 2.7).abs() < 1.0e-3, "kind {kind} toi={mt}");
+        assert!(sc.raycast_any(
+            [0.0, 2.0, 3.0],
+            [0.0, 0.0, -1.0],
+            10.0,
+            GCOL_SHAPE_FLAG_PHYS,
+            0
+        ));
+        assert!(!sc.has_line_of_sight([0.0, 2.0, 3.0], [0.0, 2.0, -3.0]));
+        assert!(sc.has_line_of_sight([0.0, 7.0, 3.0], [0.0, 7.0, -3.0]));
+    }
+}
+
+#[cfg(all(feature = "dim2", not(feature = "dim3")))]
+#[test]
+fn dim2_xy_raycasts_exact_geometry_and_vertical_fallback() {
+    let mat = GcolMaterial {
+        name_hash: 1,
+        absorption_u16: 52_428,
+        tau_mm: 0,
+        friction_u8: 60,
+        restitution_u8: 30,
+        mat_flags: 0,
+        surface_class: 2,
+        _reserved: 0,
+    };
+    let verts = [
+        -1.0f32, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, // Convex box poly
+        -5.0, -2.0, 5.0, -2.0, // Floor polyline
+    ];
+    let idx = [0u16, 1];
+    let s_poly = GcolShape {
+        name_hash: 1,
+        kind: GCOL_SHAPE_CONVEX_POLY2D,
+        material_id: 0,
+        flags: GCOL_SHAPE_FLAG_PHYS | GCOL_SHAPE_FLAG_CLOSED,
+        vert_first: 0,
+        vert_count: 4,
+        idx_first: 0,
+        idx_count: 0,
+        box_ref: GCOL_NO_BOX_REF,
+        aabb_min: [-1.0, -1.0, 0.0],
+        aabb_max: [1.0, 1.0, 0.0],
+        ..GcolShape::zeroed()
+    };
+    let s_line = GcolShape {
+        name_hash: 2,
+        kind: GCOL_SHAPE_POLYLINE2D,
+        material_id: 0,
+        flags: GCOL_SHAPE_FLAG_PHYS,
+        vert_first: 4,
+        vert_count: 2,
+        idx_first: 0,
+        idx_count: 2,
+        box_ref: GCOL_NO_BOX_REF,
+        aabb_min: [-5.0, -2.0, 0.0],
+        aabb_max: [5.0, -2.0, 0.0],
+        ..GcolShape::zeroed()
+    };
+    let blob = build_gcol_blob(GCOL_FLAG_DIM2, &[mat], &[s_poly, s_line], &[], &verts, &idx);
+    let scene = StaticScene::from_gcol(&blob).expect("dim2 gcol");
+    assert!(scene.is_dim2_scene());
+    let phys = GCOL_SHAPE_FLAG_PHYS;
+
+    let (pi, pt) = scene
+        .raycast_closest([-4.0, 0.0, 0.0], [1.0, 0.0, 0.0], 10.0, phys, 0)
+        .expect("poly hit");
+    assert_eq!(pi, 0);
+    assert!((pt - 3.0).abs() < 1.0e-4, "poly toi={pt}");
+
+    let (li, lt) = scene
+        .raycast_closest([3.0, 0.0, 0.0], [0.0, -1.0, 0.0], 5.0, phys, 0)
+        .expect("polyline hit");
+    assert_eq!(li, 1);
+    assert!((lt - 2.0).abs() < 1.0e-4, "polyline toi={lt}");
+
+    // Pure +Z ray (no XY motion): containment fallback.
+    assert_eq!(
+        scene.raycast_closest([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 5.0, phys, 0),
+        Some((0, 0.0))
+    );
+    assert!(scene.raycast_any([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 5.0, phys, 0));
+    assert!(scene
+        .raycast_closest([3.0, 0.0, 0.0], [0.0, 0.0, 1.0], 5.0, phys, 0)
+        .is_none());
+
+    assert!(scene.segment_blocked([-4.0, 0.0, 0.0], [4.0, 0.0, 0.0], phys, 0));
+    assert!(!scene.segment_blocked([-4.0, 3.0, 0.0], [4.0, 3.0, 0.0], phys, 0));
+}

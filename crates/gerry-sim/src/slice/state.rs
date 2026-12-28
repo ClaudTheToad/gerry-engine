@@ -49,6 +49,8 @@ pub fn compute_slice_state_hash(
     fnv_mix_u32(&mut h, player.dash_ticks);
 
     fnv_mix_f32(&mut h, enemies.boss.hp);
+    fnv_mix_u32(&mut h, enemies.boss.fsm_state as u32);
+    fnv_mix_u32(&mut h, enemies.boss.active_ticks);
     fnv_mix_u32(&mut h, bullets.alive_count);
     fnv_mix_u32(&mut h, bullets.total_spawned);
 

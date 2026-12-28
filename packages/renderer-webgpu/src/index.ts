@@ -79,8 +79,15 @@ export {
 
 export {
   NavDebugOverlay,
+  type NavDebugLayerOptions,
   type NavInfoSnapshot,
 } from './nav-debug.js';
+
+export {
+  DEBUG_DRAW_MAX_VERTICES,
+  DebugDrawOverlay,
+  type DebugDrawSyncStats,
+} from './debug-draw.js';
 
 export {
   createLowPolyBulletPreset,

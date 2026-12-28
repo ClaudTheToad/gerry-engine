@@ -1,6 +1,7 @@
 //! Zero-Allocation Gameplay Command Ring Drain & Simulation Event Emission (`commands.rs`).
 
 use crate::acoustics::{AcousticScheduler, EndedVoiceEvent};
+use crate::ai::AiWorld;
 use crate::anim::{
     push_game_event, AnimWorld, ANIM_FLAG_EMIT_EVENTS, ANIM_FLAG_HERO, ANIM_FLAG_LOOP,
     ANIM_FLAG_PLAYING,
@@ -13,19 +14,23 @@ use crate::physics::{PhysicsBackend, PhysicsCollisionEvent};
 use crate::slice::SliceWorld;
 use crate::world_sim::PlayerCameraState;
 use gerry_abi::{
-    AudioCommandPacket, DynamicShapeSpec, GameCommandBuffer, GameEvent, GameEventBuffer,
-    AUDIO_WASM_INBOX_CAPACITY, DYNAMIC_SHAPE_CAPSULE, DYNAMIC_SHAPE_CYLINDER, DYNAMIC_SHAPE_SPHERE,
+    AiBudgetConfig, AudioCommandPacket, DynamicShapeSpec, GameCommandBuffer, GameEvent,
+    GameEventBuffer, AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_TARGETABLE, AI_BRAIN_NONE, AI_LOD_AUTO,
+    AUDIO_WASM_INBOX_CAPACITY, COHORT_AI_ARCHETYPE_MASK, COHORT_AI_ARCHETYPE_SHIFT,
+    COHORT_AI_BRAIN_MASK, COHORT_AI_BRAIN_SHIFT, COHORT_AI_FACTION_MASK, COHORT_AI_FACTION_SHIFT,
+    COHORT_AI_FLAG_ENABLED, COHORT_AI_FLAG_NAV, COHORT_AI_FLAG_TARGETABLE, COHORT_AI_LOD_MASK,
+    COHORT_AI_LOD_SHIFT, DYNAMIC_SHAPE_CAPSULE, DYNAMIC_SHAPE_CYLINDER, DYNAMIC_SHAPE_SPHERE,
     GAME_CMD_CAPACITY, GAME_CMD_MAGIC, GAME_EVENT_CAPACITY, GAME_EVENT_COLLISION_START,
     GAME_EVENT_COLLISION_STOP, GAME_EVENT_MAGIC, GAME_EVENT_SPAWN_FAILED, GAME_EVENT_VOICE_ENDED,
-    GAME_MAX_DYNAMIC_SHAPES, GAME_NONE_ENTITY, GAME_OP_APPLY_IMPULSE, GAME_OP_DESPAWN,
-    GAME_OP_NAV_ASSIGN, GAME_OP_NAV_CONFIGURE, GAME_OP_NAV_GOAL_ADD, GAME_OP_NAV_RELEASE,
-    GAME_OP_NAV_SET_AVOIDANCE, GAME_OP_NAV_SET_GOAL, GAME_OP_NAV_STAMP_CIRCLE, GAME_OP_NAV_UNSTAMP,
-    GAME_OP_NOP, GAME_OP_PLAY_SOUND_3D, GAME_OP_SCENE_GROUP_SET, GAME_OP_SET_ANG_VEL,
-    GAME_OP_SET_CAMERA_MODE, GAME_OP_SET_CAMERA_POSE, GAME_OP_SET_ENTITY_FLAGS,
-    GAME_OP_SET_GRAVITY, GAME_OP_SET_LIN_VEL, GAME_OP_SLICE_BREACH_DOOR, GAME_OP_SLICE_RESTART,
-    GAME_OP_SPAWN_BODY, GAME_OP_SPAWN_LIGHT, GAME_OP_STOP_VOICE, GAME_OP_TELEPORT,
-    GERRY_ABI_VERSION, SPAWN_FLAG_COLLISION_EVENTS, SPAWN_FLAG_RENDERABLE, SPAWN_FLAG_SLEEPING,
-    SPAWN_FLAG_TIER_B, WORLD_FLAG_BUILTIN_PLAYER,
+    GAME_MAX_COHORTS, GAME_MAX_DYNAMIC_SHAPES, GAME_NONE_ENTITY, GAME_OP_AI_CONFIGURE,
+    GAME_OP_AI_SET_LOD_TIER, GAME_OP_APPLY_IMPULSE, GAME_OP_DESPAWN, GAME_OP_NAV_ASSIGN,
+    GAME_OP_NAV_CONFIGURE, GAME_OP_NAV_GOAL_ADD, GAME_OP_NAV_RELEASE, GAME_OP_NAV_SET_AVOIDANCE,
+    GAME_OP_NAV_SET_GOAL, GAME_OP_NAV_STAMP_CIRCLE, GAME_OP_NAV_UNSTAMP, GAME_OP_NOP,
+    GAME_OP_PLAY_SOUND_3D, GAME_OP_SCENE_GROUP_SET, GAME_OP_SET_ANG_VEL, GAME_OP_SET_CAMERA_MODE,
+    GAME_OP_SET_CAMERA_POSE, GAME_OP_SET_ENTITY_FLAGS, GAME_OP_SET_GRAVITY, GAME_OP_SET_LIN_VEL,
+    GAME_OP_SLICE_BREACH_DOOR, GAME_OP_SLICE_RESTART, GAME_OP_SPAWN_BODY, GAME_OP_SPAWN_LIGHT,
+    GAME_OP_STOP_VOICE, GAME_OP_TELEPORT, GERRY_ABI_VERSION, SPAWN_FLAG_COLLISION_EVENTS,
+    SPAWN_FLAG_RENDERABLE, SPAWN_FLAG_SLEEPING, SPAWN_FLAG_TIER_B, WORLD_FLAG_BUILTIN_PLAYER,
 };
 use glam::{Quat, Vec3};
 
@@ -68,6 +73,62 @@ fn bounding_radius_for_shape(spec: &DynamicShapeSpec) -> f32 {
     }
 }
 
+/// Registers default AI agent/targetability on spawn when the entity's cohort carries a
+/// non-zero `CohortArchetype::_reserved` AI configuration word.
+#[inline]
+fn apply_cohort_ai_on_spawn(
+    ai: &mut Option<Box<AiWorld>>,
+    ai_budget: AiBudgetConfig,
+    seed: u32,
+    cohort_ai_words: &[u32; GAME_MAX_COHORTS],
+    cohort_bucket: u8,
+    entity_idx: u32,
+    pos: [f32; 3],
+) {
+    let idx = cohort_bucket as usize;
+    if idx >= GAME_MAX_COHORTS {
+        return;
+    }
+    let w = cohort_ai_words[idx];
+    if w == 0 {
+        return;
+    }
+    let faction = ((w & COHORT_AI_FACTION_MASK) >> COHORT_AI_FACTION_SHIFT) as u8;
+    if (w & COHORT_AI_FLAG_ENABLED) != 0 {
+        let ai_world = ai.get_or_insert_with(|| AiWorld::boxed_with_budget(ai_budget, seed));
+        let mut agent_flags = 0u8;
+        if (w & COHORT_AI_FLAG_TARGETABLE) != 0 {
+            agent_flags |= AI_AGENT_FLAG_TARGETABLE;
+        }
+        if (w & COHORT_AI_FLAG_NAV) != 0 {
+            agent_flags |= AI_AGENT_FLAG_NAV;
+        }
+        let brain = ((w & COHORT_AI_BRAIN_MASK) >> COHORT_AI_BRAIN_SHIFT) as u8;
+        let arch = ((w & COHORT_AI_ARCHETYPE_MASK) >> COHORT_AI_ARCHETYPE_SHIFT) as u8;
+        let lod = ((w & COHORT_AI_LOD_MASK) >> COHORT_AI_LOD_SHIFT) as u8;
+        let lod_or_auto = if lod < 4 { lod as u16 } else { AI_LOD_AUTO };
+        ai_world.set_agent(
+            entity_idx,
+            arch,
+            if brain == AI_BRAIN_NONE {
+                None
+            } else {
+                Some(brain)
+            },
+            faction,
+            lod_or_auto,
+            agent_flags,
+            pos,
+            0.0,
+        );
+    } else if (w & COHORT_AI_FLAG_TARGETABLE) != 0 {
+        let ai_world = ai.get_or_insert_with(|| AiWorld::boxed_with_budget(ai_budget, seed));
+        ai_world
+            .factions
+            .mark_targetable(entity_idx, faction, true, 1.0);
+    }
+}
+
 /// Initializes a fresh frame event buffer header once at the start of `sim_step_frame`.
 #[inline]
 pub fn reset_event_buffer_frame(events: &mut GameEventBuffer, frame_epoch: u32) {
@@ -89,6 +150,10 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
     physics: &mut B,
     acoustics: &mut AcousticScheduler,
     nav: Option<&mut NavWorld>,
+    ai: &mut Option<Box<AiWorld>>,
+    ai_budget: AiBudgetConfig,
+    seed: u32,
+    cohort_ai_words: &[u32; GAME_MAX_COHORTS],
     anim: Option<&mut AnimWorld>,
     slice: Option<&mut SliceWorld>,
     camera: &mut PlayerCameraState,
@@ -249,6 +314,15 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                 );
                 reg.tags[entity_idx as usize] = sp.tags;
                 reg.flags[entity_idx as usize] = sp.spawn_flags;
+                apply_cohort_ai_on_spawn(
+                    ai,
+                    ai_budget,
+                    seed,
+                    cohort_ai_words,
+                    sp.cohort_bucket,
+                    entity_idx,
+                    sp.pos,
+                );
             }
 
             GAME_OP_SPAWN_LIGHT => {
@@ -310,6 +384,15 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                 }
                 reg.tags[entity_idx as usize] = sp.tags;
                 reg.flags[entity_idx as usize] = sp.spawn_flags;
+                apply_cohort_ai_on_spawn(
+                    ai,
+                    ai_budget,
+                    seed,
+                    cohort_ai_words,
+                    sp.cohort_bucket,
+                    entity_idx,
+                    sp.pos,
+                );
             }
 
             GAME_OP_DESPAWN => {
@@ -318,7 +401,13 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                         if let Some(a) = anim_opt.as_deref_mut() {
                             a.despawn_entity(entity_idx);
                         }
-                        reg.free(cmd.target, aosoa, physics, nav_opt.as_deref_mut());
+                        reg.free_with_ai(
+                            cmd.target,
+                            aosoa,
+                            physics,
+                            nav_opt.as_deref_mut(),
+                            ai.as_deref_mut(),
+                        );
                     }
                 }
             }
@@ -629,6 +718,12 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                         n.apply_command(nc, scene, aosoa);
                     }
                 }
+            }
+
+            GAME_OP_AI_CONFIGURE..=GAME_OP_AI_SET_LOD_TIER => {
+                let ai_world =
+                    ai.get_or_insert_with(|| AiWorld::boxed_with_budget(ai_budget, seed));
+                let _ = ai_world.apply_command(&cmd, entities_opt.as_deref(), aosoa, events, tick);
             }
 
             GAME_OP_SCENE_GROUP_SET => {
