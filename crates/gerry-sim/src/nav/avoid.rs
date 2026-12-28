@@ -16,6 +16,27 @@ pub fn nav_separation(
     dt_step: f32,
     ground_axes: [usize; 2],
 ) -> u32 {
+    nav_separation_with_k(
+        world,
+        near,
+        hash,
+        tick,
+        dt_step,
+        ground_axes,
+        NAV_K_CAND,
+    )
+}
+
+#[inline]
+pub fn nav_separation_with_k(
+    world: &mut AoSoAWorld,
+    near: &[u32],
+    hash: &SpatialHashView<'_>,
+    tick: u32,
+    dt_step: f32,
+    ground_axes: [usize; 2],
+    k_cand: usize,
+) -> u32 {
     nav_separation_simd(
         world,
         near,
@@ -28,7 +49,7 @@ pub fn nav_separation(
         hash.win_oz,
         NAV_HASH_INV_CELL,
         hash.hw,
-        NAV_K_CAND,
+        k_cand,
     )
 }
 
@@ -100,7 +121,13 @@ pub fn nav_separation_scalar_ref(
         let mut acc_z = [0.0f32; 4];
         let mut budget = k_cand as i32;
 
-        for row in [cell - hw, cell, cell + hw] {
+        // Rotate 3-row neighborhood order by `tick % 3` to match `nav_separation_simd` bit-for-bit.
+        let rows = match tick % 3 {
+            0 => [cell - hw, cell, cell + hw],
+            1 => [cell, cell + hw, cell - hw],
+            _ => [cell + hw, cell - hw, cell],
+        };
+        for row in rows {
             let mut s = cell_start[row - 1] as usize;
             let e0 = cell_start[row + 2] as usize;
             if s >= e0 || budget <= 0 {
@@ -127,7 +154,7 @@ pub fn nav_separation_scalar_ref(
                 let step_c = (e0 - s).min(budget as usize).min(4) as u32;
                 cand_evals = cand_evals.wrapping_add(step_c);
                 s += 4;
-                budget -= 4;
+                budget -= step_c as i32;
             }
         }
 

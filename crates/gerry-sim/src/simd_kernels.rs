@@ -2331,7 +2331,13 @@ pub fn nav_separation_simd(
         let mut az = simd4::splat(0.0);
         let mut budget = k_cand as i32;
 
-        for row in [cell - hw, cell, cell + hw] {
+        // Rotate 3-row neighborhood order by `tick % 3` so southern cells never starve under K_CAND.
+        let rows = match tick % 3 {
+            0 => [cell - hw, cell, cell + hw],
+            1 => [cell, cell + hw, cell - hw],
+            _ => [cell + hw, cell - hw, cell],
+        };
+        for row in rows {
             let mut s = cell_start[row - 1] as usize;
             let e0 = cell_start[row + 2] as usize;
             if s >= e0 || budget <= 0 {
@@ -2365,7 +2371,7 @@ pub fn nav_separation_simd(
                 let step_c = (e0 - s).min(budget as usize).min(4) as u32;
                 cand_evals = cand_evals.wrapping_add(step_c);
                 s += 4;
-                budget -= 4;
+                budget -= step_c as i32;
             }
         }
 
@@ -2506,6 +2512,336 @@ pub fn nav_flowgen_row_simd_u16x8(
         } else {
             let ic = integ[c];
             if ic == u16::MAX {
+                flow_out[c] = gerry_abi::NAV_UNREACHED;
+            } else {
+                let mut best = ic;
+                let mut bd = gerry_abi::NAV_AT_GOAL;
+                for (k, &(dx, dz)) in DIRS.iter().enumerate() {
+                    if dx != 0 && dz != 0 {
+                        let a = (c as isize + dx) as usize;
+                        let b = (c as isize + dz * wi) as usize;
+                        if cost[a] == gerry_abi::NAV_WALL || cost[b] == gerry_abi::NAV_WALL {
+                            continue;
+                        }
+                    }
+                    let m = (c as isize + dz * wi + dx) as usize;
+                    let v = integ[m];
+                    if v < best {
+                        best = v;
+                        bd = k as u8;
+                    }
+                }
+                flow_out[c] = bd;
+            }
+        }
+        ix += 1;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod nav_simd_i32 {
+    use core::arch::wasm32::*;
+    pub type I32x4 = v128;
+
+    #[inline(always)]
+    pub fn splat(v: i32) -> I32x4 {
+        i32x4_splat(v)
+    }
+
+    #[inline(always)]
+    pub unsafe fn load_unaligned(ptr: *const i32) -> I32x4 {
+        unsafe { v128_load(ptr as *const v128) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn load_u8_zero_ext(ptr: *const u8) -> I32x4 {
+        unsafe { u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(v128_load32_zero(ptr as *const u32))) }
+    }
+
+    #[inline(always)]
+    pub fn eq(a: I32x4, b: I32x4) -> I32x4 {
+        i32x4_eq(a, b)
+    }
+
+    #[inline(always)]
+    pub fn lt(a: I32x4, b: I32x4) -> I32x4 {
+        i32x4_lt(a, b)
+    }
+
+    #[inline(always)]
+    pub fn or(a: I32x4, b: I32x4) -> I32x4 {
+        v128_or(a, b)
+    }
+
+    #[inline(always)]
+    pub fn bitselect(mask: I32x4, if_true: I32x4, if_false: I32x4) -> I32x4 {
+        v128_bitselect(if_true, if_false, mask)
+    }
+
+    #[inline(always)]
+    pub unsafe fn store_low_bytes(out_ptr: *mut u8, v: I32x4) {
+        let p16 = i16x8_narrow_i32x4(v, v);
+        let p8 = u8x16_narrow_i16x8(p16, p16);
+        unsafe {
+            v128_store32_lane::<0>(p8, out_ptr as *mut u32);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod nav_simd_i32 {
+    use core::arch::x86_64::*;
+    pub type I32x4 = __m128i;
+
+    #[inline(always)]
+    pub fn splat(v: i32) -> I32x4 {
+        unsafe { _mm_set1_epi32(v) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn load_unaligned(ptr: *const i32) -> I32x4 {
+        unsafe { _mm_loadu_si128(ptr as *const __m128i) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn load_u8_zero_ext(ptr: *const u8) -> I32x4 {
+        unsafe {
+            let raw = core::ptr::read_unaligned(ptr as *const i32);
+            let v = _mm_cvtsi32_si128(raw);
+            let zero = _mm_setzero_si128();
+            let v16 = _mm_unpacklo_epi8(v, zero);
+            _mm_unpacklo_epi16(v16, zero)
+        }
+    }
+
+    #[inline(always)]
+    pub fn eq(a: I32x4, b: I32x4) -> I32x4 {
+        unsafe { _mm_cmpeq_epi32(a, b) }
+    }
+
+    #[inline(always)]
+    pub fn lt(a: I32x4, b: I32x4) -> I32x4 {
+        unsafe { _mm_cmplt_epi32(a, b) }
+    }
+
+    #[inline(always)]
+    pub fn or(a: I32x4, b: I32x4) -> I32x4 {
+        unsafe { _mm_or_si128(a, b) }
+    }
+
+    #[inline(always)]
+    pub fn bitselect(mask: I32x4, if_true: I32x4, if_false: I32x4) -> I32x4 {
+        unsafe {
+            _mm_or_si128(
+                _mm_and_si128(mask, if_true),
+                _mm_andnot_si128(mask, if_false),
+            )
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn store_low_bytes(out_ptr: *mut u8, v: I32x4) {
+        unsafe {
+            let p16 = _mm_packs_epi32(v, v);
+            let p8 = _mm_packus_epi16(p16, p16);
+            core::ptr::write_unaligned(out_ptr as *mut i32, _mm_cvtsi128_si32(p8));
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_arch = "x86_64")))]
+mod nav_simd_i32 {
+    pub type I32x4 = [i32; 4];
+
+    #[inline(always)]
+    pub fn splat(v: i32) -> I32x4 {
+        [v; 4]
+    }
+
+    #[inline(always)]
+    pub unsafe fn load_unaligned(ptr: *const i32) -> I32x4 {
+        unsafe { [*(ptr), *(ptr.add(1)), *(ptr.add(2)), *(ptr.add(3))] }
+    }
+
+    #[inline(always)]
+    pub unsafe fn load_u8_zero_ext(ptr: *const u8) -> I32x4 {
+        unsafe {
+            [
+                *(ptr) as i32,
+                *(ptr.add(1)) as i32,
+                *(ptr.add(2)) as i32,
+                *(ptr.add(3)) as i32,
+            ]
+        }
+    }
+
+    #[inline(always)]
+    pub fn eq(a: I32x4, b: I32x4) -> I32x4 {
+        [
+            if a[0] == b[0] { -1 } else { 0 },
+            if a[1] == b[1] { -1 } else { 0 },
+            if a[2] == b[2] { -1 } else { 0 },
+            if a[3] == b[3] { -1 } else { 0 },
+        ]
+    }
+
+    #[inline(always)]
+    pub fn lt(a: I32x4, b: I32x4) -> I32x4 {
+        [
+            if a[0] < b[0] { -1 } else { 0 },
+            if a[1] < b[1] { -1 } else { 0 },
+            if a[2] < b[2] { -1 } else { 0 },
+            if a[3] < b[3] { -1 } else { 0 },
+        ]
+    }
+
+    #[inline(always)]
+    pub fn or(a: I32x4, b: I32x4) -> I32x4 {
+        [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
+    }
+
+    #[inline(always)]
+    pub fn bitselect(mask: I32x4, if_true: I32x4, if_false: I32x4) -> I32x4 {
+        [
+            if mask[0] != 0 { if_true[0] } else { if_false[0] },
+            if mask[1] != 0 { if_true[1] } else { if_false[1] },
+            if mask[2] != 0 { if_true[2] } else { if_false[2] },
+            if mask[3] != 0 { if_true[3] } else { if_false[3] },
+        ]
+    }
+
+    #[inline(always)]
+    pub unsafe fn store_low_bytes(out_ptr: *mut u8, v: I32x4) {
+        for (i, &val) in v.iter().enumerate() {
+            unsafe {
+                *out_ptr.add(i) = val as u8;
+            }
+        }
+    }
+}
+
+/// Computes one interior row (`iz in 1..h-1`) of the 8-direction flow field from exact `i32`
+/// cost-aware octile Dijkstra distances using strict IEEE-754 integer `I32x4` SIMD
+/// (zero corner cutting across blocked orthogonal neighbors, deterministic `DIRS` tie-break).
+#[inline(never)]
+pub fn nav_flowgen_row_simd_i32x4(
+    cost: &[u8],
+    integ: &[i32],
+    flow_out: &mut [u8],
+    w: usize,
+    iz: usize,
+) {
+    if w < 3 {
+        return;
+    }
+    let row_base = iz * w;
+    let wall255 = nav_simd_i32::splat(gerry_abi::NAV_WALL as i32);
+    let unreached_i32 = nav_simd_i32::splat(i32::MAX);
+    let at_goal_i32 = nav_simd_i32::splat(gerry_abi::NAV_AT_GOAL as i32);
+    let unreached_flow = nav_simd_i32::splat(gerry_abi::NAV_UNREACHED as i32);
+
+    let mut ix = 1usize;
+    while ix + 4 < w {
+        let c = row_base + ix;
+        unsafe {
+            let center_i = nav_simd_i32::load_unaligned(integ.as_ptr().add(c));
+            let center_c = nav_simd_i32::load_u8_zero_ext(cost.as_ptr().add(c));
+
+            let cost_e = nav_simd_i32::load_u8_zero_ext(cost.as_ptr().add(c + 1));
+            let cost_s = nav_simd_i32::load_u8_zero_ext(cost.as_ptr().add(c + w));
+            let cost_w = nav_simd_i32::load_u8_zero_ext(cost.as_ptr().add(c - 1));
+            let cost_n = nav_simd_i32::load_u8_zero_ext(cost.as_ptr().add(c - w));
+
+            let blk_e = nav_simd_i32::eq(cost_e, wall255);
+            let blk_s = nav_simd_i32::eq(cost_s, wall255);
+            let blk_w = nav_simd_i32::eq(cost_w, wall255);
+            let blk_n = nav_simd_i32::eq(cost_n, wall255);
+
+            let mut best = center_i;
+            let mut best_dir = at_goal_i32;
+
+            // 0: E (+1, 0)
+            let cand_e = nav_simd_i32::load_unaligned(integ.as_ptr().add(c + 1));
+            let lt_e = nav_simd_i32::lt(cand_e, best);
+            best = nav_simd_i32::bitselect(lt_e, cand_e, best);
+            best_dir = nav_simd_i32::bitselect(lt_e, nav_simd_i32::splat(0), best_dir);
+
+            // 1: SE (+1, +1) guarded by blk_e | blk_s
+            let raw_se = nav_simd_i32::load_unaligned(integ.as_ptr().add(c + w + 1));
+            let cand_se =
+                nav_simd_i32::bitselect(nav_simd_i32::or(blk_e, blk_s), unreached_i32, raw_se);
+            let lt_se = nav_simd_i32::lt(cand_se, best);
+            best = nav_simd_i32::bitselect(lt_se, cand_se, best);
+            best_dir = nav_simd_i32::bitselect(lt_se, nav_simd_i32::splat(1), best_dir);
+
+            // 2: S (0, +1)
+            let cand_s = nav_simd_i32::load_unaligned(integ.as_ptr().add(c + w));
+            let lt_s = nav_simd_i32::lt(cand_s, best);
+            best = nav_simd_i32::bitselect(lt_s, cand_s, best);
+            best_dir = nav_simd_i32::bitselect(lt_s, nav_simd_i32::splat(2), best_dir);
+
+            // 3: SW (-1, +1) guarded by blk_w | blk_s
+            let raw_sw = nav_simd_i32::load_unaligned(integ.as_ptr().add(c + w - 1));
+            let cand_sw =
+                nav_simd_i32::bitselect(nav_simd_i32::or(blk_w, blk_s), unreached_i32, raw_sw);
+            let lt_sw = nav_simd_i32::lt(cand_sw, best);
+            best = nav_simd_i32::bitselect(lt_sw, cand_sw, best);
+            best_dir = nav_simd_i32::bitselect(lt_sw, nav_simd_i32::splat(3), best_dir);
+
+            // 4: W (-1, 0)
+            let cand_w = nav_simd_i32::load_unaligned(integ.as_ptr().add(c - 1));
+            let lt_w = nav_simd_i32::lt(cand_w, best);
+            best = nav_simd_i32::bitselect(lt_w, cand_w, best);
+            best_dir = nav_simd_i32::bitselect(lt_w, nav_simd_i32::splat(4), best_dir);
+
+            // 5: NW (-1, -1) guarded by blk_w | blk_n
+            let raw_nw = nav_simd_i32::load_unaligned(integ.as_ptr().add(c - w - 1));
+            let cand_nw =
+                nav_simd_i32::bitselect(nav_simd_i32::or(blk_w, blk_n), unreached_i32, raw_nw);
+            let lt_nw = nav_simd_i32::lt(cand_nw, best);
+            best = nav_simd_i32::bitselect(lt_nw, cand_nw, best);
+            best_dir = nav_simd_i32::bitselect(lt_nw, nav_simd_i32::splat(5), best_dir);
+
+            // 6: N (0, -1)
+            let cand_n = nav_simd_i32::load_unaligned(integ.as_ptr().add(c - w));
+            let lt_n = nav_simd_i32::lt(cand_n, best);
+            best = nav_simd_i32::bitselect(lt_n, cand_n, best);
+            best_dir = nav_simd_i32::bitselect(lt_n, nav_simd_i32::splat(6), best_dir);
+
+            // 7: NE (+1, -1) guarded by blk_e | blk_n
+            let raw_ne = nav_simd_i32::load_unaligned(integ.as_ptr().add(c - w + 1));
+            let cand_ne =
+                nav_simd_i32::bitselect(nav_simd_i32::or(blk_e, blk_n), unreached_i32, raw_ne);
+            let lt_ne = nav_simd_i32::lt(cand_ne, best);
+            best_dir = nav_simd_i32::bitselect(lt_ne, nav_simd_i32::splat(7), best_dir);
+
+            let is_unreached = nav_simd_i32::eq(center_i, unreached_i32);
+            let is_wall = nav_simd_i32::eq(center_c, wall255);
+            let res = nav_simd_i32::bitselect(is_unreached, unreached_flow, best_dir);
+            let res = nav_simd_i32::bitselect(is_wall, wall255, res);
+            nav_simd_i32::store_low_bytes(flow_out.as_mut_ptr().add(c), res);
+        }
+        ix += 4;
+    }
+
+    const DIRS: [(isize, isize); 8] = [
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+    ];
+    let wi = w as isize;
+    while ix < w - 1 {
+        let c = row_base + ix;
+        if cost[c] == gerry_abi::NAV_WALL {
+            flow_out[c] = gerry_abi::NAV_WALL;
+        } else {
+            let ic = integ[c];
+            if ic == i32::MAX {
                 flow_out[c] = gerry_abi::NAV_UNREACHED;
             } else {
                 let mut best = ic;

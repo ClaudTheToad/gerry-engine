@@ -212,6 +212,29 @@ fn stress_mode_keeps_nav_unallocated_and_c_abi_nav_lifecycle_works() {
 }
 
 #[test]
+fn nav_smooth_flow_and_info_flags_integration() {
+    let _g = NAV_ABI_LOCK.lock().unwrap();
+    sim_scene_clear();
+    sim_init();
+
+    assert_eq!(sim_nav_configure(-32.0, -32.0, 1.0, 64, 64), 0);
+    assert_eq!(sim_nav_set_goal(0, 12.0, 4.0, 0), 0);
+    // Before stepping, building bit 4 is set
+    let info0 = unsafe { *sim_nav_info_ptr() };
+    assert_ne!(info0.flags & (1 << 4), 0);
+
+    let _ = sim_step_frame(0.050);
+    let info1 = unsafe { *sim_nav_info_ptr() };
+    assert_ne!(info1.flags & 1, 0, "slot 0 ready bit 0 should be set");
+    assert_eq!(info1.flags & (1 << 4), 0, "slot 0 building bit 4 should clear");
+    assert_eq!(info1.flags & (1 << 8), 0, "no overflow expected");
+    assert_eq!(info1.flags & (1 << 9), 0, "goal should be reachable");
+
+    let stats = unsafe { *sim_nav_stats_ptr() };
+    assert_eq!(stats._reserved[0], 0);
+}
+
+#[test]
 fn nav_syncs_scene_door_group_toggle_via_dirty_aabb() {
     let _g = NAV_ABI_LOCK.lock().unwrap();
     let blob = build_door_room_gcol();

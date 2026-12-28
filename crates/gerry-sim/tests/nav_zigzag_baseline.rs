@@ -201,7 +201,7 @@ fn discrete_cell_flow_length_m(
     panic!("discrete flow exceeded max_hops={max_hops}");
 }
 
-fn measure_flow_walk(case: &mut MapCase) -> MapZigzagMetrics {
+fn measure_flow_walk_mode(case: &mut MapCase, smooth: bool) -> MapZigzagMetrics {
     let name = case.name;
     let nav = &mut case.nav;
     let start_world = case.start;
@@ -229,19 +229,24 @@ fn measure_flow_walk(case: &mut MapCase) -> MapZigzagMetrics {
     let mut total_turn_rad = 0.0f64;
     let mut prev_code: Option<u8> = None;
     let mut prev_dir: Option<[f32; 2]> = None;
+    let mut anchor_dir: Option<[f32; 2]> = None;
     let mut reached = false;
     let mut path_hash = 0xCBF2_9CE4_8422_2325u64;
 
     for _ in 0..max_steps {
-        let (code, dir) = nav.sample_flow(0, cur[0], cur[1]);
+        let (code, dir) = if smooth {
+            nav.sample_flow_smooth(0, cur[0], cur[1])
+        } else {
+            nav.sample_flow(0, cur[0], cur[1])
+        };
         assert_ne!(
             code, NAV_WALL,
-            "{name}: flow walk entered NAV_WALL at ({:.3}, {:.3}) after {steps} steps",
+            "{name} (smooth={smooth}): flow walk entered NAV_WALL at ({:.3}, {:.3}) after {steps} steps",
             cur[0], cur[1]
         );
         assert_ne!(
             code, NAV_UNREACHED,
-            "{name}: flow walk hit NAV_UNREACHED at ({:.3}, {:.3}) after {steps} steps",
+            "{name} (smooth={smooth}): flow walk hit NAV_UNREACHED at ({:.3}, {:.3}) after {steps} steps",
             cur[0], cur[1]
         );
 
@@ -255,11 +260,28 @@ fn measure_flow_walk(case: &mut MapCase) -> MapZigzagMetrics {
         }
 
         if let (Some(pc), Some(pd)) = (prev_code, prev_dir) {
-            if code != pc {
+            let dot = ((pd[0] * dir[0] + pd[1] * dir[1]) as f64).clamp(-1.0, 1.0);
+            let ang = dot.acos();
+            if smooth {
+                total_turn_rad += ang;
+                if let Some(ad) = anchor_dir {
+                    let adot = ((ad[0] * dir[0] + ad[1] * dir[1]) as f64).clamp(-1.0, 1.0);
+                    if adot < 0.9239 && code != pc {
+                        // Significant heading transition (> 22.5 deg octant shift)
+                        dir_changes += 1;
+                        anchor_dir = Some(dir);
+                    } else if adot < 0.866 {
+                        // > 30 deg cumulative curve even within same broad octant
+                        dir_changes += 1;
+                        anchor_dir = Some(dir);
+                    }
+                }
+            } else if code != pc {
                 dir_changes += 1;
-                let dot = ((pd[0] * dir[0] + pd[1] * dir[1]) as f64).clamp(-1.0, 1.0);
-                total_turn_rad += dot.acos();
+                total_turn_rad += ang;
             }
+        } else if smooth {
+            anchor_dir = Some(dir);
         }
         prev_code = Some(code);
         prev_dir = Some(dir);
@@ -303,6 +325,10 @@ fn measure_flow_walk(case: &mut MapCase) -> MapZigzagMetrics {
         path_hash,
         reached,
     }
+}
+
+fn measure_flow_walk(case: &mut MapCase) -> MapZigzagMetrics {
+    measure_flow_walk_mode(case, false)
 }
 
 fn make_slice_grid_nav(build_walls: impl FnOnce(&mut [u8], usize, usize)) -> Box<NavWorld> {
@@ -745,5 +771,125 @@ fn nav_zigzag_baseline_10_maps_deterministic() {
             "{}: non-deterministic dir_changes",
             a.name
         );
+    }
+}
+
+#[test]
+fn nav_zigzag_smooth_10_maps_beats_baseline() {
+    let mut legacy_maps = build_all_10_maps();
+    let mut smooth_a = build_all_10_maps();
+    let mut smooth_b = build_all_10_maps();
+
+    let mut leg = Vec::with_capacity(10);
+    let mut sm_a = Vec::with_capacity(10);
+    let mut sm_b = Vec::with_capacity(10);
+    for c in &mut legacy_maps {
+        leg.push(measure_flow_walk_mode(c, false));
+    }
+    for c in &mut smooth_a {
+        sm_a.push(measure_flow_walk_mode(c, true));
+    }
+    for c in &mut smooth_b {
+        sm_b.push(measure_flow_walk_mode(c, true));
+    }
+
+    eprintln!(
+        "\n[SMOOTH+OCTILE] {:<20} | {:>8} | {:>8} | {:>8} | {:>8} | {:>9} | {:>9}",
+        "map", "cell/oct", "leg_euc", "sm_euc", "leg_turn", "sm_turn", "sm_rad (vs leg)"
+    );
+    eprintln!("{}", "-".repeat(106));
+
+    for ((l, a), b) in leg.iter().zip(sm_a.iter()).zip(sm_b.iter()) {
+        eprintln!(
+            "[SMOOTH+OCTILE] {:<20} | {:>8.4} | {:>8.4} | {:>8.4} | {:>8} | {:>9} | {:>7.3} ({:.3})",
+            a.name,
+            a.cell_vs_grid,
+            l.cont_vs_euclidean,
+            a.cont_vs_euclidean,
+            l.dir_changes,
+            a.dir_changes,
+            a.total_turn_rad,
+            l.total_turn_rad,
+        );
+        assert!(a.reached, "{}: smooth walk failed to reach goal", a.name);
+        assert!(
+            a.cont_flow_m.is_finite() && a.cont_flow_m > 0.0,
+            "{}: invalid smooth cont_flow_m",
+            a.name
+        );
+        assert!(
+            a.cont_vs_euclidean >= 0.99,
+            "{}: smooth walk shorter than Euclidean! {}",
+            a.name,
+            a.cont_vs_euclidean
+        );
+        assert_eq!(a.path_hash, b.path_hash, "{}: smooth path non-deterministic", a.name);
+        assert_eq!(
+            a.cont_flow_m.to_bits(),
+            b.cont_flow_m.to_bits(),
+            "{}: smooth cont_flow_m non-deterministic",
+            a.name
+        );
+
+        match a.name {
+            "open" => {
+                assert!(
+                    a.cont_vs_euclidean <= 1.02,
+                    "open smooth cont/euc = {}, expected <= 1.02",
+                    a.cont_vs_euclidean
+                );
+                assert_eq!(a.dir_changes, 0, "open smooth turns should be 0");
+            }
+            "multi_pillar" => {
+                assert!(
+                    (a.cell_vs_grid - 1.0).abs() < 1e-6,
+                    "multi_pillar cell/oct = {}, expected 1.0000",
+                    a.cell_vs_grid
+                );
+                assert!(
+                    a.cont_vs_euclidean <= l.cont_vs_euclidean,
+                    "multi_pillar smooth cont/euc {} should not exceed legacy {}",
+                    a.cont_vs_euclidean,
+                    l.cont_vs_euclidean
+                );
+            }
+            "foundry_slice_layout" => {
+                assert!(
+                    a.dir_changes < l.dir_changes || a.total_turn_rad < l.total_turn_rad * 0.75,
+                    "foundry_slice_layout smooth turns ({}, {:.3} rad) did not sharply beat legacy ({}, {:.3} rad)",
+                    a.dir_changes,
+                    a.total_turn_rad,
+                    l.dir_changes,
+                    l.total_turn_rad
+                );
+                assert!(
+                    a.cont_vs_euclidean < l.cont_vs_euclidean,
+                    "foundry_slice_layout smooth cont/euc {} should beat legacy {}",
+                    a.cont_vs_euclidean,
+                    l.cont_vs_euclidean
+                );
+            }
+            "256x256_maze" => {
+                assert!(
+                    a.dir_changes <= (l.dir_changes * 7) / 10,
+                    "256x256_maze smooth turns {} did not sharply beat legacy {}",
+                    a.dir_changes,
+                    l.dir_changes
+                );
+                assert!(
+                    a.total_turn_rad < l.total_turn_rad * 0.70,
+                    "256x256_maze smooth turn_rad {:.3} did not sharply beat legacy {:.3}",
+                    a.total_turn_rad,
+                    l.total_turn_rad
+                );
+                assert!(
+                    a.cont_vs_euclidean < l.cont_vs_euclidean,
+                    "256x256_maze smooth cont/euc {} did not improve over legacy {}",
+                    a.cont_vs_euclidean,
+                    l.cont_vs_euclidean
+                );
+            }
+            _ => {}
+        }
     }
 }
