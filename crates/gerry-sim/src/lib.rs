@@ -11,6 +11,8 @@ compile_error!("Enable either `dim3` or `dim2` feature on `gerry-sim`.");
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod acoustics;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
+pub mod ai;
+#[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod anim;
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 pub mod aosoa;
