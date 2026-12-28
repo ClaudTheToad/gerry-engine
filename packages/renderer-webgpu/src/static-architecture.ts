@@ -39,6 +39,7 @@ import {
   createProceduralPbrTextureSet,
   type ProceduralPbrTextureSet,
 } from './procedural-pbr-assets.js';
+import type { ClusteredLightingSystem } from './clustered-lighting.js';
 import type { PbrMaterialSpec, StaticBlockSpec } from './types.js';
 
 /**
@@ -172,6 +173,7 @@ export class StaticArchitectureBuilder {
   private material: MeshStandardNodeMaterial | null = null;
   private textureSet: ProceduralPbrTextureSet | null = null;
   private blockSpecs: StaticBlockSpec[] = [];
+  private clusteredLighting: ClusteredLightingSystem | null;
 
   private readonly scratchMat = new THREE.Matrix4();
   private readonly scratchPos = new THREE.Vector3();
@@ -179,12 +181,28 @@ export class StaticArchitectureBuilder {
   private readonly scratchScale = new THREE.Vector3();
   private readonly scratchColor = new THREE.Color();
 
+  constructor(clusteredLighting: ClusteredLightingSystem | null = null) {
+    this.clusteredLighting = clusteredLighting;
+  }
+
   public get mesh(): THREE.BatchedMesh | null {
     return this.batchedMesh;
   }
 
+  public get nodeMaterial(): MeshStandardNodeMaterial | null {
+    return this.material;
+  }
+
   public get blocks(): readonly StaticBlockSpec[] {
     return this.blockSpecs;
+  }
+
+  /** Attaches clustered OBB PBR decals onto the static architecture material. */
+  public attachClusteredLighting(clusteredLighting: ClusteredLightingSystem): void {
+    this.clusteredLighting = clusteredLighting;
+    if (this.material) {
+      clusteredLighting.applyDecalsToNodeMaterial(this.material);
+    }
   }
 
   /**
@@ -252,6 +270,9 @@ export class StaticArchitectureBuilder {
       this.material.aoNode = ormSample.r;
       this.material.roughnessNode = ormSample.g;
       this.material.metalnessNode = ormSample.b;
+      if (this.clusteredLighting) {
+        this.clusteredLighting.applyDecalsToNodeMaterial(this.material);
+      }
     }
 
     const unitBox = new THREE.BoxGeometry(2, 2, 2); // halfExtents = [1, 1, 1] -> scale = halfExtents

@@ -24,6 +24,7 @@ export interface EngineRendererOptions {
   readonly baseUrl?: string;
   readonly ktx2WorkerLimit?: number;
   readonly maxTextureVramBytes?: number;
+  readonly strictVatClipHash?: boolean;
   readonly onDeviceLost?: (info: {
     api: string;
     message: string;
@@ -75,6 +76,13 @@ export interface BucketDrawCommand {
   materialId: number;
   firstInstance: number;
   instanceCount: number;
+}
+
+export interface CohortLodSelectionConfig {
+  readonly lod1Distance?: number;
+  readonly lod2Distance?: number;
+  readonly minSolidAngleLod0?: number;
+  readonly minSolidAngleLod1?: number;
 }
 
 export interface WasmRenderSyncResult {

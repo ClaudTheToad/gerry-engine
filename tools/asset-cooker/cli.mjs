@@ -38,6 +38,7 @@ import {
   buildProceduralCollisionGlb,
 } from './gltf/synth-fixtures.mjs';
 import { cookVat, inspectVatFile } from './vat/bake.mjs';
+import { cookMeshFile, parseLodRatiosOption } from './gltf/cook-mesh.mjs';
 import { evaluateVatAnimationClips } from './vat/eval.mjs';
 import { decodeF16 } from './vat/f16.mjs';
 
@@ -65,6 +66,7 @@ Usage:
   node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2> [--root <dir>]
   node tools/asset-cooker/cli.mjs --cook-ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s] [--colorspace srgb|linear] [--normal-map] [--root <dir>]
   node tools/asset-cooker/cli.mjs --cook-gltf <in.glb> <out.glb> [--root <dir>]
+  node tools/asset-cooker/cli.mjs --cook-mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--check] [--root <dir>]
   node tools/asset-cooker/cli.mjs --cook-collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--ppm <n>] [--ldtk-map <spec>] [--materials <path>] [--collision-layer <name>] [--check] [--root <dir>]
   node tools/asset-cooker/cli.mjs --cook-vat <in.glb> <outDir>/<name> --clips <spec> [--fps <n|clip=n>] [--max-verts <n>] [--budget desktop|mobile] [--normals oct8|none] [--precision f16|f32] [--supercompression zstd|none] [--root-motion strip-xz|strip-xyz|keep] [--event <clip:name@phase>] [--lod-mesh <lod1.glb>] [--emit-rust <path>] [--force-loop] [--json-only] [--check] [--root <dir>]
   node tools/asset-cooker/cli.mjs --inspect-vat <name.vat.json> [--root <dir>]`);
@@ -614,6 +616,8 @@ export function parseCliArgs(argv) {
 
   let usedGcolFlags = false;
   let usedVatFlags = false;
+  let usedMeshFlags = false;
+  let lods;
 
   const setCommand = (next) => {
     if (command !== null && command !== next) {
@@ -675,6 +679,8 @@ export function parseCliArgs(argv) {
       setCommand('cook-ktx2');
     } else if (arg === '--cook-gltf') {
       setCommand('cook-gltf');
+    } else if (arg === '--cook-mesh') {
+      setCommand('cook-mesh');
     } else if (arg === '--cook-collision') {
       setCommand('cook-collision');
     } else if (arg === '--cook-vat') {
@@ -804,6 +810,9 @@ export function parseCliArgs(argv) {
     } else if (flagName === '--emit-rust') {
       usedVatFlags = true;
       emitRust = setUnique(emitRust, readOptValue('--emit-rust', inlineVal), '--emit-rust');
+    } else if (flagName === '--lods') {
+      usedMeshFlags = true;
+      lods = setUnique(lods, readOptValue('--lods', inlineVal), '--lods');
     } else if (arg === '--force-loop') {
       usedVatFlags = true;
       forceLoop = true;
@@ -822,8 +831,10 @@ export function parseCliArgs(argv) {
     command !== 'cook-collision' &&
     command !== 'cook-vat' &&
     command !== 'inspect-vat' &&
+    command !== 'cook-mesh' &&
     !usedGcolFlags &&
     !usedVatFlags &&
+    !usedMeshFlags &&
     !check
   ) {
     return { command, positionals, mode, colorspace, normalMap, root };
@@ -856,6 +867,7 @@ export function parseCliArgs(argv) {
     emitRust,
     forceLoop,
     jsonOnly,
+    lods,
   };
 }
 
@@ -980,6 +992,17 @@ export async function inspectVatCli(vatJsonRaw, options = {}) {
   return inspectVatFile(vatPath);
 }
 
+export async function cookMeshCli(inFileRaw, outFileRaw, options = {}) {
+  const inPath = validateSafePathArg('input GLB', inFileRaw, true, options.root);
+  const outPath = validateSafePathArg('output GLB', outFileRaw, false, options.root);
+  assertDistinctInOutPaths(inPath, outPath);
+  const lods = parseLodRatiosOption(options.lods);
+  return cookMeshFile(inPath, outPath, {
+    lods,
+    check: Boolean(options.check),
+  });
+}
+
 function assertNoOtherFlags(parsed, allowed) {
   const flags = {
     mode: parsed.mode !== undefined,
@@ -1006,6 +1029,7 @@ function assertNoOtherFlags(parsed, allowed) {
     emitRust: parsed.emitRust !== undefined,
     forceLoop: Boolean(parsed.forceLoop),
     jsonOnly: Boolean(parsed.jsonOnly),
+    lods: parsed.lods !== undefined,
   };
   for (const [k, isSet] of Object.entries(flags)) {
     if (isSet && !allowed.has(k)) {
@@ -1059,6 +1083,13 @@ export async function main(argv = process.argv.slice(2)) {
       cookGltfExternal(parsed.positionals[0], parsed.positionals[1], {
         root: parsed.root,
       });
+    } else if (parsed.command === 'cook-mesh') {
+      if (parsed.positionals.length !== 2) {
+        throw new Error('--cook-mesh expects exactly <in.glb> <out.glb>.');
+      }
+      assertNoOtherFlags(parsed, new Set(['lods', 'check', 'root']));
+      const summary = await cookMeshCli(parsed.positionals[0], parsed.positionals[1], parsed);
+      console.log(JSON.stringify(summary, null, 2));
     } else if (parsed.command === 'cook-collision') {
       if (parsed.positionals.length !== 2) {
         throw new Error('--cook-collision expects exactly <in.glb|in.tmj|in.ldtk> <out.gcol>.');

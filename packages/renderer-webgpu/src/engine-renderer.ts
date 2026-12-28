@@ -7,11 +7,22 @@ import {
 import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import {
   RENDER_ANIM_MAX_INSTANCES,
+  RENDER_INSTANCE_FLOATS,
   RENDER_INSTANCE_RECORD_BYTES,
   RENDER_MAX_BUCKETS,
   RENDER_MAX_INSTANCES,
+  RENDER_WEBGL2_TEX_WIDTH,
 } from '@gerry-engine/abi';
-import { AssetStreamer } from './asset-streamer.js';
+import {
+  AssetStreamer,
+  rebindEvictedTextureInObject,
+} from './asset-streamer.js';
+import {
+  ClusteredLightingSystem,
+  type DecalAtlasConfig,
+  type DynamicLightDesc,
+  type ProjectedDecalDesc,
+} from './clustered-lighting.js';
 import { DebugDrawOverlay } from './debug-draw.js';
 import {
   HeroSkinningManager,
@@ -28,6 +39,12 @@ import {
   StaticArchitectureBuilder,
   createDefaultStressArenaSpecs,
 } from './static-architecture.js';
+import {
+  StaticWorldChunkBuilder,
+  type StaticWorldChunkHandle,
+  type StaticWorldChunkOptions,
+} from './static-world.js';
+import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { ZeroGcTelemetryHud } from './telemetry-hud.js';
 import {
   createCohortShell,
@@ -44,6 +61,7 @@ import {
 } from './tsl-vat.js';
 import type {
   BucketDrawCommand,
+  CohortLodSelectionConfig,
   EngineRendererOptions,
   HudTelemetrySnapshot,
   PbrMaterialSpec,
@@ -52,7 +70,10 @@ import type {
   StaticBlockSpec,
   WasmRenderSyncResult,
 } from './types.js';
-import { WasmRenderArenaSync } from './wasm-arena-sync.js';
+import {
+  RENDER_ANIM_WEBGL2_TEX_HEIGHT,
+  WasmRenderArenaSync,
+} from './wasm-arena-sync.js';
 
 /**
  * SOTA Dual-Tier WebGPU / WebGL 2 Engine Renderer (`three@0.188.0` / `r188`).
@@ -74,6 +95,7 @@ export class EngineRenderer {
   public readonly renderer: WebGPURenderer;
   public readonly catalog: ProceduralPbrAssetCatalog;
   public readonly staticArchitecture = new StaticArchitectureBuilder();
+  public readonly staticWorld: StaticWorldChunkBuilder;
   public readonly heroSkinning = new HeroSkinningManager(this.scene);
   public readonly collisionDebug = new CollisionDebugOverlay();
   public readonly navDebug = new NavDebugOverlay();
@@ -95,8 +117,15 @@ export class EngineRenderer {
   private backendKind: RenderBackendKind;
   private storageResources: DualTierStorageResources | null = null;
   private animStorageResources: DualTierAnimStorageResources | null = null;
+  private clusteredLighting: ClusteredLightingSystem | null = null;
   private postPipeline: EnginePostPipeline | null = null;
   private hud: ZeroGcTelemetryHud | null = null;
+
+  private pendingDynamicLights: DynamicLightDesc[] | null = null;
+  private pendingProjectedDecals: ProjectedDecalDesc[] | null = null;
+  private pendingDecalAtlas: DecalAtlasConfig | null = null;
+  private lastTrackedHeroBoneBytes = 0;
+  private warnedUnsetVatHash = false;
 
   private hemiLight: THREE.HemisphereLight | null = null;
   private sunLight: THREE.DirectionalLight | null = null;
@@ -106,6 +135,8 @@ export class EngineRenderer {
   private shadowMapSize = 2048;
   private csmMaxFar = 180;
   private csmLightMargin = 80;
+  private readonly sunLightOffset = new THREE.Vector3(45, 78, 43);
+  private readonly scratchForward = new THREE.Vector3();
   /**
    * Three.js r188 `Renderer._onDeviceLost` permanently latches `_isDeviceLost = true` and
    * `WebGLBackend` does not rebuild destroyed GL textures/VAOs/programs on `webglcontextrestored`.
@@ -123,6 +154,19 @@ export class EngineRenderer {
   };
 
   private readonly cohortShells = new Map<number, CohortShellHandle[]>();
+  private readonly cohortLodShells = new Map<number, CohortShellHandle[]>();
+  private readonly cohortLodRegistry = new Map<
+    number,
+    {
+      readonly geometries: readonly THREE.BufferGeometry[];
+      readonly lod1Distance: number;
+      readonly lod2Distance: number;
+      readonly minSolidAngleLod0?: number;
+      readonly minSolidAngleLod1?: number;
+      readonly boundingRadius: number;
+    }
+  >();
+  private readonly registeredVatHashes = new Map<number, number>();
   private readonly cohortShadowPolicy = new Map<
     number,
     { readonly castShadow?: boolean; readonly receiveShadow?: boolean }
@@ -179,11 +223,19 @@ export class EngineRenderer {
     });
 
     this.catalog = new ProceduralPbrAssetCatalog(128);
+    this.staticWorld = new StaticWorldChunkBuilder(this.quality);
     this.streamer = new AssetStreamer({
       maxTextureVramBytes: options.maxTextureVramBytes,
       maxConcurrentLoads: options.ktx2WorkerLimit,
       baseUrl: options.baseUrl,
       basisTranscoderPath: options.transcoderPath,
+    });
+    this.streamer.addEvictionListener((evicted) => {
+      const fallback = this.streamer.fallbackTexture;
+      rebindEvictedTextureInObject(this.scene, evicted.texture, fallback);
+      this.staticWorld.rebindEvictedTexture(evicted.texture, fallback);
+      this.clusteredLighting?.rebindEvictedTexture(evicted.texture);
+      this.catalog.rebindEvictedTexture(evicted.texture, fallback);
     });
 
     // Hook unified Three.js r188 GPU device-loss & uncaptured error callbacks (WebGPU + WebGL 2)
@@ -257,6 +309,38 @@ export class EngineRenderer {
     return this.hud;
   }
 
+  public get clusteredLightingSystem(): ClusteredLightingSystem | null {
+    return this.clusteredLighting;
+  }
+
+  public get postProcessingPipeline(): EnginePostPipeline | null {
+    return this.postPipeline;
+  }
+
+  public setDynamicLights(lights: readonly DynamicLightDesc[]): void {
+    if (this.clusteredLighting) {
+      this.clusteredLighting.setDynamicLights(lights);
+    } else {
+      this.pendingDynamicLights = [...lights];
+    }
+  }
+
+  public setProjectedDecals(decals: readonly ProjectedDecalDesc[]): void {
+    if (this.clusteredLighting) {
+      this.clusteredLighting.setProjectedDecals(decals);
+    } else {
+      this.pendingProjectedDecals = [...decals];
+    }
+  }
+
+  public registerDecalAtlas(atlas: DecalAtlasConfig): void {
+    if (this.clusteredLighting) {
+      this.clusteredLighting.registerDecalAtlas(atlas);
+    } else {
+      this.pendingDecalAtlas = atlas;
+    }
+  }
+
   /**
    * Negotiates GPU adapter/device (or WebGL 2 fallback), initializes KTX2/meshopt loaders,
    * CSM shadows, procedural IBL, static `BatchedMesh`, `RenderPipeline`, and Tier-2 HUD.
@@ -294,6 +378,23 @@ export class EngineRenderer {
       undefined,
       RENDER_ANIM_MAX_INSTANCES,
     );
+
+    this.clusteredLighting = new ClusteredLightingSystem(isWebGPU, this.quality);
+    if (this.pendingDecalAtlas) {
+      this.clusteredLighting.registerDecalAtlas(this.pendingDecalAtlas);
+      this.pendingDecalAtlas = null;
+    }
+    if (this.pendingDynamicLights) {
+      this.clusteredLighting.setDynamicLights(this.pendingDynamicLights);
+      this.pendingDynamicLights = null;
+    }
+    if (this.pendingProjectedDecals) {
+      this.clusteredLighting.setProjectedDecals(this.pendingProjectedDecals);
+      this.pendingProjectedDecals = null;
+    }
+    this.scene.add(this.clusteredLighting.lightMarker);
+    this.staticArchitecture.attachClusteredLighting(this.clusteredLighting);
+    this.staticWorld.attachClusteredLighting(this.clusteredLighting);
 
     this.scene.add(this.collisionDebug.object3d);
     this.scene.add(this.navDebug.object3d);
@@ -360,7 +461,7 @@ export class EngineRenderer {
     const pixelCount = pxW * pxH;
 
     // 1. Primary render targets: rgba16float (8 B/px) + depth32float (4 B/px) +
-    //    BloomNode (11 HalfFloat mip RTs ~= 0.92 * HDR) + FXAA convertToTexture RTT (~8 B/px)
+    //    BloomNode (~0.92 * HDR) + FXAA convertToTexture RTT (~8 B/px) + half-res GTAO/BilateralBlur
     const hdrColorBytes = pixelCount * 8;
     const depthBytes = pixelCount * 4;
     let postBytes = 0;
@@ -371,17 +472,26 @@ export class EngineRenderer {
       if (this.postPipeline.isFxaaEnabled) {
         postBytes += pixelCount * 8;
       }
+      postBytes += this.postPipeline.getGtaoVramBytes(pxW, pxH);
     }
 
     // 2. CSM Directional Shadow depth maps (`depth32float` = 4 B/texel per cascade)
     const shadowBytes =
       this.shadowCascades * this.shadowMapSize * this.shadowMapSize * 4;
 
-    // 3. Fixed 65,536 x 32 B = 2.00 MiB dynamic instance SSBO / 2048x64 RGBA32F DataTexture
+    // 3. Fixed 2.00 MiB dynamic instance arena + 640 KiB VAT anim storage + Hero RGBA32F bone textures + Clustered 70 KiB
     const instanceArenaBytes =
       RENDER_MAX_INSTANCES * RENDER_INSTANCE_RECORD_BYTES;
+    const animArenaBytes = this.animStorageResources?.ssboAttr
+      ? this.animStorageResources.ssboAttr.array.byteLength
+      : this.animStorageResources?.webglDataTex
+        ? RENDER_WEBGL2_TEX_WIDTH * RENDER_ANIM_WEBGL2_TEX_HEIGHT * 16
+        : RENDER_ANIM_MAX_INSTANCES * 16;
+    const heroBoneBytes = this.heroSkinning.getBoneTexturesVramBytes();
+    this.lastTrackedHeroBoneBytes = heroBoneBytes;
+    const clusteredBytes = this.clusteredLighting?.getVramBytes() ?? 0;
 
-    // 4. Procedural PBR texture sets (5 triplets x 3 maps x 128x128 RGBA8 x 4/3 mips = ~1.31 MiB) + PMREM IBL + VBOs + HUD
+    // 4. Procedural PBR texture sets + PMREM IBL + VBOs + HUD
     const fixedMapsAndBuffersBytes = Math.ceil(
       5 * 3 * 128 * 128 * 4 * (4 / 3) + 1.85 * 1024 * 1024,
     );
@@ -392,6 +502,9 @@ export class EngineRenderer {
         postBytes +
         shadowBytes +
         instanceArenaBytes +
+        animArenaBytes +
+        heroBoneBytes +
+        clusteredBytes +
         fixedMapsAndBuffersBytes,
     );
   }
@@ -442,7 +555,8 @@ export class EngineRenderer {
       sun.shadow.shadowNode = csm;
       this.csmShadowNode = csm;
     } else {
-      // Single-cascade mobile-balanced preset: expand orthographic bounds from Three.js's 10m default to 150m x 150m
+      // Single-cascade mobile-balanced preset: expand orthographic bounds to 150m x 150m
+      // and snap frustum target dynamically around active camera zone
       sun.shadow.camera.left = -75;
       sun.shadow.camera.right = 75;
       sun.shadow.camera.top = 75;
@@ -454,6 +568,35 @@ export class EngineRenderer {
     this.scene.add(sun);
     this.scene.add(sun.target);
     this.sunLight = sun;
+    if (cascades === 1) {
+      this.updateMobileSingleCascadeFrustum();
+    }
+  }
+
+  private updateMobileSingleCascadeFrustum(): void {
+    if (!this.sunLight || this.csmShadowNode) return;
+    this.camera.updateMatrixWorld();
+    this.scratchForward.set(0, 0, -1).applyQuaternion(this.camera.quaternion);
+    const lookAhead = 20;
+    let tx = this.camera.position.x + this.scratchForward.x * lookAhead;
+    let ty = Math.max(0, this.camera.position.y * 0.25);
+    let tz = this.camera.position.z + this.scratchForward.z * lookAhead;
+
+    // Texel-snap shadow focus so edges do not swim across pixels while moving
+    const texelSize = 150 / Math.max(1, this.shadowMapSize);
+    tx = Math.round(tx / texelSize) * texelSize;
+    ty = Math.round(ty / texelSize) * texelSize;
+    tz = Math.round(tz / texelSize) * texelSize;
+
+    this.sunLight.target.position.set(tx, ty, tz);
+    this.sunLight.position.set(
+      tx + this.sunLightOffset.x,
+      ty + this.sunLightOffset.y,
+      tz + this.sunLightOffset.z,
+    );
+    this.sunLight.target.updateMatrixWorld();
+    this.sunLight.updateMatrixWorld();
+    this.sunLight.shadow.camera.updateProjectionMatrix();
   }
 
   private computeCsmShadowFar(maxFar: number, lightMargin: number): number {
@@ -591,6 +734,9 @@ export class EngineRenderer {
     vat: VatMaterialBinding,
   ): void {
     validateIndexedVatGeometry(geometry);
+    if (vat.clipTableHash !== undefined) {
+      this.registeredVatHashes.set(meshId >>> 0, vat.clipTableHash >>> 0);
+    }
     this.registerCohortGeometry(meshId, geometry);
     this.registerCohortMaterial(materialId, {
       ...materialSpec,
@@ -634,19 +780,23 @@ export class EngineRenderer {
   }
 
   private evictCohortShellsMatching(predicate: (shell: CohortShellHandle) => boolean): void {
-    for (const [key, pool] of this.cohortShells) {
-      if (pool.length === 0 || !predicate(pool[0]!)) continue;
-      for (const shell of pool) {
-        this.scene.remove(shell.mesh);
-        shell.instancedGeometry.dispose();
-        shell.material.dispose();
-        const prevIdx = this.activeShellsPrevFrame.indexOf(shell);
-        if (prevIdx >= 0) {
-          this.activeShellsPrevFrame.splice(prevIdx, 1);
+    const pruneMap = (map: Map<number, CohortShellHandle[]>): void => {
+      for (const [key, pool] of map) {
+        if (pool.length === 0 || !predicate(pool[0]!)) continue;
+        for (const shell of pool) {
+          this.scene.remove(shell.mesh);
+          shell.instancedGeometry.dispose();
+          shell.material.dispose();
+          const prevIdx = this.activeShellsPrevFrame.indexOf(shell);
+          if (prevIdx >= 0) {
+            this.activeShellsPrevFrame.splice(prevIdx, 1);
+          }
         }
+        map.delete(key);
       }
-      this.cohortShells.delete(key);
-    }
+    };
+    pruneMap(this.cohortShells);
+    pruneMap(this.cohortLodShells);
   }
 
   /** Registers or overrides a dynamic cohort geometry for `mesh_id`, invalidating cached shells. */
@@ -654,6 +804,91 @@ export class EngineRenderer {
     const id = meshId >>> 0;
     this.catalog.registerGeometry(id, geometry);
     this.evictCohortShellsMatching((shell) => shell.meshId === id);
+  }
+
+  /**
+   * Registers a 3-tier `[LOD0, LOD1, LOD2]` geometry chain for cohort `meshId`.
+   * Distances/solid-angles automatically select LOD0 (<28m), LOD1 (28-65m), or LOD2 (>=65m).
+   */
+  public registerCohortMeshLods(
+    meshId: number,
+    lodGeoms: readonly THREE.BufferGeometry[],
+    config?: CohortLodSelectionConfig,
+  ): void {
+    if (lodGeoms.length === 0) {
+      throw new RangeError('registerCohortMeshLods requires at least 1 geometry (LOD0)');
+    }
+    const id = meshId >>> 0;
+    const lod0 = lodGeoms[0]!;
+    if (!lod0.boundingSphere) lod0.computeBoundingSphere();
+    const boundingRadius = Math.max(0.25, lod0.boundingSphere?.radius ?? 1.0);
+
+    this.cohortLodRegistry.set(id, {
+      geometries: [...lodGeoms],
+      lod1Distance: config?.lod1Distance ?? 28,
+      lod2Distance: config?.lod2Distance ?? 65,
+      minSolidAngleLod0: config?.minSolidAngleLod0,
+      minSolidAngleLod1: config?.minSolidAngleLod1,
+      boundingRadius,
+    });
+    this.registerCohortGeometry(id, lod0);
+  }
+
+  /** Evaluates which LOD tier (`0`, `1`, or `2`) should render for `meshId` at distance `distanceToCamera`. */
+  public selectCohortLodLevel(
+    meshId: number,
+    distanceToCamera: number,
+    scale = 1,
+  ): number {
+    const entry = this.cohortLodRegistry.get(meshId >>> 0);
+    if (!entry || entry.geometries.length <= 1) return 0;
+
+    const safeDist = Math.max(0.01, distanceToCamera);
+    const maxTier = Math.min(2, entry.geometries.length - 1);
+    const solidAngle = (entry.boundingRadius * Math.max(0.05, scale)) / safeDist;
+
+    if (
+      maxTier >= 2 &&
+      (safeDist >= entry.lod2Distance ||
+        (entry.minSolidAngleLod1 !== undefined && solidAngle < entry.minSolidAngleLod1))
+    ) {
+      return 2;
+    }
+    if (
+      safeDist >= entry.lod1Distance ||
+      (entry.minSolidAngleLod0 !== undefined && solidAngle < entry.minSolidAngleLod0)
+    ) {
+      return 1;
+    }
+    return 0;
+  }
+
+  /** Adds a static world batched chunk built from a cooked `.glb` (`GLTF`) or `THREE.Object3D`. */
+  public addStaticWorldChunk(
+    source: THREE.Object3D | GLTF,
+    options?: StaticWorldChunkOptions,
+  ): StaticWorldChunkHandle {
+    const handle = this.staticWorld.buildChunk(source, {
+      ...options,
+      quality: options?.quality ?? this.quality,
+      clusteredLighting:
+        options?.clusteredLighting !== undefined
+          ? options.clusteredLighting
+          : this.clusteredLighting,
+    });
+    this.scene.add(handle.group);
+    return handle;
+  }
+
+  /** Loads and batches a cooked multi-material static world `.glb` chunk via `AssetStreamer`. */
+  public async loadStaticWorldChunk(
+    url: string,
+    options?: StaticWorldChunkOptions,
+  ): Promise<StaticWorldChunkHandle> {
+    const gltf = await this.streamer.loadGltf(url);
+    const handle = this.addStaticWorldChunk(gltf, options);
+    this.streamer.trackMaterialSlots(handle.group);
+    return handle;
   }
 
   /** Registers or overrides a dynamic cohort PBR material spec for `material_id`, invalidating cached shells. */
@@ -667,16 +902,51 @@ export class EngineRenderer {
     meshId: number,
     materialId: number,
     slotIndex = 0,
+    lodTier = 0,
   ): CohortShellHandle {
-    const key = packCohortKey(meshId, materialId);
-    let pool = this.cohortShells.get(key);
-    if (!pool) {
-      pool = [];
-      this.cohortShells.set(key, pool);
-    }
-    const existing = pool[slotIndex];
-    if (existing) return existing;
+    const clampedLod = Math.max(0, Math.min(2, lodTier));
+    if (clampedLod === 0) {
+      const key = packCohortKey(meshId, materialId);
+      let pool = this.cohortShells.get(key);
+      if (!pool) {
+        pool = [];
+        this.cohortShells.set(key, pool);
+      }
+      const existing = pool[slotIndex];
+      if (existing) return existing;
 
+      return this.allocateCohortShellIntoPool(
+        pool,
+        meshId,
+        materialId,
+        slotIndex,
+        this.catalog.getOrSynthesizeGeometry(meshId),
+      );
+    }
+
+    const lodMapKey = (((packCohortKey(meshId, materialId) >>> 0) * 4 + clampedLod) >>> 0);
+    let lodPool = this.cohortLodShells.get(lodMapKey);
+    if (!lodPool) {
+      lodPool = [];
+      this.cohortLodShells.set(lodMapKey, lodPool);
+    }
+    const existingLod = lodPool[slotIndex];
+    if (existingLod) return existingLod;
+
+    const lodEntry = this.cohortLodRegistry.get(meshId >>> 0);
+    const lodGeom =
+      lodEntry?.geometries[Math.min(clampedLod, lodEntry.geometries.length - 1)] ??
+      this.catalog.getOrSynthesizeGeometry(meshId);
+    return this.allocateCohortShellIntoPool(lodPool, meshId, materialId, slotIndex, lodGeom);
+  }
+
+  private allocateCohortShellIntoPool(
+    pool: CohortShellHandle[],
+    meshId: number,
+    materialId: number,
+    slotIndex: number,
+    baseGeom: THREE.BufferGeometry,
+  ): CohortShellHandle {
     if (!this.storageResources) {
       throw new Error('EngineRenderer.init() must complete before creating cohort shells');
     }
@@ -691,7 +961,6 @@ export class EngineRenderer {
       );
     }
 
-    const baseGeom = this.catalog.getOrSynthesizeGeometry(meshId);
     const matSpec = this.catalog.getOrSynthesizeMaterialSpec(materialId);
     const exactPolicy = this.cohortShadowPolicy.get(packCohortKey(meshId, materialId));
     const meshPolicy = this.cohortShadowPolicy.get(packCohortKey(meshId, 0xffff));
@@ -708,6 +977,7 @@ export class EngineRenderer {
       castShadow,
       receiveShadow,
       this.animStorageResources,
+      this.clusteredLighting,
     );
     pool[slotIndex] = shell;
     this.scene.add(shell.mesh);
@@ -764,8 +1034,37 @@ export class EngineRenderer {
         animSsboAttr: this.animStorageResources.ssboAttr,
         animWebglDataTex: this.animStorageResources.webglDataTex,
       });
+
+      if (this.registeredVatHashes.size > 0) {
+        const wasmHash = animRes.clipTableHash >>> 0;
+        const isUnsetSentinel = wasmHash === 0 || wasmHash === 0x811c9dc5;
+        for (const [vatMeshId, expectedHash] of this.registeredVatHashes) {
+          if (wasmHash !== expectedHash) {
+            const msg = `VAT clipTableHash mismatch on meshId=${vatMeshId}: Wasm=${wasmHash}, expected=${expectedHash}`;
+            if (!isUnsetSentinel || this.options.strictVatClipHash === true) {
+              this.options.onError?.({
+                api: this.backendKind,
+                type: 'VatClipTableMismatch',
+                message: msg,
+              });
+              throw new Error(msg);
+            }
+            if (!this.warnedUnsetVatHash) {
+              this.warnedUnsetVatHash = true;
+              console.warn(`[EngineRenderer] ${msg} (strictVatClipHash=false, continuing)`);
+            }
+          }
+        }
+      }
+
       animFirstInstance = animRes.animFirstInstance;
       this.heroSkinning.syncFromArena(this.arenaSync, animRes.heroCount);
+      if (
+        animRes.heroCount > 0 &&
+        this.heroSkinning.getBoneTexturesVramBytes() !== this.lastTrackedHeroBoneBytes
+      ) {
+        this.updateResidentEngineVramTelemetry();
+      }
     }
 
     if (
@@ -805,6 +1104,9 @@ export class EngineRenderer {
       if (projectionChanged) {
         this.csmShadowNode?.updateFrustums();
       }
+      if (!this.csmShadowNode) {
+        this.updateMobileSingleCascadeFrustum();
+      }
     }
 
     // Hide only shells that were active on the previous frame in O(B_prev)
@@ -816,20 +1118,40 @@ export class EngineRenderer {
     this.activeShellsPrevFrame.length = 0;
     this.bucketCursorByKey.clear();
 
-    // Bind active buckets in O(B_curr) with bounds clamping and duplicate-(meshId,materialId) safety
+    // Bind active buckets in O(B_curr) with bounds clamping, 3-tier LOD selection, and duplicate safety
     const maxVisible = Math.min(syncRes.visibleInstanceCount, RENDER_MAX_INSTANCES);
     const bucketCount = syncRes.activeBucketCount;
+    const instancesView = this.arenaSync.currentInstancesView;
+    const camX = this.camera.position.x;
+    const camY = this.camera.position.y;
+    const camZ = this.camera.position.z;
+
     for (let b = 0; b < bucketCount; b++) {
       const cmd = this.arenaSync.readBucket(b, this.scratchBucket);
       if (cmd.instanceCount === 0 || cmd.firstInstance >= maxVisible) continue;
       const clampedCount = Math.min(cmd.instanceCount, maxVisible - cmd.firstInstance);
       if (clampedCount <= 0) continue;
 
-      const key = packCohortKey(cmd.meshId, cmd.materialId);
-      const slotIndex = this.bucketCursorByKey.get(key) ?? 0;
-      this.bucketCursorByKey.set(key, slotIndex + 1);
+      let lodTier = 0;
+      if (this.cohortLodRegistry.has(cmd.meshId >>> 0) && instancesView) {
+        const baseFloat = cmd.firstInstance * RENDER_INSTANCE_FLOATS;
+        const dx = (instancesView[baseFloat] ?? 0) - camX;
+        const dy = (instancesView[baseFloat + 1] ?? 0) - camY;
+        const dz = (instancesView[baseFloat + 2] ?? 0) - camZ;
+        const scale = instancesView[baseFloat + 3] ?? 1;
+        lodTier = this.selectCohortLodLevel(cmd.meshId, Math.hypot(dx, dy, dz), scale);
+      }
 
-      const shell = this.getOrCreateCohortShell(cmd.meshId, cmd.materialId, slotIndex);
+      const lodKey = (((packCohortKey(cmd.meshId, cmd.materialId) >>> 0) * 4 + lodTier) >>> 0);
+      const slotIndex = this.bucketCursorByKey.get(lodKey) ?? 0;
+      this.bucketCursorByKey.set(lodKey, slotIndex + 1);
+
+      const shell = this.getOrCreateCohortShell(
+        cmd.meshId,
+        cmd.materialId,
+        slotIndex,
+        lodTier,
+      );
       shell.uFirstInstance.value = cmd.firstInstance;
       if (shell.uAnimFirst) {
         shell.uAnimFirst.value = animFirstInstance;
@@ -843,9 +1165,19 @@ export class EngineRenderer {
     return syncRes;
   }
 
-  /** Renders the currently configured scene + post-pipeline + optional HUD snapshot. */
+  /** Renders the currently configured scene + clustered pass + post-pipeline + optional HUD snapshot. */
   public renderCurrentScene(telemetry?: HudTelemetrySnapshot): void {
     if (this.deviceLost) return;
+
+    if (!this.csmShadowNode) {
+      this.updateMobileSingleCascadeFrustum();
+    }
+
+    if (this.clusteredLighting) {
+      const pxW = Math.max(1, Math.floor(this.width * this.pixelRatio));
+      const pxH = Math.max(1, Math.floor(this.height * this.pixelRatio));
+      this.clusteredLighting.prepareAndDispatch(this.camera, this.renderer, pxW, pxH);
+    }
 
     if (this.hud) {
       this.hud.syncEnabledUniform();
@@ -923,6 +1255,16 @@ export class EngineRenderer {
       }
     }
     this.cohortShells.clear();
+    for (const pool of this.cohortLodShells.values()) {
+      for (const shell of pool) {
+        this.scene.remove(shell.mesh);
+        shell.instancedGeometry.dispose();
+        shell.material.dispose();
+      }
+    }
+    this.cohortLodShells.clear();
+    this.cohortLodRegistry.clear();
+    this.registeredVatHashes.clear();
     this.activeShellsPrevFrame.length = 0;
     this.bucketCursorByKey.clear();
 
@@ -933,6 +1275,9 @@ export class EngineRenderer {
     this.hud = null;
 
     this.staticArchitecture.dispose();
+    this.staticWorld.dispose();
+    this.clusteredLighting?.dispose();
+    this.clusteredLighting = null;
     this.heroSkinning.dispose();
     this.collisionDebug.dispose();
     this.navDebug.dispose();

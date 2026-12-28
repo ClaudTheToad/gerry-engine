@@ -18,6 +18,8 @@ interface PooledHeroInstance {
   readonly skinnedMeshes: THREE.SkinnedMesh[];
   readonly mixer: THREE.AnimationMixer;
   readonly actions: THREE.AnimationAction[];
+  readonly archetypeId: number;
+  entityId: number;
   active: boolean;
 }
 
@@ -42,6 +44,10 @@ export class HeroSkinningManager {
   private readonly scene: THREE.Scene;
   private readonly maxHeroes: number;
   private readonly archetypes = new Map<number, RegisteredArchetype>();
+  private readonly entityToInstance = new Map<number, PooledHeroInstance>();
+  private readonly matchedScratch: (PooledHeroInstance | null)[] = new Array(
+    RENDER_HERO_MAX_COUNT,
+  ).fill(null);
   private readonly heroSample: RenderHeroSample = {
     posScale: [0, 0, 0, 1],
     rotQuat: [0, 0, 0, 1],
@@ -88,6 +94,11 @@ export class HeroSkinningManager {
     const id = archetypeId >>> 0;
     const prev = this.archetypes.get(id);
     if (!prev) return;
+    for (const [entityId, inst] of this.entityToInstance) {
+      if (inst.archetypeId === id) {
+        this.entityToInstance.delete(entityId);
+      }
+    }
     for (const inst of prev.pool) {
       this.disposePooledInstance(inst);
     }
@@ -106,6 +117,32 @@ export class HeroSkinningManager {
       if (inst.active) out.push(inst.root);
     }
     return out;
+  }
+
+  public getInstanceForEntity(entityId: number): THREE.Object3D | null {
+    return this.entityToInstance.get(entityId >>> 0)?.root ?? null;
+  }
+
+  /** Computes exact resident VRAM footprint of all pooled `Skeleton.boneTexture` GPU buffers. */
+  public getBoneTexturesVramBytes(): number {
+    let total = 0;
+    const seen = new Set<THREE.Texture>();
+    for (const arch of this.archetypes.values()) {
+      for (const inst of arch.pool) {
+        for (const sm of inst.skinnedMeshes) {
+          const tex = sm.skeleton.boneTexture;
+          if (!tex || seen.has(tex)) continue;
+          seen.add(tex);
+          const img = tex.image as { width?: number; height?: number; data?: ArrayBufferView } | undefined;
+          if (img?.data && typeof img.data.byteLength === 'number') {
+            total += img.data.byteLength;
+          } else if (img && typeof img.width === 'number' && typeof img.height === 'number') {
+            total += img.width * img.height * 16;
+          }
+        }
+      }
+    }
+    return total;
   }
 
   private acquireInstance(arch: RegisteredArchetype): PooledHeroInstance | null {
@@ -149,6 +186,8 @@ export class HeroSkinningManager {
       skinnedMeshes,
       mixer,
       actions,
+      archetypeId: arch.archetypeId,
+      entityId: -1,
       active: true,
     };
     arch.pool.push(created);
@@ -198,7 +237,7 @@ export class HeroSkinningManager {
         act.enabled = true;
         act.paused = false;
         act.setEffectiveWeight(blendB);
-        act.time = 0;
+        act.time = phaseA * dur;
       } else {
         act.setEffectiveWeight(0);
       }
@@ -225,12 +264,49 @@ export class HeroSkinningManager {
     const clamped = Math.max(0, Math.min(this.maxHeroes, heroCount));
     let posedCount = 0;
 
+    // Pass 1: preserve stable entityId -> PooledHeroInstance bindings across spawns/despawns/swaps
     for (let i = 0; i < clamped; i++) {
       arenaSync.readHero(i, this.heroSample);
-      const arch = this.archetypes.get(this.heroSample.archetypeId >>> 0);
+      const archId = this.heroSample.archetypeId >>> 0;
+      const arch = this.archetypes.get(archId);
+      if (!arch) {
+        this.matchedScratch[i] = null;
+        continue;
+      }
+      const entityId = this.heroSample.entityId >>> 0;
+      const existing = this.entityToInstance.get(entityId);
+      if (existing && existing.archetypeId === archId && !existing.active) {
+        existing.active = true;
+        this.matchedScratch[i] = existing;
+        this.poseInstance(existing, this.heroSample);
+        posedCount += 1;
+      } else {
+        this.matchedScratch[i] = null;
+      }
+    }
+
+    // Release stale entities before acquiring slots for newly spawned heroes
+    for (const [entityId, inst] of this.entityToInstance) {
+      if (!inst.active) {
+        inst.entityId = -1;
+        this.entityToInstance.delete(entityId);
+      }
+    }
+
+    // Pass 2: assign pooled instances for newly entered heroes (and fallback legacy entityId=0 collisions)
+    for (let i = 0; i < clamped; i++) {
+      if (this.matchedScratch[i] !== null) continue;
+      arenaSync.readHero(i, this.heroSample);
+      const archId = this.heroSample.archetypeId >>> 0;
+      const arch = this.archetypes.get(archId);
       if (!arch) continue;
       const inst = this.acquireInstance(arch);
       if (!inst) continue;
+      const entityId = this.heroSample.entityId >>> 0;
+      inst.entityId = entityId;
+      if (!this.entityToInstance.has(entityId)) {
+        this.entityToInstance.set(entityId, inst);
+      }
       this.poseInstance(inst, this.heroSample);
       posedCount += 1;
     }
@@ -262,6 +338,7 @@ export class HeroSkinningManager {
         this.disposePooledInstance(inst);
       }
     }
+    this.entityToInstance.clear();
     this.archetypes.clear();
     this.activeHeroCount = 0;
   }

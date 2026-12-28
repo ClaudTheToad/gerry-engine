@@ -7,6 +7,7 @@ export const RENDERER_STAGE1_READY = {
 
 export type {
   BucketDrawCommand,
+  CohortLodSelectionConfig,
   EngineRendererOptions,
   HudTelemetrySnapshot,
   PbrMaterialSpec,
@@ -60,6 +61,8 @@ export {
   vatSampleCpu,
   type VatAssetMetadata,
   type VatAssetTextures,
+  type VatCanonicalMeshMeta,
+  type VatCanonicalTextureMeta,
   type VatClipMeta,
 } from './vat-asset.js';
 
@@ -68,6 +71,7 @@ export {
   createVatSampleNodes,
   decodeOctNormalUNorm8TSL,
   validateIndexedVatGeometry,
+  type VatBindingOptions,
   type VatMaterialBinding,
   type VatSampleNodes,
 } from './tsl-vat.js';
@@ -110,6 +114,56 @@ export {
 } from './static-architecture.js';
 
 export {
+  STATIC_WORLD_MAX_DRAWS_PER_CHUNK,
+  STATIC_WORLD_MOBILE_MAX_TEXTURE_TAPS,
+  StaticWorldChunkBuilder,
+  extractCookedLodGeometries,
+  type CookedMeshLodDescriptor,
+  type StaticWorldChunkHandle,
+  type StaticWorldChunkOptions,
+} from './static-world.js';
+
+export {
+  CLUSTER_DECAL_BUFFER_BYTES,
+  CLUSTER_DECAL_VEC4_STRIDE,
+  CLUSTER_EMPTY_ZBIN_WORD,
+  CLUSTER_LIGHT_BUFFER_BYTES,
+  CLUSTER_LIGHT_VEC4_STRIDE,
+  CLUSTER_MAX_DECALS,
+  CLUSTER_MAX_LIGHTS,
+  CLUSTER_MAX_TILES,
+  CLUSTER_PRESET_LIMITS,
+  CLUSTER_TILE_BITMASK_BUFFER_BYTES,
+  CLUSTER_TILE_VEC4_STRIDE,
+  CLUSTER_TOTAL_BUFFER_BYTES,
+  CLUSTER_WORDS_PER_TILE,
+  CLUSTER_ZBIN_BUFFER_BYTES,
+  CLUSTER_ZBIN_UBO_VEC4_COUNT,
+  CLUSTER_Z_BINS,
+  CLUSTER_Z_MAX,
+  CLUSTER_Z_NEAR,
+  ClusteredLightMarker,
+  ClusteredLightingSystem,
+  binSpheresToTilesCpu,
+  clusterBinRangeZ,
+  computeClusterTileGrid,
+  computeZBinRanges,
+  packParams888ToF32,
+  packRgba6ToF32,
+  packUint12PairToF32,
+  packZBinRange,
+  sphereIntersectsTileFrustum,
+  unpackZBinRange,
+  zToClusterBin,
+  type ClusterSortableBounds,
+  type ClusterTileGrid,
+  type DecalAtlasConfig,
+  type DynamicLightDesc,
+  type DynamicLightType,
+  type ProjectedDecalDesc,
+} from './clustered-lighting.js';
+
+export {
   AssetStreamer,
   BASIS_TRANSCODER_WASM_URL,
   BASIS_TRANSCODER_WORKER_URL,
@@ -117,6 +171,7 @@ export {
   computeSolidAnglePriority,
   estimateTextureVramBytes,
   inferCompressedBlockKind,
+  rebindEvictedTextureInObject,
   registerCspSafeGlbImagePlugin,
   type GpuCompressedBlockKind,
   type StreamRequestOptions,
@@ -124,7 +179,10 @@ export {
 } from './asset-streamer.js';
 
 export {
+  BLUE_NOISE_LUT_BYTES,
+  BLUE_NOISE_LUT_SIZE,
   EnginePostPipeline,
+  createBlueNoise64Texture,
   type PostPipelineConfig,
 } from './post-pipeline.js';
 

@@ -34,6 +34,7 @@ import {
 } from '@gerry-engine/abi';
 import type { PbrMaterialSpec } from './types.js';
 import { createVatSampleNodes } from './tsl-vat.js';
+import type { ClusteredLightingSystem } from './clustered-lighting.js';
 
 export interface DualTierStorageResources {
   readonly isWebGPU: boolean;
@@ -259,6 +260,7 @@ export function createCohortNodeMaterial(
   spec: PbrMaterialSpec,
   storageRes: DualTierStorageResources,
   animStorageRes?: DualTierAnimStorageResources | null,
+  clusteredLighting?: ClusteredLightingSystem | null,
 ): {
   material: MeshStandardNodeMaterial;
   uFirstInstance: UniformNode<number>;
@@ -393,6 +395,10 @@ export function createCohortNodeMaterial(
     return quatRotateTSL(rotQuat, localPos.mul(posScale.w)).add(posScale.xyz);
   })();
 
+  if (!spec.unlit && clusteredLighting) {
+    clusteredLighting.applyDecalsToNodeMaterial(mat);
+  }
+
   return { material: mat, uFirstInstance, uAnimFirst };
 }
 
@@ -420,6 +426,7 @@ export function createCohortShell(
   castShadow = true,
   receiveShadow = true,
   animStorageRes?: DualTierAnimStorageResources | null,
+  clusteredLighting?: ClusteredLightingSystem | null,
 ): CohortShellHandle {
   const instGeom = new THREE.InstancedBufferGeometry();
   instGeom.name = `CohortInstGeom_m${meshId}_mat${materialId}`;
@@ -436,6 +443,7 @@ export function createCohortShell(
     spec,
     storageRes,
     animStorageRes,
+    clusteredLighting,
   );
 
   const mesh = new THREE.Mesh(instGeom, material);
