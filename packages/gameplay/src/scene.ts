@@ -175,6 +175,7 @@ export interface GameplaySceneDeps {
   readonly camera: GameplayCamera;
   readonly ai: GameplayAi;
   readonly shapeIds: Record<string, ShapeId>;
+  readonly shapeSpecs?: ReadonlyMap<number, ShapeSpec>;
   readonly soundIds: Record<string, SoundId>;
   readonly disposables: DisposableHandle[];
 }
@@ -278,6 +279,46 @@ export class GameplayScene implements SceneFacade {
     if (!params) return false;
     this.deps.audio.setReverbParams(params);
     return true;
+  }
+
+  public setNodePose(
+    name: string,
+    x: number,
+    y: number,
+    z: number,
+    qx?: number,
+    qy?: number,
+    qz?: number,
+    qw?: number,
+    scale?: number,
+  ): boolean {
+    const sw = this.hostCtx?.renderer?.staticWorld as
+      | { setDynamicNodePose?: (...args: unknown[]) => boolean }
+      | undefined;
+    if (sw && typeof sw.setDynamicNodePose === 'function') {
+      return sw.setDynamicNodePose(name, x, y, z, qx, qy, qz, qw, scale);
+    }
+    return false;
+  }
+
+  public setNodeOffset(
+    name: string,
+    dx: number,
+    dy: number,
+    dz: number,
+    qx?: number,
+    qy?: number,
+    qz?: number,
+    qw?: number,
+    scale?: number,
+  ): boolean {
+    const sw = this.hostCtx?.renderer?.staticWorld as
+      | { setDynamicNodeOffset?: (...args: unknown[]) => boolean }
+      | undefined;
+    if (sw && typeof sw.setDynamicNodeOffset === 'function') {
+      return sw.setDynamicNodeOffset(name, dx, dy, dz, qx, qy, qz, qw, scale);
+    }
+    return false;
   }
 
   public async load(urlOrData: string | GerrySceneV1): Promise<GerrySceneV1> {
@@ -430,6 +471,11 @@ export class GameplayScene implements SceneFacade {
           chunkId,
           castShadow: chunk.castShadow,
           receiveShadow: chunk.receiveShadow,
+          excludeNodes: chunk.excludeNodes,
+          excludePrefixes: chunk.excludePrefixes,
+          dynamicNodes: chunk.dynamicNodes,
+          dynamicPrefixes: chunk.dynamicPrefixes,
+          animations: chunk.animations,
         });
         if (chunk.materialOverrides) {
           for (const mat of handle.materials) {
@@ -452,7 +498,17 @@ export class GameplayScene implements SceneFacade {
             if (ov.transparent !== undefined) stdMat.transparent = ov.transparent;
             if (ov.alphaTest !== undefined) stdMat.alphaTest = ov.alphaTest;
             if (ov.depthWrite !== undefined) stdMat.depthWrite = ov.depthWrite;
+            if (ov.depthTest !== undefined) stdMat.depthTest = ov.depthTest;
             if (ov.polygonOffset !== undefined) stdMat.polygonOffset = ov.polygonOffset;
+            if (ov.polygonOffsetFactor !== undefined) {
+              stdMat.polygonOffsetFactor = ov.polygonOffsetFactor;
+            }
+            if (ov.polygonOffsetUnits !== undefined) {
+              stdMat.polygonOffsetUnits = ov.polygonOffsetUnits;
+            }
+            if (ov.toneMapped !== undefined) stdMat.toneMapped = ov.toneMapped;
+            if (ov.opacity !== undefined) stdMat.opacity = ov.opacity;
+            stdMat.needsUpdate = true;
           }
         }
         this.deps.disposables.push(handle);
@@ -550,11 +606,28 @@ export class GameplayScene implements SceneFacade {
           : Object.values(scene.assets.vatArchetypes);
         for (let i = 0; i < vats.length; i++) {
           const v = vats[i]!;
-          const fallback =
+          const shapeId =
             v.shape && this.deps.shapeIds[v.shape] !== undefined
               ? (this.deps.shapeIds[v.shape] as number)
-              : nextSceneShapeId++;
-          await registerSceneVatArchetype(ctx, v, fallback, baseUrl, this.deps.disposables);
+              : undefined;
+          const shapeSpec =
+            shapeId !== undefined ? this.deps.shapeSpecs?.get(shapeId >>> 0) : undefined;
+          const resolvedSpec =
+            v.meshId === undefined && shapeSpec?.meshId !== undefined
+              ? {
+                  ...v,
+                  meshId: shapeSpec.meshId,
+                  materialId: v.materialId ?? shapeSpec.materialId ?? shapeSpec.meshId,
+                }
+              : v;
+          const fallback = shapeId ?? nextSceneShapeId++;
+          await registerSceneVatArchetype(
+            ctx,
+            resolvedSpec,
+            fallback,
+            baseUrl,
+            this.deps.disposables,
+          );
         }
       }
 

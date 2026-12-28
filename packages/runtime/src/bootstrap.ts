@@ -174,6 +174,8 @@ export interface BootstrapEngineOptions {
   readonly forceSimd128?: boolean;
   readonly quality?: QualityPreset;
   readonly aiQuality?: AiQualityTierName;
+  readonly seed?: number;
+  readonly tour?: boolean;
   readonly enablePostProcessing?: boolean;
   readonly enableHud?: boolean;
   readonly autoLockOnCanvasClick?: boolean;
@@ -1224,6 +1226,8 @@ export async function bootstrapEngine(
         forceWebGL,
         quality,
         ...(options.aiQuality ? { aiQuality: options.aiQuality } : {}),
+        ...(options.seed !== undefined ? { seed: options.seed } : {}),
+        ...(options.tour !== undefined ? { tour: options.tour } : {}),
         enablePostProcessing,
         enableHud,
         audioSuspended: isAudioContextSuspended(),
@@ -1280,6 +1284,8 @@ export async function bootstrapEngine(
         forceWebGL,
         quality,
         aiQuality: options.aiQuality,
+        seed: options.seed,
+        tour: options.tour,
         enablePostProcessing,
         enableHud,
         audioSuspended: isAudioContextSuspended(),

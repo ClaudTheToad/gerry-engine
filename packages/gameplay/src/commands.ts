@@ -14,6 +14,7 @@ import {
   BODY_CONFIG_FLAG_WAKE,
   COHORT_ARCHETYPE_BYTE_OFFSETS,
   COHORT_ARCHETYPE_BYTES,
+  COHORT_FLAG_ANIMATED,
   COHORT_FLAG_NO_SHADOW,
   DYNAMIC_SHAPE_SPEC_BYTE_OFFSETS,
   DYNAMIC_SHAPE_SPEC_BYTES,
@@ -29,6 +30,7 @@ import {
   GAME_EVENT_BYTES,
   GAME_EVENT_MAGIC,
   GAME_EVENT_U32_WORDS,
+  GAME_MAX_COHORTS,
   GAME_NONE_ENTITY,
   GCOL_BOX_BYTE_OFFSETS,
   GCOL_BOX_BYTES,
@@ -254,12 +256,20 @@ export class GameCommandRingEncoder {
     return this.localDropped;
   }
 
-  public hasPendingCommands(): boolean {
+  public get cmdCapacity(): number {
+    return this.capacity;
+  }
+
+  public get pendingCount(): number {
     if (!this.views || !this.views.isBound() || this.bufByteOffset < 0) {
-      return false;
+      return 0;
     }
     const hdrWord = this.bufByteOffset >>> 2;
-    return (this.views.u32[hdrWord + (GAME_COMMAND_BUFFER_BYTE_OFFSETS.count >>> 2)] ?? 0) > 0;
+    return this.views.u32[hdrWord + (GAME_COMMAND_BUFFER_BYTE_OFFSETS.count >>> 2)] ?? 0;
+  }
+
+  public hasPendingCommands(): boolean {
+    return this.pendingCount > 0;
   }
 
   public beginFrame(frameEpoch: number, frameDtSeconds: number): void {
@@ -340,6 +350,10 @@ export class GameCommandRingEncoder {
     vy: number,
     vz: number,
     tickIndex = 0,
+    scale = 1.0,
+    tags = 0,
+    cohortBucket = lightKind & 0xff,
+    spawnFlags = SPAWN_FLAG_RENDERABLE | SPAWN_FLAG_TIER_B,
   ): boolean {
     const spawned = this.encodeSpawnBody(
       target,
@@ -347,11 +361,11 @@ export class GameCommandRingEncoder {
       x,
       y,
       z,
-      1.0,
+      scale,
+      tags,
+      cohortBucket & 0xff,
       0,
-      lightKind & 0xff,
-      0,
-      SPAWN_FLAG_RENDERABLE | SPAWN_FLAG_TIER_B,
+      spawnFlags,
       tickIndex,
     );
     if (!spawned) return false;
@@ -1272,11 +1286,34 @@ export function writeWorldConfigAndTables(
   tablesByteOffset: number,
   manifest: GameManifest,
   resolved: ResolvedManifestTables,
+  bootSeed?: number,
 ): void {
   const world = manifest.world ?? {};
   const u32 = views.u32;
   const f32 = views.f32;
   const u8 = views.u8;
+
+  let maxCohortIndex = resolved.shapeList.length - 1;
+  let minAnimCohort: number = GAME_MAX_COHORTS;
+  let maxAnimCohort = -1;
+  for (let i = 0; i < resolved.shapeList.length; i++) {
+    const { id, spec } = resolved.shapeList[i]!;
+    const bucket = (spec.cohortBucket ?? (id as number)) & (GAME_MAX_COHORTS - 1);
+    if (bucket > maxCohortIndex) maxCohortIndex = bucket;
+    if (spec.animated) {
+      if (bucket < minAnimCohort) minAnimCohort = bucket;
+      if (bucket > maxAnimCohort) maxAnimCohort = bucket;
+    }
+  }
+  const effectiveCohortCount =
+    resolved.shapeList.length === 0 ? 0 : Math.min(GAME_MAX_COHORTS, maxCohortIndex + 1);
+  const hasAnimShapes = maxAnimCohort >= minAnimCohort;
+  const animCohortFirst =
+    world.animCohortFirst ?? (hasAnimShapes ? minAnimCohort : world.anim ? GAME_MAX_COHORTS - 1 : 0);
+  const animCohortCount =
+    world.animCohortCount ??
+    (hasAnimShapes ? maxAnimCohort - minAnimCohort + 1 : world.anim ? 1 : 0);
+  const animChunkBase = world.animChunkBase ?? 0;
 
   if (configByteOffset > 0 && configByteOffset + WORLD_CONFIG_BYTES <= u8.byteLength) {
     u8.fill(0, configByteOffset, configByteOffset + WORLD_CONFIG_BYTES);
@@ -1303,9 +1340,12 @@ export function writeWorldConfigAndTables(
     f32[gw + 2] = g[2];
 
     u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.dynamicShapeCount >>> 2)] = resolved.shapeList.length;
-    u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.cohortCount >>> 2)] = resolved.shapeList.length;
-    u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.seed >>> 2)] = world.seed ?? 1;
+    u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.cohortCount >>> 2)] = effectiveCohortCount;
+    u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.seed >>> 2)] = world.seed ?? bootSeed ?? 1;
     u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.difficulty >>> 2)] = world.difficulty ?? 1;
+    u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.animCohortFirst >>> 2)] = animCohortFirst >>> 0;
+    u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.animCohortCount >>> 2)] = animCohortCount >>> 0;
+    u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.animChunkBase >>> 2)] = animChunkBase >>> 0;
 
     const qW = (configByteOffset + WORLD_CONFIG_BYTE_OFFSETS.cameraQuat) >>> 2;
     f32[qW + 3] = 1.0;
@@ -1360,8 +1400,10 @@ export function writeWorldConfigAndTables(
   }
 
   if (tablesByteOffset > 0 && tablesByteOffset + 1536 <= u8.byteLength) {
+    u8.fill(0, tablesByteOffset, tablesByteOffset + 1536);
     for (let i = 0; i < resolved.shapeList.length; i++) {
       const { id, spec } = resolved.shapeList[i]!;
+      const bucket = (spec.cohortBucket ?? (id as number)) & (GAME_MAX_COHORTS - 1);
       const sOff =
         tablesByteOffset +
         WORLD_BUILD_TABLES_BYTE_OFFSETS.shapes +
@@ -1374,7 +1416,7 @@ export function writeWorldConfigAndTables(
             : DynamicShapeKind.Sphere;
       u8[sOff + DYNAMIC_SHAPE_SPEC_BYTE_OFFSETS.kind] = kind;
       u8[sOff + DYNAMIC_SHAPE_SPEC_BYTE_OFFSETS.physMaterial] = (spec.physMaterial ?? 0) & 0xff;
-      u8[sOff + DYNAMIC_SHAPE_SPEC_BYTE_OFFSETS.cohortBucket] = id & 0xff;
+      u8[sOff + DYNAMIC_SHAPE_SPEC_BYTE_OFFSETS.cohortBucket] = bucket;
       u8[sOff + DYNAMIC_SHAPE_SPEC_BYTE_OFFSETS.flags] = resolveShapeFlagsByte(spec);
       const hw = (sOff + DYNAMIC_SHAPE_SPEC_BYTE_OFFSETS.halfExtents) >>> 2;
       f32[hw] = spec.dims[0];
@@ -1389,11 +1431,14 @@ export function writeWorldConfigAndTables(
       const cOff =
         tablesByteOffset +
         WORLD_BUILD_TABLES_BYTE_OFFSETS.cohorts +
-        i * COHORT_ARCHETYPE_BYTES;
-      u32[(cOff + COHORT_ARCHETYPE_BYTE_OFFSETS.meshId) >>> 2] = id;
-      u32[(cOff + COHORT_ARCHETYPE_BYTE_OFFSETS.materialId) >>> 2] = id;
+        bucket * COHORT_ARCHETYPE_BYTES;
+      const meshId = spec.meshId ?? id;
+      const materialId = spec.materialId ?? id;
+      u32[(cOff + COHORT_ARCHETYPE_BYTE_OFFSETS.meshId) >>> 2] = meshId;
+      u32[(cOff + COHORT_ARCHETYPE_BYTE_OFFSETS.materialId) >>> 2] = materialId;
       u32[(cOff + COHORT_ARCHETYPE_BYTE_OFFSETS.flags) >>> 2] =
-        spec.kind === 'light' ? COHORT_FLAG_NO_SHADOW : 0;
+        (spec.kind === 'light' ? COHORT_FLAG_NO_SHADOW : 0) |
+        (spec.animated ? COHORT_FLAG_ANIMATED : 0);
       let cohortAiWord = 0;
       if (spec.ai) {
         let aiFlags = 0;

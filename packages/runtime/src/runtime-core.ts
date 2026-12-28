@@ -454,6 +454,9 @@ export class EngineRuntimeCore {
         abiVersion: this.abiVersion,
         features: this.featureTable,
         dim: this.options.dim ?? 3,
+        quality: this.options.quality ?? 'competitive-120hz',
+        seed: this.options.seed,
+        tour: this.options.tour,
         audioSampleRateHz: this.options.audioSampleRateHz ?? 48_000,
         sceneUrl: resolvedSceneUrl,
         sceneGcolBytes: gcolBytes,
@@ -912,6 +915,9 @@ export class EngineRuntimeCore {
     hud.vramTexturesBytes = this.renderer.streamer.vramUsedBytes;
 
     // 5. Execute zero-copy Wasm arena sync + VAT/Hero sync + WebGPU/WebGL2 draw + Debug overlays + Tier-2 HUD pass
+    if (!this.paused) {
+      this.renderer.staticWorld?.updateAnimations?.(dtSeconds);
+    }
     const tGpuSyncStart = performance.now();
     const animHeaderByteOffset = this.getValidAnimHeaderOffset(sim);
     const navOffsets = this.getValidNavDebugOffsets(sim);

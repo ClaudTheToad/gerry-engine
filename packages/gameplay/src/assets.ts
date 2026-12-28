@@ -155,7 +155,7 @@ export async function resolvePbrMaterialSpec(
   baseUrl?: string,
   disposables?: DisposableHandle[],
 ): Promise<PbrMaterialSpec> {
-  const [albedoMap, normalMap, ormMap] = await Promise.all([
+  const [albedoMap, normalMap, ormMap, emissiveMap] = await Promise.all([
     spec.albedoMapUrl
       ? fetchImageTexture(resolveAssetUrl(spec.albedoMapUrl, baseUrl), true)
       : Promise.resolve(null),
@@ -165,10 +165,14 @@ export async function resolvePbrMaterialSpec(
     spec.ormMapUrl
       ? fetchImageTexture(resolveAssetUrl(spec.ormMapUrl, baseUrl), false)
       : Promise.resolve(null),
+    spec.emissiveMapUrl
+      ? fetchImageTexture(resolveAssetUrl(spec.emissiveMapUrl, baseUrl), true)
+      : Promise.resolve(null),
   ]);
   if (albedoMap) disposables?.push(albedoMap);
   if (normalMap) disposables?.push(normalMap);
   if (ormMap) disposables?.push(ormMap);
+  if (emissiveMap) disposables?.push(emissiveMap);
 
   return {
     name,
@@ -180,6 +184,7 @@ export async function resolvePbrMaterialSpec(
     albedoMap,
     normalMap,
     ormMap,
+    emissiveMap,
     normalScale: spec.normalScale,
     unlit: spec.unlit,
     castShadow: spec.castShadow,
@@ -243,6 +248,98 @@ function normalizeGeometryWithTransform(
   return geo;
 }
 
+function mergeNormalizedChildGeometries(
+  root: THREE.Object3D,
+  meshes: readonly THREE.Mesh[],
+): THREE.BufferGeometry {
+  if (meshes.length === 1) {
+    return meshes[0]!.geometry;
+  }
+  root.updateMatrixWorld(true);
+  const invRoot = root.matrixWorld.clone().invert();
+  const baseGeom = meshes[0]!.geometry;
+  const geomCtor = baseGeom.constructor as new () => THREE.BufferGeometry;
+  const posAttrProto = baseGeom.getAttribute('position');
+  const attrCtor = posAttrProto.constructor as new (
+    arr: Float32Array | Uint32Array,
+    itemSize: number,
+  ) => THREE.BufferAttribute;
+
+  const bakedGeos: THREE.BufferGeometry[] = [];
+  let totalVerts = 0;
+  let totalIndices = 0;
+
+  for (let i = 0; i < meshes.length; i++) {
+    const m = meshes[i]!;
+    const rel = invRoot.clone().multiply(m.matrixWorld);
+    const cloned = m.geometry.clone();
+    cloned.applyMatrix4(rel);
+    const p = cloned.getAttribute('position');
+    if (!p || p.count === 0) {
+      cloned.dispose();
+      continue;
+    }
+    if (!cloned.getAttribute('normal')) {
+      cloned.computeVertexNormals();
+    }
+    totalVerts += p.count;
+    totalIndices += cloned.index ? cloned.index.count : p.count;
+    bakedGeos.push(cloned);
+  }
+
+  const posOut = new Float32Array(totalVerts * 3);
+  const nrmOut = new Float32Array(totalVerts * 3);
+  const uvOut = new Float32Array(totalVerts * 2);
+  const idxOut = new Uint32Array(totalIndices);
+
+  let vOffset = 0;
+  let iOffset = 0;
+  for (let gIdx = 0; gIdx < bakedGeos.length; gIdx++) {
+    const g = bakedGeos[gIdx]!;
+    const p = g.getAttribute('position');
+    const n = g.getAttribute('normal');
+    const uv = g.getAttribute('uv');
+    for (let v = 0; v < p.count; v++) {
+      const dst3 = (vOffset + v) * 3;
+      const dst2 = (vOffset + v) * 2;
+      posOut[dst3] = p.getX(v);
+      posOut[dst3 + 1] = p.getY(v);
+      posOut[dst3 + 2] = p.getZ(v);
+      if (n) {
+        nrmOut[dst3] = n.getX(v);
+        nrmOut[dst3 + 1] = n.getY(v);
+        nrmOut[dst3 + 2] = n.getZ(v);
+      } else {
+        nrmOut[dst3 + 1] = 1;
+      }
+      if (uv) {
+        uvOut[dst2] = uv.getX(v);
+        uvOut[dst2 + 1] = uv.getY(v);
+      }
+    }
+    if (g.index) {
+      for (let k = 0; k < g.index.count; k++) {
+        idxOut[iOffset++] = vOffset + g.index.getX(k);
+      }
+    } else {
+      for (let k = 0; k < p.count; k++) {
+        idxOut[iOffset++] = vOffset + k;
+      }
+    }
+    vOffset += p.count;
+    g.dispose();
+  }
+
+  const merged = new geomCtor();
+  merged.setAttribute('position', new attrCtor(posOut, 3));
+  merged.setAttribute('normal', new attrCtor(nrmOut, 3));
+  merged.setAttribute('uv', new attrCtor(uvOut, 2));
+  merged.setIndex(new attrCtor(idxOut, 1));
+  merged.computeBoundingBox();
+  merged.computeBoundingSphere();
+  return merged;
+}
+
 /**
  * Normalizes a GLTF mesh hierarchy onto target half-extents (`dims`) centered at `(0,0,0)`
  * and extracts its PBR material parameters for cohort instancing.
@@ -260,25 +357,29 @@ export function bakeNormalizedCohortMesh(
   readonly center: readonly [number, number, number];
   readonly scale: number;
 } {
-  let primaryMesh: THREE.Mesh | null = null;
+  const meshes: THREE.Mesh[] = [];
   root.traverse((obj) => {
-    if (!primaryMesh && (obj as THREE.Mesh).isMesh) {
-      primaryMesh = obj as THREE.Mesh;
+    if ((obj as THREE.Mesh).isMesh) {
+      meshes.push(obj as THREE.Mesh);
     }
   });
-  if (!primaryMesh) {
+  if (meshes.length === 0) {
     throw new Error(`GLTF mesh asset for shape "${shapeName}" contains no THREE.Mesh`);
   }
-  const mesh = primaryMesh as THREE.Mesh;
-  const xform = computePositionBoundsAndScale(mesh.geometry, targetDims);
+  const mesh = meshes[0]!;
+  const combinedSourceGeo = mergeNormalizedChildGeometries(root, meshes);
+  const xform = computePositionBoundsAndScale(combinedSourceGeo, targetDims);
   const geo = normalizeGeometryWithTransform(
-    mesh.geometry,
+    combinedSourceGeo,
     xform.cx,
     xform.cy,
     xform.cz,
     xform.scale,
     disposables,
   );
+  if (combinedSourceGeo !== mesh.geometry) {
+    combinedSourceGeo.dispose();
+  }
 
   const srcMat = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as
     | THREE.MeshStandardMaterial
@@ -352,6 +453,8 @@ export async function registerManifestAssets(
 
   for (let i = 0; i < shapeList.length; i++) {
     const { key, id, spec } = shapeList[i]!;
+    const cohortMeshId = spec.meshId ?? id;
+    const cohortMatId = spec.materialId ?? id;
     let registeredMaterialFromMesh = false;
 
     if (spec.mesh && typeof reg.registerCohortGeometry === 'function') {
@@ -394,20 +497,21 @@ export async function registerManifestAssets(
             ),
           );
         }
-        reg.registerCohortMeshLods(id, normalizedLods);
+        reg.registerCohortMeshLods(cohortMeshId, normalizedLods);
       } else {
-        reg.registerCohortGeometry(id, baked.geometry);
+        reg.registerCohortGeometry(cohortMeshId, baked.geometry);
       }
 
       if (typeof reg.registerCohortMaterial === 'function') {
         const extraMaps = spec.material
           ? await resolvePbrMaterialSpec(`GameShape_${key}`, spec.material, baseUrl, disposables)
           : null;
-        reg.registerCohortMaterial(id, {
+        reg.registerCohortMaterial(cohortMatId, {
           ...baked.materialSpec,
           ...(extraMaps?.albedoMap ? { albedoMap: extraMaps.albedoMap } : {}),
           ...(extraMaps?.normalMap ? { normalMap: extraMaps.normalMap } : {}),
           ...(extraMaps?.ormMap ? { ormMap: extraMaps.ormMap } : {}),
+          ...(extraMaps?.emissiveMap ? { emissiveMap: extraMaps.emissiveMap } : {}),
           ...(spec.kind === 'light'
             ? { unlit: true, castShadow: false, receiveShadow: false }
             : {}),
@@ -419,12 +523,12 @@ export async function registerManifestAssets(
     if (!registeredMaterialFromMesh && typeof reg.registerCohortMaterial === 'function') {
       if (spec.material) {
         const matSpec = await resolvePbrMaterialSpec(
-          `GameShape_${id}`,
+          `GameShape_${cohortMatId}`,
           spec.material,
           baseUrl,
           disposables,
         );
-        reg.registerCohortMaterial(id, {
+        reg.registerCohortMaterial(cohortMatId, {
           ...matSpec,
           roughness: matSpec.roughness ?? 0.45,
           metalness: matSpec.metalness ?? 0.25,
@@ -434,7 +538,7 @@ export async function registerManifestAssets(
             : {}),
         });
       } else if (spec.kind === 'light' && typeof reg.registerCohortShadowPolicy === 'function') {
-        reg.registerCohortShadowPolicy(id, { castShadow: false, receiveShadow: false });
+        reg.registerCohortShadowPolicy(cohortMeshId, { castShadow: false, receiveShadow: false });
       }
     }
   }
@@ -593,7 +697,7 @@ export async function registerSceneVatArchetype(
   const posUrl = resolveAssetUrl(spec.posKtx2Url, baseUrl);
   const nrmUrl = spec.nrmKtx2Url ? resolveAssetUrl(spec.nrmKtx2Url, baseUrl) : null;
 
-  const [meshGltf, vatJson, posTex, nrmTex, albedoTex, normalTex, ormTex] =
+  const [meshGltf, vatJson, posTex, nrmTex, albedoTex, normalTex, ormTex, emissiveTex] =
     await Promise.all([
       renderer.streamer.loadGltf(meshUrl),
       fetch(vatUrl).then(async (r) => {
@@ -618,6 +722,9 @@ export async function registerSceneVatArchetype(
         : Promise.resolve(null),
       spec.ormUrl
         ? fetchImageTexture(resolveAssetUrl(spec.ormUrl, baseUrl), false)
+        : Promise.resolve(null),
+      spec.emissiveUrl
+        ? fetchImageTexture(resolveAssetUrl(spec.emissiveUrl, baseUrl), true)
         : Promise.resolve(null),
     ]);
 
@@ -653,6 +760,7 @@ export async function registerSceneVatArchetype(
   if (albedoTex) disposables?.push(albedoTex);
   if (normalTex) disposables?.push(normalTex);
   if (ormTex) disposables?.push(ormTex);
+  if (emissiveTex) disposables?.push(emissiveTex);
 
   const matSpec: PbrMaterialSpec = {
     name: `Vat_${meshId}`,
@@ -664,6 +772,7 @@ export async function registerSceneVatArchetype(
     albedoMap: albedoTex,
     normalMap: normalTex,
     ormMap: ormTex,
+    emissiveMap: emissiveTex,
     castShadow: spec.material?.castShadow ?? true,
     receiveShadow: spec.material?.receiveShadow ?? true,
   };

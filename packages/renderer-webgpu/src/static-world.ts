@@ -16,6 +16,23 @@ export interface CookedMeshLodDescriptor {
   readonly accessor: number;
 }
 
+export interface ChunkMaterialOverrideSpec {
+  readonly color?: number;
+  readonly roughness?: number;
+  readonly metalness?: number;
+  readonly emissive?: number;
+  readonly emissiveIntensity?: number;
+  readonly transparent?: boolean;
+  readonly alphaTest?: number;
+  readonly depthWrite?: boolean;
+  readonly depthTest?: boolean;
+  readonly polygonOffset?: boolean;
+  readonly polygonOffsetFactor?: number;
+  readonly polygonOffsetUnits?: number;
+  readonly toneMapped?: boolean;
+  readonly opacity?: number;
+}
+
 export interface StaticWorldChunkOptions {
   readonly chunkId?: string;
   readonly quality?: QualityPreset;
@@ -23,6 +40,11 @@ export interface StaticWorldChunkOptions {
   readonly clusteredLighting?: ClusteredLightingSystem | null;
   readonly castShadow?: boolean;
   readonly receiveShadow?: boolean;
+  readonly excludeNodes?: readonly string[];
+  readonly excludePrefixes?: readonly string[];
+  readonly dynamicNodes?: readonly string[];
+  readonly dynamicPrefixes?: readonly string[];
+  readonly animations?: boolean | readonly string[];
 }
 
 export interface StaticWorldChunkHandle {
@@ -30,6 +52,7 @@ export interface StaticWorldChunkHandle {
   readonly group: THREE.Group;
   readonly batches: readonly THREE.BatchedMesh[];
   readonly materials: readonly MeshStandardNodeMaterial[];
+  readonly dynamicNodes: ReadonlyMap<string, THREE.Object3D>;
   readonly drawCallCount: number;
   readonly maxTextureTapsPerFragment: number;
   readonly instanceCount: number;
@@ -288,6 +311,20 @@ export async function extractCookedLodGeometries(
   return result;
 }
 
+interface DynamicNodeRecord {
+  readonly chunkId: string;
+  readonly obj: THREE.Object3D;
+  readonly basePos: THREE.Vector3;
+  readonly baseQuat: THREE.Quaternion;
+  readonly baseScale: THREE.Vector3;
+}
+
+interface ChunkMixerRecord {
+  readonly chunkId: string;
+  readonly mixer: THREE.AnimationMixer;
+  readonly root: THREE.Object3D;
+}
+
 /**
  * Multi-material static world chunk builder:
  * ingests cooked `.glb` environment chunks, groups primitives by material ID into strictly
@@ -298,6 +335,12 @@ export class StaticWorldChunkBuilder {
   private readonly quality: QualityPreset;
   private readonly clusteredLighting: ClusteredLightingSystem | null;
   private readonly chunks = new Map<string, StaticWorldChunkHandle>();
+  private readonly dynamicNodesByName = new Map<string, DynamicNodeRecord>();
+  private readonly chunkMixers = new Map<string, ChunkMixerRecord>();
+  private readonly scratchPos = new THREE.Vector3();
+  private readonly scratchQuat = new THREE.Quaternion();
+  private readonly scratchScale = new THREE.Vector3();
+  private readonly scratchDeltaQuat = new THREE.Quaternion();
   private chunkCounter = 0;
 
   constructor(
@@ -320,6 +363,68 @@ export class StaticWorldChunkBuilder {
     return Array.from(this.chunks.values());
   }
 
+  public getDynamicNode(name: string): THREE.Object3D | undefined {
+    return this.dynamicNodesByName.get(name)?.obj;
+  }
+
+  public updateAnimations(dtSeconds: number): void {
+    if (!(dtSeconds > 0)) return;
+    for (const entry of this.chunkMixers.values()) {
+      entry.mixer.update(dtSeconds);
+    }
+  }
+
+  public setDynamicNodePose(
+    name: string,
+    x: number,
+    y: number,
+    z: number,
+    qx?: number,
+    qy?: number,
+    qz?: number,
+    qw?: number,
+    scale?: number,
+  ): boolean {
+    const rec = this.dynamicNodesByName.get(name);
+    if (!rec) return false;
+    rec.obj.position.set(x, y, z);
+    if (qx !== undefined && qy !== undefined && qz !== undefined && qw !== undefined) {
+      rec.obj.quaternion.set(qx, qy, qz, qw);
+    }
+    if (scale !== undefined) {
+      rec.obj.scale.setScalar(scale);
+    }
+    return true;
+  }
+
+  public setDynamicNodeOffset(
+    name: string,
+    dx: number,
+    dy: number,
+    dz: number,
+    qx?: number,
+    qy?: number,
+    qz?: number,
+    qw?: number,
+    scale?: number,
+  ): boolean {
+    const rec = this.dynamicNodesByName.get(name);
+    if (!rec) return false;
+    rec.obj.position.set(rec.basePos.x + dx, rec.basePos.y + dy, rec.basePos.z + dz);
+    if (qx !== undefined && qy !== undefined && qz !== undefined && qw !== undefined) {
+      this.scratchDeltaQuat.set(qx, qy, qz, qw);
+      rec.obj.quaternion.copy(rec.baseQuat).multiply(this.scratchDeltaQuat);
+    } else {
+      rec.obj.quaternion.copy(rec.baseQuat);
+    }
+    if (scale !== undefined) {
+      rec.obj.scale.copy(rec.baseScale).multiplyScalar(scale);
+    } else {
+      rec.obj.scale.copy(rec.baseScale);
+    }
+    return true;
+  }
+
   /** Builds a batched multi-material static chunk from a `THREE.Object3D` or loaded `GLTF`. */
   public buildChunk(
     source: THREE.Object3D | GLTF,
@@ -331,12 +436,52 @@ export class StaticWorldChunkBuilder {
     const rootObj = 'scene' in source ? source.scene : source;
     rootObj.updateMatrixWorld(true);
 
+    const excludeSet =
+      options?.excludeNodes && options.excludeNodes.length > 0
+        ? new Set(options.excludeNodes)
+        : null;
+    const excludePrefixes = options?.excludePrefixes ?? [];
+    const dynamicSet =
+      options?.dynamicNodes && options.dynamicNodes.length > 0
+        ? new Set(options.dynamicNodes)
+        : null;
+    const dynamicPrefixes = options?.dynamicPrefixes ?? [];
+
     const extracted: ExtractedPrimitive[] = [];
-    rootObj.traverse((obj) => {
+    const dynamicSourceRoots: THREE.Object3D[] = [];
+
+    const matchesPrefix = (name: string, prefixes: readonly string[]): boolean => {
+      for (let i = 0; i < prefixes.length; i++) {
+        if (name.startsWith(prefixes[i]!)) return true;
+      }
+      return false;
+    };
+
+    const collect = (obj: THREE.Object3D): void => {
+      if (obj !== rootObj) {
+        const isDynamic =
+          (dynamicSet !== null && dynamicSet.has(obj.name)) ||
+          (dynamicPrefixes.length > 0 && matchesPrefix(obj.name, dynamicPrefixes));
+        if (isDynamic) {
+          dynamicSourceRoots.push(obj);
+          return;
+        }
+        const isExcluded =
+          (excludeSet !== null && excludeSet.has(obj.name)) ||
+          (excludePrefixes.length > 0 && matchesPrefix(obj.name, excludePrefixes));
+        if (isExcluded) {
+          return;
+        }
+      }
       const mesh = obj as THREE.Mesh;
-      if (!mesh.isMesh || !mesh.visible) return;
-      splitPrimitiveByGroups(mesh, extracted);
-    });
+      if (mesh.isMesh && mesh.visible) {
+        splitPrimitiveByGroups(mesh, extracted);
+      }
+      for (let i = 0; i < obj.children.length; i++) {
+        collect(obj.children[i]!);
+      }
+    };
+    collect(rootObj);
 
     const maxDraws = Math.max(
       1,
@@ -376,6 +521,7 @@ export class StaticWorldChunkBuilder {
     group.name = `StaticWorldChunk_${chunkId}`;
     const batches: THREE.BatchedMesh[] = [];
     const materials: MeshStandardNodeMaterial[] = [];
+    const dynNodeMap = new Map<string, THREE.Object3D>();
     let maxTextureTaps = 0;
     let totalInstances = 0;
 
@@ -432,11 +578,84 @@ export class StaticWorldChunkBuilder {
       group.add(batch);
     }
 
+    if (dynamicSourceRoots.length > 0) {
+      const convertedDynMats = new Map<THREE.Material, MeshStandardNodeMaterial>();
+      const convertDynMat = (srcMat: THREE.Material): MeshStandardNodeMaterial => {
+        let converted = convertedDynMats.get(srcMat);
+        if (!converted) {
+          const built = buildStandardUvPbrNodeMaterial(srcMat, quality, clustered);
+          converted = built.material;
+          if (built.tapsPerFragment > maxTextureTaps) {
+            maxTextureTaps = built.tapsPerFragment;
+          }
+          convertedDynMats.set(srcMat, converted);
+          materials.push(converted);
+        }
+        return converted;
+      };
+
+      for (let i = 0; i < dynamicSourceRoots.length; i++) {
+        const srcNode = dynamicSourceRoots[i]!;
+        srcNode.matrixWorld.decompose(this.scratchPos, this.scratchQuat, this.scratchScale);
+        const cloned = srcNode.clone(true);
+        cloned.position.copy(this.scratchPos);
+        cloned.quaternion.copy(this.scratchQuat);
+        cloned.scale.copy(this.scratchScale);
+
+        cloned.traverse((obj) => {
+          const m = obj as THREE.Mesh;
+          if (!m.isMesh) return;
+          m.castShadow = castShadow && m.castShadow;
+          m.receiveShadow = receiveShadow && m.receiveShadow;
+          if (Array.isArray(m.material)) {
+            m.material = m.material.map((subMat) => convertDynMat(subMat));
+          } else if (m.material) {
+            m.material = convertDynMat(m.material);
+          }
+        });
+
+        group.add(cloned);
+        if (srcNode.name) {
+          dynNodeMap.set(srcNode.name, cloned);
+          this.dynamicNodesByName.set(srcNode.name, {
+            chunkId,
+            obj: cloned,
+            basePos: this.scratchPos.clone(),
+            baseQuat: this.scratchQuat.clone(),
+            baseScale: this.scratchScale.clone(),
+          });
+        }
+      }
+    }
+
+    const clips =
+      'animations' in source && Array.isArray(source.animations)
+        ? source.animations
+        : [];
+    if (options?.animations && clips.length > 0) {
+      const allowedClips =
+        Array.isArray(options.animations) ? new Set(options.animations) : null;
+      const mixer = new THREE.AnimationMixer(group);
+      let playedAny = false;
+      for (let i = 0; i < clips.length; i++) {
+        const clip = clips[i]!;
+        if (allowedClips && !allowedClips.has(clip.name)) continue;
+        const action = mixer.clipAction(clip);
+        action.enabled = true;
+        action.play();
+        playedAny = true;
+      }
+      if (playedAny) {
+        this.chunkMixers.set(chunkId, { chunkId, mixer, root: group });
+      }
+    }
+
     const handle: StaticWorldChunkHandle = {
       chunkId,
       group,
       batches,
       materials,
+      dynamicNodes: dynNodeMap,
       drawCallCount: batches.length,
       maxTextureTapsPerFragment: maxTextureTaps,
       instanceCount: totalInstances,
@@ -491,6 +710,17 @@ export class StaticWorldChunkBuilder {
   public disposeChunk(chunkId: string): void {
     const existing = this.chunks.get(chunkId);
     if (!existing) return;
+    const mixerRec = this.chunkMixers.get(chunkId);
+    if (mixerRec) {
+      mixerRec.mixer.stopAllAction();
+      mixerRec.mixer.uncacheRoot(mixerRec.root);
+      this.chunkMixers.delete(chunkId);
+    }
+    for (const [name, rec] of this.dynamicNodesByName) {
+      if (rec.chunkId === chunkId) {
+        this.dynamicNodesByName.delete(name);
+      }
+    }
     existing.group.parent?.remove(existing.group);
     for (const batch of existing.batches) {
       batch.dispose();

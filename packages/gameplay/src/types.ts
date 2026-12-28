@@ -1,6 +1,14 @@
 import type { GAME_UI_SLOTS } from '@gerry-engine/abi';
-import type { GamepadButtonInput, MouseButtonInput } from '@gerry-engine/platform-input';
-import type { NavDebugLayerOptions } from '@gerry-engine/renderer-webgpu';
+import type {
+  GamepadButtonInput,
+  InputTransport,
+  MouseButtonInput,
+} from '@gerry-engine/platform-input';
+import type {
+  NavDebugLayerOptions,
+  QualityPreset,
+  RenderBackendKind,
+} from '@gerry-engine/renderer-webgpu';
 import type {
   AiQualityTierName,
   EngineAiBridgeApi,
@@ -10,8 +18,10 @@ import type {
   EngineNavApi,
   EngineNavSnapshot,
   EngineAiSnapshot,
+  EngineRuntimeMetrics,
   EngineStateProbe,
 } from '@gerry-engine/runtime';
+import type { EngineUiOverlay } from '@gerry-engine/ui-layer';
 
 declare const brand: unique symbol;
 type Brand<T, B extends string> = T & { readonly [brand]: B };
@@ -49,6 +59,7 @@ export interface ShapeMaterialSpec {
   readonly albedoMapUrl?: string;
   readonly normalMapUrl?: string;
   readonly ormMapUrl?: string;
+  readonly emissiveMapUrl?: string;
   readonly normalScale?: number;
   readonly unlit?: boolean;
   readonly castShadow?: boolean;
@@ -68,6 +79,10 @@ export interface ShapeSpec {
   readonly lockRot?: boolean | readonly [boolean, boolean, boolean];
   readonly lockTransY?: boolean;
   readonly collisionGroups?: CollisionGroupSpec;
+  readonly animated?: boolean;
+  readonly cohortBucket?: number;
+  readonly meshId?: number;
+  readonly materialId?: number;
   readonly mesh?: string;
   readonly material?: ShapeMaterialSpec;
   readonly ai?: ShapeAiSpec;
@@ -119,6 +134,10 @@ export interface WorldOptions {
   readonly ai?: boolean;
   readonly hierarchy?: boolean;
   readonly tiledNav?: boolean;
+  readonly anim?: boolean;
+  readonly animCohortFirst?: number;
+  readonly animCohortCount?: number;
+  readonly animChunkBase?: number;
   readonly quality?: AiQualityTierName;
 }
 
@@ -304,6 +323,63 @@ export interface LocalPoseOptions {
   readonly scale?: number;
 }
 
+export interface AnimClipOptions {
+  readonly clipA?: number;
+  readonly clipB?: number;
+  readonly rate?: number;
+  readonly phase?: number;
+  readonly blend?: number;
+  readonly variation?: number;
+  readonly archetype?: number;
+  readonly loop?: boolean;
+  readonly hero?: boolean;
+  readonly emitEvents?: boolean;
+}
+
+export interface VatEntityDesc {
+  readonly shape?: ShapeId;
+  readonly cohortBucket?: number;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly vx?: number;
+  readonly vy?: number;
+  readonly vz?: number;
+  readonly qx?: number;
+  readonly qy?: number;
+  readonly qz?: number;
+  readonly qw?: number;
+  readonly scale?: number;
+  readonly tags?: number;
+  readonly anim?: AnimClipOptions;
+}
+
+export interface VatCrowdBatchOptions {
+  readonly shape?: ShapeId;
+  readonly cohortBucket?: number;
+  readonly count: number;
+  readonly originX: number;
+  readonly originY: number;
+  readonly originZ: number;
+  readonly strideX?: number;
+  readonly strideZ?: number;
+  readonly columns?: number;
+  readonly scale?: number;
+  readonly tags?: number;
+  readonly clipA?: number;
+  readonly clipB?: number;
+  readonly rate?: number;
+  readonly phase?: number;
+  readonly phaseJitter?: number;
+  readonly rateJitter?: number;
+  readonly variationStride?: number;
+  readonly loop?: boolean;
+  readonly hero?: boolean;
+  readonly emitEvents?: boolean;
+  readonly navSlot?: number;
+  readonly navSpeed?: number;
+}
+
 export interface CrowdBatchOptions {
   readonly shape: ShapeId;
   readonly count: number;
@@ -355,6 +431,10 @@ export interface World {
     vz: number,
   ): Entity;
   spawnCrowdBatch(opts: CrowdBatchOptions, outEntities?: Entity[]): Entity[];
+  spawnVatEntity(desc: VatEntityDesc): Entity;
+  spawnVatCrowdBatch(opts: VatCrowdBatchOptions, outEntities?: Entity[]): Entity[];
+  setAnimClip(e: Entity, opts: AnimClipOptions): boolean;
+  flushInitCommands(): boolean;
   spawnLight(
     kind: 'ballistic' | 'orbit',
     x: number,
@@ -728,6 +808,11 @@ export interface SceneStaticChunkSpec {
   readonly lodUrls?: readonly string[];
   readonly castShadow?: boolean;
   readonly receiveShadow?: boolean;
+  readonly excludeNodes?: readonly string[];
+  readonly excludePrefixes?: readonly string[];
+  readonly dynamicNodes?: readonly string[];
+  readonly dynamicPrefixes?: readonly string[];
+  readonly animations?: boolean | readonly string[];
   readonly materialOverrides?: Readonly<
     Record<
       string,
@@ -740,7 +825,12 @@ export interface SceneStaticChunkSpec {
         readonly transparent?: boolean;
         readonly alphaTest?: number;
         readonly depthWrite?: boolean;
+        readonly depthTest?: boolean;
         readonly polygonOffset?: boolean;
+        readonly polygonOffsetFactor?: number;
+        readonly polygonOffsetUnits?: number;
+        readonly toneMapped?: boolean;
+        readonly opacity?: number;
       }
     >
   >;
@@ -785,6 +875,7 @@ export interface SceneVatArchetypeSpec {
   readonly albedoUrl?: string;
   readonly normalUrl?: string;
   readonly ormUrl?: string;
+  readonly emissiveUrl?: string;
   readonly material?: ShapeMaterialSpec;
 }
 
@@ -1004,11 +1095,43 @@ export interface SceneFacade {
   load(urlOrData: string | GerrySceneV1): Promise<GerrySceneV1>;
   setGroup(nameOrId: string | number, enabled: boolean, gain?: number): boolean;
   setReverbZone(name: string): boolean;
+  setNodePose(
+    name: string,
+    x: number,
+    y: number,
+    z: number,
+    qx?: number,
+    qy?: number,
+    qz?: number,
+    qw?: number,
+    scale?: number,
+  ): boolean;
+  setNodeOffset(
+    name: string,
+    dx: number,
+    dy: number,
+    dz: number,
+    qx?: number,
+    qy?: number,
+    qz?: number,
+    qw?: number,
+    scale?: number,
+  ): boolean;
   entity(id: string): Entity | undefined;
   entitiesByTag(tagOrName: string | number): readonly Entity[];
   readonly cameras: Readonly<Record<string, SceneCameraSpec>>;
   readonly waypoints: readonly SceneCameraWaypoint[];
   readonly data: GerrySceneV1 | null;
+}
+
+export interface GameConfig {
+  readonly hostMode: 'worker-sab' | 'main-fallback';
+  readonly dim: 2 | 3;
+  readonly quality: QualityPreset;
+  readonly aiQuality: AiQualityTierName;
+  readonly mobilePreset: boolean;
+  readonly seed: number;
+  readonly tour: boolean;
 }
 
 export interface Time {
@@ -1027,6 +1150,7 @@ export interface BehaviorHooks {
 }
 
 export interface GameContext<M extends GameManifest = GameManifest> {
+  readonly config: GameConfig;
   readonly world: World;
   readonly audio: Audio;
   readonly input: Input;
@@ -1065,7 +1189,12 @@ export interface CreateGameOptions<M extends GameManifest = GameManifest> {
   readonly uiMount?: HTMLElement;
   readonly dim?: 2 | 3;
   readonly probe?: boolean;
+  readonly quality?: QualityPreset;
   readonly aiQuality?: AiQualityTierName;
+  readonly seed?: number;
+  readonly tour?: boolean;
+  readonly skipDefaultStaticArchitectureMesh?: boolean;
+  readonly autoLockOnCanvasClick?: boolean;
   readonly sceneUrl?: string;
   readonly sceneGcolBytes?: Uint8Array;
   readonly navDebugSlot?: number;
@@ -1078,13 +1207,19 @@ export interface CreateGameOptions<M extends GameManifest = GameManifest> {
 
 export interface GameHandle {
   readonly hostMode: 'worker-sab' | 'main-fallback';
+  readonly backend: RenderBackendKind;
+  readonly inputTransport: InputTransport;
+  readonly uiOverlay: EngineUiOverlay;
   readonly ready: Promise<void>;
   readonly nav: EngineNavApi;
   readonly ai: EngineAiBridgeApi;
   readonly probe: EngineStateProbe;
   readUiState(out?: Float32Array): Float32Array;
+  requestMetrics(timeoutMs?: number): Promise<EngineRuntimeMetrics>;
   requestNavSnapshot(timeoutMs?: number): Promise<EngineNavSnapshot>;
   requestAiSnapshot(timeoutMs?: number): Promise<EngineAiSnapshot>;
+  resumeAudio(): Promise<void>;
+  toggleHud(): void;
   setNavDebug(config: boolean | NavDebugLayerOptions): void;
   setDebugDraw(enabled: boolean, categoryMask?: number): void;
   setPaused(paused: boolean): void;

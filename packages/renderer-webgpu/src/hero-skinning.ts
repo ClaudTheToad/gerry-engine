@@ -15,6 +15,7 @@ export interface HeroArchetypeDescriptor {
 
 interface PooledHeroInstance {
   readonly root: THREE.Object3D;
+  readonly modelRoot: THREE.Object3D;
   readonly skinnedMeshes: THREE.SkinnedMesh[];
   readonly mixer: THREE.AnimationMixer;
   readonly actions: THREE.AnimationAction[];
@@ -157,6 +158,16 @@ export class HeroSkinningManager {
     }
 
     const cloned = cloneSkinnedHierarchy(arch.source);
+    // Preserve baked GLTF local rotation/scale inside an outer pivot group (canceling any
+    // non-zero authored root translation even when AnimationClips animate root `.position`).
+    const pivot = new THREE.Group();
+    pivot.name = cloned.name ? `${cloned.name}_Pivot` : 'HeroPivot';
+    const offsetGroup = new THREE.Group();
+    offsetGroup.name = cloned.name ? `${cloned.name}_Offset` : 'HeroOffset';
+    offsetGroup.position.copy(cloned.position).negate();
+    offsetGroup.add(cloned);
+    pivot.add(offsetGroup);
+
     const skinnedMeshes: THREE.SkinnedMesh[] = [];
     cloned.traverse((obj) => {
       if ((obj as THREE.SkinnedMesh).isSkinnedMesh) {
@@ -166,6 +177,10 @@ export class HeroSkinningManager {
         sm.receiveShadow = arch.receiveShadow;
         sm.skeleton.computeBoneTexture();
         skinnedMeshes.push(sm);
+      } else if ((obj as THREE.Mesh).isMesh) {
+        const mesh = obj as THREE.Mesh;
+        mesh.castShadow = arch.castShadow;
+        mesh.receiveShadow = arch.receiveShadow;
       }
     });
 
@@ -178,11 +193,12 @@ export class HeroSkinningManager {
       return action;
     });
 
-    cloned.visible = false;
-    this.scene.add(cloned);
+    pivot.visible = false;
+    this.scene.add(pivot);
 
     const created: PooledHeroInstance = {
-      root: cloned,
+      root: pivot,
+      modelRoot: cloned,
       skinnedMeshes,
       mixer,
       actions,
@@ -325,7 +341,7 @@ export class HeroSkinningManager {
 
   private disposePooledInstance(inst: PooledHeroInstance): void {
     inst.mixer.stopAllAction();
-    inst.mixer.uncacheRoot(inst.root);
+    inst.mixer.uncacheRoot(inst.modelRoot);
     this.scene.remove(inst.root);
     for (const sm of inst.skinnedMeshes) {
       sm.skeleton.dispose();

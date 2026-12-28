@@ -118,6 +118,7 @@ export {
   STATIC_WORLD_MOBILE_MAX_TEXTURE_TAPS,
   StaticWorldChunkBuilder,
   extractCookedLodGeometries,
+  type ChunkMaterialOverrideSpec,
   type CookedMeshLodDescriptor,
   type StaticWorldChunkHandle,
   type StaticWorldChunkOptions,

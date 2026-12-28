@@ -344,6 +344,9 @@ export interface EngineGameHostContext {
   readonly abiVersion: number;
   readonly features: ReadonlyMap<number, SimFeatureEntry>;
   readonly dim?: 2 | 3;
+  readonly quality?: QualityPreset;
+  readonly seed?: number;
+  readonly tour?: boolean;
   readonly audioSampleRateHz?: number;
   readonly sceneUrl?: string;
   readonly sceneGcolBytes?: Uint8Array;
@@ -403,6 +406,8 @@ export interface EngineRuntimeCoreOptions {
   readonly forceWebGL?: boolean;
   readonly quality?: QualityPreset;
   readonly aiQuality?: AiQualityTierName;
+  readonly seed?: number;
+  readonly tour?: boolean;
   readonly enablePostProcessing?: boolean;
   readonly enableHud?: boolean;
   readonly audioSuspended?: boolean;
@@ -578,6 +583,8 @@ export type WorkerIncomingMessage =
       readonly forceWebGL: boolean;
       readonly quality: QualityPreset;
       readonly aiQuality?: AiQualityTierName;
+      readonly seed?: number;
+      readonly tour?: boolean;
       readonly enablePostProcessing: boolean;
       readonly enableHud: boolean;
       readonly audioSuspended: boolean;

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import * as THREE from 'three';
+import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import {
   GLSLNodeBuilder,
   LightsNode,
@@ -1130,6 +1131,125 @@ describe('Gerry Engine v0.3.0 Renderer & Cooker Upgrades', () => {
     expect(gtaoPost.gtaoNode!.useTemporalFiltering).toBe(false);
     gtaoPost.dispose();
     geom.dispose();
+  });
+
+  it('excludes dynamicNodes from static BatchedMeshes, offsets their rest pose, drives clip mixers, and preserves baked Hero local scale/rotation', () => {
+    const sw = new StaticWorldChunkBuilder('competitive-120hz', null);
+    const root = new THREE.Group();
+    const wall = new THREE.Mesh(
+      new THREE.BoxGeometry(2, 2, 2),
+      new THREE.MeshStandardMaterial({ name: 'WallMat', color: 0x334155 }),
+    );
+    wall.name = 'Arch_Wall';
+    const doorL = new THREE.Group();
+    doorL.name = 'Vault_Door_Leaf_L';
+    doorL.position.set(-1.4, 0, 18);
+    doorL.scale.set(1.25, 1, 1.25);
+    doorL.add(
+      new THREE.Mesh(
+        new THREE.BoxGeometry(1, 2, 0.4),
+        new THREE.MeshStandardMaterial({ name: 'DoorMat', color: 0x64748b }),
+      ),
+    );
+    const vfxRing = new THREE.Mesh(
+      new THREE.BoxGeometry(1, 0.2, 1),
+      new THREE.MeshStandardMaterial({ name: 'RingMat', color: 0x38bdf8 }),
+    );
+    vfxRing.name = 'VFX_Core_Ring_Lower';
+    vfxRing.position.set(0, 2, -4);
+    root.add(wall, doorL, vfxRing);
+
+    const ringClip = new THREE.AnimationClip('VFX_Core_Ring_LowerAction', 2.0, [
+      new THREE.QuaternionKeyframeTrack(
+        'VFX_Core_Ring_Lower.quaternion',
+        [0, 1, 2],
+        [0, 0, 0, 1, 0, 0.7071068, 0, 0.7071068, 0, 1, 0, 0],
+      ),
+    ]);
+    const doorClip = new THREE.AnimationClip('Vault_Door_Leaf_LAction', 1.0, [
+      new THREE.VectorKeyframeTrack('Vault_Door_Leaf_L.position', [0, 1], [-1.4, 0, 18, -5, 0, 18]),
+    ]);
+
+    const handle = sw.buildChunk(
+      { scene: root, animations: [ringClip, doorClip] } as unknown as GLTF,
+      {
+        chunkId: 'foundry-env',
+        excludePrefixes: ['Skip_'],
+        dynamicNodes: ['Vault_Door_Leaf_L', 'VFX_Core_Ring_Lower'],
+        animations: ['VFX_Core_Ring_LowerAction'],
+      },
+    );
+
+    // Only the static wall belongs to BatchedMesh (1 instance); doorL and vfxRing are dynamic nodes
+    expect(handle.instanceCount).toBe(1);
+    expect(handle.dynamicNodes.has('Vault_Door_Leaf_L')).toBe(true);
+    expect(handle.dynamicNodes.has('VFX_Core_Ring_Lower')).toBe(true);
+    expect(sw.setDynamicNodeOffset('Vault_Door_Leaf_L', -2.5, 0, 0)).toBe(true);
+    const doorObj = sw.getDynamicNode('Vault_Door_Leaf_L')!;
+    expect(doorObj.position.x).toBeCloseTo(-3.9, 5);
+    expect(doorObj.scale.x).toBeCloseTo(1.25, 5);
+
+    // Playing only VFX_Core_Ring_LowerAction rotates ring without moving Vault_Door_Leaf_L
+    sw.updateAnimations(0.5);
+    expect(doorObj.position.x).toBeCloseTo(-3.9, 5);
+    const ringObj = sw.getDynamicNode('VFX_Core_Ring_Lower')!;
+    expect(Math.abs(ringObj.quaternion.y)).toBeGreaterThan(0.1);
+    handle.dispose();
+    sw.dispose();
+
+    // Non-skinned articulated Hero archetype keeps baked node scale/quaternion inside pivot
+    const heroScene = new THREE.Scene();
+    const heroMgr = new HeroSkinningManager(heroScene, 4);
+    const heroNode = new THREE.Group();
+    heroNode.name = 'Hero_Turret_Test';
+    heroNode.position.set(10, 5, -20);
+    heroNode.scale.setScalar(1.65);
+    heroNode.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
+    heroNode.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial()));
+    heroMgr.registerArchetype({ archetypeId: 3, source: heroNode, clips: [] });
+
+    const mem = new WebAssembly.Memory({ initial: 60 });
+    const animHdr = 64;
+    const animBuf = 256;
+    const heroTbl = animBuf + RENDER_ANIM_MAX_INSTANCES * 16;
+    const hdrU32 = new Uint32Array(mem.buffer, animHdr, 16);
+    hdrU32[0] = RENDER_ANIM_MAGIC;
+    hdrU32[RENDER_ANIM_HEADER_BYTE_OFFSETS.animBufByteOffset >>> 2] = animBuf;
+    hdrU32[RENDER_ANIM_HEADER_BYTE_OFFSETS.heroTableByteOffset >>> 2] = heroTbl;
+    hdrU32[RENDER_ANIM_HEADER_BYTE_OFFSETS.heroCount >>> 2] = 1;
+
+    const hU32 = new Uint32Array(mem.buffer, heroTbl, RENDER_HERO_TABLE_BYTES >>> 2);
+    const hF32 = new Float32Array(mem.buffer, heroTbl, RENDER_HERO_TABLE_BYTES >>> 2);
+    hU32[RENDER_HERO_TABLE_BYTE_OFFSETS.magic >>> 2] = RENDER_HERO_TABLE_MAGIC;
+    hU32[RENDER_HERO_TABLE_BYTE_OFFSETS.count >>> 2] = 1;
+    hU32[RENDER_HERO_TABLE_BYTE_OFFSETS.maxHeroes >>> 2] = 4;
+    const r0 = RENDER_HERO_TABLE_BYTE_OFFSETS.heroes >>> 2;
+    hF32[r0] = 13.5;
+    hF32[r0 + 1] = 5.025;
+    hF32[r0 + 2] = -20;
+    hF32[r0 + 3] = 1.0;
+    hF32[r0 + 7] = 1.0;
+    hU32[r0 + (RENDER_HERO_RECORD_BYTE_OFFSETS.entityId >>> 2)] = 77;
+    hU32[r0 + (RENDER_HERO_RECORD_BYTE_OFFSETS.archetypeId >>> 2)] = 3;
+
+    const sync = new WasmRenderArenaSync(RENDER_MAX_INSTANCES);
+    const animTex = createDualTierAnimStorageResources(false);
+    const aRes = sync.syncAnim(mem, animHdr, {
+      isWebGPU: false,
+      renderer: null,
+      animSsboAttr: null,
+      animWebglDataTex: animTex.webglDataTex,
+    });
+    expect(heroMgr.syncFromArena(sync, aRes.heroCount)).toBe(1);
+    const pivot = heroMgr.getInstanceForEntity(77)!;
+    expect(pivot.position.x).toBeCloseTo(13.5, 4);
+    const offsetGroup = pivot.children[0]!;
+    expect(offsetGroup.position.x).toBeCloseTo(-10, 4);
+    const childModel = offsetGroup.children[0]!;
+    expect(childModel.scale.x).toBeCloseTo(1.65, 4);
+    expect(childModel.quaternion.y).toBeCloseTo(Math.SQRT1_2, 4);
+    heroMgr.dispose();
+    animTex.dispose();
   });
 });
 

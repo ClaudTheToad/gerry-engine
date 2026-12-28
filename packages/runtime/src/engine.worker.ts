@@ -109,6 +109,8 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             forceWebGL: msg.forceWebGL,
             quality: msg.quality,
             aiQuality: msg.aiQuality,
+            seed: msg.seed,
+            tour: msg.tour,
             enablePostProcessing: msg.enablePostProcessing,
             enableHud: msg.enableHud,
             audioSuspended: msg.audioSuspended,

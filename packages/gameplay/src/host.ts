@@ -10,6 +10,7 @@ import {
   GameEventKind,
 } from '@gerry-engine/abi';
 import type {
+  AiQualityTierName,
   EngineGameHost,
   EngineGameHostContext,
   SimWasmExports,
@@ -279,6 +280,11 @@ export function createGameplayHost<M extends GameManifest>(
   const bodyCap = game.manifest.world?.bodyCapacity ?? 512;
 
   const world = new GameplayWorld(encoder, views, bodyCap);
+  world.registerShapeSpecs(resolved.shapeList);
+  const shapeSpecsMap = new Map<number, ShapeSpec>();
+  for (let i = 0; i < resolved.shapeList.length; i++) {
+    shapeSpecsMap.set((resolved.shapeList[i]!.id as number) >>> 0, resolved.shapeList[i]!.spec);
+  }
   const audio = new GameplayAudio(encoder, null);
   const input = new GameplayInput(views, 0);
   const camera = new GameplayCamera(encoder, views);
@@ -293,9 +299,41 @@ export function createGameplayHost<M extends GameManifest>(
     camera,
     ai,
     shapeIds: resolved.shapeIds as Record<string, ShapeId>,
+    shapeSpecs: shapeSpecsMap,
     soundIds: resolved.soundIds as Record<string, SoundId>,
     disposables,
   });
+
+  const runtimeConfig: {
+    hostMode: 'worker-sab' | 'main-fallback';
+    dim: 2 | 3;
+    quality: 'competitive-120hz' | 'high-60hz' | 'mobile-balanced';
+    aiQuality: AiQualityTierName;
+    mobilePreset: boolean;
+    seed: number;
+    tour: boolean;
+  } = {
+    hostMode: 'main-fallback',
+    dim: 3,
+    quality: 'competitive-120hz',
+    aiQuality: game.manifest.world?.quality ?? 'auto',
+    mobilePreset: false,
+    seed: game.manifest.world?.seed ?? 1,
+    tour: true,
+  };
+
+  const syncRuntimeConfig = (ctx: EngineGameHostContext): void => {
+    runtimeConfig.hostMode = ctx.hostMode;
+    runtimeConfig.dim = ctx.dim === 2 ? 2 : 3;
+    runtimeConfig.quality = ctx.quality ?? 'competitive-120hz';
+    runtimeConfig.aiQuality =
+      runtimeConfig.quality === 'mobile-balanced'
+        ? 'mobile'
+        : (game.manifest.world?.quality ?? 'auto');
+    runtimeConfig.mobilePreset = runtimeConfig.quality === 'mobile-balanced';
+    runtimeConfig.seed = game.manifest.world?.seed ?? ctx.seed ?? 1;
+    runtimeConfig.tour = ctx.tour ?? true;
+  };
 
   const animMarkerListeners: AnimMarkerListener[] = [];
   const scratchAnimMarker: {
@@ -337,6 +375,7 @@ export function createGameplayHost<M extends GameManifest>(
   });
 
   const gameContext: GameContext<M> = {
+    config: runtimeConfig,
     world,
     audio,
     input,
@@ -475,6 +514,7 @@ export function createGameplayHost<M extends GameManifest>(
 
   const prepareFrameInputAndBind = (dtSeconds: number, ctx: EngineGameHostContext): void => {
     boundSim = ctx.sim;
+    world.bindContext(ctx);
     ai.bindContext(ctx);
     scene.bindContext(ctx);
     bindPointers(ctx.sim);
@@ -500,6 +540,8 @@ export function createGameplayHost<M extends GameManifest>(
     onBeforeInit(ctx: EngineGameHostContext): void | Promise<void> {
       boundSim = ctx.sim;
       views.refresh(ctx.sim.memory);
+      syncRuntimeConfig(ctx);
+      world.bindContext(ctx);
       ai.bindContext(ctx);
       scene.bindContext(ctx);
       audio.bindTransport(ctx.audioTransport);
@@ -513,7 +555,7 @@ export function createGameplayHost<M extends GameManifest>(
         typeof ctx.sim.sim_build_tables_ptr === 'function'
           ? ctx.sim.sim_build_tables_ptr()
           : 0;
-      writeWorldConfigAndTables(views, cfgPtr, tblPtr, game.manifest, resolved);
+      writeWorldConfigAndTables(views, cfgPtr, tblPtr, game.manifest, resolved, runtimeConfig.seed);
 
       world.setSetupPhase(true);
       if (!setupCompleted) {
@@ -531,6 +573,8 @@ export function createGameplayHost<M extends GameManifest>(
 
     onInit(ctx: EngineGameHostContext): void | Promise<void> {
       boundSim = ctx.sim;
+      syncRuntimeConfig(ctx);
+      world.bindContext(ctx);
       ai.bindContext(ctx);
       scene.bindContext(ctx);
       if (ctx.audioSampleRateHz !== undefined) {
@@ -538,49 +582,57 @@ export function createGameplayHost<M extends GameManifest>(
       }
       bindPointers(ctx.sim);
       encoder.beginFrame(0, 0);
+      world.setSetupPhase(false);
+      world.setInitPhase(true);
 
       if (!requiresAsyncAssetInit(ctx, game.manifest, resolved.shapeList)) {
-        registerSimpleCohortMaterials(ctx, resolved.shapeList);
-        world.setSetupPhase(false);
-        scheduler.startAll();
-        ai.syncTiledIfPending();
-        preserveStartupCmds = encoder.hasPendingCommands();
-        world.syncStats();
+        try {
+          registerSimpleCohortMaterials(ctx, resolved.shapeList);
+          scheduler.startAll();
+          ai.syncTiledIfPending();
+          preserveStartupCmds = encoder.hasPendingCommands();
+          world.syncStats();
+        } finally {
+          world.setInitPhase(false);
+        }
         return;
       }
 
       return (async () => {
-        await registerManifestAssets(
-          ctx,
-          resolved.shapeList,
-          ctx.sceneUrl,
-          disposables,
-        );
-        await uploadManifestSounds(ctx, game.manifest, resolved, ctx.sceneUrl);
+        try {
+          await registerManifestAssets(
+            ctx,
+            resolved.shapeList,
+            ctx.sceneUrl,
+            disposables,
+          );
+          await uploadManifestSounds(ctx, game.manifest, resolved, ctx.sceneUrl);
 
-        const hasPrecommittedGcol = Boolean(
-          ctx.sceneGcolBytes && ctx.sceneGcolBytes.byteLength > 0,
-        );
-        if (
-          ctx.sceneData &&
-          typeof ctx.sceneData === 'object' &&
-          (ctx.sceneData as { schema?: unknown }).schema === 'gerry.scene/1'
-        ) {
-          scene.markPrecommittedBootScene(ctx.sceneUrl, hasPrecommittedGcol);
-          await scene.load(ctx.sceneData as GerrySceneV1);
-        } else if (
-          ctx.sceneUrl &&
-          ctx.sceneUrl.split(/[?#]/)[0]?.toLowerCase().endsWith('.gscene.json')
-        ) {
-          scene.markPrecommittedBootScene(ctx.sceneUrl, hasPrecommittedGcol);
-          await scene.load(ctx.sceneUrl);
+          const hasPrecommittedGcol = Boolean(
+            ctx.sceneGcolBytes && ctx.sceneGcolBytes.byteLength > 0,
+          );
+          if (
+            ctx.sceneData &&
+            typeof ctx.sceneData === 'object' &&
+            (ctx.sceneData as { schema?: unknown }).schema === 'gerry.scene/1'
+          ) {
+            scene.markPrecommittedBootScene(ctx.sceneUrl, hasPrecommittedGcol);
+            await scene.load(ctx.sceneData as GerrySceneV1);
+          } else if (
+            ctx.sceneUrl &&
+            ctx.sceneUrl.split(/[?#]/)[0]?.toLowerCase().endsWith('.gscene.json')
+          ) {
+            scene.markPrecommittedBootScene(ctx.sceneUrl, hasPrecommittedGcol);
+            await scene.load(ctx.sceneUrl);
+          }
+
+          scheduler.startAll();
+          ai.syncTiledIfPending();
+          preserveStartupCmds = encoder.hasPendingCommands();
+          world.syncStats();
+        } finally {
+          world.setInitPhase(false);
         }
-
-        world.setSetupPhase(false);
-        scheduler.startAll();
-        ai.syncTiledIfPending();
-        preserveStartupCmds = encoder.hasPendingCommands();
-        world.syncStats();
       })();
     },
 
@@ -635,6 +687,8 @@ export function createGameplayHost<M extends GameManifest>(
 
     dispose(): void {
       scheduler.stopAll();
+      world.setInitPhase(false);
+      world.bindContext(null);
       ai.bindContext(null);
       scene.bindContext(null);
       for (let i = disposables.length - 1; i >= 0; i--) {

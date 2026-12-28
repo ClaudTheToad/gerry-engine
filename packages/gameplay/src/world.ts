@@ -13,8 +13,10 @@ import {
   SPAWN_FLAG_COLLISION_EVENTS,
   SPAWN_FLAG_RENDERABLE,
   SPAWN_FLAG_SLEEPING,
+  SPAWN_FLAG_TIER_B,
 } from '@gerry-engine/abi';
-import type { SimWasmExports } from '@gerry-engine/runtime';
+import type { AudioCommandTransport } from '@gerry-engine/audio-host';
+import type { EngineGameHostContext, SimWasmExports } from '@gerry-engine/runtime';
 import {
   GameCommandRingEncoder,
   resolveBodyConfigFlags,
@@ -22,6 +24,7 @@ import {
 } from './commands';
 import { NONE_ENTITY } from './manifest';
 import type {
+  AnimClipOptions,
   BodyConfigOptions,
   BodyDesc,
   CharacterOptions,
@@ -37,7 +40,10 @@ import type {
   RayHit,
   ShapeCastShape,
   ShapeId,
+  ShapeSpec,
   StaticBoxDesc,
+  VatCrowdBatchOptions,
+  VatEntityDesc,
   World,
   WorldStats,
 } from './types';
@@ -52,9 +58,12 @@ export class GameplayWorld implements World {
   private readonly views: WasmMemoryViews;
   public readonly handles: EntityHandlePool;
   private sim: SimWasmExports | null = null;
+  private audioTransport: AudioCommandTransport | null = null;
+  private readonly shapeSpecsById = new Map<number, ShapeSpec>();
   private bodyCap: number;
   private activeTickIndex = 0;
   private inSetupPhase = true;
+  private inInitPhase = false;
 
   private readonly staticBoxes: StaticBoxDesc[] = [];
   private readonly entityTags = new Map<number, number>();
@@ -101,8 +110,50 @@ export class GameplayWorld implements World {
     this.sim = sim;
   }
 
+  public bindContext(ctx: EngineGameHostContext | null): void {
+    this.audioTransport = ctx?.audioTransport ?? null;
+  }
+
+  public registerShapeSpecs(
+    list: ReadonlyArray<{ readonly id: ShapeId; readonly spec: ShapeSpec }>,
+  ): void {
+    this.shapeSpecsById.clear();
+    for (let i = 0; i < list.length; i++) {
+      this.shapeSpecsById.set((list[i]!.id as number) >>> 0, list[i]!.spec);
+    }
+  }
+
   public setSetupPhase(setup: boolean): void {
     this.inSetupPhase = setup;
+  }
+
+  public setInitPhase(init: boolean): void {
+    this.inInitPhase = init;
+  }
+
+  public flushInitCommands(): boolean {
+    if (!this.inInitPhase || !this.sim) return false;
+    if (!this.encoder.hasPendingCommands()) return true;
+    if (typeof this.sim.sim_step_frame !== 'function') return false;
+    const outboxCount = this.sim.sim_step_frame(0);
+    if (outboxCount > 0 && this.audioTransport) {
+      this.audioTransport.enqueueBatchFromWasmMemory(
+        this.sim.memory.buffer,
+        this.sim.sim_audio_outbox_ptr(),
+        outboxCount,
+      );
+    }
+    this.views.refresh(this.sim.memory);
+    this.encoder.beginFrame(0, 0);
+    return true;
+  }
+
+  private ensureInitCommandRoom(requiredSlots = 4): void {
+    if (!this.inInitPhase) return;
+    const cap = this.encoder.cmdCapacity;
+    if (this.encoder.pendingCount + requiredSlots >= Math.max(16, cap - 64)) {
+      this.flushInitCommands();
+    }
   }
 
   public setCurrentTickIndex(tickIndex: number): void {
@@ -149,6 +200,9 @@ export class GameplayWorld implements World {
       flags |= SPAWN_FLAG_SLEEPING;
     }
     const shapeId = (desc.shape as number) >>> 0;
+    const shapeSpec = this.shapeSpecsById.get(shapeId);
+    const cohortBucket = (shapeSpec?.cohortBucket ?? shapeId) & 0xff;
+    this.ensureInitCommandRoom(4);
     const ok = this.encoder.encodeSpawnBody(
       entity,
       shapeId,
@@ -157,7 +211,7 @@ export class GameplayWorld implements World {
       desc.z,
       desc.scale ?? 1.0,
       desc.tags ?? 0,
-      shapeId & 0xff,
+      cohortBucket,
       0,
       flags,
       this.activeTickIndex,
@@ -209,6 +263,8 @@ export class GameplayWorld implements World {
     const strideX = opts.strideX ?? 1.5;
     const strideZ = opts.strideZ ?? 1.5;
     const shapeId = (opts.shape as number) >>> 0;
+    const shapeSpec = this.shapeSpecsById.get(shapeId);
+    const cohortBucket = (shapeSpec?.cohortBucket ?? shapeId) & 0xff;
     const flags = opts.collisionEvents
       ? SPAWN_FLAG_RENDERABLE | SPAWN_FLAG_COLLISION_EVENTS
       : SPAWN_FLAG_RENDERABLE;
@@ -216,6 +272,7 @@ export class GameplayWorld implements World {
     const tags = opts.tags ?? 0;
 
     for (let i = 0; i < count; i++) {
+      this.ensureInitCommandRoom(4);
       const entity = this.allocEntityHandle();
       if ((entity >>> 0) === GAME_NONE_ENTITY) break;
       const col = i % cols;
@@ -230,7 +287,7 @@ export class GameplayWorld implements World {
         z,
         scale,
         tags,
-        shapeId & 0xff,
+        cohortBucket,
         0,
         flags,
         this.activeTickIndex,
@@ -248,6 +305,151 @@ export class GameplayWorld implements World {
       outEntities.push(entity);
     }
     return outEntities;
+  }
+
+  public spawnVatEntity(desc: VatEntityDesc): Entity {
+    this.ensureInitCommandRoom(4);
+    const entity = this.allocEntityHandle();
+    if ((entity >>> 0) === GAME_NONE_ENTITY) {
+      return NONE_ENTITY;
+    }
+    const shapeId = desc.shape !== undefined ? (desc.shape as number) >>> 0 : undefined;
+    const shapeSpec = shapeId !== undefined ? this.shapeSpecsById.get(shapeId) : undefined;
+    const bucket =
+      (desc.cohortBucket ?? shapeSpec?.cohortBucket ?? shapeId ?? 0) & 0xff;
+    const scale = desc.scale ?? 1.0;
+    const tags = desc.tags ?? 0;
+    const ok = this.encoder.encodeSpawnLight(
+      entity,
+      1, // aux16=1 inserts into mask_tier_b_crowd
+      desc.x,
+      desc.y,
+      desc.z,
+      desc.vx ?? 0,
+      desc.vy ?? 0,
+      desc.vz ?? 0,
+      this.activeTickIndex,
+      scale,
+      tags,
+      bucket,
+      SPAWN_FLAG_RENDERABLE | SPAWN_FLAG_TIER_B,
+    );
+    if (!ok) {
+      this.handles.free(entity);
+      return NONE_ENTITY;
+    }
+    if (tags !== 0) {
+      this.entityTags.set(entity >>> 0, tags >>> 0);
+    }
+    if (
+      desc.qx !== undefined ||
+      desc.qy !== undefined ||
+      desc.qz !== undefined ||
+      desc.qw !== undefined
+    ) {
+      this.encoder.encodeTeleport(
+        entity,
+        desc.x,
+        desc.y,
+        desc.z,
+        desc.qx ?? 0,
+        desc.qy ?? 0,
+        desc.qz ?? 0,
+        desc.qw ?? 1,
+        false,
+        this.activeTickIndex,
+      );
+    }
+    if (desc.anim) {
+      this.encoder.encodeSetAnimClip(
+        entity,
+        desc.anim.clipA ?? 0,
+        desc.anim.clipB ?? desc.anim.clipA ?? 0,
+        desc.anim,
+      );
+    }
+    return entity;
+  }
+
+  public spawnVatCrowdBatch(
+    opts: VatCrowdBatchOptions,
+    outEntities: Entity[] = [],
+  ): Entity[] {
+    const count = Math.max(0, opts.count | 0);
+    const cols = Math.max(1, opts.columns ?? Math.ceil(Math.sqrt(Math.max(1, count))));
+    const strideX = opts.strideX ?? 1.5;
+    const strideZ = opts.strideZ ?? 1.5;
+    const shapeId = opts.shape !== undefined ? (opts.shape as number) >>> 0 : undefined;
+    const shapeSpec = shapeId !== undefined ? this.shapeSpecsById.get(shapeId) : undefined;
+    const cohortBucket =
+      (opts.cohortBucket ?? shapeSpec?.cohortBucket ?? shapeId ?? 0) & 0xff;
+    const scale = opts.scale ?? 1.0;
+    const tags = opts.tags ?? 0;
+    const clipA = opts.clipA ?? 0;
+    const clipB = opts.clipB ?? clipA;
+    const baseRate = opts.rate ?? 1.0;
+    const basePhase = opts.phase ?? 0;
+    const phaseJitter = opts.phaseJitter ?? 0;
+    const rateJitter = opts.rateJitter ?? 0;
+    const variationStride = opts.variationStride ?? 0;
+
+    for (let i = 0; i < count; i++) {
+      this.ensureInitCommandRoom(4);
+      const entity = this.allocEntityHandle();
+      if ((entity >>> 0) === GAME_NONE_ENTITY) break;
+      const col = i % cols;
+      const row = (i / cols) | 0;
+      const x = opts.originX + col * strideX;
+      const z = opts.originZ + row * strideZ;
+      const ok = this.encoder.encodeSpawnLight(
+        entity,
+        1,
+        x,
+        opts.originY,
+        z,
+        0,
+        0,
+        0,
+        this.activeTickIndex,
+        scale,
+        tags,
+        cohortBucket,
+        SPAWN_FLAG_RENDERABLE | SPAWN_FLAG_TIER_B,
+      );
+      if (!ok) {
+        this.handles.free(entity);
+        break;
+      }
+      if (tags !== 0) {
+        this.entityTags.set(entity >>> 0, tags >>> 0);
+      }
+      const frac = ((i * 2654435761) >>> 0) / 4294967295;
+      const phase = (basePhase + frac * phaseJitter) % 1;
+      const rate = Math.max(0.05, baseRate + (frac - 0.5) * rateJitter);
+      this.encoder.encodeSetAnimClip(entity, clipA, clipB, {
+        phase,
+        rate,
+        variation: i * variationStride,
+        loop: opts.loop,
+        hero: opts.hero,
+        emitEvents: opts.emitEvents,
+      });
+      if (opts.navSlot !== undefined) {
+        this.encoder.encodeNavAssign(entity, opts.navSlot, opts.navSpeed ?? 4.0);
+      }
+      outEntities.push(entity);
+    }
+    return outEntities;
+  }
+
+  public setAnimClip(e: Entity, opts: AnimClipOptions): boolean {
+    if (!this.isAlive(e)) return false;
+    return this.encoder.encodeSetAnimClip(
+      e,
+      opts.clipA ?? 0,
+      opts.clipB ?? opts.clipA ?? 0,
+      opts,
+    );
   }
 
   public spawnBodyAt(

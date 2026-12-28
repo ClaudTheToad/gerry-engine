@@ -887,6 +887,51 @@ describe('@gerry-engine/cli', () => {
       'utf8',
     );
     expect(() => cookScene(badEmitterPath, { root })).toThrow(/unknown asset/i);
+
+    // Accept GameplayScene nested assets.{shapes, vatArchetypes, heroArchetypes, sounds} & #NodeFragment mesh refs
+    writeFileSync(join(root, 'assets/env.glb'), Buffer.from('glTF'));
+    writeFileSync(join(root, 'assets/heroes.glb'), Buffer.from('glTF'));
+    writeFileSync(join(root, 'assets/ibl.f16z'), Buffer.from('F16Z'));
+    writeFileSync(join(root, 'assets/albedo.png'), Buffer.from('PNG'));
+    const nestedScenePath = join(root, 'scenes/nested-foundry.gscene.json');
+    writeFileSync(
+      nestedScenePath,
+      JSON.stringify({
+        schema: 'gerry.scene/1',
+        dim: 3,
+        environment: { iblUrl: '/assets/ibl.f16z' },
+        staticChunks: [{ id: 'env', url: '/assets/env.glb', excludeNodes: ['Door_L'] }],
+        assets: {
+          shapes: {
+            crate: { mesh: '/assets/crate.glb#Phys_Crate_0', kind: 'box', dims: [0.5, 0.5, 0.5] },
+          },
+          vatArchetypes: [
+            {
+              shape: 'drone',
+              meshUrl: '/assets/vats/drone.mesh.glb',
+              vatJsonUrl: '/assets/vats/drone.vat.json',
+              posKtx2Url: '/assets/vats/drone.vat.pos.ktx2',
+              nrmKtx2Url: '/assets/vats/drone.vat.nrm.ktx2',
+              albedoUrl: '/assets/albedo.png',
+            },
+          ],
+          heroArchetypes: [{ meshId: 10, url: '/assets/heroes.glb', nodeName: 'Hero_Bot' }],
+          sounds: {
+            alarm: '/assets/audio/alarm.gab',
+          },
+        },
+        collision: { gcol: '/assets/arena.gcol' },
+        entities: [{ id: 'box_1', mesh: '/assets/crate.glb#Phys_Crate_0' }],
+        audio: {
+          emitters: [{ id: 'alarm_em', asset: 'alarm', position: [0, 2, 0], bus: 'ambience' }],
+        },
+      }),
+      'utf8',
+    );
+    const nestedRes = cookScene(nestedScenePath, { root });
+    expect(nestedRes.status).toBe('ok');
+    expect(nestedRes.vatFiles).toHaveLength(1);
+    expect(nestedRes.audioEmitterCount).toBe(1);
   });
 
   it('resolves asset-cooker and translates gerry cook <collision|vat|mesh> arguments cleanly', async () => {

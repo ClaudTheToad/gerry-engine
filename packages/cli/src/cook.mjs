@@ -206,7 +206,11 @@ function resolveSceneRefPath(label, rawRef, baseDir, rootDir) {
   if (CONTROL_CHAR_RE.test(rawRef)) {
     throw new Error(`Refusing ${label} containing NUL or ASCII control characters.`);
   }
-  const trimmed = rawRef.trim();
+  const withoutFragment = rawRef.trim().split(/[?#]/)[0].trim();
+  if (withoutFragment.length === 0) {
+    throw new Error(`${label} path must be a non-empty string.`);
+  }
+  const trimmed = withoutFragment;
   if (trimmed.startsWith('-')) {
     throw new Error(`Refusing ${label} starting with '-' (potential flag injection): ${trimmed}`);
   }
@@ -327,10 +331,123 @@ export function validateSceneManifest(scene, options = {}) {
     if (!isPlainObject(scene.assets)) {
       throw new Error("Scene 'assets' must be a plain object mapping asset IDs to specs.");
     }
+    const validateMaterialMaps = (labelPrefix, mat) => {
+      if (!isPlainObject(mat)) return [];
+      const out = [];
+      for (const mapField of ['albedoMapUrl', 'normalMapUrl', 'ormMapUrl', 'emissiveMapUrl']) {
+        if (mat[mapField] !== undefined) {
+          out.push(resolveSceneRefPath(`${labelPrefix}.${mapField}`, mat[mapField], sceneDir, rootDir));
+        }
+      }
+      return out;
+    };
+
     for (const [assetId, rawSpec] of Object.entries(scene.assets)) {
       if (!assetId) {
         throw new Error('Scene assets cannot contain empty asset IDs.');
       }
+      if (assetId === 'shapes') {
+        if (!isPlainObject(rawSpec)) {
+          throw new Error("Scene 'assets.shapes' must be a plain object.");
+        }
+        for (const [shapeKey, shapeSpec] of Object.entries(rawSpec)) {
+          if (!isPlainObject(shapeSpec)) {
+            throw new Error(`Scene 'assets.shapes.${shapeKey}' must be an object.`);
+          }
+          const resolved = [];
+          if (shapeSpec.mesh !== undefined) {
+            resolved.push(
+              resolveSceneRefPath(`assets.shapes.${shapeKey}.mesh`, shapeSpec.mesh, sceneDir, rootDir),
+            );
+          }
+          resolved.push(...validateMaterialMaps(`assets.shapes.${shapeKey}.material`, shapeSpec.material));
+          assetRegistry.set(shapeKey, { spec: shapeSpec, resolvedPaths: resolved });
+        }
+        continue;
+      }
+      if (assetId === 'vatArchetypes') {
+        const entries = Array.isArray(rawSpec)
+          ? rawSpec.map((item, idx) => [`vat[${idx}]`, item])
+          : isPlainObject(rawSpec)
+            ? Object.entries(rawSpec)
+            : null;
+        if (!entries) {
+          throw new Error("Scene 'assets.vatArchetypes' must be an array or object.");
+        }
+        for (const [vatKey, vatSpec] of entries) {
+          if (!isPlainObject(vatSpec)) {
+            throw new Error(`Scene 'assets.vatArchetypes.${vatKey}' must be an object.`);
+          }
+          const resolved = [];
+          if (vatSpec.meshUrl !== undefined) {
+            resolved.push(
+              resolveSceneRefPath(`assets.vatArchetypes.${vatKey}.meshUrl`, vatSpec.meshUrl, sceneDir, rootDir),
+            );
+          }
+          if (vatSpec.vatJsonUrl !== undefined) {
+            const vatAbs = resolveSceneRefPath(
+              `assets.vatArchetypes.${vatKey}.vatJsonUrl`,
+              vatSpec.vatJsonUrl,
+              sceneDir,
+              rootDir,
+            );
+            verifyVatFileTree(vatAbs, rootDir);
+            vatFiles.add(vatAbs);
+            resolved.push(vatAbs);
+          }
+          for (const texField of ['posKtx2Url', 'nrmKtx2Url', 'albedoUrl', 'normalUrl', 'ormUrl', 'emissiveUrl']) {
+            if (vatSpec[texField] !== undefined) {
+              resolved.push(
+                resolveSceneRefPath(`assets.vatArchetypes.${vatKey}.${texField}`, vatSpec[texField], sceneDir, rootDir),
+              );
+            }
+          }
+          resolved.push(...validateMaterialMaps(`assets.vatArchetypes.${vatKey}.material`, vatSpec.material));
+          assetRegistry.set(vatKey, { spec: vatSpec, resolvedPaths: resolved });
+          if (typeof vatSpec.shape === 'string' && vatSpec.shape && !assetRegistry.has(vatSpec.shape)) {
+            assetRegistry.set(vatSpec.shape, { spec: vatSpec, resolvedPaths: resolved });
+          }
+        }
+        continue;
+      }
+      if (assetId === 'heroArchetypes') {
+        const entries = Array.isArray(rawSpec)
+          ? rawSpec.map((item, idx) => [`hero[${idx}]`, item])
+          : isPlainObject(rawSpec)
+            ? Object.entries(rawSpec)
+            : null;
+        if (!entries) {
+          throw new Error("Scene 'assets.heroArchetypes' must be an array or object.");
+        }
+        for (const [heroKey, heroSpec] of entries) {
+          if (!isPlainObject(heroSpec) || typeof heroSpec.url !== 'string') {
+            throw new Error(`Scene 'assets.heroArchetypes.${heroKey}' must specify a valid 'url'.`);
+          }
+          const abs = resolveSceneRefPath(
+            `assets.heroArchetypes.${heroKey}.url`,
+            heroSpec.url,
+            sceneDir,
+            rootDir,
+          );
+          assetRegistry.set(heroKey, { spec: heroSpec, resolvedPaths: [abs] });
+        }
+        continue;
+      }
+      if (assetId === 'sounds') {
+        if (!isPlainObject(rawSpec)) {
+          throw new Error("Scene 'assets.sounds' must be a plain object.");
+        }
+        for (const [soundKey, soundSpec] of Object.entries(rawSpec)) {
+          const url = typeof soundSpec === 'string' ? soundSpec : isPlainObject(soundSpec) ? soundSpec.url : undefined;
+          if (typeof url !== 'string') {
+            throw new Error(`Scene 'assets.sounds.${soundKey}' must be a path string or { url }.`);
+          }
+          const abs = resolveSceneRefPath(`assets.sounds.${soundKey}`, url, sceneDir, rootDir);
+          assetRegistry.set(soundKey, { spec: soundSpec, resolvedPaths: [abs] });
+        }
+        continue;
+      }
+
       const refPaths = extractAssetRefPaths(assetId, rawSpec);
       const resolvedPaths = [];
       for (const { field, value } of refPaths) {
@@ -345,6 +462,27 @@ export function validateSceneManifest(scene, options = {}) {
         }
       }
       assetRegistry.set(assetId, { spec: rawSpec, resolvedPaths });
+    }
+  }
+
+  // 1b. Validate optional environment, staticChunks, and decals texture references
+  if (isPlainObject(scene.environment) && scene.environment.iblUrl !== undefined) {
+    resolveSceneRefPath('environment.iblUrl', scene.environment.iblUrl, sceneDir, rootDir);
+  }
+  if (Array.isArray(scene.staticChunks)) {
+    for (let i = 0; i < scene.staticChunks.length; i++) {
+      const ch = scene.staticChunks[i];
+      if (!isPlainObject(ch)) {
+        throw new Error(`staticChunks[${i}] must be an object.`);
+      }
+      if (ch.url !== undefined) {
+        resolveSceneRefPath(`staticChunks[${i}].url`, ch.url, sceneDir, rootDir);
+      }
+      if (Array.isArray(ch.lodUrls)) {
+        for (let l = 0; l < ch.lodUrls.length; l++) {
+          resolveSceneRefPath(`staticChunks[${i}].lodUrls[${l}]`, ch.lodUrls[l], sceneDir, rootDir);
+        }
+      }
     }
   }
 

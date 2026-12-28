@@ -33,6 +33,9 @@ export async function createGame<M extends GameManifest>(
   const urlSearch =
     typeof window !== 'undefined' && window.location ? window.location.search : '';
   const urlFlags = parseEngineUrlFlags(urlSearch);
+  const urlParams = new URLSearchParams(urlSearch);
+  const tourParam = urlParams.get('tour');
+  const resolvedTour = opts.tour ?? (tourParam !== '0' && tourParam !== 'false');
 
   const uiMount =
     opts.uiMount ??
@@ -44,8 +47,14 @@ export async function createGame<M extends GameManifest>(
   let resolvedManifest: M | undefined = opts.manifest ?? syncGameDef?.manifest;
 
   const forceModeB = opts.worker === undefined || urlFlags.forceModeB;
+  const resolvedQuality = opts.quality ?? urlFlags.quality;
   const resolvedAiQuality =
-    opts.aiQuality ?? resolvedManifest?.world?.quality ?? urlFlags.aiQuality;
+    opts.aiQuality ??
+    (resolvedQuality === 'mobile-balanced'
+      ? 'mobile'
+      : resolvedManifest?.world?.quality) ??
+    urlFlags.aiQuality;
+  const resolvedSeed = opts.seed ?? urlFlags.seed ?? resolvedManifest?.world?.seed;
 
   const handle = await bootstrapEngine({
     canvas: opts.canvas,
@@ -56,10 +65,14 @@ export async function createGame<M extends GameManifest>(
     forceWebGL: urlFlags.forceWebGL,
     forceModeB,
     forceSimd128: urlFlags.forceSimd128,
-    quality: urlFlags.quality,
+    quality: resolvedQuality,
     aiQuality: resolvedAiQuality,
+    seed: resolvedSeed ?? undefined,
+    tour: resolvedTour,
     enablePostProcessing: !urlFlags.disablePostProcessing,
     enableHud: !urlFlags.disableHud,
+    autoLockOnCanvasClick: opts.autoLockOnCanvasClick,
+    skipDefaultStaticArchitectureMesh: opts.skipDefaultStaticArchitectureMesh,
     workerFactory: opts.worker,
     gameHostFactory: async () => {
       const [{ createGameplayHost }, def] = await Promise.all([
@@ -78,7 +91,7 @@ export async function createGame<M extends GameManifest>(
     sceneGcolBytes: opts.sceneGcolBytes,
     useConfiguredInit: true,
     collisionDebug: urlFlags.debug === 'collision',
-    navDebug: urlFlags.navdebug,
+    navDebug: urlFlags.navdebug || urlFlags.nav,
     navDebugSlot: opts.navDebugSlot,
     navDebugLayer: opts.navDebugLayer,
     debugDraw: urlFlags.debugDraw,
@@ -111,13 +124,19 @@ export async function createGame<M extends GameManifest>(
 
   return {
     hostMode: handle.hostMode,
+    backend: handle.backend,
+    inputTransport: handle.inputTransport,
+    uiOverlay: handle.uiOverlay,
     ready: Promise.resolve(),
     nav: handle.nav,
     ai: handle.ai,
     probe: handle.probe,
     readUiState: (out) => handle.game.readUiState(out),
+    requestMetrics: (timeoutMs) => handle.requestMetrics(timeoutMs),
     requestNavSnapshot: (timeoutMs) => handle.requestNavSnapshot(timeoutMs),
     requestAiSnapshot: (timeoutMs) => handle.requestAiSnapshot(timeoutMs),
+    resumeAudio: () => handle.resumeAudio(),
+    toggleHud: () => handle.toggleHud(),
     setNavDebug: (config) => handle.setNavDebug(config),
     setDebugDraw: (enabled, categoryMask) => handle.setDebugDraw(enabled, categoryMask),
     setPaused: (paused) => handle.setPaused(paused),

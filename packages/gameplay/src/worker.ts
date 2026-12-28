@@ -126,6 +126,8 @@ export function hostGameWorker<M extends GameManifest>(
             forceWebGL: msg.forceWebGL,
             quality: msg.quality,
             aiQuality: msg.aiQuality,
+            seed: msg.seed,
+            tour: msg.tour,
             enablePostProcessing: msg.enablePostProcessing,
             enableHud: msg.enableHud,
             audioSuspended: msg.audioSuspended,

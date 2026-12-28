@@ -1173,4 +1173,95 @@ describe('@gerry-engine/gameplay Wave 3A SDK v1.0 & .gscene v1', () => {
       }
     }
   });
+
+  it('initializes AnimWorld from animated ShapeSpec cohorts, flushes >1024 VAT crowd spawns cleanly, and propagates g.config', async () => {
+    const sim = await loadRealSimWasm();
+    const renderer = makeFakeRenderer();
+    const audioTransport = new SabSpscAudioTransport();
+
+    let observedConfig: unknown;
+    let spawnedCount = 0;
+    let droppedCmds = -1;
+    let moveOffsetOk = false;
+
+    const game = defineGame(
+      {
+        shapes: {
+          crate: shapes.box(0.5, 0.5, 0.5),
+          drone: shapes.box(0.45, 0.45, 0.45, { animated: true, cohortBucket: 8 }),
+        },
+        world: { bodyCapacity: 64, lightCapacity: 4096, ai: true, nav: true },
+      },
+      (g) => {
+        observedConfig = { ...g.config };
+        g.behavior('vat-batch-test', {
+          start() {
+            const spawned = g.world.spawnVatCrowdBatch({
+              shape: g.shapes.drone,
+              count: 1400,
+              originX: -12,
+              originY: 0,
+              originZ: -12,
+              strideX: 0.6,
+              strideZ: 0.6,
+              columns: 40,
+              phaseJitter: 1,
+              variationStride: 1,
+            });
+            const heroDrone = g.world.spawnVatEntity({
+              shape: g.shapes.drone,
+              x: 0,
+              y: 1,
+              z: 0,
+              anim: { clipA: 1, phase: 0.25, rate: 1.0, hero: true },
+            });
+            spawnedCount = spawned.length + (g.world.isAlive(heroDrone) ? 1 : 0);
+            droppedCmds = g.world.stats.droppedCommands;
+            moveOffsetOk = g.scene.setNodeOffset('MissingDynamicNode', 1, 0, 0);
+          },
+        });
+      },
+    );
+
+    const host = createGameplayHost(game);
+    const ctx: EngineGameHostContext = {
+      sim,
+      renderer: renderer as never,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport,
+      hostMode: 'worker-sab',
+      abiVersion: GERRY_ABI_VERSION,
+      features: new Map(),
+      dim: 3,
+      quality: 'mobile-balanced',
+      seed: 4242,
+      tour: false,
+    };
+
+    await host.onBeforeInit?.(ctx);
+    sim.sim_init_configured!();
+    await host.onInit?.(ctx);
+    sim.sim_step_frame(0);
+
+    expect(observedConfig).toEqual({
+      hostMode: 'worker-sab',
+      dim: 3,
+      quality: 'mobile-balanced',
+      aiQuality: 'mobile',
+      mobilePreset: true,
+      seed: 4242,
+      tour: false,
+    });
+    expect(spawnedCount).toBe(1401);
+    expect(droppedCmds).toBe(0);
+    expect(moveOffsetOk).toBe(false);
+    expect(sim.sim_total_entity_count()).toBe(1401);
+
+    const animHdrPtr = sim.sim_anim_header_ptr?.() ?? 0;
+    expect(animHdrPtr).toBeGreaterThan(0);
+    const animMagic = new DataView(sim.memory.buffer).getUint32(animHdrPtr, true);
+    expect(animMagic).toBe(0x4d4e4133);
+
+    host.dispose?.();
+  });
 });

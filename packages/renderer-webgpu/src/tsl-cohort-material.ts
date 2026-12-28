@@ -301,6 +301,9 @@ export function createCohortNodeMaterial(
       mat.roughnessNode = ormTexNode.g.mul(float(spec.roughness ?? 1.0));
       mat.metalnessNode = ormTexNode.b.mul(float(spec.metalness ?? 1.0));
     }
+    if (spec.emissiveMap) {
+      mat.emissiveMap = spec.emissiveMap;
+    }
   }
 
   const isWebGPU = storageRes.isWebGPU;

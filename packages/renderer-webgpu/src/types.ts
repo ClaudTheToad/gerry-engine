@@ -52,6 +52,7 @@ export interface PbrMaterialSpec {
   readonly albedoMap?: THREE.Texture | null;
   readonly normalMap?: THREE.Texture | null;
   readonly ormMap?: THREE.Texture | null;
+  readonly emissiveMap?: THREE.Texture | null;
   readonly normalScale?: number;
   readonly vat?: VatMaterialBinding;
   readonly unlit?: boolean;
