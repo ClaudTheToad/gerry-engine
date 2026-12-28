@@ -48,6 +48,8 @@ enum CliCommand {
     BuildWasm {
         skip_opt: bool,
         deterministic: bool,
+        include_slice: bool,
+        memory_pages: Option<u32>,
         pkg_filter: Option<String>,
     },
 }
@@ -90,7 +92,29 @@ fn workspace_root() -> PathBuf {
 }
 
 fn usage_str() -> &'static str {
-    "Usage: cargo run -p xtask -- <codegen-abi [--check] | build-wasm [--no-opt] [--deterministic] [--package <name>]>"
+    "Usage: cargo run -p xtask -- <codegen-abi [--check] | build-wasm [--no-opt] [--deterministic] [--include-slice] [--memory-pages <N>] [--package <name>]>"
+}
+
+fn parse_memory_pages(raw: &str) -> Result<u32, String> {
+    if raw.is_empty() || raw.starts_with('-') {
+        return Err(format!(
+            "Invalid --memory-pages value `{raw}`.\n{}",
+            usage_str()
+        ));
+    }
+    let pages: u32 = raw.parse().map_err(|_| {
+        format!(
+            "Invalid --memory-pages value `{raw}`: expected integer 1..=65536.\n{}",
+            usage_str()
+        )
+    })?;
+    if pages == 0 || pages > 65_536 {
+        return Err(format!(
+            "Invalid --memory-pages value `{raw}`: expected 1..=65536 (64 KiB pages).\n{}",
+            usage_str()
+        ));
+    }
+    Ok(pages)
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
@@ -117,6 +141,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         "build-wasm" => {
             let mut skip_opt = false;
             let mut deterministic = false;
+            let mut include_slice = false;
+            let mut memory_pages: Option<u32> = None;
             let mut pkg_filter: Option<String> = None;
             let mut i = 1usize;
             while i < args.len() {
@@ -128,6 +154,20 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     "--deterministic" => {
                         deterministic = true;
                         i += 1;
+                    }
+                    "--include-slice" => {
+                        include_slice = true;
+                        i += 1;
+                    }
+                    "--memory-pages" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return Err(format!(
+                                "Missing page count after `--memory-pages`.\n{}",
+                                usage_str()
+                            ));
+                        };
+                        memory_pages = Some(parse_memory_pages(val)?);
+                        i += 2;
                     }
                     "--package" | "-p" => {
                         let Some(val) = args.get(i + 1) else {
@@ -157,6 +197,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                             }
                             pkg_filter = Some(val.to_string());
                             i += 1;
+                        } else if let Some(val) = other.strip_prefix("--memory-pages=") {
+                            memory_pages = Some(parse_memory_pages(val)?);
+                            i += 1;
                         } else {
                             return Err(format!(
                                 "Unknown flag for `build-wasm`: `{other}`.\n{}",
@@ -169,6 +212,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             Ok(CliCommand::BuildWasm {
                 skip_opt,
                 deterministic,
+                include_slice,
+                memory_pages,
                 pkg_filter,
             })
         }
@@ -186,8 +231,16 @@ fn main() -> ExitCode {
         CliCommand::BuildWasm {
             skip_opt,
             deterministic,
+            include_slice,
+            memory_pages,
             pkg_filter,
-        } => run_build_wasm(skip_opt, deterministic, pkg_filter.as_deref()),
+        } => run_build_wasm(
+            skip_opt,
+            deterministic,
+            include_slice,
+            memory_pages.unwrap_or(SIM_WASM_MEMORY_PAGES),
+            pkg_filter.as_deref(),
+        ),
     });
 
     match result {
@@ -250,6 +303,7 @@ fn run_codegen_abi(check_only: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WasmArtifactSpec<'a> {
     package: &'a str,
     lib_filename: &'a str,
@@ -258,12 +312,132 @@ struct WasmArtifactSpec<'a> {
     extra_features: &'a [&'a str],
     target_features: &'a str,
     memory_pages: u32,
-    memory_bytes: u32,
+    memory_bytes: u64,
     max_data_bytes: usize,
     max_func_body_bytes: Option<usize>,
     required_exports: &'a [&'a str],
     relaxed_simd: bool,
     supports_deterministic: bool,
+    supports_slice: bool,
+}
+
+fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
+    let sim_memory_bytes = u64::from(sim_memory_pages) * 65_536;
+    const SIM_TARGET_FEATURES: &str =
+        "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals";
+    [
+        WasmArtifactSpec {
+            package: "gerry-sim",
+            lib_filename: "gerry_sim.wasm",
+            output_filename: "gerry_sim_simd128.wasm",
+            no_default_features: true,
+            extra_features: &["dim3"],
+            target_features: SIM_TARGET_FEATURES,
+            memory_pages: sim_memory_pages,
+            memory_bytes: sim_memory_bytes,
+            max_data_bytes: MAX_SIM_DATA_BYTES,
+            max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
+            required_exports: &["sim_abi_version"],
+            relaxed_simd: false,
+            supports_deterministic: true,
+            supports_slice: true,
+        },
+        WasmArtifactSpec {
+            package: "gerry-sim",
+            lib_filename: "gerry_sim.wasm",
+            output_filename: "gerry_sim_relaxed.wasm",
+            no_default_features: true,
+            extra_features: &["dim3", "relaxed-simd"],
+            target_features: SIM_TARGET_FEATURES,
+            memory_pages: sim_memory_pages,
+            memory_bytes: sim_memory_bytes,
+            max_data_bytes: MAX_SIM_DATA_BYTES,
+            max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
+            required_exports: &["sim_abi_version"],
+            relaxed_simd: true,
+            supports_deterministic: true,
+            supports_slice: true,
+        },
+        WasmArtifactSpec {
+            package: "gerry-sim",
+            lib_filename: "gerry_sim.wasm",
+            output_filename: "gerry_sim_2d_simd128.wasm",
+            no_default_features: true,
+            extra_features: &["dim2"],
+            target_features: SIM_TARGET_FEATURES,
+            memory_pages: sim_memory_pages,
+            memory_bytes: sim_memory_bytes,
+            max_data_bytes: MAX_SIM_DATA_BYTES,
+            max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
+            required_exports: &["sim_abi_version"],
+            relaxed_simd: false,
+            supports_deterministic: true,
+            supports_slice: false,
+        },
+        WasmArtifactSpec {
+            package: "gerry-sim",
+            lib_filename: "gerry_sim.wasm",
+            output_filename: "gerry_sim_2d_relaxed.wasm",
+            no_default_features: true,
+            extra_features: &["dim2", "relaxed-simd"],
+            target_features: SIM_TARGET_FEATURES,
+            memory_pages: sim_memory_pages,
+            memory_bytes: sim_memory_bytes,
+            max_data_bytes: MAX_SIM_DATA_BYTES,
+            max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
+            required_exports: &["sim_abi_version"],
+            relaxed_simd: true,
+            supports_deterministic: true,
+            supports_slice: false,
+        },
+        WasmArtifactSpec {
+            package: "gerry-audio-dsp",
+            lib_filename: "gerry_audio_dsp.wasm",
+            output_filename: "gerry_audio_dsp.wasm",
+            no_default_features: false,
+            extra_features: &[],
+            target_features: SIM_TARGET_FEATURES,
+            memory_pages: AUDIO_WASM_MEMORY_PAGES,
+            memory_bytes: u64::from(AUDIO_WASM_MEMORY_BYTES),
+            max_data_bytes: MAX_DSP_DATA_BYTES,
+            max_func_body_bytes: None,
+            required_exports: &["dsp_abi_version"],
+            relaxed_simd: false,
+            supports_deterministic: false,
+            supports_slice: false,
+        },
+        WasmArtifactSpec {
+            package: "gerry-audio-dsp",
+            lib_filename: "gerry_audio_dsp.wasm",
+            output_filename: "gerry_audio_dsp.lite.wasm",
+            no_default_features: true,
+            extra_features: &["c-abi", "slab-mib-16"],
+            target_features: SIM_TARGET_FEATURES,
+            memory_pages: 320,
+            memory_bytes: 320 * 65_536,
+            max_data_bytes: MAX_DSP_DATA_BYTES,
+            max_func_body_bytes: None,
+            required_exports: &["dsp_abi_version"],
+            relaxed_simd: false,
+            supports_deterministic: false,
+            supports_slice: false,
+        },
+    ]
+}
+
+fn effective_features_for_spec<'a>(
+    spec: &WasmArtifactSpec<'a>,
+    deterministic: bool,
+    include_slice: bool,
+) -> Vec<&'a str> {
+    let mut features: Vec<&'a str> = spec.extra_features.to_vec();
+    if include_slice && spec.supports_slice && !features.contains(&"vertical-slice") {
+        features.push("vertical-slice");
+    }
+    if deterministic && spec.supports_deterministic && !features.contains(&"deterministic") {
+        features.push("deterministic");
+    }
+    features
 }
 
 fn resolve_cargo_target_dir(root: &Path, env_val: Option<&OsStr>) -> PathBuf {
@@ -390,79 +564,16 @@ fn atomic_write_file(target_file: &Path, bytes: &[u8]) -> Result<(), String> {
 fn run_build_wasm(
     skip_opt: bool,
     deterministic: bool,
+    include_slice: bool,
+    sim_memory_pages: u32,
     pkg_filter: Option<&str>,
 ) -> Result<(), String> {
     let root = workspace_root();
-    // NOTE: `gerry_sim_relaxed.wasm` intentionally does NOT pass global `+relaxed-simd`
-    // in `target_features`! Only ephemeral presentation kernels enable `relaxed-simd` via
-    // function-scoped `#[target_feature(enable = "relaxed-simd")]` behind `--features relaxed-simd`,
-    // keeping Rapier3D / Parry3D / Tier-B physics 100% strict IEEE-754 `simd128` deterministic.
-    let specs = [
-        WasmArtifactSpec {
-            package: "gerry-sim",
-            lib_filename: "gerry_sim.wasm",
-            output_filename: "gerry_sim_simd128.wasm",
-            no_default_features: false,
-            extra_features: &[],
-            target_features:
-                "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals",
-            memory_pages: SIM_WASM_MEMORY_PAGES,
-            memory_bytes: SIM_WASM_MEMORY_BYTES,
-            max_data_bytes: MAX_SIM_DATA_BYTES,
-            max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
-            required_exports: &["sim_abi_version"],
-            relaxed_simd: false,
-            supports_deterministic: true,
-        },
-        WasmArtifactSpec {
-            package: "gerry-sim",
-            lib_filename: "gerry_sim.wasm",
-            output_filename: "gerry_sim_relaxed.wasm",
-            no_default_features: false,
-            extra_features: &["relaxed-simd"],
-            target_features:
-                "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals",
-            memory_pages: SIM_WASM_MEMORY_PAGES,
-            memory_bytes: SIM_WASM_MEMORY_BYTES,
-            max_data_bytes: MAX_SIM_DATA_BYTES,
-            max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
-            required_exports: &["sim_abi_version"],
-            relaxed_simd: true,
-            supports_deterministic: true,
-        },
-        WasmArtifactSpec {
-            package: "gerry-audio-dsp",
-            lib_filename: "gerry_audio_dsp.wasm",
-            output_filename: "gerry_audio_dsp.wasm",
-            no_default_features: false,
-            extra_features: &[],
-            target_features:
-                "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals",
-            memory_pages: AUDIO_WASM_MEMORY_PAGES,
-            memory_bytes: AUDIO_WASM_MEMORY_BYTES,
-            max_data_bytes: MAX_DSP_DATA_BYTES,
-            max_func_body_bytes: None,
-            required_exports: &["dsp_abi_version"],
-            relaxed_simd: false,
-            supports_deterministic: false,
-        },
-        WasmArtifactSpec {
-            package: "gerry-audio-dsp",
-            lib_filename: "gerry_audio_dsp.wasm",
-            output_filename: "gerry_audio_dsp.lite.wasm",
-            no_default_features: true,
-            extra_features: &["c-abi", "slab-mib-16"],
-            target_features:
-                "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals",
-            memory_pages: 320,
-            memory_bytes: 320 * 65_536,
-            max_data_bytes: MAX_DSP_DATA_BYTES,
-            max_func_body_bytes: None,
-            required_exports: &["dsp_abi_version"],
-            relaxed_simd: false,
-            supports_deterministic: false,
-        },
-    ];
+    // NOTE: `gerry_sim_relaxed.wasm` and `gerry_sim_2d_relaxed.wasm` intentionally do NOT pass
+    // global `+relaxed-simd` in `target_features`! Only ephemeral presentation kernels enable
+    // `relaxed-simd` via function-scoped `#[target_feature(enable = "relaxed-simd")]` behind
+    // `--features relaxed-simd`, keeping Rapier / Parry / Tier-B physics strict IEEE-754 `simd128`.
+    let specs = build_wasm_specs(sim_memory_pages);
 
     // Single canonical shared Wasm directory (zero duplicate copies in apps/*/public/wasm!)
     let dest_dir = root.join("packages").join("abi").join("wasm");
@@ -527,10 +638,7 @@ fn run_build_wasm(
         }
         built_any = true;
 
-        let mut features: Vec<&str> = spec.extra_features.to_vec();
-        if deterministic && spec.supports_deterministic {
-            features.push("deterministic");
-        }
+        let features = effective_features_for_spec(spec, deterministic, include_slice);
 
         println!(
             "[xtask] Compiling {} -> {} (fixed memory: {} MiB / {} pages, features: {:?})",
@@ -1964,6 +2072,11 @@ mod tests {
         assert!(parse_cli_args(&s(&["build-wasm", "--noopt"])).is_err());
         assert!(parse_cli_args(&s(&["build-wasm", "--package"])).is_err());
         assert!(parse_cli_args(&s(&["build-wasm", "--package="])).is_err());
+        assert!(parse_cli_args(&s(&["build-wasm", "--memory-pages"])).is_err());
+        assert!(parse_cli_args(&s(&["build-wasm", "--memory-pages="])).is_err());
+        assert!(parse_cli_args(&s(&["build-wasm", "--memory-pages", "0"])).is_err());
+        assert!(parse_cli_args(&s(&["build-wasm", "--memory-pages", "65537"])).is_err());
+        assert!(parse_cli_args(&s(&["build-wasm", "--memory-pages", "abc"])).is_err());
         assert!(parse_cli_args(&s(&["unknown-cmd"])).is_err());
         assert!(parse_cli_args(&[]).is_err());
 
@@ -1980,23 +2093,90 @@ mod tests {
                 "build-wasm",
                 "--no-opt",
                 "--deterministic",
+                "--include-slice",
+                "--memory-pages",
+                "768",
                 "-p",
                 "gerry-sim"
             ])),
             Ok(CliCommand::BuildWasm {
                 skip_opt: true,
                 deterministic: true,
+                include_slice: true,
+                memory_pages: Some(768),
                 pkg_filter: Some("gerry-sim".into()),
             })
         );
         assert_eq!(
-            parse_cli_args(&s(&["build-wasm", "--package=gerry-audio-dsp"])),
+            parse_cli_args(&s(&[
+                "build-wasm",
+                "--memory-pages=512",
+                "--package=gerry-audio-dsp"
+            ])),
             Ok(CliCommand::BuildWasm {
                 skip_opt: false,
                 deterministic: false,
+                include_slice: false,
+                memory_pages: Some(512),
                 pkg_filter: Some("gerry-audio-dsp".into()),
             })
         );
+    }
+
+    #[test]
+    fn build_wasm_specs_configure_dim3_dim2_slice_and_memory_pages_cleanly() {
+        let default_specs = build_wasm_specs(SIM_WASM_MEMORY_PAGES);
+        assert_eq!(default_specs.len(), 6);
+        assert_eq!(default_specs[0].output_filename, "gerry_sim_simd128.wasm");
+        assert!(default_specs[0].no_default_features);
+        assert_eq!(default_specs[0].extra_features, &["dim3"]);
+        assert_eq!(default_specs[0].memory_pages, 512);
+        assert_eq!(default_specs[0].memory_bytes, 33_554_432);
+        assert!(!default_specs[0].relaxed_simd);
+
+        assert_eq!(default_specs[1].output_filename, "gerry_sim_relaxed.wasm");
+        assert!(default_specs[1].no_default_features);
+        assert_eq!(default_specs[1].extra_features, &["dim3", "relaxed-simd"]);
+        assert!(default_specs[1].relaxed_simd);
+
+        assert_eq!(
+            default_specs[2].output_filename,
+            "gerry_sim_2d_simd128.wasm"
+        );
+        assert!(default_specs[2].no_default_features);
+        assert_eq!(default_specs[2].extra_features, &["dim2"]);
+        assert!(!default_specs[2].relaxed_simd);
+
+        assert_eq!(
+            default_specs[3].output_filename,
+            "gerry_sim_2d_relaxed.wasm"
+        );
+        assert!(default_specs[3].no_default_features);
+        assert_eq!(default_specs[3].extra_features, &["dim2", "relaxed-simd"]);
+        assert!(default_specs[3].relaxed_simd);
+
+        // --include-slice applies only to dim3 specs; --deterministic applies to all sim specs.
+        assert_eq!(
+            effective_features_for_spec(&default_specs[0], true, true),
+            vec!["dim3", "vertical-slice", "deterministic"]
+        );
+        assert_eq!(
+            effective_features_for_spec(&default_specs[2], true, true),
+            vec!["dim2", "deterministic"]
+        );
+        assert_eq!(
+            effective_features_for_spec(&default_specs[4], true, true),
+            Vec::<&str>::new()
+        );
+
+        // --memory-pages override applies only to gerry-sim specs, leaving audio DSP unchanged.
+        let custom_specs = build_wasm_specs(768);
+        for sim_spec in &custom_specs[0..4] {
+            assert_eq!(sim_spec.memory_pages, 768);
+            assert_eq!(sim_spec.memory_bytes, 768 * 65_536);
+        }
+        assert_eq!(custom_specs[4].memory_pages, AUDIO_WASM_MEMORY_PAGES);
+        assert_eq!(custom_specs[5].memory_pages, 320);
     }
 
     #[test]
@@ -2753,6 +2933,61 @@ mod tests {
                 relaxed_path.display()
             );
         }
+        let sim2d_path = wasm_dir.join("gerry_sim_2d_simd128.wasm");
+        if sim2d_path.is_file() {
+            let bytes = fs::read(&sim2d_path).expect("read gerry_sim_2d_simd128.wasm");
+            let summary = verify_wasm_binary(
+                "gerry_sim_2d_simd128.wasm",
+                &bytes,
+                SIM_WASM_MEMORY_PAGES,
+                MAX_SIM_DATA_BYTES,
+                Some(MAX_SIM_FN_BYTES),
+                &["sim_abi_version"],
+                RelaxedSimdPolicy::ForbidAll,
+                &[],
+            )
+            .expect("gerry_sim_2d_simd128.wasm must parse with 0 relaxed-simd opcodes");
+            assert_eq!(summary.relaxed_simd_op_count, 0);
+            assert!(summary.function_count > 100);
+        } else if require_bins {
+            panic!(
+                "XTASK_REQUIRE_WASM_BINARIES=1 set, but {} is missing",
+                sim2d_path.display()
+            );
+        }
+        let sim2d_relaxed_path = wasm_dir.join("gerry_sim_2d_relaxed.wasm");
+        if sim2d_relaxed_path.is_file() {
+            let bytes = fs::read(&sim2d_relaxed_path).expect("read gerry_sim_2d_relaxed.wasm");
+            let summary = verify_wasm_binary(
+                "gerry_sim_2d_relaxed.wasm",
+                &bytes,
+                SIM_WASM_MEMORY_PAGES,
+                MAX_SIM_DATA_BYTES,
+                Some(MAX_SIM_FN_BYTES),
+                &["sim_abi_version"],
+                RelaxedSimdPolicy::PresentationFmaOnly {
+                    allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
+                    allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
+                    max_relaxed_funcs: Some(ALLOWED_RELAXED_PRESENTATION_NAMES.len()),
+                    max_relaxed_ops: None,
+                },
+                &[],
+            )
+            .expect("gerry_sim_2d_relaxed.wasm must satisfy PresentationFmaOnly policy");
+            assert!(
+                (1..=ALLOWED_RELAXED_PRESENTATION_NAMES.len())
+                    .contains(&summary.relaxed_simd_func_count),
+                "expected 1..={} relaxed-simd presentation functions, got {}",
+                ALLOWED_RELAXED_PRESENTATION_NAMES.len(),
+                summary.relaxed_simd_func_count
+            );
+            assert!(summary.relaxed_simd_op_count > 0);
+        } else if require_bins {
+            panic!(
+                "XTASK_REQUIRE_WASM_BINARIES=1 set, but {} is missing",
+                sim2d_relaxed_path.display()
+            );
+        }
         let dsp_path = wasm_dir.join("gerry_audio_dsp.wasm");
         if dsp_path.is_file() {
             let bytes = fs::read(&dsp_path).expect("read gerry_audio_dsp.wasm");
@@ -2906,9 +3141,12 @@ mod tests {
             "SetParam: 8,",
             "AUDIO_PARAM_REVERB_RT60_DC",
             "AUDIO_PARAM_DIST_MODEL",
+            "AUDIO_PARAM_BUS_LPF_HZ_BASE",
+            "AUDIO_VOICE_ENDED_RING_CAPACITY",
             "AudioParamId",
             "voiceEndedSeq",
             "lastEndedVoiceId",
+            "voiceEndedRingPacked",
         ] {
             assert!(
                 ts.contains(required),
@@ -2923,6 +3161,7 @@ mod tests {
             "RENDER_ANIM_MAGIC",
             "NAV_INFO_MAGIC",
             "SLICE_STATE_MAGIC",
+            "PHYSICS_QUERY_MAGIC",
         ] {
             assert!(
                 !ts.contains(forbidden),

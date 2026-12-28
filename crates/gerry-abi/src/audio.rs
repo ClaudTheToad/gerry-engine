@@ -1,5 +1,5 @@
-//! Audio Boundary ABI: Cache-Padded `AudioSpscRingBuffer` (`65,920 B`),
-//! Mode B Transferable `AudioTransferBatchBuffer` (`4,160 B`), and `AudioCommandPacket` (`32 B`).
+//! Audio Boundary ABI: Cache-Padded `AudioSpscRingBuffer` (`66,048 B`),
+//! Mode B Transferable `AudioTransferBatchBuffer` (`4,224 B`), and `AudioCommandPacket` (`32 B`).
 //!
 //! Per *The Rustonomicon* §2.3, wire packets store raw `u8` opcode/flag bytes rather than
 //! `#[repr(u8)]` Rust `enum`s to eliminate invalid-discriminant Undefined Behavior across
@@ -8,11 +8,11 @@
 use bytemuck::{Pod, Zeroable};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Audio DSP ABI major version (`v0.2` => `2`).
-pub const DSP_ABI_VERSION_MAJOR: u32 = 2;
-/// Audio DSP ABI minor version (`v0.2.0` => `0`).
+/// Audio DSP ABI major version (`v0.3` => `3`).
+pub const DSP_ABI_VERSION_MAJOR: u32 = 3;
+/// Audio DSP ABI minor version (`v0.3.0` => `0`).
 pub const DSP_ABI_VERSION_MINOR: u32 = 0;
-/// Packed Audio DSP ABI version `(major << 16) | minor` (`0x0002_0000`).
+/// Packed Audio DSP ABI version `(major << 16) | minor` (`0x0003_0000`).
 pub const DSP_ABI_VERSION: u32 = (DSP_ABI_VERSION_MAJOR << 16) | DSP_ABI_VERSION_MINOR;
 
 /// Magic identifier `"AUD1"` (`0x4155_4431`) stored in `SpscProducerLine` and `AudioTransferBatchHeader`.
@@ -24,12 +24,18 @@ pub const AUDIO_SPSC_CAPACITY: usize = 2048;
 /// Bitmask for wrapping `head` and `tail` indices (`AUDIO_SPSC_CAPACITY - 1 = 0x07FF`).
 pub const AUDIO_SPSC_MASK: u32 = 2047;
 
-/// 6-cache-line (3 × 128B Apple Silicon) header size in bytes (`384 B`):
-/// `0..128` Producer + L2 guard, `128..256` Consumer + Telemetry, `256..384` isolated Host Control.
-pub const AUDIO_SPSC_HEADER_BYTES: usize = 384;
+/// Lock-free voice-ended ring capacity in `AudioTelemetryLine` / `AudioTransferBatchHeader` (`32` `u16` voice IDs).
+pub const AUDIO_VOICE_ENDED_RING_CAPACITY: usize = 32;
 
-/// Total byte size of `AudioSpscRingBuffer` (`384 + 2048 * 32 = 65,920 B`).
-pub const AUDIO_SPSC_TOTAL_BYTES: usize = 65_920;
+/// Bitmask for wrapping `voice_ended_seq` into the 32-entry ring (`31`).
+pub const AUDIO_VOICE_ENDED_RING_MASK: u32 = 31;
+
+/// 4 × 128B Apple Silicon header size in bytes (`512 B`):
+/// `0..128` Producer + L2 guard, `128..384` Consumer + Telemetry (`128 B`) + L2 guard, `384..512` isolated Host Control.
+pub const AUDIO_SPSC_HEADER_BYTES: usize = 512;
+
+/// Total byte size of `AudioSpscRingBuffer` (`512 + 2048 * 32 = 66,048 B`).
+pub const AUDIO_SPSC_TOTAL_BYTES: usize = 66_048;
 
 /// Number of pre-allocated ping-pong `ArrayBuffer`s in Mode B `MessagePort` fallback pool.
 pub const AUDIO_TRANSFER_POOL_BUFFERS: usize = 4;
@@ -37,11 +43,11 @@ pub const AUDIO_TRANSFER_POOL_BUFFERS: usize = 4;
 /// Maximum `AudioCommandPacket`s per Mode B transferable buffer (`128 * 32 B = 4,096 B`).
 pub const AUDIO_TRANSFER_BATCH_CAPACITY: usize = 128;
 
-/// Byte size of `AudioTransferBatchHeader` (`64 B`).
-pub const AUDIO_TRANSFER_BATCH_HEADER_BYTES: usize = 64;
+/// Byte size of `AudioTransferBatchHeader` (`128 B`).
+pub const AUDIO_TRANSFER_BATCH_HEADER_BYTES: usize = 128;
 
-/// Total byte size of each Mode B transferable buffer (`64 + 128 * 32 = 4,160 B`).
-pub const AUDIO_TRANSFER_BATCH_TOTAL_BYTES: usize = 4_160;
+/// Total byte size of each Mode B transferable buffer (`128 + 128 * 32 = 4,224 B`).
+pub const AUDIO_TRANSFER_BATCH_TOTAL_BYTES: usize = 4_224;
 
 /// Static inbox capacity inside `gerry-audio-dsp.wasm` (`256 * 32 B = 8,192 B`).
 pub const AUDIO_WASM_INBOX_CAPACITY: usize = 256;
@@ -77,6 +83,13 @@ pub const AUDIO_PARAM_DIST_REF_M: u16 = 9;
 pub const AUDIO_PARAM_DIST_MAX_M: u16 = 10;
 pub const AUDIO_PARAM_DIST_ROLLOFF: u16 = 11;
 pub const AUDIO_PARAM_DIST_MODEL: u16 = 12;
+/// Base parameter ID for per-bus LPF cutoff frequency in Hz (`16..=20` for buses `0..=4`).
+pub const AUDIO_PARAM_BUS_LPF_HZ_BASE: u16 = 16;
+pub const AUDIO_PARAM_BUS_LPF_DIALOGUE: u16 = AUDIO_PARAM_BUS_LPF_HZ_BASE;
+pub const AUDIO_PARAM_BUS_LPF_CRITICAL: u16 = AUDIO_PARAM_BUS_LPF_HZ_BASE + 1;
+pub const AUDIO_PARAM_BUS_LPF_COMBAT: u16 = AUDIO_PARAM_BUS_LPF_HZ_BASE + 2;
+pub const AUDIO_PARAM_BUS_LPF_MUSIC: u16 = AUDIO_PARAM_BUS_LPF_HZ_BASE + 3;
+pub const AUDIO_PARAM_BUS_LPF_AMBIENCE: u16 = AUDIO_PARAM_BUS_LPF_HZ_BASE + 4;
 
 // Priority Mixing Bus IDs (`0..=4`) stored in `bus_and_flags` bits `0..2`.
 /// Number of voice priority mixing buses (`0..=4`: Dialogue, Critical, Combat, Music, Ambience).
@@ -94,11 +107,11 @@ pub const AUDIO_FMT_PCM_F32: u8 = 0;
 pub const AUDIO_FMT_PCM_I16: u8 = 1;
 pub const AUDIO_FMT_IMA_ADPCM: u8 = 2;
 
-// Host lifecycle flags stored atomically in `SpscHostControlLine::host_flags` (offset `256..260`).
+// Host lifecycle flags stored atomically in `SpscHostControlLine::host_flags` (offset `384..388`).
 /// `host_flags` bit 0: Browser `AudioContext` is currently suspended (autoplay gate / tab pause).
 /// Written exclusively by Main Thread `AudioEngineHost` on its own 128B-isolated control line
-/// (`256..384`) and polled by detached Mode A workers / AudioWorklet without false-sharing
-/// Consumer's `128..256` hot write line.
+/// (`384..512`) and polled by detached Mode A workers / AudioWorklet without false-sharing
+/// Consumer's `128..384` hot write lines.
 pub const AUDIO_HOST_FLAG_SUSPENDED: u32 = 1 << 0;
 
 /// Packs `bus_id` (`0..=4` voice mix buses, or `5` = `AUDIO_BUS_MASTER` for `AUDIO_OP_SET_BUS_GAIN`),
@@ -331,12 +344,13 @@ pub struct SpscConsumerLine {
 const _: () = assert!(core::mem::size_of::<SpscConsumerLine>() == 64);
 const _: () = assert!(core::mem::align_of::<SpscConsumerLine>() == 64);
 
-/// Cache line 3 (`192..256` inside `AudioSpscRingBuffer`): Worklet -> UI/Engine telemetry.
+/// Cache lines 3..4 (`192..320` inside `AudioSpscRingBuffer`): Worklet -> UI/Engine telemetry.
 ///
 /// Uses `AtomicU32` fields to match concurrent `Atomics.load`/`Atomics.store` across
-/// `SharedArrayBuffer` without Rust data races. Co-located in the consumer-written 128B block
-/// (`128..256`) alongside `SpscConsumerLine` so Engine Worker writes (`0..64`) and read-mostly
-/// `SpscHostControlLine` polls (`256..384`) never false-share AudioWorklet's 375 Hz writes.
+/// `SharedArrayBuffer` without Rust data races. Co-located in the consumer-written 256B block
+/// (`128..384`, separated from `SpscHostControlLine` at `384..512` by `_apple_l2_guard_consumer`)
+/// so Engine Worker writes (`0..64`) and read-mostly `SpscHostControlLine` polls (`384..512`)
+/// never false-share AudioWorklet's 375 Hz writes.
 #[repr(C, align(64))]
 #[derive(Debug)]
 pub struct AudioTelemetryLine {
@@ -352,16 +366,20 @@ pub struct AudioTelemetryLine {
     pub underrun_count: AtomicU32,
     /// Offset `212..216` (local `20..24`): Bitmask of streaming slots requesting chunk refill.
     pub stream_refill_mask: AtomicU32,
-    /// Offset `216..220` (local `24..28`): Monotonic sequence counter bumped when a voice naturally finishes.
+    /// Offset `216..220` (local `24..28`): Monotonic sequence counter bumped when a voice ends/steals.
     pub voice_ended_seq: AtomicU32,
     /// Offset `220..224` (local `28..32`): Most recently ended logical `voice_id` (`0..=65535`).
     pub last_ended_voice_id: AtomicU32,
-    /// Offset `224..256` (local `32..64`): Cache-line isolation padding.
+    /// Offset `224..288` (local `32..96`): 32 packed `u16` ended voice IDs (2 per `u32`, `slot = seq & 31`).
+    pub voice_ended_ring_packed: [AtomicU32; 16],
+    /// Offset `288..320` (local `96..128`): Cache-line isolation padding.
     pub _pad2: [u8; 32],
 }
 
-const _: () = assert!(core::mem::size_of::<AudioTelemetryLine>() == 64);
+const _: () = assert!(core::mem::size_of::<AudioTelemetryLine>() == 128);
 const _: () = assert!(core::mem::align_of::<AudioTelemetryLine>() == 64);
+const _: () = assert!(core::mem::offset_of!(AudioTelemetryLine, voice_ended_ring_packed) == 32);
+const _: () = assert!(core::mem::offset_of!(AudioTelemetryLine, _pad2) == 96);
 
 impl AudioTelemetryLine {
     /// Strictly all-zero bit pattern so static telemetry lines reside in `.bss` (`SHT_NOBITS`).
@@ -376,6 +394,7 @@ impl AudioTelemetryLine {
             stream_refill_mask: AtomicU32::new(0),
             voice_ended_seq: AtomicU32::new(0),
             last_ended_voice_id: AtomicU32::new(0),
+            voice_ended_ring_packed: [const { AtomicU32::new(0) }; 16],
             _pad2: [0; 32],
         }
     }
@@ -395,6 +414,34 @@ impl AudioTelemetryLine {
         self.stream_refill_mask.store(0, Ordering::Relaxed);
         self.voice_ended_seq.store(0, Ordering::Relaxed);
         self.last_ended_voice_id.store(0, Ordering::Relaxed);
+        for word in &self.voice_ended_ring_packed {
+            word.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Writes `voice_id` into the 32-entry lock-free ring (`slot = seq & 31`) and `last_ended_voice_id`,
+    /// then advances `voice_ended_seq` with `Ordering::Release`.
+    #[inline]
+    pub fn store_voice_ended(&self, voice_id: u16) {
+        let seq = self.voice_ended_seq.load(Ordering::Relaxed);
+        let slot = (seq & AUDIO_VOICE_ENDED_RING_MASK) as usize;
+        let word_idx = slot >> 1;
+        let shift = (slot & 1) << 4;
+        let prev = self.voice_ended_ring_packed[word_idx].load(Ordering::Relaxed);
+        let next = (prev & !(0xFFFF << shift)) | ((voice_id as u32) << shift);
+        self.voice_ended_ring_packed[word_idx].store(next, Ordering::Relaxed);
+        self.last_ended_voice_id
+            .store(voice_id as u32, Ordering::Relaxed);
+        self.voice_ended_seq
+            .store(seq.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Loads one `u16` voice ID from the 32-entry ring at `slot & 31`.
+    #[inline]
+    pub fn load_voice_ended_ring_entry(&self, slot: usize) -> u16 {
+        let idx = slot & (AUDIO_VOICE_ENDED_RING_MASK as usize);
+        let word = self.voice_ended_ring_packed[idx >> 1].load(Ordering::Acquire);
+        ((word >> ((idx & 1) << 4)) & 0xFFFF) as u16
     }
 
     #[inline]
@@ -462,18 +509,18 @@ impl Default for AudioTelemetryLine {
     }
 }
 
-/// Cache lines 4..5 (`256..384` inside `AudioSpscRingBuffer`): Dedicated 128B-isolated
+/// Cache lines 6..7 (`384..512` inside `AudioSpscRingBuffer`): Dedicated 128B-isolated
 /// read-mostly Host Control Line written exclusively by Main Thread `AudioEngineHost`.
 ///
-/// Keeping `host_flags` off `128..256` ensures Engine Worker's per-frame/per-batch polls
+/// Keeping `host_flags` off `128..384` ensures Engine Worker's per-frame/per-batch polls
 /// never steal MESI Exclusive ownership from AudioWorklet's 375 Hz `tail` + telemetry writes
 /// on either 64B x86-64 or 128B Apple Silicon / Intel L2 spatial-prefetcher architectures.
 #[repr(C, align(128))]
 #[derive(Debug)]
 pub struct SpscHostControlLine {
-    /// Offset `256..260` (local `0..4`): Atomic host lifecycle bitmask (`AUDIO_HOST_FLAG_*`).
+    /// Offset `384..388` (local `0..4`): Atomic host lifecycle bitmask (`AUDIO_HOST_FLAG_*`).
     pub host_flags: AtomicU32,
-    /// Offset `260..384` (local `4..128`): 128-byte cache-line isolation padding.
+    /// Offset `388..512` (local `4..128`): 128-byte cache-line isolation padding.
     pub _pad_ctrl: [u8; 124],
 }
 
@@ -523,11 +570,11 @@ impl Default for SpscHostControlLine {
     }
 }
 
-/// Complete `65,920`-byte (`384 B` 3 × 128B-isolated header + `2048 * 32 B` slots) Audio SPSC Ring Buffer.
+/// Complete `66,048`-byte (`512 B` 4 × 128B-isolated header + `2048 * 32 B` slots) Audio SPSC Ring Buffer.
 ///
-/// Aligned to `128` bytes (`515 * 128 B = 65,920 B`) so Producer (`0..64`, Engine Worker),
-/// Consumer/Telemetry (`128..256`, AudioWorklet), Host Control (`256..384`, Main Thread),
-/// and `slots` (`384..`) occupy disjoint 128-byte Apple Silicon / Intel L2 prefetcher blocks.
+/// Aligned to `128` bytes (`516 * 128 B = 66,048 B`) so Producer (`0..64`, Engine Worker),
+/// Consumer/Telemetry (`128..320`, AudioWorklet), Host Control (`384..512`, Main Thread),
+/// and `slots` (`512..`) occupy disjoint 128-byte Apple Silicon / Intel L2 prefetcher blocks.
 #[repr(C, align(128))]
 pub struct AudioSpscRingBuffer {
     /// Bytes `0..64`: Producer-owned cache line (Engine Worker writes `head` & `dropped_packets`).
@@ -536,18 +583,23 @@ pub struct AudioSpscRingBuffer {
     pub _apple_l2_guard: [u8; 64],
     /// Bytes `128..192`: Consumer-owned cache line (`AudioWorklet` writes `tail`).
     pub consumer: SpscConsumerLine,
-    /// Bytes `192..256`: Worklet-published telemetry line (co-located with Consumer in `128..256`).
+    /// Bytes `192..320`: Worklet-published telemetry lines (co-located with Consumer in `128..384`).
     pub telemetry: AudioTelemetryLine,
-    /// Bytes `256..384`: Read-mostly 128B-isolated Host Control line (`host_flags`, Main Thread writer).
+    /// Bytes `320..384`: Apple Silicon 128B / Intel L2 spatial prefetcher guard isolating Consumer/Telemetry from Host Control.
+    pub _apple_l2_guard_consumer: [u8; 64],
+    /// Bytes `384..512`: Read-mostly 128B-isolated Host Control line (`host_flags`, Main Thread writer).
     pub host_control: SpscHostControlLine,
-    /// Bytes `384..65920`: `2048` fixed 32-byte command packet slots.
+    /// Bytes `512..66048`: `2048` fixed 32-byte command packet slots.
     pub slots: [AudioCommandPacket; AUDIO_SPSC_CAPACITY],
 }
 
 const _: () = assert!(core::mem::size_of::<AudioSpscRingBuffer>() == AUDIO_SPSC_TOTAL_BYTES);
 const _: () = assert!(core::mem::align_of::<AudioSpscRingBuffer>() == 128);
+const _: () = assert!(core::mem::offset_of!(AudioSpscRingBuffer, _apple_l2_guard_consumer) == 320);
+const _: () = assert!(core::mem::offset_of!(AudioSpscRingBuffer, host_control) == 384);
+const _: () = assert!(core::mem::offset_of!(AudioSpscRingBuffer, slots) == 512);
 
-/// 64-byte header for each Mode B (`crossOriginIsolated === false`) Transferable `ArrayBuffer`.
+/// 128-byte header for each Mode B (`crossOriginIsolated === false`) Transferable `ArrayBuffer`.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct AudioTransferBatchHeader {
@@ -575,23 +627,29 @@ pub struct AudioTransferBatchHeader {
     pub voice_ended_seq: u32,
     /// Offset `44..48`: Returned telemetry `last_ended_voice_id`.
     pub last_ended_voice_id: u32,
-    /// Offset `48..64`: Reserved padding.
+    /// Offset `48..112`: Returned 32-entry packed ended voice ID ring (2 × `u16` per `u32`).
+    pub voice_ended_ring_packed: [u32; 16],
+    /// Offset `112..128`: Reserved padding.
     pub _pad: [u8; 16],
 }
 
-const _: () = assert!(core::mem::size_of::<AudioTransferBatchHeader>() == 64);
+const _: () = assert!(core::mem::size_of::<AudioTransferBatchHeader>() == 128);
 const _: () = assert!(core::mem::align_of::<AudioTransferBatchHeader>() == 64);
+const _: () =
+    assert!(core::mem::offset_of!(AudioTransferBatchHeader, voice_ended_ring_packed) == 48);
+const _: () = assert!(core::mem::offset_of!(AudioTransferBatchHeader, _pad) == 112);
 
-/// Exact `4,160`-byte (`64 B` header + `128 * 32 B` slots) Mode B Ping-Pong Transferable Buffer.
+/// Exact `4,224`-byte (`128 B` header + `128 * 32 B` slots) Mode B Ping-Pong Transferable Buffer.
 #[repr(C, align(64))]
 #[derive(Copy, Clone)]
 pub struct AudioTransferBatchBuffer {
-    /// Bytes `0..64`: Batch header & returned worklet telemetry.
+    /// Bytes `0..128`: Batch header & returned worklet telemetry.
     pub header: AudioTransferBatchHeader,
-    /// Bytes `64..4160`: Up to `128` 32-byte audio command packets.
+    /// Bytes `128..4224`: Up to `128` 32-byte audio command packets.
     pub packets: [AudioCommandPacket; AUDIO_TRANSFER_BATCH_CAPACITY],
 }
 
 const _: () =
     assert!(core::mem::size_of::<AudioTransferBatchBuffer>() == AUDIO_TRANSFER_BATCH_TOTAL_BYTES);
 const _: () = assert!(core::mem::align_of::<AudioTransferBatchBuffer>() == 64);
+const _: () = assert!(core::mem::offset_of!(AudioTransferBatchBuffer, packets) == 128);

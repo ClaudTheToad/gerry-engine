@@ -133,14 +133,18 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
     );
     assert_eq!(8 + offset_of!(AudioAssetCommitPayload, _reserved), 30);
 
-    // 65,920-byte AudioSpscRingBuffer (3 × 128B Apple Silicon / L2 spatial prefetcher separation)
+    // 66,048-byte AudioSpscRingBuffer (4 × 128B Apple Silicon / L2 spatial prefetcher separation)
     assert_eq!(AUDIO_BUS_COUNT, 5);
     assert_eq!(AUDIO_BUS_MASTER, 5);
     assert_eq!(AUDIO_HOST_FLAG_SUSPENDED, 1);
-    assert_eq!(AUDIO_SPSC_HEADER_BYTES, 384);
-    assert_eq!(AUDIO_SPSC_TOTAL_BYTES, 65_920);
-    assert_eq!(size_of::<AudioSpscRingBuffer>(), 65_920);
+    assert_eq!(AUDIO_VOICE_ENDED_RING_CAPACITY, 32);
+    assert_eq!(AUDIO_VOICE_ENDED_RING_MASK, 31);
+    assert_eq!(AUDIO_SPSC_HEADER_BYTES, 512);
+    assert_eq!(AUDIO_SPSC_TOTAL_BYTES, 66_048);
+    assert_eq!(size_of::<AudioSpscRingBuffer>(), 66_048);
     assert_eq!(align_of::<AudioSpscRingBuffer>(), 128);
+    assert_eq!(size_of::<AudioTelemetryLine>(), 128);
+    assert_eq!(align_of::<AudioTelemetryLine>(), 64);
     assert_eq!(size_of::<SpscHostControlLine>(), 128);
     assert_eq!(align_of::<SpscHostControlLine>(), 128);
     assert_eq!(offset_of!(AudioSpscRingBuffer, producer), 0);
@@ -166,12 +170,23 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
         192 + offset_of!(AudioTelemetryLine, last_ended_voice_id),
         220
     );
-    assert_eq!(offset_of!(AudioSpscRingBuffer, host_control), 256);
-    assert_eq!(256 + offset_of!(SpscHostControlLine, host_flags), 256);
-    assert_eq!(offset_of!(AudioSpscRingBuffer, slots), 384);
+    assert_eq!(
+        192 + offset_of!(AudioTelemetryLine, voice_ended_ring_packed),
+        224
+    );
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, _pad2), 288);
+    assert_eq!(
+        offset_of!(AudioSpscRingBuffer, _apple_l2_guard_consumer),
+        320
+    );
+    assert_eq!(offset_of!(AudioSpscRingBuffer, host_control), 384);
+    assert_eq!(384 + offset_of!(SpscHostControlLine, host_flags), 384);
+    assert_eq!(offset_of!(AudioSpscRingBuffer, slots), 512);
 
-    // Mode B 4,160-byte Transferable Batch Buffer
-    assert_eq!(size_of::<AudioTransferBatchHeader>(), 64);
+    // Mode B 4,224-byte Transferable Batch Buffer
+    assert_eq!(AUDIO_TRANSFER_BATCH_HEADER_BYTES, 128);
+    assert_eq!(AUDIO_TRANSFER_BATCH_TOTAL_BYTES, 4_224);
+    assert_eq!(size_of::<AudioTransferBatchHeader>(), 128);
     assert_eq!(align_of::<AudioTransferBatchHeader>(), 64);
     assert_eq!(offset_of!(AudioTransferBatchHeader, stream_refill_mask), 36);
     assert_eq!(offset_of!(AudioTransferBatchHeader, voice_ended_seq), 40);
@@ -179,16 +194,29 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
         offset_of!(AudioTransferBatchHeader, last_ended_voice_id),
         44
     );
-    assert_eq!(size_of::<AudioTransferBatchBuffer>(), 4_160);
+    assert_eq!(
+        offset_of!(AudioTransferBatchHeader, voice_ended_ring_packed),
+        48
+    );
+    assert_eq!(offset_of!(AudioTransferBatchHeader, _pad), 112);
+    assert_eq!(size_of::<AudioTransferBatchBuffer>(), 4_224);
     assert_eq!(align_of::<AudioTransferBatchBuffer>(), 64);
     assert_eq!(offset_of!(AudioTransferBatchBuffer, header), 0);
-    assert_eq!(offset_of!(AudioTransferBatchBuffer, packets), 64);
+    assert_eq!(offset_of!(AudioTransferBatchBuffer, packets), 128);
 
-    // Arm D: AudioParamPayload (24B @ packet offset 8..32) and AUDIO_OP_SET_PARAM = 8
-    assert_eq!(DSP_ABI_VERSION, 0x0002_0000);
+    // Arm D: AudioParamPayload (24B @ packet offset 8..32), AUDIO_OP_SET_PARAM = 8, Bus LPF params
+    assert_eq!(DSP_ABI_VERSION_MAJOR, 3);
+    assert_eq!(DSP_ABI_VERSION_MINOR, 0);
+    assert_eq!(DSP_ABI_VERSION, 0x0003_0000);
     assert_eq!(AUDIO_OP_SET_PARAM, 8);
     assert_eq!(AUDIO_PARAM_REVERB_RT60_DC, 0);
     assert_eq!(AUDIO_PARAM_DIST_MODEL, 12);
+    assert_eq!(AUDIO_PARAM_BUS_LPF_HZ_BASE, 16);
+    assert_eq!(AUDIO_PARAM_BUS_LPF_DIALOGUE, 16);
+    assert_eq!(AUDIO_PARAM_BUS_LPF_CRITICAL, 17);
+    assert_eq!(AUDIO_PARAM_BUS_LPF_COMBAT, 18);
+    assert_eq!(AUDIO_PARAM_BUS_LPF_MUSIC, 19);
+    assert_eq!(AUDIO_PARAM_BUS_LPF_AMBIENCE, 20);
     assert_eq!(size_of::<AudioParamPayload>(), 24);
     assert_eq!(align_of::<AudioParamPayload>(), 4);
     assert_eq!(8 + offset_of!(AudioParamPayload, param_id), 8);
@@ -205,7 +233,7 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
     assert!(is_flag_looping(flags));
     assert!(is_flag_spatial_3d(flags));
 
-    // AudioTelemetryLine atomic store/load & reset (completely decoupled from SpscHostControlLine)
+    // AudioTelemetryLine atomic store/load, 32-entry voice-ended ring, & reset
     let telem = AudioTelemetryLine::zeroed();
     assert_eq!(telem.load_active_voices(), 0);
     telem.store_quantum_metrics(12, 0x3f00_0000, 0x3f40_0000, 2, 0b101);
@@ -216,8 +244,35 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
     assert_eq!(telem.load_peak_r_bits(), 0x3f40_0000);
     assert_eq!(telem.load_underrun_count(), 2);
     assert_eq!(telem.load_stream_refill_mask(), 0b101);
+
+    for i in 0..40u16 {
+        telem.store_voice_ended(1000 + i);
+    }
+    assert_eq!(telem.load_voice_ended_seq(), 40);
+    assert_eq!(telem.load_last_ended_voice_id(), 1039);
+    // Slots 0..8 were overwritten by entries 32..40; slots 8..32 hold entries 8..32.
+    for slot in 0..8usize {
+        assert_eq!(
+            telem.load_voice_ended_ring_entry(slot),
+            1032 + slot as u16,
+            "wrapped ring slot {slot}"
+        );
+    }
+    for slot in 8..32usize {
+        assert_eq!(
+            telem.load_voice_ended_ring_entry(slot),
+            1000 + slot as u16,
+            "unwrapped ring slot {slot}"
+        );
+    }
+
     telem.reset();
     assert_eq!(telem.load_active_voices(), 0);
+    assert_eq!(telem.load_voice_ended_seq(), 0);
+    assert_eq!(telem.load_last_ended_voice_id(), 0);
+    for slot in 0..AUDIO_VOICE_ENDED_RING_CAPACITY {
+        assert_eq!(telem.load_voice_ended_ring_entry(slot), 0);
+    }
 
     // SpscHostControlLine dedicated 128B atomic Acquire/Release host_flags isolation
     let host_ctrl = SpscHostControlLine::zeroed();
@@ -302,9 +357,9 @@ fn verify_pod_zeroable_and_strict_bss_zeroed_constructors() {
 }
 
 #[test]
-fn verify_unified_v02_feature_table_and_game_abi_layouts() {
-    assert_eq!(GERRY_ABI_VERSION, 0x0002_0000);
-    assert_eq!(GERRY_ABI_VERSION_MAJOR, 2);
+fn verify_unified_v03_feature_table_and_game_abi_layouts() {
+    assert_eq!(GERRY_ABI_VERSION, 0x0003_0000);
+    assert_eq!(GERRY_ABI_VERSION_MAJOR, 3);
     assert_eq!(GERRY_ABI_VERSION_MINOR, 0);
     assert_eq!(FEATURE_GAME, 1);
     assert_eq!(FEATURE_COLLISION, 2);
@@ -314,6 +369,8 @@ fn verify_unified_v02_feature_table_and_game_abi_layouts() {
     assert_eq!(FEATURE_HERO, 6);
     assert_eq!(FEATURE_AI, 7);
     assert_eq!(FEATURE_DEBUG_DRAW, 8);
+    assert_eq!(FEATURE_PHYSICS_QUERY, 9);
+    assert_eq!(FEATURE_HIERARCHY, 10);
 
     assert_eq!(size_of::<SimFeatureTableEntry>(), 16);
     assert_eq!(align_of::<SimFeatureTableEntry>(), 16);
@@ -373,6 +430,47 @@ fn verify_unified_v02_feature_table_and_game_abi_layouts() {
     assert_eq!(8 + offset_of!(AiPayload, scalar), 20);
     assert_eq!(8 + offset_of!(AiPayload, arg0), 24);
     assert_eq!(8 + offset_of!(AiPayload, arg1), 28);
+
+    // Arm H: JointPayload (24B @ 8..32)
+    assert_eq!(size_of::<JointPayload>(), 24);
+    assert_eq!(align_of::<JointPayload>(), 4);
+    assert_eq!(8 + offset_of!(JointPayload, entity_b), 8);
+    assert_eq!(8 + offset_of!(JointPayload, anchor_a), 12);
+    assert_eq!(8 + offset_of!(JointPayload, axis_snorm16), 24);
+    assert_eq!(8 + offset_of!(JointPayload, joint_flags), 30);
+
+    let joint_cmd = GameCommand {
+        opcode: GAME_OP_JOINT_CREATE,
+        flags: JOINT_KIND_REVOLUTE,
+        aux16: 7,
+        target: 42,
+        payload: GameCommandPayload {
+            joint: JointPayload {
+                entity_b: 99,
+                anchor_a: [0.5, -1.25, 2.0],
+                axis_snorm16: [0, 32767, 0],
+                joint_flags: JOINT_FLAG_WORLD_ANCHOR | JOINT_FLAG_MOTOR_ENABLED,
+            },
+        },
+    };
+    let joint_raw = bytemuck::bytes_of(&joint_cmd);
+    assert_eq!(joint_raw.len(), 32);
+    let joint_rt: GameCommand = bytemuck::pod_read_unaligned(joint_raw);
+    assert_eq!(joint_rt.opcode, GAME_OP_JOINT_CREATE);
+    assert_eq!(joint_rt.flags, JOINT_KIND_REVOLUTE);
+    assert_eq!(unsafe { joint_rt.payload.joint.entity_b }, 99);
+    assert_eq!(
+        unsafe { joint_rt.payload.joint.anchor_a },
+        [0.5, -1.25, 2.0]
+    );
+    assert_eq!(
+        unsafe { joint_rt.payload.joint.axis_snorm16 },
+        [0, 32767, 0]
+    );
+    assert_eq!(
+        unsafe { joint_rt.payload.joint.joint_flags },
+        JOINT_FLAG_WORLD_ANCHOR | JOINT_FLAG_MOTOR_ENABLED
+    );
 
     // GameCommandBufferHeader (64B / 64) & GameCommandBuffer (32,832B / 64)
     assert_eq!(size_of::<GameCommandBufferHeader>(), 64);
@@ -452,7 +550,7 @@ fn verify_unified_v02_feature_table_and_game_abi_layouts() {
     assert_eq!(offset_of!(DynamicShapeSpec, density), 16);
     assert_eq!(offset_of!(DynamicShapeSpec, friction), 20);
     assert_eq!(offset_of!(DynamicShapeSpec, restitution), 24);
-    assert_eq!(offset_of!(DynamicShapeSpec, _reserved), 28);
+    assert_eq!(offset_of!(DynamicShapeSpec, collision_groups_u32), 28);
 
     assert_eq!(size_of::<CohortArchetype>(), 16);
     assert_eq!(align_of::<CohortArchetype>(), 16);
@@ -1175,4 +1273,182 @@ fn verify_nav_info_flags_and_stats_extension_words() {
     assert_eq!(u32::from_le_bytes(raw[40..44].try_into().unwrap()), 12);
     assert_eq!(u32::from_le_bytes(raw[44..48].try_into().unwrap()), 3);
     assert_eq!(size_of::<NavStats>(), 48);
+}
+
+#[test]
+fn verify_v03_physics_query_and_game_extensions() {
+    assert_eq!(PHYSICS_QUERY_MAGIC, u32::from_le_bytes(*b"PQY1"));
+    assert_eq!(PHYSICS_QUERY_MAGIC, 0x3159_5150);
+    assert_eq!(PHYSICS_QUERY_REQ_CAP, 256);
+    assert_eq!(PHYSICS_QUERY_HIT_CAP, 512);
+    assert_eq!(
+        [
+            PHYSICS_QUERY_NONE,
+            PHYSICS_QUERY_RAY_CLOSEST,
+            PHYSICS_QUERY_RAY_ANY,
+            PHYSICS_QUERY_SPHERE_CAST,
+            PHYSICS_QUERY_CAPSULE_CAST,
+            PHYSICS_QUERY_BOX_CAST,
+            PHYSICS_QUERY_SPHERE_OVERLAP,
+            PHYSICS_QUERY_POINT_PROJECT,
+        ],
+        [0, 1, 2, 3, 4, 5, 6, 7]
+    );
+    assert_eq!(
+        [
+            PQ_FLAG_SOLID,
+            PQ_FLAG_INCLUDE_SENSORS,
+            PQ_FLAG_STATIC_ONLY,
+            PQ_FLAG_DYNAMIC_ONLY,
+        ],
+        [1, 2, 4, 8]
+    );
+    assert_eq!(
+        [
+            PQ_HIT_VALID,
+            PQ_HIT_STATIC,
+            PQ_HIT_DYNAMIC,
+            PQ_HIT_SENSOR,
+            PQ_HIT_STARTED_INSIDE,
+        ],
+        [1, 2, 4, 8, 16]
+    );
+
+    // PhysicsQueryRequest (48B / 16)
+    assert_eq!(size_of::<PhysicsQueryRequest>(), 48);
+    assert_eq!(align_of::<PhysicsQueryRequest>(), 16);
+    assert_eq!(offset_of!(PhysicsQueryRequest, kind), 0);
+    assert_eq!(offset_of!(PhysicsQueryRequest, flags), 1);
+    assert_eq!(offset_of!(PhysicsQueryRequest, max_hits), 2);
+    assert_eq!(offset_of!(PhysicsQueryRequest, groups_u32), 4);
+    assert_eq!(offset_of!(PhysicsQueryRequest, exclude_entity), 8);
+    assert_eq!(offset_of!(PhysicsQueryRequest, max_toi), 12);
+    assert_eq!(offset_of!(PhysicsQueryRequest, origin), 16);
+    assert_eq!(offset_of!(PhysicsQueryRequest, arg0), 28);
+    assert_eq!(offset_of!(PhysicsQueryRequest, dir_or_extents), 32);
+    assert_eq!(offset_of!(PhysicsQueryRequest, arg1), 44);
+
+    // PhysicsQueryHit (48B / 16)
+    assert_eq!(size_of::<PhysicsQueryHit>(), 48);
+    assert_eq!(align_of::<PhysicsQueryHit>(), 16);
+    assert_eq!(offset_of!(PhysicsQueryHit, entity_handle), 0);
+    assert_eq!(offset_of!(PhysicsQueryHit, static_shape_idx), 4);
+    assert_eq!(offset_of!(PhysicsQueryHit, toi), 8);
+    assert_eq!(offset_of!(PhysicsQueryHit, flags), 12);
+    assert_eq!(offset_of!(PhysicsQueryHit, point), 16);
+    assert_eq!(offset_of!(PhysicsQueryHit, material_id), 28);
+    assert_eq!(offset_of!(PhysicsQueryHit, normal), 32);
+    assert_eq!(offset_of!(PhysicsQueryHit, req_index), 44);
+
+    // PhysicsQueryHeader (64B / 64) & PhysicsQueryBuffer (36,928B / 64)
+    assert_eq!(size_of::<PhysicsQueryHeader>(), 64);
+    assert_eq!(align_of::<PhysicsQueryHeader>(), 64);
+    assert_eq!(offset_of!(PhysicsQueryHeader, magic), 0);
+    assert_eq!(offset_of!(PhysicsQueryHeader, abi_version), 4);
+    assert_eq!(offset_of!(PhysicsQueryHeader, req_cap), 8);
+    assert_eq!(offset_of!(PhysicsQueryHeader, hit_cap), 12);
+    assert_eq!(offset_of!(PhysicsQueryHeader, req_count), 16);
+    assert_eq!(offset_of!(PhysicsQueryHeader, hit_count), 20);
+    assert_eq!(offset_of!(PhysicsQueryHeader, dropped_hits), 24);
+    assert_eq!(offset_of!(PhysicsQueryHeader, tick), 28);
+    assert_eq!(offset_of!(PhysicsQueryHeader, _reserved), 32);
+
+    assert_eq!(size_of::<PhysicsQueryBuffer>(), 36_928);
+    assert_eq!(align_of::<PhysicsQueryBuffer>(), 64);
+    assert_eq!(offset_of!(PhysicsQueryBuffer, header), 0);
+    assert_eq!(offset_of!(PhysicsQueryBuffer, requests), 64);
+    assert_eq!(offset_of!(PhysicsQueryBuffer, hits), 12_352);
+
+    assert!(bytemuck::bytes_of(&PhysicsQueryRequest::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&PhysicsQueryHit::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    assert!(bytemuck::bytes_of(&PhysicsQueryHeader::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    let pq_buf = PhysicsQueryBuffer::zeroed();
+    assert!(bytemuck::bytes_of(&pq_buf).iter().all(|&b| b == 0));
+
+    // v0.3 Game opcodes & flags
+    assert_eq!(WORLD_FLAG_HIERARCHY_ENABLED, 1 << 7);
+    assert_eq!(
+        [
+            SHAPE_FLAG_CCD,
+            SHAPE_FLAG_SENSOR,
+            SHAPE_FLAG_KINEMATIC_POS,
+            SHAPE_FLAG_KINEMATIC_VEL,
+            SHAPE_FLAG_LOCK_ROT_X,
+            SHAPE_FLAG_LOCK_ROT_Y,
+            SHAPE_FLAG_LOCK_ROT_Z,
+            SHAPE_FLAG_LOCK_TRANS_Y,
+        ],
+        [1, 2, 4, 8, 16, 32, 64, 128]
+    );
+    assert_eq!(
+        [
+            BODY_CONFIG_FLAG_CCD,
+            BODY_CONFIG_FLAG_SENSOR,
+            BODY_CONFIG_FLAG_KINEMATIC_POS,
+            BODY_CONFIG_FLAG_KINEMATIC_VEL,
+            BODY_CONFIG_FLAG_LOCK_ROT_X,
+            BODY_CONFIG_FLAG_LOCK_ROT_Y,
+            BODY_CONFIG_FLAG_LOCK_ROT_Z,
+            BODY_CONFIG_FLAG_LOCK_TRANS_Y,
+            BODY_CONFIG_FLAG_DYNAMIC,
+            BODY_CONFIG_FLAG_APPLY_DAMPING,
+            BODY_CONFIG_FLAG_APPLY_GRAVITY_SCALE,
+            BODY_CONFIG_FLAG_APPLY_GROUPS,
+            BODY_CONFIG_FLAG_WAKE,
+        ],
+        [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
+    );
+    assert_eq!(
+        [
+            GAME_OP_SET_BODY_CONFIG,
+            GAME_OP_CHAR_CREATE,
+            GAME_OP_CHAR_MOVE,
+            GAME_OP_CHAR_REMOVE,
+            GAME_OP_JOINT_CREATE,
+            GAME_OP_JOINT_SET_MOTOR,
+            GAME_OP_JOINT_REMOVE,
+            GAME_OP_SET_PARENT,
+            GAME_OP_SET_LOCAL_POSE,
+            GAME_OP_NAV_SET_TILED_GOAL,
+        ],
+        [15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+    );
+    assert_eq!(
+        [
+            JOINT_KIND_FIXED,
+            JOINT_KIND_REVOLUTE,
+            JOINT_KIND_SPHERICAL,
+            JOINT_KIND_PRISMATIC,
+            JOINT_KIND_SPRING,
+        ],
+        [0, 1, 2, 3, 4]
+    );
+    assert_eq!(
+        [
+            JOINT_FLAG_WORLD_ANCHOR,
+            JOINT_FLAG_CONTACTS_ENABLED,
+            JOINT_FLAG_MOTOR_ENABLED,
+            JOINT_FLAG_LIMITS_ENABLED,
+            JOINT_FLAG_WAKE_BODIES,
+            JOINT_FLAG_BREAKABLE,
+        ],
+        [1, 2, 4, 8, 16, 32]
+    );
+    assert_eq!(
+        [
+            PARENT_FLAG_KEEP_WORLD_POSE,
+            PARENT_FLAG_INHERIT_ROT,
+            PARENT_FLAG_INHERIT_SCALE,
+        ],
+        [1, 2, 4]
+    );
+    let packed_groups = pack_collision_groups(0x00A5, 0x003C);
+    assert_eq!(packed_groups, 0x00A5_003C);
+    assert_eq!(unpack_collision_groups(packed_groups), (0x00A5, 0x003C));
 }

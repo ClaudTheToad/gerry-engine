@@ -2,28 +2,30 @@
 // DO NOT EDIT BY HAND — ZERO BYTE DRIFT GUARANTEED BY RUST `core::mem::offset_of!`.
 // Standalone Audio-Host ABI Subset (zero dependency on engine-private input/render/sim ABIs).
 
-export const GERRY_ABI_VERSION_MAJOR = 2 as const;
+export const GERRY_ABI_VERSION_MAJOR = 3 as const;
 export const GERRY_ABI_VERSION_MINOR = 0 as const;
-export const GERRY_ABI_VERSION = 0x00020000 as const;
+export const GERRY_ABI_VERSION = 0x00030000 as const;
 
 // ============================================================================
 // 3. AUDIO BOUNDARY ABI (`AudioSpscRingBuffer`, `AudioTransferBatchBuffer`, `AudioCommandPacket`)
 // ============================================================================
-export const DSP_ABI_VERSION_MAJOR = 2 as const;
+export const DSP_ABI_VERSION_MAJOR = 3 as const;
 export const DSP_ABI_VERSION_MINOR = 0 as const;
-export const DSP_ABI_VERSION = 0x00020000 as const;
+export const DSP_ABI_VERSION = 0x00030000 as const;
 
 export const AUDIO_SPSC_MAGIC = 0x41554431 as const;
 export const AUDIO_SPSC_CAPACITY = 2048 as const;
 export const AUDIO_SPSC_MASK = 2047 as const;
-export const AUDIO_SPSC_HEADER_BYTES = 384 as const;
-export const AUDIO_SPSC_TOTAL_BYTES = 65920 as const;
+export const AUDIO_VOICE_ENDED_RING_CAPACITY = 32 as const;
+export const AUDIO_VOICE_ENDED_RING_MASK = 31 as const;
+export const AUDIO_SPSC_HEADER_BYTES = 512 as const;
+export const AUDIO_SPSC_TOTAL_BYTES = 66048 as const;
 export const AUDIO_SPSC_ALIGN = 128 as const;
 
 export const AUDIO_TRANSFER_POOL_BUFFERS = 4 as const;
 export const AUDIO_TRANSFER_BATCH_CAPACITY = 128 as const;
-export const AUDIO_TRANSFER_BATCH_HEADER_BYTES = 64 as const;
-export const AUDIO_TRANSFER_BATCH_TOTAL_BYTES = 4160 as const;
+export const AUDIO_TRANSFER_BATCH_HEADER_BYTES = 128 as const;
+export const AUDIO_TRANSFER_BATCH_TOTAL_BYTES = 4224 as const;
 
 export const AUDIO_WASM_INBOX_CAPACITY = 256 as const;
 export const AUDIO_WASM_MEMORY_PAGES = 1024 as const;
@@ -54,6 +56,12 @@ export const AUDIO_PARAM_DIST_REF_M = 9 as const;
 export const AUDIO_PARAM_DIST_MAX_M = 10 as const;
 export const AUDIO_PARAM_DIST_ROLLOFF = 11 as const;
 export const AUDIO_PARAM_DIST_MODEL = 12 as const;
+export const AUDIO_PARAM_BUS_LPF_HZ_BASE = 16 as const;
+export const AUDIO_PARAM_BUS_LPF_DIALOGUE = 16 as const;
+export const AUDIO_PARAM_BUS_LPF_CRITICAL = 17 as const;
+export const AUDIO_PARAM_BUS_LPF_COMBAT = 18 as const;
+export const AUDIO_PARAM_BUS_LPF_MUSIC = 19 as const;
+export const AUDIO_PARAM_BUS_LPF_AMBIENCE = 20 as const;
 
 export const AudioParamId = {
   ReverbRt60Dc: AUDIO_PARAM_REVERB_RT60_DC,
@@ -69,6 +77,11 @@ export const AudioParamId = {
   DistMaxM: AUDIO_PARAM_DIST_MAX_M,
   DistRolloff: AUDIO_PARAM_DIST_ROLLOFF,
   DistModel: AUDIO_PARAM_DIST_MODEL,
+  BusLpfDialogue: AUDIO_PARAM_BUS_LPF_DIALOGUE,
+  BusLpfCritical: AUDIO_PARAM_BUS_LPF_CRITICAL,
+  BusLpfCombat: AUDIO_PARAM_BUS_LPF_COMBAT,
+  BusLpfMusic: AUDIO_PARAM_BUS_LPF_MUSIC,
+  BusLpfAmbience: AUDIO_PARAM_BUS_LPF_AMBIENCE,
 } as const;
 
 export const AUDIO_BUS_COUNT = 5 as const;
@@ -88,8 +101,8 @@ export const AUDIO_FMT_PCM_I16 = 1 as const;
 export const AUDIO_FMT_IMA_ADPCM = 2 as const;
 
 export const AUDIO_HOST_FLAG_SUSPENDED = 1 as const;
-export const AUDIO_SPSC_HOST_FLAGS_OFFSET = 256 as const;
-export const AUDIO_SPSC_HOST_FLAGS_U32_INDEX = 64 as const;
+export const AUDIO_SPSC_HOST_FLAGS_OFFSET = 384 as const;
+export const AUDIO_SPSC_HOST_FLAGS_U32_INDEX = 96 as const;
 
 export const AudioSampleFormat = {
   PcmF32: AUDIO_FMT_PCM_F32,
@@ -115,9 +128,11 @@ export const AUDIO_SPSC_BYTE_OFFSETS = {
   streamRefillMask: 212,
   voiceEndedSeq: 216,
   lastEndedVoiceId: 220,
-  hostControlLine: 256,
-  hostFlags: 256,
-  slots: 384,
+  voiceEndedRingPacked: 224,
+  appleL2GuardConsumer: 320,
+  hostControlLine: 384,
+  hostFlags: 384,
+  slots: 512,
 } as const;
 
 export const AUDIO_SPSC_U32_INDEX = {
@@ -134,8 +149,9 @@ export const AUDIO_SPSC_U32_INDEX = {
   streamRefillMask: 53,
   voiceEndedSeq: 54,
   lastEndedVoiceId: 55,
-  hostFlags: 64,
-  slotsBase: 96,
+  voiceEndedRingPackedBase: 56,
+  hostFlags: 96,
+  slotsBase: 128,
 } as const;
 
 export const AUDIO_TRANSFER_BATCH_BYTE_OFFSETS = {
@@ -151,7 +167,8 @@ export const AUDIO_TRANSFER_BATCH_BYTE_OFFSETS = {
   streamRefillMask: 36,
   voiceEndedSeq: 40,
   lastEndedVoiceId: 44,
-  packets: 64,
+  voiceEndedRingPacked: 48,
+  packets: 128,
 } as const;
 
 export const AUDIO_COMMAND_PACKET_BYTES = 32 as const;
