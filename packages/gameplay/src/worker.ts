@@ -2,15 +2,17 @@ import { SabSpscAudioTransport } from '@gerry-engine/audio-host';
 import { SabAtomicInputTransport } from '@gerry-engine/platform-input';
 import {
   EngineRuntimeCore,
+  type EngineRuntimeUiEventPayload,
   type WorkerIncomingMessage,
   type WorkerOutgoingMessage,
+  dispatchNavCommand,
 } from '@gerry-engine/runtime';
 import { createGameplayHost } from './host';
 import type { GameDefinition, GameManifest } from './types';
 
 interface WorkerScopeLike {
   onmessage: ((event: MessageEvent<WorkerIncomingMessage>) => void) | null;
-  postMessage(message: WorkerOutgoingMessage | Record<string, unknown>, transfer?: Transferable[]): void;
+  postMessage(message: WorkerOutgoingMessage, transfer?: Transferable[]): void;
 }
 
 /**
@@ -22,6 +24,27 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
   let core: EngineRuntimeCore | null = null;
   let sessionGeneration = 0;
   let messageQueue: Promise<void> = Promise.resolve();
+
+  const postNavSnapshot = (activeCore: EngineRuntimeCore, requestId?: number): void => {
+    const snap = activeCore.getNavSnapshot();
+    workerSelf.postMessage({
+      type: 'NAV_SNAPSHOT',
+      ...(requestId !== undefined ? { requestId } : {}),
+      info: snap.info,
+      stats: snap.stats,
+    });
+  };
+
+  const postAiSnapshot = (activeCore: EngineRuntimeCore, requestId?: number): void => {
+    const snap = activeCore.getAiSnapshot();
+    workerSelf.postMessage({
+      type: 'AI_SNAPSHOT',
+      ...(requestId !== undefined ? { requestId } : {}),
+      info: snap.info,
+      stats: snap.stats,
+      flightRecords: snap.flightRecords,
+    });
+  };
 
   const handleMessage = async (
     msg: WorkerIncomingMessage,
@@ -40,7 +63,19 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
           const audioTransport = new SabSpscAudioTransport(msg.audioRingSab ?? undefined);
           const gameHost = createGameplayHost(game, {
             onUiEvent: (kind, payload) => {
-              workerSelf.postMessage({ type: 'UI_EVENT', kind, payload });
+              const kindNum = typeof kind === 'number' ? kind : 0;
+              workerSelf.postMessage({
+                type: 'UI_EVENT',
+                kind: kindNum,
+                payload: (payload ?? {
+                  a: 0,
+                  b: 0,
+                  x: 0,
+                  y: 0,
+                  z: 0,
+                  magnitude: 0,
+                }) as EngineRuntimeUiEventPayload,
+              });
             },
           });
 
@@ -56,6 +91,7 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
             forceSimd128: msg.forceSimd128,
             forceWebGL: msg.forceWebGL,
             quality: msg.quality,
+            aiQuality: msg.aiQuality,
             enablePostProcessing: msg.enablePostProcessing,
             enableHud: msg.enableHud,
             audioSuspended: msg.audioSuspended,
@@ -64,9 +100,30 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
             useConfiguredInit: msg.useConfiguredInit ?? true,
             collisionDebug: msg.collisionDebug,
             navDebug: msg.navDebug,
+            navDebugSlot: msg.navDebugSlot,
+            navDebugLayer: msg.navDebugLayer,
+            navDebugYOffset: msg.navDebugYOffset,
+            debugDraw: msg.debugDraw,
+            debugDrawMask: msg.debugDrawMask,
+            skipDefaultStaticArchitectureMesh: msg.skipDefaultStaticArchitectureMesh,
             gameHost,
             onUiStateSnapshot: (slots) => {
               workerSelf.postMessage({ type: 'UI_STATE', slots }, [slots.buffer]);
+            },
+            onNavSnapshot: (snap) => {
+              workerSelf.postMessage({
+                type: 'NAV_SNAPSHOT',
+                info: snap.info,
+                stats: snap.stats,
+              });
+            },
+            onAiSnapshot: (snap) => {
+              workerSelf.postMessage({
+                type: 'AI_SNAPSHOT',
+                info: snap.info,
+                stats: snap.stats,
+                flightRecords: snap.flightRecords,
+              });
             },
             onRuntimeError: (err) => {
               const message =
@@ -90,6 +147,8 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
             simdTier: core.simdTier,
             hostMode: 'worker-sab',
             metrics: core.getMetricsSnapshot(),
+            nav: core.getNavSnapshot(),
+            ai: core.getAiSnapshot(),
           });
           break;
         }
@@ -113,7 +172,22 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
           core?.setCollisionDebug(msg.enabled);
           break;
         case 'SET_NAV_DEBUG':
-          core?.setNavDebug(msg.enabled);
+          core?.setNavDebug({
+            enabled: msg.enabled,
+            ...(msg.slot !== undefined ? { slot: msg.slot } : {}),
+            ...(msg.layer !== undefined ? { layer: msg.layer } : {}),
+            ...(msg.yOffset !== undefined ? { yOffset: msg.yOffset } : {}),
+          });
+          if (core) postNavSnapshot(core);
+          break;
+        case 'SET_DEBUG_DRAW':
+          core?.setDebugDraw(msg.enabled, msg.categoryMask);
+          break;
+        case 'NAV_COMMAND':
+          if (core) {
+            dispatchNavCommand(core, msg);
+            postNavSnapshot(core);
+          }
           break;
         case 'TOGGLE_HUD':
           if (core) {
@@ -136,6 +210,47 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
             });
           }
           break;
+        case 'REQUEST_NAV_SNAPSHOT':
+          if (core) {
+            postNavSnapshot(core, msg.requestId);
+          } else {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Gameplay worker runtime core is not initialized or already disposed',
+            });
+          }
+          break;
+        case 'REQUEST_AI_SNAPSHOT':
+          if (core) {
+            postAiSnapshot(core, msg.requestId);
+          } else {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Gameplay worker runtime core is not initialized or already disposed',
+            });
+          }
+          break;
+        case 'PROBE_ASSET_STREAMING': {
+          if (enqueuedGeneration !== sessionGeneration) return;
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Gameplay worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          const result = await core.probeAssetStreaming(msg.request);
+          if (enqueuedGeneration !== sessionGeneration) return;
+          workerSelf.postMessage({
+            type: 'ASSET_STREAMING_PROBE',
+            requestId: msg.requestId,
+            result,
+          });
+          break;
+        }
         case 'DISPOSE':
           if (core) {
             await core.dispose();
@@ -147,7 +262,10 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
     } catch (err) {
       const message = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
       const requestId =
-        msg.type === 'REQUEST_METRICS' || msg.type === 'PROBE_ASSET_STREAMING'
+        msg.type === 'REQUEST_METRICS' ||
+        msg.type === 'REQUEST_NAV_SNAPSHOT' ||
+        msg.type === 'REQUEST_AI_SNAPSHOT' ||
+        msg.type === 'PROBE_ASSET_STREAMING'
           ? msg.requestId
           : undefined;
       workerSelf.postMessage(

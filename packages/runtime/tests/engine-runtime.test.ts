@@ -4,10 +4,18 @@ import { describe, expect, it, vi } from 'vitest';
 import { SabSpscAudioTransport } from '@gerry-engine/audio-host';
 import { LocalBufferInputTransport } from '@gerry-engine/platform-input';
 import {
+  DEBUG_MASK_ALL,
+  INPUT_FRAME_STATE_BYTES,
+  supportsWasmRelaxedSimd,
+  supportsWasmSimd128,
+} from '@gerry-engine/abi';
+import {
   ENGINE_RUNTIME_INPUT_BYTES,
   EngineRuntimeCore,
   detectEngineHostCapabilities,
   parseEngineUrlFlags,
+  resolveAiBudgetPreset,
+  resolveAiQualityTier,
   resolveWasmBaseUrl,
 } from '../src/index';
 
@@ -18,6 +26,7 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       forceModeB: false,
       forceSimd128: false,
       quality: 'competitive-120hz',
+      aiQuality: 'auto',
       disablePostProcessing: false,
       disableHud: false,
       noBoot: false,
@@ -26,6 +35,8 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       seed: null,
       nav: false,
       navdebug: false,
+      debugDraw: false,
+      debugMask: DEBUG_MASK_ALL,
       debug: null,
       replay: null,
       e2e: false,
@@ -40,6 +51,7 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       forceModeB: true,
       forceSimd128: true,
       quality: 'high-60hz',
+      aiQuality: 'desktop',
       disablePostProcessing: false,
       disableHud: false,
       noBoot: true,
@@ -48,10 +60,28 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       seed: 42,
       nav: true,
       navdebug: true,
+      debugDraw: false,
+      debugMask: DEBUG_MASK_ALL,
       debug: 'collision',
       replay: 'run1',
       e2e: true,
     });
+
+    const mobileFlags = parseEngineUrlFlags('?preset=mobile&debug=ai&debugMask=17');
+    expect(mobileFlags.quality).toBe('mobile-balanced');
+    expect(mobileFlags.aiQuality).toBe('mobile');
+    expect(mobileFlags.debugDraw).toBe(true);
+    expect(mobileFlags.debugMask).toBe(17);
+
+    const ultraFlags = parseEngineUrlFlags('?preset=ultra&aiQuality=ultra');
+    expect(ultraFlags.aiQuality).toBe('ultra');
+    expect(resolveAiBudgetPreset('mobile').preset.maxAgents).toBe(2048);
+    expect(resolveAiBudgetPreset('ultra').preset.maxAgents).toBe(51200);
+    expect(
+      resolveAiQualityTier('auto', 'competitive-120hz', {
+        navigator: { hardwareConcurrency: 32 },
+      } as unknown as typeof globalThis),
+    ).toBe('ultra');
   });
 
   it('resolves base-aware Wasm URLs safely for root and GitHub Pages subpath deployments (with & without trailing slash)', () => {

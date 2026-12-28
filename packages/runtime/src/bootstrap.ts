@@ -1,4 +1,9 @@
-import { GAME_UI_SLOTS, GERRY_ABI_VERSION, supportsWasmRelaxedSimd } from '@gerry-engine/abi';
+import {
+  DEBUG_MASK_ALL,
+  GAME_UI_SLOTS,
+  GERRY_ABI_VERSION,
+  supportsWasmRelaxedSimd,
+} from '@gerry-engine/abi';
 import {
   type AudioCommandTransport,
   AudioEngineHost,
@@ -15,17 +20,26 @@ import {
   SabAtomicInputTransport,
   WebHidDualSenseModule,
 } from '@gerry-engine/platform-input';
-import type { QualityPreset, RenderBackendKind } from '@gerry-engine/renderer-webgpu';
+import type {
+  NavDebugLayerOptions,
+  QualityPreset,
+  RenderBackendKind,
+} from '@gerry-engine/renderer-webgpu';
 import { EngineUiOverlay } from '@gerry-engine/ui-layer';
 import type { EngineRuntimeCore } from './runtime-core';
 import type {
+  AiQualityTierName,
   AssetStreamingProbeRequest,
   AssetStreamingProbeResult,
+  EngineAiBridgeApi,
+  EngineAiSnapshot,
   EngineGameBridgeApi,
   EngineGameHost,
   EngineHostMode,
   EngineNavApi,
+  EngineNavSnapshot,
   EngineRuntimeMetrics,
+  EngineRuntimeUiEventPayload,
   EngineSimdTier,
   WorkerIncomingMessage,
   WorkerOutgoingMessage,
@@ -39,6 +53,7 @@ export interface ParsedEngineUrlFlags {
   readonly forceModeB: boolean;
   readonly forceSimd128: boolean;
   readonly quality: QualityPreset;
+  readonly aiQuality: AiQualityTierName;
   readonly disablePostProcessing: boolean;
   readonly disableHud: boolean;
   readonly noBoot: boolean;
@@ -47,6 +62,8 @@ export interface ParsedEngineUrlFlags {
   readonly seed: number | null;
   readonly nav: boolean;
   readonly navdebug: boolean;
+  readonly debugDraw: boolean;
+  readonly debugMask: number;
   readonly debug: string | null;
   readonly replay: string | null;
   readonly e2e: boolean;
@@ -60,11 +77,33 @@ export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
   };
   const presetRaw = (params.get('preset') ?? '120hz').toLowerCase();
   const quality: QualityPreset =
-    presetRaw === 'high' || presetRaw === 'high-60hz'
+    presetRaw === 'high' || presetRaw === 'high-60hz' || presetRaw === 'ultra'
       ? 'high-60hz'
       : presetRaw === 'mobile' || presetRaw === 'mobile-balanced'
         ? 'mobile-balanced'
         : 'competitive-120hz';
+
+  const aiQualityRaw = (params.get('aiQuality') ?? params.get('ai_quality') ?? '').toLowerCase();
+  let aiQuality: AiQualityTierName = 'auto';
+  if (
+    aiQualityRaw === 'mobile' ||
+    aiQualityRaw === 'balanced' ||
+    aiQualityRaw === 'desktop' ||
+    aiQualityRaw === 'ultra' ||
+    aiQualityRaw === 'auto'
+  ) {
+    aiQuality = aiQualityRaw;
+  } else if (params.has('preset')) {
+    if (presetRaw === 'mobile' || presetRaw === 'mobile-balanced') {
+      aiQuality = 'mobile';
+    } else if (presetRaw === 'ultra' || presetRaw === '9950x3d') {
+      aiQuality = 'ultra';
+    } else if (presetRaw === 'high' || presetRaw === 'high-60hz' || presetRaw === 'desktop') {
+      aiQuality = 'desktop';
+    } else if (presetRaw === 'balanced') {
+      aiQuality = 'balanced';
+    }
+  }
 
   const modeRaw = (params.get('mode') ?? 'stress').toLowerCase();
   const mode: EngineRunMode =
@@ -83,11 +122,24 @@ export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
     }
   }
 
+  const debugRaw = params.get('debug');
+  const debugDraw =
+    flag('debugDraw') || (debugRaw !== null && debugRaw.toLowerCase().split(',').includes('ai'));
+  const maskRaw = params.get('debugMask');
+  let debugMask: number = DEBUG_MASK_ALL;
+  if (maskRaw !== null && maskRaw.trim() !== '') {
+    const parsedMask = Number(maskRaw);
+    if (Number.isFinite(parsedMask) && parsedMask >= 0) {
+      debugMask = parsedMask >>> 0;
+    }
+  }
+
   return {
     forceWebGL: flag('forceWebGL'),
     forceModeB: flag('forceModeB'),
     forceSimd128: flag('forceSimd128'),
     quality,
+    aiQuality,
     disablePostProcessing: flag('noPost'),
     disableHud: flag('noHud'),
     noBoot: flag('noBoot'),
@@ -96,7 +148,9 @@ export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
     seed,
     nav: flag('nav'),
     navdebug: flag('navdebug'),
-    debug: params.get('debug'),
+    debugDraw,
+    debugMask,
+    debug: debugRaw,
     replay: params.get('replay'),
     e2e: flag('e2e'),
   };
@@ -110,6 +164,7 @@ export interface BootstrapEngineOptions {
   readonly forceModeB?: boolean;
   readonly forceSimd128?: boolean;
   readonly quality?: QualityPreset;
+  readonly aiQuality?: AiQualityTierName;
   readonly enablePostProcessing?: boolean;
   readonly enableHud?: boolean;
   readonly autoLockOnCanvasClick?: boolean;
@@ -124,9 +179,16 @@ export interface BootstrapEngineOptions {
   readonly useConfiguredInit?: boolean;
   readonly collisionDebug?: boolean;
   readonly navDebug?: boolean;
+  readonly navDebugSlot?: number;
+  readonly navDebugLayer?: number;
+  readonly navDebugYOffset?: number;
+  readonly debugDraw?: boolean;
+  readonly debugDrawMask?: number;
   readonly skipDefaultStaticArchitectureMesh?: boolean;
   /** Receives `g.ui.state` Float32Array snapshots (`<= 30 Hz` in Mode A worker bridge). */
   readonly onUiState?: (slots: Float32Array) => void;
+  /** Receives structured `UI_EVENT` notifications posted by Mode A workers or Mode B hosts. */
+  readonly onUiEvent?: (kind: number, payload: EngineRuntimeUiEventPayload) => void;
   /** Maximum milliseconds to await Mode A Engine Worker `READY` handshake (default `30_000`). */
   readonly initTimeoutMs?: number;
   readonly onRuntimeError?: (err: Error) => void;
@@ -146,14 +208,18 @@ export interface EngineBootstrapHandle {
   readonly audioHost: AudioEngineHost | null;
   readonly game: EngineGameBridgeApi;
   readonly nav: EngineNavApi;
+  readonly ai: EngineAiBridgeApi;
   requestMetrics(timeoutMs?: number): Promise<EngineRuntimeMetrics>;
+  requestNavSnapshot(timeoutMs?: number): Promise<EngineNavSnapshot>;
+  requestAiSnapshot(timeoutMs?: number): Promise<EngineAiSnapshot>;
   probeAssetStreaming(request: AssetStreamingProbeRequest): Promise<AssetStreamingProbeResult>;
   resumeAudio(): Promise<void>;
   setPaused(paused: boolean): void;
   toggleHud(): void;
   setBusGain(busId: number, linearGain: number): void;
   setCollisionDebug(enabled: boolean): void;
-  setNavDebug(enabled: boolean): void;
+  setNavDebug(config: boolean | NavDebugLayerOptions): void;
+  setDebugDraw(enabled: boolean, categoryMask?: number): void;
   dispose(): Promise<void>;
 }
 
@@ -275,6 +341,8 @@ export async function bootstrapEngine(
     canTransferOffscreen;
   const hostMode: EngineHostMode = useModeA ? 'worker-sab' : 'main-fallback';
   const latestUiState = new Float32Array(GAME_UI_SLOTS);
+  let latestNavSnapshot: EngineNavSnapshot = { info: null, stats: null };
+  let latestAiSnapshot: EngineAiSnapshot = { info: null, stats: null, flightRecords: [] };
 
   // 1. Initialize AudioEngineHost (`AudioContext` + `#![no_std]` `AudioWorkletNode`) on Main Thread
   let audioHost: AudioEngineHost | null = null;
@@ -394,6 +462,22 @@ export async function bootstrapEngine(
       timer: ReturnType<typeof setTimeout>;
     }
   >();
+  const pendingNavSnapshots = new Map<
+    number,
+    {
+      resolve: (res: EngineNavSnapshot) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  const pendingAiSnapshots = new Map<
+    number,
+    {
+      resolve: (res: EngineAiSnapshot) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   const rejectAllPendingMetrics = (err: Error): void => {
     for (const [, waiter] of pendingMetrics) {
@@ -406,6 +490,16 @@ export async function bootstrapEngine(
       waiter.reject(err);
     }
     pendingAssetProbes.clear();
+    for (const [, waiter] of pendingNavSnapshots) {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    }
+    pendingNavSnapshots.clear();
+    for (const [, waiter] of pendingAiSnapshots) {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    }
+    pendingAiSnapshots.clear();
   };
 
   let syncGamepadLoopState = (): void => {};
@@ -606,6 +700,12 @@ export async function bootstrapEngine(
         worker.onmessage = (ev: MessageEvent<WorkerOutgoingMessage>): void => {
           const data = ev.data;
           if (data.type === 'READY') {
+            if (data.nav) {
+              latestNavSnapshot = data.nav;
+            }
+            if (data.ai) {
+              latestAiSnapshot = data.ai;
+            }
             if (!bootSettled) {
               bootSettled = true;
               clearReadyTimer();
@@ -618,6 +718,32 @@ export async function bootstrapEngine(
               pendingMetrics.delete(data.requestId);
               waiter.resolve(data.metrics);
             }
+          } else if (data.type === 'NAV_SNAPSHOT') {
+            const snap: EngineNavSnapshot = { info: data.info, stats: data.stats };
+            latestNavSnapshot = snap;
+            if (data.requestId !== undefined) {
+              const waiter = pendingNavSnapshots.get(data.requestId);
+              if (waiter) {
+                clearTimeout(waiter.timer);
+                pendingNavSnapshots.delete(data.requestId);
+                waiter.resolve(snap);
+              }
+            }
+          } else if (data.type === 'AI_SNAPSHOT') {
+            const snap: EngineAiSnapshot = {
+              info: data.info,
+              stats: data.stats,
+              flightRecords: data.flightRecords,
+            };
+            latestAiSnapshot = snap;
+            if (data.requestId !== undefined) {
+              const waiter = pendingAiSnapshots.get(data.requestId);
+              if (waiter) {
+                clearTimeout(waiter.timer);
+                pendingAiSnapshots.delete(data.requestId);
+                waiter.resolve(snap);
+              }
+            }
           } else if (data.type === 'ASSET_STREAMING_PROBE') {
             const waiter = pendingAssetProbes.get(data.requestId);
             if (waiter) {
@@ -628,6 +754,8 @@ export async function bootstrapEngine(
           } else if (data.type === 'UI_STATE') {
             latestUiState.set(data.slots.subarray(0, GAME_UI_SLOTS));
             options.onUiState?.(latestUiState);
+          } else if (data.type === 'UI_EVENT') {
+            options.onUiEvent?.(data.kind, data.payload);
           } else if (data.type === 'DISPOSED') {
             workerDisposedResolve?.();
             workerDisposedResolve = null;
@@ -639,6 +767,20 @@ export async function bootstrapEngine(
                 clearTimeout(metricsWaiter.timer);
                 pendingMetrics.delete(data.requestId);
                 metricsWaiter.reject(err);
+                return;
+              }
+              const navWaiter = pendingNavSnapshots.get(data.requestId);
+              if (navWaiter) {
+                clearTimeout(navWaiter.timer);
+                pendingNavSnapshots.delete(data.requestId);
+                navWaiter.reject(err);
+                return;
+              }
+              const aiWaiter = pendingAiSnapshots.get(data.requestId);
+              if (aiWaiter) {
+                clearTimeout(aiWaiter.timer);
+                pendingAiSnapshots.delete(data.requestId);
+                aiWaiter.reject(err);
                 return;
               }
               const probeWaiter = pendingAssetProbes.get(data.requestId);
@@ -698,6 +840,7 @@ export async function bootstrapEngine(
         forceSimd128,
         forceWebGL,
         quality,
+        ...(options.aiQuality ? { aiQuality: options.aiQuality } : {}),
         enablePostProcessing,
         enableHud,
         audioSuspended: isAudioContextSuspended(),
@@ -706,6 +849,13 @@ export async function bootstrapEngine(
         ...(options.useConfiguredInit ? { useConfiguredInit: true } : {}),
         ...(options.collisionDebug ? { collisionDebug: true } : {}),
         ...(options.navDebug ? { navDebug: true } : {}),
+        ...(options.navDebugSlot !== undefined ? { navDebugSlot: options.navDebugSlot } : {}),
+        ...(options.navDebugLayer !== undefined ? { navDebugLayer: options.navDebugLayer } : {}),
+        ...(options.navDebugYOffset !== undefined
+          ? { navDebugYOffset: options.navDebugYOffset }
+          : {}),
+        ...(options.debugDraw ? { debugDraw: true } : {}),
+        ...(options.debugDrawMask !== undefined ? { debugDrawMask: options.debugDrawMask } : {}),
         ...(options.skipDefaultStaticArchitectureMesh
           ? { skipDefaultStaticArchitectureMesh: true }
           : {}),
@@ -737,6 +887,7 @@ export async function bootstrapEngine(
         forceSimd128,
         forceWebGL,
         quality,
+        aiQuality: options.aiQuality,
         enablePostProcessing,
         enableHud,
         audioSuspended: isAudioContextSuspended(),
@@ -745,6 +896,11 @@ export async function bootstrapEngine(
         useConfiguredInit: options.useConfiguredInit,
         collisionDebug: options.collisionDebug,
         navDebug: options.navDebug,
+        navDebugSlot: options.navDebugSlot,
+        navDebugLayer: options.navDebugLayer,
+        navDebugYOffset: options.navDebugYOffset,
+        debugDraw: options.debugDraw,
+        debugDrawMask: options.debugDrawMask,
         skipDefaultStaticArchitectureMesh: options.skipDefaultStaticArchitectureMesh,
         gameHost: options.gameHost,
         onUiStateSnapshot: (slots) => {
@@ -998,48 +1154,122 @@ export async function bootstrapEngine(
           return out;
         },
         readSliceState: () => null,
+        readAiInfo: () => latestAiSnapshot.info,
+        readAiStats: () => latestAiSnapshot.stats,
+        readFlightRecords: (out = []) => {
+          out.length = 0;
+          for (let i = 0; i < latestAiSnapshot.flightRecords.length; i++) {
+            out.push(latestAiSnapshot.flightRecords[i]!);
+          }
+          return out;
+        },
       };
 
-  const postNavCommand = (
-    op: Extract<WorkerIncomingMessage, { type: 'NAV_COMMAND' }>['op'],
-    args: readonly number[],
-  ): void => {
+  const aiApi: EngineAiBridgeApi = mainThreadCore
+    ? mainThreadCore.getAiApi()
+    : {
+        readInfo: () => latestAiSnapshot.info,
+        readStats: () => latestAiSnapshot.stats,
+        readFlightRecords: (out = []) => {
+          out.length = 0;
+          for (let i = 0; i < latestAiSnapshot.flightRecords.length; i++) {
+            out.push(latestAiSnapshot.flightRecords[i]!);
+          }
+          return out;
+        },
+      };
+
+  const postNavMsg = (msg: Extract<WorkerIncomingMessage, { type: 'NAV_COMMAND' }>): void => {
     if (worker && !workerFailed) {
-      const msg: WorkerIncomingMessage = { type: 'NAV_COMMAND', op, args };
       worker.postMessage(msg);
     }
   };
 
-  let nextNavStampId = 1;
+  let nextNavStampSeq = 1;
+  const allocateModeAStampId = (): number => {
+    const seq = nextNavStampSeq;
+    nextNavStampSeq = nextNavStampSeq >= 0x3fff_ffff ? 1 : nextNavStampSeq + 1;
+    return (0x8000_0000 | seq) >>> 0;
+  };
+
   const navApi: EngineNavApi = mainThreadCore
     ? mainThreadCore.getNavApi()
     : {
         configure: (originX, originZ, cellM, w, h) => {
-          postNavCommand('configure', [originX, originZ, cellM, w, h]);
+          postNavMsg({
+            type: 'NAV_COMMAND',
+            op: 'configure',
+            originX,
+            originZ,
+            cellM,
+            w,
+            h,
+            args: [originX, originZ, cellM, w, h],
+          });
           return 0;
         },
         setGoal: (x, z, slot = 0, flags = 0) => {
-          postNavCommand('setGoal', [slot, x, z, flags]);
+          postNavMsg({
+            type: 'NAV_COMMAND',
+            op: 'setGoal',
+            x,
+            z,
+            slot,
+            flags,
+            args: [slot, x, z, flags],
+          });
           return 0;
         },
         addGoal: (slot, x, z) => {
-          postNavCommand('addGoal', [slot, x, z]);
+          postNavMsg({
+            type: 'NAV_COMMAND',
+            op: 'addGoal',
+            slot,
+            x,
+            z,
+            args: [slot, x, z],
+          });
           return 0;
         },
-        releaseGoal: (slot) => postNavCommand('releaseGoal', [slot]),
-        stampCircle: (cx, cz, r, cost, id) => {
-          const stampId = id ?? nextNavStampId++;
-          postNavCommand('stampCircle', [stampId, cx, cz, r, cost]);
+        releaseGoal: (slot) =>
+          postNavMsg({
+            type: 'NAV_COMMAND',
+            op: 'releaseGoal',
+            slot,
+            args: [slot],
+          }),
+        stampCircle: (cx, cz, r, cost, id): number => {
+          const stampId = id !== undefined ? id >>> 0 : allocateModeAStampId();
+          postNavMsg({
+            type: 'NAV_COMMAND',
+            op: 'stampCircle',
+            id: stampId,
+            cx,
+            cz,
+            r,
+            cost,
+            args: [stampId, cx, cz, r, cost],
+          });
+          return stampId;
         },
-        unstamp: (id) => postNavCommand('unstamp', [id]),
+        unstamp: (id) =>
+          postNavMsg({
+            type: 'NAV_COMMAND',
+            op: 'unstamp',
+            id,
+            args: [id],
+          }),
         setAvoidance: (enabled, nearRadius = 38, maxAgents = 4096) =>
-          postNavCommand('setAvoidance', [
+          postNavMsg({
+            type: 'NAV_COMMAND',
+            op: 'setAvoidance',
+            enabled,
             nearRadius,
-            enabled ? maxAgents : 0,
-            enabled ? 1 : 0,
-          ]),
-        readInfo: () => null,
-        readStats: () => null,
+            maxAgents,
+            args: [nearRadius, enabled ? maxAgents : 0, enabled ? 1 : 0],
+          }),
+        readInfo: () => latestNavSnapshot.info,
+        readStats: () => latestNavSnapshot.stats,
       };
 
   return {
@@ -1056,6 +1286,7 @@ export async function bootstrapEngine(
     audioHost,
     game: gameApi,
     nav: navApi,
+    ai: aiApi,
     async requestMetrics(timeoutMs = 20_000): Promise<EngineRuntimeMetrics> {
       if (mainThreadCore) {
         return mainThreadCore.getMetricsSnapshot();
@@ -1076,6 +1307,52 @@ export async function bootstrapEngine(
         }, safeTimeoutMs);
         pendingMetrics.set(requestId, { resolve, reject, timer });
         const msg: WorkerIncomingMessage = { type: 'REQUEST_METRICS', requestId };
+        worker!.postMessage(msg);
+      });
+    },
+    async requestNavSnapshot(timeoutMs = 20_000): Promise<EngineNavSnapshot> {
+      if (mainThreadCore) {
+        return mainThreadCore.getNavSnapshot();
+      }
+      if (workerFailed) {
+        throw workerFailureError ?? new Error('Engine worker crashed');
+      }
+      if (!worker || disposed) {
+        throw new Error('Engine runtime has been disposed');
+      }
+      const safeTimeoutMs =
+        Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
+      const requestId = nextMetricsReqId++;
+      return new Promise<EngineNavSnapshot>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pendingNavSnapshots.delete(requestId);
+          reject(new Error(`Timed out waiting for worker NAV_SNAPSHOT (requestId=${requestId})`));
+        }, safeTimeoutMs);
+        pendingNavSnapshots.set(requestId, { resolve, reject, timer });
+        const msg: WorkerIncomingMessage = { type: 'REQUEST_NAV_SNAPSHOT', requestId };
+        worker!.postMessage(msg);
+      });
+    },
+    async requestAiSnapshot(timeoutMs = 20_000): Promise<EngineAiSnapshot> {
+      if (mainThreadCore) {
+        return mainThreadCore.getAiSnapshot();
+      }
+      if (workerFailed) {
+        throw workerFailureError ?? new Error('Engine worker crashed');
+      }
+      if (!worker || disposed) {
+        throw new Error('Engine runtime has been disposed');
+      }
+      const safeTimeoutMs =
+        Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
+      const requestId = nextMetricsReqId++;
+      return new Promise<EngineAiSnapshot>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pendingAiSnapshots.delete(requestId);
+          reject(new Error(`Timed out waiting for worker AI_SNAPSHOT (requestId=${requestId})`));
+        }, safeTimeoutMs);
+        pendingAiSnapshots.set(requestId, { resolve, reject, timer });
+        const msg: WorkerIncomingMessage = { type: 'REQUEST_AI_SNAPSHOT', requestId };
         worker!.postMessage(msg);
       });
     },
@@ -1153,12 +1430,35 @@ export async function bootstrapEngine(
         mainThreadCore.setCollisionDebug(enabled);
       }
     },
-    setNavDebug(enabled: boolean): void {
+    setNavDebug(config: boolean | NavDebugLayerOptions): void {
       if (worker && !workerFailed) {
-        const msg: WorkerIncomingMessage = { type: 'SET_NAV_DEBUG', enabled };
+        if (typeof config === 'boolean') {
+          const msg: WorkerIncomingMessage = { type: 'SET_NAV_DEBUG', enabled: config };
+          worker.postMessage(msg);
+        } else {
+          const msg: WorkerIncomingMessage = {
+            type: 'SET_NAV_DEBUG',
+            enabled: config.enabled ?? true,
+            ...(config.slot !== undefined ? { slot: config.slot } : {}),
+            ...(config.layer !== undefined ? { layer: config.layer } : {}),
+            ...(config.yOffset !== undefined ? { yOffset: config.yOffset } : {}),
+          };
+          worker.postMessage(msg);
+        }
+      } else if (mainThreadCore) {
+        mainThreadCore.setNavDebug(config);
+      }
+    },
+    setDebugDraw(enabled: boolean, categoryMask?: number): void {
+      if (worker && !workerFailed) {
+        const msg: WorkerIncomingMessage = {
+          type: 'SET_DEBUG_DRAW',
+          enabled,
+          ...(categoryMask !== undefined ? { categoryMask } : {}),
+        };
         worker.postMessage(msg);
       } else if (mainThreadCore) {
-        mainThreadCore.setNavDebug(enabled);
+        mainThreadCore.setDebugDraw(enabled, categoryMask);
       }
     },
     dispose(): Promise<void> {

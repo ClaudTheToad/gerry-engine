@@ -12,11 +12,12 @@ import {
   RENDER_MAX_INSTANCES,
 } from '@gerry-engine/abi';
 import { AssetStreamer } from './asset-streamer.js';
+import { DebugDrawOverlay } from './debug-draw.js';
 import {
   HeroSkinningManager,
   type HeroArchetypeDescriptor,
 } from './hero-skinning.js';
-import { NavDebugOverlay } from './nav-debug.js';
+import { NavDebugOverlay, type NavDebugLayerOptions } from './nav-debug.js';
 import { EnginePostPipeline } from './post-pipeline.js';
 import {
   ProceduralPbrAssetCatalog,
@@ -76,6 +77,7 @@ export class EngineRenderer {
   public readonly heroSkinning = new HeroSkinningManager(this.scene);
   public readonly collisionDebug = new CollisionDebugOverlay();
   public readonly navDebug = new NavDebugOverlay();
+  public readonly debugDraw = new DebugDrawOverlay();
   public readonly streamer: AssetStreamer;
   public readonly arenaSync = new WasmRenderArenaSync(
     RENDER_MAX_INSTANCES,
@@ -295,6 +297,7 @@ export class EngineRenderer {
 
     this.scene.add(this.collisionDebug.object3d);
     this.scene.add(this.navDebug.object3d);
+    this.scene.add(this.debugDraw.object3d);
 
     this.setupLightingAndCsm();
     this.setupProceduralIbl();
@@ -615,8 +618,19 @@ export class EngineRenderer {
     this.collisionDebug.setVisible(enabled);
   }
 
-  public setNavDebug(enabled: boolean): void {
-    this.navDebug.setVisible(enabled);
+  public setNavDebug(config: boolean | NavDebugLayerOptions): void {
+    if (typeof config === 'boolean') {
+      this.navDebug.setVisible(config);
+      return;
+    }
+    this.navDebug.setLayerConfig(config);
+  }
+
+  public setDebugDraw(enabled: boolean, categoryMask?: number): void {
+    if (categoryMask !== undefined) {
+      this.debugDraw.setCategoryMask(categoryMask);
+    }
+    this.debugDraw.setVisible(enabled);
   }
 
   private evictCohortShellsMatching(predicate: (shell: CohortShellHandle) => boolean): void {
@@ -718,6 +732,10 @@ export class EngineRenderer {
       animHeaderByteOffset?: number;
       navInfoByteOffset?: number;
       navLayerByteOffset?: number;
+      navSlot?: number;
+      navLayer?: number;
+      debugDrawByteOffset?: number;
+      debugCategoryMask?: number;
     },
   ): WasmRenderSyncResult {
     if (!this.initialized || !this.storageResources) {
@@ -757,10 +775,28 @@ export class EngineRenderer {
       options?.navLayerByteOffset !== undefined &&
       options.navLayerByteOffset !== 0
     ) {
+      if (options.navSlot !== undefined || options.navLayer !== undefined) {
+        this.navDebug.setLayerConfig({
+          slot: options.navSlot,
+          layer: options.navLayer,
+        });
+      }
       this.navDebug.updateFromWasm(
         wasmMemory,
         options.navInfoByteOffset,
         options.navLayerByteOffset,
+      );
+    }
+
+    if (
+      this.debugDraw.isVisible() &&
+      options?.debugDrawByteOffset !== undefined &&
+      options.debugDrawByteOffset !== 0
+    ) {
+      this.debugDraw.updateFromWasm(
+        wasmMemory,
+        options.debugDrawByteOffset,
+        options.debugCategoryMask,
       );
     }
 
@@ -900,6 +936,7 @@ export class EngineRenderer {
     this.heroSkinning.dispose();
     this.collisionDebug.dispose();
     this.navDebug.dispose();
+    this.debugDraw.dispose();
     this.catalog.dispose();
     this.streamer.dispose();
     this.storageResources?.dispose();

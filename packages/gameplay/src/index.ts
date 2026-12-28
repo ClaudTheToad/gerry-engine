@@ -5,9 +5,27 @@ export {
   shapes,
 } from './manifest';
 export { createGame } from './client';
+export {
+  AiBrainKind,
+  AiBudgetWord,
+  AiDefField,
+  AiQualityTier,
+  AiRelation,
+  AiTacticalQueryKind,
+  GameplayAi,
+  packAiAgentWord,
+} from './ai';
 export type {
   ActionId,
   ActionSpec,
+  AiAgentOptions,
+  AiArchetypeDefSpec,
+  AiBudgetOverrides,
+  AiEvent,
+  AiEventListener,
+  AiFacade,
+  AnimMarkerEvent,
+  AnimMarkerListener,
   Audio,
   Axis,
   BehaviorFactory,
@@ -26,8 +44,10 @@ export type {
   GameManifest,
   IdsOf,
   Input,
+  NavSampleResult,
   Play3DOptions,
   RayHit,
+  ShapeAiSpec,
   ShapeId,
   ShapeSpec,
   SoundId,

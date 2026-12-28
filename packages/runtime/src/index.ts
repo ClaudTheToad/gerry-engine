@@ -60,27 +60,43 @@ export function detectEngineHostCapabilities(
 export const ENGINE_RUNTIME_INPUT_BYTES = INPUT_FRAME_STATE_BYTES;
 
 export type {
+  AiQualityTierName,
   AssetStreamingProbeRequest,
   AssetStreamingProbeResult,
+  EngineAiBridgeApi,
+  EngineAiBudgetSnapshot,
+  EngineAiFlightRecord,
+  EngineAiInfoSnapshot,
+  EngineAiSnapshot,
+  EngineAiStatsSnapshot,
   EngineGameBridgeApi,
   EngineGameHost,
   EngineGameHostContext,
   EngineHostMode,
   EngineNavApi,
+  EngineNavSnapshot,
   EngineNavStatsSnapshot,
   EngineRuntimeCoreOptions,
   EngineRuntimeMetrics,
+  EngineRuntimeUiEventPayload,
   EngineSimdTier,
   EngineSliceStateSnapshot,
   SimFeatureEntry,
   SimWasmExports,
   WorkerIncomingMessage,
+  WorkerNavCommandMessage,
   WorkerOutgoingMessage,
 } from './types';
 
-export { EngineRuntimeCore } from './runtime-core';
+export {
+  EngineRuntimeCore,
+  aiQualityTierToEnum,
+  resolveAiBudgetPreset,
+  resolveAiQualityTier,
+  type ResolvedAiBudgetSelection,
+} from './runtime-core';
 
-export type { WorkerSessionHooks } from './engine.worker';
+export { attachEngineWorkerSession, dispatchNavCommand, type WorkerSessionHooks } from './engine.worker';
 
 export {
   bootstrapEngine,
