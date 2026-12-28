@@ -33,7 +33,35 @@ export function parseAbiVersionWord(value) {
   return EXPECTED_ABI_VERSION;
 }
 
+export function selectFilesForMode(files, mode) {
+  const list = Array.isArray(files) ? files : [];
+  if (mode === '2d') {
+    const has2d = list.some(
+      (entry) => entry?.role === 'sim-2d-simd128' || entry?.role === 'sim-2d-relaxed',
+    );
+    if (has2d) {
+      return list.filter(
+        (entry) => entry?.role !== 'sim-simd128' && entry?.role !== 'sim-relaxed',
+      );
+    }
+    return list;
+  }
+  if (mode === '3d') {
+    const has3d = list.some(
+      (entry) => entry?.role === 'sim-simd128' || entry?.role === 'sim-relaxed',
+    );
+    if (has3d) {
+      return list.filter(
+        (entry) => entry?.role !== 'sim-2d-simd128' && entry?.role !== 'sim-2d-relaxed',
+      );
+    }
+    return list;
+  }
+  return list;
+}
+
 export function buildLockFromManifest(manifest, extra = {}) {
+  const selectedFiles = selectFilesForMode(manifest.files ?? [], extra?.mode);
   return {
     schemaVersion: 1,
     engine: manifest.engine,
@@ -46,11 +74,12 @@ export function buildLockFromManifest(manifest, extra = {}) {
       manifest.abiVersion ??
       `0x${EXPECTED_ABI_VERSION.toString(16).padStart(8, '0')}`,
     attestationBundle: manifest.attestationBundle ?? 'attestation.sigstore.json',
-    files: (manifest.files ?? []).map((entry) => ({
+    files: selectedFiles.map((entry) => ({
       role: entry.role,
       name: entry.name,
       sha256: entry.sha256 ?? null,
       bytes: Number(entry.bytes ?? 0),
+      ...(entry.optional === true ? { optional: true } : {}),
     })),
     ...extra,
   };
@@ -85,10 +114,18 @@ export function validateLockFile(lock, lockPath = 'gerry.lock.json') {
   if (!Array.isArray(lock.files) || lock.files.length === 0) {
     throw new Error(`Invalid lockfile '${lockPath}': 'files' must be a non-empty array.`);
   }
+  if (lock.mode !== undefined && lock.mode !== '2d' && lock.mode !== '3d') {
+    throw new Error(
+      `Invalid lockfile '${lockPath}': unsupported mode '${String(lock.mode)}'. Expected '2d' or '3d'.`,
+    );
+  }
 
   for (const entry of lock.files) {
     if (!entry || typeof entry !== 'object') {
       throw new Error(`Invalid lockfile '${lockPath}': file entry must be an object.`);
+    }
+    if (typeof entry.role !== 'string' || entry.role.length === 0) {
+      throw new Error(`Invalid lockfile '${lockPath}': file entry missing non-empty 'role'.`);
     }
     if (!resolveSafeArtifactName(entry.name) || !entry.name.endsWith('.wasm')) {
       throw new Error(
@@ -102,6 +139,9 @@ export function validateLockFile(lock, lockPath = 'gerry.lock.json') {
     }
     if (typeof entry.bytes !== 'number' || !Number.isInteger(entry.bytes) || entry.bytes < 0) {
       throw new Error(`Invalid lockfile '${lockPath}': invalid byte count for '${entry.name}'.`);
+    }
+    if (entry.optional !== undefined && typeof entry.optional !== 'boolean') {
+      throw new Error(`Invalid lockfile '${lockPath}': invalid optional flag for '${entry.name}'.`);
     }
   }
 
@@ -157,6 +197,9 @@ export function readVerifiedStamp(projectRoot, lock) {
   if (stamp.engine !== lock.engine || stamp.tag !== lock.tag) return null;
   if (!stamp.sha256s || typeof stamp.sha256s !== 'object') return null;
   for (const file of lock.files) {
+    if (file.optional && !file.sha256) {
+      continue;
+    }
     if (!file.sha256 || stamp.sha256s[file.name] !== file.sha256) {
       return null;
     }
@@ -167,7 +210,9 @@ export function readVerifiedStamp(projectRoot, lock) {
 export function writeVerifiedStamp(projectRoot, lock, method) {
   const sha256s = {};
   for (const file of lock.files) {
-    sha256s[file.name] = file.sha256;
+    if (file.sha256) {
+      sha256s[file.name] = file.sha256;
+    }
   }
   const payload = {
     schemaVersion: 1,

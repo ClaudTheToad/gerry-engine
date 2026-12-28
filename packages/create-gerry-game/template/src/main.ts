@@ -1,6 +1,5 @@
 import './styles.css';
 import { createGame } from '@gerry-engine/gameplay';
-import game from './game';
 
 declare global {
   interface Window {
@@ -18,7 +17,7 @@ const uiMount = document.getElementById('ui-layer') ?? undefined;
 await createGame({
   canvas,
   uiMount,
-  game,
+  game: () => import('./game'),
   worker: () => new Worker(new URL('./game.worker.ts', import.meta.url), { type: 'module' }),
 });
 

@@ -52,7 +52,10 @@ const WORKER_STEMS = new Map([
   ['worklet-entry.ts', 'worklet-entry.js'],
   ['basis-transcoder.worker.ts', 'basis-transcoder.worker.js'],
   ['engine.worker.ts', 'engine.worker.js'],
+  ['opus-decoder.worker.ts', 'opus-decoder.worker.js'],
 ]);
+
+const STANDALONE_WORKER_ENTRIES = ['worklet-entry', 'opus-decoder.worker'];
 
 async function loadRolldown(repoRoot) {
   const requireFromRoot = createRequire(resolve(repoRoot, 'package.json'));
@@ -313,11 +316,14 @@ export function assertCleanDistOutput(distDir) {
         if (text.includes('data:application/wasm;base64,')) {
           throw new Error(`Forbidden base64-inlined Wasm found in built dist file '${abs}'.`);
         }
+        if (/\bnew\s+URL\(\s*['"]\.\/[^'"]+\.[cm]?ts['"]\s*,\s*import\.meta\.url\s*\)/.test(text)) {
+          throw new Error(`Forbidden unrewritten .ts worker URL found in built dist file '${abs}'.`);
+        }
         if (
-          entry.name === 'worklet-entry.js' &&
+          (entry.name === 'worklet-entry.js' || entry.name === 'opus-decoder.worker.js') &&
           (text.includes('./chunks/') || /(?:^|[;\n])\s*import\s*(?:[\w*{]|["'])/.test(text))
         ) {
-          throw new Error(`Built dist/worklet-entry.js '${abs}' must be self-contained without chunk imports.`);
+          throw new Error(`Built dist/${entry.name} '${abs}' must be self-contained without chunk imports.`);
         }
       }
     }
@@ -433,11 +439,14 @@ export async function buildPackages({
     });
     const externals = collectPackageExternals(pkgJson);
 
-    // Bundle `worklet-entry` standalone so Vite consumers referencing `./worklet-entry.js` never 404 chunks
+    // Bundle `worklet-entry` and `opus-decoder.worker` standalone so consumers never 404 chunks or leak worker scope
     const mainInputs = { ...inputs };
-    const workletEntryInput = mainInputs['worklet-entry'];
-    if (workletEntryInput) {
-      delete mainInputs['worklet-entry'];
+    const standaloneEntries = [];
+    for (const standaloneName of STANDALONE_WORKER_ENTRIES) {
+      if (mainInputs[standaloneName]) {
+        standaloneEntries.push([standaloneName, mainInputs[standaloneName]]);
+        delete mainInputs[standaloneName];
+      }
     }
 
     if (Object.keys(mainInputs).length > 0) {
@@ -457,13 +466,13 @@ export async function buildPackages({
       await bundle.close();
     }
 
-    if (workletEntryInput) {
-      const workletBundle = await rolldown({
-        input: { 'worklet-entry': workletEntryInput },
+    for (const [standaloneName, standaloneInput] of standaloneEntries) {
+      const standaloneBundle = await rolldown({
+        input: { [standaloneName]: standaloneInput },
         external: externals,
         plugins: [sharedRewritePlugin],
       });
-      await workletBundle.write({
+      await standaloneBundle.write({
         dir: distDir,
         format: 'es',
         entryFileNames: '[name].js',
@@ -471,7 +480,7 @@ export async function buildPackages({
         minify,
         sourcemap: true,
       });
-      await workletBundle.close();
+      await standaloneBundle.close();
     }
 
     // Ensure bin entrypoints start with a Node shebang

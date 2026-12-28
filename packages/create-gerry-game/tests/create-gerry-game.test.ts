@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   applyTemplatePlaceholders,
+  buildLockJsonFromManifest,
   detectPackageManager,
   parseScaffoldArgs,
   runCreateGerryGame,
@@ -78,12 +79,14 @@ describe('create-gerry-game', () => {
       tag: 'v0.2.0',
       repo: 'alexandrecoutu82-source/gerry-engine',
       signerWorkflow: 'alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml',
-      abiVersion: '0x00020000',
-      dspAbiVersion: '0x00020000',
+      abiVersion: '0x00030000',
+      dspAbiVersion: '0x00030000',
       attestationBundle: 'attestation.sigstore.json',
       files: [
         { role: 'sim-simd128', name: 'gerry_sim_simd128.wasm', sha256: 'a'.repeat(64), bytes: 1800000 },
         { role: 'sim-relaxed', name: 'gerry_sim_relaxed.wasm', sha256: 'b'.repeat(64), bytes: 1805000 },
+        { role: 'sim-2d-simd128', name: 'gerry_sim_2d_simd128.wasm', sha256: 'd'.repeat(64), bytes: 1700000 },
+        { role: 'sim-2d-relaxed', name: 'gerry_sim_2d_relaxed.wasm', sha256: 'e'.repeat(64), bytes: 1705000 },
         { role: 'audio-dsp', name: 'gerry_audio_dsp.wasm', sha256: 'c'.repeat(64), bytes: 115000 },
       ],
     };
@@ -153,7 +156,7 @@ describe('create-gerry-game', () => {
     expect(pkg.scripts.postinstall).toBeUndefined();
     expect(pkg.scripts.predev).toBe('gerry wasm ensure');
 
-    // Verify generated gerry.lock.json matches manifest
+    // Verify generated gerry.lock.json matches manifest and filters to 3d Wasm entries
     const lock = JSON.parse(readFileSync(join(result.targetDir, 'gerry.lock.json'), 'utf8'));
     expect(lock).toMatchObject({
       schemaVersion: 1,
@@ -161,12 +164,19 @@ describe('create-gerry-game', () => {
       tag: 'v0.2.0',
       repo: 'alexandrecoutu82-source/gerry-engine',
       signerWorkflow: 'alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml',
+      abiVersion: '0x00030000',
+      dspAbiVersion: '0x00030000',
       mode: '3d',
     });
     expect(lock.files).toHaveLength(3);
+    expect(lock.files.map((f: { name: string }) => f.name)).toEqual([
+      'gerry_sim_simd128.wasm',
+      'gerry_sim_relaxed.wasm',
+      'gerry_audio_dsp.wasm',
+    ]);
     expect(lock.files[0].sha256).toBe('a'.repeat(64));
 
-    // Verify vite.config.ts and gameplay quickstart files
+    // Verify vite.config.ts and lazy Mode A gameplay quickstart files
     const viteCfg = readFileSync(join(result.targetDir, 'vite.config.ts'), 'utf8');
     expect(viteCfg).toContain("from '@gerry-engine/vite-plugin'");
     expect(viteCfg).toContain('gerryEngine(');
@@ -177,7 +187,10 @@ describe('create-gerry-game', () => {
     expect(readFileSync(join(result.targetDir, 'src/game.worker.ts'), 'utf8')).toContain(
       "from '@gerry-engine/gameplay/worker'",
     );
-    expect(readFileSync(join(result.targetDir, 'src/main.ts'), 'utf8')).toContain('createGame(');
+    const mainTs = readFileSync(join(result.targetDir, 'src/main.ts'), 'utf8');
+    expect(mainTs).toContain('createGame(');
+    expect(mainTs).toContain("game: () => import('./game')");
+    expect(mainTs).not.toContain("import game from './game'");
 
     // Verify Cloudflare _headers strict CSP + Basis isolation
     const headers = readFileSync(join(result.targetDir, 'public/_headers'), 'utf8');
@@ -203,9 +216,36 @@ describe('create-gerry-game', () => {
     expect(cfg.mode).toBe('2d');
     const lock = JSON.parse(readFileSync(join(target, 'gerry.lock.json'), 'utf8'));
     expect(lock.mode).toBe('2d');
+    expect(lock.files.map((f: { name: string }) => f.name)).toEqual([
+      'gerry_sim_2d_simd128.wasm',
+      'gerry_sim_2d_relaxed.wasm',
+      'gerry_audio_dsp.wasm',
+    ]);
+    const game2dTs = readFileSync(join(target, 'src/game.ts'), 'utf8');
+    expect(game2dTs).toContain('gravity: [0, -9.81, 0]');
+    expect(game2dTs).toContain('gerry_sim_2d_*.wasm');
+    expect(game2dTs).toContain('platformer2d');
     const ciYml = readFileSync(join(target, '.github/workflows/ci.yml'), 'utf8');
     expect(ciYml).toContain('npm install');
     expect(ciYml).toContain('npx gerry wasm ensure');
+
+    // Legacy manifest lacking dim2 entries falls back gracefully
+    const legacyManifest = {
+      engine: '0.2.0',
+      files: [
+        { role: 'sim-simd128', name: 'gerry_sim_simd128.wasm', sha256: null, bytes: 0 },
+        { role: 'sim-relaxed', name: 'gerry_sim_relaxed.wasm', sha256: null, bytes: 0 },
+        { role: 'audio-dsp', name: 'gerry_audio_dsp.wasm', sha256: null, bytes: 0 },
+      ],
+    };
+    const fallbackLock = buildLockJsonFromManifest(legacyManifest, '2d') as {
+      files: Array<{ name: string }>;
+    };
+    expect(fallbackLock.files.map((f) => f.name)).toEqual([
+      'gerry_sim_simd128.wasm',
+      'gerry_sim_relaxed.wasm',
+      'gerry_audio_dsp.wasm',
+    ]);
 
     // Non-empty directory rejected unless --force
     await expect(

@@ -4,8 +4,8 @@
   "tag": "v0.2.0",
   "repo": "alexandrecoutu82-source/gerry-engine",
   "signerWorkflow": "alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml",
-  "abiVersion": "0x00020000",
-  "dspAbiVersion": "0x00020000",
+  "abiVersion": "0x00030000",
+  "dspAbiVersion": "0x00030000",
   "attestationBundle": "attestation.sigstore.json",
   "files": [
     {
@@ -17,6 +17,18 @@
     {
       "role": "sim-relaxed",
       "name": "gerry_sim_relaxed.wasm",
+      "sha256": null,
+      "bytes": 0
+    },
+    {
+      "role": "sim-2d-simd128",
+      "name": "gerry_sim_2d_simd128.wasm",
+      "sha256": null,
+      "bytes": 0
+    },
+    {
+      "role": "sim-2d-relaxed",
+      "name": "gerry_sim_2d_relaxed.wasm",
       "sha256": null,
       "bytes": 0
     },

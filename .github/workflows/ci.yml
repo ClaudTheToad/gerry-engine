@@ -18,7 +18,9 @@ env:
   CARGO_TERM_COLOR: always
   BINARYEN_VERSION: "version_134.a"
   BINARYEN_SHA256: "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
-  WASM_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_audio_dsp.wasm"
+  WASM_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_sim_2d_simd128.wasm gerry_sim_2d_relaxed.wasm gerry_audio_dsp.wasm"
+  WASM_3D_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_audio_dsp.wasm"
+  WASM_2D_FILES: "gerry_sim_2d_simd128.wasm gerry_sim_2d_relaxed.wasm gerry_audio_dsp.wasm"
 
 jobs:
   lint:
@@ -539,9 +541,27 @@ jobs:
             pnpm exec gerry wasm ensure --allow-unattested
             pnpm typecheck
             pnpm build
-            for wasm in ${WASM_FILES}; do
+            for wasm in ${WASM_3D_FILES}; do
               test -f "dist/wasm/${wasm}"
             done
             pnpm exec gerry doctor
             pnpm test:e2e
+          )
+
+          GAME_2D_DIR="${RUNNER_TEMP}/my-template-game-2d"
+          rm -rf "${GAME_2D_DIR}"
+          node packages/create-gerry-game/bin/create-gerry-game.mjs "${GAME_2D_DIR}" \
+            --yes --pm pnpm --mode 2d --no-install --no-git
+
+          (
+            cd "${GAME_2D_DIR}"
+            pnpm install --registry http://127.0.0.1:4873 --no-frozen-lockfile
+            export GERRY_WASM_MIRROR="file://${GITHUB_WORKSPACE}/packages/abi/wasm"
+            pnpm exec gerry wasm ensure --allow-unattested
+            pnpm typecheck
+            pnpm build
+            for wasm in ${WASM_2D_FILES}; do
+              test -f "dist/wasm/${wasm}"
+            done
+            pnpm exec gerry doctor
           )

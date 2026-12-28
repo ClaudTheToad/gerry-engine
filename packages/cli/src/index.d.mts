@@ -9,6 +9,7 @@ export interface GerryLockFileEntry {
   readonly name: string;
   readonly sha256: string | null;
   readonly bytes: number;
+  readonly optional?: boolean;
 }
 
 export interface GerryLockFile {
@@ -19,6 +20,7 @@ export interface GerryLockFile {
   readonly signerWorkflow: string;
   readonly abiVersion: string;
   readonly dspAbiVersion?: string;
+  readonly mode?: '3d' | '2d';
   readonly attestationBundle?: string | null;
   readonly files: readonly GerryLockFileEntry[];
 }
@@ -67,6 +69,10 @@ export function resolveSafeArtifactPath(baseDir: string, fileName: string): stri
 export function sha256Buffer(buf: Uint8Array): string;
 export function sha256File(filePath: string): Promise<string>;
 export function loadEmbeddedReleaseManifest(manifestPath?: string): Record<string, unknown>;
+export function selectFilesForMode<T extends { readonly role?: string }>(
+  files: readonly T[],
+  mode?: '3d' | '2d',
+): T[];
 export function buildLockFromManifest(
   manifest: Record<string, unknown>,
   extra?: Record<string, unknown>,
@@ -155,17 +161,77 @@ export function upgradeProject(options?: WasmOptions & {
   readonly noFetch?: boolean;
   readonly dryRun?: boolean;
 }): Promise<Record<string, unknown>>;
+export interface DoctorCheckResult {
+  readonly name: string;
+  readonly status: 'pass' | 'warn' | 'fail';
+  readonly detail: string;
+  readonly data?: Record<string, unknown>;
+}
+export function resolveExpectedAbiForRole(
+  role: string,
+  expectedSimAbi: number,
+  expectedDspAbi: number,
+): number;
+export function inspectDistBundle(
+  bundleDir: string,
+  options?: { readonly projectRoot?: string; readonly maxEntryBytes?: number },
+): DoctorCheckResult[];
 export function runDoctor(options?: WasmOptions & {
   readonly url?: string;
   readonly nodeVersion?: string;
+  readonly bundleDir?: string;
+  readonly bundle?: string;
+  readonly maxEntryBytes?: number;
 }): Promise<{
   readonly ok: boolean;
   readonly projectRoot: string;
   readonly lockPath: string | null;
-  readonly checks: readonly {
-    readonly name: string;
-    readonly status: 'pass' | 'warn' | 'fail';
-    readonly detail: string;
-  }[];
+  readonly checks: readonly DoctorCheckResult[];
 }>;
+export interface SceneValidationSummary {
+  readonly status: 'ok';
+  readonly schema: 'gerry.scene/1';
+  readonly dim: 2 | 3;
+  readonly rootDir: string;
+  readonly scenePath?: string;
+  readonly assetCount: number;
+  readonly entityCount: number;
+  readonly collisionGroupCount: number;
+  readonly audioEmitterCount: number;
+  readonly gcolFiles: readonly string[];
+  readonly vatFiles: readonly string[];
+}
+export function resolveAssetCookerPath(options?: {
+  readonly cookerPath?: string;
+  readonly cwd?: string;
+  readonly projectRoot?: string;
+}): string;
+export function buildCookerArgs(
+  subcommand: 'collision' | 'vat' | 'mesh',
+  rawArgs?: readonly string[],
+): {
+  readonly cookerArgs: string[];
+  readonly json: boolean;
+  readonly quiet: boolean;
+  readonly help: boolean;
+};
+export function validateSceneManifest(
+  scene: unknown,
+  options?: { readonly rootDir?: string; readonly sceneDir?: string },
+): SceneValidationSummary;
+export function cookScene(
+  scenePath: string,
+  options?: { readonly cwd?: string; readonly root?: string },
+): SceneValidationSummary;
+export function runCookCommand(
+  argv: readonly string[],
+  options?: {
+    readonly cwd?: string;
+    readonly projectRoot?: string;
+    readonly cookerPath?: string;
+    readonly quiet?: boolean;
+    readonly json?: boolean;
+    readonly spawnSync?: (...args: any[]) => unknown;
+  },
+): Promise<number>;
 export function runCli(argv: readonly string[], deps?: Record<string, unknown>): Promise<number>;

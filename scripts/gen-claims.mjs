@@ -4,7 +4,7 @@
  * `<!-- claims:end -->` markers from `release-manifest.json` (and optional `size-report.json`).
  *
  * Usage:
- *   node scripts/gen-claims.mjs --manifest release-dist/release-manifest.json [--sizes size-report.json] [--targets README.md] [--check] [--dry-run]
+ *   node scripts/gen-claims.mjs --manifest release-dist/release-manifest.json [--sizes size-report.json] [--targets README.md] [--check] [--require-markers] [--dry-run]
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -175,7 +175,7 @@ if (isMain) {
     const opts = parseArgs(process.argv.slice(2));
     if (opts.help) {
       console.log(
-        'Usage: node scripts/gen-claims.mjs [--manifest <path>] [--sizes <path>] [--targets README.md] [--check] [--dry-run]',
+        'Usage: node scripts/gen-claims.mjs [--manifest <path>] [--sizes <path>] [--targets README.md] [--check] [--require-markers] [--dry-run]',
       );
       process.exit(0);
     }

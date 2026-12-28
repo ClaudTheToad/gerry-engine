@@ -176,7 +176,33 @@ export function parseScaffoldArgs(argv, env = process.env) {
   return opts;
 }
 
+export function selectManifestFilesForMode(files, mode = '3d') {
+  const list = Array.isArray(files) ? files : [];
+  if (mode === '2d') {
+    const has2d = list.some(
+      (f) => f && (f.role === 'sim-2d-simd128' || f.role === 'sim-2d-relaxed'),
+    );
+    if (has2d) {
+      return list.filter((f) => f && f.role !== 'sim-simd128' && f.role !== 'sim-relaxed');
+    }
+    return list;
+  }
+  if (mode === '3d') {
+    const has3d = list.some(
+      (f) => f && (f.role === 'sim-simd128' || f.role === 'sim-relaxed'),
+    );
+    if (has3d) {
+      return list.filter(
+        (f) => f && f.role !== 'sim-2d-simd128' && f.role !== 'sim-2d-relaxed',
+      );
+    }
+    return list;
+  }
+  return list;
+}
+
 export function buildLockJsonFromManifest(manifest, mode = '3d') {
+  const selectedFiles = selectManifestFilesForMode(manifest.files ?? [], mode);
   return {
     schemaVersion: 1,
     engine: manifest.engine,
@@ -185,17 +211,87 @@ export function buildLockJsonFromManifest(manifest, mode = '3d') {
     signerWorkflow:
       manifest.signerWorkflow ??
       'alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml',
-    abiVersion: manifest.abiVersion ?? '0x00020000',
-    dspAbiVersion: manifest.dspAbiVersion ?? manifest.abiVersion ?? '0x00020000',
+    abiVersion: manifest.abiVersion ?? '0x00030000',
+    dspAbiVersion: manifest.dspAbiVersion ?? manifest.abiVersion ?? '0x00030000',
     mode,
     attestationBundle: manifest.attestationBundle ?? 'attestation.sigstore.json',
-    files: (manifest.files ?? []).map((f) => ({
+    files: selectedFiles.map((f) => ({
       role: f.role,
       name: f.name,
       sha256: f.sha256 ?? null,
       bytes: Number(f.bytes ?? 0),
+      ...(f.optional === true ? { optional: true } : {}),
     })),
   };
+}
+
+export function renderStarterGame2d() {
+  return `// src/game.ts: runs on the sim thread (Worker in Mode A). No DOM access here.
+// Mode: 2d (orthographic XY plane at z = 0, paired with gerry_sim_2d_*.wasm; world: { dim: 2 })
+import { defineGame, shapes } from '@gerry-engine/gameplay';
+
+export default defineGame(
+  {
+    world: {
+      gravity: [0, -9.81, 0],
+      builtinPlayer: false,
+    },
+    actions: {
+      jump: { keys: ['Space', 'KeyW', 'ArrowUp'] },
+      left: { keys: ['KeyA', 'ArrowLeft'] },
+      right: { keys: ['KeyD', 'ArrowRight'] },
+      spawn: { keys: ['KeyG'] },
+    },
+    shapes: {
+      player: shapes.box(0.4, 0.6, 0.4),
+      crate: shapes.box(0.45, 0.45, 0.45),
+    },
+  },
+  (g) => {
+    // 2D ground and elevated platforms aligned on the XY plane (z = 0)
+    g.world.addStaticBox({ x: 0, y: -1, z: 0, hx: 16, hy: 1, hz: 1 });
+    g.world.addStaticBox({ x: -5, y: 2, z: 0, hx: 2.5, hy: 0.35, hz: 1 });
+    g.world.addStaticBox({ x: 5, y: 4, z: 0, hx: 2.5, hy: 0.35, hz: 1 });
+
+    // Position the camera facing the 2D XY playfield from +Z (orthographic-style framing)
+    g.camera.useBuiltinFps(false);
+    g.camera.set(0, 3, 18, 0, 0, 0, 1);
+
+    const player = g.world.spawnBody({
+      shape: g.shapes.player,
+      x: 0,
+      y: 1.5,
+      z: 0,
+    });
+
+    g.behavior('platformer2d', {
+      fixedUpdate() {
+        const move =
+          (g.input.down(g.actions.right) ? 1 : 0) - (g.input.down(g.actions.left) ? 1 : 0);
+        if (move !== 0) {
+          g.world.applyImpulse(player, move * 0.45, 0, 0);
+        }
+        if (g.input.pressed(g.actions.jump)) {
+          g.world.applyImpulse(player, 0, 6.5, 0);
+          g.audio.play2d(g.audio.builtin.ping);
+        }
+        if (g.input.pressed(g.actions.spawn)) {
+          g.world.spawnBody({
+            shape: g.shapes.crate,
+            x: 0,
+            y: 7,
+            z: 0,
+            vx: move * 4,
+            vy: 1,
+            vz: 0,
+          });
+          g.audio.play2d(g.audio.builtin.ricochet);
+        }
+      },
+    });
+  },
+);
+`;
 }
 
 export function applyTemplatePlaceholders(content, vars) {
@@ -273,7 +369,7 @@ export function scaffoldProject(options = {}) {
     SIGNER_WORKFLOW:
       manifest.signerWorkflow ??
       'alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml',
-    ABI_VERSION: manifest.abiVersion ?? '0x00020000',
+    ABI_VERSION: manifest.abiVersion ?? '0x00030000',
     YEAR: String(new Date().getUTCFullYear()),
   };
 
@@ -284,6 +380,12 @@ export function scaffoldProject(options = {}) {
     const mappedRel = mapTemplateRelPath(file.relPath);
     const outPath = resolve(targetDir, mappedRel);
     mkdirSync(dirname(outPath), { recursive: true });
+
+    if (mode === '2d' && mappedRel === 'src/game.ts') {
+      writeFileSync(outPath, renderStarterGame2d(), 'utf8');
+      filesWritten.push(mappedRel);
+      continue;
+    }
 
     const dotIdx = mappedRel.lastIndexOf('.');
     const ext = dotIdx >= 0 ? mappedRel.slice(dotIdx).toLowerCase() : '';

@@ -22,7 +22,13 @@ export const DEFAULT_SIGNER_WORKFLOW =
 export const CANONICAL_WASM_ARTIFACTS = Object.freeze([
   { role: 'sim-simd128', name: 'gerry_sim_simd128.wasm' },
   { role: 'sim-relaxed', name: 'gerry_sim_relaxed.wasm' },
+  { role: 'sim-2d-simd128', name: 'gerry_sim_2d_simd128.wasm' },
+  { role: 'sim-2d-relaxed', name: 'gerry_sim_2d_relaxed.wasm' },
   { role: 'audio-dsp', name: 'gerry_audio_dsp.wasm' },
+]);
+
+export const OPTIONAL_WASM_ARTIFACTS = Object.freeze([
+  { role: 'audio-dsp-lite', name: 'gerry_audio_dsp.lite.wasm', optional: true },
 ]);
 
 export function measureBuffer(buf) {
@@ -79,8 +85,8 @@ export function readWorkspaceVersionAndAbi(repoRoot) {
     if (match) engine = match[1];
   }
 
-  let abiVersion = '0x00020000';
-  let dspAbiVersion = '0x00020000';
+  let abiVersion = '0x00030000';
+  let dspAbiVersion = '0x00030000';
   const abiTsPath = resolve(repoRoot, 'packages/abi/src/index.ts');
   if (existsSync(abiTsPath)) {
     const abiTs = readFileSync(abiTsPath, 'utf8');
@@ -102,6 +108,8 @@ export function buildReleaseManifest({
   repo = DEFAULT_REPO_SLUG,
   signerWorkflow = DEFAULT_SIGNER_WORKFLOW,
   allowMissingWasm = false,
+  includeDim2 = true,
+  includeOptional = true,
 } = {}) {
   const meta = readWorkspaceVersionAndAbi(repoRoot);
   const rawVer = (version || meta.engine).replace(/^v/, '');
@@ -110,8 +118,14 @@ export function buildReleaseManifest({
   const resolvedWasmDir = resolve(repoRoot, wasmDir || releaseDir || 'packages/abi/wasm');
   const resolvedReleaseDir = releaseDir ? resolve(repoRoot, releaseDir) : resolvedWasmDir;
 
+  const artifacts = includeDim2
+    ? CANONICAL_WASM_ARTIFACTS
+    : CANONICAL_WASM_ARTIFACTS.filter(
+        (spec) => spec.role !== 'sim-2d-simd128' && spec.role !== 'sim-2d-relaxed',
+      );
+
   const files = [];
-  for (const spec of CANONICAL_WASM_ARTIFACTS) {
+  for (const spec of artifacts) {
     const filePath = resolve(resolvedWasmDir, spec.name);
     if (!existsSync(filePath)) {
       if (!allowMissingWasm) {
@@ -133,6 +147,22 @@ export function buildReleaseManifest({
       name: spec.name,
       ...stats,
     });
+  }
+
+  if (includeOptional) {
+    for (const spec of OPTIONAL_WASM_ARTIFACTS) {
+      const filePath = resolve(resolvedWasmDir, spec.name);
+      if (!existsSync(filePath)) {
+        continue;
+      }
+      const stats = measureBuffer(readFileSync(filePath));
+      files.push({
+        role: spec.role,
+        name: spec.name,
+        optional: true,
+        ...stats,
+      });
+    }
   }
 
   const tarballNames = [
@@ -284,6 +314,7 @@ export function runGenReleaseManifest(argv) {
         name: f.name,
         sha256: f.sha256,
         bytes: f.bytes,
+        ...(f.optional === true ? { optional: true } : {}),
       })),
     };
     const cliText = `${JSON.stringify(cliManifest, null, 2)}\n`;

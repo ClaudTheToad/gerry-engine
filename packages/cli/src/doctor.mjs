@@ -1,8 +1,203 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { EXPECTED_ABI_VERSION, SEMVER_RE } from './constants.mjs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, relative, resolve, sep } from 'node:path';
+import {
+  AUDIO_DSP_WASM_ROLES,
+  EXPECTED_ABI_VERSION,
+  MODE_A_ENTRY_MAX_BYTES,
+  RELAXED_SIMD_ROLES,
+  SEMVER_RE,
+} from './constants.mjs';
 import { findProjectRoot, resolveSafeArtifactPath, sha256File } from './fs-utils.mjs';
 import { loadGerryConfig, loadLockFile, parseAbiVersionWord, resolveWasmCacheDir } from './lock.mjs';
+
+export function resolveExpectedAbiForRole(role, expectedSimAbi, expectedDspAbi) {
+  if (AUDIO_DSP_WASM_ROLES.has(role)) {
+    return expectedDspAbi;
+  }
+  return expectedSimAbi;
+}
+
+const THREE_BUNDLE_PATTERNS = [
+  {
+    label: "module import 'three'",
+    re: /(?:from|import|require\s*\()\s*(?:\(\s*)?['"](?:[^'"]*\/)?three(?:[/.@-][^'"]*)?['"]/,
+  },
+  {
+    label: 'Three.js chunk reference',
+    re: /['"](?:\.\.?\/)*(?:assets|chunks)\/three[^'"]*\.m?js['"]/,
+  },
+  { label: '__THREE__ global marker', re: /\b__THREE__\b/ },
+  { label: 'THREE.REVISION marker', re: /\bTHREE\.REVISION\b/ },
+  {
+    label: 'Three.js renderer symbol',
+    re: /\b(?:WebGPURenderer|WebGLBackend|MeshStandardNodeMaterial)\b/,
+  },
+  { label: 'node_modules/three path', re: /node_modules[\\/]three[\\/]/ },
+];
+
+function isPathInsideDir(candidate, rootDir) {
+  const normRoot = process.platform === 'win32' ? resolve(rootDir).toLowerCase() : resolve(rootDir);
+  const normCand =
+    process.platform === 'win32' ? resolve(candidate).toLowerCase() : resolve(candidate);
+  const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
+  return normCand === normRoot || normCand.startsWith(prefix);
+}
+
+function resolveBundleAssetRef(distDir, rawRef) {
+  if (!rawRef || typeof rawRef !== 'string') return null;
+  const cleaned = rawRef.split('?')[0].split('#')[0].trim();
+  if (
+    !cleaned ||
+    /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\/\/)/.test(cleaned) ||
+    cleaned.includes('\0')
+  ) {
+    return null;
+  }
+  const relCandidate = cleaned.replace(/^\.\//, '').replace(/^\/+/, '');
+  const direct = resolve(distDir, relCandidate);
+  if (isPathInsideDir(direct, distDir) && existsSync(direct) && statSync(direct).isFile()) {
+    return direct;
+  }
+  const assetsIdx = cleaned.indexOf('/assets/');
+  if (assetsIdx !== -1) {
+    const assetRel = `assets/${cleaned.slice(assetsIdx + '/assets/'.length)}`;
+    const subpathResolved = resolve(distDir, assetRel);
+    if (
+      isPathInsideDir(subpathResolved, distDir) &&
+      existsSync(subpathResolved) &&
+      statSync(subpathResolved).isFile()
+    ) {
+      return subpathResolved;
+    }
+  }
+  return null;
+}
+
+function collectEntryJsCandidates(distDir) {
+  const entries = [];
+  const preloadThreeRefs = [];
+  const indexHtmlPath = resolve(distDir, 'index.html');
+
+  if (existsSync(indexHtmlPath) && statSync(indexHtmlPath).isFile()) {
+    const html = readFileSync(indexHtmlPath, 'utf8');
+    const scriptRe = /<script\b([^>]*)>/gi;
+    let m;
+    while ((m = scriptRe.exec(html)) !== null) {
+      const attrs = m[1] ?? '';
+      const isModule = /\btype\s*=\s*["']module["']/i.test(attrs);
+      const srcMatch = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      if (!isModule || !srcMatch) continue;
+      const resolved = resolveBundleAssetRef(distDir, srcMatch[1]);
+      if (resolved && /\.(?:m?js)$/.test(resolved) && !entries.includes(resolved)) {
+        entries.push(resolved);
+      }
+    }
+
+    const linkRe = /<link\b([^>]*)>/gi;
+    while ((m = linkRe.exec(html)) !== null) {
+      const attrs = m[1] ?? '';
+      if (!/\brel\s*=\s*["']modulepreload["']/i.test(attrs)) continue;
+      const hrefMatch = /\bhref\s*=\s*["']([^"']+)["']/i.exec(attrs);
+      if (!hrefMatch) continue;
+      const href = hrefMatch[1].split('?')[0];
+      if (/(?:^|\/)three(?:[._-]|$)/i.test(href)) {
+        preloadThreeRefs.push(href);
+      }
+    }
+  }
+
+  if (entries.length === 0) {
+    const searchDirs = [resolve(distDir, 'assets'), distDir];
+    for (const dir of searchDirs) {
+      if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
+      for (const name of readdirSync(dir).sort()) {
+        if (
+          /^(?:index|main)(?:-[A-Za-z0-9_-]+)?\.m?js$/.test(name) &&
+          !name.includes('worker') &&
+          !name.includes('worklet')
+        ) {
+          const abs = resolve(dir, name);
+          if (statSync(abs).isFile() && !entries.includes(abs)) {
+            entries.push(abs);
+          }
+        }
+      }
+      if (entries.length > 0) break;
+    }
+  }
+
+  return { entries, preloadThreeRefs };
+}
+
+export function inspectDistBundle(bundleDir, options = {}) {
+  const projectRoot = resolve(options.projectRoot ?? process.cwd());
+  const maxEntryBytes = options.maxEntryBytes ?? MODE_A_ENTRY_MAX_BYTES;
+  const absDist = resolve(projectRoot, bundleDir);
+
+  if (!existsSync(absDist) || !statSync(absDist).isDirectory()) {
+    return [
+      {
+        name: 'bundle-dist',
+        status: 'fail',
+        detail: `Bundle directory not found or is not a directory: '${absDist}'.`,
+      },
+    ];
+  }
+
+  const { entries, preloadThreeRefs } = collectEntryJsCandidates(absDist);
+  if (entries.length === 0) {
+    return [
+      {
+        name: 'bundle-entry-size',
+        status: 'fail',
+        detail: `Could not locate Mode A main-thread entry JS inside '${absDist}'.`,
+      },
+    ];
+  }
+
+  let totalEntryBytes = 0;
+  const entryMetrics = [];
+  const threeViolations = [];
+  for (const href of preloadThreeRefs) {
+    threeViolations.push(`index.html modulepreload references '${href}'`);
+  }
+
+  for (const entryPath of entries) {
+    const buf = readFileSync(entryPath);
+    const rel = relative(absDist, entryPath).replace(/\\/g, '/');
+    totalEntryBytes += buf.byteLength;
+    entryMetrics.push({ file: rel, bytes: buf.byteLength });
+    const text = buf.toString('utf8');
+    for (const pattern of THREE_BUNDLE_PATTERNS) {
+      if (pattern.re.test(text)) {
+        threeViolations.push(`${rel}: ${pattern.label}`);
+      }
+    }
+  }
+
+  const entryLabel = entryMetrics.map((e) => `${e.file} (${e.bytes} B)`).join(', ');
+  const sizeOk = totalEntryBytes <= maxEntryBytes;
+  const threeOk = threeViolations.length === 0;
+
+  return [
+    {
+      name: 'bundle-entry-size',
+      status: sizeOk ? 'pass' : 'fail',
+      detail: sizeOk
+        ? `Mode A main-thread entry JS ${entryLabel} is ${totalEntryBytes} B (<= ${maxEntryBytes} B / 160 KiB limit).`
+        : `Mode A main-thread entry JS ${entryLabel} is ${totalEntryBytes} B, exceeding ${maxEntryBytes} B (160 KiB) limit.`,
+      data: { distDir: absDist, totalEntryBytes, maxEntryBytes, entries: entryMetrics },
+    },
+    {
+      name: 'bundle-no-three',
+      status: threeOk ? 'pass' : 'fail',
+      detail: threeOk
+        ? `Mode A main-thread entry JS (${entryMetrics.map((e) => e.file).join(', ')}) has zero Three.js bundle references.`
+        : `Mode A main-thread entry JS leaked Three.js references: ${threeViolations.join('; ')}.`,
+      data: { distDir: absDist, violations: threeViolations },
+    },
+  ];
+}
 
 export function checkNodeVersionCompatibility(nodeVersion = process.versions.node) {
   const m = SEMVER_RE.exec(nodeVersion);
@@ -130,6 +325,8 @@ export async function runDoctor(options = {}) {
   const projectRoot = resolve(options.projectRoot ?? findProjectRoot(options.cwd ?? process.cwd()));
   const checks = [];
 
+  const bundleDir = options.bundleDir ?? options.bundle;
+
   // 1. Node version
   const nodeCheck = checkNodeVersionCompatibility(options.nodeVersion);
   checks.push({
@@ -166,24 +363,37 @@ export async function runDoctor(options = {}) {
     }
   }
 
+  // 2b. Optional Mode A dist bundle verification (`gerry doctor --bundle <distDir>`)
+  if (bundleDir) {
+    const bundleChecks = inspectDistBundle(bundleDir, {
+      projectRoot,
+      maxEntryBytes: options.maxEntryBytes,
+    });
+    checks.push(...bundleChecks);
+  }
+
   // 3. Lockfile & package.json parity
   let lock = null;
   let lockPath = null;
-  try {
-    const loaded = loadLockFile(projectRoot, options.lockPath);
-    lock = loaded.lock;
-    lockPath = loaded.lockPath;
-    checks.push({
-      name: 'lock-file',
-      status: 'pass',
-      detail: `gerry.lock.json valid (${lock.engine}, tag ${lock.tag}, ${lock.files.length} artifacts).`,
-    });
-  } catch (err) {
-    checks.push({
-      name: 'lock-file',
-      status: 'fail',
-      detail: err instanceof Error ? err.message : String(err),
-    });
+  const defaultLockCandidate = resolve(projectRoot, 'gerry.lock.json');
+  const shouldCheckLock = Boolean(options.lockPath) || !bundleDir || existsSync(defaultLockCandidate);
+  if (shouldCheckLock) {
+    try {
+      const loaded = loadLockFile(projectRoot, options.lockPath);
+      lock = loaded.lock;
+      lockPath = loaded.lockPath;
+      checks.push({
+        name: 'lock-file',
+        status: 'pass',
+        detail: `gerry.lock.json valid (${lock.engine}, tag ${lock.tag}, ${lock.files.length} artifacts).`,
+      });
+    } catch (err) {
+      checks.push({
+        name: 'lock-file',
+        status: 'fail',
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   const pkgPath = resolve(projectRoot, 'package.json');
@@ -232,11 +442,14 @@ export async function runDoctor(options = {}) {
     const abiFailures = [];
     const missingFiles = [];
     const hashMismatches = [];
+    let probedCount = 0;
 
     for (const file of lock.files) {
       const filePath = resolveSafeArtifactPath(wasmDir, file.name);
       if (!filePath || !existsSync(filePath)) {
-        missingFiles.push(file.name);
+        if (!file.optional) {
+          missingFiles.push(file.name);
+        }
         continue;
       }
       if (file.sha256) {
@@ -246,8 +459,9 @@ export async function runDoctor(options = {}) {
           continue;
         }
       }
-      const expectedAbi = file.role === 'audio-dsp' ? expectedDspAbi : expectedSimAbi;
+      const expectedAbi = resolveExpectedAbiForRole(file.role, expectedSimAbi, expectedDspAbi);
       try {
+        probedCount++;
         const abiRes = await inspectWasmAbiExport(filePath, expectedAbi);
         if (!abiRes.ok) {
           abiFailures.push(
@@ -255,8 +469,8 @@ export async function runDoctor(options = {}) {
           );
         }
       } catch (err) {
-        // Relaxed-SIMD modules may fail WebAssembly.Module compilation on non-relaxed-simd hosts/flags
-        if (file.role === 'sim-relaxed') {
+        // Relaxed-SIMD modules (dim3 & dim2) may fail WebAssembly.Module compilation on non-relaxed-simd hosts/flags
+        if (RELAXED_SIMD_ROLES.has(file.role)) {
           checks.push({
             name: `abi-${file.role}`,
             status: 'warn',
@@ -286,7 +500,7 @@ export async function runDoctor(options = {}) {
       checks.push({
         name: 'wasm-cache',
         status: 'pass',
-        detail: `All ${lock.files.length} Wasm binaries present in '${wasmDir}'.`,
+        detail: `All ${lock.files.filter((f) => !f.optional).length} required Wasm binaries present in '${wasmDir}'.`,
       });
     }
 
@@ -296,7 +510,7 @@ export async function runDoctor(options = {}) {
         status: 'fail',
         detail: `ABI handshake mismatch: ${abiFailures.join('; ')}`,
       });
-    } else if (missingFiles.length < lock.files.length) {
+    } else if (probedCount > 0) {
       checks.push({
         name: 'abi-version',
         status: 'pass',

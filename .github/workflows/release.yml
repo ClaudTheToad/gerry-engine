@@ -22,7 +22,7 @@ env:
   CARGO_TERM_COLOR: always
   BINARYEN_VERSION: "version_134.a"
   BINARYEN_SHA256: "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
-  WASM_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_audio_dsp.wasm"
+  WASM_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_sim_2d_simd128.wasm gerry_sim_2d_relaxed.wasm gerry_audio_dsp.wasm"
 
 jobs:
   build:
@@ -238,6 +238,13 @@ jobs:
             --release-dir release-dist \
             --out release-dist/release-manifest.json
           node scripts/measure-sizes.mjs --wasm-dir release-dist --out release-dist/size-report.json
+          if [ "${{ steps.meta.outputs.is_tag }}" = "true" ]; then
+            node scripts/gen-claims.mjs \
+              --manifest release-dist/release-manifest.json \
+              --sizes release-dist/size-report.json \
+              --check \
+              --require-markers
+          fi
 
           (
             cd release-dist

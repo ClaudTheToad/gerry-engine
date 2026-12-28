@@ -6,12 +6,15 @@ import {
   BASIS_WORKER_CSP_HEADER,
   ENGINE_CSP_HEADER,
   ENGINE_DEV_CSP_HEADER,
+  EXPECTED_2D_WASM_FILES,
   EXPECTED_WASM_FILES,
   applySecurityAndIsolationHeaders,
   createBasisEsmShimPlugin,
   createEngineVitePlugins,
   gerryEngine,
+  isBasisTranscoderWorkerPath,
   resolveEngineWasmDir,
+  resolveExpectedWasmFiles,
   resolveSafeWasmFilePath,
 } from '../src/index.mjs';
 
@@ -32,10 +35,15 @@ afterEach(() => {
 });
 
 describe('@gerry-engine/vite-plugin', () => {
-  it('exports canonical EXPECTED_WASM_FILES and gerryEngine() alias', () => {
+  it('exports canonical EXPECTED_WASM_FILES, EXPECTED_2D_WASM_FILES, and gerryEngine() alias', () => {
     expect(EXPECTED_WASM_FILES).toEqual([
       'gerry_sim_simd128.wasm',
       'gerry_sim_relaxed.wasm',
+      'gerry_audio_dsp.wasm',
+    ]);
+    expect(EXPECTED_2D_WASM_FILES).toEqual([
+      'gerry_sim_2d_simd128.wasm',
+      'gerry_sim_2d_relaxed.wasm',
       'gerry_audio_dsp.wasm',
     ]);
     const plugins = gerryEngine({ wasmDir: '/tmp/wasm' });
@@ -45,6 +53,72 @@ describe('@gerry-engine/vite-plugin', () => {
       'gerry-engine-shared-wasm',
       'gerry-engine-basis-esm-shim',
     ]);
+  });
+
+  it('serves dim2 wasm binaries and applies strict non-unsafe-eval CSP to opus-decoder.worker', async () => {
+    const tmp2d = makeTempDir('gerry-vite-2d-');
+    const wasmDir = join(tmp2d, 'wasm-2d');
+    mkdirSync(wasmDir, { recursive: true });
+    writeFileSync(join(tmp2d, 'gerry.config.json'), JSON.stringify({ mode: '2d' }), 'utf8');
+    for (const fileName of EXPECTED_2D_WASM_FILES) {
+      writeFileSync(join(wasmDir, fileName), Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+    }
+
+    expect(resolveExpectedWasmFiles({}, tmp2d)).toEqual(EXPECTED_2D_WASM_FILES);
+
+    const plugins = createEngineVitePlugins({
+      projectRoot: tmp2d,
+      wasmDir,
+    });
+    const isolation = plugins[0] as unknown as {
+      configureServer: (s: { middlewares: { use: (fn: Function) => void } }) => void;
+      configurePreviewServer: (s: { middlewares: { use: (fn: Function) => void } }) => void;
+    };
+    const sharedWasm = plugins[1] as unknown as {
+      configResolved: (cfg: { root: string; build: { outDir: string } }) => Promise<void>;
+      configureServer: (s: { middlewares: { use: (fn: Function) => void } }) => void;
+      closeBundle: () => Promise<void>;
+    };
+
+    const devMws: Function[] = [];
+    const previewMws: Function[] = [];
+    isolation.configureServer({ middlewares: { use: (fn) => devMws.push(fn) } });
+    isolation.configurePreviewServer({ middlewares: { use: (fn) => previewMws.push(fn) } });
+    sharedWasm.configureServer({ middlewares: { use: (fn) => devMws.push(fn) } });
+    await sharedWasm.configResolved({ root: tmp2d, build: { outDir: 'dist' } });
+
+    // /wasm/gerry_sim_2d_simd128.wasm served with 200 & strict CSP
+    const resHeaders = new Map<string, string>();
+    const res = {
+      statusCode: 0,
+      setHeader: (k: string, v: string) => resHeaders.set(k, v),
+      end: vi.fn(),
+    };
+    await devMws[1]!({ url: '/wasm/gerry_sim_2d_simd128.wasm', method: 'GET' }, res, () => {});
+    expect(res.statusCode).toBe(200);
+    expect(resHeaders.get('Content-Type')).toBe('application/wasm');
+    expect(resHeaders.get('Content-Security-Policy')).toBe(ENGINE_DEV_CSP_HEADER);
+
+    // opus-decoder.worker MUST NOT trigger Basis worker CSP (must stay strictly without unsafe-eval)
+    expect(isBasisTranscoderWorkerPath('/assets/opus-decoder.worker-abc123.js')).toBe(false);
+    expect(isBasisTranscoderWorkerPath('/subpath/assets/opus-decoder.worker-abc.js')).toBe(false);
+    const opusHeaders = new Map<string, string>();
+    previewMws[0]!(
+      { url: '/assets/opus-decoder.worker-abc123.js' },
+      { setHeader: (k: string, v: string) => opusHeaders.set(k, v) },
+      () => {},
+    );
+    expect(opusHeaders.get('Content-Security-Policy')).toBe(ENGINE_CSP_HEADER);
+    expect(opusHeaders.get('Content-Security-Policy')).not.toContain("'unsafe-eval'");
+    expect(opusHeaders.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+
+    // closeBundle succeeds for 2d projects using ONLY 2d wasm files (no 3d files required)
+    const errSpy = vi.fn();
+    await sharedWasm.closeBundle.call({ warn: vi.fn(), error: errSpy });
+    expect(errSpy).not.toHaveBeenCalled();
+    for (const f of EXPECTED_2D_WASM_FILES) {
+      expect(existsSync(join(tmp2d, 'dist/wasm', f))).toBe(true);
+    }
   });
 
   it('resolves wasmDir by priority: explicit option -> GERRY_WASM_DIR -> gerry.config.json -> ensureWasm()', async () => {

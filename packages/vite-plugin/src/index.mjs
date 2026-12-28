@@ -13,6 +13,15 @@ export const EXPECTED_WASM_FILES = Object.freeze([
 ]);
 
 /**
+ * Canonical Gerry Engine 2D (`dim2`) Wasm binary filenames served under `/wasm/` and copied into `dist/wasm/`.
+ */
+export const EXPECTED_2D_WASM_FILES = Object.freeze([
+  'gerry_sim_2d_simd128.wasm',
+  'gerry_sim_2d_relaxed.wasm',
+  'gerry_audio_dsp.wasm',
+]);
+
+/**
  * Strict production Content-Security-Policy (zero `eval`, zero `blob:` workers, zero `'unsafe-inline'` styles).
  * Allows `'wasm-unsafe-eval'` for `WebAssembly.compileStreaming` / `instantiateStreaming`.
  */
@@ -152,6 +161,56 @@ function readGerryConfig(projectRoot, explicitConfigPath) {
   }
 }
 
+export function resolveExpectedWasmFiles(options = {}, projectRoot = process.cwd()) {
+  if (Array.isArray(options.expectedWasmFiles) && options.expectedWasmFiles.length > 0) {
+    return options.expectedWasmFiles;
+  }
+  if (options.mode === '2d') {
+    return EXPECTED_2D_WASM_FILES;
+  }
+  if (options.mode === '3d') {
+    return EXPECTED_WASM_FILES;
+  }
+
+  const wasmOpt = options.wasm && typeof options.wasm === 'object' ? options.wasm : {};
+  try {
+    const { config } = readGerryConfig(projectRoot, wasmOpt.configPath);
+    if (config?.mode === '2d') {
+      return EXPECTED_2D_WASM_FILES;
+    }
+    if (config?.mode === '3d') {
+      return EXPECTED_WASM_FILES;
+    }
+  } catch {
+    // Config parse errors are surfaced by resolveExplicitOrConfiguredWasmDir / resolveEngineWasmDir.
+  }
+
+  const lockPath = wasmOpt.lockPath
+    ? resolve(projectRoot, wasmOpt.lockPath)
+    : resolve(projectRoot, 'gerry.lock.json');
+  if (existsSync(lockPath)) {
+    try {
+      const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
+      if (lock?.mode === '2d') {
+        return EXPECTED_2D_WASM_FILES;
+      }
+      if (
+        Array.isArray(lock?.files) &&
+        lock.files.some((f) => typeof f?.name === 'string' && f.name.startsWith('gerry_sim_2d_')) &&
+        !lock.files.some(
+          (f) => f?.name === 'gerry_sim_simd128.wasm' || f?.name === 'gerry_sim_relaxed.wasm',
+        )
+      ) {
+        return EXPECTED_2D_WASM_FILES;
+      }
+    } catch {
+      // Ignore invalid lock JSON here; CLI ensureWasm will report detailed lock validation error.
+    }
+  }
+
+  return EXPECTED_WASM_FILES;
+}
+
 async function loadDefaultEnsureWasm() {
   try {
     const cli = await import('@gerry-engine/cli');
@@ -271,7 +330,6 @@ export async function resolveEngineWasmDir(options = {}) {
  */
 export function createEngineVitePlugins(options = {}) {
   const prefix = options.namePrefix ?? 'gerry-engine';
-  const expectedFiles = options.expectedWasmFiles ?? EXPECTED_WASM_FILES;
   const env = options.env ?? process.env;
 
   const syncResolved = resolveExplicitOrConfiguredWasmDir(options);
@@ -409,6 +467,10 @@ export function createEngineVitePlugins(options = {}) {
 
       const present = readdirSync(wasmDir).filter((name) => name.endsWith('.wasm'));
       const presentSet = new Set(present);
+      const expectedFiles = resolveExpectedWasmFiles(
+        options,
+        detectedRoot ?? options.projectRoot ?? process.cwd(),
+      );
       const missing = expectedFiles.filter((expected) => !presentSet.has(expected));
       if (missing.length > 0) {
         const msg = `Missing required Wasm binaries in '${wasmDir}': ${missing.join(', ')}. Run 'pnpm build:wasm' (or 'gerry wasm ensure') first.`;

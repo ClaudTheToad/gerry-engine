@@ -6,6 +6,12 @@ export const EXPECTED_WASM_FILES: readonly [
   'gerry_audio_dsp.wasm',
 ];
 
+export const EXPECTED_2D_WASM_FILES: readonly [
+  'gerry_sim_2d_simd128.wasm',
+  'gerry_sim_2d_relaxed.wasm',
+  'gerry_audio_dsp.wasm',
+];
+
 export const ENGINE_CSP_HEADER: string;
 export const ENGINE_DEV_CSP_HEADER: string;
 export const BASIS_WORKER_CSP_HEADER: string;
@@ -25,6 +31,7 @@ export interface EngineWasmPluginOptions {
 export interface EngineVitePluginOptions {
   readonly wasmDir?: string;
   readonly wasm?: string | EngineWasmPluginOptions;
+  readonly mode?: '3d' | '2d';
   readonly namePrefix?: string;
   readonly projectRoot?: string;
   readonly expectedWasmFiles?: readonly string[];
@@ -53,6 +60,11 @@ export function applySecurityAndIsolationHeaders(
 ): void;
 
 export function resolveSafeWasmFilePath(wasmDir: string, fileName: string): string | null;
+
+export function resolveExpectedWasmFiles(
+  options?: EngineVitePluginOptions,
+  projectRoot?: string,
+): readonly string[];
 
 export function resolveExplicitOrConfiguredWasmDir(
   options?: EngineVitePluginOptions,
