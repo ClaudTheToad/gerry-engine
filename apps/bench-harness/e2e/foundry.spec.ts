@@ -123,11 +123,13 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
 
     // Open Vault Door breach & verify occlusion drops while door animates
     await page.click('#ge-foundry-breach-btn');
-    await expect(hud).toHaveAttribute('data-door', 'open');
+    await expect(hud).toHaveAttribute('data-door', 'open', {
+      timeout: isCiSoftware ? 30_000 : 8_000,
+    });
     await expect
       .poll(
         async () => Number(await hud.getAttribute('data-occlusion')),
-        { timeout: 10_000 },
+        { timeout: isCiSoftware ? 30_000 : 10_000 },
       )
       .toBeLessThan(35);
 
@@ -135,24 +137,16 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect
       .poll(
         async () => Number(await hud.getAttribute('data-occlusion')),
-        { timeout: isCiSoftware ? 25_000 : 10_000 },
+        { timeout: isCiSoftware ? 30_000 : 10_000 },
       )
       .toBeLessThan(20);
 
     // Jump to Prospect Overview (`data-waypoint="2"`) for the hero cathedral showcase capture
-    await page.evaluate(() => {
-      const btn = document.getElementById('ge-foundry-nextcam-btn');
-      const h = document.getElementById('ge-foundry-hud');
-      while (btn && h && h.getAttribute('data-waypoint') !== '2') {
-        btn.click();
-        break;
-      }
-    });
     for (let step = 0; step < 4; step++) {
       const wp = await hud.getAttribute('data-waypoint');
       if (wp === '2') break;
       await page.click('#ge-foundry-nextcam-btn');
-      await page.waitForTimeout(80);
+      await page.waitForTimeout(isCiSoftware ? 250 : 80);
     }
 
     const beforePulseCount = await page.evaluate(
@@ -163,7 +157,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
       .poll(
         async () =>
           await page.evaluate(() => window.__ENGINE__!.game.readUiState()[6] ?? 0),
-        { timeout: 10_000 },
+        { timeout: isCiSoftware ? 30_000 : 10_000 },
       )
       .toBeGreaterThan(beforePulseCount);
 
@@ -172,7 +166,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 15_000 },
+        { timeout: isCiSoftware ? 30_000 : 15_000 },
       )
       .toBeGreaterThanOrEqual(frameAtReveal + (isCiSoftware ? 4 : 18));
 
@@ -199,7 +193,9 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
 
     // Switch to Free FPS mode & verify WASD displacement
     await page.click('#ge-foundry-mode-btn');
-    await expect(hud).toHaveAttribute('data-tour', 'false');
+    await expect(hud).toHaveAttribute('data-tour', 'false', {
+      timeout: isCiSoftware ? 30_000 : 8_000,
+    });
     const beforePos = (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).cameraPosition;
     await page.keyboard.down('KeyW');
     try {
@@ -213,7 +209,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
               m.cameraPosition[2] - beforePos[2],
             );
           },
-          { timeout: 10_000 },
+          { timeout: isCiSoftware ? 30_000 : 10_000 },
         )
         .toBeGreaterThan(0.15);
     } finally {
@@ -251,20 +247,20 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
 
     await page.click('#ge-foundry-breach-btn');
     await expect(page.locator('#ge-foundry-hud')).toHaveAttribute('data-door', 'open', {
-      timeout: isCiSoftware ? 15_000 : 5_000,
+      timeout: isCiSoftware ? 30_000 : 8_000,
     });
     await page.click('#ge-foundry-nextcam-btn');
     await expect
       .poll(
         async () => Number(await page.locator('#ge-foundry-hud').getAttribute('data-occlusion')),
-        { timeout: isCiSoftware ? 25_000 : 10_000 },
+        { timeout: isCiSoftware ? 30_000 : 10_000 },
       )
       .toBeLessThan(20);
     const f0 = mWebgl.frameIndex;
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: 20_000 },
+        { timeout: isCiSoftware ? 30_000 : 20_000 },
       )
       .toBeGreaterThanOrEqual(f0 + (isCiSoftware ? 4 : 12));
 

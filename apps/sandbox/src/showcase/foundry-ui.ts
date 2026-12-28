@@ -81,12 +81,18 @@ const FOUNDRY_CREDITS: readonly CreditEntry[] = [
   },
 ];
 
+const INPUT_SOURCE_HUD_UI = 16;
+
 function pulseAction(handle: EngineBootstrapHandle, actionId: number): void {
   const nowUs = Math.round(performance.now() * 1000);
-  handle.inputTransport.pressAction(actionId, nowUs);
+  handle.inputTransport.pressAction(actionId, nowUs, INPUT_SOURCE_HUD_UI);
   window.setTimeout(() => {
-    handle.inputTransport.releaseAction(actionId, Math.round(performance.now() * 1000));
-  }, 48);
+    handle.inputTransport.releaseAction(
+      actionId,
+      Math.round(performance.now() * 1000),
+      INPUT_SOURCE_HUD_UI,
+    );
+  }, 160);
 }
 
 export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiController {
