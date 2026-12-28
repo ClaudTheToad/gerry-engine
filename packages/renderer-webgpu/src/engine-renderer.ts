@@ -480,6 +480,48 @@ export class EngineRenderer {
     }
   }
 
+  /** Replaces the scene's PMREM environment map (and optionally background) from an equirectangular texture. */
+  public setEnvironmentTexture(
+    equirectTexture: THREE.Texture,
+    options?: {
+      readonly envIntensity?: number;
+      readonly applyBackground?: boolean;
+      readonly backgroundColor?: number;
+    },
+  ): void {
+    let pmrem: PMREMGenerator | null = null;
+    try {
+      pmrem = new PMREMGenerator(this.renderer);
+      const nextTarget = pmrem.fromEquirectangular(equirectTexture);
+      this.iblRenderTarget?.dispose();
+      this.iblRenderTarget = nextTarget;
+      this.scene.environment = nextTarget.texture;
+      this.scene.environmentIntensity = options?.envIntensity ?? 0.65;
+      if (options?.backgroundColor !== undefined) {
+        this.scene.background = new THREE.Color(options.backgroundColor);
+      } else if (options?.applyBackground) {
+        this.scene.background = nextTarget.texture;
+      }
+    } finally {
+      pmrem?.dispose();
+    }
+  }
+
+  /** Sets or clears scene fog (`THREE.Fog` / `THREE.FogExp2` / `null`). */
+  public setFog(fog: THREE.Fog | THREE.FogExp2 | null): void {
+    this.scene.fog = fog;
+  }
+
+  /** Adjusts hemisphere fill intensity (and optionally directional sun intensity) for scene calibration. */
+  public setAmbientFill(hemisphereIntensity: number, sunIntensity?: number): void {
+    if (this.hemiLight) {
+      this.hemiLight.intensity = hemisphereIntensity;
+    }
+    if (sunIntensity !== undefined && this.sunLight) {
+      this.sunLight.intensity = sunIntensity;
+    }
+  }
+
   /** Replaces the static `BatchedMesh` architecture with custom block specs. */
   public setStaticArchitecture(specs: readonly StaticBlockSpec[]): THREE.BatchedMesh {
     const batch = this.staticArchitecture.build(specs);

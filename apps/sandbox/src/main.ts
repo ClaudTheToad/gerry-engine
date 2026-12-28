@@ -6,14 +6,10 @@ import {
 import {
   type EngineBootstrapHandle,
   type ParsedEngineUrlFlags,
-  bootstrapEngine,
   parseEngineUrlFlags,
   resolveWasmBaseUrl,
 } from '@gerry-engine/runtime';
-import {
-  attachPauseModeSwitcher,
-  resolveRequestedSandboxMode,
-} from './modes/mode-switcher';
+import { startFoundryShowcase } from './showcase/foundry';
 
 export type { BrowserAudioGate04Options, BrowserAudioGate04Result };
 
@@ -111,7 +107,6 @@ async function startSandbox(flags: ParsedEngineUrlFlags): Promise<EngineBootstra
   }
 
   const wasmBaseUrl = resolveAppWasmBaseUrl();
-  const requestedMode = resolveRequestedSandboxMode(window.location.search);
   const onRuntimeError = (err: Error): void => {
     const msg = err.message || String(err);
     window.__ENGINE_RUNTIME_ERRORS__?.push(msg);
@@ -119,52 +114,14 @@ async function startSandbox(flags: ParsedEngineUrlFlags): Promise<EngineBootstra
     console.error('[Gerry Engine runtime error]', err);
   };
 
-  let handle: EngineBootstrapHandle;
-  if (requestedMode === 'quickstart') {
-    const { startQuickstartMode } = await import('./modes/quickstart');
-    handle = await startQuickstartMode({
-      canvas,
-      uiMount,
-      flags,
-      wasmBaseUrl,
-      onRuntimeError,
-    });
-  } else if (requestedMode === 'horde') {
-    const { startHordeMode } = await import('./modes/horde');
-    handle = await startHordeMode({
-      canvas,
-      uiMount,
-      flags,
-      wasmBaseUrl,
-      onRuntimeError,
-    });
-  } else if (requestedMode === 'slice') {
-    const { startSliceMode } = await import('./modes/slice');
-    handle = await startSliceMode({
-      canvas,
-      uiMount,
-      flags,
-      wasmBaseUrl,
-      onRuntimeError,
-    });
-  } else {
-    handle = await bootstrapEngine({
-      canvas,
-      uiMount,
-      wasmBaseUrl,
-      forceWebGL: flags.forceWebGL,
-      forceModeB: flags.forceModeB,
-      forceSimd128: flags.forceSimd128,
-      quality: flags.quality,
-      enablePostProcessing: !flags.disablePostProcessing,
-      enableHud: !flags.disableHud,
-      collisionDebug: flags.debug === 'collision',
-      navDebug: flags.navdebug || flags.nav,
-      onRuntimeError,
-    });
-  }
+  const handle = await startFoundryShowcase({
+    canvas,
+    uiMount,
+    flags,
+    wasmBaseUrl,
+    onRuntimeError,
+  });
 
-  attachPauseModeSwitcher(uiMount, requestedMode);
   window.__ENGINE__ = handle;
   let disposedOnPageHide = false;
   window.addEventListener(

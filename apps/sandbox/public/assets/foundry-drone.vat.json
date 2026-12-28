@@ -1,0 +1,95 @@
+{
+  "schema": "gerry.vat/1",
+  "source": {
+    "name": "foundry-drone-rigged.glb",
+    "sha256": "af36905eb2d6b1cdfc904f382b49880796ba43d7db087d64216919a6391f2f7b"
+  },
+  "mesh": {
+    "file": "foundry-drone.mesh.glb",
+    "vertexCount": 302,
+    "triangleCount": 344,
+    "bindBounds": [
+      [
+        -0.3403167724609375,
+        -0.527984619140625,
+        -0.3974761962890625
+      ],
+      [
+        0.837432861328125,
+        0.4307403564453125,
+        0.846435546875
+      ]
+    ],
+    "cullRadius": 1.1174697875976562
+  },
+  "textures": {
+    "position": {
+      "file": "foundry-drone.vat.pos.ktx2",
+      "vkFormat": "R16G16B16A16_SFLOAT",
+      "width": 2048,
+      "height": 17,
+      "precision": "f16",
+      "supercompression": "zstd",
+      "encoding": "delta-from-bind-model-space-metres",
+      "layout": "texel=frame*V+v, W=2048"
+    },
+    "normal": {
+      "file": "foundry-drone.vat.nrm.ktx2",
+      "vkFormat": "R8G8B8A8_UNORM",
+      "width": 2048,
+      "height": 17,
+      "supercompression": "zstd",
+      "encoding": "oct-unorm8-RG",
+      "layout": "texel=frame*V+v, W=2048"
+    }
+  },
+  "fps": 24,
+  "clipTableHash": 1329219120,
+  "clips": [
+    {
+      "id": 0,
+      "name": "Drone1_Idle",
+      "fps": 24,
+      "firstFrame": 0,
+      "frameCount": 96,
+      "durationSec": 4,
+      "loop": true,
+      "hold": false,
+      "rootMotion": "keep",
+      "strideMeters": 0,
+      "speedMps": 0,
+      "rootDisplacement": [
+        0,
+        0,
+        0
+      ],
+      "events": [],
+      "seamErrorMm": 0
+    },
+    {
+      "id": 1,
+      "name": "Drone1_Walk",
+      "fps": 24,
+      "firstFrame": 96,
+      "frameCount": 16,
+      "durationSec": 0.666667,
+      "loop": true,
+      "hold": false,
+      "rootMotion": "keep",
+      "strideMeters": 0,
+      "speedMps": 0,
+      "rootDisplacement": [
+        0,
+        0,
+        0
+      ],
+      "events": [],
+      "seamErrorMm": 0
+    }
+  ],
+  "payloadSha256": {
+    "pos": "91ebf003b869765d65c7e048810c476a02995148d392cb604d2e247412a3ca67",
+    "nrm": "056bf29f14269d0acca190dcfd892eb018d3f5b032bd04ed42402d5055a855da"
+  },
+  "warnings": []
+}

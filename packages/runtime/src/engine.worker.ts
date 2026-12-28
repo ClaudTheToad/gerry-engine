@@ -103,6 +103,7 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             useConfiguredInit: msg.useConfiguredInit,
             collisionDebug: msg.collisionDebug,
             navDebug: msg.navDebug,
+            skipDefaultStaticArchitectureMesh: msg.skipDefaultStaticArchitectureMesh,
             gameHost,
             onUiStateSnapshot: (slots) => {
               workerSelf.postMessage({ type: 'UI_STATE', slots }, [slots.buffer]);
