@@ -1175,8 +1175,8 @@ fn multi_faction_50k_target_registry() {
     assert!(st.los_rays_this_tick <= ai.budget.los_rays_per_tick);
     assert!(arena.high_water_mark_bytes() <= FRAME_ARENA_BYTES);
     assert_eq!(ai.rich.used_count(), 0);
-    for i in 0..40_000usize {
-        assert_eq!(ai.hot.rich_slot[i], NO_RICH_SLOT);
+    for &slot in &ai.hot.rich_slot[..40_000] {
+        assert_eq!(slot, NO_RICH_SLOT);
     }
 }
 
@@ -1537,8 +1537,7 @@ fn astar_theta_any_angle() {
     // Verify Theta* line-of-sight validity for every segment
     let p_cur = ground_xz(aosoa.entity_position(0), use_xy);
     let mut prev = p_cur;
-    for i in (r.astar_wp_cursor as usize)..(r.astar_wp_count as usize) {
-        let wp = r.astar_waypoints[i];
+    for &wp in &r.astar_waypoints[(r.astar_wp_cursor as usize)..(r.astar_wp_count as usize)] {
         assert!(
             nav.grid.grid_line_of_sight(prev[0], prev[1], wp[0], wp[1]),
             "Theta* segment {prev:?} -> {wp:?} crossed a wall!"

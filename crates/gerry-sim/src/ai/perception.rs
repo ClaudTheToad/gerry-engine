@@ -242,8 +242,7 @@ pub fn step_noise_events<F: FnMut(AiFlightRecord)>(
     let use_xy = scene.ground_axes()[1] == 1;
     let los_cap = budget.los_rays_per_tick;
 
-    for i in 0..process_cnt {
-        let ev = perception.noise_ring.events[i];
+    for &ev in &perception.noise_ring.events[..process_cnt] {
         let src_eye = eye_pos(ev.origin, use_xy);
         let ev_g = ground_coords(ev.origin, use_xy);
 

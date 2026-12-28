@@ -422,8 +422,8 @@ impl FactionRegistry {
     pub fn reset_in_place(&mut self) {
         self.hostile_masks.fill(0);
         self.ally_masks.fill(0);
-        for f in 0..AI_MAX_FACTIONS {
-            self.ally_masks[f] = 1u64 << f;
+        for (f, mask) in self.ally_masks.iter_mut().enumerate() {
+            *mask = 1u64 << f;
         }
         self.defined_faction_mask = 0;
         self.mask_ai_active.clear();

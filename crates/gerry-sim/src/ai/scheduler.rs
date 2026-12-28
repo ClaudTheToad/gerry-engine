@@ -677,8 +677,9 @@ pub fn emit_debug_draw(
             }
             if (mask & DEBUG_MASK_NAV_PATH) != 0 && r.astar_wp_count > 0 {
                 let mut prev = p;
-                for wi in (r.astar_wp_cursor as usize)..(r.astar_wp_count as usize) {
-                    let wp = r.astar_waypoints[wi];
+                let end = (r.astar_wp_count as usize).min(r.astar_waypoints.len());
+                let start = (r.astar_wp_cursor as usize).min(end);
+                for &wp in &r.astar_waypoints[start..end] {
                     let nxt = if use_xy {
                         [wp[0], wp[1], p[2]]
                     } else {
