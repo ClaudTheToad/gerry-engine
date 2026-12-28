@@ -25,6 +25,9 @@ pub fn generate_ts() -> String {
     let off_ns_cand = offset_of!(NavStats, hash_candidates);
     let off_ns_arena = offset_of!(NavStats, arena_peak_bytes);
     let off_ns_tick = offset_of!(NavStats, tick);
+    let off_ns_reserved = offset_of!(NavStats, _reserved);
+    let off_ns_ring_drop = off_ns_reserved + 4 * NAV_STATS_EXT_RING_OVERFLOW_DROPPED;
+    let off_ns_queue_drop = off_ns_reserved + 4 * NAV_STATS_EXT_CMD_QUEUE_DROPPED;
 
     format!(
         r#"
@@ -34,6 +37,16 @@ pub fn generate_ts() -> String {
 export const NAV_INFO_MAGIC = 0x{NAV_INFO_MAGIC:08x} as const;
 export const NAV_MAX_CELLS = {NAV_MAX_CELLS} as const;
 export const NAV_MAX_SLOTS = {NAV_MAX_SLOTS} as const;
+export const NAV_MAX_DYNAMIC_GOALS = {NAV_MAX_DYNAMIC_GOALS} as const;
+
+/** `NavInfo.flags` bit layout (bits 0..4 slot ready, 4..8 slot building, 8.. status). */
+export const NAV_INFO_FLAG_SLOT_READY_MASK = 0x{NAV_INFO_FLAG_SLOT_READY_MASK:08x} as const;
+export const NAV_INFO_FLAG_SLOT_BUILDING_SHIFT = {NAV_INFO_FLAG_SLOT_BUILDING_SHIFT} as const;
+export const NAV_INFO_FLAG_SLOT_BUILDING_MASK = 0x{NAV_INFO_FLAG_SLOT_BUILDING_MASK:08x} as const;
+export const NAV_INFO_FLAG_RING_OVERFLOW = 0x{NAV_INFO_FLAG_RING_OVERFLOW:08x} as const;
+export const NAV_INFO_FLAG_UNREACHABLE_GOAL = 0x{NAV_INFO_FLAG_UNREACHABLE_GOAL:08x} as const;
+export const NAV_INFO_FLAG_QUEUE_DROPPED = 0x{NAV_INFO_FLAG_QUEUE_DROPPED:08x} as const;
+export const NAV_INFO_FLAG_TILED_CACHE = 0x{NAV_INFO_FLAG_TILED_CACHE:08x} as const;
 
 export const NAV_DIR_E = {NAV_DIR_E} as const;
 export const NAV_DIR_SE = {NAV_DIR_SE} as const;
@@ -91,6 +104,12 @@ export const NAV_STATS_BYTE_OFFSETS = {{
   hashCandidates: {off_ns_cand},
   arenaPeakBytes: {off_ns_arena},
   tick: {off_ns_tick},
+}} as const;
+
+/** `NavStats._reserved` extension telemetry words (`NavTelemetryExt`). */
+export const NAV_STATS_EXT_BYTE_OFFSETS = {{
+  ringOverflowDropped: {off_ns_ring_drop},
+  cmdQueueDropped: {off_ns_queue_drop},
 }} as const;
 "#
     )

@@ -1337,6 +1337,358 @@ impl StaticScene {
         self.gain_q8[shape_idx]
     }
 
+    // ========================================================================
+    // Fast Generic Static Raycasts (AI line-of-sight, hitscan, cover probes)
+    // ========================================================================
+    //
+    // Unlike `cast_acoustic_ray_with_thickness`, these queries:
+    // - filter on caller-provided `GCOL_SHAPE_FLAG_*` bits (`flags_mask`, typically `PHYS`) instead of
+    //   the acoustic flag / `gain_q8`, honouring runtime group toggles (`is_shape_enabled`);
+    // - skip sensors unless `flags_mask` explicitly contains `GCOL_SHAPE_FLAG_SENSOR`;
+    // - skip every shape whose `group_id == exclude_group` (when `exclude_group != 0`);
+    // - perform zero material / thickness math and zero heap allocations.
+    //
+    // Time of impact is expressed in units of `dir` (`hit = origin + dir * toi`), so callers should
+    // pass a unit-length `dir_norm` to get meters. Rays starting inside a solid shape report `toi = 0`.
+
+    /// Returns `true` iff shape `idx` participates in generic static ray queries.
+    #[inline(always)]
+    fn ray_filter_accepts(&self, idx: usize, flags_mask: u16, exclude_group: u16) -> bool {
+        let Some(shape) = self.data.shapes.get(idx) else {
+            return false;
+        };
+        if (shape.flags & flags_mask) == 0 {
+            return false;
+        }
+        if (flags_mask & GCOL_SHAPE_FLAG_SENSOR) == 0 && (shape.flags & GCOL_SHAPE_FLAG_SENSOR) != 0
+        {
+            return false;
+        }
+        if exclude_group != 0 && shape.group_id == exclude_group {
+            return false;
+        }
+        self.is_shape_enabled(idx)
+    }
+
+    /// Exact ray vs. leaf geometry test (`LeafGeom::{Aabb, Obb, Shape}`) returning the entry `toi`
+    /// in `[0, max_toi]` (3D build).
+    #[cfg(feature = "dim3")]
+    #[inline]
+    fn test_shape_ray(
+        &self,
+        idx: usize,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_toi: f32,
+    ) -> Option<f32> {
+        let shape = self.data.shapes.get(idx)?;
+        match &shape.geom {
+            LeafGeom::Aabb { min, max, .. } => {
+                ray_intersect_aabb_3d(origin, dir, *min, *max, max_toi)
+            }
+            LeafGeom::Obb {
+                center,
+                half_extents,
+                inv_rot,
+                ..
+            } => {
+                let rel = glam::Vec3::new(
+                    origin[0] - center[0],
+                    origin[1] - center[1],
+                    origin[2] - center[2],
+                );
+                let ls_orig = (*inv_rot * rel).to_array();
+                let ls_dir = (*inv_rot * glam::Vec3::from_array(dir)).to_array();
+                let min = [-half_extents[0], -half_extents[1], -half_extents[2]];
+                let max = [half_extents[0], half_extents[1], half_extents[2]];
+                ray_intersect_aabb_3d(ls_orig, ls_dir, min, max, max_toi)
+            }
+            LeafGeom::Shape(shared) => {
+                let ray = Ray::new(
+                    Vector::new(origin[0], origin[1], origin[2]),
+                    Vector::new(dir[0], dir[1], dir[2]),
+                );
+                shared.cast_local_ray(&ray, max_toi, true)
+            }
+        }
+    }
+
+    /// Exact ray vs. leaf geometry test (2D build): legacy 3D-authored arenas test the conservative
+    /// world AABB with a full 3D slab; authored `DIM2` scenes test the exact XY geometry (the `z`
+    /// component of `dir` is ignored; a ray with zero XY motion degenerates to a containment test).
+    #[cfg(all(feature = "dim2", not(feature = "dim3")))]
+    #[inline]
+    fn test_shape_ray(
+        &self,
+        idx: usize,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_toi: f32,
+    ) -> Option<f32> {
+        let shape = self.data.shapes.get(idx)?;
+        if !self.data.is_dim2_scene {
+            return ray_intersect_aabb_3d(origin, dir, shape.aabb_min, shape.aabb_max, max_toi);
+        }
+        match &shape.geom {
+            LeafGeom::Aabb { min, max, .. } => ray_intersect_aabb_interval_2d(
+                [origin[0], origin[1]],
+                [dir[0], dir[1]],
+                [min[0], min[1]],
+                [max[0], max[1]],
+                max_toi,
+            )
+            .map(|(t0, _)| t0),
+            LeafGeom::Obb {
+                center,
+                half_extents,
+                cos_a,
+                sin_a,
+                ..
+            } => {
+                let rx = origin[0] - center[0];
+                let ry = origin[1] - center[1];
+                let lx = rx * *cos_a + ry * *sin_a;
+                let ly = -rx * *sin_a + ry * *cos_a;
+                let ldx = dir[0] * *cos_a + dir[1] * *sin_a;
+                let ldy = -dir[0] * *sin_a + dir[1] * *cos_a;
+                ray_intersect_aabb_interval_2d(
+                    [lx, ly],
+                    [ldx, ldy],
+                    [-half_extents[0], -half_extents[1]],
+                    [half_extents[0], half_extents[1]],
+                    max_toi,
+                )
+                .map(|(t0, _)| t0)
+            }
+            LeafGeom::Shape(shared) => {
+                let pt = Vector::new(origin[0], origin[1]);
+                if dir[0] * dir[0] + dir[1] * dir[1] <= 1.0e-12 {
+                    return shared.contains_local_point(pt).then_some(0.0);
+                }
+                let ray = Ray::new(pt, Vector::new(dir[0], dir[1]));
+                shared.cast_local_ray(&ray, max_toi, true)
+            }
+        }
+    }
+
+    /// Validates generic raycast inputs (finite origin/dir, non-degenerate dir, finite `max_dist > 0`).
+    #[inline(always)]
+    fn ray_inputs_valid(origin: [f32; 3], dir: [f32; 3], max_dist: f32) -> bool {
+        let finite = origin.iter().chain(dir.iter()).all(|v| v.is_finite());
+        let dir_len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+        finite && dir_len_sq > 1.0e-12 && max_dist.is_finite() && max_dist > 0.0
+    }
+
+    /// Leaf callback shared by closest / any-hit traversals. In any-hit mode every accepted hit is
+    /// reported as `toi = 0`, which collapses the BVH best-first bound to `0` and prunes every
+    /// remaining node (`aabb_cost < 0` is never true) for an O(first-hit) early-out.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn leaf_ray_hit(
+        &self,
+        leaf_id: u32,
+        best: f32,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        flags_mask: u16,
+        exclude_group: u16,
+        any_hit: bool,
+    ) -> Option<f32> {
+        let idx = leaf_id as usize;
+        if !self.ray_filter_accepts(idx, flags_mask, exclude_group) {
+            return None;
+        }
+        let toi = self.test_shape_ray(idx, origin, dir, best)?;
+        Some(if any_hit { 0.0 } else { toi })
+    }
+
+    /// Point-query fallback used when a 2D-build ray has no motion in the BVH plane: scans every
+    /// leaf overlapping the projected origin and keeps the smallest exact `toi` (ties -> lower index).
+    #[cfg(all(feature = "dim2", not(feature = "dim3")))]
+    #[allow(clippy::too_many_arguments)]
+    fn raycast_point_fallback(
+        &self,
+        pt: Vector,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        flags_mask: u16,
+        exclude_group: u16,
+        any_hit: bool,
+    ) -> Option<(u32, f32)> {
+        let query = Aabb::new(pt, pt);
+        let mut best: Option<(u32, f32)> = None;
+        for leaf_id in self.data.bvh.intersect_aabb(&query) {
+            let idx = leaf_id as usize;
+            if !self.ray_filter_accepts(idx, flags_mask, exclude_group) {
+                continue;
+            }
+            let bound = best.map_or(max_dist, |(_, t)| t);
+            if let Some(toi) = self.test_shape_ray(idx, origin, dir, bound) {
+                if any_hit {
+                    return Some((leaf_id, 0.0));
+                }
+                let better = match best {
+                    None => true,
+                    Some((bl, bt)) => toi < bt || (toi == bt && leaf_id < bl),
+                };
+                if better {
+                    best = Some((leaf_id, toi));
+                }
+            }
+        }
+        best
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn raycast_impl(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        flags_mask: u16,
+        exclude_group: u16,
+        any_hit: bool,
+    ) -> Option<(u32, f32)> {
+        if flags_mask == 0
+            || self.data.shapes.is_empty()
+            || !Self::ray_inputs_valid(origin, dir, max_dist)
+        {
+            return None;
+        }
+
+        #[cfg(feature = "dim3")]
+        {
+            let ray = Ray::new(
+                Vector::new(origin[0], origin[1], origin[2]),
+                Vector::new(dir[0], dir[1], dir[2]),
+            );
+            self.data.bvh.cast_ray(&ray, max_dist, |leaf_id, best| {
+                self.leaf_ray_hit(
+                    leaf_id,
+                    best,
+                    origin,
+                    dir,
+                    flags_mask,
+                    exclude_group,
+                    any_hit,
+                )
+            })
+        }
+
+        #[cfg(all(feature = "dim2", not(feature = "dim3")))]
+        {
+            // The 2D BVH is built over `(x, y)` for authored DIM2 scenes and `(x, z)` for legacy
+            // 3D-authored arenas. Projecting the (unnormalized) direction keeps the exact same
+            // `toi` parametrization as the 3D ray, so `max_dist` and leaf tois stay consistent.
+            let [u, v] = if self.data.is_dim2_scene {
+                [0usize, 1usize]
+            } else {
+                [0usize, 2usize]
+            };
+            let du = dir[u];
+            let dv = dir[v];
+            if du * du + dv * dv <= 1.0e-12 {
+                return self.raycast_point_fallback(
+                    Vector::new(origin[u], origin[v]),
+                    origin,
+                    dir,
+                    max_dist,
+                    flags_mask,
+                    exclude_group,
+                    any_hit,
+                );
+            }
+            let ray = Ray::new(Vector::new(origin[u], origin[v]), Vector::new(du, dv));
+            self.data.bvh.cast_ray(&ray, max_dist, |leaf_id, best| {
+                self.leaf_ray_hit(
+                    leaf_id,
+                    best,
+                    origin,
+                    dir,
+                    flags_mask,
+                    exclude_group,
+                    any_hit,
+                )
+            })
+        }
+    }
+
+    /// Closest static hit along `origin + dir_norm * t`, `t in [0, max_dist)`, over enabled shapes
+    /// matching `flags_mask` (excluding `exclude_group` when non-zero). Returns `(shape_index, toi)`.
+    ///
+    /// Returns `None` for non-finite inputs, a zero-length `dir_norm`, non-finite / non-positive
+    /// `max_dist`, or `flags_mask == 0`.
+    #[inline]
+    pub fn raycast_closest(
+        &self,
+        origin: [f32; 3],
+        dir_norm: [f32; 3],
+        max_dist: f32,
+        flags_mask: u16,
+        exclude_group: u16,
+    ) -> Option<(u32, f32)> {
+        self.raycast_impl(origin, dir_norm, max_dist, flags_mask, exclude_group, false)
+    }
+
+    /// Fast boolean any-hit query with best-first BVH early-out on the first accepted hit.
+    /// Always equals `self.raycast_closest(..).is_some()` for identical arguments.
+    #[inline]
+    pub fn raycast_any(
+        &self,
+        origin: [f32; 3],
+        dir_norm: [f32; 3],
+        max_dist: f32,
+        flags_mask: u16,
+        exclude_group: u16,
+    ) -> bool {
+        self.raycast_impl(origin, dir_norm, max_dist, flags_mask, exclude_group, true)
+            .is_some()
+    }
+
+    /// Returns `true` iff the segment `a -> b` is blocked by an enabled static shape matching
+    /// `flags_mask` (excluding `exclude_group` when non-zero).
+    ///
+    /// Guards: non-finite endpoints are conservatively reported as **blocked**; coincident /
+    /// degenerate segments (`|b - a| <= 1e-4 m`) are reported as **not blocked**.
+    #[inline]
+    pub fn segment_blocked(
+        &self,
+        a: [f32; 3],
+        b: [f32; 3],
+        flags_mask: u16,
+        exclude_group: u16,
+    ) -> bool {
+        if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
+            return true;
+        }
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if !dist_sq.is_finite() {
+            return true;
+        }
+        if dist_sq <= 1.0e-8 {
+            return false;
+        }
+        let dist = dist_sq.sqrt();
+        let inv = 1.0 / dist;
+        self.raycast_any(
+            a,
+            [d[0] * inv, d[1] * inv, d[2] * inv],
+            dist,
+            flags_mask,
+            exclude_group,
+        )
+    }
+
+    /// Physical line of sight between `a` and `b` (`!segment_blocked(a, b, PHYS, 0)`), honouring
+    /// toggled door groups. Non-finite endpoints never have line of sight.
+    #[inline]
+    pub fn has_line_of_sight(&self, a: [f32; 3], b: [f32; 3]) -> bool {
+        !self.segment_blocked(a, b, GCOL_SHAPE_FLAG_PHYS, 0)
+    }
+
     /// Toggles physics `enabled` and acoustic `gain_q8` for all shapes in `group_id != 0`,
     /// bumping `epoch` and accumulating affected AABBs into `dirty_aabb`.
     /// Returns `true` if any shape's physics `enabled` state changed.

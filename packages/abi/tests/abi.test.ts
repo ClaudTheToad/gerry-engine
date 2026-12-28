@@ -270,6 +270,51 @@ import {
   supportsWasmSimd128,
   unpackAudioBusId,
   unpackAudioPriorityTier,
+  AI_ABI_VERSION,
+  AI_BUDGET_CONFIG_ALIGN,
+  AI_BUDGET_CONFIG_BYTES,
+  AI_BUDGET_CONFIG_BYTE_OFFSETS,
+  AI_BUDGET_PRESETS,
+  AI_COMMAND_BYTE_OFFSETS,
+  AI_DEBUG_MAGIC,
+  AI_FLIGHT_RECORD_BYTES,
+  AI_FLIGHT_RECORD_BYTE_OFFSETS,
+  AI_INFO_BYTES,
+  AI_INFO_BYTE_OFFSETS,
+  AI_INFO_MAGIC,
+  AI_MAX_ARCHETYPES,
+  AI_MAX_FACTIONS,
+  AI_STATS_BYTES,
+  AI_STATS_BYTE_OFFSETS,
+  AiBrainKind,
+  AiLodTier,
+  AiQualityTier,
+  COHORT_AI_FACTION_MASK,
+  COHORT_ARCHETYPE_AI_WORD_BYTE_OFFSET,
+  DEBUG_DRAW_BUFFER_BYTES,
+  DEBUG_DRAW_BUFFER_HEADER_BYTES,
+  DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS,
+  DEBUG_DRAW_MAX_PRIMITIVES,
+  DEBUG_DRAW_PRIMITIVE_ALIGN,
+  DEBUG_DRAW_PRIMITIVE_BYTES,
+  DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS,
+  DEBUG_MASK_ALL,
+  GAME_EVENT_RANGE_AI_MAX,
+  GAME_EVENT_RANGE_AI_MIN,
+  GAME_OP_RANGE_AI_MAX,
+  GAME_OP_RANGE_AI_MIN,
+  NAV_INFO_FLAG_QUEUE_DROPPED,
+  NAV_INFO_FLAG_RING_OVERFLOW,
+  NAV_INFO_FLAG_SLOT_BUILDING_MASK,
+  NAV_INFO_FLAG_SLOT_READY_MASK,
+  NAV_INFO_FLAG_TILED_CACHE,
+  NAV_INFO_FLAG_UNREACHABLE_GOAL,
+  NAV_MAX_DYNAMIC_GOALS,
+  NAV_STATS_EXT_BYTE_OFFSETS,
+  WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS,
+  WORLD_FLAG_AI_ENABLED,
+  packAiAgentWord,
+  packCohortAiWord,
 } from '../src/index';
 
 describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', () => {
@@ -578,6 +623,8 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       Nav: 4,
       Slice: 5,
       Hero: 6,
+      Ai: 7,
+      DebugDraw: 8,
     });
     expect(SIM_FEATURE_TABLE_MAX_ENTRIES).toBe(16);
     expect(SIM_FEATURE_TABLE_ENTRY_BYTES).toBe(16);
@@ -1014,5 +1061,153 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       flags: 56,
       enemiesAlive: 60,
     });
+  });
+
+  it('matches v0.2 additive AI director / debug-draw / nav telemetry ABI (no struct resize)', () => {
+    expect(GERRY_ABI_VERSION).toBe(0x0002_0000);
+    expect(AI_ABI_VERSION).toBe(0x0001_0000);
+    expect(AI_INFO_MAGIC).toBe(0x3149_4941);
+    expect(AI_DEBUG_MAGIC).toBe(0x3147_4244);
+    expect(WORLD_FLAG_AI_ENABLED).toBe(0x0000_0040);
+    expect(AiQualityTier).toEqual({ Auto: 0, Mobile: 1, Balanced: 2, Desktop: 3, Ultra: 4 });
+    expect(AiBrainKind).toEqual({ None: 0, CrowdFsm: 1, Fsm: 2, Utility: 3, BehaviorTree: 4 });
+    expect(AiLodTier).toEqual({ Full: 0, Reduced: 1, Crowd: 2, Dormant: 3 });
+    expect([AI_MAX_FACTIONS, AI_MAX_ARCHETYPES]).toEqual([64, 64]);
+
+    // Domain ranges: NAV block unchanged (128..191) with nested AI sub-range; AI events 160..191.
+    expect([GAME_OP_RANGE_NAV_MIN, GAME_OP_RANGE_NAV_MAX]).toEqual([128, 191]);
+    expect([GAME_OP_RANGE_AI_MIN, GAME_OP_RANGE_AI_MAX]).toEqual([136, 159]);
+    expect([GAME_EVENT_RANGE_AI_MIN, GAME_EVENT_RANGE_AI_MAX]).toEqual([160, 191]);
+    expect(GameOpcode.SetAnimClip).toBe(14);
+    expect([
+      GameOpcode.AiConfigure,
+      GameOpcode.AiAgentSet,
+      GameOpcode.AiAgentRemove,
+      GameOpcode.AiFactionRelation,
+      GameOpcode.AiSetTarget,
+      GameOpcode.AiMarkTargetable,
+      GameOpcode.AiEmitNoise,
+      GameOpcode.AiTacticalQuery,
+      GameOpcode.AiSetDebugMask,
+      GameOpcode.AiDefSet,
+      GameOpcode.AiSetLodTier,
+    ]).toEqual([136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146]);
+    expect([
+      GameEventKind.AiTargetAcquired,
+      GameEventKind.AiTargetLost,
+      GameEventKind.AiStateChanged,
+      GameEventKind.AiAttackStarted,
+      GameEventKind.AiDamaged,
+      GameEventKind.AiKilled,
+      GameEventKind.AiNoiseHeard,
+      GameEventKind.AiTacticalResult,
+    ]).toEqual([160, 161, 162, 163, 164, 165, 166, 167]);
+    expect(AI_COMMAND_BYTE_OFFSETS).toEqual({ pos: 8, scalar: 20, arg0: 24, arg1: 28 });
+
+    // Existing struct sizes stay byte-identical; AI overrides live in reserved words.
+    expect(WORLD_CONFIG_BYTES).toBe(128);
+    expect(COHORT_ARCHETYPE_BYTES).toBe(16);
+    expect(NAV_INFO_BYTES).toBe(48);
+    expect(NAV_STATS_BYTES).toBe(48);
+    expect(GAME_COMMAND_BYTES).toBe(32);
+    expect(GAME_EVENT_BYTES).toBe(32);
+    expect(WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS).toEqual({
+      qualityTier: 96,
+      aiThinkPerTick: 100,
+      losRaysPerTick: 104,
+      navSliceCells: 108,
+      astarExpansionsPerTick: 112,
+      avoidMaxNear: 116,
+      aiMaxAgents: 120,
+      aiDebugMask: 124,
+    });
+    expect(COHORT_ARCHETYPE_AI_WORD_BYTE_OFFSET).toBe(12);
+    const cohortWord = packCohortAiWord(0x07, AiBrainKind.Utility, 63, 42, AiLodTier.Crowd);
+    expect((cohortWord & COHORT_AI_FACTION_MASK) >>> 16).toBe(63);
+    expect(cohortWord >>> 30).toBe(AiLodTier.Crowd);
+    expect(packAiAgentWord(AiBrainKind.BehaviorTree, 17, AiLodTier.Reduced, 0x02)).toBe(
+      (4 | (17 << 8) | (1 << 16) | (2 << 24)) >>> 0,
+    );
+
+    expect(AI_BUDGET_CONFIG_BYTES).toBe(64);
+    expect(AI_BUDGET_CONFIG_ALIGN).toBe(16);
+    expect(AI_BUDGET_CONFIG_BYTE_OFFSETS).toEqual({
+      qualityTier: 0,
+      losRaysPerTick: 4,
+      aiThinkPerTick: 8,
+      astarExpansionsPerTick: 12,
+      navSliceCells: 16,
+      avoidMaxNear: 20,
+      avoidKCand: 24,
+      maxAgents: 28,
+      noiseEventsPerTick: 32,
+      attackTokens: 36,
+      lodFullRadiusM: 40,
+      lodReducedRadiusM: 44,
+      lodCrowdRadiusM: 48,
+      lodPeriodTicks: 52,
+      debugMask: 56,
+    });
+    expect(AI_BUDGET_PRESETS.Mobile.qualityTier).toBe(AiQualityTier.Mobile);
+    expect(AI_BUDGET_PRESETS.Ultra.qualityTier).toBe(AiQualityTier.Ultra);
+    expect(AI_BUDGET_PRESETS.Mobile.losRaysPerTick).toBeLessThan(
+      AI_BUDGET_PRESETS.Ultra.losRaysPerTick,
+    );
+    expect(AI_BUDGET_PRESETS.Ultra.maxAgents).toBe(51_200);
+
+    expect(AI_STATS_BYTES).toBe(64);
+    expect(AI_STATS_BYTE_OFFSETS.lodCounts).toBe(32);
+    expect(AI_STATS_BYTE_OFFSETS.flightRecordCursor).toBe(48);
+    expect(AI_INFO_BYTES).toBe(160);
+    expect(AI_INFO_BYTE_OFFSETS.budget).toBe(32);
+    expect(AI_INFO_BYTE_OFFSETS.stats).toBe(96);
+
+    expect(DEBUG_DRAW_MAX_PRIMITIVES).toBe(4096);
+    expect(DEBUG_MASK_ALL).toBe(0x7ff);
+    expect(DEBUG_DRAW_PRIMITIVE_BYTES).toBe(32);
+    expect(DEBUG_DRAW_PRIMITIVE_ALIGN).toBe(16);
+    expect(DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS).toEqual({
+      kind: 0,
+      flags: 1,
+      category: 2,
+      colorRgba8: 4,
+      p0: 8,
+      p1: 20,
+    });
+    expect(DEBUG_DRAW_BUFFER_HEADER_BYTES).toBe(64);
+    expect(DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS).toEqual({
+      magic: 0,
+      version: 4,
+      capacity: 8,
+      count: 12,
+      dropped: 16,
+      categoryMask: 20,
+      frameEpoch: 24,
+      tick: 28,
+    });
+    expect(DEBUG_DRAW_BUFFER_BYTES).toBe(64 + 4096 * 32);
+    expect(AI_FLIGHT_RECORD_BYTES).toBe(32);
+    expect(AI_FLIGHT_RECORD_BYTE_OFFSETS).toEqual({
+      tick: 0,
+      entity: 4,
+      kind: 8,
+      brainKind: 9,
+      fromState: 10,
+      toState: 11,
+      target: 12,
+      pos: 16,
+      value: 28,
+    });
+
+    expect(NAV_MAX_DYNAMIC_GOALS).toBe(32);
+    expect([
+      NAV_INFO_FLAG_SLOT_READY_MASK,
+      NAV_INFO_FLAG_SLOT_BUILDING_MASK,
+      NAV_INFO_FLAG_RING_OVERFLOW,
+      NAV_INFO_FLAG_UNREACHABLE_GOAL,
+      NAV_INFO_FLAG_QUEUE_DROPPED,
+      NAV_INFO_FLAG_TILED_CACHE,
+    ]).toEqual([0x0f, 0xf0, 0x100, 0x200, 0x400, 0x800]);
+    expect(NAV_STATS_EXT_BYTE_OFFSETS).toEqual({ ringOverflowDropped: 40, cmdQueueDropped: 44 });
   });
 });

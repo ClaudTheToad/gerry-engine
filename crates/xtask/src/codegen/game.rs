@@ -112,6 +112,17 @@ pub fn generate_ts() -> String {
     let off_ca_mesh = offset_of!(CohortArchetype, mesh_id);
     let off_ca_mat = offset_of!(CohortArchetype, material_id);
     let off_ca_flags = offset_of!(CohortArchetype, flags);
+    let off_ca_ai_word = offset_of!(CohortArchetype, _reserved);
+
+    let off_wc_reserved = offset_of!(WorldConfig, _reserved);
+    let off_wc_ai_tier = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_AI_QUALITY_TIER;
+    let off_wc_ai_think = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_AI_THINK_PER_TICK;
+    let off_wc_ai_los = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_LOS_RAYS_PER_TICK;
+    let off_wc_ai_slice = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_NAV_SLICE_CELLS;
+    let off_wc_ai_astar = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_ASTAR_EXPANSIONS_PER_TICK;
+    let off_wc_ai_near = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_AVOID_MAX_NEAR;
+    let off_wc_ai_agents = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_AI_MAX_AGENTS;
+    let off_wc_ai_debug = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_AI_DEBUG_MASK;
 
     let wt_size = size_of::<WorldBuildTables>();
     let wt_align = align_of::<WorldBuildTables>();
@@ -150,6 +161,7 @@ export const WORLD_FLAG_BUILTIN_FIRE = 0x{WORLD_FLAG_BUILTIN_FIRE:08x} as const;
 export const WORLD_FLAG_BUILTIN_SLICE = 0x{WORLD_FLAG_BUILTIN_SLICE:08x} as const;
 export const WORLD_FLAG_BUILTIN_HORDE = 0x{WORLD_FLAG_BUILTIN_HORDE:08x} as const;
 export const WORLD_FLAG_NAV_ENABLED = 0x{WORLD_FLAG_NAV_ENABLED:08x} as const;
+export const WORLD_FLAG_AI_ENABLED = 0x{WORLD_FLAG_AI_ENABLED:08x} as const;
 
 export const SPAWN_FLAG_RENDERABLE = 0x{SPAWN_FLAG_RENDERABLE:04x} as const;
 export const SPAWN_FLAG_COLLISION_EVENTS = 0x{SPAWN_FLAG_COLLISION_EVENTS:04x} as const;
@@ -166,12 +178,46 @@ export const DynamicShapeKind = {{
 export const COHORT_FLAG_ANIMATED = 0x{COHORT_FLAG_ANIMATED:08x} as const;
 export const COHORT_FLAG_NO_SHADOW = 0x{COHORT_FLAG_NO_SHADOW:08x} as const;
 
+/** `CohortArchetype._reserved` AI binding word layout (`0` = no AI binding). */
+export const COHORT_AI_FLAG_ENABLED = 0x{COHORT_AI_FLAG_ENABLED:08x} as const;
+export const COHORT_AI_FLAG_TARGETABLE = 0x{COHORT_AI_FLAG_TARGETABLE:08x} as const;
+export const COHORT_AI_FLAG_NAV = 0x{COHORT_AI_FLAG_NAV:08x} as const;
+export const COHORT_AI_BRAIN_SHIFT = {COHORT_AI_BRAIN_SHIFT} as const;
+export const COHORT_AI_BRAIN_MASK = 0x{COHORT_AI_BRAIN_MASK:08x} as const;
+export const COHORT_AI_FACTION_SHIFT = {COHORT_AI_FACTION_SHIFT} as const;
+export const COHORT_AI_FACTION_MASK = 0x{COHORT_AI_FACTION_MASK:08x} as const;
+export const COHORT_AI_ARCHETYPE_SHIFT = {COHORT_AI_ARCHETYPE_SHIFT} as const;
+export const COHORT_AI_ARCHETYPE_MASK = 0x{COHORT_AI_ARCHETYPE_MASK:08x} as const;
+export const COHORT_AI_LOD_SHIFT = {COHORT_AI_LOD_SHIFT} as const;
+export const COHORT_AI_LOD_MASK = 0x{COHORT_AI_LOD_MASK:08x} as const;
+export const COHORT_ARCHETYPE_AI_WORD_BYTE_OFFSET = {off_ca_ai_word} as const;
+
+/** Packs a `CohortArchetype._reserved` AI binding word (mirrors Rust `pack_cohort_ai_word`). */
+export function packCohortAiWord(
+  flags: number,
+  brain: number,
+  faction: number,
+  archetype: number,
+  lod: number,
+): number {{
+  return (
+    ((flags & 0xff) |
+      ((brain << COHORT_AI_BRAIN_SHIFT) & COHORT_AI_BRAIN_MASK) |
+      ((faction << COHORT_AI_FACTION_SHIFT) & COHORT_AI_FACTION_MASK) |
+      ((archetype << COHORT_AI_ARCHETYPE_SHIFT) & COHORT_AI_ARCHETYPE_MASK) |
+      ((lod << COHORT_AI_LOD_SHIFT) & COHORT_AI_LOD_MASK)) >>>
+    0
+  );
+}}
+
 export const GAME_OP_RANGE_API_MIN = {GAME_OP_RANGE_API_MIN} as const;
 export const GAME_OP_RANGE_API_MAX = {GAME_OP_RANGE_API_MAX} as const;
 export const GAME_OP_RANGE_SLICE_MIN = {GAME_OP_RANGE_SLICE_MIN} as const;
 export const GAME_OP_RANGE_SLICE_MAX = {GAME_OP_RANGE_SLICE_MAX} as const;
 export const GAME_OP_RANGE_NAV_MIN = {GAME_OP_RANGE_NAV_MIN} as const;
 export const GAME_OP_RANGE_NAV_MAX = {GAME_OP_RANGE_NAV_MAX} as const;
+export const GAME_OP_RANGE_AI_MIN = {GAME_OP_RANGE_AI_MIN} as const;
+export const GAME_OP_RANGE_AI_MAX = {GAME_OP_RANGE_AI_MAX} as const;
 export const GAME_OP_RANGE_SCENE_MIN = {GAME_OP_RANGE_SCENE_MIN} as const;
 export const GAME_OP_RANGE_SCENE_MAX = {GAME_OP_RANGE_SCENE_MAX} as const;
 
@@ -190,6 +236,7 @@ export const GameOpcode = {{
   SetCameraMode: {GAME_OP_SET_CAMERA_MODE},
   SetEntityFlags: {GAME_OP_SET_ENTITY_FLAGS},
   SetGravity: {GAME_OP_SET_GRAVITY},
+  SetAnimClip: {GAME_OP_SET_ANIM_CLIP},
   SliceBreachDoor: {GAME_OP_SLICE_BREACH_DOOR},
   SliceRestart: {GAME_OP_SLICE_RESTART},
   NavConfigure: {GAME_OP_NAV_CONFIGURE},
@@ -200,6 +247,17 @@ export const GameOpcode = {{
   NavStampCircle: {GAME_OP_NAV_STAMP_CIRCLE},
   NavUnstamp: {GAME_OP_NAV_UNSTAMP},
   NavSetAvoidance: {GAME_OP_NAV_SET_AVOIDANCE},
+  AiConfigure: {GAME_OP_AI_CONFIGURE},
+  AiAgentSet: {GAME_OP_AI_AGENT_SET},
+  AiAgentRemove: {GAME_OP_AI_AGENT_REMOVE},
+  AiFactionRelation: {GAME_OP_AI_FACTION_RELATION},
+  AiSetTarget: {GAME_OP_AI_SET_TARGET},
+  AiMarkTargetable: {GAME_OP_AI_MARK_TARGETABLE},
+  AiEmitNoise: {GAME_OP_AI_EMIT_NOISE},
+  AiTacticalQuery: {GAME_OP_AI_TACTICAL_QUERY},
+  AiSetDebugMask: {GAME_OP_AI_SET_DEBUG_MASK},
+  AiDefSet: {GAME_OP_AI_DEF_SET},
+  AiSetLodTier: {GAME_OP_AI_SET_LOD_TIER},
   SceneGroupSet: {GAME_OP_SCENE_GROUP_SET},
 }} as const;
 
@@ -209,6 +267,8 @@ export const GAME_EVENT_RANGE_SLICE_MIN = {GAME_EVENT_RANGE_SLICE_MIN} as const;
 export const GAME_EVENT_RANGE_SLICE_MAX = {GAME_EVENT_RANGE_SLICE_MAX} as const;
 export const GAME_EVENT_RANGE_ANIM_MIN = {GAME_EVENT_RANGE_ANIM_MIN} as const;
 export const GAME_EVENT_RANGE_ANIM_MAX = {GAME_EVENT_RANGE_ANIM_MAX} as const;
+export const GAME_EVENT_RANGE_AI_MIN = {GAME_EVENT_RANGE_AI_MIN} as const;
+export const GAME_EVENT_RANGE_AI_MAX = {GAME_EVENT_RANGE_AI_MAX} as const;
 
 export const GameEventKind = {{
   None: {GAME_EVENT_NONE},
@@ -226,6 +286,14 @@ export const GameEventKind = {{
   SliceLose: {GAME_EVENT_SLICE_LOSE},
   SliceSoundCaption: {GAME_EVENT_SLICE_SOUND_CAPTION},
   AnimClipMarker: {GAME_EVENT_ANIM_CLIP_MARKER},
+  AiTargetAcquired: {GAME_EVENT_AI_TARGET_ACQUIRED},
+  AiTargetLost: {GAME_EVENT_AI_TARGET_LOST},
+  AiStateChanged: {GAME_EVENT_AI_STATE_CHANGED},
+  AiAttackStarted: {GAME_EVENT_AI_ATTACK_STARTED},
+  AiDamaged: {GAME_EVENT_AI_DAMAGED},
+  AiKilled: {GAME_EVENT_AI_KILLED},
+  AiNoiseHeard: {GAME_EVENT_AI_NOISE_HEARD},
+  AiTacticalResult: {GAME_EVENT_AI_TACTICAL_RESULT},
 }} as const;
 
 export const GAME_COMMAND_BYTES = {cmd_size} as const;
@@ -330,6 +398,18 @@ export const WORLD_CONFIG_BYTE_OFFSETS = {{
   sceneHashHi: {off_wc_hash_hi},
   animCohortCount: {off_wc_anim_cnt},
   animChunkBase: {off_wc_anim_base},
+}} as const;
+
+/** `WorldConfig._reserved` deterministic AI/nav work-unit budget override words (`0` = preset). */
+export const WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS = {{
+  qualityTier: {off_wc_ai_tier},
+  aiThinkPerTick: {off_wc_ai_think},
+  losRaysPerTick: {off_wc_ai_los},
+  navSliceCells: {off_wc_ai_slice},
+  astarExpansionsPerTick: {off_wc_ai_astar},
+  avoidMaxNear: {off_wc_ai_near},
+  aiMaxAgents: {off_wc_ai_agents},
+  aiDebugMask: {off_wc_ai_debug},
 }} as const;
 
 export const DYNAMIC_SHAPE_SPEC_BYTES = {ds_size} as const;

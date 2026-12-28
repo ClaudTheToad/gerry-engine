@@ -38,6 +38,19 @@ pub const WORLD_FLAG_BUILTIN_FIRE: u32 = 1 << 2;
 pub const WORLD_FLAG_BUILTIN_SLICE: u32 = 1 << 3;
 pub const WORLD_FLAG_BUILTIN_HORDE: u32 = 1 << 4;
 pub const WORLD_FLAG_NAV_ENABLED: u32 = 1 << 5;
+/// Enables the heap-allocated AI director (`AiWorld`, `FEATURE_AI`) on `sim_init_configured()`.
+pub const WORLD_FLAG_AI_ENABLED: u32 = 1 << 6;
+
+// `WorldConfig::_reserved` word indices carrying deterministic AI/nav work-unit budget overrides
+// (`0` = use the quality-tier preset value). Byte offset = `96 + 4 * index`.
+pub const WORLD_CONFIG_RESERVED_AI_QUALITY_TIER: usize = 0;
+pub const WORLD_CONFIG_RESERVED_AI_THINK_PER_TICK: usize = 1;
+pub const WORLD_CONFIG_RESERVED_LOS_RAYS_PER_TICK: usize = 2;
+pub const WORLD_CONFIG_RESERVED_NAV_SLICE_CELLS: usize = 3;
+pub const WORLD_CONFIG_RESERVED_ASTAR_EXPANSIONS_PER_TICK: usize = 4;
+pub const WORLD_CONFIG_RESERVED_AVOID_MAX_NEAR: usize = 5;
+pub const WORLD_CONFIG_RESERVED_AI_MAX_AGENTS: usize = 6;
+pub const WORLD_CONFIG_RESERVED_AI_DEBUG_MASK: usize = 7;
 
 // `SpawnPayload::spawn_flags` bitmasks.
 pub const SPAWN_FLAG_RENDERABLE: u16 = 1 << 0;
@@ -55,13 +68,49 @@ pub const DYNAMIC_SHAPE_CYLINDER: u8 = 3;
 pub const COHORT_FLAG_ANIMATED: u32 = 1 << 0;
 pub const COHORT_FLAG_NO_SHADOW: u32 = 1 << 1;
 
+// `CohortArchetype::_reserved` AI word layout (default AI binding for every entity spawned into
+// the cohort bucket). `0` = no AI binding (fully backwards compatible).
+/// Bit 0: cohort entities are auto-registered as AI agents.
+pub const COHORT_AI_FLAG_ENABLED: u32 = 1 << 0;
+/// Bit 1: cohort entities are auto-registered as targetable for hostile factions.
+pub const COHORT_AI_FLAG_TARGETABLE: u32 = 1 << 1;
+/// Bit 2: cohort entities steer via `NavWorld`.
+pub const COHORT_AI_FLAG_NAV: u32 = 1 << 2;
+/// Bits `8..16`: default `AI_BRAIN_*` kind.
+pub const COHORT_AI_BRAIN_SHIFT: u32 = 8;
+pub const COHORT_AI_BRAIN_MASK: u32 = 0xFF << COHORT_AI_BRAIN_SHIFT;
+/// Bits `16..22`: default faction (`0..64`).
+pub const COHORT_AI_FACTION_SHIFT: u32 = 16;
+pub const COHORT_AI_FACTION_MASK: u32 = 0x3F << COHORT_AI_FACTION_SHIFT;
+/// Bits `24..30`: default AI archetype id (`0..64`).
+pub const COHORT_AI_ARCHETYPE_SHIFT: u32 = 24;
+pub const COHORT_AI_ARCHETYPE_MASK: u32 = 0x3F << COHORT_AI_ARCHETYPE_SHIFT;
+/// Bits `30..32`: default `AI_LOD_*` tier.
+pub const COHORT_AI_LOD_SHIFT: u32 = 30;
+pub const COHORT_AI_LOD_MASK: u32 = 0x3 << COHORT_AI_LOD_SHIFT;
+
+/// Packs a `CohortArchetype::_reserved` AI word.
+#[inline]
+pub const fn pack_cohort_ai_word(flags: u32, brain: u8, faction: u8, archetype: u8, lod: u8) -> u32 {
+    (flags & 0xFF)
+        | (((brain as u32) << COHORT_AI_BRAIN_SHIFT) & COHORT_AI_BRAIN_MASK)
+        | (((faction as u32) << COHORT_AI_FACTION_SHIFT) & COHORT_AI_FACTION_MASK)
+        | (((archetype as u32) << COHORT_AI_ARCHETYPE_SHIFT) & COHORT_AI_ARCHETYPE_MASK)
+        | (((lod as u32) << COHORT_AI_LOD_SHIFT) & COHORT_AI_LOD_MASK)
+}
+
 // `GameCommand::opcode` domain ranges (`0..223`).
 pub const GAME_OP_RANGE_API_MIN: u8 = 0;
 pub const GAME_OP_RANGE_API_MAX: u8 = 63;
 pub const GAME_OP_RANGE_SLICE_MIN: u8 = 64;
 pub const GAME_OP_RANGE_SLICE_MAX: u8 = 127;
+/// Navigation + AI domain block (`128..=191`, unchanged for backwards compatibility):
+/// nav core opcodes `128..=135`, AI sub-range `136..=159`, `160..=191` reserved.
 pub const GAME_OP_RANGE_NAV_MIN: u8 = 128;
 pub const GAME_OP_RANGE_NAV_MAX: u8 = 191;
+/// AI director command sub-range (`136..=159`, nested inside the nav domain block).
+pub const GAME_OP_RANGE_AI_MIN: u8 = 136;
+pub const GAME_OP_RANGE_AI_MAX: u8 = 159;
 pub const GAME_OP_RANGE_SCENE_MIN: u8 = 192;
 pub const GAME_OP_RANGE_SCENE_MAX: u8 = 223;
 
@@ -80,6 +129,10 @@ pub const GAME_OP_SET_CAMERA_POSE: u8 = 10;
 pub const GAME_OP_SET_CAMERA_MODE: u8 = 11;
 pub const GAME_OP_SET_ENTITY_FLAGS: u8 = 12;
 pub const GAME_OP_SET_GRAVITY: u8 = 13;
+/// Sets an entity's VAT animation clip: `aux16 = clip_a | clip_b << 8`, `flags` = `ANIM_FLAG_*`
+/// (bit 7 = payload word 1 is blend instead of phase), `raw_words = [rate_f32, phase_or_blend_f32,
+/// variation_u32, archetype_u32, 0, 0]`.
+pub const GAME_OP_SET_ANIM_CLIP: u8 = 14;
 
 // Slice command opcodes (`64..=127`).
 pub const GAME_OP_SLICE_BREACH_DOOR: u8 = 64;
@@ -95,6 +148,25 @@ pub const GAME_OP_NAV_STAMP_CIRCLE: u8 = 133;
 pub const GAME_OP_NAV_UNSTAMP: u8 = 134;
 pub const GAME_OP_NAV_SET_AVOIDANCE: u8 = 135;
 
+// AI director command opcodes (`136..=159`, payload arm `GameCommandPayload::ai`; see `ai.rs`).
+pub const GAME_OP_AI_CONFIGURE: u8 = 136;
+pub const GAME_OP_AI_AGENT_SET: u8 = 137;
+pub const GAME_OP_AI_AGENT_REMOVE: u8 = 138;
+pub const GAME_OP_AI_FACTION_RELATION: u8 = 139;
+pub const GAME_OP_AI_SET_TARGET: u8 = 140;
+pub const GAME_OP_AI_MARK_TARGETABLE: u8 = 141;
+pub const GAME_OP_AI_EMIT_NOISE: u8 = 142;
+pub const GAME_OP_AI_TACTICAL_QUERY: u8 = 143;
+pub const GAME_OP_AI_SET_DEBUG_MASK: u8 = 144;
+pub const GAME_OP_AI_DEF_SET: u8 = 145;
+pub const GAME_OP_AI_SET_LOD_TIER: u8 = 146;
+
+const _: () = assert!(GAME_OP_NAV_SET_AVOIDANCE < GAME_OP_RANGE_AI_MIN);
+const _: () = assert!(GAME_OP_RANGE_AI_MIN >= GAME_OP_RANGE_NAV_MIN);
+const _: () = assert!(GAME_OP_RANGE_AI_MAX <= GAME_OP_RANGE_NAV_MAX);
+const _: () = assert!(GAME_OP_AI_SET_LOD_TIER <= GAME_OP_RANGE_AI_MAX);
+const _: () = assert!(GAME_OP_SET_ANIM_CLIP <= GAME_OP_RANGE_API_MAX);
+
 // Scene command opcodes (`192..=223`).
 pub const GAME_OP_SCENE_GROUP_SET: u8 = 192;
 
@@ -105,6 +177,8 @@ pub const GAME_EVENT_RANGE_SLICE_MIN: u8 = 64;
 pub const GAME_EVENT_RANGE_SLICE_MAX: u8 = 127;
 pub const GAME_EVENT_RANGE_ANIM_MIN: u8 = 128;
 pub const GAME_EVENT_RANGE_ANIM_MAX: u8 = 159;
+pub const GAME_EVENT_RANGE_AI_MIN: u8 = 160;
+pub const GAME_EVENT_RANGE_AI_MAX: u8 = 191;
 
 // API event kinds (`0..=63`).
 pub const GAME_EVENT_NONE: u8 = 0;
@@ -126,6 +200,28 @@ pub const GAME_EVENT_SLICE_SOUND_CAPTION: u8 = 71;
 
 // Anim event kinds (`128..=159`).
 pub const GAME_EVENT_ANIM_CLIP_MARKER: u8 = 128;
+
+// AI event kinds (`160..=191`).
+/// `a` = agent, `b` = target, `pos` = target position, `magnitude` = distance, `aux16` = archetype.
+pub const GAME_EVENT_AI_TARGET_ACQUIRED: u8 = 160;
+/// `a` = agent, `b` = lost target, `pos` = last known position.
+pub const GAME_EVENT_AI_TARGET_LOST: u8 = 161;
+/// `a` = agent, `aux16` = `from_state << 8 | to_state`, `flags` = `AI_BRAIN_*`.
+pub const GAME_EVENT_AI_STATE_CHANGED: u8 = 162;
+/// `a` = attacker, `b` = victim, `pos` = attacker position, `magnitude` = expected damage.
+pub const GAME_EVENT_AI_ATTACK_STARTED: u8 = 163;
+/// `a` = victim, `b` = source, `magnitude` = damage.
+pub const GAME_EVENT_AI_DAMAGED: u8 = 164;
+/// `a` = victim, `b` = killer.
+pub const GAME_EVENT_AI_KILLED: u8 = 165;
+/// `a` = listener agent, `b` = source, `pos` = noise origin, `magnitude` = loudness.
+pub const GAME_EVENT_AI_NOISE_HEARD: u8 = 166;
+/// `a` = agent, `b` = request id, `pos` = result position, `magnitude` = score, `flags` = `1` found.
+pub const GAME_EVENT_AI_TACTICAL_RESULT: u8 = 167;
+
+const _: () = assert!(GAME_EVENT_ANIM_CLIP_MARKER <= GAME_EVENT_RANGE_ANIM_MAX);
+const _: () = assert!(GAME_EVENT_RANGE_AI_MIN > GAME_EVENT_RANGE_ANIM_MAX);
+const _: () = assert!(GAME_EVENT_AI_TACTICAL_RESULT <= GAME_EVENT_RANGE_AI_MAX);
 
 /// Arm A (`24 B`, `GameCommand` offsets `8..32`): Spawn payload for `SPAWN_BODY` / `SPAWN_LIGHT`.
 #[repr(C)]
@@ -227,6 +323,23 @@ pub struct NavPayload {
 const _: () = assert!(core::mem::size_of::<NavPayload>() == 24);
 const _: () = assert!(core::mem::align_of::<NavPayload>() == 4);
 
+/// Arm G (`24 B`, `GameCommand` offsets `8..32`): AI director command payload (`136..=159`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+pub struct AiPayload {
+    /// Offset `0..12` (cmd `8..20`): World-space position / anchor / threat point `[x, y, z]`.
+    pub pos: [f32; 3],
+    /// Offset `12..16` (cmd `20..24`): Scalar parameter (radius, loudness, threat weight).
+    pub scalar: f32,
+    /// Offset `16..20` (cmd `24..28`): Auxiliary `u32` argument 0.
+    pub arg0: u32,
+    /// Offset `20..24` (cmd `28..32`): Auxiliary `u32` argument 1.
+    pub arg1: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<AiPayload>() == 24);
+const _: () = assert!(core::mem::align_of::<AiPayload>() == 4);
+
 /// 24-byte aligned payload union at offset `8..32` inside `GameCommand`.
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -237,6 +350,7 @@ pub union GameCommandPayload {
     pub sound: Sound3DPayload,
     pub flags: FlagsPayload,
     pub nav: NavPayload,
+    pub ai: AiPayload,
     pub raw_words: [u32; 6],
 }
 
@@ -250,6 +364,7 @@ const _: () = {
     assert_pod::<Sound3DPayload>();
     assert_pod::<FlagsPayload>();
     assert_pod::<NavPayload>();
+    assert_pod::<AiPayload>();
     assert_pod::<[u32; 6]>();
 };
 
@@ -595,6 +710,94 @@ impl WorldConfig {
     }
 }
 
+impl WorldConfig {
+    /// AI quality tier override (`AI_QUALITY_*`, `0` = auto).
+    #[inline]
+    pub const fn ai_quality_tier(&self) -> u32 {
+        self._reserved[WORLD_CONFIG_RESERVED_AI_QUALITY_TIER]
+    }
+    #[inline]
+    pub fn set_ai_quality_tier(&mut self, tier: u32) {
+        self._reserved[WORLD_CONFIG_RESERVED_AI_QUALITY_TIER] = tier;
+    }
+
+    /// Brain evaluations per tick override (`0` = preset).
+    #[inline]
+    pub const fn ai_think_per_tick(&self) -> u32 {
+        self._reserved[WORLD_CONFIG_RESERVED_AI_THINK_PER_TICK]
+    }
+    #[inline]
+    pub fn set_ai_think_per_tick(&mut self, v: u32) {
+        self._reserved[WORLD_CONFIG_RESERVED_AI_THINK_PER_TICK] = v;
+    }
+
+    /// Line-of-sight rays per tick override (`0` = preset).
+    #[inline]
+    pub const fn los_rays_per_tick(&self) -> u32 {
+        self._reserved[WORLD_CONFIG_RESERVED_LOS_RAYS_PER_TICK]
+    }
+    #[inline]
+    pub fn set_los_rays_per_tick(&mut self, v: u32) {
+        self._reserved[WORLD_CONFIG_RESERVED_LOS_RAYS_PER_TICK] = v;
+    }
+
+    /// Flow-field cells expanded per tick override (`0` = preset).
+    #[inline]
+    pub const fn nav_slice_cells(&self) -> u32 {
+        self._reserved[WORLD_CONFIG_RESERVED_NAV_SLICE_CELLS]
+    }
+    #[inline]
+    pub fn set_nav_slice_cells(&mut self, v: u32) {
+        self._reserved[WORLD_CONFIG_RESERVED_NAV_SLICE_CELLS] = v;
+    }
+
+    /// A* / portal node expansions per tick override (`0` = preset).
+    #[inline]
+    pub const fn astar_expansions_per_tick(&self) -> u32 {
+        self._reserved[WORLD_CONFIG_RESERVED_ASTAR_EXPANSIONS_PER_TICK]
+    }
+    #[inline]
+    pub fn set_astar_expansions_per_tick(&mut self, v: u32) {
+        self._reserved[WORLD_CONFIG_RESERVED_ASTAR_EXPANSIONS_PER_TICK] = v;
+    }
+
+    /// Near-field avoidance agents per tick override (`0` = preset).
+    #[inline]
+    pub const fn avoid_max_near(&self) -> u32 {
+        self._reserved[WORLD_CONFIG_RESERVED_AVOID_MAX_NEAR]
+    }
+    #[inline]
+    pub fn set_avoid_max_near(&mut self, v: u32) {
+        self._reserved[WORLD_CONFIG_RESERVED_AVOID_MAX_NEAR] = v;
+    }
+
+    /// Maximum active AI agents override (`0` = preset).
+    #[inline]
+    pub const fn ai_max_agents(&self) -> u32 {
+        self._reserved[WORLD_CONFIG_RESERVED_AI_MAX_AGENTS]
+    }
+    #[inline]
+    pub fn set_ai_max_agents(&mut self, v: u32) {
+        self._reserved[WORLD_CONFIG_RESERVED_AI_MAX_AGENTS] = v;
+    }
+
+    /// Initial `DEBUG_MASK_*` categories (`0` = debug draw disabled).
+    #[inline]
+    pub const fn ai_debug_mask(&self) -> u32 {
+        self._reserved[WORLD_CONFIG_RESERVED_AI_DEBUG_MASK]
+    }
+    #[inline]
+    pub fn set_ai_debug_mask(&mut self, v: u32) {
+        self._reserved[WORLD_CONFIG_RESERVED_AI_DEBUG_MASK] = v;
+    }
+
+    /// Resets every AI/nav budget override word to `0` (preset defaults).
+    #[inline]
+    pub fn clear_ai_budget_overrides(&mut self) {
+        self._reserved = [0; 8];
+    }
+}
+
 impl Default for WorldConfig {
     #[inline]
     fn default() -> Self {
@@ -685,6 +888,46 @@ impl CohortArchetype {
             flags: 0,
             _reserved: 0,
         }
+    }
+}
+
+impl CohortArchetype {
+    /// Raw AI binding word stored in `_reserved` (`0` = no AI binding).
+    #[inline]
+    pub const fn ai_word(&self) -> u32 {
+        self._reserved
+    }
+    #[inline]
+    pub fn set_ai_word(&mut self, word: u32) {
+        self._reserved = word;
+    }
+    #[inline]
+    pub const fn ai_enabled(&self) -> bool {
+        (self._reserved & COHORT_AI_FLAG_ENABLED) != 0
+    }
+    #[inline]
+    pub const fn ai_targetable(&self) -> bool {
+        (self._reserved & COHORT_AI_FLAG_TARGETABLE) != 0
+    }
+    #[inline]
+    pub const fn ai_nav(&self) -> bool {
+        (self._reserved & COHORT_AI_FLAG_NAV) != 0
+    }
+    #[inline]
+    pub const fn ai_brain(&self) -> u8 {
+        ((self._reserved & COHORT_AI_BRAIN_MASK) >> COHORT_AI_BRAIN_SHIFT) as u8
+    }
+    #[inline]
+    pub const fn ai_faction(&self) -> u8 {
+        ((self._reserved & COHORT_AI_FACTION_MASK) >> COHORT_AI_FACTION_SHIFT) as u8
+    }
+    #[inline]
+    pub const fn ai_archetype(&self) -> u8 {
+        ((self._reserved & COHORT_AI_ARCHETYPE_MASK) >> COHORT_AI_ARCHETYPE_SHIFT) as u8
+    }
+    #[inline]
+    pub const fn ai_lod(&self) -> u8 {
+        ((self._reserved & COHORT_AI_LOD_MASK) >> COHORT_AI_LOD_SHIFT) as u8
     }
 }
 

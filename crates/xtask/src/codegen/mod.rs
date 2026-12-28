@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod anim;
 pub mod audio;
 pub mod collision;
@@ -33,6 +34,8 @@ export const SimFeatureId = {{
   Nav: {FEATURE_NAV},
   Slice: {FEATURE_SLICE},
   Hero: {FEATURE_HERO},
+  Ai: {FEATURE_AI},
+  DebugDraw: {FEATURE_DEBUG_DRAW},
 }} as const;
 
 export const SIM_FEATURE_TABLE_MAX_ENTRIES = {SIM_FEATURE_TABLE_MAX_ENTRIES} as const;
@@ -106,6 +109,7 @@ pub fn generate_abi_typescript() -> String {
     out.push_str(&nav::generate_ts());
     out.push_str(&slice::generate_ts());
     out.push_str(generate_wasm_probes_ts());
+    out.push_str(&ai::generate_ts());
     out
 }
 
