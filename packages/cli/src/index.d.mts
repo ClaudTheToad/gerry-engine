@@ -172,6 +172,7 @@ export function resolveExpectedAbiForRole(
   expectedSimAbi: number,
   expectedDspAbi: number,
 ): number;
+export function extractStaticModuleSpecifiers(code: string): string[];
 export function inspectDistBundle(
   bundleDir: string,
   options?: { readonly projectRoot?: string; readonly maxEntryBytes?: number },

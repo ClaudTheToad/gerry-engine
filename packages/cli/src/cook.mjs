@@ -811,10 +811,22 @@ export async function runCookCommand(argv, options = {}) {
 
   const { cookerArgs, json, quiet, help } = buildCookerArgs(sub, rest);
   const cookerPath = resolveAssetCookerPath(options);
+  const bundledMaterialsPath = resolve(dirname(cookerPath), 'collision-materials.json');
+  const effectiveCookerArgs = [...cookerArgs];
+  if (
+    sub === 'collision' &&
+    !help &&
+    !effectiveCookerArgs.includes('--materials') &&
+    !effectiveCookerArgs.includes('--root') &&
+    existsSync(bundledMaterialsPath)
+  ) {
+    effectiveCookerArgs.push('--materials', bundledMaterialsPath);
+  }
+
   const spawn = options.spawnSync ?? spawnSync;
   const isQuiet = (quiet || options.quiet) && !json && !options.json && !help;
 
-  const proc = spawn(process.execPath, [cookerPath, ...cookerArgs], {
+  const proc = spawn(process.execPath, [cookerPath, ...effectiveCookerArgs], {
     cwd: options.cwd ?? process.cwd(),
     encoding: 'utf8',
     stdio: isQuiet ? 'pipe' : 'inherit',

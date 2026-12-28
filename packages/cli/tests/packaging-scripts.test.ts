@@ -334,5 +334,66 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
     expect(workerCode).not.toMatch(/(?:^|[;\n])\s*import\s*(?:[\w*{]|["'])/);
     expect(indexCode).not.toContain('./opus-decoder.worker.ts');
     expect(indexCode).toContain('./opus-decoder.worker.js');
+
+    // Stage bundled @gerry-engine/cli cooker/ (standalone npm cook support) and verify it runs without tools/
+    const builtCli = await buildPackages({
+      repoRoot: REPO_ROOT,
+      packageNames: ['cli'],
+      emitDts: false,
+    });
+    expect(builtCli[0]?.name).toBe('@gerry-engine/cli');
+    const stagedCookerDir = join(REPO_ROOT, 'packages/cli/cooker');
+    expect(existsSync(join(stagedCookerDir, 'cli.mjs'))).toBe(true);
+    expect(existsSync(join(stagedCookerDir, 'collision-materials.json'))).toBe(true);
+    expect(existsSync(join(stagedCookerDir, 'gltf/asset-cooker-core.js'))).toBe(true);
+
+    // Run staged cooker/cli.mjs --cook-collision and --cook-mesh standalone in tmpdir
+    const tmpCook = makeTempDir('gerry-staged-cooker-');
+    const tmjPath = join(tmpCook, 'map.tmj');
+    const gcolPath = join(tmpCook, 'map.gcol');
+    writeFileSync(
+      tmjPath,
+      JSON.stringify({
+        type: 'map',
+        tiledversion: '1.10.2',
+        width: 4,
+        height: 4,
+        tilewidth: 32,
+        tileheight: 32,
+        layers: [
+          {
+            type: 'objectgroup',
+            name: 'collision',
+            objects: [{ id: 1, name: 'wall', x: 0, y: 0, width: 64, height: 32 }],
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const stagedCollisionProc = spawnSync(
+      process.execPath,
+      [join(stagedCookerDir, 'cli.mjs'), '--cook-collision', tmjPath, gcolPath, '--dim', '2', '--ppm', '32'],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    expect(stagedCollisionProc.status).toBe(0);
+    expect(existsSync(gcolPath)).toBe(true);
+
+    // Verify staged cooker/gltf/cook-mesh.mjs loads bundled asset-cooker-core.js & meshoptimizer cleanly
+    const stagedSelfTestProc = spawnSync(
+      process.execPath,
+      [join(stagedCookerDir, 'cli.mjs'), '--help'],
+      { cwd: tmpCook, encoding: 'utf8' },
+    );
+    expect(stagedSelfTestProc.status).toBe(0);
+    expect(stagedSelfTestProc.stdout).toContain('--cook-mesh');
+
+    // Verify staged meshoptimizer self-test runs cleanly via universal resolver
+    const stagedMeshoptProc = spawnSync(
+      process.execPath,
+      [join(stagedCookerDir, 'cli.mjs'), '--self-test'],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    expect(stagedMeshoptProc.status).toBe(0);
+    expect(JSON.parse(stagedMeshoptProc.stdout).status).toBe('ok');
   });
 });

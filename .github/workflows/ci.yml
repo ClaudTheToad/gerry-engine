@@ -544,7 +544,7 @@ jobs:
             for wasm in ${WASM_3D_FILES}; do
               test -f "dist/wasm/${wasm}"
             done
-            pnpm exec gerry doctor
+            pnpm exec gerry doctor --bundle dist
             pnpm test:e2e
           )
 
@@ -563,5 +563,5 @@ jobs:
             for wasm in ${WASM_2D_FILES}; do
               test -f "dist/wasm/${wasm}"
             done
-            pnpm exec gerry doctor
+            pnpm exec gerry doctor --bundle dist
           )

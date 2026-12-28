@@ -14,6 +14,7 @@ import {
   cookScene,
   downloadVerifiedFile,
   ensureWasm,
+  extractStaticModuleSpecifiers,
   inspectDistBundle,
   resolveAssetCookerPath,
   resolveExpectedAbiForRole,
@@ -615,19 +616,37 @@ describe('@gerry-engine/cli', () => {
     expect(await runCli(['--help'])).toBe(0);
   });
 
-  it('validates Mode A dist bundles via gerry doctor --bundle <distDir> (<= 160 KiB and zero three)', async () => {
+  it('validates Mode A eager startup graph via gerry doctor --bundle <distDir> (ignores lazy Mode B import(), catches split eager three chunks)', async () => {
     const distDir = makeTempDir('gerry-cli-bundle-');
     mkdirSync(join(distDir, 'assets'), { recursive: true });
     writeFileSync(
       join(distDir, 'index.html'),
-      '<!doctype html><html><body><script type="module" crossorigin src="./assets/index-ok123.js"></script></body></html>',
+      '<!doctype html><html><head><link rel="modulepreload" href="./assets/runtime-boot-111.js"></head><body><script type="module" crossorigin src="./assets/index-ok123.js"></script></body></html>',
+      'utf8',
+    );
+    // Eager entry + modulepreload chunk stay <= 160 KiB and contain ONLY lazy dynamic import() to Mode B / Three.js
+    writeFileSync(
+      join(distDir, 'assets/index-ok123.js'),
+      'import{boot}from"./runtime-boot-111.js";const m="import x from \'three\'";export async function start(modeB){if(modeB)return import("./assets/three-lazy999.js");return boot(m);}',
       'utf8',
     );
     writeFileSync(
-      join(distDir, 'assets/index-ok123.js'),
-      'export async function boot(){const w=new Worker("./engine.worker.js");return w;}',
+      join(distDir, 'assets/runtime-boot-111.js'),
+      'export function boot(s){return new Worker("./engine.worker.js",{name:s});}',
       'utf8',
     );
+    // Lazy chunk exists on disk and contains Three.js — MUST NOT be flagged in Mode A eager check!
+    writeFileSync(
+      join(distDir, 'assets/three-lazy999.js'),
+      `export const r="__THREE__";${'z'.repeat(200_000)}`,
+      'utf8',
+    );
+
+    expect(
+      extractStaticModuleSpecifiers(
+        'import{a}from"./a.js";export*from"./b.js";const c="import z from \'three\'";const d=await import("./assets/three-lazy.js");',
+      ),
+    ).toEqual(['./a.js', './b.js']);
 
     const okChecks = inspectDistBundle(distDir);
     expect(okChecks.every((c) => c.status === 'pass')).toBe(true);
@@ -641,17 +660,49 @@ describe('@gerry-engine/cli', () => {
     expect(okDoctor.checks.find((c) => c.name === 'bundle-entry-size')?.status).toBe('pass');
     expect(okDoctor.checks.find((c) => c.name === 'bundle-no-three')?.status).toBe('pass');
 
-    // Exceeding 163_840 B fails bundle-entry-size
-    writeFileSync(join(distDir, 'assets/index-ok123.js'), 'x'.repeat(163_841), 'utf8');
-    const tooBig = await runDoctor({
+    // Eager split non-three-named vendor chunk pushing eager total > 163_840 B OR containing Three.js MUST fail!
+    writeFileSync(
+      join(distDir, 'assets/runtime-boot-111.js'),
+      'import{R}from"./vendor-xyz.js";export function boot(){return R;}',
+      'utf8',
+    );
+    writeFileSync(
+      join(distDir, 'assets/vendor-xyz.js'),
+      `export const R="WebGPURenderer";${'a'.repeat(170_000)}`,
+      'utf8',
+    );
+    const leakedSplitChunk = await runDoctor({
       projectRoot: distDir,
       bundleDir: distDir,
       nodeVersion: '24.15.0',
     });
-    expect(tooBig.ok).toBe(false);
-    expect(tooBig.checks.find((c) => c.name === 'bundle-entry-size')?.status).toBe('fail');
+    expect(leakedSplitChunk.ok).toBe(false);
+    expect(leakedSplitChunk.checks.find((c) => c.name === 'bundle-entry-size')?.status).toBe('fail');
+    expect(leakedSplitChunk.checks.find((c) => c.name === 'bundle-no-three')?.status).toBe('fail');
 
-    // Leaked `three` import / chunk reference fails bundle-no-three
+    // Clean vendor-xyz.js, but modulepreload pulls in oversized chunk -> fails bundle-entry-size
+    writeFileSync(join(distDir, 'assets/vendor-xyz.js'), 'export const R="ok";', 'utf8');
+    writeFileSync(
+      join(distDir, 'index.html'),
+      '<!doctype html><html><head><link rel="modulepreload" href="./assets/preload-big.js"></head><body><script type="module" crossorigin src="./assets/index-ok123.js"></script></body></html>',
+      'utf8',
+    );
+    writeFileSync(join(distDir, 'assets/preload-big.js'), 'x'.repeat(164_000), 'utf8');
+    const bigPreload = await runDoctor({
+      projectRoot: distDir,
+      bundleDir: distDir,
+      nodeVersion: '24.15.0',
+    });
+    expect(bigPreload.ok).toBe(false);
+    expect(bigPreload.checks.find((c) => c.name === 'bundle-entry-size')?.status).toBe('fail');
+    expect(bigPreload.checks.find((c) => c.name === 'bundle-no-three')?.status).toBe('pass');
+
+    // Static import to three or three-*.js in entry fails bundle-no-three
+    writeFileSync(
+      join(distDir, 'index.html'),
+      '<!doctype html><html><body><script type="module" crossorigin src="./assets/index-ok123.js"></script></body></html>',
+      'utf8',
+    );
     writeFileSync(
       join(distDir, 'assets/index-ok123.js'),
       'import * as THREE from "three"; console.log(THREE.REVISION);',

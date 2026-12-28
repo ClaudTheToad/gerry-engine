@@ -6,7 +6,12 @@ import {
   runCookCommand,
   validateSceneManifest,
 } from './cook.mjs';
-import { inspectDistBundle, resolveExpectedAbiForRole, runDoctor } from './doctor.mjs';
+import {
+  extractStaticModuleSpecifiers,
+  inspectDistBundle,
+  resolveExpectedAbiForRole,
+  runDoctor,
+} from './doctor.mjs';
 import { resolveSafeArtifactName, resolveSafeArtifactPath, sha256Buffer, sha256File } from './fs-utils.mjs';
 import {
   EMBEDDED_MANIFEST_PATH,
@@ -51,6 +56,7 @@ export {
   copyVerifiedMirrorFile,
   downloadVerifiedFile,
   ensureWasm,
+  extractStaticModuleSpecifiers,
   fetchWasm,
   getWasmStatus,
   inspectDistBundle,
