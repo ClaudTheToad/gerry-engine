@@ -152,6 +152,14 @@ export class GameplayAi implements AiFacade {
       setAvoidance: (enabled, focusX = 0, focusZ = 0, radius = 38, maxNear = 4096) =>
         this.encoder.encodeNavSetAvoidance(enabled, focusX, focusZ, radius, maxNear),
       sample: (slot, x, z): NavSampleResult | null => this.sampleNavFlow(slot, x, z),
+      setTiledGoal: (goalId, x, z) =>
+        this.encoder.encodeNavSetTiledGoal(goalId, x, z),
+      areConnected: (x0, z0, x1, z1): boolean =>
+        this.sim && typeof this.sim.sim_nav_are_connected === 'function'
+          ? this.sim.sim_nav_are_connected(x0, z0, x1, z1) !== 0
+          : false,
+      sampleTiled: (goalId, gx, gz, ax, az): NavSampleResult | null =>
+        this.sampleNavTiled(goalId, gx, gz, ax, az),
     };
 
     this.factions = {
@@ -625,6 +633,34 @@ export class GameplayAi implements AiFacade {
     const scratchPtr = sim.sim_scratch_ptr() >>> 0;
     if (scratchPtr === 0 || scratchPtr + 8 > this.views.u8.byteLength) return null;
     const status = sim.sim_nav_sample(slot & 0xff, x, z, scratchPtr);
+    const w = scratchPtr >>> 2;
+    this.scratchSampleDir[0] = this.views.f32[w] ?? 0;
+    this.scratchSampleDir[1] = this.views.f32[w + 1] ?? 0;
+    this.scratchSampleResult.status = status;
+    this.scratchSampleResult.dx = this.scratchSampleDir[0];
+    this.scratchSampleResult.dz = this.scratchSampleDir[1];
+    return this.scratchSampleResult;
+  }
+
+  private sampleNavTiled(
+    goalId: number,
+    gx: number,
+    gz: number,
+    ax: number,
+    az: number,
+  ): NavSampleResult | null {
+    const sim = this.sim;
+    if (
+      !sim ||
+      typeof sim.sim_nav_sample_tiled !== 'function' ||
+      typeof sim.sim_scratch_ptr !== 'function' ||
+      !this.views.isBound()
+    ) {
+      return null;
+    }
+    const scratchPtr = sim.sim_scratch_ptr() >>> 0;
+    if (scratchPtr === 0 || scratchPtr + 8 > this.views.u8.byteLength) return null;
+    const status = sim.sim_nav_sample_tiled(goalId >>> 0, gx, gz, ax, az, scratchPtr);
     const w = scratchPtr >>> 2;
     this.scratchSampleDir[0] = this.views.f32[w] ?? 0;
     this.scratchSampleDir[1] = this.views.f32[w + 1] ?? 0;

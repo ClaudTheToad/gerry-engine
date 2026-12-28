@@ -1,7 +1,6 @@
 import {
   AI_ABI_VERSION,
   AI_BUDGET_CONFIG_BYTE_OFFSETS,
-  AI_BUDGET_PRESETS,
   AI_DEBUG_MAGIC,
   AI_FLIGHT_RECORD_BYTE_OFFSETS,
   AI_FLIGHT_RECORD_BYTES,
@@ -12,7 +11,6 @@ import {
   AI_STATS_BYTE_OFFSETS,
   AI_STATS_BYTES,
   AiFlightRecordKind,
-  AiQualityTier,
   DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS,
   DEBUG_DRAW_BUFFER_HEADER_BYTES,
   DEBUG_MASK_ALL,
@@ -47,15 +45,21 @@ import {
 } from '@gerry-engine/audio-host';
 import type { InputTransport } from '@gerry-engine/platform-input';
 import {
+  type DecalAtlasConfig,
+  type DynamicLightDesc,
   EngineRenderer,
   type HudTelemetrySnapshot,
   type NavDebugLayerOptions,
   type NavInfoSnapshot,
+  type ProjectedDecalDesc,
   type QualityPreset,
   type RenderBackendKind,
+  type StaticWorldChunkHandle,
+  type StaticWorldChunkOptions,
 } from '@gerry-engine/renderer-webgpu';
+import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
+import type * as THREE from 'three';
 import type {
-  AiQualityTierName,
   AssetStreamingProbeRequest,
   AssetStreamingProbeResult,
   EngineAiBridgeApi,
@@ -64,6 +68,7 @@ import type {
   EngineAiInfoSnapshot,
   EngineAiSnapshot,
   EngineAiStatsSnapshot,
+  EngineEntityPoseRecord,
   EngineGameBridgeApi,
   EngineGameHostContext,
   EngineHostMode,
@@ -77,129 +82,12 @@ import type {
   SimFeatureEntry,
   SimWasmExports,
 } from './types';
+import { loadSimWasmModule } from './wasm-loader';
 
 const SAMPLE_RING_CAPACITY = 512;
 const CORE_STAMP_ID_NAMESPACE = 0xc000_0000;
-
-export interface ResolvedAiBudgetSelection {
-  readonly qualityTierName: Exclude<AiQualityTierName, 'auto'>;
-  readonly qualityTier: number;
-  readonly preset: EngineAiBudgetSnapshot;
-}
-
-export function aiQualityTierToEnum(tier: AiQualityTierName): number {
-  switch (tier) {
-    case 'mobile':
-      return AiQualityTier.Mobile;
-    case 'balanced':
-      return AiQualityTier.Balanced;
-    case 'desktop':
-      return AiQualityTier.Desktop;
-    case 'ultra':
-      return AiQualityTier.Ultra;
-    case 'auto':
-    default:
-      return AiQualityTier.Auto;
-  }
-}
-
-/**
- * Resolves Pixel-6-to-9950X3D quality tiers cleanly inside both Window and Worker contexts.
- */
-export function resolveAiQualityTier(
-  requested: AiQualityTierName = 'auto',
-  qualityPreset?: QualityPreset,
-  globalScope: typeof globalThis = globalThis,
-): Exclude<AiQualityTierName, 'auto'> {
-  if (requested !== 'auto') return requested;
-  if (qualityPreset === 'mobile-balanced') return 'mobile';
-
-  const nav = (globalScope as {
-    navigator?: { hardwareConcurrency?: number; deviceMemory?: number; userAgent?: string };
-  }).navigator;
-  const ua = nav?.userAgent ?? '';
-  const mem = typeof nav?.deviceMemory === 'number' ? nav.deviceMemory : undefined;
-  const cores =
-    typeof nav?.hardwareConcurrency === 'number' ? nav.hardwareConcurrency : undefined;
-
-  if (/android|iphone|ipad|ipod|mobile/i.test(ua) || (mem !== undefined && mem <= 4)) {
-    return 'mobile';
-  }
-  if (cores !== undefined && cores >= 16) {
-    return 'ultra';
-  }
-  if ((cores !== undefined && cores >= 8) || qualityPreset === 'high-60hz') {
-    return 'desktop';
-  }
-  return 'balanced';
-}
-
-export function resolveAiBudgetPreset(
-  requested: AiQualityTierName = 'auto',
-  qualityPreset?: QualityPreset,
-  globalScope: typeof globalThis = globalThis,
-): ResolvedAiBudgetSelection {
-  const tierName = resolveAiQualityTier(requested, qualityPreset, globalScope);
-  switch (tierName) {
-    case 'mobile':
-      return {
-        qualityTierName: 'mobile',
-        qualityTier: AiQualityTier.Mobile,
-        preset: {
-          ...AI_BUDGET_PRESETS.Mobile,
-          lodPeriodTicks: [
-            AI_BUDGET_PRESETS.Mobile.lodPeriodTicks[0],
-            AI_BUDGET_PRESETS.Mobile.lodPeriodTicks[1],
-            AI_BUDGET_PRESETS.Mobile.lodPeriodTicks[2],
-            AI_BUDGET_PRESETS.Mobile.lodPeriodTicks[3],
-          ],
-        },
-      };
-    case 'desktop':
-      return {
-        qualityTierName: 'desktop',
-        qualityTier: AiQualityTier.Desktop,
-        preset: {
-          ...AI_BUDGET_PRESETS.Desktop,
-          lodPeriodTicks: [
-            AI_BUDGET_PRESETS.Desktop.lodPeriodTicks[0],
-            AI_BUDGET_PRESETS.Desktop.lodPeriodTicks[1],
-            AI_BUDGET_PRESETS.Desktop.lodPeriodTicks[2],
-            AI_BUDGET_PRESETS.Desktop.lodPeriodTicks[3],
-          ],
-        },
-      };
-    case 'ultra':
-      return {
-        qualityTierName: 'ultra',
-        qualityTier: AiQualityTier.Ultra,
-        preset: {
-          ...AI_BUDGET_PRESETS.Ultra,
-          lodPeriodTicks: [
-            AI_BUDGET_PRESETS.Ultra.lodPeriodTicks[0],
-            AI_BUDGET_PRESETS.Ultra.lodPeriodTicks[1],
-            AI_BUDGET_PRESETS.Ultra.lodPeriodTicks[2],
-            AI_BUDGET_PRESETS.Ultra.lodPeriodTicks[3],
-          ],
-        },
-      };
-    case 'balanced':
-    default:
-      return {
-        qualityTierName: 'balanced',
-        qualityTier: AiQualityTier.Balanced,
-        preset: {
-          ...AI_BUDGET_PRESETS.Balanced,
-          lodPeriodTicks: [
-            AI_BUDGET_PRESETS.Balanced.lodPeriodTicks[0],
-            AI_BUDGET_PRESETS.Balanced.lodPeriodTicks[1],
-            AI_BUDGET_PRESETS.Balanced.lodPeriodTicks[2],
-            AI_BUDGET_PRESETS.Balanced.lodPeriodTicks[3],
-          ],
-        },
-      };
-  }
-}
+const FIXED_STEP_DT = 1 / 60;
+const MAX_FIXED_TICKS_PER_FRAME = 3;
 
 function computePercentileFromRing(
   ring: Float32Array,
@@ -211,44 +99,6 @@ function computePercentileFromRing(
   const sorted = Array.from(ring.subarray(0, n)).sort((a, b) => a - b);
   const idx = Math.min(n - 1, Math.max(0, Math.floor(percentile * (n - 1))));
   return sorted[idx] ?? 0;
-}
-
-async function instantiateSimWasm(
-  url: string,
-  bytesOverride?: BufferSource,
-): Promise<SimWasmExports> {
-  if (bytesOverride) {
-    const res = await WebAssembly.instantiate(bytesOverride, {});
-    return res.instance.exports as unknown as SimWasmExports;
-  }
-
-  const resp = await fetch(url);
-  if (!resp.ok) {
-    throw new Error(
-      `Failed to fetch simulation Wasm ${url}: HTTP ${resp.status}${resp.statusText ? ` ${resp.statusText}` : ''}`,
-    );
-  }
-
-  const contentType = (resp.headers?.get('content-type') ?? '').toLowerCase();
-  if (
-    typeof WebAssembly.instantiateStreaming === 'function' &&
-    contentType.includes('application/wasm')
-  ) {
-    const streamResp = typeof resp.clone === 'function' ? resp.clone() : null;
-    if (streamResp) {
-      try {
-        const res = await WebAssembly.instantiateStreaming(streamResp, {});
-        void resp.body?.cancel?.().catch(() => {});
-        return res.instance.exports as unknown as SimWasmExports;
-      } catch {
-        // Fallback to ArrayBuffer instantiation reusing the single already-fetched Response
-      }
-    }
-  }
-
-  const bytes = await resp.arrayBuffer();
-  const res = await WebAssembly.instantiate(bytes, {});
-  return res.instance.exports as unknown as SimWasmExports;
 }
 
 /**
@@ -301,6 +151,15 @@ export class EngineRuntimeCore {
   private lastFrameTimeMs = 16.67;
   private lastSimStepMs = 0;
   private lastGpuEncodeMs = 0;
+  private lastInputDrainUs = 0;
+  private lastGameplayUs = 0;
+  private lastSimStepUs = 0;
+  private lastAudioFlushUs = 0;
+  private lastGpuSyncUs = 0;
+  private lastGpuEncodeUs = 0;
+  private lastVoiceProbeId = 0;
+  private lastVoiceOcclusion = 0;
+  private fixedAccumulatorS = 0;
   private lastUploadBytes = 0;
   private emittedAudioPacketsTotal = 0;
   private renderedFrameCount = 0;
@@ -437,21 +296,15 @@ export class EngineRuntimeCore {
       );
     }
 
-    const baseUrl = (this.options.simWasmBaseUrl ?? 'wasm').replace(/\/+$/, '');
     const loadSimWasm = async (): Promise<SimWasmExports> => {
-      if (this.options.simWasmBytesOverride) {
-        return instantiateSimWasm('', this.options.simWasmBytesOverride);
-      }
-      if (this._simdTier === 'relaxed-simd') {
-        try {
-          return await instantiateSimWasm(`${baseUrl}/gerry_sim_relaxed.wasm`);
-        } catch {
-          // Graceful degradation to strict IEEE SIMD128 if relaxed binary is absent or unsupported
-          this._simdTier = 'simd128';
-          return instantiateSimWasm(`${baseUrl}/gerry_sim_simd128.wasm`);
-        }
-      }
-      return instantiateSimWasm(`${baseUrl}/gerry_sim_simd128.wasm`);
+      const loaded = await loadSimWasmModule({
+        simWasmBaseUrl: this.options.simWasmBaseUrl,
+        simWasmBytesOverride: this.options.simWasmBytesOverride,
+        dim: this.options.dim ?? 3,
+        simdTier: this._simdTier,
+      });
+      this._simdTier = loaded.simdTier;
+      return loaded.sim;
     };
 
     const [simOutcome, rendererOutcome] = await Promise.allSettled([
@@ -496,33 +349,65 @@ export class EngineRuntimeCore {
       this.lastWasmBytes = simExports.memory.buffer.byteLength;
       this.memoryGrowCount = 0;
 
-      // Stage optional GCOL scene collision blob before sim_init_configured()
+      // Load optional GCOL or declarative `.gscene.json` metadata BEFORE `onBeforeInit`,
+      // and defer `sim_scene_commit` until AFTER `onBeforeInit` so `addStaticBox()` never silently
+      // overwrites `sceneUrl`/`sceneGcolBytes`.
       let gcolBytes = this.options.sceneGcolBytes;
-      if (!gcolBytes && this.options.sceneUrl) {
-        const resp = await fetch(this.options.sceneUrl);
-        if (!resp.ok) {
-          throw new Error(`Failed to fetch GCOL scene ${this.options.sceneUrl}: HTTP ${resp.status}`);
+      let sceneData: unknown;
+      if (this.options.sceneUrl) {
+        const sceneUrlStr = this.options.sceneUrl;
+        const cleanPath = sceneUrlStr.split(/[?#]/)[0]?.toLowerCase() ?? '';
+        if (cleanPath.endsWith('.gscene.json')) {
+          const sceneResp = await fetch(sceneUrlStr);
+          if (!sceneResp.ok) {
+            throw new Error(`Failed to fetch scene ${sceneUrlStr}: HTTP ${sceneResp.status}`);
+          }
+          const parsed = (await sceneResp.json()) as {
+            schema?: string;
+            collision?: {
+              gcolUrl?: string;
+              gcol?: string;
+              url?: string;
+              path?: string;
+              file?: string;
+            };
+            gcol?: string;
+          };
+          sceneData = parsed;
+          if (!gcolBytes) {
+            const gcolRef =
+              parsed?.collision?.gcolUrl ??
+              parsed?.collision?.gcol ??
+              parsed?.collision?.url ??
+              parsed?.collision?.path ??
+              parsed?.collision?.file ??
+              parsed?.gcol;
+            if (typeof gcolRef === 'string' && gcolRef.length > 0) {
+              let resolvedGcolUrl: string;
+              try {
+                resolvedGcolUrl = new URL(gcolRef, sceneUrlStr).href;
+              } catch {
+                resolvedGcolUrl = gcolRef;
+              }
+              const gcolResp = await fetch(resolvedGcolUrl);
+              if (!gcolResp.ok) {
+                throw new Error(
+                  `Failed to fetch GCOL scene ${resolvedGcolUrl}: HTTP ${gcolResp.status}`,
+                );
+              }
+              gcolBytes = new Uint8Array(await gcolResp.arrayBuffer());
+            }
+          }
+        } else if (!gcolBytes) {
+          const resp = await fetch(sceneUrlStr);
+          if (!resp.ok) {
+            throw new Error(`Failed to fetch GCOL scene ${sceneUrlStr}: HTTP ${resp.status}`);
+          }
+          gcolBytes = new Uint8Array(await resp.arrayBuffer());
         }
-        gcolBytes = new Uint8Array(await resp.arrayBuffer());
-      }
-      if (
-        gcolBytes &&
-        gcolBytes.byteLength > 0 &&
-        typeof simExports.sim_scene_stage_alloc === 'function' &&
-        typeof simExports.sim_scene_commit === 'function'
-      ) {
-        const stagePtr = simExports.sim_scene_stage_alloc(gcolBytes.byteLength);
-        if (stagePtr === 0) {
-          throw new Error(`sim_scene_stage_alloc(${gcolBytes.byteLength}) failed`);
-        }
-        new Uint8Array(simExports.memory.buffer, stagePtr, gcolBytes.byteLength).set(gcolBytes);
-        const commitStatus = simExports.sim_scene_commit(gcolBytes.byteLength);
-        if (commitStatus !== GcolStatus.Ok) {
-          throw new Error(`sim_scene_commit rejected GCOL scene (status=${commitStatus})`);
-        }
-        this.checkWasmMemoryGrowth(simExports);
       }
 
+      let stagedGcolBytes: Uint8Array | undefined = gcolBytes;
       this.gameContext = {
         sim: simExports,
         renderer: this.renderer,
@@ -531,14 +416,44 @@ export class EngineRuntimeCore {
         hostMode: this.hostMode,
         abiVersion: this.abiVersion,
         features: this.featureTable,
+        dim: this.options.dim ?? 3,
+        audioSampleRateHz: this.options.audioSampleRateHz ?? 48_000,
+        sceneUrl: this.options.sceneUrl,
+        sceneGcolBytes: gcolBytes,
+        sceneData,
+        setStagedSceneGcolBytes: (bytes: Uint8Array | undefined) => {
+          stagedGcolBytes = bytes;
+        },
+        uploadSounds: this.options.uploadSounds,
       };
 
       await this.options.gameHost?.onBeforeInit?.(this.gameContext);
 
+      if (
+        stagedGcolBytes &&
+        stagedGcolBytes.byteLength > 0 &&
+        typeof simExports.sim_scene_stage_alloc === 'function' &&
+        typeof simExports.sim_scene_commit === 'function'
+      ) {
+        const stagePtr = simExports.sim_scene_stage_alloc(stagedGcolBytes.byteLength);
+        if (stagePtr === 0) {
+          throw new Error(`sim_scene_stage_alloc(${stagedGcolBytes.byteLength}) failed`);
+        }
+        new Uint8Array(simExports.memory.buffer, stagePtr, stagedGcolBytes.byteLength).set(
+          stagedGcolBytes,
+        );
+        const commitStatus = simExports.sim_scene_commit(stagedGcolBytes.byteLength);
+        if (commitStatus !== GcolStatus.Ok) {
+          throw new Error(`sim_scene_commit rejected GCOL scene (status=${commitStatus})`);
+        }
+        this.checkWasmMemoryGrowth(simExports);
+        gcolBytes = stagedGcolBytes;
+      }
+
       // 1. Initialize world (`sim_init_configured` when game/scene configured and exported, else back-compatible `sim_init`)
       if (
         typeof simExports.sim_init_configured === 'function' &&
-        (this.options.useConfiguredInit || gcolBytes !== undefined || this.options.gameHost !== undefined)
+        (this.options.useConfiguredInit || stagedGcolBytes !== undefined || this.options.gameHost !== undefined)
       ) {
         simExports.sim_init_configured();
       } else {
@@ -773,21 +688,157 @@ export class EngineRuntimeCore {
     this.checkWasmMemoryGrowth(sim);
 
     // 1. Atomically drain 64-byte `InputFrameState` into `gerry-sim.wasm`
+    const tInputStart = performance.now();
     this.inputTransport.drainIntoWasm(sim.memory.buffer, sim.sim_input_ptr());
+    this.lastInputDrainUs = Math.max(0, Math.round((performance.now() - tInputStart) * 1000));
 
-    // 2. Pre-step TS gameplay hook (skipped while paused) -> Wasm `sim_step_frame` -> Post-step hook
+    // 2. Pre-step TS gameplay hook + Wasm sim step (lockstep canonical accumulator OR legacy `sim_step_frame(dt)`)
     const prevTickCount = sim.sim_tick_count();
-    const tSimStart = performance.now();
+    const gameHost = this.options.gameHost;
+    const fixedHook = gameHost?.onBeforeFixedTick ?? gameHost?.stepFixedTick ?? gameHost?.fixedUpdate;
+    const useLockstep = Boolean(
+      fixedHook &&
+        this.gameContext &&
+        typeof sim.sim_step_ticks === 'function',
+    );
+
+    let gameplayMsAcc = 0;
+    let simMsAcc = 0;
+    let audioMsAcc = 0;
+    let emittedAudioPackets = 0;
+
     if (!this.paused && this.gameContext) {
-      this.options.gameHost?.beforeStep?.(dtSeconds, this.gameContext);
+      if (useLockstep && fixedHook) {
+        const tFramePre = performance.now();
+        if (gameHost?.onBeforeFrame) {
+          gameHost.onBeforeFrame(dtSeconds, this.gameContext);
+        } else {
+          gameHost?.beforeStep?.(dtSeconds, this.gameContext);
+        }
+        gameplayMsAcc += performance.now() - tFramePre;
+
+        const clampedDt = dtSeconds > 0.1 ? 0.1 : dtSeconds < 0 ? 0 : dtSeconds;
+        this.fixedAccumulatorS += clampedDt;
+        let ticksTaken = 0;
+
+        while (
+          this.fixedAccumulatorS >= FIXED_STEP_DT &&
+          ticksTaken < MAX_FIXED_TICKS_PER_FRAME
+        ) {
+          const tGp = performance.now();
+          fixedHook(FIXED_STEP_DT, ticksTaken, this.gameContext);
+          gameplayMsAcc += performance.now() - tGp;
+
+          const tSim = performance.now();
+          sim.sim_step_ticks!(1);
+          simMsAcc += performance.now() - tSim;
+          this.checkWasmMemoryGrowth(sim);
+
+          const tAud = performance.now();
+          const tickAudioCount = sim.sim_audio_outbox_len();
+          if (tickAudioCount > 0) {
+            this.audioTransport.enqueueBatchFromWasmMemory(
+              sim.memory.buffer,
+              sim.sim_audio_outbox_ptr(),
+              tickAudioCount,
+            );
+            emittedAudioPackets += tickAudioCount;
+            this.emittedAudioPacketsTotal += tickAudioCount;
+          }
+          audioMsAcc += performance.now() - tAud;
+
+          if (gameHost?.onAfterFixedTick) {
+            const tPostTick = performance.now();
+            gameHost.onAfterFixedTick(FIXED_STEP_DT, ticksTaken, this.gameContext);
+            gameplayMsAcc += performance.now() - tPostTick;
+          }
+
+          this.fixedAccumulatorS -= FIXED_STEP_DT;
+          ticksTaken += 1;
+        }
+        if (ticksTaken === MAX_FIXED_TICKS_PER_FRAME && this.fixedAccumulatorS >= FIXED_STEP_DT) {
+          this.fixedAccumulatorS = 0;
+        }
+
+        const tPresSim = performance.now();
+        const presAudioCount = sim.sim_step_frame(0);
+        simMsAcc += performance.now() - tPresSim;
+        this.checkWasmMemoryGrowth(sim);
+
+        const tPresAud = performance.now();
+        if (presAudioCount > 0) {
+          this.audioTransport.enqueueBatchFromWasmMemory(
+            sim.memory.buffer,
+            sim.sim_audio_outbox_ptr(),
+            presAudioCount,
+          );
+          emittedAudioPackets += presAudioCount;
+          this.emittedAudioPacketsTotal += presAudioCount;
+        }
+        this.audioTransport.flush(sim.sim_tick_count());
+        audioMsAcc += performance.now() - tPresAud;
+
+        const tFramePost = performance.now();
+        if (gameHost?.onAfterFrame) {
+          gameHost.onAfterFrame(dtSeconds, ticksTaken, this.gameContext);
+        } else {
+          gameHost?.afterStep?.(dtSeconds, this.gameContext);
+        }
+        gameplayMsAcc += performance.now() - tFramePost;
+      } else {
+        const tGpBefore = performance.now();
+        gameHost?.beforeStep?.(dtSeconds, this.gameContext);
+        gameplayMsAcc += performance.now() - tGpBefore;
+
+        const tSim = performance.now();
+        emittedAudioPackets = sim.sim_step_frame(dtSeconds);
+        simMsAcc += performance.now() - tSim;
+        this.checkWasmMemoryGrowth(sim);
+
+        const tGpAfter = performance.now();
+        gameHost?.afterStep?.(dtSeconds, this.gameContext);
+        gameplayMsAcc += performance.now() - tGpAfter;
+
+        const tAud = performance.now();
+        if (emittedAudioPackets > 0) {
+          this.audioTransport.enqueueBatchFromWasmMemory(
+            sim.memory.buffer,
+            sim.sim_audio_outbox_ptr(),
+            emittedAudioPackets,
+          );
+          this.emittedAudioPacketsTotal += emittedAudioPackets;
+        }
+        this.audioTransport.flush(sim.sim_tick_count());
+        audioMsAcc += performance.now() - tAud;
+      }
+    } else if (!this.paused) {
+      const tSim = performance.now();
+      emittedAudioPackets = sim.sim_step_frame(dtSeconds);
+      simMsAcc += performance.now() - tSim;
+      this.checkWasmMemoryGrowth(sim);
+
+      const tAud = performance.now();
+      if (emittedAudioPackets > 0) {
+        this.audioTransport.enqueueBatchFromWasmMemory(
+          sim.memory.buffer,
+          sim.sim_audio_outbox_ptr(),
+          emittedAudioPackets,
+        );
+        this.emittedAudioPacketsTotal += emittedAudioPackets;
+      }
+      this.audioTransport.flush(sim.sim_tick_count());
+      audioMsAcc += performance.now() - tAud;
+    } else {
+      const tAud = performance.now();
+      this.audioTransport.flush(prevTickCount);
+      audioMsAcc += performance.now() - tAud;
     }
-    const emittedAudioPackets = this.paused ? 0 : sim.sim_step_frame(dtSeconds);
-    this.checkWasmMemoryGrowth(sim);
-    if (!this.paused && this.gameContext) {
-      this.options.gameHost?.afterStep?.(dtSeconds, this.gameContext);
-    }
-    const simStepMs = performance.now() - tSimStart;
+
+    const simStepMs = gameplayMsAcc + simMsAcc;
     this.lastSimStepMs = simStepMs;
+    this.lastGameplayUs = Math.max(0, Math.round(gameplayMsAcc * 1000));
+    this.lastSimStepUs = Math.max(0, Math.round(simMsAcc * 1000));
+    this.lastAudioFlushUs = Math.max(0, Math.round(audioMsAcc * 1000));
 
     const newTickCount = sim.sim_tick_count();
     // Skip cold startup pipeline-compile frames (`renderedFrameCount < 6`) and normalize multi-tick
@@ -803,17 +854,6 @@ export class EngineRuntimeCore {
         this.evenInterpCount += 1;
       }
     }
-
-    // 3. Forward outgoing 32-byte `AudioCommandPacket`s to sole-producer Audio transport
-    if (emittedAudioPackets > 0) {
-      this.audioTransport.enqueueBatchFromWasmMemory(
-        sim.memory.buffer,
-        sim.sim_audio_outbox_ptr(),
-        emittedAudioPackets,
-      );
-      this.emittedAudioPacketsTotal += emittedAudioPackets;
-    }
-    this.audioTransport.flush(newTickCount);
 
     // 4. Sample lock-free AudioWorklet telemetry & update Zero-GC HUD snapshot in-place
     this.audioTransport.readTelemetry(this.audioTelemetry);
@@ -835,11 +875,11 @@ export class EngineRuntimeCore {
     hud.vramTexturesBytes = this.renderer.streamer.vramUsedBytes;
 
     // 5. Execute zero-copy Wasm arena sync + VAT/Hero sync + WebGPU/WebGL2 draw + Debug overlays + Tier-2 HUD pass
+    const tGpuSyncStart = performance.now();
     const animHeaderByteOffset = this.getValidAnimHeaderOffset(sim);
     const navOffsets = this.getValidNavDebugOffsets(sim);
     const debugDrawByteOffset = this.getValidDebugDrawOffset(sim);
-
-    const tGpuStart = performance.now();
+    const tGpuEncodeStart = performance.now();
     const syncRes = this.renderer.renderFromWasm(
       sim.memory,
       sim.sim_render_header_ptr(),
@@ -853,7 +893,10 @@ export class EngineRuntimeCore {
           : {}),
       },
     );
-    this.lastGpuEncodeMs = performance.now() - tGpuStart;
+    const tGpuEnd = performance.now();
+    this.lastGpuSyncUs = Math.max(0, Math.round((tGpuEncodeStart - tGpuSyncStart) * 1000));
+    this.lastGpuEncodeUs = Math.max(0, Math.round((tGpuEnd - tGpuEncodeStart) * 1000));
+    this.lastGpuEncodeMs = tGpuEnd - tGpuEncodeStart;
     this.lastUploadBytes = syncRes.uploadedBytes;
     this.lastCameraPos[0] = syncRes.cameraPosition[0];
     this.lastCameraPos[1] = syncRes.cameraPosition[1];
@@ -1335,11 +1378,27 @@ export class EngineRuntimeCore {
   public getMetricsSnapshot(): EngineRuntimeMetrics {
     const sim = this.simExports;
     this.audioTransport.readTelemetry(this.audioTelemetry);
+    const simHeapUsedBytes =
+      sim && typeof sim.sim_heap_used_bytes === 'function'
+        ? sim.sim_heap_used_bytes() >>> 0
+        : 0;
+    if (sim && typeof sim.sim_voice_occlusion === 'function') {
+      const sampled = sim.sim_voice_occlusion(this.lastVoiceProbeId);
+      if (Number.isFinite(sampled)) {
+        this.lastVoiceOcclusion = sampled;
+      }
+    }
     return {
       fps: this.smoothedFps,
       frameTimeMs: this.lastFrameTimeMs,
       simStepMs: this.lastSimStepMs,
       gpuEncodeMs: this.lastGpuEncodeMs,
+      inputDrainUs: this.lastInputDrainUs,
+      gameplayUs: this.lastGameplayUs,
+      simStepUs: this.lastSimStepUs,
+      audioFlushUs: this.lastAudioFlushUs,
+      gpuSyncUs: this.lastGpuSyncUs,
+      gpuEncodeUs: this.lastGpuEncodeUs,
       p50SimStepMs: computePercentileFromRing(this.oddSimStepRing, this.oddSimStepCount, 0.5),
       p95SimStepMs: computePercentileFromRing(this.oddSimStepRing, this.oddSimStepCount, 0.95),
       oddTickSampleCount: this.oddSimStepCount,
@@ -1352,7 +1411,9 @@ export class EngineRuntimeCore {
       activeBuckets: sim ? sim.sim_active_bucket_count() : 0,
       awakeBodies: sim ? sim.sim_awake_body_count() : 0,
       frameArenaUsedBytes: sim ? sim.sim_frame_arena_used_bytes() : 0,
+      simHeapUsedBytes,
       lastAcousticRaysCast: sim ? sim.sim_last_acoustic_rays_cast() : 0,
+      lastVoiceOcclusion: this.lastVoiceOcclusion,
       wasmMemoryBytes: sim ? sim.memory.buffer.byteLength : 0,
       memoryGrowCount: this.memoryGrowCount,
       emittedAudioPacketsTotal: this.emittedAudioPacketsTotal,
@@ -1368,6 +1429,106 @@ export class EngineRuntimeCore {
       hostMode: this.hostMode,
       paused: this.paused,
     };
+  }
+
+  public getRenderer(): EngineRenderer {
+    return this.renderer;
+  }
+
+  public setDynamicLights(lights: readonly DynamicLightDesc[]): void {
+    this.renderer.setDynamicLights(lights);
+  }
+
+  public setProjectedDecals(decals: readonly ProjectedDecalDesc[]): void {
+    this.renderer.setProjectedDecals(decals);
+  }
+
+  public registerDecalAtlas(atlas: DecalAtlasConfig): void {
+    this.renderer.registerDecalAtlas(atlas);
+  }
+
+  public addStaticWorldChunk(
+    source: THREE.Object3D | GLTF,
+    options?: StaticWorldChunkOptions,
+  ): StaticWorldChunkHandle {
+    return this.renderer.addStaticWorldChunk(source, options);
+  }
+
+  public loadStaticWorldChunk(
+    url: string,
+    options?: StaticWorldChunkOptions,
+  ): Promise<StaticWorldChunkHandle> {
+    return this.renderer.loadStaticWorldChunk(url, options);
+  }
+
+  public readVoiceOcclusion(voiceId: number): number {
+    const id = voiceId >>> 0;
+    this.lastVoiceProbeId = id;
+    const sim = this.simExports;
+    if (!sim || typeof sim.sim_voice_occlusion !== 'function') {
+      return 0;
+    }
+    const occ = sim.sim_voice_occlusion(id);
+    const safe = Number.isFinite(occ) ? occ : 0;
+    this.lastVoiceOcclusion = safe;
+    return safe;
+  }
+
+  public readEntityPoses(entityIds: readonly number[]): EngineEntityPoseRecord[] {
+    const sim = this.simExports;
+    const out: EngineEntityPoseRecord[] = [];
+    if (
+      !sim ||
+      typeof sim.sim_entity_pose !== 'function' ||
+      typeof sim.sim_scratch_ptr !== 'function'
+    ) {
+      for (let i = 0; i < entityIds.length; i++) {
+        out.push({
+          entity: entityIds[i]! >>> 0,
+          alive: false,
+          x: 0,
+          y: 0,
+          z: 0,
+          qx: 0,
+          qy: 0,
+          qz: 0,
+          qw: 1,
+        });
+      }
+      return out;
+    }
+    const scratchPtr = sim.sim_scratch_ptr() >>> 0;
+    const dv = scratchPtr > 0 ? this.getMemoryDataView(sim.memory.buffer) : null;
+    for (let i = 0; i < entityIds.length; i++) {
+      const id = entityIds[i]! >>> 0;
+      const ok = dv !== null ? sim.sim_entity_pose(id, scratchPtr) !== 0 : false;
+      if (!ok || dv === null) {
+        out.push({
+          entity: id,
+          alive: false,
+          x: 0,
+          y: 0,
+          z: 0,
+          qx: 0,
+          qy: 0,
+          qz: 0,
+          qw: 1,
+        });
+      } else {
+        out.push({
+          entity: id,
+          alive: true,
+          x: dv.getFloat32(scratchPtr, true),
+          y: dv.getFloat32(scratchPtr + 4, true),
+          z: dv.getFloat32(scratchPtr + 8, true),
+          qx: dv.getFloat32(scratchPtr + 12, true),
+          qy: dv.getFloat32(scratchPtr + 16, true),
+          qz: dv.getFloat32(scratchPtr + 20, true),
+          qw: dv.getFloat32(scratchPtr + 24, true),
+        });
+      }
+    }
+    return out;
   }
 
   /**

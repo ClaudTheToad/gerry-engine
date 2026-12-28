@@ -69,6 +69,9 @@ export type {
   EngineAiInfoSnapshot,
   EngineAiSnapshot,
   EngineAiStatsSnapshot,
+  EngineAnimMarkerPayload,
+  EngineAudioUploadRequest,
+  EngineEntityPoseRecord,
   EngineGameBridgeApi,
   EngineGameHost,
   EngineGameHostContext,
@@ -81,6 +84,8 @@ export type {
   EngineRuntimeUiEventPayload,
   EngineSimdTier,
   EngineSliceStateSnapshot,
+  EngineStateProbe,
+  EngineStateProbeSnapshot,
   SimFeatureEntry,
   SimWasmExports,
   WorkerIncomingMessage,
@@ -89,14 +94,28 @@ export type {
 } from './types';
 
 export {
-  EngineRuntimeCore,
   aiQualityTierToEnum,
   resolveAiBudgetPreset,
   resolveAiQualityTier,
   type ResolvedAiBudgetSelection,
-} from './runtime-core';
+} from './ai-tiers';
+
+export { EngineRuntimeCore } from './runtime-core';
+
+export {
+  instantiateSimWasm,
+  loadSimWasmModule,
+  type LoadSimWasmOptions,
+  type LoadedSimWasmModule,
+} from './wasm-loader';
 
 export { attachEngineWorkerSession, dispatchNavCommand, type WorkerSessionHooks } from './engine.worker';
+
+export {
+  createWorkerSoundUploader,
+  type WorkerScopePortLike,
+  type WorkerSoundUploaderBridge,
+} from './worker-sound';
 
 export {
   bootstrapEngine,

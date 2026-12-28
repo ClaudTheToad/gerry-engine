@@ -95,6 +95,35 @@ export interface SimWasmExports {
   sim_ai_stats_ptr?(): number;
   sim_ai_flight_ptr?(): number;
   sim_debug_draw_ptr?(): number;
+
+  // Optional Wave 2 v0.3 physics query, character controller, tiled nav, acoustics & heap telemetry exports
+  sim_physics_query_ptr?(): number;
+  sim_physics_query_exec?(count: number): number;
+  sim_physics_raycast?(
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    maxToi: number,
+    flags: number,
+    groupsU32: number,
+    excludeEntity: number,
+    outPtr: number,
+  ): number;
+  sim_char_state?(entity: number, outPtr: number): number;
+  sim_nav_are_connected?(x0: number, z0: number, x1: number, z1: number): number;
+  sim_nav_sample_tiled?(
+    goalId: number,
+    gx: number,
+    gz: number,
+    ax: number,
+    az: number,
+    outPtr: number,
+  ): number;
+  sim_voice_occlusion?(voiceTokenOrId: number): number;
+  sim_heap_used_bytes?(): number;
 }
 
 export interface SimFeatureEntry {
@@ -249,6 +278,63 @@ export interface EngineGameBridgeApi {
   readFlightRecords(out?: EngineAiFlightRecord[]): EngineAiFlightRecord[];
 }
 
+export interface EngineAudioUploadRequest {
+  readonly assetId: number;
+  readonly format: 'pcm-f32' | 'pcm-i16' | 'ima-adpcm' | 'encoded-url';
+  readonly data?: ArrayBuffer | Uint8Array | Float32Array | Int16Array;
+  readonly url?: string;
+  readonly channels?: 1 | 2;
+  readonly sampleRateHz?: number;
+  readonly sampleFrames?: number;
+  readonly loopStartFrame?: number;
+  readonly loopEndFrame?: number;
+  readonly timeoutMs?: number;
+}
+
+export interface EngineAnimMarkerPayload {
+  readonly entity: number;
+  readonly clip: number;
+  readonly marker: number;
+  readonly aux16: number;
+  readonly flags: number;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly magnitude: number;
+  readonly tick: number;
+}
+
+export interface EngineEntityPoseRecord {
+  readonly entity: number;
+  readonly alive: boolean;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly qx: number;
+  readonly qy: number;
+  readonly qz: number;
+  readonly qw: number;
+}
+
+export interface EngineStateProbeSnapshot {
+  readonly metrics: EngineRuntimeMetrics;
+  readonly aiSnapshot: EngineAiSnapshot;
+  readonly navSnapshot: EngineNavSnapshot;
+  readonly uiState: Float32Array;
+}
+
+export interface EngineStateProbe {
+  readonly metrics: EngineRuntimeMetrics;
+  readonly aiSnapshot: EngineAiSnapshot;
+  readonly navSnapshot: EngineNavSnapshot;
+  readonly uiState: Float32Array;
+  voiceOcclusion(voiceId: number): number | Promise<number>;
+  entityPoses(
+    entityIds: readonly number[],
+  ): EngineEntityPoseRecord[] | Promise<EngineEntityPoseRecord[]>;
+  refresh?(): Promise<EngineStateProbeSnapshot>;
+}
+
 export interface EngineGameHostContext {
   readonly sim: SimWasmExports;
   readonly renderer: EngineRenderer;
@@ -257,6 +343,13 @@ export interface EngineGameHostContext {
   readonly hostMode: EngineHostMode;
   readonly abiVersion: number;
   readonly features: ReadonlyMap<number, SimFeatureEntry>;
+  readonly dim?: 2 | 3;
+  readonly audioSampleRateHz?: number;
+  readonly sceneUrl?: string;
+  readonly sceneGcolBytes?: Uint8Array;
+  readonly sceneData?: unknown;
+  readonly setStagedSceneGcolBytes?: (bytes: Uint8Array | undefined) => void;
+  readonly uploadSounds?: (requests: readonly EngineAudioUploadRequest[]) => Promise<void>;
 }
 
 export interface EngineGameHost {
@@ -264,6 +357,32 @@ export interface EngineGameHost {
   onInit?(ctx: EngineGameHostContext): void | Promise<void>;
   beforeStep?(dtSeconds: number, ctx: EngineGameHostContext): void;
   afterStep?(dtSeconds: number, ctx: EngineGameHostContext): void;
+  onBeforeFrame?(dtSeconds: number, ctx: EngineGameHostContext): void;
+  onBeforeFixedTick?(
+    fixedDtSeconds: number,
+    tickIndex: number,
+    ctx: EngineGameHostContext,
+  ): void;
+  stepFixedTick?(
+    fixedDtSeconds: number,
+    tickIndex: number,
+    ctx: EngineGameHostContext,
+  ): void;
+  fixedUpdate?(
+    fixedDtSeconds: number,
+    tickIndex: number,
+    ctx: EngineGameHostContext,
+  ): void;
+  onAfterFixedTick?(
+    fixedDtSeconds: number,
+    tickIndex: number,
+    ctx: EngineGameHostContext,
+  ): void;
+  onAfterFrame?(
+    dtSeconds: number,
+    ticksExecuted: number,
+    ctx: EngineGameHostContext,
+  ): void;
   readUiState?(ctx: EngineGameHostContext, outSlots: Float32Array): boolean | void;
   dispose?(): void | Promise<void>;
 }
@@ -276,6 +395,8 @@ export interface EngineRuntimeCoreOptions {
   readonly inputTransport: InputTransport;
   readonly audioTransport: AudioCommandTransport;
   readonly hostMode: EngineHostMode;
+  readonly dim?: 2 | 3;
+  readonly audioSampleRateHz?: number;
   readonly simWasmBaseUrl?: string;
   readonly simWasmBytesOverride?: BufferSource;
   readonly forceSimd128?: boolean;
@@ -296,7 +417,10 @@ export interface EngineRuntimeCoreOptions {
   readonly debugDraw?: boolean;
   readonly debugDrawMask?: number;
   readonly skipDefaultStaticArchitectureMesh?: boolean;
+  readonly probe?: boolean;
   readonly gameHost?: EngineGameHost;
+  readonly uploadSounds?: (requests: readonly EngineAudioUploadRequest[]) => Promise<void>;
+  readonly onAnimMarker?: (marker: EngineAnimMarkerPayload) => void;
   readonly onUiStateSnapshot?: (slots: Float32Array) => void;
   readonly onNavSnapshot?: (snapshot: EngineNavSnapshot) => void;
   readonly onAiSnapshot?: (snapshot: EngineAiSnapshot) => void;
@@ -311,6 +435,12 @@ export interface EngineRuntimeMetrics {
   frameTimeMs: number;
   simStepMs: number;
   gpuEncodeMs: number;
+  inputDrainUs: number;
+  gameplayUs: number;
+  simStepUs: number;
+  audioFlushUs: number;
+  gpuSyncUs: number;
+  gpuEncodeUs: number;
   p50SimStepMs: number;
   p95SimStepMs: number;
   oddTickSampleCount: number;
@@ -323,7 +453,9 @@ export interface EngineRuntimeMetrics {
   activeBuckets: number;
   awakeBodies: number;
   frameArenaUsedBytes: number;
+  simHeapUsedBytes: number;
   lastAcousticRaysCast: number;
+  lastVoiceOcclusion: number;
   wasmMemoryBytes: number;
   memoryGrowCount: number;
   emittedAudioPacketsTotal: number;
@@ -441,6 +573,8 @@ export type WorkerIncomingMessage =
       readonly inputSab: SharedArrayBuffer;
       readonly audioRingSab: SharedArrayBuffer | null;
       readonly simWasmBaseUrl: string;
+      readonly dim?: 2 | 3;
+      readonly audioSampleRateHz?: number;
       readonly forceSimd128: boolean;
       readonly forceWebGL: boolean;
       readonly quality: QualityPreset;
@@ -519,6 +653,22 @@ export type WorkerIncomingMessage =
       readonly request: AssetStreamingProbeRequest;
     }
   | {
+      readonly type: 'SOUNDS_UPLOADED';
+      readonly requestId: number;
+      readonly ok: boolean;
+      readonly error?: string;
+    }
+  | {
+      readonly type: 'PROBE_VOICE_OCCLUSION';
+      readonly requestId: number;
+      readonly voiceId: number;
+    }
+  | {
+      readonly type: 'PROBE_ENTITY_POSES';
+      readonly requestId: number;
+      readonly entityIds: readonly number[];
+    }
+  | {
       readonly type: 'DISPOSE';
     };
 
@@ -556,8 +706,27 @@ export type WorkerOutgoingMessage =
     }
   | {
       readonly type: 'UI_EVENT';
-      readonly kind: number;
-      readonly payload: EngineRuntimeUiEventPayload;
+      readonly kind: number | string;
+      readonly payload: EngineRuntimeUiEventPayload | unknown;
+    }
+  | {
+      readonly type: 'ANIM_MARKER';
+      readonly marker: EngineAnimMarkerPayload;
+    }
+  | {
+      readonly type: 'UPLOAD_SOUNDS';
+      readonly requestId: number;
+      readonly requests: readonly EngineAudioUploadRequest[];
+    }
+  | {
+      readonly type: 'VOICE_OCCLUSION';
+      readonly requestId: number;
+      readonly occlusion: number;
+    }
+  | {
+      readonly type: 'ENTITY_POSES';
+      readonly requestId: number;
+      readonly poses: readonly EngineEntityPoseRecord[];
     }
   | {
       readonly type: 'ASSET_STREAMING_PROBE';

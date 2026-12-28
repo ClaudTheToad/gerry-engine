@@ -5,9 +5,10 @@ import {
   supportsWasmRelaxedSimd,
 } from '@gerry-engine/abi';
 import {
-  type AudioCommandTransport,
   AudioEngineHost,
+  AudioSampleFormat,
   SabSpscAudioTransport,
+  type AudioCommandTransport,
   type TransferableMessagePortLike,
   TransferablePoolAudioTransport,
 } from '@gerry-engine/audio-host';
@@ -18,6 +19,7 @@ import {
   LocalBufferInputTransport,
   PointerKeyboardController,
   SabAtomicInputTransport,
+  TouchInputController,
   WebHidDualSenseModule,
 } from '@gerry-engine/platform-input';
 import type {
@@ -25,7 +27,7 @@ import type {
   QualityPreset,
   RenderBackendKind,
 } from '@gerry-engine/renderer-webgpu';
-import { EngineUiOverlay } from '@gerry-engine/ui-layer';
+import { EngineUiOverlay, TouchControls } from '@gerry-engine/ui-layer';
 import type { EngineRuntimeCore } from './runtime-core';
 import type {
   AiQualityTierName,
@@ -33,6 +35,9 @@ import type {
   AssetStreamingProbeResult,
   EngineAiBridgeApi,
   EngineAiSnapshot,
+  EngineAnimMarkerPayload,
+  EngineAudioUploadRequest,
+  EngineEntityPoseRecord,
   EngineGameBridgeApi,
   EngineGameHost,
   EngineHostMode,
@@ -41,6 +46,8 @@ import type {
   EngineRuntimeMetrics,
   EngineRuntimeUiEventPayload,
   EngineSimdTier,
+  EngineStateProbe,
+  EngineStateProbeSnapshot,
   WorkerIncomingMessage,
   WorkerOutgoingMessage,
 } from './types';
@@ -160,6 +167,8 @@ export interface BootstrapEngineOptions {
   readonly canvas: HTMLCanvasElement;
   readonly uiMount: HTMLElement;
   readonly wasmBaseUrl?: string;
+  readonly dim?: 2 | 3;
+  readonly probe?: boolean;
   readonly forceWebGL?: boolean;
   readonly forceModeB?: boolean;
   readonly forceSimd128?: boolean;
@@ -172,7 +181,9 @@ export interface BootstrapEngineOptions {
   readonly workerFactory?: () => Worker;
   /** Optional TS Gameplay host (runs in Mode B when `workerFactory` is omitted). */
   readonly gameHost?: EngineGameHost;
-  /** Optional `.gcol` collision blob URL staged/committed before `sim_init_configured()`. */
+  /** Optional lazy Mode B Gameplay host factory (never invoked in Mode A). */
+  readonly gameHostFactory?: () => EngineGameHost | Promise<EngineGameHost>;
+  /** Optional `.gcol` or `.gscene.json` URL staged/committed before `sim_init_configured()`. */
   readonly sceneUrl?: string;
   /** Optional raw `.gcol` bytes staged/committed before `sim_init_configured()`. */
   readonly sceneGcolBytes?: Uint8Array;
@@ -188,7 +199,12 @@ export interface BootstrapEngineOptions {
   /** Receives `g.ui.state` Float32Array snapshots (`<= 30 Hz` in Mode A worker bridge). */
   readonly onUiState?: (slots: Float32Array) => void;
   /** Receives structured `UI_EVENT` notifications posted by Mode A workers or Mode B hosts. */
-  readonly onUiEvent?: (kind: number, payload: EngineRuntimeUiEventPayload) => void;
+  readonly onUiEvent?: (
+    kind: number | string,
+    payload?: EngineRuntimeUiEventPayload | unknown,
+  ) => void;
+  /** Receives structured `ANIM_MARKER` events posted by Mode A workers or Mode B hosts. */
+  readonly onAnimMarker?: (marker: EngineAnimMarkerPayload) => void;
   /** Maximum milliseconds to await Mode A Engine Worker `READY` handshake (default `30_000`). */
   readonly initTimeoutMs?: number;
   readonly onRuntimeError?: (err: Error) => void;
@@ -203,12 +219,15 @@ export interface EngineBootstrapHandle {
   readonly keybinds: KeybindRegistry;
   readonly pointerKeyboard: PointerKeyboardController;
   readonly gamepadPoller: GamepadPoller;
+  readonly touchController: TouchInputController;
+  readonly touchControls: TouchControls;
   readonly webHidDualSense: WebHidDualSenseModule;
   readonly uiOverlay: EngineUiOverlay;
   readonly audioHost: AudioEngineHost | null;
   readonly game: EngineGameBridgeApi;
   readonly nav: EngineNavApi;
   readonly ai: EngineAiBridgeApi;
+  readonly probe: EngineStateProbe;
   requestMetrics(timeoutMs?: number): Promise<EngineRuntimeMetrics>;
   requestNavSnapshot(timeoutMs?: number): Promise<EngineNavSnapshot>;
   requestAiSnapshot(timeoutMs?: number): Promise<EngineAiSnapshot>;
@@ -303,12 +322,123 @@ export function resolveWasmBaseUrl(
  *   mounting the exact same `EngineRuntimeCore` on Main Thread with `LocalBufferInputTransport`
  *   and `4 × 4,160 B` `TransferablePoolAudioTransport` (`0` code duplication).
  */
+const GAB_MAGIC_U32 = 0x31424147;
+const GAB_VERSION_U16 = 1;
+const GAB_HEADER_LEN = 16;
+const GAB_ENTRY_LEN = 36;
+
+function parseProbeUrlFlag(search = ''): boolean {
+  if (!search) return false;
+  const val = new URLSearchParams(search).get('probe');
+  return val === '1' || val === 'true';
+}
+
+function toExactArrayBuffer(src: ArrayBuffer | Uint8Array): ArrayBuffer {
+  if (src instanceof ArrayBuffer) return src;
+  return src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength) as ArrayBuffer;
+}
+
+function interleaveAudioBufferF32(buffer: AudioBuffer): {
+  pcmData: Float32Array;
+  channels: 1 | 2;
+  sampleRateHz: number;
+} {
+  const ch: 1 | 2 = buffer.numberOfChannels >= 2 ? 2 : 1;
+  const frames = buffer.length;
+  const c0 = buffer.getChannelData(0);
+  if (ch === 1) {
+    return {
+      pcmData: new Float32Array(c0),
+      channels: 1,
+      sampleRateHz: buffer.sampleRate,
+    };
+  }
+  const c1 = buffer.getChannelData(1);
+  const out = new Float32Array(frames * 2);
+  for (let i = 0; i < frames; i++) {
+    out[i * 2] = c0[i]!;
+    out[i * 2 + 1] = c1[i]!;
+  }
+  return {
+    pcmData: out,
+    channels: 2,
+    sampleRateHz: buffer.sampleRate,
+  };
+}
+
+async function uploadGabEntryToAudioHost(
+  host: AudioEngineHost,
+  req: EngineAudioUploadRequest,
+  bytes: Uint8Array,
+  fallbackSampleRateHz: number,
+): Promise<void> {
+  if (bytes.byteLength < GAB_HEADER_LEN) {
+    throw new RangeError(`Invalid .gab container (${bytes.byteLength} B)`);
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (dv.getUint32(0, true) !== GAB_MAGIC_U32 || dv.getUint16(4, true) !== GAB_VERSION_U16) {
+    throw new Error('Invalid .gab header magic or version');
+  }
+  const entryCount = dv.getUint16(6, true);
+  if (entryCount === 0 || GAB_HEADER_LEN + entryCount * GAB_ENTRY_LEN > bytes.byteLength) {
+    throw new RangeError(`Invalid .gab entry count (${entryCount})`);
+  }
+  const off = GAB_HEADER_LEN;
+  const dataOffset = dv.getUint32(off + 8, true);
+  const dataByteLength = dv.getUint32(off + 12, true);
+  const sampleFrames = dv.getUint32(off + 16, true);
+  const sampleRateHz = dv.getUint32(off + 20, true) || fallbackSampleRateHz;
+  const loopStartFrame = req.loopStartFrame ?? dv.getUint32(off + 24, true);
+  const loopEndFrame = req.loopEndFrame ?? dv.getUint32(off + 28, true);
+  const channels = dv.getUint16(off + 32, true) as 1 | 2;
+  const format = dv.getUint16(off + 34, true);
+  const payload = bytes.subarray(dataOffset, dataOffset + dataByteLength);
+
+  if (format === AudioSampleFormat.ImaAdpcm) {
+    await host.uploader.uploadImaAdpcmAsset({
+      assetId: req.assetId,
+      adpcmBlocks: payload,
+      sampleFrames,
+      channels,
+      sampleRateHz,
+      loopStartFrame,
+      loopEndFrame,
+      timeoutMs: req.timeoutMs,
+    });
+  } else if (format === AudioSampleFormat.PcmI16) {
+    const ab = toExactArrayBuffer(payload);
+    await host.uploader.uploadPcmAsset({
+      assetId: req.assetId,
+      pcmData: new Int16Array(ab),
+      channels,
+      sampleRateHz,
+      loopStartFrame,
+      loopEndFrame,
+      timeoutMs: req.timeoutMs,
+    });
+  } else {
+    const ab = toExactArrayBuffer(payload);
+    await host.uploader.uploadPcmAsset({
+      assetId: req.assetId,
+      pcmData: new Float32Array(ab),
+      channels,
+      sampleRateHz,
+      loopStartFrame,
+      loopEndFrame,
+      timeoutMs: req.timeoutMs,
+    });
+  }
+}
+
 export async function bootstrapEngine(
   options: BootstrapEngineOptions,
 ): Promise<EngineBootstrapHandle> {
   const { canvas, uiMount } = options;
   const win = canvas.ownerDocument.defaultView ?? window;
   const wasmBaseUrl = resolveWasmBaseUrl(win, options.wasmBaseUrl);
+  const dim = options.dim === 2 ? 2 : 3;
+  const probeEnabled =
+    options.probe ?? parseProbeUrlFlag(win.location?.search ?? '');
   const forceWebGL = options.forceWebGL ?? false;
   const forceModeB = options.forceModeB ?? false;
   const forceSimd128 = options.forceSimd128 ?? false;
@@ -335,7 +465,7 @@ export async function bootstrapEngine(
   const useModeA =
     isIsolated &&
     !forceModeB &&
-    (!options.gameHost || Boolean(options.workerFactory)) &&
+    ((!options.gameHost && !options.gameHostFactory) || Boolean(options.workerFactory)) &&
     hasOffscreenCanvas &&
     hasWorker &&
     canTransferOffscreen;
@@ -343,6 +473,7 @@ export async function bootstrapEngine(
   const latestUiState = new Float32Array(GAME_UI_SLOTS);
   let latestNavSnapshot: EngineNavSnapshot = { info: null, stats: null };
   let latestAiSnapshot: EngineAiSnapshot = { info: null, stats: null, flightRecords: [] };
+  let latestMetrics: EngineRuntimeMetrics | null = null;
 
   // 1. Initialize AudioEngineHost (`AudioContext` + `#![no_std]` `AudioWorkletNode`) on Main Thread
   let audioHost: AudioEngineHost | null = null;
@@ -365,6 +496,119 @@ export async function bootstrapEngine(
     silentAudioFallback = createSilentFallbackAudioTransport(useModeA);
     audioTransport = silentAudioFallback.transport;
   }
+
+  const audioSampleRateHz = audioHost?.context?.sampleRate ?? 48_000;
+
+  const uploadAudioRequests = async (
+    requests: readonly EngineAudioUploadRequest[],
+  ): Promise<void> => {
+    if (requests.length === 0 || !audioHost?.uploader) return;
+    const baseHref = win.location?.href ?? 'http://localhost/';
+    for (const req of requests) {
+      if (req.format === 'encoded-url') {
+        if (!req.url) {
+          throw new Error(`Audio upload request for asset ${req.assetId} missing url`);
+        }
+        const resolvedUrl = new URL(req.url, baseHref).href;
+        const resp = await fetch(resolvedUrl);
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch audio asset ${resolvedUrl}: HTTP ${resp.status}`);
+        }
+        const rawBuf = await resp.arrayBuffer();
+        const u8 = new Uint8Array(rawBuf);
+        if (
+          u8.byteLength >= 4 &&
+          u8[0] === 0x47 &&
+          u8[1] === 0x41 &&
+          u8[2] === 0x42 &&
+          u8[3] === 0x31
+        ) {
+          await uploadGabEntryToAudioHost(audioHost, req, u8, audioSampleRateHz);
+        } else {
+          if (typeof audioHost.context?.decodeAudioData !== 'function') {
+            throw new Error(
+              `AudioContext.decodeAudioData unavailable while loading ${resolvedUrl}`,
+            );
+          }
+          const decoded = await audioHost.context.decodeAudioData(rawBuf.slice(0));
+          const interleaved = interleaveAudioBufferF32(decoded);
+          await audioHost.uploader.uploadPcmAsset({
+            assetId: req.assetId,
+            pcmData: interleaved.pcmData,
+            channels: interleaved.channels,
+            sampleRateHz: interleaved.sampleRateHz,
+            loopStartFrame: req.loopStartFrame,
+            loopEndFrame: req.loopEndFrame,
+            timeoutMs: req.timeoutMs,
+          });
+        }
+      } else if (req.format === 'ima-adpcm') {
+        if (!req.data || !req.sampleFrames) {
+          throw new Error(`IMA-ADPCM upload request for asset ${req.assetId} missing data/sampleFrames`);
+        }
+        const adpcmBlocks =
+          req.data instanceof Uint8Array
+            ? req.data
+            : new Uint8Array(toExactArrayBuffer(req.data as ArrayBuffer));
+        await audioHost.uploader.uploadImaAdpcmAsset({
+          assetId: req.assetId,
+          adpcmBlocks,
+          sampleFrames: req.sampleFrames,
+          channels: req.channels ?? 1,
+          sampleRateHz: req.sampleRateHz ?? audioSampleRateHz,
+          loopStartFrame: req.loopStartFrame,
+          loopEndFrame: req.loopEndFrame,
+          timeoutMs: req.timeoutMs,
+        });
+      } else if (req.format === 'pcm-i16') {
+        if (!req.data) {
+          throw new Error(`PCM-I16 upload request for asset ${req.assetId} missing data`);
+        }
+        const pcmData =
+          req.data instanceof Int16Array
+            ? req.data
+            : req.data instanceof ArrayBuffer
+              ? new Int16Array(req.data)
+              : new Int16Array(
+                  req.data.buffer,
+                  req.data.byteOffset,
+                  req.data.byteLength >>> 1,
+                );
+        await audioHost.uploader.uploadPcmAsset({
+          assetId: req.assetId,
+          pcmData,
+          channels: req.channels ?? 1,
+          sampleRateHz: req.sampleRateHz ?? audioSampleRateHz,
+          loopStartFrame: req.loopStartFrame,
+          loopEndFrame: req.loopEndFrame,
+          timeoutMs: req.timeoutMs,
+        });
+      } else {
+        if (!req.data) {
+          throw new Error(`PCM-F32 upload request for asset ${req.assetId} missing data`);
+        }
+        const pcmData =
+          req.data instanceof Float32Array
+            ? req.data
+            : req.data instanceof ArrayBuffer
+              ? new Float32Array(req.data)
+              : new Float32Array(
+                  req.data.buffer,
+                  req.data.byteOffset,
+                  req.data.byteLength >>> 2,
+                );
+        await audioHost.uploader.uploadPcmAsset({
+          assetId: req.assetId,
+          pcmData,
+          channels: req.channels ?? 1,
+          sampleRateHz: req.sampleRateHz ?? audioSampleRateHz,
+          loopStartFrame: req.loopStartFrame,
+          loopEndFrame: req.loopEndFrame,
+          timeoutMs: req.timeoutMs,
+        });
+      }
+    }
+  };
 
   let worker: Worker | null = null;
   let workerFailed = false;
@@ -478,6 +722,22 @@ export async function bootstrapEngine(
       timer: ReturnType<typeof setTimeout>;
     }
   >();
+  const pendingVoiceOcclusions = new Map<
+    number,
+    {
+      resolve: (occ: number) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  const pendingEntityPoses = new Map<
+    number,
+    {
+      resolve: (poses: EngineEntityPoseRecord[]) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   const rejectAllPendingMetrics = (err: Error): void => {
     for (const [, waiter] of pendingMetrics) {
@@ -500,6 +760,16 @@ export async function bootstrapEngine(
       waiter.reject(err);
     }
     pendingAiSnapshots.clear();
+    for (const [, waiter] of pendingVoiceOcclusions) {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    }
+    pendingVoiceOcclusions.clear();
+    for (const [, waiter] of pendingEntityPoses) {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    }
+    pendingEntityPoses.clear();
   };
 
   let syncGamepadLoopState = (): void => {};
@@ -522,8 +792,11 @@ export async function bootstrapEngine(
     syncGamepadLoopState();
   };
 
+  let touchController!: TouchInputController;
+
   const setEnginePaused = (paused: boolean): void => {
     pointerKeyboard.setUiInputCaptured(paused);
+    touchController?.setUiInputCaptured(paused);
     if (paused) {
       if (win.document.pointerLockElement === canvas) {
         win.document.exitPointerLock?.();
@@ -598,9 +871,27 @@ export async function bootstrapEngine(
 
   const gamepadPoller = new GamepadPoller({
     transport: inputTransport,
+    keybinds,
     onPauseToggleRequested: () => {
       uiOverlay.togglePause();
     },
+  });
+
+  touchController = new TouchInputController({
+    transport: inputTransport,
+    onPauseToggleRequested: () => {
+      uiOverlay.togglePause();
+    },
+  });
+  touchController.attachSurface(canvas, win);
+  const isTouchDevice = Boolean(
+    (win.navigator?.maxTouchPoints ?? 0) > 0 ||
+      (typeof win.matchMedia === 'function' && win.matchMedia('(pointer: coarse)').matches),
+  );
+  const touchControls = new TouchControls({
+    mountNode: uiMount,
+    controller: touchController,
+    initialVisible: isTouchDevice,
   });
 
   const webHidDualSense = new WebHidDualSenseModule(inputTransport, undefined, {
@@ -630,8 +921,14 @@ export async function bootstrapEngine(
     },
     onPauseChange: (paused) => setEnginePaused(paused),
     onAudioBusGainChange: (busId, gain) => setEngineBusGain(busId, gain),
-    onMouseSensitivityChange: (sens) => pointerKeyboard.setMouseSensitivity(sens),
-    onInvertYChange: (invertY) => pointerKeyboard.setInvertY(invertY),
+    onMouseSensitivityChange: (sens) => {
+      pointerKeyboard.setMouseSensitivity(sens);
+      touchController.setLookSensitivity(sens);
+    },
+    onInvertYChange: (invertY) => {
+      pointerKeyboard.setInvertY(invertY);
+      touchController.setInvertY(invertY);
+    },
     onConnectWebHidRequested: () => webHidDualSense.requestAndConnect(),
   });
 
@@ -700,6 +997,7 @@ export async function bootstrapEngine(
         worker.onmessage = (ev: MessageEvent<WorkerOutgoingMessage>): void => {
           const data = ev.data;
           if (data.type === 'READY') {
+            latestMetrics = data.metrics;
             if (data.nav) {
               latestNavSnapshot = data.nav;
             }
@@ -712,6 +1010,7 @@ export async function bootstrapEngine(
               resolve({ backend: data.backend, simdTier: data.simdTier });
             }
           } else if (data.type === 'METRICS') {
+            latestMetrics = data.metrics;
             const waiter = pendingMetrics.get(data.requestId);
             if (waiter) {
               clearTimeout(waiter.timer);
@@ -756,6 +1055,47 @@ export async function bootstrapEngine(
             options.onUiState?.(latestUiState);
           } else if (data.type === 'UI_EVENT') {
             options.onUiEvent?.(data.kind, data.payload);
+          } else if (data.type === 'ANIM_MARKER') {
+            options.onAnimMarker?.(data.marker);
+          } else if (data.type === 'UPLOAD_SOUNDS') {
+            void uploadAudioRequests(data.requests)
+              .then(() => {
+                if (!disposed && !workerFailed && worker) {
+                  const ack: WorkerIncomingMessage = {
+                    type: 'SOUNDS_UPLOADED',
+                    requestId: data.requestId,
+                    ok: true,
+                  };
+                  worker.postMessage(ack);
+                }
+              })
+              .catch((err) => {
+                if (!disposed && !workerFailed && worker) {
+                  const msgErr =
+                    err instanceof Error ? err.message : String(err);
+                  const ack: WorkerIncomingMessage = {
+                    type: 'SOUNDS_UPLOADED',
+                    requestId: data.requestId,
+                    ok: false,
+                    error: msgErr,
+                  };
+                  worker.postMessage(ack);
+                }
+              });
+          } else if (data.type === 'VOICE_OCCLUSION') {
+            const waiter = pendingVoiceOcclusions.get(data.requestId);
+            if (waiter) {
+              clearTimeout(waiter.timer);
+              pendingVoiceOcclusions.delete(data.requestId);
+              waiter.resolve(data.occlusion);
+            }
+          } else if (data.type === 'ENTITY_POSES') {
+            const waiter = pendingEntityPoses.get(data.requestId);
+            if (waiter) {
+              clearTimeout(waiter.timer);
+              pendingEntityPoses.delete(data.requestId);
+              waiter.resolve([...data.poses]);
+            }
           } else if (data.type === 'DISPOSED') {
             workerDisposedResolve?.();
             workerDisposedResolve = null;
@@ -788,6 +1128,20 @@ export async function bootstrapEngine(
                 clearTimeout(probeWaiter.timer);
                 pendingAssetProbes.delete(data.requestId);
                 probeWaiter.reject(err);
+                return;
+              }
+              const occWaiter = pendingVoiceOcclusions.get(data.requestId);
+              if (occWaiter) {
+                clearTimeout(occWaiter.timer);
+                pendingVoiceOcclusions.delete(data.requestId);
+                occWaiter.reject(err);
+                return;
+              }
+              const posesWaiter = pendingEntityPoses.get(data.requestId);
+              if (posesWaiter) {
+                clearTimeout(posesWaiter.timer);
+                pendingEntityPoses.delete(data.requestId);
+                posesWaiter.reject(err);
               }
               return;
             }
@@ -837,6 +1191,8 @@ export async function bootstrapEngine(
         inputSab: inputTransport.buffer as SharedArrayBuffer,
         audioRingSab: audioTransport.sharedRingBuffer,
         simWasmBaseUrl: wasmBaseUrl,
+        dim,
+        audioSampleRateHz,
         forceSimd128,
         forceWebGL,
         quality,
@@ -872,9 +1228,16 @@ export async function bootstrapEngine(
       negotiatedBackend = ready.backend;
       negotiatedSimd = ready.simdTier;
     } else {
-      // Lazy-load `EngineRuntimeCore` (and Three.js WebGPU renderer) ONLY on the Mode B Main-Thread path
-      // so Mode A keeps the Main Thread entry bundle lightweight.
-      const { EngineRuntimeCore } = await import('./runtime-core');
+      // Lazy-load `EngineRuntimeCore` (and Three.js WebGPU renderer) + optional `gameHostFactory`
+      // ONLY on the Mode B Main-Thread path so Mode A keeps the Main Thread entry lightweight.
+      const [{ EngineRuntimeCore }, resolvedGameHost] = await Promise.all([
+        import('./runtime-core'),
+        options.gameHost
+          ? Promise.resolve(options.gameHost)
+          : options.gameHostFactory
+            ? Promise.resolve(options.gameHostFactory())
+            : Promise.resolve(undefined),
+      ]);
       mainThreadCore = new EngineRuntimeCore({
         canvas,
         width: initCssW,
@@ -883,6 +1246,8 @@ export async function bootstrapEngine(
         inputTransport,
         audioTransport,
         hostMode: 'main-fallback',
+        dim,
+        audioSampleRateHz,
         simWasmBaseUrl: wasmBaseUrl,
         forceSimd128,
         forceWebGL,
@@ -902,7 +1267,10 @@ export async function bootstrapEngine(
         debugDraw: options.debugDraw,
         debugDrawMask: options.debugDrawMask,
         skipDefaultStaticArchitectureMesh: options.skipDefaultStaticArchitectureMesh,
-        gameHost: options.gameHost,
+        probe: probeEnabled,
+        gameHost: resolvedGameHost,
+        uploadSounds: uploadAudioRequests,
+        onAnimMarker: options.onAnimMarker,
         onUiStateSnapshot: (slots) => {
           latestUiState.set(slots.subarray(0, GAME_UI_SLOTS));
           options.onUiState?.(latestUiState);
@@ -921,6 +1289,8 @@ export async function bootstrapEngine(
     win.removeEventListener('focus', onWindowFocus);
     detachAudioStateListener();
     pointerKeyboard.detach();
+    touchControls.dispose();
+    touchController.detachSurface();
     await webHidDualSense.disconnect();
     uiOverlay.dispose();
     if (worker) {
@@ -1272,6 +1642,227 @@ export async function bootstrapEngine(
         readStats: () => latestNavSnapshot.stats,
       };
 
+  const requestMetricsFn = async (timeoutMs = 20_000): Promise<EngineRuntimeMetrics> => {
+    if (mainThreadCore) {
+      return mainThreadCore.getMetricsSnapshot();
+    }
+    if (workerFailed) {
+      throw workerFailureError ?? new Error('Engine worker crashed');
+    }
+    if (!worker || disposed) {
+      throw new Error('Engine runtime has been disposed');
+    }
+    const safeTimeoutMs =
+      Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
+    const requestId = nextMetricsReqId++;
+    return new Promise<EngineRuntimeMetrics>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingMetrics.delete(requestId);
+        reject(new Error(`Timed out waiting for worker metrics response (requestId=${requestId})`));
+      }, safeTimeoutMs);
+      pendingMetrics.set(requestId, { resolve, reject, timer });
+      const msg: WorkerIncomingMessage = { type: 'REQUEST_METRICS', requestId };
+      worker!.postMessage(msg);
+    });
+  };
+
+  const requestNavSnapshotFn = async (timeoutMs = 20_000): Promise<EngineNavSnapshot> => {
+    if (mainThreadCore) {
+      return mainThreadCore.getNavSnapshot();
+    }
+    if (workerFailed) {
+      throw workerFailureError ?? new Error('Engine worker crashed');
+    }
+    if (!worker || disposed) {
+      throw new Error('Engine runtime has been disposed');
+    }
+    const safeTimeoutMs =
+      Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
+    const requestId = nextMetricsReqId++;
+    return new Promise<EngineNavSnapshot>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingNavSnapshots.delete(requestId);
+        reject(new Error(`Timed out waiting for worker NAV_SNAPSHOT (requestId=${requestId})`));
+      }, safeTimeoutMs);
+      pendingNavSnapshots.set(requestId, { resolve, reject, timer });
+      const msg: WorkerIncomingMessage = { type: 'REQUEST_NAV_SNAPSHOT', requestId };
+      worker!.postMessage(msg);
+    });
+  };
+
+  const requestAiSnapshotFn = async (timeoutMs = 20_000): Promise<EngineAiSnapshot> => {
+    if (mainThreadCore) {
+      return mainThreadCore.getAiSnapshot();
+    }
+    if (workerFailed) {
+      throw workerFailureError ?? new Error('Engine worker crashed');
+    }
+    if (!worker || disposed) {
+      throw new Error('Engine runtime has been disposed');
+    }
+    const safeTimeoutMs =
+      Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
+    const requestId = nextMetricsReqId++;
+    return new Promise<EngineAiSnapshot>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingAiSnapshots.delete(requestId);
+        reject(new Error(`Timed out waiting for worker AI_SNAPSHOT (requestId=${requestId})`));
+      }, safeTimeoutMs);
+      pendingAiSnapshots.set(requestId, { resolve, reject, timer });
+      const msg: WorkerIncomingMessage = { type: 'REQUEST_AI_SNAPSHOT', requestId };
+      worker!.postMessage(msg);
+    });
+  };
+
+  const emptyMetricsFallback = (): EngineRuntimeMetrics => ({
+    fps: 0,
+    frameTimeMs: 0,
+    simStepMs: 0,
+    gpuEncodeMs: 0,
+    inputDrainUs: 0,
+    gameplayUs: 0,
+    simStepUs: 0,
+    audioFlushUs: 0,
+    gpuSyncUs: 0,
+    gpuEncodeUs: 0,
+    p50SimStepMs: 0,
+    p95SimStepMs: 0,
+    oddTickSampleCount: 0,
+    evenInterpSampleCount: 0,
+    p95EvenInterpMs: 0,
+    frameIndex: 0,
+    simTickCount: 0,
+    totalEntities: 0,
+    visibleInstances: 0,
+    activeBuckets: 0,
+    awakeBodies: 0,
+    frameArenaUsedBytes: 0,
+    simHeapUsedBytes: 0,
+    lastAcousticRaysCast: 0,
+    lastVoiceOcclusion: 0,
+    wasmMemoryBytes: 0,
+    memoryGrowCount: 0,
+    emittedAudioPacketsTotal: 0,
+    activeAudioVoices: 0,
+    audioQuantumUs: 0,
+    audioUnderruns: 0,
+    uploadBytesPerFrame: 0,
+    vramTexturesBytes: 0,
+    cameraPosition: [0, 0, 0],
+    cameraQuat: [0, 0, 0, 1],
+    backend: negotiatedBackend,
+    simdTier: negotiatedSimd,
+    hostMode,
+    paused: uiOverlay.isPaused(),
+  });
+
+  const probeObj = {
+    voiceOcclusion(voiceId: number): number | Promise<number> {
+      if (mainThreadCore) {
+        return mainThreadCore.readVoiceOcclusion(voiceId);
+      }
+      if (workerFailed) {
+        return Promise.reject(workerFailureError ?? new Error('Engine worker crashed'));
+      }
+      if (!worker || disposed) {
+        return Promise.reject(new Error('Engine runtime has been disposed'));
+      }
+      const requestId = nextMetricsReqId++;
+      return new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pendingVoiceOcclusions.delete(requestId);
+          reject(new Error(`Timed out waiting for worker VOICE_OCCLUSION (requestId=${requestId})`));
+        }, 10_000);
+        pendingVoiceOcclusions.set(requestId, { resolve, reject, timer });
+        const msg: WorkerIncomingMessage = {
+          type: 'PROBE_VOICE_OCCLUSION',
+          requestId,
+          voiceId: voiceId >>> 0,
+        };
+        worker!.postMessage(msg);
+      });
+    },
+    entityPoses(
+      entityIds: readonly number[],
+    ): EngineEntityPoseRecord[] | Promise<EngineEntityPoseRecord[]> {
+      if (mainThreadCore) {
+        return mainThreadCore.readEntityPoses(entityIds);
+      }
+      if (workerFailed) {
+        return Promise.reject(workerFailureError ?? new Error('Engine worker crashed'));
+      }
+      if (!worker || disposed) {
+        return Promise.reject(new Error('Engine runtime has been disposed'));
+      }
+      const requestId = nextMetricsReqId++;
+      return new Promise<EngineEntityPoseRecord[]>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pendingEntityPoses.delete(requestId);
+          reject(new Error(`Timed out waiting for worker ENTITY_POSES (requestId=${requestId})`));
+        }, 10_000);
+        pendingEntityPoses.set(requestId, { resolve, reject, timer });
+        const msg: WorkerIncomingMessage = {
+          type: 'PROBE_ENTITY_POSES',
+          requestId,
+          entityIds: [...entityIds],
+        };
+        worker!.postMessage(msg);
+      });
+    },
+    async refresh(): Promise<EngineStateProbeSnapshot> {
+      const [metrics, aiSnapshot, navSnapshot] = await Promise.all([
+        requestMetricsFn(),
+        requestAiSnapshotFn(),
+        requestNavSnapshotFn(),
+      ]);
+      const uiState = new Float32Array(GAME_UI_SLOTS);
+      if (mainThreadCore) {
+        mainThreadCore.readUiStateInto(uiState);
+      } else {
+        uiState.set(latestUiState.subarray(0, GAME_UI_SLOTS));
+      }
+      return { metrics, aiSnapshot, navSnapshot, uiState };
+    },
+  } as Record<string, unknown>;
+
+  Object.defineProperties(probeObj, {
+    metrics: {
+      enumerable: true,
+      get: (): EngineRuntimeMetrics =>
+        mainThreadCore
+          ? mainThreadCore.getMetricsSnapshot()
+          : latestMetrics ?? emptyMetricsFallback(),
+    },
+    aiSnapshot: {
+      enumerable: true,
+      get: (): EngineAiSnapshot =>
+        mainThreadCore ? mainThreadCore.getAiSnapshot() : latestAiSnapshot,
+    },
+    navSnapshot: {
+      enumerable: true,
+      get: (): EngineNavSnapshot =>
+        mainThreadCore ? mainThreadCore.getNavSnapshot() : latestNavSnapshot,
+    },
+    uiState: {
+      enumerable: true,
+      get: (): Float32Array => {
+        if (mainThreadCore) {
+          return mainThreadCore.readUiStateInto();
+        }
+        return new Float32Array(latestUiState);
+      },
+    },
+  });
+  const stateProbe = Object.freeze(probeObj) as unknown as EngineStateProbe;
+  const winProbeHost = win as unknown as {
+    __GERRY_STATE_PROBE__?: EngineStateProbe;
+  };
+  let installedWindowProbe = false;
+  if (probeEnabled) {
+    winProbeHost.__GERRY_STATE_PROBE__ = stateProbe;
+    installedWindowProbe = true;
+  }
+
   return {
     hostMode,
     backend: negotiatedBackend,
@@ -1281,81 +1872,18 @@ export async function bootstrapEngine(
     keybinds,
     pointerKeyboard,
     gamepadPoller,
+    touchController,
+    touchControls,
     webHidDualSense,
     uiOverlay,
     audioHost,
     game: gameApi,
     nav: navApi,
     ai: aiApi,
-    async requestMetrics(timeoutMs = 20_000): Promise<EngineRuntimeMetrics> {
-      if (mainThreadCore) {
-        return mainThreadCore.getMetricsSnapshot();
-      }
-      if (workerFailed) {
-        throw workerFailureError ?? new Error('Engine worker crashed');
-      }
-      if (!worker || disposed) {
-        throw new Error('Engine runtime has been disposed');
-      }
-      const safeTimeoutMs =
-        Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
-      const requestId = nextMetricsReqId++;
-      return new Promise<EngineRuntimeMetrics>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pendingMetrics.delete(requestId);
-          reject(new Error(`Timed out waiting for worker metrics response (requestId=${requestId})`));
-        }, safeTimeoutMs);
-        pendingMetrics.set(requestId, { resolve, reject, timer });
-        const msg: WorkerIncomingMessage = { type: 'REQUEST_METRICS', requestId };
-        worker!.postMessage(msg);
-      });
-    },
-    async requestNavSnapshot(timeoutMs = 20_000): Promise<EngineNavSnapshot> {
-      if (mainThreadCore) {
-        return mainThreadCore.getNavSnapshot();
-      }
-      if (workerFailed) {
-        throw workerFailureError ?? new Error('Engine worker crashed');
-      }
-      if (!worker || disposed) {
-        throw new Error('Engine runtime has been disposed');
-      }
-      const safeTimeoutMs =
-        Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
-      const requestId = nextMetricsReqId++;
-      return new Promise<EngineNavSnapshot>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pendingNavSnapshots.delete(requestId);
-          reject(new Error(`Timed out waiting for worker NAV_SNAPSHOT (requestId=${requestId})`));
-        }, safeTimeoutMs);
-        pendingNavSnapshots.set(requestId, { resolve, reject, timer });
-        const msg: WorkerIncomingMessage = { type: 'REQUEST_NAV_SNAPSHOT', requestId };
-        worker!.postMessage(msg);
-      });
-    },
-    async requestAiSnapshot(timeoutMs = 20_000): Promise<EngineAiSnapshot> {
-      if (mainThreadCore) {
-        return mainThreadCore.getAiSnapshot();
-      }
-      if (workerFailed) {
-        throw workerFailureError ?? new Error('Engine worker crashed');
-      }
-      if (!worker || disposed) {
-        throw new Error('Engine runtime has been disposed');
-      }
-      const safeTimeoutMs =
-        Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
-      const requestId = nextMetricsReqId++;
-      return new Promise<EngineAiSnapshot>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pendingAiSnapshots.delete(requestId);
-          reject(new Error(`Timed out waiting for worker AI_SNAPSHOT (requestId=${requestId})`));
-        }, safeTimeoutMs);
-        pendingAiSnapshots.set(requestId, { resolve, reject, timer });
-        const msg: WorkerIncomingMessage = { type: 'REQUEST_AI_SNAPSHOT', requestId };
-        worker!.postMessage(msg);
-      });
-    },
+    probe: stateProbe,
+    requestMetrics: requestMetricsFn,
+    requestNavSnapshot: requestNavSnapshotFn,
+    requestAiSnapshot: requestAiSnapshotFn,
     async probeAssetStreaming(
       request: AssetStreamingProbeRequest,
     ): Promise<AssetStreamingProbeResult> {
@@ -1475,8 +2003,13 @@ export async function bootstrapEngine(
         canvas.removeEventListener('click', onCanvasClick);
         resizeObserver?.disconnect();
         pointerKeyboard.detach();
+        touchControls.dispose();
+        touchController.detachSurface();
         await webHidDualSense.disconnect();
         uiOverlay.dispose();
+        if (installedWindowProbe && winProbeHost.__GERRY_STATE_PROBE__ === stateProbe) {
+          delete winProbeHost.__GERRY_STATE_PROBE__;
+        }
 
         rejectAllPendingMetrics(new Error('Engine runtime has been disposed'));
 

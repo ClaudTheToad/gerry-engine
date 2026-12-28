@@ -1,8 +1,26 @@
 import { RENDER_HEADER_BYTE_OFFSETS } from '@gerry-engine/abi';
-import { quatRotateCpu } from '@gerry-engine/renderer-webgpu';
 import type { GameCommandRingEncoder } from './commands';
 import type { Camera, CameraPose } from './types';
 import type { WasmMemoryViews } from './views';
+
+function quatRotateVec3(
+  qx: number,
+  qy: number,
+  qz: number,
+  qw: number,
+  vx: number,
+  vy: number,
+  vz: number,
+  out: [number, number, number],
+): [number, number, number] {
+  const tx = 2 * (qy * vz - qz * vy);
+  const ty = 2 * (qz * vx - qx * vz);
+  const tz = 2 * (qx * vy - qy * vx);
+  out[0] = vx + qw * tx + (qy * tz - qz * ty);
+  out[1] = vy + qw * ty + (qz * tx - qx * tz);
+  out[2] = vz + qw * tz + (qx * ty - qy * tx);
+  return out;
+}
 
 export class GameplayCamera implements Camera {
   private readonly encoder: GameCommandRingEncoder;
@@ -73,7 +91,7 @@ export class GameplayCamera implements Camera {
       qw = 1;
     }
 
-    const fwd = quatRotateCpu(qx, qy, qz, qw, 0, 0, -1, this.fwdScratch);
+    const fwd = quatRotateVec3(qx, qy, qz, qw, 0, 0, -1, this.fwdScratch);
     this.pose.x = px;
     this.pose.y = py;
     this.pose.z = pz;

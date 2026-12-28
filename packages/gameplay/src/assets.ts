@@ -1,0 +1,672 @@
+import {
+  KTX2_IDENTIFIER,
+  Ktx2Supercompression,
+  type PbrMaterialSpec,
+  buildVatClipTableArray,
+  computeVatClipTableHash,
+  createProceduralEnvironmentTexture,
+  createVatBindingFromAsset,
+  extractCookedLodGeometries,
+  loadVatKtx2DataTexture,
+  parseVatMetadata,
+} from '@gerry-engine/renderer-webgpu';
+import type { EngineAudioUploadRequest, EngineGameHostContext } from '@gerry-engine/runtime';
+import type * as THREE from 'three';
+import type { ResolvedManifestTables } from './manifest';
+import type {
+  GameManifest,
+  SceneEnvironmentSpec,
+  SceneHeroArchetypeSpec,
+  SceneVatArchetypeSpec,
+  ShapeMaterialSpec,
+  ShapeSpec,
+  SoundSource,
+} from './types';
+
+export interface DisposableHandle {
+  dispose?(): void;
+}
+
+const VK_FORMAT_R16G16B16A16_SFLOAT = 97;
+
+export function resolveAssetUrl(rawUrl: string, baseUrl?: string): string {
+  if (/^(?:data:|blob:|https?:)/i.test(rawUrl)) {
+    return rawUrl;
+  }
+  const base =
+    baseUrl ??
+    (typeof globalThis.location === 'object' && globalThis.location?.href
+      ? globalThis.location.href
+      : 'http://localhost/');
+  try {
+    return new URL(rawUrl, base).href;
+  } catch {
+    return rawUrl;
+  }
+}
+
+export function parseColorHex(
+  color: number | string | readonly [number, number, number] | undefined,
+): number | undefined {
+  if (color === undefined) return undefined;
+  if (typeof color === 'number') return color >>> 0;
+  if (typeof color === 'string') {
+    const trimmed = color.trim();
+    if (trimmed.startsWith('#')) {
+      return Number.parseInt(trimmed.slice(1), 16) >>> 0;
+    }
+    if (trimmed.startsWith('0x') || trimmed.startsWith('0X')) {
+      return Number.parseInt(trimmed.slice(2), 16) >>> 0;
+    }
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed >>> 0 : undefined;
+  }
+  const r = Math.max(0, Math.min(255, Math.round(color[0] * 255)));
+  const g = Math.max(0, Math.min(255, Math.round(color[1] * 255)));
+  const b = Math.max(0, Math.min(255, Math.round(color[2] * 255)));
+  return ((r << 16) | (g << 8) | b) >>> 0;
+}
+
+/**
+ * Constructs a real `THREE.Texture` from an `ImageBitmap` via `@gerry-engine/renderer-webgpu`'s
+ * `Three` constructor chain (avoiding any direct `'three'` import in `@gerry-engine/gameplay`).
+ */
+export async function fetchImageTexture(
+  url: string,
+  srgb: boolean,
+): Promise<THREE.Texture> {
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch texture ${url}: HTTP ${resp.status}`);
+  }
+  const blob = await resp.blob();
+  const bitmap = await createImageBitmap(blob, {
+    premultiplyAlpha: 'none',
+    colorSpaceConversion: 'none',
+  });
+  const proto = createProceduralEnvironmentTexture(1, 1);
+  const TexCtor = Object.getPrototypeOf(proto.constructor) as new (
+    img: unknown,
+  ) => THREE.Texture;
+  const tex = new TexCtor(bitmap);
+  tex.flipY = false;
+  tex.colorSpace = (srgb ? 'srgb' : '') as THREE.ColorSpace;
+  tex.needsUpdate = true;
+  proto.dispose();
+  return tex;
+}
+
+/**
+ * Wraps raw `.f16z` (Zstd-compressed `512x256` RGBA16F equirectangular) bytes in a 104-byte
+ * Khronos KTX2 v2.0 container so `loadVatKtx2DataTexture` decompresses it with `ZSTDDecoder` cleanly.
+ */
+function wrapF16zAsKtx2(
+  compressedBytes: Uint8Array,
+  width = 512,
+  height = 256,
+): Uint8Array {
+  const headerAndLevelBytes = 104;
+  const ktx2 = new Uint8Array(headerAndLevelBytes + compressedBytes.byteLength);
+  ktx2.set(KTX2_IDENTIFIER, 0);
+  const dv = new DataView(ktx2.buffer);
+  dv.setUint32(12, VK_FORMAT_R16G16B16A16_SFLOAT, true);
+  dv.setUint32(16, 2, true);
+  dv.setUint32(20, width, true);
+  dv.setUint32(24, height, true);
+  dv.setUint32(28, 0, true);
+  dv.setUint32(32, 0, true);
+  dv.setUint32(36, 1, true);
+  dv.setUint32(40, 1, true);
+  dv.setUint32(44, Ktx2Supercompression.Zstandard, true);
+  dv.setBigUint64(80, BigInt(headerAndLevelBytes), true);
+  dv.setBigUint64(88, BigInt(compressedBytes.byteLength), true);
+  dv.setBigUint64(96, BigInt(width * height * 4 * 2), true);
+  ktx2.set(compressedBytes, headerAndLevelBytes);
+  return ktx2;
+}
+
+export async function resolvePbrMaterialSpec(
+  name: string,
+  spec: ShapeMaterialSpec,
+  baseUrl?: string,
+  disposables?: DisposableHandle[],
+): Promise<PbrMaterialSpec> {
+  const [albedoMap, normalMap, ormMap] = await Promise.all([
+    spec.albedoMapUrl
+      ? fetchImageTexture(resolveAssetUrl(spec.albedoMapUrl, baseUrl), true)
+      : Promise.resolve(null),
+    spec.normalMapUrl
+      ? fetchImageTexture(resolveAssetUrl(spec.normalMapUrl, baseUrl), false)
+      : Promise.resolve(null),
+    spec.ormMapUrl
+      ? fetchImageTexture(resolveAssetUrl(spec.ormMapUrl, baseUrl), false)
+      : Promise.resolve(null),
+  ]);
+  if (albedoMap) disposables?.push(albedoMap);
+  if (normalMap) disposables?.push(normalMap);
+  if (ormMap) disposables?.push(ormMap);
+
+  return {
+    name,
+    color: parseColorHex(spec.color),
+    roughness: spec.roughness,
+    metalness: spec.metalness,
+    emissive: parseColorHex(spec.emissive),
+    emissiveIntensity: spec.emissiveIntensity,
+    albedoMap,
+    normalMap,
+    ormMap,
+    normalScale: spec.normalScale,
+    unlit: spec.unlit,
+    castShadow: spec.castShadow,
+    receiveShadow: spec.receiveShadow,
+  };
+}
+
+function computePositionBoundsAndScale(
+  geo: THREE.BufferGeometry,
+  targetDims: readonly [number, number, number],
+): {
+  readonly cx: number;
+  readonly cy: number;
+  readonly cz: number;
+  readonly scale: number;
+} {
+  const posAttr = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
+  if (!posAttr || posAttr.count === 0) {
+    return { cx: 0, cy: 0, cz: 0, scale: 1 };
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  for (let i = 0; i < posAttr.count; i++) {
+    const x = posAttr.getX(i);
+    const y = posAttr.getY(i);
+    const z = posAttr.getZ(i);
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (z < minZ) minZ = z;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+    if (z > maxZ) maxZ = z;
+  }
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+  const sx = (Math.max(1e-4, targetDims[0]) * 2) / Math.max(1e-4, maxX - minX);
+  const sy = (Math.max(1e-4, targetDims[1]) * 2) / Math.max(1e-4, maxY - minY);
+  const sz = (Math.max(1e-4, targetDims[2]) * 2) / Math.max(1e-4, maxZ - minZ);
+  return { cx, cy, cz, scale: Math.min(sx, sy, sz) };
+}
+
+function normalizeGeometryWithTransform(
+  srcGeo: THREE.BufferGeometry,
+  cx: number,
+  cy: number,
+  cz: number,
+  scale: number,
+  disposables?: DisposableHandle[],
+): THREE.BufferGeometry {
+  const geo = srcGeo.clone();
+  geo.translate(-cx, -cy, -cz);
+  geo.scale(scale, scale, scale);
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+  disposables?.push(geo);
+  return geo;
+}
+
+/**
+ * Normalizes a GLTF mesh hierarchy onto target half-extents (`dims`) centered at `(0,0,0)`
+ * and extracts its PBR material parameters for cohort instancing.
+ */
+export function bakeNormalizedCohortMesh(
+  root: THREE.Object3D,
+  targetDims: readonly [number, number, number],
+  shapeName: string,
+  materialOverride?: ShapeMaterialSpec,
+  disposables?: DisposableHandle[],
+): {
+  readonly mesh: THREE.Mesh;
+  readonly geometry: THREE.BufferGeometry;
+  readonly materialSpec: PbrMaterialSpec;
+  readonly center: readonly [number, number, number];
+  readonly scale: number;
+} {
+  let primaryMesh: THREE.Mesh | null = null;
+  root.traverse((obj) => {
+    if (!primaryMesh && (obj as THREE.Mesh).isMesh) {
+      primaryMesh = obj as THREE.Mesh;
+    }
+  });
+  if (!primaryMesh) {
+    throw new Error(`GLTF mesh asset for shape "${shapeName}" contains no THREE.Mesh`);
+  }
+  const mesh = primaryMesh as THREE.Mesh;
+  const xform = computePositionBoundsAndScale(mesh.geometry, targetDims);
+  const geo = normalizeGeometryWithTransform(
+    mesh.geometry,
+    xform.cx,
+    xform.cy,
+    xform.cz,
+    xform.scale,
+    disposables,
+  );
+
+  const srcMat = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as
+    | THREE.MeshStandardMaterial
+    | undefined;
+
+  const materialSpec: PbrMaterialSpec = {
+    name: srcMat?.name || `Shape_${shapeName}`,
+    color:
+      materialOverride?.color !== undefined
+        ? parseColorHex(materialOverride.color)
+        : srcMat?.color
+          ? srcMat.color.getHex()
+          : 0x94a3b8,
+    roughness: materialOverride?.roughness ?? srcMat?.roughness ?? 0.45,
+    metalness: materialOverride?.metalness ?? srcMat?.metalness ?? 0.25,
+    emissive:
+      materialOverride?.emissive !== undefined
+        ? parseColorHex(materialOverride.emissive)
+        : srcMat?.emissive
+          ? srcMat.emissive.getHex()
+          : undefined,
+    emissiveIntensity:
+      materialOverride?.emissiveIntensity ?? srcMat?.emissiveIntensity,
+    albedoMap: srcMat?.map ?? null,
+    normalMap: srcMat?.normalMap ?? null,
+    ormMap:
+      (srcMat as { roughnessMap?: THREE.Texture | null } | undefined)?.roughnessMap ??
+      null,
+    unlit: materialOverride?.unlit,
+    castShadow: materialOverride?.castShadow ?? true,
+    receiveShadow: materialOverride?.receiveShadow ?? true,
+  };
+
+  return {
+    mesh,
+    geometry: geo,
+    materialSpec,
+    center: [xform.cx, xform.cy, xform.cz],
+    scale: xform.scale,
+  };
+}
+
+/**
+ * Registers all `manifest.shapes` materials & optional `ShapeSpec.mesh` GLB geometries/LODs
+ * onto `ctx.renderer` cleanly during `onInit()`.
+ */
+export async function registerManifestAssets(
+  ctx: EngineGameHostContext,
+  shapeList: ReadonlyArray<{ readonly key: string; readonly id: number; readonly spec: ShapeSpec }>,
+  baseUrl?: string,
+  disposables?: DisposableHandle[],
+): Promise<void> {
+  const reg = ctx.renderer;
+  if (!reg) return;
+
+  const gltfCache = new Map<string, Promise<unknown>>();
+  const loadGltfCached = (url: string): Promise<unknown> => {
+    const cleanUrl = url.split('#')[0]!;
+    let existing = gltfCache.get(cleanUrl);
+    if (!existing) {
+      if (!reg.streamer || typeof reg.streamer.loadGltf !== 'function') {
+        return Promise.reject(
+          new Error(`Renderer streamer.loadGltf unavailable for shape mesh "${cleanUrl}"`),
+        );
+      }
+      existing = reg.streamer.loadGltf(cleanUrl);
+      gltfCache.set(cleanUrl, existing);
+    }
+    return existing;
+  };
+
+  for (let i = 0; i < shapeList.length; i++) {
+    const { key, id, spec } = shapeList[i]!;
+    let registeredMaterialFromMesh = false;
+
+    if (spec.mesh && typeof reg.registerCohortGeometry === 'function') {
+      const resolvedUrl = resolveAssetUrl(spec.mesh, baseUrl);
+      const hashIdx = resolvedUrl.indexOf('#');
+      const nodeFragment =
+        hashIdx >= 0 ? decodeURIComponent(resolvedUrl.slice(hashIdx + 1)) : '';
+      const gltf = (await loadGltfCached(resolvedUrl)) as {
+        scene: THREE.Object3D;
+      };
+      const targetRoot =
+        (nodeFragment ? gltf.scene.getObjectByName(nodeFragment) : null) ??
+        gltf.scene;
+
+      const lodMap = await extractCookedLodGeometries(gltf as never);
+      const baked = bakeNormalizedCohortMesh(
+        targetRoot,
+        spec.dims,
+        key,
+        spec.material,
+        disposables,
+      );
+      const meshLods = lodMap.get(baked.mesh);
+
+      if (
+        meshLods &&
+        meshLods.length > 1 &&
+        typeof reg.registerCohortMeshLods === 'function'
+      ) {
+        const normalizedLods: THREE.BufferGeometry[] = [baked.geometry];
+        for (let l = 1; l < meshLods.length; l++) {
+          normalizedLods.push(
+            normalizeGeometryWithTransform(
+              meshLods[l]!,
+              baked.center[0],
+              baked.center[1],
+              baked.center[2],
+              baked.scale,
+              disposables,
+            ),
+          );
+        }
+        reg.registerCohortMeshLods(id, normalizedLods);
+      } else {
+        reg.registerCohortGeometry(id, baked.geometry);
+      }
+
+      if (typeof reg.registerCohortMaterial === 'function') {
+        const extraMaps = spec.material
+          ? await resolvePbrMaterialSpec(`GameShape_${key}`, spec.material, baseUrl, disposables)
+          : null;
+        reg.registerCohortMaterial(id, {
+          ...baked.materialSpec,
+          ...(extraMaps?.albedoMap ? { albedoMap: extraMaps.albedoMap } : {}),
+          ...(extraMaps?.normalMap ? { normalMap: extraMaps.normalMap } : {}),
+          ...(extraMaps?.ormMap ? { ormMap: extraMaps.ormMap } : {}),
+          ...(spec.kind === 'light'
+            ? { unlit: true, castShadow: false, receiveShadow: false }
+            : {}),
+        });
+        registeredMaterialFromMesh = true;
+      }
+    }
+
+    if (!registeredMaterialFromMesh && typeof reg.registerCohortMaterial === 'function') {
+      if (spec.material) {
+        const matSpec = await resolvePbrMaterialSpec(
+          `GameShape_${id}`,
+          spec.material,
+          baseUrl,
+          disposables,
+        );
+        reg.registerCohortMaterial(id, {
+          ...matSpec,
+          roughness: matSpec.roughness ?? 0.45,
+          metalness: matSpec.metalness ?? 0.25,
+          color: matSpec.color ?? 0x94a3b8,
+          ...(spec.kind === 'light'
+            ? { unlit: true, castShadow: false, receiveShadow: false }
+            : {}),
+        });
+      } else if (spec.kind === 'light' && typeof reg.registerCohortShadowPolicy === 'function') {
+        reg.registerCohortShadowPolicy(id, { castShadow: false, receiveShadow: false });
+      }
+    }
+  }
+}
+
+/**
+ * Converts declared `manifest.sounds` (`id = 8..511`) into `EngineAudioUploadRequest`s
+ * and uploads them via `ctx.uploadSounds` (supporting `.gab` and WAV/OGG/MP3 in Mode A & Mode B).
+ */
+export async function uploadSoundManifestEntries(
+  ctx: EngineGameHostContext,
+  soundsManifest: Readonly<Record<string, SoundSource>> | undefined,
+  soundIds: Readonly<Record<string, number>>,
+  baseUrl?: string,
+): Promise<void> {
+  if (!soundsManifest || !ctx.uploadSounds) return;
+  const requests: EngineAudioUploadRequest[] = [];
+  for (const [key, src] of Object.entries(soundsManifest)) {
+    const assetId = soundIds[key];
+    if (assetId === undefined) continue;
+    const urlRaw = typeof src === 'string' ? src : src.url;
+    const loopStartFrame = typeof src === 'object' ? src.loopStartFrame : undefined;
+    const loopEndFrame = typeof src === 'object' ? src.loopEndFrame : undefined;
+    requests.push({
+      assetId,
+      format: 'encoded-url',
+      url: resolveAssetUrl(urlRaw, baseUrl),
+      ...(loopStartFrame !== undefined ? { loopStartFrame } : {}),
+      ...(loopEndFrame !== undefined ? { loopEndFrame } : {}),
+    });
+  }
+  if (requests.length > 0) {
+    await ctx.uploadSounds(requests);
+  }
+}
+
+export async function uploadManifestSounds<M extends GameManifest>(
+  ctx: EngineGameHostContext,
+  manifest: M,
+  resolved: ResolvedManifestTables,
+  baseUrl?: string,
+): Promise<void> {
+  await uploadSoundManifestEntries(
+    ctx,
+    manifest.sounds,
+    resolved.soundIds as Readonly<Record<string, number>>,
+    baseUrl,
+  );
+}
+
+/** Applies declarative environment (`.f16z` Zstd HalfFloat IBL or image IBL, fog, ambient fill). */
+export async function applySceneEnvironment(
+  ctx: EngineGameHostContext,
+  env: SceneEnvironmentSpec,
+  baseUrl?: string,
+): Promise<void> {
+  const renderer = ctx.renderer;
+  if (!renderer) return;
+
+  if (env.iblUrl && typeof renderer.setEnvironmentTexture === 'function') {
+    const url = resolveAssetUrl(env.iblUrl, baseUrl);
+    if (url.split(/[?#]/)[0]?.toLowerCase().endsWith('.f16z')) {
+      const resp = await fetch(url);
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch scene IBL ${url}: HTTP ${resp.status}`);
+      }
+      const compressed = new Uint8Array(await resp.arrayBuffer());
+      const ktx2Bytes = wrapF16zAsKtx2(compressed, 512, 256);
+      const tex = await loadVatKtx2DataTexture(ktx2Bytes);
+      const proto = createProceduralEnvironmentTexture(1, 1);
+      tex.mapping = proto.mapping;
+      tex.minFilter = proto.minFilter;
+      tex.magFilter = proto.magFilter;
+      tex.colorSpace = proto.colorSpace;
+      tex.needsUpdate = true;
+      proto.dispose();
+      renderer.setEnvironmentTexture(tex, {
+        envIntensity: env.envIntensity ?? 0.65,
+        applyBackground: env.applyBackground,
+        backgroundColor: parseColorHex(env.backgroundColor),
+      });
+      tex.dispose();
+    } else {
+      const tex = await fetchImageTexture(url, true);
+      const proto = createProceduralEnvironmentTexture(1, 1);
+      tex.mapping = proto.mapping;
+      tex.needsUpdate = true;
+      proto.dispose();
+      renderer.setEnvironmentTexture(tex, {
+        envIntensity: env.envIntensity ?? 0.65,
+        applyBackground: env.applyBackground,
+        backgroundColor: parseColorHex(env.backgroundColor),
+      });
+      tex.dispose();
+    }
+  }
+
+  if (env.fog && typeof renderer.setFog === 'function') {
+    const fogColorHex = parseColorHex(env.fog.color) ?? 0x0b1622;
+    const sunColor = renderer.directionalSunLight?.color;
+    const fogColor = sunColor ? sunColor.clone().setHex(fogColorHex) : undefined;
+    if (fogColor) {
+      if (env.fog.type === 'linear') {
+        const linearFog = {
+          isFog: true,
+          name: '',
+          color: fogColor,
+          near: env.fog.near ?? 10,
+          far: env.fog.far ?? 120,
+          clone() {
+            return { ...this, color: fogColor.clone() };
+          },
+          toJSON() {
+            return {};
+          },
+        };
+        renderer.setFog(linearFog as unknown as THREE.Fog);
+      } else {
+        const exp2Fog = {
+          isFogExp2: true,
+          name: '',
+          color: fogColor,
+          density: env.fog.density ?? 0.015,
+          clone() {
+            return { ...this, color: fogColor.clone() };
+          },
+          toJSON() {
+            return {};
+          },
+        };
+        renderer.setFog(exp2Fog as unknown as THREE.FogExp2);
+      }
+    }
+  }
+
+  if (env.ambient && typeof renderer.setAmbientFill === 'function') {
+    renderer.setAmbientFill(
+      env.ambient.hemisphereIntensity ?? 0.55,
+      env.ambient.sunIntensity,
+    );
+  }
+}
+
+export async function registerSceneVatArchetype(
+  ctx: EngineGameHostContext,
+  spec: SceneVatArchetypeSpec,
+  fallbackId: number,
+  baseUrl?: string,
+  disposables?: DisposableHandle[],
+): Promise<void> {
+  const renderer = ctx.renderer;
+  if (!renderer || typeof renderer.registerVatCohort !== 'function') return;
+
+  const meshUrl = resolveAssetUrl(spec.meshUrl, baseUrl);
+  const vatUrl = resolveAssetUrl(spec.vatJsonUrl, baseUrl);
+  const posUrl = resolveAssetUrl(spec.posKtx2Url, baseUrl);
+  const nrmUrl = spec.nrmKtx2Url ? resolveAssetUrl(spec.nrmKtx2Url, baseUrl) : null;
+
+  const [meshGltf, vatJson, posTex, nrmTex, albedoTex, normalTex, ormTex] =
+    await Promise.all([
+      renderer.streamer.loadGltf(meshUrl),
+      fetch(vatUrl).then(async (r) => {
+        if (!r.ok) throw new Error(`Failed to fetch VAT JSON ${vatUrl}: HTTP ${r.status}`);
+        return r.json();
+      }),
+      fetch(posUrl).then(async (r) => {
+        if (!r.ok) throw new Error(`Failed to fetch VAT pos KTX2 ${posUrl}: HTTP ${r.status}`);
+        return loadVatKtx2DataTexture(new Uint8Array(await r.arrayBuffer()));
+      }),
+      nrmUrl
+        ? fetch(nrmUrl).then(async (r) => {
+            if (!r.ok) throw new Error(`Failed to fetch VAT nrm KTX2 ${nrmUrl}: HTTP ${r.status}`);
+            return loadVatKtx2DataTexture(new Uint8Array(await r.arrayBuffer()));
+          })
+        : Promise.resolve(null),
+      spec.albedoUrl
+        ? fetchImageTexture(resolveAssetUrl(spec.albedoUrl, baseUrl), true)
+        : Promise.resolve(null),
+      spec.normalUrl
+        ? fetchImageTexture(resolveAssetUrl(spec.normalUrl, baseUrl), false)
+        : Promise.resolve(null),
+      spec.ormUrl
+        ? fetchImageTexture(resolveAssetUrl(spec.ormUrl, baseUrl), false)
+        : Promise.resolve(null),
+    ]);
+
+  let geom: THREE.BufferGeometry | null = null;
+  meshGltf.scene.traverse((obj) => {
+    if (!geom && (obj as THREE.Mesh).isMesh) {
+      geom = (obj as THREE.Mesh).geometry.clone();
+    }
+  });
+  if (!geom) {
+    throw new Error(`VAT mesh "${meshUrl}" contains no indexed THREE.Mesh`);
+  }
+
+  const metadata = parseVatMetadata(vatJson as Record<string, unknown>);
+  const clipTable = buildVatClipTableArray(metadata);
+  const clipTableHash = computeVatClipTableHash(metadata);
+  const binding = createVatBindingFromAsset({
+    metadata,
+    posTex,
+    nrmTex,
+    clipTable,
+    clipTableHash,
+    dispose(): void {
+      posTex.dispose();
+      nrmTex?.dispose();
+    },
+  });
+
+  const meshId = spec.meshId ?? fallbackId;
+  const materialId = spec.materialId ?? meshId;
+  disposables?.push(geom, posTex);
+  if (nrmTex) disposables?.push(nrmTex);
+  if (albedoTex) disposables?.push(albedoTex);
+  if (normalTex) disposables?.push(normalTex);
+  if (ormTex) disposables?.push(ormTex);
+
+  const matSpec: PbrMaterialSpec = {
+    name: `Vat_${meshId}`,
+    color: parseColorHex(spec.material?.color) ?? 0xffffff,
+    roughness: spec.material?.roughness ?? 0.5,
+    metalness: spec.material?.metalness ?? 0.15,
+    emissive: parseColorHex(spec.material?.emissive),
+    emissiveIntensity: spec.material?.emissiveIntensity,
+    albedoMap: albedoTex,
+    normalMap: normalTex,
+    ormMap: ormTex,
+    castShadow: spec.material?.castShadow ?? true,
+    receiveShadow: spec.material?.receiveShadow ?? true,
+  };
+
+  renderer.registerVatCohort(meshId, materialId, geom, matSpec, binding);
+}
+
+export async function registerSceneHeroArchetype(
+  ctx: EngineGameHostContext,
+  spec: SceneHeroArchetypeSpec,
+  baseUrl?: string,
+): Promise<void> {
+  const renderer = ctx.renderer;
+  if (!renderer || typeof renderer.registerHeroArchetype !== 'function') return;
+
+  const url = resolveAssetUrl(spec.url, baseUrl);
+  const gltf = await renderer.streamer.loadGltf(url);
+  const source =
+    (spec.nodeName ? gltf.scene.getObjectByName(spec.nodeName) : null) ??
+    gltf.scene;
+
+  renderer.registerHeroArchetype({
+    archetypeId: spec.meshId,
+    source,
+    clips: gltf.animations ?? [],
+    maxPoolSize: spec.maxInstances,
+    castShadow: spec.castShadow,
+    receiveShadow: spec.receiveShadow,
+  });
+}

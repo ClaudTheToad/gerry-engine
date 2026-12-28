@@ -1,4 +1,5 @@
 import type { GAME_UI_SLOTS } from '@gerry-engine/abi';
+import type { GamepadButtonInput, MouseButtonInput } from '@gerry-engine/platform-input';
 import type { NavDebugLayerOptions } from '@gerry-engine/renderer-webgpu';
 import type {
   AiQualityTierName,
@@ -9,6 +10,7 @@ import type {
   EngineNavApi,
   EngineNavSnapshot,
   EngineAiSnapshot,
+  EngineStateProbe,
 } from '@gerry-engine/runtime';
 
 declare const brand: unique symbol;
@@ -34,27 +36,47 @@ export interface ShapeAiSpec {
   readonly lod?: number;
 }
 
+export type CollisionGroupSpec =
+  | number
+  | { readonly membership: number; readonly filter: number };
+
+export interface ShapeMaterialSpec {
+  readonly color?: number | string;
+  readonly roughness?: number;
+  readonly metalness?: number;
+  readonly emissive?: number | string;
+  readonly emissiveIntensity?: number;
+  readonly albedoMapUrl?: string;
+  readonly normalMapUrl?: string;
+  readonly ormMapUrl?: string;
+  readonly normalScale?: number;
+  readonly unlit?: boolean;
+  readonly castShadow?: boolean;
+  readonly receiveShadow?: boolean;
+}
+
 export interface ShapeSpec {
   readonly kind: 'box' | 'sphere' | 'capsule' | 'light';
   readonly dims: readonly [number, number, number];
   readonly density?: number;
   readonly friction?: number;
   readonly restitution?: number;
+  readonly physMaterial?: number;
+  readonly ccd?: boolean;
+  readonly sensor?: boolean;
+  readonly kinematic?: boolean | 'position' | 'velocity';
+  readonly lockRot?: boolean | readonly [boolean, boolean, boolean];
+  readonly lockTransY?: boolean;
+  readonly collisionGroups?: CollisionGroupSpec;
   readonly mesh?: string;
-  readonly material?: {
-    readonly color?: number;
-    readonly roughness?: number;
-    readonly metalness?: number;
-    readonly emissive?: number;
-    readonly emissiveIntensity?: number;
-  };
+  readonly material?: ShapeMaterialSpec;
   readonly ai?: ShapeAiSpec;
 }
 
 export interface ActionSpec {
   readonly keys?: readonly string[];
-  readonly mouse?: 0 | 1 | 2;
-  readonly pad?: 'South' | 'East' | 'West' | 'North' | 'LB' | 'RB';
+  readonly mouse?: MouseButtonInput | readonly MouseButtonInput[];
+  readonly pad?: GamepadButtonInput | readonly GamepadButtonInput[];
 }
 
 export type SoundSource =
@@ -64,6 +86,8 @@ export type SoundSource =
       readonly loop?: boolean;
       readonly bus?: BusName;
       readonly gain?: number;
+      readonly loopStartFrame?: number;
+      readonly loopEndFrame?: number;
     };
 
 export interface AiBudgetOverrides {
@@ -93,6 +117,8 @@ export interface WorldOptions {
   readonly difficulty?: number;
   readonly nav?: boolean;
   readonly ai?: boolean;
+  readonly hierarchy?: boolean;
+  readonly tiledNav?: boolean;
   readonly quality?: AiQualityTierName;
 }
 
@@ -140,9 +166,38 @@ export interface BodyDesc {
   readonly vx?: number;
   readonly vy?: number;
   readonly vz?: number;
+  readonly qx?: number;
+  readonly qy?: number;
+  readonly qz?: number;
+  readonly qw?: number;
   readonly scale?: number;
   readonly tags?: number;
   readonly collisionEvents?: boolean;
+  readonly sleeping?: boolean;
+  readonly renderable?: boolean;
+  readonly ccd?: boolean;
+  readonly sensor?: boolean;
+  readonly kinematic?: boolean | 'position' | 'velocity';
+  readonly lockRot?: boolean | readonly [boolean, boolean, boolean];
+  readonly lockTransY?: boolean;
+  readonly linearDamping?: number;
+  readonly angularDamping?: number;
+  readonly gravityScale?: number;
+  readonly collisionGroups?: CollisionGroupSpec;
+}
+
+export interface BodyConfigOptions {
+  readonly ccd?: boolean;
+  readonly sensor?: boolean;
+  readonly kinematic?: boolean | 'position' | 'velocity';
+  readonly dynamic?: boolean;
+  readonly lockRot?: boolean | readonly [boolean, boolean, boolean];
+  readonly lockTransY?: boolean;
+  readonly linearDamping?: number;
+  readonly angularDamping?: number;
+  readonly gravityScale?: number;
+  readonly collisionGroups?: CollisionGroupSpec;
+  readonly wake?: boolean;
 }
 
 export interface StaticBoxDesc {
@@ -162,6 +217,115 @@ export interface RayHit {
   nx: number;
   ny: number;
   nz: number;
+  staticShapeIdx?: number;
+  flags?: number;
+  px?: number;
+  py?: number;
+  pz?: number;
+  materialId?: number;
+}
+
+export interface PhysicsQueryOptions {
+  readonly flags?: number;
+  readonly exclude?: Entity | number;
+  readonly groups?: CollisionGroupSpec;
+}
+
+export type ShapeCastShape =
+  | { readonly kind: 'sphere'; readonly radius: number }
+  | { readonly kind: 'capsule'; readonly radius: number; readonly halfHeight: number }
+  | { readonly kind: 'box'; readonly halfX: number; readonly halfY?: number };
+
+export interface CharacterOptions {
+  readonly shape: ShapeId;
+  readonly autostepMaxHeight?: number;
+  readonly autostepMinWidth?: number;
+  readonly maxSlopeRad?: number;
+  readonly snapDistance?: number;
+  readonly offsetM?: number;
+  readonly excludeDynamicBodies?: boolean;
+  readonly disableSlide?: boolean;
+}
+
+export interface CharacterState {
+  posX: number;
+  posY: number;
+  posZ: number;
+  transX: number;
+  transY: number;
+  transZ: number;
+  grounded: boolean;
+  sliding: boolean;
+}
+
+export type JointKindName = 'fixed' | 'revolute' | 'spherical' | 'prismatic' | 'spring';
+
+export interface JointMotorOptions {
+  readonly targetPos?: number;
+  readonly targetVel?: number;
+  readonly stiffness?: number;
+  readonly damping?: number;
+  readonly maxForce?: number;
+  readonly forceBased?: boolean;
+  readonly limits?: readonly [number, number];
+  readonly anchorB?: readonly [number, number, number];
+}
+
+export interface JointOptions {
+  readonly kind: JointKindName | number;
+  readonly entityA: Entity;
+  readonly entityB?: Entity;
+  readonly slot?: number;
+  readonly anchorA?: readonly [number, number, number];
+  readonly anchorB?: readonly [number, number, number];
+  readonly axis?: readonly [number, number, number];
+  readonly worldAnchor?: boolean;
+  readonly contactsEnabled?: boolean;
+  readonly wakeBodies?: boolean;
+  readonly breakable?: boolean;
+  readonly limits?: readonly [number, number];
+  readonly motor?: JointMotorOptions;
+}
+
+export interface ParentOptions {
+  readonly keepWorldPose?: boolean;
+  readonly inheritRotation?: boolean;
+  readonly inheritScale?: boolean;
+}
+
+export interface LocalPoseOptions {
+  readonly x?: number;
+  readonly y?: number;
+  readonly z?: number;
+  readonly qx?: number;
+  readonly qy?: number;
+  readonly qz?: number;
+  readonly qw?: number;
+  readonly scale?: number;
+}
+
+export interface CrowdBatchOptions {
+  readonly shape: ShapeId;
+  readonly count: number;
+  readonly originX: number;
+  readonly originY: number;
+  readonly originZ: number;
+  readonly strideX?: number;
+  readonly strideZ?: number;
+  readonly columns?: number;
+  readonly scale?: number;
+  readonly tags?: number;
+  readonly collisionEvents?: boolean;
+  readonly navSlot?: number;
+  readonly navSpeed?: number;
+}
+
+export interface AudioReverbParams {
+  readonly rt60Dc?: number;
+  readonly rt60Hf?: number;
+  readonly damping?: number;
+  readonly returnGain?: number;
+  readonly preDelayMs?: number;
 }
 
 export interface CollisionEvent {
@@ -190,6 +354,7 @@ export interface World {
     vy: number,
     vz: number,
   ): Entity;
+  spawnCrowdBatch(opts: CrowdBatchOptions, outEntities?: Entity[]): Entity[];
   spawnLight(
     kind: 'ballistic' | 'orbit',
     x: number,
@@ -204,6 +369,7 @@ export interface World {
   teleport(e: Entity, x: number, y: number, z: number): void;
   setVelocity(e: Entity, vx: number, vy: number, vz: number): void;
   applyImpulse(e: Entity, ix: number, iy: number, iz: number): void;
+  setBodyConfig(e: Entity, cfg: BodyConfigOptions): boolean;
   readPose(e: Entity, out: Float32Array): boolean;
   addStaticBox(b: StaticBoxDesc): void;
   forEachTagged(mask: number, fn: (e: Entity) => void): void;
@@ -216,7 +382,38 @@ export interface World {
     dz: number,
     maxDist: number,
     out: RayHit,
+    opts?: PhysicsQueryOptions,
   ): boolean;
+  shapecast(
+    shape: ShapeCastShape,
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    maxDist: number,
+    out: RayHit,
+    opts?: PhysicsQueryOptions,
+  ): boolean;
+  overlapSphere(
+    x: number,
+    y: number,
+    z: number,
+    radius: number,
+    outHits: RayHit[],
+    maxHits?: number,
+    opts?: PhysicsQueryOptions,
+  ): number;
+  createCharacter(e: Entity, opts: CharacterOptions): boolean;
+  moveCharacter(e: Entity, dx: number, dy: number, dz: number): boolean;
+  readCharacterState(e: Entity, out?: CharacterState): CharacterState | null;
+  removeCharacter(e: Entity): boolean;
+  createJoint(opts: JointOptions): number;
+  setJointMotor(jointSlot: number, opts: JointMotorOptions): boolean;
+  removeJoint(jointSlot: number): boolean;
+  setParent(child: Entity, parent: Entity | number, opts?: ParentOptions): boolean;
+  setLocalPose(child: Entity, pose: LocalPoseOptions): boolean;
   onCollision(fn: (ev: CollisionEvent) => void): () => void;
   readonly stats: WorldStats;
 }
@@ -237,6 +434,8 @@ export interface Audio {
   play2d(sound: SoundId, opts?: Omit<Play3DOptions, 'attach'>): VoiceId;
   stop(v: VoiceId, fadeMs?: number): void;
   setBusGain(bus: BusName | 'master', gain: number): void;
+  getVoiceOcclusion(v: VoiceId | number): number;
+  setReverbParams(params: AudioReverbParams): void;
   readonly builtin: {
     readonly rifleShot: SoundId;
     readonly ricochet: SoundId;
@@ -367,6 +566,15 @@ export interface AiFacade {
       maxNear?: number,
     ): boolean;
     sample(slot: number, x: number, z: number): NavSampleResult | null;
+    setTiledGoal(goalId: number, x: number, z: number): boolean;
+    areConnected(x0: number, z0: number, x1: number, z1: number): boolean;
+    sampleTiled(
+      goalId: number,
+      gx: number,
+      gz: number,
+      ax: number,
+      az: number,
+    ): NavSampleResult | null;
   };
   readonly factions: {
     setRelation(
@@ -485,6 +693,314 @@ export interface AiFacade {
   };
 }
 
+export interface SceneEnvironmentSpec {
+  readonly iblUrl?: string;
+  readonly envIntensity?: number;
+  readonly applyBackground?: boolean;
+  readonly backgroundColor?: number | string;
+  readonly fog?: {
+    readonly type?: 'exp2' | 'linear';
+    readonly color?: number | string;
+    readonly density?: number;
+    readonly near?: number;
+    readonly far?: number;
+  };
+  readonly ambient?: {
+    readonly hemisphereIntensity?: number;
+    readonly sunIntensity?: number;
+  };
+}
+
+export interface SceneCollisionGroupSpec {
+  readonly id?: string;
+  readonly name?: string;
+  readonly groupId?: number;
+  readonly index?: number;
+  readonly enabled?: boolean;
+  readonly gain?: number;
+  readonly entity?: string;
+  readonly asset?: string;
+}
+
+export interface SceneStaticChunkSpec {
+  readonly id?: string;
+  readonly url: string;
+  readonly lodUrls?: readonly string[];
+  readonly castShadow?: boolean;
+  readonly receiveShadow?: boolean;
+  readonly materialOverrides?: Readonly<
+    Record<
+      string,
+      {
+        readonly color?: number | string;
+        readonly roughness?: number;
+        readonly metalness?: number;
+        readonly emissive?: number | string;
+        readonly emissiveIntensity?: number;
+        readonly transparent?: boolean;
+        readonly alphaTest?: number;
+        readonly depthWrite?: boolean;
+        readonly polygonOffset?: boolean;
+      }
+    >
+  >;
+}
+
+export interface SceneDynamicLightSpec {
+  readonly type: 'point' | 'spot';
+  readonly position: readonly [number, number, number];
+  readonly color: number | string | readonly [number, number, number];
+  readonly intensity: number;
+  readonly radius: number;
+  readonly direction?: readonly [number, number, number];
+  readonly angle?: number;
+  readonly penumbra?: number;
+  readonly innerCos?: number;
+  readonly outerCos?: number;
+}
+
+export interface SceneProjectedDecalSpec {
+  readonly position: readonly [number, number, number];
+  readonly rotationQuat?: readonly [number, number, number, number];
+  readonly halfExtents: readonly [number, number, number];
+  readonly atlasRect?: readonly [number, number, number, number];
+  readonly tint?: number | string | readonly [number, number, number];
+  readonly opacity?: number;
+  readonly roughness?: number;
+  readonly metalness?: number;
+  readonly normalStrength?: number;
+  readonly blendAlbedo?: boolean;
+  readonly blendNormal?: boolean;
+  readonly blendOrm?: boolean;
+}
+
+export interface SceneVatArchetypeSpec {
+  readonly meshId?: number;
+  readonly materialId?: number;
+  readonly shape?: string;
+  readonly meshUrl: string;
+  readonly vatJsonUrl: string;
+  readonly posKtx2Url: string;
+  readonly nrmKtx2Url?: string;
+  readonly albedoUrl?: string;
+  readonly normalUrl?: string;
+  readonly ormUrl?: string;
+  readonly material?: ShapeMaterialSpec;
+}
+
+export interface SceneHeroArchetypeSpec {
+  readonly meshId: number;
+  readonly url: string;
+  readonly nodeName?: string;
+  readonly maxBones?: number;
+  readonly maxInstances?: number;
+  readonly castShadow?: boolean;
+  readonly receiveShadow?: boolean;
+}
+
+export interface SceneEntitySpec {
+  readonly id: string;
+  readonly prefab?: string;
+  readonly parent?: string;
+  readonly shape?: string | number;
+  readonly asset?: string;
+  readonly assetId?: string;
+  readonly mesh?: string;
+  readonly meshUrl?: string;
+  readonly vat?: string;
+  readonly vatUrl?: string;
+  readonly gcol?: string;
+  readonly position?: readonly [number, number, number];
+  readonly rotation?: readonly [number, number, number, number];
+  readonly scale?: number;
+  readonly localPose?: LocalPoseOptions;
+  readonly inheritRotation?: boolean;
+  readonly inheritScale?: boolean;
+  readonly keepWorldPose?: boolean;
+  readonly tags?: number | readonly (string | number)[];
+  readonly collisionEvents?: boolean;
+  readonly collisionGroup?: string;
+  readonly group?: string;
+  readonly bodyConfig?: BodyConfigOptions;
+  readonly ai?: AiAgentOptions & { readonly autoTarget?: boolean; readonly faction?: number; readonly threatWeight?: number };
+  readonly anim?: {
+    readonly clipA?: number;
+    readonly clipB?: number;
+    readonly rate?: number;
+    readonly phase?: number;
+    readonly blend?: number;
+    readonly variation?: number;
+    readonly archetype?: number;
+    readonly loop?: boolean;
+    readonly hero?: boolean;
+    readonly emitEvents?: boolean;
+  };
+  readonly emitter?:
+    | string
+    | {
+        readonly sound: string;
+        readonly bus?: BusName;
+        readonly gain?: number;
+        readonly pitch?: number;
+        readonly loop?: boolean;
+        readonly durationTicks?: number;
+      };
+  readonly audio?: string;
+}
+
+export interface SceneCameraSpec {
+  readonly position: readonly [number, number, number];
+  readonly rotation?: readonly [number, number, number, number];
+  readonly lookAt?: readonly [number, number, number];
+  readonly fov?: number;
+}
+
+export interface SceneCameraWaypoint extends SceneCameraSpec {
+  readonly name?: string;
+  readonly dwellSeconds?: number;
+}
+
+export interface GerrySceneV1 {
+  readonly schema: 'gerry.scene/1';
+  readonly dim?: 2 | 3;
+  readonly gcol?: string;
+  readonly environment?: SceneEnvironmentSpec;
+  readonly collision?: {
+    readonly gcolUrl?: string;
+    readonly gcol?: string;
+    readonly url?: string;
+    readonly path?: string;
+    readonly file?: string;
+    readonly groups?:
+      | Readonly<Record<string, number | SceneCollisionGroupSpec>>
+      | ReadonlyArray<string | SceneCollisionGroupSpec>;
+  };
+  readonly staticChunks?: ReadonlyArray<SceneStaticChunkSpec>;
+  readonly lights?: ReadonlyArray<SceneDynamicLightSpec>;
+  readonly decals?:
+    | ReadonlyArray<SceneProjectedDecalSpec>
+    | {
+        readonly atlas?: {
+          readonly albedoUrl: string;
+          readonly normalUrl?: string;
+          readonly ormUrl?: string;
+        };
+        readonly items?: ReadonlyArray<SceneProjectedDecalSpec>;
+      };
+  readonly assets?: Readonly<Record<string, unknown>> & {
+    readonly shapes?: Readonly<Record<string, ShapeSpec>>;
+    readonly vatArchetypes?: Readonly<Record<string, SceneVatArchetypeSpec>> | ReadonlyArray<SceneVatArchetypeSpec>;
+    readonly heroArchetypes?: Readonly<Record<string, SceneHeroArchetypeSpec>> | ReadonlyArray<SceneHeroArchetypeSpec>;
+    readonly sounds?: Readonly<Record<string, SoundSource>>;
+  };
+  readonly nav?: {
+    readonly originX: number;
+    readonly originZ: number;
+    readonly cellM: number;
+    readonly w: number;
+    readonly h: number;
+    readonly avoidance?: {
+      readonly enabled: boolean;
+      readonly focusX?: number;
+      readonly focusZ?: number;
+      readonly radius?: number;
+      readonly maxNear?: number;
+    };
+    readonly goals?: ReadonlyArray<{
+      readonly slot?: number;
+      readonly x: number;
+      readonly z: number;
+      readonly flags?: number;
+    }>;
+    readonly stamps?: ReadonlyArray<{
+      readonly x: number;
+      readonly z: number;
+      readonly radius: number;
+      readonly cost: number;
+      readonly id?: number;
+    }>;
+  };
+  readonly ai?: {
+    readonly qualityTier?: AiQualityTierName | number;
+    readonly budget?: AiBudgetOverrides;
+    readonly debugMask?: number;
+    readonly factions?: ReadonlyArray<{
+      readonly a: number;
+      readonly b: number;
+      readonly relation: number;
+      readonly symmetric?: boolean;
+    }>;
+    readonly archetypes?: ReadonlyArray<{
+      readonly id: number;
+      readonly spec: AiArchetypeDefSpec;
+    }>;
+  };
+  readonly audio?: {
+    readonly reverbZones?:
+      | Readonly<Record<string, AudioReverbParams>>
+      | ReadonlyArray<AudioReverbParams & { readonly name: string }>;
+    readonly defaultReverbZone?: string;
+    readonly emitters?:
+      | Readonly<
+          Record<
+            string,
+            {
+              readonly id?: string;
+              readonly sound?: string;
+              readonly asset?: string;
+              readonly url?: string;
+              readonly path?: string;
+              readonly file?: string;
+              readonly builtin?: boolean | string;
+              readonly position?: readonly [number, number, number];
+              readonly entity?: string;
+              readonly attach?: string;
+              readonly bus?: BusName;
+              readonly gain?: number;
+              readonly pitch?: number;
+              readonly loop?: boolean;
+              readonly durationTicks?: number;
+            }
+          >
+        >
+      | ReadonlyArray<{
+          readonly id?: string;
+          readonly sound?: string;
+          readonly asset?: string;
+          readonly url?: string;
+          readonly path?: string;
+          readonly file?: string;
+          readonly builtin?: boolean | string;
+          readonly position?: readonly [number, number, number];
+          readonly entity?: string;
+          readonly attach?: string;
+          readonly bus?: BusName;
+          readonly gain?: number;
+          readonly pitch?: number;
+          readonly loop?: boolean;
+          readonly durationTicks?: number;
+        }>;
+  };
+  readonly prefabs?: Readonly<Record<string, Partial<SceneEntitySpec>>>;
+  readonly entities?: ReadonlyArray<SceneEntitySpec>;
+  readonly cameras?: {
+    readonly main?: SceneCameraSpec;
+    readonly waypoints?: ReadonlyArray<SceneCameraWaypoint>;
+    readonly [name: string]: unknown;
+  };
+}
+
+export interface SceneFacade {
+  load(urlOrData: string | GerrySceneV1): Promise<GerrySceneV1>;
+  setGroup(nameOrId: string | number, enabled: boolean, gain?: number): boolean;
+  setReverbZone(name: string): boolean;
+  entity(id: string): Entity | undefined;
+  entitiesByTag(tagOrName: string | number): readonly Entity[];
+  readonly cameras: Readonly<Record<string, SceneCameraSpec>>;
+  readonly waypoints: readonly SceneCameraWaypoint[];
+  readonly data: GerrySceneV1 | null;
+}
+
 export interface Time {
   readonly dt: number;
   readonly fixedDt: number;
@@ -508,6 +1024,7 @@ export interface GameContext<M extends GameManifest = GameManifest> {
   readonly time: Time;
   readonly ui: UiFacade<M>;
   readonly ai: AiFacade;
+  readonly scene: SceneFacade;
   readonly sounds: M extends { readonly sounds: infer S } ? IdsOf<S, SoundId> : {};
   readonly actions: M extends { readonly actions: infer A } ? IdsOf<A, ActionId> : {};
   readonly shapes: M extends { readonly shapes: infer S } ? IdsOf<S, ShapeId> : {};
@@ -522,15 +1039,22 @@ export type BehaviorFactory<M extends GameManifest = GameManifest> = ((
 
 export interface GameDefinition<M extends GameManifest = GameManifest> {
   readonly manifest: M;
-  readonly setup: (g: GameContext<M>) => void;
+  readonly setup: (g: GameContext<M>) => void | Promise<void>;
 }
+
+export type LazyGameLoader<M extends GameManifest = GameManifest> = () => Promise<
+  GameDefinition<M> | { readonly default: GameDefinition<M> }
+>;
 
 export interface CreateGameOptions<M extends GameManifest = GameManifest> {
   readonly canvas: HTMLCanvasElement;
-  readonly game: GameDefinition<M>;
+  readonly game: GameDefinition<M> | LazyGameLoader<M>;
+  readonly manifest?: M;
   readonly worker?: () => Worker;
   readonly wasmBaseUrl?: string;
   readonly uiMount?: HTMLElement;
+  readonly dim?: 2 | 3;
+  readonly probe?: boolean;
   readonly aiQuality?: AiQualityTierName;
   readonly sceneUrl?: string;
   readonly sceneGcolBytes?: Uint8Array;
@@ -547,6 +1071,7 @@ export interface GameHandle {
   readonly ready: Promise<void>;
   readonly nav: EngineNavApi;
   readonly ai: EngineAiBridgeApi;
+  readonly probe: EngineStateProbe;
   readUiState(out?: Float32Array): Float32Array;
   requestNavSnapshot(timeoutMs?: number): Promise<EngineNavSnapshot>;
   requestAiSnapshot(timeoutMs?: number): Promise<EngineAiSnapshot>;

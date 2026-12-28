@@ -2,28 +2,41 @@ import { SabSpscAudioTransport } from '@gerry-engine/audio-host';
 import { SabAtomicInputTransport } from '@gerry-engine/platform-input';
 import {
   EngineRuntimeCore,
-  type EngineRuntimeUiEventPayload,
   type WorkerIncomingMessage,
   type WorkerOutgoingMessage,
+  createWorkerSoundUploader,
   dispatchNavCommand,
 } from '@gerry-engine/runtime';
 import { createGameplayHost } from './host';
-import type { GameDefinition, GameManifest } from './types';
+import type { GameDefinition, GameManifest, LazyGameLoader } from './types';
 
 interface WorkerScopeLike {
   onmessage: ((event: MessageEvent<WorkerIncomingMessage>) => void) | null;
   postMessage(message: WorkerOutgoingMessage, transfer?: Transferable[]): void;
 }
 
+async function resolveWorkerGame<M extends GameManifest>(
+  gameOrLoader: GameDefinition<M> | LazyGameLoader<M>,
+): Promise<GameDefinition<M>> {
+  if (typeof gameOrLoader !== 'function') {
+    return gameOrLoader;
+  }
+  const loaded = await gameOrLoader();
+  return 'default' in loaded ? loaded.default : loaded;
+}
+
 /**
  * Installs the Mode A Dedicated Engine Worker message loop and hosts `game.setup` + per-frame
  * behaviors directly on the sim worker thread with zero-copy Wasm linear memory access.
  */
-export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>): void {
+export function hostGameWorker<M extends GameManifest>(
+  game: GameDefinition<M> | LazyGameLoader<M>,
+): void {
   const workerSelf = globalThis as unknown as WorkerScopeLike;
   let core: EngineRuntimeCore | null = null;
   let sessionGeneration = 0;
   let messageQueue: Promise<void> = Promise.resolve();
+  const soundUploader = createWorkerSoundUploader(workerSelf);
 
   const postNavSnapshot = (activeCore: EngineRuntimeCore, requestId?: number): void => {
     const snap = activeCore.getNavSnapshot();
@@ -59,22 +72,41 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
             core = null;
           }
 
+          const resolvedGame = await resolveWorkerGame(game);
+          if (enqueuedGeneration !== sessionGeneration) return;
+
           const inputTransport = new SabAtomicInputTransport(msg.inputSab);
           const audioTransport = new SabSpscAudioTransport(msg.audioRingSab ?? undefined);
-          const gameHost = createGameplayHost(game, {
+          const gameHost = createGameplayHost(resolvedGame, {
             onUiEvent: (kind, payload) => {
-              const kindNum = typeof kind === 'number' ? kind : 0;
               workerSelf.postMessage({
                 type: 'UI_EVENT',
-                kind: kindNum,
-                payload: (payload ?? {
+                kind,
+                payload: payload ?? {
                   a: 0,
                   b: 0,
                   x: 0,
                   y: 0,
                   z: 0,
                   magnitude: 0,
-                }) as EngineRuntimeUiEventPayload,
+                },
+              });
+            },
+            onAnimMarker: (marker) => {
+              workerSelf.postMessage({
+                type: 'ANIM_MARKER',
+                marker: {
+                  entity: marker.entity,
+                  clip: marker.aux16 & 0xff,
+                  marker: marker.markerOrClip,
+                  aux16: marker.aux16,
+                  flags: marker.flags,
+                  x: marker.x,
+                  y: marker.y,
+                  z: marker.z,
+                  magnitude: marker.magnitude,
+                  tick: marker.tick,
+                },
               });
             },
           });
@@ -87,6 +119,8 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
             inputTransport,
             audioTransport,
             hostMode: 'worker-sab',
+            dim: msg.dim,
+            audioSampleRateHz: msg.audioSampleRateHz,
             simWasmBaseUrl: msg.simWasmBaseUrl,
             forceSimd128: msg.forceSimd128,
             forceWebGL: msg.forceWebGL,
@@ -107,6 +141,7 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
             debugDrawMask: msg.debugDrawMask,
             skipDefaultStaticArchitectureMesh: msg.skipDefaultStaticArchitectureMesh,
             gameHost,
+            uploadSounds: (requests) => soundUploader.uploadSounds(requests),
             onUiStateSnapshot: (slots) => {
               workerSelf.postMessage({ type: 'UI_STATE', slots }, [slots.buffer]);
             },
@@ -251,7 +286,40 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
           });
           break;
         }
+        case 'PROBE_VOICE_OCCLUSION': {
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Gameplay worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          workerSelf.postMessage({
+            type: 'VOICE_OCCLUSION',
+            requestId: msg.requestId,
+            occlusion: core.readVoiceOcclusion(msg.voiceId),
+          });
+          break;
+        }
+        case 'PROBE_ENTITY_POSES': {
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Gameplay worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          workerSelf.postMessage({
+            type: 'ENTITY_POSES',
+            requestId: msg.requestId,
+            poses: core.readEntityPoses(msg.entityIds),
+          });
+          break;
+        }
         case 'DISPOSE':
+          soundUploader.abortAll();
           if (core) {
             await core.dispose();
             core = null;
@@ -265,7 +333,9 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
         msg.type === 'REQUEST_METRICS' ||
         msg.type === 'REQUEST_NAV_SNAPSHOT' ||
         msg.type === 'REQUEST_AI_SNAPSHOT' ||
-        msg.type === 'PROBE_ASSET_STREAMING'
+        msg.type === 'PROBE_ASSET_STREAMING' ||
+        msg.type === 'PROBE_VOICE_OCCLUSION' ||
+        msg.type === 'PROBE_ENTITY_POSES'
           ? msg.requestId
           : undefined;
       workerSelf.postMessage(
@@ -276,8 +346,14 @@ export function hostGameWorker<M extends GameManifest>(game: GameDefinition<M>):
 
   workerSelf.onmessage = (event: MessageEvent<WorkerIncomingMessage>): void => {
     const msg = event.data;
+    if (soundUploader.handleMessage(msg)) {
+      return;
+    }
     if (msg.type === 'INIT' || msg.type === 'DISPOSE') {
       sessionGeneration += 1;
+      soundUploader.abortAll(
+        new Error('Gameplay worker session superseded before audio upload completed'),
+      );
     }
     const gen = sessionGeneration;
     messageQueue = messageQueue.then(() => handleMessage(msg, gen));
