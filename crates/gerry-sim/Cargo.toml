@@ -48,3 +48,7 @@ criterion = { workspace = true }
 [[bench]]
 name = "sim_gate_02"
 harness = false
+
+[[bench]]
+name = "nav_gate_03"
+harness = false
