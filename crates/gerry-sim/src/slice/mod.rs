@@ -22,28 +22,31 @@ pub mod weapon;
 mod inner {
     use super::bullets::SliceBullets;
     use super::director::SliceDirector;
-    use super::enemies::SliceEnemies;
+    use super::enemies::{SliceEnemies, SLICE_PLAYER_ENTITY_ID};
     use super::level::{
         SLICE_PLAYER_SPAWN, SLICE_REVEAL_EMITTER_POS, SLICE_SOLID_CELL_M, SLICE_SOLID_H,
         SLICE_SOLID_ORIGIN, SLICE_SOLID_W,
     };
-    use super::player::SlicePlayer;
+    use super::player::{SlicePlayer, PLAYER_EYE_HEIGHT_M};
     use super::state::{compute_slice_state_hash, publish_slice_state};
     use super::weapon::SliceWeapon;
     use crate::acoustics::{
         AcousticScheduler, SFX_ASSET_ARENA_DRONE, SFX_ASSET_CHAMBER_HUM, SFX_ASSET_PILLAR_BEACON,
         SFX_ASSET_PROJECTILE_FIRE,
     };
+    use crate::ai::AiWorld;
     use crate::anim::push_game_event;
     use crate::aosoa::AoSoAWorld;
+    use crate::arena::FrameBumpArena;
     use crate::nav::grid::{NavGridDesc, NAV_DEFAULT_INFLATE_M, NAV_MASK_DEFAULT};
     use crate::nav::{NavCommand, NavWorld};
     use crate::physics::PhysicsBackend;
     use crate::static_scene::StaticScene;
     use gerry_abi::{
-        AudioCommandPacket, GameEvent, GameEventBuffer, GameUiStateBuffer, InputFrameState,
-        SliceStateHeader, AUDIO_BUS_AMBIENCE, AUDIO_BUS_COMBAT, AUDIO_WASM_INBOX_CAPACITY,
-        GAME_EVENT_SLICE_PICKUP, GAME_EVENT_SLICE_PLAYER_HIT, GAME_EVENT_SLICE_SOUND_CAPTION,
+        AiBudgetConfig, AudioCommandPacket, GameEvent, GameEventBuffer, GameUiStateBuffer,
+        InputFrameState, SliceStateHeader, AUDIO_BUS_AMBIENCE, AUDIO_BUS_COMBAT,
+        AUDIO_WASM_INBOX_CAPACITY, GAME_EVENT_SLICE_PICKUP, GAME_EVENT_SLICE_PLAYER_HIT,
+        GAME_EVENT_SLICE_SOUND_CAPTION,
     };
     use glam::Vec3;
 
@@ -70,6 +73,7 @@ mod inner {
             physics: &mut B,
             acoustics: &mut AcousticScheduler,
             nav: Option<&mut NavWorld>,
+            ai: Option<&mut AiWorld>,
             outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
             listener_pos: Vec3,
         ) -> Box<Self> {
@@ -78,6 +82,27 @@ mod inner {
             let bullets = SliceBullets::new(difficulty, physics.static_scene());
             let enemies = SliceEnemies::new(difficulty, aosoa);
             let director = SliceDirector::new(aosoa);
+
+            // Spawn invisible non-renderable AoSoA player anchor for AiWorld perception/targeting.
+            aosoa.spawn_entity_at(
+                SLICE_PLAYER_ENTITY_ID,
+                [
+                    SLICE_PLAYER_SPAWN[0],
+                    (SLICE_PLAYER_SPAWN[1] - 1.2).max(0.1),
+                    SLICE_PLAYER_SPAWN[2],
+                ],
+                [0.0, 0.0, 0.0, 1.0],
+                0.42,
+                0.42,
+                [0.0; 3],
+                0.0,
+                0,
+                false,
+            );
+            if let Some(ai_w) = ai {
+                ai_w.auto_integrate_positions = false;
+                enemies.configure_ai(ai_w);
+            }
 
             // Configure NavWorld Arena C + Corridor B walkable flow grid if present
             if let Some(n) = nav {
@@ -181,10 +206,15 @@ mod inner {
             pressed_edges: u64,
             yaw_rad: f32,
             pitch_rad: f32,
+            substep_index: u32,
+            frame_epoch: u32,
             aosoa: &mut AoSoAWorld,
+            arena: &mut FrameBumpArena,
             physics: &mut B,
             acoustics: &mut AcousticScheduler,
             mut nav: Option<&mut NavWorld>,
+            mut ai: Option<&mut AiWorld>,
+            ai_budget: AiBudgetConfig,
             outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
             events: &mut GameEventBuffer,
             out_hdr: &mut SliceStateHeader,
@@ -205,8 +235,25 @@ mod inner {
                 pitch_rad,
                 physics.static_scene(),
             );
+            let inv_dt = if dt > 1.0e-6 { 1.0 / dt } else { 60.0 };
+            let player_vel = [
+                (self.player.pos[0] - self.player.prev_pos[0]) * inv_dt,
+                (self.player.pos[1] - self.player.prev_pos[1]) * inv_dt,
+                (self.player.pos[2] - self.player.prev_pos[2]) * inv_dt,
+            ];
+            aosoa.teleport_entity(
+                SLICE_PLAYER_ENTITY_ID,
+                [
+                    self.player.pos[0],
+                    (self.player.pos[1] - PLAYER_EYE_HEIGHT_M + 0.4).max(0.1),
+                    self.player.pos[2],
+                ],
+                [0.0, 0.0, 0.0, 1.0],
+                false,
+            );
+            aosoa.set_entity_velocity(SLICE_PLAYER_ENTITY_ID, player_vel);
 
-            // 2. Player weapons (hitscan rifle + 6m Pulse bullet cancel)
+            // 2. Player weapons (fast raycast_closest + NoiseEvent + 6m Pulse bullet cancel)
             let boss_vuln = self.enemies.boss.vulnerable;
             let (_cancelled, shot_fired, kill_score) = self.weapon.step(
                 input.buttons_held,
@@ -218,6 +265,8 @@ mod inner {
                 aosoa,
                 &mut self.bullets,
                 &mut self.enemies,
+                ai.as_deref_mut(),
+                events,
                 self.director.door_open,
                 boss_vuln,
                 self.director.tick,
@@ -254,6 +303,7 @@ mod inner {
                 physics,
                 acoustics,
                 nav.as_deref_mut(),
+                ai.as_deref_mut(),
                 events,
             );
             if self.director.door_open && self.director.tick.is_multiple_of(10) {
@@ -272,21 +322,52 @@ mod inner {
                 }
             }
 
-            // 4. Enemies AI (FlowQuery husks + separation, spiral turrets, Warden boss, pickups)
-            let prev_enemies_alive = self.enemies.total_combat_enemies_alive();
-            let esum = {
-                let flow_ref = nav.as_deref();
-                self.enemies.step(
+            // 4. NavWorld & AiWorld step (tracking player focus + AiBudgetConfig ceilings)
+            if let Some(n) = nav.as_deref_mut() {
+                let focus_2d = [self.player.pos[0], self.player.pos[2]];
+                n.set_avoid_focus(focus_2d);
+                n.step_tick_with_budget(
+                    physics.static_scene_mut(),
+                    aosoa,
+                    arena,
+                    self.director.tick,
+                    dt,
+                    substep_index == 0,
+                    Some(focus_2d),
+                    ai_budget.nav_slice_cells,
+                    ai_budget.avoid_max_near,
+                    ai_budget.avoid_k_cand,
+                );
+            }
+            if let Some(ai_w) = ai.as_deref_mut() {
+                ai_w.auto_integrate_positions = false;
+                ai_w.step_tick(
+                    physics.static_scene(),
+                    nav.as_deref_mut(),
+                    aosoa,
+                    arena,
+                    None,
+                    events,
+                    self.player.pos,
                     dt,
                     self.director.tick,
-                    self.player.pos,
-                    self.director.door_open,
-                    flow_ref,
-                    aosoa,
-                    &mut self.bullets,
-                )
-            };
-            let _ = prev_enemies_alive;
+                    frame_epoch,
+                );
+            }
+
+            // 5. Enemies AI (AiWorld Context+ORCA / sample_flow_smooth + LOS Turrets + Warden FSM)
+            let esum = self.enemies.step(
+                dt,
+                self.director.tick,
+                self.player.pos,
+                player_vel,
+                self.director.door_open,
+                physics.static_scene(),
+                nav.as_deref(),
+                ai.as_deref_mut(),
+                aosoa,
+                &mut self.bullets,
+            );
             if esum.melee_damage > 0.0 && self.player.try_take_damage(esum.melee_damage) {
                 push_game_event(
                     events,
@@ -319,7 +400,7 @@ mod inner {
                 );
             }
 
-            // 5. Tier-B 4-wide Strict IEEE Bullets + Solid Grid / Closed Door + movemask4 Player Hit
+            // 6. Tier-B 4-wide Strict IEEE Bullets + Solid Grid / Closed Door + movemask4 Player Hit
             let bsum = self.bullets.step(
                 dt,
                 aosoa,
@@ -360,14 +441,18 @@ mod inner {
                 );
             }
 
-            // 6. Publish snapshot & update deterministic state hash
-            self.state_hash = compute_slice_state_hash(
+            // 7. Publish snapshot & update deterministic state hash
+            let mut sh = compute_slice_state_hash(
                 &self.director,
                 &self.player,
                 &self.enemies,
                 &self.bullets,
                 aosoa,
             );
+            if let Some(ai_w) = ai.as_deref() {
+                sh ^= ai_w.compute_state_hash().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+            self.state_hash = sh;
             self.publish(aosoa, out_hdr, out_ui);
         }
     }

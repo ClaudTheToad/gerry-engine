@@ -4,6 +4,7 @@
 //! Ref: Glenn Fiedler, *Fix Your Timestep! ("Free the physics" & "The final touch")*.
 
 use crate::acoustics::{AcousticScheduler, EndedVoiceEvent};
+use crate::ai::AiWorld;
 use crate::anim::AnimWorld;
 use crate::aosoa::AoSoAWorld;
 use crate::arena::FrameBumpArena;
@@ -21,20 +22,22 @@ use crate::simd_kernels::{
 use crate::slice::SliceWorld;
 use crate::static_scene::StaticScene;
 #[cfg(feature = "dim3")]
-use gerry_abi::WORLD_FLAG_BUILTIN_SLICE;
+use gerry_abi::{WORLD_FLAG_AI_ENABLED, WORLD_FLAG_BUILTIN_SLICE};
 use gerry_abi::{
-    AudioCommandPacket, DynamicShapeSpec, GameCommandBuffer, GameEventBuffer, GameUiStateBuffer,
-    InputFrameState, RenderAnimHeader, RenderBucketDescriptor, RenderFrameHeader,
-    RenderInstanceRecord, SliceStateHeader, StaticBoxColliderDesc, WorldBuildTables, WorldConfig,
-    ACTION_CROUCH, ACTION_JUMP, ACTION_MOVE_BACKWARD, ACTION_MOVE_FORWARD, ACTION_MOVE_LEFT,
-    ACTION_MOVE_RIGHT, ACTION_PRIMARY_FIRE, ACTION_SPRINT, AUDIO_WASM_INBOX_CAPACITY,
-    COHORT_FLAG_ANIMATED, GAMEPAD_AXIS_LEFT_X, GAMEPAD_AXIS_LEFT_Y, GAMEPAD_AXIS_RIGHT_TRIGGER,
-    GAMEPAD_AXIS_RIGHT_X, GAMEPAD_AXIS_RIGHT_Y, GAME_EVENT_CAPACITY, GAME_MAX_COHORTS,
-    GAME_MAX_DYNAMIC_SHAPES, GAME_WORLD_MODE_EMPTY, GAME_WORLD_MODE_HORDE, GAME_WORLD_MODE_SLICE,
-    GAME_WORLD_MODE_STRESS, RENDER_FRAME_MAGIC, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
-    STATIC_SCENE_BOX_COUNT, WORLD_FLAG_BUILTIN_FIRE, WORLD_FLAG_BUILTIN_PLAYER,
-    WORLD_FLAG_NAV_ENABLED, WORLD_FLAG_STRESS_DEMO,
+    AiBudgetConfig, AudioCommandPacket, DynamicShapeSpec, GameCommandBuffer, GameEventBuffer,
+    GameUiStateBuffer, InputFrameState, RenderAnimHeader, RenderBucketDescriptor,
+    RenderFrameHeader, RenderInstanceRecord, SliceStateHeader, StaticBoxColliderDesc,
+    WorldBuildTables, WorldConfig, ACTION_CROUCH, ACTION_JUMP, ACTION_MOVE_BACKWARD,
+    ACTION_MOVE_FORWARD, ACTION_MOVE_LEFT, ACTION_MOVE_RIGHT, ACTION_PRIMARY_FIRE, ACTION_SPRINT,
+    AUDIO_WASM_INBOX_CAPACITY, COHORT_FLAG_ANIMATED, GAMEPAD_AXIS_LEFT_X, GAMEPAD_AXIS_LEFT_Y,
+    GAMEPAD_AXIS_RIGHT_TRIGGER, GAMEPAD_AXIS_RIGHT_X, GAMEPAD_AXIS_RIGHT_Y, GAME_EVENT_CAPACITY,
+    GAME_MAX_COHORTS, GAME_MAX_DYNAMIC_SHAPES, GAME_WORLD_MODE_EMPTY, GAME_WORLD_MODE_HORDE,
+    GAME_WORLD_MODE_SLICE, GAME_WORLD_MODE_STRESS, RENDER_FRAME_MAGIC, RENDER_MAX_BUCKETS,
+    RENDER_MAX_INSTANCES, STATIC_SCENE_BOX_COUNT, WORLD_FLAG_BUILTIN_FIRE,
+    WORLD_FLAG_BUILTIN_PLAYER, WORLD_FLAG_NAV_ENABLED, WORLD_FLAG_STRESS_DEMO,
 };
+#[cfg(not(feature = "dim3"))]
+use gerry_abi::WORLD_FLAG_AI_ENABLED;
 use glam::{Quat, Vec3};
 
 /// Exact 50,000 dynamic entities (`10,000` Tier-A Rapier bodies + `40,000` Tier-B SIMD AoSoA).
@@ -320,6 +323,9 @@ pub struct WorldSimulation<B: PhysicsBackend> {
     pub physics: B,
     pub acoustics: AcousticScheduler,
     pub nav: Option<Box<NavWorld>>,
+    pub ai: Option<Box<AiWorld>>,
+    pub ai_budget: AiBudgetConfig,
+    pub cohort_ai_words: [u32; GAME_MAX_COHORTS],
     pub entities: Option<Box<EntityRegistry>>,
     pub anim: Option<Box<AnimWorld>>,
     pub slice: Option<Box<SliceWorld>>,
@@ -350,6 +356,9 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             physics,
             acoustics: AcousticScheduler::new(),
             nav: None,
+            ai: None,
+            ai_budget: AiBudgetConfig::balanced(),
+            cohort_ai_words: [0; GAME_MAX_COHORTS],
             entities: None,
             anim: None,
             slice: None,
@@ -384,6 +393,14 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         self.nav.as_mut().expect("nav initialized")
     }
 
+    /// Lazily allocates [`AiWorld`] on the heap (zero `.bss` cost in Stress mode).
+    pub fn ensure_ai(&mut self) -> &mut AiWorld {
+        if self.ai.is_none() {
+            self.ai = Some(AiWorld::boxed_with_budget(self.ai_budget, self.seed));
+        }
+        self.ai.as_mut().expect("ai initialized")
+    }
+
     /// Configures a world from [`WorldConfig`] and [`WorldBuildTables`], cleanly dropping any prior
     /// heavy boxed subsystems BEFORE allocating the requested mode (`Empty`, `Slice`, `Horde`, `Stress`).
     ///
@@ -414,6 +431,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
     ) {
         // 1. DROP BEFORE ALLOCATE: release prior heavy subsystems cleanly within 32 MiB Wasm budget.
         self.nav = None;
+        self.ai = None;
         self.entities = None;
         self.anim = None;
         self.slice = None;
@@ -439,6 +457,8 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         self.world_flags = config.flags;
         self.seed = config.seed.max(1);
         self.difficulty = config.difficulty;
+        self.ai_budget = AiBudgetConfig::from_world_config(config);
+        self.cohort_ai_words.fill(0);
         self.accumulator_s = 0.0;
         self.tick_count = 0;
         self.frame_count = 0;
@@ -474,6 +494,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         self.dynamic_shape_count = shape_count;
         self.dynamic_shapes[..shape_count].copy_from_slice(&tables.shapes[..shape_count]);
         for (i, c) in tables.cohorts[..cohort_count].iter().enumerate() {
+            self.cohort_ai_words[i] = c.ai_word();
             if c.mesh_id != 0 || c.material_id != 0 || c.flags != 0 {
                 aosoa.cohorts[i] = crate::aosoa::CohortArchetype {
                     mesh_id: c.mesh_id,
@@ -621,6 +642,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                         &tables.shapes[..shape_count],
                     );
                     let mut nav = NavWorld::boxed_new();
+                    let mut ai = AiWorld::boxed_with_budget(self.ai_budget, self.seed);
                     let mut reg = EntityRegistry::boxed_with_pool(config.body_capacity);
                     reg.reserve_prefix(12_000);
                     self.camera.prev_pos =
@@ -630,7 +652,8 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                     self.camera.prev_yaw_rad = 0.0;
                     self.camera.pitch_rad = 0.0;
                     self.camera.prev_pitch_rad = 0.0;
-                    self.world_flags |= WORLD_FLAG_BUILTIN_SLICE | WORLD_FLAG_NAV_ENABLED;
+                    self.world_flags |=
+                        WORLD_FLAG_BUILTIN_SLICE | WORLD_FLAG_NAV_ENABLED | WORLD_FLAG_AI_ENABLED;
 
                     let slice_world = SliceWorld::boxed_new(
                         self.difficulty,
@@ -639,12 +662,14 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                         &mut self.physics,
                         &mut self.acoustics,
                         Some(&mut nav),
+                        Some(&mut ai),
                         audio_outbox,
                         self.camera.curr_pos,
                     );
                     slice_world.publish(aosoa, slice_header, ui_state);
                     self.entities = Some(reg);
                     self.nav = Some(nav);
+                    self.ai = Some(ai);
                     self.slice = Some(slice_world);
                 }
                 #[cfg(not(feature = "dim3"))]
@@ -731,6 +756,10 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             }
         }
 
+        if (config.flags & WORLD_FLAG_AI_ENABLED) != 0 && self.ai.is_none() {
+            self.ai = Some(AiWorld::boxed_with_budget(self.ai_budget, self.seed));
+        }
+
         self.last_listener_pos = self.camera.curr_pos;
         self.last_listener_rot = self.camera.orientation();
         self.write_idle_render_header(
@@ -788,6 +817,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
     ) {
         self.slice = None;
         self.nav = None;
+        self.ai = None;
         self.entities = None;
         aosoa.clear();
         arena.reset();
@@ -808,6 +838,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             .init_dynamic_body_pool(32, &self.dynamic_shapes[..sc]);
 
         let mut nav = NavWorld::boxed_new();
+        let mut ai = AiWorld::boxed_with_budget(self.ai_budget, self.seed);
         let mut reg = EntityRegistry::boxed_with_pool(32);
         reg.reserve_prefix(12_000);
         self.camera.prev_pos = Vec3::from_array(crate::slice::level::SLICE_PLAYER_SPAWN);
@@ -826,12 +857,14 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             &mut self.physics,
             &mut self.acoustics,
             Some(&mut nav),
+            Some(&mut ai),
             audio_outbox,
             self.camera.curr_pos,
         );
         slice_world.publish(aosoa, slice_header, ui_state);
         self.entities = Some(reg);
         self.nav = Some(nav);
+        self.ai = Some(ai);
         self.slice = Some(slice_world);
     }
 
@@ -897,6 +930,10 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                     &mut self.physics,
                     &mut self.acoustics,
                     self.nav.as_deref_mut(),
+                    &mut self.ai,
+                    self.ai_budget,
+                    self.seed,
+                    &self.cohort_ai_words,
                     self.anim.as_deref_mut(),
                     self.slice.as_deref_mut(),
                     &mut self.camera,
@@ -1012,6 +1049,9 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         wasm_memory_pages: u32,
     ) {
         self.nav = None;
+        self.ai = None;
+        self.ai_budget = AiBudgetConfig::balanced();
+        self.cohort_ai_words.fill(0);
         self.entities = None;
         self.anim = None;
         self.slice = None;
@@ -1242,6 +1282,10 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                 &mut self.physics,
                 &mut self.acoustics,
                 self.nav.as_deref_mut(),
+                &mut self.ai,
+                self.ai_budget,
+                self.seed,
+                &self.cohort_ai_words,
                 self.anim.as_deref_mut(),
                 self.slice.as_deref_mut(),
                 &mut self.camera,
@@ -1353,6 +1397,29 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         }
 
         self.frame_count = self.frame_count.wrapping_add(1);
+        if steps_taken == 0 {
+            if let Some(ai) = self.ai.as_mut() {
+                if ai.budget.debug_mask != 0 {
+                    crate::ai::scheduler::emit_debug_draw(
+                        &mut ai.debug_draw,
+                        aosoa,
+                        self.entities.as_deref(),
+                        &ai.hot,
+                        &ai.rich,
+                        &ai.factions,
+                        &ai.budget,
+                        ai.scheduler.debug_agent_filter,
+                        self.frame_count,
+                        self.tick_count,
+                        self.physics.static_scene().ground_axes()[1] == 1,
+                    );
+                } else if ai.debug_draw.header.count > 0 || ai.debug_draw.header.category_mask != 0
+                {
+                    ai.debug_draw
+                        .begin_frame(0, self.frame_count, self.tick_count);
+                }
+            }
+        }
         let interp_alpha = ((self.accumulator_s / FIXED_DT_F64) as f32).clamp(0.0, 0.999_999);
         let listener_pos = self.camera.interpolated_pos(interp_alpha);
         let listener_rot = self.camera.interpolated_orientation(interp_alpha);
@@ -1453,6 +1520,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         if let Some(slice) = self.slice.as_mut() {
             let yaw = self.camera.yaw_rad;
             let pitch = self.camera.pitch_rad;
+            let frame_epoch = self.frame_count.wrapping_add(1);
             if let Some(ref mut api) = api_opt {
                 slice.step_tick(
                     FIXED_DT_F32,
@@ -1460,10 +1528,15 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                     latched,
                     yaw,
                     pitch,
+                    substep_index,
+                    frame_epoch,
                     aosoa,
+                    arena,
                     &mut self.physics,
                     &mut self.acoustics,
                     self.nav.as_deref_mut(),
+                    self.ai.as_deref_mut(),
+                    self.ai_budget,
                     audio_outbox,
                     api.event_buf,
                     api.slice_header,
@@ -1479,10 +1552,15 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                     latched,
                     yaw,
                     pitch,
+                    substep_index,
+                    frame_epoch,
                     aosoa,
+                    arena,
                     &mut self.physics,
                     &mut self.acoustics,
                     self.nav.as_deref_mut(),
+                    self.ai.as_deref_mut(),
+                    self.ai_budget,
                     audio_outbox,
                     &mut dummy_ev,
                     &mut dummy_sh,
@@ -1501,27 +1579,85 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         self.physics.step_and_sync_awake(FIXED_DT_F32, aosoa);
 
         // D1. Optional Flow-Field Navigation & Near-Field Avoidance (`arena.mark/rewind` guaranteed!)
-        let nav_active = if let Some(nav) = self.nav.as_mut() {
-            let run_avoidance = substep_index == 0;
-            nav.step_tick(
-                self.physics.static_scene_mut(),
-                aosoa,
-                arena,
-                self.tick_count,
-                FIXED_DT_F32,
-                run_avoidance,
-            );
-            nav.has_active_agents()
-        } else {
-            false
-        };
+        //     (When SliceWorld is active, SliceWorld::step_tick drives NavWorld & AiWorld in lockstep.)
+        let mut nav_active = false;
+        let mut ai_has_agents = false;
+        if self.slice.is_none() {
+            let focus_2d = [self.camera.curr_pos.x, self.camera.curr_pos.z];
+            let (slice_cells, max_near, k_cand) = if let Some(ai) = self.ai.as_ref() {
+                (
+                    ai.budget.nav_slice_cells,
+                    ai.budget.avoid_max_near,
+                    ai.budget.avoid_k_cand,
+                )
+            } else {
+                (0, 0, 0)
+            };
+            if let Some(nav) = self.nav.as_mut() {
+                let run_avoidance = substep_index == 0;
+                nav.set_avoid_focus(focus_2d);
+                nav.step_tick_with_budget(
+                    self.physics.static_scene_mut(),
+                    aosoa,
+                    arena,
+                    self.tick_count,
+                    FIXED_DT_F32,
+                    run_avoidance,
+                    Some(focus_2d),
+                    slice_cells,
+                    max_near,
+                    k_cand,
+                );
+                nav_active = nav.has_active_agents();
+            }
+
+            // D1b. Generic Scalable AI Director (`AiWorld`) step
+            if let Some(ai) = self.ai.as_mut() {
+                let is_crowd_mode =
+                    self.mode == GAME_WORLD_MODE_STRESS || self.mode == GAME_WORLD_MODE_HORDE;
+                ai.auto_integrate_positions = !is_crowd_mode;
+                let frame_epoch = self.frame_count.wrapping_add(1);
+                if let Some(ref mut api) = api_opt {
+                    ai.step_tick(
+                        self.physics.static_scene(),
+                        self.nav.as_deref_mut(),
+                        aosoa,
+                        arena,
+                        self.entities.as_deref(),
+                        api.event_buf,
+                        self.camera.curr_pos.to_array(),
+                        FIXED_DT_F32,
+                        self.tick_count,
+                        frame_epoch,
+                    );
+                } else {
+                    let mut dummy_ev = GameEventBuffer::zeroed();
+                    ai.step_tick(
+                        self.physics.static_scene(),
+                        self.nav.as_deref_mut(),
+                        aosoa,
+                        arena,
+                        self.entities.as_deref(),
+                        &mut dummy_ev,
+                        self.camera.curr_pos.to_array(),
+                        FIXED_DT_F32,
+                        self.tick_count,
+                        frame_epoch,
+                    );
+                }
+                ai_has_agents = !ai.factions.mask_ai_active.is_empty();
+            }
+        }
 
         // D2. Tier-B Strict IEEE-754 SIMD128 Crowd & Ballistic Integration (`40k` AoSoA entities)
         if self.slice.is_none() {
-            if nav_active {
-                step_tier_b_nav_entities_simd(aosoa, FIXED_DT_F32);
-            } else {
-                step_tier_b_entities_simd(aosoa, FIXED_DT_F32);
+            let ai_integrates_empty = self.mode == GAME_WORLD_MODE_EMPTY && ai_has_agents;
+            if !ai_integrates_empty {
+                if nav_active || ai_has_agents {
+                    step_tier_b_nav_entities_simd(aosoa, FIXED_DT_F32);
+                } else {
+                    step_tier_b_entities_simd(aosoa, FIXED_DT_F32);
+                }
             }
         }
 

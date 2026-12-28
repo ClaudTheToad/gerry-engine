@@ -3,10 +3,28 @@
 
 use super::bullets::SliceBullets;
 use super::level::SLICE_BOSS_DAIS_POS;
+use crate::ai::archetype::{
+    AgentDef, ARCHETYPE_FLAG_ALERT_ON_HIT, ARCHETYPE_FLAG_PERIPHERAL_SENSE,
+};
+use crate::ai::blackboard::{AI_STATE_ATTACK, AI_STATE_IDLE};
+use crate::ai::AiWorld;
 use crate::aosoa::AoSoAWorld;
-use crate::nav::FlowQuery;
+use crate::nav::{FlowQuery, NavWorld};
 use crate::physics::det_cos_sin;
-use gerry_abi::NAV_AT_GOAL;
+use crate::static_scene::StaticScene;
+use gerry_abi::{
+    GameEventBuffer, AI_AGENT_FLAG_ALERTS_SQUAD, AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_USES_ATTACK_TOKENS,
+    AI_BRAIN_BEHAVIOR_TREE, AI_BRAIN_FSM, AI_LOD_AUTO, AI_LOD_FULL, AI_RELATION_HOSTILE,
+    NAV_AT_GOAL, NAV_UNREACHED, NAV_WALL,
+};
+
+pub const SLICE_PLAYER_ENTITY_ID: u32 = 97;
+pub const SLICE_FACTION_PLAYER: u8 = 0;
+pub const SLICE_FACTION_ENEMY: u8 = 1;
+pub const SLICE_ARCH_HUSK: u8 = 0;
+pub const SLICE_ARCH_TURRET: u8 = 1;
+pub const SLICE_ARCH_BOSS: u8 = 2;
+pub const BOSS_ENRAGE_ACTIVE_TICKS: u32 = 1_800;
 
 pub const DUMMY_ENTITY_BASE: u32 = 0;
 pub const MAX_DUMMIES: usize = 3;
@@ -52,6 +70,16 @@ pub struct TurretState {
     pub fire_cd: u32,
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BossFsmState {
+    Dormant = 0,
+    SpiralBarrage = 1,
+    AimedSalvo = 2,
+    Venting = 3,
+    Enraged = 4,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct BossState {
     pub active: bool,
@@ -61,6 +89,9 @@ pub struct BossState {
     pub hp_max: f32,
     pub angle_rad: f32,
     pub stage: u8,
+    pub fsm_state: u8,
+    pub active_ticks: u32,
+    pub state_ticks: u32,
     pub vent_timer: u32,
     pub vulnerable: bool,
     pub enraged: bool,
@@ -177,6 +208,9 @@ impl SliceEnemies {
                 hp_max: boss_hp,
                 angle_rad: 0.0,
                 stage: 0,
+                fsm_state: BossFsmState::Dormant as u8,
+                active_ticks: 0,
+                state_ticks: 0,
                 vent_timer: 0,
                 vulnerable: true,
                 enraged: false,
@@ -262,13 +296,94 @@ impl SliceEnemies {
         d + h + t + b
     }
 
+    /// Configures Slice faction hostility, player targetability, and Husk/Turret/Boss archetypes in `AiWorld`.
+    pub fn configure_ai(&self, ai: &mut AiWorld) {
+        ai.factions
+            .set_relation(SLICE_FACTION_ENEMY, SLICE_FACTION_PLAYER, AI_RELATION_HOSTILE, true);
+        ai.factions
+            .mark_targetable(SLICE_PLAYER_ENTITY_ID, SLICE_FACTION_PLAYER, true, 1.0);
+
+        let husk_hp = match self.difficulty {
+            0 => 40.0,
+            2 => 65.0,
+            _ => 50.0,
+        };
+        let turret_hp = match self.difficulty {
+            0 => 90.0,
+            2 => 160.0,
+            3 => 100.0,
+            _ => 120.0,
+        };
+
+        ai.archetypes.set_def(
+            SLICE_ARCH_HUSK,
+            AgentDef {
+                brain_kind: AI_BRAIN_FSM,
+                move_speed: 3.2,
+                sight_range: 42.0,
+                sight_fov_cos: -1.0,
+                hearing_range: 40.0,
+                peripheral_radius: 4.5,
+                attack_range: 1.35,
+                preferred_range: 1.0,
+                max_hp: husk_hp,
+                attack_damage: 12.0,
+                separation_radius: 1.15,
+                strafe_weight: 0.15,
+                attack_cooldown_ticks: 45,
+                forget_ttl_ticks: 600,
+                flags: ARCHETYPE_FLAG_PERIPHERAL_SENSE | ARCHETYPE_FLAG_ALERT_ON_HIT,
+                ..AgentDef::default_melee()
+            },
+        );
+        ai.archetypes.set_def(
+            SLICE_ARCH_TURRET,
+            AgentDef {
+                brain_kind: AI_BRAIN_FSM,
+                move_speed: 0.0,
+                sight_range: 45.0,
+                sight_fov_cos: -1.0,
+                hearing_range: 24.0,
+                attack_range: 42.0,
+                preferred_range: 20.0,
+                max_hp: turret_hp,
+                separation_radius: 1.0,
+                strafe_weight: 0.0,
+                ..AgentDef::ranged_skirmisher()
+            },
+        );
+        ai.archetypes.set_def(
+            SLICE_ARCH_BOSS,
+            AgentDef {
+                brain_kind: AI_BRAIN_BEHAVIOR_TREE,
+                move_speed: 0.0,
+                sight_range: 48.0,
+                sight_fov_cos: -1.0,
+                hearing_range: 40.0,
+                attack_range: 45.0,
+                preferred_range: 18.0,
+                max_hp: self.boss.hp_max,
+                separation_radius: 1.6,
+                strafe_weight: 0.0,
+                ..AgentDef::tactical_leader()
+            },
+        );
+    }
+
     /// Spawns Wave 1 Curtain (`6` spiral Turrets + initial Husk squad) inside Arena C.
-    pub fn spawn_wave1(&mut self, aosoa: &mut AoSoAWorld) {
+    pub fn spawn_wave1(
+        &mut self,
+        aosoa: &mut AoSoAWorld,
+        mut ai: Option<&mut AiWorld>,
+        nav: Option<&mut NavWorld>,
+    ) {
+        let _ = nav;
         for (i, t) in self.turrets[..6].iter_mut().enumerate() {
             if t.alive && !t.active {
                 t.active = true;
+                let eid = TURRET_ENTITY_BASE + i as u32;
                 aosoa.spawn_entity_at(
-                    TURRET_ENTITY_BASE + i as u32,
+                    eid,
                     t.pos,
                     [0.0, 0.0, 0.0, 1.0],
                     0.9,
@@ -278,18 +393,38 @@ impl SliceEnemies {
                     SLICE_BUCKET_TURRET,
                     true,
                 );
+                if let Some(ai_w) = ai.as_deref_mut() {
+                    ai_w.set_agent(
+                        eid,
+                        SLICE_ARCH_TURRET,
+                        Some(AI_BRAIN_FSM),
+                        SLICE_FACTION_ENEMY,
+                        AI_LOD_AUTO,
+                        0,
+                        t.pos,
+                        0.0,
+                    );
+                    ai_w.hot.hp[eid as usize] = t.hp;
+                }
             }
         }
-        self.spawn_husk_pack(0, 16, aosoa);
+        self.spawn_husk_pack(0, 16, aosoa, ai);
     }
 
     /// Spawns Wave 2 Rush (remaining Turrets + Husk rush up to 64 total).
-    pub fn spawn_wave2(&mut self, aosoa: &mut AoSoAWorld) {
+    pub fn spawn_wave2(
+        &mut self,
+        aosoa: &mut AoSoAWorld,
+        mut ai: Option<&mut AiWorld>,
+        nav: Option<&mut NavWorld>,
+    ) {
+        let _ = nav;
         for (i, t) in self.turrets[6..].iter_mut().enumerate() {
             if t.alive && !t.active {
                 t.active = true;
+                let eid = TURRET_ENTITY_BASE + 6 + i as u32;
                 aosoa.spawn_entity_at(
-                    TURRET_ENTITY_BASE + 6 + i as u32,
+                    eid,
                     t.pos,
                     [0.0, 0.0, 0.0, 1.0],
                     0.9,
@@ -299,15 +434,31 @@ impl SliceEnemies {
                     SLICE_BUCKET_TURRET,
                     true,
                 );
+                if let Some(ai_w) = ai.as_deref_mut() {
+                    ai_w.set_agent(
+                        eid,
+                        SLICE_ARCH_TURRET,
+                        Some(AI_BRAIN_FSM),
+                        SLICE_FACTION_ENEMY,
+                        AI_LOD_AUTO,
+                        0,
+                        t.pos,
+                        0.0,
+                    );
+                    ai_w.hot.hp[eid as usize] = t.hp;
+                }
             }
         }
-        self.spawn_husk_pack(16, MAX_HUSKS - 16, aosoa);
+        self.spawn_husk_pack(16, MAX_HUSKS - 16, aosoa, ai);
     }
 
-    pub fn activate_boss(&mut self, aosoa: &mut AoSoAWorld) {
+    pub fn activate_boss(&mut self, aosoa: &mut AoSoAWorld, ai: Option<&mut AiWorld>) {
         if !self.boss.active && self.boss.alive {
             self.boss.active = true;
             self.boss.vulnerable = true;
+            self.boss.fsm_state = BossFsmState::Venting as u8;
+            self.boss.active_ticks = 0;
+            self.boss.state_ticks = 0;
             aosoa.spawn_entity_at(
                 BOSS_ENTITY_ID,
                 self.boss.pos,
@@ -319,10 +470,29 @@ impl SliceEnemies {
                 SLICE_BUCKET_BOSS,
                 true,
             );
+            if let Some(ai_w) = ai {
+                ai_w.set_agent(
+                    BOSS_ENTITY_ID,
+                    SLICE_ARCH_BOSS,
+                    Some(AI_BRAIN_BEHAVIOR_TREE),
+                    SLICE_FACTION_ENEMY,
+                    AI_LOD_FULL as u16,
+                    AI_AGENT_FLAG_ALERTS_SQUAD,
+                    self.boss.pos,
+                    0.0,
+                );
+                ai_w.hot.hp[BOSS_ENTITY_ID as usize] = self.boss.hp;
+            }
         }
     }
 
-    fn spawn_husk_pack(&mut self, start_idx: usize, count: usize, aosoa: &mut AoSoAWorld) {
+    fn spawn_husk_pack(
+        &mut self,
+        start_idx: usize,
+        count: usize,
+        aosoa: &mut AoSoAWorld,
+        mut ai: Option<&mut AiWorld>,
+    ) {
         let hp = match self.difficulty {
             0 => 40.0,
             2 => 65.0,
@@ -344,8 +514,9 @@ impl SliceEnemies {
                 hp,
                 attack_cd: 30 + ((i as u32) & 15) * 4,
             };
+            let eid = HUSK_ENTITY_BASE + i as u32;
             aosoa.spawn_entity_at(
-                HUSK_ENTITY_BASE + i as u32,
+                eid,
                 [x, 1.0, z],
                 [0.0, 0.0, 0.0, 1.0],
                 0.65,
@@ -355,6 +526,21 @@ impl SliceEnemies {
                 SLICE_BUCKET_ENEMY,
                 true,
             );
+            if let Some(ai_w) = ai.as_deref_mut() {
+                ai_w.set_agent(
+                    eid,
+                    SLICE_ARCH_HUSK,
+                    Some(AI_BRAIN_FSM),
+                    SLICE_FACTION_ENEMY,
+                    AI_LOD_AUTO,
+                    AI_AGENT_FLAG_NAV
+                        | AI_AGENT_FLAG_USES_ATTACK_TOKENS
+                        | AI_AGENT_FLAG_ALERTS_SQUAD,
+                    [x, 1.0, z],
+                    0.0,
+                );
+                ai_w.hot.hp[eid as usize] = hp;
+            }
         }
     }
 
@@ -415,7 +601,9 @@ impl SliceEnemies {
         max_toi: f32,
         dmg: f32,
         boss_vulnerable: bool,
-        _tick: u32,
+        mut ai: Option<&mut AiWorld>,
+        events: &mut GameEventBuffer,
+        tick: u32,
     ) -> u32 {
         #[derive(Copy, Clone)]
         enum Target {
@@ -480,11 +668,18 @@ impl SliceEnemies {
                 }
             }
             Target::Husk(i) => {
+                let eid = HUSK_ENTITY_BASE + i as u32;
                 self.husks[i].hp -= dmg;
+                if let Some(ai_w) = ai.as_deref_mut() {
+                    ai_w.apply_damage(eid, SLICE_PLAYER_ENTITY_ID, dmg, aosoa, None, events, tick);
+                }
                 if self.husks[i].hp <= 0.0 {
                     self.husks[i].alive = false;
                     let p = self.husks[i].pos;
-                    aosoa.despawn_entity(HUSK_ENTITY_BASE + i as u32);
+                    aosoa.despawn_entity(eid);
+                    if let Some(ai_w) = ai.as_deref_mut() {
+                        ai_w.remove_agent(eid);
+                    }
                     if (i & 1) == 0 {
                         self.spawn_pickup(aosoa, p);
                     }
@@ -494,11 +689,18 @@ impl SliceEnemies {
                 }
             }
             Target::Turret(i) => {
+                let eid = TURRET_ENTITY_BASE + i as u32;
                 self.turrets[i].hp -= dmg;
+                if let Some(ai_w) = ai.as_deref_mut() {
+                    ai_w.apply_damage(eid, SLICE_PLAYER_ENTITY_ID, dmg, aosoa, None, events, tick);
+                }
                 if self.turrets[i].hp <= 0.0 {
                     self.turrets[i].alive = false;
                     let p = self.turrets[i].pos;
-                    aosoa.despawn_entity(TURRET_ENTITY_BASE + i as u32);
+                    aosoa.despawn_entity(eid);
+                    if let Some(ai_w) = ai.as_deref_mut() {
+                        ai_w.remove_agent(eid);
+                    }
                     self.spawn_pickup(aosoa, p);
                     250
                 } else {
@@ -512,9 +714,23 @@ impl SliceEnemies {
                     dmg * 0.55
                 };
                 self.boss.hp = (self.boss.hp - eff_dmg).max(0.0);
+                if let Some(ai_w) = ai.as_deref_mut() {
+                    ai_w.apply_damage(
+                        BOSS_ENTITY_ID,
+                        SLICE_PLAYER_ENTITY_ID,
+                        eff_dmg,
+                        aosoa,
+                        None,
+                        events,
+                        tick,
+                    );
+                }
                 if self.boss.hp <= 0.0 {
                     self.boss.alive = false;
                     aosoa.despawn_entity(BOSS_ENTITY_ID);
+                    if let Some(ai_w) = ai {
+                        ai_w.remove_agent(BOSS_ENTITY_ID);
+                    }
                     2000
                 } else {
                     0
@@ -523,12 +739,16 @@ impl SliceEnemies {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_radial_damage(
         &mut self,
         aosoa: &mut AoSoAWorld,
         center: [f32; 3],
         radius: f32,
         dmg: f32,
+        mut ai: Option<&mut AiWorld>,
+        events: &mut GameEventBuffer,
+        tick: u32,
     ) {
         let r2 = radius * radius;
         for (i, h) in self.husks.iter_mut().enumerate() {
@@ -539,10 +759,17 @@ impl SliceEnemies {
             let dz = h.pos[2] - center[2];
             let d2 = dx * dx + dz * dz;
             if d2 <= r2 {
+                let eid = HUSK_ENTITY_BASE + i as u32;
                 h.hp -= dmg;
+                if let Some(ai_w) = ai.as_deref_mut() {
+                    ai_w.apply_damage(eid, SLICE_PLAYER_ENTITY_ID, dmg, aosoa, None, events, tick);
+                }
                 if h.hp <= 0.0 {
                     h.alive = false;
-                    aosoa.despawn_entity(HUSK_ENTITY_BASE + i as u32);
+                    aosoa.despawn_entity(eid);
+                    if let Some(ai_w) = ai.as_deref_mut() {
+                        ai_w.remove_agent(eid);
+                    }
                 } else if d2 > 1.0e-4 {
                     let inv = 1.0 / d2.sqrt();
                     h.pos[0] = (h.pos[0] + dx * inv * 1.5).clamp(3.8, 30.2);
@@ -552,16 +779,20 @@ impl SliceEnemies {
         }
     }
 
-    /// Advances Husks (using `NavWorld` `FlowQuery` + pairwise separation), Turret spirals,
-    /// Warden Boss 3-phase pattern + enrage (`2:45`), and HP pickups.
+    /// Advances Husks (using `AiWorld` Context+ORCA / `NavWorld::sample_flow_smooth` + attack tokens),
+    /// Turrets (`StaticScene::has_line_of_sight` + lead/aim, preserving Stress difficulty 2 curtain),
+    /// Warden Boss (explicit `BossFsmState` & relative `active_ticks` enrage), and HP pickups.
     #[allow(clippy::too_many_arguments)]
-    pub fn step<F: FlowQuery>(
+    pub fn step(
         &mut self,
         dt: f32,
-        tick: u32,
+        _tick: u32,
         player_pos: [f32; 3],
+        player_vel: [f32; 3],
         door_open: bool,
-        nav: Option<&F>,
+        scene: &StaticScene,
+        nav: Option<&NavWorld>,
+        mut ai: Option<&mut AiWorld>,
         aosoa: &mut AoSoAWorld,
         bullets: &mut SliceBullets,
     ) -> EnemyStepSummary {
@@ -573,108 +804,195 @@ impl SliceEnemies {
             boss_killed: !self.boss.alive,
         };
 
-        // 1. Husks: FlowQuery pursuit + pairwise local separation
-        let husk_positions: [[f32; 3]; MAX_HUSKS] = core::array::from_fn(|i| self.husks[i].pos);
-        let husk_alive: [bool; MAX_HUSKS] = core::array::from_fn(|i| self.husks[i].alive);
-
+        // 1. Husks: AiWorld desired velocity (Context Steering + ORCA-lite) / NavWorld::sample_flow_smooth
+        //    plus NavGrid wall-sliding and attack-token melee arbitration (no O(N^2) loop!).
         for (i, h) in self.husks.iter_mut().enumerate() {
             if !h.alive {
                 continue;
             }
-            let (mut gx, mut gz) = (player_pos[0] - h.pos[0], player_pos[2] - h.pos[2]);
-            if let Some(flow) = nav {
-                if flow.slot_is_ready(0) {
-                    let (code, dir) = flow.sample_flow(0, h.pos[0], h.pos[2]);
-                    if code < 8 || code == NAV_AT_GOAL {
-                        gx = dir[0];
-                        gz = dir[1];
+            let eid = HUSK_ENTITY_BASE + i as u32;
+            let dx = player_pos[0] - h.pos[0];
+            let dz = player_pos[2] - h.pos[2];
+            let dist_sq = dx * dx + dz * dz;
+            let speed = if door_open { 3.2 } else { 1.0 };
+
+            let mut used_ai_vel = false;
+            if let Some(ai_w) = ai.as_deref() {
+                let idx = eid as usize;
+                if ai_w.factions.mask_ai_active.contains(eid) {
+                    let st = ai_w.hot.state[idx];
+                    let dv = ai_w.hot.desired_vel(idx);
+                    let dv2 = dv[0] * dv[0] + dv[1] * dv[1];
+                    if st != AI_STATE_IDLE && (dv2 > 1.0e-4 || (st == AI_STATE_ATTACK && dist_sq < 1.8)) {
+                        h.vel[0] = dv[0].clamp(-5.0, 5.0);
+                        h.vel[1] = dv[1].clamp(-5.0, 5.0);
+                        used_ai_vel = true;
                     }
                 }
             }
-            let g_len_sq = gx * gx + gz * gz;
-            if g_len_sq > 1.0e-4 {
-                let inv = 1.0 / g_len_sq.sqrt();
-                gx *= inv;
-                gz *= inv;
+
+            if !used_ai_vel {
+                let (mut gx, mut gz) = (dx, dz);
+                if let Some(n) = nav {
+                    if n.slot_is_ready(0) {
+                        let (code, dir) = n.sample_flow_smooth(0, h.pos[0], h.pos[2]);
+                        if code != NAV_WALL && code != NAV_UNREACHED && (code < 8 || code == NAV_AT_GOAL) {
+                            gx = dir[0];
+                            gz = dir[1];
+                        }
+                    }
+                }
+                let g_len_sq = gx * gx + gz * gz;
+                if g_len_sq > 1.0e-4 {
+                    let inv = 1.0 / g_len_sq.sqrt();
+                    gx *= inv;
+                    gz *= inv;
+                }
+                h.vel[0] = (gx * speed).clamp(-5.0, 5.0);
+                h.vel[1] = (gz * speed).clamp(-5.0, 5.0);
             }
 
-            // Local separation across sibling Husks
-            let mut sx = 0.0f32;
-            let mut sz = 0.0f32;
-            for j in 0..MAX_HUSKS {
-                if i == j || !husk_alive[j] {
-                    continue;
-                }
-                let rx = h.pos[0] - husk_positions[j][0];
-                let rz = h.pos[2] - husk_positions[j][2];
-                let d2 = rx * rx + rz * rz;
-                if d2 > 1.0e-5 && d2 < 2.25 {
-                    let inv = (1.5 - d2.sqrt()) / d2.sqrt();
-                    sx += rx * inv;
-                    sz += rz * inv;
-                }
-            }
-
-            let speed = if door_open { 3.2 } else { 1.0 };
-            h.vel[0] = (gx * speed + sx * 2.5).clamp(-5.0, 5.0);
-            h.vel[1] = (gz * speed + sz * 2.5).clamp(-5.0, 5.0);
             let min_x = if door_open { -3.2 } else { 3.8 };
-            h.pos[0] = (h.pos[0] + h.vel[0] * dt).clamp(min_x, 30.2);
-            h.pos[2] = (h.pos[2] + h.vel[1] * dt).clamp(-21.0, 13.0);
+            let mut nx = (h.pos[0] + h.vel[0] * dt).clamp(min_x, 30.2);
+            let mut nz = (h.pos[2] + h.vel[1] * dt).clamp(-21.0, 13.0);
+            if let Some(n) = nav {
+                let w = n.grid.desc.w as usize;
+                let passable = |tx: f32, tz: f32| -> bool {
+                    n.grid
+                        .world_to_cell_raw(tx, tz)
+                        .is_some_and(|(ix, iz)| n.grid.cost[iz * w + ix] != NAV_WALL)
+                };
+                if passable(h.pos[0], h.pos[2]) && !passable(nx, nz) {
+                    if passable(nx, h.pos[2]) {
+                        nz = h.pos[2];
+                    } else if passable(h.pos[0], nz) {
+                        nx = h.pos[0];
+                    } else {
+                        nx = h.pos[0];
+                        nz = h.pos[2];
+                    }
+                }
+            }
+            h.pos[0] = nx;
+            h.pos[2] = nz;
 
-            aosoa.snapshot_curr_to_prev_single(HUSK_ENTITY_BASE + i as u32);
-            aosoa.write_awake_pose(
-                HUSK_ENTITY_BASE + i as u32,
-                h.pos,
-                [0.0, 0.0, 0.0, 1.0],
-                0.1,
-            );
+            let yaw = (-h.vel[0]).atan2(-h.vel[1]);
+            let (cy, sy) = det_cos_sin(0.5 * yaw);
+            let rot = if h.vel[0] * h.vel[0] + h.vel[1] * h.vel[1] > 1.0e-4 {
+                [0.0, sy, 0.0, cy]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
+            aosoa.snapshot_curr_to_prev_single(eid);
+            aosoa.write_awake_pose(eid, h.pos, rot, 0.1);
 
-            let dx = player_pos[0] - h.pos[0];
-            let dz = player_pos[2] - h.pos[2];
-            if dx * dx + dz * dz < 1.15 * 1.15 && h.attack_cd == 0 {
-                h.attack_cd = 45;
-                summary.melee_damage += 12.0;
+            if dist_sq < 1.15 * 1.15 && h.attack_cd == 0 {
+                let token_ok = if let Some(ai_w) = ai.as_deref_mut() {
+                    ai_w.factions.tokens.request_token(
+                        SLICE_PLAYER_ENTITY_ID,
+                        eid,
+                        1,
+                        1,
+                        45,
+                        ai_w.budget.attack_tokens,
+                    )
+                } else {
+                    true
+                };
+                if token_ok {
+                    h.attack_cd = 45;
+                    summary.melee_damage += 12.0;
+                }
             }
             if h.attack_cd > 0 {
                 h.attack_cd -= 1;
             }
         }
 
-        // 2. Turrets: Spiral emitters (Stress difficulty drives up to 10,000 live projectiles!)
+        // 2. Turrets: LOS-gated lead/aim (preserving Stress difficulty 2 bullet-curtain test!)
         let (fire_period, arms, bullet_speed, ttl) = match self.difficulty {
-            0 => (10u32, 4usize, 7.5f32, 160u16),
+            0 => (14u32, 3usize, 7.5f32, 160u16),
             2 => (1u32, 16usize, 4.2f32, 220u16),
-            3 => (8u32, 4usize, 7.0f32, 150u16),
-            _ => (6u32, 6usize, 7.2f32, 180u16),
+            3 => (12u32, 3usize, 7.0f32, 150u16),
+            _ => (10u32, 3usize, 7.2f32, 180u16),
         };
-        for t in &mut self.turrets {
-            if !t.alive || !t.active {
+        for (i, t) in self.turrets.iter_mut().enumerate() {
+            if !t.alive || !t.active || !door_open {
                 continue;
             }
-            t.angle_rad += if self.difficulty == 2 { 0.095 } else { 0.055 };
-            if t.fire_cd > 0 {
-                t.fire_cd -= 1;
-                continue;
-            }
-            t.fire_cd = fire_period.saturating_sub(1);
-            let step_a = core::f32::consts::TAU / (arms as f32);
-            for k in 0..arms {
-                let ang = t.angle_rad + (k as f32) * step_a;
-                let (c, s) = det_cos_sin(ang);
-                if !bullets.spawn(
-                    aosoa,
-                    [t.pos[0] + c * 0.8, 1.5, t.pos[2] + s * 0.8],
-                    [c * bullet_speed, 0.0, s * bullet_speed],
-                    ttl,
-                ) {
-                    break;
+            if self.difficulty == 2 {
+                // Stress difficulty 2: preserve full 16-arm 10k-bullet curtain emitter
+                t.angle_rad += 0.095;
+                if t.fire_cd > 0 {
+                    t.fire_cd -= 1;
+                    continue;
+                }
+                t.fire_cd = fire_period.saturating_sub(1);
+                let step_a = core::f32::consts::TAU / (arms as f32);
+                for k in 0..arms {
+                    let ang = t.angle_rad + (k as f32) * step_a;
+                    let (c, s) = det_cos_sin(ang);
+                    if !bullets.spawn(
+                        aosoa,
+                        [t.pos[0] + c * 0.8, 1.5, t.pos[2] + s * 0.8],
+                        [c * bullet_speed, 0.0, s * bullet_speed],
+                        ttl,
+                    ) {
+                        break;
+                    }
+                }
+            } else {
+                let muzzle_origin = [t.pos[0], 1.5, t.pos[2]];
+                if !scene.has_line_of_sight(muzzle_origin, player_pos) {
+                    t.angle_rad += 0.025;
+                    if t.fire_cd > 0 {
+                        t.fire_cd -= 1;
+                    }
+                    continue;
+                }
+                let dx = player_pos[0] - t.pos[0];
+                let dz = player_pos[2] - t.pos[2];
+                let dist = (dx * dx + dz * dz).sqrt().max(0.1);
+                let lead_t = (dist / bullet_speed).min(0.75);
+                let aim_x = (player_pos[0] + player_vel[0] * lead_t) - t.pos[0];
+                let aim_z = (player_pos[2] + player_vel[2] * lead_t) - t.pos[2];
+                t.angle_rad = aim_z.atan2(aim_x);
+
+                let eid = TURRET_ENTITY_BASE + i as u32;
+                let (cy, sy) = det_cos_sin(0.5 * (-t.angle_rad));
+                aosoa.snapshot_curr_to_prev_single(eid);
+                aosoa.write_awake_pose(eid, t.pos, [0.0, sy, 0.0, cy], 0.0);
+
+                if t.fire_cd > 0 {
+                    t.fire_cd -= 1;
+                    continue;
+                }
+                t.fire_cd = fire_period.saturating_sub(1);
+                let half_fan = 0.22f32;
+                let denom = (arms.saturating_sub(1)).max(1) as f32;
+                for k in 0..arms {
+                    let frac = if arms <= 1 {
+                        0.0
+                    } else {
+                        (k as f32 / denom) * 2.0 - 1.0
+                    };
+                    let ang = t.angle_rad + frac * half_fan;
+                    let (c, s) = det_cos_sin(ang);
+                    if !bullets.spawn(
+                        aosoa,
+                        [t.pos[0] + c * 0.85, 1.5, t.pos[2] + s * 0.85],
+                        [c * bullet_speed, 0.0, s * bullet_speed],
+                        ttl,
+                    ) {
+                        break;
+                    }
                 }
             }
         }
 
-        // 3. Boss Warden: 3-phase venting cycle + 2:45 (tick 9,900) enrage
+        // 3. Boss Warden: Explicit FSM state (`BossFsmState`) & relative `active_ticks` enrage timer
         if self.boss.active && self.boss.alive {
+            self.boss.active_ticks = self.boss.active_ticks.saturating_add(1);
             let hp_frac = self.boss.hp / self.boss.hp_max.max(1.0);
             self.boss.stage = if hp_frac > 0.66 {
                 0
@@ -683,11 +1001,31 @@ impl SliceEnemies {
             } else {
                 2
             };
-            if tick >= 9_900 || self.boss.stage == 2 {
+            if self.boss.active_ticks >= BOSS_ENRAGE_ACTIVE_TICKS || self.boss.stage == 2 {
                 self.boss.enraged = true;
             }
+
+            let prev_fsm = self.boss.fsm_state;
             self.boss.vent_timer = (self.boss.vent_timer + 1) % 300;
-            self.boss.vulnerable = self.boss.vent_timer < 180;
+            if self.boss.enraged {
+                self.boss.fsm_state = BossFsmState::Enraged as u8;
+                self.boss.vulnerable = self.boss.vent_timer < 180;
+            } else if self.boss.vent_timer < 180 {
+                self.boss.fsm_state = BossFsmState::Venting as u8;
+                self.boss.vulnerable = true;
+            } else if self.boss.vent_timer < 240 {
+                self.boss.fsm_state = BossFsmState::SpiralBarrage as u8;
+                self.boss.vulnerable = false;
+            } else {
+                self.boss.fsm_state = BossFsmState::AimedSalvo as u8;
+                self.boss.vulnerable = false;
+            }
+            if self.boss.fsm_state == prev_fsm {
+                self.boss.state_ticks = self.boss.state_ticks.saturating_add(1);
+            } else {
+                self.boss.state_ticks = 0;
+            }
+
             let spin_speed = if self.boss.enraged { 0.11 } else { 0.07 };
             self.boss.angle_rad += spin_speed;
 
@@ -698,30 +1036,58 @@ impl SliceEnemies {
             } else {
                 5
             };
-            if tick.is_multiple_of(boss_period) {
-                let b_arms = if self.difficulty == 2 {
-                    20
+            if self.boss.active_ticks.is_multiple_of(boss_period) {
+                if self.difficulty != 2
+                    && self.boss.fsm_state == (BossFsmState::AimedSalvo as u8)
+                    && scene.has_line_of_sight(
+                        [self.boss.pos[0], 1.6, self.boss.pos[2]],
+                        player_pos,
+                    )
+                {
+                    let dx = player_pos[0] - self.boss.pos[0];
+                    let dz = player_pos[2] - self.boss.pos[2];
+                    let dist = (dx * dx + dz * dz).sqrt().max(0.1);
+                    let b_spd = 8.0f32;
+                    let lead_t = (dist / b_spd).min(0.65);
+                    let aim_ang = ((player_pos[2] + player_vel[2] * lead_t) - self.boss.pos[2])
+                        .atan2((player_pos[0] + player_vel[0] * lead_t) - self.boss.pos[0]);
+                    for k in -2..=2 {
+                        let ang = aim_ang + (k as f32) * 0.16;
+                        let (c, s) = det_cos_sin(ang);
+                        if !bullets.spawn(
+                            aosoa,
+                            [self.boss.pos[0] + c * 1.4, 1.6, self.boss.pos[2] + s * 1.4],
+                            [c * b_spd, 0.0, s * b_spd],
+                            200,
+                        ) {
+                            break;
+                        }
+                    }
                 } else {
-                    8 + (self.boss.stage as usize) * 4
-                };
-                let b_spd = if self.difficulty == 2 {
-                    4.5
-                } else if self.boss.enraged {
-                    9.0
-                } else {
-                    7.0
-                };
-                let step_a = core::f32::consts::TAU / (b_arms as f32);
-                for k in 0..b_arms {
-                    let ang = self.boss.angle_rad + (k as f32) * step_a;
-                    let (c, s) = det_cos_sin(ang);
-                    if !bullets.spawn(
-                        aosoa,
-                        [self.boss.pos[0] + c * 1.4, 1.6, self.boss.pos[2] + s * 1.4],
-                        [c * b_spd, 0.0, s * b_spd],
-                        200,
-                    ) {
-                        break;
+                    let b_arms = if self.difficulty == 2 {
+                        20
+                    } else {
+                        8 + (self.boss.stage as usize) * 4
+                    };
+                    let b_spd = if self.difficulty == 2 {
+                        4.5
+                    } else if self.boss.enraged {
+                        9.0
+                    } else {
+                        7.0
+                    };
+                    let step_a = core::f32::consts::TAU / (b_arms as f32);
+                    for k in 0..b_arms {
+                        let ang = self.boss.angle_rad + (k as f32) * step_a;
+                        let (c, s) = det_cos_sin(ang);
+                        if !bullets.spawn(
+                            aosoa,
+                            [self.boss.pos[0] + c * 1.4, 1.6, self.boss.pos[2] + s * 1.4],
+                            [c * b_spd, 0.0, s * b_spd],
+                            200,
+                        ) {
+                            break;
+                        }
                     }
                 }
             }

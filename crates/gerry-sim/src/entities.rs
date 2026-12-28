@@ -4,6 +4,7 @@
 //! mode (`sim_init()` / `mode = 0`) pays `0 B` `.bss` and `0 B` heap, preserving the fixed
 //! `32 MiB` Wasm linear memory ceiling.
 
+use crate::ai::AiWorld;
 use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
 use crate::nav::NavWorld;
 use crate::physics::PhysicsBackend;
@@ -245,6 +246,19 @@ impl EntityRegistry {
         physics: &mut B,
         nav: Option<&mut NavWorld>,
     ) -> bool {
+        self.free_with_ai(handle, aosoa, physics, nav, None)
+    }
+
+    /// Despawns `handle`, deactivating any bound Tier-A rigid body, clearing AoSoA masks,
+    /// freeing both `NavWorld` and `AiWorld` state (`on_entity_freed`), and bumping the generation.
+    pub fn free_with_ai<B: PhysicsBackend>(
+        &mut self,
+        handle: u32,
+        aosoa: &mut AoSoAWorld,
+        physics: &mut B,
+        nav: Option<&mut NavWorld>,
+        ai: Option<&mut AiWorld>,
+    ) -> bool {
         let Some(entity_idx) = self.index_of_live(handle) else {
             return false;
         };
@@ -266,6 +280,9 @@ impl EntityRegistry {
         aosoa.despawn_entity(entity_idx);
         if let Some(n) = nav {
             n.on_entity_freed(entity_idx);
+        }
+        if let Some(a) = ai {
+            a.on_entity_freed(entity_idx);
         }
 
         self.tags[idx] = 0;

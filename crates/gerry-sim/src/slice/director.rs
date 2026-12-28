@@ -1,8 +1,11 @@
 //! Vertical Slice 3:00 Director Timeline + 1:10 Door Failsafe + 50-Tick Slide + Win/Lose/Overrun.
 
-use super::enemies::SliceEnemies;
-use super::level::{SLICE_DOOR_CENTER, SLICE_DOOR_GROUP_ID, SLICE_DOOR_SLIDE_TICKS};
+use super::enemies::{SliceEnemies, SLICE_FACTION_PLAYER, SLICE_PLAYER_ENTITY_ID};
+use super::level::{
+    SLICE_BOSS_DAIS_POS, SLICE_DOOR_CENTER, SLICE_DOOR_GROUP_ID, SLICE_DOOR_SLIDE_TICKS,
+};
 use crate::acoustics::AcousticScheduler;
+use crate::ai::AiWorld;
 use crate::anim::push_game_event;
 use crate::aosoa::AoSoAWorld;
 use crate::nav::NavWorld;
@@ -96,7 +99,8 @@ impl SliceDirector {
         aosoa: &mut AoSoAWorld,
         physics: &mut B,
         acoustics: &mut AcousticScheduler,
-        nav: Option<&mut NavWorld>,
+        mut nav: Option<&mut NavWorld>,
+        mut ai: Option<&mut AiWorld>,
         events: &mut GameEventBuffer,
     ) {
         self.tick = self.tick.wrapping_add(1);
@@ -158,7 +162,7 @@ impl SliceDirector {
                 self.door_opening = false;
                 physics.set_static_group_enabled(SLICE_DOOR_GROUP_ID, false, 0);
                 acoustics.mark_all_dirty();
-                if let Some(n) = nav {
+                if let Some(n) = nav.as_deref_mut() {
                     let scene_clone: &mut StaticScene = physics.static_scene_mut();
                     n.on_group_set(scene_clone);
                 }
@@ -176,7 +180,19 @@ impl SliceDirector {
                     },
                 );
                 self.wave = 1;
-                enemies.spawn_wave1(aosoa);
+                enemies.spawn_wave1(aosoa, ai.as_deref_mut(), nav.as_deref_mut());
+                if let Some(ai_w) = ai.as_deref_mut() {
+                    ai_w.emit_noise(
+                        SLICE_PLAYER_ENTITY_ID,
+                        SLICE_FACTION_PLAYER,
+                        SLICE_DOOR_CENTER,
+                        60.0,
+                        3,
+                        self.tick,
+                        None,
+                        aosoa,
+                    );
+                }
                 self.set_phase(SLICE_PHASE_WAVE1_CURTAIN, events);
                 return;
             }
@@ -206,7 +222,19 @@ impl SliceDirector {
             SLICE_PHASE_WAVE1_CURTAIN => {
                 if enemies.wave1_alive() == 0 || self.tick >= TICK_WAVE2_START {
                     self.wave = 2;
-                    enemies.spawn_wave2(aosoa);
+                    enemies.spawn_wave2(aosoa, ai.as_deref_mut(), nav);
+                    if let Some(ai_w) = ai.as_deref_mut() {
+                        ai_w.emit_noise(
+                            SLICE_PLAYER_ENTITY_ID,
+                            SLICE_FACTION_PLAYER,
+                            SLICE_BOSS_DAIS_POS,
+                            60.0,
+                            3,
+                            self.tick,
+                            None,
+                            aosoa,
+                        );
+                    }
                     self.set_phase(SLICE_PHASE_WAVE2_RUSH, events);
                 }
             }
@@ -215,12 +243,12 @@ impl SliceDirector {
                 let husks_dead = enemies.husks.iter().all(|h| !h.alive);
                 if (all_turrets_dead && husks_dead) || self.tick >= TICK_BOSS_START {
                     self.wave = 3;
-                    enemies.activate_boss(aosoa);
+                    enemies.activate_boss(aosoa, ai.as_deref_mut());
                     self.set_phase(SLICE_PHASE_BOSS_WARDEN, events);
                 }
             }
             SLICE_PHASE_BOSS_WARDEN => {
-                enemies.activate_boss(aosoa);
+                enemies.activate_boss(aosoa, ai);
             }
             _ => {}
         }

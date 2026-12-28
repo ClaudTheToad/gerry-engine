@@ -1,11 +1,12 @@
 //! Vertical Slice Player Weapons: Hitscan Rifle + 6m Pulse Bullet-Cancel (`ACTION_ABILITY_1`).
 
 use super::bullets::SliceBullets;
-use super::enemies::SliceEnemies;
+use super::enemies::{SliceEnemies, SLICE_FACTION_PLAYER, SLICE_PLAYER_ENTITY_ID};
+use crate::ai::AiWorld;
 use crate::aosoa::AoSoAWorld;
 use crate::physics::det_cos_sin;
 use crate::static_scene::StaticScene;
-use gerry_abi::{ACTION_ABILITY_1, ACTION_PRIMARY_FIRE};
+use gerry_abi::{GameEventBuffer, ACTION_ABILITY_1, ACTION_PRIMARY_FIRE, GCOL_SHAPE_FLAG_PHYS};
 
 pub const RIFLE_FIRE_CD_TICKS: u32 = 6;
 pub const RIFLE_DAMAGE: f32 = 16.0;
@@ -14,6 +15,8 @@ pub const RIFLE_RANGE_M: f32 = 65.0;
 pub const PULSE_RADIUS_M: f32 = 6.0;
 pub const PULSE_COOLDOWN_TICKS: u32 = 480; // 8.0s
 pub const PULSE_DAMAGE: f32 = 24.0;
+pub const RIFLE_NOISE_RADIUS_M: f32 = 45.0;
+pub const PULSE_NOISE_RADIUS_M: f32 = 30.0;
 
 #[derive(Copy, Clone, Debug)]
 pub struct SliceWeapon {
@@ -65,6 +68,8 @@ impl SliceWeapon {
         aosoa: &mut AoSoAWorld,
         bullets: &mut SliceBullets,
         enemies: &mut SliceEnemies,
+        mut ai: Option<&mut AiWorld>,
+        events: &mut GameEventBuffer,
         door_vulnerable: bool,
         boss_vulnerable: bool,
         tick: u32,
@@ -86,7 +91,27 @@ impl SliceWeapon {
             cancelled_bullets = bullets.cancel_in_radius(aosoa, player_pos, PULSE_RADIUS_M);
             self.bullets_cancelled_total += cancelled_bullets;
             score_delta += cancelled_bullets;
-            enemies.apply_radial_damage(aosoa, player_pos, PULSE_RADIUS_M, PULSE_DAMAGE);
+            enemies.apply_radial_damage(
+                aosoa,
+                player_pos,
+                PULSE_RADIUS_M,
+                PULSE_DAMAGE,
+                ai.as_deref_mut(),
+                events,
+                tick,
+            );
+            if let Some(ai_w) = ai.as_deref_mut() {
+                ai_w.emit_noise(
+                    SLICE_PLAYER_ENTITY_ID,
+                    SLICE_FACTION_PLAYER,
+                    player_pos,
+                    PULSE_NOISE_RADIUS_M,
+                    2,
+                    tick,
+                    None,
+                    aosoa,
+                );
+            }
         }
 
         // Primary Fire: deterministic spread hitscan ray vs StaticScene (wall/door stop) & Enemies
@@ -105,9 +130,22 @@ impl SliceWeapon {
                 dir = [dir[0] * inv, dir[1] * inv, dir[2] * inv];
             }
 
-            let (wall_hit, _) =
-                scene.cast_acoustic_ray_with_thickness(player_pos, dir, RIFLE_RANGE_M, false);
-            let max_toi = wall_hit.map_or(RIFLE_RANGE_M, |h| h.toi);
+            let wall_hit =
+                scene.raycast_closest(player_pos, dir, RIFLE_RANGE_M, GCOL_SHAPE_FLAG_PHYS, 0);
+            let max_toi = wall_hit.map_or(RIFLE_RANGE_M, |(_, toi)| toi);
+
+            if let Some(ai_w) = ai.as_deref_mut() {
+                ai_w.emit_noise(
+                    SLICE_PLAYER_ENTITY_ID,
+                    SLICE_FACTION_PLAYER,
+                    player_pos,
+                    RIFLE_NOISE_RADIUS_M,
+                    1,
+                    tick,
+                    None,
+                    aosoa,
+                );
+            }
 
             let _ = door_vulnerable;
             let kill_score = enemies.apply_hitscan_ray(
@@ -117,6 +155,8 @@ impl SliceWeapon {
                 max_toi,
                 RIFLE_DAMAGE,
                 boss_vulnerable,
+                ai,
+                events,
                 tick,
             );
             score_delta += kill_score;

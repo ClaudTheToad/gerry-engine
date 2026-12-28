@@ -1,14 +1,20 @@
 //! Gate 0.3 — Navigation, Slice AI Combat & StaticScene Acoustic Criterion Micro-Benchmark Suite (`crates/gerry-sim`).
 
 use criterion::{criterion_group, criterion_main, Criterion};
+use gerry_abi::{
+    AiBudgetConfig, GameEventBuffer, AI_AGENT_FLAG_ALERTS_SQUAD, AI_AGENT_FLAG_NAV,
+    AI_AGENT_FLAG_USES_ATTACK_TOKENS, AI_BRAIN_BEHAVIOR_TREE, AI_BRAIN_CROWD_FSM, AI_BRAIN_UTILITY,
+    AI_LOD_AUTO, AI_LOD_FULL, AI_RELATION_HOSTILE, AI_TACTICAL_QUERY_COVER,
+};
 #[cfg(feature = "dim3")]
 use gerry_abi::{
-    AudioCommandPacket, GameEventBuffer, GameUiStateBuffer, InputFrameState, SliceStateHeader,
+    AudioCommandPacket, GameUiStateBuffer, InputFrameState, SliceStateHeader,
     AUDIO_WASM_INBOX_CAPACITY, SLICE_PHASE_BOSS_WARDEN,
 };
 use gerry_sim::acoustics::probe_5ray_cross_aperture;
 #[cfg(feature = "dim3")]
 use gerry_sim::acoustics::AcousticScheduler;
+use gerry_sim::ai::AiWorld;
 use gerry_sim::aosoa::AoSoAWorld;
 use gerry_sim::arena::FrameBumpArena;
 use gerry_sim::nav::avoid::nav_separation;
@@ -246,9 +252,9 @@ fn bench_slice_ai_combat(c: &mut Criterion) {
 
         let mut bullets = SliceBullets::new(1, phys.static_scene());
         let mut enemies = SliceEnemies::new(1, &mut aosoa);
-        enemies.spawn_wave1(&mut aosoa);
-        enemies.spawn_wave2(&mut aosoa);
-        enemies.activate_boss(&mut aosoa);
+        enemies.spawn_wave1(&mut aosoa, None, None);
+        enemies.spawn_wave2(&mut aosoa, None, None);
+        enemies.activate_boss(&mut aosoa, None);
         let init_husks = enemies.husks;
 
         group.bench_function("slice_enemies_step_64h_8t_boss", |b| {
@@ -268,8 +274,11 @@ fn bench_slice_ai_combat(c: &mut Criterion) {
                             1.0 / 60.0,
                             8100 + t as u32,
                             player_pos,
+                            [0.0; 3],
                             true,
+                            phys.static_scene(),
                             Some(&*nav),
+                            None,
                             &mut aosoa,
                             &mut bullets,
                         );
@@ -289,8 +298,10 @@ fn bench_slice_ai_combat(c: &mut Criterion) {
         let mut phys = DefaultPhysicsBackend::new();
         phys.init_static_scene_with_capacity(&slice_scene, 32);
         let mut aosoa = AoSoAWorld::boxed_initialized();
+        let mut arena = FrameBumpArena::boxed_zeroed();
         let mut acoustics = AcousticScheduler::new();
         let mut nav = NavWorld::boxed_new();
+        let mut ai = AiWorld::boxed_with_budget(AiBudgetConfig::balanced(), 2026);
         let mut outbox = [AudioCommandPacket::nop(); AUDIO_WASM_INBOX_CAPACITY];
 
         let mut slice = SliceWorld::boxed_new(
@@ -300,6 +311,7 @@ fn bench_slice_ai_combat(c: &mut Criterion) {
             &mut phys,
             &mut acoustics,
             Some(&mut nav),
+            Some(&mut ai),
             &mut outbox,
             Vec3::new(6.0, 1.6, -3.0),
         );
@@ -315,9 +327,9 @@ fn bench_slice_ai_combat(c: &mut Criterion) {
         slice.director.tick = 8100;
         slice.player.pos = [6.0, 1.6, -3.0];
         slice.player.prev_pos = [6.0, 1.6, -3.0];
-        slice.enemies.spawn_wave1(&mut aosoa);
-        slice.enemies.spawn_wave2(&mut aosoa);
-        slice.enemies.activate_boss(&mut aosoa);
+        slice.enemies.spawn_wave1(&mut aosoa, Some(&mut ai), Some(&mut nav));
+        slice.enemies.spawn_wave2(&mut aosoa, Some(&mut ai), Some(&mut nav));
+        slice.enemies.activate_boss(&mut aosoa, Some(&mut ai));
 
         let init_husks = slice.enemies.husks;
         let init_turrets = slice.enemies.turrets;
@@ -329,10 +341,12 @@ fn bench_slice_ai_combat(c: &mut Criterion) {
         let mut hdr = SliceStateHeader::zeroed();
         let mut ui = GameUiStateBuffer::zeroed();
         let yaw_east = -core::f32::consts::FRAC_PI_2;
+        let budget = ai.budget;
 
         // Warm up bullets to steady-state density (~1,800 live bullets at TTL=180)
-        for _ in 0..180 {
+        for frame in 0..180u32 {
             events.header.count = 0;
+            arena.reset();
             slice.player.hp = 100.0;
             slice.director.tick = 8100;
             slice.enemies.husks = init_husks;
@@ -344,10 +358,15 @@ fn bench_slice_ai_combat(c: &mut Criterion) {
                 0,
                 yaw_east,
                 0.0,
+                0,
+                frame,
                 &mut aosoa,
+                &mut arena,
                 &mut phys,
                 &mut acoustics,
                 Some(&mut nav),
+                Some(&mut ai),
+                budget,
                 &mut outbox,
                 &mut events,
                 &mut hdr,
@@ -371,18 +390,24 @@ fn bench_slice_ai_combat(c: &mut Criterion) {
                     slice.enemies.turrets = init_turrets;
                     slice.enemies.boss = init_boss;
                     let t0 = Instant::now();
-                    for _ in 0..n {
+                    for f in 0..n {
                         events.header.count = 0;
+                        arena.reset();
                         slice.step_tick(
                             1.0 / 60.0,
                             &input,
                             0,
                             yaw_east,
                             0.0,
+                            0,
+                            f as u32,
                             &mut aosoa,
+                            &mut arena,
                             &mut phys,
                             &mut acoustics,
                             Some(&mut nav),
+                            Some(&mut ai),
+                            budget,
                             &mut outbox,
                             &mut events,
                             &mut hdr,
@@ -397,7 +422,6 @@ fn bench_slice_ai_combat(c: &mut Criterion) {
             });
         });
 
-        let mut arena = FrameBumpArena::boxed_zeroed();
         group.bench_function("slice_world_plus_nav_step_tick_combat", |b| {
             b.iter_custom(|iters| {
                 const CHUNK: u64 = 120;
@@ -414,31 +438,28 @@ fn bench_slice_ai_combat(c: &mut Criterion) {
                     slice.enemies.turrets = init_turrets;
                     slice.enemies.boss = init_boss;
                     let t0 = Instant::now();
-                    for _ in 0..n {
+                    for f in 0..n {
                         events.header.count = 0;
+                        arena.reset();
                         slice.step_tick(
                             1.0 / 60.0,
                             &input,
                             0,
                             yaw_east,
                             0.0,
+                            0,
+                            f as u32,
                             &mut aosoa,
+                            &mut arena,
                             &mut phys,
                             &mut acoustics,
                             Some(&mut nav),
+                            Some(&mut ai),
+                            budget,
                             &mut outbox,
                             &mut events,
                             &mut hdr,
                             &mut ui,
-                        );
-                        arena.reset();
-                        nav.step_tick(
-                            phys.static_scene_mut(),
-                            &mut aosoa,
-                            &mut arena,
-                            slice.director.tick,
-                            1.0 / 60.0,
-                            true,
                         );
                         black_box((slice.state_hash, nav.stats().cells_expanded));
                     }
@@ -456,5 +477,283 @@ fn bench_slice_ai_combat(c: &mut Criterion) {
 #[cfg(not(feature = "dim3"))]
 fn bench_slice_ai_combat(_c: &mut Criterion) {}
 
-criterion_group!(benches, bench_nav_gate_03, bench_slice_ai_combat);
+struct AiCrowdBenchEnv {
+    scene: StaticScene,
+    aosoa: Box<AoSoAWorld>,
+    arena: Box<FrameBumpArena>,
+    nav: Box<NavWorld>,
+    ai: Box<AiWorld>,
+    events: Box<GameEventBuffer>,
+}
+
+fn setup_ai_10k_crowd_bench(budget: AiBudgetConfig) -> AiCrowdBenchEnv {
+    let boxes = build_static_scene_boxes();
+    let mut scene = StaticScene::from_default_boxes(&boxes);
+    let mut aosoa = AoSoAWorld::boxed_initialized();
+    let arena = FrameBumpArena::boxed_zeroed();
+    let mut nav = NavWorld::boxed_new();
+    nav.grid.configure(NavGridDesc::default_stress());
+    nav.grid.bake_static(&mut scene);
+    nav.solver.set_goal(0, 0.0, 0.0, 0, &nav.grid);
+    nav.solver.build_all_sync(&nav.grid);
+
+    let mut ai = AiWorld::boxed_with_budget(budget, 42);
+    ai.factions.set_relation(1, 0, AI_RELATION_HOSTILE, true);
+    aosoa.spawn_entity_at(
+        0,
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        1.0,
+        0.5,
+        [0.0; 3],
+        0.0,
+        0,
+        false,
+    );
+    ai.factions.mark_targetable(0, 0, true, 1.0);
+
+    for i in 100..10_100u32 {
+        let local = i - 100;
+        let angle = (local as f32) * 2.399_963_1;
+        let r = 8.0 + ((local % 80) as f32) * 0.75;
+        let pos = [angle.cos() * r, 1.0, angle.sin() * r];
+        aosoa.spawn_entity_at(
+            i,
+            pos,
+            [0.0, 0.0, 0.0, 1.0],
+            0.55,
+            1.15,
+            [0.0; 3],
+            0.0,
+            8,
+            true,
+        );
+        ai.set_agent(
+            i,
+            0,
+            Some(AI_BRAIN_CROWD_FSM),
+            1,
+            AI_LOD_AUTO,
+            AI_AGENT_FLAG_NAV,
+            pos,
+            0.0,
+        );
+    }
+    let events = Box::new(GameEventBuffer::zeroed());
+    AiCrowdBenchEnv {
+        scene,
+        aosoa,
+        arena,
+        nav,
+        ai,
+        events,
+    }
+}
+
+fn bench_ai_gate_04(c: &mut Criterion) {
+    let mut group = c.benchmark_group("ai_gate_04");
+    group.warm_up_time(Duration::from_millis(600));
+    group.measurement_time(Duration::from_secs(3));
+    group.sample_size(40);
+
+    // 1. 10k Crowd under Mobile budget
+    {
+        let mut mobile_10k = AiBudgetConfig::mobile();
+        mobile_10k.max_agents = 10_000;
+        let AiCrowdBenchEnv {
+            mut scene,
+            mut aosoa,
+            mut arena,
+            mut nav,
+            mut ai,
+            mut events,
+        } = setup_ai_10k_crowd_bench(mobile_10k);
+        let mut tick = 0u32;
+        group.bench_function("ai_step_10k_crowd_mobile", |b| {
+            b.iter(|| {
+                arena.reset();
+                events.header.count = 0;
+                nav.step_tick_with_budget(
+                    &mut scene,
+                    &mut aosoa,
+                    &mut arena,
+                    tick,
+                    1.0 / 60.0,
+                    true,
+                    Some([0.0, 0.0]),
+                    ai.budget.nav_slice_cells,
+                    ai.budget.avoid_max_near,
+                    ai.budget.avoid_k_cand,
+                );
+                ai.step_tick(
+                    &scene,
+                    Some(&mut nav),
+                    &mut aosoa,
+                    &mut arena,
+                    None,
+                    &mut events,
+                    [0.0, 1.0, 0.0],
+                    1.0 / 60.0,
+                    tick,
+                    tick,
+                );
+                tick = tick.wrapping_add(1);
+                black_box(ai.stats().thinks_this_tick)
+            });
+        });
+    }
+
+    // 2. 10k Crowd under Ultra budget
+    {
+        let AiCrowdBenchEnv {
+            mut scene,
+            mut aosoa,
+            mut arena,
+            mut nav,
+            mut ai,
+            mut events,
+        } = setup_ai_10k_crowd_bench(AiBudgetConfig::ultra());
+        let mut tick = 0u32;
+        group.bench_function("ai_step_10k_crowd_ultra", |b| {
+            b.iter(|| {
+                arena.reset();
+                events.header.count = 0;
+                nav.step_tick_with_budget(
+                    &mut scene,
+                    &mut aosoa,
+                    &mut arena,
+                    tick,
+                    1.0 / 60.0,
+                    true,
+                    Some([0.0, 0.0]),
+                    ai.budget.nav_slice_cells,
+                    ai.budget.avoid_max_near,
+                    ai.budget.avoid_k_cand,
+                );
+                ai.step_tick(
+                    &scene,
+                    Some(&mut nav),
+                    &mut aosoa,
+                    &mut arena,
+                    None,
+                    &mut events,
+                    [0.0, 1.0, 0.0],
+                    1.0 / 60.0,
+                    tick,
+                    tick,
+                );
+                tick = tick.wrapping_add(1);
+                black_box(ai.stats().thinks_this_tick)
+            });
+        });
+    }
+
+    // 3. 200 Rich Agents with full 3-stage BVH perception, A*/Theta*, tactical queries & ORCA-lite
+    {
+        let boxes = build_static_scene_boxes();
+        let mut scene = StaticScene::from_default_boxes(&boxes);
+        let mut aosoa = AoSoAWorld::boxed_initialized();
+        let mut arena = FrameBumpArena::boxed_zeroed();
+        let mut nav = NavWorld::boxed_new();
+        nav.grid.configure(NavGridDesc::default_stress());
+        nav.grid.bake_static(&mut scene);
+        nav.solver.set_goal(0, 0.0, 0.0, 0, &nav.grid);
+        nav.solver.build_all_sync(&nav.grid);
+
+        let mut ai = AiWorld::boxed_with_budget(AiBudgetConfig::ultra(), 777);
+        ai.factions.set_relation(1, 0, AI_RELATION_HOSTILE, true);
+        for tid in 0..8u32 {
+            let ang = (tid as f32) * core::f32::consts::FRAC_PI_4;
+            let pos = [ang.cos() * 10.0, 1.0, ang.sin() * 10.0];
+            aosoa.spawn_entity_at(
+                tid,
+                pos,
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                0.5,
+                [0.0; 3],
+                0.0,
+                0,
+                false,
+            );
+            ai.factions.mark_targetable(tid, 0, true, 1.0);
+        }
+        for i in 100..300u32 {
+            let local = i - 100;
+            let ang = (local as f32) * 2.399_963_1;
+            let r = 16.0 + ((local % 20) as f32) * 1.4;
+            let pos = [ang.cos() * r, 1.0, ang.sin() * r];
+            aosoa.spawn_entity_at(
+                i,
+                pos,
+                [0.0, 0.0, 0.0, 1.0],
+                0.65,
+                1.25,
+                [0.0; 3],
+                0.0,
+                8,
+                true,
+            );
+            let brain = if (i & 1) == 0 {
+                AI_BRAIN_BEHAVIOR_TREE
+            } else {
+                AI_BRAIN_UTILITY
+            };
+            let arch = if (i & 1) == 0 { 3 } else { 2 };
+            ai.set_agent(
+                i,
+                arch,
+                Some(brain),
+                1,
+                AI_LOD_FULL as u16,
+                AI_AGENT_FLAG_NAV | AI_AGENT_FLAG_USES_ATTACK_TOKENS | AI_AGENT_FLAG_ALERTS_SQUAD,
+                pos,
+                45.0,
+            );
+            ai.request_astar_path(i, [0.0, 0.0]);
+        }
+        let mut events = Box::new(GameEventBuffer::zeroed());
+        let mut tick = 0u32;
+        group.bench_function("ai_step_200_rich_full_perception_astar_orca", |b| {
+            b.iter(|| {
+                arena.reset();
+                events.header.count = 0;
+                if tick.is_multiple_of(8) {
+                    let qid = 100 + (tick % 200);
+                    ai.request_astar_path(qid, [0.0, 0.0]);
+                    ai.request_tactical_query(
+                        qid,
+                        AI_TACTICAL_QUERY_COVER,
+                        [0.0, 1.0, 0.0],
+                        18.0,
+                        tick,
+                    );
+                }
+                ai.step_tick(
+                    &scene,
+                    Some(&mut nav),
+                    &mut aosoa,
+                    &mut arena,
+                    None,
+                    &mut events,
+                    [0.0, 1.0, 0.0],
+                    1.0 / 60.0,
+                    tick,
+                    tick,
+                );
+                tick = tick.wrapping_add(1);
+                black_box((ai.stats().los_rays_this_tick, ai.stats().astar_expansions_this_tick))
+            });
+        });
+    }
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_nav_gate_03,
+    bench_slice_ai_combat,
+    bench_ai_gate_04
+);
 criterion_main!(benches);
