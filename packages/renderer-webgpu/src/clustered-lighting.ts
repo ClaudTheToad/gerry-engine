@@ -28,7 +28,9 @@ import {
   length,
   log,
   materialColor,
+  materialMetalness,
   materialNormal,
+  materialRoughness,
   max,
   min,
   mix,
@@ -141,6 +143,19 @@ export interface ClusterSortableBounds {
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function namedUintLoop<TName extends string>(
+  param: {
+    name: TName;
+    start: Node<'uint'>;
+    end: Node<'uint'>;
+    type: 'uint';
+    condition: '<' | '<=';
+  },
+  fn: (inputs: Record<TName, Node<'uint'>>) => void,
+): void {
+  (Loop as unknown as (p: unknown, cb: unknown) => void)(param, fn);
 }
 
 /**
@@ -529,38 +544,42 @@ class ClusteredLightingNode extends LightingNode {
           uint(7),
         );
 
-        Loop({ start: minWord, end: maxWord, type: 'uint', condition: '<=' }, ({ i: wordIdx }) => {
-          const w04 = select(wordIdx.equal(uint(0)), tileMaskVec.lo.x,
-            select(wordIdx.equal(uint(1)), tileMaskVec.lo.y,
-              select(wordIdx.equal(uint(2)), tileMaskVec.lo.z, tileMaskVec.lo.w)));
-          const w48 = select(wordIdx.equal(uint(4)), tileMaskVec.hi.x,
-            select(wordIdx.equal(uint(5)), tileMaskVec.hi.y,
-              select(wordIdx.equal(uint(6)), tileMaskVec.hi.z, tileMaskVec.hi.w)));
-          const wordMask = select(wordIdx.lessThan(uint(4)), w04, w48).toVar();
+        namedUintLoop(
+          { name: 'wordIdx', start: minWord, end: maxWord, type: 'uint', condition: '<=' },
+          ({ wordIdx: wIdx }) => {
+            const w04 = select(wIdx.equal(uint(0)), tileMaskVec.lo.x,
+              select(wIdx.equal(uint(1)), tileMaskVec.lo.y,
+                select(wIdx.equal(uint(2)), tileMaskVec.lo.z, tileMaskVec.lo.w)));
+            const w48 = select(wIdx.equal(uint(4)), tileMaskVec.hi.x,
+              select(wIdx.equal(uint(5)), tileMaskVec.hi.y,
+                select(wIdx.equal(uint(6)), tileMaskVec.hi.z, tileMaskVec.hi.w)));
+            const wordMask = select(wIdx.lessThan(uint(4)), w04, w48).toVar();
 
-          // Narrow word bits to Z-bin [minIdx, maxIdx] range
-          If(wordIdx.equal(minWord), () => {
-            const startBit = minIdx.bitAnd(uint(31));
-            const loMask = uint(0xffffffff).shiftLeft(startBit);
-            wordMask.assign(bitAnd(wordMask, loMask));
-          });
-          If(wordIdx.equal(maxWord), () => {
-            const endBit = maxIdx.bitAnd(uint(31));
-            const hiMask = select(
-              endBit.equal(uint(31)),
-              uint(0xffffffff),
-              uint(1).shiftLeft(endBit.add(uint(1))).sub(uint(1)),
-            );
-            wordMask.assign(bitAnd(wordMask, hiMask));
-          });
+            // Narrow word bits to Z-bin [minIdx, maxIdx] range
+            If(wIdx.equal(minWord), () => {
+              const startBit = minIdx.bitAnd(uint(31));
+              const loMask = uint(0xffffffff).shiftLeft(startBit);
+              wordMask.assign(bitAnd(wordMask, loMask));
+            });
+            If(wIdx.equal(maxWord), () => {
+              const endBit = maxIdx.bitAnd(uint(31));
+              const hiMask = select(
+                endBit.equal(uint(31)),
+                uint(0xffffffff),
+                uint(1).shiftLeft(endBit.add(uint(1))).sub(uint(1)),
+              );
+              wordMask.assign(bitAnd(wordMask, hiMask));
+            });
 
-          If(wordMask.notEqual(uint(0)), () => {
-            const baseIdx = wordIdx.mul(uint(32));
-            Loop({ start: uint(0), end: uint(32), type: 'uint', condition: '<' }, ({ i: bit }) => {
-              const bitHit = bitAnd(wordMask, uint(1).shiftLeft(bit)).notEqual(uint(0));
-              If(bitHit, () => {
-                const lightIdx = baseIdx.add(bit);
-                If(lightIdx.lessThan(activeLights), () => {
+            If(wordMask.notEqual(uint(0)), () => {
+              const baseIdx = wIdx.mul(uint(32)).toConst();
+              namedUintLoop(
+                { name: 'bit', start: uint(0), end: uint(32), type: 'uint', condition: '<' },
+                ({ bit: bIdx }) => {
+                  const bitHit = bitAnd(wordMask, uint(1).shiftLeft(bIdx)).notEqual(uint(0));
+                  If(bitHit, () => {
+                    const lightIdx = baseIdx.add(bIdx).toConst();
+                    If(lightIdx.lessThan(activeLights), () => {
                   const { w0, w1, w2 } = sys.tslFetchLightRecord(lightIdx);
                   const toLight = w0.xyz.sub(positionView).toConst();
                   const distSq = dot(toLight, toLight).toConst();
@@ -605,15 +624,15 @@ class ClusteredLightingNode extends LightingNode {
                         lightDirection,
                         lightColor,
                       });
-                    });
-                  });
-                });
-              });
-            });
-          });
-        });
-      });
-    });
+                    }); // If(atten)
+                  }); // If(distSq)
+                }); // If(lightIdx)
+              }); // If(bitHit)
+            }); // Loop(bit)
+          }); // If(wordMask)
+        }); // Loop(wordIdx)
+      }); // If(minIdx)
+    }); // If(activeLights)
     return null;
   }
 }
@@ -630,10 +649,10 @@ export class ClusteredLightMarker extends THREE.Light {
 }
 
 (
-  THREE.Light as unknown as {
-    registerNode: (cls: typeof THREE.Light, nodeCls: unknown) => void;
+  ClusteredLightMarker as unknown as {
+    registerNode: (nodeCls: unknown) => void;
   }
-).registerNode(ClusteredLightMarker as unknown as typeof THREE.Light, ClusteredLightingNode);
+).registerNode(ClusteredLightingNode);
 
 /**
  * Dual-tier Clustered Forward+ (2D Tile Bitmasks + 1D Exponential Z-Bins) engine supporting
@@ -1012,53 +1031,59 @@ export class ClusteredLightingSystem {
             return select(depthOk.and(planesOk), float(1.0), float(0.0));
           };
 
-          Loop({ start: uint(0), end: activeLights, type: 'uint', condition: '<' }, ({ i }) => {
-            const l0 = lightRead.element(i.mul(uint(CLUSTER_LIGHT_VEC4_STRIDE))).toConst();
-            const hit = testSphere(l0.xyz, l0.w).greaterThan(float(0.5));
-            If(hit, () => {
-              const wordIdx = i.shiftRight(uint(5));
-              const mask = uint(1).shiftLeft(bitAnd(i, uint(31)));
-              If(wordIdx.equal(uint(0)), () => { lw0.assign(bitOr(lw0, mask)); });
-              If(wordIdx.equal(uint(1)), () => { lw1.assign(bitOr(lw1, mask)); });
-              If(wordIdx.equal(uint(2)), () => { lw2.assign(bitOr(lw2, mask)); });
-              If(wordIdx.equal(uint(3)), () => { lw3.assign(bitOr(lw3, mask)); });
-              If(wordIdx.equal(uint(4)), () => { lw4.assign(bitOr(lw4, mask)); });
-              If(wordIdx.equal(uint(5)), () => { lw5.assign(bitOr(lw5, mask)); });
-              If(wordIdx.equal(uint(6)), () => { lw6.assign(bitOr(lw6, mask)); });
-              If(wordIdx.equal(uint(7)), () => { lw7.assign(bitOr(lw7, mask)); });
-            });
-          });
+          namedUintLoop(
+            { name: 'lightIter', start: uint(0), end: activeLights, type: 'uint', condition: '<' },
+            ({ lightIter: li }) => {
+              const l0 = lightRead.element(li.mul(uint(CLUSTER_LIGHT_VEC4_STRIDE))).toConst();
+              const hit = testSphere(l0.xyz, l0.w).greaterThan(float(0.5));
+              If(hit, () => {
+                const wordIdx = li.shiftRight(uint(5));
+                const mask = uint(1).shiftLeft(bitAnd(li, uint(31)));
+                If(wordIdx.equal(uint(0)), () => { lw0.assign(bitOr(lw0, mask)); });
+                If(wordIdx.equal(uint(1)), () => { lw1.assign(bitOr(lw1, mask)); });
+                If(wordIdx.equal(uint(2)), () => { lw2.assign(bitOr(lw2, mask)); });
+                If(wordIdx.equal(uint(3)), () => { lw3.assign(bitOr(lw3, mask)); });
+                If(wordIdx.equal(uint(4)), () => { lw4.assign(bitOr(lw4, mask)); });
+                If(wordIdx.equal(uint(5)), () => { lw5.assign(bitOr(lw5, mask)); });
+                If(wordIdx.equal(uint(6)), () => { lw6.assign(bitOr(lw6, mask)); });
+                If(wordIdx.equal(uint(7)), () => { lw7.assign(bitOr(lw7, mask)); });
+              });
+            },
+          );
 
-          Loop({ start: uint(0), end: activeDecals, type: 'uint', condition: '<' }, ({ i }) => {
-            const base = i.mul(uint(CLUSTER_DECAL_VEC4_STRIDE));
-            const r0 = decalRead.element(base).toConst();
-            const r1 = decalRead.element(base.add(uint(1))).toConst();
-            const r2 = decalRead.element(base.add(uint(2))).toConst();
-            const r4 = decalRead.element(base.add(uint(4))).toConst();
-            // Recover world center from orthogonal scaled inverse-OBB rows without extra VRAM
-            const invLenSq0 = float(1.0).div(max(dot(r0.xyz, r0.xyz), float(1e-8)));
-            const invLenSq1 = float(1.0).div(max(dot(r1.xyz, r1.xyz), float(1e-8)));
-            const invLenSq2 = float(1.0).div(max(dot(r2.xyz, r2.xyz), float(1e-8)));
-            const worldCenter = r0.xyz
-              .mul(r0.w.mul(invLenSq0))
-              .add(r1.xyz.mul(r1.w.mul(invLenSq1)))
-              .add(r2.xyz.mul(r2.w.mul(invLenSq2)))
-              .negate();
-            const viewCenter = viewMat.mul(vec4(worldCenter, float(1.0))).xyz;
-            const hit = testSphere(viewCenter, r4.w).greaterThan(float(0.5));
-            If(hit, () => {
-              const wordIdx = i.shiftRight(uint(5));
-              const mask = uint(1).shiftLeft(bitAnd(i, uint(31)));
-              If(wordIdx.equal(uint(0)), () => { dw0.assign(bitOr(dw0, mask)); });
-              If(wordIdx.equal(uint(1)), () => { dw1.assign(bitOr(dw1, mask)); });
-              If(wordIdx.equal(uint(2)), () => { dw2.assign(bitOr(dw2, mask)); });
-              If(wordIdx.equal(uint(3)), () => { dw3.assign(bitOr(dw3, mask)); });
-              If(wordIdx.equal(uint(4)), () => { dw4.assign(bitOr(dw4, mask)); });
-              If(wordIdx.equal(uint(5)), () => { dw5.assign(bitOr(dw5, mask)); });
-              If(wordIdx.equal(uint(6)), () => { dw6.assign(bitOr(dw6, mask)); });
-              If(wordIdx.equal(uint(7)), () => { dw7.assign(bitOr(dw7, mask)); });
-            });
-          });
+          namedUintLoop(
+            { name: 'decalIter', start: uint(0), end: activeDecals, type: 'uint', condition: '<' },
+            ({ decalIter: di }) => {
+              const base = di.mul(uint(CLUSTER_DECAL_VEC4_STRIDE));
+              const r0 = decalRead.element(base).toConst();
+              const r1 = decalRead.element(base.add(uint(1))).toConst();
+              const r2 = decalRead.element(base.add(uint(2))).toConst();
+              const r4 = decalRead.element(base.add(uint(4))).toConst();
+              // Recover world center from orthogonal scaled inverse-OBB rows without extra VRAM
+              const invLenSq0 = float(1.0).div(max(dot(r0.xyz, r0.xyz), float(1e-8)));
+              const invLenSq1 = float(1.0).div(max(dot(r1.xyz, r1.xyz), float(1e-8)));
+              const invLenSq2 = float(1.0).div(max(dot(r2.xyz, r2.xyz), float(1e-8)));
+              const worldCenter = r0.xyz
+                .mul(r0.w.mul(invLenSq0))
+                .add(r1.xyz.mul(r1.w.mul(invLenSq1)))
+                .add(r2.xyz.mul(r2.w.mul(invLenSq2)))
+                .negate();
+              const viewCenter = viewMat.mul(vec4(worldCenter, float(1.0))).xyz;
+              const hit = testSphere(viewCenter, r4.w).greaterThan(float(0.5));
+              If(hit, () => {
+                const wordIdx = di.shiftRight(uint(5));
+                const mask = uint(1).shiftLeft(bitAnd(di, uint(31)));
+                If(wordIdx.equal(uint(0)), () => { dw0.assign(bitOr(dw0, mask)); });
+                If(wordIdx.equal(uint(1)), () => { dw1.assign(bitOr(dw1, mask)); });
+                If(wordIdx.equal(uint(2)), () => { dw2.assign(bitOr(dw2, mask)); });
+                If(wordIdx.equal(uint(3)), () => { dw3.assign(bitOr(dw3, mask)); });
+                If(wordIdx.equal(uint(4)), () => { dw4.assign(bitOr(dw4, mask)); });
+                If(wordIdx.equal(uint(5)), () => { dw5.assign(bitOr(dw5, mask)); });
+                If(wordIdx.equal(uint(6)), () => { dw6.assign(bitOr(dw6, mask)); });
+                If(wordIdx.equal(uint(7)), () => { dw7.assign(bitOr(dw7, mask)); });
+              });
+            },
+          );
 
           const outBase = tileIdx.mul(uint(CLUSTER_TILE_VEC4_STRIDE));
           tileWrite.element(outBase).assign(uvec4(lw0, lw1, lw2, lw3));
@@ -1070,7 +1095,7 @@ export class ClusteredLightingSystem {
     });
 
     const node = (
-      kernelFn as unknown as { computeKernel: (ws: number[]) => ComputeNode }
+      kernelFn() as unknown as { computeKernel: (ws: number[]) => ComputeNode }
     ).computeKernel([8, 8, 1]);
     node.setName('ClusteredForwardPlusTileCull');
     return node;
@@ -1218,6 +1243,8 @@ export class ClusteredLightingSystem {
     }
 
     const baseColorNode = (mat.colorNode ?? materialColor) as unknown as Node<'vec3'>;
+    const baseRoughnessNode = (mat.roughnessNode ?? materialRoughness) as unknown as Node<'float'>;
+    const baseMetalnessNode = (mat.metalnessNode ?? materialMetalness) as unknown as Node<'float'>;
     const hasCustomNormalNode = mat.normalNode !== null && mat.normalNode !== undefined;
     const baseViewNormalNode = (
       hasCustomNormalNode
@@ -1227,10 +1254,22 @@ export class ClusteredLightingSystem {
           : normalViewGeometry
     ) as unknown as Node<'vec3'>;
 
-    mat.colorNode = Fn(() => {
-      const outColor = vec3(baseColorNode).toVar();
+    // Shared Z-bin + 2D tile bitmask traversal helper guaranteeing distinct Loop names ('wordIdx', 'bit')
+    const forEachOverlappingDecal = (
+      onDecalHit: (ctx: {
+        w0: Node<'vec4'>;
+        w1: Node<'vec4'>;
+        w2: Node<'vec4'>;
+        w4: Node<'vec4'>;
+        atlasUv: Node<'vec2'>;
+        alpha: Node<'float'>;
+        tintRgb: Node<'vec3'>;
+        flags: Node<'uint'>;
+        roughScale: Node<'float'>;
+        metalScale: Node<'float'>;
+      }) => void,
+    ): void => {
       const activeDecals = this.uActiveDecalCount as unknown as Node<'uint'>;
-
       If(activeDecals.greaterThan(uint(0)), () => {
         const zRangeWord = this.tslReadZBinDecalWord();
         const minIdx = zRangeWord.bitAnd(uint(0xffff));
@@ -1248,111 +1287,21 @@ export class ClusteredLightingSystem {
           );
           const worldP4 = vec4(positionWorld, float(1.0)).toConst();
 
-          Loop({ start: minWord, end: maxWord, type: 'uint', condition: '<=' }, ({ i: wordIdx }) => {
-            const w04 = select(wordIdx.equal(uint(0)), tileMaskVec.lo.x,
-              select(wordIdx.equal(uint(1)), tileMaskVec.lo.y,
-                select(wordIdx.equal(uint(2)), tileMaskVec.lo.z, tileMaskVec.lo.w)));
-            const w48 = select(wordIdx.equal(uint(4)), tileMaskVec.hi.x,
-              select(wordIdx.equal(uint(5)), tileMaskVec.hi.y,
-                select(wordIdx.equal(uint(6)), tileMaskVec.hi.z, tileMaskVec.hi.w)));
-            const wordMask = select(wordIdx.lessThan(uint(4)), w04, w48).toVar();
+          namedUintLoop(
+            { name: 'wordIdx', start: minWord, end: maxWord, type: 'uint', condition: '<=' },
+            ({ wordIdx: wIdx }) => {
+              const w04 = select(wIdx.equal(uint(0)), tileMaskVec.lo.x,
+                select(wIdx.equal(uint(1)), tileMaskVec.lo.y,
+                  select(wIdx.equal(uint(2)), tileMaskVec.lo.z, tileMaskVec.lo.w)));
+              const w48 = select(wIdx.equal(uint(4)), tileMaskVec.hi.x,
+                select(wIdx.equal(uint(5)), tileMaskVec.hi.y,
+                  select(wIdx.equal(uint(6)), tileMaskVec.hi.z, tileMaskVec.hi.w)));
+              const wordMask = select(wIdx.lessThan(uint(4)), w04, w48).toVar();
 
-            If(wordIdx.equal(minWord), () => {
-              wordMask.assign(bitAnd(wordMask, uint(0xffffffff).shiftLeft(minIdx.bitAnd(uint(31)))));
-            });
-            If(wordIdx.equal(maxWord), () => {
-              const endBit = maxIdx.bitAnd(uint(31));
-              const hiMask = select(
-                endBit.equal(uint(31)),
-                uint(0xffffffff),
-                uint(1).shiftLeft(endBit.add(uint(1))).sub(uint(1)),
-              );
-              wordMask.assign(bitAnd(wordMask, hiMask));
-            });
-
-            If(wordMask.notEqual(uint(0)), () => {
-              const baseIdx = wordIdx.mul(uint(32));
-              Loop({ start: uint(0), end: uint(32), type: 'uint', condition: '<' }, ({ i: bit }) => {
-                If(bitAnd(wordMask, uint(1).shiftLeft(bit)).notEqual(uint(0)), () => {
-                  const decalIdx = baseIdx.add(bit);
-                  If(decalIdx.lessThan(activeDecals), () => {
-                    const { w0, w1, w2, w3, w4 } = this.tslFetchDecalRecord(decalIdx);
-                    const lx = dot(worldP4, w0);
-                    const ly = dot(worldP4, w1);
-                    const lz = dot(worldP4, w2);
-                    const inside = abs(lx)
-                      .lessThanEqual(float(1.0))
-                      .and(abs(ly).lessThanEqual(float(1.0)))
-                      .and(abs(lz).lessThanEqual(float(1.0)));
-
-                    If(inside, () => {
-                      const zFade = float(1.0).sub(smoothstep(float(0.7), float(1.0), abs(lz)));
-                      const localUv = vec2(lx, ly).mul(0.5).add(0.5);
-                      const atlasUv = w3.xy.add(localUv.mul(w3.zw)).toConst();
-
-                      const tintInt = uint(w4.x);
-                      const tintRgb = vec3(
-                        float(bitAnd(tintInt.shiftRight(uint(18)), uint(63))).div(63.0),
-                        float(bitAnd(tintInt.shiftRight(uint(12)), uint(63))).div(63.0),
-                        float(bitAnd(tintInt.shiftRight(uint(6)), uint(63))).div(63.0),
-                      );
-                      const opacity = float(bitAnd(tintInt, uint(63))).div(63.0);
-                      const flags = bitAnd(uint(w4.y), uint(255));
-
-                      If(bitAnd(flags, uint(1)).notEqual(uint(0)), () => {
-                        const albedoTexel = this.decalAlbedoNode.sample(atlasUv) as unknown as Node<'vec4'>;
-                        const alpha = clamp(albedoTexel.a.mul(opacity).mul(zFade), float(0.0), float(1.0));
-                        If(alpha.greaterThan(float(0.004)), () => {
-                          outColor.assign(mix(outColor, albedoTexel.rgb.mul(tintRgb), alpha));
-                        });
-                      });
-                    });
-                  });
-                });
-              });
-            });
-          });
-        });
-      });
-
-      return outColor;
-    })() as unknown as typeof mat.colorNode;
-
-    if (this.quality !== 'mobile-balanced') {
-      mat.normalNode = Fn(() => {
-        const outViewN = vec3(baseViewNormalNode.normalize()).toVar();
-        const activeDecals = this.uActiveDecalCount as unknown as Node<'uint'>;
-        If(activeDecals.greaterThan(uint(0)), () => {
-          const zRangeWord = this.tslReadZBinDecalWord();
-          const minIdx = zRangeWord.bitAnd(uint(0xffff));
-          const maxIdx = zRangeWord.shiftRight(uint(16)).bitAnd(uint(0xffff));
-
-          If(minIdx.lessThanEqual(maxIdx), () => {
-            const tileMaskVec = this.tslReadTileDecalWords();
-            const minWord = minIdx.shiftRight(uint(5));
-            const maxWord = (min as unknown as (a: Node<'uint'>, b: Node<'uint'>) => Node<'uint'>)(
-              (max as unknown as (a: Node<'uint'>, b: Node<'uint'>) => Node<'uint'>)(
-                minWord,
-                maxIdx.shiftRight(uint(5)),
-              ),
-              uint(7),
-            );
-            const worldP4 = vec4(positionWorld, float(1.0)).toConst();
-            const volGradAccum = vec3(0.0, 0.0, 0.0).toVar();
-
-            Loop({ start: minWord, end: maxWord, type: 'uint', condition: '<=' }, ({ i: wordIdx }) => {
-              const w04 = select(wordIdx.equal(uint(0)), tileMaskVec.lo.x,
-                select(wordIdx.equal(uint(1)), tileMaskVec.lo.y,
-                  select(wordIdx.equal(uint(2)), tileMaskVec.lo.z, tileMaskVec.lo.w)));
-              const w48 = select(wordIdx.equal(uint(4)), tileMaskVec.hi.x,
-                select(wordIdx.equal(uint(5)), tileMaskVec.hi.y,
-                  select(wordIdx.equal(uint(6)), tileMaskVec.hi.z, tileMaskVec.hi.w)));
-              const wordMask = select(wordIdx.lessThan(uint(4)), w04, w48).toVar();
-
-              If(wordIdx.equal(minWord), () => {
+              If(wIdx.equal(minWord), () => {
                 wordMask.assign(bitAnd(wordMask, uint(0xffffffff).shiftLeft(minIdx.bitAnd(uint(31)))));
               });
-              If(wordIdx.equal(maxWord), () => {
+              If(wIdx.equal(maxWord), () => {
                 const endBit = maxIdx.bitAnd(uint(31));
                 const hiMask = select(
                   endBit.equal(uint(31)),
@@ -1363,50 +1312,118 @@ export class ClusteredLightingSystem {
               });
 
               If(wordMask.notEqual(uint(0)), () => {
-                const baseIdx = wordIdx.mul(uint(32));
-                Loop({ start: uint(0), end: uint(32), type: 'uint', condition: '<' }, ({ i: bit }) => {
-                  If(bitAnd(wordMask, uint(1).shiftLeft(bit)).notEqual(uint(0)), () => {
-                    const decalIdx = baseIdx.add(bit);
-                    If(decalIdx.lessThan(activeDecals), () => {
-                      const { w0, w1, w2, w3, w4 } = this.tslFetchDecalRecord(decalIdx);
-                      const lx = dot(worldP4, w0);
-                      const ly = dot(worldP4, w1);
-                      const lz = dot(worldP4, w2);
-                      const inside = abs(lx)
-                        .lessThanEqual(float(1.0))
-                        .and(abs(ly).lessThanEqual(float(1.0)))
-                        .and(abs(lz).lessThanEqual(float(1.0)));
+                const baseIdx = wIdx.mul(uint(32)).toConst();
+                namedUintLoop(
+                  { name: 'bit', start: uint(0), end: uint(32), type: 'uint', condition: '<' },
+                  ({ bit: bIdx }) => {
+                    If(bitAnd(wordMask, uint(1).shiftLeft(bIdx)).notEqual(uint(0)), () => {
+                      const decalIdx = baseIdx.add(bIdx).toConst();
+                      If(decalIdx.lessThan(activeDecals), () => {
+                        const { w0, w1, w2, w3, w4 } = this.tslFetchDecalRecord(decalIdx);
+                        const lx = dot(worldP4, w0);
+                        const ly = dot(worldP4, w1);
+                        const lz = dot(worldP4, w2);
+                        const inside = abs(lx)
+                          .lessThanEqual(float(1.0))
+                          .and(abs(ly).lessThanEqual(float(1.0)))
+                          .and(abs(lz).lessThanEqual(float(1.0)));
 
-                      If(inside, () => {
-                        const zFade = float(1.0).sub(smoothstep(float(0.7), float(1.0), abs(lz)));
-                        const localUv = vec2(lx, ly).mul(0.5).add(0.5);
-                        const atlasUv = w3.xy.add(localUv.mul(w3.zw)).toConst();
-                        const tintInt = uint(w4.x);
-                        const opacity = float(bitAnd(tintInt, uint(63))).div(63.0);
-                        const flags = bitAnd(uint(w4.y), uint(255));
-                        const albedoTexel = this.decalAlbedoNode.sample(atlasUv) as unknown as Node<'vec4'>;
-                        const alpha = clamp(albedoTexel.a.mul(opacity).mul(zFade), float(0.0), float(1.0)).toConst();
+                        If(inside, () => {
+                          const zFade = float(1.0).sub(smoothstep(float(0.7), float(1.0), abs(lz)));
+                          const localUv = vec2(lx, ly).mul(0.5).add(0.5);
+                          const atlasUv = w3.xy.add(localUv.mul(w3.zw)).toConst();
 
-                        If(alpha.greaterThan(float(0.004)).and(bitAnd(flags, uint(2)).notEqual(uint(0))), () => {
-                          const nTs = (this.decalNormalNode.sample(atlasUv) as unknown as Node<'vec4'>).xyz.mul(2.0).sub(1.0);
-                          const deriv = nTs.xy.negate().div(max(nTs.z, float(0.05)));
-                          const tX = normalize(w0.xyz);
-                          const tY = normalize(w1.xyz);
-                          const worldGrad = tX.mul(deriv.x).add(tY.mul(deriv.y));
-                          volGradAccum.addAssign(worldGrad.mul(alpha.mul(w4.z)));
+                          const tintInt = uint(w4.x);
+                          const tintRgb = vec3(
+                            float(bitAnd(tintInt.shiftRight(uint(18)), uint(63))).div(63.0),
+                            float(bitAnd(tintInt.shiftRight(uint(12)), uint(63))).div(63.0),
+                            float(bitAnd(tintInt.shiftRight(uint(6)), uint(63))).div(63.0),
+                          );
+                          const opacity = float(bitAnd(tintInt, uint(63))).div(63.0);
+
+                          const paramInt = uint(w4.y);
+                          const roughScale = float(bitAnd(paramInt.shiftRight(uint(16)), uint(255))).div(255.0);
+                          const metalScale = float(bitAnd(paramInt.shiftRight(uint(8)), uint(255))).div(255.0);
+                          const flags = bitAnd(paramInt, uint(255));
+
+                          const albedoTexel = this.decalAlbedoNode.sample(atlasUv) as unknown as Node<'vec4'>;
+                          const alpha = clamp(albedoTexel.a.mul(opacity).mul(zFade), float(0.0), float(1.0)).toConst();
+
+                          If(alpha.greaterThan(float(0.004)), () => {
+                            onDecalHit({
+                              w0,
+                              w1,
+                              w2,
+                              w4,
+                              atlasUv,
+                              alpha,
+                              tintRgb: tintRgb.mul(albedoTexel.rgb),
+                              flags,
+                              roughScale,
+                              metalScale,
+                            });
+                          });
                         });
                       });
                     });
-                  });
-                });
+                  },
+                );
               });
-            });
+            },
+          );
+        });
+      });
+    };
 
-            const baseN = outViewN.toConst();
-            const viewGrad = cameraViewMatrix.mul(vec4(volGradAccum, float(0.0))).xyz;
-            const surfGradView = viewGrad.sub(baseN.mul(dot(baseN, viewGrad)));
-            outViewN.assign(normalize(baseN.sub(surfGradView)));
+    mat.colorNode = Fn(() => {
+      const outColor = vec3(baseColorNode).toVar();
+      forEachOverlappingDecal(({ alpha, tintRgb, flags }) => {
+        If(bitAnd(flags, uint(1)).notEqual(uint(0)), () => {
+          outColor.assign(mix(outColor, tintRgb, alpha));
+        });
+      });
+      return outColor;
+    })() as unknown as typeof mat.colorNode;
+
+    const ormDecalPair = (
+      Fn(() => {
+        const outRm = vec2(baseRoughnessNode, baseMetalnessNode).toVar();
+        forEachOverlappingDecal(({ atlasUv, alpha, flags, roughScale, metalScale }) => {
+          If(bitAnd(flags, uint(4)).notEqual(uint(0)), () => {
+            const ormTexel = this.decalOrmNode.sample(atlasUv) as unknown as Node<'vec4'>;
+            outRm.x.assign(mix(outRm.x, ormTexel.g.mul(roughScale), alpha));
+            outRm.y.assign(mix(outRm.y, ormTexel.b.mul(metalScale), alpha));
           });
+        });
+        return outRm;
+      }) as unknown as { once: () => () => Node<'vec2'> }
+    ).once()();
+
+    mat.roughnessNode = ormDecalPair.x as unknown as typeof mat.roughnessNode;
+    mat.metalnessNode = ormDecalPair.y as unknown as typeof mat.metalnessNode;
+
+    if (this.quality !== 'mobile-balanced') {
+      mat.normalNode = Fn(() => {
+        const outViewN = vec3(baseViewNormalNode.normalize()).toVar();
+        const activeDecals = this.uActiveDecalCount as unknown as Node<'uint'>;
+        If(activeDecals.greaterThan(uint(0)), () => {
+          const volGradAccum = vec3(0.0, 0.0, 0.0).toVar();
+          forEachOverlappingDecal(({ w0, w1, w4, atlasUv, alpha, flags }) => {
+            If(bitAnd(flags, uint(2)).notEqual(uint(0)), () => {
+              const nTs = (this.decalNormalNode.sample(atlasUv) as unknown as Node<'vec4'>).xyz
+                .mul(2.0)
+                .sub(1.0);
+              const deriv = nTs.xy.negate().div(max(nTs.z, float(0.05)));
+              const tX = normalize(w0.xyz);
+              const tY = normalize(w1.xyz);
+              const worldGrad = tX.mul(deriv.x).add(tY.mul(deriv.y));
+              volGradAccum.addAssign(worldGrad.mul(alpha.mul(w4.z)));
+            });
+          });
+          const baseN = outViewN.toConst();
+          const viewGrad = cameraViewMatrix.mul(vec4(volGradAccum, float(0.0))).xyz;
+          const surfGradView = viewGrad.sub(baseN.mul(dot(baseN, viewGrad)));
+          outViewN.assign(normalize(baseN.sub(surfGradView)));
         });
         return outViewN;
       })() as unknown as typeof mat.normalNode;
@@ -1746,48 +1763,89 @@ export class ClusteredLightingSystem {
     data: ArrayBufferView,
     isIntegerU32: boolean,
   ): void {
-    const backend = (
-      renderer as unknown as {
-        backend?: {
-          gl?: {
-            TEXTURE_2D: number;
-            RGBA: number;
-            RGBA_INTEGER: number;
-            FLOAT: number;
-            UNSIGNED_INT: number;
-            UNPACK_FLIP_Y_WEBGL: number;
-            UNPACK_PREMULTIPLY_ALPHA_WEBGL: number;
-            UNPACK_ALIGNMENT: number;
-            bindTexture: (target: number, gpuTex: unknown) => void;
-            pixelStorei: (pname: number, param: number) => void;
-            texSubImage2D: (
-              target: number,
-              level: number,
-              xoffset: number,
-              yoffset: number,
-              w: number,
-              h: number,
-              format: number,
-              type: number,
-              pixels: ArrayBufferView,
-            ) => void;
-          };
-          get?: (obj: unknown) => { textureGPU?: unknown } | undefined;
+    const rendererInternal = renderer as unknown as {
+      _textures?: {
+        get?: (obj: THREE.Texture) => { isDefaultTexture?: boolean } | undefined;
+      };
+      backend?: {
+        gl?: WebGL2RenderingContext;
+        state?: {
+          bindTexture?: (webglType: number, webglTexture: WebGLTexture, webglSlot?: number) => void;
+          unbindTexture?: () => void;
+          pixelStorei?: (pname: number, param: number | boolean) => void;
         };
-      }
-    ).backend;
+        get?: (obj: THREE.Texture) => {
+          textureGPU?: WebGLTexture | null;
+          texture?: WebGLTexture | null;
+        } | undefined;
+      };
+    };
 
+    const backend = rendererInternal.backend;
     const gl = backend?.gl;
-    const gpuTex = backend?.get?.(tex)?.textureGPU;
-    if (!gl || !gpuTex) {
+    const texProps = backend?.get?.(tex);
+    const gpuTex = texProps?.textureGPU ?? texProps?.texture;
+    const isDefaultTexture = rendererInternal._textures?.get?.(tex)?.isDefaultTexture === true;
+
+    if (!gl || !gpuTex || tex.version <= 0 || isDefaultTexture) {
       tex.needsUpdate = true;
       return;
     }
 
-    gl.bindTexture(gl.TEXTURE_2D, gpuTex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    if (typeof gl.PIXEL_UNPACK_BUFFER === 'number' && typeof gl.bindBuffer === 'function') {
+      gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+    }
+    if (typeof backend?.state?.bindTexture === 'function') {
+      backend.state.bindTexture(gl.TEXTURE_2D, gpuTex);
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, gpuTex);
+    }
+
+    const hasStatePixelStore = typeof backend?.state?.pixelStorei === 'function';
+    let prevFlipY: unknown;
+    let prevPremul: unknown;
+    let prevAlign: unknown;
+    let prevRowLen: unknown;
+    let prevSkipPixels: unknown;
+    let prevSkipRows: unknown;
+    const hasGetParam = !hasStatePixelStore && typeof gl.getParameter === 'function';
+
+    if (hasStatePixelStore) {
+      backend!.state!.pixelStorei!(gl.UNPACK_FLIP_Y_WEBGL, false);
+      backend!.state!.pixelStorei!(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      backend!.state!.pixelStorei!(gl.UNPACK_ALIGNMENT, 4);
+      if (typeof gl.UNPACK_ROW_LENGTH === 'number') {
+        backend!.state!.pixelStorei!(gl.UNPACK_ROW_LENGTH, 0);
+      }
+      if (typeof gl.UNPACK_SKIP_PIXELS === 'number') {
+        backend!.state!.pixelStorei!(gl.UNPACK_SKIP_PIXELS, 0);
+      }
+      if (typeof gl.UNPACK_SKIP_ROWS === 'number') {
+        backend!.state!.pixelStorei!(gl.UNPACK_SKIP_ROWS, 0);
+      }
+    } else {
+      if (hasGetParam) {
+        prevFlipY = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL);
+        prevPremul = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL);
+        prevAlign = gl.getParameter(gl.UNPACK_ALIGNMENT);
+        if (typeof gl.UNPACK_ROW_LENGTH === 'number') {
+          prevRowLen = gl.getParameter(gl.UNPACK_ROW_LENGTH);
+        }
+        if (typeof gl.UNPACK_SKIP_PIXELS === 'number') {
+          prevSkipPixels = gl.getParameter(gl.UNPACK_SKIP_PIXELS);
+        }
+        if (typeof gl.UNPACK_SKIP_ROWS === 'number') {
+          prevSkipRows = gl.getParameter(gl.UNPACK_SKIP_ROWS);
+        }
+      }
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      if (typeof gl.UNPACK_ROW_LENGTH === 'number') gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+      if (typeof gl.UNPACK_SKIP_PIXELS === 'number') gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+      if (typeof gl.UNPACK_SKIP_ROWS === 'number') gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+    }
+
     gl.texSubImage2D(
       gl.TEXTURE_2D,
       0,
@@ -1799,6 +1857,27 @@ export class ClusteredLightingSystem {
       isIntegerU32 ? gl.UNSIGNED_INT : gl.FLOAT,
       data,
     );
+
+    if (!hasStatePixelStore && hasGetParam) {
+      if (prevFlipY !== undefined) gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, prevFlipY ? 1 : 0);
+      if (prevPremul !== undefined) gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, prevPremul ? 1 : 0);
+      if (typeof prevAlign === 'number') gl.pixelStorei(gl.UNPACK_ALIGNMENT, prevAlign);
+      if (typeof gl.UNPACK_ROW_LENGTH === 'number' && typeof prevRowLen === 'number') {
+        gl.pixelStorei(gl.UNPACK_ROW_LENGTH, prevRowLen);
+      }
+      if (typeof gl.UNPACK_SKIP_PIXELS === 'number' && typeof prevSkipPixels === 'number') {
+        gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, prevSkipPixels);
+      }
+      if (typeof gl.UNPACK_SKIP_ROWS === 'number' && typeof prevSkipRows === 'number') {
+        gl.pixelStorei(gl.UNPACK_SKIP_ROWS, prevSkipRows);
+      }
+    }
+
+    if (typeof backend?.state?.unbindTexture === 'function') {
+      backend.state.unbindTexture();
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    }
   }
 
   public dispose(): void {

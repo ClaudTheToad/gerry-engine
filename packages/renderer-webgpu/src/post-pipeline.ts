@@ -27,6 +27,7 @@ export interface PostPipelineConfig {
   readonly bloomThreshold?: number;
   readonly enableFxaa?: boolean;
   readonly enableGtao?: boolean;
+  readonly enableGtaoTemporalFiltering?: boolean;
   readonly gtaoSamples?: number;
   readonly gtaoRadius?: number;
   readonly exposure?: number;
@@ -132,8 +133,8 @@ export function createBlueNoise64Texture(): THREE.DataTexture {
  * Node-based HDR Post-Processing Pipeline built on `THREE.RenderPipeline` (`three@0.188.0`).
  *
  * Preset-driven AO & post execution chain:
- * - **`high-60hz`**: Z+normalView MRT prepass + Half-Res Spatiotemporal Blue-Noise `GTAONode` (`samples=12`) + `BilateralBlurNode` -> `builtinAOContext` + Bloom + RenderOutput(AgX) + FXAA
- * - **`competitive-120hz`**: `depthPass` (`normalNode=null`, depth-only Reversed-Z normal reconstruction, 0 extra geometry passes) + Half-Res Blue-Noise `GTAONode` (`samples=8`) + `BilateralBlurNode` -> `builtinAOContext` + Bloom + RenderOutput + FXAA
+ * - **`high-60hz`**: Z+normalView MRT prepass + Half-Res Blue-Noise `GTAONode` (`samples=12`) + `BilateralBlurNode` -> `builtinAOContext` + Bloom + RenderOutput(AgX) + FXAA
+ * - **`competitive-120hz`**: depth-only prepass (`depthPass`, `normalNode=null`, Reversed-Z depth normal reconstruction with 0 extra color/normal MRT attachments) + Half-Res Blue-Noise `GTAONode` (`samples=8`) + `BilateralBlurNode` -> `builtinAOContext` + Bloom + RenderOutput + FXAA
  * - **`mobile-balanced`**: GTAO OFF, Bloom OFF, RenderOutput + optional FXAA
  */
 export class EnginePostPipeline {
@@ -202,7 +203,8 @@ export class EnginePostPipeline {
       gtao.resolutionScale = 0.5;
       gtao.samples.value = samples;
       gtao.radius.value = config?.gtaoRadius ?? 0.35;
-      gtao.useTemporalFiltering = true;
+      // Temporal slice rotation requires TAA (TRAANode) per GTAONode.js:166-176; keep OFF with FXAA-only output
+      gtao.useTemporalFiltering = config?.enableGtaoTemporalFiltering ?? false;
 
       // Replace default 5x5 magic-square noise with our 64x64 deterministic Blue-Noise LUT (16 KiB)
       const bnTex = createBlueNoise64Texture();

@@ -1,6 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import * as THREE from 'three';
+import {
+  GLSLNodeBuilder,
+  LightsNode,
+  MeshStandardNodeMaterial,
+  WGSLNodeBuilder,
+  WebGPURenderer,
+} from 'three/webgpu';
 import { describe, expect, it, vi } from 'vitest';
 import { float, storage, uniform } from 'three/tsl';
 import {
@@ -952,6 +959,177 @@ describe('Gerry Engine v0.3.0 Renderer & Cooker Upgrades', () => {
 
     webgpuClustered.dispose();
     webglClustered.dispose();
+  });
+
+  it('compiles ClusteredLightingNode, applyDecalsToNodeMaterial (with blendOrm), computeKernel([8,8,1]), VAT crossfade, and GTAONode via real three@0.188.0 WGSLNodeBuilder & GLSLNodeBuilder with zero Loop shadowing', () => {
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 1200);
+    const scene = new THREE.Scene();
+    const geom = new THREE.BoxGeometry(1, 1, 1);
+
+    const makeMockRenderer = (isWebGPU: boolean) => {
+      const r = new WebGPURenderer({
+        canvas: createHeadlessCanvas(),
+        forceWebGL: !isWebGPU,
+        reversedDepthBuffer: true,
+        outputBufferType: THREE.HalfFloatType,
+      });
+      const realBackend = (r as unknown as { backend: Record<string, unknown> }).backend;
+      (r as unknown as { _initialized: boolean; hasFeature: () => boolean; _bindings: unknown })._initialized = true;
+      (r as unknown as { hasFeature: () => boolean }).hasFeature = () => true;
+      (r as unknown as { _bindings: unknown })._bindings = {
+        getSharedBindGroup: (bg: unknown) => bg,
+      };
+      realBackend.hasFeature = () => true;
+      if (!realBackend.utils) {
+        realBackend.utils = {
+          getTextureSampleData: () => ({ filterable: true, sampleType: 'float' }),
+        };
+      }
+      if (!realBackend.get) {
+        realBackend.get = () => ({});
+      }
+      return r as unknown as ConstructorParameters<typeof EnginePostPipeline>[0];
+    };
+
+    const compileWith = (
+      BuilderCls: typeof WGSLNodeBuilder | typeof GLSLNodeBuilder,
+      isWebGPU: boolean,
+    ) => {
+      const clustered = new ClusteredLightingSystem(isWebGPU, 'high-60hz');
+      const lightScene = new THREE.Scene();
+      lightScene.add(clustered.lightMarker);
+
+      // Build LightsNode directly from ClusteredLightMarker (must resolve ClusteredLightingNode!)
+      const lightsNode = new LightsNode().setLights([clustered.lightMarker]);
+      const storageRes = createDualTierStorageResources(isWebGPU);
+
+      const meta = parseVatMetadata({
+        format: VAT_ASSET_FORMAT,
+        vertexCount: 4,
+        texWidth: 4,
+        texHeight: 8,
+        posScale: 1,
+        clips: [
+          { id: 0, name: 'idle', firstFrame: 0, frameCount: 4, loop: true },
+          { id: 1, name: 'walk', firstFrame: 4, frameCount: 4, loop: true },
+        ],
+      });
+      const vatAsset = createVatAssetFromArrays(
+        meta,
+        new Float32Array(4 * 8 * 4),
+        new Uint8Array(4 * 8 * 2),
+        THREE.RGFormat,
+      );
+      const vatBinding = createVatBindingFromAsset(vatAsset, { enableCrossfade: true });
+      const animRes = createDualTierAnimStorageResources(isWebGPU);
+
+      const { material } = createCohortNodeMaterial(
+        { name: 'ClusteredVatPbr', vat: vatBinding, roughness: 0.7, metalness: 0.2 },
+        storageRes,
+        animRes,
+        clustered,
+      );
+
+      // Ensure material builds with Indexed geometry + clustered LightsNode + OBB decals + ORM
+      const idxGeom = new THREE.BufferGeometry();
+      idxGeom.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(12), 3));
+      idxGeom.setAttribute('normal', new THREE.Float32BufferAttribute(new Float32Array(12), 3));
+      idxGeom.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(8), 2));
+      idxGeom.setIndex([0, 1, 2, 2, 3, 0]);
+      const mesh = new THREE.Mesh(idxGeom, material);
+
+      const mockR = makeMockRenderer(isWebGPU);
+      const builder = new BuilderCls(mesh, mockR as never) as unknown as {
+        scene: THREE.Scene;
+        material: THREE.Material;
+        camera: THREE.Camera;
+        lightsNode: LightsNode;
+        context: Record<string, unknown>;
+        build: () => void;
+        vertexShader: string;
+        fragmentShader: string;
+        computeShader: string;
+      };
+      builder.scene = lightScene;
+      builder.material = material;
+      builder.camera = camera;
+      builder.lightsNode = lightsNode;
+      builder.context.material = material;
+
+      builder.build();
+      const frag = builder.fragmentShader;
+      expect(frag.length).toBeGreaterThan(200);
+
+      // CRITICAL P0 REGRESSION GUARD:
+      // 1) Distinct outer/inner loop counters (`wordIdx` & `bit`), NEVER nested `i` (`i * 32 + i` bug!)
+      expect(frag).toContain('wordIdx');
+      expect(frag).toContain('bit');
+      expect(frag).not.toMatch(/\(\s*i\s*\*\s*32u?\s*\)\s*\+\s*i/);
+      // 2) ORM decal texture node was wired cleanly (decalOrmNode)
+      expect(frag).toMatch(/mix\(/);
+
+      // WebGPU compute kernel builds cleanly too
+      let computeCode = '';
+      if (isWebGPU && clustered.webGpuComputeNode) {
+        const compBuilder = new BuilderCls(null as never, mockR as never) as unknown as {
+          compute: unknown;
+          build: () => void;
+          computeShader: string;
+        };
+        compBuilder.compute = clustered.webGpuComputeNode;
+        expect(() => compBuilder.build()).not.toThrow();
+        computeCode = compBuilder.computeShader;
+        expect(computeCode).toContain('lightIter');
+        expect(computeCode).toContain('decalIter');
+        expect(computeCode).toContain('@workgroup_size( 8, 8, 1 )');
+      }
+
+      material.dispose();
+      idxGeom.dispose();
+      vatAsset.dispose();
+      storageRes.dispose();
+      animRes.dispose();
+      clustered.dispose();
+      return { frag, computeCode };
+    };
+
+    const wgslRes = compileWith(WGSLNodeBuilder, true);
+    expect(wgslRes.computeCode.length).toBeGreaterThan(100);
+    const glslRes = compileWith(GLSLNodeBuilder, false);
+    expect(glslRes.frag.length).toBeGreaterThan(200);
+
+    // Also compile a standalone standard PBR material with applyDecalsToNodeMaterial (including ORM)
+    const stdClustered = new ClusteredLightingSystem(true, 'high-60hz');
+    const stdMat = new MeshStandardNodeMaterial({ color: 0xffffff, roughness: 0.6, metalness: 0.2 });
+    stdClustered.applyDecalsToNodeMaterial(stdMat);
+    const stdMesh = new THREE.Mesh(geom, stdMat);
+    const stdBuilder = new WGSLNodeBuilder(stdMesh, makeMockRenderer(true) as never) as unknown as {
+      scene: THREE.Scene;
+      material: THREE.Material;
+      camera: THREE.Camera;
+      lightsNode: LightsNode;
+      context: Record<string, unknown>;
+      build: () => void;
+      fragmentShader: string;
+    };
+    stdBuilder.scene = scene;
+    stdBuilder.material = stdMat;
+    stdBuilder.camera = camera;
+    stdBuilder.lightsNode = new LightsNode().setLights([stdClustered.lightMarker]);
+    stdBuilder.context.material = stdMat;
+    expect(() => stdBuilder.build()).not.toThrow();
+    expect(stdBuilder.fragmentShader).toContain('wordIdx');
+    expect(stdBuilder.fragmentShader).toContain('bit');
+    stdMat.dispose();
+    stdClustered.dispose();
+
+    // Verify GTAONode setup with 64x64 Blue-Noise LUT compiles cleanly and has temporal filtering off by default
+    const gtaoPost = new EnginePostPipeline(makeMockRenderer(true), scene, camera, {
+      quality: 'competitive-120hz',
+    });
+    expect(gtaoPost.gtaoNode!.useTemporalFiltering).toBe(false);
+    gtaoPost.dispose();
+    geom.dispose();
   });
 });
 

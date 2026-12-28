@@ -1134,12 +1134,23 @@ export class EngineRenderer {
 
       let lodTier = 0;
       if (this.cohortLodRegistry.has(cmd.meshId >>> 0) && instancesView) {
-        const baseFloat = cmd.firstInstance * RENDER_INSTANCE_FLOATS;
-        const dx = (instancesView[baseFloat] ?? 0) - camX;
-        const dy = (instancesView[baseFloat + 1] ?? 0) - camY;
-        const dz = (instancesView[baseFloat + 2] ?? 0) - camZ;
-        const scale = instancesView[baseFloat + 3] ?? 1;
-        lodTier = this.selectCohortLodLevel(cmd.meshId, Math.hypot(dx, dy, dz), scale);
+        const lastIdx = cmd.firstInstance + clampedCount - 1;
+        const midIdx = cmd.firstInstance + (clampedCount >>> 1);
+        let minDist = Infinity;
+        let maxScale = 0.05;
+        for (let s = 0; s < 3; s++) {
+          const sampleIdx = s === 0 ? cmd.firstInstance : s === 1 ? midIdx : lastIdx;
+          const baseFloat = sampleIdx * RENDER_INSTANCE_FLOATS;
+          const dx = (instancesView[baseFloat] ?? 0) - camX;
+          const dy = (instancesView[baseFloat + 1] ?? 0) - camY;
+          const dz = (instancesView[baseFloat + 2] ?? 0) - camZ;
+          const dist = Math.hypot(dx, dy, dz);
+          const sc = instancesView[baseFloat + 3] ?? 1;
+          if (dist < minDist) minDist = dist;
+          if (sc > maxScale) maxScale = sc;
+          if (clampedCount <= 1 || (s === 1 && clampedCount <= 2)) break;
+        }
+        lodTier = this.selectCohortLodLevel(cmd.meshId, minDist, maxScale);
       }
 
       const lodKey = (((packCohortKey(cmd.meshId, cmd.materialId) >>> 0) * 4 + lodTier) >>> 0);
