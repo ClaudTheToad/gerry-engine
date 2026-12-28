@@ -154,20 +154,23 @@ pub fn agent_ground_forward(
 
     let rot_non_identity = (qx * qx + qy * qy + qz * qz) > 1.0e-6;
     if rot_non_identity {
-        let q = glam::Quat::from_xyzw(qx, qy, qz, qw);
         if ground_axes[1] == 1 {
-            let v = q * glam::Vec3::X;
-            let len_sq = v.x * v.x + v.y * v.y;
+            // Rotate +X (`[1, 0, 0]`) by unit quaternion `(qx, qy, qz, qw)`
+            let vx = 1.0 - 2.0 * (qy * qy + qz * qz);
+            let vy = 2.0 * (qx * qy + qw * qz);
+            let len_sq = vx * vx + vy * vy;
             if len_sq > 1.0e-6 {
                 let inv = 1.0 / len_sq.sqrt();
-                return [v.x * inv, v.y * inv];
+                return [vx * inv, vy * inv];
             }
         } else {
-            let v = q * glam::Vec3::NEG_Z;
-            let len_sq = v.x * v.x + v.z * v.z;
+            // Rotate -Z (`[0, 0, -1]`) by unit quaternion `(qx, qy, qz, qw)`
+            let vx = -2.0 * (qx * qz + qw * qy);
+            let vz = 2.0 * (qx * qx + qy * qy) - 1.0;
+            let len_sq = vx * vx + vz * vz;
             if len_sq > 1.0e-6 {
                 let inv = 1.0 / len_sq.sqrt();
-                return [v.x * inv, v.z * inv];
+                return [vx * inv, vz * inv];
             }
         }
     }
@@ -383,6 +386,8 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
     let mut next_rover = start_pos;
     let mut rover_advanced = false;
 
+    let has_targets = !matches!(target_index, TargetIndex::Empty);
+
     for offset in 0..n {
         let sched_idx = (start_pos + offset) % n;
         let agent_idx = scheduled_agents[sched_idx] as u32;
@@ -390,22 +395,24 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
         if a_idx >= WORLD_MAX_ENTITIES || hot.state[a_idx] == AI_STATE_DEAD {
             continue;
         }
-        let def = defs.get(hot.archetype[a_idx]);
         let rslot = hot.rich_slot[a_idx];
-        let a_pos = aosoa.entity_position(agent_idx);
-        let a_g = ground_coords(a_pos, use_xy);
-        let a_eye = eye_pos(a_pos, use_xy);
-        let fwd = agent_ground_forward(aosoa, agent_idx, scene.ground_axes());
-        let a_fac = hot.faction[a_idx];
+        let prev_target_handle = hot.target_handle[a_idx];
+        let can_acquire = has_targets && (*los_rays_used < los_cap || !rover_advanced);
+
+        // Fast skip when LOS ray budget is already exhausted (rover already captured) and
+        // agent has neither an active target to validate nor rich memory to decay.
+        if !can_acquire && prev_target_handle == GAME_NONE_ENTITY && rslot == NO_RICH_SLOT {
+            continue;
+        }
 
         // Validate existing target handle first
-        let prev_target_handle = hot.target_handle[a_idx];
         let prev_target_idx = resolve_live_idx(prev_target_handle, entities, aosoa)
             .filter(|&ti| {
                 factions.mask_targetable.contains(ti)
-                    && factions.is_hostile(a_fac, factions.target_faction[ti as usize])
+                    && factions.is_hostile(hot.faction[a_idx], factions.target_faction[ti as usize])
             });
         if prev_target_handle != GAME_NONE_ENTITY && prev_target_idx.is_none() {
+            let a_pos = aosoa.entity_position(agent_idx);
             hot.target_handle[a_idx] = GAME_NONE_ENTITY;
             factions.tokens.release_all_for_agent(agent_idx);
             if let Some(r) = rich.get_mut(rslot) {
@@ -426,111 +433,129 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
             );
         }
 
-        // Stage 1 + Stage 2: find highest-scoring in-range, in-FOV candidate
-        let sight_r2 = def.sight_range * def.sight_range;
-        let periph_r2 = if (def.flags & ARCHETYPE_FLAG_PERIPHERAL_SENSE) != 0 {
-            def.peripheral_radius * def.peripheral_radius
-        } else {
-            0.0
-        };
-        let mut best_cand: Option<(u32, f32, [f32; 3], f32)> = None; // (idx, score, pos, dist)
-
-        target_index.for_each_in_radius(a_g[0], a_g[1], def.sight_range, |t_idx| {
-            let ti = t_idx as usize;
-            if t_idx == agent_idx || ti >= WORLD_MAX_ENTITIES {
-                return;
-            }
-            if !factions.is_hostile(a_fac, factions.target_faction[ti]) {
-                return;
-            }
-            let t_pos = aosoa.entity_position(t_idx);
-            let t_g = ground_coords(t_pos, use_xy);
-            let dx = t_g[0] - a_g[0];
-            let dz = t_g[1] - a_g[1];
-            let d2 = dx * dx + dz * dz;
-            if d2 > sight_r2 {
-                return;
-            }
-            let in_fov = if d2 <= periph_r2 || d2 <= 1.0e-6 {
-                true
-            } else {
-                let inv_d = 1.0 / d2.sqrt();
-                let dot = (dx * inv_d) * fwd[0] + (dz * inv_d) * fwd[1];
-                dot >= def.sight_fov_cos
-            };
-            if !in_fov {
-                return;
-            }
-            let weight = factions.threat_weight(t_idx);
-            let bonus = if Some(t_idx) == prev_target_idx { 1.25 } else { 1.0 };
-            let score = (weight * bonus) / (d2 + 1.0);
-            if best_cand.is_none_or(|(_, bs, _, _)| score > bs) {
-                best_cand = Some((t_idx, score, t_pos, d2.sqrt()));
-            }
-        });
-
-        // Stage 3: Budgeted BVH occlusion raycast
+        let def = defs.get(hot.archetype[a_idx]);
         let mut saw_target = false;
-        if let Some((cand_idx, _, cand_pos, cand_dist)) = best_cand {
-            let cand_handle = resolve_handle_for_idx(cand_idx, entities);
-            let is_crowd_fast =
-                hot.brain_kind(a_idx) == AI_BRAIN_CROWD_FSM && rslot == NO_RICH_SLOT;
-            if *los_rays_used < los_cap {
-                let cand_eye = eye_pos(cand_pos, use_xy);
-                let blocked = scene.segment_blocked(a_eye, cand_eye, GCOL_SHAPE_FLAG_PHYS, 0);
-                *los_rays_used += 1;
-                if !blocked {
-                    saw_target = true;
-                    let acquired_new = hot.target_handle[a_idx] != cand_handle;
-                    if acquired_new && prev_target_idx.is_some() {
-                        factions.tokens.release_all_for_agent(agent_idx);
-                    }
-                    hot.target_handle[a_idx] = cand_handle;
-                    if let Some(r) = rich.get_mut(rslot) {
-                        r.mem_flags |= RICH_MEM_HAS_LOS | RICH_MEM_TLS_VALID | RICH_MEM_LKP_VALID;
-                        if acquired_new {
-                            r.mem_flags |= RICH_MEM_BT_INTERRUPTED;
-                        }
-                        r.tls_pos = cand_pos;
-                        r.tls_tick = tick;
-                        r.lkp_pos = cand_pos;
-                        r.lkp_tick = tick;
-                        r.last_los_tick = tick;
-                        r.forget_ttl_ticks = def.forget_ttl_ticks;
-                    }
-                    if acquired_new {
-                        push_game_event(
-                            events,
-                            GameEvent {
-                                kind: GAME_EVENT_AI_TARGET_ACQUIRED,
-                                flags: 0,
-                                aux16: hot.archetype[a_idx] as u16,
-                                a: resolve_handle_for_idx(agent_idx, entities),
-                                b: cand_handle,
-                                pos: cand_pos,
-                                magnitude: cand_dist,
-                                tick,
-                            },
-                        );
-                        record_flight(AiFlightRecord {
-                            tick,
-                            entity: agent_idx,
-                            kind: AI_FLIGHT_TARGET_ACQUIRED,
-                            brain_kind: hot.brain_kind(a_idx),
-                            from_state: hot.state[a_idx],
-                            to_state: hot.state[a_idx],
-                            target: cand_handle,
-                            pos: cand_pos,
-                            value: cand_dist,
-                        });
-                    }
+
+        if can_acquire {
+            let a_pos = aosoa.entity_position(agent_idx);
+            let a_g = ground_coords(a_pos, use_xy);
+            let a_fac = hot.faction[a_idx];
+            let mut fwd_cache: Option<[f32; 2]> = None;
+
+            // Stage 1 + Stage 2: find highest-scoring in-range, in-FOV candidate
+            let sight_r2 = def.sight_range * def.sight_range;
+            let periph_r2 = if (def.flags & ARCHETYPE_FLAG_PERIPHERAL_SENSE) != 0 {
+                def.peripheral_radius * def.peripheral_radius
+            } else {
+                0.0
+            };
+            let mut best_cand: Option<(u32, f32, [f32; 3], f32)> = None; // (idx, score, pos, dist)
+
+            target_index.for_each_in_radius(a_g[0], a_g[1], def.sight_range, |t_idx| {
+                let ti = t_idx as usize;
+                if t_idx == agent_idx || ti >= WORLD_MAX_ENTITIES {
+                    return;
                 }
-            } else if !rover_advanced {
-                // First agent deferred by LOS ray budget becomes next tick's starting rover
-                next_rover = sched_idx;
-                rover_advanced = true;
-            } else if is_crowd_fast && hot.target_handle[a_idx] == GAME_NONE_ENTITY {
-                // Crowd fallback does not bypass LOS when rays are exhausted; waits fairly for rover
+                if !factions.is_hostile(a_fac, factions.target_faction[ti]) {
+                    return;
+                }
+                let t_pos = aosoa.entity_position(t_idx);
+                let t_g = ground_coords(t_pos, use_xy);
+                let dx = t_g[0] - a_g[0];
+                let dz = t_g[1] - a_g[1];
+                let d2 = dx * dx + dz * dz;
+                if d2 > sight_r2 {
+                    return;
+                }
+                let in_fov = if d2 <= periph_r2 || d2 <= 1.0e-6 {
+                    true
+                } else {
+                    let fwd = *fwd_cache.get_or_insert_with(|| {
+                        agent_ground_forward(aosoa, agent_idx, scene.ground_axes())
+                    });
+                    let inv_d = 1.0 / d2.sqrt();
+                    let dot = (dx * inv_d) * fwd[0] + (dz * inv_d) * fwd[1];
+                    dot >= def.sight_fov_cos
+                };
+                if !in_fov {
+                    return;
+                }
+                let weight = factions.threat_weight(t_idx);
+                let bonus = if Some(t_idx) == prev_target_idx {
+                    1.25
+                } else {
+                    1.0
+                };
+                let score = (weight * bonus) / (d2 + 1.0);
+                if best_cand.is_none_or(|(_, bs, _, _)| score > bs) {
+                    best_cand = Some((t_idx, score, t_pos, d2.sqrt()));
+                }
+            });
+
+            // Stage 3: Budgeted BVH occlusion raycast
+            if let Some((cand_idx, _, cand_pos, cand_dist)) = best_cand {
+                let cand_handle = resolve_handle_for_idx(cand_idx, entities);
+                let is_crowd_fast =
+                    hot.brain_kind(a_idx) == AI_BRAIN_CROWD_FSM && rslot == NO_RICH_SLOT;
+                if *los_rays_used < los_cap {
+                    let a_eye = eye_pos(a_pos, use_xy);
+                    let cand_eye = eye_pos(cand_pos, use_xy);
+                    let blocked = scene.segment_blocked(a_eye, cand_eye, GCOL_SHAPE_FLAG_PHYS, 0);
+                    *los_rays_used += 1;
+                    if !blocked {
+                        saw_target = true;
+                        let acquired_new = hot.target_handle[a_idx] != cand_handle;
+                        if acquired_new && prev_target_idx.is_some() {
+                            factions.tokens.release_all_for_agent(agent_idx);
+                        }
+                        hot.target_handle[a_idx] = cand_handle;
+                        if let Some(r) = rich.get_mut(rslot) {
+                            r.mem_flags |=
+                                RICH_MEM_HAS_LOS | RICH_MEM_TLS_VALID | RICH_MEM_LKP_VALID;
+                            if acquired_new {
+                                r.mem_flags |= RICH_MEM_BT_INTERRUPTED;
+                            }
+                            r.tls_pos = cand_pos;
+                            r.tls_tick = tick;
+                            r.lkp_pos = cand_pos;
+                            r.lkp_tick = tick;
+                            r.last_los_tick = tick;
+                            r.forget_ttl_ticks = def.forget_ttl_ticks;
+                        }
+                        if acquired_new {
+                            push_game_event(
+                                events,
+                                GameEvent {
+                                    kind: GAME_EVENT_AI_TARGET_ACQUIRED,
+                                    flags: 0,
+                                    aux16: hot.archetype[a_idx] as u16,
+                                    a: resolve_handle_for_idx(agent_idx, entities),
+                                    b: cand_handle,
+                                    pos: cand_pos,
+                                    magnitude: cand_dist,
+                                    tick,
+                                },
+                            );
+                            record_flight(AiFlightRecord {
+                                tick,
+                                entity: agent_idx,
+                                kind: AI_FLIGHT_TARGET_ACQUIRED,
+                                brain_kind: hot.brain_kind(a_idx),
+                                from_state: hot.state[a_idx],
+                                to_state: hot.state[a_idx],
+                                target: cand_handle,
+                                pos: cand_pos,
+                                value: cand_dist,
+                            });
+                        }
+                    }
+                } else if !rover_advanced {
+                    // First agent deferred by LOS ray budget becomes next tick's starting rover
+                    next_rover = sched_idx;
+                    rover_advanced = true;
+                } else if is_crowd_fast && hot.target_handle[a_idx] == GAME_NONE_ENTITY {
+                    // Crowd fallback does not bypass LOS when rays are exhausted; waits fairly for rover
+                }
             }
         }
 

@@ -486,7 +486,7 @@ struct AiCrowdBenchEnv {
     events: Box<GameEventBuffer>,
 }
 
-fn setup_ai_10k_crowd_bench(budget: AiBudgetConfig) -> AiCrowdBenchEnv {
+fn setup_ai_crowd_bench(budget: AiBudgetConfig, agent_count: u32) -> AiCrowdBenchEnv {
     let boxes = build_static_scene_boxes();
     let mut scene = StaticScene::from_default_boxes(&boxes);
     let mut aosoa = AoSoAWorld::boxed_initialized();
@@ -512,7 +512,7 @@ fn setup_ai_10k_crowd_bench(budget: AiBudgetConfig) -> AiCrowdBenchEnv {
     );
     ai.factions.mark_targetable(0, 0, true, 1.0);
 
-    for i in 100..10_100u32 {
+    for i in 100..(100 + agent_count) {
         let local = i - 100;
         let angle = (local as f32) * 2.399_963_1;
         let r = 8.0 + ((local % 80) as f32) * 0.75;
@@ -567,7 +567,7 @@ fn bench_ai_gate_04(c: &mut Criterion) {
             mut nav,
             mut ai,
             mut events,
-        } = setup_ai_10k_crowd_bench(mobile_10k);
+        } = setup_ai_crowd_bench(mobile_10k, 10_000);
         let mut tick = 0u32;
         group.bench_function("ai_step_10k_crowd_mobile", |b| {
             b.iter(|| {
@@ -612,9 +612,54 @@ fn bench_ai_gate_04(c: &mut Criterion) {
             mut nav,
             mut ai,
             mut events,
-        } = setup_ai_10k_crowd_bench(AiBudgetConfig::ultra());
+        } = setup_ai_crowd_bench(AiBudgetConfig::ultra(), 10_000);
         let mut tick = 0u32;
         group.bench_function("ai_step_10k_crowd_ultra", |b| {
+            b.iter(|| {
+                arena.reset();
+                events.header.count = 0;
+                nav.step_tick_with_budget(
+                    &mut scene,
+                    &mut aosoa,
+                    &mut arena,
+                    tick,
+                    1.0 / 60.0,
+                    true,
+                    Some([0.0, 0.0]),
+                    ai.budget.nav_slice_cells,
+                    ai.budget.avoid_max_near,
+                    ai.budget.avoid_k_cand,
+                );
+                ai.step_tick(
+                    &scene,
+                    Some(&mut nav),
+                    &mut aosoa,
+                    &mut arena,
+                    None,
+                    &mut events,
+                    [0.0, 1.0, 0.0],
+                    1.0 / 60.0,
+                    tick,
+                    tick,
+                );
+                tick = tick.wrapping_add(1);
+                black_box(ai.stats().thinks_this_tick)
+            });
+        });
+    }
+
+    // 2b. 50k Crowd under Ultra budget
+    {
+        let AiCrowdBenchEnv {
+            mut scene,
+            mut aosoa,
+            mut arena,
+            mut nav,
+            mut ai,
+            mut events,
+        } = setup_ai_crowd_bench(AiBudgetConfig::ultra(), 50_000);
+        let mut tick = 0u32;
+        group.bench_function("ai_step_50k_crowd_ultra", |b| {
             b.iter(|| {
                 arena.reset();
                 events.header.count = 0;

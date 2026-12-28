@@ -324,10 +324,12 @@ impl AttackTokenPool {
             return;
         }
         let a = agent_idx as u16;
+        let mut rem = self.active_target_slots;
         for slot_idx in 0..AI_MAX_TOKEN_TARGETS {
             if self.slots[slot_idx].target_idx == u32::MAX {
                 continue;
             }
+            rem -= 1;
             let slot = &mut self.slots[slot_idx];
             let mut changed = false;
             for h in &mut slot.holders {
@@ -342,6 +344,9 @@ impl AttackTokenPool {
             }
             if changed {
                 self.free_slot_if_empty(slot_idx);
+            }
+            if rem == 0 {
+                break;
             }
         }
     }
@@ -366,10 +371,12 @@ impl AttackTokenPool {
         if self.active_target_slots == 0 {
             return;
         }
+        let mut rem = self.active_target_slots;
         for slot_idx in 0..AI_MAX_TOKEN_TARGETS {
             if self.slots[slot_idx].target_idx == u32::MAX {
                 continue;
             }
+            rem -= 1;
             let slot = &mut self.slots[slot_idx];
             let mut freed_any = false;
             for h in &mut slot.holders {
@@ -388,6 +395,9 @@ impl AttackTokenPool {
             }
             if freed_any && self.slots[slot_idx].holder_count == 0 {
                 self.free_slot_if_empty(slot_idx);
+            }
+            if rem == 0 {
+                break;
             }
         }
     }
@@ -628,9 +638,10 @@ impl<'a> TargetIndex<'a> {
         let win_ox = cx_mid - half_span;
         let win_oz = cz_mid - half_span;
 
-        scratch.fill(0);
         let (counts, rest) = scratch.split_at_mut(TARGET_HASH_CELLS);
         let (cell_start, sorted_ids_full) = rest.split_at_mut(TARGET_HASH_CELLS + 2);
+        counts.fill(0);
+        cell_start.fill(0);
         let sorted_ids = &mut sorted_ids_full[..total];
 
         let max_cell_i = (TARGET_HASH_SIDE as i32) - 1;

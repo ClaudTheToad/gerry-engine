@@ -25,14 +25,14 @@ use blackboard::{
     RICH_MEM_BT_INTERRUPTED,
 };
 use factions::{FactionRegistry, TargetIndex};
-use locomotion::step_locomotion;
+use locomotion::step_locomotion_with_hint;
 use perception::{
     resolve_handle_for_idx, resolve_live_idx, step_noise_events, step_vision_and_memory, NoiseEvent,
     PerceptionState,
 };
 use scheduler::{
-    emit_debug_draw, record_budget_deferral, required_sched_scratch_u16, schedule_agents_in_slice,
-    AiScheduler,
+    emit_debug_draw, record_budget_deferral, required_sched_scratch_u16,
+    schedule_agents_single_pass, AiScheduler,
 };
 use tactical::{TacticalQueryRequest, TacticalWorld};
 
@@ -525,17 +525,19 @@ impl AiWorld {
 
         // 1. Token TTL expiration + tactical influence propagation & bounds sync
         self.factions.tokens.step_timeouts();
-        if let Some(ref n) = nav {
-            let span = (n.grid.desc.w as f32 * n.grid.desc.cell_m)
-                .max(n.grid.desc.h as f32 * n.grid.desc.cell_m);
+        if self.rich.used_count() > 0 || self.tactical.query_count > 0 {
+            if let Some(ref n) = nav {
+                let span = (n.grid.desc.w as f32 * n.grid.desc.cell_m)
+                    .max(n.grid.desc.h as f32 * n.grid.desc.cell_m);
+                self.tactical
+                    .influence
+                    .sync_bounds(n.grid.desc.origin, span);
+            }
             self.tactical
                 .influence
-                .sync_bounds(n.grid.desc.origin, span);
+                .stamp_entities_sample(&self.factions, &self.hot, aosoa, use_xy);
+            self.tactical.influence.step_sliced_propagation();
         }
-        self.tactical
-            .influence
-            .stamp_entities_sample(&self.factions, &self.hot, aosoa, use_xy);
-        self.tactical.influence.step_sliced_propagation();
 
         // 2. Resumable A* / Theta* pathfinding up to `astar_expansions_per_tick`
         let astar_expanded = if let Some(ref n) = nav {
@@ -550,29 +552,44 @@ impl AiWorld {
             0
         };
 
-        // 3. Zero-alloc Target Index + LOD & phase scheduling inside one disjoint arena slice
+        // 3. Zero-alloc LOD & phase scheduling + Target Index inside disjoint arena slices
         let sched_u16 = required_sched_scratch_u16(&self.factions, &self.budget);
-        let target_u16 = TargetIndex::required_scratch_u16(&self.factions);
         let think_count: u32;
         let lod_counts: [u32; 4];
         let deferred_count: u32;
+        let mut has_context_orca = false;
         let mut los_rays_used = 0u32;
 
-        {
+        if sched_u16 > 0 {
             let think_mark = arena.mark();
-            let total_u16 = sched_u16 + target_u16;
-            let (thinks, lods, def_cnt) = if let Some(scratch) =
-                arena.alloc_slice_fill::<u16>(total_u16, 0)
-            {
-                let (sched_buf, target_buf) = scratch.split_at_mut(sched_u16);
-                let target_index = TargetIndex::build_in_slice(
-                    target_buf,
-                    &self.factions,
-                    aosoa,
-                    scene.ground_axes(),
-                );
-                let sched = schedule_agents_in_slice(
-                    sched_buf,
+            let target_u16 = if !self.factions.mask_targetable.is_empty() {
+                TargetIndex::required_scratch_u16(&self.factions)
+            } else {
+                0
+            };
+            let need_before = !self
+                .scheduler
+                .think_rover
+                .is_multiple_of(WORLD_MAX_ENTITIES as u32);
+            let temp_cap = if need_before {
+                sched_u16 * 3
+            } else {
+                sched_u16
+            };
+            let total_u16 = sched_u16 + temp_cap.max(target_u16);
+            let avail_u16 = arena.capacity_bytes().saturating_sub(arena.used_bytes() + 64) / 2;
+            let alloc_u16 = if total_u16 <= avail_u16 {
+                total_u16
+            } else {
+                sched_u16 + target_u16
+            };
+            let scratch_opt = arena.alloc_uninit_slice::<u16>(alloc_u16);
+
+            let (thinks, lods, def_cnt, ctx_orca) = if let Some(scratch_raw) = scratch_opt {
+                let (sched_raw, tail_raw) = scratch_raw.split_at_mut(sched_u16);
+                let sched = schedule_agents_single_pass(
+                    sched_raw,
+                    tail_raw,
                     &self.factions,
                     aosoa,
                     &mut self.hot,
@@ -583,6 +600,29 @@ impl AiWorld {
                     use_xy,
                     &mut self.scheduler.think_rover,
                 );
+                let think_batch = sched.think_batch;
+                let lods = sched.lod_counts;
+                let def_cnt = sched.deferred_count;
+                let ctx_orca = sched.has_context_orca;
+
+                let target_index = if target_u16 > 0 && !think_batch.is_empty() && tail_raw.len() >= target_u16 {
+                    // SAFETY: `TargetIndex::build_in_slice` initializes `counts`/`cell_start` or `ids`.
+                    let target_buf = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            tail_raw.as_mut_ptr() as *mut u16,
+                            target_u16,
+                        )
+                    };
+                    TargetIndex::build_in_slice(
+                        target_buf,
+                        &self.factions,
+                        aosoa,
+                        scene.ground_axes(),
+                    )
+                } else {
+                    TargetIndex::Empty
+                };
+
                 let flight_ring = &mut self.scheduler;
 
                 // 4. Noise processing + 3-stage sight perception + memory decay
@@ -603,7 +643,7 @@ impl AiWorld {
 
                 step_vision_and_memory(
                     &mut self.perception,
-                    sched.think_batch,
+                    think_batch,
                     scene,
                     aosoa,
                     entities,
@@ -636,7 +676,7 @@ impl AiWorld {
 
                 // 6. Brain evaluation (`CROWD_FSM`, `FSM`, `UTILITY`, `BEHAVIOR_TREE`)
                 brain::step_brains(
-                    sched.think_batch,
+                    think_batch,
                     aosoa,
                     entities,
                     &mut self.hot,
@@ -652,23 +692,25 @@ impl AiWorld {
                     |rec| flight_ring.push_flight(rec),
                 );
 
-                (
-                    sched.think_batch.len() as u32,
-                    sched.lod_counts,
-                    sched.deferred_count,
-                )
+                (think_batch.len() as u32, lods, def_cnt, ctx_orca)
             } else {
-                (0, [0; 4], 0)
+                (0, [0; 4], 0, false)
             };
             arena.rewind(think_mark);
             think_count = thinks;
             lod_counts = lods;
             deferred_count = def_cnt;
+            has_context_orca = ctx_orca;
+        } else {
+            self.perception.last_noise_events_processed = 0;
+            think_count = 0;
+            lod_counts = [0; 4];
+            deferred_count = 0;
         }
         self.perception.last_los_rays_cast = los_rays_used;
 
-        // 7. Locomotion (16-slot Context Steering + ORCA-lite + Nav/A* + kinematic wall-slide)
-        step_locomotion(
+        // 7. Locomotion (Context Steering + ORCA-lite for FULL/REDUCED, SIMD Chunk4 for CROWD)
+        step_locomotion_with_hint(
             &self.factions,
             aosoa,
             arena,
@@ -684,6 +726,7 @@ impl AiWorld {
             tick,
             use_xy,
             self.auto_integrate_positions,
+            Some(has_context_orca),
         );
 
         // Keep unused mut ref happy when NavWorld isn't mutated directly here

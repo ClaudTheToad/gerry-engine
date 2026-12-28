@@ -289,7 +289,8 @@ pub fn step_brains<F: FnMut(AiFlightRecord)>(
         if a_idx >= WORLD_MAX_ENTITIES {
             continue;
         }
-        let max_hp = ctx.defs.get(ctx.hot.archetype[a_idx]).max_hp;
+        let arch_id = ctx.hot.archetype[a_idx];
+        let max_hp = ctx.defs.get(arch_id).max_hp;
         if ctx.hot.hp[a_idx] <= 0.0 || ctx.hot.state[a_idx] == AI_STATE_DEAD {
             if ctx.hot.state[a_idx] != AI_STATE_DEAD {
                 ctx.transition_state(agent_idx, AI_STATE_DEAD);
@@ -299,18 +300,20 @@ pub fn step_brains<F: FnMut(AiFlightRecord)>(
         }
 
         // Tick down attack & tactical cooldowns
-        let period = ctx.budget.lod_period_ticks[(ctx.hot.lod_tier(a_idx) as usize).min(3)].max(1)
-            as u16;
+        let period = ctx.budget.lod_period_ticks[ctx.hot.lod_tier(a_idx) as usize].max(1) as u16;
         ctx.hot.state_timer[a_idx] = ctx.hot.state_timer[a_idx].saturating_add(period);
         ctx.hot.attack_cd[a_idx] = ctx.hot.attack_cd[a_idx].saturating_sub(period);
-        if let Some(r) = ctx.rich.get_mut(ctx.hot.rich_slot[a_idx]) {
-            r.tactical_cooldown = r.tactical_cooldown.saturating_sub(period);
-            r.utility_momentum_ticks = r.utility_momentum_ticks.saturating_sub(period);
+        let rslot = ctx.hot.rich_slot[a_idx];
+        if rslot != NO_RICH_SLOT {
+            if let Some(r) = ctx.rich.get_mut(rslot) {
+                r.tactical_cooldown = r.tactical_cooldown.saturating_sub(period);
+                r.utility_momentum_ticks = r.utility_momentum_ticks.saturating_sub(period);
+            }
         }
 
         match ctx.hot.brain_kind(a_idx) {
             AI_BRAIN_NONE => {}
-            AI_BRAIN_CROWD_FSM => ctx.eval_crowd_fsm(agent_idx, max_hp),
+            AI_BRAIN_CROWD_FSM => ctx.eval_crowd_fsm(agent_idx, arch_id, max_hp),
             AI_BRAIN_FSM => ctx.eval_rich_fsm(agent_idx, max_hp),
             AI_BRAIN_UTILITY => ctx.eval_utility_ai(agent_idx, max_hp),
             AI_BRAIN_BEHAVIOR_TREE => ctx.eval_behavior_tree(agent_idx, max_hp),
@@ -443,29 +446,38 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
         true
     }
 
-    fn eval_crowd_fsm(&mut self, agent_idx: u32, max_hp: f32) {
+    fn eval_crowd_fsm(&mut self, agent_idx: u32, arch_id: u8, max_hp: f32) {
         let idx = agent_idx as usize;
-        let def = *self.defs.get(self.hot.archetype[idx]);
-        let a_pos = self.aosoa.entity_position(agent_idx);
+        let (flags, attack_range) = {
+            let d = self.defs.get(arch_id);
+            (d.flags, d.attack_range)
+        };
         let low_hp =
-            (def.flags & ARCHETYPE_FLAG_CAN_FLEE) != 0 && self.hot.hp[idx] < max_hp * 0.2;
+            (flags & ARCHETYPE_FLAG_CAN_FLEE) != 0 && self.hot.hp[idx] < max_hp * 0.2;
 
-        if low_hp && self.hot.target_handle[idx] != GAME_NONE_ENTITY {
+        let target_h = self.hot.target_handle[idx];
+        if low_hp && target_h != GAME_NONE_ENTITY {
             self.transition_state(agent_idx, AI_STATE_FLEE);
             return;
         }
 
-        if let Some(ti) = resolve_live_idx(self.hot.target_handle[idx], self.entities, self.aosoa) {
+        if let Some(ti) = resolve_live_idx(target_h, self.entities, self.aosoa) {
+            let a_pos = self.aosoa.entity_position(agent_idx);
             let t_pos = self.aosoa.entity_position(ti);
             let d2 = self.dist_to_pos_sq(a_pos, t_pos);
-            if d2 <= def.attack_range * def.attack_range {
+            if d2 <= attack_range * attack_range {
                 self.transition_state(agent_idx, AI_STATE_ATTACK);
+                let def = *self.defs.get(arch_id);
                 let _ = self.try_fire_attack(agent_idx, ti, a_pos, &def);
             } else {
                 self.transition_state(agent_idx, AI_STATE_CHASE);
             }
         } else {
-            self.factions.tokens.release_all_for_agent(agent_idx);
+            if (self.hot.flags[idx] & AI_AGENT_FLAG_USES_ATTACK_TOKENS) != 0
+                && self.factions.tokens.active_target_slots > 0
+            {
+                self.factions.tokens.release_all_for_agent(agent_idx);
+            }
             if self.hot.nav_slot(idx).is_some() {
                 self.transition_state(agent_idx, AI_STATE_PATROL);
             } else {
@@ -576,7 +588,7 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
         let a_pos = self.aosoa.entity_position(agent_idx);
         let rslot = self.hot.rich_slot[idx];
         let Some(rich_copy) = self.rich.get(rslot).copied() else {
-            self.eval_crowd_fsm(agent_idx, max_hp);
+            self.eval_crowd_fsm(agent_idx, self.hot.archetype[idx], max_hp);
             return;
         };
 
@@ -732,7 +744,7 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
         let a_pos = self.aosoa.entity_position(agent_idx);
         let rslot = self.hot.rich_slot[idx];
         let Some(mut r) = self.rich.get(rslot).copied() else {
-            self.eval_crowd_fsm(agent_idx, max_hp);
+            self.eval_crowd_fsm(agent_idx, self.hot.archetype[idx], max_hp);
             return;
         };
 
