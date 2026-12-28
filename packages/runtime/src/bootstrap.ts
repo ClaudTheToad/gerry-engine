@@ -4,12 +4,12 @@ import {
   GERRY_ABI_VERSION,
   supportsWasmRelaxedSimd,
 } from '@gerry-engine/abi';
-import {
+import type {
+  AudioCommandTransport,
   AudioEngineHost,
   AudioSampleFormat,
   SabSpscAudioTransport,
-  type AudioCommandTransport,
-  type TransferableMessagePortLike,
+  TransferableMessagePortLike,
   TransferablePoolAudioTransport,
 } from '@gerry-engine/audio-host';
 import {
@@ -249,10 +249,16 @@ interface SilentFallbackAudioResources {
   close(): void;
 }
 
-function createSilentFallbackAudioTransport(useSab: boolean): SilentFallbackAudioResources {
+function createSilentFallbackAudioTransport(
+  useSab: boolean,
+  audioHostMod: {
+    readonly SabSpscAudioTransport: typeof SabSpscAudioTransport;
+    readonly TransferablePoolAudioTransport: typeof TransferablePoolAudioTransport;
+  },
+): SilentFallbackAudioResources {
   if (useSab && typeof SharedArrayBuffer !== 'undefined') {
     return {
-      transport: new SabSpscAudioTransport(),
+      transport: new audioHostMod.SabSpscAudioTransport(),
       close() {},
     };
   }
@@ -263,7 +269,7 @@ function createSilentFallbackAudioTransport(useSab: boolean): SilentFallbackAudi
     }
   };
   return {
-    transport: new TransferablePoolAudioTransport(
+    transport: new audioHostMod.TransferablePoolAudioTransport(
       ch.port1 as unknown as TransferableMessagePortLike,
     ),
     close() {
@@ -399,6 +405,7 @@ async function uploadGabEntryToAudioHost(
   req: EngineAudioUploadRequest,
   bytes: Uint8Array,
   fallbackSampleRateHz: number,
+  sampleFormat: typeof AudioSampleFormat,
 ): Promise<void> {
   if (bytes.byteLength < GAB_HEADER_LEN) {
     throw new RangeError(`Invalid .gab container (${bytes.byteLength} B)`);
@@ -422,7 +429,7 @@ async function uploadGabEntryToAudioHost(
   const format = dv.getUint16(off + 34, true);
   const payload = bytes.subarray(dataOffset, dataOffset + dataByteLength);
 
-  if (format === AudioSampleFormat.ImaAdpcm) {
+  if (format === sampleFormat.ImaAdpcm) {
     await host.uploader.uploadImaAdpcmAsset({
       assetId: req.assetId,
       adpcmBlocks: payload,
@@ -433,7 +440,7 @@ async function uploadGabEntryToAudioHost(
       loopEndFrame,
       timeoutMs: req.timeoutMs,
     });
-  } else if (format === AudioSampleFormat.PcmI16) {
+  } else if (format === sampleFormat.PcmI16) {
     const ab = toExactArrayBuffer(payload);
     await host.uploader.uploadPcmAsset({
       assetId: req.assetId,
@@ -474,7 +481,7 @@ export async function bootstrapEngine(
   const quality = options.quality ?? 'competitive-120hz';
   const enablePostProcessing = options.enablePostProcessing ?? true;
   const enableHud = options.enableHud ?? true;
-  const initTimeoutMs = options.initTimeoutMs ?? 30_000;
+  const initTimeoutMs = options.initTimeoutMs ?? (forceWebGL ? 60_000 : 30_000);
 
   const reportRuntimeError = (err: Error): void => {
     if (options.onRuntimeError) {
@@ -504,12 +511,13 @@ export async function bootstrapEngine(
   let latestAiSnapshot: EngineAiSnapshot = { info: null, stats: null, flightRecords: [] };
   let latestMetrics: EngineRuntimeMetrics | null = null;
 
-  // 1. Initialize AudioEngineHost (`AudioContext` + `#![no_std]` `AudioWorkletNode`) on Main Thread
+  // 1. Lazily load `@gerry-engine/audio-host` and initialize `AudioEngineHost` off the critical entry parse path
+  const audioHostMod = await import('@gerry-engine/audio-host');
   let audioHost: AudioEngineHost | null = null;
   let silentAudioFallback: SilentFallbackAudioResources | null = null;
   let audioTransport: AudioCommandTransport;
   try {
-    audioHost = await AudioEngineHost.create({
+    audioHost = await audioHostMod.AudioEngineHost.create({
       wasmUrlOrSource: `${wasmBaseUrl}/gerry_audio_dsp.wasm`,
       sampleRate: 48_000,
       latencyHint: 'interactive',
@@ -522,7 +530,7 @@ export async function bootstrapEngine(
       '[Gerry Engine] AudioEngineHost initialization failed; continuing with silent audio transport:',
       err,
     );
-    silentAudioFallback = createSilentFallbackAudioTransport(useModeA);
+    silentAudioFallback = createSilentFallbackAudioTransport(useModeA, audioHostMod);
     audioTransport = silentAudioFallback.transport;
   }
 
@@ -552,7 +560,13 @@ export async function bootstrapEngine(
           u8[2] === 0x42 &&
           u8[3] === 0x31
         ) {
-          await uploadGabEntryToAudioHost(audioHost, req, u8, audioSampleRateHz);
+          await uploadGabEntryToAudioHost(
+            audioHost,
+            req,
+            u8,
+            audioSampleRateHz,
+            audioHostMod.AudioSampleFormat,
+          );
         } else {
           if (typeof audioHost.context?.decodeAudioData !== 'function') {
             throw new Error(
@@ -1250,7 +1264,7 @@ export async function bootstrapEngine(
       // Transfer exclusive SPSC SAB producer ownership to `engine.worker.ts` BEFORE posting `INIT`,
       // so Main Thread AudioContext resume/statechange can never race writes to SAB `head`.
       audioHost?.detachSabProducer();
-      if (audioTransport instanceof SabSpscAudioTransport) {
+      if (audioTransport instanceof audioHostMod.SabSpscAudioTransport) {
         audioTransport.detachProducer();
       }
       worker.postMessage(initMsg, [offscreen]);

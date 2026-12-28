@@ -45,7 +45,6 @@ import {
   resolveAiBudgetPreset,
 } from '@gerry-engine/runtime';
 import type { GameCommandRingEncoder } from './commands';
-import { NONE_ENTITY } from './manifest';
 import type {
   AiAgentOptions,
   AiArchetypeDefSpec,
@@ -58,6 +57,7 @@ import type {
 } from './types';
 import type { WasmMemoryViews } from './views';
 
+const NONE_ENTITY = GAME_NONE_ENTITY as Entity;
 const GAMEPLAY_NAV_STAMP_NAMESPACE = 0xa000_0000;
 
 /**

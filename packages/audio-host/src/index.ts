@@ -23,22 +23,12 @@ import {
   DSP_ABI_VERSION,
 } from './abi.generated';
 import {
-  type BrowserAudioGate04Options,
-  type BrowserAudioGate04Result,
-  runBrowserAudioWorkletGate04,
-} from './gate-0-4-browser';
-import {
   AudioBusId,
   AudioPacketScratchEncoder,
   AudioParamId,
   AudioSampleFormat,
   BuiltinProceduralAssetId,
   type CommitAssetParams,
-  type PlayVoiceParams,
-  type SetParamParams,
-  type UpdateVoiceSpatialParams,
-} from './packets';
-import {
   DEFAULT_SLAB_CAPACITY_BYTES,
   DEFAULT_UPLOAD_TIMEOUT_MS,
   DEFAULT_USER_SLAB_START_OFFSET,
@@ -48,11 +38,15 @@ import {
   MAX_USER_ASSET_ID,
   MIN_ASSET_SAMPLE_RATE_HZ,
   MIN_USER_ASSET_ID,
+  type PlayVoiceParams,
+  type SetParamParams,
+  type UpdateVoiceSpatialParams,
+} from './packets';
+import {
   PcmBankUploader,
   type SlabAllocatorStats,
   type SlabFreeBlock,
   type UploadedAudioBankHandle,
-  supportsWebCodecsOpusDecoder,
 } from './pcm-uploader';
 import {
   type AudioCommandTransport,
@@ -557,6 +551,16 @@ export class AudioEngineHost {
 }
 
 export {
+  PcmBankUploader,
+  supportsWebCodecsOpusDecoder,
+} from './pcm-uploader';
+export {
+  runBrowserAudioWorkletGate04,
+  type BrowserAudioGate04Options,
+  type BrowserAudioGate04Result,
+} from './gate-0-4-browser';
+
+export {
   AUDIO_BUS_COUNT,
   AUDIO_BUS_MASTER,
   AUDIO_PARAM_BUS_LPF_AMBIENCE,
@@ -605,7 +609,6 @@ export {
   PCM_CHUNK_TOKEN_OFFSET_WORDS,
   PCM_CHUNK_TOTAL_BYTES,
   PCM_CHUNK_TRANSFER_MAGIC,
-  PcmBankUploader,
   SabSpscAudioTransport,
   TransferablePoolAudioTransport,
   compileAudioDspModule,
@@ -619,9 +622,7 @@ export {
   readSabAudioTelemetry,
   readSabVoiceEndedRange,
   resolveDefaultAudioWasmUrl,
-  runBrowserAudioWorkletGate04,
   setSabHostSuspendedFlag,
-  supportsWebCodecsOpusDecoder,
   u32BitsToF32,
   validateAudioSpscRingSab,
   type AudioCommandTransport,
@@ -629,8 +630,6 @@ export {
   type AudioDspWasmExports,
   type AudioDspWasmSource,
   type AudioTelemetrySnapshot,
-  type BrowserAudioGate04Options,
-  type BrowserAudioGate04Result,
   type CommitAssetParams,
   type CompiledAudioDspSource,
   type PlayVoiceParams,

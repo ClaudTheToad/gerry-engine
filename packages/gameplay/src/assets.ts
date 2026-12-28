@@ -121,8 +121,9 @@ export async function fetchImageTexture(
 }
 
 /**
- * Wraps raw `.f16z` (Zstd-compressed `512x256` RGBA16F equirectangular) bytes in a 104-byte
- * Khronos KTX2 v2.0 container so `loadVatKtx2DataTexture` decompresses it with `ZSTDDecoder` cleanly.
+ * Wraps raw `.f16z` (Zstd-compressed `512x256` RGBA16F equirectangular) bytes in a 148-byte
+ * Khronos KTX2 v2.0 container (including a 44-byte Khronos DFD required by `ktx-parse`)
+ * so `loadVatKtx2DataTexture` decompresses it cleanly.
  */
 function wrapF16zAsKtx2(
   compressedBytes: Uint8Array,
@@ -130,7 +131,9 @@ function wrapF16zAsKtx2(
   height = 256,
 ): Uint8Array {
   const headerAndLevelBytes = 104;
-  const ktx2 = new Uint8Array(headerAndLevelBytes + compressedBytes.byteLength);
+  const dfdBytes = 44;
+  const dataOffset = headerAndLevelBytes + dfdBytes;
+  const ktx2 = new Uint8Array(dataOffset + compressedBytes.byteLength);
   ktx2.set(KTX2_IDENTIFIER, 0);
   const dv = new DataView(ktx2.buffer);
   dv.setUint32(12, VK_FORMAT_R16G16B16A16_SFLOAT, true);
@@ -142,10 +145,24 @@ function wrapF16zAsKtx2(
   dv.setUint32(36, 1, true);
   dv.setUint32(40, 1, true);
   dv.setUint32(44, Ktx2Supercompression.Zstandard, true);
-  dv.setBigUint64(80, BigInt(headerAndLevelBytes), true);
+  dv.setUint32(48, headerAndLevelBytes, true);
+  dv.setUint32(52, dfdBytes, true);
+  dv.setBigUint64(80, BigInt(dataOffset), true);
   dv.setBigUint64(88, BigInt(compressedBytes.byteLength), true);
   dv.setBigUint64(96, BigInt(width * height * 4 * 2), true);
-  ktx2.set(compressedBytes, headerAndLevelBytes);
+
+  // Minimal Khronos DFD block required by ktx-parse (`dfdTotalSize=44, descriptorBlockSize=40`)
+  dv.setUint32(headerAndLevelBytes + 0, dfdBytes, true);
+  dv.setUint16(headerAndLevelBytes + 4, 0, true);
+  dv.setUint16(headerAndLevelBytes + 6, 0, true);
+  dv.setUint16(headerAndLevelBytes + 8, 2, true);
+  dv.setUint16(headerAndLevelBytes + 10, 40, true);
+  dv.setUint8(headerAndLevelBytes + 12, 1); // KHR_DF_MODEL_RGBSDA
+  dv.setUint8(headerAndLevelBytes + 13, 1); // BT709
+  dv.setUint8(headerAndLevelBytes + 14, 1); // LINEAR
+  dv.setUint8(headerAndLevelBytes + 20, 8); // bytesPlane[0] = 8 bytes (RGBA16F)
+
+  ktx2.set(compressedBytes, dataOffset);
   return ktx2;
 }
 

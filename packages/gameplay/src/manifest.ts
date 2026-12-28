@@ -3,11 +3,12 @@ import {
   GAME_NONE_ENTITY,
   GAME_UI_SLOTS,
 } from '@gerry-engine/abi';
-import { MIN_USER_ASSET_ID } from '@gerry-engine/audio-host';
 import {
   CUSTOM_ACTION_MIN_BIT,
   type KeybindRegistry,
 } from '@gerry-engine/platform-input';
+
+const MIN_USER_ASSET_ID = 8;
 import type {
   ActionId,
   BehaviorFactory,

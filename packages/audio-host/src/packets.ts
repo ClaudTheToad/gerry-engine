@@ -11,6 +11,16 @@ import {
 
 export { AudioBusId, AudioParamId, AudioSampleFormat };
 
+export const DEFAULT_USER_SLAB_START_OFFSET = 4_718_592; // 4.5 MiB fallback before DSP_READY (safe up to 192 kHz)
+export const DEFAULT_SLAB_CAPACITY_BYTES = 56 * 1024 * 1024; // 56.0 MiB static sample slab
+export const DEFAULT_UPLOAD_TIMEOUT_MS = 10_000 as const;
+export const MIN_USER_ASSET_ID = 8 as const;
+export const MAX_USER_ASSET_ID = 511 as const;
+export const MIN_ASSET_SAMPLE_RATE_HZ = 8_000 as const;
+export const MAX_ASSET_SAMPLE_RATE_HZ = 192_000 as const;
+export const IMA_ADPCM_BLOCK_FRAMES_CONST = 64 as const;
+export const IMA_ADPCM_BLOCK_BYTES_CONST = 36 as const;
+
 export const BuiltinProceduralAssetId = {
   RifleShot: 0,
   RicochetImpact: 1,

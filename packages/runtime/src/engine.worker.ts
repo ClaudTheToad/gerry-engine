@@ -1,6 +1,4 @@
-import { SabSpscAudioTransport } from '@gerry-engine/audio-host';
-import { SabAtomicInputTransport } from '@gerry-engine/platform-input';
-import { EngineRuntimeCore } from './runtime-core';
+import type { EngineRuntimeCore } from './runtime-core';
 import type {
   EngineGameHost,
   WorkerIncomingMessage,
@@ -90,9 +88,19 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             await core.dispose();
             core = null;
           }
+          const [
+            { SabAtomicInputTransport },
+            { SabSpscAudioTransport },
+            { EngineRuntimeCore },
+            gameHost,
+          ] = await Promise.all([
+            import('@gerry-engine/platform-input'),
+            import('@gerry-engine/audio-host'),
+            import('./runtime-core'),
+            hooks?.createGameHost ? Promise.resolve(hooks.createGameHost()) : Promise.resolve(undefined),
+          ]);
           const inputTransport = new SabAtomicInputTransport(msg.inputSab);
           const audioTransport = new SabSpscAudioTransport(msg.audioRingSab ?? undefined);
-          const gameHost = hooks?.createGameHost ? await hooks.createGameHost() : undefined;
 
           const nextCore = new EngineRuntimeCore({
             canvas: msg.canvas,

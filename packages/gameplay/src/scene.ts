@@ -249,7 +249,7 @@ export class GameplayScene implements SceneFacade {
     return matched;
   }
 
-  public setGroup(nameOrId: string | number, enabled: boolean, gain = 1): boolean {
+  public setGroup(nameOrId: string | number, enabled: boolean, gain = enabled ? 1 : 0): boolean {
     const groupId =
       typeof nameOrId === 'number'
         ? nameOrId & 0xffff
