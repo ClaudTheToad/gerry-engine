@@ -3842,4 +3842,88 @@ mod tests {
             );
         }
     }
+
+    #[cfg(feature = "c-abi")]
+    #[test]
+    fn graceful_stop_across_streaming_eof_triggers_zero_false_underruns() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        dsp_init(48_000.0);
+        let telem = unsafe { &*dsp_telemetry_ptr() };
+
+        // Commit a short 256-frame streaming asset (`stream_slot = 1`, 48 kHz mono F32)
+        let enc_stream1: u16 = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (1 << 8);
+        let off = dsp_user_slab_offset();
+        let frames = 256u32;
+        unsafe {
+            let p = core::slice::from_raw_parts_mut(
+                dsp_slab_ptr().add(off as usize) as *mut f32,
+                frames as usize,
+            );
+            p.fill(0.2);
+        }
+        assert_eq!(
+            dsp_commit_asset_direct(242, off, frames, 0, 0, 48_000, enc_stream1),
+            1
+        );
+
+        // 1. Play and immediately issue graceful StopVoice (`fade_samples = 384`, 8 ms) so it hits
+        //    chunk EOF while `batch.stopping[li] == true` -> MUST report 0 underruns!
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
+        inbox[0] = make_play_packet(
+            901,
+            242,
+            AUDIO_BUS_MUSIC,
+            2,
+            false,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let mut stop_pkt = AudioCommandPacket::nop();
+        stop_pkt.opcode = AUDIO_OP_STOP_VOICE;
+        stop_pkt.voice_id = 901;
+        stop_pkt.payload.voice.fade_samples_u16 = 384;
+        inbox[1] = stop_pkt;
+        dsp_process_quantum(2);
+        for _ in 0..4 {
+            dsp_process_quantum(0);
+        }
+        assert_eq!(
+            telem
+                .underrun_count
+                .load(core::sync::atomic::Ordering::Relaxed),
+            0,
+            "Graceful StopVoice crossfade reaching chunk EOF must never count as a streaming underrun"
+        );
+
+        // 2. Playing a non-stopping streaming chunk to starvation EOF still increments underrun_count
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+        inbox[0] = make_play_packet(
+            902,
+            242,
+            AUDIO_BUS_MUSIC,
+            2,
+            false,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        dsp_process_quantum(1);
+        for _ in 0..3 {
+            dsp_process_quantum(0);
+        }
+        assert_eq!(
+            telem
+                .underrun_count
+                .load(core::sync::atomic::Ordering::Relaxed),
+            1,
+            "Unstopped streaming chunk hitting EOF must still report genuine underrun"
+        );
+    }
 }

@@ -18,7 +18,7 @@ import {
   type OpusWorkerErrorReply,
   type OpusWorkerFlushedReply,
   type OpusWorkerInbound,
-} from './opus-decoder.worker';
+} from './opus-session';
 import { type PlayOptions, type VoiceEndReason } from './sources';
 
 export const STREAM_PING_PONG_HALF_BYTES = 256 * 1024; // 256 KiB per half (512 KiB ping-pong pair)
@@ -356,6 +356,9 @@ async function createGabChunkProducer(
       }
 
       const fetched = await adapter.readRange(byteCursor, byteCursor + bytesNeeded, signal);
+      if (signal?.aborted || fetched.byteLength === 0) {
+        return null;
+      }
       const copyLen = Math.min(bytesNeeded, fetched.byteLength, stagingBytes.byteLength);
       stagingBytes.set(fetched.subarray(0, copyLen), 0);
 
@@ -842,6 +845,8 @@ export class AudioStream {
   private unloaded = false;
   private slabFreed = false;
   private eofReached = false;
+  private endedResolved = false;
+  private stopReason: VoiceEndReason = 'stopped';
   private pitchRatio = 1;
 
   public readonly ended: Promise<VoiceEndReason>;
@@ -1047,17 +1052,25 @@ export class AudioStream {
       this.activeVoiceId = 0;
     }
 
-    if (this.activeVoicesPlaying === 0) {
-      this.releaseResources();
-      this.resolveEnded('stopped');
-    }
+    this.tryFinalizeCleanup(this.stopReason);
   }
 
   public unload(): void {
     if (this.unloaded) return;
     this.unloaded = true;
     this.stop();
-    this.bridge.onStreamDisposed(this);
+  }
+
+  private tryFinalizeCleanup(reason: VoiceEndReason): boolean {
+    if (this.activeVoicesPlaying > 0 || this.refillInFlight) {
+      return false;
+    }
+    this.releaseResources();
+    if (!this.endedResolved) {
+      this.endedResolved = true;
+      this.resolveEnded(reason);
+    }
+    return true;
   }
 
   private launchHalfVoice(half: 0 | 1, frames: number, fadeSamples: number): void {
@@ -1099,32 +1112,31 @@ export class AudioStream {
 
   private handleVoiceFinalized(endedVoiceId: number, reason: VoiceEndReason): void {
     this.activeVoicesPlaying = Math.max(0, this.activeVoicesPlaying - 1);
+    if (reason === 'disposed') {
+      this.stopReason = 'disposed';
+    }
+
+    if (this.stopped) {
+      this.tryFinalizeCleanup(this.stopReason);
+      return;
+    }
 
     if (endedVoiceId === this.activeVoiceId) {
       this.activeVoiceId = 0;
-      if (!this.stopped) {
-        if (this.stagedReady) {
-          this.executeCrossfadeHandoff();
-          return;
-        }
-        if (this.refillInFlight) {
-          this.waitingForStagedPlay = true;
-          return;
-        }
-        if (this.activeChunkIsFinal && !this.loop) {
-          this.eofReached = true;
-          this.producer.close();
-          this.releaseResources();
-          this.bridge.onStreamDisposed(this);
-          this.resolveEnded(reason);
-          return;
-        }
+      if (this.stagedReady) {
+        this.executeCrossfadeHandoff();
+        return;
       }
-    }
-
-    if (this.stopped && this.activeVoicesPlaying === 0) {
-      this.releaseResources();
-      this.resolveEnded(reason === 'disposed' ? 'disposed' : 'stopped');
+      if (this.refillInFlight) {
+        this.waitingForStagedPlay = true;
+        return;
+      }
+      if (!this.loop) {
+        this.eofReached = true;
+        this.producer.close();
+        this.tryFinalizeCleanup(reason);
+        return;
+      }
     }
   }
 
@@ -1133,7 +1145,17 @@ export class AudioStream {
     void this.uploadNextChunkToHalf(targetHalf)
       .then((loaded) => {
         this.refillInFlight = false;
-        if (this.stopped || !loaded) {
+        if (this.stopped) {
+          this.tryFinalizeCleanup(this.stopReason);
+          return;
+        }
+        if (!loaded) {
+          if (this.waitingForStagedPlay && this.activeVoiceId === 0) {
+            this.waitingForStagedPlay = false;
+            this.eofReached = true;
+            this.producer.close();
+            this.tryFinalizeCleanup('eof');
+          }
           return;
         }
         if (this.waitingForStagedPlay && this.activeVoiceId === 0) {
@@ -1142,6 +1164,16 @@ export class AudioStream {
       })
       .catch(() => {
         this.refillInFlight = false;
+        if (this.stopped) {
+          this.tryFinalizeCleanup(this.stopReason);
+          return;
+        }
+        if (this.waitingForStagedPlay && this.activeVoiceId === 0) {
+          this.waitingForStagedPlay = false;
+          this.eofReached = true;
+          this.producer.close();
+          this.tryFinalizeCleanup('eof');
+        }
       });
   }
 

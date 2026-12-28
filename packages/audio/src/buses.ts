@@ -39,6 +39,7 @@ export class AudioBuses {
   private readonly fadeDurationMs = new Float32Array(BUS_SLOT_COUNT);
   private readonly fadeExp = new Uint8Array(BUS_SLOT_COUNT);
 
+  private readonly lastSentEffectiveGains = new Float32Array(BUS_SLOT_COUNT).fill(1);
   private isMuted = false;
   private preMuteMasterGain = 1;
   private snapshotDbOffsets: Float32Array | null = null;
@@ -58,6 +59,22 @@ export class AudioBuses {
       return 0;
     }
     return this.computeEffectiveGain(id, this.gains[id]!);
+  }
+
+  public applySnapshotEffectiveGain(busIndex: number, effectiveGain: number): boolean {
+    if (busIndex < 0 || busIndex >= BUS_SLOT_COUNT) return false;
+    if (Math.abs(effectiveGain - this.lastSentEffectiveGains[busIndex]!) > 1e-5) {
+      this.lastSentEffectiveGains[busIndex] = effectiveGain;
+      this.transport.enqueuePacketWords(this.encoder.encodeSetBusGain(busIndex, effectiveGain));
+      return true;
+    }
+    return false;
+  }
+
+  private emitEffectiveGain(id: number, baseGain: number): void {
+    const effective = this.computeEffectiveGain(id, baseGain);
+    this.lastSentEffectiveGains[id] = effective;
+    this.transport.enqueuePacketWords(this.encoder.encodeSetBusGain(id, effective));
   }
 
   private computeEffectiveGain(id: number, baseGain: number): number {
@@ -95,8 +112,7 @@ export class AudioBuses {
     if (Math.abs(this.gains[id]! - clamped) > 1e-6) {
       this.gains[id] = clamped;
       this.dirty[id] = 1;
-      const words = this.encoder.encodeSetBusGain(id, this.computeEffectiveGain(id, clamped));
-      this.transport.enqueuePacketWords(words);
+      this.emitEffectiveGain(id, clamped);
       this.dirty[id] = 0;
     }
   }
@@ -128,6 +144,7 @@ export class AudioBuses {
     this.isMuted = true;
     this.fadeActive[AudioBusId.Master] = 0;
     this.gains[AudioBusId.Master] = 0;
+    this.lastSentEffectiveGains[AudioBusId.Master] = 0;
     const words = this.encoder.encodeSetBusGain(AudioBusId.Master, 0);
     this.transport.enqueuePacketWords(words);
   }
@@ -137,11 +154,7 @@ export class AudioBuses {
     this.isMuted = false;
     const restored = this.preMuteMasterGain;
     this.gains[AudioBusId.Master] = restored;
-    const words = this.encoder.encodeSetBusGain(
-      AudioBusId.Master,
-      this.computeEffectiveGain(AudioBusId.Master, restored),
-    );
-    this.transport.enqueuePacketWords(words);
+    this.emitEffectiveGain(AudioBusId.Master, restored);
   }
 
   public stepFades(dtSeconds: number): void {
@@ -178,8 +191,7 @@ export class AudioBuses {
         this.preMuteMasterGain = nextGain;
       }
       this.gains[id] = nextGain;
-      const words = this.encoder.encodeSetBusGain(id, this.computeEffectiveGain(id, nextGain));
-      this.transport.enqueuePacketWords(words);
+      this.emitEffectiveGain(id, nextGain);
     }
   }
 }

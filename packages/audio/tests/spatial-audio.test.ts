@@ -739,4 +739,137 @@ describe('@gerry-engine/audio — Facade, Buses, Zones, Doppler, Loader, Strings
     audio.unload(hfAsset);
     await audio.dispose();
   });
+
+  it('defers AudioStream freeSlab across in-flight background refills, resolves ended on refill failure, and keeps worker onmessage intact', async () => {
+    // 1. Importing @gerry-engine/audio inside a DedicatedWorkerGlobalScope-like environment must not overwrite globalThis.onmessage
+    const g = globalThis as Record<string, unknown>;
+    const origPost = g.postMessage;
+    const origOnMsg = g.onmessage;
+    const sentinelHandler = () => {};
+    cleanups.push(() => {
+      g.postMessage = origPost;
+      g.onmessage = origOnMsg;
+    });
+    g.postMessage = () => {};
+    g.onmessage = sentinelHandler;
+    await import(`../src/index?workerCheck=${Date.now()}`);
+    expect(g.onmessage).toBe(sentinelHandler);
+    g.postMessage = origPost;
+    g.onmessage = origOnMsg;
+
+    const { kernel } = installMockWebAudio('running');
+    const wasmBytes = new Uint8Array(readFileSync(FULL_WASM_PATH));
+    const audio = await createSpatialAudio({
+      profile: 'full',
+      wasmUrl: wasmBytes,
+      autoUnlock: false,
+    });
+
+    const gabBytes = buildMinimalGabBank('delayed_stream', 86_400); // 1.8 s
+    let resolveDelayedRead: ((bytes: Uint8Array) => void) | null = null;
+    let rejectDelayedRead: ((err: Error) => void) | null = null;
+    let readCalls = 0;
+
+    // 2. Custom range reader where Chunk 1 read hangs until manually resolved while stop() is called mid-refill
+    const streamDelayedStop = await audio.stream(
+      {
+        totalBytes: gabBytes.byteLength,
+        readRange(start, end) {
+          readCalls++;
+          const slice = gabBytes.subarray(start, end);
+          // Initial header probes + Chunk 0 resolve immediately; Chunk 1 range read hangs!
+          if (readCalls >= 3 && start > GAB_HEADER_BYTES + GAB_ENTRY_BYTES + 100) {
+            return new Promise<Uint8Array>((res) => {
+              resolveDelayedRead = () => res(slice);
+            });
+          }
+          return slice;
+        },
+      },
+      { bus: 'music', spatial3d: false, chunkFrames: 43_200 },
+    );
+
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    // Step once to enter < 1.0s watermark and trigger background refill (`refillInFlight === true`)
+    audio.update(0.05);
+    await flushMessages(2);
+    kernel.processQuantum(outL, outR);
+    await flushMessages(2);
+    expect(resolveDelayedRead).not.toBeNull();
+
+    // Stop mid-refill: must NOT throw "overlaps an in-flight upload" or free slab early!
+    expect(() => streamDelayedStop.stop(16)).not.toThrow();
+    await pumpAudioFrames(audio, kernel, outL, outR, 18);
+    expect(streamDelayedStop.isSlabFreed).toBe(false); // Still waiting for in-flight readRange/upload!
+
+    // Now unblock the delayed read -> cleanup finishes cleanly and resolves `ended`
+    resolveDelayedRead!(new Uint8Array(0));
+    await expect(streamDelayedStop.ended).resolves.toBe('stopped');
+    expect(streamDelayedStop.isSlabFreed).toBe(true);
+    expect(audio.host.uploader.getSlabStats().usedBytes).toBe(0);
+
+    // 3. Rejecting refill when Chunk 0 finishes (`waitingForStagedPlay && activeVoiceId === 0`) resolves ended & frees slab
+    let errCalls = 0;
+    const shortGab = buildMinimalGabBank('short_fail_stream', 43_200);
+    const streamErrorEof = await audio.stream(
+      {
+        totalBytes: shortGab.byteLength,
+        readRange(start, end) {
+          errCalls++;
+          if (errCalls >= 3 && start > GAB_HEADER_BYTES + GAB_ENTRY_BYTES + 100) {
+            return new Promise<Uint8Array>((_res, rej) => {
+              rejectDelayedRead = rej;
+            });
+          }
+          return shortGab.subarray(start, end);
+        },
+      },
+      { bus: 'music', spatial3d: false, chunkFrames: 2_400 }, // 50 ms chunk 0 so it ends quickly
+    );
+
+    audio.update(0.01);
+    await flushMessages(2);
+    // Drain the 50 ms Chunk 0 while Chunk 1 read is pending -> activeVoiceId becomes 0, waitingForStagedPlay = true
+    await pumpAudioFrames(audio, kernel, outL, outR, 36, 128 / 48_000);
+    expect(rejectDelayedRead).not.toBeNull();
+    rejectDelayedRead!(new Error('Simulated network failure'));
+    await expect(streamErrorEof.ended).resolves.toBe('eof');
+    expect(streamErrorEof.isSlabFreed).toBe(true);
+    expect(audio.host.uploader.getSlabStats().usedBytes).toBe(0);
+
+    // 4. MixSnapshotManager + external AudioBuses / ReverbZoneManager mutations must never get stuck on pop()
+    const sentPackets: number[] = [];
+    const origEnqueue = audio.host.transport.enqueuePacketWords.bind(audio.host.transport);
+    audio.host.transport.enqueuePacketWords = (words, off) => {
+      const w0 = words[off ?? 0]! >>> 0;
+      if ((w0 & 0xff) === 6) {
+        sentPackets.push((w0 >>> 8) & 0xff); // AudioBusId
+      }
+      return origEnqueue(words, off);
+    };
+
+    audio.snapshots.push(
+      'quiet',
+      { buses: { combat: { gainDb: -12 } }, reverb: { rt60Dc: 3.5 }, priority: 5 },
+      0,
+    );
+    audio.update(0.016);
+    sentPackets.length = 0;
+
+    // External bus & reverb changes while snapshot active
+    audio.buses.setGain('combat', 0.5);
+    audio.setReverb({ rt60Dc: 2.0 }, 0);
+    sentPackets.length = 0;
+
+    audio.snapshots.pop('quiet', 0);
+    audio.update(0.016);
+    // Pop MUST emit SetBusGain for Combat restoring true un-snapshot user gain (0.5) and restore reverb
+    expect(sentPackets).toContain(2); // AudioBusId.Combat
+    expect(audio.buses.getGain('combat')).toBeCloseTo(0.5, 4);
+    expect(audio.buses.getEffectiveGain('combat')).toBeCloseTo(0.5, 4);
+    expect(audio.reverbZones.currentConfig.rt60Dc).toBeCloseTo(2.0, 3);
+
+    await audio.dispose();
+  });
 });

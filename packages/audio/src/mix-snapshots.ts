@@ -83,9 +83,10 @@ function clamp(v: number, lo: number, hi: number): number {
 export class MixSnapshotManager {
   public readonly busDbOffsets = new Float32Array(BUS_SLOT_COUNT);
   private readonly busLpfHz = new Float32Array(AUDIO_BUS_COUNT).fill(OPEN_LPF_HZ);
-  private readonly lastSentBusGains = new Float32Array(BUS_SLOT_COUNT).fill(1);
   private readonly lastSentBusLpfHz = new Float32Array(AUDIO_BUS_COUNT).fill(OPEN_LPF_HZ);
-  private readonly lastSentReverb: ReverbConfig = { ...DEFAULT_REVERB_CONFIG };
+  private readonly lastSentFallbackGains = new Float32Array(BUS_SLOT_COUNT).fill(1);
+  private readonly lastSentFallbackReverb: ReverbConfig = { ...DEFAULT_REVERB_CONFIG };
+  private readonly reverbTargetScratch: ReverbConfig = { ...DEFAULT_REVERB_CONFIG };
 
   private readonly entries: ActiveSnapshotEntry[] = [];
   private readonly sortedScratch: ActiveSnapshotEntry[] = [];
@@ -97,13 +98,7 @@ export class MixSnapshotManager {
     private readonly transport: AudioCommandTransport,
     private readonly buses?: AudioBuses,
     private readonly reverbZones?: ReverbZoneManager,
-  ) {
-    if (buses) {
-      for (let i = 0; i < BUS_SLOT_COUNT; i++) {
-        this.lastSentBusGains[i] = buses.getGain(i);
-      }
-    }
-  }
+  ) {}
 
   public get count(): number {
     return this.entries.length;
@@ -321,8 +316,10 @@ export class MixSnapshotManager {
       const offsetDb = this.busDbOffsets[b]!;
       const effective =
         b === AUDIO_BUS_MASTER && isMuted ? 0 : clamp(base * dbToLinear(offsetDb), 0, 1);
-      if (Math.abs(effective - this.lastSentBusGains[b]!) > 1e-5) {
-        this.lastSentBusGains[b] = effective;
+      if (this.buses) {
+        this.buses.applySnapshotEffectiveGain(b, effective);
+      } else if (Math.abs(effective - this.lastSentFallbackGains[b]!) > 1e-5) {
+        this.lastSentFallbackGains[b] = effective;
         this.transport.enqueuePacketWords(this.encoder.encodeSetBusGain(b, effective));
       }
     }
@@ -388,55 +385,65 @@ export class MixSnapshotManager {
     }
 
     const revSmoothMs = dtMs > 0 ? Math.min(40, dtMs) : 0;
-    if (Math.abs(rt60Dc - this.lastSentReverb.rt60Dc) > 1e-3) {
-      this.lastSentReverb.rt60Dc = rt60Dc;
-      this.transport.enqueuePacketWords(
-        this.encoder.encodeSetParam({
-          paramId: AudioParamId.ReverbRt60Dc,
-          value: rt60Dc,
-          smoothMs: revSmoothMs,
-        }),
-      );
-    }
-    if (Math.abs(rt60Hf - this.lastSentReverb.rt60Hf) > 1e-3) {
-      this.lastSentReverb.rt60Hf = rt60Hf;
-      this.transport.enqueuePacketWords(
-        this.encoder.encodeSetParam({
-          paramId: AudioParamId.ReverbRt60Hf,
-          value: rt60Hf,
-          smoothMs: revSmoothMs,
-        }),
-      );
-    }
-    if (Math.abs(damping - this.lastSentReverb.damping) > 1e-3) {
-      this.lastSentReverb.damping = damping;
-      this.transport.enqueuePacketWords(
-        this.encoder.encodeSetParam({
-          paramId: AudioParamId.ReverbDamping,
-          value: damping,
-          smoothMs: revSmoothMs,
-        }),
-      );
-    }
-    if (Math.abs(returnGain - this.lastSentReverb.returnGain) > 1e-3) {
-      this.lastSentReverb.returnGain = returnGain;
-      this.transport.enqueuePacketWords(
-        this.encoder.encodeSetParam({
-          paramId: AudioParamId.ReverbReturnGain,
-          value: returnGain,
-          smoothMs: revSmoothMs,
-        }),
-      );
-    }
-    if (Math.abs(preDelayMs - this.lastSentReverb.preDelayMs) > 0.1) {
-      this.lastSentReverb.preDelayMs = preDelayMs;
-      this.transport.enqueuePacketWords(
-        this.encoder.encodeSetParam({
-          paramId: AudioParamId.ReverbPreDelayMs,
-          value: preDelayMs,
-          smoothMs: revSmoothMs,
-        }),
-      );
+    if (this.reverbZones) {
+      const t = this.reverbTargetScratch;
+      t.rt60Dc = rt60Dc;
+      t.rt60Hf = rt60Hf;
+      t.damping = damping;
+      t.returnGain = returnGain;
+      t.preDelayMs = preDelayMs;
+      this.reverbZones.pushConfig(t, revSmoothMs);
+    } else {
+      if (Math.abs(rt60Dc - this.lastSentFallbackReverb.rt60Dc) > 1e-3) {
+        this.lastSentFallbackReverb.rt60Dc = rt60Dc;
+        this.transport.enqueuePacketWords(
+          this.encoder.encodeSetParam({
+            paramId: AudioParamId.ReverbRt60Dc,
+            value: rt60Dc,
+            smoothMs: revSmoothMs,
+          }),
+        );
+      }
+      if (Math.abs(rt60Hf - this.lastSentFallbackReverb.rt60Hf) > 1e-3) {
+        this.lastSentFallbackReverb.rt60Hf = rt60Hf;
+        this.transport.enqueuePacketWords(
+          this.encoder.encodeSetParam({
+            paramId: AudioParamId.ReverbRt60Hf,
+            value: rt60Hf,
+            smoothMs: revSmoothMs,
+          }),
+        );
+      }
+      if (Math.abs(damping - this.lastSentFallbackReverb.damping) > 1e-3) {
+        this.lastSentFallbackReverb.damping = damping;
+        this.transport.enqueuePacketWords(
+          this.encoder.encodeSetParam({
+            paramId: AudioParamId.ReverbDamping,
+            value: damping,
+            smoothMs: revSmoothMs,
+          }),
+        );
+      }
+      if (Math.abs(returnGain - this.lastSentFallbackReverb.returnGain) > 1e-3) {
+        this.lastSentFallbackReverb.returnGain = returnGain;
+        this.transport.enqueuePacketWords(
+          this.encoder.encodeSetParam({
+            paramId: AudioParamId.ReverbReturnGain,
+            value: returnGain,
+            smoothMs: revSmoothMs,
+          }),
+        );
+      }
+      if (Math.abs(preDelayMs - this.lastSentFallbackReverb.preDelayMs) > 0.1) {
+        this.lastSentFallbackReverb.preDelayMs = preDelayMs;
+        this.transport.enqueuePacketWords(
+          this.encoder.encodeSetParam({
+            paramId: AudioParamId.ReverbPreDelayMs,
+            value: preDelayMs,
+            smoothMs: revSmoothMs,
+          }),
+        );
+      }
     }
   }
 }

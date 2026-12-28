@@ -1499,7 +1499,7 @@ impl DspEngine {
                             next_int = start_limit + ((next_int - start_limit) % span);
                             batch.frame_int[li] = next_int;
                         } else {
-                            if entry.stream_slot < MAX_STREAM_SLOTS {
+                            if !batch.stopping[li] && entry.stream_slot < MAX_STREAM_SLOTS {
                                 self.underrun_count = self.underrun_count.saturating_add(1);
                             }
                             if is_3d {

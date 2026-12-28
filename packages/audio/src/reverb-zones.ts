@@ -112,6 +112,13 @@ export class ReverbZoneManager {
 
   public setBaseReverb(config: Partial<ReverbConfig>, smoothMs = 80): void {
     this.baseConfig = { ...this.baseConfig, ...config };
+    if (this.activeZoneId === null) {
+      this.lastEvaluated.rt60Dc = this.baseConfig.rt60Dc;
+      this.lastEvaluated.rt60Hf = this.baseConfig.rt60Hf;
+      this.lastEvaluated.damping = this.baseConfig.damping;
+      this.lastEvaluated.returnGain = this.baseConfig.returnGain;
+      this.lastEvaluated.preDelayMs = this.baseConfig.preDelayMs;
+    }
     this.pushConfig(this.baseConfig, smoothMs);
   }
 
@@ -170,7 +177,7 @@ export class ReverbZoneManager {
     }
   }
 
-  private pushConfig(cfg: Readonly<ReverbConfig>, smoothMs: number): void {
+  public pushConfig(cfg: Readonly<ReverbConfig>, smoothMs: number): void {
     if (Math.abs(cfg.rt60Dc - this.lastSent.rt60Dc) > 1e-3) {
       this.lastSent.rt60Dc = cfg.rt60Dc;
       this.transport.enqueuePacketWords(
