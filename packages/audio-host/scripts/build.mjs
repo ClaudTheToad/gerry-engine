@@ -172,10 +172,13 @@ execFileSync('node', [tscJs, '-p', resolve(pkgDir, 'tsconfig.json'), '--emitDecl
   stdio: 'inherit',
 });
 
-// Build minified standard ESM entries (`index.js` + self-contained `worklet-entry.js`) with zero Vite `?worker&url`
+// Build minified standard ESM entries (`index.js`, `pcm-uploader.js`, `gate-0-4-browser.js`)
+// alongside standalone `worklet-entry.js` with zero Vite `?worker&url`
 const indexBundle = await rolldown({
   input: {
     index: resolve(pkgDir, 'src/index.ts'),
+    'pcm-uploader': resolve(pkgDir, 'src/pcm-uploader.ts'),
+    'gate-0-4-browser': resolve(pkgDir, 'src/gate-0-4-browser.ts'),
   },
   platform: 'browser',
   plugins: [audioHostDistUrlsPlugin],
@@ -187,6 +190,7 @@ await indexBundle.write({
   format: 'esm',
   minify: true,
   entryFileNames: '[name].js',
+  chunkFileNames: 'chunks/[name]-[hash].js',
   sourcemap: false,
 });
 await indexBundle.close();
@@ -213,12 +217,27 @@ await workletBundle.close();
 
 // Fail build loudly if any dist JS artifact contains `?worker&url` or split worklet chunks
 const distIndex = readFileSync(resolve(distDir, 'index.js'), 'utf8');
+const distUploader = readFileSync(resolve(distDir, 'pcm-uploader.js'), 'utf8');
+const distGate = readFileSync(resolve(distDir, 'gate-0-4-browser.js'), 'utf8');
 const distWorklet = readFileSync(resolve(distDir, 'worklet-entry.js'), 'utf8');
-if (distIndex.includes('worker&url') || distWorklet.includes('worker&url')) {
-  throw new Error('Built dist/ contains disallowed Vite ?worker&url query');
+for (const [label, src] of [
+  ['index.js', distIndex],
+  ['pcm-uploader.js', distUploader],
+  ['gate-0-4-browser.js', distGate],
+  ['worklet-entry.js', distWorklet],
+]) {
+  if (src.includes('worker&url')) {
+    throw new Error(`Built dist/${label} contains disallowed Vite ?worker&url query`);
+  }
 }
 if (distWorklet.includes('./chunks/') || /(?:^|[;\n])\s*import\s*(?:[\w*{]|["'])/.test(distWorklet)) {
   throw new Error('Built dist/worklet-entry.js must be self-contained without chunk imports');
+}
+if (distIndex.includes('OfflineAudioContext')) {
+  throw new Error('Built dist/index.js must not eagerly bundle gate-0-4-browser.ts');
+}
+if (distIndex.includes('uploadImaAdpcmAsset requires')) {
+  throw new Error('Built dist/index.js must not eagerly bundle pcm-uploader.ts');
 }
 
 // Keep a copy of compiled wasm-loader signature check
@@ -227,6 +246,8 @@ writeFileSync(
   JSON.stringify(
     {
       indexBytes: Buffer.byteLength(distIndex),
+      uploaderBytes: Buffer.byteLength(distUploader),
+      gateBytes: Buffer.byteLength(distGate),
       workletBytes: Buffer.byteLength(distWorklet),
       fullWasmBytes: readFileSync(resolve(distDir, 'gerry_audio_dsp.wasm')).byteLength,
       liteWasmBytes: readFileSync(resolve(distDir, 'gerry_audio_dsp.lite.wasm')).byteLength,

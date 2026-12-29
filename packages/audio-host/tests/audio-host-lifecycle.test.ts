@@ -1432,4 +1432,141 @@ describe('Audio Host Phase 2 — Lifecycle, Coalescing, Mode B Burst, Worklet En
       chB.port2.close();
     }
   });
+
+  it('lazily loads PcmBankUploader only when needed, deduplicates concurrent loads, and honors preloadUploader: true + ./uploader & ./gate subpaths', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const origCtx = g.AudioContext;
+    const origNode = g.AudioWorkletNode;
+    const origCrossOrigin = g.crossOriginIsolated;
+
+    const liteWasmPath = resolve(import.meta.dirname, '../dist/gerry_audio_dsp.lite.wasm');
+    const liteBytes = new Uint8Array(readFileSync(liteWasmPath));
+
+    const makeMockEnv = () => {
+      const kernel = new EngineAudioWorkletKernel();
+      const ctx = {
+        state: 'running' as AudioContextState,
+        sampleRate: 48_000,
+        destination: { label: 'mock-dest' } as unknown as AudioNode,
+        audioWorklet: { addModule: vi.fn(async () => {}) },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        close: vi.fn(async () => {}),
+        resume: vi.fn(async () => {}),
+        suspend: vi.fn(async () => {}),
+      } as unknown as AudioContext;
+
+      class MockWorkletNode {
+        public readonly port: TransferableMessagePortLike;
+        public onprocessorerror: ((ev: Event) => void) | null = null;
+        public constructor() {
+          const ch = new MessageChannel();
+          ch.port1.start();
+          ch.port2.start();
+          this.port = ch.port1 as unknown as TransferableMessagePortLike;
+          kernel.attachControlPort(ch.port2 as unknown as TransferableMessagePortLike);
+        }
+        public connect() {}
+        public disconnect() {}
+      }
+
+      return { ctx, kernel, MockWorkletNode };
+    };
+
+    Object.defineProperty(g, 'crossOriginIsolated', {
+      value: false,
+      configurable: true,
+      writable: true,
+    });
+    g.AudioContext = function () {
+      throw new Error('unexpected AudioContext construction');
+    };
+
+    try {
+      // 1. Default lazy create(): hasUploader === false, pre-reservations migrate on ensureUploader()
+      const envLazy = makeMockEnv();
+      g.AudioWorkletNode = envLazy.MockWorkletNode;
+      const lazyHost = await AudioEngineHost.create({
+        context: envLazy.ctx,
+        profile: 'lite',
+        wasmUrlOrSource: liteBytes,
+      });
+
+      expect(lazyHost.hasUploader).toBe(false);
+      expect(lazyHost.uploader.getSlabStats().usedBytes).toBe(0);
+      const [pingOff, pongOff] = lazyHost.uploader.allocatePingPongPair(1024);
+      expect(lazyHost.hasUploader).toBe(false);
+      expect(lazyHost.uploader.getSlabStats().usedBytes).toBe(2048);
+
+      const loadA = lazyHost.ensureUploader();
+      const loadB = lazyHost.getUploader();
+      expect(loadA).toBe(loadB);
+      const concreteUploader = await loadA;
+      expect(lazyHost.hasUploader).toBe(true);
+      expect(lazyHost.getUploader()).toBe(concreteUploader);
+      expect(concreteUploader.getSlabStats().usedBytes).toBe(2048);
+
+      concreteUploader.freeSlab(pingOff, 1024);
+      concreteUploader.freeSlab(pongOff, 1024);
+      expect(concreteUploader.getSlabStats().usedBytes).toBe(0);
+
+      const uploaded = await lazyHost.uploader.uploadPcmAsset({
+        assetId: 55,
+        pcmData: new Float32Array(128).fill(0.1),
+        channels: 1,
+        sampleRateHz: 48_000,
+      });
+      expect(uploaded.assetId).toBe(55);
+      await lazyHost.close();
+      envLazy.kernel.handleControlMessage({ type: 'SHUTDOWN' });
+
+      // 2. Closing a lazy host without ever loading uploader never instantiates it
+      const envNever = makeMockEnv();
+      g.AudioWorkletNode = envNever.MockWorkletNode;
+      const unusedHost = await AudioEngineHost.create({
+        context: envNever.ctx,
+        profile: 'lite',
+        wasmUrlOrSource: liteBytes,
+      });
+      expect(unusedHost.hasUploader).toBe(false);
+      await unusedHost.close();
+      expect(unusedHost.hasUploader).toBe(false);
+      await expect(unusedHost.ensureUploader()).rejects.toThrow(/disposed/i);
+      envNever.kernel.handleControlMessage({ type: 'SHUTDOWN' });
+
+      // 3. Verify ./uploader, ./gate, and async runBrowserAudioWorkletGate04 subpath modules
+      const [indexMod, uploaderMod, gateMod] = await Promise.all([
+        import('../src/index'),
+        import('../src/pcm-uploader'),
+        import('../src/gate-0-4-browser'),
+      ]);
+      expect(uploaderMod.PcmBankUploader).toBe(indexMod.PcmBankUploader);
+      expect(typeof indexMod.runBrowserAudioWorkletGate04).toBe('function');
+      expect(typeof gateMod.runBrowserAudioWorkletGate04).toBe('function');
+
+      // 4. preloadUploader: true initializes PcmBankUploader synchronously before create() resolves
+      const envEager = makeMockEnv();
+      g.AudioWorkletNode = envEager.MockWorkletNode;
+      const eagerHost = await AudioEngineHost.create({
+        context: envEager.ctx,
+        profile: 'lite',
+        wasmUrlOrSource: liteBytes,
+        preloadUploader: true,
+      });
+      expect(eagerHost.hasUploader).toBe(true);
+      const syncUploader = eagerHost.getUploader();
+      expect(syncUploader instanceof uploaderMod.PcmBankUploader).toBe(true);
+      expect(syncUploader === eagerHost.uploader).toBe(true);
+      await eagerHost.close();
+      envEager.kernel.handleControlMessage({ type: 'SHUTDOWN' });
+    } finally {
+      Object.defineProperty(g, 'crossOriginIsolated', {
+        value: origCrossOrigin,
+        configurable: true,
+        writable: true,
+      });
+      g.AudioContext = origCtx;
+      g.AudioWorkletNode = origNode;
+    }
+  });
 });

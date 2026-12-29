@@ -4,11 +4,21 @@ Built with **Gerry Engine {{ENGINE_VERSION}}** (`{{MODE}}` mode).
 
 ## Commands
 
-- `{{PM_RUN}} dev`: Verify/fetch Wasm binaries and start Vite 8 dev server (with COOP/COEP + strict CSP)
+- `{{PM_RUN}} dev`: Verify/fetch Wasm binaries and start Vite 8 dev server (with COOP/COEP + strict CSP + `.gscnb` MIME headers)
 - `{{PM_RUN}} build`: Typecheck and build production static bundle into `dist/` (including `dist/wasm/`)
 - `{{PM_RUN}} wasm:verify`: Verify SHA-256 hashes and Sigstore provenance via `gh attestation verify`
-- `{{PM_RUN}} doctor`: Check Node.js version, COOP/COEP `_headers`, lock parity, and Wasm ABI version
+- `{{PM_RUN}} doctor`: Check Node.js version, COOP/COEP `_headers`, lock parity, and Wasm ABI version (pass `-- --bundle dist` after `build` to verify the Mode A entry budget)
 - `{{PM_RUN}} upgrade`: Upgrade `@gerry-engine/*` packages and `gerry.lock.json`
+
+## Binary Scene Bundles (`.gscnb`)
+
+Cook `.gscene.json` scenes into single-fetch binary `.gscnb` containers under `public/scenes/` (or configure `sceneBundlesDir` in `vite.config.ts`):
+
+```bash
+{{PM_EXEC}} gerry cook scene assets/level.gscene.json --bundle public/scenes/level.gscnb
+```
+
+`public/_headers` and `@gerry-engine/vite-plugin` serve `/scenes/*.gscnb` with `Content-Type: application/octet-stream` and `Cross-Origin-Resource-Policy: same-origin`.
 
 ## License
 

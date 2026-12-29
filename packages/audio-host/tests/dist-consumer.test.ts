@@ -12,16 +12,31 @@ const BABYLON_DIST = resolve(import.meta.dirname, '../../audio-babylon/dist');
 describe('Published dist/ Standard ESM & Vite 8 Consumer Integration', () => {
   it('emits clean multi-entry dist/ without Vite ?worker&url query strings and self-contained worklet-entry.js', async () => {
     const indexJs = readFileSync(resolve(HOST_DIST, 'index.js'), 'utf8');
+    const uploaderJs = readFileSync(resolve(HOST_DIST, 'pcm-uploader.js'), 'utf8');
+    const gateJs = readFileSync(resolve(HOST_DIST, 'gate-0-4-browser.js'), 'utf8');
     const workletJs = readFileSync(resolve(HOST_DIST, 'worklet-entry.js'), 'utf8');
     expect(indexJs).not.toContain('?worker&url');
     expect(indexJs).toContain('worklet-entry.js');
     expect(indexJs).toContain('gerry_audio_dsp.wasm');
     expect(indexJs).toContain('gerry_audio_dsp.lite.wasm');
+    expect(indexJs).not.toContain('OfflineAudioContext');
+    expect(indexJs).not.toContain('uploadImaAdpcmAsset requires');
+    expect(uploaderJs).toContain('uploadImaAdpcmAsset');
+    expect(gateJs).toContain('OfflineAudioContext');
+    expect(gateJs).not.toContain('./chunks/worklet-url');
     expect(workletJs).not.toContain('AudioContext');
     expect(workletJs).not.toContain('?worker&url');
     expect(workletJs).not.toContain('./chunks/');
     expect(workletJs).not.toMatch(/(?:^|[;\n])\s*import\s*(?:[\w*{]|["'])/);
-    expect(existsSync(resolve(HOST_DIST, 'chunks'))).toBe(false);
+    const chunksDir = resolve(HOST_DIST, 'chunks');
+    if (existsSync(chunksDir)) {
+      for (const chunkFile of readdirSync(chunksDir)) {
+        const chunkSrc = readFileSync(join(chunksDir, chunkFile), 'utf8');
+        expect(chunkSrc).not.toContain('worklet-entry.js');
+      }
+    }
+    expect(existsSync(resolve(HOST_DIST, 'pcm-uploader.js'))).toBe(true);
+    expect(existsSync(resolve(HOST_DIST, 'gate-0-4-browser.js'))).toBe(true);
     expect(existsSync(resolve(HOST_DIST, 'gerry_audio_dsp.wasm'))).toBe(true);
     expect(existsSync(resolve(HOST_DIST, 'gerry_audio_dsp.lite.wasm'))).toBe(true);
 
@@ -69,6 +84,8 @@ describe('Published dist/ Standard ESM & Vite 8 Consumer Integration', () => {
       setupPkg('audio-host', HOST_DIST, {
         '.': { import: './dist/index.js', types: './dist/index.d.ts' },
         './worklet-entry': { import: './dist/worklet-entry.js' },
+        './uploader': { import: './dist/pcm-uploader.js', types: './dist/pcm-uploader.d.ts' },
+        './gate': { import: './dist/gate-0-4-browser.js', types: './dist/gate-0-4-browser.d.ts' },
       });
       setupPkg('audio', AUDIO_DIST, {
         '.': { import: './dist/index.js', types: './dist/index.d.ts' },
@@ -114,6 +131,81 @@ describe('Published dist/ Standard ESM & Vite 8 Consumer Integration', () => {
       const copiedWorklet = readFileSync(join(assetsDir, workletAsset!), 'utf8');
       expect(copiedWorklet).not.toContain('./chunks/');
       expect(copiedWorklet).not.toMatch(/(?:^|[;\n])\s*import\s*(?:[\w*{]|["'])/);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  it('Vite 8 Mode A consumer omitting PCM uploads keeps main chunk slim and resolves ./uploader & ./gate lazily', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'gerry-audio-slim-consumer-'));
+    try {
+      const nmDir = join(tempDir, 'node_modules', '@gerry-engine');
+      mkdirSync(nmDir, { recursive: true });
+      const pkgRoot = join(nmDir, 'audio-host');
+      mkdirSync(pkgRoot, { recursive: true });
+      symlinkSync(HOST_DIST, join(pkgRoot, 'dist'), 'junction');
+      writeFileSync(
+        join(pkgRoot, 'package.json'),
+        JSON.stringify(
+          {
+            name: '@gerry-engine/audio-host',
+            version: '0.3.0',
+            type: 'module',
+            sideEffects: ['./dist/worklet-entry.js'],
+            exports: {
+              '.': { import: './dist/index.js', types: './dist/index.d.ts' },
+              './worklet-entry': { import: './dist/worklet-entry.js' },
+              './uploader': { import: './dist/pcm-uploader.js', types: './dist/pcm-uploader.d.ts' },
+              './gate': { import: './dist/gate-0-4-browser.js', types: './dist/gate-0-4-browser.d.ts' },
+            },
+          },
+          null,
+          2,
+        ),
+      );
+      writeFileSync(
+        join(tempDir, 'index.html'),
+        `<!doctype html><html><body><script type="module" src="/main.js"></script></body></html>`,
+      );
+      writeFileSync(
+        join(tempDir, 'main.js'),
+        [
+          `import { AudioEngineHost, resolveDefaultAudioWasmUrl } from '@gerry-engine/audio-host';`,
+          `export async function bootSlim(uploadWanted, gateWanted) {`,
+          `  const wasmUrl = resolveDefaultAudioWasmUrl('lite');`,
+          `  if (uploadWanted) return import('@gerry-engine/audio-host/uploader');`,
+          `  if (gateWanted) return import('@gerry-engine/audio-host/gate');`,
+          `  return { AudioEngineHost, wasmUrl };`,
+          `}`,
+          `globalThis.__BOOT_SLIM__ = bootSlim;`,
+        ].join('\n'),
+      );
+
+      await viteBuild({
+        root: tempDir,
+        logLevel: 'silent',
+        build: {
+          outDir: 'out',
+          minify: true,
+        },
+      });
+
+      const outDir = join(tempDir, 'out');
+      const indexHtml = readFileSync(join(outDir, 'index.html'), 'utf8');
+      const entryMatch = /<script[^>]*\ssrc="\/?([^"]+\.js)"/i.exec(indexHtml);
+      expect(entryMatch).not.toBeNull();
+      const assetsDir = join(outDir, 'assets');
+      const assetFiles = readdirSync(assetsDir);
+      const entryJs = readFileSync(join(outDir, entryMatch![1]!), 'utf8');
+      expect(entryJs).not.toContain('uploadImaAdpcmAsset requires');
+      expect(entryJs).not.toContain('OfflineAudioContext');
+      expect(entryJs).toContain('worklet-entry');
+      expect(
+        assetFiles.some((f) => f.includes('pcm-uploader') && f.endsWith('.js')),
+      ).toBe(true);
+      expect(
+        assetFiles.some((f) => f.includes('gate-0-4-browser') && f.endsWith('.js')),
+      ).toBe(true);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

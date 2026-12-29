@@ -2,7 +2,9 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { build as viteBuild } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createBasisEsmShimPlugin, gerryEngine } from '../../vite-plugin/src/index.mjs';
 import {
   applyTemplatePlaceholders,
   buildLockJsonFromManifest,
@@ -176,27 +178,36 @@ describe('create-gerry-game', () => {
     ]);
     expect(lock.files[0].sha256).toBe('a'.repeat(64));
 
-    // Verify vite.config.ts and lazy Mode A gameplay quickstart files
     const viteCfg = readFileSync(join(result.targetDir, 'vite.config.ts'), 'utf8');
     expect(viteCfg).toContain("from '@gerry-engine/vite-plugin'");
     expect(viteCfg).toContain('gerryEngine(');
+    expect(viteCfg).toContain('sceneBundlesDir');
 
     const gameTs = readFileSync(join(result.targetDir, 'src/game.ts'), 'utf8');
     expect(gameTs).toContain("from '@gerry-engine/gameplay'");
     expect(gameTs).toContain('defineGame(');
+    expect(gameTs).toContain('.gscnb');
     expect(readFileSync(join(result.targetDir, 'src/game.worker.ts'), 'utf8')).toContain(
       "from '@gerry-engine/gameplay/worker'",
     );
     const mainTs = readFileSync(join(result.targetDir, 'src/main.ts'), 'utf8');
+    expect(mainTs).toContain("await import('@gerry-engine/gameplay')");
     expect(mainTs).toContain('createGame(');
+    expect(mainTs).toContain('dim: 3');
+    expect(mainTs).toContain('window.__ENGINE__ = game');
     expect(mainTs).toContain("game: () => import('./game')");
     expect(mainTs).not.toContain("import game from './game'");
+    expect(mainTs).not.toContain("import { createGame } from '@gerry-engine/gameplay'");
 
-    // Verify Cloudflare _headers strict CSP + Basis isolation
+    // Verify Cloudflare _headers strict CSP + Basis isolation + .gscnb binary isolation
     const headers = readFileSync(join(result.targetDir, 'public/_headers'), 'utf8');
     expect(headers).toContain('Cross-Origin-Opener-Policy: same-origin');
     expect(headers).toContain('Cross-Origin-Embedder-Policy: require-corp');
     expect(headers).toContain('/assets/basis-transcoder.worker*');
+    expect(headers).toContain('/scenes/*');
+    expect(headers).toContain('/:subpath/scenes/*');
+    expect(headers).toContain('Content-Type: application/octet-stream');
+    expect(headers).toContain('Cross-Origin-Resource-Policy: same-origin');
   });
 
   it('supports --mode 2d, --pm npm|yarn|bun, rejects path traversal / non-empty dirs, and executes CLI binary offline', async () => {
@@ -232,6 +243,9 @@ describe('create-gerry-game', () => {
     expect(game2dTs).toContain('gravity: [0, -9.81, 0]');
     expect(game2dTs).toContain('gerry_sim_2d_*.wasm');
     expect(game2dTs).toContain('platformer2d');
+    const main2dTs = readFileSync(join(target, 'src/main.ts'), 'utf8');
+    expect(main2dTs).toContain('dim: 2');
+    expect(main2dTs).toContain("await import('@gerry-engine/gameplay')");
     const ciYml = readFileSync(join(target, '.github/workflows/ci.yml'), 'utf8');
     expect(ciYml).toContain('npm install');
     expect(ciYml).toContain('npx gerry wasm ensure');
@@ -274,4 +288,85 @@ describe('create-gerry-game', () => {
 
     expect(applyTemplatePlaceholders('hi {{PROJECT_NAME}}', { PROJECT_NAME: 'x' })).toBe('hi x');
   });
+
+  it('builds scaffolded Mode A 3D project under < 100 KB eager JS entry with zero eager Three.js and preserves .gscnb assets', async () => {
+    const root = makeTempDir('gerry-scaffold-vite-');
+    const wasmSrc = join(root, 'wasm-src');
+    const sceneSrc = join(root, 'scene-src');
+    mkdirSync(wasmSrc, { recursive: true });
+    mkdirSync(sceneSrc, { recursive: true });
+    for (const fileName of [
+      'gerry_sim_simd128.wasm',
+      'gerry_sim_relaxed.wasm',
+      'gerry_audio_dsp.wasm',
+    ]) {
+      writeFileSync(join(wasmSrc, fileName), Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+    }
+    const gscnbBytes = Buffer.from([0x47, 0x53, 0x43, 0x4e, 0xff, 0x00, 0xfe, 0x01]);
+    writeFileSync(join(sceneSrc, 'level.gscnb'), gscnbBytes);
+
+    const res = scaffoldProject({
+      cwd: root,
+      projectDir: 'vite-mode-a',
+      mode: '3d',
+      noInstall: true,
+      noGit: true,
+    });
+
+    // Alias workspace packages directly to source so Vite bundles the scaffolded Mode A app offline
+    const aliasMap: Record<string, string> = {
+      '@gerry-engine/abi': resolve(REPO_ROOT, 'packages/abi/src/index.ts'),
+      '@gerry-engine/audio': resolve(REPO_ROOT, 'packages/audio/src/index.ts'),
+      '@gerry-engine/audio-host': resolve(REPO_ROOT, 'packages/audio-host/src/index.ts'),
+      '@gerry-engine/gameplay/worker': resolve(REPO_ROOT, 'packages/gameplay/src/worker.ts'),
+      '@gerry-engine/gameplay': resolve(REPO_ROOT, 'packages/gameplay/src/index.ts'),
+      '@gerry-engine/platform-input': resolve(REPO_ROOT, 'packages/platform-input/src/index.ts'),
+      '@gerry-engine/renderer-webgpu': resolve(REPO_ROOT, 'packages/renderer-webgpu/src/index.ts'),
+      '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/src/index.ts'),
+      '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
+    };
+
+    await viteBuild({
+      root: res.targetDir,
+      configFile: false,
+      logLevel: 'silent',
+      resolve: { alias: aliasMap },
+      plugins: [
+        createBasisEsmShimPlugin(),
+        ...gerryEngine({
+          projectRoot: res.targetDir,
+          wasmDir: wasmSrc,
+          sceneBundlesDir: sceneSrc,
+        }),
+      ],
+      build: { outDir: 'dist', minify: true },
+    });
+
+    const outDir = join(res.targetDir, 'dist');
+    const indexHtml = readFileSync(join(outDir, 'index.html'), 'utf8');
+    const entryMatch = /<script\s+type="module"[^>]*\ssrc="([^"]+)"/i.exec(indexHtml);
+    expect(entryMatch).not.toBeNull();
+
+    // Collect eager entry script + any modulepreload chunks emitted into index.html
+    const eagerPaths = new Set<string>();
+    const collectRef = (rawRef: string) => {
+      const cleaned = rawRef.split('?')[0]!.replace(/^\/+/, '');
+      const fullPath = join(outDir, cleaned);
+      if (existsSync(fullPath)) eagerPaths.add(fullPath);
+    };
+    collectRef(entryMatch![1]!);
+    for (const m of indexHtml.matchAll(/<link\s+rel="modulepreload"[^>]*\shref="([^"]+)"/gi)) {
+      collectRef(m[1]!);
+    }
+
+    let eagerBytes = 0;
+    for (const p of eagerPaths) {
+      const code = readFileSync(p, 'utf8');
+      eagerBytes += Buffer.byteLength(code, 'utf8');
+      expect(code).not.toMatch(/\b(?:__THREE__|THREE\.REVISION|WebGPURenderer)\b/);
+    }
+    expect(eagerBytes).toBeLessThan(102_400);
+    expect(existsSync(join(outDir, 'scenes', 'level.gscnb'))).toBe(true);
+    expect(Buffer.compare(readFileSync(join(outDir, 'scenes', 'level.gscnb')), gscnbBytes)).toBe(0);
+  }, 30_000);
 });

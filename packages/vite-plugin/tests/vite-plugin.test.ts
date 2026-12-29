@@ -15,6 +15,7 @@ import {
   isBasisTranscoderWorkerPath,
   resolveEngineWasmDir,
   resolveExpectedWasmFiles,
+  resolveSafeSceneBundlePath,
   resolveSafeWasmFilePath,
 } from '../src/index.mjs';
 
@@ -345,5 +346,172 @@ describe('@gerry-engine/vite-plugin', () => {
       await dec.init();
       expect(fetchSpy).not.toHaveBeenCalled();
     }
+  });
+
+  it('serves .gscnb binary scene bundles with CORP/octet-stream headers, rejects traversal, and copies bundles on closeBundle', async () => {
+    const tmpRoot = makeTempDir('gerry-vite-gscnb-');
+    const wasmDir = join(tmpRoot, 'wasm-src');
+    const bundlesDir = join(tmpRoot, 'scene-bundles');
+    const extraDir = join(tmpRoot, 'extra-scenes');
+    const publicDir = join(tmpRoot, 'public');
+    const outDir = join(tmpRoot, 'dist');
+    mkdirSync(wasmDir, { recursive: true });
+    mkdirSync(join(bundlesDir, 'levels'), { recursive: true });
+    mkdirSync(extraDir, { recursive: true });
+    mkdirSync(join(publicDir, 'scenes'), { recursive: true });
+
+    for (const fileName of EXPECTED_WASM_FILES) {
+      writeFileSync(join(wasmDir, fileName), Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+    }
+    const bundleBytes = Buffer.from([0x47, 0x53, 0x43, 0x4e, 0x01, 0x00, 0x00, 0x00]);
+    const extraBytes = Buffer.from([0x47, 0x53, 0x43, 0x4e, 0x02, 0x00, 0x00, 0x00]);
+    const publicBytes = Buffer.from([0x47, 0x53, 0x43, 0x4e, 0x03, 0x00, 0x00, 0x00]);
+    writeFileSync(join(bundlesDir, 'levels', 'arena.gscnb'), bundleBytes);
+    writeFileSync(join(bundlesDir, 'levels', 'notes.txt'), 'ignore-me');
+    writeFileSync(join(extraDir, 'boss.gscnb'), extraBytes);
+    writeFileSync(join(publicDir, 'scenes', 'starter.gscnb'), publicBytes);
+
+    expect(resolveSafeSceneBundlePath(bundlesDir, 'levels/arena.gscnb')).toBe(
+      resolve(bundlesDir, 'levels', 'arena.gscnb'),
+    );
+    expect(resolveSafeSceneBundlePath(bundlesDir, '../secret.gscnb')).toBeNull();
+    expect(resolveSafeSceneBundlePath(bundlesDir, 'levels/notes.txt')).toBeNull();
+
+    const plugins = createEngineVitePlugins({
+      projectRoot: tmpRoot,
+      wasmDir,
+      sceneBundles: {
+        dir: bundlesDir,
+        files: [join(extraDir, 'boss.gscnb')],
+      },
+    });
+
+    const isolation = plugins[0] as unknown as {
+      config: () => { assetsInclude?: string[] };
+      configurePreviewServer: (s: { middlewares: { use: (fn: Function) => void } }) => void;
+    };
+    const sharedWasm = plugins[1] as unknown as {
+      configResolved: (cfg: { root: string; publicDir: string; base: string; build: { outDir: string } }) => Promise<void>;
+      configureServer: (s: { middlewares: { use: (fn: Function) => void } }) => void;
+      closeBundle: () => Promise<void>;
+    };
+
+    expect(isolation.config().assetsInclude).toContain('**/*.gscnb');
+
+    const devMiddlewares: Function[] = [];
+    const previewMiddlewares: Function[] = [];
+    isolation.configurePreviewServer({ middlewares: { use: (fn) => previewMiddlewares.push(fn) } });
+    sharedWasm.configureServer({ middlewares: { use: (fn) => devMiddlewares.push(fn) } });
+
+    await sharedWasm.configResolved({
+      root: tmpRoot,
+      publicDir,
+      base: '/subpath/',
+      build: { outDir: 'dist' },
+    });
+
+    const makeMockRes = () => {
+      const headers = new Map<string, string>();
+      let body: unknown = null;
+      const res = {
+        statusCode: 0,
+        setHeader(k: string, v: string) {
+          headers.set(k, v);
+        },
+        end(payload?: unknown) {
+          body = payload;
+        },
+      };
+      return { res, headers, getBody: () => body };
+    };
+
+    // GET .gscnb from configured sceneBundles.dir with subpath base stripped
+    const getHit = makeMockRes();
+    await devMiddlewares[0]!(
+      { url: '/subpath/scenes/levels/arena.gscnb?v=1', method: 'GET' },
+      getHit.res,
+      () => {},
+    );
+    expect(getHit.res.statusCode).toBe(200);
+    expect(getHit.headers.get('Content-Type')).toBe('application/octet-stream');
+    expect(getHit.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+    expect(getHit.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+    expect(Buffer.compare(getHit.getBody() as Buffer, bundleBytes)).toBe(0);
+
+    // HEAD .gscnb returns empty body with exact Content-Length
+    const headHit = makeMockRes();
+    await devMiddlewares[0]!(
+      { url: '/scenes/boss.gscnb', method: 'HEAD' },
+      headHit.res,
+      () => {},
+    );
+    expect(headHit.res.statusCode).toBe(200);
+    expect(headHit.headers.get('Content-Type')).toBe('application/octet-stream');
+    expect(headHit.headers.get('Content-Length')).toBe(String(extraBytes.byteLength));
+    expect(headHit.getBody()).toBeUndefined();
+
+    // Traversal %2e%2e returns 400
+    const badTraversal = makeMockRes();
+    await devMiddlewares[0]!(
+      { url: '/scenes/%2e%2e/secret.gscnb', method: 'GET' },
+      badTraversal.res,
+      () => {},
+    );
+    expect(badTraversal.res.statusCode).toBe(400);
+
+    // Missing .gscnb returns 404
+    const missingBundle = makeMockRes();
+    await devMiddlewares[0]!(
+      { url: '/scenes/missing.gscnb', method: 'GET' },
+      missingBundle.res,
+      () => {},
+    );
+    expect(missingBundle.res.statusCode).toBe(404);
+
+    // Preview middleware sets octet-stream + CORP same-origin on .gscnb requests
+    const previewHeaders = new Map<string, string>();
+    previewMiddlewares[0]!(
+      { url: '/scenes/levels/arena.gscnb' },
+      { setHeader: (k: string, v: string) => previewHeaders.set(k, v) },
+      () => {},
+    );
+    expect(previewHeaders.get('Content-Type')).toBe('application/octet-stream');
+    expect(previewHeaders.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+    expect(previewHeaders.get('Content-Security-Policy')).toBe(ENGINE_CSP_HEADER);
+
+    // Fallback serving from Vite publicDir when bundle does not sit under sceneBundlesDir
+    const publicPlugins = createEngineVitePlugins({
+      projectRoot: tmpRoot,
+      wasmDir,
+    });
+    const publicShared = publicPlugins[1] as unknown as {
+      configResolved: (cfg: { root: string; publicDir: string; base: string; build: { outDir: string } }) => Promise<void>;
+      configureServer: (s: { middlewares: { use: (fn: Function) => void } }) => void;
+    };
+    const publicMiddlewares: Function[] = [];
+    publicShared.configureServer({ middlewares: { use: (fn) => publicMiddlewares.push(fn) } });
+    await publicShared.configResolved({
+      root: tmpRoot,
+      publicDir,
+      base: '/',
+      build: { outDir: 'dist' },
+    });
+    const publicHit = makeMockRes();
+    await publicMiddlewares[0]!(
+      { url: '/scenes/starter.gscnb', method: 'GET' },
+      publicHit.res,
+      () => {},
+    );
+    expect(publicHit.res.statusCode).toBe(200);
+    expect(publicHit.headers.get('Content-Type')).toBe('application/octet-stream');
+    expect(Buffer.compare(publicHit.getBody() as Buffer, publicBytes)).toBe(0);
+
+    // closeBundle copies only .gscnb files into dist/scenes/
+    await sharedWasm.closeBundle.call({ warn: vi.fn(), error: vi.fn() });
+    expect(existsSync(join(outDir, 'scenes', 'levels', 'arena.gscnb'))).toBe(true);
+    expect(existsSync(join(outDir, 'scenes', 'boss.gscnb'))).toBe(true);
+    expect(existsSync(join(outDir, 'scenes', 'levels', 'notes.txt'))).toBe(false);
+    expect(Buffer.compare(readFileSync(join(outDir, 'scenes', 'levels', 'arena.gscnb')), bundleBytes)).toBe(0);
+    expect(Buffer.compare(readFileSync(join(outDir, 'scenes', 'boss.gscnb')), extraBytes)).toBe(0);
   });
 });

@@ -21,7 +21,7 @@ import {
   PCM_CHUNK_TOKEN_OFFSET_WORDS,
   PCM_CHUNK_TOTAL_BYTES,
   PCM_CHUNK_TRANSFER_MAGIC,
-} from './worklet-processor';
+} from './worklet-constants';
 
 export {
   DEFAULT_SLAB_CAPACITY_BYTES,
@@ -309,6 +309,38 @@ export class PcmBankUploader {
     this.usedSlabBytes += needed;
     this.hasUploadedAny = true;
     return allocOffset;
+  }
+
+  /**
+   * Reserves an explicit 64-byte-aligned slab range `[offset, offset + align64(byteLength))`
+   * out of the free-list (used when adopting lazy pre-upload ping-pong reservations).
+   */
+  public reserveSlabBlock(offset: number, byteLength: number): void {
+    const needed = align64(byteLength);
+    const end = offset + needed;
+    for (let i = 0; i < this.freeBlocks.length; i++) {
+      const blk = this.freeBlocks[i]!;
+      const blkEnd = blk.offset + blk.size;
+      if (blk.offset <= offset && end <= blkEnd) {
+        if (blk.offset === offset && blkEnd === end) {
+          this.freeBlocks.splice(i, 1);
+        } else if (blk.offset === offset) {
+          blk.offset = end;
+          blk.size = blkEnd - end;
+        } else if (blkEnd === end) {
+          blk.size = offset - blk.offset;
+        } else {
+          blk.size = offset - blk.offset;
+          this.freeBlocks.splice(i + 1, 0, { offset: end, size: blkEnd - end });
+        }
+        this.usedSlabBytes += needed;
+        this.hasUploadedAny = true;
+        return;
+      }
+    }
+    throw new RangeError(
+      `Cannot reserve slab range [${offset}..${end}): not covered by free blocks`,
+    );
   }
 
   /**

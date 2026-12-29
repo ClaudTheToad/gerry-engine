@@ -7,8 +7,7 @@ import {
 import { AudioPacketScratchEncoder, BuiltinProceduralAssetId } from './packets';
 import { SabSpscAudioTransport } from './transports';
 import { compileAudioDspModuleWithBytes } from './wasm-loader';
-import { ENGINE_AUDIO_WORKLET_PROCESSOR_NAME } from './worklet-processor';
-import { AUDIO_WORKLET_MODULE_URL } from './worklet-url';
+import { ENGINE_AUDIO_WORKLET_PROCESSOR_NAME } from './worklet-constants';
 
 export interface BrowserAudioGate04Options {
   readonly forceModeB?: boolean;
@@ -64,7 +63,9 @@ export async function runBrowserAudioWorkletGate04(
   const totalFrames = Math.floor(sampleRate * 1.2);
   const offlineCtx = new OfflineAudioContext(2, totalFrames, sampleRate);
 
-  await offlineCtx.audioWorklet.addModule(options?.workletModuleUrl ?? AUDIO_WORKLET_MODULE_URL);
+  const workletUrl =
+    options?.workletModuleUrl ?? (await import('./index')).AUDIO_WORKLET_MODULE_URL;
+  await offlineCtx.audioWorklet.addModule(workletUrl);
 
   const compiled = await compileAudioDspModuleWithBytes(wasmUrl);
   const workletNode = new AudioWorkletNode(offlineCtx, ENGINE_AUDIO_WORKLET_PROCESSOR_NAME, {

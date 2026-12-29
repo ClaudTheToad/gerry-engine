@@ -17,16 +17,29 @@ import {
 } from './transports';
 import { type AudioDspWasmExports, instantiateAudioDspSync } from './wasm-loader';
 import type { AudioDspProfile } from './wasm-url';
-import { AUDIO_QUANTUM_FRAMES_CONST } from './worklet-constants';
+import {
+  AUDIO_QUANTUM_FRAMES_CONST,
+  ENGINE_AUDIO_WORKLET_PROCESSOR_NAME,
+  PCM_CHUNK_ACK_OFFSET_WORDS,
+  PCM_CHUNK_ACK_OK,
+  PCM_CHUNK_ACK_REJECTED,
+  PCM_CHUNK_HEADER_BYTES,
+  PCM_CHUNK_MAX_PAYLOAD_BYTES,
+  PCM_CHUNK_TOKEN_OFFSET_WORDS,
+  PCM_CHUNK_TOTAL_BYTES,
+  PCM_CHUNK_TRANSFER_MAGIC,
+} from './worklet-constants';
 
-export const PCM_CHUNK_TRANSFER_MAGIC = 0x5043_4d31 as const; // "PCM1"
-export const PCM_CHUNK_HEADER_BYTES = 64 as const;
-export const PCM_CHUNK_MAX_PAYLOAD_BYTES = 65_536 as const;
-export const PCM_CHUNK_TOTAL_BYTES = 65_600 as const; // 64 + 65,536
-export const PCM_CHUNK_ACK_OFFSET_WORDS = 4 as const;
-export const PCM_CHUNK_TOKEN_OFFSET_WORDS = 5 as const;
-export const PCM_CHUNK_ACK_OK = 1 as const;
-export const PCM_CHUNK_ACK_REJECTED = 2 as const;
+export {
+  PCM_CHUNK_ACK_OFFSET_WORDS,
+  PCM_CHUNK_ACK_OK,
+  PCM_CHUNK_ACK_REJECTED,
+  PCM_CHUNK_HEADER_BYTES,
+  PCM_CHUNK_MAX_PAYLOAD_BYTES,
+  PCM_CHUNK_TOKEN_OFFSET_WORDS,
+  PCM_CHUNK_TOTAL_BYTES,
+  PCM_CHUNK_TRANSFER_MAGIC,
+};
 
 /** Zero-alloc Mode B circular command queue capacity (`512` packets = all 4 × 128 in-flight pool batches). */
 const MODE_B_QUEUE_CAPACITY = 512 as const;
@@ -774,4 +787,4 @@ export class EngineAudioWorkletKernel {
   }
 }
 
-export const ENGINE_AUDIO_WORKLET_PROCESSOR_NAME = 'gerry-audio-dsp-processor' as const;
+export { ENGINE_AUDIO_WORKLET_PROCESSOR_NAME };

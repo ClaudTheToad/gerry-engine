@@ -28,9 +28,20 @@ export interface EngineWasmPluginOptions {
   readonly quiet?: boolean;
 }
 
+export interface EngineSceneBundlePluginOptions {
+  readonly dir?: string;
+  readonly files?: readonly string[];
+  readonly mountPath?: string;
+  readonly outDir?: string;
+}
+
 export interface EngineVitePluginOptions {
   readonly wasmDir?: string;
   readonly wasm?: string | EngineWasmPluginOptions;
+  readonly sceneBundlesDir?: string;
+  readonly gscnbDir?: string;
+  readonly sceneBundlesMountPath?: string;
+  readonly sceneBundles?: string | EngineSceneBundlePluginOptions;
   readonly mode?: '3d' | '2d';
   readonly namePrefix?: string;
   readonly projectRoot?: string;
@@ -60,6 +71,8 @@ export function applySecurityAndIsolationHeaders(
 ): void;
 
 export function resolveSafeWasmFilePath(wasmDir: string, fileName: string): string | null;
+
+export function resolveSafeSceneBundlePath(bundleDir: string, rawRelPath: string): string | null;
 
 export function resolveExpectedWasmFiles(
   options?: EngineVitePluginOptions,

@@ -27,6 +27,9 @@ const BINARY_EXTENSIONS = new Set([
   '.wasm',
   '.ktx2',
   '.glb',
+  '.gscnb',
+  '.gcol',
+  '.gab',
   '.woff2',
   '.gz',
   '.zip',
@@ -227,7 +230,8 @@ export function buildLockJsonFromManifest(manifest, mode = '3d') {
 
 export function renderStarterGame2d() {
   return `// src/game.ts: runs on the sim thread (Worker in Mode A). No DOM access here.
-// Mode: 2d (orthographic XY plane at z = 0, paired with gerry_sim_2d_*.wasm; world: { dim: 2 })
+// Mode: 2d (orthographic XY plane at z = 0, paired with gerry_sim_2d_*.wasm; dim: 2)
+// Optional cooked scenes (.gscene.json or binary .gscnb): await g.scene.load('/scenes/level.gscnb');
 import { defineGame, shapes } from '@gerry-engine/gameplay';
 
 export default defineGame(
@@ -362,6 +366,7 @@ export function scaffoldProject(options = {}) {
     PROJECT_NAME: projectName,
     ENGINE_VERSION: manifest.engine,
     MODE: mode,
+    SIM_DIM: mode === '2d' ? 2 : 3,
     PM: pm,
     PM_RUN: pmMeta.run,
     PM_EXEC: pmMeta.exec,
