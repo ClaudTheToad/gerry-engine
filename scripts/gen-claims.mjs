@@ -4,7 +4,7 @@
  * `<!-- claims:end -->` markers from `release-manifest.json` (and optional `size-report.json`).
  *
  * Usage:
- *   node scripts/gen-claims.mjs --manifest release-dist/release-manifest.json [--sizes size-report.json] [--targets README.md] [--check] [--require-markers] [--dry-run]
+ *   node scripts/gen-claims.mjs --manifest release-dist/release-manifest.json [--sizes size-report.json] [--targets README.md] [--check] [--require-markers] [--allow-wasm-drift] [--dry-run]
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -16,6 +16,92 @@ const DEFAULT_REPO_ROOT = resolve(__dirname, '..');
 
 export const CLAIMS_START_MARKER = '<!-- claims:start -->';
 export const CLAIMS_END_MARKER = '<!-- claims:end -->';
+
+const WASM_EMBEDDING_PACKAGES = new Set(['`@gerry-engine/audio-host`']);
+
+function parseKb(str) {
+  const m = /^(\d+(?:\.\d+)?)\s+KB$/.exec(str);
+  return m ? Number(m[1]) : null;
+}
+
+function kbWithinDriftTolerance(existingStr, expectedStr) {
+  if (existingStr === expectedStr) return true;
+  const existingKb = parseKb(existingStr);
+  const expectedKb = parseKb(expectedStr);
+  if (existingKb === null || expectedKb === null || existingKb <= 0 || expectedKb <= 0) {
+    return false;
+  }
+  const toleranceKb = Math.max(5.0, Math.max(existingKb, expectedKb) * 0.25);
+  return Math.abs(existingKb - expectedKb) <= toleranceKb;
+}
+
+function parseMarkdownRow(line) {
+  if (!line.startsWith('|') || !line.endsWith('|')) return null;
+  return line
+    .split('|')
+    .slice(1, -1)
+    .map((cell) => cell.trim());
+}
+
+/**
+ * Compares existing vs freshly rendered claims blocks while tolerating cross-OS /
+ * compiler-induced compressed `.wasm` size deltas (and `@gerry-engine/audio-host`, which
+ * embeds the compiled `.wasm` files). Markers, header tag, SHA-256 prefixes, `.wasm` raw
+ * sizes from `release-manifest.json`, and all pure-JS package sizes must still match verbatim.
+ */
+function claimsMatchWithWasmDrift(existingBlock, expectedBlock) {
+  const existingLines = existingBlock.replace(/\r\n/g, '\n').split('\n');
+  const expectedLines = expectedBlock.replace(/\r\n/g, '\n').split('\n');
+  if (existingLines.length !== expectedLines.length) return false;
+
+  for (let i = 0; i < expectedLines.length; i++) {
+    const actualLine = existingLines[i];
+    const expectedLine = expectedLines[i];
+    if (actualLine === expectedLine) continue;
+
+    if (actualLine.startsWith('| :---')) return false;
+    const actualCells = parseMarkdownRow(actualLine);
+    const expectedCells = parseMarkdownRow(expectedLine);
+    if (!actualCells || !expectedCells || actualCells.length !== expectedCells.length) {
+      return false;
+    }
+
+    if (
+      expectedCells.length === 5 &&
+      /^`[^`]+\.wasm`$/.test(expectedCells[0]) &&
+      actualCells[0] === expectedCells[0] &&
+      actualCells[1] === expectedCells[1] &&
+      actualCells[4] === expectedCells[4]
+    ) {
+      if (
+        !kbWithinDriftTolerance(actualCells[2], expectedCells[2]) ||
+        !kbWithinDriftTolerance(actualCells[3], expectedCells[3])
+      ) {
+        return false;
+      }
+      continue;
+    }
+
+    if (
+      expectedCells.length === 4 &&
+      actualCells[0] === expectedCells[0] &&
+      WASM_EMBEDDING_PACKAGES.has(expectedCells[0])
+    ) {
+      if (
+        !kbWithinDriftTolerance(actualCells[1], expectedCells[1]) ||
+        !kbWithinDriftTolerance(actualCells[2], expectedCells[2]) ||
+        !kbWithinDriftTolerance(actualCells[3], expectedCells[3])
+      ) {
+        return false;
+      }
+      continue;
+    }
+
+    return false;
+  }
+
+  return true;
+}
 
 function formatKb(bytes) {
   if (!bytes || typeof bytes !== 'number') return '0.0 KB';
@@ -75,6 +161,7 @@ export function runGenClaims({
   check = false,
   dryRun = false,
   requireMarkers = false,
+  allowWasmDrift = false,
 } = {}) {
   const resolvedManifest = resolve(repoRoot, manifestPath || 'packages/cli/release-manifest.json');
   if (!existsSync(resolvedManifest)) {
@@ -89,6 +176,7 @@ export function runGenClaims({
   const block = renderClaimsMarkdown(manifest, sizeReport);
   const mismatches = [];
   const updatedFiles = [];
+  const driftedFiles = [];
 
   for (const relTarget of targets) {
     const absTarget = resolve(repoRoot, relTarget);
@@ -107,6 +195,15 @@ export function runGenClaims({
       continue;
     }
     if (res.changed) {
+      if (check && allowWasmDrift) {
+        const startIdx = raw.indexOf(CLAIMS_START_MARKER);
+        const endIdx = raw.indexOf(CLAIMS_END_MARKER);
+        const existingBlock = raw.slice(startIdx, endIdx + CLAIMS_END_MARKER.length);
+        if (claimsMatchWithWasmDrift(existingBlock, block)) {
+          driftedFiles.push(relTarget);
+          continue;
+        }
+      }
       mismatches.push(relTarget);
       if (!check && !dryRun) {
         writeFileSync(absTarget, res.updated, 'utf8');
@@ -119,6 +216,7 @@ export function runGenClaims({
     ok: !check || mismatches.length === 0,
     mismatches,
     updatedFiles,
+    driftedFiles,
     block,
   };
 }
@@ -132,6 +230,7 @@ export function parseArgs(argv) {
     check: false,
     dryRun: false,
     requireMarkers: false,
+    allowWasmDrift: false,
     help: false,
   };
   let i = argv[0] === '--' ? 1 : 0;
@@ -141,6 +240,7 @@ export function parseArgs(argv) {
     else if (raw === '--check') opts.check = true;
     else if (raw === '--dry-run') opts.dryRun = true;
     else if (raw === '--require-markers') opts.requireMarkers = true;
+    else if (raw === '--allow-wasm-drift') opts.allowWasmDrift = true;
     else if (raw === '--root' || raw.startsWith('--root=')) {
       const val = raw.includes('=') ? raw.slice(raw.indexOf('=') + 1) : argv[++i];
       if (!val) throw new Error('Missing value for --root');
@@ -175,7 +275,7 @@ if (isMain) {
     const opts = parseArgs(process.argv.slice(2));
     if (opts.help) {
       console.log(
-        'Usage: node scripts/gen-claims.mjs [--manifest <path>] [--sizes <path>] [--targets README.md] [--check] [--require-markers] [--dry-run]',
+        'Usage: node scripts/gen-claims.mjs [--manifest <path>] [--sizes <path>] [--targets README.md] [--check] [--require-markers] [--allow-wasm-drift] [--dry-run]',
       );
       process.exit(0);
     }
@@ -187,13 +287,20 @@ if (isMain) {
       check: opts.check,
       dryRun: opts.dryRun,
       requireMarkers: opts.requireMarkers,
+      allowWasmDrift: opts.allowWasmDrift,
     });
     if (opts.check) {
       if (!res.ok) {
         console.error(`[gen-claims] Out-of-date claims in: ${res.mismatches.join(', ')}`);
         process.exit(1);
       }
-      console.log('[gen-claims] OK: generated claims are up to date.');
+      if (res.driftedFiles.length > 0) {
+        console.log(
+          '[gen-claims] OK: generated claims are up to date (cross-platform .wasm drift within tolerance).',
+        );
+      } else {
+        console.log('[gen-claims] OK: generated claims are up to date.');
+      }
     } else if (opts.dryRun) {
       console.log(res.block);
     } else {

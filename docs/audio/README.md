@@ -6,13 +6,13 @@ Standalone, zero-GC 3D psychoacoustic WebAudio + `#![no_std]` WebAssembly DSP en
 
 | Package | Role | Bundle Size (Minified / Brotli-11) |
 | --- | --- | --- |
-| [`@gerry-engine/audio-host`](../../packages/audio-host/README.md) | Raw C-ABI Worklet kernel, SAB SPSC (`66,048 B`) & Mode B transferable pool (`4 × 4,224 B`), coalescing slab PCM uploader | `56.4 KiB` JS (`15.5 KiB` br) |
-| `gerry_audio_dsp.wasm` (`full`) | `#![no_std]` SIMD128 DSP engine with `56 MiB` sample slab + 8 procedural SFX/VO/Music assets (`64 MiB` fixed memory) | `123.1 KiB` raw (`25.0 KiB` br) |
-| `gerry_audio_dsp.lite.wasm` (`lite`) | Slim `16 MiB` mobile sample slab (`20 MiB` fixed memory, zero procedural bank) | `103.2 KiB` raw (`22.2 KiB` br) |
-| [`@gerry-engine/audio`](../../packages/audio/README.md) | Ergonomic façade: `Listener`, `Buses` (`fadeTo`), `reverbZones`, `doppler`, 5-ray occlusion, `.gab` loader, EN/FR strings | `37.6 KiB` JS (`11.4 KiB` br) |
-| [`@gerry-engine/audio-three`](../../packages/audio-three/README.md) | Three.js camera sync, `Object3D` attachment, `threeRaycastOcclusion` (`firstHitOnly` BVH-ready) | `2.95 KiB` JS (`1.24 KiB` br) |
-| [`@gerry-engine/audio-babylon`](../../packages/audio-babylon/README.md) | Zero-dep structural Babylon.js adapter (`pos'=(x,y,-z)`, `q'=(-x,-y,z,w)`, `useRightHandedSystem` escape, `babylonPickOcclusion`) | `3.35 KiB` JS (`1.36 KiB` br) |
-| [`@gerry-engine/audio-pack`](../../packages/audio-pack/README.md) | Node CLI & library to convert WAVs (`8/16/24/32-bit PCM` + `IEEE float` + `smpl` loops) into 4:1 IMA-ADPCM `.gab` banks | `8.0 KiB` JS (`3.3 KiB` br) |
+| [`@gerry-engine/audio-host`](../../packages/audio-host/README.md) | Raw C-ABI Worklet kernel, SAB SPSC (`66,048 B`) & Mode B transferable pool (`4 × 4,224 B`), coalescing slab PCM uploader | `59.8 KB` `index.js` (`15.1 KB` br), `11.9 KB` `worklet-entry.js` (`3.5 KB` br); `231.9 KB` `dist/` (`67.6 KB` br, includes `.wasm`) |
+| `gerry_audio_dsp.wasm` (`full`) | `#![no_std]` SIMD128 DSP engine with `56 MiB` sample slab + 8 procedural SFX/VO/Music assets (`64 MiB` fixed memory) | `90.0 KB` raw (`25.8 KB` br) |
+| `gerry_audio_dsp.lite.wasm` (`lite`) | Slim `16 MiB` mobile sample slab (`20 MiB` fixed memory, zero procedural bank) | `70.2 KB` raw (`23.1 KB` br) |
+| [`@gerry-engine/audio`](../../packages/audio/README.md) | Ergonomic façade: `Listener`, `Buses` (`fadeTo`), `reverbZones`, `doppler`, 5-ray occlusion, `.gab` / WebCodecs Opus streaming, `MixSnapshotManager`, EN/FR strings | `57.9 KB` `index.js` (`15.4 KB` br); `75.5 KB` `dist/` (`21.6 KB` br) |
+| [`@gerry-engine/audio-three`](../../packages/audio-three/README.md) | Three.js camera sync, `Object3D` attachment, `threeRaycastOcclusion` (`firstHitOnly` BVH-ready) | `3.0 KB` JS (`1.3 KB` br) |
+| [`@gerry-engine/audio-babylon`](../../packages/audio-babylon/README.md) | Zero-dep structural Babylon.js adapter (`pos'=(x,y,-z)`, `q'=(-x,-y,z,w)`, `useRightHandedSystem` escape, `babylonPickOcclusion`) | `3.4 KB` JS (`1.4 KB` br) |
+| [`@gerry-engine/audio-pack`](../../packages/audio-pack/README.md) | Node CLI & library to convert WAVs (`8/16/24/32-bit PCM` + `IEEE float` + `smpl` loops) into 4:1 IMA-ADPCM `.gab` banks | `8.1 KB` `dist/` (`3.4 KB` br) |
 | `gerry-audio-dsp` (Rust crate) | Embeddable `#![no_std]` / `std` (`AudioDsp` struct) crate with `c-abi`, `procedural-bank`, `slab-mib-16`, `encoder` features | `crates.io`-ready |
 
 ## Quickstart
@@ -59,12 +59,12 @@ Or drop directly into **Three.js** ([`@gerry-engine/audio-three`](../../examples
 
 | Criterion | `@gerry-engine/audio` | Native WebAudio `PannerNode` | Google Resonance Audio | Valve Steam Audio (Wasm) | Google Omnitone |
 | --- | --- | --- | --- | --- | --- |
-| **Bundle Cost (Brotli)** | ~48–51 KiB total (JS + Wasm) | 0 KiB (browser built-in) | ~80–120 KiB JS + legacy ScriptProcessor/Worklet | Several hundred KiB+ Wasm | ~25 KiB JS |
+| **Bundle Cost (Brotli-11)** | ~55.0–57.7 KB entry stack (~67.4 KB full `dist/` + Wasm) | 0 KB (browser built-in) | ~80–120 KB JS + legacy ScriptProcessor/Worklet | Several hundred KB+ Wasm | ~25 KB JS |
 | **Voice Ceiling & Steal Protection** | 64 + 8 dedicated 8 ms click-free steal-fade lanes in single C-ABI Wasm | Per-node JS/C++ overhead scales linearly; browser-dependent HRTF zipper noise & Firefox bugs | Ambisonics bus (no native priority voice stealer) | High voice cost | Ambisonic soundfield only (no point voices) |
 | **Occlusion & Obstruction** | Built-in 5-ray aperture + `BoxOccluders` + wall thickness + BVH raycast adapter | None built-in | Shoebox room reflections only (not arbitrary world geometry) | Multi-bounce Embree/Radeon Rays pathing + geometric diffraction (gold standard for offline/heavy scenes) | None |
 | **Custom DSP Latency & GC** | Single Wasm `AudioWorklet` (`0` JS/Wasm heap allocs in `process()`); SAB SPSC & Mode B pool | Graph node scheduling per source | Higher JS glue overhead | Heavy C++ runtime wrapper | Lightweight SH rotation |
 
-**Choose `@gerry-engine/audio` when** you need deterministic cross-browser 3D binaural sound, built-in 5-ray world geometry occlusion, priority ducking/steal protection, and FDN reverb inside a ~50 KiB compressed payload without shipping megabytes of C++ runtime.
+**Choose `@gerry-engine/audio` when** you need deterministic cross-browser 3D binaural sound, built-in 5-ray world geometry occlusion, priority ducking/steal protection, and FDN reverb inside a ~57.7 KB compressed entry payload (~55.0 KB with `lite` Wasm) without shipping megabytes of C++ runtime.
 **Choose Steam Audio when** you need full multi-bounce geometric acoustic ray-tracing, impulse-response convolution reverb, and complex baked acoustic probes and can afford its binary/CPU budget.
 **Choose Omnitone or `PannerNode` when** you only decode Ambisonic 360° video audio streams (`Omnitone`) or have a handful of simple unoccluded SFX and want strictly 0 KiB overhead (`PannerNode`).
 

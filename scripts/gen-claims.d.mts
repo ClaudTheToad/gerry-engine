@@ -31,10 +31,12 @@ export function runGenClaims(options?: {
   readonly check?: boolean;
   readonly dryRun?: boolean;
   readonly requireMarkers?: boolean;
+  readonly allowWasmDrift?: boolean;
 }): {
   readonly ok: boolean;
   readonly mismatches: readonly string[];
   readonly updatedFiles: readonly string[];
+  readonly driftedFiles: readonly string[];
   readonly block: string;
 };
 
@@ -46,5 +48,6 @@ export function parseArgs(argv: readonly string[]): {
   check: boolean;
   dryRun: boolean;
   requireMarkers: boolean;
+  allowWasmDrift: boolean;
   help: boolean;
 };

@@ -309,6 +309,121 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
     expect(missingMarkersProc.stderr).toMatch(/missing.*claims:start/i);
   });
 
+  it('allows minor .wasm and audio-host drift only with --allow-wasm-drift while rejecting pure-JS or manifest drift', () => {
+    const root = makeTempDir('gerry-claims-drift-');
+    const wasmDir = join(root, 'wasm');
+    const audioHostDist = join(root, 'packages/audio-host/dist');
+    const runtimeDist = join(root, 'packages/runtime/dist');
+    mkdirSync(wasmDir, { recursive: true });
+    mkdirSync(audioHostDist, { recursive: true });
+    mkdirSync(runtimeDist, { recursive: true });
+
+    const wasmBytes = Buffer.alloc(120_000);
+    let prng = 0x12345678;
+    for (let i = 0; i < wasmBytes.length; i++) {
+      prng ^= prng << 13;
+      prng ^= prng >>> 17;
+      prng ^= prng << 5;
+      wasmBytes[i] = prng & 0xff;
+    }
+    writeFileSync(join(wasmDir, 'gerry_audio_dsp.wasm'), wasmBytes);
+    writeFileSync(join(audioHostDist, 'gerry_audio_dsp.wasm'), wasmBytes);
+    writeFileSync(join(audioHostDist, 'index.js'), 'export const host = "alpha";\n', 'utf8');
+    writeFileSync(join(runtimeDist, 'index.js'), 'export const runtime = "stable-js";\n', 'utf8');
+
+    const manifest = {
+      tag: 'v0.3.0',
+      files: [{ name: 'gerry_audio_dsp.wasm', bytes: wasmBytes.length, sha256: 'b'.repeat(64) }],
+    };
+    writeFileSync(join(root, 'release-manifest.json'), JSON.stringify(manifest), 'utf8');
+    writeFileSync(
+      join(root, 'README.md'),
+      '# Gerry Engine\n\n<!-- claims:start -->\nold\n<!-- claims:end -->\n',
+      'utf8',
+    );
+
+    const baselineSizes = measureRepositorySizes({ repoRoot: root, wasmDir: 'wasm' });
+    writeFileSync(join(root, 'size-report.json'), JSON.stringify(baselineSizes), 'utf8');
+    runGenClaims({
+      repoRoot: root,
+      manifestPath: 'release-manifest.json',
+      sizesPath: 'size-report.json',
+    });
+
+    // Simulate minor cross-OS / compiler drift in compiled .wasm & wasm-embedding audio-host only:
+    // replace a 6 KB slice with repeating zeros so compressed gzip9/brotli11 changes by several KB
+    // while raw .wasm size remains identical to the manifest.
+    const driftedWasm = Buffer.from(wasmBytes);
+    driftedWasm.fill(0, 0, 6_000);
+    writeFileSync(join(wasmDir, 'gerry_audio_dsp.wasm'), driftedWasm);
+    writeFileSync(join(audioHostDist, 'gerry_audio_dsp.wasm'), driftedWasm);
+    const driftedSizes = measureRepositorySizes({ repoRoot: root, wasmDir: 'wasm' });
+    writeFileSync(join(root, 'size-report.json'), JSON.stringify(driftedSizes), 'utf8');
+
+    // Strict default rejects .wasm / audio-host drift
+    expect(
+      runGenClaims({
+        repoRoot: root,
+        manifestPath: 'release-manifest.json',
+        sizesPath: 'size-report.json',
+        check: true,
+        requireMarkers: true,
+      }).ok,
+    ).toBe(false);
+
+    // --allow-wasm-drift accepts minor .wasm and audio-host compressed/embedded deltas
+    const driftAllowed = runGenClaims({
+      repoRoot: root,
+      manifestPath: 'release-manifest.json',
+      sizesPath: 'size-report.json',
+      check: true,
+      requireMarkers: true,
+      allowWasmDrift: true,
+    });
+    expect(driftAllowed.ok).toBe(true);
+    expect(driftAllowed.driftedFiles).toEqual(['README.md']);
+
+    // Manifest tag/checksum drift must STILL fail even with --allow-wasm-drift
+    writeFileSync(
+      join(root, 'release-manifest.json'),
+      JSON.stringify({
+        tag: 'v0.3.1',
+        files: [{ name: 'gerry_audio_dsp.wasm', bytes: wasmBytes.length, sha256: 'c'.repeat(64) }],
+      }),
+      'utf8',
+    );
+    expect(
+      runGenClaims({
+        repoRoot: root,
+        manifestPath: 'release-manifest.json',
+        sizesPath: 'size-report.json',
+        check: true,
+        requireMarkers: true,
+        allowWasmDrift: true,
+      }).ok,
+    ).toBe(false);
+    writeFileSync(join(root, 'release-manifest.json'), JSON.stringify(manifest), 'utf8');
+
+    // Pure-JS package change must STILL fail even with --allow-wasm-drift
+    writeFileSync(
+      join(runtimeDist, 'index.js'),
+      `export const runtime = "${'x'.repeat(500)}";\n`,
+      'utf8',
+    );
+    const pureJsDriftSizes = measureRepositorySizes({ repoRoot: root, wasmDir: 'wasm' });
+    writeFileSync(join(root, 'size-report.json'), JSON.stringify(pureJsDriftSizes), 'utf8');
+    expect(
+      runGenClaims({
+        repoRoot: root,
+        manifestPath: 'release-manifest.json',
+        sizesPath: 'size-report.json',
+        check: true,
+        requireMarkers: true,
+        allowWasmDrift: true,
+      }).ok,
+    ).toBe(false);
+  });
+
   it('builds pure-ESM packages cleanly via scripts/build-packages.mjs and isolates opus-decoder.worker.js', async () => {
     const built = await buildPackages({
       repoRoot: REPO_ROOT,

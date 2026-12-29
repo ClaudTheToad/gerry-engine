@@ -173,7 +173,7 @@ Measured empirically on `rustc 1.98.1`, `pnpm 10.22.0` (targeting `Node ^22.22.2
 | **AI & Navigation Benchmarks (`nav_gate_03` / `ai_gate_04` / `nav_zigzag_baseline`)** | `ai_step_10k_crowd_mobile` = **`175.81 µs`**, `ai_step_10k_crowd_ultra` = **`484.20 µs`**, `ai_step_50k_crowd_ultra` = **`1.0666 ms`**, `ai_step_200_rich_full_perception_astar_orca` = **`113.02 µs`**, `full_60hz_sim_tick_and_cull_50k_nav` = **`471.51 µs`**, `slice_world_plus_nav_step_tick_combat` = **`68.162 µs`**, `10/10` maps `cell/oct = 1.0000`, `open` smooth `cont/euc = 1.0000`, `0` steady-state heap allocs ([`docs/ai/RESULTS.md`](./docs/ai/RESULTS.md)) |
 | **Gate 0.4 — 64-Voice Occluded 3D Audio DSP** (`22,500` quanta / 60s @ 48 kHz, strict `bench:dsp`) | Active **`median = 0.237 ms`**, **`p95 = 0.332 ms`**, **`p99 = 0.356 ms`** (`13.3%` of `2.667 ms` budget, `<= 0.45 ms` strict gate); silence-decay ratio **`0.036×`** (**`0`** internal/output subnormals, **`0`** underruns/drops, `peak = 0.48340`) |
 | **DSP Psychoacoustic, Limiter & Codec Probes (`8–192 kHz`)** | Continuous 3-biquad Cytomic HRTF **`<= 0.02 dB`** LF spread & azimuth-neutral zenith \| 4-point cubic Lagrange FIR ITD \| Hann-weighted pre-decimation anti-aliasing \| adaptive BS.1770-4 Annex 2 true-peak (`4×`/`2×`/`1×`, **`<= -0.30 dBTP`**) \| SR-invariant `10 ms` exponential faders \| Obstruction reverb 4 kHz HF error **`0.00 dB`** \| `Master` mute **`0.00000`** \| `32`-slot latched streaming refills & SPSC voice-ended ring |
-| **Automated Verification Suites** | **`151`** Rust workspace tests (`gerry-abi` 10, `gerry-audio-dsp` 43, `gerry-sim` 83, `xtask` 15) + `dim2` (`80`) + `deterministic` (`83`) + `dim2,deterministic` (`80`) \| **`236`** Vitest tests across **`33`** suites \| Playwright E2E suites (`audio-standalone`, `foundry`, `gates`) |
+| **Automated Verification Suites** | **`151`** Rust workspace tests (`gerry-abi` 10, `gerry-audio-dsp` 43, `gerry-sim` 83, `xtask` 15) + `dim2` (`80`) + `deterministic` (`83`) + `dim2,deterministic` (`80`) \| **`237`** Vitest tests across **`33`** suites \| **`14`** Playwright E2E tests across **`3`** specs (`audio-standalone`, `foundry`, `gates`) |
 
 ---
 
@@ -237,7 +237,7 @@ audio.attach(emitterNode, BuiltinProceduralAssetId.DecorrelatedWindAmbience, {
 ```
 
 - Pack custom WAV assets (`8/16/24/32-bit PCM` & `IEEE float`) into 4:1 IMA-ADPCM `.gab` banks with [`@gerry-engine/audio-pack`](./packages/audio-pack/README.md), stream long `.gab` or WebCodecs **Opus** tracks via `AudioStream`, and transition dynamic mixes with `MixSnapshotManager`.
-- Standalone audio package payload telemetry is tracked in [`docs/audio/README.md`](./docs/audio/README.md): in v0.3.0, `gerry_audio_dsp.wasm` alone is **`90.0 KB` raw / `25.8 KB` brotli-11** (`70.2 KB` / `23.1 KB` `lite`), while `@gerry-engine/audio` + `@gerry-engine/audio-host` + an adapter + Wasm combined adds JS host/adapter code on top of the `.wasm` binary (`~50 KiB` brotli-11 stack).
+- Standalone audio package payload telemetry is tracked in [`docs/audio/README.md`](./docs/audio/README.md): in v0.3.0, `gerry_audio_dsp.wasm` alone is **`90.0 KB` raw / `25.8 KB` brotli-11** (`70.2 KB` / `23.1 KB` `lite`), while `@gerry-engine/audio` (`15.4 KB` `index.js` / `21.6 KB` `dist/` br) + `@gerry-engine/audio-host` (`15.1 KB` `index.js` / `18.6 KB` JS `dist/` br) + `@gerry-engine/audio-three` (`1.3 KB` br) + `gerry_audio_dsp.wasm` (`25.8 KB` br) totals **`~57.7 KB` brotli-11** for the entry stack (`~55.0 KB` with `lite`; `~67.4 KB` across full `dist/` + Wasm).
 
 ---
 
@@ -256,7 +256,7 @@ Condition 3D/2D assets and verify production bundles before shipping (see [`tool
 
 - **Native Criterion vs. Wasm Browser/Node Full-Tick Benchmarks**: Native Criterion benchmarks (`cargo bench -p gerry-sim`, e.g. `223.8 µs` full 60 Hz sim + cull on settled ticks) measure native machine instructions on a settled scene and are faster than in-browser WebAssembly execution. Measure actual WebAssembly `sim_step` cost via **`pnpm bench:wasm`** (`scripts/bench-sim-wasm.mjs`) and Chromium `requestMetrics().p95SimStepMs`.
 - **Flow-Field Scalar Integration + SIMD Steering**: Weighted Octile Dijkstra wavefronts, tiled portal/island updates, and resumable A\*/Theta\* in `crates/gerry-sim` run as deterministic scalar kernels, while 65k flowgen row generation, spatial-hash avoidance, Context Steering/ORCA-lite, and 15 Hz crowd locomotion execute via IEEE-754 strict `wasm32` `simd128` vector loops (with `0` `relaxed-simd` ops).
-- **Standalone Audio Wasm vs. Full Stack Footprint**: The `25.8 KB` brotli-11 (`90.0 KB` raw) measurement covers `gerry_audio_dsp.wasm` alone (`23.1 KB` / `70.2 KB` `lite`); including `@gerry-engine/audio-host`, `@gerry-engine/audio`, and a Three/Babylon adapter totals `~50 KiB` brotli-11 (`docs/audio/README.md`).
+- **Standalone Audio Wasm vs. Full Stack Footprint**: The `25.8 KB` brotli-11 (`90.0 KB` raw) measurement covers `gerry_audio_dsp.wasm` alone (`23.1 KB` / `70.2 KB` `lite`); including `@gerry-engine/audio-host` (`15.1 KB` `index.js` br), `@gerry-engine/audio` (`15.4 KB` `index.js` br), and `@gerry-engine/audio-three` (`1.3 KB` br) totals **`~57.7 KB` brotli-11** for the entry stack (`~55.0 KB` with `lite`; `~67.4 KB` across full JS `dist/` + `gerry_audio_dsp.wasm`, see [`docs/audio/README.md`](./docs/audio/README.md)).
 - **Zero-Alloc Scope**: "Zero steady-state heap allocations" applies strictly to the hot fixed-timestep Rust `sim_step` loop (`256 KiB` bump arena), AudioWorklet DSP `process()`, and steady-state JS render/audio frame loops — **not** one-time startup initialization (`init_stress_world`, asset cooking/decoding, GCOL staging) or discrete Pause/Card DOM state updates.
 
 ---
@@ -319,14 +319,14 @@ pnpm bench:dsp                       # Strict Gate 0.4 wall-clock p99 <= 0.45 ms
 pnpm bench:wasm                      # Measure compiled .wasm footprint & steady-state Wasm step timings
 pnpm audit --audit-level=high
 
-# 5. Offline asset cooker self-test & Mode A bundle doctor (see tools/asset-cooker/README.md)
+# 5. Offline asset cooker self-test & build production Vite 8 bundles (`apps/sandbox/dist` & `apps/bench-harness/dist`)
 pnpm cook:asset --self-test
-node packages/cli/bin/gerry.mjs doctor --bundle apps/sandbox/dist --json
-
-# 6. Build production Vite 8 bundles (`apps/sandbox/dist` & `apps/bench-harness/dist`)
 pnpm build
 
-# 7. Run Playwright E2E Gates (9/9: WebGPU, WebGL 2, ?noPost=1 HUD + F3, KTX2/GLB CSP, Mode B, non-COOP/COEP, /gerry-engine/ subpath, AudioWorklet, Resize)
+# 6. Verify Mode A sandbox bundle footprint (<= 160 KiB, 0 eager Three.js imports) after `pnpm build`
+node packages/cli/bin/gerry.mjs doctor --bundle apps/sandbox/dist --json
+
+# 7. Run Playwright E2E Suites (14 tests across 3 specs: audio-standalone, foundry, gates)
 pnpm test:e2e --project=hardware-gpu      # Local hardware WebGPU + WebGL 2 + AudioWorklet + CDP Reflow
 pnpm test:e2e:ci                          # Cross-platform CI SwiftShader profile against production `vite preview`
 
@@ -373,7 +373,7 @@ pnpm dev
 ## GitHub Release & Publishing
 
 - **Node 24 SHA-Pinned CI & GitHub Pages**:
-  - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) pins 100% of Actions to live-verified Node 24 / shell-composite 40-char commit SHAs with `persist-credentials: false`, uses PR-only `cancel-in-progress`, downloads SHA-256-verified Binaryen `version_134.a`, verifies Rust MSRV `1.90.0` via explicit `RUSTUP_TOOLCHAIN=1.90.0` + `rustc --version` assertion across all host/feature/`wasm32` targets (including `dim2,deterministic`), runs full 7-target Clippy + tests + post-build `XTASK_REQUIRE_WASM_BINARIES=1` Wasm binary verification + benches + rustdoc, enforces `scripts/gen-claims.mjs --check --require-markers` against `measure-sizes.mjs`, audits Rust (`cargo audit` via `rustsec/actions/cargo-audit-install`) & JS/TS (`pnpm audit --audit-level=high`), runs Windows & macOS smoke matrices, uploads both `sandbox-dist` & `bench-harness-dist` (verifying `dist/wasm/` & `favicon.svg`), runs Verdaccio `template-e2e` across both `3d` and `2d` scaffolds (`gerry doctor --bundle dist`), and executes Playwright E2E gates against production `vite preview`.
+  - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) pins 100% of Actions to live-verified Node 24 / shell-composite 40-char commit SHAs with `persist-credentials: false`, uses PR-only `cancel-in-progress`, downloads SHA-256-verified Binaryen `version_134.a`, verifies Rust MSRV `1.90.0` via explicit `RUSTUP_TOOLCHAIN=1.90.0` + `rustc --version` assertion across all host/feature/`wasm32` targets (including `dim2,deterministic`), runs full 7-target Clippy + tests + post-build `XTASK_REQUIRE_WASM_BINARIES=1` Wasm binary verification + benches + rustdoc, enforces `scripts/gen-claims.mjs --check --require-markers --allow-wasm-drift` against `measure-sizes.mjs`, audits Rust (`cargo audit` via `rustsec/actions/cargo-audit-install`) & JS/TS (`pnpm audit --audit-level=high`), runs Windows & macOS smoke matrices, uploads both `sandbox-dist` & `bench-harness-dist` (verifying `dist/wasm/` & `favicon.svg`), runs Verdaccio `template-e2e` across both `3d` and `2d` scaffolds (`gerry doctor --bundle dist`), and executes Playwright E2E gates against production `vite preview`.
   - [`.github/workflows/pages.yml`](./.github/workflows/pages.yml) deploys `apps/sandbox` to GitHub Pages (`https://alexandrecoutu82-source.github.io/gerry-engine/`) only after a `push` run of `CI` succeeds on `main` in the same repository (blocking fork-PR `workflow_run` triggers), with `pages: read` on `build`, `actions/configure-pages` `base_path` normalization, and pre-upload verification of `dist/index.html` asset paths, `favicon.svg`, and `dist/wasm/*.wasm`.
 - **Two-Job Isolated Signed Draft Tag Releases (`v*.*.*`)**:
   - Pushing a semver tag (`git tag v0.3.0 && git push origin v0.3.0`) triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml):
