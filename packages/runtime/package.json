@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/runtime",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Gerry Engine isometric Mode A (Dedicated Worker + OffscreenCanvas + SAB) and Mode B (Main-Thread & mobile WebView fallback) runtime host & bootstrapper.",
   "license": "Apache-2.0 OR MIT",
   "repository": {

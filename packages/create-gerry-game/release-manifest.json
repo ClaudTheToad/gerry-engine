@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "engine": "0.3.0",
-  "tag": "v0.3.0",
+  "engine": "0.4.0",
+  "tag": "v0.4.0",
   "repo": "alexandrecoutu82-source/gerry-engine",
   "signerWorkflow": "alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml",
   "abiVersion": "0x00030000",
@@ -11,13 +11,13 @@
     {
       "role": "sim-simd128",
       "name": "gerry_sim_simd128.wasm",
-      "sha256": "9f52e13ed3a6e7d84a6f65845649df214f2652a80019ed7ea7ca15d980482916",
+      "sha256": "e0ac7b7faa62380282f50aa6b012e35c0b257db923f1ca48b68a362e9e29876c",
       "bytes": 2259952
     },
     {
       "role": "sim-relaxed",
       "name": "gerry_sim_relaxed.wasm",
-      "sha256": "940790e92cac1948dc2606846179a342351cf5ce45250e72f1e1538bbbb09661",
+      "sha256": "233c310d625726d0897d3527eab5f94022976567a3177443f4108a21af92a8fd",
       "bytes": 2266606
     },
     {
@@ -29,7 +29,7 @@
     {
       "role": "sim-2d-relaxed",
       "name": "gerry_sim_2d_relaxed.wasm",
-      "sha256": "69b50b1e651b628296eea9f1ce1acfeddbe1bc301ec60e3752f0e9257356f32b",
+      "sha256": "2997821dd29928cc9d1c15a227c000e92c487025bc6e211fce5cf1b80a599ecc",
       "bytes": 1692363
     },
     {

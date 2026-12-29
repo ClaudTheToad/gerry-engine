@@ -115,13 +115,13 @@ importers:
   packages/audio:
     dependencies:
       '@gerry-engine/audio-host':
-        specifier: ^0.3.0
+        specifier: ^0.4.0
         version: link:../audio-host
 
   packages/audio-babylon:
     dependencies:
       '@gerry-engine/audio':
-        specifier: ^0.3.0
+        specifier: ^0.4.0
         version: link:../audio
 
   packages/audio-host: {}
@@ -131,7 +131,7 @@ importers:
   packages/audio-three:
     dependencies:
       '@gerry-engine/audio':
-        specifier: ^0.3.0
+        specifier: ^0.4.0
         version: link:../audio
     devDependencies:
       '@types/three':

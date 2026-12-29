@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/sandbox",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Gerry Engine interactive 50,000-entity WebGPU + Wasm SIMD128 stress-arena sandbox for desktop and mobile browsers.",
   "license": "Apache-2.0 OR MIT",
   "repository": {

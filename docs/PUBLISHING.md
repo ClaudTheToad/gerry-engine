@@ -45,6 +45,6 @@ Crates are published via `rust-lang/crates-io-auth-action` (OIDC Trusted Publish
 
 npm and crates.io require a package/crate to exist before configuring an OIDC Trusted Publisher:
 
-1. Perform the initial `0.3.0` bootstrap publish with a short-lived 2FA/granular token (local or protected environment), then revoke the token immediately.
+1. Perform the initial `0.4.0` bootstrap publish with a short-lived 2FA/granular token (local or protected environment), then revoke the token immediately.
 2. Register `publish.yml` (`environment: npm` / `environment: crates-io`) as the Trusted Publisher on each npm package and crates.io crate.
 3. Subsequent releases publish purely via short-lived OIDC tokens with zero long-lived secrets stored in GitHub Actions.

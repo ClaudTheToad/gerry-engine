@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/vite-plugin",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Vite 8 plugins for Gerry Engine: COOP/COEP/CORP isolation headers, layered strict CSP, Basis ESM shim, and automatic verified Wasm resolution.",
   "license": "Apache-2.0 OR MIT",
   "repository": {

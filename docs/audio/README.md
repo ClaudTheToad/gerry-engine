@@ -6,7 +6,7 @@ Standalone, zero-GC 3D psychoacoustic WebAudio + `#![no_std]` WebAssembly DSP en
 
 | Package | Role | Bundle Size (Minified / Brotli-11) |
 | --- | --- | --- |
-| [`@gerry-engine/audio-host`](../../packages/audio-host/README.md) | Raw C-ABI Worklet kernel, SAB SPSC (`66,048 B`) & Mode B transferable pool (`4 × 4,224 B`), coalescing slab PCM uploader | `59.8 KB` `index.js` (`15.1 KB` br), `11.9 KB` `worklet-entry.js` (`3.5 KB` br); `231.9 KB` `dist/` (`67.6 KB` br, includes `.wasm`) |
+| [`@gerry-engine/audio-host`](../../packages/audio-host/README.md) | Raw C-ABI Worklet kernel, SAB SPSC (`66,048 B`) & Mode B transferable pool (`4 × 4,224 B`), lazy `./uploader` & `./gate`, standalone `worklet-entry.js` | `23.6 KB` `index.js` (`6.9 KB` br; `49.2 KB` / `13.8 KB` br w/ shared chunks), `11.9 KB` `worklet-entry.js` (`3.5 KB` br); `240.5 KB` `dist/` (`72.4 KB` br, includes `.wasm`) |
 | `gerry_audio_dsp.wasm` (`full`) | `#![no_std]` SIMD128 DSP engine with `56 MiB` sample slab + 8 procedural SFX/VO/Music assets (`64 MiB` fixed memory) | `90.0 KB` raw (`25.8 KB` br) |
 | `gerry_audio_dsp.lite.wasm` (`lite`) | Slim `16 MiB` mobile sample slab (`20 MiB` fixed memory, zero procedural bank) | `70.2 KB` raw (`23.1 KB` br) |
 | [`@gerry-engine/audio`](../../packages/audio/README.md) | Ergonomic façade: `Listener`, `Buses` (`fadeTo`), `reverbZones`, `doppler`, 5-ray occlusion, `.gab` / WebCodecs Opus streaming, `MixSnapshotManager`, EN/FR strings | `57.9 KB` `index.js` (`15.4 KB` br); `75.5 KB` `dist/` (`21.6 KB` br) |
@@ -59,12 +59,12 @@ Or drop directly into **Three.js** ([`@gerry-engine/audio-three`](../../examples
 
 | Criterion | `@gerry-engine/audio` | Native WebAudio `PannerNode` | Google Resonance Audio | Valve Steam Audio (Wasm) | Google Omnitone |
 | --- | --- | --- | --- | --- | --- |
-| **Bundle Cost (Brotli-11)** | ~55.0–57.7 KB entry stack (~67.4 KB full `dist/` + Wasm) | 0 KB (browser built-in) | ~80–120 KB JS + legacy ScriptProcessor/Worklet | Several hundred KB+ Wasm | ~25 KB JS |
+| **Bundle Cost (Brotli-11)** | ~53.6–56.3 KB entry+chunks + Wasm (~49.5 KB `index.js` entries + Wasm; ~72.1 KB full JS `dist/` + Wasm) | 0 KB (browser built-in) | ~80–120 KB JS + legacy ScriptProcessor/Worklet | Several hundred KB+ Wasm | ~25 KB JS |
 | **Voice Ceiling & Steal Protection** | 64 + 8 dedicated 8 ms click-free steal-fade lanes in single C-ABI Wasm | Per-node JS/C++ overhead scales linearly; browser-dependent HRTF zipper noise & Firefox bugs | Ambisonics bus (no native priority voice stealer) | High voice cost | Ambisonic soundfield only (no point voices) |
 | **Occlusion & Obstruction** | Built-in 5-ray aperture + `BoxOccluders` + wall thickness + BVH raycast adapter | None built-in | Shoebox room reflections only (not arbitrary world geometry) | Multi-bounce Embree/Radeon Rays pathing + geometric diffraction (gold standard for offline/heavy scenes) | None |
 | **Custom DSP Latency & GC** | Single Wasm `AudioWorklet` (`0` JS/Wasm heap allocs in `process()`); SAB SPSC & Mode B pool | Graph node scheduling per source | Higher JS glue overhead | Heavy C++ runtime wrapper | Lightweight SH rotation |
 
-**Choose `@gerry-engine/audio` when** you need deterministic cross-browser 3D binaural sound, built-in 5-ray world geometry occlusion, priority ducking/steal protection, and FDN reverb inside a ~57.7 KB compressed entry payload (~55.0 KB with `lite` Wasm) without shipping megabytes of C++ runtime.
+**Choose `@gerry-engine/audio` when** you need deterministic cross-browser 3D binaural sound, built-in 5-ray world geometry occlusion, priority ducking/steal protection, and FDN reverb inside a ~56.3 KB compressed entry+chunks payload (~53.6 KB with `lite` Wasm) without shipping megabytes of C++ runtime.
 **Choose Steam Audio when** you need full multi-bounce geometric acoustic ray-tracing, impulse-response convolution reverb, and complex baked acoustic probes and can afford its binary/CPU budget.
 **Choose Omnitone or `PannerNode` when** you only decode Ambisonic 360° video audio streams (`Omnitone`) or have a handful of simple unoccluded SFX and want strictly 0 KiB overhead (`PannerNode`).
 

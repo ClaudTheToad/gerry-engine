@@ -5,6 +5,32 @@ All notable changes to **Gerry Engine** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-28
+
+### Added
+- **Scene Bundle Binary Format & Pipeline (`.gscnb` / `gerry.gscene.bin/1`)**:
+  - `gerry cook bundle` CLI command (`@gerry-engine/cli` & `@gerry-engine/asset-cooker`) compiles `.gscene.json` scenes and binary assets into single-fetch `.gscnb` containers (`gerry.gscene.bin/1`) with multi-bundle digest collision keying and multi-prefix `SceneBundleAssetResolver` lookup (`@gerry-engine/gameplay` & `@gerry-engine/runtime`).
+  - `apps/sandbox` now supports `?bundle=1` to load `foundry-breach.gscnb` directly via the single-fetch binary bundle loader.
+- **Pooled Spot Shadow Atlas & WebGPU Indirect Culling (`@gerry-engine/renderer-webgpu`)**:
+  - Added a pooled lazy `2048×2048` 4-tap PCF local spot shadow atlas with WebGL2 UBO shadow matrices/rects staying within `<= 14` fragment samplers, plus a WebGL2 `high-60hz` 2-cascade CSM cap.
+  - Added `CohortIndirectCuller` WebGPU compute indirect culling with automatic Wasm culling fallback, plus `warmupScenePipelinesAsync()` for async pipeline/shader warm-up.
+  - Added `.once()` `DecalEvalStruct` binding and GLSL snippet deduplication across PBR/cohort material shaders.
+- **Opt-In Live Engine Inspector & Interactive 2D Showcase**:
+  - Added `@gerry-engine/runtime/inspector` (`./inspector`) and `EngineInspectorController` (`?inspector=1` in `apps/sandbox`) with lazy `@gerry-engine/ui-layer` mounting so default Mode A bundles pay zero inspector or UI overhead.
+  - Added `g.scene.emitterVoice(id)` binding on scene handles (`@gerry-engine/gameplay`).
+  - Added the interactive `?dim=2` (*Sector 2D — Tiled Breach*) sandbox showcase and expanded Foundry shadow-casting spot lighting.
+- **Expanded Verification & Bundle Diagnostics**:
+  - Added sorted per-chunk reporting and `--max-entry-bytes` gating to `gerry doctor --bundle` (`@gerry-engine/cli`).
+  - Expanded Playwright hardware-GPU E2E suites with `Foundry 05` and `Dim2 01` (`16` tests per browser profile across `audio-standalone`, `foundry`, and `gates`).
+
+### Changed
+- **Lockstep Version Bump (`0.4.0`)**: Synchronized workspace Rust crates (`Cargo.toml`, `Cargo.lock`), npm packages (`@gerry-engine/*`, `create-gerry-game`), `pnpm-lock.yaml`, CLI/scaffold release manifests (`0.4.0` / `v0.4.0`), `gerry-cli/0.4.0` User-Agent, examples, and documentation.
+- **Mode A & Audio Host Bundle Splitting**: Extracted standalone `worklet-entry.js` and lazy `./uploader` (`pcm-uploader.js`) and `./gate` (`gate-0-4-browser.js`) entrypoints from `@gerry-engine/audio-host`, reducing `index.js` to `23.6 KB` raw (`6.9 KB` brotli-11) and keeping the `create-gerry-game` Mode A eager scaffold entry under `100 KB` (`3,489 B` src / `3,357 B` dist) and `apps/sandbox` at `5,751 B` raw (`2,190 B` brotli-11).
+- **WebGL2 Default Post-Processing & Scene Init Dedup**: Disabled WebGL2 GTAO by default for higher frame stability and deduplicated `flushInitCommands()` initialization commands in `@gerry-engine/gameplay`.
+
+### Fixed
+- **2D (`dim2`) XY Navigation Avoidance Focus**: Fixed `gerry-sim` `dim2` navigation avoidance focus so XY camera targets and door state toggles track in 2D space (`dim2_nav_avoid_focus_tracks_xy_camera_and_door_toggle`), verified across `dim2` and `dim2,deterministic` Cargo test matrices (`81` tests each).
+
 ## [0.3.0] - 2026-12-28
 
 ### Added
@@ -97,5 +123,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Renderer, Runtime, Input, UI & Tooling**: Replaced Three `KTX2Loader` inheritance with standalone `CspSafeKTX2Loader` (eliminating `57.5 KB` dead `basis_transcoder-*.js` emission and fixing cubemap `face` arg), isolated Basis transcoder worker CSP (`'unsafe-eval'` strictly scoped away from document/engine worker), added zero-`blob:` GLB `createImageBitmap` decoder, fixed `?noPost=1` to genuinely skip `EnginePostPipeline` and render fallback HUD with MSAA, wrapped FXAA input in a depthless `rtt` target, added `onDeviceLost`/`onContextRestored` recovery hooks & tuned CSM bias/bidirectional resize `far`, added post-READY worker crash teardown + idempotent `dispose()` + `pageshow` BFCache recovery, fixed initial FPS seeding & hitch clamping + paused resize input zeroing, fixed L2/R2 trigger double-fire & unlocked drag pointer capture, resolved all 4 WCAG 2.1 AA Pause UI ARIA issues + 2-column 720p fit + Mouse Sensitivity / Invert-Y controls, fixed `tools/asset-cooker` normal maps (3-channel RGB), 80 B bounded KTX2 reads, `in===out` rejection & `--root` containment, added `favicon.svg` to both apps, and expanded Playwright E2E to 9 gates.
 - **GitHub Distribution, CI/CD, Legal & Scripts**: Fixed P0 mutually exclusive `gh release create --notes-file --generate-notes` in `release.yml` via `gh api` notes synthesis, upgraded all GitHub Actions across `ci.yml`/`pages.yml`/`release.yml` to live-verified Node 24 / shell-composite SHAs (including `upload-pages-artifact@v5.0.1`), added `rust-audit` (`rustsec/actions/cargo-audit-install`), `dim2,deterministic` CI/MSRV coverage, post-build `xtask` binary verification, `bench-harness-dist` CI E2E upload/download, `pages.yml` base-path & `favicon.svg` checks, full 9-manifest + `CHANGELOG.md` release parity, fixed Cloudflare Pages `_headers` invalid multi-splat patterns, reproduced verbatim `libm-0.2.16/LICENSE.txt` copyrights & Basis/Zstd/Emscripten attributions in `THIRD_PARTY_NOTICES.md`, added local release staging dirs to `.gitignore`, and added `--allow-noop` + GitHub Pages Live Demo URL substitution support to `scripts/configure-repo.mjs`.
 
+[0.4.0]: https://github.com/alexandrecoutu82-source/gerry-engine/releases/tag/v0.4.0
 [0.3.0]: https://github.com/alexandrecoutu82-source/gerry-engine/releases/tag/v0.3.0
 [0.1.0]: https://github.com/alexandrecoutu82-source/gerry-engine/releases/tag/v0.1.0

@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/audio-three",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "Apache-2.0 OR MIT",
   "description": "Three.js adapter for @gerry-engine/audio (camera sync, Object3D attachments, and zero-GC raycast occlusion).",
   "repository": {
@@ -44,7 +44,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@gerry-engine/audio": "^0.3.0"
+    "@gerry-engine/audio": "^0.4.0"
   },
   "peerDependencies": {
     "three": ">=0.170.0"
