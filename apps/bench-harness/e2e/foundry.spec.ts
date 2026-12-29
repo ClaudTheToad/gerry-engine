@@ -700,7 +700,9 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), 'gerry-scaffold-e2e-'));
     const projectDir = join(tmpRoot, 'scaffold-smoke');
     const threeJunction = join(projectDir, 'node_modules/three');
-    const wasmDir = resolve(REPO_ROOT, 'packages/abi/wasm');
+    const wasmDir = existsSync(resolve(REPO_ROOT, 'packages/abi/wasm/gerry_sim_simd128.wasm'))
+      ? resolve(REPO_ROOT, 'packages/abi/wasm')
+      : resolve(REPO_ROOT, 'apps/sandbox/dist/wasm');
     let previewServer: { url: string; close: () => Promise<void> } | null = null;
 
     try {
@@ -720,6 +722,11 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
         ],
         { encoding: 'utf8' },
       );
+      if (scaffoldProc.status !== 0) {
+        console.error(
+          `[Foundry 04] create-gerry-game failed (status=${scaffoldProc.status}, error=${scaffoldProc.error?.message ?? 'none'}):\nstdout:\n${scaffoldProc.stdout}\nstderr:\n${scaffoldProc.stderr}`,
+        );
+      }
       expect(scaffoldProc.status).toBe(0);
 
       const wasmProc = spawnSync(
@@ -731,6 +738,11 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
           encoding: 'utf8',
         },
       );
+      if (wasmProc.status !== 0) {
+        console.error(
+          `[Foundry 04] gerry wasm ensure failed (status=${wasmProc.status}, wasmDir=${wasmDir}, error=${wasmProc.error?.message ?? 'none'}):\nstdout:\n${wasmProc.stdout}\nstderr:\n${wasmProc.stderr}`,
+        );
+      }
       expect(wasmProc.status).toBe(0);
 
       mkdirSync(join(projectDir, 'node_modules'), { recursive: true });
