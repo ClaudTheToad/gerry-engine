@@ -20,6 +20,7 @@ import {
 import {
   SceneBundleAssetResolver,
   type SceneBundleEntriesInput,
+  computeBundlePayloadDigest,
   hasGscnbMagic,
   isGscnbUrl,
   unpackGameplaySceneBundle,
@@ -29,6 +30,7 @@ export {
   SceneBundleAssetResolver,
   type SceneBundleEntriesInput,
   type UnpackedGameplaySceneBundle,
+  computeBundlePayloadDigest,
   hasGscnbMagic,
   isGscnbUrl,
   unpackGameplaySceneBundle,
@@ -219,6 +221,8 @@ export class GameplayScene implements SceneFacade {
   private readonly emitterVoices = new Map<string, VoiceId>();
   private bundleResolver: SceneBundleAssetResolver | null = null;
   private committedGcolHref: string | null = null;
+  private committedCollisionDigest: string | null = null;
+  private committedBundleDigest: string | null = null;
   private precommittedBootGcol = false;
   private precommittedBootSceneUrl: string | null = null;
 
@@ -366,6 +370,7 @@ export class GameplayScene implements SceneFacade {
     let scene: GerrySceneV1;
     let resolvedUrl: string | undefined;
     let bundleCollisionBytes: Uint8Array | undefined;
+    let bundleDigestHex: string | undefined;
     const hostSceneHref = this.hostCtx?.sceneUrl
       ? resolveAssetUrl(this.hostCtx.sceneUrl)
       : undefined;
@@ -376,6 +381,7 @@ export class GameplayScene implements SceneFacade {
       this.sceneBaseUrl = hostSceneHref;
       this.bundleResolver = new SceneBundleAssetResolver(unpacked.entries, hostSceneHref);
       bundleCollisionBytes = unpacked.gcolBytes;
+      bundleDigestHex = unpacked.containerDigestHex;
     } else if (typeof urlOrData === 'string') {
       resolvedUrl = resolveAssetUrl(urlOrData, hostSceneHref);
       const resp = await fetch(resolvedUrl);
@@ -389,6 +395,7 @@ export class GameplayScene implements SceneFacade {
         this.sceneBaseUrl = resolvedUrl;
         this.bundleResolver = new SceneBundleAssetResolver(unpacked.entries, resolvedUrl);
         bundleCollisionBytes = unpacked.gcolBytes;
+        bundleDigestHex = unpacked.containerDigestHex;
       } else if (typeof resp.arrayBuffer === 'function') {
         const rawBuf = await resp.arrayBuffer();
         if (hasGscnbMagic(rawBuf)) {
@@ -397,6 +404,7 @@ export class GameplayScene implements SceneFacade {
           this.sceneBaseUrl = resolvedUrl;
           this.bundleResolver = new SceneBundleAssetResolver(unpacked.entries, resolvedUrl);
           bundleCollisionBytes = unpacked.gcolBytes;
+          bundleDigestHex = unpacked.containerDigestHex;
         } else {
           scene = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBuf)) as GerrySceneV1;
           this.sceneBaseUrl = resolvedUrl;
@@ -466,34 +474,51 @@ export class GameplayScene implements SceneFacade {
         if (gcolHref) {
           this.committedGcolHref = gcolHref;
         }
-      } else if (ctx?.sim && gcolKey !== this.committedGcolHref) {
+        if (ctx?.sceneGcolBytes) {
+          this.committedCollisionDigest = computeBundlePayloadDigest(ctx.sceneGcolBytes);
+        }
+        if (bundleDigestHex) {
+          this.committedBundleDigest = bundleDigestHex;
+        }
+      } else if (ctx?.sim) {
         let gcolBytes =
           bundleCollisionBytes ??
           (gcolRef ? activeBundle?.getBytes(gcolRef) : null) ??
           (gcolHref ? activeBundle?.getBytes(gcolHref) : null) ??
           undefined;
-        if (!gcolBytes && gcolHref) {
-          const gcolResp = await fetch(gcolHref);
-          if (!gcolResp.ok) {
-            throw new Error(`Failed to fetch scene collision ${gcolHref}: HTTP ${gcolResp.status}`);
-          }
-          gcolBytes = new Uint8Array(await gcolResp.arrayBuffer());
-        }
-        if (
-          gcolBytes &&
-          typeof ctx.sim.sim_scene_stage_alloc === 'function' &&
-          typeof ctx.sim.sim_scene_commit === 'function'
-        ) {
-          const ptr = ctx.sim.sim_scene_stage_alloc(gcolBytes.byteLength);
-          if (ptr > 0) {
-            new Uint8Array(ctx.sim.memory.buffer, ptr, gcolBytes.byteLength).set(gcolBytes);
-            const status = ctx.sim.sim_scene_commit(gcolBytes.byteLength);
-            if (status !== GcolStatus.Ok) {
-              throw new Error(`sim_scene_commit failed for ${gcolKey} (status=${status})`);
+        const isBundledCollision = gcolBytes !== undefined;
+        const nextDigest = gcolBytes ? computeBundlePayloadDigest(gcolBytes) : undefined;
+        const alreadyCommitted = isBundledCollision
+          ? nextDigest === this.committedCollisionDigest &&
+            (bundleDigestHex === undefined || bundleDigestHex === this.committedBundleDigest)
+          : gcolKey === this.committedGcolHref;
+
+        if (!alreadyCommitted) {
+          if (!gcolBytes && gcolHref) {
+            const gcolResp = await fetch(gcolHref);
+            if (!gcolResp.ok) {
+              throw new Error(`Failed to fetch scene collision ${gcolHref}: HTTP ${gcolResp.status}`);
             }
-            this.committedGcolHref = gcolKey;
-            ctx.sim.sim_init_configured?.();
-            this.deps.world.resetInitOutboxTracking?.();
+            gcolBytes = new Uint8Array(await gcolResp.arrayBuffer());
+          }
+          if (
+            gcolBytes &&
+            typeof ctx.sim.sim_scene_stage_alloc === 'function' &&
+            typeof ctx.sim.sim_scene_commit === 'function'
+          ) {
+            const ptr = ctx.sim.sim_scene_stage_alloc(gcolBytes.byteLength);
+            if (ptr > 0) {
+              new Uint8Array(ctx.sim.memory.buffer, ptr, gcolBytes.byteLength).set(gcolBytes);
+              const status = ctx.sim.sim_scene_commit(gcolBytes.byteLength);
+              if (status !== GcolStatus.Ok) {
+                throw new Error(`sim_scene_commit failed for ${gcolKey} (status=${status})`);
+              }
+              this.committedGcolHref = gcolKey;
+              this.committedCollisionDigest = computeBundlePayloadDigest(gcolBytes);
+              this.committedBundleDigest = bundleDigestHex ?? null;
+              ctx.sim.sim_init_configured?.();
+              this.deps.world.resetInitOutboxTracking?.();
+            }
           }
         }
       }
@@ -559,14 +584,16 @@ export class GameplayScene implements SceneFacade {
           const resolvedLods = chunk.lodUrls.map((u) => resolveAssetUrl(u, baseUrl));
           this.chunkLodUrls.set(chunkId, resolvedLods);
           if (streamer) {
-            for (const lodUrl of resolvedLods) {
+            for (let li = 0; li < chunk.lodUrls.length; li++) {
+              const rawLod = chunk.lodUrls[li]!;
+              const lodUrl = resolvedLods[li]!;
               if (lodUrl === chunkUrl) continue;
               const canLoadBundledLod =
-                activeBundle?.has(lodUrl) &&
+                (activeBundle?.has(rawLod) || activeBundle?.has(lodUrl)) &&
                 (typeof streamer.parseGltf === 'function' ||
                   typeof streamer.loadGltfFromBuffer === 'function');
               if (canLoadBundledLod || typeof streamer.loadGltf === 'function') {
-                await loadGltfAsset(ctx.renderer, lodUrl, activeBundle);
+                await loadGltfAsset(ctx.renderer, lodUrl, activeBundle, undefined, rawLod);
               }
             }
           }
@@ -589,7 +616,13 @@ export class GameplayScene implements SceneFacade {
             typeof streamer?.parseGltf === 'function');
         const handle = canParseBundledChunk
           ? (() => {
-              return loadGltfAsset(ctx.renderer, chunkUrl, activeBundle).then((gltf) => {
+              return loadGltfAsset(
+                ctx.renderer,
+                chunkUrl,
+                activeBundle,
+                undefined,
+                rawPrimary,
+              ).then((gltf) => {
                 const h = ctx.renderer.addStaticWorldChunk(gltf as never, chunkOpts);
                 streamer?.trackMaterialSlots?.(h.group);
                 return h;
@@ -679,7 +712,13 @@ export class GameplayScene implements SceneFacade {
           >);
       if (decalObj?.atlas && typeof ctx.renderer.registerDecalAtlas === 'function') {
         const loadTex = async (u: string, srgb: boolean): Promise<THREE.Texture> => {
-          const t = await fetchImageTexture(resolveAssetUrl(u, baseUrl), srgb, activeBundle);
+          const t = await fetchImageTexture(
+            resolveAssetUrl(u, baseUrl),
+            srgb,
+            activeBundle,
+            undefined,
+            u,
+          );
           this.deps.disposables.push(t);
           return t;
         };

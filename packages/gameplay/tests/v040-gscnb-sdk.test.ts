@@ -639,4 +639,306 @@ describe('@gerry-engine/gameplay v0.4.0 Wave 2 (.gscnb loader, Shadow Atlas, emi
       warnSpy.mockRestore();
     }
   });
+
+  it('resolves all .gscnb assets without sceneUrl under live HTTP location.href (preloaded bundle & g.scene.load(Uint8Array)) with 0 extra fetches', async () => {
+    const sim = await loadRealSimWasm();
+    const gcolBytes = buildGcolBlobFromStaticBoxes([
+      { x: 0, y: -0.5, z: 0, hx: 12, hy: 0.5, hz: 12, absorption: 0.6 },
+    ]);
+    const ktx2Pos = buildUncompressedRgba16fKtx2(2, 3);
+    const ktx2Nrm = buildUncompressedRgba16fKtx2(2, 3);
+    const glbBytes = new Uint8Array([0x67, 0x6c, 0x54, 0x46, 2, 0, 0, 0, 12, 0, 0, 0]);
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const f16zBytes = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x55, 0x66, 0x77, 0x88]);
+    const soundBytes = new Uint8Array([0x47, 0x41, 0x42, 0x31, 9, 8, 7, 6]);
+    const vatJson = {
+      schema: 'gerry.vat/1',
+      mesh: {
+        file: 'grunt.glb',
+        vertexCount: 3,
+        bindBounds: [[-1, -1, -1], [1, 1, 1]],
+      },
+      textures: {
+        position: { width: 2, height: 3, file: '../textures/grunt.pos.ktx2' },
+        normal: { width: 2, height: 3, file: 'grunt.nrm.ktx2' },
+      },
+      clips: [{ id: 0, name: 'idle', firstFrame: 0, frameCount: 2, loop: true, fps: 30 }],
+    };
+
+    const sceneManifest: GerrySceneV1 = {
+      schema: 'gerry.scene/1',
+      dim: 3,
+      collision: { gcolUrl: 'collision.gcol' },
+      environment: { iblUrl: 'env/sky.f16z', envIntensity: 0.75 },
+      staticChunks: [{ id: 'arena', url: 'meshes/arena.glb', lodUrls: ['meshes/arena_lod1.glb'] }],
+      decals: {
+        atlas: { albedoUrl: 'textures/decal_albedo.png', normalUrl: 'textures/decal_nrm.png' },
+        items: [{ position: [0, 0, 0], halfExtents: [1, 1, 1], opacity: 0.8 }],
+      },
+      assets: {
+        shapes: {
+          crate: {
+            kind: 'box',
+            dims: [0.5, 0.5, 0.5],
+            mesh: 'props/crate.glb#Lid',
+            material: { albedoMapUrl: 'textures/crate.png' },
+          },
+        },
+        vatArchetypes: {
+          grunt: {
+            meshId: 21,
+            meshUrl: 'vat/grunt.glb',
+            vatJsonUrl: 'vat/grunt.vat.json',
+            posKtx2Url: 'textures/grunt.pos.ktx2',
+            nrmKtx2Url: 'vat/grunt.nrm.ktx2',
+            albedoUrl: 'textures/grunt.png',
+          },
+        },
+        heroArchetypes: { boss: { meshId: 22, url: 'meshes/boss.glb' } },
+        sounds: { zap: 'audio/zap.gab' },
+      },
+    };
+
+    const gscnbBytes = buildSceneBundle({
+      manifest: sceneManifest as unknown as Record<string, unknown>,
+      entries: [
+        { path: 'collision.gcol', role: 'collision', data: gcolBytes },
+        { path: 'env/sky.f16z', role: 'environment', data: f16zBytes },
+        { path: 'meshes/arena.glb', role: 'mesh', data: glbBytes },
+        { path: 'meshes/arena_lod1.glb', role: 'mesh', data: glbBytes },
+        { path: 'props/crate.glb', role: 'mesh', data: glbBytes },
+        { path: 'meshes/boss.glb', role: 'mesh', data: glbBytes },
+        { path: 'vat/grunt.glb', role: 'mesh', data: glbBytes },
+        { path: 'vat/grunt.vat.json', role: 'vat-json', data: JSON.stringify(vatJson) },
+        { path: 'textures/grunt.pos.ktx2', role: 'texture', data: ktx2Pos },
+        { path: 'vat/grunt.nrm.ktx2', role: 'texture', data: ktx2Nrm },
+        { path: 'textures/decal_albedo.png', role: 'texture', data: pngBytes },
+        { path: 'textures/decal_nrm.png', role: 'texture', data: pngBytes },
+        { path: 'textures/crate.png', role: 'texture', data: pngBytes },
+        { path: 'textures/grunt.png', role: 'texture', data: pngBytes },
+        { path: 'audio/zap.gab', role: 'audio', data: soundBytes },
+      ],
+    });
+
+    const origPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    window.history.pushState({}, '', '/assets/worker.js');
+
+    const createObjectUrlSpy = vi.fn(() => 'blob:forbidden');
+    (URL as unknown as { createObjectURL?: unknown }).createObjectURL = createObjectUrlSpy;
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async (blob: Blob) => ({ width: 8, height: 8, size: blob.size, close: vi.fn() })),
+    );
+    const fetchSpy = vi.fn(async (url: string) => {
+      throw new Error(`Unexpected HTTP fetch when bundle present without sceneUrl: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const origLoadVat = rendererWebgpu.loadVatKtx2DataTexture;
+    let f16zCount = 0;
+    vi.spyOn(rendererWebgpu, 'loadVatKtx2DataTexture').mockImplementation(async (bytes) => {
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (dv.getUint32(44, true) === 2) {
+        f16zCount++;
+        return {
+          isDataTexture: true,
+          image: { width: 512, height: 256 },
+          mapping: 0,
+          minFilter: 0,
+          magFilter: 0,
+          colorSpace: '',
+          needsUpdate: false,
+          dispose: vi.fn(),
+        } as never;
+      }
+      return origLoadVat(bytes);
+    });
+
+    const renderer = makeMockRenderer();
+    const uploadedSounds: EngineAudioUploadRequest[] = [];
+    let sceneFacade!: GameplayScene;
+
+    const game = defineGame(
+      { shapes: { box: shapes.box(0.5, 0.5, 0.5) }, world: { bodyCapacity: 64 } },
+      (g) => {
+        sceneFacade = g.scene as GameplayScene;
+      },
+    );
+    const host = createGameplayHost(game);
+
+    const preloadedEntries: Record<string, Uint8Array> = {
+      'collision.gcol': gcolBytes,
+      'env/sky.f16z': f16zBytes,
+      'meshes/arena.glb': glbBytes,
+      'meshes/arena_lod1.glb': glbBytes,
+      'props/crate.glb': glbBytes,
+      'meshes/boss.glb': glbBytes,
+      'vat/grunt.glb': glbBytes,
+      'vat/grunt.vat.json': new TextEncoder().encode(JSON.stringify(vatJson)),
+      'textures/grunt.pos.ktx2': ktx2Pos,
+      'vat/grunt.nrm.ktx2': ktx2Nrm,
+      'textures/decal_albedo.png': pngBytes,
+      'textures/decal_nrm.png': pngBytes,
+      'textures/crate.png': pngBytes,
+      'textures/grunt.png': pngBytes,
+      'audio/zap.gab': soundBytes,
+    };
+
+    const ctx: EngineGameHostContext = {
+      sim,
+      renderer: renderer as never,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      abiVersion: GERRY_ABI_VERSION,
+      features: new Map(),
+      sceneUrl: undefined,
+      sceneData: sceneManifest,
+      sceneGcolBytes: gcolBytes,
+      sceneBundleEntries: preloadedEntries,
+      uploadSounds: async (reqs) => {
+        uploadedSounds.push(...reqs);
+      },
+    };
+
+    try {
+      await host.onBeforeInit?.(ctx);
+      const ptr = sim.sim_scene_stage_alloc!(gcolBytes.byteLength);
+      new Uint8Array(sim.memory.buffer, ptr, gcolBytes.byteLength).set(gcolBytes);
+      expect(sim.sim_scene_commit!(gcolBytes.byteLength)).toBe(GcolStatus.Ok);
+      sim.sim_init_configured!();
+      await host.onInit?.(ctx);
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(createObjectUrlSpy).not.toHaveBeenCalled();
+      expect(f16zCount).toBe(1);
+      expect(renderer.addStaticChunkSpy).toHaveBeenCalledTimes(1);
+      expect(renderer.registerVatCohort).toHaveBeenCalledTimes(1);
+      expect(renderer.registerHeroArchetype).toHaveBeenCalledTimes(1);
+      expect(uploadedSounds).toHaveLength(1);
+      expect(new Uint8Array(uploadedSounds[0]!.data as Uint8Array)).toEqual(soundBytes);
+
+      // Dynamic reload directly from raw Uint8Array .gscnb bytes without any sceneUrl
+      await sceneFacade.load(gscnbBytes);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(createObjectUrlSpy).not.toHaveBeenCalled();
+      expect(f16zCount).toBe(2);
+      expect(renderer.addStaticChunkSpy).toHaveBeenCalledTimes(2);
+      expect(renderer.registerVatCohort).toHaveBeenCalledTimes(2);
+      expect(renderer.registerHeroArchetype).toHaveBeenCalledTimes(2);
+    } finally {
+      window.history.pushState({}, '', origPath);
+      host.dispose?.();
+    }
+  });
+
+  it('re-commits collision and re-inits sim when swapping distinct .gscnb bundles sharing internal collision.gcol path', async () => {
+    const sim = await loadRealSimWasm();
+    const gcol1 = buildGcolBlobFromStaticBoxes([
+      { x: 0, y: -0.5, z: 0, hx: 15, hy: 0.5, hz: 15, absorption: 0.5 },
+    ]);
+    const gcol2 = buildGcolBlobFromStaticBoxes([
+      { x: 0, y: -0.5, z: 0, hx: 30, hy: 0.5, hz: 30, absorption: 0.4 },
+      { x: 5, y: 1.0, z: 0, hx: 1, hy: 1, hz: 1, absorption: 0.8 },
+    ]);
+
+    const manifest1: GerrySceneV1 = {
+      schema: 'gerry.scene/1',
+      dim: 3,
+      collision: { gcolUrl: 'collision.gcol' },
+    };
+    const manifest2: GerrySceneV1 = {
+      schema: 'gerry.scene/1',
+      dim: 3,
+      collision: { gcolUrl: 'collision.gcol' },
+    };
+
+    const bundle1Bytes = buildSceneBundle({
+      manifest: manifest1 as unknown as Record<string, unknown>,
+      entries: [{ path: 'collision.gcol', role: 'collision', data: gcol1 }],
+    });
+    const bundle2Bytes = buildSceneBundle({
+      manifest: manifest2 as unknown as Record<string, unknown>,
+      entries: [{ path: 'collision.gcol', role: 'collision', data: gcol2 }],
+    });
+
+    const fetchSpy = vi.fn(async (url: string) => {
+      if (String(url).endsWith('level1.gscnb')) {
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => bundle1Bytes.slice().buffer,
+        } as unknown as Response;
+      }
+      if (String(url).endsWith('level2.gscnb')) {
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => bundle2Bytes.slice().buffer,
+        } as unknown as Response;
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const commitSpy = vi.fn((byteLength: number) => sim.sim_scene_commit!(byteLength));
+    const initConfiguredSpy = vi.fn(() => sim.sim_init_configured!());
+    const simProxy: SimWasmExports = {
+      ...sim,
+      sim_scene_commit: commitSpy,
+      sim_init_configured: initConfiguredSpy,
+    };
+
+    const renderer = makeMockRenderer();
+    let sceneFacade!: GameplayScene;
+    const game = defineGame(
+      { shapes: { box: shapes.box(0.5, 0.5, 0.5) }, world: { bodyCapacity: 64 } },
+      (g) => {
+        sceneFacade = g.scene as GameplayScene;
+      },
+    );
+    const host = createGameplayHost(game);
+    const ctx: EngineGameHostContext = {
+      sim: simProxy,
+      renderer: renderer as never,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      abiVersion: GERRY_ABI_VERSION,
+      features: new Map(),
+      sceneUrl: 'https://cdn.test/scenes/level1.gscnb',
+      sceneData: manifest1,
+      sceneGcolBytes: gcol1,
+      sceneBundleEntries: { 'collision.gcol': gcol1 },
+    };
+
+    try {
+      await host.onBeforeInit?.(ctx);
+      const ptr = simProxy.sim_scene_stage_alloc!(gcol1.byteLength);
+      new Uint8Array(simProxy.memory.buffer, ptr, gcol1.byteLength).set(gcol1);
+      expect(simProxy.sim_scene_commit!(gcol1.byteLength)).toBe(GcolStatus.Ok);
+      simProxy.sim_init_configured!();
+      await host.onInit?.(ctx);
+      expect(simProxy.sim_static_collider_count!()).toBe(1);
+
+      commitSpy.mockClear();
+      initConfiguredSpy.mockClear();
+
+      // Swap to level2.gscnb sharing 'collision.gcol' path with different payload
+      await sceneFacade.load('https://cdn.test/scenes/level2.gscnb');
+      expect(commitSpy).toHaveBeenCalledTimes(1);
+      expect(initConfiguredSpy).toHaveBeenCalledTimes(1);
+      expect(sim.sim_static_collider_count!()).toBe(2);
+
+      // Swap via raw Uint8Array bundles sharing 'collision.gcol' path
+      commitSpy.mockClear();
+      initConfiguredSpy.mockClear();
+      await sceneFacade.load(bundle1Bytes);
+      expect(commitSpy).toHaveBeenCalledTimes(1);
+      expect(initConfiguredSpy).toHaveBeenCalledTimes(1);
+      expect(sim.sim_static_collider_count!()).toBe(1);
+    } finally {
+      host.dispose?.();
+    }
+  });
 });

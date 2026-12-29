@@ -112,9 +112,12 @@ export async function fetchImageTexture(
   srgb: boolean,
   bundle?: SceneBundleAssetResolver | null,
   parentRef?: string,
+  rawRef?: string,
 ): Promise<THREE.Texture> {
   let blob: Blob;
-  const bundledBytes = bundle?.getBytes(url, parentRef);
+  const bundledBytes =
+    (rawRef ? bundle?.getBytes(rawRef, parentRef) : null) ??
+    bundle?.getBytes(url, parentRef);
   if (bundledBytes) {
     blob = new Blob([toExactArrayBuffer(bundledBytes)], {
       type: inferImageMimeType(url),
@@ -175,13 +178,16 @@ export async function loadGltfAsset(
   resolvedUrl: string,
   bundle?: SceneBundleAssetResolver | null,
   parentRef?: string,
+  rawRef?: string,
 ): Promise<unknown> {
   const cleanUrl = resolvedUrl.split('#')[0]!;
   const streamer = (renderer as { streamer?: GlbBufferStreamer } | undefined)?.streamer;
   if (!streamer) {
     throw new Error(`Renderer streamer unavailable for glTF asset "${cleanUrl}"`);
   }
-  const bundledBuf = bundle?.getExactArrayBuffer(cleanUrl, parentRef);
+  const bundledBuf =
+    (rawRef ? bundle?.getExactArrayBuffer(rawRef, parentRef) : null) ??
+    bundle?.getExactArrayBuffer(cleanUrl, parentRef);
   if (
     bundledBuf &&
     (typeof streamer.loadGltfFromBuffer === 'function' ||
@@ -250,16 +256,40 @@ export async function resolvePbrMaterialSpec(
 ): Promise<PbrMaterialSpec> {
   const [albedoMap, normalMap, ormMap, emissiveMap] = await Promise.all([
     spec.albedoMapUrl
-      ? fetchImageTexture(resolveAssetUrl(spec.albedoMapUrl, baseUrl), true, bundle)
+      ? fetchImageTexture(
+          resolveAssetUrl(spec.albedoMapUrl, baseUrl),
+          true,
+          bundle,
+          undefined,
+          spec.albedoMapUrl,
+        )
       : Promise.resolve(null),
     spec.normalMapUrl
-      ? fetchImageTexture(resolveAssetUrl(spec.normalMapUrl, baseUrl), false, bundle)
+      ? fetchImageTexture(
+          resolveAssetUrl(spec.normalMapUrl, baseUrl),
+          false,
+          bundle,
+          undefined,
+          spec.normalMapUrl,
+        )
       : Promise.resolve(null),
     spec.ormMapUrl
-      ? fetchImageTexture(resolveAssetUrl(spec.ormMapUrl, baseUrl), false, bundle)
+      ? fetchImageTexture(
+          resolveAssetUrl(spec.ormMapUrl, baseUrl),
+          false,
+          bundle,
+          undefined,
+          spec.ormMapUrl,
+        )
       : Promise.resolve(null),
     spec.emissiveMapUrl
-      ? fetchImageTexture(resolveAssetUrl(spec.emissiveMapUrl, baseUrl), true, bundle)
+      ? fetchImageTexture(
+          resolveAssetUrl(spec.emissiveMapUrl, baseUrl),
+          true,
+          bundle,
+          undefined,
+          spec.emissiveMapUrl,
+        )
       : Promise.resolve(null),
   ]);
   if (albedoMap) disposables?.push(albedoMap);
@@ -530,11 +560,11 @@ export async function registerManifestAssets(
   if (!reg) return;
 
   const gltfCache = new Map<string, Promise<unknown>>();
-  const loadGltfCached = (url: string): Promise<unknown> => {
+  const loadGltfCached = (url: string, rawRef?: string): Promise<unknown> => {
     const cleanUrl = url.split('#')[0]!;
     let existing = gltfCache.get(cleanUrl);
     if (!existing) {
-      existing = loadGltfAsset(reg, cleanUrl, bundle);
+      existing = loadGltfAsset(reg, cleanUrl, bundle, undefined, rawRef);
       gltfCache.set(cleanUrl, existing);
     }
     return existing;
@@ -551,7 +581,7 @@ export async function registerManifestAssets(
       const hashIdx = resolvedUrl.indexOf('#');
       const nodeFragment =
         hashIdx >= 0 ? decodeURIComponent(resolvedUrl.slice(hashIdx + 1)) : '';
-      const gltf = (await loadGltfCached(resolvedUrl)) as {
+      const gltf = (await loadGltfCached(resolvedUrl, spec.mesh)) as {
         scene: THREE.Object3D;
       };
       const targetRoot =
@@ -723,7 +753,7 @@ export async function applySceneEnvironment(
       });
       tex.dispose();
     } else {
-      const tex = await fetchImageTexture(url, true, bundle);
+      const tex = await fetchImageTexture(url, true, bundle, undefined, env.iblUrl);
       const proto = createProceduralEnvironmentTexture(1, 1);
       tex.mapping = proto.mapping;
       tex.needsUpdate = true;
@@ -825,7 +855,7 @@ export async function registerSceneVatArchetype(
 
   const [meshGltf, vatJson, posTex, nrmTex, albedoTex, normalTex, ormTex, emissiveTex] =
     await Promise.all([
-      loadGltfAsset(renderer, meshUrl, bundle, spec.vatJsonUrl) as Promise<{
+      loadGltfAsset(renderer, meshUrl, bundle, spec.vatJsonUrl, spec.meshUrl) as Promise<{
         scene: THREE.Object3D;
       }>,
       loadJsonFromBundleOrFetch(),
@@ -834,16 +864,40 @@ export async function registerSceneVatArchetype(
         ? loadKtx2FromBundleOrFetch(spec.nrmKtx2Url, nrmUrl, 'nrm')
         : Promise.resolve(null),
       spec.albedoUrl
-        ? fetchImageTexture(resolveAssetUrl(spec.albedoUrl, baseUrl), true, bundle, vatUrl)
+        ? fetchImageTexture(
+            resolveAssetUrl(spec.albedoUrl, baseUrl),
+            true,
+            bundle,
+            vatUrl,
+            spec.albedoUrl,
+          )
         : Promise.resolve(null),
       spec.normalUrl
-        ? fetchImageTexture(resolveAssetUrl(spec.normalUrl, baseUrl), false, bundle, vatUrl)
+        ? fetchImageTexture(
+            resolveAssetUrl(spec.normalUrl, baseUrl),
+            false,
+            bundle,
+            vatUrl,
+            spec.normalUrl,
+          )
         : Promise.resolve(null),
       spec.ormUrl
-        ? fetchImageTexture(resolveAssetUrl(spec.ormUrl, baseUrl), false, bundle, vatUrl)
+        ? fetchImageTexture(
+            resolveAssetUrl(spec.ormUrl, baseUrl),
+            false,
+            bundle,
+            vatUrl,
+            spec.ormUrl,
+          )
         : Promise.resolve(null),
       spec.emissiveUrl
-        ? fetchImageTexture(resolveAssetUrl(spec.emissiveUrl, baseUrl), true, bundle, vatUrl)
+        ? fetchImageTexture(
+            resolveAssetUrl(spec.emissiveUrl, baseUrl),
+            true,
+            bundle,
+            vatUrl,
+            spec.emissiveUrl,
+          )
         : Promise.resolve(null),
     ]);
 
@@ -909,7 +963,7 @@ export async function registerSceneHeroArchetype(
   if (!renderer || typeof renderer.registerHeroArchetype !== 'function') return;
 
   const url = resolveAssetUrl(spec.url, baseUrl);
-  const gltf = (await loadGltfAsset(renderer, url, bundle)) as {
+  const gltf = (await loadGltfAsset(renderer, url, bundle, undefined, spec.url)) as {
     scene: THREE.Object3D;
     animations?: THREE.AnimationClip[];
   };

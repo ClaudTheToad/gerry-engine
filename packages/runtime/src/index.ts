@@ -129,11 +129,11 @@ export {
   type ParsedEngineUrlFlags,
 } from './bootstrap';
 
-export {
+export type {
   EngineInspectorController,
-  type EngineInspectorControllerOptions,
-  type EngineInspectorDebugState,
-  type EngineInspectorListener,
-  type EngineInspectorSnapshot,
-  type EngineInspectorSubscribeOptions,
+  EngineInspectorControllerOptions,
+  EngineInspectorDebugState,
+  EngineInspectorListener,
+  EngineInspectorSnapshot,
+  EngineInspectorSubscribeOptions,
 } from './inspector';

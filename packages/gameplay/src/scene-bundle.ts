@@ -1,6 +1,7 @@
 import {
   GSCNB_MAGIC,
   GSCNB_ROLE,
+  computeFnv1a64,
   isBuiltinAssetRef,
   resolveBundleLookupRef,
   unpackSceneBundle,
@@ -15,6 +16,7 @@ export interface UnpackedGameplaySceneBundle {
   readonly schema: string;
   readonly manifest: GerrySceneV1;
   readonly manifestPath: string;
+  readonly containerDigestHex: string;
   readonly gcolBytes?: Uint8Array;
   readonly entries: ReadonlyMap<string, Uint8Array>;
 }
@@ -33,6 +35,10 @@ export function toExactArrayBuffer(src: ArrayBuffer | Uint8Array): ArrayBuffer {
   return src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength) as ArrayBuffer;
 }
 
+export function computeBundlePayloadDigest(bytes: Uint8Array): string {
+  const hash = computeFnv1a64(bytes);
+  return `${bytes.byteLength}:${hash.toString(16).padStart(16, '0')}`;
+}
 export function isGscnbUrl(url: string): boolean {
   const clean = url.split(/[?#]/)[0]?.toLowerCase() ?? '';
   return clean.endsWith('.gscnb');
@@ -108,6 +114,7 @@ export function unpackGameplaySceneBundle(
     schema: unpacked.schema,
     manifest: unpacked.manifest,
     manifestPath: unpacked.manifestPath,
+    containerDigestHex: unpacked.header.fnv1a64Hex,
     ...(gcolBytes ? { gcolBytes } : {}),
     entries,
   };
@@ -135,6 +142,8 @@ function normalizeDirPrefix(baseUrl: string | undefined): string | undefined {
 export class SceneBundleAssetResolver {
   private readonly entries: Map<string, Uint8Array>;
   private readonly sceneDirPrefix: string | undefined;
+  private readonly locationDirPrefix: string | undefined;
+  private readonly locationOriginPrefix: string | undefined;
   private readonly textDecoder = new TextDecoder('utf-8', { fatal: true });
 
   constructor(entries: SceneBundleEntriesInput, sceneBaseUrl?: string) {
@@ -149,6 +158,23 @@ export class SceneBundleAssetResolver {
       }
     }
     this.sceneDirPrefix = normalizeDirPrefix(sceneBaseUrl);
+    const locHref =
+      typeof globalThis.location === 'object' &&
+      typeof globalThis.location?.href === 'string' &&
+      /^https?:/i.test(globalThis.location.href)
+        ? globalThis.location.href
+        : undefined;
+    if (locHref) {
+      this.locationDirPrefix = normalizeDirPrefix(locHref);
+      try {
+        this.locationOriginPrefix = `${new URL(locHref).origin}/`;
+      } catch {
+        this.locationOriginPrefix = undefined;
+      }
+    } else {
+      this.locationDirPrefix = undefined;
+      this.locationOriginPrefix = undefined;
+    }
   }
 
   public get size(): number {
@@ -168,6 +194,15 @@ export class SceneBundleAssetResolver {
           return this.lookupNormalized(rel);
         }
         return null;
+      }
+      if (this.locationDirPrefix && clean.startsWith(this.locationDirPrefix)) {
+        const rel = clean.slice(this.locationDirPrefix.length);
+        const hit = this.lookupNormalized(rel);
+        if (hit !== null) return hit;
+      }
+      if (this.locationOriginPrefix && clean.startsWith(this.locationOriginPrefix)) {
+        const rel = clean.slice(this.locationOriginPrefix.length);
+        return this.lookupNormalized(rel);
       }
       return null;
     }
@@ -229,8 +264,14 @@ export class SceneBundleAssetResolver {
     const clean = stripQueryAndFragment(refOrUrl).replace(/\\/g, '/');
     if (!clean) return null;
     if (/^https?:/i.test(clean)) {
-      if (this.sceneDirPrefix && clean.startsWith(this.sceneDirPrefix)) {
+      if (this.sceneDirPrefix && /^https?:/i.test(this.sceneDirPrefix) && clean.startsWith(this.sceneDirPrefix)) {
         return clean.slice(this.sceneDirPrefix.length).replace(/^\/+/, '');
+      }
+      if (this.locationDirPrefix && clean.startsWith(this.locationDirPrefix)) {
+        return clean.slice(this.locationDirPrefix.length).replace(/^\/+/, '');
+      }
+      if (this.locationOriginPrefix && clean.startsWith(this.locationOriginPrefix)) {
+        return clean.slice(this.locationOriginPrefix.length).replace(/^\/+/, '');
       }
       return null;
     }

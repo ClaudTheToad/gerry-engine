@@ -621,15 +621,46 @@ export async function bootstrapEngine(
   const sceneDirHref = resolvedSceneUrl
     ? resolvedSceneUrl.replace(/[^/]*$/, '')
     : undefined;
+  const locationBaseDirHref = (() => {
+    try {
+      const rawLoc = win.location?.href;
+      return rawLoc && /^https?:/i.test(rawLoc) ? new URL('.', rawLoc).href : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  const pageDirHref = win.location?.href ? normalizeDirectoryHref(win.location.href) : undefined;
+  const pageOriginHref = (() => {
+    try {
+      const base = locationBaseDirHref ?? pageDirHref;
+      return base ? `${new URL(base).origin}/` : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
   const resolveBundleAudioBytes = (rawOrResolvedUrl: string): Uint8Array | undefined => {
     if (mainThreadAudioEntries.size === 0) return undefined;
-    const clean = rawOrResolvedUrl.split(/[?#]/)[0] ?? '';
-    let rel = clean;
+    const clean = (rawOrResolvedUrl.split(/[?#]/)[0] ?? '').replace(/\\/g, '/');
+    const candidates: string[] = [];
     if (sceneDirHref && clean.startsWith(sceneDirHref)) {
-      rel = clean.slice(sceneDirHref.length);
+      candidates.push(clean.slice(sceneDirHref.length));
     }
-    rel = rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\//, '');
-    return mainThreadAudioEntries.get(rel) ?? mainThreadAudioEntries.get(clean);
+    if (locationBaseDirHref && clean.startsWith(locationBaseDirHref)) {
+      candidates.push(clean.slice(locationBaseDirHref.length));
+    }
+    if (pageDirHref && clean.startsWith(pageDirHref)) {
+      candidates.push(clean.slice(pageDirHref.length));
+    }
+    if (pageOriginHref && clean.startsWith(pageOriginHref)) {
+      candidates.push(clean.slice(pageOriginHref.length));
+    }
+    candidates.push(clean);
+    for (const candidate of candidates) {
+      const rel = candidate.replace(/^\.\//, '').replace(/^\/+/, '');
+      const hit = mainThreadAudioEntries.get(rel);
+      if (hit) return hit;
+    }
+    return undefined;
   };
 
   let audioHost: AudioEngineHost | null = null;

@@ -7,7 +7,6 @@ import { AudioEngineHost, SabSpscAudioTransport } from '@gerry-engine/audio-host
 import { LocalBufferInputTransport } from '@gerry-engine/platform-input';
 import { buildSceneBundle } from '../../../tools/asset-cooker/bundle/scene-bundle.mjs';
 import {
-  EngineInspectorController,
   EngineRuntimeCore,
   bootstrapEngine,
   parseEngineUrlFlags,
@@ -16,6 +15,7 @@ import {
   type SimWasmExports,
   type WorkerIncomingMessage,
 } from '../src/index';
+import { EngineInspectorController } from '../src/inspector';
 
 function makeStubOffscreenCanvas(): OffscreenCanvas {
   return {
@@ -831,6 +831,148 @@ describe('@gerry-engine/runtime v0.4.0 Wave 2 (.gscnb, warmup/indirect, init aud
       expect(ch.closed).toBe(true);
     } finally {
       warnSpy.mockRestore();
+      restoreEnv();
+    }
+  });
+
+  it('resolves bundled audio from sceneBundleBytes without sceneUrl under live HTTP location.href (0 extra fetches)', async () => {
+    const { bundleBytes, gcolBytes } = buildSampleGscnb();
+    const origPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    window.history.pushState({}, '', '/assets/worker.js');
+    const pageDirAudioUrl = new URL('audio/laser.gab', window.location.href).href;
+    const originRootAudioUrl = `${window.location.origin}/audio/laser.gab`;
+
+    let workerInst!: {
+      onmessage: ((ev: MessageEvent) => void) | null;
+      postMessage: (msg: WorkerIncomingMessage, transfer?: Transferable[]) => void;
+      terminate: () => void;
+    };
+    const postedMsgs: WorkerIncomingMessage[] = [];
+
+    class MockWorker {
+      public onmessage: ((ev: MessageEvent) => void) | null = null;
+      public onerror: ((ev: ErrorEvent) => void) | null = null;
+      public onmessageerror: (() => void) | null = null;
+      constructor() {
+        workerInst = this;
+      }
+      postMessage(msg: WorkerIncomingMessage, transfer?: Transferable[]): void {
+        if (msg.type === 'INIT') {
+          const abTransfers = (transfer ?? []).filter(
+            (t): t is ArrayBuffer => t instanceof ArrayBuffer,
+          );
+          const { canvas: _c, inputSab: _i, audioRingSab: _a, ...rest } = msg;
+          const cloned = structuredClone(rest, { transfer: abTransfers });
+          postedMsgs.push({ ...msg, ...cloned } as WorkerIncomingMessage);
+          queueMicrotask(() => {
+            workerInst.onmessage?.({
+              data: {
+                type: 'UPLOAD_SOUNDS',
+                requestId: 101,
+                requests: [
+                  { assetId: 21, format: 'encoded-url', url: 'audio/laser.gab' },
+                  { assetId: 22, format: 'encoded-url', url: pageDirAudioUrl },
+                  { assetId: 23, format: 'encoded-url', url: originRootAudioUrl },
+                ],
+              },
+            } as MessageEvent);
+            queueMicrotask(() => {
+              workerInst.onmessage?.({
+                data: {
+                  type: 'READY',
+                  backend: 'webgpu',
+                  simdTier: 'simd128',
+                  hostMode: 'worker-sab',
+                  metrics: makeFakeMetrics(),
+                },
+              } as MessageEvent);
+            });
+          });
+        } else {
+          postedMsgs.push(msg);
+          if (msg.type === 'DISPOSE') {
+            queueMicrotask(() => {
+              workerInst.onmessage?.({ data: { type: 'DISPOSED' } } as MessageEvent);
+            });
+          }
+        }
+      }
+      terminate(): void {}
+    }
+
+    const fetchSpy = vi.fn(async (url: string) => {
+      throw new Error(`Unexpected HTTP fetch when sceneBundleBytes provided: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const uploadPcmSpy = vi.fn(async () => ({
+      assetId: 21,
+      slabByteOffset: 0,
+      byteLength: 16,
+      sampleFrames: 4,
+      channels: 1 as const,
+      sampleRateHz: 48_000,
+      format: 0,
+    }));
+    const ensureUploaderSpy = vi.fn(async () => ({
+      uploadPcmAsset: uploadPcmSpy,
+      uploadImaAdpcmAsset: vi.fn(),
+    }));
+    const transport = new SabSpscAudioTransport();
+    vi.spyOn(AudioEngineHost, 'create').mockResolvedValue({
+      context: {
+        state: 'running',
+        sampleRate: 48_000,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+      transport,
+      uploader: { uploadPcmAsset: vi.fn(), uploadImaAdpcmAsset: vi.fn() },
+      ensureUploader: ensureUploaderSpy,
+      detachSabProducer: () => transport.detachProducer(),
+      resume: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+    } as unknown as AudioEngineHost);
+
+    const restoreEnv = setupModeAEnvironment(MockWorker);
+    try {
+      const { canvas, uiMount } = mountCanvas('gscnb-bytes-http');
+      const handle = await bootstrapEngine({
+        canvas,
+        uiMount,
+        wasmBaseUrl: 'https://cdn.test/wasm',
+        sceneBundleBytes: bundleBytes,
+      });
+
+      await vi.waitFor(() => {
+        expect(
+          postedMsgs.some((m) => m.type === 'SOUNDS_UPLOADED' && m.requestId === 101),
+        ).toBe(true);
+      });
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(ensureUploaderSpy).toHaveBeenCalledOnce();
+      expect(uploadPcmSpy).toHaveBeenCalledTimes(3);
+
+      const initMsg = postedMsgs.find((m) => m.type === 'INIT');
+      expect(initMsg).toBeDefined();
+      if (initMsg?.type === 'INIT') {
+        expect(initMsg.sceneUrl).toBeUndefined();
+        expect(initMsg.sceneData).toMatchObject({ schema: 'gerry.scene/1', dim: 3 });
+        expect(Array.from(initMsg.sceneGcolBytes!)).toEqual(Array.from(gcolBytes));
+        expect(initMsg.sceneBundleEntries?.['audio/laser.gab']).toBeDefined();
+      }
+      const soundsAck = postedMsgs.find(
+        (m) => m.type === 'SOUNDS_UPLOADED' && m.requestId === 101,
+      );
+      expect(soundsAck).toBeDefined();
+      if (soundsAck?.type === 'SOUNDS_UPLOADED') {
+        expect(soundsAck.error).toBeUndefined();
+      }
+
+      await handle.dispose();
+    } finally {
+      window.history.pushState({}, '', origPath);
       restoreEnv();
     }
   });
