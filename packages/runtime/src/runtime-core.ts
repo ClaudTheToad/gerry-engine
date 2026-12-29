@@ -235,13 +235,20 @@ export class EngineRuntimeCore {
     const useRelaxed = !options.forceSimd128 && supportsWasmRelaxedSimd();
     this._simdTier = useRelaxed ? 'relaxed-simd' : 'simd128';
 
+    const effectiveQuality = options.quality ?? 'competitive-120hz';
+    const effectiveMaxTextureVramBytes =
+      options.maxTextureVramBytes ??
+      (effectiveQuality === 'mobile-balanced' ? 256 * 1024 * 1024 : 512 * 1024 * 1024);
+
     this.renderer = new EngineRenderer({
       canvas: options.canvas,
       width: options.width,
       height: options.height,
       pixelRatio: options.pixelRatio ?? 1,
+      dim: options.dim ?? 3,
       forceWebGL: options.forceWebGL ?? false,
-      quality: options.quality ?? 'competitive-120hz',
+      quality: effectiveQuality,
+      maxTextureVramBytes: effectiveMaxTextureVramBytes,
       enablePostProcessing: options.enablePostProcessing ?? true,
       enableHud: options.enableHud ?? true,
       buildDefaultStaticArena: false, // Built directly from Wasm static collider table below!
@@ -1556,6 +1563,24 @@ export class EngineRuntimeCore {
     this.renderer.setProjectedDecals(decals);
   }
 
+  public setGtaoEnabled(enabled: boolean): Promise<void> {
+    return this.renderer.setGtaoEnabled(enabled);
+  }
+
+  public readWorldStateHash(): string {
+    const sim = this.simExports;
+    if (
+      !sim ||
+      typeof sim.sim_state_hash_lo !== 'function' ||
+      typeof sim.sim_state_hash_hi !== 'function'
+    ) {
+      return '0x0000000000000000';
+    }
+    const hi = (sim.sim_state_hash_hi() >>> 0).toString(16).padStart(8, '0');
+    const lo = (sim.sim_state_hash_lo() >>> 0).toString(16).padStart(8, '0');
+    return `0x${hi}${lo}`;
+  }
+
   public registerDecalAtlas(atlas: DecalAtlasConfig): void {
     this.renderer.registerDecalAtlas(atlas);
   }
@@ -1679,8 +1704,8 @@ export class EngineRuntimeCore {
 
     if (req.glbBytes || req.glbUrl) {
       const gltf = req.glbBytes
-        ? await this.renderer.streamer.parseGltf(req.glbBytes)
-        : await this.renderer.streamer.loadGltf(req.glbUrl!);
+        ? await this.renderer.streamer.parseGltf(req.glbBytes, '', { cache: false })
+        : await this.renderer.streamer.loadGltf(req.glbUrl!, { cache: false });
       let meshCount = 0;
       let textureWidth = 0;
       let textureHeight = 0;

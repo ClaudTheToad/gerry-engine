@@ -1,9 +1,11 @@
 import type { AudioCommandTransport } from '@gerry-engine/audio-host';
 import type { InputTransport } from '@gerry-engine/platform-input';
 import type {
+  DynamicLightDesc,
   EngineRenderer,
   NavDebugLayerOptions,
   NavInfoSnapshot,
+  ProjectedDecalDesc,
   QualityPreset,
   RenderBackendKind,
 } from '@gerry-engine/renderer-webgpu';
@@ -409,6 +411,7 @@ export interface EngineRuntimeCoreOptions {
   readonly forceSimd128?: boolean;
   readonly forceWebGL?: boolean;
   readonly quality?: QualityPreset;
+  readonly maxTextureVramBytes?: number;
   readonly aiQuality?: AiQualityTierName;
   readonly seed?: number;
   readonly tour?: boolean;
@@ -590,6 +593,7 @@ export type WorkerIncomingMessage =
       readonly forceSimd128: boolean;
       readonly forceWebGL: boolean;
       readonly quality: QualityPreset;
+      readonly maxTextureVramBytes?: number;
       readonly aiQuality?: AiQualityTierName;
       readonly seed?: number;
       readonly tour?: boolean;
@@ -687,6 +691,22 @@ export type WorkerIncomingMessage =
       readonly entityIds: readonly number[];
     }
   | {
+      readonly type: 'SET_GTAO_ENABLED';
+      readonly enabled: boolean;
+    }
+  | {
+      readonly type: 'SET_DYNAMIC_LIGHTS';
+      readonly lights: readonly DynamicLightDesc[];
+    }
+  | {
+      readonly type: 'SET_PROJECTED_DECALS';
+      readonly decals: readonly ProjectedDecalDesc[];
+    }
+  | {
+      readonly type: 'REQUEST_WORLD_STATE_HASH';
+      readonly requestId: number;
+    }
+  | {
       readonly type: 'DISPOSE';
     };
 
@@ -750,6 +770,11 @@ export type WorkerOutgoingMessage =
       readonly type: 'ASSET_STREAMING_PROBE';
       readonly requestId: number;
       readonly result: AssetStreamingProbeResult;
+    }
+  | {
+      readonly type: 'WORLD_STATE_HASH';
+      readonly requestId: number;
+      readonly hash: string;
     }
   | {
       readonly type: 'DISPOSED';

@@ -18,7 +18,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const DEFAULT_REPO_ROOT = resolve(__dirname, '..');
 
-const EXPECTED_REPO_URL = 'https://github.com/alexandrecoutu82-source/gerry-engine.git';
+const EXPECTED_REPO_URL = 'https://github.com/ClaudTheToad/gerry-engine.git';
 const REQUIRED_NOTICES = ['LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES.md'];
 
 function extractExportTargets(exportsField, acc = []) {

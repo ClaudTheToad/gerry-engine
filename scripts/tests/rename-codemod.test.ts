@@ -109,7 +109,7 @@ describe('scripts/rename-codemod.mjs', () => {
       `- Migrated \`${OLD_SCOPE}/abi\` to new scope.\r\n`,
       '## [0.1.0] - 2026-12-26\r\n',
       `- Added \`crates/${OLD_ABI_K}\`, \`${OLD_SCOPE}/abi\`, \`${OLD_SIM_S}_simd128.wasm\`.\r\n`,
-      '[0.1.0]: https://github.com/alexandrecoutu82-source/gerry-engine/releases/tag/v0.1.0\r\n',
+      '[0.1.0]: https://github.com/ClaudTheToad/gerry-engine/releases/tag/v0.1.0\r\n',
     ].join('');
 
     const clRes = transformFileContent('CHANGELOG.md', changelog, mapConfig);

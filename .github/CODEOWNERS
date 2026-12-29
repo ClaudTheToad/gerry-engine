@@ -1,21 +1,21 @@
 # Default code owners for Gerry Engine.
 
-*                                @alexandrecoutu82-source
+*                                @ClaudTheToad
 
 # Cross-layer binary ABI contracts & build/codegen orchestrator
-/crates/gerry-abi/              @alexandrecoutu82-source
-/crates/xtask/                   @alexandrecoutu82-source
-/packages/abi/                   @alexandrecoutu82-source
+/crates/gerry-abi/              @ClaudTheToad
+/crates/xtask/                   @ClaudTheToad
+/packages/abi/                   @ClaudTheToad
 
 # Fixed-memory Wasm simulation & #![no_std] AudioWorklet DSP engines
-/crates/gerry-sim/              @alexandrecoutu82-source
-/crates/gerry-audio-dsp/        @alexandrecoutu82-source
-/packages/audio-host/            @alexandrecoutu82-source
+/crates/gerry-sim/              @ClaudTheToad
+/crates/gerry-audio-dsp/        @ClaudTheToad
+/packages/audio-host/            @ClaudTheToad
 
 # CI/CD workflows, release signing, governance & security policy
-/.github/                        @alexandrecoutu82-source
-/SECURITY.md                     @alexandrecoutu82-source
-/Cargo.toml                      @alexandrecoutu82-source
-/Cargo.lock                      @alexandrecoutu82-source
-/package.json                    @alexandrecoutu82-source
-/pnpm-lock.yaml                  @alexandrecoutu82-source
+/.github/                        @ClaudTheToad
+/SECURITY.md                     @ClaudTheToad
+/Cargo.toml                      @ClaudTheToad
+/Cargo.lock                      @ClaudTheToad
+/package.json                    @ClaudTheToad
+/pnpm-lock.yaml                  @ClaudTheToad

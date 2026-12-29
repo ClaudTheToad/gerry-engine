@@ -140,20 +140,28 @@ export function createBlueNoise64Texture(): THREE.DataTexture {
  */
 export class EnginePostPipeline {
   private readonly renderer: WebGPURenderer;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.Camera;
   private readonly quality: QualityPreset;
   private readonly webgpuBackend: boolean;
   private readonly pipeline: RenderPipeline;
   private readonly scenePass: PassNode;
-  private readonly aoPrePassNode: PassNode | null;
-  private readonly aoNode: GTAONode | null;
-  private readonly aoBlurNode: BilateralBlurNode | null;
-  private readonly blueNoiseTexture: THREE.DataTexture | null;
+  private readonly gtaoSamplesConfig: number | undefined;
+  private readonly gtaoRadiusConfig: number | undefined;
+  private readonly gtaoTemporalConfig: boolean | undefined;
+  private aoPrePassNode: PassNode | null = null;
+  private aoNode: GTAONode | null = null;
+  private aoBlurNode: BilateralBlurNode | null = null;
+  private blueNoiseTexture: THREE.DataTexture | null = null;
   private readonly bloomNode: BloomNode | null;
   private readonly fxaaInputRtt: (Node & { renderTarget?: THREE.RenderTarget | null; dispose?: () => void }) | null;
   private readonly fxaaNode: (Node & { textureNode?: { dispose?: () => void }; dispose?: () => void }) | null;
   private readonly fxaaEnabled: boolean;
-  private readonly gtaoNormalPrepass: boolean;
-  private readonly gtaoSamplesCount: number;
+  private gtaoNormalPrepass = false;
+  private gtaoSamplesCount = 0;
+  private lastWidth = 0;
+  private lastHeight = 0;
+  private disposed = false;
 
   constructor(
     renderer: WebGPURenderer,
@@ -162,11 +170,16 @@ export class EnginePostPipeline {
     config?: PostPipelineConfig,
   ) {
     this.renderer = renderer;
+    this.scene = scene;
+    this.camera = camera;
 
     const quality = config?.quality ?? 'competitive-120hz';
     const isWebGPU = config?.isWebGPU ?? true;
     this.quality = quality;
     this.webgpuBackend = isWebGPU;
+    this.gtaoSamplesConfig = config?.gtaoSamples;
+    this.gtaoRadiusConfig = config?.gtaoRadius;
+    this.gtaoTemporalConfig = config?.enableGtaoTemporalFiltering;
     const enableBloom = config?.enableBloom ?? quality !== 'mobile-balanced';
     const enableFxaa = config?.enableFxaa ?? true;
     const enableGtao = config?.enableGtao ?? (isWebGPU ? quality !== 'mobile-balanced' : false);
@@ -180,64 +193,7 @@ export class EnginePostPipeline {
     this.pipeline.outputColorTransform = false;
 
     this.scenePass = pass(scene, camera);
-
-    if (enableGtao) {
-      const useNormalPrepass = quality === 'high-60hz';
-      this.gtaoNormalPrepass = useNormalPrepass;
-      const samples = config?.gtaoSamples ?? (useNormalPrepass ? 12 : 8);
-      this.gtaoSamplesCount = samples;
-
-      let depthTexNode: Node;
-      let normalTexNode: Node | null = null;
-      if (useNormalPrepass) {
-        const prePass = pass(scene, camera);
-        prePass.transparent = false;
-        prePass.setMRT(mrt({ output: normalView }));
-        this.aoPrePassNode = prePass;
-        depthTexNode = prePass.getTextureNode('depth');
-        normalTexNode = prePass.getTextureNode('output');
-      } else {
-        const dPass = depthPass(scene, camera);
-        dPass.transparent = false;
-        this.aoPrePassNode = dPass;
-        depthTexNode = dPass.getTextureNode('depth');
-      }
-
-      const gtao = ao(depthTexNode, normalTexNode as unknown as Node, camera);
-      gtao.resolutionScale = 0.5;
-      gtao.samples.value = samples;
-      gtao.radius.value = config?.gtaoRadius ?? 0.35;
-      // Temporal slice rotation requires TAA (TRAANode) per GTAONode.js:166-176; keep OFF with FXAA-only output
-      gtao.useTemporalFiltering = config?.enableGtaoTemporalFiltering ?? false;
-
-      // Replace default 5x5 magic-square noise with our 64x64 deterministic Blue-Noise LUT (16 KiB)
-      const bnTex = createBlueNoise64Texture();
-      this.blueNoiseTexture = bnTex;
-      const gtaoInternal = gtao as unknown as {
-        _noiseTexture?: THREE.DataTexture;
-        _noiseNode?: { value: THREE.Texture };
-      };
-      gtaoInternal._noiseTexture?.dispose();
-      gtaoInternal._noiseTexture = bnTex;
-      if (gtaoInternal._noiseNode) {
-        gtaoInternal._noiseNode.value = bnTex;
-      }
-
-      const blur = bilateralBlur(gtao.getTextureNode(), undefined, 4, 0.1);
-      this.aoNode = gtao;
-      this.aoBlurNode = blur;
-
-      this.scenePass.contextNode = builtinAOContext(
-        (blur.getTextureNode() as unknown as { sample: (u: Node) => { r: Node } }).sample(screenUV).r,
-      );
-    } else {
-      this.gtaoNormalPrepass = false;
-      this.gtaoSamplesCount = 0;
-      this.aoPrePassNode = null;
-      this.aoNode = null;
-      this.aoBlurNode = null;
-      this.blueNoiseTexture = null;
-    }
+    this.rebuildGtao(enableGtao);
 
     const sceneColor = this.scenePass.getTextureNode('output') as unknown as Node<'vec4'>;
 
@@ -341,11 +297,115 @@ export class EnginePostPipeline {
     this.bloomNode.threshold.value = threshold;
   }
 
+  private disposeGtaoResources(): void {
+    this.aoBlurNode?.dispose();
+    this.aoNode?.dispose();
+    this.aoPrePassNode?.dispose();
+    this.blueNoiseTexture?.dispose();
+    this.aoBlurNode = null;
+    this.aoNode = null;
+    this.aoPrePassNode = null;
+    this.blueNoiseTexture = null;
+    this.gtaoNormalPrepass = false;
+    this.gtaoSamplesCount = 0;
+  }
+
+  private rebuildGtao(enableGtao: boolean): void {
+    this.disposeGtaoResources();
+
+    const scenePassInternal = this.scenePass as unknown as {
+      contextNode: Node | null;
+      _contextNodeCache?: unknown;
+      needsUpdate: boolean;
+    };
+    scenePassInternal.contextNode = null;
+    scenePassInternal._contextNodeCache = null;
+
+    if (enableGtao) {
+      const useNormalPrepass = this.quality === 'high-60hz';
+      this.gtaoNormalPrepass = useNormalPrepass;
+      const samples = this.gtaoSamplesConfig ?? (useNormalPrepass ? 12 : 8);
+      this.gtaoSamplesCount = samples;
+
+      let depthTexNode: Node;
+      let normalTexNode: Node | null = null;
+      if (useNormalPrepass) {
+        const prePass = pass(this.scene, this.camera);
+        prePass.transparent = false;
+        prePass.setMRT(mrt({ output: normalView }));
+        this.aoPrePassNode = prePass;
+        depthTexNode = prePass.getTextureNode('depth');
+        normalTexNode = prePass.getTextureNode('output');
+      } else {
+        const dPass = depthPass(this.scene, this.camera);
+        dPass.transparent = false;
+        this.aoPrePassNode = dPass;
+        depthTexNode = dPass.getTextureNode('depth');
+      }
+
+      const gtao = ao(depthTexNode, normalTexNode as unknown as Node, this.camera);
+      gtao.resolutionScale = 0.5;
+      gtao.samples.value = samples;
+      gtao.radius.value = this.gtaoRadiusConfig ?? 0.35;
+      // Temporal slice rotation requires TAA (TRAANode) per GTAONode.js:166-176; keep OFF with FXAA-only output
+      gtao.useTemporalFiltering = this.gtaoTemporalConfig ?? false;
+
+      // Replace default 5x5 magic-square noise with our 64x64 deterministic Blue-Noise LUT (16 KiB)
+      const bnTex = createBlueNoise64Texture();
+      this.blueNoiseTexture = bnTex;
+      const gtaoInternal = gtao as unknown as {
+        _noiseTexture?: THREE.DataTexture;
+        _noiseNode?: { value: THREE.Texture };
+      };
+      gtaoInternal._noiseTexture?.dispose();
+      gtaoInternal._noiseTexture = bnTex;
+      if (gtaoInternal._noiseNode) {
+        gtaoInternal._noiseNode.value = bnTex;
+      }
+
+      const blur = bilateralBlur(gtao.getTextureNode(), undefined, 4, 0.1);
+      this.aoNode = gtao;
+      this.aoBlurNode = blur;
+
+      scenePassInternal.contextNode = builtinAOContext(
+        (blur.getTextureNode() as unknown as { sample: (u: Node) => { r: Node } }).sample(screenUV).r,
+      );
+
+      if (this.lastWidth > 0 && this.lastHeight > 0) {
+        this.aoPrePassNode?.setSize(this.lastWidth, this.lastHeight);
+        this.aoNode?.setSize(this.lastWidth, this.lastHeight);
+      }
+    }
+
+    scenePassInternal.needsUpdate = true;
+    this.pipeline.needsUpdate = true;
+  }
+
+  /**
+   * Dynamically enables or disables GTAO at runtime, disposing previous AO targets
+   * and marking the scene pass / pipeline dirty for graph recompilation.
+   * Safe no-op on WebGL 2 pipelines that do not enable GTAO or when unchanged.
+   */
+  public setGtaoEnabled(enabled: boolean): boolean {
+    if (this.disposed) return false;
+    if (!this.webgpuBackend && enabled) {
+      return false;
+    }
+    const currentlyEnabled = this.aoNode !== null;
+    if (currentlyEnabled === enabled) {
+      return false;
+    }
+    this.rebuildGtao(enabled);
+    return true;
+  }
+
   public setExposure(exposure: number): void {
     this.renderer.toneMappingExposure = exposure;
   }
 
   public resize(width: number, height: number): void {
+    this.lastWidth = width;
+    this.lastHeight = height;
     this.scenePass.setSize(width, height);
     this.aoPrePassNode?.setSize(width, height);
     this.aoNode?.setSize(width, height);
@@ -363,11 +423,9 @@ export class EnginePostPipeline {
   }
 
   public dispose(): void {
+    this.disposed = true;
     this.bloomNode?.dispose();
-    this.aoBlurNode?.dispose();
-    this.aoNode?.dispose();
-    this.aoPrePassNode?.dispose();
-    this.blueNoiseTexture?.dispose();
+    this.disposeGtaoResources();
     this.fxaaInputRtt?.dispose?.();
     if (this.fxaaNode?.textureNode && this.fxaaNode.textureNode !== this.fxaaInputRtt) {
       this.fxaaNode.textureNode.dispose?.();

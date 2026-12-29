@@ -203,9 +203,9 @@ the following restrictions:
 
 ---
 
-## 4. Bundled 3D Showcase Assets — *The Foundry Breach* (`apps/sandbox`)
+## 4. Bundled 3D Showcase Assets — *The Foundry Breach* (`apps/sandbox` & `assets/foundry/`)
 
-*The Foundry Breach* showcase (`apps/sandbox`) incorporates third-party 3D models licensed under **Creative Commons Attribution 4.0 International ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))** alongside **CC0 1.0 Universal** textures/HDRIs and custom-authored decals.
+*The Foundry Breach* showcase (`apps/sandbox`, packed into `apps/sandbox/public/assets/foundry-breach.gscnb` from canonical sources in `assets/foundry/`) incorporates third-party 3D models licensed under **Creative Commons Attribution 4.0 International ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))** alongside **CC0 1.0 Universal** textures/HDRIs and custom-authored decals and synthesized audio banks.
 
 ### 4.1 Sketchfab 3D Models (CC BY 4.0)
 
@@ -230,6 +230,6 @@ PBR textures, lighting HDRI, and auxiliary architectural/industrial props source
 - **PBR Surface Materials**: `concrete_floor_damaged_01`, `concrete_tile_facade`, `blue_metal_plate`, `metal_plate_02`, `rusty_metal_04`
 - **Industrial Props & Fixtures**: `Barrel_01`, `concrete_road_barrier`, `modular_industrial_pipes_01`, `caged_hanging_light`, `industrial_caged_sconce`, `portable_generator`
 
-### 4.3 Custom-Authored Decal Atlas & Diegetic Telemetry
+### 4.3 Custom-Authored Decal Atlas, Diegetic Telemetry & Procedural `.gab` Audio Banks
 
-The *Foundry Breach* PBR decal atlas (`Decal_Atlas_AlbedoAlpha`, `Decal_Atlas_ORM`, `Decal_Atlas_Normal`) and diegetic `CORE BREACH` CRT telemetry textures were generated with Nano Banana (`image-generator`), composited and channel-packed with mipmap edge-bleed in Krita `5.2.13`, and released under Gerry Engine's dual `Apache-2.0 OR MIT` license.
+The *Foundry Breach* Clustered OBB PBR decal atlas (`foundry-decal-albedo.png`, `foundry-decal-orm.png`) and diegetic `CORE BREACH` CRT telemetry textures were generated with Nano Banana (`image-generator`), composited and channel-packed with mipmap edge-bleed in Krita `5.2.13`, and released under Gerry Engine's dual `Apache-2.0 OR MIT` license. The 4 synthesized 48 kHz IMA-ADPCM `.gab` spatial audio banks (`reactor_turbine.gab`, `beacon_pulse.gab`, `vault_hydraulic.gab`, `anvil_clap.gab`) in `assets/foundry/` were procedurally generated for Gerry Engine and are likewise released under `Apache-2.0 OR MIT`.

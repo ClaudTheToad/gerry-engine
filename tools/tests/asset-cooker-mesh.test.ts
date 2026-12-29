@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { cookMeshCli, parseCliArgs } from '../asset-cooker/cli.mjs';
 import { cookMeshGlbBuffer, parseLodRatiosOption } from '../asset-cooker/gltf/cook-mesh.mjs';
+import { parseGlb } from '../asset-cooker/gltf/read-glb.mjs';
 import { cookVat } from '../asset-cooker/vat/bake.mjs';
 import {
   AssetStreamer,
@@ -319,5 +320,166 @@ describe('Native --cook-mesh (EXT_meshopt_compression + 3-Tier LODs) & VAT Schem
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('preserves GLTF animations, samplers, skins, JOINTS_0/WEIGHTS_0, extras, and generator 0.4.0 after --cook-mesh', async () => {
+    const geom = buildUvSphereData(0.8, 12, 8);
+    const vCount = geom.positions.length / 3;
+    const joints = new Uint8Array(vCount * 4);
+    const weights = new Float32Array(vCount * 4);
+    for (let i = 0; i < vCount; i++) {
+      joints[i * 4] = i % 2;
+      joints[i * 4 + 1] = (i + 1) % 2;
+      weights[i * 4] = 0.75;
+      weights[i * 4 + 1] = 0.25;
+    }
+
+    const ibm = new Float32Array(2 * 16);
+    for (let b = 0; b < 2; b++) {
+      ibm[b * 16] = 1;
+      ibm[b * 16 + 5] = 1;
+      ibm[b * 16 + 10] = 1;
+      ibm[b * 16 + 15] = 1;
+    }
+    const animTimes = new Float32Array([0, 0.5, 1.0]);
+    const animRotations = new Float32Array([
+      0, 0, 0, 1,
+      0, 0.3826834, 0, 0.9238795,
+      0, 0, 0, 1,
+    ]);
+
+    const chunks: Uint8Array[] = [];
+    const bufferViews: Array<Record<string, unknown>> = [];
+    const accessors: Array<Record<string, unknown>> = [];
+    let cursor = 0;
+
+    const addBv = (view: ArrayBufferView, target?: number): number => {
+      const b = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+      const off = cursor;
+      chunks.push(b);
+      cursor = (cursor + b.byteLength + 3) & ~3;
+      const idx = bufferViews.length;
+      bufferViews.push({
+        buffer: 0,
+        byteOffset: off,
+        byteLength: b.byteLength,
+        ...(target !== undefined ? { target } : {}),
+      });
+      return idx;
+    };
+
+    const posAcc = accessors.length;
+    accessors.push({ bufferView: addBv(geom.positions, 34962), componentType: 5126, count: vCount, type: 'VEC3', min: [-1, -1, -1], max: [1, 1, 1] });
+    const nrmAcc = accessors.length;
+    accessors.push({ bufferView: addBv(geom.normals, 34962), componentType: 5126, count: vCount, type: 'VEC3' });
+    const uvAcc = accessors.length;
+    accessors.push({ bufferView: addBv(geom.uvs, 34962), componentType: 5126, count: vCount, type: 'VEC2' });
+    const jointsAcc = accessors.length;
+    accessors.push({ bufferView: addBv(joints, 34962), componentType: 5121, count: vCount, type: 'VEC4' });
+    const weightsAcc = accessors.length;
+    accessors.push({ bufferView: addBv(weights, 34962), componentType: 5126, count: vCount, type: 'VEC4' });
+    const idxAcc = accessors.length;
+    accessors.push({ bufferView: addBv(geom.indices, 34963), componentType: 5123, count: geom.indices.length, type: 'SCALAR' });
+    const ibmAcc = accessors.length;
+    accessors.push({ bufferView: addBv(ibm), componentType: 5126, count: 2, type: 'MAT4' });
+    const timeAcc = accessors.length;
+    accessors.push({ bufferView: addBv(animTimes), componentType: 5126, count: 3, type: 'SCALAR', min: [0], max: [1] });
+    const rotAcc = accessors.length;
+    accessors.push({ bufferView: addBv(animRotations), componentType: 5126, count: 3, type: 'VEC4' });
+
+    const gltf = {
+      asset: { version: '2.0', generator: 'unit-test-author' },
+      extras: { gerryRigTag: 'hero-rig-v1' },
+      scene: 0,
+      scenes: [{ nodes: [0, 1] }],
+      nodes: [
+        { name: 'HeroMeshNode', mesh: 0, skin: 0 },
+        { name: 'RootBone', children: [2], extras: { boneTag: 'root' } },
+        { name: 'UpperBone' },
+      ],
+      skins: [{ name: 'HeroSkin', joints: [1, 2], skeleton: 1, inverseBindMatrices: ibmAcc }],
+      animations: [
+        {
+          name: 'IdleWave',
+          samplers: [{ input: timeAcc, output: rotAcc, interpolation: 'LINEAR' }],
+          channels: [{ sampler: 0, target: { node: 2, path: 'rotation' } }],
+        },
+      ],
+      materials: [{ name: 'SkinMat' }],
+      meshes: [
+        {
+          name: 'HeroMesh',
+          primitives: [
+            {
+              attributes: {
+                POSITION: posAcc,
+                NORMAL: nrmAcc,
+                TEXCOORD_0: uvAcc,
+                JOINTS_0: jointsAcc,
+                WEIGHTS_0: weightsAcc,
+              },
+              indices: idxAcc,
+              material: 0,
+            },
+          ],
+        },
+      ],
+      buffers: [{ byteLength: cursor }],
+      bufferViews,
+      accessors,
+    };
+
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(gltf));
+    const jsonPad = (jsonBytes.byteLength + 3) & ~3;
+    const total = 12 + 8 + jsonPad + 8 + cursor;
+    const inGlb = new Uint8Array(total);
+    const dv = new DataView(inGlb.buffer);
+    dv.setUint32(0, 0x46546c67, true);
+    dv.setUint32(4, 2, true);
+    dv.setUint32(8, total, true);
+    dv.setUint32(12, jsonPad, true);
+    dv.setUint32(16, 0x4e4f534a, true);
+    inGlb.set(jsonBytes, 20);
+    for (let i = jsonBytes.byteLength; i < jsonPad; i++) inGlb[20 + i] = 0x20;
+    const binHdr = 20 + jsonPad;
+    dv.setUint32(binHdr, cursor, true);
+    dv.setUint32(binHdr + 4, 0x004e4942, true);
+    let writeOff = binHdr + 8;
+    for (const c of chunks) {
+      inGlb.set(c, writeOff);
+      writeOff += (c.byteLength + 3) & ~3;
+    }
+
+    const cooked = await cookMeshGlbBuffer(inGlb, { lods: [1.0, 0.5, 0.25], check: true });
+    expect(cooked.summary.skins).toBe(1);
+    expect(cooked.summary.animations).toBe(1);
+
+    const outDv = new DataView(cooked.glbBytes.buffer, cooked.glbBytes.byteOffset, cooked.glbBytes.byteLength);
+    const outJsonLen = outDv.getUint32(12, true);
+    const outJson = JSON.parse(new TextDecoder().decode(cooked.glbBytes.subarray(20, 20 + outJsonLen))) as {
+      asset: { generator: string };
+      extras?: { gerryRigTag?: string };
+      nodes?: Array<{ extras?: { boneTag?: string } }>;
+      skins?: Array<{ joints: number[] }>;
+      animations?: Array<{ name: string; samplers: Array<{ input: number; output: number }> }>;
+      meshes: Array<{ primitives: Array<{ attributes: Record<string, number> }> }>;
+    };
+    expect(outJson.asset.generator).toBe('gerry-asset-cooker/0.4.0');
+    expect(outJson.extras?.gerryRigTag).toBe('hero-rig-v1');
+    expect(outJson.nodes?.[1]?.extras?.boneTag).toBe('root');
+    expect(outJson.skins).toHaveLength(1);
+    expect(outJson.animations).toHaveLength(1);
+    expect(outJson.animations?.[0]?.name).toBe('IdleWave');
+    expect(outJson.meshes[0]?.primitives[0]?.attributes.JOINTS_0).toBeDefined();
+    expect(outJson.meshes[0]?.primitives[0]?.attributes.WEIGHTS_0).toBeDefined();
+
+    // Verify full GLB binary round-trip via parseGlb (samplers, channels, skin weights/joints)
+    const parsedOut = await parseGlb(cooked.glbBytes);
+    expect(parsedOut.animations).toHaveLength(1);
+    expect(parsedOut.animations[0]!.samplers).toHaveLength(1);
+    expect(Array.from(parsedOut.animations[0]!.samplers[0]!.input)).toEqual([0, 0.5, 1.0]);
+    expect(parsedOut.skins).toHaveLength(1);
+    expect(parsedOut.meshes[0]!.primitives[0]!.joints).not.toBeNull();
+    expect(parsedOut.meshes[0]!.primitives[0]!.weights).not.toBeNull();
   });
 });

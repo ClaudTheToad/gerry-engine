@@ -1,5 +1,6 @@
 import { createGame, type GameHandle } from '@gerry-engine/gameplay';
-import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime';
+import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime/flags';
+import { FOUNDRY_MANIFEST } from './foundry.manifest';
 import type { FoundryUiController } from './foundry-ui';
 
 export interface StartFoundryShowcaseOptions {
@@ -26,27 +27,35 @@ export async function startFoundryShowcase(
   const tourParam = params.get('tour');
   const probeParam = params.get('probe');
   const bundleParam = params.get('bundle');
+  const inspectorParam = params.get('inspector');
   const initialTour =
     tourParam !== null
       ? tourParam !== '0' && tourParam !== 'false'
       : opts.flags.mode !== 'slice';
   const probeEnabled = probeParam === '1' || probeParam === 'true';
-  const bundleMode = bundleParam === '1' || bundleParam === 'true';
+  // Default to single-fetch .gscnb bundle in Foundry 3D (loose Foundry duplicates removed)
+  const bundleMode = bundleParam !== '0' && bundleParam !== 'false';
+  const inspectorEnabled =
+    inspectorParam !== '0' && inspectorParam !== 'false';
   const mobilePreset = opts.flags.quality === 'mobile-balanced';
   const assetsBaseUrl = resolveAssetsBaseUrl(opts.wasmBaseUrl);
 
   let uiController: FoundryUiController | null = null;
+  let gameHandle: GameHandle | null = null;
+  let lastAutoLockFps = !initialTour;
+  const bootStartMs = performance.now();
 
   const handle = await createGame({
     canvas: opts.canvas,
     uiMount: opts.uiMount,
     wasmBaseUrl: opts.wasmBaseUrl,
     probe: probeEnabled,
-    inspector: opts.flags.inspector,
+    inspector: inspectorEnabled,
     quality: opts.flags.quality,
     aiQuality: opts.flags.aiQuality,
     seed: opts.flags.seed ?? undefined,
     tour: initialTour,
+    manifest: FOUNDRY_MANIFEST,
     sceneUrl: `${assetsBaseUrl}/${bundleMode ? 'foundry-breach.gscnb' : 'foundry-breach.gscene.json'}`,
     skipDefaultStaticArchitectureMesh: true,
     autoLockOnCanvasClick: !initialTour,
@@ -56,10 +65,35 @@ export async function startFoundryShowcase(
         type: 'module',
       }),
     onUiState: (slots) => {
+      const isFreeFps = (slots[1] ?? 0) >= 0.5;
+      if (isFreeFps !== lastAutoLockFps) {
+        lastAutoLockFps = isFreeFps;
+        gameHandle?.setAutoLockOnCanvasClick(isFreeFps);
+      }
       uiController?.syncFromUiState(slots);
     },
     onRuntimeError: opts.onRuntimeError,
   });
+  gameHandle = handle;
+
+  const assetLoadMs = Math.round(performance.now() - bootStartMs);
+  (
+    window as unknown as {
+      __GERRY_SHOWCASE_BOOT__?: {
+        readonly bundleMode: boolean;
+        readonly assetLoadMs: number;
+        readonly assetRequests: number;
+        readonly inspectorEnabled: boolean;
+      };
+    }
+  ).__GERRY_SHOWCASE_BOOT__ = {
+    bundleMode,
+    assetLoadMs,
+    assetRequests: bundleMode ? 1 : 0,
+    inspectorEnabled,
+  };
+
+  handle.setAutoLockOnCanvasClick(!initialTour);
 
   uiController = (await import('./foundry-ui')).attachFoundryShowcaseUi({
     uiMount: opts.uiMount,
@@ -68,9 +102,12 @@ export async function startFoundryShowcase(
     initialTour,
     mobilePreset,
     bundleMode,
-    inspectorMode: opts.flags.inspector,
+    inspectorMode: inspectorEnabled,
   });
-  uiController.syncFromUiState(handle.readUiState());
+  const initSlots = handle.readUiState();
+  lastAutoLockFps = (initSlots[1] ?? 0) >= 0.5;
+  handle.setAutoLockOnCanvasClick(lastAutoLockFps);
+  uiController.syncFromUiState(initSlots);
 
   const origDispose = handle.dispose.bind(handle);
   return {
@@ -78,6 +115,7 @@ export async function startFoundryShowcase(
     async dispose(): Promise<void> {
       uiController?.dispose();
       uiController = null;
+      gameHandle = null;
       await origDispose();
     },
   };

@@ -224,7 +224,7 @@
       <circle cx="24" cy="34" r="5" fill="#F59E0B"/>
       <text x="38" y="39" fill="#F8FAFC" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="700">Rust Wasm SIMD128</text>
       <text x="20" y="68" fill="#94A3B8" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500">Zero-GC AoSoA ECS &amp; Rapier</text>
-      <text x="20" y="90" fill="#CBD5E1" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500">2D/3D physics in ~509 KB</text>
+      <text x="20" y="90" fill="#CBD5E1" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500">2D/3D physics in ~519 KB</text>
     </g>
 
     <!-- Card 3: 3D Spatial DSP -->
@@ -251,7 +251,7 @@
   <!-- Clean Footer Strip (inside 64px safe margin) -->
   <g transform="translate(84, 586)">
     <text x="0" y="0" fill="#94A3B8" font-family="'Cascadia Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="14" font-weight="600">
-      github.com/alexandrecoutu82-source/gerry-engine
+      github.com/ClaudTheToad/gerry-engine
     </text>
     <text x="1112" y="0" text-anchor="end" fill="#22D3EE" font-family="'Cascadia Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="14" font-weight="600" letter-spacing="0.8">
       APACHE-2.0 / MIT  <tspan fill="#475569">|</tspan>  <tspan fill="#FBBF24">DESKTOP • MOBILE • WEB</tspan>

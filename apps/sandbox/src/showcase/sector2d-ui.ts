@@ -1,24 +1,20 @@
 import { InputAction } from '@gerry-engine/abi';
 import type { GameHandle } from '@gerry-engine/gameplay';
-import { attachShowcaseV04Controls } from './showcase-controls';
+import { SECTOR2D_ACTION_BITS, SECTOR2D_UI_SLOTS } from './sector2d.manifest';
+import {
+  attachShowcaseV04Controls,
+  computeTokenCycleSteps,
+  createShowcaseAudioCueController,
+  observePauseScrim,
+  pulseInputAction,
+  stepCycledInputAction,
+} from './showcase-controls';
 
 const INPUT_SOURCE_HUD_UI = 4;
 
 export interface Sector2dUiController {
   update(): void;
   dispose(): void;
-}
-
-function pulseAction(handle: GameHandle, actionId: number): void {
-  const nowUs = Math.round(performance.now() * 1000);
-  handle.inputTransport.pressAction(actionId, nowUs, INPUT_SOURCE_HUD_UI);
-  window.setTimeout(() => {
-    handle.inputTransport.releaseAction(
-      actionId,
-      Math.round(performance.now() * 1000),
-      INPUT_SOURCE_HUD_UI,
-    );
-  }, 160);
 }
 
 export function attachSector2dUi(
@@ -32,13 +28,14 @@ export function attachSector2dUi(
   panel.id = 'ge-sector2d-hud';
   panel.className = 'ge-foundry-panel';
   panel.setAttribute('data-paused', 'false');
+  panel.setAttribute('data-inspector-open', 'false');
   panel.setAttribute('data-backend', handle.backend);
   panel.setAttribute('data-mode', handle.hostMode);
 
   const titleRow = doc.createElement('div');
   titleRow.className = 'ge-foundry-title-row';
 
-  const titleEl = doc.createElement('div');
+  const titleEl = doc.createElement('h1');
   titleEl.className = 'ge-foundry-title';
   titleEl.textContent = 'SECTOR 2D — TILED BREACH';
 
@@ -46,6 +43,12 @@ export function attachSector2dUi(
   badgeEl.className = 'ge-foundry-badge';
   badgeEl.textContent = `${handle.backend.toUpperCase()} · dim=2${bundleMode ? ' · .gscnb' : ''}`;
   titleRow.append(titleEl, badgeEl);
+
+  const audioCue = createShowcaseAudioCueController({
+    uiMount,
+    idPrefix: 'ge-sector2d',
+    handle,
+  });
 
   const statsEl = doc.createElement('div');
   statsEl.className = 'ge-foundry-stats';
@@ -77,8 +80,8 @@ export function attachSector2dUi(
   breachBtn.className = 'ge-foundry-btn ge-foundry-btn-primary';
   breachBtn.textContent = 'Open Vault Gate [E]';
   breachBtn.addEventListener('click', () => {
-    void handle.resumeAudio();
-    pulseAction(handle, InputAction.Interact);
+    audioCue.unlockAudio();
+    pulseInputAction(handle, InputAction.Interact, 140, INPUT_SOURCE_HUD_UI);
   });
 
   const pulseBtn = doc.createElement('button');
@@ -87,8 +90,8 @@ export function attachSector2dUi(
   pulseBtn.className = 'ge-foundry-btn';
   pulseBtn.textContent = 'Shockwave [Space]';
   pulseBtn.addEventListener('click', () => {
-    void handle.resumeAudio();
-    pulseAction(handle, InputAction.PrimaryFire);
+    audioCue.unlockAudio();
+    pulseInputAction(handle, SECTOR2D_ACTION_BITS.shockwave, 140, INPUT_SOURCE_HUD_UI);
   });
 
   const pauseBtn = doc.createElement('button');
@@ -101,7 +104,10 @@ export function attachSector2dUi(
   });
 
   btnRow.append(breachBtn, pulseBtn, pauseBtn);
-  panel.append(titleRow, statsEl, btnRow);
+  panel.append(titleRow, audioCue.rowEl, statsEl, btnRow);
+
+  let currentTokens = 3;
+  let currentMixMode = 0;
 
   const v04Controls = attachShowcaseV04Controls({
     doc,
@@ -111,51 +117,197 @@ export function attachSector2dUi(
     inspectorMode,
     panel,
     capAnchorBeforeEl: statsEl,
+    actionCallbacks: {
+      onDropCrane: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, SECTOR2D_ACTION_BITS.pulseRig, 100, INPUT_SOURCE_HUD_UI);
+      },
+      onRaycastFire: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, SECTOR2D_ACTION_BITS.raycastFire, 100, INPUT_SOURCE_HUD_UI);
+      },
+      onDropHazard: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, SECTOR2D_ACTION_BITS.dropHazard, 100, INPUT_SOURCE_HUD_UI);
+      },
+      onEjectTurret: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, SECTOR2D_ACTION_BITS.ejectTurret, 100, INPUT_SOURCE_HUD_UI);
+      },
+      onCycleTokens: (targetTokens) => {
+        audioCue.unlockAudio();
+        if (targetTokens === undefined) {
+          pulseInputAction(handle, SECTOR2D_ACTION_BITS.cycleTokens, 80, INPUT_SOURCE_HUD_UI);
+          return;
+        }
+        const delta = computeTokenCycleSteps(currentTokens, targetTokens);
+        if (delta > 0) {
+          stepCycledInputAction(handle, SECTOR2D_ACTION_BITS.cycleTokens, delta, INPUT_SOURCE_HUD_UI);
+        }
+      },
+      onSetMixMode: (targetMode) => {
+        audioCue.unlockAudio();
+        const delta = ((targetMode - currentMixMode) % 3 + 3) % 3;
+        if (delta > 0) {
+          stepCycledInputAction(handle, SECTOR2D_ACTION_BITS.cycleMix, delta, INPUT_SOURCE_HUD_UI);
+        }
+      },
+      onAudioImpulse: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, SECTOR2D_ACTION_BITS.audioImpulse, 100, INPUT_SOURCE_HUD_UI);
+        audioCue.announceCaption('2D Acoustic Impulse — FDN Reverb Tail');
+      },
+      onAudioStress: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, SECTOR2D_ACTION_BITS.audioStress, 100, INPUT_SOURCE_HUD_UI);
+        audioCue.announceCaption('2D 80-Voice Audio Stress Burst');
+      },
+      onToggleDoppler: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, SECTOR2D_ACTION_BITS.toggleDoppler, 100, INPUT_SOURCE_HUD_UI);
+      },
+    },
   });
 
   uiMount.appendChild(panel);
 
-  const pauseScrimEl = uiMount.querySelector<HTMLElement>('.ge-pause-scrim');
-  let pauseObserver: MutationObserver | null = null;
-  if (pauseScrimEl) {
-    const syncPausedState = (): void => {
-      const open = pauseScrimEl.getAttribute('data-open') === 'true';
-      panel.setAttribute('data-paused', open ? 'true' : 'false');
-    };
-    syncPausedState();
-    pauseObserver = new MutationObserver(syncPausedState);
-    pauseObserver.observe(pauseScrimEl, { attributes: true, attributeFilter: ['data-open'] });
+  const coarsePointer =
+    typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  const mobilePreset =
+    new URLSearchParams(winSearch()).get('preset')?.toLowerCase() === 'mobile';
+  handle.touchControls.setVisible(mobilePreset || coarsePointer);
+
+  const setTouchLabel = (
+    trigger: 'Interact' | 'PrimaryFire' | 'Ability1' | 'Ability2',
+    label: string,
+  ): void => {
+    const btn = handle.touchControls.getTriggerButton(trigger);
+    if (btn) {
+      btn.textContent = label;
+      btn.setAttribute('aria-label', label);
+    }
+  };
+  setTouchLabel('Interact', 'Breach');
+  setTouchLabel('PrimaryFire', 'Shockwave');
+  const hazardTouchBtn = handle.touchControls.getTriggerButton('Ability1');
+  if (hazardTouchBtn) {
+    hazardTouchBtn.textContent = 'Hazard';
+    hazardTouchBtn.setAttribute('aria-label', 'Drop Hazard');
   }
+  const laserTouchBtn = handle.touchControls.getTriggerButton('Ability2');
+  if (laserTouchBtn) {
+    laserTouchBtn.textContent = 'Laser';
+    laserTouchBtn.setAttribute('aria-label', 'Raycast Laser');
+  }
+  const onTouchHazard = (): void => {
+    audioCue.unlockAudio();
+    pulseInputAction(handle, SECTOR2D_ACTION_BITS.dropHazard, 100, INPUT_SOURCE_HUD_UI);
+  };
+  const onTouchLaser = (): void => {
+    audioCue.unlockAudio();
+    pulseInputAction(handle, SECTOR2D_ACTION_BITS.raycastFire, 100, INPUT_SOURCE_HUD_UI);
+  };
+  hazardTouchBtn?.addEventListener('pointerdown', onTouchHazard);
+  laserTouchBtn?.addEventListener('pointerdown', onTouchLaser);
+
+  const stopPauseObserver = observePauseScrim(uiMount, panel);
 
   let disposed = false;
+  let prevDoorOpen: boolean | null = null;
+  let prevMixMode: number | null = null;
+  let prevDoppler: boolean | null = null;
+  let prevShockwaves = 0;
+
   const update = (): void => {
     if (disposed) return;
     const ui = handle.readUiState();
-    const doorProgress = ui[0] ?? 0;
-    const doorOpen = (ui[1] ?? 0) >= 0.5;
+    const doorProgress = ui[SECTOR2D_UI_SLOTS.doorProgress] ?? 0;
+    const doorOpen = (ui[SECTOR2D_UI_SLOTS.doorOpen] ?? 0) >= 0.5;
     const doorPct = Math.round(doorProgress * 100);
-    const occPct = Math.round((ui[2] ?? 0) * 100);
-    const shockwaves = Math.round(ui[3] ?? 0);
-    const agents = Math.round(ui[4] ?? 0);
+    const occlusion = ui[SECTOR2D_UI_SLOTS.occlusion] ?? 0;
+    const occPct = Math.round(occlusion * 100);
+    const shockwaves = Math.round(ui[SECTOR2D_UI_SLOTS.shockwaveCount] ?? 0);
+    const agents = Math.round(ui[SECTOR2D_UI_SLOTS.agentCount] ?? 0);
+    const navConnected = (ui[SECTOR2D_UI_SLOTS.navConnected] ?? 1) >= 0.5;
+    const hazardActive = (ui[SECTOR2D_UI_SLOTS.hazardActive] ?? 0) >= 0.5;
+    const attackTokens = Math.max(1, Math.min(8, Math.round(ui[SECTOR2D_UI_SLOTS.attackTokens] ?? 3)));
+    const rayHitDistM = ui[SECTOR2D_UI_SLOTS.rayHitDistM] ?? 0;
+    const turretEjected = (ui[SECTOR2D_UI_SLOTS.turretEjected] ?? 0) >= 0.5;
+    const audioMixMode = Math.round(ui[SECTOR2D_UI_SLOTS.audioMixMode] ?? 0);
+    const beaconAzimuthRad = ui[SECTOR2D_UI_SLOTS.beaconAzimuthRad] ?? Math.PI * 0.5;
+    const dopplerActive = (ui[SECTOR2D_UI_SLOTS.dopplerActive] ?? 0) >= 0.5;
+    const richAiCount = Math.round(ui[SECTOR2D_UI_SLOTS.richAiCount] ?? agents);
+
+    currentTokens = attackTokens;
+    currentMixMode = audioMixMode;
+
+    audioCue.updateRadar(beaconAzimuthRad, occlusion);
+
+    if (prevDoorOpen !== null && prevDoorOpen !== doorOpen) {
+      audioCue.announceCaption(
+        doorOpen ? 'Vault Breached — Clear' : 'Vault Gate Sealed — Beacon Occluded',
+      );
+    }
+    prevDoorOpen = doorOpen;
+
+    if (prevMixMode !== null && prevMixMode !== audioMixMode) {
+      audioCue.announceCaption(
+        audioMixMode === 2
+          ? 'Helmet Muffle 500 Hz LPF'
+          : audioMixMode === 1
+            ? 'Combat Breach — Dialogue Ducking'
+            : 'Audio Mix: Normal Spatial',
+      );
+    }
+    prevMixMode = audioMixMode;
+
+    if (prevDoppler !== null && prevDoppler !== dopplerActive) {
+      audioCue.announceCaption(dopplerActive ? '2D Doppler Shift: ON' : '2D Doppler Shift: OFF');
+    }
+    prevDoppler = dopplerActive;
+
+    if (shockwaves > prevShockwaves) {
+      audioCue.announceCaption('2D Shockwave Impulse');
+    }
+    prevShockwaves = shockwaves;
 
     doorStat.textContent = doorOpen ? `OPEN (${doorPct}%)` : `LOCKED (${doorPct}%)`;
     occStat.textContent = `${occPct}%`;
     agentStat.textContent = String(agents);
     pulseStat.textContent = String(shockwaves);
     breachBtn.textContent = doorOpen ? 'Close Vault Gate [E]' : 'Open Vault Gate [E]';
+
+    v04Controls.syncBootStats();
+    v04Controls.syncLiveState({
+      navConnected,
+      hazardActive,
+      attackTokens,
+      audioMixMode,
+      rayHitDistM,
+      turretEjected,
+      dopplerActive,
+      activeLightsCount: 3,
+      activeDecalsCount: 0,
+      richAiCount,
+    });
   };
 
-  const timer = window.setInterval(update, 100);
   update();
 
   return {
     update,
     dispose() {
       disposed = true;
-      window.clearInterval(timer);
+      hazardTouchBtn?.removeEventListener('pointerdown', onTouchHazard);
+      laserTouchBtn?.removeEventListener('pointerdown', onTouchLaser);
+      stopPauseObserver();
       v04Controls.dispose();
-      pauseObserver?.disconnect();
+      audioCue.dispose();
       panel.remove();
     },
   };
+}
+
+function winSearch(): string {
+  return typeof window !== 'undefined' && window.location ? window.location.search : '';
 }

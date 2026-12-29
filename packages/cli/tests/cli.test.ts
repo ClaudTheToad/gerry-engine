@@ -95,8 +95,8 @@ function writeTestLockProject(
     schemaVersion: 1 as const,
     engine: '0.2.0',
     tag: 'v0.2.0',
-    repo: 'alexandrecoutu82-source/gerry-engine',
-    signerWorkflow: 'alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml',
+    repo: 'ClaudTheToad/gerry-engine',
+    signerWorkflow: 'ClaudTheToad/gerry-engine/.github/workflows/release.yml',
     abiVersion: abiHex,
     dspAbiVersion: abiHex,
     attestationBundle: 'attestation.sigstore.json',
@@ -200,7 +200,7 @@ describe('@gerry-engine/cli', () => {
     const expectedSha = sha256Buffer(payload);
 
     // Non-HTTPS and non-allowlist URLs rejected immediately
-    expect(() => validateDownloadUrl('http://github.com/alexandrecoutu82-source/gerry-engine/releases/download/v0.2.0/a.wasm')).toThrow(/non-HTTPS/i);
+    expect(() => validateDownloadUrl('http://github.com/ClaudTheToad/gerry-engine/releases/download/v0.2.0/a.wasm')).toThrow(/non-HTTPS/i);
     expect(() => validateDownloadUrl('https://evil.example.com/a.wasm')).toThrow(/untrusted download host/i);
     expect(() => validateDownloadUrl('https://user:pass@github.com/a.wasm')).toThrow(/embedded credentials/i);
 
@@ -216,7 +216,7 @@ describe('@gerry-engine/cli', () => {
     });
     await expect(
       downloadVerifiedFile({
-        url: 'https://github.com/alexandrecoutu82-source/gerry-engine/releases/download/v0.2.0/gerry_audio_dsp.wasm',
+        url: 'https://github.com/ClaudTheToad/gerry-engine/releases/download/v0.2.0/gerry_audio_dsp.wasm',
         fileName: 'gerry_audio_dsp.wasm',
         destPath: dest,
         expectedSha256: expectedSha,
@@ -236,7 +236,7 @@ describe('@gerry-engine/cli', () => {
     });
     await expect(
       downloadVerifiedFile({
-        url: 'https://github.com/alexandrecoutu82-source/gerry-engine/releases/download/v0.2.0/gerry_audio_dsp.wasm',
+        url: 'https://github.com/ClaudTheToad/gerry-engine/releases/download/v0.2.0/gerry_audio_dsp.wasm',
         fileName: 'gerry_audio_dsp.wasm',
         destPath: dest,
         expectedSha256: expectedSha,
@@ -270,7 +270,7 @@ describe('@gerry-engine/cli', () => {
       return new Response(payload, { status: 200 });
     });
     const okRes = await downloadVerifiedFile({
-      url: 'https://github.com/alexandrecoutu82-source/gerry-engine/releases/download/v0.2.0/gerry_audio_dsp.wasm',
+      url: 'https://github.com/ClaudTheToad/gerry-engine/releases/download/v0.2.0/gerry_audio_dsp.wasm',
       fileName: 'gerry_audio_dsp.wasm',
       destPath: dest,
       expectedSha256: expectedSha,
@@ -293,7 +293,7 @@ describe('@gerry-engine/cli', () => {
     });
     await expect(
       downloadVerifiedFile({
-        url: 'https://github.com/alexandrecoutu82-source/gerry-engine/releases/download/v0.2.0/gerry_audio_dsp.wasm',
+        url: 'https://github.com/ClaudTheToad/gerry-engine/releases/download/v0.2.0/gerry_audio_dsp.wasm',
         fileName: 'gerry_audio_dsp.wasm',
         destPath: join(tmp, 'oversized.wasm'),
         expectedSha256: sha256Buffer(oversized),
@@ -369,7 +369,7 @@ describe('@gerry-engine/cli', () => {
     }
   });
 
-  it('constructs strict gh attestation verify args with alexandrecoutu82-source/gerry-engine and --bundle offline support', async () => {
+  it('constructs strict gh attestation verify args with ClaudTheToad/gerry-engine and --bundle offline support', async () => {
     const projectRoot = makeTempDir('gerry-cli-attest-');
     const dspBytes = makeSyntheticAbiWasm('dsp_abi_version', 0x00020000);
     const lock = writeTestLockProject(projectRoot, { 'gerry_audio_dsp.wasm': dspBytes });
@@ -390,9 +390,9 @@ describe('@gerry-engine/cli', () => {
       'verify',
       wasmFile,
       '--repo',
-      'alexandrecoutu82-source/gerry-engine',
+      'ClaudTheToad/gerry-engine',
       '--signer-workflow',
-      'alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml',
+      'ClaudTheToad/gerry-engine/.github/workflows/release.yml',
       '--source-ref',
       'refs/tags/v0.2.0',
       '--deny-self-hosted-runners',
@@ -555,8 +555,8 @@ describe('@gerry-engine/cli', () => {
       schemaVersion: 1,
       engine: '0.2.0',
       tag: 'v0.2.0',
-      repo: 'alexandrecoutu82-source/gerry-engine',
-      signerWorkflow: 'alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml',
+      repo: 'ClaudTheToad/gerry-engine',
+      signerWorkflow: 'ClaudTheToad/gerry-engine/.github/workflows/release.yml',
       abiVersion: '0x00030000',
       dspAbiVersion: '0x00030000',
       files: [

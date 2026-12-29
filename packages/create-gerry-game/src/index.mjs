@@ -210,10 +210,10 @@ export function buildLockJsonFromManifest(manifest, mode = '3d') {
     schemaVersion: 1,
     engine: manifest.engine,
     tag: manifest.tag ?? `v${manifest.engine}`,
-    repo: manifest.repo ?? 'alexandrecoutu82-source/gerry-engine',
+    repo: manifest.repo ?? 'ClaudTheToad/gerry-engine',
     signerWorkflow:
       manifest.signerWorkflow ??
-      'alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml',
+      'ClaudTheToad/gerry-engine/.github/workflows/release.yml',
     abiVersion: manifest.abiVersion ?? '0x00030000',
     dspAbiVersion: manifest.dspAbiVersion ?? manifest.abiVersion ?? '0x00030000',
     mode,
@@ -370,10 +370,10 @@ export function scaffoldProject(options = {}) {
     PM: pm,
     PM_RUN: pmMeta.run,
     PM_EXEC: pmMeta.exec,
-    REPO_SLUG: manifest.repo ?? 'alexandrecoutu82-source/gerry-engine',
+    REPO_SLUG: manifest.repo ?? 'ClaudTheToad/gerry-engine',
     SIGNER_WORKFLOW:
       manifest.signerWorkflow ??
-      'alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml',
+      'ClaudTheToad/gerry-engine/.github/workflows/release.yml',
     ABI_VERSION: manifest.abiVersion ?? '0x00030000',
     YEAR: String(new Date().getUTCFullYear()),
   };

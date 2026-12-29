@@ -134,10 +134,112 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
   const accessors = [];
   let maxFallbackBytes = 0;
 
-  // Preserve embedded GLB images & bufferViews verbatim on buffer 0
+  // Preserve embedded GLB images & helpers for remapping raw bufferViews/accessors (skins & animations)
   const images = [];
   const origBufferViews = Array.isArray(rawJson.bufferViews) ? rawJson.bufferViews : [];
+  const origAccessors = Array.isArray(rawJson.accessors) ? rawJson.accessors : [];
   const origImages = Array.isArray(rawJson.images) ? rawJson.images : [];
+  const remappedOrigBufferViews = new Map();
+  const remappedOrigAccessors = new Map();
+
+  const copyOriginalBufferView = (origBvIdx) => {
+    if (!Number.isInteger(origBvIdx) || origBvIdx < 0 || origBvIdx >= origBufferViews.length) {
+      throw new Error(`--cook-mesh: bufferView index ${origBvIdx} out of bounds.`);
+    }
+    const cached = remappedOrigBufferViews.get(origBvIdx);
+    if (cached !== undefined) return cached;
+
+    const origBv = origBufferViews[origBvIdx];
+    const extMeshopt = origBv?.extensions?.EXT_meshopt_compression;
+    const newBvIdx = bufferViews.length;
+
+    if (extMeshopt) {
+      const srcOff = extMeshopt.byteOffset ?? 0;
+      const srcLen = extMeshopt.byteLength ?? 0;
+      const slice = rawBin.slice(srcOff, srcOff + srcLen);
+      const newOffset = pushBinChunk(slice);
+      const rawByteLength =
+        origBv.byteLength ?? (extMeshopt.count ?? 0) * (extMeshopt.byteStride ?? 0);
+      maxFallbackBytes = Math.max(maxFallbackBytes, rawByteLength);
+      bufferViews.push({
+        buffer: 1,
+        byteOffset: origBv.byteOffset ?? 0,
+        byteLength: rawByteLength,
+        ...(origBv.byteStride !== undefined ? { byteStride: origBv.byteStride } : {}),
+        ...(origBv.target !== undefined ? { target: origBv.target } : {}),
+        ...(origBv.name ? { name: origBv.name } : {}),
+        ...(origBv.extras !== undefined ? { extras: origBv.extras } : {}),
+        extensions: {
+          ...origBv.extensions,
+          EXT_meshopt_compression: {
+            ...extMeshopt,
+            buffer: 0,
+            byteOffset: newOffset,
+            byteLength: slice.byteLength,
+          },
+        },
+      });
+    } else {
+      const bvOff = origBv.byteOffset ?? 0;
+      const bvLen = origBv.byteLength ?? 0;
+      const slice = rawBin.slice(bvOff, bvOff + bvLen);
+      const newOffset = pushBinChunk(slice);
+      bufferViews.push({
+        buffer: 0,
+        byteOffset: newOffset,
+        byteLength: slice.byteLength,
+        ...(origBv.byteStride !== undefined ? { byteStride: origBv.byteStride } : {}),
+        ...(origBv.target !== undefined ? { target: origBv.target } : {}),
+        ...(origBv.name ? { name: origBv.name } : {}),
+        ...(origBv.extras !== undefined ? { extras: origBv.extras } : {}),
+        ...(origBv.extensions ? { extensions: origBv.extensions } : {}),
+      });
+    }
+
+    remappedOrigBufferViews.set(origBvIdx, newBvIdx);
+    return newBvIdx;
+  };
+
+  const copyOriginalAccessor = (origAccIdx) => {
+    if (!Number.isInteger(origAccIdx) || origAccIdx < 0 || origAccIdx >= origAccessors.length) {
+      throw new Error(`--cook-mesh: accessor index ${origAccIdx} out of bounds.`);
+    }
+    const cached = remappedOrigAccessors.get(origAccIdx);
+    if (cached !== undefined) return cached;
+
+    const origAcc = origAccessors[origAccIdx];
+    const cloned = { ...origAcc };
+    if (origAcc.bufferView !== undefined) {
+      cloned.bufferView = copyOriginalBufferView(origAcc.bufferView);
+    }
+    if (origAcc.sparse && typeof origAcc.sparse === 'object') {
+      cloned.sparse = {
+        ...origAcc.sparse,
+        ...(origAcc.sparse.indices
+          ? {
+              indices: {
+                ...origAcc.sparse.indices,
+                bufferView: copyOriginalBufferView(origAcc.sparse.indices.bufferView),
+              },
+            }
+          : {}),
+        ...(origAcc.sparse.values
+          ? {
+              values: {
+                ...origAcc.sparse.values,
+                bufferView: copyOriginalBufferView(origAcc.sparse.values.bufferView),
+              },
+            }
+          : {}),
+      };
+    }
+
+    const newAccIdx = accessors.length;
+    accessors.push(cloned);
+    remappedOrigAccessors.set(origAccIdx, newAccIdx);
+    return newAccIdx;
+  };
+
   for (const img of origImages) {
     const copyImg = { ...img };
     if (
@@ -145,18 +247,7 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
       img.bufferView >= 0 &&
       img.bufferView < origBufferViews.length
     ) {
-      const origBv = origBufferViews[img.bufferView];
-      const bvOff = origBv.byteOffset ?? 0;
-      const bvLen = origBv.byteLength ?? 0;
-      const slice = rawBin.slice(bvOff, bvOff + bvLen);
-      const newOffset = pushBinChunk(slice);
-      const newBvIdx = bufferViews.length;
-      bufferViews.push({
-        buffer: 0,
-        byteOffset: newOffset,
-        byteLength: slice.byteLength,
-      });
-      copyImg.bufferView = newBvIdx;
+      copyImg.bufferView = copyOriginalBufferView(img.bufferView);
     }
     images.push(copyImg);
   }
@@ -202,9 +293,14 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
       // Align normals & UVs via exact same deterministic reorderMesh permutation
       const scratchReorder = new Uint32Array(idxU32);
       const [remap] = MeshoptEncoder.reorderMesh(scratchReorder, true, true);
+      const hasJoints = prim.joints && prim.joints.length >= srcV * 4;
+      const hasWeights = prim.weights && prim.weights.length >= srcV * 4;
       const nrm4F32 = new Float32Array(uniqueV * 4);
       const orderedUvs = new Float32Array(uniqueV * 2);
+      const orderedJointsF64 = hasJoints ? new Uint16Array(uniqueV * 4) : null;
+      const orderedWeights = hasWeights ? new Float32Array(uniqueV * 4) : null;
       const filled = new Uint8Array(uniqueV);
+      let maxJointIndex = 0;
 
       for (let s = 0; s < srcV; s++) {
         const d = remap[s];
@@ -220,6 +316,18 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
         nrm4F32[d * 4 + 3] = 0;
         orderedUvs[d * 2] = cleanF32(uvF32[s * 2] ?? 0);
         orderedUvs[d * 2 + 1] = cleanF32(uvF32[s * 2 + 1] ?? 0);
+        if (orderedJointsF64 && prim.joints) {
+          for (let c = 0; c < 4; c++) {
+            const jVal = prim.joints[s * 4 + c] ?? 0;
+            if (jVal > maxJointIndex) maxJointIndex = jVal;
+            orderedJointsF64[d * 4 + c] = jVal;
+          }
+        }
+        if (orderedWeights && prim.weights) {
+          for (let c = 0; c < 4; c++) {
+            orderedWeights[d * 4 + c] = cleanF32(prim.weights[s * 4 + c] ?? 0);
+          }
+        }
       }
 
       // 1. POSITION (f32 + EXPONENTIAL filter + meshopt ATTRIBUTES)
@@ -448,6 +556,88 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
         });
       }
 
+      let jointsAccIdx;
+      if (orderedJointsF64) {
+        const useU8Joints = maxJointIndex <= 255;
+        const jointComponentType = useU8Joints ? 5121 : 5123;
+        const jointStride = useU8Joints ? 4 : 8;
+        const jointTyped = useU8Joints
+          ? Uint8Array.from(orderedJointsF64)
+          : orderedJointsF64;
+        const encJoints = MeshoptEncoder.encodeGltfBuffer(
+          new Uint8Array(jointTyped.buffer, jointTyped.byteOffset, jointTyped.byteLength),
+          uniqueV,
+          jointStride,
+          'ATTRIBUTES',
+        );
+        const jointsOff = pushBinChunk(encJoints);
+        const jointsBvIdx = bufferViews.length;
+        bufferViews.push({
+          buffer: 1,
+          byteOffset: 0,
+          byteLength: uniqueV * jointStride,
+          byteStride: jointStride,
+          target: 34962,
+          extensions: {
+            EXT_meshopt_compression: {
+              buffer: 0,
+              byteOffset: jointsOff,
+              byteLength: encJoints.byteLength,
+              byteStride: jointStride,
+              count: uniqueV,
+              mode: 'ATTRIBUTES',
+            },
+          },
+        });
+        maxFallbackBytes = Math.max(maxFallbackBytes, uniqueV * jointStride);
+        jointsAccIdx = accessors.length;
+        accessors.push({
+          bufferView: jointsBvIdx,
+          byteOffset: 0,
+          componentType: jointComponentType,
+          count: uniqueV,
+          type: 'VEC4',
+        });
+      }
+
+      let weightsAccIdx;
+      if (orderedWeights) {
+        const encWeights = MeshoptEncoder.encodeGltfBuffer(
+          new Uint8Array(orderedWeights.buffer, orderedWeights.byteOffset, orderedWeights.byteLength),
+          uniqueV,
+          16,
+          'ATTRIBUTES',
+        );
+        const weightsOff = pushBinChunk(encWeights);
+        const weightsBvIdx = bufferViews.length;
+        bufferViews.push({
+          buffer: 1,
+          byteOffset: 0,
+          byteLength: uniqueV * 16,
+          byteStride: 16,
+          target: 34962,
+          extensions: {
+            EXT_meshopt_compression: {
+              buffer: 0,
+              byteOffset: weightsOff,
+              byteLength: encWeights.byteLength,
+              byteStride: 16,
+              count: uniqueV,
+              mode: 'ATTRIBUTES',
+            },
+          },
+        });
+        maxFallbackBytes = Math.max(maxFallbackBytes, uniqueV * 16);
+        weightsAccIdx = accessors.length;
+        accessors.push({
+          bufferView: weightsBvIdx,
+          byteOffset: 0,
+          componentType: 5126,
+          count: uniqueV,
+          type: 'VEC4',
+        });
+      }
+
       totalVertices += uniqueV;
       totalLod0Tris += Math.floor((lodChain[0]?.indices.length ?? 0) / 3);
       totalLod1Tris += Math.floor((lodChain[1]?.indices.length ?? 0) / 3);
@@ -458,6 +648,8 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
           POSITION: posAccIdx,
           NORMAL: nrmAccIdx,
           TEXCOORD_0: uvAccIdx,
+          ...(jointsAccIdx !== undefined ? { JOINTS_0: jointsAccIdx } : {}),
+          ...(weightsAccIdx !== undefined ? { WEIGHTS_0: weightsAccIdx } : {}),
         },
         indices: gerryLods[0].accessor,
         mode: 4,
@@ -482,6 +674,28 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
     });
   }
 
+  const outSkins = Array.isArray(rawJson.skins)
+    ? rawJson.skins.map((skin) => ({
+        ...skin,
+        ...(skin.inverseBindMatrices !== undefined
+          ? { inverseBindMatrices: copyOriginalAccessor(skin.inverseBindMatrices) }
+          : {}),
+      }))
+    : [];
+
+  const outAnimations = Array.isArray(rawJson.animations)
+    ? rawJson.animations.map((anim) => ({
+        ...anim,
+        samplers: Array.isArray(anim.samplers)
+          ? anim.samplers.map((smp) => ({
+              ...smp,
+              input: copyOriginalAccessor(smp.input),
+              output: copyOriginalAccessor(smp.output),
+            }))
+          : [],
+      }))
+    : [];
+
   const binChunk = new Uint8Array(binCursor);
   for (let i = 0, cur = 0; i < binChunks.length; i++) {
     binChunk.set(binChunks[i], cur);
@@ -501,11 +715,13 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
 
   const outJson = {
     asset: {
+      ...(rawJson.asset && typeof rawJson.asset === 'object' ? rawJson.asset : {}),
       version: '2.0',
-      generator: 'gerry-asset-cooker/0.3.0',
+      generator: 'gerry-asset-cooker/0.4.0',
     },
     extensionsUsed: [...extUsedSet],
     extensionsRequired: [...extReqSet],
+    ...(rawJson.extras !== undefined ? { extras: rawJson.extras } : {}),
     ...(rawJson.scene !== undefined ? { scene: rawJson.scene } : { scene: 0 }),
     ...(Array.isArray(rawJson.scenes) ? { scenes: rawJson.scenes } : {}),
     ...(Array.isArray(rawJson.nodes) ? { nodes: rawJson.nodes } : {}),
@@ -513,6 +729,8 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
     ...(Array.isArray(rawJson.textures) ? { textures: rawJson.textures } : {}),
     ...(Array.isArray(rawJson.samplers) ? { samplers: rawJson.samplers } : {}),
     ...(images.length > 0 ? { images } : {}),
+    ...(outSkins.length > 0 ? { skins: outSkins } : {}),
+    ...(outAnimations.length > 0 ? { animations: outAnimations } : {}),
     meshes: outMeshes,
     buffers: [
       { byteLength: binChunk.byteLength },
@@ -548,6 +766,12 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
     if (verify.meshes.length !== outMeshes.length) {
       throw new Error(`--cook-mesh check failed: mesh count mismatch.`);
     }
+    if (verify.skins.length !== outSkins.length) {
+      throw new Error(`--cook-mesh check failed: skin count mismatch.`);
+    }
+    if (verify.animations.length !== outAnimations.length) {
+      throw new Error(`--cook-mesh check failed: animation count mismatch.`);
+    }
     // Decode every LOD accessor directly via MeshoptDecoder to guarantee binary soundness
     const { json: vJson, bin: vBin } = extractRawGlbChunks(glbBytes);
     for (const m of vJson.meshes ?? []) {
@@ -582,6 +806,8 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
     summary: {
       meshes: outMeshes.length,
       materials: Array.isArray(rawJson.materials) ? rawJson.materials.length : 0,
+      skins: outSkins.length,
+      animations: outAnimations.length,
       vertices: totalVertices,
       lodRatios,
       lod0Triangles: totalLod0Tris,

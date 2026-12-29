@@ -119,15 +119,20 @@ export {
 
 export {
   bootstrapEngine,
+  type BootstrapEngineOptions,
+  type EngineBootstrapHandle,
+} from './bootstrap';
+
+export {
   parseEngineUrlFlags,
   resolveSceneUrl,
   resolveWasmBaseUrl,
-  type BootstrapEngineOptions,
-  type EngineBootstrapHandle,
   type EngineDifficultyPreset,
+  type EngineFlagsAiQualityTier,
+  type EngineFlagsQualityPreset,
   type EngineRunMode,
   type ParsedEngineUrlFlags,
-} from './bootstrap';
+} from './flags';
 
 export type {
   EngineInspectorController,

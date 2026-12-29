@@ -102,7 +102,7 @@ export class EngineRenderer {
   public readonly staticWorld: StaticWorldChunkBuilder;
   public readonly heroSkinning = new HeroSkinningManager(this.scene);
   public readonly collisionDebug = new CollisionDebugOverlay();
-  public readonly navDebug = new NavDebugOverlay();
+  public readonly navDebug: NavDebugOverlay;
   public readonly debugDraw = new DebugDrawOverlay();
   public readonly streamer: AssetStreamer;
   public readonly arenaSync = new WasmRenderArenaSync(
@@ -118,6 +118,7 @@ export class EngineRenderer {
 
   private initialized = false;
   private deviceLost = false;
+  private desiredGtaoEnabled?: boolean;
   private backendKind: RenderBackendKind;
   private storageResources: DualTierStorageResources | null = null;
   private animStorageResources: DualTierAnimStorageResources | null = null;
@@ -205,6 +206,8 @@ export class EngineRenderer {
     this.width = Math.max(1, Math.floor(options.width));
     this.height = Math.max(1, Math.floor(options.height));
     this.pixelRatio = options.pixelRatio ?? 1;
+    const dim: 2 | 3 = options.dim === 2 ? 2 : 3;
+    this.navDebug = new NavDebugOverlay(dim === 2 ? -0.08 : 0.08, dim);
 
     const enablePost = options.enablePostProcessing ?? true;
     const antialias = options.antialias ?? !enablePost;
@@ -447,6 +450,9 @@ export class EngineRenderer {
           quality: this.quality,
           isWebGPU,
           enableFxaa: this.options.enableFxaa ?? true,
+          ...(this.desiredGtaoEnabled !== undefined
+            ? { enableGtao: isWebGPU ? this.desiredGtaoEnabled : false }
+            : {}),
           hudOverlay: this.hud,
         },
       );
@@ -833,6 +839,19 @@ export class EngineRenderer {
       return;
     }
     this.navDebug.setLayerConfig(config);
+  }
+
+  public async setGtaoEnabled(enabled: boolean): Promise<void> {
+    this.desiredGtaoEnabled = enabled;
+    if (!this.postPipeline) {
+      return;
+    }
+    const changed = this.postPipeline.setGtaoEnabled(enabled);
+    if (!changed) {
+      return;
+    }
+    this.updateResidentEngineVramTelemetry();
+    await this.warmupScenePipelinesAsync(true);
   }
 
   public setDebugDraw(enabled: boolean, categoryMask?: number): void {

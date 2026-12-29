@@ -127,7 +127,8 @@ function inferRoleForPath(bundlePath, defaultRole) {
     lower.endsWith('.ogg') ||
     lower.endsWith('.mp3') ||
     lower.endsWith('.flac') ||
-    lower.endsWith('.opus')
+    lower.endsWith('.opus') ||
+    lower.endsWith('.gab')
   ) {
     return GSCNB_ROLE.AUDIO;
   }
@@ -181,7 +182,7 @@ function looksLikeAssetFilePath(value, logicalKeys) {
   if (!trimmed) return false;
   if (logicalKeys.has(trimmed)) return false;
   if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.startsWith('.')) return true;
-  return /\.(gcol|glb|gltf|vat\.json|json|ktx2|f16z|png|webp|jpg|jpeg|wav|ogg|mp3|flac|opus)(?:[?#].*)?$/i.test(
+  return /\.(gcol|glb|gltf|vat\.json|json|ktx2|f16z|png|webp|jpg|jpeg|wav|ogg|mp3|flac|opus|gab)(?:[?#].*)?$/i.test(
     trimmed,
   );
 }

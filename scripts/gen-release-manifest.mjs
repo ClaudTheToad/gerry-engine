@@ -15,9 +15,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const DEFAULT_REPO_ROOT = resolve(__dirname, '..');
 
-export const DEFAULT_REPO_SLUG = 'alexandrecoutu82-source/gerry-engine';
+export const DEFAULT_REPO_SLUG = 'ClaudTheToad/gerry-engine';
 export const DEFAULT_SIGNER_WORKFLOW =
-  'alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml';
+  'ClaudTheToad/gerry-engine/.github/workflows/release.yml';
 
 export const CANONICAL_WASM_ARTIFACTS = Object.freeze([
   { role: 'sim-simd128', name: 'gerry_sim_simd128.wasm' },

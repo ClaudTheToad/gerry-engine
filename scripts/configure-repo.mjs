@@ -9,7 +9,7 @@
  *
  * Usage:
  *   node scripts/configure-repo.mjs --owner <github-org-or-user> --repo <repo-name> --email <contact-email> [--codeowners @org/team] [--security-email <email>] [--conduct-email <email>] [--dry-run] [--allow-noop]
- *   node scripts/configure-repo.mjs --check
+ *   node scripts/configure-repo.mjs --check [--expected-repo <owner/repo>]
  *   node scripts/configure-repo.mjs --help
  */
 import { readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -94,20 +94,21 @@ function printHelp() {
 
 Usage:
   node scripts/configure-repo.mjs --owner <owner> --repo <repo> --email <email> [options]
-  node scripts/configure-repo.mjs --check
+  node scripts/configure-repo.mjs --check [--expected-repo <owner/repo>]
   node scripts/configure-repo.mjs --help
 
 Options:
-  --owner <owner>             GitHub organization or username (1-39 chars, no leading/trailing/double '-')
-  --repo <repo>               GitHub repository name (e.g. gerry-engine)
-  --email <email>             Private maintainer email for Code of Conduct & Security contact
-  --security-email <email>    Optional override for SECURITY.md contact email
-  --conduct-email <email>     Optional override for CODE_OF_CONDUCT.md contact email
-  --codeowners <handle|team>  Optional CODEOWNERS owner (e.g. @acme or @acme/engine-maintainers)
-  --root <dir>                Optional repository root override (defaults to workspace root)
-  --dry-run                   Preview all replacements and run post-flight verification without writing files
-  --allow-noop                Allow exit 0 when zero placeholders match (e.g. idempotent re-runs)
-  --check                     Verify zero publication placeholders remain (exits 1 if any are found)`);
+  --owner <owner>               GitHub organization or username (1-39 chars, no leading/trailing/double '-')
+  --repo <repo>                 GitHub repository name (e.g. gerry-engine)
+  --email <email>               Private maintainer email for Code of Conduct & Security contact
+  --security-email <email>      Optional override for SECURITY.md contact email
+  --conduct-email <email>       Optional override for CODE_OF_CONDUCT.md contact email
+  --codeowners <handle|team>    Optional CODEOWNERS owner (e.g. @acme or @acme/engine-maintainers)
+  --expected-repo <owner/repo>  Verify zero owner/repo drift against <owner/repo> during --check (defaults to GITHUB_REPOSITORY in CI)
+  --root <dir>                  Optional repository root override (defaults to workspace root)
+  --dry-run                     Preview all replacements and run post-flight verification without writing files
+  --allow-noop                  Allow exit 0 when zero placeholders match (e.g. idempotent re-runs)
+  --check                       Verify zero publication placeholders remain (exits 1 if any are found)`);
 }
 
 function readOptionValue(argv, index, flagName, inlineValue) {
@@ -126,7 +127,9 @@ export function parseArgs(argv) {
     securityEmail: '',
     conductEmail: '',
     codeowners: '',
+    expectedRepo: '',
     root: DEFAULT_REPO_ROOT,
+    rootOverridden: false,
     dryRun: false,
     allowNoop: false,
     check: false,
@@ -180,9 +183,12 @@ export function parseArgs(argv) {
       assign('conductEmail');
     } else if (flag === '--codeowners') {
       assign('codeowners');
+    } else if (flag === '--expected-repo') {
+      assign('expectedRepo');
     } else if (flag === '--root') {
       const { val, consumedNext } = readOptionValue(argv, i, flag, inlineValue);
       opts.root = resolve(val);
+      opts.rootOverridden = true;
       if (consumedNext) i++;
     } else {
       throw new Error(`Unknown or incomplete argument: ${raw}`);
@@ -283,6 +289,122 @@ export function collectTextFiles(dir, repoRoot = dir, acc = []) {
     acc.push({ absPath, relPath });
   }
   return acc;
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function validateExpectedRepo(expectedRepo) {
+  const parts = expectedRepo.split('/');
+  if (parts.length !== 2) {
+    throw new Error(`Invalid --expected-repo '${expectedRepo}'. Expected '<owner>/<repo>'.`);
+  }
+  const [owner, repo] = parts;
+  if (!GITHUB_HANDLE_RE.test(owner) || owner.toUpperCase() === 'OWNER') {
+    throw new Error(
+      `Invalid owner in --expected-repo '${expectedRepo}'. Must be a valid GitHub handle.`,
+    );
+  }
+  if (!GITHUB_REPO_RE.test(repo) || repo === '.' || repo === '..') {
+    throw new Error(
+      `Invalid repo in --expected-repo '${expectedRepo}'. Must be a valid GitHub repository name.`,
+    );
+  }
+  return { owner, repo, slug: `${owner}/${repo}` };
+}
+
+export function findExpectedRepoDrift(files, expectedRepo) {
+  const { owner, repo, slug } = validateExpectedRepo(expectedRepo);
+  const expectedPagesOwner = owner.toLowerCase();
+  const escapedRepo = escapeRegExp(repo);
+  const expectedGitUrl = `https://github.com/${slug}.git`;
+  const expectedHttpsUrl = `https://github.com/${slug}`;
+  const expectedHomepage = `https://${expectedPagesOwner}.github.io/${repo}/`;
+  const expectedIssuesUrl = `https://github.com/${slug}/issues`;
+
+  const ghUrlRe = new RegExp(
+    `https?:\\/\\/github\\.com\\/([A-Za-z0-9-]+)\\/${escapedRepo}(?![A-Za-z0-9._-])`,
+    'g',
+  );
+  const pagesUrlRe = new RegExp(
+    `([A-Za-z0-9-]+)\\.github\\.io\\/${escapedRepo}(?![A-Za-z0-9._-])`,
+    'gi',
+  );
+  const cliOrConfigSlugRe = new RegExp(
+    `(?:--repo|--signer-workflow|"(?:repo|signerWorkflow)"\\s*:\\s*|DEFAULT_REPO(?:_SLUG)?\\s*=\\s*|DEFAULT_SIGNER_WORKFLOW\\s*=\\s*)["'\`]?([A-Za-z0-9-]+)\\/${escapedRepo}(?![A-Za-z0-9._-])`,
+    'g',
+  );
+  const backtickSlugRe = new RegExp(
+    `\`([A-Za-z0-9-]+)\\/${escapedRepo}\``,
+    'g',
+  );
+
+  const hits = [];
+  for (const file of files) {
+    const content = readFileSync(file.absPath, 'utf8');
+    const rel = file.relPath;
+
+    if (
+      rel === 'package.json' ||
+      /^packages\/[^/]+\/package\.json$/.test(rel) ||
+      /^apps\/[^/]+\/package\.json$/.test(rel)
+    ) {
+      try {
+        const pkg = JSON.parse(content);
+        const repoUrl = pkg.repository?.url;
+        if (typeof repoUrl === 'string' && repoUrl !== expectedGitUrl && repoUrl !== expectedHttpsUrl) {
+          hits.push(`${rel}: repository.url '${repoUrl}' does not match '${expectedGitUrl}'`);
+        }
+        if (typeof pkg.homepage === 'string' && pkg.homepage !== expectedHomepage) {
+          hits.push(`${rel}: homepage '${pkg.homepage}' does not match '${expectedHomepage}'`);
+        }
+        const bugsUrl = pkg.bugs?.url;
+        if (typeof bugsUrl === 'string' && bugsUrl !== expectedIssuesUrl) {
+          hits.push(`${rel}: bugs.url '${bugsUrl}' does not match '${expectedIssuesUrl}'`);
+        }
+      } catch {
+        // ignore invalid JSON (caught elsewhere)
+      }
+    } else if (rel.endsWith('/release-manifest.json') || rel === 'release-manifest.json') {
+      try {
+        const manifest = JSON.parse(content);
+        if (typeof manifest.repo === 'string' && manifest.repo !== slug) {
+          hits.push(`${rel}: repo '${manifest.repo}' does not match '${slug}'`);
+        }
+        const expectedWf = `${slug}/.github/workflows/release.yml`;
+        if (typeof manifest.signerWorkflow === 'string' && manifest.signerWorkflow !== expectedWf) {
+          hits.push(`${rel}: signerWorkflow '${manifest.signerWorkflow}' does not match '${expectedWf}'`);
+        }
+      } catch {
+        // ignore invalid JSON
+      }
+    }
+
+    const lines = content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      for (const re of [ghUrlRe, cliOrConfigSlugRe, backtickSlugRe]) {
+        re.lastIndex = 0;
+        let m;
+        while ((m = re.exec(line)) !== null) {
+          if (m[1] !== owner) {
+            hits.push(`${rel}:${i + 1}: owner drift '${m[1]}/${repo}' (expected '${slug}')`);
+          }
+        }
+      }
+      pagesUrlRe.lastIndex = 0;
+      let pm;
+      while ((pm = pagesUrlRe.exec(line)) !== null) {
+        if (pm[1].toLowerCase() !== expectedPagesOwner) {
+          hits.push(
+            `${rel}:${i + 1}: Pages owner drift '${pm[1]}.github.io/${repo}' (expected '${expectedPagesOwner}.github.io/${repo}')`,
+          );
+        }
+      }
+    }
+  }
+  return hits;
 }
 
 export function findRemainingPlaceholders(relPath, content) {
@@ -440,13 +562,30 @@ export function runConfigureRepo(argv) {
       const content = readFileSync(file.absPath, 'utf8');
       remaining.push(...findRemainingPlaceholders(file.relPath, content));
     }
-    if (remaining.length > 0) {
-      console.error(`[configure-repo] Found ${remaining.length} unresolved publication placeholder(s):`);
-      for (const hit of remaining) console.error(`  ${hit}`);
-      return { exitCode: 1, mode: 'check', remaining };
+
+    const rawExpectedRepo =
+      opts.expectedRepo || (!opts.rootOverridden ? (process.env.GITHUB_REPOSITORY ?? '') : '');
+    const drift = rawExpectedRepo ? findExpectedRepoDrift(files, rawExpectedRepo) : [];
+
+    if (remaining.length > 0 || drift.length > 0) {
+      if (remaining.length > 0) {
+        console.error(`[configure-repo] Found ${remaining.length} unresolved publication placeholder(s):`);
+        for (const hit of remaining) console.error(`  ${hit}`);
+      }
+      if (drift.length > 0) {
+        console.error(
+          `[configure-repo] Found ${drift.length} owner/repository drift violation(s) against '${rawExpectedRepo}':`,
+        );
+        for (const hit of drift) console.error(`  ${hit}`);
+      }
+      return { exitCode: 1, mode: 'check', remaining, drift };
     }
-    console.log('[configure-repo] OK: zero publication placeholders remain.');
-    return { exitCode: 0, mode: 'check', remaining: [] };
+    console.log(
+      rawExpectedRepo
+        ? `[configure-repo] OK: zero publication placeholders or owner drift remain for '${rawExpectedRepo}'.`
+        : '[configure-repo] OK: zero publication placeholders remain.',
+    );
+    return { exitCode: 0, mode: 'check', remaining: [], drift: [] };
   }
 
   const validated = validateInputs(opts);

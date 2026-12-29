@@ -50,10 +50,12 @@ export interface EngineInspectorControllerOptions {
   readonly requestMetrics: (timeoutMs?: number) => Promise<EngineRuntimeMetrics>;
   readonly requestNavSnapshot: (timeoutMs?: number) => Promise<EngineNavSnapshot>;
   readonly requestAiSnapshot: (timeoutMs?: number) => Promise<EngineAiSnapshot>;
+  readonly requestWorldStateHash?: (timeoutMs?: number) => string | Promise<string>;
   readonly setPaused: (paused: boolean) => void;
   readonly setDebugDraw: (enabled: boolean, categoryMask?: number) => void;
   readonly setNavDebug: (config: boolean | NavDebugLayerOptions) => void;
   readonly setCollisionDebug: (enabled: boolean) => void;
+  readonly setGtaoEnabled?: (enabled: boolean) => void;
   readonly setBusGain: (busId: number, linearGain: number) => void;
   readonly toggleHud: () => void;
   readonly broadcastChannel?: boolean | BroadcastChannel;
@@ -246,6 +248,20 @@ export class EngineInspectorController {
     this.runMutatingControl(() => this.opts.setBusGain(busId, linearGain));
   }
 
+  public setGtaoEnabled(enabled: boolean): void {
+    this.runMutatingControl(() => this.opts.setGtaoEnabled?.(enabled));
+  }
+
+  public async requestWorldStateHash(timeoutMs?: number): Promise<string> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.requestWorldStateHash) {
+      return '0x0000000000000000';
+    }
+    return this.opts.requestWorldStateHash(timeoutMs);
+  }
+
   public toggleHud(): void {
     this.runMutatingControl(() => this.opts.toggleHud());
   }
@@ -360,6 +376,20 @@ export class EngineInspectorController {
           });
           break;
         }
+        case 'INSPECTOR_REQUEST_WORLD_STATE_HASH': {
+          const hash = await this.requestWorldStateHash(
+            typeof msg.timeoutMs === 'number' ? msg.timeoutMs : undefined,
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_WORLD_STATE_HASH',
+            ...(requestId !== undefined ? { requestId } : {}),
+            hash,
+          });
+          break;
+        }
+        case 'SET_GTAO_ENABLED':
+          this.setGtaoEnabled(Boolean(msg.enabled));
+          break;
         case 'SET_PAUSED':
           this.setPaused(Boolean(msg.paused));
           break;

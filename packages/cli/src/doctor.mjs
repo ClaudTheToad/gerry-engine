@@ -355,6 +355,193 @@ function resolveStaticImportPath(distDir, importerPath, specifier) {
   return null;
 }
 
+function isWorkerBundleFile(filePathOrSpec) {
+  const cleaned = String(filePathOrSpec).split('?')[0].split('#')[0].trim().replace(/\\/g, '/');
+  return /(?:^|\/)(?:[^/]*\.(?:worker|worklet)|worklet-entry)(?:-[A-Za-z0-9_-]+)?\.m?js$/i.test(
+    cleaned,
+  );
+}
+
+/**
+ * Extracts dependency paths declared inside Vite's `const __vite__mapDeps = ... m.f = [...]`
+ * table in a main entry JS file.
+ */
+export function extractViteMapDeps(code) {
+  const deps = [];
+  const mapDepsRe = /\b__vite__mapDeps\b[^;\n]*?\bm\.f\s*=\s*\[([^\]]*)\]/g;
+  let match;
+  while ((match = mapDepsRe.exec(code)) !== null) {
+    const body = match[1] ?? '';
+    const strRe = /(["'`])((?:\\.|(?!\1)[^\\])*)\1/g;
+    let sm;
+    while ((sm = strRe.exec(body)) !== null) {
+      const val = sm[2];
+      if (val && !deps.includes(val)) {
+        deps.push(val);
+      }
+    }
+  }
+  return deps;
+}
+
+/**
+ * Extracts top-level dynamic `import('...')` literal specifiers (outside function bodies /
+ * conditional blocks at brace depth 0) from built JS.
+ */
+export function extractTopLevelDynamicImportSpecifiers(code) {
+  const specifiers = [];
+  const len = code.length;
+  let i = 0;
+  let braceDepth = 0;
+  let canStartRegex = true;
+
+  const scanString = (quote) => {
+    const start = i + 1;
+    i++;
+    while (i < len) {
+      const c = code[i];
+      if (c === '\\') {
+        i += 2;
+        continue;
+      }
+      if (c === quote) {
+        const value = code.slice(start, i);
+        i++;
+        return value;
+      }
+      i++;
+    }
+    return code.slice(start);
+  };
+
+  while (i < len) {
+    const ch = code[i];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i++;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '/') {
+      i += 2;
+      while (i < len && code[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2);
+      i = end === -1 ? len : end + 2;
+      continue;
+    }
+    if (ch === '/' && canStartRegex) {
+      i++;
+      let inClass = false;
+      while (i < len) {
+        const c = code[i];
+        if (c === '\\') {
+          i += 2;
+          continue;
+        }
+        if (c === '[') inClass = true;
+        else if (c === ']') inClass = false;
+        else if (c === '/' && !inClass) {
+          i++;
+          while (i < len && /[a-zA-Z]/.test(code[i])) i++;
+          break;
+        } else if (c === '\n') {
+          break;
+        }
+        i++;
+      }
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      if (ch === '`') {
+        i++;
+        while (i < len) {
+          if (code[i] === '\\') {
+            i += 2;
+            continue;
+          }
+          if (code[i] === '`') {
+            i++;
+            break;
+          }
+          if (code[i] === '$' && code[i + 1] === '{') {
+            // Skip template interpolation
+            i += 2;
+            let tplDepth = 1;
+            while (i < len && tplDepth > 0) {
+              if (code[i] === '{') tplDepth++;
+              else if (code[i] === '}') tplDepth--;
+              i++;
+            }
+            continue;
+          }
+          i++;
+        }
+      } else {
+        scanString(ch);
+      }
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      i++;
+      canStartRegex = true;
+      continue;
+    }
+    if (ch === '}') {
+      if (braceDepth > 0) braceDepth--;
+      i++;
+      canStartRegex = false;
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      const start = i;
+      i++;
+      while (i < len && isIdentPart(code[i])) i++;
+      const word = code.slice(start, i);
+      if (word === 'import' && braceDepth === 0) {
+        let j = i;
+        while (j < len && (code[j] === ' ' || code[j] === '\t' || code[j] === '\r' || code[j] === '\n')) {
+          j++;
+        }
+        if (code[j] === '(') {
+          j++;
+          while (j < len && (code[j] === ' ' || code[j] === '\t' || code[j] === '\r' || code[j] === '\n')) {
+            j++;
+          }
+          const q = code[j];
+          if (q === '"' || q === "'" || q === '`') {
+            const qEnd = q === '`' ? code.indexOf('`', j + 1) : code.indexOf(q, j + 1);
+            if (qEnd > j) {
+              const spec = code.slice(j + 1, qEnd);
+              if (spec && !spec.includes('${') && !specifiers.includes(spec)) {
+                specifiers.push(spec);
+              }
+            }
+          }
+        }
+      }
+      canStartRegex = REGEX_PREFIX_KEYWORDS.has(word);
+      continue;
+    }
+    canStartRegex = '([,=;:!&|?+-*/%^~<>'.includes(ch);
+    i++;
+  }
+  return specifiers;
+}
+
+function resolveBundleChunkRef(absDist, importerPath, ref) {
+  const cleaned = String(ref).split('?')[0].split('#')[0].trim();
+  if (!cleaned) return null;
+  if (cleaned.startsWith('./') || cleaned.startsWith('../') || cleaned.startsWith('/')) {
+    const direct = resolveStaticImportPath(absDist, importerPath, cleaned);
+    if (direct) return direct;
+  }
+  return resolveBundleAssetRef(absDist, cleaned);
+}
+
 function collectEagerStartupRoots(distDir) {
   const entries = [];
   const preloadFiles = [];
@@ -418,7 +605,12 @@ function collectEagerStartupRoots(distDir) {
     }
   }
 
-  return { roots: [...entries, ...preloadFiles], entryCount: entries.length, preloadThreeRefs };
+  return {
+    roots: [...entries, ...preloadFiles],
+    entryFiles: entries,
+    entryCount: entries.length,
+    preloadThreeRefs,
+  };
 }
 
 export function inspectDistBundle(bundleDir, options = {}) {
@@ -442,7 +634,7 @@ export function inspectDistBundle(bundleDir, options = {}) {
     ];
   }
 
-  const { roots, preloadThreeRefs } = collectEagerStartupRoots(absDist);
+  const { roots, entryFiles, preloadThreeRefs } = collectEagerStartupRoots(absDist);
   if (roots.length === 0) {
     return [
       {
@@ -453,9 +645,11 @@ export function inspectDistBundle(bundleDir, options = {}) {
     ];
   }
 
-  // BFS traversal of ONLY the eager startup module graph (static import/export + modulepreload; ignores dynamic import())
+  // BFS traversal of ONLY the eager startup module graph (static import/export + modulepreload; ignores conditional dynamic import())
   const queue = [...roots];
   const visited = new Set();
+  const entryFileSet = new Set(entryFiles);
+  const preloadedDynQueue = [];
   let totalEagerBytes = 0;
   const eagerMetrics = [];
   const threeViolations = [];
@@ -493,6 +687,57 @@ export function inspectDistBundle(bundleDir, options = {}) {
       const depPath = resolveStaticImportPath(absDist, filePath, spec);
       if (depPath && /\.(?:m?js)$/.test(depPath) && !visited.has(depPath)) {
         queue.push(depPath);
+      }
+    }
+
+    // For main entry JS files, inspect Vite `__vite__mapDeps` and unconditional top-level dynamic imports
+    // (ignoring worker chunks such as `*.worker-*.js`) to catch future barrel-import regressions.
+    if (entryFileSet.has(filePath)) {
+      const mapDeps = extractViteMapDeps(text);
+      const topDynSpecs = extractTopLevelDynamicImportSpecifiers(text);
+      for (const spec of [...mapDeps, ...topDynSpecs]) {
+        const cleanSpec = spec.split('?')[0].split('#')[0].trim();
+        if (!cleanSpec || isWorkerBundleFile(cleanSpec)) continue;
+        if (THREE_SPECIFIER_RE.test(cleanSpec)) {
+          threeViolations.push(`${rel}: main entry dynamic/mapDeps import '${spec}'`);
+        }
+        const depPath = resolveBundleChunkRef(absDist, filePath, cleanSpec);
+        if (depPath && /\.(?:m?js)$/.test(depPath) && !isWorkerBundleFile(depPath)) {
+          preloadedDynQueue.push({ importerRel: rel, filePath: depPath, refSpec: spec });
+        }
+      }
+    }
+  }
+
+  // Inspect chunks pulled into main entry `__vite__mapDeps` or top-level dynamic imports (+ their static deps)
+  const dynVisited = new Set(visited);
+  while (preloadedDynQueue.length > 0) {
+    const item = preloadedDynQueue.shift();
+    if (!item || dynVisited.has(item.filePath)) continue;
+    dynVisited.add(item.filePath);
+    if (isWorkerBundleFile(item.filePath)) continue;
+
+    const rel = relative(absDist, item.filePath).replace(/\\/g, '/');
+    if (THREE_SPECIFIER_RE.test(rel)) {
+      threeViolations.push(
+        `${item.importerRel}: dynamic/mapDeps references Three.js module '${rel}'`,
+      );
+    }
+    const text = readFileSync(item.filePath, 'utf8');
+    for (const pattern of EAGER_THREE_BUNDLE_PATTERNS) {
+      if (pattern.re.test(text)) {
+        threeViolations.push(`${rel} (via ${item.importerRel} mapDeps/dynamic): ${pattern.label}`);
+      }
+    }
+    for (const spec of extractStaticModuleSpecifiers(text)) {
+      const cleanSpec = spec.split('?')[0].split('#')[0].trim();
+      if (!cleanSpec || isWorkerBundleFile(cleanSpec)) continue;
+      if (THREE_SPECIFIER_RE.test(cleanSpec)) {
+        threeViolations.push(`${rel} (via ${item.importerRel}): static import '${spec}'`);
+      }
+      const depPath = resolveStaticImportPath(absDist, item.filePath, spec);
+      if (depPath && /\.(?:m?js)$/.test(depPath) && !dynVisited.has(depPath)) {
+        preloadedDynQueue.push({ importerRel: item.importerRel, filePath: depPath, refSpec: spec });
       }
     }
   }

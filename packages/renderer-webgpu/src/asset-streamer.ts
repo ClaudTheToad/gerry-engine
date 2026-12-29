@@ -1018,6 +1018,8 @@ export class AssetStreamer {
 
   private readonly cache = new Map<string, StreamedTextureRecord>();
   private readonly inFlight = new Map<string, InFlightStreamEntry>();
+  private readonly gltfCache = new Map<string, GLTF>();
+  private readonly gltfInFlight = new Map<string, Promise<GLTF>>();
   private readonly activeControllers = new Set<AbortController>();
   private readonly queue: PendingTextureJob[] = [];
   private activeLoads = 0;
@@ -1498,40 +1500,137 @@ export class AssetStreamer {
     return this.registerTexture(key, tex, vram, options?.pinned ?? false).texture;
   }
 
+  public get cachedGltfCount(): number {
+    return this.gltfCache.size;
+  }
+
+  private computeParseGltfCacheKey(data: ArrayBuffer | string, path: string): string {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    if (typeof data === 'string') {
+      const len = data.length;
+      const step = len > 131072 ? Math.max(1, Math.floor(len / 65536)) : 1;
+      for (let i = 0; i < len; i += step) {
+        const ch = data.charCodeAt(i);
+        h1 ^= ch;
+        h1 = Math.imul(h1, 0x01000193) >>> 0;
+        h2 ^= ch ^ ((i >>> 8) & 0xff);
+        h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+      }
+      return `str:${path}:${len}:${h1.toString(16)}_${h2.toString(16)}`;
+    }
+    const bytes = new Uint8Array(data);
+    const len = bytes.byteLength;
+    const step = len > 131072 ? Math.max(1, Math.floor(len / 65536)) : 1;
+    for (let i = 0; i < len; i += step) {
+      const b = bytes[i]!;
+      h1 ^= b;
+      h1 = Math.imul(h1, 0x01000193) >>> 0;
+      h2 ^= b ^ (i & 0xff);
+      h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    }
+    // Always mix trailing bytes so identical-length payloads with footer edits differ
+    const tailStart = Math.max(0, len - 64);
+    for (let i = tailStart; i < len; i++) {
+      const b = bytes[i]!;
+      h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ b, 0x85ebca6b) >>> 0;
+    }
+    return `bin:${path}:${len}:${h1.toString(16)}_${h2.toString(16)}`;
+  }
+
   /** Loads an `EXT_meshopt_compression` + KTX2 `.glb` / `.gltf` asset via `GLTFLoader`. */
-  public async loadGltf(url: string): Promise<GLTF> {
+  public async loadGltf(url: string, options?: { readonly cache?: boolean }): Promise<GLTF> {
     if (this.disposed) {
       throw new DOMException('AssetStreamer disposed', 'AbortError');
     }
-    if (!this.gltfLoader) {
-      await this.ensureLoadersInitialized();
+    const useCache = options?.cache !== false;
+    const cacheKey = `url:${url}`;
+    if (useCache) {
+      const cached = this.gltfCache.get(cacheKey);
+      if (cached) return cached;
+      const pending = this.gltfInFlight.get(cacheKey);
+      if (pending) return pending;
     }
-    const gltf = await this.gltfLoader!.loadAsync(url);
-    if (this.disposed) {
-      disposeGltfSceneResources(gltf);
-      throw new DOMException('AssetStreamer disposed while loading glTF', 'AbortError');
+
+    const execute = async (): Promise<GLTF> => {
+      if (!this.gltfLoader) {
+        await this.ensureLoadersInitialized();
+      }
+      if (this.disposed) {
+        throw new DOMException('AssetStreamer disposed', 'AbortError');
+      }
+      const gltf = await this.gltfLoader!.loadAsync(url);
+      if (this.disposed) {
+        disposeGltfSceneResources(gltf);
+        throw new DOMException('AssetStreamer disposed while loading glTF', 'AbortError');
+      }
+      if (useCache) {
+        this.gltfCache.set(cacheKey, gltf);
+      }
+      return gltf;
+    };
+
+    if (!useCache) {
+      return execute();
     }
-    return gltf;
+    const task = execute().finally(() => {
+      this.gltfInFlight.delete(cacheKey);
+    });
+    this.gltfInFlight.set(cacheKey, task);
+    return task;
   }
 
   /** Parses an in-memory `.glb` `ArrayBuffer` or `.gltf` JSON string via CSP-safe `GLTFLoader`. */
-  public async parseGltf(data: ArrayBuffer | string, path = ''): Promise<GLTF> {
+  public async parseGltf(
+    data: ArrayBuffer | string,
+    path = '',
+    options?: { readonly cache?: boolean },
+  ): Promise<GLTF> {
     if (this.disposed) {
       throw new DOMException('AssetStreamer disposed', 'AbortError');
     }
-    if (!this.gltfLoader) {
-      await this.ensureLoadersInitialized();
+    const useCache = options?.cache !== false;
+    const cacheKey = useCache ? this.computeParseGltfCacheKey(data, path) : '';
+    if (useCache) {
+      const cached = this.gltfCache.get(cacheKey);
+      if (cached) return cached;
+      const pending = this.gltfInFlight.get(cacheKey);
+      if (pending) return pending;
     }
-    const gltf = await this.gltfLoader!.parseAsync(data, path);
-    if (this.disposed) {
-      disposeGltfSceneResources(gltf);
-      throw new DOMException('AssetStreamer disposed while parsing glTF', 'AbortError');
+
+    const execute = async (): Promise<GLTF> => {
+      if (!this.gltfLoader) {
+        await this.ensureLoadersInitialized();
+      }
+      if (this.disposed) {
+        throw new DOMException('AssetStreamer disposed', 'AbortError');
+      }
+      const gltf = await this.gltfLoader!.parseAsync(data, path);
+      if (this.disposed) {
+        disposeGltfSceneResources(gltf);
+        throw new DOMException('AssetStreamer disposed while parsing glTF', 'AbortError');
+      }
+      if (useCache) {
+        this.gltfCache.set(cacheKey, gltf);
+      }
+      return gltf;
+    };
+
+    if (!useCache) {
+      return execute();
     }
-    return gltf;
+    const task = execute().finally(() => {
+      this.gltfInFlight.delete(cacheKey);
+    });
+    this.gltfInFlight.set(cacheKey, task);
+    return task;
   }
 
   public dispose(): void {
     this.disposed = true;
+    this.gltfInFlight.clear();
+    this.gltfCache.clear();
 
     for (const ctrl of this.activeControllers) {
       ctrl.abort();

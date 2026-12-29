@@ -1,46 +1,69 @@
 {
   "schema": "gerry.scene/1",
-  "name": "Sector 2D — Tiled Tactical Breach",
   "dim": 2,
   "environment": {
-    "skyZenith": "#0c1322",
-    "skyHorizon": "#17253d",
-    "groundColor": "#0b111b",
-    "sunDirection": [0.2, 0.35, 0.91],
-    "sunColor": "#dbeafe",
-    "sunIntensity": 1.15,
-    "ambientColor": "#1e293b",
-    "ambientIntensity": 0.45,
-    "fogColor": "#090f1a",
-    "fogDensity": 0.0
+    "fog": {
+      "type": "exp2",
+      "color": "0x090f1a",
+      "density": 0.002
+    },
+    "ambient": {
+      "hemisphereIntensity": 0.55,
+      "sunIntensity": 1.25
+    }
   },
   "collision": {
     "gcol": "sector-2d.gcol",
     "groups": {
-      "vault_door": 1
+      "vault_door": {
+        "groupId": 1,
+        "enabled": true,
+        "gain": 1.0
+      }
     }
   },
   "lights": [
     {
       "type": "point",
-      "position": [8.0, -10.0, 6.5],
+      "position": [6.5, -10.0, 6.5],
       "color": "#fb923c",
-      "intensity": 55.0,
+      "intensity": 65.0,
       "radius": 28.0
     },
     {
       "type": "point",
       "position": [23.0, -10.0, 6.5],
       "color": "#38bdf8",
-      "intensity": 60.0,
+      "intensity": 72.0,
       "radius": 28.0
     },
     {
       "type": "point",
-      "position": [15.5, -10.0, 8.0],
+      "position": [15.0, -10.0, 8.0],
       "color": "#e2e8f0",
-      "intensity": 36.0,
-      "radius": 32.0
+      "intensity": 42.0,
+      "radius": 30.0
+    },
+    {
+      "type": "point",
+      "position": [11.0, -4.0, 4.0],
+      "color": "#c084fc",
+      "intensity": 28.0,
+      "radius": 14.0
+    },
+    {
+      "type": "point",
+      "position": [11.0, -16.0, 4.0],
+      "color": "#f59e0b",
+      "intensity": 28.0,
+      "radius": 14.0
+    },
+    {
+      "type": "point",
+      "position": [27.5, -10.0, 5.0],
+      "color": "#34d399",
+      "intensity": 34.0,
+      "radius": 18.0
     }
   ],
   "nav": {
@@ -50,37 +73,55 @@
     "w": 64,
     "h": 40,
     "goals": [
-      { "slot": 0, "x": 23.0, "z": -10.0 }
+      { "slot": 0, "x": 12.5, "z": -10.0 }
     ]
   },
   "ai": {
-    "factions": ["sector_guard", "breach_drone"],
-    "relations": [[0, 1, "hostile"]]
+    "factions": [
+      { "a": 0, "b": 1, "relation": 1, "symmetric": true }
+    ]
   },
   "audio": {
+    "defaultReverbZone": "dry",
     "reverbZones": {
-      "dry": { "id": 0, "wet": 0.14, "roomSize": 0.25, "decayS": 0.55 },
-      "vault": { "id": 1, "wet": 0.42, "roomSize": 0.72, "decayS": 1.35 }
+      "dry": {
+        "rt60Dc": 0.55,
+        "rt60Hf": 0.36,
+        "damping": 0.55,
+        "returnGain": 0.16,
+        "preDelayMs": 8.0
+      },
+      "vault": {
+        "rt60Dc": 1.65,
+        "rt60Hf": 1.05,
+        "damping": 0.28,
+        "returnGain": 0.44,
+        "preDelayMs": 22.0
+      },
+      "shaft": {
+        "rt60Dc": 2.4,
+        "rt60Hf": 1.75,
+        "damping": 0.18,
+        "returnGain": 0.5,
+        "preDelayMs": 14.0
+      }
     },
     "emitters": {
       "sectorBeacon": {
-        "stream": "builtin:ping",
+        "id": "sectorBeacon",
+        "sound": "builtin:ambience",
         "position": [23.0, -10.0, 0.0],
         "bus": "ambience",
-        "gain": 0.18,
-        "pitch": 0.55,
-        "loop": true,
-        "priority": 5
+        "gain": 0.28,
+        "pitch": 0.85,
+        "loop": true
       }
     }
   },
   "cameras": {
     "main": {
-      "position": [10.5, -10.0, 21.0],
-      "target": [16.0, -10.0, 0.0],
-      "fovDeg": 56.0,
-      "near": 0.2,
-      "far": 120.0
+      "position": [12.5, -10.0, 19.5],
+      "lookAt": [15.8, -10.0, 0.0]
     }
   }
 }

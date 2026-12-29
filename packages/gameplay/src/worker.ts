@@ -125,6 +125,7 @@ export function hostGameWorker<M extends GameManifest>(
             forceSimd128: msg.forceSimd128,
             forceWebGL: msg.forceWebGL,
             quality: msg.quality,
+            maxTextureVramBytes: msg.maxTextureVramBytes,
             aiQuality: msg.aiQuality,
             seed: msg.seed,
             tour: msg.tour,
@@ -324,6 +325,33 @@ export function hostGameWorker<M extends GameManifest>(
           });
           break;
         }
+        case 'SET_GTAO_ENABLED':
+          if (core) {
+            await core.setGtaoEnabled(msg.enabled);
+          }
+          break;
+        case 'SET_DYNAMIC_LIGHTS':
+          core?.setDynamicLights(msg.lights);
+          break;
+        case 'SET_PROJECTED_DECALS':
+          core?.setProjectedDecals(msg.decals);
+          break;
+        case 'REQUEST_WORLD_STATE_HASH': {
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Gameplay worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          workerSelf.postMessage({
+            type: 'WORLD_STATE_HASH',
+            requestId: msg.requestId,
+            hash: core.readWorldStateHash(),
+          });
+          break;
+        }
         case 'DISPOSE':
           soundUploader.abortAll();
           if (core) {
@@ -341,7 +369,8 @@ export function hostGameWorker<M extends GameManifest>(
         msg.type === 'REQUEST_AI_SNAPSHOT' ||
         msg.type === 'PROBE_ASSET_STREAMING' ||
         msg.type === 'PROBE_VOICE_OCCLUSION' ||
-        msg.type === 'PROBE_ENTITY_POSES'
+        msg.type === 'PROBE_ENTITY_POSES' ||
+        msg.type === 'REQUEST_WORLD_STATE_HASH'
           ? msg.requestId
           : undefined;
       workerSelf.postMessage(

@@ -790,4 +790,35 @@ describe('2D (dim2) pipeline: Tiled .tmj & LDtk .ldtk -> cookCollision --dim 2 -
 
     sim.sim_scene_clear();
   });
+
+  it('packs .gab audio bank entries inside .gscnb bundles with GSCNB_ROLE.AUDIO', async () => {
+    const tmpDir = makeTempDir('gerry-gab-bundle-');
+    const assetsDir = join(tmpDir, 'assets');
+    mkdirSync(assetsDir, { recursive: true });
+    const gabBytes = Buffer.from('GAB1\x01\x00\x01\x00TEST_AUDIO_BANK');
+    writeFileSync(join(assetsDir, 'weapons.gab'), gabBytes);
+    const scenePath = join(tmpDir, 'scene.gscene.json');
+    const bundlePath = join(tmpDir, 'scene.gscnb');
+    writeFileSync(
+      scenePath,
+      JSON.stringify({
+        schema: 'gerry.scene/1',
+        assets: {
+          sounds: {
+            fireBank: './assets/weapons.gab',
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const res = await cookSceneBundleFile(scenePath, bundlePath, { rootDir: tmpDir });
+    expect(res.entryCount).toBeGreaterThanOrEqual(2);
+    const parsed = parseSceneBundle(readFileSync(bundlePath));
+    const gabEntry = parsed.entries.find((e) => e.path.endsWith('weapons.gab'));
+    expect(gabEntry).toBeDefined();
+    expect(gabEntry?.role).toBe('audio');
+    expect(gabEntry?.roleCode).toBe(GSCNB_ROLE.AUDIO);
+    expect(Buffer.compare(Buffer.from(gabEntry!.data), gabBytes)).toBe(0);
+  });
 });

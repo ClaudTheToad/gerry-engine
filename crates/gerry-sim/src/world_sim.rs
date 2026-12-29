@@ -1486,18 +1486,25 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         if steps_taken == 0 {
             if let Some(ai) = self.ai.as_mut() {
                 if ai.budget.debug_mask != 0 {
-                    crate::ai::scheduler::emit_debug_draw(
-                        &mut ai.debug_draw,
+                    let use_xy = self.physics.static_scene().ground_axes()[1] == 1;
+                    if (ai.budget.debug_mask & gerry_abi::DEBUG_MASK_FLOW_FIELD) != 0 {
+                        if let Some(nav) = self.nav.as_mut() {
+                            if nav.tiles.sector_count == 0
+                                || nav.tiles.seen_grid_hash != nav.grid.grid_hash
+                            {
+                                let _ = nav.tiles.sync_with_grid(&mut nav.grid);
+                            }
+                        }
+                    }
+                    ai.refresh_debug_draw(
                         aosoa,
                         self.entities.as_deref(),
-                        &ai.hot,
-                        &ai.rich,
-                        &ai.factions,
-                        &ai.budget,
-                        ai.scheduler.debug_agent_filter,
+                        self.nav.as_deref(),
+                        Some(&self.acoustics),
                         self.frame_count,
                         self.tick_count,
-                        self.physics.static_scene().ground_axes()[1] == 1,
+                        use_xy,
+                        false,
                     );
                 } else if ai.debug_draw.header.count > 0 || ai.debug_draw.header.category_mask != 0
                 {
@@ -1771,6 +1778,22 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             aosoa,
             audio_outbox,
         );
+        if let Some(ai) = self.ai.as_mut() {
+            if (ai.budget.debug_mask & gerry_abi::DEBUG_MASK_NOISE) != 0 {
+                let use_xy = self.physics.static_scene().ground_axes()[1] == 1;
+                let frame_epoch = self.frame_count.wrapping_add(1);
+                ai.refresh_debug_draw(
+                    aosoa,
+                    self.entities.as_deref(),
+                    self.nav.as_deref(),
+                    Some(&self.acoustics),
+                    frame_epoch,
+                    self.tick_count,
+                    use_xy,
+                    true,
+                );
+            }
+        }
 
         // F. Zero-alloc Physics Collision + Ended Voice Event Emission
         if let Some(api) = api_opt {

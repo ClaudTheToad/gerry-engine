@@ -10,6 +10,7 @@ export interface EngineRendererOptions {
   readonly width: number;
   readonly height: number;
   readonly pixelRatio?: number;
+  readonly dim?: 2 | 3;
   readonly forceWebGL?: boolean;
   readonly reversedDepthBuffer?: boolean;
   readonly antialias?: boolean;

@@ -1,15 +1,28 @@
-import { AiLodTier } from '@gerry-engine/abi';
+import {
+  AI_AGENT_FLAG_ALERTS_SQUAD,
+  AI_AGENT_FLAG_NAV,
+  AI_AGENT_FLAG_TARGETABLE,
+  AI_AGENT_FLAG_USES_ATTACK_TOKENS,
+  AiLodTier,
+  PQ_FLAG_DYNAMIC_ONLY,
+  PQ_FLAG_SOLID,
+} from '@gerry-engine/abi';
+import { computeDopplerPitch, createDefaultDopplerSettings } from '@gerry-engine/audio';
 import {
   AiBrainKind,
+  NONE_ENTITY,
   defineGame,
-  shapes,
   type Entity,
+  type RayHit,
 } from '@gerry-engine/gameplay';
+import { SECTOR2D_MANIFEST } from './sector2d.manifest';
 
 const ARENA_MIN_X = 0;
 const ARENA_MAX_X = 32;
 const ARENA_MIN_Y = -20;
 const ARENA_MAX_Y = 0;
+
+const TOKEN_CYCLE: readonly number[] = [3, 5, 8, 1, 2];
 
 function computeYawLookQuat(
   ex: number,
@@ -32,190 +45,347 @@ function computeYawLookQuat(
   return [sp * cy, sy * cp, -sp * sy, cy * cp];
 }
 
-export const sector2dGame = defineGame(
-  {
-    name: 'sector-2d-tactical-breach',
-    shapes: {
-      crate: shapes.box(0.46, 0.46, 0.46, {
-        density: 1.4,
-        friction: 0.35,
-        restitution: 0.45,
-        cohortBucket: 0,
-        meshId: 0,
-        materialId: 0,
-        material: { color: 0xf59e0b, roughness: 0.42 },
-      }),
-      wallBlock: shapes.box(0.5, 0.5, 0.5, {
-        kinematic: 'position',
-        collisionGroups: { membership: 0x8000, filter: 0 },
-        cohortBucket: 1,
-        meshId: 0,
-        materialId: 1,
-        material: { color: 0x475569, roughness: 0.72 },
-      }),
-      doorBlock: shapes.box(0.5, 0.5, 0.5, {
-        kinematic: 'position',
-        collisionGroups: { membership: 0x8000, filter: 0 },
-        cohortBucket: 2,
-        meshId: 0,
-        materialId: 2,
-        material: { color: 0xef4444, roughness: 0.38 },
-      }),
-      beaconCore: shapes.box(0.55, 0.55, 0.55, {
-        kinematic: 'position',
-        collisionGroups: { membership: 0x8000, filter: 0 },
-        cohortBucket: 3,
-        meshId: 0,
-        materialId: 3,
-        material: { color: 0x38bdf8, roughness: 0.2 },
-      }),
-      agentUnit: shapes.box(0.38, 0.38, 0.38, {
-        density: 1.1,
-        friction: 0.15,
-        restitution: 0.25,
-        lockRot: true,
-        cohortBucket: 4,
-        meshId: 0,
-        materialId: 4,
-        material: { color: 0x22d3ee, roughness: 0.35 },
-        ai: {
-          enabled: true,
-          nav: true,
-          brain: AiBrainKind.CrowdFsm,
-          faction: 1,
-          archetype: 0,
-          lod: AiLodTier.Full,
-        },
-      }),
-      vaultTarget: shapes.light({
-        cohortBucket: 5,
-        meshId: 0,
-        materialId: 5,
-        material: { color: 0xf43f5e, roughness: 0.3 },
-      }),
-    },
-    world: {
-      gravity: [0, 0, 0],
-      bodyCapacity: 512,
-      lightCapacity: 1024,
-      builtinPlayer: false,
-      nav: true,
-      ai: true,
-      quality: 'desktop',
-    },
-    ui: {
-      doorProgress: 0,
-      doorOpen: 1,
-      occlusion: 2,
-      shockwaveCount: 3,
-      agentCount: 4,
-      crateCount: 5,
-    },
-  },
-  (g) => {
-    const camEye: readonly [number, number, number] = [10.5, -10.0, 21.0];
-    const camTarget: readonly [number, number, number] = [16.0, -10.0, 0.0];
-    const camQuat = computeYawLookQuat(
-      camEye[0],
-      camEye[1],
-      camEye[2],
-      camTarget[0],
-      camTarget[1],
-      camTarget[2],
-    );
+export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
+  const camEye: readonly [number, number, number] = [12.5, -10.0, 19.5];
+  const camTarget: readonly [number, number, number] = [15.8, -10.0, 0.0];
+  const camQuat = computeYawLookQuat(
+    camEye[0],
+    camEye[1],
+    camEye[2],
+    camTarget[0],
+    camTarget[1],
+    camTarget[2],
+  );
 
-    const crateEntities: Entity[] = [];
-    const agentEntities: Entity[] = [];
-    const doorEntities: Array<{ entity: Entity; baseY: number; dirY: number }> = [];
-    let beaconVoiceId = -1;
+  const crateEntities: Entity[] = [];
+  const agentEntities: Entity[] = [];
+  const doorEntities: Array<{ entity: Entity; baseY: number; dirY: number }> = [];
+  const overlapHits: RayHit[] = [];
+  const rayHitOut: RayHit = { entity: NONE_ENTITY, toi: 0, nx: 0, ny: 0, nz: 0 };
+  const poseOut = new Float32Array(8);
+  const dopplerSettings = createDefaultDopplerSettings();
 
-    let doorOpen = false;
-    let doorProgress = 0;
-    let lastDoorSlide = -1;
-    let shockwaveCount = 0;
-    const poseOut = new Float32Array(7);
+  let beaconVoiceId = -1;
+  let playerEntity: Entity = NONE_ENTITY;
+  let pistonEntity: Entity = NONE_ENTITY;
+  let pistonJointSlot = -1;
+  let turretBase: Entity = NONE_ENTITY;
+  let turretPivot: Entity = NONE_ENTITY;
+  let turretBarrel: Entity = NONE_ENTITY;
+  let laserBeamEntity: Entity = NONE_ENTITY;
+  let hazardMarkerEntity: Entity = NONE_ENTITY;
 
-    function syncUiSlots(occlusion: number): void {
-      g.ui.state.doorProgress = doorProgress;
-      g.ui.state.doorOpen = doorOpen ? 1 : 0;
-      g.ui.state.occlusion = occlusion;
-      g.ui.state.shockwaveCount = shockwaveCount;
-      g.ui.state.agentCount = agentEntities.length;
-      g.ui.state.crateCount = crateEntities.length;
+  let doorOpen = false;
+  let doorProgress = 0;
+  let lastDoorSlide = -1;
+  let shockwaveCount = 0;
+  let hazardStampId = 0;
+  let hazardActive = false;
+  let tokenCycleIdx = 0;
+  let attackTokens = 3;
+  let audioMixMode = 0;
+  let turretEjected = false;
+  let rayHitDistM = 0;
+  let laserTimerS = 0;
+  let elapsedS = 0;
+  let pistonToggle = false;
+  let stressQueueRemaining = 0;
+  let dopplerActive = false;
+  let activeReverbZone = 'dry';
+  let charMoveX = 0;
+  let charMoveY = 0;
+
+  function syncUiSlots(occlusion: number): void {
+    const connected = g.ai.nav.areConnected(10.5, -10.0, 23.0, -10.0);
+    let px = 4.5;
+    let py = -10.0;
+    let grounded = 1;
+    if (playerEntity !== NONE_ENTITY && g.world.readPose(playerEntity, poseOut)) {
+      px = poseOut[0]!;
+      py = poseOut[1]!;
+    }
+    const charSt = playerEntity !== NONE_ENTITY ? g.world.readCharacterState(playerEntity) : null;
+    if (charSt) {
+      grounded = charSt.grounded ? 1 : 0;
     }
 
-    function applyDoorSlideVisuals(progress: number): void {
-      if (Math.abs(progress - lastDoorSlide) < 1e-4) return;
-      lastDoorSlide = progress;
-      for (const leaf of doorEntities) {
-        g.world.teleport(leaf.entity, 15.0, leaf.baseY + leaf.dirY * 3.4 * progress, 0.0);
+    const beaconX = 23.0;
+    const beaconY = -10.0 + (dopplerActive ? Math.sin(elapsedS * 2.4) * 4.5 : 0);
+    const beaconAzimuthRad = Math.atan2(beaconX - px, beaconY - py);
+
+    g.ui.state.doorProgress = doorProgress;
+    g.ui.state.doorOpen = doorOpen ? 1 : 0;
+    g.ui.state.occlusion = occlusion;
+    g.ui.state.shockwaveCount = shockwaveCount;
+    g.ui.state.agentCount = agentEntities.length;
+    g.ui.state.crateCount = crateEntities.length;
+    g.ui.state.navConnected = connected ? 1 : 0;
+    g.ui.state.hazardActive = hazardActive ? 1 : 0;
+    g.ui.state.attackTokens = attackTokens;
+    g.ui.state.rayHitDistM = rayHitDistM;
+    g.ui.state.turretEjected = turretEjected ? 1 : 0;
+    g.ui.state.audioMixMode = audioMixMode;
+    g.ui.state.beaconAzimuthRad = beaconAzimuthRad;
+    g.ui.state.charGrounded = grounded;
+    g.ui.state.dopplerActive = dopplerActive ? 1 : 0;
+    g.ui.state.richAiCount = agentEntities.length;
+  }
+
+  function applyDoorSlideVisuals(progress: number): void {
+    if (Math.abs(progress - lastDoorSlide) < 1e-4) return;
+    lastDoorSlide = progress;
+    for (const leaf of doorEntities) {
+      g.world.teleport(leaf.entity, 15.0, leaf.baseY + leaf.dirY * 3.4 * progress, 0.0);
+    }
+  }
+
+  function updateReverbZoneByPosition(): void {
+    let targetZone = 'dry';
+    if (doorOpen) {
+      targetZone = 'vault';
+      if (playerEntity !== NONE_ENTITY && g.world.readPose(playerEntity, poseOut)) {
+        const px = poseOut[0]!;
+        if (px >= 24.5) targetZone = 'shaft';
+        else if (px < 14.5) targetZone = 'dry';
       }
     }
+    if (targetZone !== activeReverbZone) {
+      activeReverbZone = targetZone;
+      g.scene.setReverbZone(targetZone);
+    }
+  }
 
-    function toggleVaultBreach(): void {
-      doorOpen = !doorOpen;
-      g.scene.setGroup('vault_door', !doorOpen, doorOpen ? 0 : 1);
-      g.scene.setReverbZone(doorOpen ? 'vault' : 'dry');
-      g.ai.nav.setGoal(0, doorOpen ? 23.0 : 12.5, -10.0, 0);
-      g.audio.play3d(g.audio.builtin.explosion, 15.0, -10.0, 0.0, {
+  function toggleVaultBreach(): void {
+    doorOpen = !doorOpen;
+    g.scene.setGroup('vault_door', !doorOpen, doorOpen ? 0 : 1);
+    updateReverbZoneByPosition();
+    g.ai.nav.setGoal(0, doorOpen ? 23.0 : 12.5, -10.0, 0);
+    g.ai.nav.setTiledGoal(0, doorOpen ? 23.0 : 12.5, -10.0);
+    g.audio.play3d(g.audio.builtin.explosion, 15.0, -10.0, 0.0, {
+      bus: 'combat',
+      gain: 0.72,
+      pitch: doorOpen ? 1.08 : 0.78,
+      priority: 4,
+    });
+  }
+
+  function triggerShockwave(): void {
+    shockwaveCount += 1;
+    const originX = 10.5;
+    const originY = -10.0;
+
+    const hitCount = g.world.overlapSphere(originX, originY, 0, 9.5, overlapHits, 48, {
+      flags: PQ_FLAG_DYNAMIC_ONLY,
+    });
+
+    for (let i = 0; i < hitCount; i++) {
+      const hit = overlapHits[i]!;
+      if (hit.entity === NONE_ENTITY || !g.world.isAlive(hit.entity)) continue;
+      if (!g.world.readPose(hit.entity, poseOut)) continue;
+      const dx = poseOut[0]! - originX;
+      const dy = poseOut[1]! - originY;
+      const dist = Math.hypot(dx, dy);
+      const falloff = Math.max(0.3, 1.0 - dist / 14.0);
+      const inv = 1.0 / Math.max(0.35, dist);
+      g.world.applyImpulse(
+        hit.entity,
+        dx * inv * 13.5 * falloff + 2.5,
+        dy * inv * 13.5 * falloff,
+        0.0,
+      );
+    }
+
+    g.ai.noise.emit(originX, originY, 0.0, 24.0, { faction: 0, kind: 1 });
+    g.audio.play3d(g.audio.builtin.explosion, originX, originY, 0.0, {
+      bus: 'combat',
+      gain: 0.85,
+      pitch: 1.05,
+      priority: 4,
+    });
+  }
+
+  function toggleHazardBarricade(): void {
+    if (!hazardActive) {
+      hazardStampId = g.ai.nav.stampCircle(15.0, -10.0, 2.4, 255);
+      hazardActive = true;
+      if (hazardMarkerEntity !== NONE_ENTITY) {
+        g.world.teleport(hazardMarkerEntity, 15.0, -10.0, 0.25);
+      }
+      g.audio.play3d(g.audio.builtin.ping, 15.0, -10.0, 0.0, {
+        bus: 'critical',
+        gain: 0.35,
+        pitch: 0.72,
+        priority: 3,
+      });
+    } else {
+      if (hazardStampId !== 0) {
+        g.ai.nav.unstamp(hazardStampId);
+        hazardStampId = 0;
+      }
+      hazardActive = false;
+      if (hazardMarkerEntity !== NONE_ENTITY) {
+        g.world.teleport(hazardMarkerEntity, 15.0, -10.0, -60.0);
+      }
+    }
+  }
+
+  function cycleAttackTokens(): void {
+    tokenCycleIdx = (tokenCycleIdx + 1) % TOKEN_CYCLE.length;
+    attackTokens = TOKEN_CYCLE[tokenCycleIdx]!;
+    g.ai.budget.setLimits({ attackTokens });
+  }
+
+  function cycleMixPreset(): void {
+    audioMixMode = (audioMixMode + 1) % 3;
+    if (audioMixMode === 0) {
+      g.audio.setBusGain('ambience', 0.9);
+      g.audio.setBusGain('music', 0.42);
+      g.audio.setBusGain('combat', 0.88);
+      g.audio.setBusGain('dialogue', 0.85);
+      g.audio.setBusLpf('ambience', 20000, 120);
+      g.audio.setBusLpf('music', 20000, 120);
+      g.audio.setBusLpf('combat', 20000, 120);
+      g.audio.setBusLpf('dialogue', 20000, 120);
+    } else if (audioMixMode === 1) {
+      g.audio.setBusLpf('ambience', 20000, 120);
+      g.audio.setBusLpf('music', 20000, 120);
+      g.audio.setBusLpf('combat', 20000, 120);
+      g.audio.setBusLpf('dialogue', 20000, 120);
+      g.audio.setBusGain('ambience', 0.45);
+      g.audio.setBusGain('music', 0.65);
+      g.audio.setBusGain('combat', 0.92);
+      g.audio.setBusGain('dialogue', 1.0);
+      g.audio.play2d(g.audio.builtin.dialogue, {
+        bus: 'dialogue',
+        gain: 0.9,
+        priority: 1,
+        durationTicks: 180,
+      });
+      g.audio.play2d(g.audio.builtin.music, {
+        bus: 'music',
+        gain: 0.36,
+        priority: 4,
+        durationTicks: 240,
+      });
+    } else {
+      g.audio.setBusLpf('ambience', 500, 120);
+      g.audio.setBusLpf('music', 480, 120);
+      g.audio.setBusLpf('combat', 520, 120);
+      g.audio.setBusLpf('dialogue', 1800, 120);
+      g.audio.play2d(g.audio.builtin.ping, {
+        bus: 'critical',
+        gain: 0.3,
+        pitch: 0.6,
+        durationTicks: 30,
+      });
+    }
+  }
+
+  function fireRaycastLaser(): void {
+    const ox = 8.1;
+    const oy = -10.0;
+    const aimAngle = Math.sin(elapsedS * 1.4) * 0.45;
+    const dx = Math.cos(aimAngle);
+    const dy = Math.sin(aimAngle);
+
+    const hit = g.world.raycast(ox, oy, 0.0, dx, dy, 0.0, 26.0, rayHitOut, {
+      flags: PQ_FLAG_SOLID,
+      exclude: turretBase,
+    });
+    const dist = hit ? Math.max(0.25, rayHitOut.toi) : 14.0;
+    rayHitDistM = dist;
+    laserTimerS = 0.22;
+
+    if (laserBeamEntity !== NONE_ENTITY) {
+      g.world.teleport(laserBeamEntity, ox + dx * (dist * 0.5), oy + dy * (dist * 0.5), 0.15);
+    }
+
+    if (hit && rayHitOut.entity !== NONE_ENTITY && g.world.isAlive(rayHitOut.entity)) {
+      g.world.applyImpulse(rayHitOut.entity, dx * 12.0, dy * 12.0, 0.0);
+    }
+
+    const hx = ox + dx * dist;
+    const hy = oy + dy * dist;
+    g.ai.noise.emit(hx, hy, 0.0, 20.0, { faction: 0, kind: 1 });
+    g.audio.play3d(g.audio.builtin.rifleShot, ox, oy, 0.0, {
+      bus: 'combat',
+      gain: 0.65,
+      pitch: 1.05,
+      priority: 3,
+    });
+    if (hit) {
+      g.audio.play3d(g.audio.builtin.ricochet, hx, hy, 0.0, {
         bus: 'combat',
-        gain: 0.72,
-        pitch: doorOpen ? 1.08 : 0.78,
+        gain: 0.55,
+        pitch: 1.15,
         priority: 4,
       });
     }
+  }
 
-    function triggerShockwave(): void {
-      shockwaveCount += 1;
-      const originX = 10.5;
-      const originY = -10.0;
-
-      for (const entity of crateEntities) {
-        if (!g.world.readPose(entity, poseOut)) continue;
-        const dx = poseOut[0]! - originX;
-        const dy = poseOut[1]! - originY;
-        const dist = Math.hypot(dx, dy);
-        const falloff = Math.max(0.25, 1.0 - dist / 18.0);
-        const inv = 1.0 / Math.max(0.35, dist);
-        g.world.applyImpulse(
-          entity,
-          dx * inv * 14.0 * falloff + 4.5,
-          dy * inv * 14.0 * falloff,
-          0.0,
-        );
+  function toggleTurretEject(): void {
+    if (turretBarrel === NONE_ENTITY) return;
+    if (!turretEjected) {
+      turretEjected = true;
+      g.world.setParent(turretBarrel, NONE_ENTITY, { keepWorldPose: true });
+      if (g.world.readPose(turretBarrel, poseOut)) {
+        g.world.teleport(turretBarrel, poseOut[0]!, poseOut[1]!, 0.0);
       }
-
-      for (const entity of agentEntities) {
-        if (!g.world.readPose(entity, poseOut)) continue;
-        const dx = poseOut[0]! - originX;
-        const dy = poseOut[1]! - originY;
-        const dist = Math.hypot(dx, dy);
-        const inv = 1.0 / Math.max(0.45, dist);
-        g.world.applyImpulse(entity, dx * inv * 6.5, dy * inv * 6.5, 0.0);
-      }
-
-      g.ai.noise.emit(originX, originY, 0.0, 24.0, { faction: 0, kind: 1 });
-      g.audio.play3d(g.audio.builtin.explosion, originX, originY, 0.0, {
+      g.world.setBodyConfig(turretBarrel, {
+        dynamic: true,
+        wake: true,
+        collisionGroups: { membership: 0xffff, filter: 0xffff },
+      });
+      g.world.applyImpulse(turretBarrel, 10.5, 4.2, 0.0);
+      g.audio.play3d(g.audio.builtin.explosion, 8.0, -10.0, 0.0, {
         bus: 'combat',
-        gain: 0.85,
-        pitch: 1.05,
-        priority: 4,
+        gain: 0.6,
+        pitch: 1.25,
+        priority: 3,
+      });
+    } else {
+      turretEjected = false;
+      g.world.setBodyConfig(turretBarrel, {
+        kinematic: 'position',
+        collisionGroups: { membership: 0, filter: 0 },
+      });
+      g.world.setParent(turretBarrel, turretPivot, { inheritRotation: true });
+      g.world.setLocalPose(turretBarrel, {
+        x: 0.55,
+        y: 0.0,
+        z: 0.08,
+        qz: -Math.SQRT1_2,
+        qw: Math.SQRT1_2,
       });
     }
+  }
 
-    function spawnWallStripX(minX: number, maxX: number, y: number): void {
-      for (let x = minX + 0.5; x < maxX; x += 1.0) {
-        g.world.spawnBody({
-          shape: g.shapes.wallBlock,
-          x,
-          y,
-          z: 0.0,
-          scale: 0.96,
-        });
-      }
+  function spawnWallStripX(minX: number, maxX: number, y: number): void {
+    for (let x = minX + 0.5; x < maxX; x += 1.0) {
+      g.world.spawnBody({
+        shape: g.shapes.wallBlock,
+        x,
+        y,
+        z: 0.0,
+        scale: 0.96,
+      });
     }
+  }
 
-    function spawnWallStripY(x: number, minY: number, maxY: number): void {
+  function spawnWallStripY(x: number, minY: number, maxY: number): void {
+    for (let y = minY + 0.5; y < maxY; y += 1.0) {
+      g.world.spawnBody({
+        shape: g.shapes.wallBlock,
+        x,
+        y,
+        z: 0.0,
+        scale: 0.96,
+      });
+    }
+  }
+
+  function spawnBlockRect(minX: number, maxX: number, minY: number, maxY: number): void {
+    for (let x = minX + 0.5; x < maxX; x += 1.0) {
       for (let y = minY + 0.5; y < maxY; y += 1.0) {
         g.world.spawnBody({
           shape: g.shapes.wallBlock,
@@ -226,192 +396,525 @@ export const sector2dGame = defineGame(
         });
       }
     }
+  }
 
-    function spawnBlockRect(minX: number, maxX: number, minY: number, maxY: number): void {
-      for (let x = minX + 0.5; x < maxX; x += 1.0) {
-        for (let y = minY + 0.5; y < maxY; y += 1.0) {
-          g.world.spawnBody({
-            shape: g.shapes.wallBlock,
-            x,
-            y,
+  g.behavior('sector-2d-director', {
+    start(): void {
+      // Perimeter walls matching sector-2d.tmj ([0..32] x [-20..0])
+      spawnWallStripX(ARENA_MIN_X, ARENA_MAX_X, -0.5);
+      spawnWallStripX(ARENA_MIN_X, ARENA_MAX_X, -19.5);
+      spawnWallStripY(0.5, ARENA_MIN_Y + 1, ARENA_MAX_Y - 1);
+      spawnWallStripY(31.5, ARENA_MIN_Y + 1, ARENA_MAX_Y - 1);
+
+      // Central divider north/south segments at X = 15.0
+      spawnWallStripY(15.0, -7.5, -1.0);
+      spawnWallStripY(15.0, -19.0, -12.5);
+
+      // Interior tactical cover pillars matching sector-2d.tmj
+      spawnBlockRect(6.0, 9.0, -6.0, -4.0);
+      spawnBlockRect(6.0, 9.0, -16.0, -14.0);
+      spawnBlockRect(20.0, 22.0, -6.5, -3.5);
+      spawnBlockRect(20.0, 22.0, -16.5, -13.5);
+      spawnBlockRect(26.0, 28.0, -11.5, -8.5);
+
+      // Toggleable vault_door visual leaves (5 blocks spanning Y in [-12.5, -7.5])
+      for (let i = 0; i < 5; i += 1) {
+        const baseY = -8.0 - i;
+        const dirY = i < 2 ? 1.0 : -1.0;
+        const leaf = g.world.spawnBody({
+          shape: g.shapes.doorBlock,
+          x: 15.0,
+          y: baseY,
+          z: 0.0,
+          scale: 0.96,
+        });
+        doorEntities.push({ entity: leaf, baseY, dirY });
+      }
+
+      // Beacon core marker in the right containment vault
+      g.world.spawnBody({
+        shape: g.shapes.beaconCore,
+        x: 23.0,
+        y: -10.0,
+        z: 0.0,
+        scale: 1.25,
+      });
+
+      // Dynamic 2D physics crates staged in West Breach Bay
+      for (let row = 0; row < 4; row += 1) {
+        for (let col = 0; col < 3; col += 1) {
+          const crate = g.world.spawnBody({
+            shape: g.shapes.crate,
+            x: 10.6 + col * 1.15,
+            y: -7.8 - row * 1.45,
             z: 0.0,
-            scale: 0.96,
+            scale: 0.92,
+            linearDamping: 1.8,
+            angularDamping: 1.2,
+          });
+          crateEntities.push(crate);
+        }
+      }
+
+      // 2D Joint Rig bodies (Revolute boom gate, Prismatic piston, Spring bumper)
+      const boomArm = g.world.spawnBody({
+        shape: g.shapes.rigPart,
+        x: 13.4,
+        y: -5.6,
+        z: 0.0,
+        scale: 0.95,
+        linearDamping: 0.6,
+        angularDamping: 0.8,
+      });
+      pistonEntity = g.world.spawnBody({
+        shape: g.shapes.rigPart,
+        x: 11.2,
+        y: -4.0,
+        z: 0.0,
+        scale: 0.92,
+        linearDamping: 1.2,
+      });
+      const springBumper = g.world.spawnBody({
+        shape: g.shapes.rigPart,
+        x: 11.2,
+        y: -16.0,
+        z: 0.0,
+        scale: 0.95,
+        linearDamping: 0.9,
+      });
+
+      // Depth-2 TransformHierarchy Turret (Base -> Pivot -> Barrel) + Visual helpers
+      turretBase = g.world.spawnBody({
+        shape: g.shapes.turretBase,
+        x: 7.5,
+        y: -10.0,
+        z: 0.0,
+        scale: 0.9,
+      });
+      turretPivot = g.world.spawnBody({
+        shape: g.shapes.turretBase,
+        x: 7.5,
+        y: -10.0,
+        z: 0.12,
+        scale: 0.55,
+      });
+      turretBarrel = g.world.spawnBody({
+        shape: g.shapes.turretBarrel,
+        x: 8.05,
+        y: -10.0,
+        z: 0.2,
+        scale: 0.8,
+      });
+      laserBeamEntity = g.world.spawnBody({
+        shape: g.shapes.laserBeam,
+        x: 0.0,
+        y: 0.0,
+        z: -60.0,
+        scale: 0.9,
+      });
+      hazardMarkerEntity = g.world.spawnBody({
+        shape: g.shapes.hazardMarker,
+        x: 15.0,
+        y: -10.0,
+        z: -60.0,
+        scale: 1.35,
+      });
+
+      // Playable WASD 2D KinematicCharacterController Operator
+      playerEntity = g.world.spawnBody({
+        shape: g.shapes.playerAgent,
+        x: 4.5,
+        y: -10.0,
+        z: 0.0,
+        scale: 0.96,
+      });
+
+      // Vault defender target entity + Hostile Faction Matrix + Multi-Brain Archetypes
+      g.ai.factions.hostile(0, 1, true);
+      g.ai.defs.configure(0, {
+        brainKind: AiBrainKind.Fsm,
+        moveSpeed: 3.6,
+        sightRange: 24.0,
+        sightFovCos: -0.2,
+        hearingRange: 28.0,
+        attackRange: 2.2,
+        attackCooldownTicks: 40,
+        maxHp: 120,
+        preferredRange: 1.8,
+        flags: 0x1f,
+      });
+      g.ai.defs.configure(1, {
+        brainKind: AiBrainKind.Utility,
+        moveSpeed: 4.0,
+        sightRange: 28.0,
+        sightFovCos: -0.3,
+        hearingRange: 30.0,
+        attackRange: 8.5,
+        attackCooldownTicks: 48,
+        maxHp: 110,
+        preferredRange: 5.5,
+        flags: 0x1f,
+      });
+      g.ai.defs.configure(2, {
+        brainKind: AiBrainKind.BehaviorTree,
+        moveSpeed: 3.8,
+        sightRange: 30.0,
+        sightFovCos: -0.4,
+        hearingRange: 32.0,
+        attackRange: 7.5,
+        attackCooldownTicks: 44,
+        maxHp: 180,
+        preferredRange: 4.8,
+        flags: 0x1f,
+      });
+
+      const target = g.world.spawnVatEntity({
+        shape: g.shapes.vaultTarget,
+        x: 23.0,
+        y: -10.0,
+        z: 0.0,
+        scale: 0.95,
+      });
+      g.ai.targets.mark(target, 0, true, 1.0);
+      g.ai.targets.mark(playerEntity, 0, true, 1.2);
+
+      // 12 Faction 1 Breachers (mix of FSM / Utility / BehaviorTree)
+      const breacherSpawns: ReadonlyArray<readonly [number, number]> = [
+        [2.8, -3.2],
+        [3.6, -5.8],
+        [4.2, -8.5],
+        [3.0, -11.5],
+        [4.0, -14.2],
+        [2.8, -16.8],
+        [8.0, -2.5],
+        [9.5, -17.5],
+        [11.8, -3.8],
+        [12.2, -16.2],
+        [18.0, -9.2],
+        [18.5, -10.8],
+      ];
+      const richFlags =
+        AI_AGENT_FLAG_TARGETABLE |
+        AI_AGENT_FLAG_NAV |
+        AI_AGENT_FLAG_USES_ATTACK_TOKENS |
+        AI_AGENT_FLAG_ALERTS_SQUAD;
+      for (let i = 0; i < breacherSpawns.length; i += 1) {
+        const [ax, ay] = breacherSpawns[i]!;
+        const brain =
+          i % 3 === 0
+            ? AiBrainKind.BehaviorTree
+            : i % 3 === 1
+              ? AiBrainKind.Utility
+              : AiBrainKind.Fsm;
+        const archetype = i % 3 === 0 ? 2 : i % 3 === 1 ? 1 : 0;
+        const agent = g.world.spawnBody({
+          shape: g.shapes.agentUnit,
+          x: ax,
+          y: ay,
+          z: 0.0,
+          scale: 0.86,
+          linearDamping: 2.2,
+        });
+        g.ai.agents.set(agent, {
+          archetype,
+          brain,
+          faction: 1,
+          lod: AiLodTier.Full,
+          flags: richFlags,
+          homeX: ax,
+          homeY: ay,
+          homeZ: 0.0,
+        });
+        g.ai.nav.assign(agent, 0, 2.2 + (i % 4) * 0.35);
+        agentEntities.push(agent);
+      }
+
+      // 4 Faction 0 East Vault Defenders (Utility & BehaviorTree)
+      const defenderSpawns: ReadonlyArray<readonly [number, number]> = [
+        [23.5, -6.2],
+        [23.5, -13.8],
+        [24.8, -8.5],
+        [24.8, -11.5],
+      ];
+      for (let i = 0; i < defenderSpawns.length; i += 1) {
+        const [dx, dy] = defenderSpawns[i]!;
+        const defAgent = g.world.spawnBody({
+          shape: g.shapes.defenderUnit,
+          x: dx,
+          y: dy,
+          z: 0.0,
+          scale: 0.88,
+          linearDamping: 2.2,
+        });
+        g.ai.agents.set(defAgent, {
+          archetype: i % 2 === 0 ? 1 : 2,
+          brain: i % 2 === 0 ? AiBrainKind.Utility : AiBrainKind.BehaviorTree,
+          faction: 0,
+          lod: AiLodTier.Full,
+          flags: richFlags,
+          homeX: dx,
+          homeY: dy,
+          homeZ: 0.0,
+        });
+        g.ai.nav.assign(defAgent, 0, 2.4);
+        agentEntities.push(defAgent);
+      }
+
+      // Flush spawned bodies before creating 2D joints, char controller, and hierarchy parents
+      g.world.flushInitCommands();
+
+      g.world.createJoint({
+        kind: 'revolute',
+        entityA: boomArm,
+        anchorA: [13.4, -6.8, 0.0],
+        worldAnchor: true,
+        limits: [-1.1, 1.1],
+        motor: { targetPos: 0.35, stiffness: 35, damping: 6 },
+      });
+      pistonJointSlot = g.world.createJoint({
+        kind: 'prismatic',
+        entityA: pistonEntity,
+        anchorA: [10.2, -4.0, 0.0],
+        axis: [1, 0, 0],
+        worldAnchor: true,
+        limits: [-0.8, 1.8],
+        motor: { targetPos: 1.0, stiffness: 65, damping: 10 },
+      });
+      g.world.createJoint({
+        kind: 'spring',
+        entityA: springBumper,
+        anchorA: [10.2, -16.0, 0.0],
+        worldAnchor: true,
+        motor: { targetPos: 0.0, stiffness: 90, damping: 6 },
+      });
+
+      g.world.createCharacter(playerEntity, {
+        shape: g.shapes.playerAgent,
+        autostepMaxHeight: 0,
+        autostepMinWidth: 0,
+        snapDistance: 0,
+        maxSlopeRad: Math.PI * 0.99,
+      });
+
+      g.world.setParent(turretPivot, turretBase, { inheritRotation: true });
+      g.world.setLocalPose(turretPivot, { x: 0.0, y: 0.0, z: 0.12 });
+      g.world.setParent(turretBarrel, turretPivot, { inheritRotation: true });
+      g.world.setLocalPose(turretBarrel, {
+        x: 0.55,
+        y: 0.0,
+        z: 0.08,
+        qz: -Math.SQRT1_2,
+        qw: Math.SQRT1_2,
+      });
+
+      g.ai.nav.setTiledGoal(0, 12.5, -10.0);
+      g.ai.budget.setLimits({ attackTokens });
+
+      // Closed vault enclosure & camera framing
+      g.scene.setGroup('vault_door', true);
+      g.scene.setReverbZone('dry');
+      applyDoorSlideVisuals(0);
+      g.camera.useBuiltinFps(false);
+      g.camera.set(
+        camEye[0],
+        camEye[1],
+        camEye[2],
+        camQuat[0],
+        camQuat[1],
+        camQuat[2],
+        camQuat[3],
+      );
+      g.world.flushInitCommands();
+
+      const sceneBeacon = g.scene.emitterVoice('sectorBeacon');
+      beaconVoiceId =
+        sceneBeacon !== undefined && sceneBeacon >= 0
+          ? sceneBeacon
+          : g.audio.play3d(g.audio.builtin.ambience, 23.0, -10.0, 0.0, {
+              bus: 'ambience',
+              gain: 0.28,
+              pitch: 0.85,
+              loop: true,
+              priority: 5,
+            });
+      g.world.flushInitCommands();
+
+      const initOcc = beaconVoiceId >= 0 ? g.audio.getVoiceOcclusion(beaconVoiceId) : 1.0;
+      syncUiSlots(initOcc > 0.01 ? initOcc : 0.88);
+    },
+
+    update(dt): void {
+      elapsedS += dt;
+      g.camera.set(
+        camEye[0],
+        camEye[1],
+        camEye[2],
+        camQuat[0],
+        camQuat[1],
+        camQuat[2],
+        camQuat[3],
+      );
+
+      if (g.input.pressed(g.input.builtin.interact)) {
+        toggleVaultBreach();
+      }
+      if (
+        g.input.pressed(g.actions.shockwave) ||
+        g.input.pressed(g.input.builtin.jump) ||
+        g.input.pressed(g.input.builtin.primaryFire)
+      ) {
+        triggerShockwave();
+      }
+      if (g.input.pressed(g.actions.raycastFire)) {
+        fireRaycastLaser();
+      }
+      if (g.input.pressed(g.actions.dropHazard)) {
+        toggleHazardBarricade();
+      }
+      if (g.input.pressed(g.actions.cycleMix)) {
+        cycleMixPreset();
+      }
+      if (g.input.pressed(g.actions.audioImpulse)) {
+        g.audio.play3d(g.audio.builtin.ricochet, 15.0, -10.0, 0.0, {
+          bus: 'critical',
+          gain: 0.72,
+          pitch: 0.9,
+          priority: 2,
+        });
+      }
+      if (g.input.pressed(g.actions.audioStress)) {
+        stressQueueRemaining = 80;
+      }
+      if (g.input.pressed(g.actions.ejectTurret)) {
+        toggleTurretEject();
+      }
+      if (g.input.pressed(g.actions.cycleTokens)) {
+        cycleAttackTokens();
+      }
+      if (g.input.pressed(g.actions.pulseRig)) {
+        pistonToggle = !pistonToggle;
+        if (pistonJointSlot >= 0) {
+          g.world.setJointMotor(pistonJointSlot, {
+            targetPos: pistonToggle ? -0.6 : 1.6,
+            stiffness: 85,
+            damping: 8,
           });
         }
       }
-    }
+      if (g.input.pressed(g.actions.toggleDoppler)) {
+        dopplerActive = !dopplerActive;
+        dopplerSettings.enabled = dopplerActive;
+      }
 
-    g.behavior('sector-2d-director', {
-      start(): void {
-        // Perimeter walls matching sector-2d.tmj ([0..32] x [-20..0])
-        spawnWallStripX(ARENA_MIN_X, ARENA_MAX_X, -0.5);
-        spawnWallStripX(ARENA_MIN_X, ARENA_MAX_X, -19.5);
-        spawnWallStripY(0.5, ARENA_MIN_Y + 1, ARENA_MAX_Y - 1);
-        spawnWallStripY(31.5, ARENA_MIN_Y + 1, ARENA_MAX_Y - 1);
+      // Track WASD inputs continuously for fixedUpdate CharacterController
+      charMoveX = g.input.axis('moveX');
+      charMoveY = g.input.axis('moveY');
 
-        // Central divider north/south segments at X = 15.0
-        spawnWallStripY(15.0, -7.5, -1.0);
-        spawnWallStripY(15.0, -19.0, -12.5);
-
-        // Interior tactical cover pillars matching sector-2d.tmj
-        spawnBlockRect(6.0, 9.0, -6.0, -4.0);
-        spawnBlockRect(6.0, 9.0, -16.0, -14.0);
-        spawnBlockRect(20.0, 22.0, -6.5, -3.5);
-        spawnBlockRect(20.0, 22.0, -16.5, -13.5);
-        spawnBlockRect(26.0, 28.0, -11.5, -8.5);
-
-        // Toggleable vault_door visual leaves (5 blocks spanning Y in [-12.5, -7.5])
-        for (let i = 0; i < 5; i += 1) {
-          const baseY = -8.0 - i;
-          const dirY = i < 2 ? 1.0 : -1.0;
-          const leaf = g.world.spawnBody({
-            shape: g.shapes.doorBlock,
-            x: 15.0,
-            y: baseY,
-            z: 0.0,
-            scale: 0.96,
-          });
-          doorEntities.push({ entity: leaf, baseY, dirY });
-        }
-
-        // Beacon core marker in the right containment vault
-        g.world.spawnBody({
-          shape: g.shapes.beaconCore,
-          x: 23.0,
-          y: -10.0,
-          z: 0.0,
-          scale: 1.15,
+      // Rotate Depth-2 turret pivot smoothly toward breach / agents
+      if (turretPivot !== NONE_ENTITY) {
+        const aimAngle = Math.sin(elapsedS * 1.4) * 0.45;
+        g.world.setLocalPose(turretPivot, {
+          x: 0.0,
+          y: 0.0,
+          z: 0.12,
+          qz: Math.sin(aimAngle * 0.5),
+          qw: Math.cos(aimAngle * 0.5),
         });
+      }
 
-        // Dynamic 2D physics crates staged in West Breach Bay
-        for (let row = 0; row < 4; row += 1) {
-          for (let col = 0; col < 3; col += 1) {
-            const crate = g.world.spawnBody({
-              shape: g.shapes.crate,
-              x: 10.6 + col * 1.15,
-              y: -7.8 - row * 1.45,
-              z: 0.0,
-              scale: 0.92,
-              linearDamping: 1.8,
-              angularDamping: 1.2,
-            });
-            crateEntities.push(crate);
-          }
+      if (laserTimerS > 0) {
+        laserTimerS -= dt;
+        if (laserTimerS <= 0 && laserBeamEntity !== NONE_ENTITY) {
+          g.world.teleport(laserBeamEntity, 0.0, 0.0, -60.0);
         }
+      }
 
-        // Vault defender target entity for 2D AI awareness
-        const target = g.world.spawnVatEntity({
-          shape: g.shapes.vaultTarget,
-          x: 23.0,
-          y: -10.0,
-          z: 0.0,
-          scale: 0.95,
+      const targetProgress = doorOpen ? 1 : 0;
+      if (doorProgress < targetProgress) {
+        doorProgress = Math.min(1, doorProgress + dt * 2.2);
+        applyDoorSlideVisuals(doorProgress);
+      } else if (doorProgress > targetProgress) {
+        doorProgress = Math.max(0, doorProgress - dt * 2.2);
+        applyDoorSlideVisuals(doorProgress);
+      }
+
+      updateReverbZoneByPosition();
+      const realOcc = beaconVoiceId >= 0 ? g.audio.getVoiceOcclusion(beaconVoiceId) : 1.0;
+      syncUiSlots(realOcc);
+    },
+
+    fixedUpdate(fixedDt): void {
+      if (playerEntity !== NONE_ENTITY && (Math.abs(charMoveX) > 0.01 || Math.abs(charMoveY) > 0.01)) {
+        g.world.moveCharacter(
+          playerEntity,
+          charMoveX * 6.5 * fixedDt,
+          charMoveY * 6.5 * fixedDt,
+          0.0,
+        );
+      }
+
+      if (pistonJointSlot >= 0) {
+        const target = pistonToggle ? -0.55 : 0.7 + Math.sin(elapsedS * 2.0) * 0.85;
+        g.world.setJointMotor(pistonJointSlot, {
+          targetPos: target,
+          stiffness: 65,
+          damping: 10,
         });
-        g.ai.targets.mark(target, 0, true, 1.0);
+      }
 
-        // 12 dynamic 2D AI / nav agents across West Bay & East Vault
-        const agentSpawns: ReadonlyArray<readonly [number, number]> = [
-          [2.8, -3.2],
-          [3.6, -5.8],
-          [4.2, -8.5],
-          [3.0, -11.5],
-          [4.0, -14.2],
-          [2.8, -16.8],
-          [8.0, -2.5],
-          [9.5, -17.5],
-          [11.8, -3.8],
-          [12.2, -16.2],
-          [18.0, -9.2],
-          [18.5, -10.8],
-        ];
-        for (let i = 0; i < agentSpawns.length; i += 1) {
-          const [ax, ay] = agentSpawns[i]!;
-          const agent = g.world.spawnBody({
-            shape: g.shapes.agentUnit,
-            x: ax,
-            y: ay,
-            z: 0.0,
-            scale: 0.86,
-            linearDamping: 2.2,
+      // Staggered 80-voice stress cascade (2 voices/tick over 40 ticks -> 64+8 steal-fade)
+      if (stressQueueRemaining > 0) {
+        const batch = Math.min(2, stressQueueRemaining);
+        for (let i = 0; i < batch; i++) {
+          const idx = 80 - stressQueueRemaining;
+          stressQueueRemaining -= 1;
+          const sx = 9.0 + ((idx * 7) % 14);
+          const sy = -3.0 - ((idx * 5) % 14);
+          const sound = idx % 2 === 0 ? g.audio.builtin.ricochet : g.audio.builtin.footstep;
+          g.audio.play3d(sound, sx, sy, 0.0, {
+            bus: 'combat',
+            gain: 0.16,
+            pitch: 0.75 + (idx % 9) * 0.09,
+            durationTicks: 150,
+            priority: 6,
           });
-          g.ai.agents.set(agent, {
-            archetype: 0,
-            brain: AiBrainKind.CrowdFsm,
-            faction: 1,
-            lod: AiLodTier.Full,
-            homeX: ax,
-            homeY: ay,
-            homeZ: 0.0,
-          });
-          g.ai.nav.assign(agent, 0, 2.2 + (i % 4) * 0.35);
-          agentEntities.push(agent);
         }
+      }
 
-        // Closed vault enclosure & camera framing
-        g.scene.setGroup('vault_door', true);
-        g.scene.setReverbZone('dry');
-        applyDoorSlideVisuals(0);
-        g.camera.useBuiltinFps(false);
-        g.camera.set(
+      if (dopplerActive) {
+        const vy = Math.cos(elapsedS * 2.4) * 10.8;
+        const py = -10.0 + Math.sin(elapsedS * 2.4) * 4.5;
+        const pitch = computeDopplerPitch(
           camEye[0],
           camEye[1],
-          camEye[2],
-          camQuat[0],
-          camQuat[1],
-          camQuat[2],
-          camQuat[3],
+          0,
+          0,
+          0,
+          0,
+          23.0,
+          py,
+          0,
+          0,
+          vy,
+          0,
+          1.0,
+          dopplerSettings,
         );
-        g.world.flushInitCommands();
-
-        const sceneBeacon = g.scene.emitterVoice('sectorBeacon');
-        beaconVoiceId =
-          sceneBeacon !== undefined && sceneBeacon >= 0
-            ? sceneBeacon
-            : g.audio.play3d(g.audio.builtin.ping, 23.0, -10.0, 0.0, {
-                bus: 'ambience',
-                gain: 0.18,
-                pitch: 0.55,
-                loop: true,
-                priority: 5,
-              });
-        g.world.flushInitCommands();
-
-        const initOcc = beaconVoiceId >= 0 ? g.audio.getVoiceOcclusion(beaconVoiceId) : 1.0;
-        syncUiSlots(initOcc > 0.01 ? initOcc : 0.88);
-      },
-
-      update(dt): void {
-        g.camera.set(
-          camEye[0],
-          camEye[1],
-          camEye[2],
-          camQuat[0],
-          camQuat[1],
-          camQuat[2],
-          camQuat[3],
-        );
-
-        if (g.input.pressed(g.input.builtin.interact)) {
-          toggleVaultBreach();
+        if ((g.time.tick % 12) === 0) {
+          g.audio.play3d(g.audio.builtin.ping, 23.0, py, 0.0, {
+            bus: 'ambience',
+            gain: 0.16,
+            pitch,
+            durationTicks: 18,
+            priority: 5,
+          });
         }
-        if (g.input.pressed(g.input.builtin.primaryFire) || g.input.pressed(g.input.builtin.jump)) {
-          triggerShockwave();
-        }
+      }
 
-        const targetProgress = doorOpen ? 1 : 0;
-        if (doorProgress < targetProgress) {
-          doorProgress = Math.min(1, doorProgress + dt * 2.2);
-          applyDoorSlideVisuals(doorProgress);
-        } else if (doorProgress > targetProgress) {
-          doorProgress = Math.max(0, doorProgress - dt * 2.2);
-          applyDoorSlideVisuals(doorProgress);
-        }
-
-        const realOcc = beaconVoiceId >= 0 ? g.audio.getVoiceOcclusion(beaconVoiceId) : 1.0;
-        syncUiSlots(realOcc);
-      },
-    });
-  },
-);
+      const realOcc = beaconVoiceId >= 0 ? g.audio.getVoiceOcclusion(beaconVoiceId) : 1.0;
+      syncUiSlots(realOcc);
+    },
+  });
+});
 
 export default sector2dGame;
