@@ -216,11 +216,18 @@ describe('create-gerry-game', () => {
     expect(cfg.mode).toBe('2d');
     const lock = JSON.parse(readFileSync(join(target, 'gerry.lock.json'), 'utf8'));
     expect(lock.mode).toBe('2d');
-    expect(lock.files.map((f: { name: string }) => f.name)).toEqual([
+    const requiredLockNames = lock.files
+      .filter((f: { optional?: boolean }) => !f.optional)
+      .map((f: { name: string }) => f.name);
+    expect(requiredLockNames).toEqual([
       'gerry_sim_2d_simd128.wasm',
       'gerry_sim_2d_relaxed.wasm',
       'gerry_audio_dsp.wasm',
     ]);
+    const optionalLockNames = lock.files
+      .filter((f: { optional?: boolean }) => f.optional === true)
+      .map((f: { name: string }) => f.name);
+    expect(optionalLockNames.every((n: string) => n === 'gerry_audio_dsp.lite.wasm')).toBe(true);
     const game2dTs = readFileSync(join(target, 'src/game.ts'), 'utf8');
     expect(game2dTs).toContain('gravity: [0, -9.81, 0]');
     expect(game2dTs).toContain('gerry_sim_2d_*.wasm');

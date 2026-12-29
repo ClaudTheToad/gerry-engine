@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/platform-input",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Gerry Engine low-latency coalesced touch/mouse/stylus pointer, physical scancode keyboard, W3C Gamepad, opt-in DualSense WebHID, and lock-free SAB input transport.",
   "license": "Apache-2.0 OR MIT",
   "repository": {

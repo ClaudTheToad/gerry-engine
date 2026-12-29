@@ -1222,7 +1222,7 @@ export const AI_ABI_VERSION = 0x00010000 as const;
 export const AI_INFO_MAGIC = 0x31494941 as const;
 export const AI_DEBUG_MAGIC = 0x31474244 as const;
 
-/** Deterministic device quality tiers (Mobile = Pixel 6 class, Ultra = Ryzen 9 9950X3D class). */
+/** Deterministic device quality tiers (Mobile = Pixel 6 class, Ultra = Ryzen 9 7950X3D class). */
 export const AiQualityTier = {
   Auto: 0,
   Mobile: 1,

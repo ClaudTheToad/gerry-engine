@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/bench-harness",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Gerry Engine falsifiable Phase 0 micro-benchmark harness and Playwright E2E hardware/software verification suite.",
   "license": "Apache-2.0 OR MIT",
   "repository": {

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional version label for dry-run packaging (e.g. v0.2.0); does not create a GitHub Release"
+        description: "Optional version label for dry-run packaging (e.g. v0.3.0); does not create a GitHub Release"
         required: false
         default: ""
         type: string

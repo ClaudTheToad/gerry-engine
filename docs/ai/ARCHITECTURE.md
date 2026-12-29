@@ -81,7 +81,7 @@ Per-agent state uses **Hot/Cold SoA splitting**:
 
 ---
 
-## 5. Deterministic Hardware Scaling: Pixel 6 (`Mobile`) to Ryzen 9 9950X3D (`Ultra`)
+## 5. Deterministic Hardware Scaling: Pixel 6 (`Mobile`) to Ryzen 9 7950X3D (`Ultra`)
 
 Simulations stay **bit-identical** across devices within a selected preset because every ceiling in `AiBudgetConfig` (`crates/gerry-abi/src/ai.rs`) is expressed in **integer work units** (never wall-clock timers). Hosts select presets at boot (`?preset=mobile`, `createGame({ aiQuality: 'mobile' | 'balanced' | 'desktop' | 'ultra' })`) or live via `g.ai.budget.applyPreset(...)`:
 
@@ -90,7 +90,7 @@ Simulations stay **bit-identical** across devices within a selected preset becau
 | `mobile` (`1`) | Pixel 6 / Mobile WebView | `48` | `256` | `1,024` | `2,048` | `2,048` | `[2, 8, 16, 64]` |
 | `balanced` (`2`) | Steam Deck / Mid Laptop (`auto`) | `128` | `1,024` | `4,096` | `4,096` | `8,192` | `[1, 4, 8, 32]` |
 | `desktop` (`3`) | Modern 8-Core Desktop WebGPU | `256` | `4,096` | `8,192` | `4,096` | `32,768` | `[1, 2, 8, 32]` |
-| `ultra` (`4`) | Ryzen 9 9950X3D WebGPU | `1,024` | `16,384` | `32,768` | `8,192` | `51,200` | `[1, 2, 4, 16]` |
+| `ultra` (`4`) | Ryzen 9 7950X3D WebGPU | `1,024` | `16,384` | `32,768` | `8,192` | `51,200` | `[1, 2, 4, 16]` |
 
 The `AiScheduler` (`scheduler.rs`) scores agent criticality (`dist_sq`, combat state, priority flags) into 4 LOD tiers (`Full`, `Reduced`, `Crowd`, `Dormant`) using single-pass `HiBitSet64` chunk scans and Lemire fast-range phase spreading.
 

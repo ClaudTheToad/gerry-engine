@@ -6,7 +6,7 @@ Standalone, zero-GC 3D psychoacoustic WebAudio + `#![no_std]` WebAssembly DSP en
 
 | Package | Role | Bundle Size (Minified / Brotli-11) |
 | --- | --- | --- |
-| [`@gerry-engine/audio-host`](../../packages/audio-host/README.md) | Raw C-ABI Worklet kernel, SAB SPSC (`65,920 B`) & Mode B transferable pool (`4 × 4,160 B`), chunked PCM uploader | `56.4 KiB` JS (`15.5 KiB` br) |
+| [`@gerry-engine/audio-host`](../../packages/audio-host/README.md) | Raw C-ABI Worklet kernel, SAB SPSC (`66,048 B`) & Mode B transferable pool (`4 × 4,224 B`), coalescing slab PCM uploader | `56.4 KiB` JS (`15.5 KiB` br) |
 | `gerry_audio_dsp.wasm` (`full`) | `#![no_std]` SIMD128 DSP engine with `56 MiB` sample slab + 8 procedural SFX/VO/Music assets (`64 MiB` fixed memory) | `123.1 KiB` raw (`25.0 KiB` br) |
 | `gerry_audio_dsp.lite.wasm` (`lite`) | Slim `16 MiB` mobile sample slab (`20 MiB` fixed memory, zero procedural bank) | `103.2 KiB` raw (`22.2 KiB` br) |
 | [`@gerry-engine/audio`](../../packages/audio/README.md) | Ergonomic façade: `Listener`, `Buses` (`fadeTo`), `reverbZones`, `doppler`, 5-ray occlusion, `.gab` loader, EN/FR strings | `37.6 KiB` JS (`11.4 KiB` br) |

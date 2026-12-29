@@ -1051,7 +1051,7 @@ fn verify_ai_budget_stats_info_debug_draw_and_flight_record_layouts() {
         assert_eq!(4 * word as usize, off);
     }
 
-    // Presets are monotone from Mobile (Pixel 6) to Ultra (9950X3D) and already sanitized.
+    // Presets are monotone from Mobile (Pixel 6) to Ultra (7950X3D) and already sanitized.
     let presets = [
         AiBudgetConfig::mobile(),
         AiBudgetConfig::balanced(),

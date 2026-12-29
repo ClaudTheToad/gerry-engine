@@ -2,6 +2,7 @@
   "version": 1,
   "description": "Gerry Engine canonical identifier migration (@3engine/* -> @gerry-engine/*, engine-* -> gerry-*, e3-* -> ge-*).",
   "skipFiles": [
+    ".git",
     "Cargo.lock",
     "pnpm-lock.yaml",
     "scripts/rename-map.json",

@@ -1,6 +1,6 @@
 {
   "name": "create-gerry-game",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-dependency project scaffolder for standalone Gerry Engine 3D/2D WebGPU + Rust/Wasm games.",
   "license": "Apache-2.0 OR MIT",
   "repository": {

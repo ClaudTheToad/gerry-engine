@@ -25,7 +25,7 @@ export function aiQualityTierToEnum(tier: AiQualityTierName): number {
 }
 
 /**
- * Resolves Pixel-6-to-9950X3D quality tiers cleanly inside both Window and Worker contexts.
+ * Resolves Pixel-6-to-7950X3D quality tiers cleanly inside both Window and Worker contexts.
  */
 export function resolveAiQualityTier(
   requested: AiQualityTierName = 'auto',
