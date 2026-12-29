@@ -226,7 +226,7 @@ describe('Gerry Engine v0.3.0 Renderer & Cooker Upgrades', () => {
   it('P0-1: unifies canonical gerry.vat/1 schema, matches clipTableHash with bake.mjs, keeps flat fallback, and rejects Wasm mismatch', () => {
     // 1. Canonical foundry-drone.vat.json cooked by tools/asset-cooker/vat/bake.mjs
     const canonicalJson = readFileSync(
-      resolve(REPO_ROOT, 'apps/sandbox/public/assets/foundry-drone.vat.json'),
+      resolve(REPO_ROOT, 'assets/foundry/foundry-drone.vat.json'),
       'utf8',
     );
     const meta = parseVatMetadata(canonicalJson);
@@ -1250,6 +1250,87 @@ describe('Gerry Engine v0.3.0 Renderer & Cooker Upgrades', () => {
     expect(childModel.quaternion.y).toBeCloseTo(Math.SQRT1_2, 4);
     heroMgr.dispose();
     animTex.dispose();
+  });
+
+  it('normalizes quantized normalized Uint16/Int8 and Float32 attributes uniformly when StaticWorldChunkBuilder batches shared-material meshes', () => {
+    const sharedMat = new THREE.MeshStandardMaterial({
+      name: 'SharedQuantizedMat',
+      normalMap: new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1),
+    });
+
+    // Mesh A: quantized normalized integer attributes (as emitted by KHR_mesh_quantization / cook-mesh)
+    const geomQuantized = new THREE.BufferGeometry();
+    geomQuantized.setAttribute(
+      'position',
+      new THREE.BufferAttribute(
+        new Uint16Array([0, 0, 0, 65535, 0, 0, 0, 65535, 0]),
+        3,
+        true,
+      ),
+    );
+    geomQuantized.setAttribute(
+      'normal',
+      new THREE.BufferAttribute(new Int8Array([0, 0, 127, 0, 0, 127, 0, 0, 127]), 3, true),
+    );
+    geomQuantized.setAttribute(
+      'uv',
+      new THREE.BufferAttribute(new Uint16Array([0, 0, 65535, 0, 0, 65535]), 2, true),
+    );
+    geomQuantized.setAttribute(
+      'tangent',
+      new THREE.BufferAttribute(
+        new Int8Array([127, 0, 0, 127, 127, 0, 0, 127, 127, 0, 0, 127]),
+        4,
+        true,
+      ),
+    );
+    geomQuantized.setIndex([0, 1, 2]);
+    const meshA = new THREE.Mesh(geomQuantized, sharedMat);
+
+    // Mesh B: unnormalized Float32Array attributes sharing exact same material
+    const geomFloat = new THREE.BufferGeometry();
+    geomFloat.setAttribute(
+      'position',
+      new THREE.Float32BufferAttribute([0, 0, 0, 2, 0, 0, 0, 2, 0], 3),
+    );
+    geomFloat.setAttribute(
+      'normal',
+      new THREE.Float32BufferAttribute([0, 0, 1, 0, 0, 1, 0, 0, 1], 3),
+    );
+    geomFloat.setAttribute(
+      'uv',
+      new THREE.Float32BufferAttribute([0, 0, 1.5, 0, 0, 1.5], 2),
+    );
+    geomFloat.setAttribute(
+      'tangent',
+      new THREE.Float32BufferAttribute([1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1], 4),
+    );
+    geomFloat.setIndex([0, 1, 2]);
+    const meshB = new THREE.Mesh(geomFloat, sharedMat);
+    meshB.position.set(3, 0, 0);
+
+    const group = new THREE.Group();
+    group.add(meshA, meshB);
+
+    const builder = new StaticWorldChunkBuilder('competitive-120hz');
+    const handle = builder.buildChunk(group, { chunkId: 'quantized-mixed-batch' });
+    expect(handle.batches).toHaveLength(1);
+    expect(handle.drawCallCount).toBe(1);
+    expect(handle.instanceCount).toBe(2);
+
+    const batched = handle.batches[0]!;
+    expect(batched).toBeDefined();
+    expect(batched.geometry.getAttribute('position').normalized).toBe(false);
+    expect(batched.geometry.getAttribute('normal').normalized).toBe(false);
+    expect(batched.geometry.getAttribute('uv').normalized).toBe(false);
+    expect(batched.geometry.getAttribute('tangent').normalized).toBe(false);
+    expect(batched.geometry.getAttribute('uv').getX(1)).toBeCloseTo(1.0, 4);
+
+    handle.dispose();
+    geomQuantized.dispose();
+    geomFloat.dispose();
+    sharedMat.normalMap?.dispose();
+    sharedMat.dispose();
   });
 });
 

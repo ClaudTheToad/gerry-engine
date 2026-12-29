@@ -34,6 +34,7 @@ export interface NavDebugLayerOptions {
   readonly slot?: number;
   readonly layer?: number;
   readonly yOffset?: number;
+  readonly dim?: 2 | 3;
 }
 
 /**
@@ -56,6 +57,8 @@ export class NavDebugOverlay {
   private currentSlot = 0;
   private currentLayer: number = NavDebugLayer.Flow;
   private currentYOffset: number;
+  private currentDim: 2 | 3;
+  private geometryRotatedToXz: boolean;
   private uploadTotal = 0;
 
   private lastHashLo = -1;
@@ -104,10 +107,17 @@ export class NavDebugOverlay {
     uploaded: false,
   };
 
-  constructor(yOffset = 0.08) {
-    this.currentYOffset = yOffset;
+  constructor(yOffset?: number, dim: 2 | 3 = 3) {
+    this.currentDim = dim === 2 ? 2 : 3;
+    const resolvedOffset = yOffset ?? (this.currentDim === 2 ? -0.08 : 0.08);
+    this.currentYOffset = resolvedOffset;
     this.geometry = new THREE.PlaneGeometry(1, 1);
-    this.geometry.rotateX(-Math.PI / 2);
+    if (this.currentDim === 3) {
+      this.geometry.rotateX(-Math.PI / 2);
+      this.geometryRotatedToXz = true;
+    } else {
+      this.geometryRotatedToXz = false;
+    }
 
     this.material = new MeshBasicNodeMaterial({
       name: 'NavDebugFlowOverlayMat',
@@ -121,10 +131,18 @@ export class NavDebugOverlay {
 
     this.mesh = new THREE.Mesh(this.geometry, this.material);
     this.mesh.name = 'NavDebugOverlayMesh';
-    this.mesh.position.set(0, yOffset, 0);
+    if (this.currentDim === 2) {
+      this.mesh.position.set(0, 0, resolvedOffset);
+    } else {
+      this.mesh.position.set(0, resolvedOffset, 0);
+    }
     this.mesh.visible = false;
     this.mesh.frustumCulled = false;
     this.mesh.renderOrder = 10;
+  }
+
+  public get dim(): 2 | 3 {
+    return this.currentDim;
   }
 
   public get object3d(): THREE.Mesh {
@@ -161,6 +179,23 @@ export class NavDebugOverlay {
   }
 
   public setLayerConfig(config: NavDebugLayerOptions): void {
+    let dimChanged = false;
+    if (config.dim === 2 || config.dim === 3) {
+      if (config.dim !== this.currentDim) {
+        this.currentDim = config.dim;
+        dimChanged = true;
+        if (config.dim === 2 && this.geometryRotatedToXz) {
+          this.geometry.rotateX(Math.PI / 2);
+          this.geometryRotatedToXz = false;
+        } else if (config.dim === 3 && !this.geometryRotatedToXz) {
+          this.geometry.rotateX(-Math.PI / 2);
+          this.geometryRotatedToXz = true;
+        }
+        if (config.yOffset === undefined) {
+          this.currentYOffset = config.dim === 2 ? -0.08 : 0.08;
+        }
+      }
+    }
     if (config.slot !== undefined) {
       const clampedSlot = Math.max(0, Math.min(NAV_MAX_SLOTS - 1, config.slot | 0));
       if (clampedSlot !== this.currentSlot) {
@@ -181,12 +216,55 @@ export class NavDebugOverlay {
     }
     if (config.yOffset !== undefined && Number.isFinite(config.yOffset)) {
       this.currentYOffset = config.yOffset;
-      this.mesh.position.y = config.yOffset;
-      this.mesh.updateMatrixWorld(true);
+    }
+    if (dimChanged || (config.yOffset !== undefined && Number.isFinite(config.yOffset))) {
+      if (this.hasData) {
+        this.applyMeshTransform(
+          Math.max(1, this.lastW),
+          Math.max(1, this.lastH),
+          this.lastCellMeters,
+          this.lastOriginX,
+          this.lastOriginZ,
+        );
+      } else {
+        if (this.currentDim === 2) {
+          this.mesh.position.set(0, 0, this.currentYOffset);
+        } else {
+          this.mesh.position.set(0, this.currentYOffset, 0);
+        }
+        this.mesh.updateMatrixWorld(true);
+      }
     }
     if (config.enabled !== undefined) {
       this.setVisible(config.enabled);
     }
+  }
+
+  private applyMeshTransform(
+    w: number,
+    h: number,
+    cellMeters: number,
+    originX: number,
+    originZ: number,
+  ): void {
+    const worldW = w * cellMeters;
+    const worldH = h * cellMeters;
+    if (this.currentDim === 2) {
+      this.mesh.scale.set(worldW, worldH, 1);
+      this.mesh.position.set(
+        originX + worldW * 0.5,
+        originZ + worldH * 0.5,
+        this.currentYOffset,
+      );
+    } else {
+      this.mesh.scale.set(worldW, 1, worldH);
+      this.mesh.position.set(
+        originX + worldW * 0.5,
+        this.currentYOffset,
+        originZ + worldH * 0.5,
+      );
+    }
+    this.mesh.updateMatrixWorld(true);
   }
 
   public invalidateCache(): void {
@@ -476,13 +554,7 @@ export class NavDebugOverlay {
       !this.hasData;
 
     if (transformChanged) {
-      const worldW = w * cellMeters;
-      const worldH = h * cellMeters;
-      this.mesh.scale.set(worldW, 1, worldH);
-      this.mesh.position.x = originX + worldW * 0.5;
-      this.mesh.position.z = originZ + worldH * 0.5;
-      this.mesh.position.y = this.currentYOffset;
-      this.mesh.updateMatrixWorld(true);
+      this.applyMeshTransform(w, h, cellMeters, originX, originZ);
     }
 
     this.hasData = width > 0 && height > 0;

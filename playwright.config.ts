@@ -17,6 +17,7 @@ const hardwareGpuArgs = [
   '--disable-background-timer-throttling',
   '--disable-renderer-backgrounding',
   '--disable-backgrounding-occluded-windows',
+  '--disable-features=LocalNetworkAccessChecks',
   ...(isWindows
     ? ['--use-angle=d3d11']
     : ['--use-angle=vulkan', '--enable-features=Vulkan', '--no-sandbox']),
@@ -32,6 +33,7 @@ const ciSoftwareArgs = [
   '--disable-background-timer-throttling',
   '--disable-renderer-backgrounding',
   '--disable-backgrounding-occluded-windows',
+  '--disable-features=LocalNetworkAccessChecks',
   ...(isWindows ? [] : ['--no-sandbox']),
 ];
 

@@ -1,6 +1,7 @@
 import { createGame, type GameHandle } from '@gerry-engine/gameplay';
-import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime';
-import { attachSector2dUi, type Sector2dUiController } from './sector2d-ui';
+import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime/flags';
+import { SECTOR2D_MANIFEST } from './sector2d.manifest';
+import type { Sector2dUiController } from './sector2d-ui';
 
 export interface StartSector2dShowcaseOptions {
   readonly canvas: HTMLCanvasElement;
@@ -15,7 +16,8 @@ function resolveAssetsBaseUrl(wasmBaseUrl: string): string {
   if (clean.endsWith('/wasm')) {
     return `${clean.slice(0, -5)}/assets`;
   }
-  return './assets';
+  const basePath = import.meta.env.BASE_URL ?? './';
+  return `${basePath.replace(/\/?$/, '/')}assets`;
 }
 
 export async function startSector2dShowcase(
@@ -24,11 +26,15 @@ export async function startSector2dShowcase(
   const params = new URLSearchParams(window.location.search);
   const probeParam = params.get('probe');
   const bundleParam = params.get('bundle');
+  const inspectorParam = params.get('inspector');
   const probeEnabled = probeParam === '1' || probeParam === 'true';
-  const bundleMode = bundleParam === '1' || bundleParam === 'true';
+  const bundleMode = bundleParam !== '0' && bundleParam !== 'false';
+  const inspectorEnabled =
+    inspectorParam !== '0' && inspectorParam !== 'false';
   const assetsBaseUrl = resolveAssetsBaseUrl(opts.wasmBaseUrl);
 
   let uiController: Sector2dUiController | null = null;
+  const bootStartMs = performance.now();
 
   const handle = await createGame({
     canvas: opts.canvas,
@@ -36,11 +42,12 @@ export async function startSector2dShowcase(
     wasmBaseUrl: opts.wasmBaseUrl,
     dim: 2,
     probe: probeEnabled,
-    inspector: opts.flags.inspector,
+    inspector: inspectorEnabled,
     quality: opts.flags.quality,
     aiQuality: opts.flags.aiQuality,
     seed: opts.flags.seed ?? undefined,
     tour: false,
+    manifest: SECTOR2D_MANIFEST,
     sceneUrl: `${assetsBaseUrl}/${bundleMode ? 'sector-2d.gscnb' : 'sector-2d.gscene.json'}`,
     skipDefaultStaticArchitectureMesh: true,
     autoLockOnCanvasClick: false,
@@ -55,7 +62,25 @@ export async function startSector2dShowcase(
     onRuntimeError: opts.onRuntimeError,
   });
 
-  uiController = attachSector2dUi(opts.uiMount, handle, bundleMode, opts.flags.inspector);
+  const assetLoadMs = Math.round(performance.now() - bootStartMs);
+  (
+    window as unknown as {
+      __GERRY_SHOWCASE_BOOT__?: {
+        readonly bundleMode: boolean;
+        readonly assetLoadMs: number;
+        readonly assetRequests: number;
+        readonly inspectorEnabled: boolean;
+      };
+    }
+  ).__GERRY_SHOWCASE_BOOT__ = {
+    bundleMode,
+    assetLoadMs,
+    assetRequests: bundleMode ? 1 : 2,
+    inspectorEnabled,
+  };
+
+  const { attachSector2dUi } = await import('./sector2d-ui');
+  uiController = attachSector2dUi(opts.uiMount, handle, bundleMode, inspectorEnabled);
 
   const origDispose = handle.dispose.bind(handle);
   return {

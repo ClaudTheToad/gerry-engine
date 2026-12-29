@@ -135,6 +135,33 @@ function splitPrimitiveByGroups(
   }
 }
 
+function toFloat32Attribute(
+  attr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute,
+  itemSize: 2 | 3 | 4,
+): THREE.BufferAttribute {
+  if (
+    !(attr as { isInterleavedBufferAttribute?: boolean }).isInterleavedBufferAttribute &&
+    !attr.normalized &&
+    attr.itemSize === itemSize &&
+    attr.array instanceof Float32Array
+  ) {
+    return attr as THREE.BufferAttribute;
+  }
+  const count = attr.count;
+  const out = new Float32Array(count * itemSize);
+  for (let i = 0; i < count; i++) {
+    out[i * itemSize] = attr.getX(i);
+    out[i * itemSize + 1] = attr.getY(i);
+    if (itemSize >= 3) {
+      out[i * itemSize + 2] = attr.getZ(i);
+    }
+    if (itemSize === 4) {
+      out[i * itemSize + 3] = attr.getW(i);
+    }
+  }
+  return new THREE.Float32BufferAttribute(out, itemSize);
+}
+
 function normalizeGeometryForBatch(
   src: THREE.BufferGeometry,
   requireTangent: boolean,
@@ -143,18 +170,26 @@ function normalizeGeometryForBatch(
   const posAttr = src.getAttribute('position');
   const vertCount = posAttr.count;
 
-  out.setAttribute('position', posAttr);
+  out.setAttribute('position', toFloat32Attribute(posAttr, 3));
+
+  if (src.index) {
+    out.setIndex(src.index);
+  } else {
+    const idx = vertCount <= 65535 ? new Uint16Array(vertCount) : new Uint32Array(vertCount);
+    for (let i = 0; i < vertCount; i++) idx[i] = i;
+    out.setIndex(new THREE.BufferAttribute(idx, 1));
+  }
 
   const nrmAttr = src.getAttribute('normal');
   if (nrmAttr) {
-    out.setAttribute('normal', nrmAttr);
+    out.setAttribute('normal', toFloat32Attribute(nrmAttr, 3));
   } else {
     out.computeVertexNormals();
   }
 
   const uvAttr = src.getAttribute('uv');
   if (uvAttr) {
-    out.setAttribute('uv', uvAttr);
+    out.setAttribute('uv', toFloat32Attribute(uvAttr, 2));
   } else {
     out.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(vertCount * 2), 2));
   }
@@ -162,7 +197,7 @@ function normalizeGeometryForBatch(
   if (requireTangent) {
     const tanAttr = src.getAttribute('tangent');
     if (tanAttr) {
-      out.setAttribute('tangent', tanAttr);
+      out.setAttribute('tangent', toFloat32Attribute(tanAttr, 4));
     } else {
       const tan = new Float32Array(vertCount * 4);
       for (let i = 0; i < vertCount; i++) {
@@ -173,13 +208,6 @@ function normalizeGeometryForBatch(
     }
   }
 
-  if (src.index) {
-    out.setIndex(src.index);
-  } else {
-    const idx = vertCount <= 65535 ? new Uint16Array(vertCount) : new Uint32Array(vertCount);
-    for (let i = 0; i < vertCount; i++) idx[i] = i;
-    out.setIndex(new THREE.BufferAttribute(idx, 1));
-  }
   out.computeBoundingBox();
   out.computeBoundingSphere();
   return out;

@@ -27,6 +27,16 @@ pub const MAX_SPATIAL_VOICES: usize = 64;
 pub const ACOUSTIC_APERTURE_RADIUS_M: f32 = 1.45;
 /// Hard ceiling on QBVH acoustic rays cast in any single 60 Hz simulation tick (`200`).
 pub const MAX_ACOUSTIC_RAYS_PER_TICK: u32 = 200;
+/// Fixed inline ring capacity for latest acoustic probe debug-draw rays (`0` heap alloc).
+pub const MAX_VIS_RAYS: usize = 64;
+
+/// Cached acoustic occlusion probe ray segment for `DEBUG_MASK_NOISE` visualization.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct AcousticVisRay {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub hit: bool,
+}
 
 /// Built-in procedural audio bank asset IDs matching `gerry-audio-dsp`'s resident bank:
 /// `0=RifleShot, 1=RicochetImpact, 2=FootstepConcrete, 3=Explosion, 4=CriticalPing, 6=CombatMusicStem, 7=DecorrelatedWindAmbience`.
@@ -138,6 +148,15 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
     listener_pos: Vec3,
     emitter_pos: Vec3,
 ) -> AcousticProbeResult {
+    probe_5ray_cross_aperture_inner(physics, listener_pos, emitter_pos, |_, _, _| {})
+}
+
+fn probe_5ray_cross_aperture_inner<B: PhysicsBackend, F: FnMut([f32; 3], [f32; 3], bool)>(
+    physics: &B,
+    listener_pos: Vec3,
+    emitter_pos: Vec3,
+    mut on_ray: F,
+) -> AcousticProbeResult {
     let ground_axes = physics.ground_axes();
     let is_xy = ground_axes == [0, 1];
 
@@ -172,6 +191,28 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
         ray_len,
         true,
     );
+    let c_start = if is_xy {
+        [start_center.x, start_center.y, 0.0]
+    } else {
+        start_center.to_array()
+    };
+    if let Some(ch) = center_hit {
+        let end_v = start_center + dir * ch.toi.clamp(0.0, ray_len);
+        let c_end = if is_xy {
+            [end_v.x, end_v.y, 0.0]
+        } else {
+            end_v.to_array()
+        };
+        on_ray(c_start, c_end, true);
+    } else {
+        let end_v = start_center + dir * ray_len;
+        let c_end = if is_xy {
+            [end_v.x, end_v.y, 0.0]
+        } else {
+            end_v.to_array()
+        };
+        on_ray(c_start, c_end, false);
+    }
 
     let mut lateral_hits = 0u32;
     let mut enclosure_wall_hits = 0u32;
@@ -195,13 +236,18 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
                 false,
             );
             rays_cast += casts;
+            let r_start = [r_orig.x, r_orig.y, 0.0];
             if let Some(hit) = hit_opt {
                 if center_not_embedded
                     && hit.toi <= 1.0e-4
                     && center_hit.is_none_or(|ch| ch.leaf_id != hit.leaf_id)
                 {
+                    let end_v = r_orig + dir * ray_len;
+                    on_ray(r_start, [end_v.x, end_v.y, 0.0], false);
                     continue;
                 }
+                let end_v = r_orig + dir * hit.toi.clamp(0.0, ray_len);
+                on_ray(r_start, [end_v.x, end_v.y, 0.0], true);
                 lateral_hits += 1;
                 if hit.absorption > max_absorption {
                     max_absorption = hit.absorption;
@@ -209,6 +255,9 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
                 if hit.is_enclosure_wall {
                     enclosure_wall_hits += 1;
                 }
+            } else {
+                let end_v = r_orig + dir * ray_len;
+                on_ray(r_start, [end_v.x, end_v.y, 0.0], false);
             }
         }
         (
@@ -254,8 +303,18 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
                     && hit.toi <= 1.0e-4
                     && center_hit.is_none_or(|ch| ch.leaf_id != hit.leaf_id)
                 {
+                    on_ray(
+                        r_orig.to_array(),
+                        (r_orig + r_dir * r_len).to_array(),
+                        false,
+                    );
                     continue;
                 }
+                on_ray(
+                    r_orig.to_array(),
+                    (r_orig + r_dir * hit.toi.clamp(0.0, r_len)).to_array(),
+                    true,
+                );
                 lateral_hits += 1;
                 if hit.absorption > max_absorption {
                     max_absorption = hit.absorption;
@@ -263,6 +322,12 @@ pub fn probe_5ray_cross_aperture<B: PhysicsBackend>(
                 if hit.is_enclosure_wall {
                     enclosure_wall_hits += 1;
                 }
+            } else {
+                on_ray(
+                    r_orig.to_array(),
+                    (r_orig + r_dir * r_len).to_array(),
+                    false,
+                );
             }
         }
         (
@@ -311,6 +376,9 @@ pub struct AcousticScheduler {
     /// Reserved `[base, base+1]` slot pair written with `SET_LISTENER_POS` + `SET_LISTENER_ROT`
     /// so listener pose always precedes tick-emitted `PLAY_VOICE`/`STOP_VOICE` packets.
     listener_slot_base: Option<usize>,
+    vis_rays: [AcousticVisRay; MAX_VIS_RAYS],
+    vis_ray_head: usize,
+    vis_ray_len: usize,
 }
 
 impl Default for AcousticScheduler {
@@ -337,6 +405,9 @@ impl AcousticScheduler {
             one_shot_rover: 24,
             ray_rover: 0,
             listener_slot_base: None,
+            vis_rays: [AcousticVisRay::default(); MAX_VIS_RAYS],
+            vis_ray_head: 0,
+            vis_ray_len: 0,
         }
     }
 
@@ -351,11 +422,49 @@ impl AcousticScheduler {
         self.one_shot_rover = 24;
         self.ray_rover = 0;
         self.listener_slot_base = None;
+        self.vis_rays.fill(AcousticVisRay::default());
+        self.vis_ray_head = 0;
+        self.vis_ray_len = 0;
+    }
+
+    #[inline]
+    fn push_vis_ray(&mut self, start: [f32; 3], end: [f32; 3], hit: bool) {
+        self.vis_rays[self.vis_ray_head] = AcousticVisRay { start, end, hit };
+        self.vis_ray_head = (self.vis_ray_head + 1) % MAX_VIS_RAYS;
+        if self.vis_ray_len < MAX_VIS_RAYS {
+            self.vis_ray_len += 1;
+        }
+    }
+
+    /// Number of cached acoustic probe rays currently stored (`<= MAX_VIS_RAYS`).
+    #[inline]
+    pub const fn vis_ray_count(&self) -> usize {
+        self.vis_ray_len
+    }
+
+    /// Iterates over the cached acoustic probe rays in chronological ring order (`<= MAX_VIS_RAYS`).
+    #[inline]
+    pub fn for_each_vis_ray<F: FnMut(AcousticVisRay)>(&self, mut f: F) {
+        let len = self.vis_ray_len.min(MAX_VIS_RAYS);
+        if len == 0 {
+            return;
+        }
+        let start = if len < MAX_VIS_RAYS {
+            0
+        } else {
+            self.vis_ray_head % MAX_VIS_RAYS
+        };
+        for i in 0..len {
+            let idx = (start + i) % MAX_VIS_RAYS;
+            f(self.vis_rays[idx]);
+        }
     }
 
     /// Marks all active voices dirty and requests immediate re-evaluation on the next acoustic tick
     /// within the 200-ray/tick budget (e.g. after a scene door toggle).
     pub fn mark_all_dirty(&mut self) {
+        self.vis_ray_head = 0;
+        self.vis_ray_len = 0;
         for s in &mut self.slots {
             if s.active {
                 s.dirty_spatial = true;
@@ -587,7 +696,12 @@ impl AcousticScheduler {
         outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
     ) {
         let phase = self.select_wright_optimal_phase(frequency);
-        let probe = probe_5ray_cross_aperture(physics, listener_pos, Vec3::from_array(pos));
+        let probe = probe_5ray_cross_aperture_inner(
+            physics,
+            listener_pos,
+            Vec3::from_array(pos),
+            |s, e, hit| self.push_vis_ray(s, e, hit),
+        );
 
         let obs_u16 = quantize_unorm16(probe.obstruction);
         let occ_u16 = quantize_unorm16(probe.occlusion);
@@ -710,7 +824,12 @@ impl AcousticScheduler {
         let looping = duration_ticks == 0;
         let frequency = if priority_tier >= 4 { 1 } else { 2 };
         let phase = self.select_wright_optimal_phase(frequency);
-        let probe = probe_5ray_cross_aperture(physics, listener_pos, Vec3::from_array(pos));
+        let probe = probe_5ray_cross_aperture_inner(
+            physics,
+            listener_pos,
+            Vec3::from_array(pos),
+            |s, e, hit| self.push_vis_ray(s, e, hit),
+        );
 
         let obs_u16 = quantize_unorm16(probe.obstruction);
         let occ_u16 = quantize_unorm16(probe.occlusion);
@@ -796,6 +915,10 @@ impl AcousticScheduler {
                 });
                 stopped = true;
             }
+        }
+        if stopped && self.active_voice_count() == 0 {
+            self.vis_ray_head = 0;
+            self.vis_ray_len = 0;
         }
         stopped
     }
@@ -939,7 +1062,7 @@ impl AcousticScheduler {
                     break 'budget;
                 }
                 let idx = (start + offset) % MAX_SPATIAL_VOICES;
-                let slot = &self.slots[idx];
+                let slot = self.slots[idx];
                 if !slot.active || slot.priority_tier.min(5) != tier {
                     continue;
                 }
@@ -947,7 +1070,12 @@ impl AcousticScheduler {
                 let phase = (slot.phase as u32) % freq;
                 if slot.force_reprobe || (tick % freq) == phase {
                     let emitter_vec = Vec3::from_array(slot.world_pos);
-                    let probe = probe_5ray_cross_aperture(physics, listener_pos, emitter_vec);
+                    let probe = probe_5ray_cross_aperture_inner(
+                        physics,
+                        listener_pos,
+                        emitter_vec,
+                        |s, e, hit| self.push_vis_ray(s, e, hit),
+                    );
                     rays_used += probe.rays_cast;
                     self.slots[idx].cached_obstruction = quantize_unorm16(probe.obstruction);
                     self.slots[idx].cached_occlusion = quantize_unorm16(probe.occlusion);
@@ -956,6 +1084,10 @@ impl AcousticScheduler {
                     self.slots[idx].force_reprobe = false;
                 }
             }
+        }
+        if self.active_voice_count() == 0 {
+            self.vis_ray_head = 0;
+            self.vis_ray_len = 0;
         }
         self.ray_rover = (start + 1) % MAX_SPATIAL_VOICES;
         self.last_tick_rays_cast = rays_used;

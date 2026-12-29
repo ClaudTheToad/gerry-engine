@@ -46,8 +46,10 @@ import type {
   GerrySceneV1,
   SceneCameraSpec,
   SceneCameraWaypoint,
+  SceneDynamicLightSpec,
   SceneEntitySpec,
   SceneFacade,
+  SceneProjectedDecalSpec,
   ShapeId,
   ShapeSpec,
   SoundId,
@@ -133,6 +135,50 @@ export function computeLookAtQuaternion(
     qw /= qLen;
   }
   return [qx, qy, qz, qw];
+}
+
+function convertSceneLights(
+  lights: readonly SceneDynamicLightSpec[],
+): DynamicLightDesc[] {
+  return lights.map((l) => ({
+    type: l.type,
+    position: l.position,
+    color: normalizeColorTupleOrHex(l.color),
+    intensity: l.intensity,
+    radius: l.radius,
+    direction: l.direction,
+    angle: l.angle,
+    penumbra: l.penumbra,
+    innerCos: l.innerCos,
+    outerCos: l.outerCos,
+    ...(l.castShadow !== undefined ? { castShadow: l.castShadow } : {}),
+    ...(l.shadowResolution !== undefined
+      ? { shadowResolution: l.shadowResolution }
+      : {}),
+    ...(l.shadowBias !== undefined ? { shadowBias: l.shadowBias } : {}),
+    ...(l.shadowNormalBias !== undefined
+      ? { shadowNormalBias: l.shadowNormalBias }
+      : {}),
+  }));
+}
+
+function convertSceneDecals(
+  decals: readonly SceneProjectedDecalSpec[],
+): ProjectedDecalDesc[] {
+  return decals.map((d) => ({
+    position: d.position,
+    rotationQuat: d.rotationQuat,
+    halfExtents: d.halfExtents,
+    atlasRect: d.atlasRect,
+    tint: d.tint !== undefined ? normalizeColorTupleOrHex(d.tint) : undefined,
+    opacity: d.opacity,
+    roughness: d.roughness,
+    metalness: d.metalness,
+    normalStrength: d.normalStrength,
+    blendAlbedo: d.blendAlbedo,
+    blendNormal: d.blendNormal,
+    blendOrm: d.blendOrm,
+  }));
 }
 
 function normalizeColorTupleOrHex(
@@ -225,6 +271,8 @@ export class GameplayScene implements SceneFacade {
   private committedBundleDigest: string | null = null;
   private precommittedBootGcol = false;
   private precommittedBootSceneUrl: string | null = null;
+  private pendingLights: readonly SceneDynamicLightSpec[] | null = null;
+  private pendingDecals: readonly SceneProjectedDecalSpec[] | null = null;
 
   constructor(deps: GameplaySceneDeps) {
     this.deps = deps;
@@ -232,6 +280,42 @@ export class GameplayScene implements SceneFacade {
 
   public bindContext(ctx: EngineGameHostContext | null): void {
     this.hostCtx = ctx;
+    if (ctx?.renderer) {
+      if (
+        this.pendingLights &&
+        typeof ctx.renderer.setDynamicLights === 'function'
+      ) {
+        ctx.renderer.setDynamicLights(convertSceneLights(this.pendingLights));
+        this.pendingLights = null;
+      }
+      if (
+        this.pendingDecals &&
+        typeof ctx.renderer.setProjectedDecals === 'function'
+      ) {
+        ctx.renderer.setProjectedDecals(convertSceneDecals(this.pendingDecals));
+        this.pendingDecals = null;
+      }
+    }
+  }
+
+  public setLights(lights: readonly SceneDynamicLightSpec[]): void {
+    const renderer = this.hostCtx?.renderer;
+    if (renderer && typeof renderer.setDynamicLights === 'function') {
+      this.pendingLights = null;
+      renderer.setDynamicLights(convertSceneLights(lights));
+    } else {
+      this.pendingLights = [...lights];
+    }
+  }
+
+  public setDecals(decals: readonly SceneProjectedDecalSpec[]): void {
+    const renderer = this.hostCtx?.renderer;
+    if (renderer && typeof renderer.setProjectedDecals === 'function') {
+      this.pendingDecals = null;
+      renderer.setProjectedDecals(convertSceneDecals(decals));
+    } else {
+      this.pendingDecals = [...decals];
+    }
   }
 
   public setBundleEntries(
@@ -559,7 +643,7 @@ export class GameplayScene implements SceneFacade {
       await applySceneEnvironment(ctx, scene.environment, baseUrl, activeBundle);
     }
 
-    // 4. Static World Chunks
+    // 4. Static World Chunks (load LOD & chunk assets concurrently, register handles deterministically)
     if (
       scene.staticChunks &&
       ctx?.renderer &&
@@ -574,62 +658,74 @@ export class GameplayScene implements SceneFacade {
           trackMaterialSlots?: (obj: unknown) => number;
         };
       }).streamer;
-      for (let i = 0; i < scene.staticChunks.length; i++) {
-        const chunk = scene.staticChunks[i]!;
-        const chunkId = chunk.id ?? `scene_chunk_${i}`;
-        const rawPrimary = chunk.url ?? chunk.lodUrls?.[0];
-        if (!rawPrimary) continue;
-        const chunkUrl = resolveAssetUrl(rawPrimary, baseUrl);
-        if (chunk.lodUrls && chunk.lodUrls.length > 0) {
-          const resolvedLods = chunk.lodUrls.map((u) => resolveAssetUrl(u, baseUrl));
-          this.chunkLodUrls.set(chunkId, resolvedLods);
-          if (streamer) {
-            for (let li = 0; li < chunk.lodUrls.length; li++) {
-              const rawLod = chunk.lodUrls[li]!;
-              const lodUrl = resolvedLods[li]!;
-              if (lodUrl === chunkUrl) continue;
-              const canLoadBundledLod =
-                (activeBundle?.has(rawLod) || activeBundle?.has(lodUrl)) &&
-                (typeof streamer.parseGltf === 'function' ||
-                  typeof streamer.loadGltfFromBuffer === 'function');
-              if (canLoadBundledLod || typeof streamer.loadGltf === 'function') {
-                await loadGltfAsset(ctx.renderer, lodUrl, activeBundle, undefined, rawLod);
-              }
+
+      const chunkResults = await Promise.all(
+        scene.staticChunks.map(async (chunk, i) => {
+          const chunkId = chunk.id ?? `scene_chunk_${i}`;
+          const rawPrimary = chunk.url ?? chunk.lodUrls?.[0];
+          if (!rawPrimary) return null;
+          const chunkUrl = resolveAssetUrl(rawPrimary, baseUrl);
+          if (chunk.lodUrls && chunk.lodUrls.length > 0) {
+            const resolvedLods = chunk.lodUrls.map((u) => resolveAssetUrl(u, baseUrl));
+            this.chunkLodUrls.set(chunkId, resolvedLods);
+            if (streamer) {
+              await Promise.all(
+                chunk.lodUrls.map((rawLod, li) => {
+                  const lodUrl = resolvedLods[li]!;
+                  if (lodUrl === chunkUrl) return Promise.resolve();
+                  const canLoadBundledLod =
+                    (activeBundle?.has(rawLod) || activeBundle?.has(lodUrl)) &&
+                    (typeof streamer.parseGltf === 'function' ||
+                      typeof streamer.loadGltfFromBuffer === 'function');
+                  if (canLoadBundledLod || typeof streamer.loadGltf === 'function') {
+                    return loadGltfAsset(ctx.renderer, lodUrl, activeBundle, undefined, rawLod);
+                  }
+                  return Promise.resolve();
+                }),
+              );
             }
           }
-        }
-        const chunkOpts = {
-          chunkId,
-          castShadow: chunk.castShadow,
-          receiveShadow: chunk.receiveShadow,
-          excludeNodes: chunk.excludeNodes,
-          excludePrefixes: chunk.excludePrefixes,
-          dynamicNodes: chunk.dynamicNodes,
-          dynamicPrefixes: chunk.dynamicPrefixes,
-          animations: chunk.animations,
-        };
-        const canParseBundledChunk =
-          activeBundle !== null &&
-          (activeBundle.has(rawPrimary) || activeBundle.has(chunkUrl)) &&
-          typeof ctx.renderer.addStaticWorldChunk === 'function' &&
-          (typeof streamer?.loadGltfFromBuffer === 'function' ||
-            typeof streamer?.parseGltf === 'function');
-        const handle = canParseBundledChunk
+          const chunkOpts = {
+            chunkId,
+            castShadow: chunk.castShadow,
+            receiveShadow: chunk.receiveShadow,
+            excludeNodes: chunk.excludeNodes,
+            excludePrefixes: chunk.excludePrefixes,
+            dynamicNodes: chunk.dynamicNodes,
+            dynamicPrefixes: chunk.dynamicPrefixes,
+            animations: chunk.animations,
+          };
+          const canParseBundledChunk =
+            activeBundle !== null &&
+            (activeBundle.has(rawPrimary) || activeBundle.has(chunkUrl)) &&
+            typeof ctx.renderer.addStaticWorldChunk === 'function' &&
+            (typeof streamer?.loadGltfFromBuffer === 'function' ||
+              typeof streamer?.parseGltf === 'function');
+          if (canParseBundledChunk) {
+            const gltf = await loadGltfAsset(
+              ctx.renderer,
+              chunkUrl,
+              activeBundle,
+              undefined,
+              rawPrimary,
+            );
+            return { chunk, gltf, chunkOpts, bundled: true as const };
+          }
+          const resolvedHandle = await ctx.renderer.loadStaticWorldChunk(chunkUrl, chunkOpts);
+          return { chunk, resolvedHandle, bundled: false as const };
+        }),
+      );
+
+      for (const item of chunkResults) {
+        if (!item) continue;
+        const resolvedHandle = item.bundled
           ? (() => {
-              return loadGltfAsset(
-                ctx.renderer,
-                chunkUrl,
-                activeBundle,
-                undefined,
-                rawPrimary,
-              ).then((gltf) => {
-                const h = ctx.renderer.addStaticWorldChunk(gltf as never, chunkOpts);
-                streamer?.trackMaterialSlots?.(h.group);
-                return h;
-              });
+              const h = ctx.renderer.addStaticWorldChunk(item.gltf as never, item.chunkOpts);
+              streamer?.trackMaterialSlots?.(h.group);
+              return h;
             })()
-          : ctx.renderer.loadStaticWorldChunk(chunkUrl, chunkOpts);
-        const resolvedHandle = await handle;
+          : item.resolvedHandle;
+        const chunk = item.chunk;
         if (chunk.materialOverrides) {
           for (const mat of resolvedHandle.materials) {
             const ov = chunk.materialOverrides[mat.name];
@@ -670,27 +766,8 @@ export class GameplayScene implements SceneFacade {
 
     // 5. Clustered Dynamic Lights & Projected Decals
     if (scene.lights && ctx?.renderer && typeof ctx.renderer.setDynamicLights === 'function') {
-      const convertedLights: DynamicLightDesc[] = scene.lights.map((l) => ({
-        type: l.type,
-        position: l.position,
-        color: normalizeColorTupleOrHex(l.color),
-        intensity: l.intensity,
-        radius: l.radius,
-        direction: l.direction,
-        angle: l.angle,
-        penumbra: l.penumbra,
-        innerCos: l.innerCos,
-        outerCos: l.outerCos,
-        ...(l.castShadow !== undefined ? { castShadow: l.castShadow } : {}),
-        ...(l.shadowResolution !== undefined
-          ? { shadowResolution: l.shadowResolution }
-          : {}),
-        ...(l.shadowBias !== undefined ? { shadowBias: l.shadowBias } : {}),
-        ...(l.shadowNormalBias !== undefined
-          ? { shadowNormalBias: l.shadowNormalBias }
-          : {}),
-      }));
-      ctx.renderer.setDynamicLights(convertedLights);
+      this.pendingLights = null;
+      ctx.renderer.setDynamicLights(convertSceneLights(scene.lights));
     }
 
     if (scene.decals && ctx?.renderer) {
@@ -730,32 +807,19 @@ export class GameplayScene implements SceneFacade {
         ctx.renderer.registerDecalAtlas({ albedoMap, normalMap, ormMap });
       }
       if (decalItems.length > 0 && typeof ctx.renderer.setProjectedDecals === 'function') {
-        const mappedDecals: ProjectedDecalDesc[] = decalItems.map((d) => ({
-          position: d.position,
-          rotationQuat: d.rotationQuat,
-          halfExtents: d.halfExtents,
-          atlasRect: d.atlasRect,
-          tint: d.tint !== undefined ? normalizeColorTupleOrHex(d.tint) : undefined,
-          opacity: d.opacity,
-          roughness: d.roughness,
-          metalness: d.metalness,
-          normalStrength: d.normalStrength,
-          blendAlbedo: d.blendAlbedo,
-          blendNormal: d.blendNormal,
-          blendOrm: d.blendOrm,
-        }));
-        ctx.renderer.setProjectedDecals(mappedDecals);
+        this.pendingDecals = null;
+        ctx.renderer.setProjectedDecals(convertSceneDecals(decalItems as readonly SceneProjectedDecalSpec[]));
       }
     }
 
-    // 6. Scene Assets (shapes, VAT, heroes, sounds)
+    // 6. Scene Assets (shapes, VAT, heroes, sounds) — parallelize independent stages cleanly
     const sceneSoundIds: Record<string, number> = {};
     let nextSceneShapeId = Object.keys(this.deps.shapeIds).length;
     let nextSceneSoundId = 8 + Object.keys(this.deps.soundIds).length;
 
     if (scene.assets) {
+      const extraShapes: Array<{ key: string; id: number; spec: ShapeSpec }> = [];
       if (scene.assets.shapes && ctx) {
-        const extraShapes: Array<{ key: string; id: number; spec: ShapeSpec }> = [];
         for (const [k, spec] of Object.entries(scene.assets.shapes)) {
           let id = this.deps.shapeIds[k] as number | undefined;
           if (id === undefined) {
@@ -764,9 +828,9 @@ export class GameplayScene implements SceneFacade {
           }
           extraShapes.push({ key: k, id, spec });
         }
-        await registerManifestAssets(ctx, extraShapes, baseUrl, this.deps.disposables, activeBundle);
       }
 
+      const vatItems: Array<{ spec: (typeof scene.assets.vatArchetypes extends ReadonlyArray<infer V> ? V : never); fallback: number }> = [];
       if (scene.assets.vatArchetypes && ctx) {
         const vats = Array.isArray(scene.assets.vatArchetypes)
           ? scene.assets.vatArchetypes
@@ -788,25 +852,16 @@ export class GameplayScene implements SceneFacade {
                 }
               : v;
           const fallback = shapeId ?? nextSceneShapeId++;
-          await registerSceneVatArchetype(
-            ctx,
-            resolvedSpec,
-            fallback,
-            baseUrl,
-            this.deps.disposables,
-            activeBundle,
-          );
+          vatItems.push({ spec: resolvedSpec as never, fallback });
         }
       }
 
-      if (scene.assets.heroArchetypes && ctx) {
-        const heroes = Array.isArray(scene.assets.heroArchetypes)
-          ? scene.assets.heroArchetypes
-          : Object.values(scene.assets.heroArchetypes);
-        for (const h of heroes) {
-          await registerSceneHeroArchetype(ctx, h, baseUrl, activeBundle);
-        }
-      }
+      const heroes =
+        scene.assets.heroArchetypes && ctx
+          ? Array.isArray(scene.assets.heroArchetypes)
+            ? scene.assets.heroArchetypes
+            : Object.values(scene.assets.heroArchetypes)
+          : [];
 
       const soundsToUpload: Record<string, SoundSource> = {};
       if (scene.assets.sounds) {
@@ -854,8 +909,27 @@ export class GameplayScene implements SceneFacade {
           }
         }
       }
+
       if (ctx) {
-        await uploadSoundManifestEntries(ctx, soundsToUpload, sceneSoundIds, baseUrl, activeBundle);
+        await Promise.all([
+          extraShapes.length > 0
+            ? registerManifestAssets(ctx, extraShapes, baseUrl, this.deps.disposables, activeBundle)
+            : Promise.resolve(),
+          ...vatItems.map((item) =>
+            registerSceneVatArchetype(
+              ctx,
+              item.spec,
+              item.fallback,
+              baseUrl,
+              this.deps.disposables,
+              activeBundle,
+            ),
+          ),
+          ...heroes.map((h) => registerSceneHeroArchetype(ctx, h, baseUrl, activeBundle)),
+          Object.keys(soundsToUpload).length > 0
+            ? uploadSoundManifestEntries(ctx, soundsToUpload, sceneSoundIds, baseUrl, activeBundle)
+            : Promise.resolve(),
+        ]);
       }
     }
 
@@ -979,7 +1053,13 @@ export class GameplayScene implements SceneFacade {
                 ? this.deps.audio.builtin.explosion
                 : ref === 'builtin:ping'
                   ? this.deps.audio.builtin.ping
-                  : undefined)
+                  : ref === 'builtin:dialogue'
+                    ? this.deps.audio.builtin.dialogue
+                    : ref === 'builtin:music'
+                      ? this.deps.audio.builtin.music
+                      : ref === 'builtin:ambience'
+                        ? this.deps.audio.builtin.ambience
+                        : undefined)
       );
     };
 

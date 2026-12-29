@@ -12,18 +12,25 @@ npx create-gerry-game my-game --yes --pm pnpm --mode 3d
 
 ```text
 my-game/
-├── package.json              # @gerry-engine/* pins, predev/prebuild "gerry wasm ensure"
+├── index.html                # Canvas & UI root + boot styling
+├── package.json              # @gerry-engine/* pins, predev/prebuild/pretest:e2e "gerry wasm ensure"
 ├── gerry.lock.json           # Trust anchor: SHA-256 + byte lengths + signer workflow
 ├── gerry.config.json         # Optional wasm.dir / wasm.cacheDir / strict overrides
-├── vite.config.ts            # Uses gerryEngine() & createBasisEsmShimPlugin()
+├── vite.config.ts            # Uses gerryEngine({ sceneBundlesDir? }) & createBasisEsmShimPlugin()
+├── tsconfig.json
+├── playwright.config.ts
+├── LICENSE-APACHE
+├── LICENSE-MIT
 ├── public/
 │   ├── _headers              # COOP/COEP/CORP + strict CSP + isolated Basis worker CSP
 │   ├── favicon.svg
 │   └── manifest.webmanifest
 ├── src/
-│   ├── game.ts               # defineGame() quickstart (sim thread)
-│   ├── game.worker.ts        # hostGameWorker(game)
-│   └── main.ts               # createGame() bootstrap
+│   ├── game.ts               # defineGame() quickstart (sim thread; 3D or 2D template)
+│   ├── game.worker.ts        # hostGameWorker(() => import('./game'))
+│   ├── main.ts               # Lazy createGame() bootstrap (keeps Mode A entry small)
+│   ├── styles.css
+│   └── vite-env.d.ts
 ├── e2e/smoke.spec.ts         # Playwright boot & Wasm 200 verification
 └── .github/workflows/ci.yml  # Strict verification + build CI
 ```
@@ -45,8 +52,8 @@ my-game/
 - **Sigstore provenance**: `gerry wasm verify --attestation` (and `GERRY_STRICT=1` / `CI=true`) executes:
   ```bash
   gh attestation verify <file> \
-    --repo alexandrecoutu82-source/gerry-engine \
-    --signer-workflow alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml \
+    --repo ClaudTheToad/gerry-engine \
+    --signer-workflow ClaudTheToad/gerry-engine/.github/workflows/release.yml \
     --source-ref refs/tags/<tag> \
     --deny-self-hosted-runners \
     --bundle attestation.sigstore.json
@@ -56,7 +63,8 @@ my-game/
   - `GERRY_OFFLINE=1`: Fails fast on remote cache misses (exit code `3`) with remediation instructions, while still permitting verified local-directory mirrors.
   - `GERRY_STRICT=1`: Enforces mandatory Sigstore attestation verification.
 
-### Diagnostics & Upgrades
+### Diagnostics, Scenes & Upgrades
 
-- `gerry doctor`: Checks Node.js engine compatibility (`^22.22.2 || ^24.15.0 || >=26.0.0`), `public/_headers` COOP/COEP + CSP isolation, `gerry.lock.json` vs `package.json` parity, and instantiates cached `.wasm` binaries to verify `sim_abi_version()` / `dsp_abi_version()`.
+- `gerry doctor [--url <http://...>] [--bundle <distDir>] [--max-entry-bytes <N>]`: Checks Node.js engine compatibility (`^22.22.2 || ^24.15.0 || >=26.0.0`), `public/_headers` COOP/COEP + CSP isolation, `gerry.lock.json` vs `package.json` parity, instantiates cached `.wasm` binaries to verify `sim_abi_version()` / `dsp_abi_version()`, and (with `--bundle dist`) audits the Mode A eager startup JS graph (`<= 160 KiB` default limit and zero eager `three` imports).
+- `gerry cook scene <level.gscene.json> [--bundle [<out.gscnb>]]` / `gerry cook bundle <level.gscene.json> --out public/scenes/level.gscnb`: Validates `gerry.scene/1` manifests and packs single-fetch binary `.gscnb` containers (`gerry.gscene.bin/1`).
 - `gerry upgrade [--to X.Y.Z]`: Updates `@gerry-engine/*` pins in `package.json` and `gerry.lock.json` in lockstep, refusing unsafe cross-minor downgrades unless `--force` is supplied.

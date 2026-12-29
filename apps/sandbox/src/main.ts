@@ -19,6 +19,51 @@ async function runSandboxAudioGate04(
   return runBrowserAudioWorkletGate04(wasmUrl, options);
 }
 
+function hideBootCurtain(): void {
+  const curtain = document.getElementById('ge-boot-curtain');
+  if (!curtain) return;
+  curtain.setAttribute('data-ready', 'true');
+  curtain.setAttribute('aria-hidden', 'true');
+}
+
+function mountInspectorCompanion(): void {
+  hideBootCurtain();
+  const root = document.getElementById('ui-layer') ?? document.body;
+  const shell = document.createElement('section');
+  shell.id = 'ge-inspector-companion';
+  shell.className = 'ge-companion-shell';
+
+  const title = document.createElement('h1');
+  title.className = 'ge-foundry-title';
+  title.textContent = 'GERRY ENGINE — LIVE INSPECTOR COMPANION';
+
+  const status = document.createElement('p');
+  status.className = 'ge-inspector-telemetry';
+  status.textContent = 'Listening on BroadcastChannel("gerry-inspector")…';
+
+  const pre = document.createElement('pre');
+  pre.className = 'ge-companion-pre';
+  pre.textContent = 'Waiting for snapshot from main viewport tab…';
+
+  shell.append(title, status, pre);
+  root.appendChild(shell);
+
+  if (typeof BroadcastChannel !== 'function') {
+    status.textContent = 'BroadcastChannel is unavailable in this browser context.';
+    return;
+  }
+
+  const channel = new BroadcastChannel('gerry-inspector');
+  channel.onmessage = (ev: MessageEvent<unknown>) => {
+    const data = ev.data as { type?: string; snapshot?: Record<string, unknown> } | null;
+    if (!data || data.type !== 'INSPECTOR_SNAPSHOT' || !data.snapshot) return;
+    status.textContent = `Updated ${new Date().toLocaleTimeString()} · ${String(data.snapshot.hostMode ?? '')} · ${String(data.snapshot.backend ?? '').toUpperCase()}`;
+    pre.textContent = JSON.stringify(data.snapshot, null, 2);
+  };
+  channel.postMessage({ type: 'INSPECTOR_GET_SNAPSHOT' });
+  window.addEventListener('pagehide', () => channel.close(), { once: true });
+}
+
 let primaryErrorMessage: string | null = null;
 let additionalErrorCount = 0;
 
@@ -103,7 +148,7 @@ async function startSandbox(): Promise<GameHandle> {
 
   const dim2 = new URLSearchParams(window.location.search).get('dim') === '2';
   const [{ parseEngineUrlFlags, resolveWasmBaseUrl }, showcaseMod] = await Promise.all([
-    import('@gerry-engine/runtime'),
+    import('@gerry-engine/runtime/flags'),
     dim2 ? import('./showcase/sector2d') : import('./showcase/foundry'),
   ]);
   const flags = parseEngineUrlFlags(window.location.search);
@@ -128,6 +173,8 @@ async function startSandbox(): Promise<GameHandle> {
   });
 
   window.__ENGINE__ = handle;
+  hideBootCurtain();
+
   let disposedOnPageHide = false;
   window.addEventListener(
     'pagehide',
@@ -145,10 +192,18 @@ async function startSandbox(): Promise<GameHandle> {
   return handle;
 }
 
-const noBootRaw = new URLSearchParams(window.location.search).get('noBoot');
+const searchParams = new URLSearchParams(window.location.search);
+const noBootRaw = searchParams.get('noBoot');
 const noBoot = noBootRaw === '1' || noBootRaw === 'true';
-if (!noBoot) {
+const companionMode = searchParams.get('companion') === '1';
+
+if (companionMode) {
+  mountInspectorCompanion();
+} else if (noBoot) {
+  hideBootCurtain();
+} else {
   window.__ENGINE_READY__ = startSandbox().catch((err) => {
+    hideBootCurtain();
     const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
     window.__ENGINE_BOOT_ERROR__ = msg;
     showRuntimeErrorBanner(err instanceof Error ? err.message : String(err));

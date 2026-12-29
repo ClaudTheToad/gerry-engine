@@ -102,6 +102,11 @@ jobs:
       - name: Build Gerry Engine sandbox (@gerry-engine/sandbox) with GitHub Pages base path
         run: pnpm --filter @gerry-engine/sandbox build
 
+      - name: Strip unsupported GitHub Pages _headers and source-only asset files
+        run: |
+          set -euo pipefail
+          rm -f apps/sandbox/dist/_headers apps/sandbox/dist/assets/*.gcol.json apps/sandbox/dist/assets/sector-2d.tmj
+
       - name: Verify sandbox dist/wasm artifacts & Pages base-path asset links
         run: |
           set -euo pipefail
@@ -112,7 +117,12 @@ jobs:
           test -f apps/sandbox/dist/assets/sector-2d.gscnb
           test -f apps/sandbox/dist/assets/sector-2d.gscene.json
           test -f apps/sandbox/dist/assets/sector-2d.gcol
-          test -f apps/sandbox/dist/assets/sector-2d.tmj
+          test ! -e apps/sandbox/dist/_headers
+          test ! -e apps/sandbox/dist/assets/sector-2d.tmj
+          if compgen -G "apps/sandbox/dist/assets/*.gcol.json" >/dev/null; then
+            echo "Unexpected *.gcol.json left in GitHub Pages dist/assets" >&2
+            exit 1
+          fi
           for wasm in ${WASM_FILES}; do
             test -f "apps/sandbox/dist/wasm/${wasm}"
           done

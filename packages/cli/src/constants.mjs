@@ -1,6 +1,6 @@
-export const DEFAULT_REPO = 'alexandrecoutu82-source/gerry-engine';
+export const DEFAULT_REPO = 'ClaudTheToad/gerry-engine';
 export const DEFAULT_SIGNER_WORKFLOW =
-  'alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml';
+  'ClaudTheToad/gerry-engine/.github/workflows/release.yml';
 
 export const ALLOWED_DOWNLOAD_HOSTS = new Set([
   'github.com',

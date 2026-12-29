@@ -1,13 +1,30 @@
 import { InputAction } from '@gerry-engine/abi';
 import type { GameHandle } from '@gerry-engine/gameplay';
-import { TouchInputController } from '@gerry-engine/platform-input';
-import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime';
-import { TouchControls } from '@gerry-engine/ui-layer';
-import { attachShowcaseV04Controls } from './showcase-controls';
+import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime/flags';
+import { FOUNDRY_ACTION_BITS, FOUNDRY_UI_SLOTS } from './foundry.manifest';
+import {
+  attachShowcaseV04Controls,
+  computeTokenCycleSteps,
+  createShowcaseAudioCueController,
+  observePauseScrim,
+  pulseInputAction,
+  stepCycledInputAction,
+} from './showcase-controls';
 
 export type FoundryUiHandle = Pick<
   GameHandle,
-  'backend' | 'hostMode' | 'inputTransport' | 'uiOverlay' | 'resumeAudio' | 'setPaused' | 'inspector'
+  | 'backend'
+  | 'hostMode'
+  | 'inputTransport'
+  | 'uiOverlay'
+  | 'touchControls'
+  | 'resumeAudio'
+  | 'setPaused'
+  | 'setGtaoEnabled'
+  | 'readWorldStateHash'
+  | 'triggerDualRumble'
+  | 'setDualSenseTriggers'
+  | 'inspector'
 >;
 
 export interface FoundryUiOptions {
@@ -88,21 +105,26 @@ const FOUNDRY_CREDITS: readonly CreditEntry[] = [
     license: 'CC0 Public Domain',
     sourceUrl: 'https://polyhaven.com/',
   },
+  {
+    title: 'Procedural Spatial Audio (.gab IMA-ADPCM) & PBR Decal Atlas',
+    author: 'Gerry Engine Contributors',
+    license: 'CC0 / Apache-2.0 OR MIT',
+    sourceUrl: 'https://github.com/ClaudTheToad/gerry-engine',
+  },
 ];
 
-const INPUT_SOURCE_HUD_UI = 16;
+const TOUR_STOPS: ReadonlyArray<{ readonly idx: number; readonly label: string; readonly actionId: number }> = [
+  { idx: 0, label: '1 Arrival', actionId: FOUNDRY_ACTION_BITS.stop1 },
+  { idx: 1, label: '2 Audio', actionId: FOUNDRY_ACTION_BITS.stop2 },
+  { idx: 2, label: '3 AI/Phys', actionId: FOUNDRY_ACTION_BITS.stop3 },
+  { idx: 3, label: '4 Render', actionId: FOUNDRY_ACTION_BITS.stop4 },
+];
 
-function pulseAction(handle: FoundryUiHandle, actionId: number): void {
-  const nowUs = Math.round(performance.now() * 1000);
-  handle.inputTransport.pressAction(actionId, nowUs, INPUT_SOURCE_HUD_UI);
-  window.setTimeout(() => {
-    handle.inputTransport.releaseAction(
-      actionId,
-      Math.round(performance.now() * 1000),
-      INPUT_SOURCE_HUD_UI,
-    );
-  }, 160);
-}
+const MIX_CAPTION_LABELS: Readonly<Record<number, string>> = {
+  0: 'Audio Mix: Normal Spatial',
+  1: 'Combat Breach — Dialogue Ducking',
+  2: 'Helmet Muffle 500 Hz LPF',
+};
 
 export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiController {
   const { uiMount, handle, initialTour, mobilePreset } = opts;
@@ -116,6 +138,7 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
   panel.setAttribute('data-tour', initialTour ? 'true' : 'false');
   panel.setAttribute('data-door', 'closed');
   panel.setAttribute('data-paused', 'false');
+  panel.setAttribute('data-inspector-open', 'false');
   panel.setAttribute('data-backend', handle.backend);
   panel.setAttribute('data-mode', handle.hostMode);
 
@@ -126,11 +149,21 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
   titleEl.className = 'ge-foundry-title';
   titleEl.textContent = 'THE FOUNDRY BREACH';
 
+  const titleMeta = doc.createElement('div');
+  titleMeta.className = 'ge-foundry-title-meta';
+
   const badgeEl = doc.createElement('span');
   badgeEl.className = 'ge-foundry-badge';
   badgeEl.textContent = `${handle.backend.toUpperCase()} · ${handle.hostMode === 'worker-sab' ? 'MODE A' : 'MODE B'}`;
 
-  titleRow.append(titleEl, badgeEl);
+  titleMeta.append(badgeEl);
+  titleRow.append(titleEl, titleMeta);
+
+  const audioCue = createShowcaseAudioCueController({
+    uiMount,
+    idPrefix: 'ge-foundry',
+    handle,
+  });
 
   const statsEl = doc.createElement('p');
   statsEl.id = 'ge-foundry-stats';
@@ -144,30 +177,10 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
   breachBtn.id = 'ge-foundry-breach-btn';
   breachBtn.type = 'button';
   breachBtn.className = 'ge-foundry-btn ge-foundry-btn-primary';
-  breachBtn.textContent = 'Open Vault Breach [E]';
+  breachBtn.textContent = 'Breach [E]';
   breachBtn.addEventListener('click', () => {
-    void handle.resumeAudio();
-    pulseAction(handle, InputAction.Interact);
-  });
-
-  const modeBtn = doc.createElement('button');
-  modeBtn.id = 'ge-foundry-mode-btn';
-  modeBtn.type = 'button';
-  modeBtn.className = 'ge-foundry-btn';
-  modeBtn.textContent = initialTour ? 'Mode: Tour [Q]' : 'Mode: Free FPS [Q]';
-  modeBtn.addEventListener('click', () => {
-    void handle.resumeAudio();
-    pulseAction(handle, InputAction.Ability1);
-  });
-
-  const nextCamBtn = doc.createElement('button');
-  nextCamBtn.id = 'ge-foundry-nextcam-btn';
-  nextCamBtn.type = 'button';
-  nextCamBtn.className = 'ge-foundry-btn';
-  nextCamBtn.textContent = 'Next Angle [F]';
-  nextCamBtn.addEventListener('click', () => {
-    void handle.resumeAudio();
-    pulseAction(handle, InputAction.Ability2);
+    audioCue.unlockAudio();
+    pulseInputAction(handle, InputAction.Interact);
   });
 
   const pulseBtn = doc.createElement('button');
@@ -176,8 +189,8 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
   pulseBtn.className = 'ge-foundry-btn';
   pulseBtn.textContent = 'Shockwave [Space]';
   pulseBtn.addEventListener('click', () => {
-    void handle.resumeAudio();
-    pulseAction(handle, InputAction.PrimaryFire);
+    audioCue.unlockAudio();
+    pulseInputAction(handle, FOUNDRY_ACTION_BITS.shockwave);
   });
 
   const pauseBtn = doc.createElement('button');
@@ -193,20 +206,142 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
   creditsBtn.id = 'ge-foundry-credits-btn';
   creditsBtn.type = 'button';
   creditsBtn.className = 'ge-foundry-btn';
-  creditsBtn.textContent = 'Credits CC-BY';
+  creditsBtn.textContent = 'Credits';
 
-  btnRow.append(breachBtn, modeBtn, nextCamBtn, pulseBtn, pauseBtn, creditsBtn);
-  panel.append(titleRow, statsEl, btnRow);
+  btnRow.append(breachBtn, pulseBtn, pauseBtn, creditsBtn);
+
+  // 4-Stop Tour Quick Bar
+  const tourBar = doc.createElement('div');
+  tourBar.className = 'ge-tour-bar';
+  tourBar.setAttribute('aria-label', 'Guided Tour Stops');
+
+  const modeBtn = doc.createElement('button');
+  modeBtn.id = 'ge-foundry-mode-btn';
+  modeBtn.type = 'button';
+  modeBtn.className = 'ge-foundry-btn';
+  modeBtn.textContent = initialTour ? '▶ Tour [Q]' : 'Free FPS [Q]';
+  modeBtn.setAttribute('data-active', initialTour ? 'true' : 'false');
+  modeBtn.addEventListener('click', () => {
+    audioCue.unlockAudio();
+    pulseInputAction(handle, InputAction.Ability1);
+  });
+
+  const stopBtns: HTMLButtonElement[] = [];
+  for (const stop of TOUR_STOPS) {
+    const stopBtn = doc.createElement('button');
+    stopBtn.id = `ge-foundry-stop-${stop.idx + 1}`;
+    stopBtn.type = 'button';
+    stopBtn.className = 'ge-foundry-btn ge-foundry-btn--stop';
+    stopBtn.textContent = stop.label;
+    stopBtn.setAttribute('data-active', stop.idx === 0 && initialTour ? 'true' : 'false');
+    stopBtn.addEventListener('click', () => {
+      audioCue.unlockAudio();
+      pulseInputAction(handle, stop.actionId);
+    });
+    stopBtns.push(stopBtn);
+  }
+
+  const nextCamBtn = doc.createElement('button');
+  nextCamBtn.id = 'ge-foundry-nextcam-btn';
+  nextCamBtn.type = 'button';
+  nextCamBtn.className = 'ge-foundry-btn ge-foundry-btn--stop';
+  nextCamBtn.textContent = 'Angle [F]';
+  nextCamBtn.addEventListener('click', () => {
+    audioCue.unlockAudio();
+    pulseInputAction(handle, InputAction.Ability2);
+  });
+
+  tourBar.append(modeBtn, ...stopBtns, nextCamBtn);
+
+  panel.append(titleRow, audioCue.rowEl, statsEl, btnRow, tourBar);
+
+  let currentTokens = 3;
+  let currentMixMode = 0;
+  let gtaoActive = handle.backend === 'webgpu';
 
   const v04Controls = attachShowcaseV04Controls({
     doc,
     mode: '3d',
     handle,
-    bundleMode: opts.bundleMode ?? false,
+    bundleMode: opts.bundleMode ?? true,
     inspectorMode: opts.inspectorMode ?? opts.flags.inspector,
     panel,
     capAnchorBeforeEl: statsEl,
+    actionCallbacks: {
+      onToggleLights: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, FOUNDRY_ACTION_BITS.lightSurge);
+      },
+      onStampDecal: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, FOUNDRY_ACTION_BITS.stampDecal);
+      },
+      onDropCrane: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, FOUNDRY_ACTION_BITS.dropCrane);
+      },
+      onEjectTurret: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, FOUNDRY_ACTION_BITS.ejectTurret);
+      },
+      onRaycastFire: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, FOUNDRY_ACTION_BITS.raycastFire);
+      },
+      onDropHazard: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, FOUNDRY_ACTION_BITS.dropHazard);
+      },
+      onCycleTokens: (targetTokens) => {
+        audioCue.unlockAudio();
+        if (targetTokens === undefined) {
+          pulseInputAction(handle, FOUNDRY_ACTION_BITS.cycleTokens);
+          return;
+        }
+        const delta = computeTokenCycleSteps(currentTokens, targetTokens);
+        if (delta > 0) {
+          stepCycledInputAction(handle, FOUNDRY_ACTION_BITS.cycleTokens, delta);
+        }
+      },
+      onSetMixMode: (targetMode) => {
+        audioCue.unlockAudio();
+        const delta = ((targetMode - currentMixMode) % 3 + 3) % 3;
+        if (delta > 0) {
+          stepCycledInputAction(handle, FOUNDRY_ACTION_BITS.cycleMix, delta);
+        }
+      },
+      onAudioImpulse: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, FOUNDRY_ACTION_BITS.audioImpulse);
+        audioCue.announceCaption('Acoustic Impulse Clap — FDN Reverb Tail');
+      },
+      onAudioStress: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, FOUNDRY_ACTION_BITS.audioStress);
+        audioCue.announceCaption('80-Voice Debris Cascade (64+8 Fade Lanes)');
+      },
+      onToggleDoppler: () => {
+        audioCue.unlockAudio();
+        pulseInputAction(handle, FOUNDRY_ACTION_BITS.toggleDoppler);
+      },
+      onToggleGtao: (nextEnabled) => {
+        gtaoActive = nextEnabled;
+        audioCue.announceCaption(nextEnabled ? 'Blue-Noise GTAO: ON' : 'Blue-Noise GTAO: OFF');
+      },
+    },
   });
+
+  const onKeyO = (ev: KeyboardEvent): void => {
+    if (ev.repeat || ev.code !== 'KeyO' || handle.uiOverlay.isPaused()) return;
+    if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement) return;
+    if (handle.backend !== 'webgpu') return;
+    gtaoActive = !gtaoActive;
+    handle.setGtaoEnabled(gtaoActive);
+    handle.inspector?.setGtaoEnabled(gtaoActive);
+    v04Controls.syncLiveState({ gtaoActive });
+    audioCue.announceCaption(gtaoActive ? 'Blue-Noise GTAO: ON' : 'Blue-Noise GTAO: OFF');
+  };
+  doc.addEventListener('keydown', onKeyO);
 
   uiMount.appendChild(panel);
 
@@ -275,55 +410,128 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
     if (ev.target === creditsScrim) setCreditsOpen(false);
   });
 
-  // Mobile TouchControls overlay (`>= 48px` hit targets) when mobile preset / touch device
+  // Mobile TouchControls via `handle.touchControls` (never mutate DOM attribute directly)
   const coarsePointer =
     typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
   const showTouch = mobilePreset || coarsePointer;
-  const existingTouchEl = uiMount.querySelector<HTMLElement>('.ge-touch-controls');
-  let touchController: TouchInputController | null = null;
-  let touchControls: TouchControls | null = null;
+  handle.touchControls.setVisible(showTouch);
 
-  if (showTouch) {
-    if (existingTouchEl) {
-      existingTouchEl.setAttribute('data-visible', 'true');
-    } else {
-      touchController = new TouchInputController({
-        transport: handle.inputTransport,
-        onPauseToggleRequested: () => {
-          handle.setPaused(!handle.uiOverlay.isPaused());
-        },
-      });
-      touchControls = new TouchControls({
-        mountNode: uiMount,
-        controller: touchController,
-        initialVisible: true,
-      });
+  const customizeTouchBtn = (
+    trigger: 'Interact' | 'Ability1' | 'Ability2' | 'PrimaryFire',
+    label: string,
+    ariaLabel: string,
+  ): HTMLButtonElement | undefined => {
+    const btn = handle.touchControls.getTriggerButton(trigger);
+    if (btn) {
+      btn.textContent = label;
+      btn.setAttribute('aria-label', ariaLabel);
     }
-  }
+    return btn;
+  };
+  customizeTouchBtn('Interact', 'Breach', 'Open Vault Breach');
+  customizeTouchBtn('Ability1', 'Mode', 'Toggle Tour or Free FPS');
+  customizeTouchBtn('Ability2', 'Angle', 'Next Camera Angle');
+  const fireTouchBtn = customizeTouchBtn('PrimaryFire', 'Shockwave', 'Trigger Shockwave');
+  const onTouchShockwave = (): void => {
+    audioCue.unlockAudio();
+    pulseInputAction(handle, FOUNDRY_ACTION_BITS.shockwave);
+  };
+  fireTouchBtn?.addEventListener('pointerdown', onTouchShockwave);
+
+  const stopPauseObserver = observePauseScrim(uiMount, panel);
 
   let lastSummaryKey = '';
-  const pauseScrimEl = uiMount.querySelector<HTMLElement>('.ge-pause-scrim');
-  let pauseObserver: MutationObserver | null = null;
-  if (pauseScrimEl) {
-    const syncPausedState = (): void => {
-      const open = pauseScrimEl.getAttribute('data-open') === 'true';
-      panel.setAttribute('data-paused', open ? 'true' : 'false');
-    };
-    syncPausedState();
-    pauseObserver = new MutationObserver(syncPausedState);
-    pauseObserver.observe(pauseScrimEl, { attributes: true, attributeFilter: ['data-open'] });
-  }
+  let prevDoorOpen: boolean | null = null;
+  let prevMixMode: number | null = null;
+  let prevLightSurge: boolean | null = null;
+  let prevHazard: boolean | null = null;
+  let prevDoppler: boolean | null = null;
+  let prevShockwaves = 0;
 
   return {
     syncFromUiState(slots: Float32Array): void {
-      const doorProg = slots[0] ?? 0;
-      const isFreeFps = (slots[1] ?? 0) >= 0.5;
-      const wpIdx = Math.round(slots[2] ?? 0);
-      const drones = Math.round(slots[3] ?? 0);
-      const props = Math.round(slots[4] ?? 0);
-      const occlusionPct = Math.round((slots[5] ?? 1) * 100);
-      const doorOpen = (slots[7] ?? 0) >= 0.5;
-      const key = `${doorOpen}|${isFreeFps}|${wpIdx}|${drones}|${props}|${occlusionPct}`;
+      const doorProg = slots[FOUNDRY_UI_SLOTS.doorProgress] ?? 0;
+      const isFreeFps = (slots[FOUNDRY_UI_SLOTS.isFreeFps] ?? 0) >= 0.5;
+      const wpIdx = Math.round(slots[FOUNDRY_UI_SLOTS.tourWaypointIdx] ?? 0);
+      const drones = Math.round(slots[FOUNDRY_UI_SLOTS.droneCount] ?? 0);
+      const props = Math.round(slots[FOUNDRY_UI_SLOTS.propsCount] ?? 0);
+      const occlusion = slots[FOUNDRY_UI_SLOTS.occlusion] ?? 1;
+      const occlusionPct = Math.round(occlusion * 100);
+      const shockwaves = Math.round(slots[FOUNDRY_UI_SLOTS.shockwaveCount] ?? 0);
+      const doorOpen = (slots[FOUNDRY_UI_SLOTS.doorOpen] ?? 0) >= 0.5;
+      const navConnected = (slots[FOUNDRY_UI_SLOTS.navConnected] ?? 1) >= 0.5;
+      const hazardActive = (slots[FOUNDRY_UI_SLOTS.hazardActive] ?? 0) >= 0.5;
+      const attackTokens = Math.max(1, Math.min(8, Math.round(slots[FOUNDRY_UI_SLOTS.attackTokens] ?? 3)));
+      const audioMixMode = Math.round(slots[FOUNDRY_UI_SLOTS.audioMixMode] ?? 0);
+      const lightSurgeActive = (slots[FOUNDRY_UI_SLOTS.lightSurgeActive] ?? 0) >= 0.5;
+      const beaconAzimuthRad = slots[FOUNDRY_UI_SLOTS.beaconAzimuthRad] ?? 0;
+      const turretEjected = (slots[FOUNDRY_UI_SLOTS.turretEjected] ?? 0) >= 0.5;
+      const craneDropped = (slots[FOUNDRY_UI_SLOTS.craneDropped] ?? 0) >= 0.5;
+      const rayHitDistM = slots[FOUNDRY_UI_SLOTS.rayHitDistM] ?? 0;
+      const activeLightsCount = Math.round(slots[FOUNDRY_UI_SLOTS.activeLightsCount] ?? 20);
+      const activeDecalsCount = Math.round(slots[FOUNDRY_UI_SLOTS.activeDecalsCount] ?? 16);
+      const dopplerActive = (slots[FOUNDRY_UI_SLOTS.dopplerActive] ?? 0) >= 0.5;
+      const richAiCount = Math.round(slots[FOUNDRY_UI_SLOTS.richAiCount] ?? 16);
+
+      currentTokens = attackTokens;
+      currentMixMode = audioMixMode;
+
+      audioCue.updateRadar(beaconAzimuthRad, occlusion);
+
+      if (prevDoorOpen !== null && prevDoorOpen !== doorOpen) {
+        audioCue.announceCaption(
+          doorOpen ? 'Vault Breached — Clear' : 'Vault Sealed — Core Occluded',
+        );
+        void handle.triggerDualRumble(0.55, 0.25, 140).catch(() => {});
+      }
+      prevDoorOpen = doorOpen;
+
+      if (prevMixMode !== null && prevMixMode !== audioMixMode) {
+        audioCue.announceCaption(MIX_CAPTION_LABELS[audioMixMode] ?? 'Audio Mix Updated');
+      }
+      prevMixMode = audioMixMode;
+
+      if (prevLightSurge !== null && prevLightSurge !== lightSurgeActive) {
+        audioCue.announceCaption(
+          lightSurgeActive ? '128-Light Clustered Surge Active' : 'Standard Lighting Restored',
+        );
+      }
+      prevLightSurge = lightSurgeActive;
+
+      if (prevHazard !== null && prevHazard !== hazardActive) {
+        audioCue.announceCaption(
+          hazardActive ? 'Nav Hazard Stamped — Rerouting Swarm' : 'Nav Hazard Cleared',
+        );
+      }
+      prevHazard = hazardActive;
+
+      if (prevDoppler !== null && prevDoppler !== dopplerActive) {
+        audioCue.announceCaption(dopplerActive ? 'Doppler Pitch Shift: ON' : 'Doppler Pitch Shift: OFF');
+      }
+      prevDoppler = dopplerActive;
+
+      if (shockwaves > prevShockwaves) {
+        audioCue.announceCaption('Shockwave Impulse');
+      }
+      prevShockwaves = shockwaves;
+
+      v04Controls.syncBootStats();
+      v04Controls.syncLiveState({
+        navConnected,
+        hazardActive,
+        attackTokens,
+        audioMixMode,
+        lightSurgeActive,
+        turretEjected,
+        craneDropped,
+        dopplerActive,
+        rayHitDistM,
+        activeLightsCount,
+        activeDecalsCount,
+        richAiCount,
+      });
+
+      const key = `${doorOpen}|${isFreeFps}|${wpIdx}|${drones}|${props}|${occlusionPct}|${lightSurgeActive}`;
       if (key === lastSummaryKey) return;
       lastSummaryKey = key;
 
@@ -332,15 +540,21 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
       panel.setAttribute('data-waypoint', String(wpIdx));
       panel.setAttribute('data-occlusion', String(occlusionPct));
       panel.setAttribute('data-door-progress', doorProg.toFixed(2));
-      breachBtn.textContent = doorOpen ? 'Close Vault Breach [E]' : 'Open Vault Breach [E]';
-      modeBtn.textContent = isFreeFps ? 'Mode: Free FPS [Q]' : 'Mode: Tour [Q]';
-      statsEl.textContent = `Swarm: ${drones.toLocaleString()} VAT · Props: ${props} Rapier3D · Occlusion: ${occlusionPct}%`;
+      breachBtn.textContent = doorOpen ? 'Close Breach [E]' : 'Breach [E]';
+      modeBtn.textContent = isFreeFps ? 'Free FPS [Q]' : '▶ Tour [Q]';
+      modeBtn.setAttribute('data-active', isFreeFps ? 'false' : 'true');
+      for (let i = 0; i < stopBtns.length; i++) {
+        stopBtns[i]!.setAttribute('data-active', !isFreeFps && wpIdx === i ? 'true' : 'false');
+      }
+      statsEl.textContent = `Swarm: ${drones.toLocaleString()} VAT · Props: ${props} · Occ: ${occlusionPct}% · Lights: ${activeLightsCount}`;
     },
     setCreditsOpen,
     dispose(): void {
+      doc.removeEventListener('keydown', onKeyO);
+      fireTouchBtn?.removeEventListener('pointerdown', onTouchShockwave);
+      stopPauseObserver();
       v04Controls.dispose();
-      pauseObserver?.disconnect();
-      touchControls?.dispose();
+      audioCue.dispose();
       panel.remove();
       creditsScrim.remove();
     },

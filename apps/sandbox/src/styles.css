@@ -20,6 +20,99 @@ body {
   -webkit-tap-highlight-color: transparent;
 }
 
+/* ---------------- Zero-JS Boot Curtain (Strict CSP, Compositor-Only) ---------------- */
+.ge-boot-curtain {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background-color: #090d16;
+  color: #f8fafc;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  z-index: 30;
+  contain: layout style paint;
+}
+
+.ge-boot-curtain[data-ready='true'] {
+  display: none;
+  pointer-events: none;
+}
+
+.ge-boot-curtain[data-ready='true'] .ge-boot-bar {
+  animation: none;
+}
+
+.ge-boot-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: min(360px, 88vw);
+  padding: 22px 24px;
+  border-radius: 12px;
+  border: 1px solid #1e293b;
+  background-color: #111827;
+  text-align: center;
+}
+
+.ge-boot-logo {
+  display: block;
+  width: 64px;
+  height: 64px;
+}
+
+.ge-boot-title {
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: #67e8f9;
+}
+
+.ge-boot-subtitle {
+  font-size: 12px;
+  font-weight: 500;
+  color: #cbd5e1;
+}
+
+.ge-boot-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background-color: #1e293b;
+  overflow: hidden;
+}
+
+.ge-boot-bar {
+  width: 45%;
+  height: 100%;
+  border-radius: 999px;
+  background-color: #22d3ee;
+  transform-origin: left center;
+  animation: ge-boot-sweep 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes ge-boot-sweep {
+  0% {
+    transform: translate3d(-110%, 0, 0) scaleX(0.75);
+  }
+  50% {
+    transform: translate3d(70%, 0, 0) scaleX(1.15);
+  }
+  100% {
+    transform: translate3d(240%, 0, 0) scaleX(0.75);
+  }
+}
+
+.ge-boot-hint {
+  font-size: 11px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------- Runtime Error Banner ---------------- */
 .ge-runtime-error-banner {
   position: fixed;
   bottom: calc(16px + env(safe-area-inset-bottom, 0px));
@@ -36,7 +129,8 @@ body {
   color: #ffe4e6;
   font-family: system-ui, -apple-system, sans-serif;
   font-size: 13px;
-  z-index: 20;
+  contain: layout style paint;
+  z-index: 40;
   pointer-events: auto;
 }
 
@@ -69,23 +163,35 @@ body {
   outline-offset: 2px;
 }
 
+/* ---------------- Compact Top-Right Showcase HUD (< 10% Default Area) ---------------- */
+.ge-foundry-panel,
+.ge-foundry-panel * {
+  box-sizing: border-box;
+}
+
 .ge-foundry-panel {
   position: fixed;
-  top: max(12px, env(safe-area-inset-top, 0px));
-  right: max(12px, env(safe-area-inset-right, 0px));
+  top: max(10px, env(safe-area-inset-top, 0px));
+  right: max(10px, env(safe-area-inset-right, 0px));
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  max-width: min(440px, 92vw);
-  padding: 12px 14px;
+  gap: 4px;
+  width: min(334px, calc(100vw - 20px));
+  max-height: calc(100dvh - 20px);
+  padding: 7px 9px;
   border-radius: 10px;
   border: 1px solid #1e293b;
-  background-color: rgba(17, 24, 39, 0.92);
+  background-color: rgba(15, 23, 42, 0.94);
   color: #f8fafc;
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   pointer-events: auto;
   contain: layout style paint;
-  z-index: 9;
+  z-index: 12;
+}
+
+.ge-foundry-panel[data-inspector-open='true'] {
+  width: min(444px, calc(100vw - 20px));
+  overflow-y: auto;
 }
 
 .ge-foundry-panel[data-paused='true'] {
@@ -97,36 +203,127 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px;
 }
 
 .ge-foundry-title {
   margin: 0;
-  font-size: 13px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: #22d3ee;
-}
-
-.ge-foundry-badge {
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid rgba(34, 211, 238, 0.45);
-  background-color: #0b1622;
-  color: #e2e8f0;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #67e8f9;
   white-space: nowrap;
 }
 
+.ge-foundry-title-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ge-foundry-badge {
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid #0e7490;
+  background-color: #0b1622;
+  color: #e2e8f0;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------- Audio Unlock / Mute Pill & Captions Toggle ---------------- */
+.ge-audio-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ge-audio-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid #22d3ee;
+  background-color: #0c4a6e;
+  color: #f0f9ff;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+  white-space: nowrap;
+}
+
+.ge-audio-pill[data-unlocked='true'] {
+  border-color: #334155;
+  background-color: #0f172a;
+  color: #e2e8f0;
+  font-weight: 600;
+}
+
+.ge-audio-pill[data-muted='true'] {
+  border-color: #f59e0b;
+  background-color: #451a03;
+  color: #fef3c7;
+}
+
+.ge-audio-pill:hover {
+  border-color: #67e8f9;
+}
+
+.ge-audio-pill:focus-visible {
+  outline: 2px solid #22d3ee;
+  outline-offset: 2px;
+}
+
+/* ---------------- Honest Capability Pills ---------------- */
+.ge-foundry-cap-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.ge-foundry-cap-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid #334155;
+  background-color: #090d16;
+  color: #cbd5e1;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.ge-foundry-cap-pill--active {
+  border-color: #0e7490;
+  background-color: #0b1929;
+  color: #67e8f9;
+}
+
+.ge-foundry-cap-pill--warn {
+  border-color: #b45309;
+  background-color: #1f1407;
+  color: #fde68a;
+}
+
+/* ---------------- Compact Telemetry & Stats ---------------- */
 .ge-foundry-stats {
   margin: 0;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  font-size: 11.5px;
-  color: #94a3b8;
+  gap: 1px;
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: #cbd5e1;
   font-variant-numeric: tabular-nums;
 }
 
@@ -134,71 +331,61 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
 }
 
 .ge-foundry-stat strong {
-  color: #e2e8f0;
+  color: #f8fafc;
   font-weight: 700;
 }
 
-.ge-foundry-cap-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-
-.ge-foundry-cap-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid #1e293b;
-  background-color: #090d16;
-  color: #94a3b8;
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  white-space: nowrap;
-}
-
-.ge-foundry-cap-pill--active {
-  border-color: rgba(34, 211, 238, 0.45);
-  color: #67e8f9;
-}
-
+/* ---------------- Buttons & Tour Quick Bar ---------------- */
 .ge-foundry-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px;
 }
 
 .ge-foundry-actions--nav {
-  padding-top: 6px;
+  padding-top: 4px;
   border-top: 1px solid #1e293b;
+}
+
+.ge-tour-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
 }
 
 .ge-foundry-btn {
   appearance: none;
-  padding: 6px 10px;
+  padding: 3px 6.5px;
   border-radius: 6px;
-  border: 1px solid rgba(148, 163, 184, 0.35);
+  border: 1px solid #475569;
   background-color: #1e293b;
   color: #f8fafc;
-  font-size: 12px;
+  font-size: 10.5px;
   font-weight: 600;
+  line-height: 1.2;
   cursor: pointer;
   touch-action: manipulation;
+  white-space: nowrap;
 }
 
-.ge-foundry-btn:hover {
+.ge-foundry-btn:hover:not(:disabled) {
   border-color: #22d3ee;
+}
+
+.ge-foundry-btn:disabled {
+  opacity: 0.78;
+  cursor: default;
 }
 
 .ge-foundry-btn[data-active='true'] {
   border-color: #22d3ee;
-  background-color: #0e2436;
-  color: #67e8f9;
+  background-color: #0e3a52;
+  color: #e0f2fe;
 }
 
 .ge-foundry-btn-primary {
@@ -207,19 +394,34 @@ body {
   color: #fef3c7;
 }
 
-.ge-foundry-btn:focus-visible {
+.ge-foundry-btn-primary[data-active='true'] {
+  border-color: #fbbf24;
+  background-color: #92400e;
+  color: #fffbeb;
+}
+
+.ge-foundry-btn--stop {
+  padding: 2.5px 5px;
+  font-size: 10px;
+}
+
+.ge-foundry-btn:focus-visible,
+.ge-tab-btn:focus-visible,
+.ge-inspector-range:focus-visible {
   outline: 2px solid #22d3ee;
   outline-offset: 2px;
 }
 
+/* ---------------- Zero-Reload 3-Tab Live Inspector Drawer ---------------- */
 .ge-inspector-drawer {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 8px 10px;
+  gap: 8px;
+  padding: 9px 10px;
   border-radius: 8px;
-  border: 1px solid #1e293b;
+  border: 1px solid #334155;
   background-color: #090d16;
+  contain: layout style paint;
 }
 
 .ge-inspector-drawer[data-open='false'] {
@@ -235,33 +437,160 @@ body {
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: #22d3ee;
+  color: #67e8f9;
 }
 
 .ge-inspector-drawer-meta {
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.03em;
-  color: #94a3b8;
+  color: #cbd5e1;
   text-transform: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.ge-tab-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.ge-tab-btn {
+  appearance: none;
+  padding: 5px 6px;
+  border-radius: 6px;
+  border: 1px solid #334155;
+  background-color: #111827;
+  color: #cbd5e1;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ge-inspector-drawer[data-tab='render'] .ge-tab-btn[data-tab-target='render'],
+.ge-inspector-drawer[data-tab='ai'] .ge-tab-btn[data-tab-target='ai'],
+.ge-inspector-drawer[data-tab='audio'] .ge-tab-btn[data-tab-target='audio'] {
+  border-color: #22d3ee;
+  background-color: #0c354c;
+  color: #f0f9ff;
+}
+
+.ge-tab-panel {
+  display: none;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ge-inspector-drawer[data-tab='render'] .ge-tab-panel[data-tab-panel='render'],
+.ge-inspector-drawer[data-tab='ai'] .ge-tab-panel[data-tab-panel='ai'],
+.ge-inspector-drawer[data-tab='audio'] .ge-tab-panel[data-tab-panel='audio'] {
+  display: flex;
+}
+
+.ge-inspector-section-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #94a3b8;
 }
 
 .ge-inspector-toggles {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
+}
+
+.ge-inspector-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #cbd5e1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ge-inspector-slider-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: #cbd5e1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ge-inspector-range {
+  flex: 1 1 auto;
+  min-width: 90px;
+  accent-color: #22d3ee;
+}
+
+.ge-island-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  border: 1px solid #22c55e;
+  background-color: #052e16;
+  color: #dcfce7;
+}
+
+.ge-island-badge[data-connected='false'] {
+  border-color: #f43f5e;
+  background-color: #450a0a;
+  color: #ffe4e6;
+}
+
+.ge-flight-list {
+  margin: 0;
+  padding: 5px 7px;
+  list-style: none;
+  border-radius: 6px;
+  border: 1px solid #1e293b;
+  background-color: #0b1120;
+  max-height: 104px;
+  overflow-y: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.45;
+  color: #cbd5e1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ge-flight-item {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ge-hash-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: #67e8f9;
+  font-variant-numeric: tabular-nums;
 }
 
 .ge-inspector-telemetry {
   margin: 0;
   padding-top: 5px;
   border-top: 1px solid #1e293b;
-  font-size: 11px;
+  font-size: 10.5px;
   line-height: 1.4;
-  color: #cbd5e1;
+  color: #e2e8f0;
   font-variant-numeric: tabular-nums;
 }
 
+/* ---------------- Credits Modal (Strict CSP, Zero backdrop-filter) ---------------- */
 .ge-foundry-scrim {
   position: fixed;
   inset: 0;
@@ -269,10 +598,10 @@ body {
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background-color: rgba(9, 13, 22, 0.88);
+  background-color: rgba(9, 13, 22, 0.9);
   pointer-events: auto;
   contain: layout style paint;
-  z-index: 25;
+  z-index: 28;
 }
 
 .ge-foundry-scrim[data-open='false'] {
@@ -286,7 +615,7 @@ body {
   overflow-y: auto;
   padding: 18px 20px;
   border-radius: 10px;
-  border: 1px solid #1e293b;
+  border: 1px solid #334155;
   background-color: #111827;
   color: #f8fafc;
 }
@@ -303,7 +632,7 @@ body {
   margin: 0;
   font-size: 15px;
   font-weight: 700;
-  color: #22d3ee;
+  color: #67e8f9;
 }
 
 .ge-foundry-credit-list {
@@ -313,30 +642,114 @@ body {
   flex-direction: column;
   gap: 6px;
   font-size: 12.5px;
-  color: #cbd5e1;
+  color: #e2e8f0;
 }
 
 .ge-foundry-credit-link {
-  color: #38bdf8;
+  color: #7dd3fc;
   text-decoration: underline;
 }
 
 .ge-foundry-credit-meta {
-  color: #94a3b8;
+  color: #cbd5e1;
+}
+
+/* ---------------- BroadcastChannel Companion Window ---------------- */
+.ge-companion-shell {
+  padding: 18px 20px;
+  max-width: 780px;
+  margin: 0 auto;
+  color: #f8fafc;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  contain: layout style paint;
+  pointer-events: auto;
+}
+
+.ge-companion-pre {
+  margin: 12px 0 0;
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid #1e293b;
+  background-color: #111827;
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-height: 75dvh;
+  overflow: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------- TouchControls Position Override (Never Overlap ZeroGcTelemetryHud) ---------------- */
+.ge-ui-root .ge-touch-controls .ge-touch-btn--pause {
+  top: max(116px, calc(env(safe-area-inset-top, 0px) + 116px));
+  left: max(16px, env(safe-area-inset-left, 0px));
+  min-width: 48px;
+  min-height: 48px;
+}
+
+/* ---------------- Responsive Mobile & Touch Ergonomics (< 768px Bottom-Sheet) ---------------- */
+@media (max-width: 767px) {
+  .ge-foundry-panel {
+    top: max(8px, env(safe-area-inset-top, 0px));
+    right: max(8px, env(safe-area-inset-right, 0px));
+    width: min(312px, calc(100vw - 16px));
+    padding: 8px 9px;
+    gap: 5px;
+  }
+
+  .ge-foundry-panel[data-inspector-open='true'] {
+    width: min(312px, calc(100vw - 16px));
+    contain: none;
+    overflow: visible;
+  }
+
+  .ge-inspector-drawer[data-open='true'] {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    max-height: 45dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-radius: 14px 14px 0 0;
+    border-bottom: 0;
+    padding: 12px 14px calc(14px + env(safe-area-inset-bottom, 0px));
+    z-index: 22;
+    box-shadow: 0 -12px 32px rgba(0, 0, 0, 0.72);
+  }
+
+  .ge-ui-root .ge-caption-box {
+    bottom: max(154px, calc(env(safe-area-inset-bottom, 0px) + 148px));
+    max-width: min(440px, 88vw);
+    font-size: 14px;
+  }
 }
 
 @media (pointer: coarse) {
   .ge-runtime-error-btn,
-  .ge-foundry-btn {
-    min-height: 44px;
-    padding: 8px 12px;
+  .ge-foundry-btn,
+  .ge-tab-btn,
+  .ge-audio-pill {
+    min-width: 48px;
+    min-height: 48px;
+    padding: 8px 10px;
   }
 
-  .ge-foundry-panel {
-    left: 50%;
-    right: auto;
-    transform: translateX(-50%);
-    bottom: auto;
-    top: max(12px, env(safe-area-inset-top, 0px));
+  .ge-inspector-range {
+    min-height: 48px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ge-boot-curtain,
+  .ge-boot-bar {
+    transition: none;
+    animation: none;
+  }
+
+  .ge-boot-bar {
+    width: 100%;
+    transform: none;
   }
 }

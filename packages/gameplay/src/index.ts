@@ -12,9 +12,10 @@ export {
   AiQualityTier,
   AiRelation,
   AiTacticalQueryKind,
-  GameplayAi,
   packAiAgentWord,
-} from './ai';
+} from '@gerry-engine/abi';
+export type { GameplayAi } from './ai';
+export type { AdaptiveTriggerEffect } from '@gerry-engine/platform-input';
 export type {
   ActionId,
   ActionSpec,
@@ -44,6 +45,7 @@ export type {
   CollisionGroupSpec,
   CreateGameOptions,
   CrowdBatchOptions,
+  DualSenseTriggerConfig,
   Entity,
   GameConfig,
   GameContext,

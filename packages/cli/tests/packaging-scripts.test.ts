@@ -55,7 +55,7 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
     });
     expect(manifest.engine).toBe('0.2.0');
     expect(manifest.tag).toBe('v0.2.0');
-    expect(manifest.repo).toBe('alexandrecoutu82-source/gerry-engine');
+    expect(manifest.repo).toBe('ClaudTheToad/gerry-engine');
     expect(manifest.abiVersion).toBe('0x00030000');
     expect(manifest.dspAbiVersion).toBe('0x00030000');
     expect(manifest.files).toHaveLength(5);
@@ -192,7 +192,7 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
         license: 'Apache-2.0 OR MIT',
         repository: {
           type: 'git',
-          url: 'https://github.com/alexandrecoutu82-source/gerry-engine.git',
+          url: 'https://github.com/ClaudTheToad/gerry-engine.git',
         },
         main: './src/index.ts',
         types: './src/index.ts',

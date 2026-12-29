@@ -32,18 +32,51 @@ import {
   SimFeatureId,
   packAiAgentWord,
 } from '@gerry-engine/abi';
-import {
-  type AiQualityTierName,
-  type EngineAiBudgetSnapshot,
-  type EngineAiFlightRecord,
-  type EngineAiInfoSnapshot,
-  type EngineAiSnapshot,
-  type EngineAiStatsSnapshot,
-  type EngineGameHostContext,
-  type SimWasmExports,
-  aiQualityTierToEnum,
-  resolveAiBudgetPreset,
+import type {
+  AiQualityTierName,
+  EngineAiBudgetSnapshot,
+  EngineAiFlightRecord,
+  EngineAiInfoSnapshot,
+  EngineAiSnapshot,
+  EngineAiStatsSnapshot,
+  EngineGameHostContext,
+  SimWasmExports,
 } from '@gerry-engine/runtime';
+
+function mapAiQualityTierEnum(tier: AiQualityTierName): number {
+  switch (tier) {
+    case 'mobile':
+      return AiQualityTier.Mobile;
+    case 'balanced':
+      return AiQualityTier.Balanced;
+    case 'desktop':
+      return AiQualityTier.Desktop;
+    case 'ultra':
+      return AiQualityTier.Ultra;
+    case 'auto':
+    default:
+      return AiQualityTier.Auto;
+  }
+}
+
+function resolveAutoAiQualityTierEnum(): number {
+  const nav = (globalThis as {
+    navigator?: { hardwareConcurrency?: number; deviceMemory?: number; userAgent?: string };
+  }).navigator;
+  const ua = nav?.userAgent ?? '';
+  const mem = typeof nav?.deviceMemory === 'number' ? nav.deviceMemory : undefined;
+  const cores = typeof nav?.hardwareConcurrency === 'number' ? nav.hardwareConcurrency : undefined;
+  if (/android|iphone|ipad|ipod|mobile/i.test(ua) || (mem !== undefined && mem <= 4)) {
+    return AiQualityTier.Mobile;
+  }
+  if (cores !== undefined && cores >= 16) {
+    return AiQualityTier.Ultra;
+  }
+  if (cores !== undefined && cores >= 8) {
+    return AiQualityTier.Desktop;
+  }
+  return AiQualityTier.Balanced;
+}
 import type { GameCommandRingEncoder } from './commands';
 import type {
   AiAgentOptions,
@@ -415,8 +448,8 @@ export class GameplayAi implements AiFacade {
       applyPreset: (tier: AiQualityTierName) => {
         const enumVal =
           tier === 'auto'
-            ? resolveAiBudgetPreset('auto').qualityTier
-            : aiQualityTierToEnum(tier);
+            ? resolveAutoAiQualityTierEnum()
+            : mapAiQualityTierEnum(tier);
         return this.encoder.encodeAiApplyPreset(enumVal);
       },
       setWord: (wordIndex, valueBits, isFloat = false) =>
@@ -428,7 +461,7 @@ export class GameplayAi implements AiFacade {
         if (overrides.qualityTier !== undefined) {
           const tierVal =
             typeof overrides.qualityTier === 'string'
-              ? aiQualityTierToEnum(overrides.qualityTier)
+              ? mapAiQualityTierEnum(overrides.qualityTier)
               : overrides.qualityTier;
           ok = this.encoder.encodeAiConfigureWord(AiBudgetWord.QualityTier, tierVal) && ok;
         }

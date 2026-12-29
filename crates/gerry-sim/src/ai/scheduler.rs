@@ -13,17 +13,21 @@ use super::blackboard::{
 };
 use super::factions::FactionRegistry;
 use super::perception::resolve_live_idx;
+use super::tactical::{TacticalInfluenceMaps, TACTICAL_MAP_CELLS, TACTICAL_MAP_SIDE};
+use crate::acoustics::{AcousticScheduler, MAX_VIS_RAYS};
 use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
 use crate::entities::EntityRegistry;
+use crate::nav::tiles::{NAV_MAX_PORTALS_PER_EDGE, NAV_MAX_SECTOR_EDGES, NAV_SECTOR_SIZE};
+use crate::nav::NavWorld;
 use core::mem::MaybeUninit;
 use gerry_abi::{
     AiBudgetConfig, AiFlightRecord, AiStats, DebugDrawBuffer, DebugDrawPrimitive,
     AI_BRAIN_CROWD_FSM, AI_FLIGHT_BUDGET_DEFERRED, AI_FLIGHT_RECORD_CAPACITY, AI_LOD_AUTO,
     AI_LOD_CROWD, AI_LOD_FULL, AI_LOD_REDUCED, AI_LOD_TIER_COUNT, DEBUG_MASK_ATTACK_TOKENS,
-    DEBUG_MASK_AVOIDANCE, DEBUG_MASK_BRAIN_STATE, DEBUG_MASK_LOD, DEBUG_MASK_LOS,
-    DEBUG_MASK_NAV_PATH, DEBUG_MASK_NOISE, DEBUG_MASK_PERCEPTION, DEBUG_MASK_TACTICAL,
-    DEBUG_MASK_TARGETS, DEBUG_PRIM_ARROW, DEBUG_PRIM_CIRCLE, DEBUG_PRIM_LINE, DEBUG_PRIM_POINT,
-    GAME_NONE_ENTITY,
+    DEBUG_MASK_AVOIDANCE, DEBUG_MASK_BRAIN_STATE, DEBUG_MASK_FLOW_FIELD, DEBUG_MASK_LOD,
+    DEBUG_MASK_LOS, DEBUG_MASK_NAV_PATH, DEBUG_MASK_NOISE, DEBUG_MASK_PERCEPTION,
+    DEBUG_MASK_TACTICAL, DEBUG_MASK_TARGETS, DEBUG_PRIM_ARROW, DEBUG_PRIM_CIRCLE, DEBUG_PRIM_LINE,
+    DEBUG_PRIM_POINT, GAME_NONE_ENTITY,
 };
 
 /// Prime multiplier used to desynchronize phase offsets across consecutive entity indices.
@@ -525,6 +529,315 @@ const fn cat_bit_index(mask: u32) -> u16 {
     mask.trailing_zeros() as u16
 }
 
+fn emit_nav_flow_debug(buf: &mut DebugDrawBuffer, nav: &NavWorld, use_xy: bool) {
+    const MAX_FLOW_DEBUG_PRIMS: usize = 256;
+    const COLOR_SECTOR_GRID: u32 = 0xFF66_6622; // muted dark teal (`0xAABBGGRR`)
+    const COLOR_PORTAL: u32 = 0xFFFF_FF00; // bright cyan (`0xAABBGGRR`)
+
+    let desc = nav.grid.desc;
+    let w = desc.w as usize;
+    let h = desc.h as usize;
+    let cm = desc.cell_m;
+    let ox = desc.origin[0];
+    let oz = desc.origin[1];
+    if w < 3 || h < 3 || !cm.is_finite() || cm <= 0.0 || !ox.is_finite() || !oz.is_finite() {
+        return;
+    }
+
+    let cat = cat_bit_index(DEBUG_MASK_FLOW_FIELD);
+    let grid_elev = if use_xy {
+        0.12
+    } else {
+        (desc.y_lo + 0.12).max(0.16)
+    };
+    let portal_elev = if use_xy {
+        0.16
+    } else {
+        (desc.y_lo + 0.18).max(0.22)
+    };
+    let to_world = |wx: f32, wz: f32, elev: f32| -> [f32; 3] {
+        if use_xy {
+            [wx, wz, elev]
+        } else {
+            [wx, elev, wz]
+        }
+    };
+
+    let sectors_w = if nav.tiles.sectors_w > 0 {
+        nav.tiles.sectors_w
+    } else {
+        w.div_ceil(NAV_SECTOR_SIZE)
+    };
+    let sectors_h = if nav.tiles.sectors_h > 0 {
+        nav.tiles.sectors_h
+    } else {
+        h.div_ceil(NAV_SECTOR_SIZE)
+    };
+    let x_min = ox;
+    let x_max = ox + (w as f32) * cm;
+    let z_min = oz;
+    let z_max = oz + (h as f32) * cm;
+
+    let mut emitted = 0usize;
+    for sx in 0..=sectors_w {
+        if emitted >= MAX_FLOW_DEBUG_PRIMS {
+            return;
+        }
+        let gx = (sx * NAV_SECTOR_SIZE).min(w);
+        let wx = ox + (gx as f32) * cm;
+        if !buf.push(DebugDrawPrimitive::line(
+            cat,
+            COLOR_SECTOR_GRID,
+            to_world(wx, z_min, grid_elev),
+            to_world(wx, z_max, grid_elev),
+        )) {
+            return;
+        }
+        emitted += 1;
+    }
+    for sz in 0..=sectors_h {
+        if emitted >= MAX_FLOW_DEBUG_PRIMS {
+            return;
+        }
+        let gz = (sz * NAV_SECTOR_SIZE).min(h);
+        let wz = oz + (gz as f32) * cm;
+        if !buf.push(DebugDrawPrimitive::line(
+            cat,
+            COLOR_SECTOR_GRID,
+            to_world(x_min, wz, grid_elev),
+            to_world(x_max, wz, grid_elev),
+        )) {
+            return;
+        }
+        emitted += 1;
+    }
+
+    let tiles = &nav.tiles;
+    if tiles.sector_count == 0 || tiles.sectors_w == 0 || tiles.sectors_h == 0 {
+        return;
+    }
+    let rem = MAX_FLOW_DEBUG_PRIMS.saturating_sub(emitted);
+    if rem == 0 {
+        return;
+    }
+    let sw = tiles.sectors_w;
+    let sh = tiles.sectors_h;
+    let total_edges =
+        (sh * sw.saturating_sub(1) + sw * sh.saturating_sub(1)).min(NAV_MAX_SECTOR_EDGES);
+
+    let mut active_portals = 0usize;
+    for edge_idx in 0..total_edges {
+        let n = (tiles.edge_portal_count[edge_idx] as usize).min(NAV_MAX_PORTALS_PER_EDGE);
+        let base = edge_idx * NAV_MAX_PORTALS_PER_EDGE;
+        for k in 0..n {
+            if tiles.portals[base + k].active != 0 {
+                active_portals += 1;
+            }
+        }
+    }
+    if active_portals == 0 {
+        return;
+    }
+
+    let stride = active_portals.div_ceil(rem).max(1);
+    let mut seen = 0usize;
+
+    for edge_idx in 0..total_edges {
+        let n = (tiles.edge_portal_count[edge_idx] as usize).min(NAV_MAX_PORTALS_PER_EDGE);
+        let base = edge_idx * NAV_MAX_PORTALS_PER_EDGE;
+        for k in 0..n {
+            let p = tiles.portals[base + k];
+            if p.active == 0 {
+                continue;
+            }
+            let take = seen.is_multiple_of(stride);
+            seen += 1;
+            if !take {
+                continue;
+            }
+            let sa = p.sector_a as usize;
+            let sx = sa % sw;
+            let sz = sa / sw;
+            let (p0, p1) = if p.dir == 0 {
+                let bx = ((sx + 1) * NAV_SECTOR_SIZE).min(w);
+                let z0 = (sz * NAV_SECTOR_SIZE + (p.edge_start as usize)).min(h);
+                let z1 = (z0 + (p.edge_len as usize)).min(h);
+                let wx = ox + (bx as f32) * cm;
+                (
+                    to_world(wx, oz + (z0 as f32) * cm, portal_elev),
+                    to_world(wx, oz + (z1 as f32) * cm, portal_elev),
+                )
+            } else {
+                let bz = ((sz + 1) * NAV_SECTOR_SIZE).min(h);
+                let x0 = (sx * NAV_SECTOR_SIZE + (p.edge_start as usize)).min(w);
+                let x1 = (x0 + (p.edge_len as usize)).min(w);
+                let wz = oz + (bz as f32) * cm;
+                (
+                    to_world(ox + (x0 as f32) * cm, wz, portal_elev),
+                    to_world(ox + (x1 as f32) * cm, wz, portal_elev),
+                )
+            };
+            if !buf.push(DebugDrawPrimitive::line(cat, COLOR_PORTAL, p0, p1)) {
+                return;
+            }
+            emitted += 1;
+            if emitted >= MAX_FLOW_DEBUG_PRIMS {
+                return;
+            }
+        }
+    }
+}
+
+fn collect_top_k_cells<const K: usize>(
+    layer: &[f32; TACTICAL_MAP_CELLS],
+    heap: &mut [(f32, u16); K],
+) -> (usize, f32) {
+    let mut len = 0usize;
+    let mut max_v = 0.0f32;
+    for (idx, &v) in layer.iter().enumerate() {
+        if !v.is_finite() || v <= 0.0 {
+            continue;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+        let cell = idx as u16;
+        if len < K {
+            let mut i = len;
+            heap[i] = (v, cell);
+            len += 1;
+            while i > 0 {
+                let p = (i - 1) >> 1;
+                if heap[i].0 < heap[p].0 {
+                    heap.swap(i, p);
+                    i = p;
+                } else {
+                    break;
+                }
+            }
+        } else if v > heap[0].0 {
+            heap[0] = (v, cell);
+            let mut i = 0usize;
+            loop {
+                let l = (i << 1) + 1;
+                if l >= len {
+                    break;
+                }
+                let r = l + 1;
+                let best = if r < len && heap[r].0 < heap[l].0 {
+                    r
+                } else {
+                    l
+                };
+                if heap[best].0 < heap[i].0 {
+                    heap.swap(i, best);
+                    i = best;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    (len, max_v)
+}
+
+fn emit_tactical_influence_debug(
+    buf: &mut DebugDrawBuffer,
+    inf: &TacticalInfluenceMaps,
+    use_xy: bool,
+) {
+    const LAYER_TOP_K: usize = 85; // 85 * 3 = 255 <= 256 primitives max
+    const COLOR_THREAT: u32 = 0xFF22_22FF; // red (`0xAABBGGRR`)
+    const COLOR_ALLY: u32 = 0xFFFF_BB22; // blue/cyan (`0xAABBGGRR`)
+    const COLOR_DANGER: u32 = 0xFF11_99FF; // amber (`0xAABBGGRR`)
+
+    if !inf.origin[0].is_finite()
+        || !inf.origin[1].is_finite()
+        || !inf.cell_m.is_finite()
+        || inf.cell_m <= 0.0
+    {
+        return;
+    }
+
+    let cat = cat_bit_index(DEBUG_MASK_TACTICAL);
+    let kind = if use_xy {
+        DEBUG_PRIM_POINT
+    } else {
+        DEBUG_PRIM_CIRCLE
+    };
+    let mut heap = [(0.0f32, 0u16); LAYER_TOP_K];
+
+    let layers: [(&[f32; TACTICAL_MAP_CELLS], u32, f32); 3] = [
+        (&inf.threat, COLOR_THREAT, if use_xy { 0.18 } else { 0.28 }),
+        (&inf.ally, COLOR_ALLY, if use_xy { 0.20 } else { 0.31 }),
+        (&inf.danger, COLOR_DANGER, if use_xy { 0.22 } else { 0.34 }),
+    ];
+
+    for (layer, color, elev) in layers {
+        let (cnt, max_v) = collect_top_k_cells(layer, &mut heap);
+        if cnt == 0 {
+            continue;
+        }
+        let inv_max = 1.0 / max_v.max(1.0e-4);
+        for &(val, cell) in &heap[..cnt] {
+            let c_idx = cell as usize;
+            let ix = c_idx % TACTICAL_MAP_SIDE;
+            let iz = c_idx / TACTICAL_MAP_SIDE;
+            let wx = inf.origin[0] + ((ix as f32) + 0.5) * inf.cell_m;
+            let wz = inf.origin[1] + ((iz as f32) + 0.5) * inf.cell_m;
+            let norm = (val * inv_max).clamp(0.25, 1.0);
+            let radius = (inf.cell_m * 0.42 * (0.40 + 0.60 * norm)).clamp(0.2, 3.0);
+            let pos = if use_xy {
+                [wx, wz, elev]
+            } else {
+                [wx, elev, wz]
+            };
+            if !buf.push(DebugDrawPrimitive {
+                kind,
+                flags: 0,
+                category: cat,
+                color_rgba8: color,
+                p0: pos,
+                p1: [radius, 0.0, 0.0],
+            }) {
+                return;
+            }
+        }
+    }
+}
+
+fn emit_acoustic_rays_debug(
+    buf: &mut DebugDrawBuffer,
+    acoustics: &AcousticScheduler,
+    use_xy: bool,
+) {
+    const COLOR_CLEAR: u32 = 0xFF44_FF88; // emerald (`0xAABBGGRR`)
+    const COLOR_BLOCKED: u32 = 0xFF33_66FF; // crimson/amber (`0xAABBGGRR`)
+
+    let cat = cat_bit_index(DEBUG_MASK_NOISE);
+    let mut emitted = 0usize;
+    acoustics.for_each_vis_ray(|ray| {
+        if emitted >= MAX_VIS_RAYS {
+            return;
+        }
+        if !ray.start.iter().all(|v| v.is_finite()) || !ray.end.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let color = if ray.hit { COLOR_BLOCKED } else { COLOR_CLEAR };
+        let (p0, p1) = if use_xy {
+            (
+                [ray.start[0], ray.start[1], 0.14],
+                [ray.end[0], ray.end[1], 0.14],
+            )
+        } else {
+            (ray.start, ray.end)
+        };
+        if buf.push(DebugDrawPrimitive::line(cat, color, p0, p1)) {
+            emitted += 1;
+        }
+    });
+}
+
 /// Emits enabled `DEBUG_MASK_*` visualization primitives into [`DebugDrawBuffer`].
 #[allow(clippy::too_many_arguments)]
 pub fn emit_debug_draw(
@@ -536,6 +849,9 @@ pub fn emit_debug_draw(
     factions: &FactionRegistry,
     budget: &AiBudgetConfig,
     agent_filter: u32,
+    nav: Option<&NavWorld>,
+    tactical: Option<&TacticalInfluenceMaps>,
+    acoustics: Option<&AcousticScheduler>,
     frame_epoch: u32,
     tick: u32,
     use_xy: bool,
@@ -550,6 +866,23 @@ pub fn emit_debug_draw(
     } else {
         resolve_live_idx(agent_filter, entities, aosoa).or(Some(agent_filter))
     };
+
+    // World-level bounded overlays first so dense crowds never starve them out of the 4096 ring
+    if (mask & DEBUG_MASK_FLOW_FIELD) != 0 {
+        if let Some(n) = nav {
+            emit_nav_flow_debug(buf, n, use_xy);
+        }
+    }
+    if (mask & DEBUG_MASK_TACTICAL) != 0 {
+        if let Some(inf) = tactical {
+            emit_tactical_influence_debug(buf, inf, use_xy);
+        }
+    }
+    if (mask & DEBUG_MASK_NOISE) != 0 {
+        if let Some(ac) = acoustics {
+            emit_acoustic_rays_debug(buf, ac, use_xy);
+        }
+    }
 
     // Targetables markers
     if (mask & DEBUG_MASK_TARGETS) != 0 {

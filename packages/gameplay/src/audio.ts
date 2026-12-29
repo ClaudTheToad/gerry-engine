@@ -1,4 +1,5 @@
 import {
+  AUDIO_PARAM_BUS_LPF_HZ_BASE,
   AUDIO_PARAM_REVERB_DAMPING,
   AUDIO_PARAM_REVERB_PRE_DELAY_MS,
   AUDIO_PARAM_REVERB_RETURN_GAIN,
@@ -55,6 +56,9 @@ export class GameplayAudio implements Audio {
     footstep: BuiltinProceduralAssetId.FootstepConcrete as unknown as SoundId,
     explosion: BuiltinProceduralAssetId.Explosion as unknown as SoundId,
     ping: BuiltinProceduralAssetId.CriticalPing as unknown as SoundId,
+    dialogue: BuiltinProceduralAssetId.SynthDialogue as unknown as SoundId,
+    music: BuiltinProceduralAssetId.CombatMusicStem as unknown as SoundId,
+    ambience: BuiltinProceduralAssetId.DecorrelatedWindAmbience as unknown as SoundId,
   };
 
   constructor(
@@ -252,5 +256,20 @@ export class GameplayAudio implements Audio {
       this.audioTransport.enqueuePacketWords(words, 0);
       this.audioTransport.flush(tick);
     }
+  }
+
+  public setBusLpf(bus: BusName, cutoffHz: number, smoothMs = 0): void {
+    if (!this.audioTransport || !Number.isFinite(cutoffHz)) return;
+    const busId = mapBusNameToId(bus);
+    if (busId >= AudioBusId.Master) return;
+    const clampedHz = Math.max(40, Math.min(24_000, cutoffHz));
+    const tick = this.sim ? this.sim.sim_tick_count() : 0;
+    const words = this.packetEncoder.encodeSetParam({
+      paramId: AUDIO_PARAM_BUS_LPF_HZ_BASE + busId,
+      value: clampedHz,
+      smoothMs,
+    });
+    this.audioTransport.enqueuePacketWords(words, 0);
+    this.audioTransport.flush(tick);
   }
 }

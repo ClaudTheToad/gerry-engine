@@ -5,12 +5,12 @@
   "description": "Gerry Engine zero-GC AudioWorklet host, lock-free SAB SPSC & mobile-ready transferable pool transports, and chunked PCM bank uploader.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/alexandrecoutu82-source/gerry-engine.git",
+    "url": "https://github.com/ClaudTheToad/gerry-engine.git",
     "directory": "packages/audio-host"
   },
-  "homepage": "https://alexandrecoutu82-source.github.io/gerry-engine/",
+  "homepage": "https://claudthetoad.github.io/gerry-engine/",
   "bugs": {
-    "url": "https://github.com/alexandrecoutu82-source/gerry-engine/issues"
+    "url": "https://github.com/ClaudTheToad/gerry-engine/issues"
   },
   "type": "module",
   "sideEffects": [

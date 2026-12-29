@@ -21,7 +21,7 @@ Pushing a semver tag (`vX.Y.Z`) runs `release.yml`:
 Publishing the draft GitHub Release (`release: types: [published]`) triggers `.github/workflows/publish.yml`:
 
 - **Prerelease safety**: Prerelease tags (`vX.Y.Z-rc.N`, `draft`, or `prerelease: true`) are **never** published to crates.io or npm.
-- **Asset verification**: `verify-assets` downloads the release assets, checks `SHA256SUMS.txt`, and runs `gh attestation verify` against `--repo alexandrecoutu82-source/gerry-engine --signer-workflow alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml` (with `--bundle attestation.sigstore.json`).
+- **Asset verification**: `verify-assets` downloads the release assets, checks `SHA256SUMS.txt`, and runs `gh attestation verify` against `--repo ClaudTheToad/gerry-engine --signer-workflow ClaudTheToad/gerry-engine/.github/workflows/release.yml` (with `--bundle attestation.sigstore.json`).
 
 ### crates.io Order
 

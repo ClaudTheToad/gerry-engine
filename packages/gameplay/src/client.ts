@@ -1,8 +1,9 @@
+import type { AdaptiveTriggerEffect } from '@gerry-engine/platform-input';
 import {
   type BootstrapEngineOptions,
   bootstrapEngine,
   parseEngineUrlFlags,
-} from '@gerry-engine/runtime';
+} from '@gerry-engine/runtime/bootstrap';
 import { resolveManifestTables } from './manifest';
 import type {
   CreateGameOptions,
@@ -131,6 +132,7 @@ export async function createGame<M extends GameManifest>(
     backend: handle.backend,
     inputTransport: handle.inputTransport,
     uiOverlay: handle.uiOverlay,
+    touchControls: handle.touchControls,
     ready: Promise.resolve(),
     nav: handle.nav,
     ai: handle.ai,
@@ -140,11 +142,28 @@ export async function createGame<M extends GameManifest>(
     requestMetrics: (timeoutMs) => handle.requestMetrics(timeoutMs),
     requestNavSnapshot: (timeoutMs) => handle.requestNavSnapshot(timeoutMs),
     requestAiSnapshot: (timeoutMs) => handle.requestAiSnapshot(timeoutMs),
+    readWorldStateHash: (timeoutMs) => handle.readWorldStateHash(timeoutMs),
     resumeAudio: () => handle.resumeAudio(),
     toggleHud: () => handle.toggleHud(),
     setNavDebug: (config) => handle.setNavDebug(config),
     setDebugDraw: (enabled, categoryMask) => handle.setDebugDraw(enabled, categoryMask),
     setPaused: (paused) => handle.setPaused(paused),
+    setAutoLockOnCanvasClick: (enabled) => handle.setAutoLockOnCanvasClick(enabled),
+    setGtaoEnabled: (enabled) => handle.setGtaoEnabled(enabled),
+    setDynamicLights: (lights) => handle.setDynamicLights(lights),
+    setProjectedDecals: (decals) => handle.setProjectedDecals(decals),
+    triggerDualRumble: (strong, weak, durationMs = 150) =>
+      handle.gamepadPoller.triggerDualRumble(weak, strong, durationMs),
+    setDualSenseTriggers: (cfg) => {
+      if ('mode' in cfg) {
+        return handle.webHidDualSense.setAdaptiveTriggers(cfg, cfg);
+      }
+      const off: AdaptiveTriggerEffect = { mode: 'off' };
+      return handle.webHidDualSense.setAdaptiveTriggers(
+        cfg.left ?? off,
+        cfg.right ?? off,
+      );
+    },
     dispose: () => handle.dispose(),
   };
 }

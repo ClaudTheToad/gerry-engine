@@ -509,7 +509,7 @@ impl AiWorld {
     pub fn step_tick(
         &mut self,
         scene: &StaticScene,
-        nav: Option<&mut NavWorld>,
+        mut nav: Option<&mut NavWorld>,
         aosoa: &mut AoSoAWorld,
         arena: &mut FrameBumpArena,
         entities: Option<&EntityRegistry>,
@@ -721,7 +721,7 @@ impl AiWorld {
             &mut self.hot,
             &mut self.rich,
             &self.archetypes,
-            nav,
+            nav.as_deref_mut(),
             &self.tactical.influence,
             &self.budget,
             focus_pos,
@@ -734,6 +734,13 @@ impl AiWorld {
 
         // 8. Telemetry, flight-record deferral log & debug draw emission
         record_budget_deferral(&mut self.scheduler, tick, deferred_count);
+        if (self.budget.debug_mask & gerry_abi::DEBUG_MASK_FLOW_FIELD) != 0 {
+            if let Some(n) = nav.as_deref_mut() {
+                if n.tiles.sector_count == 0 || n.tiles.seen_grid_hash != n.grid.grid_hash {
+                    let _ = n.tiles.sync_with_grid(&mut n.grid);
+                }
+            }
+        }
         emit_debug_draw(
             &mut self.debug_draw,
             aosoa,
@@ -743,6 +750,9 @@ impl AiWorld {
             &self.factions,
             &self.budget,
             self.scheduler.debug_agent_filter,
+            nav.as_deref(),
+            Some(&self.tactical.influence),
+            None,
             frame_epoch,
             tick,
             use_xy,
@@ -842,6 +852,41 @@ impl AiWorld {
     #[inline]
     pub const fn debug_draw(&self) -> &DebugDrawBuffer {
         &self.debug_draw
+    }
+
+    /// Refreshes [`DebugDrawBuffer`] with optional external subsystems (`nav`, `acoustics`),
+    /// syncing `stats.debug_primitives_written` when `sync_stats` is true.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_debug_draw(
+        &mut self,
+        aosoa: &AoSoAWorld,
+        entities: Option<&EntityRegistry>,
+        nav: Option<&NavWorld>,
+        acoustics: Option<&crate::acoustics::AcousticScheduler>,
+        frame_epoch: u32,
+        tick: u32,
+        use_xy: bool,
+        sync_stats: bool,
+    ) {
+        emit_debug_draw(
+            &mut self.debug_draw,
+            aosoa,
+            entities,
+            &self.hot,
+            &self.rich,
+            &self.factions,
+            &self.budget,
+            self.scheduler.debug_agent_filter,
+            nav,
+            Some(&self.tactical.influence),
+            acoustics,
+            frame_epoch,
+            tick,
+            use_xy,
+        );
+        if sync_stats {
+            self.scheduler.stats.debug_primitives_written = self.debug_draw.header.count;
+        }
     }
 
     #[inline]

@@ -1,11 +1,11 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security Vulnerability Report
-    url: https://github.com/alexandrecoutu82-source/gerry-engine/security/advisories/new
+    url: https://github.com/ClaudTheToad/gerry-engine/security/advisories/new
     about: Privately report security vulnerabilities (do not open public issues).
   - name: Contributing Guide
-    url: https://github.com/alexandrecoutu82-source/gerry-engine/blob/main/CONTRIBUTING.md
+    url: https://github.com/ClaudTheToad/gerry-engine/blob/main/CONTRIBUTING.md
     about: Local setup, ABI codegen rules, feature matrix, and PR checklist.
   - name: Live Interactive Demo (GitHub Pages)
-    url: https://alexandrecoutu82-source.github.io/gerry-engine/
+    url: https://claudthetoad.github.io/gerry-engine/
     about: Try Gerry Engine live in your desktop or mobile browser.

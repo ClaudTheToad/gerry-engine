@@ -1,5 +1,4 @@
 import {
-  DEBUG_MASK_ALL,
   GAME_UI_SLOTS,
   GERRY_ABI_VERSION,
   supportsWasmRelaxedSimd,
@@ -23,11 +22,22 @@ import {
   WebHidDualSenseModule,
 } from '@gerry-engine/platform-input';
 import type {
+  DynamicLightDesc,
   NavDebugLayerOptions,
+  ProjectedDecalDesc,
   QualityPreset,
   RenderBackendKind,
 } from '@gerry-engine/renderer-webgpu';
 import type { EngineUiOverlay, TouchControls } from '@gerry-engine/ui-layer';
+import {
+  type EngineDifficultyPreset,
+  type EngineRunMode,
+  type ParsedEngineUrlFlags,
+  normalizeDirectoryHref,
+  parseEngineUrlFlags,
+  resolveSceneUrl,
+  resolveWasmBaseUrl,
+} from './flags';
 import type { EngineInspectorController, EngineInspectorDebugState } from './inspector';
 import type { EngineRuntimeCore } from './runtime-core';
 import type {
@@ -53,123 +63,21 @@ import type {
   WorkerOutgoingMessage,
 } from './types';
 
-export type EngineRunMode = 'stress' | 'slice' | 'horde';
-export type EngineDifficultyPreset = 'story' | 'normal' | 'stress' | 'mobile';
-
-export interface ParsedEngineUrlFlags {
-  readonly forceWebGL: boolean;
-  readonly forceModeB: boolean;
-  readonly forceSimd128: boolean;
-  readonly quality: QualityPreset;
-  readonly aiQuality: AiQualityTierName;
-  readonly disablePostProcessing: boolean;
-  readonly disableHud: boolean;
-  readonly noBoot: boolean;
-  readonly mode: EngineRunMode;
-  readonly difficulty: EngineDifficultyPreset;
-  readonly seed: number | null;
-  readonly nav: boolean;
-  readonly navdebug: boolean;
-  readonly debugDraw: boolean;
-  readonly debugMask: number;
-  readonly debug: string | null;
-  readonly replay: string | null;
-  readonly e2e: boolean;
-  readonly inspector: boolean;
-}
-
-export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
-  const params = new URLSearchParams(search);
-  const flag = (key: string): boolean => {
-    const val = params.get(key);
-    return val === '1' || val === 'true';
-  };
-  const presetRaw = (params.get('preset') ?? '120hz').toLowerCase();
-  const quality: QualityPreset =
-    presetRaw === 'high' || presetRaw === 'high-60hz' || presetRaw === 'ultra'
-      ? 'high-60hz'
-      : presetRaw === 'mobile' || presetRaw === 'mobile-balanced'
-        ? 'mobile-balanced'
-        : 'competitive-120hz';
-
-  const aiQualityRaw = (params.get('aiQuality') ?? params.get('ai_quality') ?? '').toLowerCase();
-  let aiQuality: AiQualityTierName = 'auto';
-  if (
-    aiQualityRaw === 'mobile' ||
-    aiQualityRaw === 'balanced' ||
-    aiQualityRaw === 'desktop' ||
-    aiQualityRaw === 'ultra' ||
-    aiQualityRaw === 'auto'
-  ) {
-    aiQuality = aiQualityRaw;
-  } else if (params.has('preset')) {
-    if (presetRaw === 'mobile' || presetRaw === 'mobile-balanced') {
-      aiQuality = 'mobile';
-    } else if (presetRaw === 'ultra' || presetRaw === '9950x3d') {
-      aiQuality = 'ultra';
-    } else if (presetRaw === 'high' || presetRaw === 'high-60hz' || presetRaw === 'desktop') {
-      aiQuality = 'desktop';
-    } else if (presetRaw === 'balanced') {
-      aiQuality = 'balanced';
-    }
-  }
-
-  const modeRaw = (params.get('mode') ?? 'stress').toLowerCase();
-  const mode: EngineRunMode =
-    modeRaw === 'slice' ? 'slice' : modeRaw === 'horde' ? 'horde' : 'stress';
-
-  const diffRaw = (params.get('difficulty') ?? 'normal').toLowerCase();
-  const difficulty: EngineDifficultyPreset =
-    diffRaw === 'story' || diffRaw === 'stress' || diffRaw === 'mobile' ? diffRaw : 'normal';
-
-  const seedRaw = params.get('seed');
-  let seed: number | null = null;
-  if (seedRaw !== null && seedRaw.trim() !== '') {
-    const parsed = Number(seedRaw);
-    if (Number.isInteger(parsed) && parsed >= 0) {
-      seed = parsed >>> 0;
-    }
-  }
-
-  const debugRaw = params.get('debug');
-  const debugDraw =
-    flag('debugDraw') || (debugRaw !== null && debugRaw.toLowerCase().split(',').includes('ai'));
-  const maskRaw = params.get('debugMask');
-  let debugMask: number = DEBUG_MASK_ALL;
-  if (maskRaw !== null && maskRaw.trim() !== '') {
-    const parsedMask = Number(maskRaw);
-    if (Number.isFinite(parsedMask) && parsedMask >= 0) {
-      debugMask = parsedMask >>> 0;
-    }
-  }
-
-  return {
-    forceWebGL: flag('forceWebGL'),
-    forceModeB: flag('forceModeB'),
-    forceSimd128: flag('forceSimd128'),
-    quality,
-    aiQuality,
-    disablePostProcessing: flag('noPost'),
-    disableHud: flag('noHud'),
-    noBoot: flag('noBoot'),
-    mode,
-    difficulty,
-    seed,
-    nav: flag('nav'),
-    navdebug: flag('navdebug'),
-    debugDraw,
-    debugMask,
-    debug: debugRaw,
-    replay: params.get('replay'),
-    e2e: flag('e2e'),
-    inspector: flag('inspector'),
-  };
-}
+export {
+  type EngineDifficultyPreset,
+  type EngineRunMode,
+  type ParsedEngineUrlFlags,
+  parseEngineUrlFlags,
+  resolveSceneUrl,
+  resolveWasmBaseUrl,
+} from './flags';
 
 export interface BootstrapEngineOptions {
   readonly canvas: HTMLCanvasElement;
   readonly uiMount: HTMLElement;
   readonly wasmBaseUrl?: string;
+  readonly audioWasmUrl?: string;
+  readonly maxTextureVramBytes?: number;
   readonly dim?: 2 | 3;
   readonly probe?: boolean;
   readonly inspector?: boolean;
@@ -250,6 +158,11 @@ export interface EngineBootstrapHandle {
   setCollisionDebug(enabled: boolean): void;
   setNavDebug(config: boolean | NavDebugLayerOptions): void;
   setDebugDraw(enabled: boolean, categoryMask?: number): void;
+  setAutoLockOnCanvasClick(enabled: boolean): void;
+  setGtaoEnabled(enabled: boolean): void;
+  setDynamicLights(lights: readonly DynamicLightDesc[]): void;
+  setProjectedDecals(decals: readonly ProjectedDecalDesc[]): void;
+  readWorldStateHash(timeoutMs?: number): string | Promise<string>;
   dispose(): Promise<void>;
 }
 
@@ -287,71 +200,6 @@ function createSilentFallbackAudioTransport(
       ch.port2.close();
     },
   };
-}
-
-const DOCUMENT_FILE_EXT_RE = /\.(?:html?|xhtml|php|aspx?)$/i;
-
-function normalizeDirectoryHref(rawHref: string): string {
-  const url = new URL(rawHref);
-  url.search = '';
-  url.hash = '';
-  const lastSeg = url.pathname.slice(url.pathname.lastIndexOf('/') + 1);
-  if (DOCUMENT_FILE_EXT_RE.test(lastSeg)) {
-    url.pathname = url.pathname.slice(0, url.pathname.lastIndexOf('/') + 1);
-  } else if (!url.pathname.endsWith('/')) {
-    url.pathname = `${url.pathname}/`;
-  }
-  return url.href;
-}
-
-/**
- * Resolves a base-aware absolute Wasm directory URL safe for subpath deployments
- * (including repo subpaths with dots like `/3.engine` without a trailing slash)
- * and Dedicated Workers bundled under `/assets/`.
- */
-export function resolveWasmBaseUrl(
-  win: Window,
-  explicit?: string,
-  baseUrl?: string,
-): string {
-  const originHref = win.location?.href ?? 'http://localhost/';
-  const pageDirHref = normalizeDirectoryHref(originHref);
-  if (explicit) {
-    return new URL(explicit, pageDirHref).href.replace(/\/+$/, '');
-  }
-  const viteBase =
-    baseUrl ??
-    (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ??
-    './';
-  const resolvedBase = new URL(viteBase, pageDirHref).href;
-  const baseDirHref = resolvedBase.endsWith('/') ? resolvedBase : `${resolvedBase}/`;
-  return new URL('wasm', baseDirHref).href.replace(/\/+$/, '');
-}
-
-/**
- * Resolves an optional scene URL (`.gcol` or `.gscene.json`) against the Main Thread page
- * directory URL so relative paths such as `/scenes/foundry.gscene.json` or `./scenes/...`
- * keep their origin and directory prefix when forwarded into Dedicated Workers.
- */
-export function resolveSceneUrl(
-  win: Pick<Window, 'location'> | undefined,
-  explicit?: string,
-): string | undefined {
-  if (!explicit) return undefined;
-  if (/^(?:data:|blob:|https?:)/i.test(explicit)) {
-    return explicit;
-  }
-  const rawLoc = win?.location?.href;
-  const originHref =
-    rawLoc && rawLoc !== 'about:blank' && /^https?:/i.test(rawLoc)
-      ? rawLoc
-      : 'http://localhost/';
-  const pageDirHref = normalizeDirectoryHref(originHref);
-  try {
-    return new URL(explicit, pageDirHref).href;
-  } catch {
-    return explicit;
-  }
 }
 
 /**
@@ -568,6 +416,9 @@ export async function bootstrapEngine(
   const forceModeB = options.forceModeB ?? false;
   const forceSimd128 = options.forceSimd128 ?? false;
   const quality = options.quality ?? 'competitive-120hz';
+  const maxTextureVramBytes =
+    options.maxTextureVramBytes ??
+    (quality === 'mobile-balanced' ? 256 * 1024 * 1024 : 512 * 1024 * 1024);
   const enablePostProcessing = options.enablePostProcessing ?? true;
   const enableHud = options.enableHud ?? true;
   const initTimeoutMs = options.initTimeoutMs ?? (forceWebGL ? 60_000 : 30_000);
@@ -667,13 +518,43 @@ export async function bootstrapEngine(
   let silentAudioFallback: SilentFallbackAudioResources | null = null;
   let audioTransport: AudioCommandTransport;
   try {
-    audioHost = await audioHostMod.AudioEngineHost.create({
-      wasmUrlOrSource: `${wasmBaseUrl}/gerry_audio_dsp.wasm`,
-      sampleRate: 48_000,
-      latencyHint: 'interactive',
-      forceTransferableFallback: !useModeA,
-      onProcessorError: (err) => reportRuntimeError(err),
-    });
+    if (options.audioWasmUrl) {
+      audioHost = await audioHostMod.AudioEngineHost.create({
+        wasmUrlOrSource: options.audioWasmUrl,
+        sampleRate: 48_000,
+        latencyHint: 'interactive',
+        forceTransferableFallback: !useModeA,
+        onProcessorError: (err) => reportRuntimeError(err),
+      });
+    } else if (quality === 'mobile-balanced') {
+      try {
+        audioHost = await audioHostMod.AudioEngineHost.create({
+          wasmUrlOrSource: `${wasmBaseUrl}/gerry_audio_dsp.lite.wasm`,
+          profile: 'lite',
+          sampleRate: 48_000,
+          latencyHint: 'interactive',
+          forceTransferableFallback: !useModeA,
+          onProcessorError: (err) => reportRuntimeError(err),
+        });
+      } catch {
+        audioHost = await audioHostMod.AudioEngineHost.create({
+          wasmUrlOrSource: `${wasmBaseUrl}/gerry_audio_dsp.wasm`,
+          profile: 'full',
+          sampleRate: 48_000,
+          latencyHint: 'interactive',
+          forceTransferableFallback: !useModeA,
+          onProcessorError: (err) => reportRuntimeError(err),
+        });
+      }
+    } else {
+      audioHost = await audioHostMod.AudioEngineHost.create({
+        wasmUrlOrSource: `${wasmBaseUrl}/gerry_audio_dsp.wasm`,
+        sampleRate: 48_000,
+        latencyHint: 'interactive',
+        forceTransferableFallback: !useModeA,
+        onProcessorError: (err) => reportRuntimeError(err),
+      });
+    }
     audioTransport = audioHost.transport;
   } catch (err) {
     console.warn(
@@ -945,6 +826,14 @@ export async function bootstrapEngine(
       timer: ReturnType<typeof setTimeout>;
     }
   >();
+  const pendingWorldStateHashes = new Map<
+    number,
+    {
+      resolve: (hash: string) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   const rejectAllPendingMetrics = (err: Error): void => {
     for (const [, waiter] of pendingMetrics) {
@@ -977,6 +866,11 @@ export async function bootstrapEngine(
       waiter.reject(err);
     }
     pendingEntityPoses.clear();
+    for (const [, waiter] of pendingWorldStateHashes) {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    }
+    pendingWorldStateHashes.clear();
   };
 
   let syncGamepadLoopState = (): void => {};
@@ -1085,6 +979,8 @@ export async function bootstrapEngine(
   let negotiatedBackend: RenderBackendKind = forceWebGL ? 'webgl2' : 'webgpu';
   let negotiatedSimd: EngineSimdTier = initialSimdTier;
 
+  let autoLockOnCanvasClick = options.autoLockOnCanvasClick ?? true;
+
   const pointerKeyboard = new PointerKeyboardController({
     transport: inputTransport,
     keybinds,
@@ -1095,7 +991,7 @@ export async function bootstrapEngine(
       toggleEngineHud();
     },
     onPointerLockLost: () => {
-      if (!uiOverlay.isPaused()) {
+      if (autoLockOnCanvasClick && !uiOverlay.isPaused()) {
         uiOverlay.pause();
       }
     },
@@ -1336,6 +1232,13 @@ export async function bootstrapEngine(
               pendingEntityPoses.delete(data.requestId);
               waiter.resolve([...data.poses]);
             }
+          } else if (data.type === 'WORLD_STATE_HASH') {
+            const waiter = pendingWorldStateHashes.get(data.requestId);
+            if (waiter) {
+              clearTimeout(waiter.timer);
+              pendingWorldStateHashes.delete(data.requestId);
+              waiter.resolve(data.hash);
+            }
           } else if (data.type === 'DISPOSED') {
             workerDisposedResolve?.();
             workerDisposedResolve = null;
@@ -1382,6 +1285,13 @@ export async function bootstrapEngine(
                 clearTimeout(posesWaiter.timer);
                 pendingEntityPoses.delete(data.requestId);
                 posesWaiter.reject(err);
+                return;
+              }
+              const hashWaiter = pendingWorldStateHashes.get(data.requestId);
+              if (hashWaiter) {
+                clearTimeout(hashWaiter.timer);
+                pendingWorldStateHashes.delete(data.requestId);
+                hashWaiter.reject(err);
               }
               return;
             }
@@ -1436,6 +1346,7 @@ export async function bootstrapEngine(
         forceSimd128,
         forceWebGL,
         quality,
+        maxTextureVramBytes,
         ...(options.aiQuality ? { aiQuality: options.aiQuality } : {}),
         ...(options.seed !== undefined ? { seed: options.seed } : {}),
         ...(options.tour !== undefined ? { tour: options.tour } : {}),
@@ -1516,6 +1427,7 @@ export async function bootstrapEngine(
         forceSimd128,
         forceWebGL,
         quality,
+        maxTextureVramBytes,
         aiQuality: options.aiQuality,
         seed: options.seed,
         tour: options.tour,
@@ -1773,7 +1685,7 @@ export async function bootstrapEngine(
   const onCanvasClick = (): void => {
     if (uiOverlay.isPaused()) return;
     resumeAudioSafe();
-    if (options.autoLockOnCanvasClick ?? true) {
+    if (autoLockOnCanvasClick) {
       if (win.document.pointerLockElement !== canvas) {
         void pointerKeyboard.requestRawPointerLock(canvas);
       }
@@ -2195,6 +2107,71 @@ export async function bootstrapEngine(
     inspectorController?.notify();
   };
 
+  const setAutoLockOnCanvasClickFn = (enabled: boolean): void => {
+    autoLockOnCanvasClick = Boolean(enabled);
+    if (!autoLockOnCanvasClick && pointerKeyboard.isPointerLocked()) {
+      try {
+        (win.document as unknown as { exitPointerLock?: () => void }).exitPointerLock?.();
+      } catch {
+        // Ignore environments without Document.exitPointerLock
+      }
+    }
+  };
+
+  const setGtaoEnabledFn = (enabled: boolean): void => {
+    if (worker && !workerFailed) {
+      const msg: WorkerIncomingMessage = { type: 'SET_GTAO_ENABLED', enabled: Boolean(enabled) };
+      worker.postMessage(msg);
+    } else if (mainThreadCore) {
+      void mainThreadCore.setGtaoEnabled(Boolean(enabled));
+    }
+    inspectorController?.notify();
+  };
+
+  const setDynamicLightsFn = (lights: readonly DynamicLightDesc[]): void => {
+    if (worker && !workerFailed) {
+      const msg: WorkerIncomingMessage = { type: 'SET_DYNAMIC_LIGHTS', lights };
+      worker.postMessage(msg);
+    } else if (mainThreadCore) {
+      mainThreadCore.setDynamicLights(lights);
+    }
+  };
+
+  const setProjectedDecalsFn = (decals: readonly ProjectedDecalDesc[]): void => {
+    if (worker && !workerFailed) {
+      const msg: WorkerIncomingMessage = { type: 'SET_PROJECTED_DECALS', decals };
+      worker.postMessage(msg);
+    } else if (mainThreadCore) {
+      mainThreadCore.setProjectedDecals(decals);
+    }
+  };
+
+  const readWorldStateHashFn = (timeoutMs = 20_000): string | Promise<string> => {
+    if (mainThreadCore) {
+      return mainThreadCore.readWorldStateHash();
+    }
+    if (workerFailed) {
+      return Promise.reject(workerFailureError ?? new Error('Engine worker crashed'));
+    }
+    if (!worker || disposed) {
+      return Promise.reject(new Error('Engine runtime has been disposed'));
+    }
+    const safeTimeoutMs =
+      Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
+    const requestId = nextMetricsReqId++;
+    return new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingWorldStateHashes.delete(requestId);
+        reject(
+          new Error(`Timed out waiting for worker WORLD_STATE_HASH (requestId=${requestId})`),
+        );
+      }, safeTimeoutMs);
+      pendingWorldStateHashes.set(requestId, { resolve, reject, timer });
+      const msg: WorkerIncomingMessage = { type: 'REQUEST_WORLD_STATE_HASH', requestId };
+      worker!.postMessage(msg);
+    });
+  };
+
   if (inspectorEnabled) {
     const { EngineInspectorController } = await import('./inspector');
     inspectorController = new EngineInspectorController({
@@ -2214,10 +2191,12 @@ export async function bootstrapEngine(
       requestMetrics: requestMetricsFn,
       requestNavSnapshot: requestNavSnapshotFn,
       requestAiSnapshot: requestAiSnapshotFn,
+      requestWorldStateHash: readWorldStateHashFn,
       setPaused: setPausedFn,
       setDebugDraw: setDebugDrawFn,
       setNavDebug: setNavDebugFn,
       setCollisionDebug: setCollisionDebugFn,
+      setGtaoEnabled: setGtaoEnabledFn,
       setBusGain: setEngineBusGain,
       toggleHud: toggleEngineHud,
     });
@@ -2308,6 +2287,11 @@ export async function bootstrapEngine(
     setCollisionDebug: setCollisionDebugFn,
     setNavDebug: setNavDebugFn,
     setDebugDraw: setDebugDrawFn,
+    setAutoLockOnCanvasClick: setAutoLockOnCanvasClickFn,
+    setGtaoEnabled: setGtaoEnabledFn,
+    setDynamicLights: setDynamicLightsFn,
+    setProjectedDecals: setProjectedDecalsFn,
+    readWorldStateHash: readWorldStateHashFn,
     dispose(): Promise<void> {
       if (disposePromise) return disposePromise;
       disposePromise = (async () => {

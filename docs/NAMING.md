@@ -10,13 +10,13 @@ Gerry Engine unifies all public npm packages, Rust crates, compiled WebAssembly 
 | Private apps | `@gerry-engine/sandbox`, `@gerry-engine/bench-harness` | `apps/*` | Private (`private: true`) |
 | Rust crates | `gerry-abi`, `gerry-sim`, `gerry-audio-dsp` | `crates/gerry-*` | Published to crates.io |
 | Rust build tooling | `xtask` | `crates/xtask` | Private (`publish = false`) |
-| Wasm binaries | `gerry_sim_simd128.wasm`, `gerry_sim_relaxed.wasm`, `gerry_audio_dsp.wasm` | `packages/abi/wasm/` & GitHub Releases | Signed release assets |
+| Wasm binaries | `gerry_sim_simd128.wasm`, `gerry_sim_relaxed.wasm`, `gerry_sim_2d_simd128.wasm`, `gerry_sim_2d_relaxed.wasm`, `gerry_audio_dsp.wasm`, `gerry_audio_dsp.lite.wasm` | `packages/abi/wasm/` & GitHub Releases | Signed release assets |
 | UI CSS & AudioWorklet | `.ge-*` classes, `gerry-audio-dsp-processor` | `packages/ui-layer`, `packages/audio-host` | Public runtime DOM/Audio contract |
-| GitHub repository | `alexandrecoutu82-source/gerry-engine` | Provenance, `gerry.lock.json`, `Cargo.toml`, `package.json` | Canonical GitHub repo slug |
+| GitHub repository | `ClaudTheToad/gerry-engine` | Provenance, `gerry.lock.json`, `Cargo.toml`, `package.json` | Canonical GitHub repo slug |
 
 ## Repository Slug Rule
 
-The GitHub repository slug **`alexandrecoutu82-source/gerry-engine`** is pinned across Sigstore OIDC certificate SANs, `gh attestation verify --repo ... --signer-workflow ...`, npm provenance `repository.url`, and `gerry.lock.json`. Keep this slug consistent unless performing a coordinated transfer and re-release.
+The GitHub repository slug **`ClaudTheToad/gerry-engine`** is pinned across Sigstore OIDC certificate SANs, `gh attestation verify --repo ... --signer-workflow ...`, npm provenance `repository.url`, and `gerry.lock.json`. Keep this slug consistent unless performing a coordinated transfer and re-release.
 
 ## Lockstep Versioning (`0.4.0`)
 

@@ -1,11 +1,14 @@
 import type { GAME_UI_SLOTS } from '@gerry-engine/abi';
 import type {
+  AdaptiveTriggerEffect,
   GamepadButtonInput,
   InputTransport,
   MouseButtonInput,
 } from '@gerry-engine/platform-input';
 import type {
+  DynamicLightDesc,
   NavDebugLayerOptions,
+  ProjectedDecalDesc,
   QualityPreset,
   RenderBackendKind,
   ShadowAtlasResolution,
@@ -23,7 +26,7 @@ import type {
   EngineRuntimeMetrics,
   EngineStateProbe,
 } from '@gerry-engine/runtime';
-import type { EngineUiOverlay } from '@gerry-engine/ui-layer';
+import type { EngineUiOverlay, TouchControls } from '@gerry-engine/ui-layer';
 
 declare const brand: unique symbol;
 type Brand<T, B extends string> = T & { readonly [brand]: B };
@@ -516,6 +519,7 @@ export interface Audio {
   play2d(sound: SoundId, opts?: Omit<Play3DOptions, 'attach'>): VoiceId;
   stop(v: VoiceId, fadeMs?: number): void;
   setBusGain(bus: BusName | 'master', gain: number): void;
+  setBusLpf(bus: BusName, cutoffHz: number, smoothMs?: number): void;
   getVoiceOcclusion(v: VoiceId | number): number;
   setReverbParams(params: AudioReverbParams): void;
   readonly builtin: {
@@ -524,6 +528,9 @@ export interface Audio {
     readonly footstep: SoundId;
     readonly explosion: SoundId;
     readonly ping: SoundId;
+    readonly dialogue: SoundId;
+    readonly music: SoundId;
+    readonly ambience: SoundId;
   };
 }
 
@@ -1102,6 +1109,8 @@ export interface SceneFacade {
   setGroup(nameOrId: string | number, enabled: boolean, gain?: number): boolean;
   setReverbZone(name: string): boolean;
   emitterVoice(id: string): VoiceId | undefined;
+  setLights(lights: readonly SceneDynamicLightSpec[]): void;
+  setDecals(decals: readonly SceneProjectedDecalSpec[]): void;
   setNodePose(
     name: string,
     x: number,
@@ -1220,11 +1229,19 @@ export interface CreateGameOptions<M extends GameManifest = GameManifest> {
   readonly onRuntimeError?: (err: Error) => void;
 }
 
+export type DualSenseTriggerConfig =
+  | AdaptiveTriggerEffect
+  | {
+      readonly left?: AdaptiveTriggerEffect;
+      readonly right?: AdaptiveTriggerEffect;
+    };
+
 export interface GameHandle {
   readonly hostMode: 'worker-sab' | 'main-fallback';
   readonly backend: RenderBackendKind;
   readonly inputTransport: InputTransport;
   readonly uiOverlay: EngineUiOverlay;
+  readonly touchControls: TouchControls;
   readonly ready: Promise<void>;
   readonly nav: EngineNavApi;
   readonly ai: EngineAiBridgeApi;
@@ -1234,11 +1251,18 @@ export interface GameHandle {
   requestMetrics(timeoutMs?: number): Promise<EngineRuntimeMetrics>;
   requestNavSnapshot(timeoutMs?: number): Promise<EngineNavSnapshot>;
   requestAiSnapshot(timeoutMs?: number): Promise<EngineAiSnapshot>;
+  readWorldStateHash(timeoutMs?: number): string | Promise<string>;
   resumeAudio(): Promise<void>;
   toggleHud(): void;
   setNavDebug(config: boolean | NavDebugLayerOptions): void;
   setDebugDraw(enabled: boolean, categoryMask?: number): void;
   setPaused(paused: boolean): void;
+  setAutoLockOnCanvasClick(enabled: boolean): void;
+  setGtaoEnabled(enabled: boolean): void;
+  setDynamicLights(lights: readonly DynamicLightDesc[]): void;
+  setProjectedDecals(decals: readonly ProjectedDecalDesc[]): void;
+  triggerDualRumble(strong: number, weak: number, durationMs?: number): Promise<boolean>;
+  setDualSenseTriggers(cfg: DualSenseTriggerConfig): Promise<boolean>;
   dispose(): Promise<void>;
 }
 

@@ -3473,6 +3473,569 @@ mod runtime {
             physics.step_and_sync_awake(1.0 / 60.0, &mut world);
             assert!(world.entity_position(pid).iter().all(|v| v.is_finite()));
         }
+
+        #[test]
+        fn debug_draw_nav_portals_tactical_heatmap_and_acoustic_rays_respect_masks_and_cap() {
+            let boxes = build_static_scene_boxes();
+            let mut scene = StaticScene::from_default_boxes(&boxes);
+            let world = new_test_world();
+            let mut physics = DefaultPhysicsBackend::new();
+            physics.init_static_scene(&scene);
+
+            let mut nav = crate::nav::NavWorld::boxed_new();
+            assert!(nav.grid.configure(NavGridDesc::default_stress()));
+            nav.grid.bake_static(&mut scene);
+            assert!(nav.sync_tiles() > 0);
+            assert!(nav.tiles.sector_count > 0);
+
+            let mut ai = crate::ai::AiWorld::boxed_new();
+            // Fill ALL 4,096 cells across threat, ally, and danger to prove <= 256 cap holds!
+            for idx in 0..crate::ai::tactical::TACTICAL_MAP_CELLS {
+                ai.tactical.influence.threat[idx] = ((idx % 97) + 1) as f32 * 0.1;
+                ai.tactical.influence.ally[idx] = ((idx % 53) + 1) as f32 * 0.05;
+                ai.tactical.influence.danger[idx] = ((idx % 31) + 1) as f32 * 0.2;
+            }
+
+            let mut acoustics = crate::acoustics::AcousticScheduler::new();
+            let mut outbox = [AudioCommandPacket::nop(); AUDIO_WASM_INBOX_CAPACITY];
+            // Voice 10: clear LOS in open arena; Voice 11: blocked by West chamber wall
+            let listener = Vec3::new(15.0, 2.0, -30.0);
+            assert!(acoustics
+                .register_voice(
+                    10,
+                    crate::acoustics::SFX_ASSET_PILLAR_BEACON,
+                    gerry_abi::AUDIO_BUS_AMBIENCE,
+                    5,
+                    u32::MAX,
+                    [15.0, 2.0, -20.0],
+                    0.8,
+                    0x0100,
+                    0,
+                    0,
+                    0,
+                    &physics,
+                    listener,
+                    &mut outbox,
+                )
+                .is_some());
+            assert!(acoustics
+                .register_voice(
+                    11,
+                    crate::acoustics::SFX_ASSET_CHAMBER_HUM,
+                    gerry_abi::AUDIO_BUS_AMBIENCE,
+                    5,
+                    u32::MAX,
+                    [30.0, 2.0, -30.0],
+                    0.85,
+                    0x0100,
+                    0,
+                    0,
+                    0,
+                    &physics,
+                    listener,
+                    &mut outbox,
+                )
+                .is_some());
+            assert!(acoustics.vis_ray_count() > 0);
+            assert!(acoustics.vis_ray_count() <= crate::acoustics::MAX_VIS_RAYS);
+
+            let mut buf: Box<DebugDrawBuffer> = unsafe { alloc_boxed_zeroed() };
+            let flow_cat = gerry_abi::DEBUG_MASK_FLOW_FIELD.trailing_zeros() as u16;
+            let tactical_cat = gerry_abi::DEBUG_MASK_TACTICAL.trailing_zeros() as u16;
+            let noise_cat = gerry_abi::DEBUG_MASK_NOISE.trailing_zeros() as u16;
+
+            for use_xy in [false, true] {
+                // 1. DEBUG_MASK_FLOW_FIELD: sector boundary grid lines + bright cyan portals (<= 256)
+                ai.budget.debug_mask = gerry_abi::DEBUG_MASK_FLOW_FIELD;
+                crate::ai::scheduler::emit_debug_draw(
+                    &mut buf,
+                    &world,
+                    None,
+                    &ai.hot,
+                    &ai.rich,
+                    &ai.factions,
+                    &ai.budget,
+                    GAME_NONE_ENTITY,
+                    Some(&nav),
+                    Some(&ai.tactical.influence),
+                    Some(&acoustics),
+                    1,
+                    1,
+                    use_xy,
+                );
+                let flow_cnt = buf.header.count as usize;
+                assert!(flow_cnt > 0 && flow_cnt <= 256, "flow_cnt={flow_cnt}");
+                assert_eq!(buf.header.dropped, 0);
+                let flow_slice = &buf.prims[..flow_cnt];
+                assert!(flow_slice
+                    .iter()
+                    .all(|p| { p.category == flow_cat && p.kind == gerry_abi::DEBUG_PRIM_LINE }));
+                assert!(flow_slice.iter().any(|p| p.color_rgba8 == 0xFFFF_FF00));
+                assert!(flow_slice.iter().any(|p| p.color_rgba8 == 0xFF66_6622));
+
+                // 2. DEBUG_MASK_TACTICAL: top-K threat (red), ally (blue/cyan), danger (amber) (<= 256)
+                ai.budget.debug_mask = gerry_abi::DEBUG_MASK_TACTICAL;
+                crate::ai::scheduler::emit_debug_draw(
+                    &mut buf,
+                    &world,
+                    None,
+                    &ai.hot,
+                    &ai.rich,
+                    &ai.factions,
+                    &ai.budget,
+                    GAME_NONE_ENTITY,
+                    Some(&nav),
+                    Some(&ai.tactical.influence),
+                    Some(&acoustics),
+                    2,
+                    2,
+                    use_xy,
+                );
+                let tac_cnt = buf.header.count as usize;
+                assert!(tac_cnt > 0 && tac_cnt <= 256, "tac_cnt={tac_cnt}");
+                assert_eq!(buf.header.dropped, 0);
+                let tac_slice = &buf.prims[..tac_cnt];
+                let expected_kind = if use_xy {
+                    gerry_abi::DEBUG_PRIM_POINT
+                } else {
+                    gerry_abi::DEBUG_PRIM_CIRCLE
+                };
+                assert!(tac_slice
+                    .iter()
+                    .all(|p| p.category == tactical_cat && p.kind == expected_kind));
+                assert!(tac_slice.iter().any(|p| p.color_rgba8 == 0xFF22_22FF));
+                assert!(tac_slice.iter().any(|p| p.color_rgba8 == 0xFFFF_BB22));
+                assert!(tac_slice.iter().any(|p| p.color_rgba8 == 0xFF11_99FF));
+
+                // 3. DEBUG_MASK_NOISE: emerald (clear) + crimson/amber (blocked) acoustic rays
+                ai.budget.debug_mask = gerry_abi::DEBUG_MASK_NOISE;
+                crate::ai::scheduler::emit_debug_draw(
+                    &mut buf,
+                    &world,
+                    None,
+                    &ai.hot,
+                    &ai.rich,
+                    &ai.factions,
+                    &ai.budget,
+                    GAME_NONE_ENTITY,
+                    Some(&nav),
+                    Some(&ai.tactical.influence),
+                    Some(&acoustics),
+                    3,
+                    3,
+                    use_xy,
+                );
+                let noise_cnt = buf.header.count as usize;
+                assert!(
+                    noise_cnt > 0 && noise_cnt <= crate::acoustics::MAX_VIS_RAYS,
+                    "noise_cnt={noise_cnt}"
+                );
+                assert_eq!(buf.header.dropped, 0);
+                let noise_slice = &buf.prims[..noise_cnt];
+                assert!(noise_slice
+                    .iter()
+                    .all(|p| { p.category == noise_cat && p.kind == gerry_abi::DEBUG_PRIM_LINE }));
+                assert!(noise_slice.iter().any(|p| p.color_rgba8 == 0xFF44_FF88));
+                assert!(noise_slice.iter().any(|p| p.color_rgba8 == 0xFF33_66FF));
+
+                // 4. Combined DEBUG_MASK_ALL remains well within 4096 primitive cap
+                ai.budget.debug_mask = gerry_abi::DEBUG_MASK_ALL;
+                crate::ai::scheduler::emit_debug_draw(
+                    &mut buf,
+                    &world,
+                    None,
+                    &ai.hot,
+                    &ai.rich,
+                    &ai.factions,
+                    &ai.budget,
+                    GAME_NONE_ENTITY,
+                    Some(&nav),
+                    Some(&ai.tactical.influence),
+                    Some(&acoustics),
+                    4,
+                    4,
+                    use_xy,
+                );
+                let all_cnt = buf.header.count as usize;
+                assert!(all_cnt <= gerry_abi::DEBUG_DRAW_MAX_PRIMITIVES);
+                assert_eq!(buf.header.dropped, 0);
+                let all_slice = &buf.prims[..all_cnt];
+                assert!(all_slice.iter().any(|p| p.category == flow_cat));
+                assert!(all_slice.iter().any(|p| p.category == tactical_cat));
+                assert!(all_slice.iter().any(|p| p.category == noise_cat));
+            }
+
+            // 5. Verify ring-buffer wraparound at MAX_VIS_RAYS = 64 without heap allocation
+            for i in 0..20u16 {
+                let _ = acoustics.register_voice(
+                    100 + i,
+                    crate::acoustics::SFX_ASSET_PILLAR_BEACON,
+                    gerry_abi::AUDIO_BUS_AMBIENCE,
+                    5,
+                    u32::MAX,
+                    [15.0 + (i as f32) * 0.5, 2.0, -20.0],
+                    0.5,
+                    0x0100,
+                    0,
+                    0,
+                    1,
+                    &physics,
+                    listener,
+                    &mut outbox,
+                );
+            }
+            assert_eq!(acoustics.vis_ray_count(), crate::acoustics::MAX_VIS_RAYS);
+
+            // mark_all_dirty clears stale rays before re-probing on next tick
+            acoustics.mark_all_dirty();
+            assert_eq!(acoustics.vis_ray_count(), 0);
+            acoustics.step_60hz_acoustics_tick(1, listener, &physics, &world, &mut outbox);
+            assert!(acoustics.vis_ray_count() > 0);
+            assert!(acoustics.vis_ray_count() <= crate::acoustics::MAX_VIS_RAYS);
+        }
+
+        #[test]
+        fn debug_draw_world_sim_c_abi_hooks_and_presentation_frame_refresh() {
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                sim_scene_clear();
+
+                #[cfg(all(feature = "dim2", not(feature = "dim3")))]
+                {
+                    // Commit a DIM2 GCOL scene (`ground_axes == [0, 1]`) with a single interior box
+                    // so 3-ray XY acoustic probes, XY NavTileCache portals, and XY tactical points run.
+                    let mat = gerry_abi::GcolMaterial {
+                        name_hash: 1,
+                        absorption_u16: 60_000,
+                        tau_mm: 0,
+                        friction_u8: 80,
+                        restitution_u8: 10,
+                        mat_flags: gerry_abi::GCOL_MAT_FLAG_ENCLOSURE_WALL,
+                        surface_class: 2,
+                        _reserved: 0,
+                    };
+                    let shape = gerry_abi::GcolShape {
+                        name_hash: 1,
+                        kind: gerry_abi::GCOL_SHAPE_BOX,
+                        material_id: 0,
+                        flags: gerry_abi::GCOL_SHAPE_FLAG_PHYS
+                            | gerry_abi::GCOL_SHAPE_FLAG_ACOUSTIC
+                            | gerry_abi::GCOL_SHAPE_FLAG_AXIS_ALIGNED,
+                        group_id: 0,
+                        box_ref: 0,
+                        aabb_min: [-1.0, -4.0, -1.0],
+                        aabb_max: [1.0, 4.0, 1.0],
+                        ..gerry_abi::GcolShape::zeroed()
+                    };
+                    let gbox = gerry_abi::GcolBox {
+                        center: [0.0, 0.0, 0.0],
+                        half_extents: [1.0, 4.0, 1.0],
+                        quat_xyzw: [0.0, 0.0, 0.0, 1.0],
+                        angle_rad: 0.0,
+                        _reserved: 0,
+                    };
+                    let align16 = |v: usize| (v + 15) & !15;
+                    let dir_start = gerry_abi::GCOL_HEADER_BYTES;
+                    let off_matl = align16(dir_start + 3 * gerry_abi::GcolSectionEntry::SIZE);
+                    let off_shap = align16(off_matl + gerry_abi::GcolMaterial::SIZE);
+                    let off_boxs = align16(off_shap + gerry_abi::GcolShape::SIZE);
+                    let total = align16(off_boxs + gerry_abi::GcolBox::SIZE);
+                    let entries = [
+                        gerry_abi::GcolSectionEntry {
+                            tag: gerry_abi::GCOL_TAG_MATL,
+                            offset: off_matl as u32,
+                            size: gerry_abi::GcolMaterial::SIZE as u32,
+                            count: 1,
+                        },
+                        gerry_abi::GcolSectionEntry {
+                            tag: gerry_abi::GCOL_TAG_SHAP,
+                            offset: off_shap as u32,
+                            size: gerry_abi::GcolShape::SIZE as u32,
+                            count: 1,
+                        },
+                        gerry_abi::GcolSectionEntry {
+                            tag: gerry_abi::GCOL_TAG_BOXS,
+                            offset: off_boxs as u32,
+                            size: gerry_abi::GcolBox::SIZE as u32,
+                            count: 1,
+                        },
+                    ];
+                    let hdr = gerry_abi::GcolHeader {
+                        magic: gerry_abi::GCOL_MAGIC,
+                        version_major: gerry_abi::GCOL_VERSION_MAJOR,
+                        version_minor: 0,
+                        flags: gerry_abi::GCOL_FLAG_DIM2,
+                        section_count: 3,
+                        header_bytes: gerry_abi::GCOL_HEADER_BYTES as u16,
+                        total_bytes: total as u32,
+                        shape_count: 1,
+                        world_aabb_min: [-32.0, -32.0, -4.0],
+                        world_aabb_max: [32.0, 32.0, 4.0],
+                        payload_hash: 0,
+                        cook_info: 0,
+                        _reserved: 0,
+                    };
+                    let mut blob = vec![0u8; total];
+                    let pod = |ptr: *const u8, len: usize| core::slice::from_raw_parts(ptr, len);
+                    blob[..gerry_abi::GCOL_HEADER_BYTES].copy_from_slice(pod(
+                        (&hdr as *const gerry_abi::GcolHeader) as *const u8,
+                        gerry_abi::GCOL_HEADER_BYTES,
+                    ));
+                    for (i, e) in entries.iter().enumerate() {
+                        let off = dir_start + i * gerry_abi::GcolSectionEntry::SIZE;
+                        blob[off..off + gerry_abi::GcolSectionEntry::SIZE].copy_from_slice(pod(
+                            (e as *const gerry_abi::GcolSectionEntry) as *const u8,
+                            gerry_abi::GcolSectionEntry::SIZE,
+                        ));
+                    }
+                    blob[off_matl..off_matl + gerry_abi::GcolMaterial::SIZE].copy_from_slice(pod(
+                        (&mat as *const gerry_abi::GcolMaterial) as *const u8,
+                        gerry_abi::GcolMaterial::SIZE,
+                    ));
+                    blob[off_shap..off_shap + gerry_abi::GcolShape::SIZE].copy_from_slice(pod(
+                        (&shape as *const gerry_abi::GcolShape) as *const u8,
+                        gerry_abi::GcolShape::SIZE,
+                    ));
+                    blob[off_boxs..off_boxs + gerry_abi::GcolBox::SIZE].copy_from_slice(pod(
+                        (&gbox as *const gerry_abi::GcolBox) as *const u8,
+                        gerry_abi::GcolBox::SIZE,
+                    ));
+                    let hash = gerry_abi::gcol_compute_blob_hash(&blob);
+                    blob[48..56].copy_from_slice(&hash.to_le_bytes());
+
+                    let dst = sim_scene_stage_alloc(blob.len() as u32);
+                    assert!(!dst.is_null());
+                    core::ptr::copy_nonoverlapping(blob.as_ptr(), dst, blob.len());
+                    assert_eq!(sim_scene_commit(blob.len() as u32), GCOL_STATUS_OK);
+                }
+
+                let cfg = &mut *sim_config_ptr();
+                *cfg = WorldConfig::zeroed();
+                cfg.abi_version = GERRY_ABI_VERSION;
+                cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
+                cfg.flags = gerry_abi::WORLD_FLAG_AI_ENABLED
+                    | gerry_abi::WORLD_FLAG_NAV_ENABLED
+                    | gerry_abi::WORLD_FLAG_BUILTIN_PLAYER;
+                cfg.body_capacity = 8;
+                cfg.seed = 99;
+                cfg.camera_pos = [-8.0, 2.0, 0.0];
+                cfg.camera_quat = [0.0, 0.0, 0.0, 1.0];
+                *sim_build_tables_ptr() = WorldBuildTables::zeroed();
+                sim_init_configured();
+
+                let cmd = &mut *sim_cmd_ptr();
+                cmd.header.magic = gerry_abi::GAME_CMD_MAGIC;
+                cmd.header.abi_version = GERRY_ABI_VERSION;
+                cmd.header.capacity = gerry_abi::GAME_CMD_CAPACITY as u32;
+
+                let e0 = sim_entity_alloc();
+                assert_ne!(e0, GAME_NONE_ENTITY);
+                let mut n_cmds = 0usize;
+                let mut push = |c: gerry_abi::GameCommand| {
+                    cmd.slots[n_cmds] = c;
+                    n_cmds += 1;
+                };
+
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_NAV_CONFIGURE,
+                    flags: 0,
+                    aux16: 0,
+                    target: 0,
+                    payload: gerry_abi::GameCommandPayload {
+                        nav: gerry_abi::NavPayload {
+                            coords: [-32.0, -32.0, 1.0, 0.0],
+                            arg0: 64,
+                            arg1: 64,
+                        },
+                    },
+                });
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_SPAWN_LIGHT,
+                    flags: 0,
+                    aux16: 0,
+                    target: e0,
+                    payload: gerry_abi::GameCommandPayload {
+                        spawn: gerry_abi::SpawnPayload {
+                            pos: [8.0, 2.0, 0.0],
+                            scale: 1.0,
+                            tags: 0,
+                            cohort_bucket: 0,
+                            phys_material: 0,
+                            spawn_flags: gerry_abi::SPAWN_FLAG_RENDERABLE
+                                | gerry_abi::SPAWN_FLAG_TIER_B,
+                        },
+                    },
+                });
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_AI_AGENT_SET,
+                    flags: 0,
+                    aux16: 0,
+                    target: e0,
+                    payload: gerry_abi::GameCommandPayload {
+                        ai: gerry_abi::AiPayload {
+                            pos: [8.0, 2.0, 0.0],
+                            scalar: 20.0,
+                            arg0: gerry_abi::pack_ai_agent_word(
+                                gerry_abi::AI_BRAIN_FSM,
+                                1,
+                                gerry_abi::AI_LOD_FULL,
+                                gerry_abi::AI_AGENT_FLAG_TARGETABLE,
+                            ),
+                            arg1: 0,
+                        },
+                    },
+                });
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_PLAY_SOUND_3D,
+                    flags: gerry_abi::pack_bus_and_flags(
+                        gerry_abi::AUDIO_BUS_COMBAT,
+                        5,
+                        true,
+                        true,
+                    ),
+                    aux16: 0,
+                    target: 77,
+                    payload: gerry_abi::GameCommandPayload {
+                        sound: gerry_abi::Sound3DPayload {
+                            pos: [8.0, 2.0, 0.0],
+                            gain_unorm16: 50_000,
+                            pitch_q8_8: 256,
+                            duration_ticks: 60,
+                            fade_ms: 0,
+                            attach_entity: GAME_NONE_ENTITY,
+                        },
+                    },
+                });
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_AI_SET_DEBUG_MASK,
+                    flags: 0,
+                    aux16: 0,
+                    target: 0,
+                    payload: gerry_abi::GameCommandPayload {
+                        ai: gerry_abi::AiPayload {
+                            pos: [0.0; 3],
+                            scalar: 0.0,
+                            arg0: gerry_abi::DEBUG_MASK_FLOW_FIELD
+                                | gerry_abi::DEBUG_MASK_TACTICAL
+                                | gerry_abi::DEBUG_MASK_NOISE,
+                            arg1: GAME_NONE_ENTITY,
+                        },
+                    },
+                });
+                cmd.header.count = n_cmds as u32;
+
+                // Fixed-timestep tick populates portals, tactical influence markers, and acoustic rays
+                let _ = sim_step_frame(1.0 / 60.0);
+                let flow_cat = gerry_abi::DEBUG_MASK_FLOW_FIELD.trailing_zeros() as u16;
+                let tac_cat = gerry_abi::DEBUG_MASK_TACTICAL.trailing_zeros() as u16;
+                let noise_cat = gerry_abi::DEBUG_MASK_NOISE.trailing_zeros() as u16;
+
+                let dbg = &*sim_debug_draw_ptr();
+                let count = dbg.header.count as usize;
+                assert!(count > 0 && count <= gerry_abi::DEBUG_DRAW_MAX_PRIMITIVES);
+                assert_eq!(dbg.header.dropped, 0);
+                let prims = &dbg.prims[..count];
+                assert!(prims.iter().any(|p| p.category == flow_cat));
+                assert!(prims.iter().any(|p| p.category == tac_cat));
+                assert!(prims.iter().any(|p| p.category == noise_cat));
+
+                // 120Hz presentation-only frame (`steps_taken == 0`) also refreshes all 3 categories
+                let _ = sim_step_frame(1.0 / 120.0);
+                let dbg_pres = &*sim_debug_draw_ptr();
+                let pres_count = dbg_pres.header.count as usize;
+                assert!(pres_count > 0 && pres_count <= gerry_abi::DEBUG_DRAW_MAX_PRIMITIVES);
+                let pres_prims = &dbg_pres.prims[..pres_count];
+                assert!(pres_prims.iter().any(|p| p.category == flow_cat));
+                assert!(pres_prims.iter().any(|p| p.category == tac_cat));
+                assert!(pres_prims.iter().any(|p| p.category == noise_cat));
+
+                sim_scene_clear();
+            }
+        }
+
+        #[cfg(all(feature = "dim3", feature = "vertical-slice"))]
+        #[test]
+        fn debug_draw_slice_vault_door_shows_blocked_then_clear_acoustic_rays_and_portals() {
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                sim_scene_clear();
+                let cfg = &mut *sim_config_ptr();
+                *cfg = WorldConfig::zeroed();
+                cfg.abi_version = GERRY_ABI_VERSION;
+                cfg.mode = gerry_abi::GAME_WORLD_MODE_SLICE;
+                cfg.flags = gerry_abi::WORLD_FLAG_BUILTIN_PLAYER;
+                cfg.difficulty = 1;
+                cfg.seed = 321;
+                cfg.camera_quat = [0.0, 0.0, 0.0, 1.0];
+                *sim_build_tables_ptr() = WorldBuildTables::zeroed();
+                sim_init_configured();
+
+                let cmd = &mut *sim_cmd_ptr();
+                cmd.header.magic = gerry_abi::GAME_CMD_MAGIC;
+                cmd.header.abi_version = GERRY_ABI_VERSION;
+                cmd.header.capacity = gerry_abi::GAME_CMD_CAPACITY as u32;
+                cmd.slots[0] = gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_AI_SET_DEBUG_MASK,
+                    flags: 0,
+                    aux16: 0,
+                    target: 0,
+                    payload: gerry_abi::GameCommandPayload {
+                        ai: gerry_abi::AiPayload {
+                            pos: [0.0; 3],
+                            scalar: 0.0,
+                            arg0: gerry_abi::DEBUG_MASK_FLOW_FIELD | gerry_abi::DEBUG_MASK_NOISE,
+                            arg1: GAME_NONE_ENTITY,
+                        },
+                    },
+                };
+                cmd.header.count = 1;
+
+                // Before breach: Door D blocks Corridor B / Hall A -> Arena C beacons (`0xFF33_66FF`)
+                let _ = sim_step_frame(1.0 / 60.0);
+                let dbg_closed = &*sim_debug_draw_ptr();
+                let cnt_closed = dbg_closed.header.count as usize;
+                assert!(cnt_closed > 0 && cnt_closed <= gerry_abi::DEBUG_DRAW_MAX_PRIMITIVES);
+                let noise_cat = gerry_abi::DEBUG_MASK_NOISE.trailing_zeros() as u16;
+                let flow_cat = gerry_abi::DEBUG_MASK_FLOW_FIELD.trailing_zeros() as u16;
+                assert!(dbg_closed.prims[..cnt_closed]
+                    .iter()
+                    .any(|p| p.category == flow_cat && p.color_rgba8 == 0xFFFF_FF00));
+                assert!(dbg_closed.prims[..cnt_closed]
+                    .iter()
+                    .any(|p| p.category == noise_cat && p.color_rgba8 == 0xFF33_66FF));
+
+                // Move player directly in front of Door D at `(-1.0, 1.6, -3.0)` and breach
+                {
+                    let _l = lock_sim_host();
+                    let sim = (*WORLD_SIM.0.get()).as_mut().unwrap();
+                    if let Some(sw) = sim.slice.as_mut() {
+                        sw.player.pos = [-1.0, 1.6, -3.0];
+                        sw.player.prev_pos = sw.player.pos;
+                    }
+                    sim.camera.curr_pos = Vec3::new(-1.0, 1.6, -3.0);
+                    sim.camera.prev_pos = sim.camera.curr_pos;
+                }
+                cmd.slots[0] = gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_SLICE_BREACH_DOOR,
+                    flags: 0,
+                    aux16: 0,
+                    target: 0,
+                    payload: gerry_abi::GameCommandPayload { raw_words: [0; 6] },
+                };
+                cmd.header.count = 1;
+                let _ = sim_step_ticks(55);
+
+                let dbg_open = &*sim_debug_draw_ptr();
+                let cnt_open = dbg_open.header.count as usize;
+                assert!(cnt_open > 0 && cnt_open <= gerry_abi::DEBUG_DRAW_MAX_PRIMITIVES);
+                assert!(
+                    dbg_open.prims[..cnt_open]
+                        .iter()
+                        .any(|p| p.category == noise_cat && p.color_rgba8 == 0xFF44_FF88),
+                    "Expected clear emerald acoustic rays through breached vault door"
+                );
+            }
+        }
     }
 }
 

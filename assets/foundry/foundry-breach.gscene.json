@@ -1,0 +1,620 @@
+{
+  "schema": "gerry.scene/1",
+  "dim": 3,
+  "environment": {
+    "iblUrl": "foundry-ibl.f16z",
+    "envIntensity": 0.56,
+    "applyBackground": true,
+    "backgroundColor": "0x050911",
+    "fog": {
+      "type": "exp2",
+      "color": "0x0b1622",
+      "density": 0.0135
+    },
+    "ambient": {
+      "hemisphereIntensity": 0.16,
+      "sunIntensity": 1.35
+    }
+  },
+  "collision": {
+    "gcol": "foundry-breach.gcol",
+    "groups": {
+      "vault_door": {
+        "groupId": 1,
+        "enabled": true,
+        "gain": 1.0
+      }
+    }
+  },
+  "staticChunks": [
+    {
+      "id": "foundry_env",
+      "url": "foundry-env.glb",
+      "castShadow": true,
+      "receiveShadow": true,
+      "excludePrefixes": [
+        "Decal_"
+      ],
+      "dynamicNodes": [
+        "Vault_Door_Leaf_L",
+        "Vault_Door_Leaf_R",
+        "VFX_Core_Ring_Lower",
+        "VFX_Core_Ring_Upper"
+      ],
+      "animations": [
+        "VFX_Core_Ring_LowerAction",
+        "VFX_Core_Ring_UpperAction"
+      ],
+      "materialOverrides": {
+        "15_Decal_Atlas_PBR": {
+          "roughness": 0.25,
+          "emissiveIntensity": 1.15
+        },
+        "VFX_Core_Filament": {
+          "emissive": "#22d3ee",
+          "emissiveIntensity": 3.2,
+          "toneMapped": false
+        },
+        "06_Pillar_RuneGlow": {
+          "emissiveIntensity": 1.45
+        },
+        "08_Teleporter_Pad": {
+          "emissiveIntensity": 1.45
+        }
+      }
+    },
+    {
+      "id": "foundry_props",
+      "url": "foundry-props.glb",
+      "castShadow": true,
+      "receiveShadow": true,
+      "excludeNodes": [
+        "Phys_Barrel_0",
+        "Phys_Crate_0"
+      ]
+    }
+  ],
+  "lights": [
+    {
+      "type": "spot",
+      "position": [0.0, 12.4, 2.5],
+      "direction": [0.0, -0.82, -0.56],
+      "color": "#7dd3fc",
+      "intensity": 145.0,
+      "radius": 38.0,
+      "angle": 0.58,
+      "penumbra": 0.35,
+      "castShadow": true,
+      "shadowResolution": 512,
+      "shadowBias": -0.0005,
+      "shadowNormalBias": 0.025
+    },
+    { "type": "point", "position": [0.0, 4.2, 29.0], "color": "#ffb469", "intensity": 36.0, "radius": 18.0 },
+    { "type": "point", "position": [0.0, 4.2, 24.0], "color": "#ffb469", "intensity": 34.0, "radius": 18.0 },
+    { "type": "point", "position": [0.0, 4.2, 19.6], "color": "#fdba74", "intensity": 32.0, "radius": 16.0 },
+    { "type": "point", "position": [1.9, 1.65, 19.3], "color": "#fb7185", "intensity": 8.5, "radius": 7.0 },
+    { "type": "point", "position": [0.0, 3.2, -4.0], "color": "#22d3ee", "intensity": 92.0, "radius": 36.0 },
+    { "type": "point", "position": [0.0, 10.5, -22.5], "color": "#38bdf8", "intensity": 56.0, "radius": 40.0 },
+    { "type": "point", "position": [-5.2, 5.2, 4.8], "color": "#f59e0b", "intensity": 32.0, "radius": 18.0 },
+    { "type": "point", "position": [4.2, 3.2, 1.4], "color": "#38bdf8", "intensity": 28.0, "radius": 16.0 },
+    { "type": "point", "position": [-11.5, 4.2, 8.0], "color": "#38bdf8", "intensity": 22.0, "radius": 15.0 },
+    { "type": "point", "position": [11.5, 4.2, 8.0], "color": "#38bdf8", "intensity": 22.0, "radius": 15.0 },
+    { "type": "point", "position": [-11.5, 4.2, -4.0], "color": "#f59e0b", "intensity": 24.0, "radius": 15.0 },
+    { "type": "point", "position": [11.5, 4.2, -4.0], "color": "#f59e0b", "intensity": 24.0, "radius": 15.0 },
+    { "type": "point", "position": [-19.8, 5.8, -11.0], "color": "#60a5fa", "intensity": 26.0, "radius": 18.0 },
+    { "type": "point", "position": [19.8, 5.8, -11.0], "color": "#60a5fa", "intensity": 26.0, "radius": 18.0 },
+    {
+      "type": "spot",
+      "position": [0.0, 5.0, 22.8],
+      "direction": [0.0, -0.58, -0.81],
+      "color": "#fdba74",
+      "intensity": 88.0,
+      "radius": 26.0,
+      "angle": 0.64,
+      "penumbra": 0.4,
+      "castShadow": true,
+      "shadowResolution": 512,
+      "shadowBias": -0.0005,
+      "shadowNormalBias": 0.02
+    },
+    {
+      "type": "spot",
+      "position": [-7.6, 10.6, 7.2],
+      "direction": [0.24, -0.88, -0.41],
+      "color": "#fbbf24",
+      "intensity": 95.0,
+      "radius": 28.0,
+      "angle": 0.56,
+      "penumbra": 0.35,
+      "castShadow": true,
+      "shadowResolution": 512,
+      "shadowBias": -0.0005,
+      "shadowNormalBias": 0.025
+    },
+    { "type": "point", "position": [-11.5, 4.2, -15.0], "color": "#38bdf8", "intensity": 22.0, "radius": 15.0 },
+    { "type": "point", "position": [11.5, 4.2, -15.0], "color": "#38bdf8", "intensity": 22.0, "radius": 15.0 },
+    { "type": "point", "position": [-4.2, 2.2, 26.5], "color": "#fb923c", "intensity": 14.0, "radius": 10.0 },
+    { "type": "point", "position": [4.2, 2.2, 26.5], "color": "#fb923c", "intensity": 14.0, "radius": 10.0 }
+  ],
+  "decals": {
+    "atlas": {
+      "albedoUrl": "foundry-decal-albedo.png",
+      "ormUrl": "foundry-decal-orm.png"
+    },
+    "items": [
+      {
+        "position": [0.0, 0.02, 23.2],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [1.65, 1.65, 0.28],
+        "atlasRect": [0.5, 0.5, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.94,
+        "roughness": 0.75,
+        "metalness": 0.25,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [0.0, 0.02, 19.35],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [2.4, 0.55, 0.25],
+        "atlasRect": [0.5, 0.0, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.96,
+        "roughness": 0.78,
+        "metalness": 0.2,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [-1.35, 0.02, 21.8],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [1.35, 1.15, 0.25],
+        "atlasRect": [0.0, 0.5, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.95,
+        "roughness": 1.0,
+        "metalness": 0.15,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [1.05, 0.02, 20.6],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [1.25, 1.25, 0.25],
+        "atlasRect": [0.0, 0.0, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.92,
+        "roughness": 0.9,
+        "metalness": 0.1,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [-2.6, 0.02, 25.4],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [1.1, 1.1, 0.25],
+        "atlasRect": [0.0, 0.5, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.92,
+        "roughness": 1.0,
+        "metalness": 0.12,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [2.85, 2.0, 18.35],
+        "rotationQuat": [1.0, 0.0, 0.0, 0.0],
+        "halfExtents": [0.85, 0.35, 0.25],
+        "atlasRect": [0.5, 0.0, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.92,
+        "roughness": 0.7,
+        "metalness": 0.2,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [0.0, 0.02, 15.8],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [2.1, 2.1, 0.28],
+        "atlasRect": [0.0, 0.0, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.95,
+        "roughness": 0.92,
+        "metalness": 0.12,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [0.0, 0.02, 13.0],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [1.5, 1.5, 0.25],
+        "atlasRect": [0.5, 0.5, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.88,
+        "roughness": 0.7,
+        "metalness": 0.25,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [-5.2, 0.02, 5.2],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [1.9, 1.7, 0.28],
+        "atlasRect": [0.0, 0.5, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.94,
+        "roughness": 1.0,
+        "metalness": 0.18,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [-5.2, 0.02, 7.6],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [2.1, 0.55, 0.25],
+        "atlasRect": [0.5, 0.0, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.92,
+        "roughness": 0.75,
+        "metalness": 0.22,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [3.8, 0.02, 1.4],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [1.45, 1.45, 0.25],
+        "atlasRect": [0.5, 0.5, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.9,
+        "roughness": 0.65,
+        "metalness": 0.3,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [-3.8, 0.02, 5.6],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [1.35, 1.35, 0.25],
+        "atlasRect": [0.0, 0.0, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.88,
+        "roughness": 0.88,
+        "metalness": 0.15,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [0.0, 0.62, 1.4],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [1.8, 1.8, 0.28],
+        "atlasRect": [0.0, 0.0, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.9,
+        "roughness": 0.88,
+        "metalness": 0.12,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [0.0, 0.62, -4.0],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [2.4, 2.4, 0.3],
+        "atlasRect": [0.5, 0.5, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.92,
+        "roughness": 0.65,
+        "metalness": 0.3,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [-12.5, 0.02, -3.5],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [2.2, 2.0, 0.28],
+        "atlasRect": [0.0, 0.5, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.94,
+        "roughness": 1.0,
+        "metalness": 0.15,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [12.5, 0.02, -3.5],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [2.2, 2.0, 0.28],
+        "atlasRect": [0.0, 0.5, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.94,
+        "roughness": 1.0,
+        "metalness": 0.15,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [-13.5, 5.02, -17.5],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [1.8, 0.55, 0.25],
+        "atlasRect": [0.5, 0.0, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.92,
+        "roughness": 0.75,
+        "metalness": 0.22,
+        "blendAlbedo": true,
+        "blendOrm": true
+      },
+      {
+        "position": [13.5, 5.02, -17.5],
+        "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
+        "halfExtents": [1.8, 0.55, 0.25],
+        "atlasRect": [0.5, 0.0, 0.5, 0.5],
+        "tint": "#ffffff",
+        "opacity": 0.92,
+        "roughness": 0.75,
+        "metalness": 0.22,
+        "blendAlbedo": true,
+        "blendOrm": true
+      }
+    ]
+  },
+  "assets": {
+    "vatArchetypes": {
+      "drone": {
+        "shape": "drone",
+        "meshId": 2,
+        "materialId": 2,
+        "meshUrl": "foundry-drone.mesh.glb",
+        "vatJsonUrl": "foundry-drone.vat.json",
+        "posKtx2Url": "foundry-drone.vat.pos.ktx2",
+        "nrmKtx2Url": "foundry-drone.vat.nrm.ktx2",
+        "albedoUrl": "foundry-drone-albedo.png",
+        "emissiveUrl": "foundry-drone-emissive.png",
+        "material": {
+          "roughness": 0.45,
+          "metalness": 0.65,
+          "emissive": "#ffffff",
+          "emissiveIntensity": 2.2,
+          "castShadow": true,
+          "receiveShadow": true
+        }
+      }
+    },
+    "heroArchetypes": {
+      "busterDrone": {
+        "meshId": 0,
+        "url": "foundry-heroes.glb",
+        "nodeName": "Hero_Buster_Drone",
+        "maxBones": 64,
+        "maxInstances": 4,
+        "castShadow": true,
+        "receiveShadow": true
+      },
+      "securityBot": {
+        "meshId": 1,
+        "url": "foundry-heroes.glb",
+        "nodeName": "Hero_PUC_SecurityBot",
+        "maxBones": 64,
+        "maxInstances": 4,
+        "castShadow": true,
+        "receiveShadow": true
+      },
+      "catwalkTurret": {
+        "meshId": 2,
+        "url": "foundry-heroes.glb",
+        "nodeName": "Hero_Turret_Catwalk_W",
+        "maxBones": 64,
+        "maxInstances": 8,
+        "castShadow": true,
+        "receiveShadow": true
+      }
+    },
+    "sounds": {
+      "reactor_turbine": {
+        "url": "reactor_turbine.gab",
+        "loop": true,
+        "loopStartFrame": 0,
+        "loopEndFrame": 96000
+      },
+      "beacon_pulse": {
+        "url": "beacon_pulse.gab",
+        "loop": true,
+        "loopStartFrame": 0,
+        "loopEndFrame": 48000
+      },
+      "vault_hydraulic": {
+        "url": "vault_hydraulic.gab",
+        "loop": false
+      },
+      "anvil_clap": {
+        "url": "anvil_clap.gab",
+        "loop": false
+      }
+    }
+  },
+  "nav": {
+    "originX": -32.0,
+    "originZ": -32.0,
+    "cellM": 1.0,
+    "w": 64,
+    "h": 64,
+    "avoidance": {
+      "enabled": true,
+      "focusX": 0.0,
+      "focusZ": -4.0,
+      "radius": 38.0,
+      "maxNear": 4096
+    },
+    "goals": [
+      {
+        "slot": 0,
+        "x": 0.0,
+        "z": -4.0,
+        "flags": 0
+      }
+    ]
+  },
+  "ai": {
+    "factions": [
+      {
+        "a": 0,
+        "b": 1,
+        "relation": 1,
+        "symmetric": true
+      }
+    ],
+    "archetypes": [
+      {
+        "id": 0,
+        "spec": {
+          "brainKind": 1,
+          "moveSpeed": 3.8,
+          "sightRange": 28.0,
+          "sightFovCos": -0.2,
+          "hearingRange": 32.0,
+          "attackRange": 2.4,
+          "attackCooldownTicks": 45,
+          "maxHp": 100.0,
+          "preferredRange": 2.0
+        }
+      },
+      {
+        "id": 1,
+        "spec": {
+          "brainKind": 3,
+          "moveSpeed": 4.4,
+          "sightRange": 34.0,
+          "sightFovCos": -0.35,
+          "hearingRange": 32.0,
+          "attackRange": 14.0,
+          "attackCooldownTicks": 42,
+          "maxHp": 140.0,
+          "preferredRange": 9.0
+        }
+      },
+      {
+        "id": 2,
+        "spec": {
+          "brainKind": 2,
+          "moveSpeed": 4.0,
+          "sightRange": 36.0,
+          "sightFovCos": -0.4,
+          "hearingRange": 36.0,
+          "attackRange": 12.0,
+          "attackCooldownTicks": 38,
+          "maxHp": 220.0,
+          "preferredRange": 7.5
+        }
+      }
+    ]
+  },
+  "audio": {
+    "defaultReverbZone": "dry",
+    "reverbZones": {
+      "dry": {
+        "rt60Dc": 0.68,
+        "rt60Hf": 0.38,
+        "damping": 0.56,
+        "returnGain": 0.2,
+        "preDelayMs": 6.0
+      },
+      "wet": {
+        "rt60Dc": 2.45,
+        "rt60Hf": 1.5,
+        "damping": 0.28,
+        "returnGain": 0.48,
+        "preDelayMs": 26.0
+      },
+      "shaft": {
+        "rt60Dc": 3.4,
+        "rt60Hf": 2.15,
+        "damping": 0.18,
+        "returnGain": 0.62,
+        "preDelayMs": 42.0
+      }
+    },
+    "emitters": {
+      "reactorCore": {
+        "id": "reactorCore",
+        "sound": "reactor_turbine",
+        "position": [0.0, 3.0, -4.0],
+        "bus": "ambience",
+        "gain": 0.42,
+        "pitch": 0.82,
+        "loop": true
+      }
+    }
+  },
+  "prefabs": {
+    "barrel": {
+      "shape": "barrel",
+      "tags": ["shockwave_prop"],
+      "bodyConfig": {
+        "linearDamping": 0.4,
+        "angularDamping": 0.5
+      }
+    },
+    "crate": {
+      "shape": "crate",
+      "tags": ["shockwave_prop"],
+      "bodyConfig": {
+        "linearDamping": 0.4,
+        "angularDamping": 0.5
+      }
+    }
+  },
+  "entities": [
+    { "id": "barrel_0", "prefab": "barrel", "position": [-6.2, 0.56, 9.2] },
+    { "id": "barrel_1", "prefab": "barrel", "position": [-5.5, 0.56, 9.5] },
+    { "id": "barrel_2", "prefab": "barrel", "position": [-6.0, 0.56, 8.4] },
+    { "id": "barrel_3", "prefab": "barrel", "position": [6.0, 0.56, 9.0] },
+    { "id": "barrel_4", "prefab": "barrel", "position": [6.6, 0.56, 8.5] },
+    { "id": "barrel_5", "prefab": "barrel", "position": [-8.2, 0.56, -3.8] },
+    { "id": "barrel_6", "prefab": "barrel", "position": [-8.8, 0.56, -4.5] },
+    { "id": "barrel_7", "prefab": "barrel", "position": [8.4, 0.56, -4.2] },
+    { "id": "barrel_8", "prefab": "barrel", "position": [-5.0, 0.56, -14.5] },
+    { "id": "barrel_9", "prefab": "barrel", "position": [5.2, 0.56, -14.2] },
+    { "id": "crate_0", "prefab": "crate", "position": [-6.8, 0.56, 10.8] },
+    { "id": "crate_1", "prefab": "crate", "position": [6.8, 0.56, 10.6] },
+    { "id": "crate_2", "prefab": "crate", "position": [-10.2, 0.56, -1.5] },
+    { "id": "crate_3", "prefab": "crate", "position": [10.2, 0.56, -1.5] },
+    { "id": "crate_4", "prefab": "crate", "position": [-11.0, 0.56, -12.5] },
+    { "id": "crate_5", "prefab": "crate", "position": [11.0, 0.56, -12.5] },
+    { "id": "crate_6", "prefab": "crate", "position": [-2.6, 0.56, 12.6] },
+    { "id": "crate_7", "prefab": "crate", "position": [2.6, 0.56, 12.6] }
+  ],
+  "cameras": {
+    "main": {
+      "position": [-1.55, 1.85, 27.6],
+      "lookAt": [0.0, 2.2, 14.0]
+    },
+    "waypoints": [
+      {
+        "name": "Airlock Arrival",
+        "position": [-1.55, 1.85, 27.6],
+        "lookAt": [0.0, 2.2, 14.0],
+        "dwellSeconds": 14.0
+      },
+      {
+        "name": "Spatial Audio Vault & Baffles",
+        "position": [-0.85, 2.1, 15.8],
+        "lookAt": [0.0, 2.8, -4.0],
+        "dwellSeconds": 14.0
+      },
+      {
+        "name": "AI Director, Nav & Physics Rig",
+        "position": [-1.4, 3.4, 11.6],
+        "lookAt": [-1.2, 1.9, 3.4],
+        "dwellSeconds": 14.0
+      },
+      {
+        "name": "Catwalk Overlook",
+        "position": [-9.2, 7.6, -18.4],
+        "lookAt": [0.0, 2.0, -2.0],
+        "dwellSeconds": 14.0
+      }
+    ]
+  }
+}

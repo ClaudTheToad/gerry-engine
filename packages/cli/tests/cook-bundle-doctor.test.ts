@@ -266,4 +266,63 @@ describe('CLI binary scene bundle (.gscnb) & doctor chunk breakdown', () => {
 
     expect(() => parseCliArgs(['doctor', '--max-entry-bytes', '0'])).toThrow(/positive integer/i);
   });
+
+  it('catches Three.js leaks via Vite __vite__mapDeps or top-level dynamic import while ignoring worker files', async () => {
+    const distDir = makeTempDir('gerry-cli-mapdeps-');
+    const assetsDir = join(distDir, 'assets');
+    mkdirSync(assetsDir, { recursive: true });
+
+    // 1. Clean entry whose __vite__mapDeps lists worker chunk containing Three.js -> PASS (workers ignored)
+    writeFileSync(
+      join(distDir, 'index.html'),
+      '<!doctype html><html><body><script type="module" src="./assets/index-abc.js"></script></body></html>',
+      'utf8',
+    );
+    writeFileSync(
+      join(assetsDir, 'engine.worker-w1.js'),
+      'export const __THREE__ = "r188"; export function render(){ return "WebGPURenderer"; }',
+      'utf8',
+    );
+    writeFileSync(
+      join(assetsDir, 'clean-boot-111.js'),
+      'export function boot(){ return "ok"; }',
+      'utf8',
+    );
+    writeFileSync(
+      join(assetsDir, 'index-abc.js'),
+      'const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/clean-boot-111.js","assets/engine.worker-w1.js"])))=>i.map(i=>d[i]);await import("./clean-boot-111.js");export{__vite__mapDeps};',
+      'utf8',
+    );
+
+    const workerOk = inspectDistBundle(distDir);
+    expect(workerOk.find((c) => c.name === 'bundle-no-three')?.status).toBe('pass');
+
+    // 2. Barrel regression putting a Three-bearing chunk in main entry __vite__mapDeps -> FAIL
+    writeFileSync(
+      join(assetsDir, 'leaked-vendor-999.js'),
+      'export const R = "WebGPURenderer"; export const rev = "__THREE__";',
+      'utf8',
+    );
+    writeFileSync(
+      join(assetsDir, 'index-abc.js'),
+      'const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["assets/clean-boot-111.js","assets/leaked-vendor-999.js"])))=>i.map(i=>d[i]);export{__vite__mapDeps};',
+      'utf8',
+    );
+    const mapDepsFail = inspectDistBundle(distDir);
+    expect(mapDepsFail.find((c) => c.name === 'bundle-no-three')?.status).toBe('fail');
+
+    // 3. Top-level unconditional dynamic import('three-*.js') without __vite__mapDeps -> FAIL
+    writeFileSync(
+      join(assetsDir, 'three-barrel-888.js'),
+      'export const THREE = { REVISION: 188 };',
+      'utf8',
+    );
+    writeFileSync(
+      join(assetsDir, 'index-abc.js'),
+      'const m = await import("./three-barrel-888.js"); export { m };',
+      'utf8',
+    );
+    const topDynFail = inspectDistBundle(distDir);
+    expect(topDynFail.find((c) => c.name === 'bundle-no-three')?.status).toBe('fail');
+  });
 });
