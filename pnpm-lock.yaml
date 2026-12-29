@@ -84,9 +84,6 @@ importers:
       '@gerry-engine/audio-host':
         specifier: workspace:*
         version: link:../../packages/audio-host
-      '@gerry-engine/audio-three':
-        specifier: workspace:*
-        version: link:../../packages/audio-three
       '@gerry-engine/gameplay':
         specifier: workspace:*
         version: link:../../packages/gameplay
