@@ -303,6 +303,15 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
       await page.keyboard.up('KeyW');
     }
 
+    // Verify v0.4.0 capability strip & navigation controls (strict-CSP: zero inline style attributes)
+    await expect(hud.locator('.ge-foundry-cap-row')).toContainText('Spot Shadow 2048²');
+    await expect(hud.locator('.ge-foundry-cap-row')).toContainText('.gscene/1');
+    await expect(page.locator('#ge-foundry-dim2-btn')).toHaveText('2D Tiled');
+    await expect(page.locator('#ge-foundry-bundle-btn')).toHaveText('Use .gscnb (1-Fetch)');
+    await expect(page.locator('#ge-foundry-inspector-btn')).toHaveText('Inspector');
+    const inlineStyleCount3d = await hud.evaluate((el) => el.querySelectorAll('[style]').length);
+    expect(inlineStyleCount3d).toBe(0);
+
     await assertCleanRuntime(page, tracker);
     await page.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
 
@@ -337,6 +346,50 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
         )
         .toBeGreaterThanOrEqual(isCiSoftware ? 4 : 6);
 
+      // Interactive Live Inspector Drawer (#ge-foundry-inspector-btn -> #ge-foundry-inspector-drawer)
+      const inspDrawer = inspPage.locator('#ge-foundry-inspector-drawer');
+      await expect(inspDrawer).toHaveAttribute('data-open', 'false');
+      await expect(inspDrawer).toBeHidden();
+      await inspPage.click('#ge-foundry-inspector-btn');
+      await expect(inspDrawer).toHaveAttribute('data-open', 'true');
+      await expect(inspDrawer).toBeVisible();
+      await expect(inspPage.locator('#ge-foundry-inspector-telemetry')).toContainText('FPS');
+
+      await inspPage.click('#ge-inspector-nav-btn');
+      await inspPage.click('#ge-inspector-col-btn');
+      await inspPage.click('#ge-inspector-ai-btn');
+      const uiDebugOn = await inspPage.evaluate(() =>
+        (window as unknown as SandboxTestWindow).__GERRY_INSPECTOR__!.snapshot().debug,
+      );
+      expect(uiDebugOn.navDebug).toBe(true);
+      expect(uiDebugOn.collisionDebug).toBe(true);
+      expect(uiDebugOn.debugDraw.enabled).toBe(true);
+      expect(uiDebugOn.debugDraw.categoryMask).toBe(0xff);
+
+      const uiToggleFrame = (
+        await inspPage.evaluate(() => window.__ENGINE__!.requestMetrics())
+      ).frameIndex;
+      await expect
+        .poll(
+          async () => (await inspPage.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+          { timeout: isCiSoftware ? 30_000 : 10_000 },
+        )
+        .toBeGreaterThanOrEqual(uiToggleFrame + 2);
+
+      await inspPage.click('#ge-inspector-nav-btn');
+      await inspPage.click('#ge-inspector-col-btn');
+      await inspPage.click('#ge-inspector-ai-btn');
+      const uiDebugReset = await inspPage.evaluate(() =>
+        (window as unknown as SandboxTestWindow).__GERRY_INSPECTOR__!.snapshot().debug,
+      );
+      expect(uiDebugReset.navDebug).toBe(false);
+      expect(uiDebugReset.collisionDebug).toBe(false);
+      expect(uiDebugReset.debugDraw.enabled).toBe(false);
+
+      await inspPage.click('#ge-foundry-inspector-btn');
+      await expect(inspDrawer).toHaveAttribute('data-open', 'false');
+      await expect(inspDrawer).toBeHidden();
+
       const inspectorResult = await inspPage.evaluate(() => {
         const insp = (window as unknown as SandboxTestWindow).__GERRY_INSPECTOR__!;
         const before = insp.snapshot();
@@ -364,6 +417,54 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
         insp?.setDebugDraw(false);
         insp?.setNavDebug(false);
       });
+      await assertCleanRuntime(inspPage, inspectorTracker);
+
+      // Verify `#ge-foundry-bundle-btn` & `#ge-foundry-dim2-btn` preserve flags & boot cleanly
+      await Promise.all([
+        inspPage.waitForURL((u) => u.searchParams.get('bundle') === '1'),
+        inspPage.click('#ge-foundry-bundle-btn'),
+      ]);
+      await inspPage.waitForFunction(
+        () => {
+          const w = window as unknown as SandboxTestWindow;
+          return Boolean((w.__ENGINE__ && w.__GERRY_INSPECTOR__) || w.__ENGINE_BOOT_ERROR__);
+        },
+        { timeout: 60_000 },
+      );
+      expect(
+        await inspPage.evaluate(
+          () => (window as unknown as SandboxTestWindow).__ENGINE_BOOT_ERROR__ ?? null,
+        ),
+      ).toBeNull();
+      const bundleUrl = new URL(inspPage.url());
+      expect(bundleUrl.searchParams.get('inspector')).toBe('1');
+      expect(bundleUrl.searchParams.get('probe')).toBe('1');
+      await expect(inspPage.locator('#ge-foundry-bundle-btn')).toHaveText('Loader: .gscnb ✓');
+      await expect(inspPage.locator('#ge-foundry-hud .ge-foundry-cap-row')).toContainText(
+        '.gscnb 1-Fetch',
+      );
+
+      await Promise.all([
+        inspPage.waitForURL((u) => u.searchParams.get('dim') === '2'),
+        inspPage.click('#ge-foundry-dim2-btn'),
+      ]);
+      await inspPage.waitForFunction(
+        () => {
+          const w = window as unknown as SandboxTestWindow;
+          return Boolean((w.__ENGINE__ && w.__GERRY_INSPECTOR__) || w.__ENGINE_BOOT_ERROR__);
+        },
+        { timeout: 60_000 },
+      );
+      expect(
+        await inspPage.evaluate(
+          () => (window as unknown as SandboxTestWindow).__ENGINE_BOOT_ERROR__ ?? null,
+        ),
+      ).toBeNull();
+      const dim2Url = new URL(inspPage.url());
+      expect(dim2Url.searchParams.get('bundle')).toBe('1');
+      expect(dim2Url.searchParams.get('inspector')).toBe('1');
+      expect(dim2Url.searchParams.get('probe')).toBe('1');
+      await expect(inspPage.locator('#ge-sector2d-hud')).toBeVisible();
       await assertCleanRuntime(inspPage, inspectorTracker);
       await inspPage.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
     } finally {
@@ -977,6 +1078,120 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     const stats2d = await sampleCanvasLuma(page, png2d);
     expect(stats2d.meanLuma).toBeGreaterThan(5);
     expect(stats2d.nonBlackRatio).toBeGreaterThan(0.1);
+
+    // Verify Sector 2D flex stat separation, capability strip, and navigation controls
+    const hud2d = page.locator('#ge-sector2d-hud');
+    await expect(hud2d.locator('.ge-foundry-cap-row')).toContainText('Rapier2D · Tiled .tmj');
+    await expect(hud2d.locator('.ge-foundry-cap-row')).toContainText('.gscene/1');
+    await expect(page.locator('#ge-sector2d-dim3-btn')).toHaveText('3D Foundry');
+    await expect(page.locator('#ge-sector2d-bundle-btn')).toHaveText('Use .gscnb (1-Fetch)');
+    await expect(page.locator('#ge-sector2d-inspector-btn')).toHaveText('Inspector');
+    const inlineStyleCount2d = await hud2d.evaluate((el) => el.querySelectorAll('[style]').length);
+    expect(inlineStyleCount2d).toBe(0);
+
+    const doorRowBoxes = await hud2d.locator('.ge-foundry-stat').first().evaluate((row) => {
+      const label = row.querySelector('span')?.getBoundingClientRect();
+      const value = row.querySelector('strong')?.getBoundingClientRect();
+      return label && value
+        ? {
+            labelRight: label.right,
+            valueLeft: value.left,
+          }
+        : null;
+    });
+    expect(doorRowBoxes).not.toBeNull();
+    expect(doorRowBoxes!.valueLeft - doorRowBoxes!.labelRight).toBeGreaterThanOrEqual(8);
+
+    await assertCleanRuntime(page, tracker);
+
+    // Navigate 2D `.gscnb` -> `?inspector=1` -> back to 3D Foundry preserving all engine flags
+    await page.goto(
+      `${SANDBOX_URL}/?dim=2&preset=mobile&forceWebGL=1&forceModeB=1&noPost=1&forceSimd128=1`,
+    );
+    await page.waitForFunction(
+      () => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__),
+      { timeout: 60_000 },
+    );
+    expect(
+      await page.evaluate(
+        () => (window as unknown as SandboxTestWindow).__ENGINE_BOOT_ERROR__ ?? null,
+      ),
+    ).toBeNull();
+
+    await Promise.all([
+      page.waitForURL((u) => u.searchParams.get('bundle') === '1'),
+      page.click('#ge-sector2d-bundle-btn'),
+    ]);
+    await page.waitForFunction(
+      () => Boolean(window.__ENGINE__ || window.__ENGINE_BOOT_ERROR__),
+      { timeout: 60_000 },
+    );
+    expect(
+      await page.evaluate(
+        () => (window as unknown as SandboxTestWindow).__ENGINE_BOOT_ERROR__ ?? null,
+      ),
+    ).toBeNull();
+    await expect(page.locator('#ge-sector2d-bundle-btn')).toHaveText('Loader: .gscnb ✓');
+
+    await Promise.all([
+      page.waitForURL((u) => u.searchParams.get('inspector') === '1'),
+      page.click('#ge-sector2d-inspector-btn'),
+    ]);
+    await page.waitForFunction(
+      () => {
+        const w = window as unknown as SandboxTestWindow;
+        return Boolean((w.__ENGINE__ && w.__GERRY_INSPECTOR__) || w.__ENGINE_BOOT_ERROR__);
+      },
+      { timeout: 60_000 },
+    );
+    expect(
+      await page.evaluate(
+        () => (window as unknown as SandboxTestWindow).__ENGINE_BOOT_ERROR__ ?? null,
+      ),
+    ).toBeNull();
+
+    await page.click('#ge-sector2d-inspector-btn');
+    await expect(page.locator('#ge-sector2d-inspector-drawer')).toHaveAttribute('data-open', 'true');
+    await page.click('#ge-inspector-nav-btn');
+    await page.click('#ge-inspector-col-btn');
+    await page.click('#ge-inspector-ai-btn');
+    const secDebug = await page.evaluate(() =>
+      (window as unknown as SandboxTestWindow).__GERRY_INSPECTOR__!.snapshot().debug,
+    );
+    expect(secDebug.navDebug).toBe(true);
+    expect(secDebug.collisionDebug).toBe(true);
+    expect(secDebug.debugDraw.enabled).toBe(true);
+    await page.click('#ge-inspector-nav-btn');
+    await page.click('#ge-inspector-col-btn');
+    await page.click('#ge-inspector-ai-btn');
+    await page.click('#ge-sector2d-inspector-btn');
+
+    await Promise.all([
+      page.waitForURL((u) => !u.searchParams.has('dim')),
+      page.click('#ge-sector2d-dim3-btn'),
+    ]);
+    await page.waitForFunction(
+      () => {
+        const w = window as unknown as SandboxTestWindow;
+        return Boolean((w.__ENGINE__ && w.__GERRY_INSPECTOR__) || w.__ENGINE_BOOT_ERROR__);
+      },
+      { timeout: 60_000 },
+    );
+    expect(
+      await page.evaluate(
+        () => (window as unknown as SandboxTestWindow).__ENGINE_BOOT_ERROR__ ?? null,
+      ),
+    ).toBeNull();
+    const back3dUrl = new URL(page.url());
+    expect(back3dUrl.searchParams.get('bundle')).toBe('1');
+    expect(back3dUrl.searchParams.get('inspector')).toBe('1');
+    expect(back3dUrl.searchParams.get('preset')).toBe('mobile');
+    expect(back3dUrl.searchParams.get('forceWebGL')).toBe('1');
+    expect(back3dUrl.searchParams.get('forceModeB')).toBe('1');
+    expect(back3dUrl.searchParams.get('noPost')).toBe('1');
+    expect(back3dUrl.searchParams.get('forceSimd128')).toBe('1');
+    await expect(page.locator('#ge-foundry-hud')).toBeVisible();
+    await expect(page.locator('#ge-foundry-bundle-btn')).toHaveText('Loader: .gscnb ✓');
 
     await assertCleanRuntime(page, tracker);
     await page.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});

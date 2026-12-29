@@ -55,7 +55,7 @@ export async function startSector2dShowcase(
     onRuntimeError: opts.onRuntimeError,
   });
 
-  uiController = attachSector2dUi(opts.uiMount, handle, bundleMode);
+  uiController = attachSector2dUi(opts.uiMount, handle, bundleMode, opts.flags.inspector);
 
   const origDispose = handle.dispose.bind(handle);
   return {

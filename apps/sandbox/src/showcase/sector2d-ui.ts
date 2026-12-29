@@ -1,5 +1,6 @@
 import { InputAction } from '@gerry-engine/abi';
 import type { GameHandle } from '@gerry-engine/gameplay';
+import { attachShowcaseV04Controls } from './showcase-controls';
 
 const INPUT_SOURCE_HUD_UI = 4;
 
@@ -24,11 +25,15 @@ export function attachSector2dUi(
   uiMount: HTMLElement,
   handle: GameHandle,
   bundleMode: boolean,
+  inspectorMode = false,
 ): Sector2dUiController {
   const doc = uiMount.ownerDocument;
   const panel = doc.createElement('section');
   panel.id = 'ge-sector2d-hud';
   panel.className = 'ge-foundry-panel';
+  panel.setAttribute('data-paused', 'false');
+  panel.setAttribute('data-backend', handle.backend);
+  panel.setAttribute('data-mode', handle.hostMode);
 
   const titleRow = doc.createElement('div');
   titleRow.className = 'ge-foundry-title-row';
@@ -97,7 +102,30 @@ export function attachSector2dUi(
 
   btnRow.append(breachBtn, pulseBtn, pauseBtn);
   panel.append(titleRow, statsEl, btnRow);
+
+  const v04Controls = attachShowcaseV04Controls({
+    doc,
+    mode: '2d',
+    handle,
+    bundleMode,
+    inspectorMode,
+    panel,
+    capAnchorBeforeEl: statsEl,
+  });
+
   uiMount.appendChild(panel);
+
+  const pauseScrimEl = uiMount.querySelector<HTMLElement>('.ge-pause-scrim');
+  let pauseObserver: MutationObserver | null = null;
+  if (pauseScrimEl) {
+    const syncPausedState = (): void => {
+      const open = pauseScrimEl.getAttribute('data-open') === 'true';
+      panel.setAttribute('data-paused', open ? 'true' : 'false');
+    };
+    syncPausedState();
+    pauseObserver = new MutationObserver(syncPausedState);
+    pauseObserver.observe(pauseScrimEl, { attributes: true, attributeFilter: ['data-open'] });
+  }
 
   let disposed = false;
   const update = (): void => {
@@ -125,6 +153,8 @@ export function attachSector2dUi(
     dispose() {
       disposed = true;
       window.clearInterval(timer);
+      v04Controls.dispose();
+      pauseObserver?.disconnect();
       panel.remove();
     },
   };

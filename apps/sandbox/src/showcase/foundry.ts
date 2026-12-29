@@ -67,6 +67,8 @@ export async function startFoundryShowcase(
     flags: opts.flags,
     initialTour,
     mobilePreset,
+    bundleMode,
+    inspectorMode: opts.flags.inspector,
   });
   uiController.syncFromUiState(handle.readUiState());
 

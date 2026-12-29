@@ -3,10 +3,11 @@ import type { GameHandle } from '@gerry-engine/gameplay';
 import { TouchInputController } from '@gerry-engine/platform-input';
 import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime';
 import { TouchControls } from '@gerry-engine/ui-layer';
+import { attachShowcaseV04Controls } from './showcase-controls';
 
 export type FoundryUiHandle = Pick<
   GameHandle,
-  'backend' | 'hostMode' | 'inputTransport' | 'uiOverlay' | 'resumeAudio' | 'setPaused'
+  'backend' | 'hostMode' | 'inputTransport' | 'uiOverlay' | 'resumeAudio' | 'setPaused' | 'inspector'
 >;
 
 export interface FoundryUiOptions {
@@ -15,6 +16,8 @@ export interface FoundryUiOptions {
   readonly flags: ParsedEngineUrlFlags;
   readonly initialTour: boolean;
   readonly mobilePreset: boolean;
+  readonly bundleMode?: boolean;
+  readonly inspectorMode?: boolean;
 }
 
 export interface FoundryUiController {
@@ -194,6 +197,17 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
 
   btnRow.append(breachBtn, modeBtn, nextCamBtn, pulseBtn, pauseBtn, creditsBtn);
   panel.append(titleRow, statsEl, btnRow);
+
+  const v04Controls = attachShowcaseV04Controls({
+    doc,
+    mode: '3d',
+    handle,
+    bundleMode: opts.bundleMode ?? false,
+    inspectorMode: opts.inspectorMode ?? opts.flags.inspector,
+    panel,
+    capAnchorBeforeEl: statsEl,
+  });
+
   uiMount.appendChild(panel);
 
   // Strict-CSP Credits Scrim (`display: none` when closed, zero backdrop-filter, zero inline styles)
@@ -324,6 +338,7 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
     },
     setCreditsOpen,
     dispose(): void {
+      v04Controls.dispose();
       pauseObserver?.disconnect();
       touchControls?.dispose();
       panel.remove();
