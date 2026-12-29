@@ -27,7 +27,8 @@ import type {
   QualityPreset,
   RenderBackendKind,
 } from '@gerry-engine/renderer-webgpu';
-import { EngineUiOverlay, TouchControls } from '@gerry-engine/ui-layer';
+import type { EngineUiOverlay, TouchControls } from '@gerry-engine/ui-layer';
+import type { EngineInspectorController, EngineInspectorDebugState } from './inspector';
 import type { EngineRuntimeCore } from './runtime-core';
 import type {
   AiQualityTierName,
@@ -74,6 +75,7 @@ export interface ParsedEngineUrlFlags {
   readonly debug: string | null;
   readonly replay: string | null;
   readonly e2e: boolean;
+  readonly inspector: boolean;
 }
 
 export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
@@ -160,6 +162,7 @@ export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
     debug: debugRaw,
     replay: params.get('replay'),
     e2e: flag('e2e'),
+    inspector: flag('inspector'),
   };
 }
 
@@ -169,6 +172,7 @@ export interface BootstrapEngineOptions {
   readonly wasmBaseUrl?: string;
   readonly dim?: 2 | 3;
   readonly probe?: boolean;
+  readonly inspector?: boolean;
   readonly forceWebGL?: boolean;
   readonly forceModeB?: boolean;
   readonly forceSimd128?: boolean;
@@ -185,10 +189,12 @@ export interface BootstrapEngineOptions {
   readonly gameHost?: EngineGameHost;
   /** Optional lazy Mode B Gameplay host factory (never invoked in Mode A). */
   readonly gameHostFactory?: () => EngineGameHost | Promise<EngineGameHost>;
-  /** Optional `.gcol` or `.gscene.json` URL staged/committed before `sim_init_configured()`. */
+  /** Optional `.gcol`, `.gscene.json`, or binary `.gscnb` URL staged/committed before `sim_init_configured()`. */
   readonly sceneUrl?: string;
   /** Optional raw `.gcol` bytes staged/committed before `sim_init_configured()`. */
   readonly sceneGcolBytes?: Uint8Array;
+  /** Optional raw `.gscnb` container bytes unpacked once before `sim_init_configured()`. */
+  readonly sceneBundleBytes?: ArrayBuffer | Uint8Array;
   readonly useConfiguredInit?: boolean;
   readonly collisionDebug?: boolean;
   readonly navDebug?: boolean;
@@ -198,6 +204,8 @@ export interface BootstrapEngineOptions {
   readonly debugDraw?: boolean;
   readonly debugDrawMask?: number;
   readonly skipDefaultStaticArchitectureMesh?: boolean;
+  readonly enableIndirectCulling?: boolean;
+  readonly indirectCullingMinInstances?: number;
   /** Receives `g.ui.state` Float32Array snapshots (`<= 30 Hz` in Mode A worker bridge). */
   readonly onUiState?: (slots: Float32Array) => void;
   /** Receives structured `UI_EVENT` notifications posted by Mode A workers or Mode B hosts. */
@@ -230,6 +238,7 @@ export interface EngineBootstrapHandle {
   readonly nav: EngineNavApi;
   readonly ai: EngineAiBridgeApi;
   readonly probe: EngineStateProbe;
+  readonly inspector?: EngineInspectorController;
   requestMetrics(timeoutMs?: number): Promise<EngineRuntimeMetrics>;
   requestNavSnapshot(timeoutMs?: number): Promise<EngineNavSnapshot>;
   requestAiSnapshot(timeoutMs?: number): Promise<EngineAiSnapshot>;
@@ -367,6 +376,84 @@ function parseProbeUrlFlag(search = ''): boolean {
   return val === '1' || val === 'true';
 }
 
+function parseInspectorUrlFlag(search = ''): boolean {
+  if (!search) return false;
+  const val = new URLSearchParams(search).get('inspector');
+  return val === '1' || val === 'true';
+}
+
+interface LoadedBootstrapBundle {
+  readonly manifest?: Record<string, unknown>;
+  readonly gcolBytes?: Uint8Array;
+  readonly entries?: Record<string, Uint8Array>;
+  readonly audioEntries?: Record<string, Uint8Array>;
+  readonly rawBuffer?: ArrayBuffer | null;
+}
+
+async function maybeLoadBootstrapSceneBundle(
+  resolvedSceneUrl?: string,
+  explicitBundleBytes?: ArrayBuffer | Uint8Array,
+): Promise<LoadedBootstrapBundle | null> {
+  if (explicitBundleBytes) {
+    const { unpackRuntimeSceneBundle } = await import('./scene-bundle');
+    const unpacked = unpackRuntimeSceneBundle(explicitBundleBytes);
+    return {
+      manifest: unpacked.manifest,
+      gcolBytes: unpacked.gcolBytes,
+      entries: unpacked.entries,
+      audioEntries: unpacked.audioEntries,
+      rawBuffer: unpacked.rawBuffer,
+    };
+  }
+  if (!resolvedSceneUrl) return null;
+  const cleanPath = resolvedSceneUrl.split(/[?#]/)[0]?.toLowerCase() ?? '';
+  if (cleanPath.endsWith('.gscene.json') || cleanPath.endsWith('.gcol')) {
+    return null;
+  }
+
+  const resp = await fetch(resolvedSceneUrl);
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch scene ${resolvedSceneUrl}: HTTP ${resp.status}`);
+  }
+  if (typeof resp.arrayBuffer !== 'function') {
+    if (typeof resp.json === 'function') {
+      return { manifest: (await resp.json()) as Record<string, unknown> };
+    }
+    return null;
+  }
+  const rawBuf = await resp.arrayBuffer();
+  const {
+    hasGcolMagic,
+    hasGscnbMagic,
+    isGscnbUrl,
+    unpackRuntimeSceneBundle,
+  } = await import('./scene-bundle');
+
+  if (isGscnbUrl(resolvedSceneUrl) || hasGscnbMagic(rawBuf)) {
+    const unpacked = unpackRuntimeSceneBundle(rawBuf);
+    return {
+      manifest: unpacked.manifest,
+      gcolBytes: unpacked.gcolBytes,
+      entries: unpacked.entries,
+      audioEntries: unpacked.audioEntries,
+      rawBuffer: unpacked.rawBuffer,
+    };
+  }
+  if (hasGcolMagic(rawBuf)) {
+    return { gcolBytes: new Uint8Array(rawBuf), rawBuffer: rawBuf };
+  }
+  const text = new TextDecoder('utf-8').decode(rawBuf).trim();
+  if (text.startsWith('{')) {
+    return { manifest: JSON.parse(text) as Record<string, unknown> };
+  }
+  return { gcolBytes: new Uint8Array(rawBuf), rawBuffer: rawBuf };
+}
+
+interface AudioUploaderLike {
+  uploadPcmAsset: AudioEngineHost['uploader']['uploadPcmAsset'];
+  uploadImaAdpcmAsset: AudioEngineHost['uploader']['uploadImaAdpcmAsset'];
+}
+
 function toExactArrayBuffer(src: ArrayBuffer | Uint8Array): ArrayBuffer {
   if (src instanceof ArrayBuffer) return src;
   return src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength) as ArrayBuffer;
@@ -401,7 +488,7 @@ function interleaveAudioBufferF32(buffer: AudioBuffer): {
 }
 
 async function uploadGabEntryToAudioHost(
-  host: AudioEngineHost,
+  uploader: AudioUploaderLike,
   req: EngineAudioUploadRequest,
   bytes: Uint8Array,
   fallbackSampleRateHz: number,
@@ -430,7 +517,7 @@ async function uploadGabEntryToAudioHost(
   const payload = bytes.subarray(dataOffset, dataOffset + dataByteLength);
 
   if (format === sampleFormat.ImaAdpcm) {
-    await host.uploader.uploadImaAdpcmAsset({
+    await uploader.uploadImaAdpcmAsset({
       assetId: req.assetId,
       adpcmBlocks: payload,
       sampleFrames,
@@ -442,7 +529,7 @@ async function uploadGabEntryToAudioHost(
     });
   } else if (format === sampleFormat.PcmI16) {
     const ab = toExactArrayBuffer(payload);
-    await host.uploader.uploadPcmAsset({
+    await uploader.uploadPcmAsset({
       assetId: req.assetId,
       pcmData: new Int16Array(ab),
       channels,
@@ -453,7 +540,7 @@ async function uploadGabEntryToAudioHost(
     });
   } else {
     const ab = toExactArrayBuffer(payload);
-    await host.uploader.uploadPcmAsset({
+    await uploader.uploadPcmAsset({
       assetId: req.assetId,
       pcmData: new Float32Array(ab),
       channels,
@@ -475,6 +562,8 @@ export async function bootstrapEngine(
   const dim = options.dim === 2 ? 2 : 3;
   const probeEnabled =
     options.probe ?? parseProbeUrlFlag(win.location?.search ?? '');
+  const inspectorEnabled =
+    options.inspector ?? parseInspectorUrlFlag(win.location?.search ?? '');
   const forceWebGL = options.forceWebGL ?? false;
   const forceModeB = options.forceModeB ?? false;
   const forceSimd128 = options.forceSimd128 ?? false;
@@ -510,9 +599,39 @@ export async function bootstrapEngine(
   let latestNavSnapshot: EngineNavSnapshot = { info: null, stats: null };
   let latestAiSnapshot: EngineAiSnapshot = { info: null, stats: null, flightRecords: [] };
   let latestMetrics: EngineRuntimeMetrics | null = null;
+  let inspectorController: EngineInspectorController | undefined;
 
-  // 1. Lazily load `@gerry-engine/audio-host` and initialize `AudioEngineHost` off the critical entry parse path
-  const audioHostMod = await import('@gerry-engine/audio-host');
+  // 1. Concurrently load `@gerry-engine/audio-host`, `@gerry-engine/ui-layer`, and optional `.gscnb` bundle
+  const [audioHostMod, uiLayerMod, loadedBootBundle] = await Promise.all([
+    import('@gerry-engine/audio-host'),
+    import('@gerry-engine/ui-layer'),
+    maybeLoadBootstrapSceneBundle(resolvedSceneUrl, options.sceneBundleBytes),
+  ]);
+  const effectiveSceneGcolBytes = options.sceneGcolBytes ?? loadedBootBundle?.gcolBytes;
+  const effectiveSceneData = loadedBootBundle?.manifest;
+  const effectiveBundleEntries = loadedBootBundle?.entries;
+
+  const mainThreadAudioEntries = new Map<string, Uint8Array>();
+  if (loadedBootBundle?.audioEntries) {
+    for (const [entryPath, bytes] of Object.entries(loadedBootBundle.audioEntries)) {
+      // Clone audio entries before transferring rawBuffer in Mode A so Main Thread audio decoding never sees a detached buffer
+      mainThreadAudioEntries.set(entryPath, useModeA ? bytes.slice() : bytes);
+    }
+  }
+  const sceneDirHref = resolvedSceneUrl
+    ? resolvedSceneUrl.replace(/[^/]*$/, '')
+    : undefined;
+  const resolveBundleAudioBytes = (rawOrResolvedUrl: string): Uint8Array | undefined => {
+    if (mainThreadAudioEntries.size === 0) return undefined;
+    const clean = rawOrResolvedUrl.split(/[?#]/)[0] ?? '';
+    let rel = clean;
+    if (sceneDirHref && clean.startsWith(sceneDirHref)) {
+      rel = clean.slice(sceneDirHref.length);
+    }
+    rel = rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\//, '');
+    return mainThreadAudioEntries.get(rel) ?? mainThreadAudioEntries.get(clean);
+  };
+
   let audioHost: AudioEngineHost | null = null;
   let silentAudioFallback: SilentFallbackAudioResources | null = null;
   let audioTransport: AudioCommandTransport;
@@ -539,19 +658,33 @@ export async function bootstrapEngine(
   const uploadAudioRequests = async (
     requests: readonly EngineAudioUploadRequest[],
   ): Promise<void> => {
-    if (requests.length === 0 || !audioHost?.uploader) return;
+    if (requests.length === 0 || !audioHost) return;
+    const uploader = (await audioHost.ensureUploader?.()) ?? audioHost.uploader;
+    if (!uploader) return;
     const baseHref = win.location?.href ?? 'http://localhost/';
     for (const req of requests) {
       if (req.format === 'encoded-url') {
-        if (!req.url) {
+        if (!req.url && !req.data) {
           throw new Error(`Audio upload request for asset ${req.assetId} missing url`);
         }
-        const resolvedUrl = new URL(req.url, baseHref).href;
-        const resp = await fetch(resolvedUrl);
-        if (!resp.ok) {
-          throw new Error(`Failed to fetch audio asset ${resolvedUrl}: HTTP ${resp.status}`);
+        const resolvedUrl = req.url ? new URL(req.url, baseHref).href : '';
+        let rawBuf: ArrayBuffer;
+        if (req.data) {
+          rawBuf = toExactArrayBuffer(req.data as ArrayBuffer | Uint8Array);
+        } else {
+          const bundledAudio = req.url
+            ? (resolveBundleAudioBytes(resolvedUrl) ?? resolveBundleAudioBytes(req.url))
+            : undefined;
+          if (bundledAudio) {
+            rawBuf = toExactArrayBuffer(bundledAudio);
+          } else {
+            const resp = await fetch(resolvedUrl);
+            if (!resp.ok) {
+              throw new Error(`Failed to fetch audio asset ${resolvedUrl}: HTTP ${resp.status}`);
+            }
+            rawBuf = await resp.arrayBuffer();
+          }
         }
-        const rawBuf = await resp.arrayBuffer();
         const u8 = new Uint8Array(rawBuf);
         if (
           u8.byteLength >= 4 &&
@@ -561,7 +694,7 @@ export async function bootstrapEngine(
           u8[3] === 0x31
         ) {
           await uploadGabEntryToAudioHost(
-            audioHost,
+            uploader,
             req,
             u8,
             audioSampleRateHz,
@@ -575,7 +708,7 @@ export async function bootstrapEngine(
           }
           const decoded = await audioHost.context.decodeAudioData(rawBuf.slice(0));
           const interleaved = interleaveAudioBufferF32(decoded);
-          await audioHost.uploader.uploadPcmAsset({
+          await uploader.uploadPcmAsset({
             assetId: req.assetId,
             pcmData: interleaved.pcmData,
             channels: interleaved.channels,
@@ -593,7 +726,7 @@ export async function bootstrapEngine(
           req.data instanceof Uint8Array
             ? req.data
             : new Uint8Array(toExactArrayBuffer(req.data as ArrayBuffer));
-        await audioHost.uploader.uploadImaAdpcmAsset({
+        await uploader.uploadImaAdpcmAsset({
           assetId: req.assetId,
           adpcmBlocks,
           sampleFrames: req.sampleFrames,
@@ -617,7 +750,7 @@ export async function bootstrapEngine(
                   req.data.byteOffset,
                   req.data.byteLength >>> 1,
                 );
-        await audioHost.uploader.uploadPcmAsset({
+        await uploader.uploadPcmAsset({
           assetId: req.assetId,
           pcmData,
           channels: req.channels ?? 1,
@@ -640,7 +773,7 @@ export async function bootstrapEngine(
                   req.data.byteOffset,
                   req.data.byteLength >>> 2,
                 );
-        await audioHost.uploader.uploadPcmAsset({
+        await uploader.uploadPcmAsset({
           assetId: req.assetId,
           pcmData,
           channels: req.channels ?? 1,
@@ -837,6 +970,25 @@ export async function bootstrapEngine(
 
   let touchController!: TouchInputController;
 
+  let currentHudEnabled = enableHud;
+  let currentCollisionDebug = Boolean(options.collisionDebug);
+  let currentNavDebug: boolean | NavDebugLayerOptions =
+    options.navDebug ||
+    options.navDebugSlot !== undefined ||
+    options.navDebugLayer !== undefined ||
+    options.navDebugYOffset !== undefined
+      ? {
+          enabled: options.navDebug ?? false,
+          ...(options.navDebugSlot !== undefined ? { slot: options.navDebugSlot } : {}),
+          ...(options.navDebugLayer !== undefined ? { layer: options.navDebugLayer } : {}),
+          ...(options.navDebugYOffset !== undefined ? { yOffset: options.navDebugYOffset } : {}),
+        }
+      : false;
+  let currentDebugDraw: { enabled: boolean; categoryMask?: number } = {
+    enabled: Boolean(options.debugDraw),
+    ...(options.debugDrawMask !== undefined ? { categoryMask: options.debugDrawMask } : {}),
+  };
+
   const setEnginePaused = (paused: boolean): void => {
     pointerKeyboard.setUiInputCaptured(paused);
     touchController?.setUiInputCaptured(paused);
@@ -855,9 +1007,11 @@ export async function bootstrapEngine(
       mainThreadCore.setPaused(paused);
     }
     syncGamepadLoopState();
+    inspectorController?.notify();
   };
 
   const setEngineHudEnabled = (enabled: boolean): void => {
+    currentHudEnabled = enabled;
     if (worker && !workerFailed) {
       const msg: WorkerIncomingMessage = { type: 'TOGGLE_HUD', enabled };
       worker.postMessage(msg);
@@ -866,17 +1020,21 @@ export async function bootstrapEngine(
     } else {
       pendingHudEnabled = enabled;
     }
+    inspectorController?.notify();
   };
 
   const toggleEngineHud = (): void => {
     if (worker && !workerFailed) {
+      currentHudEnabled = !currentHudEnabled;
       const msg: WorkerIncomingMessage = { type: 'TOGGLE_HUD' };
       worker.postMessage(msg);
     } else if (mainThreadCore) {
-      mainThreadCore.toggleHud();
+      currentHudEnabled = mainThreadCore.toggleHud();
     } else {
-      pendingHudEnabled = !(pendingHudEnabled ?? enableHud);
+      pendingHudEnabled = !(pendingHudEnabled ?? currentHudEnabled);
+      currentHudEnabled = pendingHudEnabled;
     }
+    inspectorController?.notify();
   };
 
   const setEngineBusGain = (busId: number, linearGain: number): void => {
@@ -888,6 +1046,7 @@ export async function bootstrapEngine(
     } else {
       pendingBusGains.set(busId, linearGain);
     }
+    inspectorController?.notify();
   };
 
   const initialSimdTier: EngineSimdTier =
@@ -931,7 +1090,7 @@ export async function bootstrapEngine(
     (win.navigator?.maxTouchPoints ?? 0) > 0 ||
       (typeof win.matchMedia === 'function' && win.matchMedia('(pointer: coarse)').matches),
   );
-  const touchControls = new TouchControls({
+  const touchControls = new uiLayerMod.TouchControls({
     mountNode: uiMount,
     controller: touchController,
     initialVisible: isTouchDevice,
@@ -950,7 +1109,7 @@ export async function bootstrapEngine(
     },
   });
 
-  const uiOverlay = new EngineUiOverlay({
+  const uiOverlay = new uiLayerMod.EngineUiOverlay({
     mountNode: uiMount,
     keybinds,
     initialPaused: false,
@@ -1051,6 +1210,8 @@ export async function bootstrapEngine(
               bootSettled = true;
               clearReadyTimer();
               resolve({ backend: data.backend, simdTier: data.simdTier });
+            } else {
+              inspectorController?.notify();
             }
           } else if (data.type === 'METRICS') {
             latestMetrics = data.metrics;
@@ -1070,6 +1231,8 @@ export async function bootstrapEngine(
                 pendingNavSnapshots.delete(data.requestId);
                 waiter.resolve(snap);
               }
+            } else {
+              inspectorController?.notify();
             }
           } else if (data.type === 'AI_SNAPSHOT') {
             const snap: EngineAiSnapshot = {
@@ -1085,6 +1248,8 @@ export async function bootstrapEngine(
                 pendingAiSnapshots.delete(data.requestId);
                 waiter.resolve(snap);
               }
+            } else {
+              inspectorController?.notify();
             }
           } else if (data.type === 'ASSET_STREAMING_PROBE') {
             const waiter = pendingAssetProbes.get(data.requestId);
@@ -1096,6 +1261,7 @@ export async function bootstrapEngine(
           } else if (data.type === 'UI_STATE') {
             latestUiState.set(data.slots.subarray(0, GAME_UI_SLOTS));
             options.onUiState?.(latestUiState);
+            inspectorController?.notify();
           } else if (data.type === 'UI_EVENT') {
             options.onUiEvent?.(data.kind, data.payload);
           } else if (data.type === 'ANIM_MARKER') {
@@ -1246,7 +1412,9 @@ export async function bootstrapEngine(
         enableHud,
         audioSuspended: isAudioContextSuspended(),
         ...(resolvedSceneUrl ? { sceneUrl: resolvedSceneUrl } : {}),
-        ...(options.sceneGcolBytes ? { sceneGcolBytes: options.sceneGcolBytes } : {}),
+        ...(effectiveSceneGcolBytes ? { sceneGcolBytes: effectiveSceneGcolBytes } : {}),
+        ...(effectiveSceneData !== undefined ? { sceneData: effectiveSceneData } : {}),
+        ...(effectiveBundleEntries ? { sceneBundleEntries: effectiveBundleEntries } : {}),
         ...(options.useConfiguredInit ? { useConfiguredInit: true } : {}),
         ...(options.collisionDebug ? { collisionDebug: true } : {}),
         ...(options.navDebug ? { navDebug: true } : {}),
@@ -1260,6 +1428,12 @@ export async function bootstrapEngine(
         ...(options.skipDefaultStaticArchitectureMesh
           ? { skipDefaultStaticArchitectureMesh: true }
           : {}),
+        ...(options.enableIndirectCulling !== undefined
+          ? { enableIndirectCulling: options.enableIndirectCulling }
+          : {}),
+        ...(options.indirectCullingMinInstances !== undefined
+          ? { indirectCullingMinInstances: options.indirectCullingMinInstances }
+          : {}),
       };
       // Transfer exclusive SPSC SAB producer ownership to `engine.worker.ts` BEFORE posting `INIT`,
       // so Main Thread AudioContext resume/statechange can never race writes to SAB `head`.
@@ -1267,7 +1441,21 @@ export async function bootstrapEngine(
       if (audioTransport instanceof audioHostMod.SabSpscAudioTransport) {
         audioTransport.detachProducer();
       }
-      worker.postMessage(initMsg, [offscreen]);
+      const initTransferSet = new Set<Transferable>([offscreen]);
+      if (loadedBootBundle?.rawBuffer instanceof ArrayBuffer) {
+        initTransferSet.add(loadedBootBundle.rawBuffer);
+      }
+      if (effectiveSceneGcolBytes?.buffer instanceof ArrayBuffer) {
+        initTransferSet.add(effectiveSceneGcolBytes.buffer);
+      }
+      if (effectiveBundleEntries) {
+        for (const bytes of Object.values(effectiveBundleEntries)) {
+          if (bytes.buffer instanceof ArrayBuffer) {
+            initTransferSet.add(bytes.buffer);
+          }
+        }
+      }
+      worker.postMessage(initMsg, Array.from(initTransferSet));
 
       const ready = await readyPromise;
       negotiatedBackend = ready.backend;
@@ -1304,7 +1492,9 @@ export async function bootstrapEngine(
         enableHud,
         audioSuspended: isAudioContextSuspended(),
         sceneUrl: resolvedSceneUrl,
-        sceneGcolBytes: options.sceneGcolBytes,
+        sceneGcolBytes: effectiveSceneGcolBytes,
+        sceneData: effectiveSceneData,
+        sceneBundleEntries: effectiveBundleEntries,
         useConfiguredInit: options.useConfiguredInit,
         collisionDebug: options.collisionDebug,
         navDebug: options.navDebug,
@@ -1314,6 +1504,8 @@ export async function bootstrapEngine(
         debugDraw: options.debugDraw,
         debugDrawMask: options.debugDrawMask,
         skipDefaultStaticArchitectureMesh: options.skipDefaultStaticArchitectureMesh,
+        enableIndirectCulling: options.enableIndirectCulling,
+        indirectCullingMinInstances: options.indirectCullingMinInstances,
         probe: probeEnabled,
         gameHost: resolvedGameHost,
         uploadSounds: uploadAudioRequests,
@@ -1909,6 +2101,97 @@ export async function bootstrapEngine(
     installedWindowProbe = true;
   }
 
+  const setPausedFn = (paused: boolean): void => {
+    if (paused) {
+      uiOverlay.pause();
+    } else {
+      uiOverlay.resume();
+    }
+  };
+
+  const setCollisionDebugFn = (enabled: boolean): void => {
+    currentCollisionDebug = enabled;
+    if (worker && !workerFailed) {
+      const msg: WorkerIncomingMessage = { type: 'SET_COLLISION_DEBUG', enabled };
+      worker.postMessage(msg);
+    } else if (mainThreadCore) {
+      mainThreadCore.setCollisionDebug(enabled);
+    }
+    inspectorController?.notify();
+  };
+
+  const setNavDebugFn = (config: boolean | NavDebugLayerOptions): void => {
+    currentNavDebug = typeof config === 'boolean' ? config : { ...config };
+    if (worker && !workerFailed) {
+      if (typeof config === 'boolean') {
+        const msg: WorkerIncomingMessage = { type: 'SET_NAV_DEBUG', enabled: config };
+        worker.postMessage(msg);
+      } else {
+        const msg: WorkerIncomingMessage = {
+          type: 'SET_NAV_DEBUG',
+          enabled: config.enabled ?? true,
+          ...(config.slot !== undefined ? { slot: config.slot } : {}),
+          ...(config.layer !== undefined ? { layer: config.layer } : {}),
+          ...(config.yOffset !== undefined ? { yOffset: config.yOffset } : {}),
+        };
+        worker.postMessage(msg);
+      }
+    } else if (mainThreadCore) {
+      mainThreadCore.setNavDebug(config);
+    }
+    inspectorController?.notify();
+  };
+
+  const setDebugDrawFn = (enabled: boolean, categoryMask?: number): void => {
+    currentDebugDraw = {
+      enabled,
+      ...(categoryMask !== undefined
+        ? { categoryMask }
+        : currentDebugDraw.categoryMask !== undefined
+          ? { categoryMask: currentDebugDraw.categoryMask }
+          : {}),
+    };
+    if (worker && !workerFailed) {
+      const msg: WorkerIncomingMessage = {
+        type: 'SET_DEBUG_DRAW',
+        enabled,
+        ...(categoryMask !== undefined ? { categoryMask } : {}),
+      };
+      worker.postMessage(msg);
+    } else if (mainThreadCore) {
+      mainThreadCore.setDebugDraw(enabled, categoryMask);
+    }
+    inspectorController?.notify();
+  };
+
+  if (inspectorEnabled) {
+    const { EngineInspectorController } = await import('./inspector');
+    inspectorController = new EngineInspectorController({
+      window: win,
+      probe: stateProbe,
+      hostMode,
+      getBackend: () => negotiatedBackend,
+      getSimdTier: () => negotiatedSimd,
+      isPaused: () => uiOverlay.isPaused(),
+      isHudEnabled: () =>
+        mainThreadCore ? mainThreadCore.isHudEnabled() : currentHudEnabled,
+      getDebugState: (): EngineInspectorDebugState => ({
+        collisionDebug: currentCollisionDebug,
+        navDebug: currentNavDebug,
+        debugDraw: currentDebugDraw,
+      }),
+      requestMetrics: requestMetricsFn,
+      requestNavSnapshot: requestNavSnapshotFn,
+      requestAiSnapshot: requestAiSnapshotFn,
+      setPaused: setPausedFn,
+      setDebugDraw: setDebugDrawFn,
+      setNavDebug: setNavDebugFn,
+      setCollisionDebug: setCollisionDebugFn,
+      setBusGain: setEngineBusGain,
+      toggleHud: toggleEngineHud,
+    });
+  }
+
   return {
     hostMode,
     backend: negotiatedBackend,
@@ -1927,6 +2210,7 @@ export async function bootstrapEngine(
     nav: navApi,
     ai: aiApi,
     probe: stateProbe,
+    ...(inspectorController ? { inspector: inspectorController } : {}),
     requestMetrics: requestMetricsFn,
     requestNavSnapshot: requestNavSnapshotFn,
     requestAiSnapshot: requestAiSnapshotFn,
@@ -1983,58 +2267,16 @@ export async function bootstrapEngine(
       await audioHost?.resume();
       syncAudioSuspendedToRuntime();
     },
-    setPaused(paused: boolean): void {
-      if (paused) {
-        uiOverlay.pause();
-      } else {
-        uiOverlay.resume();
-      }
-    },
+    setPaused: setPausedFn,
     toggleHud(): void {
       toggleEngineHud();
     },
     setBusGain(busId: number, linearGain: number): void {
       setEngineBusGain(busId, linearGain);
     },
-    setCollisionDebug(enabled: boolean): void {
-      if (worker && !workerFailed) {
-        const msg: WorkerIncomingMessage = { type: 'SET_COLLISION_DEBUG', enabled };
-        worker.postMessage(msg);
-      } else if (mainThreadCore) {
-        mainThreadCore.setCollisionDebug(enabled);
-      }
-    },
-    setNavDebug(config: boolean | NavDebugLayerOptions): void {
-      if (worker && !workerFailed) {
-        if (typeof config === 'boolean') {
-          const msg: WorkerIncomingMessage = { type: 'SET_NAV_DEBUG', enabled: config };
-          worker.postMessage(msg);
-        } else {
-          const msg: WorkerIncomingMessage = {
-            type: 'SET_NAV_DEBUG',
-            enabled: config.enabled ?? true,
-            ...(config.slot !== undefined ? { slot: config.slot } : {}),
-            ...(config.layer !== undefined ? { layer: config.layer } : {}),
-            ...(config.yOffset !== undefined ? { yOffset: config.yOffset } : {}),
-          };
-          worker.postMessage(msg);
-        }
-      } else if (mainThreadCore) {
-        mainThreadCore.setNavDebug(config);
-      }
-    },
-    setDebugDraw(enabled: boolean, categoryMask?: number): void {
-      if (worker && !workerFailed) {
-        const msg: WorkerIncomingMessage = {
-          type: 'SET_DEBUG_DRAW',
-          enabled,
-          ...(categoryMask !== undefined ? { categoryMask } : {}),
-        };
-        worker.postMessage(msg);
-      } else if (mainThreadCore) {
-        mainThreadCore.setDebugDraw(enabled, categoryMask);
-      }
-    },
+    setCollisionDebug: setCollisionDebugFn,
+    setNavDebug: setNavDebugFn,
+    setDebugDraw: setDebugDrawFn,
     dispose(): Promise<void> {
       if (disposePromise) return disposePromise;
       disposePromise = (async () => {
@@ -2053,6 +2295,8 @@ export async function bootstrapEngine(
         touchController.detachSurface();
         await webHidDualSense.disconnect();
         uiOverlay.dispose();
+        inspectorController?.dispose();
+        inspectorController = undefined;
         if (installedWindowProbe && winProbeHost.__GERRY_STATE_PROBE__ === stateProbe) {
           delete winProbeHost.__GERRY_STATE_PROBE__;
         }

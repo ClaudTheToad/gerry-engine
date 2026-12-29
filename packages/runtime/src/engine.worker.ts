@@ -124,6 +124,8 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             audioSuspended: msg.audioSuspended,
             sceneUrl: msg.sceneUrl,
             sceneGcolBytes: msg.sceneGcolBytes,
+            sceneData: msg.sceneData,
+            sceneBundleEntries: msg.sceneBundleEntries,
             useConfiguredInit: msg.useConfiguredInit,
             collisionDebug: msg.collisionDebug,
             navDebug: msg.navDebug,
@@ -133,6 +135,8 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             debugDraw: msg.debugDraw,
             debugDrawMask: msg.debugDrawMask,
             skipDefaultStaticArchitectureMesh: msg.skipDefaultStaticArchitectureMesh,
+            enableIndirectCulling: msg.enableIndirectCulling,
+            indirectCullingMinInstances: msg.indirectCullingMinInstances,
             gameHost,
             uploadSounds: (requests) => soundUploader.uploadSounds(requests),
             onUiStateSnapshot: (slots) => {

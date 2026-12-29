@@ -8,6 +8,7 @@ import type {
   NavDebugLayerOptions,
   QualityPreset,
   RenderBackendKind,
+  ShadowAtlasResolution,
 } from '@gerry-engine/renderer-webgpu';
 import type {
   AiQualityTierName,
@@ -15,6 +16,7 @@ import type {
   EngineAiFlightRecord,
   EngineAiInfoSnapshot,
   EngineAiStatsSnapshot,
+  EngineInspectorController,
   EngineNavApi,
   EngineNavSnapshot,
   EngineAiSnapshot,
@@ -847,6 +849,10 @@ export interface SceneDynamicLightSpec {
   readonly penumbra?: number;
   readonly innerCos?: number;
   readonly outerCos?: number;
+  readonly castShadow?: boolean;
+  readonly shadowResolution?: ShadowAtlasResolution;
+  readonly shadowBias?: number;
+  readonly shadowNormalBias?: number;
 }
 
 export interface SceneProjectedDecalSpec {
@@ -1092,9 +1098,10 @@ export interface GerrySceneV1 {
 }
 
 export interface SceneFacade {
-  load(urlOrData: string | GerrySceneV1): Promise<GerrySceneV1>;
+  load(urlOrData: string | GerrySceneV1 | ArrayBuffer | Uint8Array): Promise<GerrySceneV1>;
   setGroup(nameOrId: string | number, enabled: boolean, gain?: number): boolean;
   setReverbZone(name: string): boolean;
+  emitterVoice(id: string): VoiceId | undefined;
   setNodePose(
     name: string,
     x: number,
@@ -1151,6 +1158,10 @@ export interface BehaviorHooks {
 
 export interface GameContext<M extends GameManifest = GameManifest> {
   readonly config: GameConfig;
+  readonly rendering?: {
+    readonly enableIndirectCulling?: boolean;
+    readonly indirectCullingMinInstances?: number;
+  };
   readonly world: World;
   readonly audio: Audio;
   readonly input: Input;
@@ -1189,14 +1200,18 @@ export interface CreateGameOptions<M extends GameManifest = GameManifest> {
   readonly uiMount?: HTMLElement;
   readonly dim?: 2 | 3;
   readonly probe?: boolean;
+  readonly inspector?: boolean;
   readonly quality?: QualityPreset;
   readonly aiQuality?: AiQualityTierName;
   readonly seed?: number;
   readonly tour?: boolean;
   readonly skipDefaultStaticArchitectureMesh?: boolean;
+  readonly enableIndirectCulling?: boolean;
+  readonly indirectCullingMinInstances?: number;
   readonly autoLockOnCanvasClick?: boolean;
   readonly sceneUrl?: string;
   readonly sceneGcolBytes?: Uint8Array;
+  readonly sceneBundleBytes?: ArrayBuffer | Uint8Array;
   readonly navDebugSlot?: number;
   readonly navDebugLayer?: number;
   readonly onUiState?: (slots: Float32Array) => void;
@@ -1214,6 +1229,7 @@ export interface GameHandle {
   readonly nav: EngineNavApi;
   readonly ai: EngineAiBridgeApi;
   readonly probe: EngineStateProbe;
+  readonly inspector?: EngineInspectorController;
   readUiState(out?: Float32Array): Float32Array;
   requestMetrics(timeoutMs?: number): Promise<EngineRuntimeMetrics>;
   requestNavSnapshot(timeoutMs?: number): Promise<EngineNavSnapshot>;

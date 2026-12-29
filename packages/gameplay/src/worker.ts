@@ -133,6 +133,8 @@ export function hostGameWorker<M extends GameManifest>(
             audioSuspended: msg.audioSuspended,
             sceneUrl: msg.sceneUrl,
             sceneGcolBytes: msg.sceneGcolBytes,
+            sceneData: msg.sceneData,
+            sceneBundleEntries: msg.sceneBundleEntries,
             useConfiguredInit: msg.useConfiguredInit ?? true,
             collisionDebug: msg.collisionDebug,
             navDebug: msg.navDebug,
@@ -142,6 +144,8 @@ export function hostGameWorker<M extends GameManifest>(
             debugDraw: msg.debugDraw,
             debugDrawMask: msg.debugDrawMask,
             skipDefaultStaticArchitectureMesh: msg.skipDefaultStaticArchitectureMesh,
+            enableIndirectCulling: msg.enableIndirectCulling,
+            indirectCullingMinInstances: msg.indirectCullingMinInstances,
             gameHost,
             uploadSounds: (requests) => soundUploader.uploadSounds(requests),
             onUiStateSnapshot: (slots) => {

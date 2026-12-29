@@ -9,6 +9,7 @@ import {
   type DisposableHandle,
   applySceneEnvironment,
   fetchImageTexture,
+  loadGltfAsset,
   parseColorHex,
   registerManifestAssets,
   registerSceneHeroArchetype,
@@ -16,6 +17,22 @@ import {
   resolveAssetUrl,
   uploadSoundManifestEntries,
 } from './assets';
+import {
+  SceneBundleAssetResolver,
+  type SceneBundleEntriesInput,
+  hasGscnbMagic,
+  isGscnbUrl,
+  unpackGameplaySceneBundle,
+} from './scene-bundle';
+
+export {
+  SceneBundleAssetResolver,
+  type SceneBundleEntriesInput,
+  type UnpackedGameplaySceneBundle,
+  hasGscnbMagic,
+  isGscnbUrl,
+  unpackGameplaySceneBundle,
+} from './scene-bundle';
 import type { GameplayAi } from './ai';
 import type { GameplayAudio } from './audio';
 import type { GameplayCamera } from './camera';
@@ -33,6 +50,7 @@ import type {
   ShapeSpec,
   SoundId,
   SoundSource,
+  VoiceId,
 } from './types';
 import type { GameplayWorld } from './world';
 
@@ -198,6 +216,8 @@ export class GameplayScene implements SceneFacade {
   private readonly chunkLodUrls = new Map<string, readonly string[]>();
   private readonly loadedCameras: Record<string, SceneCameraSpec> = {};
   private loadedWaypoints: SceneCameraWaypoint[] = [];
+  private readonly emitterVoices = new Map<string, VoiceId>();
+  private bundleResolver: SceneBundleAssetResolver | null = null;
   private committedGcolHref: string | null = null;
   private precommittedBootGcol = false;
   private precommittedBootSceneUrl: string | null = null;
@@ -208,6 +228,25 @@ export class GameplayScene implements SceneFacade {
 
   public bindContext(ctx: EngineGameHostContext | null): void {
     this.hostCtx = ctx;
+  }
+
+  public setBundleEntries(
+    entries: SceneBundleEntriesInput | undefined,
+    baseUrl?: string,
+  ): void {
+    if (!entries) {
+      this.bundleResolver = null;
+      return;
+    }
+    this.bundleResolver = new SceneBundleAssetResolver(entries, baseUrl);
+  }
+
+  public getBundleResolver(): SceneBundleAssetResolver | null {
+    return this.bundleResolver;
+  }
+
+  public emitterVoice(id: string): VoiceId | undefined {
+    return this.emitterVoices.get(id);
   }
 
   public markPrecommittedBootScene(
@@ -321,20 +360,53 @@ export class GameplayScene implements SceneFacade {
     return false;
   }
 
-  public async load(urlOrData: string | GerrySceneV1): Promise<GerrySceneV1> {
+  public async load(
+    urlOrData: string | GerrySceneV1 | ArrayBuffer | Uint8Array,
+  ): Promise<GerrySceneV1> {
     let scene: GerrySceneV1;
     let resolvedUrl: string | undefined;
+    let bundleCollisionBytes: Uint8Array | undefined;
     const hostSceneHref = this.hostCtx?.sceneUrl
       ? resolveAssetUrl(this.hostCtx.sceneUrl)
       : undefined;
-    if (typeof urlOrData === 'string') {
+
+    if (urlOrData instanceof ArrayBuffer || ArrayBuffer.isView(urlOrData)) {
+      const unpacked = unpackGameplaySceneBundle(urlOrData);
+      scene = unpacked.manifest;
+      this.sceneBaseUrl = hostSceneHref;
+      this.bundleResolver = new SceneBundleAssetResolver(unpacked.entries, hostSceneHref);
+      bundleCollisionBytes = unpacked.gcolBytes;
+    } else if (typeof urlOrData === 'string') {
       resolvedUrl = resolveAssetUrl(urlOrData, hostSceneHref);
       const resp = await fetch(resolvedUrl);
       if (!resp.ok) {
-        throw new Error(`Failed to fetch .gscene.json (${resolvedUrl}): HTTP ${resp.status}`);
+        throw new Error(`Failed to fetch scene (${resolvedUrl}): HTTP ${resp.status}`);
       }
-      scene = (await resp.json()) as GerrySceneV1;
-      this.sceneBaseUrl = resolvedUrl;
+      if (isGscnbUrl(resolvedUrl)) {
+        const rawBuf = await resp.arrayBuffer();
+        const unpacked = unpackGameplaySceneBundle(rawBuf);
+        scene = unpacked.manifest;
+        this.sceneBaseUrl = resolvedUrl;
+        this.bundleResolver = new SceneBundleAssetResolver(unpacked.entries, resolvedUrl);
+        bundleCollisionBytes = unpacked.gcolBytes;
+      } else if (typeof resp.arrayBuffer === 'function') {
+        const rawBuf = await resp.arrayBuffer();
+        if (hasGscnbMagic(rawBuf)) {
+          const unpacked = unpackGameplaySceneBundle(rawBuf);
+          scene = unpacked.manifest;
+          this.sceneBaseUrl = resolvedUrl;
+          this.bundleResolver = new SceneBundleAssetResolver(unpacked.entries, resolvedUrl);
+          bundleCollisionBytes = unpacked.gcolBytes;
+        } else {
+          scene = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBuf)) as GerrySceneV1;
+          this.sceneBaseUrl = resolvedUrl;
+          this.bundleResolver = null;
+        }
+      } else {
+        scene = (await resp.json()) as GerrySceneV1;
+        this.sceneBaseUrl = resolvedUrl;
+        this.bundleResolver = null;
+      }
     } else {
       scene = urlOrData;
       this.sceneBaseUrl = hostSceneHref;
@@ -352,7 +424,10 @@ export class GameplayScene implements SceneFacade {
 
     const isInitialBootWithPrecommittedGcol =
       this.precommittedBootGcol &&
-      ((typeof urlOrData !== 'string' && urlOrData === this.hostCtx?.sceneData) ||
+      ((typeof urlOrData !== 'string' &&
+        !(urlOrData instanceof ArrayBuffer) &&
+        !ArrayBuffer.isView(urlOrData) &&
+        urlOrData === this.hostCtx?.sceneData) ||
         (resolvedUrl !== undefined && resolvedUrl === this.precommittedBootSceneUrl));
     this.precommittedBootGcol = false;
 
@@ -364,6 +439,7 @@ export class GameplayScene implements SceneFacade {
     this.entityById.clear();
     this.entitiesByStringTag.clear();
     this.chunkLodUrls.clear();
+    this.emitterVoices.clear();
     for (const key of Object.keys(this.loadedCameras)) {
       delete this.loadedCameras[key];
     }
@@ -371,6 +447,7 @@ export class GameplayScene implements SceneFacade {
 
     const ctx = this.hostCtx;
     const baseUrl = this.sceneBaseUrl;
+    const activeBundle = this.bundleResolver;
 
     // 1. Collision GCOL (skip redundant re-fetch/commit on pre-committed initial boot;
     //    when dynamically loaded via URL or inline scene object, stage, commit, and re-init)
@@ -382,17 +459,28 @@ export class GameplayScene implements SceneFacade {
       scene.collision?.file ??
       scene.gcol;
 
-    if (gcolRef) {
-      const gcolHref = resolveAssetUrl(gcolRef, baseUrl);
+    if (gcolRef || bundleCollisionBytes) {
+      const gcolHref = gcolRef ? resolveAssetUrl(gcolRef, baseUrl) : undefined;
+      const gcolKey = gcolHref ?? '__bundle_collision__';
       if (isInitialBootWithPrecommittedGcol) {
-        this.committedGcolHref = gcolHref;
-      } else if (ctx?.sim && gcolHref !== this.committedGcolHref) {
-        const gcolResp = await fetch(gcolHref);
-        if (!gcolResp.ok) {
-          throw new Error(`Failed to fetch scene collision ${gcolHref}: HTTP ${gcolResp.status}`);
+        if (gcolHref) {
+          this.committedGcolHref = gcolHref;
         }
-        const gcolBytes = new Uint8Array(await gcolResp.arrayBuffer());
+      } else if (ctx?.sim && gcolKey !== this.committedGcolHref) {
+        let gcolBytes =
+          bundleCollisionBytes ??
+          (gcolRef ? activeBundle?.getBytes(gcolRef) : null) ??
+          (gcolHref ? activeBundle?.getBytes(gcolHref) : null) ??
+          undefined;
+        if (!gcolBytes && gcolHref) {
+          const gcolResp = await fetch(gcolHref);
+          if (!gcolResp.ok) {
+            throw new Error(`Failed to fetch scene collision ${gcolHref}: HTTP ${gcolResp.status}`);
+          }
+          gcolBytes = new Uint8Array(await gcolResp.arrayBuffer());
+        }
         if (
+          gcolBytes &&
           typeof ctx.sim.sim_scene_stage_alloc === 'function' &&
           typeof ctx.sim.sim_scene_commit === 'function'
         ) {
@@ -401,10 +489,11 @@ export class GameplayScene implements SceneFacade {
             new Uint8Array(ctx.sim.memory.buffer, ptr, gcolBytes.byteLength).set(gcolBytes);
             const status = ctx.sim.sim_scene_commit(gcolBytes.byteLength);
             if (status !== GcolStatus.Ok) {
-              throw new Error(`sim_scene_commit failed for ${gcolHref} (status=${status})`);
+              throw new Error(`sim_scene_commit failed for ${gcolKey} (status=${status})`);
             }
-            this.committedGcolHref = gcolHref;
+            this.committedGcolHref = gcolKey;
             ctx.sim.sim_init_configured?.();
+            this.deps.world.resetInitOutboxTracking?.();
           }
         }
       }
@@ -442,13 +531,23 @@ export class GameplayScene implements SceneFacade {
 
     // 3. Environment (IBL / Fog / Ambient)
     if (scene.environment && ctx) {
-      await applySceneEnvironment(ctx, scene.environment, baseUrl);
+      await applySceneEnvironment(ctx, scene.environment, baseUrl, activeBundle);
     }
 
     // 4. Static World Chunks
-    if (scene.staticChunks && ctx?.renderer && typeof ctx.renderer.loadStaticWorldChunk === 'function') {
+    if (
+      scene.staticChunks &&
+      ctx?.renderer &&
+      (typeof ctx.renderer.loadStaticWorldChunk === 'function' ||
+        typeof ctx.renderer.addStaticWorldChunk === 'function')
+    ) {
       const streamer = (ctx.renderer as {
-        streamer?: { loadGltf?: (url: string) => Promise<unknown> };
+        streamer?: {
+          loadGltf?: (url: string) => Promise<unknown>;
+          loadGltfFromBuffer?: (data: ArrayBuffer | string, path?: string) => Promise<unknown>;
+          parseGltf?: (data: ArrayBuffer | string, path?: string) => Promise<unknown>;
+          trackMaterialSlots?: (obj: unknown) => number;
+        };
       }).streamer;
       for (let i = 0; i < scene.staticChunks.length; i++) {
         const chunk = scene.staticChunks[i]!;
@@ -459,15 +558,20 @@ export class GameplayScene implements SceneFacade {
         if (chunk.lodUrls && chunk.lodUrls.length > 0) {
           const resolvedLods = chunk.lodUrls.map((u) => resolveAssetUrl(u, baseUrl));
           this.chunkLodUrls.set(chunkId, resolvedLods);
-          if (streamer && typeof streamer.loadGltf === 'function') {
+          if (streamer) {
             for (const lodUrl of resolvedLods) {
-              if (lodUrl !== chunkUrl) {
-                await streamer.loadGltf(lodUrl);
+              if (lodUrl === chunkUrl) continue;
+              const canLoadBundledLod =
+                activeBundle?.has(lodUrl) &&
+                (typeof streamer.parseGltf === 'function' ||
+                  typeof streamer.loadGltfFromBuffer === 'function');
+              if (canLoadBundledLod || typeof streamer.loadGltf === 'function') {
+                await loadGltfAsset(ctx.renderer, lodUrl, activeBundle);
               }
             }
           }
         }
-        const handle = await ctx.renderer.loadStaticWorldChunk(chunkUrl, {
+        const chunkOpts = {
           chunkId,
           castShadow: chunk.castShadow,
           receiveShadow: chunk.receiveShadow,
@@ -476,9 +580,25 @@ export class GameplayScene implements SceneFacade {
           dynamicNodes: chunk.dynamicNodes,
           dynamicPrefixes: chunk.dynamicPrefixes,
           animations: chunk.animations,
-        });
+        };
+        const canParseBundledChunk =
+          activeBundle !== null &&
+          (activeBundle.has(rawPrimary) || activeBundle.has(chunkUrl)) &&
+          typeof ctx.renderer.addStaticWorldChunk === 'function' &&
+          (typeof streamer?.loadGltfFromBuffer === 'function' ||
+            typeof streamer?.parseGltf === 'function');
+        const handle = canParseBundledChunk
+          ? (() => {
+              return loadGltfAsset(ctx.renderer, chunkUrl, activeBundle).then((gltf) => {
+                const h = ctx.renderer.addStaticWorldChunk(gltf as never, chunkOpts);
+                streamer?.trackMaterialSlots?.(h.group);
+                return h;
+              });
+            })()
+          : ctx.renderer.loadStaticWorldChunk(chunkUrl, chunkOpts);
+        const resolvedHandle = await handle;
         if (chunk.materialOverrides) {
-          for (const mat of handle.materials) {
+          for (const mat of resolvedHandle.materials) {
             const ov = chunk.materialOverrides[mat.name];
             if (!ov) continue;
             const stdMat = mat as unknown as THREE.MeshStandardMaterial;
@@ -511,7 +631,7 @@ export class GameplayScene implements SceneFacade {
             stdMat.needsUpdate = true;
           }
         }
-        this.deps.disposables.push(handle);
+        this.deps.disposables.push(resolvedHandle);
       }
     }
 
@@ -528,6 +648,14 @@ export class GameplayScene implements SceneFacade {
         penumbra: l.penumbra,
         innerCos: l.innerCos,
         outerCos: l.outerCos,
+        ...(l.castShadow !== undefined ? { castShadow: l.castShadow } : {}),
+        ...(l.shadowResolution !== undefined
+          ? { shadowResolution: l.shadowResolution }
+          : {}),
+        ...(l.shadowBias !== undefined ? { shadowBias: l.shadowBias } : {}),
+        ...(l.shadowNormalBias !== undefined
+          ? { shadowNormalBias: l.shadowNormalBias }
+          : {}),
       }));
       ctx.renderer.setDynamicLights(convertedLights);
     }
@@ -551,7 +679,7 @@ export class GameplayScene implements SceneFacade {
           >);
       if (decalObj?.atlas && typeof ctx.renderer.registerDecalAtlas === 'function') {
         const loadTex = async (u: string, srgb: boolean): Promise<THREE.Texture> => {
-          const t = await fetchImageTexture(resolveAssetUrl(u, baseUrl), srgb);
+          const t = await fetchImageTexture(resolveAssetUrl(u, baseUrl), srgb, activeBundle);
           this.deps.disposables.push(t);
           return t;
         };
@@ -597,7 +725,7 @@ export class GameplayScene implements SceneFacade {
           }
           extraShapes.push({ key: k, id, spec });
         }
-        await registerManifestAssets(ctx, extraShapes, baseUrl, this.deps.disposables);
+        await registerManifestAssets(ctx, extraShapes, baseUrl, this.deps.disposables, activeBundle);
       }
 
       if (scene.assets.vatArchetypes && ctx) {
@@ -627,6 +755,7 @@ export class GameplayScene implements SceneFacade {
             fallback,
             baseUrl,
             this.deps.disposables,
+            activeBundle,
           );
         }
       }
@@ -636,7 +765,7 @@ export class GameplayScene implements SceneFacade {
           ? scene.assets.heroArchetypes
           : Object.values(scene.assets.heroArchetypes);
         for (const h of heroes) {
-          await registerSceneHeroArchetype(ctx, h, baseUrl);
+          await registerSceneHeroArchetype(ctx, h, baseUrl, activeBundle);
         }
       }
 
@@ -687,7 +816,7 @@ export class GameplayScene implements SceneFacade {
         }
       }
       if (ctx) {
-        await uploadSoundManifestEntries(ctx, soundsToUpload, sceneSoundIds, baseUrl);
+        await uploadSoundManifestEntries(ctx, soundsToUpload, sceneSoundIds, baseUrl, activeBundle);
       }
     }
 
@@ -777,6 +906,7 @@ export class GameplayScene implements SceneFacade {
       readonly durationTicks?: number;
     };
     const emitterDefById = new Map<string, EmitterSpecEntry>();
+    const emitterRecordKeyByDef = new Map<EmitterSpecEntry, string>();
     if (scene.audio?.emitters) {
       if (Array.isArray(scene.audio.emitters)) {
         for (const em of scene.audio.emitters) {
@@ -784,7 +914,12 @@ export class GameplayScene implements SceneFacade {
         }
       } else {
         for (const [key, em] of Object.entries(scene.audio.emitters)) {
-          emitterDefById.set(em.id ?? key, em);
+          const id = em.id ?? key;
+          emitterDefById.set(id, em);
+          emitterRecordKeyByDef.set(em, key);
+          if (em.id && em.id !== key) {
+            emitterDefById.set(key, em);
+          }
         }
       }
     }
@@ -960,7 +1095,7 @@ export class GameplayScene implements SceneFacade {
             const soundRef = emitterSpec.sound ?? emitterSpec.asset;
             const sid = resolveSceneSoundId(soundRef);
             if (sid !== undefined) {
-              this.deps.audio.play3d(sid, pos[0], pos[1], pos[2], {
+              const voiceId = this.deps.audio.play3d(sid, pos[0], pos[1], pos[2], {
                 attach: body,
                 bus: emitterSpec.bus ?? 'ambience',
                 gain: emitterSpec.gain,
@@ -968,10 +1103,21 @@ export class GameplayScene implements SceneFacade {
                 loop: emitterSpec.loop ?? true,
                 durationTicks: emitterSpec.durationTicks,
               });
+              this.emitterVoices.set(specOrRef, voiceId);
+              if (emitterSpec.id) {
+                this.emitterVoices.set(emitterSpec.id, voiceId);
+              }
+              const recKey = emitterRecordKeyByDef.get(emitterSpec);
+              if (recKey) {
+                this.emitterVoices.set(recKey, voiceId);
+              }
             }
             attachedEmitterKeys.add(`${specOrRef}:${ent.id}`);
             if (!emitterSpec.position && !emitterSpec.entity && !emitterSpec.attach) {
               attachedEmitterKeys.add(specOrRef);
+              if (emitterSpec.id) attachedEmitterKeys.add(emitterSpec.id);
+              const recKey = emitterRecordKeyByDef.get(emitterSpec);
+              if (recKey) attachedEmitterKeys.add(recKey);
             }
             return;
           }
@@ -992,20 +1138,30 @@ export class GameplayScene implements SceneFacade {
 
     // 10. Scene Audio Emitters
     if (scene.audio?.emitters) {
-      const entries: Array<[string, EmitterSpecEntry]> = Array.isArray(scene.audio.emitters)
-        ? scene.audio.emitters.map((em, idx) => [em.id ?? `idx_${idx}`, em])
+      const isArray = Array.isArray(scene.audio.emitters);
+      const entries: Array<[string, EmitterSpecEntry]> = isArray
+        ? (scene.audio.emitters as readonly EmitterSpecEntry[]).map((em, idx) => [
+            em.id ?? `idx_${idx}`,
+            em,
+          ])
         : Object.entries(scene.audio.emitters);
       for (const [key, em] of entries) {
         const emKey = em.id ?? key;
-        if (attachedEmitterKeys.has(emKey)) continue;
+        if (attachedEmitterKeys.has(emKey) || attachedEmitterKeys.has(key)) continue;
         const attachRef = em.entity ?? em.attach;
-        if (attachRef && attachedEmitterKeys.has(`${emKey}:${attachRef}`)) continue;
+        if (
+          attachRef &&
+          (attachedEmitterKeys.has(`${emKey}:${attachRef}`) ||
+            attachedEmitterKeys.has(`${key}:${attachRef}`))
+        ) {
+          continue;
+        }
         const ref = em.sound ?? em.asset ?? '';
         const sid = resolveSceneSoundId(ref);
         if (sid === undefined) continue;
         const attachEnt = attachRef ? this.entityById.get(attachRef) : undefined;
         const p = em.position ?? [0, 0, 0];
-        this.deps.audio.play3d(sid, p[0], p[1], p[2], {
+        const voiceId = this.deps.audio.play3d(sid, p[0], p[1], p[2], {
           ...(attachEnt !== undefined ? { attach: attachEnt } : {}),
           bus: em.bus ?? 'ambience',
           gain: em.gain,
@@ -1013,6 +1169,14 @@ export class GameplayScene implements SceneFacade {
           loop: em.loop ?? true,
           durationTicks: em.durationTicks,
         });
+        if (em.id) {
+          this.emitterVoices.set(em.id, voiceId);
+        }
+        if (!isArray && key) {
+          this.emitterVoices.set(key, voiceId);
+        } else if (em.id) {
+          this.emitterVoices.set(emKey, voiceId);
+        }
       }
     }
 

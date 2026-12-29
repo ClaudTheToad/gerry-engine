@@ -13,6 +13,10 @@ import {
 import type { EngineAudioUploadRequest, EngineGameHostContext } from '@gerry-engine/runtime';
 import type * as THREE from 'three';
 import type { ResolvedManifestTables } from './manifest';
+import {
+  type SceneBundleAssetResolver,
+  toExactArrayBuffer,
+} from './scene-bundle';
 import type {
   GameManifest,
   SceneEnvironmentSpec,
@@ -91,6 +95,14 @@ export function parseColorHex(
   return ((r << 16) | (g << 8) | b) >>> 0;
 }
 
+function inferImageMimeType(url: string): string {
+  const clean = url.split(/[?#]/)[0]?.toLowerCase() ?? '';
+  if (clean.endsWith('.webp')) return 'image/webp';
+  if (clean.endsWith('.jpg') || clean.endsWith('.jpeg')) return 'image/jpeg';
+  if (clean.endsWith('.avif')) return 'image/avif';
+  return 'image/png';
+}
+
 /**
  * Constructs a real `THREE.Texture` from an `ImageBitmap` via `@gerry-engine/renderer-webgpu`'s
  * `Three` constructor chain (avoiding any direct `'three'` import in `@gerry-engine/gameplay`).
@@ -98,12 +110,22 @@ export function parseColorHex(
 export async function fetchImageTexture(
   url: string,
   srgb: boolean,
+  bundle?: SceneBundleAssetResolver | null,
+  parentRef?: string,
 ): Promise<THREE.Texture> {
-  const resp = await fetch(url);
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch texture ${url}: HTTP ${resp.status}`);
+  let blob: Blob;
+  const bundledBytes = bundle?.getBytes(url, parentRef);
+  if (bundledBytes) {
+    blob = new Blob([toExactArrayBuffer(bundledBytes)], {
+      type: inferImageMimeType(url),
+    });
+  } else {
+    const resp = await fetch(url);
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch texture ${url}: HTTP ${resp.status}`);
+    }
+    blob = await resp.blob();
   }
-  const blob = await resp.blob();
   const bitmap = await createImageBitmap(blob, {
     premultiplyAlpha: 'none',
     colorSpaceConversion: 'none',
@@ -118,6 +140,59 @@ export async function fetchImageTexture(
   tex.needsUpdate = true;
   proto.dispose();
   return tex;
+}
+
+type GlbBufferStreamer = {
+  loadGltf?: (url: string) => Promise<unknown>;
+  loadGltfFromBuffer?: (data: ArrayBuffer | string, path?: string) => Promise<unknown>;
+  parseGltf?: (data: ArrayBuffer | string, path?: string) => Promise<unknown>;
+};
+
+export async function loadGltfFromBuffer(
+  renderer: EngineGameHostContext['renderer'],
+  data: ArrayBuffer | Uint8Array | string,
+  path = '',
+): Promise<unknown> {
+  const streamer = (renderer as { streamer?: GlbBufferStreamer } | undefined)?.streamer;
+  if (!streamer) {
+    throw new Error('Renderer streamer unavailable for buffer glTF load');
+  }
+  const payload =
+    typeof data === 'string'
+      ? data
+      : toExactArrayBuffer(data);
+  if (typeof streamer.loadGltfFromBuffer === 'function') {
+    return streamer.loadGltfFromBuffer(payload, path);
+  }
+  if (typeof streamer.parseGltf === 'function') {
+    return streamer.parseGltf(payload, path);
+  }
+  throw new Error('Renderer streamer lacks parseGltf/loadGltfFromBuffer support');
+}
+
+export async function loadGltfAsset(
+  renderer: EngineGameHostContext['renderer'],
+  resolvedUrl: string,
+  bundle?: SceneBundleAssetResolver | null,
+  parentRef?: string,
+): Promise<unknown> {
+  const cleanUrl = resolvedUrl.split('#')[0]!;
+  const streamer = (renderer as { streamer?: GlbBufferStreamer } | undefined)?.streamer;
+  if (!streamer) {
+    throw new Error(`Renderer streamer unavailable for glTF asset "${cleanUrl}"`);
+  }
+  const bundledBuf = bundle?.getExactArrayBuffer(cleanUrl, parentRef);
+  if (
+    bundledBuf &&
+    (typeof streamer.loadGltfFromBuffer === 'function' ||
+      typeof streamer.parseGltf === 'function')
+  ) {
+    return loadGltfFromBuffer(renderer, bundledBuf, '');
+  }
+  if (typeof streamer.loadGltf !== 'function') {
+    throw new Error(`Renderer streamer.loadGltf unavailable for glTF asset "${cleanUrl}"`);
+  }
+  return streamer.loadGltf(cleanUrl);
 }
 
 /**
@@ -171,19 +246,20 @@ export async function resolvePbrMaterialSpec(
   spec: ShapeMaterialSpec,
   baseUrl?: string,
   disposables?: DisposableHandle[],
+  bundle?: SceneBundleAssetResolver | null,
 ): Promise<PbrMaterialSpec> {
   const [albedoMap, normalMap, ormMap, emissiveMap] = await Promise.all([
     spec.albedoMapUrl
-      ? fetchImageTexture(resolveAssetUrl(spec.albedoMapUrl, baseUrl), true)
+      ? fetchImageTexture(resolveAssetUrl(spec.albedoMapUrl, baseUrl), true, bundle)
       : Promise.resolve(null),
     spec.normalMapUrl
-      ? fetchImageTexture(resolveAssetUrl(spec.normalMapUrl, baseUrl), false)
+      ? fetchImageTexture(resolveAssetUrl(spec.normalMapUrl, baseUrl), false, bundle)
       : Promise.resolve(null),
     spec.ormMapUrl
-      ? fetchImageTexture(resolveAssetUrl(spec.ormMapUrl, baseUrl), false)
+      ? fetchImageTexture(resolveAssetUrl(spec.ormMapUrl, baseUrl), false, bundle)
       : Promise.resolve(null),
     spec.emissiveMapUrl
-      ? fetchImageTexture(resolveAssetUrl(spec.emissiveMapUrl, baseUrl), true)
+      ? fetchImageTexture(resolveAssetUrl(spec.emissiveMapUrl, baseUrl), true, bundle)
       : Promise.resolve(null),
   ]);
   if (albedoMap) disposables?.push(albedoMap);
@@ -448,6 +524,7 @@ export async function registerManifestAssets(
   shapeList: ReadonlyArray<{ readonly key: string; readonly id: number; readonly spec: ShapeSpec }>,
   baseUrl?: string,
   disposables?: DisposableHandle[],
+  bundle?: SceneBundleAssetResolver | null,
 ): Promise<void> {
   const reg = ctx.renderer;
   if (!reg) return;
@@ -457,12 +534,7 @@ export async function registerManifestAssets(
     const cleanUrl = url.split('#')[0]!;
     let existing = gltfCache.get(cleanUrl);
     if (!existing) {
-      if (!reg.streamer || typeof reg.streamer.loadGltf !== 'function') {
-        return Promise.reject(
-          new Error(`Renderer streamer.loadGltf unavailable for shape mesh "${cleanUrl}"`),
-        );
-      }
-      existing = reg.streamer.loadGltf(cleanUrl);
+      existing = loadGltfAsset(reg, cleanUrl, bundle);
       gltfCache.set(cleanUrl, existing);
     }
     return existing;
@@ -521,7 +593,7 @@ export async function registerManifestAssets(
 
       if (typeof reg.registerCohortMaterial === 'function') {
         const extraMaps = spec.material
-          ? await resolvePbrMaterialSpec(`GameShape_${key}`, spec.material, baseUrl, disposables)
+          ? await resolvePbrMaterialSpec(`GameShape_${key}`, spec.material, baseUrl, disposables, bundle)
           : null;
         reg.registerCohortMaterial(cohortMatId, {
           ...baked.materialSpec,
@@ -544,6 +616,7 @@ export async function registerManifestAssets(
           spec.material,
           baseUrl,
           disposables,
+          bundle,
         );
         reg.registerCohortMaterial(cohortMatId, {
           ...matSpec,
@@ -570,6 +643,7 @@ export async function uploadSoundManifestEntries(
   soundsManifest: Readonly<Record<string, SoundSource>> | undefined,
   soundIds: Readonly<Record<string, number>>,
   baseUrl?: string,
+  bundle?: SceneBundleAssetResolver | null,
 ): Promise<void> {
   if (!soundsManifest || !ctx.uploadSounds) return;
   const requests: EngineAudioUploadRequest[] = [];
@@ -579,10 +653,14 @@ export async function uploadSoundManifestEntries(
     const urlRaw = typeof src === 'string' ? src : src.url;
     const loopStartFrame = typeof src === 'object' ? src.loopStartFrame : undefined;
     const loopEndFrame = typeof src === 'object' ? src.loopEndFrame : undefined;
+    const resolvedUrl = resolveAssetUrl(urlRaw, baseUrl);
+    const bundledBytes =
+      bundle?.getBytes(urlRaw) ?? bundle?.getBytes(resolvedUrl) ?? undefined;
     requests.push({
       assetId,
       format: 'encoded-url',
-      url: resolveAssetUrl(urlRaw, baseUrl),
+      url: resolvedUrl,
+      ...(bundledBytes ? { data: bundledBytes } : {}),
       ...(loopStartFrame !== undefined ? { loopStartFrame } : {}),
       ...(loopEndFrame !== undefined ? { loopEndFrame } : {}),
     });
@@ -597,12 +675,14 @@ export async function uploadManifestSounds<M extends GameManifest>(
   manifest: M,
   resolved: ResolvedManifestTables,
   baseUrl?: string,
+  bundle?: SceneBundleAssetResolver | null,
 ): Promise<void> {
   await uploadSoundManifestEntries(
     ctx,
     manifest.sounds,
     resolved.soundIds as Readonly<Record<string, number>>,
     baseUrl,
+    bundle,
   );
 }
 
@@ -611,6 +691,7 @@ export async function applySceneEnvironment(
   ctx: EngineGameHostContext,
   env: SceneEnvironmentSpec,
   baseUrl?: string,
+  bundle?: SceneBundleAssetResolver | null,
 ): Promise<void> {
   const renderer = ctx.renderer;
   if (!renderer) return;
@@ -618,11 +699,14 @@ export async function applySceneEnvironment(
   if (env.iblUrl && typeof renderer.setEnvironmentTexture === 'function') {
     const url = resolveAssetUrl(env.iblUrl, baseUrl);
     if (url.split(/[?#]/)[0]?.toLowerCase().endsWith('.f16z')) {
-      const resp = await fetch(url);
-      if (!resp.ok) {
-        throw new Error(`Failed to fetch scene IBL ${url}: HTTP ${resp.status}`);
+      let compressed = bundle?.getBytes(env.iblUrl) ?? bundle?.getBytes(url);
+      if (!compressed) {
+        const resp = await fetch(url);
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch scene IBL ${url}: HTTP ${resp.status}`);
+        }
+        compressed = new Uint8Array(await resp.arrayBuffer());
       }
-      const compressed = new Uint8Array(await resp.arrayBuffer());
       const ktx2Bytes = wrapF16zAsKtx2(compressed, 512, 256);
       const tex = await loadVatKtx2DataTexture(ktx2Bytes);
       const proto = createProceduralEnvironmentTexture(1, 1);
@@ -639,7 +723,7 @@ export async function applySceneEnvironment(
       });
       tex.dispose();
     } else {
-      const tex = await fetchImageTexture(url, true);
+      const tex = await fetchImageTexture(url, true, bundle);
       const proto = createProceduralEnvironmentTexture(1, 1);
       tex.mapping = proto.mapping;
       tex.needsUpdate = true;
@@ -705,6 +789,7 @@ export async function registerSceneVatArchetype(
   fallbackId: number,
   baseUrl?: string,
   disposables?: DisposableHandle[],
+  bundle?: SceneBundleAssetResolver | null,
 ): Promise<void> {
   const renderer = ctx.renderer;
   if (!renderer || typeof renderer.registerVatCohort !== 'function') return;
@@ -714,34 +799,51 @@ export async function registerSceneVatArchetype(
   const posUrl = resolveAssetUrl(spec.posKtx2Url, baseUrl);
   const nrmUrl = spec.nrmKtx2Url ? resolveAssetUrl(spec.nrmKtx2Url, baseUrl) : null;
 
+  const loadJsonFromBundleOrFetch = async (): Promise<unknown> => {
+    const bundled = bundle?.getJson(spec.vatJsonUrl) ?? bundle?.getJson(vatUrl);
+    if (bundled !== null && bundled !== undefined) return bundled;
+    const r = await fetch(vatUrl);
+    if (!r.ok) throw new Error(`Failed to fetch VAT JSON ${vatUrl}: HTTP ${r.status}`);
+    return r.json();
+  };
+
+  const loadKtx2FromBundleOrFetch = async (
+    rawRef: string,
+    resolved: string,
+    label: string,
+  ) => {
+    const bundled =
+      bundle?.getBytes(rawRef, spec.vatJsonUrl) ??
+      bundle?.getBytes(resolved, vatUrl);
+    if (bundled) {
+      return loadVatKtx2DataTexture(bundled);
+    }
+    const r = await fetch(resolved);
+    if (!r.ok) throw new Error(`Failed to fetch VAT ${label} KTX2 ${resolved}: HTTP ${r.status}`);
+    return loadVatKtx2DataTexture(new Uint8Array(await r.arrayBuffer()));
+  };
+
   const [meshGltf, vatJson, posTex, nrmTex, albedoTex, normalTex, ormTex, emissiveTex] =
     await Promise.all([
-      renderer.streamer.loadGltf(meshUrl),
-      fetch(vatUrl).then(async (r) => {
-        if (!r.ok) throw new Error(`Failed to fetch VAT JSON ${vatUrl}: HTTP ${r.status}`);
-        return r.json();
-      }),
-      fetch(posUrl).then(async (r) => {
-        if (!r.ok) throw new Error(`Failed to fetch VAT pos KTX2 ${posUrl}: HTTP ${r.status}`);
-        return loadVatKtx2DataTexture(new Uint8Array(await r.arrayBuffer()));
-      }),
-      nrmUrl
-        ? fetch(nrmUrl).then(async (r) => {
-            if (!r.ok) throw new Error(`Failed to fetch VAT nrm KTX2 ${nrmUrl}: HTTP ${r.status}`);
-            return loadVatKtx2DataTexture(new Uint8Array(await r.arrayBuffer()));
-          })
+      loadGltfAsset(renderer, meshUrl, bundle, spec.vatJsonUrl) as Promise<{
+        scene: THREE.Object3D;
+      }>,
+      loadJsonFromBundleOrFetch(),
+      loadKtx2FromBundleOrFetch(spec.posKtx2Url, posUrl, 'pos'),
+      nrmUrl && spec.nrmKtx2Url
+        ? loadKtx2FromBundleOrFetch(spec.nrmKtx2Url, nrmUrl, 'nrm')
         : Promise.resolve(null),
       spec.albedoUrl
-        ? fetchImageTexture(resolveAssetUrl(spec.albedoUrl, baseUrl), true)
+        ? fetchImageTexture(resolveAssetUrl(spec.albedoUrl, baseUrl), true, bundle, vatUrl)
         : Promise.resolve(null),
       spec.normalUrl
-        ? fetchImageTexture(resolveAssetUrl(spec.normalUrl, baseUrl), false)
+        ? fetchImageTexture(resolveAssetUrl(spec.normalUrl, baseUrl), false, bundle, vatUrl)
         : Promise.resolve(null),
       spec.ormUrl
-        ? fetchImageTexture(resolveAssetUrl(spec.ormUrl, baseUrl), false)
+        ? fetchImageTexture(resolveAssetUrl(spec.ormUrl, baseUrl), false, bundle, vatUrl)
         : Promise.resolve(null),
       spec.emissiveUrl
-        ? fetchImageTexture(resolveAssetUrl(spec.emissiveUrl, baseUrl), true)
+        ? fetchImageTexture(resolveAssetUrl(spec.emissiveUrl, baseUrl), true, bundle, vatUrl)
         : Promise.resolve(null),
     ]);
 
@@ -801,12 +903,16 @@ export async function registerSceneHeroArchetype(
   ctx: EngineGameHostContext,
   spec: SceneHeroArchetypeSpec,
   baseUrl?: string,
+  bundle?: SceneBundleAssetResolver | null,
 ): Promise<void> {
   const renderer = ctx.renderer;
   if (!renderer || typeof renderer.registerHeroArchetype !== 'function') return;
 
   const url = resolveAssetUrl(spec.url, baseUrl);
-  const gltf = await renderer.streamer.loadGltf(url);
+  const gltf = (await loadGltfAsset(renderer, url, bundle)) as {
+    scene: THREE.Object3D;
+    animations?: THREE.AnimationClip[];
+  };
   const source =
     (spec.nodeName ? gltf.scene.getObjectByName(spec.nodeName) : null) ??
     gltf.scene;

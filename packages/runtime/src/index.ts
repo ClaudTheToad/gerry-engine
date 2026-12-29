@@ -128,3 +128,12 @@ export {
   type EngineRunMode,
   type ParsedEngineUrlFlags,
 } from './bootstrap';
+
+export {
+  EngineInspectorController,
+  type EngineInspectorControllerOptions,
+  type EngineInspectorDebugState,
+  type EngineInspectorListener,
+  type EngineInspectorSnapshot,
+  type EngineInspectorSubscribeOptions,
+} from './inspector';

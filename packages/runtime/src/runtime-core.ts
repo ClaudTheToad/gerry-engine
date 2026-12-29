@@ -82,6 +82,12 @@ import type {
   SimFeatureEntry,
   SimWasmExports,
 } from './types';
+import {
+  hasGcolMagic,
+  hasGscnbMagic,
+  isGscnbUrl,
+  unpackRuntimeSceneBundle,
+} from './scene-bundle';
 import { loadSimWasmModule } from './wasm-loader';
 
 const SAMPLE_RING_CAPACITY = 512;
@@ -239,6 +245,12 @@ export class EngineRuntimeCore {
       enablePostProcessing: options.enablePostProcessing ?? true,
       enableHud: options.enableHud ?? true,
       buildDefaultStaticArena: false, // Built directly from Wasm static collider table below!
+      ...(options.enableIndirectCulling !== undefined
+        ? { enableIndirectCulling: options.enableIndirectCulling }
+        : {}),
+      ...(options.indirectCullingMinInstances !== undefined
+        ? { indirectCullingMinInstances: options.indirectCullingMinInstances }
+        : {}),
       onDeviceLost: (info) => {
         this.stopLoop();
         const recoveryHint = info.recoverable
@@ -389,23 +401,48 @@ export class EngineRuntimeCore {
       this.lastWasmBytes = simExports.memory.buffer.byteLength;
       this.memoryGrowCount = 0;
 
-      // Load optional GCOL or declarative `.gscene.json` metadata BEFORE `onBeforeInit`,
+      // Load optional GCOL, `.gscene.json`, or `.gscnb` container BEFORE `onBeforeInit`,
       // and defer `sim_scene_commit` until AFTER `onBeforeInit` so `addStaticBox()` never silently
       // overwrites `sceneUrl`/`sceneGcolBytes`.
       let gcolBytes = this.options.sceneGcolBytes;
-      let sceneData: unknown;
+      let sceneData: unknown = this.options.sceneData;
+      let sceneBundleEntries = this.options.sceneBundleEntries;
       const resolvedSceneUrl = this.options.sceneUrl
         ? resolveRuntimeAssetUrl(this.options.sceneUrl)
         : undefined;
-      if (resolvedSceneUrl) {
+      if (resolvedSceneUrl && !sceneBundleEntries && sceneData === undefined) {
         const cleanPath = resolvedSceneUrl.split(/[?#]/)[0]?.toLowerCase() ?? '';
-        if (cleanPath.endsWith('.gscene.json')) {
-          const sceneResp = await fetch(resolvedSceneUrl);
-          if (!sceneResp.ok) {
-            throw new Error(`Failed to fetch scene ${resolvedSceneUrl}: HTTP ${sceneResp.status}`);
+        const applyUnpackedBundle = (rawBuf: ArrayBuffer): void => {
+          const unpacked = unpackRuntimeSceneBundle(rawBuf);
+          sceneData = unpacked.manifest;
+          sceneBundleEntries = unpacked.entries;
+          if (!gcolBytes && unpacked.gcolBytes) {
+            gcolBytes = unpacked.gcolBytes;
           }
-          const parsed = (await sceneResp.json()) as {
-            schema?: string;
+        };
+
+        if (isGscnbUrl(resolvedSceneUrl)) {
+          const bundleResp = await fetch(resolvedSceneUrl);
+          if (!bundleResp.ok) {
+            throw new Error(
+              `Failed to fetch scene bundle ${resolvedSceneUrl}: HTTP ${bundleResp.status}`,
+            );
+          }
+          applyUnpackedBundle(await bundleResp.arrayBuffer());
+        } else if (cleanPath.endsWith('.gcol')) {
+          if (!gcolBytes) {
+            const resp = await fetch(resolvedSceneUrl);
+            if (!resp.ok) {
+              throw new Error(`Failed to fetch GCOL scene ${resolvedSceneUrl}: HTTP ${resp.status}`);
+            }
+            gcolBytes = new Uint8Array(await resp.arrayBuffer());
+          }
+        } else {
+          const resp = await fetch(resolvedSceneUrl);
+          if (!resp.ok) {
+            throw new Error(`Failed to fetch scene ${resolvedSceneUrl}: HTTP ${resp.status}`);
+          }
+          interface ParsedBootSceneJson {
             collision?: {
               gcolUrl?: string;
               gcol?: string;
@@ -414,16 +451,35 @@ export class EngineRuntimeCore {
               file?: string;
             };
             gcol?: string;
-          };
-          sceneData = parsed;
-          if (!gcolBytes) {
+          }
+          let parsedJson: ParsedBootSceneJson | null = null;
+          if (typeof resp.arrayBuffer === 'function') {
+            const rawBuf = await resp.arrayBuffer();
+            if (hasGscnbMagic(rawBuf)) {
+              applyUnpackedBundle(rawBuf);
+            } else if (!cleanPath.endsWith('.gscene.json') && !gcolBytes && hasGcolMagic(rawBuf)) {
+              gcolBytes = new Uint8Array(rawBuf);
+            } else {
+              const text = new TextDecoder('utf-8', { fatal: true }).decode(rawBuf);
+              if (cleanPath.endsWith('.gscene.json') || text.trimStart().startsWith('{')) {
+                parsedJson = JSON.parse(text) as ParsedBootSceneJson;
+                sceneData = parsedJson;
+              } else if (!gcolBytes) {
+                gcolBytes = new Uint8Array(rawBuf);
+              }
+            }
+          } else if (typeof resp.json === 'function') {
+            parsedJson = (await resp.json()) as ParsedBootSceneJson;
+            sceneData = parsedJson;
+          }
+          if (parsedJson && !gcolBytes) {
             const gcolRef =
-              parsed?.collision?.gcolUrl ??
-              parsed?.collision?.gcol ??
-              parsed?.collision?.url ??
-              parsed?.collision?.path ??
-              parsed?.collision?.file ??
-              parsed?.gcol;
+              parsedJson.collision?.gcolUrl ??
+              parsedJson.collision?.gcol ??
+              parsedJson.collision?.url ??
+              parsedJson.collision?.path ??
+              parsedJson.collision?.file ??
+              parsedJson.gcol;
             if (typeof gcolRef === 'string' && gcolRef.length > 0) {
               const resolvedGcolUrl = resolveRuntimeAssetUrl(gcolRef, resolvedSceneUrl);
               const gcolResp = await fetch(resolvedGcolUrl);
@@ -435,16 +491,12 @@ export class EngineRuntimeCore {
               gcolBytes = new Uint8Array(await gcolResp.arrayBuffer());
             }
           }
-        } else if (!gcolBytes) {
-          const resp = await fetch(resolvedSceneUrl);
-          if (!resp.ok) {
-            throw new Error(`Failed to fetch GCOL scene ${resolvedSceneUrl}: HTTP ${resp.status}`);
-          }
-          gcolBytes = new Uint8Array(await resp.arrayBuffer());
         }
       }
 
       let stagedGcolBytes: Uint8Array | undefined = gcolBytes;
+      let initAudioOutboxDrained = false;
+      let initAudioOutboxDrainedCount = 0;
       this.gameContext = {
         sim: simExports,
         renderer: this.renderer,
@@ -461,8 +513,15 @@ export class EngineRuntimeCore {
         sceneUrl: resolvedSceneUrl,
         sceneGcolBytes: gcolBytes,
         sceneData,
+        sceneBundleEntries,
+        enableIndirectCulling: this.options.enableIndirectCulling,
+        indirectCullingMinInstances: this.options.indirectCullingMinInstances,
         setStagedSceneGcolBytes: (bytes: Uint8Array | undefined) => {
           stagedGcolBytes = bytes;
+        },
+        markInitAudioOutboxDrained: (count: number) => {
+          initAudioOutboxDrained = true;
+          initAudioOutboxDrainedCount += Math.max(0, count | 0);
         },
         uploadSounds: this.options.uploadSounds,
       };
@@ -562,16 +621,27 @@ export class EngineRuntimeCore {
       }
       this.syncCameraProjectionToWasm(effectiveW, effectiveH);
 
+      // Warm up WebGL 2 shader pipelines after onInit + static chunks/decals/lights registration
+      await this.renderer.warmupScenePipelinesAsync?.();
+
       // 4. Forward Frame-0 seeded spatial audio emitter `PlayVoice` packets to AudioWorklet
-      const seedAudioPackets = simExports.sim_audio_outbox_len();
-      if (seedAudioPackets > 0) {
-        this.audioTransport.enqueueBatchFromWasmMemory(
-          simExports.memory.buffer,
-          simExports.sim_audio_outbox_ptr(),
-          seedAudioPackets,
-        );
-        this.audioTransport.flush(0);
-        this.emittedAudioPacketsTotal += seedAudioPackets;
+      //    (skip re-reading Wasm outbox when flushInitCommands() already drained during onInit())
+      if (initAudioOutboxDrained) {
+        if (initAudioOutboxDrainedCount > 0) {
+          this.audioTransport.flush(0);
+          this.emittedAudioPacketsTotal += initAudioOutboxDrainedCount;
+        }
+      } else {
+        const seedAudioPackets = simExports.sim_audio_outbox_len();
+        if (seedAudioPackets > 0) {
+          this.audioTransport.enqueueBatchFromWasmMemory(
+            simExports.memory.buffer,
+            simExports.sim_audio_outbox_ptr(),
+            seedAudioPackets,
+          );
+          this.audioTransport.flush(0);
+          this.emittedAudioPacketsTotal += seedAudioPackets;
+        }
       }
 
       // 5. Render initial Frame 0 immediately so canvas swapchain is populated before rAF tick 1

@@ -351,7 +351,11 @@ export interface EngineGameHostContext {
   readonly sceneUrl?: string;
   readonly sceneGcolBytes?: Uint8Array;
   readonly sceneData?: unknown;
+  readonly sceneBundleEntries?: Readonly<Record<string, Uint8Array>>;
+  readonly enableIndirectCulling?: boolean;
+  readonly indirectCullingMinInstances?: number;
   readonly setStagedSceneGcolBytes?: (bytes: Uint8Array | undefined) => void;
+  readonly markInitAudioOutboxDrained?: (count: number) => void;
   readonly uploadSounds?: (requests: readonly EngineAudioUploadRequest[]) => Promise<void>;
 }
 
@@ -413,6 +417,8 @@ export interface EngineRuntimeCoreOptions {
   readonly audioSuspended?: boolean;
   readonly sceneUrl?: string;
   readonly sceneGcolBytes?: Uint8Array;
+  readonly sceneData?: unknown;
+  readonly sceneBundleEntries?: Readonly<Record<string, Uint8Array>>;
   readonly useConfiguredInit?: boolean;
   readonly collisionDebug?: boolean;
   readonly navDebug?: boolean;
@@ -422,6 +428,8 @@ export interface EngineRuntimeCoreOptions {
   readonly debugDraw?: boolean;
   readonly debugDrawMask?: number;
   readonly skipDefaultStaticArchitectureMesh?: boolean;
+  readonly enableIndirectCulling?: boolean;
+  readonly indirectCullingMinInstances?: number;
   readonly probe?: boolean;
   readonly gameHost?: EngineGameHost;
   readonly uploadSounds?: (requests: readonly EngineAudioUploadRequest[]) => Promise<void>;
@@ -590,6 +598,8 @@ export type WorkerIncomingMessage =
       readonly audioSuspended: boolean;
       readonly sceneUrl?: string;
       readonly sceneGcolBytes?: Uint8Array;
+      readonly sceneData?: unknown;
+      readonly sceneBundleEntries?: Readonly<Record<string, Uint8Array>>;
       readonly useConfiguredInit?: boolean;
       readonly collisionDebug?: boolean;
       readonly navDebug?: boolean;
@@ -599,6 +609,8 @@ export type WorkerIncomingMessage =
       readonly debugDraw?: boolean;
       readonly debugDrawMask?: number;
       readonly skipDefaultStaticArchitectureMesh?: boolean;
+      readonly enableIndirectCulling?: boolean;
+      readonly indirectCullingMinInstances?: number;
     }
   | {
       readonly type: 'SET_COLLISION_DEBUG';

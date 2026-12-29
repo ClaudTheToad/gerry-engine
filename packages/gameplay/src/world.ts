@@ -58,12 +58,14 @@ export class GameplayWorld implements World {
   private readonly views: WasmMemoryViews;
   public readonly handles: EntityHandlePool;
   private sim: SimWasmExports | null = null;
+  private hostCtx: EngineGameHostContext | null = null;
   private audioTransport: AudioCommandTransport | null = null;
   private readonly shapeSpecsById = new Map<number, ShapeSpec>();
   private bodyCap: number;
   private activeTickIndex = 0;
   private inSetupPhase = true;
   private inInitPhase = false;
+  private initOutboxFlushed = false;
 
   private readonly staticBoxes: StaticBoxDesc[] = [];
   private readonly entityTags = new Map<number, number>();
@@ -111,7 +113,12 @@ export class GameplayWorld implements World {
   }
 
   public bindContext(ctx: EngineGameHostContext | null): void {
+    this.hostCtx = ctx;
     this.audioTransport = ctx?.audioTransport ?? null;
+  }
+
+  public resetInitOutboxTracking(): void {
+    this.initOutboxFlushed = false;
   }
 
   public registerShapeSpecs(
@@ -135,6 +142,20 @@ export class GameplayWorld implements World {
     if (!this.inInitPhase || !this.sim) return false;
     if (!this.encoder.hasPendingCommands()) return true;
     if (typeof this.sim.sim_step_frame !== 'function') return false;
+
+    let preEnqueued = 0;
+    if (!this.initOutboxFlushed && typeof this.sim.sim_audio_outbox_len === 'function') {
+      const preSeedLen = this.sim.sim_audio_outbox_len();
+      if (preSeedLen > 0 && this.audioTransport) {
+        this.audioTransport.enqueueBatchFromWasmMemory(
+          this.sim.memory.buffer,
+          this.sim.sim_audio_outbox_ptr(),
+          preSeedLen,
+        );
+        preEnqueued = preSeedLen;
+      }
+    }
+
     const outboxCount = this.sim.sim_step_frame(0);
     if (outboxCount > 0 && this.audioTransport) {
       this.audioTransport.enqueueBatchFromWasmMemory(
@@ -143,6 +164,8 @@ export class GameplayWorld implements World {
         outboxCount,
       );
     }
+    this.initOutboxFlushed = true;
+    this.hostCtx?.markInitAudioOutboxDrained?.(preEnqueued + outboxCount);
     this.views.refresh(this.sim.memory);
     this.encoder.beginFrame(0, 0);
     return true;

@@ -62,6 +62,7 @@ export async function createGame<M extends GameManifest>(
     wasmBaseUrl: opts.wasmBaseUrl,
     dim: opts.dim,
     probe: opts.probe,
+    inspector: opts.inspector ?? urlFlags.inspector,
     forceWebGL: urlFlags.forceWebGL,
     forceModeB,
     forceSimd128: urlFlags.forceSimd128,
@@ -73,6 +74,8 @@ export async function createGame<M extends GameManifest>(
     enableHud: !urlFlags.disableHud,
     autoLockOnCanvasClick: opts.autoLockOnCanvasClick,
     skipDefaultStaticArchitectureMesh: opts.skipDefaultStaticArchitectureMesh,
+    enableIndirectCulling: opts.enableIndirectCulling,
+    indirectCullingMinInstances: opts.indirectCullingMinInstances,
     workerFactory: opts.worker,
     gameHostFactory: async () => {
       const [{ createGameplayHost }, def] = await Promise.all([
@@ -89,6 +92,7 @@ export async function createGame<M extends GameManifest>(
     },
     sceneUrl: opts.sceneUrl,
     sceneGcolBytes: opts.sceneGcolBytes,
+    sceneBundleBytes: opts.sceneBundleBytes,
     useConfiguredInit: true,
     collisionDebug: urlFlags.debug === 'collision',
     navDebug: urlFlags.navdebug || urlFlags.nav,
@@ -131,6 +135,7 @@ export async function createGame<M extends GameManifest>(
     nav: handle.nav,
     ai: handle.ai,
     probe: handle.probe,
+    ...(handle.inspector ? { inspector: handle.inspector } : {}),
     readUiState: (out) => handle.game.readUiState(out),
     requestMetrics: (timeoutMs) => handle.requestMetrics(timeoutMs),
     requestNavSnapshot: (timeoutMs) => handle.requestNavSnapshot(timeoutMs),

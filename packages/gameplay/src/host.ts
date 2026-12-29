@@ -251,9 +251,13 @@ function requiresAsyncAssetInit<M extends GameManifest>(
   ) {
     return true;
   }
+  if (ctx.sceneBundleEntries) {
+    return true;
+  }
   if (
     ctx.sceneUrl &&
-    ctx.sceneUrl.split(/[?#]/)[0]?.toLowerCase().endsWith('.gscene.json')
+    (ctx.sceneUrl.split(/[?#]/)[0]?.toLowerCase().endsWith('.gscene.json') ||
+      ctx.sceneUrl.split(/[?#]/)[0]?.toLowerCase().endsWith('.gscnb'))
   ) {
     return true;
   }
@@ -322,6 +326,11 @@ export function createGameplayHost<M extends GameManifest>(
     tour: true,
   };
 
+  const renderConfig: {
+    enableIndirectCulling?: boolean;
+    indirectCullingMinInstances?: number;
+  } = {};
+
   const syncRuntimeConfig = (ctx: EngineGameHostContext): void => {
     runtimeConfig.hostMode = ctx.hostMode;
     runtimeConfig.dim = ctx.dim === 2 ? 2 : 3;
@@ -333,6 +342,8 @@ export function createGameplayHost<M extends GameManifest>(
     runtimeConfig.mobilePreset = runtimeConfig.quality === 'mobile-balanced';
     runtimeConfig.seed = game.manifest.world?.seed ?? ctx.seed ?? 1;
     runtimeConfig.tour = ctx.tour ?? true;
+    renderConfig.enableIndirectCulling = ctx.enableIndirectCulling;
+    renderConfig.indirectCullingMinInstances = ctx.indirectCullingMinInstances;
   };
 
   const animMarkerListeners: AnimMarkerListener[] = [];
@@ -376,6 +387,7 @@ export function createGameplayHost<M extends GameManifest>(
 
   const gameContext: GameContext<M> = {
     config: runtimeConfig,
+    rendering: renderConfig,
     world,
     audio,
     input,
@@ -582,8 +594,10 @@ export function createGameplayHost<M extends GameManifest>(
       }
       bindPointers(ctx.sim);
       encoder.beginFrame(0, 0);
+      world.resetInitOutboxTracking();
       world.setSetupPhase(false);
       world.setInitPhase(true);
+      scene.setBundleEntries(ctx.sceneBundleEntries, ctx.sceneUrl);
 
       if (!requiresAsyncAssetInit(ctx, game.manifest, resolved.shapeList)) {
         try {
@@ -600,13 +614,21 @@ export function createGameplayHost<M extends GameManifest>(
 
       return (async () => {
         try {
+          const activeBundle = scene.getBundleResolver();
           await registerManifestAssets(
             ctx,
             resolved.shapeList,
             ctx.sceneUrl,
             disposables,
+            activeBundle,
           );
-          await uploadManifestSounds(ctx, game.manifest, resolved, ctx.sceneUrl);
+          await uploadManifestSounds(
+            ctx,
+            game.manifest,
+            resolved,
+            ctx.sceneUrl,
+            activeBundle,
+          );
 
           const hasPrecommittedGcol = Boolean(
             ctx.sceneGcolBytes && ctx.sceneGcolBytes.byteLength > 0,
@@ -620,7 +642,8 @@ export function createGameplayHost<M extends GameManifest>(
             await scene.load(ctx.sceneData as GerrySceneV1);
           } else if (
             ctx.sceneUrl &&
-            ctx.sceneUrl.split(/[?#]/)[0]?.toLowerCase().endsWith('.gscene.json')
+            (ctx.sceneUrl.split(/[?#]/)[0]?.toLowerCase().endsWith('.gscene.json') ||
+              ctx.sceneUrl.split(/[?#]/)[0]?.toLowerCase().endsWith('.gscnb'))
           ) {
             scene.markPrecommittedBootScene(ctx.sceneUrl, hasPrecommittedGcol);
             await scene.load(ctx.sceneUrl);
