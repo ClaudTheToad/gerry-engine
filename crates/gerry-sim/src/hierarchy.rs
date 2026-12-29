@@ -118,8 +118,13 @@ impl TransformHierarchy {
         self.entity_to_slot.fill(NO_SLOT);
         self.first_child_slot.fill(NO_SLOT);
         self.slots.fill(HierarchySlot::default());
-        for i in 0..HIERARCHY_MAX_CHILDREN {
-            self.free_stack[i] = (HIERARCHY_MAX_CHILDREN - 1 - i) as u16;
+        for (i, slot) in self
+            .free_stack
+            .iter_mut()
+            .enumerate()
+            .take(HIERARCHY_MAX_CHILDREN)
+        {
+            *slot = (HIERARCHY_MAX_CHILDREN - 1 - i) as u16;
         }
         self.free_len = HIERARCHY_MAX_CHILDREN;
         self.high_water_slot = 0;
@@ -500,8 +505,7 @@ impl TransformHierarchy {
 
         if let Some(sorted_uninit) = arena.alloc_uninit_slice::<u16>(n) {
             let mut counts = [0u32; HIERARCHY_MAX_DEPTH];
-            for s in 0..scan_end {
-                let node = &self.slots[s];
+            for node in self.slots.iter().take(scan_end) {
                 if node.active != 0
                     && node.depth >= 1
                     && (node.depth as usize) <= HIERARCHY_MAX_DEPTH
@@ -516,8 +520,7 @@ impl TransformHierarchy {
                 total += counts[d] as usize;
             }
             let mut cursors = offsets;
-            for s in 0..scan_end {
-                let node = &self.slots[s];
+            for (s, node) in self.slots.iter().enumerate().take(scan_end) {
                 if node.active != 0
                     && node.depth >= 1
                     && (node.depth as usize) <= HIERARCHY_MAX_DEPTH
@@ -542,10 +545,9 @@ impl TransformHierarchy {
         } else {
             arena.rewind(mark);
             for d in 1..=(HIERARCHY_MAX_DEPTH as u8) {
-                for s in 0..scan_end {
-                    let node = self.slots[s];
+                for node in self.slots.iter().take(scan_end) {
                     if node.active != 0 && node.depth == d {
-                        Self::propagate_single_slot(node, aosoa, snap_prev);
+                        Self::propagate_single_slot(*node, aosoa, snap_prev);
                     }
                 }
             }
@@ -567,8 +569,7 @@ impl TransformHierarchy {
             return h;
         }
         let scan_end = self.high_water_slot.min(HIERARCHY_MAX_CHILDREN);
-        for s in 0..scan_end {
-            let node = &self.slots[s];
+        for node in self.slots.iter().take(scan_end) {
             if node.active == 0 {
                 continue;
             }

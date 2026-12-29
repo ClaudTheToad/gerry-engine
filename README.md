@@ -91,7 +91,7 @@ Gerry Engine combines native-grade Rust data-oriented simulation and audio DSP w
 | :--- | :--- |
 | **No COOP/COEP in Mobile WebViews & Portals** | **Dual-Mode Execution (Mode A & Mode B)**: Automatically runs on a Dedicated Worker + `OffscreenCanvas` + `SharedArrayBuffer` (**Mode A**) when COOP/COEP headers are present, and seamlessly falls back with zero configuration to **Mode B** (lazily loaded Main-Thread `EngineRuntimeCore` + zero-alloc `4 × 4,224 B` Transferable `MessagePort` pool) inside iOS/Android WebViews, Capacitor/Cordova/TWA shells, instant-game portals, and GitHub Pages. |
 | **Fragmented Mobile GPUs (iOS & Android)** | **WebGPU + Automatic WebGL 2 Fallback + Mobile Quality Tier**: Harnesses WebGPU on flagship mobile devices and automatically falls back to `WebGLBackend` + `RGBA32F DataTexture` instancing on older GPUs, paired with the `?preset=mobile` (`mobile-balanced`) shadow & post-processing preset and optional `?noPost=1` direct swapchain path. |
-| **Cellular Downloads & Tight Mobile VRAM** | **Mobile-Scale Network & VRAM Footprint**: `628.2 KB` (`515.3 KB` `dim2`) brotli-11 simulation Wasm + `25.8 KB` (`23.1 KB` `lite`) brotli-11 3D audio DSP + `5,751 B` (`2.2 KB` brotli-11) eager Mode A main-thread entry in `apps/sandbox` (`3,489 B` src / `3,357 B` dist in `create-gerry-game` scaffolds, `< 100 KB` E2E / `<= 160 KiB` default `gerry doctor --bundle` gate) for fast cold boot over 4G/5G. `gerry cook` compiles KTX2 Basis Universal textures (`ETC1S`/`UASTC`) that transcode directly to mobile-native **ASTC / ETC2** GPU blocks (or single-fetch `.gscnb` bundles), paired with `meshoptimizer` quantized LOD geometry and `AssetStreamer` LRU VRAM eviction. |
+| **Cellular Downloads & Tight Mobile VRAM** | **Mobile-Scale Network & VRAM Footprint**: `627.3 KB` (`515.1 KB` `dim2`) brotli-11 simulation Wasm + `25.8 KB` (`23.1 KB` `lite`) brotli-11 3D audio DSP + `5,751 B` (`2.2 KB` brotli-11) eager Mode A main-thread entry in `apps/sandbox` (`3,489 B` src / `3,357 B` dist in `create-gerry-game` scaffolds, `< 100 KB` E2E / `<= 160 KiB` default `gerry doctor --bundle` gate) for fast cold boot over 4G/5G. `gerry cook` compiles KTX2 Basis Universal textures (`ETC1S`/`UASTC`) that transcode directly to mobile-native **ASTC / ETC2** GPU blocks (or single-fetch `.gscnb` bundles), paired with `meshoptimizer` quantized LOD geometry and `AssetStreamer` LRU VRAM eviction. |
 | **GC Stutter, Battery Drain & Thermal Throttling** | **Zero-GC Frame Pacing**: Fixed-memory Rust `.bss` AoSoA ECS (`0` steady-state heap allocations, `0` `memory.grow`), zero-allocation TypeScript render/audio loops, and `contain: strict` zero-reflow HUD/Pause UI eliminate JavaScript garbage-collection hitches and layout thrashing on mobile CPUs. |
 | **Touch, Mobile Controllers & Responsive Viewport** | **Mobile-Ready Input & PWA Shell**: Coalesced `PointerEvent` handling (touch, drag look, stylus, mouse) works seamlessly alongside Bluetooth W3C Gamepads (Backbone, Xbox, PlayStation), paired with mobile `viewport-fit=cover`, `100dvw`/`100dvh`, `touch-action: none`, `overscroll-behavior: none`, `theme-color`, an installable CSP-safe [`manifest.webmanifest`](./apps/sandbox/public/manifest.webmanifest), and coarse-pointer touch targets in the Pause UI. |
 
@@ -101,7 +101,7 @@ Gerry Engine combines native-grade Rust data-oriented simulation and audio DSP w
 
 | Target Genre / Use Case | Engine Strengths Leveraged |
 | :--- | :--- |
-| **Mobile Web, PWA & Hybrid App-Store Games** | Mode B WebView auto-fallback, `?preset=mobile`, `AI_QUALITY_MOBILE` Pixel 6 budget tier, KTX2 Basis ASTC/ETC2 VRAM budgets, `~654 KB` brotli Wasm core (`~538 KB` `dim2` + `lite` audio), zero-GC pacing, Capacitor/Cordova/TWA ready |
+| **Mobile Web, PWA & Hybrid App-Store Games** | Mode B WebView auto-fallback, `?preset=mobile`, `AI_QUALITY_MOBILE` Pixel 6 budget tier, KTX2 Basis ASTC/ETC2 VRAM budgets, `~653 KB` brotli Wasm core (`~538 KB` `dim2` + `lite` audio), zero-GC pacing, Capacitor/Cordova/TWA ready |
 | **3D Action, FPS & Arena Combat** | `dim3` (`rapier3d`/`parry3d`), CSM shadows, HDR/Bloom/AgX pipeline, BVH LOS + `NoiseEvent` perception, attack-token combat, 5-ray BVH occluded 3D HRTF spatial audio, coalesced look & 120/240 Hz gamepad slerp |
 | **2D & 2.5D Physics, Platformers & Arcade Games** | `dim2` (`rapier2d`/`parry2d`) feature with full Tick-0, BVH LOS & projectile parity, crisp deterministic physics, lightweight 64-voice spatial/bus-mixed audio |
 | **Massive Crowd, Horde, RTS & Bullet-Hell Sims** | `50,000`-entity `.bss` AoSoA + SIMD128 update/cull loop (`263.88 µs` sim+cull, `1.067 ms` 50k AI crowd tick) with tiled multi-goal flow fields & single-draw SSBO / `RGBA32F DataTexture` GPU instancing |
@@ -139,10 +139,10 @@ Measured empirically on `rustc 1.98.1`, `pnpm 10.22.0` (targeting `Node ^22.22.2
 
 | Artifact | Raw | Gzip-9 | Brotli-11 | SHA-256 (prefix) |
 | :--- | ---: | ---: | ---: | :--- |
-| `gerry_sim_simd128.wasm` | 2260.0 KB | 840.9 KB | 628.2 KB | `e0ac7b7faa62...` |
-| `gerry_sim_relaxed.wasm` | 2266.6 KB | 841.0 KB | 627.7 KB | `233c310d6257...` |
-| `gerry_sim_2d_simd128.wasm` | 1685.7 KB | 673.4 KB | 515.3 KB | `d99fa9e91fe8...` |
-| `gerry_sim_2d_relaxed.wasm` | 1692.4 KB | 674.0 KB | 515.4 KB | `2997821dd299...` |
+| `gerry_sim_simd128.wasm` | 2259.9 KB | 840.8 KB | 627.3 KB | `62f00dd10c36...` |
+| `gerry_sim_relaxed.wasm` | 2266.6 KB | 841.0 KB | 627.2 KB | `b3b483816c7e...` |
+| `gerry_sim_2d_simd128.wasm` | 1685.6 KB | 673.3 KB | 515.1 KB | `d8c48544ca9b...` |
+| `gerry_sim_2d_relaxed.wasm` | 1692.3 KB | 673.9 KB | 515.1 KB | `1fc7fb68d7e6...` |
 | `gerry_audio_dsp.wasm` | 90.0 KB | 31.3 KB | 25.8 KB | `e5a877cfa62d...` |
 | `gerry_audio_dsp.lite.wasm` | 70.2 KB | 27.9 KB | 23.1 KB | `8f1063c7a584...` |
 
@@ -163,10 +163,10 @@ Measured empirically on `rustc 1.98.1`, `pnpm 10.22.0` (targeting `Node ^22.22.2
 
 | Artifact / Gate | Verified Measurement |
 | :--- | :--- |
-| `packages/abi/wasm/gerry_sim_simd128.wasm` | **`2,259,952 B` (`2.26 MB`)** raw \| `data = 75,974 B` (`106` segments) \| **`max_fn = 78.6 KB`** (`78,605 B`) \| `0` imports \| `0` custom metadata sections \| fixed `512` pages (`32 MiB`) \| **`0`** `relaxed_*` ops |
-| `packages/abi/wasm/gerry_sim_relaxed.wasm` | **`2,266,606 B` (`2.27 MB`)** raw \| `data = 75,974 B` (`106` segments) \| **`max_fn = 78.6 KB`** (`78,605 B`) \| `0` custom metadata sections \| **`2`** post-opt `name`-verified presentation-culling functions (**`331`** FMA ops; **`0`** in physics/acoustics/AI/nav/simulation/table via Section 3/8/9 call-graph verifier) |
-| `packages/abi/wasm/gerry_sim_2d_simd128.wasm` | **`1,685,680 B` (`1.69 MB`)** raw \| `data = 70,581 B` (`91` segments) \| **`max_fn = 55.3 KB`** (`55,311 B`) \| `0` imports \| `0` custom metadata sections \| fixed `512` pages (`32 MiB`) \| **`0`** `relaxed_*` ops |
-| `packages/abi/wasm/gerry_sim_2d_relaxed.wasm` | **`1,692,363 B` (`1.69 MB`)** raw \| `data = 70,583 B` (`90` segments) \| **`max_fn = 55.3 KB`** (`55,311 B`) \| `0` custom metadata sections \| **`2`** presentation-culling functions (**`331`** FMA ops) |
+| `packages/abi/wasm/gerry_sim_simd128.wasm` | **`2,259,920 B` (`2.26 MB`)** raw \| `data = 75,974 B` (`106` segments) \| **`max_fn = 78.6 KB`** (`78,605 B`) \| `0` imports \| `0` custom metadata sections \| fixed `512` pages (`32 MiB`) \| **`0`** `relaxed_*` ops |
+| `packages/abi/wasm/gerry_sim_relaxed.wasm` | **`2,266,574 B` (`2.27 MB`)** raw \| `data = 75,974 B` (`106` segments) \| **`max_fn = 78.6 KB`** (`78,605 B`) \| `0` custom metadata sections \| **`2`** post-opt `name`-verified presentation-culling functions (**`331`** FMA ops; **`0`** in physics/acoustics/AI/nav/simulation/table via Section 3/8/9 call-graph verifier) |
+| `packages/abi/wasm/gerry_sim_2d_simd128.wasm` | **`1,685,648 B` (`1.69 MB`)** raw \| `data = 70,581 B` (`91` segments) \| **`max_fn = 55.3 KB`** (`55,311 B`) \| `0` imports \| `0` custom metadata sections \| fixed `512` pages (`32 MiB`) \| **`0`** `relaxed_*` ops |
+| `packages/abi/wasm/gerry_sim_2d_relaxed.wasm` | **`1,692,331 B` (`1.69 MB`)** raw \| `data = 70,583 B` (`90` segments) \| **`max_fn = 55.3 KB`** (`55,311 B`) \| `0` custom metadata sections \| **`2`** presentation-culling functions (**`331`** FMA ops) |
 | `packages/abi/wasm/gerry_audio_dsp.wasm` / `.lite.wasm` | **`90,018 B` (`90.0 KB`)** (`1,024` pages / `64 MiB`, `data = 1,919 B`) / **`70,218 B` (`70.2 KB`)** (`320` pages / `20 MiB`, `data = 1,799 B`) \| `0` imports \| `0` custom metadata sections \| **`0`** `relaxed_*` ops |
 | **Production Mode A Eager Entry (`apps/sandbox` & `create-gerry-game`)** | `apps/sandbox`: `assets/index-*.js` = **`5,751 B` (`~5.8 KB` raw / `2.4 KB` gzip-9 / `2.2 KB` brotli-11)** in Mode A; `create-gerry-game`: **`3,489 B`** (`src`) / **`3,357 B`** (`dist`) (**`< 100 KB`** E2E target in `Foundry 04`; `<= 160 KiB` / `163,840 B` default limit, `--max-entry-bytes` gating, and zero eager `three` imports verified by sorted per-chunk `gerry doctor --bundle`) |
 | **Native Criterion 50k Simulation (`sim_gate_02`)** | `full_60hz_sim_tick_and_cull_50k` = **`263.88 µs`** (`[261.82, 265.96 µs]`), `even_120hz_cull_and_nlerp_only_50k` = **`203.71 µs`** (`[202.78, 204.85 µs]`), `256 KiB` `FrameBumpArena` |
