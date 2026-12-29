@@ -25,11 +25,13 @@ export async function startFoundryShowcase(
   const params = new URLSearchParams(window.location.search);
   const tourParam = params.get('tour');
   const probeParam = params.get('probe');
+  const bundleParam = params.get('bundle');
   const initialTour =
     tourParam !== null
       ? tourParam !== '0' && tourParam !== 'false'
       : opts.flags.mode !== 'slice';
   const probeEnabled = probeParam === '1' || probeParam === 'true';
+  const bundleMode = bundleParam === '1' || bundleParam === 'true';
   const mobilePreset = opts.flags.quality === 'mobile-balanced';
   const assetsBaseUrl = resolveAssetsBaseUrl(opts.wasmBaseUrl);
 
@@ -40,11 +42,12 @@ export async function startFoundryShowcase(
     uiMount: opts.uiMount,
     wasmBaseUrl: opts.wasmBaseUrl,
     probe: probeEnabled,
+    inspector: opts.flags.inspector,
     quality: opts.flags.quality,
     aiQuality: opts.flags.aiQuality,
     seed: opts.flags.seed ?? undefined,
     tour: initialTour,
-    sceneUrl: `${assetsBaseUrl}/foundry-breach.gscene.json`,
+    sceneUrl: `${assetsBaseUrl}/${bundleMode ? 'foundry-breach.gscnb' : 'foundry-breach.gscene.json'}`,
     skipDefaultStaticArchitectureMesh: true,
     autoLockOnCanvasClick: !initialTour,
     game: () => import('./foundry.game'),

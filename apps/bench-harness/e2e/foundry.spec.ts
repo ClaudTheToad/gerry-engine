@@ -12,7 +12,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import type { GameHandle } from '@gerry-engine/gameplay';
-import type { EngineStateProbe } from '@gerry-engine/runtime';
+import type { EngineInspectorController, EngineStateProbe } from '@gerry-engine/runtime';
 import { expect, test, type Page } from '@playwright/test';
 import { build as viteBuild } from 'vite';
 import { createBasisEsmShimPlugin, gerryEngine } from '../../../packages/vite-plugin/src/index.mjs';
@@ -21,6 +21,7 @@ interface SandboxTestWindow {
   __ENGINE__?: GameHandle;
   __ENGINE_BOOT_ERROR__?: string;
   __GERRY_STATE_PROBE__?: EngineStateProbe;
+  __GERRY_INSPECTOR__?: EngineInspectorController;
 }
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
@@ -304,6 +305,70 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
 
     await assertCleanRuntime(page, tracker);
     await page.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
+
+    // Verify `?inspector=1` (`window.__GERRY_INSPECTOR__.snapshot()` + live `setDebugDraw` / `setNavDebug`)
+    const inspPage = await page.context().newPage();
+    try {
+      const inspectorTracker = await attachErrorTracker(inspPage);
+      await inspPage.goto(
+        `${SANDBOX_URL}/?probe=1&tour=1&inspector=1${isCiSoftware ? '&preset=mobile&forceWebGL=1' : ''}`,
+      );
+      await inspPage.waitForFunction(
+        () => {
+          const w = window as unknown as SandboxTestWindow;
+          return Boolean((w.__ENGINE__ && w.__GERRY_INSPECTOR__) || w.__ENGINE_BOOT_ERROR__);
+        },
+        { timeout: 60_000 },
+      );
+      expect(
+        await inspPage.evaluate(
+          () => (window as unknown as SandboxTestWindow).__ENGINE_BOOT_ERROR__ ?? null,
+        ),
+      ).toBeNull();
+      await expect
+        .poll(
+          async () =>
+            (
+              await inspPage.evaluate(() =>
+                (window as unknown as SandboxTestWindow).__ENGINE__!.requestMetrics(),
+              )
+            ).frameIndex,
+          { timeout: isCiSoftware ? 60_000 : 30_000 },
+        )
+        .toBeGreaterThanOrEqual(isCiSoftware ? 4 : 6);
+
+      const inspectorResult = await inspPage.evaluate(() => {
+        const insp = (window as unknown as SandboxTestWindow).__GERRY_INSPECTOR__!;
+        const before = insp.snapshot();
+        insp.setDebugDraw(true, 0xff);
+        insp.setNavDebug(true);
+        const after = insp.snapshot();
+        return { before, after };
+      });
+      expect(inspectorResult.before.hostMode).toBe('worker-sab');
+      expect(inspectorResult.after.debug.debugDraw.enabled).toBe(true);
+      expect(inspectorResult.after.debug.debugDraw.categoryMask).toBe(0xff);
+      expect(inspectorResult.after.debug.navDebug).toBeTruthy();
+
+      const inspFrame0 = (
+        await inspPage.evaluate(() => window.__ENGINE__!.requestMetrics())
+      ).frameIndex;
+      await expect
+        .poll(
+          async () => (await inspPage.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+          { timeout: isCiSoftware ? 30_000 : 10_000 },
+        )
+        .toBeGreaterThanOrEqual(inspFrame0 + 2);
+      await inspPage.evaluate(() => {
+        const insp = (window as unknown as SandboxTestWindow).__GERRY_INSPECTOR__;
+        insp?.setDebugDraw(false);
+        insp?.setNavDebug(false);
+      });
+      await assertCleanRuntime(inspPage, inspectorTracker);
+      await inspPage.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
+    } finally {
+      await inspPage.close().catch(() => {});
+    }
   });
 
   test('Foundry 02 — WebGL 2 Fallback, Mode B Fallback (?forceModeB=1 & Non-Isolated) & Mode A/B Parity', async ({
@@ -314,6 +379,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     mkdirSync(DOCS_SCREENSHOT_DIR, { recursive: true });
 
     // 1. Mode A + WebGL 2 Fallback (`?forceWebGL=1&probe=1`)
+    const webglBootStartMs = performance.now();
     await page.goto(
       `${SANDBOX_URL}/?forceWebGL=1&probe=1&tour=1${isCiSoftware ? '&preset=mobile' : ''}`,
     );
@@ -328,6 +394,11 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
         { timeout: isCiSoftware ? 60_000 : 30_000 },
       )
       .toBeGreaterThanOrEqual(isCiSoftware ? 4 : 8);
+    const webglBootMs = Math.round(performance.now() - webglBootStartMs);
+    testInfo.annotations.push({ type: 'webgl2-boot-ms', description: `${webglBootMs}ms` });
+    console.log(
+      `[Foundry 02] WebGL 2 boot latency (${testInfo.project.name}): ${webglBootMs} ms`,
+    );
 
     const mWebgl = await page.evaluate(() => window.__ENGINE__!.requestMetrics());
     expect(mWebgl.backend).toBe('webgl2');
@@ -600,22 +671,89 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
             },
           },
         });
+        await viteBuild({
+          root: projectDir,
+          configFile: false,
+          logLevel: 'silent',
+          plugins: gerryEngine({ namePrefix: 'scaffold-e2e-dist', projectRoot: projectDir }),
+          worker: {
+            format: 'es',
+            plugins: () => [createBasisEsmShimPlugin('scaffold-e2e-dist-worker')],
+          },
+          build: { outDir: 'dist-pkg', emptyOutDir: true },
+          resolve: {
+            alias: {
+              '@gerry-engine/abi': resolve(REPO_ROOT, 'packages/abi/dist/index.js'),
+              '@gerry-engine/platform-input': resolve(REPO_ROOT, 'packages/platform-input/dist/index.js'),
+              '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/dist/index.js'),
+              '@gerry-engine/renderer-webgpu': resolve(
+                REPO_ROOT,
+                'packages/renderer-webgpu/dist/index.js',
+              ),
+              '@gerry-engine/audio-host/worklet-entry': resolve(
+                REPO_ROOT,
+                'packages/audio-host/dist/worklet-entry.js',
+              ),
+              '@gerry-engine/audio-host': resolve(REPO_ROOT, 'packages/audio-host/dist/index.js'),
+              '@gerry-engine/audio': resolve(REPO_ROOT, 'packages/audio/dist/index.js'),
+              '@gerry-engine/runtime/inspector': resolve(REPO_ROOT, 'packages/runtime/dist/inspector.js'),
+              '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/dist/index.js'),
+              '@gerry-engine/gameplay/worker': resolve(REPO_ROOT, 'packages/gameplay/dist/worker.js'),
+              '@gerry-engine/gameplay': resolve(REPO_ROOT, 'packages/gameplay/dist/index.js'),
+            },
+          },
+        });
       } finally {
         if (prevWasmEnv === undefined) delete process.env.GERRY_WASM_DIR;
         else process.env.GERRY_WASM_DIR = prevWasmEnv;
       }
 
+      const srcMainPath = join(projectDir, 'src/main.ts');
+      const srcMainTs = readFileSync(srcMainPath, 'utf8');
+      expect(Buffer.byteLength(srcMainTs, 'utf8')).toBeLessThanOrEqual(102_400);
+      expect(/\bfrom\s+['"]three\b/.test(srcMainTs)).toBe(false);
+      expect(
+        /^\s*import\s+(?!type\b)[^\n;]*?from\s+['"]@gerry-engine\/(?:gameplay|runtime|renderer-webgpu)['"]/m.test(
+          srcMainTs,
+        ),
+      ).toBe(false);
+
       const distDir = join(projectDir, 'dist');
-      const doctorProc = spawnSync(
-        process.execPath,
-        [resolve(REPO_ROOT, 'packages/cli/bin/gerry.mjs'), 'doctor', '--bundle', distDir, '--json'],
-        { cwd: projectDir, encoding: 'utf8' },
-      );
-      const doctorReport = JSON.parse(doctorProc.stdout) as {
-        readonly checks: ReadonlyArray<{ readonly name: string; readonly status: string }>;
+      const distPkgDir = join(projectDir, 'dist-pkg');
+      type DoctorReport = {
+        readonly checks: ReadonlyArray<{
+          readonly name: string;
+          readonly status: string;
+          readonly data?: { readonly totalEntryBytes?: number; readonly violations?: ReadonlyArray<string> };
+        }>;
       };
-      expect(doctorReport.checks.find((c) => c.name === 'bundle-entry-size')?.status).toBe('pass');
-      expect(doctorReport.checks.find((c) => c.name === 'bundle-no-three')?.status).toBe('pass');
+      const runDoctorBundleGate = (bundleDir: string, label: string): number => {
+        const doctorProc = spawnSync(
+          process.execPath,
+          [
+            resolve(REPO_ROOT, 'packages/cli/bin/gerry.mjs'),
+            'doctor',
+            '--bundle',
+            bundleDir,
+            '--max-entry-bytes',
+            '102400',
+            '--json',
+          ],
+          { cwd: projectDir, encoding: 'utf8' },
+        );
+        const doctorReport = JSON.parse(doctorProc.stdout) as DoctorReport;
+        const entrySizeCheck = doctorReport.checks.find((c) => c.name === 'bundle-entry-size');
+        const noThreeCheck = doctorReport.checks.find((c) => c.name === 'bundle-no-three');
+        expect(entrySizeCheck?.status).toBe('pass');
+        const bytes = entrySizeCheck?.data?.totalEntryBytes ?? Number.POSITIVE_INFINITY;
+        expect(bytes).toBeLessThanOrEqual(102_400);
+        expect(noThreeCheck?.status).toBe('pass');
+        expect(noThreeCheck?.data?.violations ?? []).toHaveLength(0);
+        console.log(`[Foundry 04] create-gerry-game (${label}) Mode A eager entry: ${bytes} B (<= 102400 B)`);
+        return bytes;
+      };
+      runDoctorBundleGate(distDir, 'src');
+      runDoctorBundleGate(distPkgDir, 'dist');
 
       previewServer = await startStaticDistServer(distDir);
       const tracker = await attachErrorTracker(page);
@@ -647,5 +785,200 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
       }
       rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  test('Foundry 05 — Binary .gscnb Single-Fetch Boot (?bundle=1)', async ({
+    page,
+  }, testInfo) => {
+    const isCiSoftware = testInfo.project.name === 'ci-software';
+    const tracker = await attachErrorTracker(page);
+    const assetRequests: string[] = [];
+    const bundleResponses: Array<{ url: string; status: number }> = [];
+
+    page.on('request', (req) => {
+      const pathname = new URL(req.url()).pathname.toLowerCase();
+      if (
+        pathname.endsWith('.gscnb') ||
+        pathname.endsWith('.gcol') ||
+        pathname.endsWith('.glb') ||
+        pathname.endsWith('.vat.json') ||
+        pathname.endsWith('.ktx2') ||
+        pathname.endsWith('.f16z') ||
+        pathname.endsWith('.gscene.json')
+      ) {
+        assetRequests.push(pathname);
+      }
+    });
+    page.on('response', (res) => {
+      const pathname = new URL(res.url()).pathname.toLowerCase();
+      if (pathname.endsWith('.gscnb')) {
+        bundleResponses.push({ url: pathname, status: res.status() });
+      }
+    });
+
+    await page.goto(
+      `${SANDBOX_URL}/?bundle=1&probe=1&tour=1${isCiSoftware ? '&preset=mobile&forceWebGL=1' : ''}`,
+    );
+    await page.waitForFunction(
+      () => {
+        const w = window as unknown as SandboxTestWindow;
+        return Boolean((w.__ENGINE__ && w.__GERRY_STATE_PROBE__) || w.__ENGINE_BOOT_ERROR__);
+      },
+      { timeout: 60_000 },
+    );
+    expect(
+      await page.evaluate(() => (window as unknown as SandboxTestWindow).__ENGINE_BOOT_ERROR__ ?? null),
+    ).toBeNull();
+
+    await expect
+      .poll(
+        async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+        { timeout: isCiSoftware ? 60_000 : 30_000 },
+      )
+      .toBeGreaterThanOrEqual(isCiSoftware ? 4 : 8);
+
+    const gscnbReqs = assetRequests.filter((p) => p.endsWith('foundry-breach.gscnb'));
+    const separateAssetReqs = assetRequests.filter((p) => !p.endsWith('.gscnb'));
+    expect(gscnbReqs).toHaveLength(1);
+    expect(separateAssetReqs).toEqual([]);
+    expect(bundleResponses).toEqual([{ url: expect.stringContaining('foundry-breach.gscnb'), status: 200 }]);
+
+    const mBundle = await page.evaluate(() => window.__ENGINE__!.requestMetrics());
+    expect(mBundle.hostMode).toBe('worker-sab');
+    expect(mBundle.memoryGrowCount).toBe(0);
+    expect(mBundle.totalEntities).toBeGreaterThanOrEqual(isCiSoftware ? 4_000 : 12_000);
+    expect(mBundle.visibleInstances).toBeGreaterThan(0);
+
+    const closedProbe = await page.evaluate(() =>
+      (window as unknown as SandboxTestWindow).__GERRY_STATE_PROBE__!.refresh!(),
+    );
+    expect(closedProbe.aiSnapshot.stats?.activeAgents).toBeGreaterThan(0);
+    expect(closedProbe.navSnapshot.info?.width).toBe(64);
+    expect(closedProbe.navSnapshot.info?.height).toBe(64);
+    expect(closedProbe.uiState[3]).toBe(isCiSoftware ? 4096 : 12288);
+    expect(closedProbe.uiState[4]).toBe(18);
+    expect(closedProbe.uiState[5]).toBeGreaterThanOrEqual(0.8);
+    expect(closedProbe.uiState[7]).toBe(0);
+
+    const hud = page.locator('#ge-foundry-hud');
+    await page.click('#ge-foundry-breach-btn');
+    await expect(hud).toHaveAttribute('data-door', 'open', {
+      timeout: isCiSoftware ? 30_000 : 8_000,
+    });
+    await expect
+      .poll(
+        async () => Number(await hud.getAttribute('data-occlusion')),
+        { timeout: isCiSoftware ? 30_000 : 10_000 },
+      )
+      .toBeLessThanOrEqual(15);
+
+    const pngBundle = await page.screenshot({ type: 'png' });
+    const statsBundle = await sampleCanvasLuma(page, pngBundle);
+    expect(statsBundle.meanLuma).toBeGreaterThan(5);
+    expect(statsBundle.nonBlackRatio).toBeGreaterThan(0.15);
+
+    await assertCleanRuntime(page, tracker);
+    await page.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
+  });
+
+  test('Dim2 01 — Interactive 2D Tiled Showcase (?dim=2)', async ({
+    page,
+  }, testInfo) => {
+    const isCiSoftware = testInfo.project.name === 'ci-software';
+    const tracker = await attachErrorTracker(page);
+    const wasmResponses: Array<{ path: string; status: number }> = [];
+
+    page.on('response', (res) => {
+      const pathname = new URL(res.url()).pathname;
+      if (pathname.endsWith('.wasm')) {
+        wasmResponses.push({ path: pathname, status: res.status() });
+      }
+    });
+
+    await page.goto(
+      `${SANDBOX_URL}/?dim=2&probe=1${isCiSoftware ? '&forceWebGL=1' : ''}`,
+    );
+    await page.waitForFunction(
+      () => {
+        const w = window as unknown as SandboxTestWindow;
+        return Boolean((w.__ENGINE__ && w.__GERRY_STATE_PROBE__) || w.__ENGINE_BOOT_ERROR__);
+      },
+      { timeout: 60_000 },
+    );
+    expect(
+      await page.evaluate(() => (window as unknown as SandboxTestWindow).__ENGINE_BOOT_ERROR__ ?? null),
+    ).toBeNull();
+
+    const sim2dWasm = wasmResponses.find((r) => /gerry_sim_2d_[^/]+\.wasm$/i.test(r.path));
+    expect(sim2dWasm).toBeDefined();
+    expect(sim2dWasm?.status).toBe(200);
+    for (const r of wasmResponses) {
+      expect(r.status).toBe(200);
+    }
+
+    await expect
+      .poll(
+        async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+        { timeout: isCiSoftware ? 60_000 : 30_000 },
+      )
+      .toBeGreaterThanOrEqual(isCiSoftware ? 4 : 8);
+
+    const m0 = await page.evaluate(() => window.__ENGINE__!.requestMetrics());
+    expect(m0.hostMode).toBe('worker-sab');
+    expect(m0.memoryGrowCount).toBe(0);
+    expect(m0.visibleInstances).toBeGreaterThan(0);
+
+    await expect
+      .poll(
+        async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+        { timeout: isCiSoftware ? 30_000 : 10_000 },
+      )
+      .toBeGreaterThan(m0.frameIndex);
+
+    const probe0 = await page.evaluate(() =>
+      (window as unknown as SandboxTestWindow).__GERRY_STATE_PROBE__!.refresh!(),
+    );
+    expect(probe0.aiSnapshot.stats?.activeAgents).toBeGreaterThan(0);
+    expect(probe0.navSnapshot.info?.width).toBe(64);
+    expect(probe0.navSnapshot.info?.height).toBe(40);
+    expect(probe0.uiState[1]).toBe(0);
+    expect(probe0.uiState[2]).toBeGreaterThanOrEqual(0.7);
+
+    await expect(page.locator('#ge-sector2d-hud')).toBeVisible();
+    await page.click('#ge-sector2d-breach-btn');
+    await expect(page.locator('#ge-sector2d-stat-door')).toContainText('OPEN', {
+      timeout: isCiSoftware ? 30_000 : 8_000,
+    });
+    await expect
+      .poll(
+        async () =>
+          await page.evaluate(
+            () => (window as unknown as SandboxTestWindow).__ENGINE__!.readUiState()[2] ?? 1,
+          ),
+        { timeout: isCiSoftware ? 30_000 : 10_000 },
+      )
+      .toBeLessThan(0.25);
+
+    await page.click('#ge-sector2d-pulse-btn');
+    await expect
+      .poll(
+        async () =>
+          Math.round(
+            await page.evaluate(
+              () => (window as unknown as SandboxTestWindow).__ENGINE__!.readUiState()[3] ?? 0,
+            ),
+          ),
+        { timeout: isCiSoftware ? 30_000 : 10_000 },
+      )
+      .toBeGreaterThanOrEqual(1);
+    await expect(page.locator('#ge-sector2d-stat-pulse')).toHaveText('1');
+
+    const png2d = await page.screenshot({ type: 'png' });
+    const stats2d = await sampleCanvasLuma(page, png2d);
+    expect(stats2d.meanLuma).toBeGreaterThan(5);
+    expect(stats2d.nonBlackRatio).toBeGreaterThan(0.1);
+
+    await assertCleanRuntime(page, tracker);
+    await page.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
   });
 });

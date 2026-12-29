@@ -1,0 +1,210 @@
+{
+  "compressionlevel": -1,
+  "height": 20,
+  "infinite": false,
+  "layers": [
+    {
+      "draworder": "topdown",
+      "id": 1,
+      "name": "collision",
+      "objects": [
+        {
+          "height": 32,
+          "id": 1,
+          "name": "North_Wall",
+          "properties": [
+            { "name": "material", "type": "string", "value": "occlusion_wall" },
+            { "name": "flags", "type": "string", "value": "phys,acoustic" }
+          ],
+          "rotation": 0,
+          "type": "wall",
+          "visible": true,
+          "width": 1024,
+          "x": 0,
+          "y": 0
+        },
+        {
+          "height": 32,
+          "id": 2,
+          "name": "South_Wall",
+          "properties": [
+            { "name": "material", "type": "string", "value": "occlusion_wall" },
+            { "name": "flags", "type": "string", "value": "phys,acoustic" }
+          ],
+          "rotation": 0,
+          "type": "wall",
+          "visible": true,
+          "width": 1024,
+          "x": 0,
+          "y": 608
+        },
+        {
+          "height": 576,
+          "id": 3,
+          "name": "West_Wall",
+          "properties": [
+            { "name": "material", "type": "string", "value": "occlusion_wall" },
+            { "name": "flags", "type": "string", "value": "phys,acoustic" }
+          ],
+          "rotation": 0,
+          "type": "wall",
+          "visible": true,
+          "width": 32,
+          "x": 0,
+          "y": 32
+        },
+        {
+          "height": 576,
+          "id": 4,
+          "name": "East_Wall",
+          "properties": [
+            { "name": "material", "type": "string", "value": "occlusion_wall" },
+            { "name": "flags", "type": "string", "value": "phys,acoustic" }
+          ],
+          "rotation": 0,
+          "type": "wall",
+          "visible": true,
+          "width": 32,
+          "x": 992,
+          "y": 32
+        },
+        {
+          "height": 208,
+          "id": 5,
+          "name": "Divider_North",
+          "properties": [
+            { "name": "material", "type": "string", "value": "occlusion_wall" },
+            { "name": "flags", "type": "string", "value": "phys,acoustic" }
+          ],
+          "rotation": 0,
+          "type": "wall",
+          "visible": true,
+          "width": 32,
+          "x": 464,
+          "y": 32
+        },
+        {
+          "height": 160,
+          "id": 6,
+          "name": "vault_door",
+          "properties": [
+            { "name": "material", "type": "string", "value": "occlusion_wall" },
+            { "name": "group", "type": "string", "value": "vault_door" },
+            { "name": "flags", "type": "string", "value": "phys,acoustic,toggleable" }
+          ],
+          "rotation": 0,
+          "type": "gate",
+          "visible": true,
+          "width": 32,
+          "x": 464,
+          "y": 240
+        },
+        {
+          "height": 208,
+          "id": 7,
+          "name": "Divider_South",
+          "properties": [
+            { "name": "material", "type": "string", "value": "occlusion_wall" },
+            { "name": "flags", "type": "string", "value": "phys,acoustic" }
+          ],
+          "rotation": 0,
+          "type": "wall",
+          "visible": true,
+          "width": 32,
+          "x": 464,
+          "y": 400
+        },
+        {
+          "height": 64,
+          "id": 8,
+          "name": "West_Pillar_Top",
+          "properties": [
+            { "name": "material", "type": "string", "value": "concrete" },
+            { "name": "flags", "type": "string", "value": "phys,acoustic" }
+          ],
+          "rotation": 0,
+          "type": "obstacle",
+          "visible": true,
+          "width": 96,
+          "x": 192,
+          "y": 128
+        },
+        {
+          "height": 64,
+          "id": 9,
+          "name": "West_Pillar_Bot",
+          "properties": [
+            { "name": "material", "type": "string", "value": "concrete" },
+            { "name": "flags", "type": "string", "value": "phys,acoustic" }
+          ],
+          "rotation": 0,
+          "type": "obstacle",
+          "visible": true,
+          "width": 96,
+          "x": 192,
+          "y": 448
+        },
+        {
+          "height": 96,
+          "id": 10,
+          "name": "East_Cover_Top",
+          "properties": [
+            { "name": "material", "type": "string", "value": "concrete" },
+            { "name": "flags", "type": "string", "value": "phys,acoustic" }
+          ],
+          "rotation": 0,
+          "type": "obstacle",
+          "visible": true,
+          "width": 64,
+          "x": 640,
+          "y": 112
+        },
+        {
+          "height": 96,
+          "id": 11,
+          "name": "East_Cover_Bot",
+          "properties": [
+            { "name": "material", "type": "string", "value": "concrete" },
+            { "name": "flags", "type": "string", "value": "phys,acoustic" }
+          ],
+          "rotation": 0,
+          "type": "obstacle",
+          "visible": true,
+          "width": 64,
+          "x": 640,
+          "y": 432
+        },
+        {
+          "height": 96,
+          "id": 12,
+          "name": "Vault_Core_Baffle",
+          "properties": [
+            { "name": "material", "type": "string", "value": "metal" },
+            { "name": "flags", "type": "string", "value": "phys,acoustic" }
+          ],
+          "rotation": 0,
+          "type": "obstacle",
+          "visible": true,
+          "width": 64,
+          "x": 832,
+          "y": 272
+        }
+      ],
+      "opacity": 1,
+      "type": "objectgroup",
+      "visible": true,
+      "x": 0,
+      "y": 0
+    }
+  ],
+  "nextlayerid": 2,
+  "nextobjectid": 13,
+  "orientation": "orthogonal",
+  "renderorder": "right-down",
+  "tiledversion": "1.10.2",
+  "tileheight": 32,
+  "tilewidth": 32,
+  "type": "map",
+  "version": "1.10",
+  "width": 32
+}

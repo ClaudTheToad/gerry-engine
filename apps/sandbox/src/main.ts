@@ -101,9 +101,10 @@ async function startSandbox(): Promise<GameHandle> {
     throw new Error('Missing #engine-canvas or #ui-layer mount elements');
   }
 
-  const [{ parseEngineUrlFlags, resolveWasmBaseUrl }, { startFoundryShowcase }] = await Promise.all([
+  const dim2 = new URLSearchParams(window.location.search).get('dim') === '2';
+  const [{ parseEngineUrlFlags, resolveWasmBaseUrl }, showcaseMod] = await Promise.all([
     import('@gerry-engine/runtime'),
-    import('./showcase/foundry'),
+    dim2 ? import('./showcase/sector2d') : import('./showcase/foundry'),
   ]);
   const flags = parseEngineUrlFlags(window.location.search);
   const wasmBaseUrl = resolveWasmBaseUrl(window, undefined, import.meta.env.BASE_URL);
@@ -114,7 +115,11 @@ async function startSandbox(): Promise<GameHandle> {
     console.error('[Gerry Engine runtime error]', err);
   };
 
-  const handle = await startFoundryShowcase({
+  const startShowcase =
+    'startSector2dShowcase' in showcaseMod
+      ? showcaseMod.startSector2dShowcase
+      : showcaseMod.startFoundryShowcase;
+  const handle = await startShowcase({
     canvas,
     uiMount,
     flags,

@@ -446,13 +446,17 @@ export const foundryGame = defineGame(
         g.camera.useBuiltinFps(!tourActive);
         g.world.flushInitCommands();
 
-        coreVoiceId = g.audio.play3d(g.audio.builtin.ping, 0.0, 3.0, -4.0, {
-          bus: 'ambience',
-          gain: 0.36,
-          pitch: 0.45,
-          loop: true,
-          priority: 5,
-        });
+        const sceneCoreVoice = g.scene.emitterVoice('reactorCore');
+        coreVoiceId =
+          sceneCoreVoice !== undefined && sceneCoreVoice >= 0
+            ? sceneCoreVoice
+            : g.audio.play3d(g.audio.builtin.ping, 0.0, 3.0, -4.0, {
+                bus: 'ambience',
+                gain: 0.36,
+                pitch: 0.45,
+                loop: true,
+                priority: 5,
+              });
         g.world.flushInitCommands();
 
         const initOcc = coreVoiceId >= 0 ? g.audio.getVoiceOcclusion(coreVoiceId) : 1.0;
