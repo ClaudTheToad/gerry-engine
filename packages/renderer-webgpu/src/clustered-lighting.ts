@@ -919,8 +919,14 @@ export class ClusteredLightingSystem {
   public readonly lightDataTex: THREE.DataTexture | null;
   public readonly decalDataTex: THREE.DataTexture | null;
   public readonly tileBitmaskDataTex: THREE.DataTexture | null;
-  public readonly shadowMatrixDataTex: THREE.DataTexture | null;
-  public readonly shadowRectDataTex: THREE.DataTexture | null;
+  public readonly shadowMatrixDataTex: THREE.DataTexture | null = null;
+  public readonly shadowRectDataTex: THREE.DataTexture | null = null;
+
+  // WebGL 2 UBO Vector4[] arrays backing local spot shadow matrices (`vec4[64]` = 1,024 B) & rects (`vec4[16]` = 256 B)
+  public readonly shadowMatrixUboVec4s: readonly THREE.Vector4[] | null;
+  public readonly shadowRectUboVec4s: readonly THREE.Vector4[] | null;
+  private readonly shadowMatrixUboNode: ReturnType<typeof uniformArray<'vec4'>> | null;
+  private readonly shadowRectUboNode: ReturnType<typeof uniformArray<'vec4'>> | null;
 
   // Pooled 2048x2048 depth RenderTarget (lazily allocated; 0 B extra VRAM when 0 local shadows)
   private shadowAtlasRT: THREE.RenderTarget | null = null;
@@ -1081,8 +1087,10 @@ export class ClusteredLightingSystem {
       this.lightDataTex = null;
       this.decalDataTex = null;
       this.tileBitmaskDataTex = null;
-      this.shadowMatrixDataTex = null;
-      this.shadowRectDataTex = null;
+      this.shadowMatrixUboVec4s = null;
+      this.shadowRectUboVec4s = null;
+      this.shadowMatrixUboNode = null;
+      this.shadowRectUboNode = null;
       this.computeNode = this.buildWebGpuComputeNode();
     } else {
       this.lightSsboAttr = null;
@@ -1139,33 +1147,18 @@ export class ClusteredLightingSystem {
       this.tileBitmaskDataTex.flipY = false;
       this.tileBitmaskDataTex.needsUpdate = true;
 
-      this.shadowMatrixDataTex = new THREE.DataTexture(
-        this.shadowMatrixBufferF32,
-        CLUSTER_SHADOW_MATRIX_VEC4_STRIDE,
-        CLUSTER_MAX_SHADOWED_LIGHTS,
-        THREE.RGBAFormat,
-        THREE.FloatType,
+      const shadowMatrixVec4s = Array.from(
+        { length: CLUSTER_MAX_SHADOWED_LIGHTS * CLUSTER_SHADOW_MATRIX_VEC4_STRIDE },
+        () => new THREE.Vector4(0, 0, 0, 0),
       );
-      this.shadowMatrixDataTex.name = 'ClusteredShadowMatricesFloatTex';
-      this.shadowMatrixDataTex.minFilter = THREE.NearestFilter;
-      this.shadowMatrixDataTex.magFilter = THREE.NearestFilter;
-      this.shadowMatrixDataTex.generateMipmaps = false;
-      this.shadowMatrixDataTex.flipY = false;
-      this.shadowMatrixDataTex.needsUpdate = true;
-
-      this.shadowRectDataTex = new THREE.DataTexture(
-        this.shadowRectBufferF32,
-        1,
-        CLUSTER_MAX_SHADOWED_LIGHTS,
-        THREE.RGBAFormat,
-        THREE.FloatType,
+      const shadowRectVec4s = Array.from(
+        { length: CLUSTER_MAX_SHADOWED_LIGHTS },
+        () => new THREE.Vector4(0, 0, 0, 0),
       );
-      this.shadowRectDataTex.name = 'ClusteredShadowRectsFloatTex';
-      this.shadowRectDataTex.minFilter = THREE.NearestFilter;
-      this.shadowRectDataTex.magFilter = THREE.NearestFilter;
-      this.shadowRectDataTex.generateMipmaps = false;
-      this.shadowRectDataTex.flipY = false;
-      this.shadowRectDataTex.needsUpdate = true;
+      this.shadowMatrixUboVec4s = shadowMatrixVec4s;
+      this.shadowRectUboVec4s = shadowRectVec4s;
+      this.shadowMatrixUboNode = uniformArray<'vec4'>(shadowMatrixVec4s, 'vec4');
+      this.shadowRectUboNode = uniformArray<'vec4'>(shadowRectVec4s, 'vec4');
     }
 
     this.lightMarker = new ClusteredLightMarker(this);
@@ -1564,27 +1557,23 @@ export class ClusteredLightingSystem {
     if (this.isWebGPU && this.shadowRectSsboReadNode) {
       return this.shadowRectSsboReadNode.element(shadowSlot) as unknown as Node<'vec4'>;
     }
-    return textureLoad(
-      this.shadowRectDataTex!,
-      ivec2(int(0), shadowSlot.toInt()),
-    ) as unknown as Node<'vec4'>;
+    return this.shadowRectUboNode!.element(shadowSlot) as unknown as Node<'vec4'>;
   }
 
   public tslFetchShadowMatrix(shadowSlot: Node<'uint'>): Node<'mat4'> {
+    const base = shadowSlot.mul(uint(CLUSTER_SHADOW_MATRIX_VEC4_STRIDE));
     if (this.isWebGPU && this.shadowMatrixSsboReadNode) {
-      const base = shadowSlot.mul(uint(CLUSTER_SHADOW_MATRIX_VEC4_STRIDE));
       const c0 = this.shadowMatrixSsboReadNode.element(base) as unknown as Node<'vec4'>;
       const c1 = this.shadowMatrixSsboReadNode.element(base.add(uint(1))) as unknown as Node<'vec4'>;
       const c2 = this.shadowMatrixSsboReadNode.element(base.add(uint(2))) as unknown as Node<'vec4'>;
       const c3 = this.shadowMatrixSsboReadNode.element(base.add(uint(3))) as unknown as Node<'vec4'>;
       return mat4(c0, c1, c2, c3) as unknown as Node<'mat4'>;
     }
-    const tex = this.shadowMatrixDataTex!;
-    const y = shadowSlot.toInt();
-    const c0 = textureLoad(tex, ivec2(int(0), y)) as unknown as Node<'vec4'>;
-    const c1 = textureLoad(tex, ivec2(int(1), y)) as unknown as Node<'vec4'>;
-    const c2 = textureLoad(tex, ivec2(int(2), y)) as unknown as Node<'vec4'>;
-    const c3 = textureLoad(tex, ivec2(int(3), y)) as unknown as Node<'vec4'>;
+    const ubo = this.shadowMatrixUboNode!;
+    const c0 = ubo.element(base) as unknown as Node<'vec4'>;
+    const c1 = ubo.element(base.add(uint(1))) as unknown as Node<'vec4'>;
+    const c2 = ubo.element(base.add(uint(2))) as unknown as Node<'vec4'>;
+    const c3 = ubo.element(base.add(uint(3))) as unknown as Node<'vec4'>;
     return mat4(c0, c1, c2, c3) as unknown as Node<'mat4'>;
   }
 
@@ -2015,20 +2004,30 @@ export class ClusteredLightingSystem {
         cam.updateProjectionMatrix();
 
         this.scratchMat4.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+        const sme = this.scratchMat4.elements;
         if (!this.isWebGPU && !this.reversedDepthBuffer) {
-          const sme = this.scratchMat4.elements;
           sme[2] = 0.5 * sme[2]! + 0.5 * sme[3]!;
           sme[6] = 0.5 * sme[6]! + 0.5 * sme[7]!;
           sme[10] = 0.5 * sme[10]! + 0.5 * sme[11]!;
           sme[14] = 0.5 * sme[14]! + 0.5 * sme[15]!;
         }
-        this.shadowMatrixBufferF32.set(this.scratchMat4.elements, r.slot * 16);
+        this.shadowMatrixBufferF32.set(sme, r.slot * 16);
+        if (this.shadowMatrixUboVec4s) {
+          const mBase = r.slot * CLUSTER_SHADOW_MATRIX_VEC4_STRIDE;
+          this.shadowMatrixUboVec4s[mBase]!.set(sme[0]!, sme[1]!, sme[2]!, sme[3]!);
+          this.shadowMatrixUboVec4s[mBase + 1]!.set(sme[4]!, sme[5]!, sme[6]!, sme[7]!);
+          this.shadowMatrixUboVec4s[mBase + 2]!.set(sme[8]!, sme[9]!, sme[10]!, sme[11]!);
+          this.shadowMatrixUboVec4s[mBase + 3]!.set(sme[12]!, sme[13]!, sme[14]!, sme[15]!);
+        }
 
         const rectBase = r.slot * 4;
         this.shadowRectBufferF32[rectBase] = r.u0;
         this.shadowRectBufferF32[rectBase + 1] = r.v0;
         this.shadowRectBufferF32[rectBase + 2] = r.uvScale;
         this.shadowRectBufferF32[rectBase + 3] = s.shadowBias;
+        if (this.shadowRectUboVec4s) {
+          this.shadowRectUboVec4s[r.slot]!.set(r.u0, r.v0, r.uvScale, s.shadowBias);
+        }
 
         const nbVec = this.shadowNormalBiasVec4s[r.slot >>> 2]!;
         const lane = r.slot & 3;
@@ -2263,28 +2262,6 @@ export class ClusteredLightingSystem {
           true,
         );
       }
-      if (this.activeShadowedCount > 0) {
-        if (this.shadowMatrixDataTex) {
-          this.uploadWebgl2TextureRows(
-            renderer,
-            this.shadowMatrixDataTex,
-            CLUSTER_SHADOW_MATRIX_VEC4_STRIDE,
-            this.activeShadowedCount,
-            this.shadowMatrixBufferF32,
-            false,
-          );
-        }
-        if (this.shadowRectDataTex) {
-          this.uploadWebgl2TextureRows(
-            renderer,
-            this.shadowRectDataTex,
-            1,
-            this.activeShadowedCount,
-            this.shadowRectBufferF32,
-            false,
-          );
-        }
-      }
     }
   }
 
@@ -2401,7 +2378,13 @@ export class ClusteredLightingSystem {
 
       rAny.setRenderTarget?.(atlasRT);
       atlasRT.scissorTest = false;
+      atlasRT.scissor.set(0, 0, SHADOW_ATLAS_SIZE, SHADOW_ATLAS_SIZE);
       atlasRT.viewport.set(0, 0, SHADOW_ATLAS_SIZE, SHADOW_ATLAS_SIZE);
+      (
+        rAny as {
+          backend?: { state?: { setScissorTest?: (enabled: boolean) => void } };
+        }
+      ).backend?.state?.setScissorTest?.(false);
       rAny.clearDepth?.();
 
       rAny.autoClear = false;

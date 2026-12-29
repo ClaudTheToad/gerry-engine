@@ -582,10 +582,15 @@ export class EngineRenderer {
     sun.shadow.bias = -0.0001;
     sun.shadow.normalBias = 0.025;
 
+    // On WebGL 2 (ANGLE D3D11 MAX_TEXTURE_IMAGE_UNITS = 16), 3 CSM cascades push emissive PBR +
+    // IBL + Clustered + Decals + Spot Shadow Atlas to 16 fragment samplers and trigger VALIDATE_STATUS
+    // failure/context loss; cap default WebGL 2 CSM cascades to 2 (<= 15 samplers) while WebGPU keeps 3.
     const cascades =
       this.options.csmCascades ??
       (this.quality === 'high-60hz'
-        ? 3
+        ? this.backendKind === 'webgl2'
+          ? 2
+          : 3
         : this.quality === 'competitive-120hz'
           ? 2
           : 1);

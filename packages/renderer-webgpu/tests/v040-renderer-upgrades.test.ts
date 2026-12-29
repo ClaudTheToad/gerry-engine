@@ -7,6 +7,7 @@ import {
   WGSLNodeBuilder,
   WebGPURenderer,
 } from 'three/webgpu';
+import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   RENDER_BUCKET_DESCRIPTOR_BYTES,
@@ -19,6 +20,7 @@ import {
 import {
   CLUSTER_MAX_SHADOWED_LIGHTS,
   CLUSTER_SHADOW_MATRIX_BUFFER_BYTES,
+  CLUSTER_SHADOW_MATRIX_VEC4_STRIDE,
   CLUSTER_SHADOW_RECT_BUFFER_BYTES,
   CLUSTER_TOTAL_BUFFER_BYTES,
   ClusteredLightingSystem,
@@ -619,12 +621,25 @@ describe('Gerry Engine v0.4.0 Wave 1 Renderer Upgrades', () => {
       geom.dispose();
     });
 
-    it('uploads WebGL 2 shadowMatrixDataTex & shadowRectDataTex via gl.texSubImage2D when shadowed spots exist', () => {
+    it('updates WebGL 2 shadowMatrixUboVec4s & shadowRectUboVec4s zero-alloc in-place with only 3 texSubImage2D uploads', () => {
       const camera = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 1000);
       camera.position.set(0, 2, 10);
       camera.lookAt(0, 0, -10);
 
       const glSys = new ClusteredLightingSystem(false, 'competitive-120hz');
+      expect(glSys.shadowMatrixDataTex).toBeNull();
+      expect(glSys.shadowRectDataTex).toBeNull();
+      expect(glSys.shadowMatrixUboVec4s).toHaveLength(
+        CLUSTER_MAX_SHADOWED_LIGHTS * CLUSTER_SHADOW_MATRIX_VEC4_STRIDE,
+      );
+      expect(glSys.shadowRectUboVec4s).toHaveLength(CLUSTER_MAX_SHADOWED_LIGHTS);
+
+      const matVecRef0 = glSys.shadowMatrixUboVec4s![0]!;
+      const matVecRef1 = glSys.shadowMatrixUboVec4s![1]!;
+      const matVecRef2 = glSys.shadowMatrixUboVec4s![2]!;
+      const matVecRef3 = glSys.shadowMatrixUboVec4s![3]!;
+      const rectVecRef0 = glSys.shadowRectUboVec4s![0]!;
+
       const texSubImageSpy = vi.fn();
       const glMock = {
         reversedDepthBuffer: true,
@@ -657,6 +672,7 @@ describe('Gerry Engine v0.4.0 Wave 1 Renderer Upgrades', () => {
           direction: [0, -1, 0],
           castShadow: true,
           shadowResolution: 512,
+          shadowBias: -0.0004,
         },
       ]);
       glSys.setProjectedDecals([
@@ -664,10 +680,198 @@ describe('Gerry Engine v0.4.0 Wave 1 Renderer Upgrades', () => {
       ]);
       glSys.prepareAndDispatch(camera, glMock, 1280, 720);
 
-      // 3 base textures (lights, decals, tiles) + 2 shadow textures (matrices, rects) = 5 calls
-      expect(texSubImageSpy).toHaveBeenCalledTimes(5);
+      // Only 3 DataTexture uploads (lights, decals, tiles); shadow matrices & rects live in UBOs
+      expect(texSubImageSpy).toHaveBeenCalledTimes(3);
       expect((glMock as unknown as { compute: ReturnType<typeof vi.fn> }).compute).not.toHaveBeenCalled();
+
+      // Exact in-place match against backing F32 buffers (slot 0)
+      const f32Mat = glSys.shadowMatrixBufferF32;
+      const matVecRefs = [matVecRef0, matVecRef1, matVecRef2, matVecRef3];
+      for (let col = 0; col < 4; col++) {
+        const vec = glSys.shadowMatrixUboVec4s![col]!;
+        expect(vec).toBe(matVecRefs[col]);
+        expect(vec.x).toBeCloseTo(f32Mat[col * 4]!, 6);
+        expect(vec.y).toBeCloseTo(f32Mat[col * 4 + 1]!, 6);
+        expect(vec.z).toBeCloseTo(f32Mat[col * 4 + 2]!, 6);
+        expect(vec.w).toBeCloseTo(f32Mat[col * 4 + 3]!, 6);
+      }
+
+      expect(glSys.shadowRectUboVec4s![0]).toBe(rectVecRef0);
+      expect(rectVecRef0.x).toBeCloseTo(glSys.shadowRectBufferF32[0]!, 6);
+      expect(rectVecRef0.y).toBeCloseTo(glSys.shadowRectBufferF32[1]!, 6);
+      expect(rectVecRef0.z).toBeCloseTo(glSys.shadowRectBufferF32[2]!, 6);
+      expect(rectVecRef0.w).toBeCloseTo(glSys.shadowRectBufferF32[3]!, 6);
+
+      // Frame 2 mutates the exact same Vector4 instances in-place (zero allocations)
+      const prevM30 = matVecRef3.x;
+      glSys.setDynamicLights([
+        {
+          type: 'spot',
+          position: [3, 6, -9],
+          color: 0xffffff,
+          intensity: 5,
+          radius: 15,
+          direction: [0, -1, 0],
+          castShadow: true,
+          shadowResolution: 1024,
+          shadowBias: -0.0008,
+        },
+      ]);
+      glSys.prepareAndDispatch(camera, glMock, 1280, 720);
+      expect(texSubImageSpy).toHaveBeenCalledTimes(6);
+      expect(glSys.shadowMatrixUboVec4s![0]).toBe(matVecRef0);
+      expect(glSys.shadowRectUboVec4s![0]).toBe(rectVecRef0);
+      expect(matVecRef3.x).not.toBe(prevM30);
+      expect(rectVecRef0.w).toBeCloseTo(-0.0008, 6);
       glSys.dispose();
+    });
+
+    it('keeps WebGL 2 PBR + Clustered + 2-cascade CSM + decals <= 14 active fragment samplers (< 16 with emissiveMap) using shadow UBOs', () => {
+      const camera = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 1200);
+      const geom = new THREE.BoxGeometry(1, 1, 1);
+
+      const makeTex = (srgb: boolean): THREE.DataTexture => {
+        const t = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1);
+        t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+        t.needsUpdate = true;
+        return t;
+      };
+
+      const countActiveFragmentSamplers = (frag: string): string[] => {
+        const decls =
+          frag.match(/uniform\s+(?:highp\s+|mediump\s+|lowp\s+)?[ui]?sampler\w+\s+\w+\s*;/g) ?? [];
+        return decls.filter((decl) => {
+          const name = decl.replace(/;\s*$/, '').split(/\s+/).pop()!;
+          const refs = frag.match(new RegExp(`\\b${name}\\b`, 'g')) ?? [];
+          return refs.length > 1;
+        });
+      };
+
+      const compilePbrShader = (withEmissive: boolean): string => {
+        const clustered = new ClusteredLightingSystem(false, 'competitive-120hz', 0.1, 120, true);
+        const scene = new THREE.Scene();
+        scene.add(clustered.lightMarker);
+
+        const sun = new THREE.DirectionalLight(0xfff7ed, 2.8);
+        sun.position.set(45, 78, 43);
+        sun.castShadow = true;
+        sun.shadow.mapSize.set(2048, 2048);
+        sun.shadow.camera.far = 700;
+        const csm = new CSMShadowNode(sun, {
+          cascades: 2,
+          maxFar: 180,
+          mode: 'practical',
+          lightMargin: 200,
+        });
+        csm.fade = true;
+        sun.shadow.shadowNode = csm;
+        scene.add(sun, sun.target);
+
+        const map = makeTex(true);
+        const roughnessMap = makeTex(false);
+        const metalnessMap = makeTex(false);
+        const normalMap = makeTex(false);
+        const emissiveMap = withEmissive ? makeTex(true) : null;
+
+        const mat = new MeshStandardNodeMaterial({
+          color: 0xffffff,
+          roughness: 0.6,
+          metalness: 0.2,
+          emissive: withEmissive ? 0xffffff : 0x000000,
+        });
+        mat.map = map;
+        mat.roughnessMap = roughnessMap;
+        mat.metalnessMap = metalnessMap;
+        mat.normalMap = normalMap;
+        if (emissiveMap) {
+          mat.emissiveMap = emissiveMap;
+        }
+        clustered.applyDecalsToNodeMaterial(mat);
+
+        const mesh = new THREE.Mesh(geom, mat);
+        mesh.receiveShadow = true;
+
+        const mockR = makeMockNodeBuilderRenderer(false, true) as unknown as {
+          shadowMap: { enabled: boolean };
+          backend: { hasCompatibility: () => boolean };
+        };
+        mockR.shadowMap.enabled = true;
+        mockR.backend.hasCompatibility = () => true;
+
+        const builder = new GLSLNodeBuilder(mesh, mockR as never) as unknown as {
+          scene: THREE.Scene;
+          material: THREE.Material;
+          camera: THREE.Camera;
+          lightsNode: LightsNode;
+          context: Record<string, unknown>;
+          build: () => void;
+          fragmentShader: string;
+        };
+        builder.scene = scene;
+        builder.material = mat;
+        builder.camera = camera;
+        builder.lightsNode = new LightsNode().setLights([clustered.lightMarker, sun]);
+        builder.context.material = mat;
+
+        expect(() => builder.build()).not.toThrow();
+        const frag = builder.fragmentShader;
+
+        // Shadow matrices (vec4[64]) and shadow rects (vec4[16]) are emitted in UBO blocks, not DataTextures
+        expect(frag).toMatch(/vec4\s+\w+\s*\[\s*64\s*\]\s*;/);
+        expect(frag).toMatch(/vec4\s+\w+\s*\[\s*16\s*\]\s*;/);
+        expect(frag).toMatch(/uvec4\s+\w+\s*\[\s*128\s*\]\s*;/);
+        expect(frag).toMatch(/vec4\s+\w+\s*\[\s*4\s*\]\s*;/);
+
+        csm.dispose();
+        mat.dispose();
+        map.dispose();
+        roughnessMap.dispose();
+        metalnessMap.dispose();
+        normalMap.dispose();
+        emissiveMap?.dispose();
+        clustered.dispose();
+        return frag;
+      };
+
+      const baseFrag = compilePbrShader(false);
+      const baseActiveSamplers = countActiveFragmentSamplers(baseFrag);
+      expect(baseActiveSamplers.length).toBeLessThanOrEqual(14);
+      expect(baseFrag.match(/\bsampler2DShadow\b/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
+
+      const emissiveFrag = compilePbrShader(true);
+      const emissiveActiveSamplers = countActiveFragmentSamplers(emissiveFrag);
+      expect(emissiveActiveSamplers.length).toBeLessThan(16);
+
+      // WebGL 2 high-60hz caps default CSM cascades to 2 (<= 15 samplers with emissiveMap), while WebGPU keeps 3
+      const glHighEng = new EngineRenderer({
+        canvas: createHeadlessCanvas(),
+        width: 1280,
+        height: 720,
+        forceWebGL: true,
+        quality: 'high-60hz',
+        enablePostProcessing: false,
+        enableHud: false,
+        buildDefaultStaticArena: false,
+      });
+      (glHighEng as unknown as { setupLightingAndCsm(): void }).setupLightingAndCsm();
+      expect((glHighEng as unknown as { shadowCascades: number }).shadowCascades).toBe(2);
+      void glHighEng.dispose();
+
+      const gpuHighEng = new EngineRenderer({
+        canvas: createHeadlessCanvas(),
+        width: 1280,
+        height: 720,
+        forceWebGL: false,
+        quality: 'high-60hz',
+        enablePostProcessing: false,
+        enableHud: false,
+        buildDefaultStaticArena: false,
+      });
+      (gpuHighEng as unknown as { setupLightingAndCsm(): void }).setupLightingAndCsm();
+      expect((gpuHighEng as unknown as { shadowCascades: number }).shadowCascades).toBe(3);
+      void gpuHighEng.dispose();
+
+      geom.dispose();
     });
   });
 
