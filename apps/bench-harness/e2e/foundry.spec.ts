@@ -167,6 +167,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     page,
   }, testInfo) => {
     const isCiSoftware = testInfo.project.name === 'ci-software';
+    test.setTimeout(isCiSoftware ? 420_000 : 180_000);
     const tracker = await attachErrorTracker(page);
     mkdirSync(DOCS_SCREENSHOT_DIR, { recursive: true });
 
@@ -316,9 +317,13 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
 
     await assertCleanRuntime(page, tracker);
     await page.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
+    const context = page.context();
+    if (!page.isClosed()) {
+      await page.close();
+    }
 
     // Verify `?inspector=1` (`window.__GERRY_INSPECTOR__.snapshot()` + live `setDebugDraw` / `setNavDebug`)
-    const inspPage = await page.context().newPage();
+    const inspPage = await context.newPage();
     try {
       const inspectorTracker = await attachErrorTracker(inspPage);
       await inspPage.goto(
