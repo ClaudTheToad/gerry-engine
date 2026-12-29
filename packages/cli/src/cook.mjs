@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EXIT_ERROR, EXIT_OK } from './constants.mjs';
 import { findProjectRoot } from './fs-utils.mjs';
 
@@ -16,7 +16,54 @@ const VALID_AUDIO_BUSES = new Set([
   'ambience',
   'master',
 ]);
-const COOK_SUBCOMMANDS = new Set(['collision', 'vat', 'mesh', 'scene']);
+const COOK_SUBCOMMANDS = new Set(['collision', 'vat', 'mesh', 'scene', 'bundle']);
+
+const DEFAULT_BUNDLE_COOKER_CANDIDATES = [
+  resolve(__dirname, '../../../tools/asset-cooker/bundle/cook-bundle.mjs'),
+  resolve(__dirname, '../cooker/bundle/cook-bundle.mjs'),
+];
+const defaultBundleCookerPath = DEFAULT_BUNDLE_COOKER_CANDIDATES.find((candidate) => existsSync(candidate));
+const defaultBundleCookerModule = defaultBundleCookerPath
+  ? await import(pathToFileURL(defaultBundleCookerPath).href)
+  : null;
+
+function resolveBundleCookerPath(options = {}) {
+  const candidates = [];
+  if (typeof options.cookerPath === 'string' && options.cookerPath.trim().length > 0) {
+    candidates.push(
+      resolve(dirname(resolve(options.cwd ?? process.cwd(), options.cookerPath)), 'bundle/cook-bundle.mjs'),
+    );
+  }
+  if (typeof options.projectRoot === 'string' && options.projectRoot.trim().length > 0) {
+    candidates.push(resolve(options.projectRoot, 'tools/asset-cooker/bundle/cook-bundle.mjs'));
+  }
+  candidates.push(...DEFAULT_BUNDLE_COOKER_CANDIDATES);
+  for (const candidate of candidates) {
+    if (existsSync(candidate) && statSync(candidate).isFile()) {
+      return candidate;
+    }
+  }
+  throw new Error(
+    `Could not locate tools/asset-cooker/bundle/cook-bundle.mjs or staged cooker/bundle/cook-bundle.mjs (searched: ${candidates.join(', ')}).`,
+  );
+}
+
+function getBundleCookerSync() {
+  if (!defaultBundleCookerModule || typeof defaultBundleCookerModule.cookSceneBundleFile !== 'function') {
+    throw new Error('Could not locate bundle/cook-bundle.mjs alongside @gerry-engine/cli or monorepo tools.');
+  }
+  return defaultBundleCookerModule.cookSceneBundleFile;
+}
+
+function deriveDefaultBundleOutPath(absScenePath) {
+  if (/\.gscene\.json$/i.test(absScenePath)) {
+    return absScenePath.replace(/\.gscene\.json$/i, '.gscnb');
+  }
+  if (/\.json$/i.test(absScenePath)) {
+    return absScenePath.replace(/\.json$/i, '.gscnb');
+  }
+  return `${absScenePath}.gscnb`;
+}
 
 const COOKER_ALLOWED_FLAGS = {
   collision: {
@@ -485,6 +532,13 @@ export function validateSceneManifest(scene, options = {}) {
       }
     }
   }
+  if (isPlainObject(scene.decals) && isPlainObject(scene.decals.atlas)) {
+    for (const field of ['albedoUrl', 'normalUrl', 'ormUrl']) {
+      if (scene.decals.atlas[field] !== undefined) {
+        resolveSceneRefPath(`decals.atlas.${field}`, scene.decals.atlas[field], sceneDir, rootDir);
+      }
+    }
+  }
 
   // 2. Collect entity IDs & validate entity parent hierarchy (existence, cycles, topological order)
   const entities = scene.entities ?? [];
@@ -840,14 +894,119 @@ export function cookScene(scenePathRaw, options = {}) {
     sceneDir: dirname(absScenePath),
   });
 
-  return {
+  const baseResult = {
     ...summary,
     scenePath: resolveCanonicalPath(absScenePath),
   };
+
+  const bundleRequested = Boolean(options.bundle) || typeof options.bundleOut === 'string';
+  if (!bundleRequested) {
+    return baseResult;
+  }
+
+  const outRaw =
+    typeof options.bundle === 'string' && options.bundle.trim().length > 0
+      ? options.bundle
+      : typeof options.bundleOut === 'string' && options.bundleOut.trim().length > 0
+        ? options.bundleOut
+        : deriveDefaultBundleOutPath(absScenePath);
+  if (CONTROL_CHAR_RE.test(outRaw)) {
+    throw new Error('Refusing --bundle output path containing NUL or ASCII control characters.');
+  }
+  if (outRaw.startsWith('-')) {
+    throw new Error(`Refusing --bundle output path starting with '-': ${outRaw}`);
+  }
+  const absOutPath = resolve(cwd, outRaw);
+  const cookSceneBundleFile = getBundleCookerSync();
+  const bundleResult = cookSceneBundleFile(absScenePath, absOutPath, { rootDir });
+  return {
+    ...baseResult,
+    bundle: bundleResult,
+  };
+}
+
+export function cookBundle(scenePathRaw, outPathOrOptions, maybeOptions) {
+  let outPathRaw;
+  let options;
+  if (typeof outPathOrOptions === 'string') {
+    outPathRaw = outPathOrOptions;
+    options = maybeOptions ?? {};
+  } else {
+    options = outPathOrOptions ?? {};
+    outPathRaw = options.out ?? options.outPath;
+  }
+
+  if (typeof scenePathRaw !== 'string' || scenePathRaw.trim().length === 0) {
+    throw new Error('Missing required scene file path (<path/to/scene.gscene.json>).');
+  }
+  if (CONTROL_CHAR_RE.test(scenePathRaw)) {
+    throw new Error('Refusing scene path containing NUL or ASCII control characters.');
+  }
+  if (scenePathRaw.startsWith('-')) {
+    throw new Error(`Refusing scene path starting with '-': ${scenePathRaw}`);
+  }
+
+  const cwd = resolve(options.cwd ?? process.cwd());
+  const absScenePath = resolve(cwd, scenePathRaw);
+  const rootDir = options.root ? resolve(cwd, options.root) : dirname(absScenePath);
+
+  if (options.root) {
+    if (CONTROL_CHAR_RE.test(options.root)) {
+      throw new Error('Invalid --root directory path.');
+    }
+    if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) {
+      throw new Error(`--root directory not found: '${rootDir}'.`);
+    }
+    if (!isPathWithinRoot(absScenePath, rootDir)) {
+      throw new Error(
+        `Refusing scene manifest outside --root boundary (${resolveCanonicalPath(rootDir)}): ${absScenePath}`,
+      );
+    }
+  }
+
+  if (!existsSync(absScenePath) || !statSync(absScenePath).isFile()) {
+    throw new Error(`Scene manifest file not found: '${absScenePath}'.`);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(absScenePath, 'utf8'));
+  } catch (err) {
+    throw new Error(
+      `Failed to parse scene JSON '${absScenePath}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (isPlainObject(parsed) && parsed.dim !== undefined) {
+    validateSceneManifest(parsed, {
+      rootDir,
+      sceneDir: dirname(absScenePath),
+    });
+  }
+
+  const effectiveOut = outPathRaw ?? deriveDefaultBundleOutPath(absScenePath);
+  if (typeof effectiveOut !== 'string' || effectiveOut.trim().length === 0) {
+    throw new Error('Invalid --out bundle output path.');
+  }
+  if (CONTROL_CHAR_RE.test(effectiveOut)) {
+    throw new Error('Refusing output path containing NUL or ASCII control characters.');
+  }
+  if (effectiveOut.startsWith('-')) {
+    throw new Error(`Refusing output path starting with '-': ${effectiveOut}`);
+  }
+
+  const absOutPath = resolve(cwd, effectiveOut);
+  const cookSceneBundleFile = getBundleCookerSync();
+  return cookSceneBundleFile(absScenePath, absOutPath, {
+    rootDir,
+    checkOnly: Boolean(options.check),
+  });
 }
 
 function parseCookSceneArgs(args) {
   let root;
+  let bundle = false;
+  let bundleOut;
   let json = false;
   let quiet = false;
   let help = false;
@@ -888,13 +1047,100 @@ function parseCookSceneArgs(args) {
       root = val;
       continue;
     }
+    if (flag === '--bundle') {
+      bundle = true;
+      if (inlineVal !== undefined) {
+        if (!inlineVal || CONTROL_CHAR_RE.test(inlineVal)) {
+          throw new Error('Missing or invalid output path for --bundle=.');
+        }
+        bundleOut = inlineVal;
+      } else {
+        const next = args[i + 1];
+        const looksLikeInputScene = typeof next === 'string' && /\.gscene\.json$/i.test(next);
+        const looksLikeOutBundle = typeof next === 'string' && /\.gscnb$/i.test(next);
+        if (
+          next !== undefined &&
+          !next.startsWith('-') &&
+          (looksLikeOutBundle || (!looksLikeInputScene && positionals.length >= 1))
+        ) {
+          bundleOut = next;
+          i += 1;
+        }
+      }
+      continue;
+    }
     if (raw.startsWith('-')) {
       throw new Error(`Unknown flag '${raw}' for 'gerry cook scene'.`);
     }
     positionals.push(raw);
   }
 
-  return { root, json, quiet, help, positionals };
+  return { root, bundle, bundleOut, json, quiet, help, positionals };
+}
+
+function parseCookBundleArgs(args) {
+  let root;
+  let out;
+  let check = false;
+  let json = false;
+  let quiet = false;
+  let help = false;
+  const positionals = [];
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const raw = args[i];
+    if (!afterDoubleDash && raw === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (afterDoubleDash) {
+      positionals.push(raw);
+      continue;
+    }
+    if (raw === '--help' || raw === '-h') {
+      help = true;
+      continue;
+    }
+    if (raw === '--json') {
+      json = true;
+      continue;
+    }
+    if (raw === '--quiet' || raw === '-q') {
+      quiet = true;
+      continue;
+    }
+    if (raw === '--check') {
+      check = true;
+      continue;
+    }
+
+    const eqIdx = raw.indexOf('=');
+    const flag = eqIdx > 0 && raw.startsWith('--') ? raw.slice(0, eqIdx) : raw;
+    const inlineVal = eqIdx > 0 && argValueStartsWith(raw) ? raw.slice(eqIdx + 1) : undefined;
+    if (flag === '--root') {
+      const val = inlineVal !== undefined ? inlineVal : args[++i];
+      if (!val || val.startsWith('-')) {
+        throw new Error('Missing or invalid directory path for --root.');
+      }
+      root = val;
+      continue;
+    }
+    if (flag === '--out') {
+      const val = inlineVal !== undefined ? inlineVal : args[++i];
+      if (!val || val.startsWith('-')) {
+        throw new Error('Missing or invalid output path for --out.');
+      }
+      out = val;
+      continue;
+    }
+    if (raw.startsWith('-')) {
+      throw new Error(`Unknown flag '${raw}' for 'gerry cook bundle'.`);
+    }
+    positionals.push(raw);
+  }
+
+  return { root, out, check, json, quiet, help, positionals };
 }
 
 function argValueStartsWith(raw) {
@@ -906,7 +1152,8 @@ export async function runCookCommand(argv, options = {}) {
   if (!sub || sub === '--help' || sub === '-h') {
     if (!options.quiet) {
       console.log(`Usage:
-  gerry cook scene <path/to/scene.gscene.json> [--root <dir>] [--json]
+  gerry cook scene <path/to/scene.gscene.json> [--root <dir>] [--bundle [<out.gscnb>]] [--json]
+  gerry cook bundle <path/to/scene.gscene.json> [--out <out.gscnb>] [--root <dir>] [--check] [--json]
   gerry cook collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--check] [--root <dir>]
   gerry cook vat <in.glb> <outDir>/<name> --clips <spec> [options]
   gerry cook mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--check] [--root <dir>]`);
@@ -916,7 +1163,7 @@ export async function runCookCommand(argv, options = {}) {
 
   if (!COOK_SUBCOMMANDS.has(sub)) {
     throw new Error(
-      `Unknown 'gerry cook' target '${sub}'. Expected collision|vat|mesh|scene.`,
+      `Unknown 'gerry cook' target '${sub}'. Expected collision|vat|mesh|scene|bundle.`,
     );
   }
 
@@ -924,7 +1171,9 @@ export async function runCookCommand(argv, options = {}) {
     const parsed = parseCookSceneArgs(rest);
     if (parsed.help) {
       if (!options.quiet) {
-        console.log('Usage: gerry cook scene <path/to/scene.gscene.json> [--root <dir>] [--json]');
+        console.log(
+          'Usage: gerry cook scene <path/to/scene.gscene.json> [--root <dir>] [--bundle [<out.gscnb>]] [--json]',
+        );
       }
       return EXIT_OK;
     }
@@ -936,12 +1185,70 @@ export async function runCookCommand(argv, options = {}) {
     const summary = cookScene(parsed.positionals[0], {
       cwd: options.cwd,
       root: parsed.root,
+      bundle: parsed.bundleOut ?? parsed.bundle,
     });
     if (parsed.json || options.json) {
       console.log(JSON.stringify(summary, null, 2));
     } else if (!parsed.quiet && !options.quiet) {
+      const bundleInfo = summary.bundle
+        ? `, bundle='${summary.bundle.outPath}' (${summary.bundle.entryCount} entries, ${summary.bundle.totalBytes} B)`
+        : '';
       console.log(
-        `[gerry] Validated scene '${summary.scenePath}' (dim=${summary.dim}, entities=${summary.entityCount}, assets=${summary.assetCount}, gcol=${summary.gcolFiles.length}, vat=${summary.vatFiles.length}).`,
+        `[gerry] Validated scene '${summary.scenePath}' (dim=${summary.dim}, entities=${summary.entityCount}, assets=${summary.assetCount}, gcol=${summary.gcolFiles.length}, vat=${summary.vatFiles.length}${bundleInfo}).`,
+      );
+    }
+    return EXIT_OK;
+  }
+
+  if (sub === 'bundle') {
+    const parsed = parseCookBundleArgs(rest);
+    if (parsed.help) {
+      if (!options.quiet) {
+        console.log(
+          'Usage: gerry cook bundle <path/to/scene.gscene.json> [--out <out.gscnb>] [--root <dir>] [--check] [--json]',
+        );
+      }
+      return EXIT_OK;
+    }
+    if (parsed.positionals.length !== 1 && !(parsed.positionals.length === 2 && !parsed.out)) {
+      throw new Error(
+        `'gerry cook bundle' expects <scene.gscene.json> [--out <out.gscnb>], got ${parsed.positionals.length} positional args.`,
+      );
+    }
+    const inScene = parsed.positionals[0];
+    const outPath = parsed.out ?? parsed.positionals[1];
+    let cookSceneBundleFn;
+    if (options.cookerPath || options.projectRoot) {
+      const modPath = resolveBundleCookerPath(options);
+      const loaded = await import(pathToFileURL(modPath).href);
+      cookSceneBundleFn = loaded.cookSceneBundleFile;
+    } else {
+      cookSceneBundleFn = null;
+    }
+
+    let summary;
+    if (cookSceneBundleFn) {
+      const cwd = resolve(options.cwd ?? process.cwd());
+      const absScene = resolve(cwd, inScene);
+      const rootDir = parsed.root ? resolve(cwd, parsed.root) : dirname(absScene);
+      const absOut = resolve(cwd, outPath ?? deriveDefaultBundleOutPath(absScene));
+      summary = cookSceneBundleFn(absScene, absOut, {
+        rootDir,
+        checkOnly: parsed.check,
+      });
+    } else {
+      summary = cookBundle(inScene, outPath, {
+        cwd: options.cwd,
+        root: parsed.root,
+        check: parsed.check,
+      });
+    }
+
+    if (parsed.json || options.json) {
+      console.log(JSON.stringify(summary, null, 2));
+    } else if (!parsed.quiet && !options.quiet) {
+      console.log(
+        `[gerry] Packed .gscnb '${summary.outPath}' (${summary.entryCount} entries, ${summary.assetCount} assets, ${summary.deduplicatedRefs} deduplicated, ${summary.totalBytes} B, fnv1a64=0x${summary.fnv1a64Hex}).`,
       );
     }
     return EXIT_OK;

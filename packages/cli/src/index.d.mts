@@ -161,11 +161,21 @@ export function upgradeProject(options?: WasmOptions & {
   readonly noFetch?: boolean;
   readonly dryRun?: boolean;
 }): Promise<Record<string, unknown>>;
+export interface DistBundleEntryMetric {
+  readonly file: string;
+  readonly bytes: number;
+  readonly percent: number;
+}
+
 export interface DoctorCheckResult {
   readonly name: string;
   readonly status: 'pass' | 'warn' | 'fail';
   readonly detail: string;
-  readonly data?: Record<string, unknown>;
+  readonly data?: Record<string, unknown> & {
+    readonly totalEntryBytes?: number;
+    readonly maxEntryBytes?: number;
+    readonly entries?: readonly DistBundleEntryMetric[];
+  };
 }
 export function resolveExpectedAbiForRole(
   role: string,
@@ -189,6 +199,36 @@ export function runDoctor(options?: WasmOptions & {
   readonly lockPath: string | null;
   readonly checks: readonly DoctorCheckResult[];
 }>;
+export interface SceneBundleCookSummary {
+  readonly schema: string;
+  readonly magic: string;
+  readonly version: number;
+  readonly flags: number;
+  readonly entryCount: number;
+  readonly headerBytes: number;
+  readonly tocBytes: number;
+  readonly totalBytes: number;
+  readonly fnv1a64Hex: string;
+  readonly manifestPath: string | null;
+  readonly outPath: string;
+  readonly scenePath: string;
+  readonly rootDir: string;
+  readonly assetCount: number;
+  readonly totalRefsSeen: number;
+  readonly deduplicatedRefs: number;
+  readonly wroteFile: boolean;
+  readonly entries: ReadonlyArray<{
+    readonly path: string;
+    readonly role: string;
+    readonly roleCode: number;
+    readonly entryFlags: number;
+    readonly dataOffset: number;
+    readonly dataBytes: number;
+    readonly aligned16: boolean;
+    readonly fnv1a32Hex: string;
+  }>;
+}
+
 export interface SceneValidationSummary {
   readonly status: 'ok';
   readonly schema: 'gerry.scene/1';
@@ -201,6 +241,7 @@ export interface SceneValidationSummary {
   readonly audioEmitterCount: number;
   readonly gcolFiles: readonly string[];
   readonly vatFiles: readonly string[];
+  readonly bundle?: SceneBundleCookSummary;
 }
 export function resolveAssetCookerPath(options?: {
   readonly cookerPath?: string;
@@ -222,8 +263,30 @@ export function validateSceneManifest(
 ): SceneValidationSummary;
 export function cookScene(
   scenePath: string,
-  options?: { readonly cwd?: string; readonly root?: string },
+  options?: {
+    readonly cwd?: string;
+    readonly root?: string;
+    readonly bundle?: boolean | string;
+    readonly bundleOut?: string;
+  },
 ): SceneValidationSummary;
+export function cookBundle(
+  scenePath: string,
+  outPath?: string | {
+    readonly cwd?: string;
+    readonly root?: string;
+    readonly out?: string;
+    readonly outPath?: string;
+    readonly check?: boolean;
+  },
+  options?: {
+    readonly cwd?: string;
+    readonly root?: string;
+    readonly out?: string;
+    readonly outPath?: string;
+    readonly check?: boolean;
+  },
+): SceneBundleCookSummary;
 export function runCookCommand(
   argv: readonly string[],
   options?: {
@@ -235,4 +298,27 @@ export function runCookCommand(
     readonly spawnSync?: (...args: any[]) => unknown;
   },
 ): Promise<number>;
+export interface ParsedCliArgs {
+  readonly positionals: readonly string[];
+  readonly lockPath: string | undefined;
+  readonly cacheDir: string | undefined;
+  readonly mirror: string | undefined;
+  readonly bundlePath: string | undefined;
+  readonly maxEntryBytes: number | undefined;
+  readonly url: string | undefined;
+  readonly to: string | undefined;
+  readonly manifestPath: string | undefined;
+  readonly attestation: boolean;
+  readonly allowUnattested: boolean;
+  readonly offline: boolean;
+  readonly strict: boolean;
+  readonly force: boolean;
+  readonly noFetch: boolean;
+  readonly dryRun: boolean;
+  readonly json: boolean;
+  readonly quiet: boolean;
+  readonly help: boolean;
+  readonly version: boolean;
+}
+export function parseCliArgs(argv: readonly string[]): ParsedCliArgs;
 export function runCli(argv: readonly string[], deps?: Record<string, unknown>): Promise<number>;

@@ -426,7 +426,7 @@ export async function stageCliCooker(repoRoot, cliPkgDir, rolldown) {
       copyFileSync(srcFile, resolve(dstCookerDir, fileName));
     }
   }
-  for (const subDir of ['gcol', 'gltf', 'vat']) {
+  for (const subDir of ['bundle', 'gcol', 'gltf', 'vat']) {
     const srcSub = resolve(srcCookerDir, subDir);
     if (existsSync(srcSub)) {
       copyCookerTree(srcSub, resolve(dstCookerDir, subDir));

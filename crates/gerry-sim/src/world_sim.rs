@@ -1669,7 +1669,11 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         let mut nav_active = false;
         let mut ai_has_agents = false;
         if !self.is_slice_active() {
-            let focus_2d = [self.camera.curr_pos.x, self.camera.curr_pos.z];
+            let focus_2d = if self.physics.static_scene().ground_axes()[1] == 1 {
+                [self.camera.curr_pos.x, self.camera.curr_pos.y]
+            } else {
+                [self.camera.curr_pos.x, self.camera.curr_pos.z]
+            };
             let (slice_cells, max_near, k_cand) = if let Some(ai) = self.ai.as_ref() {
                 (
                     ai.budget.nav_slice_cells,

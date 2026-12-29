@@ -1393,7 +1393,13 @@ mod runtime {
         unsafe {
             let focus = (*WORLD_SIM.0.get())
                 .as_ref()
-                .map(|s| [s.camera.curr_pos.x, s.camera.curr_pos.z])
+                .map(|s| {
+                    if s.physics.static_scene().ground_axes()[1] == 1 {
+                        [s.camera.curr_pos.x, s.camera.curr_pos.y]
+                    } else {
+                        [s.camera.curr_pos.x, s.camera.curr_pos.z]
+                    }
+                })
                 .unwrap_or([0.0, 0.0]);
             let cmd = NavCommand::SetAvoidance {
                 enabled: flags != 0 && max_agents != 0,

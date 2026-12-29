@@ -1,3 +1,5 @@
+import type { CookSceneBundleResult } from './bundle/cook-bundle.mjs';
+
 export type CookerCommand =
   | 'help'
   | 'self-test'
@@ -8,6 +10,7 @@ export type CookerCommand =
   | 'cook-collision'
   | 'cook-vat'
   | 'inspect-vat'
+  | 'cook-bundle'
   | null;
 
 export interface ParsedCookerArgs {
@@ -38,6 +41,7 @@ export interface ParsedCookerArgs {
   forceLoop?: boolean | undefined;
   jsonOnly?: boolean | undefined;
   lods?: string | undefined;
+  out?: string | undefined;
 }
 
 export interface Ktx2InspectionResult {
@@ -73,6 +77,15 @@ export interface VatSelfTestSummary {
   maxRoundtripErrorMm: number;
 }
 
+export interface BundleSelfTestSummary {
+  status: 'ok';
+  schema: string;
+  entryCount: number;
+  deduplicatedRefs: number;
+  totalBytes: number;
+  fnv1a64Hex: string;
+}
+
 export interface MeshoptSelfTestSummary {
   status: 'ok';
   vertices: number;
@@ -84,6 +97,7 @@ export interface MeshoptSelfTestSummary {
   compressionRatio: number;
   gcol: GcolSelfTestSummary;
   vat: VatSelfTestSummary;
+  bundle: BundleSelfTestSummary;
 }
 
 export interface CookKtx2Options {
@@ -269,5 +283,15 @@ export function inspectVatCli(
   vatJsonRaw: string,
   options?: { root?: string },
 ): Promise<InspectVatResult>;
+export interface CookBundleCliOptions {
+  root?: string;
+  check?: boolean;
+}
+
+export function cookBundleCli(
+  inFileRaw: string,
+  outFileRaw: string,
+  options?: CookBundleCliOptions,
+): Promise<CookSceneBundleResult>;
 export function parseCliArgs(argv: string[]): ParsedCookerArgs;
 export function main(argv?: string[]): Promise<void>;

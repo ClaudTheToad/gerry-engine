@@ -423,7 +423,13 @@ function collectEagerStartupRoots(distDir) {
 
 export function inspectDistBundle(bundleDir, options = {}) {
   const projectRoot = resolve(options.projectRoot ?? process.cwd());
-  const maxEntryBytes = options.maxEntryBytes ?? MODE_A_ENTRY_MAX_BYTES;
+  const rawMaxBytes = options.maxEntryBytes;
+  const maxEntryBytes = rawMaxBytes === undefined ? MODE_A_ENTRY_MAX_BYTES : rawMaxBytes;
+  if (!Number.isInteger(maxEntryBytes) || maxEntryBytes <= 0) {
+    throw new Error(
+      `Invalid --max-entry-bytes '${String(maxEntryBytes)}'. Expected a positive integer byte limit.`,
+    );
+  }
   const absDist = resolve(projectRoot, bundleDir);
 
   if (!existsSync(absDist) || !statSync(absDist).isDirectory()) {
@@ -491,24 +497,46 @@ export function inspectDistBundle(bundleDir, options = {}) {
     }
   }
 
-  const entryLabel = eagerMetrics.map((e) => `${e.file} (${e.bytes} B)`).join(', ');
+  const sortedMetrics = [...eagerMetrics]
+    .sort((a, b) => {
+      if (b.bytes !== a.bytes) return b.bytes - a.bytes;
+      return a.file < b.file ? -1 : a.file > b.file ? 1 : 0;
+    })
+    .map((m) => ({
+      file: m.file,
+      bytes: m.bytes,
+      percent: totalEagerBytes > 0 ? Number(((m.bytes / totalEagerBytes) * 100).toFixed(1)) : 0,
+    }));
+
+  const entryLabel = sortedMetrics
+    .map((e) => `${e.file} (${e.bytes} B, ${e.percent.toFixed(1)}%)`)
+    .join(', ');
   const sizeOk = totalEagerBytes <= maxEntryBytes;
   const threeOk = threeViolations.length === 0;
+  const limitLabel =
+    maxEntryBytes === MODE_A_ENTRY_MAX_BYTES
+      ? `${maxEntryBytes} B / 160 KiB`
+      : `${maxEntryBytes} B (${(maxEntryBytes / 1024).toFixed(1)} KiB)`;
 
   return [
     {
       name: 'bundle-entry-size',
       status: sizeOk ? 'pass' : 'fail',
       detail: sizeOk
-        ? `Mode A eager startup JS [${entryLabel}] totals ${totalEagerBytes} B (<= ${maxEntryBytes} B / 160 KiB limit).`
-        : `Mode A eager startup JS [${entryLabel}] totals ${totalEagerBytes} B, exceeding ${maxEntryBytes} B (160 KiB) limit.`,
-      data: { distDir: absDist, totalEntryBytes: totalEagerBytes, maxEntryBytes, entries: eagerMetrics },
+        ? `Mode A eager startup JS [${entryLabel}] totals ${totalEagerBytes} B (<= ${limitLabel} limit).`
+        : `Mode A eager startup JS [${entryLabel}] totals ${totalEagerBytes} B, exceeding ${limitLabel} limit.`,
+      data: {
+        distDir: absDist,
+        totalEntryBytes: totalEagerBytes,
+        maxEntryBytes,
+        entries: sortedMetrics,
+      },
     },
     {
       name: 'bundle-no-three',
       status: threeOk ? 'pass' : 'fail',
       detail: threeOk
-        ? `Mode A eager startup JS (${eagerMetrics.map((e) => e.file).join(', ')}) has zero Three.js references.`
+        ? `Mode A eager startup JS (${sortedMetrics.map((e) => e.file).join(', ')}) has zero Three.js references.`
         : `Mode A eager startup JS leaked Three.js references: ${threeViolations.join('; ')}.`,
       data: { distDir: absDist, violations: threeViolations },
     },

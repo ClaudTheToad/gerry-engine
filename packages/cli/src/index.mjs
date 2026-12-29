@@ -1,6 +1,7 @@
 import { EXIT_ERROR, EXIT_INTEGRITY_MISMATCH, EXIT_OFFLINE, EXIT_OK } from './constants.mjs';
 import {
   buildCookerArgs,
+  cookBundle,
   cookScene,
   resolveAssetCookerPath,
   runCookCommand,
@@ -52,6 +53,7 @@ export {
   buildCookerArgs,
   buildGhAttestationArgs,
   buildLockFromManifest,
+  cookBundle,
   cookScene,
   copyVerifiedMirrorFile,
   downloadVerifiedFile,
@@ -90,16 +92,18 @@ Usage:
   gerry wasm fetch [options]       Force re-download and SHA-256 verification of pinned Wasm binaries
   gerry wasm verify [options]      Verify local Wasm SHA-256 hashes (and Sigstore attestation with --attestation)
   gerry wasm status [options]      Show gerry.lock.json, cache dir, mirror/offline env, and file checksums
-  gerry cook scene <scene.gscene.json> [--root <dir>] [--json]  Validate gerry.scene/1 manifest & assets
+  gerry cook scene <scene.gscene.json> [--root <dir>] [--bundle [<out.gscnb>]] [--json]  Validate (and optionally pack) gerry.scene/1
+  gerry cook bundle <scene.gscene.json> [--out <out.gscnb>] [--root <dir>] [--json]     Pack gerry.scene/1 + assets into .gscnb
   gerry cook <collision|vat|mesh> <in> <out> [options]          Run offline asset cooker pipeline
   gerry upgrade [--to <X.Y.Z>]     Upgrade @gerry-engine/* pins and gerry.lock.json in lockstep
-  gerry doctor [--url <http://...>] [--bundle <distDir>]        Check Node, headers, lock, ABI & Mode A bundle
+  gerry doctor [--url <http://...>] [--bundle <distDir>] [--max-entry-bytes <N>]  Check Node, headers, lock, ABI & Mode A bundle
 
 Options:
   --lock <path>           Path to gerry.lock.json
   --cache-dir <dir>       Override Wasm cache directory
   --mirror <url|dir>      Override GERRY_WASM_MIRROR
   --bundle <path|dir>     Sigstore bundle (.sigstore.json) for 'wasm', or dist dir for 'doctor'
+  --max-entry-bytes <N>   Override Mode A eager startup JS byte budget (default 163840) for 'doctor --bundle'
   --attestation           Require Sigstore provenance verification via gh attestation verify
   --allow-unattested      Skip mandatory attestation in strict/CI mode
   --offline               Forbid network requests (equivalent to GERRY_OFFLINE=1)
@@ -127,6 +131,7 @@ export function parseCliArgs(argv) {
     cacheDir: undefined,
     mirror: undefined,
     bundlePath: undefined,
+    maxEntryBytes: undefined,
     url: undefined,
     to: undefined,
     manifestPath: undefined,
@@ -205,7 +210,14 @@ export function parseCliArgs(argv) {
     else if (flag === '--cache-dir') assign('cacheDir');
     else if (flag === '--mirror') assign('mirror');
     else if (flag === '--bundle') assign('bundlePath');
-    else if (flag === '--url') assign('url');
+    else if (flag === '--max-entry-bytes') {
+      const { val, consumedNext } = readOptionValue(argv, i, flag, inlineValue);
+      if (!/^[1-9]\d*$/.test(val)) {
+        throw new Error(`Invalid integer value for --max-entry-bytes: '${val}'. Expected positive integer.`);
+      }
+      opts.maxEntryBytes = Number(val);
+      if (consumedNext) i++;
+    } else if (flag === '--url') assign('url');
     else if (flag === '--to') assign('to');
     else if (flag === '--manifest') assign('manifestPath');
     else if (raw.startsWith('-')) {
@@ -321,12 +333,19 @@ export async function runCli(argv, deps = {}) {
         ...ctxOpts,
         url: opts.url,
         bundleDir: opts.bundlePath,
+        maxEntryBytes: opts.maxEntryBytes,
       });
       if (opts.json) {
         console.log(JSON.stringify(res, null, 2));
       } else {
         for (const c of res.checks) {
           console.log(`[${c.status.toUpperCase()}] ${c.name}: ${c.detail}`);
+          if (c.name === 'bundle-entry-size' && Array.isArray(c.data?.entries) && c.data.entries.length > 0) {
+            console.log(`  Top eager chunks (${c.data.totalEntryBytes} B / ${c.data.maxEntryBytes} B):`);
+            for (const entry of c.data.entries.slice(0, 15)) {
+              console.log(`    - ${entry.file}: ${entry.bytes} B (${Number(entry.percent).toFixed(1)}%)`);
+            }
+          }
         }
       }
       return res.ok ? EXIT_OK : EXIT_ERROR;
