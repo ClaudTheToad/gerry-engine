@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   LightingNode,
+  NodeMaterial,
   StorageBufferAttribute,
   type ComputeNode,
   type MeshStandardNodeMaterial,
@@ -27,6 +28,7 @@ import {
   ivec2,
   length,
   log,
+  mat4,
   materialColor,
   materialMetalness,
   materialNormal,
@@ -35,6 +37,7 @@ import {
   min,
   mix,
   normalViewGeometry,
+  normalWorld,
   normalize,
   positionView,
   positionWorld,
@@ -43,7 +46,9 @@ import {
   shiftLeft,
   shiftRight,
   smoothstep,
+  step,
   storage,
+  struct,
   texture,
   textureLoad,
   uint,
@@ -54,10 +59,16 @@ import {
   vec3,
   vec4,
 } from 'three/tsl';
-import type { QualityPreset } from './types.js';
+import type { QualityPreset, ShadowAtlasRect, ShadowAtlasResolution } from './types.js';
 
 export const CLUSTER_MAX_LIGHTS = 256 as const;
 export const CLUSTER_MAX_DECALS = 256 as const;
+export const CLUSTER_MAX_SHADOWED_LIGHTS = 16 as const;
+export const SHADOW_ATLAS_SIZE = 2048 as const;
+export const CLUSTER_SHADOW_MATRIX_VEC4_STRIDE = 4 as const;
+export const CLUSTER_SHADOW_MATRIX_BUFFER_BYTES =
+  CLUSTER_MAX_SHADOWED_LIGHTS * CLUSTER_SHADOW_MATRIX_VEC4_STRIDE * 16; // 1,024 B
+export const CLUSTER_SHADOW_RECT_BUFFER_BYTES = CLUSTER_MAX_SHADOWED_LIGHTS * 16; // 256 B
 export const CLUSTER_Z_BINS = 256 as const;
 export const CLUSTER_Z_NEAR = 0.1 as const;
 export const CLUSTER_Z_MAX = 120.0 as const;
@@ -104,6 +115,115 @@ export interface DynamicLightDesc {
   readonly penumbra?: number;
   readonly innerCos?: number;
   readonly outerCos?: number;
+  readonly castShadow?: boolean;
+  readonly shadowResolution?: ShadowAtlasResolution;
+  /** LightShadow-compatible depth bias (default `-0.0005`). */
+  readonly shadowBias?: number;
+  /** World-space normal offset bias in meters (default `0.02`). */
+  readonly shadowNormalBias?: number;
+}
+
+export interface ShadowAtlasAllocRequest {
+  readonly lightIndex: number;
+  readonly resolution?: ShadowAtlasResolution;
+}
+
+const SHADOW_ATLAS_CELL_SIZE = 256 as const;
+
+const DecalEvalStruct = struct(
+  {
+    albedoRgbAlpha: 'vec4',
+    roughMetalWeight: 'vec3',
+    worldGradXyz: 'vec3',
+  },
+  'ClusteredDecalEval',
+);
+
+function normalizeShadowResolution(
+  res: number | undefined,
+  maxRes: number,
+): ShadowAtlasResolution {
+  const raw = res === 256 || res === 512 || res === 1024 ? res : 512;
+  const clamped = Math.min(raw, maxRes);
+  if (clamped >= 1024) return 1024;
+  if (clamped >= 512) return 512;
+  return 256;
+}
+
+/**
+ * Packs up to `maxSlots` (`<= 16`) shadow tile requests (`256 | 512 | 1024`) into aligned,
+ * strictly non-overlapping `[u0, v0, uvScale]` tiles inside a `2048×2048` shadow atlas.
+ */
+export function allocateShadowAtlasRects(
+  requests: readonly ShadowAtlasAllocRequest[],
+  atlasSize: number = SHADOW_ATLAS_SIZE,
+  maxSlots: number = CLUSTER_MAX_SHADOWED_LIGHTS,
+): ShadowAtlasRect[] {
+  if (requests.length === 0 || maxSlots <= 0) return [];
+  const safeAtlas = Math.max(SHADOW_ATLAS_CELL_SIZE, Math.floor(atlasSize));
+  const gridDim = Math.max(1, Math.floor(safeAtlas / SHADOW_ATLAS_CELL_SIZE));
+  const occupied = new Uint8Array(gridDim * gridDim);
+
+  const sorted = requests.map((req) => ({
+    lightIndex: req.lightIndex,
+    resolution: normalizeShadowResolution(req.resolution, safeAtlas),
+  }));
+  sorted.sort((a, b) => b.resolution - a.resolution || a.lightIndex - b.lightIndex);
+
+  const allocated: ShadowAtlasRect[] = [];
+  for (let i = 0; i < sorted.length && allocated.length < maxSlots; i++) {
+    const req = sorted[i]!;
+    let placed = false;
+
+    for (
+      let res: number = req.resolution;
+      res >= SHADOW_ATLAS_CELL_SIZE && !placed;
+      res = res >>> 1
+    ) {
+      const cellsSpan = Math.max(1, Math.floor(res / SHADOW_ATLAS_CELL_SIZE));
+      if (cellsSpan > gridDim) continue;
+
+      for (let cy = 0; cy <= gridDim - cellsSpan && !placed; cy += cellsSpan) {
+        for (let cx = 0; cx <= gridDim - cellsSpan && !placed; cx += cellsSpan) {
+          let free = true;
+          for (let dy = 0; dy < cellsSpan && free; dy++) {
+            const rowBase = (cy + dy) * gridDim + cx;
+            for (let dx = 0; dx < cellsSpan; dx++) {
+              if (occupied[rowBase + dx] !== 0) {
+                free = false;
+                break;
+              }
+            }
+          }
+          if (!free) continue;
+
+          for (let dy = 0; dy < cellsSpan; dy++) {
+            const rowBase = (cy + dy) * gridDim + cx;
+            for (let dx = 0; dx < cellsSpan; dx++) {
+              occupied[rowBase + dx] = 1;
+            }
+          }
+
+          const px = cx * SHADOW_ATLAS_CELL_SIZE;
+          const py = cy * SHADOW_ATLAS_CELL_SIZE;
+          const actualRes = (cellsSpan * SHADOW_ATLAS_CELL_SIZE) as ShadowAtlasResolution;
+          allocated.push({
+            lightIndex: req.lightIndex,
+            slot: allocated.length,
+            resolution: actualRes,
+            px,
+            py,
+            u0: px / safeAtlas,
+            v0: py / safeAtlas,
+            uvScale: actualRes / safeAtlas,
+          });
+          placed = true;
+        }
+      }
+    }
+  }
+
+  return allocated;
 }
 
 export interface ProjectedDecalDesc {
@@ -485,6 +605,18 @@ interface InternalSortableLight {
   dvy: number;
   dvz: number;
   packedCos: number;
+  wx: number;
+  wy: number;
+  wz: number;
+  wdx: number;
+  wdy: number;
+  wdz: number;
+  fovDeg: number;
+  castShadow: boolean;
+  shadowResolution: ShadowAtlasResolution;
+  shadowBias: number;
+  shadowNormalBias: number;
+  shadowSlot1Based: number;
 }
 
 interface InternalSortableDecal {
@@ -606,6 +738,76 @@ class ClusteredLightingNode extends LightingNode {
                         float(1.0),
                       );
                       atten.mulAssign(spot.mul(spot));
+
+                      // 1-based local shadow slot encoded in bits [1..5] of w1.w (`1 | (slot1 << 1)`)
+                      const metaInt = uint(w1.w.add(float(0.5)));
+                      const shadowSlot1 = metaInt.shiftRight(uint(1)).toConst();
+                      If(shadowSlot1.greaterThan(uint(0)), () => {
+                        const shadowSlot = (
+                          min as unknown as (a: Node<'uint'>, b: Node<'uint'>) => Node<'uint'>
+                        )(shadowSlot1.sub(uint(1)), uint(CLUSTER_MAX_SHADOWED_LIGHTS - 1));
+                        const rect = sys.tslFetchShadowRect(shadowSlot);
+                        const shadowMat = sys.tslFetchShadowMatrix(shadowSlot);
+                        const nBias = sys.tslFetchShadowNormalBias(shadowSlot);
+                        const biasedWorldPos = positionWorld.add(normalWorld.mul(nBias));
+                        const clipPos = shadowMat.mul(vec4(biasedWorldPos, float(1.0))).toConst();
+
+                        If(clipPos.w.greaterThan(float(1e-4)), () => {
+                          const ndc = clipPos.xyz.div(clipPos.w).toConst();
+                          const localU = ndc.x.mul(0.5).add(0.5).toConst();
+                          const localV = float(0.5).sub(ndc.y.mul(0.5)).toConst();
+                          const inBounds = localU
+                            .greaterThanEqual(float(0.0))
+                            .and(localU.lessThanEqual(float(1.0)))
+                            .and(localV.greaterThanEqual(float(0.0)))
+                            .and(localV.lessThanEqual(float(1.0)))
+                            .and(ndc.z.greaterThanEqual(float(0.0)))
+                            .and(ndc.z.lessThanEqual(float(1.0)));
+
+                          If(inBounds, () => {
+                            const isReversed = sys.tslIsReversedDepth();
+                            const refZ = select(
+                              isReversed,
+                              ndc.z.sub(rect.w),
+                              ndc.z.add(rect.w),
+                            ).toConst();
+                            const halfTexel = float(0.5 / SHADOW_ATLAS_SIZE);
+                            const atlasMin = rect.xy.add(vec2(halfTexel, halfTexel)).toConst();
+                            const atlasMax = rect.xy
+                              .add(vec2(rect.z, rect.z))
+                              .sub(vec2(halfTexel, halfTexel))
+                              .toConst();
+                            const baseUv = rect.xy
+                              .add(vec2(localU, localV).mul(rect.z))
+                              .toConst();
+
+                            const pcfTap = (ox: number, oy: number): Node<'float'> => {
+                              const tapUv = clamp(
+                                baseUv.add(
+                                  vec2(ox / SHADOW_ATLAS_SIZE, oy / SHADOW_ATLAS_SIZE),
+                                ),
+                                atlasMin,
+                                atlasMax,
+                              );
+                              const sampledDepth = sys.shadowAtlasDepthNode
+                                .sample(tapUv)
+                                .level(float(0)) as unknown as Node<'float'>;
+                              return select(
+                                isReversed,
+                                step(sampledDepth, refZ),
+                                step(refZ, sampledDepth),
+                              );
+                            };
+
+                            const pcfShadow = pcfTap(-0.5, -0.5)
+                              .add(pcfTap(0.5, -0.5))
+                              .add(pcfTap(-0.5, 0.5))
+                              .add(pcfTap(0.5, 0.5))
+                              .mul(0.25);
+                            atten.mulAssign(pcfShadow);
+                          });
+                        });
+                      });
                     });
 
                     If(atten.greaterThan(float(1e-5)), () => {
@@ -677,6 +879,17 @@ export class ClusteredLightingSystem {
   public readonly zBinWordsU32 = new Uint32Array(CLUSTER_Z_BINS * 2); // 2 KiB
   public readonly tileBitmaskU32 = new Uint32Array(CLUSTER_MAX_TILES * CLUSTER_TILE_VEC4_STRIDE * 4); // 36 KiB
 
+  // Local spot shadow atlas metadata (`mat4[16]` + `vec4[16]` = 1,280 B) & lazy 2048x2048 depth RT
+  public readonly shadowMatrixBufferF32 = new Float32Array(CLUSTER_MAX_SHADOWED_LIGHTS * 16);
+  public readonly shadowRectBufferF32 = new Float32Array(CLUSTER_MAX_SHADOWED_LIGHTS * 4);
+  private readonly shadowNormalBiasVec4s: THREE.Vector4[] = Array.from(
+    { length: CLUSTER_MAX_SHADOWED_LIGHTS / 4 },
+    () => new THREE.Vector4(0.02, 0.02, 0.02, 0.02),
+  );
+  private readonly shadowNormalBiasUboNode: ReturnType<typeof uniformArray<'vec4'>>;
+  private readonly uReversedDepth: UniformNode<number>;
+  private reversedDepthBuffer: boolean;
+
   // View-space bounding spheres for WebGL2 CPU binning (zero per-frame allocations)
   public readonly lightViewSpheresF32 = new Float32Array(CLUSTER_MAX_LIGHTS * 4);
   public readonly decalViewSpheresF32 = new Float32Array(CLUSTER_MAX_DECALS * 4);
@@ -692,16 +905,36 @@ export class ClusteredLightingSystem {
   public readonly lightSsboAttr: StorageBufferAttribute | null;
   public readonly decalSsboAttr: StorageBufferAttribute | null;
   public readonly tileBitmaskSsboAttr: StorageBufferAttribute | null;
+  public readonly shadowMatrixSsboAttr: StorageBufferAttribute | null;
+  public readonly shadowRectSsboAttr: StorageBufferAttribute | null;
   private readonly lightSsboReadNode: StorageBufferNode<'vec4'> | null;
   private readonly decalSsboReadNode: StorageBufferNode<'vec4'> | null;
   private readonly tileBitmaskWriteNode: StorageBufferNode<'uvec4'> | null;
   private readonly tileBitmaskReadNode: StorageBufferNode<'uvec4'> | null;
+  private readonly shadowMatrixSsboReadNode: StorageBufferNode<'vec4'> | null;
+  private readonly shadowRectSsboReadNode: StorageBufferNode<'vec4'> | null;
   private computeNode: ComputeNode | null = null;
 
   // WebGL 2 DataTextures
   public readonly lightDataTex: THREE.DataTexture | null;
   public readonly decalDataTex: THREE.DataTexture | null;
   public readonly tileBitmaskDataTex: THREE.DataTexture | null;
+  public readonly shadowMatrixDataTex: THREE.DataTexture | null;
+  public readonly shadowRectDataTex: THREE.DataTexture | null;
+
+  // Pooled 2048x2048 depth RenderTarget (lazily allocated; 0 B extra VRAM when 0 local shadows)
+  private shadowAtlasRT: THREE.RenderTarget | null = null;
+  private shadowAtlasDepthTex: THREE.DepthTexture | null = null;
+  private readonly dummyShadowDepthTex: THREE.DepthTexture;
+  private readonly dummyShadowDepthRT: THREE.RenderTarget;
+  public readonly shadowAtlasDepthNode: ReturnType<typeof texture>;
+  private shadowDepthMaterial: NodeMaterial | null = null;
+  private readonly shadowCamPool: THREE.PerspectiveCamera[] = Array.from(
+    { length: CLUSTER_MAX_SHADOWED_LIGHTS },
+    () => new THREE.PerspectiveCamera(60, 1, 0.1, 50),
+  );
+  private readonly shadowRectsActive: ShadowAtlasRect[] = [];
+  private activeShadowedCount = 0;
 
   // Shared uniforms
   public readonly uActiveLightCount: UniformNode<number>;
@@ -731,6 +964,9 @@ export class ClusteredLightingSystem {
     () => ({
       minZ: 0, maxZ: 0, vx: 0, vy: 0, vz: 0, radius: 1, r: 0, g: 0, b: 0,
       typeInt: 0, dvx: 0, dvy: -1, dvz: 0, packedCos: 0,
+      wx: 0, wy: 0, wz: 0, wdx: 0, wdy: -1, wdz: 0,
+      fovDeg: 90, castShadow: false, shadowResolution: 512,
+      shadowBias: -0.0005, shadowNormalBias: 0.02, shadowSlot1Based: 0,
     }),
   );
   private readonly decalInputPool: InternalSortableDecal[] = Array.from(
@@ -746,6 +982,10 @@ export class ClusteredLightingSystem {
   );
   private readonly activeLightSlice: InternalSortableLight[] = [];
   private readonly activeDecalSlice: InternalSortableDecal[] = [];
+  private readonly shadowAllocRequestScratch: Array<{
+    lightIndex: number;
+    resolution: ShadowAtlasResolution;
+  }> = [];
   private submittedLights: DynamicLightDesc[] = [];
   private submittedDecals: ProjectedDecalDesc[] = [];
   private activeLightCount = 0;
@@ -756,15 +996,19 @@ export class ClusteredLightingSystem {
   private readonly scratchQuat = new THREE.Quaternion();
   private readonly scratchMat4 = new THREE.Matrix4();
   private readonly scratchColor = new THREE.Color();
+  private readonly scratchViewport = new THREE.Vector4();
+  private readonly scratchScissor = new THREE.Vector4();
 
   constructor(
     isWebGPU: boolean,
     quality: QualityPreset = 'competitive-120hz',
     zNear = CLUSTER_Z_NEAR,
     zMax = CLUSTER_Z_MAX,
+    reversedDepthBuffer = true,
   ) {
     this.isWebGPU = isWebGPU;
     this.quality = quality;
+    this.reversedDepthBuffer = reversedDepthBuffer;
     const limits = CLUSTER_PRESET_LIMITS[quality];
     this.maxLightsAllowed = limits.maxLights;
     this.maxDecalsAllowed = limits.maxDecals;
@@ -773,6 +1017,7 @@ export class ClusteredLightingSystem {
 
     this.uActiveLightCount = uniform(0, 'uint') as unknown as UniformNode<number>;
     this.uActiveDecalCount = uniform(0, 'uint') as unknown as UniformNode<number>;
+    this.uReversedDepth = uniform(reversedDepthBuffer ? 1 : 0, 'float') as unknown as UniformNode<number>;
     this.uTileParams = uniform(
       new THREE.Vector4(this.tileGrid.tileSize, this.tileGrid.tilesX, zNear, zMax),
     ) as unknown as UniformNode<THREE.Vector4>;
@@ -789,6 +1034,26 @@ export class ClusteredLightingSystem {
       this.zBinVec4s,
       'uvec4' as unknown as 'vec4',
     );
+    this.shadowNormalBiasUboNode = uniformArray<'vec4'>(
+      this.shadowNormalBiasVec4s,
+      'vec4',
+    );
+
+    this.dummyShadowDepthTex = new THREE.DepthTexture(1, 1);
+    this.dummyShadowDepthTex.name = 'ClusteredLocalShadowDummy1x1';
+    this.dummyShadowDepthTex.format = THREE.DepthFormat;
+    this.dummyShadowDepthTex.type = reversedDepthBuffer ? THREE.FloatType : THREE.UnsignedIntType;
+    this.dummyShadowDepthTex.minFilter = THREE.NearestFilter;
+    this.dummyShadowDepthTex.magFilter = THREE.NearestFilter;
+    this.dummyShadowDepthTex.compareFunction = null;
+    this.dummyShadowDepthTex.generateMipmaps = false;
+    this.dummyShadowDepthRT = new THREE.RenderTarget(1, 1, {
+      count: 0,
+      depthBuffer: true,
+      stencilBuffer: false,
+      depthTexture: this.dummyShadowDepthTex,
+    });
+    this.shadowAtlasDepthNode = texture(this.dummyShadowDepthTex);
 
     this.defaultAlbedoTex = create1x1WhiteTexture();
     this.defaultNormalTex = create1x1FlatNormalTexture();
@@ -804,23 +1069,33 @@ export class ClusteredLightingSystem {
       this.lightSsboAttr = new StorageBufferAttribute(this.lightBufferF32, 4);
       this.decalSsboAttr = new StorageBufferAttribute(this.decalBufferF32, 4);
       this.tileBitmaskSsboAttr = new StorageBufferAttribute(this.tileBitmaskU32, 4);
+      this.shadowMatrixSsboAttr = new StorageBufferAttribute(this.shadowMatrixBufferF32, 4);
+      this.shadowRectSsboAttr = new StorageBufferAttribute(this.shadowRectBufferF32, 4);
       this.lightSsboReadNode = storage(this.lightSsboAttr, 'vec4').toReadOnly();
       this.decalSsboReadNode = storage(this.decalSsboAttr, 'vec4').toReadOnly();
       this.tileBitmaskWriteNode = storage(this.tileBitmaskSsboAttr, 'uvec4') as unknown as StorageBufferNode<'uvec4'>;
       this.tileBitmaskReadNode = storage(this.tileBitmaskSsboAttr, 'uvec4').toReadOnly();
+      this.shadowMatrixSsboReadNode = storage(this.shadowMatrixSsboAttr, 'vec4').toReadOnly();
+      this.shadowRectSsboReadNode = storage(this.shadowRectSsboAttr, 'vec4').toReadOnly();
 
       this.lightDataTex = null;
       this.decalDataTex = null;
       this.tileBitmaskDataTex = null;
+      this.shadowMatrixDataTex = null;
+      this.shadowRectDataTex = null;
       this.computeNode = this.buildWebGpuComputeNode();
     } else {
       this.lightSsboAttr = null;
       this.decalSsboAttr = null;
       this.tileBitmaskSsboAttr = null;
+      this.shadowMatrixSsboAttr = null;
+      this.shadowRectSsboAttr = null;
       this.lightSsboReadNode = null;
       this.decalSsboReadNode = null;
       this.tileBitmaskWriteNode = null;
       this.tileBitmaskReadNode = null;
+      this.shadowMatrixSsboReadNode = null;
+      this.shadowRectSsboReadNode = null;
 
       this.lightDataTex = new THREE.DataTexture(
         this.lightBufferF32,
@@ -863,6 +1138,34 @@ export class ClusteredLightingSystem {
       this.tileBitmaskDataTex.generateMipmaps = false;
       this.tileBitmaskDataTex.flipY = false;
       this.tileBitmaskDataTex.needsUpdate = true;
+
+      this.shadowMatrixDataTex = new THREE.DataTexture(
+        this.shadowMatrixBufferF32,
+        CLUSTER_SHADOW_MATRIX_VEC4_STRIDE,
+        CLUSTER_MAX_SHADOWED_LIGHTS,
+        THREE.RGBAFormat,
+        THREE.FloatType,
+      );
+      this.shadowMatrixDataTex.name = 'ClusteredShadowMatricesFloatTex';
+      this.shadowMatrixDataTex.minFilter = THREE.NearestFilter;
+      this.shadowMatrixDataTex.magFilter = THREE.NearestFilter;
+      this.shadowMatrixDataTex.generateMipmaps = false;
+      this.shadowMatrixDataTex.flipY = false;
+      this.shadowMatrixDataTex.needsUpdate = true;
+
+      this.shadowRectDataTex = new THREE.DataTexture(
+        this.shadowRectBufferF32,
+        1,
+        CLUSTER_MAX_SHADOWED_LIGHTS,
+        THREE.RGBAFormat,
+        THREE.FloatType,
+      );
+      this.shadowRectDataTex.name = 'ClusteredShadowRectsFloatTex';
+      this.shadowRectDataTex.minFilter = THREE.NearestFilter;
+      this.shadowRectDataTex.magFilter = THREE.NearestFilter;
+      this.shadowRectDataTex.generateMipmaps = false;
+      this.shadowRectDataTex.flipY = false;
+      this.shadowRectDataTex.needsUpdate = true;
     }
 
     this.lightMarker = new ClusteredLightMarker(this);
@@ -884,6 +1187,18 @@ export class ClusteredLightingSystem {
     return this.activeDecalCount;
   }
 
+  public get currentShadowedLightCount(): number {
+    return this.activeShadowedCount;
+  }
+
+  public get shadowAtlasRenderTarget(): THREE.RenderTarget | null {
+    return this.shadowAtlasRT;
+  }
+
+  public get allocatedShadowAtlasRects(): readonly ShadowAtlasRect[] {
+    return this.shadowRectsActive;
+  }
+
   public get maxLightBudget(): number {
     return this.maxLightsAllowed;
   }
@@ -892,8 +1207,17 @@ export class ClusteredLightingSystem {
     return this.maxDecalsAllowed;
   }
 
+  public getShadowAtlasVramBytes(): number {
+    if (!this.shadowAtlasRT) return 0;
+    return (
+      SHADOW_ATLAS_SIZE * SHADOW_ATLAS_SIZE * 4 +
+      CLUSTER_SHADOW_MATRIX_BUFFER_BYTES +
+      CLUSTER_SHADOW_RECT_BUFFER_BYTES
+    );
+  }
+
   public getVramBytes(): number {
-    return CLUSTER_TOTAL_BUFFER_BYTES;
+    return CLUSTER_TOTAL_BUFFER_BYTES + this.getShadowAtlasVramBytes();
   }
 
   public get webGpuComputeNode(): ComputeNode | null {
@@ -1232,9 +1556,80 @@ export class ClusteredLightingSystem {
     };
   }
 
+  public tslIsReversedDepth(): Node<'bool'> {
+    return (this.uReversedDepth as unknown as Node<'float'>).greaterThan(float(0.5));
+  }
+
+  public tslFetchShadowRect(shadowSlot: Node<'uint'>): Node<'vec4'> {
+    if (this.isWebGPU && this.shadowRectSsboReadNode) {
+      return this.shadowRectSsboReadNode.element(shadowSlot) as unknown as Node<'vec4'>;
+    }
+    return textureLoad(
+      this.shadowRectDataTex!,
+      ivec2(int(0), shadowSlot.toInt()),
+    ) as unknown as Node<'vec4'>;
+  }
+
+  public tslFetchShadowMatrix(shadowSlot: Node<'uint'>): Node<'mat4'> {
+    if (this.isWebGPU && this.shadowMatrixSsboReadNode) {
+      const base = shadowSlot.mul(uint(CLUSTER_SHADOW_MATRIX_VEC4_STRIDE));
+      const c0 = this.shadowMatrixSsboReadNode.element(base) as unknown as Node<'vec4'>;
+      const c1 = this.shadowMatrixSsboReadNode.element(base.add(uint(1))) as unknown as Node<'vec4'>;
+      const c2 = this.shadowMatrixSsboReadNode.element(base.add(uint(2))) as unknown as Node<'vec4'>;
+      const c3 = this.shadowMatrixSsboReadNode.element(base.add(uint(3))) as unknown as Node<'vec4'>;
+      return mat4(c0, c1, c2, c3) as unknown as Node<'mat4'>;
+    }
+    const tex = this.shadowMatrixDataTex!;
+    const y = shadowSlot.toInt();
+    const c0 = textureLoad(tex, ivec2(int(0), y)) as unknown as Node<'vec4'>;
+    const c1 = textureLoad(tex, ivec2(int(1), y)) as unknown as Node<'vec4'>;
+    const c2 = textureLoad(tex, ivec2(int(2), y)) as unknown as Node<'vec4'>;
+    const c3 = textureLoad(tex, ivec2(int(3), y)) as unknown as Node<'vec4'>;
+    return mat4(c0, c1, c2, c3) as unknown as Node<'mat4'>;
+  }
+
+  public tslFetchShadowNormalBias(shadowSlot: Node<'uint'>): Node<'float'> {
+    const v = this.shadowNormalBiasUboNode.element(
+      shadowSlot.shiftRight(uint(2)),
+    ) as unknown as Node<'vec4'>;
+    const lane = bitAnd(shadowSlot, uint(3));
+    return select(
+      lane.equal(uint(0)),
+      v.x,
+      select(lane.equal(uint(1)), v.y, select(lane.equal(uint(2)), v.z, v.w)),
+    ) as unknown as Node<'float'>;
+  }
+
+  private ensureShadowAtlasAllocated(): THREE.RenderTarget {
+    if (this.shadowAtlasRT && this.shadowAtlasDepthTex) {
+      return this.shadowAtlasRT;
+    }
+    const depthTex = new THREE.DepthTexture(SHADOW_ATLAS_SIZE, SHADOW_ATLAS_SIZE);
+    depthTex.name = 'ClusteredLocalSpotShadowAtlasDepth';
+    depthTex.format = THREE.DepthFormat;
+    depthTex.type = this.reversedDepthBuffer ? THREE.FloatType : THREE.UnsignedIntType;
+    depthTex.minFilter = THREE.NearestFilter;
+    depthTex.magFilter = THREE.NearestFilter;
+    depthTex.wrapS = THREE.ClampToEdgeWrapping;
+    depthTex.wrapT = THREE.ClampToEdgeWrapping;
+    depthTex.compareFunction = null;
+    depthTex.generateMipmaps = false;
+
+    const rt = new THREE.RenderTarget(SHADOW_ATLAS_SIZE, SHADOW_ATLAS_SIZE, {
+      count: 0,
+      depthBuffer: true,
+      stencilBuffer: false,
+      depthTexture: depthTex,
+    });
+    this.shadowAtlasDepthTex = depthTex;
+    this.shadowAtlasRT = rt;
+    (this.shadowAtlasDepthNode as unknown as { value: THREE.Texture }).value = depthTex;
+    return rt;
+  }
+
   /**
    * Attaches clustered OBB PBR decals + Mikkelsen (2020) order-independent surface-gradient
-   * normal composition to any `MeshStandardNodeMaterial`.
+   * normal composition to any `MeshStandardNodeMaterial` using a single shared `.once()` loop.
    * Zero extra texture taps when `uActiveDecalCount === 0` or no decals overlap the pixel tile/Z-bin.
    */
   public applyDecalsToNodeMaterial(mat: MeshStandardNodeMaterial): MeshStandardNodeMaterial {
@@ -1254,177 +1649,179 @@ export class ClusteredLightingSystem {
           : normalViewGeometry
     ) as unknown as Node<'vec3'>;
 
-    // Shared Z-bin + 2D tile bitmask traversal helper guaranteeing distinct Loop names ('wordIdx', 'bit')
-    const forEachOverlappingDecal = (
-      onDecalHit: (ctx: {
-        w0: Node<'vec4'>;
-        w1: Node<'vec4'>;
-        w2: Node<'vec4'>;
-        w4: Node<'vec4'>;
-        atlasUv: Node<'vec2'>;
-        alpha: Node<'float'>;
-        tintRgb: Node<'vec3'>;
-        flags: Node<'uint'>;
-        roughScale: Node<'float'>;
-        metalScale: Node<'float'>;
-      }) => void,
-    ): void => {
-      const activeDecals = this.uActiveDecalCount as unknown as Node<'uint'>;
-      If(activeDecals.greaterThan(uint(0)), () => {
-        const zRangeWord = this.tslReadZBinDecalWord();
-        const minIdx = zRangeWord.bitAnd(uint(0xffff));
-        const maxIdx = zRangeWord.shiftRight(uint(16)).bitAnd(uint(0xffff));
+    // Single shared Z-bin + 2D tile bitmask traversal executed ONCE per fragment via `.once()`
+    const evaluateDecalsOnce = (
+      Fn(() => {
+        const albedoAccum = vec3(0.0, 0.0, 0.0).toVar();
+        const albedoTrans = float(1.0).toVar();
+        const rmAccum = vec2(0.0, 0.0).toVar();
+        const rmTrans = float(1.0).toVar();
+        const volGradAccum = vec3(0.0, 0.0, 0.0).toVar();
 
-        If(minIdx.lessThanEqual(maxIdx), () => {
-          const tileMaskVec = this.tslReadTileDecalWords();
-          const minWord = minIdx.shiftRight(uint(5));
-          const maxWord = (min as unknown as (a: Node<'uint'>, b: Node<'uint'>) => Node<'uint'>)(
-            (max as unknown as (a: Node<'uint'>, b: Node<'uint'>) => Node<'uint'>)(
-              minWord,
-              maxIdx.shiftRight(uint(5)),
-            ),
-            uint(7),
-          );
-          const worldP4 = vec4(positionWorld, float(1.0)).toConst();
+        const activeDecals = this.uActiveDecalCount as unknown as Node<'uint'>;
+        If(activeDecals.greaterThan(uint(0)), () => {
+          const zRangeWord = this.tslReadZBinDecalWord();
+          const minIdx = zRangeWord.bitAnd(uint(0xffff));
+          const maxIdx = zRangeWord.shiftRight(uint(16)).bitAnd(uint(0xffff));
 
-          namedUintLoop(
-            { name: 'wordIdx', start: minWord, end: maxWord, type: 'uint', condition: '<=' },
-            ({ wordIdx: wIdx }) => {
-              const w04 = select(wIdx.equal(uint(0)), tileMaskVec.lo.x,
-                select(wIdx.equal(uint(1)), tileMaskVec.lo.y,
-                  select(wIdx.equal(uint(2)), tileMaskVec.lo.z, tileMaskVec.lo.w)));
-              const w48 = select(wIdx.equal(uint(4)), tileMaskVec.hi.x,
-                select(wIdx.equal(uint(5)), tileMaskVec.hi.y,
-                  select(wIdx.equal(uint(6)), tileMaskVec.hi.z, tileMaskVec.hi.w)));
-              const wordMask = select(wIdx.lessThan(uint(4)), w04, w48).toVar();
+          If(minIdx.lessThanEqual(maxIdx), () => {
+            const tileMaskVec = this.tslReadTileDecalWords();
+            const minWord = minIdx.shiftRight(uint(5));
+            const maxWord = (min as unknown as (a: Node<'uint'>, b: Node<'uint'>) => Node<'uint'>)(
+              (max as unknown as (a: Node<'uint'>, b: Node<'uint'>) => Node<'uint'>)(
+                minWord,
+                maxIdx.shiftRight(uint(5)),
+              ),
+              uint(7),
+            );
+            const worldP4 = vec4(positionWorld, float(1.0)).toConst();
 
-              If(wIdx.equal(minWord), () => {
-                wordMask.assign(bitAnd(wordMask, uint(0xffffffff).shiftLeft(minIdx.bitAnd(uint(31)))));
-              });
-              If(wIdx.equal(maxWord), () => {
-                const endBit = maxIdx.bitAnd(uint(31));
-                const hiMask = select(
-                  endBit.equal(uint(31)),
-                  uint(0xffffffff),
-                  uint(1).shiftLeft(endBit.add(uint(1))).sub(uint(1)),
-                );
-                wordMask.assign(bitAnd(wordMask, hiMask));
-              });
+            namedUintLoop(
+              { name: 'wordIdx', start: minWord, end: maxWord, type: 'uint', condition: '<=' },
+              ({ wordIdx: wIdx }) => {
+                const w04 = select(wIdx.equal(uint(0)), tileMaskVec.lo.x,
+                  select(wIdx.equal(uint(1)), tileMaskVec.lo.y,
+                    select(wIdx.equal(uint(2)), tileMaskVec.lo.z, tileMaskVec.lo.w)));
+                const w48 = select(wIdx.equal(uint(4)), tileMaskVec.hi.x,
+                  select(wIdx.equal(uint(5)), tileMaskVec.hi.y,
+                    select(wIdx.equal(uint(6)), tileMaskVec.hi.z, tileMaskVec.hi.w)));
+                const wordMask = select(wIdx.lessThan(uint(4)), w04, w48).toVar();
 
-              If(wordMask.notEqual(uint(0)), () => {
-                const baseIdx = wIdx.mul(uint(32)).toConst();
-                namedUintLoop(
-                  { name: 'bit', start: uint(0), end: uint(32), type: 'uint', condition: '<' },
-                  ({ bit: bIdx }) => {
-                    If(bitAnd(wordMask, uint(1).shiftLeft(bIdx)).notEqual(uint(0)), () => {
-                      const decalIdx = baseIdx.add(bIdx).toConst();
-                      If(decalIdx.lessThan(activeDecals), () => {
-                        const { w0, w1, w2, w3, w4 } = this.tslFetchDecalRecord(decalIdx);
-                        const lx = dot(worldP4, w0);
-                        const ly = dot(worldP4, w1);
-                        const lz = dot(worldP4, w2);
-                        const inside = abs(lx)
-                          .lessThanEqual(float(1.0))
-                          .and(abs(ly).lessThanEqual(float(1.0)))
-                          .and(abs(lz).lessThanEqual(float(1.0)));
+                If(wIdx.equal(minWord), () => {
+                  wordMask.assign(bitAnd(wordMask, uint(0xffffffff).shiftLeft(minIdx.bitAnd(uint(31)))));
+                });
+                If(wIdx.equal(maxWord), () => {
+                  const endBit = maxIdx.bitAnd(uint(31));
+                  const hiMask = select(
+                    endBit.equal(uint(31)),
+                    uint(0xffffffff),
+                    uint(1).shiftLeft(endBit.add(uint(1))).sub(uint(1)),
+                  );
+                  wordMask.assign(bitAnd(wordMask, hiMask));
+                });
 
-                        If(inside, () => {
-                          const zFade = float(1.0).sub(smoothstep(float(0.7), float(1.0), abs(lz)));
-                          const localUv = vec2(lx, ly).mul(0.5).add(0.5);
-                          const atlasUv = w3.xy.add(localUv.mul(w3.zw)).toConst();
+                If(wordMask.notEqual(uint(0)), () => {
+                  const baseIdx = wIdx.mul(uint(32)).toConst();
+                  namedUintLoop(
+                    { name: 'bit', start: uint(0), end: uint(32), type: 'uint', condition: '<' },
+                    ({ bit: bIdx }) => {
+                      If(bitAnd(wordMask, uint(1).shiftLeft(bIdx)).notEqual(uint(0)), () => {
+                        const decalIdx = baseIdx.add(bIdx).toConst();
+                        If(decalIdx.lessThan(activeDecals), () => {
+                          const { w0, w1, w2, w3, w4 } = this.tslFetchDecalRecord(decalIdx);
+                          const lx = dot(worldP4, w0);
+                          const ly = dot(worldP4, w1);
+                          const lz = dot(worldP4, w2);
+                          const inside = abs(lx)
+                            .lessThanEqual(float(1.0))
+                            .and(abs(ly).lessThanEqual(float(1.0)))
+                            .and(abs(lz).lessThanEqual(float(1.0)));
 
-                          const tintInt = uint(w4.x);
-                          const tintRgb = vec3(
-                            float(bitAnd(tintInt.shiftRight(uint(18)), uint(63))).div(63.0),
-                            float(bitAnd(tintInt.shiftRight(uint(12)), uint(63))).div(63.0),
-                            float(bitAnd(tintInt.shiftRight(uint(6)), uint(63))).div(63.0),
-                          );
-                          const opacity = float(bitAnd(tintInt, uint(63))).div(63.0);
+                          If(inside, () => {
+                            const zFade = float(1.0).sub(smoothstep(float(0.7), float(1.0), abs(lz)));
+                            const localUv = vec2(lx, ly).mul(0.5).add(0.5);
+                            const atlasUv = w3.xy.add(localUv.mul(w3.zw)).toConst();
 
-                          const paramInt = uint(w4.y);
-                          const roughScale = float(bitAnd(paramInt.shiftRight(uint(16)), uint(255))).div(255.0);
-                          const metalScale = float(bitAnd(paramInt.shiftRight(uint(8)), uint(255))).div(255.0);
-                          const flags = bitAnd(paramInt, uint(255));
+                            const tintInt = uint(w4.x);
+                            const tintRgb = vec3(
+                              float(bitAnd(tintInt.shiftRight(uint(18)), uint(63))).div(63.0),
+                              float(bitAnd(tintInt.shiftRight(uint(12)), uint(63))).div(63.0),
+                              float(bitAnd(tintInt.shiftRight(uint(6)), uint(63))).div(63.0),
+                            );
+                            const opacity = float(bitAnd(tintInt, uint(63))).div(63.0);
 
-                          const albedoTexel = this.decalAlbedoNode.sample(atlasUv) as unknown as Node<'vec4'>;
-                          const alpha = clamp(albedoTexel.a.mul(opacity).mul(zFade), float(0.0), float(1.0)).toConst();
+                            const paramInt = uint(w4.y);
+                            const roughScale = float(bitAnd(paramInt.shiftRight(uint(16)), uint(255))).div(255.0);
+                            const metalScale = float(bitAnd(paramInt.shiftRight(uint(8)), uint(255))).div(255.0);
+                            const flags = bitAnd(paramInt, uint(255));
 
-                          If(alpha.greaterThan(float(0.004)), () => {
-                            onDecalHit({
-                              w0,
-                              w1,
-                              w2,
-                              w4,
-                              atlasUv,
-                              alpha,
-                              tintRgb: tintRgb.mul(albedoTexel.rgb),
-                              flags,
-                              roughScale,
-                              metalScale,
+                            const albedoTexel = this.decalAlbedoNode.sample(atlasUv) as unknown as Node<'vec4'>;
+                            const alpha = clamp(albedoTexel.a.mul(opacity).mul(zFade), float(0.0), float(1.0)).toConst();
+
+                            If(alpha.greaterThan(float(0.004)), () => {
+                              const tintedRgb = tintRgb.mul(albedoTexel.rgb);
+                              If(bitAnd(flags, uint(1)).notEqual(uint(0)), () => {
+                                albedoAccum.assign(mix(albedoAccum, tintedRgb, alpha));
+                                albedoTrans.mulAssign(float(1.0).sub(alpha));
+                              });
+
+                              If(bitAnd(flags, uint(4)).notEqual(uint(0)), () => {
+                                const ormTexel = this.decalOrmNode.sample(atlasUv) as unknown as Node<'vec4'>;
+                                rmAccum.x.assign(mix(rmAccum.x, ormTexel.g.mul(roughScale), alpha));
+                                rmAccum.y.assign(mix(rmAccum.y, ormTexel.b.mul(metalScale), alpha));
+                                rmTrans.mulAssign(float(1.0).sub(alpha));
+                              });
+
+                              if (this.quality !== 'mobile-balanced') {
+                                If(bitAnd(flags, uint(2)).notEqual(uint(0)), () => {
+                                  const nTs = (this.decalNormalNode.sample(atlasUv) as unknown as Node<'vec4'>).xyz
+                                    .mul(2.0)
+                                    .sub(1.0);
+                                  const deriv = nTs.xy.negate().div(max(nTs.z, float(0.05)));
+                                  const tX = normalize(w0.xyz);
+                                  const tY = normalize(w1.xyz);
+                                  const worldGrad = tX.mul(deriv.x).add(tY.mul(deriv.y));
+                                  volGradAccum.addAssign(worldGrad.mul(alpha.mul(w4.z)));
+                                });
+                              }
                             });
                           });
                         });
                       });
-                    });
-                  },
-                );
-              });
-            },
-          );
-        });
-      });
-    };
-
-    mat.colorNode = Fn(() => {
-      const outColor = vec3(baseColorNode).toVar();
-      forEachOverlappingDecal(({ alpha, tintRgb, flags }) => {
-        If(bitAnd(flags, uint(1)).notEqual(uint(0)), () => {
-          outColor.assign(mix(outColor, tintRgb, alpha));
-        });
-      });
-      return outColor;
-    })() as unknown as typeof mat.colorNode;
-
-    const ormDecalPair = (
-      Fn(() => {
-        const outRm = vec2(baseRoughnessNode, baseMetalnessNode).toVar();
-        forEachOverlappingDecal(({ atlasUv, alpha, flags, roughScale, metalScale }) => {
-          If(bitAnd(flags, uint(4)).notEqual(uint(0)), () => {
-            const ormTexel = this.decalOrmNode.sample(atlasUv) as unknown as Node<'vec4'>;
-            outRm.x.assign(mix(outRm.x, ormTexel.g.mul(roughScale), alpha));
-            outRm.y.assign(mix(outRm.y, ormTexel.b.mul(metalScale), alpha));
+                    },
+                  );
+                });
+              },
+            );
           });
         });
-        return outRm;
-      }) as unknown as { once: () => () => Node<'vec2'> }
-    ).once()();
 
-    mat.roughnessNode = ormDecalPair.x as unknown as typeof mat.roughnessNode;
-    mat.metalnessNode = ormDecalPair.y as unknown as typeof mat.metalnessNode;
+        return (DecalEvalStruct as unknown as (fields: {
+          albedoRgbAlpha: Node<'vec4'>;
+          roughMetalWeight: Node<'vec3'>;
+          worldGradXyz: Node<'vec3'>;
+        }) => Node)({
+          albedoRgbAlpha: vec4(albedoAccum, float(1.0).sub(albedoTrans)),
+          roughMetalWeight: vec3(rmAccum.x, rmAccum.y, float(1.0).sub(rmTrans)),
+          worldGradXyz: volGradAccum,
+        });
+      }) as unknown as {
+        once: () => () => Node & { toVar: (name?: string) => Node };
+      }
+    )
+      .once()()
+      .toVar('clusteredDecalEval');
+
+    const albedoData = evaluateDecalsOnce.get('albedoRgbAlpha') as unknown as Node<'vec4'>;
+    const ormData = evaluateDecalsOnce.get('roughMetalWeight') as unknown as Node<'vec3'>;
+    const gradData = evaluateDecalsOnce.get('worldGradXyz') as unknown as Node<'vec3'>;
+
+    mat.colorNode = vec3(baseColorNode)
+      .mul(float(1.0).sub(albedoData.w))
+      .add(albedoData.xyz) as unknown as typeof mat.colorNode;
+
+    mat.roughnessNode = float(baseRoughnessNode)
+      .mul(float(1.0).sub(ormData.z))
+      .add(ormData.x) as unknown as typeof mat.roughnessNode;
+
+    mat.metalnessNode = float(baseMetalnessNode)
+      .mul(float(1.0).sub(ormData.z))
+      .add(ormData.y) as unknown as typeof mat.metalnessNode;
 
     if (this.quality !== 'mobile-balanced') {
       mat.normalNode = Fn(() => {
-        const outViewN = vec3(baseViewNormalNode.normalize()).toVar();
+        const baseN = vec3(baseViewNormalNode.normalize()).toConst();
+        const gradW = gradData.toConst();
+        const outViewN = baseN.toVar();
         const activeDecals = this.uActiveDecalCount as unknown as Node<'uint'>;
-        If(activeDecals.greaterThan(uint(0)), () => {
-          const volGradAccum = vec3(0.0, 0.0, 0.0).toVar();
-          forEachOverlappingDecal(({ w0, w1, w4, atlasUv, alpha, flags }) => {
-            If(bitAnd(flags, uint(2)).notEqual(uint(0)), () => {
-              const nTs = (this.decalNormalNode.sample(atlasUv) as unknown as Node<'vec4'>).xyz
-                .mul(2.0)
-                .sub(1.0);
-              const deriv = nTs.xy.negate().div(max(nTs.z, float(0.05)));
-              const tX = normalize(w0.xyz);
-              const tY = normalize(w1.xyz);
-              const worldGrad = tX.mul(deriv.x).add(tY.mul(deriv.y));
-              volGradAccum.addAssign(worldGrad.mul(alpha.mul(w4.z)));
-            });
-          });
-          const baseN = outViewN.toConst();
-          const viewGrad = cameraViewMatrix.mul(vec4(volGradAccum, float(0.0))).xyz;
-          const surfGradView = viewGrad.sub(baseN.mul(dot(baseN, viewGrad)));
-          outViewN.assign(normalize(baseN.sub(surfGradView)));
-        });
+        If(
+          activeDecals.greaterThan(uint(0)).and(dot(gradW, gradW).greaterThan(float(1e-10))),
+          () => {
+            const viewGrad = cameraViewMatrix.mul(vec4(gradW, float(0.0))).xyz;
+            const surfGradView = viewGrad.sub(baseN.mul(dot(baseN, viewGrad)));
+            outViewN.assign(normalize(baseN.sub(surfGradView)));
+          },
+        );
         return outViewN;
       })() as unknown as typeof mat.normalNode;
     }
@@ -1455,6 +1852,16 @@ export class ClusteredLightingSystem {
     const viewMat = camera.matrixWorldInverse;
     const ve = viewMat.elements;
     const pe = camera.projectionMatrix.elements;
+    if (
+      renderer &&
+      typeof (renderer as unknown as { reversedDepthBuffer?: boolean }).reversedDepthBuffer ===
+        'boolean'
+    ) {
+      this.reversedDepthBuffer = (
+        renderer as unknown as { reversedDepthBuffer: boolean }
+      ).reversedDepthBuffer;
+    }
+    (this.uReversedDepth as unknown as { value: number }).value = this.reversedDepthBuffer ? 1 : 0;
     (this.uViewMatrixUniform as unknown as { value: THREE.Matrix4 }).value.copy(viewMat);
     (this.uScreenDims as unknown as { value: THREE.Vector4 }).value.set(
       this.tileGrid.width,
@@ -1492,6 +1899,9 @@ export class ClusteredLightingSystem {
       slot.vx = vx;
       slot.vy = vy;
       slot.vz = vz;
+      slot.wx = px;
+      slot.wy = py;
+      slot.wz = pz;
       slot.radius = radius;
 
       if (typeof l.color === 'number') {
@@ -1511,6 +1921,9 @@ export class ClusteredLightingSystem {
         const dy = l.direction?.[1] ?? -1;
         const dz = l.direction?.[2] ?? 0;
         this.scratchDir.set(dx, dy, dz).normalize();
+        slot.wdx = this.scratchDir.x;
+        slot.wdy = this.scratchDir.y;
+        slot.wdz = this.scratchDir.z;
         const dvx = ve[0]! * this.scratchDir.x + ve[4]! * this.scratchDir.y + ve[8]! * this.scratchDir.z;
         const dvy = ve[1]! * this.scratchDir.x + ve[5]! * this.scratchDir.y + ve[9]! * this.scratchDir.z;
         const dvz = ve[2]! * this.scratchDir.x + ve[6]! * this.scratchDir.y + ve[10]! * this.scratchDir.z;
@@ -1527,12 +1940,20 @@ export class ClusteredLightingSystem {
           Math.round(clamp01(Math.max(innerCos, outerCos + 1e-4)) * 4095),
           Math.round(clamp01(outerCos) * 4095),
         );
+        slot.fovDeg = THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(2 * angle), 1, 175);
+        slot.castShadow = Boolean(l.castShadow);
+        slot.shadowResolution = l.shadowResolution ?? 512;
+        slot.shadowBias = l.shadowBias ?? -0.0005;
+        slot.shadowNormalBias = l.shadowNormalBias ?? 0.02;
+        slot.shadowSlot1Based = 0;
       } else {
         slot.typeInt = 0;
         slot.dvx = 0;
         slot.dvy = -1;
         slot.dvz = 0;
         slot.packedCos = 0;
+        slot.castShadow = false;
+        slot.shadowSlot1Based = 0;
       }
       this.activeLightSlice.push(slot);
     }
@@ -1541,6 +1962,84 @@ export class ClusteredLightingSystem {
     const activeLights = this.activeLightSlice.length;
     this.activeLightCount = activeLights;
     (this.uActiveLightCount as unknown as { value: number }).value = activeLights;
+
+    // 1b. Allocate pooled 2048x2048 spot shadow atlas tiles if any active spot casts shadows
+    this.shadowAllocRequestScratch.length = 0;
+    this.shadowRectsActive.length = 0;
+    for (let i = 0; i < activeLights; i++) {
+      const s = this.activeLightSlice[i]!;
+      if (s.typeInt === 1 && s.castShadow) {
+        this.shadowAllocRequestScratch.push({
+          lightIndex: i,
+          resolution: s.shadowResolution,
+        });
+      }
+    }
+
+    if (this.shadowAllocRequestScratch.length > 0) {
+      this.ensureShadowAtlasAllocated();
+      const rects = allocateShadowAtlasRects(
+        this.shadowAllocRequestScratch,
+        SHADOW_ATLAS_SIZE,
+        CLUSTER_MAX_SHADOWED_LIGHTS,
+      );
+      this.activeShadowedCount = rects.length;
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i]!;
+        this.shadowRectsActive.push(r);
+        const s = this.activeLightSlice[r.lightIndex]!;
+        s.shadowSlot1Based = r.slot + 1;
+        s.typeInt = 1 | (s.shadowSlot1Based << 1);
+
+        const cam = this.shadowCamPool[r.slot]!;
+        const near = Math.max(0.05, Math.min(0.25, s.radius * 0.01));
+        const far = Math.max(near + 0.5, s.radius);
+        cam.fov = s.fovDeg;
+        cam.aspect = 1;
+        cam.near = near;
+        cam.far = far;
+        cam.coordinateSystem = this.isWebGPU
+          ? THREE.WebGPUCoordinateSystem
+          : THREE.WebGLCoordinateSystem;
+        (cam as unknown as { _reversedDepth: boolean })._reversedDepth =
+          this.reversedDepthBuffer;
+        cam.position.set(s.wx, s.wy, s.wz);
+        if (Math.abs(s.wdy) > 0.99) {
+          cam.up.set(0, 0, 1);
+        } else {
+          cam.up.set(0, 1, 0);
+        }
+        this.scratchVec.set(s.wx + s.wdx, s.wy + s.wdy, s.wz + s.wdz);
+        cam.lookAt(this.scratchVec);
+        cam.updateMatrixWorld(true);
+        cam.updateProjectionMatrix();
+
+        this.scratchMat4.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+        if (!this.isWebGPU && !this.reversedDepthBuffer) {
+          const sme = this.scratchMat4.elements;
+          sme[2] = 0.5 * sme[2]! + 0.5 * sme[3]!;
+          sme[6] = 0.5 * sme[6]! + 0.5 * sme[7]!;
+          sme[10] = 0.5 * sme[10]! + 0.5 * sme[11]!;
+          sme[14] = 0.5 * sme[14]! + 0.5 * sme[15]!;
+        }
+        this.shadowMatrixBufferF32.set(this.scratchMat4.elements, r.slot * 16);
+
+        const rectBase = r.slot * 4;
+        this.shadowRectBufferF32[rectBase] = r.u0;
+        this.shadowRectBufferF32[rectBase + 1] = r.v0;
+        this.shadowRectBufferF32[rectBase + 2] = r.uvScale;
+        this.shadowRectBufferF32[rectBase + 3] = s.shadowBias;
+
+        const nbVec = this.shadowNormalBiasVec4s[r.slot >>> 2]!;
+        const lane = r.slot & 3;
+        if (lane === 0) nbVec.x = s.shadowNormalBias;
+        else if (lane === 1) nbVec.y = s.shadowNormalBias;
+        else if (lane === 2) nbVec.z = s.shadowNormalBias;
+        else nbVec.w = s.shadowNormalBias;
+      }
+    } else {
+      this.activeShadowedCount = 0;
+    }
 
     for (let i = 0; i < activeLights; i++) {
       const s = this.activeLightSlice[i]!;
@@ -1700,6 +2199,18 @@ export class ClusteredLightingSystem {
         this.decalSsboAttr.addUpdateRange(0, activeDecals * CLUSTER_DECAL_VEC4_STRIDE * 4);
         this.decalSsboAttr.needsUpdate = true;
       }
+      if (this.activeShadowedCount > 0) {
+        if (this.shadowMatrixSsboAttr) {
+          this.shadowMatrixSsboAttr.clearUpdateRanges();
+          this.shadowMatrixSsboAttr.addUpdateRange(0, this.activeShadowedCount * 16);
+          this.shadowMatrixSsboAttr.needsUpdate = true;
+        }
+        if (this.shadowRectSsboAttr) {
+          this.shadowRectSsboAttr.clearUpdateRanges();
+          this.shadowRectSsboAttr.addUpdateRange(0, this.activeShadowedCount * 4);
+          this.shadowRectSsboAttr.needsUpdate = true;
+        }
+      }
       if (renderer && this.computeNode) {
         const groupsX = Math.max(1, Math.ceil(this.tileGrid.tilesX / 8));
         const groupsY = Math.max(1, Math.ceil(this.tileGrid.tilesY / 8));
@@ -1752,7 +2263,178 @@ export class ClusteredLightingSystem {
           true,
         );
       }
+      if (this.activeShadowedCount > 0) {
+        if (this.shadowMatrixDataTex) {
+          this.uploadWebgl2TextureRows(
+            renderer,
+            this.shadowMatrixDataTex,
+            CLUSTER_SHADOW_MATRIX_VEC4_STRIDE,
+            this.activeShadowedCount,
+            this.shadowMatrixBufferF32,
+            false,
+          );
+        }
+        if (this.shadowRectDataTex) {
+          this.uploadWebgl2TextureRows(
+            renderer,
+            this.shadowRectDataTex,
+            1,
+            this.activeShadowedCount,
+            this.shadowRectBufferF32,
+            false,
+          );
+        }
+      }
     }
+  }
+
+  /**
+   * Renders depth tiles for all active shadowed spot lights into the lazily allocated
+   * pooled `2048×2048` depth `RenderTarget` before the main scene pass.
+   * Returns the number of shadow tiles rendered (`0` when no local lights cast shadows).
+   */
+  public renderLocalShadowAtlas(scene: THREE.Scene, renderer: WebGPURenderer): number {
+    if (this.activeShadowedCount <= 0) {
+      return 0;
+    }
+
+    const atlasRT = this.ensureShadowAtlasAllocated();
+    if (!this.shadowDepthMaterial) {
+      const mat = new NodeMaterial();
+      mat.colorNode = vec4(0, 0, 0, 1);
+      (mat as unknown as { isShadowPassMaterial: boolean }).isShadowPassMaterial = true;
+      mat.name = 'ClusteredSpotShadowDepthMaterial';
+      mat.blending = THREE.NoBlending;
+      mat.fog = false;
+      this.shadowDepthMaterial = mat;
+    }
+
+    const rAny = renderer as unknown as {
+      getRenderTarget?: () => THREE.RenderTarget | null;
+      getActiveCubeFace?: () => number;
+      getActiveMipmapLevel?: () => number;
+      getRenderObjectFunction?: () => unknown;
+      setRenderObjectFunction?: (fn: unknown) => void;
+      setRenderTarget?: (rt: THREE.RenderTarget | null, face?: number, mip?: number) => void;
+      clearDepth?: () => void;
+      renderObject?: (
+        obj: THREE.Object3D,
+        sc: THREE.Scene,
+        cam: THREE.Camera,
+        geom: THREE.BufferGeometry,
+        mat: THREE.Material,
+        grp: unknown,
+        lights: unknown,
+        clip: unknown,
+        passId: unknown,
+      ) => void;
+      autoClear: boolean;
+      autoClearColor: boolean;
+      autoClearDepth: boolean;
+      autoClearStencil: boolean;
+      render: (sc: THREE.Scene, cam: THREE.Camera) => void;
+    };
+
+    const prevTarget = rAny.getRenderTarget?.() ?? null;
+    const prevCubeFace = rAny.getActiveCubeFace?.() ?? 0;
+    const prevMipLevel = rAny.getActiveMipmapLevel?.() ?? 0;
+    const prevRenderObjectFn = rAny.getRenderObjectFunction?.() ?? null;
+    const prevAutoClear = rAny.autoClear;
+    const prevAutoClearColor = rAny.autoClearColor;
+    const prevAutoClearDepth = rAny.autoClearDepth;
+    const prevAutoClearStencil = rAny.autoClearStencil;
+    const prevOverrideMat = scene.overrideMaterial;
+    const prevBg = scene.background;
+    const prevBgNode = (scene as unknown as { backgroundNode?: unknown }).backgroundNode;
+    const prevSceneMatrixAuto = scene.matrixWorldAutoUpdate;
+
+    this.scratchViewport.copy(atlasRT.viewport);
+    this.scratchScissor.copy(atlasRT.scissor);
+    const prevScissorTest = atlasRT.scissorTest;
+
+    let renderedTiles = 0;
+    try {
+      scene.updateMatrixWorld();
+      scene.overrideMaterial = this.shadowDepthMaterial;
+      scene.background = null;
+      (scene as unknown as { backgroundNode?: unknown }).backgroundNode = null;
+      scene.matrixWorldAutoUpdate = false;
+
+      if (typeof rAny.setRenderObjectFunction === 'function' && typeof rAny.renderObject === 'function') {
+        const defaultRenderObj = rAny.renderObject.bind(renderer);
+        rAny.setRenderObjectFunction(
+          (
+            object: THREE.Object3D,
+            sc: THREE.Scene,
+            cam: THREE.Camera,
+            geom: THREE.BufferGeometry,
+            mat: THREE.Material,
+            grp: unknown,
+            lights: unknown,
+            clip: unknown,
+            passId: unknown,
+          ) => {
+            if (object.castShadow === true) {
+              object.onBeforeShadow(
+                renderer as unknown as THREE.WebGLRenderer,
+                sc,
+                cam,
+                cam,
+                geom,
+                sc.overrideMaterial!,
+                grp as THREE.Group,
+              );
+              defaultRenderObj(object, sc, cam, geom, mat, grp, lights, clip, passId);
+              object.onAfterShadow(
+                renderer as unknown as THREE.WebGLRenderer,
+                sc,
+                cam,
+                cam,
+                geom,
+                sc.overrideMaterial!,
+                grp as THREE.Group,
+              );
+            }
+          },
+        );
+      }
+
+      rAny.setRenderTarget?.(atlasRT);
+      atlasRT.scissorTest = false;
+      atlasRT.viewport.set(0, 0, SHADOW_ATLAS_SIZE, SHADOW_ATLAS_SIZE);
+      rAny.clearDepth?.();
+
+      rAny.autoClear = false;
+      rAny.autoClearColor = false;
+      rAny.autoClearDepth = false;
+      rAny.autoClearStencil = false;
+
+      for (let i = 0; i < this.shadowRectsActive.length; i++) {
+        const rect = this.shadowRectsActive[i]!;
+        const spotCam = this.shadowCamPool[rect.slot]!;
+        atlasRT.viewport.set(rect.px, rect.py, rect.resolution, rect.resolution);
+        atlasRT.scissor.set(rect.px, rect.py, rect.resolution, rect.resolution);
+        atlasRT.scissorTest = true;
+        rAny.render(scene, spotCam);
+        renderedTiles += 1;
+      }
+    } finally {
+      atlasRT.viewport.copy(this.scratchViewport);
+      atlasRT.scissor.copy(this.scratchScissor);
+      atlasRT.scissorTest = prevScissorTest;
+      scene.overrideMaterial = prevOverrideMat;
+      scene.background = prevBg;
+      (scene as unknown as { backgroundNode?: unknown }).backgroundNode = prevBgNode;
+      scene.matrixWorldAutoUpdate = prevSceneMatrixAuto;
+      rAny.setRenderObjectFunction?.(prevRenderObjectFn);
+      rAny.autoClear = prevAutoClear;
+      rAny.autoClearColor = prevAutoClearColor;
+      rAny.autoClearDepth = prevAutoClearDepth;
+      rAny.autoClearStencil = prevAutoClearStencil;
+      rAny.setRenderTarget?.(prevTarget, prevCubeFace, prevMipLevel);
+    }
+
+    return renderedTiles;
   }
 
   private uploadWebgl2TextureRows(
@@ -1884,6 +2566,13 @@ export class ClusteredLightingSystem {
     this.lightDataTex?.dispose();
     this.decalDataTex?.dispose();
     this.tileBitmaskDataTex?.dispose();
+    this.shadowMatrixDataTex?.dispose();
+    this.shadowRectDataTex?.dispose();
+    this.shadowAtlasRT?.dispose();
+    this.shadowAtlasDepthTex?.dispose();
+    this.dummyShadowDepthRT.dispose();
+    this.dummyShadowDepthTex.dispose();
+    this.shadowDepthMaterial?.dispose();
     this.defaultAlbedoTex.dispose();
     this.defaultNormalTex.dispose();
     this.defaultOrmTex.dispose();

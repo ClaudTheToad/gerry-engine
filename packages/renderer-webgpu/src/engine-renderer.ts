@@ -18,6 +18,8 @@ import {
   rebindEvictedTextureInObject,
 } from './asset-streamer.js';
 import {
+  CLUSTER_Z_MAX,
+  CLUSTER_Z_NEAR,
   ClusteredLightingSystem,
   type DecalAtlasConfig,
   type DynamicLightDesc,
@@ -47,10 +49,12 @@ import {
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { ZeroGcTelemetryHud } from './telemetry-hud.js';
 import {
+  CohortIndirectCuller,
   createCohortShell,
   createDualTierAnimStorageResources,
   createDualTierStorageResources,
   packCohortKey,
+  type CohortIndirectBinding,
   type CohortShellHandle,
   type DualTierAnimStorageResources,
   type DualTierStorageResources,
@@ -117,6 +121,7 @@ export class EngineRenderer {
   private backendKind: RenderBackendKind;
   private storageResources: DualTierStorageResources | null = null;
   private animStorageResources: DualTierAnimStorageResources | null = null;
+  private indirectCullerInstance: CohortIndirectCuller | null = null;
   private clusteredLighting: ClusteredLightingSystem | null = null;
   private postPipeline: EnginePostPipeline | null = null;
   private hud: ZeroGcTelemetryHud | null = null;
@@ -155,6 +160,7 @@ export class EngineRenderer {
 
   private readonly cohortShells = new Map<number, CohortShellHandle[]>();
   private readonly cohortLodShells = new Map<number, CohortShellHandle[]>();
+  private readonly cohortIndirectShells = new Map<number, CohortShellHandle[]>();
   private readonly cohortLodRegistry = new Map<
     number,
     {
@@ -290,6 +296,9 @@ export class EngineRenderer {
     for (const pool of this.cohortShells.values()) {
       count += pool.length;
     }
+    for (const pool of this.cohortIndirectShells.values()) {
+      count += pool.length;
+    }
     return count;
   }
 
@@ -311,6 +320,10 @@ export class EngineRenderer {
 
   public get clusteredLightingSystem(): ClusteredLightingSystem | null {
     return this.clusteredLighting;
+  }
+
+  public get indirectCuller(): CohortIndirectCuller | null {
+    return this.indirectCullerInstance;
   }
 
   public get postProcessingPipeline(): EnginePostPipeline | null {
@@ -378,8 +391,18 @@ export class EngineRenderer {
       undefined,
       RENDER_ANIM_MAX_INSTANCES,
     );
+    this.indirectCullerInstance =
+      isWebGPU && (this.options.enableIndirectCulling ?? true)
+        ? new CohortIndirectCuller(this.storageResources)
+        : null;
 
-    this.clusteredLighting = new ClusteredLightingSystem(isWebGPU, this.quality);
+    this.clusteredLighting = new ClusteredLightingSystem(
+      isWebGPU,
+      this.quality,
+      CLUSTER_Z_NEAR,
+      CLUSTER_Z_MAX,
+      this.renderer.reversedDepthBuffer,
+    );
     if (this.pendingDecalAtlas) {
       this.clusteredLighting.registerDecalAtlas(this.pendingDecalAtlas);
       this.pendingDecalAtlas = null;
@@ -422,6 +445,7 @@ export class EngineRenderer {
         this.camera,
         {
           quality: this.quality,
+          isWebGPU,
           enableFxaa: this.options.enableFxaa ?? true,
           hudOverlay: this.hud,
         },
@@ -446,9 +470,36 @@ export class EngineRenderer {
       );
     }
 
+    await this.warmupScenePipelinesAsync();
+
     this.updateResidentEngineVramTelemetry();
     this.initialized = true;
     return this.backendKind;
+  }
+
+  /**
+   * Pre-compiles scene shader pipelines during cold boot (`WebGL 2` by default, or when
+   * `force === true`) to eliminate Frame-0 shader compilation stutter while safely handling
+   * mock renderers lacking `compileAsync()`.
+   */
+  public async warmupScenePipelinesAsync(force = false): Promise<void> {
+    if (this.deviceLost) return;
+    if (this.backendKind === 'webgpu' && !force) return;
+
+    const rAny = this.renderer as unknown as {
+      _initialized?: boolean;
+      backend?: { gl?: unknown; device?: unknown };
+      compileAsync?: (scene: THREE.Object3D, camera: THREE.Camera) => Promise<void>;
+    };
+    if (typeof rAny.compileAsync !== 'function') return;
+
+    const hasActiveBackend = Boolean(rAny.backend?.gl || rAny.backend?.device);
+    const isCustomOrSpied = rAny.compileAsync !== WebGPURenderer.prototype.compileAsync;
+    if (!rAny._initialized && !hasActiveBackend && !isCustomOrSpied) {
+      return;
+    }
+
+    await rAny.compileAsync.call(this.renderer, this.scene, this.camera);
   }
 
   /**
@@ -489,7 +540,9 @@ export class EngineRenderer {
         : RENDER_ANIM_MAX_INSTANCES * 16;
     const heroBoneBytes = this.heroSkinning.getBoneTexturesVramBytes();
     this.lastTrackedHeroBoneBytes = heroBoneBytes;
-    const clusteredBytes = this.clusteredLighting?.getVramBytes() ?? 0;
+    const clusteredBytes =
+      (this.clusteredLighting?.getVramBytes() ?? 0) +
+      (this.indirectCullerInstance?.getVramBytes() ?? 0);
 
     // 4. Procedural PBR texture sets + PMREM IBL + VBOs + HUD
     const fixedMapsAndBuffersBytes = Math.ceil(
@@ -707,14 +760,19 @@ export class EngineRenderer {
     const key =
       materialId === undefined ? packCohortKey(mId, 0xffff) : packCohortKey(mId, materialId);
     this.cohortShadowPolicy.set(key, policy);
-    for (const pool of this.cohortShells.values()) {
-      for (const shell of pool) {
-        if (shell.meshId !== mId) continue;
-        if (materialId !== undefined && shell.materialId !== (materialId >>> 0)) continue;
-        if (policy.castShadow !== undefined) shell.mesh.castShadow = policy.castShadow;
-        if (policy.receiveShadow !== undefined) shell.mesh.receiveShadow = policy.receiveShadow;
+    const applyToMap = (map: Map<number, CohortShellHandle[]>): void => {
+      for (const pool of map.values()) {
+        for (const shell of pool) {
+          if (shell.meshId !== mId) continue;
+          if (materialId !== undefined && shell.materialId !== (materialId >>> 0)) continue;
+          if (policy.castShadow !== undefined) shell.mesh.castShadow = policy.castShadow;
+          if (policy.receiveShadow !== undefined) shell.mesh.receiveShadow = policy.receiveShadow;
+        }
       }
-    }
+    };
+    applyToMap(this.cohortShells);
+    applyToMap(this.cohortLodShells);
+    applyToMap(this.cohortIndirectShells);
   }
 
   /** Registers an animated GLTF / SkinnedMesh hierarchy + clips for the <=32 GPU hero pool. */
@@ -797,6 +855,7 @@ export class EngineRenderer {
     };
     pruneMap(this.cohortShells);
     pruneMap(this.cohortLodShells);
+    pruneMap(this.cohortIndirectShells);
   }
 
   /** Registers or overrides a dynamic cohort geometry for `mesh_id`, invalidating cached shells. */
@@ -898,13 +957,50 @@ export class EngineRenderer {
     this.evictCohortShellsMatching((shell) => shell.materialId === id);
   }
 
+  private getCohortBaseGeometry(meshId: number, lodTier = 0): THREE.BufferGeometry {
+    const clampedLod = Math.max(0, Math.min(2, lodTier));
+    if (clampedLod === 0) {
+      return this.catalog.getOrSynthesizeGeometry(meshId);
+    }
+    const lodEntry = this.cohortLodRegistry.get(meshId >>> 0);
+    return (
+      lodEntry?.geometries[Math.min(clampedLod, lodEntry.geometries.length - 1)] ??
+      this.catalog.getOrSynthesizeGeometry(meshId)
+    );
+  }
+
   private getOrCreateCohortShell(
     meshId: number,
     materialId: number,
     slotIndex = 0,
     lodTier = 0,
+    useIndirect = false,
   ): CohortShellHandle {
     const clampedLod = Math.max(0, Math.min(2, lodTier));
+    const indirectBinding =
+      useIndirect && this.indirectCullerInstance?.isSupported
+        ? this.indirectCullerInstance.binding
+        : null;
+
+    if (indirectBinding) {
+      const indirectMapKey = (((packCohortKey(meshId, materialId) >>> 0) * 4 + clampedLod) >>> 0);
+      let indPool = this.cohortIndirectShells.get(indirectMapKey);
+      if (!indPool) {
+        indPool = [];
+        this.cohortIndirectShells.set(indirectMapKey, indPool);
+      }
+      const existingInd = indPool[slotIndex];
+      if (existingInd) return existingInd;
+      return this.allocateCohortShellIntoPool(
+        indPool,
+        meshId,
+        materialId,
+        slotIndex,
+        this.getCohortBaseGeometry(meshId, clampedLod),
+        indirectBinding,
+      );
+    }
+
     if (clampedLod === 0) {
       const key = packCohortKey(meshId, materialId);
       let pool = this.cohortShells.get(key);
@@ -933,11 +1029,13 @@ export class EngineRenderer {
     const existingLod = lodPool[slotIndex];
     if (existingLod) return existingLod;
 
-    const lodEntry = this.cohortLodRegistry.get(meshId >>> 0);
-    const lodGeom =
-      lodEntry?.geometries[Math.min(clampedLod, lodEntry.geometries.length - 1)] ??
-      this.catalog.getOrSynthesizeGeometry(meshId);
-    return this.allocateCohortShellIntoPool(lodPool, meshId, materialId, slotIndex, lodGeom);
+    return this.allocateCohortShellIntoPool(
+      lodPool,
+      meshId,
+      materialId,
+      slotIndex,
+      this.getCohortBaseGeometry(meshId, clampedLod),
+    );
   }
 
   private allocateCohortShellIntoPool(
@@ -946,6 +1044,7 @@ export class EngineRenderer {
     materialId: number,
     slotIndex: number,
     baseGeom: THREE.BufferGeometry,
+    indirectBinding: CohortIndirectBinding | null = null,
   ): CohortShellHandle {
     if (!this.storageResources) {
       throw new Error('EngineRenderer.init() must complete before creating cohort shells');
@@ -978,6 +1077,7 @@ export class EngineRenderer {
       receiveShadow,
       this.animStorageResources,
       this.clusteredLighting,
+      indirectBinding,
     );
     pool[slotIndex] = shell;
     this.scene.add(shell.mesh);
@@ -1117,6 +1217,7 @@ export class EngineRenderer {
     }
     this.activeShellsPrevFrame.length = 0;
     this.bucketCursorByKey.clear();
+    this.indirectCullerInstance?.beginFrame();
 
     // Bind active buckets in O(B_curr) with bounds clamping, 3-tier LOD selection, and duplicate safety
     const maxVisible = Math.min(syncRes.visibleInstanceCount, RENDER_MAX_INSTANCES);
@@ -1125,6 +1226,12 @@ export class EngineRenderer {
     const camX = this.camera.position.x;
     const camY = this.camera.position.y;
     const camZ = this.camera.position.z;
+    const enableIndirectOpt = this.options.enableIndirectCulling;
+    const canIndirect =
+      this.storageResources.isWebGPU &&
+      this.indirectCullerInstance !== null &&
+      this.indirectCullerInstance.isSupported &&
+      enableIndirectOpt !== false;
 
     for (let b = 0; b < bucketCount; b++) {
       const cmd = this.arenaSync.readBucket(b, this.scratchBucket);
@@ -1153,16 +1260,55 @@ export class EngineRenderer {
         lodTier = this.selectCohortLodLevel(cmd.meshId, minDist, maxScale);
       }
 
-      const lodKey = (((packCohortKey(cmd.meshId, cmd.materialId) >>> 0) * 4 + lodTier) >>> 0);
+      const baseGeom = this.getCohortBaseGeometry(cmd.meshId, lodTier);
+      let wantIndirect = false;
+      if (canIndirect) {
+        const minInst =
+          this.options.indirectCullingMinInstances ??
+          (enableIndirectOpt === true ? 1 : 64);
+        wantIndirect =
+          (baseGeom.index !== null || enableIndirectOpt === true) &&
+          clampedCount >= minInst;
+      }
+
+      const lodKey =
+        ((((packCohortKey(cmd.meshId, cmd.materialId) >>> 0) * 4 + lodTier) * 2 +
+          (wantIndirect ? 1 : 0)) >>>
+          0);
       const slotIndex = this.bucketCursorByKey.get(lodKey) ?? 0;
       this.bucketCursorByKey.set(lodKey, slotIndex + 1);
 
-      const shell = this.getOrCreateCohortShell(
+      let shell = this.getOrCreateCohortShell(
         cmd.meshId,
         cmd.materialId,
         slotIndex,
         lodTier,
+        wantIndirect,
       );
+
+      if (wantIndirect && this.indirectCullerInstance) {
+        if (!baseGeom.boundingSphere) baseGeom.computeBoundingSphere();
+        const boundR = Math.max(0.25, baseGeom.boundingSphere?.radius ?? 1.0);
+        const enqueued = this.indirectCullerInstance.enqueueSlot(
+          shell,
+          cmd.firstInstance,
+          clampedCount,
+          boundR,
+        );
+        if (!enqueued) {
+          const directKey = (((packCohortKey(cmd.meshId, cmd.materialId) >>> 0) * 4 + lodTier) * 2) >>> 0;
+          const directSlot = this.bucketCursorByKey.get(directKey) ?? 0;
+          this.bucketCursorByKey.set(directKey, directSlot + 1);
+          shell = this.getOrCreateCohortShell(
+            cmd.meshId,
+            cmd.materialId,
+            directSlot,
+            lodTier,
+            false,
+          );
+        }
+      }
+
       shell.uFirstInstance.value = cmd.firstInstance;
       if (shell.uAnimFirst) {
         shell.uAnimFirst.value = animFirstInstance;
@@ -1176,7 +1322,7 @@ export class EngineRenderer {
     return syncRes;
   }
 
-  /** Renders the currently configured scene + clustered pass + post-pipeline + optional HUD snapshot. */
+  /** Renders the currently configured scene + clustered pass + shadow atlas + indirect culling + post-pipeline + optional HUD snapshot. */
   public renderCurrentScene(telemetry?: HudTelemetrySnapshot): void {
     if (this.deviceLost) return;
 
@@ -1188,6 +1334,11 @@ export class EngineRenderer {
       const pxW = Math.max(1, Math.floor(this.width * this.pixelRatio));
       const pxH = Math.max(1, Math.floor(this.height * this.pixelRatio));
       this.clusteredLighting.prepareAndDispatch(this.camera, this.renderer, pxW, pxH);
+      this.clusteredLighting.renderLocalShadowAtlas(this.scene, this.renderer);
+    }
+
+    if (this.indirectCullerInstance) {
+      this.indirectCullerInstance.dispatch(this.camera, this.renderer);
     }
 
     if (this.hud) {
@@ -1274,6 +1425,16 @@ export class EngineRenderer {
       }
     }
     this.cohortLodShells.clear();
+    for (const pool of this.cohortIndirectShells.values()) {
+      for (const shell of pool) {
+        this.scene.remove(shell.mesh);
+        shell.instancedGeometry.dispose();
+        shell.material.dispose();
+      }
+    }
+    this.cohortIndirectShells.clear();
+    this.indirectCullerInstance?.dispose();
+    this.indirectCullerInstance = null;
     this.cohortLodRegistry.clear();
     this.registeredVatHashes.clear();
     this.activeShellsPrevFrame.length = 0;

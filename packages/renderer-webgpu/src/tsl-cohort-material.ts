@@ -1,17 +1,27 @@
 import * as THREE from 'three';
 import {
+  IndirectStorageBufferAttribute,
   MeshBasicNodeMaterial,
   MeshStandardNodeMaterial,
   StorageBufferAttribute,
+  type ComputeNode,
   type Node,
   type NodeBuilder,
   type StorageBufferNode,
   type UniformNode,
+  type WebGPURenderer,
 } from 'three/webgpu';
 import {
   Fn,
+  If,
+  Loop,
+  abs,
+  atomicAdd,
+  atomicStore,
   cross,
+  dot,
   float,
+  globalId,
   instanceIndex,
   ivec2,
   normalLocal,
@@ -21,7 +31,9 @@ import {
   texture,
   textureLoad,
   uint,
+  uintBitsToFloat,
   uniform,
+  uniformArray,
   vec4,
 } from 'three/tsl';
 import {
@@ -32,9 +44,16 @@ import {
   RENDER_WEBGL2_TEX_HEIGHT,
   RENDER_WEBGL2_TEX_WIDTH,
 } from '@gerry-engine/abi';
-import type { PbrMaterialSpec } from './types.js';
+import type { IndirectCullStats, PbrMaterialSpec } from './types.js';
 import { createVatSampleNodes } from './tsl-vat.js';
 import type { ClusteredLightingSystem } from './clustered-lighting.js';
+
+export const INDIRECT_DRAW_WORDS_PER_SLOT = 5 as const;
+export const INDIRECT_DEFAULT_MAX_SLOTS = 256 as const;
+
+export interface CohortIndirectBinding {
+  readonly visibleIndicesReadNode: StorageBufferNode<'uint'>;
+}
 
 export interface DualTierStorageResources {
   readonly isWebGPU: boolean;
@@ -61,7 +80,9 @@ export interface CohortShellHandle {
   readonly material: MeshStandardNodeMaterial;
   readonly uFirstInstance: UniformNode<number>;
   readonly uAnimFirst: UniformNode<number> | null;
+  readonly uVisibleBase: UniformNode<number> | null;
   readonly isVatAnimated: boolean;
+  readonly isIndirectEnabled: boolean;
 }
 
 /**
@@ -261,14 +282,20 @@ export function createCohortNodeMaterial(
   storageRes: DualTierStorageResources,
   animStorageRes?: DualTierAnimStorageResources | null,
   clusteredLighting?: ClusteredLightingSystem | null,
+  indirectBinding?: CohortIndirectBinding | null,
 ): {
   material: MeshStandardNodeMaterial;
   uFirstInstance: UniformNode<number>;
   uAnimFirst: UniformNode<number> | null;
+  uVisibleBase: UniformNode<number> | null;
 } {
   const uFirstInstance = uniform(0, 'uint') as unknown as UniformNode<number>;
   const hasVat = Boolean(spec.vat && animStorageRes);
   const uAnimFirst = hasVat ? (uniform(0, 'uint') as unknown as UniformNode<number>) : null;
+  const indirectEnabled = Boolean(storageRes.isWebGPU && indirectBinding);
+  const uVisibleBase = indirectEnabled
+    ? (uniform(0, 'uint') as unknown as UniformNode<number>)
+    : null;
 
   const mat = (
     spec.unlit
@@ -310,10 +337,19 @@ export function createCohortNodeMaterial(
   const ssboNode = storageRes.ssboNode;
   const webglTex = storageRes.webglDataTex;
 
-  const pullInstanceRecord = (): { posScale: Node<'vec4'>; rotQuat: Node<'vec4'> } => {
-    const baseTexel = (uFirstInstance as unknown as Node<'uint'>)
-      .add(instanceIndex)
-      .mul(uint(2));
+  const resolveArenaIndex = (useIndirect: boolean): Node<'uint'> => {
+    if (useIndirect && indirectBinding && uVisibleBase) {
+      return indirectBinding.visibleIndicesReadNode.element(
+        (uVisibleBase as unknown as Node<'uint'>).add(instanceIndex),
+      ) as unknown as Node<'uint'>;
+    }
+    return (uFirstInstance as unknown as Node<'uint'>).add(instanceIndex);
+  };
+
+  const pullInstanceRecord = (
+    useIndirect: boolean,
+  ): { posScale: Node<'vec4'>; rotQuat: Node<'vec4'> } => {
+    const baseTexel = resolveArenaIndex(useIndirect).mul(uint(2));
     const nextTexel = baseTexel.add(uint(1));
 
     if (isWebGPU && ssboNode !== null) {
@@ -342,43 +378,37 @@ export function createCohortNodeMaterial(
     };
   };
 
-  let vatNodes: ReturnType<typeof createVatSampleNodes> | null = null;
-  if (spec.vat && animStorageRes && uAnimFirst) {
-    const pullAnimRecord = (): Node<'vec4'> => {
-      // Relative addressing inside RenderAnimRecord stream: uFirstInstance + instanceIndex - uAnimFirst
-      const animIdx = (uFirstInstance as unknown as Node<'uint'>)
-        .add(instanceIndex)
-        .sub(uAnimFirst as unknown as Node<'uint'>);
+  const buildVatNodes = (useIndirect: boolean): ReturnType<typeof createVatSampleNodes> | null => {
+    if (!spec.vat || !animStorageRes || !uAnimFirst) return null;
+    const animIdx = resolveArenaIndex(useIndirect).sub(uAnimFirst as unknown as Node<'uint'>);
+    let animRec: Node<'vec4'> = vec4(0, 0, 0, 0);
+    if (animStorageRes.isWebGPU && animStorageRes.ssboNode !== null) {
+      animRec = animStorageRes.ssboNode.element(animIdx) as unknown as Node<'vec4'>;
+    } else if (animStorageRes.webglDataTex !== null) {
+      const animUv = ivec2(
+        animIdx.bitAnd(uint(2047)).toInt(),
+        animIdx.shiftRight(uint(11)).toInt(),
+      );
+      animRec = textureLoad(animStorageRes.webglDataTex, animUv) as unknown as Node<'vec4'>;
+    }
+    return createVatSampleNodes(spec.vat, animRec.x, animRec.y);
+  };
 
-      if (animStorageRes.isWebGPU && animStorageRes.ssboNode !== null) {
-        return animStorageRes.ssboNode.element(animIdx) as unknown as Node<'vec4'>;
-      }
-      if (animStorageRes.webglDataTex !== null) {
-        const animUv = ivec2(
-          animIdx.bitAnd(uint(2047)).toInt(),
-          animIdx.shiftRight(uint(11)).toInt(),
-        );
-        return textureLoad(animStorageRes.webglDataTex, animUv) as unknown as Node<'vec4'>;
-      }
-      return vec4(0, 0, 0, 0);
-    };
-
-    const animRec = pullAnimRecord();
-    vatNodes = createVatSampleNodes(spec.vat, animRec.x, animRec.y);
-  }
+  const vatNodesMain = buildVatNodes(indirectEnabled);
+  const vatNodesShadow = indirectEnabled ? buildVatNodes(false) : vatNodesMain;
 
   mat.positionNode = Fn((builder: NodeBuilder) => {
-    const { posScale, rotQuat } = pullInstanceRecord();
+    const { posScale, rotQuat } = pullInstanceRecord(indirectEnabled);
 
     const nb = builder as unknown as {
       hasGeometryAttribute?: (name: string) => boolean;
     };
-    const localPos = vatNodes
-      ? positionLocal.add(vatNodes.positionDeltaNode)
+    const localPos = vatNodesMain
+      ? positionLocal.add(vatNodesMain.positionDeltaNode)
       : positionLocal;
 
     if (nb?.hasGeometryAttribute?.('normal') !== false) {
-      const baseNrm = vatNodes?.normalNode ?? normalLocal;
+      const baseNrm = vatNodesMain?.normalNode ?? normalLocal;
       normalLocal.assign(quatRotateTSL(rotQuat, baseNrm));
     }
     if (nb?.hasGeometryAttribute?.('tangent') === true) {
@@ -388,12 +418,12 @@ export function createCohortNodeMaterial(
     return quatRotateTSL(rotQuat, localPos.mul(posScale.w)).add(posScale.xyz);
   })();
 
-  // Lean position-only TRS(+VAT posDelta) pull for CSM shadow depth passes:
-  // skips normal rotation and NEVER touches vatNodes.normalNode / octahedral normal texture fetches.
+  // Lean position-only TRS(+VAT posDelta) pull for CSM/spot shadow passes (direct arena range,
+  // preserving shadow casters behind the main camera when indirect culling is active).
   mat.castShadowPositionNode = Fn(() => {
-    const { posScale, rotQuat } = pullInstanceRecord();
-    const localPos = vatNodes
-      ? positionLocal.add(vatNodes.positionDeltaNode)
+    const { posScale, rotQuat } = pullInstanceRecord(false);
+    const localPos = vatNodesShadow
+      ? positionLocal.add(vatNodesShadow.positionDeltaNode)
       : positionLocal;
     return quatRotateTSL(rotQuat, localPos.mul(posScale.w)).add(posScale.xyz);
   })();
@@ -402,7 +432,7 @@ export function createCohortNodeMaterial(
     clusteredLighting.applyDecalsToNodeMaterial(mat);
   }
 
-  return { material: mat, uFirstInstance, uAnimFirst };
+  return { material: mat, uFirstInstance, uAnimFirst, uVisibleBase };
 }
 
 /** Packs `(meshId, materialId)` (`0..65535` each) into a zero-alloc 32-bit unsigned map key. */
@@ -415,10 +445,10 @@ export function packCohortKey(meshId: number, materialId: number): number {
  * - `object.isInstancedMesh` is `undefined`, preventing `NodeMaterial.setupPosition()` from
  *   binding a 64B `instanceMatrix` VBO (`InstanceNode` skipped!).
  * - `RenderObject.getDrawParameters()` reads `instancedGeometry.instanceCount` directly and
- *   dispatches `drawIndexed(..., instanceCount)` on WebGPU and `renderInstances` / `gl_InstanceID`
- *   on WebGL 2 (including `instanceCount === 1` where ES 3.0 guarantees `gl_InstanceID === 0`).
+ *   dispatches `drawIndexed(..., instanceCount)` (or `drawIndexedIndirect` when `indirect` is bound)
+ *   on WebGPU and `renderInstances` / `gl_InstanceID` on WebGL 2.
  * - `frustumCulled = false` & `matrixAutoUpdate = false` (identity `matrixWorld`; Wasm SIMD
- *   already culls per-instance in world space).
+ *   and GPU indirect compute cull per-instance in world space).
  */
 export function createCohortShell(
   meshId: number,
@@ -430,6 +460,7 @@ export function createCohortShell(
   receiveShadow = true,
   animStorageRes?: DualTierAnimStorageResources | null,
   clusteredLighting?: ClusteredLightingSystem | null,
+  indirectBinding?: CohortIndirectBinding | null,
 ): CohortShellHandle {
   const instGeom = new THREE.InstancedBufferGeometry();
   instGeom.name = `CohortInstGeom_m${meshId}_mat${materialId}`;
@@ -442,11 +473,12 @@ export function createCohortShell(
   }
   instGeom.instanceCount = 0;
 
-  const { material, uFirstInstance, uAnimFirst } = createCohortNodeMaterial(
+  const { material, uFirstInstance, uAnimFirst, uVisibleBase } = createCohortNodeMaterial(
     spec,
     storageRes,
     animStorageRes,
     clusteredLighting,
+    indirectBinding,
   );
 
   const mesh = new THREE.Mesh(instGeom, material);
@@ -457,6 +489,23 @@ export function createCohortShell(
   mesh.receiveShadow = spec.receiveShadow ?? receiveShadow;
   mesh.visible = false;
 
+  const isIndirectEnabled = uVisibleBase !== null;
+  if (isIndirectEnabled) {
+    let savedIndirect: IndirectStorageBufferAttribute | null = null;
+    let savedIndirectOffset: number | number[] = 0;
+    mesh.onBeforeShadow = (_r, _s, _c, _sc, geom) => {
+      savedIndirect = geom.indirect;
+      savedIndirectOffset = geom.indirectOffset;
+      geom.indirect = null;
+      geom.indirectOffset = 0;
+    };
+    mesh.onAfterShadow = (_r, _s, _c, _sc, geom) => {
+      geom.indirect = savedIndirect;
+      geom.indirectOffset = savedIndirectOffset;
+      savedIndirect = null;
+    };
+  }
+
   return {
     key: packCohortKey(meshId, materialId),
     meshId,
@@ -466,6 +515,472 @@ export function createCohortShell(
     material,
     uFirstInstance,
     uAnimFirst,
+    uVisibleBase,
     isVatAnimated: uAnimFirst !== null,
+    isIndirectEnabled,
   };
+}
+
+const _frustumProjViewScratch = new THREE.Matrix4();
+
+/**
+ * Extracts the 6 normalized inward-pointing world-space frustum planes (`[nx, ny, nz, d]`)
+ * matching `THREE.Frustum.setFromProjectionMatrix` for both WebGPU (`[0,1]`) and WebGL (`[-1,1]`)
+ * as well as reversed-depth (`reversedDepthBuffer = true`) and standard depth.
+ */
+export function extractFrustumPlanes6(
+  camera: THREE.Camera,
+  out: THREE.Vector4[] = Array.from({ length: 6 }, () => new THREE.Vector4()),
+): THREE.Vector4[] {
+  camera.updateMatrixWorld();
+  if ('updateProjectionMatrix' in camera && typeof camera.updateProjectionMatrix === 'function') {
+    camera.updateProjectionMatrix();
+  }
+  _frustumProjViewScratch.multiplyMatrices(
+    camera.projectionMatrix,
+    camera.matrixWorldInverse,
+  );
+  const me = _frustumProjViewScratch.elements;
+  const me0 = me[0]!, me1 = me[1]!, me2 = me[2]!, me3 = me[3]!;
+  const me4 = me[4]!, me5 = me[5]!, me6 = me[6]!, me7 = me[7]!;
+  const me8 = me[8]!, me9 = me[9]!, me10 = me[10]!, me11 = me[11]!;
+  const me12 = me[12]!, me13 = me[13]!, me14 = me[14]!, me15 = me[15]!;
+
+  const setNorm = (idx: number, x: number, y: number, z: number, w: number): void => {
+    const len = Math.hypot(x, y, z) || 1;
+    const inv = 1 / len;
+    out[idx]!.set(x * inv, y * inv, z * inv, w * inv);
+  };
+
+  setNorm(0, me3 - me0, me7 - me4, me11 - me8, me15 - me12);
+  setNorm(1, me3 + me0, me7 + me4, me11 + me8, me15 + me12);
+  setNorm(2, me3 + me1, me7 + me5, me11 + me9, me15 + me13);
+  setNorm(3, me3 - me1, me7 - me5, me11 - me9, me15 - me13);
+
+  const reversedDepth = (camera as unknown as { reversedDepth?: boolean }).reversedDepth === true;
+  const coordSystem = camera.coordinateSystem;
+
+  if (reversedDepth) {
+    setNorm(4, me2, me6, me10, me14); // far
+    setNorm(5, me3 - me2, me7 - me6, me11 - me10, me15 - me14); // near
+  } else {
+    setNorm(4, me3 - me2, me7 - me6, me11 - me10, me15 - me14); // far
+    if (coordSystem === THREE.WebGPUCoordinateSystem) {
+      setNorm(5, me2, me6, me10, me14); // near
+    } else {
+      setNorm(5, me3 + me2, me7 + me6, me11 + me10, me15 + me14); // near
+    }
+  }
+
+  return out;
+}
+
+/** Pure-CPU reference sphere vs 6 frustum planes test matching `CohortIndirectCuller` GPU compute. */
+export function sphereIntersectsFrustum6Cpu(
+  planes: readonly THREE.Vector4[],
+  cx: number,
+  cy: number,
+  cz: number,
+  radius: number,
+): boolean {
+  const negR = -radius;
+  for (let i = 0; i < 6; i++) {
+    const p = planes[i]!;
+    if (p.x * cx + p.y * cy + p.z * cz + p.w < negR) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Pure-CPU reference compaction matching `CohortIndirectCuller` over `[firstInstance .. firstInstance + count)`.
+ * Used for deterministic parity verification against the GPU compute indirect kernel.
+ */
+export function cullBucketInstancesCpu(
+  planes: readonly THREE.Vector4[],
+  instancesF32: ArrayLike<number>,
+  firstInstance: number,
+  count: number,
+  boundingRadius: number,
+  outVisibleIndices?: Uint32Array,
+  outOffset = 0,
+): number {
+  let visible = 0;
+  for (let i = 0; i < count; i++) {
+    const arenaIdx = firstInstance + i;
+    const base = arenaIdx * RENDER_INSTANCE_FLOATS;
+    const cx = instancesF32[base] ?? 0;
+    const cy = instancesF32[base + 1] ?? 0;
+    const cz = instancesF32[base + 2] ?? 0;
+    const sc = Math.abs(instancesF32[base + 3] ?? 1);
+    if (sphereIntersectsFrustum6Cpu(planes, cx, cy, cz, boundingRadius * sc)) {
+      if (outVisibleIndices) {
+        outVisibleIndices[outOffset + visible] = arenaIdx >>> 0;
+      }
+      visible += 1;
+    }
+  }
+  return visible;
+}
+
+const _f32ToU32ScratchF = new Float32Array(1);
+const _f32ToU32ScratchU = new Uint32Array(_f32ToU32ScratchF.buffer);
+
+function floatToU32Bits(v: number): number {
+  _f32ToU32ScratchF[0] = v;
+  return _f32ToU32ScratchU[0] ?? 0;
+}
+
+/**
+ * WebGPU secondary compute frustum-culling + indirect draw compaction pass (`drawIndexedIndirect` / `drawIndirect`).
+ *
+ * - Pass 1 (`resetComputeNode`): zeros atomic `instanceCount` and initializes `[drawCount, 0, firstIndex, 0, 0]`
+ *   for active slots inside `IndirectStorageBufferAttribute` (`5 u32`s per slot).
+ * - Pass 2 (`cullComputeNode`): tests every instance in `[firstInstance .. firstInstance + count)` against
+ *   the 6 camera frustum planes, atomically increments `indirect[slot * 5 + 1]`, and compacts visible
+ *   arena indices into `visibleIndicesAttr` (`u32[]`).
+ */
+export class CohortIndirectCuller {
+  public readonly isSupported: boolean;
+  public readonly maxSlots: number;
+  public readonly maxInstances: number;
+
+  public readonly indirectAttr: IndirectStorageBufferAttribute | null;
+  public readonly visibleIndicesAttr: StorageBufferAttribute | null;
+  public readonly visibleIndicesReadNode: StorageBufferNode<'uint'> | null;
+  public readonly slotRangesAttr: StorageBufferAttribute | null;
+  public readonly slotDrawMetaAttr: StorageBufferAttribute | null;
+  public readonly resetComputeNode: ComputeNode | null;
+  public readonly cullComputeNode: ComputeNode | null;
+
+  private readonly storageRes: DualTierStorageResources;
+  private readonly indirectArray: Uint32Array | null;
+  private readonly visibleIndicesArray: Uint32Array | null;
+  private readonly slotRangesU32: Uint32Array | null;
+  private readonly slotDrawMetaU32: Uint32Array | null;
+  private readonly frustumPlaneVec4s: THREE.Vector4[] = Array.from(
+    { length: 6 },
+    () => new THREE.Vector4(),
+  );
+  private readonly uFrustumPlanes: ReturnType<typeof uniformArray<'vec4'>>;
+  private readonly uActiveSlots: UniformNode<number>;
+  private readonly uTotalInstances: UniformNode<number>;
+
+  private activeSlotCount = 0;
+  private totalInputInstances = 0;
+  private totalDispatches = 0;
+
+  constructor(
+    storageRes: DualTierStorageResources,
+    maxSlots: number = INDIRECT_DEFAULT_MAX_SLOTS,
+    maxInstances: number = RENDER_MAX_INSTANCES,
+  ) {
+    this.storageRes = storageRes;
+    this.maxSlots = Math.max(1, maxSlots);
+    this.maxInstances = Math.max(1, maxInstances);
+    this.isSupported = Boolean(storageRes.isWebGPU && storageRes.ssboNode !== null);
+
+    this.uActiveSlots = uniform(0, 'uint') as unknown as UniformNode<number>;
+    this.uTotalInstances = uniform(0, 'uint') as unknown as UniformNode<number>;
+    this.uFrustumPlanes = uniformArray<'vec4'>(this.frustumPlaneVec4s, 'vec4');
+
+    if (!this.isSupported) {
+      this.indirectAttr = null;
+      this.visibleIndicesAttr = null;
+      this.visibleIndicesReadNode = null;
+      this.slotRangesAttr = null;
+      this.slotDrawMetaAttr = null;
+      this.indirectArray = null;
+      this.visibleIndicesArray = null;
+      this.slotRangesU32 = null;
+      this.slotDrawMetaU32 = null;
+      this.resetComputeNode = null;
+      this.cullComputeNode = null;
+      return;
+    }
+
+    this.indirectArray = new Uint32Array(this.maxSlots * INDIRECT_DRAW_WORDS_PER_SLOT);
+    this.indirectAttr = new IndirectStorageBufferAttribute(this.indirectArray, 1);
+
+    this.visibleIndicesArray = new Uint32Array(this.maxInstances);
+    this.visibleIndicesAttr = new StorageBufferAttribute(
+      this.visibleIndicesArray,
+      1,
+    );
+    this.visibleIndicesReadNode = storage(
+      this.visibleIndicesAttr,
+      'uint',
+    ).toReadOnly() as unknown as StorageBufferNode<'uint'>;
+    const visibleIndicesWriteNode = storage(
+      this.visibleIndicesAttr,
+      'uint',
+    ) as unknown as StorageBufferNode<'uint'>;
+
+    this.slotRangesU32 = new Uint32Array(this.maxSlots * 4);
+    this.slotRangesAttr = new StorageBufferAttribute(this.slotRangesU32, 4);
+    const slotRangesReadNode = storage(
+      this.slotRangesAttr,
+      'uvec4',
+    ).toReadOnly() as unknown as StorageBufferNode<'uvec4'>;
+
+    this.slotDrawMetaU32 = new Uint32Array(this.maxSlots * 4);
+    this.slotDrawMetaAttr = new StorageBufferAttribute(this.slotDrawMetaU32, 4);
+    const slotDrawMetaReadNode = storage(
+      this.slotDrawMetaAttr,
+      'uvec4',
+    ).toReadOnly() as unknown as StorageBufferNode<'uvec4'>;
+
+    const indirectAtomicNode = storage(
+      this.indirectAttr,
+      'uint',
+    ).toAtomic() as unknown as StorageBufferNode<'uint'>;
+
+    const uActiveSlotsNode = this.uActiveSlots as unknown as Node<'uint'>;
+    const uTotalInstancesNode = this.uTotalInstances as unknown as Node<'uint'>;
+    const instanceSsboRead = storageRes.ssboNode!;
+
+    const resetFn = Fn(() => {
+      const slot = globalId.x.toConst();
+      If(slot.lessThan(uActiveSlotsNode), () => {
+        const meta = slotDrawMetaReadNode.element(slot).toConst();
+        const baseWord = slot.mul(uint(INDIRECT_DRAW_WORDS_PER_SLOT)).toConst();
+        atomicStore(indirectAtomicNode.element(baseWord), meta.x);
+        atomicStore(indirectAtomicNode.element(baseWord.add(uint(1))), uint(0));
+        atomicStore(indirectAtomicNode.element(baseWord.add(uint(2))), meta.y);
+        atomicStore(indirectAtomicNode.element(baseWord.add(uint(3))), uint(0));
+        atomicStore(indirectAtomicNode.element(baseWord.add(uint(4))), uint(0));
+      });
+    });
+
+    const resetNode = (
+      resetFn() as unknown as { computeKernel: (ws: number[]) => ComputeNode }
+    ).computeKernel([64, 1, 1]);
+    resetNode.setName('CohortIndirectReset');
+    this.resetComputeNode = resetNode;
+
+    const cullFn = Fn(() => {
+      const gid = globalId.x.toConst();
+      If(gid.lessThan(uTotalInstancesNode), () => {
+        const lo = uint(0).toVar();
+        const hi = uActiveSlotsNode.sub(uint(1)).toVar();
+        Loop(uint(8), () => {
+          If(lo.lessThan(hi), () => {
+            const mid = lo.add(hi).shiftRight(uint(1)).toConst();
+            const midEnd = slotRangesReadNode.element(mid).y;
+            If(gid.lessThan(midEnd), () => {
+              hi.assign(mid);
+            }).Else(() => {
+              lo.assign(mid.add(uint(1)));
+            });
+          });
+        });
+
+        const slot = lo.toConst();
+        const sRange = slotRangesReadNode.element(slot).toConst();
+        const sMeta = slotDrawMetaReadNode.element(slot).toConst();
+        const localIdx = gid.sub(sRange.x).toConst();
+        const arenaIdx = sRange.z.add(localIdx).toConst();
+
+        const posScale = instanceSsboRead.element(arenaIdx.mul(uint(2))).toConst();
+        const worldCenter = posScale.xyz;
+        const worldRadius = (uintBitsToFloat(sMeta.z) as unknown as Node<'float'>)
+          .mul(abs(posScale.w))
+          .toConst();
+        const negR = worldRadius.negate().toConst();
+
+        const p0 = this.uFrustumPlanes.element(uint(0));
+        const p1 = this.uFrustumPlanes.element(uint(1));
+        const p2 = this.uFrustumPlanes.element(uint(2));
+        const p3 = this.uFrustumPlanes.element(uint(3));
+        const p4 = this.uFrustumPlanes.element(uint(4));
+        const p5 = this.uFrustumPlanes.element(uint(5));
+
+        const visible = dot(p0.xyz, worldCenter).add(p0.w).greaterThanEqual(negR)
+          .and(dot(p1.xyz, worldCenter).add(p1.w).greaterThanEqual(negR))
+          .and(dot(p2.xyz, worldCenter).add(p2.w).greaterThanEqual(negR))
+          .and(dot(p3.xyz, worldCenter).add(p3.w).greaterThanEqual(negR))
+          .and(dot(p4.xyz, worldCenter).add(p4.w).greaterThanEqual(negR))
+          .and(dot(p5.xyz, worldCenter).add(p5.w).greaterThanEqual(negR));
+
+        If(visible, () => {
+          const outLocal = atomicAdd(
+            indirectAtomicNode.element(
+              slot.mul(uint(INDIRECT_DRAW_WORDS_PER_SLOT)).add(uint(1)),
+            ),
+            uint(1),
+          ).toConst();
+          visibleIndicesWriteNode.element(sRange.w.add(outLocal)).assign(arenaIdx);
+        });
+      });
+    });
+
+    const cullNode = (
+      cullFn() as unknown as { computeKernel: (ws: number[]) => ComputeNode }
+    ).computeKernel([64, 1, 1]);
+    cullNode.setName('CohortIndirectFrustumCull');
+    this.cullComputeNode = cullNode;
+  }
+
+  public get binding(): CohortIndirectBinding | null {
+    if (!this.isSupported || !this.visibleIndicesReadNode) return null;
+    return { visibleIndicesReadNode: this.visibleIndicesReadNode };
+  }
+
+  public get currentActiveSlotCount(): number {
+    return this.activeSlotCount;
+  }
+
+  public get currentTotalInputInstances(): number {
+    return this.totalInputInstances;
+  }
+
+  public get dispatchCount(): number {
+    return this.totalDispatches;
+  }
+
+  public getVramBytes(): number {
+    if (!this.isSupported) return 0;
+    return (
+      (this.indirectArray?.byteLength ?? 0) +
+      (this.visibleIndicesArray?.byteLength ?? 0) +
+      (this.slotRangesU32?.byteLength ?? 0) +
+      (this.slotDrawMetaU32?.byteLength ?? 0)
+    );
+  }
+
+  public beginFrame(): void {
+    this.activeSlotCount = 0;
+    this.totalInputInstances = 0;
+  }
+
+  /**
+   * Registers an active bucket range `[firstInstance .. firstInstance + instanceCount)` for
+   * GPU secondary frustum culling and binds `geometry.setIndirect(indirectAttr, slot * 20)`.
+   */
+  public enqueueSlot(
+    shell: CohortShellHandle,
+    firstInstance: number,
+    instanceCount: number,
+    boundingRadius: number,
+  ): { slot: number; visibleBase: number } | null {
+    if (
+      !this.isSupported ||
+      !this.indirectAttr ||
+      !this.slotRangesU32 ||
+      !this.slotDrawMetaU32 ||
+      instanceCount <= 0
+    ) {
+      return null;
+    }
+
+    const slot = this.activeSlotCount;
+    if (slot >= this.maxSlots || this.totalInputInstances + instanceCount > this.maxInstances) {
+      return null;
+    }
+
+    const geom = shell.instancedGeometry;
+    const posAttr = geom.getAttribute('position');
+    const totalCount = geom.index ? geom.index.count : posAttr ? posAttr.count : 0;
+    if (totalCount <= 0) {
+      return null;
+    }
+
+    const firstVertex = Math.max(0, Math.min(totalCount, geom.drawRange.start));
+    const drawCount =
+      geom.drawRange.count === Infinity
+        ? totalCount - firstVertex
+        : Math.max(0, Math.min(totalCount - firstVertex, geom.drawRange.count));
+
+    const threadStart = this.totalInputInstances;
+    const threadEnd = threadStart + instanceCount;
+    const visibleBase = threadStart;
+
+    const rBase = slot * 4;
+    this.slotRangesU32[rBase] = threadStart;
+    this.slotRangesU32[rBase + 1] = threadEnd;
+    this.slotRangesU32[rBase + 2] = firstInstance >>> 0;
+    this.slotRangesU32[rBase + 3] = visibleBase;
+
+    this.slotDrawMetaU32[rBase] = drawCount >>> 0;
+    this.slotDrawMetaU32[rBase + 1] = firstVertex >>> 0;
+    this.slotDrawMetaU32[rBase + 2] = floatToU32Bits(Math.max(0.05, boundingRadius));
+    this.slotDrawMetaU32[rBase + 3] = 0;
+
+    if (this.indirectArray) {
+      const iBase = slot * INDIRECT_DRAW_WORDS_PER_SLOT;
+      this.indirectArray[iBase] = drawCount >>> 0;
+      this.indirectArray[iBase + 1] = 0;
+      this.indirectArray[iBase + 2] = firstVertex >>> 0;
+      this.indirectArray[iBase + 3] = 0;
+      this.indirectArray[iBase + 4] = 0;
+    }
+
+    geom.setIndirect(
+      this.indirectAttr,
+      slot * INDIRECT_DRAW_WORDS_PER_SLOT * Uint32Array.BYTES_PER_ELEMENT,
+    );
+    if (shell.uVisibleBase) {
+      shell.uVisibleBase.value = visibleBase;
+    }
+
+    this.activeSlotCount = slot + 1;
+    this.totalInputInstances = threadEnd;
+    return { slot, visibleBase };
+  }
+
+  /** Dispatches reset + frustum-cull compaction compute passes for all enqueued indirect slots. */
+  public dispatch(
+    camera: THREE.Camera,
+    renderer: WebGPURenderer | null,
+  ): IndirectCullStats {
+    if (
+      !this.isSupported ||
+      this.activeSlotCount === 0 ||
+      this.totalInputInstances === 0
+    ) {
+      return { activeSlots: 0, totalInputInstances: 0, dispatches: 0 };
+    }
+
+    extractFrustumPlanes6(camera, this.frustumPlaneVec4s);
+    (this.uActiveSlots as unknown as { value: number }).value = this.activeSlotCount;
+    (this.uTotalInstances as unknown as { value: number }).value = this.totalInputInstances;
+
+    if (this.slotRangesAttr) {
+      this.slotRangesAttr.clearUpdateRanges();
+      this.slotRangesAttr.addUpdateRange(0, this.activeSlotCount * 4);
+      this.slotRangesAttr.needsUpdate = true;
+    }
+    if (this.slotDrawMetaAttr) {
+      this.slotDrawMetaAttr.clearUpdateRanges();
+      this.slotDrawMetaAttr.addUpdateRange(0, this.activeSlotCount * 4);
+      this.slotDrawMetaAttr.needsUpdate = true;
+    }
+
+    let dispatches = 0;
+    if (
+      renderer &&
+      typeof (renderer as unknown as { compute?: unknown }).compute === 'function' &&
+      this.resetComputeNode &&
+      this.cullComputeNode
+    ) {
+      const resetGroups = Math.max(1, Math.ceil(this.activeSlotCount / 64));
+      const cullGroups = Math.max(1, Math.ceil(this.totalInputInstances / 64));
+      renderer.compute(this.resetComputeNode, [resetGroups, 1, 1]);
+      renderer.compute(this.cullComputeNode, [cullGroups, 1, 1]);
+      dispatches = 2;
+      this.totalDispatches += 2;
+    }
+
+    return {
+      activeSlots: this.activeSlotCount,
+      totalInputInstances: this.totalInputInstances,
+      dispatches,
+    };
+  }
+
+  public dispose(): void {
+    this.resetComputeNode?.dispose();
+    this.cullComputeNode?.dispose();
+  }
 }

@@ -21,6 +21,7 @@ export const BLUE_NOISE_LUT_BYTES = BLUE_NOISE_LUT_SIZE * BLUE_NOISE_LUT_SIZE * 
 
 export interface PostPipelineConfig {
   readonly quality?: QualityPreset;
+  readonly isWebGPU?: boolean;
   readonly enableBloom?: boolean;
   readonly bloomStrength?: number;
   readonly bloomRadius?: number;
@@ -140,6 +141,7 @@ export function createBlueNoise64Texture(): THREE.DataTexture {
 export class EnginePostPipeline {
   private readonly renderer: WebGPURenderer;
   private readonly quality: QualityPreset;
+  private readonly webgpuBackend: boolean;
   private readonly pipeline: RenderPipeline;
   private readonly scenePass: PassNode;
   private readonly aoPrePassNode: PassNode | null;
@@ -162,10 +164,12 @@ export class EnginePostPipeline {
     this.renderer = renderer;
 
     const quality = config?.quality ?? 'competitive-120hz';
+    const isWebGPU = config?.isWebGPU ?? true;
     this.quality = quality;
+    this.webgpuBackend = isWebGPU;
     const enableBloom = config?.enableBloom ?? quality !== 'mobile-balanced';
     const enableFxaa = config?.enableFxaa ?? true;
-    const enableGtao = config?.enableGtao ?? quality !== 'mobile-balanced';
+    const enableGtao = config?.enableGtao ?? (isWebGPU ? quality !== 'mobile-balanced' : false);
     this.fxaaEnabled = enableFxaa;
 
     renderer.toneMapping = THREE.AgXToneMapping;
@@ -278,6 +282,10 @@ export class EnginePostPipeline {
 
   public get currentQuality(): QualityPreset {
     return this.quality;
+  }
+
+  public get isWebGPU(): boolean {
+    return this.webgpuBackend;
   }
 
   public get isFxaaEnabled(): boolean {
