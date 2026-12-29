@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GERRY_ABI_VERSION, GcolStatus } from '@gerry-engine/abi';
 import { SabSpscAudioTransport, type AudioCommandTransport } from '@gerry-engine/audio-host';
@@ -12,6 +13,7 @@ import {
   type SimWasmExports,
 } from '@gerry-engine/runtime';
 import { LocalBufferInputTransport } from '@gerry-engine/platform-input';
+import { collectSceneBundleInputs } from '../../../tools/asset-cooker/bundle/cook-bundle.mjs';
 import { buildSceneBundle } from '../../../tools/asset-cooker/bundle/scene-bundle.mjs';
 import { createGame, defineGame, shapes, type GerrySceneV1, type VoiceId } from '../src/index';
 import {
@@ -20,7 +22,15 @@ import {
 } from '../src/assets';
 import { GameCommandRingEncoder, buildGcolBlobFromStaticBoxes } from '../src/commands';
 import { createGameplayHost } from '../src/host';
-import { GameplayScene, SceneBundleAssetResolver } from '../src/scene';
+import { GameplayScene, SceneBundleAssetResolver, unpackGameplaySceneBundle } from '../src/scene';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
 
 async function loadRealSimWasm(): Promise<SimWasmExports> {
   const bytes = readFileSync(
@@ -178,6 +188,9 @@ describe('@gerry-engine/gameplay v0.4.0 Wave 2 (.gscnb loader, Shadow Atlas, emi
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     delete (window as { __GERRY_INSPECTOR__?: unknown }).__GERRY_INSPECTOR__;
+    while (tempDirs.length > 0) {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
   });
 
   it('resolves .glb, .vat.json, .pos.ktx2/.nrm.ktx2, .png, .f16z, collision.gcol, and sounds from unpacked .gscnb with 0 extra HTTP fetches & 0 blob: URLs, plus emitterVoice() and Shadow Atlas lights', async () => {
@@ -937,6 +950,339 @@ describe('@gerry-engine/gameplay v0.4.0 Wave 2 (.gscnb loader, Shadow Atlas, emi
       expect(commitSpy).toHaveBeenCalledTimes(1);
       expect(initConfiguredSpy).toHaveBeenCalledTimes(1);
       expect(sim.sim_static_collider_count!()).toBe(1);
+    } finally {
+      host.dispose?.();
+    }
+  });
+
+  it('resolves cook bundle --root assets/... entries across HTTP URL prefixes, relative refs, and parentRefOrUrl without stalling', () => {
+    const dummy = new Uint8Array([1, 2, 3, 4]);
+    const entries = {
+      'assets/foundry-props.glb': dummy,
+      'assets/sub/vat.json': dummy,
+      'assets/sub/tex.ktx2': dummy,
+      'assets/textures/shared.ktx2': dummy,
+    };
+
+    // 1. Default jsdom location (http://localhost:3000/) differs from sceneUrl origin (http://127.0.0.1:4173/)
+    //    -> sceneDirPrefix misses ('foundry-props.glb'), must fall through to sceneOriginPrefix ('assets/foundry-props.glb')
+    const crossOriginResolver = new SceneBundleAssetResolver(
+      entries,
+      'http://127.0.0.1:4173/assets/foundry-breach.gscnb',
+    );
+    expect(crossOriginResolver.resolvePath('foundry-props.glb#Phys_Barrel_0')).toBe(
+      'assets/foundry-props.glb',
+    );
+    expect(
+      crossOriginResolver.resolvePath('http://127.0.0.1:4173/assets/foundry-props.glb#Phys_Barrel_0'),
+    ).toBe('assets/foundry-props.glb');
+    expect(crossOriginResolver.resolvePath('assets/foundry-props.glb#Phys_Barrel_0')).toBe(
+      'assets/foundry-props.glb',
+    );
+    expect(
+      crossOriginResolver.resolvePath(
+        'http://127.0.0.1:4173/assets/assets/foundry-props.glb#Phys_Barrel_0',
+      ),
+    ).toBe('assets/foundry-props.glb');
+
+    // Nested child resolution under assets/sub/vat.json -> tex.ktx2 across relative & HTTP parentRefOrUrl
+    expect(crossOriginResolver.resolvePath('tex.ktx2', 'assets/sub/vat.json')).toBe(
+      'assets/sub/tex.ktx2',
+    );
+    expect(
+      crossOriginResolver.resolvePath('tex.ktx2', 'http://127.0.0.1:4173/assets/sub/vat.json'),
+    ).toBe('assets/sub/tex.ktx2');
+    expect(
+      crossOriginResolver.resolvePath(
+        'tex.ktx2',
+        'http://127.0.0.1:4173/assets/assets/sub/vat.json',
+      ),
+    ).toBe('assets/sub/tex.ktx2');
+    expect(crossOriginResolver.resolvePath('tex.ktx2', 'sub/vat.json')).toBe(
+      'assets/sub/tex.ktx2',
+    );
+    expect(
+      crossOriginResolver.resolvePath(
+        '../textures/shared.ktx2',
+        'http://127.0.0.1:4173/assets/sub/vat.json',
+      ),
+    ).toBe('assets/textures/shared.ktx2');
+    expect(
+      crossOriginResolver.resolvePath(
+        'http://127.0.0.1:4173/assets/sub/tex.ktx2',
+        'http://127.0.0.1:4173/assets/sub/vat.json',
+      ),
+    ).toBe('assets/sub/tex.ktx2');
+    expect(
+      crossOriginResolver.resolvePath(
+        '../foundry-props.glb#Phys_Barrel_0',
+        'http://127.0.0.1:4173/assets/sub/vat.json',
+      ),
+    ).toBe('assets/foundry-props.glb');
+
+    // Negative cases must still return null (never match external or missing paths)
+    expect(crossOriginResolver.resolvePath('https://external.cdn.test/assets/foundry-props.glb')).toBeNull();
+    expect(crossOriginResolver.resolvePath('http://127.0.0.1:4173/assets/missing.glb')).toBeNull();
+    expect(crossOriginResolver.resolvePath('missing.glb')).toBeNull();
+    expect(crossOriginResolver.resolvePath('builtin:ping')).toBeNull();
+    expect(crossOriginResolver.resolvePath('data:application/octet-stream;base64,AA==')).toBeNull();
+    expect(crossOriginResolver.resolvePath('blob:http://127.0.0.1:4173/1234')).toBeNull();
+
+    // 2. Parent existence tie-breaker: when both sub/tex.ktx2 and assets/sub/tex.ktx2 exist,
+    //    http://.../assets/sub/vat.json resolves against existing entry 'assets/sub/vat.json' first
+    const shadowedResolver = new SceneBundleAssetResolver(
+      {
+        ...entries,
+        'sub/tex.ktx2': new Uint8Array([9, 9]),
+      },
+      'http://127.0.0.1:4173/assets/foundry-breach.gscnb',
+    );
+    expect(
+      shadowedResolver.resolvePath('tex.ktx2', 'http://127.0.0.1:4173/assets/sub/vat.json'),
+    ).toBe('assets/sub/tex.ktx2');
+
+    // 3. Matching location.origin (including worker under /assets/worker.js & subpath /subapp/)
+    const origPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    try {
+      window.history.pushState({}, '', '/assets/foundry.worker.js');
+      const workerLocResolver = new SceneBundleAssetResolver(
+        entries,
+        `${window.location.origin}/assets/foundry-breach.gscnb`,
+      );
+      expect(workerLocResolver.resolvePath('foundry-props.glb#Phys_Barrel_0')).toBe(
+        'assets/foundry-props.glb',
+      );
+      expect(
+        workerLocResolver.resolvePath(
+          `${window.location.origin}/assets/foundry-props.glb#Phys_Barrel_0`,
+        ),
+      ).toBe('assets/foundry-props.glb');
+      expect(
+        workerLocResolver.resolvePath(
+          'tex.ktx2',
+          `${window.location.origin}/assets/sub/vat.json`,
+        ),
+      ).toBe('assets/sub/tex.ktx2');
+
+      window.history.pushState({}, '', '/subapp/index.html');
+      const subpathResolver = new SceneBundleAssetResolver(
+        entries,
+        `${window.location.origin}/subapp/assets/foundry-breach.gscnb`,
+      );
+      expect(subpathResolver.resolvePath('foundry-props.glb#Phys_Barrel_0')).toBe(
+        'assets/foundry-props.glb',
+      );
+      expect(
+        subpathResolver.resolvePath(
+          `${window.location.origin}/subapp/assets/foundry-props.glb#Phys_Barrel_0`,
+        ),
+      ).toBe('assets/foundry-props.glb');
+      expect(
+        subpathResolver.resolvePath(
+          'tex.ktx2',
+          `${window.location.origin}/subapp/assets/sub/vat.json`,
+        ),
+      ).toBe('assets/sub/tex.ktx2');
+    } finally {
+      window.history.pushState({}, '', origPath);
+    }
+
+    // 4. Relative sceneBaseUrl without HTTP scheme
+    const relSceneResolver = new SceneBundleAssetResolver(entries, 'assets/foundry-breach.gscnb');
+    expect(relSceneResolver.resolvePath('foundry-props.glb#Phys_Barrel_0')).toBe(
+      'assets/foundry-props.glb',
+    );
+    expect(relSceneResolver.resolvePath('tex.ktx2', 'assets/sub/vat.json')).toBe(
+      'assets/sub/tex.ktx2',
+    );
+  });
+
+  it('loads cook bundle --root assets/... .gscnb end-to-end with relative ShapeSpec.mesh, HTTP sceneUrl, and nested VAT assets with 0 extra HTTP fetches', async () => {
+    const sim = await loadRealSimWasm();
+    const publicRoot = makeTempDir('gerry-cook-root-');
+    const assetsDir = join(publicRoot, 'assets');
+    const subDir = join(assetsDir, 'sub');
+    mkdirSync(subDir, { recursive: true });
+
+    const gcolBytes = buildGcolBlobFromStaticBoxes([
+      { x: 0, y: -0.5, z: 0, hx: 16, hy: 0.5, hz: 16, absorption: 0.7 },
+    ]);
+    const glbBytes = new Uint8Array([0x67, 0x6c, 0x54, 0x46, 2, 0, 0, 0, 12, 0, 0, 0]);
+    const ktx2Pos = buildUncompressedRgba16fKtx2(2, 3);
+    const ktx2Nrm = buildUncompressedRgba16fKtx2(2, 3);
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const vatJson = {
+      schema: 'gerry.vat/1',
+      mesh: {
+        file: '../foundry-props.glb',
+        vertexCount: 3,
+        bindBounds: [[-1, -1, -1], [1, 1, 1]],
+      },
+      textures: {
+        position: { width: 2, height: 3, file: 'tex.ktx2' },
+        normal: { width: 2, height: 3, file: 'nrm.ktx2' },
+      },
+      clips: [{ id: 0, name: 'idle', firstFrame: 0, frameCount: 2, loop: true, fps: 30 }],
+    };
+    const rawSceneManifest: GerrySceneV1 = {
+      schema: 'gerry.scene/1',
+      dim: 3,
+      collision: { gcol: 'foundry-breach.gcol' },
+      staticChunks: [
+        {
+          id: 'foundry_props',
+          url: 'foundry-props.glb',
+          excludeNodes: ['Phys_Barrel_0'],
+        },
+      ],
+      assets: {
+        vatArchetypes: {
+          subVat: {
+            meshId: 7,
+            meshUrl: 'foundry-props.glb',
+            vatJsonUrl: 'sub/vat.json',
+            posKtx2Url: 'sub/tex.ktx2',
+            nrmKtx2Url: 'sub/nrm.ktx2',
+            albedoUrl: 'sub/albedo.png',
+          },
+        },
+      },
+    };
+
+    const sceneJsonPath = join(assetsDir, 'foundry-breach.gscene.json');
+    writeFileSync(join(assetsDir, 'foundry-breach.gcol'), gcolBytes);
+    writeFileSync(join(assetsDir, 'foundry-props.glb'), glbBytes);
+    writeFileSync(join(subDir, 'vat.json'), JSON.stringify(vatJson, null, 2), 'utf8');
+    writeFileSync(join(subDir, 'tex.ktx2'), ktx2Pos);
+    writeFileSync(join(subDir, 'nrm.ktx2'), ktx2Nrm);
+    writeFileSync(join(subDir, 'albedo.png'), pngBytes);
+    writeFileSync(sceneJsonPath, JSON.stringify(rawSceneManifest, null, 2), 'utf8');
+
+    const collected = collectSceneBundleInputs(sceneJsonPath, { rootDir: publicRoot });
+    expect(collected.assets.map((a) => a.path).sort()).toEqual([
+      'assets/foundry-breach.gcol',
+      'assets/foundry-props.glb',
+      'assets/sub/albedo.png',
+      'assets/sub/nrm.ktx2',
+      'assets/sub/tex.ktx2',
+      'assets/sub/vat.json',
+    ]);
+
+    const gscnbBytes = buildSceneBundle({
+      manifest: collected.manifest,
+      entries: collected.assets.map((a) => ({
+        path: a.path,
+        data: a.data,
+        role: a.roleCode,
+      })),
+    });
+    const unpacked = unpackGameplaySceneBundle(gscnbBytes);
+    const bundleEntriesObj = Object.fromEntries(unpacked.entries);
+
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async (blob: Blob) => ({ width: 8, height: 8, size: blob.size, close: vi.fn() })),
+    );
+
+    const dynamicSceneUrl = 'http://127.0.0.1:4173/assets/foundry-breach-reload.gscnb';
+    const fetchSpy = vi.fn(async (url: string) => {
+      if (String(url) === dynamicSceneUrl) {
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => gscnbBytes.slice().buffer,
+        } as unknown as Response;
+      }
+      throw new Error(`Unexpected extra HTTP fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const renderer = makeMockRenderer();
+    let sceneFacade!: GameplayScene;
+
+    const game = defineGame(
+      {
+        shapes: {
+          barrel: shapes.box(0.36, 0.54, 0.36, {
+            meshId: 0,
+            materialId: 0,
+            mesh: 'foundry-props.glb#Lid',
+          }),
+        },
+        world: { bodyCapacity: 64 },
+      },
+      (g) => {
+        sceneFacade = g.scene as GameplayScene;
+      },
+    );
+
+    const host = createGameplayHost(game);
+    const ctx: EngineGameHostContext = {
+      sim,
+      renderer: renderer as never,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      abiVersion: GERRY_ABI_VERSION,
+      features: new Map(),
+      sceneUrl: 'http://127.0.0.1:4173/assets/foundry-breach.gscnb',
+      sceneData: unpacked.manifest,
+      sceneGcolBytes: unpacked.gcolBytes ?? gcolBytes,
+      sceneBundleEntries: bundleEntriesObj,
+    };
+
+    try {
+      await host.onBeforeInit?.(ctx);
+      const ptr = sim.sim_scene_stage_alloc!(gcolBytes.byteLength);
+      new Uint8Array(sim.memory.buffer, ptr, gcolBytes.byteLength).set(gcolBytes);
+      expect(sim.sim_scene_commit!(gcolBytes.byteLength)).toBe(GcolStatus.Ok);
+      sim.sim_init_configured!();
+      await host.onInit?.(ctx);
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(renderer.loadGltfSpy).not.toHaveBeenCalled();
+      expect(renderer.loadStaticWorldChunk).not.toHaveBeenCalled();
+      expect(renderer.registerCohortGeometry).toHaveBeenCalledTimes(1);
+      expect(renderer.addStaticChunkSpy).toHaveBeenCalledTimes(1);
+      expect(renderer.registerVatCohort).toHaveBeenCalledTimes(1);
+
+      const resolver = sceneFacade.getBundleResolver()!;
+      expect(resolver.resolvePath('foundry-props.glb#Phys_Barrel_0')).toBe(
+        'assets/foundry-props.glb',
+      );
+      expect(
+        resolver.resolvePath('http://127.0.0.1:4173/assets/foundry-props.glb#Phys_Barrel_0'),
+      ).toBe('assets/foundry-props.glb');
+      expect(
+        resolver.resolvePath('tex.ktx2', 'http://127.0.0.1:4173/assets/sub/vat.json'),
+      ).toBe('assets/sub/tex.ktx2');
+
+      // Direct loadGltfAsset & fetchImageTexture with HTTP URL + relative parentRefOrUrl: 0 HTTP fetches
+      await loadGltfAsset(
+        renderer as never,
+        'http://127.0.0.1:4173/assets/foundry-props.glb',
+        resolver,
+        undefined,
+        'foundry-props.glb#Phys_Barrel_0',
+      );
+      const childAlbedo = await fetchImageTexture(
+        'http://127.0.0.1:4173/assets/sub/albedo.png',
+        true,
+        resolver,
+        'http://127.0.0.1:4173/assets/sub/vat.json',
+        'albedo.png',
+      );
+      childAlbedo.dispose();
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Dynamic load of the cooked .gscnb fetches ONLY the container itself (0 child fetches)
+      await sceneFacade.load(dynamicSceneUrl);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).toHaveBeenCalledWith(dynamicSceneUrl);
+      expect(renderer.loadGltfSpy).not.toHaveBeenCalled();
+      expect(renderer.loadStaticWorldChunk).not.toHaveBeenCalled();
+      expect(renderer.addStaticChunkSpy).toHaveBeenCalledTimes(2);
+      expect(renderer.registerVatCohort).toHaveBeenCalledTimes(2);
     } finally {
       host.dispose?.();
     }
