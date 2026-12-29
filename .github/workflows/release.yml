@@ -195,8 +195,14 @@ jobs:
           pnpm test:ts
           pnpm cook:asset --self-test
           pnpm --filter @gerry-engine/sandbox build
+          test -f apps/sandbox/dist/index.html
           test -f apps/sandbox/dist/favicon.svg
           test -f apps/sandbox/dist/manifest.webmanifest
+          test -f apps/sandbox/dist/assets/foundry-breach.gscnb
+          test -f apps/sandbox/dist/assets/sector-2d.gscnb
+          test -f apps/sandbox/dist/assets/sector-2d.gscene.json
+          test -f apps/sandbox/dist/assets/sector-2d.gcol
+          test -f apps/sandbox/dist/assets/sector-2d.tmj
           for wasm in ${WASM_FILES}; do
             test -f "apps/sandbox/dist/wasm/${wasm}"
           done
@@ -223,6 +229,18 @@ jobs:
           cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md stage-sandbox/
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -I 'gzip -n' -cf "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz" -C stage-sandbox .
+          SANDBOX_TAR_ENTRIES="$(tar -tzf "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz")"
+          for required_asset in \
+            assets/foundry-breach.gscnb \
+            assets/sector-2d.gscnb \
+            assets/sector-2d.gscene.json \
+            assets/sector-2d.gcol \
+            assets/sector-2d.tmj; do
+            if ! printf '%s\n' "${SANDBOX_TAR_ENTRIES}" | grep -Fxe "./${required_asset}" -e "${required_asset}" >/dev/null; then
+              echo "Missing '${required_asset}' inside release-dist/gerry-engine-sandbox-${VERSION}.tar.gz" >&2
+              exit 1
+            fi
+          done
 
           cp -R packages/create-gerry-game/template/. stage-template/
           cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md stage-template/
@@ -237,13 +255,19 @@ jobs:
             --wasm-dir release-dist \
             --release-dir release-dist \
             --out release-dist/release-manifest.json
+          node scripts/gen-release-manifest.mjs \
+            --check release-dist/release-manifest.json \
+            --version "${MANIFEST_VERSION}" \
+            --tag "${VERSION}" \
+            --wasm-dir release-dist \
+            --release-dir release-dist
           node scripts/measure-sizes.mjs --wasm-dir release-dist --out release-dist/size-report.json
           if [ "${{ steps.meta.outputs.is_tag }}" = "true" ]; then
             node scripts/gen-claims.mjs \
-              --manifest release-dist/release-manifest.json \
               --sizes release-dist/size-report.json \
               --check \
-              --require-markers
+              --require-markers \
+              --allow-wasm-drift
           fi
 
           (

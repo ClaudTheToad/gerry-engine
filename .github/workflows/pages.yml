@@ -108,6 +108,11 @@ jobs:
           test -f apps/sandbox/dist/index.html
           test -f apps/sandbox/dist/favicon.svg
           test -f apps/sandbox/dist/manifest.webmanifest
+          test -f apps/sandbox/dist/assets/foundry-breach.gscnb
+          test -f apps/sandbox/dist/assets/sector-2d.gscnb
+          test -f apps/sandbox/dist/assets/sector-2d.gscene.json
+          test -f apps/sandbox/dist/assets/sector-2d.gcol
+          test -f apps/sandbox/dist/assets/sector-2d.tmj
           for wasm in ${WASM_FILES}; do
             test -f "apps/sandbox/dist/wasm/${wasm}"
           done
