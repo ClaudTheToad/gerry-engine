@@ -3,7 +3,7 @@
 //! 2. 10,000 Simultaneous Projectile Stress Test (`bullets_alive >= 9_000`) & 6m Pulse bullet cancel
 //! 3. 10,800-tick Deterministic Win Replay (`slice_replay_golden`)
 
-#[cfg(feature = "dim3")]
+#[cfg(all(feature = "dim3", feature = "vertical-slice"))]
 mod slice_dim3_tests {
     use gerry_abi::{
         GameCommand, GameCommandPayload, ACTION_ABILITY_1, ACTION_ABILITY_2, ACTION_MOVE_BACKWARD,

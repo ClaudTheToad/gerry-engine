@@ -5,6 +5,66 @@ All notable changes to **Gerry Engine** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-28
+
+### Added
+- **Scene Bundle Binary Format & Pipeline (`.gscnb` / `gerry.gscene.bin/1`)**:
+  - `gerry cook bundle` CLI command (`@gerry-engine/cli` & `@gerry-engine/asset-cooker`) compiles `.gscene.json` scenes and binary assets into single-fetch `.gscnb` containers (`gerry.gscene.bin/1`) with multi-bundle digest collision keying and multi-prefix `SceneBundleAssetResolver` lookup (`@gerry-engine/gameplay` & `@gerry-engine/runtime`).
+  - `apps/sandbox` now supports `?bundle=1` to load `foundry-breach.gscnb` directly via the single-fetch binary bundle loader.
+- **Pooled Spot Shadow Atlas & WebGPU Indirect Culling (`@gerry-engine/renderer-webgpu`)**:
+  - Added a pooled lazy `2048×2048` 4-tap PCF local spot shadow atlas with WebGL2 UBO shadow matrices/rects staying within `<= 14` fragment samplers, plus a WebGL2 `high-60hz` 2-cascade CSM cap.
+  - Added `CohortIndirectCuller` WebGPU compute indirect culling with automatic Wasm culling fallback, plus `warmupScenePipelinesAsync()` for async pipeline/shader warm-up.
+  - Added `.once()` `DecalEvalStruct` binding and GLSL snippet deduplication across PBR/cohort material shaders.
+- **Opt-In Live Engine Inspector & Interactive 2D Showcase**:
+  - Added `@gerry-engine/runtime/inspector` (`./inspector`) and `EngineInspectorController` (`?inspector=1` in `apps/sandbox`) with lazy `@gerry-engine/ui-layer` mounting so default Mode A bundles pay zero inspector or UI overhead.
+  - Added `g.scene.emitterVoice(id)` binding on scene handles (`@gerry-engine/gameplay`).
+  - Added the interactive `?dim=2` (*Sector 2D — Tiled Breach*) sandbox showcase and expanded Foundry shadow-casting spot lighting.
+- **Expanded Verification & Bundle Diagnostics**:
+  - Added sorted per-chunk reporting and `--max-entry-bytes` gating to `gerry doctor --bundle` (`@gerry-engine/cli`).
+  - Expanded Playwright hardware-GPU E2E suites with `Foundry 05` and `Dim2 01` (`16` tests per browser profile across `audio-standalone`, `foundry`, and `gates`).
+
+### Changed
+- **Lockstep Version Bump (`0.4.0`)**: Synchronized workspace Rust crates (`Cargo.toml`, `Cargo.lock`), npm packages (`@gerry-engine/*`, `create-gerry-game`), `pnpm-lock.yaml`, CLI/scaffold release manifests (`0.4.0` / `v0.4.0`), `gerry-cli/0.4.0` User-Agent, examples, and documentation.
+- **Mode A & Audio Host Bundle Splitting**: Extracted standalone `worklet-entry.js` and lazy `./uploader` (`pcm-uploader.js`) and `./gate` (`gate-0-4-browser.js`) entrypoints from `@gerry-engine/audio-host`, reducing `index.js` to `23.6 KB` raw (`6.9 KB` brotli-11) and keeping the `create-gerry-game` Mode A eager scaffold entry under `100 KB` (`3,489 B` src / `3,357 B` dist) and `apps/sandbox` at `5,751 B` raw (`2,190 B` brotli-11).
+- **WebGL2 Default Post-Processing & Scene Init Dedup**: Disabled WebGL2 GTAO by default for higher frame stability and deduplicated `flushInitCommands()` initialization commands in `@gerry-engine/gameplay`.
+
+### Fixed
+- **2D (`dim2`) XY Navigation Avoidance Focus**: Fixed `gerry-sim` `dim2` navigation avoidance focus so XY camera targets and door state toggles track in 2D space (`dim2_nav_avoid_focus_tracks_xy_camera_and_door_toggle`), verified across `dim2` and `dim2,deterministic` Cargo test matrices (`81` tests each).
+
+## [0.3.0] - 2026-12-28
+
+### Added
+- **ABI v3 (`0x0003_0000`) & 6-Target Wasm Build Matrix (`crates/gerry-abi`, `crates/xtask`, `@gerry-engine/abi`)**:
+  - Upgraded `GERRY_ABI_VERSION` and `DSP_ABI_VERSION` to `0x0003_0000` (`major = 3`, `minor = 0`), adding `FEATURE_PHYSICS_QUERY` (`9`) and `FEATURE_HIERARCHY` (`10`) to `SimFeatureTableEntry`.
+  - Added `.bss`-resident `PhysicsQueryBuffer` (`crates/gerry-abi/src/physics_query.rs`, `36,928 B`, `align(64)`, `PHYSICS_QUERY_REQ_CAP = 256`, `PHYSICS_QUERY_HIT_CAP = 512`, `48 B` `PhysicsQueryRequest`, `PQ_FLAG_*` / `PQ_HIT_*` filters) and extended `crates/gerry-abi/src/game.rs` with `GAME_OP_SET_BODY_CONFIG` (`15`), `GAME_OP_CHAR_{CREATE,MOVE,REMOVE}` (`16..=18`), `GAME_OP_JOINT_{CREATE,SET_MOTOR,REMOVE}` (`19..=21`), `GAME_OP_SET_PARENT` (`22`), `GAME_OP_SET_LOCAL_POSE` (`23`), `GAME_OP_NAV_SET_TILED_GOAL` (`24`), `GAME_OP_SCENE_GROUP_SET` (`192`), `JointPayload` (`24 B`), `JOINT_KIND_*`, `BODY_CONFIG_FLAG_*`, and `PARENT_FLAG_*`.
+  - Extended `crates/gerry-abi/src/audio.rs` (`AudioSpscRingBuffer` `66,048 B` / `AUDIO_SPSC_HEADER_BYTES = 512` and `AudioTransferBatchBuffer` `4,224 B`) with lock-free `voice_ended_ring_packed` (`AUDIO_VOICE_ENDED_RING_CAPACITY = 32` `u16` voice IDs), `AUDIO_PARAM_BUS_LPF_HZ_BASE` (`16..=20` per-bus LPF cutoff), and `AUDIO_OP_SET_PARAM` (`8`), regenerating TypeScript bindings in `@gerry-engine/abi` and `packages/audio-host/src/abi.generated.ts`.
+  - Expanded `crates/xtask` (`build-wasm`) to emit **6 zero-glue Wasm targets** into `packages/abi/wasm/` (`gerry_sim_simd128.wasm`, `gerry_sim_relaxed.wasm`, `gerry_sim_2d_simd128.wasm`, `gerry_sim_2d_relaxed.wasm`, `gerry_audio_dsp.wasm`, `gerry_audio_dsp.lite.wasm`), adding opt-in `--deterministic`, `--include-slice`, and `--memory-pages <N>` build flags.
+- **Physics Queries, Character Controllers, Joints, Transform Hierarchy & Tiled Nav Core (`crates/gerry-sim`)**:
+  - Implemented `PhysicsQueryBuffer` batched and single-shot Rapier/Parry `QueryPipeline` execution (`sim_physics_query_exec`, `sim_physics_raycast`: ray closest/any, sphere/capsule/box cast, sphere overlap, point project, collision-group & `exclude_entity` filtering), runtime `BODY_CONFIG_FLAG_*` / `SHAPE_FLAG_*` (`CCD`, sensors, kinematic bodies, axis locks), `KinematicCharacterController` (`CHAR_POOL_CAP = 64`), and `ImpulseJointSet` (`JOINT_POOL_CAP = 256` fixed/prismatic/revolute/spherical/spring + motors/limits).
+  - Added on-demand heap-allocated `TransformHierarchy` (`crates/gerry-sim/src/hierarchy.rs`, `0 B` `.bss`, `HIERARCHY_MAX_CHILDREN = 8,192`, `HIERARCHY_MAX_DEPTH = 16`) propagating parent-child TRS transforms in 16-bucket topological order inside `FrameBumpArena` (`0` per-tick heap allocations) with cycle/depth guards and `PARENT_FLAG_KEEP_WORLD_POSE` / `INHERIT_ROT` / `INHERIT_SCALE`.
+  - Compacted `Box<NavWorld>` from `2,392,176 B` (`2.281 MiB`) to **`1,759,360 B` (`1.678 MiB` / `1.76 MB`)** while wiring `NavTileCache` live tiled steering (`GAME_OP_NAV_SET_TILED_GOAL`, `NAV_INFO_FLAG_TILED_CACHE`, `sim_nav_are_connected`, `sim_nav_sample_tiled`) and an 8-bucket fast uniform-cost Octile Dijkstra (`FAST_BUCKET_CAP = 2048` in `field.rs`) with exact parity against the 32-bit weighted Dial solver.
+  - Hardened deterministic math (`det_expf`, `det_logf`, `det_powf`, `det_cos_sin`) and expanded `compute_world_state_hash` (`sim_state_hash_lo` / `sim_state_hash_hi`), plus `sim_voice_occlusion` and `sim_heap_used_bytes`.
+- **Per-Bus Cytomic LPF, SPSC Voice Ended Ring, Coalescing Slab, Opus Streaming, BVH Occluders & Mix Snapshots (`crates/gerry-audio-dsp`, `@gerry-engine/audio-host`, `@gerry-engine/audio`)**:
+  - Added dirty-gated per-bus Cytomic Trapezoidal LPF (`SvfLowPassBatch4` / `StereoBellSvf`, `40..20,000 Hz` bypass), SPSC `voice_ended_ring_packed` (`32` `u16` slots), and `sim_voice_occlusion` updates in `gerry-audio-dsp`.
+  - Upgraded `PcmBankUploader` (`packages/audio-host/src/pcm-uploader.ts`) with a free-block coalescing slab allocator (`SlabFreeBlock`, `SlabAllocatorStats`) and hardened `worklet-processor.ts` Mode B / coarse-timer accounting.
+  - Added `AudioStream` (`packages/audio/src/streamer.ts`, `MAX_STREAM_SLOTS = 32`, `STREAM_PING_PONG_HALF_BYTES = 256 KiB`, `STREAM_CROSSFADE_MS = 8`) for `.gab` byte-range streaming and WebCodecs **Opus** streaming (`OpusStreamSource`, `OpusDecoderSession`, standalone chunk-free `opus-decoder.worker.ts`).
+  - Added SAH BVH-accelerated `BoxOccluders` (`packages/audio/src/occlusion/box-occluders.ts`, wall-thickness `rayIntersectAabb` probes) and priority-weighted `MixSnapshotManager` (`packages/audio/src/mix-snapshots.ts`) with per-bus gain/LPF and reverb overrides.
+- **Clustered Forward+, Half-Res Blue-Noise GTAO, StaticWorldChunkBuilder, Hero Pivot & Native `--cook-mesh` (`@gerry-engine/renderer-webgpu`, `tools/asset-cooker`)**:
+  - Added **Clustered Forward+** lighting and projected decals (`packages/renderer-webgpu/src/clustered-lighting.ts`: `CLUSTER_MAX_LIGHTS = 256`, `CLUSTER_MAX_DECALS = 256`, `CLUSTER_Z_BINS = 256`, `CLUSTER_MAX_TILES = 576` in a `71,680 B` / `70 KiB` GPU buffer layout) with verified WGSL/GLSL/`LightsNode` compilation.
+  - Added half-resolution toroidal Blue-Noise **GTAO** (`64×64` `16 KiB` `createBlueNoise64Texture()`, `GTAONode` + bilateral blur) in `post-pipeline.ts`.
+  - Added `StaticWorldChunkBuilder` (`packages/renderer-webgpu/src/static-world.ts`: `STATIC_WORLD_MAX_DRAWS_PER_CHUNK = 12`, `dynamicNodes`, material overrides, animation clips, `disposeChunk`) and hardened `HeroSkinningManager` (`pivot -> offsetGroup(-cloned.position)` preserving non-skinned baked scale/quaternions under `.position` tracks, plus `disposePooledInstance`).
+  - Prioritized 4 bpp **BC1** ahead of 8 bpp BC7 for opaque **ETC1S** textures in `basis-transcoder.worker.ts`, hardened `gerry.vat/1` manifests, and added native zero-`gltfpack` `--cook-mesh` 3-tier LOD generation (`1.0, 0.5, 0.25` via `tools/asset-cooker/gltf/cook-mesh.mjs` and `asset-cooker-core.ts` using `EXT_meshopt_compression` + `KHR_mesh_quantization`).
+- **Declarative `GerrySceneV1` (`.gscene/1`), Lazy Mode A/B SDK v1.0, Input/UI, CLI Cook/Doctor & Foundry Breach Dogfooding (`@gerry-engine/runtime`, `@gerry-engine/gameplay`, `@gerry-engine/platform-input`, `@gerry-engine/ui-layer`, `@gerry-engine/cli`, `create-gerry-game`, `apps/sandbox`)**:
+  - Added `GerrySceneV1` (`gerry.scene/1` loader & `SceneFacade`), `defineGame()`, `createGame()`, `hostGameWorker()`, `AnimWorld` VAT crowd batches (`spawnVatCrowdBatch`, `spawnVatEntity`), and full `g.world`, `g.audio`, `g.camera`, `g.input`, `g.ui`, `g.scene`, and `g.ai` facades keeping the Mode A main-thread entry free of eager `three`/`runtime-core`/`audio-host` imports.
+  - Added `ActionSpec` mouse/gamepad button bindings (`KeybindRegistry`), idempotent pointer-captured `TouchControls` (`>= 48px` touch targets), and conditional slice pause controls (`EngineUiOverlay`).
+  - Added `gerry cook <collision|vat|mesh|scene>` (with staged standalone `packages/cli/cooker/`), `gerry doctor --bundle <distDir>` (BFS traversal of eager startup JS validating `<= 163,840 B` / `160 KiB` + zero eager `three` references), and `dim2` Wasm/template parity across `@gerry-engine/cli`, `@gerry-engine/vite-plugin`, and `create-gerry-game`.
+  - Migrated **The Foundry Breach** showcase (`apps/sandbox`) to `foundry-breach.gscene.json` (`gerry.scene/1`) + `foundry.game.ts` + 3-line `foundry.worker.ts`, removing legacy `foundry-host.ts` (`-1,124` lines) while passing all Playwright E2E and bundle size gates.
+
+### Changed
+- **Lockstep `0.3.0` Release & Benchmark Hardware Label**:
+  - Bumped all workspace Rust crates (`Cargo.toml`, `Cargo.lock`), `@gerry-engine/*` packages, `create-gerry-game`, apps, examples, CLI User-Agent, and `release-manifest.json` files to `0.3.0` (`ABI 0x00030000`).
+  - Updated `Ultra` tier processor reference from `9950X3D` to `7950X3D` (matching the actual test workstation in `docs/ai/RESULTS.md`) and enforced `scripts/gen-claims.mjs --check --require-markers` in `.github/workflows/ci.yml`.
+
 ## [0.2.0] - Unreleased
 
 ### Added
@@ -63,4 +123,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Renderer, Runtime, Input, UI & Tooling**: Replaced Three `KTX2Loader` inheritance with standalone `CspSafeKTX2Loader` (eliminating `57.5 KB` dead `basis_transcoder-*.js` emission and fixing cubemap `face` arg), isolated Basis transcoder worker CSP (`'unsafe-eval'` strictly scoped away from document/engine worker), added zero-`blob:` GLB `createImageBitmap` decoder, fixed `?noPost=1` to genuinely skip `EnginePostPipeline` and render fallback HUD with MSAA, wrapped FXAA input in a depthless `rtt` target, added `onDeviceLost`/`onContextRestored` recovery hooks & tuned CSM bias/bidirectional resize `far`, added post-READY worker crash teardown + idempotent `dispose()` + `pageshow` BFCache recovery, fixed initial FPS seeding & hitch clamping + paused resize input zeroing, fixed L2/R2 trigger double-fire & unlocked drag pointer capture, resolved all 4 WCAG 2.1 AA Pause UI ARIA issues + 2-column 720p fit + Mouse Sensitivity / Invert-Y controls, fixed `tools/asset-cooker` normal maps (3-channel RGB), 80 B bounded KTX2 reads, `in===out` rejection & `--root` containment, added `favicon.svg` to both apps, and expanded Playwright E2E to 9 gates.
 - **GitHub Distribution, CI/CD, Legal & Scripts**: Fixed P0 mutually exclusive `gh release create --notes-file --generate-notes` in `release.yml` via `gh api` notes synthesis, upgraded all GitHub Actions across `ci.yml`/`pages.yml`/`release.yml` to live-verified Node 24 / shell-composite SHAs (including `upload-pages-artifact@v5.0.1`), added `rust-audit` (`rustsec/actions/cargo-audit-install`), `dim2,deterministic` CI/MSRV coverage, post-build `xtask` binary verification, `bench-harness-dist` CI E2E upload/download, `pages.yml` base-path & `favicon.svg` checks, full 9-manifest + `CHANGELOG.md` release parity, fixed Cloudflare Pages `_headers` invalid multi-splat patterns, reproduced verbatim `libm-0.2.16/LICENSE.txt` copyrights & Basis/Zstd/Emscripten attributions in `THIRD_PARTY_NOTICES.md`, added local release staging dirs to `.gitignore`, and added `--allow-noop` + GitHub Pages Live Demo URL substitution support to `scripts/configure-repo.mjs`.
 
+[0.4.0]: https://github.com/alexandrecoutu82-source/gerry-engine/releases/tag/v0.4.0
+[0.3.0]: https://github.com/alexandrecoutu82-source/gerry-engine/releases/tag/v0.3.0
 [0.1.0]: https://github.com/alexandrecoutu82-source/gerry-engine/releases/tag/v0.1.0

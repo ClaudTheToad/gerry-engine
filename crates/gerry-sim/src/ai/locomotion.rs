@@ -19,12 +19,13 @@ use super::tactical::TacticalInfluenceMaps;
 use crate::aosoa::{AoSoAWorld, WORLD_MAX_CHUNKS4, WORLD_MAX_ENTITIES};
 use crate::arena::FrameBumpArena;
 use crate::entities::EntityRegistry;
+use crate::nav::field::NavFieldSolver;
 use crate::nav::grid::NavGrid;
-use crate::nav::{FlowQuery, NavWorld};
+use crate::nav::NavWorld;
 use crate::physics::det_cos_sin;
 use gerry_abi::{
-    AiBudgetConfig, AI_BRAIN_CROWD_FSM, AI_LOD_CROWD, AI_LOD_DORMANT, AI_LOD_REDUCED, NAV_AT_GOAL,
-    NAV_MAX_SLOTS, NAV_UNREACHED, NAV_WALL,
+    AiBudgetConfig, AI_BRAIN_CROWD_FSM, AI_LOD_CROWD, AI_LOD_DORMANT, AI_LOD_REDUCED,
+    GAME_NONE_ENTITY, NAV_AT_GOAL, NAV_MAX_SLOTS, NAV_UNREACHED, NAV_WALL,
 };
 
 /// Number of directional slots in the Context Steering map (`22.5 deg` spacing).
@@ -183,38 +184,38 @@ struct NavFastView<'a> {
 
 impl<'a> NavFastView<'a> {
     #[inline]
-    fn from_nav(nav: &'a NavWorld) -> Option<Self> {
-        let w = nav.grid.desc.w as usize;
-        let h = nav.grid.desc.h as usize;
+    fn from_parts(grid: &'a NavGrid, solver: &'a NavFieldSolver) -> Option<Self> {
+        let w = grid.desc.w as usize;
+        let h = grid.desc.h as usize;
         let cells = w * h;
         if w < 3 || h < 3 || cells == 0 {
             return None;
         }
         Some(Self {
-            cost: &nav.grid.cost[..cells],
+            cost: &grid.cost[..cells],
             flow: [
-                &nav.solver.front_flow(0)[..cells],
-                &nav.solver.front_flow(1)[..cells],
-                &nav.solver.front_flow(2)[..cells],
-                &nav.solver.front_flow(3)[..cells],
+                &solver.front_flow(0)[..cells],
+                &solver.front_flow(1)[..cells],
+                &solver.front_flow(2)[..cells],
+                &solver.front_flow(3)[..cells],
             ],
             goal_center: [
-                nav.solver.jobs[0].goal_center,
-                nav.solver.jobs[1].goal_center,
-                nav.solver.jobs[2].goal_center,
-                nav.solver.jobs[3].goal_center,
+                solver.jobs[0].goal_center,
+                solver.jobs[1].goal_center,
+                solver.jobs[2].goal_center,
+                solver.jobs[3].goal_center,
             ],
             slot_ready: [
-                nav.slot_is_ready(0),
-                nav.slot_is_ready(1),
-                nav.slot_is_ready(2),
-                nav.slot_is_ready(3),
+                solver.jobs[0].active && solver.jobs[0].ready,
+                solver.jobs[1].active && solver.jobs[1].ready,
+                solver.jobs[2].active && solver.jobs[2].ready,
+                solver.jobs[3].active && solver.jobs[3].ready,
             ],
-            lut_x: &nav.solver.lut_x,
-            lut_z: &nav.solver.lut_z,
-            ox: nav.grid.desc.origin[0],
-            oz: nav.grid.desc.origin[1],
-            inv_cell: nav.grid.inv_cell,
+            lut_x: &solver.lut_x,
+            lut_z: &solver.lut_z,
+            ox: grid.desc.origin[0],
+            oz: grid.desc.origin[1],
+            inv_cell: grid.inv_cell,
             w,
             wf: w as f32,
             hf: h as f32,
@@ -549,7 +550,7 @@ pub fn step_locomotion(
     hot: &mut HotAgentArrays,
     rich: &mut RichAgentPool,
     defs: &AgentDefTable,
-    nav: Option<&NavWorld>,
+    nav: Option<&mut NavWorld>,
     influence: &TacticalInfluenceMaps,
     budget: &AiBudgetConfig,
     focus_pos: [f32; 3],
@@ -589,7 +590,7 @@ pub fn step_locomotion_with_hint(
     hot: &mut HotAgentArrays,
     rich: &mut RichAgentPool,
     defs: &AgentDefTable,
-    nav: Option<&NavWorld>,
+    mut nav: Option<&mut NavWorld>,
     influence: &TacticalInfluenceMaps,
     budget: &AiBudgetConfig,
     focus_pos: [f32; 3],
@@ -601,6 +602,33 @@ pub fn step_locomotion_with_hint(
 ) {
     if factions.mask_ai_active.is_empty() || !dt_step.is_finite() || dt_step <= 0.0 {
         return;
+    }
+
+    if let Some(n) = nav.as_deref_mut() {
+        if n.tiled_enabled && n.tiles.seen_grid_hash != n.grid.grid_hash {
+            n.tiles.sync_with_grid(&mut n.grid);
+        } else if !n.tiled_enabled && rich.used_count() > 0 {
+            let mut need_tiles = false;
+            factions.mask_ai_active.for_each_entity(|eid| {
+                if need_tiles {
+                    return;
+                }
+                let idx = eid as usize;
+                if hot.state[idx] != AI_STATE_DEAD
+                    && hot.state[idx] != AI_STATE_IDLE
+                    && hot.nav_slot(idx).is_none()
+                    && (hot.rich_slot[idx] != NO_RICH_SLOT
+                        || (hot.brain_kind(idx) != AI_BRAIN_CROWD_FSM
+                            && hot.lod_tier(idx) < AI_LOD_CROWD))
+                {
+                    need_tiles = true;
+                }
+            });
+            if need_tiles {
+                n.tiled_enabled = true;
+                n.tiles.sync_with_grid(&mut n.grid);
+            }
+        }
     }
 
     let orca_cap = budget.avoid_max_near;
@@ -619,8 +647,16 @@ pub fn step_locomotion_with_hint(
         None
     };
 
-    let nav_view = nav.and_then(NavFastView::from_nav);
-    let nav_grid = nav.map(|n| &n.grid);
+    let (nav_view, nav_grid, nav_solver, mut nav_tiles) = match nav {
+        Some(n) => {
+            let grid = &n.grid;
+            let solver = &n.solver;
+            let tiles = &mut n.tiles;
+            let view = NavFastView::from_parts(grid, solver);
+            (view, Some(grid), Some(solver), Some(tiles))
+        }
+        None => (None, None, None, None),
+    };
     let slot_dirs = if need_neighbor_idx {
         Some(context_slot_dirs())
     } else {
@@ -723,17 +759,29 @@ pub fn step_locomotion_with_hint(
                 let az = if use_xy { apos[1] } else { apos[2] };
 
                 let (goal_dir, desired_speed) = compute_goal_direction(
-                    agent_idx, a_idx, state, ax, az, def, hot, rich, entities, aosoa, nav, use_xy,
+                    agent_idx,
+                    a_idx,
+                    state,
+                    ax,
+                    az,
+                    def,
+                    hot,
+                    rich,
+                    entities,
+                    aosoa,
+                    nav_view.as_ref(),
+                    nav_grid,
+                    nav_solver,
+                    nav_tiles.as_deref_mut(),
+                    use_xy,
                 );
-
-                let do_context_orca =
-                    lod <= AI_LOD_REDUCED && near_orca_evals < orca_cap && slot_dirs.is_some();
 
                 let (mut vx, mut vz) = if desired_speed <= 1.0e-4 {
                     (0.0f32, 0.0f32)
-                } else if !do_context_orca {
-                    (goal_dir[0] * desired_speed, goal_dir[1] * desired_speed)
-                } else {
+                } else if let Some(dirs) = slot_dirs
+                    .as_ref()
+                    .filter(|_| lod <= AI_LOD_REDUCED && near_orca_evals < orca_cap)
+                {
                     near_orca_evals += 1;
                     compute_context_and_orca_vel(
                         agent_idx,
@@ -743,7 +791,7 @@ pub fn step_locomotion_with_hint(
                         goal_dir,
                         desired_speed,
                         def.separation_radius,
-                        slot_dirs.as_ref().unwrap(),
+                        dirs,
                         aosoa,
                         neighbor_idx.as_ref(),
                         nav_view.as_ref(),
@@ -752,6 +800,8 @@ pub fn step_locomotion_with_hint(
                         use_xy,
                         tick,
                     )
+                } else {
+                    (goal_dir[0] * desired_speed, goal_dir[1] * desired_speed)
                 };
 
                 if rslot != NO_RICH_SLOT && desired_speed > 0.1 {
@@ -1196,15 +1246,14 @@ fn step_crowd_chunk4(
 
 #[allow(clippy::too_many_arguments)]
 fn sample_nav_slot_dir(
-    nav: Option<&NavWorld>,
+    nav_view: Option<&NavFastView<'_>>,
     nav_slot: Option<u8>,
     ax: f32,
     az: f32,
 ) -> Option<[f32; 2]> {
-    let (n, slot) = (nav?, nav_slot?);
+    let (v, slot) = (nav_view?, nav_slot?);
     let s = slot as usize;
-    if n.slot_is_ready(s) {
-        let (code, dir) = n.sample_flow_smooth(s, ax, az);
+    if let Some((code, dir)) = v.sample_fast_dir(s, ax, az) {
         if code != NAV_WALL && code != NAV_UNREACHED && code != NAV_AT_GOAL {
             return Some(dir);
         }
@@ -1220,8 +1269,12 @@ fn follow_astar_or_direct(
     speed: f32,
     rslot: u16,
     rich: &mut RichAgentPool,
-    nav: Option<&NavWorld>,
+    nav_view: Option<&NavFastView<'_>>,
+    nav_grid: Option<&crate::nav::grid::NavGrid>,
+    nav_solver: Option<&crate::nav::field::NavFieldSolver>,
+    nav_tiles: Option<&mut crate::nav::tiles::NavTileCache>,
     nav_slot: Option<u8>,
+    goal_tag: u64,
     use_xy: bool,
 ) -> ([f32; 2], f32) {
     let tz = if use_xy { target_pt[1] } else { target_pt[2] };
@@ -1247,8 +1300,23 @@ fn follow_astar_or_direct(
         }
     }
 
-    if let Some(dir) = sample_nav_slot_dir(nav, nav_slot, ax, az) {
+    if let Some(dir) = sample_nav_slot_dir(nav_view, nav_slot, ax, az) {
         return (dir, speed);
+    }
+
+    if let (Some(g), Some(sol), Some(tiles)) = (nav_grid, nav_solver, nav_tiles) {
+        if tiles.sector_count > 0 && !g.grid_line_of_sight(ax, az, tx, tz) {
+            if let Some(key) = crate::nav::tiles::GoalKey::from_world(goal_tag, tx, tz, g) {
+                let (code, dir) =
+                    tiles.sample_goal_flow_synced(key, ax, az, g, &sol.lut_x, &sol.lut_z);
+                if code == NAV_UNREACHED {
+                    return ([0.0, 0.0], 0.0);
+                }
+                if dir[0] != 0.0 || dir[1] != 0.0 {
+                    return (dir, speed);
+                }
+            }
+        }
     }
 
     let dx = tx - ax;
@@ -1264,7 +1332,7 @@ fn follow_astar_or_direct(
 
 #[allow(clippy::too_many_arguments)]
 fn compute_goal_direction(
-    _agent_idx: u32,
+    agent_idx: u32,
     a_idx: usize,
     state: u8,
     ax: f32,
@@ -1274,17 +1342,25 @@ fn compute_goal_direction(
     rich: &mut RichAgentPool,
     entities: Option<&EntityRegistry>,
     aosoa: &AoSoAWorld,
-    nav: Option<&NavWorld>,
+    nav_view: Option<&NavFastView<'_>>,
+    nav_grid: Option<&crate::nav::grid::NavGrid>,
+    nav_solver: Option<&crate::nav::field::NavFieldSolver>,
+    nav_tiles: Option<&mut crate::nav::tiles::NavTileCache>,
     use_xy: bool,
 ) -> ([f32; 2], f32) {
     let rslot = hot.rich_slot[a_idx];
     let speed = def.move_speed;
     let nav_slot = hot.nav_slot(a_idx);
+    let target_tag = if hot.target_handle[a_idx] != GAME_NONE_ENTITY {
+        0x4000_0000_0000_0000u64 | (hot.target_handle[a_idx] as u64)
+    } else {
+        0x8000_0000_0000_0000u64 | (agent_idx as u64)
+    };
 
     match state {
         AI_STATE_IDLE => ([0.0, 0.0], 0.0),
         AI_STATE_PATROL => {
-            if let Some(dir) = sample_nav_slot_dir(nav, nav_slot, ax, az) {
+            if let Some(dir) = sample_nav_slot_dir(nav_view, nav_slot, ax, az) {
                 (dir, speed * 0.65)
             } else {
                 ([0.0, 0.0], 0.0)
@@ -1316,7 +1392,10 @@ fn compute_goal_direction(
                 }
             });
             if let Some(tp) = pt {
-                follow_astar_or_direct(tp, ax, az, speed, rslot, rich, nav, nav_slot, use_xy)
+                follow_astar_or_direct(
+                    tp, ax, az, speed, rslot, rich, nav_view, nav_grid, nav_solver, nav_tiles,
+                    nav_slot, target_tag, use_xy,
+                )
             } else {
                 ([0.0, 0.0], 0.0)
             }
@@ -1331,13 +1410,17 @@ fn compute_goal_direction(
             });
             if let Some(tp) = tac_pt {
                 return follow_astar_or_direct(
-                    tp, ax, az, speed, rslot, rich, nav, nav_slot, use_xy,
+                    tp, ax, az, speed, rslot, rich, nav_view, nav_grid, nav_solver, nav_tiles,
+                    nav_slot, target_tag, use_xy,
                 );
             }
             if let Some((tp, _)) =
                 agent_known_target_pos(a_idx, hot, rich.get(rslot), entities, aosoa)
             {
-                follow_astar_or_direct(tp, ax, az, speed, rslot, rich, nav, nav_slot, use_xy)
+                follow_astar_or_direct(
+                    tp, ax, az, speed, rslot, rich, nav_view, nav_grid, nav_solver, nav_tiles,
+                    nav_slot, target_tag, use_xy,
+                )
             } else {
                 ([0.0, 0.0], 0.0)
             }
@@ -1352,7 +1435,8 @@ fn compute_goal_direction(
             });
             if let Some(tp) = tac_pt {
                 return follow_astar_or_direct(
-                    tp, ax, az, speed, rslot, rich, nav, nav_slot, use_xy,
+                    tp, ax, az, speed, rslot, rich, nav_view, nav_grid, nav_solver, nav_tiles,
+                    nav_slot, target_tag, use_xy,
                 );
             }
             if let Some((tp, _)) =
@@ -1396,7 +1480,10 @@ fn compute_goal_direction(
             if let Some((tp, _)) =
                 agent_known_target_pos(a_idx, hot, rich.get(rslot), entities, aosoa)
             {
-                follow_astar_or_direct(tp, ax, az, speed, rslot, rich, nav, nav_slot, use_xy)
+                follow_astar_or_direct(
+                    tp, ax, az, speed, rslot, rich, nav_view, nav_grid, nav_solver, nav_tiles,
+                    nav_slot, target_tag, use_xy,
+                )
             } else {
                 ([0.0, 0.0], 0.0)
             }

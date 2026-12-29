@@ -33,6 +33,8 @@ export interface EngineUiOverlayOptions {
   readonly initialAutoFire?: boolean;
   readonly initialAimAssist?: boolean;
   readonly initialCaptionScale?: CaptionScale;
+  /** Optional flag to render all legacy `?mode=slice` pause controls even without per-control handlers. */
+  readonly showSliceControls?: boolean;
   /** Optional CSP nonce applied only if falling back to a `<style>` element when constructable `CSSStyleSheet` is unavailable. */
   readonly cspNonce?: string;
   readonly onPauseChange?: (paused: boolean) => void;
@@ -215,18 +217,10 @@ export class EngineUiOverlay {
 
     title.append(brandName, brandSep, brandSub);
 
+    const showSlice = Boolean(options.showSliceControls);
+
     const headerActions = this.doc.createElement('div');
     headerActions.className = 'ge-header-actions';
-
-    const restartBtn = this.doc.createElement('button');
-    restartBtn.type = 'button';
-    restartBtn.className = 'ge-btn ge-btn--danger';
-    restartBtn.setAttribute('data-action', 'restart');
-    restartBtn.textContent = SLICE_STRINGS.pause.restart;
-    restartBtn.addEventListener('click', () => {
-      options.onRestartRequested?.();
-      this.resume();
-    });
 
     const resumeBtn = this.doc.createElement('button');
     resumeBtn.type = 'button';
@@ -236,7 +230,19 @@ export class EngineUiOverlay {
     resumeBtn.addEventListener('click', () => this.resume());
     this.resumeBtn = resumeBtn;
 
-    headerActions.append(resumeBtn, restartBtn);
+    headerActions.appendChild(resumeBtn);
+    if (showSlice || options.onRestartRequested !== undefined) {
+      const restartBtn = this.doc.createElement('button');
+      restartBtn.type = 'button';
+      restartBtn.className = 'ge-btn ge-btn--danger';
+      restartBtn.setAttribute('data-action', 'restart');
+      restartBtn.textContent = SLICE_STRINGS.pause.restart;
+      restartBtn.addEventListener('click', () => {
+        options.onRestartRequested?.();
+        this.resume();
+      });
+      headerActions.appendChild(restartBtn);
+    }
     header.append(title, headerActions);
 
     this.badgeStrip = this.doc.createElement('div');
@@ -326,33 +332,7 @@ export class EngineUiOverlay {
 
     mouseRow.append(sensLabel, invertLabel);
 
-    // Difficulty & Accessibility Section
-    const a11yHeading = this.doc.createElement('div');
-    a11yHeading.className = 'ge-section-title';
-    a11yHeading.textContent = SLICE_STRINGS.pause.accessibilityHeading;
-
-    const a11yGrid = this.doc.createElement('div');
-    a11yGrid.className = 'ge-a11y-grid';
-
-    const diffLabel = this.doc.createElement('label');
-    diffLabel.className = 'ge-checkbox-row';
-    const diffName = this.doc.createElement('span');
-    diffName.textContent = SLICE_STRINGS.pause.difficultyLabel;
-    const diffSelect = this.doc.createElement('select');
-    diffSelect.className = 'ge-select';
-    diffSelect.setAttribute('data-setting', 'difficulty');
-    for (const key of ['story', 'normal', 'stress', 'mobile'] as const) {
-      const opt = this.doc.createElement('option');
-      opt.value = key;
-      opt.textContent = SLICE_STRINGS.difficulties[key];
-      diffSelect.appendChild(opt);
-    }
-    diffSelect.value = options.initialDifficulty ?? 'normal';
-    diffSelect.addEventListener('change', () => {
-      options.onDifficultyChange?.(diffSelect.value as SliceDifficulty);
-    });
-    diffLabel.append(diffName, diffSelect);
-
+    // Optional Difficulty & Accessibility Section (only rendered when handlers/options or showSliceControls are provided)
     const makeToggle = (
       setting: string,
       label: string,
@@ -372,55 +352,108 @@ export class EngineUiOverlay {
       return lbl;
     };
 
-    const reduceEffectsToggle = makeToggle(
-      'reduce-effects',
-      SLICE_STRINGS.pause.reduceEffects,
-      Boolean(options.initialReduceEffects),
-      options.onReduceEffectsChange,
-    );
-    const autoFireToggle = makeToggle(
-      'auto-fire',
-      SLICE_STRINGS.pause.autoFire,
-      Boolean(options.initialAutoFire),
-      options.onAutoFireChange,
-    );
-    const aimAssistToggle = makeToggle(
-      'aim-assist',
-      SLICE_STRINGS.pause.aimAssist,
-      Boolean(options.initialAimAssist),
-      options.onAimAssistChange,
-    );
+    const a11yControls: HTMLElement[] = [];
 
-    const captionLabel = this.doc.createElement('label');
-    captionLabel.className = 'ge-checkbox-row';
-    const captionName = this.doc.createElement('span');
-    captionName.textContent = SLICE_STRINGS.pause.captionScale;
-    const captionSelect = this.doc.createElement('select');
-    captionSelect.className = 'ge-select';
-    captionSelect.setAttribute('data-setting', 'caption-scale');
-    for (const [val, txt] of [
-      ['sm', 'Small (15px)'],
-      ['md', 'Medium (18px)'],
-      ['lg', 'Large (22px)'],
-    ] as const) {
-      const opt = this.doc.createElement('option');
-      opt.value = val;
-      opt.textContent = txt;
-      captionSelect.appendChild(opt);
+    if (
+      showSlice ||
+      options.onDifficultyChange !== undefined ||
+      options.initialDifficulty !== undefined
+    ) {
+      const diffLabel = this.doc.createElement('label');
+      diffLabel.className = 'ge-checkbox-row';
+      const diffName = this.doc.createElement('span');
+      diffName.textContent = SLICE_STRINGS.pause.difficultyLabel;
+      const diffSelect = this.doc.createElement('select');
+      diffSelect.className = 'ge-select';
+      diffSelect.setAttribute('data-setting', 'difficulty');
+      for (const key of ['story', 'normal', 'stress', 'mobile'] as const) {
+        const opt = this.doc.createElement('option');
+        opt.value = key;
+        opt.textContent = SLICE_STRINGS.difficulties[key];
+        diffSelect.appendChild(opt);
+      }
+      diffSelect.value = options.initialDifficulty ?? 'normal';
+      diffSelect.addEventListener('change', () => {
+        options.onDifficultyChange?.(diffSelect.value as SliceDifficulty);
+      });
+      diffLabel.append(diffName, diffSelect);
+      a11yControls.push(diffLabel);
     }
-    captionSelect.value = options.initialCaptionScale ?? 'md';
-    captionSelect.addEventListener('change', () => {
-      options.onCaptionScaleChange?.(captionSelect.value as CaptionScale);
-    });
-    captionLabel.append(captionName, captionSelect);
 
-    a11yGrid.append(
-      diffLabel,
-      reduceEffectsToggle,
-      autoFireToggle,
-      aimAssistToggle,
-      captionLabel,
-    );
+    if (
+      showSlice ||
+      options.onReduceEffectsChange !== undefined ||
+      options.initialReduceEffects !== undefined
+    ) {
+      a11yControls.push(
+        makeToggle(
+          'reduce-effects',
+          SLICE_STRINGS.pause.reduceEffects,
+          Boolean(options.initialReduceEffects),
+          options.onReduceEffectsChange,
+        ),
+      );
+    }
+
+    if (
+      showSlice ||
+      options.onAutoFireChange !== undefined ||
+      options.initialAutoFire !== undefined
+    ) {
+      a11yControls.push(
+        makeToggle(
+          'auto-fire',
+          SLICE_STRINGS.pause.autoFire,
+          Boolean(options.initialAutoFire),
+          options.onAutoFireChange,
+        ),
+      );
+    }
+
+    if (
+      showSlice ||
+      options.onAimAssistChange !== undefined ||
+      options.initialAimAssist !== undefined
+    ) {
+      a11yControls.push(
+        makeToggle(
+          'aim-assist',
+          SLICE_STRINGS.pause.aimAssist,
+          Boolean(options.initialAimAssist),
+          options.onAimAssistChange,
+        ),
+      );
+    }
+
+    if (
+      showSlice ||
+      options.onCaptionScaleChange !== undefined ||
+      options.initialCaptionScale !== undefined
+    ) {
+      const captionLabel = this.doc.createElement('label');
+      captionLabel.className = 'ge-checkbox-row';
+      const captionName = this.doc.createElement('span');
+      captionName.textContent = SLICE_STRINGS.pause.captionScale;
+      const captionSelect = this.doc.createElement('select');
+      captionSelect.className = 'ge-select';
+      captionSelect.setAttribute('data-setting', 'caption-scale');
+      for (const [val, txt] of [
+        ['sm', 'Small (15px)'],
+        ['md', 'Medium (18px)'],
+        ['lg', 'Large (22px)'],
+      ] as const) {
+        const opt = this.doc.createElement('option');
+        opt.value = val;
+        opt.textContent = txt;
+        captionSelect.appendChild(opt);
+      }
+      captionSelect.value = options.initialCaptionScale ?? 'md';
+      captionSelect.addEventListener('change', () => {
+        options.onCaptionScaleChange?.(captionSelect.value as CaptionScale);
+      });
+      captionLabel.append(captionName, captionSelect);
+      a11yControls.push(captionLabel);
+    }
 
     // Physical Scancode Keybind Remapper Section
     const keyHeading = this.doc.createElement('div');
@@ -464,20 +497,31 @@ export class EngineUiOverlay {
         });
     });
 
-    card.append(
+    const cardChildren: HTMLElement[] = [
       header,
       this.badgeStrip,
       audioHeading,
       audioBox,
       mouseRow,
-      a11yHeading,
-      a11yGrid,
+    ];
+    if (a11yControls.length > 0) {
+      const a11yHeading = this.doc.createElement('div');
+      a11yHeading.className = 'ge-section-title';
+      a11yHeading.textContent = SLICE_STRINGS.pause.accessibilityHeading;
+
+      const a11yGrid = this.doc.createElement('div');
+      a11yGrid.className = 'ge-a11y-grid';
+      a11yGrid.append(...a11yControls);
+      cardChildren.push(a11yHeading, a11yGrid);
+    }
+    cardChildren.push(
       keyHeading,
       this.keybindContainer,
       this.liveStatus,
       hidHeading,
       this.webHidBtn,
     );
+    card.append(...cardChildren);
     this.scrim.appendChild(card);
     this.doc.addEventListener('keydown', this.boundModalKeyListener);
     this.root.appendChild(this.scrim);

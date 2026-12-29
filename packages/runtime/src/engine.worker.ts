@@ -1,12 +1,11 @@
-import { SabSpscAudioTransport } from '@gerry-engine/audio-host';
-import { SabAtomicInputTransport } from '@gerry-engine/platform-input';
-import { EngineRuntimeCore } from './runtime-core';
+import type { EngineRuntimeCore } from './runtime-core';
 import type {
   EngineGameHost,
   WorkerIncomingMessage,
   WorkerNavCommandMessage,
   WorkerOutgoingMessage,
 } from './types';
+import { createWorkerSoundUploader } from './worker-sound';
 
 export interface WorkerSessionHooks {
   readonly createGameHost?: () => EngineGameHost | Promise<EngineGameHost>;
@@ -52,6 +51,7 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
   let core: EngineRuntimeCore | null = null;
   let sessionGeneration = 0;
   let messageQueue: Promise<void> = Promise.resolve();
+  const soundUploader = createWorkerSoundUploader(workerSelf);
 
   const postNavSnapshot = (activeCore: EngineRuntimeCore, requestId?: number): void => {
     const snap = activeCore.getNavSnapshot();
@@ -88,9 +88,19 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             await core.dispose();
             core = null;
           }
+          const [
+            { SabAtomicInputTransport },
+            { SabSpscAudioTransport },
+            { EngineRuntimeCore },
+            gameHost,
+          ] = await Promise.all([
+            import('@gerry-engine/platform-input'),
+            import('@gerry-engine/audio-host'),
+            import('./runtime-core'),
+            hooks?.createGameHost ? Promise.resolve(hooks.createGameHost()) : Promise.resolve(undefined),
+          ]);
           const inputTransport = new SabAtomicInputTransport(msg.inputSab);
           const audioTransport = new SabSpscAudioTransport(msg.audioRingSab ?? undefined);
-          const gameHost = hooks?.createGameHost ? await hooks.createGameHost() : undefined;
 
           const nextCore = new EngineRuntimeCore({
             canvas: msg.canvas,
@@ -100,16 +110,22 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             inputTransport,
             audioTransport,
             hostMode: 'worker-sab',
+            dim: msg.dim,
+            audioSampleRateHz: msg.audioSampleRateHz,
             simWasmBaseUrl: msg.simWasmBaseUrl,
             forceSimd128: msg.forceSimd128,
             forceWebGL: msg.forceWebGL,
             quality: msg.quality,
             aiQuality: msg.aiQuality,
+            seed: msg.seed,
+            tour: msg.tour,
             enablePostProcessing: msg.enablePostProcessing,
             enableHud: msg.enableHud,
             audioSuspended: msg.audioSuspended,
             sceneUrl: msg.sceneUrl,
             sceneGcolBytes: msg.sceneGcolBytes,
+            sceneData: msg.sceneData,
+            sceneBundleEntries: msg.sceneBundleEntries,
             useConfiguredInit: msg.useConfiguredInit,
             collisionDebug: msg.collisionDebug,
             navDebug: msg.navDebug,
@@ -119,7 +135,10 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             debugDraw: msg.debugDraw,
             debugDrawMask: msg.debugDrawMask,
             skipDefaultStaticArchitectureMesh: msg.skipDefaultStaticArchitectureMesh,
+            enableIndirectCulling: msg.enableIndirectCulling,
+            indirectCullingMinInstances: msg.indirectCullingMinInstances,
             gameHost,
+            uploadSounds: (requests) => soundUploader.uploadSounds(requests),
             onUiStateSnapshot: (slots) => {
               workerSelf.postMessage({ type: 'UI_STATE', slots }, [slots.buffer]);
             },
@@ -285,7 +304,42 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
           break;
         }
 
+        case 'PROBE_VOICE_OCCLUSION': {
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Engine worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          workerSelf.postMessage({
+            type: 'VOICE_OCCLUSION',
+            requestId: msg.requestId,
+            occlusion: core.readVoiceOcclusion(msg.voiceId),
+          });
+          break;
+        }
+
+        case 'PROBE_ENTITY_POSES': {
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Engine worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          workerSelf.postMessage({
+            type: 'ENTITY_POSES',
+            requestId: msg.requestId,
+            poses: core.readEntityPoses(msg.entityIds),
+          });
+          break;
+        }
+
         case 'DISPOSE': {
+          soundUploader.abortAll();
           if (core) {
             await core.dispose();
             core = null;
@@ -300,7 +354,9 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
         msg.type === 'REQUEST_METRICS' ||
         msg.type === 'REQUEST_NAV_SNAPSHOT' ||
         msg.type === 'REQUEST_AI_SNAPSHOT' ||
-        msg.type === 'PROBE_ASSET_STREAMING'
+        msg.type === 'PROBE_ASSET_STREAMING' ||
+        msg.type === 'PROBE_VOICE_OCCLUSION' ||
+        msg.type === 'PROBE_ENTITY_POSES'
           ? msg.requestId
           : undefined;
       workerSelf.postMessage(
@@ -311,8 +367,12 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
 
   workerSelf.onmessage = (event: MessageEvent<WorkerIncomingMessage>): void => {
     const msg = event.data;
+    if (soundUploader.handleMessage(msg)) {
+      return;
+    }
     if (msg.type === 'INIT' || msg.type === 'DISPOSE') {
       sessionGeneration += 1;
+      soundUploader.abortAll(new Error('Engine worker session superseded before audio upload completed'));
     }
     const gen = sessionGeneration;
     messageQueue = messageQueue.then(() => handleWorkerMessage(msg, gen));

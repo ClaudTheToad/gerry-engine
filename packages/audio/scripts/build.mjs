@@ -22,6 +22,20 @@ execFileSync('node', [tscJs, '-p', resolve(pkgDir, 'tsconfig.json'), '--emitDecl
   stdio: 'inherit',
 });
 
+const rewriteWorkerUrlsPlugin = {
+  name: 'audio-worker-dist-urls',
+  transform(code, id) {
+    if (!id.endsWith('.ts')) return null;
+    if (code.includes('./opus-decoder.worker.ts')) {
+      return {
+        code: code.replaceAll('./opus-decoder.worker.ts', './opus-decoder.worker.js'),
+        map: null,
+      };
+    }
+    return null;
+  },
+};
+
 const bundle = await rolldown({
   input: {
     index: resolve(pkgDir, 'src/index.ts'),
@@ -29,6 +43,7 @@ const bundle = await rolldown({
     strings: resolve(pkgDir, 'src/strings.ts'),
   },
   external: ['@gerry-engine/audio-host'],
+  plugins: [rewriteWorkerUrlsPlugin],
   platform: 'browser',
   treeshake: true,
 });
@@ -42,5 +57,24 @@ await bundle.write({
   sourcemap: false,
 });
 await bundle.close();
+
+// Bundle opus-decoder.worker.js standalone (no chunk imports)
+const workerBundle = await rolldown({
+  input: {
+    'opus-decoder.worker': resolve(pkgDir, 'src/opus-decoder.worker.ts'),
+  },
+  platform: 'browser',
+  treeshake: true,
+});
+
+await workerBundle.write({
+  dir: distDir,
+  format: 'esm',
+  minify: true,
+  entryFileNames: '[name].js',
+  codeSplitting: false,
+  sourcemap: false,
+});
+await workerBundle.close();
 
 console.log('[audio build] Complete:', distDir);

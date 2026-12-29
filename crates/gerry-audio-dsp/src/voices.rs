@@ -13,7 +13,7 @@
 
 use crate::assets::{
     fetch_asset_frame_mono_cached, fetch_asset_frame_stereo_cached, AssetEntry, AssetRegistry,
-    ImaAdpcmBlockCache, SampleSlab, MAX_AUDIO_ASSETS,
+    ImaAdpcmBlockCache, SampleSlab, DSP_SLAB_CAPACITY_BYTES, MAX_AUDIO_ASSETS,
 };
 use crate::math::{clamp_f32, fast_exp};
 use crate::reverb_limiter::{
@@ -26,17 +26,18 @@ use crate::spatial::{
 };
 use crate::svf::{SvfLowPassBatch4, DEFAULT_LOG2_CUTOFF_HZ};
 use crate::AUDIO_QUANTUM_FRAMES;
-use core::sync::atomic::Ordering;
 use gerry_abi::{
     is_flag_looping, is_flag_spatial_3d, unpack_bus_id, unpack_priority_tier,
     AudioAssetCommitPayload, AudioCommandPacket, AudioParamPayload, AudioTelemetryLine,
-    AUDIO_OP_COMMIT_ASSET, AUDIO_OP_NOP, AUDIO_OP_PLAY_VOICE, AUDIO_OP_SET_BUS_GAIN,
-    AUDIO_OP_SET_LISTENER_POS, AUDIO_OP_SET_LISTENER_ROT, AUDIO_OP_SET_PARAM, AUDIO_OP_STOP_VOICE,
-    AUDIO_OP_UPDATE_VOICE_SPATIAL, AUDIO_PARAM_DIST_MAX_M, AUDIO_PARAM_DIST_MODEL,
-    AUDIO_PARAM_DIST_REF_M, AUDIO_PARAM_DIST_ROLLOFF, AUDIO_PARAM_DUCK_ATTACK_MS,
-    AUDIO_PARAM_DUCK_CARVE_DB, AUDIO_PARAM_DUCK_DEPTH_DB, AUDIO_PARAM_DUCK_RELEASE_MS,
-    AUDIO_PARAM_REVERB_DAMPING, AUDIO_PARAM_REVERB_PRE_DELAY_MS, AUDIO_PARAM_REVERB_RETURN_GAIN,
-    AUDIO_PARAM_REVERB_RT60_DC, AUDIO_PARAM_REVERB_RT60_HF,
+    AUDIO_FMT_PCM_F32, AUDIO_OP_COMMIT_ASSET, AUDIO_OP_NOP, AUDIO_OP_PLAY_VOICE,
+    AUDIO_OP_SET_BUS_GAIN, AUDIO_OP_SET_LISTENER_POS, AUDIO_OP_SET_LISTENER_ROT,
+    AUDIO_OP_SET_PARAM, AUDIO_OP_STOP_VOICE, AUDIO_OP_UPDATE_VOICE_SPATIAL,
+    AUDIO_PARAM_BUS_LPF_AMBIENCE, AUDIO_PARAM_BUS_LPF_HZ_BASE, AUDIO_PARAM_DIST_MAX_M,
+    AUDIO_PARAM_DIST_MODEL, AUDIO_PARAM_DIST_REF_M, AUDIO_PARAM_DIST_ROLLOFF,
+    AUDIO_PARAM_DUCK_ATTACK_MS, AUDIO_PARAM_DUCK_CARVE_DB, AUDIO_PARAM_DUCK_DEPTH_DB,
+    AUDIO_PARAM_DUCK_RELEASE_MS, AUDIO_PARAM_REVERB_DAMPING, AUDIO_PARAM_REVERB_PRE_DELAY_MS,
+    AUDIO_PARAM_REVERB_RETURN_GAIN, AUDIO_PARAM_REVERB_RT60_DC, AUDIO_PARAM_REVERB_RT60_HF,
+    AUDIO_VOICE_ENDED_RING_CAPACITY, AUDIO_VOICE_ENDED_RING_MASK,
 };
 
 pub const PRIMARY_BATCHES: usize = 16; // 16 * 4 = 64 active voices
@@ -285,6 +286,8 @@ pub struct DspEngine {
     pub stream_refill_mask: u32,
     pub voice_ended_seq: u32,
     pub last_ended_voice_id: u32,
+    synced_voice_ended_seq: u32,
+    voice_ended_ring_staging: [u16; AUDIO_VOICE_ENDED_RING_CAPACITY],
 
     /// O(1) direct map from `u16` `voice_id` -> `slot + 1` (`1..=64`; `0` = unmapped in `.bss`).
     pub voice_id_to_slot: [u8; 65_536],
@@ -331,6 +334,8 @@ impl DspEngine {
             stream_refill_mask: 0,
             voice_ended_seq: 0,
             last_ended_voice_id: 0,
+            synced_voice_ended_seq: 0,
+            voice_ended_ring_staging: [0; AUDIO_VOICE_ENDED_RING_CAPACITY],
             voice_id_to_slot: [UNMAPPED_SLOT; 65_536],
             batches: [const { VoiceBatch4::zeroed() }; TOTAL_BATCHES],
             hrtf_bank: MagLsHrtfBank::zeroed(),
@@ -403,6 +408,8 @@ impl DspEngine {
         self.stream_refill_mask = 0;
         self.voice_ended_seq = 0;
         self.last_ended_voice_id = 0;
+        self.synced_voice_ended_seq = 0;
+        self.voice_ended_ring_staging.fill(0);
         self.voice_id_to_slot.fill(UNMAPPED_SLOT);
 
         let max_fc = self.max_svf_fc_hz;
@@ -420,9 +427,15 @@ impl DspEngine {
     }
 
     #[inline]
-    fn record_voice_ended(&mut self, voice_id: u16) {
+    fn record_voice_ended(&mut self, voice_id: u16, telemetry: Option<&AudioTelemetryLine>) {
+        let slot = (self.voice_ended_seq & AUDIO_VOICE_ENDED_RING_MASK) as usize;
+        self.voice_ended_ring_staging[slot] = voice_id;
         self.voice_ended_seq = self.voice_ended_seq.wrapping_add(1);
         self.last_ended_voice_id = voice_id as u32;
+        if let Some(t) = telemetry {
+            t.store_voice_ended(voice_id);
+            self.synced_voice_ended_seq = self.voice_ended_seq;
+        }
     }
 
     /// Applies one `AUDIO_OP_SET_PARAM` (`opcode = 8`) runtime parameter update.
@@ -479,6 +492,11 @@ impl DspEngine {
                 self.distance_params.model = m;
                 self.listener_dirty = true;
             }
+            AUDIO_PARAM_BUS_LPF_HZ_BASE..=AUDIO_PARAM_BUS_LPF_AMBIENCE => {
+                let bus_idx = (param.param_id - AUDIO_PARAM_BUS_LPF_HZ_BASE) as usize;
+                self.mixer
+                    .set_bus_lpf_hz(bus_idx, param.value_f32, smooth_ms);
+            }
             _ => {}
         }
     }
@@ -515,6 +533,14 @@ impl DspEngine {
 
     /// Dispatches one 32-byte `AudioCommandPacket` (validated per *Rustonomicon* §2.3 — no enum UB).
     pub fn dispatch_command(&mut self, pkt: &AudioCommandPacket) {
+        self.dispatch_command_with_telemetry(pkt, None);
+    }
+
+    fn dispatch_command_with_telemetry(
+        &mut self,
+        pkt: &AudioCommandPacket,
+        telemetry: Option<&AudioTelemetryLine>,
+    ) {
         match pkt.opcode {
             AUDIO_OP_NOP => {}
             AUDIO_OP_SET_LISTENER_POS => {
@@ -528,7 +554,7 @@ impl DspEngine {
                 self.listener_dirty = true;
             }
             AUDIO_OP_PLAY_VOICE => {
-                self.handle_play_voice(pkt);
+                self.handle_play_voice(pkt, telemetry);
             }
             AUDIO_OP_UPDATE_VOICE_SPATIAL => {
                 self.handle_update_voice_spatial(pkt);
@@ -556,7 +582,11 @@ impl DspEngine {
         }
     }
 
-    fn handle_play_voice(&mut self, pkt: &AudioCommandPacket) {
+    fn handle_play_voice(
+        &mut self,
+        pkt: &AudioCommandPacket,
+        telemetry: Option<&AudioTelemetryLine>,
+    ) {
         let asset_idx = pkt.asset_or_tick as usize;
         if asset_idx >= MAX_AUDIO_ASSETS || !self.assets.entries[asset_idx].ready {
             return;
@@ -577,7 +607,7 @@ impl DspEngine {
             self.migrate_primary_to_shadow_fade(slot);
             slot
         } else {
-            match self.allocate_or_steal_slot(priority_tier) {
+            match self.allocate_or_steal_slot(priority_tier, telemetry) {
                 Some(s) => s,
                 None => return, // All 64 voices have strictly higher priority than incoming sound
             }
@@ -823,7 +853,11 @@ impl DspEngine {
 
     /// Finds a free primary slot `0..63`, or evicts the lowest `(stopping, priority_tier, audibility, spawn_order)`
     /// voice into an `8.0 ms` shadow fade-out lane!
-    fn allocate_or_steal_slot(&mut self, new_priority: u8) -> Option<usize> {
+    fn allocate_or_steal_slot(
+        &mut self,
+        new_priority: u8,
+        telemetry: Option<&AudioTelemetryLine>,
+    ) -> Option<usize> {
         for s in 0..MAX_PRIMARY_VOICES {
             if !self.batches[s >> 2].active[s & 3] {
                 return Some(s);
@@ -884,7 +918,7 @@ impl DspEngine {
                 self.voice_id_to_slot[old_handle as usize] = UNMAPPED_SLOT;
             }
             self.migrate_primary_to_shadow_fade(victim);
-            self.record_voice_ended(old_handle);
+            self.record_voice_ended(old_handle, telemetry);
             Some(victim)
         } else {
             None
@@ -1090,8 +1124,21 @@ impl DspEngine {
             return;
         }
 
+        if self.synced_voice_ended_seq != self.voice_ended_seq {
+            let pending = self
+                .voice_ended_seq
+                .wrapping_sub(self.synced_voice_ended_seq);
+            let count = pending.min(AUDIO_VOICE_ENDED_RING_CAPACITY as u32);
+            let start_seq = self.voice_ended_seq.wrapping_sub(count);
+            for i in 0..count {
+                let slot = (start_seq.wrapping_add(i) & AUDIO_VOICE_ENDED_RING_MASK) as usize;
+                telemetry.store_voice_ended(self.voice_ended_ring_staging[slot]);
+            }
+            self.synced_voice_ended_seq = self.voice_ended_seq;
+        }
+
         for pkt in inbox {
-            self.dispatch_command(pkt);
+            self.dispatch_command_with_telemetry(pkt, Some(telemetry));
         }
 
         if self.listener_dirty {
@@ -1113,7 +1160,7 @@ impl DspEngine {
             if any_active {
                 let (ended_ids, ended_len) = self.render_voice_batch4(slab, bi, hrtf_mask);
                 for &vid in &ended_ids[..ended_len] {
-                    self.record_voice_ended(vid);
+                    self.record_voice_ended(vid, Some(telemetry));
                 }
             }
         }
@@ -1148,12 +1195,6 @@ impl DspEngine {
             self.underrun_count,
             self.stream_refill_mask,
         );
-        telemetry
-            .voice_ended_seq
-            .store(self.voice_ended_seq, Ordering::Relaxed);
-        telemetry
-            .last_ended_voice_id
-            .store(self.last_ended_voice_id, Ordering::Relaxed);
     }
 
     #[inline]
@@ -1224,6 +1265,46 @@ impl DspEngine {
                 let step = batch.step_ratio[li];
                 let unity_step = (step - 1.0).abs() <= 1.0e-5;
                 let is_stereo_2d = !is_3d && entry.channels == 2;
+                let f32_ch = entry.channels as usize;
+                let f32_ptr: *const f32 = if !is_stereo_2d
+                    && step <= 1.05
+                    && entry_ready
+                    && entry.format == AUDIO_FMT_PCM_F32
+                    && (entry.channels == 1 || entry.channels == 2)
+                    && (entry.slab_byte_offset & 3) == 0
+                    && (entry.slab_byte_offset as usize)
+                        .saturating_add((entry.sample_frames as usize) * f32_ch * 4)
+                        <= DSP_SLAB_CAPACITY_BYTES
+                {
+                    unsafe { slab.0.as_ptr().add(entry.slab_byte_offset as usize) as *const f32 }
+                } else {
+                    core::ptr::null()
+                };
+                let read_mono = |idx: u32, cache: &mut ImaAdpcmBlockCache| -> f32 {
+                    if !f32_ptr.is_null() {
+                        let f = if idx < entry.sample_frames {
+                            idx as usize
+                        } else {
+                            (entry.sample_frames - 1) as usize
+                        };
+                        unsafe {
+                            if f32_ch == 2 {
+                                let p = f32_ptr.add(f * 2);
+                                0.5 * (sanitize_scalar(*p) + sanitize_scalar(*p.add(1)))
+                            } else {
+                                sanitize_scalar(*f32_ptr.add(f))
+                            }
+                        }
+                    } else {
+                        fetch_asset_frame_mono_cached(slab, entry, idx, cache)
+                    }
+                };
+                let mut cached_f0 = u32::MAX;
+                let mut cached_has_looped = false;
+                let mut w0 = 0.0f32;
+                let mut w1 = 0.0f32;
+                let mut w2 = 0.0f32;
+                let mut w3 = 0.0f32;
 
                 for s in 0..16 {
                     if batch.eof_tail_remaining[li] > 0 {
@@ -1348,38 +1429,48 @@ impl DspEngine {
                                 &mut batch.adpcm_cache[li],
                             )
                         } else if frac <= 1.0e-5 && unity_step {
-                            fetch_asset_frame_mono_cached(
-                                slab,
-                                entry,
-                                f0,
-                                &mut batch.adpcm_cache[li],
-                            )
+                            read_mono(f0, &mut batch.adpcm_cache[li])
                         } else {
-                            let fm1 = if f0 == start_limit && is_loop && has_looped {
-                                end_limit - 1
-                            } else {
-                                f0.saturating_sub(1)
-                            };
-                            let f1 = if f0 + 1 < end_limit {
-                                f0 + 1
-                            } else if is_loop {
-                                start_limit
-                            } else {
-                                f0
-                            };
-                            let f2 = if f0 + 2 < end_limit {
-                                f0 + 2
-                            } else if is_loop {
-                                start_limit + ((f0 + 2 - start_limit) % span)
-                            } else {
-                                end_limit - 1
-                            };
-                            let cache = &mut batch.adpcm_cache[li];
-                            let m0 = fetch_asset_frame_mono_cached(slab, entry, fm1, cache);
-                            let m1 = fetch_asset_frame_mono_cached(slab, entry, f0, cache);
-                            let m2 = fetch_asset_frame_mono_cached(slab, entry, f1, cache);
-                            let m3 = fetch_asset_frame_mono_cached(slab, entry, f2, cache);
-                            catmull_rom(m0, m1, m2, m3, frac)
+                            if cached_f0 != u32::MAX
+                                && f0 == cached_f0 + 1
+                                && f0 > start_limit + 1
+                                && f0 + 2 < end_limit
+                            {
+                                w0 = w1;
+                                w1 = w2;
+                                w2 = w3;
+                                w3 = read_mono(f0 + 2, &mut batch.adpcm_cache[li]);
+                                cached_f0 = f0;
+                                cached_has_looped = has_looped;
+                            } else if cached_f0 != f0 || cached_has_looped != has_looped {
+                                let fm1 = if f0 == start_limit && is_loop && has_looped {
+                                    end_limit - 1
+                                } else {
+                                    f0.saturating_sub(1)
+                                };
+                                let f1 = if f0 + 1 < end_limit {
+                                    f0 + 1
+                                } else if is_loop {
+                                    start_limit
+                                } else {
+                                    f0
+                                };
+                                let f2 = if f0 + 2 < end_limit {
+                                    f0 + 2
+                                } else if is_loop {
+                                    start_limit + ((f0 + 2 - start_limit) % span)
+                                } else {
+                                    end_limit - 1
+                                };
+                                let cache = &mut batch.adpcm_cache[li];
+                                w0 = read_mono(fm1, cache);
+                                w1 = read_mono(f0, cache);
+                                w2 = read_mono(f1, cache);
+                                w3 = read_mono(f2, cache);
+                                cached_f0 = f0;
+                                cached_has_looped = has_looped;
+                            }
+                            catmull_rom(w0, w1, w2, w3, frac)
                         };
                         let clean_m = sanitize_scalar(mono);
                         raw_mono_pre_svf[li][s] = clean_m;
@@ -1390,7 +1481,8 @@ impl DspEngine {
                     }
 
                     // Streaming stem low-watermark telemetry (< 1.0s remaining across all 32 slots `0..=31`)
-                    if entry.stream_slot < MAX_STREAM_SLOTS
+                    if !batch.stopping[li]
+                        && entry.stream_slot < MAX_STREAM_SLOTS
                         && entry.sample_frames.saturating_sub(f0) < entry.sample_rate_hz
                     {
                         self.stream_refill_mask |= 1u32 << entry.stream_slot;
@@ -1407,7 +1499,7 @@ impl DspEngine {
                             next_int = start_limit + ((next_int - start_limit) % span);
                             batch.frame_int[li] = next_int;
                         } else {
-                            if entry.stream_slot < MAX_STREAM_SLOTS {
+                            if !batch.stopping[li] && entry.stream_slot < MAX_STREAM_SLOTS {
                                 self.underrun_count = self.underrun_count.saturating_add(1);
                             }
                             if is_3d {
@@ -1508,6 +1600,32 @@ impl DspEngine {
 
                 let stop_s = lane_finished_at[li];
                 let mut deactivated = false;
+                let gains_moving = (gl_target - gl).abs() >= 1.0e-7
+                    || (gr_target - gr).abs() >= 1.0e-7
+                    || (rev_target - grev).abs() >= 1.0e-7
+                    || (sm_l_target - sm_l).abs() >= 1.0e-7
+                    || (sm_r_target - sm_r).abs() >= 1.0e-7;
+                if !gains_moving {
+                    gl = gl_target;
+                    gr = gr_target;
+                    grev = rev_target;
+                    sm_l = sm_l_target;
+                    sm_r = sm_r_target;
+                }
+                let delay_moving = is_3d && (dl != dl_target || dr != dr_target);
+                let (d_int_l, c0_l, c1_l, c2_l, c3_l) = if is_3d && !delay_moving {
+                    cubic_lagrange_coeffs(dl)
+                } else {
+                    (1, 0.0, 1.0, 0.0, 0.0)
+                };
+                let (d_int_r, c0_r, c1_r, c2_r, c3_r) = if is_3d && !delay_moving {
+                    cubic_lagrange_coeffs(dr)
+                } else {
+                    (1, 0.0, 1.0, 0.0, 0.0)
+                };
+                let env_moving = env_step != 0.0;
+                let hrtf_steady_on = hrtf_w >= 0.999 && want_hrtf;
+                let hrtf_steady_off = !want_hrtf && hrtf_w <= 0.0;
 
                 for s_idx in 0..16 {
                     if s_idx >= stop_s {
@@ -1517,7 +1635,7 @@ impl DspEngine {
                     let n = base_n + s_idx;
 
                     // Micro-attack / steal-fade envelope ramp
-                    if env_step != 0.0 {
+                    if env_moving {
                         env += env_step;
                         if env_step > 0.0 && env >= 1.0 {
                             env = 1.0;
@@ -1530,33 +1648,15 @@ impl DspEngine {
                     }
 
                     // Click-free exponential smoothing on gains, reverb send & cranial shadow mix
-                    gl += smooth_alpha * (gl_target - gl);
-                    gr += smooth_alpha * (gr_target - gr);
-                    grev += smooth_alpha * (rev_target - grev);
-                    sm_l += smooth_alpha * (sm_l_target - sm_l);
-                    sm_r += smooth_alpha * (sm_r_target - sm_r);
+                    if gains_moving {
+                        gl += smooth_alpha * (gl_target - gl);
+                        gr += smooth_alpha * (gr_target - gr);
+                        grev += smooth_alpha * (rev_target - grev);
+                        sm_l += smooth_alpha * (sm_l_target - sm_l);
+                        sm_r += smooth_alpha * (sm_r_target - sm_r);
+                    }
 
                     if is_3d {
-                        // Gentle slew-rate-limited Woodworth ITD modulation (`<= 0.02` samples/sample)
-                        dl = clamp_f32(
-                            dl + clamp_f32(
-                                dl_target - dl,
-                                -MAX_ITD_SLEW_PER_SAMPLE,
-                                MAX_ITD_SLEW_PER_SAMPLE,
-                            ),
-                            0.0,
-                            MAX_ITD_DELAY_SAMPLES,
-                        );
-                        dr = clamp_f32(
-                            dr + clamp_f32(
-                                dr_target - dr,
-                                -MAX_ITD_SLEW_PER_SAMPLE,
-                                MAX_ITD_SLEW_PER_SAMPLE,
-                            ),
-                            0.0,
-                            MAX_ITD_DELAY_SAMPLES,
-                        );
-
                         let filt_sample = filtered_lanes[li][s_idx];
                         let ring = &mut batch.itd_ring[li];
                         // Double-write into mirrored ring (`[w]` & `[w + 256]`) for branchless cubic reads
@@ -1565,19 +1665,56 @@ impl DspEngine {
 
                         // Unified phase-aligned 4-point cubic Lagrange FIR Woodworth ITD
                         // (zero IIR feedback state -> zero integer-hop clicks & zero subnormal decay!)
-                        let itd_l = read_cubic_lagrange_itd(ring, w_idx, dl);
-                        let itd_r = read_cubic_lagrange_itd(ring, w_idx, dr);
+                        let (itd_l, itd_r) = if delay_moving {
+                            dl = clamp_f32(
+                                dl + clamp_f32(
+                                    dl_target - dl,
+                                    -MAX_ITD_SLEW_PER_SAMPLE,
+                                    MAX_ITD_SLEW_PER_SAMPLE,
+                                ),
+                                0.0,
+                                MAX_ITD_DELAY_SAMPLES,
+                            );
+                            dr = clamp_f32(
+                                dr + clamp_f32(
+                                    dr_target - dr,
+                                    -MAX_ITD_SLEW_PER_SAMPLE,
+                                    MAX_ITD_SLEW_PER_SAMPLE,
+                                ),
+                                0.0,
+                                MAX_ITD_DELAY_SAMPLES,
+                            );
+                            (
+                                read_cubic_lagrange_itd(ring, w_idx, dl),
+                                read_cubic_lagrange_itd(ring, w_idx, dr),
+                            )
+                        } else {
+                            (
+                                eval_cubic_lagrange_itd(
+                                    ring, w_idx, d_int_l, c0_l, c1_l, c2_l, c3_l,
+                                ),
+                                eval_cubic_lagrange_itd(
+                                    ring, w_idx, d_int_r, c0_r, c1_r, c2_r, c3_r,
+                                ),
+                            )
+                        };
 
                         // Smooth sample-rate-scaled ~3 ms Top-8 HRTF entry/exit crossfade
-                        if want_hrtf && hrtf_w < 1.0 {
-                            hrtf_w = (hrtf_w + hrtf_xfade_step).min(1.0);
-                        } else if !want_hrtf && hrtf_w > 0.0 {
-                            hrtf_w = (hrtf_w - hrtf_xfade_step).max(0.0);
+                        if !hrtf_steady_on && !hrtf_steady_off {
+                            if want_hrtf && hrtf_w < 1.0 {
+                                hrtf_w = (hrtf_w + hrtf_xfade_step).min(1.0);
+                            } else if !want_hrtf && hrtf_w > 0.0 {
+                                hrtf_w = (hrtf_w - hrtf_xfade_step).max(0.0);
+                            }
                         }
 
                         // Series pipeline: Cubic Lagrange Woodworth ITD -> Optional Top-8 continuous
                         // 3-Biquad Minimum-Phase Cytomic HRIR -> Cranial ILD shelf
-                        let (post_hrtf_l, post_hrtf_r) = if hrtf_w > 0.001 {
+                        let (post_hrtf_l, post_hrtf_r) = if hrtf_steady_off {
+                            (itd_l, itd_r)
+                        } else if hrtf_steady_on {
+                            batch.hrtf_state[li].process_stereo_sample(itd_l, itd_r)
+                        } else if hrtf_w > 0.001 {
                             let (hl, hr) = batch.hrtf_state[li].process_stereo_sample(itd_l, itd_r);
                             if hrtf_w >= 0.999 {
                                 (hl, hr)
@@ -1922,7 +2059,7 @@ fn round_offset_i32(x: f32) -> i32 {
 /// steps), scales from 4 -> 8 linear taps (`1.05..6.0`) to 16/24 nearest taps (`6.0..16.0`),
 /// suppressing `-15.4 dB @ 0.75*fs_out`, exact null at `fs_out`, and eliminating grating lobes
 /// across the full `step_ratio <= 16.0` range.
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn fetch_decimated_mono(
     slab: &SampleSlab,
@@ -2030,7 +2167,7 @@ fn fetch_decimated_mono(
 
 /// Source-domain Hann-weighted multi-tap pre-decimation anti-aliasing for `step_ratio > 1.05`
 /// (2D stereo path).
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn fetch_decimated_stereo(
     slab: &SampleSlab,
@@ -2152,22 +2289,10 @@ fn fetch_decimated_stereo(
 /// with zero wrapping, zero recursive IIR feedback state (eliminating Laakso/Välimäki integer-hop
 /// click transients AND inner-loop subnormal decay around `delta ≈ 1.0`), and exact group delay!
 #[inline(always)]
-fn read_cubic_lagrange_itd(
-    ring: &[f32; ITD_RING_MIRRORED_LEN],
-    write_idx: usize,
-    delay_samples: f32,
-) -> f32 {
+fn cubic_lagrange_coeffs(delay_samples: f32) -> (usize, f32, f32, f32, f32) {
     let total_d = delay_samples + CUBIC_ITD_BASE_DELAY;
     let d_int = total_d as usize; // >= 1
     let t = total_d - (d_int as f32); // Strictly in [0.0, 1.0)
-
-    // `idx0` points to `u[n - (d_int - 1)]` in `[256..=511]`, so `idx0 - 3 >= 253` never wraps!
-    let idx0 = ((write_idx + ITD_BUF_LEN - (d_int - 1)) & ITD_BUF_MASK) + ITD_BUF_LEN;
-    let y0 = ring[idx0];
-    let y1 = ring[idx0 - 1];
-    let y2 = ring[idx0 - 2];
-    let y3 = ring[idx0 - 3];
-
     let tm1 = t - 1.0;
     let tm2 = t - 2.0;
     let tp1 = t + 1.0;
@@ -2175,5 +2300,34 @@ fn read_cubic_lagrange_itd(
     let c1 = tp1 * tm1 * tm2 * 0.5;
     let c2 = -tp1 * t * tm2 * 0.5;
     let c3 = tp1 * t * tm1 * (1.0 / 6.0);
+    (d_int, c0, c1, c2, c3)
+}
+
+#[inline(always)]
+fn eval_cubic_lagrange_itd(
+    ring: &[f32; ITD_RING_MIRRORED_LEN],
+    write_idx: usize,
+    d_int: usize,
+    c0: f32,
+    c1: f32,
+    c2: f32,
+    c3: f32,
+) -> f32 {
+    // `idx0` points to `u[n - (d_int - 1)]` in `[256..=511]`, so `idx0 - 3 >= 253` never wraps!
+    let idx0 = ((write_idx + ITD_BUF_LEN - (d_int - 1)) & ITD_BUF_MASK) + ITD_BUF_LEN;
+    let y0 = ring[idx0];
+    let y1 = ring[idx0 - 1];
+    let y2 = ring[idx0 - 2];
+    let y3 = ring[idx0 - 3];
     c0 * y0 + c1 * y1 + c2 * y2 + c3 * y3
+}
+
+#[inline(always)]
+fn read_cubic_lagrange_itd(
+    ring: &[f32; ITD_RING_MIRRORED_LEN],
+    write_idx: usize,
+    delay_samples: f32,
+) -> f32 {
+    let (d_int, c0, c1, c2, c3) = cubic_lagrange_coeffs(delay_samples);
+    eval_cubic_lagrange_itd(ring, write_idx, d_int, c0, c1, c2, c3)
 }

@@ -384,6 +384,37 @@ export class ProceduralPbrAssetCatalog {
     this.materialSpecs.set(materialId >>> 0, spec);
   }
 
+  /** Rebinds any evicted texture stored inside registered `PbrMaterialSpec`s back to `fallbackTex`. */
+  public rebindEvictedTexture(
+    evictedTex: THREE.Texture,
+    fallbackTex: THREE.Texture,
+  ): number {
+    let rebound = 0;
+    for (const [id, spec] of this.materialSpecs) {
+      let nextSpec = spec;
+      let changed = false;
+      if (spec.albedoMap === evictedTex) {
+        nextSpec = { ...nextSpec, albedoMap: fallbackTex };
+        changed = true;
+        rebound += 1;
+      }
+      if (spec.normalMap === evictedTex) {
+        nextSpec = { ...nextSpec, normalMap: fallbackTex };
+        changed = true;
+        rebound += 1;
+      }
+      if (spec.ormMap === evictedTex) {
+        nextSpec = { ...nextSpec, ormMap: fallbackTex };
+        changed = true;
+        rebound += 1;
+      }
+      if (changed) {
+        this.materialSpecs.set(id, nextSpec);
+      }
+    }
+    return rebound;
+  }
+
   public getOrSynthesizeGeometry(meshId: number): THREE.BufferGeometry {
     const id = meshId >>> 0;
     const existing = this.geometries.get(id);

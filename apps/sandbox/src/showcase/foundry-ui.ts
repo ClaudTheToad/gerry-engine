@@ -1,14 +1,23 @@
 import { InputAction } from '@gerry-engine/abi';
+import type { GameHandle } from '@gerry-engine/gameplay';
 import { TouchInputController } from '@gerry-engine/platform-input';
-import type { EngineBootstrapHandle, ParsedEngineUrlFlags } from '@gerry-engine/runtime';
+import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime';
 import { TouchControls } from '@gerry-engine/ui-layer';
+import { attachShowcaseV04Controls } from './showcase-controls';
+
+export type FoundryUiHandle = Pick<
+  GameHandle,
+  'backend' | 'hostMode' | 'inputTransport' | 'uiOverlay' | 'resumeAudio' | 'setPaused' | 'inspector'
+>;
 
 export interface FoundryUiOptions {
   readonly uiMount: HTMLElement;
-  readonly handle: EngineBootstrapHandle;
+  readonly handle: FoundryUiHandle;
   readonly flags: ParsedEngineUrlFlags;
   readonly initialTour: boolean;
   readonly mobilePreset: boolean;
+  readonly bundleMode?: boolean;
+  readonly inspectorMode?: boolean;
 }
 
 export interface FoundryUiController {
@@ -83,7 +92,7 @@ const FOUNDRY_CREDITS: readonly CreditEntry[] = [
 
 const INPUT_SOURCE_HUD_UI = 16;
 
-function pulseAction(handle: EngineBootstrapHandle, actionId: number): void {
+function pulseAction(handle: FoundryUiHandle, actionId: number): void {
   const nowUs = Math.round(performance.now() * 1000);
   handle.inputTransport.pressAction(actionId, nowUs, INPUT_SOURCE_HUD_UI);
   window.setTimeout(() => {
@@ -188,6 +197,17 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
 
   btnRow.append(breachBtn, modeBtn, nextCamBtn, pulseBtn, pauseBtn, creditsBtn);
   panel.append(titleRow, statsEl, btnRow);
+
+  const v04Controls = attachShowcaseV04Controls({
+    doc,
+    mode: '3d',
+    handle,
+    bundleMode: opts.bundleMode ?? false,
+    inspectorMode: opts.inspectorMode ?? opts.flags.inspector,
+    panel,
+    capAnchorBeforeEl: statsEl,
+  });
+
   uiMount.appendChild(panel);
 
   // Strict-CSP Credits Scrim (`display: none` when closed, zero backdrop-filter, zero inline styles)
@@ -259,21 +279,26 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
   const coarsePointer =
     typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
   const showTouch = mobilePreset || coarsePointer;
+  const existingTouchEl = uiMount.querySelector<HTMLElement>('.ge-touch-controls');
   let touchController: TouchInputController | null = null;
   let touchControls: TouchControls | null = null;
 
   if (showTouch) {
-    touchController = new TouchInputController({
-      transport: handle.inputTransport,
-      onPauseToggleRequested: () => {
-        handle.setPaused(!handle.uiOverlay.isPaused());
-      },
-    });
-    touchControls = new TouchControls({
-      mountNode: uiMount,
-      controller: touchController,
-      initialVisible: true,
-    });
+    if (existingTouchEl) {
+      existingTouchEl.setAttribute('data-visible', 'true');
+    } else {
+      touchController = new TouchInputController({
+        transport: handle.inputTransport,
+        onPauseToggleRequested: () => {
+          handle.setPaused(!handle.uiOverlay.isPaused());
+        },
+      });
+      touchControls = new TouchControls({
+        mountNode: uiMount,
+        controller: touchController,
+        initialVisible: true,
+      });
+    }
   }
 
   let lastSummaryKey = '';
@@ -313,6 +338,7 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
     },
     setCreditsOpen,
     dispose(): void {
+      v04Controls.dispose();
       pauseObserver?.disconnect();
       touchControls?.dispose();
       panel.remove();

@@ -5,6 +5,7 @@ pub mod collision;
 pub mod game;
 pub mod input;
 pub mod nav;
+pub mod physics_query;
 pub mod render;
 pub mod slice;
 
@@ -36,6 +37,8 @@ export const SimFeatureId = {{
   Hero: {FEATURE_HERO},
   Ai: {FEATURE_AI},
   DebugDraw: {FEATURE_DEBUG_DRAW},
+  PhysicsQuery: {FEATURE_PHYSICS_QUERY},
+  Hierarchy: {FEATURE_HIERARCHY},
 }} as const;
 
 export const SIM_FEATURE_TABLE_MAX_ENTRIES = {SIM_FEATURE_TABLE_MAX_ENTRIES} as const;
@@ -110,6 +113,7 @@ pub fn generate_abi_typescript() -> String {
     out.push_str(&slice::generate_ts());
     out.push_str(generate_wasm_probes_ts());
     out.push_str(&ai::generate_ts());
+    out.push_str(&physics_query::generate_ts());
     out
 }
 

@@ -129,7 +129,7 @@ unsafe fn setup_empty_world(body_capacity: u32, flags: u32, seed: u32) {
         density: 1.0,
         friction: 0.5,
         restitution: 0.2,
-        _reserved: 0,
+        collision_groups_u32: 0,
     };
 
     sim_init_configured();

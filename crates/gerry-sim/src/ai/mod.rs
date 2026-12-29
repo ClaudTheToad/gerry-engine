@@ -509,7 +509,7 @@ impl AiWorld {
     pub fn step_tick(
         &mut self,
         scene: &StaticScene,
-        mut nav: Option<&mut NavWorld>,
+        nav: Option<&mut NavWorld>,
         aosoa: &mut AoSoAWorld,
         arena: &mut FrameBumpArena,
         entities: Option<&EntityRegistry>,
@@ -721,7 +721,7 @@ impl AiWorld {
             &mut self.hot,
             &mut self.rich,
             &self.archetypes,
-            nav.as_deref(),
+            nav,
             &self.tactical.influence,
             &self.budget,
             focus_pos,
@@ -731,9 +731,6 @@ impl AiWorld {
             self.auto_integrate_positions,
             Some(has_context_orca),
         );
-
-        // Keep unused mut ref happy when NavWorld isn't mutated directly here
-        let _ = &mut nav;
 
         // 8. Telemetry, flight-record deferral log & debug draw emission
         record_budget_deferral(&mut self.scheduler, tick, deferred_count);

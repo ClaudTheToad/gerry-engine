@@ -5,43 +5,155 @@ import {
   type PassNode,
   type WebGPURenderer,
 } from 'three/webgpu';
-import { pass, renderOutput, rtt } from 'three/tsl';
+import { builtinAOContext, depthPass, mrt, normalView, pass, renderOutput, rtt, screenUV } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import type BloomNode from 'three/addons/tsl/display/BloomNode.js';
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
+import { ao } from 'three/addons/tsl/display/GTAONode.js';
+import type GTAONode from 'three/addons/tsl/display/GTAONode.js';
+import { bilateralBlur } from 'three/addons/tsl/display/BilateralBlurNode.js';
+import type BilateralBlurNode from 'three/addons/tsl/display/BilateralBlurNode.js';
 import type { ZeroGcTelemetryHud } from './telemetry-hud.js';
 import type { QualityPreset } from './types.js';
 
+export const BLUE_NOISE_LUT_SIZE = 64 as const;
+export const BLUE_NOISE_LUT_BYTES = BLUE_NOISE_LUT_SIZE * BLUE_NOISE_LUT_SIZE * 4; // 16 KiB RGBA8
+
 export interface PostPipelineConfig {
   readonly quality?: QualityPreset;
+  readonly isWebGPU?: boolean;
   readonly enableBloom?: boolean;
   readonly bloomStrength?: number;
   readonly bloomRadius?: number;
   readonly bloomThreshold?: number;
   readonly enableFxaa?: boolean;
+  readonly enableGtao?: boolean;
+  readonly enableGtaoTemporalFiltering?: boolean;
+  readonly gtaoSamples?: number;
+  readonly gtaoRadius?: number;
   readonly exposure?: number;
   readonly hudOverlay?: ZeroGcTelemetryHud | null;
 }
 
 /**
- * Node-based HDR Post-Processing Pipeline built on `THREE.RenderPipeline` (`three@0.188.0`,
- * replacing `THREE.PostProcessing` deprecated in `r183`).
+ * Generates a deterministic `64×64` RGBA8 toroidal Blue-Noise texture LUT (`16 KiB`)
+ * using spatial high-pass relaxation over a deterministic R2 quasirandom lattice.
  *
- * Execution chain (`RenderPipeline.js:62-75` compliant):
- * 1. `pass(scene, camera)` -> `HalfFloatType` (`rgba16float`) linear HDR color + Reversed-Z depth
- * 2. Single-pass separable mipmap `bloom(sceneColor, strength, radius, threshold)` in linear HDR
- * 3. `renderOutput(hdrComposite)` -> applies `AgXToneMapping` + Linear-to-sRGB + dithering
- * 4. `rtt(ldrOutput, null, null, { depthBuffer: false })` -> `fxaa(...)` -> perceptual LDR edge
- *    anti-aliasing with ZERO unused depth attachment (`outputColorTransform = false` prevents double tonemapping!)
+ * Channel layout matches Three.js r188 `GTAONode`:
+ * - `R, G`: unit horizon slice cosine/sine `(cos(2pi * bn) * 0.5 + 0.5, sin(2pi * bn) * 0.5 + 0.5)`
+ * - `B`: decorrelated second blue-noise scalar
+ * - `A`: `255`
+ */
+export function createBlueNoise64Texture(): THREE.DataTexture {
+  const N = BLUE_NOISE_LUT_SIZE;
+  const count = N * N;
+
+  // Deterministic R2 low-discrepancy rank initialization
+  const fieldA = new Float32Array(count);
+  const fieldB = new Float32Array(count);
+  const phi2 = 1.324717957244746;
+  const a1 = 1 / phi2;
+  const a2 = 1 / (phi2 * phi2);
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      const idx = y * N + x;
+      fieldA[idx] = ((0.5 + a1 * (x + y * N) + 0.37 * y) % 1 + 1) % 1;
+      fieldB[idx] = ((0.5 + a2 * (x + y * N) + 0.61 * x) % 1 + 1) % 1;
+    }
+  }
+
+  // Deterministic toroidal blue-noise relaxation swaps (suppresses low-frequency clumps)
+  const relax = (buf: Float32Array, seed: number): void => {
+    let rng = seed >>> 0;
+    const nextU32 = (): number => {
+      rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+      return rng;
+    };
+    const localEnergy = (px: number, py: number, val: number): number => {
+      let e = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = (px + dx + N) & (N - 1);
+          const ny = (py + dy + N) & (N - 1);
+          const w = Math.exp(-(dx * dx + dy * dy) / 2.4);
+          const diff = val - buf[ny * N + nx]!;
+          e += w * (1 - Math.abs(diff));
+        }
+      }
+      return e;
+    };
+
+    for (let iter = 0; iter < count * 2; iter++) {
+      const idx0 = nextU32() % count;
+      const idx1 = nextU32() % count;
+      if (idx0 === idx1) continue;
+      const x0 = idx0 & (N - 1);
+      const y0 = idx0 >>> 6;
+      const x1 = idx1 & (N - 1);
+      const y1 = idx1 >>> 6;
+      const v0 = buf[idx0]!;
+      const v1 = buf[idx1]!;
+      const eBefore = localEnergy(x0, y0, v0) + localEnergy(x1, y1, v1);
+      const eAfter = localEnergy(x0, y0, v1) + localEnergy(x1, y1, v0);
+      if (eAfter < eBefore) {
+        buf[idx0] = v1;
+        buf[idx1] = v0;
+      }
+    }
+  };
+
+  relax(fieldA, 0x9e3779b9);
+  relax(fieldB, 0x85ebca6b);
+
+  const rgba = new Uint8Array(count * 4);
+  for (let i = 0; i < count; i++) {
+    const angle = fieldA[i]! * Math.PI * 2;
+    const vx = Math.cos(angle) * 0.5 + 0.5;
+    const vy = Math.sin(angle) * 0.5 + 0.5;
+    rgba[i * 4] = Math.max(0, Math.min(255, Math.round(vx * 255)));
+    rgba[i * 4 + 1] = Math.max(0, Math.min(255, Math.round(vy * 255)));
+    rgba[i * 4 + 2] = Math.max(0, Math.min(255, Math.round(fieldB[i]! * 255)));
+    rgba[i * 4 + 3] = 255;
+  }
+
+  const tex = new THREE.DataTexture(rgba, N, N, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.name = 'BlueNoise64RGBA8LUT';
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.generateMipmaps = false;
+  tex.flipY = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Node-based HDR Post-Processing Pipeline built on `THREE.RenderPipeline` (`three@0.188.0`).
+ *
+ * Preset-driven AO & post execution chain:
+ * - **`high-60hz`**: Z+normalView MRT prepass + Half-Res Blue-Noise `GTAONode` (`samples=12`) + `BilateralBlurNode` -> `builtinAOContext` + Bloom + RenderOutput(AgX) + FXAA
+ * - **`competitive-120hz`**: depth-only prepass (`depthPass`, `normalNode=null`, Reversed-Z depth normal reconstruction with 0 extra color/normal MRT attachments) + Half-Res Blue-Noise `GTAONode` (`samples=8`) + `BilateralBlurNode` -> `builtinAOContext` + Bloom + RenderOutput + FXAA
+ * - **`mobile-balanced`**: GTAO OFF, Bloom OFF, RenderOutput + optional FXAA
  */
 export class EnginePostPipeline {
   private readonly renderer: WebGPURenderer;
+  private readonly quality: QualityPreset;
+  private readonly webgpuBackend: boolean;
   private readonly pipeline: RenderPipeline;
   private readonly scenePass: PassNode;
+  private readonly aoPrePassNode: PassNode | null;
+  private readonly aoNode: GTAONode | null;
+  private readonly aoBlurNode: BilateralBlurNode | null;
+  private readonly blueNoiseTexture: THREE.DataTexture | null;
   private readonly bloomNode: BloomNode | null;
   private readonly fxaaInputRtt: (Node & { renderTarget?: THREE.RenderTarget | null; dispose?: () => void }) | null;
   private readonly fxaaNode: (Node & { textureNode?: { dispose?: () => void }; dispose?: () => void }) | null;
   private readonly fxaaEnabled: boolean;
+  private readonly gtaoNormalPrepass: boolean;
+  private readonly gtaoSamplesCount: number;
 
   constructor(
     renderer: WebGPURenderer,
@@ -52,8 +164,12 @@ export class EnginePostPipeline {
     this.renderer = renderer;
 
     const quality = config?.quality ?? 'competitive-120hz';
+    const isWebGPU = config?.isWebGPU ?? true;
+    this.quality = quality;
+    this.webgpuBackend = isWebGPU;
     const enableBloom = config?.enableBloom ?? quality !== 'mobile-balanced';
     const enableFxaa = config?.enableFxaa ?? true;
+    const enableGtao = config?.enableGtao ?? (isWebGPU ? quality !== 'mobile-balanced' : false);
     this.fxaaEnabled = enableFxaa;
 
     renderer.toneMapping = THREE.AgXToneMapping;
@@ -64,6 +180,65 @@ export class EnginePostPipeline {
     this.pipeline.outputColorTransform = false;
 
     this.scenePass = pass(scene, camera);
+
+    if (enableGtao) {
+      const useNormalPrepass = quality === 'high-60hz';
+      this.gtaoNormalPrepass = useNormalPrepass;
+      const samples = config?.gtaoSamples ?? (useNormalPrepass ? 12 : 8);
+      this.gtaoSamplesCount = samples;
+
+      let depthTexNode: Node;
+      let normalTexNode: Node | null = null;
+      if (useNormalPrepass) {
+        const prePass = pass(scene, camera);
+        prePass.transparent = false;
+        prePass.setMRT(mrt({ output: normalView }));
+        this.aoPrePassNode = prePass;
+        depthTexNode = prePass.getTextureNode('depth');
+        normalTexNode = prePass.getTextureNode('output');
+      } else {
+        const dPass = depthPass(scene, camera);
+        dPass.transparent = false;
+        this.aoPrePassNode = dPass;
+        depthTexNode = dPass.getTextureNode('depth');
+      }
+
+      const gtao = ao(depthTexNode, normalTexNode as unknown as Node, camera);
+      gtao.resolutionScale = 0.5;
+      gtao.samples.value = samples;
+      gtao.radius.value = config?.gtaoRadius ?? 0.35;
+      // Temporal slice rotation requires TAA (TRAANode) per GTAONode.js:166-176; keep OFF with FXAA-only output
+      gtao.useTemporalFiltering = config?.enableGtaoTemporalFiltering ?? false;
+
+      // Replace default 5x5 magic-square noise with our 64x64 deterministic Blue-Noise LUT (16 KiB)
+      const bnTex = createBlueNoise64Texture();
+      this.blueNoiseTexture = bnTex;
+      const gtaoInternal = gtao as unknown as {
+        _noiseTexture?: THREE.DataTexture;
+        _noiseNode?: { value: THREE.Texture };
+      };
+      gtaoInternal._noiseTexture?.dispose();
+      gtaoInternal._noiseTexture = bnTex;
+      if (gtaoInternal._noiseNode) {
+        gtaoInternal._noiseNode.value = bnTex;
+      }
+
+      const blur = bilateralBlur(gtao.getTextureNode(), undefined, 4, 0.1);
+      this.aoNode = gtao;
+      this.aoBlurNode = blur;
+
+      this.scenePass.contextNode = builtinAOContext(
+        (blur.getTextureNode() as unknown as { sample: (u: Node) => { r: Node } }).sample(screenUV).r,
+      );
+    } else {
+      this.gtaoNormalPrepass = false;
+      this.gtaoSamplesCount = 0;
+      this.aoPrePassNode = null;
+      this.aoNode = null;
+      this.aoBlurNode = null;
+      this.blueNoiseTexture = null;
+    }
+
     const sceneColor = this.scenePass.getTextureNode('output') as unknown as Node<'vec4'>;
 
     let hdrNode: Node = sceneColor;
@@ -80,8 +255,6 @@ export class EnginePostPipeline {
     const ldrOutput = renderOutput(hdrNode);
     let postAaOutput: Node = ldrOutput;
     if (enableFxaa) {
-      // Explicit depthBuffer: false avoids allocating an unused full-resolution depth attachment
-      // (~4 B/px: ~3.5 MiB at 1080p / ~16 MiB at 4K) inside FXAA's internal `convertToTexture` RTT.
       const fxaaInputRtt = rtt(ldrOutput, null, null, { depthBuffer: false }) as unknown as Node & {
         renderTarget?: THREE.RenderTarget | null;
         dispose?: () => void;
@@ -107,6 +280,14 @@ export class EnginePostPipeline {
     return this.pipeline;
   }
 
+  public get currentQuality(): QualityPreset {
+    return this.quality;
+  }
+
+  public get isWebGPU(): boolean {
+    return this.webgpuBackend;
+  }
+
   public get isFxaaEnabled(): boolean {
     return this.fxaaEnabled;
   }
@@ -115,8 +296,41 @@ export class EnginePostPipeline {
     return this.bloomNode !== null;
   }
 
+  public get isGtaoEnabled(): boolean {
+    return this.aoNode !== null;
+  }
+
+  public get hasNormalPrePass(): boolean {
+    return this.gtaoNormalPrepass;
+  }
+
+  public get gtaoSamples(): number {
+    return this.gtaoSamplesCount;
+  }
+
+  public get gtaoNode(): GTAONode | null {
+    return this.aoNode;
+  }
+
+  public get blueNoiseLut(): THREE.DataTexture | null {
+    return this.blueNoiseTexture;
+  }
+
   public get fxaaRenderTarget(): THREE.RenderTarget | null {
     return this.fxaaInputRtt?.renderTarget ?? null;
+  }
+
+  /** Estimates resident GPU VRAM allocated for half-res GTAO, bilateral blur RTs, prepass, and blue-noise LUT. */
+  public getGtaoVramBytes(width: number, height: number): number {
+    if (!this.aoNode) return 0;
+    const hw = Math.max(1, Math.round(width * 0.5));
+    const hh = Math.max(1, Math.round(height * 0.5));
+    const aoRtBytes = hw * hh * 1; // RedFormat UnsignedByte
+    const blurRtBytes = hw * hh * 4 * 2; // horizontal + vertical RGBA8
+    const prepassBytes = this.gtaoNormalPrepass
+      ? width * height * 8 + width * height * 4 // HalfFloat RGBA normals + depth
+      : width * height * 4; // Depth only
+    return BLUE_NOISE_LUT_BYTES + aoRtBytes + blurRtBytes + prepassBytes;
   }
 
   /** Mutates bloom uniforms in-place with zero shader recompilation or object allocation. */
@@ -133,8 +347,9 @@ export class EnginePostPipeline {
 
   public resize(width: number, height: number): void {
     this.scenePass.setSize(width, height);
-    // Note: `BloomNode.updateBefore()` automatically syncs `setSize()` from `renderer.getDrawingBufferSize()`
-    // after `BloomNode.setup()` populates `_separableBlurMaterials` on first render.
+    this.aoPrePassNode?.setSize(width, height);
+    this.aoNode?.setSize(width, height);
+
     const internalMats = (
       this.bloomNode as unknown as { _separableBlurMaterials?: unknown[] } | null
     )?._separableBlurMaterials;
@@ -149,6 +364,10 @@ export class EnginePostPipeline {
 
   public dispose(): void {
     this.bloomNode?.dispose();
+    this.aoBlurNode?.dispose();
+    this.aoNode?.dispose();
+    this.aoPrePassNode?.dispose();
+    this.blueNoiseTexture?.dispose();
     this.fxaaInputRtt?.dispose?.();
     if (this.fxaaNode?.textureNode && this.fxaaNode.textureNode !== this.fxaaInputRtt) {
       this.fxaaNode.textureNode.dispose?.();

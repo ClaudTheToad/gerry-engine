@@ -40,6 +40,7 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       debug: null,
       replay: null,
       e2e: false,
+      inspector: false,
     });
 
     expect(
@@ -65,6 +66,7 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       debug: 'collision',
       replay: 'run1',
       e2e: true,
+      inspector: false,
     });
 
     const mobileFlags = parseEngineUrlFlags('?preset=mobile&debug=ai&debugMask=17');

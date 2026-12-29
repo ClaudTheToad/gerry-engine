@@ -200,6 +200,104 @@ pub enum ResponseCurve {
     Logit { c: f32 },
 }
 
+#[allow(clippy::excessive_precision)]
+const LN2_HI: f32 = 0.693145751953125;
+#[allow(clippy::excessive_precision)]
+const LN2_LO: f32 = 1.428606765330187e-6;
+
+/// Pure IEEE-754 deterministic `exp(x)` matching `wasm32` & `x86_64` bit-for-bit.
+#[inline]
+pub fn det_expf(x: f32) -> f32 {
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    if x <= -87.336_55 {
+        return 0.0;
+    }
+    if x >= 88.722_84 {
+        return f32::INFINITY;
+    }
+    let scaled = x * core::f32::consts::LOG2_E;
+    let kf = if scaled >= 0.0 {
+        scaled + 0.5
+    } else {
+        scaled - 0.5
+    };
+    let k = (kf as i32).clamp(-126, 127);
+    let kf_f = k as f32;
+    let r = (x - kf_f * LN2_HI) - kf_f * LN2_LO;
+    let poly = 1.0
+        + r * (1.0
+            + r * (0.5
+                + r * ((1.0 / 6.0)
+                    + r * ((1.0 / 24.0)
+                        + r * ((1.0 / 120.0) + r * ((1.0 / 720.0) + r * (1.0 / 5040.0)))))));
+    let scale = f32::from_bits(((k + 127) as u32) << 23);
+    poly * scale
+}
+
+/// Pure IEEE-754 deterministic `ln(x)` matching `wasm32` & `x86_64` bit-for-bit.
+#[inline]
+pub fn det_logf(x: f32) -> f32 {
+    if x.is_nan() || x < 0.0 {
+        return f32::NAN;
+    }
+    if x == 0.0 {
+        return f32::NEG_INFINITY;
+    }
+    if x.is_infinite() {
+        return f32::INFINITY;
+    }
+    let mut e = 0i32;
+    let mut xn = x;
+    if xn < f32::MIN_POSITIVE {
+        xn *= 16_777_216.0;
+        e -= 24;
+    }
+    let bits = xn.to_bits();
+    e += ((bits >> 23) as i32) - 127;
+    let mut m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
+    if m > core::f32::consts::SQRT_2 {
+        m *= 0.5;
+        e += 1;
+    }
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    let ln_m =
+        2.0 * u * (1.0 + u2 * ((1.0 / 3.0) + u2 * (0.2 + u2 * ((1.0 / 7.0) + u2 * (1.0 / 9.0)))));
+    let ef = e as f32;
+    ef * LN2_HI + (ef * LN2_LO + ln_m)
+}
+
+/// Pure IEEE-754 deterministic `base.powf(exp)` matching `wasm32` & `x86_64` bit-for-bit.
+#[inline]
+pub fn det_powf(base: f32, exp: f32) -> f32 {
+    if exp == 0.0 {
+        return 1.0;
+    }
+    if base.is_nan() || exp.is_nan() {
+        return f32::NAN;
+    }
+    if base == 1.0 {
+        return 1.0;
+    }
+    if exp == 1.0 {
+        return base;
+    }
+    if base == 0.0 {
+        return if exp > 0.0 { 0.0 } else { f32::INFINITY };
+    }
+    if base < 0.0 {
+        let trunc = (exp as i64) as f32;
+        if exp.abs() < 8_388_608.0 && trunc == exp {
+            let mag = det_expf(exp * det_logf(-base));
+            return if ((exp as i64) & 1) != 0 { -mag } else { mag };
+        }
+        return f32::NAN;
+    }
+    det_expf(exp * det_logf(base))
+}
+
 impl ResponseCurve {
     #[inline]
     pub fn eval(self, x: f32) -> f32 {
@@ -212,15 +310,15 @@ impl ResponseCurve {
             ResponseCurve::Linear { m, b } => m * cx + b,
             ResponseCurve::Quadratic { m, k, c } => {
                 let d = cx - c;
-                m * d.powf(k.max(0.1))
+                m * det_powf(d, k.max(0.1))
             }
             ResponseCurve::Logistic { k, mid } => {
-                let e = (-k * (cx - mid)).clamp(-20.0, 20.0).exp();
+                let e = det_expf((-k * (cx - mid)).clamp(-20.0, 20.0));
                 1.0 / (1.0 + e)
             }
             ResponseCurve::Logit { c } => {
                 let eps = cx.clamp(0.02, 0.98);
-                0.5 + ((eps / (1.0 - eps)).ln() / (2.0 * c.max(1.0)))
+                0.5 + (det_logf(eps / (1.0 - eps)) / (2.0 * c.max(1.0)))
             }
         };
         if y.is_finite() {
@@ -1072,7 +1170,10 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
     }
 
     fn request_astar_if_needed(&mut self, agent_idx: u32, rslot: u16, goal_pos: [f32; 3]) {
-        if self.nav.is_none() || rslot == NO_RICH_SLOT {
+        let Some(nav) = self.nav else {
+            return;
+        };
+        if rslot == NO_RICH_SLOT {
             return;
         }
         let gz = if self.use_xy {
@@ -1081,6 +1182,21 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
             goal_pos[2]
         };
         let goal_2d = [goal_pos[0], gz];
+        // O(1) topological island connectivity short-circuit when NavTileCache is built:
+        // unreachable targets fail immediately without spending A* heap budget!
+        if nav.tiles.sector_count > 0 {
+            let apos = self.aosoa.entity_position(agent_idx);
+            let az = if self.use_xy { apos[1] } else { apos[2] };
+            if !nav.are_points_connected(apos[0], az, goal_2d[0], goal_2d[1]) {
+                if let Some(r) = self.rich.get_mut(rslot) {
+                    r.astar_goal = goal_2d;
+                    r.astar_wp_count = 0;
+                    r.astar_wp_cursor = 0;
+                    r.astar_state = super::blackboard::ASTAR_STATUS_FAILED;
+                }
+                return;
+            }
+        }
         let need_req = if let Some(r) = self.rich.get(rslot) {
             let dx = r.astar_goal[0] - goal_2d[0];
             let dz = r.astar_goal[1] - goal_2d[1];

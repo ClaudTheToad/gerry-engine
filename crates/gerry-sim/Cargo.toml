@@ -21,8 +21,9 @@ targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["dim3"]
+default = ["dim3", "vertical-slice"]
 dim3 = ["dep:rapier3d", "dep:parry3d"]
+vertical-slice = ["dim3"]
 dim2 = ["dep:rapier2d", "dep:parry2d"]
 deterministic = [
     "glam/libm",

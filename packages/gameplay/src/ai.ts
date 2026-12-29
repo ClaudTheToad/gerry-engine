@@ -25,6 +25,10 @@ import {
   DEBUG_MASK_NONE,
   GAME_NONE_ENTITY,
   GameEventKind,
+  NAV_INFO_BYTE_OFFSETS,
+  NAV_INFO_BYTES,
+  NAV_INFO_FLAG_TILED_CACHE,
+  NAV_INFO_MAGIC,
   SimFeatureId,
   packAiAgentWord,
 } from '@gerry-engine/abi';
@@ -41,7 +45,6 @@ import {
   resolveAiBudgetPreset,
 } from '@gerry-engine/runtime';
 import type { GameCommandRingEncoder } from './commands';
-import { NONE_ENTITY } from './manifest';
 import type {
   AiAgentOptions,
   AiArchetypeDefSpec,
@@ -54,6 +57,7 @@ import type {
 } from './types';
 import type { WasmMemoryViews } from './views';
 
+const NONE_ENTITY = GAME_NONE_ENTITY as Entity;
 const GAMEPLAY_NAV_STAMP_NAMESPACE = 0xa000_0000;
 
 /**
@@ -72,6 +76,8 @@ export class GameplayAi implements AiFacade {
 
   private nextStampSeq = 1;
   private nextTacticalReqId = 1;
+  private tiledNavEnabled = false;
+  private pendingTiledSync = false;
 
   private readonly anyListeners: AiEventListener[] = [];
   private readonly kindListeners = new Map<number, AiEventListener[]>();
@@ -128,8 +134,10 @@ export class GameplayAi implements AiFacade {
     this.views = views;
 
     this.nav = {
-      configure: (originX, originZ, cellM, w, h) =>
-        this.encoder.encodeNavConfigure(originX, originZ, cellM, w, h),
+      configure: (originX, originZ, cellM, w, h) => {
+        if (this.tiledNavEnabled) this.pendingTiledSync = true;
+        return this.encoder.encodeNavConfigure(originX, originZ, cellM, w, h);
+      },
       setGoal: (slot, x, z, flags = 0) =>
         this.encoder.encodeNavSetGoal(slot, x, z, flags),
       addGoal: (slot, x, z) => this.encoder.encodeNavGoalAdd(slot, x, z),
@@ -152,6 +160,14 @@ export class GameplayAi implements AiFacade {
       setAvoidance: (enabled, focusX = 0, focusZ = 0, radius = 38, maxNear = 4096) =>
         this.encoder.encodeNavSetAvoidance(enabled, focusX, focusZ, radius, maxNear),
       sample: (slot, x, z): NavSampleResult | null => this.sampleNavFlow(slot, x, z),
+      setTiledGoal: (goalId, x, z) =>
+        this.encoder.encodeNavSetTiledGoal(goalId, x, z),
+      areConnected: (x0, z0, x1, z1): boolean =>
+        this.sim && typeof this.sim.sim_nav_are_connected === 'function'
+          ? this.sim.sim_nav_are_connected(x0, z0, x1, z1) !== 0
+          : false,
+      sampleTiled: (goalId, gx, gz, ax, az): NavSampleResult | null =>
+        this.sampleNavTiled(goalId, gx, gz, ax, az),
     };
 
     this.factions = {
@@ -558,6 +574,33 @@ export class GameplayAi implements AiFacade {
     this.sim = sim;
   }
 
+  public setTiledNavEnabled(enabled: boolean): void {
+    this.tiledNavEnabled = enabled;
+    if (enabled) this.pendingTiledSync = true;
+  }
+
+  /** Lazily initializes Wasm tiled nav sector caches once `NavInfo` has a configured grid. */
+  public syncTiledIfPending(): void {
+    if (!this.tiledNavEnabled || !this.pendingTiledSync) return;
+    const sim = this.sim;
+    if (!sim || typeof sim.sim_nav_are_connected !== 'function') return;
+    const infoPtr =
+      (typeof sim.sim_nav_info_ptr === 'function' ? sim.sim_nav_info_ptr() >>> 0 : 0) ||
+      (this.hostCtx?.features.get(SimFeatureId.Nav)?.ptr ?? 0);
+    if (infoPtr <= 0 || infoPtr + NAV_INFO_BYTES > sim.memory.buffer.byteLength) return;
+    const dv = this.getDataView(sim.memory.buffer);
+    if (dv.getUint32(infoPtr + NAV_INFO_BYTE_OFFSETS.magic, true) !== NAV_INFO_MAGIC) return;
+    const w = dv.getUint32(infoPtr + NAV_INFO_BYTE_OFFSETS.w, true);
+    const h = dv.getUint32(infoPtr + NAV_INFO_BYTE_OFFSETS.h, true);
+    if (w === 0 || h === 0) return;
+    const flags = dv.getUint32(infoPtr + NAV_INFO_BYTE_OFFSETS.flags, true);
+    if ((flags & NAV_INFO_FLAG_TILED_CACHE) === 0) {
+      sim.sim_nav_are_connected(0, 0, 0, 0);
+      sim.sim_nav_stats_ptr?.();
+    }
+    this.pendingTiledSync = false;
+  }
+
   /** Dispatches a raw `GameEvent` (`160..=191`) into subscribed `g.ai.events` listeners with 0 allocations. */
   public dispatchEvent(
     kind: number,
@@ -625,6 +668,34 @@ export class GameplayAi implements AiFacade {
     const scratchPtr = sim.sim_scratch_ptr() >>> 0;
     if (scratchPtr === 0 || scratchPtr + 8 > this.views.u8.byteLength) return null;
     const status = sim.sim_nav_sample(slot & 0xff, x, z, scratchPtr);
+    const w = scratchPtr >>> 2;
+    this.scratchSampleDir[0] = this.views.f32[w] ?? 0;
+    this.scratchSampleDir[1] = this.views.f32[w + 1] ?? 0;
+    this.scratchSampleResult.status = status;
+    this.scratchSampleResult.dx = this.scratchSampleDir[0];
+    this.scratchSampleResult.dz = this.scratchSampleDir[1];
+    return this.scratchSampleResult;
+  }
+
+  private sampleNavTiled(
+    goalId: number,
+    gx: number,
+    gz: number,
+    ax: number,
+    az: number,
+  ): NavSampleResult | null {
+    const sim = this.sim;
+    if (
+      !sim ||
+      typeof sim.sim_nav_sample_tiled !== 'function' ||
+      typeof sim.sim_scratch_ptr !== 'function' ||
+      !this.views.isBound()
+    ) {
+      return null;
+    }
+    const scratchPtr = sim.sim_scratch_ptr() >>> 0;
+    if (scratchPtr === 0 || scratchPtr + 8 > this.views.u8.byteLength) return null;
+    const status = sim.sim_nav_sample_tiled(goalId >>> 0, gx, gz, ax, az, scratchPtr);
     const w = scratchPtr >>> 2;
     this.scratchSampleDir[0] = this.views.f32[w] ?? 0;
     this.scratchSampleDir[1] = this.views.f32[w + 1] ?? 0;

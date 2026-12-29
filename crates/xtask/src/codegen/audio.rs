@@ -22,6 +22,9 @@ pub fn generate_ts() -> String {
     let off_a_voice_ended_seq = off_a_telem + offset_of!(AudioTelemetryLine, voice_ended_seq);
     let off_a_last_ended_voice_id =
         off_a_telem + offset_of!(AudioTelemetryLine, last_ended_voice_id);
+    let off_a_voice_ended_ring =
+        off_a_telem + offset_of!(AudioTelemetryLine, voice_ended_ring_packed);
+    let off_a_guard_cons = offset_of!(AudioSpscRingBuffer, _apple_l2_guard_consumer);
     let off_a_host_ctrl = offset_of!(AudioSpscRingBuffer, host_control);
     let off_a_host_flags = off_a_host_ctrl + offset_of!(SpscHostControlLine, host_flags);
     let off_a_slots = offset_of!(AudioSpscRingBuffer, slots);
@@ -40,6 +43,7 @@ pub fn generate_ts() -> String {
     let off_tb_refill = offset_of!(AudioTransferBatchHeader, stream_refill_mask);
     let off_tb_voice_ended_seq = offset_of!(AudioTransferBatchHeader, voice_ended_seq);
     let off_tb_last_ended_voice_id = offset_of!(AudioTransferBatchHeader, last_ended_voice_id);
+    let off_tb_voice_ended_ring = offset_of!(AudioTransferBatchHeader, voice_ended_ring_packed);
     let off_tb_packets = offset_of!(AudioTransferBatchBuffer, packets);
 
     let a_pkt_size = size_of::<AudioCommandPacket>();
@@ -85,6 +89,8 @@ export const DSP_ABI_VERSION = 0x{DSP_ABI_VERSION:08x} as const;
 export const AUDIO_SPSC_MAGIC = 0x{AUDIO_SPSC_MAGIC:08x} as const;
 export const AUDIO_SPSC_CAPACITY = {AUDIO_SPSC_CAPACITY} as const;
 export const AUDIO_SPSC_MASK = {AUDIO_SPSC_MASK} as const;
+export const AUDIO_VOICE_ENDED_RING_CAPACITY = {AUDIO_VOICE_ENDED_RING_CAPACITY} as const;
+export const AUDIO_VOICE_ENDED_RING_MASK = {AUDIO_VOICE_ENDED_RING_MASK} as const;
 export const AUDIO_SPSC_HEADER_BYTES = {AUDIO_SPSC_HEADER_BYTES} as const;
 export const AUDIO_SPSC_TOTAL_BYTES = {a_ring_size} as const;
 export const AUDIO_SPSC_ALIGN = {a_ring_align} as const;
@@ -123,6 +129,12 @@ export const AUDIO_PARAM_DIST_REF_M = {AUDIO_PARAM_DIST_REF_M} as const;
 export const AUDIO_PARAM_DIST_MAX_M = {AUDIO_PARAM_DIST_MAX_M} as const;
 export const AUDIO_PARAM_DIST_ROLLOFF = {AUDIO_PARAM_DIST_ROLLOFF} as const;
 export const AUDIO_PARAM_DIST_MODEL = {AUDIO_PARAM_DIST_MODEL} as const;
+export const AUDIO_PARAM_BUS_LPF_HZ_BASE = {AUDIO_PARAM_BUS_LPF_HZ_BASE} as const;
+export const AUDIO_PARAM_BUS_LPF_DIALOGUE = {AUDIO_PARAM_BUS_LPF_DIALOGUE} as const;
+export const AUDIO_PARAM_BUS_LPF_CRITICAL = {AUDIO_PARAM_BUS_LPF_CRITICAL} as const;
+export const AUDIO_PARAM_BUS_LPF_COMBAT = {AUDIO_PARAM_BUS_LPF_COMBAT} as const;
+export const AUDIO_PARAM_BUS_LPF_MUSIC = {AUDIO_PARAM_BUS_LPF_MUSIC} as const;
+export const AUDIO_PARAM_BUS_LPF_AMBIENCE = {AUDIO_PARAM_BUS_LPF_AMBIENCE} as const;
 
 export const AudioParamId = {{
   ReverbRt60Dc: AUDIO_PARAM_REVERB_RT60_DC,
@@ -138,6 +150,11 @@ export const AudioParamId = {{
   DistMaxM: AUDIO_PARAM_DIST_MAX_M,
   DistRolloff: AUDIO_PARAM_DIST_ROLLOFF,
   DistModel: AUDIO_PARAM_DIST_MODEL,
+  BusLpfDialogue: AUDIO_PARAM_BUS_LPF_DIALOGUE,
+  BusLpfCritical: AUDIO_PARAM_BUS_LPF_CRITICAL,
+  BusLpfCombat: AUDIO_PARAM_BUS_LPF_COMBAT,
+  BusLpfMusic: AUDIO_PARAM_BUS_LPF_MUSIC,
+  BusLpfAmbience: AUDIO_PARAM_BUS_LPF_AMBIENCE,
 }} as const;
 
 export const AUDIO_BUS_COUNT = {AUDIO_BUS_COUNT} as const;
@@ -184,6 +201,8 @@ export const AUDIO_SPSC_BYTE_OFFSETS = {{
   streamRefillMask: {off_a_refill},
   voiceEndedSeq: {off_a_voice_ended_seq},
   lastEndedVoiceId: {off_a_last_ended_voice_id},
+  voiceEndedRingPacked: {off_a_voice_ended_ring},
+  appleL2GuardConsumer: {off_a_guard_cons},
   hostControlLine: {off_a_host_ctrl},
   hostFlags: {off_a_host_flags},
   slots: {off_a_slots},
@@ -203,6 +222,7 @@ export const AUDIO_SPSC_U32_INDEX = {{
   streamRefillMask: {u32_a_refill},
   voiceEndedSeq: {u32_a_voice_ended_seq},
   lastEndedVoiceId: {u32_a_last_ended_voice_id},
+  voiceEndedRingPackedBase: {u32_a_voice_ended_ring},
   hostFlags: {u32_a_host_flags},
   slotsBase: {u32_a_slots},
 }} as const;
@@ -220,6 +240,7 @@ export const AUDIO_TRANSFER_BATCH_BYTE_OFFSETS = {{
   streamRefillMask: {off_tb_refill},
   voiceEndedSeq: {off_tb_voice_ended_seq},
   lastEndedVoiceId: {off_tb_last_ended_voice_id},
+  voiceEndedRingPacked: {off_tb_voice_ended_ring},
   packets: {off_tb_packets},
 }} as const;
 
@@ -301,6 +322,7 @@ export function isAudioFlagSpatial3d(busAndFlags: number): boolean {{
         u32_a_refill = off_a_refill / 4,
         u32_a_voice_ended_seq = off_a_voice_ended_seq / 4,
         u32_a_last_ended_voice_id = off_a_last_ended_voice_id / 4,
+        u32_a_voice_ended_ring = off_a_voice_ended_ring / 4,
         u32_a_host_flags = off_a_host_flags / 4,
         u32_a_slots = off_a_slots / 4,
         a_pkt_u32 = a_pkt_size / 4,

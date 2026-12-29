@@ -10,10 +10,16 @@ import {
   GameEventKind,
 } from '@gerry-engine/abi';
 import type {
+  AiQualityTierName,
   EngineGameHost,
   EngineGameHostContext,
   SimWasmExports,
 } from '@gerry-engine/runtime';
+import {
+  type DisposableHandle,
+  registerManifestAssets,
+  uploadManifestSounds,
+} from './assets';
 import { GameplayAi } from './ai';
 import { GameplayAudio } from './audio';
 import { GameplayCamera } from './camera';
@@ -21,10 +27,12 @@ import {
   GameCommandRingEncoder,
   buildGcolBlobFromStaticBoxes,
   drainGameEvents,
+  mergeStaticBoxesIntoGcol,
   writeWorldConfigAndTables,
 } from './commands';
 import { GameplayInput } from './input';
 import { resolveManifestTables } from './manifest';
+import { GameplayScene } from './scene';
 import type {
   AnimMarkerEvent,
   AnimMarkerListener,
@@ -33,7 +41,10 @@ import type {
   GameContext,
   GameDefinition,
   GameManifest,
+  GerrySceneV1,
+  ShapeId,
   ShapeSpec,
+  SoundId,
 } from './types';
 import { GameplayUi, type UiEventEmitter } from './ui';
 import { WasmMemoryViews } from './views';
@@ -58,6 +69,7 @@ export class GameplayScheduler {
   private accumulatorS = 0;
   private started = false;
   private lastWarnMs = -Infinity;
+  private frameGameplayAccMs = 0;
 
   public lastGameplayMs = 0;
   public maxGameplayMs = 0;
@@ -92,6 +104,28 @@ export class GameplayScheduler {
     }
   }
 
+  public stepUpdate(dtSeconds: number): void {
+    const t0 = performance.now();
+    const clampedDt = dtSeconds > 0.1 ? 0.1 : dtSeconds < 0 ? 0 : dtSeconds;
+    for (let i = 0; i < this.entries.length; i++) {
+      this.entries[i]!.hooks.update?.(clampedDt);
+    }
+    this.frameGameplayAccMs = performance.now() - t0;
+  }
+
+  public stepFixedTick(fixedDtSeconds: number, tickIndex: number): void {
+    const t0 = performance.now();
+    for (let i = 0; i < this.entries.length; i++) {
+      this.entries[i]!.hooks.fixedUpdate?.(fixedDtSeconds, tickIndex);
+    }
+    this.frameGameplayAccMs += performance.now() - t0;
+  }
+
+  public commitLockstepFrameBudget(): void {
+    this.recordFrameElapsed(this.frameGameplayAccMs);
+    this.frameGameplayAccMs = 0;
+  }
+
   public stepFrame(
     dtSeconds: number,
     onBeforeFixedTick?: (tickIndex: number) => void,
@@ -117,7 +151,11 @@ export class GameplayScheduler {
       this.accumulatorS = 0;
     }
 
-    const elapsed = performance.now() - t0;
+    this.recordFrameElapsed(performance.now() - t0);
+    return ticks;
+  }
+
+  private recordFrameElapsed(elapsed: number): void {
     this.lastGameplayMs = elapsed;
     if (elapsed > this.maxGameplayMs) {
       this.maxGameplayMs = elapsed;
@@ -136,7 +174,6 @@ export class GameplayScheduler {
         }
       }
     }
-    return ticks;
   }
 
   public stopAll(): void {
@@ -146,34 +183,85 @@ export class GameplayScheduler {
       this.entries[i]!.hooks.stop?.();
     }
     this.accumulatorS = 0;
+    this.frameGameplayAccMs = 0;
   }
 }
 
-function registerManifestCohortMeshes(
+function registerSimpleCohortMaterials(
   ctx: EngineGameHostContext,
   shapeList: ReadonlyArray<{ readonly id: number; readonly spec: ShapeSpec }>,
 ): void {
-  // Dynamically construct procedural cohort geometries ONLY when renderer.registerCohortGeometry exists
   const reg = ctx.renderer;
   if (!reg || typeof reg.registerCohortMaterial !== 'function') return;
   for (let i = 0; i < shapeList.length; i++) {
     const { id, spec } = shapeList[i]!;
-    if (spec.material) {
+    if (
+      spec.material &&
+      !spec.mesh &&
+      !spec.material.albedoMapUrl &&
+      !spec.material.normalMapUrl &&
+      !spec.material.ormMapUrl
+    ) {
       reg.registerCohortMaterial(id, {
         name: `GameShape_${id}`,
-        color: spec.material.color ?? 0x94a3b8,
+        color: typeof spec.material.color === 'number' ? spec.material.color : 0x94a3b8,
         roughness: spec.material.roughness ?? 0.45,
         metalness: spec.material.metalness ?? 0.25,
-        emissive: spec.material.emissive,
+        emissive:
+          typeof spec.material.emissive === 'number'
+            ? spec.material.emissive
+            : undefined,
         emissiveIntensity: spec.material.emissiveIntensity,
+        unlit: spec.material.unlit,
+        castShadow: spec.material.castShadow,
+        receiveShadow: spec.material.receiveShadow,
         ...(spec.kind === 'light'
           ? { unlit: true, castShadow: false, receiveShadow: false }
           : {}),
       });
-    } else if (spec.kind === 'light') {
-      reg.registerCohortShadowPolicy(id, { castShadow: false, receiveShadow: false });
+    } else if (spec.kind === 'light' && !spec.mesh) {
+      reg.registerCohortShadowPolicy?.(id, { castShadow: false, receiveShadow: false });
     }
   }
+}
+
+function requiresAsyncAssetInit<M extends GameManifest>(
+  ctx: EngineGameHostContext,
+  manifest: M,
+  shapeList: ReadonlyArray<{ readonly spec: ShapeSpec }>,
+): boolean {
+  if (manifest.sounds && Object.keys(manifest.sounds).length > 0 && ctx.uploadSounds) {
+    return true;
+  }
+  for (let i = 0; i < shapeList.length; i++) {
+    const s = shapeList[i]!.spec;
+    if (
+      s.mesh ||
+      s.material?.albedoMapUrl ||
+      s.material?.normalMapUrl ||
+      s.material?.ormMapUrl
+    ) {
+      return true;
+    }
+  }
+  if (
+    ctx.sceneData &&
+    typeof ctx.sceneData === 'object' &&
+    (ctx.sceneData as { schema?: unknown }).schema === 'gerry.scene/1'
+  ) {
+    return true;
+  }
+  if (ctx.sceneBundleEntries) {
+    return true;
+  }
+  if (
+    ctx.sceneUrl &&
+    (ctx.sceneUrl.split(/[?#]/)[0]?.toLowerCase().endsWith('.gscene.json') ||
+      ctx.sceneUrl.split(/[?#]/)[0]?.toLowerCase().endsWith('.gscnb'))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export interface CreateGameplayHostOptions {
@@ -196,11 +284,67 @@ export function createGameplayHost<M extends GameManifest>(
   const bodyCap = game.manifest.world?.bodyCapacity ?? 512;
 
   const world = new GameplayWorld(encoder, views, bodyCap);
+  world.registerShapeSpecs(resolved.shapeList);
+  const shapeSpecsMap = new Map<number, ShapeSpec>();
+  for (let i = 0; i < resolved.shapeList.length; i++) {
+    shapeSpecsMap.set((resolved.shapeList[i]!.id as number) >>> 0, resolved.shapeList[i]!.spec);
+  }
   const audio = new GameplayAudio(encoder, null);
   const input = new GameplayInput(views, 0);
   const camera = new GameplayCamera(encoder, views);
   const ui = new GameplayUi<M>(views, resolved.uiSlots, opts?.onUiEvent);
   const ai = new GameplayAi(encoder, views);
+  ai.setTiledNavEnabled(Boolean(game.manifest.world?.tiledNav));
+  const disposables: DisposableHandle[] = [];
+  const scene = new GameplayScene({
+    encoder,
+    world,
+    audio,
+    camera,
+    ai,
+    shapeIds: resolved.shapeIds as Record<string, ShapeId>,
+    shapeSpecs: shapeSpecsMap,
+    soundIds: resolved.soundIds as Record<string, SoundId>,
+    disposables,
+  });
+
+  const runtimeConfig: {
+    hostMode: 'worker-sab' | 'main-fallback';
+    dim: 2 | 3;
+    quality: 'competitive-120hz' | 'high-60hz' | 'mobile-balanced';
+    aiQuality: AiQualityTierName;
+    mobilePreset: boolean;
+    seed: number;
+    tour: boolean;
+  } = {
+    hostMode: 'main-fallback',
+    dim: 3,
+    quality: 'competitive-120hz',
+    aiQuality: game.manifest.world?.quality ?? 'auto',
+    mobilePreset: false,
+    seed: game.manifest.world?.seed ?? 1,
+    tour: true,
+  };
+
+  const renderConfig: {
+    enableIndirectCulling?: boolean;
+    indirectCullingMinInstances?: number;
+  } = {};
+
+  const syncRuntimeConfig = (ctx: EngineGameHostContext): void => {
+    runtimeConfig.hostMode = ctx.hostMode;
+    runtimeConfig.dim = ctx.dim === 2 ? 2 : 3;
+    runtimeConfig.quality = ctx.quality ?? 'competitive-120hz';
+    runtimeConfig.aiQuality =
+      runtimeConfig.quality === 'mobile-balanced'
+        ? 'mobile'
+        : (game.manifest.world?.quality ?? 'auto');
+    runtimeConfig.mobilePreset = runtimeConfig.quality === 'mobile-balanced';
+    runtimeConfig.seed = game.manifest.world?.seed ?? ctx.seed ?? 1;
+    runtimeConfig.tour = ctx.tour ?? true;
+    renderConfig.enableIndirectCulling = ctx.enableIndirectCulling;
+    renderConfig.indirectCullingMinInstances = ctx.indirectCullingMinInstances;
+  };
 
   const animMarkerListeners: AnimMarkerListener[] = [];
   const scratchAnimMarker: {
@@ -242,6 +386,8 @@ export function createGameplayHost<M extends GameManifest>(
   });
 
   const gameContext: GameContext<M> = {
+    config: runtimeConfig,
+    rendering: renderConfig,
     world,
     audio,
     input,
@@ -249,6 +395,7 @@ export function createGameplayHost<M extends GameManifest>(
     time,
     ui,
     ai,
+    scene,
     sounds: resolved.soundIds as GameContext<M>['sounds'],
     actions: resolved.actionIds as GameContext<M>['actions'],
     shapes: resolved.shapeIds as GameContext<M>['shapes'],
@@ -271,6 +418,7 @@ export function createGameplayHost<M extends GameManifest>(
   let frameEpoch = 0;
   let boundSim: SimWasmExports | null = null;
   let setupCompleted = false;
+  let preserveStartupCmds = false;
 
   const bindPointers = (sim: SimWasmExports): void => {
     views.refresh(sim.memory);
@@ -350,37 +498,19 @@ export function createGameplayHost<M extends GameManifest>(
     );
   };
 
-  return {
-    onBeforeInit(ctx: EngineGameHostContext): void {
-      boundSim = ctx.sim;
-      views.refresh(ctx.sim.memory);
-      ai.bindContext(ctx);
-      audio.bindTransport(ctx.audioTransport);
-
-      const cfgPtr =
-        typeof ctx.sim.sim_config_ptr === 'function' ? ctx.sim.sim_config_ptr() : 0;
-      const tblPtr =
-        typeof ctx.sim.sim_build_tables_ptr === 'function'
-          ? ctx.sim.sim_build_tables_ptr()
-          : 0;
-      writeWorldConfigAndTables(views, cfgPtr, tblPtr, game.manifest, resolved);
-
-      registerManifestCohortMeshes(ctx, resolved.shapeList);
-
-      world.setSetupPhase(true);
-      if (!setupCompleted) {
-        setupCompleted = true;
-        game.setup(gameContext);
-      }
-
-      // Stage and commit any static boxes defined in setup() before sim_init_configured()
-      const staticBoxes = world.drainStaticBoxes();
-      if (
-        staticBoxes.length > 0 &&
+  const finalizeBeforeInit = (ctx: EngineGameHostContext): void => {
+    const staticBoxes = world.drainStaticBoxes();
+    if (staticBoxes.length > 0) {
+      const gcol =
+        ctx.sceneGcolBytes && ctx.sceneGcolBytes.byteLength > 0
+          ? mergeStaticBoxesIntoGcol(ctx.sceneGcolBytes, staticBoxes)
+          : buildGcolBlobFromStaticBoxes(staticBoxes);
+      if (ctx.setStagedSceneGcolBytes) {
+        ctx.setStagedSceneGcolBytes(gcol);
+      } else if (
         typeof ctx.sim.sim_scene_stage_alloc === 'function' &&
         typeof ctx.sim.sim_scene_commit === 'function'
       ) {
-        const gcol = buildGcolBlobFromStaticBoxes(staticBoxes);
         const stagePtr = ctx.sim.sim_scene_stage_alloc(gcol.byteLength);
         if (stagePtr > 0) {
           views.refresh(ctx.sim.memory);
@@ -391,32 +521,172 @@ export function createGameplayHost<M extends GameManifest>(
           }
         }
       }
+    }
+  };
+
+  const prepareFrameInputAndBind = (dtSeconds: number, ctx: EngineGameHostContext): void => {
+    boundSim = ctx.sim;
+    world.bindContext(ctx);
+    ai.bindContext(ctx);
+    scene.bindContext(ctx);
+    bindPointers(ctx.sim);
+    flushEvents(ctx.sim);
+
+    frameEpoch = (frameEpoch + 1) >>> 0;
+    time.dt = dtSeconds;
+    time.tick = ctx.sim.sim_tick_count();
+    time.frame = frameEpoch;
+
+    input.snapshotFrame();
+    ai.syncTiledIfPending();
+    camera.syncFromRenderHeader();
+    if (preserveStartupCmds) {
+      preserveStartupCmds = false;
+    } else {
+      encoder.beginFrame(frameEpoch, dtSeconds);
+    }
+    world.setCurrentTickIndex(0);
+  };
+
+  return {
+    onBeforeInit(ctx: EngineGameHostContext): void | Promise<void> {
+      boundSim = ctx.sim;
+      views.refresh(ctx.sim.memory);
+      syncRuntimeConfig(ctx);
+      world.bindContext(ctx);
+      ai.bindContext(ctx);
+      scene.bindContext(ctx);
+      audio.bindTransport(ctx.audioTransport);
+      if (ctx.audioSampleRateHz !== undefined) {
+        audio.setSampleRateHz(ctx.audioSampleRateHz);
+      }
+
+      const cfgPtr =
+        typeof ctx.sim.sim_config_ptr === 'function' ? ctx.sim.sim_config_ptr() : 0;
+      const tblPtr =
+        typeof ctx.sim.sim_build_tables_ptr === 'function'
+          ? ctx.sim.sim_build_tables_ptr()
+          : 0;
+      writeWorldConfigAndTables(views, cfgPtr, tblPtr, game.manifest, resolved, runtimeConfig.seed);
+
+      world.setSetupPhase(true);
+      if (!setupCompleted) {
+        setupCompleted = true;
+        const setupResult = game.setup(gameContext);
+        if (
+          setupResult &&
+          typeof (setupResult as PromiseLike<void>).then === 'function'
+        ) {
+          return (setupResult as Promise<void>).then(() => finalizeBeforeInit(ctx));
+        }
+      }
+      finalizeBeforeInit(ctx);
     },
 
-    onInit(ctx: EngineGameHostContext): void {
+    onInit(ctx: EngineGameHostContext): void | Promise<void> {
       boundSim = ctx.sim;
+      syncRuntimeConfig(ctx);
+      world.bindContext(ctx);
       ai.bindContext(ctx);
+      scene.bindContext(ctx);
+      if (ctx.audioSampleRateHz !== undefined) {
+        audio.setSampleRateHz(ctx.audioSampleRateHz);
+      }
       bindPointers(ctx.sim);
+      encoder.beginFrame(0, 0);
+      world.resetInitOutboxTracking();
       world.setSetupPhase(false);
-      scheduler.startAll();
+      world.setInitPhase(true);
+      scene.setBundleEntries(ctx.sceneBundleEntries, ctx.sceneUrl);
+
+      if (!requiresAsyncAssetInit(ctx, game.manifest, resolved.shapeList)) {
+        try {
+          registerSimpleCohortMaterials(ctx, resolved.shapeList);
+          scheduler.startAll();
+          ai.syncTiledIfPending();
+          preserveStartupCmds = encoder.hasPendingCommands();
+          world.syncStats();
+        } finally {
+          world.setInitPhase(false);
+        }
+        return;
+      }
+
+      return (async () => {
+        try {
+          const activeBundle = scene.getBundleResolver();
+          await registerManifestAssets(
+            ctx,
+            resolved.shapeList,
+            ctx.sceneUrl,
+            disposables,
+            activeBundle,
+          );
+          await uploadManifestSounds(
+            ctx,
+            game.manifest,
+            resolved,
+            ctx.sceneUrl,
+            activeBundle,
+          );
+
+          const hasPrecommittedGcol = Boolean(
+            ctx.sceneGcolBytes && ctx.sceneGcolBytes.byteLength > 0,
+          );
+          if (
+            ctx.sceneData &&
+            typeof ctx.sceneData === 'object' &&
+            (ctx.sceneData as { schema?: unknown }).schema === 'gerry.scene/1'
+          ) {
+            scene.markPrecommittedBootScene(ctx.sceneUrl, hasPrecommittedGcol);
+            await scene.load(ctx.sceneData as GerrySceneV1);
+          } else if (
+            ctx.sceneUrl &&
+            (ctx.sceneUrl.split(/[?#]/)[0]?.toLowerCase().endsWith('.gscene.json') ||
+              ctx.sceneUrl.split(/[?#]/)[0]?.toLowerCase().endsWith('.gscnb'))
+          ) {
+            scene.markPrecommittedBootScene(ctx.sceneUrl, hasPrecommittedGcol);
+            await scene.load(ctx.sceneUrl);
+          }
+
+          scheduler.startAll();
+          ai.syncTiledIfPending();
+          preserveStartupCmds = encoder.hasPendingCommands();
+          world.syncStats();
+        } finally {
+          world.setInitPhase(false);
+        }
+      })();
+    },
+
+    onBeforeFrame(dtSeconds: number, ctx: EngineGameHostContext): void {
+      prepareFrameInputAndBind(dtSeconds, ctx);
+      scheduler.stepUpdate(dtSeconds);
+    },
+
+    stepFixedTick(fixedDtSeconds: number, tickIndex: number, _ctx: EngineGameHostContext): void {
+      if (tickIndex > 0) {
+        encoder.beginFrame(frameEpoch, fixedDtSeconds);
+      }
+      world.setCurrentTickIndex(tickIndex);
+      scheduler.stepFixedTick(fixedDtSeconds, tickIndex);
+    },
+
+    onAfterFixedTick(_fixedDtSeconds: number, _tickIndex: number, ctx: EngineGameHostContext): void {
+      views.refresh(ctx.sim.memory);
+      flushEvents(ctx.sim);
+      ai.syncTiledIfPending();
+    },
+
+    onAfterFrame(_dtSeconds: number, _ticksExecuted: number, ctx: EngineGameHostContext): void {
+      scheduler.commitLockstepFrameBudget();
+      time.gameplayMs = scheduler.lastGameplayMs;
+      camera.syncFromRenderHeader();
       world.syncStats();
     },
 
     beforeStep(dtSeconds: number, ctx: EngineGameHostContext): void {
-      boundSim = ctx.sim;
-      ai.bindContext(ctx);
-      bindPointers(ctx.sim);
-      flushEvents(ctx.sim);
-
-      frameEpoch = (frameEpoch + 1) >>> 0;
-      time.dt = dtSeconds;
-      time.tick = ctx.sim.sim_tick_count();
-      time.frame = frameEpoch;
-
-      input.snapshotFrame();
-      camera.syncFromRenderHeader();
-      encoder.beginFrame(frameEpoch, dtSeconds);
-      world.setCurrentTickIndex(0);
+      prepareFrameInputAndBind(dtSeconds, ctx);
 
       scheduler.stepFrame(dtSeconds, (tickIdx) => {
         world.setCurrentTickIndex(tickIdx);
@@ -440,7 +710,18 @@ export function createGameplayHost<M extends GameManifest>(
 
     dispose(): void {
       scheduler.stopAll();
+      world.setInitPhase(false);
+      world.bindContext(null);
       ai.bindContext(null);
+      scene.bindContext(null);
+      for (let i = disposables.length - 1; i >= 0; i--) {
+        try {
+          disposables[i]?.dispose?.();
+        } catch {
+          // Ignore disposal failures on already-freed GPU handles
+        }
+      }
+      disposables.length = 0;
       if (boundSim) {
         world.bindSim(null);
         audio.bindSim(null);

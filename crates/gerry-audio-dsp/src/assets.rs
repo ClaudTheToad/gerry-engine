@@ -555,6 +555,19 @@ impl ImaAdpcmBlockCache {
             return 1;
         }
 
+        self.decode_miss(bytes, base, commit_gen, block_idx, channels)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_miss(
+        &mut self,
+        bytes: &[u8],
+        base: usize,
+        commit_gen: u32,
+        block_idx: usize,
+        channels: usize,
+    ) -> usize {
         let ev = (self.next_evict & 1) as usize;
         let slot = &mut self.slots[ev];
         decode_ima_channel_block(bytes, base, block_idx, channels, 0, &mut slot.pcm, 0);
@@ -565,8 +578,8 @@ impl ImaAdpcmBlockCache {
                 frame[1] = frame[0];
             }
         }
-        slot.block_idx = blk_u32;
-        slot.slab_offset = base_u32;
+        slot.block_idx = block_idx as u32;
+        slot.slab_offset = base as u32;
         slot.commit_gen = commit_gen;
         slot.valid = true;
         self.next_evict = (ev ^ 1) as u8;
@@ -576,7 +589,7 @@ impl ImaAdpcmBlockCache {
 
 /// Reads a sanitized stereo frame `(L, R)` at integer `frame_idx` from `entry` inside `slab`
 /// using $O(1)$ direct indexing for PCM and $O(1)$ 2-slot block caching for IMA-ADPCM.
-#[inline(always)]
+#[inline]
 pub(crate) fn fetch_asset_frame_stereo_cached(
     slab: &SampleSlab,
     entry: &AssetEntry,
@@ -642,11 +655,31 @@ pub(crate) fn fetch_asset_frame_stereo_cached(
     }
 }
 
+#[inline(never)]
+fn fetch_ima_adpcm_mono(
+    slab: &SampleSlab,
+    base: usize,
+    commit_gen: u32,
+    f: usize,
+    ch: usize,
+    adpcm_cache: &mut ImaAdpcmBlockCache,
+) -> f32 {
+    let block_idx = f >> 6;
+    let in_block = f & 63;
+    let slot_idx = adpcm_cache.ensure_block(&slab.0, base, commit_gen, block_idx, ch);
+    let pair = adpcm_cache.slots[slot_idx].pcm[in_block];
+    if ch == 2 {
+        ((pair[0] as i32 + pair[1] as i32) as f32) * (0.5 / 32768.0)
+    } else {
+        (pair[0] as f32) * (1.0 / 32768.0)
+    }
+}
+
 /// Fast mono-first sample fetch for 3D point-source voices and mono assets.
 ///
 /// Averages stereo channels directly into a single scalar before resampling so 3D voices
 /// execute 1× Catmull-Rom instead of 2× and skip redundant sanitizations on integer PCM/ADPCM.
-#[inline(always)]
+#[inline]
 pub(crate) fn fetch_asset_frame_mono_cached(
     slab: &SampleSlab,
     entry: &AssetEntry,
@@ -695,15 +728,7 @@ pub(crate) fn fetch_asset_frame_mono_cached(
             }
         }
         AUDIO_FMT_IMA_ADPCM => {
-            let block_idx = f >> 6;
-            let in_block = f & 63;
-            let slot_idx = adpcm_cache.ensure_block(&slab.0, base, entry.commit_gen, block_idx, ch);
-            let pair = adpcm_cache.slots[slot_idx].pcm[in_block];
-            if ch == 2 {
-                ((pair[0] as i32 + pair[1] as i32) as f32) * (0.5 / 32768.0)
-            } else {
-                (pair[0] as f32) * (1.0 / 32768.0)
-            }
+            fetch_ima_adpcm_mono(slab, base, entry.commit_gen, f, ch, adpcm_cache)
         }
         _ => 0.0,
     }
@@ -711,7 +736,7 @@ pub(crate) fn fetch_asset_frame_mono_cached(
 
 /// Decodes one 36-byte IMA-ADPCM channel block (64 frames: header `pred_i16` + 63 nibbles)
 /// into `dst_pcm[0..64][dst_ch]` in a single sequential pass.
-#[inline]
+#[inline(never)]
 fn decode_ima_channel_block(
     bytes: &[u8],
     base: usize,

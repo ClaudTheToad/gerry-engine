@@ -486,7 +486,7 @@ fn door_toggle_wakes_sleeping_bodies_and_clears_occlusion() {
         density: 1.0,
         friction: 0.5,
         restitution: 0.1,
-        _reserved: 0,
+        collision_groups_u32: 0,
     };
     backend.init_dynamic_body_pool(4, &[spec]);
 
@@ -770,7 +770,7 @@ fn body_pool_and_collision_events_round_trip() {
             density: 1.0,
             friction: 0.4,
             restitution: 0.5,
-            _reserved: 0,
+            collision_groups_u32: 0,
         },
         DynamicShapeSpec {
             kind: DYNAMIC_SHAPE_BOX,
@@ -781,7 +781,7 @@ fn body_pool_and_collision_events_round_trip() {
             density: 2.0,
             friction: 0.6,
             restitution: 0.2,
-            _reserved: 0,
+            collision_groups_u32: 0,
         },
     ];
     backend.init_dynamic_body_pool(16, &specs);

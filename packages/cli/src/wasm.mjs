@@ -269,7 +269,7 @@ export async function downloadVerifiedFile({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxRetries = DEFAULT_MAX_RETRIES,
   fallbackMaxBytes = DEFAULT_FALLBACK_MAX_BYTES,
-  userAgent = 'gerry-cli/0.2.0',
+  userAgent = 'gerry-cli/0.4.0',
 }) {
   if (typeof fetchImpl !== 'function') {
     throw new WasmDownloadError('No fetch implementation available.');
@@ -467,7 +467,7 @@ export async function ensureWasm(options = {}) {
     if (!quiet) console.log(msg);
   };
 
-  // Check if GERRY_WASM_DIR override points to an explicit directory containing all files
+  // Check if GERRY_WASM_DIR override points to an explicit directory containing all required files
   const explicitWasmDir = env.GERRY_WASM_DIR?.trim();
   if (explicitWasmDir && !options.ignoreEnvWasmDir) {
     const resolvedEnvDir = resolve(projectRoot, explicitWasmDir);
@@ -476,6 +476,9 @@ export async function ensureWasm(options = {}) {
     for (const file of lock.files) {
       const target = resolveSafeArtifactPath(resolvedEnvDir, file.name);
       if (!target || !existsSync(target)) {
+        if (file.optional) {
+          continue;
+        }
         allPresentAndValid = false;
         break;
       }
@@ -487,7 +490,8 @@ export async function ensureWasm(options = {}) {
       }
       verifiedFiles.push(target);
     }
-    if (allPresentAndValid && verifiedFiles.length === lock.files.length) {
+    const requiredCount = lock.files.filter((f) => !f.optional).length;
+    if (allPresentAndValid && verifiedFiles.length >= requiredCount) {
       return {
         wasmDir: resolvedEnvDir,
         cacheHit: true,
@@ -507,13 +511,17 @@ export async function ensureWasm(options = {}) {
     if (!destPath) {
       throw new WasmDownloadError(`Unsafe artifact filename '${file.name}'.`);
     }
-    cachedPaths.push(destPath);
+    if (file.optional && (!file.sha256 || !SHA256_HEX_RE.test(file.sha256))) {
+      continue;
+    }
     if (forceDownload || !existsSync(destPath)) {
       missingOrStale.push({ file, destPath });
+      cachedPaths.push(destPath);
       continue;
     }
     if (!file.sha256) {
       missingOrStale.push({ file, destPath });
+      cachedPaths.push(destPath);
       continue;
     }
     const actualSha = await sha256File(destPath);
@@ -523,6 +531,7 @@ export async function ensureWasm(options = {}) {
         missingOrStale.push({ file, destPath, hadHashMismatch: actualSha });
       }
     }
+    cachedPaths.push(destPath);
   }
 
   if (missingOrStale.length === 0) {
@@ -571,6 +580,12 @@ export async function ensureWasm(options = {}) {
   mkdirSync(cacheDir, { recursive: true });
   for (const { file, destPath } of missingOrStale) {
     if (mirror?.kind === 'dir') {
+      const mirrorCandidate = resolveSafeArtifactPath(mirror.dirPath, file.name);
+      if (file.optional && (!mirrorCandidate || !existsSync(mirrorCandidate))) {
+        const idx = cachedPaths.indexOf(destPath);
+        if (idx !== -1) cachedPaths.splice(idx, 1);
+        continue;
+      }
       await copyVerifiedMirrorFile({
         mirrorDir: mirror.dirPath,
         fileName: file.name,
@@ -584,19 +599,28 @@ export async function ensureWasm(options = {}) {
         mirror?.kind === 'url'
           ? `${mirror.baseUrl}/${file.name}`
           : `https://github.com/${lock.repo}/releases/download/${lock.tag}/${file.name}`;
-      await downloadVerifiedFile({
-        url: downloadUrl,
-        fileName: file.name,
-        destPath,
-        expectedSha256: file.sha256,
-        expectedBytes: file.bytes,
-        requireSha256: true,
-        extraAllowedHosts: mirror?.kind === 'url' ? [mirror.host] : [],
-        fetchImpl: options.fetch ?? globalThis.fetch,
-        timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-        maxRetries: options.maxRetries ?? DEFAULT_MAX_RETRIES,
-      });
-      log(`[gerry] Downloaded & verified ${file.name} (${file.sha256.slice(0, 12)}...)`);
+      try {
+        await downloadVerifiedFile({
+          url: downloadUrl,
+          fileName: file.name,
+          destPath,
+          expectedSha256: file.sha256,
+          expectedBytes: file.bytes,
+          requireSha256: true,
+          extraAllowedHosts: mirror?.kind === 'url' ? [mirror.host] : [],
+          fetchImpl: options.fetch ?? globalThis.fetch,
+          timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+          maxRetries: options.maxRetries ?? DEFAULT_MAX_RETRIES,
+        });
+        log(`[gerry] Downloaded & verified ${file.name} (${file.sha256.slice(0, 12)}...)`);
+      } catch (err) {
+        if (file.optional && err instanceof WasmDownloadError && /HTTP 404\b/.test(err.message)) {
+          const idx = cachedPaths.indexOf(destPath);
+          if (idx !== -1) cachedPaths.splice(idx, 1);
+          continue;
+        }
+        throw err;
+      }
     }
   }
 
@@ -688,6 +712,9 @@ export async function verifyWasm(options = {}) {
   for (const file of lock.files) {
     const filePath = resolveSafeArtifactPath(wasmDir, file.name);
     if (!filePath || !existsSync(filePath)) {
+      if (file.optional) {
+        continue;
+      }
       throw new WasmDownloadError(
         `Missing Wasm binary '${file.name}' in '${wasmDir}'. Run 'gerry wasm ensure' first.`,
       );
@@ -758,15 +785,16 @@ export async function getWasmStatus(options = {}) {
       actualBytes = statSync(filePath).size;
       actualSha256 = await sha256File(filePath);
       shaMatch = Boolean(file.sha256 && actualSha256 === file.sha256);
-    } else {
+    } else if (!file.optional) {
       allPresent = false;
     }
-    if (!shaMatch) {
+    if (!shaMatch && (!file.optional || present)) {
       allValid = false;
     }
     files.push({
       role: file.role,
       name: file.name,
+      optional: Boolean(file.optional),
       path: filePath,
       present,
       expectedBytes: file.bytes,

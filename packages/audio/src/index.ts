@@ -11,6 +11,26 @@ export {
 } from './doppler';
 export { AudioListener } from './listener';
 export {
+  type MixSnapshotBusState,
+  type MixSnapshotDefinition,
+  MixSnapshotManager,
+  type MixSnapshotReverbOverride,
+} from './mix-snapshots';
+export {
+  AudioStream,
+  type GabStreamSource,
+  MAX_STREAM_SLOTS,
+  type OpusPacketInput,
+  type OpusStreamSource,
+  STREAM_CROSSFADE_MS,
+  STREAM_PING_PONG_HALF_BYTES,
+  type StreamByteRangeReader,
+  type StreamOptions,
+  StreamSlotAllocator,
+  type StreamSource,
+  type StreamWorkerLike,
+} from './streamer';
+export {
   AssetIdAllocator,
   GAB_ENTRY_BYTES,
   GAB_HEADER_BYTES,

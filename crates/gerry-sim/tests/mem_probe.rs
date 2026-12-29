@@ -7,16 +7,24 @@
 //! 5. Dynamic `set_static_group_enabled` door toggle waking resting sleeping bodies
 
 use gerry_abi::{
-    gcol_compute_blob_hash, AiBudgetConfig, AudioCommandPacket, DynamicShapeSpec, GameEventBuffer,
-    GcolBox, GcolHeader, GcolMaterial, GcolSectionEntry, GcolShape, WorldConfig,
-    AI_AGENT_FLAG_ALERTS_SQUAD, AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_USES_ATTACK_TOKENS,
+    gcol_compute_blob_hash, AiBudgetConfig, AudioCommandPacket, DynamicShapeSpec, GameCommand,
+    GameCommandPayload, GameEventBuffer, GcolBox, GcolHeader, GcolMaterial, GcolSectionEntry,
+    GcolShape, JointPayload, PhysicsQueryRequest, PoseQuatPayload, SpawnPayload, Vec3Payload,
+    WorldConfig, AI_AGENT_FLAG_ALERTS_SQUAD, AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_USES_ATTACK_TOKENS,
     AI_BRAIN_BEHAVIOR_TREE, AI_LOD_FULL, AI_QUALITY_BALANCED, AI_RELATION_HOSTILE,
     AI_TACTICAL_QUERY_COVER, AUDIO_BUS_COMBAT, AUDIO_WASM_INBOX_CAPACITY, DYNAMIC_SHAPE_BOX,
-    DYNAMIC_SHAPE_SPHERE, GAME_NONE_ENTITY, GAME_WORLD_MODE_EMPTY, GCOL_FLAG_DIM2,
-    GCOL_HEADER_BYTES, GCOL_MAGIC, GCOL_MAT_FLAG_ENCLOSURE_WALL, GCOL_SHAPE_BOX,
-    GCOL_SHAPE_FLAG_ACOUSTIC, GCOL_SHAPE_FLAG_AXIS_ALIGNED, GCOL_SHAPE_FLAG_PHYS,
-    GCOL_SHAPE_FLAG_TOGGLEABLE, GCOL_STATUS_OK, GCOL_TAG_BOXS, GCOL_TAG_MATL, GCOL_TAG_SHAP,
-    GCOL_VERSION_MAJOR, GERRY_ABI_VERSION, WORLD_FLAG_AI_ENABLED, WORLD_FLAG_NAV_ENABLED,
+    DYNAMIC_SHAPE_SPHERE, GAME_CMD_CAPACITY, GAME_CMD_MAGIC, GAME_NONE_ENTITY, GAME_OP_CHAR_CREATE,
+    GAME_OP_CHAR_MOVE, GAME_OP_JOINT_CREATE, GAME_OP_JOINT_SET_MOTOR, GAME_OP_SET_LOCAL_POSE,
+    GAME_OP_SET_PARENT, GAME_WORLD_MODE_EMPTY, GCOL_FLAG_DIM2, GCOL_HEADER_BYTES, GCOL_MAGIC,
+    GCOL_MAT_FLAG_ENCLOSURE_WALL, GCOL_SHAPE_BOX, GCOL_SHAPE_FLAG_ACOUSTIC,
+    GCOL_SHAPE_FLAG_AXIS_ALIGNED, GCOL_SHAPE_FLAG_PHYS, GCOL_SHAPE_FLAG_TOGGLEABLE, GCOL_STATUS_OK,
+    GCOL_TAG_BOXS, GCOL_TAG_MATL, GCOL_TAG_SHAP, GCOL_VERSION_MAJOR, GERRY_ABI_VERSION,
+    JOINT_FLAG_MOTOR_ENABLED, JOINT_KIND_REVOLUTE, PARENT_FLAG_INHERIT_ROT,
+    PARENT_FLAG_INHERIT_SCALE, PHYSICS_QUERY_BOX_CAST, PHYSICS_QUERY_CAPSULE_CAST,
+    PHYSICS_QUERY_POINT_PROJECT, PHYSICS_QUERY_RAY_ANY, PHYSICS_QUERY_RAY_CLOSEST,
+    PHYSICS_QUERY_SPHERE_CAST, PHYSICS_QUERY_SPHERE_OVERLAP, PQ_FLAG_INCLUDE_SENSORS,
+    PQ_FLAG_SOLID, SHAPE_FLAG_KINEMATIC_POS, SPAWN_FLAG_RENDERABLE, WORLD_FLAG_AI_ENABLED,
+    WORLD_FLAG_HIERARCHY_ENABLED, WORLD_FLAG_NAV_ENABLED,
 };
 use gerry_sim::acoustics::AcousticScheduler;
 use gerry_sim::ai::AiWorld;
@@ -30,8 +38,10 @@ use gerry_sim::physics::{
 };
 use gerry_sim::static_scene::StaticScene;
 use gerry_sim::{
-    sim_build_tables_ptr, sim_config_ptr, sim_init, sim_init_configured, sim_scene_clear,
-    sim_scene_commit, sim_scene_stage_alloc, sim_step_frame,
+    sim_build_tables_ptr, sim_char_state, sim_cmd_ptr, sim_config_ptr, sim_entity_alloc,
+    sim_heap_used_bytes, sim_init, sim_init_configured, sim_physics_query_exec,
+    sim_physics_query_ptr, sim_physics_raycast, sim_scene_clear, sim_scene_commit,
+    sim_scene_stage_alloc, sim_step_frame, sim_voice_occlusion,
 };
 use glam::Vec3;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -327,7 +337,7 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
             density: 1.0,
             friction: 0.5,
             restitution: 0.4,
-            _reserved: 0,
+            collision_groups_u32: 0,
         },
         DynamicShapeSpec {
             kind: DYNAMIC_SHAPE_BOX,
@@ -338,7 +348,7 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
             density: 1.5,
             friction: 0.6,
             restitution: 0.2,
-            _reserved: 0,
+            collision_groups_u32: 0,
         },
     ];
     backend.init_dynamic_body_pool(128, &specs);
@@ -819,6 +829,331 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
             after_ai.peak_live_bytes
         );
         let _ = transition_peak;
+
+        // 6. Wave 2 PhysicsQueryBuffer (all 7 query kinds incl. FrameBumpArena overlap) &
+        //    TransformHierarchy steady-state: 0 heap allocs / 0 reallocs!
+        let blob = make_probe_gcol_blob();
+        let stg = sim_scene_stage_alloc(blob.len() as u32);
+        assert!(!stg.is_null());
+        core::ptr::copy_nonoverlapping(blob.as_ptr(), stg, blob.len());
+        assert_eq!(sim_scene_commit(blob.len() as u32), GCOL_STATUS_OK);
+
+        let cfg = &mut *sim_config_ptr();
+        *cfg = WorldConfig::zeroed();
+        cfg.abi_version = GERRY_ABI_VERSION;
+        cfg.mode = GAME_WORLD_MODE_EMPTY;
+        cfg.flags = WORLD_FLAG_HIERARCHY_ENABLED;
+        cfg.body_capacity = 64;
+        cfg.light_capacity = 32;
+        cfg.dynamic_shape_count = 2;
+        cfg.cohort_count = 1;
+        cfg.seed = 404;
+        cfg.camera_quat = [0.0, 0.0, 0.0, 1.0];
+        let bt = &mut *sim_build_tables_ptr();
+        *bt = gerry_abi::WorldBuildTables::zeroed();
+        bt.shapes[0] = DynamicShapeSpec {
+            kind: DYNAMIC_SHAPE_SPHERE,
+            phys_material: 0,
+            cohort_bucket: 0,
+            flags: SHAPE_FLAG_KINEMATIC_POS,
+            half_extents: [0.5, 0.5, 0.5],
+            density: 1.0,
+            friction: 0.5,
+            restitution: 0.2,
+            collision_groups_u32: 0,
+        };
+        bt.shapes[1] = DynamicShapeSpec {
+            kind: DYNAMIC_SHAPE_SPHERE,
+            phys_material: 0,
+            cohort_bucket: 0,
+            flags: 0,
+            half_extents: [0.5, 0.5, 0.5],
+            density: 1.0,
+            friction: 0.5,
+            restitution: 0.2,
+            collision_groups_u32: 0,
+        };
+        sim_init_configured();
+
+        let push = |cmd: GameCommand| {
+            let ring = &mut *sim_cmd_ptr();
+            if ring.header.magic != GAME_CMD_MAGIC {
+                ring.header.magic = GAME_CMD_MAGIC;
+                ring.header.abi_version = GERRY_ABI_VERSION;
+                ring.header.capacity = GAME_CMD_CAPACITY as u32;
+                ring.header.count = 0;
+            }
+            let c = ring.header.count as usize;
+            ring.slots[c] = cmd;
+            ring.header.count = (c + 1) as u32;
+        };
+
+        let root_e = sim_entity_alloc();
+        let child_e = sim_entity_alloc();
+        let char_e = sim_entity_alloc();
+        let joint_a = sim_entity_alloc();
+        for (e, shape_id, pos) in [
+            (root_e, 0u16, [0.0, 2.0, 0.0]),
+            (child_e, 0, [2.0, 2.0, 0.0]),
+            (char_e, 0, [0.5, 1.0, 0.0]),
+            (joint_a, 1, [-4.0, 3.0, 0.0]),
+        ] {
+            push(GameCommand {
+                opcode: gerry_abi::GAME_OP_SPAWN_BODY,
+                flags: 0,
+                aux16: shape_id,
+                target: e,
+                payload: GameCommandPayload {
+                    spawn: SpawnPayload {
+                        pos,
+                        scale: 1.0,
+                        tags: 1,
+                        cohort_bucket: 0,
+                        phys_material: 0,
+                        spawn_flags: SPAWN_FLAG_RENDERABLE,
+                    },
+                },
+            });
+        }
+        push(GameCommand {
+            opcode: GAME_OP_SET_PARENT,
+            flags: 0,
+            aux16: PARENT_FLAG_INHERIT_ROT | PARENT_FLAG_INHERIT_SCALE,
+            target: child_e,
+            payload: GameCommandPayload {
+                raw_words: [root_e, 0, 0, 0, 0, 0],
+            },
+        });
+        push(GameCommand {
+            opcode: GAME_OP_CHAR_CREATE,
+            flags: 0,
+            aux16: 0,
+            target: char_e,
+            payload: GameCommandPayload {
+                raw_words: [
+                    0.5f32.to_bits(),
+                    0.3f32.to_bits(),
+                    0.8f32.to_bits(),
+                    0.2f32.to_bits(),
+                    0.01f32.to_bits(),
+                    0,
+                ],
+            },
+        });
+        push(GameCommand {
+            opcode: GAME_OP_JOINT_CREATE,
+            flags: JOINT_KIND_REVOLUTE,
+            aux16: 0,
+            target: joint_a,
+            payload: GameCommandPayload {
+                joint: JointPayload {
+                    entity_b: GAME_NONE_ENTITY,
+                    anchor_a: [0.0, 1.0, 0.0],
+                    axis_snorm16: [0, 0, i16::MAX],
+                    joint_flags: JOINT_FLAG_MOTOR_ENABLED,
+                },
+            },
+        });
+
+        let run_queries = || {
+            let qb = &mut *sim_physics_query_ptr();
+            let reqs = [
+                (
+                    PHYSICS_QUERY_RAY_CLOSEST,
+                    [0.0, 5.0, 0.0],
+                    [0.0, -1.0, 0.0],
+                    0.0,
+                ),
+                (
+                    PHYSICS_QUERY_RAY_ANY,
+                    [-4.0, 5.0, 0.0],
+                    [0.0, -1.0, 0.0],
+                    0.0,
+                ),
+                (
+                    PHYSICS_QUERY_SPHERE_CAST,
+                    [0.0, 6.0, 0.0],
+                    [0.0, -1.0, 0.0],
+                    0.4,
+                ),
+                (
+                    PHYSICS_QUERY_CAPSULE_CAST,
+                    [0.0, 6.0, 0.0],
+                    [0.0, -1.0, 0.0],
+                    0.3,
+                ),
+                (
+                    PHYSICS_QUERY_BOX_CAST,
+                    [0.0, 6.0, 0.0],
+                    [0.0, -1.0, 0.0],
+                    0.4,
+                ),
+                (
+                    PHYSICS_QUERY_SPHERE_OVERLAP,
+                    [0.5, 2.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                    5.0,
+                ),
+                (
+                    PHYSICS_QUERY_POINT_PROJECT,
+                    [0.0, 1.5, 0.0],
+                    [0.0, 0.0, 0.0],
+                    0.0,
+                ),
+            ];
+            for (i, &(kind, orig, dir, arg0)) in reqs.iter().enumerate() {
+                let mut r = PhysicsQueryRequest::zeroed();
+                r.kind = kind;
+                r.flags = PQ_FLAG_SOLID | PQ_FLAG_INCLUDE_SENSORS;
+                r.max_hits = 16;
+                r.exclude_entity = GAME_NONE_ENTITY;
+                r.max_toi = 20.0;
+                r.origin = orig;
+                r.arg0 = arg0;
+                r.dir_or_extents = if kind == PHYSICS_QUERY_BOX_CAST {
+                    [0.0, -1.0, 0.0]
+                } else {
+                    dir
+                };
+                r.arg1 = 0.4;
+                qb.requests[i] = r;
+            }
+            let hits = sim_physics_query_exec(reqs.len() as u32);
+            assert!(
+                hits >= 5,
+                "expected multiple query hits across batch, got {hits}"
+            );
+            let mut single_hit = [0.0f32; 12];
+            assert_eq!(
+                sim_physics_raycast(
+                    0.0,
+                    5.0,
+                    0.0,
+                    0.0,
+                    -1.0,
+                    0.0,
+                    20.0,
+                    PQ_FLAG_SOLID as u32,
+                    0,
+                    GAME_NONE_ENTITY,
+                    single_hit.as_mut_ptr(),
+                ),
+                1
+            );
+            let mut cst = [0.0f32; 8];
+            assert_eq!(sim_char_state(char_e, cst.as_mut_ptr()), 1);
+            let _ = sim_voice_occlusion(0);
+            let _ = sim_heap_used_bytes();
+        };
+
+        // Warmup KCC + Joint solver + QueryPipeline capacity before steady-state measurement
+        for _ in 0..4u32 {
+            push(GameCommand {
+                opcode: GAME_OP_CHAR_MOVE,
+                flags: 0,
+                aux16: 0,
+                target: char_e,
+                payload: GameCommandPayload {
+                    vec3: Vec3Payload {
+                        v: [0.02, -0.05, 0.0],
+                        p: [0.0; 3],
+                    },
+                },
+            });
+            let _ = sim_step_frame(1.0 / 60.0);
+        }
+
+        // Test 6A: KCC + Joint motor stepping causes zero net live-byte growth (`<= 4096 B`)
+        let kj0 = reset_and_snap();
+        for _ in 0..32u32 {
+            push(GameCommand {
+                opcode: GAME_OP_CHAR_MOVE,
+                flags: 0,
+                aux16: 0,
+                target: char_e,
+                payload: GameCommandPayload {
+                    vec3: Vec3Payload {
+                        v: [0.02, -0.05, 0.0],
+                        p: [0.0; 3],
+                    },
+                },
+            });
+            push(GameCommand {
+                opcode: GAME_OP_JOINT_SET_MOTOR,
+                flags: 0,
+                aux16: 0,
+                target: 0,
+                payload: GameCommandPayload {
+                    raw_words: [
+                        0.0f32.to_bits(),
+                        2.0f32.to_bits(),
+                        20.0f32.to_bits(),
+                        2.0f32.to_bits(),
+                        50.0f32.to_bits(),
+                        1,
+                    ],
+                },
+            });
+            let _ = sim_step_frame(1.0 / 60.0);
+        }
+        let kj1 = snap();
+        let kj_net = (kj1.live_bytes as isize - kj0.live_bytes as isize).unsigned_abs();
+        assert!(
+            kj_net <= 4096,
+            "KCC + Joint cycle leaked steady-state heap: net_bytes={kj_net}"
+        );
+
+        // Despawn dynamic joint body so only kinematic parent-child hierarchy + static scene remain active
+        push(GameCommand {
+            opcode: gerry_abi::GAME_OP_DESPAWN,
+            flags: 0,
+            aux16: 0,
+            target: joint_a,
+            payload: GameCommandPayload { raw_words: [0; 6] },
+        });
+        let _ = sim_step_frame(1.0 / 60.0);
+        run_queries();
+
+        // Test 6B: Strict ZERO heap allocs & ZERO reallocs across QueryPipeline (all 7 kinds) +
+        //          TransformHierarchy topological propagate (`sim_step_frame(0.0)` bypasses Rapier
+        //          0.36 `StagedIslandSolver` per-step internal scratch `Vec` while running commands,
+        //          16-bucket `FrameBumpArena` sort, `AoSoAWorld` TRS propagation & culling).
+        let w0 = reset_and_snap();
+        for f in 0..32u32 {
+            let ang = (f as f32) * 0.05;
+            let (s, c) = (ang * 0.5).sin_cos();
+            let qz = (s * 32767.0) as i16;
+            let qw = (c * 32767.0) as i16;
+            push(GameCommand {
+                opcode: GAME_OP_SET_LOCAL_POSE,
+                flags: 0,
+                aux16: 0,
+                target: child_e,
+                payload: GameCommandPayload {
+                    pose: PoseQuatPayload {
+                        pos: [2.0, 0.0, 0.0],
+                        quat_snorm16: [0, 0, qz, qw],
+                        _reserved: 1.0f32.to_bits(),
+                    },
+                },
+            });
+            let _ = sim_step_frame(0.0);
+            run_queries();
+        }
+        let w1 = snap();
+        assert_eq!(
+            w1.allocs - w0.allocs,
+            0,
+            "Steady-state Wave 2 QueryPipeline + TransformHierarchy allocated {} times!",
+            w1.allocs - w0.allocs
+        );
+        assert_eq!(
+            w1.reallocs - w0.reallocs,
+            0,
+            "Steady-state Wave 2 QueryPipeline + TransformHierarchy reallocated {} times!",
+            w1.reallocs - w0.reallocs
+        );
+        sim_scene_clear();
         sim_init();
     }
 }

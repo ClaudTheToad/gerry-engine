@@ -40,6 +40,8 @@ pub const WORLD_FLAG_BUILTIN_HORDE: u32 = 1 << 4;
 pub const WORLD_FLAG_NAV_ENABLED: u32 = 1 << 5;
 /// Enables the heap-allocated AI director (`AiWorld`, `FEATURE_AI`) on `sim_init_configured()`.
 pub const WORLD_FLAG_AI_ENABLED: u32 = 1 << 6;
+/// Enables the on-demand parent-child transform hierarchy (`TransformHierarchy`, `FEATURE_HIERARCHY`).
+pub const WORLD_FLAG_HIERARCHY_ENABLED: u32 = 1 << 7;
 
 // `WorldConfig::_reserved` word indices carrying deterministic AI/nav work-unit budget overrides
 // (`0` = use the quality-tier preset value). Byte offset = `96 + 4 * index`.
@@ -63,6 +65,63 @@ pub const DYNAMIC_SHAPE_SPHERE: u8 = 0;
 pub const DYNAMIC_SHAPE_BOX: u8 = 1;
 pub const DYNAMIC_SHAPE_CAPSULE: u8 = 2;
 pub const DYNAMIC_SHAPE_CYLINDER: u8 = 3;
+
+// `DynamicShapeSpec::flags` bitmasks (`u8`).
+pub const SHAPE_FLAG_CCD: u8 = 1 << 0;
+pub const SHAPE_FLAG_SENSOR: u8 = 1 << 1;
+pub const SHAPE_FLAG_KINEMATIC_POS: u8 = 1 << 2;
+pub const SHAPE_FLAG_KINEMATIC_VEL: u8 = 1 << 3;
+pub const SHAPE_FLAG_LOCK_ROT_X: u8 = 1 << 4;
+pub const SHAPE_FLAG_LOCK_ROT_Y: u8 = 1 << 5;
+pub const SHAPE_FLAG_LOCK_ROT_Z: u8 = 1 << 6;
+pub const SHAPE_FLAG_LOCK_TRANS_Y: u8 = 1 << 7;
+
+// `GAME_OP_SET_BODY_CONFIG` `aux16` bitmasks (`u16`; bits `0..=7` mirror `SHAPE_FLAG_*`).
+pub const BODY_CONFIG_FLAG_CCD: u16 = SHAPE_FLAG_CCD as u16;
+pub const BODY_CONFIG_FLAG_SENSOR: u16 = SHAPE_FLAG_SENSOR as u16;
+pub const BODY_CONFIG_FLAG_KINEMATIC_POS: u16 = SHAPE_FLAG_KINEMATIC_POS as u16;
+pub const BODY_CONFIG_FLAG_KINEMATIC_VEL: u16 = SHAPE_FLAG_KINEMATIC_VEL as u16;
+pub const BODY_CONFIG_FLAG_LOCK_ROT_X: u16 = SHAPE_FLAG_LOCK_ROT_X as u16;
+pub const BODY_CONFIG_FLAG_LOCK_ROT_Y: u16 = SHAPE_FLAG_LOCK_ROT_Y as u16;
+pub const BODY_CONFIG_FLAG_LOCK_ROT_Z: u16 = SHAPE_FLAG_LOCK_ROT_Z as u16;
+pub const BODY_CONFIG_FLAG_LOCK_TRANS_Y: u16 = SHAPE_FLAG_LOCK_TRANS_Y as u16;
+pub const BODY_CONFIG_FLAG_DYNAMIC: u16 = 1 << 8;
+pub const BODY_CONFIG_FLAG_APPLY_DAMPING: u16 = 1 << 9;
+pub const BODY_CONFIG_FLAG_APPLY_GRAVITY_SCALE: u16 = 1 << 10;
+pub const BODY_CONFIG_FLAG_APPLY_GROUPS: u16 = 1 << 11;
+pub const BODY_CONFIG_FLAG_WAKE: u16 = 1 << 12;
+
+// Joint kind discriminants (`GAME_OP_JOINT_CREATE` `GameCommand::flags`).
+pub const JOINT_KIND_FIXED: u8 = 0;
+pub const JOINT_KIND_REVOLUTE: u8 = 1;
+pub const JOINT_KIND_SPHERICAL: u8 = 2;
+pub const JOINT_KIND_PRISMATIC: u8 = 3;
+pub const JOINT_KIND_SPRING: u8 = 4;
+
+// Joint flags (`JointPayload::joint_flags`).
+pub const JOINT_FLAG_WORLD_ANCHOR: u16 = 1 << 0;
+pub const JOINT_FLAG_CONTACTS_ENABLED: u16 = 1 << 1;
+pub const JOINT_FLAG_MOTOR_ENABLED: u16 = 1 << 2;
+pub const JOINT_FLAG_LIMITS_ENABLED: u16 = 1 << 3;
+pub const JOINT_FLAG_WAKE_BODIES: u16 = 1 << 4;
+pub const JOINT_FLAG_BREAKABLE: u16 = 1 << 5;
+
+// Hierarchy parenting flags (`GAME_OP_SET_PARENT` `GameCommand::aux16`).
+pub const PARENT_FLAG_KEEP_WORLD_POSE: u16 = 1 << 0;
+pub const PARENT_FLAG_INHERIT_ROT: u16 = 1 << 1;
+pub const PARENT_FLAG_INHERIT_SCALE: u16 = 1 << 2;
+
+/// Packs 16-bit Rapier collision membership and filter bitmasks into `groups_u32`.
+#[inline]
+pub const fn pack_collision_groups(membership: u16, filter: u16) -> u32 {
+    ((membership as u32) << 16) | (filter as u32)
+}
+
+/// Unpacks `(membership, filter)` from a packed `groups_u32` word.
+#[inline]
+pub const fn unpack_collision_groups(groups_u32: u32) -> (u16, u16) {
+    ((groups_u32 >> 16) as u16, (groups_u32 & 0xFFFF) as u16)
+}
 
 // `CohortArchetype::flags` bitmasks.
 pub const COHORT_FLAG_ANIMATED: u32 = 1 << 0;
@@ -139,6 +198,30 @@ pub const GAME_OP_SET_GRAVITY: u8 = 13;
 /// (bit 7 = payload word 1 is blend instead of phase), `raw_words = [rate_f32, phase_or_blend_f32,
 /// variation_u32, archetype_u32, 0, 0]`.
 pub const GAME_OP_SET_ANIM_CLIP: u8 = 14;
+/// Updates runtime rigid-body / collider config: `target = entity`, `aux16 = BODY_CONFIG_FLAG_*`,
+/// `raw_words = [lin_damp_f32, ang_damp_f32, grav_scale_f32, collision_groups_u32, 0, 0]`.
+pub const GAME_OP_SET_BODY_CONFIG: u8 = 15;
+/// Attaches a `KinematicCharacterController` to `target`: `aux16 = shape_id`,
+/// `raw_words = [autostep_max_h, autostep_min_w, max_slope_rad, snap_dist, offset_m, flags]`.
+pub const GAME_OP_CHAR_CREATE: u8 = 16;
+/// Moves a character controller `target` by `vec3.v = [dx, dy, dz]` this simulation step.
+pub const GAME_OP_CHAR_MOVE: u8 = 17;
+/// Detaches a `KinematicCharacterController` from `target`.
+pub const GAME_OP_CHAR_REMOVE: u8 = 18;
+/// Creates an impulse joint: `target = entity_a`, `aux16 = joint_slot_id`, `flags = JOINT_KIND_*`,
+/// payload = `GameCommandPayload::joint` (`JointPayload`).
+pub const GAME_OP_JOINT_CREATE: u8 = 19;
+/// Configures joint motor/spring/limits on `target = joint_slot_id`,
+/// `raw_words = [target_pos, target_vel, stiffness, damping, max_force, motor_flags]`.
+pub const GAME_OP_JOINT_SET_MOTOR: u8 = 20;
+/// Removes the joint bound to `target = joint_slot_id`.
+pub const GAME_OP_JOINT_REMOVE: u8 = 21;
+/// Attaches `target = child` to `raw_words[0] = parent` (`GAME_NONE_ENTITY` detaches), `aux16 = PARENT_FLAG_*`.
+pub const GAME_OP_SET_PARENT: u8 = 22;
+/// Sets `target = child` local pose via `PoseQuatPayload` (`_reserved = local_scale_f32::to_bits`, `0` => `1.0`).
+pub const GAME_OP_SET_LOCAL_POSE: u8 = 23;
+/// Registers/updates a dynamic tiled nav goal: `target = goal_id`, `nav.coords = [x, z, 0, 0]`.
+pub const GAME_OP_NAV_SET_TILED_GOAL: u8 = 24;
 
 // Slice command opcodes (`64..=127`).
 pub const GAME_OP_SLICE_BREACH_DOOR: u8 = 64;
@@ -171,7 +254,7 @@ const _: () = assert!(GAME_OP_NAV_SET_AVOIDANCE < GAME_OP_RANGE_AI_MIN);
 const _: () = assert!(GAME_OP_RANGE_AI_MIN >= GAME_OP_RANGE_NAV_MIN);
 const _: () = assert!(GAME_OP_RANGE_AI_MAX <= GAME_OP_RANGE_NAV_MAX);
 const _: () = assert!(GAME_OP_AI_SET_LOD_TIER <= GAME_OP_RANGE_AI_MAX);
-const _: () = assert!(GAME_OP_SET_ANIM_CLIP <= GAME_OP_RANGE_API_MAX);
+const _: () = assert!(GAME_OP_NAV_SET_TILED_GOAL <= GAME_OP_RANGE_API_MAX);
 
 // Scene command opcodes (`192..=223`).
 pub const GAME_OP_SCENE_GROUP_SET: u8 = 192;
@@ -346,6 +429,23 @@ pub struct AiPayload {
 const _: () = assert!(core::mem::size_of::<AiPayload>() == 24);
 const _: () = assert!(core::mem::align_of::<AiPayload>() == 4);
 
+/// Arm H (`24 B`, `GameCommand` offsets `8..32`): Joint creation payload for `GAME_OP_JOINT_CREATE`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+pub struct JointPayload {
+    /// Offset `0..4` (cmd `8..12`): Secondary entity handle (`GAME_NONE_ENTITY` = world anchor).
+    pub entity_b: u32,
+    /// Offset `4..16` (cmd `12..24`): Anchor point in body A local space (or world space if `JOINT_FLAG_WORLD_ANCHOR`).
+    pub anchor_a: [f32; 3],
+    /// Offset `16..22` (cmd `24..30`): SNORM16 normalized joint axis `[ax, ay, az]`.
+    pub axis_snorm16: [i16; 3],
+    /// Offset `22..24` (cmd `30..32`): `JOINT_FLAG_*` bitmask.
+    pub joint_flags: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<JointPayload>() == 24);
+const _: () = assert!(core::mem::align_of::<JointPayload>() == 4);
+
 /// 24-byte aligned payload union at offset `8..32` inside `GameCommand`.
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -357,6 +457,7 @@ pub union GameCommandPayload {
     pub flags: FlagsPayload,
     pub nav: NavPayload,
     pub ai: AiPayload,
+    pub joint: JointPayload,
     pub raw_words: [u32; 6],
 }
 
@@ -371,6 +472,7 @@ const _: () = {
     assert_pod::<FlagsPayload>();
     assert_pod::<NavPayload>();
     assert_pod::<AiPayload>();
+    assert_pod::<JointPayload>();
     assert_pod::<[u32; 6]>();
 };
 
@@ -821,7 +923,7 @@ pub struct DynamicShapeSpec {
     pub phys_material: u8,
     /// Offset `2..3`: Default render cohort bucket (`0..31`).
     pub cohort_bucket: u8,
-    /// Offset `3..4`: Shape flags.
+    /// Offset `3..4`: Shape flags (`SHAPE_FLAG_*`).
     pub flags: u8,
     /// Offset `4..16`: Shape half-extents `[hx, hy, hz]` (sphere radius in `hx`).
     pub half_extents: [f32; 3],
@@ -831,12 +933,13 @@ pub struct DynamicShapeSpec {
     pub friction: f32,
     /// Offset `24..28`: Restitution coefficient.
     pub restitution: f32,
-    /// Offset `28..32`: Reserved padding (must be `0`).
-    pub _reserved: u32,
+    /// Offset `28..32`: Packed `(membership_u16 << 16) | filter_u16` (`0` = all groups).
+    pub collision_groups_u32: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<DynamicShapeSpec>() == 32);
 const _: () = assert!(core::mem::align_of::<DynamicShapeSpec>() == 16);
+const _: () = assert!(core::mem::offset_of!(DynamicShapeSpec, collision_groups_u32) == 28);
 
 impl DynamicShapeSpec {
     pub const SIZE: usize = 32;
@@ -853,7 +956,7 @@ impl DynamicShapeSpec {
             density: 0.0,
             friction: 0.0,
             restitution: 0.0,
-            _reserved: 0,
+            collision_groups_u32: 0,
         }
     }
 }

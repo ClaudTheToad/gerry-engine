@@ -49,10 +49,15 @@ export function parseScaffoldArgs(
   argv: readonly string[],
   env?: Record<string, string | undefined>,
 ): ParsedScaffoldArgs;
+export function selectManifestFilesForMode<T extends { readonly role?: string }>(
+  files: readonly T[],
+  mode?: '3d' | '2d',
+): T[];
 export function buildLockJsonFromManifest(
   manifest: Record<string, unknown>,
   mode?: '3d' | '2d',
 ): Record<string, unknown>;
+export function renderStarterGame2d(): string;
 export function applyTemplatePlaceholders(
   content: string,
   vars: Record<string, string | number>,

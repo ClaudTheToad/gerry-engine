@@ -10,7 +10,7 @@
 //! # Determinism Contract
 //! Every budget in [`AiBudgetConfig`] is an **integer work-unit ceiling** (rays, thinks, node
 //! expansions, cells) — never a wall-clock duration — so a Pixel 6 (`AI_QUALITY_MOBILE`) and a
-//! Ryzen 9950X3D (`AI_QUALITY_ULTRA`) running the same preset replay bit-identically.
+//! Ryzen 7950X3D (`AI_QUALITY_ULTRA`) running the same preset replay bit-identically.
 //!
 //! # AI Command Payload Contract (`GameCommand`, opcodes `136..=159`, arm `GameCommandPayload::ai`)
 //! | Opcode | `target` | `aux16` | `AiPayload` |
@@ -51,7 +51,7 @@ pub const AI_QUALITY_MOBILE: u32 = 1;
 pub const AI_QUALITY_BALANCED: u32 = 2;
 /// Desktop (modern 8-core desktop class).
 pub const AI_QUALITY_DESKTOP: u32 = 3;
-/// Ultra (Ryzen 9 9950X3D class).
+/// Ultra (Ryzen 9 7950X3D class).
 pub const AI_QUALITY_ULTRA: u32 = 4;
 /// Number of quality tiers including `AI_QUALITY_AUTO` (`5`).
 pub const AI_QUALITY_TIER_COUNT: u32 = 5;
@@ -370,7 +370,7 @@ impl AiBudgetConfig {
         }
     }
 
-    /// Ultra preset (Ryzen 9 9950X3D class).
+    /// Ultra preset (Ryzen 9 7950X3D class).
     #[inline]
     pub const fn ultra() -> Self {
         Self {

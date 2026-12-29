@@ -1,26 +1,21 @@
-import {
-  type BrowserAudioGate04Options,
-  type BrowserAudioGate04Result,
-  runBrowserAudioWorkletGate04,
+import type {
+  BrowserAudioGate04Options,
+  BrowserAudioGate04Result,
 } from '@gerry-engine/audio-host';
-import {
-  type EngineBootstrapHandle,
-  type ParsedEngineUrlFlags,
-  parseEngineUrlFlags,
-  resolveWasmBaseUrl,
-} from '@gerry-engine/runtime';
-import { startFoundryShowcase } from './showcase/foundry';
+import type { GameHandle } from '@gerry-engine/gameplay';
 
 export type { BrowserAudioGate04Options, BrowserAudioGate04Result };
 
 function resolveAppWasmBaseUrl(): string {
-  return resolveWasmBaseUrl(window, undefined, import.meta.env.BASE_URL);
+  const basePath = (import.meta.env.BASE_URL ?? './').replace(/\/?$/, '/');
+  return new URL(`${basePath}wasm`, window.location.href).href.replace(/\/+$/, '');
 }
 
-function runSandboxAudioGate04(
+async function runSandboxAudioGate04(
   wasmUrl = `${resolveAppWasmBaseUrl()}/gerry_audio_dsp.wasm`,
   options?: BrowserAudioGate04Options,
 ): Promise<BrowserAudioGate04Result> {
+  const { runBrowserAudioWorkletGate04 } = await import('@gerry-engine/audio-host');
   return runBrowserAudioWorkletGate04(wasmUrl, options);
 }
 
@@ -80,8 +75,8 @@ function showRuntimeErrorBanner(message: string): void {
 
 declare global {
   interface Window {
-    __ENGINE__?: EngineBootstrapHandle;
-    __ENGINE_READY__?: Promise<EngineBootstrapHandle>;
+    __ENGINE__?: GameHandle;
+    __ENGINE_READY__?: Promise<GameHandle>;
     __ENGINE_BOOT_ERROR__?: string;
     __ENGINE_RUNTIME_ERRORS__?: string[];
     __RUN_AUDIO_GATE_04__?: (
@@ -99,14 +94,20 @@ window.__RUN_AUDIO_GATE_04__ = runSandboxAudioGate04;
 window.__RUN_GATE_0_4_BROWSER_WORKLET__ = runSandboxAudioGate04;
 window.__ENGINE_RUNTIME_ERRORS__ = [];
 
-async function startSandbox(flags: ParsedEngineUrlFlags): Promise<EngineBootstrapHandle> {
+async function startSandbox(): Promise<GameHandle> {
   const canvas = document.getElementById('engine-canvas') as HTMLCanvasElement | null;
   const uiMount = document.getElementById('ui-layer') as HTMLElement | null;
   if (!canvas || !uiMount) {
     throw new Error('Missing #engine-canvas or #ui-layer mount elements');
   }
 
-  const wasmBaseUrl = resolveAppWasmBaseUrl();
+  const dim2 = new URLSearchParams(window.location.search).get('dim') === '2';
+  const [{ parseEngineUrlFlags, resolveWasmBaseUrl }, showcaseMod] = await Promise.all([
+    import('@gerry-engine/runtime'),
+    dim2 ? import('./showcase/sector2d') : import('./showcase/foundry'),
+  ]);
+  const flags = parseEngineUrlFlags(window.location.search);
+  const wasmBaseUrl = resolveWasmBaseUrl(window, undefined, import.meta.env.BASE_URL);
   const onRuntimeError = (err: Error): void => {
     const msg = err.message || String(err);
     window.__ENGINE_RUNTIME_ERRORS__?.push(msg);
@@ -114,7 +115,11 @@ async function startSandbox(flags: ParsedEngineUrlFlags): Promise<EngineBootstra
     console.error('[Gerry Engine runtime error]', err);
   };
 
-  const handle = await startFoundryShowcase({
+  const startShowcase =
+    'startSector2dShowcase' in showcaseMod
+      ? showcaseMod.startSector2dShowcase
+      : showcaseMod.startFoundryShowcase;
+  const handle = await startShowcase({
     canvas,
     uiMount,
     flags,
@@ -140,9 +145,10 @@ async function startSandbox(flags: ParsedEngineUrlFlags): Promise<EngineBootstra
   return handle;
 }
 
-const initialFlags = parseEngineUrlFlags(window.location.search);
-if (!initialFlags.noBoot) {
-  window.__ENGINE_READY__ = startSandbox(initialFlags).catch((err) => {
+const noBootRaw = new URLSearchParams(window.location.search).get('noBoot');
+const noBoot = noBootRaw === '1' || noBootRaw === 'true';
+if (!noBoot) {
+  window.__ENGINE_READY__ = startSandbox().catch((err) => {
     const msg = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
     window.__ENGINE_BOOT_ERROR__ = msg;
     showRuntimeErrorBanner(err instanceof Error ? err.message : String(err));

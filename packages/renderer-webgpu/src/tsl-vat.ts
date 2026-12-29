@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { type Node } from 'three/webgpu';
 import {
   Fn,
+  If,
   abs,
   bitAnd,
   float,
@@ -29,6 +30,11 @@ export interface VatMaterialBinding {
   readonly texWidth?: number;
   readonly posScale?: number;
   readonly enableCrossfade?: boolean;
+  readonly clipTableHash?: number;
+}
+
+export interface VatBindingOptions {
+  readonly enableCrossfade?: boolean;
 }
 
 export interface VatSampleNodes {
@@ -43,13 +49,18 @@ export interface VatSampleNodes {
   };
 }
 
-export function createVatBindingFromAsset(asset: VatAssetTextures): VatMaterialBinding {
+export function createVatBindingFromAsset(
+  asset: VatAssetTextures,
+  options?: VatBindingOptions,
+): VatMaterialBinding {
   return {
     posTex: asset.posTex,
     nrmTex: asset.nrmTex,
     clipTable: asset.clipTable,
     texWidth: asset.metadata.texWidth,
     posScale: asset.metadata.posScale,
+    enableCrossfade: options?.enableCrossfade,
+    clipTableHash: asset.clipTableHash,
   };
 }
 
@@ -157,32 +168,50 @@ export function createVatSampleNodes(
 
     const uv0 = texelUvForFrame(f0, firstFrame, verts);
     const uv1 = texelUvForFrame(f1, firstFrame, verts);
-    return { uv0, uv1, frac };
+    return { phase, uv0, uv1, frac };
   };
 
-  const samplePositionDeltaFor = (clipPhaseExpr: Node<'float'>): Node<'vec3'> => {
-    const { uv0, uv1, frac } = resolveFrameSample(clipPhaseExpr);
-    // 2-argument textureLoad verified across WebGPU & WebGL2 without implicit mip errors
-    const d0 = textureLoad(binding.posTex, uv0).xyz;
-    const d1 = textureLoad(binding.posTex, uv1).xyz;
-    const delta = mix(d0, d1, frac) as unknown as Node<'vec3'>;
-    return (posScale === 1.0 ? delta : delta.mul(float(posScale))) as unknown as Node<'vec3'>;
+  const resolvePhaseSyncClipBUv = (
+    clipBlendExpr: Node<'float'>,
+    phaseA: Node<'float'>,
+  ): { blend: Node<'float'>; uvB: Node<'ivec2'> } => {
+    const clipB = int(floor(clipBlendExpr)) as unknown as Node<'int'>;
+    const blend = clipBlendExpr.sub(float(clipB)) as unknown as Node<'float'>;
+    const clipBInfo = clipTableNode.element(clipB) as unknown as Node<'vec4'>;
+    const firstFrameB = int(clipBInfo.x) as unknown as Node<'int'>;
+    const frameCountB = int(clipBInfo.y) as unknown as Node<'int'>;
+    const vertsB = int(clipBInfo.w) as unknown as Node<'int'>;
+    const fB = mod(
+      int(floor(phaseA.mul(float(frameCountB)))) as unknown as Node<'int'>,
+      frameCountB,
+    ) as unknown as Node<'int'>;
+    return {
+      blend,
+      uvB: texelUvForFrame(fB, firstFrameB, vertsB),
+    };
   };
 
   const positionDeltaNode = Fn(() => {
-    const deltaA = samplePositionDeltaFor(clipPhaseNode);
+    const { phase, uv0, uv1, frac } = resolveFrameSample(clipPhaseNode);
+    // 2-argument textureLoad verified across WebGPU & WebGL2 without implicit mip errors
+    const d0 = textureLoad(binding.posTex, uv0).xyz;
+    const d1 = textureLoad(binding.posTex, uv1).xyz;
+    const rawDeltaA = mix(d0, d1, frac) as unknown as Node<'vec3'>;
+    const deltaA = (
+      posScale === 1.0 ? rawDeltaA : rawDeltaA.mul(float(posScale))
+    ) as unknown as Node<'vec3'>;
+
     if (binding.enableCrossfade && clipBlendNode) {
-      const clipB = int(floor(clipBlendNode)) as unknown as Node<'int'>;
-      const blend = clipBlendNode.sub(float(clipB));
-      const clipBInfo = clipTableNode.element(clipB) as unknown as Node<'vec4'>;
-      const uvB = texelUvForFrame(
-        int(0) as unknown as Node<'int'>,
-        int(clipBInfo.x) as unknown as Node<'int'>,
-        int(clipBInfo.w) as unknown as Node<'int'>,
-      );
-      const deltaB = textureLoad(binding.posTex, uvB).xyz;
-      const scaledB = posScale === 1.0 ? deltaB : deltaB.mul(float(posScale));
-      return mix(deltaA, scaledB, blend);
+      const outDelta = deltaA.toVar();
+      const { blend, uvB } = resolvePhaseSyncClipBUv(clipBlendNode, phase);
+      If(blend.greaterThan(0.001), () => {
+        const rawDeltaB = textureLoad(binding.posTex, uvB).xyz;
+        const scaledB = (
+          posScale === 1.0 ? rawDeltaB : rawDeltaB.mul(float(posScale))
+        ) as unknown as Node<'vec3'>;
+        outDelta.assign(mix(deltaA, scaledB, blend));
+      });
+      return outDelta;
     }
     return deltaA;
   })() as unknown as Node<'vec3'>;
@@ -190,12 +219,24 @@ export function createVatSampleNodes(
   const nrmTex = binding.nrmTex ?? null;
   const normalNode = nrmTex
     ? (Fn(() => {
-        const { uv0, uv1, frac } = resolveFrameSample(clipPhaseNode);
+        const { phase, uv0, uv1, frac } = resolveFrameSample(clipPhaseNode);
         const oct0 = textureLoad(nrmTex, uv0).xy as unknown as Node<'vec2'>;
         const oct1 = textureLoad(nrmTex, uv1).xy as unknown as Node<'vec2'>;
         const n0 = decodeOctNormalUNorm8TSL(oct0);
         const n1 = decodeOctNormalUNorm8TSL(oct1);
-        return normalize(mix(n0, n1, frac));
+        const nA = normalize(mix(n0, n1, frac));
+
+        if (binding.enableCrossfade && clipBlendNode) {
+          const outNormal = nA.toVar();
+          const { blend, uvB } = resolvePhaseSyncClipBUv(clipBlendNode, phase);
+          If(blend.greaterThan(0.001), () => {
+            const octB = textureLoad(nrmTex, uvB).xy as unknown as Node<'vec2'>;
+            const nB = decodeOctNormalUNorm8TSL(octB);
+            outNormal.assign(normalize(mix(nA, nB, blend)));
+          });
+          return outNormal;
+        }
+        return nA;
       })() as unknown as Node<'vec3'>)
     : null;
 

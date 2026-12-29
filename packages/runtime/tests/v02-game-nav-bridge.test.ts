@@ -636,7 +636,7 @@ describe('@gerry-engine/runtime v0.2 ABI, GCOL staging, GameHost, Nav & Mode A/B
     document.body.append(canvas, uiMount);
 
     const uiUpdates: number[] = [];
-    const uiEvents: Array<{ kind: number; a: number }> = [];
+    const uiEvents: Array<{ kind: number | string; a: number }> = [];
     const handle = await bootstrapEngine({
       canvas,
       uiMount,
@@ -645,7 +645,7 @@ describe('@gerry-engine/runtime v0.2 ABI, GCOL staging, GameHost, Nav & Mode A/B
         uiUpdates.push(slots[0]!);
       },
       onUiEvent: (kind, payload) => {
-        uiEvents.push({ kind, a: payload.a });
+        uiEvents.push({ kind, a: (payload as { a: number }).a });
       },
     });
 

@@ -1,7 +1,8 @@
 // src/game.ts: runs on the sim thread (Worker in Mode A). No DOM access here.
+// Mode: {{MODE}}
+// Optional cooked scenes (.gscene.json or binary .gscnb): await g.scene.load('/scenes/level.gscnb');
 import { defineGame, shapes } from '@gerry-engine/gameplay';
 
-// Initial template mode: {{MODE}}
 export default defineGame(
   {
     actions: { toss: { keys: ['KeyG'] } },

@@ -24,6 +24,9 @@ export interface EngineRendererOptions {
   readonly baseUrl?: string;
   readonly ktx2WorkerLimit?: number;
   readonly maxTextureVramBytes?: number;
+  readonly strictVatClipHash?: boolean;
+  readonly enableIndirectCulling?: boolean;
+  readonly indirectCullingMinInstances?: number;
   readonly onDeviceLost?: (info: {
     api: string;
     message: string;
@@ -51,6 +54,7 @@ export interface PbrMaterialSpec {
   readonly albedoMap?: THREE.Texture | null;
   readonly normalMap?: THREE.Texture | null;
   readonly ormMap?: THREE.Texture | null;
+  readonly emissiveMap?: THREE.Texture | null;
   readonly normalScale?: number;
   readonly vat?: VatMaterialBinding;
   readonly unlit?: boolean;
@@ -77,6 +81,13 @@ export interface BucketDrawCommand {
   instanceCount: number;
 }
 
+export interface CohortLodSelectionConfig {
+  readonly lod1Distance?: number;
+  readonly lod2Distance?: number;
+  readonly minSolidAngleLod0?: number;
+  readonly minSolidAngleLod1?: number;
+}
+
 export interface WasmRenderSyncResult {
   frameIndex: number;
   interpAlpha: number;
@@ -88,6 +99,25 @@ export interface WasmRenderSyncResult {
   cameraPosition: [number, number, number];
   cameraFar: number;
   cameraQuat: [number, number, number, number];
+}
+
+export type ShadowAtlasResolution = 256 | 512 | 1024;
+
+export interface ShadowAtlasRect {
+  readonly lightIndex: number;
+  readonly slot: number;
+  readonly resolution: ShadowAtlasResolution;
+  readonly px: number;
+  readonly py: number;
+  readonly u0: number;
+  readonly v0: number;
+  readonly uvScale: number;
+}
+
+export interface IndirectCullStats {
+  readonly activeSlots: number;
+  readonly totalInputInstances: number;
+  readonly dispatches: number;
 }
 
 export interface HudTelemetrySnapshot {

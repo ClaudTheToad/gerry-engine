@@ -11,12 +11,29 @@
 //!   acoustic occlusion probes and shared navigation rasterization.
 
 use crate::aosoa::AoSoAWorld;
+use crate::arena::FrameBumpArena;
+use crate::entities::EntityRegistry;
 use crate::static_scene::StaticScene;
 pub use gerry_abi::{
-    DynamicShapeSpec, StaticBoxColliderDesc, DYNAMIC_SHAPE_BOX, DYNAMIC_SHAPE_CAPSULE,
+    DynamicShapeSpec, JointPayload, PhysicsQueryBuffer, PhysicsQueryHit, PhysicsQueryRequest,
+    StaticBoxColliderDesc, BODY_CONFIG_FLAG_APPLY_DAMPING, BODY_CONFIG_FLAG_APPLY_GRAVITY_SCALE,
+    BODY_CONFIG_FLAG_APPLY_GROUPS, BODY_CONFIG_FLAG_CCD, BODY_CONFIG_FLAG_DYNAMIC,
+    BODY_CONFIG_FLAG_KINEMATIC_POS, BODY_CONFIG_FLAG_KINEMATIC_VEL, BODY_CONFIG_FLAG_LOCK_ROT_X,
+    BODY_CONFIG_FLAG_LOCK_ROT_Y, BODY_CONFIG_FLAG_LOCK_ROT_Z, BODY_CONFIG_FLAG_LOCK_TRANS_Y,
+    BODY_CONFIG_FLAG_SENSOR, BODY_CONFIG_FLAG_WAKE, DYNAMIC_SHAPE_BOX, DYNAMIC_SHAPE_CAPSULE,
     DYNAMIC_SHAPE_CYLINDER, DYNAMIC_SHAPE_SPHERE, GAME_EVENT_CAPACITY, GAME_MAX_DYNAMIC_SHAPES,
     GAME_NONE_ENTITY, GCOL_SHAPE_FLAG_PHYS, GCOL_SHAPE_FLAG_SENSOR, GCOL_SHAPE_FLAG_TOGGLEABLE,
-    STATIC_MAT_FLOOR, STATIC_MAT_OCCLUSION_WALL, STATIC_MAT_PILLAR, STATIC_SCENE_BOX_COUNT,
+    JOINT_FLAG_CONTACTS_ENABLED, JOINT_FLAG_WAKE_BODIES, JOINT_FLAG_WORLD_ANCHOR, JOINT_KIND_FIXED,
+    JOINT_KIND_PRISMATIC, JOINT_KIND_REVOLUTE, JOINT_KIND_SPHERICAL, JOINT_KIND_SPRING,
+    PHYSICS_QUERY_BOX_CAST, PHYSICS_QUERY_CAPSULE_CAST, PHYSICS_QUERY_HIT_CAP, PHYSICS_QUERY_MAGIC,
+    PHYSICS_QUERY_NONE, PHYSICS_QUERY_POINT_PROJECT, PHYSICS_QUERY_RAY_ANY,
+    PHYSICS_QUERY_RAY_CLOSEST, PHYSICS_QUERY_REQ_CAP, PHYSICS_QUERY_SPHERE_CAST,
+    PHYSICS_QUERY_SPHERE_OVERLAP, PQ_FLAG_DYNAMIC_ONLY, PQ_FLAG_INCLUDE_SENSORS, PQ_FLAG_SOLID,
+    PQ_FLAG_STATIC_ONLY, PQ_HIT_DYNAMIC, PQ_HIT_SENSOR, PQ_HIT_STARTED_INSIDE, PQ_HIT_STATIC,
+    PQ_HIT_VALID, SHAPE_FLAG_CCD, SHAPE_FLAG_KINEMATIC_POS, SHAPE_FLAG_KINEMATIC_VEL,
+    SHAPE_FLAG_LOCK_ROT_X, SHAPE_FLAG_LOCK_ROT_Y, SHAPE_FLAG_LOCK_ROT_Z, SHAPE_FLAG_LOCK_TRANS_Y,
+    SHAPE_FLAG_SENSOR, STATIC_MAT_FLOOR, STATIC_MAT_OCCLUSION_WALL, STATIC_MAT_PILLAR,
+    STATIC_SCENE_BOX_COUNT,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -31,6 +48,10 @@ pub(crate) fn det_cos_sin(angle: f32) -> (f32, f32) {
 
 /// Total Tier-A dynamic rigid bodies registered in Rapier (`10,000`).
 pub const TIER_A_RIGID_BODY_COUNT: u32 = 10_000;
+/// Maximum pre-allocated `KinematicCharacterController` slots (`64`).
+pub const CHAR_POOL_CAP: usize = 64;
+/// Maximum pre-allocated impulse joint slots (`256`).
+pub const JOINT_POOL_CAP: usize = 256;
 /// Pre-allocated recyclable player projectile rigid bodies (`0..64`, zero runtime heap alloc).
 pub const PROJECTILE_POOL_COUNT: u32 = 64;
 /// Initially awake dynamic rigid bodies (`64..2,000` = `1,936` bodies; total awake `<= 2,000`).
@@ -408,6 +429,90 @@ pub trait PhysicsBackend {
 
     /// Number of currently awake (non-sleeping) rigid bodies (`<= 2,200` steady-state).
     fn awake_body_count(&self) -> u32;
+
+    /// Executes batched spatial queries inside `PhysicsQueryBuffer` (`0` heap allocations).
+    fn execute_physics_queries(
+        &mut self,
+        buf: &mut PhysicsQueryBuffer,
+        entities: Option<&EntityRegistry>,
+        arena: &mut FrameBumpArena,
+        tick: u32,
+    ) -> u32;
+
+    /// Single-shot zero-allocation raycast returning surface intersection metadata.
+    #[allow(clippy::too_many_arguments)]
+    fn raycast_single(
+        &mut self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_toi: f32,
+        flags: u32,
+        groups_u32: u32,
+        exclude_entity: u32,
+        entities: Option<&EntityRegistry>,
+    ) -> Option<PhysicsQueryHit>;
+
+    /// Updates runtime rigid-body & collider configuration (`GAME_OP_SET_BODY_CONFIG`).
+    fn set_body_config(&mut self, pool_slot: u32, aux16: u16, raw_words: [u32; 6]) -> bool;
+
+    /// Attaches a pooled `KinematicCharacterController` (`CHAR_POOL_CAP = 64`) to `pool_slot`.
+    #[allow(clippy::too_many_arguments)]
+    fn char_create(
+        &mut self,
+        pool_slot: u32,
+        shape_id: u16,
+        autostep_max_h: f32,
+        autostep_min_w: f32,
+        max_slope_rad: f32,
+        snap_dist: f32,
+        offset_m: f32,
+        flags: u32,
+    ) -> bool;
+
+    /// Sweeps a pooled `KinematicCharacterController` bound to `pool_slot` by `delta`.
+    fn char_move(&mut self, pool_slot: u32, delta: [f32; 3], dt: f32) -> bool;
+
+    /// Detaches any pooled `KinematicCharacterController` bound to `pool_slot`.
+    fn char_remove(&mut self, pool_slot: u32) -> bool;
+
+    /// Reads `(world_pos, last_effective_translation, grounded, is_sliding_down_slope)`.
+    fn char_state(&self, pool_slot: u32) -> Option<([f32; 3], [f32; 3], bool, bool)>;
+
+    /// Creates an impulse joint (`JOINT_POOL_CAP = 256`) connecting `slot_a` and `slot_b` (`None` = fixed world anchor).
+    fn joint_create(
+        &mut self,
+        joint_slot: u16,
+        slot_a: u32,
+        slot_b: Option<u32>,
+        kind: u8,
+        payload: JointPayload,
+    ) -> bool;
+
+    /// Configures motors (`flags == 0`) or limits/anchor_b (`flags == 1`) on `joint_slot`.
+    fn joint_set_motor(&mut self, joint_slot: u16, flags: u8, raw_words: [u32; 6]) -> bool;
+
+    /// Removes the joint bound to `joint_slot`.
+    fn joint_remove(&mut self, joint_slot: u16) -> bool;
+
+    /// Sweeps an unpooled standalone capsule character against enabled fixed solid world geometry.
+    #[allow(clippy::too_many_arguments)]
+    fn step_capsule_character(
+        &mut self,
+        center_pos: [f32; 3],
+        desired_translation: [f32; 3],
+        radius: f32,
+        half_height: f32,
+        autostep_max_h: f32,
+        autostep_min_w: f32,
+        snap_to_ground_m: f32,
+        dt: f32,
+    ) -> ([f32; 3], bool, bool);
+
+    /// Estimates dynamic heap bytes consumed by solver arenas and static geometry.
+    fn estimated_heap_bytes(&self) -> u32;
+
+    /// Feeds awake rigid-body poses and velocities into a deterministic 64-bit world hash.
+    fn hash_awake_bodies(&self, mix_u32: &mut dyn FnMut(u32));
 }
 
 // ============================================================================
@@ -518,6 +623,9 @@ pub mod backend_3d {
         density: f32,
         friction: f32,
         restitution: f32,
+        flags: u8,
+        phys_material: u8,
+        collision_groups_u32: u32,
     }
 
     fn build_dynamic_shape_3d(spec: &DynamicShapeSpec) -> PooledShape3D {
@@ -540,7 +648,73 @@ pub mod backend_3d {
             },
             friction: spec.friction.clamp(0.0, 2.0),
             restitution: spec.restitution.clamp(0.0, 1.0),
+            flags: spec.flags,
+            phys_material: spec.phys_material,
+            collision_groups_u32: spec.collision_groups_u32,
         }
+    }
+
+    #[derive(Clone)]
+    struct PooledChar3D {
+        active: bool,
+        shape: SharedShape,
+        controller: rapier3d::control::KinematicCharacterController,
+        last_translation: [f32; 3],
+        grounded: bool,
+        sliding_down_slope: bool,
+    }
+
+    impl Default for PooledChar3D {
+        fn default() -> Self {
+            Self {
+                active: false,
+                shape: SharedShape::capsule_y(0.5, 0.4),
+                controller: rapier3d::control::KinematicCharacterController::default(),
+                last_translation: [0.0; 3],
+                grounded: false,
+                sliding_down_slope: false,
+            }
+        }
+    }
+
+    #[derive(Copy, Clone, Default)]
+    struct PooledJointSlot3D {
+        handle: Option<ImpulseJointHandle>,
+        slot_a: u32,
+        slot_b: Option<u32>,
+        kind: u8,
+    }
+
+    #[inline]
+    fn groups_from_u32_3d(groups_u32: u32) -> InteractionGroups {
+        if groups_u32 == 0 {
+            InteractionGroups::default()
+        } else {
+            let (m, f) = gerry_abi::unpack_collision_groups(groups_u32);
+            InteractionGroups::new(
+                Group::from_bits_truncate(m as u32),
+                Group::from_bits_truncate(f as u32),
+                InteractionTestMode::And,
+            )
+        }
+    }
+
+    #[inline]
+    fn locked_axes_from_bits_3d(bits: u16) -> LockedAxes {
+        let mut locked = LockedAxes::empty();
+        if (bits & BODY_CONFIG_FLAG_LOCK_ROT_X) != 0 {
+            locked |= LockedAxes::ROTATION_LOCKED_X;
+        }
+        if (bits & BODY_CONFIG_FLAG_LOCK_ROT_Y) != 0 {
+            locked |= LockedAxes::ROTATION_LOCKED_Y;
+        }
+        if (bits & BODY_CONFIG_FLAG_LOCK_ROT_Z) != 0 {
+            locked |= LockedAxes::ROTATION_LOCKED_Z;
+        }
+        if (bits & BODY_CONFIG_FLAG_LOCK_TRANS_Y) != 0 {
+            locked |= LockedAxes::TRANSLATION_LOCKED_Y;
+        }
+        locked
     }
 
     pub struct Rapier3DBackend {
@@ -564,14 +738,22 @@ pub mod backend_3d {
         dynamic_shapes: Vec<PooledShape3D>,
         static_collider_handles: Vec<Option<ColliderHandle>>,
         wake_scratch: Vec<RigidBodyHandle>,
+        fixed_root: RigidBodyHandle,
         total_dynamic: u32,
         has_stepped: bool,
+        bp_dirty: bool,
+        bp_struct_dirty: bool,
+        chars: Vec<PooledChar3D>,
+        body_to_char: Vec<u8>,
+        joint_slots: Vec<PooledJointSlot3D>,
+        active_joint_count: u16,
         /// Reusable pre-allocated scratch buffer capturing pre-step awake body handles
         /// so bodies transitioning awake -> sleeping still sync their final settled pose (0 allocs/tick).
         pre_step_awake: Vec<RigidBodyHandle>,
         /// Bodies that transitioned `awake -> sleeping` on the previous tick; drained at the start
         /// of the next tick to pin `prev = curr`, eliminating permanent 60 Hz sleep jitter!
         just_slept: Vec<u32>,
+        box_cast_scratch: SharedShape,
 
         static_scene: StaticScene,
     }
@@ -606,12 +788,132 @@ pub mod backend_3d {
                 dynamic_shapes: Vec::new(),
                 static_collider_handles: Vec::new(),
                 wake_scratch: Vec::with_capacity(256),
+                fixed_root: RigidBodyHandle::invalid(),
                 total_dynamic: 0,
                 has_stepped: false,
+                bp_dirty: false,
+                bp_struct_dirty: false,
+                chars: vec![PooledChar3D::default(); CHAR_POOL_CAP],
+                body_to_char: Vec::new(),
+                joint_slots: vec![PooledJointSlot3D::default(); JOINT_POOL_CAP],
+                active_joint_count: 0,
                 pre_step_awake: Vec::new(),
                 just_slept: Vec::new(),
+                box_cast_scratch: SharedShape::cuboid(0.5, 0.5, 0.5),
                 static_scene: StaticScene::empty(),
             }
+        }
+
+        fn sync_broad_phase_zero_dt(&mut self) {
+            let params = IntegrationParameters {
+                dt: 0.0,
+                ..self.integration_parameters
+            };
+            self.physics_pipeline.step(
+                self.gravity,
+                &params,
+                &mut self.islands,
+                &mut self.broad_phase,
+                &mut self.narrow_phase,
+                &mut self.bodies,
+                &mut self.colliders,
+                &mut self.impulse_joints,
+                &mut self.multibody_joints,
+                &mut self.soft_bodies,
+                &mut self.ccd_solver,
+                &(),
+                &(),
+            );
+            self.bp_dirty = false;
+            self.bp_struct_dirty = false;
+            if self.bodies.get(self.fixed_root).is_some() {
+                let _ = self.bodies.get_mut(self.fixed_root);
+            }
+        }
+
+        #[inline]
+        fn sync_broad_phase_if_dirty(&mut self) {
+            if self.bp_dirty {
+                self.sync_broad_phase_zero_dt();
+            }
+        }
+
+        #[inline]
+        #[allow(clippy::too_many_arguments)]
+        fn resolve_hit_3d(
+            &self,
+            col_h: ColliderHandle,
+            toi: f32,
+            point: [f32; 3],
+            normal: [f32; 3],
+            started_inside: bool,
+            req_index: u32,
+            entities: Option<&EntityRegistry>,
+        ) -> PhysicsQueryHit {
+            let Some(col) = self.colliders.get(col_h) else {
+                return PhysicsQueryHit::zeroed();
+            };
+            let mut flags = PQ_HIT_VALID;
+            if col.is_sensor() {
+                flags |= PQ_HIT_SENSOR;
+            }
+            if started_inside {
+                flags |= PQ_HIT_STARTED_INSIDE;
+            }
+            let (entity_handle, static_shape_idx, material_id) =
+                if let Some(rb) = col.parent().and_then(|p| self.bodies.get(p)) {
+                    if rb.is_fixed() {
+                        flags |= PQ_HIT_STATIC;
+                        let s_idx = col.user_data as u32;
+                        let mat_id = self
+                            .static_scene
+                            .shapes()
+                            .get(s_idx as usize)
+                            .map_or(0, |s| s.material_id as u32);
+                        (GAME_NONE_ENTITY, s_idx, mat_id)
+                    } else {
+                        flags |= PQ_HIT_DYNAMIC;
+                        let e_idx = rb.user_data as u32;
+                        let handle = entities.map_or(e_idx, |reg| reg.handle_at(e_idx));
+                        (handle, u32::MAX, col.user_data as u32)
+                    }
+                } else {
+                    flags |= PQ_HIT_STATIC;
+                    (GAME_NONE_ENTITY, col.user_data as u32, 0)
+                };
+            PhysicsQueryHit {
+                entity_handle,
+                static_shape_idx,
+                toi,
+                flags,
+                point,
+                material_id,
+                normal,
+                req_index,
+            }
+        }
+
+        #[inline]
+        fn exclude_rb_for_entity_3d(
+            &self,
+            exclude_entity: u32,
+            entities: Option<&EntityRegistry>,
+        ) -> (Option<RigidBodyHandle>, u32) {
+            if exclude_entity == GAME_NONE_ENTITY {
+                return (None, u32::MAX);
+            }
+            if let Some(reg) = entities {
+                let Some(idx) = reg.index_of_live(exclude_entity) else {
+                    return (None, u32::MAX);
+                };
+                if let Some(slot) = reg.body_slot(idx) {
+                    if let Some(&(rb_h, _)) = self.pool_handles.get(slot as usize) {
+                        return (Some(rb_h), idx);
+                    }
+                }
+                return (None, idx);
+            }
+            (None, exclude_entity)
         }
 
         #[inline]
@@ -661,6 +963,21 @@ pub mod backend_3d {
             let f = rb.user_force();
             let t = rb.user_torque();
             (r, [f.x, f.y, f.z], [t.x, t.y, t.z])
+        }
+
+        #[inline]
+        fn ensure_fixed_root_3d(&mut self) -> RigidBodyHandle {
+            if self.bodies.get(self.fixed_root).is_some() {
+                self.fixed_root
+            } else {
+                let h = self.bodies.insert(
+                    RigidBodyBuilder::fixed()
+                        .user_data(u32::MAX as u128)
+                        .build(),
+                );
+                self.fixed_root = h;
+                h
+            }
         }
 
         #[cfg(test)]
@@ -717,6 +1034,17 @@ pub mod backend_3d {
             self.dynamic_shapes.clear();
             self.collision_handler.queue.clear();
             self.total_dynamic = 0;
+            self.bp_dirty = false;
+            self.bp_struct_dirty = false;
+            for c in &mut self.chars {
+                *c = PooledChar3D::default();
+            }
+            self.body_to_char.clear();
+            for j in &mut self.joint_slots {
+                *j = PooledJointSlot3D::default();
+            }
+            self.active_joint_count = 0;
+            self.fixed_root = RigidBodyHandle::invalid();
 
             self.bodies = RigidBodySet::with_capacity(cap);
             self.colliders = ColliderSet::with_capacity(cap);
@@ -742,6 +1070,7 @@ pub mod backend_3d {
                     .user_data(u32::MAX as u128)
                     .build(),
             );
+            self.fixed_root = fixed_root;
 
             for (idx, shape) in scene.shapes().iter().enumerate() {
                 let is_phys = (shape.flags & GCOL_SHAPE_FLAG_PHYS) != 0;
@@ -767,6 +1096,7 @@ pub mod backend_3d {
                     .insert_with_parent(col, fixed_root, &mut self.bodies);
                 self.static_collider_handles[idx] = Some(ch);
             }
+            self.sync_broad_phase_zero_dt();
         }
 
         fn populate_stress_bodies(&mut self, aosoa: &mut AoSoAWorld) {
@@ -916,6 +1246,7 @@ pub mod backend_3d {
             }
 
             self.total_dynamic = TIER_A_RIGID_BODY_COUNT;
+            self.sync_broad_phase_zero_dt();
         }
 
         fn init_dynamic_body_pool(&mut self, body_capacity: u32, shapes: &[DynamicShapeSpec]) {
@@ -928,6 +1259,9 @@ pub mod backend_3d {
                     density: 1.0,
                     friction: 0.55,
                     restitution: 0.35,
+                    flags: 0,
+                    phys_material: 0,
+                    collision_groups_u32: 0,
                 });
             } else {
                 self.dynamic_shapes.reserve(count);
@@ -938,6 +1272,15 @@ pub mod backend_3d {
 
             self.pool_handles.clear();
             self.pool_handles.reserve(cap);
+            self.body_to_char.clear();
+            self.body_to_char.resize(cap, u8::MAX);
+            for c in &mut self.chars {
+                *c = PooledChar3D::default();
+            }
+            for j in &mut self.joint_slots {
+                *j = PooledJointSlot3D::default();
+            }
+            self.active_joint_count = 0;
             let default_entry = self.dynamic_shapes[0].clone();
             for entity_id in 0..cap {
                 let parked = Vector::new(0.0, -500.0 - (entity_id as f32) * 2.0, 0.0);
@@ -1000,12 +1343,20 @@ pub mod backend_3d {
                 return false;
             }
             let entry = &self.dynamic_shapes[s_idx];
+            let sflags = entry.flags;
+            let is_sensor = (sflags & SHAPE_FLAG_SENSOR) != 0;
+            let new_groups = groups_from_u32_3d(entry.collision_groups_u32);
             if let Some(col) = self.colliders.get_mut(col_h) {
                 col.set_shape(entry.shape.clone());
                 col.set_density(entry.density);
                 col.set_friction(entry.friction);
                 col.set_restitution(entry.restitution);
-                col.set_active_events(if collision_events {
+                col.set_sensor(is_sensor);
+                if col.collision_groups() != new_groups {
+                    col.set_collision_groups(new_groups);
+                }
+                col.user_data = entry.phys_material as u128;
+                col.set_active_events(if collision_events || is_sensor {
                     ActiveEvents::COLLISION_EVENTS
                 } else {
                     ActiveEvents::empty()
@@ -1015,8 +1366,23 @@ pub mod backend_3d {
 
             let safe_p = sanitize_vec3(pos, [0.0, 2.0, 0.0]);
             let safe_q = sanitize_quat(quat);
+            let body_type = if (sflags & SHAPE_FLAG_KINEMATIC_POS) != 0 {
+                RigidBodyType::KinematicPositionBased
+            } else if (sflags & SHAPE_FLAG_KINEMATIC_VEL) != 0 {
+                RigidBodyType::KinematicVelocityBased
+            } else {
+                RigidBodyType::Dynamic
+            };
+            let ccd = (sflags & SHAPE_FLAG_CCD) != 0;
+            let locked = locked_axes_from_bits_3d(sflags as u16);
             if let Some(rb) = self.bodies.get_mut(rb_h) {
                 rb.user_data = entity_idx as u128;
+                rb.set_body_type(body_type, false);
+                rb.enable_ccd(ccd);
+                rb.set_locked_axes(locked, false);
+                rb.set_linear_damping(0.0);
+                rb.set_angular_damping(0.0);
+                rb.set_gravity_scale(1.0, false);
                 rb.set_enabled(true);
                 rb.set_translation(Vector::new(safe_p[0], safe_p[1], safe_p[2]), !sleeping);
                 rb.set_rotation(
@@ -1027,12 +1393,14 @@ pub mod backend_3d {
                 rb.set_angvel(Vector::ZERO, false);
                 rb.reset_forces(false);
                 rb.reset_torques(false);
-                if sleeping {
+                if sleeping && body_type == RigidBodyType::Dynamic {
                     rb.sleep();
                 } else {
                     rb.wake_up(true);
                 }
             }
+            self.bp_dirty = true;
+            self.bp_struct_dirty = true;
             true
         }
 
@@ -1040,12 +1408,33 @@ pub mod backend_3d {
             let Some(&(rb_h, col_h)) = self.pool_handles.get(entity_id as usize) else {
                 return false;
             };
+            if let Some(&c_idx) = self.body_to_char.get(entity_id as usize) {
+                if (c_idx as usize) < CHAR_POOL_CAP {
+                    self.chars[c_idx as usize] = PooledChar3D::default();
+                    self.body_to_char[entity_id as usize] = u8::MAX;
+                }
+            }
+            if self.active_joint_count > 0 {
+                for j_slot in &mut self.joint_slots {
+                    if j_slot.slot_a == entity_id || j_slot.slot_b == Some(entity_id) {
+                        if let Some(jh) = j_slot.handle.take() {
+                            self.impulse_joints.remove(jh, false);
+                            self.active_joint_count = self.active_joint_count.saturating_sub(1);
+                        }
+                        *j_slot = PooledJointSlot3D::default();
+                    }
+                }
+            }
             if let Some(col) = self.colliders.get_mut(col_h) {
                 col.set_active_events(ActiveEvents::empty());
+                col.set_sensor(false);
                 col.set_enabled(false);
             }
             if let Some(rb) = self.bodies.get_mut(rb_h) {
                 rb.user_data = GAME_NONE_ENTITY as u128;
+                rb.set_body_type(RigidBodyType::Dynamic, false);
+                rb.enable_ccd(false);
+                rb.set_locked_axes(LockedAxes::empty(), false);
                 rb.set_linvel(Vector::ZERO, false);
                 rb.set_angvel(Vector::ZERO, false);
                 rb.reset_forces(false);
@@ -1057,6 +1446,8 @@ pub mod backend_3d {
                 rb.sleep();
                 rb.set_enabled(false);
             }
+            self.bp_dirty = true;
+            self.bp_struct_dirty = true;
             true
         }
 
@@ -1081,6 +1472,8 @@ pub mod backend_3d {
                 if wake {
                     rb.wake_up(true);
                 }
+                self.bp_dirty = true;
+                self.bp_struct_dirty = true;
                 true
             } else {
                 false
@@ -1186,6 +1579,8 @@ pub mod backend_3d {
                 self.wake_body_handle(h);
             }
             self.wake_scratch.clear();
+            self.bp_dirty = true;
+            self.bp_struct_dirty = true;
             changed
         }
 
@@ -1255,6 +1650,8 @@ pub mod backend_3d {
                 &self.collision_handler,
             );
             self.has_stepped = true;
+            self.bp_dirty = false;
+            self.bp_struct_dirty = false;
 
             // 3. Pull solved poses for all post-step awake bodies (`O(N_awake)`)
             for handle in self.islands.active_bodies() {
@@ -1366,6 +1763,1104 @@ pub mod backend_3d {
                     .count() as u32
             }
         }
+
+        fn execute_physics_queries(
+            &mut self,
+            buf: &mut PhysicsQueryBuffer,
+            entities: Option<&EntityRegistry>,
+            arena: &mut FrameBumpArena,
+            tick: u32,
+        ) -> u32 {
+            self.sync_broad_phase_if_dirty();
+            let req_count = (buf.header.req_count as usize).min(PHYSICS_QUERY_REQ_CAP);
+            buf.header.magic = PHYSICS_QUERY_MAGIC;
+            buf.header.abi_version = gerry_abi::GERRY_ABI_VERSION;
+            buf.header.req_cap = PHYSICS_QUERY_REQ_CAP as u32;
+            buf.header.hit_cap = PHYSICS_QUERY_HIT_CAP as u32;
+            buf.header.hit_count = 0;
+            buf.header.dropped_hits = 0;
+            buf.header.tick = tick;
+
+            let mut hit_written = 0usize;
+            let mut dropped = 0u32;
+
+            for req_idx in 0..req_count {
+                let req = buf.requests[req_idx];
+                if req.kind == PHYSICS_QUERY_NONE {
+                    continue;
+                }
+                if req.kind == PHYSICS_QUERY_BOX_CAST {
+                    let hx = req.arg0.max(1.0e-4);
+                    let hy = if req.arg1 > 0.0 { req.arg1 } else { hx };
+                    if let Some(cub) = self.box_cast_scratch.make_mut().as_cuboid_mut() {
+                        cub.half_extents = Vector::new(hx, hy, hx);
+                    }
+                }
+                let (rb_excl, exclude_idx) =
+                    self.exclude_rb_for_entity_3d(req.exclude_entity, entities);
+                let pred = |_: ColliderHandle, co: &Collider| -> bool {
+                    if !co.is_enabled() {
+                        return false;
+                    }
+                    if exclude_idx != u32::MAX && rb_excl.is_none() {
+                        if let Some(p) = co.parent() {
+                            if let Some(rb) = self.bodies.get(p) {
+                                if !rb.is_fixed() && (rb.user_data as u32) == exclude_idx {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    true
+                };
+                let mut filter = QueryFilter::default().predicate(&pred);
+                if (req.flags & PQ_FLAG_INCLUDE_SENSORS) == 0 {
+                    filter = filter.exclude_sensors();
+                }
+                if (req.flags & PQ_FLAG_STATIC_ONLY) != 0 {
+                    filter.flags |= QueryFilterFlags::ONLY_FIXED;
+                } else if (req.flags & PQ_FLAG_DYNAMIC_ONLY) != 0 {
+                    filter.flags |= QueryFilterFlags::EXCLUDE_FIXED;
+                }
+                if req.groups_u32 != 0 {
+                    let (m, f) = gerry_abi::unpack_collision_groups(req.groups_u32);
+                    filter = filter.groups(InteractionGroups::new(
+                        Group::from_bits_truncate(m as u32),
+                        Group::from_bits_truncate(f as u32),
+                        InteractionTestMode::And,
+                    ));
+                }
+                if let Some(rb_h) = rb_excl {
+                    filter = filter.exclude_rigid_body(rb_h);
+                }
+
+                let qp = self.broad_phase.as_query_pipeline(
+                    self.narrow_phase.query_dispatcher(),
+                    &self.bodies,
+                    &self.colliders,
+                    filter,
+                );
+                let solid = (req.flags & PQ_FLAG_SOLID) != 0;
+                let safe_o = sanitize_vec3(req.origin, [0.0; 3]);
+                let origin = Vector::new(safe_o[0], safe_o[1], safe_o[2]);
+                let max_toi = if req.max_toi.is_finite() && req.max_toi > 0.0 {
+                    req.max_toi
+                } else {
+                    1.0e6
+                };
+
+                match req.kind {
+                    PHYSICS_QUERY_RAY_CLOSEST | PHYSICS_QUERY_RAY_ANY => {
+                        let d = sanitize_vec3(req.dir_or_extents, [0.0, 0.0, -1.0]);
+                        let dv = Vector::new(d[0], d[1], d[2]);
+                        let dlen_sq = dv.length_squared();
+                        if dlen_sq <= 1.0e-12 {
+                            continue;
+                        }
+                        let dir_norm = dv / dlen_sq.sqrt();
+                        let ray = Ray::new(origin, dir_norm);
+                        if req.kind == PHYSICS_QUERY_RAY_CLOSEST {
+                            if let Some((col_h, hit)) =
+                                qp.cast_ray_and_get_normal(&ray, max_toi, solid)
+                            {
+                                let pt = ray.point_at(hit.time_of_impact);
+                                let started_inside = hit.time_of_impact <= 0.0
+                                    && hit.normal.length_squared() < 1.0e-6;
+                                let nrm = [hit.normal.x, hit.normal.y, hit.normal.z];
+                                if hit_written < PHYSICS_QUERY_HIT_CAP {
+                                    buf.hits[hit_written] = self.resolve_hit_3d(
+                                        col_h,
+                                        hit.time_of_impact,
+                                        [pt.x, pt.y, pt.z],
+                                        nrm,
+                                        started_inside,
+                                        req_idx as u32,
+                                        entities,
+                                    );
+                                    hit_written += 1;
+                                } else {
+                                    dropped = dropped.saturating_add(1);
+                                }
+                            }
+                        } else if let Some((col_h, toi)) = qp.cast_ray(&ray, max_toi, solid) {
+                            let pt = ray.point_at(toi);
+                            if hit_written < PHYSICS_QUERY_HIT_CAP {
+                                buf.hits[hit_written] = self.resolve_hit_3d(
+                                    col_h,
+                                    toi,
+                                    [pt.x, pt.y, pt.z],
+                                    [0.0; 3],
+                                    toi <= 0.0,
+                                    req_idx as u32,
+                                    entities,
+                                );
+                                hit_written += 1;
+                            } else {
+                                dropped = dropped.saturating_add(1);
+                            }
+                        }
+                    }
+
+                    PHYSICS_QUERY_SPHERE_CAST
+                    | PHYSICS_QUERY_CAPSULE_CAST
+                    | PHYSICS_QUERY_BOX_CAST => {
+                        let d = sanitize_vec3(req.dir_or_extents, [0.0, -1.0, 0.0]);
+                        let dv = Vector::new(d[0], d[1], d[2]);
+                        let dlen_sq = dv.length_squared();
+                        if dlen_sq <= 1.0e-12 {
+                            continue;
+                        }
+                        let dir_norm = dv / dlen_sq.sqrt();
+                        let pose = Pose::from_translation(origin);
+                        let opts = rapier3d::parry::query::ShapeCastOptions {
+                            max_time_of_impact: max_toi,
+                            target_distance: 0.0,
+                            stop_at_penetration: true,
+                            compute_impact_geometry_on_penetration: true,
+                        };
+                        let cast_res = match req.kind {
+                            PHYSICS_QUERY_SPHERE_CAST => {
+                                let r = req.arg0.max(1.0e-4);
+                                let ball = Ball::new(r);
+                                qp.cast_shape(&pose, dir_norm, &ball, opts)
+                            }
+                            PHYSICS_QUERY_CAPSULE_CAST => {
+                                let r = req.arg0.max(1.0e-4);
+                                let hh = req.arg1.max(1.0e-4);
+                                let cap = Capsule::new_y(hh, r);
+                                qp.cast_shape(&pose, dir_norm, &cap, opts)
+                            }
+                            PHYSICS_QUERY_BOX_CAST => {
+                                qp.cast_shape(&pose, dir_norm, self.box_cast_scratch.as_ref(), opts)
+                            }
+                            _ => None,
+                        };
+                        if let Some((col_h, hit)) = cast_res {
+                            let started_inside = matches!(
+                                hit.status,
+                                rapier3d::parry::query::ShapeCastStatus::PenetratingOrWithinTargetDist
+                            ) || hit.time_of_impact <= 0.0;
+                            if hit_written < PHYSICS_QUERY_HIT_CAP {
+                                buf.hits[hit_written] = self.resolve_hit_3d(
+                                    col_h,
+                                    hit.time_of_impact,
+                                    [hit.witness1.x, hit.witness1.y, hit.witness1.z],
+                                    [hit.normal1.x, hit.normal1.y, hit.normal1.z],
+                                    started_inside,
+                                    req_idx as u32,
+                                    entities,
+                                );
+                                hit_written += 1;
+                            } else {
+                                dropped = dropped.saturating_add(1);
+                            }
+                        }
+                    }
+
+                    PHYSICS_QUERY_SPHERE_OVERLAP => {
+                        let radius = if req.arg0 > 0.0 {
+                            req.arg0
+                        } else if req.max_toi > 0.0 {
+                            req.max_toi
+                        } else {
+                            0.5
+                        };
+                        let req_max = if req.max_hits == 0 {
+                            PHYSICS_QUERY_HIT_CAP
+                        } else {
+                            (req.max_hits as usize).min(PHYSICS_QUERY_HIT_CAP)
+                        };
+                        let pose = Pose::from_translation(origin);
+                        let ball = Ball::new(radius.max(1.0e-4));
+                        let mark = arena.mark();
+                        if let Some(scratch) = arena.alloc_uninit_slice::<PhysicsQueryHit>(req_max)
+                        {
+                            let mut local_count = 0usize;
+                            for (col_h, col) in qp.intersect_shape(pose, &ball) {
+                                if local_count >= req_max {
+                                    dropped = dropped.saturating_add(1);
+                                    continue;
+                                }
+                                let t = col.translation();
+                                let diff = t - origin;
+                                let dist = diff.length();
+                                let nrm = if dist > 1.0e-5 {
+                                    let inv = 1.0 / dist;
+                                    [diff.x * inv, diff.y * inv, diff.z * inv]
+                                } else {
+                                    [0.0, 1.0, 0.0]
+                                };
+                                let hit = self.resolve_hit_3d(
+                                    col_h,
+                                    dist,
+                                    [t.x, t.y, t.z],
+                                    nrm,
+                                    true,
+                                    req_idx as u32,
+                                    entities,
+                                );
+                                scratch[local_count].write(hit);
+                                local_count += 1;
+                            }
+                            let init_slice = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    scratch.as_mut_ptr() as *mut PhysicsQueryHit,
+                                    local_count,
+                                )
+                            };
+                            init_slice.sort_unstable_by(|a, b| {
+                                a.toi
+                                    .total_cmp(&b.toi)
+                                    .then_with(|| a.entity_handle.cmp(&b.entity_handle))
+                                    .then_with(|| a.static_shape_idx.cmp(&b.static_shape_idx))
+                            });
+                            for h in init_slice.iter() {
+                                if hit_written < PHYSICS_QUERY_HIT_CAP {
+                                    buf.hits[hit_written] = *h;
+                                    hit_written += 1;
+                                } else {
+                                    dropped = dropped.saturating_add(1);
+                                }
+                            }
+                        }
+                        arena.rewind(mark);
+                    }
+
+                    PHYSICS_QUERY_POINT_PROJECT => {
+                        let max_dist = if req.max_toi.is_finite() && req.max_toi > 0.0 {
+                            req.max_toi
+                        } else {
+                            1.0e6
+                        };
+                        let mut best: Option<(ColliderHandle, [f32; 3], bool, f32)> = None;
+                        let radii = [
+                            max_dist.min(16.0),
+                            max_dist.min(128.0),
+                            max_dist.min(1024.0),
+                            max_dist,
+                        ];
+                        for (ri, &r) in radii.iter().enumerate() {
+                            if ri > 0 && r <= radii[ri - 1] {
+                                continue;
+                            }
+                            let aabb = rapier3d::parry::bounding_volume::Aabb::from_half_extents(
+                                origin,
+                                Vector::splat(r),
+                            );
+                            for (col_h, col) in qp.intersect_aabb_conservative(aabb) {
+                                let cpos = col.position();
+                                let (wp, is_inside) = match col.shape().as_typed_shape() {
+                                    rapier3d::parry::shape::TypedShape::Cuboid(cub) => {
+                                        let lp =
+                                            cpos.rotation.inverse() * (origin - cpos.translation);
+                                        let he = cub.half_extents;
+                                        let inside = lp.x.abs() <= he.x
+                                            && lp.y.abs() <= he.y
+                                            && lp.z.abs() <= he.z;
+                                        let local_proj = if !inside || solid {
+                                            Vector::new(
+                                                lp.x.clamp(-he.x, he.x),
+                                                lp.y.clamp(-he.y, he.y),
+                                                lp.z.clamp(-he.z, he.z),
+                                            )
+                                        } else {
+                                            let dx = he.x - lp.x.abs();
+                                            let dy = he.y - lp.y.abs();
+                                            let dz = he.z - lp.z.abs();
+                                            if dx <= dy && dx <= dz {
+                                                Vector::new(
+                                                    if lp.x >= 0.0 { he.x } else { -he.x },
+                                                    lp.y,
+                                                    lp.z,
+                                                )
+                                            } else if dy <= dz {
+                                                Vector::new(
+                                                    lp.x,
+                                                    if lp.y >= 0.0 { he.y } else { -he.y },
+                                                    lp.z,
+                                                )
+                                            } else {
+                                                Vector::new(
+                                                    lp.x,
+                                                    lp.y,
+                                                    if lp.z >= 0.0 { he.z } else { -he.z },
+                                                )
+                                            }
+                                        };
+                                        (cpos.translation + cpos.rotation * local_proj, inside)
+                                    }
+                                    _ => {
+                                        let p = col.shape().project_point(cpos, origin, solid);
+                                        (p.point, p.is_inside)
+                                    }
+                                };
+                                let dist = (origin - wp).length();
+                                if dist <= max_dist {
+                                    let take = match best {
+                                        None => true,
+                                        Some((bh, _, _, bd)) => {
+                                            dist < bd
+                                                || (dist == bd
+                                                    && col_h.into_raw_parts() < bh.into_raw_parts())
+                                        }
+                                    };
+                                    if take {
+                                        best = Some((col_h, [wp.x, wp.y, wp.z], is_inside, dist));
+                                    }
+                                }
+                            }
+                            if let Some((_, _, _, bd)) = best {
+                                if bd <= r {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((col_h, pt, is_inside, dist)) = best {
+                            let diff = [origin.x - pt[0], origin.y - pt[1], origin.z - pt[2]];
+                            let nrm = if dist > 1.0e-5 {
+                                let inv = 1.0 / dist;
+                                [diff[0] * inv, diff[1] * inv, diff[2] * inv]
+                            } else {
+                                [0.0, 1.0, 0.0]
+                            };
+                            if hit_written < PHYSICS_QUERY_HIT_CAP {
+                                buf.hits[hit_written] = self.resolve_hit_3d(
+                                    col_h,
+                                    dist,
+                                    pt,
+                                    nrm,
+                                    is_inside,
+                                    req_idx as u32,
+                                    entities,
+                                );
+                                hit_written += 1;
+                            } else {
+                                dropped = dropped.saturating_add(1);
+                            }
+                        }
+                    }
+
+                    _ => {}
+                }
+            }
+
+            buf.header.hit_count = hit_written as u32;
+            buf.header.dropped_hits = dropped;
+            hit_written as u32
+        }
+
+        fn raycast_single(
+            &mut self,
+            origin: [f32; 3],
+            dir: [f32; 3],
+            max_toi: f32,
+            flags: u32,
+            groups_u32: u32,
+            exclude_entity: u32,
+            entities: Option<&EntityRegistry>,
+        ) -> Option<PhysicsQueryHit> {
+            self.sync_broad_phase_if_dirty();
+            let d = sanitize_vec3(dir, [0.0, 0.0, -1.0]);
+            let dv = Vector::new(d[0], d[1], d[2]);
+            let dlen_sq = dv.length_squared();
+            if dlen_sq <= 1.0e-12 {
+                return None;
+            }
+            let dir_norm = dv / dlen_sq.sqrt();
+            let o = sanitize_vec3(origin, [0.0; 3]);
+            let ray = Ray::new(Vector::new(o[0], o[1], o[2]), dir_norm);
+            let toi_limit = if max_toi.is_finite() && max_toi > 0.0 {
+                max_toi
+            } else {
+                1.0e6
+            };
+
+            let (rb_excl, exclude_idx) = self.exclude_rb_for_entity_3d(exclude_entity, entities);
+            let pred = |_: ColliderHandle, co: &Collider| -> bool {
+                if !co.is_enabled() {
+                    return false;
+                }
+                if exclude_idx != u32::MAX && rb_excl.is_none() {
+                    if let Some(p) = co.parent() {
+                        if let Some(rb) = self.bodies.get(p) {
+                            if !rb.is_fixed() && (rb.user_data as u32) == exclude_idx {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            };
+            let req_flags = flags as u8;
+            let mut filter = QueryFilter::default().predicate(&pred);
+            if (req_flags & PQ_FLAG_INCLUDE_SENSORS) == 0 {
+                filter = filter.exclude_sensors();
+            }
+            if (req_flags & PQ_FLAG_STATIC_ONLY) != 0 {
+                filter.flags |= QueryFilterFlags::ONLY_FIXED;
+            } else if (req_flags & PQ_FLAG_DYNAMIC_ONLY) != 0 {
+                filter.flags |= QueryFilterFlags::EXCLUDE_FIXED;
+            }
+            if groups_u32 != 0 {
+                let (m, f) = gerry_abi::unpack_collision_groups(groups_u32);
+                filter = filter.groups(InteractionGroups::new(
+                    Group::from_bits_truncate(m as u32),
+                    Group::from_bits_truncate(f as u32),
+                    InteractionTestMode::And,
+                ));
+            }
+            if let Some(rb_h) = rb_excl {
+                filter = filter.exclude_rigid_body(rb_h);
+            }
+
+            let qp = self.broad_phase.as_query_pipeline(
+                self.narrow_phase.query_dispatcher(),
+                &self.bodies,
+                &self.colliders,
+                filter,
+            );
+            let solid = (req_flags & PQ_FLAG_SOLID) != 0;
+            qp.cast_ray_and_get_normal(&ray, toi_limit, solid)
+                .map(|(col_h, hit)| {
+                    let pt = ray.point_at(hit.time_of_impact);
+                    let started_inside =
+                        hit.time_of_impact <= 0.0 && hit.normal.length_squared() < 1.0e-6;
+                    self.resolve_hit_3d(
+                        col_h,
+                        hit.time_of_impact,
+                        [pt.x, pt.y, pt.z],
+                        [hit.normal.x, hit.normal.y, hit.normal.z],
+                        started_inside,
+                        0,
+                        entities,
+                    )
+                })
+        }
+
+        fn set_body_config(&mut self, pool_slot: u32, aux16: u16, raw_words: [u32; 6]) -> bool {
+            let Some(&(rb_h, col_h)) = self.pool_handles.get(pool_slot as usize) else {
+                return false;
+            };
+            let wake = (aux16 & BODY_CONFIG_FLAG_WAKE) != 0;
+            let update_flags = (aux16 & (0x00FF | BODY_CONFIG_FLAG_DYNAMIC)) != 0;
+
+            if update_flags {
+                let is_sensor = (aux16 & BODY_CONFIG_FLAG_SENSOR) != 0;
+                if let Some(col) = self.colliders.get_mut(col_h) {
+                    col.set_sensor(is_sensor);
+                    if is_sensor {
+                        let ev = col.active_events() | ActiveEvents::COLLISION_EVENTS;
+                        col.set_active_events(ev);
+                    }
+                }
+            }
+            if (aux16 & BODY_CONFIG_FLAG_APPLY_GROUPS) != 0 {
+                let new_groups = groups_from_u32_3d(raw_words[3]);
+                if let Some(col) = self.colliders.get_mut(col_h) {
+                    if col.collision_groups() != new_groups {
+                        col.set_collision_groups(new_groups);
+                    }
+                }
+            }
+
+            if let Some(rb) = self.bodies.get_mut(rb_h) {
+                if update_flags {
+                    if (aux16 & BODY_CONFIG_FLAG_KINEMATIC_POS) != 0 {
+                        rb.set_body_type(RigidBodyType::KinematicPositionBased, wake);
+                    } else if (aux16 & BODY_CONFIG_FLAG_KINEMATIC_VEL) != 0 {
+                        rb.set_body_type(RigidBodyType::KinematicVelocityBased, wake);
+                    } else if (aux16 & BODY_CONFIG_FLAG_DYNAMIC) != 0 {
+                        rb.set_body_type(RigidBodyType::Dynamic, wake);
+                    }
+                    rb.enable_ccd((aux16 & BODY_CONFIG_FLAG_CCD) != 0);
+                    rb.set_locked_axes(locked_axes_from_bits_3d(aux16), wake);
+                }
+                if (aux16 & BODY_CONFIG_FLAG_APPLY_DAMPING) != 0 {
+                    let ld = f32::from_bits(raw_words[0]);
+                    let ad = f32::from_bits(raw_words[1]);
+                    if ld.is_finite() {
+                        rb.set_linear_damping(ld.max(0.0));
+                    }
+                    if ad.is_finite() {
+                        rb.set_angular_damping(ad.max(0.0));
+                    }
+                }
+                if (aux16 & BODY_CONFIG_FLAG_APPLY_GRAVITY_SCALE) != 0 {
+                    let gs = f32::from_bits(raw_words[2]);
+                    if gs.is_finite() {
+                        rb.set_gravity_scale(gs, wake);
+                    }
+                }
+                if wake {
+                    rb.wake_up(true);
+                }
+            }
+            self.bp_dirty = true;
+            self.bp_struct_dirty = true;
+            true
+        }
+
+        fn char_create(
+            &mut self,
+            pool_slot: u32,
+            shape_id: u16,
+            autostep_max_h: f32,
+            autostep_min_w: f32,
+            max_slope_rad: f32,
+            snap_dist: f32,
+            offset_m: f32,
+            flags: u32,
+        ) -> bool {
+            let slot_idx = pool_slot as usize;
+            if slot_idx >= self.pool_handles.len() || slot_idx >= self.body_to_char.len() {
+                return false;
+            }
+            let Some(shape_entry) = self.dynamic_shapes.get(shape_id as usize) else {
+                return false;
+            };
+            let existing = self.body_to_char[slot_idx] as usize;
+            let char_idx = if existing < CHAR_POOL_CAP {
+                existing
+            } else if let Some(idx) = self.chars.iter().position(|c| !c.active) {
+                idx
+            } else {
+                return false;
+            };
+
+            let offset = if offset_m.is_finite() && offset_m > 1.0e-4 {
+                offset_m
+            } else {
+                0.02
+            };
+            let autostep = if autostep_max_h.is_finite() && autostep_max_h > 0.0 {
+                let min_w = if autostep_min_w.is_finite() && autostep_min_w > 0.0 {
+                    autostep_min_w
+                } else {
+                    0.25
+                };
+                Some(rapier3d::control::CharacterAutostep {
+                    max_height: rapier3d::control::CharacterLength::Absolute(autostep_max_h),
+                    min_width: rapier3d::control::CharacterLength::Absolute(min_w),
+                    include_dynamic_bodies: (flags & (1 << 1)) == 0,
+                })
+            } else {
+                None
+            };
+            let snap_to_ground = if snap_dist.is_finite() && snap_dist > 0.0 {
+                Some(rapier3d::control::CharacterLength::Absolute(snap_dist))
+            } else {
+                None
+            };
+            let max_slope = if max_slope_rad.is_finite() && max_slope_rad > 0.0 {
+                max_slope_rad
+            } else {
+                core::f32::consts::FRAC_PI_4
+            };
+            let controller = rapier3d::control::KinematicCharacterController {
+                up: Vector::Y,
+                offset: rapier3d::control::CharacterLength::Absolute(offset),
+                slide: (flags & (1 << 2)) == 0,
+                autostep,
+                max_slope_climb_angle: max_slope,
+                min_slope_slide_angle: max_slope,
+                snap_to_ground,
+                normal_nudge_factor: 1.0e-4,
+            };
+
+            self.chars[char_idx] = PooledChar3D {
+                active: true,
+                shape: shape_entry.shape.clone(),
+                controller,
+                last_translation: [0.0; 3],
+                grounded: false,
+                sliding_down_slope: false,
+            };
+            self.body_to_char[slot_idx] = char_idx as u8;
+            true
+        }
+
+        fn char_move(&mut self, pool_slot: u32, delta: [f32; 3], dt: f32) -> bool {
+            let slot_idx = pool_slot as usize;
+            let Some(&char_idx_u8) = self.body_to_char.get(slot_idx) else {
+                return false;
+            };
+            let char_idx = char_idx_u8 as usize;
+            if char_idx >= CHAR_POOL_CAP || !self.chars[char_idx].active {
+                return false;
+            }
+            if self.bp_struct_dirty {
+                self.sync_broad_phase_zero_dt();
+            }
+            let &(rb_h, col_h) = &self.pool_handles[slot_idx];
+            let Some(rb) = self.bodies.get(rb_h) else {
+                return false;
+            };
+            let current_pose = *rb.position();
+            let col_groups = self
+                .colliders
+                .get(col_h)
+                .map(|c| c.collision_groups())
+                .unwrap_or_default();
+
+            let safe_d = sanitize_vec3(delta, [0.0; 3]);
+            let desired = Vector::new(safe_d[0], safe_d[1], safe_d[2]);
+            let eff = {
+                let pred = |_: ColliderHandle, co: &Collider| co.is_enabled();
+                let filter = QueryFilter::default()
+                    .exclude_rigid_body(rb_h)
+                    .exclude_sensors()
+                    .groups(col_groups)
+                    .predicate(&pred);
+                let qp = self.broad_phase.as_query_pipeline(
+                    self.narrow_phase.query_dispatcher(),
+                    &self.bodies,
+                    &self.colliders,
+                    filter,
+                );
+                let cslot = &self.chars[char_idx];
+                cslot.controller.move_shape(
+                    dt.max(1.0e-6),
+                    &qp,
+                    &*cslot.shape,
+                    &current_pose,
+                    desired,
+                    |_| {},
+                )
+            };
+
+            let new_t = current_pose.translation + eff.translation;
+            if let Some(rb_mut) = self.bodies.get_mut(rb_h) {
+                rb_mut.set_translation(new_t, true);
+                rb_mut.wake_up(true);
+            }
+            self.bp_dirty = true;
+            let cslot = &mut self.chars[char_idx];
+            cslot.last_translation = [eff.translation.x, eff.translation.y, eff.translation.z];
+            cslot.grounded = eff.grounded;
+            cslot.sliding_down_slope = eff.is_sliding_down_slope;
+            true
+        }
+
+        fn char_remove(&mut self, pool_slot: u32) -> bool {
+            let slot_idx = pool_slot as usize;
+            let Some(&char_idx_u8) = self.body_to_char.get(slot_idx) else {
+                return false;
+            };
+            let char_idx = char_idx_u8 as usize;
+            if char_idx >= CHAR_POOL_CAP || !self.chars[char_idx].active {
+                return false;
+            }
+            self.chars[char_idx] = PooledChar3D::default();
+            self.body_to_char[slot_idx] = u8::MAX;
+            true
+        }
+
+        fn char_state(&self, pool_slot: u32) -> Option<([f32; 3], [f32; 3], bool, bool)> {
+            let slot_idx = pool_slot as usize;
+            let &char_idx_u8 = self.body_to_char.get(slot_idx)?;
+            let char_idx = char_idx_u8 as usize;
+            if char_idx >= CHAR_POOL_CAP || !self.chars[char_idx].active {
+                return None;
+            }
+            let &(rb_h, _) = self.pool_handles.get(slot_idx)?;
+            let rb = self.bodies.get(rb_h)?;
+            let t = rb.translation();
+            let cslot = &self.chars[char_idx];
+            Some((
+                [t.x, t.y, t.z],
+                cslot.last_translation,
+                cslot.grounded,
+                cslot.sliding_down_slope,
+            ))
+        }
+
+        fn joint_create(
+            &mut self,
+            joint_slot: u16,
+            slot_a: u32,
+            slot_b: Option<u32>,
+            kind: u8,
+            payload: JointPayload,
+        ) -> bool {
+            let j_idx = joint_slot as usize;
+            if j_idx >= JOINT_POOL_CAP {
+                return false;
+            }
+            let Some(&(rb_a, _)) = self.pool_handles.get(slot_a as usize) else {
+                return false;
+            };
+            let rb_b = match slot_b {
+                Some(sb) => {
+                    let Some(&(h, _)) = self.pool_handles.get(sb as usize) else {
+                        return false;
+                    };
+                    h
+                }
+                None => self.ensure_fixed_root_3d(),
+            };
+            if rb_a == rb_b {
+                return false;
+            }
+            if let Some(old_h) = self.joint_slots[j_idx].handle.take() {
+                self.impulse_joints.remove(old_h, false);
+                self.active_joint_count = self.active_joint_count.saturating_sub(1);
+            }
+
+            let raw_a = sanitize_vec3(payload.anchor_a, [0.0; 3]);
+            let anc_in = Vector::new(raw_a[0], raw_a[1], raw_a[2]);
+            let world_anchor = (payload.joint_flags & JOINT_FLAG_WORLD_ANCHOR) != 0;
+            let contacts = (payload.joint_flags & JOINT_FLAG_CONTACTS_ENABLED) != 0;
+            let wake = (payload.joint_flags & JOINT_FLAG_WAKE_BODIES) != 0;
+
+            let pos_a = *self.bodies[rb_a].position();
+            let pos_b = *self.bodies[rb_b].position();
+            let (local_a1, local_a2) = if world_anchor {
+                let la1 = pos_a.rotation.inverse() * (anc_in - pos_a.translation);
+                let la2 = pos_b.rotation.inverse() * (anc_in - pos_b.translation);
+                (la1, la2)
+            } else {
+                let world_p = pos_a.translation + pos_a.rotation * anc_in;
+                let la2 = pos_b.rotation.inverse() * (world_p - pos_b.translation);
+                (anc_in, la2)
+            };
+
+            let ax_raw = Vector::new(
+                (payload.axis_snorm16[0] as f32) / 32767.0,
+                (payload.axis_snorm16[1] as f32) / 32767.0,
+                (payload.axis_snorm16[2] as f32) / 32767.0,
+            );
+            let ax_len_sq = ax_raw.length_squared();
+            let axis_in = if ax_len_sq > 1.0e-6 {
+                ax_raw / ax_len_sq.sqrt()
+            } else {
+                Vector::Y
+            };
+            let local_axis = if world_anchor {
+                (pos_a.rotation.inverse() * axis_in).normalize_or(Vector::Y)
+            } else {
+                axis_in
+            };
+
+            let generic: GenericJoint = match kind {
+                JOINT_KIND_FIXED => FixedJointBuilder::new()
+                    .local_anchor1(local_a1)
+                    .local_anchor2(local_a2)
+                    .contacts_enabled(contacts)
+                    .build()
+                    .into(),
+                JOINT_KIND_REVOLUTE => RevoluteJointBuilder::new(local_axis)
+                    .local_anchor1(local_a1)
+                    .local_anchor2(local_a2)
+                    .contacts_enabled(contacts)
+                    .build()
+                    .into(),
+                JOINT_KIND_SPHERICAL => SphericalJointBuilder::new()
+                    .local_anchor1(local_a1)
+                    .local_anchor2(local_a2)
+                    .contacts_enabled(contacts)
+                    .build()
+                    .into(),
+                JOINT_KIND_PRISMATIC => PrismaticJointBuilder::new(local_axis)
+                    .local_anchor1(local_a1)
+                    .local_anchor2(local_a2)
+                    .contacts_enabled(contacts)
+                    .build()
+                    .into(),
+                JOINT_KIND_SPRING => {
+                    let wp1 = pos_a.translation + pos_a.rotation * local_a1;
+                    let wp2 = pos_b.translation + pos_b.rotation * local_a2;
+                    let rest = wp1.distance(wp2);
+                    SpringJointBuilder::new(rest, 100.0, 5.0)
+                        .local_anchor1(local_a1)
+                        .local_anchor2(local_a2)
+                        .contacts_enabled(contacts)
+                        .build()
+                        .into()
+                }
+                _ => return false,
+            };
+
+            let jh = self.impulse_joints.insert(rb_a, rb_b, generic, wake);
+            self.joint_slots[j_idx] = PooledJointSlot3D {
+                handle: Some(jh),
+                slot_a,
+                slot_b,
+                kind,
+            };
+            self.active_joint_count = self.active_joint_count.saturating_add(1);
+            true
+        }
+
+        fn joint_set_motor(&mut self, joint_slot: u16, flags: u8, raw_words: [u32; 6]) -> bool {
+            let j_idx = joint_slot as usize;
+            let Some(slot) = self.joint_slots.get(j_idx).copied() else {
+                return false;
+            };
+            let Some(jh) = slot.handle else {
+                return false;
+            };
+            let Some(joint) = self.impulse_joints.get_mut(jh, true) else {
+                return false;
+            };
+            let axis = match slot.kind {
+                JOINT_KIND_PRISMATIC | JOINT_KIND_SPRING => JointAxis::LinX,
+                _ => JointAxis::AngX,
+            };
+
+            if flags == 0 {
+                let target_pos = f32::from_bits(raw_words[0]);
+                let target_vel = f32::from_bits(raw_words[1]);
+                let stiffness = f32::from_bits(raw_words[2]);
+                let damping = f32::from_bits(raw_words[3]);
+                let max_force = f32::from_bits(raw_words[4]);
+                let motor_flags = raw_words[5];
+                let model = if (motor_flags & 1) != 0 {
+                    MotorModel::ForceBased
+                } else {
+                    MotorModel::AccelerationBased
+                };
+                joint.data.set_motor_model(axis, model);
+                joint.data.set_motor(
+                    axis,
+                    if target_pos.is_finite() {
+                        target_pos
+                    } else {
+                        0.0
+                    },
+                    if target_vel.is_finite() {
+                        target_vel
+                    } else {
+                        0.0
+                    },
+                    if stiffness.is_finite() {
+                        stiffness.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if damping.is_finite() {
+                        damping.max(0.0)
+                    } else {
+                        0.0
+                    },
+                );
+                if max_force.is_finite() && max_force > 0.0 {
+                    joint.data.set_motor_max_force(axis, max_force);
+                }
+                true
+            } else if flags == 1 {
+                let min_v = f32::from_bits(raw_words[0]);
+                let max_v = f32::from_bits(raw_words[1]);
+                let bx = f32::from_bits(raw_words[2]);
+                let by = f32::from_bits(raw_words[3]);
+                let bz = f32::from_bits(raw_words[4]);
+                let sub_flags = raw_words[5];
+                let apply_limits = if sub_flags == 0 {
+                    min_v.is_finite()
+                        && max_v.is_finite()
+                        && min_v <= max_v
+                        && (min_v != 0.0 || max_v != 0.0)
+                } else {
+                    (sub_flags & 1) != 0 && min_v.is_finite() && max_v.is_finite() && min_v <= max_v
+                };
+                if apply_limits {
+                    joint.data.set_limits(axis, [min_v, max_v]);
+                }
+                let apply_anchor = if sub_flags == 0 {
+                    bx != 0.0 || by != 0.0 || bz != 0.0
+                } else {
+                    (sub_flags & 2) != 0
+                };
+                if apply_anchor {
+                    let s = sanitize_vec3([bx, by, bz], [0.0; 3]);
+                    joint.data.set_local_anchor2(Vector::new(s[0], s[1], s[2]));
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        fn joint_remove(&mut self, joint_slot: u16) -> bool {
+            let j_idx = joint_slot as usize;
+            let Some(slot) = self.joint_slots.get_mut(j_idx) else {
+                return false;
+            };
+            let Some(jh) = slot.handle.take() else {
+                return false;
+            };
+            self.impulse_joints.remove(jh, true);
+            self.active_joint_count = self.active_joint_count.saturating_sub(1);
+            *slot = PooledJointSlot3D::default();
+            true
+        }
+
+        fn step_capsule_character(
+            &mut self,
+            center_pos: [f32; 3],
+            desired_translation: [f32; 3],
+            radius: f32,
+            half_height: f32,
+            autostep_max_h: f32,
+            autostep_min_w: f32,
+            snap_to_ground_m: f32,
+            dt: f32,
+        ) -> ([f32; 3], bool, bool) {
+            self.sync_broad_phase_if_dirty();
+            let pred = |_: ColliderHandle, co: &Collider| co.is_enabled();
+            let mut filter = QueryFilter::default().exclude_sensors().predicate(&pred);
+            filter.flags |= QueryFilterFlags::ONLY_FIXED;
+            let qp = self.broad_phase.as_query_pipeline(
+                self.narrow_phase.query_dispatcher(),
+                &self.bodies,
+                &self.colliders,
+                filter,
+            );
+            let controller = rapier3d::control::KinematicCharacterController {
+                up: Vector::Y,
+                offset: rapier3d::control::CharacterLength::Absolute(0.02),
+                slide: true,
+                autostep: if autostep_max_h > 0.0 {
+                    Some(rapier3d::control::CharacterAutostep {
+                        max_height: rapier3d::control::CharacterLength::Absolute(autostep_max_h),
+                        min_width: rapier3d::control::CharacterLength::Absolute(autostep_min_w),
+                        include_dynamic_bodies: false,
+                    })
+                } else {
+                    None
+                },
+                max_slope_climb_angle: core::f32::consts::FRAC_PI_4,
+                min_slope_slide_angle: core::f32::consts::FRAC_PI_4,
+                snap_to_ground: if snap_to_ground_m > 0.0 {
+                    Some(rapier3d::control::CharacterLength::Absolute(
+                        snap_to_ground_m,
+                    ))
+                } else {
+                    None
+                },
+                normal_nudge_factor: 1.0e-4,
+            };
+            let shape = Capsule::new_y(half_height.max(1.0e-4), radius.max(1.0e-4));
+            let sc = sanitize_vec3(center_pos, [0.0; 3]);
+            let sd = sanitize_vec3(desired_translation, [0.0; 3]);
+            let pose = Pose::from_translation(Vector::new(sc[0], sc[1], sc[2]));
+            let eff = controller.move_shape(
+                dt.max(1.0e-6),
+                &qp,
+                &shape,
+                &pose,
+                Vector::new(sd[0], sd[1], sd[2]),
+                |_| {},
+            );
+            (
+                [eff.translation.x, eff.translation.y, eff.translation.z],
+                eff.grounded,
+                eff.is_sliding_down_slope,
+            )
+        }
+
+        fn estimated_heap_bytes(&self) -> u32 {
+            let bodies_b = self.bodies.len().saturating_mul(512);
+            let cols_b = self.colliders.len().saturating_mul(384);
+            let static_b = self.static_scene.shape_count().saturating_mul(256);
+            let aux_b = self.pool_handles.capacity().saturating_mul(16)
+                + self.pre_step_awake.capacity().saturating_mul(8)
+                + self.just_slept.capacity().saturating_mul(4)
+                + self.body_to_char.capacity()
+                + self.chars.capacity().saturating_mul(128)
+                + self.joint_slots.capacity().saturating_mul(32);
+            (bodies_b + cols_b + static_b + aux_b) as u32
+        }
+
+        fn hash_awake_bodies(&self, mix_u32: &mut dyn FnMut(u32)) {
+            #[inline]
+            fn f_bits(v: f32) -> u32 {
+                if v == 0.0 {
+                    0
+                } else {
+                    v.to_bits()
+                }
+            }
+            let mut entries: Vec<(u32, [u32; 13])> = Vec::with_capacity(if self.has_stepped {
+                self.islands.num_active_bodies()
+            } else {
+                64
+            });
+            if self.has_stepped {
+                for handle in self.islands.active_bodies() {
+                    if let Some(rb) = self.bodies.get(handle) {
+                        if !rb.is_enabled() || rb.is_fixed() {
+                            continue;
+                        }
+                        let eid = rb.user_data as u32;
+                        if eid == GAME_NONE_ENTITY {
+                            continue;
+                        }
+                        let t = rb.translation();
+                        let r = rb.rotation().to_array();
+                        let lv = rb.linvel();
+                        let av = rb.angvel();
+                        entries.push((
+                            eid,
+                            [
+                                f_bits(t.x),
+                                f_bits(t.y),
+                                f_bits(t.z),
+                                f_bits(r[0]),
+                                f_bits(r[1]),
+                                f_bits(r[2]),
+                                f_bits(r[3]),
+                                f_bits(lv.x),
+                                f_bits(lv.y),
+                                f_bits(lv.z),
+                                f_bits(av.x),
+                                f_bits(av.y),
+                                f_bits(av.z),
+                            ],
+                        ));
+                    }
+                }
+            } else {
+                for (_, rb) in self.bodies.iter() {
+                    if !rb.is_enabled() || rb.is_fixed() || rb.is_sleeping() {
+                        continue;
+                    }
+                    let eid = rb.user_data as u32;
+                    if eid == GAME_NONE_ENTITY {
+                        continue;
+                    }
+                    let t = rb.translation();
+                    let r = rb.rotation().to_array();
+                    let lv = rb.linvel();
+                    let av = rb.angvel();
+                    entries.push((
+                        eid,
+                        [
+                            f_bits(t.x),
+                            f_bits(t.y),
+                            f_bits(t.z),
+                            f_bits(r[0]),
+                            f_bits(r[1]),
+                            f_bits(r[2]),
+                            f_bits(r[3]),
+                            f_bits(lv.x),
+                            f_bits(lv.y),
+                            f_bits(lv.z),
+                            f_bits(av.x),
+                            f_bits(av.y),
+                            f_bits(av.z),
+                        ],
+                    ));
+                }
+            }
+            entries.sort_unstable_by_key(|e| e.0);
+            mix_u32(entries.len() as u32);
+            for (eid, words) in entries {
+                mix_u32(eid);
+                for w in words {
+                    mix_u32(w);
+                }
+            }
+        }
     }
 }
 
@@ -1473,6 +2968,9 @@ pub mod backend_2d {
         density: f32,
         friction: f32,
         restitution: f32,
+        flags: u8,
+        phys_material: u8,
+        collision_groups_u32: u32,
     }
 
     fn build_dynamic_shape_2d(spec: &DynamicShapeSpec) -> PooledShape2D {
@@ -1493,7 +2991,72 @@ pub mod backend_2d {
             },
             friction: spec.friction.clamp(0.0, 2.0),
             restitution: spec.restitution.clamp(0.0, 1.0),
+            flags: spec.flags,
+            phys_material: spec.phys_material,
+            collision_groups_u32: spec.collision_groups_u32,
         }
+    }
+
+    #[derive(Clone)]
+    struct PooledChar2D {
+        active: bool,
+        shape: SharedShape,
+        controller: rapier2d::control::KinematicCharacterController,
+        last_translation: [f32; 3],
+        grounded: bool,
+        sliding_down_slope: bool,
+    }
+
+    impl Default for PooledChar2D {
+        fn default() -> Self {
+            Self {
+                active: false,
+                shape: SharedShape::capsule_y(0.5, 0.4),
+                controller: rapier2d::control::KinematicCharacterController::default(),
+                last_translation: [0.0; 3],
+                grounded: false,
+                sliding_down_slope: false,
+            }
+        }
+    }
+
+    #[derive(Copy, Clone, Default)]
+    struct PooledJointSlot2D {
+        handle: Option<ImpulseJointHandle>,
+        slot_a: u32,
+        slot_b: Option<u32>,
+        kind: u8,
+    }
+
+    #[inline]
+    fn groups_from_u32_2d(groups_u32: u32) -> InteractionGroups {
+        if groups_u32 == 0 {
+            InteractionGroups::default()
+        } else {
+            let (m, f) = gerry_abi::unpack_collision_groups(groups_u32);
+            InteractionGroups::new(
+                Group::from_bits_truncate(m as u32),
+                Group::from_bits_truncate(f as u32),
+                InteractionTestMode::And,
+            )
+        }
+    }
+
+    #[inline]
+    fn locked_axes_from_bits_2d(bits: u16) -> LockedAxes {
+        let mut locked = LockedAxes::empty();
+        if (bits
+            & (BODY_CONFIG_FLAG_LOCK_ROT_X
+                | BODY_CONFIG_FLAG_LOCK_ROT_Y
+                | BODY_CONFIG_FLAG_LOCK_ROT_Z))
+            != 0
+        {
+            locked |= LockedAxes::ROTATION_LOCKED;
+        }
+        if (bits & BODY_CONFIG_FLAG_LOCK_TRANS_Y) != 0 {
+            locked |= LockedAxes::TRANSLATION_LOCKED_Y;
+        }
+        locked
     }
 
     pub struct Rapier2DBackend {
@@ -1516,10 +3079,18 @@ pub mod backend_2d {
         dynamic_shapes: Vec<PooledShape2D>,
         static_collider_handles: Vec<Option<ColliderHandle>>,
         wake_scratch: Vec<RigidBodyHandle>,
+        fixed_root: RigidBodyHandle,
         total_dynamic: u32,
         has_stepped: bool,
+        bp_dirty: bool,
+        bp_struct_dirty: bool,
+        chars: Vec<PooledChar2D>,
+        body_to_char: Vec<u8>,
+        joint_slots: Vec<PooledJointSlot2D>,
+        active_joint_count: u16,
         pre_step_awake: Vec<RigidBodyHandle>,
         just_slept: Vec<u32>,
+        box_cast_scratch: SharedShape,
         static_scene: StaticScene,
     }
 
@@ -1550,12 +3121,147 @@ pub mod backend_2d {
                 dynamic_shapes: Vec::new(),
                 static_collider_handles: Vec::new(),
                 wake_scratch: Vec::with_capacity(256),
+                fixed_root: RigidBodyHandle::invalid(),
                 total_dynamic: 0,
                 has_stepped: false,
+                bp_dirty: false,
+                bp_struct_dirty: false,
+                chars: vec![PooledChar2D::default(); CHAR_POOL_CAP],
+                body_to_char: Vec::new(),
+                joint_slots: vec![PooledJointSlot2D::default(); JOINT_POOL_CAP],
+                active_joint_count: 0,
                 pre_step_awake: Vec::new(),
                 just_slept: Vec::new(),
+                box_cast_scratch: SharedShape::cuboid(0.5, 0.5),
                 static_scene: StaticScene::empty(),
             }
+        }
+
+        fn sync_broad_phase_zero_dt(&mut self) {
+            let params = IntegrationParameters {
+                dt: 0.0,
+                ..self.integration_parameters
+            };
+            self.physics_pipeline.step(
+                self.gravity,
+                &params,
+                &mut self.islands,
+                &mut self.broad_phase,
+                &mut self.narrow_phase,
+                &mut self.bodies,
+                &mut self.colliders,
+                &mut self.impulse_joints,
+                &mut self.multibody_joints,
+                &mut self.soft_bodies,
+                &mut self.ccd_solver,
+                &(),
+                &(),
+            );
+            self.bp_dirty = false;
+            self.bp_struct_dirty = false;
+            if self.bodies.get(self.fixed_root).is_some() {
+                let _ = self.bodies.get_mut(self.fixed_root);
+            }
+        }
+
+        #[inline]
+        fn sync_broad_phase_if_dirty(&mut self) {
+            if self.bp_dirty {
+                self.sync_broad_phase_zero_dt();
+            }
+        }
+
+        #[inline]
+        fn ensure_fixed_root_2d(&mut self) -> RigidBodyHandle {
+            if self.bodies.get(self.fixed_root).is_some() {
+                self.fixed_root
+            } else {
+                let h = self.bodies.insert(
+                    RigidBodyBuilder::fixed()
+                        .user_data(u32::MAX as u128)
+                        .build(),
+                );
+                self.fixed_root = h;
+                h
+            }
+        }
+
+        #[inline]
+        #[allow(clippy::too_many_arguments)]
+        fn resolve_hit_2d(
+            &self,
+            col_h: ColliderHandle,
+            toi: f32,
+            point: [f32; 3],
+            normal: [f32; 3],
+            started_inside: bool,
+            req_index: u32,
+            entities: Option<&EntityRegistry>,
+        ) -> PhysicsQueryHit {
+            let Some(col) = self.colliders.get(col_h) else {
+                return PhysicsQueryHit::zeroed();
+            };
+            let mut flags = PQ_HIT_VALID;
+            if col.is_sensor() {
+                flags |= PQ_HIT_SENSOR;
+            }
+            if started_inside {
+                flags |= PQ_HIT_STARTED_INSIDE;
+            }
+            let (entity_handle, static_shape_idx, material_id) =
+                if let Some(rb) = col.parent().and_then(|p| self.bodies.get(p)) {
+                    if rb.is_fixed() {
+                        flags |= PQ_HIT_STATIC;
+                        let s_idx = col.user_data as u32;
+                        let mat_id = self
+                            .static_scene
+                            .shapes()
+                            .get(s_idx as usize)
+                            .map_or(0, |s| s.material_id as u32);
+                        (GAME_NONE_ENTITY, s_idx, mat_id)
+                    } else {
+                        flags |= PQ_HIT_DYNAMIC;
+                        let e_idx = rb.user_data as u32;
+                        let handle = entities.map_or(e_idx, |reg| reg.handle_at(e_idx));
+                        (handle, u32::MAX, col.user_data as u32)
+                    }
+                } else {
+                    flags |= PQ_HIT_STATIC;
+                    (GAME_NONE_ENTITY, col.user_data as u32, 0)
+                };
+            PhysicsQueryHit {
+                entity_handle,
+                static_shape_idx,
+                toi,
+                flags,
+                point,
+                material_id,
+                normal,
+                req_index,
+            }
+        }
+
+        #[inline]
+        fn exclude_rb_for_entity_2d(
+            &self,
+            exclude_entity: u32,
+            entities: Option<&EntityRegistry>,
+        ) -> (Option<RigidBodyHandle>, u32) {
+            if exclude_entity == GAME_NONE_ENTITY {
+                return (None, u32::MAX);
+            }
+            if let Some(reg) = entities {
+                let Some(idx) = reg.index_of_live(exclude_entity) else {
+                    return (None, u32::MAX);
+                };
+                if let Some(slot) = reg.body_slot(idx) {
+                    if let Some(&(rb_h, _)) = self.pool_handles.get(slot as usize) {
+                        return (Some(rb_h), idx);
+                    }
+                }
+                return (None, idx);
+            }
+            (None, exclude_entity)
         }
 
         #[inline]
@@ -1669,6 +3375,17 @@ pub mod backend_2d {
             self.dynamic_shapes.clear();
             self.collision_handler.queue.clear();
             self.total_dynamic = 0;
+            self.bp_dirty = false;
+            self.bp_struct_dirty = false;
+            for c in &mut self.chars {
+                *c = PooledChar2D::default();
+            }
+            self.body_to_char.clear();
+            for j in &mut self.joint_slots {
+                *j = PooledJointSlot2D::default();
+            }
+            self.active_joint_count = 0;
+            self.fixed_root = RigidBodyHandle::invalid();
 
             self.bodies = RigidBodySet::with_capacity(cap);
             self.colliders = ColliderSet::with_capacity(cap);
@@ -1694,6 +3411,7 @@ pub mod backend_2d {
                     .user_data(u32::MAX as u128)
                     .build(),
             );
+            self.fixed_root = fixed_root;
 
             let is_dim2_scene = scene.is_dim2_scene();
             for (idx, shape) in scene.shapes().iter().enumerate() {
@@ -1726,6 +3444,7 @@ pub mod backend_2d {
                 );
                 self.static_collider_handles[idx] = Some(ch);
             }
+            self.sync_broad_phase_zero_dt();
         }
 
         fn populate_stress_bodies(&mut self, aosoa: &mut AoSoAWorld) {
@@ -1849,6 +3568,7 @@ pub mod backend_2d {
             }
 
             self.total_dynamic = TIER_A_RIGID_BODY_COUNT;
+            self.sync_broad_phase_zero_dt();
         }
 
         fn init_dynamic_body_pool(&mut self, body_capacity: u32, shapes: &[DynamicShapeSpec]) {
@@ -1861,6 +3581,9 @@ pub mod backend_2d {
                     density: 1.0,
                     friction: 0.55,
                     restitution: 0.35,
+                    flags: 0,
+                    phys_material: 0,
+                    collision_groups_u32: 0,
                 });
             } else {
                 self.dynamic_shapes.reserve(count);
@@ -1871,6 +3594,15 @@ pub mod backend_2d {
 
             self.pool_handles.clear();
             self.pool_handles.reserve(cap);
+            self.body_to_char.clear();
+            self.body_to_char.resize(cap, u8::MAX);
+            for c in &mut self.chars {
+                *c = PooledChar2D::default();
+            }
+            for j in &mut self.joint_slots {
+                *j = PooledJointSlot2D::default();
+            }
+            self.active_joint_count = 0;
             let default_entry = self.dynamic_shapes[0].clone();
             for entity_id in 0..cap {
                 let parked = Vector::new(0.0, -500.0 - (entity_id as f32) * 2.0);
@@ -1933,12 +3665,20 @@ pub mod backend_2d {
                 return false;
             }
             let entry = &self.dynamic_shapes[s_idx];
+            let sflags = entry.flags;
+            let is_sensor = (sflags & SHAPE_FLAG_SENSOR) != 0;
+            let new_groups = groups_from_u32_2d(entry.collision_groups_u32);
             if let Some(col) = self.colliders.get_mut(col_h) {
                 col.set_shape(entry.shape.clone());
                 col.set_density(entry.density);
                 col.set_friction(entry.friction);
                 col.set_restitution(entry.restitution);
-                col.set_active_events(if collision_events {
+                col.set_sensor(is_sensor);
+                if col.collision_groups() != new_groups {
+                    col.set_collision_groups(new_groups);
+                }
+                col.user_data = entry.phys_material as u128;
+                col.set_active_events(if collision_events || is_sensor {
                     ActiveEvents::COLLISION_EVENTS
                 } else {
                     ActiveEvents::empty()
@@ -1948,8 +3688,23 @@ pub mod backend_2d {
 
             let safe_p = sanitize_vec3(pos, [0.0, 2.0, 0.0]);
             let angle = quat_to_rot2_angle(quat);
+            let body_type = if (sflags & SHAPE_FLAG_KINEMATIC_POS) != 0 {
+                RigidBodyType::KinematicPositionBased
+            } else if (sflags & SHAPE_FLAG_KINEMATIC_VEL) != 0 {
+                RigidBodyType::KinematicVelocityBased
+            } else {
+                RigidBodyType::Dynamic
+            };
+            let ccd = (sflags & SHAPE_FLAG_CCD) != 0;
+            let locked = locked_axes_from_bits_2d(sflags as u16);
             if let Some(rb) = self.bodies.get_mut(rb_h) {
                 rb.user_data = entity_idx as u128;
+                rb.set_body_type(body_type, false);
+                rb.enable_ccd(ccd);
+                rb.set_locked_axes(locked, false);
+                rb.set_linear_damping(0.0);
+                rb.set_angular_damping(0.0);
+                rb.set_gravity_scale(1.0, false);
                 rb.set_enabled(true);
                 rb.set_translation(Vector::new(safe_p[0], safe_p[1]), !sleeping);
                 rb.set_rotation(Rotation::from_angle(angle), !sleeping);
@@ -1957,12 +3712,14 @@ pub mod backend_2d {
                 rb.set_angvel(0.0, false);
                 rb.reset_forces(false);
                 rb.reset_torques(false);
-                if sleeping {
+                if sleeping && body_type == RigidBodyType::Dynamic {
                     rb.sleep();
                 } else {
                     rb.wake_up(true);
                 }
             }
+            self.bp_dirty = true;
+            self.bp_struct_dirty = true;
             true
         }
 
@@ -1970,12 +3727,33 @@ pub mod backend_2d {
             let Some(&(rb_h, col_h)) = self.pool_handles.get(entity_id as usize) else {
                 return false;
             };
+            if let Some(&c_idx) = self.body_to_char.get(entity_id as usize) {
+                if (c_idx as usize) < CHAR_POOL_CAP {
+                    self.chars[c_idx as usize] = PooledChar2D::default();
+                    self.body_to_char[entity_id as usize] = u8::MAX;
+                }
+            }
+            if self.active_joint_count > 0 {
+                for j_slot in &mut self.joint_slots {
+                    if j_slot.slot_a == entity_id || j_slot.slot_b == Some(entity_id) {
+                        if let Some(jh) = j_slot.handle.take() {
+                            self.impulse_joints.remove(jh, false);
+                            self.active_joint_count = self.active_joint_count.saturating_sub(1);
+                        }
+                        *j_slot = PooledJointSlot2D::default();
+                    }
+                }
+            }
             if let Some(col) = self.colliders.get_mut(col_h) {
                 col.set_active_events(ActiveEvents::empty());
+                col.set_sensor(false);
                 col.set_enabled(false);
             }
             if let Some(rb) = self.bodies.get_mut(rb_h) {
                 rb.user_data = GAME_NONE_ENTITY as u128;
+                rb.set_body_type(RigidBodyType::Dynamic, false);
+                rb.enable_ccd(false);
+                rb.set_locked_axes(LockedAxes::empty(), false);
                 rb.set_linvel(Vector::ZERO, false);
                 rb.set_angvel(0.0, false);
                 rb.reset_forces(false);
@@ -1984,6 +3762,8 @@ pub mod backend_2d {
                 rb.sleep();
                 rb.set_enabled(false);
             }
+            self.bp_dirty = true;
+            self.bp_struct_dirty = true;
             true
         }
 
@@ -2005,6 +3785,8 @@ pub mod backend_2d {
                 if wake {
                     rb.wake_up(true);
                 }
+                self.bp_dirty = true;
+                self.bp_struct_dirty = true;
                 true
             } else {
                 false
@@ -2110,6 +3892,8 @@ pub mod backend_2d {
                 self.wake_body_handle(h);
             }
             self.wake_scratch.clear();
+            self.bp_dirty = true;
+            self.bp_struct_dirty = true;
             changed
         }
 
@@ -2177,6 +3961,8 @@ pub mod backend_2d {
                 &self.collision_handler,
             );
             self.has_stepped = true;
+            self.bp_dirty = false;
+            self.bp_struct_dirty = false;
             for handle in self.islands.active_bodies() {
                 if let Some(rb) = self.bodies.get(handle) {
                     if !rb.is_enabled() || rb.is_fixed() {
@@ -2297,6 +4083,1075 @@ pub mod backend_2d {
                     .iter()
                     .filter(|(_, rb)| rb.is_dynamic() && !rb.is_sleeping())
                     .count() as u32
+            }
+        }
+
+        fn execute_physics_queries(
+            &mut self,
+            buf: &mut PhysicsQueryBuffer,
+            entities: Option<&EntityRegistry>,
+            arena: &mut FrameBumpArena,
+            tick: u32,
+        ) -> u32 {
+            self.sync_broad_phase_if_dirty();
+            let req_count = (buf.header.req_count as usize).min(PHYSICS_QUERY_REQ_CAP);
+            buf.header.magic = PHYSICS_QUERY_MAGIC;
+            buf.header.abi_version = gerry_abi::GERRY_ABI_VERSION;
+            buf.header.req_cap = PHYSICS_QUERY_REQ_CAP as u32;
+            buf.header.hit_cap = PHYSICS_QUERY_HIT_CAP as u32;
+            buf.header.hit_count = 0;
+            buf.header.dropped_hits = 0;
+            buf.header.tick = tick;
+
+            let mut hit_written = 0usize;
+            let mut dropped = 0u32;
+
+            for req_idx in 0..req_count {
+                let req = buf.requests[req_idx];
+                if req.kind == PHYSICS_QUERY_NONE {
+                    continue;
+                }
+                if req.kind == PHYSICS_QUERY_BOX_CAST {
+                    let hx = req.arg0.max(1.0e-4);
+                    let hy = if req.arg1 > 0.0 { req.arg1 } else { hx };
+                    if let Some(cub) = self.box_cast_scratch.make_mut().as_cuboid_mut() {
+                        cub.half_extents = Vector::new(hx, hy);
+                    }
+                }
+                let (rb_excl, exclude_idx) =
+                    self.exclude_rb_for_entity_2d(req.exclude_entity, entities);
+                let pred = |_: ColliderHandle, co: &Collider| -> bool {
+                    if !co.is_enabled() {
+                        return false;
+                    }
+                    if exclude_idx != u32::MAX && rb_excl.is_none() {
+                        if let Some(p) = co.parent() {
+                            if let Some(rb) = self.bodies.get(p) {
+                                if !rb.is_fixed() && (rb.user_data as u32) == exclude_idx {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    true
+                };
+                let mut filter = QueryFilter::default().predicate(&pred);
+                if (req.flags & PQ_FLAG_INCLUDE_SENSORS) == 0 {
+                    filter = filter.exclude_sensors();
+                }
+                if (req.flags & PQ_FLAG_STATIC_ONLY) != 0 {
+                    filter.flags |= QueryFilterFlags::ONLY_FIXED;
+                } else if (req.flags & PQ_FLAG_DYNAMIC_ONLY) != 0 {
+                    filter.flags |= QueryFilterFlags::EXCLUDE_FIXED;
+                }
+                if req.groups_u32 != 0 {
+                    let (m, f) = gerry_abi::unpack_collision_groups(req.groups_u32);
+                    filter = filter.groups(InteractionGroups::new(
+                        Group::from_bits_truncate(m as u32),
+                        Group::from_bits_truncate(f as u32),
+                        InteractionTestMode::And,
+                    ));
+                }
+                if let Some(rb_h) = rb_excl {
+                    filter = filter.exclude_rigid_body(rb_h);
+                }
+
+                let qp = self.broad_phase.as_query_pipeline(
+                    self.narrow_phase.query_dispatcher(),
+                    &self.bodies,
+                    &self.colliders,
+                    filter,
+                );
+                let solid = (req.flags & PQ_FLAG_SOLID) != 0;
+                let safe_o = sanitize_vec3(req.origin, [0.0; 3]);
+                let origin = Vector::new(safe_o[0], safe_o[1]);
+                let max_toi = if req.max_toi.is_finite() && req.max_toi > 0.0 {
+                    req.max_toi
+                } else {
+                    1.0e6
+                };
+
+                match req.kind {
+                    PHYSICS_QUERY_RAY_CLOSEST | PHYSICS_QUERY_RAY_ANY => {
+                        let d = sanitize_vec3(req.dir_or_extents, [1.0, 0.0, 0.0]);
+                        let dv = Vector::new(d[0], d[1]);
+                        let dlen_sq = dv.length_squared();
+                        if dlen_sq <= 1.0e-12 {
+                            continue;
+                        }
+                        let dir_norm = dv / dlen_sq.sqrt();
+                        let ray = Ray::new(origin, dir_norm);
+                        if req.kind == PHYSICS_QUERY_RAY_CLOSEST {
+                            if let Some((col_h, hit)) =
+                                qp.cast_ray_and_get_normal(&ray, max_toi, solid)
+                            {
+                                let pt = ray.point_at(hit.time_of_impact);
+                                let started_inside = hit.time_of_impact <= 0.0
+                                    && hit.normal.length_squared() < 1.0e-6;
+                                if hit_written < PHYSICS_QUERY_HIT_CAP {
+                                    buf.hits[hit_written] = self.resolve_hit_2d(
+                                        col_h,
+                                        hit.time_of_impact,
+                                        [pt.x, pt.y, 0.0],
+                                        [hit.normal.x, hit.normal.y, 0.0],
+                                        started_inside,
+                                        req_idx as u32,
+                                        entities,
+                                    );
+                                    hit_written += 1;
+                                } else {
+                                    dropped = dropped.saturating_add(1);
+                                }
+                            }
+                        } else if let Some((col_h, toi)) = qp.cast_ray(&ray, max_toi, solid) {
+                            let pt = ray.point_at(toi);
+                            if hit_written < PHYSICS_QUERY_HIT_CAP {
+                                buf.hits[hit_written] = self.resolve_hit_2d(
+                                    col_h,
+                                    toi,
+                                    [pt.x, pt.y, 0.0],
+                                    [0.0; 3],
+                                    toi <= 0.0,
+                                    req_idx as u32,
+                                    entities,
+                                );
+                                hit_written += 1;
+                            } else {
+                                dropped = dropped.saturating_add(1);
+                            }
+                        }
+                    }
+
+                    PHYSICS_QUERY_SPHERE_CAST
+                    | PHYSICS_QUERY_CAPSULE_CAST
+                    | PHYSICS_QUERY_BOX_CAST => {
+                        let d = sanitize_vec3(req.dir_or_extents, [0.0, -1.0, 0.0]);
+                        let dv = Vector::new(d[0], d[1]);
+                        let dlen_sq = dv.length_squared();
+                        if dlen_sq <= 1.0e-12 {
+                            continue;
+                        }
+                        let dir_norm = dv / dlen_sq.sqrt();
+                        let pose = Pose::from_translation(origin);
+                        let opts = rapier2d::parry::query::ShapeCastOptions {
+                            max_time_of_impact: max_toi,
+                            target_distance: 0.0,
+                            stop_at_penetration: true,
+                            compute_impact_geometry_on_penetration: true,
+                        };
+                        let cast_res = match req.kind {
+                            PHYSICS_QUERY_SPHERE_CAST => {
+                                let r = req.arg0.max(1.0e-4);
+                                let ball = Ball::new(r);
+                                qp.cast_shape(&pose, dir_norm, &ball, opts)
+                            }
+                            PHYSICS_QUERY_CAPSULE_CAST => {
+                                let r = req.arg0.max(1.0e-4);
+                                let hh = req.arg1.max(1.0e-4);
+                                let cap = Capsule::new_y(hh, r);
+                                qp.cast_shape(&pose, dir_norm, &cap, opts)
+                            }
+                            PHYSICS_QUERY_BOX_CAST => {
+                                qp.cast_shape(&pose, dir_norm, self.box_cast_scratch.as_ref(), opts)
+                            }
+                            _ => None,
+                        };
+                        if let Some((col_h, hit)) = cast_res {
+                            let started_inside = matches!(
+                                hit.status,
+                                rapier2d::parry::query::ShapeCastStatus::PenetratingOrWithinTargetDist
+                            ) || hit.time_of_impact <= 0.0;
+                            if hit_written < PHYSICS_QUERY_HIT_CAP {
+                                buf.hits[hit_written] = self.resolve_hit_2d(
+                                    col_h,
+                                    hit.time_of_impact,
+                                    [hit.witness1.x, hit.witness1.y, 0.0],
+                                    [hit.normal1.x, hit.normal1.y, 0.0],
+                                    started_inside,
+                                    req_idx as u32,
+                                    entities,
+                                );
+                                hit_written += 1;
+                            } else {
+                                dropped = dropped.saturating_add(1);
+                            }
+                        }
+                    }
+
+                    PHYSICS_QUERY_SPHERE_OVERLAP => {
+                        let radius = if req.arg0 > 0.0 {
+                            req.arg0
+                        } else if req.max_toi > 0.0 {
+                            req.max_toi
+                        } else {
+                            0.5
+                        };
+                        let req_max = if req.max_hits == 0 {
+                            PHYSICS_QUERY_HIT_CAP
+                        } else {
+                            (req.max_hits as usize).min(PHYSICS_QUERY_HIT_CAP)
+                        };
+                        let pose = Pose::from_translation(origin);
+                        let ball = Ball::new(radius.max(1.0e-4));
+                        let mark = arena.mark();
+                        if let Some(scratch) = arena.alloc_uninit_slice::<PhysicsQueryHit>(req_max)
+                        {
+                            let mut local_count = 0usize;
+                            for (col_h, col) in qp.intersect_shape(pose, &ball) {
+                                if local_count >= req_max {
+                                    dropped = dropped.saturating_add(1);
+                                    continue;
+                                }
+                                let t = col.translation();
+                                let diff = t - origin;
+                                let dist = diff.length();
+                                let nrm = if dist > 1.0e-5 {
+                                    let inv = 1.0 / dist;
+                                    [diff.x * inv, diff.y * inv, 0.0]
+                                } else {
+                                    [0.0, 1.0, 0.0]
+                                };
+                                let hit = self.resolve_hit_2d(
+                                    col_h,
+                                    dist,
+                                    [t.x, t.y, 0.0],
+                                    nrm,
+                                    true,
+                                    req_idx as u32,
+                                    entities,
+                                );
+                                scratch[local_count].write(hit);
+                                local_count += 1;
+                            }
+                            let init_slice = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    scratch.as_mut_ptr() as *mut PhysicsQueryHit,
+                                    local_count,
+                                )
+                            };
+                            init_slice.sort_unstable_by(|a, b| {
+                                a.toi
+                                    .total_cmp(&b.toi)
+                                    .then_with(|| a.entity_handle.cmp(&b.entity_handle))
+                                    .then_with(|| a.static_shape_idx.cmp(&b.static_shape_idx))
+                            });
+                            for h in init_slice.iter() {
+                                if hit_written < PHYSICS_QUERY_HIT_CAP {
+                                    buf.hits[hit_written] = *h;
+                                    hit_written += 1;
+                                } else {
+                                    dropped = dropped.saturating_add(1);
+                                }
+                            }
+                        }
+                        arena.rewind(mark);
+                    }
+
+                    PHYSICS_QUERY_POINT_PROJECT => {
+                        let max_dist = if req.max_toi.is_finite() && req.max_toi > 0.0 {
+                            req.max_toi
+                        } else {
+                            1.0e6
+                        };
+                        let mut best: Option<(ColliderHandle, [f32; 3], bool, f32)> = None;
+                        let radii = [
+                            max_dist.min(16.0),
+                            max_dist.min(128.0),
+                            max_dist.min(1024.0),
+                            max_dist,
+                        ];
+                        for (ri, &r) in radii.iter().enumerate() {
+                            if ri > 0 && r <= radii[ri - 1] {
+                                continue;
+                            }
+                            let aabb = rapier2d::parry::bounding_volume::Aabb::from_half_extents(
+                                origin,
+                                Vector::splat(r),
+                            );
+                            for (col_h, col) in qp.intersect_aabb_conservative(aabb) {
+                                let cpos = col.position();
+                                let (wp, is_inside) = match col.shape().as_typed_shape() {
+                                    rapier2d::parry::shape::TypedShape::Cuboid(cub) => {
+                                        let lp =
+                                            cpos.rotation.inverse() * (origin - cpos.translation);
+                                        let he = cub.half_extents;
+                                        let inside = lp.x.abs() <= he.x && lp.y.abs() <= he.y;
+                                        let local_proj = if !inside || solid {
+                                            Vector::new(
+                                                lp.x.clamp(-he.x, he.x),
+                                                lp.y.clamp(-he.y, he.y),
+                                            )
+                                        } else {
+                                            let dx = he.x - lp.x.abs();
+                                            let dy = he.y - lp.y.abs();
+                                            if dx <= dy {
+                                                Vector::new(
+                                                    if lp.x >= 0.0 { he.x } else { -he.x },
+                                                    lp.y,
+                                                )
+                                            } else {
+                                                Vector::new(
+                                                    lp.x,
+                                                    if lp.y >= 0.0 { he.y } else { -he.y },
+                                                )
+                                            }
+                                        };
+                                        (cpos.translation + cpos.rotation * local_proj, inside)
+                                    }
+                                    _ => {
+                                        let p = col.shape().project_point(cpos, origin, solid);
+                                        (p.point, p.is_inside)
+                                    }
+                                };
+                                let dist = (origin - wp).length();
+                                if dist <= max_dist {
+                                    let take = match best {
+                                        None => true,
+                                        Some((bh, _, _, bd)) => {
+                                            dist < bd
+                                                || (dist == bd
+                                                    && col_h.into_raw_parts() < bh.into_raw_parts())
+                                        }
+                                    };
+                                    if take {
+                                        best = Some((col_h, [wp.x, wp.y, 0.0], is_inside, dist));
+                                    }
+                                }
+                            }
+                            if let Some((_, _, _, bd)) = best {
+                                if bd <= r {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((col_h, pt, is_inside, dist)) = best {
+                            let diff = [origin.x - pt[0], origin.y - pt[1]];
+                            let nrm = if dist > 1.0e-5 {
+                                let inv = 1.0 / dist;
+                                [diff[0] * inv, diff[1] * inv, 0.0]
+                            } else {
+                                [0.0, 1.0, 0.0]
+                            };
+                            if hit_written < PHYSICS_QUERY_HIT_CAP {
+                                buf.hits[hit_written] = self.resolve_hit_2d(
+                                    col_h,
+                                    dist,
+                                    pt,
+                                    nrm,
+                                    is_inside,
+                                    req_idx as u32,
+                                    entities,
+                                );
+                                hit_written += 1;
+                            } else {
+                                dropped = dropped.saturating_add(1);
+                            }
+                        }
+                    }
+
+                    _ => {}
+                }
+            }
+
+            buf.header.hit_count = hit_written as u32;
+            buf.header.dropped_hits = dropped;
+            hit_written as u32
+        }
+
+        fn raycast_single(
+            &mut self,
+            origin: [f32; 3],
+            dir: [f32; 3],
+            max_toi: f32,
+            flags: u32,
+            groups_u32: u32,
+            exclude_entity: u32,
+            entities: Option<&EntityRegistry>,
+        ) -> Option<PhysicsQueryHit> {
+            self.sync_broad_phase_if_dirty();
+            let d = sanitize_vec3(dir, [1.0, 0.0, 0.0]);
+            let dv = Vector::new(d[0], d[1]);
+            let dlen_sq = dv.length_squared();
+            if dlen_sq <= 1.0e-12 {
+                return None;
+            }
+            let dir_norm = dv / dlen_sq.sqrt();
+            let o = sanitize_vec3(origin, [0.0; 3]);
+            let ray = Ray::new(Vector::new(o[0], o[1]), dir_norm);
+            let toi_limit = if max_toi.is_finite() && max_toi > 0.0 {
+                max_toi
+            } else {
+                1.0e6
+            };
+
+            let (rb_excl, exclude_idx) = self.exclude_rb_for_entity_2d(exclude_entity, entities);
+            let pred = |_: ColliderHandle, co: &Collider| -> bool {
+                if !co.is_enabled() {
+                    return false;
+                }
+                if exclude_idx != u32::MAX && rb_excl.is_none() {
+                    if let Some(p) = co.parent() {
+                        if let Some(rb) = self.bodies.get(p) {
+                            if !rb.is_fixed() && (rb.user_data as u32) == exclude_idx {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            };
+            let req_flags = flags as u8;
+            let mut filter = QueryFilter::default().predicate(&pred);
+            if (req_flags & PQ_FLAG_INCLUDE_SENSORS) == 0 {
+                filter = filter.exclude_sensors();
+            }
+            if (req_flags & PQ_FLAG_STATIC_ONLY) != 0 {
+                filter.flags |= QueryFilterFlags::ONLY_FIXED;
+            } else if (req_flags & PQ_FLAG_DYNAMIC_ONLY) != 0 {
+                filter.flags |= QueryFilterFlags::EXCLUDE_FIXED;
+            }
+            if groups_u32 != 0 {
+                let (m, f) = gerry_abi::unpack_collision_groups(groups_u32);
+                filter = filter.groups(InteractionGroups::new(
+                    Group::from_bits_truncate(m as u32),
+                    Group::from_bits_truncate(f as u32),
+                    InteractionTestMode::And,
+                ));
+            }
+            if let Some(rb_h) = rb_excl {
+                filter = filter.exclude_rigid_body(rb_h);
+            }
+
+            let qp = self.broad_phase.as_query_pipeline(
+                self.narrow_phase.query_dispatcher(),
+                &self.bodies,
+                &self.colliders,
+                filter,
+            );
+            let solid = (req_flags & PQ_FLAG_SOLID) != 0;
+            qp.cast_ray_and_get_normal(&ray, toi_limit, solid)
+                .map(|(col_h, hit)| {
+                    let pt = ray.point_at(hit.time_of_impact);
+                    let started_inside =
+                        hit.time_of_impact <= 0.0 && hit.normal.length_squared() < 1.0e-6;
+                    self.resolve_hit_2d(
+                        col_h,
+                        hit.time_of_impact,
+                        [pt.x, pt.y, 0.0],
+                        [hit.normal.x, hit.normal.y, 0.0],
+                        started_inside,
+                        0,
+                        entities,
+                    )
+                })
+        }
+
+        fn set_body_config(&mut self, pool_slot: u32, aux16: u16, raw_words: [u32; 6]) -> bool {
+            let Some(&(rb_h, col_h)) = self.pool_handles.get(pool_slot as usize) else {
+                return false;
+            };
+            let wake = (aux16 & BODY_CONFIG_FLAG_WAKE) != 0;
+            let update_flags = (aux16 & (0x00FF | BODY_CONFIG_FLAG_DYNAMIC)) != 0;
+
+            if update_flags {
+                let is_sensor = (aux16 & BODY_CONFIG_FLAG_SENSOR) != 0;
+                if let Some(col) = self.colliders.get_mut(col_h) {
+                    col.set_sensor(is_sensor);
+                    if is_sensor {
+                        let ev = col.active_events() | ActiveEvents::COLLISION_EVENTS;
+                        col.set_active_events(ev);
+                    }
+                }
+            }
+            if (aux16 & BODY_CONFIG_FLAG_APPLY_GROUPS) != 0 {
+                let new_groups = groups_from_u32_2d(raw_words[3]);
+                if let Some(col) = self.colliders.get_mut(col_h) {
+                    if col.collision_groups() != new_groups {
+                        col.set_collision_groups(new_groups);
+                    }
+                }
+            }
+
+            if let Some(rb) = self.bodies.get_mut(rb_h) {
+                if update_flags {
+                    if (aux16 & BODY_CONFIG_FLAG_KINEMATIC_POS) != 0 {
+                        rb.set_body_type(RigidBodyType::KinematicPositionBased, wake);
+                    } else if (aux16 & BODY_CONFIG_FLAG_KINEMATIC_VEL) != 0 {
+                        rb.set_body_type(RigidBodyType::KinematicVelocityBased, wake);
+                    } else if (aux16 & BODY_CONFIG_FLAG_DYNAMIC) != 0 {
+                        rb.set_body_type(RigidBodyType::Dynamic, wake);
+                    }
+                    rb.enable_ccd((aux16 & BODY_CONFIG_FLAG_CCD) != 0);
+                    rb.set_locked_axes(locked_axes_from_bits_2d(aux16), wake);
+                }
+                if (aux16 & BODY_CONFIG_FLAG_APPLY_DAMPING) != 0 {
+                    let ld = f32::from_bits(raw_words[0]);
+                    let ad = f32::from_bits(raw_words[1]);
+                    if ld.is_finite() {
+                        rb.set_linear_damping(ld.max(0.0));
+                    }
+                    if ad.is_finite() {
+                        rb.set_angular_damping(ad.max(0.0));
+                    }
+                }
+                if (aux16 & BODY_CONFIG_FLAG_APPLY_GRAVITY_SCALE) != 0 {
+                    let gs = f32::from_bits(raw_words[2]);
+                    if gs.is_finite() {
+                        rb.set_gravity_scale(gs, wake);
+                    }
+                }
+                if wake {
+                    rb.wake_up(true);
+                }
+            }
+            self.bp_dirty = true;
+            self.bp_struct_dirty = true;
+            true
+        }
+
+        fn char_create(
+            &mut self,
+            pool_slot: u32,
+            shape_id: u16,
+            autostep_max_h: f32,
+            autostep_min_w: f32,
+            max_slope_rad: f32,
+            snap_dist: f32,
+            offset_m: f32,
+            flags: u32,
+        ) -> bool {
+            let slot_idx = pool_slot as usize;
+            if slot_idx >= self.pool_handles.len() || slot_idx >= self.body_to_char.len() {
+                return false;
+            }
+            let Some(shape_entry) = self.dynamic_shapes.get(shape_id as usize) else {
+                return false;
+            };
+            let existing = self.body_to_char[slot_idx] as usize;
+            let char_idx = if existing < CHAR_POOL_CAP {
+                existing
+            } else if let Some(idx) = self.chars.iter().position(|c| !c.active) {
+                idx
+            } else {
+                return false;
+            };
+
+            let offset = if offset_m.is_finite() && offset_m > 1.0e-4 {
+                offset_m
+            } else {
+                0.02
+            };
+            let autostep = if autostep_max_h.is_finite() && autostep_max_h > 0.0 {
+                let min_w = if autostep_min_w.is_finite() && autostep_min_w > 0.0 {
+                    autostep_min_w
+                } else {
+                    0.25
+                };
+                Some(rapier2d::control::CharacterAutostep {
+                    max_height: rapier2d::control::CharacterLength::Absolute(autostep_max_h),
+                    min_width: rapier2d::control::CharacterLength::Absolute(min_w),
+                    include_dynamic_bodies: (flags & (1 << 1)) == 0,
+                })
+            } else {
+                None
+            };
+            let snap_to_ground = if snap_dist.is_finite() && snap_dist > 0.0 {
+                Some(rapier2d::control::CharacterLength::Absolute(snap_dist))
+            } else {
+                None
+            };
+            let max_slope = if max_slope_rad.is_finite() && max_slope_rad > 0.0 {
+                max_slope_rad
+            } else {
+                core::f32::consts::FRAC_PI_4
+            };
+            let controller = rapier2d::control::KinematicCharacterController {
+                up: Vector::Y,
+                offset: rapier2d::control::CharacterLength::Absolute(offset),
+                slide: (flags & (1 << 2)) == 0,
+                autostep,
+                max_slope_climb_angle: max_slope,
+                min_slope_slide_angle: max_slope,
+                snap_to_ground,
+                normal_nudge_factor: 1.0e-4,
+            };
+
+            self.chars[char_idx] = PooledChar2D {
+                active: true,
+                shape: shape_entry.shape.clone(),
+                controller,
+                last_translation: [0.0; 3],
+                grounded: false,
+                sliding_down_slope: false,
+            };
+            self.body_to_char[slot_idx] = char_idx as u8;
+            true
+        }
+
+        fn char_move(&mut self, pool_slot: u32, delta: [f32; 3], dt: f32) -> bool {
+            let slot_idx = pool_slot as usize;
+            let Some(&char_idx_u8) = self.body_to_char.get(slot_idx) else {
+                return false;
+            };
+            let char_idx = char_idx_u8 as usize;
+            if char_idx >= CHAR_POOL_CAP || !self.chars[char_idx].active {
+                return false;
+            }
+            if self.bp_struct_dirty {
+                self.sync_broad_phase_zero_dt();
+            }
+            let &(rb_h, col_h) = &self.pool_handles[slot_idx];
+            let Some(rb) = self.bodies.get(rb_h) else {
+                return false;
+            };
+            let current_pose = *rb.position();
+            let col_groups = self
+                .colliders
+                .get(col_h)
+                .map(|c| c.collision_groups())
+                .unwrap_or_default();
+
+            let safe_d = sanitize_vec3(delta, [0.0; 3]);
+            let desired = Vector::new(safe_d[0], safe_d[1]);
+            let eff = {
+                let pred = |_: ColliderHandle, co: &Collider| co.is_enabled();
+                let filter = QueryFilter::default()
+                    .exclude_rigid_body(rb_h)
+                    .exclude_sensors()
+                    .groups(col_groups)
+                    .predicate(&pred);
+                let qp = self.broad_phase.as_query_pipeline(
+                    self.narrow_phase.query_dispatcher(),
+                    &self.bodies,
+                    &self.colliders,
+                    filter,
+                );
+                let cslot = &self.chars[char_idx];
+                cslot.controller.move_shape(
+                    dt.max(1.0e-6),
+                    &qp,
+                    &*cslot.shape,
+                    &current_pose,
+                    desired,
+                    |_| {},
+                )
+            };
+
+            let new_t = current_pose.translation + eff.translation;
+            if let Some(rb_mut) = self.bodies.get_mut(rb_h) {
+                rb_mut.set_translation(new_t, true);
+                rb_mut.wake_up(true);
+            }
+            self.bp_dirty = true;
+            let cslot = &mut self.chars[char_idx];
+            cslot.last_translation = [eff.translation.x, eff.translation.y, 0.0];
+            cslot.grounded = eff.grounded;
+            cslot.sliding_down_slope = eff.is_sliding_down_slope;
+            true
+        }
+
+        fn char_remove(&mut self, pool_slot: u32) -> bool {
+            let slot_idx = pool_slot as usize;
+            let Some(&char_idx_u8) = self.body_to_char.get(slot_idx) else {
+                return false;
+            };
+            let char_idx = char_idx_u8 as usize;
+            if char_idx >= CHAR_POOL_CAP || !self.chars[char_idx].active {
+                return false;
+            }
+            self.chars[char_idx] = PooledChar2D::default();
+            self.body_to_char[slot_idx] = u8::MAX;
+            true
+        }
+
+        fn char_state(&self, pool_slot: u32) -> Option<([f32; 3], [f32; 3], bool, bool)> {
+            let slot_idx = pool_slot as usize;
+            let &char_idx_u8 = self.body_to_char.get(slot_idx)?;
+            let char_idx = char_idx_u8 as usize;
+            if char_idx >= CHAR_POOL_CAP || !self.chars[char_idx].active {
+                return None;
+            }
+            let &(rb_h, _) = self.pool_handles.get(slot_idx)?;
+            let rb = self.bodies.get(rb_h)?;
+            let t = rb.translation();
+            let cslot = &self.chars[char_idx];
+            Some((
+                [t.x, t.y, 0.0],
+                cslot.last_translation,
+                cslot.grounded,
+                cslot.sliding_down_slope,
+            ))
+        }
+
+        fn joint_create(
+            &mut self,
+            joint_slot: u16,
+            slot_a: u32,
+            slot_b: Option<u32>,
+            kind: u8,
+            payload: JointPayload,
+        ) -> bool {
+            let j_idx = joint_slot as usize;
+            if j_idx >= JOINT_POOL_CAP {
+                return false;
+            }
+            let Some(&(rb_a, _)) = self.pool_handles.get(slot_a as usize) else {
+                return false;
+            };
+            let rb_b = match slot_b {
+                Some(sb) => {
+                    let Some(&(h, _)) = self.pool_handles.get(sb as usize) else {
+                        return false;
+                    };
+                    h
+                }
+                None => self.ensure_fixed_root_2d(),
+            };
+            if rb_a == rb_b {
+                return false;
+            }
+            if let Some(old_h) = self.joint_slots[j_idx].handle.take() {
+                self.impulse_joints.remove(old_h, false);
+                self.active_joint_count = self.active_joint_count.saturating_sub(1);
+            }
+
+            let raw_a = sanitize_vec3(payload.anchor_a, [0.0; 3]);
+            let anc_in = Vector::new(raw_a[0], raw_a[1]);
+            let world_anchor = (payload.joint_flags & JOINT_FLAG_WORLD_ANCHOR) != 0;
+            let contacts = (payload.joint_flags & JOINT_FLAG_CONTACTS_ENABLED) != 0;
+            let wake = (payload.joint_flags & JOINT_FLAG_WAKE_BODIES) != 0;
+
+            let pos_a = *self.bodies[rb_a].position();
+            let pos_b = *self.bodies[rb_b].position();
+            let (local_a1, local_a2) = if world_anchor {
+                let la1 = pos_a.rotation.inverse() * (anc_in - pos_a.translation);
+                let la2 = pos_b.rotation.inverse() * (anc_in - pos_b.translation);
+                (la1, la2)
+            } else {
+                let world_p = pos_a.translation + pos_a.rotation * anc_in;
+                let la2 = pos_b.rotation.inverse() * (world_p - pos_b.translation);
+                (anc_in, la2)
+            };
+
+            let ax_raw = Vector::new(
+                (payload.axis_snorm16[0] as f32) / 32767.0,
+                (payload.axis_snorm16[1] as f32) / 32767.0,
+            );
+            let ax_len_sq = ax_raw.length_squared();
+            let axis_in = if ax_len_sq > 1.0e-6 {
+                ax_raw / ax_len_sq.sqrt()
+            } else {
+                Vector::X
+            };
+            let local_axis = if world_anchor {
+                (pos_a.rotation.inverse() * axis_in).normalize_or(Vector::X)
+            } else {
+                axis_in
+            };
+
+            let generic: GenericJoint = match kind {
+                JOINT_KIND_FIXED => FixedJointBuilder::new()
+                    .local_anchor1(local_a1)
+                    .local_anchor2(local_a2)
+                    .contacts_enabled(contacts)
+                    .build()
+                    .into(),
+                JOINT_KIND_REVOLUTE | JOINT_KIND_SPHERICAL => RevoluteJointBuilder::new()
+                    .local_anchor1(local_a1)
+                    .local_anchor2(local_a2)
+                    .contacts_enabled(contacts)
+                    .build()
+                    .into(),
+                JOINT_KIND_PRISMATIC => PrismaticJointBuilder::new(local_axis)
+                    .local_anchor1(local_a1)
+                    .local_anchor2(local_a2)
+                    .contacts_enabled(contacts)
+                    .build()
+                    .into(),
+                JOINT_KIND_SPRING => {
+                    let wp1 = pos_a.translation + pos_a.rotation * local_a1;
+                    let wp2 = pos_b.translation + pos_b.rotation * local_a2;
+                    let rest = wp1.distance(wp2);
+                    SpringJointBuilder::new(rest, 100.0, 5.0)
+                        .local_anchor1(local_a1)
+                        .local_anchor2(local_a2)
+                        .contacts_enabled(contacts)
+                        .build()
+                        .into()
+                }
+                _ => return false,
+            };
+
+            let jh = self.impulse_joints.insert(rb_a, rb_b, generic, wake);
+            self.joint_slots[j_idx] = PooledJointSlot2D {
+                handle: Some(jh),
+                slot_a,
+                slot_b,
+                kind,
+            };
+            self.active_joint_count = self.active_joint_count.saturating_add(1);
+            true
+        }
+
+        fn joint_set_motor(&mut self, joint_slot: u16, flags: u8, raw_words: [u32; 6]) -> bool {
+            let j_idx = joint_slot as usize;
+            let Some(slot) = self.joint_slots.get(j_idx).copied() else {
+                return false;
+            };
+            let Some(jh) = slot.handle else {
+                return false;
+            };
+            let Some(joint) = self.impulse_joints.get_mut(jh, true) else {
+                return false;
+            };
+            let axis = match slot.kind {
+                JOINT_KIND_PRISMATIC | JOINT_KIND_SPRING => JointAxis::LinX,
+                _ => JointAxis::AngX,
+            };
+
+            if flags == 0 {
+                let target_pos = f32::from_bits(raw_words[0]);
+                let target_vel = f32::from_bits(raw_words[1]);
+                let stiffness = f32::from_bits(raw_words[2]);
+                let damping = f32::from_bits(raw_words[3]);
+                let max_force = f32::from_bits(raw_words[4]);
+                let motor_flags = raw_words[5];
+                let model = if (motor_flags & 1) != 0 {
+                    MotorModel::ForceBased
+                } else {
+                    MotorModel::AccelerationBased
+                };
+                joint.data.set_motor_model(axis, model);
+                joint.data.set_motor(
+                    axis,
+                    if target_pos.is_finite() {
+                        target_pos
+                    } else {
+                        0.0
+                    },
+                    if target_vel.is_finite() {
+                        target_vel
+                    } else {
+                        0.0
+                    },
+                    if stiffness.is_finite() {
+                        stiffness.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if damping.is_finite() {
+                        damping.max(0.0)
+                    } else {
+                        0.0
+                    },
+                );
+                if max_force.is_finite() && max_force > 0.0 {
+                    joint.data.set_motor_max_force(axis, max_force);
+                }
+                true
+            } else if flags == 1 {
+                let min_v = f32::from_bits(raw_words[0]);
+                let max_v = f32::from_bits(raw_words[1]);
+                let bx = f32::from_bits(raw_words[2]);
+                let by = f32::from_bits(raw_words[3]);
+                let sub_flags = raw_words[5];
+                let apply_limits = if sub_flags == 0 {
+                    min_v.is_finite()
+                        && max_v.is_finite()
+                        && min_v <= max_v
+                        && (min_v != 0.0 || max_v != 0.0)
+                } else {
+                    (sub_flags & 1) != 0 && min_v.is_finite() && max_v.is_finite() && min_v <= max_v
+                };
+                if apply_limits {
+                    joint.data.set_limits(axis, [min_v, max_v]);
+                }
+                let apply_anchor = if sub_flags == 0 {
+                    bx != 0.0 || by != 0.0
+                } else {
+                    (sub_flags & 2) != 0
+                };
+                if apply_anchor {
+                    let s = sanitize_vec3([bx, by, 0.0], [0.0; 3]);
+                    joint.data.set_local_anchor2(Vector::new(s[0], s[1]));
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        fn joint_remove(&mut self, joint_slot: u16) -> bool {
+            let j_idx = joint_slot as usize;
+            let Some(slot) = self.joint_slots.get_mut(j_idx) else {
+                return false;
+            };
+            let Some(jh) = slot.handle.take() else {
+                return false;
+            };
+            self.impulse_joints.remove(jh, true);
+            self.active_joint_count = self.active_joint_count.saturating_sub(1);
+            *slot = PooledJointSlot2D::default();
+            true
+        }
+
+        fn step_capsule_character(
+            &mut self,
+            center_pos: [f32; 3],
+            desired_translation: [f32; 3],
+            radius: f32,
+            half_height: f32,
+            autostep_max_h: f32,
+            autostep_min_w: f32,
+            snap_to_ground_m: f32,
+            dt: f32,
+        ) -> ([f32; 3], bool, bool) {
+            self.sync_broad_phase_if_dirty();
+            let pred = |_: ColliderHandle, co: &Collider| co.is_enabled();
+            let mut filter = QueryFilter::default().exclude_sensors().predicate(&pred);
+            filter.flags |= QueryFilterFlags::ONLY_FIXED;
+            let qp = self.broad_phase.as_query_pipeline(
+                self.narrow_phase.query_dispatcher(),
+                &self.bodies,
+                &self.colliders,
+                filter,
+            );
+            let controller = rapier2d::control::KinematicCharacterController {
+                up: Vector::Y,
+                offset: rapier2d::control::CharacterLength::Absolute(0.02),
+                slide: true,
+                autostep: if autostep_max_h > 0.0 {
+                    Some(rapier2d::control::CharacterAutostep {
+                        max_height: rapier2d::control::CharacterLength::Absolute(autostep_max_h),
+                        min_width: rapier2d::control::CharacterLength::Absolute(autostep_min_w),
+                        include_dynamic_bodies: false,
+                    })
+                } else {
+                    None
+                },
+                max_slope_climb_angle: core::f32::consts::FRAC_PI_4,
+                min_slope_slide_angle: core::f32::consts::FRAC_PI_4,
+                snap_to_ground: if snap_to_ground_m > 0.0 {
+                    Some(rapier2d::control::CharacterLength::Absolute(
+                        snap_to_ground_m,
+                    ))
+                } else {
+                    None
+                },
+                normal_nudge_factor: 1.0e-4,
+            };
+            let shape = Capsule::new_y(half_height.max(1.0e-4), radius.max(1.0e-4));
+            let sc = sanitize_vec3(center_pos, [0.0; 3]);
+            let sd = sanitize_vec3(desired_translation, [0.0; 3]);
+            let pose = Pose::from_translation(Vector::new(sc[0], sc[1]));
+            let eff = controller.move_shape(
+                dt.max(1.0e-6),
+                &qp,
+                &shape,
+                &pose,
+                Vector::new(sd[0], sd[1]),
+                |_| {},
+            );
+            (
+                [eff.translation.x, eff.translation.y, 0.0],
+                eff.grounded,
+                eff.is_sliding_down_slope,
+            )
+        }
+
+        fn estimated_heap_bytes(&self) -> u32 {
+            let bodies_b = self.bodies.len().saturating_mul(384);
+            let cols_b = self.colliders.len().saturating_mul(320);
+            let static_b = self.static_scene.shape_count().saturating_mul(192);
+            let aux_b = self.pool_handles.capacity().saturating_mul(16)
+                + self.pre_step_awake.capacity().saturating_mul(8)
+                + self.just_slept.capacity().saturating_mul(4)
+                + self.body_to_char.capacity()
+                + self.chars.capacity().saturating_mul(96)
+                + self.joint_slots.capacity().saturating_mul(32);
+            (bodies_b + cols_b + static_b + aux_b) as u32
+        }
+
+        fn hash_awake_bodies(&self, mix_u32: &mut dyn FnMut(u32)) {
+            #[inline]
+            fn f_bits(v: f32) -> u32 {
+                if v == 0.0 {
+                    0
+                } else {
+                    v.to_bits()
+                }
+            }
+            let mut entries: Vec<(u32, [u32; 9])> = Vec::with_capacity(if self.has_stepped {
+                self.islands.num_active_bodies()
+            } else {
+                64
+            });
+            if self.has_stepped {
+                for handle in self.islands.active_bodies() {
+                    if let Some(rb) = self.bodies.get(handle) {
+                        if !rb.is_enabled() || rb.is_fixed() {
+                            continue;
+                        }
+                        let eid = rb.user_data as u32;
+                        if eid == GAME_NONE_ENTITY {
+                            continue;
+                        }
+                        let t = rb.translation();
+                        let q = rot2_to_quat(rb.rotation());
+                        let lv = rb.linvel();
+                        let av = rb.angvel();
+                        entries.push((
+                            eid,
+                            [
+                                f_bits(t.x),
+                                f_bits(t.y),
+                                f_bits(q[2]),
+                                f_bits(q[3]),
+                                f_bits(lv.x),
+                                f_bits(lv.y),
+                                f_bits(av),
+                                0,
+                                0,
+                            ],
+                        ));
+                    }
+                }
+            } else {
+                for (_, rb) in self.bodies.iter() {
+                    if !rb.is_enabled() || rb.is_fixed() || rb.is_sleeping() {
+                        continue;
+                    }
+                    let eid = rb.user_data as u32;
+                    if eid == GAME_NONE_ENTITY {
+                        continue;
+                    }
+                    let t = rb.translation();
+                    let q = rot2_to_quat(rb.rotation());
+                    let lv = rb.linvel();
+                    let av = rb.angvel();
+                    entries.push((
+                        eid,
+                        [
+                            f_bits(t.x),
+                            f_bits(t.y),
+                            f_bits(q[2]),
+                            f_bits(q[3]),
+                            f_bits(lv.x),
+                            f_bits(lv.y),
+                            f_bits(av),
+                            0,
+                            0,
+                        ],
+                    ));
+                }
+            }
+            entries.sort_unstable_by_key(|e| e.0);
+            mix_u32(entries.len() as u32);
+            for (eid, words) in entries {
+                mix_u32(eid);
+                for w in words {
+                    mix_u32(w);
+                }
             }
         }
     }

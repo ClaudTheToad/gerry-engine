@@ -17,9 +17,9 @@ pub const NAV_MAX_REGIONS_PER_SECTOR: usize = 32;
 pub const NAV_MAX_REGION_NODES: usize = NAV_MAX_SECTORS * NAV_MAX_REGIONS_PER_SECTOR;
 /// Maximum sector-to-sector shared edges (`2 * 15 * 16 = 480`, padded to `512`).
 pub const NAV_MAX_SECTOR_EDGES: usize = 512;
-/// Maximum distinct portals along any single 16-cell edge (`8`).
-pub const NAV_MAX_PORTALS_PER_EDGE: usize = 8;
-/// Total portal slots (`512 * 8 = 4096`).
+/// Maximum distinct portals along any single 16-cell edge (`4`).
+pub const NAV_MAX_PORTALS_PER_EDGE: usize = 4;
+/// Total portal slots (`512 * 4 = 2048`).
 pub const NAV_MAX_PORTALS: usize = NAV_MAX_SECTOR_EDGES * NAV_MAX_PORTALS_PER_EDGE;
 /// Maximum portals per sector for cached intra-sector pairwise Dijkstra matrix (`16`).
 pub const NAV_MAX_SECTOR_PORTALS: usize = 16;
@@ -28,10 +28,10 @@ pub const NAV_MAX_SECTOR_PORTALS: usize = 16;
 pub const NAV_GOAL_CACHE_CAP: usize = 32;
 /// Fixed-capacity portal-graph distance LRU cache (`16` hot building goals).
 pub const NAV_PORTAL_GRAPH_CACHE_CAP: usize = 16;
-/// Fixed-capacity `16x16` flow tile LRU pool (`1536 * 256 B = 384 KiB`).
-pub const NAV_TILE_POOL_CAP: usize = 1536;
+/// Fixed-capacity `16x16` flow tile LRU pool (`512 * 256 B = 128 KiB`).
+pub const NAV_TILE_POOL_CAP: usize = 512;
 /// Open-bucket chained hash capacity for O(1) `(goal_slot, sector)` tile lookup.
-pub const NAV_TILE_HASH_CAP: usize = 4096;
+pub const NAV_TILE_HASH_CAP: usize = 1024;
 
 const CARD_W: i32 = 10;
 const DIAG_W: i32 = 14;
@@ -1269,6 +1269,10 @@ impl NavTileCache {
     /// Acquires or LRU-allocates a goal slot for `key` inside `NavGoalCache` (supports 32 concurrent goals).
     pub fn acquire_goal(&mut self, key: GoalKey, grid: &mut NavGrid) -> Option<usize> {
         let _ = self.sync_with_grid(grid);
+        self.acquire_goal_read_grid(key, grid)
+    }
+
+    fn acquire_goal_read_grid(&mut self, key: GoalKey, grid: &NavGrid) -> Option<usize> {
         let w = grid.desc.w as usize;
         let h = grid.desc.h as usize;
         if (key.cell_x as usize) >= w || (key.cell_z as usize) >= h {
@@ -1878,7 +1882,21 @@ impl NavTileCache {
         lut_x: &[f32; 16],
         lut_z: &[f32; 16],
     ) -> (u8, [f32; 2]) {
-        let Some(goal_slot) = self.acquire_goal(key, grid) else {
+        let _ = self.sync_with_grid(grid);
+        self.sample_goal_flow_synced(key, x, z, grid, lut_x, lut_z)
+    }
+
+    /// Already-synced variant accepting `&NavGrid` (allows split-borrow alongside `&NavFastView`).
+    pub fn sample_goal_flow_synced(
+        &mut self,
+        key: GoalKey,
+        x: f32,
+        z: f32,
+        grid: &NavGrid,
+        lut_x: &[f32; 16],
+        lut_z: &[f32; 16],
+    ) -> (u8, [f32; 2]) {
+        let Some(goal_slot) = self.acquire_goal_read_grid(key, grid) else {
             return (NAV_UNREACHED, [0.0, 0.0]);
         };
         let Some((ix, iz)) = grid.world_to_cell_raw(x, z) else {

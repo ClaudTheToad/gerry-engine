@@ -374,4 +374,24 @@ describe('Tier-1 Compositor-Isolated UI Overlay (@gerry-engine/ui-layer)', () =>
     overlay.dispose();
     expect(document.activeElement).toBe(preFocus);
   });
+
+  it('omits legacy ?mode=slice controls (Restart, Difficulty, Accessibility) from default EngineUiOverlay', () => {
+    document.body.innerHTML = '<div id="ui-default"></div>';
+    const mountNode = document.getElementById('ui-default')!;
+    const overlay = new EngineUiOverlay({
+      mountNode,
+      keybinds: new KeybindRegistry(),
+    });
+
+    expect(mountNode.querySelector('button[data-action="resume"]')).not.toBeNull();
+    expect(mountNode.querySelector('button[data-action="restart"]')).toBeNull();
+    expect(mountNode.querySelector('select[data-setting="difficulty"]')).toBeNull();
+    expect(mountNode.querySelector('input[data-setting="reduce-effects"]')).toBeNull();
+    expect(mountNode.querySelector('input[data-setting="auto-fire"]')).toBeNull();
+    expect(mountNode.querySelector('input[data-setting="aim-assist"]')).toBeNull();
+    expect(mountNode.querySelector('select[data-setting="caption-scale"]')).toBeNull();
+    expect(mountNode.querySelector('.ge-a11y-grid')).toBeNull();
+
+    overlay.dispose();
+  });
 });

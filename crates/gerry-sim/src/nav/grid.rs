@@ -93,6 +93,8 @@ pub struct NavGrid {
     pub grid_hash: u64,
     pub unreachable_snaps: u32,
     pub dirty_sector_mask: [u64; 4],
+    pub has_static_weights: bool,
+    pub has_weighted_stamps: bool,
 }
 
 impl NavGrid {
@@ -108,6 +110,8 @@ impl NavGrid {
         self.ground_axes = [0, 2];
         self.unreachable_snaps = 0;
         self.dirty_sector_mask = [u64::MAX; 4];
+        self.has_static_weights = false;
+        self.has_weighted_stamps = false;
         self.enforce_border_walls();
         self.recompute_hash();
     }
@@ -130,6 +134,8 @@ impl NavGrid {
         self.enforce_border_walls();
         self.scene_epoch_seen = u32::MAX;
         self.dirty_sector_mask = [u64::MAX; 4];
+        self.has_static_weights = false;
+        self.has_weighted_stamps = false;
         self.recompute_hash();
         true
     }
@@ -251,6 +257,14 @@ impl NavGrid {
     pub fn rebuild_effective_cost(&mut self) {
         self.enforce_border_walls();
         let count = self.cell_count();
+        self.has_static_weights = self.static_cost[..count]
+            .iter()
+            .any(|&v| v > 1 && v != NAV_WALL);
+        self.has_weighted_stamps = self.has_static_weights
+            || self
+                .stamps
+                .iter()
+                .any(|s| s.active && s.cost > 1 && s.cost != NAV_WALL);
         self.cost[..count].copy_from_slice(&self.static_cost[..count]);
 
         let w = self.desc.w as usize;
@@ -454,6 +468,11 @@ impl NavGrid {
         let new_rect = self.stamp_interior_rect(&new_stamp);
         self.stamps[idx] = new_stamp;
         self.stamp_epoch = self.stamp_epoch.wrapping_add(1);
+        self.has_weighted_stamps = self.has_static_weights
+            || self
+                .stamps
+                .iter()
+                .any(|s| s.active && s.cost > 1 && s.cost != NAV_WALL);
 
         let prev_hash = self.grid_hash;
         let mut changed = false;
@@ -484,6 +503,11 @@ impl NavGrid {
             return false;
         }
         self.stamp_epoch = self.stamp_epoch.wrapping_add(1);
+        self.has_weighted_stamps = self.has_static_weights
+            || self
+                .stamps
+                .iter()
+                .any(|s| s.active && s.cost > 1 && s.cost != NAV_WALL);
         let prev_hash = self.grid_hash;
         let mut changed = false;
         for &(x0, z0, x1, z1) in &rects[..rect_cnt] {

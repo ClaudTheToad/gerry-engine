@@ -1,30 +1,49 @@
 {
   "schemaVersion": 1,
-  "engine": "0.2.0",
-  "tag": "v0.2.0",
+  "engine": "0.4.0",
+  "tag": "v0.4.0",
   "repo": "alexandrecoutu82-source/gerry-engine",
   "signerWorkflow": "alexandrecoutu82-source/gerry-engine/.github/workflows/release.yml",
-  "abiVersion": "0x00020000",
-  "dspAbiVersion": "0x00020000",
+  "abiVersion": "0x00030000",
+  "dspAbiVersion": "0x00030000",
   "attestationBundle": "attestation.sigstore.json",
   "files": [
     {
       "role": "sim-simd128",
       "name": "gerry_sim_simd128.wasm",
-      "sha256": null,
-      "bytes": 0
+      "sha256": "62f00dd10c36d88495e70e8273367a9ca70971e84221da4871f0bdddd0500427",
+      "bytes": 2259920
     },
     {
       "role": "sim-relaxed",
       "name": "gerry_sim_relaxed.wasm",
-      "sha256": null,
-      "bytes": 0
+      "sha256": "b3b483816c7e99700f081f7927a47f3cf2c0e031e4eded8116f52f9a2ac9cf6a",
+      "bytes": 2266574
+    },
+    {
+      "role": "sim-2d-simd128",
+      "name": "gerry_sim_2d_simd128.wasm",
+      "sha256": "d8c48544ca9bf5f82e51b912d0e000786bc48c8606604f24ff8ce2daa43cb7c7",
+      "bytes": 1685648
+    },
+    {
+      "role": "sim-2d-relaxed",
+      "name": "gerry_sim_2d_relaxed.wasm",
+      "sha256": "1fc7fb68d7e63244e1065f071b9f40fe0931d3235e308b7790893e3dfa340ee2",
+      "bytes": 1692331
     },
     {
       "role": "audio-dsp",
       "name": "gerry_audio_dsp.wasm",
-      "sha256": null,
-      "bytes": 0
+      "sha256": "e5a877cfa62de4fe417274e87c9c795458ef27b028d39dcf88e4646ea50231a8",
+      "bytes": 90018
+    },
+    {
+      "role": "audio-dsp-lite",
+      "name": "gerry_audio_dsp.lite.wasm",
+      "sha256": "8f1063c7a58492cdbb6607fdb4cb499095b6ee614b8c77bd4df1c0831d8a125a",
+      "bytes": 70218,
+      "optional": true
     }
   ]
 }

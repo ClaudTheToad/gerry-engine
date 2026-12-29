@@ -38,8 +38,11 @@ import {
   buildProceduralCollisionGlb,
 } from './gltf/synth-fixtures.mjs';
 import { cookVat, inspectVatFile } from './vat/bake.mjs';
+import { cookMeshFile, parseLodRatiosOption } from './gltf/cook-mesh.mjs';
 import { evaluateVatAnimationClips } from './vat/eval.mjs';
 import { decodeF16 } from './vat/f16.mjs';
+import { cookSceneBundleFile } from './bundle/cook-bundle.mjs';
+import { GSCNB_ALIGNMENT, GSCNB_SCHEMA, unpackSceneBundle } from './bundle/scene-bundle.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -65,9 +68,11 @@ Usage:
   node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2> [--root <dir>]
   node tools/asset-cooker/cli.mjs --cook-ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s] [--colorspace srgb|linear] [--normal-map] [--root <dir>]
   node tools/asset-cooker/cli.mjs --cook-gltf <in.glb> <out.glb> [--root <dir>]
+  node tools/asset-cooker/cli.mjs --cook-mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--check] [--root <dir>]
   node tools/asset-cooker/cli.mjs --cook-collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--ppm <n>] [--ldtk-map <spec>] [--materials <path>] [--collision-layer <name>] [--check] [--root <dir>]
   node tools/asset-cooker/cli.mjs --cook-vat <in.glb> <outDir>/<name> --clips <spec> [--fps <n|clip=n>] [--max-verts <n>] [--budget desktop|mobile] [--normals oct8|none] [--precision f16|f32] [--supercompression zstd|none] [--root-motion strip-xz|strip-xyz|keep] [--event <clip:name@phase>] [--lod-mesh <lod1.glb>] [--emit-rust <path>] [--force-loop] [--json-only] [--check] [--root <dir>]
-  node tools/asset-cooker/cli.mjs --inspect-vat <name.vat.json> [--root <dir>]`);
+  node tools/asset-cooker/cli.mjs --inspect-vat <name.vat.json> [--root <dir>]
+  node tools/asset-cooker/cli.mjs --cook-bundle <scene.gscene.json> --out <out.gscnb> [--check] [--root <dir>]`);
 }
 
 function normalizeForComparison(filePath) {
@@ -477,17 +482,105 @@ async function runVatSelfTest(tmpDir) {
   };
 }
 
+async function runBundleSelfTest(tmpDir) {
+  const bundleDir = join(tmpDir, 'bundle-selftest');
+  const meshDir = join(bundleDir, 'assets');
+  mkdirSync(meshDir, { recursive: true });
+
+  // Odd-length & Float32/Uint32 binary buffers verify 16-byte alignment padding
+  const f32Payload = new Float32Array([1.5, -2.25, 3.75, 4.125]);
+  const f32File = join(meshDir, 'weights.bin');
+  writeFileSync(f32File, new Uint8Array(f32Payload.buffer));
+
+  const glbStub = join(meshDir, 'props.glb');
+  writeFileSync(glbStub, new Uint8Array([0x67, 0x6c, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0x0d]));
+
+  const gcolStub = join(meshDir, 'arena.gcol');
+  writeFileSync(gcolStub, new Uint8Array([0x47, 0x43, 0x4f, 0x4c, 0x01, 0x00, 0x00, 0x00]));
+
+  const scenePath = join(bundleDir, 'scene.gscene.json');
+  writeFileSync(
+    scenePath,
+    JSON.stringify({
+      schema: 'gerry.scene/1',
+      dim: 3,
+      collision: { gcol: './assets/arena.gcol' },
+      staticChunks: [{ id: 'c0', url: '/assets/props.glb#ChunkFloor' }],
+      assets: {
+        shapes: {
+          crateA: { mesh: 'assets/props.glb#CrateA' },
+          crateB: { mesh: '/assets/props.glb#CrateB' },
+          weights: { mesh: 'assets/weights.bin' },
+        },
+      },
+    }),
+  );
+
+  const outBundlePath = join(bundleDir, 'scene.gscnb');
+  const cooked = cookSceneBundleFile(scenePath, outBundlePath, { rootDir: bundleDir });
+  const rawBuf = readFileSync(outBundlePath);
+  const unpacked = unpackSceneBundle(rawBuf);
+
+  if (unpacked.schema !== GSCNB_SCHEMA) {
+    throw new Error(`Bundle self-test schema mismatch: ${unpacked.schema}`);
+  }
+  if (unpacked.entries.length !== 4) {
+    throw new Error(`Bundle self-test expected 4 deduplicated entries, got ${unpacked.entries.length}`);
+  }
+  for (const entry of unpacked.entries) {
+    if ((entry.dataOffset % GSCNB_ALIGNMENT) !== 0) {
+      throw new Error(`Bundle self-test alignment failure on ${entry.path}: ${entry.dataOffset}`);
+    }
+  }
+  const f32View = unpacked.getFloat32View('assets/weights.bin');
+  if (f32View.length !== 4 || f32View[0] !== 1.5 || f32View[3] !== 4.125) {
+    throw new Error('Bundle self-test Float32Array zero-copy slice mismatch.');
+  }
+
+  // Verify path traversal escaping --root is rejected cleanly
+  const badScenePath = join(bundleDir, 'bad-traversal.gscene.json');
+  writeFileSync(
+    badScenePath,
+    JSON.stringify({
+      schema: 'gerry.scene/1',
+      collision: { gcol: '../../outside.gcol' },
+    }),
+  );
+  let rejectedTraversal = false;
+  try {
+    cookSceneBundleFile(badScenePath, join(bundleDir, 'bad.gscnb'), { rootDir: bundleDir });
+  } catch (err) {
+    if (/traversal|outside root/i.test(err instanceof Error ? err.message : String(err))) {
+      rejectedTraversal = true;
+    }
+  }
+  if (!rejectedTraversal) {
+    throw new Error('Bundle self-test failed to reject path traversal outside --root.');
+  }
+
+  return {
+    status: 'ok',
+    schema: cooked.schema,
+    entryCount: cooked.entryCount,
+    deduplicatedRefs: cooked.deduplicatedRefs,
+    totalBytes: cooked.totalBytes,
+    fnv1a64Hex: cooked.fnv1a64Hex,
+  };
+}
+
 export async function runMeshoptSelfTest() {
   const meshopt = await runMeshoptCheck();
   const tmpDir = mkdtempSync(join(tmpdir(), 'gerry-cooker-selftest-'));
   try {
     const gcol = await runGcolSelfTest(tmpDir);
     const vat = await runVatSelfTest(tmpDir);
+    const bundle = await runBundleSelfTest(tmpDir);
     const summary = {
       status: 'ok',
       ...meshopt,
       gcol,
       vat,
+      bundle,
     };
     console.log(JSON.stringify(summary, null, 2));
     return summary;
@@ -614,6 +707,9 @@ export function parseCliArgs(argv) {
 
   let usedGcolFlags = false;
   let usedVatFlags = false;
+  let usedMeshFlags = false;
+  let lods;
+  let out;
 
   const setCommand = (next) => {
     if (command !== null && command !== next) {
@@ -675,12 +771,18 @@ export function parseCliArgs(argv) {
       setCommand('cook-ktx2');
     } else if (arg === '--cook-gltf') {
       setCommand('cook-gltf');
+    } else if (arg === '--cook-mesh') {
+      setCommand('cook-mesh');
     } else if (arg === '--cook-collision') {
       setCommand('cook-collision');
     } else if (arg === '--cook-vat') {
       setCommand('cook-vat');
     } else if (arg === '--inspect-vat') {
       setCommand('inspect-vat');
+    } else if (arg === '--cook-bundle') {
+      setCommand('cook-bundle');
+    } else if (flagName === '--out') {
+      out = setUnique(out, readOptValue('--out', inlineVal), '--out');
     } else if (flagName === '--mode') {
       const val = inlineVal !== undefined ? inlineVal : argv[++i];
       if (!val || val.startsWith('-')) {
@@ -804,6 +906,9 @@ export function parseCliArgs(argv) {
     } else if (flagName === '--emit-rust') {
       usedVatFlags = true;
       emitRust = setUnique(emitRust, readOptValue('--emit-rust', inlineVal), '--emit-rust');
+    } else if (flagName === '--lods') {
+      usedMeshFlags = true;
+      lods = setUnique(lods, readOptValue('--lods', inlineVal), '--lods');
     } else if (arg === '--force-loop') {
       usedVatFlags = true;
       forceLoop = true;
@@ -822,8 +927,12 @@ export function parseCliArgs(argv) {
     command !== 'cook-collision' &&
     command !== 'cook-vat' &&
     command !== 'inspect-vat' &&
+    command !== 'cook-mesh' &&
+    command !== 'cook-bundle' &&
     !usedGcolFlags &&
     !usedVatFlags &&
+    !usedMeshFlags &&
+    out === undefined &&
     !check
   ) {
     return { command, positionals, mode, colorspace, normalMap, root };
@@ -856,6 +965,8 @@ export function parseCliArgs(argv) {
     emitRust,
     forceLoop,
     jsonOnly,
+    lods,
+    out,
   };
 }
 
@@ -980,6 +1091,28 @@ export async function inspectVatCli(vatJsonRaw, options = {}) {
   return inspectVatFile(vatPath);
 }
 
+export async function cookMeshCli(inFileRaw, outFileRaw, options = {}) {
+  const inPath = validateSafePathArg('input GLB', inFileRaw, true, options.root);
+  const outPath = validateSafePathArg('output GLB', outFileRaw, false, options.root);
+  assertDistinctInOutPaths(inPath, outPath);
+  const lods = parseLodRatiosOption(options.lods);
+  return cookMeshFile(inPath, outPath, {
+    lods,
+    check: Boolean(options.check),
+  });
+}
+
+export async function cookBundleCli(inFileRaw, outFileRaw, options = {}) {
+  const inPath = validateSafePathArg('scene manifest', inFileRaw, true, options.root);
+  const outPath = validateSafePathArg('output .gscnb', outFileRaw, false, undefined);
+  assertDistinctInOutPaths(inPath, outPath);
+  const rootDir = options.root ? resolve(options.root) : dirname(inPath);
+  return cookSceneBundleFile(inPath, outPath, {
+    rootDir,
+    checkOnly: Boolean(options.check),
+  });
+}
+
 function assertNoOtherFlags(parsed, allowed) {
   const flags = {
     mode: parsed.mode !== undefined,
@@ -1006,6 +1139,8 @@ function assertNoOtherFlags(parsed, allowed) {
     emitRust: parsed.emitRust !== undefined,
     forceLoop: Boolean(parsed.forceLoop),
     jsonOnly: Boolean(parsed.jsonOnly),
+    lods: parsed.lods !== undefined,
+    out: parsed.out !== undefined,
   };
   for (const [k, isSet] of Object.entries(flags)) {
     if (isSet && !allowed.has(k)) {
@@ -1059,6 +1194,13 @@ export async function main(argv = process.argv.slice(2)) {
       cookGltfExternal(parsed.positionals[0], parsed.positionals[1], {
         root: parsed.root,
       });
+    } else if (parsed.command === 'cook-mesh') {
+      if (parsed.positionals.length !== 2) {
+        throw new Error('--cook-mesh expects exactly <in.glb> <out.glb>.');
+      }
+      assertNoOtherFlags(parsed, new Set(['lods', 'check', 'root']));
+      const summary = await cookMeshCli(parsed.positionals[0], parsed.positionals[1], parsed);
+      console.log(JSON.stringify(summary, null, 2));
     } else if (parsed.command === 'cook-collision') {
       if (parsed.positionals.length !== 2) {
         throw new Error('--cook-collision expects exactly <in.glb|in.tmj|in.ldtk> <out.gcol>.');
@@ -1101,6 +1243,23 @@ export async function main(argv = process.argv.slice(2)) {
       }
       assertNoOtherFlags(parsed, new Set(['root']));
       const summary = await inspectVatCli(parsed.positionals[0], parsed);
+      console.log(JSON.stringify(summary, null, 2));
+    } else if (parsed.command === 'cook-bundle') {
+      assertNoOtherFlags(parsed, new Set(['out', 'root', 'check']));
+      let inSceneRaw;
+      let outBundleRaw;
+      if (parsed.positionals.length === 1 && parsed.out) {
+        inSceneRaw = parsed.positionals[0];
+        outBundleRaw = parsed.out;
+      } else if (parsed.positionals.length === 2 && !parsed.out) {
+        inSceneRaw = parsed.positionals[0];
+        outBundleRaw = parsed.positionals[1];
+      } else {
+        throw new Error(
+          '--cook-bundle expects <scene.gscene.json> --out <out.gscnb> (or <scene.gscene.json> <out.gscnb>).',
+        );
+      }
+      const summary = await cookBundleCli(inSceneRaw, outBundleRaw, parsed);
       console.log(JSON.stringify(summary, null, 2));
     } else {
       throw new Error('Missing command flag. Run with --help for usage.');

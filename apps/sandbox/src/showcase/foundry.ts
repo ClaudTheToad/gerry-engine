@@ -1,11 +1,6 @@
-import { InputAction } from '@gerry-engine/abi';
-import {
-  type EngineBootstrapHandle,
-  type ParsedEngineUrlFlags,
-  bootstrapEngine,
-} from '@gerry-engine/runtime';
-import { createFoundryHost } from './foundry-host';
-import { attachFoundryShowcaseUi, type FoundryUiController } from './foundry-ui';
+import { createGame, type GameHandle } from '@gerry-engine/gameplay';
+import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime';
+import type { FoundryUiController } from './foundry-ui';
 
 export interface StartFoundryShowcaseOptions {
   readonly canvas: HTMLCanvasElement;
@@ -26,67 +21,56 @@ function resolveAssetsBaseUrl(wasmBaseUrl: string): string {
 
 export async function startFoundryShowcase(
   opts: StartFoundryShowcaseOptions,
-): Promise<EngineBootstrapHandle> {
+): Promise<GameHandle> {
   const params = new URLSearchParams(window.location.search);
   const tourParam = params.get('tour');
-  const initialTour = tourParam !== '0' && tourParam !== 'false';
+  const probeParam = params.get('probe');
+  const bundleParam = params.get('bundle');
+  const initialTour =
+    tourParam !== null
+      ? tourParam !== '0' && tourParam !== 'false'
+      : opts.flags.mode !== 'slice';
+  const probeEnabled = probeParam === '1' || probeParam === 'true';
+  const bundleMode = bundleParam === '1' || bundleParam === 'true';
   const mobilePreset = opts.flags.quality === 'mobile-balanced';
   const assetsBaseUrl = resolveAssetsBaseUrl(opts.wasmBaseUrl);
 
   let uiController: FoundryUiController | null = null;
-  let handleRef: EngineBootstrapHandle | null = null;
 
-  const handle = await bootstrapEngine({
+  const handle = await createGame({
     canvas: opts.canvas,
     uiMount: opts.uiMount,
     wasmBaseUrl: opts.wasmBaseUrl,
-    forceWebGL: opts.flags.forceWebGL,
-    forceModeB: opts.flags.forceModeB,
-    forceSimd128: opts.flags.forceSimd128,
+    probe: probeEnabled,
+    inspector: opts.flags.inspector,
     quality: opts.flags.quality,
-    enablePostProcessing: !opts.flags.disablePostProcessing,
-    enableHud: !opts.flags.disableHud,
-    sceneUrl: `${assetsBaseUrl}/foundry-breach.gcol`,
+    aiQuality: opts.flags.aiQuality,
+    seed: opts.flags.seed ?? undefined,
+    tour: initialTour,
+    sceneUrl: `${assetsBaseUrl}/${bundleMode ? 'foundry-breach.gscnb' : 'foundry-breach.gscene.json'}`,
     skipDefaultStaticArchitectureMesh: true,
-    useConfiguredInit: true,
     autoLockOnCanvasClick: !initialTour,
-    collisionDebug: opts.flags.debug === 'collision',
-    navDebug: opts.flags.navdebug || opts.flags.nav,
-    workerFactory: () =>
+    game: () => import('./foundry.game'),
+    worker: () =>
       new Worker(new URL('./foundry.worker.ts', import.meta.url), {
         type: 'module',
       }),
-    gameHost: createFoundryHost({
-      assetsBaseUrl,
-      quality: opts.flags.quality,
-      initialTour,
-      mobilePreset,
-      seed: opts.flags.seed ?? undefined,
-    }),
     onUiState: (slots) => {
       uiController?.syncFromUiState(slots);
     },
     onRuntimeError: opts.onRuntimeError,
   });
 
-  handleRef = handle;
-  uiController = attachFoundryShowcaseUi({
+  uiController = (await import('./foundry-ui')).attachFoundryShowcaseUi({
     uiMount: opts.uiMount,
     handle,
     flags: opts.flags,
     initialTour,
     mobilePreset,
+    bundleMode,
+    inspectorMode: opts.flags.inspector,
   });
-  uiController.syncFromUiState(handle.game.readUiState());
-
-  // If `?tour=0` was requested while running in Mode A worker (which defaults to tour=true), pulse Ability1 once
-  if (!initialTour && handle.hostMode === 'worker-sab') {
-    const tUs = Math.round(performance.now() * 1000);
-    handle.inputTransport.pressAction(InputAction.Ability1, tUs);
-    window.setTimeout(() => {
-      handle.inputTransport.releaseAction(InputAction.Ability1, Math.round(performance.now() * 1000));
-    }, 50);
-  }
+  uiController.syncFromUiState(handle.readUiState());
 
   const origDispose = handle.dispose.bind(handle);
   return {
@@ -95,7 +79,6 @@ export async function startFoundryShowcase(
       uiController?.dispose();
       uiController = null;
       await origDispose();
-      if (handleRef === handle) handleRef = null;
     },
   };
 }

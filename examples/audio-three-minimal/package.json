@@ -1,15 +1,15 @@
 {
   "name": "gerry-audio-three-minimal",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build"
   },
   "dependencies": {
-    "@gerry-engine/audio": "^0.2.0",
-    "@gerry-engine/audio-three": "^0.2.0",
+    "@gerry-engine/audio": "^0.4.0",
+    "@gerry-engine/audio-three": "^0.4.0",
     "three": ">=0.170.0"
   },
   "devDependencies": {

@@ -453,14 +453,15 @@ export class CspSafeKTX2Loader extends THREE.Loader {
     };
 
     if (maybeWebGpu.isWebGPURenderer === true && typeof maybeWebGpu.hasFeature === 'function') {
+      const hasBc = maybeWebGpu.hasFeature('texture-compression-bc');
       this.workerConfig = {
         astcSupported: maybeWebGpu.hasFeature('texture-compression-astc'),
         astcHDRSupported: false,
-        etc1Supported: maybeWebGpu.hasFeature('texture-compression-etc1'),
+        etc1Supported: false,
         etc2Supported: maybeWebGpu.hasFeature('texture-compression-etc2'),
-        dxtSupported: maybeWebGpu.hasFeature('texture-compression-s3tc'),
-        bptcSupported: maybeWebGpu.hasFeature('texture-compression-bc'),
-        pvrtcSupported: maybeWebGpu.hasFeature('texture-compression-pvrtc'),
+        dxtSupported: hasBc,
+        bptcSupported: hasBc,
+        pvrtcSupported: false,
       };
     } else if (maybeWebGpu.extensions) {
       const ext = maybeWebGpu.extensions;
@@ -961,6 +962,42 @@ function disposeGltfSceneResources(gltf: GLTF): void {
 }
 
 /**
+ * Traverses a Three.js scene/object hierarchy and rebinds any material texture slots
+ * pointing to `evictedTexture` back to `fallbackTexture` (marks `material.needsUpdate = true`).
+ */
+export function rebindEvictedTextureInObject(
+  root: THREE.Object3D,
+  evictedTexture: THREE.Texture,
+  fallbackTexture: THREE.Texture,
+): number {
+  let reboundSlots = 0;
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    const mats = Array.isArray(mesh.material)
+      ? mesh.material
+      : mesh.material
+        ? [mesh.material]
+        : [];
+    for (const m of mats) {
+      if (!m) continue;
+      const rec = m as unknown as Record<string, unknown>;
+      let updated = false;
+      for (const slot of MATERIAL_TEXTURE_SLOTS) {
+        if (rec[slot] === evictedTexture) {
+          rec[slot] = fallbackTexture;
+          updated = true;
+          reboundSlots += 1;
+        }
+      }
+      if (updated) {
+        m.needsUpdate = true;
+      }
+    }
+  });
+  return reboundSlots;
+}
+
+/**
  * SOTA KTX2 (Basis UASTC+Zstd / ETC1S -> BC7 / ASTC / ETC2 worker pool) + glTF (`EXT_meshopt_compression`)
  * progressive asset streamer with resident `64x64` mip-tail fallback and deterministic LRU VRAM eviction.
  */
@@ -969,6 +1006,11 @@ export class AssetStreamer {
   private readonly maxConcurrentLoads: number;
   private readonly defaultTranscoderPath: string;
   private readonly onEvict?: (record: StreamedTextureRecord) => void;
+  private readonly evictionListeners = new Set<(record: StreamedTextureRecord) => void>();
+  private readonly trackedBindings = new Map<
+    THREE.Texture,
+    Set<{ material: object; slot: string }>
+  >();
   private baseEngineVramBytes = 0;
   private residentVramBytes = 0;
   private accessTick = 0;
@@ -1138,6 +1180,55 @@ export class AssetStreamer {
     return record;
   }
 
+  /** Registers an additional eviction listener (returns unsubscribe callback). */
+  public addEvictionListener(listener: (record: StreamedTextureRecord) => void): () => void {
+    this.evictionListeners.add(listener);
+    return () => {
+      this.evictionListeners.delete(listener);
+    };
+  }
+
+  /** Associates a streamed texture with `(material, slot)` so LRU eviction auto-rebinds it to `fallbackMipTail`. */
+  public bindTextureSlot(texture: THREE.Texture, material: object, slot: string): void {
+    let bindings = this.trackedBindings.get(texture);
+    if (!bindings) {
+      bindings = new Set();
+      this.trackedBindings.set(texture, bindings);
+    }
+    bindings.add({ material, slot });
+  }
+
+  /** Tracks all standard PBR texture slots on a material/mesh hierarchy for automatic eviction fallback rebinding. */
+  public trackMaterialSlots(materialOrObject: THREE.Material | THREE.Object3D): number {
+    let tracked = 0;
+    const attachMaterial = (mat: THREE.Material): void => {
+      const rec = mat as unknown as Record<string, unknown>;
+      for (const slot of MATERIAL_TEXTURE_SLOTS) {
+        const val = rec[slot];
+        if (val && (val as THREE.Texture).isTexture) {
+          this.bindTextureSlot(val as THREE.Texture, mat, slot);
+          tracked += 1;
+        }
+      }
+    };
+    if ((materialOrObject as THREE.Material).isMaterial) {
+      attachMaterial(materialOrObject as THREE.Material);
+    } else if ((materialOrObject as THREE.Object3D).isObject3D) {
+      (materialOrObject as THREE.Object3D).traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        const mats = Array.isArray(mesh.material)
+          ? mesh.material
+          : mesh.material
+            ? [mesh.material]
+            : [];
+        for (const m of mats) {
+          if (m) attachMaterial(m);
+        }
+      });
+    }
+    return tracked;
+  }
+
   /** Marks a cached texture as recently used (`O(1)` tick bump) and returns it, or fallback mip-tail. */
   public touchOrFallback(key: string): THREE.Texture {
     const rec = this.cache.get(key);
@@ -1167,7 +1258,23 @@ export class AssetStreamer {
       }
       this.cache.delete(victim.key);
       this.residentVramBytes = Math.max(0, this.residentVramBytes - victim.vramBytes);
+      const boundSlots = this.trackedBindings.get(victim.texture);
+      if (boundSlots) {
+        for (const binding of boundSlots) {
+          const matRec = binding.material as Record<string, unknown>;
+          if (matRec[binding.slot] === victim.texture) {
+            matRec[binding.slot] = this.fallbackMipTail;
+            if ('needsUpdate' in matRec) {
+              matRec.needsUpdate = true;
+            }
+          }
+        }
+        this.trackedBindings.delete(victim.texture);
+      }
       this.onEvict?.(victim);
+      for (const listener of this.evictionListeners) {
+        listener(victim);
+      }
       victim.texture.dispose();
       evictedCount += 1;
     }
@@ -1448,6 +1555,8 @@ export class AssetStreamer {
       rec.texture.dispose();
     }
     this.cache.clear();
+    this.trackedBindings.clear();
+    this.evictionListeners.clear();
     this.residentVramBytes = 0;
     this.baseEngineVramBytes = 0;
 

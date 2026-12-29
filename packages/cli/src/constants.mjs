@@ -20,8 +20,19 @@ export const EXIT_ERROR = 1;
 export const EXIT_INTEGRITY_MISMATCH = 2;
 export const EXIT_OFFLINE = 3;
 
-export const EXPECTED_ABI_VERSION = 0x00020000;
-export const EXPECTED_ABI_VERSION_MAJOR = 2;
+export const EXPECTED_ABI_VERSION = 0x00030000;
+export const EXPECTED_ABI_VERSION_MAJOR = 3;
+
+export const MODE_A_ENTRY_MAX_BYTES = 163_840;
+
+export const SIM_WASM_ROLES = new Set([
+  'sim-simd128',
+  'sim-relaxed',
+  'sim-2d-simd128',
+  'sim-2d-relaxed',
+]);
+export const RELAXED_SIMD_ROLES = new Set(['sim-relaxed', 'sim-2d-relaxed']);
+export const AUDIO_DSP_WASM_ROLES = new Set(['audio-dsp', 'audio-dsp-lite']);
 
 export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 export const SEMVER_RE = /^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?$/;

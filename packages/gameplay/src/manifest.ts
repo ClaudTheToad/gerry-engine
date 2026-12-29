@@ -3,11 +3,12 @@ import {
   GAME_NONE_ENTITY,
   GAME_UI_SLOTS,
 } from '@gerry-engine/abi';
-import { MIN_USER_ASSET_ID } from '@gerry-engine/audio-host';
 import {
   CUSTOM_ACTION_MIN_BIT,
   type KeybindRegistry,
 } from '@gerry-engine/platform-input';
+
+const MIN_USER_ASSET_ID = 8;
 import type {
   ActionId,
   BehaviorFactory,
@@ -123,7 +124,7 @@ export function resolveManifestTables(
     let nextFallbackBit = CUSTOM_ACTION_MIN_BIT;
     for (const [key, spec] of Object.entries(manifest.actions)) {
       if (keybinds) {
-        actionIds[key] = keybinds.registerAction(key, spec.keys ?? []) as ActionId;
+        actionIds[key] = keybinds.registerAction(key, spec) as ActionId;
       } else {
         if (nextFallbackBit > 63) {
           throw new RangeError('Exhausted custom action bits (22..63)');

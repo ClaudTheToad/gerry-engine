@@ -19,6 +19,7 @@ pub mod collision;
 pub mod game;
 pub mod input;
 pub mod nav;
+pub mod physics_query;
 pub mod render;
 pub mod slice_state;
 
@@ -28,14 +29,15 @@ pub use collision::*;
 pub use game::*;
 pub use input::*;
 pub use nav::*;
+pub use physics_query::*;
 pub use render::*;
 pub use slice_state::*;
 
-/// Unified Gerry Engine Simulation ABI major version (`v0.2` => `2`).
-pub const GERRY_ABI_VERSION_MAJOR: u32 = 2;
-/// Unified Gerry Engine Simulation ABI minor version (`v0.2.0` => `0`).
+/// Unified Gerry Engine Simulation ABI major version (`v0.3` => `3`).
+pub const GERRY_ABI_VERSION_MAJOR: u32 = 3;
+/// Unified Gerry Engine Simulation ABI minor version (`v0.3.0` => `0`).
 pub const GERRY_ABI_VERSION_MINOR: u32 = 0;
-/// Packed unified Gerry Engine ABI version `(major << 16) | minor` (`0x0002_0000`).
+/// Packed unified Gerry Engine ABI version `(major << 16) | minor` (`0x0003_0000`).
 pub const GERRY_ABI_VERSION: u32 = (GERRY_ABI_VERSION_MAJOR << 16) | GERRY_ABI_VERSION_MINOR;
 
 // Feature table IDs exposed by `sim_feature_table_ptr()` / `sim_feature_table_len()`.
@@ -49,6 +51,10 @@ pub const FEATURE_HERO: u32 = 6;
 pub const FEATURE_AI: u32 = 7;
 /// AI/nav debug-draw primitive ring (`DebugDrawBuffer`, version `AI_ABI_VERSION`).
 pub const FEATURE_DEBUG_DRAW: u32 = 8;
+/// Batched & single-shot physics query buffer (`PhysicsQueryBuffer`, version `GERRY_ABI_VERSION`).
+pub const FEATURE_PHYSICS_QUERY: u32 = 9;
+/// Topological parent-child transform hierarchy feature (`TransformHierarchy`).
+pub const FEATURE_HIERARCHY: u32 = 10;
 
 /// Maximum number of entries in `gerry-sim`'s static feature table.
 pub const SIM_FEATURE_TABLE_MAX_ENTRIES: usize = 16;

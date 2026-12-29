@@ -9,6 +9,7 @@ import {
   AUDIO_SPSC_MAGIC,
   AUDIO_SPSC_TOTAL_BYTES,
   AUDIO_SPSC_U32_INDEX,
+  AUDIO_TRANSFER_BATCH_BYTE_OFFSETS,
   AUDIO_TRANSFER_BATCH_CAPACITY,
   AUDIO_TRANSFER_BATCH_TOTAL_BYTES,
   AUDIO_TRANSFER_POOL_BUFFERS,
@@ -62,7 +63,7 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
     dspModule = await compileAudioDspModule(wasmBytes);
   });
 
-  it('verifies zero-glue #![no_std] Wasm module (0 imports, fixed 64 MiB, ABI v2) & zero-alloc worklet kernel', () => {
+  it('verifies zero-glue #![no_std] Wasm module (0 imports, fixed 64 MiB, ABI v3) & zero-alloc worklet kernel', () => {
     expect(WebAssembly.Module.imports(dspModule)).toEqual([]);
     const exportNames = WebAssembly.Module.exports(dspModule).map((e) => e.name);
     expect(exportNames).toEqual(
@@ -96,7 +97,7 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
     expect(exp.dsp_user_slab_offset() % 64).toBe(0);
   });
 
-  it('achieves bit-exact waveform parity between Mode A (65,920B SAB SPSC) and Mode B (4x4,160B Transferable Pool) + wrap-around safety', async () => {
+  it('achieves bit-exact waveform parity between Mode A (66,048B SAB SPSC) and Mode B (4x4,224B Transferable Pool) + wrap-around safety', async () => {
     const enc = new AudioPacketScratchEncoder();
 
     // --- Mode A: SharedArrayBuffer SPSC Ring Buffer (including >2048 slot wrap-around test) ---
@@ -748,7 +749,7 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
         gain: 1.0,
         fadeSamples: 16,
       });
-      playU32.set(playWords, 16);
+      playU32.set(playWords, AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packets >>> 2);
       kernel.handleControlMessage(playBuf);
 
       const outL = new Float32Array(128);

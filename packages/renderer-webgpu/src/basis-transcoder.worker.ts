@@ -19,7 +19,7 @@ import basisFactoryImport, {
   type BasisRuntime,
 } from 'three/addons/libs/basis/basis_transcoder.js';
 
-interface BasisWorkerConfig {
+export interface BasisWorkerConfig {
   astcSupported?: boolean;
   astcHDRSupported?: boolean;
   etc1Supported?: boolean;
@@ -48,13 +48,13 @@ interface BasisWorkerScopeLike {
 
 const workerScope = globalThis as unknown as BasisWorkerScopeLike;
 
-const BasisFormat = {
+export const BasisFormat = {
   ETC1S: 0,
   UASTC: 1,
   UASTC_HDR: 2,
 } as const;
 
-const TranscoderFormat = {
+export const TranscoderFormat = {
   ETC1: 0,
   ETC2: 1,
   BC1: 2,
@@ -112,22 +112,13 @@ const FORMAT_OPTIONS: readonly FormatOption[] = [
     needsPowerOfTwo: false,
   },
   {
-    if: 'bptcSupported',
-    basisFormat: [BasisFormat.ETC1S, BasisFormat.UASTC],
-    transcoderFormat: [TranscoderFormat.BC7_M5, TranscoderFormat.BC7_M5],
-    engineFormat: [EngineFormat.RGBA_BPTC_Format, EngineFormat.RGBA_BPTC_Format],
-    engineType: [EngineType.UnsignedByteType],
-    priorityETC1S: 3,
-    priorityUASTC: 2,
-    needsPowerOfTwo: false,
-  },
-  {
+    // Prioritize 4 bpp BC1 ahead of 8 bpp BC7_M5 for opaque ETC1S (eliminates 2x WebGPU VRAM bloat)
     if: 'dxtSupported',
     basisFormat: [BasisFormat.ETC1S, BasisFormat.UASTC],
-    transcoderFormat: [TranscoderFormat.BC1, TranscoderFormat.BC3],
-    engineFormat: [EngineFormat.RGBA_S3TC_DXT1_Format, EngineFormat.RGBA_S3TC_DXT5_Format],
+    transcoderFormat: [TranscoderFormat.BC1],
+    engineFormat: [EngineFormat.RGBA_S3TC_DXT1_Format],
     engineType: [EngineType.UnsignedByteType],
-    priorityETC1S: 4,
+    priorityETC1S: 1,
     priorityUASTC: 5,
     needsPowerOfTwo: false,
   },
@@ -137,7 +128,7 @@ const FORMAT_OPTIONS: readonly FormatOption[] = [
     transcoderFormat: [TranscoderFormat.ETC1, TranscoderFormat.ETC2],
     engineFormat: [EngineFormat.RGB_ETC2_Format, EngineFormat.RGBA_ETC2_EAC_Format],
     engineType: [EngineType.UnsignedByteType],
-    priorityETC1S: 1,
+    priorityETC1S: 2,
     priorityUASTC: 3,
     needsPowerOfTwo: false,
   },
@@ -147,8 +138,29 @@ const FORMAT_OPTIONS: readonly FormatOption[] = [
     transcoderFormat: [TranscoderFormat.ETC1],
     engineFormat: [EngineFormat.RGB_ETC1_Format],
     engineType: [EngineType.UnsignedByteType],
-    priorityETC1S: 2,
+    priorityETC1S: 3,
     priorityUASTC: 4,
+    needsPowerOfTwo: false,
+  },
+  {
+    // Keep BC7_M5 highest desktop priority for UASTC and alpha-bearing textures
+    if: 'bptcSupported',
+    basisFormat: [BasisFormat.ETC1S, BasisFormat.UASTC],
+    transcoderFormat: [TranscoderFormat.BC7_M5, TranscoderFormat.BC7_M5],
+    engineFormat: [EngineFormat.RGBA_BPTC_Format, EngineFormat.RGBA_BPTC_Format],
+    engineType: [EngineType.UnsignedByteType],
+    priorityETC1S: 4,
+    priorityUASTC: 2,
+    needsPowerOfTwo: false,
+  },
+  {
+    if: 'dxtSupported',
+    basisFormat: [BasisFormat.ETC1S, BasisFormat.UASTC],
+    transcoderFormat: [TranscoderFormat.BC1, TranscoderFormat.BC3],
+    engineFormat: [EngineFormat.RGBA_S3TC_DXT1_Format, EngineFormat.RGBA_S3TC_DXT5_Format],
+    engineType: [EngineType.UnsignedByteType],
+    priorityETC1S: 5,
+    priorityUASTC: 6,
     needsPowerOfTwo: false,
   },
   {
@@ -157,8 +169,8 @@ const FORMAT_OPTIONS: readonly FormatOption[] = [
     transcoderFormat: [TranscoderFormat.PVRTC1_4_RGB, TranscoderFormat.PVRTC1_4_RGBA],
     engineFormat: [EngineFormat.RGB_PVRTC_4BPPV1_Format, EngineFormat.RGBA_PVRTC_4BPPV1_Format],
     engineType: [EngineType.UnsignedByteType],
-    priorityETC1S: 5,
-    priorityUASTC: 6,
+    priorityETC1S: 6,
+    priorityUASTC: 7,
     needsPowerOfTwo: true,
   },
   {
@@ -253,16 +265,17 @@ function initBasis(wasmBinary: ArrayBuffer): void {
   });
 }
 
-function getTranscoderFormat(
+export function selectBasisTranscodeTarget(
   basisFormat: number,
   width: number,
   height: number,
   hasAlpha: boolean,
+  overrideConfig: BasisWorkerConfig = config,
 ): { transcoderFormat: number; engineFormat: number; engineType: number } {
   const options = OPTIONS[basisFormat] ?? [];
   for (let i = 0; i < options.length; i++) {
     const opt = options[i]!;
-    if (opt.if && !config[opt.if]) continue;
+    if (opt.if && !overrideConfig[opt.if]) continue;
     if (!opt.basisFormat.includes(basisFormat)) continue;
     if (hasAlpha && opt.transcoderFormat.length < 2) continue;
     if (opt.needsPowerOfTwo && !(isPowerOfTwo(width) && isPowerOfTwo(height))) continue;
@@ -274,6 +287,15 @@ function getTranscoderFormat(
     };
   }
   throw new Error('THREE.KTX2Loader: Failed to identify transcoding target.');
+}
+
+function getTranscoderFormat(
+  basisFormat: number,
+  width: number,
+  height: number,
+  hasAlpha: boolean,
+): { transcoderFormat: number; engineFormat: number; engineType: number } {
+  return selectBasisTranscodeTarget(basisFormat, width, height, hasAlpha, config);
 }
 
 function transcodeKtx2(buffer: ArrayBuffer): {

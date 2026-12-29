@@ -71,6 +71,7 @@ export class TouchInputController {
 
   private readonly activeTriggerPointers = new Map<number, InputActionId>();
   private readonly triggerActionRefCount = new Uint8Array(64);
+  private readonly stickVisualListeners = new Set<(nx: number, ny: number, active: boolean) => void>();
 
   private attachedSurface: HTMLElement | null = null;
   private attachedWindow: Window | null = null;
@@ -101,7 +102,9 @@ export class TouchInputController {
     this.transport = options.transport;
     this.stickMaxRadiusPx = Math.max(16, options.stickMaxRadiusPx ?? 56);
     this.stickDeadzone = Math.max(0, Math.min(0.5, options.stickDeadzone ?? 0.08));
-    this.lookSensitivity = Math.max(0.1, Math.min(10, options.lookSensitivity ?? 1.35));
+    const initSens = options.lookSensitivity ?? 1.35;
+    this.lookSensitivity =
+      Number.isFinite(initSens) && initSens > 0 ? Math.max(0.05, Math.min(10, initSens)) : 1.35;
     this.invertY = Boolean(options.invertY);
     this.nowUs =
       options.nowUs ??
@@ -114,9 +117,33 @@ export class TouchInputController {
     return [this.stickAxisX, this.stickAxisY];
   }
 
+  public addStickVisualListener(
+    listener: (nx: number, ny: number, active: boolean) => void,
+  ): () => void {
+    this.stickVisualListeners.add(listener);
+    return () => {
+      this.stickVisualListeners.delete(listener);
+    };
+  }
+
+  private emitStickVisual(nx: number, ny: number, active: boolean): void {
+    this.onStickVisualChange?.(nx, ny, active);
+    for (const listener of this.stickVisualListeners) {
+      listener(nx, ny, active);
+    }
+  }
+
+  public getLookSensitivity(): number {
+    return this.lookSensitivity;
+  }
+
   public setLookSensitivity(sensitivity: number): void {
     if (!Number.isFinite(sensitivity) || sensitivity <= 0) return;
-    this.lookSensitivity = Math.max(0.1, Math.min(10, sensitivity));
+    this.lookSensitivity = Math.max(0.05, Math.min(10, sensitivity));
+  }
+
+  public getInvertY(): boolean {
+    return this.invertY;
   }
 
   public setInvertY(invert: boolean): void {
@@ -195,7 +222,7 @@ export class TouchInputController {
     this.stickAxisX = 0;
     this.stickAxisY = 0;
     this.transport.writeGamepadAxes(0, 0, 0, 0, 0, 0);
-    this.onStickVisualChange?.(0, 0, false);
+    this.emitStickVisual(0, 0, false);
   }
 
   /** Writes normalized stick axes `[-1, 1]` directly (for custom UI stick pads). */
@@ -211,7 +238,7 @@ export class TouchInputController {
     this.stickAxisX = filtered[0];
     this.stickAxisY = filtered[1];
     this.transport.writeGamepadAxes(filtered[0], filtered[1], 0, 0, 0, 0);
-    this.onStickVisualChange?.(filtered[0], filtered[1], Math.hypot(filtered[0], filtered[1]) > 0);
+    this.emitStickVisual(filtered[0], filtered[1], Math.hypot(filtered[0], filtered[1]) > 0);
   }
 
   private updateStickFromPoint(clientX: number, clientY: number): void {
@@ -230,7 +257,7 @@ export class TouchInputController {
     this.stickAxisX = filtered[0];
     this.stickAxisY = filtered[1];
     this.transport.writeGamepadAxes(filtered[0], filtered[1], 0, 0, 0, 0);
-    this.onStickVisualChange?.(clampedX, clampedY, true);
+    this.emitStickVisual(clampedX, clampedY, true);
   }
 
   /** Starts right-half drag-look tracking for `pointerId`. */
@@ -344,7 +371,7 @@ export class TouchInputController {
     pointerId = -1,
     timeStampMs?: number,
   ): void {
-    if (pointerId >= 0 && this.activeTriggerPointers.has(pointerId)) {
+    if (pointerId >= 0) {
       this.releaseTriggerPointer(pointerId, timeStampMs);
       return;
     }

@@ -422,15 +422,16 @@ mod tests {
     #[cfg(feature = "c-abi")]
     use gerry_abi::{
         pack_bus_and_flags, AudioAssetCommitPayload, AudioCommandPayload, AudioListenerRotPayload,
-        AudioParamPayload, AudioVoiceSpatialPayload, AUDIO_BUS_COMBAT, AUDIO_BUS_MASTER,
-        AUDIO_BUS_MUSIC, AUDIO_FMT_IMA_ADPCM, AUDIO_FMT_PCM_F32, AUDIO_FMT_PCM_I16,
-        AUDIO_OP_COMMIT_ASSET, AUDIO_OP_PLAY_VOICE, AUDIO_OP_SET_BUS_GAIN,
-        AUDIO_OP_SET_LISTENER_ROT, AUDIO_OP_SET_PARAM, AUDIO_OP_STOP_VOICE,
-        AUDIO_OP_UPDATE_VOICE_SPATIAL, AUDIO_PARAM_DIST_MAX_M, AUDIO_PARAM_DIST_MODEL,
-        AUDIO_PARAM_DIST_REF_M, AUDIO_PARAM_DIST_ROLLOFF, AUDIO_PARAM_DUCK_ATTACK_MS,
-        AUDIO_PARAM_DUCK_CARVE_DB, AUDIO_PARAM_DUCK_DEPTH_DB, AUDIO_PARAM_DUCK_RELEASE_MS,
-        AUDIO_PARAM_REVERB_DAMPING, AUDIO_PARAM_REVERB_PRE_DELAY_MS,
-        AUDIO_PARAM_REVERB_RETURN_GAIN, AUDIO_PARAM_REVERB_RT60_DC, AUDIO_PARAM_REVERB_RT60_HF,
+        AudioParamPayload, AudioVoiceSpatialPayload, AUDIO_BUS_AMBIENCE, AUDIO_BUS_COMBAT,
+        AUDIO_BUS_CRITICAL, AUDIO_BUS_DIALOGUE, AUDIO_BUS_MASTER, AUDIO_BUS_MUSIC,
+        AUDIO_FMT_IMA_ADPCM, AUDIO_FMT_PCM_F32, AUDIO_FMT_PCM_I16, AUDIO_OP_COMMIT_ASSET,
+        AUDIO_OP_PLAY_VOICE, AUDIO_OP_SET_BUS_GAIN, AUDIO_OP_SET_LISTENER_ROT, AUDIO_OP_SET_PARAM,
+        AUDIO_OP_STOP_VOICE, AUDIO_OP_UPDATE_VOICE_SPATIAL, AUDIO_PARAM_BUS_LPF_HZ_BASE,
+        AUDIO_PARAM_DIST_MAX_M, AUDIO_PARAM_DIST_MODEL, AUDIO_PARAM_DIST_REF_M,
+        AUDIO_PARAM_DIST_ROLLOFF, AUDIO_PARAM_DUCK_ATTACK_MS, AUDIO_PARAM_DUCK_CARVE_DB,
+        AUDIO_PARAM_DUCK_DEPTH_DB, AUDIO_PARAM_DUCK_RELEASE_MS, AUDIO_PARAM_REVERB_DAMPING,
+        AUDIO_PARAM_REVERB_PRE_DELAY_MS, AUDIO_PARAM_REVERB_RETURN_GAIN,
+        AUDIO_PARAM_REVERB_RT60_DC, AUDIO_PARAM_REVERB_RT60_HF,
     };
     #[cfg(all(not(feature = "c-abi"), not(target_arch = "wasm32")))]
     use gerry_abi::{
@@ -438,8 +439,6 @@ mod tests {
         AudioVoiceSpatialPayload, AUDIO_BUS_COMBAT, AUDIO_FMT_PCM_F32, AUDIO_OP_PLAY_VOICE,
         AUDIO_OP_SET_PARAM, AUDIO_OP_STOP_VOICE, AUDIO_PARAM_REVERB_RETURN_GAIN,
     };
-    #[cfg(all(feature = "c-abi", feature = "procedural-bank"))]
-    use gerry_abi::{AUDIO_BUS_AMBIENCE, AUDIO_BUS_DIALOGUE};
     use std::sync::Mutex;
 
     #[cfg(feature = "c-abi")]
@@ -3638,6 +3637,293 @@ mod tests {
         assert_eq!(
             stolen_id, 300,
             "Lowest-priority (tier 1) voice 300 should be stolen"
+        );
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[test]
+    fn voice_ended_ring_packed_captures_32plus_burst_ends_and_wraps_cleanly() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(dsp_abi_version(), 0x0003_0000);
+        dsp_init(48_000.0);
+        let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
+        let off = dsp_user_slab_offset();
+        let short_frames = 64u32;
+        unsafe {
+            let p_short = core::slice::from_raw_parts_mut(
+                dsp_slab_ptr().add(off as usize) as *mut f32,
+                short_frames as usize,
+            );
+            p_short.fill(0.25);
+        }
+        assert_eq!(
+            dsp_commit_asset_direct(230, off, short_frames, 0, 0, 48_000, enc),
+            1
+        );
+
+        // Spawn 40 one-shot 2D 64-frame voices simultaneously -> all 40 naturally end inside quantum 0!
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 40) };
+        for (i, slot) in inbox.iter_mut().enumerate() {
+            let mut p = make_play_packet(
+                1000 + i as u16,
+                230,
+                AUDIO_BUS_COMBAT,
+                3,
+                false,
+                false,
+                [0.0; 3],
+                0.5,
+                0.0,
+                0.0,
+                0.0,
+            );
+            p.payload.voice.fade_samples_u16 = 16;
+            *slot = p;
+        }
+        dsp_process_quantum(40);
+        assert_eq!(dsp_active_voice_count(), 0);
+
+        let telem = unsafe { &*dsp_telemetry_ptr() };
+        let seq = telem
+            .voice_ended_seq
+            .load(core::sync::atomic::Ordering::Acquire);
+        assert_eq!(seq, 40);
+        // The 32-entry ring must retain the latest 32 entries (slots 8..40 => voice IDs 1008..1040).
+        for s in (seq - 32)..seq {
+            let got = telem.load_voice_ended_ring_entry(s as usize);
+            assert_eq!(got, 1000 + s as u16, "mismatch at seq {s}");
+        }
+        assert_eq!(
+            telem
+                .last_ended_voice_id
+                .load(core::sync::atomic::Ordering::Relaxed),
+            1039
+        );
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[test]
+    fn per_bus_lpf_filters_each_bus_independently_and_bypasses_at_20khz() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
+        let buses = [
+            AUDIO_BUS_DIALOGUE,
+            AUDIO_BUS_CRITICAL,
+            AUDIO_BUS_COMBAT,
+            AUDIO_BUS_MUSIC,
+            AUDIO_BUS_AMBIENCE,
+        ];
+
+        for &bus_id in &buses {
+            let measure_bus_4khz_rms = |lpf_hz: f32, smooth_ms: f32| -> f32 {
+                dsp_init(48_000.0);
+                let off = dsp_user_slab_offset();
+                let frames = 4096u32;
+                unsafe {
+                    let dst = core::slice::from_raw_parts_mut(
+                        dsp_slab_ptr().add(off as usize) as *mut f32,
+                        frames as usize,
+                    );
+                    for (i, s) in dst.iter_mut().enumerate() {
+                        *s = 0.5
+                            * crate::math::fast_sin(
+                                core::f32::consts::TAU * 4_000.0 * (i as f32 / 48_000.0),
+                            );
+                    }
+                }
+                assert_eq!(
+                    dsp_commit_asset_direct(240, off, frames, 0, frames, 48_000, enc),
+                    1
+                );
+
+                let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
+                inbox[0] = make_set_param_packet(
+                    AUDIO_PARAM_BUS_LPF_HZ_BASE + bus_id as u16,
+                    0,
+                    lpf_hz,
+                    smooth_ms,
+                    0,
+                );
+                inbox[1] = make_play_packet(
+                    70, 240, bus_id, 3, true, false, [0.0; 3], 1.0, 0.0, 0.0, 0.0,
+                );
+                dsp_process_quantum(2);
+                for _ in 0..24 {
+                    dsp_process_quantum(0);
+                }
+                let mut sum_sq = 0.0f32;
+                let mut count = 0usize;
+                for _ in 0..8 {
+                    dsp_process_quantum(0);
+                    let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+                    for &s in ol {
+                        assert!(s.is_finite());
+                        assert!(s == 0.0 || s.abs() >= f32::MIN_POSITIVE);
+                        sum_sq += s * s;
+                        count += 1;
+                    }
+                }
+                (sum_sq / count as f32).sqrt()
+            };
+
+            let rms_bypass = measure_bus_4khz_rms(20_000.0, 0.0);
+            let rms_muffled = measure_bus_4khz_rms(400.0, 0.0);
+            let rms_smoothed = measure_bus_4khz_rms(400.0, 20.0);
+            let atten_db = 20.0 * ((rms_muffled + 1.0e-9) / (rms_bypass + 1.0e-9)).log10();
+            assert!(
+                atten_db < -28.0,
+                "Bus {bus_id} LPF at 400 Hz must heavily attenuate 4 kHz tone (< -28 dB), got {atten_db:.2} dB"
+            );
+            assert!(
+                (rms_smoothed - rms_muffled).abs() < 0.02,
+                "Smoothed LPF on bus {bus_id} must converge cleanly to 400 Hz target"
+            );
+        }
+
+        // Verify bypassing on one bus (400 Hz on Music) leaves Combat unattenuated AND reopening >= 20 kHz restores full signal!
+        dsp_init(48_000.0);
+        let off = dsp_user_slab_offset();
+        let frames = 4096u32;
+        unsafe {
+            let dst = core::slice::from_raw_parts_mut(
+                dsp_slab_ptr().add(off as usize) as *mut f32,
+                frames as usize,
+            );
+            for (i, s) in dst.iter_mut().enumerate() {
+                *s = 0.5
+                    * crate::math::fast_sin(
+                        core::f32::consts::TAU * 4_000.0 * (i as f32 / 48_000.0),
+                    );
+            }
+        }
+        assert_eq!(
+            dsp_commit_asset_direct(241, off, frames, 0, frames, 48_000, enc),
+            1
+        );
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
+        inbox[0] = make_set_param_packet(
+            AUDIO_PARAM_BUS_LPF_HZ_BASE + AUDIO_BUS_MUSIC as u16,
+            0,
+            400.0,
+            0.0,
+            0,
+        );
+        inbox[1] = make_play_packet(
+            71,
+            241,
+            AUDIO_BUS_COMBAT,
+            3,
+            true,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        dsp_process_quantum(2);
+        for _ in 0..8 {
+            dsp_process_quantum(0);
+        }
+        let combat_rms = {
+            let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+            (ol.iter().map(|s| s * s).sum::<f32>() / 128.0).sqrt()
+        };
+        assert!(
+            combat_rms > 0.25,
+            "LPF on Music bus must not attenuate Combat bus, got rms={combat_rms}"
+        );
+        unsafe {
+            let eng = &*DSP_ENGINE.0.get();
+            assert_eq!(eng.mixer.bus_lpf_cutoff_hz(AUDIO_BUS_MUSIC as usize), 400.0);
+            assert_eq!(
+                eng.mixer.bus_lpf_cutoff_hz(AUDIO_BUS_COMBAT as usize),
+                20_000.0
+            );
+        }
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[test]
+    fn graceful_stop_across_streaming_eof_triggers_zero_false_underruns() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        dsp_init(48_000.0);
+        let telem = unsafe { &*dsp_telemetry_ptr() };
+
+        // Commit a short 256-frame streaming asset (`stream_slot = 1`, 48 kHz mono F32)
+        let enc_stream1: u16 = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (1 << 8);
+        let off = dsp_user_slab_offset();
+        let frames = 256u32;
+        unsafe {
+            let p = core::slice::from_raw_parts_mut(
+                dsp_slab_ptr().add(off as usize) as *mut f32,
+                frames as usize,
+            );
+            p.fill(0.2);
+        }
+        assert_eq!(
+            dsp_commit_asset_direct(242, off, frames, 0, 0, 48_000, enc_stream1),
+            1
+        );
+
+        // 1. Play and immediately issue graceful StopVoice (`fade_samples = 384`, 8 ms) so it hits
+        //    chunk EOF while `batch.stopping[li] == true` -> MUST report 0 underruns!
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
+        inbox[0] = make_play_packet(
+            901,
+            242,
+            AUDIO_BUS_MUSIC,
+            2,
+            false,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let mut stop_pkt = AudioCommandPacket::nop();
+        stop_pkt.opcode = AUDIO_OP_STOP_VOICE;
+        stop_pkt.voice_id = 901;
+        stop_pkt.payload.voice.fade_samples_u16 = 384;
+        inbox[1] = stop_pkt;
+        dsp_process_quantum(2);
+        for _ in 0..4 {
+            dsp_process_quantum(0);
+        }
+        assert_eq!(
+            telem
+                .underrun_count
+                .load(core::sync::atomic::Ordering::Relaxed),
+            0,
+            "Graceful StopVoice crossfade reaching chunk EOF must never count as a streaming underrun"
+        );
+
+        // 2. Playing a non-stopping streaming chunk to starvation EOF still increments underrun_count
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+        inbox[0] = make_play_packet(
+            902,
+            242,
+            AUDIO_BUS_MUSIC,
+            2,
+            false,
+            false,
+            [0.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        dsp_process_quantum(1);
+        for _ in 0..3 {
+            dsp_process_quantum(0);
+        }
+        assert_eq!(
+            telem
+                .underrun_count
+                .load(core::sync::atomic::Ordering::Relaxed),
+            1,
+            "Unstopped streaming chunk hitting EOF must still report genuine underrun"
         );
     }
 }

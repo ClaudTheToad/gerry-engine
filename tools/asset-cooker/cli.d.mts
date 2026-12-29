@@ -1,12 +1,16 @@
+import type { CookSceneBundleResult } from './bundle/cook-bundle.mjs';
+
 export type CookerCommand =
   | 'help'
   | 'self-test'
   | 'inspect-ktx2'
   | 'cook-ktx2'
   | 'cook-gltf'
+  | 'cook-mesh'
   | 'cook-collision'
   | 'cook-vat'
   | 'inspect-vat'
+  | 'cook-bundle'
   | null;
 
 export interface ParsedCookerArgs {
@@ -36,6 +40,8 @@ export interface ParsedCookerArgs {
   emitRust?: string | undefined;
   forceLoop?: boolean | undefined;
   jsonOnly?: boolean | undefined;
+  lods?: string | undefined;
+  out?: string | undefined;
 }
 
 export interface Ktx2InspectionResult {
@@ -71,6 +77,15 @@ export interface VatSelfTestSummary {
   maxRoundtripErrorMm: number;
 }
 
+export interface BundleSelfTestSummary {
+  status: 'ok';
+  schema: string;
+  entryCount: number;
+  deduplicatedRefs: number;
+  totalBytes: number;
+  fnv1a64Hex: string;
+}
+
 export interface MeshoptSelfTestSummary {
   status: 'ok';
   vertices: number;
@@ -82,6 +97,7 @@ export interface MeshoptSelfTestSummary {
   compressionRatio: number;
   gcol: GcolSelfTestSummary;
   vat: VatSelfTestSummary;
+  bundle: BundleSelfTestSummary;
 }
 
 export interface CookKtx2Options {
@@ -199,6 +215,29 @@ export interface InspectVatResult {
   };
 }
 
+export interface CookMeshCliOptions {
+  lods?: string | number[];
+  check?: boolean;
+  root?: string;
+}
+
+export interface CookMeshCliResult {
+  status: 'ok';
+  checked: boolean;
+  outPath: string;
+  sha256: string;
+  meshes: number;
+  materials: number;
+  vertices: number;
+  lodRatios: number[];
+  lod0Triangles: number;
+  lod1Triangles: number;
+  lod2Triangles: number;
+  rawMeshBytes: number;
+  compressedMeshBytes: number;
+  outBytes: number;
+}
+
 export function printHelp(): void;
 export function validateSafePathArg(
   label: string,
@@ -225,6 +264,11 @@ export function cookGltfExternal(
   outFileRaw: string,
   options?: CookGltfOptions,
 ): void;
+export function cookMeshCli(
+  inFileRaw: string,
+  outFileRaw: string,
+  options?: CookMeshCliOptions,
+): Promise<CookMeshCliResult>;
 export function cookCollisionCli(
   inFileRaw: string,
   outFileRaw: string,
@@ -239,5 +283,15 @@ export function inspectVatCli(
   vatJsonRaw: string,
   options?: { root?: string },
 ): Promise<InspectVatResult>;
+export interface CookBundleCliOptions {
+  root?: string;
+  check?: boolean;
+}
+
+export function cookBundleCli(
+  inFileRaw: string,
+  outFileRaw: string,
+  options?: CookBundleCliOptions,
+): Promise<CookSceneBundleResult>;
 export function parseCliArgs(argv: string[]): ParsedCookerArgs;
 export function main(argv?: string[]): Promise<void>;

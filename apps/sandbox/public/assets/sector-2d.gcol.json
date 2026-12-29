@@ -1,0 +1,188 @@
+{
+  "schema": "gerry.gcol/1",
+  "dim": 2,
+  "profile": "desktop",
+  "hash": "0x0f5874fdbc8f3984",
+  "hashLo": 3163502980,
+  "hashHi": 257455357,
+  "totalBytes": 1504,
+  "counts": {
+    "shapes": 12,
+    "boxes": 12,
+    "trimeshes": 0,
+    "hulls": 0,
+    "convexPolys2D": 0,
+    "polylines2D": 0,
+    "tris": 0,
+    "verts": 0,
+    "indices": 0,
+    "materials": 3
+  },
+  "worldAabb": {
+    "min": [
+      0,
+      -20,
+      0
+    ],
+    "max": [
+      32,
+      0,
+      0
+    ]
+  },
+  "materials": [
+    {
+      "id": 0,
+      "name": "concrete",
+      "nameHash": "0x722143be"
+    },
+    {
+      "id": 1,
+      "name": "metal",
+      "nameHash": "0xd756aedc"
+    },
+    {
+      "id": 2,
+      "name": "occlusion_wall",
+      "nameHash": "0x4aafe363"
+    }
+  ],
+  "groups": {
+    "vault_door": 1
+  },
+  "shapes": [
+    {
+      "name": "Divider_North",
+      "nameHash": "0xac5e8cea",
+      "kind": "box",
+      "material": "occlusion_wall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "Divider_South",
+      "nameHash": "0x48000b7c",
+      "kind": "box",
+      "material": "occlusion_wall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "East_Cover_Bot",
+      "nameHash": "0xf95b85d2",
+      "kind": "box",
+      "material": "concrete",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "East_Cover_Top",
+      "nameHash": "0xfd3e2a00",
+      "kind": "box",
+      "material": "concrete",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "East_Wall",
+      "nameHash": "0x184655b1",
+      "kind": "box",
+      "material": "occlusion_wall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "North_Wall",
+      "nameHash": "0x7167e0f9",
+      "kind": "box",
+      "material": "occlusion_wall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "South_Wall",
+      "nameHash": "0xa939aadb",
+      "kind": "box",
+      "material": "occlusion_wall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "Vault_Core_Baffle",
+      "nameHash": "0xf080fac2",
+      "kind": "box",
+      "material": "metal",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "West_Pillar_Bot",
+      "nameHash": "0xd097a3c1",
+      "kind": "box",
+      "material": "concrete",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "West_Pillar_Top",
+      "nameHash": "0x62f22a1f",
+      "kind": "box",
+      "material": "concrete",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "West_Wall",
+      "nameHash": "0x7a20e847",
+      "kind": "box",
+      "material": "occlusion_wall",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "vault_door",
+      "nameHash": "0xf14c1fe0",
+      "kind": "box",
+      "material": "occlusion_wall",
+      "group": "vault_door",
+      "groupId": 1,
+      "flags": 203,
+      "tris": 0,
+      "verts": 0
+    }
+  ],
+  "warnings": []
+}

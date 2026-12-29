@@ -55,10 +55,12 @@ export interface InternalVoiceRecord extends OcclusionTargetRecord {
   spatialDirty: boolean;
   active: boolean;
   stopRequested: boolean;
+  flushedTick: number;
   lastObstructionSent: number;
   lastOcclusionSent: number;
   lastReverbSent: number;
 
+  onFinalize?: (voiceId: number, reason: VoiceEndReason) => void;
   ended: Promise<VoiceEndReason>;
   resolveEnded: (reason: VoiceEndReason) => void;
 }

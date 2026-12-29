@@ -22,6 +22,7 @@ export const VAT_MAX_CLIPS = 32 as const;
 export const VAT_MAX_PHASE_F32 = 32767 / 32768;
 
 export interface VatClipMeta {
+  readonly id?: number;
   readonly name?: string;
   readonly firstFrame: number;
   readonly frameCount: number;
@@ -29,14 +30,43 @@ export interface VatClipMeta {
   readonly fps?: number;
 }
 
+export interface VatCanonicalTextureMeta {
+  readonly file?: string;
+  readonly vkFormat?: string;
+  readonly width: number;
+  readonly height: number;
+  readonly precision?: string;
+  readonly supercompression?: string;
+  readonly encoding?: string;
+  readonly layout?: string;
+}
+
+export interface VatCanonicalMeshMeta {
+  readonly file?: string;
+  readonly vertexCount: number;
+  readonly triangleCount?: number;
+  readonly bindBounds?: readonly [
+    readonly [number, number, number],
+    readonly [number, number, number],
+  ];
+  readonly cullRadius?: number;
+}
+
 export interface VatAssetMetadata {
+  readonly schema?: typeof VAT_ASSET_FORMAT;
   readonly format: typeof VAT_ASSET_FORMAT;
+  readonly mesh?: VatCanonicalMeshMeta;
+  readonly textures?: {
+    readonly position: VatCanonicalTextureMeta;
+    readonly normal?: VatCanonicalTextureMeta;
+  };
   readonly vertexCount: number;
   readonly texWidth: number;
   readonly texHeight: number;
   readonly posScale: number;
   readonly aabbMin?: readonly [number, number, number];
   readonly aabbMax?: readonly [number, number, number];
+  readonly clipTableHash?: number;
   readonly clips: readonly VatClipMeta[];
 }
 
@@ -59,8 +89,21 @@ async function getZstdDecoder(): Promise<ZSTDDecoder> {
   return sharedZstdDecoderPromise;
 }
 
+const vatHashTextEncoder = new TextEncoder();
+
+function parseVec3Tuple(value: unknown): [number, number, number] | undefined {
+  if (!Array.isArray(value) || value.length < 3) return undefined;
+  const x = Number(value[0]);
+  const y = Number(value[1]);
+  const z = Number(value[2]);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return undefined;
+  return [x, y, z];
+}
+
 /**
  * Parses and validates a `gerry.vat/1` JSON metadata object or string.
+ * Supports canonical `tools/asset-cooker/vat/bake.mjs` manifests (`schema: 'gerry.vat/1'`)
+ * and preserves a deprecated fallback for flat `{ format: 'gerry.vat/1', vertexCount, ... }` fixtures.
  */
 export function parseVatMetadata(input: string | Record<string, unknown>): VatAssetMetadata {
   const raw: unknown = typeof input === 'string' ? JSON.parse(input) : input;
@@ -68,20 +111,113 @@ export function parseVatMetadata(input: string | Record<string, unknown>): VatAs
     throw new Error('Invalid gerry.vat/1 metadata: expected JSON object');
   }
   const obj = raw as Record<string, unknown>;
-  if (obj.format !== VAT_ASSET_FORMAT) {
+  const isCanonicalSchema = obj.schema === VAT_ASSET_FORMAT;
+  const isDeprecatedFlat = !isCanonicalSchema && obj.format === VAT_ASSET_FORMAT;
+
+  if (!isCanonicalSchema && !isDeprecatedFlat) {
     throw new Error(
-      `Unsupported VAT metadata format "${String(obj.format)}" (expected "${VAT_ASSET_FORMAT}")`,
+      `Unsupported VAT metadata schema/format "${String(obj.schema ?? obj.format)}" (expected "${VAT_ASSET_FORMAT}")`,
     );
   }
 
-  const vertexCount = Number(obj.vertexCount);
-  if (!Number.isInteger(vertexCount) || vertexCount <= 0) {
-    throw new RangeError(`Invalid VAT vertexCount: ${String(obj.vertexCount)}`);
+  let vertexCount: number;
+  let texWidth: number;
+  let rawTexHeight: unknown;
+  let aabbMin: [number, number, number] | undefined;
+  let aabbMax: [number, number, number] | undefined;
+  let meshMeta: VatCanonicalMeshMeta | undefined;
+  let texturesMeta: VatAssetMetadata['textures'] | undefined;
+
+  if (isCanonicalSchema) {
+    const rawMesh = obj.mesh;
+    if (!rawMesh || typeof rawMesh !== 'object') {
+      throw new Error('Invalid gerry.vat/1 metadata: missing mesh descriptor');
+    }
+    const meshRec = rawMesh as Record<string, unknown>;
+    vertexCount = Number(meshRec.vertexCount);
+
+    const rawTextures = obj.textures;
+    if (!rawTextures || typeof rawTextures !== 'object') {
+      throw new Error('Invalid gerry.vat/1 metadata: missing textures descriptor');
+    }
+    const texRec = rawTextures as Record<string, unknown>;
+    const rawPos = texRec.position;
+    if (!rawPos || typeof rawPos !== 'object') {
+      throw new Error('Invalid gerry.vat/1 metadata: missing textures.position descriptor');
+    }
+    const posRec = rawPos as Record<string, unknown>;
+    texWidth = posRec.width === undefined ? VAT_DEFAULT_TEX_WIDTH : Number(posRec.width);
+    rawTexHeight = posRec.height;
+
+    const rawBounds = Array.isArray(meshRec.bindBounds) ? meshRec.bindBounds : null;
+    if (rawBounds && rawBounds.length >= 2) {
+      aabbMin = parseVec3Tuple(rawBounds[0]);
+      aabbMax = parseVec3Tuple(rawBounds[1]);
+    }
+    aabbMin ??= parseVec3Tuple(obj.aabbMin);
+    aabbMax ??= parseVec3Tuple(obj.aabbMax);
+
+    meshMeta = {
+      file: typeof meshRec.file === 'string' ? meshRec.file : undefined,
+      vertexCount,
+      triangleCount:
+        meshRec.triangleCount !== undefined && Number.isFinite(Number(meshRec.triangleCount))
+          ? Number(meshRec.triangleCount)
+          : undefined,
+      bindBounds: aabbMin && aabbMax ? [aabbMin, aabbMax] : undefined,
+      cullRadius:
+        meshRec.cullRadius !== undefined && Number.isFinite(Number(meshRec.cullRadius))
+          ? Number(meshRec.cullRadius)
+          : undefined,
+    };
+
+    const posMeta: VatCanonicalTextureMeta = {
+      file: typeof posRec.file === 'string' ? posRec.file : undefined,
+      vkFormat: typeof posRec.vkFormat === 'string' ? posRec.vkFormat : undefined,
+      width: texWidth,
+      height: Number(posRec.height ?? 1),
+      precision: typeof posRec.precision === 'string' ? posRec.precision : undefined,
+      supercompression:
+        typeof posRec.supercompression === 'string' ? posRec.supercompression : undefined,
+      encoding: typeof posRec.encoding === 'string' ? posRec.encoding : undefined,
+      layout: typeof posRec.layout === 'string' ? posRec.layout : undefined,
+    };
+
+    let normalMeta: VatCanonicalTextureMeta | undefined;
+    if (texRec.normal && typeof texRec.normal === 'object') {
+      const nrmRec = texRec.normal as Record<string, unknown>;
+      normalMeta = {
+        file: typeof nrmRec.file === 'string' ? nrmRec.file : undefined,
+        vkFormat: typeof nrmRec.vkFormat === 'string' ? nrmRec.vkFormat : undefined,
+        width: nrmRec.width === undefined ? texWidth : Number(nrmRec.width),
+        height: nrmRec.height === undefined ? Number(posMeta.height) : Number(nrmRec.height),
+        precision: typeof nrmRec.precision === 'string' ? nrmRec.precision : undefined,
+        supercompression:
+          typeof nrmRec.supercompression === 'string' ? nrmRec.supercompression : undefined,
+        encoding: typeof nrmRec.encoding === 'string' ? nrmRec.encoding : undefined,
+        layout: typeof nrmRec.layout === 'string' ? nrmRec.layout : undefined,
+      };
+    }
+
+    texturesMeta = {
+      position: posMeta,
+      normal: normalMeta,
+    };
+  } else {
+    // Deprecated flat gerry.vat/1 fixture fallback
+    vertexCount = Number(obj.vertexCount);
+    texWidth = obj.texWidth === undefined ? VAT_DEFAULT_TEX_WIDTH : Number(obj.texWidth);
+    rawTexHeight = obj.texHeight;
+    aabbMin = parseVec3Tuple(obj.aabbMin);
+    aabbMax = parseVec3Tuple(obj.aabbMax);
   }
 
-  const texWidth = obj.texWidth === undefined ? VAT_DEFAULT_TEX_WIDTH : Number(obj.texWidth);
+  if (!Number.isInteger(vertexCount) || vertexCount <= 0) {
+    throw new RangeError(`Invalid VAT vertexCount: ${String(vertexCount)}`);
+  }
+
   if (!Number.isInteger(texWidth) || texWidth <= 0) {
-    throw new RangeError(`Invalid VAT texWidth: ${String(obj.texWidth)}`);
+    throw new RangeError(`Invalid VAT texWidth: ${String(texWidth)}`);
   }
 
   if (!Array.isArray(obj.clips) || obj.clips.length === 0) {
@@ -94,6 +230,8 @@ export function parseVatMetadata(input: string | Record<string, unknown>): VatAs
       throw new Error(`Invalid VAT clip at index ${idx}`);
     }
     const rec = c as Record<string, unknown>;
+    const id =
+      typeof rec.id === 'number' && Number.isInteger(rec.id) && rec.id >= 0 ? rec.id : idx;
     const firstFrame = Number(rec.firstFrame);
     const frameCount = Number(rec.frameCount);
     if (!Number.isInteger(firstFrame) || firstFrame < 0) {
@@ -105,7 +243,8 @@ export function parseVatMetadata(input: string | Record<string, unknown>): VatAs
     const endFrame = firstFrame + frameCount;
     if (endFrame > maxEndFrame) maxEndFrame = endFrame;
     return {
-      name: typeof rec.name === 'string' ? rec.name : `clip_${idx}`,
+      id,
+      name: typeof rec.name === 'string' && rec.name.length > 0 ? rec.name : `clip_${idx}`,
       firstFrame,
       frameCount,
       loop: rec.loop === undefined ? true : Boolean(rec.loop),
@@ -115,10 +254,10 @@ export function parseVatMetadata(input: string | Record<string, unknown>): VatAs
 
   const minTexHeight = Math.ceil((maxEndFrame * vertexCount) / texWidth);
   const texHeight =
-    obj.texHeight === undefined ? Math.max(1, minTexHeight) : Number(obj.texHeight);
+    rawTexHeight === undefined ? Math.max(1, minTexHeight) : Number(rawTexHeight);
   if (!Number.isInteger(texHeight) || texHeight < minTexHeight) {
     throw new RangeError(
-      `Invalid VAT texHeight (${String(obj.texHeight)}): must be >= ${minTexHeight} for ${maxEndFrame} frames * ${vertexCount} verts`,
+      `Invalid VAT texHeight (${String(rawTexHeight)}): must be >= ${minTexHeight} for ${maxEndFrame} frames * ${vertexCount} verts`,
     );
   }
 
@@ -127,19 +266,37 @@ export function parseVatMetadata(input: string | Record<string, unknown>): VatAs
     throw new RangeError(`Invalid VAT posScale: ${String(obj.posScale)}`);
   }
 
-  return {
+  const parsed: VatAssetMetadata = {
+    schema: isCanonicalSchema ? VAT_ASSET_FORMAT : undefined,
     format: VAT_ASSET_FORMAT,
+    mesh: meshMeta,
+    textures: texturesMeta,
     vertexCount,
     texWidth,
     texHeight,
     posScale,
-    aabbMin: Array.isArray(obj.aabbMin)
-      ? [Number(obj.aabbMin[0]), Number(obj.aabbMin[1]), Number(obj.aabbMin[2])]
-      : undefined,
-    aabbMax: Array.isArray(obj.aabbMax)
-      ? [Number(obj.aabbMax[0]), Number(obj.aabbMax[1]), Number(obj.aabbMax[2])]
-      : undefined,
+    aabbMin,
+    aabbMax,
     clips,
+  };
+
+  const computedHash = computeVatClipTableHash(parsed);
+  if (obj.clipTableHash !== undefined) {
+    const rawHashNum = Number(obj.clipTableHash);
+    if (!Number.isFinite(rawHashNum) || rawHashNum < 0) {
+      throw new RangeError(`Invalid VAT clipTableHash: ${String(obj.clipTableHash)}`);
+    }
+    const manifestHash = rawHashNum >>> 0;
+    if (manifestHash !== computedHash) {
+      throw new Error(
+        `VAT clipTableHash mismatch: manifest has ${manifestHash}, computed ${computedHash}`,
+      );
+    }
+  }
+
+  return {
+    ...parsed,
+    clipTableHash: computedHash,
   };
 }
 
@@ -167,27 +324,24 @@ export function buildVatClipTableArray(
 }
 
 /**
- * Computes a deterministic FNV-1a 32-bit hash matching `RenderAnimHeader.clipTableHash`.
+ * Computes canonical UTF-8 FNV-1a-32 hash matching `tools/asset-cooker/vat/bake.mjs`
+ * (`"${id}:${name}:${firstFrame}:${frameCount}:${loop?1:0}:${vertexCount}"` joined by `|`)
+ * and `RenderAnimHeader.clipTableHash`.
  */
 export function computeVatClipTableHash(meta: VatAssetMetadata): number {
+  const parts: string[] = [];
+  for (let i = 0; i < meta.clips.length; i++) {
+    const clip = meta.clips[i]!;
+    const id = typeof clip.id === 'number' && Number.isInteger(clip.id) ? clip.id : i;
+    const name = clip.name ?? `clip_${i}`;
+    const loop = clip.loop === false ? 0 : 1;
+    parts.push(`${id}:${name}:${clip.firstFrame}:${clip.frameCount}:${loop}:${meta.vertexCount}`);
+  }
+  const bytes = vatHashTextEncoder.encode(parts.join('|'));
   let hash = 0x811c9dc5;
-  const mixU32 = (v: number): void => {
-    const u = v >>> 0;
-    hash ^= u & 0xff;
+  for (let i = 0; i < bytes.length; i++) {
+    hash ^= bytes[i]!;
     hash = Math.imul(hash, 0x01000193) >>> 0;
-    hash ^= (u >>> 8) & 0xff;
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-    hash ^= (u >>> 16) & 0xff;
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-    hash ^= (u >>> 24) & 0xff;
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  };
-  mixU32(meta.vertexCount);
-  mixU32(meta.clips.length);
-  for (const clip of meta.clips) {
-    mixU32(clip.firstFrame);
-    mixU32(clip.frameCount);
-    mixU32(clip.loop === false ? 0 : 1);
   }
   return hash >>> 0;
 }

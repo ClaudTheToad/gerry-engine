@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to verify and dry-run pack (e.g. v0.2.0)"
+        description: "Release tag to verify and dry-run pack (e.g. v0.3.0)"
         required: true
         type: string
       dry_run:
@@ -23,7 +23,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  WASM_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_audio_dsp.wasm"
+  WASM_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_sim_2d_simd128.wasm gerry_sim_2d_relaxed.wasm gerry_audio_dsp.wasm"
 
 jobs:
   verify-assets:

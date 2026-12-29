@@ -168,4 +168,168 @@ describe('@gerry-engine/audio/occlusion — Rust Conformance & Budget Scheduler'
     expect(secondPass).toBe(3);
     expect(targets.every((t) => !t.occlusionDirty && t.occlusion > 0.5)).toBe(true);
   });
+
+  it('builds a flat Float32Array BVH for 256 boxes with brute-force equivalence, ~14 AABB tests, lazy rebuild, and 0 steady allocs', () => {
+    const occluders = new BoxOccluders();
+    const rawBoxes: FixtureBox[] = [];
+    let nextId = 1;
+    for (let gx = 0; gx < 16; gx++) {
+      for (let gz = 0; gz < 16; gz++) {
+        const cx = (gx - 7.5) * 6.0;
+        const cz = (gz - 7.5) * 6.0;
+        const box: FixtureBox = {
+          id: nextId++,
+          min: [cx - 1.2, 0, cz - 1.2],
+          max: [cx + 1.2, 3.5 + ((gx + gz) & 3) * 0.8, cz + 1.2],
+          absorption: 0.9,
+          enclosureWall: (nextId & 1) === 0,
+        };
+        rawBoxes.push(box);
+        occluders.addBox(box);
+      }
+    }
+
+    expect(occluders.count).toBe(256);
+    expect(occluders.bvhNodeBuffer).toBeInstanceOf(Float32Array);
+    expect(occluders.bvhNodesCount).toBeGreaterThan(100);
+    expect(occluders.bvhNodeBuffer.length).toBeGreaterThanOrEqual(occluders.bvhNodesCount * 8);
+
+    const brutePair: [number, number] = [0, 0];
+    const bruteHit = (
+      ox: number,
+      oy: number,
+      oz: number,
+      dx: number,
+      dy: number,
+      dz: number,
+      maxDist: number,
+      activeBoxes: readonly FixtureBox[],
+    ) => {
+      let bestToi = Infinity;
+      let bestExit = 0;
+      let bestId = 0;
+      let found = false;
+      for (let i = 0; i < activeBoxes.length; i++) {
+        const b = activeBoxes[i]!;
+        if (
+          rayIntersectAabb(
+            ox,
+            oy,
+            oz,
+            dx,
+            dy,
+            dz,
+            maxDist,
+            b.min[0],
+            b.min[1],
+            b.min[2],
+            b.max[0],
+            b.max[1],
+            b.max[2],
+            brutePair,
+          ) &&
+          (!found || brutePair[0] < bestToi)
+        ) {
+          found = true;
+          bestToi = brutePair[0];
+          bestExit = brutePair[1];
+          bestId = b.id;
+        }
+      }
+      return { found, bestToi, bestExit, bestId };
+    };
+
+    const hitScratch = {
+      toi: 0,
+      exitToi: 0,
+      absorption: 0,
+      enclosureWall: false,
+      occluderId: 0,
+    };
+
+    // Deterministic 100-ray equivalence sweep (diagonal, axis-aligned, inside-box, and edge hits)
+    let totalAabbTests = 0;
+    for (let r = 0; r < 100; r++) {
+      let ox = Math.sin(r * 1.73) * 42;
+      let oy = 0.5 + (r % 5) * 0.6;
+      let oz = Math.cos(r * 2.11) * 42;
+      let tx = Math.cos(r * 0.91) * 40;
+      let ty = 1.2 + (r % 3) * 0.9;
+      let tz = Math.sin(r * 1.37) * 40;
+
+      if (r === 0) {
+        // Pure axis-aligned X ray
+        ox = -48;
+        oy = 1.5;
+        oz = rawBoxes[0]!.min[2] + 0.5;
+        tx = 48;
+        ty = 1.5;
+        tz = oz;
+      } else if (r === 1) {
+        // Origin inside box (toi === 0)
+        ox = (rawBoxes[42]!.min[0] + rawBoxes[42]!.max[0]) * 0.5;
+        oy = 1.0;
+        oz = (rawBoxes[42]!.min[2] + rawBoxes[42]!.max[2]) * 0.5;
+        tx = ox + 10;
+        ty = 1.0;
+        tz = oz;
+      }
+
+      const vx = tx - ox;
+      const vy = ty - oy;
+      const vz = tz - oz;
+      const maxDist = Math.hypot(vx, vy, vz);
+      const dx = vx / maxDist;
+      const dy = vy / maxDist;
+      const dz = vz / maxDist;
+
+      const gotHit = occluders.raycast(ox, oy, oz, dx, dy, dz, maxDist, hitScratch);
+      totalAabbTests += occluders.lastQueryAabbTests;
+      const ref = bruteHit(ox, oy, oz, dx, dy, dz, maxDist, rawBoxes);
+
+      expect(gotHit).toBe(ref.found);
+      if (gotHit) {
+        expect(hitScratch.occluderId).toBe(ref.bestId);
+        expect(hitScratch.toi).toBeCloseTo(ref.bestToi, 10);
+        expect(hitScratch.exitToi).toBeCloseTo(ref.bestExit, 10);
+      }
+    }
+
+    const avgTests = totalAabbTests / 100;
+    expect(avgTests).toBeLessThan(28); // O(log N) ~14 AABB checks vs 256 brute-force
+
+    // Lazy dirty rebuild on removeBox/addBox preserves exact equivalence
+    occluders.removeBox(17);
+    occluders.removeBox(128);
+    const remaining = rawBoxes.filter((b) => b.id !== 17 && b.id !== 128);
+    const updatedBox: FixtureBox = {
+      id: 999,
+      min: [-2, 0, -2],
+      max: [2, 6, 2],
+      absorption: 0.95,
+      enclosureWall: true,
+    };
+    remaining.push(updatedBox);
+    occluders.addBox(updatedBox);
+
+    for (let r = 0; r < 24; r++) {
+      const ox = -30 + r * 2.5;
+      const oz = -25;
+      const maxDist = 60;
+      const gotHit = occluders.raycast(ox, 1.5, oz, 0, 0, 1, maxDist, hitScratch);
+      const ref = bruteHit(ox, 1.5, oz, 0, 0, 1, maxDist, remaining);
+      expect(gotHit).toBe(ref.found);
+      if (gotHit) {
+        expect(hitScratch.occluderId).toBe(ref.bestId);
+        expect(hitScratch.toi).toBeCloseTo(ref.bestToi, 10);
+      }
+    }
+
+    // Verify 0-allocation steady raycast loop (stable node buffer, bounded tests)
+    const bufRefBefore = occluders.bvhNodeBuffer;
+    for (let k = 0; k < 500; k++) {
+      occluders.raycast(-20, 1.5, -20, 0.70710678, 0, 0.70710678, 55, hitScratch);
+    }
+    expect(occluders.bvhNodeBuffer).toBe(bufRefBefore);
+  });
 });

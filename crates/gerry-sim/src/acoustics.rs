@@ -432,10 +432,27 @@ impl AcousticScheduler {
     pub fn cached_occlusion_for_token(&self, voice_token: u16) -> Option<f32> {
         for s in &self.slots {
             if s.active && s.voice_token == voice_token {
-                return Some((s.cached_occlusion as f32) * (1.0 / 65535.0));
+                return Some(((s.cached_occlusion as f32) * (1.0 / 65535.0)).clamp(0.0, 1.0));
             }
         }
         None
+    }
+
+    /// Returns latest 5-ray BVH occlusion `[0.0..=1.0]` for a voice token or slot `voice_id`,
+    /// or `0.0` when inactive/out of range.
+    #[inline]
+    pub fn occlusion_for_token_or_id(&self, voice_token_or_id: u32) -> f32 {
+        if voice_token_or_id <= u16::MAX as u32 {
+            if let Some(occ) = self.cached_occlusion_for_token(voice_token_or_id as u16) {
+                return occ;
+            }
+        }
+        if let Some(slot) = self.slots.get(voice_token_or_id as usize) {
+            if slot.active {
+                return ((slot.cached_occlusion as f32) * (1.0 / 65535.0)).clamp(0.0, 1.0);
+            }
+        }
+        0.0
     }
 
     #[inline]

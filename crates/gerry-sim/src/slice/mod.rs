@@ -3,22 +3,22 @@
 //! Heap-allocated on demand (`Option<Box<SliceWorld>>`) so Stress, Empty, and Horde modes
 //! pay `0 B` `.bss` and `0 B` heap.
 
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 pub mod bullets;
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 pub mod director;
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 pub mod enemies;
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 pub mod level;
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 pub mod player;
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 pub mod state;
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 pub mod weapon;
 
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 mod inner {
     use super::bullets::SliceBullets;
     use super::director::SliceDirector;
@@ -226,15 +226,9 @@ mod inner {
                 self.publish(aosoa, out_hdr, out_ui);
                 return;
             }
-            // 1. Player movement & dash i-frames against enabled StaticScene
-            self.player.step(
-                dt,
-                input,
-                pressed_edges,
-                yaw_rad,
-                pitch_rad,
-                physics.static_scene(),
-            );
+            // 1. Player movement & dash i-frames against enabled StaticScene via Rapier KCC
+            self.player
+                .step(dt, input, pressed_edges, yaw_rad, pitch_rad, physics);
             let inv_dt = if dt > 1.0e-6 { 1.0 / dt } else { 60.0 };
             let player_vel = [
                 (self.player.pos[0] - self.player.prev_pos[0]) * inv_dt,
@@ -460,9 +454,9 @@ mod inner {
     }
 }
 
-#[cfg(feature = "dim3")]
+#[cfg(feature = "vertical-slice")]
 pub use inner::{SliceWorld, SLICE_REVEAL_VOICE_TOKENS};
 
-/// Minimal zero-byte stub for `dim2` compilation without Slice runtime.
-#[cfg(not(feature = "dim3"))]
+/// Minimal zero-byte stub when compiling without `vertical-slice`.
+#[cfg(not(feature = "vertical-slice"))]
 pub struct SliceWorld;

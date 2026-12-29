@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/gameplay",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "High-level zero-GC TypeScript gameplay authoring SDK for Gerry Engine (defineGame, defineBehavior, world, audio, input, camera, ui, worker host).",
   "license": "Apache-2.0 OR MIT",
   "repository": {
@@ -26,6 +26,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./worker": "./src/worker.ts",
+    "./scene": "./src/scene.ts",
     "./unstable": "./src/unstable.ts"
   },
   "publishConfig": {
@@ -41,6 +42,10 @@
       "./worker": {
         "types": "./dist/worker.d.ts",
         "import": "./dist/worker.js"
+      },
+      "./scene": {
+        "types": "./dist/scene.d.ts",
+        "import": "./dist/scene.js"
       },
       "./unstable": {
         "types": "./dist/unstable.d.ts",

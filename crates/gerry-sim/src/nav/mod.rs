@@ -20,9 +20,9 @@ use avoid::nav_separation_with_k;
 use field::{NavFieldSolver, NAV_FLOWGEN_ROWS_PER_SLICE, NAV_SLICE_CELLS};
 use gerry_abi::{
     NavInfo, NavStats, GERRY_ABI_VERSION, NAV_AT_GOAL, NAV_DEBUG_LAYER_COST, NAV_DEBUG_LAYER_FLOW,
-    NAV_DEBUG_LAYER_INTEG, NAV_DEBUG_LAYER_OVERLAY, NAV_INFO_MAGIC, NAV_MAX_CELLS, NAV_MAX_SLOTS,
-    NAV_SAMPLE_AT_GOAL, NAV_SAMPLE_DIR, NAV_SAMPLE_UNREACHED, NAV_SAMPLE_WALL, NAV_UNREACHED,
-    NAV_WALL,
+    NAV_DEBUG_LAYER_INTEG, NAV_DEBUG_LAYER_OVERLAY, NAV_INFO_FLAG_TILED_CACHE, NAV_INFO_MAGIC,
+    NAV_MAX_CELLS, NAV_MAX_SLOTS, NAV_SAMPLE_AT_GOAL, NAV_SAMPLE_DIR, NAV_SAMPLE_UNREACHED,
+    NAV_SAMPLE_WALL, NAV_UNREACHED, NAV_WALL,
 };
 use grid::{NavGrid, NavGridDesc};
 use hash::{alloc_avoid_scratch, build_spatial_hash_in};
@@ -30,7 +30,8 @@ use steer::{
     nav_sample_steer, nav_select_near, NAV_DEFAULT_AVOID_RADIUS, NAV_MAX_NEAR_AGENTS,
     NAV_STEER_GAIN,
 };
-use tiles::{GoalKey, NavTileCache};
+pub use tiles::GoalKey;
+use tiles::NavTileCache;
 
 /// Maximum avoidance radius clamped to the 64x64 spatial hash window (`62 * 1.5 / 2 = 46.5 m`).
 pub const NAV_MAX_AVOID_RADIUS: f32 = 46.0;
@@ -87,6 +88,11 @@ pub enum NavCommand {
         focus_z: f32,
         radius: f32,
         max_near: u32,
+    },
+    SetTiledGoal {
+        goal_id: u32,
+        x: f32,
+        z: f32,
     },
 }
 
@@ -168,6 +174,7 @@ pub struct NavWorld {
     pub cmd_queue_dropped: u32,
     pub steer_gain: f32,
     pub configured_flags: u32,
+    pub tiled_enabled: bool,
     pub stats: NavStats,
     pub debug_scratch: [u8; NAV_MAX_CELLS],
 }
@@ -210,6 +217,7 @@ impl NavWorld {
         self.cmd_queue_dropped = 0;
         self.steer_gain = NAV_STEER_GAIN;
         self.configured_flags = 1;
+        self.tiled_enabled = false;
         self.stats = NavStats::zeroed();
         self.debug_scratch.fill(0);
     }
@@ -234,7 +242,9 @@ impl NavWorld {
                     self.grid.bake_static(scene);
                     self.solver.invalidate_for_reconfigure();
                     self.tiles.invalidate_all();
-                    self.tiles.sync_with_grid(&mut self.grid);
+                    if self.tiled_enabled {
+                        self.tiles.sync_with_grid(&mut self.grid);
+                    }
                 }
             }
             NavCommand::SetGoal { slot, x, z, flags } => {
@@ -278,13 +288,17 @@ impl NavWorld {
             } => {
                 if self.grid.stamp_circle(stamp_id, x, z, radius, cost) {
                     self.solver.invalidate_active_slots();
-                    self.tiles.sync_with_grid(&mut self.grid);
+                    if self.tiled_enabled {
+                        self.tiles.sync_with_grid(&mut self.grid);
+                    }
                 }
             }
             NavCommand::Unstamp { stamp_id } => {
                 if self.grid.unstamp(stamp_id) {
                     self.solver.invalidate_active_slots();
-                    self.tiles.sync_with_grid(&mut self.grid);
+                    if self.tiled_enabled {
+                        self.tiles.sync_with_grid(&mut self.grid);
+                    }
                 }
             }
             NavCommand::SetAvoidance {
@@ -302,6 +316,24 @@ impl NavWorld {
                     self.avoid_radius = radius.min(NAV_MAX_AVOID_RADIUS);
                 }
                 self.avoid_max_near = max_near.min(NAV_MAX_NEAR_AGENTS as u32);
+            }
+            NavCommand::SetTiledGoal { goal_id, x, z } => {
+                self.tiled_enabled = true;
+                if self.tiles.sector_count == 0 || self.tiles.seen_grid_hash != self.grid.grid_hash
+                {
+                    self.tiles.sync_with_grid(&mut self.grid);
+                }
+                if let Some(key) = GoalKey::from_world(goal_id as u64, x, z, &self.grid) {
+                    self.tiles.invalidate_goal_id(goal_id as u64);
+                    let _ = self.tiles.sample_goal_flow_synced(
+                        key,
+                        x,
+                        z,
+                        &self.grid,
+                        &self.solver.lut_x,
+                        &self.solver.lut_z,
+                    );
+                }
             }
         }
     }
@@ -395,7 +427,9 @@ impl NavWorld {
         let changed = self.grid.sync_from_scene(scene);
         if changed {
             self.solver.invalidate_active_slots();
-            self.tiles.sync_with_grid(&mut self.grid);
+            if self.tiled_enabled {
+                self.tiles.sync_with_grid(&mut self.grid);
+            }
         }
         changed
     }
@@ -447,7 +481,12 @@ impl NavWorld {
         if self.grid.sync_from_scene(scene) {
             self.solver.invalidate_active_slots();
         }
-        let _ = self.tiles.step_dirty_tiles(&mut self.grid, 0);
+        if self.tiled_enabled {
+            if self.tiles.seen_grid_hash != self.grid.grid_hash {
+                self.tiles.sync_with_grid(&mut self.grid);
+            }
+            let _ = self.tiles.step_dirty_tiles(&mut self.grid, 0);
+        }
 
         let slice_budget = if slice_cells_override > 0 {
             slice_cells_override
@@ -555,6 +594,11 @@ impl NavWorld {
             u32::from(self.solver.unreachable_goal_mask != 0 || self.grid.unreachable_snaps > 0)
                 << 9;
         let cmd_drop_bit = u32::from(self.cmd_queue_dropped > 0) << 10;
+        let tiled_bit = if self.tiled_enabled {
+            NAV_INFO_FLAG_TILED_CACHE
+        } else {
+            0
+        };
         NavInfo {
             magic: NAV_INFO_MAGIC,
             version: GERRY_ABI_VERSION,
@@ -566,7 +610,12 @@ impl NavWorld {
             slots_live: self.solver.slots_live_mask(),
             grid_hash_lo: self.grid.grid_hash as u32,
             grid_hash_hi: (self.grid.grid_hash >> 32) as u32,
-            flags: ready_bits | building_bits | overflow_bit | unreachable_bit | cmd_drop_bit,
+            flags: ready_bits
+                | building_bits
+                | overflow_bit
+                | unreachable_bit
+                | cmd_drop_bit
+                | tiled_bit,
             _reserved: 0,
         }
     }
@@ -667,12 +716,14 @@ impl NavWorld {
     /// Synchronizes tiled sector portals and island IDs with `self.grid`.
     #[inline]
     pub fn sync_tiles(&mut self) -> u32 {
+        self.tiled_enabled = true;
         self.tiles.sync_with_grid(&mut self.grid)
     }
 
     /// Queries cached/on-demand `16x16` flow tile for dynamic `GoalKey` at world `(x, z)`.
     #[inline]
     pub fn sample_cached_goal_flow(&mut self, key: GoalKey, x: f32, z: f32) -> (u8, [f32; 2]) {
+        self.tiled_enabled = true;
         self.tiles.sample_goal_flow(
             key,
             x,

@@ -5,6 +5,7 @@ import { atomicWriteFile, findProjectRoot } from './fs-utils.mjs';
 import {
   buildLockFromManifest,
   loadEmbeddedReleaseManifest,
+  loadGerryConfig,
   loadLockFile,
   parseAbiVersionWord,
 } from './lock.mjs';
@@ -90,8 +91,15 @@ export async function upgradeProject(options = {}) {
     }
   }
 
-  // 2. Rewrite gerry.lock.json from target manifest
-  const nextLock = buildLockFromManifest(manifest);
+  // 2. Rewrite gerry.lock.json from target manifest (preserving project 2d/3d mode when set)
+  const { config } = loadGerryConfig(projectRoot, options.configPath);
+  const projectMode =
+    existingLock?.mode === '2d' || existingLock?.mode === '3d'
+      ? existingLock.mode
+      : config?.mode === '2d' || config?.mode === '3d'
+        ? config.mode
+        : undefined;
+  const nextLock = buildLockFromManifest(manifest, projectMode ? { mode: projectMode } : {});
   if (!options.dryRun) {
     atomicWriteFile(lockFilePath, `${JSON.stringify(nextLock, null, 2)}\n`);
   }

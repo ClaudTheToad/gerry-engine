@@ -1,10 +1,12 @@
 import {
+  AUDIO_VOICE_ENDED_RING_CAPACITY,
   type AudioDspProfile,
   type AudioDspWasmSource,
   AudioEngineHost,
   AudioParamId,
   type AudioTelemetrySnapshot,
   BuiltinProceduralAssetId,
+  type VoiceEndedRangeResult,
   createEmptyAudioTelemetry,
 } from '@gerry-engine/audio-host';
 import { AudioBuses } from './buses';
@@ -19,6 +21,7 @@ import {
   loadSingleAudioAsset,
 } from './loader';
 import { AudioListener } from './listener';
+import { MixSnapshotManager } from './mix-snapshots';
 import {
   type AcousticModel,
   type BoxOccluder,
@@ -34,11 +37,19 @@ import {
   type InternalVoiceRecord,
   type PlayOptions,
   SpatialSource,
+  type VoiceEndReason,
   VoiceIdAllocator,
   defaultPriorityForBus,
   pushVoiceSpatialUpdate,
   resolveAudioBusId,
 } from './sources';
+import {
+  AudioStream,
+  type StreamHostBridge,
+  type StreamOptions,
+  StreamSlotAllocator,
+  type StreamSource,
+} from './streamer';
 import { type AudioLocale, type AudioStrings, getAudioStrings } from './strings';
 import { type AudioUnlockHandle, attachAutoUnlock } from './unlock';
 
@@ -129,6 +140,17 @@ function encodeDistanceModelId(model: DistanceModelType): number {
   }
 }
 
+interface ManagedAssetState {
+  readonly assetId: number;
+  readonly slabByteOffset: number;
+  readonly byteLength: number;
+  refCount: number;
+  pendingFree: boolean;
+  freed: boolean;
+}
+
+const SPAWN_BURST_DEFER_THRESHOLD = 4;
+
 export class SpatialAudio {
   public readonly host: AudioEngineHost;
   public readonly context: AudioContext;
@@ -136,6 +158,7 @@ export class SpatialAudio {
   public readonly listener = new AudioListener();
   public readonly buses: AudioBuses;
   public readonly reverbZones: ReverbZoneManager;
+  public readonly snapshots: MixSnapshotManager;
   public readonly occlusion: OcclusionManager;
   public readonly doppler: DopplerSettings = createDefaultDopplerSettings();
   public readonly strings: AudioStrings;
@@ -149,15 +172,26 @@ export class SpatialAudio {
   };
   private readonly assetAllocator: AssetIdAllocator;
   private readonly voiceAllocator: VoiceIdAllocator;
+  private readonly managedAssets = new Map<number, ManagedAssetState>();
   private readonly activeVoices = new Map<number, InternalVoiceRecord>();
   private readonly activeVoiceIds = new Set<number>();
   private readonly activeOcclusionTargets: InternalVoiceRecord[] = [];
+  private readonly activeStreams = new Set<AudioStream>();
+  private readonly streamSlotAllocator = new StreamSlotAllocator();
   private readonly telemetryScratch: AudioTelemetrySnapshot = createEmptyAudioTelemetry();
+  private readonly endedIdsScratch = new Uint16Array(AUDIO_VOICE_ENDED_RING_CAPACITY);
+  private readonly endedRangeScratch: VoiceEndedRangeResult = {
+    seq: 0,
+    ids: new Uint16Array(0),
+  };
   private readonly initialOccScratch = createEmptyOcclusionResult();
   private readonly sources = new Set<SpatialSource>();
   private readonly unlockHandle: AudioUnlockHandle | null;
+  private readonly streamBridge: StreamHostBridge;
 
   private lastVoiceEndedSeq = 0;
+  private lastStreamRefillMask = 0;
+  private spawnsThisFrame = 0;
   private simTick = 0;
   private disposed = false;
 
@@ -179,6 +213,13 @@ export class SpatialAudio {
     this.strings = getAudioStrings(options.locale);
     this.buses = new AudioBuses(host.encoder, host.transport);
     this.reverbZones = new ReverbZoneManager(host.encoder, host.transport);
+    this.snapshots = new MixSnapshotManager(
+      host.encoder,
+      host.transport,
+      this.buses,
+      this.reverbZones,
+    );
+    this.buses.attachSnapshotDbOffsets(this.snapshots.busDbOffsets);
     this.occlusion = new OcclusionManager({
       ...options.occlusion,
       acousticModel: options.acousticModel ?? 'engine-v1',
@@ -192,6 +233,37 @@ export class SpatialAudio {
       options.idRange?.voiceStart ?? 1,
       options.idRange?.voiceCount ?? 65534,
     );
+
+    this.streamBridge = {
+      host: this.host,
+      assetAllocator: this.assetAllocator,
+      playStreamVoice: (playOpts, cmd) => {
+        const voice = this.playInternal(cmd.assetId, {
+          ...playOpts,
+          loop: false,
+          looping: false,
+          fadeSamples: cmd.fadeSamples,
+        }, cmd.onEnded);
+        return {
+          voiceId: voice.id,
+          sampleRateHz: this.host.context.sampleRate || 48_000,
+        };
+      },
+      stopStreamVoice: (voiceId, fadeSamples) => {
+        const rec = this.activeVoices.get(voiceId);
+        if (rec) {
+          rec.stopRequested = true;
+        }
+        this.host.transport.enqueuePacketWords(
+          this.host.encoder.encodeStopVoice(voiceId, fadeSamples),
+        );
+      },
+      onStreamDisposed: (stream) => {
+        if (this.activeStreams.delete(stream)) {
+          this.streamSlotAllocator.release(stream.slot);
+        }
+      },
+    };
 
     if (options.autoUnlock !== false) {
       this.unlockHandle = attachAutoUnlock(
@@ -337,9 +409,32 @@ export class SpatialAudio {
     }
   }
 
+  private registerManagedAsset(asset: SoundAsset): void {
+    this.managedAssets.set(asset.id, {
+      assetId: asset.id,
+      slabByteOffset: asset.slabByteOffset,
+      byteLength: asset.byteLength,
+      refCount: 0,
+      pendingFree: false,
+      freed: false,
+    });
+  }
+
+  private releaseManagedAsset(state: ManagedAssetState): void {
+    if (state.freed) return;
+    state.freed = true;
+    this.managedAssets.delete(state.assetId);
+    if (state.byteLength > 0 && state.slabByteOffset >= this.host.uploader.minUserSlabOffset) {
+      this.host.uploader.freeSlab(state.slabByteOffset, state.byteLength);
+    }
+    this.assetAllocator.release(state.assetId);
+  }
+
   public async load(source: LoadableAudioSource, options?: LoadAudioOptions): Promise<SoundAsset> {
     this.assertNotDisposed();
-    return loadSingleAudioAsset(this.host, this.assetAllocator, source, options);
+    const asset = await loadSingleAudioAsset(this.host, this.assetAllocator, source, options);
+    this.registerManagedAsset(asset);
+    return asset;
   }
 
   public async loadBank(
@@ -347,17 +442,57 @@ export class SpatialAudio {
     signal?: AbortSignal,
   ): Promise<SoundBank> {
     this.assertNotDisposed();
-    return loadGabBank(this.host, this.assetAllocator, source, signal);
+    const bank = await loadGabBank(this.host, this.assetAllocator, source, signal);
+    for (let i = 0; i < bank.assets.length; i++) {
+      this.registerManagedAsset(bank.assets[i]!);
+    }
+    return bank;
   }
 
-  public unload(asset: SoundAsset | number): void {
+  public async stream(source: StreamSource, options: StreamOptions = {}): Promise<AudioStream> {
+    this.assertNotDisposed();
+    const stream = await AudioStream.create(source, this.streamBridge, this.streamSlotAllocator, options);
+    this.activeStreams.add(stream);
+    return stream;
+  }
+
+  public unload(asset: SoundAsset | AudioStream | number): void {
+    if (asset instanceof AudioStream) {
+      asset.unload();
+      return;
+    }
     const id = typeof asset === 'number' ? asset : asset.id;
-    this.assetAllocator.release(id);
+    const state = this.managedAssets.get(id);
+    if (!state) {
+      this.assetAllocator.release(id);
+      return;
+    }
+    if (state.freed) return;
+    state.pendingFree = true;
+    if (state.refCount <= 0) {
+      this.releaseManagedAsset(state);
+    }
   }
 
   public play(asset: SoundAsset | number, options: PlayOptions = {}): AudioVoice {
     this.assertNotDisposed();
     const assetId = typeof asset === 'number' ? asset : asset.id;
+    return this.playInternal(assetId, options);
+  }
+
+  private playInternal(
+    assetId: number,
+    options: PlayOptions = {},
+    onFinalize?: (voiceId: number, reason: VoiceEndReason) => void,
+  ): AudioVoice {
+    const assetState = this.managedAssets.get(assetId);
+    if (assetState && (assetState.pendingFree || assetState.freed)) {
+      throw new Error(`Cannot play SoundAsset #${assetId}: asset has already been unloaded`);
+    }
+    if (assetState) {
+      assetState.refCount++;
+    }
+
     const busId = resolveAudioBusId(options.bus ?? 'combat');
     const priority = options.priority ?? defaultPriorityForBus(busId);
     const looping = Boolean(options.loop ?? options.looping ?? false);
@@ -387,12 +522,28 @@ export class SpatialAudio {
     const explicitObstruction = options.obstruction !== undefined;
     const explicitOcclusion = options.occlusion !== undefined;
     const explicitReverbSend = options.reverbSend !== undefined;
+    const needsOcclusion =
+      spatial3d && (!explicitObstruction || !explicitOcclusion || !explicitReverbSend);
 
-    if (spatial3d && (!explicitObstruction || !explicitOcclusion || !explicitReverbSend) && this.occlusion.hasActiveGeometry()) {
-      const occ = this.occlusion.probeMeters(lxM, lyM, lzM, sxM, syM, szM, this.initialOccScratch);
-      if (!explicitObstruction) obstruction = occ.obstruction;
-      if (!explicitOcclusion) occlusion = occ.occlusion;
-      if (!explicitReverbSend) reverbSend = occ.reverbSend;
+    this.spawnsThisFrame++;
+    const deferProbe = this.spawnsThisFrame > SPAWN_BURST_DEFER_THRESHOLD;
+    let occlusionDirty = false;
+    let lastRaycastX = sxM;
+    let lastRaycastY = syM;
+    let lastRaycastZ = szM;
+
+    if (needsOcclusion && this.occlusion.hasActiveGeometry()) {
+      if (deferProbe) {
+        occlusionDirty = true;
+        lastRaycastX = Number.NaN;
+        lastRaycastY = Number.NaN;
+        lastRaycastZ = Number.NaN;
+      } else {
+        const occ = this.occlusion.probeMeters(lxM, lyM, lzM, sxM, syM, szM, this.initialOccScratch);
+        if (!explicitObstruction) obstruction = occ.obstruction;
+        if (!explicitOcclusion) occlusion = occ.occlusion;
+        if (!explicitReverbSend) reverbSend = occ.reverbSend;
+      }
     }
 
     const initialPitch = spatial3d
@@ -416,8 +567,8 @@ export class SpatialAudio {
 
     const voiceId = this.voiceAllocator.allocate(this.activeVoiceIds);
 
-    let resolveEnded!: (reason: 'eof' | 'stopped' | 'stolen' | 'disposed') => void;
-    const ended = new Promise<'eof' | 'stopped' | 'stolen' | 'disposed'>((res) => {
+    let resolveEnded!: (reason: VoiceEndReason) => void;
+    const ended = new Promise<VoiceEndReason>((res) => {
       resolveEnded = res;
     });
 
@@ -446,20 +597,22 @@ export class SpatialAudio {
       lastObstructionSent: obstruction,
       lastOcclusionSent: occlusion,
       lastReverbSent: reverbSend,
-      occlusionDirty: false,
-      lastRaycastX: sxM,
-      lastRaycastY: syM,
-      lastRaycastZ: szM,
+      occlusionDirty,
+      lastRaycastX,
+      lastRaycastY,
+      lastRaycastZ,
       spatialDirty: false,
       active: true,
       stopRequested: false,
+      flushedTick: -1,
+      onFinalize,
       ended,
       resolveEnded,
     };
 
     this.activeVoices.set(voiceId, record);
     this.activeVoiceIds.add(voiceId);
-    if (spatial3d && (!explicitObstruction || !explicitOcclusion || !explicitReverbSend)) {
+    if (needsOcclusion) {
       this.activeOcclusionTargets.push(record);
     }
 
@@ -544,7 +697,14 @@ export class SpatialAudio {
     }
 
     this.buses.stepFades(dtSeconds);
-    this.reverbZones.step(lxM, lyM, lzM, invScale);
+    this.reverbZones.step(lxM, lyM, lzM, invScale, this.snapshots.hasActiveReverbOverride());
+    this.snapshots.step(dtSeconds);
+
+    if (this.activeStreams.size > 0) {
+      for (const stream of this.activeStreams) {
+        stream.step(this.lastStreamRefillMask, dtSeconds);
+      }
+    }
 
     if (this.activeOcclusionTargets.length > 0 && this.occlusion.hasActiveGeometry()) {
       this.occlusion.stepTargets(lxM, lyM, lzM, invScale, this.activeOcclusionTargets);
@@ -554,8 +714,12 @@ export class SpatialAudio {
     const lvyMs = this.listener.velY * invScale;
     const lvzMs = this.listener.velZ * invScale;
 
+    const flushTick = ++this.simTick;
     for (const rec of this.activeVoices.values()) {
       if (!rec.active) continue;
+      if (rec.flushedTick < 0) {
+        rec.flushedTick = flushTick;
+      }
       if (this.doppler.enabled && rec.spatial3d) {
         rec.spatialDirty = true;
       }
@@ -574,34 +738,78 @@ export class SpatialAudio {
       );
     }
 
-    this.host.transport.flush(++this.simTick);
+    this.host.transport.flush(flushTick);
 
     const telem = this.host.readTelemetry(this.telemetryScratch);
     this.processEndedTelemetry(telem);
+    const prevRefillMask = this.lastStreamRefillMask;
+    this.lastStreamRefillMask = telem.streamRefillMask;
+    if (this.activeStreams.size > 0 && (telem.streamRefillMask & ~prevRefillMask) !== 0) {
+      for (const stream of this.activeStreams) {
+        stream.step(telem.streamRefillMask, 0);
+      }
+    }
+    this.spawnsThisFrame = 0;
     return telem;
   }
 
   public readTelemetry(out: AudioTelemetrySnapshot = createEmptyAudioTelemetry()): AudioTelemetrySnapshot {
     const snap = this.host.readTelemetry(out);
     this.processEndedTelemetry(snap);
+    this.lastStreamRefillMask = snap.streamRefillMask;
     return snap;
   }
 
   private processEndedTelemetry(telem: Readonly<AudioTelemetrySnapshot>): void {
-    const seq = telem.voiceEndedSeq;
-    if (seq !== this.lastVoiceEndedSeq) {
-      this.lastVoiceEndedSeq = seq;
-      const endedId = telem.lastEndedVoiceId;
+    const range = this.host.readVoiceEndedRange(
+      this.lastVoiceEndedSeq,
+      this.endedIdsScratch,
+      this.endedRangeScratch,
+    );
+    const delta = (range.seq - this.lastVoiceEndedSeq) >>> 0;
+    this.lastVoiceEndedSeq = range.seq;
+
+    for (let i = 0; i < range.ids.length; i++) {
+      const endedId = range.ids[i]!;
       const rec = this.activeVoices.get(endedId);
       if (rec && rec.active) {
-        this.finalizeVoiceRecord(rec, rec.stopRequested ? 'stopped' : 'eof');
+        this.finalizeVoiceRecord(rec, rec.stopRequested ? 'stopped' : rec.looping ? 'stolen' : 'eof');
       }
     }
 
-    if (telem.activeVoices === 0 && this.activeVoices.size > 0 && seq > 0) {
+    // Reconcile if > 32 voices ended within a single tick OR activeVoices dropped to 0
+    if (this.activeVoices.size > 0 && (delta > range.ids.length || (telem.activeVoices === 0 && delta > 0))) {
+      let remainingFlushed = 0;
       for (const rec of this.activeVoices.values()) {
-        if (!rec.looping && rec.active) {
-          this.finalizeVoiceRecord(rec, rec.stopRequested ? 'stopped' : 'eof');
+        if (rec.active && rec.flushedTick >= 0) {
+          remainingFlushed++;
+        }
+      }
+
+      if (remainingFlushed > telem.activeVoices) {
+        // First sweep all flushed stop-requested voices (when > 32 voices were stopped in one burst)
+        for (const rec of this.activeVoices.values()) {
+          if (remainingFlushed <= telem.activeVoices) break;
+          if (rec.active && rec.flushedTick >= 0 && rec.stopRequested) {
+            this.finalizeVoiceRecord(rec, 'stopped');
+            remainingFlushed--;
+          }
+        }
+        // Second sweep flushed non-looping voices that reached EOF in overflow
+        for (const rec of this.activeVoices.values()) {
+          if (remainingFlushed <= telem.activeVoices) break;
+          if (rec.active && rec.flushedTick >= 0 && !rec.looping) {
+            this.finalizeVoiceRecord(rec, 'eof');
+            remainingFlushed--;
+          }
+        }
+        // Third sweep oldest remaining flushed voices if > 32 voices were stolen in one frame
+        for (const rec of this.activeVoices.values()) {
+          if (remainingFlushed <= telem.activeVoices) break;
+          if (rec.active && rec.flushedTick >= 0) {
+            this.finalizeVoiceRecord(rec, 'stolen');
+            remainingFlushed--;
+          }
         }
       }
     }
@@ -619,6 +827,16 @@ export class SpatialAudio {
     if (occIdx >= 0) {
       this.activeOcclusionTargets.splice(occIdx, 1);
     }
+
+    const assetState = this.managedAssets.get(rec.assetId);
+    if (assetState) {
+      assetState.refCount = Math.max(0, assetState.refCount - 1);
+      if (assetState.pendingFree && assetState.refCount === 0) {
+        this.releaseManagedAsset(assetState);
+      }
+    }
+
+    rec.onFinalize?.(rec.voiceId, reason);
     rec.resolveEnded(reason);
   }
 
@@ -636,8 +854,15 @@ export class SpatialAudio {
       src.dispose();
     }
     this.sources.clear();
+    for (const stream of Array.from(this.activeStreams)) {
+      stream.unload();
+    }
+    this.activeStreams.clear();
     for (const rec of Array.from(this.activeVoices.values())) {
       this.finalizeVoiceRecord(rec, 'disposed');
+    }
+    for (const state of Array.from(this.managedAssets.values())) {
+      this.releaseManagedAsset(state);
     }
     await this.host.dispose();
   }

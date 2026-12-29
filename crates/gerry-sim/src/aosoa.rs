@@ -600,6 +600,114 @@ impl AoSoAWorld {
         )
     }
 
+    /// Reads an entity's current `(pos, quat, uniform_scale)` tuple.
+    #[inline(always)]
+    pub fn entity_pose_scale(&self, entity_id: u32) -> ([f32; 3], [f32; 4], f32) {
+        let idx = entity_id as usize;
+        if idx >= WORLD_MAX_ENTITIES {
+            return ([0.0; 3], [0.0, 0.0, 0.0, 1.0], 1.0);
+        }
+        let chunk = idx >> 2;
+        let lane = idx & 3;
+        let b = &self.bounds[chunk];
+        let t = &self.transforms[chunk];
+        (
+            [b.curr_px[lane], b.curr_py[lane], b.curr_pz[lane]],
+            [
+                t.curr_qx[lane],
+                t.curr_qy[lane],
+                t.curr_qz[lane],
+                t.curr_qw[lane],
+            ],
+            t.uniform_scale[lane],
+        )
+    }
+
+    /// Reads an entity's current linear velocity `[vx, vy, vz]`.
+    #[inline(always)]
+    pub fn entity_vel(&self, entity_id: u32) -> [f32; 3] {
+        let idx = entity_id as usize;
+        if idx >= WORLD_MAX_ENTITIES {
+            return [0.0; 3];
+        }
+        let chunk = idx >> 2;
+        let lane = idx & 3;
+        let m = &self.motion[chunk];
+        [m.vel_x[lane], m.vel_y[lane], m.vel_z[lane]]
+    }
+
+    /// Writes a topologically propagated parent-child pose into `entity_id`, snapshotting
+    /// `prev <- curr` before updating `curr` (unless `snap_prev == true`, where `prev == curr`).
+    #[inline(always)]
+    pub fn write_hierarchy_pose(
+        &mut self,
+        entity_id: u32,
+        pos: [f32; 3],
+        quat: [f32; 4],
+        scale: f32,
+        snap_prev: bool,
+    ) {
+        let idx = entity_id as usize;
+        if idx >= WORLD_MAX_ENTITIES {
+            return;
+        }
+        if !pos[0].is_finite() || !pos[1].is_finite() || !pos[2].is_finite() {
+            return;
+        }
+        let q_len_sq =
+            quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3];
+        let safe_quat = if q_len_sq.is_finite() && q_len_sq > 1.0e-12 {
+            let inv = 1.0 / q_len_sq.sqrt();
+            [quat[0] * inv, quat[1] * inv, quat[2] * inv, quat[3] * inv]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        let safe_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+
+        let chunk = idx >> 2;
+        let lane = idx & 3;
+        let b = &mut self.bounds[chunk];
+        let t = &mut self.transforms[chunk];
+
+        if snap_prev {
+            t.prev_px[lane] = pos[0];
+            t.prev_py[lane] = pos[1];
+            t.prev_pz[lane] = pos[2];
+            t.prev_qx[lane] = safe_quat[0];
+            t.prev_qy[lane] = safe_quat[1];
+            t.prev_qz[lane] = safe_quat[2];
+            t.prev_qw[lane] = safe_quat[3];
+        } else {
+            t.prev_px[lane] = b.curr_px[lane];
+            t.prev_py[lane] = b.curr_py[lane];
+            t.prev_pz[lane] = b.curr_pz[lane];
+            t.prev_qx[lane] = t.curr_qx[lane];
+            t.prev_qy[lane] = t.curr_qy[lane];
+            t.prev_qz[lane] = t.curr_qz[lane];
+            t.prev_qw[lane] = t.curr_qw[lane];
+        }
+
+        b.curr_px[lane] = pos[0];
+        b.curr_py[lane] = pos[1];
+        b.curr_pz[lane] = pos[2];
+        let old_scale = t.uniform_scale[lane];
+        t.uniform_scale[lane] = safe_scale;
+        if old_scale > 1.0e-6 && (old_scale - safe_scale).abs() > 1.0e-6 {
+            self.base_radius[idx] *= safe_scale / old_scale;
+            if b.bound_radius_padded[lane] >= 0.0 {
+                b.bound_radius_padded[lane] = self.base_radius[idx].max(0.05) + 0.5;
+            }
+        }
+        t.curr_qx[lane] = safe_quat[0];
+        t.curr_qy[lane] = safe_quat[1];
+        t.curr_qz[lane] = safe_quat[2];
+        t.curr_qw[lane] = safe_quat[3];
+    }
+
     /// Clears all component/tier masks and resets sentinel bounds on `entity_id` without heap allocations.
     #[inline]
     pub fn despawn_entity(&mut self, entity_id: u32) {

@@ -3,7 +3,7 @@
  * Generates and verifies deterministic `release-manifest.json` for Gerry Engine.
  *
  * Usage:
- *   node scripts/gen-release-manifest.mjs [--version 0.2.0] [--tag v0.2.0] [--wasm-dir packages/abi/wasm] [--release-dir release-dist] [--out release-dist/release-manifest.json] [--sync-cli] [--check <path>]
+ *   node scripts/gen-release-manifest.mjs [--version 0.3.0] [--tag v0.3.0] [--wasm-dir packages/abi/wasm] [--release-dir release-dist] [--out release-dist/release-manifest.json] [--sync-cli] [--check <path>]
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -22,7 +22,13 @@ export const DEFAULT_SIGNER_WORKFLOW =
 export const CANONICAL_WASM_ARTIFACTS = Object.freeze([
   { role: 'sim-simd128', name: 'gerry_sim_simd128.wasm' },
   { role: 'sim-relaxed', name: 'gerry_sim_relaxed.wasm' },
+  { role: 'sim-2d-simd128', name: 'gerry_sim_2d_simd128.wasm' },
+  { role: 'sim-2d-relaxed', name: 'gerry_sim_2d_relaxed.wasm' },
   { role: 'audio-dsp', name: 'gerry_audio_dsp.wasm' },
+]);
+
+export const OPTIONAL_WASM_ARTIFACTS = Object.freeze([
+  { role: 'audio-dsp-lite', name: 'gerry_audio_dsp.lite.wasm', optional: true },
 ]);
 
 export function measureBuffer(buf) {
@@ -72,15 +78,15 @@ export function atomicWriteFile(absPath, content) {
 
 export function readWorkspaceVersionAndAbi(repoRoot) {
   const cargoTomlPath = resolve(repoRoot, 'Cargo.toml');
-  let engine = '0.2.0';
+  let engine = '0.3.0';
   if (existsSync(cargoTomlPath)) {
     const cargo = readFileSync(cargoTomlPath, 'utf8');
     const match = /\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"/m.exec(cargo);
     if (match) engine = match[1];
   }
 
-  let abiVersion = '0x00020000';
-  let dspAbiVersion = '0x00020000';
+  let abiVersion = '0x00030000';
+  let dspAbiVersion = '0x00030000';
   const abiTsPath = resolve(repoRoot, 'packages/abi/src/index.ts');
   if (existsSync(abiTsPath)) {
     const abiTs = readFileSync(abiTsPath, 'utf8');
@@ -102,6 +108,8 @@ export function buildReleaseManifest({
   repo = DEFAULT_REPO_SLUG,
   signerWorkflow = DEFAULT_SIGNER_WORKFLOW,
   allowMissingWasm = false,
+  includeDim2 = true,
+  includeOptional = true,
 } = {}) {
   const meta = readWorkspaceVersionAndAbi(repoRoot);
   const rawVer = (version || meta.engine).replace(/^v/, '');
@@ -110,8 +118,14 @@ export function buildReleaseManifest({
   const resolvedWasmDir = resolve(repoRoot, wasmDir || releaseDir || 'packages/abi/wasm');
   const resolvedReleaseDir = releaseDir ? resolve(repoRoot, releaseDir) : resolvedWasmDir;
 
+  const artifacts = includeDim2
+    ? CANONICAL_WASM_ARTIFACTS
+    : CANONICAL_WASM_ARTIFACTS.filter(
+        (spec) => spec.role !== 'sim-2d-simd128' && spec.role !== 'sim-2d-relaxed',
+      );
+
   const files = [];
-  for (const spec of CANONICAL_WASM_ARTIFACTS) {
+  for (const spec of artifacts) {
     const filePath = resolve(resolvedWasmDir, spec.name);
     if (!existsSync(filePath)) {
       if (!allowMissingWasm) {
@@ -133,6 +147,22 @@ export function buildReleaseManifest({
       name: spec.name,
       ...stats,
     });
+  }
+
+  if (includeOptional) {
+    for (const spec of OPTIONAL_WASM_ARTIFACTS) {
+      const filePath = resolve(resolvedWasmDir, spec.name);
+      if (!existsSync(filePath)) {
+        continue;
+      }
+      const stats = measureBuffer(readFileSync(filePath));
+      files.push({
+        role: spec.role,
+        name: spec.name,
+        optional: true,
+        ...stats,
+      });
+    }
   }
 
   const tarballNames = [
@@ -230,7 +260,7 @@ export function runGenReleaseManifest(argv) {
   const opts = parseArgs(argv);
   if (opts.help) {
     console.log(
-      'Usage: node scripts/gen-release-manifest.mjs [--version 0.2.0] [--tag v0.2.0] [--wasm-dir <dir>] [--release-dir <dir>] [--out <path>] [--sync-cli] [--check <path>]',
+      'Usage: node scripts/gen-release-manifest.mjs [--version 0.3.0] [--tag v0.3.0] [--wasm-dir <dir>] [--release-dir <dir>] [--out <path>] [--sync-cli] [--check <path>]',
     );
     return 0;
   }
@@ -284,6 +314,7 @@ export function runGenReleaseManifest(argv) {
         name: f.name,
         sha256: f.sha256,
         bytes: f.bytes,
+        ...(f.optional === true ? { optional: true } : {}),
       })),
     };
     const cliText = `${JSON.stringify(cliManifest, null, 2)}\n`;

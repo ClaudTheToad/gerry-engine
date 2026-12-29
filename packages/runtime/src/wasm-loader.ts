@@ -1,0 +1,84 @@
+import type { EngineSimdTier, SimWasmExports } from './types';
+
+export interface LoadSimWasmOptions {
+  readonly simWasmBaseUrl?: string;
+  readonly simWasmBytesOverride?: BufferSource;
+  readonly dim?: 2 | 3;
+  readonly simdTier: EngineSimdTier;
+}
+
+export interface LoadedSimWasmModule {
+  readonly sim: SimWasmExports;
+  readonly simdTier: EngineSimdTier;
+}
+
+/**
+ * Fetches and instantiates `gerry_sim_*.wasm` with single-fetch guarantee
+ * (streaming when `application/wasm`, reusing the single fetched Response on fallback).
+ */
+export async function instantiateSimWasm(
+  url: string,
+  bytesOverride?: BufferSource,
+): Promise<SimWasmExports> {
+  if (bytesOverride) {
+    const res = await WebAssembly.instantiate(bytesOverride, {});
+    return res.instance.exports as unknown as SimWasmExports;
+  }
+
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(
+      `Failed to fetch simulation Wasm ${url}: HTTP ${resp.status}${resp.statusText ? ` ${resp.statusText}` : ''}`,
+    );
+  }
+
+  const contentType = (resp.headers?.get('content-type') ?? '').toLowerCase();
+  if (
+    typeof WebAssembly.instantiateStreaming === 'function' &&
+    contentType.includes('application/wasm')
+  ) {
+    const streamResp = typeof resp.clone === 'function' ? resp.clone() : null;
+    if (streamResp) {
+      try {
+        const res = await WebAssembly.instantiateStreaming(streamResp, {});
+        void resp.body?.cancel?.().catch(() => {});
+        return res.instance.exports as unknown as SimWasmExports;
+      } catch {
+        // Fallback to ArrayBuffer instantiation reusing the single already-fetched Response
+      }
+    }
+  }
+
+  const bytes = await resp.arrayBuffer();
+  const res = await WebAssembly.instantiate(bytes, {});
+  return res.instance.exports as unknown as SimWasmExports;
+}
+
+/**
+ * Selects and loads the 2D or 3D `gerry_sim` Wasm binary for the negotiated SIMD tier,
+ * degrading gracefully from `relaxed-simd` to strict IEEE `simd128` when unavailable.
+ */
+export async function loadSimWasmModule(
+  options: LoadSimWasmOptions,
+): Promise<LoadedSimWasmModule> {
+  if (options.simWasmBytesOverride) {
+    const sim = await instantiateSimWasm('', options.simWasmBytesOverride);
+    return { sim, simdTier: options.simdTier };
+  }
+
+  const baseUrl = (options.simWasmBaseUrl ?? 'wasm').replace(/\/+$/, '');
+  const prefix = options.dim === 2 ? 'gerry_sim_2d' : 'gerry_sim';
+
+  if (options.simdTier === 'relaxed-simd') {
+    try {
+      const sim = await instantiateSimWasm(`${baseUrl}/${prefix}_relaxed.wasm`);
+      return { sim, simdTier: 'relaxed-simd' };
+    } catch {
+      const sim = await instantiateSimWasm(`${baseUrl}/${prefix}_simd128.wasm`);
+      return { sim, simdTier: 'simd128' };
+    }
+  }
+
+  const sim = await instantiateSimWasm(`${baseUrl}/${prefix}_simd128.wasm`);
+  return { sim, simdTier: 'simd128' };
+}

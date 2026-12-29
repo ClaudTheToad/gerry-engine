@@ -18,7 +18,9 @@ env:
   CARGO_TERM_COLOR: always
   BINARYEN_VERSION: "version_134.a"
   BINARYEN_SHA256: "1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
-  WASM_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_audio_dsp.wasm"
+  WASM_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_sim_2d_simd128.wasm gerry_sim_2d_relaxed.wasm gerry_audio_dsp.wasm"
+  WASM_3D_FILES: "gerry_sim_simd128.wasm gerry_sim_relaxed.wasm gerry_audio_dsp.wasm"
+  WASM_2D_FILES: "gerry_sim_2d_simd128.wasm gerry_sim_2d_relaxed.wasm gerry_audio_dsp.wasm"
 
 jobs:
   lint:
@@ -258,6 +260,11 @@ jobs:
             test -f "apps/bench-harness/dist/wasm/${wasm}"
           done
 
+      - name: Measure sizes and verify README.md generated claims
+        run: |
+          node scripts/measure-sizes.mjs --out "${RUNNER_TEMP}/size-report.json"
+          node scripts/gen-claims.mjs --sizes "${RUNNER_TEMP}/size-report.json" --check --require-markers --allow-wasm-drift
+
       - name: Upload sandbox production dist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -338,8 +345,8 @@ jobs:
   e2e-ci:
     name: Playwright E2E (CI Software Profile on Vite Preview)
     runs-on: ubuntu-latest
-    needs: typescript-and-build
-    timeout-minutes: 30
+    needs: [rust-wasm, typescript-and-build]
+    timeout-minutes: 40
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -357,6 +364,12 @@ jobs:
 
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Download compiled Wasm binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-wasm-artifacts
+          path: packages/abi/wasm
 
       - name: Download sandbox production dist
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -400,6 +413,12 @@ jobs:
       - name: Install Playwright Chromium OS dependencies (cache hit)
         if: steps.playwright-cache.outputs.cache-hit == 'true'
         run: pnpm exec playwright install-deps chromium
+
+      - name: Sync Wasm release manifest and build publishable packages
+        run: |
+          node scripts/gen-release-manifest.mjs --wasm-dir packages/abi/wasm --sync-cli
+          node scripts/build-packages.mjs --copy-notices
+          node scripts/verify-packages.mjs
 
       - name: Run Playwright CI E2E gates against production vite preview
         env:
@@ -539,9 +558,27 @@ jobs:
             pnpm exec gerry wasm ensure --allow-unattested
             pnpm typecheck
             pnpm build
-            for wasm in ${WASM_FILES}; do
+            for wasm in ${WASM_3D_FILES}; do
               test -f "dist/wasm/${wasm}"
             done
-            pnpm exec gerry doctor
+            pnpm exec gerry doctor --bundle dist
             pnpm test:e2e
+          )
+
+          GAME_2D_DIR="${RUNNER_TEMP}/my-template-game-2d"
+          rm -rf "${GAME_2D_DIR}"
+          node packages/create-gerry-game/bin/create-gerry-game.mjs "${GAME_2D_DIR}" \
+            --yes --pm pnpm --mode 2d --no-install --no-git
+
+          (
+            cd "${GAME_2D_DIR}"
+            pnpm install --registry http://127.0.0.1:4873 --no-frozen-lockfile
+            export GERRY_WASM_MIRROR="file://${GITHUB_WORKSPACE}/packages/abi/wasm"
+            pnpm exec gerry wasm ensure --allow-unattested
+            pnpm typecheck
+            pnpm build
+            for wasm in ${WASM_2D_FILES}; do
+              test -f "dist/wasm/${wasm}"
+            done
+            pnpm exec gerry doctor --bundle dist
           )

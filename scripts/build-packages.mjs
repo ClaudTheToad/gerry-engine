@@ -52,7 +52,10 @@ const WORKER_STEMS = new Map([
   ['worklet-entry.ts', 'worklet-entry.js'],
   ['basis-transcoder.worker.ts', 'basis-transcoder.worker.js'],
   ['engine.worker.ts', 'engine.worker.js'],
+  ['opus-decoder.worker.ts', 'opus-decoder.worker.js'],
 ]);
+
+const STANDALONE_WORKER_ENTRIES = ['worklet-entry', 'opus-decoder.worker'];
 
 async function loadRolldown(repoRoot) {
   const requireFromRoot = createRequire(resolve(repoRoot, 'package.json'));
@@ -313,11 +316,14 @@ export function assertCleanDistOutput(distDir) {
         if (text.includes('data:application/wasm;base64,')) {
           throw new Error(`Forbidden base64-inlined Wasm found in built dist file '${abs}'.`);
         }
+        if (/\bnew\s+URL\(\s*['"]\.\/[^'"]+\.[cm]?ts['"]\s*,\s*import\.meta\.url\s*\)/.test(text)) {
+          throw new Error(`Forbidden unrewritten .ts worker URL found in built dist file '${abs}'.`);
+        }
         if (
-          entry.name === 'worklet-entry.js' &&
+          (entry.name === 'worklet-entry.js' || entry.name === 'opus-decoder.worker.js') &&
           (text.includes('./chunks/') || /(?:^|[;\n])\s*import\s*(?:[\w*{]|["'])/.test(text))
         ) {
-          throw new Error(`Built dist/worklet-entry.js '${abs}' must be self-contained without chunk imports.`);
+          throw new Error(`Built dist/${entry.name} '${abs}' must be self-contained without chunk imports.`);
         }
       }
     }
@@ -332,6 +338,202 @@ export function copyNoticesToPackage(repoRoot, pkgDir) {
       copyFileSync(src, dst);
     }
   }
+}
+
+const UNIVERSAL_MESHOPT_RESOLVER = `function resolveMeshoptimizerPath() {
+  try {
+    if (typeof import.meta.resolve === 'function') {
+      const resolvedUrl = import.meta.resolve('meshoptimizer');
+      if (resolvedUrl && resolvedUrl.startsWith('file:')) {
+        return fileURLToPath(resolvedUrl);
+      }
+    }
+  } catch {
+    // try next resolver
+  }
+  const reqCandidates = [];
+  try {
+    reqCandidates.push(createRequire(import.meta.url));
+  } catch {
+    // ignore
+  }
+  let cur = resolve(process.cwd());
+  while (true) {
+    for (const rel of [
+      'package.json',
+      'node_modules/@gerry-engine/renderer-webgpu/package.json',
+      'node_modules/meshoptimizer/package.json',
+    ]) {
+      const p = resolve(cur, rel);
+      if (existsSync(p)) {
+        try {
+          reqCandidates.push(createRequire(p));
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  const monoRendererPkg = resolve(__dirname, '../../../packages/renderer-webgpu/package.json');
+  if (existsSync(monoRendererPkg)) {
+    try {
+      reqCandidates.push(createRequire(monoRendererPkg));
+    } catch {
+      // ignore
+    }
+  }
+  for (const req of reqCandidates) {
+    try {
+      return req.resolve('meshoptimizer');
+    } catch {
+      // try next candidate
+    }
+  }
+  throw new Error(
+    "Could not resolve 'meshoptimizer'. Install '@gerry-engine/renderer-webgpu' or 'meshoptimizer' in your project.",
+  );
+}`;
+
+function copyCookerTree(srcDir, dstDir) {
+  mkdirSync(dstDir, { recursive: true });
+  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = resolve(srcDir, entry.name);
+    const dstPath = resolve(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyCookerTree(srcPath, dstPath);
+    } else if (entry.isFile()) {
+      copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+export async function stageCliCooker(repoRoot, cliPkgDir, rolldown) {
+  const srcCookerDir = resolve(repoRoot, 'tools/asset-cooker');
+  if (!existsSync(resolve(srcCookerDir, 'cli.mjs'))) {
+    return false;
+  }
+
+  const dstCookerDir = resolve(cliPkgDir, 'cooker');
+  rmSync(dstCookerDir, { recursive: true, force: true });
+  mkdirSync(dstCookerDir, { recursive: true });
+
+  for (const fileName of ['cli.mjs', 'cli.d.mts']) {
+    const srcFile = resolve(srcCookerDir, fileName);
+    if (existsSync(srcFile)) {
+      copyFileSync(srcFile, resolve(dstCookerDir, fileName));
+    }
+  }
+  for (const subDir of ['bundle', 'gcol', 'gltf', 'vat']) {
+    const srcSub = resolve(srcCookerDir, subDir);
+    if (existsSync(srcSub)) {
+      copyCookerTree(srcSub, resolve(dstCookerDir, subDir));
+    }
+  }
+
+  const materialsSrc = resolve(repoRoot, 'assets/collision-materials.json');
+  if (existsSync(materialsSrc)) {
+    copyFileSync(materialsSrc, resolve(dstCookerDir, 'collision-materials.json'));
+  }
+
+  // Bundle renderer-webgpu/src/asset-cooker-core.ts -> cooker/gltf/asset-cooker-core.js
+  // bridging 'meshoptimizer' through read-glb.mjs's universal loader.
+  const cookerCoreTs = resolve(repoRoot, 'packages/renderer-webgpu/src/asset-cooker-core.ts');
+  if (existsSync(cookerCoreTs)) {
+    const meshoptShimPlugin = {
+      name: 'gerry-cooker-meshopt-shim',
+      resolveId(source) {
+        if (source === 'meshoptimizer') return '\0gerry-cooker-meshopt';
+        if (source === './read-glb.mjs') return { id: './read-glb.mjs', external: true };
+        return null;
+      },
+      load(id) {
+        if (id === '\0gerry-cooker-meshopt') {
+          return `import { loadMeshoptimizer } from './read-glb.mjs';\nconst { MeshoptDecoder, MeshoptEncoder, MeshoptSimplifier } = await loadMeshoptimizer();\nexport { MeshoptDecoder, MeshoptEncoder, MeshoptSimplifier };\n`;
+        }
+        return null;
+      },
+    };
+    const coreBundle = await rolldown({
+      input: cookerCoreTs,
+      plugins: [meshoptShimPlugin],
+    });
+    await coreBundle.write({
+      file: resolve(dstCookerDir, 'gltf/asset-cooker-core.js'),
+      format: 'es',
+      minify: false,
+      sourcemap: false,
+    });
+    await coreBundle.close();
+  }
+
+  // Patch staged cook-mesh.mjs to import local ./asset-cooker-core.js
+  const stagedCookMesh = resolve(dstCookerDir, 'gltf/cook-mesh.mjs');
+  if (existsSync(stagedCookMesh)) {
+    const text = readFileSync(stagedCookMesh, 'utf8');
+    writeFileSync(
+      stagedCookMesh,
+      text.replace(
+        /['"]\.\.\/\.\.\/\.\.\/packages\/renderer-webgpu\/src\/asset-cooker-core\.ts['"]/g,
+        "'./asset-cooker-core.js'",
+      ),
+      'utf8',
+    );
+  }
+
+  // Patch staged gcol/materials.mjs default materials path to ../collision-materials.json
+  const stagedMaterials = resolve(dstCookerDir, 'gcol/materials.mjs');
+  if (existsSync(stagedMaterials)) {
+    const text = readFileSync(stagedMaterials, 'utf8');
+    writeFileSync(
+      stagedMaterials,
+      text.replace(
+        /['"]\.\.\/\.\.\/\.\.\/assets\/collision-materials\.json['"]/g,
+        "'../collision-materials.json'",
+      ),
+      'utf8',
+    );
+  }
+
+  // Patch staged gltf/read-glb.mjs for standalone npm meshoptimizer resolution
+  const stagedReadGlb = resolve(dstCookerDir, 'gltf/read-glb.mjs');
+  if (existsSync(stagedReadGlb)) {
+    let text = readFileSync(stagedReadGlb, 'utf8');
+    if (!text.includes('existsSync')) {
+      text = text.replace(
+        "import { readFileSync, statSync } from 'node:fs';",
+        "import { existsSync, readFileSync, statSync } from 'node:fs';",
+      );
+    }
+    text = text.replace(
+      /const repoRoot = resolve\(__dirname, '\.\.\/\.\.\/\.\.'\);\r?\nconst rendererPkgJson = resolve\(repoRoot, 'packages\/renderer-webgpu\/package\.json'\);\r?\nconst requireFromRenderer = createRequire\(rendererPkgJson\);/,
+      UNIVERSAL_MESHOPT_RESOLVER,
+    );
+    text = text.replace(
+      /requireFromRenderer\.resolve\('meshoptimizer'\)/g,
+      'resolveMeshoptimizerPath()',
+    );
+    writeFileSync(stagedReadGlb, text, 'utf8');
+  }
+
+  // Patch staged cli.mjs for standalone npm meshoptimizer resolution (used by --self-test)
+  const stagedCli = resolve(dstCookerDir, 'cli.mjs');
+  if (existsSync(stagedCli)) {
+    let text = readFileSync(stagedCli, 'utf8');
+    text = text.replace(
+      /const repoRoot = resolve\(__dirname, '\.\.\/\.\.'\);\r?\nconst rendererPkgJson = resolve\(repoRoot, 'packages\/renderer-webgpu\/package\.json'\);\r?\nconst requireFromRenderer = createRequire\(rendererPkgJson\);/,
+      UNIVERSAL_MESHOPT_RESOLVER,
+    );
+    text = text.replace(
+      /requireFromRenderer\.resolve\('meshoptimizer'\)/g,
+      'resolveMeshoptimizerPath()',
+    );
+    writeFileSync(stagedCli, text, 'utf8');
+  }
+
+  return true;
 }
 
 export async function buildPackages({
@@ -403,6 +605,9 @@ export async function buildPackages({
     const inputs = discoverBuildInputs(pkgDir, pkgJson);
     const entryKeys = Object.keys(inputs);
     if (entryKeys.length === 0) {
+      if (dirName === 'cli') {
+        await stageCliCooker(repoRoot, pkgDir, rolldown);
+      }
       // Pure .mjs package (e.g. @gerry-engine/cli, @gerry-engine/vite-plugin, create-gerry-game)
       built.push({ name: pkgJson.name, dirName, kind: 'pure-esm', entries: [] });
       continue;
@@ -433,11 +638,14 @@ export async function buildPackages({
     });
     const externals = collectPackageExternals(pkgJson);
 
-    // Bundle `worklet-entry` standalone so Vite consumers referencing `./worklet-entry.js` never 404 chunks
+    // Bundle `worklet-entry` and `opus-decoder.worker` standalone so consumers never 404 chunks or leak worker scope
     const mainInputs = { ...inputs };
-    const workletEntryInput = mainInputs['worklet-entry'];
-    if (workletEntryInput) {
-      delete mainInputs['worklet-entry'];
+    const standaloneEntries = [];
+    for (const standaloneName of STANDALONE_WORKER_ENTRIES) {
+      if (mainInputs[standaloneName]) {
+        standaloneEntries.push([standaloneName, mainInputs[standaloneName]]);
+        delete mainInputs[standaloneName];
+      }
     }
 
     if (Object.keys(mainInputs).length > 0) {
@@ -457,13 +665,13 @@ export async function buildPackages({
       await bundle.close();
     }
 
-    if (workletEntryInput) {
-      const workletBundle = await rolldown({
-        input: { 'worklet-entry': workletEntryInput },
+    for (const [standaloneName, standaloneInput] of standaloneEntries) {
+      const standaloneBundle = await rolldown({
+        input: { [standaloneName]: standaloneInput },
         external: externals,
         plugins: [sharedRewritePlugin],
       });
-      await workletBundle.write({
+      await standaloneBundle.write({
         dir: distDir,
         format: 'es',
         entryFileNames: '[name].js',
@@ -471,7 +679,7 @@ export async function buildPackages({
         minify,
         sourcemap: true,
       });
-      await workletBundle.close();
+      await standaloneBundle.close();
     }
 
     // Ensure bin entrypoints start with a Node shebang

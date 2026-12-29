@@ -280,3 +280,216 @@ fn nav_syncs_scene_door_group_toggle_via_dirty_aabb() {
     sim_scene_clear();
     sim_init();
 }
+
+#[cfg(all(feature = "dim2", not(feature = "dim3")))]
+#[test]
+fn dim2_nav_avoid_focus_tracks_xy_camera_and_door_toggle() {
+    use gerry_abi::{
+        GameCommand, NavPayload, Vec3Payload, GAME_OP_NAV_ASSIGN, GAME_OP_NAV_CONFIGURE,
+        GAME_OP_NAV_SET_AVOIDANCE, GAME_OP_NAV_SET_GOAL, GAME_OP_SET_CAMERA_POSE,
+        GAME_OP_SPAWN_LIGHT, GAME_WORLD_MODE_EMPTY, GERRY_ABI_VERSION, SPAWN_FLAG_TIER_B,
+        WORLD_FLAG_NAV_ENABLED,
+    };
+    use gerry_sim::{sim_cmd_ptr, sim_config_ptr, sim_entity_alloc, sim_init_configured};
+
+    let _guard = NAV_ABI_LOCK.lock().unwrap();
+    sim_scene_clear();
+    sim_init();
+
+    // Build a DIM2 GCOL vertical barrier at X=0 spanning Y in [20..30] (far from Z=0!).
+    let mat = GcolMaterial {
+        name_hash: 1,
+        absorption_u16: 50_000,
+        tau_mm: 0,
+        friction_u8: 75,
+        restitution_u8: 25,
+        mat_flags: GCOL_MAT_FLAG_ENCLOSURE_WALL,
+        surface_class: 2,
+        _reserved: 0,
+    };
+    let door = GcolBox {
+        center: [0.0, 25.0, 0.0],
+        half_extents: [0.8, 5.0, 0.5],
+        quat_xyzw: [0.0, 0.0, 0.0, 1.0],
+        angle_rad: 0.0,
+        _reserved: 0,
+    };
+    let s_door = GcolShape {
+        name_hash: 55,
+        kind: GCOL_SHAPE_BOX,
+        material_id: 0,
+        flags: GCOL_SHAPE_FLAG_PHYS
+            | GCOL_SHAPE_FLAG_ACOUSTIC
+            | GCOL_SHAPE_FLAG_AXIS_ALIGNED
+            | GCOL_SHAPE_FLAG_TOGGLEABLE,
+        group_id: 3,
+        box_ref: 0,
+        aabb_min: [-0.8, 20.0, -0.5],
+        aabb_max: [0.8, 30.0, 0.5],
+        ..GcolShape::zeroed()
+    };
+    let dir_start = GCOL_HEADER_BYTES;
+    let dir_bytes = 3 * GcolSectionEntry::SIZE;
+    let off_matl = align16(dir_start + dir_bytes);
+    let off_shap = align16(off_matl + GcolMaterial::SIZE);
+    let off_boxs = align16(off_shap + GcolShape::SIZE);
+    let total = align16(off_boxs + GcolBox::SIZE);
+    let entries = [
+        GcolSectionEntry {
+            tag: GCOL_TAG_MATL,
+            offset: off_matl as u32,
+            size: GcolMaterial::SIZE as u32,
+            count: 1,
+        },
+        GcolSectionEntry {
+            tag: GCOL_TAG_SHAP,
+            offset: off_shap as u32,
+            size: GcolShape::SIZE as u32,
+            count: 1,
+        },
+        GcolSectionEntry {
+            tag: GCOL_TAG_BOXS,
+            offset: off_boxs as u32,
+            size: GcolBox::SIZE as u32,
+            count: 1,
+        },
+    ];
+    let hdr = GcolHeader {
+        magic: GCOL_MAGIC,
+        version_major: GCOL_VERSION_MAJOR,
+        version_minor: 0,
+        flags: GCOL_FLAG_DIM2,
+        section_count: 3,
+        header_bytes: GCOL_HEADER_BYTES as u16,
+        total_bytes: total as u32,
+        shape_count: 1,
+        world_aabb_min: [-32.0, 0.0, -2.0],
+        world_aabb_max: [32.0, 48.0, 2.0],
+        payload_hash: 0,
+        cook_info: 0,
+        _reserved: 0,
+    };
+    let mut gcol = vec![0u8; total];
+    gcol[..GCOL_HEADER_BYTES].copy_from_slice(pod_bytes(&hdr));
+    for (i, e) in entries.iter().enumerate() {
+        let off = dir_start + i * GcolSectionEntry::SIZE;
+        gcol[off..off + GcolSectionEntry::SIZE].copy_from_slice(pod_bytes(e));
+    }
+    gcol[off_matl..off_matl + GcolMaterial::SIZE].copy_from_slice(pod_bytes(&mat));
+    gcol[off_shap..off_shap + GcolShape::SIZE].copy_from_slice(pod_bytes(&s_door));
+    gcol[off_boxs..off_boxs + GcolBox::SIZE].copy_from_slice(pod_bytes(&door));
+    let h = gcol_compute_blob_hash(&gcol);
+    gcol[48..56].copy_from_slice(&h.to_le_bytes());
+
+    let ptr = sim_scene_stage_alloc(gcol.len() as u32);
+    assert!(!ptr.is_null());
+    unsafe { core::ptr::copy_nonoverlapping(gcol.as_ptr(), ptr, gcol.len()) };
+    assert_eq!(sim_scene_commit(gcol.len() as u32), GCOL_STATUS_OK);
+
+    // Configure an empty world with navigation enabled (consumes the committed GCOL scene).
+    unsafe {
+        let cfg = &mut *sim_config_ptr();
+        *cfg = core::mem::zeroed();
+        cfg.abi_version = GERRY_ABI_VERSION;
+        cfg.mode = GAME_WORLD_MODE_EMPTY;
+        cfg.flags = WORLD_FLAG_NAV_ENABLED;
+        cfg.body_capacity = 64;
+        cfg.light_capacity = 128;
+        cfg.gravity = [0.0, -9.81, 0.0];
+        cfg.seed = 7;
+    }
+    sim_init_configured();
+
+    // Spawn 1 Tier-B entity near (4.0, 25.0) in XY and set camera at (4.0, 25.0, 0.0).
+    let eid = sim_entity_alloc();
+    assert_ne!(eid, u32::MAX);
+    unsafe {
+        let buf = &mut *sim_cmd_ptr();
+        buf.header.magic = gerry_abi::GAME_CMD_MAGIC;
+        buf.header.abi_version = GERRY_ABI_VERSION;
+        buf.header.capacity = gerry_abi::GAME_CMD_CAPACITY as u32;
+        buf.header.count = 6;
+
+        let mut c0: GameCommand = core::mem::zeroed();
+        c0.opcode = GAME_OP_SPAWN_LIGHT;
+        c0.aux16 = 1; // Tier-B crowd entity (`mask_tier_b_crowd`)
+        c0.target = eid;
+        c0.payload.spawn.pos = [4.0, 25.0, 0.0];
+        c0.payload.spawn.spawn_flags = SPAWN_FLAG_TIER_B;
+        buf.slots[0] = c0;
+
+        let mut c1: GameCommand = core::mem::zeroed();
+        c1.opcode = GAME_OP_SET_CAMERA_POSE;
+        c1.payload.vec3 = Vec3Payload {
+            v: [4.0, 25.0, 0.0],
+            p: [0.0; 3],
+        };
+        buf.slots[1] = c1;
+
+        let mut c2: GameCommand = core::mem::zeroed();
+        c2.opcode = GAME_OP_NAV_CONFIGURE;
+        c2.payload.nav = NavPayload {
+            coords: [-32.0, 0.0, 1.0, 0.0],
+            arg0: 64,
+            arg1: 48,
+        };
+        buf.slots[2] = c2;
+
+        let mut c3: GameCommand = core::mem::zeroed();
+        c3.opcode = GAME_OP_NAV_SET_GOAL;
+        c3.payload.nav = NavPayload {
+            coords: [12.0, 25.0, 0.0, 0.0],
+            arg0: 0,
+            arg1: 0,
+        };
+        buf.slots[3] = c3;
+
+        let mut c4: GameCommand = core::mem::zeroed();
+        c4.opcode = GAME_OP_NAV_ASSIGN;
+        c4.target = eid;
+        c4.payload.nav = NavPayload {
+            coords: [0.0, 0.0, 0.0, 2.0],
+            arg0: 0,
+            arg1: 0,
+        };
+        buf.slots[4] = c4;
+
+        let mut c5: GameCommand = core::mem::zeroed();
+        c5.opcode = GAME_OP_NAV_SET_AVOIDANCE;
+        c5.payload.nav = NavPayload {
+            coords: [4.0, 25.0, 6.0, 0.0],
+            arg0: 32,
+            arg1: 1,
+        };
+        buf.slots[5] = c5;
+    }
+
+    let _ = sim_step_frame(1.0 / 60.0);
+    // Also call C-ABI `sim_nav_set_avoidance` after camera moved to XY (4, 25) while Z=0.
+    sim_nav_set_avoidance(6.0, 32, 1);
+    let _ = sim_step_frame(1.0 / 60.0);
+
+    let stats = unsafe { *sim_nav_stats_ptr() };
+    assert!(
+        stats.near_agents >= 1,
+        "DIM2 avoidance focus must track camera XY (y=25), not XZ (z=0); near_agents={}",
+        stats.near_agents
+    );
+
+    let mut dir = [0.0f32; 2];
+    assert_eq!(
+        sim_nav_sample(0, 0.0, 25.0, dir.as_mut_ptr()),
+        NAV_SAMPLE_WALL
+    );
+    sim_scene_group_set(3, 0, 0);
+    for _ in 0..4 {
+        let _ = sim_step_frame(1.0 / 60.0);
+    }
+    assert_ne!(
+        sim_nav_sample(0, 0.0, 25.0, dir.as_mut_ptr()),
+        NAV_SAMPLE_WALL
+    );
+
+    sim_scene_clear();
+    sim_init();
+}

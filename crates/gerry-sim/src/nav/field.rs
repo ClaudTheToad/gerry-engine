@@ -1,7 +1,7 @@
 //! Time-Sliced Cost-Aware Octile Bucketed Dijkstra + Sliced Double-Buffered `i32x4` Flow Fields.
 
 use super::grid::NavGrid;
-use crate::simd_kernels::nav_flowgen_row_simd_i32x4;
+use crate::simd_kernels::{nav_flowgen_row_simd_i32x4, nav_flowgen_row_simd_u16x8};
 use gerry_abi::{
     NAV_AT_GOAL, NAV_GOAL_FLAG_REGION_LIMIT, NAV_MAX_CELLS, NAV_MAX_SLOTS, NAV_UNREACHED, NAV_WALL,
 };
@@ -78,16 +78,20 @@ impl Default for GoalBuildJob {
 /// across 4 goal slots (zero heap allocations).
 pub struct NavFieldSolver {
     pub flow_bufs: [[u8; NAV_MAX_CELLS]; NAV_FLOW_BUF_COUNT],
-    pub integ: [u16; NAV_MAX_CELLS],
     pub integ32: [i32; NAV_MAX_CELLS],
     bucket_head: [u16; NAV_DIJKSTRA_BUCKETS],
     bucket_nonempty: [u64; NAV_DIJKSTRA_BUCKETS / 64],
+    fast_b_len: [u16; 8],
+    fast_b_cursor: u16,
+    fast_b_mask: u8,
+    fast_uniform_job: bool,
     ll_prev: [u16; NAV_MAX_CELLS],
     ll_next: [u16; NAV_MAX_CELLS],
     cur_dist: i32,
     queued_count: usize,
     max_queue_cap: usize,
     flowgen_row: usize,
+    fast_u16_flow_ready: bool,
     pub overflow_dropped: u32,
     pub unreachable_goal_mask: u8,
     pub unreachable_goal_count: u32,
@@ -99,15 +103,22 @@ pub struct NavFieldSolver {
     pub lut_z: [f32; 16],
 }
 
+const FAST_BUCKET_CAP: usize = 2048; // 8 * 2048 * 2 B = 32 KiB inside `ll_next` (fits in L1d)
+
 impl NavFieldSolver {
+    /// Initializes an already zeroed `NavFieldSolver` inside `Box<NavWorld>` without stack staging.
     pub fn reset_in_place(&mut self) {
         for buf in &mut self.flow_bufs {
             buf.fill(NAV_UNREACHED);
         }
-        self.integ.fill(u16::MAX);
         self.integ32.fill(i32::MAX);
         self.bucket_head.fill(u16::MAX);
         self.bucket_nonempty.fill(0);
+        self.fast_b_len = [0; 8];
+        self.fast_b_cursor = 0;
+        self.fast_b_mask = 0;
+        self.fast_uniform_job = false;
+        self.fast_u16_flow_ready = false;
         self.ll_prev.fill(u16::MAX);
         self.ll_next.fill(u16::MAX);
         self.cur_dist = 0;
@@ -183,6 +194,8 @@ impl NavFieldSolver {
         self.flowgen_row = 0;
         self.cur_dist = 0;
         self.bucket_nonempty.fill(0);
+        self.fast_b_mask = 0;
+        self.fast_u16_flow_ready = false;
         for job in &mut self.jobs {
             if job.active {
                 job.pending_reset = true;
@@ -354,7 +367,7 @@ impl NavFieldSolver {
         self.queued_count -= 1;
     }
 
-    /// Checks queue capacity BEFORE writing `integ32[nb]` / `integ[nb]` so overflow never
+    /// Checks queue capacity BEFORE writing `integ32[nb]` so overflow never
     /// leaves unexpanded holes in the distance field.
     #[inline(always)]
     fn bucket_try_enqueue_new(&mut self, nb: usize, nd: i32) -> bool {
@@ -363,7 +376,6 @@ impl NavFieldSolver {
             return false;
         }
         self.integ32[nb] = nd;
-        self.integ[nb] = (nd as u32).min((u16::MAX as u32) - 1) as u16;
         self.bucket_insert(nb, nd);
         true
     }
@@ -372,8 +384,27 @@ impl NavFieldSolver {
     fn bucket_decrease_key(&mut self, nb: usize, old_dist: i32, new_dist: i32) {
         self.bucket_remove(nb, old_dist);
         self.integ32[nb] = new_dist;
-        self.integ[nb] = (new_dist as u32).min((u16::MAX as u32) - 1) as u16;
         self.bucket_insert(nb, new_dist);
+    }
+
+    #[inline(always)]
+    fn fast_try_enqueue8(&mut self, nb: usize, nd_shifted: u16) -> bool {
+        if self.queued_count >= self.max_queue_cap || nb >= NAV_MAX_CELLS {
+            self.overflow_dropped = self.overflow_dropped.saturating_add(1);
+            return false;
+        }
+        let b = (nd_shifted & 7) as usize;
+        let blen = self.fast_b_len[b] as usize;
+        if blen >= FAST_BUCKET_CAP {
+            self.overflow_dropped = self.overflow_dropped.saturating_add(1);
+            return false;
+        }
+        self.ll_prev[nb] = nd_shifted;
+        self.ll_next[b * FAST_BUCKET_CAP + blen] = nb as u16;
+        self.fast_b_len[b] = (blen + 1) as u16;
+        self.fast_b_mask |= 1u8 << b;
+        self.queued_count += 1;
+        true
     }
 
     #[inline(always)]
@@ -426,15 +457,29 @@ impl NavFieldSolver {
     }
 
     fn begin_slot_job(&mut self, slot: usize, grid: &NavGrid) {
+        self.begin_slot_job_with_mode(slot, grid, !grid.has_weighted_stamps);
+    }
+
+    fn begin_slot_job_with_mode(&mut self, slot: usize, grid: &NavGrid, allow_fast: bool) {
         let cells = grid.cell_count();
         let w = grid.desc.w as usize;
-        self.integ[..cells].fill(u16::MAX);
-        self.integ32[..cells].fill(i32::MAX);
-        self.bucket_head.fill(u16::MAX);
-        self.bucket_nonempty.fill(0);
-        self.ll_prev[..cells].fill(u16::MAX);
-        self.ll_next[..cells].fill(u16::MAX);
-        self.cur_dist = 0;
+        self.fast_uniform_job = allow_fast && cells <= NAV_MAX_CELLS;
+        self.fast_u16_flow_ready = false;
+        if self.fast_uniform_job {
+            // `ll_prev` stores `0` for walls, `0xFFFF` for unreached, `d_half + 1` for settled cells.
+            for (dst, &c) in self.ll_prev[..cells].iter_mut().zip(&grid.cost[..cells]) {
+                *dst = if c == NAV_WALL { 0 } else { u16::MAX };
+            }
+            self.fast_b_len = [0; 8];
+            self.fast_b_cursor = 0;
+            self.fast_b_mask = 0;
+            self.cur_dist = 1;
+        } else {
+            self.integ32[..cells].fill(i32::MAX);
+            self.bucket_head.fill(u16::MAX);
+            self.bucket_nonempty.fill(0);
+            self.cur_dist = 0;
+        }
         self.queued_count = 0;
         self.flowgen_row = 0;
 
@@ -450,7 +495,11 @@ impl NavFieldSolver {
                 continue;
             };
             let cell = (pz as usize) * w + (px as usize);
-            if self.integ32[cell] == i32::MAX && self.bucket_try_enqueue_new(cell, 0) {
+            if self.fast_uniform_job {
+                if self.ll_prev[cell] == u16::MAX && self.fast_try_enqueue8(cell, 1) {
+                    pushed_any = true;
+                }
+            } else if self.integ32[cell] == i32::MAX && self.bucket_try_enqueue_new(cell, 0) {
                 pushed_any = true;
             }
         }
@@ -521,56 +570,352 @@ impl NavFieldSolver {
         let mut expanded = 0u32;
         if self.flowgen_row == 0 {
             let wi = w as isize;
-            const CARD_OFFS: [isize; 4] = [1, 0, -1, 0];
-            while self.queued_count > 0 && expanded < slice_cells {
-                let Some((c, d)) = self.bucket_pop_min() else {
-                    break;
+            if self.fast_uniform_job {
+                const CARD_HALF: u16 = 5;
+                const DIAG_HALF: u16 = 7;
+                let region_limit_half: u16 = if region_limit_cost > 0 {
+                    ((region_limit_cost / 2) + 1).min(0xFFDF) as u16
+                } else {
+                    0
                 };
-                expanded += 1;
 
-                if region_limit_cost > 0 && d >= region_limit_cost {
-                    continue;
-                }
+                let mut b_len = self.fast_b_len;
+                let mut b_cursor = self.fast_b_cursor as usize;
+                let mut b_mask = self.fast_b_mask;
+                let mut cur_dist = self.cur_dist as u32;
+                let mut queued = self.queued_count;
+                let mut overflow = self.overflow_dropped;
+                let max_cap = self.max_queue_cap;
+                let mut overflowed_u16 = false;
+                let min_interior = w + 1;
+                let max_interior = cells.saturating_sub(w + 1);
 
-                // 4 Cardinal neighbors (cost = 10 * cell_cost)
-                let card_nbs = [c + 1, c + w, c - 1, c - w];
-                for nb in card_nbs {
-                    let cv = cost[nb];
-                    if cv == NAV_WALL {
-                        continue;
-                    }
-                    let nd = d + CARD_W * (cv as i32).max(1);
-                    let prev_d = self.integ32[nb];
-                    if nd < prev_d {
-                        if prev_d == i32::MAX {
-                            let _ = self.bucket_try_enqueue_new(nb, nd);
-                        } else {
-                            self.bucket_decrease_key(nb, prev_d, nd);
+                {
+                    let integ16 = &mut self.ll_prev[..cells];
+                    let buckets = &mut self.ll_next;
+                    assert!(integ16.len() >= cells && buckets.len() >= 8 * FAST_BUCKET_CAP);
+
+                    'wave: while b_mask != 0 && expanded < slice_cells && queued > 0 {
+                        if b_cursor == 0 {
+                            let rot = cur_dist & 7;
+                            let off = b_mask.rotate_right(rot).trailing_zeros();
+                            cur_dist += off;
+                        }
+                        if cur_dist >= 0xFFE0 {
+                            overflowed_u16 = true;
+                            break 'wave;
+                        }
+                        let d = cur_dist as u16;
+                        let cur_b = (d & 7) as usize;
+                        let len = b_len[cur_b] as usize;
+                        let base = cur_b * FAST_BUCKET_CAP;
+
+                        if region_limit_half > 0 && d >= region_limit_half {
+                            b_len[cur_b] = 0;
+                            b_cursor = 0;
+                            b_mask &= !(1u8 << cur_b);
+                            continue;
+                        }
+
+                        let b_card = ((d + CARD_HALF) & 7) as usize;
+                        let b_diag = ((d + DIAG_HALF) & 7) as usize;
+                        let nd_card = d + CARD_HALF;
+                        let nd_diag = d + DIAG_HALF;
+                        let card_base = b_card * FAST_BUCKET_CAP;
+                        let diag_base = b_diag * FAST_BUCKET_CAP;
+
+                        let mut card_len = b_len[b_card] as usize;
+                        let mut diag_len = b_len[b_diag] as usize;
+
+                        while b_cursor < len {
+                            if expanded >= slice_cells || queued == 0 {
+                                b_len[b_card] = card_len as u16;
+                                b_len[b_diag] = diag_len as u16;
+                                if card_len > 0 {
+                                    b_mask |= 1u8 << b_card;
+                                }
+                                if diag_len > 0 {
+                                    b_mask |= 1u8 << b_diag;
+                                }
+                                break 'wave;
+                            }
+                            let c = unsafe { *buckets.get_unchecked(base + b_cursor) } as usize;
+                            b_cursor += 1;
+
+                            let cur_best = unsafe { *integ16.get_unchecked(c) };
+                            if d != cur_best {
+                                continue;
+                            }
+                            queued -= 1;
+                            expanded += 1;
+
+                            if c < min_interior || c >= max_interior {
+                                continue;
+                            }
+
+                            let row_s = c + w;
+                            let row_n = c - w;
+                            unsafe {
+                                let p_e = *integ16.get_unchecked(c + 1);
+                                let p_w = *integ16.get_unchecked(c - 1);
+                                let p_s = *integ16.get_unchecked(row_s);
+                                let p_n = *integ16.get_unchecked(row_n);
+
+                                if queued + 8 <= max_cap
+                                    && card_len + 4 <= FAST_BUCKET_CAP
+                                    && diag_len + 4 <= FAST_BUCKET_CAP
+                                {
+                                    macro_rules! push_fast {
+                                        ($nb:expr, $nd:expr, $bbase:expr, $blen:expr) => {{
+                                            let nb = $nb;
+                                            let prev_d = *integ16.get_unchecked(nb);
+                                            if $nd < prev_d {
+                                                *integ16.get_unchecked_mut(nb) = $nd;
+                                                queued += (prev_d == u16::MAX) as usize;
+                                                *buckets.get_unchecked_mut($bbase + $blen) =
+                                                    nb as u16;
+                                                $blen += 1;
+                                            }
+                                        }};
+                                    }
+
+                                    if p_e != 0 && p_w != 0 && p_s != 0 && p_n != 0 {
+                                        if nd_card < p_e {
+                                            *integ16.get_unchecked_mut(c + 1) = nd_card;
+                                            queued += (p_e == u16::MAX) as usize;
+                                            *buckets.get_unchecked_mut(card_base + card_len) =
+                                                (c + 1) as u16;
+                                            card_len += 1;
+                                        }
+                                        if nd_card < p_s {
+                                            *integ16.get_unchecked_mut(row_s) = nd_card;
+                                            queued += (p_s == u16::MAX) as usize;
+                                            *buckets.get_unchecked_mut(card_base + card_len) =
+                                                row_s as u16;
+                                            card_len += 1;
+                                        }
+                                        if nd_card < p_w {
+                                            *integ16.get_unchecked_mut(c - 1) = nd_card;
+                                            queued += (p_w == u16::MAX) as usize;
+                                            *buckets.get_unchecked_mut(card_base + card_len) =
+                                                (c - 1) as u16;
+                                            card_len += 1;
+                                        }
+                                        if nd_card < p_n {
+                                            *integ16.get_unchecked_mut(row_n) = nd_card;
+                                            queued += (p_n == u16::MAX) as usize;
+                                            *buckets.get_unchecked_mut(card_base + card_len) =
+                                                row_n as u16;
+                                            card_len += 1;
+                                        }
+                                        push_fast!(row_s + 1, nd_diag, diag_base, diag_len);
+                                        push_fast!(row_s - 1, nd_diag, diag_base, diag_len);
+                                        push_fast!(row_n - 1, nd_diag, diag_base, diag_len);
+                                        push_fast!(row_n + 1, nd_diag, diag_base, diag_len);
+                                    } else {
+                                        if nd_card < p_e {
+                                            *integ16.get_unchecked_mut(c + 1) = nd_card;
+                                            queued += (p_e == u16::MAX) as usize;
+                                            *buckets.get_unchecked_mut(card_base + card_len) =
+                                                (c + 1) as u16;
+                                            card_len += 1;
+                                        }
+                                        if nd_card < p_s {
+                                            *integ16.get_unchecked_mut(row_s) = nd_card;
+                                            queued += (p_s == u16::MAX) as usize;
+                                            *buckets.get_unchecked_mut(card_base + card_len) =
+                                                row_s as u16;
+                                            card_len += 1;
+                                        }
+                                        if nd_card < p_w {
+                                            *integ16.get_unchecked_mut(c - 1) = nd_card;
+                                            queued += (p_w == u16::MAX) as usize;
+                                            *buckets.get_unchecked_mut(card_base + card_len) =
+                                                (c - 1) as u16;
+                                            card_len += 1;
+                                        }
+                                        if nd_card < p_n {
+                                            *integ16.get_unchecked_mut(row_n) = nd_card;
+                                            queued += (p_n == u16::MAX) as usize;
+                                            *buckets.get_unchecked_mut(card_base + card_len) =
+                                                row_n as u16;
+                                            card_len += 1;
+                                        }
+                                        if p_s != 0 {
+                                            if p_e != 0 {
+                                                push_fast!(row_s + 1, nd_diag, diag_base, diag_len);
+                                            }
+                                            if p_w != 0 {
+                                                push_fast!(row_s - 1, nd_diag, diag_base, diag_len);
+                                            }
+                                        }
+                                        if p_n != 0 {
+                                            if p_w != 0 {
+                                                push_fast!(row_n - 1, nd_diag, diag_base, diag_len);
+                                            }
+                                            if p_e != 0 {
+                                                push_fast!(row_n + 1, nd_diag, diag_base, diag_len);
+                                            }
+                                        }
+                                    }
+                                } else if card_len + 4 > FAST_BUCKET_CAP
+                                    || diag_len + 4 > FAST_BUCKET_CAP
+                                {
+                                    overflowed_u16 = true;
+                                    break 'wave;
+                                } else {
+                                    macro_rules! push_checked {
+                                        ($nb:expr, $nd:expr, $bbase:expr, $blen:expr) => {{
+                                            let nb = $nb;
+                                            let prev_d = *integ16.get_unchecked(nb);
+                                            if $nd < prev_d {
+                                                if prev_d == u16::MAX {
+                                                    if queued >= max_cap || $blen >= FAST_BUCKET_CAP
+                                                    {
+                                                        overflow = overflow.saturating_add(1);
+                                                    } else {
+                                                        *integ16.get_unchecked_mut(nb) = $nd;
+                                                        *buckets
+                                                            .get_unchecked_mut($bbase + $blen) =
+                                                            nb as u16;
+                                                        $blen += 1;
+                                                        queued += 1;
+                                                    }
+                                                } else if $blen < FAST_BUCKET_CAP {
+                                                    *integ16.get_unchecked_mut(nb) = $nd;
+                                                    *buckets.get_unchecked_mut($bbase + $blen) =
+                                                        nb as u16;
+                                                    $blen += 1;
+                                                }
+                                            }
+                                        }};
+                                    }
+                                    push_checked!(c + 1, nd_card, card_base, card_len);
+                                    push_checked!(row_s, nd_card, card_base, card_len);
+                                    push_checked!(c - 1, nd_card, card_base, card_len);
+                                    push_checked!(row_n, nd_card, card_base, card_len);
+                                    if p_s != 0 {
+                                        if p_e != 0 {
+                                            push_checked!(row_s + 1, nd_diag, diag_base, diag_len);
+                                        }
+                                        if p_w != 0 {
+                                            push_checked!(row_s - 1, nd_diag, diag_base, diag_len);
+                                        }
+                                    }
+                                    if p_n != 0 {
+                                        if p_w != 0 {
+                                            push_checked!(row_n - 1, nd_diag, diag_base, diag_len);
+                                        }
+                                        if p_e != 0 {
+                                            push_checked!(row_n + 1, nd_diag, diag_base, diag_len);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        b_len[cur_b] = 0;
+                        b_cursor = 0;
+                        b_mask &= !(1u8 << cur_b);
+                        b_len[b_card] = card_len as u16;
+                        b_len[b_diag] = diag_len as u16;
+                        if card_len > 0 {
+                            b_mask |= 1u8 << b_card;
+                        }
+                        if diag_len > 0 {
+                            b_mask |= 1u8 << b_diag;
                         }
                     }
                 }
 
-                // 4 Diagonal neighbors (cost = 14 * cell_cost) with strict corner-cutting guard
-                let diag_specs: [(isize, isize); 4] = [(1, 1), (-1, 1), (-1, -1), (1, -1)];
-                let _ = CARD_OFFS;
-                for (dx, dz) in diag_specs {
-                    let adj_x = (c as isize + dx) as usize;
-                    let adj_z = (c as isize + dz * wi) as usize;
-                    if cost[adj_x] == NAV_WALL || cost[adj_z] == NAV_WALL {
-                        continue;
-                    }
-                    let nb = (c as isize + dz * wi + dx) as usize;
-                    let cv = cost[nb];
-                    if cv == NAV_WALL {
-                        continue;
-                    }
-                    let nd = d + DIAG_W * (cv as i32).max(1);
-                    let prev_d = self.integ32[nb];
-                    if nd < prev_d {
-                        if prev_d == i32::MAX {
-                            let _ = self.bucket_try_enqueue_new(nb, nd);
+                if overflowed_u16 {
+                    // Long paths (>13,100 cells) or >2048 bucket spike promote seamlessly to 32-bit exact solver.
+                    self.begin_slot_job_with_mode(slot, grid, false);
+                    return self.step_build_slice_with_budget(
+                        grid,
+                        slice_cells_budget,
+                        flowgen_rows_budget,
+                    );
+                }
+
+                if queued == 0 || b_mask == 0 {
+                    queued = 0;
+                    b_len = [0; 8];
+                    b_cursor = 0;
+                    b_mask = 0;
+                    self.fast_uniform_job = false;
+                    self.fast_u16_flow_ready = true;
+                    for (dst32, slot16) in self.integ32[..cells]
+                        .iter_mut()
+                        .zip(&mut self.ll_prev[..cells])
+                    {
+                        let v = *slot16;
+                        if v == 0 || v == u16::MAX {
+                            *slot16 = u16::MAX;
+                            *dst32 = i32::MAX;
                         } else {
-                            self.bucket_decrease_key(nb, prev_d, nd);
+                            *dst32 = ((v as i32) - 1) * 2;
+                        }
+                    }
+                }
+                self.fast_b_len = b_len;
+                self.fast_b_cursor = b_cursor as u16;
+                self.fast_b_mask = b_mask;
+                self.cur_dist = cur_dist as i32;
+                self.queued_count = queued;
+                self.overflow_dropped = overflow;
+            } else {
+                const CARD_OFFS: [isize; 4] = [1, 0, -1, 0];
+                while self.queued_count > 0 && expanded < slice_cells {
+                    let Some((c, d)) = self.bucket_pop_min() else {
+                        break;
+                    };
+                    expanded += 1;
+
+                    if region_limit_cost > 0 && d >= region_limit_cost {
+                        continue;
+                    }
+
+                    // 4 Cardinal neighbors (cost = 10 * cell_cost)
+                    let card_nbs = [c + 1, c + w, c - 1, c - w];
+                    for nb in card_nbs {
+                        let cv = cost[nb];
+                        if cv == NAV_WALL {
+                            continue;
+                        }
+                        let nd = d + CARD_W * (cv as i32).max(1);
+                        let prev_d = self.integ32[nb];
+                        if nd < prev_d {
+                            if prev_d == i32::MAX {
+                                let _ = self.bucket_try_enqueue_new(nb, nd);
+                            } else {
+                                self.bucket_decrease_key(nb, prev_d, nd);
+                            }
+                        }
+                    }
+
+                    // 4 Diagonal neighbors (cost = 14 * cell_cost) with strict corner-cutting guard
+                    let diag_specs: [(isize, isize); 4] = [(1, 1), (-1, 1), (-1, -1), (1, -1)];
+                    let _ = CARD_OFFS;
+                    for (dx, dz) in diag_specs {
+                        let adj_x = (c as isize + dx) as usize;
+                        let adj_z = (c as isize + dz * wi) as usize;
+                        if cost[adj_x] == NAV_WALL || cost[adj_z] == NAV_WALL {
+                            continue;
+                        }
+                        let nb = (c as isize + dz * wi + dx) as usize;
+                        let cv = cost[nb];
+                        if cv == NAV_WALL {
+                            continue;
+                        }
+                        let nd = d + DIAG_W * (cv as i32).max(1);
+                        let prev_d = self.integ32[nb];
+                        if nd < prev_d {
+                            if prev_d == i32::MAX {
+                                let _ = self.bucket_try_enqueue_new(nb, nd);
+                            } else {
+                                self.bucket_decrease_key(nb, prev_d, nd);
+                            }
                         }
                     }
                 }
@@ -596,10 +941,19 @@ impl NavFieldSolver {
                 let end_row = (self.flowgen_row + flowgen_rows).min(h - 1);
                 let back_idx = self.back_flow_idx as usize;
                 let back_flow = &mut self.flow_bufs[back_idx][..cells];
-                for iz in self.flowgen_row..end_row {
-                    nav_flowgen_row_simd_i32x4(cost, &self.integ32[..cells], back_flow, w, iz);
-                    back_flow[iz * w] = NAV_WALL;
-                    back_flow[iz * w + (w - 1)] = NAV_WALL;
+                if self.fast_u16_flow_ready {
+                    let integ16 = &self.ll_prev[..cells];
+                    for iz in self.flowgen_row..end_row {
+                        nav_flowgen_row_simd_u16x8(cost, integ16, back_flow, w, iz);
+                        back_flow[iz * w] = NAV_WALL;
+                        back_flow[iz * w + (w - 1)] = NAV_WALL;
+                    }
+                } else {
+                    for iz in self.flowgen_row..end_row {
+                        nav_flowgen_row_simd_i32x4(cost, &self.integ32[..cells], back_flow, w, iz);
+                        back_flow[iz * w] = NAV_WALL;
+                        back_flow[iz * w + (w - 1)] = NAV_WALL;
+                    }
                 }
                 let rows_done = end_row.saturating_sub(self.flowgen_row);
                 flow_generated = (rows_done * (w - 2)) as u32;
@@ -615,6 +969,7 @@ impl NavFieldSolver {
                 self.jobs[slot].built_grid_hash = grid.grid_hash;
                 self.current_build_slot = None;
                 self.flowgen_row = 0;
+                self.fast_u16_flow_ready = false;
                 return (expanded, flow_generated);
             }
         }
@@ -637,9 +992,11 @@ impl NavFieldSolver {
 
     /// Synchronously finishes rebuilding any active/pending slots until `has_pending_work() == false`.
     pub fn build_all_sync(&mut self, grid: &NavGrid) {
-        let mut safety = (NAV_MAX_SLOTS * 256) + 16;
+        let cells = grid.cell_count().max(1) as u32;
+        let rows = grid.desc.h as usize;
+        let mut safety = (NAV_MAX_SLOTS * 8) + 16;
         while self.has_pending_work() && safety > 0 {
-            self.step_build_slice(grid);
+            self.step_build_slice_with_budget(grid, cells, rows);
             safety -= 1;
         }
     }

@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -34,12 +35,14 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
     mkdirSync(join(root, 'packages/abi/src'), { recursive: true });
     writeFileSync(
       join(root, 'packages/abi/src/index.ts'),
-      'export const GERRY_ABI_VERSION = 0x00020000 as const;\nexport const DSP_ABI_VERSION = 0x00020000 as const;\n',
+      'export const GERRY_ABI_VERSION = 0x00030000 as const;\nexport const DSP_ABI_VERSION = 0x00030000 as const;\n',
       'utf8',
     );
 
     writeFileSync(join(wasmDir, 'gerry_sim_simd128.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d, 1]));
     writeFileSync(join(wasmDir, 'gerry_sim_relaxed.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d, 2]));
+    writeFileSync(join(wasmDir, 'gerry_sim_2d_simd128.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d, 4]));
+    writeFileSync(join(wasmDir, 'gerry_sim_2d_relaxed.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d, 5]));
     writeFileSync(join(wasmDir, 'gerry_audio_dsp.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d, 3]));
     writeFileSync(join(wasmDir, 'gerry-engine-template-v0.2.0.tar.gz'), Buffer.from('template-tar'));
 
@@ -53,10 +56,46 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
     expect(manifest.engine).toBe('0.2.0');
     expect(manifest.tag).toBe('v0.2.0');
     expect(manifest.repo).toBe('alexandrecoutu82-source/gerry-engine');
-    expect(manifest.abiVersion).toBe('0x00020000');
-    expect(manifest.files).toHaveLength(3);
+    expect(manifest.abiVersion).toBe('0x00030000');
+    expect(manifest.dspAbiVersion).toBe('0x00030000');
+    expect(manifest.files).toHaveLength(5);
+    expect(manifest.files.map((f) => f.role)).toEqual([
+      'sim-simd128',
+      'sim-relaxed',
+      'sim-2d-simd128',
+      'sim-2d-relaxed',
+      'audio-dsp',
+    ]);
     expect(manifest.files[0]?.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(manifest.tarballs).toHaveLength(1);
+
+    // Optional audio-dsp-lite is included when present on disk
+    writeFileSync(join(wasmDir, 'gerry_audio_dsp.lite.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d, 6]));
+    const manifestWithLite = buildReleaseManifest({
+      repoRoot: root,
+      version: '0.2.0',
+      tag: 'v0.2.0',
+      wasmDir: 'release-dist',
+      releaseDir: 'release-dist',
+    });
+    expect(manifestWithLite.files).toHaveLength(6);
+    expect(manifestWithLite.files[5]).toMatchObject({
+      role: 'audio-dsp-lite',
+      name: 'gerry_audio_dsp.lite.wasm',
+      optional: true,
+    });
+    rmSync(join(wasmDir, 'gerry_audio_dsp.lite.wasm'));
+
+    // Backward-compat includeDim2: false builds legacy 3-artifact manifest
+    const legacyManifest = buildReleaseManifest({
+      repoRoot: root,
+      version: '0.2.0',
+      tag: 'v0.2.0',
+      wasmDir: 'release-dist',
+      releaseDir: 'release-dist',
+      includeDim2: false,
+    } as Parameters<typeof buildReleaseManifest>[0]);
+    expect(legacyManifest.files).toHaveLength(3);
 
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const outPath = join(root, 'release-dist/release-manifest.json');
@@ -111,6 +150,24 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
 
     writeFileSync(join(tmpPkg, 'dist/index.js'), 'import w from "./a.ts?worker&url";', 'utf8');
     expect(() => assertCleanDistOutput(join(tmpPkg, 'dist'))).toThrow(/\?worker&url/i);
+
+    writeFileSync(
+      join(tmpPkg, 'dist/index.js'),
+      'const u = new URL("./opus-decoder.worker.ts", import.meta.url);',
+      'utf8',
+    );
+    expect(() => assertCleanDistOutput(join(tmpPkg, 'dist'))).toThrow(/unrewritten \.ts worker URL/i);
+
+    writeFileSync(join(tmpPkg, 'dist/index.js'), 'export const ok = 1;', 'utf8');
+    writeFileSync(
+      join(tmpPkg, 'dist/opus-decoder.worker.js'),
+      'import { x } from "./chunks/shared.js"; self.onmessage = () => x;',
+      'utf8',
+    );
+    expect(() => assertCleanDistOutput(join(tmpPkg, 'dist'))).toThrow(
+      /opus-decoder\.worker\.js.*without chunk imports/i,
+    );
+    rmSync(join(tmpPkg, 'dist/opus-decoder.worker.js'));
 
     writeFileSync(join(tmpPkg, 'package.json'), JSON.stringify({ name: 'bad-pkg', private: false }), 'utf8');
     const badRes = verifySinglePackage(tmpPkg);
@@ -212,9 +269,162 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
     expect(md).toContain('`gerry_audio_dsp.wasm`');
     expect(md).toContain('`@gerry-engine/audio-host`');
     expect(renderClaimsMarkdown(manifest, sizes)).toContain('114.7 KB');
+
+    // CLI subprocess: --check --require-markers fails when markers are absent and passes when valid
+    const genClaimsScript = resolve(REPO_ROOT, 'scripts/gen-claims.mjs');
+    const passProc = spawnSync(
+      process.execPath,
+      [
+        genClaimsScript,
+        '--root',
+        root,
+        '--manifest',
+        'release-manifest.json',
+        '--sizes',
+        'size-report.json',
+        '--check',
+        '--require-markers',
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(passProc.status).toBe(0);
+
+    writeFileSync(join(root, 'README.md'), '# Gerry Engine (no markers)\n', 'utf8');
+    const missingMarkersProc = spawnSync(
+      process.execPath,
+      [
+        genClaimsScript,
+        '--root',
+        root,
+        '--manifest',
+        'release-manifest.json',
+        '--sizes',
+        'size-report.json',
+        '--check',
+        '--require-markers',
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(missingMarkersProc.status).toBe(1);
+    expect(missingMarkersProc.stderr).toMatch(/missing.*claims:start/i);
   });
 
-  it('builds pure-ESM packages cleanly via scripts/build-packages.mjs', async () => {
+  it('allows minor .wasm and audio-host drift only with --allow-wasm-drift while rejecting pure-JS or manifest drift', () => {
+    const root = makeTempDir('gerry-claims-drift-');
+    const wasmDir = join(root, 'wasm');
+    const audioHostDist = join(root, 'packages/audio-host/dist');
+    const runtimeDist = join(root, 'packages/runtime/dist');
+    mkdirSync(wasmDir, { recursive: true });
+    mkdirSync(audioHostDist, { recursive: true });
+    mkdirSync(runtimeDist, { recursive: true });
+
+    const wasmBytes = Buffer.alloc(120_000);
+    let prng = 0x12345678;
+    for (let i = 0; i < wasmBytes.length; i++) {
+      prng ^= prng << 13;
+      prng ^= prng >>> 17;
+      prng ^= prng << 5;
+      wasmBytes[i] = prng & 0xff;
+    }
+    writeFileSync(join(wasmDir, 'gerry_audio_dsp.wasm'), wasmBytes);
+    writeFileSync(join(audioHostDist, 'gerry_audio_dsp.wasm'), wasmBytes);
+    writeFileSync(join(audioHostDist, 'index.js'), 'export const host = "alpha";\n', 'utf8');
+    writeFileSync(join(runtimeDist, 'index.js'), 'export const runtime = "stable-js";\n', 'utf8');
+
+    const manifest = {
+      tag: 'v0.3.0',
+      files: [{ name: 'gerry_audio_dsp.wasm', bytes: wasmBytes.length, sha256: 'b'.repeat(64) }],
+    };
+    writeFileSync(join(root, 'release-manifest.json'), JSON.stringify(manifest), 'utf8');
+    writeFileSync(
+      join(root, 'README.md'),
+      '# Gerry Engine\n\n<!-- claims:start -->\nold\n<!-- claims:end -->\n',
+      'utf8',
+    );
+
+    const baselineSizes = measureRepositorySizes({ repoRoot: root, wasmDir: 'wasm' });
+    writeFileSync(join(root, 'size-report.json'), JSON.stringify(baselineSizes), 'utf8');
+    runGenClaims({
+      repoRoot: root,
+      manifestPath: 'release-manifest.json',
+      sizesPath: 'size-report.json',
+    });
+
+    // Simulate minor cross-OS / compiler drift in compiled .wasm & wasm-embedding audio-host only:
+    // replace a 6 KB slice with repeating zeros so compressed gzip9/brotli11 changes by several KB
+    // while raw .wasm size remains identical to the manifest.
+    const driftedWasm = Buffer.from(wasmBytes);
+    driftedWasm.fill(0, 0, 6_000);
+    writeFileSync(join(wasmDir, 'gerry_audio_dsp.wasm'), driftedWasm);
+    writeFileSync(join(audioHostDist, 'gerry_audio_dsp.wasm'), driftedWasm);
+    const driftedSizes = measureRepositorySizes({ repoRoot: root, wasmDir: 'wasm' });
+    writeFileSync(join(root, 'size-report.json'), JSON.stringify(driftedSizes), 'utf8');
+
+    // Strict default rejects .wasm / audio-host drift
+    expect(
+      runGenClaims({
+        repoRoot: root,
+        manifestPath: 'release-manifest.json',
+        sizesPath: 'size-report.json',
+        check: true,
+        requireMarkers: true,
+      }).ok,
+    ).toBe(false);
+
+    // --allow-wasm-drift accepts minor .wasm and audio-host compressed/embedded deltas
+    const driftAllowed = runGenClaims({
+      repoRoot: root,
+      manifestPath: 'release-manifest.json',
+      sizesPath: 'size-report.json',
+      check: true,
+      requireMarkers: true,
+      allowWasmDrift: true,
+    });
+    expect(driftAllowed.ok).toBe(true);
+    expect(driftAllowed.driftedFiles).toEqual(['README.md']);
+
+    // Manifest tag/checksum drift must STILL fail even with --allow-wasm-drift
+    writeFileSync(
+      join(root, 'release-manifest.json'),
+      JSON.stringify({
+        tag: 'v0.3.1',
+        files: [{ name: 'gerry_audio_dsp.wasm', bytes: wasmBytes.length, sha256: 'c'.repeat(64) }],
+      }),
+      'utf8',
+    );
+    expect(
+      runGenClaims({
+        repoRoot: root,
+        manifestPath: 'release-manifest.json',
+        sizesPath: 'size-report.json',
+        check: true,
+        requireMarkers: true,
+        allowWasmDrift: true,
+      }).ok,
+    ).toBe(false);
+    writeFileSync(join(root, 'release-manifest.json'), JSON.stringify(manifest), 'utf8');
+
+    // Pure-JS package change must STILL fail even with --allow-wasm-drift
+    writeFileSync(
+      join(runtimeDist, 'index.js'),
+      `export const runtime = "${'x'.repeat(500)}";\n`,
+      'utf8',
+    );
+    const pureJsDriftSizes = measureRepositorySizes({ repoRoot: root, wasmDir: 'wasm' });
+    writeFileSync(join(root, 'size-report.json'), JSON.stringify(pureJsDriftSizes), 'utf8');
+    expect(
+      runGenClaims({
+        repoRoot: root,
+        manifestPath: 'release-manifest.json',
+        sizesPath: 'size-report.json',
+        check: true,
+        requireMarkers: true,
+        allowWasmDrift: true,
+      }).ok,
+    ).toBe(false);
+  });
+
+  it('builds pure-ESM packages cleanly via scripts/build-packages.mjs and isolates opus-decoder.worker.js', async () => {
     const built = await buildPackages({
       repoRoot: REPO_ROOT,
       packageNames: ['cli', 'vite-plugin', 'create-gerry-game'],
@@ -225,5 +435,80 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
       '@gerry-engine/vite-plugin',
       'create-gerry-game',
     ]);
-  });
+
+    const builtAudio = await buildPackages({
+      repoRoot: REPO_ROOT,
+      packageNames: ['audio'],
+      emitDts: true,
+    });
+    expect(builtAudio[0]?.entries).toContain('opus-decoder.worker');
+    const audioDist = join(REPO_ROOT, 'packages/audio/dist');
+    const workerCode = readFileSync(join(audioDist, 'opus-decoder.worker.js'), 'utf8');
+    const indexCode = readFileSync(join(audioDist, 'index.js'), 'utf8');
+    expect(workerCode).not.toContain('./chunks/');
+    expect(workerCode).not.toMatch(/(?:^|[;\n])\s*import\s*(?:[\w*{]|["'])/);
+    expect(indexCode).not.toContain('./opus-decoder.worker.ts');
+    expect(indexCode).toContain('./opus-decoder.worker.js');
+
+    // Stage bundled @gerry-engine/cli cooker/ (standalone npm cook support) and verify it runs without tools/
+    const builtCli = await buildPackages({
+      repoRoot: REPO_ROOT,
+      packageNames: ['cli'],
+      emitDts: false,
+    });
+    expect(builtCli[0]?.name).toBe('@gerry-engine/cli');
+    const stagedCookerDir = join(REPO_ROOT, 'packages/cli/cooker');
+    expect(existsSync(join(stagedCookerDir, 'cli.mjs'))).toBe(true);
+    expect(existsSync(join(stagedCookerDir, 'collision-materials.json'))).toBe(true);
+    expect(existsSync(join(stagedCookerDir, 'gltf/asset-cooker-core.js'))).toBe(true);
+
+    // Run staged cooker/cli.mjs --cook-collision and --cook-mesh standalone in tmpdir
+    const tmpCook = makeTempDir('gerry-staged-cooker-');
+    const tmjPath = join(tmpCook, 'map.tmj');
+    const gcolPath = join(tmpCook, 'map.gcol');
+    writeFileSync(
+      tmjPath,
+      JSON.stringify({
+        type: 'map',
+        tiledversion: '1.10.2',
+        width: 4,
+        height: 4,
+        tilewidth: 32,
+        tileheight: 32,
+        layers: [
+          {
+            type: 'objectgroup',
+            name: 'collision',
+            objects: [{ id: 1, name: 'wall', x: 0, y: 0, width: 64, height: 32 }],
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const stagedCollisionProc = spawnSync(
+      process.execPath,
+      [join(stagedCookerDir, 'cli.mjs'), '--cook-collision', tmjPath, gcolPath, '--dim', '2', '--ppm', '32'],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    expect(stagedCollisionProc.status).toBe(0);
+    expect(existsSync(gcolPath)).toBe(true);
+
+    // Verify staged cooker/gltf/cook-mesh.mjs loads bundled asset-cooker-core.js & meshoptimizer cleanly
+    const stagedSelfTestProc = spawnSync(
+      process.execPath,
+      [join(stagedCookerDir, 'cli.mjs'), '--help'],
+      { cwd: tmpCook, encoding: 'utf8' },
+    );
+    expect(stagedSelfTestProc.status).toBe(0);
+    expect(stagedSelfTestProc.stdout).toContain('--cook-mesh');
+
+    // Verify staged meshoptimizer self-test runs cleanly via universal resolver
+    const stagedMeshoptProc = spawnSync(
+      process.execPath,
+      [join(stagedCookerDir, 'cli.mjs'), '--self-test'],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    expect(stagedMeshoptProc.status).toBe(0);
+    expect(JSON.parse(stagedMeshoptProc.stdout).status).toBe('ok');
+  }, 30_000);
 });

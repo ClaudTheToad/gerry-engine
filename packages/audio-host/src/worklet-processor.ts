@@ -17,16 +17,29 @@ import {
 } from './transports';
 import { type AudioDspWasmExports, instantiateAudioDspSync } from './wasm-loader';
 import type { AudioDspProfile } from './wasm-url';
-import { AUDIO_QUANTUM_FRAMES_CONST } from './worklet-constants';
+import {
+  AUDIO_QUANTUM_FRAMES_CONST,
+  ENGINE_AUDIO_WORKLET_PROCESSOR_NAME,
+  PCM_CHUNK_ACK_OFFSET_WORDS,
+  PCM_CHUNK_ACK_OK,
+  PCM_CHUNK_ACK_REJECTED,
+  PCM_CHUNK_HEADER_BYTES,
+  PCM_CHUNK_MAX_PAYLOAD_BYTES,
+  PCM_CHUNK_TOKEN_OFFSET_WORDS,
+  PCM_CHUNK_TOTAL_BYTES,
+  PCM_CHUNK_TRANSFER_MAGIC,
+} from './worklet-constants';
 
-export const PCM_CHUNK_TRANSFER_MAGIC = 0x5043_4d31 as const; // "PCM1"
-export const PCM_CHUNK_HEADER_BYTES = 64 as const;
-export const PCM_CHUNK_MAX_PAYLOAD_BYTES = 65_536 as const;
-export const PCM_CHUNK_TOTAL_BYTES = 65_600 as const; // 64 + 65,536
-export const PCM_CHUNK_ACK_OFFSET_WORDS = 4 as const;
-export const PCM_CHUNK_TOKEN_OFFSET_WORDS = 5 as const;
-export const PCM_CHUNK_ACK_OK = 1 as const;
-export const PCM_CHUNK_ACK_REJECTED = 2 as const;
+export {
+  PCM_CHUNK_ACK_OFFSET_WORDS,
+  PCM_CHUNK_ACK_OK,
+  PCM_CHUNK_ACK_REJECTED,
+  PCM_CHUNK_HEADER_BYTES,
+  PCM_CHUNK_MAX_PAYLOAD_BYTES,
+  PCM_CHUNK_TOKEN_OFFSET_WORDS,
+  PCM_CHUNK_TOTAL_BYTES,
+  PCM_CHUNK_TRANSFER_MAGIC,
+};
 
 /** Zero-alloc Mode B circular command queue capacity (`512` packets = all 4 × 128 in-flight pool batches). */
 const MODE_B_QUEUE_CAPACITY = 512 as const;
@@ -122,6 +135,7 @@ export class EngineAudioWorkletKernel {
   private localTail = 0;
   private pendingInboxCount = 0;
   private lastQuantumUsQ8 = 0;
+  private lastPublishedVoiceEndedSeq = -1;
   private emaQuantumMs = 0.12;
   private readonly hasPerfNow =
     typeof performance !== 'undefined' && typeof performance.now === 'function';
@@ -183,6 +197,7 @@ export class EngineAudioWorkletKernel {
     this.recentUsSum = 0;
     this.warmupQuantaRemaining = UNDERRUN_WARMUP_QUANTA;
     this.lastQuantumUsQ8 = 0;
+    this.lastPublishedVoiceEndedSeq = -1;
     this.emaQuantumMs = 0.12;
     this.shutdownRequested = false;
     return exp;
@@ -243,7 +258,7 @@ export class EngineAudioWorkletKernel {
   }
 
   /**
-   * Handles initialization, `SHUTDOWN`, `SUSPENDED`, Mode B `4,160 B` Transferable command batches,
+   * Handles initialization, `SHUTDOWN`, `SUSPENDED`, Mode B `4,224 B` Transferable command batches,
    * and `65,600 B` PCM/ADPCM pages. Executes strictly BETWEEN `process()` quanta on the worklet message loop.
    */
   public handleControlMessage(data: unknown): void {
@@ -388,7 +403,7 @@ export class EngineAudioWorkletKernel {
           this.exports?.dsp_report_underrun?.(dropped);
         }
 
-        // Stamp latest AudioWorklet telemetry into bytes 16..40 before returning ownership
+        // Stamp latest AudioWorklet telemetry into bytes 16..112 before returning ownership
         const tBase = this.telemU32Base;
         batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.activeVoices >>> 2] = wasmU32[tBase]!;
         batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.quantumUsQ8 >>> 2] = this.lastQuantumUsQ8;
@@ -398,6 +413,10 @@ export class EngineAudioWorkletKernel {
         batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.streamRefillMask >>> 2] = wasmU32[tBase + 5]!;
         batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.voiceEndedSeq >>> 2] = wasmU32[tBase + 6]!;
         batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.lastEndedVoiceId >>> 2] = wasmU32[tBase + 7]!;
+        const ringDstBase = AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.voiceEndedRingPacked >>> 2;
+        for (let i = 0; i < 16; i++) {
+          batchU32[ringDstBase + i] = wasmU32[tBase + 8 + i]!;
+        }
       }
     }
 
@@ -645,8 +664,16 @@ export class EngineAudioWorkletKernel {
       Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.peakRBits, wasmU32[tBase + 3]!);
       Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.underrunCount, wasmU32[tBase + 4]!);
       Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.streamRefillMask, wasmU32[tBase + 5]!);
-      Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.voiceEndedSeq, wasmU32[tBase + 6]!);
-      Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.lastEndedVoiceId, wasmU32[tBase + 7]!);
+      const endedSeq = wasmU32[tBase + 6]! >>> 0;
+      if (endedSeq !== this.lastPublishedVoiceEndedSeq) {
+        this.lastPublishedVoiceEndedSeq = endedSeq;
+        const sabRingBase = AUDIO_SPSC_U32_INDEX.voiceEndedRingPackedBase;
+        for (let i = 0; i < 16; i++) {
+          Atomics.store(sabU32, sabRingBase + i, wasmU32[tBase + 8 + i]!);
+        }
+        Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.lastEndedVoiceId, wasmU32[tBase + 7]!);
+        Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.voiceEndedSeq, endedSeq);
+      }
     }
   }
 
@@ -760,4 +787,4 @@ export class EngineAudioWorkletKernel {
   }
 }
 
-export const ENGINE_AUDIO_WORKLET_PROCESSOR_NAME = 'gerry-audio-dsp-processor' as const;
+export { ENGINE_AUDIO_WORKLET_PROCESSOR_NAME };

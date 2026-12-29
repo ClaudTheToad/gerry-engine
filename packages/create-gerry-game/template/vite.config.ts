@@ -5,6 +5,9 @@ export default defineConfig({
   base: process.env.VITE_BASE_PATH ?? './',
   plugins: gerryEngine({
     namePrefix: '{{PROJECT_NAME}}',
+    mode: '{{MODE}}',
+    // Optional: serve & copy cooked `.gscnb` binary scene bundles outside `public/`:
+    // sceneBundlesDir: './scenes',
   }),
   worker: {
     format: 'es',

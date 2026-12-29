@@ -38,6 +38,11 @@ pub fn generate_ts() -> String {
     let off_nv_arg0 = off_c_payload + offset_of!(NavPayload, arg0);
     let off_nv_arg1 = off_c_payload + offset_of!(NavPayload, arg1);
 
+    let off_jt_ent_b = off_c_payload + offset_of!(JointPayload, entity_b);
+    let off_jt_anchor_a = off_c_payload + offset_of!(JointPayload, anchor_a);
+    let off_jt_axis = off_c_payload + offset_of!(JointPayload, axis_snorm16);
+    let off_jt_flags = off_c_payload + offset_of!(JointPayload, joint_flags);
+
     let chdr_size = size_of::<GameCommandBufferHeader>();
     let chdr_align = align_of::<GameCommandBufferHeader>();
     let cbuf_size = size_of::<GameCommandBuffer>();
@@ -106,6 +111,7 @@ pub fn generate_ts() -> String {
     let off_ds_density = offset_of!(DynamicShapeSpec, density);
     let off_ds_friction = offset_of!(DynamicShapeSpec, friction);
     let off_ds_restitution = offset_of!(DynamicShapeSpec, restitution);
+    let off_ds_groups = offset_of!(DynamicShapeSpec, collision_groups_u32);
 
     let ca_size = size_of::<CohortArchetype>();
     let ca_align = align_of::<CohortArchetype>();
@@ -162,6 +168,7 @@ export const WORLD_FLAG_BUILTIN_SLICE = 0x{WORLD_FLAG_BUILTIN_SLICE:08x} as cons
 export const WORLD_FLAG_BUILTIN_HORDE = 0x{WORLD_FLAG_BUILTIN_HORDE:08x} as const;
 export const WORLD_FLAG_NAV_ENABLED = 0x{WORLD_FLAG_NAV_ENABLED:08x} as const;
 export const WORLD_FLAG_AI_ENABLED = 0x{WORLD_FLAG_AI_ENABLED:08x} as const;
+export const WORLD_FLAG_HIERARCHY_ENABLED = 0x{WORLD_FLAG_HIERARCHY_ENABLED:08x} as const;
 
 export const SPAWN_FLAG_RENDERABLE = 0x{SPAWN_FLAG_RENDERABLE:04x} as const;
 export const SPAWN_FLAG_COLLISION_EVENTS = 0x{SPAWN_FLAG_COLLISION_EVENTS:04x} as const;
@@ -174,6 +181,53 @@ export const DynamicShapeKind = {{
   Capsule: {DYNAMIC_SHAPE_CAPSULE},
   Cylinder: {DYNAMIC_SHAPE_CYLINDER},
 }} as const;
+
+export const SHAPE_FLAG_CCD = 0x{SHAPE_FLAG_CCD:02x} as const;
+export const SHAPE_FLAG_SENSOR = 0x{SHAPE_FLAG_SENSOR:02x} as const;
+export const SHAPE_FLAG_KINEMATIC_POS = 0x{SHAPE_FLAG_KINEMATIC_POS:02x} as const;
+export const SHAPE_FLAG_KINEMATIC_VEL = 0x{SHAPE_FLAG_KINEMATIC_VEL:02x} as const;
+export const SHAPE_FLAG_LOCK_ROT_X = 0x{SHAPE_FLAG_LOCK_ROT_X:02x} as const;
+export const SHAPE_FLAG_LOCK_ROT_Y = 0x{SHAPE_FLAG_LOCK_ROT_Y:02x} as const;
+export const SHAPE_FLAG_LOCK_ROT_Z = 0x{SHAPE_FLAG_LOCK_ROT_Z:02x} as const;
+export const SHAPE_FLAG_LOCK_TRANS_Y = 0x{SHAPE_FLAG_LOCK_TRANS_Y:02x} as const;
+
+export const BODY_CONFIG_FLAG_CCD = 0x{BODY_CONFIG_FLAG_CCD:04x} as const;
+export const BODY_CONFIG_FLAG_SENSOR = 0x{BODY_CONFIG_FLAG_SENSOR:04x} as const;
+export const BODY_CONFIG_FLAG_KINEMATIC_POS = 0x{BODY_CONFIG_FLAG_KINEMATIC_POS:04x} as const;
+export const BODY_CONFIG_FLAG_KINEMATIC_VEL = 0x{BODY_CONFIG_FLAG_KINEMATIC_VEL:04x} as const;
+export const BODY_CONFIG_FLAG_LOCK_ROT_X = 0x{BODY_CONFIG_FLAG_LOCK_ROT_X:04x} as const;
+export const BODY_CONFIG_FLAG_LOCK_ROT_Y = 0x{BODY_CONFIG_FLAG_LOCK_ROT_Y:04x} as const;
+export const BODY_CONFIG_FLAG_LOCK_ROT_Z = 0x{BODY_CONFIG_FLAG_LOCK_ROT_Z:04x} as const;
+export const BODY_CONFIG_FLAG_LOCK_TRANS_Y = 0x{BODY_CONFIG_FLAG_LOCK_TRANS_Y:04x} as const;
+export const BODY_CONFIG_FLAG_DYNAMIC = 0x{BODY_CONFIG_FLAG_DYNAMIC:04x} as const;
+export const BODY_CONFIG_FLAG_APPLY_DAMPING = 0x{BODY_CONFIG_FLAG_APPLY_DAMPING:04x} as const;
+export const BODY_CONFIG_FLAG_APPLY_GRAVITY_SCALE = 0x{BODY_CONFIG_FLAG_APPLY_GRAVITY_SCALE:04x} as const;
+export const BODY_CONFIG_FLAG_APPLY_GROUPS = 0x{BODY_CONFIG_FLAG_APPLY_GROUPS:04x} as const;
+export const BODY_CONFIG_FLAG_WAKE = 0x{BODY_CONFIG_FLAG_WAKE:04x} as const;
+
+export const JointKind = {{
+  Fixed: {JOINT_KIND_FIXED},
+  Revolute: {JOINT_KIND_REVOLUTE},
+  Spherical: {JOINT_KIND_SPHERICAL},
+  Prismatic: {JOINT_KIND_PRISMATIC},
+  Spring: {JOINT_KIND_SPRING},
+}} as const;
+
+export const JOINT_FLAG_WORLD_ANCHOR = 0x{JOINT_FLAG_WORLD_ANCHOR:04x} as const;
+export const JOINT_FLAG_CONTACTS_ENABLED = 0x{JOINT_FLAG_CONTACTS_ENABLED:04x} as const;
+export const JOINT_FLAG_MOTOR_ENABLED = 0x{JOINT_FLAG_MOTOR_ENABLED:04x} as const;
+export const JOINT_FLAG_LIMITS_ENABLED = 0x{JOINT_FLAG_LIMITS_ENABLED:04x} as const;
+export const JOINT_FLAG_WAKE_BODIES = 0x{JOINT_FLAG_WAKE_BODIES:04x} as const;
+export const JOINT_FLAG_BREAKABLE = 0x{JOINT_FLAG_BREAKABLE:04x} as const;
+
+export const PARENT_FLAG_KEEP_WORLD_POSE = 0x{PARENT_FLAG_KEEP_WORLD_POSE:04x} as const;
+export const PARENT_FLAG_INHERIT_ROT = 0x{PARENT_FLAG_INHERIT_ROT:04x} as const;
+export const PARENT_FLAG_INHERIT_SCALE = 0x{PARENT_FLAG_INHERIT_SCALE:04x} as const;
+
+/** Packs 16-bit Rapier collision membership and filter bitmasks into `groupsU32`. */
+export function packCollisionGroups(membership: number, filter: number): number {{
+  return (((membership & 0xffff) << 16) | (filter & 0xffff)) >>> 0;
+}}
 
 export const COHORT_FLAG_ANIMATED = 0x{COHORT_FLAG_ANIMATED:08x} as const;
 export const COHORT_FLAG_NO_SHADOW = 0x{COHORT_FLAG_NO_SHADOW:08x} as const;
@@ -237,6 +291,16 @@ export const GameOpcode = {{
   SetEntityFlags: {GAME_OP_SET_ENTITY_FLAGS},
   SetGravity: {GAME_OP_SET_GRAVITY},
   SetAnimClip: {GAME_OP_SET_ANIM_CLIP},
+  SetBodyConfig: {GAME_OP_SET_BODY_CONFIG},
+  CharCreate: {GAME_OP_CHAR_CREATE},
+  CharMove: {GAME_OP_CHAR_MOVE},
+  CharRemove: {GAME_OP_CHAR_REMOVE},
+  JointCreate: {GAME_OP_JOINT_CREATE},
+  JointSetMotor: {GAME_OP_JOINT_SET_MOTOR},
+  JointRemove: {GAME_OP_JOINT_REMOVE},
+  SetParent: {GAME_OP_SET_PARENT},
+  SetLocalPose: {GAME_OP_SET_LOCAL_POSE},
+  NavSetTiledGoal: {GAME_OP_NAV_SET_TILED_GOAL},
   SliceBreachDoor: {GAME_OP_SLICE_BREACH_DOOR},
   SliceRestart: {GAME_OP_SLICE_RESTART},
   NavConfigure: {GAME_OP_NAV_CONFIGURE},
@@ -332,6 +396,11 @@ export const GAME_COMMAND_BYTE_OFFSETS = {{
   navCoords: {off_nv_coords},
   navArg0: {off_nv_arg0},
   navArg1: {off_nv_arg1},
+  // Arm H: JointPayload
+  jointEntityB: {off_jt_ent_b},
+  jointAnchorA: {off_jt_anchor_a},
+  jointAxisSnorm16: {off_jt_axis},
+  jointFlags: {off_jt_flags},
 }} as const;
 
 export const GAME_COMMAND_BUFFER_HEADER_BYTES = {chdr_size} as const;
@@ -423,6 +492,7 @@ export const DYNAMIC_SHAPE_SPEC_BYTE_OFFSETS = {{
   density: {off_ds_density},
   friction: {off_ds_friction},
   restitution: {off_ds_restitution},
+  collisionGroups: {off_ds_groups},
 }} as const;
 
 export const COHORT_ARCHETYPE_BYTES = {ca_size} as const;

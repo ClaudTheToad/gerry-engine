@@ -1,7 +1,8 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, resolve, sep } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname, relative, resolve, sep } from 'node:path';
 
 const WASM_PATH_RE = /\/wasm\/([a-zA-Z0-9._-]+\.wasm)$/;
+const SCENE_BUNDLE_EXT = '.gscnb';
 
 /**
  * Canonical Gerry Engine Wasm binary filenames served under `/wasm/` and copied into `dist/wasm/`.
@@ -9,6 +10,15 @@ const WASM_PATH_RE = /\/wasm\/([a-zA-Z0-9._-]+\.wasm)$/;
 export const EXPECTED_WASM_FILES = Object.freeze([
   'gerry_sim_simd128.wasm',
   'gerry_sim_relaxed.wasm',
+  'gerry_audio_dsp.wasm',
+]);
+
+/**
+ * Canonical Gerry Engine 2D (`dim2`) Wasm binary filenames served under `/wasm/` and copied into `dist/wasm/`.
+ */
+export const EXPECTED_2D_WASM_FILES = Object.freeze([
+  'gerry_sim_2d_simd128.wasm',
+  'gerry_sim_2d_relaxed.wasm',
   'gerry_audio_dsp.wasm',
 ]);
 
@@ -111,6 +121,14 @@ export function createBasisEsmShimPlugin(namePrefix = 'gerry-engine') {
   };
 }
 
+function isPathInsideDir(candidate, rootDir) {
+  const normRoot = process.platform === 'win32' ? resolve(rootDir).toLowerCase() : resolve(rootDir);
+  const normCand =
+    process.platform === 'win32' ? resolve(candidate).toLowerCase() : resolve(candidate);
+  const rootPrefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
+  return normCand.startsWith(rootPrefix);
+}
+
 /**
  * Resolves a requested Wasm filename inside `wasmDir` with strict path-traversal rejection.
  * Returns `null` if the filename is unsafe or escapes `wasmDir`.
@@ -126,13 +144,101 @@ export function resolveSafeWasmFilePath(wasmDir, fileName) {
   ) {
     return null;
   }
-  const normalizedRoot = resolve(wasmDir);
-  const candidate = resolve(normalizedRoot, fileName);
-  const rootPrefix = normalizedRoot.endsWith(sep) ? normalizedRoot : `${normalizedRoot}${sep}`;
-  if (!candidate.startsWith(rootPrefix)) {
+  const candidate = resolve(wasmDir, fileName);
+  if (!isPathInsideDir(candidate, wasmDir)) {
     return null;
   }
   return candidate;
+}
+
+/**
+ * Resolves a requested `.gscnb` relative path inside `bundleDir` with strict path-traversal rejection.
+ * Returns `null` if the path escapes `bundleDir`, contains invalid characters, or is not `.gscnb`.
+ */
+export function resolveSafeSceneBundlePath(bundleDir, rawRelPath) {
+  if (
+    !rawRelPath ||
+    typeof rawRelPath !== 'string' ||
+    rawRelPath.includes('\0') ||
+    rawRelPath.includes(':') ||
+    rawRelPath.includes('\\')
+  ) {
+    return null;
+  }
+  const cleaned = rawRelPath.replace(/^\/+/, '');
+  if (!cleaned || !cleaned.toLowerCase().endsWith(SCENE_BUNDLE_EXT)) {
+    return null;
+  }
+  const segments = cleaned.split('/');
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..')) {
+    return null;
+  }
+  const candidate = resolve(bundleDir, ...segments);
+  if (!isPathInsideDir(candidate, bundleDir)) {
+    return null;
+  }
+  return candidate;
+}
+
+function normalizeMountPrefix(rawMount) {
+  const trimmed = typeof rawMount === 'string' ? rawMount.trim() : '';
+  if (!trimmed || trimmed === '/') return '/';
+  const stripped = trimmed.replace(/^\/+|\/+$/g, '');
+  return stripped ? `/${stripped}/` : '/';
+}
+
+function resolveSceneBundlesConfig(options = {}, projectRoot = process.cwd(), config = null) {
+  const opt = options.sceneBundles;
+  const rawDir =
+    (typeof options.sceneBundlesDir === 'string' && options.sceneBundlesDir.trim()) ||
+    (typeof options.gscnbDir === 'string' && options.gscnbDir.trim()) ||
+    (typeof opt === 'string' && opt.trim()) ||
+    (opt && typeof opt === 'object' && typeof opt.dir === 'string' && opt.dir.trim()) ||
+    (typeof config?.scenes?.bundleDir === 'string' && config.scenes.bundleDir.trim()) ||
+    (typeof config?.sceneBundlesDir === 'string' && config.sceneBundlesDir.trim()) ||
+    '';
+
+  const rawFiles =
+    opt && typeof opt === 'object' && Array.isArray(opt.files)
+      ? opt.files.filter((f) => typeof f === 'string' && f.trim().length > 0)
+      : [];
+
+  const mountPathRaw =
+    (opt && typeof opt === 'object' && typeof opt.mountPath === 'string' && opt.mountPath) ||
+    (typeof options.sceneBundlesMountPath === 'string' && options.sceneBundlesMountPath) ||
+    '/scenes';
+  const mountPrefix = normalizeMountPrefix(mountPathRaw);
+  const outSubdirRaw =
+    (opt && typeof opt === 'object' && typeof opt.outDir === 'string' && opt.outDir.trim()) ||
+    mountPrefix.replace(/^\/+|\/+$/g, '');
+
+  const explicit = Boolean(
+    options.sceneBundlesDir || options.gscnbDir || options.sceneBundles,
+  );
+
+  return {
+    dir: rawDir ? resolve(projectRoot, rawDir) : null,
+    files: rawFiles.map((f) => resolve(projectRoot, f.trim())),
+    mountPrefix,
+    outSubdir: outSubdirRaw,
+    explicit,
+  };
+}
+
+function collectGscnbFilesRecursive(dir, rootDir = dir, acc = []) {
+  if (!existsSync(dir)) return acc;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const abs = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectGscnbFilesRecursive(abs, rootDir, acc);
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(SCENE_BUNDLE_EXT)) {
+      acc.push({
+        absPath: abs,
+        relPath: relative(rootDir, abs).replace(/\\/g, '/'),
+      });
+    }
+  }
+  return acc.sort((a, b) => a.relPath.localeCompare(b.relPath));
 }
 
 function readGerryConfig(projectRoot, explicitConfigPath) {
@@ -150,6 +256,56 @@ function readGerryConfig(projectRoot, explicitConfigPath) {
       `Failed to parse Gerry config at '${configPath}': ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+}
+
+export function resolveExpectedWasmFiles(options = {}, projectRoot = process.cwd()) {
+  if (Array.isArray(options.expectedWasmFiles) && options.expectedWasmFiles.length > 0) {
+    return options.expectedWasmFiles;
+  }
+  if (options.mode === '2d') {
+    return EXPECTED_2D_WASM_FILES;
+  }
+  if (options.mode === '3d') {
+    return EXPECTED_WASM_FILES;
+  }
+
+  const wasmOpt = options.wasm && typeof options.wasm === 'object' ? options.wasm : {};
+  try {
+    const { config } = readGerryConfig(projectRoot, wasmOpt.configPath);
+    if (config?.mode === '2d') {
+      return EXPECTED_2D_WASM_FILES;
+    }
+    if (config?.mode === '3d') {
+      return EXPECTED_WASM_FILES;
+    }
+  } catch {
+    // Config parse errors are surfaced by resolveExplicitOrConfiguredWasmDir / resolveEngineWasmDir.
+  }
+
+  const lockPath = wasmOpt.lockPath
+    ? resolve(projectRoot, wasmOpt.lockPath)
+    : resolve(projectRoot, 'gerry.lock.json');
+  if (existsSync(lockPath)) {
+    try {
+      const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
+      if (lock?.mode === '2d') {
+        return EXPECTED_2D_WASM_FILES;
+      }
+      if (
+        Array.isArray(lock?.files) &&
+        lock.files.some((f) => typeof f?.name === 'string' && f.name.startsWith('gerry_sim_2d_')) &&
+        !lock.files.some(
+          (f) => f?.name === 'gerry_sim_simd128.wasm' || f?.name === 'gerry_sim_relaxed.wasm',
+        )
+      ) {
+        return EXPECTED_2D_WASM_FILES;
+      }
+    } catch {
+      // Ignore invalid lock JSON here; CLI ensureWasm will report detailed lock validation error.
+    }
+  }
+
+  return EXPECTED_WASM_FILES;
 }
 
 async function loadDefaultEnsureWasm() {
@@ -271,14 +427,20 @@ export async function resolveEngineWasmDir(options = {}) {
  */
 export function createEngineVitePlugins(options = {}) {
   const prefix = options.namePrefix ?? 'gerry-engine';
-  const expectedFiles = options.expectedWasmFiles ?? EXPECTED_WASM_FILES;
   const env = options.env ?? process.env;
 
   const syncResolved = resolveExplicitOrConfiguredWasmDir(options);
   let activeWasmDir = syncResolved ? syncResolved.wasmDir : null;
   let resolvePromise = null;
   let resolvedOutDir = null;
+  let resolvedPublicDir = null;
+  let resolvedBase = '/';
   let detectedRoot = options.projectRoot ? resolve(options.projectRoot) : null;
+  let sceneBundlesCfg = resolveSceneBundlesConfig(
+    options,
+    detectedRoot ?? process.cwd(),
+    null,
+  );
 
   async function ensureResolvedWasmDir() {
     if (activeWasmDir) {
@@ -300,6 +462,7 @@ export function createEngineVitePlugins(options = {}) {
     name: `${prefix}-coop-coep-csp-headers`,
     config() {
       return {
+        assetsInclude: ['**/*.gscnb'],
         optimizeDeps: {
           exclude: ['three/addons/libs/zstddec.module.js'],
         },
@@ -315,9 +478,14 @@ export function createEngineVitePlugins(options = {}) {
     },
     configurePreviewServer(server) {
       server.middlewares.use((req, res, next) => {
+        const pathname = (req.url ?? '').split('?')[0] ?? '';
         applySecurityAndIsolationHeaders(res, false, {
           isBasisWorker: isBasisTranscoderWorkerPath(req.url ?? ''),
         });
+        if (pathname.toLowerCase().endsWith(SCENE_BUNDLE_EXT)) {
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        }
         next();
       });
     },
@@ -328,6 +496,16 @@ export function createEngineVitePlugins(options = {}) {
     async configResolved(config) {
       detectedRoot = options.projectRoot ? resolve(options.projectRoot) : resolve(config.root);
       resolvedOutDir = resolve(config.root, config.build.outDir);
+      resolvedPublicDir =
+        typeof config.publicDir === 'string' && config.publicDir.length > 0
+          ? resolve(config.publicDir)
+          : null;
+      resolvedBase = typeof config.base === 'string' && config.base.length > 0 ? config.base : '/';
+      const { config: gerryCfg } = readGerryConfig(
+        detectedRoot,
+        options.wasm && typeof options.wasm === 'object' ? options.wasm.configPath : undefined,
+      );
+      sceneBundlesCfg = resolveSceneBundlesConfig(options, detectedRoot, gerryCfg);
       if (!activeWasmDir) {
         await ensureResolvedWasmDir();
       }
@@ -337,36 +515,74 @@ export function createEngineVitePlugins(options = {}) {
         const rawUrl = req.url ?? '';
         const pathname = rawUrl.split('?')[0] ?? '';
         const match = WASM_PATH_RE.exec(pathname);
-        if (!match) {
+        if (match) {
+          try {
+            const wasmDir = await ensureResolvedWasmDir();
+            const fileName = match[1];
+            const filePath = resolveSafeWasmFilePath(wasmDir, fileName);
+            applySecurityAndIsolationHeaders(res, true);
+
+            if (!filePath) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+              res.end('Invalid Wasm asset path.');
+              return;
+            }
+
+            if (!existsSync(filePath)) {
+              res.statusCode = 404;
+              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+              res.end(
+                `Missing Wasm binary '${fileName}' in '${wasmDir}'. Run 'pnpm build:wasm' or 'gerry wasm ensure' first.`,
+              );
+              return;
+            }
+
+            const bytes = readFileSync(filePath);
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/wasm');
+            res.setHeader('Content-Length', String(bytes.byteLength));
+            res.setHeader('Cache-Control', 'no-cache');
+            if (req.method === 'HEAD') {
+              res.end();
+            } else {
+              res.end(bytes);
+            }
+          } catch (err) {
+            next(err);
+          }
+          return;
+        }
+
+        if (!pathname.toLowerCase().endsWith(SCENE_BUNDLE_EXT)) {
           next();
           return;
         }
 
+        applySecurityAndIsolationHeaders(res, true);
+        let decodedPath;
         try {
-          const wasmDir = await ensureResolvedWasmDir();
-          const fileName = match[1];
-          const filePath = resolveSafeWasmFilePath(wasmDir, fileName);
-          applySecurityAndIsolationHeaders(res, true);
+          decodedPath = decodeURIComponent(pathname);
+        } catch {
+          res.statusCode = 400;
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.end('Invalid scene bundle path.');
+          return;
+        }
 
-          if (!filePath) {
-            res.statusCode = 400;
-            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-            res.end('Invalid Wasm asset path.');
-            return;
-          }
+        if (
+          resolvedBase.startsWith('/') &&
+          resolvedBase !== '/' &&
+          decodedPath.startsWith(resolvedBase)
+        ) {
+          decodedPath = `/${decodedPath.slice(resolvedBase.length).replace(/^\/+/, '')}`;
+        }
 
-          if (!existsSync(filePath)) {
-            res.statusCode = 404;
-            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-            res.end(
-              `Missing Wasm binary '${fileName}' in '${wasmDir}'. Run 'pnpm build:wasm' or 'gerry wasm ensure' first.`,
-            );
-            return;
-          }
-
+        const sendSceneBundle = (filePath) => {
           const bytes = readFileSync(filePath);
           res.statusCode = 200;
-          res.setHeader('Content-Type', 'application/wasm');
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
           res.setHeader('Content-Length', String(bytes.byteLength));
           res.setHeader('Cache-Control', 'no-cache');
           if (req.method === 'HEAD') {
@@ -374,9 +590,61 @@ export function createEngineVitePlugins(options = {}) {
           } else {
             res.end(bytes);
           }
-        } catch (err) {
-          next(err);
+        };
+
+        if (
+          (sceneBundlesCfg.dir || sceneBundlesCfg.files.length > 0) &&
+          decodedPath.startsWith(sceneBundlesCfg.mountPrefix)
+        ) {
+          const relPart = decodedPath.slice(sceneBundlesCfg.mountPrefix.length);
+          if (sceneBundlesCfg.dir) {
+            const safePath = resolveSafeSceneBundlePath(sceneBundlesCfg.dir, relPart);
+            if (!safePath) {
+              res.statusCode = 400;
+              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+              res.end('Invalid scene bundle path.');
+              return;
+            }
+            if (existsSync(safePath) && statSync(safePath).isFile()) {
+              sendSceneBundle(safePath);
+              return;
+            }
+          }
+          if (sceneBundlesCfg.files.length > 0 && !relPart.includes('/') && !relPart.includes('..')) {
+            const matchedFile = sceneBundlesCfg.files.find(
+              (f) => basename(f) === relPart && existsSync(f) && statSync(f).isFile(),
+            );
+            if (matchedFile) {
+              sendSceneBundle(matchedFile);
+              return;
+            }
+          }
+          res.statusCode = 404;
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.end(`Missing scene bundle '${decodedPath}'.`);
+          return;
         }
+
+        if (resolvedPublicDir) {
+          const safePublicPath = resolveSafeSceneBundlePath(
+            resolvedPublicDir,
+            decodedPath.replace(/^\/+/, ''),
+          );
+          if (!safePublicPath) {
+            res.statusCode = 400;
+            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+            res.end('Invalid scene bundle path.');
+            return;
+          }
+          if (existsSync(safePublicPath) && statSync(safePublicPath).isFile()) {
+            sendSceneBundle(safePublicPath);
+            return;
+          }
+        }
+
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        next();
       });
     },
     async closeBundle() {
@@ -409,6 +677,10 @@ export function createEngineVitePlugins(options = {}) {
 
       const present = readdirSync(wasmDir).filter((name) => name.endsWith('.wasm'));
       const presentSet = new Set(present);
+      const expectedFiles = resolveExpectedWasmFiles(
+        options,
+        detectedRoot ?? options.projectRoot ?? process.cwd(),
+      );
       const missing = expectedFiles.filter((expected) => !presentSet.has(expected));
       if (missing.length > 0) {
         const msg = `Missing required Wasm binaries in '${wasmDir}': ${missing.join(', ')}. Run 'pnpm build:wasm' (or 'gerry wasm ensure') first.`;
@@ -426,6 +698,46 @@ export function createEngineVitePlugins(options = {}) {
         const safeSrc = resolveSafeWasmFilePath(wasmDir, fileName);
         if (!safeSrc) continue;
         copyFileSync(safeSrc, resolve(dstDir, fileName));
+      }
+
+      // Copy configured `.gscnb` binary scene bundles into `<outDir>/<outSubdir>` when present
+      if (sceneBundlesCfg.dir || sceneBundlesCfg.files.length > 0) {
+        const bundleDstBase = sceneBundlesCfg.outSubdir
+          ? resolve(resolvedOutDir, sceneBundlesCfg.outSubdir)
+          : resolvedOutDir;
+
+        if (sceneBundlesCfg.dir) {
+          if (!existsSync(sceneBundlesCfg.dir)) {
+            if (sceneBundlesCfg.explicit && !allowMissing) {
+              this.error(
+                `Configured sceneBundlesDir '${sceneBundlesCfg.dir}' does not exist.`,
+              );
+              return;
+            }
+          } else {
+            const found = collectGscnbFilesRecursive(sceneBundlesCfg.dir);
+            for (const entry of found) {
+              const safeDst = resolveSafeSceneBundlePath(bundleDstBase, entry.relPath);
+              if (!safeDst) continue;
+              mkdirSync(dirname(safeDst), { recursive: true });
+              copyFileSync(entry.absPath, safeDst);
+            }
+          }
+        }
+
+        for (const srcFile of sceneBundlesCfg.files) {
+          if (!existsSync(srcFile)) {
+            if (!allowMissing) {
+              this.error(`Configured scene bundle file '${srcFile}' does not exist.`);
+              return;
+            }
+            continue;
+          }
+          const safeDst = resolveSafeSceneBundlePath(bundleDstBase, basename(srcFile));
+          if (!safeDst) continue;
+          mkdirSync(dirname(safeDst), { recursive: true });
+          copyFileSync(srcFile, safeDst);
+        }
       }
     },
   };

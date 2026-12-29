@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/audio-pack",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "license": "Apache-2.0 OR MIT",
   "description": "Zero-dependency Node CLI & library to pack WAV audio assets into 4:1 IMA-ADPCM .gab soundbanks matching @gerry-engine/audio & gerry-audio-dsp.",
   "repository": {

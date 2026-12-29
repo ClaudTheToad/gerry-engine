@@ -200,3 +200,36 @@ the following restrictions:
    misrepresented as being the original software.
 3. This notice may not be removed or altered from any source distribution.
 ```
+
+---
+
+## 4. Bundled 3D Showcase Assets — *The Foundry Breach* (`apps/sandbox`)
+
+*The Foundry Breach* showcase (`apps/sandbox`) incorporates third-party 3D models licensed under **Creative Commons Attribution 4.0 International ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))** alongside **CC0 1.0 Universal** textures/HDRIs and custom-authored decals.
+
+### 4.1 Sketchfab 3D Models (CC BY 4.0)
+
+All Sketchfab models below are redistributed under the terms of [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) with modifications (`decimated, material-consolidated, cooked to GLB/VAT/GCOL`):
+
+| Asset | Author | License | Source URL | Modifications |
+| :--- | :--- | :--- | :--- | :--- |
+| `Vault Door` | `MilchFrische` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | https://sketchfab.com/models/f92d408aa4d545a1a977c629f28318a3 | decimated, material-consolidated, cooked to GLB/GCOL |
+| `Sci-fi Pillar` | `hebsoto` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | https://sketchfab.com/models/e72f1a69a7854423b5bf81dcdc4d95a3 | decimated, material-consolidated, cooked to GLB/GCOL |
+| `Sci-Fi Platform / Teleporter Pad` | `DevPoly3D` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | https://sketchfab.com/models/ec178b39b6da429ea8d5a26f0981be77 | decimated, material-consolidated, cooked to GLB/GCOL |
+| `Sci-fi cargo crate` | `andreas9343` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | https://sketchfab.com/models/ac36898521304e51a8e305aa602f1f5b | decimated, material-consolidated, cooked to GLB/GCOL |
+| `Military Drone Low-Poly` | `lebedeventerprise` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | https://sketchfab.com/models/24456f3cf17f4a12b05fbe9d95c3687d | decimated, material-consolidated, cooked to GLB/VAT |
+| `P.U.C. security bot #7` | `goukagouken` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | https://sketchfab.com/models/ee0a6da142b94d2bbf1d65526bec3d3e | decimated, material-consolidated, cooked to GLB |
+| `Sci-fi Turret 3` | `everlastinggrey` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | https://sketchfab.com/models/28fb90b851b5454589f5170b08c8c66d | decimated, material-consolidated, cooked to GLB |
+| `Buster Drone` | `lavadragon` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | https://sketchfab.com/models/294e79652f494130ad2ab00a13fdbafd | decimated, material-consolidated, cooked to GLB |
+
+### 4.2 Poly Haven Environments, Materials & Props (CC0 1.0)
+
+PBR textures, lighting HDRI, and auxiliary architectural/industrial props sourced from [Poly Haven](https://polyhaven.com/) are dedicated to the public domain under [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/) (downscaled, channel-packed, and cooked to GLB/KTX2/HalfFloat IBL):
+
+- **HDRI / IBL**: `industrial_pipe_and_valve_01`
+- **PBR Surface Materials**: `concrete_floor_damaged_01`, `concrete_tile_facade`, `blue_metal_plate`, `metal_plate_02`, `rusty_metal_04`
+- **Industrial Props & Fixtures**: `Barrel_01`, `concrete_road_barrier`, `modular_industrial_pipes_01`, `caged_hanging_light`, `industrial_caged_sconce`, `portable_generator`
+
+### 4.3 Custom-Authored Decal Atlas & Diegetic Telemetry
+
+The *Foundry Breach* PBR decal atlas (`Decal_Atlas_AlbedoAlpha`, `Decal_Atlas_ORM`, `Decal_Atlas_Normal`) and diegetic `CORE BREACH` CRT telemetry textures were generated with Nano Banana (`image-generator`), composited and channel-packed with mipmap edge-bleed in Krita `5.2.13`, and released under Gerry Engine's dual `Apache-2.0 OR MIT` license.

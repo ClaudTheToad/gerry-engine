@@ -1,4 +1,12 @@
-import { AudioBusId, GAME_NONE_ENTITY } from '@gerry-engine/abi';
+import {
+  AUDIO_PARAM_REVERB_DAMPING,
+  AUDIO_PARAM_REVERB_PRE_DELAY_MS,
+  AUDIO_PARAM_REVERB_RETURN_GAIN,
+  AUDIO_PARAM_REVERB_RT60_DC,
+  AUDIO_PARAM_REVERB_RT60_HF,
+  AudioBusId,
+  GAME_NONE_ENTITY,
+} from '@gerry-engine/abi';
 import {
   AudioPacketScratchEncoder,
   BuiltinProceduralAssetId,
@@ -6,7 +14,14 @@ import {
 } from '@gerry-engine/audio-host';
 import type { SimWasmExports } from '@gerry-engine/runtime';
 import type { GameCommandRingEncoder } from './commands';
-import type { Audio, BusName, Play3DOptions, SoundId, VoiceId } from './types';
+import type {
+  Audio,
+  AudioReverbParams,
+  BusName,
+  Play3DOptions,
+  SoundId,
+  VoiceId,
+} from './types';
 
 function mapBusNameToId(bus: BusName | 'master'): number {
   switch (bus) {
@@ -30,7 +45,9 @@ export class GameplayAudio implements Audio {
   private audioTransport: AudioCommandTransport | null;
   private readonly packetEncoder = new AudioPacketScratchEncoder();
   private sim: SimWasmExports | null = null;
+  private sampleRateHz = 48_000;
   private nextVoiceToken = 1;
+  private readonly spatialVoiceTokens = new Set<number>();
 
   public readonly builtin = {
     rifleShot: BuiltinProceduralAssetId.RifleShot as unknown as SoundId,
@@ -43,9 +60,12 @@ export class GameplayAudio implements Audio {
   constructor(
     encoder: GameCommandRingEncoder,
     audioTransport: AudioCommandTransport | null,
+    sampleRateHz = 48_000,
   ) {
     this.encoder = encoder;
     this.audioTransport = audioTransport;
+    this.sampleRateHz =
+      Number.isFinite(sampleRateHz) && sampleRateHz > 0 ? sampleRateHz : 48_000;
   }
 
   public bindSim(sim: SimWasmExports | null): void {
@@ -54,6 +74,21 @@ export class GameplayAudio implements Audio {
 
   public bindTransport(audioTransport: AudioCommandTransport | null): void {
     this.audioTransport = audioTransport;
+  }
+
+  public setSampleRateHz(sampleRateHz: number): void {
+    if (Number.isFinite(sampleRateHz) && sampleRateHz > 0) {
+      this.sampleRateHz = sampleRateHz;
+    }
+  }
+
+  public getSampleRateHz(): number {
+    return this.sampleRateHz;
+  }
+
+  private msToFadeSamples(fadeMs: number): number {
+    const ms = Math.max(0, fadeMs);
+    return Math.min(65535, Math.round((ms * this.sampleRateHz) / 1000));
   }
 
   private allocVoiceId(): VoiceId {
@@ -79,6 +114,7 @@ export class GameplayAudio implements Audio {
     const fadeMs = opts?.fadeMs ?? 0;
     const attachEntity = opts?.attach !== undefined ? (opts.attach as number) >>> 0 : GAME_NONE_ENTITY;
 
+    this.spatialVoiceTokens.add(voiceId as number);
     this.encoder.encodePlaySound3D(
       voiceId,
       (sound as number) >>> 0,
@@ -116,7 +152,7 @@ export class GameplayAudio implements Audio {
         spatial3d: false,
         gain,
         pitchRatio: pitch,
-        fadeSamples: Math.round((opts?.fadeMs ?? 0) * 48),
+        fadeSamples: this.msToFadeSamples(opts?.fadeMs ?? 0),
       });
       this.audioTransport.enqueuePacketWords(words, 0);
       this.audioTransport.flush(tick);
@@ -125,13 +161,85 @@ export class GameplayAudio implements Audio {
   }
 
   public stop(v: VoiceId, fadeMs = 15): void {
+    const voiceNum = (v as number) >>> 0;
+    if (this.spatialVoiceTokens.delete(voiceNum)) {
+      this.encoder.encodeStopVoice(voiceNum);
+      return;
+    }
     const tick = this.sim ? this.sim.sim_tick_count() : 0;
     if (this.audioTransport) {
       const words = this.packetEncoder.encodeStopVoice(
-        (v as number) >>> 0,
-        Math.round(Math.max(0, fadeMs) * 48),
+        voiceNum,
+        this.msToFadeSamples(fadeMs),
       );
       this.audioTransport.enqueuePacketWords(words, 0);
+      this.audioTransport.flush(tick);
+    }
+  }
+
+  public getVoiceOcclusion(v: VoiceId | number): number {
+    if (!this.sim || typeof this.sim.sim_voice_occlusion !== 'function') {
+      return 0;
+    }
+    const occ = this.sim.sim_voice_occlusion((v as number) >>> 0);
+    return Number.isFinite(occ) ? occ : 0;
+  }
+
+  public setReverbParams(params: AudioReverbParams): void {
+    if (!this.audioTransport) return;
+    const tick = this.sim ? this.sim.sim_tick_count() : 0;
+    let enqueued = false;
+    if (params.rt60Dc !== undefined) {
+      this.audioTransport.enqueuePacketWords(
+        this.packetEncoder.encodeSetParam({
+          paramId: AUDIO_PARAM_REVERB_RT60_DC,
+          value: params.rt60Dc,
+        }),
+        0,
+      );
+      enqueued = true;
+    }
+    if (params.rt60Hf !== undefined) {
+      this.audioTransport.enqueuePacketWords(
+        this.packetEncoder.encodeSetParam({
+          paramId: AUDIO_PARAM_REVERB_RT60_HF,
+          value: params.rt60Hf,
+        }),
+        0,
+      );
+      enqueued = true;
+    }
+    if (params.damping !== undefined) {
+      this.audioTransport.enqueuePacketWords(
+        this.packetEncoder.encodeSetParam({
+          paramId: AUDIO_PARAM_REVERB_DAMPING,
+          value: params.damping,
+        }),
+        0,
+      );
+      enqueued = true;
+    }
+    if (params.returnGain !== undefined) {
+      this.audioTransport.enqueuePacketWords(
+        this.packetEncoder.encodeSetParam({
+          paramId: AUDIO_PARAM_REVERB_RETURN_GAIN,
+          value: params.returnGain,
+        }),
+        0,
+      );
+      enqueued = true;
+    }
+    if (params.preDelayMs !== undefined) {
+      this.audioTransport.enqueuePacketWords(
+        this.packetEncoder.encodeSetParam({
+          paramId: AUDIO_PARAM_REVERB_PRE_DELAY_MS,
+          value: params.preDelayMs,
+        }),
+        0,
+      );
+      enqueued = true;
+    }
+    if (enqueued) {
       this.audioTransport.flush(tick);
     }
   }
