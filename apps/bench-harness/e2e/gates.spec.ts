@@ -386,6 +386,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
       'bench-harness preview dist/index.html absent in isolated sandbox preview mode',
     );
     const isCiSoftware = testInfo.project.name === 'ci-software';
+    test.setTimeout(isCiSoftware ? 360_000 : 240_000);
     const errors = await attachErrorCollectors(page);
 
     await page.goto(

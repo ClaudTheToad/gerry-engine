@@ -1,12 +1,14 @@
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmdirSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -893,8 +895,15 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
       await assertCleanRuntime(page, tracker);
     } finally {
       await previewServer?.close().catch(() => {});
-      if (existsSync(threeJunction)) {
-        rmdirSync(threeJunction);
+      try {
+        lstatSync(threeJunction);
+        if (process.platform === 'win32') {
+          rmdirSync(threeJunction);
+        } else {
+          unlinkSync(threeJunction);
+        }
+      } catch {
+        // Ignore if the junction/symlink was never created or already removed.
       }
       rmSync(tmpRoot, { recursive: true, force: true });
     }

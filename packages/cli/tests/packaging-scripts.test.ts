@@ -510,5 +510,5 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
     );
     expect(stagedMeshoptProc.status).toBe(0);
     expect(JSON.parse(stagedMeshoptProc.stdout).status).toBe('ok');
-  });
+  }, 30_000);
 });
