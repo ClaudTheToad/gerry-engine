@@ -1,6 +1,14 @@
 import * as THREE from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  AI_ABI_VERSION,
+  AI_DEBUG_MAGIC,
+  DEBUG_DRAW_BUFFER_BYTE_OFFSETS,
+  DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS,
+  DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS,
+  DEBUG_DRAW_PRIMITIVE_BYTES,
+  DEBUG_MASK_ALL,
+  DebugPrimitiveKind,
   GERRY_ABI_VERSION,
   NAV_AT_GOAL,
   NAV_DIR_E,
@@ -10,6 +18,10 @@ import {
   NAV_UNREACHED,
   NAV_WALL,
   NavDebugLayer,
+  RENDER_FRAME_MAGIC,
+  RENDER_HEADER_BYTE_OFFSETS,
+  RENDER_MAX_BUCKETS,
+  RENDER_MAX_INSTANCES,
 } from '@gerry-engine/abi';
 import {
   AssetStreamer,
@@ -93,7 +105,7 @@ describe('Wave 1 + P2 Renderer Hooks (AssetStreamer GLTF cache, dim=2 NavDebug, 
     expect(streamer.cachedGltfCount).toBe(0);
   });
 
-  it('orients NavDebugOverlay on XY plane at z=-0.08 when dim === 2 and wires options.dim in EngineRenderer', () => {
+  it('orients NavDebugOverlay on XY plane at z=-0.08 when dim === 2 and wires options.dim in EngineRenderer', async () => {
     const nav2d = new NavDebugOverlay(undefined, 2);
     expect(nav2d.dim).toBe(2);
     expect(nav2d.yOffset).toBeCloseTo(-0.08, 5);
@@ -139,9 +151,65 @@ describe('Wave 1 + P2 Renderer Hooks (AssetStreamer GLTF cache, dim=2 NavDebug, 
       height: 480,
       forceWebGL: true,
       dim: 2,
+      enablePostProcessing: false,
+      enableHud: false,
     });
     expect(renderer2d.navDebug.dim).toBe(2);
     expect(renderer2d.navDebug.yOffset).toBeCloseTo(-0.08, 5);
+
+    const r2dAny = renderer2d.renderer as unknown as {
+      init: () => Promise<void>;
+      setPixelRatio: () => void;
+      setSize: () => void;
+      compileAsync: () => Promise<void>;
+      render: () => void;
+    };
+    r2dAny.init = vi.fn().mockResolvedValue(undefined);
+    r2dAny.setPixelRatio = vi.fn();
+    r2dAny.setSize = vi.fn();
+    r2dAny.compileAsync = vi.fn().mockResolvedValue(undefined);
+    r2dAny.render = vi.fn();
+    await renderer2d.init();
+
+    // Verify EngineRenderer(dim: 2) forwards dim === 2 into DebugDrawOverlay.updateFromWasm during renderFromWasm
+    const dbgMem = new WebAssembly.Memory({ initial: 60 });
+    const dbgDv = new DataView(dbgMem.buffer);
+    const instOff = 4096;
+    const bktOff = instOff + RENDER_MAX_INSTANCES * 32;
+    const dbgOff = bktOff + RENDER_MAX_BUCKETS * 16;
+    dbgDv.setUint32(RENDER_HEADER_BYTE_OFFSETS.magicVersion, RENDER_FRAME_MAGIC, true);
+    dbgDv.setUint32(RENDER_HEADER_BYTE_OFFSETS.magicVersion + 4, 1, true);
+    dbgDv.setUint32(RENDER_HEADER_BYTE_OFFSETS.instanceBufByteOffset, instOff, true);
+    dbgDv.setUint32(RENDER_HEADER_BYTE_OFFSETS.bucketBufByteOffset, bktOff, true);
+    dbgDv.setFloat32(RENDER_HEADER_BYTE_OFFSETS.cameraOriginAndFar + 12, 1000, true);
+    dbgDv.setFloat32(RENDER_HEADER_BYTE_OFFSETS.cameraRotQuat + 12, 1, true);
+
+    dbgDv.setUint32(dbgOff + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.magic, AI_DEBUG_MAGIC, true);
+    dbgDv.setUint32(dbgOff + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.version, AI_ABI_VERSION, true);
+    dbgDv.setUint32(dbgOff + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.capacity, 4096, true);
+    dbgDv.setUint32(dbgOff + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.count, 1, true);
+    dbgDv.setUint32(dbgOff + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.categoryMask, DEBUG_MASK_ALL, true);
+    const primOff = dbgOff + DEBUG_DRAW_BUFFER_BYTE_OFFSETS.prims;
+    dbgDv.setUint8(primOff + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.kind, DebugPrimitiveKind.Circle);
+    dbgDv.setUint16(primOff + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.category, 0, true);
+    dbgDv.setUint32(primOff + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.colorRgba8, 0xffffffff, true);
+    dbgDv.setFloat32(primOff + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p0, 3, true);
+    dbgDv.setFloat32(primOff + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p0 + 4, 4, true);
+    dbgDv.setFloat32(primOff + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p0 + 8, 0.5, true);
+    dbgDv.setFloat32(primOff + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p1, 2, true);
+
+    const dbgSpy = vi.spyOn(renderer2d.debugDraw, 'updateFromWasm');
+    renderer2d.setDebugDraw(true, DEBUG_MASK_ALL);
+    renderer2d.renderFromWasm(dbgMem, 0, {
+      syncCamera: false,
+      debugDrawByteOffset: dbgOff,
+      debugCategoryMask: DEBUG_MASK_ALL,
+    });
+    expect(dbgSpy).toHaveBeenCalledWith(dbgMem, dbgOff, DEBUG_MASK_ALL, 2);
+    const dbgPos = renderer2d.debugDraw.object3d.geometry.getAttribute('position') as THREE.BufferAttribute;
+    expect(dbgPos.getZ(0)).toBeCloseTo(0.5, 5);
+    expect(dbgPos.getY(8)).toBeCloseTo(6, 4); // (4 + sin(pi/2) * 2) in XY plane!
+    await renderer2d.dispose();
   });
 
   it('toggles GTAO dynamically on WebGPU EnginePostPipeline & EngineRenderer with clean disposal + warmup, no-ops cleanly on WebGL2 and noPost', async () => {

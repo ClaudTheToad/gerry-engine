@@ -43,17 +43,21 @@ use crate::entities::EntityRegistry;
 use crate::nav::NavWorld;
 use crate::static_scene::StaticScene;
 use gerry_abi::{
-    unpack_ai_agent_word, AiBudgetConfig, AiFlightRecord, AiInfo, AiStats, DebugDrawBuffer,
-    GameCommand, GameEvent, GameEventBuffer, AI_ABI_VERSION, AI_AGENT_FLAG_NAV,
-    AI_AGENT_FLAG_TARGETABLE, AI_BRAIN_CROWD_FSM, AI_BRAIN_NONE, AI_BUDGET_WORD_COUNT,
-    AI_CONFIGURE_APPLY_PRESET, AI_FLIGHT_DAMAGED, AI_FLIGHT_RECORD_CAPACITY,
-    AI_INFO_FLAG_BUDGET_SATURATED, AI_INFO_FLAG_DEBUG_DRAW, AI_INFO_FLAG_ENABLED,
-    AI_INFO_FLAG_FLIGHT_RECORDER, AI_INFO_MAGIC, AI_LOD_AUTO, AI_LOD_CROWD, AI_LOD_FULL,
-    AI_LOD_REDUCED, AI_MAX_AGENTS, AI_MAX_ARCHETYPES, GAME_EVENT_AI_DAMAGED, GAME_EVENT_AI_KILLED,
-    GAME_NONE_ENTITY, GAME_OP_AI_AGENT_REMOVE, GAME_OP_AI_AGENT_SET, GAME_OP_AI_CONFIGURE,
-    GAME_OP_AI_DEF_SET, GAME_OP_AI_EMIT_NOISE, GAME_OP_AI_FACTION_RELATION,
-    GAME_OP_AI_MARK_TARGETABLE, GAME_OP_AI_SET_DEBUG_MASK, GAME_OP_AI_SET_LOD_TIER,
-    GAME_OP_AI_SET_TARGET, GAME_OP_AI_TACTICAL_QUERY,
+    unpack_ai_agent_ext_word, unpack_ai_agent_word, AiBudgetConfig, AiFlightRecord, AiInfo,
+    AiStats, DebugDrawBuffer, GameCommand, GameEvent, GameEventBuffer, AI_ABI_VERSION,
+    AI_AGENT_EXT_NAV_SLOT_SHIFT, AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_TARGETABLE, AI_BRAIN_CROWD_FSM,
+    AI_BRAIN_NONE, AI_BUDGET_WORD_COUNT, AI_CONFIGURE_APPLY_PRESET, AI_FLIGHT_DAMAGED,
+    AI_FLIGHT_RECORD_CAPACITY, AI_INFLUENCE_LAYER_ALLY, AI_INFLUENCE_LAYER_DANGER,
+    AI_INFLUENCE_LAYER_THREAT, AI_INFO_FLAG_BUDGET_SATURATED, AI_INFO_FLAG_DEBUG_DRAW,
+    AI_INFO_FLAG_ENABLED, AI_INFO_FLAG_FLIGHT_RECORDER, AI_INFO_MAGIC, AI_LOD_AUTO, AI_LOD_CROWD,
+    AI_LOD_FULL, AI_LOD_REDUCED, AI_MAX_AGENTS, AI_MAX_ARCHETYPES, AI_NO_TILED_GOAL, AI_ROLE_AUTO,
+    AI_TUNE_FLAG_BT_TREE, AI_TUNE_FLAG_NAV_SLOT, AI_TUNE_FLAG_ORCA_HORIZON,
+    AI_TUNE_FLAG_PERSONALITY, AI_TUNE_FLAG_ROLE, AI_TUNE_FLAG_TILED_GOAL, GAME_EVENT_AI_DAMAGED,
+    GAME_EVENT_AI_KILLED, GAME_NONE_ENTITY, GAME_OP_AI_AGENT_REMOVE, GAME_OP_AI_AGENT_SET,
+    GAME_OP_AI_CONFIGURE, GAME_OP_AI_DEF_SET, GAME_OP_AI_EMIT_NOISE, GAME_OP_AI_FACTION_RELATION,
+    GAME_OP_AI_INFLUENCE_STAMP, GAME_OP_AI_MARK_TARGETABLE, GAME_OP_AI_SET_DEBUG_MASK,
+    GAME_OP_AI_SET_LOD_TIER, GAME_OP_AI_SET_TARGET, GAME_OP_AI_TACTICAL_QUERY,
+    GAME_OP_AI_TUNE_AGENT,
 };
 
 /// Maximum `Box<AiWorld>` footprint (`2.6 MiB = 2,726,297 B`, well below `2,750,000 B`).
@@ -81,6 +85,7 @@ pub struct AiWorld {
     pub budget: AiBudgetConfig,
     pub seed: u32,
     pub auto_integrate_positions: bool,
+    pub use_xy: bool,
     pub archetypes: AgentDefTable,
     pub factions: FactionRegistry,
     pub hot: HotAgentArrays,
@@ -120,6 +125,7 @@ impl AiWorld {
         self.budget = budget.sanitized();
         self.seed = seed;
         self.auto_integrate_positions = true;
+        self.use_xy = false;
         self.archetypes.reset_in_place();
         self.factions.reset_in_place();
         self.hot.reset_in_place();
@@ -181,18 +187,25 @@ impl AiWorld {
             self.hot.target_handle[idx] = GAME_NONE_ENTITY;
             self.hot.hp[idx] = def.max_hp;
             self.hot.set_desired_vel(idx, 0.0, 0.0);
+            self.hot.set_tiled_goal(idx, None);
+            self.hot.set_role(idx, AI_ROLE_AUTO);
         }
 
         let needs_rich = brain != AI_BRAIN_CROWD_FSM
             || lod_or_auto == AI_LOD_FULL as u16
             || lod_or_auto == AI_LOD_REDUCED as u16
             || leash_radius > 0.0;
+        let role_cur = self.hot.role(idx);
         if needs_rich && self.hot.rich_slot[idx] == NO_RICH_SLOT {
             if let Some(slot) = self.rich.alloc(entity_idx, home_pos, leash_radius) {
                 self.hot.rich_slot[idx] = slot;
+                if let Some(r) = self.rich.get_mut(slot) {
+                    r.init_personality(self.seed, entity_idx, role_cur, 0);
+                }
             }
         } else if let Some(r) = self.rich.get_mut(self.hot.rich_slot[idx]) {
             r.reset_for(entity_idx, home_pos, leash_radius);
+            r.init_personality(self.seed, entity_idx, role_cur, 0);
         }
 
         if (flags & AI_AGENT_FLAG_TARGETABLE) != 0 {
@@ -203,6 +216,47 @@ impl AiWorld {
         }
 
         true
+    }
+
+    /// Applies the optional packed extension word (`tiledGoalPlus1 | role | btTreeId | bias | navSlotPlus1`)
+    /// to an already-registered agent (`ext_word == 0` is a backward-compatible no-op).
+    pub fn apply_agent_ext(&mut self, entity_idx: u32, ext_word: u32) {
+        if ext_word == 0 {
+            return;
+        }
+        let idx = entity_idx as usize;
+        if idx >= WORLD_MAX_ENTITIES || !self.factions.mask_ai_active.contains(entity_idx) {
+            return;
+        }
+        let (tiled_plus_1, role, bt_tree_id, bias) = unpack_ai_agent_ext_word(ext_word);
+        if tiled_plus_1 > 0 {
+            let goal = tiled_plus_1 - 1;
+            self.hot.set_tiled_goal(
+                idx,
+                if goal < AI_NO_TILED_GOAL {
+                    Some(goal)
+                } else {
+                    None
+                },
+            );
+        }
+        let nav_slot_plus_1 = ((ext_word >> AI_AGENT_EXT_NAV_SLOT_SHIFT) & 0x07) as u8;
+        if nav_slot_plus_1 > 0 && nav_slot_plus_1 <= 4 {
+            self.hot.set_nav_slot(idx, Some(nav_slot_plus_1 - 1));
+        }
+        self.hot.set_role(idx, role);
+        if let Some(r) = self.rich.get_mut(self.hot.rich_slot[idx]) {
+            r.bt_tree_id = bt_tree_id & 0x07;
+            r.init_personality(self.seed, entity_idx, role, bias);
+        }
+    }
+
+    /// Invalidates any in-flight or cached tactical A* paths when navigation walls/doors change.
+    #[inline]
+    pub fn on_nav_grid_changed(&mut self, new_grid_hash: u64) {
+        self.tactical
+            .astar
+            .invalidate_for_grid_change(new_grid_hash, &mut self.rich);
     }
 
     /// Removes an agent from AI tracking (releasing rich slots & attack tokens).
@@ -404,7 +458,7 @@ impl AiWorld {
                 };
                 let (brain, fac, lod, flags) = unpack_ai_agent_word(ap.arg0);
                 let lod_or_auto = if lod < 4 { lod as u16 } else { AI_LOD_AUTO };
-                self.set_agent(
+                let ok = self.set_agent(
                     idx,
                     (cmd.aux16 & 0xFF) as u8,
                     if brain == AI_BRAIN_NONE {
@@ -417,7 +471,11 @@ impl AiWorld {
                     flags,
                     ap.pos,
                     ap.scalar,
-                )
+                );
+                if ok && ap.arg1 != 0 {
+                    self.apply_agent_ext(idx, ap.arg1);
+                }
+                ok
             }
             GAME_OP_AI_AGENT_REMOVE => {
                 if let Some(idx) = resolve(cmd.target) {
@@ -445,10 +503,17 @@ impl AiWorld {
                 if let Some(r) = self.rich.get_mut(self.hot.rich_slot[idx as usize]) {
                     if ap.arg0 == GAME_NONE_ENTITY {
                         r.mem_flags &= !blackboard::RICH_MEM_TLS_VALID;
-                    } else if ap.pos.iter().all(|v| v.is_finite()) {
-                        r.lkp_pos = ap.pos;
-                        r.lkp_tick = tick;
-                        r.mem_flags |= blackboard::RICH_MEM_LKP_VALID | RICH_MEM_BT_INTERRUPTED;
+                        r.forget_ttl_ticks = 0;
+                    } else {
+                        r.forget_ttl_ticks = self
+                            .archetypes
+                            .get(self.hot.archetype[idx as usize])
+                            .forget_ttl_ticks;
+                        if ap.pos.iter().all(|v| v.is_finite()) {
+                            r.lkp_pos = ap.pos;
+                            r.lkp_tick = tick;
+                            r.mem_flags |= blackboard::RICH_MEM_LKP_VALID | RICH_MEM_BT_INTERRUPTED;
+                        }
                     }
                 }
                 true
@@ -500,6 +565,97 @@ impl AiWorld {
                 }
                 true
             }
+            GAME_OP_AI_TUNE_AGENT => {
+                let Some(idx) = resolve(cmd.target) else {
+                    return false;
+                };
+                if !self.factions.mask_ai_active.contains(idx) {
+                    return false;
+                }
+                let ui = idx as usize;
+                let mask = cmd.aux16;
+                let auto = mask == 0;
+                let (tiled_plus_1, role, bt_tree_id, bias) = unpack_ai_agent_ext_word(ap.arg0);
+                let nav_slot_plus_1 = ((ap.arg0 >> AI_AGENT_EXT_NAV_SLOT_SHIFT) & 0x07) as u8;
+                if (mask & AI_TUNE_FLAG_TILED_GOAL) != 0 || (auto && tiled_plus_1 > 0) {
+                    if tiled_plus_1 == 0 {
+                        self.hot.set_tiled_goal(ui, None);
+                    } else {
+                        let g = tiled_plus_1 - 1;
+                        self.hot
+                            .set_tiled_goal(ui, if g < AI_NO_TILED_GOAL { Some(g) } else { None });
+                    }
+                }
+                let mut role_or_bias_changed = false;
+                if (mask & AI_TUNE_FLAG_ROLE) != 0 || (auto && role != 0) {
+                    self.hot.set_role(ui, role);
+                    role_or_bias_changed = true;
+                }
+                if (mask & AI_TUNE_FLAG_NAV_SLOT) != 0 || (auto && nav_slot_plus_1 > 0) {
+                    let s = if nav_slot_plus_1 > 0 && nav_slot_plus_1 <= 4 {
+                        Some(nav_slot_plus_1 - 1)
+                    } else {
+                        None
+                    };
+                    self.hot.set_nav_slot(ui, s);
+                }
+                let cur_role = self.hot.role(ui);
+                if let Some(r) = self.rich.get_mut(self.hot.rich_slot[ui]) {
+                    if (mask & AI_TUNE_FLAG_BT_TREE) != 0 || (auto && bt_tree_id != 0) {
+                        r.bt_tree_id = bt_tree_id & 0x07;
+                        r.bt_active_node = 0;
+                        r.bt_sp = 0;
+                        r.bt_wait_ticks = 0;
+                        r.mem_flags |= RICH_MEM_BT_INTERRUPTED;
+                    }
+                    if (mask & AI_TUNE_FLAG_PERSONALITY) != 0
+                        || role_or_bias_changed
+                        || (auto && bias != 0)
+                    {
+                        r.init_personality(self.seed, idx, cur_role, bias);
+                    }
+                    if ((mask & AI_TUNE_FLAG_ORCA_HORIZON) != 0 || (auto && ap.scalar > 0.0))
+                        && ap.scalar.is_finite()
+                        && ap.scalar > 0.0
+                    {
+                        r.orca_horizon_s = ap.scalar.clamp(0.25, 3.0);
+                    }
+                }
+                true
+            }
+            GAME_OP_AI_INFLUENCE_STAMP => {
+                let z = if self.use_xy { ap.pos[1] } else { ap.pos[2] };
+                let radius = if ap.scalar.is_finite() && ap.scalar > 0.0 {
+                    ap.scalar
+                } else if ap.arg1 > 0 {
+                    (ap.arg1 as f32) * 0.01
+                } else {
+                    4.0
+                };
+                let value = if ap.arg0 == 0 {
+                    if ap.arg1 > 0 {
+                        (ap.arg1 as f32) * 0.01
+                    } else {
+                        10.0
+                    }
+                } else {
+                    let bits_f = f32::from_bits(ap.arg0);
+                    if bits_f.is_finite() && (1.0e-3..=10_000.0).contains(&bits_f) {
+                        bits_f
+                    } else {
+                        (ap.arg0 as f32) * 0.01
+                    }
+                };
+                let layer = match cmd.aux16 {
+                    AI_INFLUENCE_LAYER_THREAT => AI_INFLUENCE_LAYER_THREAT,
+                    AI_INFLUENCE_LAYER_ALLY => AI_INFLUENCE_LAYER_ALLY,
+                    _ => AI_INFLUENCE_LAYER_DANGER,
+                };
+                self.tactical
+                    .influence
+                    .stamp_disc(layer, ap.pos[0], z, radius, value);
+                true
+            }
             _ => false,
         }
     }
@@ -521,10 +677,14 @@ impl AiWorld {
     ) {
         let entry_mark = arena.mark();
         let use_xy = scene.ground_axes()[1] == 1;
+        self.use_xy = use_xy;
 
         // 1. Token TTL expiration + tactical influence propagation & bounds sync
         self.factions.tokens.step_timeouts();
-        if self.rich.used_count() > 0 || self.tactical.query_count > 0 {
+        if self.rich.used_count() > 0
+            || self.tactical.query_count > 0
+            || self.tactical.influence.active_stamp_ticks > 0
+        {
             if let Some(ref n) = nav {
                 let span = (n.grid.desc.w as f32 * n.grid.desc.cell_m)
                     .max(n.grid.desc.h as f32 * n.grid.desc.cell_m);
@@ -628,22 +788,7 @@ impl AiWorld {
 
                 let flight_ring = &mut self.scheduler;
 
-                // 4. Noise processing + 3-stage sight perception + memory decay
-                step_noise_events(
-                    &mut self.perception,
-                    scene,
-                    aosoa,
-                    &mut self.hot,
-                    &mut self.rich,
-                    &self.archetypes,
-                    &self.factions,
-                    &self.budget,
-                    events,
-                    tick,
-                    &mut los_rays_used,
-                    |rec| flight_ring.push_flight(rec),
-                );
-
+                // 4. 3-stage sight perception + memory decay BEFORE noise occlusion (reserving LOS ray budget)
                 step_vision_and_memory(
                     &mut self.perception,
                     think_batch,
@@ -655,6 +800,21 @@ impl AiWorld {
                     &self.archetypes,
                     &mut self.factions,
                     &target_index,
+                    &self.budget,
+                    events,
+                    tick,
+                    &mut los_rays_used,
+                    |rec| flight_ring.push_flight(rec),
+                );
+
+                step_noise_events(
+                    &mut self.perception,
+                    scene,
+                    aosoa,
+                    &mut self.hot,
+                    &mut self.rich,
+                    &self.archetypes,
+                    &self.factions,
                     &self.budget,
                     events,
                     tick,
@@ -691,6 +851,7 @@ impl AiWorld {
                     &self.budget,
                     events,
                     tick,
+                    self.seed,
                     use_xy,
                     |rec| flight_ring.push_flight(rec),
                 );
@@ -803,6 +964,7 @@ impl AiWorld {
             mix(&mut h, self.hot.state[i] as u64);
             mix(&mut h, self.hot.lod_meta[i] as u64);
             mix(&mut h, self.hot.brain_nav[i] as u64);
+            mix(&mut h, self.hot.goal_role[i] as u64);
             mix(&mut h, self.hot.attack_cd[i] as u64);
             mix(&mut h, self.hot.target_handle[i] as u64);
             mix(&mut h, self.hot.hp[i].to_bits() as u64);
@@ -812,8 +974,11 @@ impl AiWorld {
                 mix(&mut h, r.mem_flags as u64);
                 mix(&mut h, r.lkp_pos[0].to_bits() as u64);
                 mix(&mut h, r.lkp_pos[2].to_bits() as u64);
+                mix(&mut h, r.bt_tree_id as u64);
                 mix(&mut h, r.bt_active_node as u64);
                 mix(&mut h, r.utility_last_action as u64);
+                mix(&mut h, r.orca_horizon_s.to_bits() as u64);
+                mix(&mut h, r.cached_grid_hash);
                 mix(&mut h, r.astar_wp_count as u64);
                 mix(&mut h, r.astar_wp_cursor as u64);
             }

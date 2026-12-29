@@ -4,6 +4,10 @@ import { defineConfig, devices } from '@playwright/test';
 
 const isWindows = process.platform === 'win32';
 const usePreviewServer = Boolean(process.env.CI || process.env.PLAYWRIGHT_USE_PREVIEW === '1');
+const sandboxPort = process.env.PLAYWRIGHT_SANDBOX_PORT || '4173';
+const harnessPort = process.env.PLAYWRIGHT_HARNESS_PORT || '4174';
+const sandboxUrl = process.env.PLAYWRIGHT_SANDBOX_URL || `http://127.0.0.1:${sandboxPort}`;
+const harnessUrl = process.env.PLAYWRIGHT_BENCH_URL || `http://127.0.0.1:${harnessPort}`;
 const hasBenchHarnessDist = existsSync(
   resolve(import.meta.dirname, 'apps/bench-harness/dist/index.html'),
 );
@@ -45,7 +49,7 @@ export default defineConfig({
   retries: 0,
   reporter: process.env.CI ? [['github'], ['html', { open: 'never' }]] : 'list',
   use: {
-    baseURL: 'http://127.0.0.1:4173',
+    baseURL: sandboxUrl,
     viewport: { width: 1280, height: 720 },
     deviceScaleFactor: 1,
     trace: 'retain-on-failure',
@@ -53,9 +57,9 @@ export default defineConfig({
   webServer: [
     {
       command: usePreviewServer
-        ? 'pnpm --filter @gerry-engine/sandbox preview --port 4173 --host 127.0.0.1 --strictPort'
-        : 'pnpm --filter @gerry-engine/sandbox dev --port 4173 --host 127.0.0.1 --strictPort',
-      url: 'http://127.0.0.1:4173',
+        ? `pnpm --filter @gerry-engine/sandbox preview --port ${sandboxPort} --host 127.0.0.1 --strictPort`
+        : `pnpm --filter @gerry-engine/sandbox dev --port ${sandboxPort} --host 127.0.0.1 --strictPort`,
+      url: sandboxUrl,
       reuseExistingServer: !process.env.CI,
       timeout: 60_000,
     },
@@ -63,9 +67,9 @@ export default defineConfig({
       ? [
           {
             command: usePreviewServer
-              ? 'pnpm --filter @gerry-engine/bench-harness preview --port 4174 --host 127.0.0.1 --strictPort'
-              : 'pnpm --filter @gerry-engine/bench-harness dev --port 4174 --host 127.0.0.1 --strictPort',
-            url: 'http://127.0.0.1:4174',
+              ? `pnpm --filter @gerry-engine/bench-harness preview --port ${harnessPort} --host 127.0.0.1 --strictPort`
+              : `pnpm --filter @gerry-engine/bench-harness dev --port ${harnessPort} --host 127.0.0.1 --strictPort`,
+            url: harnessUrl,
             reuseExistingServer: !process.env.CI,
             timeout: 60_000,
           },

@@ -650,6 +650,8 @@ export const GameOpcode = {
   AiSetDebugMask: 144,
   AiDefSet: 145,
   AiSetLodTier: 146,
+  AiTuneAgent: 147,
+  AiInfluenceStamp: 148,
   SceneGroupSet: 192,
 } as const;
 
@@ -1271,6 +1273,17 @@ export const AiTacticalQueryKind = {
   Ambush: 4,
 } as const;
 
+export const AiRole = {
+  Auto: 0,
+  Vanguard: 1,
+  Flanker: 2,
+  Suppressor: 3,
+  Scout: 4,
+  Guard: 5,
+} as const;
+export const AI_ROLE_COUNT = 6 as const;
+export const AI_NO_TILED_GOAL = 31 as const;
+
 export const AiDefField = {
   BrainKind: 0,
   MoveSpeed: 1,
@@ -1282,8 +1295,13 @@ export const AiDefField = {
   MaxHp: 7,
   PreferredRange: 8,
   Flags: 9,
+  AttackTokenCost: 10,
+  StrafeWeight: 11,
+  SeparationRadius: 12,
+  TacticalCooldownTicks: 13,
+  ForgetTtlTicks: 14,
 } as const;
-export const AI_DEF_FIELD_COUNT = 10 as const;
+export const AI_DEF_FIELD_COUNT = 15 as const;
 
 /** `GAME_OP_AI_CONFIGURE` `aux16` budget word indices (`AiBudgetConfig` u32 words). */
 export const AiBudgetWord = {
@@ -1322,6 +1340,43 @@ export function packAiAgentWord(brain: number, faction: number, lod: number, fla
       ((faction & 0x3f) << AI_AGENT_WORD_FACTION_SHIFT) |
       ((lod & 0xff) << AI_AGENT_WORD_LOD_SHIFT) |
       ((flags & 0xff) << AI_AGENT_WORD_FLAGS_SHIFT)) >>>
+    0
+  );
+}
+
+export const AI_AGENT_EXT_TILED_GOAL_SHIFT = 0 as const;
+export const AI_AGENT_EXT_ROLE_SHIFT = 6 as const;
+export const AI_AGENT_EXT_BT_TREE_SHIFT = 9 as const;
+export const AI_AGENT_EXT_BIAS_SHIFT = 12 as const;
+export const AI_AGENT_EXT_NAV_SLOT_SHIFT = 16 as const;
+
+export const AI_TUNE_FLAG_TILED_GOAL = 0x0001 as const;
+export const AI_TUNE_FLAG_ROLE = 0x0002 as const;
+export const AI_TUNE_FLAG_BT_TREE = 0x0004 as const;
+export const AI_TUNE_FLAG_NAV_SLOT = 0x0008 as const;
+export const AI_TUNE_FLAG_PERSONALITY = 0x0010 as const;
+export const AI_TUNE_FLAG_ORCA_HORIZON = 0x0020 as const;
+
+export const AiInfluenceLayer = {
+  Danger: 0,
+  Threat: 1,
+  Ally: 2,
+} as const;
+
+/** Packs optional `GAME_OP_AI_AGENT_SET` `arg1` / `GAME_OP_AI_TUNE_AGENT` `arg0` extended word. */
+export function packAiAgentExtWord(
+  tiledGoalPlus1: number,
+  role: number,
+  btTreeId: number,
+  personalityBias: number,
+  navSlotPlus1 = 0,
+): number {
+  return (
+    (((tiledGoalPlus1 & 0x3f) << AI_AGENT_EXT_TILED_GOAL_SHIFT) |
+      ((role & 0x07) << AI_AGENT_EXT_ROLE_SHIFT) |
+      ((btTreeId & 0x07) << AI_AGENT_EXT_BT_TREE_SHIFT) |
+      ((personalityBias & 0x0f) << AI_AGENT_EXT_BIAS_SHIFT) |
+      ((navSlotPlus1 & 0x07) << AI_AGENT_EXT_NAV_SLOT_SHIFT)) >>>
     0
   );
 }

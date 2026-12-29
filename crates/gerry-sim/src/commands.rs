@@ -25,7 +25,7 @@ use gerry_abi::{
     GAME_CMD_CAPACITY, GAME_CMD_MAGIC, GAME_EVENT_CAPACITY, GAME_EVENT_COLLISION_START,
     GAME_EVENT_COLLISION_STOP, GAME_EVENT_MAGIC, GAME_EVENT_SPAWN_FAILED, GAME_EVENT_VOICE_ENDED,
     GAME_MAX_COHORTS, GAME_MAX_DYNAMIC_SHAPES, GAME_NONE_ENTITY, GAME_OP_AI_CONFIGURE,
-    GAME_OP_AI_SET_LOD_TIER, GAME_OP_APPLY_IMPULSE, GAME_OP_CHAR_CREATE, GAME_OP_CHAR_MOVE,
+    GAME_OP_AI_INFLUENCE_STAMP, GAME_OP_APPLY_IMPULSE, GAME_OP_CHAR_CREATE, GAME_OP_CHAR_MOVE,
     GAME_OP_CHAR_REMOVE, GAME_OP_DESPAWN, GAME_OP_JOINT_CREATE, GAME_OP_JOINT_REMOVE,
     GAME_OP_JOINT_SET_MOTOR, GAME_OP_NAV_ASSIGN, GAME_OP_NAV_CONFIGURE, GAME_OP_NAV_GOAL_ADD,
     GAME_OP_NAV_RELEASE, GAME_OP_NAV_SET_AVOIDANCE, GAME_OP_NAV_SET_GOAL,
@@ -888,15 +888,29 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                         _ => None,
                     };
                     if let Some(nc) = nav_cmd {
+                        let slot_sync = match nc {
+                            NavCommand::Assign {
+                                entity_id, slot, ..
+                            } if slot < 4 => Some((entity_id, slot)),
+                            _ => None,
+                        };
                         let scene = physics.static_scene_mut();
                         n.apply_command(nc, scene, aosoa);
+                        if let Some((eid, slot)) = slot_sync {
+                            if (eid as usize) < WORLD_MAX_ENTITIES {
+                                if let Some(ai_world) = ai.as_deref_mut() {
+                                    ai_world.hot.set_nav_slot(eid as usize, Some(slot));
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            GAME_OP_AI_CONFIGURE..=GAME_OP_AI_SET_LOD_TIER => {
+            GAME_OP_AI_CONFIGURE..=GAME_OP_AI_INFLUENCE_STAMP => {
                 let ai_world =
                     ai.get_or_insert_with(|| AiWorld::boxed_with_budget(ai_budget, seed));
+                ai_world.use_xy = physics.static_scene().ground_axes()[1] == 1;
                 let _ = ai_world.apply_command(&cmd, entities_opt.as_deref(), aosoa, events, tick);
             }
 
@@ -910,6 +924,9 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                 if changed {
                     if let Some(n) = nav.as_deref_mut() {
                         n.on_group_set(physics.static_scene_mut());
+                        if let Some(ai_world) = ai.as_deref_mut() {
+                            ai_world.on_nav_grid_changed(n.grid.grid_hash);
+                        }
                     }
                 }
             }

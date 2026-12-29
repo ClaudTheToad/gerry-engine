@@ -2,21 +2,21 @@
   "schema": "gerry.gcol/1",
   "dim": 3,
   "profile": "mobile",
-  "hash": "0xbf8a02ee983b5374",
-  "hashLo": 2554024820,
-  "hashHi": 3213492974,
-  "totalBytes": 3776,
+  "hash": "0x6ea1e62557ceb0b2",
+  "hashLo": 1473163442,
+  "hashHi": 1856103973,
+  "totalBytes": 6400,
   "counts": {
-    "shapes": 30,
-    "boxes": 28,
+    "shapes": 47,
+    "boxes": 44,
     "trimeshes": 0,
-    "hulls": 2,
+    "hulls": 3,
     "convexPolys2D": 0,
     "polylines2D": 0,
-    "tris": 24,
-    "verts": 16,
-    "indices": 72,
-    "materials": 2
+    "tris": 84,
+    "verts": 48,
+    "indices": 252,
+    "materials": 3
   },
   "worldAabb": {
     "min": [
@@ -26,18 +26,23 @@
     ],
     "max": [
       33.5,
-      16.599998474121094,
+      16.600000381469727,
       34.5
     ]
   },
   "materials": [
     {
       "id": 0,
+      "name": "concrete",
+      "nameHash": "0x722143be"
+    },
+    {
+      "id": 1,
       "name": "default",
       "nameHash": "0x933b5bde"
     },
     {
-      "id": 1,
+      "id": 2,
       "name": "occlusion_wall",
       "nameHash": "0x4aafe363"
     }
@@ -46,6 +51,17 @@
     "vault_door": 1
   },
   "shapes": [
+    {
+      "name": "COL_BOX_Airlock_Generator",
+      "nameHash": "0xdd5ff239",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
     {
       "name": "COL_BOX_Bulkhead_E",
       "nameHash": "0x2153e4da",
@@ -91,6 +107,72 @@
       "verts": 0
     },
     {
+      "name": "COL_BOX_Catwalk_Rail_Bridge_N",
+      "nameHash": "0x5d15a86f",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 227,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Catwalk_Rail_Bridge_S",
+      "nameHash": "0x501593f8",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 227,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Catwalk_Rail_Wing_E_Inner",
+      "nameHash": "0xd1a0d46f",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 227,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Catwalk_Rail_Wing_E_Outer",
+      "nameHash": "0x1f45941c",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 227,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Catwalk_Rail_Wing_W_Inner",
+      "nameHash": "0xe9a428b5",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 227,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Catwalk_Rail_Wing_W_Outer",
+      "nameHash": "0xed23adee",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 227,
+      "tris": 0,
+      "verts": 0
+    },
+    {
       "name": "COL_BOX_Catwalk_Wing_E",
       "nameHash": "0xf5d191f1",
       "kind": "box",
@@ -128,6 +210,17 @@
       "nameHash": "0x9ec11d6d",
       "kind": "box",
       "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Dais_Step_S",
+      "nameHash": "0x006b8428",
+      "kind": "box",
+      "material": "concrete",
       "group": null,
       "groupId": 0,
       "flags": 195,
@@ -236,6 +329,94 @@
     {
       "name": "COL_BOX_Pillar_7",
       "nameHash": "0xf780baea",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_Plinth_0",
+      "nameHash": "0x633476b5",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_Plinth_1",
+      "nameHash": "0x62347522",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_Plinth_2",
+      "nameHash": "0x6134738f",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_Plinth_3",
+      "nameHash": "0x603471fc",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_Plinth_4",
+      "nameHash": "0x5f347069",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_Plinth_5",
+      "nameHash": "0x5e346ed6",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_Plinth_6",
+      "nameHash": "0x5d346d43",
+      "kind": "box",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 195,
+      "tris": 0,
+      "verts": 0
+    },
+    {
+      "name": "COL_BOX_Pillar_Plinth_7",
+      "nameHash": "0x5c346bb0",
       "kind": "box",
       "material": "default",
       "group": null,
@@ -375,7 +556,25 @@
       "flags": 67,
       "tris": 12,
       "verts": 8
+    },
+    {
+      "name": "COL_HULL_Teleporter_Pad",
+      "nameHash": "0x45480f6c",
+      "kind": "hull",
+      "material": "default",
+      "group": null,
+      "groupId": 0,
+      "flags": 67,
+      "tris": 60,
+      "verts": 32
     }
   ],
-  "warnings": []
+  "warnings": [
+    "COL_BOX 'COL_BOX_Catwalk_Rail_Bridge_S' min thickness 80.0 mm < 300 mm; flagged THIN_SHELL.",
+    "COL_BOX 'COL_BOX_Catwalk_Rail_Bridge_N' min thickness 80.0 mm < 300 mm; flagged THIN_SHELL.",
+    "COL_BOX 'COL_BOX_Catwalk_Rail_Wing_W_Inner' min thickness 80.0 mm < 300 mm; flagged THIN_SHELL.",
+    "COL_BOX 'COL_BOX_Catwalk_Rail_Wing_E_Inner' min thickness 80.0 mm < 300 mm; flagged THIN_SHELL.",
+    "COL_BOX 'COL_BOX_Catwalk_Rail_Wing_W_Outer' min thickness 80.0 mm < 300 mm; flagged THIN_SHELL.",
+    "COL_BOX 'COL_BOX_Catwalk_Rail_Wing_E_Outer' min thickness 80.0 mm < 300 mm; flagged THIN_SHELL."
+  ]
 }

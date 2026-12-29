@@ -1075,7 +1075,7 @@ mod simd4 {
 /// Marked `#[inline(never)]` so `sim_step_frame` stays modular for fast Wasm JIT tier-up.
 #[inline(never)]
 pub fn step_tier_b_entities_simd(world: &mut AoSoAWorld, dt: f32) {
-    step_tier_b_entities_inner(world, dt, true);
+    step_tier_b_entities_inner(world, dt, true, None, None, false);
 }
 
 /// Integrates Tier-B AoSoA entities when navigation steering/avoidance drives `mask_tier_b_crowd`
@@ -1083,11 +1083,32 @@ pub fn step_tier_b_entities_simd(world: &mut AoSoAWorld, dt: f32) {
 /// ballistic shard physics and strict IEEE-754 determinism identical).
 #[inline(never)]
 pub fn step_tier_b_nav_entities_simd(world: &mut AoSoAWorld, dt: f32) {
-    step_tier_b_entities_inner(world, dt, false);
+    step_tier_b_entities_inner(world, dt, false, None, None, false);
+}
+
+/// Integrates Tier-B `mask_tier_b_crowd` entities not already driven by `skip_mask` (such as
+/// overflow drones exceeding `AiBudgetConfig::max_agents` under mobile presets) with optional
+/// `NavGrid` wall-sliding & `t=0` depenetration, while also advancing `mask_tier_b_ballistic`.
+#[inline(never)]
+pub fn step_tier_b_nav_entities_filtered_simd(
+    world: &mut AoSoAWorld,
+    dt: f32,
+    skip_mask: Option<&crate::hibitset::HiBitSet64>,
+    nav_grid: Option<&crate::nav::grid::NavGrid>,
+    use_xy: bool,
+) {
+    step_tier_b_entities_inner(world, dt, false, skip_mask, nav_grid, use_xy);
 }
 
 #[inline(always)]
-fn step_tier_b_entities_inner(world: &mut AoSoAWorld, dt: f32, orbit_swirl: bool) {
+fn step_tier_b_entities_inner(
+    world: &mut AoSoAWorld,
+    dt: f32,
+    orbit_swirl: bool,
+    skip_mask: Option<&crate::hibitset::HiBitSet64>,
+    nav_grid: Option<&crate::nav::grid::NavGrid>,
+    use_xy: bool,
+) {
     if !dt.is_finite() || dt <= 0.0 {
         return;
     }
@@ -1105,13 +1126,40 @@ fn step_tier_b_entities_inner(world: &mut AoSoAWorld, dt: f32, orbit_swirl: bool
 
     world
         .mask_tier_b_crowd
-        .for_each_chunk4(|chunk_idx, lane_mask| {
+        .for_each_chunk4(|chunk_idx, mut lane_mask| {
             if chunk_idx >= WORLD_MAX_CHUNKS4 {
                 return;
+            }
+            if let Some(sm) = skip_mask {
+                lane_mask &= !sm.chunk_nibble(chunk_idx);
+                if lane_mask == 0 {
+                    return;
+                }
             }
             let b = &mut bounds[chunk_idx];
             let t = &mut transforms[chunk_idx];
             let m = &mut motion[chunk_idx];
+
+            if let Some(grid) = nav_grid {
+                let w = grid.desc.w as usize;
+                let mut lm_d = lane_mask;
+                while lm_d != 0 {
+                    let l = lm_d.trailing_zeros() as usize;
+                    lm_d &= lm_d - 1;
+                    let cur_z = if use_xy { b.curr_py[l] } else { b.curr_pz[l] };
+                    let dep =
+                        crate::ai::locomotion::depenetrate_from_nav_wall(grid, b.curr_px[l], cur_z);
+                    if dep[0] != b.curr_px[l] || dep[1] != cur_z {
+                        b.curr_px[l] = dep[0];
+                        if use_xy {
+                            b.curr_py[l] = dep[1];
+                        } else {
+                            b.curr_pz[l] = dep[1];
+                        }
+                    }
+                    let _ = w;
+                }
+            }
 
             let px = simd4::load(&b.curr_px);
             let py = simd4::load(&b.curr_py);
@@ -1199,6 +1247,51 @@ fn step_tier_b_entities_inner(world: &mut AoSoAWorld, dt: f32, orbit_swirl: bool
                 simd4::store(&mut t.curr_qy, simd4::blend_mask(lm, nqy, qy));
                 simd4::store(&mut t.curr_qz, simd4::blend_mask(lm, nqz, qz));
                 simd4::store(&mut t.curr_qw, simd4::blend_mask(lm, nqw, qw));
+            }
+
+            if let Some(grid) = nav_grid {
+                let w = grid.desc.w as usize;
+                let mut ox_arr = [0.0f32; 4];
+                let mut oz_arr = [0.0f32; 4];
+                simd4::store(&mut ox_arr, px);
+                if use_xy {
+                    simd4::store(&mut oz_arr, py);
+                } else {
+                    simd4::store(&mut oz_arr, pz);
+                }
+                let passable = |tx: f32, tz: f32| -> bool {
+                    let Some((ix, iz)) = grid.world_to_cell_raw(tx, tz) else {
+                        return false;
+                    };
+                    grid.cost[iz * w + ix] != gerry_abi::NAV_WALL
+                };
+                let mut lm_w = lane_mask;
+                while lm_w != 0 {
+                    let l = lm_w.trailing_zeros() as usize;
+                    lm_w &= lm_w - 1;
+                    let nx_l = b.curr_px[l];
+                    let nz_l = if use_xy { b.curr_py[l] } else { b.curr_pz[l] };
+                    if !passable(nx_l, nz_l) {
+                        let ox_l = ox_arr[l];
+                        let oz_l = oz_arr[l];
+                        if passable(nx_l, oz_l) {
+                            if use_xy {
+                                b.curr_py[l] = oz_l;
+                            } else {
+                                b.curr_pz[l] = oz_l;
+                            }
+                        } else if passable(ox_l, nz_l) {
+                            b.curr_px[l] = ox_l;
+                        } else {
+                            b.curr_px[l] = ox_l;
+                            if use_xy {
+                                b.curr_py[l] = oz_l;
+                            } else {
+                                b.curr_pz[l] = oz_l;
+                            }
+                        }
+                    }
+                }
             }
         });
 

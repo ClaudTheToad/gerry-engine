@@ -10,9 +10,12 @@
 //! - Dedicated 2-level PLOC `parry::partitioning::Bvh` via [`StaticScene`] for sub-50us
 //!   acoustic occlusion probes and shared navigation rasterization.
 
+use crate::ai::blackboard::AI_STATE_DEAD;
+use crate::ai::AiWorld;
 use crate::aosoa::AoSoAWorld;
 use crate::arena::FrameBumpArena;
 use crate::entities::EntityRegistry;
+use crate::hierarchy::TransformHierarchy;
 use crate::static_scene::StaticScene;
 pub use gerry_abi::{
     DynamicShapeSpec, JointPayload, PhysicsQueryBuffer, PhysicsQueryHit, PhysicsQueryRequest,
@@ -397,6 +400,16 @@ pub trait PhysicsBackend {
     /// (`IslandManager::active_bodies()`) into `AoSoAWorld`.
     fn step_and_sync_awake(&mut self, dt: f32, aosoa: &mut AoSoAWorld);
 
+    /// Synchronizes AI desired velocities onto active dynamic Rapier rigid bodies (waking
+    /// sleeping bodies whose AI commands movement) right before `step_and_sync_awake`.
+    fn sync_ai_velocities(
+        &mut self,
+        aosoa: &AoSoAWorld,
+        entities: Option<&EntityRegistry>,
+        ai: &AiWorld,
+        use_xy: bool,
+    );
+
     /// Fires/recycles one of the 64 pre-allocated dynamic projectile rigid bodies with zero
     /// heap allocations. Returns the recycled projectile's AoSoA `entity_id` (`0..64`).
     fn fire_projectile(
@@ -435,6 +448,7 @@ pub trait PhysicsBackend {
         &mut self,
         buf: &mut PhysicsQueryBuffer,
         entities: Option<&EntityRegistry>,
+        hierarchy: Option<&TransformHierarchy>,
         arena: &mut FrameBumpArena,
         tick: u32,
     ) -> u32;
@@ -450,6 +464,7 @@ pub trait PhysicsBackend {
         groups_u32: u32,
         exclude_entity: u32,
         entities: Option<&EntityRegistry>,
+        hierarchy: Option<&TransformHierarchy>,
     ) -> Option<PhysicsQueryHit>;
 
     /// Updates runtime rigid-body & collider configuration (`GAME_OP_SET_BODY_CONFIG`).
@@ -1689,6 +1704,63 @@ pub mod backend_3d {
             }
         }
 
+        #[inline(never)]
+        fn sync_ai_velocities(
+            &mut self,
+            aosoa: &AoSoAWorld,
+            entities: Option<&EntityRegistry>,
+            ai: &AiWorld,
+            use_xy: bool,
+        ) {
+            let Some(reg) = entities else {
+                return;
+            };
+            ai.factions.mask_ai_active.for_each_entity(|eid| {
+                let Some(slot) = reg.body_slot(eid) else {
+                    return;
+                };
+                let Some(&(rb_h, _)) = self.pool_handles.get(slot as usize) else {
+                    return;
+                };
+                let Some(rb) = self.bodies.get_mut(rb_h) else {
+                    return;
+                };
+                if !rb.is_enabled() || !rb.is_dynamic() {
+                    return;
+                }
+                let idx = eid as usize;
+                if ai.hot.state[idx] == AI_STATE_DEAD {
+                    if rb.linvel().length_squared() > 1.0e-4 {
+                        rb.set_linvel(Vector::ZERO, false);
+                    }
+                    return;
+                }
+                let c = idx >> 2;
+                let l = idx & 3;
+                let m = &aosoa.motion[c];
+                let dv = ai.hot.desired_vel(idx);
+                let mut vx = m.vel_x[l];
+                let mut vz = if use_xy { m.vel_y[l] } else { m.vel_z[l] };
+                if vx == 0.0 && vz == 0.0 && (dv[0] != 0.0 || dv[1] != 0.0) {
+                    vx = dv[0];
+                    vz = dv[1];
+                }
+                let wake = (vx * vx + vz * vz) > 1.0e-4;
+                if !wake && rb.is_sleeping() {
+                    return;
+                }
+                let cur_y = rb.linvel().y;
+                let target_v = if use_xy {
+                    Vector::new(vx, vz, 0.0)
+                } else {
+                    Vector::new(vx, cur_y, vz)
+                };
+                if (rb.linvel() - target_v).length_squared() > 1.0e-6 || wake {
+                    rb.set_linvel(target_v, wake);
+                }
+            });
+        }
+
         fn fire_projectile(
             &mut self,
             origin: [f32; 3],
@@ -1768,6 +1840,7 @@ pub mod backend_3d {
             &mut self,
             buf: &mut PhysicsQueryBuffer,
             entities: Option<&EntityRegistry>,
+            hierarchy: Option<&TransformHierarchy>,
             arena: &mut FrameBumpArena,
             tick: u32,
         ) -> u32 {
@@ -1796,20 +1869,36 @@ pub mod backend_3d {
                         cub.half_extents = Vector::new(hx, hy, hx);
                     }
                 }
+                let dyn_only = (req.flags & PQ_FLAG_DYNAMIC_ONLY) != 0;
                 let (rb_excl, exclude_idx) =
                     self.exclude_rb_for_entity_3d(req.exclude_entity, entities);
                 let pred = |_: ColliderHandle, co: &Collider| -> bool {
                     if !co.is_enabled() {
                         return false;
                     }
-                    if exclude_idx != u32::MAX && rb_excl.is_none() {
-                        if let Some(p) = co.parent() {
-                            if let Some(rb) = self.bodies.get(p) {
-                                if !rb.is_fixed() && (rb.user_data as u32) == exclude_idx {
+                    if let Some(p) = co.parent() {
+                        if let Some(rb) = self.bodies.get(p) {
+                            if dyn_only
+                                && (rb.is_fixed()
+                                    || (rb.is_kinematic()
+                                        && co.collision_groups().filter == Group::NONE))
+                            {
+                                return false;
+                            }
+                            if exclude_idx != u32::MAX && !rb.is_fixed() {
+                                let e_idx = rb.user_data as u32;
+                                if e_idx == exclude_idx
+                                    || hierarchy
+                                        .is_some_and(|h| h.is_descendant_of(e_idx, exclude_idx))
+                                {
                                     return false;
                                 }
                             }
+                        } else if dyn_only {
+                            return false;
                         }
+                    } else if dyn_only {
+                        return false;
                     }
                     true
                 };
@@ -2158,6 +2247,7 @@ pub mod backend_3d {
             groups_u32: u32,
             exclude_entity: u32,
             entities: Option<&EntityRegistry>,
+            hierarchy: Option<&TransformHierarchy>,
         ) -> Option<PhysicsQueryHit> {
             self.sync_broad_phase_if_dirty();
             let d = sanitize_vec3(dir, [0.0, 0.0, -1.0]);
@@ -2175,23 +2265,38 @@ pub mod backend_3d {
                 1.0e6
             };
 
+            let req_flags = flags as u8;
+            let dyn_only = (req_flags & PQ_FLAG_DYNAMIC_ONLY) != 0;
             let (rb_excl, exclude_idx) = self.exclude_rb_for_entity_3d(exclude_entity, entities);
             let pred = |_: ColliderHandle, co: &Collider| -> bool {
                 if !co.is_enabled() {
                     return false;
                 }
-                if exclude_idx != u32::MAX && rb_excl.is_none() {
-                    if let Some(p) = co.parent() {
-                        if let Some(rb) = self.bodies.get(p) {
-                            if !rb.is_fixed() && (rb.user_data as u32) == exclude_idx {
+                if let Some(p) = co.parent() {
+                    if let Some(rb) = self.bodies.get(p) {
+                        if dyn_only
+                            && (rb.is_fixed()
+                                || (rb.is_kinematic()
+                                    && co.collision_groups().filter == Group::NONE))
+                        {
+                            return false;
+                        }
+                        if exclude_idx != u32::MAX && !rb.is_fixed() {
+                            let e_idx = rb.user_data as u32;
+                            if e_idx == exclude_idx
+                                || hierarchy.is_some_and(|h| h.is_descendant_of(e_idx, exclude_idx))
+                            {
                                 return false;
                             }
                         }
+                    } else if dyn_only {
+                        return false;
                     }
+                } else if dyn_only {
+                    return false;
                 }
                 true
             };
-            let req_flags = flags as u8;
             let mut filter = QueryFilter::default().predicate(&pred);
             if (req_flags & PQ_FLAG_INCLUDE_SENSORS) == 0 {
                 filter = filter.exclude_sensors();
@@ -3994,6 +4099,58 @@ pub mod backend_2d {
             }
         }
 
+        #[inline(never)]
+        fn sync_ai_velocities(
+            &mut self,
+            aosoa: &AoSoAWorld,
+            entities: Option<&EntityRegistry>,
+            ai: &AiWorld,
+            _use_xy: bool,
+        ) {
+            let Some(reg) = entities else {
+                return;
+            };
+            ai.factions.mask_ai_active.for_each_entity(|eid| {
+                let Some(slot) = reg.body_slot(eid) else {
+                    return;
+                };
+                let Some(&(rb_h, _)) = self.pool_handles.get(slot as usize) else {
+                    return;
+                };
+                let Some(rb) = self.bodies.get_mut(rb_h) else {
+                    return;
+                };
+                if !rb.is_enabled() || !rb.is_dynamic() {
+                    return;
+                }
+                let idx = eid as usize;
+                if ai.hot.state[idx] == AI_STATE_DEAD {
+                    if rb.linvel().length_squared() > 1.0e-4 {
+                        rb.set_linvel(Vector::ZERO, false);
+                    }
+                    return;
+                }
+                let c = idx >> 2;
+                let l = idx & 3;
+                let m = &aosoa.motion[c];
+                let dv = ai.hot.desired_vel(idx);
+                let mut vx = m.vel_x[l];
+                let mut vy = m.vel_y[l];
+                if vx == 0.0 && vy == 0.0 && (dv[0] != 0.0 || dv[1] != 0.0) {
+                    vx = dv[0];
+                    vy = dv[1];
+                }
+                let wake = (vx * vx + vy * vy) > 1.0e-4;
+                if !wake && rb.is_sleeping() {
+                    return;
+                }
+                let target_v = Vector::new(vx, vy);
+                if (rb.linvel() - target_v).length_squared() > 1.0e-6 || wake {
+                    rb.set_linvel(target_v, wake);
+                }
+            });
+        }
+
         fn fire_projectile(
             &mut self,
             origin: [f32; 3],
@@ -4090,6 +4247,7 @@ pub mod backend_2d {
             &mut self,
             buf: &mut PhysicsQueryBuffer,
             entities: Option<&EntityRegistry>,
+            hierarchy: Option<&TransformHierarchy>,
             arena: &mut FrameBumpArena,
             tick: u32,
         ) -> u32 {
@@ -4118,20 +4276,36 @@ pub mod backend_2d {
                         cub.half_extents = Vector::new(hx, hy);
                     }
                 }
+                let dyn_only = (req.flags & PQ_FLAG_DYNAMIC_ONLY) != 0;
                 let (rb_excl, exclude_idx) =
                     self.exclude_rb_for_entity_2d(req.exclude_entity, entities);
                 let pred = |_: ColliderHandle, co: &Collider| -> bool {
                     if !co.is_enabled() {
                         return false;
                     }
-                    if exclude_idx != u32::MAX && rb_excl.is_none() {
-                        if let Some(p) = co.parent() {
-                            if let Some(rb) = self.bodies.get(p) {
-                                if !rb.is_fixed() && (rb.user_data as u32) == exclude_idx {
+                    if let Some(p) = co.parent() {
+                        if let Some(rb) = self.bodies.get(p) {
+                            if dyn_only
+                                && (rb.is_fixed()
+                                    || (rb.is_kinematic()
+                                        && co.collision_groups().filter == Group::NONE))
+                            {
+                                return false;
+                            }
+                            if exclude_idx != u32::MAX && !rb.is_fixed() {
+                                let e_idx = rb.user_data as u32;
+                                if e_idx == exclude_idx
+                                    || hierarchy
+                                        .is_some_and(|h| h.is_descendant_of(e_idx, exclude_idx))
+                                {
                                     return false;
                                 }
                             }
+                        } else if dyn_only {
+                            return false;
                         }
+                    } else if dyn_only {
+                        return false;
                     }
                     true
                 };
@@ -4467,6 +4641,7 @@ pub mod backend_2d {
             groups_u32: u32,
             exclude_entity: u32,
             entities: Option<&EntityRegistry>,
+            hierarchy: Option<&TransformHierarchy>,
         ) -> Option<PhysicsQueryHit> {
             self.sync_broad_phase_if_dirty();
             let d = sanitize_vec3(dir, [1.0, 0.0, 0.0]);
@@ -4484,23 +4659,38 @@ pub mod backend_2d {
                 1.0e6
             };
 
+            let req_flags = flags as u8;
+            let dyn_only = (req_flags & PQ_FLAG_DYNAMIC_ONLY) != 0;
             let (rb_excl, exclude_idx) = self.exclude_rb_for_entity_2d(exclude_entity, entities);
             let pred = |_: ColliderHandle, co: &Collider| -> bool {
                 if !co.is_enabled() {
                     return false;
                 }
-                if exclude_idx != u32::MAX && rb_excl.is_none() {
-                    if let Some(p) = co.parent() {
-                        if let Some(rb) = self.bodies.get(p) {
-                            if !rb.is_fixed() && (rb.user_data as u32) == exclude_idx {
+                if let Some(p) = co.parent() {
+                    if let Some(rb) = self.bodies.get(p) {
+                        if dyn_only
+                            && (rb.is_fixed()
+                                || (rb.is_kinematic()
+                                    && co.collision_groups().filter == Group::NONE))
+                        {
+                            return false;
+                        }
+                        if exclude_idx != u32::MAX && !rb.is_fixed() {
+                            let e_idx = rb.user_data as u32;
+                            if e_idx == exclude_idx
+                                || hierarchy.is_some_and(|h| h.is_descendant_of(e_idx, exclude_idx))
+                            {
                                 return false;
                             }
                         }
+                    } else if dyn_only {
+                        return false;
                     }
+                } else if dyn_only {
+                    return false;
                 }
                 true
             };
-            let req_flags = flags as u8;
             let mut filter = QueryFilter::default().predicate(&pred);
             if (req_flags & PQ_FLAG_INCLUDE_SENSORS) == 0 {
                 filter = filter.exclude_sensors();

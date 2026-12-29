@@ -747,4 +747,94 @@ describe('VAT + Hero Skinning + Collision/Nav Debug (@gerry-engine/renderer-webg
 
     overlay.dispose();
   });
+
+  it('DebugDrawOverlay renders Circle in XY plane (and Arrow wings in XY) when dim === 2, vs XZ plane for dim === 3', () => {
+    const overlay = new DebugDrawOverlay(1024);
+    const mem = new WebAssembly.Memory({ initial: 3 });
+    const dv = new DataView(mem.buffer);
+    const base = 64;
+
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.magic, AI_DEBUG_MAGIC, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.version, AI_ABI_VERSION, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.capacity, 4096, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.count, 2, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.dropped, 0, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.categoryMask, DEBUG_MASK_ALL, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.frameEpoch, 7, true);
+    dv.setUint32(base + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.tick, 12, true);
+
+    const writePrim = (
+      idx: number,
+      kind: number,
+      categoryBitIndex: number,
+      rgba8: number,
+      p0: [number, number, number],
+      p1: [number, number, number],
+    ) => {
+      const off =
+        base + DEBUG_DRAW_BUFFER_BYTE_OFFSETS.prims + idx * DEBUG_DRAW_PRIMITIVE_BYTES;
+      dv.setUint8(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.kind, kind);
+      dv.setUint8(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.flags, 0);
+      dv.setUint16(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.category, categoryBitIndex, true);
+      dv.setUint32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.colorRgba8, rgba8, true);
+      dv.setFloat32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p0, p0[0], true);
+      dv.setFloat32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p0 + 4, p0[1], true);
+      dv.setFloat32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p0 + 8, p0[2], true);
+      dv.setFloat32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p1, p1[0], true);
+      dv.setFloat32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p1 + 4, p1[1], true);
+      dv.setFloat32(off + DEBUG_DRAW_PRIMITIVE_BYTE_OFFSETS.p1 + 8, p1[2], true);
+    };
+
+    // Prim 0: Circle centered at (2, -5, 0.25) with radius 3
+    writePrim(0, DebugPrimitiveKind.Circle, 0, 0xffffffff, [2, -5, 0.25], [3, 0, 0]);
+    // Prim 1: Horizontal 2D Arrow from (1, 2, 0.25) to (4, 2, 0.25)
+    writePrim(1, DebugPrimitiveKind.Arrow, 0, 0xffffffff, [1, 2, 0.25], [4, 2, 0.25]);
+
+    const posAttr = overlay.object3d.geometry.getAttribute('position') as THREE.BufferAttribute;
+    overlay.setVisible(true);
+
+    // dim === 2 -> Circle lies flat in XY at z = 0.25; Arrow wings fan out in Y at z = 0.25
+    const stats2d = overlay.updateFromWasm(mem, base, DEBUG_MASK_ALL, 2);
+    expect(stats2d.renderedPrimitives).toBe(2);
+    expect(stats2d.vertexCount).toBe(32 + 6);
+
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let v = 0; v < 32; v++) {
+      const vx = posAttr.getX(v);
+      const vy = posAttr.getY(v);
+      const vz = posAttr.getZ(v);
+      expect(vz).toBeCloseTo(0.25, 5);
+      expect((vx - 2) * (vx - 2) + (vy + 5) * (vy + 5)).toBeCloseTo(9, 4);
+      if (vy < minY) minY = vy;
+      if (vy > maxY) maxY = vy;
+    }
+    expect(minY).toBeCloseTo(-8, 4);
+    expect(maxY).toBeCloseTo(-2, 4);
+
+    // Arrow vertices 32..37: shaft + wings all at z = 0.25, with wing tips offset in Y
+    for (let v = 32; v < 38; v++) {
+      expect(posAttr.getZ(v)).toBeCloseTo(0.25, 5);
+    }
+    expect(Math.abs(posAttr.getY(35) - 2)).toBeGreaterThan(0.1);
+    expect(Math.abs(posAttr.getY(37) - 2)).toBeGreaterThan(0.1);
+
+    // dim === 3 -> Circle lies flat in XZ at y = -5
+    overlay.updateFromWasm(mem, base, DEBUG_MASK_ALL, 3);
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (let v = 0; v < 32; v++) {
+      const vx = posAttr.getX(v);
+      const vy = posAttr.getY(v);
+      const vz = posAttr.getZ(v);
+      expect(vy).toBeCloseTo(-5, 5);
+      expect((vx - 2) * (vx - 2) + (vz - 0.25) * (vz - 0.25)).toBeCloseTo(9, 4);
+      if (vz < minZ) minZ = vz;
+      if (vz > maxZ) maxZ = vz;
+    }
+    expect(minZ).toBeCloseTo(-2.75, 4);
+    expect(maxZ).toBeCloseTo(3.25, 4);
+
+    overlay.dispose();
+  });
 });

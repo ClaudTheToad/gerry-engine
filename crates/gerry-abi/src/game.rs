@@ -249,11 +249,13 @@ pub const GAME_OP_AI_TACTICAL_QUERY: u8 = 143;
 pub const GAME_OP_AI_SET_DEBUG_MASK: u8 = 144;
 pub const GAME_OP_AI_DEF_SET: u8 = 145;
 pub const GAME_OP_AI_SET_LOD_TIER: u8 = 146;
+pub const GAME_OP_AI_TUNE_AGENT: u8 = 147;
+pub const GAME_OP_AI_INFLUENCE_STAMP: u8 = 148;
 
 const _: () = assert!(GAME_OP_NAV_SET_AVOIDANCE < GAME_OP_RANGE_AI_MIN);
 const _: () = assert!(GAME_OP_RANGE_AI_MIN >= GAME_OP_RANGE_NAV_MIN);
 const _: () = assert!(GAME_OP_RANGE_AI_MAX <= GAME_OP_RANGE_NAV_MAX);
-const _: () = assert!(GAME_OP_AI_SET_LOD_TIER <= GAME_OP_RANGE_AI_MAX);
+const _: () = assert!(GAME_OP_AI_INFLUENCE_STAMP <= GAME_OP_RANGE_AI_MAX);
 const _: () = assert!(GAME_OP_NAV_SET_TILED_GOAL <= GAME_OP_RANGE_API_MAX);
 
 // Scene command opcodes (`192..=223`).

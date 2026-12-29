@@ -12,14 +12,23 @@ import {
   AI_INFO_BYTES,
   AI_INFO_MAGIC,
   AI_LOD_AUTO,
+  AI_NO_TILED_GOAL,
   AI_STATS_BYTE_OFFSETS,
   AI_STATS_BYTES,
+  AI_TUNE_FLAG_BT_TREE,
+  AI_TUNE_FLAG_NAV_SLOT,
+  AI_TUNE_FLAG_ORCA_HORIZON,
+  AI_TUNE_FLAG_PERSONALITY,
+  AI_TUNE_FLAG_ROLE,
+  AI_TUNE_FLAG_TILED_GOAL,
   AiBrainKind,
   AiBudgetWord,
   AiDefField,
   AiFlightRecordKind,
+  AiInfluenceLayer,
   AiQualityTier,
   AiRelation,
+  AiRole as AiRoleCode,
   AiTacticalQueryKind,
   DEBUG_MASK_ALL,
   DEBUG_MASK_NONE,
@@ -30,6 +39,7 @@ import {
   NAV_INFO_FLAG_TILED_CACHE,
   NAV_INFO_MAGIC,
   SimFeatureId,
+  packAiAgentExtWord,
   packAiAgentWord,
 } from '@gerry-engine/abi';
 import type {
@@ -77,14 +87,55 @@ function resolveAutoAiQualityTierEnum(): number {
   }
   return AiQualityTier.Balanced;
 }
+function resolveAiRoleCode(role?: AiRole | number): number {
+  if (role === undefined) return AiRoleCode.Auto;
+  if (typeof role === 'number') {
+    return Number.isFinite(role) ? Math.max(0, Math.min(7, Math.trunc(role))) : AiRoleCode.Auto;
+  }
+  switch (role) {
+    case 'vanguard':
+      return AiRoleCode.Vanguard;
+    case 'flanker':
+      return AiRoleCode.Flanker;
+    case 'suppressor':
+      return AiRoleCode.Suppressor;
+    case 'scout':
+      return AiRoleCode.Scout;
+    case 'guard':
+      return AiRoleCode.Guard;
+    case 'auto':
+    default:
+      return AiRoleCode.Auto;
+  }
+}
+
+function encodeTiledGoalPlus1ForSet(tiledGoalId?: number | null): number {
+  if (tiledGoalId === undefined) return 0;
+  if (tiledGoalId === null || !Number.isFinite(tiledGoalId)) {
+    return AI_NO_TILED_GOAL + 1;
+  }
+  const goal = Math.trunc(tiledGoalId);
+  if (goal < 0 || goal >= AI_NO_TILED_GOAL) {
+    return AI_NO_TILED_GOAL + 1;
+  }
+  return goal + 1;
+}
+
+function encodeNavSlotPlus1ForSet(navSlot?: number): number {
+  if (navSlot === undefined || !Number.isFinite(navSlot)) return 0;
+  return Math.max(0, Math.min(3, Math.trunc(navSlot))) + 1;
+}
+
 import type { GameCommandRingEncoder } from './commands';
 import type {
   AiAgentOptions,
+  AiAgentTuneOptions,
   AiArchetypeDefSpec,
   AiBudgetOverrides,
   AiEvent,
   AiEventListener,
   AiFacade,
+  AiRole,
   Entity,
   NavSampleResult,
 } from './types';
@@ -156,6 +207,7 @@ export class GameplayAi implements AiFacade {
   public readonly targets: AiFacade['targets'];
   public readonly agents: AiFacade['agents'];
   public readonly defs: AiFacade['defs'];
+  public readonly influence: AiFacade['influence'];
   public readonly noise: AiFacade['noise'];
   public readonly tactical: AiFacade['tactical'];
   public readonly budget: AiFacade['budget'];
@@ -255,8 +307,33 @@ export class GameplayAi implements AiFacade {
     };
 
     this.agents = {
-      set: (agent: Entity, opts: AiAgentOptions = {}) =>
-        this.encoder.encodeAiAgentSet(
+      set: (agent: Entity, opts: AiAgentOptions = {}) => {
+        const tiledGoalPlus1 = encodeTiledGoalPlus1ForSet(opts.tiledGoalId);
+        const role = resolveAiRoleCode(opts.role);
+        const btTreeId =
+          opts.btTreeId !== undefined && Number.isFinite(opts.btTreeId)
+            ? Math.max(0, Math.min(7, Math.trunc(opts.btTreeId)))
+            : 0;
+        const personalityBias =
+          opts.personalityBias !== undefined && Number.isFinite(opts.personalityBias)
+            ? Math.max(0, Math.min(15, Math.trunc(opts.personalityBias)))
+            : 0;
+        const navSlotPlus1 = encodeNavSlotPlus1ForSet(opts.navSlot);
+        const extWord =
+          tiledGoalPlus1 !== 0 ||
+          role !== 0 ||
+          btTreeId !== 0 ||
+          personalityBias !== 0 ||
+          navSlotPlus1 !== 0
+            ? packAiAgentExtWord(
+                tiledGoalPlus1,
+                role,
+                btTreeId,
+                personalityBias,
+                navSlotPlus1,
+              )
+            : 0;
+        return this.encoder.encodeAiAgentSet(
           agent,
           opts.archetype ?? 0,
           opts.brain ?? AiBrainKind.Fsm,
@@ -267,12 +344,105 @@ export class GameplayAi implements AiFacade {
           opts.homeY ?? 0,
           opts.homeZ ?? 0,
           opts.leashRadiusM ?? 0,
-        ),
+          extWord,
+        );
+      },
+      tune: (agent: Entity, opts: AiAgentTuneOptions): boolean => {
+        let tuneFlags = 0;
+        let tiledGoalPlus1 = 0;
+        let role = 0;
+        let btTreeId = 0;
+        let personalityBias = 0;
+        let navSlotPlus1 = 0;
+        let orcaHorizonS = 0;
+
+        if (opts.tiledGoalId !== undefined) {
+          tuneFlags |= AI_TUNE_FLAG_TILED_GOAL;
+          if (
+            opts.tiledGoalId !== null &&
+            Number.isFinite(opts.tiledGoalId) &&
+            Math.trunc(opts.tiledGoalId) >= 0 &&
+            Math.trunc(opts.tiledGoalId) < AI_NO_TILED_GOAL
+          ) {
+            tiledGoalPlus1 = Math.trunc(opts.tiledGoalId) + 1;
+          }
+        }
+        if (opts.role !== undefined) {
+          tuneFlags |= AI_TUNE_FLAG_ROLE;
+          role = resolveAiRoleCode(opts.role);
+        }
+        if (opts.btTreeId !== undefined) {
+          tuneFlags |= AI_TUNE_FLAG_BT_TREE;
+          btTreeId = Number.isFinite(opts.btTreeId)
+            ? Math.max(0, Math.min(7, Math.trunc(opts.btTreeId)))
+            : 0;
+        }
+        if (opts.navSlot !== undefined) {
+          tuneFlags |= AI_TUNE_FLAG_NAV_SLOT;
+          if (opts.navSlot !== null && Number.isFinite(opts.navSlot)) {
+            const slot = Math.trunc(opts.navSlot);
+            if (slot >= 0 && slot <= 3) {
+              navSlotPlus1 = slot + 1;
+            }
+          }
+        }
+        if (opts.personalityBias !== undefined) {
+          tuneFlags |= AI_TUNE_FLAG_PERSONALITY;
+          personalityBias = Number.isFinite(opts.personalityBias)
+            ? Math.max(0, Math.min(15, Math.trunc(opts.personalityBias)))
+            : 0;
+        }
+        if (opts.orcaHorizonS !== undefined) {
+          tuneFlags |= AI_TUNE_FLAG_ORCA_HORIZON;
+          orcaHorizonS = Number.isFinite(opts.orcaHorizonS) ? opts.orcaHorizonS : 0;
+        }
+        if (tuneFlags === 0) return true;
+        const extWord = packAiAgentExtWord(
+          tiledGoalPlus1,
+          role,
+          btTreeId,
+          personalityBias,
+          navSlotPlus1,
+        );
+        return this.encoder.encodeAiTuneAgent(agent, tuneFlags, extWord, orcaHorizonS);
+      },
       remove: (agent: Entity) => this.encoder.encodeAiAgentRemove(agent),
       setLod: (agent: Entity, lod: number | 'auto') =>
         this.encoder.encodeAiSetLodTier(
           agent,
           lod === 'auto' ? AI_LOD_AUTO : lod & 0xff,
+        ),
+    };
+
+    this.influence = {
+      stamp: (layer, x, y, z, radius, strength = 10.0) =>
+        this.encoder.encodeAiInfluenceStamp(layer, x, y, z, radius, strength),
+      stampDanger: (x, y, z, radius, strength = 10.0) =>
+        this.encoder.encodeAiInfluenceStamp(
+          AiInfluenceLayer.Danger,
+          x,
+          y,
+          z,
+          radius,
+          strength,
+        ),
+      stampThreat: (x, y, z, radius, strength = 10.0) =>
+        this.encoder.encodeAiInfluenceStamp(
+          AiInfluenceLayer.Threat,
+          x,
+          y,
+          z,
+          radius,
+          strength,
+        ),
+      stampAlly: (x, y, z, radius, strength = 10.0) =>
+        this.encoder.encodeAiInfluenceStamp(
+          AiInfluenceLayer.Ally,
+          x,
+          y,
+          z,
+          radius,
+          strength,
         ),
     };
 
@@ -363,6 +533,46 @@ export class GameplayAi implements AiFacade {
               archetypeId,
               AiDefField.Flags,
               spec.flags,
+            ) && ok;
+        }
+        if (spec.attackTokenCost !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetU32(
+              archetypeId,
+              AiDefField.AttackTokenCost,
+              spec.attackTokenCost,
+            ) && ok;
+        }
+        if (spec.strafeWeight !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetF32(
+              archetypeId,
+              AiDefField.StrafeWeight,
+              spec.strafeWeight,
+            ) && ok;
+        }
+        if (spec.separationRadius !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetF32(
+              archetypeId,
+              AiDefField.SeparationRadius,
+              spec.separationRadius,
+            ) && ok;
+        }
+        if (spec.tacticalCooldownTicks !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetU32(
+              archetypeId,
+              AiDefField.TacticalCooldownTicks,
+              spec.tacticalCooldownTicks,
+            ) && ok;
+        }
+        if (spec.forgetTtlTicks !== undefined) {
+          ok =
+            this.encoder.encodeAiDefSetU32(
+              archetypeId,
+              AiDefField.ForgetTtlTicks,
+              spec.forgetTtlTicks,
             ) && ok;
         }
         return ok;
@@ -901,12 +1111,21 @@ export class GameplayAi implements AiFacade {
 
 export {
   AI_COMMAND_BYTE_OFFSETS,
+  AI_NO_TILED_GOAL,
+  AI_TUNE_FLAG_BT_TREE,
+  AI_TUNE_FLAG_NAV_SLOT,
+  AI_TUNE_FLAG_ORCA_HORIZON,
+  AI_TUNE_FLAG_PERSONALITY,
+  AI_TUNE_FLAG_ROLE,
+  AI_TUNE_FLAG_TILED_GOAL,
   AiBrainKind,
   AiBudgetWord,
   AiDefField,
+  AiInfluenceLayer,
   AiQualityTier,
   AiRelation,
   AiTacticalQueryKind,
+  packAiAgentExtWord,
   packAiAgentWord,
   type EngineAiSnapshot,
 };

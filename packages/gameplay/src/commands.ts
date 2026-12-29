@@ -91,12 +91,17 @@ import {
   WORLD_FLAG_HIERARCHY_ENABLED,
   WORLD_FLAG_NAV_ENABLED,
   WORLD_FLAG_STRESS_DEMO,
+  packAiAgentExtWord,
   packAiAgentWord,
   packAudioBusAndFlags,
   packCohortAiWord,
   packCollisionGroups,
 } from '@gerry-engine/abi';
-import { aiQualityTierToEnum, resolveAiBudgetPreset } from '@gerry-engine/runtime';
+import {
+  type AiQualityTierName,
+  aiQualityTierToEnum,
+  resolveAiBudgetPreset,
+} from '@gerry-engine/runtime';
 import type { ResolvedManifestTables } from './manifest';
 import type {
   BodyConfigOptions,
@@ -843,6 +848,7 @@ export class GameCommandRingEncoder {
     homeY = 0,
     homeZ = 0,
     leashRadiusM = 0,
+    extWord = 0,
   ): boolean {
     const base = this.allocSlot(GameOpcode.AiAgentSet, 0, archetypeId & 0xffff, agent);
     if (base < 0) return false;
@@ -858,6 +864,46 @@ export class GameCommandRingEncoder {
       lod,
       flags,
     );
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = extWord >>> 0;
+    return true;
+  }
+
+  public encodeAiTuneAgent(
+    agent: Entity,
+    tuneFlags: number,
+    extWord: number,
+    orcaHorizonS = 0,
+  ): boolean {
+    const base = this.allocSlot(GameOpcode.AiTuneAgent, 0, tuneFlags & 0xffff, agent);
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2;
+    views.u32[pw] = 0;
+    views.u32[pw + 1] = 0;
+    views.u32[pw + 2] = 0;
+    views.f32[(base + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2] = orcaHorizonS;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2] = extWord >>> 0;
+    views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = 0;
+    return true;
+  }
+
+  public encodeAiInfluenceStamp(
+    layer: number,
+    x: number,
+    y: number,
+    z: number,
+    radius: number,
+    strength: number,
+  ): boolean {
+    const base = this.allocSlot(GameOpcode.AiInfluenceStamp, 0, layer & 0xffff, 0);
+    if (base < 0) return false;
+    const views = this.views!;
+    const pw = (base + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2;
+    views.f32[pw] = x;
+    views.f32[pw + 1] = y;
+    views.f32[pw + 2] = z;
+    views.f32[(base + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2] = radius;
+    views.f32[(base + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2] = strength;
     views.u32[(base + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2] = 0;
     return true;
   }
@@ -1287,6 +1333,7 @@ export function writeWorldConfigAndTables(
   manifest: GameManifest,
   resolved: ResolvedManifestTables,
   bootSeed?: number,
+  runtimeAiQuality?: AiQualityTierName,
 ): void {
   const world = manifest.world ?? {};
   const u32 = views.u32;
@@ -1358,11 +1405,14 @@ export function writeWorldConfigAndTables(
         typeof aiBudget.qualityTier === 'string'
           ? aiQualityTierToEnum(aiBudget.qualityTier)
           : aiBudget.qualityTier >>> 0;
-    } else if (world.quality !== undefined) {
+    } else if (world.quality !== undefined && world.quality !== 'auto') {
+      tierWord = aiQualityTierToEnum(world.quality);
+    } else if (world.quality === 'auto' || runtimeAiQuality !== undefined) {
+      const effectiveQuality = runtimeAiQuality ?? world.quality ?? 'auto';
       tierWord =
-        world.quality === 'auto'
+        effectiveQuality === 'auto'
           ? resolveAiBudgetPreset('auto').qualityTier
-          : aiQualityTierToEnum(world.quality);
+          : aiQualityTierToEnum(effectiveQuality);
     }
     if (tierWord !== 0) {
       u32[cw + (WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.qualityTier >>> 2)] = tierWord;

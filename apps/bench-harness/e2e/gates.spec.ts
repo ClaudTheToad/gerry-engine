@@ -3,8 +3,10 @@ import { resolve } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { expect, test, type Page } from '@playwright/test';
 
-const SANDBOX_URL = 'http://127.0.0.1:4173';
-const BENCH_URL = 'http://127.0.0.1:4174';
+const SANDBOX_PORT = process.env.PLAYWRIGHT_SANDBOX_PORT || '4173';
+const HARNESS_PORT = process.env.PLAYWRIGHT_HARNESS_PORT || '4174';
+const SANDBOX_URL = process.env.PLAYWRIGHT_SANDBOX_URL || `http://127.0.0.1:${SANDBOX_PORT}`;
+const BENCH_URL = process.env.PLAYWRIGHT_BENCH_URL || `http://127.0.0.1:${HARNESS_PORT}`;
 const BENCH_SCREENSHOT_DIR = resolve(import.meta.dirname, '../../../test-results/e2e-screenshots');
 
 const USE_PREVIEW_SERVER = Boolean(process.env.CI || process.env.PLAYWRIGHT_USE_PREVIEW === '1');
@@ -1204,7 +1206,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     const errors = await attachErrorCollectors(page);
 
     // 1. Subpath deployment verification (`/gerry-engine/`): proxies `/gerry-engine/*` to root server preserving COOP/COEP/CSP
-    await context.route('http://127.0.0.1:4173/gerry-engine/**', async (route) => {
+    await context.route(`${SANDBOX_URL}/gerry-engine/**`, async (route) => {
       const reqUrl = new URL(route.request().url());
       reqUrl.pathname = reqUrl.pathname.replace(/^\/gerry-engine(?=\/|$)/, '') || '/';
       const resp = await route.fetch({ url: reqUrl.href });
@@ -1214,8 +1216,8 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
     try {
       await page.goto(
         isCiSoftware
-          ? 'http://127.0.0.1:4173/gerry-engine/?forceWebGL=1&preset=mobile'
-          : 'http://127.0.0.1:4173/gerry-engine/',
+          ? `${SANDBOX_URL}/gerry-engine/?forceWebGL=1&preset=mobile`
+          : `${SANDBOX_URL}/gerry-engine/`,
       );
       await expect(page).toHaveTitle(/Gerry Engine/i);
       const subpathManifestOk = await page.evaluate(async () => {
@@ -1247,7 +1249,7 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
       // SwiftShader WebGL2 OffscreenCanvas loops never contend under `--disable-renderer-backgrounding`.
       await page.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
       await page.goto('about:blank').catch(() => {});
-      await context.unroute('http://127.0.0.1:4173/gerry-engine/**');
+      await context.unroute(`${SANDBOX_URL}/gerry-engine/**`);
     }
 
     // 2. `@gerry-engine/bench-harness` dedicated server smoke test (runs whenever bench-harness server is active)
@@ -1255,13 +1257,13 @@ test.describe('Phase 0 Falsifiable Hardware & CI Software Gates (0.1 -> 0.5)', (
       const benchPage = await context.newPage();
       try {
         const benchErrors = await attachErrorCollectors(benchPage);
-        const benchFavicon = await benchPage.request.get('http://127.0.0.1:4174/favicon.svg');
+        const benchFavicon = await benchPage.request.get(`${BENCH_URL}/favicon.svg`);
         expect(benchFavicon.status()).toBe(200);
 
         await benchPage.goto(
           isCiSoftware
-            ? 'http://127.0.0.1:4174/?forceWebGL=1&preset=mobile'
-            : 'http://127.0.0.1:4174/',
+            ? `${BENCH_URL}/?forceWebGL=1&preset=mobile`
+            : `${BENCH_URL}/`,
         );
         await expect(benchPage).toHaveTitle(/Gerry Engine/i);
         await benchPage.waitForFunction(

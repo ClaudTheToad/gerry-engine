@@ -4,6 +4,7 @@ import {
   DEBUG_MASK_ALL,
   GERRY_ABI_VERSION,
   GameWorldMode,
+  NAV_INFO_FLAG_TILED_CACHE,
   NavDebugLayer,
   WORLD_CONFIG_BYTE_OFFSETS,
   WORLD_FLAG_AI_ENABLED,
@@ -44,6 +45,16 @@ export type ShowcaseV04Handle = Pick<
   'backend' | 'hostMode' | 'inspector' | 'setGtaoEnabled' | 'readWorldStateHash'
 >;
 
+export interface ShowcaseAiStateCounts {
+  readonly patrol?: number;
+  readonly chase?: number;
+  readonly flank?: number;
+  readonly cover?: number;
+  readonly attack?: number;
+  readonly investigate?: number;
+  readonly flee?: number;
+}
+
 export interface ShowcaseInspectorLiveState {
   readonly navConnected?: boolean;
   readonly hazardActive?: boolean;
@@ -58,6 +69,12 @@ export interface ShowcaseInspectorLiveState {
   readonly activeDecalsCount?: number;
   readonly richAiCount?: number;
   readonly gtaoActive?: boolean;
+  readonly aiStateCounts?: ShowcaseAiStateCounts;
+  readonly aiStateMask?: number;
+  readonly aiCombatActive?: number;
+  readonly aiVatWalkingCount?: number;
+  readonly aiDistinctRolesCount?: number;
+  readonly aiStateTransitions?: number;
 }
 
 export interface ShowcaseV04ActionCallbacks {
@@ -68,6 +85,7 @@ export interface ShowcaseV04ActionCallbacks {
   readonly onRaycastFire?: () => void;
   readonly onDropHazard?: () => void;
   readonly onCycleTokens?: (targetTokens?: number) => void;
+  readonly onAttackTokensChange?: (targetTokens: number) => void;
   readonly onSetMixMode?: (targetMode: 0 | 1 | 2) => void;
   readonly onAudioImpulse?: () => void;
   readonly onAudioStress?: () => void;
@@ -95,6 +113,7 @@ export interface ShowcaseV04ControlsController {
 }
 
 const INSPECTOR_TELEMETRY_INTERVAL_MS = 350;
+const FLIGHT_FEED_MAX_ITEMS = 10;
 
 const FLIGHT_KIND_LABELS: Readonly<Record<number, string>> = {
   [AiFlightRecordKind.StateChange]: 'STATE',
@@ -106,6 +125,49 @@ const FLIGHT_KIND_LABELS: Readonly<Record<number, string>> = {
   [AiFlightRecordKind.BudgetDeferred]: 'DEFER',
   [AiFlightRecordKind.Tactical]: 'TAC',
 };
+
+const AI_STATE_LABELS: Readonly<Record<number, string>> = {
+  0: 'Idle',
+  1: 'Patrol',
+  2: 'Investigate',
+  3: 'Chase',
+  4: 'Attack',
+  5: 'Flee',
+  6: 'Cover',
+  7: 'Flank',
+  8: 'ReturnHome',
+  9: 'Dead',
+};
+
+const AI_BRAIN_LABELS: Readonly<Record<number, string>> = {
+  0: 'None',
+  1: 'Crowd',
+  2: 'FSM',
+  3: 'Util',
+  4: 'BT',
+};
+
+function countSetBits4(mask: number): number {
+  let m = mask & 0x0f;
+  let c = 0;
+  while (m !== 0) {
+    c += m & 1;
+    m >>>= 1;
+  }
+  return c;
+}
+
+function setTextIfChanged(el: Element, text: string): void {
+  if (el.textContent !== text) {
+    el.textContent = text;
+  }
+}
+
+function setAttrIfChanged(el: Element, name: string, val: string): void {
+  if (el.getAttribute(name) !== val) {
+    el.setAttribute(name, val);
+  }
+}
 
 /**
  * Builds the next showcase URL while preserving active engine flags
@@ -167,6 +229,11 @@ function getNavDebugLayerValue(navDebug: EngineInspectorDebugState['navDebug']):
   return navDebug.layer ?? NavDebugLayer.Flow;
 }
 
+function getNavDebugSlotValue(navDebug: EngineInspectorDebugState['navDebug']): number {
+  if (typeof navDebug === 'boolean') return 0;
+  return Math.max(0, Math.min(3, Math.round(navDebug.slot ?? 0)));
+}
+
 function formatTelemetryReadout(
   metrics: EngineRuntimeMetrics,
   navSnapshot: EngineNavSnapshot,
@@ -185,11 +252,56 @@ function formatTelemetryReadout(
 
 function formatFlightRecord(rec: EngineAiFlightRecord): string {
   const kind = FLIGHT_KIND_LABELS[rec.kind] ?? `K${rec.kind}`;
-  const entHex = `e${(rec.entity & 0xffff).toString(10)}`;
+  const brain = AI_BRAIN_LABELS[rec.brainKind] ?? `B${rec.brainKind}`;
+  const entIdx = (rec.entity & 0xffff).toString(10);
+  const fromName = AI_STATE_LABELS[rec.fromState] ?? String(rec.fromState);
+  const toName = AI_STATE_LABELS[rec.toState] ?? String(rec.toState);
   if (rec.kind === AiFlightRecordKind.StateChange) {
-    return `#${rec.tick} ${entHex} ${kind} ${rec.fromState}->${rec.toState} (${rec.value.toFixed(1)})`;
+    return `#${rec.tick} e${entIdx} [${brain}] ${kind} ${fromName}->${toName} (${rec.value.toFixed(1)})`;
   }
-  return `#${rec.tick} ${entHex} ${kind} t=${rec.target === 0xffffffff ? '-' : rec.target & 0xffff} v=${rec.value.toFixed(1)}`;
+  if (rec.kind === AiFlightRecordKind.Tactical) {
+    return `#${rec.tick} e${entIdx} [${brain}] ${kind} ${toName} q=${rec.target & 0xffff} (${rec.value.toFixed(1)})`;
+  }
+  const targetStr = rec.target === 0xffffffff ? '-' : String(rec.target & 0xffff);
+  return `#${rec.tick} e${entIdx} [${brain}] ${kind} ${toName} t=${targetStr} v=${rec.value.toFixed(1)}`;
+}
+
+function selectDiverseFlightRecords(
+  recs: readonly EngineAiFlightRecord[],
+  limit = FLIGHT_FEED_MAX_ITEMS,
+): EngineAiFlightRecord[] {
+  if (recs.length === 0) return [];
+  const chosenIndices: number[] = [];
+  const chosenSet = new Set<number>();
+  const sigCounts = new Map<string, number>();
+
+  // First pass (newest -> oldest): capture representative transitions across distinct
+  // `(kind, toState, brainKind)` buckets, prioritizing Rich brains & tactical variety.
+  for (let i = recs.length - 1; i >= 0 && chosenIndices.length < limit; i--) {
+    const r = recs[i]!;
+    const isCrowd = r.brainKind === 1;
+    const key = isCrowd
+      ? `${r.kind}:${r.toState}:C`
+      : `${r.kind}:${r.toState}:${r.brainKind}`;
+    const cap = isCrowd ? 1 : 2;
+    const count = sigCounts.get(key) ?? 0;
+    if (count < cap) {
+      sigCounts.set(key, count + 1);
+      chosenIndices.push(i);
+      chosenSet.add(i);
+    }
+  }
+
+  // Second pass (newest -> oldest): fill remaining slots with most recent records.
+  for (let i = recs.length - 1; i >= 0 && chosenIndices.length < limit; i--) {
+    if (!chosenSet.has(i)) {
+      chosenIndices.push(i);
+      chosenSet.add(i);
+    }
+  }
+
+  chosenIndices.sort((a, b) => b - a);
+  return chosenIndices.map((idx) => recs[idx]!);
 }
 
 function navigateTo(doc: Document, nextUrl: string): void {
@@ -565,6 +677,8 @@ export function attachShowcaseV04Controls(
   panelAi.setAttribute('data-tab-panel', 'ai');
   panelAi.setAttribute('role', 'tabpanel');
 
+  let selectedNavSlot = 0;
+
   const navLayerRow = doc.createElement('div');
   navLayerRow.className = 'ge-inspector-toggles';
   const navLayerChoices: ReadonlyArray<{
@@ -591,13 +705,48 @@ export function attachShowcaseV04Controls(
       if (choice.layer === null) {
         insp.setNavDebug(false);
       } else {
-        insp.setNavDebug({ enabled: true, slot: 0, layer: choice.layer });
+        insp.setNavDebug({ enabled: true, slot: selectedNavSlot, layer: choice.layer });
       }
       syncDebugButtons(insp.snapshot().debug);
     });
     navLayerBtns.set(choice.layer, btn);
     navLayerRow.appendChild(btn);
   }
+
+  const navSlotsRow = doc.createElement('div');
+  navSlotsRow.className = 'ge-nav-slot-bar';
+  const navSlotBtnGroup = doc.createElement('div');
+  navSlotBtnGroup.className = 'ge-nav-slot-btns';
+  navSlotBtnGroup.setAttribute('aria-label', 'Nav Flow-Field Slots');
+  const navSlotBtns: HTMLButtonElement[] = [];
+  for (let s = 0; s < 4; s++) {
+    const sBtn = doc.createElement('button');
+    sBtn.id = `ge-inspector-navslot-${s}`;
+    sBtn.type = 'button';
+    sBtn.className = 'ge-foundry-btn ge-foundry-btn--stop';
+    sBtn.textContent = `S${s}`;
+    sBtn.setAttribute('data-active', s === 0 ? 'true' : 'false');
+    sBtn.setAttribute('aria-pressed', s === 0 ? 'true' : 'false');
+    sBtn.setAttribute('aria-label', `Inspect Flow Slot ${s}`);
+    sBtn.addEventListener('click', () => {
+      selectedNavSlot = s;
+      const insp = getActiveInspector(doc, handle);
+      if (!insp) return;
+      const curLayer = getNavDebugLayerValue(insp.snapshot().debug.navDebug) ?? NavDebugLayer.Flow;
+      insp.setNavDebug({ enabled: true, slot: s, layer: curLayer });
+      syncDebugButtons(insp.snapshot().debug);
+    });
+    navSlotBtns.push(sBtn);
+    navSlotBtnGroup.appendChild(sBtn);
+  }
+
+  const navCacheBadge = doc.createElement('span');
+  navCacheBadge.id = 'ge-inspector-nav-slots';
+  navCacheBadge.className = 'ge-nav-cache-badge';
+  navCacheBadge.setAttribute('data-tiled', 'true');
+  navCacheBadge.textContent = '4 Slots · NavTileCache: ON';
+
+  navSlotsRow.append(navSlotBtnGroup, navCacheBadge);
 
   const aiControlsRow = doc.createElement('div');
   aiControlsRow.className = 'ge-inspector-row';
@@ -648,13 +797,48 @@ export function attachShowcaseV04Controls(
   tokenCycleBtn.className = 'ge-foundry-btn';
   tokenCycleBtn.textContent = 'Cycle [K]';
 
-  if (actionCallbacks?.onCycleTokens) {
-    tokenSlider.addEventListener('change', () => {
-      const target = Math.max(1, Math.min(8, Number(tokenSlider.value) || 3));
-      actionCallbacks.onCycleTokens?.(target);
-    });
+  const hasTokenControl = Boolean(
+    actionCallbacks?.onAttackTokensChange || actionCallbacks?.onCycleTokens,
+  );
+  let pendingTokenTarget: number | null = null;
+  let lastDispatchedTokenTarget = -1;
+  let pendingTokenTimeoutId: number | null = null;
+
+  if (hasTokenControl) {
+    tokenSlider.disabled = false;
+    tokenCycleBtn.disabled = false;
+
+    const dispatchTokenTarget = (commitFallback: boolean): void => {
+      const target = Math.max(1, Math.min(8, Math.round(Number(tokenSlider.value)) || 3));
+      setTextIfChanged(tokenValEl, `${target}/8`);
+      pendingTokenTarget = target;
+      if (pendingTokenTimeoutId !== null) {
+        window.clearTimeout(pendingTokenTimeoutId);
+      }
+      pendingTokenTimeoutId = window.setTimeout(() => {
+        pendingTokenTarget = null;
+        pendingTokenTimeoutId = null;
+      }, 3000);
+
+      if (actionCallbacks?.onAttackTokensChange) {
+        if (target === lastDispatchedTokenTarget) return;
+        lastDispatchedTokenTarget = target;
+        actionCallbacks.onAttackTokensChange(target);
+      } else if (commitFallback && actionCallbacks?.onCycleTokens) {
+        lastDispatchedTokenTarget = target;
+        actionCallbacks.onCycleTokens(target);
+      }
+    };
+
+    tokenSlider.addEventListener('input', () => dispatchTokenTarget(false));
+    tokenSlider.addEventListener('change', () => dispatchTokenTarget(true));
     tokenCycleBtn.addEventListener('click', () => {
-      actionCallbacks.onCycleTokens?.();
+      pendingTokenTarget = null;
+      if (pendingTokenTimeoutId !== null) {
+        window.clearTimeout(pendingTokenTimeoutId);
+        pendingTokenTimeoutId = null;
+      }
+      actionCallbacks?.onCycleTokens?.();
     });
   } else {
     tokenSlider.disabled = true;
@@ -663,6 +847,45 @@ export function attachShowcaseV04Controls(
 
   tokenRow.append(tokenName, tokenSlider, tokenValEl, tokenCycleBtn);
 
+  const aiMetaEl = doc.createElement('div');
+  aiMetaEl.id = 'ge-inspector-ai-meta';
+  aiMetaEl.className = 'ge-inspector-row';
+  aiMetaEl.textContent = 'AI: 0 active · Tokens: 0/3 · LOD F0/R0/C0';
+
+  const aiDistGrid = doc.createElement('div');
+  aiDistGrid.id = 'ge-inspector-ai-dist';
+  aiDistGrid.className = 'ge-ai-dist-grid';
+  aiDistGrid.setAttribute('aria-label', 'AI State Distribution');
+
+  const roleChipSpecs: ReadonlyArray<{
+    readonly key: keyof ShowcaseAiStateCounts;
+    readonly label: string;
+  }> = [
+    { key: 'attack', label: 'Attack' },
+    { key: 'flank', label: 'Flank' },
+    { key: 'cover', label: 'Cover' },
+    { key: 'chase', label: 'Chase' },
+    { key: 'patrol', label: 'Patrol' },
+    { key: 'investigate', label: 'Investigate' },
+  ];
+  const roleChipNodes = new Map<
+    keyof ShowcaseAiStateCounts,
+    { readonly chip: HTMLDivElement; readonly val: HTMLElement }
+  >();
+  for (const spec of roleChipSpecs) {
+    const chip = doc.createElement('div');
+    chip.id = `ge-inspector-role-${spec.key}`;
+    chip.className = 'ge-ai-dist-chip';
+    chip.setAttribute('data-active', 'false');
+    const nameEl = doc.createElement('span');
+    nameEl.textContent = spec.label;
+    const valEl = doc.createElement('strong');
+    valEl.textContent = '0';
+    chip.append(nameEl, valEl);
+    aiDistGrid.appendChild(chip);
+    roleChipNodes.set(spec.key, { chip, val: valEl });
+  }
+
   const flightLabel = doc.createElement('div');
   flightLabel.className = 'ge-inspector-section-label';
   flightLabel.textContent = 'AI Flight Recorder (<= 3 Hz while open)';
@@ -670,12 +893,27 @@ export function attachShowcaseV04Controls(
   const flightList = doc.createElement('ul');
   flightList.id = 'ge-inspector-flight-feed';
   flightList.className = 'ge-flight-list';
-  const emptyFlight = doc.createElement('li');
-  emptyFlight.className = 'ge-flight-item';
-  emptyFlight.textContent = 'Awaiting AI transitions…';
-  flightList.appendChild(emptyFlight);
+  const flightItemPool: HTMLLIElement[] = [];
+  for (let i = 0; i < FLIGHT_FEED_MAX_ITEMS; i++) {
+    const li = doc.createElement('li');
+    li.className = 'ge-flight-item';
+    if (i === 0) {
+      li.textContent = 'Awaiting AI transitions…';
+      flightList.appendChild(li);
+    }
+    flightItemPool.push(li);
+  }
 
-  panelAi.append(navLayerRow, aiControlsRow, tokenRow, flightLabel, flightList);
+  panelAi.append(
+    navLayerRow,
+    navSlotsRow,
+    aiControlsRow,
+    tokenRow,
+    aiMetaEl,
+    aiDistGrid,
+    flightLabel,
+    flightList,
+  );
 
   // ---- Tab 3: Audio & Determinism ----
   const panelAudio = doc.createElement('div');
@@ -807,13 +1045,14 @@ export function attachShowcaseV04Controls(
   let lastLiveState: ShowcaseInspectorLiveState = {};
   let lastMetricsSnapshot: EngineRuntimeMetrics | null = null;
   let lastWorldHash = '0x0000000000000000';
+  let lastFlightRenderKey = '';
 
   const setActiveTab = (tab: ShowcaseInspectorTab): void => {
     activeTab = tab;
-    drawer.setAttribute('data-tab', tab);
-    tabRenderBtn.setAttribute('aria-selected', tab === 'render' ? 'true' : 'false');
-    tabAiBtn.setAttribute('aria-selected', tab === 'ai' ? 'true' : 'false');
-    tabAudioBtn.setAttribute('aria-selected', tab === 'audio' ? 'true' : 'false');
+    setAttrIfChanged(drawer, 'data-tab', tab);
+    setAttrIfChanged(tabRenderBtn, 'aria-selected', tab === 'render' ? 'true' : 'false');
+    setAttrIfChanged(tabAiBtn, 'aria-selected', tab === 'ai' ? 'true' : 'false');
+    setAttrIfChanged(tabAudioBtn, 'aria-selected', tab === 'audio' ? 'true' : 'false');
   };
 
   const syncDebugButtons = (debug: EngineInspectorDebugState): void => {
@@ -821,30 +1060,40 @@ export function attachShowcaseV04Controls(
     const colOn = Boolean(debug.collisionDebug);
     const aiOn = Boolean(debug.debugDraw.enabled);
     const activeLayer = getNavDebugLayerValue(debug.navDebug);
+    if (navOn) {
+      selectedNavSlot = getNavDebugSlotValue(debug.navDebug);
+    }
 
-    navToggleBtn.setAttribute('data-active', navOn ? 'true' : 'false');
-    navToggleBtn.setAttribute('aria-pressed', navOn ? 'true' : 'false');
-    colToggleBtn.setAttribute('data-active', colOn ? 'true' : 'false');
-    colToggleBtn.setAttribute('aria-pressed', colOn ? 'true' : 'false');
-    aiToggleBtn.setAttribute('data-active', aiOn ? 'true' : 'false');
-    aiToggleBtn.setAttribute('aria-pressed', aiOn ? 'true' : 'false');
+    setAttrIfChanged(navToggleBtn, 'data-active', navOn ? 'true' : 'false');
+    setAttrIfChanged(navToggleBtn, 'aria-pressed', navOn ? 'true' : 'false');
+    setAttrIfChanged(colToggleBtn, 'data-active', colOn ? 'true' : 'false');
+    setAttrIfChanged(colToggleBtn, 'aria-pressed', colOn ? 'true' : 'false');
+    setAttrIfChanged(aiToggleBtn, 'data-active', aiOn ? 'true' : 'false');
+    setAttrIfChanged(aiToggleBtn, 'aria-pressed', aiOn ? 'true' : 'false');
 
     for (const [layerVal, btn] of navLayerBtns) {
       const match = layerVal === activeLayer;
-      btn.setAttribute('data-active', match ? 'true' : 'false');
-      btn.setAttribute('aria-pressed', match ? 'true' : 'false');
+      setAttrIfChanged(btn, 'data-active', match ? 'true' : 'false');
+      setAttrIfChanged(btn, 'aria-pressed', match ? 'true' : 'false');
+    }
+
+    for (let s = 0; s < navSlotBtns.length; s++) {
+      const match = s === selectedNavSlot;
+      const btn = navSlotBtns[s]!;
+      setAttrIfChanged(btn, 'data-active', match ? 'true' : 'false');
+      setAttrIfChanged(btn, 'aria-pressed', match ? 'true' : 'false');
     }
   };
 
   const syncInspectorButtonLabel = (): void => {
     const hasInspector = inspectorMode || getActiveInspector(doc, handle) !== null;
-    inspectorBtn.setAttribute('data-active', drawerOpen ? 'true' : 'false');
+    setAttrIfChanged(inspectorBtn, 'data-active', drawerOpen ? 'true' : 'false');
     if (hasInspector) {
-      inspectorBtn.textContent = drawerOpen ? 'Inspector ▴' : 'Inspector ▾';
-      inspectorBtn.setAttribute('aria-controls', drawerId);
-      inspectorBtn.setAttribute('aria-expanded', drawerOpen ? 'true' : 'false');
+      setTextIfChanged(inspectorBtn, drawerOpen ? 'Inspector ▴' : 'Inspector ▾');
+      setAttrIfChanged(inspectorBtn, 'aria-controls', drawerId);
+      setAttrIfChanged(inspectorBtn, 'aria-expanded', drawerOpen ? 'true' : 'false');
     } else {
-      inspectorBtn.textContent = 'Inspector';
+      setTextIfChanged(inspectorBtn, 'Inspector');
       inspectorBtn.removeAttribute('aria-controls');
       inspectorBtn.removeAttribute('aria-expanded');
     }
@@ -880,33 +1129,137 @@ export function attachShowcaseV04Controls(
         ? ` · Ray ${lastLiveState.rayHitDistM.toFixed(1)}m`
         : '';
     if (!m) {
-      bundleReadout.textContent = `${formatBundlePill()} · ${lightsStr}/${decalsStr}${rayStr}`;
+      setTextIfChanged(bundleReadout, `${formatBundlePill()} · ${lightsStr}/${decalsStr}${rayStr}`);
       return;
     }
     const vramMb = (m.vramTexturesBytes / (1024 * 1024)).toFixed(1);
     const upKb = Math.round(m.uploadBytesPerFrame / 1024);
-    bundleReadout.textContent = `${formatBundlePill()} · ${lightsStr}/${decalsStr}${rayStr} · ${m.visibleInstances} inst · VRAM ${vramMb} MB · ${upKb} KB/f`;
+    setTextIfChanged(
+      bundleReadout,
+      `${formatBundlePill()} · ${lightsStr}/${decalsStr}${rayStr} · ${m.visibleInstances} inst · VRAM ${vramMb} MB · ${upKb} KB/f`,
+    );
+  };
+
+  const renderNavAndAiSummary = (
+    navSnapshot: EngineNavSnapshot,
+    aiSnapshot: EngineAiSnapshot,
+  ): void => {
+    const navInfo = navSnapshot.info;
+    if (navInfo) {
+      const liveSlots = countSetBits4(navInfo.slotsLive);
+      const readySlots = countSetBits4(navInfo.flags);
+      const tiledOn = (navInfo.flags & NAV_INFO_FLAG_TILED_CACHE) !== 0;
+      setAttrIfChanged(navCacheBadge, 'data-tiled', tiledOn ? 'true' : 'false');
+      setTextIfChanged(
+        navCacheBadge,
+        `${liveSlots}/4 Slots (${readySlots} rdy) · NavTileCache: ${tiledOn ? 'ON' : 'OFF'}`,
+      );
+    }
+
+    const stats = aiSnapshot.stats;
+    const budget = aiSnapshot.info?.budget;
+    const activeTotal = stats?.activeAgents ?? 0;
+    const tokActive = stats?.attackTokensActive ?? 0;
+    const tokMax = budget?.attackTokens ?? lastLiveState.attackTokens ?? 3;
+    const lod = stats?.lodCounts ?? [0, 0, 0, 0];
+    const rolesPart =
+      lastLiveState.aiDistinctRolesCount !== undefined
+        ? ` · Roles:${lastLiveState.aiDistinctRolesCount}`
+        : '';
+    const extraPart =
+      lastLiveState.aiVatWalkingCount !== undefined
+        ? ` · Walk:${lastLiveState.aiVatWalkingCount}`
+        : lastLiveState.aiStateTransitions !== undefined
+          ? ` · Trans:${lastLiveState.aiStateTransitions}`
+          : '';
+    setTextIfChanged(
+      aiMetaEl,
+      `AI: ${activeTotal.toLocaleString()} · Tok:${tokActive}/${tokMax}${rolesPart}${extraPart} · LOD F${lod[0]}/R${lod[1]}/C${lod[2]}`,
+    );
+
+    const explicitCounts = lastLiveState.aiStateCounts;
+    const stateMask = lastLiveState.aiStateMask ?? 0;
+    const latestEntityState = new Map<number, number>();
+    const recs = aiSnapshot.flightRecords;
+    for (let i = 0; i < recs.length; i++) {
+      const r = recs[i]!;
+      if (r.kind === AiFlightRecordKind.BudgetDeferred) continue;
+      latestEntityState.set(r.entity & 0xffff, r.toState);
+    }
+    let patrol = 0;
+    let chase = 0;
+    let flank = 0;
+    let cover = 0;
+    let attack = 0;
+    let investigate = 0;
+    for (const st of latestEntityState.values()) {
+      if (st === 1) patrol += 1;
+      else if (st === 2) investigate += 1;
+      else if (st === 3) chase += 1;
+      else if (st === 4) attack += 1;
+      else if (st === 6) cover += 1;
+      else if (st === 7) flank += 1;
+    }
+
+    const resolvedCounts: Record<keyof ShowcaseAiStateCounts, number> = {
+      attack: explicitCounts?.attack ?? attack,
+      flank: explicitCounts?.flank ?? flank,
+      cover: explicitCounts?.cover ?? cover,
+      chase: explicitCounts?.chase ?? chase,
+      patrol: explicitCounts?.patrol ?? patrol,
+      investigate: explicitCounts?.investigate ?? investigate,
+      flee: explicitCounts?.flee ?? 0,
+    };
+
+    const stateBitMap: Record<keyof ShowcaseAiStateCounts, number> = {
+      patrol: 1 << 1,
+      investigate: 1 << 2,
+      chase: 1 << 3,
+      attack: 1 << 4,
+      flee: 1 << 5,
+      cover: 1 << 6,
+      flank: 1 << 7,
+    };
+
+    for (const [key, nodes] of roleChipNodes) {
+      const count = Math.max(0, Math.round(resolvedCounts[key] ?? 0));
+      const maskHit = (stateMask & stateBitMap[key]) !== 0;
+      setTextIfChanged(nodes.val, count > 0 ? String(count) : maskHit ? '✓' : '0');
+      setAttrIfChanged(nodes.chip, 'data-active', count > 0 || maskHit ? 'true' : 'false');
+    }
   };
 
   const renderFlightFeed = (aiSnapshot: EngineAiSnapshot): void => {
     const recs = aiSnapshot.flightRecords;
     if (!recs || recs.length === 0) {
       const rich = lastLiveState.richAiCount ?? aiSnapshot.stats?.activeAgents ?? 0;
-      const item = doc.createElement('li');
-      item.className = 'ge-flight-item';
-      item.textContent = `Active AI: ${aiSnapshot.stats?.activeAgents ?? 0} (Rich: ${rich}) · Awaiting FSM/BT events`;
-      flightList.replaceChildren(item);
+      const fallbackText = `Active AI: ${aiSnapshot.stats?.activeAgents ?? 0} (Rich: ${rich}) · Awaiting FSM/BT events`;
+      const emptyKey = `empty:${fallbackText}`;
+      if (emptyKey === lastFlightRenderKey) return;
+      lastFlightRenderKey = emptyKey;
+      const firstLi = flightItemPool[0]!;
+      setTextIfChanged(firstLi, fallbackText);
+      if (flightList.childElementCount !== 1 || flightList.firstElementChild !== firstLi) {
+        flightList.replaceChildren(firstLi);
+      }
       return;
     }
-    const start = Math.max(0, recs.length - 8);
-    const nodes: HTMLLIElement[] = [];
-    for (let i = recs.length - 1; i >= start; i--) {
-      const li = doc.createElement('li');
-      li.className = 'ge-flight-item';
-      li.textContent = formatFlightRecord(recs[i]!);
-      nodes.push(li);
+
+    const diverse = selectDiverseFlightRecords(recs, FLIGHT_FEED_MAX_ITEMS);
+    const cursor = aiSnapshot.stats?.flightRecordCursor ?? recs.length;
+    const newest = diverse[0];
+    const renderKey = `${cursor}:${recs.length}:${diverse.length}:${newest?.tick ?? 0}:${newest?.entity ?? 0}:${newest?.toState ?? 0}`;
+    if (renderKey === lastFlightRenderKey) return;
+    lastFlightRenderKey = renderKey;
+
+    const targetCount = diverse.length;
+    for (let i = 0; i < targetCount; i++) {
+      const li = flightItemPool[i]!;
+      setTextIfChanged(li, formatFlightRecord(diverse[i]!));
     }
-    flightList.replaceChildren(...nodes);
+    if (flightList.childElementCount !== targetCount) {
+      flightList.replaceChildren(...flightItemPool.slice(0, targetCount));
+    }
   };
 
   const refreshTelemetry = async (): Promise<void> => {
@@ -927,11 +1280,18 @@ export function attachShowcaseV04Controls(
       lastMetricsSnapshot = metrics;
       lastWorldHash = worldHash;
       const snap = insp.snapshot();
-      drawerMeta.textContent = `${snap.hostMode === 'worker-sab' ? 'Mode A' : 'Mode B'} · ${snap.backend.toUpperCase()} · ${snap.simdTier}`;
-      telemetryEl.textContent = formatTelemetryReadout(metrics, navSnapshot, aiSnapshot);
-      audioTelemetryEl.textContent = `Voices: ${metrics.activeAudioVoices}/64 · DSP: ${Math.round(metrics.audioQuantumUs)} µs · Underruns: ${metrics.audioUnderruns} · Rays: ${metrics.lastAcousticRaysCast}`;
-      hashValEl.textContent = lastWorldHash;
+      setTextIfChanged(
+        drawerMeta,
+        `${snap.hostMode === 'worker-sab' ? 'Mode A' : 'Mode B'} · ${snap.backend.toUpperCase()} · ${snap.simdTier}`,
+      );
+      setTextIfChanged(telemetryEl, formatTelemetryReadout(metrics, navSnapshot, aiSnapshot));
+      setTextIfChanged(
+        audioTelemetryEl,
+        `Voices: ${metrics.activeAudioVoices}/64 · DSP: ${Math.round(metrics.audioQuantumUs)} µs · Underruns: ${metrics.audioUnderruns} · Rays: ${metrics.lastAcousticRaysCast}`,
+      );
+      setTextIfChanged(hashValEl, lastWorldHash);
       renderBundleReadout();
+      renderNavAndAiSummary(navSnapshot, aiSnapshot);
       renderFlightFeed(aiSnapshot);
       syncDebugButtons(snap.debug);
     } catch {
@@ -946,8 +1306,8 @@ export function attachShowcaseV04Controls(
     if (!insp) {
       drawerOpen = false;
       stopTelemetryPolling();
-      drawer.setAttribute('data-open', 'false');
-      panel.setAttribute('data-inspector-open', 'false');
+      setAttrIfChanged(drawer, 'data-open', 'false');
+      setAttrIfChanged(panel, 'data-inspector-open', 'false');
       syncInspectorButtonLabel();
       return;
     }
@@ -956,21 +1316,24 @@ export function attachShowcaseV04Controls(
       setActiveTab(tab);
     }
     drawerOpen = open;
-    drawer.setAttribute('data-open', open ? 'true' : 'false');
-    panel.setAttribute('data-inspector-open', open ? 'true' : 'false');
+    setAttrIfChanged(drawer, 'data-open', open ? 'true' : 'false');
+    setAttrIfChanged(panel, 'data-inspector-open', open ? 'true' : 'false');
     syncInspectorButtonLabel();
 
     if (open) {
       const snap = insp.snapshot();
       lastMetricsSnapshot = snap.metrics;
-      drawerMeta.textContent = `${snap.hostMode === 'worker-sab' ? 'Mode A' : 'Mode B'} · ${snap.backend.toUpperCase()} · ${snap.simdTier}`;
+      setTextIfChanged(
+        drawerMeta,
+        `${snap.hostMode === 'worker-sab' ? 'Mode A' : 'Mode B'} · ${snap.backend.toUpperCase()} · ${snap.simdTier}`,
+      );
       syncDebugButtons(snap.debug);
-      telemetryEl.textContent = formatTelemetryReadout(
-        snap.metrics,
-        snap.navSnapshot,
-        snap.aiSnapshot,
+      setTextIfChanged(
+        telemetryEl,
+        formatTelemetryReadout(snap.metrics, snap.navSnapshot, snap.aiSnapshot),
       );
       renderBundleReadout();
+      renderNavAndAiSummary(snap.navSnapshot, snap.aiSnapshot);
       renderFlightFeed(snap.aiSnapshot);
       stopTelemetryPolling();
       unsubscribeInspector = insp.subscribe((nextSnap) => {
@@ -1137,56 +1500,78 @@ export function attachShowcaseV04Controls(
       lastLiveState = state;
       if (state.gtaoActive !== undefined && is3d && handle.backend === 'webgpu') {
         gtaoActive = state.gtaoActive;
-        gtaoBtn.textContent = gtaoActive ? 'GTAO: On' : 'GTAO: Off';
-        gtaoBtn.setAttribute('data-active', gtaoActive ? 'true' : 'false');
-        gtaoBtn.setAttribute('aria-pressed', gtaoActive ? 'true' : 'false');
+        setTextIfChanged(gtaoBtn, gtaoActive ? 'GTAO: On' : 'GTAO: Off');
+        setAttrIfChanged(gtaoBtn, 'data-active', gtaoActive ? 'true' : 'false');
+        setAttrIfChanged(gtaoBtn, 'aria-pressed', gtaoActive ? 'true' : 'false');
       }
       if (state.lightSurgeActive !== undefined) {
-        lightsBtn.setAttribute('data-active', state.lightSurgeActive ? 'true' : 'false');
-        lightsBtn.setAttribute('aria-pressed', state.lightSurgeActive ? 'true' : 'false');
+        setAttrIfChanged(lightsBtn, 'data-active', state.lightSurgeActive ? 'true' : 'false');
+        setAttrIfChanged(lightsBtn, 'aria-pressed', state.lightSurgeActive ? 'true' : 'false');
       }
       if (state.craneDropped !== undefined) {
-        craneBtn.setAttribute('data-active', state.craneDropped ? 'true' : 'false');
-        craneBtn.textContent = state.craneDropped ? 'Crane Dropped ✓' : 'Drop Crane [J]';
+        setAttrIfChanged(craneBtn, 'data-active', state.craneDropped ? 'true' : 'false');
+        setTextIfChanged(craneBtn, state.craneDropped ? 'Crane Dropped ✓' : 'Drop Crane [J]');
       }
       if (state.turretEjected !== undefined) {
-        turretBtn.setAttribute('data-active', state.turretEjected ? 'true' : 'false');
-        turretBtn.textContent = state.turretEjected ? 'Turret Ejected ✓' : 'Eject Turret [T]';
+        setAttrIfChanged(turretBtn, 'data-active', state.turretEjected ? 'true' : 'false');
+        setTextIfChanged(turretBtn, state.turretEjected ? 'Turret Ejected ✓' : 'Eject Turret [T]');
       }
       if (state.hazardActive !== undefined) {
-        hazardBtn.setAttribute('data-active', state.hazardActive ? 'true' : 'false');
-        hazardBtn.textContent = state.hazardActive ? 'Clear Hazard [H]' : 'Drop Hazard [H]';
+        setAttrIfChanged(hazardBtn, 'data-active', state.hazardActive ? 'true' : 'false');
+        setTextIfChanged(hazardBtn, state.hazardActive ? 'Clear Hazard [H]' : 'Drop Hazard [H]');
       }
       if (state.navConnected !== undefined) {
-        islandBadge.setAttribute('data-connected', state.navConnected ? 'true' : 'false');
-        islandBadge.textContent = state.navConnected
-          ? 'O(1) Island: CONNECTED'
-          : 'O(1) Island: ISOLATED';
+        setAttrIfChanged(islandBadge, 'data-connected', state.navConnected ? 'true' : 'false');
+        setTextIfChanged(
+          islandBadge,
+          state.navConnected ? 'O(1) Island: CONNECTED' : 'O(1) Island: ISOLATED',
+        );
       }
       if (state.attackTokens !== undefined && state.attackTokens >= 1) {
         const clamped = Math.max(1, Math.min(8, Math.round(state.attackTokens)));
-        if (doc.activeElement !== tokenSlider) {
-          tokenSlider.value = String(clamped);
+        if (pendingTokenTarget !== null && clamped === pendingTokenTarget) {
+          pendingTokenTarget = null;
+          if (pendingTokenTimeoutId !== null) {
+            window.clearTimeout(pendingTokenTimeoutId);
+            pendingTokenTimeoutId = null;
+          }
         }
-        tokenValEl.textContent = `${clamped}/8`;
+        if (doc.activeElement !== tokenSlider && pendingTokenTarget === null) {
+          const strVal = String(clamped);
+          if (tokenSlider.value !== strVal) {
+            tokenSlider.value = strVal;
+          }
+          setTextIfChanged(tokenValEl, `${clamped}/8`);
+          lastDispatchedTokenTarget = clamped;
+        }
       }
       if (state.audioMixMode !== undefined) {
         for (const [mVal, btn] of mixButtons) {
           const active = mVal === state.audioMixMode;
-          btn.setAttribute('data-active', active ? 'true' : 'false');
-          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+          setAttrIfChanged(btn, 'data-active', active ? 'true' : 'false');
+          setAttrIfChanged(btn, 'aria-pressed', active ? 'true' : 'false');
         }
       }
       if (state.dopplerActive !== undefined) {
-        dopplerBtn.setAttribute('data-active', state.dopplerActive ? 'true' : 'false');
-        dopplerBtn.setAttribute('aria-pressed', state.dopplerActive ? 'true' : 'false');
+        setAttrIfChanged(dopplerBtn, 'data-active', state.dopplerActive ? 'true' : 'false');
+        setAttrIfChanged(dopplerBtn, 'aria-pressed', state.dopplerActive ? 'true' : 'false');
       }
       if (drawerOpen) {
         renderBundleReadout();
+        if (state.aiStateCounts) {
+          for (const [key, nodes] of roleChipNodes) {
+            const c = state.aiStateCounts[key];
+            if (c !== undefined) {
+              const count = Math.max(0, Math.round(c));
+              setTextIfChanged(nodes.val, String(count));
+              setAttrIfChanged(nodes.chip, 'data-active', count > 0 ? 'true' : 'false');
+            }
+          }
+        }
       }
     },
     syncBootStats(): void {
-      bundlePill.textContent = formatBundlePill();
+      setTextIfChanged(bundlePill, formatBundlePill());
       if (drawerOpen) {
         renderBundleReadout();
       }
@@ -1195,6 +1580,10 @@ export function attachShowcaseV04Controls(
     dispose(): void {
       disposed = true;
       drawerOpen = false;
+      if (pendingTokenTimeoutId !== null) {
+        window.clearTimeout(pendingTokenTimeoutId);
+        pendingTokenTimeoutId = null;
+      }
       stopTelemetryPolling();
       capRow.remove();
       navRow.remove();
@@ -1238,9 +1627,84 @@ export function stepCycledInputAction(
   }
 }
 
-const TOKEN_PRESET_CYCLE: readonly number[] = [3, 5, 8, 1, 2];
+const TOKEN_PRESET_CYCLE: readonly number[] = [3, 4, 5, 6, 7, 8, 1, 2];
 
-/** Computes exact press count along `[3, 5, 8, 1, 2]` to reach the nearest Attack Token preset. */
+export interface TokenActionBits {
+  readonly tokenBit0: number;
+  readonly tokenBit1: number;
+  readonly tokenBit2: number;
+  readonly tokenApply: number;
+}
+
+const tokenReleaseTimers = new WeakMap<
+  Pick<GameHandle, 'inputTransport'>,
+  { applyTimer: number; dataTimer: number; heldBits: number[] }
+>();
+
+/** Applies exact `1..8` Attack Tokens in a single simulation tick via 3 data bits + strobe bit. */
+export function applyAttackTokenBits(
+  handle: Pick<GameHandle, 'inputTransport'>,
+  bits: TokenActionBits,
+  targetTokens: number,
+  holdMs = 80,
+  source = DEFAULT_PULSE_SOURCE,
+): void {
+  const prev = tokenReleaseTimers.get(handle);
+  if (prev) {
+    window.clearTimeout(prev.applyTimer);
+    window.clearTimeout(prev.dataTimer);
+    const clearUs = Math.round(performance.now() * 1000);
+    for (const bit of prev.heldBits) {
+      handle.inputTransport.releaseAction(bit, clearUs, source);
+    }
+  }
+
+  const clamped = Math.max(1, Math.min(8, Math.round(targetTokens)));
+  const code = clamped - 1;
+  const nowUs = Math.round(performance.now() * 1000);
+  const dataBits: number[] = [];
+  if ((code & 1) !== 0) {
+    handle.inputTransport.pressAction(bits.tokenBit0, nowUs, source);
+    dataBits.push(bits.tokenBit0);
+  }
+  if ((code & 2) !== 0) {
+    handle.inputTransport.pressAction(bits.tokenBit1, nowUs, source);
+    dataBits.push(bits.tokenBit1);
+  }
+  if ((code & 4) !== 0) {
+    handle.inputTransport.pressAction(bits.tokenBit2, nowUs, source);
+    dataBits.push(bits.tokenBit2);
+  }
+  handle.inputTransport.pressAction(bits.tokenApply, nowUs, source);
+
+  // Release `tokenApply` after `holdMs`, while keeping `dataBits` held longer (`8000ms`) so
+  // very slow software renderers (<1 FPS) draining the sticky `tokenApply` latch still read `down(tokenBit0..2)`.
+  const applyTimer = window.setTimeout(() => {
+    handle.inputTransport.releaseAction(
+      bits.tokenApply,
+      Math.round(performance.now() * 1000),
+      source,
+    );
+  }, holdMs);
+
+  const dataTimer = window.setTimeout(() => {
+    const relUs = Math.round(performance.now() * 1000);
+    for (const bit of dataBits) {
+      handle.inputTransport.releaseAction(bit, relUs, source);
+    }
+    if (tokenReleaseTimers.get(handle)?.dataTimer === dataTimer) {
+      tokenReleaseTimers.delete(handle);
+    }
+  }, Math.max(holdMs, 8000));
+
+  tokenReleaseTimers.set(handle, {
+    applyTimer,
+    dataTimer,
+    heldBits: [...dataBits, bits.tokenApply],
+  });
+}
+
+/** Computes exact press count along `[3, 4, 5, 6, 7, 8, 1, 2]` to reach the nearest Attack Token preset. */
 export function computeTokenCycleSteps(currentTokens: number, targetTokens: number): number {
   let nearest = TOKEN_PRESET_CYCLE[0]!;
   let bestDist = Math.abs(nearest - targetTokens);

@@ -2,6 +2,9 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 
+const HARNESS_PORT = process.env.PLAYWRIGHT_HARNESS_PORT || '4174';
+const BENCH_URL = process.env.PLAYWRIGHT_BENCH_URL || `http://127.0.0.1:${HARNESS_PORT}`;
+
 const USE_PREVIEW_SERVER = Boolean(process.env.CI || process.env.PLAYWRIGHT_USE_PREVIEW === '1');
 const BENCH_HARNESS_SERVER_AVAILABLE =
   !USE_PREVIEW_SERVER ||
@@ -45,7 +48,7 @@ test('Standalone @gerry-engine/audio + @gerry-engine/audio-three boots in Mode B
 
   const page = await context.newPage();
   // Strip COOP/COEP headers so `window.crossOriginIsolated === false` (Mode B TransferablePoolAudioTransport)
-  await context.route('http://127.0.0.1:4174/**', async (route) => {
+  await context.route(`${BENCH_URL}/**`, async (route) => {
     const resp = await route.fetch();
     const headers = { ...resp.headers() };
     delete headers['cross-origin-opener-policy'];
@@ -55,7 +58,7 @@ test('Standalone @gerry-engine/audio + @gerry-engine/audio-three boots in Mode B
 
   try {
     const errors = await attachErrorCollectors(page);
-    await page.goto('http://127.0.0.1:4174/?standaloneAudio=1');
+    await page.goto(`${BENCH_URL}/?standaloneAudio=1`);
 
     await page.waitForFunction(
       () =>
@@ -124,7 +127,7 @@ test('Standalone @gerry-engine/audio + @gerry-engine/audio-three boots in Mode B
         ).__STANDALONE_AUDIO_TEST__?.dispose(),
       )
       .catch(() => {});
-    await context.unroute('http://127.0.0.1:4174/**');
+    await context.unroute(`${BENCH_URL}/**`);
     await page.close();
   }
 });

@@ -87,6 +87,16 @@ impl HiBitSet64 {
         (self.l0_entities[idx >> 6] & (1u64 << (idx & 63))) != 0
     }
 
+    #[inline(always)]
+    pub const fn chunk_nibble(&self, chunk_idx: usize) -> u8 {
+        let w0 = chunk_idx >> 4;
+        if w0 >= L0_ENTITY_WORDS {
+            return 0;
+        }
+        let nibble_shift = (chunk_idx & 15) * 4;
+        ((self.l0_entities[w0] >> nibble_shift) & 0xF) as u8
+    }
+
     /// Inserts `entity_id` (`0..65,536`). Returns `true` if newly inserted.
     #[inline]
     pub fn insert(&mut self, entity_id: u32) -> bool {

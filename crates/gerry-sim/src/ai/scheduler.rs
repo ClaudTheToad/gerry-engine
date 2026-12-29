@@ -923,12 +923,17 @@ pub fn emit_debug_draw(
                 AI_LOD_CROWD => 0xFF00_88FF,   // orange
                 _ => 0xFF88_8888,              // grey
             };
+            let p0 = if use_xy {
+                [p[0], p[1], p[2] + 0.25]
+            } else {
+                [p[0], p[1] + 2.1, p[2]]
+            };
             buf.push(DebugDrawPrimitive {
                 kind: DEBUG_PRIM_POINT,
                 flags: 0,
                 category: cat_bit_index(DEBUG_MASK_LOD),
                 color_rgba8: color,
-                p0: [p[0], p[1] + 2.1, p[2]],
+                p0,
                 p1: [0.35, 0.0, 0.0],
             });
         }
@@ -972,11 +977,16 @@ pub fn emit_debug_draw(
                 let tp = aosoa.entity_position(ti);
                 let has_los = r_opt.is_some_and(|r| (r.mem_flags & RICH_MEM_HAS_LOS) != 0);
                 let col = if has_los { 0xFF00_FF00 } else { 0xFF00_88FF };
+                let (a0, b0) = if use_xy {
+                    ([p[0], p[1], p[2] + 0.2], [tp[0], tp[1], tp[2] + 0.2])
+                } else {
+                    ([p[0], p[1] + 1.2, p[2]], [tp[0], tp[1] + 1.2, tp[2]])
+                };
                 buf.push(DebugDrawPrimitive::line(
                     cat_bit_index(DEBUG_MASK_LOS),
                     col,
-                    [p[0], p[1] + 1.2, p[2]],
-                    [tp[0], tp[1] + 1.2, tp[2]],
+                    a0,
+                    b0,
                 ));
             }
         }
@@ -1033,11 +1043,16 @@ pub fn emit_debug_draw(
                 if let Some(ti) = resolve_live_idx(hot.target_handle[idx], entities, aosoa) {
                     if factions.tokens.holds_token(ti, eid) {
                         let tp = aosoa.entity_position(ti);
+                        let (a0, b0) = if use_xy {
+                            ([p[0], p[1], p[2] + 0.3], [tp[0], tp[1], tp[2] + 0.3])
+                        } else {
+                            ([p[0], p[1] + 1.8, p[2]], [tp[0], tp[1] + 1.8, tp[2]])
+                        };
                         buf.push(DebugDrawPrimitive::line(
                             cat_bit_index(DEBUG_MASK_ATTACK_TOKENS),
                             0xFF00_44FF,
-                            [p[0], p[1] + 1.8, p[2]],
-                            [tp[0], tp[1] + 1.8, tp[2]],
+                            a0,
+                            b0,
                         ));
                     }
                 }

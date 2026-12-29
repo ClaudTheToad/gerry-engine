@@ -531,6 +531,73 @@ body {
   accent-color: #22d3ee;
 }
 
+.ge-nav-slot-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ge-nav-slot-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.ge-nav-cache-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid #0e7490;
+  background-color: #0b1929;
+  color: #67e8f9;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.ge-nav-cache-badge[data-tiled='false'] {
+  border-color: #475569;
+  background-color: #111827;
+  color: #cbd5e1;
+}
+
+.ge-ai-dist-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.ge-ai-dist-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid #1e293b;
+  background-color: #0b1120;
+  color: #94a3b8;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ge-ai-dist-chip[data-active='true'] {
+  border-color: #0e7490;
+  background-color: #0c2336;
+  color: #e0f2fe;
+}
+
+.ge-ai-dist-chip strong {
+  color: #67e8f9;
+  font-weight: 700;
+}
+
 .ge-island-badge {
   display: inline-flex;
   align-items: center;

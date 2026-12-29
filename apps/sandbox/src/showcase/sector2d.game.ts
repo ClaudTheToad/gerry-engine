@@ -12,6 +12,7 @@ import {
   AiBrainKind,
   NONE_ENTITY,
   defineGame,
+  type AiRole,
   type Entity,
   type RayHit,
 } from '@gerry-engine/gameplay';
@@ -22,7 +23,9 @@ const ARENA_MAX_X = 32;
 const ARENA_MIN_Y = -20;
 const ARENA_MAX_Y = 0;
 
-const TOKEN_CYCLE: readonly number[] = [3, 5, 8, 1, 2];
+const TOKEN_CYCLE: readonly number[] = [3, 4, 5, 6, 7, 8, 1, 2];
+const BREACHER_ROLES: readonly AiRole[] = ['vanguard', 'flanker', 'suppressor', 'scout'];
+const DEFENDER_ROLES: readonly AiRole[] = ['guard', 'suppressor', 'guard', 'flanker'];
 
 function computeYawLookQuat(
   ex: number,
@@ -64,6 +67,11 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
   const rayHitOut: RayHit = { entity: NONE_ENTITY, toi: 0, nx: 0, ny: 0, nz: 0 };
   const poseOut = new Float32Array(8);
   const dopplerSettings = createDefaultDopplerSettings();
+  const agentStateByHandle = new Map<number, number>();
+
+  let aiStateMask = 1;
+  let aiCombatActive = 0;
+  let aiStateTransitions = 0;
 
   let beaconVoiceId = -1;
   let playerEntity: Entity = NONE_ENTITY;
@@ -129,6 +137,28 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
     g.ui.state.charGrounded = grounded;
     g.ui.state.dopplerActive = dopplerActive ? 1 : 0;
     g.ui.state.richAiCount = agentEntities.length;
+    g.ui.state.aiStateMask = aiStateMask;
+    g.ui.state.aiCombatActive = aiCombatActive;
+    g.ui.state.aiStateTransitions = aiStateTransitions;
+    g.ui.state.aiDistinctRolesCount = 5;
+  }
+
+  function syncSectorNavGoals(isOpen: boolean): void {
+    // Faction 1 Breachers: slot 0 central breach, slot 1 North/South flank corridors
+    g.ai.nav.setGoal(0, isOpen ? 23.0 : 12.5, -10.0, 0);
+    g.ai.nav.setGoal(1, isOpen ? 17.0 : 13.0, -3.5, 1);
+    g.ai.nav.addGoal(1, isOpen ? 17.0 : 13.0, -16.5);
+    // Faction 0 Defenders: slot 2 Reactor core + East cover points (separated from Breachers!)
+    g.ai.nav.setGoal(2, 23.0, -10.0, 1);
+    g.ai.nav.addGoal(2, 18.8, -5.0);
+    g.ai.nav.addGoal(2, 18.8, -15.0);
+
+    g.ai.nav.setTiledGoal(0, isOpen ? 23.0 : 12.5, -10.0);
+    g.ai.nav.setTiledGoal(1, isOpen ? 17.0 : 13.0, -3.5);
+    g.ai.nav.setTiledGoal(2, isOpen ? 17.0 : 13.0, -16.5);
+    g.ai.nav.setTiledGoal(3, 23.0, -10.0);
+    g.ai.nav.setTiledGoal(4, 18.8, -5.0);
+    g.ai.nav.setTiledGoal(5, 18.8, -15.0);
   }
 
   function applyDoorSlideVisuals(progress: number): void {
@@ -159,8 +189,7 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
     doorOpen = !doorOpen;
     g.scene.setGroup('vault_door', !doorOpen, doorOpen ? 0 : 1);
     updateReverbZoneByPosition();
-    g.ai.nav.setGoal(0, doorOpen ? 23.0 : 12.5, -10.0, 0);
-    g.ai.nav.setTiledGoal(0, doorOpen ? 23.0 : 12.5, -10.0);
+    syncSectorNavGoals(doorOpen);
     g.audio.play3d(g.audio.builtin.explosion, 15.0, -10.0, 0.0, {
       bus: 'combat',
       gain: 0.72,
@@ -176,6 +205,7 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
 
     const hitCount = g.world.overlapSphere(originX, originY, 0, 9.5, overlapHits, 48, {
       flags: PQ_FLAG_DYNAMIC_ONLY,
+      groups: { membership: 0x0001, filter: 0x7fff },
     });
 
     for (let i = 0; i < hitCount; i++) {
@@ -196,6 +226,7 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
     }
 
     g.ai.noise.emit(originX, originY, 0.0, 24.0, { faction: 0, kind: 1 });
+    g.ai.influence.stampDanger(originX, originY, 0.0, 8.5, 16.0);
     g.audio.play3d(g.audio.builtin.explosion, originX, originY, 0.0, {
       bus: 'combat',
       gain: 0.85,
@@ -224,7 +255,7 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
       }
       hazardActive = false;
       if (hazardMarkerEntity !== NONE_ENTITY) {
-        g.world.teleport(hazardMarkerEntity, 15.0, -10.0, -60.0);
+        g.world.teleport(hazardMarkerEntity, -200.0, -200.0, 0.0);
       }
     }
   }
@@ -282,14 +313,15 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
   }
 
   function fireRaycastLaser(): void {
-    const ox = 8.1;
-    const oy = -10.0;
     const aimAngle = Math.sin(elapsedS * 1.4) * 0.45;
     const dx = Math.cos(aimAngle);
     const dy = Math.sin(aimAngle);
+    const ox = 7.5 + dx * 1.25;
+    const oy = -10.0 + dy * 1.25;
 
     const hit = g.world.raycast(ox, oy, 0.0, dx, dy, 0.0, 26.0, rayHitOut, {
       flags: PQ_FLAG_SOLID,
+      groups: { membership: 0x0001, filter: 0x7fff },
       exclude: turretBase,
     });
     const dist = hit ? Math.max(0.25, rayHitOut.toi) : 14.0;
@@ -307,6 +339,7 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
     const hx = ox + dx * dist;
     const hy = oy + dy * dist;
     g.ai.noise.emit(hx, hy, 0.0, 20.0, { faction: 0, kind: 1 });
+    g.ai.influence.stampDanger(hx, hy, 0.0, 5.0, 12.0);
     g.audio.play3d(g.audio.builtin.rifleShot, ox, oy, 0.0, {
       bus: 'combat',
       gain: 0.65,
@@ -347,7 +380,7 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
       turretEjected = false;
       g.world.setBodyConfig(turretBarrel, {
         kinematic: 'position',
-        collisionGroups: { membership: 0, filter: 0 },
+        collisionGroups: { membership: 0x8000, filter: 0 },
       });
       g.world.setParent(turretBarrel, turretPivot, { inheritRotation: true });
       g.world.setLocalPose(turretBarrel, {
@@ -440,7 +473,7 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
         scale: 1.25,
       });
 
-      // Dynamic 2D physics crates staged in West Breach Bay
+      // Dynamic 2D physics crates staged in West Breach Bay (`scale: 1.0` matches 0.46 m collider)
       for (let row = 0; row < 4; row += 1) {
         for (let col = 0; col < 3; col += 1) {
           const crate = g.world.spawnBody({
@@ -448,7 +481,7 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
             x: 10.6 + col * 1.15,
             y: -7.8 - row * 1.45,
             z: 0.0,
-            scale: 0.92,
+            scale: 1.0,
             linearDamping: 1.8,
             angularDamping: 1.2,
           });
@@ -456,13 +489,13 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
         }
       }
 
-      // 2D Joint Rig bodies (Revolute boom gate, Prismatic piston, Spring bumper)
+      // 2D Joint Rig bodies (Revolute boom gate anchored at X=12.0 clearing Divider_North X=14.5)
       const boomArm = g.world.spawnBody({
         shape: g.shapes.rigPart,
-        x: 13.4,
-        y: -5.6,
+        x: 12.0,
+        y: -5.8,
         z: 0.0,
-        scale: 0.95,
+        scale: 0.92,
         linearDamping: 0.6,
         angularDamping: 0.8,
       });
@@ -507,16 +540,16 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
       });
       laserBeamEntity = g.world.spawnBody({
         shape: g.shapes.laserBeam,
-        x: 0.0,
-        y: 0.0,
-        z: -60.0,
+        x: -200.0,
+        y: -200.0,
+        z: 0.0,
         scale: 0.9,
       });
       hazardMarkerEntity = g.world.spawnBody({
         shape: g.shapes.hazardMarker,
-        x: 15.0,
-        y: -10.0,
-        z: -60.0,
+        x: -200.0,
+        y: -200.0,
+        z: 0.0,
         scale: 1.35,
       });
 
@@ -526,7 +559,7 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
         x: 4.5,
         y: -10.0,
         z: 0.0,
-        scale: 0.96,
+        scale: 1.0,
       });
 
       // Vault defender target entity + Hostile Faction Matrix + Multi-Brain Archetypes
@@ -538,10 +571,15 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
         sightFovCos: -0.2,
         hearingRange: 28.0,
         attackRange: 2.2,
-        attackCooldownTicks: 40,
+        attackCooldownTicks: 38,
         maxHp: 120,
         preferredRange: 1.8,
         flags: 0x1f,
+        attackTokenCost: 1,
+        strafeWeight: 0.25,
+        separationRadius: 0.85,
+        tacticalCooldownTicks: 36,
+        forgetTtlTicks: 240,
       });
       g.ai.defs.configure(1, {
         brainKind: AiBrainKind.Utility,
@@ -550,10 +588,15 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
         sightFovCos: -0.3,
         hearingRange: 30.0,
         attackRange: 8.5,
-        attackCooldownTicks: 48,
+        attackCooldownTicks: 44,
         maxHp: 110,
-        preferredRange: 5.5,
+        preferredRange: 5.2,
         flags: 0x1f,
+        attackTokenCost: 1,
+        strafeWeight: 0.85,
+        separationRadius: 0.95,
+        tacticalCooldownTicks: 28,
+        forgetTtlTicks: 360,
       });
       g.ai.defs.configure(2, {
         brainKind: AiBrainKind.BehaviorTree,
@@ -562,10 +605,15 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
         sightFovCos: -0.4,
         hearingRange: 32.0,
         attackRange: 7.5,
-        attackCooldownTicks: 44,
+        attackCooldownTicks: 42,
         maxHp: 180,
         preferredRange: 4.8,
         flags: 0x1f,
+        attackTokenCost: 2,
+        strafeWeight: 0.5,
+        separationRadius: 0.9,
+        tacticalCooldownTicks: 32,
+        forgetTtlTicks: 400,
       });
 
       const target = g.world.spawnVatEntity({
@@ -578,7 +626,7 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
       g.ai.targets.mark(target, 0, true, 1.0);
       g.ai.targets.mark(playerEntity, 0, true, 1.2);
 
-      // 12 Faction 1 Breachers (mix of FSM / Utility / BehaviorTree)
+      // 12 Faction 1 Breachers split across slot 0 (central breach) & slot 1 (flank corridors)
       const breacherSpawns: ReadonlyArray<readonly [number, number]> = [
         [2.8, -3.2],
         [3.6, -5.8],
@@ -607,6 +655,12 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
               ? AiBrainKind.Utility
               : AiBrainKind.Fsm;
         const archetype = i % 3 === 0 ? 2 : i % 3 === 1 ? 1 : 0;
+        const navSlot = i % 2 === 0 ? 0 : 1;
+        const tiledGoalId = navSlot === 0 ? 0 : i % 4 === 1 ? 1 : 2;
+        const role = BREACHER_ROLES[i % BREACHER_ROLES.length]!;
+        const btTreeId = i % 3;
+        const bias = ((i * 5 + 3) % 15) + 1;
+        const orcaHorizonS = 0.65 + (i % 5) * 0.25;
         const agent = g.world.spawnBody({
           shape: g.shapes.agentUnit,
           x: ax,
@@ -624,12 +678,18 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
           homeX: ax,
           homeY: ay,
           homeZ: 0.0,
+          navSlot,
+          tiledGoalId,
+          role,
+          btTreeId,
+          personalityBias: bias,
         });
-        g.ai.nav.assign(agent, 0, 2.2 + (i % 4) * 0.35);
+        g.ai.agents.tune(agent, { orcaHorizonS });
+        g.ai.nav.assign(agent, navSlot, 2.0 + (i % 4) * 0.45);
         agentEntities.push(agent);
       }
 
-      // 4 Faction 0 East Vault Defenders (Utility & BehaviorTree)
+      // 4 Faction 0 East Vault Defenders assigned to slot 2 (Reactor perimeter + East cover)
       const defenderSpawns: ReadonlyArray<readonly [number, number]> = [
         [23.5, -6.2],
         [23.5, -13.8],
@@ -655,8 +715,14 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
           homeX: dx,
           homeY: dy,
           homeZ: 0.0,
+          navSlot: 2,
+          tiledGoalId: i === 0 ? 4 : i === 1 ? 5 : 3,
+          role: DEFENDER_ROLES[i % DEFENDER_ROLES.length]!,
+          btTreeId: i % 3,
+          personalityBias: ((i * 4 + 5) % 15) + 1,
         });
-        g.ai.nav.assign(defAgent, 0, 2.4);
+        g.ai.agents.tune(defAgent, { orcaHorizonS: 0.85 + i * 0.22 });
+        g.ai.nav.assign(defAgent, 2, 2.2 + i * 0.25);
         agentEntities.push(defAgent);
       }
 
@@ -666,7 +732,7 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
       g.world.createJoint({
         kind: 'revolute',
         entityA: boomArm,
-        anchorA: [13.4, -6.8, 0.0],
+        anchorA: [12.0, -6.8, 0.0],
         worldAnchor: true,
         limits: [-1.1, 1.1],
         motor: { targetPos: 0.35, stiffness: 35, damping: 6 },
@@ -707,8 +773,20 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
         qw: Math.SQRT1_2,
       });
 
-      g.ai.nav.setTiledGoal(0, 12.5, -10.0);
+      syncSectorNavGoals(false);
       g.ai.budget.setLimits({ attackTokens });
+
+      g.ai.events.onStateChanged((ev) => {
+        const nextState = ev.aux16 & 0xff;
+        aiStateMask |= 1 << nextState;
+        aiStateTransitions += 1;
+        const prev = agentStateByHandle.get(ev.a) ?? 0;
+        const wasCombat = prev >= 2 && prev <= 7;
+        const isCombat = nextState >= 2 && nextState <= 7;
+        if (!wasCombat && isCombat) aiCombatActive += 1;
+        else if (wasCombat && !isCombat && aiCombatActive > 0) aiCombatActive -= 1;
+        agentStateByHandle.set(ev.a, nextState);
+      });
 
       // Closed vault enclosure & camera framing
       g.scene.setGroup('vault_door', true);
@@ -791,6 +869,16 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
       if (g.input.pressed(g.actions.cycleTokens)) {
         cycleAttackTokens();
       }
+      if (g.input.pressed(g.actions.tokenApply)) {
+        const bits =
+          (g.input.down(g.actions.tokenBit0) ? 1 : 0) |
+          (g.input.down(g.actions.tokenBit1) ? 2 : 0) |
+          (g.input.down(g.actions.tokenBit2) ? 4 : 0);
+        attackTokens = bits + 1;
+        const foundIdx = TOKEN_CYCLE.indexOf(attackTokens);
+        if (foundIdx >= 0) tokenCycleIdx = foundIdx;
+        g.ai.budget.setLimits({ attackTokens });
+      }
       if (g.input.pressed(g.actions.pulseRig)) {
         pistonToggle = !pistonToggle;
         if (pistonJointSlot >= 0) {
@@ -825,7 +913,7 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
       if (laserTimerS > 0) {
         laserTimerS -= dt;
         if (laserTimerS <= 0 && laserBeamEntity !== NONE_ENTITY) {
-          g.world.teleport(laserBeamEntity, 0.0, 0.0, -60.0);
+          g.world.teleport(laserBeamEntity, -200.0, -200.0, 0.0);
         }
       }
 

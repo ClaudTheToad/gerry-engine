@@ -275,7 +275,7 @@
         "blendOrm": true
       },
       {
-        "position": [-3.8, 0.02, 5.6],
+        "position": [-1.0, 0.02, 7.6],
         "rotationQuat": [0.7071068, 0.0, 0.0, 0.7071068],
         "halfExtents": [1.35, 1.35, 0.25],
         "atlasRect": [0.0, 0.0, 0.5, 0.5],
@@ -451,8 +451,26 @@
       {
         "slot": 0,
         "x": 0.0,
-        "z": -4.0,
+        "z": -13.0,
         "flags": 0
+      },
+      {
+        "slot": 1,
+        "x": 15.5,
+        "z": 6.0,
+        "flags": 0
+      },
+      {
+        "slot": 2,
+        "x": -15.5,
+        "z": -18.0,
+        "flags": 0
+      },
+      {
+        "slot": 3,
+        "x": -11.0,
+        "z": -21.0,
+        "flags": 1
       }
     ]
   },
@@ -474,38 +492,76 @@
           "sightRange": 28.0,
           "sightFovCos": -0.2,
           "hearingRange": 32.0,
-          "attackRange": 2.4,
-          "attackCooldownTicks": 45,
+          "attackRange": 2.6,
+          "attackCooldownTicks": 42,
           "maxHp": 100.0,
-          "preferredRange": 2.0
+          "preferredRange": 1.8,
+          "flags": 31,
+          "attackTokenCost": 1,
+          "strafeWeight": 0.2,
+          "separationRadius": 1.25,
+          "tacticalCooldownTicks": 48,
+          "forgetTtlTicks": 240
         }
       },
       {
         "id": 1,
         "spec": {
           "brainKind": 3,
-          "moveSpeed": 4.4,
+          "moveSpeed": 4.5,
           "sightRange": 34.0,
           "sightFovCos": -0.35,
-          "hearingRange": 32.0,
+          "hearingRange": 34.0,
           "attackRange": 14.0,
-          "attackCooldownTicks": 42,
+          "attackCooldownTicks": 38,
           "maxHp": 140.0,
-          "preferredRange": 9.0
+          "preferredRange": 8.5,
+          "flags": 31,
+          "attackTokenCost": 1,
+          "strafeWeight": 0.85,
+          "separationRadius": 1.45,
+          "tacticalCooldownTicks": 30,
+          "forgetTtlTicks": 360
         }
       },
       {
         "id": 2,
         "spec": {
-          "brainKind": 2,
-          "moveSpeed": 4.0,
-          "sightRange": 36.0,
-          "sightFovCos": -0.4,
+          "brainKind": 4,
+          "moveSpeed": 4.2,
+          "sightRange": 38.0,
+          "sightFovCos": -0.45,
           "hearingRange": 36.0,
           "attackRange": 12.0,
-          "attackCooldownTicks": 38,
-          "maxHp": 220.0,
-          "preferredRange": 7.5
+          "attackCooldownTicks": 36,
+          "maxHp": 210.0,
+          "preferredRange": 7.5,
+          "flags": 31,
+          "attackTokenCost": 2,
+          "strafeWeight": 0.5,
+          "separationRadius": 1.35,
+          "tacticalCooldownTicks": 36,
+          "forgetTtlTicks": 420
+        }
+      },
+      {
+        "id": 3,
+        "spec": {
+          "brainKind": 4,
+          "moveSpeed": 0.0,
+          "sightRange": 48.0,
+          "sightFovCos": -0.9,
+          "hearingRange": 38.0,
+          "attackRange": 34.0,
+          "attackCooldownTicks": 34,
+          "maxHp": 320.0,
+          "preferredRange": 26.0,
+          "flags": 24,
+          "attackTokenCost": 1,
+          "strafeWeight": 0.0,
+          "separationRadius": 1.4,
+          "tacticalCooldownTicks": 40,
+          "forgetTtlTicks": 480
         }
       }
     ]
@@ -576,14 +632,14 @@
     { "id": "barrel_7", "prefab": "barrel", "position": [8.4, 0.56, -4.2] },
     { "id": "barrel_8", "prefab": "barrel", "position": [-5.0, 0.56, -14.5] },
     { "id": "barrel_9", "prefab": "barrel", "position": [5.2, 0.56, -14.2] },
-    { "id": "crate_0", "prefab": "crate", "position": [-6.8, 0.56, 10.8] },
-    { "id": "crate_1", "prefab": "crate", "position": [6.8, 0.56, 10.6] },
-    { "id": "crate_2", "prefab": "crate", "position": [-10.2, 0.56, -1.5] },
-    { "id": "crate_3", "prefab": "crate", "position": [10.2, 0.56, -1.5] },
-    { "id": "crate_4", "prefab": "crate", "position": [-11.0, 0.56, -12.5] },
-    { "id": "crate_5", "prefab": "crate", "position": [11.0, 0.56, -12.5] },
-    { "id": "crate_6", "prefab": "crate", "position": [-2.6, 0.56, 12.6] },
-    { "id": "crate_7", "prefab": "crate", "position": [2.6, 0.56, 12.6] }
+    { "id": "crate_0", "prefab": "crate", "position": [-6.8, 0.42, 10.8] },
+    { "id": "crate_1", "prefab": "crate", "position": [6.8, 0.42, 10.6] },
+    { "id": "crate_2", "prefab": "crate", "position": [-10.2, 0.42, -1.5] },
+    { "id": "crate_3", "prefab": "crate", "position": [10.2, 0.42, -1.5] },
+    { "id": "crate_4", "prefab": "crate", "position": [-11.0, 0.42, -12.5] },
+    { "id": "crate_5", "prefab": "crate", "position": [11.0, 0.42, -12.5] },
+    { "id": "crate_6", "prefab": "crate", "position": [-2.6, 0.42, 12.6] },
+    { "id": "crate_7", "prefab": "crate", "position": [2.6, 0.42, 12.6] }
   ],
   "cameras": {
     "main": {

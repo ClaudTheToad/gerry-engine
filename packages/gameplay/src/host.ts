@@ -335,10 +335,13 @@ export function createGameplayHost<M extends GameManifest>(
     runtimeConfig.hostMode = ctx.hostMode;
     runtimeConfig.dim = ctx.dim === 2 ? 2 : 3;
     runtimeConfig.quality = ctx.quality ?? 'competitive-120hz';
+    const manifestQuality = game.manifest.world?.quality;
     runtimeConfig.aiQuality =
-      runtimeConfig.quality === 'mobile-balanced'
-        ? 'mobile'
-        : (game.manifest.world?.quality ?? 'auto');
+      manifestQuality !== undefined && manifestQuality !== 'auto'
+        ? manifestQuality
+        : runtimeConfig.quality === 'mobile-balanced'
+          ? 'mobile'
+          : 'auto';
     runtimeConfig.mobilePreset = runtimeConfig.quality === 'mobile-balanced';
     runtimeConfig.seed = game.manifest.world?.seed ?? ctx.seed ?? 1;
     runtimeConfig.tour = ctx.tour ?? true;
@@ -567,7 +570,15 @@ export function createGameplayHost<M extends GameManifest>(
         typeof ctx.sim.sim_build_tables_ptr === 'function'
           ? ctx.sim.sim_build_tables_ptr()
           : 0;
-      writeWorldConfigAndTables(views, cfgPtr, tblPtr, game.manifest, resolved, runtimeConfig.seed);
+      writeWorldConfigAndTables(
+        views,
+        cfgPtr,
+        tblPtr,
+        game.manifest,
+        resolved,
+        runtimeConfig.seed,
+        runtimeConfig.aiQuality,
+      );
 
       world.setSetupPhase(true);
       if (!setupCompleted) {

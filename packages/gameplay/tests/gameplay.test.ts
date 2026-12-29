@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
   AI_ABI_VERSION,
@@ -6,21 +8,31 @@ import {
   AI_AGENT_FLAG_TARGETABLE,
   AI_COMMAND_BYTE_OFFSETS,
   AI_CONFIGURE_APPLY_PRESET,
+  AI_DEF_FIELD_COUNT,
   AI_FLIGHT_RECORD_BYTE_OFFSETS,
   AI_FLIGHT_RECORD_BYTES,
   AI_INFO_BYTE_OFFSETS,
   AI_INFO_BYTES,
   AI_INFO_MAGIC,
   AI_LOD_AUTO,
+  AI_NO_TILED_GOAL,
   AI_STATS_BYTE_OFFSETS,
+  AI_TUNE_FLAG_BT_TREE,
+  AI_TUNE_FLAG_NAV_SLOT,
+  AI_TUNE_FLAG_ORCA_HORIZON,
+  AI_TUNE_FLAG_PERSONALITY,
+  AI_TUNE_FLAG_ROLE,
+  AI_TUNE_FLAG_TILED_GOAL,
   AUDIO_BUS_MASTER,
   AiBrainKind,
   AiBudgetWord,
   AiDefField,
   AiFlightRecordKind,
+  AiInfluenceLayer,
   AiLodTier,
   AiQualityTier,
   AiRelation,
+  AiRole as AiRoleEnum,
   AiTacticalQueryKind,
   AudioBusId,
   COHORT_ARCHETYPE_AI_WORD_BYTE_OFFSET,
@@ -62,17 +74,23 @@ import {
   WORLD_CONFIG_BYTES,
   WORLD_FLAG_AI_ENABLED,
   WORLD_FLAG_NAV_ENABLED,
+  packAiAgentExtWord,
   packAiAgentWord,
 } from '@gerry-engine/abi';
 import { SabSpscAudioTransport } from '@gerry-engine/audio-host';
 import { LocalBufferInputTransport } from '@gerry-engine/platform-input';
 import { type EngineGameHostContext, type SimWasmExports } from '@gerry-engine/runtime';
 import {
+  AiRoleCode,
   NONE_ENTITY,
   defineBehavior,
   defineGame,
   shapes,
   type ActionId,
+  type AiAgentOptions,
+  type AiAgentTuneOptions,
+  type AiArchetypeDefSpec,
+  type AiRole,
   type Entity,
   type GameContext,
   type ShapeId,
@@ -81,6 +99,7 @@ import {
 import {
   EntityHandlePool,
   GameCommandRingEncoder,
+  GameplayAi,
   GameplayInput,
   GameplayScheduler,
   WasmMemoryViews,
@@ -821,6 +840,354 @@ describe('@gerry-engine/gameplay SDK, Encoder Parity & Zero-GC Runtime', () => {
     expect(aiEvents).toEqual([[GameEventKind.AiTargetAcquired, 15, 99]]);
     expect(stampId).toBe(0xa000_0001);
 
+    host.dispose?.();
+  });
+
+  it('encodes Component B AI extensions (AiAgentSet extWord, AiTuneAgent, AiInfluenceStamp, AiDefField 10..14) and honors WorldConfig quality tier rules', () => {
+    expectTypeOf<AiRole>().toEqualTypeOf<
+      'auto' | 'vanguard' | 'flanker' | 'suppressor' | 'scout' | 'guard'
+    >();
+    expect(AiRoleCode.Flanker).toBe(AiRoleEnum.Flanker);
+    expect(AI_DEF_FIELD_COUNT).toBe(15);
+
+    const mem = new WebAssembly.Memory({ initial: 2 });
+    const views = new WasmMemoryViews(mem);
+    const cmdOff = 64;
+    const enc = new GameCommandRingEncoder();
+    enc.bind(views, cmdOff);
+    enc.beginFrame(1, 1 / 60);
+
+    const ai = new GameplayAi(enc, views);
+    const agent = ((1 << 16) | 9) as Entity;
+
+    const agentOpts: AiAgentOptions = {
+      archetype: 2,
+      brain: AiBrainKind.BehaviorTree,
+      faction: 1,
+      lod: AiLodTier.Full,
+      flags: AI_AGENT_FLAG_TARGETABLE | AI_AGENT_FLAG_NAV,
+      homeX: 1,
+      homeY: 2,
+      homeZ: 3,
+      leashRadiusM: 18,
+      navSlot: 2,
+      tiledGoalId: 5,
+      role: 'flanker',
+      btTreeId: 2,
+      personalityBias: 11,
+    };
+    expect(ai.agents.set(agent, agentOpts)).toBe(true);
+
+    const tuneOpts: AiAgentTuneOptions = {
+      navSlot: null,
+      tiledGoalId: 7,
+      role: 'suppressor',
+      btTreeId: 1,
+      personalityBias: 4,
+      orcaHorizonS: 1.45,
+    };
+    expect(ai.agents.tune(agent, tuneOpts)).toBe(true);
+    expect(ai.agents.tune(agent, {})).toBe(true);
+
+    expect(ai.influence.stampDanger(4.5, 1.25, -8.5, 6.0, 12.5)).toBe(true);
+    expect(ai.influence.stampThreat(-2.0, 0.0, 3.0, 4.0, 7.5)).toBe(true);
+    expect(ai.influence.stampAlly(1.0, 0.0, 2.0, 5.0, 3.25)).toBe(true);
+
+    const defSpec: AiArchetypeDefSpec = {
+      attackTokenCost: 2,
+      strafeWeight: 0.75,
+      separationRadius: 1.65,
+      tacticalCooldownTicks: 40,
+      forgetTtlTicks: 480,
+    };
+    expect(ai.defs.configure(3, defSpec)).toBe(true);
+    expect(ai.defs.setField(3, AiDefField.ForgetTtlTicks, 512)).toBe(true);
+    expect(ai.defs.setField(3, AI_DEF_FIELD_COUNT, 1)).toBe(false);
+
+    // 11 commands total (tune({}) does not allocate a slot)
+    expect(enc.pendingCount).toBe(11);
+    const slotBase = (idx: number) => cmdOff + GAME_COMMAND_BUFFER_BYTE_OFFSETS.slots + idx * 32;
+
+    // 0: AiAgentSet with packed arg1 extWord
+    const sSet = slotBase(0);
+    expect(views.u8[sSet + GAME_COMMAND_BYTE_OFFSETS.opcode]).toBe(GameOpcode.AiAgentSet);
+    expect(views.u32[(sSet + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2]).toBe(
+      packAiAgentExtWord(6, AiRoleEnum.Flanker, 2, 11, 3),
+    );
+
+    // 1: AiTuneAgent with explicit AI_TUNE_FLAG_* mask and arg0/scalar
+    const sTune = slotBase(1);
+    expect(views.u8[sTune + GAME_COMMAND_BYTE_OFFSETS.opcode]).toBe(GameOpcode.AiTuneAgent);
+    expect(views.u32[(sTune + GAME_COMMAND_BYTE_OFFSETS.target) >>> 2]).toBe(agent >>> 0);
+    expect(views.u16[(sTune + GAME_COMMAND_BYTE_OFFSETS.aux16) >>> 1]).toBe(
+      AI_TUNE_FLAG_TILED_GOAL |
+        AI_TUNE_FLAG_ROLE |
+        AI_TUNE_FLAG_BT_TREE |
+        AI_TUNE_FLAG_NAV_SLOT |
+        AI_TUNE_FLAG_PERSONALITY |
+        AI_TUNE_FLAG_ORCA_HORIZON,
+    );
+    expect(views.u32[(sTune + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2]).toBe(
+      packAiAgentExtWord(8, AiRoleEnum.Suppressor, 1, 4, 0),
+    );
+    expect(views.f32[(sTune + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2]).toBeCloseTo(1.45, 5);
+    expect(views.u32[(sTune + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2]).toBe(0);
+
+    // 2..4: AiInfluenceStamp (Danger, Threat, Ally)
+    const sDanger = slotBase(2);
+    expect(views.u8[sDanger + GAME_COMMAND_BYTE_OFFSETS.opcode]).toBe(GameOpcode.AiInfluenceStamp);
+    expect(views.u16[(sDanger + GAME_COMMAND_BYTE_OFFSETS.aux16) >>> 1]).toBe(
+      AiInfluenceLayer.Danger,
+    );
+    expect(views.f32[(sDanger + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2]).toBeCloseTo(4.5, 5);
+    expect(views.f32[((sDanger + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2) + 1]).toBeCloseTo(1.25, 5);
+    expect(views.f32[((sDanger + AI_COMMAND_BYTE_OFFSETS.pos) >>> 2) + 2]).toBeCloseTo(-8.5, 5);
+    expect(views.f32[(sDanger + AI_COMMAND_BYTE_OFFSETS.scalar) >>> 2]).toBeCloseTo(6.0, 5);
+    expect(views.f32[(sDanger + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2]).toBeCloseTo(12.5, 5);
+
+    expect(views.u16[(slotBase(3) + GAME_COMMAND_BYTE_OFFSETS.aux16) >>> 1]).toBe(
+      AiInfluenceLayer.Threat,
+    );
+    expect(views.u16[(slotBase(4) + GAME_COMMAND_BYTE_OFFSETS.aux16) >>> 1]).toBe(
+      AiInfluenceLayer.Ally,
+    );
+
+    // 5..9: AiDefSet for fields 10..14
+    const sDef10 = slotBase(5);
+    expect(views.u8[sDef10 + GAME_COMMAND_BYTE_OFFSETS.opcode]).toBe(GameOpcode.AiDefSet);
+    expect(views.u32[(sDef10 + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2]).toBe(
+      AiDefField.AttackTokenCost,
+    );
+    expect(views.u32[(sDef10 + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2]).toBe(2);
+
+    const sDef11 = slotBase(6);
+    expect(views.u32[(sDef11 + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2]).toBe(
+      AiDefField.StrafeWeight,
+    );
+    expect(views.f32[(sDef11 + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2]).toBeCloseTo(0.75, 5);
+
+    const sDef12 = slotBase(7);
+    expect(views.u32[(sDef12 + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2]).toBe(
+      AiDefField.SeparationRadius,
+    );
+    expect(views.f32[(sDef12 + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2]).toBeCloseTo(1.65, 5);
+
+    const sDef13 = slotBase(8);
+    expect(views.u32[(sDef13 + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2]).toBe(
+      AiDefField.TacticalCooldownTicks,
+    );
+    expect(views.u32[(sDef13 + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2]).toBe(40);
+
+    const sDef14 = slotBase(9);
+    expect(views.u32[(sDef14 + AI_COMMAND_BYTE_OFFSETS.arg0) >>> 2]).toBe(
+      AiDefField.ForgetTtlTicks,
+    );
+    expect(views.u32[(sDef14 + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2]).toBe(480);
+
+    // Clearing tiledGoalId with null in agents.set encodes AI_NO_TILED_GOAL + 1
+    enc.beginFrame(2, 1 / 60);
+    expect(ai.agents.set(agent, { tiledGoalId: null })).toBe(true);
+    expect(views.u32[(slotBase(0) + AI_COMMAND_BYTE_OFFSETS.arg1) >>> 2]).toBe(
+      packAiAgentExtWord(AI_NO_TILED_GOAL + 1, 0, 0, 0, 0),
+    );
+
+    // WorldConfig quality tier resolution:
+    // 1. Explicit manifest.world.quality ('desktop') overrides runtimeAiQuality ('mobile')
+    const cfgOff = 36864;
+    const tblOff = 37120;
+    const desktopManifest = {
+      shapes: { cube: shapes.box(0.5, 0.5, 0.5) },
+      world: { ai: true, nav: true, quality: 'desktop' as const },
+    };
+    writeWorldConfigAndTables(
+      views,
+      cfgOff,
+      tblOff,
+      desktopManifest,
+      resolveManifestTables(desktopManifest),
+      1,
+      'mobile',
+    );
+    expect(views.u32[(cfgOff + WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.qualityTier) >>> 2]).toBe(
+      AiQualityTier.Desktop,
+    );
+
+    // 2. 'auto' resolves from runtimeAiQuality ('mobile' / 'ultra')
+    const autoManifest = {
+      shapes: { cube: shapes.box(0.5, 0.5, 0.5) },
+      world: { ai: true, nav: true, quality: 'auto' as const },
+    };
+    writeWorldConfigAndTables(
+      views,
+      cfgOff,
+      tblOff,
+      autoManifest,
+      resolveManifestTables(autoManifest),
+      1,
+      'mobile',
+    );
+    expect(views.u32[(cfgOff + WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.qualityTier) >>> 2]).toBe(
+      AiQualityTier.Mobile,
+    );
+    writeWorldConfigAndTables(
+      views,
+      cfgOff,
+      tblOff,
+      autoManifest,
+      resolveManifestTables(autoManifest),
+      1,
+      'ultra',
+    );
+    expect(views.u32[(cfgOff + WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.qualityTier) >>> 2]).toBe(
+      AiQualityTier.Ultra,
+    );
+
+    // 3. Host integration: explicit manifest.world.quality === 'desktop' preserves g.config.aiQuality === 'desktop' even under mobile-balanced
+    let observedAiQuality = '';
+    const desktopHost = createGameplayHost(
+      defineGame(desktopManifest, (g) => {
+        observedAiQuality = g.config.aiQuality;
+      }),
+    );
+    const mockSim: SimWasmExports = {
+      memory: mem,
+      sim_init: vi.fn(),
+      sim_input_ptr: () => 0,
+      sim_input_state_ptr: () => 0,
+      sim_render_header_ptr: () => 0,
+      sim_audio_outbox_ptr: () => 0,
+      sim_audio_outbox_len: () => 0,
+      sim_step_frame: () => 0,
+      sim_step: () => 0,
+      sim_set_camera_projection: vi.fn(),
+      sim_total_entity_count: () => 0,
+      sim_awake_body_count: () => 0,
+      sim_tick_count: () => 0,
+      sim_visible_instance_count: () => 0,
+      sim_active_bucket_count: () => 0,
+      sim_static_collider_ptr: () => 0,
+      sim_static_collider_count: () => 0,
+      sim_frame_arena_used_bytes: () => 0,
+      sim_last_acoustic_rays_cast: () => 0,
+      sim_config_ptr: () => cfgOff,
+      sim_build_tables_ptr: () => tblOff,
+    };
+    desktopHost.onBeforeInit?.({
+      sim: mockSim,
+      renderer: {} as never,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      abiVersion: GERRY_ABI_VERSION,
+      features: new Map(),
+      quality: 'mobile-balanced',
+    });
+    expect(observedAiQuality).toBe('desktop');
+    expect(views.u32[(cfgOff + WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.qualityTier) >>> 2]).toBe(
+      AiQualityTier.Desktop,
+    );
+    desktopHost.dispose?.();
+  });
+
+  it('executes Component B AI commands (agents.set ext, agents.tune, influence.stampDanger, defs 10..14) against real gerry_sim_simd128.wasm', async () => {
+    const wasmBytes = readFileSync(
+      resolve(import.meta.dirname, '../../abi/wasm/gerry_sim_simd128.wasm'),
+    );
+    const instantiated = await WebAssembly.instantiate(wasmBytes, {});
+    const sim = instantiated.instance.exports as unknown as SimWasmExports;
+
+    let agentId: Entity = NONE_ENTITY;
+    let activeCount = -1;
+    let dropped = -1;
+    let qualityTierOut = -1;
+
+    const def = defineGame(
+      {
+        shapes: { unit: shapes.capsule(0.9, 0.35) },
+        world: { ai: true, nav: true, tiledNav: true, quality: 'desktop' as const },
+      },
+      (g) => {
+        g.behavior('component-b-wasm', {
+          start() {
+            g.ai.nav.configure(-16, -16, 1.0, 32, 32);
+            g.ai.nav.setGoal(1, 8, 8);
+            g.ai.nav.setGoal(2, -8, 8);
+            g.ai.nav.setTiledGoal(0, 6, 6);
+            g.ai.nav.setTiledGoal(1, -6, 6);
+            expect(
+              g.ai.defs.configure(1, {
+                brainKind: AiBrainKind.BehaviorTree,
+                moveSpeed: 4.5,
+                attackTokenCost: 2,
+                strafeWeight: 0.65,
+                separationRadius: 1.4,
+                tacticalCooldownTicks: 30,
+                forgetTtlTicks: 420,
+              }),
+            ).toBe(true);
+
+            agentId = g.world.spawnBody({ shape: g.shapes.unit, x: 0, y: 1, z: 0 });
+            expect(
+              g.ai.agents.set(agentId, {
+                archetype: 1,
+                brain: AiBrainKind.BehaviorTree,
+                faction: 1,
+                lod: AiLodTier.Full,
+                navSlot: 1,
+                tiledGoalId: 0,
+                role: 'flanker',
+                btTreeId: 1,
+                personalityBias: 11,
+              }),
+            ).toBe(true);
+            expect(
+              g.ai.agents.tune(agentId, {
+                navSlot: 2,
+                tiledGoalId: 1,
+                role: 'suppressor',
+                btTreeId: 2,
+                personalityBias: 6,
+                orcaHorizonS: 1.5,
+              }),
+            ).toBe(true);
+            expect(g.ai.influence.stampDanger(4, 0, -4, 6, 15)).toBe(true);
+          },
+          update() {
+            const info = g.ai.budget.readInfo();
+            activeCount = info?.stats.activeAgents ?? -1;
+            qualityTierOut = info?.budget.qualityTier ?? -1;
+            dropped = g.world.stats.droppedCommands;
+          },
+        });
+      },
+    );
+
+    const host = createGameplayHost(def);
+    const ctx: EngineGameHostContext = {
+      sim,
+      renderer: {} as never,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      abiVersion: GERRY_ABI_VERSION,
+      features: new Map(),
+      quality: 'mobile-balanced',
+    };
+
+    await host.onBeforeInit?.(ctx);
+    sim.sim_init_configured!();
+    await host.onInit?.(ctx);
+    sim.sim_step_frame(0);
+    host.beforeStep?.(1 / 60, ctx);
+    sim.sim_step_frame(1 / 60);
+    host.afterStep?.(1 / 60, ctx);
+    host.beforeStep?.(1 / 60, ctx);
+    sim.sim_step_frame(1 / 60);
+
+    expect(agentId).not.toBe(NONE_ENTITY);
+    expect(dropped).toBe(0);
+    expect(activeCount).toBe(1);
+    expect(qualityTierOut).toBe(AiQualityTier.Desktop);
     host.dispose?.();
   });
 });

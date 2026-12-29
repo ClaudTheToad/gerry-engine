@@ -322,6 +322,8 @@ export const GameOpcode = {{
   AiSetDebugMask: {GAME_OP_AI_SET_DEBUG_MASK},
   AiDefSet: {GAME_OP_AI_DEF_SET},
   AiSetLodTier: {GAME_OP_AI_SET_LOD_TIER},
+  AiTuneAgent: {GAME_OP_AI_TUNE_AGENT},
+  AiInfluenceStamp: {GAME_OP_AI_INFLUENCE_STAMP},
   SceneGroupSet: {GAME_OP_SCENE_GROUP_SET},
 }} as const;
 

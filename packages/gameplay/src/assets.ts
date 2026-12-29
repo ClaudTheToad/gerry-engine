@@ -464,8 +464,12 @@ function mergeNormalizedChildGeometries(
 }
 
 /**
- * Normalizes a GLTF mesh hierarchy onto target half-extents (`dims`) centered at `(0,0,0)`
- * and extracts its PBR material parameters for cohort instancing.
+ * Normalizes a GLTF mesh hierarchy onto target collider half-extents (`dims`) centered at `(0,0,0)`
+ * at `BodyDesc.scale = 1.0`, and extracts its PBR material parameters for cohort instancing.
+ *
+ * Contract note: `BodyDesc.scale` scales only the visual render instance (`posScale.w`) and does not
+ * rescale the Rapier `DynamicShapeSpec` collider (`dims`), so shape `dims` should match the intended
+ * collider half-extents at `scale = 1.0`.
  */
 export function bakeNormalizedCohortMesh(
   root: THREE.Object3D,
