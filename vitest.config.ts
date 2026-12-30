@@ -26,6 +26,8 @@ export default defineConfig({
       '@gerry-engine/gameplay': resolve(import.meta.dirname, 'packages/gameplay/src/index.ts'),
       '@gerry-engine/vite-plugin': resolve(import.meta.dirname, 'packages/vite-plugin/src/index.mjs'),
       '@gerry-engine/cli': resolve(import.meta.dirname, 'packages/cli/src/index.mjs'),
+      '@gerry-engine/mcp/core': resolve(import.meta.dirname, 'packages/mcp/src/core/index.ts'),
+      '@gerry-engine/mcp': resolve(import.meta.dirname, 'packages/mcp/src/index.ts'),
       'create-gerry-game': resolve(import.meta.dirname, 'packages/create-gerry-game/src/index.mjs'),
     },
   },

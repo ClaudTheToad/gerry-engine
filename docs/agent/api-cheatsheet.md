@@ -17,7 +17,7 @@ Generated mechanically from `packages/gameplay/src/types.ts` and `packages/cli/s
 - `BodyDesc`: allowVisualScaleMismatch?, angularDamping?, ccd?, collisionEvents?, collisionGroups?, gravityScale?, kinematic?, linearDamping?, lockRot?, lockTransY?, qw?, qx?, qy?, qz?, renderable?, scale?, sensor?, shape, sleeping?, tags?, vx?, vy?, vz?, x, y, z *(note: `scale` is visual-only; does NOT scale collider `dims`)*
 - `BodyConfigOptions`: angularDamping?, ccd?, collisionGroups?, dynamic?, gravityScale?, kinematic?, linearDamping?, lockRot?, lockTransY?, sensor?, wake?
 - `CreateGameOptions`: aiQuality?, autoLockOnCanvasClick?, canvas, dim?, enableIndirectCulling?, game, indirectCullingMinInstances?, inspector?, manifest?, navDebugLayer?, navDebugSlot?, onAnimMarker?, onDiagnostic?, onRuntimeError?, onUiEvent?, onUiState?, probe?, quality?, sceneBundleBytes?, sceneGcolBytes?, sceneUrl?, seed?, skipDefaultStaticArchitectureMesh?, strict?, tour?, uiMount?, wasmBaseUrl?, worker?
-- `HeadlessGameOptions`: aiQuality?, audioDsp?, checkpointIntervalTicks?, deterministicWasm?, dim?, game, manifest?, onAnimMarker?, onDiagnostic?, onRuntimeError?, onUiEvent?, onUiState?, quality?, recordTrace?, rootDir?, sceneBundleBytes?, sceneData?, sceneGcolBytes?, scenePath?, sceneUrl?, seed?, strict?, wasmBytes?, wasmDir?
+- `HeadlessGameOptions`: aiQuality?, audioDsp?, checkpointIntervalTicks?, deterministicWasm?, dim?, game, manifest?, onAnimMarker?, onDiagnostic?, onRuntimeError?, onUiEvent?, onUiState?, quality?, recordAudioPcm?, recordTrace?, rootDir?, sceneBundleBytes?, sceneData?, sceneGcolBytes?, scenePath?, sceneUrl?, seed?, strict?, wasmBytes?, wasmDir?
 - `GerrySceneV1`: ai, assets?, audio, cameras, collision, decals?, dim?, entities?, environment?, gcol?, lights?, nav, prefabs?, schema, staticChunks?
 
 ## `GameContext` (`setup(g)` & `g.behavior(name, { start, update, fixedUpdate, stop })`)
@@ -109,8 +109,8 @@ setDualSenseTriggers(cfg: DualSenseTriggerConfig): Promise<boolean>; dispose(): 
 setInput(frame: HeadlessInputFrame): void; send(name: K, ...args: CommandSendArgs<CommandPayloadOf<Comman...): void
 call(name: K, ...args: CommandCallArgs<CommandPayloadOf<Comman...): Promise<CommandResultOf<CommandMapOf<M>[K]>>
 step(ticks?: number, dtSeconds?: number): void; runTrace(trace: GerryReplayTraceV1): Promise<GerryReplayTraceV1>
-exportTrace(): GerryReplayTraceV1; stateHash(): string; snapshot(): HeadlessSnapshot; oracle(): SpatialOracle
-dispose(): Promise<void>
+exportTrace(): GerryReplayTraceV1; stateHash(): string; snapshot(): HeadlessSnapshot
+audioProof(opts?: AudioProofOptions): AudioProofReport; oracle(): SpatialOracle; dispose(): Promise<void>
 // SpatialOracle (session.oracle())
 checkSpawns(opts?: CheckSpawnsOptions): SpatialOracleFinding[]
 checkNavConnectivity(pairs: ReadonlyArray< | [number, number, numbe...): SpatialOracleFinding[]
@@ -129,11 +129,16 @@ gerry wasm verify [options]      Verify local Wasm SHA-256 hashes (and Sigstore 
 gerry wasm status [options]      Show gerry.lock.json, cache dir, mirror/offline env, and file checksums
 gerry cook scene <scene.gscene.json> [--root <dir>] [--bundle [<out.gscnb>]] [--manifest <path>] [--strict] [--timing] [--json]
 gerry cook bundle <scene.gscene.json> [--out <out.gscnb>] [--root <dir>] [--manifest <path>] [--strict] [--timing] [--json]
-gerry cook <collision|vat|mesh> <in> <out> [options] [--timing] [--json]
-gerry inspect <scene.gscene.json|.gscnb|.glb|.gcol> [--root <dir>] [--manifest <path>] [--strict] [--timing] [--json]
-gerry sim <entry.ts|mjs> [--scene <path>] [--ticks <N>] [--seed <N>] [--dim <2|3>] [--trace <in>] [--record <out>] [--assert-determinism] [--spatial-check] [--strict] [--timing] [--json]
+gerry cook <collision|vat|mesh|ktx2|gltf> <in> <out> [options] [--timing] [--json]
+gerry cook self-test [--timing] [--json]
+gerry inspect <scene.gscene.json|.gscnb|.glb|.gcol|.ktx2|.vat.json> [--root <dir>] [--entity <id>] [--kind <k>] [--aabb <minX,minY,minZ,maxX,maxY,maxZ>] [--strict] [--timing] [--json]
+gerry sim <entry.ts|mjs> [--scene <path>] [--ticks <N>] [--seed <N>] [--dim <2|3>] [--trace <in>] [--record <out>] [--assert-determinism] [--spatial-check] [--audio-dsp] [--strict] [--timing] [--json]
+gerry doc <truth|lookup|schema|diagnose> [args] [--root <dir>] [--timing] [--json]
+gerry scene patch <scene.gscene.json> (--op <json> | --ops <json> | --ops-file <path>) [--root <dir>] [--dry-run] [--strict] [--timing] [--json]
+gerry trace diff <traceA.json> <traceB.json> [--root <dir>] [--assert-identical] [--strict] [--timing] [--json]
+gerry visual|live|mcp [args]     Optional @gerry-engine/mcp dispatchers (lazy-loaded if installed)
 gerry upgrade [--to <X.Y.Z>]     Upgrade @gerry-engine/* pins and gerry.lock.json in lockstep
 gerry doctor [--url <http://...>] [--bundle <distDir>] [--max-entry-bytes <N>] [--timing] [--json]
 ```
 
-- Programmatic API exports: `EMBEDDED_MANIFEST_PATH`, `EXIT_ERROR`, `EXIT_INTEGRITY_MISMATCH`, `EXIT_OFFLINE`, `EXIT_OK`, `WasmDownloadError`, `WasmIntegrityError`, `WasmOfflineError`, `buildCliJsonEnvelope`, `buildCookerArgs`, `buildGhAttestationArgs`, `buildLockFromManifest`, `canonicalizeJson`, `cookBundle`, `cookScene`, `copyVerifiedMirrorFile`, `downloadVerifiedFile`, `ensureWasm`, `extractStaticModuleSpecifiers`, `fetchWasm`, `getWasmStatus`, `inspectAssetOrScene`, `inspectDistBundle`, `loadEmbeddedReleaseManifest`, `loadGerryConfig`, `loadLockFile`, `loadManifestShapeNamesPassive`, `loadSchema`, `normalizeSummaryPaths`, `parseSimArgs`, `printCliJsonEnvelope`, `resolveAssetCookerPath`, `resolveExpectedAbiForRole`, `resolveHeadlessGameplayModule`, `resolveMirrorSource`, `resolveSafeArtifactName`, `resolveSafeArtifactPath`, `resolveWasmCacheDir`, `runCookCommand`, `runDoctor`, `runInspectCommand`, `runSim`, `runSimCommand`, `selectFilesForMode`, `sha256Buffer`, `sha256File`, `toPosixPath`, `upgradeProject`, `validateAgainstSchema`, `validateDownloadUrl`, `validateLockFile`, `validateSceneDocument`, `validateSceneManifest`, `verifyAttestation`, `verifyWasm`
+- Programmatic API exports: `EMBEDDED_MANIFEST_PATH`, `EXIT_ERROR`, `EXIT_INTEGRITY_MISMATCH`, `EXIT_OFFLINE`, `EXIT_OK`, `WasmDownloadError`, `WasmIntegrityError`, `WasmOfflineError`, `assertNoPrototypePollution`, `buildCliJsonEnvelope`, `buildCookerArgs`, `buildGhAttestationArgs`, `buildLockFromManifest`, `canonicalizeJson`, `computeTruthManifest`, `cookBundle`, `cookScene`, `copyVerifiedMirrorFile`, `diagnoseError`, `diffTraces`, `downloadVerifiedFile`, `ensureWasm`, `extractStaticModuleSpecifiers`, `fetchWasm`, `getWasmStatus`, `inspectAssetOrScene`, `inspectDistBundle`, `inspectSceneObject`, `loadEmbeddedReleaseManifest`, `loadGerryConfig`, `loadLockFile`, `loadManifestShapeNamesPassive`, `loadSchema`, `lookupDocs`, `normalizeSummaryPaths`, `parseSimArgs`, `patchSceneFile`, `printCliJsonEnvelope`, `queryDeepTheoryBridge`, `querySchemaPointer`, `resolveAssetCookerPath`, `resolveExpectedAbiForRole`, `resolveHeadlessGameplayModule`, `resolveMirrorSource`, `resolveSafeArtifactName`, `resolveSafeArtifactPath`, `resolveWasmCacheDir`, `runCookCommand`, `runCookProgrammatic`, `runDocCommand`, `runDoctor`, `runInspectCommand`, `runSceneCommand`, `runSim`, `runSimCommand`, `runTraceCommand`, `selectFilesForMode`, `sha256Buffer`, `sha256File`, `toPosixPath`, `upgradeProject`, `validateAgainstSchema`, `validateDownloadUrl`, `validateLockFile`, `validateSceneDocument`, `validateSceneManifest`, `verifyAttestation`, `verifyWasm`

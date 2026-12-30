@@ -284,7 +284,7 @@ export function resolveAssetCookerPath(options?: {
   readonly projectRoot?: string;
 }): string;
 export function buildCookerArgs(
-  subcommand: 'collision' | 'vat' | 'mesh',
+  subcommand: 'collision' | 'vat' | 'mesh' | 'ktx2' | 'gltf' | 'self-test',
   rawArgs?: readonly string[],
 ): {
   readonly cookerArgs: string[];
@@ -393,6 +393,19 @@ export function runCookCommand(
     readonly spawnSync?: (...args: any[]) => unknown;
   },
 ): Promise<number>;
+export function runCookProgrammatic(
+  argv: readonly string[],
+  options?: {
+    readonly cwd?: string;
+    readonly root?: string;
+    readonly projectRoot?: string;
+    readonly cookerPath?: string;
+    readonly manifest?: string;
+    readonly strict?: boolean;
+    readonly timing?: boolean;
+    readonly spawnSync?: (...args: any[]) => unknown;
+  },
+): Promise<CliJsonEnvelope>;
 export interface InspectAssetOrSceneOptions {
   readonly cwd?: string;
   readonly root?: string;
@@ -402,6 +415,9 @@ export interface InspectAssetOrSceneOptions {
   readonly compact?: boolean;
   readonly maxBounds?: number;
   readonly allBounds?: boolean;
+  readonly entity?: string;
+  readonly kind?: string | readonly string[];
+  readonly aabb?: string | readonly [number, number, number, number, number, number];
 }
 
 export function inspectAssetOrScene(
@@ -423,6 +439,25 @@ export function inspectAssetOrScene(
 export function inspectAssetOrScene(
   targetPath: string,
   options: InspectAssetOrSceneOptions,
+): Promise<{
+  readonly ok: boolean;
+  readonly strict: boolean;
+  readonly rootDir: string;
+  readonly errorCount: number;
+  readonly warningCount: number;
+  readonly diagnostics: readonly CliDiagnostic[];
+  readonly summary: Record<string, unknown> & {
+    readonly ot?: readonly SpatialOtEntry[];
+    readonly otTotalCount: number;
+    readonly otTruncated: boolean;
+  };
+}>;
+export function inspectSceneObject(
+  sceneObj: unknown,
+  options?: InspectAssetOrSceneOptions & {
+    readonly rootDir?: string;
+    readonly sceneDir?: string;
+  },
 ): Promise<{
   readonly ok: boolean;
   readonly strict: boolean;
@@ -459,6 +494,175 @@ export function runSimCommand(
   argv: readonly string[],
   options?: Record<string, unknown>,
 ): Promise<number>;
+export interface TruthParityCheck {
+  readonly applicable: boolean;
+  readonly ok: boolean | null;
+  readonly skipped?: boolean;
+  readonly reason?: string;
+  readonly fix?: string;
+  readonly [k: string]: unknown;
+}
+export function computeTruthManifest(options?: {
+  readonly cwd?: string;
+  readonly root?: string;
+  readonly wasmDir?: string;
+  readonly verifyParity?: boolean;
+  readonly runCargo?: boolean;
+  readonly fast?: boolean;
+  readonly cargoTimeoutMs?: number;
+  readonly spawnSync?: (...args: any[]) => unknown;
+}): Promise<{
+  readonly ok: boolean;
+  readonly schema: 'gerry.truth-manifest/1';
+  readonly rootDir: string;
+  readonly isMonorepo: boolean;
+  readonly truthHash: string;
+  readonly abiHash: string | null;
+  readonly schemaHash: string | null;
+  readonly contextHash: string | null;
+  readonly cookerHash: string | null;
+  readonly wasmHash: string | null;
+  readonly sources: Record<string, unknown>;
+  readonly parity: {
+    readonly abi: TruthParityCheck;
+    readonly schemas: TruthParityCheck;
+    readonly context: TruthParityCheck;
+    readonly cooker: TruthParityCheck;
+    readonly wasm: TruthParityCheck;
+  };
+}>;
+export function queryDeepTheoryBridge(
+  query: string,
+  options?: {
+    readonly env?: Record<string, string | undefined>;
+    readonly limit?: number;
+    readonly timeoutMs?: number;
+    readonly spawnSync?: (...args: any[]) => unknown;
+  },
+): { readonly available: boolean; readonly reason?: string; readonly results?: unknown };
+export function querySchemaPointer(
+  pointerOrRef: string,
+  options?: {
+    readonly cwd?: string;
+    readonly root?: string;
+    readonly schema?: string;
+    readonly resolveRefs?: boolean;
+  },
+): {
+  readonly ok: boolean;
+  readonly found: boolean;
+  readonly schema: string;
+  readonly pointer: string;
+  readonly value: unknown;
+  readonly $defs?: Record<string, unknown>;
+  readonly availableKeys?: readonly string[];
+  readonly error?: string;
+};
+export function diagnoseError(
+  input: string | Record<string, unknown> | readonly unknown[],
+  options?: {
+    readonly cwd?: string;
+    readonly root?: string;
+    readonly limit?: number;
+    readonly deepTheory?: boolean;
+    readonly env?: Record<string, string | undefined>;
+  },
+): {
+  readonly ok: boolean;
+  readonly source: string;
+  readonly query: string;
+  readonly matchedCodes: readonly string[];
+  readonly rootCause: Record<string, unknown> | null;
+  readonly matches: readonly Record<string, unknown>[];
+  readonly deepTheory?: { readonly available: boolean; readonly reason?: string; readonly results?: unknown };
+};
+export function lookupDocs(
+  query: string,
+  options?: {
+    readonly cwd?: string;
+    readonly root?: string;
+    readonly limit?: number;
+    readonly includeAst?: boolean;
+    readonly deepTheory?: boolean;
+    readonly env?: Record<string, string | undefined>;
+  },
+): {
+  readonly ok: boolean;
+  readonly query: string;
+  readonly rootDir: string;
+  readonly totalHits: number;
+  readonly hits: readonly Record<string, unknown>[];
+  readonly deepTheory?: { readonly available: boolean; readonly reason?: string; readonly results?: unknown };
+};
+export type ScenePatchOperation =
+  | { readonly op: 'upsert_entity'; readonly entity?: Record<string, unknown>; readonly id?: string; readonly merge?: boolean; readonly replace?: boolean; readonly index?: number; readonly [k: string]: unknown }
+  | { readonly op: 'remove_entity'; readonly id: string; readonly ignoreMissing?: boolean }
+  | { readonly op: 'move_entity'; readonly id: string; readonly position?: readonly [number, number, number]; readonly delta?: readonly [number, number, number]; readonly rotation?: readonly [number, number, number, number]; readonly scale?: unknown }
+  | { readonly op: 'set_static_chunk'; readonly chunk?: Record<string, unknown>; readonly id?: string; readonly remove?: boolean; readonly [k: string]: unknown }
+  | { readonly op: 'set_light'; readonly light?: Record<string, unknown>; readonly id?: string; readonly index?: number; readonly remove?: boolean; readonly [k: string]: unknown }
+  | { readonly op: 'set_camera'; readonly camera?: Record<string, unknown>; readonly target?: 'main' | 'waypoint'; readonly waypointIndex?: number; readonly [k: string]: unknown }
+  | { readonly op: 'set_audio_emitter'; readonly emitter?: Record<string, unknown>; readonly id?: string; readonly remove?: boolean; readonly [k: string]: unknown };
+export function assertNoPrototypePollution(value: unknown, ptr?: string): void;
+export function patchSceneFile(
+  scenePath: string,
+  operations: ScenePatchOperation | readonly ScenePatchOperation[],
+  options?: {
+    readonly cwd?: string;
+    readonly root?: string;
+    readonly manifest?: string;
+    readonly manifestShapes?: Iterable<string>;
+    readonly dryRun?: boolean;
+    readonly strict?: boolean;
+    readonly rejectOverlaps?: boolean;
+  },
+): Promise<{
+  readonly ok: boolean;
+  readonly dryRun: boolean;
+  readonly wroteFile: boolean;
+  readonly strict: boolean;
+  readonly scenePath: string;
+  readonly rootDir: string;
+  readonly beforeSha256: string;
+  readonly afterSha256: string;
+  readonly changed: boolean;
+  readonly appliedOps: readonly Record<string, unknown>[];
+  readonly errorCount: number;
+  readonly warningCount: number;
+  readonly diagnostics: readonly CliDiagnostic[];
+  readonly summary: Record<string, unknown>;
+}>;
+export function diffTraces(
+  traceA: string | Record<string, unknown>,
+  traceB: string | Record<string, unknown>,
+  options?: {
+    readonly cwd?: string;
+    readonly root?: string;
+    readonly maxInputDiffs?: number;
+    readonly entitiesA?: readonly Record<string, unknown>[];
+    readonly entitiesB?: readonly Record<string, unknown>[];
+    readonly oracleA?: Record<string, unknown>;
+    readonly oracleB?: Record<string, unknown>;
+  },
+): {
+  readonly identical: boolean;
+  readonly firstDivergingTick: number | null;
+  readonly firstCheckpointDivergenceTick: number | null;
+  readonly firstInputDivergenceTick: number | null;
+  readonly metadataEqual: boolean;
+  readonly metadataDiffs: readonly Record<string, unknown>[];
+  readonly totalInputDiffs: number;
+  readonly inputDeltas: readonly Record<string, unknown>[];
+  readonly stateHashDelta: Record<string, unknown>;
+  readonly entityPoseDeltas: readonly Record<string, unknown>[];
+  readonly oracleDelta: Record<string, unknown> | null;
+  readonly ticksA: number;
+  readonly ticksB: number;
+  readonly checkpointsA: number;
+  readonly checkpointsB: number;
+};
+export function runDocCommand(argv: readonly string[], options?: Record<string, unknown>): Promise<number>;
+export function runSceneCommand(argv: readonly string[], options?: Record<string, unknown>): Promise<number>;
+export function runTraceCommand(argv: readonly string[], options?: Record<string, unknown>): Promise<number>;
 export function toPosixPath(inputPath: string, baseDir?: string): string;
 export function canonicalizeJson<T>(value: T): T;
 export function normalizeSummaryPaths<T>(value: T, baseDir?: string, options?: { readonly timing?: boolean }): T;

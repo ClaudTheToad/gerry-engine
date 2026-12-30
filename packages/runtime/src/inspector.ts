@@ -1,12 +1,19 @@
 import type {
+  CameraProjectionMode,
+  CameraProjectionOptions,
   NavDebugLayerOptions,
   ProjectWorldAabbResult,
   RenderBackendKind,
   RendererOverlaysVisibility,
+  VisualDebugMode,
+  VisualDebugOptions,
+  VisualProofCapabilityResult,
 } from '@gerry-engine/renderer-webgpu';
 import type {
   EngineAiSnapshot,
+  EngineEntityPoseRecord,
   EngineHostMode,
+  EngineInspectorAudioTelemetry,
   EngineNavSnapshot,
   EngineRuntimeMetrics,
   EngineSimdTier,
@@ -30,6 +37,7 @@ export interface EngineInspectorDebugState {
     readonly enabled: boolean;
     readonly categoryMask?: number;
   };
+  readonly overlaysSuppressed?: boolean;
 }
 
 export interface EngineInspectorSnapshot {
@@ -87,6 +95,28 @@ export interface EngineInspectorControllerOptions {
     max: readonly [number, number, number],
   ) => ProjectWorldAabbResult | Promise<ProjectWorldAabbResult>;
   readonly executeInspectQuery?: <T = unknown>(query: InspectSimQuery) => T | Promise<T>;
+  readonly sendGameCommand?: (name: string, payload?: unknown) => void;
+  readonly callGameRpc?: <T = unknown>(
+    name: string,
+    payload?: unknown,
+    timeoutMs?: number,
+  ) => Promise<T>;
+  readonly audioTelemetry?: (
+    voiceId?: number,
+  ) => EngineInspectorAudioTelemetry | Promise<EngineInspectorAudioTelemetry>;
+  readonly resumeAudio?: () => Promise<void>;
+  readonly flushGpuWork?: () => Promise<void>;
+  readonly entityPoses?: (
+    entityIds: readonly number[],
+  ) => EngineEntityPoseRecord[] | Promise<EngineEntityPoseRecord[]>;
+  readonly setCameraProjection?: (
+    mode: CameraProjectionMode,
+    options?: CameraProjectionOptions,
+  ) => void;
+  readonly setVisualDebugMode?: (
+    mode: VisualDebugMode | null,
+    options?: VisualDebugOptions,
+  ) => Promise<VisualProofCapabilityResult>;
   readonly broadcastChannel?: boolean | BroadcastChannel;
 }
 
@@ -171,6 +201,9 @@ export class EngineInspectorController {
         navDebug:
           typeof dbg.navDebug === 'boolean' ? dbg.navDebug : { ...dbg.navDebug },
         debugDraw: { ...dbg.debugDraw },
+        ...(dbg.overlaysSuppressed !== undefined
+          ? { overlaysSuppressed: dbg.overlaysSuppressed }
+          : {}),
       },
       metrics: this.opts.probe.metrics,
       navSnapshot: this.opts.probe.navSnapshot,
@@ -440,6 +473,119 @@ export class EngineInspectorController {
     throw new Error('staticColliders() is not available on this runtime');
   }
 
+  public sendGameCommand(name: string, payload?: unknown): void {
+    if (this.disposed) return;
+    if (!this.opts.sendGameCommand) {
+      throw new Error('sendGameCommand() is not available on this runtime');
+    }
+    this.opts.sendGameCommand(name, payload);
+  }
+
+  public async callGameRpc<T = unknown>(
+    name: string,
+    payload?: unknown,
+    timeoutMs?: number,
+  ): Promise<T> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.callGameRpc) {
+      throw new Error('callGameRpc() is not available on this runtime');
+    }
+    return this.opts.callGameRpc<T>(name, payload, timeoutMs);
+  }
+
+  public async audioTelemetry(voiceId = 0): Promise<EngineInspectorAudioTelemetry> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.audioTelemetry) {
+      return this.opts.audioTelemetry(voiceId);
+    }
+    const voiceOcclusion = await Promise.resolve(this.opts.probe.voiceOcclusion(voiceId));
+    return {
+      available: false,
+      contextState: 'unavailable',
+      telemetry: null,
+      slabStats: null,
+      voiceId: voiceId >>> 0,
+      voiceOcclusion,
+    };
+  }
+
+  public async resumeAudio(): Promise<void> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.resumeAudio) {
+      throw new Error('resumeAudio() is not available on this runtime');
+    }
+    await this.opts.resumeAudio();
+  }
+
+  public async flushGpuWork(): Promise<void> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.flushGpuWork) {
+      throw new Error('flushGpuWork() is not available on this runtime');
+    }
+    await this.opts.flushGpuWork();
+  }
+
+  public async executeInspectQuery<T = unknown>(query: InspectSimQuery): Promise<T> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.executeInspectQuery) {
+      throw new Error('executeInspectQuery() is not available on this runtime');
+    }
+    return await this.opts.executeInspectQuery<T>(query);
+  }
+
+  public async entityPoses(
+    entityIds: readonly number[],
+  ): Promise<EngineEntityPoseRecord[]> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.entityPoses) {
+      return this.opts.entityPoses(entityIds);
+    }
+    return this.opts.probe.entityPoses(entityIds);
+  }
+
+  public setCameraProjection(
+    mode: CameraProjectionMode,
+    options?: CameraProjectionOptions,
+  ): void {
+    this.runMutatingControl(() => {
+      this.opts.setCameraProjection?.(mode, options);
+    });
+  }
+
+  public async setVisualDebugMode(
+    mode: VisualDebugMode | null,
+    options?: VisualDebugOptions,
+  ): Promise<VisualProofCapabilityResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.setVisualDebugMode) {
+      return {
+        supported: false,
+        mode: mode ?? 'pbr',
+        reason: 'setVisualDebugMode() is not available on this runtime',
+        drawCallsAdded: 0,
+      };
+    }
+    const result = await this.opts.setVisualDebugMode(mode, options);
+    if (this.suppressNotifyDepth === 0) {
+      this.notify();
+    }
+    return result;
+  }
+
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -703,6 +849,78 @@ export class EngineInspectorController {
             type: 'INSPECTOR_SIM_RESULT',
             ...(requestId !== undefined ? { requestId } : {}),
             data,
+          });
+          break;
+        }
+        case 'INSPECTOR_SEND_GAME_COMMAND':
+          this.sendGameCommand(String(msg.name ?? ''), msg.payload);
+          break;
+        case 'INSPECTOR_CALL_GAME_RPC': {
+          const result = await this.callGameRpc(
+            String(msg.name ?? ''),
+            msg.payload,
+            typeof msg.timeoutMs === 'number' ? msg.timeoutMs : undefined,
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_GAME_RPC_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            result,
+          });
+          break;
+        }
+        case 'INSPECTOR_AUDIO_TELEMETRY': {
+          const data = await this.audioTelemetry(
+            typeof msg.voiceId === 'number' ? msg.voiceId : 0,
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_AUDIO_TELEMETRY_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_RESUME_AUDIO': {
+          await this.resumeAudio();
+          this.postToChannel({
+            type: 'INSPECTOR_RESUME_AUDIO_DONE',
+            ...(requestId !== undefined ? { requestId } : {}),
+          });
+          break;
+        }
+        case 'INSPECTOR_FLUSH_GPU_WORK': {
+          await this.flushGpuWork();
+          this.postToChannel({
+            type: 'INSPECTOR_FLUSH_GPU_WORK_DONE',
+            ...(requestId !== undefined ? { requestId } : {}),
+          });
+          break;
+        }
+        case 'INSPECTOR_ENTITY_POSES': {
+          const poses = await this.entityPoses(
+            Array.isArray(msg.entityIds) ? (msg.entityIds as number[]) : [],
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_ENTITY_POSES_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            poses,
+          });
+          break;
+        }
+        case 'INSPECTOR_SET_CAMERA_PROJECTION':
+          this.setCameraProjection(
+            msg.mode === 'orthographic' ? 'orthographic' : 'perspective',
+            msg.options as CameraProjectionOptions | undefined,
+          );
+          break;
+        case 'INSPECTOR_SET_VISUAL_DEBUG_MODE': {
+          const result = await this.setVisualDebugMode(
+            (msg.mode as VisualDebugMode | null | undefined) ?? null,
+            msg.options as VisualDebugOptions | undefined,
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_VISUAL_DEBUG_MODE_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            result,
           });
           break;
         }

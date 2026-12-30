@@ -204,6 +204,8 @@ export {
   BLUE_NOISE_LUT_SIZE,
   EnginePostPipeline,
   createBlueNoise64Texture,
+  type GbufferIsolationCapability,
+  type PostPipelineCapabilities,
   type PostPipelineConfig,
 } from './post-pipeline.js';
 
@@ -229,4 +231,22 @@ export {
   type Ktx2HeaderSummary,
 } from './asset-cooker-core.js';
 
-export { EngineRenderer } from './engine-renderer.js';
+export {
+  EngineRenderer,
+  type CameraProjectionMode,
+  type CameraProjectionOptions,
+  type EngineSceneGraphNodeSummary,
+  type EngineSceneGraphSummary,
+} from './engine-renderer.js';
+
+export type {
+  GbufferIsolationSubMode,
+  VisualDebugMode,
+  VisualDebugOptions,
+  VisualProofCapabilityResult,
+  VisualProofColliderEntityInput,
+  VisualProofColliderStaticInput,
+  VisualProofLodSampleInput,
+  VisualProofSpatialOracleFinding,
+  VisualProofAudioSphereInput,
+} from './visual-proof-debug.js';

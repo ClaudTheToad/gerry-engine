@@ -16,10 +16,15 @@
  * Usage:
  *   node scripts/gen-agent-context.mjs [--write | --check] [--root <dir>]
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, relative, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  buildErrorGraph,
+  ERROR_GRAPH_REL_PATH,
+  runGenErrorGraph,
+} from './gen-error-graph.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -336,301 +341,67 @@ export function generateApiCheatsheet(repoRoot) {
   return normalizeLf(lines.join('\n'));
 }
 
-function unwrapExpr(ts, expr) {
-  let cur = expr;
-  while (
-    cur &&
-    (ts.isAsExpression(cur) ||
-      ts.isTypeAssertionExpression(cur) ||
-      ts.isParenthesizedExpression(cur) ||
-      ts.isSatisfiesExpression?.(cur))
-  ) {
-    cur = cur.expression;
-  }
-  return cur;
+function formatSourceCell(sourceStr) {
+  return String(sourceStr)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => `\`${s}\``)
+    .join(', ');
 }
 
-function exprToReadableText(ts, rawExpr) {
-  const init = unwrapExpr(ts, rawExpr);
-  if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) {
-    return init.text;
-  }
-  if (ts.isTemplateExpression(init)) {
-    let out = init.head.text;
-    for (const span of init.templateSpans) {
-      const exprText = span.expression.getText().replace(/\s+/g, '');
-      out += `\${${exprText}}${span.literal.text}`;
-    }
-    return out;
-  }
-  if (ts.isConditionalExpression(init)) {
-    return `${exprToReadableText(ts, init.whenTrue)} (or ${exprToReadableText(ts, init.whenFalse)})`;
-  }
-  return collapseWs(init.getText());
-}
-
-function getPropertyStringText(ts, objLit, keyName) {
-  for (const prop of objLit.properties) {
-    if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === keyName) {
-      return null;
-    }
-    if (!ts.isPropertyAssignment(prop)) continue;
-    const name = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : '';
-    if (name !== keyName) continue;
-    return exprToReadableText(ts, prop.initializer);
-  }
-  return null;
-}
-
-function extractDeclaredDiagnosticCodes(ts, diagnosticsPath) {
-  const text = readFileSync(diagnosticsPath, 'utf8');
-  const sf = ts.createSourceFile(diagnosticsPath, text, ts.ScriptTarget.ES2022, true);
-  const codes = [];
-  ts.forEachChild(sf, (node) => {
-    if (ts.isTypeAliasDeclaration(node) && node.name.text === 'GerryDiagnosticCode') {
-      if (ts.isUnionTypeNode(node.type)) {
-        for (const t of node.type.types) {
-          if (ts.isLiteralTypeNode(t) && ts.isStringLiteral(t.literal)) {
-            codes.push(t.literal.text);
-          }
-        }
-      }
-    }
-  });
-  return codes.sort();
-}
-
-function extractGameplayDiagnostics(ts, repoRoot) {
-  const srcDir = resolve(repoRoot, 'packages/gameplay/src');
-  const declared = extractDeclaredDiagnosticCodes(ts, resolve(srcDir, 'diagnostics.ts'));
-  const byCode = new Map();
-
-  const files = readdirSync(srcDir)
-    .filter((f) => f.endsWith('.ts'))
-    .sort();
-  for (const file of files) {
-    const abs = resolve(srcDir, file);
-    const text = readFileSync(abs, 'utf8');
-    const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.ES2022, true);
-    const rel = `packages/gameplay/src/${file}`;
-
-    const pushItem = (code, severity, phase, message, fix) => {
-      if (!byCode.has(code)) {
-        byCode.set(code, []);
-      }
-      byCode.get(code).push({ code, severity, phase, message, fix, file: rel });
-    };
-
-    const visit = (node) => {
-      if (ts.isObjectLiteralExpression(node)) {
-        const code = getPropertyStringText(ts, node, 'code');
-        if (code && /^GE_E\d{3}$/.test(code)) {
-          const severity = getPropertyStringText(ts, node, 'severity') ?? 'warn';
-          const phase = getPropertyStringText(ts, node, 'phase') ?? 'runtime';
-          const message = getPropertyStringText(ts, node, 'message');
-          const fix = getPropertyStringText(ts, node, 'fix');
-          if (message !== null && fix !== null) {
-            pushItem(code, severity, phase, message, fix);
-          }
-        }
-      } else if (
-        ts.isCallExpression(node) &&
-        ts.isIdentifier(node.expression) &&
-        node.expression.text === 'reportTopologyError' &&
-        node.arguments.length >= 2
-      ) {
-        const msg = exprToReadableText(ts, node.arguments[0]);
-        const fix = exprToReadableText(ts, node.arguments[1]);
-        pushItem('GE_E007', 'error', 'scene', msg, fix);
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(sf);
-  }
-
-  for (const code of declared) {
-    if (!byCode.has(code)) {
-      throw new Error(`Declared GerryDiagnosticCode '${code}' has no diagnostic emitter in packages/gameplay/src/*.ts`);
-    }
-  }
-
-  return { declared, byCode };
-}
-
-const CLI_FIX_BY_EXACT_CODE = Object.freeze({
-  GE_CLI_ARGS: 'Check CLI flag syntax (`gerry --help`) and pass non-empty values without leading `-`.',
-  GE_CLI_ERROR: 'Inspect stderr/message, verify `gerry.lock.json` and file paths, then retry.',
-  GE_WASM_INTEGRITY: 'Re-fetch verified Wasm binaries via `gerry wasm fetch` (never bypass SHA-256 mismatch).',
-  GE_WASM_OFFLINE: 'Connect once and run `gerry wasm ensure`, or set `GERRY_WASM_MIRROR` / `GERRY_WASM_DIR`.',
-  GE_COOK_SUBCOMMAND: 'Use a valid target: `gerry cook <scene|bundle|collision|vat|mesh> ...`.',
-  GE_COOK_ARGS: 'Pass `<input> <output>` (plus `--clips` for `vat`) with supported flags only.',
-  GE_COOK_SCENE_ERROR: 'Fix reported `/path` errors in `*.gscene.json` and rerun `gerry cook scene --strict --json`.',
-  GE_COOK_BUNDLE_ERROR: 'Ensure all referenced scene assets exist under `--root` and rerun `gerry cook bundle`.',
-  GE_COOK_SPAWN_ERROR: 'Verify `tools/asset-cooker/cli.mjs` or `packages/cli/cooker/cli.mjs` exists (`--sync-cooker-only`).',
-  GE_INSPECT_ERROR: 'Pass a single valid `.gscene.json`, `.gscnb`, `.glb`, or `.gcol` file inside `--root`.',
-  GE_INSPECT_GLB_BOUNDS: 'Ensure every mesh primitive in the GLB has finite `POSITION` accessor min/max bounds.',
-  GE_INSPECT_UNCOVERED_MESH: 'Bake into `.gcol`, add to `excludeNodes`/`dynamicNodes`, or mark chunk `collision: "visual-only"`.',
-  GE_INSPECT_ENTITY_SCALE_COLLIDER: 'Size `ShapeSpec.dims` for `scale: 1` or bake mesh at unit scale (collider does not scale).',
-  GE_INSPECT_ENTITY_GCOL_OVERLAP: 'Move entity spawn outside solid `.gcol` geometry or set `collision: "none"`.',
-  GE_INSPECT_GHOST_COLLIDER: 'Remove stale `.gcol` box or mark sensor/door `startDisabled`; align visual chunk.',
-  GE_INSPECT_STATIC_OVERLAP: 'Separate overlapping `.gcol` boxes or static entities beyond `0.05 m` / `10%` volume.',
-  GE_SIM_CHECKPOINT_MISMATCH: 'Re-record trace with matching ABI/seed/deterministic Wasm (`--assert-determinism`) or fix nondeterministic logic.',
-  GE_SIM_NONDETERMINISTIC: 'Remove `Math.random()` / `Date.now()` / unordered iteration and rerun with `--deterministic`.',
-  GE_SIM_SPATIAL: 'Fix reported `SpatialOracle` finding (`spawn_in_solid`, `spawn_in_void`, `nav_disconnected`, `penetration`, `raycast_self_hit`).',
-  GE_SIM_ERROR: 'Check `<entry.ts|mjs>` uses erasable TS syntax and exports `default`, `game`, or `createGame`.',
-  GE_INFO: 'Informational diagnostic fallback.',
-});
-
-function inferCliFix(code, hint) {
-  if (hint) return hint;
-  if (CLI_FIX_BY_EXACT_CODE[code]) return CLI_FIX_BY_EXACT_CODE[code];
-  if (code.startsWith('GE_DOCTOR_')) {
-    return 'Resolve failed check in `gerry doctor --json` (Node version, `_headers`, `gerry wasm ensure`, `<= 160 KiB` bundle, zero eager `three`).';
-  }
-  if (code.startsWith('GE_SCHEMA_')) {
-    return 'Conform JSON at reported pointer to `packages/cli/schemas/gerry-*.v1.schema.json`.';
-  }
-  if (code.startsWith('GE_REF_') || code === 'GE_ROOT_TRAVERSAL' || code === 'GE_MISSING_FILE' || code === 'GE_NOT_A_FILE') {
-    return 'Use a relative POSIX path to an existing regular file strictly inside `--root`.';
-  }
-  if (code.startsWith('GE_VAT_')) {
-    return 'Re-cook VAT asset via `gerry cook vat` and verify `schema: "gerry.vat/1"` and referenced `.mesh.glb`/`.ktx2`.';
-  }
-  if (code === 'GE_COLLISION_MODE') {
-    return 'Set `collision` to `"solid"`, `"visual-only"`, or `"none"`.';
-  }
-  if (code === 'GE_STATIC_CHUNK_TYPE') {
-    return 'Provide a valid object `{ url, ... }` in `staticChunks[]`.';
-  }
-  if (code.startsWith('GE_SCENE_')) {
-    return 'Fix referenced field/cross-reference in `.gscene.json` (ensure parent-before-child order, valid asset/shape/sound/entity IDs).';
-  }
-  return 'Inspect diagnostic `path` and `message`, fix input manifest, and re-run CLI `--strict --json`.';
-}
-
-function extractCliDiagnostics(ts, repoRoot) {
-  const cliSrcDir = resolve(repoRoot, 'packages/cli/src');
-  const files = readdirSync(cliSrcDir)
-    .filter((f) => f.endsWith('.mjs'))
-    .sort();
-  const byCode = new Map();
-
-  const pushEntry = (code, severity, file, trigger, hint) => {
-    if (!byCode.has(code)) {
-      byCode.set(code, {
-        code,
-        severities: new Set(),
-        files: new Set(),
-        triggers: new Set(),
-        hints: new Set(),
-      });
-    }
-    const item = byCode.get(code);
-    if (severity) item.severities.add(severity);
-    item.files.add(`packages/cli/src/${file}`);
-    if (trigger) item.triggers.add(collapseWs(trigger));
-    if (hint) item.hints.add(collapseWs(hint));
+export function formatErrorsDocFromGraph(graph) {
+  const sanitizeCell = (s) => collapseWs(String(s)).replace(/\|/g, '\\|');
+  const formatFixCell = (node) => {
+    const steps = Array.isArray(node.fixRecipe) ? node.fixRecipe.join(' ') : String(node.fixRecipe ?? '');
+    return node.verifyCmd ? `${steps} (verify: \`${node.verifyCmd}\`)` : steps;
   };
-
-  for (const file of files) {
-    const abs = resolve(cliSrcDir, file);
-    const text = readFileSync(abs, 'utf8');
-    const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
-
-    const visit = (node) => {
-      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'pushDiag' && node.arguments.length >= 4) {
-        const sev = exprToReadableText(ts, node.arguments[0]);
-        const code = exprToReadableText(ts, node.arguments[1]);
-        const msg = exprToReadableText(ts, node.arguments[3]);
-        const hint = node.arguments.length >= 5 ? exprToReadableText(ts, node.arguments[4]) : '';
-        if (/^GE_[A-Z0-9_]+$/.test(code)) {
-          pushEntry(code, sev === 'error' || sev === 'warn' || sev === 'info' ? sev : 'error', file, msg, hint);
-        }
-      } else if (ts.isObjectLiteralExpression(node)) {
-        const codeProp = getPropertyStringText(ts, node, 'code');
-        if (codeProp && /^GE_[A-Z0-9_]+$/.test(codeProp)) {
-          const sevRaw = getPropertyStringText(ts, node, 'severity') ?? 'error';
-          const sev = sevRaw === 'error' || sevRaw === 'warn' || sevRaw === 'info' ? sevRaw : 'error|warn';
-          const msg = getPropertyStringText(ts, node, 'message') ?? '';
-          const hint = getPropertyStringText(ts, node, 'hint') ?? '';
-          pushEntry(codeProp, sev, file, msg, hint);
-        } else if (codeProp && codeProp.includes('GE_')) {
-          const litCodes = codeProp.match(/GE_[A-Z0-9_]+/g) ?? [];
-          const msg = getPropertyStringText(ts, node, 'message') ?? '';
-          for (const lc of litCodes) {
-            pushEntry(lc, 'error|warn', file, msg, '');
-          }
-        }
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(sf);
-
-    if (file === 'index.mjs' && text.includes('GE_DOCTOR_')) {
-      pushEntry(
-        'GE_DOCTOR_<CHECK>',
-        'error|warn',
-        file,
-        '`gerry doctor` check failure/warning (`NODE_VERSION`, `HEADERS_FILE`, `LIVE_HEADERS`, `BUNDLE_ENTRY_SIZE`, `BUNDLE_NO_THREE`, `LOCK_FILE`, `LOCK_PARITY`, `WASM_CACHE`, `ABI_VERSION`)',
-        '',
+  const renderSection = (title, nodes) => {
+    const sectionLines = [
+      '',
+      `## ${title}`,
+      '',
+      '| Code | Severity | Phase / Source | Canonical Cause | Fix |',
+      '| :--- | :--- | :--- | :--- | :--- |',
+    ];
+    for (const node of nodes) {
+      const phaseSrc = `${node.phase} (${formatSourceCell(node.source)})`;
+      sectionLines.push(
+        `| \`${node.code}\` | ${node.severity} | ${sanitizeCell(phaseSrc)} | ${sanitizeCell(node.canonicalCause)} | ${sanitizeCell(formatFixCell(node))} |`,
       );
     }
+    return sectionLines;
+  };
+
+  const byDomain = new Map();
+  for (const node of graph.nodes) {
+    if (!byDomain.has(node.domain)) byDomain.set(node.domain, []);
+    byDomain.get(node.domain).push(node);
   }
-
-  return byCode;
-}
-
-export function generateErrorsDoc(repoRoot) {
-  const ts = loadTypeScript(repoRoot);
-  const gameplay = extractGameplayDiagnostics(ts, repoRoot);
-  const cliByCode = extractCliDiagnostics(ts, repoRoot);
 
   const lines = [
     '# Gerry Engine Diagnostic & Error Reference',
     '',
-    'Generated mechanically from `packages/gameplay/src/` and `packages/cli/src/`. Do not edit by hand.',
-    '',
-    '## Gameplay SDK Diagnostics (`GE_E001..GE_E012`)',
-    '',
-    '| Code | Severity | Phase / Source | Trigger | Fix |',
-    '| :--- | :--- | :--- | :--- | :--- |',
+    'Generated mechanically from `packages/gameplay/src/`, `packages/cli/src/`, and `scripts/gen-error-graph.mjs` (`packages/cli/schemas/gerry-error-graph.v1.json`). Do not edit by hand.',
+    ...renderSection('Gameplay SDK Diagnostics (`GE_E001..GE_E012`)', byDomain.get('gameplay') ?? []),
+    ...renderSection(
+      'CLI, Scene, Schema, Inspect, Cook, Doctor & Sim Diagnostics',
+      byDomain.get('cli') ?? [],
+    ),
+    ...renderSection('SpatialOracle Categories (`GE_ORACLE_*`)', byDomain.get('spatial-oracle') ?? []),
+    ...renderSection('Runtime, Wasm, WebGPU & Audio Faults', byDomain.get('runtime-wasm') ?? []),
+    ...renderSection('Preflight, Eval & Environment Diagnostics', [
+      ...(byDomain.get('preflight-eval') ?? []),
+      ...(byDomain.get('environment') ?? []),
+    ].sort((a, b) => (a.code < b.code ? -1 : a.code > b.code ? 1 : 0))),
   ];
 
-  const sanitizeCell = (s) => collapseWs(String(s)).replace(/\|/g, '\\|');
-
-  for (const code of gameplay.declared) {
-    const entries = gameplay.byCode.get(code) ?? [];
-    const severities = [...new Set(entries.map((e) => e.severity))].sort().join('/');
-    const sources = [...new Set(entries.map((e) => `${e.phase} (\`${e.file}\`)`))].sort().join(', ');
-    const triggers = [...new Set(entries.map((e) => e.message))].sort().join(' / ');
-    const fixes = [...new Set(entries.map((e) => e.fix))].sort().join(' / ');
-    lines.push(
-      `| \`${code}\` | ${severities} | ${sources} | ${sanitizeCell(triggers)} | ${sanitizeCell(fixes)} |`,
-    );
-  }
-
-  lines.push(
-    '',
-    '## CLI, Schema, Inspect & Sim Diagnostics (`packages/cli/src/`)',
-    '',
-    '| Code | Severity | Source | Trigger | Fix |',
-    '| :--- | :--- | :--- | :--- | :--- |',
-  );
-
-  for (const code of [...cliByCode.keys()].sort()) {
-    const item = cliByCode.get(code);
-    const sev = [...item.severities].sort().join('/') || 'error';
-    const src = [...item.files].sort().map((f) => `\`${f}\``).join(', ');
-    const trigger =
-      item.triggers.size > 0 ? [...item.triggers].sort().join(' / ') : `Emitted by ${src}`;
-    const hint = [...item.hints].sort().join(' / ');
-    const fix = inferCliFix(code, hint);
-    lines.push(
-      `| \`${code}\` | ${sev} | ${src} | ${sanitizeCell(trigger)} | ${sanitizeCell(fix)} |`,
-    );
-  }
-
   return normalizeLf(lines.join('\n'));
+}
+
+export function generateErrorsDoc(repoRoot) {
+  const { graph } = buildErrorGraph(repoRoot);
+  return formatErrorsDocFromGraph(graph);
 }
 
 export function checkHygiene(repoRoot, generatedMap) {
@@ -694,7 +465,8 @@ export function runGenAgentContext({ repoRoot = DEFAULT_REPO_ROOT, check = false
   }
   const llmsNormalized = normalizeLf(readFileSync(rootLlmsPath, 'utf8'));
   const cheatsheet = generateApiCheatsheet(resolvedRoot);
-  const errorsDoc = generateErrorsDoc(resolvedRoot);
+  const errorGraphRes = runGenErrorGraph({ repoRoot: resolvedRoot, check });
+  const errorsDoc = formatErrorsDocFromGraph(errorGraphRes.graph);
 
   const generatedMap = new Map([
     ['docs/agent/api-cheatsheet.md', cheatsheet],
@@ -703,7 +475,7 @@ export function runGenAgentContext({ repoRoot = DEFAULT_REPO_ROOT, check = false
     ['packages/cli/llms.txt', llmsNormalized],
   ]);
 
-  const written = [];
+  const written = [...errorGraphRes.written];
   if (!check) {
     if (readFileSync(rootLlmsPath, 'utf8') !== llmsNormalized) {
       writeFileSync(rootLlmsPath, llmsNormalized, 'utf8');
@@ -720,9 +492,9 @@ export function runGenAgentContext({ repoRoot = DEFAULT_REPO_ROOT, check = false
     }
   }
 
-  const errors = checkHygiene(resolvedRoot, generatedMap);
+  const errors = [...checkHygiene(resolvedRoot, generatedMap), ...errorGraphRes.errors];
   const lineCounts = {};
-  for (const relPath of [...Object.keys(CONTEXT_LIMITS), 'docs/agent/errors.md']) {
+  for (const relPath of [...Object.keys(CONTEXT_LIMITS), 'docs/agent/errors.md', ERROR_GRAPH_REL_PATH]) {
     const absPath = resolve(resolvedRoot, relPath);
     lineCounts[relPath] = existsSync(absPath) ? countLines(readFileSync(absPath, 'utf8')) : 0;
   }
@@ -730,10 +502,11 @@ export function runGenAgentContext({ repoRoot = DEFAULT_REPO_ROOT, check = false
   return {
     ok: errors.length === 0,
     check,
-    written,
+    written: written.sort(),
     errors,
     lineCounts,
-    files: [...generatedMap.keys()],
+    errorGraphNodeCount: errorGraphRes.nodeCount,
+    files: [...generatedMap.keys(), ERROR_GRAPH_REL_PATH],
   };
 }
 

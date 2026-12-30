@@ -7,6 +7,106 @@ const SCHEMAS_DIR = resolve(__dirname, '../schemas');
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
+function pushUniqueCandidate(acc, seen, candidatePath) {
+  if (!candidatePath || typeof candidatePath !== 'string') return;
+  const abs = resolve(candidatePath);
+  if (!seen.has(abs)) {
+    seen.add(abs);
+    acc.push(abs);
+  }
+}
+
+export function resolveEnvCliRoot(options = {}) {
+  const raw = options.env?.GERRY_CLI_ROOT ?? process.env.GERRY_CLI_ROOT;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || CONTROL_CHAR_RE.test(trimmed)) return null;
+  return resolve(trimmed);
+}
+
+function getWorkspaceBaseDirs(options = {}) {
+  const out = [];
+  const seen = new Set();
+  for (const rawBase of [options.rootDir, options.root, options.projectRoot, options.cwd]) {
+    if (typeof rawBase === 'string' && rawBase.trim().length > 0 && !CONTROL_CHAR_RE.test(rawBase)) {
+      pushUniqueCandidate(out, seen, rawBase);
+    }
+  }
+  return out;
+}
+
+export function getCliResourceCandidates(kind, relPath = '', options = {}) {
+  const out = [];
+  const seen = new Set();
+  const envCliRoot = resolveEnvCliRoot(options);
+  const wsRoots = getWorkspaceBaseDirs(options);
+  const suffix = relPath ? [relPath] : [];
+
+  if (kind === 'schemas') {
+    if (envCliRoot) {
+      pushUniqueCandidate(out, seen, resolve(envCliRoot, 'schemas', ...suffix));
+    }
+    for (const ws of wsRoots) {
+      pushUniqueCandidate(out, seen, resolve(ws, 'packages/cli/schemas', ...suffix));
+      pushUniqueCandidate(out, seen, resolve(ws, 'node_modules/@gerry-engine/cli/schemas', ...suffix));
+    }
+    pushUniqueCandidate(out, seen, resolve(SCHEMAS_DIR, ...suffix));
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../../cli/schemas', ...suffix));
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../../packages/cli/schemas', ...suffix));
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../../../packages/cli/schemas', ...suffix));
+    return out;
+  }
+
+  if (kind === 'cooker') {
+    if (envCliRoot) {
+      pushUniqueCandidate(out, seen, resolve(envCliRoot, 'cooker', ...suffix));
+      pushUniqueCandidate(out, seen, resolve(envCliRoot, 'tools/asset-cooker', ...suffix));
+    }
+    for (const ws of wsRoots) {
+      pushUniqueCandidate(out, seen, resolve(ws, 'tools/asset-cooker', ...suffix));
+      pushUniqueCandidate(out, seen, resolve(ws, 'packages/cli/cooker', ...suffix));
+      pushUniqueCandidate(out, seen, resolve(ws, 'node_modules/@gerry-engine/cli/cooker', ...suffix));
+    }
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../../../tools/asset-cooker', ...suffix));
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../cooker', ...suffix));
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../../cli/cooker', ...suffix));
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../../packages/cli/cooker', ...suffix));
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../../../packages/cli/cooker', ...suffix));
+    return out;
+  }
+
+  if (kind === 'release-manifest') {
+    if (envCliRoot) {
+      pushUniqueCandidate(out, seen, resolve(envCliRoot, 'release-manifest.json'));
+    }
+    for (const ws of wsRoots) {
+      pushUniqueCandidate(out, seen, resolve(ws, 'packages/cli/release-manifest.json'));
+      pushUniqueCandidate(out, seen, resolve(ws, 'node_modules/@gerry-engine/cli/release-manifest.json'));
+    }
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../release-manifest.json'));
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../../cli/release-manifest.json'));
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../../packages/cli/release-manifest.json'));
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../../../packages/cli/release-manifest.json'));
+    return out;
+  }
+
+  if (kind === 'docs-agent') {
+    for (const ws of wsRoots) {
+      pushUniqueCandidate(out, seen, resolve(ws, 'docs/agent', ...suffix));
+      pushUniqueCandidate(out, seen, resolve(ws, 'node_modules/@gerry-engine/cli/docs/agent', ...suffix));
+    }
+    if (envCliRoot) {
+      pushUniqueCandidate(out, seen, resolve(envCliRoot, 'docs/agent', ...suffix));
+    }
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../docs/agent', ...suffix));
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../../docs/agent', ...suffix));
+    pushUniqueCandidate(out, seen, resolve(__dirname, '../../../docs/agent', ...suffix));
+    return out;
+  }
+
+  return out;
+}
+
 const VALID_AUDIO_BUSES = new Set([
   'dialogue',
   'critical',
@@ -55,18 +155,20 @@ export function isPathWithinRoot(candidatePath, rootDir) {
 /**
  * Loads and caches a JSON Schema bundled in `packages/cli/schemas/`.
  */
-export function loadSchema(schemaName) {
+export function loadSchema(schemaName, options = {}) {
   const key = String(schemaName);
-  if (schemaCache.has(key)) {
-    return schemaCache.get(key);
-  }
   const fileName = key.endsWith('.json') ? key : `${key}.schema.json`;
-  const schemaPath = resolve(SCHEMAS_DIR, fileName);
-  if (!existsSync(schemaPath) || !statSync(schemaPath).isFile()) {
-    throw new Error(`Bundled JSON schema not found: '${schemaPath}'.`);
+  const candidates = getCliResourceCandidates('schemas', fileName, options);
+  const schemaPath = candidates.find((p) => existsSync(p) && statSync(p).isFile());
+  if (!schemaPath) {
+    throw new Error(`Bundled JSON schema not found: '${candidates[0] ?? resolve(SCHEMAS_DIR, fileName)}'.`);
+  }
+  const cacheKey = `${schemaPath}::${key}`;
+  if (schemaCache.has(cacheKey)) {
+    return schemaCache.get(cacheKey);
   }
   const parsed = JSON.parse(readFileSync(schemaPath, 'utf8'));
-  schemaCache.set(key, parsed);
+  schemaCache.set(cacheKey, parsed);
   return parsed;
 }
 
@@ -587,7 +689,11 @@ export function validateSceneDocument(scene, options = {}) {
 
   // 1. Structural Draft 2020-12 JSON Schema validation
   try {
-    const sceneSchema = loadSchema('gerry-scene.v1.schema.json');
+    const sceneSchema = loadSchema('gerry-scene.v1.schema.json', {
+      rootDir,
+      cwd: options.cwd,
+      env: options.env,
+    });
     const structRes = validateAgainstSchema(scene, sceneSchema, {
       unknownPropertySeverity: 'warn',
       allowMissingFieldSeverity: (ptr, reqKey, obj) => {

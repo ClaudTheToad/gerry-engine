@@ -304,6 +304,14 @@ function makeStepCatalog(repoRoot) {
       fix: 'node scripts/build-packages.mjs --copy-notices',
       order: 43,
     },
+    'plugin-check': {
+      id: 'plugin-check',
+      label: 'Plugin bundle, assets & static check',
+      exec: nodeExec('scripts/build-plugin.mjs', ['--check', '--json']),
+      displayCmd: 'node scripts/build-plugin.mjs --check --json',
+      fix: 'node scripts/build-plugin.mjs',
+      order: 44,
+    },
     'cook-asset-self-test': {
       id: 'cook-asset-self-test',
       label: 'Asset cooker self-test',
@@ -446,6 +454,7 @@ export function scheduleChecksForFiles(changedFiles, repoRoot = DEFAULT_REPO_ROO
     ) {
       add('cooker-parity');
       add('cook-asset-self-test');
+      add('plugin-check');
       add('vitest-tools');
       if (existsSync(resolve(repoRoot, 'packages/cli/tests'))) {
         add(catalog.makeVitestPkg('cli'));
@@ -492,6 +501,9 @@ export function scheduleChecksForFiles(changedFiles, repoRoot = DEFAULT_REPO_ROO
       if (pkgName === 'cli' && inner.startsWith('src/')) {
         add('typecheck');
       }
+      if (pkgName === 'mcp' || pkgName === 'cli') {
+        add('plugin-check');
+      }
     }
 
     if (f.startsWith('apps/') || f === 'tsconfig.json' || f === 'tsconfig.base.json' || f === 'tsconfig.test.json' || f === 'vitest.config.ts') {
@@ -515,9 +527,18 @@ export function scheduleChecksForFiles(changedFiles, repoRoot = DEFAULT_REPO_ROO
       add('vitest-tools');
     }
 
+    if (f.startsWith('plugins/gerry-engine/')) {
+      add('plugin-check');
+      add('vitest-scripts');
+      add('configure-repo-check');
+    }
+
     if (f.startsWith('scripts/') || f === 'README.md' || f === 'CONTRIBUTING.md' || f === 'package.json') {
       add('vitest-scripts');
       add('configure-repo-check');
+      if (f === 'scripts/build-plugin.mjs') {
+        add('plugin-check');
+      }
       if (f === 'package.json' || f.startsWith('scripts/verify-') || f.startsWith('scripts/build-')) {
         add('verify-packages');
       }
@@ -564,6 +585,7 @@ export function buildPreflightPlan({ mode = 'changed', changedFiles = [], repoRo
       catalog.typecheck,
       catalog['build-packages'],
       catalog['verify-packages-strict'],
+      catalog['plugin-check'],
       catalog['test-ts'],
       catalog['cook-asset-self-test'],
       catalog.build,

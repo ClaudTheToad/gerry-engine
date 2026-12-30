@@ -22,6 +22,8 @@ import {
   WebHidDualSenseModule,
 } from '@gerry-engine/platform-input';
 import type {
+  CameraProjectionMode,
+  CameraProjectionOptions,
   DynamicLightDesc,
   NavDebugLayerOptions,
   ProjectedDecalDesc,
@@ -29,6 +31,9 @@ import type {
   QualityPreset,
   RenderBackendKind,
   RendererOverlaysVisibility,
+  VisualDebugMode,
+  VisualDebugOptions,
+  VisualProofCapabilityResult,
 } from '@gerry-engine/renderer-webgpu';
 import type { EngineUiOverlay, TouchControls } from '@gerry-engine/ui-layer';
 import {
@@ -54,6 +59,7 @@ import type {
   EngineGameBridgeApi,
   EngineGameHost,
   EngineHostMode,
+  EngineInspectorAudioTelemetry,
   EngineNavApi,
   EngineNavSnapshot,
   EngineRuntimeMetrics,
@@ -127,6 +133,8 @@ export interface BootstrapEngineOptions {
   readonly skipDefaultStaticArchitectureMesh?: boolean;
   readonly enableIndirectCulling?: boolean;
   readonly indirectCullingMinInstances?: number;
+  readonly visualProofMode?: VisualDebugMode;
+  readonly visualProofOptions?: VisualDebugOptions;
   /** Receives `g.ui.state` Float32Array snapshots (`<= 30 Hz` in Mode A worker bridge). */
   readonly onUiState?: (slots: Float32Array) => void;
   /** Receives structured `UI_EVENT` notifications posted by Mode A workers or Mode B hosts. */
@@ -248,6 +256,26 @@ function parseInspectorUrlFlag(search = ''): boolean {
   if (!search) return false;
   const val = new URLSearchParams(search).get('inspector');
   return val === '1' || val === 'true';
+}
+
+function parseVisualProofUrlFlag(search = ''): VisualDebugMode | undefined {
+  if (!search) return undefined;
+  const val = new URLSearchParams(search).get('visualProof');
+  if (!val || val === '0' || val === 'false') return undefined;
+  if (val === '1' || val === 'true') return 'collider-mismatch';
+  switch (val) {
+    case 'pbr':
+    case 'wireframe':
+    case 'collider-mismatch':
+    case 'spatial-oracle':
+    case 'nav-ai':
+    case 'frustum-lod-cull':
+    case 'gbuffer-isolation':
+    case 'audio-spheres':
+      return val;
+    default:
+      return undefined;
+  }
 }
 
 interface LoadedBootstrapBundle {
@@ -432,6 +460,8 @@ export async function bootstrapEngine(
     options.probe ?? parseProbeUrlFlag(win.location?.search ?? '');
   const inspectorEnabled =
     options.inspector ?? parseInspectorUrlFlag(win.location?.search ?? '');
+  const visualProofMode =
+    options.visualProofMode ?? parseVisualProofUrlFlag(win.location?.search ?? '');
   const forceWebGL = options.forceWebGL ?? false;
   const forceModeB = options.forceModeB ?? false;
   const forceSimd128 = options.forceSimd128 ?? false;
@@ -865,6 +895,7 @@ export async function bootstrapEngine(
   let touchController!: TouchInputController;
 
   let currentHudEnabled = enableHud;
+  let overlaysSuppressed = false;
   let currentCollisionDebug = Boolean(options.collisionDebug);
   let currentNavDebug: boolean | NavDebugLayerOptions =
     options.navDebug ||
@@ -1190,6 +1221,10 @@ export async function bootstrapEngine(
             resolveWorkerRpc(data.requestId, data.data);
           } else if (data.type === 'PROJECT_WORLD_AABB_RESULT') {
             resolveWorkerRpc(data.requestId, data.result);
+          } else if (data.type === 'GPU_WORK_FLUSHED') {
+            resolveWorkerRpc(data.requestId, undefined);
+          } else if (data.type === 'VISUAL_DEBUG_MODE_RESULT') {
+            resolveWorkerRpc(data.requestId, data.result);
           } else if (data.type === 'DISPOSED') {
             workerDisposedResolve?.();
             workerDisposedResolve = null;
@@ -1280,6 +1315,10 @@ export async function bootstrapEngine(
         ...(options.indirectCullingMinInstances !== undefined
           ? { indirectCullingMinInstances: options.indirectCullingMinInstances }
           : {}),
+        ...(visualProofMode !== undefined ? { visualProofMode } : {}),
+        ...(options.visualProofOptions !== undefined
+          ? { visualProofOptions: options.visualProofOptions }
+          : {}),
       };
       // Transfer exclusive SPSC SAB producer ownership to `engine.worker.ts` BEFORE posting `INIT`,
       // so Main Thread AudioContext resume/statechange can never race writes to SAB `head`.
@@ -1353,6 +1392,10 @@ export async function bootstrapEngine(
         skipDefaultStaticArchitectureMesh: options.skipDefaultStaticArchitectureMesh,
         enableIndirectCulling: options.enableIndirectCulling,
         indirectCullingMinInstances: options.indirectCullingMinInstances,
+        ...(visualProofMode !== undefined ? { visualProofMode } : {}),
+        ...(options.visualProofOptions !== undefined
+          ? { visualProofOptions: options.visualProofOptions }
+          : {}),
         probe: probeEnabled,
         gameHost: resolvedGameHost,
         uploadSounds: uploadAudioRequests,
@@ -1966,6 +2009,7 @@ export async function bootstrapEngine(
   };
 
   const setCollisionDebugFn = (enabled: boolean): void => {
+    overlaysSuppressed = false;
     currentCollisionDebug = enabled;
     postWorkerMsg({ type: 'SET_COLLISION_DEBUG', enabled }) ||
       mainThreadCore?.setCollisionDebug(enabled);
@@ -1973,6 +2017,7 @@ export async function bootstrapEngine(
   };
 
   const setNavDebugFn = (config: boolean | NavDebugLayerOptions): void => {
+    overlaysSuppressed = false;
     currentNavDebug = typeof config === 'boolean' ? config : { ...config };
     if (
       !postWorkerMsg(
@@ -1993,6 +2038,7 @@ export async function bootstrapEngine(
   };
 
   const setDebugDrawFn = (enabled: boolean, categoryMask?: number): void => {
+    overlaysSuppressed = false;
     currentDebugDraw = {
       enabled,
       ...(categoryMask !== undefined
@@ -2093,14 +2139,9 @@ export async function bootstrapEngine(
   const setOverlaysVisibleFn = (opts: RendererOverlaysVisibility): void => {
     if (opts.hud !== undefined) currentHudEnabled = opts.hud;
     if (opts.debug === false) {
-      currentCollisionDebug = false;
-      currentNavDebug = false;
-      currentDebugDraw = {
-        enabled: false,
-        ...(currentDebugDraw.categoryMask !== undefined
-          ? { categoryMask: currentDebugDraw.categoryMask }
-          : {}),
-      };
+      overlaysSuppressed = true;
+    } else if (opts.debug === true) {
+      overlaysSuppressed = false;
     }
     postWorkerMsg({
       type: 'SET_OVERLAYS_VISIBLE',
@@ -2109,6 +2150,59 @@ export async function bootstrapEngine(
     }) || mainThreadCore?.setOverlaysVisible(opts);
     inspectorController?.notify();
   };
+
+  const resumeAudioFn = async (): Promise<void> => {
+    if (disposed) return;
+    await audioHost?.resume();
+    syncAudioSuspendedToRuntime();
+  };
+
+  const readAudioTelemetryFn = async (
+    voiceId = 0,
+  ): Promise<EngineInspectorAudioTelemetry> => {
+    const telemetry = audioHost ? audioHost.readTelemetry() : null;
+    const contextState = audioHost?.context?.state ?? 'unavailable';
+    const slabStats = audioHost?.uploader?.getSlabStats?.() ?? null;
+    const voiceOcclusion = await Promise.resolve(stateProbe.voiceOcclusion(voiceId));
+    return {
+      available: audioHost !== null,
+      contextState,
+      telemetry,
+      slabStats,
+      voiceId: voiceId >>> 0,
+      voiceOcclusion,
+    };
+  };
+
+  const flushGpuWorkFn = (): Promise<void> =>
+    mainThreadCore
+      ? mainThreadCore.flushGpuWork()
+      : postWorkerRpc<void>((requestId) => ({ type: 'FLUSH_GPU_WORK', requestId }));
+
+  const setCameraProjectionFn = (
+    mode: CameraProjectionMode,
+    projOpts?: CameraProjectionOptions,
+  ): void => {
+    postWorkerMsg({
+      type: 'SET_CAMERA_PROJECTION',
+      mode,
+      ...(projOpts !== undefined ? { options: projOpts } : {}),
+    }) || mainThreadCore?.setCameraProjection(mode, projOpts);
+    inspectorController?.notify();
+  };
+
+  const setVisualDebugModeFn = (
+    mode: VisualDebugMode | null,
+    debugOpts?: VisualDebugOptions,
+  ): Promise<VisualProofCapabilityResult> =>
+    mainThreadCore
+      ? mainThreadCore.setVisualDebugMode(mode, debugOpts)
+      : postWorkerRpc<VisualProofCapabilityResult>((requestId) => ({
+          type: 'SET_VISUAL_DEBUG_MODE',
+          requestId,
+          mode,
+          ...(debugOpts !== undefined ? { options: debugOpts } : {}),
+        }));
 
   if (inspectorEnabled) {
     const { EngineInspectorController } = await import('./inspector');
@@ -2122,9 +2216,21 @@ export async function bootstrapEngine(
       isHudEnabled: () =>
         mainThreadCore ? mainThreadCore.isHudEnabled() : currentHudEnabled,
       getDebugState: (): EngineInspectorDebugState => ({
-        collisionDebug: currentCollisionDebug,
-        navDebug: currentNavDebug,
-        debugDraw: currentDebugDraw,
+        collisionDebug: overlaysSuppressed ? false : currentCollisionDebug,
+        navDebug: overlaysSuppressed
+          ? false
+          : typeof currentNavDebug === 'boolean'
+            ? currentNavDebug
+            : { ...currentNavDebug },
+        debugDraw: overlaysSuppressed
+          ? {
+              enabled: false,
+              ...(currentDebugDraw.categoryMask !== undefined
+                ? { categoryMask: currentDebugDraw.categoryMask }
+                : {}),
+            }
+          : currentDebugDraw,
+        overlaysSuppressed,
       }),
       requestMetrics: requestMetricsFn,
       requestNavSnapshot: requestNavSnapshotFn,
@@ -2143,6 +2249,14 @@ export async function bootstrapEngine(
       setOverlaysVisible: setOverlaysVisibleFn,
       projectWorldAabb: projectWorldAabbFn,
       executeInspectQuery: executeInspectQueryFn,
+      sendGameCommand: sendGameCommandFn,
+      callGameRpc: callGameRpcFn,
+      audioTelemetry: readAudioTelemetryFn,
+      resumeAudio: resumeAudioFn,
+      flushGpuWork: flushGpuWorkFn,
+      entityPoses: stateProbe.entityPoses,
+      setCameraProjection: setCameraProjectionFn,
+      setVisualDebugMode: setVisualDebugModeFn,
     });
   }
 
@@ -2201,9 +2315,7 @@ export async function bootstrapEngine(
       );
     },
     async resumeAudio(): Promise<void> {
-      if (disposed) return;
-      await audioHost?.resume();
-      syncAudioSuspendedToRuntime();
+      await resumeAudioFn();
     },
     setPaused: setPausedFn,
     toggleHud(): void {

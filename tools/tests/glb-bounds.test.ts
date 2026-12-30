@@ -217,6 +217,7 @@ describe('extractGlbBoundsZeroDep & asset-cooker --json envelope', () => {
     const errEnv = JSON.parse(errProc.stdout);
     expect(errEnv.ok).toBe(false);
     expect(errEnv.diagnostics[0]?.severity).toBe('error');
+    expect(errEnv.diagnostics[0]?.path).toBe('/');
     assertKeysSortedDeep(errEnv);
   });
 });

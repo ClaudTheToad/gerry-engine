@@ -1,9 +1,12 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  AUDIO_BUS_COUNT,
   AUDIO_PACKET_BYTE_OFFSETS,
+  AUDIO_PARAM_BUS_LPF_HZ_BASE,
   AudioBusId,
   AudioOpcode,
   GAME_NONE_ENTITY,
@@ -17,9 +20,14 @@ import {
   supportsWasmRelaxedSimd,
 } from '@gerry-engine/abi';
 import {
+  AUDIO_QUANTUM_FRAMES_CONST,
   type AudioCommandTransport,
   type AudioTelemetrySnapshot,
+  EngineAudioWorkletKernel,
+  SabSpscAudioTransport,
+  compileAudioDspModule,
   createEmptyAudioTelemetry,
+  resolveDefaultAudioWasmUrl,
 } from '@gerry-engine/audio-host';
 import {
   KeybindRegistry,
@@ -45,6 +53,10 @@ import { hasGscnbMagic, isGscnbUrl, unpackGameplaySceneBundle } from './scene-bu
 import { createSpatialOracle } from './spatial-oracle';
 import type {
   ActionId,
+  AudioProofMetrics,
+  AudioProofOptions,
+  AudioProofReport,
+  AudioProofTelemetry,
   BusName,
   Entity,
   GameDefinition,
@@ -73,8 +85,15 @@ export {
 } from './replay';
 export { createSpatialOracle } from './spatial-oracle';
 export { GerrySdkError } from './diagnostics';
+export type {
+  AudioProofMetrics,
+  AudioProofOptions,
+  AudioProofReport,
+  AudioProofTelemetry,
+} from './types';
 
 const FIXED_STEP_DT = 1 / 60;
+const AUDIO_SAMPLE_RATE_HZ = 48_000;
 
 function mapAudioBusIdToName(busId: number): BusName | 'master' {
   switch (busId & 0x07) {
@@ -106,6 +125,11 @@ export class RecordingAudioTransport implements AudioCommandTransport {
   private currentTick = 0;
   private dropped = 0;
   private totalPackets = 0;
+  private readonly forwardTransport: AudioCommandTransport | null;
+
+  public constructor(forwardTransport: AudioCommandTransport | null = null) {
+    this.forwardTransport = forwardTransport;
+  }
 
   public setTick(tick: number): void {
     this.currentTick = tick | 0;
@@ -157,10 +181,19 @@ export class RecordingAudioTransport implements AudioCommandTransport {
         gain,
       });
     } else if (opcode === AudioOpcode.SetParam) {
-      const paramId = dv.getUint32(byteOff + AUDIO_PACKET_BYTE_OFFSETS.payload, true);
+      const paramId = dv.getUint16(byteOff + AUDIO_PACKET_BYTE_OFFSETS.payload, true);
+      const valueF32 = dv.getFloat32(byteOff + AUDIO_PACKET_BYTE_OFFSETS.paramValueF32, true);
+      const smoothMs = dv.getFloat32(byteOff + AUDIO_PACKET_BYTE_OFFSETS.paramSmoothMs, true);
+      const isBusLpf =
+        paramId >= AUDIO_PARAM_BUS_LPF_HZ_BASE &&
+        paramId < AUDIO_PARAM_BUS_LPF_HZ_BASE + AUDIO_BUS_COUNT;
       this.events.push({
-        kind: paramId >= 100 && paramId < 110 ? 'busLpf' : 'reverb',
+        kind: isBusLpf ? 'busLpf' : 'reverb',
         tick: this.currentTick,
+        ...(isBusLpf ? { bus: mapAudioBusIdToName(paramId - AUDIO_PARAM_BUS_LPF_HZ_BASE) } : {}),
+        paramId,
+        valueF32,
+        smoothMs,
       });
     }
     this.totalPackets += 1;
@@ -173,6 +206,7 @@ export class RecordingAudioTransport implements AudioCommandTransport {
       32,
     );
     this.decodePacket(dv, 0);
+    this.forwardTransport?.enqueuePacketWords(packetWords8, wordOffset);
     return true;
   }
 
@@ -193,22 +227,37 @@ export class RecordingAudioTransport implements AudioCommandTransport {
       this.decodePacket(dv, off);
       processed += 1;
     }
+    if (processed > 0) {
+      this.forwardTransport?.enqueueBatchFromWasmMemory(
+        wasmMemoryBuffer,
+        outboxByteOffset,
+        processed,
+      );
+    }
     return processed;
   }
 
   public flush(simTick = 0): number {
     this.currentTick = simTick | 0;
+    this.forwardTransport?.flush(simTick);
     return this.totalPackets;
   }
 
   public readTelemetry(out?: AudioTelemetrySnapshot): AudioTelemetrySnapshot {
+    if (this.forwardTransport) {
+      const target = this.forwardTransport.readTelemetry(out);
+      if (this.dropped > 0) {
+        target.droppedPackets += this.dropped;
+      }
+      return target;
+    }
     const target: AudioTelemetrySnapshot = out ?? createEmptyAudioTelemetry();
     target.droppedPackets = this.dropped;
     return target;
   }
 
   public dispose(): void {
-    // Nothing to release in headless recording transport
+    this.forwardTransport?.dispose?.();
   }
 }
 
@@ -372,6 +421,102 @@ function resolveWasmBytes(opts: {
   throw new Error(
     `Could not locate Gerry sim Wasm binary for dim=${opts.dim} (looked for ${candidates.join(', ')} in ${searchDirs.join(', ') || 'no candidate directories'}). Pass opts.wasmBytes or opts.wasmDir.`,
   );
+}
+
+function resolveAudioDspWasmBytes(opts: {
+  readonly wasmDir?: string;
+  readonly rootDir: string;
+}): Uint8Array {
+  const searchDirs = collectWasmSearchDirs({ wasmDir: opts.wasmDir, rootDir: opts.rootDir });
+  const candidatePaths: string[] = [];
+  for (const dir of searchDirs) {
+    candidatePaths.push(path.join(dir, 'gerry_audio_dsp.wasm'));
+  }
+  try {
+    const defaultUrl = resolveDefaultAudioWasmUrl('full');
+    if (defaultUrl.startsWith('file://')) {
+      candidatePaths.push(fileURLToPath(defaultUrl));
+    }
+  } catch {
+    // ignore non-file URL
+  }
+  try {
+    const req = createRequire(import.meta.url);
+    candidatePaths.push(req.resolve('@gerry-engine/audio-host/wasm/gerry_audio_dsp.wasm'));
+  } catch {
+    // ignore when package export is not installed
+  }
+
+  for (const fullPath of candidatePaths) {
+    if (existsSync(fullPath)) {
+      return new Uint8Array(readFileSync(fullPath));
+    }
+  }
+
+  throw new Error(
+    `Could not locate gerry_audio_dsp.wasm (looked in ${candidatePaths.join(', ') || 'no candidate paths'}). Pass opts.wasmDir.`,
+  );
+}
+
+function floatToPcm16(sample: number): number {
+  if (!Number.isFinite(sample)) return 0;
+  const clamped = sample < -1 ? -1 : sample > 1 ? 1 : sample;
+  return clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+}
+
+function encodeStereoPcm16WavBase64(
+  chunks: readonly Int16Array[],
+  totalFrames: number,
+  sampleRateHz: number,
+): string {
+  const numChannels = 2;
+  const bitsPerSample = 16;
+  const blockAlign = numChannels * (bitsPerSample >> 3);
+  const byteRate = sampleRateHz * blockAlign;
+  const dataBytes = totalFrames * blockAlign;
+  const wavBytes = new Uint8Array(44 + dataBytes);
+  const dv = new DataView(wavBytes.buffer);
+
+  // RIFF chunk descriptor
+  wavBytes[0] = 0x52; // R
+  wavBytes[1] = 0x49; // I
+  wavBytes[2] = 0x46; // F
+  wavBytes[3] = 0x46; // F
+  dv.setUint32(4, 36 + dataBytes, true);
+  wavBytes[8] = 0x57; // W
+  wavBytes[9] = 0x41; // A
+  wavBytes[10] = 0x56; // V
+  wavBytes[11] = 0x45; // E
+
+  // fmt sub-chunk
+  wavBytes[12] = 0x66; // f
+  wavBytes[13] = 0x6d; // m
+  wavBytes[14] = 0x74; // t
+  wavBytes[15] = 0x20; // ' '
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true); // PCM
+  dv.setUint16(22, numChannels, true);
+  dv.setUint32(24, sampleRateHz, true);
+  dv.setUint32(28, byteRate, true);
+  dv.setUint16(32, blockAlign, true);
+  dv.setUint16(34, bitsPerSample, true);
+
+  // data sub-chunk
+  wavBytes[36] = 0x64; // d
+  wavBytes[37] = 0x61; // a
+  wavBytes[38] = 0x74; // t
+  wavBytes[39] = 0x61; // a
+  dv.setUint32(40, dataBytes, true);
+
+  let byteOffset = 44;
+  for (let c = 0; c < chunks.length; c++) {
+    const chunk = chunks[c]!;
+    const chunkBytes = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    wavBytes.set(chunkBytes, byteOffset);
+    byteOffset += chunkBytes.byteLength;
+  }
+
+  return Buffer.from(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength).toString('base64');
 }
 
 function resolveConfinedAssetPath(rootDir: string, ref: string, baseSceneDir?: string): string {
@@ -549,8 +694,29 @@ export async function createHeadlessGame<M extends GameManifest = GameManifest>(
   const abiVersion =
     typeof sim.sim_abi_version === 'function' ? sim.sim_abi_version() : GERRY_ABI_VERSION;
 
+  const audioDspEnabled = Boolean(opts.audioDsp);
+  const capturePcmChunks = audioDspEnabled && opts.recordAudioPcm !== false;
+  let sabAudioTransport: SabSpscAudioTransport | null = null;
+  let dspKernel: EngineAudioWorkletKernel | null = null;
+  let dspOutL: Float32Array | null = null;
+  let dspOutR: Float32Array | null = null;
+
+  if (audioDspEnabled) {
+    const dspBytes = resolveAudioDspWasmBytes({ wasmDir: opts.wasmDir, rootDir });
+    const dspModule = await compileAudioDspModule(dspBytes);
+    sabAudioTransport = new SabSpscAudioTransport();
+    dspKernel = new EngineAudioWorkletKernel();
+    dspKernel.initFromModule(
+      dspModule,
+      AUDIO_SAMPLE_RATE_HZ,
+      sabAudioTransport.sharedRingBuffer,
+    );
+    dspOutL = new Float32Array(AUDIO_QUANTUM_FRAMES_CONST);
+    dspOutR = new Float32Array(AUDIO_QUANTUM_FRAMES_CONST);
+  }
+
   const inputTransport = new LocalBufferInputTransport();
-  const audioTransport = new RecordingAudioTransport();
+  const audioTransport = new RecordingAudioTransport(sabAudioTransport);
   const keybinds = new KeybindRegistry();
   const resolvedTables = resolveManifestTables(effectiveManifest, keybinds);
 
@@ -646,7 +812,7 @@ export async function createHeadlessGame<M extends GameManifest = GameManifest>(
     quality,
     seed,
     tour: false,
-    audioSampleRateHz: 48_000,
+    audioSampleRateHz: AUDIO_SAMPLE_RATE_HZ,
     sceneUrl: resolvedSceneUrl,
     sceneGcolBytes: gcolBytes,
     sceneData,
@@ -714,8 +880,8 @@ export async function createHeadlessGame<M extends GameManifest = GameManifest>(
         sim.sim_audio_outbox_ptr(),
         outbox0,
       );
-      audioTransport.flush(0);
     }
+    audioTransport.flush(0);
     bundle.host.onAfterFrame?.(0, 0, hostCtx);
   } catch (err) {
     wrapDomGlobalError(err, 'init', diagState);
@@ -730,6 +896,67 @@ export async function createHeadlessGame<M extends GameManifest = GameManifest>(
   let activeInputFrame: HeadlessInputFrame = {};
   let pendingCommands: GerryReplayCommandEntry[] = [];
   let timestampUs = 0;
+
+  // Audio DSP headless accumulator state (only active when `audioDsp: true`)
+  let pendingDspSamples = 0;
+  let dspPeakL = 0;
+  let dspPeakR = 0;
+  let dspSumSqL = 0;
+  let dspSumSqR = 0;
+  let dspStereoDiffEnergy = 0;
+  let dspClippedSamples = 0;
+  let dspNonFiniteSamples = 0;
+  let dspTotalFrames = 0;
+  const dspPcmChunks: Int16Array[] = [];
+
+  const advanceAudioDsp = (dtSeconds: number): void => {
+    if (!dspKernel || !dspOutL || !dspOutR) return;
+    const dt = Number.isFinite(dtSeconds) && dtSeconds > 0 ? dtSeconds : 0;
+    pendingDspSamples += dt * AUDIO_SAMPLE_RATE_HZ;
+    while (pendingDspSamples >= AUDIO_QUANTUM_FRAMES_CONST - 1e-6) {
+      pendingDspSamples -= AUDIO_QUANTUM_FRAMES_CONST;
+      if (pendingDspSamples < 0) pendingDspSamples = 0;
+      dspKernel.processQuantum(dspOutL, dspOutR, 50);
+
+      let chunk: Int16Array | null = null;
+      if (capturePcmChunks) {
+        chunk = new Int16Array(AUDIO_QUANTUM_FRAMES_CONST * 2);
+      }
+
+      for (let i = 0; i < AUDIO_QUANTUM_FRAMES_CONST; i++) {
+        const l = dspOutL[i]!;
+        const r = dspOutR[i]!;
+        const lFinite = Number.isFinite(l);
+        const rFinite = Number.isFinite(r);
+        if (!lFinite) dspNonFiniteSamples += 1;
+        if (!rFinite) dspNonFiniteSamples += 1;
+
+        const cleanL = lFinite ? l : 0;
+        const cleanR = rFinite ? r : 0;
+        const absL = cleanL < 0 ? -cleanL : cleanL;
+        const absR = cleanR < 0 ? -cleanR : cleanR;
+        if (absL > dspPeakL) dspPeakL = absL;
+        if (absR > dspPeakR) dspPeakR = absR;
+        if (absL > 1.0) dspClippedSamples += 1;
+        if (absR > 1.0) dspClippedSamples += 1;
+
+        dspSumSqL += cleanL * cleanL;
+        dspSumSqR += cleanR * cleanR;
+        const diff = cleanL - cleanR;
+        dspStereoDiffEnergy += diff * diff;
+        dspTotalFrames += 1;
+
+        if (chunk !== null) {
+          chunk[i * 2] = floatToPcm16(cleanL);
+          chunk[i * 2 + 1] = floatToPcm16(cleanR);
+        }
+      }
+
+      if (chunk !== null) {
+        dspPcmChunks.push(chunk);
+      }
+    }
+  };
 
   const resolveActionIdByName = (name: string): number | undefined => {
     const manifestId = resolvedTables.actionIds[name] as number | undefined;
@@ -846,10 +1073,13 @@ export async function createHeadlessGame<M extends GameManifest = GameManifest>(
           sim.sim_audio_outbox_ptr(),
           outboxLen,
         );
-        audioTransport.flush(sim.sim_tick_count());
       }
       bundle.host.onAfterFixedTick?.(dtSeconds, 0, hostCtx);
       bundle.host.onAfterFrame?.(dtSeconds, 1, hostCtx);
+      audioTransport.flush(sim.sim_tick_count());
+      if (audioDspEnabled) {
+        advanceAudioDsp(dtSeconds);
+      }
     } catch (err) {
       wrapDomGlobalError(err, 'step', diagState);
     }
@@ -980,8 +1210,69 @@ export async function createHeadlessGame<M extends GameManifest = GameManifest>(
     stepTicks: (ticks) => step(ticks, FIXED_STEP_DT),
   });
 
+  const audioProof = (proofOpts?: AudioProofOptions): AudioProofReport => {
+    if (!audioDspEnabled) {
+      return {
+        enabled: false,
+        telemetry: {
+          activeVoices: 0,
+          underruns: 0,
+          droppedPackets: 0,
+          peakL: 0,
+          peakR: 0,
+        },
+        metrics: {
+          peakL: 0,
+          peakR: 0,
+          rmsL: 0,
+          rmsR: 0,
+          stereoDiffEnergy: 0,
+          clippedSamples: 0,
+          nonFiniteSamples: 0,
+          totalFrames: 0,
+        },
+      };
+    }
+
+    const snap = audioTransport.readTelemetry();
+    const telemetry: AudioProofTelemetry = {
+      activeVoices: snap.activeVoices,
+      underruns: snap.underrunCount,
+      droppedPackets: snap.droppedPackets,
+      peakL: snap.peakL,
+      peakR: snap.peakR,
+    };
+    const metrics: AudioProofMetrics = {
+      peakL: dspPeakL,
+      peakR: dspPeakR,
+      rmsL: dspTotalFrames > 0 ? Math.sqrt(dspSumSqL / dspTotalFrames) : 0,
+      rmsR: dspTotalFrames > 0 ? Math.sqrt(dspSumSqR / dspTotalFrames) : 0,
+      stereoDiffEnergy: dspStereoDiffEnergy,
+      clippedSamples: dspClippedSamples,
+      nonFiniteSamples: dspNonFiniteSamples,
+      totalFrames: dspTotalFrames,
+    };
+
+    if (proofOpts?.captureWav && capturePcmChunks) {
+      return {
+        enabled: true,
+        telemetry,
+        metrics,
+        wavBase64: encodeStereoPcm16WavBase64(dspPcmChunks, dspTotalFrames, AUDIO_SAMPLE_RATE_HZ),
+      };
+    }
+
+    return {
+      enabled: true,
+      telemetry,
+      metrics,
+    };
+  };
+
   const dispose = async (): Promise<void> => {
     await bundle.host.dispose?.();
+    dspKernel?.handleControlMessage({ type: 'SHUTDOWN' });
+    dspPcmChunks.length = 0;
     audioTransport.dispose();
   };
 
@@ -1002,6 +1293,7 @@ export async function createHeadlessGame<M extends GameManifest = GameManifest>(
     exportTrace,
     stateHash,
     snapshot,
+    audioProof,
     oracle: () => oracleInstance,
     dispose,
   };

@@ -19,6 +19,20 @@ import type { QualityPreset } from './types.js';
 export const BLUE_NOISE_LUT_SIZE = 64 as const;
 export const BLUE_NOISE_LUT_BYTES = BLUE_NOISE_LUT_SIZE * BLUE_NOISE_LUT_SIZE * 4; // 16 KiB RGBA8
 
+export interface PostPipelineCapabilities {
+  readonly quality: QualityPreset;
+  readonly isWebGPU: boolean;
+  readonly hasNormalPrePass: boolean;
+  readonly isGtaoEnabled: boolean;
+  readonly isBloomEnabled: boolean;
+  readonly isFxaaEnabled: boolean;
+}
+
+export interface GbufferIsolationCapability {
+  readonly supported: boolean;
+  readonly reason?: string;
+}
+
 export interface PostPipelineConfig {
   readonly quality?: QualityPreset;
   readonly isWebGPU?: boolean;
@@ -274,6 +288,57 @@ export class EnginePostPipeline {
 
   public get fxaaRenderTarget(): THREE.RenderTarget | null {
     return this.fxaaInputRtt?.renderTarget ?? null;
+  }
+
+  public getCapabilities(): PostPipelineCapabilities {
+    return {
+      quality: this.quality,
+      isWebGPU: this.webgpuBackend,
+      hasNormalPrePass: this.gtaoNormalPrepass,
+      isGtaoEnabled: this.aoNode !== null,
+      isBloomEnabled: this.bloomNode !== null,
+      isFxaaEnabled: this.fxaaEnabled,
+    };
+  }
+
+  public getGbufferIsolationCapability(
+    subMode:
+      | 'albedo'
+      | 'normal-view'
+      | 'depth-linear'
+      | 'ao'
+      | 'roughness-metalness'
+      | 'cluster-lights',
+  ): GbufferIsolationCapability {
+    if (subMode === 'normal-view' || subMode === 'ao') {
+      if (!this.webgpuBackend) {
+        return {
+          supported: false,
+          reason: `MRT normalView unavailable on tier ${this.quality} (webgl2 backend)`,
+        };
+      }
+      if (this.quality !== 'high-60hz' || !this.gtaoNormalPrepass || !this.aoNode) {
+        return {
+          supported: false,
+          reason: `MRT normalView unavailable on tier ${this.quality} (requires high-60hz with GTAO enabled)`,
+        };
+      }
+    }
+    return { supported: true };
+  }
+
+  public getDebugPassNodes(): {
+    readonly scenePass: PassNode;
+    readonly aoPrePassNode: PassNode | null;
+    readonly aoNode: GTAONode | null;
+    readonly aoBlurNode: BilateralBlurNode | null;
+  } {
+    return {
+      scenePass: this.scenePass,
+      aoPrePassNode: this.aoPrePassNode,
+      aoNode: this.aoNode,
+      aoBlurNode: this.aoBlurNode,
+    };
   }
 
   /** Estimates resident GPU VRAM allocated for half-res GTAO, bilateral blur RTs, prepass, and blue-noise LUT. */

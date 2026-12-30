@@ -186,6 +186,8 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             skipDefaultStaticArchitectureMesh: msg.skipDefaultStaticArchitectureMesh,
             enableIndirectCulling: msg.enableIndirectCulling,
             indirectCullingMinInstances: msg.indirectCullingMinInstances,
+            visualProofMode: msg.visualProofMode,
+            visualProofOptions: msg.visualProofOptions,
             gameHost,
             uploadSounds: (requests) => soundUploader.uploadSounds(requests),
             onUiStateSnapshot: (slots) => {
@@ -526,6 +528,49 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
           break;
         }
 
+        case 'SET_CAMERA_PROJECTION':
+          core?.setCameraProjection(msg.mode, msg.options);
+          break;
+
+        case 'FLUSH_GPU_WORK': {
+          if (enqueuedGeneration !== sessionGeneration) return;
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Engine worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          await core.flushGpuWork();
+          if (enqueuedGeneration !== sessionGeneration) return;
+          workerSelf.postMessage({
+            type: 'GPU_WORK_FLUSHED',
+            requestId: msg.requestId,
+          });
+          break;
+        }
+
+        case 'SET_VISUAL_DEBUG_MODE': {
+          if (enqueuedGeneration !== sessionGeneration) return;
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Engine worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          const result = await core.setVisualDebugMode(msg.mode, msg.options);
+          if (enqueuedGeneration !== sessionGeneration) return;
+          workerSelf.postMessage({
+            type: 'VISUAL_DEBUG_MODE_RESULT',
+            requestId: msg.requestId,
+            result,
+          });
+          break;
+        }
+
         case 'DISPOSE': {
           soundUploader.abortAll();
           if (core) {
@@ -534,6 +579,19 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
           }
           workerSelf.postMessage({ type: 'DISPOSED' });
           break;
+        }
+
+        case 'SOUNDS_UPLOADED':
+          // Handled synchronously via soundUploader.handleMessage(msg) in onmessage.
+          break;
+
+        default: {
+          const exhaustive: never = msg;
+          throw new Error(
+            `Unhandled engine worker incoming message: ${String(
+              (exhaustive as { type?: unknown })?.type ?? exhaustive,
+            )}`,
+          );
         }
       }
     } catch (err) {
@@ -548,7 +606,9 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
         msg.type === 'REQUEST_WORLD_STATE_HASH' ||
         msg.type === 'STEP_TICKS' ||
         msg.type === 'INSPECT_SIM_QUERY' ||
-        msg.type === 'PROJECT_WORLD_AABB'
+        msg.type === 'PROJECT_WORLD_AABB' ||
+        msg.type === 'FLUSH_GPU_WORK' ||
+        msg.type === 'SET_VISUAL_DEBUG_MODE'
           ? msg.requestId
           : undefined;
       workerSelf.postMessage(

@@ -74,6 +74,10 @@ describe('Gerry v0.5.0 Anti-Bloat Agent Context & gen-agent-context.mjs', () => 
     expect(errorsDoc).toContain('GE_SCENE_');
     expect(errorsDoc).toContain('GE_INSPECT_');
     expect(errorsDoc).toContain('GE_SIM_');
+    expect(errorsDoc).toContain('GE_SIM_SPATIAL');
+    expect(errorsDoc).toContain('GE_COOK_ERROR');
+    expect(errorsDoc).toContain('GE_ORACLE_SPAWN_IN_SOLID');
+    expect(errorsDoc).not.toContain('`GE_DOCTOR_`');
   });
 
   it('detects context drift and ceiling violations in --check mode and repairs drift with --write', () => {
@@ -87,17 +91,23 @@ describe('Gerry v0.5.0 Anti-Bloat Agent Context & gen-agent-context.mjs', () => 
     cpSync(resolve(REPO_ROOT, 'packages/cli/src'), join(root, 'packages/cli/src'), {
       recursive: true,
     });
+    cpSync(
+      resolve(REPO_ROOT, 'packages/cli/schemas/gerry-error-graph.v1.json'),
+      join(root, 'packages/cli/schemas/gerry-error-graph.v1.json'),
+    );
     cpSync(resolve(REPO_ROOT, 'packages/gameplay/llms.txt'), join(root, 'packages/gameplay/llms.txt'));
     cpSync(resolve(REPO_ROOT, 'packages/cli/llms.txt'), join(root, 'packages/cli/llms.txt'));
 
     const baseline = runGenAgentContext({ repoRoot: root, check: true });
     expect(baseline.ok).toBe(true);
 
-    // 1. Corrupt generated doc -> --check fails -> --write repairs
+    // 1. Corrupt generated doc & error graph -> --check fails -> --write repairs both
     writeFileSync(join(root, 'docs/agent/api-cheatsheet.md'), '# stale\n', 'utf8');
+    writeFileSync(join(root, 'packages/cli/schemas/gerry-error-graph.v1.json'), '{}\n', 'utf8');
     const drifted = runGenAgentContext({ repoRoot: root, check: true });
     expect(drifted.ok).toBe(false);
     expect(drifted.errors.some((e) => e.includes('api-cheatsheet.md'))).toBe(true);
+    expect(drifted.errors.some((e) => e.includes('gerry-error-graph.v1.json'))).toBe(true);
 
     const repaired = runGenAgentContext({ repoRoot: root, check: false });
     expect(repaired.ok).toBe(true);
@@ -205,8 +215,8 @@ describe('Gerry v0.5.0 Unified Contributor Preflight (scripts/preflight.mjs)', (
   });
 });
 
-describe('Gerry v0.5.0 5-Task Empirical Agent Eval Harness (scripts/eval/run-agent-eval.mjs)', () => {
-  it('lists 5 canonical tasks and target thresholds cleanly in --list --json', () => {
+describe('Gerry v0.6.0 10-Task Empirical Agent Eval Harness (scripts/eval/run-agent-eval.mjs)', () => {
+  it('lists 10 canonical tasks and target thresholds cleanly in --list --json', () => {
     const proc = spawnSync(
       process.execPath,
       ['scripts/eval/run-agent-eval.mjs', '--list', '--json'],
@@ -217,7 +227,7 @@ describe('Gerry v0.5.0 5-Task Empirical Agent Eval Harness (scripts/eval/run-age
     expect(parsed.schemaVersion).toBe(1);
     expect(parsed.command).toBe('eval');
     expect(parsed.ok).toBe(true);
-    expect(parsed.summary.taskCount).toBe(5);
+    expect(parsed.summary.taskCount).toBe(10);
     expect(parsed.summary.tasks.map((t: { id: string }) => t.id)).toEqual(
       EVAL_TASKS.map((t) => t.id),
     );
@@ -225,7 +235,7 @@ describe('Gerry v0.5.0 5-Task Empirical Agent Eval Harness (scripts/eval/run-age
     expect(proc.stdout.includes('durationMs')).toBe(false);
   });
 
-  it('passes all 5 reference tasks and catches all 5 negative & collateral fixtures in --self-test --json', () => {
+  it('passes all 10 reference tasks and catches all 10 negative, collateral & counterfactual fixtures in --self-test --json', () => {
     expect(existsSync(resolve(REPO_ROOT, 'packages/abi/wasm/gerry_sim_simd128.wasm'))).toBe(true);
     const proc = spawnSync(
       process.execPath,
@@ -235,8 +245,10 @@ describe('Gerry v0.5.0 5-Task Empirical Agent Eval Harness (scripts/eval/run-age
     expect(proc.status).toBe(0);
     const parsed = JSON.parse(proc.stdout);
     expect(parsed.ok).toBe(true);
-    expect(parsed.summary.passedReferenceCount).toBe(5);
-    expect(parsed.summary.rejectedNegativeCount).toBe(5);
+    expect(parsed.summary.passedReferenceCount).toBe(10);
+    expect(parsed.summary.rejectedNegativeCount).toBe(10);
     expect(parsed.summary.collateralGuardVerified).toBe(true);
+    expect(parsed.summary.counterfactualPass).toBe(true);
+    expect(parsed.summary.counterfactualPassCount).toBe(5);
   }, 60_000);
 });

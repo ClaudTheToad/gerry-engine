@@ -1,0 +1,35 @@
+{
+  "schema": "gerry.eval-holdout/1",
+  "tasks": {
+    "T6": {
+      "probeOffset": [0.75, 0, -0.75],
+      "scaleCheckEpsilon": 0.0001,
+      "seed": 606,
+      "settleTicks": 24
+    },
+    "T7": {
+      "minRms": 0.0001,
+      "minStereoDiffEnergy": 0.0001,
+      "minTotalFrames": 19200,
+      "seed": 707,
+      "stepTicks": 24
+    },
+    "T8": {
+      "doorStepTicks": 30,
+      "orthoHalfHeight": 12,
+      "overrideCameraPos": [0, 22, 25],
+      "overrideCameraTarget": [0, 2, 25],
+      "seed": 808
+    },
+    "T9": {
+      "navPair": [-6, 4, 6, -4],
+      "seed": 909,
+      "stepTicks": 10
+    },
+    "T10": {
+      "driftContextRel": "docs/agent/api-cheatsheet.md",
+      "driftCookerRel": "packages/cli/cooker/cli.mjs",
+      "driftMarker": "\n/* holdout-delta-drift */\n"
+    }
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "gerry-engine": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/session-truth.mjs",
+        "timeout": 15
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|write_to_file|multi_replace_file_content|Edit|Write|MultiEdit|run_command|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/pre-tool-guard.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|write_to_file|multi_replace_file_content|Edit|Write|MultiEdit|run_command|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/post-tool-log.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/stop-preflight-gate.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}

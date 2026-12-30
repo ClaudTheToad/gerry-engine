@@ -12,6 +12,7 @@ import {
   PHYSICS_QUERY_MAGIC,
   PHYSICS_QUERY_REQ_CAP,
   PHYSICS_QUERY_REQUEST_BYTE_OFFSETS,
+  PHYSICS_QUERY_REQUEST_BYTES,
   PQ_FLAG_SOLID,
   PQ_HIT_DYNAMIC,
   PQ_HIT_STARTED_INSIDE,
@@ -363,7 +364,10 @@ export function createSpatialOracle(deps: SpatialOracleDeps): SpatialOracle {
           ent.collisionGroupMembership === 0xffff && ent.collisionGroupFilter === 0xffff
             ? 0
             : packCollisionGroups(ent.collisionGroupMembership, ent.collisionGroupFilter);
-        const reqPtr = bufPtr + PHYSICS_QUERY_BUFFER_BYTE_OFFSETS.requests + r * 64;
+        const reqPtr =
+          bufPtr +
+          PHYSICS_QUERY_BUFFER_BYTE_OFFSETS.requests +
+          r * PHYSICS_QUERY_REQUEST_BYTES;
         dv.setUint8(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.kind, PhysicsQueryKind.SphereOverlap);
         dv.setUint8(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.flags, PQ_FLAG_SOLID);
         dv.setUint16(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.maxHits, maxHitsPerEntity, true);

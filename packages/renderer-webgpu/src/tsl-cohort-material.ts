@@ -81,6 +81,7 @@ export interface CohortShellHandle {
   readonly uFirstInstance: UniformNode<number>;
   readonly uAnimFirst: UniformNode<number> | null;
   readonly uVisibleBase: UniformNode<number> | null;
+  readonly uDebugViewMode: UniformNode<number> | null;
   readonly isVatAnimated: boolean;
   readonly isIndirectEnabled: boolean;
 }
@@ -278,7 +279,7 @@ export function createDualTierAnimStorageResources(
  * transformation, Mikkelsen/TBN `normalMap` perturbation, and CSM shadow depth passes all work seamlessly).
  */
 export function createCohortNodeMaterial(
-  spec: PbrMaterialSpec,
+  spec: PbrMaterialSpec & { readonly visualProofMode?: boolean },
   storageRes: DualTierStorageResources,
   animStorageRes?: DualTierAnimStorageResources | null,
   clusteredLighting?: ClusteredLightingSystem | null,
@@ -288,6 +289,7 @@ export function createCohortNodeMaterial(
   uFirstInstance: UniformNode<number>;
   uAnimFirst: UniformNode<number> | null;
   uVisibleBase: UniformNode<number> | null;
+  uDebugViewMode: UniformNode<number> | null;
 } {
   const uFirstInstance = uniform(0, 'uint') as unknown as UniformNode<number>;
   const hasVat = Boolean(spec.vat && animStorageRes);
@@ -296,6 +298,11 @@ export function createCohortNodeMaterial(
   const uVisibleBase = indirectEnabled
     ? (uniform(0, 'uint') as unknown as UniformNode<number>)
     : null;
+  // Strictly gated on `visualProofMode === true` so production shaders pay 0 uniform/ALU overhead.
+  const uDebugViewMode =
+    spec.visualProofMode === true
+      ? (uniform(0, 'uint') as unknown as UniformNode<number>)
+      : null;
 
   const mat = (
     spec.unlit
@@ -432,7 +439,7 @@ export function createCohortNodeMaterial(
     clusteredLighting.applyDecalsToNodeMaterial(mat);
   }
 
-  return { material: mat, uFirstInstance, uAnimFirst, uVisibleBase };
+  return { material: mat, uFirstInstance, uAnimFirst, uVisibleBase, uDebugViewMode };
 }
 
 /** Packs `(meshId, materialId)` (`0..65535` each) into a zero-alloc 32-bit unsigned map key. */
@@ -454,7 +461,7 @@ export function createCohortShell(
   meshId: number,
   materialId: number,
   baseGeometry: THREE.BufferGeometry,
-  spec: PbrMaterialSpec,
+  spec: PbrMaterialSpec & { readonly visualProofMode?: boolean },
   storageRes: DualTierStorageResources,
   castShadow = true,
   receiveShadow = true,
@@ -473,13 +480,14 @@ export function createCohortShell(
   }
   instGeom.instanceCount = 0;
 
-  const { material, uFirstInstance, uAnimFirst, uVisibleBase } = createCohortNodeMaterial(
-    spec,
-    storageRes,
-    animStorageRes,
-    clusteredLighting,
-    indirectBinding,
-  );
+  const { material, uFirstInstance, uAnimFirst, uVisibleBase, uDebugViewMode } =
+    createCohortNodeMaterial(
+      spec,
+      storageRes,
+      animStorageRes,
+      clusteredLighting,
+      indirectBinding,
+    );
 
   const mesh = new THREE.Mesh(instGeom, material);
   mesh.name = `CohortShell_m${meshId}_mat${materialId}`;
@@ -516,6 +524,7 @@ export function createCohortShell(
     uFirstInstance,
     uAnimFirst,
     uVisibleBase,
+    uDebugViewMode,
     isVatAnimated: uAnimFirst !== null,
     isIndirectEnabled,
   };

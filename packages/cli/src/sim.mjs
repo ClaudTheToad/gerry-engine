@@ -6,9 +6,11 @@ import { EXIT_ERROR, EXIT_OK } from './constants.mjs';
 import { atomicWriteFile, findProjectRoot } from './fs-utils.mjs';
 import { printCliJsonEnvelope } from './json-envelope.mjs';
 import {
+  getCliResourceCandidates,
   isPathWithinRoot,
   loadSchema,
   resolveCanonicalPath,
+  resolveEnvCliRoot,
   validateAgainstSchema,
 } from './scene-validator.mjs';
 
@@ -377,6 +379,23 @@ function ensureSimTsLoaderRegistered({ rootDir, cwd, entryAbsPath } = {}) {
   });
 }
 
+function parseNavPairsArg(raw) {
+  const pairs = [];
+  for (const chunk of String(raw).split(';')) {
+    const trimmed = chunk.trim();
+    if (!trimmed) continue;
+    const nums = trimmed.split(',').map((s) => Number(s.trim()));
+    if (nums.length !== 4 || nums.some((n) => !Number.isFinite(n))) {
+      throw new Error(`Invalid --nav-pairs entry '${trimmed}'; expected x0,z0,x1,z1.`);
+    }
+    pairs.push([nums[0], nums[1], nums[2], nums[3]]);
+  }
+  if (pairs.length === 0) {
+    throw new Error('Empty --nav-pairs specification.');
+  }
+  return pairs;
+}
+
 /**
  * Parses CLI flags for `gerry sim <entry.ts|mjs> ...`.
  */
@@ -390,9 +409,12 @@ export function parseSimArgs(args) {
   let record;
   let wasmDir;
   let exportName;
+  let settleTicks;
+  let navPairs;
   let assertDeterminism = false;
   let deterministic = false;
   let spatialCheck = false;
+  let audioDsp = false;
   let strict = false;
   let timing = false;
   let json = false;
@@ -440,6 +462,10 @@ export function parseSimArgs(args) {
       spatialCheck = true;
       continue;
     }
+    if (raw === '--audio-dsp') {
+      audioDsp = true;
+      continue;
+    }
     if (raw === '--quiet' || raw === '-q') {
       quiet = true;
       continue;
@@ -474,6 +500,18 @@ export function parseSimArgs(args) {
         throw new Error(`Invalid integer value for --ticks: '${v}'.`);
       }
       ticks = Number(v);
+    } else if (flag === '--settle-ticks') {
+      const v = readVal('--settle-ticks');
+      if (!/^[1-9]\d*$/.test(v)) {
+        throw new Error(`Invalid positive integer value for --settle-ticks: '${v}'.`);
+      }
+      settleTicks = Number(v);
+    } else if (flag === '--nav-pairs') {
+      const val = inlineVal !== undefined ? inlineVal : args[++i];
+      if (val === undefined || val === '' || (val.startsWith('-') && !/^-\d/.test(val))) {
+        throw new Error('Missing or invalid value for --nav-pairs.');
+      }
+      navPairs = parseNavPairsArg(val);
     } else if (flag === '--seed') {
       const val = inlineVal !== undefined ? inlineVal : args[++i];
       if (val === undefined || !/^-?\d+$/.test(val)) {
@@ -503,9 +541,12 @@ export function parseSimArgs(args) {
     record,
     wasmDir,
     exportName,
+    settleTicks,
+    navPairs,
     assertDeterminism,
     deterministic,
     spatialCheck,
+    audioDsp,
     strict,
     timing,
     json,
@@ -519,7 +560,7 @@ export function parseSimArgs(args) {
  * Dynamically resolves `@gerry-engine/gameplay/headless` from project `node_modules`,
  * package exports, or monorepo `packages/gameplay/src/headless.ts`.
  */
-export async function resolveHeadlessGameplayModule(entryAbsPath, cwd, deps = {}) {
+export async function resolveHeadlessGameplayModule(entryAbsPath, cwd, deps = {}, rootDir) {
   if (typeof deps.createHeadlessGame === 'function') {
     return {
       createHeadlessGame: deps.createHeadlessGame,
@@ -529,9 +570,14 @@ export async function resolveHeadlessGameplayModule(entryAbsPath, cwd, deps = {}
 
   const probeBases = [
     entryAbsPath,
+    ...(rootDir ? [resolve(rootDir, 'package.json')] : []),
     resolve(cwd, 'package.json'),
     resolve(__dirname, '../package.json'),
   ];
+  const envCliRoot = resolveEnvCliRoot(deps);
+  if (envCliRoot) {
+    probeBases.push(resolve(envCliRoot, 'package.json'));
+  }
 
   for (const base of probeBases) {
     try {
@@ -562,13 +608,18 @@ export async function resolveHeadlessGameplayModule(entryAbsPath, cwd, deps = {}
   }
 
   const searchRoots = [
+    ...(rootDir ? [resolve(rootDir)] : []),
     findProjectRoot(dirname(entryAbsPath)),
     findProjectRoot(cwd),
+    ...(envCliRoot ? [resolve(envCliRoot, '..'), resolve(envCliRoot, '../..')] : []),
+    resolve(__dirname, '../..'),
     resolve(__dirname, '../../..'),
   ];
   const relCandidates = [
     'packages/gameplay/dist/headless.js',
     'packages/gameplay/src/headless.ts',
+    'gameplay/dist/headless.js',
+    'gameplay/src/headless.ts',
     'node_modules/@gerry-engine/gameplay/dist/headless.js',
   ];
 
@@ -723,12 +774,9 @@ function resolveDefaultWasmDir(rootDir, cwd) {
   return undefined;
 }
 
-async function readDimFromGscnb(absGscnbPath) {
+async function readDimFromGscnb(absGscnbPath, options = {}) {
   try {
-    const candidates = [
-      resolve(MONOREPO_ROOT, 'tools/asset-cooker/bundle/scene-bundle.mjs'),
-      resolve(__dirname, '../cooker/bundle/scene-bundle.mjs'),
-    ];
+    const candidates = getCliResourceCandidates('cooker', 'bundle/scene-bundle.mjs', options);
     for (const modPath of candidates) {
       if (!existsSync(modPath)) continue;
       const mod = await import(pathToFileURL(modPath).href);
@@ -745,6 +793,82 @@ async function readDimFromGscnb(absGscnbPath) {
   return undefined;
 }
 
+function deduplicateOracleFindings(findings) {
+  const seen = new Set();
+  const out = [];
+  for (const f of findings) {
+    if (!f || typeof f !== 'object') continue;
+    const key = [
+      f.category ?? '',
+      f.entity ?? '',
+      f.index ?? '',
+      f.sceneId ?? '',
+      f.otherEntity ?? '',
+      f.message ?? '',
+    ].join('|');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(f);
+  }
+  return out;
+}
+
+function summarizeHeadlessSnapshot(snap, maxEntities = 50) {
+  if (!snap || typeof snap !== 'object') return null;
+  const rawEntities = Array.isArray(snap.entities) ? snap.entities : [];
+  const shapeKindCounts = {};
+  let kinematicCount = 0;
+  let sensorCount = 0;
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+
+  for (let i = 0; i < rawEntities.length; i++) {
+    const e = rawEntities[i];
+    const kind = e?.shapeKind ?? 'unknown';
+    shapeKindCounts[kind] = (shapeKindCounts[kind] ?? 0) + 1;
+    if (e?.kinematic) kinematicCount++;
+    if (e?.sensor) sensorCount++;
+    if (Number.isFinite(e?.x) && Number.isFinite(e?.y) && Number.isFinite(e?.z)) {
+      if (e.x < minX) minX = e.x;
+      if (e.y < minY) minY = e.y;
+      if (e.z < minZ) minZ = e.z;
+      if (e.x > maxX) maxX = e.x;
+      if (e.y > maxY) maxY = e.y;
+      if (e.z > maxZ) maxZ = e.z;
+    }
+  }
+
+  const cap = Number.isInteger(maxEntities) && maxEntities >= 0 ? maxEntities : 50;
+  const entities = rawEntities.slice(0, cap).map((e) => ({
+    id: e.sceneId ?? `entity#${e.index}`,
+    entity: e.entity,
+    index: e.index,
+    shapeKind: e.shapeKind,
+    position: [e.x, e.y, e.z],
+    velocity: [e.vx, e.vy, e.vz],
+    scale: e.scale,
+    sensor: Boolean(e.sensor),
+    kinematic: Boolean(e.kinematic),
+  }));
+
+  return {
+    tick: snap.tick ?? 0,
+    frame: snap.frame ?? 0,
+    entityCount: rawEntities.length,
+    entitiesTruncated: entities.length < rawEntities.length,
+    kinematicCount,
+    sensorCount,
+    dynamicCount: Math.max(0, rawEntities.length - kinematicCount),
+    shapeKindCounts,
+    bounds:
+      Number.isFinite(minX)
+        ? { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] }
+        : null,
+    stats: snap.stats ?? null,
+    entities,
+  };
+}
+
 async function executeSessionRun({
   createHeadlessGame,
   game,
@@ -756,6 +880,11 @@ async function executeSessionRun({
   deterministicWasm,
   recordTrace,
   spatialCheck,
+  audioDsp,
+  settleTicks,
+  navPairs,
+  raycastSelfHitChecks,
+  ignoreIds,
   rootDir,
   ticks,
   traceData,
@@ -769,6 +898,7 @@ async function executeSessionRun({
     ...(sceneData ? { sceneData } : {}),
     deterministicWasm,
     recordTrace,
+    ...(audioDsp ? { audioDsp: true } : {}),
     rootDir,
   });
 
@@ -835,16 +965,68 @@ async function executeSessionRun({
       typeof session.stateHash === 'function' ? await session.stateHash() : session.stateHash ?? null;
     const exportedTrace =
       recordTrace && typeof session.exportTrace === 'function' ? await session.exportTrace() : null;
+    const rawSnapshot =
+      typeof session.snapshot === 'function' ? await session.snapshot() : null;
+    const snapshotSummary = summarizeHeadlessSnapshot(rawSnapshot);
+    const audioEvents = Array.isArray(rawSnapshot?.audioEvents)
+      ? [...rawSnapshot.audioEvents]
+      : Array.isArray(session.audioEvents)
+        ? [...session.audioEvents]
+        : [];
+    const sessionDiagnostics = Array.isArray(rawSnapshot?.diagnostics)
+      ? [...rawSnapshot.diagnostics]
+      : Array.isArray(session.diagnostics)
+        ? [...session.diagnostics]
+        : [];
+    const audioProof =
+      audioDsp && typeof session.audioProof === 'function'
+        ? await session.audioProof()
+        : null;
+
     let oracleReport = null;
     if (spatialCheck && typeof session.oracle === 'function') {
       const oracleRes = await session.oracle();
-      if (oracleRes && typeof oracleRes.checkPenetrations === 'function') {
+      if (oracleRes && typeof oracleRes.runAll === 'function') {
+        const runAllOpts = {
+          spawns: { ignoreIds: Array.isArray(ignoreIds) ? ignoreIds : [] },
+          penetrations: { marginM: 0.02, ignoreIds: Array.isArray(ignoreIds) ? ignoreIds : [] },
+          ...(Array.isArray(navPairs) && navPairs.length > 0 ? { navPairs } : {}),
+          ...(typeof settleTicks === 'number'
+            ? { settle: { ticks: settleTicks, ignoreIds: Array.isArray(ignoreIds) ? ignoreIds : [] } }
+            : {}),
+          ...(Array.isArray(raycastSelfHitChecks) && raycastSelfHitChecks.length > 0
+            ? { raycastSelfHitChecks }
+            : {}),
+        };
+        const fullReport = await oracleRes.runAll(runAllOpts);
+        const combinedFindings = deduplicateOracleFindings([
+          ...preStepSpawnFindings,
+          ...(Array.isArray(fullReport?.findings) ? fullReport.findings : []),
+        ]);
+        const errs = combinedFindings.filter((f) => f.severity === 'error').length;
+        const warns = combinedFindings.length - errs;
+        const diags = Array.isArray(fullReport?.diagnostics)
+          ? fullReport.diagnostics
+          : sessionDiagnostics;
+        const checkedEntities =
+          fullReport?.summary?.checkedEntities ?? snapshotSummary?.entityCount ?? 0;
+        oracleReport = {
+          ok: errs === 0,
+          summary: {
+            total: combinedFindings.length,
+            errors: errs,
+            warnings: warns,
+            checkedEntities,
+          },
+          findings: combinedFindings,
+          diagnostics: diags,
+        };
+      } else if (oracleRes && typeof oracleRes.checkPenetrations === 'function') {
         const penFindings = oracleRes.checkPenetrations();
-        const combined = [...preStepSpawnFindings, ...penFindings];
+        const combined = deduplicateOracleFindings([...preStepSpawnFindings, ...penFindings]);
         const errs = combined.filter((f) => f.severity === 'error').length;
         const warns = combined.length - errs;
-        const diags = typeof oracleRes.runAll === 'function' ? (oracleRes.runAll({ spawns: { ignoreIds: [] }, penetrations: { marginM: 0.02 } }).diagnostics ?? []) : [];
-        const checkedEntities = typeof session.snapshot === 'function' ? session.snapshot().entities.length : 0;
+        const checkedEntities = snapshotSummary?.entityCount ?? 0;
         oracleReport = {
           ok: errs === 0,
           summary: {
@@ -854,13 +1036,10 @@ async function executeSessionRun({
             checkedEntities,
           },
           findings: combined,
-          diagnostics: diags,
+          diagnostics: sessionDiagnostics,
         };
       } else {
-        oracleReport =
-          oracleRes && typeof oracleRes.runAll === 'function'
-            ? await oracleRes.runAll()
-            : oracleRes;
+        oracleReport = oracleRes;
       }
     }
 
@@ -874,6 +1053,10 @@ async function executeSessionRun({
       checkpoints,
       exportedTrace,
       oracleReport,
+      snapshotSummary,
+      audioEvents,
+      sessionDiagnostics,
+      audioProof,
       dim: session.dim ?? dim,
       seed: session.seed ?? seed,
     };
@@ -962,11 +1145,14 @@ export async function runSim(options = {}, deps = {}) {
       throw new Error(`Invalid --trace path '${options.trace}'.`);
     }
     const traceAbs = resolve(cwd, options.trace);
+    if (options.root && !isPathWithinRoot(traceAbs, rootDir)) {
+      throw new Error(`Refusing --trace escaping --root boundary (${rootDir}): ${traceAbs}`);
+    }
     if (!existsSync(traceAbs) || !statSync(traceAbs).isFile()) {
       throw new Error(`Trace file not found: '${traceAbs}'.`);
     }
     traceData = JSON.parse(readFileSync(traceAbs, 'utf8'));
-    const traceSchema = loadSchema('gerry-trace.v1.schema.json');
+    const traceSchema = loadSchema('gerry-trace.v1.schema.json', { rootDir, cwd });
     const traceRes = validateAgainstSchema(traceData, traceSchema, {
       unknownPropertySeverity: 'error',
     });
@@ -982,19 +1168,36 @@ export async function runSim(options = {}, deps = {}) {
 
   let bundleDim;
   if (scenePath && scenePath.toLowerCase().endsWith('.gscnb')) {
-    bundleDim = await readDimFromGscnb(scenePath);
+    bundleDim = await readDimFromGscnb(scenePath, { rootDir, cwd });
   }
 
   const effectiveSeed = options.seed ?? traceData?.seed ?? 1;
   const effectiveDeterministic = Boolean(
     options.assertDeterminism || options.deterministic || traceData?.deterministicWasm,
   );
-  const wasmDir = options.wasmDir ? resolve(cwd, options.wasmDir) : resolveDefaultWasmDir(rootDir, cwd);
+  let wasmDir;
+  if (options.wasmDir !== undefined) {
+    if (
+      typeof options.wasmDir !== 'string' ||
+      options.wasmDir.trim().length === 0 ||
+      CONTROL_CHAR_RE.test(options.wasmDir) ||
+      options.wasmDir.startsWith('-')
+    ) {
+      throw new Error(`Invalid --wasm-dir path '${String(options.wasmDir)}'.`);
+    }
+    wasmDir = resolve(cwd, options.wasmDir);
+    if (options.root && !isPathWithinRoot(wasmDir, rootDir)) {
+      throw new Error(`Refusing --wasm-dir escaping --root boundary (${rootDir}): ${wasmDir}`);
+    }
+  } else {
+    wasmDir = resolveDefaultWasmDir(rootDir, cwd);
+  }
 
   const { createHeadlessGame, source: gameplaySource } = await resolveHeadlessGameplayModule(
     absEntry,
     cwd,
     deps,
+    rootDir,
   );
 
   const entryModule = await importUserEntryModule(absEntry);
@@ -1025,6 +1228,11 @@ export async function runSim(options = {}, deps = {}) {
     deterministicWasm: effectiveDeterministic,
     recordTrace: needsRecord,
     spatialCheck: Boolean(options.spatialCheck),
+    audioDsp: Boolean(options.audioDsp),
+    settleTicks: options.settleTicks,
+    navPairs: options.navPairs,
+    raycastSelfHitChecks: options.raycastSelfHitChecks,
+    ignoreIds: options.ignoreIds,
     rootDir,
     ticks: options.ticks,
     traceData,
@@ -1122,6 +1330,19 @@ export async function runSim(options = {}, deps = {}) {
         );
       }
     }
+  } else if (Array.isArray(run1.sessionDiagnostics) && run1.sessionDiagnostics.length > 0) {
+    for (const d of run1.sessionDiagnostics) {
+      pushDiag(d.severity ?? 'warn', d.code ?? 'GE_SIM_DIAGNOSTIC', d.path ?? '/', d.message ?? 'Simulation diagnostic');
+    }
+  }
+
+  if (options.audioDsp && run1.audioProof?.metrics?.nonFiniteSamples > 0) {
+    pushDiag(
+      'error',
+      'GE_SIM_AUDIO_NONFINITE',
+      '/audio',
+      `Headless audio DSP produced ${run1.audioProof.metrics.nonFiniteSamples} non-finite sample(s).`,
+    );
   }
 
   let recordOutPath = null;
@@ -1167,6 +1388,16 @@ export async function runSim(options = {}, deps = {}) {
       entryPath: absEntry,
       ...(scenePath ? { scenePath } : {}),
       ...(recordOutPath ? { recordPath: recordOutPath } : {}),
+      ...(run1.snapshotSummary ? { snapshot: run1.snapshotSummary } : {}),
+      audioEvents: run1.audioEvents,
+      ...(options.audioDsp
+        ? {
+            audioProof: run1.audioProof ?? {
+              enabled: false,
+              reason: 'Headless session does not expose audioProof()',
+            },
+          }
+        : {}),
       ...(oracleSummary ? { oracle: oracleSummary } : {}),
     },
   };
@@ -1183,7 +1414,7 @@ export async function runSimCommand(argv, options = {}) {
     if (parsed.help || parsed.positionals.length === 0) {
       if (!options.quiet && !parsed.json) {
         console.log(
-          'Usage: gerry sim <entry.ts|mjs[#export]> [--scene <path>] [--export <name>] [--ticks <N>] [--seed <N>] [--dim <2|3>] [--wasm-dir <dir>] [--trace <in>] [--record <out>] [--assert-determinism] [--spatial-check] [--strict] [--timing] [--json]',
+          'Usage: gerry sim <entry.ts|mjs[#export]> [--scene <path>] [--export <name>] [--ticks <N>] [--seed <N>] [--dim <2|3>] [--wasm-dir <dir>] [--trace <in>] [--record <out>] [--assert-determinism] [--spatial-check] [--settle-ticks <N>] [--nav-pairs <x0,z0,x1,z1;...>] [--audio-dsp] [--strict] [--timing] [--json]',
         );
       }
       if (parsed.help) return EXIT_OK;
@@ -1206,9 +1437,12 @@ export async function runSimCommand(argv, options = {}) {
         record: parsed.record,
         wasmDir: parsed.wasmDir,
         exportName: parsed.exportName,
+        settleTicks: parsed.settleTicks,
+        navPairs: parsed.navPairs,
         assertDeterminism: parsed.assertDeterminism,
         deterministic: parsed.deterministic,
         spatialCheck: parsed.spatialCheck,
+        audioDsp: parsed.audioDsp,
         strict: parsed.strict || options.strict,
       },
       options,

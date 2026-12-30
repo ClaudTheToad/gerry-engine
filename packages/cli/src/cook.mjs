@@ -4,8 +4,9 @@ import { basename, dirname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EXIT_ERROR, EXIT_OK } from './constants.mjs';
 import { findProjectRoot } from './fs-utils.mjs';
-import { printCliJsonEnvelope } from './json-envelope.mjs';
+import { buildCliJsonEnvelope, printCliJsonEnvelope } from './json-envelope.mjs';
 import {
+  getCliResourceCandidates,
   loadManifestShapeNamesPassive,
   validateSceneDocument,
 } from './scene-validator.mjs';
@@ -13,12 +14,18 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const COOK_SUBCOMMANDS = new Set(['collision', 'vat', 'mesh', 'scene', 'bundle']);
+const COOK_SUBCOMMANDS = new Set([
+  'collision',
+  'vat',
+  'mesh',
+  'scene',
+  'bundle',
+  'ktx2',
+  'gltf',
+  'self-test',
+]);
 
-const DEFAULT_BUNDLE_COOKER_CANDIDATES = [
-  resolve(__dirname, '../../../tools/asset-cooker/bundle/cook-bundle.mjs'),
-  resolve(__dirname, '../cooker/bundle/cook-bundle.mjs'),
-];
+const DEFAULT_BUNDLE_COOKER_CANDIDATES = getCliResourceCandidates('cooker', 'bundle/cook-bundle.mjs');
 const defaultBundleCookerPath = DEFAULT_BUNDLE_COOKER_CANDIDATES.find((candidate) => existsSync(candidate));
 const defaultBundleCookerModule = defaultBundleCookerPath
   ? await import(pathToFileURL(defaultBundleCookerPath).href)
@@ -31,10 +38,14 @@ function resolveBundleCookerPath(options = {}) {
       resolve(dirname(resolve(options.cwd ?? process.cwd(), options.cookerPath)), 'bundle/cook-bundle.mjs'),
     );
   }
-  if (typeof options.projectRoot === 'string' && options.projectRoot.trim().length > 0) {
-    candidates.push(resolve(options.projectRoot, 'tools/asset-cooker/bundle/cook-bundle.mjs'));
-  }
-  candidates.push(...DEFAULT_BUNDLE_COOKER_CANDIDATES);
+  candidates.push(
+    ...getCliResourceCandidates('cooker', 'bundle/cook-bundle.mjs', {
+      projectRoot: options.projectRoot,
+      root: options.root,
+      cwd: options.cwd,
+      env: options.env,
+    }),
+  );
   for (const candidate of candidates) {
     if (existsSync(candidate) && statSync(candidate).isFile()) {
       return candidate;
@@ -96,6 +107,18 @@ const COOKER_ALLOWED_FLAGS = {
     value: new Set(['--lods', '--root']),
     bool: new Set(['--check']),
   },
+  ktx2: {
+    value: new Set(['--mode', '--colorspace', '--root']),
+    bool: new Set(['--normal-map']),
+  },
+  gltf: {
+    value: new Set(['--root']),
+    bool: new Set(),
+  },
+  'self-test': {
+    value: new Set(),
+    bool: new Set(),
+  },
 };
 
 function normalizeCompare(p) {
@@ -140,11 +163,12 @@ export function resolveAssetCookerPath(options = {}) {
   }
 
   const projectRoot = resolve(options.projectRoot ?? findProjectRoot(options.cwd ?? process.cwd()));
-  const candidates = [
-    resolve(projectRoot, 'tools/asset-cooker/cli.mjs'),
-    resolve(__dirname, '..', 'cooker/cli.mjs'),
-    resolve(__dirname, '../../../tools/asset-cooker/cli.mjs'),
-  ];
+  const candidates = getCliResourceCandidates('cooker', 'cli.mjs', {
+    projectRoot,
+    root: options.root,
+    cwd: options.cwd,
+    env: options.env,
+  });
 
   for (const candidate of candidates) {
     if (existsSync(candidate) && statSync(candidate).isFile()) {
@@ -158,13 +182,13 @@ export function resolveAssetCookerPath(options = {}) {
 }
 
 export function buildCookerArgs(subcommand, rawArgs = []) {
-  if (subcommand !== 'collision' && subcommand !== 'vat' && subcommand !== 'mesh') {
+  if (!Object.prototype.hasOwnProperty.call(COOKER_ALLOWED_FLAGS, subcommand)) {
     throw new Error(
-      `Unsupported cook asset target '${subcommand}'. Expected collision, vat, or mesh.`,
+      `Unsupported cook asset target '${subcommand}'. Expected collision, vat, mesh, ktx2, gltf, or self-test.`,
     );
   }
   const spec = COOKER_ALLOWED_FLAGS[subcommand];
-  const forwarded = [`--cook-${subcommand}`];
+  const forwarded = [subcommand === 'self-test' ? '--self-test' : `--cook-${subcommand}`];
   const positionals = [];
   let json = false;
   let timing = false;
@@ -238,7 +262,11 @@ export function buildCookerArgs(subcommand, rawArgs = []) {
     forwarded.push(arg);
   }
 
-  if (positionals.length !== 2) {
+  if (subcommand === 'self-test') {
+    if (positionals.length !== 0) {
+      throw new Error(`'gerry cook self-test' does not accept positional arguments, got ${positionals.length}.`);
+    }
+  } else if (positionals.length !== 2) {
     throw new Error(
       `'gerry cook ${subcommand}' requires exactly 2 positional paths (<input> <output>), got ${positionals.length}.`,
     );
@@ -366,6 +394,11 @@ export function cookScene(scenePathRaw, options = {}) {
     throw new Error(`Refusing --bundle output path starting with '-': ${outRaw}`);
   }
   const absOutPath = resolve(cwd, outRaw);
+  if (options.root && !isPathWithinRoot(absOutPath, rootDir)) {
+    throw new Error(
+      `Refusing --bundle output outside --root boundary (${resolveCanonicalPath(rootDir)}): ${absOutPath}`,
+    );
+  }
   const cookSceneBundleFile = getBundleCookerSync();
   const bundleResult = cookSceneBundleFile(absScenePath, absOutPath, { rootDir });
   return {
@@ -446,6 +479,11 @@ export function cookBundle(scenePathRaw, outPathOrOptions, maybeOptions) {
   }
 
   const absOutPath = resolve(cwd, effectiveOut);
+  if (options.root && !isPathWithinRoot(absOutPath, rootDir)) {
+    throw new Error(
+      `Refusing bundle output outside --root boundary (${resolveCanonicalPath(rootDir)}): ${absOutPath}`,
+    );
+  }
   const cookSceneBundleFile = getBundleCookerSync();
   return cookSceneBundleFile(absScenePath, absOutPath, {
     rootDir,
@@ -642,19 +680,22 @@ export async function runCookCommand(argv, options = {}) {
   const wantsTimingFallback = rest.includes('--timing') || Boolean(options.timing);
 
   if (!sub || sub === '--help' || sub === '-h') {
-    if (!options.quiet) {
+    if (!options.quiet && !options.programmatic) {
       console.log(`Usage:
   gerry cook scene <path/to/scene.gscene.json> [--root <dir>] [--bundle [<out.gscnb>]] [--manifest <path>] [--strict] [--timing] [--json]
   gerry cook bundle <path/to/scene.gscene.json> [--out <out.gscnb>] [--root <dir>] [--manifest <path>] [--check] [--strict] [--timing] [--json]
   gerry cook collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--check] [--root <dir>] [--timing] [--json]
   gerry cook vat <in.glb> <outDir>/<name> --clips <spec> [options] [--timing] [--json]
-  gerry cook mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--check] [--root <dir>] [--timing] [--json]`);
+  gerry cook mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--check] [--root <dir>] [--timing] [--json]
+  gerry cook ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s] [--colorspace srgb|linear] [--normal-map] [--root <dir>] [--timing] [--json]
+  gerry cook gltf <in.glb> <out.glb> [--root <dir>] [--timing] [--json]
+  gerry cook self-test [--timing] [--json]`);
     }
     return EXIT_OK;
   }
 
   if (!COOK_SUBCOMMANDS.has(sub)) {
-    const msg = `Unknown 'gerry cook' target '${sub}'. Expected collision|vat|mesh|scene|bundle.`;
+    const msg = `Unknown 'gerry cook' target '${sub}'. Expected collision|vat|mesh|ktx2|gltf|self-test|scene|bundle.`;
     if (wantsJsonFallback) {
       printCliJsonEnvelope({
         command: 'cook',
@@ -801,6 +842,11 @@ export async function runCookCommand(argv, options = {}) {
           manifest: parsed.manifest,
         });
         const absOut = resolve(cwd, outPath ?? deriveDefaultBundleOutPath(absScene));
+        if (parsed.root && !isPathWithinRoot(absOut, rootDir)) {
+          throw new Error(
+            `Refusing bundle output outside --root boundary (${resolveCanonicalPath(rootDir)}): ${absOut}`,
+          );
+        }
         summary = cookSceneBundleFn(absScene, absOut, {
           rootDir,
           checkOnly: parsed.check,
@@ -921,16 +967,18 @@ export async function runCookCommand(argv, options = {}) {
   }
 
   const spawn = options.spawnSync ?? spawnSync;
-  const isQuiet = (quiet || options.quiet) && !json && !options.json && !help;
+  const wantsJson = Boolean(json || options.json);
+  const isQuiet = Boolean(quiet || options.quiet) && !wantsJson && !help;
 
+  // NEVER use stdio: 'inherit' so MCP/programmatic callers never have stdout/stderr corrupted.
   const proc = spawn(process.execPath, [cookerPath, ...effectiveCookerArgs], {
     cwd: options.cwd ?? process.cwd(),
     encoding: 'utf8',
-    stdio: isQuiet ? 'pipe' : 'inherit',
+    stdio: 'pipe',
   });
 
   if (proc?.error) {
-    if (json || options.json) {
+    if (wantsJson) {
       printCliJsonEnvelope({
         command: `cook ${sub}`,
         ok: false,
@@ -953,5 +1001,274 @@ export async function runCookCommand(argv, options = {}) {
       `Failed to invoke asset-cooker '${cookerPath}': ${proc.error.message}`,
     );
   }
+
+  const capturedStdout = typeof proc?.stdout === 'string' ? proc.stdout : '';
+  const capturedStderr = typeof proc?.stderr === 'string' ? proc.stderr : '';
+  if (wantsJson) {
+    if (capturedStdout.trim().length > 0) {
+      console.log(capturedStdout.trimEnd());
+    } else {
+      const errMsg = capturedStderr.trim() || `asset-cooker exited with status ${String(proc?.status ?? EXIT_ERROR)}.`;
+      printCliJsonEnvelope({
+        command: `cook ${sub}`,
+        ok: false,
+        summary: null,
+        diagnostics: [{ code: 'GE_COOK_ERROR', severity: 'error', path: '/', message: errMsg }],
+        timing: Boolean(timing || options.timing),
+        durationMs: performance.now() - startedAt,
+        baseDir: options.cwd ?? process.cwd(),
+      });
+    }
+  } else if (!isQuiet) {
+    if (capturedStdout.length > 0) {
+      process.stdout.write(capturedStdout);
+    }
+    if (capturedStderr.length > 0) {
+      process.stderr.write(capturedStderr);
+    }
+  }
+
   return typeof proc?.status === 'number' ? proc.status : EXIT_ERROR;
+}
+
+/**
+ * Programmatic silent wrapper for `gerry cook <subcommand>` that NEVER touches `stdio: 'inherit'`
+ * and NEVER prints directly to stdout/stderr, returning a canonical `CliJsonEnvelope`.
+ */
+export async function runCookProgrammatic(argv, options = {}) {
+  const startedAt = performance.now();
+  const [sub, ...rest] = Array.isArray(argv) ? argv : [];
+  const cwd = options.cwd ?? process.cwd();
+  const wantsTiming = rest.includes('--timing') || Boolean(options.timing);
+
+  if (!sub || !COOK_SUBCOMMANDS.has(sub)) {
+    return buildCliJsonEnvelope({
+      command: 'cook',
+      ok: false,
+      summary: null,
+      diagnostics: [
+        {
+          code: 'GE_COOK_SUBCOMMAND',
+          severity: 'error',
+          path: '/',
+          message: `Unknown 'gerry cook' target '${sub ?? ''}'. Expected collision|vat|mesh|ktx2|gltf|self-test|scene|bundle.`,
+        },
+      ],
+      timing: wantsTiming,
+      durationMs: performance.now() - startedAt,
+      baseDir: cwd,
+    });
+  }
+
+  if (sub === 'scene') {
+    let parsed;
+    try {
+      parsed = parseCookSceneArgs(rest);
+      if (parsed.positionals.length !== 1) {
+        throw new Error(`'gerry cook scene' expects exactly 1 <scene.gscene.json> path, got ${parsed.positionals.length}.`);
+      }
+      const summary = cookScene(parsed.positionals[0], {
+        cwd,
+        root: parsed.root ?? options.root,
+        bundle: parsed.bundleOut ?? parsed.bundle,
+        strict: parsed.strict || options.strict,
+        manifest: parsed.manifest ?? options.manifest,
+      });
+      const diagnostics = summary.diagnostics ?? [];
+      const { diagnostics: _omitDiags, warnings: _omitWarnings, ...cleanSummary } = summary;
+      return buildCliJsonEnvelope({
+        command: 'cook scene',
+        ok: true,
+        summary: cleanSummary,
+        diagnostics,
+        timing: Boolean(parsed.timing || options.timing),
+        durationMs: performance.now() - startedAt,
+        baseDir: summary.rootDir ?? cwd,
+      });
+    } catch (err) {
+      const diags = err?.validation?.diagnostics ?? [
+        {
+          code: 'GE_COOK_SCENE_ERROR',
+          severity: 'error',
+          path: '/',
+          message: err instanceof Error ? err.message : String(err),
+        },
+      ];
+      return buildCliJsonEnvelope({
+        command: 'cook scene',
+        ok: false,
+        summary: null,
+        diagnostics: diags,
+        timing: Boolean(parsed?.timing || wantsTiming),
+        durationMs: performance.now() - startedAt,
+        baseDir: parsed?.root ? resolve(cwd, parsed.root) : cwd,
+      });
+    }
+  }
+
+  if (sub === 'bundle') {
+    let parsed;
+    try {
+      parsed = parseCookBundleArgs(rest);
+      if (parsed.positionals.length !== 1 && !(parsed.positionals.length === 2 && !parsed.out)) {
+        throw new Error(
+          `'gerry cook bundle' expects <scene.gscene.json> [--out <out.gscnb>], got ${parsed.positionals.length} positional args.`,
+        );
+      }
+      const inScene = parsed.positionals[0];
+      const outPath = parsed.out ?? parsed.positionals[1];
+      const absScene = resolve(cwd, inScene);
+      const rootDir = parsed.root ? resolve(cwd, parsed.root) : dirname(absScene);
+      let validationSummary = null;
+      if (existsSync(absScene) && statSync(absScene).isFile()) {
+        try {
+          const rawObj = JSON.parse(readFileSync(absScene, 'utf8'));
+          if (isPathWithinRoot(absScene, rootDir)) {
+            validationSummary = validateSceneManifest(rawObj, {
+              rootDir,
+              sceneDir: dirname(absScene),
+              strict: parsed.strict || options.strict,
+              manifest: parsed.manifest ?? options.manifest,
+            });
+          }
+        } catch {
+          // cookBundle validates and throws canonical error cleanly
+        }
+      }
+      const summary = cookBundle(inScene, outPath, {
+        cwd,
+        root: parsed.root ?? options.root,
+        check: parsed.check,
+        strict: parsed.strict || options.strict,
+        manifest: parsed.manifest ?? options.manifest,
+      });
+      return buildCliJsonEnvelope({
+        command: 'cook bundle',
+        ok: true,
+        summary,
+        diagnostics: validationSummary?.diagnostics ?? [],
+        timing: Boolean(parsed.timing || options.timing),
+        durationMs: performance.now() - startedAt,
+        baseDir: summary.rootDir ?? cwd,
+      });
+    } catch (err) {
+      const diags = err?.validation?.diagnostics ?? [
+        {
+          code: 'GE_COOK_BUNDLE_ERROR',
+          severity: 'error',
+          path: '/',
+          message: err instanceof Error ? err.message : String(err),
+        },
+      ];
+      return buildCliJsonEnvelope({
+        command: 'cook bundle',
+        ok: false,
+        summary: null,
+        diagnostics: diags,
+        timing: Boolean(parsed?.timing || wantsTiming),
+        durationMs: performance.now() - startedAt,
+        baseDir: parsed?.root ? resolve(cwd, parsed.root) : cwd,
+      });
+    }
+  }
+
+  let built;
+  try {
+    built = buildCookerArgs(sub, rest);
+  } catch (err) {
+    return buildCliJsonEnvelope({
+      command: `cook ${sub}`,
+      ok: false,
+      summary: null,
+      diagnostics: [
+        {
+          code: 'GE_COOK_ARGS',
+          severity: 'error',
+          path: '/',
+          message: err instanceof Error ? err.message : String(err),
+        },
+      ],
+      timing: wantsTiming,
+      durationMs: performance.now() - startedAt,
+      baseDir: cwd,
+    });
+  }
+
+  const cookerPath = resolveAssetCookerPath(options);
+  const bundledMaterialsPath = resolve(dirname(cookerPath), 'collision-materials.json');
+  const effectiveCookerArgs = [...built.cookerArgs];
+  if (
+    sub === 'collision' &&
+    !built.help &&
+    !effectiveCookerArgs.includes('--materials') &&
+    !effectiveCookerArgs.includes('--root') &&
+    existsSync(bundledMaterialsPath)
+  ) {
+    effectiveCookerArgs.push('--materials', bundledMaterialsPath);
+  }
+  if (!built.help && !effectiveCookerArgs.includes('--json')) {
+    effectiveCookerArgs.push('--json');
+  }
+  if (!built.help && (built.timing || options.timing) && !effectiveCookerArgs.includes('--timing')) {
+    effectiveCookerArgs.push('--timing');
+  }
+
+  const spawn = options.spawnSync ?? spawnSync;
+  const proc = spawn(process.execPath, [cookerPath, ...effectiveCookerArgs], {
+    cwd,
+    encoding: 'utf8',
+    stdio: 'pipe',
+  });
+
+  if (proc?.error) {
+    return buildCliJsonEnvelope({
+      command: `cook ${sub}`,
+      ok: false,
+      summary: null,
+      diagnostics: [
+        {
+          code: 'GE_COOK_SPAWN_ERROR',
+          severity: 'error',
+          path: '/',
+          message: `Failed to invoke asset-cooker '${cookerPath}': ${proc.error.message}`,
+        },
+      ],
+      timing: Boolean(built.timing || options.timing),
+      durationMs: performance.now() - startedAt,
+      baseDir: cwd,
+    });
+  }
+
+  const stdoutText = typeof proc?.stdout === 'string' ? proc.stdout.trim() : '';
+  if (stdoutText.length > 0) {
+    try {
+      const parsedEnvelope = JSON.parse(stdoutText);
+      if (parsedEnvelope && typeof parsedEnvelope === 'object' && 'schemaVersion' in parsedEnvelope) {
+        return parsedEnvelope;
+      }
+    } catch {
+      // fall through to structured error envelope
+    }
+  }
+
+  const stderrText = typeof proc?.stderr === 'string' ? proc.stderr.trim() : '';
+  return buildCliJsonEnvelope({
+    command: `cook ${sub}`,
+    ok: proc?.status === 0,
+    summary: null,
+    diagnostics:
+      proc?.status === 0
+        ? []
+        : [
+            {
+              code: 'GE_COOK_ERROR',
+              severity: 'error',
+              path: '/',
+              message: stderrText || stdoutText || `Asset cooker failed with status ${String(proc?.status ?? EXIT_ERROR)}.`,
+            },
+          ],
+    timing: Boolean(built.timing || options.timing),
+    durationMs: performance.now() - startedAt,
+    baseDir: cwd,
+  });
 }

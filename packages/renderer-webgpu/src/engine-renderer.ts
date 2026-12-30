@@ -81,6 +81,44 @@ import {
   RENDER_ANIM_WEBGL2_TEX_HEIGHT,
   WasmRenderArenaSync,
 } from './wasm-arena-sync.js';
+import type {
+  VisualDebugMode,
+  VisualDebugOptions,
+  VisualProofCapabilityResult,
+  VisualProofColliderEntityInput,
+  VisualProofColliderStaticInput,
+  VisualProofDebugController,
+  VisualProofLodSampleInput,
+} from './visual-proof-debug.js';
+
+export type CameraProjectionMode = 'perspective' | 'orthographic';
+
+export interface CameraProjectionOptions {
+  readonly orthoHalfHeight?: number;
+  readonly fov?: number;
+  readonly near?: number;
+  readonly far?: number;
+}
+
+export interface EngineSceneGraphNodeSummary {
+  readonly name: string;
+  readonly type: string;
+  readonly visible: boolean;
+  readonly childCount: number;
+}
+
+export interface EngineSceneGraphSummary {
+  readonly sceneName: string;
+  readonly staticBlockCount: number;
+  readonly staticWorldChunkCount: number;
+  readonly staticWorldDrawCalls: number;
+  readonly activeCohortShellCount: number;
+  readonly activeLights: number;
+  readonly activeDecals: number;
+  readonly rootChildren: readonly EngineSceneGraphNodeSummary[];
+}
+
+const GPU_ERROR_RING_CAPACITY = 32 as const;
 
 /**
  * SOTA Dual-Tier WebGPU / WebGL 2 Engine Renderer (`three@0.188.0` / `r188`).
@@ -128,7 +166,17 @@ export class EngineRenderer {
   private lastTriangles = 0;
   private hasRenderedFrame = false;
   private shaderErrorCount = 0;
+  private readonly gpuErrorRing: Array<string | undefined> = new Array(
+    GPU_ERROR_RING_CAPACITY,
+  );
+  private gpuErrorRingCursor = 0;
+  private gpuErrorRingCount = 0;
   private cameraPoseOverrideActive = false;
+  private cameraProjectionMode: CameraProjectionMode = 'perspective';
+  private orthoHalfHeight = 20;
+  private readonly baseUpdateProjectionMatrix: () => void;
+  private visualProofMode = false;
+  private visualProofController: VisualProofDebugController | null = null;
   private readonly cameraOverridePos = new THREE.Vector3();
   private readonly cameraOverrideQuat = new THREE.Quaternion();
   private readonly scratchLookTarget = new THREE.Vector3();
@@ -243,6 +291,27 @@ export class EngineRenderer {
       1200,
     );
     this.camera.position.set(0, 6, 26);
+    this.baseUpdateProjectionMatrix = this.camera.updateProjectionMatrix.bind(this.camera);
+    this.camera.updateProjectionMatrix = () => {
+      if (this.cameraProjectionMode === 'orthographic') {
+        const aspect = Math.max(0.1, this.width / Math.max(1, this.height));
+        const halfH = Math.max(0.5, this.orthoHalfHeight);
+        const halfW = halfH * aspect;
+        this.camera.projectionMatrix.makeOrthographic(
+          -halfW,
+          halfW,
+          halfH,
+          -halfH,
+          this.camera.near,
+          this.camera.far,
+          this.camera.coordinateSystem,
+          this.camera.reversedDepth,
+        );
+        this.camera.projectionMatrixInverse.copy(this.camera.projectionMatrix).invert();
+        return;
+      }
+      this.baseUpdateProjectionMatrix();
+    };
 
     this.renderer = new WebGPURenderer({
       canvas: options.canvas as HTMLCanvasElement,
@@ -293,11 +362,15 @@ export class EngineRenderer {
     const defaultError = rendererHooks.onError?.bind(this.renderer);
     rendererHooks.onError = (info) => {
       this.shaderErrorCount += 1;
+      const api = info?.api ?? this.backendKind;
+      const errType = info?.type ?? 'GPUError';
+      const errMessage = info?.message ?? 'Unknown uncaptured GPU error';
+      this.recordGpuError(`[${api}:${errType}] ${errMessage}`);
       defaultError?.(info);
       this.options.onError?.({
-        api: info?.api ?? this.backendKind,
-        type: info?.type ?? 'GPUError',
-        message: info?.message ?? 'Unknown uncaptured GPU error',
+        api,
+        type: errType,
+        message: errMessage,
       });
     };
 
@@ -988,6 +1061,285 @@ export class EngineRenderer {
     this.cameraPoseOverrideActive = false;
   }
 
+  public isCameraPoseOverrideActive(): boolean {
+    return this.cameraPoseOverrideActive;
+  }
+
+  public getCameraOverridePose(): {
+    readonly active: boolean;
+    readonly position: [number, number, number];
+    readonly quaternion: [number, number, number, number];
+  } {
+    return {
+      active: this.cameraPoseOverrideActive,
+      position: [
+        this.cameraOverridePos.x,
+        this.cameraOverridePos.y,
+        this.cameraOverridePos.z,
+      ],
+      quaternion: [
+        this.cameraOverrideQuat.x,
+        this.cameraOverrideQuat.y,
+        this.cameraOverrideQuat.z,
+        this.cameraOverrideQuat.w,
+      ],
+    };
+  }
+
+  public getCameraProjectionMode(): CameraProjectionMode {
+    return this.cameraProjectionMode;
+  }
+
+  public getOrthoHalfHeight(): number {
+    return this.orthoHalfHeight;
+  }
+
+  public setCameraProjection(
+    mode: CameraProjectionMode,
+    options?: CameraProjectionOptions,
+  ): void {
+    this.cameraProjectionMode = mode;
+    if (
+      options?.orthoHalfHeight !== undefined &&
+      Number.isFinite(options.orthoHalfHeight) &&
+      options.orthoHalfHeight > 0
+    ) {
+      this.orthoHalfHeight = Math.max(0.5, options.orthoHalfHeight);
+    }
+    if (options?.fov !== undefined && Number.isFinite(options.fov) && options.fov > 1) {
+      this.camera.fov = Math.min(175, Math.max(1, options.fov));
+    }
+    if (options?.near !== undefined && Number.isFinite(options.near) && options.near > 0) {
+      this.camera.near = options.near;
+    }
+    if (
+      options?.far !== undefined &&
+      (options.far === Infinity || (Number.isFinite(options.far) && options.far > this.camera.near))
+    ) {
+      this.camera.far = options.far;
+    }
+    this.camera.aspect = Math.max(0.1, this.width / Math.max(1, this.height));
+    this.camera.updateProjectionMatrix();
+    this.csmShadowNode?.updateFrustums();
+    if (!this.csmShadowNode) {
+      this.updateMobileSingleCascadeFrustum();
+    }
+  }
+
+  private recordGpuError(message: string): void {
+    this.gpuErrorRing[this.gpuErrorRingCursor] = message;
+    this.gpuErrorRingCursor = (this.gpuErrorRingCursor + 1) % GPU_ERROR_RING_CAPACITY;
+    if (this.gpuErrorRingCount < GPU_ERROR_RING_CAPACITY) {
+      this.gpuErrorRingCount += 1;
+    }
+  }
+
+  public getRecentGpuErrors(): string[] {
+    const out: string[] = [];
+    const start =
+      (this.gpuErrorRingCursor - this.gpuErrorRingCount + GPU_ERROR_RING_CAPACITY) %
+      GPU_ERROR_RING_CAPACITY;
+    for (let i = 0; i < this.gpuErrorRingCount; i++) {
+      const msg = this.gpuErrorRing[(start + i) % GPU_ERROR_RING_CAPACITY];
+      if (msg !== undefined) out.push(msg);
+    }
+    return out;
+  }
+
+  public async flushGpuWork(): Promise<void> {
+    if (this.deviceLost) return;
+    const backend = (
+      this.renderer as unknown as {
+        backend?: {
+          device?: { queue?: { onSubmittedWorkDone?: () => Promise<void> } };
+          gl?: WebGL2RenderingContext;
+        };
+      }
+    ).backend;
+    const onDone = backend?.device?.queue?.onSubmittedWorkDone;
+    if (typeof onDone === 'function') {
+      await onDone.call(backend!.device!.queue);
+    } else if (backend?.gl && typeof backend.gl.finish === 'function') {
+      backend.gl.finish();
+    }
+  }
+
+  public getVisualDebugMode(): VisualDebugMode {
+    return this.visualProofController?.currentMode ?? 'pbr';
+  }
+
+  public async setVisualDebugMode(
+    mode: VisualDebugMode | null,
+    options?: VisualDebugOptions,
+  ): Promise<VisualProofCapabilityResult> {
+    const targetMode: VisualDebugMode = mode ?? 'pbr';
+    if (targetMode === 'pbr' && this.visualProofController === null) {
+      this.visualProofMode = false;
+      return {
+        supported: true,
+        mode: 'pbr',
+        drawCallsAdded: 0,
+      };
+    }
+    if (this.visualProofController === null) {
+      const { VisualProofDebugController } = await import('./visual-proof-debug.js');
+      this.visualProofController = new VisualProofDebugController({
+        scene: this.scene,
+        camera: this.camera,
+        quality: this.quality,
+        backend: this.backendKind,
+        postPipeline: this.postPipeline,
+        getDynamicEntityColliderSnapshots: () => this.collectDynamicColliderSnapshots(),
+        getStaticColliderMismatchSnapshots: () => this.collectStaticColliderMismatchSnapshots(),
+        getLodCullSnapshots: () => this.collectLodCullSnapshots(),
+        setAuxNavAiOverlays: (enabled) => {
+          this.navDebug.setVisible(enabled);
+          this.debugDraw.setVisible(enabled);
+        },
+      });
+    }
+    const result = this.visualProofController.setMode(targetMode, options);
+    if (result.supported) {
+      this.visualProofMode = targetMode !== 'pbr';
+    }
+    return result;
+  }
+
+  private collectDynamicColliderSnapshots(): VisualProofColliderEntityInput[] {
+    const out: VisualProofColliderEntityInput[] = [];
+    const instances = this.arenaSync.currentInstancesView;
+    if (!instances) return out;
+    const maxBuckets = Math.min(this.activeShellsPrevFrame.length, 32);
+    const seenOffsets = new Set<number>();
+    const maxSamples = 256;
+    for (let i = 0; i < maxBuckets && out.length < maxSamples; i++) {
+      const shell = this.activeShellsPrevFrame[i]!;
+      const first = (shell.uFirstInstance as unknown as { value?: number }).value ?? 0;
+      const count = shell.instancedGeometry.instanceCount;
+      const geom = shell.instancedGeometry;
+      if (!geom.boundingBox) geom.computeBoundingBox();
+      const bb = geom.boundingBox;
+      const hx = bb ? Math.max(0.1, (bb.max.x - bb.min.x) * 0.5) : 0.5;
+      const hy = bb ? Math.max(0.1, (bb.max.y - bb.min.y) * 0.5) : 0.5;
+      const hz = bb ? Math.max(0.1, (bb.max.z - bb.min.z) * 0.5) : 0.5;
+      for (let k = 0; k < count && out.length < maxSamples; k++) {
+        const idx = first + k;
+        if (seenOffsets.has(idx)) continue;
+        seenOffsets.add(idx);
+        const f = idx * RENDER_INSTANCE_FLOATS;
+        if (f + 7 >= instances.length) break;
+        const scale = instances[f + 3] ?? 1;
+        out.push({
+          position: [instances[f] ?? 0, instances[f + 1] ?? 0, instances[f + 2] ?? 0],
+          quat: [
+            instances[f + 4] ?? 0,
+            instances[f + 5] ?? 0,
+            instances[f + 6] ?? 0,
+            instances[f + 7] ?? 1,
+          ],
+          visualHalfExtents: [hx, hy, hz],
+          colliderHalfExtents: [hx, hy, hz],
+          scale,
+          hasMismatchCode: Math.abs(scale - 1.0) > 0.25,
+        });
+      }
+    }
+    return out;
+  }
+
+  private collectStaticColliderMismatchSnapshots(): VisualProofColliderStaticInput[] {
+    const out: VisualProofColliderStaticInput[] = [];
+    const blocks = this.staticArchitecture.blocks;
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i]!;
+      out.push({
+        center: [b.position[0], b.position[1], b.position[2]],
+        halfExtents: [b.halfExtents[0], b.halfExtents[1], b.halfExtents[2]],
+        kind: 'matched',
+      });
+    }
+    return out;
+  }
+
+  private collectLodCullSnapshots(): VisualProofLodSampleInput[] {
+    const out: VisualProofLodSampleInput[] = [];
+    const instances = this.arenaSync.currentInstancesView;
+    if (!instances) return out;
+    const camPos = this.camera.position;
+    const maxSamples = 128;
+    for (let i = 0; i < this.activeShellsPrevFrame.length && out.length < maxSamples; i++) {
+      const shell = this.activeShellsPrevFrame[i]!;
+      const first = (shell.uFirstInstance as unknown as { value?: number }).value ?? 0;
+      const count = shell.instancedGeometry.instanceCount;
+      for (let k = 0; k < count && out.length < maxSamples; k++) {
+        const f = (first + k) * RENDER_INSTANCE_FLOATS;
+        if (f + 3 >= instances.length) break;
+        const px = instances[f] ?? 0;
+        const py = instances[f + 1] ?? 0;
+        const pz = instances[f + 2] ?? 0;
+        const sc = Math.max(0.1, Math.abs(instances[f + 3] ?? 1));
+        const dist = Math.hypot(px - camPos.x, py - camPos.y, pz - camPos.z);
+        const tier = this.selectCohortLodLevel(shell.meshId, dist, sc) as 0 | 1 | 2;
+        out.push({
+          position: [px, py, pz],
+          radius: sc * 0.5,
+          lodTier: tier,
+          culled: false,
+        });
+      }
+    }
+    return out;
+  }
+
+  public getSceneGraphSummary(): EngineSceneGraphSummary {
+    const rootChildren: EngineSceneGraphNodeSummary[] = [];
+    for (let i = 0; i < this.scene.children.length; i++) {
+      const ch = this.scene.children[i]!;
+      rootChildren.push({
+        name: ch.name || ch.type,
+        type: ch.type,
+        visible: ch.visible,
+        childCount: ch.children.length,
+      });
+    }
+    const chunks =
+      typeof this.staticWorld.getAllChunks === 'function'
+        ? this.staticWorld.getAllChunks()
+        : [];
+    const staticWorldDrawCalls =
+      typeof this.staticWorld.getTotalDrawCalls === 'function'
+        ? this.staticWorld.getTotalDrawCalls()
+        : chunks.reduce((acc, chunk) => acc + chunk.drawCallCount, 0);
+    return {
+      sceneName: this.scene.name || 'EngineScene',
+      staticBlockCount: this.staticArchitecture.blocks.length,
+      staticWorldChunkCount: chunks.length,
+      staticWorldDrawCalls,
+      activeCohortShellCount: this.activeShellsPrevFrame.length,
+      activeLights: this.clusteredLighting?.currentActiveLightCount ?? 0,
+      activeDecals: this.clusteredLighting?.currentActiveDecalCount ?? 0,
+      rootChildren,
+    };
+  }
+
+  public getActiveCohortShellBreakdown(): Array<{
+    readonly meshId: number;
+    readonly materialId: number;
+    readonly firstInstance: number;
+    readonly instanceCount: number;
+    readonly isVatAnimated: boolean;
+    readonly isIndirectEnabled: boolean;
+  }> {
+    return this.activeShellsPrevFrame.map((shell) => ({
+      meshId: shell.meshId,
+      materialId: shell.materialId,
+      firstInstance: (shell.uFirstInstance as unknown as { value?: number }).value ?? 0,
+      instanceCount: shell.instancedGeometry.instanceCount,
+      isVatAnimated: shell.isVatAnimated,
+      isIndirectEnabled: shell.isIndirectEnabled,
+    }));
+  }
+
   private applyCameraPoseOverride(): void {
     this.camera.position.copy(this.cameraOverridePos);
     this.camera.quaternion.copy(this.cameraOverrideQuat);
@@ -1356,7 +1708,7 @@ export class EngineRenderer {
       meshId,
       materialId,
       baseGeom,
-      matSpec,
+      this.visualProofMode ? { ...matSpec, visualProofMode: true } : matSpec,
       this.storageResources,
       castShadow,
       receiveShadow,
@@ -1427,6 +1779,7 @@ export class EngineRenderer {
           if (wasmHash !== expectedHash) {
             const msg = `VAT clipTableHash mismatch on meshId=${vatMeshId}: Wasm=${wasmHash}, expected=${expectedHash}`;
             if (!isUnsetSentinel || this.options.strictVatClipHash === true) {
+              this.recordGpuError(`[${this.backendKind}:VatClipTableMismatch] ${msg}`);
               this.options.onError?.({
                 api: this.backendKind,
                 type: 'VatClipTableMismatch',
@@ -1486,9 +1839,17 @@ export class EngineRenderer {
     }
 
     if (options?.syncCamera ?? true) {
+      const savedFar = this.camera.far;
       const projectionChanged = this.arenaSync.applyCameraFromHeader(this.camera);
       if (this.cameraPoseOverrideActive) {
+        if (this.cameraProjectionMode === 'orthographic') {
+          this.camera.far = savedFar;
+          this.camera.updateProjectionMatrix();
+        }
         this.applyCameraPoseOverride();
+      } else if (this.cameraProjectionMode === 'orthographic') {
+        this.camera.far = savedFar;
+        this.camera.updateProjectionMatrix();
       }
       if (projectionChanged) {
         this.csmShadowNode?.updateFrustums();
@@ -1607,6 +1968,10 @@ export class EngineRenderer {
       shell.instancedGeometry.instanceCount = clampedCount;
       shell.mesh.visible = true;
       this.activeShellsPrevFrame.push(shell);
+    }
+
+    if (this.visualProofController && this.visualProofController.currentMode !== 'pbr') {
+      this.visualProofController.refreshDynamicOverlay();
     }
 
     this.renderCurrentScene(options?.telemetry);
@@ -1748,6 +2113,10 @@ export class EngineRenderer {
 
     this.postPipeline?.dispose();
     this.postPipeline = null;
+
+    this.visualProofController?.dispose();
+    this.visualProofController = null;
+    this.visualProofMode = false;
 
     this.hud?.dispose();
     this.hud = null;

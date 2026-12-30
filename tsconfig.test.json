@@ -28,6 +28,8 @@
       "@gerry-engine/gameplay": ["./packages/gameplay/src/index.ts"],
       "@gerry-engine/vite-plugin": ["./packages/vite-plugin/src/index.d.mts"],
       "@gerry-engine/cli": ["./packages/cli/src/index.d.mts"],
+      "@gerry-engine/mcp/core": ["./packages/mcp/src/core/index.ts"],
+      "@gerry-engine/mcp": ["./packages/mcp/src/index.ts"],
       "create-gerry-game": ["./packages/create-gerry-game/src/index.d.mts"]
     }
   },

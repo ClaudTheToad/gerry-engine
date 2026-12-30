@@ -154,10 +154,11 @@ Measured empirically on `rustc 1.98.1`, `pnpm 10.22.0` (targeting `Node ^22.22.2
 | `@gerry-engine/audio-host` | 240.9 KB | 84.6 KB | 72.1 KB |
 | `@gerry-engine/audio-pack` | 8.1 KB | 3.8 KB | 3.4 KB |
 | `@gerry-engine/audio-three` | 3.0 KB | 1.4 KB | 1.3 KB |
-| `@gerry-engine/gameplay` | 135.3 KB | 42.4 KB | 37.7 KB |
+| `@gerry-engine/gameplay` | 194.1 KB | 63.3 KB | 56.2 KB |
+| `@gerry-engine/mcp` | 180.2 KB | 56.1 KB | 49.7 KB |
 | `@gerry-engine/platform-input` | 45.3 KB | 10.9 KB | 9.7 KB |
-| `@gerry-engine/renderer-webgpu` | 202.4 KB | 60.4 KB | 51.5 KB |
-| `@gerry-engine/runtime` | 95.4 KB | 30.8 KB | 27.8 KB |
+| `@gerry-engine/renderer-webgpu` | 223.2 KB | 66.8 KB | 57.0 KB |
+| `@gerry-engine/runtime` | 144.1 KB | 42.0 KB | 37.7 KB |
 | `@gerry-engine/ui-layer` | 55.5 KB | 13.3 KB | 11.7 KB |
 <!-- claims:end -->
 

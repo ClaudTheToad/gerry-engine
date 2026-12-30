@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "gerry-mcp": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/bin/gerry-mcp.bundle.mjs",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

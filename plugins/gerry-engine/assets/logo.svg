@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <polygon
+    points="64,14 108,39 108,89 64,114 20,89 20,39"
+    fill="#0F172A"
+    stroke="#2DD4BF"
+    stroke-width="6"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M64 14 L64 64 L108 39 M64 64 L20 39 M64 64 L64 114"
+    stroke="#1E293B"
+    stroke-width="3"
+    stroke-linecap="round"
+  />
+  <path
+    d="M84 48 C78 39 67 36 56 39 C42 43 35 57 38 71 C41 85 55 93 70 90 C81 88 89 79 90 67 H66"
+    stroke="#F8FAFC"
+    stroke-width="9"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="90" cy="67" r="6" fill="#F59E0B" />
+</svg>

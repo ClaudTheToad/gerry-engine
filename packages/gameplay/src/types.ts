@@ -1550,6 +1550,9 @@ export interface RecordedAudioEvent {
   readonly z?: number;
   readonly attach?: Entity;
   readonly fadeMs?: number;
+  readonly paramId?: number;
+  readonly valueF32?: number;
+  readonly smoothMs?: number;
 }
 
 export interface HeadlessInputFrame {
@@ -1577,6 +1580,7 @@ export interface HeadlessGameOptions<M extends GameManifest = GameManifest> {
   readonly sceneGcolBytes?: Uint8Array;
   readonly sceneBundleBytes?: ArrayBuffer | Uint8Array;
   readonly audioDsp?: boolean;
+  readonly recordAudioPcm?: boolean;
   readonly strict?: StrictMode;
   readonly onDiagnostic?: (diag: GerryDiagnostic) => void;
   readonly onUiState?: (slots: Float32Array) => void;
@@ -1694,6 +1698,36 @@ export interface SpatialOracle {
   runAll(opts?: SpatialOracleRunAllOptions): SpatialOracleReport;
 }
 
+export interface AudioProofOptions {
+  readonly captureWav?: boolean;
+}
+
+export interface AudioProofTelemetry {
+  readonly activeVoices: number;
+  readonly underruns: number;
+  readonly droppedPackets: number;
+  readonly peakL: number;
+  readonly peakR: number;
+}
+
+export interface AudioProofMetrics {
+  readonly peakL: number;
+  readonly peakR: number;
+  readonly rmsL: number;
+  readonly rmsR: number;
+  readonly stereoDiffEnergy: number;
+  readonly clippedSamples: number;
+  readonly nonFiniteSamples: number;
+  readonly totalFrames: number;
+}
+
+export interface AudioProofReport {
+  readonly enabled: boolean;
+  readonly telemetry: AudioProofTelemetry;
+  readonly metrics: AudioProofMetrics;
+  readonly wavBase64?: string;
+}
+
 export interface HeadlessGameSession<M extends GameManifest = GameManifest> {
   readonly hostMode: 'headless';
   readonly dim: 2 | 3;
@@ -1717,6 +1751,7 @@ export interface HeadlessGameSession<M extends GameManifest = GameManifest> {
   exportTrace(): GerryReplayTraceV1;
   stateHash(): string;
   snapshot(): HeadlessSnapshot;
+  audioProof(opts?: AudioProofOptions): AudioProofReport;
   oracle(): SpatialOracle;
   dispose(): Promise<void>;
 }

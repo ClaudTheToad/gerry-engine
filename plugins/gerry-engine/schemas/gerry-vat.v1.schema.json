@@ -1,0 +1,330 @@
+{
+  "$id": "https://gerry-engine.dev/schemas/gerry-vat.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": true,
+  "description": "Cooked Vertex Animation Texture manifest (gerry.vat/1).",
+  "properties": {
+    "clipTableHash": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "clips": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "durationSec": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "events": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "phase": {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "name",
+                "phase"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "firstFrame": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fps": {
+            "minimum": 1,
+            "type": "number"
+          },
+          "frameCount": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "hold": {
+            "type": "boolean"
+          },
+          "id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "loop": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "rootDisplacement": {
+            "items": false,
+            "maxItems": 3,
+            "minItems": 3,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "type": "array"
+          },
+          "rootMotion": {
+            "enum": [
+              "strip-xz",
+              "strip-xyz",
+              "keep"
+            ]
+          },
+          "seamErrorMm": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "speedMps": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "strideMeters": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "firstFrame",
+          "frameCount"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "fps": {
+      "minimum": 1,
+      "type": "number"
+    },
+    "lod1": {
+      "additionalProperties": true,
+      "properties": {
+        "clipTableHash": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mesh": {
+          "type": "object"
+        },
+        "payloadSha256": {
+          "type": "object"
+        },
+        "textures": {
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "mesh": {
+      "additionalProperties": false,
+      "properties": {
+        "bindBounds": {
+          "items": false,
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ],
+          "type": "array"
+        },
+        "cullRadius": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "file": {
+          "type": "string"
+        },
+        "triangleCount": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "vertexCount": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "file",
+        "vertexCount"
+      ],
+      "type": "object"
+    },
+    "payloadSha256": {
+      "additionalProperties": false,
+      "properties": {
+        "nrm": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "pos": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pos"
+      ],
+      "type": "object"
+    },
+    "schema": {
+      "const": "gerry.vat/1"
+    },
+    "source": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "textures": {
+      "additionalProperties": false,
+      "properties": {
+        "normal": {
+          "additionalProperties": false,
+          "properties": {
+            "encoding": {
+              "type": "string"
+            },
+            "file": {
+              "type": "string"
+            },
+            "height": {
+              "type": "number"
+            },
+            "layout": {
+              "type": "string"
+            },
+            "precision": {
+              "type": "string"
+            },
+            "supercompression": {
+              "type": "string"
+            },
+            "vkFormat": {
+              "type": "string"
+            },
+            "width": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "height",
+            "width"
+          ],
+          "type": "object"
+        },
+        "position": {
+          "additionalProperties": false,
+          "properties": {
+            "encoding": {
+              "type": "string"
+            },
+            "file": {
+              "type": "string"
+            },
+            "height": {
+              "type": "number"
+            },
+            "layout": {
+              "type": "string"
+            },
+            "precision": {
+              "type": "string"
+            },
+            "supercompression": {
+              "type": "string"
+            },
+            "vkFormat": {
+              "type": "string"
+            },
+            "width": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "height",
+            "width"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "position"
+      ],
+      "type": "object"
+    },
+    "warnings": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema",
+    "mesh",
+    "textures",
+    "clipTableHash",
+    "clips"
+  ],
+  "title": "GerryVatManifestV1",
+  "type": "object"
+}

@@ -63,6 +63,37 @@ interface WorkerScopeLike {
   postMessage(message: WorkerOutgoingMessage, transfer?: Transferable[]): void;
 }
 
+const UNINITIALIZED_CORE_MSG =
+  'Gameplay worker runtime core is not initialized or already disposed';
+
+function postMissingCoreError(workerSelf: WorkerScopeLike, requestId: number): void {
+  workerSelf.postMessage({
+    type: 'ERROR',
+    requestId,
+    message: UNINITIALIZED_CORE_MSG,
+  });
+}
+
+function getRpcRequestId(msg: WorkerIncomingMessage): number | undefined {
+  switch (msg.type) {
+    case 'REQUEST_METRICS':
+    case 'REQUEST_NAV_SNAPSHOT':
+    case 'REQUEST_AI_SNAPSHOT':
+    case 'PROBE_ASSET_STREAMING':
+    case 'PROBE_VOICE_OCCLUSION':
+    case 'PROBE_ENTITY_POSES':
+    case 'REQUEST_WORLD_STATE_HASH':
+    case 'STEP_TICKS':
+    case 'INSPECT_SIM_QUERY':
+    case 'PROJECT_WORLD_AABB':
+    case 'FLUSH_GPU_WORK':
+    case 'SET_VISUAL_DEBUG_MODE':
+      return msg.requestId;
+    default:
+      return undefined;
+  }
+}
+
 async function resolveWorkerGame<M extends GameManifest>(
   gameOrLoader: GameDefinition<M> | LazyGameLoader<M>,
 ): Promise<GameDefinition<M>> {
@@ -197,6 +228,8 @@ export function hostGameWorker<M extends GameManifest>(
             skipDefaultStaticArchitectureMesh: msg.skipDefaultStaticArchitectureMesh,
             enableIndirectCulling: msg.enableIndirectCulling,
             indirectCullingMinInstances: msg.indirectCullingMinInstances,
+            visualProofMode: msg.visualProofMode,
+            visualProofOptions: msg.visualProofOptions,
             gameHost,
             uploadSounds: (requests) => soundUploader.uploadSounds(requests),
             onUiStateSnapshot: (slots) => {
@@ -289,50 +322,34 @@ export function hostGameWorker<M extends GameManifest>(
           }
           break;
         case 'REQUEST_METRICS':
-          if (core) {
-            workerSelf.postMessage({
-              type: 'METRICS',
-              requestId: msg.requestId,
-              metrics: core.getMetricsSnapshot(),
-            });
-          } else {
-            workerSelf.postMessage({
-              type: 'ERROR',
-              requestId: msg.requestId,
-              message: 'Gameplay worker runtime core is not initialized or already disposed',
-            });
+          if (!core) {
+            postMissingCoreError(workerSelf, msg.requestId);
+            break;
           }
+          workerSelf.postMessage({
+            type: 'METRICS',
+            requestId: msg.requestId,
+            metrics: core.getMetricsSnapshot(),
+          });
           break;
         case 'REQUEST_NAV_SNAPSHOT':
-          if (core) {
-            postNavSnapshot(core, msg.requestId);
-          } else {
-            workerSelf.postMessage({
-              type: 'ERROR',
-              requestId: msg.requestId,
-              message: 'Gameplay worker runtime core is not initialized or already disposed',
-            });
+          if (!core) {
+            postMissingCoreError(workerSelf, msg.requestId);
+            break;
           }
+          postNavSnapshot(core, msg.requestId);
           break;
         case 'REQUEST_AI_SNAPSHOT':
-          if (core) {
-            postAiSnapshot(core, msg.requestId);
-          } else {
-            workerSelf.postMessage({
-              type: 'ERROR',
-              requestId: msg.requestId,
-              message: 'Gameplay worker runtime core is not initialized or already disposed',
-            });
+          if (!core) {
+            postMissingCoreError(workerSelf, msg.requestId);
+            break;
           }
+          postAiSnapshot(core, msg.requestId);
           break;
         case 'PROBE_ASSET_STREAMING': {
           if (enqueuedGeneration !== sessionGeneration) return;
           if (!core) {
-            workerSelf.postMessage({
-              type: 'ERROR',
-              requestId: msg.requestId,
-              message: 'Gameplay worker runtime core is not initialized or already disposed',
-            });
+            postMissingCoreError(workerSelf, msg.requestId);
             break;
           }
           const result = await core.probeAssetStreaming(msg.request);
@@ -344,13 +361,9 @@ export function hostGameWorker<M extends GameManifest>(
           });
           break;
         }
-        case 'PROBE_VOICE_OCCLUSION': {
+        case 'PROBE_VOICE_OCCLUSION':
           if (!core) {
-            workerSelf.postMessage({
-              type: 'ERROR',
-              requestId: msg.requestId,
-              message: 'Gameplay worker runtime core is not initialized or already disposed',
-            });
+            postMissingCoreError(workerSelf, msg.requestId);
             break;
           }
           workerSelf.postMessage({
@@ -359,14 +372,9 @@ export function hostGameWorker<M extends GameManifest>(
             occlusion: core.readVoiceOcclusion(msg.voiceId),
           });
           break;
-        }
-        case 'PROBE_ENTITY_POSES': {
+        case 'PROBE_ENTITY_POSES':
           if (!core) {
-            workerSelf.postMessage({
-              type: 'ERROR',
-              requestId: msg.requestId,
-              message: 'Gameplay worker runtime core is not initialized or already disposed',
-            });
+            postMissingCoreError(workerSelf, msg.requestId);
             break;
           }
           workerSelf.postMessage({
@@ -375,7 +383,6 @@ export function hostGameWorker<M extends GameManifest>(
             poses: core.readEntityPoses(msg.entityIds),
           });
           break;
-        }
         case 'SET_GTAO_ENABLED':
           if (core) {
             await core.setGtaoEnabled(msg.enabled);
@@ -387,13 +394,9 @@ export function hostGameWorker<M extends GameManifest>(
         case 'SET_PROJECTED_DECALS':
           core?.setProjectedDecals(msg.decals);
           break;
-        case 'REQUEST_WORLD_STATE_HASH': {
+        case 'REQUEST_WORLD_STATE_HASH':
           if (!core) {
-            workerSelf.postMessage({
-              type: 'ERROR',
-              requestId: msg.requestId,
-              message: 'Gameplay worker runtime core is not initialized or already disposed',
-            });
+            postMissingCoreError(workerSelf, msg.requestId);
             break;
           }
           workerSelf.postMessage({
@@ -402,7 +405,6 @@ export function hostGameWorker<M extends GameManifest>(
             hash: core.readWorldStateHash(),
           });
           break;
-        }
         case 'GAME_CMD':
           core?.enqueueGameCommand(msg.name, msg.payload);
           break;
@@ -413,7 +415,7 @@ export function hostGameWorker<M extends GameManifest>(
               type: 'GAME_RPC_RES',
               requestId: msg.requestId,
               ok: false,
-              error: 'Gameplay worker runtime core is not initialized or already disposed',
+              error: UNINITIALIZED_CORE_MSG,
             });
             break;
           }
@@ -440,11 +442,7 @@ export function hostGameWorker<M extends GameManifest>(
         case 'STEP_TICKS': {
           if (enqueuedGeneration !== sessionGeneration) return;
           if (!core) {
-            workerSelf.postMessage({
-              type: 'ERROR',
-              requestId: msg.requestId,
-              message: 'Gameplay worker runtime core is not initialized or already disposed',
-            });
+            postMissingCoreError(workerSelf, msg.requestId);
             break;
           }
           const stepped = await core.stepTicks(msg.ticks);
@@ -469,13 +467,9 @@ export function hostGameWorker<M extends GameManifest>(
             ...(msg.debug !== undefined ? { debug: msg.debug } : {}),
           });
           break;
-        case 'INSPECT_SIM_QUERY': {
+        case 'INSPECT_SIM_QUERY':
           if (!core) {
-            workerSelf.postMessage({
-              type: 'ERROR',
-              requestId: msg.requestId,
-              message: 'Gameplay worker runtime core is not initialized or already disposed',
-            });
+            postMissingCoreError(workerSelf, msg.requestId);
             break;
           }
           workerSelf.postMessage({
@@ -484,20 +478,46 @@ export function hostGameWorker<M extends GameManifest>(
             data: core.executeInspectQuery(msg.query),
           });
           break;
-        }
-        case 'PROJECT_WORLD_AABB': {
+        case 'PROJECT_WORLD_AABB':
           if (!core) {
-            workerSelf.postMessage({
-              type: 'ERROR',
-              requestId: msg.requestId,
-              message: 'Gameplay worker runtime core is not initialized or already disposed',
-            });
+            postMissingCoreError(workerSelf, msg.requestId);
             break;
           }
           workerSelf.postMessage({
             type: 'PROJECT_WORLD_AABB_RESULT',
             requestId: msg.requestId,
             result: core.projectWorldAabb(msg.min, msg.max),
+          });
+          break;
+        case 'SET_CAMERA_PROJECTION':
+          core?.setCameraProjection(msg.mode, msg.options);
+          break;
+        case 'FLUSH_GPU_WORK': {
+          if (enqueuedGeneration !== sessionGeneration) return;
+          if (!core) {
+            postMissingCoreError(workerSelf, msg.requestId);
+            break;
+          }
+          await core.flushGpuWork();
+          if (enqueuedGeneration !== sessionGeneration) return;
+          workerSelf.postMessage({
+            type: 'GPU_WORK_FLUSHED',
+            requestId: msg.requestId,
+          });
+          break;
+        }
+        case 'SET_VISUAL_DEBUG_MODE': {
+          if (enqueuedGeneration !== sessionGeneration) return;
+          if (!core) {
+            postMissingCoreError(workerSelf, msg.requestId);
+            break;
+          }
+          const result = await core.setVisualDebugMode(msg.mode, msg.options);
+          if (enqueuedGeneration !== sessionGeneration) return;
+          workerSelf.postMessage({
+            type: 'VISUAL_DEBUG_MODE_RESULT',
+            requestId: msg.requestId,
+            result,
           });
           break;
         }
@@ -509,22 +529,21 @@ export function hostGameWorker<M extends GameManifest>(
           }
           workerSelf.postMessage({ type: 'DISPOSED' });
           break;
+        case 'SOUNDS_UPLOADED':
+          // Handled synchronously via soundUploader.handleMessage(msg) in onmessage.
+          break;
+        default: {
+          const exhaustive: never = msg;
+          throw new Error(
+            `Unhandled gameplay worker incoming message: ${String(
+              (exhaustive as { type?: unknown })?.type ?? exhaustive,
+            )}`,
+          );
+        }
       }
     } catch (err) {
       const message = err instanceof Error ? `${err.message}\n${err.stack ?? ''}` : String(err);
-      const requestId =
-        msg.type === 'REQUEST_METRICS' ||
-        msg.type === 'REQUEST_NAV_SNAPSHOT' ||
-        msg.type === 'REQUEST_AI_SNAPSHOT' ||
-        msg.type === 'PROBE_ASSET_STREAMING' ||
-        msg.type === 'PROBE_VOICE_OCCLUSION' ||
-        msg.type === 'PROBE_ENTITY_POSES' ||
-        msg.type === 'REQUEST_WORLD_STATE_HASH' ||
-        msg.type === 'STEP_TICKS' ||
-        msg.type === 'INSPECT_SIM_QUERY' ||
-        msg.type === 'PROJECT_WORLD_AABB'
-          ? msg.requestId
-          : undefined;
+      const requestId = getRpcRequestId(msg);
       workerSelf.postMessage(
         requestId !== undefined ? { type: 'ERROR', requestId, message } : { type: 'ERROR', message },
       );

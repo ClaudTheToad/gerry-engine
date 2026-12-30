@@ -4,9 +4,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EXIT_ERROR, EXIT_OK } from './constants.mjs';
 import { printCliJsonEnvelope } from './json-envelope.mjs';
 import {
+  getCliResourceCandidates,
   isPathWithinRoot,
   loadManifestShapeNamesPassive,
+  loadSchema,
   resolveCanonicalPath,
+  validateAgainstSchema,
   validateSceneDocument,
 } from './scene-validator.mjs';
 
@@ -20,37 +23,39 @@ const GHOST_MAX_COVERAGE_THRESHOLD = 0.05;
 const OVERLAP_MIN_DEPTH_M = 0.05;
 const OVERLAP_MIN_RATIO = 0.1;
 
-let cachedCookerApis = null;
+const cachedCookerApisByDir = new Map();
 
-async function loadCookerOracleApis() {
-  if (cachedCookerApis) {
-    return cachedCookerApis;
-  }
-  const baseCandidates = [
-    resolve(__dirname, '../../../tools/asset-cooker'),
-    resolve(__dirname, '../cooker'),
-  ];
+async function loadCookerOracleApis(options = {}) {
+  const baseCandidates = getCliResourceCandidates('cooker', '', options);
   const baseDir = baseCandidates.find((dir) => existsSync(resolve(dir, 'gltf/glb-bounds.mjs')));
   if (!baseDir) {
     throw new Error(
       `Could not locate tools/asset-cooker or bundled cooker directory (searched: ${baseCandidates.join(', ')}).`,
     );
   }
-  const [glbBoundsMod, writeGcolMod, gcolConstMod, bundleMod] = await Promise.all([
+  if (cachedCookerApisByDir.has(baseDir)) {
+    return cachedCookerApisByDir.get(baseDir);
+  }
+  const [glbBoundsMod, writeGcolMod, gcolConstMod, bundleMod, cookerCliMod, vatBakeMod] = await Promise.all([
     import(pathToFileURL(resolve(baseDir, 'gltf/glb-bounds.mjs')).href),
     import(pathToFileURL(resolve(baseDir, 'gcol/write-gcol.mjs')).href),
     import(pathToFileURL(resolve(baseDir, 'gcol/constants.mjs')).href),
     import(pathToFileURL(resolve(baseDir, 'bundle/scene-bundle.mjs')).href),
+    import(pathToFileURL(resolve(baseDir, 'cli.mjs')).href),
+    import(pathToFileURL(resolve(baseDir, 'vat/bake.mjs')).href),
   ]);
-  cachedCookerApis = {
+  const apis = {
     extractGlbBoundsZeroDep: glbBoundsMod.extractGlbBoundsZeroDep,
     inspectGcolBuffer: writeGcolMod.inspectGcolBuffer,
     gcolConst: gcolConstMod,
     unpackSceneBundle: bundleMod.unpackSceneBundle,
     splitAssetRef: bundleMod.splitAssetRef,
     normalizeBundlePath: bundleMod.normalizeBundlePath,
+    inspectKtx2File: cookerCliMod.inspectKtx2File,
+    inspectVatFile: vatBakeMod.inspectVatFile,
   };
-  return cachedCookerApis;
+  cachedCookerApisByDir.set(baseDir, apis);
+  return apis;
 }
 
 function isPlainObject(value) {
@@ -562,15 +567,42 @@ function inspectScenePayload({ scene, sceneDir, rootDir, bundleReader, options, 
     return { parsed: glbCache.get(resolved.key), fragment: resolved.fragment, key: resolved.key };
   };
 
+function resolveSceneGcolRef(scene, rawRef) {
+  if (typeof rawRef !== 'string' || rawRef.length === 0) return null;
+  const assets = isPlainObject(scene?.assets) ? scene.assets : null;
+  if (
+    assets &&
+    Object.prototype.hasOwnProperty.call(assets, rawRef) &&
+    rawRef !== 'shapes' &&
+    rawRef !== 'vatArchetypes' &&
+    rawRef !== 'heroArchetypes' &&
+    rawRef !== 'sounds'
+  ) {
+    const entry = assets[rawRef];
+    if (typeof entry === 'string' && entry.length > 0) {
+      return entry;
+    }
+    if (isPlainObject(entry)) {
+      const candidate =
+        entry.gcol ?? entry.gcolUrl ?? entry.url ?? entry.path ?? entry.file ?? entry.src;
+      if (typeof candidate === 'string' && candidate.length > 0) {
+        return candidate;
+      }
+    }
+  }
+  return rawRef;
+}
+
   // Load GCOL binary & shapes
   let gcolShapes = [];
-  const gcolRef =
+  const rawGcolRef =
     scene.collision?.gcol ??
     scene.collision?.gcolUrl ??
     scene.collision?.url ??
     scene.collision?.path ??
     scene.collision?.file ??
     scene.gcol;
+  const gcolRef = resolveSceneGcolRef(scene, rawGcolRef);
   if (typeof gcolRef === 'string' && gcolRef.length > 0) {
     const resolvedGcol = resolveFileOrBundleRef(gcolRef, sceneDir, rootDir, bundleReader);
     if (resolvedGcol) {
@@ -867,13 +899,176 @@ function inspectScenePayload({ scene, sceneDir, rootDir, bundleReader, options, 
   };
 }
 
+function parseAabbFilter(rawAabb) {
+  if (rawAabb === undefined || rawAabb === null) return null;
+  let nums;
+  if (Array.isArray(rawAabb)) {
+    nums = rawAabb.map((n) => Number(n));
+  } else if (typeof rawAabb === 'string') {
+    const parts = rawAabb.split(',').map((s) => s.trim()).filter((s) => s.length > 0);
+    if (parts.length !== 6) {
+      throw new Error(`Invalid --aabb filter '${rawAabb}': expected 6 comma-separated numbers <minX,minY,minZ,maxX,maxY,maxZ>.`);
+    }
+    nums = parts.map((p) => Number(p));
+  } else {
+    throw new Error('Invalid aabb filter: expected [minX,minY,minZ,maxX,maxY,maxZ] or comma-separated string.');
+  }
+  if (nums.length !== 6 || nums.some((n) => !Number.isFinite(n))) {
+    throw new Error('Invalid --aabb filter: all 6 bounds must be finite numbers.');
+  }
+  if (nums[0] > nums[3] || nums[1] > nums[4] || nums[2] > nums[5]) {
+    throw new Error('Invalid --aabb filter: min bounds must be <= max bounds on each axis.');
+  }
+  return nums;
+}
+
+function parseKindFilter(rawKind) {
+  if (rawKind === undefined || rawKind === null) return null;
+  const list = Array.isArray(rawKind)
+    ? rawKind.map((s) => String(s).trim()).filter(Boolean)
+    : String(rawKind).split(',').map((s) => s.trim()).filter(Boolean);
+  return list.length > 0 ? new Set(list) : null;
+}
+
+function filterAndBoundInspectResult({ rawDiags, baseSummary, options, rootDir }) {
+  const strict = Boolean(options.strict);
+  const compact = Boolean(options.compact);
+  const allBounds = Boolean(options.allBounds);
+  let maxBounds = 50;
+  if (allBounds) {
+    maxBounds = Infinity;
+  } else if (options.maxBounds !== undefined) {
+    if (
+      options.maxBounds !== Infinity &&
+      (!Number.isInteger(options.maxBounds) || options.maxBounds < 0)
+    ) {
+      throw new Error(
+        `Invalid non-negative integer value for maxBounds: '${String(options.maxBounds)}'.`,
+      );
+    }
+    maxBounds = options.maxBounds;
+  }
+
+  const entityFilter = typeof options.entity === 'string' && options.entity.trim().length > 0
+    ? options.entity.trim()
+    : null;
+  const kindSet = parseKindFilter(options.kind);
+  const aabbBounds = parseAabbFilter(options.aabb);
+  const hasFilters = Boolean(entityFilter || kindSet || aabbBounds);
+
+  const fullOt = Array.isArray(baseSummary.ot) ? baseSummary.ot : [];
+  const otTotalCount = fullOt.length;
+  const filteredOt = hasFilters
+    ? fullOt.filter((entry) => {
+        if (entityFilter) {
+          const matchesId =
+            entry.id === entityFilter ||
+            entry.id === `entity:${entityFilter}` ||
+            entry.id.startsWith(`entity:${entityFilter}:`);
+          if (!matchesId) return false;
+        }
+        if (kindSet && !kindSet.has(entry.kind)) {
+          return false;
+        }
+        if (aabbBounds) {
+          const [minX, minY, minZ, maxX, maxY, maxZ] = aabbBounds;
+          const eMin = entry.worldAabbMin;
+          const eMax = entry.worldAabbMax;
+          if (
+            !Array.isArray(eMin) ||
+            !Array.isArray(eMax) ||
+            eMax[0] < minX || eMin[0] > maxX ||
+            eMax[1] < minY || eMin[1] > maxY ||
+            eMax[2] < minZ || eMin[2] > maxZ
+          ) {
+            return false;
+          }
+        }
+        return true;
+      })
+    : fullOt;
+
+  let summary = { ...baseSummary };
+  if (hasFilters) {
+    summary.otFilteredCount = filteredOt.length;
+    summary.otFilters = {
+      ...(entityFilter ? { entity: entityFilter } : {}),
+      ...(kindSet ? { kind: [...kindSet].sort() } : {}),
+      ...(aabbBounds ? { aabb: aabbBounds } : {}),
+    };
+  }
+
+  if (compact) {
+    const { ot: _omitted, ...restSummary } = summary;
+    summary = {
+      ...restSummary,
+      otTotalCount,
+      otTruncated: filteredOt.length > 0,
+    };
+  } else {
+    const boundedOt = Number.isFinite(maxBounds) ? filteredOt.slice(0, maxBounds) : filteredOt;
+    summary = {
+      ...summary,
+      ot: boundedOt,
+      otTotalCount,
+      otTruncated: boundedOt.length < filteredOt.length,
+    };
+  }
+
+  const diagnostics = rawDiags.map((d) =>
+    strict && d.severity === 'warn'
+      ? { ...d, severity: 'error', promotedFromWarn: true }
+      : { ...d },
+  );
+  const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
+  const warningCount = diagnostics.filter((d) => d.severity === 'warn').length;
+  const ok = errorCount === 0;
+
+  return {
+    ok,
+    strict,
+    rootDir,
+    errorCount,
+    warningCount,
+    diagnostics,
+    summary,
+  };
+}
+
 /**
- * Passively inspects a `.gscene.json`, `.gscnb`, `.glb`, or `.gcol` asset/scene
- * with zero user JavaScript execution and strict `--root` confinement.
+ * Passively inspects an in-memory scene object (`gerry.scene/1`) without writing to disk.
+ */
+export async function inspectSceneObject(sceneObj, options = {}) {
+  const rootDir = resolveCanonicalPath(options.rootDir ?? options.root ?? process.cwd());
+  const sceneDir = resolveCanonicalPath(options.sceneDir ?? rootDir);
+  const apis = await loadCookerOracleApis({
+    rootDir,
+    cwd: options.cwd,
+    env: options.env,
+  });
+  const out = inspectScenePayload({
+    scene: sceneObj,
+    sceneDir,
+    rootDir,
+    bundleReader: null,
+    options,
+    apis,
+  });
+  return filterAndBoundInspectResult({
+    rawDiags: out.diagnostics,
+    baseSummary: out.summary,
+    options,
+    rootDir,
+  });
+}
+
+/**
+ * Passively inspects a `.gscene.json`, `.gscnb`, `.glb`, `.gcol`, `.ktx2`, or `.vat.json`
+ * asset/scene with zero user JavaScript execution and strict `--root` confinement.
  */
 export async function inspectAssetOrScene(targetPathRaw, options = {}) {
   if (typeof targetPathRaw !== 'string' || targetPathRaw.trim().length === 0) {
-    throw new Error('Missing inspect target (<scene.gscene.json|.gscnb|.glb|.gcol>).');
+    throw new Error('Missing inspect target (<scene.gscene.json|.gscnb|.glb|.gcol|.ktx2|.vat.json>).');
   }
   if (CONTROL_CHAR_RE.test(targetPathRaw)) {
     throw new Error('Refusing target path containing NUL or ASCII control characters.');
@@ -903,15 +1098,91 @@ export async function inspectAssetOrScene(targetPathRaw, options = {}) {
     throw new Error(`Inspect target file not found: '${absTarget}'.`);
   }
 
-  const apis = await loadCookerOracleApis();
-  const strict = Boolean(options.strict);
+  const apis = await loadCookerOracleApis({
+    rootDir,
+    cwd,
+    env: options.env,
+  });
   const rawBytes = readFileSync(absTarget);
   const lower = absTarget.toLowerCase();
 
   let rawDiags = [];
   let summary = {};
 
-  if (lower.endsWith('.glb')) {
+  if (lower.endsWith('.ktx2')) {
+    const ktx2Info = apis.inspectKtx2File(absTarget);
+    summary = {
+      kind: 'ktx2',
+      targetPath: absTarget,
+      rootDir,
+      ...ktx2Info,
+      ot: [],
+    };
+  } else if (lower.endsWith('.vat.json')) {
+    let parsedVat;
+    try {
+      parsedVat = JSON.parse(rawBytes.toString('utf8'));
+    } catch (err) {
+      throw new Error(
+        `Failed to parse VAT JSON '${absTarget}': ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const baseDir = dirname(absTarget);
+    const checkVatRefWithinRoot = (relRef, label) => {
+      if (typeof relRef !== 'string' || relRef.length === 0) return;
+      const absRef = resolve(baseDir, relRef);
+      if (!isPathWithinRoot(absRef, rootDir)) {
+        throw new Error(
+          `Refusing VAT ${label} escaping --root boundary (${rootDir}): ${absRef}`,
+        );
+      }
+    };
+    checkVatRefWithinRoot(parsedVat?.mesh?.file, 'mesh');
+    checkVatRefWithinRoot(parsedVat?.textures?.position?.file, 'position texture');
+    checkVatRefWithinRoot(parsedVat?.textures?.normal?.file, 'normal texture');
+    if (parsedVat?.lod1) {
+      checkVatRefWithinRoot(parsedVat.lod1?.mesh?.file, 'lod1 mesh');
+      checkVatRefWithinRoot(parsedVat.lod1?.textures?.position?.file, 'lod1 position texture');
+      checkVatRefWithinRoot(parsedVat.lod1?.textures?.normal?.file, 'lod1 normal texture');
+    }
+
+    try {
+      const vatSchema = loadSchema('gerry-vat.v1.schema.json', {
+        rootDir,
+        cwd,
+        env: options.env,
+      });
+      const schemaRes = validateAgainstSchema(parsedVat, vatSchema, {
+        unknownPropertySeverity: 'warn',
+      });
+      rawDiags.push(...schemaRes.diagnostics);
+    } catch {
+      // ignore if schema unavailable
+    }
+
+    let vatInfo = null;
+    try {
+      vatInfo = await apis.inspectVatFile(absTarget);
+    } catch (err) {
+      rawDiags.push({
+        code: 'GE_INSPECT_VAT_ERROR',
+        severity: 'error',
+        path: absTarget,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+    summary = {
+      kind: 'vat',
+      targetPath: absTarget,
+      rootDir,
+      ...(vatInfo ?? {
+        schema: parsedVat?.schema ?? null,
+        mesh: parsedVat?.mesh ?? null,
+        clips: Array.isArray(parsedVat?.clips) ? parsedVat.clips : [],
+      }),
+      ot: [],
+    };
+  } else if (lower.endsWith('.glb')) {
     const glb = apis.extractGlbBoundsZeroDep(rawBytes);
     rawDiags = glb.warnings.map((w) => ({
       code: 'GE_INSPECT_GLB_BOUNDS',
@@ -1038,61 +1309,12 @@ export async function inspectAssetOrScene(targetPathRaw, options = {}) {
     };
   }
 
-  // Fallback extension-less magic detection safety notice: GLB/GCOL extensions covered above
-  const compact = Boolean(options.compact);
-  const allBounds = Boolean(options.allBounds);
-  let maxBounds = 50;
-  if (allBounds) {
-    maxBounds = Infinity;
-  } else if (options.maxBounds !== undefined) {
-    if (
-      options.maxBounds !== Infinity &&
-      (!Number.isInteger(options.maxBounds) || options.maxBounds < 0)
-    ) {
-      throw new Error(
-        `Invalid non-negative integer value for maxBounds: '${String(options.maxBounds)}'.`,
-      );
-    }
-    maxBounds = options.maxBounds;
-  }
-
-  const fullOt = Array.isArray(summary.ot) ? summary.ot : [];
-  const otTotalCount = fullOt.length;
-  if (compact) {
-    const { ot: _omitted, ...restSummary } = summary;
-    summary = {
-      ...restSummary,
-      otTotalCount,
-      otTruncated: otTotalCount > 0,
-    };
-  } else {
-    const boundedOt = Number.isFinite(maxBounds) ? fullOt.slice(0, maxBounds) : fullOt;
-    summary = {
-      ...summary,
-      ot: boundedOt,
-      otTotalCount,
-      otTruncated: boundedOt.length < otTotalCount,
-    };
-  }
-
-  const diagnostics = rawDiags.map((d) =>
-    strict && d.severity === 'warn'
-      ? { ...d, severity: 'error', promotedFromWarn: true }
-      : { ...d },
-  );
-  const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
-  const warningCount = diagnostics.filter((d) => d.severity === 'warn').length;
-  const ok = errorCount === 0;
-
-  return {
-    ok,
-    strict,
+  return filterAndBoundInspectResult({
+    rawDiags,
+    baseSummary: summary,
+    options,
     rootDir,
-    errorCount,
-    warningCount,
-    diagnostics,
-    summary,
-  };
+  });
 }
 
 function parseInspectArgs(args) {
@@ -1101,6 +1323,9 @@ function parseInspectArgs(args) {
   let compact = false;
   let allBounds = false;
   let maxBounds;
+  let entity;
+  let kind;
+  let aabb;
   let strict = false;
   let timing = false;
   let json = false;
@@ -1176,13 +1401,52 @@ function parseInspectArgs(args) {
       allBounds = false;
       continue;
     }
+    if (flag === '--entity') {
+      const val = inlineVal !== undefined ? inlineVal : args[++i];
+      if (!val || val.startsWith('--')) {
+        throw new Error('Missing or invalid id for --entity.');
+      }
+      entity = val;
+      continue;
+    }
+    if (flag === '--kind') {
+      const val = inlineVal !== undefined ? inlineVal : args[++i];
+      if (!val || val.startsWith('-')) {
+        throw new Error('Missing or invalid kind for --kind.');
+      }
+      kind = val;
+      continue;
+    }
+    if (flag === '--aabb') {
+      const val = inlineVal !== undefined ? inlineVal : args[++i];
+      if (!val || (val.startsWith('-') && !/^-\d/.test(val))) {
+        throw new Error('Missing or invalid bounds for --aabb.');
+      }
+      aabb = parseAabbFilter(val);
+      continue;
+    }
     if (raw.startsWith('-')) {
       throw new Error(`Unknown flag '${raw}' for 'gerry inspect'.`);
     }
     positionals.push(raw);
   }
 
-  return { root, manifest, compact, allBounds, maxBounds, strict, timing, json, quiet, help, positionals };
+  return {
+    root,
+    manifest,
+    compact,
+    allBounds,
+    maxBounds,
+    entity,
+    kind,
+    aabb,
+    strict,
+    timing,
+    json,
+    quiet,
+    help,
+    positionals,
+  };
 }
 
 export async function runInspectCommand(argv, options = {}) {
@@ -1196,11 +1460,11 @@ export async function runInspectCommand(argv, options = {}) {
     if (parsed.help || parsed.positionals.length === 0) {
       if (!options.quiet && !parsed.json) {
         console.log(
-          'Usage: gerry inspect <scene.gscene.json|.gscnb|.glb|.gcol> [--root <dir>] [--manifest <path>] [--compact] [--max-bounds <N> | --all-bounds] [--strict] [--timing] [--json]',
+          'Usage: gerry inspect <scene.gscene.json|.gscnb|.glb|.gcol|.ktx2|.vat.json> [--root <dir>] [--manifest <path>] [--entity <id>] [--kind <kind>] [--aabb <minX,minY,minZ,maxX,maxY,maxZ>] [--compact] [--max-bounds <N> | --all-bounds] [--strict] [--timing] [--json]',
         );
       }
       if (parsed.help) return EXIT_OK;
-      throw new Error('Missing inspect target (<scene.gscene.json|.gscnb|.glb|.gcol>).');
+      throw new Error('Missing inspect target (<scene.gscene.json|.gscnb|.glb|.gcol|.ktx2|.vat.json>).');
     }
     if (parsed.positionals.length !== 1) {
       throw new Error(
@@ -1215,6 +1479,9 @@ export async function runInspectCommand(argv, options = {}) {
       compact: parsed.compact,
       allBounds: parsed.allBounds,
       maxBounds: parsed.maxBounds,
+      entity: parsed.entity,
+      kind: parsed.kind,
+      aabb: parsed.aabb,
       strict: parsed.strict || options.strict,
     });
 
