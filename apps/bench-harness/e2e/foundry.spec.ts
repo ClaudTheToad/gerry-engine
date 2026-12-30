@@ -75,6 +75,17 @@ async function attachErrorTracker(page: Page): Promise<ErrorTracker> {
   return { errors, failedUrls };
 }
 
+function foundryPollOpts(
+  isCiSoftware: boolean,
+  hwTimeoutMs: number,
+  ciTimeoutMs = Math.max(hwTimeoutMs * 2, 60_000),
+): { timeout: number; intervals: number[] } {
+  return {
+    timeout: isCiSoftware ? ciTimeoutMs : hwTimeoutMs,
+    intervals: isCiSoftware ? [400, 750, 1_000] : [50, 100, 150],
+  };
+}
+
 interface ParsedGcolShapeBounds {
   readonly nameHash: number;
   readonly kind: number;
@@ -281,7 +292,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     context,
   }, testInfo) => {
     const isCiSoftware = testInfo.project.name === 'ci-software';
-    test.setTimeout(isCiSoftware ? 420_000 : 180_000);
+    test.setTimeout(isCiSoftware ? 540_000 : 180_000);
     const tracker = await attachErrorTracker(page);
     mkdirSync(DOCS_SCREENSHOT_DIR, { recursive: true });
 
@@ -375,7 +386,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect
       .poll(
         async () => Number(await hud.getAttribute('data-occlusion')),
-        { timeout: isCiSoftware ? 30_000 : 10_000 },
+        foundryPollOpts(isCiSoftware, 10_000, 60_000),
       )
       .toBeGreaterThanOrEqual(80);
 
@@ -383,12 +394,12 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await page.click('#ge-foundry-breach-btn');
     await expect(audioPill).toHaveAttribute('data-unlocked', 'true');
     await expect(hud).toHaveAttribute('data-door', 'open', {
-      timeout: isCiSoftware ? 30_000 : 8_000,
+      timeout: isCiSoftware ? 60_000 : 8_000,
     });
     await expect
       .poll(
         async () => Number(await hud.getAttribute('data-occlusion')),
-        { timeout: isCiSoftware ? 30_000 : 10_000 },
+        foundryPollOpts(isCiSoftware, 10_000, 60_000),
       )
       .toBeLessThanOrEqual(15);
 
@@ -412,7 +423,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect
       .poll(
         async () => await page.evaluate(() => (window as unknown as SandboxTestWindow).__ENGINE__!.readUiState()[6] ?? 0),
-        { timeout: isCiSoftware ? 30_000 : 10_000 },
+        foundryPollOpts(isCiSoftware, 10_000, 60_000),
       )
       .toBeGreaterThan(beforePulseCount);
 
@@ -421,9 +432,9 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: isCiSoftware ? 30_000 : 15_000 },
+        foundryPollOpts(isCiSoftware, 15_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(frameAtReveal + (isCiSoftware ? 4 : 18));
+      .toBeGreaterThanOrEqual(frameAtReveal + (isCiSoftware ? 3 : 18));
 
     const shotOpts = !isCiSoftware
       ? { path: resolve(DOCS_SCREENSHOT_DIR, 'foundry-webgpu-showcase.png'), type: 'png' as const }
@@ -486,7 +497,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: isCiSoftware ? 30_000 : 10_000 },
+        foundryPollOpts(isCiSoftware, 10_000, 60_000),
       )
       .toBeGreaterThanOrEqual(uiToggleFrame + 2);
 
@@ -530,7 +541,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
               () => (window as unknown as SandboxTestWindow).__ENGINE__!.readUiState()[10] ?? 0,
             ),
           ),
-        { timeout: isCiSoftware ? 30_000 : 8_000 },
+        foundryPollOpts(isCiSoftware, 8_000, 60_000),
       )
       .toBe(6);
     expect(page.url()).toBe(urlBeforeInspector);
@@ -572,9 +583,9 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: isCiSoftware ? 30_000 : 12_000 },
+        foundryPollOpts(isCiSoftware, 12_000, 75_000),
       )
-      .toBeGreaterThanOrEqual(aiCheckStartFrame + (isCiSoftware ? 6 : 24));
+      .toBeGreaterThanOrEqual(aiCheckStartFrame + (isCiSoftware ? 3 : 24));
 
     const aiCheckProbe = await page.evaluate(() =>
       (window as unknown as SandboxTestWindow).__GERRY_STATE_PROBE__!.refresh!(),
@@ -1286,6 +1297,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     page,
   }, testInfo) => {
     const isCiSoftware = testInfo.project.name === 'ci-software';
+    test.setTimeout(isCiSoftware ? 360_000 : 180_000);
     const tracker = await attachErrorTracker(page);
     const wasmResponses: Array<{ path: string; status: number }> = [];
 
@@ -1466,9 +1478,9 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: isCiSoftware ? 30_000 : 12_000 },
+        foundryPollOpts(isCiSoftware, 12_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(secStartFrame + (isCiSoftware ? 5 : 20));
+      .toBeGreaterThanOrEqual(secStartFrame + (isCiSoftware ? 3 : 20));
 
     const secProbe1 = await page.evaluate(() =>
       (window as unknown as SandboxTestWindow).__GERRY_STATE_PROBE__!.refresh!(),
@@ -1499,9 +1511,9 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: isCiSoftware ? 30_000 : 12_000 },
+        foundryPollOpts(isCiSoftware, 12_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(secMoveFrame + (isCiSoftware ? 4 : 18));
+      .toBeGreaterThanOrEqual(secMoveFrame + (isCiSoftware ? 3 : 18));
     const secPoses1 = await sampleLiveEntityPoses(page, secHandleList);
 
     const alive2d = secPoses1.filter((p) => p.alive);

@@ -1234,7 +1234,7 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
         attackRange: 34.0,
         attackCooldownTicks: 34,
         maxHp: 320.0,
-        preferredRange: 26.0,
+        preferredRange: 2.0,
         flags: 0x18,
         attackTokenCost: 1,
         strafeWeight: 0.0,
