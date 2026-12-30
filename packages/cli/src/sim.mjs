@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { createRequire, registerHooks } from 'node:module';
+import { dirname, extname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EXIT_ERROR, EXIT_OK } from './constants.mjs';
 import { atomicWriteFile, findProjectRoot } from './fs-utils.mjs';
@@ -15,9 +15,366 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MONOREPO_ROOT = resolve(__dirname, '../../..');
+
+const RELATIVE_TS_PROBES = [
+  '.ts',
+  '.mts',
+  '.tsx',
+  '/index.ts',
+  '/index.mts',
+  '/index.tsx',
+  '.js',
+  '/index.js',
+  '.mjs',
+  '/index.mjs',
+];
+const JS_TO_TS_REPLACEMENTS = {
+  '.js': ['.ts', '.tsx', '.mts', '.js'],
+  '.jsx': ['.tsx', '.ts', '.jsx'],
+  '.mjs': ['.mts', '.mjs'],
+  '.cjs': ['.cts', '.cjs'],
+};
+const GERRY_WORKSPACE_SPEC_RE = /^@gerry-engine\/([^/?#]+)(?:\/([^?#]+))?([?#].*)?$/;
+const NON_ERASABLE_TS_RE =
+  /(?:^|\s)(?:export\s+)?(?:declare\s+)?(?:const\s+)?enum\s+[A-Za-z_$]|(?:^|\s)(?:export\s+)?namespace\s+[A-Za-z_$]|\bconstructor\s*\([^)]*\b(?:public|private|protected|readonly)\b/;
+
+let simTsHooksRegistered = false;
+const simWorkspaceRoots = new Set();
+let cachedOptionalTs = undefined;
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isRegularFile(absPath) {
+  try {
+    return existsSync(absPath) && statSync(absPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function splitSpecifierQueryHash(specifier) {
+  const qIdx = specifier.indexOf('?');
+  const hIdx = specifier.indexOf('#');
+  const cut = qIdx >= 0 && hIdx >= 0 ? Math.min(qIdx, hIdx) : qIdx >= 0 ? qIdx : hIdx;
+  if (cut < 0) return [specifier, ''];
+  return [specifier.slice(0, cut), specifier.slice(cut)];
+}
+
+function probeFileWithTsExtensions(basePath) {
+  if (isRegularFile(basePath)) {
+    return basePath;
+  }
+  const ext = extname(basePath).toLowerCase();
+  const replacements = JS_TO_TS_REPLACEMENTS[ext];
+  if (replacements) {
+    const stem = basePath.slice(0, -ext.length);
+    for (const repl of replacements) {
+      const candidate = `${stem}${repl}`;
+      if (isRegularFile(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  for (const suffix of RELATIVE_TS_PROBES) {
+    const candidate = `${basePath}${suffix}`;
+    if (isRegularFile(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function selectExportConditionTarget(entry) {
+  if (typeof entry === 'string') {
+    return entry;
+  }
+  if (!isPlainObject(entry)) {
+    return null;
+  }
+  for (const key of ['node', 'import', 'module', 'default']) {
+    if (Object.prototype.hasOwnProperty.call(entry, key)) {
+      const nested = selectExportConditionTarget(entry[key]);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+function resolveWorkspaceExportTarget(pkgDir, pkgJson, subpath) {
+  const exportKey = subpath ? `./${subpath}` : '.';
+  const exportsField = pkgJson?.exports;
+  const candidates = [];
+
+  if (typeof exportsField === 'string' && !subpath) {
+    candidates.push(exportsField);
+  } else if (isPlainObject(exportsField)) {
+    if (Object.prototype.hasOwnProperty.call(exportsField, exportKey)) {
+      const target = selectExportConditionTarget(exportsField[exportKey]);
+      if (target) candidates.push(target);
+    } else if (subpath) {
+      for (const [pattern, rawVal] of Object.entries(exportsField)) {
+        if (!pattern.includes('*')) continue;
+        const [prefix, suffix] = pattern.split('*');
+        if (exportKey.startsWith(prefix) && exportKey.endsWith(suffix)) {
+          const matched = exportKey.slice(prefix.length, exportKey.length - suffix.length);
+          const rawTarget = selectExportConditionTarget(rawVal);
+          if (rawTarget) {
+            candidates.push(rawTarget.replace(/\*/g, matched));
+          }
+        }
+      }
+    }
+  }
+
+  if (!subpath && typeof pkgJson?.main === 'string') {
+    candidates.push(pkgJson.main);
+  }
+
+  for (const rawTarget of candidates) {
+    const absTarget = resolve(pkgDir, rawTarget);
+    const hit = probeFileWithTsExtensions(absTarget);
+    if (hit) return hit;
+
+    const cleanRel = rawTarget.replace(/^\.\//, '');
+    if (cleanRel.startsWith('dist/')) {
+      const srcRel = `src/${cleanRel.slice('dist/'.length)}`;
+      const srcHit = probeFileWithTsExtensions(resolve(pkgDir, srcRel));
+      if (srcHit) return srcHit;
+    }
+  }
+
+  if (!subpath) {
+    return probeFileWithTsExtensions(resolve(pkgDir, 'src/index'));
+  }
+  return probeFileWithTsExtensions(resolve(pkgDir, 'src', subpath));
+}
+
+function collectMonorepoRootCandidates(parentFilePath) {
+  const roots = [];
+  const seen = new Set();
+  const pushRoot = (dir) => {
+    const abs = resolve(dir);
+    if (!seen.has(abs)) {
+      seen.add(abs);
+      roots.push(abs);
+    }
+  };
+  const walkUp = (startDir) => {
+    let cur = resolve(startDir);
+    for (let i = 0; i < 12; i++) {
+      pushRoot(cur);
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  };
+
+  if (parentFilePath) {
+    walkUp(dirname(parentFilePath));
+  }
+  for (const root of simWorkspaceRoots) {
+    walkUp(root);
+  }
+  pushRoot(MONOREPO_ROOT);
+  return roots;
+}
+
+function resolveGerryWorkspacePackage(specifier, parentFilePath) {
+  const match = GERRY_WORKSPACE_SPEC_RE.exec(specifier);
+  if (!match) return null;
+  const pkgName = match[1];
+  const subpath = match[2] ?? '';
+  const tail = match[3] ?? '';
+
+  const candidateRoots = collectMonorepoRootCandidates(parentFilePath);
+  for (const root of candidateRoots) {
+    const pkgDir = resolve(root, 'packages', pkgName);
+    const pkgJsonPath = resolve(pkgDir, 'package.json');
+    if (!isRegularFile(pkgJsonPath)) continue;
+    let pkgJson;
+    try {
+      pkgJson = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
+    } catch {
+      continue;
+    }
+    const targetFile = resolveWorkspaceExportTarget(pkgDir, pkgJson, subpath);
+    if (targetFile) {
+      return `${pathToFileURL(targetFile).href}${tail}`;
+    }
+  }
+  return null;
+}
+
+function resolveOptionalTypeScript(fromPath) {
+  if (cachedOptionalTs !== undefined) {
+    return cachedOptionalTs;
+  }
+  const bases = [];
+  if (fromPath) {
+    bases.push(fromPath);
+  }
+  for (const root of simWorkspaceRoots) {
+    bases.push(resolve(root, 'package.json'));
+  }
+  bases.push(resolve(process.cwd(), 'package.json'));
+  bases.push(resolve(MONOREPO_ROOT, 'package.json'));
+
+  for (const base of bases) {
+    try {
+      const req = createRequire(base);
+      const tsMod = req('typescript');
+      if (tsMod && typeof tsMod.transpileModule === 'function') {
+        cachedOptionalTs = tsMod;
+        return tsMod;
+      }
+    } catch {
+      // continue searching optional typescript
+    }
+  }
+  cachedOptionalTs = null;
+  return null;
+}
+
+function transpileTypeScriptSource(ts, source, fileName, isCommonJs = false) {
+  const out = ts.transpileModule(source, {
+    fileName,
+    compilerOptions: {
+      module: isCommonJs ? ts.ModuleKind.CommonJS : ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+      verbatimModuleSyntax: false,
+    },
+  });
+  return {
+    format: isCommonJs ? 'commonjs' : 'module',
+    source: out.outputText,
+    shortCircuit: true,
+  };
+}
+
+/**
+ * Registers Node `registerHooks` once inside active `runSim` execution so extensionless
+ * TypeScript relative imports and monorepo `@gerry-engine/*` workspace `src/` entries
+ * resolve cleanly without affecting passive `cook`, `inspect`, or `doctor`.
+ */
+function ensureSimTsLoaderRegistered({ rootDir, cwd, entryAbsPath } = {}) {
+  if (rootDir) simWorkspaceRoots.add(resolve(rootDir));
+  if (cwd) simWorkspaceRoots.add(resolve(cwd));
+  if (entryAbsPath) simWorkspaceRoots.add(dirname(resolve(entryAbsPath)));
+  simWorkspaceRoots.add(MONOREPO_ROOT);
+
+  if (simTsHooksRegistered || typeof registerHooks !== 'function') {
+    return;
+  }
+  simTsHooksRegistered = true;
+
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (err) {
+        const parentUrl = context?.parentURL;
+        const parentFilePath =
+          typeof parentUrl === 'string' && parentUrl.startsWith('file:')
+            ? fileURLToPath(splitSpecifierQueryHash(parentUrl)[0])
+            : null;
+
+        if (
+          parentFilePath &&
+          (specifier.startsWith('./') || specifier.startsWith('../'))
+        ) {
+          const [cleanSpec, tail] = splitSpecifierQueryHash(specifier);
+          const candidateBase = resolve(dirname(parentFilePath), cleanSpec);
+          const resolved = probeFileWithTsExtensions(candidateBase);
+          if (resolved) {
+            return {
+              url: `${pathToFileURL(resolved).href}${tail}`,
+              shortCircuit: true,
+            };
+          }
+        }
+
+        if (specifier.startsWith('@gerry-engine/')) {
+          const workspaceUrl = resolveGerryWorkspacePackage(specifier, parentFilePath);
+          if (workspaceUrl) {
+            return {
+              url: workspaceUrl,
+              shortCircuit: true,
+            };
+          }
+        }
+
+        throw err;
+      }
+    },
+    load(url, context, nextLoad) {
+      if (typeof url === 'string' && url.startsWith('file:')) {
+        const [cleanUrl, tail] = splitSpecifierQueryHash(url);
+        if (tail.startsWith('?')) {
+          const qEnd = tail.indexOf('#');
+          const query = qEnd >= 0 ? tail.slice(1, qEnd) : tail.slice(1);
+          const params = new URLSearchParams(query);
+          if (params.has('url')) {
+            return {
+              format: 'module',
+              source: `export default ${JSON.stringify(cleanUrl)};\n`,
+              shortCircuit: true,
+            };
+          }
+          if (params.has('raw')) {
+            const rawFile = fileURLToPath(cleanUrl);
+            if (isRegularFile(rawFile)) {
+              return {
+                format: 'module',
+                source: `export default ${JSON.stringify(readFileSync(rawFile, 'utf8'))};\n`,
+                shortCircuit: true,
+              };
+            }
+          }
+        }
+
+        const cleanPath = fileURLToPath(cleanUrl);
+        if (cleanPath.toLowerCase().endsWith('.tsx') && isRegularFile(cleanPath)) {
+          const ts = resolveOptionalTypeScript(cleanPath);
+          if (ts) {
+            return transpileTypeScriptSource(ts, readFileSync(cleanPath, 'utf8'), cleanPath, false);
+          }
+        }
+      }
+
+      const loaded = nextLoad(url, context);
+      if (
+        loaded &&
+        (loaded.format === 'module-typescript' || loaded.format === 'commonjs-typescript') &&
+        loaded.source
+      ) {
+        const src =
+          typeof loaded.source === 'string'
+            ? loaded.source
+            : Buffer.from(loaded.source).toString('utf8');
+        if (NON_ERASABLE_TS_RE.test(src)) {
+          const cleanPath =
+            typeof url === 'string' && url.startsWith('file:')
+              ? fileURLToPath(splitSpecifierQueryHash(url)[0])
+              : undefined;
+          const ts = resolveOptionalTypeScript(cleanPath);
+          if (ts) {
+            return transpileTypeScriptSource(
+              ts,
+              src,
+              cleanPath ?? 'module.ts',
+              loaded.format === 'commonjs-typescript',
+            );
+          }
+        }
+      }
+
+      return loaded;
+    },
+  });
 }
 
 /**
@@ -32,6 +389,7 @@ export function parseSimArgs(args) {
   let trace;
   let record;
   let wasmDir;
+  let exportName;
   let assertDeterminism = false;
   let deterministic = false;
   let spatialCheck = false;
@@ -108,6 +466,8 @@ export function parseSimArgs(args) {
       record = readVal('--record');
     } else if (flag === '--wasm-dir') {
       wasmDir = readVal('--wasm-dir');
+    } else if (flag === '--export') {
+      exportName = readVal('--export');
     } else if (flag === '--ticks') {
       const v = readVal('--ticks');
       if (!/^\d+$/.test(v)) {
@@ -142,6 +502,7 @@ export function parseSimArgs(args) {
     trace,
     record,
     wasmDir,
+    exportName,
     assertDeterminism,
     deterministic,
     spatialCheck,
@@ -249,23 +610,117 @@ async function importUserEntryModule(absEntryPath) {
   }
 }
 
-function extractGameHooks(mod, contextOpts) {
+function isGameDefinitionObject(value) {
+  return isPlainObject(value) && isPlainObject(value.manifest) && typeof value.setup === 'function';
+}
+
+function isLegacyGameHooksObject(value) {
+  return (
+    isPlainObject(value) &&
+    (typeof value.step === 'function' ||
+      typeof value.fixedUpdate === 'function' ||
+      typeof value.update === 'function' ||
+      typeof value.start === 'function' ||
+      typeof value.reset === 'function')
+  );
+}
+
+async function extractGameHooks(mod, contextOpts, exportName) {
   if (!mod || typeof mod !== 'object') {
     throw new Error('Sim entry module did not export a game object or factory.');
   }
+
+  if (exportName) {
+    if (!Object.prototype.hasOwnProperty.call(mod, exportName) && mod[exportName] === undefined) {
+      const available = Object.keys(mod).sort().join(', ') || '(none)';
+      throw new Error(
+        `Sim entry module does not export '${exportName}'. Available exports: ${available}.`,
+      );
+    }
+    const picked = mod[exportName];
+    const resolved = typeof picked === 'function' ? await picked(contextOpts) : picked;
+    if (!isPlainObject(resolved)) {
+      throw new Error(
+        `Export '${exportName}' must be a GameDefinition, hook object, or factory returning one.`,
+      );
+    }
+    return resolved;
+  }
+
   if (typeof mod.createGame === 'function') {
-    return mod.createGame(contextOpts);
+    return await mod.createGame(contextOpts);
   }
-  const candidate = mod.default ?? mod.game ?? mod;
-  if (typeof candidate === 'function') {
-    return candidate(contextOpts);
+  if (typeof mod.default === 'function') {
+    return await mod.default(contextOpts);
   }
-  if (!isPlainObject(candidate)) {
-    throw new Error(
-      'Sim entry module must export `default`, `game`, or `createGame` providing Gerry game hooks.',
-    );
+  if (isPlainObject(mod.default)) {
+    return mod.default;
   }
-  return candidate;
+  if (typeof mod.game === 'function') {
+    return await mod.game(contextOpts);
+  }
+  if (isPlainObject(mod.game)) {
+    return mod.game;
+  }
+
+  const namedKeys = Object.keys(mod)
+    .filter((k) => k !== 'default' && k !== 'game' && k !== 'createGame')
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  for (const key of namedKeys) {
+    if (isGameDefinitionObject(mod[key])) {
+      return mod[key];
+    }
+  }
+  for (const key of namedKeys) {
+    if (isLegacyGameHooksObject(mod[key])) {
+      return mod[key];
+    }
+  }
+
+  throw new Error(
+    'Sim entry module must export `default`, `game`, `createGame`, or a valid GameDefinition (`{ manifest, setup }`).',
+  );
+}
+
+function resolveDefaultWasmDir(rootDir, cwd) {
+  const envDir = process.env.GERRY_WASM_DIR;
+  if (envDir) {
+    const resolvedEnv = resolve(cwd, envDir);
+    if (existsSync(resolvedEnv) && statSync(resolvedEnv).isDirectory()) {
+      return resolvedEnv;
+    }
+  }
+
+  const candidates = [
+    resolve(rootDir, 'packages/abi/wasm'),
+    resolve(rootDir, 'node_modules/@gerry-engine/abi/wasm'),
+    resolve(cwd, 'packages/abi/wasm'),
+    resolve(cwd, 'node_modules/@gerry-engine/abi/wasm'),
+  ];
+
+  const lockPath = resolve(rootDir, 'gerry.lock.json');
+  if (isRegularFile(lockPath)) {
+    try {
+      const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
+      const engineVer = lock?.engine ?? lock?.wasm?.engine;
+      if (typeof engineVer === 'string' && engineVer.length > 0) {
+        const safeVer = engineVer.replace(/[^a-zA-Z0-9._-]/g, '_');
+        candidates.push(resolve(rootDir, 'node_modules/.cache/gerry-engine/wasm', safeVer));
+      }
+    } catch {
+      // ignore malformed lockfile
+    }
+  }
+
+  candidates.push(resolve(MONOREPO_ROOT, 'packages/abi/wasm'));
+
+  for (const dir of candidates) {
+    if (existsSync(dir) && statSync(dir).isDirectory()) {
+      return dir;
+    }
+  }
+  return undefined;
 }
 
 async function executeSessionRun({
@@ -369,7 +824,28 @@ export async function runSim(options = {}, deps = {}) {
   }
 
   const cwd = resolve(options.cwd ?? process.cwd());
-  const absEntry = resolve(cwd, entryRaw);
+  let entryFilePart = entryRaw;
+  let fragmentExport;
+  if (!existsSync(resolve(cwd, entryRaw))) {
+    const hashIdx = entryRaw.lastIndexOf('#');
+    if (hashIdx > 0) {
+      entryFilePart = entryRaw.slice(0, hashIdx);
+      fragmentExport = entryRaw.slice(hashIdx + 1);
+      if (!fragmentExport) {
+        throw new Error(`Invalid empty export fragment in simulation entry '${entryRaw}'.`);
+      }
+    }
+  }
+
+  const explicitExport = options.exportName ?? options.export;
+  if (explicitExport && fragmentExport && explicitExport !== fragmentExport) {
+    throw new Error(
+      `Conflicting export selectors: '--export ${explicitExport}' vs '#${fragmentExport}'.`,
+    );
+  }
+  const selectedExport = explicitExport ?? fragmentExport ?? undefined;
+
+  const absEntry = resolve(cwd, entryFilePart);
   const rootDir = resolveCanonicalPath(
     options.root ? resolve(cwd, options.root) : findProjectRoot(dirname(absEntry)),
   );
@@ -380,6 +856,8 @@ export async function runSim(options = {}, deps = {}) {
   if (!existsSync(absEntry) || !statSync(absEntry).isFile()) {
     throw new Error(`Simulation entry file not found: '${absEntry}'.`);
   }
+
+  ensureSimTsLoaderRegistered({ rootDir, cwd, entryAbsPath: absEntry });
 
   const diagnostics = [];
   const pushDiag = (severity, code, path, message) => {
@@ -433,7 +911,7 @@ export async function runSim(options = {}, deps = {}) {
   const effectiveDeterministic = Boolean(
     options.assertDeterminism || options.deterministic || traceData?.deterministicWasm,
   );
-  const wasmDir = options.wasmDir ? resolve(cwd, options.wasmDir) : undefined;
+  const wasmDir = options.wasmDir ? resolve(cwd, options.wasmDir) : resolveDefaultWasmDir(rootDir, cwd);
 
   const { createHeadlessGame, source: gameplaySource } = await resolveHeadlessGameplayModule(
     absEntry,
@@ -442,12 +920,16 @@ export async function runSim(options = {}, deps = {}) {
   );
 
   const entryModule = await importUserEntryModule(absEntry);
-  const game = await extractGameHooks(entryModule, {
-    dim: effectiveDim,
-    seed: effectiveSeed,
-    scenePath,
-    sceneData,
-  });
+  const game = await extractGameHooks(
+    entryModule,
+    {
+      dim: effectiveDim,
+      seed: effectiveSeed,
+      scenePath,
+      sceneData,
+    },
+    selectedExport,
+  );
 
   const needsRecord = Boolean(options.record || options.assertDeterminism);
   const run1 = await executeSessionRun({
@@ -467,12 +949,16 @@ export async function runSim(options = {}, deps = {}) {
 
   let determinismPassed = null;
   if (options.assertDeterminism) {
-    const game2 = await extractGameHooks(entryModule, {
-      dim: effectiveDim,
-      seed: effectiveSeed,
-      scenePath,
-      sceneData,
-    });
+    const game2 = await extractGameHooks(
+      entryModule,
+      {
+        dim: effectiveDim,
+        seed: effectiveSeed,
+        scenePath,
+        sceneData,
+      },
+      selectedExport,
+    );
     const run2 = await executeSessionRun({
       createHeadlessGame,
       game: game2,
@@ -520,6 +1006,22 @@ export async function runSim(options = {}, deps = {}) {
   if (options.spatialCheck) {
     if (run1.oracleReport && isPlainObject(run1.oracleReport)) {
       oracleSummary = run1.oracleReport;
+      if (Array.isArray(run1.oracleReport.findings)) {
+        for (const f of run1.oracleReport.findings) {
+          const cat = typeof f?.category === 'string' ? f.category.toUpperCase() : 'FINDING';
+          const path = f?.sceneId
+            ? `/entities/${f.sceneId}`
+            : f?.index !== undefined
+              ? `/entities/${f.index}`
+              : '/';
+          pushDiag(
+            f?.severity ?? 'error',
+            `GE_SIM_SPATIAL_${cat}`,
+            path,
+            f?.message ?? 'Spatial oracle finding',
+          );
+        }
+      }
       if (Array.isArray(run1.oracleReport.diagnostics)) {
         for (const d of run1.oracleReport.diagnostics) {
           pushDiag(d.severity ?? 'warn', d.code ?? 'GE_SIM_SPATIAL', d.path ?? '/', d.message ?? 'Spatial oracle finding');
@@ -597,7 +1099,7 @@ export async function runSimCommand(argv, options = {}) {
     if (parsed.help || parsed.positionals.length === 0) {
       if (!options.quiet && !parsed.json) {
         console.log(
-          'Usage: gerry sim <entry.ts|mjs> [--scene <path>] [--ticks <N>] [--seed <N>] [--dim <2|3>] [--trace <in>] [--record <out>] [--assert-determinism] [--spatial-check] [--strict] [--timing] [--json]',
+          'Usage: gerry sim <entry.ts|mjs[#export]> [--scene <path>] [--export <name>] [--ticks <N>] [--seed <N>] [--dim <2|3>] [--wasm-dir <dir>] [--trace <in>] [--record <out>] [--assert-determinism] [--spatial-check] [--strict] [--timing] [--json]',
         );
       }
       if (parsed.help) return EXIT_OK;
@@ -619,6 +1121,7 @@ export async function runSimCommand(argv, options = {}) {
         trace: parsed.trace,
         record: parsed.record,
         wasmDir: parsed.wasmDir,
+        exportName: parsed.exportName,
         assertDeterminism: parsed.assertDeterminism,
         deterministic: parsed.deterministic,
         spatialCheck: parsed.spatialCheck,
@@ -669,5 +1172,9 @@ export async function runSimCommand(argv, options = {}) {
       return EXIT_ERROR;
     }
     throw err;
+  } finally {
+    // Yield one libuv turn before `bin/gerry.mjs` calls `process.exit(code)` so
+    // pending Wasm/module close handles finish cleanly on Windows Node 24.
+    await new Promise((resolveLoop) => setImmediate(resolveLoop));
   }
 }

@@ -1424,6 +1424,312 @@ describe('@gerry-engine/cli', () => {
     expect(failSim.diagnostics.some((d) => d.code === 'GE_SIM_NONDETERMINISTIC')).toBe(true);
   });
 
+  it('executes real extensionless TypeScript games via Node registerHooks (sibling TS, workspace packages, #export/--export, foundry & sector2d)', () => {
+    const dir = makeTempDir('gerry-cli-sim-ts-');
+    mkdirSync(join(dir, 'sub'), { recursive: true });
+    mkdirSync(join(dir, 'packages/test-custom-ws/src'), { recursive: true });
+
+    // Workspace package whose exports point to unbuilt dist/index.js -> resolves to src/index.ts
+    writeFileSync(
+      join(dir, 'packages/test-custom-ws/package.json'),
+      JSON.stringify({
+        name: '@gerry-engine/test-custom-ws',
+        type: 'module',
+        exports: { '.': './dist/index.js' },
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(dir, 'packages/test-custom-ws/src/index.ts'),
+      `export const CUSTOM_SEED_OFFSET = 7;\n`,
+      'utf8',
+    );
+
+    writeFileSync(
+      join(dir, 'sub/helper.ts'),
+      `export const SPAWN_Y: number = 2.0;\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(dir, 'sub/index.ts'),
+      `export { SPAWN_Y } from './helper';\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(dir, 'shared.manifest.ts'),
+      [
+        `import { shapes, type GameManifest } from '@gerry-engine/gameplay';`,
+        `export const TEST_MANIFEST = {`,
+        `  actions: {},`,
+        `  shapes: {`,
+        `    crate: shapes.box(0.5, 0.5, 0.5, { density: 1.0 }),`,
+        `  },`,
+        `} satisfies GameManifest;`,
+        ``,
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(dir, 'multi.game.ts'),
+      [
+        `import { createDefaultDopplerSettings } from '@gerry-engine/audio';`,
+        `import { defineGame } from '@gerry-engine/gameplay';`,
+        `import { CUSTOM_SEED_OFFSET } from '@gerry-engine/test-custom-ws';`,
+        `import { TEST_MANIFEST } from './shared.manifest';`,
+        `import { SPAWN_Y } from './sub';`,
+        ``,
+        `const doppler = createDefaultDopplerSettings();`,
+        ``,
+        `export const betaGame = defineGame(TEST_MANIFEST, (g) => {`,
+        `  g.behavior('beta', {`,
+        `    start() {`,
+        `      g.world.spawnBody({ shape: g.shapes.crate, x: doppler.enabled ? 2 : 1, y: SPAWN_Y, z: 0 });`,
+        `    },`,
+        `  });`,
+        `});`,
+        ``,
+        `export const alphaGame = defineGame(TEST_MANIFEST, (g) => {`,
+        `  g.behavior('alpha', {`,
+        `    start() {`,
+        `      g.world.spawnBody({ shape: g.shapes.crate, x: 0, y: SPAWN_Y + CUSTOM_SEED_OFFSET * 0.1, z: 0 });`,
+        `    },`,
+        `  });`,
+        `});`,
+        ``,
+      ].join('\n'),
+      'utf8',
+    );
+
+    // 1. Default sorted named export selection (alphaGame < betaGame) with --assert-determinism
+    const alphaProc = spawnSync(
+      process.execPath,
+      [CLI_BIN, 'sim', 'multi.game.ts', '--root', '.', '--ticks', '10', '--assert-determinism', '--json'],
+      { cwd: dir, encoding: 'utf8' },
+    );
+    expect(alphaProc.status).toBe(0);
+    const alphaEnv = JSON.parse(alphaProc.stdout);
+    expect(alphaEnv.schemaVersion).toBe(1);
+    expect(alphaEnv.command).toBe('sim');
+    expect(alphaEnv.ok).toBe(true);
+    expect(alphaEnv.summary.ticks).toBe(10);
+    expect(alphaEnv.summary.determinismPassed).toBe(true);
+    expect(alphaEnv.summary.entryPath).toBe('multi.game.ts');
+    expect(alphaEnv.summary.entryPath).not.toMatch(/\\/);
+
+    // 2. Explicit #betaGame export fragment & --export betaGame match each other and differ from alphaGame
+    const fragProc = spawnSync(
+      process.execPath,
+      [CLI_BIN, 'sim', 'multi.game.ts#betaGame', '--root', '.', '--ticks', '10', '--json'],
+      { cwd: dir, encoding: 'utf8' },
+    );
+    expect(fragProc.status).toBe(0);
+    const fragEnv = JSON.parse(fragProc.stdout);
+    expect(fragEnv.ok).toBe(true);
+    expect(fragEnv.summary.stateHash).not.toBe(alphaEnv.summary.stateHash);
+
+    const flagProc = spawnSync(
+      process.execPath,
+      [CLI_BIN, 'sim', 'multi.game.ts', '--export', 'betaGame', '--root', '.', '--ticks', '10', '--json'],
+      { cwd: dir, encoding: 'utf8' },
+    );
+    expect(flagProc.status).toBe(0);
+    const flagEnv = JSON.parse(flagProc.stdout);
+    expect(flagEnv.summary.stateHash).toBe(fragEnv.summary.stateHash);
+
+    // Missing --export fails cleanly with structured JSON error
+    const missingExportProc = spawnSync(
+      process.execPath,
+      [CLI_BIN, 'sim', 'multi.game.ts', '--export', 'noSuchExport', '--root', '.', '--ticks', '5', '--json'],
+      { cwd: dir, encoding: 'utf8' },
+    );
+    expect(missingExportProc.status).toBe(1);
+    const missingEnv = JSON.parse(missingExportProc.stdout);
+    expect(missingEnv.ok).toBe(false);
+    expect(missingEnv.diagnostics[0]?.message).toMatch(/noSuchExport/);
+
+    // 3. Real Foundry 3D & Sector 2D TypeScript showcase entries execute deterministically end-to-end
+    const foundryProc = spawnSync(
+      process.execPath,
+      [
+        CLI_BIN,
+        'sim',
+        'apps/sandbox/src/showcase/foundry.game.ts',
+        '--root',
+        '.',
+        '--scene',
+        'assets/foundry/foundry-breach.gscene.json',
+        '--ticks',
+        '60',
+        '--assert-determinism',
+        '--spatial-check',
+        '--json',
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    expect(foundryProc.status).toBe(0);
+    const foundryEnv = JSON.parse(foundryProc.stdout);
+    expect(foundryEnv.ok).toBe(true);
+    expect(foundryEnv.summary.dim).toBe(3);
+    expect(foundryEnv.summary.ticks).toBe(60);
+    expect(foundryEnv.summary.determinismPassed).toBe(true);
+    expect(foundryEnv.summary.entryPath).toBe('apps/sandbox/src/showcase/foundry.game.ts');
+    expect(foundryEnv.summary.scenePath).toBe('assets/foundry/foundry-breach.gscene.json');
+
+    const sector2dProc = spawnSync(
+      process.execPath,
+      [
+        CLI_BIN,
+        'sim',
+        'apps/sandbox/src/showcase/sector2d.game.ts',
+        '--root',
+        '.',
+        '--scene',
+        'apps/sandbox/public/assets/sector-2d.gscene.json',
+        '--ticks',
+        '60',
+        '--assert-determinism',
+        '--spatial-check',
+        '--json',
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    expect(sector2dProc.status).toBe(0);
+    const sector2dEnv = JSON.parse(sector2dProc.stdout);
+    expect(sector2dEnv.ok).toBe(true);
+    expect(sector2dEnv.summary.dim).toBe(2);
+    expect(sector2dEnv.summary.ticks).toBe(60);
+    expect(sector2dEnv.summary.determinismPassed).toBe(true);
+    expect(sector2dEnv.summary.entryPath).toBe('apps/sandbox/src/showcase/sector2d.game.ts');
+    expect(sector2dEnv.summary.scenePath).toBe('apps/sandbox/public/assets/sector-2d.gscene.json');
+  }, 20_000);
+
+  it('bounds gerry inspect ot output with default --max-bounds 50, --max-bounds <N>, --compact, --all-bounds, and POSIX targetPath', async () => {
+    const root = makeTempDir('gerry-cli-inspect-bounds-');
+    mkdirSync(join(root, 'scenes'), { recursive: true });
+
+    const entities = Array.from({ length: 65 }, (_, idx) => ({
+      id: `crate_${String(idx).padStart(3, '0')}`,
+      shape: 'crate',
+      position: [idx * 2, 0.5, 0],
+    }));
+    const scenePath = join(root, 'scenes/many-crates.gscene.json');
+    writeFileSync(
+      scenePath,
+      JSON.stringify({
+        schema: 'gerry.scene/1',
+        dim: 3,
+        assets: {
+          shapes: {
+            crate: { kind: 'box', dims: [0.5, 0.5, 0.5] },
+          },
+        },
+        entities,
+      }),
+      'utf8',
+    );
+
+    // Default JSON mode caps ot at 50 and reports otTotalCount + otTruncated
+    const defProc = spawnSync(
+      process.execPath,
+      [CLI_BIN, 'inspect', scenePath, '--root', root, '--json'],
+      { encoding: 'utf8' },
+    );
+    expect(defProc.status).toBe(0);
+    const defEnv = JSON.parse(defProc.stdout);
+    expect(defEnv.summary.ot).toHaveLength(50);
+    expect(defEnv.summary.otTotalCount).toBe(65);
+    expect(defEnv.summary.otTruncated).toBe(true);
+    expect(defEnv.summary.targetPath).toBe('scenes/many-crates.gscene.json');
+    expect(defEnv.summary.targetPath).not.toMatch(/\\/);
+
+    // Explicit --max-bounds 12
+    const maxProc = spawnSync(
+      process.execPath,
+      [CLI_BIN, 'inspect', scenePath, '--root', root, '--max-bounds', '12', '--json'],
+      { encoding: 'utf8' },
+    );
+    expect(maxProc.status).toBe(0);
+    const maxEnv = JSON.parse(maxProc.stdout);
+    expect(maxEnv.summary.ot).toHaveLength(12);
+    expect(maxEnv.summary.otTotalCount).toBe(65);
+    expect(maxEnv.summary.otTruncated).toBe(true);
+    expect(maxEnv.summary.ot.map((o: { id: string }) => o.id)).toEqual(
+      defEnv.summary.ot.slice(0, 12).map((o: { id: string }) => o.id),
+    );
+
+    // --all-bounds returns all 65 sorted entries with otTruncated=false
+    const allProc = spawnSync(
+      process.execPath,
+      [CLI_BIN, 'inspect', scenePath, '--root', root, '--all-bounds', '--json'],
+      { encoding: 'utf8' },
+    );
+    expect(allProc.status).toBe(0);
+    const allEnv = JSON.parse(allProc.stdout);
+    expect(allEnv.summary.ot).toHaveLength(65);
+    expect(allEnv.summary.otTotalCount).toBe(65);
+    expect(allEnv.summary.otTruncated).toBe(false);
+
+    // --compact omits ot while preserving summary counts and full diagnostics
+    const cmpProc = spawnSync(
+      process.execPath,
+      [CLI_BIN, 'inspect', scenePath, '--root', root, '--compact', '--json'],
+      { encoding: 'utf8' },
+    );
+    expect(cmpProc.status).toBe(0);
+    const cmpEnv = JSON.parse(cmpProc.stdout);
+    expect('ot' in cmpEnv.summary).toBe(false);
+    expect(cmpEnv.summary.otTotalCount).toBe(65);
+    expect(cmpEnv.summary.otTruncated).toBe(true);
+    expect(cmpEnv.summary.entityCount).toBe(65);
+    expect(cmpEnv.diagnostics).toEqual(allEnv.diagnostics);
+
+    // Programmatic API honors compact / maxBounds / allBounds and reports otTruncated=false when 0 bounds
+    const zeroScenePath = join(root, 'scenes/empty.gscene.json');
+    writeFileSync(zeroScenePath, JSON.stringify({ schema: 'gerry.scene/1', dim: 3, entities: [] }), 'utf8');
+    const zeroCompact = await inspectAssetOrScene(zeroScenePath, { root, compact: true });
+    expect(zeroCompact.summary.ot).toBeUndefined();
+    expect(zeroCompact.summary.otTotalCount).toBe(0);
+    expect(zeroCompact.summary.otTruncated).toBe(false);
+
+    // Real foundry-breach.gscene.json token-budget verification
+    const foundryScene = resolve(REPO_ROOT, 'assets/foundry/foundry-breach.gscene.json');
+    if (existsSync(foundryScene)) {
+      const fDefault = spawnSync(
+        process.execPath,
+        [CLI_BIN, 'inspect', foundryScene, '--root', '.', '--json'],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      const fCompact = spawnSync(
+        process.execPath,
+        [CLI_BIN, 'inspect', foundryScene, '--root', '.', '--compact', '--json'],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      const fAll = spawnSync(
+        process.execPath,
+        [CLI_BIN, 'inspect', foundryScene, '--root', '.', '--all-bounds', '--json'],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      expect(fDefault.status).toBe(0);
+      expect(fCompact.status).toBe(0);
+      expect(fAll.status).toBe(0);
+
+      const fDefaultEnv = JSON.parse(fDefault.stdout);
+      const fCompactEnv = JSON.parse(fCompact.stdout);
+      const fAllEnv = JSON.parse(fAll.stdout);
+
+      expect(fDefaultEnv.summary.ot).toHaveLength(50);
+      expect(fDefaultEnv.summary.otTotalCount).toBe(fAllEnv.summary.ot.length);
+      expect(fDefaultEnv.summary.otTruncated).toBe(true);
+      expect(fDefaultEnv.summary.targetPath).toBe('assets/foundry/foundry-breach.gscene.json');
+      expect(fCompactEnv.summary.ot).toBeUndefined();
+      expect(fCompactEnv.summary.otTotalCount).toBe(fAllEnv.summary.ot.length);
+      expect(fCompactEnv.summary.otTruncated).toBe(true);
+      expect(fCompactEnv.diagnostics).toEqual(fAllEnv.diagnostics);
+      expect(fAllEnv.summary.otTruncated).toBe(false);
+      expect(fCompact.stdout.length).toBeLessThan(fAll.stdout.length * 0.5);
+    }
+  }, 15_000);
+
   it('passes scripts/gen-schemas.mjs --check cleanly against committed packages/cli/schemas/*', () => {
     const res = spawnSync(process.execPath, [resolve(REPO_ROOT, 'scripts/gen-schemas.mjs'), '--check'], {
       cwd: REPO_ROOT,

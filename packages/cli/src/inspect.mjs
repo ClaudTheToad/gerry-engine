@@ -1039,6 +1039,42 @@ export async function inspectAssetOrScene(targetPathRaw, options = {}) {
   }
 
   // Fallback extension-less magic detection safety notice: GLB/GCOL extensions covered above
+  const compact = Boolean(options.compact);
+  const allBounds = Boolean(options.allBounds);
+  let maxBounds = 50;
+  if (allBounds) {
+    maxBounds = Infinity;
+  } else if (options.maxBounds !== undefined) {
+    if (
+      options.maxBounds !== Infinity &&
+      (!Number.isInteger(options.maxBounds) || options.maxBounds < 0)
+    ) {
+      throw new Error(
+        `Invalid non-negative integer value for maxBounds: '${String(options.maxBounds)}'.`,
+      );
+    }
+    maxBounds = options.maxBounds;
+  }
+
+  const fullOt = Array.isArray(summary.ot) ? summary.ot : [];
+  const otTotalCount = fullOt.length;
+  if (compact) {
+    const { ot: _omitted, ...restSummary } = summary;
+    summary = {
+      ...restSummary,
+      otTotalCount,
+      otTruncated: otTotalCount > 0,
+    };
+  } else {
+    const boundedOt = Number.isFinite(maxBounds) ? fullOt.slice(0, maxBounds) : fullOt;
+    summary = {
+      ...summary,
+      ot: boundedOt,
+      otTotalCount,
+      otTruncated: boundedOt.length < otTotalCount,
+    };
+  }
+
   const diagnostics = rawDiags.map((d) =>
     strict && d.severity === 'warn'
       ? { ...d, severity: 'error', promotedFromWarn: true }
@@ -1062,6 +1098,9 @@ export async function inspectAssetOrScene(targetPathRaw, options = {}) {
 function parseInspectArgs(args) {
   let root;
   let manifest;
+  let compact = false;
+  let allBounds = false;
+  let maxBounds;
   let strict = false;
   let timing = false;
   let json = false;
@@ -1096,6 +1135,15 @@ function parseInspectArgs(args) {
       strict = true;
       continue;
     }
+    if (raw === '--compact') {
+      compact = true;
+      continue;
+    }
+    if (raw === '--all-bounds') {
+      allBounds = true;
+      maxBounds = Infinity;
+      continue;
+    }
     if (raw === '--quiet' || raw === '-q') {
       quiet = true;
       continue;
@@ -1119,13 +1167,22 @@ function parseInspectArgs(args) {
       manifest = val;
       continue;
     }
+    if (flag === '--max-bounds') {
+      const val = inlineVal !== undefined ? inlineVal : args[++i];
+      if (val === undefined || !/^\d+$/.test(val)) {
+        throw new Error(`Invalid non-negative integer value for --max-bounds: '${String(val)}'.`);
+      }
+      maxBounds = Number(val);
+      allBounds = false;
+      continue;
+    }
     if (raw.startsWith('-')) {
       throw new Error(`Unknown flag '${raw}' for 'gerry inspect'.`);
     }
     positionals.push(raw);
   }
 
-  return { root, manifest, strict, timing, json, quiet, help, positionals };
+  return { root, manifest, compact, allBounds, maxBounds, strict, timing, json, quiet, help, positionals };
 }
 
 export async function runInspectCommand(argv, options = {}) {
@@ -1139,7 +1196,7 @@ export async function runInspectCommand(argv, options = {}) {
     if (parsed.help || parsed.positionals.length === 0) {
       if (!options.quiet && !parsed.json) {
         console.log(
-          'Usage: gerry inspect <scene.gscene.json|.gscnb|.glb|.gcol> [--root <dir>] [--manifest <path>] [--strict] [--timing] [--json]',
+          'Usage: gerry inspect <scene.gscene.json|.gscnb|.glb|.gcol> [--root <dir>] [--manifest <path>] [--compact] [--max-bounds <N> | --all-bounds] [--strict] [--timing] [--json]',
         );
       }
       if (parsed.help) return EXIT_OK;
@@ -1155,6 +1212,9 @@ export async function runInspectCommand(argv, options = {}) {
       cwd: options.cwd,
       root: parsed.root,
       manifest: parsed.manifest,
+      compact: parsed.compact,
+      allBounds: parsed.allBounds,
+      maxBounds: parsed.maxBounds,
       strict: parsed.strict || options.strict,
     });
 
@@ -1169,8 +1229,11 @@ export async function runInspectCommand(argv, options = {}) {
         baseDir: result.rootDir,
       });
     } else if (!parsed.quiet && !options.quiet) {
+      const otLabel = Array.isArray(result.summary.ot)
+        ? `${result.summary.ot.length}/${result.summary.otTotalCount}`
+        : `compact (${result.summary.otTotalCount} total)`;
       console.log(
-        `[gerry] Inspected ${result.summary.kind} (ok=${result.ok}, errors=${result.errorCount}, warnings=${result.warningCount}, ot=${result.summary.ot.length}).`,
+        `[gerry] Inspected ${result.summary.kind} (ok=${result.ok}, errors=${result.errorCount}, warnings=${result.warningCount}, ot=${otLabel}).`,
       );
       for (const d of result.diagnostics) {
         console.log(`  [${d.severity.toUpperCase()}] ${d.code} (${d.path}): ${d.message}`);

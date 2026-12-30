@@ -393,15 +393,20 @@ export function runCookCommand(
     readonly spawnSync?: (...args: any[]) => unknown;
   },
 ): Promise<number>;
+export interface InspectAssetOrSceneOptions {
+  readonly cwd?: string;
+  readonly root?: string;
+  readonly manifest?: string;
+  readonly manifestShapes?: Iterable<string>;
+  readonly strict?: boolean;
+  readonly compact?: boolean;
+  readonly maxBounds?: number;
+  readonly allBounds?: boolean;
+}
+
 export function inspectAssetOrScene(
   targetPath: string,
-  options?: {
-    readonly cwd?: string;
-    readonly root?: string;
-    readonly manifest?: string;
-    readonly manifestShapes?: Iterable<string>;
-    readonly strict?: boolean;
-  },
+  options?: InspectAssetOrSceneOptions & { readonly compact?: false },
 ): Promise<{
   readonly ok: boolean;
   readonly strict: boolean;
@@ -409,7 +414,27 @@ export function inspectAssetOrScene(
   readonly errorCount: number;
   readonly warningCount: number;
   readonly diagnostics: readonly CliDiagnostic[];
-  readonly summary: Record<string, unknown> & { readonly ot: readonly SpatialOtEntry[] };
+  readonly summary: Record<string, unknown> & {
+    readonly ot: readonly SpatialOtEntry[];
+    readonly otTotalCount: number;
+    readonly otTruncated: boolean;
+  };
+}>;
+export function inspectAssetOrScene(
+  targetPath: string,
+  options: InspectAssetOrSceneOptions,
+): Promise<{
+  readonly ok: boolean;
+  readonly strict: boolean;
+  readonly rootDir: string;
+  readonly errorCount: number;
+  readonly warningCount: number;
+  readonly diagnostics: readonly CliDiagnostic[];
+  readonly summary: Record<string, unknown> & {
+    readonly ot?: readonly SpatialOtEntry[];
+    readonly otTotalCount: number;
+    readonly otTruncated: boolean;
+  };
 }>;
 export function runInspectCommand(
   argv: readonly string[],
