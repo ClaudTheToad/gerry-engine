@@ -66,6 +66,11 @@ function createIsolatedCookerRepo(): string {
   cpSync(resolve(REPO_ROOT, 'packages/cli/src'), join(root, 'packages/cli/src'), {
     recursive: true,
   });
+  if (existsSync(resolve(REPO_ROOT, 'packages/cli/schemas'))) {
+    cpSync(resolve(REPO_ROOT, 'packages/cli/schemas'), join(root, 'packages/cli/schemas'), {
+      recursive: true,
+    });
+  }
   // Add a dummy package to verify --sync-cooker-only does not trigger full 14-package builds
   writeFileSync(
     join(root, 'packages/abi/package.json'),

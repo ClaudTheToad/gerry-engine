@@ -328,8 +328,12 @@ async function executeSessionRun({
       typeof session.stateHash === 'function' ? await session.stateHash() : session.stateHash ?? null;
     const exportedTrace =
       recordTrace && typeof session.exportTrace === 'function' ? await session.exportTrace() : null;
-    const oracleReport =
+    const oracleRes =
       typeof session.oracle === 'function' ? await session.oracle() : null;
+    const oracleReport =
+      oracleRes && typeof oracleRes.runAll === 'function'
+        ? await oracleRes.runAll()
+        : oracleRes;
 
     if (exportedTrace && Array.isArray(exportedTrace.checkpoints)) {
       checkpoints.push(...exportedTrace.checkpoints);
@@ -395,7 +399,9 @@ export async function runSim(options = {}, deps = {}) {
     if (!existsSync(scenePath) || !statSync(scenePath).isFile()) {
       throw new Error(`Scene file not found: '${scenePath}'.`);
     }
-    sceneData = JSON.parse(readFileSync(scenePath, 'utf8'));
+    if (!scenePath.toLowerCase().endsWith('.gscnb')) {
+      sceneData = JSON.parse(readFileSync(scenePath, 'utf8'));
+    }
   }
 
   let traceData = null;

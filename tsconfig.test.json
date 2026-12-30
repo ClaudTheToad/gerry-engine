@@ -22,6 +22,7 @@
       "@gerry-engine/runtime/bootstrap": ["./packages/runtime/src/bootstrap.ts"],
       "@gerry-engine/runtime/inspector": ["./packages/runtime/src/inspector.ts"],
       "@gerry-engine/runtime": ["./packages/runtime/src/index.ts"],
+      "@gerry-engine/gameplay/headless": ["./packages/gameplay/src/headless.ts"],
       "@gerry-engine/gameplay/worker": ["./packages/gameplay/src/worker.ts"],
       "@gerry-engine/gameplay/unstable": ["./packages/gameplay/src/unstable.ts"],
       "@gerry-engine/gameplay": ["./packages/gameplay/src/index.ts"],
