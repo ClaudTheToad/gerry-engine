@@ -10,8 +10,7 @@
           "type": "string"
         },
         {
-          "minimum": 0,
-          "type": "integer"
+          "type": "number"
         }
       ]
     },
@@ -20,24 +19,21 @@
         "additionalProperties": false,
         "properties": {
           "awakeBodies": {
-            "minimum": 0,
-            "type": "integer"
+            "type": "number"
           },
           "entityCount": {
-            "minimum": 0,
-            "type": "integer"
+            "type": "number"
           },
           "stateHash": {
             "type": "string"
           },
           "tick": {
-            "minimum": 0,
-            "type": "integer"
+            "type": "number"
           }
         },
         "required": [
-          "tick",
-          "stateHash"
+          "stateHash",
+          "tick"
         ],
         "type": "object"
       },
@@ -55,10 +51,10 @@
     "sceneHash": {
       "anyOf": [
         {
-          "type": "string"
+          "type": "null"
         },
         {
-          "type": "null"
+          "type": "string"
         }
       ]
     },
@@ -66,7 +62,7 @@
       "const": "gerry.trace/1"
     },
     "seed": {
-      "type": "integer"
+      "type": "number"
     },
     "ticks": {
       "items": {
@@ -119,7 +115,6 @@
             "type": "array"
           },
           "dt": {
-            "minimum": 0,
             "type": "number"
           },
           "lookDelta": {
@@ -137,8 +132,7 @@
             "type": "array"
           },
           "tick": {
-            "minimum": 0,
-            "type": "integer"
+            "type": "number"
           }
         },
         "required": [
@@ -150,14 +144,14 @@
     }
   },
   "required": [
-    "schema",
     "abiVersion",
-    "dim",
-    "seed",
-    "sceneHash",
+    "checkpoints",
     "deterministicWasm",
-    "ticks",
-    "checkpoints"
+    "dim",
+    "sceneHash",
+    "schema",
+    "seed",
+    "ticks"
   ],
   "title": "GerryReplayTraceV1",
   "type": "object"

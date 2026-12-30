@@ -10,6 +10,7 @@ const PATH_STRING_KEYS = new Set([
   'entryPath',
   'file',
   'filePath',
+  'gameplaySource',
   'inPath',
   'jsonPath',
   'lockPath',
@@ -20,6 +21,7 @@ const PATH_STRING_KEYS = new Set([
   'recordPath',
   'rootDir',
   'scenePath',
+  'targetPath',
   'tracePath',
   'wasmDir',
 ]);

@@ -617,6 +617,9 @@
           },
           "type": "object"
         },
+        "allowVisualScaleMismatch": {
+          "type": "boolean"
+        },
         "anim": {
           "additionalProperties": false,
           "properties": {
@@ -1382,6 +1385,9 @@
       "properties": {
         "ai": {
           "$ref": "#/$defs/ShapeAiSpec"
+        },
+        "allowVisualScaleMismatch": {
+          "type": "boolean"
         },
         "animated": {
           "type": "boolean"
@@ -2244,6 +2250,9 @@
               }
             },
             "type": "object"
+          },
+          "allowVisualScaleMismatch": {
+            "type": "boolean"
           },
           "anim": {
             "additionalProperties": false,
