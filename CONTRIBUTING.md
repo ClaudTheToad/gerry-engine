@@ -18,7 +18,20 @@ Thank you for your interest in contributing to **Gerry Engine**!
 
 ## Local Development Setup
 
-> **Windows PowerShell 5.1 Note:** Chain commands with `;` instead of `&&` in PowerShell 5.1.
+> **Windows PowerShell 5.1 & pnpm 10 Note:** Chain commands with `;` instead of `&&` in PowerShell 5.1, and pass flags directly to `pnpm` scripts without `--` (e.g. `pnpm preflight --changed --json`). See [`AGENTS.md`](./AGENTS.md) for concise internal contributor invariants.
+
+### Unified Preflight (`pnpm preflight`)
+
+Run [`scripts/preflight.mjs`](./scripts/preflight.mjs) to schedule affected checks automatically or run full matrices:
+
+```powershell
+pnpm preflight --changed --json   # Default: schedules only checks affected by git diff/status
+pnpm preflight --fast             # < 15s core checks: typecheck, schemas, agent-context, names, ABI, unit-parallel Vitest
+pnpm preflight --full             # Full PR matrix: Rust fmt/clippy/test + packages + cooker + build + doctor + headless sims
+pnpm preflight --e2e              # Playwright CI suite (pnpm test:e2e:ci)
+```
+
+### Underlying Commands
 
 ```bash
 # 1. Install JavaScript / TypeScript workspace dependencies (includes binaryen wasm-opt)
@@ -101,7 +114,7 @@ Before opening a pull request, verify:
 2. `cargo clippy --locked --workspace --all-targets -- -D warnings` (plus `wasm32-unknown-unknown` targets and `dim2` / `deterministic` / `dim2,deterministic` / `relaxed-simd` features when Rust crates change) passes.
 3. `cargo test --locked --workspace` plus `dim2`, `deterministic`, and `dim2,deterministic` feature tests pass.
 4. `cargo run --locked -p xtask -- codegen-abi --check` and `XTASK_REQUIRE_WASM_BINARIES=1 cargo test --locked -p xtask` pass.
-5. `pnpm build:wasm`, `pnpm typecheck`, `node scripts/build-packages.mjs --copy-notices`, `pnpm verify:packages`, `pnpm test:ts`, `pnpm cook:asset --self-test`, `pnpm build`, `pnpm check:names`, and `pnpm configure:repo --check` succeed (plus `pnpm bench:dsp` if Audio DSP changed).
+5. `pnpm build:wasm`, `pnpm typecheck`, `pnpm gen:schemas --check`, `pnpm gen:agent-context --check`, `node scripts/build-packages.mjs --copy-notices`, `pnpm verify:packages`, `pnpm test:ts`, `pnpm cook:asset --self-test`, `pnpm build`, `pnpm check:names`, and `pnpm configure:repo --check` succeed (or run `pnpm preflight --full`; run `node scripts/build-packages.mjs --sync-cooker-only` if `tools/asset-cooker/` changed, plus `pnpm bench:dsp` if Audio DSP changed).
 6. `pnpm test:e2e --project=hardware-gpu` passes (or cross-platform `pnpm test:e2e:ci` against production `vite preview` on GPU-less machines — works identically on Windows PowerShell 5.1, macOS, and Linux).
 7. New behavior or bug fixes include targeted unit or E2E regression tests.
 8. Documentation (`README.md`, `CHANGELOG.md`, `THIRD_PARTY_NOTICES.md`, `docs/*`) is updated if public flags, scripts, assets, or APIs changed (run `node scripts/gen-claims.mjs --sizes <size-report.json> --check --require-markers` when Wasm or package sizes change).

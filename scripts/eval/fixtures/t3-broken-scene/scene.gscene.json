@@ -1,0 +1,47 @@
+{
+  "schema": "gerry.scene/1",
+  "collision": {
+    "gcol": "arena.gcol"
+  },
+  "assets": {
+    "shapes": {
+      "crate": { "kind": "box", "dims": [0.5, 0.5, 0.5] },
+      "pod": { "kind": "box", "dims": [0.25, 0.25, 0.25] }
+    }
+  },
+  "prefabs": {
+    "crate_prefab": { "shape": "crate" },
+    "pod_prefab": { "shape": "pod" }
+  },
+  "nav": {
+    "originX": -10,
+    "originZ": -10,
+    "cellM": 1,
+    "w": 20,
+    "h": 20,
+    "goals": [{ "slot": 0, "x": 0, "z": 0 }]
+  },
+  "entities": [
+    {
+      "id": "turret_pod",
+      "parent": "tank_hull",
+      "prefab": "pod_prefab",
+      "position": [0, 0.85, 0]
+    },
+    {
+      "id": "tank_hull",
+      "prefab": "crtae_prefab",
+      "position": [-4, 0.5, 0]
+    },
+    {
+      "id": "pillar_crate",
+      "shape": "crate",
+      "position": [4, 0.5, 0]
+    },
+    {
+      "id": "void_crate",
+      "shape": "crate",
+      "position": [32, 0.5, 32]
+    }
+  ]
+}

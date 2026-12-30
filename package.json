@@ -52,6 +52,9 @@
     "bench:wasm": "node scripts/bench-sim-wasm.mjs",
     "configure:repo": "node scripts/configure-repo.mjs",
     "check:names": "node scripts/rename-codemod.mjs --check",
+    "gen:agent-context": "node scripts/gen-agent-context.mjs",
+    "gen:schemas": "node scripts/gen-schemas.mjs",
+    "preflight": "node scripts/preflight.mjs",
     "typecheck": "tsc -b packages/abi packages/platform-input packages/ui-layer packages/renderer-webgpu packages/audio-host packages/runtime packages/gameplay packages/audio packages/audio-three packages/audio-babylon packages/audio-pack && tsc --module ESNext --moduleResolution bundler --noEmit --skipLibCheck packages/vite-plugin/src/index.d.mts packages/cli/src/index.d.mts packages/create-gerry-game/src/index.d.mts tools/vite-engine-plugin.d.mts && tsc -p apps/sandbox/tsconfig.json --noEmit && tsc -p apps/bench-harness/tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "dev": "pnpm --filter @gerry-engine/sandbox dev"
   },

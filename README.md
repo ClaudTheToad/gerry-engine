@@ -249,6 +249,7 @@ Condition 3D/2D assets and verify production bundles before shipping (see [`tool
 - **Soft-Body Vertex Animation Textures (`gerry cook vat` / `--cook-vat`)**: Bakes skinned indexed `.glb` animations (`--clips idle:loop,walk:loop,... --supercompression zstd`) into meshopt-compressed `.mesh.glb`, `R16G16B16A16_SFLOAT` `.vat.pos.ktx2`, `R8G8B8A8_UNORM` `.vat.nrm.ktx2`, and `gerry.vat/1` `.vat.json` manifests validated against TSL `vertexIndex`.
 - **Native 3-Tier Mesh LODs (`gerry cook mesh` / `--cook-mesh`)**: Quantizes and simplifies multi-material `.glb` props into deterministic `1.0, 0.5, 0.25` LOD chains (`extras.gerryLods`, `EXT_meshopt_compression` + `KHR_mesh_quantization`) without external `gltfpack`.
 - **Declarative Scenes, Single-Fetch `.gscnb` Bundles & Mode A Bundle Doctor (`gerry cook scene`, `gerry cook bundle`, `gerry doctor --bundle`)**: Validates `gerry.scene/1` (`.gscene.json`) schema, entity topological parenting, `.gcol` groups, `.vat.json` trees, and audio emitters; compiles single-fetch `gerry.gscene.bin/1` (`.gscnb`) containers via `gerry cook bundle`; and traverses the eager startup JS graph of `dist/` with sorted per-chunk sizes and `--max-entry-bytes` enforcement (default `<= 160 KiB` / `163,840 B`, zero eager `three` imports).
+- **Passive Spatial/Schema Inspection & Active Headless Simulation (`gerry inspect`, `gerry sim`, Mode A Typed RPC)**: `gerry inspect <scene|gscnb|glb|gcol> --strict --json` runs passive Draft 2020-12 schema and 15-axis OBB SAT spatial diagnostics (`ot`, uncovered meshes, ghost colliders, static overlaps) with zero user JS execution; `gerry sim <entry.ts|mjs> --ticks 300 --spatial-check --assert-determinism --json` executes `defineGame()` headlessly via `@gerry-engine/gameplay/headless` (`SpatialOracle` + `gerry.trace/1` replay verification), paired with typed `cmd()` / `g.commands.on()` / `game.send()` / `game.call()` Mode A Worker RPC and structured `GE_E001..GE_E012` diagnostics (see [`llms.txt`](./llms.txt) and [`docs/agent/api-cheatsheet.md`](./docs/agent/api-cheatsheet.md)).
 
 ---
 
@@ -280,9 +281,16 @@ Condition 3D/2D assets and verify production bundles before shipping (see [`tool
 
 ## Workspace Commands
 
-> **Windows PowerShell 5.1 Note:** Chain separate shell commands with `;` rather than `&&`. Cross-platform scripts (`pnpm test:e2e:ci`, `pnpm bench:dsp`) work identically across Windows PowerShell 5.1, cmd.exe, macOS, and Linux via [`scripts/run-env.mjs`](./scripts/run-env.mjs). With pnpm 10, pass script flags directly after the script name without an npm-style `--` separator.
+> **Windows PowerShell 5.1 & pnpm 10 Note:** Chain separate shell commands with `;` rather than `&&`. Cross-platform scripts (`pnpm test:e2e:ci`, `pnpm bench:dsp`) work identically across Windows PowerShell 5.1, cmd.exe, macOS, and Linux via [`scripts/run-env.mjs`](./scripts/run-env.mjs). Under `pnpm 10` (`10.22.0`), pass flags directly to workspace scripts without a `--` separator (e.g. `pnpm preflight --changed --json`, `pnpm gen:agent-context --check`).
 
 ```powershell
+# Unified contributor preflight (schedules affected checks from git diff, or run --fast / --full / --e2e)
+pnpm preflight --changed --json
+pnpm preflight --fast
+pnpm preflight --full
+pnpm gen:schemas --check
+pnpm gen:agent-context --check
+
 # 0. Install JS/TS workspace dependencies (required before Wasm opt, tests, or builds)
 pnpm install
 
@@ -414,6 +422,7 @@ See [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) for Cloudflare Pages setup, Wra
 ## Community & Governance
 
 - [AI & Navigation Architecture](./docs/ai/ARCHITECTURE.md) · [Phase 0 Baseline](./docs/ai/BASELINE.md) · [Empirical Results](./docs/ai/RESULTS.md)
+- [Contributor Agent Contract (`AGENTS.md`)](./AGENTS.md) · [Game Builder Index (`llms.txt`)](./llms.txt) · [Agent Eval Protocol](./docs/agent/EVAL_PROTOCOL.md)
 - [Deployment Guide (GitHub Pages Mode B & Cloudflare Pages Mode A)](./docs/DEPLOYMENT.md) · [Standalone 3D Audio Guide](./docs/audio/README.md) · [CLI & Template Guide](./docs/TEMPLATE.md) · [Publishing Guide](./docs/PUBLISHING.md) · [Naming Policy](./docs/NAMING.md)
 - [Contributing Guide](./CONTRIBUTING.md)
 - [Security Policy](./SECURITY.md)

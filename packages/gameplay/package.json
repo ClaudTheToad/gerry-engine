@@ -19,6 +19,7 @@
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "THIRD_PARTY_NOTICES.md",
+    "llms.txt",
     "README.md"
   ],
   "main": "./src/index.ts",

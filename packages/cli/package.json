@@ -35,6 +35,7 @@
     "schemas",
     "cooker",
     "release-manifest.json",
+    "llms.txt",
     "README.md",
     "LICENSE-MIT",
     "LICENSE-APACHE",
