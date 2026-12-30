@@ -134,7 +134,7 @@ describe('plugins/gerry-engine manifest, rules, skills, agents & static check', 
     }
     expect(manifest.name).toBe('gerry-engine');
     expect(manifest.displayName).toBe('Gerry Engine');
-    expect(manifest.version).toBe('0.4.0');
+    expect(manifest.version).toBe('0.5.0');
     expect(manifest.logo).toBe('assets/logo.svg');
     expect(manifest.suggestedPrompts).toHaveLength(3);
 

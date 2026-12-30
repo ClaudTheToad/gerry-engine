@@ -82,7 +82,7 @@ export async function bootInspectorApp(
   };
 
   const app = new App(
-    { name: 'gerry-engine-inspector', version: '0.4.0' },
+    { name: 'gerry-engine-inspector', version: '0.5.0' },
     {},
     { autoResize: typeof ResizeObserver !== 'undefined' },
   );

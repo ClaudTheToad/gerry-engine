@@ -1,37 +1,28 @@
-# Gerry Engine Showcase Deployment Guide (GitHub Pages Mode B vs Cloudflare Pages Mode A)
+# Gerry Engine Static Deployment Guide (Mode B Static Hosts vs Cloudflare Pages Mode A)
 
-Gerry Engine's browser showcase (`apps/sandbox`) runs identically across hosts with and without cross-origin isolation headers by automatically selecting **Mode A** or **Mode B** at boot.
+Gerry Engine runs identically across static hosts with and without cross-origin isolation headers by automatically selecting **Mode A** or **Mode B** at boot.
 
-## Mode B (GitHub Pages) vs Mode A (Cloudflare Pages Mirror)
+> **Playable Showcase Link:** The legacy GitHub Pages showcase deployment has been retired. A direct link to a playable game built on Gerry Engine will be added to [`README.md`](../README.md) once ready. You can still build or run `apps/sandbox` locally (`pnpm dev` / `pnpm build`) or deploy it to any static host.
 
-| Capability | GitHub Pages (**Mode B**) | Cloudflare Pages (**Mode A Mirror**) |
+## Mode B (Standard Static Hosts & WebViews) vs Mode A (Cloudflare Pages)
+
+| Capability | Standard Static Hosts & WebViews (**Mode B**) | Cloudflare Pages (**Mode A**) |
 | :--- | :--- | :--- |
-| **Workflow** | [`.github/workflows/pages.yml`](../.github/workflows/pages.yml) | [`.github/workflows/cloudflare-pages.yml`](../.github/workflows/cloudflare-pages.yml) |
-| **Trigger** | Automatic after `CI` succeeds on `main`, or `workflow_dispatch` | Manual `workflow_dispatch` (or `npx wrangler pages deploy`) |
-| **Vite Base Path (`VITE_BASE_PATH`)** | `/gerry-engine/` (normalized via `actions/configure-pages`) | `/` (root origin / `.pages.dev` / custom domain) |
-| **Response Headers (`public/_headers`)** | **Ignored** by GitHub Pages (stripped before upload) | **Honored** automatically via [`apps/sandbox/public/_headers`](../apps/sandbox/public/_headers) |
+| **Workflow / Build** | `pnpm --filter @gerry-engine/sandbox build` | [`.github/workflows/cloudflare-pages.yml`](../.github/workflows/cloudflare-pages.yml) |
+| **Vite Base Path (`VITE_BASE_PATH`)** | `./` (relocatable) or `/<subpath>/` | `/` (root origin / `.pages.dev` / custom domain) |
+| **Response Headers (`public/_headers`)** | Ignored on hosts without custom header rules | **Honored** automatically via [`apps/sandbox/public/_headers`](../apps/sandbox/public/_headers) |
 | **Cross-Origin Isolation (`COOP` / `COEP`)** | `crossOriginIsolated === false` | `crossOriginIsolated === true` (`same-origin` + `require-corp`) |
 | **Execution Architecture** | **Mode B**: Main-Thread `EngineRuntimeCore` + `4 × 4,224 B` Transferable `MessagePort` pool | **Mode A**: Dedicated Sim/Render Worker + `OffscreenCanvas` + lock-free `SharedArrayBuffer` |
-| **Strict Layered CSP** | Not enforced at HTTP header layer | Enforced (`default-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, isolated `/assets/basis-transcoder.worker*` CSP) |
-| **Transport Compression & Caching** | Standard GitHub Pages gzip + short CDN TTL | Edge **Brotli-11** + `Cache-Control: public, max-age=31536000, immutable` on `/assets/*` |
+| **Strict Layered CSP** | Host-dependent | Enforced (`default-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, isolated `/assets/basis-transcoder.worker*` CSP) |
+| **Transport Compression & Caching** | Host-dependent | Edge **Brotli-11** + `Cache-Control: public, max-age=31536000, immutable` on `/assets/*` |
 
 ---
 
-## 1. GitHub Pages Deployment (Mode B — Default Public URL)
+## Cloudflare Pages Deployment (Mode A — Worker + `SharedArrayBuffer` + Brotli-11 + Strict CSP)
 
-Live URL: **[https://claudthetoad.github.io/gerry-engine/](https://claudthetoad.github.io/gerry-engine/)**
+Hosting a Gerry Engine build (or `apps/sandbox`) on Cloudflare Pages unlocks full **Mode A** multithreaded Worker execution (`OffscreenCanvas` + `SharedArrayBuffer`), **Brotli-11** edge compression, immutable `/assets/*` caching, and strict layered **Content-Security-Policy** headers via [`apps/sandbox/public/_headers`](../apps/sandbox/public/_headers).
 
-- [`.github/workflows/pages.yml`](../.github/workflows/pages.yml) builds all Wasm targets (`cargo run --locked -p xtask -- build-wasm`), configures `VITE_BASE_PATH` from `actions/configure-pages`, and builds `@gerry-engine/sandbox`.
-- Before upload, `pages.yml` removes unsupported GitHub Pages metadata (`apps/sandbox/dist/_headers`) and source-only authoring inputs (`apps/sandbox/dist/assets/*.gcol.json`, `apps/sandbox/dist/assets/sector-2d.tmj`), then verifies `index.html`, `favicon.svg`, `manifest.webmanifest`, `foundry-breach.gscnb`, `sector-2d.gscnb`, `sector-2d.gscene.json`, `sector-2d.gcol`, and `dist/wasm/*.wasm`.
-- Because static GitHub Pages does not emit `Cross-Origin-Opener-Policy` or `Cross-Origin-Embedder-Policy`, `apps/sandbox` degrades cleanly with zero configuration to **Mode B** (equivalent to `?forceModeB=1` on isolated hosts).
-
----
-
-## 2. Cloudflare Pages Mirror (Mode A — Worker + `SharedArrayBuffer` + Brotli-11 + Strict CSP)
-
-Hosting the same `apps/sandbox` build on Cloudflare Pages unlocks full **Mode A** multithreaded Worker execution (`OffscreenCanvas` + `SharedArrayBuffer`), **Brotli-11** edge compression, immutable `/assets/*` caching, and strict layered **Content-Security-Policy** headers via [`apps/sandbox/public/_headers`](../apps/sandbox/public/_headers).
-
-### GitHub Actions Setup (Optional Mirror)
+### GitHub Actions Setup (Optional)
 
 1. Create a Cloudflare Pages project (e.g. `gerry-engine`) using **Direct Upload** in the Cloudflare Dashboard.
 2. Add the following repository **Secrets** under **Settings -> Secrets and variables -> Actions**:

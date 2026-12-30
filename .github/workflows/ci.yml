@@ -240,6 +240,7 @@ jobs:
         run: |
           node scripts/build-packages.mjs --copy-notices
           node scripts/verify-packages.mjs
+          node scripts/build-plugin.mjs --check --json
 
       - name: Run Vitest suites (Engine, CLI, Vite Plugin, Template, Scripts & Tooling)
         run: pnpm test:ts

@@ -5,6 +5,25 @@ All notable changes to **Gerry Engine** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-30
+
+### Added
+- `@gerry-engine/mcp` (`gerry-mcp`) MCP server with 12 model tools (`<= 16 KiB` total schema footprint) + 3 Antigravity App UI tools, `gerry://` schema/recipe/error resources, stdio and HTTP session transports, atomic PID lockfiles, process-tree reaper, compositor/visual/audio proof tools, and interactive HTML inspector UI.
+- Portable multi-harness plugin under `plugins/gerry-engine/` supporting Antigravity, Claude Code, Claude Desktop, Cursor, VS Code, and Codex with bundled `gerry-mcp.bundle.mjs`, staged CLI schemas/cooker/`release-manifest.json`/agent docs + pure-JS `meshoptimizer`, lifecycle safety hooks, and `gerry-verifier` agent.
+- `@gerry-engine/gameplay/headless` runtime (`createHeadlessGame`), `SpatialOracle`, deterministic `gerry.trace/1` replay verification, typed Mode A Worker RPC (`cmd()`, `g.commands.on()`, `game.send()`, `game.call()`), and `EngineInspectorController.executeInspectQuery()`.
+- New CLI commands and JSON workflows (`gerry inspect`, `gerry sim` with Node `registerHooks` TypeScript loader, `gerry scene patch`, `gerry doc`, `GE_E001..GE_E012` diagnostics, and `pnpm preflight` / `scripts/preflight.mjs`).
+- Agent context & evaluation suite (`llms.txt`, `docs/agent/`, `pnpm gen:agent-context`, `scripts/build-plugin.mjs`, and T1–T10 eval harness).
+
+### Changed
+- Version bump to `0.5.0` across workspace crates (`Cargo.toml`, `Cargo.lock`) and npm packages (`package.json`, `packages/*`, `apps/*`, `plugins/gerry-engine/plugin.json`).
+- Updated `docs/DEPLOYMENT.md`, `CONTRIBUTING.md`, `scripts/configure-repo.mjs`, and `.github/workflows/ci.yml` (`build-plugin.mjs --check --json`).
+
+### Removed
+- Removed `.github/workflows/pages.yml` and retired the automated GitHub Pages showcase demo deployment ahead of linking a standalone game directly.
+
+### Fixed
+- Completed Gameplay Worker RPC parity (`SET_CAMERA_PROJECTION`, `FLUSH_GPU_WORK`, `SET_VISUAL_DEBUG_MODE`, `SOUNDS_UPLOADED`, `visualProofMode` `INIT`, `requestId` errors), Vite 8 + transitive Playwright resolution, standalone `packages/cli/cooker` lazy `meshoptimizer` loading, cross-OS LF-normalized plugin build hashes, and strict `xtask` worktree root / `.gscnb` auto-dim detection.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
@@ -147,6 +166,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Renderer, Runtime, Input, UI & Tooling**: Replaced Three `KTX2Loader` inheritance with standalone `CspSafeKTX2Loader` (eliminating `57.5 KB` dead `basis_transcoder-*.js` emission and fixing cubemap `face` arg), isolated Basis transcoder worker CSP (`'unsafe-eval'` strictly scoped away from document/engine worker), added zero-`blob:` GLB `createImageBitmap` decoder, fixed `?noPost=1` to genuinely skip `EnginePostPipeline` and render fallback HUD with MSAA, wrapped FXAA input in a depthless `rtt` target, added `onDeviceLost`/`onContextRestored` recovery hooks & tuned CSM bias/bidirectional resize `far`, added post-READY worker crash teardown + idempotent `dispose()` + `pageshow` BFCache recovery, fixed initial FPS seeding & hitch clamping + paused resize input zeroing, fixed L2/R2 trigger double-fire & unlocked drag pointer capture, resolved all 4 WCAG 2.1 AA Pause UI ARIA issues + 2-column 720p fit + Mouse Sensitivity / Invert-Y controls, fixed `tools/asset-cooker` normal maps (3-channel RGB), 80 B bounded KTX2 reads, `in===out` rejection & `--root` containment, added `favicon.svg` to both apps, and expanded Playwright E2E to 9 gates.
 - **GitHub Distribution, CI/CD, Legal & Scripts**: Fixed P0 mutually exclusive `gh release create --notes-file --generate-notes` in `release.yml` via `gh api` notes synthesis, upgraded all GitHub Actions across `ci.yml`/`pages.yml`/`release.yml` to live-verified Node 24 / shell-composite SHAs (including `upload-pages-artifact@v5.0.1`), added `rust-audit` (`rustsec/actions/cargo-audit-install`), `dim2,deterministic` CI/MSRV coverage, post-build `xtask` binary verification, `bench-harness-dist` CI E2E upload/download, `pages.yml` base-path & `favicon.svg` checks, full 9-manifest + `CHANGELOG.md` release parity, fixed Cloudflare Pages `_headers` invalid multi-splat patterns, reproduced verbatim `libm-0.2.16/LICENSE.txt` copyrights & Basis/Zstd/Emscripten attributions in `THIRD_PARTY_NOTICES.md`, added local release staging dirs to `.gitignore`, and added `--allow-noop` + GitHub Pages Live Demo URL substitution support to `scripts/configure-repo.mjs`.
 
+[0.5.0]: https://github.com/ClaudTheToad/gerry-engine/releases/tag/v0.5.0
 [0.4.0]: https://github.com/ClaudTheToad/gerry-engine/releases/tag/v0.4.0
 [0.3.0]: https://github.com/ClaudTheToad/gerry-engine/releases/tag/v0.3.0
 [0.1.0]: https://github.com/ClaudTheToad/gerry-engine/releases/tag/v0.1.0

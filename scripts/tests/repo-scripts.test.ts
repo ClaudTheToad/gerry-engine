@@ -295,6 +295,22 @@ describe('scripts/configure-repo.mjs', () => {
     expect(readme).toContain('Demo: https://studio-x.github.io/mobile-blast/');
     expect(readme).toContain('--repo mobile-blast');
     expect(runConfigureRepo(['--check', `--root=${tmpRepo}`]).exitCode).toBe(0);
+
+    // Also allow repository homepage URL when GitHub Pages demo is disabled
+    writeFileSync(
+      join(tmpRepo, 'package.json'),
+      JSON.stringify({
+        name: 'mobile-blast',
+        repository: { type: 'git', url: 'https://github.com/studio-x/mobile-blast.git' },
+        homepage: 'https://github.com/studio-x/mobile-blast',
+        bugs: { url: 'https://github.com/studio-x/mobile-blast/issues' },
+      }),
+      'utf8',
+    );
+    expect(
+      runConfigureRepo(['--check', '--expected-repo=studio-x/mobile-blast', `--root=${tmpRepo}`])
+        .exitCode,
+    ).toBe(0);
   });
 });
 

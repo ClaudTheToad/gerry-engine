@@ -356,8 +356,8 @@ export function findExpectedRepoDrift(files, expectedRepo) {
         if (typeof repoUrl === 'string' && repoUrl !== expectedGitUrl && repoUrl !== expectedHttpsUrl) {
           hits.push(`${rel}: repository.url '${repoUrl}' does not match '${expectedGitUrl}'`);
         }
-        if (typeof pkg.homepage === 'string' && pkg.homepage !== expectedHomepage) {
-          hits.push(`${rel}: homepage '${pkg.homepage}' does not match '${expectedHomepage}'`);
+        if (typeof pkg.homepage === 'string' && pkg.homepage !== expectedHomepage && pkg.homepage !== expectedHttpsUrl) {
+          hits.push(`${rel}: homepage '${pkg.homepage}' does not match '${expectedHttpsUrl}' or '${expectedHomepage}'`);
         }
         const bugsUrl = pkg.bugs?.url;
         if (typeof bugsUrl === 'string' && bugsUrl !== expectedIssuesUrl) {

@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/audio-three",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "license": "Apache-2.0 OR MIT",
   "description": "Three.js adapter for @gerry-engine/audio (camera sync, Object3D attachments, and zero-GC raycast occlusion).",
   "repository": {
@@ -8,7 +8,7 @@
     "url": "https://github.com/ClaudTheToad/gerry-engine.git",
     "directory": "packages/audio-three"
   },
-  "homepage": "https://claudthetoad.github.io/gerry-engine/",
+  "homepage": "https://github.com/ClaudTheToad/gerry-engine",
   "bugs": {
     "url": "https://github.com/ClaudTheToad/gerry-engine/issues"
   },
@@ -44,7 +44,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@gerry-engine/audio": "^0.4.0"
+    "@gerry-engine/audio": "^0.5.0"
   },
   "peerDependencies": {
     "three": ">=0.170.0"

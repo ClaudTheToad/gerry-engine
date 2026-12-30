@@ -125,7 +125,7 @@ When publishing a new fork or repository instance:
 
 1. Run `node scripts/configure-repo.mjs --owner <owner> --repo <repo> --email <private-email>` (optionally passing `--codeowners @<org>/<team>`, `--security-email`, `--conduct-email`, and previewing with `--dry-run`) followed by `node scripts/configure-repo.mjs --check --expected-repo <owner>/<repo>`.
 2. Ensure custom GitHub labels referenced by `.github/dependabot.yml` and `.github/ISSUE_TEMPLATE/bug_report.yml` exist in **Settings -> Labels**: `triage`, `dependencies`, `rust`, `typescript`, and `ci`.
-3. Enable GitHub Pages with **Build and deployment -> Source: GitHub Actions** if deploying `apps/sandbox` via `.github/workflows/pages.yml` (and see [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) for the optional Cloudflare Pages Mode A mirror via `.github/workflows/cloudflare-pages.yml`).
+3. See [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) for static hosting and optional Cloudflare Pages Mode A deployment via `.github/workflows/cloudflare-pages.yml`.
 
 ## License
 

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "engine": "0.4.0",
-  "tag": "v0.4.0",
+  "engine": "0.5.0",
+  "tag": "v0.5.0",
   "repo": "ClaudTheToad/gerry-engine",
   "signerWorkflow": "ClaudTheToad/gerry-engine/.github/workflows/release.yml",
   "abiVersion": "0x00030000",

@@ -6,6 +6,3 @@ contact_links:
   - name: Contributing Guide
     url: https://github.com/ClaudTheToad/gerry-engine/blob/main/CONTRIBUTING.md
     about: Local setup, ABI codegen rules, feature matrix, and PR checklist.
-  - name: Live Interactive Demo (GitHub Pages)
-    url: https://claudthetoad.github.io/gerry-engine/
-    about: Try Gerry Engine live in your desktop or mobile browser.

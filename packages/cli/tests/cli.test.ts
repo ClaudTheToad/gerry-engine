@@ -1176,8 +1176,12 @@ describe('@gerry-engine/cli', () => {
     expect(docEnv.command).toBe('doctor');
     expect(Array.isArray(docEnv.summary.checks)).toBe(true);
 
+    const embeddedManifestEngine = JSON.parse(
+      readFileSync(join(REPO_ROOT, 'packages/cli/release-manifest.json'), 'utf8'),
+    ).engine as string;
+
     expect(
-      await runCli(['upgrade', '--dry-run', '--no-fetch', '--to', '0.4.0', '--json'], {
+      await runCli(['upgrade', '--dry-run', '--no-fetch', '--to', embeddedManifestEngine, '--json'], {
         projectRoot: projectDir,
         env: {},
       }),
