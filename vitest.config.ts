@@ -20,6 +20,7 @@ export default defineConfig({
       '@gerry-engine/runtime/bootstrap': resolve(import.meta.dirname, 'packages/runtime/src/bootstrap.ts'),
       '@gerry-engine/runtime/inspector': resolve(import.meta.dirname, 'packages/runtime/src/inspector.ts'),
       '@gerry-engine/runtime': resolve(import.meta.dirname, 'packages/runtime/src/index.ts'),
+      '@gerry-engine/gameplay/headless': resolve(import.meta.dirname, 'packages/gameplay/src/headless.ts'),
       '@gerry-engine/gameplay/worker': resolve(import.meta.dirname, 'packages/gameplay/src/worker.ts'),
       '@gerry-engine/gameplay/unstable': resolve(import.meta.dirname, 'packages/gameplay/src/unstable.ts'),
       '@gerry-engine/gameplay': resolve(import.meta.dirname, 'packages/gameplay/src/index.ts'),
@@ -29,10 +30,40 @@ export default defineConfig({
     },
   },
   test: {
-    include: ['packages/**/tests/**/*.test.ts', 'scripts/tests/**/*.test.ts', 'tools/tests/**/*.test.ts'],
-    exclude: ['packages/create-gerry-game/template/**', '**/node_modules/**', '**/dist/**'],
     environment: 'node',
-    // Serialize test files to prevent cross-worker CPU contention during Gate 0.4 microsecond DSP timing
-    fileParallelism: false,
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'unit-parallel',
+          include: [
+            'packages/**/tests/**/*.test.ts',
+            'scripts/tests/**/*.test.ts',
+            'tools/tests/**/*.test.ts',
+          ],
+          exclude: [
+            '**/gate-0-4-audio-dsp.test.ts',
+            'packages/create-gerry-game/template/**',
+            '**/node_modules/**',
+            '**/dist/**',
+          ],
+          fileParallelism: true,
+          sequence: {
+            groupOrder: 0,
+          },
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: 'dsp-timing-isolated',
+          include: ['packages/audio-host/tests/gate-0-4-audio-dsp.test.ts'],
+          fileParallelism: false,
+          sequence: {
+            groupOrder: 1,
+          },
+        },
+      },
+    ],
   },
 });

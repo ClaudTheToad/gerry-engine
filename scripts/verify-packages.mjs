@@ -9,10 +9,11 @@
  * Usage:
  *   node scripts/verify-packages.mjs [--packages a,b] [--all] [--allow-missing-notices] [--allow-missing-dist] [--json]
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertCleanDistOutput } from './build-packages.mjs';
+import { assertCleanDistOutput, transformStagedCookerFile } from './build-packages.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -38,6 +39,157 @@ function isDistRelativeTarget(target) {
   if (typeof target !== 'string') return false;
   const normalized = target.replace(/^\.\//, '');
   return normalized === 'dist' || normalized.startsWith('dist/');
+}
+
+function matchesExportTarget(pkgDir, target) {
+  const normalizedTarget = target.replace(/\\/g, '/').replace(/^\.\//, '');
+  const starIdx = normalizedTarget.indexOf('*');
+  if (starIdx === -1) {
+    return existsSync(resolve(pkgDir, normalizedTarget));
+  }
+  const prefixBeforeStar = normalizedTarget.slice(0, starIdx);
+  const slashIdx = prefixBeforeStar.lastIndexOf('/');
+  const baseRelDir = slashIdx >= 0 ? prefixBeforeStar.slice(0, slashIdx) : '.';
+  const baseAbsDir = resolve(pkgDir, baseRelDir);
+  if (!existsSync(baseAbsDir) || !statSync(baseAbsDir).isDirectory()) {
+    return false;
+  }
+  const escaped = normalizedTarget
+    .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*');
+  const matcher = new RegExp(`^${escaped}$`);
+  const stack = [baseAbsDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const abs = resolve(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(abs);
+      } else if (entry.isFile()) {
+        const relPosix = relative(pkgDir, abs).replace(/\\/g, '/');
+        if (matcher.test(relPosix)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+const COOKER_PATCHED_REL_PATHS = new Set([
+  'cli.mjs',
+  'gcol/materials.mjs',
+  'gltf/cook-mesh.mjs',
+  'gltf/read-glb.mjs',
+]);
+const COOKER_SYNC_FIX_CMD = 'node scripts/build-packages.mjs --sync-cooker-only';
+
+function sha256Hex(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function collectRelativeFilesPosix(dir, rootDir = dir, acc = []) {
+  if (!existsSync(dir)) return acc;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const abs = resolve(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectRelativeFilesPosix(abs, rootDir, acc);
+    } else if (entry.isFile()) {
+      acc.push({
+        rel: relative(rootDir, abs).replace(/\\/g, '/'),
+        abs,
+      });
+    }
+  }
+  return acc.sort((a, b) => a.rel.localeCompare(b.rel));
+}
+
+export function verifyCliCookerParity(repoRoot = DEFAULT_REPO_ROOT) {
+  const resolvedRoot = resolve(repoRoot);
+  const srcCookerDir = resolve(resolvedRoot, 'tools/asset-cooker');
+  const dstCookerDir = resolve(resolvedRoot, 'packages/cli/cooker');
+  const errors = [];
+
+  if (!existsSync(resolve(srcCookerDir, 'cli.mjs'))) {
+    return {
+      ok: false,
+      checkedCount: 0,
+      errors: [`Missing source cooker at '${resolve(srcCookerDir, 'cli.mjs')}'.`],
+    };
+  }
+  if (!existsSync(dstCookerDir) || !statSync(dstCookerDir).isDirectory()) {
+    return {
+      ok: false,
+      checkedCount: 0,
+      errors: [
+        `Missing staged cooker directory 'packages/cli/cooker'. Run: ${COOKER_SYNC_FIX_CMD}`,
+      ],
+    };
+  }
+
+  const expectedFiles = [];
+  for (const rootFile of ['cli.mjs', 'cli.d.mts']) {
+    const srcPath = resolve(srcCookerDir, rootFile);
+    if (existsSync(srcPath)) {
+      expectedFiles.push({ srcPath, dstRel: rootFile });
+    }
+  }
+  for (const subDir of ['bundle', 'gcol', 'gltf', 'vat']) {
+    const subAbs = resolve(srcCookerDir, subDir);
+    for (const item of collectRelativeFilesPosix(subAbs, srcCookerDir)) {
+      expectedFiles.push({ srcPath: item.abs, dstRel: item.rel });
+    }
+  }
+  const materialsSrc = resolve(resolvedRoot, 'assets/collision-materials.json');
+  if (existsSync(materialsSrc)) {
+    expectedFiles.push({ srcPath: materialsSrc, dstRel: 'collision-materials.json' });
+  }
+
+  const expectedRelSet = new Set(expectedFiles.map((f) => f.dstRel));
+  let checkedCount = 0;
+
+  for (const { srcPath, dstRel } of expectedFiles) {
+    checkedCount++;
+    const dstPath = resolve(dstCookerDir, dstRel);
+    if (!existsSync(dstPath) || !statSync(dstPath).isFile()) {
+      errors.push(
+        `Missing staged cooker file 'packages/cli/cooker/${dstRel}'. Run: ${COOKER_SYNC_FIX_CMD}`,
+      );
+      continue;
+    }
+    const expectedBuf = COOKER_PATCHED_REL_PATHS.has(dstRel)
+      ? Buffer.from(transformStagedCookerFile(dstRel, readFileSync(srcPath, 'utf8')), 'utf8')
+      : readFileSync(srcPath);
+    const actualBuf = readFileSync(dstPath);
+    const expectedSha = sha256Hex(expectedBuf);
+    const actualSha = sha256Hex(actualBuf);
+    if (expectedSha !== actualSha) {
+      errors.push(
+        `Cooker SHA-256 parity mismatch for 'packages/cli/cooker/${dstRel}' (expected ${expectedSha.slice(0, 12)}, got ${actualSha.slice(0, 12)}). Run: ${COOKER_SYNC_FIX_CMD}`,
+      );
+    }
+  }
+
+  const cookerCoreTs = resolve(resolvedRoot, 'packages/renderer-webgpu/src/asset-cooker-core.ts');
+  if (existsSync(cookerCoreTs)) {
+    checkedCount++;
+    const stagedCore = resolve(dstCookerDir, 'gltf/asset-cooker-core.js');
+    if (!existsSync(stagedCore) || statSync(stagedCore).size === 0) {
+      errors.push(
+        `Missing bundled 'packages/cli/cooker/gltf/asset-cooker-core.js'. Run: ${COOKER_SYNC_FIX_CMD}`,
+      );
+    }
+  }
+
+  for (const stagedItem of collectRelativeFilesPosix(dstCookerDir)) {
+    if (!expectedRelSet.has(stagedItem.rel) && stagedItem.rel !== 'gltf/asset-cooker-core.js') {
+      errors.push(
+        `Unexpected stale cooker file 'packages/cli/cooker/${stagedItem.rel}'. Run: ${COOKER_SYNC_FIX_CMD}`,
+      );
+    }
+  }
+
+  return { ok: errors.length === 0, checkedCount, errors };
 }
 
 export function verifySinglePackage(pkgDir, options = {}) {
@@ -92,8 +244,7 @@ export function verifySinglePackage(pkgDir, options = {}) {
     const targets = extractExportTargets(effectiveExports);
     for (const target of targets) {
       if (!shouldRequireTargetOnDisk(target)) continue;
-      const absTarget = resolve(pkgDir, target);
-      if (!existsSync(absTarget)) {
+      if (!matchesExportTarget(pkgDir, target)) {
         errors.push(`Export target '${target}' does not exist on disk.`);
       }
     }
@@ -173,6 +324,32 @@ export function verifyPackages({
     }
 
     results.push(verifySinglePackage(pkgDir, { allowMissingNotices, allowMissingDist }));
+  }
+
+  const cliSelected =
+    !packageNames ||
+    packageNames.length === 0 ||
+    packageNames.includes('cli') ||
+    packageNames.includes('@gerry-engine/cli');
+  if (cliSelected && existsSync(resolve(repoRoot, 'tools/asset-cooker/cli.mjs'))) {
+    const cookerExists = existsSync(resolve(repoRoot, 'packages/cli/cooker'));
+    if (!allowMissingDist || cookerExists) {
+      const parity = verifyCliCookerParity(repoRoot);
+      if (!parity.ok) {
+        const cliResult = results.find((r) => r.name === '@gerry-engine/cli');
+        if (cliResult) {
+          cliResult.errors.push(...parity.errors);
+          cliResult.ok = false;
+        } else {
+          results.push({
+            name: '@gerry-engine/cli',
+            pkgDir: resolve(packagesDir, 'cli'),
+            ok: false,
+            errors: [...parity.errors],
+          });
+        }
+      }
+    }
   }
 
   const ok = results.every((r) => r.ok);

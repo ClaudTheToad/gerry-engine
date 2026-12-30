@@ -449,5 +449,5 @@ describe('README.md quickstart compile guard', () => {
     expect(
       diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n')),
     ).toEqual([]);
-  });
+  }, 15_000);
 });

@@ -27,6 +27,22 @@ export function discoverBuildInputs(
   pkgJson: Record<string, unknown>,
 ): Record<string, string>;
 
+export interface SyncCliCookerResult {
+  readonly ok: boolean;
+  readonly cookerDir: string;
+  readonly elapsedMs: number;
+}
+
+export function transformStagedCookerFile(relPath: string, content: string): string;
+export function stageCliCooker(
+  repoRoot: string,
+  cliPkgDir: string,
+  rolldown?: unknown,
+): Promise<boolean>;
+export function syncCliCooker(options?: {
+  readonly repoRoot?: string;
+}): Promise<SyncCliCookerResult>;
+
 export function assertCleanDistOutput(distDir: string): void;
 export function copyNoticesToPackage(repoRoot: string, pkgDir: string): void;
 export function buildPackages(options?: BuildPackagesOptions): Promise<BuiltPackageSummary[]>;
@@ -38,5 +54,6 @@ export function parseArgs(argv: readonly string[]): {
   copyNotices: boolean;
   minify: boolean;
   emitDts: boolean;
+  syncCookerOnly: boolean;
   help: boolean;
 };
