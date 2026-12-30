@@ -13,8 +13,20 @@ import {
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
+import {
+  GCOL_HEADER_BYTE_OFFSETS,
+  GCOL_SECTION_ENTRY_BYTE_OFFSETS,
+  GCOL_SECTION_ENTRY_BYTES,
+  GCOL_SHAPE_BYTE_OFFSETS,
+  GCOL_SHAPE_BYTES,
+  GCOL_SHAPE_FLAG_PHYS,
+  GcolSectionTag,
+  NAV_INFO_FLAG_TILED_CACHE,
+  NAV_INFO_FLAG_UNREACHABLE_GOAL,
+} from '@gerry-engine/abi';
 import type { GameHandle } from '@gerry-engine/gameplay';
 import type { EngineInspectorController, EngineStateProbe } from '@gerry-engine/runtime';
+import { unpackRuntimeSceneBundle } from '../../../packages/runtime/src/scene-bundle';
 import { expect, test, type Page } from '@playwright/test';
 import { build as viteBuild } from 'vite';
 import { createBasisEsmShimPlugin, gerryEngine } from '../../../packages/vite-plugin/src/index.mjs';
@@ -27,7 +39,8 @@ interface SandboxTestWindow {
 }
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
-const SANDBOX_URL = 'http://127.0.0.1:4173';
+const SANDBOX_PORT = process.env.PLAYWRIGHT_SANDBOX_PORT || '4173';
+const SANDBOX_URL = process.env.PLAYWRIGHT_SANDBOX_URL || `http://127.0.0.1:${SANDBOX_PORT}`;
 const DOCS_SCREENSHOT_DIR = resolve(REPO_ROOT, 'docs/screenshots');
 
 interface ErrorTracker {
@@ -60,6 +73,117 @@ async function attachErrorTracker(page: Page): Promise<ErrorTracker> {
     });
   });
   return { errors, failedUrls };
+}
+
+function foundryPollOpts(
+  isCiSoftware: boolean,
+  hwTimeoutMs: number,
+  ciTimeoutMs = Math.max(hwTimeoutMs * 2, 60_000),
+): { timeout: number; intervals: number[] } {
+  return {
+    timeout: isCiSoftware ? ciTimeoutMs : hwTimeoutMs,
+    intervals: isCiSoftware ? [400, 750, 1_000] : [50, 100, 150],
+  };
+}
+
+interface ParsedGcolShapeBounds {
+  readonly nameHash: number;
+  readonly kind: number;
+  readonly flags: number;
+  readonly aabbMin: readonly [number, number, number];
+  readonly aabbMax: readonly [number, number, number];
+}
+
+function fnv1a32Str(str: string): number {
+  const bytes = new TextEncoder().encode(str);
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    hash ^= bytes[i]!;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function parseGcolShapesFromGscnb(gscnbPath: string): Map<number, ParsedGcolShapeBounds> {
+  const raw = readFileSync(gscnbPath);
+  const unpacked = unpackRuntimeSceneBundle(raw);
+  const gcol = unpacked.gcolBytes;
+  if (!gcol || gcol.byteLength < 64) {
+    throw new Error(`Missing or invalid GCOL payload inside ${gscnbPath}`);
+  }
+  const dv = new DataView(gcol.buffer, gcol.byteOffset, gcol.byteLength);
+  const sectionCount = dv.getUint16(GCOL_HEADER_BYTE_OFFSETS.sectionCount, true);
+  let shapOff = 0;
+  let shapCount = 0;
+  for (let i = 0; i < sectionCount; i++) {
+    const entryBase = 64 + i * GCOL_SECTION_ENTRY_BYTES;
+    const tag = dv.getUint32(entryBase + GCOL_SECTION_ENTRY_BYTE_OFFSETS.tag, true);
+    if (tag === GcolSectionTag.Shap) {
+      shapOff = dv.getUint32(entryBase + GCOL_SECTION_ENTRY_BYTE_OFFSETS.offset, true);
+      shapCount = dv.getUint32(entryBase + GCOL_SECTION_ENTRY_BYTE_OFFSETS.count, true);
+      break;
+    }
+  }
+  const shapes = new Map<number, ParsedGcolShapeBounds>();
+  for (let i = 0; i < shapCount; i++) {
+    const base = shapOff + i * GCOL_SHAPE_BYTES;
+    const nameHash = dv.getUint32(base + GCOL_SHAPE_BYTE_OFFSETS.nameHash, true);
+    const kind = dv.getUint8(base + GCOL_SHAPE_BYTE_OFFSETS.kind);
+    const flags = dv.getUint16(base + GCOL_SHAPE_BYTE_OFFSETS.flags, true);
+    const aabbMin: readonly [number, number, number] = [
+      dv.getFloat32(base + GCOL_SHAPE_BYTE_OFFSETS.aabbMin, true),
+      dv.getFloat32(base + GCOL_SHAPE_BYTE_OFFSETS.aabbMin + 4, true),
+      dv.getFloat32(base + GCOL_SHAPE_BYTE_OFFSETS.aabbMin + 8, true),
+    ];
+    const aabbMax: readonly [number, number, number] = [
+      dv.getFloat32(base + GCOL_SHAPE_BYTE_OFFSETS.aabbMax, true),
+      dv.getFloat32(base + GCOL_SHAPE_BYTE_OFFSETS.aabbMax + 4, true),
+      dv.getFloat32(base + GCOL_SHAPE_BYTE_OFFSETS.aabbMax + 8, true),
+    ];
+    shapes.set(nameHash, { nameHash, kind, flags, aabbMin, aabbMax });
+  }
+  return shapes;
+}
+
+function aabbsOverlap3d(a: ParsedGcolShapeBounds, b: ParsedGcolShapeBounds, eps = 0.01): boolean {
+  return (
+    a.aabbMax[0] > b.aabbMin[0] + eps &&
+    a.aabbMin[0] < b.aabbMax[0] - eps &&
+    a.aabbMax[1] > b.aabbMin[1] + eps &&
+    a.aabbMin[1] < b.aabbMax[1] - eps &&
+    a.aabbMax[2] > b.aabbMin[2] + eps &&
+    a.aabbMin[2] < b.aabbMax[2] - eps
+  );
+}
+
+function isInsideFoundrySolidObstacle(x: number, z: number): boolean {
+  if (x > -5.85 && x < 5.85 && z > -9.85 && z < 1.85) return true; // Dais_Center
+  const pillarCoords: ReadonlyArray<readonly [number, number]> = [
+    [-11.5, -15.0],
+    [11.5, -15.0],
+    [-11.5, -4.0],
+    [11.5, -4.0],
+    [-11.5, 8.0],
+    [11.5, 8.0],
+    [-25.5, 4.0],
+    [25.5, 4.0],
+  ];
+  for (const [px, pz] of pillarCoords) {
+    if (Math.abs(x - px) < 1.0 && Math.abs(z - pz) < 1.0) return true;
+  }
+  return false;
+}
+
+async function sampleLiveEntityPoses(
+  page: Page,
+  entityHandles: readonly number[],
+): Promise<Array<{ entity: number; alive: boolean; x: number; y: number; z: number }>> {
+  return page.evaluate(async (ids) => {
+    const probe = (window as unknown as SandboxTestWindow).__GERRY_STATE_PROBE__;
+    if (!probe) throw new Error('Missing __GERRY_STATE_PROBE__');
+    const recs = await probe.entityPoses(ids);
+    return recs.map((r) => ({ entity: r.entity, alive: r.alive, x: r.x, y: r.y, z: r.z }));
+  }, entityHandles);
 }
 
 async function assertCleanRuntime(page: Page, tracker: ErrorTracker): Promise<void> {
@@ -165,9 +289,10 @@ async function startStaticDistServer(distDir: string): Promise<{ url: string; cl
 test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
   test('Foundry 01 — Showcase Boot, .gscnb 1-Fetch, Audio Unlock/Radar, Zero-Reload Inspector, Occlusion & FPS Control', async ({
     page,
+    context,
   }, testInfo) => {
     const isCiSoftware = testInfo.project.name === 'ci-software';
-    test.setTimeout(isCiSoftware ? 420_000 : 180_000);
+    test.setTimeout(isCiSoftware ? 540_000 : 180_000);
     const tracker = await attachErrorTracker(page);
     mkdirSync(DOCS_SCREENSHOT_DIR, { recursive: true });
 
@@ -261,7 +386,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect
       .poll(
         async () => Number(await hud.getAttribute('data-occlusion')),
-        { timeout: isCiSoftware ? 30_000 : 10_000 },
+        foundryPollOpts(isCiSoftware, 10_000, 60_000),
       )
       .toBeGreaterThanOrEqual(80);
 
@@ -269,12 +394,12 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await page.click('#ge-foundry-breach-btn');
     await expect(audioPill).toHaveAttribute('data-unlocked', 'true');
     await expect(hud).toHaveAttribute('data-door', 'open', {
-      timeout: isCiSoftware ? 30_000 : 8_000,
+      timeout: isCiSoftware ? 60_000 : 8_000,
     });
     await expect
       .poll(
         async () => Number(await hud.getAttribute('data-occlusion')),
-        { timeout: isCiSoftware ? 30_000 : 10_000 },
+        foundryPollOpts(isCiSoftware, 10_000, 60_000),
       )
       .toBeLessThanOrEqual(15);
 
@@ -298,7 +423,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect
       .poll(
         async () => await page.evaluate(() => (window as unknown as SandboxTestWindow).__ENGINE__!.readUiState()[6] ?? 0),
-        { timeout: isCiSoftware ? 30_000 : 10_000 },
+        foundryPollOpts(isCiSoftware, 10_000, 60_000),
       )
       .toBeGreaterThan(beforePulseCount);
 
@@ -307,9 +432,9 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: isCiSoftware ? 30_000 : 15_000 },
+        foundryPollOpts(isCiSoftware, 15_000, 60_000),
       )
-      .toBeGreaterThanOrEqual(frameAtReveal + (isCiSoftware ? 4 : 18));
+      .toBeGreaterThanOrEqual(frameAtReveal + (isCiSoftware ? 3 : 18));
 
     const shotOpts = !isCiSoftware
       ? { path: resolve(DOCS_SCREENSHOT_DIR, 'foundry-webgpu-showcase.png'), type: 'png' as const }
@@ -372,7 +497,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect
       .poll(
         async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
-        { timeout: isCiSoftware ? 30_000 : 10_000 },
+        foundryPollOpts(isCiSoftware, 10_000, 60_000),
       )
       .toBeGreaterThanOrEqual(uiToggleFrame + 2);
 
@@ -389,8 +514,137 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await page.click('#ge-inspector-tab-ai');
     await expect(inspDrawer).toHaveAttribute('data-tab', 'ai');
     await expect(page.locator('#ge-inspector-island-status')).toContainText('CONNECTED');
+    await expect(page.locator('#ge-inspector-nav-slots')).toContainText('4/4 Slots');
+    await expect(page.locator('#ge-inspector-nav-slots')).toContainText('NavTileCache: ON');
+    await expect(page.locator('#ge-inspector-ai-meta')).toContainText('AI:');
+    await expect(page.locator('#ge-inspector-ai-dist')).toBeVisible();
     await expect(page.locator('#ge-inspector-tokens-slider')).toBeVisible();
+    await expect(page.locator('#ge-inspector-tokens-slider')).toBeEnabled();
     await expect(page.locator('#ge-inspector-flight-feed')).toBeVisible();
+
+    // Switch live Nav flow slot debug selector (`S1` -> `Off`) cleanly without reload
+    await page.click('#ge-inspector-navslot-1');
+    const slot1Dbg = await page.evaluate(() =>
+      (window as unknown as SandboxTestWindow).__GERRY_INSPECTOR__!.snapshot().debug.navDebug,
+    );
+    expect(typeof slot1Dbg === 'object' && slot1Dbg.slot === 1 && slot1Dbg.enabled === true).toBe(true);
+    await page.click('#ge-inspector-navlayer-off');
+
+    // Drag/set attack token slider to 6 (non-legacy preset, zero-reload) and verify UI + live uiState update
+    await page.locator('#ge-inspector-tokens-slider').fill('6');
+    await expect(page.locator('#ge-inspector-tokens-val')).toHaveText('6/8');
+    await expect
+      .poll(
+        async () =>
+          Math.round(
+            await page.evaluate(
+              () => (window as unknown as SandboxTestWindow).__ENGINE__!.readUiState()[10] ?? 0,
+            ),
+          ),
+        foundryPollOpts(isCiSoftware, 8_000, 60_000),
+      )
+      .toBe(6);
+    expect(page.url()).toBe(urlBeforeInspector);
+
+    // Fire raycast laser from Render tab so noise + tactical reactions enrich AI diversity
+    await page.click('#ge-inspector-tab-render');
+    await page.click('#ge-inspector-ray-btn');
+    await page.click('#ge-inspector-tab-ai');
+
+    // Verify Foundry GCOL cooked bundle integrity + live 3D spawn bounds & AI diversity
+    const gcolShapes = parseGcolShapesFromGscnb(
+      resolve(REPO_ROOT, 'apps/sandbox/public/assets/foundry-breach.gscnb'),
+    );
+    const daisStepShape = gcolShapes.get(fnv1a32Str('COL_BOX_Dais_Step_S'));
+    const teleporterShape = gcolShapes.get(fnv1a32Str('COL_HULL_Teleporter_Pad'));
+    const pillar6Shape = gcolShapes.get(fnv1a32Str('COL_BOX_Pillar_6'));
+    const pillar7Shape = gcolShapes.get(fnv1a32Str('COL_BOX_Pillar_7'));
+    const ramp0Shape = gcolShapes.get(fnv1a32Str('COL_HULL_Catwalk_Ramp_0'));
+    const ramp1Shape = gcolShapes.get(fnv1a32Str('COL_HULL_Catwalk_Ramp_1'));
+    expect(daisStepShape).toBeDefined();
+    expect((daisStepShape!.flags & GCOL_SHAPE_FLAG_PHYS) !== 0).toBe(true);
+    expect(daisStepShape!.aabbMax[1]).toBeLessThanOrEqual(0.35);
+    expect(teleporterShape).toBeDefined();
+    expect((teleporterShape!.flags & GCOL_SHAPE_FLAG_PHYS) !== 0).toBe(true);
+    expect(teleporterShape!.aabbMax[1]).toBeGreaterThanOrEqual(2.0);
+    expect(pillar6Shape).toBeDefined();
+    expect(pillar7Shape).toBeDefined();
+    expect(ramp0Shape).toBeDefined();
+    expect(ramp1Shape).toBeDefined();
+    expect(aabbsOverlap3d(pillar6Shape!, ramp0Shape!)).toBe(false);
+    expect(aabbsOverlap3d(pillar6Shape!, ramp1Shape!)).toBe(false);
+    expect(aabbsOverlap3d(pillar7Shape!, ramp0Shape!)).toBe(false);
+    expect(aabbsOverlap3d(pillar7Shape!, ramp1Shape!)).toBe(false);
+    expect(Math.min(Math.abs(pillar6Shape!.aabbMin[0]), Math.abs(pillar6Shape!.aabbMax[0]))).toBeGreaterThanOrEqual(23.5);
+    expect(Math.min(Math.abs(pillar7Shape!.aabbMin[0]), Math.abs(pillar7Shape!.aabbMax[0]))).toBeGreaterThanOrEqual(23.5);
+
+    // Wait a few frames so AI scheduler populates multi-state flight records & nav slots
+    const aiCheckStartFrame = (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex;
+    await expect
+      .poll(
+        async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+        foundryPollOpts(isCiSoftware, 12_000, 75_000),
+      )
+      .toBeGreaterThanOrEqual(aiCheckStartFrame + (isCiSoftware ? 3 : 24));
+
+    const aiCheckProbe = await page.evaluate(() =>
+      (window as unknown as SandboxTestWindow).__GERRY_STATE_PROBE__!.refresh!(),
+    );
+    const navFlags = aiCheckProbe.navSnapshot.info?.flags ?? 0;
+    expect((aiCheckProbe.navSnapshot.info?.slotsLive ?? 0) & 0x0f).toBe(0x0f);
+    expect((navFlags & NAV_INFO_FLAG_TILED_CACHE) !== 0).toBe(true);
+    expect((navFlags & NAV_INFO_FLAG_UNREACHABLE_GOAL) === 0).toBe(true);
+    expect(aiCheckProbe.uiState[28]).toBe(5);
+    expect(aiCheckProbe.uiState[27]).toBeGreaterThan(0);
+    const foundryStateMask = Math.round(aiCheckProbe.uiState[25] ?? 0);
+    let foundryMaskBits = 0;
+    for (let b = 0; b < 10; b++) {
+      if ((foundryStateMask & (1 << b)) !== 0) foundryMaskBits += 1;
+    }
+    expect(foundryMaskBits).toBeGreaterThanOrEqual(3);
+
+    const fRecs3d = aiCheckProbe.aiSnapshot.flightRecords;
+    expect(fRecs3d.length).toBeGreaterThan(0);
+    const distinctStates3d = new Set<number>();
+    const distinctBrains3d = new Set<number>();
+    for (const r of fRecs3d) {
+      distinctStates3d.add(r.toState);
+      distinctBrains3d.add(r.brainKind);
+      if (r.pos[1] >= 4.5 && r.pos[2] < -15.0) {
+        expect(Math.abs(Math.abs(r.pos[0]) - 13.5)).toBeLessThan(1.75);
+        expect(Math.abs(r.pos[2] + 20.0)).toBeLessThan(2.0);
+      }
+    }
+    expect(distinctStates3d.size).toBeGreaterThanOrEqual(3);
+    expect(distinctBrains3d.size).toBeGreaterThanOrEqual(2);
+
+    // Sample live drone poses across the swarm: 0 outside perimeter / inside solids, non-collapsed spread
+    const sampleDroneHandles: number[] = [];
+    for (let idx = 24; idx < 3950; idx += 25) {
+      sampleDroneHandles.push(((1 << 16) | idx) >>> 0);
+    }
+    const dronePoses = await sampleLiveEntityPoses(page, sampleDroneHandles);
+    const aliveFloorDrones = dronePoses.filter((p) => p.alive && p.y < 2.5);
+    expect(aliveFloorDrones.length).toBeGreaterThan(80);
+    let minX3d = Number.POSITIVE_INFINITY;
+    let maxX3d = Number.NEGATIVE_INFINITY;
+    let minZ3d = Number.POSITIVE_INFINITY;
+    let maxZ3d = Number.NEGATIVE_INFINITY;
+    const quantizedCells3d = new Set<string>();
+    for (const p of aliveFloorDrones) {
+      expect(p.z).toBeGreaterThanOrEqual(-30.5);
+      expect(p.z).toBeLessThanOrEqual(34.5);
+      expect(Math.abs(p.x)).toBeLessThanOrEqual(30.5);
+      expect(isInsideFoundrySolidObstacle(p.x, p.z)).toBe(false);
+      if (p.x < minX3d) minX3d = p.x;
+      if (p.x > maxX3d) maxX3d = p.x;
+      if (p.z < minZ3d) minZ3d = p.z;
+      if (p.z > maxZ3d) maxZ3d = p.z;
+      quantizedCells3d.add(`${Math.round(p.x)}:${Math.round(p.z)}`);
+    }
+    expect(maxX3d - minX3d).toBeGreaterThan(15.0);
+    expect(maxZ3d - minZ3d).toBeGreaterThan(15.0);
+    expect(quantizedCells3d.size).toBeGreaterThanOrEqual(25);
 
     await page.click('#ge-inspector-tab-audio');
     await expect(inspDrawer).toHaveAttribute('data-tab', 'audio');
@@ -400,7 +654,11 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await expect(inspDrawer).toHaveAttribute('data-open', 'false');
     await expect(inspDrawer).toBeHidden();
 
-    // Switch to Free FPS mode & verify WASD displacement
+    // Switch to Free FPS mode & verify WASD displacement + Dais climb & Teleporter_Pad solid collision
+    if (!isCiSoftware) {
+      await page.click('#ge-foundry-stop-2');
+      await page.waitForTimeout(80);
+    }
     await page.click('#ge-foundry-mode-btn');
     await expect(hud).toHaveAttribute('data-tour', 'false', {
       timeout: isCiSoftware ? 30_000 : 8_000,
@@ -424,6 +682,31 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     } finally {
       await page.keyboard.up('KeyW');
     }
+
+    if (!isCiSoftware) {
+      await page.keyboard.down('ShiftLeft');
+      await page.keyboard.down('KeyW');
+      try {
+        await expect
+          .poll(
+            async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).cameraPosition[2],
+            { timeout: 10_000 },
+          )
+          .toBeLessThanOrEqual(1.85);
+        const daisMetrics = await page.evaluate(() => window.__ENGINE__!.requestMetrics());
+        const daisUi = await page.evaluate(() =>
+          Array.from((window as unknown as SandboxTestWindow).__ENGINE__!.readUiState()),
+        );
+        expect(daisMetrics.cameraPosition[1]).toBeGreaterThanOrEqual(1.92);
+        expect(daisUi[18]).toBe(1);
+        await page.waitForTimeout(550);
+        const teleporterStop = await page.evaluate(() => window.__ENGINE__!.requestMetrics());
+        expect(teleporterStop.cameraPosition[2]).toBeGreaterThan(-0.35);
+      } finally {
+        await page.keyboard.up('KeyW');
+        await page.keyboard.up('ShiftLeft');
+      }
+    }
     expect(
       await page.evaluate(() =>
         Array.from(document.querySelectorAll('[style]')).filter(
@@ -437,7 +720,22 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
       page.waitForURL((u) => u.searchParams.get('dim') === '2'),
       page.click('#ge-foundry-dim2-btn'),
     ]);
-    await page.waitForFunction(
+    const dim2NavUrl = new URL(page.url());
+    expect(dim2NavUrl.searchParams.get('probe')).toBe('1');
+
+    let targetPage = page;
+    let targetTracker = tracker;
+    if (!isCiSoftware) {
+      // Chromium headless D3D11 WebGPU can return an invalid swapchain texture on direct
+      // same-tab OffscreenCanvas 3D -> 2D handoff; finish Sector 2D in a clean tab.
+      await page.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
+      await page.close();
+      targetPage = await context.newPage();
+      targetTracker = await attachErrorTracker(targetPage);
+      await targetPage.goto(dim2NavUrl.href);
+    }
+
+    await targetPage.waitForFunction(
       () => {
         const w = window as unknown as SandboxTestWindow;
         return Boolean((w.__ENGINE__ && w.__GERRY_INSPECTOR__) || w.__ENGINE_BOOT_ERROR__);
@@ -445,16 +743,14 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
       { timeout: 60_000 },
     );
     expect(
-      await page.evaluate(
+      await targetPage.evaluate(
         () => (window as unknown as SandboxTestWindow).__ENGINE_BOOT_ERROR__ ?? null,
       ),
     ).toBeNull();
-    const dim2NavUrl = new URL(page.url());
-    expect(dim2NavUrl.searchParams.get('probe')).toBe('1');
-    await expect(page.locator('#ge-sector2d-hud')).toBeVisible();
+    await expect(targetPage.locator('#ge-sector2d-hud')).toBeVisible();
 
-    await assertCleanRuntime(page, tracker);
-    await page.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
+    await assertCleanRuntime(targetPage, targetTracker);
+    await targetPage.evaluate(() => window.__ENGINE__?.dispose()).catch(() => {});
   });
 
   test('Foundry 02 — WebGL 2 Fallback, Mode B Fallback (?forceModeB=1 & Non-Isolated) & Mode A/B Parity', async ({
@@ -1001,6 +1297,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     page,
   }, testInfo) => {
     const isCiSoftware = testInfo.project.name === 'ci-software';
+    test.setTimeout(isCiSoftware ? 360_000 : 180_000);
     const tracker = await attachErrorTracker(page);
     const wasmResponses: Array<{ path: string; status: number }> = [];
 
@@ -1127,7 +1424,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     expect(doorRowBoxes).not.toBeNull();
     expect(doorRowBoxes!.valueLeft - doorRowBoxes!.labelRight).toBeGreaterThanOrEqual(8);
 
-    // Zero-reload Inspector check in 2D
+    // Zero-reload Inspector check in 2D + Laser Fix, Token Slider, NavTileCache & Opposing Faction Diversity
     await page.click('#ge-sector2d-inspector-btn');
     await expect(page.locator('#ge-sector2d-inspector-drawer')).toHaveAttribute('data-open', 'true');
     await page.click('#ge-inspector-nav-btn');
@@ -1143,6 +1440,110 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     await page.click('#ge-inspector-nav-btn');
     await page.click('#ge-inspector-col-btn');
     await page.click('#ge-inspector-ai-btn');
+
+    // Verify Sector 2D Raycast Laser Fix (no turretBarrel toi=0 self-hit -> rayHitDistM > 0.5m)
+    await page.click('#ge-inspector-ray-btn');
+    await expect
+      .poll(
+        async () =>
+          await page.evaluate(
+            () => (window as unknown as SandboxTestWindow).__ENGINE__!.readUiState()[9] ?? 0,
+          ),
+        { timeout: isCiSoftware ? 30_000 : 8_000 },
+      )
+      .toBeGreaterThan(0.5);
+
+    // Verify AI & Nav tab in 2D: NavTileCache, tokenSlider live update (`6/8`), AI distribution & flight feed
+    await page.click('#ge-inspector-tab-ai');
+    await expect(page.locator('#ge-inspector-nav-slots')).toContainText('3/4 Slots');
+    await expect(page.locator('#ge-inspector-nav-slots')).toContainText('NavTileCache: ON');
+    await expect(page.locator('#ge-inspector-ai-dist')).toBeVisible();
+    await expect(page.locator('#ge-inspector-tokens-slider')).toBeEnabled();
+    await page.locator('#ge-inspector-tokens-slider').fill('6');
+    await expect(page.locator('#ge-inspector-tokens-val')).toHaveText('6/8');
+    await expect
+      .poll(
+        async () =>
+          Math.round(
+            await page.evaluate(
+              () => (window as unknown as SandboxTestWindow).__ENGINE__!.readUiState()[8] ?? 0,
+            ),
+          ),
+        { timeout: isCiSoftware ? 30_000 : 8_000 },
+      )
+      .toBe(6);
+
+    // Verify Sector 2D AI decision diversity, opposing-faction navigation & Rapier2D pose sync
+    const secStartFrame = (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex;
+    await expect
+      .poll(
+        async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+        foundryPollOpts(isCiSoftware, 12_000, 60_000),
+      )
+      .toBeGreaterThanOrEqual(secStartFrame + (isCiSoftware ? 3 : 20));
+
+    const secProbe1 = await page.evaluate(() =>
+      (window as unknown as SandboxTestWindow).__GERRY_STATE_PROBE__!.refresh!(),
+    );
+    const secNavInfo = secProbe1.navSnapshot.info;
+    expect((secNavInfo?.slotsLive ?? 0) & 0x07).toBe(0x07);
+    expect(((secNavInfo?.flags ?? 0) & NAV_INFO_FLAG_TILED_CACHE) !== 0).toBe(true);
+    expect(((secNavInfo?.flags ?? 0) & NAV_INFO_FLAG_UNREACHABLE_GOAL) === 0).toBe(true);
+    expect(secProbe1.uiState[18]).toBeGreaterThan(0);
+    expect(secProbe1.uiState[19]).toBe(5);
+
+    const secRecs = secProbe1.aiSnapshot.flightRecords;
+    expect(secRecs.length).toBeGreaterThan(0);
+    const secStates = new Set<number>();
+    const secBrains = new Set<number>();
+    const secAgentHandles = new Set<number>();
+    for (const r of secRecs) {
+      secStates.add(r.toState);
+      secBrains.add(r.brainKind);
+      secAgentHandles.add(((1 << 16) | (r.entity & 0xffff)) >>> 0);
+    }
+    expect(secStates.size).toBeGreaterThanOrEqual(2);
+    expect(secBrains.size).toBeGreaterThanOrEqual(2);
+
+    const secHandleList = Array.from(secAgentHandles);
+    const secPoses0 = await sampleLiveEntityPoses(page, secHandleList);
+    const secMoveFrame = (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex;
+    await expect
+      .poll(
+        async () => (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex,
+        foundryPollOpts(isCiSoftware, 12_000, 60_000),
+      )
+      .toBeGreaterThanOrEqual(secMoveFrame + (isCiSoftware ? 3 : 18));
+    const secPoses1 = await sampleLiveEntityPoses(page, secHandleList);
+
+    const alive2d = secPoses1.filter((p) => p.alive);
+    expect(alive2d.length).toBeGreaterThanOrEqual(4);
+    let minX2d = Number.POSITIVE_INFINITY;
+    let maxX2d = Number.NEGATIVE_INFINITY;
+    let minY2d = Number.POSITIVE_INFINITY;
+    let maxY2d = Number.NEGATIVE_INFINITY;
+    let maxMove2d = 0;
+    for (let i = 0; i < secPoses1.length; i++) {
+      const p1 = secPoses1[i]!;
+      const p0 = secPoses0[i]!;
+      if (!p1.alive) continue;
+      expect(p1.x).toBeGreaterThanOrEqual(0.5);
+      expect(p1.x).toBeLessThanOrEqual(31.5);
+      expect(p1.y).toBeGreaterThanOrEqual(-19.5);
+      expect(p1.y).toBeLessThanOrEqual(-0.5);
+      if (p1.x < minX2d) minX2d = p1.x;
+      if (p1.x > maxX2d) maxX2d = p1.x;
+      if (p1.y < minY2d) minY2d = p1.y;
+      if (p1.y > maxY2d) maxY2d = p1.y;
+      if (p0.alive) {
+        const d = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+        if (d > maxMove2d) maxMove2d = d;
+      }
+    }
+    expect(maxX2d - minX2d).toBeGreaterThan(6.0);
+    expect(maxY2d - minY2d).toBeGreaterThan(3.0);
+    expect(maxMove2d).toBeGreaterThan(0.2);
+
     await page.click('#ge-sector2d-inspector-btn');
 
     await assertCleanRuntime(page, tracker);

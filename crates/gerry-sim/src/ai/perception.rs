@@ -282,24 +282,24 @@ pub fn step_noise_events<F: FnMut(AiFlightRecord)>(
                 return;
             }
 
-            // Optional BVH acoustic occlusion attenuation inside ray budget
             let mut perceived_loudness = (1.0 - (dist_sq / full_r2).sqrt()).clamp(0.05, 1.0);
-            if *los_rays_used < los_cap {
-                let a_eye = eye_pos(apos, use_xy);
-                let occluded = scene.segment_blocked(
-                    src_eye,
-                    a_eye,
-                    GCOL_SHAPE_FLAG_ACOUSTIC | GCOL_SHAPE_FLAG_PHYS,
-                    0,
-                );
-                *los_rays_used += 1;
-                if occluded {
-                    let muffled_r2 = full_r2 * 0.25; // 0.5x radius when wall blocks sound
-                    if dist_sq > muffled_r2 {
-                        return;
-                    }
-                    perceived_loudness *= 0.5;
+            if *los_rays_used >= los_cap {
+                return;
+            }
+            let a_eye = eye_pos(apos, use_xy);
+            let occluded = scene.segment_blocked(
+                src_eye,
+                a_eye,
+                GCOL_SHAPE_FLAG_ACOUSTIC | GCOL_SHAPE_FLAG_PHYS,
+                0,
+            );
+            *los_rays_used += 1;
+            if occluded {
+                let muffled_r2 = full_r2 * 0.25; // 0.5x radius when wall blocks sound
+                if dist_sq > muffled_r2 {
+                    return;
                 }
+                perceived_loudness *= 0.5;
             }
 
             let rslot = hot.rich_slot[a_idx];
@@ -380,7 +380,14 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
         return;
     }
     let use_xy = scene.ground_axes()[1] == 1;
-    let los_cap = budget.los_rays_per_tick;
+    let noise_reserve = if perception.noise_ring.len > 0 {
+        (budget.los_rays_per_tick / 4)
+            .max(4)
+            .min(budget.los_rays_per_tick)
+    } else {
+        0
+    };
+    let los_cap = budget.los_rays_per_tick.saturating_sub(noise_reserve);
     let start_pos = (perception.los_rover as usize) % n;
     let mut next_rover = start_pos;
     let mut rover_advanced = false;
@@ -395,6 +402,9 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
             continue;
         }
         let rslot = hot.rich_slot[a_idx];
+        let prev_has_los = rich
+            .get(rslot)
+            .is_some_and(|r| (r.mem_flags & RICH_MEM_HAS_LOS) != 0);
         let prev_target_handle = hot.target_handle[a_idx];
         let can_acquire = has_targets && (*los_rays_used < los_cap || !rover_advanced);
 
@@ -415,6 +425,7 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
             factions.tokens.release_all_for_agent(agent_idx);
             if let Some(r) = rich.get_mut(rslot) {
                 r.mem_flags &= !(RICH_MEM_HAS_LOS | RICH_MEM_TLS_VALID | RICH_MEM_LKP_VALID);
+                r.mem_flags |= RICH_MEM_BT_INTERRUPTED;
             }
             push_game_event(
                 events,
@@ -510,7 +521,7 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
                         if let Some(r) = rich.get_mut(rslot) {
                             r.mem_flags |=
                                 RICH_MEM_HAS_LOS | RICH_MEM_TLS_VALID | RICH_MEM_LKP_VALID;
-                            if acquired_new {
+                            if acquired_new || !prev_has_los {
                                 r.mem_flags |= RICH_MEM_BT_INTERRUPTED;
                             }
                             r.tls_pos = cand_pos;
@@ -560,6 +571,9 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
         // Handle memory decay when target is currently unseen
         if !saw_target {
             if let Some(r) = rich.get_mut(rslot) {
+                if (r.mem_flags & RICH_MEM_HAS_LOS) != 0 {
+                    r.mem_flags |= RICH_MEM_BT_INTERRUPTED;
+                }
                 r.mem_flags &= !RICH_MEM_HAS_LOS;
                 if hot.target_handle[a_idx] != GAME_NONE_ENTITY {
                     let period = budget.lod_period_ticks[(hot.lod_tier(a_idx) as usize).min(3)]
@@ -570,6 +584,7 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
                         let lkp = r.lkp_pos;
                         hot.target_handle[a_idx] = GAME_NONE_ENTITY;
                         r.mem_flags &= !(RICH_MEM_TLS_VALID | RICH_MEM_LKP_VALID);
+                        r.mem_flags |= RICH_MEM_BT_INTERRUPTED;
                         factions.tokens.release_all_for_agent(agent_idx);
                         push_game_event(
                             events,

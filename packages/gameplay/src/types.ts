@@ -73,6 +73,12 @@ export interface ShapeMaterialSpec {
 
 export interface ShapeSpec {
   readonly kind: 'box' | 'sphere' | 'capsule' | 'light';
+  /**
+   * Physics collider half-extents `[hx, hy, hz]` (in meters) at `BodyDesc.scale = 1`.
+   * When `mesh` is provided, `bakeNormalizedCohortMesh` normalizes the visual GLTF geometry
+   * to fit within these half-extents. Note that `BodyDesc.scale` scales the rendered instance
+   * transform without rescaling the Rapier collider, so size `dims` for `scale = 1`.
+   */
   readonly dims: readonly [number, number, number];
   readonly density?: number;
   readonly friction?: number;
@@ -194,6 +200,7 @@ export interface BodyDesc {
   readonly qy?: number;
   readonly qz?: number;
   readonly qw?: number;
+  /** Visual instance scale (`posScale.w` in `RenderInstanceRecord`). Does not rescale the shape's Rapier collider `dims`. */
   readonly scale?: number;
   readonly tags?: number;
   readonly collisionEvents?: boolean;
@@ -325,6 +332,7 @@ export interface LocalPoseOptions {
   readonly qy?: number;
   readonly qz?: number;
   readonly qw?: number;
+  /** Visual instance scale (`posScale.w` in `RenderInstanceRecord`). Does not rescale the shape's Rapier collider `dims`. */
   readonly scale?: number;
 }
 
@@ -354,6 +362,7 @@ export interface VatEntityDesc {
   readonly qy?: number;
   readonly qz?: number;
   readonly qw?: number;
+  /** Visual instance scale (`posScale.w` in `RenderInstanceRecord`). Does not rescale the shape's Rapier collider `dims`. */
   readonly scale?: number;
   readonly tags?: number;
   readonly anim?: AnimClipOptions;
@@ -583,6 +592,8 @@ export interface NavSampleResult {
   readonly dir: readonly [number, number];
 }
 
+export type AiRole = 'auto' | 'vanguard' | 'flanker' | 'suppressor' | 'scout' | 'guard';
+
 export interface AiAgentOptions {
   readonly archetype?: number;
   readonly brain?: number;
@@ -593,6 +604,31 @@ export interface AiAgentOptions {
   readonly homeY?: number;
   readonly homeZ?: number;
   readonly leashRadiusM?: number;
+  /** Optional explicit flow-field nav slot (`0..3`). Defaults to slot `0` when `AI_AGENT_FLAG_NAV` is set. */
+  readonly navSlot?: number;
+  /** Optional `NavTileCache` goal ID (`0..30`, or `null` / `31` for none). */
+  readonly tiledGoalId?: number | null;
+  /** Tactical role override (`'auto' | 'vanguard' | 'flanker' | 'suppressor' | 'scout' | 'guard'` or `0..7`). */
+  readonly role?: AiRole | number;
+  /** Behavior tree selector (`0` TacticalStandard, `1` AggressiveFlanker, `2` OverwatchSuppressor). */
+  readonly btTreeId?: number;
+  /** Personality skew bucket (`0..15`; `0` auto, `1..5` bold, `6..10` cautious, `11..15` flanker). */
+  readonly personalityBias?: number;
+}
+
+export interface AiAgentTuneOptions {
+  /** Flow-field nav slot (`0..3`), or `null` to clear the slot assignment. */
+  readonly navSlot?: number | null;
+  /** `NavTileCache` goal ID (`0..30`), or `null` to clear the tiled goal. */
+  readonly tiledGoalId?: number | null;
+  /** Tactical role (`'auto' | 'vanguard' | 'flanker' | 'suppressor' | 'scout' | 'guard'` or `0..7`). */
+  readonly role?: AiRole | number;
+  /** Behavior tree selector (`0..2`). */
+  readonly btTreeId?: number;
+  /** Personality skew bucket (`0..15`). */
+  readonly personalityBias?: number;
+  /** Per-agent ORCA lookahead horizon in seconds (clamped to `[0.25..3.0]` in sim). */
+  readonly orcaHorizonS?: number;
 }
 
 export interface AiArchetypeDefSpec {
@@ -606,6 +642,11 @@ export interface AiArchetypeDefSpec {
   readonly maxHp?: number;
   readonly preferredRange?: number;
   readonly flags?: number;
+  readonly attackTokenCost?: number;
+  readonly strafeWeight?: number;
+  readonly separationRadius?: number;
+  readonly tacticalCooldownTicks?: number;
+  readonly forgetTtlTicks?: number;
 }
 
 export interface AiEvent {
@@ -696,8 +737,40 @@ export interface AiFacade {
   };
   readonly agents: {
     set(agent: Entity, opts?: AiAgentOptions): boolean;
+    tune(agent: Entity, opts: AiAgentTuneOptions): boolean;
     remove(agent: Entity): boolean;
     setLod(agent: Entity, lod: number | 'auto'): boolean;
+  };
+  readonly influence: {
+    stamp(
+      layer: number,
+      x: number,
+      y: number,
+      z: number,
+      radius: number,
+      strength?: number,
+    ): boolean;
+    stampDanger(
+      x: number,
+      y: number,
+      z: number,
+      radius: number,
+      strength?: number,
+    ): boolean;
+    stampThreat(
+      x: number,
+      y: number,
+      z: number,
+      radius: number,
+      strength?: number,
+    ): boolean;
+    stampAlly(
+      x: number,
+      y: number,
+      z: number,
+      radius: number,
+      strength?: number,
+    ): boolean;
   };
   readonly defs: {
     setField(archetypeId: number, fieldId: number, value: number, isFloat?: boolean): boolean;

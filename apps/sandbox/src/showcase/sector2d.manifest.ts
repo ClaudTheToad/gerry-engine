@@ -19,6 +19,10 @@ export const SECTOR2D_UI_SLOTS = {
   charGrounded: 13,
   dopplerActive: 14,
   richAiCount: 15,
+  aiStateMask: 16,
+  aiCombatActive: 17,
+  aiStateTransitions: 18,
+  aiDistinctRolesCount: 19,
 } as const;
 
 export const SECTOR2D_ACTION_BITS = {
@@ -32,6 +36,10 @@ export const SECTOR2D_ACTION_BITS = {
   cycleTokens: CUSTOM_ACTION_MIN_BIT + 7,
   pulseRig: CUSTOM_ACTION_MIN_BIT + 8,
   toggleDoppler: CUSTOM_ACTION_MIN_BIT + 9,
+  tokenBit0: CUSTOM_ACTION_MIN_BIT + 10,
+  tokenBit1: CUSTOM_ACTION_MIN_BIT + 11,
+  tokenBit2: CUSTOM_ACTION_MIN_BIT + 12,
+  tokenApply: CUSTOM_ACTION_MIN_BIT + 13,
 } as const;
 
 export const SECTOR2D_MANIFEST = {
@@ -46,6 +54,10 @@ export const SECTOR2D_MANIFEST = {
     cycleTokens: { keys: ['KeyK'] },
     pulseRig: { keys: ['KeyJ'] },
     toggleDoppler: { keys: ['KeyP'] },
+    tokenBit0: {},
+    tokenBit1: {},
+    tokenBit2: {},
+    tokenApply: {},
   },
   shapes: {
     crate: shapes.box(0.46, 0.46, 0.46, {
@@ -152,7 +164,7 @@ export const SECTOR2D_MANIFEST = {
     }),
     turretBase: shapes.box(0.44, 0.44, 0.44, {
       kinematic: 'position',
-      collisionGroups: { membership: 0, filter: 0 },
+      collisionGroups: { membership: 0x8000, filter: 0 },
       cohortBucket: 9,
       meshId: 3,
       materialId: 9,
@@ -160,7 +172,7 @@ export const SECTOR2D_MANIFEST = {
     }),
     turretBarrel: shapes.box(0.48, 0.2, 0.24, {
       kinematic: 'position',
-      collisionGroups: { membership: 0, filter: 0 },
+      collisionGroups: { membership: 0x8000, filter: 0 },
       cohortBucket: 10,
       meshId: 5,
       materialId: 10,
@@ -173,7 +185,7 @@ export const SECTOR2D_MANIFEST = {
     }),
     laserBeam: shapes.box(0.16, 0.16, 0.16, {
       kinematic: 'position',
-      collisionGroups: { membership: 0, filter: 0 },
+      collisionGroups: { membership: 0x8000, filter: 0 },
       cohortBucket: 11,
       meshId: 0,
       materialId: 11,
@@ -188,7 +200,7 @@ export const SECTOR2D_MANIFEST = {
     }),
     hazardMarker: shapes.box(0.55, 0.55, 0.2, {
       kinematic: 'position',
-      collisionGroups: { membership: 0, filter: 0 },
+      collisionGroups: { membership: 0x8000, filter: 0 },
       cohortBucket: 12,
       meshId: 4,
       materialId: 12,

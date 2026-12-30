@@ -143,10 +143,33 @@ impl TransformHierarchy {
         }
         let slot = self.entity_to_slot[idx];
         if slot == NO_SLOT {
+            return None;
+        }
+        let p = self.slots[slot as usize].parent_idx;
+        if p == NONE_IDX {
             None
         } else {
-            Some(self.slots[slot as usize].parent_idx as u32)
+            Some(p as u32)
         }
+    }
+
+    /// Returns `true` iff `entity_idx` is a direct or transitive descendant of `ancestor_idx`.
+    #[inline]
+    pub fn is_descendant_of(&self, entity_idx: u32, ancestor_idx: u32) -> bool {
+        if entity_idx == ancestor_idx {
+            return false;
+        }
+        let mut cur = entity_idx;
+        for _ in 0..HIERARCHY_MAX_DEPTH {
+            let Some(p) = self.parent_of(cur) else {
+                return false;
+            };
+            if p == ancestor_idx {
+                return true;
+            }
+            cur = p;
+        }
+        false
     }
 
     #[inline(always)]

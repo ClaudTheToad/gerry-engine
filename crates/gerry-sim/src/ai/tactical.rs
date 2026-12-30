@@ -2,8 +2,9 @@
 //! (`ai/tactical.rs`).
 
 use super::blackboard::{
-    HotAgentArrays, RichAgentPool, ASTAR_STATUS_FAILED, ASTAR_STATUS_PENDING, ASTAR_STATUS_READY,
-    NO_RICH_SLOT, RICH_ASTAR_MAX_WAYPOINTS, RICH_MEM_TACTICAL_VALID,
+    HotAgentArrays, RichAgentPool, ASTAR_STATUS_FAILED, ASTAR_STATUS_NONE, ASTAR_STATUS_PENDING,
+    ASTAR_STATUS_READY, NO_RICH_SLOT, RICH_ASTAR_MAX_WAYPOINTS, RICH_MEM_BT_INTERRUPTED,
+    RICH_MEM_TACTICAL_VALID,
 };
 use super::factions::FactionRegistry;
 use super::perception::{agent_ground_forward, resolve_handle_for_idx};
@@ -14,9 +15,9 @@ use crate::nav::grid::NavGrid;
 use crate::static_scene::StaticScene;
 use gerry_abi::{
     AiBudgetConfig, AiFlightRecord, GameEvent, GameEventBuffer, AI_FLIGHT_TACTICAL,
-    AI_TACTICAL_QUERY_AMBUSH, AI_TACTICAL_QUERY_COVER, AI_TACTICAL_QUERY_FLANK,
-    AI_TACTICAL_QUERY_RETREAT, GAME_EVENT_AI_TACTICAL_RESULT, GCOL_SHAPE_FLAG_PHYS, NAV_MAX_CELLS,
-    NAV_WALL,
+    AI_INFLUENCE_LAYER_ALLY, AI_INFLUENCE_LAYER_THREAT, AI_TACTICAL_QUERY_AMBUSH,
+    AI_TACTICAL_QUERY_COVER, AI_TACTICAL_QUERY_FLANK, AI_TACTICAL_QUERY_RETREAT,
+    GAME_EVENT_AI_TACTICAL_RESULT, GCOL_SHAPE_FLAG_PHYS, NAV_MAX_CELLS, NAV_WALL,
 };
 
 /// Coarse tactical influence grid dimension (`64 x 64 = 4096` cells).
@@ -42,6 +43,7 @@ pub struct TacticalInfluenceMaps {
     pub danger: [f32; TACTICAL_MAP_CELLS],
     prev_row_buf: [f32; TACTICAL_MAP_SIDE * 3],
     pub slice_row: usize,
+    pub active_stamp_ticks: u16,
 }
 
 impl TacticalInfluenceMaps {
@@ -54,6 +56,7 @@ impl TacticalInfluenceMaps {
         self.danger.fill(0.0);
         self.prev_row_buf.fill(0.0);
         self.slice_row = 0;
+        self.active_stamp_ticks = 0;
     }
 
     pub fn sync_bounds(&mut self, origin: [f32; 2], span_m: f32) {
@@ -128,7 +131,65 @@ impl TacticalInfluenceMaps {
     pub fn stamp_danger(&mut self, x: f32, z: f32, value: f32) {
         if let Some((cx, cz)) = self.world_to_cell(x, z) {
             Self::stamp_layer(&mut self.danger, cx, cz, value);
+            self.active_stamp_ticks = self.active_stamp_ticks.max(240);
         }
+    }
+
+    /// Stamps a radial disc on `layer_id` (`0` = Danger, `1` = Threat, `2` = Ally) with linear falloff.
+    pub fn stamp_disc(&mut self, layer_id: u16, x: f32, z: f32, radius_m: f32, value: f32) {
+        if !x.is_finite() || !z.is_finite() || !value.is_finite() || value <= 0.0 {
+            return;
+        }
+        let r = if radius_m.is_finite() && radius_m > 0.0 {
+            radius_m.min(48.0)
+        } else {
+            0.0
+        };
+        if r <= self.cell_m {
+            if let Some((cx, cz)) = self.world_to_cell(x, z) {
+                let layer = match layer_id {
+                    AI_INFLUENCE_LAYER_THREAT => &mut self.threat,
+                    AI_INFLUENCE_LAYER_ALLY => &mut self.ally,
+                    _ => &mut self.danger,
+                };
+                Self::stamp_layer(layer, cx, cz, value);
+                self.active_stamp_ticks = self.active_stamp_ticks.max(240);
+            }
+            return;
+        }
+        let min_cx = (((x - r - self.origin[0]) * self.inv_cell).floor() as isize)
+            .clamp(0, (TACTICAL_MAP_SIDE - 1) as isize) as usize;
+        let max_cx = (((x + r - self.origin[0]) * self.inv_cell).ceil() as isize)
+            .clamp(0, (TACTICAL_MAP_SIDE - 1) as isize) as usize;
+        let min_cz = (((z - r - self.origin[1]) * self.inv_cell).floor() as isize)
+            .clamp(0, (TACTICAL_MAP_SIDE - 1) as isize) as usize;
+        let max_cz = (((z + r - self.origin[1]) * self.inv_cell).ceil() as isize)
+            .clamp(0, (TACTICAL_MAP_SIDE - 1) as isize) as usize;
+        let origin_x = self.origin[0];
+        let origin_z = self.origin[1];
+        let cell_m = self.cell_m;
+        let layer = match layer_id {
+            AI_INFLUENCE_LAYER_THREAT => &mut self.threat,
+            AI_INFLUENCE_LAYER_ALLY => &mut self.ally,
+            _ => &mut self.danger,
+        };
+        let r2 = r * r;
+        let inv_r = 1.0 / r;
+        for cz in min_cz..=max_cz {
+            let wz = origin_z + ((cz as f32) + 0.5) * cell_m;
+            let dz = wz - z;
+            for cx in min_cx..=max_cx {
+                let wx = origin_x + ((cx as f32) + 0.5) * cell_m;
+                let dx = wx - x;
+                let d2 = dx * dx + dz * dz;
+                if d2 <= r2 {
+                    let w = (1.0 - 0.75 * d2.sqrt() * inv_r).clamp(0.15, 1.0);
+                    let idx = cz * TACTICAL_MAP_SIDE + cx;
+                    layer[idx] = (layer[idx] + value * w).min(1000.0);
+                }
+            }
+        }
+        self.active_stamp_ticks = self.active_stamp_ticks.max(240);
     }
 
     #[inline]
@@ -156,6 +217,7 @@ impl TacticalInfluenceMaps {
 
     /// Propagates and decays `INFLUENCE_ROWS_PER_TICK` (`16`) rows per tick across all 3 layers.
     pub fn step_sliced_propagation(&mut self) {
+        self.active_stamp_ticks = self.active_stamp_ticks.saturating_sub(1);
         for _ in 0..INFLUENCE_ROWS_PER_TICK {
             let r = self.slice_row;
             Self::propagate_single_row(
@@ -290,6 +352,7 @@ pub struct TacticalAStar {
     queue_head: usize,
     queue_tail: usize,
     queue_len: usize,
+    pub last_grid_hash: u64,
     pub last_expansions: u32,
     pub paths_completed: u32,
 }
@@ -314,8 +377,43 @@ impl TacticalAStar {
         self.queue_head = 0;
         self.queue_tail = 0;
         self.queue_len = 0;
+        self.last_grid_hash = 0;
         self.last_expansions = 0;
         self.paths_completed = 0;
+    }
+
+    /// Invalidates any in-flight or cached rich paths computed against an older `NavGrid::grid_hash`
+    /// (e.g., when `GAME_OP_SCENE_GROUP_SET` toggles a door or a nav circle stamp changes walls).
+    pub fn invalidate_for_grid_change(&mut self, new_grid_hash: u64, rich: &mut RichAgentPool) {
+        if self.last_grid_hash == new_grid_hash {
+            return;
+        }
+        self.last_grid_hash = new_grid_hash;
+        if self.active_job {
+            if let Some(r) = rich.get_mut(self.active_rich_slot) {
+                if r.entity_idx == self.active_agent_idx {
+                    r.astar_state = ASTAR_STATUS_NONE;
+                    r.astar_wp_count = 0;
+                    r.astar_wp_cursor = 0;
+                    r.cached_grid_hash = 0;
+                    r.mem_flags |= RICH_MEM_BT_INTERRUPTED;
+                }
+            }
+            self.active_job = false;
+            self.heap_len = 0;
+        }
+        for r in &mut rich.entries {
+            if r.entity_idx != u32::MAX
+                && r.cached_grid_hash != new_grid_hash
+                && matches!(r.astar_state, ASTAR_STATUS_READY | ASTAR_STATUS_FAILED)
+            {
+                r.astar_state = ASTAR_STATUS_NONE;
+                r.astar_wp_count = 0;
+                r.astar_wp_cursor = 0;
+                r.cached_grid_hash = 0;
+                r.mem_flags |= RICH_MEM_BT_INTERRUPTED;
+            }
+        }
     }
 
     pub fn enqueue(
@@ -504,6 +602,7 @@ impl TacticalAStar {
                 r.astar_wp_count = 1;
                 r.astar_wp_cursor = 0;
                 r.astar_state = ASTAR_STATUS_READY;
+                r.cached_grid_hash = grid.grid_hash;
                 self.paths_completed += 1;
                 continue;
             }
@@ -540,6 +639,11 @@ impl TacticalAStar {
         budget_expansions: u32,
         use_xy: bool,
     ) -> u32 {
+        if self.last_grid_hash == 0 {
+            self.last_grid_hash = grid.grid_hash;
+        } else if self.last_grid_hash != grid.grid_hash {
+            self.invalidate_for_grid_change(grid.grid_hash, rich);
+        }
         let cap = budget_expansions.max(1);
         let mut expanded = 0u32;
 
@@ -716,6 +820,7 @@ impl TacticalAStar {
         r.astar_wp_count = out_cnt as u8;
         r.astar_wp_cursor = 0;
         r.astar_state = ASTAR_STATUS_READY;
+        r.cached_grid_hash = grid.grid_hash;
     }
 }
 
@@ -883,9 +988,11 @@ impl TacticalWorld {
 
         let radii = [radius * 0.35, radius * 0.65, radius * 0.95];
         const ANGLES: usize = 12;
+        let angle_offset = (agent_idx as usize) % ANGLES;
 
         for &rad in &radii {
-            for ai in 0..ANGLES {
+            for step_i in 0..ANGLES {
+                let ai = (step_i + angle_offset) % ANGLES;
                 let ang = (ai as f32) * (core::f32::consts::TAU / (ANGLES as f32));
                 let (c, s) = crate::physics::det_cos_sin(ang);
                 let cx = apos[0] + c * rad;
@@ -920,6 +1027,11 @@ impl TacticalWorld {
                 let dx_t = cx - threat[0];
                 let dz_t = cz - tz;
                 let dist_t = (dx_t * dx_t + dz_t * dz_t).sqrt();
+                let dc_x = cx - apos[0];
+                let dc_z = cz - az_agent;
+                let dc_len = (dc_x * dc_x + dc_z * dc_z).sqrt().max(1.0e-4);
+                // TPS directness: +1 moving directly toward threat, -1 directly away from threat
+                let directness = (dc_x / dc_len) * (-ta_nx) + (dc_z / dc_len) * (-ta_nz);
 
                 let score = match kind {
                     AI_TACTICAL_QUERY_COVER => {
@@ -942,7 +1054,7 @@ impl TacticalWorld {
                             *los_rays_used += 1;
                             !scene.segment_blocked(cand_eye, t_eye, GCOL_SHAPE_FLAG_PHYS, 0)
                         } else {
-                            true
+                            nav_grid.is_some_and(|g| g.grid_line_of_sight(cx, cz, threat[0], tz))
                         };
                         if !has_los {
                             continue;
@@ -952,8 +1064,12 @@ impl TacticalWorld {
                             - (inf_danger * 6.0)
                     }
                     AI_TACTICAL_QUERY_RETREAT => {
+                        if directness > -0.5 {
+                            continue;
+                        }
                         dist_t * 2.5 + inf_ally * 6.0
                             - (inf_threat + inf_danger) * 10.0
+                            - directness * 15.0
                             - rad * 0.25
                     }
                     AI_TACTICAL_QUERY_AMBUSH => {
@@ -961,11 +1077,12 @@ impl TacticalWorld {
                             *los_rays_used += 1;
                             scene.segment_blocked(cand_eye, t_eye, GCOL_SHAPE_FLAG_PHYS, 0)
                         } else {
-                            false
+                            nav_grid.is_some_and(|g| !g.grid_line_of_sight(cx, cz, threat[0], tz))
                         };
                         let cover_bonus = if occluded { 35.0 } else { 0.0 };
                         cover_bonus + (25.0 - (dist_t - 12.0).abs())
-                            - (inf_danger + inf_threat) * 5.0
+                            - (inf_danger + inf_threat) * 6.0
+                            + inf_ally * 2.0
                     }
                     _ => -rad,
                 };

@@ -17,7 +17,7 @@ use crate::nav::{NavCmdQueue, NavWorld};
 use crate::physics::{det_cos_sin, PhysicsBackend, PhysicsCollisionEvent, TIER_A_RIGID_BODY_COUNT};
 use crate::simd_kernels::{
     cull_and_compact_visible_instances_with_anim, step_anim_phase_simd, step_tier_b_entities_simd,
-    step_tier_b_nav_entities_simd, FrustumPlanes, MAX_CAMERA_ASPECT, MAX_CAMERA_FOV_Y_RAD,
+    step_tier_b_nav_entities_filtered_simd, FrustumPlanes, MAX_CAMERA_ASPECT, MAX_CAMERA_FOV_Y_RAD,
     MIN_CAMERA_ASPECT, MIN_CAMERA_FAR_SPAN, MIN_CAMERA_FOV_Y_RAD, MIN_CAMERA_NEAR,
 };
 #[cfg(feature = "vertical-slice")]
@@ -1669,6 +1669,15 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         }
 
         // C. Tier-A Full Rigid-Body Physics Step + Awake-Only Sync (`<= 2.2k` awake)
+        if !self.is_slice_active() {
+            if let Some(ai) = self.ai.as_ref() {
+                if !ai.factions.mask_ai_active.is_empty() {
+                    let use_xy = self.physics.static_scene().ground_axes()[1] == 1;
+                    self.physics
+                        .sync_ai_velocities(aosoa, self.entities.as_deref(), ai, use_xy);
+                }
+            }
+        }
         self.physics.step_and_sync_awake(FIXED_DT_F32, aosoa);
 
         // D1. Optional Flow-Field Navigation & Near-Field Avoidance (`arena.mark/rewind` guaranteed!)
@@ -1749,12 +1758,25 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         // D2. Tier-B Strict IEEE-754 SIMD128 Crowd & Ballistic Integration (`40k` AoSoA entities)
         if !self.is_slice_active() {
             let ai_integrates_empty = self.mode == GAME_WORLD_MODE_EMPTY && ai_has_agents;
-            if !ai_integrates_empty {
-                if nav_active || ai_has_agents {
-                    step_tier_b_nav_entities_simd(aosoa, FIXED_DT_F32);
-                } else {
-                    step_tier_b_entities_simd(aosoa, FIXED_DT_F32);
-                }
+            if ai_integrates_empty {
+                // Overflow Tier-B crowd entities (`mask_tier_b_crowd \ mask_ai_active`) still
+                // navigate & slide cleanly against NavGrid walls when capped (e.g. mobile preset).
+                let skip_mask = self.ai.as_ref().map(|a| &a.factions.mask_ai_active);
+                let nav_grid = self.nav.as_deref().map(|n| &n.grid);
+                let use_xy = self.physics.static_scene().ground_axes()[1] == 1;
+                step_tier_b_nav_entities_filtered_simd(
+                    aosoa,
+                    FIXED_DT_F32,
+                    skip_mask,
+                    nav_grid,
+                    use_xy,
+                );
+            } else if nav_active || ai_has_agents {
+                let nav_grid = self.nav.as_deref().map(|n| &n.grid);
+                let use_xy = self.physics.static_scene().ground_axes()[1] == 1;
+                step_tier_b_nav_entities_filtered_simd(aosoa, FIXED_DT_F32, None, nav_grid, use_xy);
+            } else {
+                step_tier_b_entities_simd(aosoa, FIXED_DT_F32);
             }
         }
 

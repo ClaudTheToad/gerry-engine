@@ -28,6 +28,10 @@ export const FOUNDRY_UI_SLOTS = {
   activeDecalsCount: 22,
   dopplerActive: 23,
   richAiCount: 24,
+  aiStateMask: 25,
+  aiCombatActive: 26,
+  aiVatWalkingCount: 27,
+  aiDistinctRolesCount: 28,
 } as const;
 
 export const FOUNDRY_ACTION_BITS = {
@@ -50,6 +54,10 @@ export const FOUNDRY_ACTION_BITS = {
   stampDecal: CUSTOM_ACTION_MIN_BIT + 16,
   toggleDoppler: CUSTOM_ACTION_MIN_BIT + 17,
   toggleGtao: CUSTOM_ACTION_MIN_BIT + 18,
+  tokenBit0: CUSTOM_ACTION_MIN_BIT + 19,
+  tokenBit1: CUSTOM_ACTION_MIN_BIT + 20,
+  tokenBit2: CUSTOM_ACTION_MIN_BIT + 21,
+  tokenApply: CUSTOM_ACTION_MIN_BIT + 22,
 } as const;
 
 export const FOUNDRY_MANIFEST = {
@@ -73,6 +81,10 @@ export const FOUNDRY_MANIFEST = {
     stampDecal: { keys: ['KeyX'] },
     toggleDoppler: { keys: ['KeyP'] },
     toggleGtao: { keys: ['KeyO'] },
+    tokenBit0: {},
+    tokenBit1: {},
+    tokenBit2: {},
+    tokenApply: {},
   },
   shapes: {
     barrel: shapes.box(0.36, 0.54, 0.36, {
@@ -84,7 +96,7 @@ export const FOUNDRY_MANIFEST = {
       materialId: 0,
       mesh: 'foundry-props.glb#Phys_Barrel_0',
     }),
-    crate: shapes.box(0.54, 0.54, 0.54, {
+    crate: shapes.box(0.54, 0.415, 0.54, {
       density: 1.8,
       friction: 0.65,
       restitution: 0.15,
@@ -109,7 +121,7 @@ export const FOUNDRY_MANIFEST = {
     }),
     rigAnchor: shapes.box(0.34, 0.34, 0.34, {
       kinematic: 'position',
-      collisionGroups: { membership: 0, filter: 0 },
+      collisionGroups: { membership: 0x8000, filter: 0 },
       cohortBucket: 2,
       meshId: 3,
       materialId: 3,
@@ -141,7 +153,7 @@ export const FOUNDRY_MANIFEST = {
     }),
     turretBase: shapes.box(0.42, 0.42, 0.42, {
       kinematic: 'position',
-      collisionGroups: { membership: 0, filter: 0 },
+      collisionGroups: { membership: 0x8000, filter: 0 },
       cohortBucket: 5,
       meshId: 3,
       materialId: 6,
@@ -149,7 +161,7 @@ export const FOUNDRY_MANIFEST = {
     }),
     turretBarrel: shapes.box(0.22, 0.22, 0.62, {
       kinematic: 'position',
-      collisionGroups: { membership: 0, filter: 0 },
+      collisionGroups: { membership: 0x8000, filter: 0 },
       cohortBucket: 6,
       meshId: 5,
       materialId: 7,
@@ -163,7 +175,7 @@ export const FOUNDRY_MANIFEST = {
     }),
     beaconDrone: shapes.box(0.32, 0.18, 0.32, {
       kinematic: 'position',
-      collisionGroups: { membership: 0, filter: 0 },
+      collisionGroups: { membership: 0x8000, filter: 0 },
       cohortBucket: 7,
       meshId: 6,
       materialId: 8,
@@ -188,7 +200,7 @@ export const FOUNDRY_MANIFEST = {
     }),
     laserPulse: shapes.box(0.08, 0.08, 0.38, {
       kinematic: 'position',
-      collisionGroups: { membership: 0, filter: 0 },
+      collisionGroups: { membership: 0x8000, filter: 0 },
       cohortBucket: 10,
       meshId: 4,
       materialId: 10,
@@ -203,7 +215,7 @@ export const FOUNDRY_MANIFEST = {
     }),
     hazardBarricade: shapes.box(0.75, 0.55, 0.75, {
       kinematic: 'position',
-      collisionGroups: { membership: 0, filter: 0 },
+      collisionGroups: { membership: 0x8000, filter: 0 },
       cohortBucket: 11,
       meshId: 4,
       materialId: 11,

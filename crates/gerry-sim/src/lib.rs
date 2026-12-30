@@ -41,7 +41,7 @@ pub mod world_sim;
 
 #[cfg(any(feature = "dim3", feature = "dim2"))]
 mod runtime {
-    use crate::aosoa::AoSoAWorld;
+    use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
     use crate::arena::FrameBumpArena;
     use crate::hierarchy::TransformHierarchy;
     use crate::nav::grid::NavGridDesc;
@@ -1158,6 +1158,9 @@ mod runtime {
             if nav_changed {
                 if let Some(nav) = sim.nav.as_mut() {
                     nav.on_group_set(sim.physics.static_scene_mut());
+                    if let Some(ai) = sim.ai.as_mut() {
+                        ai.on_nav_grid_changed(nav.grid.grid_hash);
+                    }
                 }
             }
             *SCENE_INFO.0.get() = sim.physics.static_scene().info();
@@ -1302,10 +1305,17 @@ mod runtime {
         let _guard = lock_sim_host();
         unsafe {
             if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
-                let nw = sim.ensure_nav();
                 let end = first_entity.saturating_add(count);
-                for eid in first_entity..end {
-                    nw.assign_entity(eid, slot as u8, speed);
+                {
+                    let nw = sim.ensure_nav();
+                    for eid in first_entity..end {
+                        nw.assign_entity(eid, slot as u8, speed);
+                    }
+                }
+                if let Some(ai) = sim.ai.as_mut() {
+                    for eid in first_entity..(end.min(WORLD_MAX_ENTITIES as u32)) {
+                        ai.hot.set_nav_slot(eid as usize, Some(slot as u8));
+                    }
                 }
                 sync_nav_telemetry_unlocked();
             } else {
@@ -1335,9 +1345,21 @@ mod runtime {
             };
             if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
                 sim.ensure_nav();
-                let WorldSimulation { physics, nav, .. } = sim.as_mut();
+                let aosoa = &*AOSOA_WORLD.0.get();
+                let WorldSimulation {
+                    physics, nav, ai, ..
+                } = sim.as_mut();
                 if let Some(nw) = nav.as_mut() {
-                    nw.apply_command(cmd, physics.static_scene_mut(), &*AOSOA_WORLD.0.get());
+                    nw.apply_command(cmd, physics.static_scene_mut(), aosoa);
+                }
+                if let Some(ai_world) = ai.as_mut() {
+                    let s_opt = Some(slot as u8);
+                    aosoa.mask_active.for_each_entity(|eid| {
+                        let idx = eid as usize;
+                        if idx < WORLD_MAX_ENTITIES && aosoa.entity_bucket[idx] == bucket_id as u8 {
+                            ai_world.hot.set_nav_slot(idx, s_opt);
+                        }
+                    });
                 }
                 sync_nav_telemetry_unlocked();
             } else {
@@ -1359,9 +1381,14 @@ mod runtime {
             };
             if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
                 sim.ensure_nav();
-                let WorldSimulation { physics, nav, .. } = sim.as_mut();
+                let WorldSimulation {
+                    physics, nav, ai, ..
+                } = sim.as_mut();
                 if let Some(nw) = nav.as_mut() {
                     nw.apply_command(cmd, physics.static_scene_mut(), &*AOSOA_WORLD.0.get());
+                    if let Some(ai_world) = ai.as_mut() {
+                        ai_world.on_nav_grid_changed(nw.grid.grid_hash);
+                    }
                 }
                 sync_nav_telemetry_unlocked();
             } else {
@@ -1609,6 +1636,7 @@ mod runtime {
             sim.physics.execute_physics_queries(
                 buf,
                 sim.entities.as_deref(),
+                sim.hierarchy.as_deref(),
                 &mut *FRAME_ARENA.0.get(),
                 sim.tick_count,
             )
@@ -1645,6 +1673,7 @@ mod runtime {
                 groups_u32,
                 exclude_entity,
                 sim.entities.as_deref(),
+                sim.hierarchy.as_deref(),
             ) else {
                 return 0;
             };
@@ -4034,6 +4063,402 @@ mod runtime {
                         .any(|p| p.category == noise_cat && p.color_rgba8 == 0xFF44_FF88),
                     "Expected clear emerald acoustic rays through breached vault door"
                 );
+            }
+        }
+
+        #[test]
+        fn rapier_ai_velocity_sync_hierarchy_exclude_and_dim2_debug_offsets() {
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                sim_scene_clear();
+                let use_xy = cfg!(all(feature = "dim2", not(feature = "dim3")));
+                if use_xy {
+                    // Stage a minimal GCOL_FLAG_DIM2 scene far off-origin so `use_xy == true` & rays run in XY
+                    let mat = gerry_abi::GcolMaterial::zeroed();
+                    let shape = gerry_abi::GcolShape {
+                        name_hash: 1,
+                        kind: gerry_abi::GCOL_SHAPE_BOX,
+                        material_id: 0,
+                        flags: gerry_abi::GCOL_SHAPE_FLAG_PHYS
+                            | gerry_abi::GCOL_SHAPE_FLAG_AXIS_ALIGNED,
+                        group_id: 0,
+                        box_ref: 0,
+                        aabb_min: [-30.0, -30.0, -2.0],
+                        aabb_max: [30.0, -28.0, 2.0],
+                        ..gerry_abi::GcolShape::zeroed()
+                    };
+                    let gbox = gerry_abi::GcolBox {
+                        center: [0.0, -29.0, 0.0],
+                        half_extents: [30.0, 1.0, 2.0],
+                        quat_xyzw: [0.0, 0.0, 0.0, 1.0],
+                        angle_rad: 0.0,
+                        _reserved: 0,
+                    };
+                    let align16 = |v: usize| (v + 15) & !15;
+                    let dir_start = gerry_abi::GCOL_HEADER_BYTES;
+                    let off_matl = align16(dir_start + 3 * gerry_abi::GcolSectionEntry::SIZE);
+                    let off_shap = align16(off_matl + gerry_abi::GcolMaterial::SIZE);
+                    let off_boxs = align16(off_shap + gerry_abi::GcolShape::SIZE);
+                    let total = align16(off_boxs + gerry_abi::GcolBox::SIZE);
+                    let entries = [
+                        gerry_abi::GcolSectionEntry {
+                            tag: gerry_abi::GCOL_TAG_MATL,
+                            offset: off_matl as u32,
+                            size: gerry_abi::GcolMaterial::SIZE as u32,
+                            count: 1,
+                        },
+                        gerry_abi::GcolSectionEntry {
+                            tag: gerry_abi::GCOL_TAG_SHAP,
+                            offset: off_shap as u32,
+                            size: gerry_abi::GcolShape::SIZE as u32,
+                            count: 1,
+                        },
+                        gerry_abi::GcolSectionEntry {
+                            tag: gerry_abi::GCOL_TAG_BOXS,
+                            offset: off_boxs as u32,
+                            size: gerry_abi::GcolBox::SIZE as u32,
+                            count: 1,
+                        },
+                    ];
+                    let hdr = gerry_abi::GcolHeader {
+                        magic: gerry_abi::GCOL_MAGIC,
+                        version_major: gerry_abi::GCOL_VERSION_MAJOR,
+                        version_minor: 0,
+                        flags: gerry_abi::GCOL_FLAG_DIM2,
+                        section_count: 3,
+                        header_bytes: gerry_abi::GCOL_HEADER_BYTES as u16,
+                        total_bytes: total as u32,
+                        shape_count: 1,
+                        world_aabb_min: [-32.0, -32.0, -4.0],
+                        world_aabb_max: [32.0, 32.0, 4.0],
+                        payload_hash: 0,
+                        cook_info: 0,
+                        _reserved: 0,
+                    };
+                    let mut blob = vec![0u8; total];
+                    let pod = |ptr: *const u8, len: usize| core::slice::from_raw_parts(ptr, len);
+                    blob[..gerry_abi::GCOL_HEADER_BYTES].copy_from_slice(pod(
+                        (&hdr as *const gerry_abi::GcolHeader) as *const u8,
+                        gerry_abi::GCOL_HEADER_BYTES,
+                    ));
+                    for (i, e) in entries.iter().enumerate() {
+                        let off = dir_start + i * gerry_abi::GcolSectionEntry::SIZE;
+                        blob[off..off + gerry_abi::GcolSectionEntry::SIZE].copy_from_slice(pod(
+                            (e as *const gerry_abi::GcolSectionEntry) as *const u8,
+                            gerry_abi::GcolSectionEntry::SIZE,
+                        ));
+                    }
+                    blob[off_matl..off_matl + gerry_abi::GcolMaterial::SIZE].copy_from_slice(pod(
+                        (&mat as *const gerry_abi::GcolMaterial) as *const u8,
+                        gerry_abi::GcolMaterial::SIZE,
+                    ));
+                    blob[off_shap..off_shap + gerry_abi::GcolShape::SIZE].copy_from_slice(pod(
+                        (&shape as *const gerry_abi::GcolShape) as *const u8,
+                        gerry_abi::GcolShape::SIZE,
+                    ));
+                    blob[off_boxs..off_boxs + gerry_abi::GcolBox::SIZE].copy_from_slice(pod(
+                        (&gbox as *const gerry_abi::GcolBox) as *const u8,
+                        gerry_abi::GcolBox::SIZE,
+                    ));
+                    let hash = gerry_abi::gcol_compute_blob_hash(&blob);
+                    blob[48..56].copy_from_slice(&hash.to_le_bytes());
+                    let dst = sim_scene_stage_alloc(blob.len() as u32);
+                    assert!(!dst.is_null());
+                    core::ptr::copy_nonoverlapping(blob.as_ptr(), dst, blob.len());
+                    assert_eq!(sim_scene_commit(blob.len() as u32), GCOL_STATUS_OK);
+                }
+
+                let cfg = &mut *sim_config_ptr();
+                *cfg = WorldConfig::zeroed();
+                cfg.abi_version = GERRY_ABI_VERSION;
+                cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
+                cfg.flags = gerry_abi::WORLD_FLAG_AI_ENABLED
+                    | gerry_abi::WORLD_FLAG_NAV_ENABLED
+                    | gerry_abi::WORLD_FLAG_HIERARCHY_ENABLED;
+                cfg.body_capacity = 16;
+                cfg.dynamic_shape_count = 2;
+                cfg.cohort_count = 1;
+                cfg.seed = 42;
+                cfg.gravity = [0.0, 0.0, 0.0];
+                cfg.camera_pos = [0.0, 2.0, 10.0];
+                cfg.camera_quat = [0.0, 0.0, 0.0, 1.0];
+
+                let bt = &mut *sim_build_tables_ptr();
+                *bt = WorldBuildTables::zeroed();
+                bt.shapes[0] = gerry_abi::DynamicShapeSpec {
+                    kind: gerry_abi::DYNAMIC_SHAPE_SPHERE,
+                    cohort_bucket: 0,
+                    flags: gerry_abi::SHAPE_FLAG_LOCK_ROT_Y,
+                    half_extents: [0.5, 0.5, 0.5],
+                    density: 1.0,
+                    friction: 0.2,
+                    restitution: 0.0,
+                    collision_groups_u32: 0xFFFF_FFFF,
+                    phys_material: 1,
+                };
+                bt.shapes[1] = gerry_abi::DynamicShapeSpec {
+                    kind: gerry_abi::DYNAMIC_SHAPE_BOX,
+                    cohort_bucket: 0,
+                    flags: gerry_abi::SHAPE_FLAG_KINEMATIC_POS,
+                    half_extents: [1.0, 1.0, 1.0],
+                    density: 1.0,
+                    friction: 0.2,
+                    restitution: 0.0,
+                    collision_groups_u32: 0x0001_0000, // membership 1, filter 0 (`filter == Group::NONE`)!
+                    phys_material: 0,
+                };
+                sim_init_configured();
+
+                let e_ai = sim_entity_alloc();
+                let e_target = sim_entity_alloc();
+                let e_kin_zero = sim_entity_alloc();
+                let e_child = sim_entity_alloc();
+                assert_ne!(e_ai, GAME_NONE_ENTITY);
+
+                let cmd = &mut *sim_cmd_ptr();
+                cmd.header.magic = gerry_abi::GAME_CMD_MAGIC;
+                cmd.header.abi_version = GERRY_ABI_VERSION;
+                cmd.header.capacity = gerry_abi::GAME_CMD_CAPACITY as u32;
+                let mut n_cmds = 0usize;
+                let mut push = |c: gerry_abi::GameCommand| {
+                    cmd.slots[n_cmds] = c;
+                    n_cmds += 1;
+                };
+
+                // Spawn dynamic sleeping AI body at (-5, 0, 0) / XY (-5, 0) chasing target at (5, 0, 0)
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_SPAWN_BODY,
+                    flags: 0,
+                    aux16: 0,
+                    target: e_ai,
+                    payload: gerry_abi::GameCommandPayload {
+                        spawn: gerry_abi::SpawnPayload {
+                            pos: if use_xy {
+                                [-5.0, 0.0, 0.0]
+                            } else {
+                                [-5.0, 0.5, 0.0]
+                            },
+                            scale: 1.0,
+                            tags: 0,
+                            cohort_bucket: 0,
+                            phys_material: 1,
+                            spawn_flags: gerry_abi::SPAWN_FLAG_RENDERABLE
+                                | gerry_abi::SPAWN_FLAG_SLEEPING,
+                        },
+                    },
+                });
+                // Parent dynamic target at (5, 0, 0) + child dynamic collider at (2, 0, 0)
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_SPAWN_BODY,
+                    flags: 0,
+                    aux16: 0,
+                    target: e_target,
+                    payload: gerry_abi::GameCommandPayload {
+                        spawn: gerry_abi::SpawnPayload {
+                            pos: if use_xy {
+                                [5.0, 0.0, 0.0]
+                            } else {
+                                [5.0, 0.5, 0.0]
+                            },
+                            scale: 1.0,
+                            tags: 0,
+                            cohort_bucket: 0,
+                            phys_material: 1,
+                            spawn_flags: gerry_abi::SPAWN_FLAG_RENDERABLE,
+                        },
+                    },
+                });
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_SPAWN_BODY,
+                    flags: 0,
+                    aux16: 0,
+                    target: e_child,
+                    payload: gerry_abi::GameCommandPayload {
+                        spawn: gerry_abi::SpawnPayload {
+                            pos: if use_xy {
+                                [2.0, 0.0, 0.0]
+                            } else {
+                                [2.0, 0.5, 0.0]
+                            },
+                            scale: 1.0,
+                            tags: 0,
+                            cohort_bucket: 0,
+                            phys_material: 1,
+                            spawn_flags: gerry_abi::SPAWN_FLAG_RENDERABLE,
+                        },
+                    },
+                });
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_SET_PARENT,
+                    flags: 0,
+                    aux16: 0,
+                    target: e_child,
+                    payload: gerry_abi::GameCommandPayload {
+                        raw_words: [e_target, 0, 0, 0, 0, 0],
+                    },
+                });
+                // Kinematic `filter == 0` marker placed directly at (0, 0) between e_ai and e_target
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_SPAWN_BODY,
+                    flags: 0,
+                    aux16: 1,
+                    target: e_kin_zero,
+                    payload: gerry_abi::GameCommandPayload {
+                        spawn: gerry_abi::SpawnPayload {
+                            pos: if use_xy {
+                                [0.0, 0.0, 0.0]
+                            } else {
+                                [0.0, 0.5, 0.0]
+                            },
+                            scale: 1.0,
+                            tags: 0,
+                            cohort_bucket: 0,
+                            phys_material: 0,
+                            spawn_flags: gerry_abi::SPAWN_FLAG_RENDERABLE,
+                        },
+                    },
+                });
+                // Register e_ai as FULL AI agent targeting e_target
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_AI_AGENT_SET,
+                    flags: 0,
+                    aux16: 1,
+                    target: e_ai,
+                    payload: gerry_abi::GameCommandPayload {
+                        ai: gerry_abi::AiPayload {
+                            pos: if use_xy {
+                                [-5.0, 0.0, 0.0]
+                            } else {
+                                [-5.0, 0.5, 0.0]
+                            },
+                            scalar: 30.0,
+                            arg0: gerry_abi::pack_ai_agent_word(
+                                gerry_abi::AI_BRAIN_FSM,
+                                1,
+                                gerry_abi::AI_LOD_FULL,
+                                gerry_abi::AI_AGENT_FLAG_USES_ATTACK_TOKENS,
+                            ),
+                            arg1: 0,
+                        },
+                    },
+                });
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_AI_MARK_TARGETABLE,
+                    flags: 0,
+                    aux16: 2,
+                    target: e_target,
+                    payload: gerry_abi::GameCommandPayload {
+                        ai: gerry_abi::AiPayload {
+                            pos: [0.0; 3],
+                            scalar: 1.0,
+                            arg0: 1,
+                            arg1: 0,
+                        },
+                    },
+                });
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_AI_FACTION_RELATION,
+                    flags: 1,
+                    aux16: 1,
+                    target: 0,
+                    payload: gerry_abi::GameCommandPayload {
+                        ai: gerry_abi::AiPayload {
+                            pos: [0.0; 3],
+                            scalar: 0.0,
+                            arg0: 2,
+                            arg1: gerry_abi::AI_RELATION_HOSTILE,
+                        },
+                    },
+                });
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_AI_SET_TARGET,
+                    flags: 0,
+                    aux16: 0,
+                    target: e_ai,
+                    payload: gerry_abi::GameCommandPayload {
+                        ai: gerry_abi::AiPayload {
+                            pos: if use_xy {
+                                [5.0, 0.0, 0.0]
+                            } else {
+                                [5.0, 0.5, 0.0]
+                            },
+                            scalar: 0.0,
+                            arg0: e_target,
+                            arg1: 0,
+                        },
+                    },
+                });
+                push(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_AI_SET_DEBUG_MASK,
+                    flags: 0,
+                    aux16: 0,
+                    target: 0,
+                    payload: gerry_abi::GameCommandPayload {
+                        ai: gerry_abi::AiPayload {
+                            pos: [0.0; 3],
+                            scalar: 0.0,
+                            arg0: gerry_abi::DEBUG_MASK_LOD | gerry_abi::DEBUG_MASK_LOS,
+                            arg1: GAME_NONE_ENTITY,
+                        },
+                    },
+                });
+                cmd.header.count = n_cmds as u32;
+
+                let _ = sim_step_ticks(20);
+
+                // 1. Rapier sleeping dynamic AI body must have been woken by desired_vel and moved toward +X!
+                let ai_idx = {
+                    let _l = lock_sim_host();
+                    let sim = (*WORLD_SIM.0.get()).as_ref().unwrap();
+                    sim.entities.as_ref().unwrap().index_of_live(e_ai).unwrap()
+                };
+                let pos_after = (*AOSOA_WORLD.0.get()).entity_position(ai_idx);
+                assert!(
+                    pos_after[0] > -4.5,
+                    "Rapier sleeping AI body should wake and move toward +X via sync_ai_velocities, got {:?}",
+                    pos_after
+                );
+
+                // 2. Raycast with PQ_FLAG_DYNAMIC_ONLY & exclude_entity = e_target skips e_kin_zero AND e_child descendant, hitting e_ai (from +10 -> -X)!
+                let mut hit = gerry_abi::PhysicsQueryHit::zeroed();
+                let found = sim_physics_raycast(
+                    10.0,
+                    if use_xy { 0.0 } else { 0.5 },
+                    0.0,
+                    -1.0,
+                    0.0,
+                    0.0,
+                    30.0,
+                    (gerry_abi::PQ_FLAG_DYNAMIC_ONLY | gerry_abi::PQ_FLAG_SOLID) as u32,
+                    0,
+                    e_target,
+                    &mut hit as *mut gerry_abi::PhysicsQueryHit as *mut f32,
+                );
+                assert_eq!(found, 1);
+                assert_eq!(
+                    hit.entity_handle, e_ai,
+                    "PQ_FLAG_DYNAMIC_ONLY must skip filter==0 kinematic marker AND descendant e_child when excluding parent e_target"
+                );
+
+                // 3. Check debug draw LOD/LOS primitive coordinates preserve XY under dim2 vs Y-up under dim3
+                let dbg = &*sim_debug_draw_ptr();
+                let cnt = dbg.header.count as usize;
+                let lod_cat = gerry_abi::DEBUG_MASK_LOD.trailing_zeros() as u16;
+                let lod_prim = dbg.prims[..cnt]
+                    .iter()
+                    .find(|p| p.category == lod_cat)
+                    .expect("expected LOD debug primitive");
+                if use_xy {
+                    assert!(
+                        (lod_prim.p0[1] - pos_after[1]).abs() < 1.0e-3 && lod_prim.p0[2] > 0.1,
+                        "dim2 LOD debug marker should offset Z (+0.25), not Y: {:?}",
+                        lod_prim.p0
+                    );
+                } else {
+                    assert!(lod_prim.p0[1] > pos_after[1] + 1.5);
+                }
+
+                sim_scene_clear();
             }
         }
     }

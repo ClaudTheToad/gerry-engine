@@ -49,11 +49,16 @@ export async function createGame<M extends GameManifest>(
 
   const forceModeB = opts.worker === undefined || urlFlags.forceModeB;
   const resolvedQuality = opts.quality ?? urlFlags.quality;
+  const manifestQuality = resolvedManifest?.world?.quality;
   const resolvedAiQuality =
     opts.aiQuality ??
-    (resolvedQuality === 'mobile-balanced'
-      ? 'mobile'
-      : resolvedManifest?.world?.quality) ??
+    (manifestQuality !== undefined && manifestQuality !== 'auto'
+      ? manifestQuality
+      : resolvedQuality === 'mobile-balanced'
+        ? 'mobile'
+        : urlFlags.aiQuality !== 'auto'
+          ? urlFlags.aiQuality
+          : manifestQuality) ??
     urlFlags.aiQuality;
   const resolvedSeed = opts.seed ?? urlFlags.seed ?? resolvedManifest?.world?.seed;
 

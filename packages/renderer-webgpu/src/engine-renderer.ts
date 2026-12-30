@@ -111,6 +111,7 @@ export class EngineRenderer {
   );
 
   private readonly options: EngineRendererOptions;
+  private readonly dim: 2 | 3;
   private readonly quality: QualityPreset;
   private width: number;
   private height: number;
@@ -207,6 +208,7 @@ export class EngineRenderer {
     this.height = Math.max(1, Math.floor(options.height));
     this.pixelRatio = options.pixelRatio ?? 1;
     const dim: 2 | 3 = options.dim === 2 ? 2 : 3;
+    this.dim = dim;
     this.navDebug = new NavDebugOverlay(dim === 2 ? -0.08 : 0.08, dim);
 
     const enablePost = options.enablePostProcessing ?? true;
@@ -1220,6 +1222,7 @@ export class EngineRenderer {
         wasmMemory,
         options.debugDrawByteOffset,
         options.debugCategoryMask,
+        this.dim,
       );
     }
 

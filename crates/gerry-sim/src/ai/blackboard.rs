@@ -4,8 +4,12 @@
 //! state (`RichAgentPool`, `MAX_RICH_AGENTS = 2048` indexed by `rich_slot: [u16; 51_200]`) so
 //! `Box<AiWorld>` stays well under the `2.6 MiB` (`2_750_000 B`) memory budget.
 
+use super::factions::{bf16_to_f32, f32_to_bf16};
+use super::splitmix64;
 use crate::aosoa::WORLD_MAX_ENTITIES;
-use gerry_abi::{AI_BRAIN_NONE, AI_LOD_AUTO, AI_LOD_CROWD, GAME_NONE_ENTITY};
+use gerry_abi::{
+    AI_BRAIN_NONE, AI_LOD_AUTO, AI_LOD_CROWD, AI_NO_TILED_GOAL, AI_ROLE_AUTO, GAME_NONE_ENTITY,
+};
 
 /// Maximum rich cognitive agents with full memory, BT stack, utility momentum & A* path cache.
 pub const MAX_RICH_AGENTS: usize = 2048;
@@ -42,6 +46,10 @@ pub const RICH_MEM_HOME_VALID: u16 = 1 << 5;
 pub const RICH_MEM_BT_INTERRUPTED: u16 = 1 << 6;
 pub const RICH_MEM_ATTACK_WINDUP: u16 = 1 << 7;
 pub const RICH_MEM_MAX_HP_OVERRIDDEN: u16 = 1 << 8;
+pub const RICH_MEM_BT_PREV_HAS_LOS: u16 = 1 << 9;
+pub const RICH_MEM_BT_PREV_IN_RANGE: u16 = 1 << 10;
+pub const RICH_MEM_BT_PREV_OUTSIDE_LEASH: u16 = 1 << 11;
+pub const RICH_MEM_BT_PREV_HAD_TARGET: u16 = 1 << 12;
 
 /// Resumable A* / Theta* request status stored in [`RichAgentData::astar_state`].
 pub const ASTAR_STATUS_NONE: u8 = 0;
@@ -53,7 +61,7 @@ pub const ASTAR_STATUS_FAILED: u8 = 3;
 const VEL_Q_SCALE: f32 = 256.0;
 const INV_VEL_Q_SCALE: f32 = 1.0 / 256.0;
 
-/// Hot per-entity arrays covering all `51,200` AoSoA entity slots (`~1.32 MiB`).
+/// Hot per-entity arrays covering all `51,200` AoSoA entity slots (`~1.33 MiB`).
 pub struct HotAgentArrays {
     pub state: [u8; WORLD_MAX_ENTITIES],
     pub prev_state: [u8; WORLD_MAX_ENTITIES],
@@ -61,6 +69,8 @@ pub struct HotAgentArrays {
     pub lod_meta: [u8; WORLD_MAX_ENTITIES],
     /// Bits `0..4`: `AI_BRAIN_*`; bits `4..8`: `nav_slot` (`0..3` or `NO_NAV_SLOT = 0x0F`).
     pub brain_nav: [u8; WORLD_MAX_ENTITIES],
+    /// Bits `0..=4`: `tiled_goal` (`0..=30` or `31 = AI_NO_TILED_GOAL`); bits `5..=7`: tactical role (`0..=7`).
+    pub goal_role: [u8; WORLD_MAX_ENTITIES],
     pub archetype: [u8; WORLD_MAX_ENTITIES],
     pub faction: [u8; WORLD_MAX_ENTITIES],
     pub flags: [u8; WORLD_MAX_ENTITIES],
@@ -78,6 +88,7 @@ impl HotAgentArrays {
         self.prev_state.fill(AI_STATE_IDLE);
         self.lod_meta.fill((0x0F << 4) | AI_LOD_CROWD);
         self.brain_nav.fill((NO_NAV_SLOT << 4) | AI_BRAIN_NONE);
+        self.goal_role.fill((AI_ROLE_AUTO << 5) | AI_NO_TILED_GOAL);
         self.archetype.fill(0);
         self.faction.fill(0);
         self.flags.fill(0);
@@ -87,6 +98,35 @@ impl HotAgentArrays {
         self.target_handle.fill(GAME_NONE_ENTITY);
         self.hp.fill(100.0);
         self.desired_vel_q.fill([0, 0]);
+    }
+
+    #[inline(always)]
+    pub const fn tiled_goal(&self, idx: usize) -> Option<u8> {
+        let g = self.goal_role[idx] & 0x1F;
+        if g < AI_NO_TILED_GOAL {
+            Some(g)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_tiled_goal(&mut self, idx: usize, goal: Option<u8>) {
+        let code = match goal {
+            Some(g) if g < AI_NO_TILED_GOAL => g,
+            _ => AI_NO_TILED_GOAL,
+        };
+        self.goal_role[idx] = (self.goal_role[idx] & 0xE0) | code;
+    }
+
+    #[inline(always)]
+    pub const fn role(&self, idx: usize) -> u8 {
+        (self.goal_role[idx] >> 5) & 0x07
+    }
+
+    #[inline(always)]
+    pub fn set_role(&mut self, idx: usize, role: u8) {
+        self.goal_role[idx] = (self.goal_role[idx] & 0x1F) | ((role & 0x07) << 5);
     }
 
     #[inline(always)]
@@ -181,6 +221,7 @@ impl HotAgentArrays {
         self.prev_state[idx] = AI_STATE_IDLE;
         self.lod_meta[idx] = (0x0F << 4) | AI_LOD_CROWD;
         self.brain_nav[idx] = (NO_NAV_SLOT << 4) | AI_BRAIN_NONE;
+        self.goal_role[idx] = (AI_ROLE_AUTO << 5) | AI_NO_TILED_GOAL;
         self.archetype[idx] = 0;
         self.faction[idx] = 0;
         self.flags[idx] = 0;
@@ -193,9 +234,10 @@ impl HotAgentArrays {
     }
 }
 
-/// Cold/Rich cognitive state allocated only for high-tier agents (`<= 2048`).
+/// Cold/Rich cognitive state allocated only for high-tier agents (`<= 2048`, `<= 232 B` each).
 #[derive(Copy, Clone, Debug)]
 pub struct RichAgentData {
+    pub cached_grid_hash: u64,
     pub entity_idx: u32,
     pub lkp_pos: [f32; 3],
     pub lkp_tick: u32,
@@ -215,17 +257,20 @@ pub struct RichAgentData {
     pub attack_windup_ticks: u16,
     pub last_los_tick: u32,
     pub max_hp_override: f32,
+    pub orca_horizon_s: f32,
     // Event-driven Behavior Tree active cursor (no root traversal every tick)
     pub bt_active_node: u16,
-    pub bt_stack: [u16; BT_MAX_STACK_DEPTH],
+    pub bt_wait_ticks: u16,
+    pub bt_stack: [u8; BT_MAX_STACK_DEPTH],
     pub bt_sp: u8,
     pub bt_tree_id: u8,
-    pub bt_wait_ticks: u16,
     pub bt_status: u8,
-    // Utility AI (IAUS) decision momentum & last action scores
     pub utility_last_action: u8,
+    // Utility AI (IAUS) decision momentum, last action scores (bf16) & Q6 personality weights
     pub utility_momentum_ticks: u16,
-    pub utility_scores: [f32; UTILITY_MAX_ACTIONS],
+    pub utility_scores: [u16; UTILITY_MAX_ACTIONS],
+    pub personality_weights: [i8; UTILITY_MAX_ACTIONS],
+    pub prev_ctx_dir_q: [i8; 2],
     // Resumable Grid A* / Theta* local waypoint cache
     pub astar_waypoints: [[f32; 2]; RICH_ASTAR_MAX_WAYPOINTS],
     pub astar_goal: [f32; 2],
@@ -235,10 +280,13 @@ pub struct RichAgentData {
     pub stuck_ticks: u8,
 }
 
+const _: () = assert!(core::mem::size_of::<RichAgentData>() <= 232);
+
 impl RichAgentData {
     #[inline]
     pub const fn zeroed() -> Self {
         Self {
+            cached_grid_hash: 0,
             entity_idx: u32::MAX,
             lkp_pos: [0.0; 3],
             lkp_tick: 0,
@@ -258,15 +306,18 @@ impl RichAgentData {
             attack_windup_ticks: 0,
             last_los_tick: 0,
             max_hp_override: 0.0,
+            orca_horizon_s: 1.2,
             bt_active_node: 0,
+            bt_wait_ticks: 0,
             bt_stack: [0; BT_MAX_STACK_DEPTH],
             bt_sp: 0,
             bt_tree_id: 0,
-            bt_wait_ticks: 0,
             bt_status: 0,
             utility_last_action: 0,
             utility_momentum_ticks: 0,
-            utility_scores: [0.0; UTILITY_MAX_ACTIONS],
+            utility_scores: [0; UTILITY_MAX_ACTIONS],
+            personality_weights: [0; UTILITY_MAX_ACTIONS],
+            prev_ctx_dir_q: [0; 2],
             astar_waypoints: [[0.0; 2]; RICH_ASTAR_MAX_WAYPOINTS],
             astar_goal: [0.0; 2],
             astar_wp_count: 0,
@@ -289,6 +340,87 @@ impl RichAgentData {
             };
             self.mem_flags |= RICH_MEM_HOME_VALID;
         }
+    }
+
+    /// Initializes Q6 personality weights (`[-32..=+32]`, `1.0 + w/64`) and per-agent ORCA
+    /// horizon `[0.70..=1.80] s` deterministically from `splitmix64(seed ^ agent_idx)` + optional bias.
+    #[inline]
+    pub fn init_personality(&mut self, seed: u32, agent_idx: u32, role: u8, bias: u8) {
+        let s = (seed as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+            ^ (agent_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((role as u64) << 36)
+            ^ ((bias as u64) << 44);
+        let h = splitmix64(s);
+        let mut weights = [0i8; UTILITY_MAX_ACTIONS];
+        let mut i = 0usize;
+        while i < UTILITY_MAX_ACTIONS {
+            let byte = ((h >> (i * 8)) & 0xFF) as i32;
+            let mut delta = ((byte * 37) >> 8) - 18; // [-18..=+18]
+            match bias {
+                1..=5 => {
+                    // Bold / aggressive skew
+                    if i == 1 || i == 2 {
+                        delta += 10;
+                    } else if i == 3 {
+                        delta -= 8;
+                    }
+                }
+                6..=10 => {
+                    // Cautious / cover skew
+                    if i == 3 {
+                        delta += 12;
+                    } else if i == 2 {
+                        delta -= 6;
+                    }
+                }
+                11..=15 => {
+                    // Flanker / scout skew
+                    if i == 4 || i == 5 {
+                        delta += 12;
+                    }
+                }
+                _ => {}
+            }
+            weights[i] = delta.clamp(-32, 32) as i8;
+            i += 1;
+        }
+        self.personality_weights = weights;
+
+        let h2 = splitmix64(h ^ 0xA076_1D64_78BD_642F);
+        let u = ((h2 >> 40) as u32) as f32 * (1.0 / 16_777_216.0);
+        self.orca_horizon_s = 0.70 + 1.10 * u;
+    }
+
+    #[inline]
+    pub fn store_utility_scores(&mut self, scores: &[f32; UTILITY_MAX_ACTIONS]) {
+        for (dst, &src) in self.utility_scores.iter_mut().zip(scores.iter()) {
+            *dst = f32_to_bf16(src);
+        }
+    }
+
+    #[inline]
+    pub fn load_utility_scores(&self) -> [f32; UTILITY_MAX_ACTIONS] {
+        let mut out = [0.0f32; UTILITY_MAX_ACTIONS];
+        for (dst, &src) in out.iter_mut().zip(self.utility_scores.iter()) {
+            *dst = bf16_to_f32(src);
+        }
+        out
+    }
+
+    #[inline(always)]
+    pub fn prev_ctx_dir(&self) -> [f32; 2] {
+        [
+            (self.prev_ctx_dir_q[0] as f32) * (1.0 / 127.0),
+            (self.prev_ctx_dir_q[1] as f32) * (1.0 / 127.0),
+        ]
+    }
+
+    #[inline(always)]
+    pub fn set_prev_ctx_dir(&mut self, dx: f32, dz: f32) {
+        self.prev_ctx_dir_q = [
+            (dx * 127.0).clamp(-127.0, 127.0) as i8,
+            (dz * 127.0).clamp(-127.0, 127.0) as i8,
+        ];
     }
 }
 

@@ -16,7 +16,7 @@ use super::blackboard::{
 use super::factions::FactionRegistry;
 use super::perception::{agent_known_target_pos, resolve_live_idx};
 use super::tactical::TacticalInfluenceMaps;
-use crate::aosoa::{AoSoAWorld, WORLD_MAX_CHUNKS4, WORLD_MAX_ENTITIES};
+use crate::aosoa::{AoSoAWorld, NavChunk4, WORLD_MAX_CHUNKS4, WORLD_MAX_ENTITIES};
 use crate::arena::FrameBumpArena;
 use crate::entities::EntityRegistry;
 use crate::nav::field::NavFieldSolver;
@@ -239,6 +239,59 @@ impl<'a> NavFastView<'a> {
     }
 
     #[inline(always)]
+    fn is_in_wall(&self, tx: f32, tz: f32) -> bool {
+        let fx = (tx - self.ox) * self.inv_cell;
+        let fz = (tz - self.oz) * self.inv_cell;
+        if !(fx >= 0.0 && fz >= 0.0 && fx < self.wf && fz < self.hf) {
+            return false;
+        }
+        let ix = fx as usize;
+        let iz = fz as usize;
+        self.cost[iz * self.w + ix] == NAV_WALL
+    }
+
+    #[inline]
+    fn depenetrate(&self, px: f32, pz: f32) -> [f32; 2] {
+        let h_len = self.hf as usize;
+        let fx = (px - self.ox) * self.inv_cell;
+        let fz = (pz - self.oz) * self.inv_cell;
+        let ix = (fx.floor() as isize).clamp(0, (self.w as isize) - 1);
+        let iz = (fz.floor() as isize).clamp(0, (h_len as isize) - 1);
+        let cell_w = 1.0 / self.inv_cell;
+        let mut best_d2 = f32::INFINITY;
+        let mut best = [px, pz];
+        for r in 1..=2isize {
+            for dz in -r..=r {
+                let nz = iz + dz;
+                if nz < 0 || nz >= h_len as isize {
+                    continue;
+                }
+                for dx in -r..=r {
+                    let nx = ix + dx;
+                    if nx < 0 || nx >= self.w as isize {
+                        continue;
+                    }
+                    if self.cost[(nz as usize) * self.w + (nx as usize)] != NAV_WALL {
+                        let cx = self.ox + ((nx as f32) + 0.5) * cell_w;
+                        let cz = self.oz + ((nz as f32) + 0.5) * cell_w;
+                        let ddx = cx - px;
+                        let ddz = cz - pz;
+                        let d2 = ddx * ddx + ddz * ddz;
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best = [cx, cz];
+                        }
+                    }
+                }
+            }
+            if best_d2.is_finite() {
+                break;
+            }
+        }
+        best
+    }
+
+    #[inline(always)]
     fn sample_fast_dir(&self, slot: usize, ax: f32, az: f32) -> Option<(u8, [f32; 2])> {
         if slot >= NAV_MAX_SLOTS || !self.slot_ready[slot] {
             return None;
@@ -268,6 +321,93 @@ impl<'a> NavFastView<'a> {
         } else {
             None
         }
+    }
+
+    /// Wall-masked bilinear flow interpolation with Listing 13.1 congestion penalty for smoother
+    /// corridor turns and natural lane spreading across parallel paths.
+    #[inline]
+    fn sample_bilinear_dir(
+        &self,
+        slot: usize,
+        ax: f32,
+        az: f32,
+        congestion_idx: Option<&LocomotionNeighborIndex<'_>>,
+    ) -> Option<(u8, [f32; 2])> {
+        let (base_code, base_dir) = self.sample_fast_dir(slot, ax, az)?;
+        if base_code == NAV_AT_GOAL {
+            return Some((base_code, base_dir));
+        }
+        let h_len = self.hf as usize;
+        let gx = (ax - self.ox) * self.inv_cell - 0.5;
+        let gz = (az - self.oz) * self.inv_cell - 0.5;
+        let ix0 = (gx.floor() as i32).clamp(0, (self.w as i32) - 1) as usize;
+        let iz0 = (gz.floor() as i32).clamp(0, (h_len as i32) - 1) as usize;
+        let ix1 = (ix0 + 1).min(self.w - 1);
+        let iz1 = (iz0 + 1).min(h_len - 1);
+        let tx = (gx - ix0 as f32).clamp(0.0, 1.0);
+        let tz = (gz - iz0 as f32).clamp(0.0, 1.0);
+        let corners = [
+            (ix0, iz0, (1.0 - tx) * (1.0 - tz)),
+            (ix1, iz0, tx * (1.0 - tz)),
+            (ix0, iz1, (1.0 - tx) * tz),
+            (ix1, iz1, tx * tz),
+        ];
+        let cell_w = 1.0 / self.inv_cell;
+        let gc = self.goal_center[slot];
+        let mut sx = 0.0f32;
+        let mut sz = 0.0f32;
+        let mut w_sum = 0.0f32;
+        for (cx, cz, w) in corners {
+            if w <= 1.0e-4 {
+                continue;
+            }
+            let cidx = cz * self.w + cx;
+            if self.cost[cidx] == NAV_WALL {
+                continue;
+            }
+            let code = self.flow[slot][cidx];
+            let (dx, dz) = if code < 8 {
+                (self.lut_x[code as usize], self.lut_z[code as usize])
+            } else if code == NAV_AT_GOAL {
+                let wx = self.ox + ((cx as f32) + 0.5) * cell_w;
+                let wz = self.oz + ((cz as f32) + 0.5) * cell_w;
+                let ddx = gc[0] - wx;
+                let ddz = gc[1] - wz;
+                let d2 = ddx * ddx + ddz * ddz;
+                if d2 > 1.0e-4 {
+                    let inv = 1.0 / d2.sqrt();
+                    (ddx * inv, ddz * inv)
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            let cong_pen = if let Some(nidx) = congestion_idx {
+                let wx = self.ox + ((cx as f32) + 0.5) * cell_w;
+                let wz = self.oz + ((cz as f32) + 0.5) * cell_w;
+                1.0 / (1.0 + 0.35 * nidx.sample_congestion(wx, wz))
+            } else {
+                1.0
+            };
+            let eff_w = w * cong_pen;
+            sx += dx * eff_w;
+            sz += dz * eff_w;
+            w_sum += eff_w;
+        }
+        if w_sum > 1.0e-4 {
+            let d2 = sx * sx + sz * sz;
+            if d2 > 1.0e-5 {
+                let inv = 1.0 / d2.sqrt();
+                let bx = sx * inv;
+                let bz = sz * inv;
+                let look = 0.55 * cell_w;
+                if self.is_passable(ax + bx * look, az + bz * look) {
+                    return Some((base_code, [bx, bz]));
+                }
+            }
+        }
+        Some((base_code, base_dir))
     }
 }
 
@@ -633,7 +773,8 @@ pub fn step_locomotion_with_hint(
 
     let orca_cap = budget.avoid_max_near;
     let need_neighbor_idx = orca_cap > 0
-        && has_context_orca_hint.unwrap_or_else(|| has_any_context_orca(factions, hot));
+        && (has_context_orca_hint.unwrap_or_else(|| has_any_context_orca(factions, hot))
+            || factions.mask_ai_active.len() <= orca_cap);
 
     let mark = arena.mark();
     let neighbor_idx = if need_neighbor_idx {
@@ -647,15 +788,16 @@ pub fn step_locomotion_with_hint(
         None
     };
 
-    let (nav_view, nav_grid, nav_solver, mut nav_tiles) = match nav {
+    let (nav_view, nav_grid, nav_solver, mut nav_tiles, nav_agents) = match nav {
         Some(n) => {
             let grid = &n.grid;
             let solver = &n.solver;
             let tiles = &mut n.tiles;
+            let agents = &n.agents;
             let view = NavFastView::from_parts(grid, solver);
-            (view, Some(grid), Some(solver), Some(tiles))
+            (view, Some(grid), Some(solver), Some(tiles), Some(agents))
         }
-        None => (None, None, None, None),
+        None => (None, None, None, None, None),
     };
     let slot_dirs = if need_neighbor_idx {
         Some(context_slot_dirs())
@@ -693,6 +835,11 @@ pub fn step_locomotion_with_hint(
                     hot,
                     defs,
                     nav_view.as_ref(),
+                    nav_grid,
+                    nav_solver,
+                    nav_tiles.as_deref_mut(),
+                    nav_agents,
+                    neighbor_idx.as_ref(),
                 );
                 return;
             }
@@ -713,11 +860,12 @@ pub fn step_locomotion_with_hint(
 
                 let rslot = hot.rich_slot[a_idx];
                 let lod = hot.lod_tier(a_idx);
+                let has_phys_body = entities.is_some_and(|reg| reg.body_slot(agent_idx).is_some());
                 let is_crowd_fast = rslot == NO_RICH_SLOT
                     && (hot.brain_kind(a_idx) == AI_BRAIN_CROWD_FSM || lod >= AI_LOD_CROWD);
 
                 if is_crowd_fast {
-                    if l == prev_steer_lane && auto_integrate_positions {
+                    if l == prev_steer_lane && auto_integrate_positions && !has_phys_body {
                         let t_c = &mut aosoa.transforms[chunk_idx];
                         t_c.prev_qx[l] = t_c.curr_qx[l];
                         t_c.prev_qy[l] = t_c.curr_qy[l];
@@ -732,15 +880,21 @@ pub fn step_locomotion_with_hint(
                             l,
                             a_idx,
                             state,
+                            dt_step,
                             use_xy,
                             aosoa,
                             entities,
                             hot,
                             defs,
                             nav_view.as_ref(),
+                            nav_grid,
+                            nav_solver,
+                            nav_tiles.as_deref_mut(),
+                            nav_agents,
+                            neighbor_idx.as_ref(),
                         );
                     }
-                    if auto_integrate_positions {
+                    if auto_integrate_positions && !has_phys_body {
                         integrate_crowd_lane(
                             chunk_idx,
                             l,
@@ -758,7 +912,7 @@ pub fn step_locomotion_with_hint(
                 let ax = apos[0];
                 let az = if use_xy { apos[1] } else { apos[2] };
 
-                let (goal_dir, desired_speed) = compute_goal_direction(
+                let (goal_dir, raw_speed) = compute_goal_direction(
                     agent_idx,
                     a_idx,
                     state,
@@ -773,8 +927,10 @@ pub fn step_locomotion_with_hint(
                     nav_grid,
                     nav_solver,
                     nav_tiles.as_deref_mut(),
+                    neighbor_idx.as_ref(),
                     use_xy,
                 );
+                let desired_speed = raw_speed * nav_speed_scale(nav_agents, a_idx, def.move_speed);
 
                 let (mut vx, mut vz) = if desired_speed <= 1.0e-4 {
                     (0.0f32, 0.0f32)
@@ -783,7 +939,7 @@ pub fn step_locomotion_with_hint(
                     .filter(|_| lod <= AI_LOD_REDUCED && near_orca_evals < orca_cap)
                 {
                     near_orca_evals += 1;
-                    compute_context_and_orca_vel(
+                    let res = compute_context_and_orca_vel(
                         agent_idx,
                         a_idx,
                         ax,
@@ -798,33 +954,20 @@ pub fn step_locomotion_with_hint(
                         influence,
                         rich.get(rslot),
                         use_xy,
+                        dt_step,
                         tick,
-                    )
+                    );
+                    let r_len2 = res.0 * res.0 + res.1 * res.1;
+                    if r_len2 > 1.0e-6 {
+                        if let Some(rm) = rich.get_mut(rslot) {
+                            let inv = 1.0 / r_len2.sqrt();
+                            rm.set_prev_ctx_dir(res.0 * inv, res.1 * inv);
+                        }
+                    }
+                    res
                 } else {
                     (goal_dir[0] * desired_speed, goal_dir[1] * desired_speed)
                 };
-
-                if rslot != NO_RICH_SLOT && desired_speed > 0.1 {
-                    let speed_sq = vx * vx + vz * vz;
-                    if let Some(r) = rich.get_mut(rslot) {
-                        if speed_sq < (desired_speed * 0.22) * (desired_speed * 0.22) {
-                            r.stuck_ticks = r.stuck_ticks.saturating_add(1);
-                            if r.stuck_ticks >= 4 {
-                                let sign = if (agent_idx & 1) == 0 {
-                                    1.0f32
-                                } else {
-                                    -1.0f32
-                                };
-                                let perp_x = -goal_dir[1] * sign;
-                                let perp_z = goal_dir[0] * sign;
-                                vx = (goal_dir[0] * 0.7 + perp_x * 0.65) * desired_speed * 0.85;
-                                vz = (goal_dir[1] * 0.7 + perp_z * 0.65) * desired_speed * 0.85;
-                            }
-                        } else {
-                            r.stuck_ticks = 0;
-                        }
-                    }
-                }
 
                 hot.set_desired_vel(a_idx, vx, vz);
 
@@ -875,15 +1018,88 @@ pub fn step_locomotion_with_hint(
                     aosoa.transforms[chunk_idx].curr_qw[l] = q[3];
                 }
 
-                if auto_integrate_positions {
+                let mut disp_sq = vx * vx * dt_step * dt_step + vz * vz * dt_step * dt_step;
+                if auto_integrate_positions && !has_phys_body {
+                    let pre_x = aosoa.bounds[chunk_idx].curr_px[l];
+                    let pre_z = if use_xy {
+                        aosoa.bounds[chunk_idx].curr_py[l]
+                    } else {
+                        aosoa.bounds[chunk_idx].curr_pz[l]
+                    };
                     integrate_agent_with_wall_slide(
                         aosoa, agent_idx, vx, vz, dt_step, nav_grid, use_xy,
                     );
+                    let post_x = aosoa.bounds[chunk_idx].curr_px[l];
+                    let post_z = if use_xy {
+                        aosoa.bounds[chunk_idx].curr_py[l]
+                    } else {
+                        aosoa.bounds[chunk_idx].curr_pz[l]
+                    };
+                    let ddx = post_x - pre_x;
+                    let ddz = post_z - pre_z;
+                    disp_sq = ddx * ddx + ddz * ddz;
+                } else if has_phys_body {
+                    let t_c = &aosoa.transforms[chunk_idx];
+                    let b_c = &aosoa.bounds[chunk_idx];
+                    let ddx = b_c.curr_px[l] - t_c.prev_px[l];
+                    let ddz = if use_xy {
+                        b_c.curr_py[l] - t_c.prev_py[l]
+                    } else {
+                        b_c.curr_pz[l] - t_c.prev_pz[l]
+                    };
+                    disp_sq = ddx * ddx + ddz * ddz;
+                }
+
+                if rslot != NO_RICH_SLOT && desired_speed > 0.1 {
+                    let min_step_disp = desired_speed * dt_step * 0.22;
+                    if let Some(r) = rich.get_mut(rslot) {
+                        if disp_sq < min_step_disp * min_step_disp {
+                            r.stuck_ticks = r.stuck_ticks.saturating_add(1);
+                            if r.stuck_ticks >= 4 {
+                                let sign = if (agent_idx & 1) == 0 {
+                                    1.0f32
+                                } else {
+                                    -1.0f32
+                                };
+                                let perp_x = -goal_dir[1] * sign;
+                                let perp_z = goal_dir[0] * sign;
+                                vx = (goal_dir[0] * 0.55 + perp_x * 0.78) * desired_speed * 0.9;
+                                vz = (goal_dir[1] * 0.55 + perp_z * 0.78) * desired_speed * 0.9;
+                                hot.set_desired_vel(a_idx, vx, vz);
+                                aosoa.motion[chunk_idx].vel_x[l] = vx;
+                                if use_xy {
+                                    aosoa.motion[chunk_idx].vel_y[l] = vz;
+                                } else {
+                                    aosoa.motion[chunk_idx].vel_z[l] = vz;
+                                }
+                                r.set_prev_ctx_dir(perp_x, perp_z);
+                            }
+                        } else {
+                            r.stuck_ticks = 0;
+                        }
+                    }
                 }
             }
         });
 
     arena.rewind(mark);
+}
+
+#[inline(always)]
+fn nav_speed_scale(
+    nav_agents: Option<&[NavChunk4; WORLD_MAX_CHUNKS4]>,
+    agent_idx: usize,
+    base_speed: f32,
+) -> f32 {
+    let Some(chunks) = nav_agents else {
+        return 1.0;
+    };
+    let c = chunks[agent_idx >> 2];
+    let l = agent_idx & 3;
+    if !c.is_enabled(l) || c.speed_q[l] == 0 || base_speed <= 1.0e-4 {
+        return 1.0;
+    }
+    (c.speed(l) / base_speed).clamp(0.70, 1.35)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -893,12 +1109,18 @@ fn steer_crowd_lane(
     lane: usize,
     a_idx: usize,
     state: u8,
+    dt_step: f32,
     use_xy: bool,
     aosoa: &mut AoSoAWorld,
     entities: Option<&EntityRegistry>,
     hot: &mut HotAgentArrays,
     defs: &AgentDefTable,
     nav_view: Option<&NavFastView<'_>>,
+    nav_grid: Option<&NavGrid>,
+    nav_solver: Option<&NavFieldSolver>,
+    nav_tiles: Option<&mut crate::nav::tiles::NavTileCache>,
+    nav_agents: Option<&[NavChunk4; WORLD_MAX_CHUNKS4]>,
+    neighbor_idx: Option<&LocomotionNeighborIndex<'_>>,
 ) {
     let b = &aosoa.bounds[chunk_idx];
     let ax = b.curr_px[lane];
@@ -908,14 +1130,60 @@ fn steer_crowd_lane(
         b.curr_pz[lane]
     };
 
+    let def = *defs.get(hot.archetype[a_idx]);
+    let spd_scale = nav_speed_scale(nav_agents, a_idx, def.move_speed);
+    let spd = def.move_speed * spd_scale;
+    let tiled_goal = hot.tiled_goal(a_idx);
+    let nav_slot = hot.nav_slot(a_idx);
+
     let mut face_override: Option<[f32; 2]> = None;
     let (vx, vz) = match state {
         AI_STATE_IDLE | AI_STATE_DEAD => (0.0f32, 0.0f32),
         AI_STATE_PATROL => {
-            if let (Some(nv), Some(slot)) = (nav_view, hot.nav_slot(a_idx)) {
-                if let Some((_, dir)) = nv.sample_fast_dir(slot as usize, ax, az) {
-                    let spd = defs.get(hot.archetype[a_idx]).move_speed * 0.65;
-                    (dir[0] * spd, dir[1] * spd)
+            let mut got = None;
+            if let (Some(gid), Some(g), Some(sol), Some(tiles)) =
+                (tiled_goal, nav_grid, nav_solver, nav_tiles)
+            {
+                if let Some((code, dir)) =
+                    tiles.sample_goal_id_flow_synced(gid as u64, ax, az, g, &sol.lut_x, &sol.lut_z)
+                {
+                    if code != NAV_WALL && code != NAV_UNREACHED && code != NAV_AT_GOAL {
+                        got = Some((dir[0] * spd * 0.65, dir[1] * spd * 0.65));
+                    }
+                }
+            }
+            if let Some(v) = got {
+                v
+            } else if let (Some(nv), Some(slot)) = (nav_view, nav_slot) {
+                if let Some((_, dir)) = nv.sample_bilinear_dir(slot as usize, ax, az, neighbor_idx)
+                {
+                    (dir[0] * spd * 0.65, dir[1] * spd * 0.65)
+                } else {
+                    (0.0, 0.0)
+                }
+            } else {
+                (0.0, 0.0)
+            }
+        }
+        AI_STATE_INVESTIGATE => {
+            let mut got = None;
+            if let (Some(gid), Some(g), Some(sol), Some(tiles)) =
+                (tiled_goal, nav_grid, nav_solver, nav_tiles)
+            {
+                if let Some((code, dir)) =
+                    tiles.sample_goal_id_flow_synced(gid as u64, ax, az, g, &sol.lut_x, &sol.lut_z)
+                {
+                    if code != NAV_WALL && code != NAV_UNREACHED && code != NAV_AT_GOAL {
+                        got = Some((dir[0] * spd * 0.55, dir[1] * spd * 0.55));
+                    }
+                }
+            }
+            if let Some(v) = got {
+                v
+            } else if let (Some(nv), Some(slot)) = (nav_view, nav_slot) {
+                if let Some((_, dir)) = nv.sample_bilinear_dir(slot as usize, ax, az, neighbor_idx)
+                {
+                    (dir[0] * spd * 0.55, dir[1] * spd * 0.55)
                 } else {
                     (0.0, 0.0)
                 }
@@ -924,18 +1192,7 @@ fn steer_crowd_lane(
             }
         }
         AI_STATE_CHASE => {
-            let spd = defs.get(hot.archetype[a_idx]).move_speed;
-            let mut got = None;
-            if let (Some(nv), Some(slot)) = (nav_view, hot.nav_slot(a_idx)) {
-                if let Some((code, dir)) = nv.sample_fast_dir(slot as usize, ax, az) {
-                    if code < 8 {
-                        got = Some((dir[0] * spd, dir[1] * spd));
-                    }
-                }
-            }
-            if let Some(v) = got {
-                v
-            } else if let Some(ti) = resolve_live_idx(hot.target_handle[a_idx], entities, aosoa) {
+            let live_tp = resolve_live_idx(hot.target_handle[a_idx], entities, aosoa).map(|ti| {
                 let tc = ti as usize >> 2;
                 let tl = ti as usize & 3;
                 let tb = &aosoa.bounds[tc];
@@ -945,6 +1202,50 @@ fn steer_crowd_lane(
                 } else {
                     tb.curr_pz[tl]
                 };
+                [tx, tz]
+            });
+            let mut got = None;
+            if let (Some(gid), Some(g), Some(sol), Some(tiles)) =
+                (tiled_goal, nav_grid, nav_solver, nav_tiles)
+            {
+                let goal_near_target = live_tp.is_none_or(|[tx, tz]| {
+                    tiles.find_goal_world(gid as u64).is_some_and(|gw| {
+                        let dx = gw[0] - tx;
+                        let dz = gw[1] - tz;
+                        dx * dx + dz * dz <= 16.0
+                    })
+                });
+                if goal_near_target {
+                    if let Some((code, dir)) = tiles
+                        .sample_goal_id_flow_synced(gid as u64, ax, az, g, &sol.lut_x, &sol.lut_z)
+                    {
+                        if code < 8 {
+                            got = Some((dir[0] * spd, dir[1] * spd));
+                        }
+                    }
+                }
+            }
+            if got.is_none() {
+                if let (Some(nv), Some(slot)) = (nav_view, nav_slot) {
+                    let s = slot as usize;
+                    let slot_matches_target = live_tp.is_none_or(|[tx, tz]| {
+                        let gc = nv.goal_center[s];
+                        let dx = gc[0] - tx;
+                        let dz = gc[1] - tz;
+                        dx * dx + dz * dz <= 16.0
+                    });
+                    if slot_matches_target {
+                        if let Some((code, dir)) = nv.sample_bilinear_dir(s, ax, az, neighbor_idx) {
+                            if code < 8 {
+                                got = Some((dir[0] * spd, dir[1] * spd));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(v) = got {
+                v
+            } else if let Some([tx, tz]) = live_tp {
                 let dx = tx - ax;
                 let dz = tz - az;
                 let d2 = dx * dx + dz * dz;
@@ -960,7 +1261,6 @@ fn steer_crowd_lane(
         }
         AI_STATE_ATTACK => {
             if let Some(ti) = resolve_live_idx(hot.target_handle[a_idx], entities, aosoa) {
-                let def = defs.get(hot.archetype[a_idx]);
                 let tc = ti as usize >> 2;
                 let tl = ti as usize & 3;
                 let tb = &aosoa.bounds[tc];
@@ -979,7 +1279,6 @@ fn steer_crowd_lane(
                     let nx = dx * inv;
                     let nz = dz * inv;
                     face_override = Some([nx, nz]);
-                    let spd = def.move_speed;
                     if dist > def.preferred_range * 1.15 {
                         (nx * spd * 0.7, nz * spd * 0.7)
                     } else if dist < def.preferred_range * 0.65 && def.preferred_range > 2.5 {
@@ -1002,7 +1301,6 @@ fn steer_crowd_lane(
         }
         AI_STATE_FLEE => {
             if let Some(ti) = resolve_live_idx(hot.target_handle[a_idx], entities, aosoa) {
-                let spd = defs.get(hot.archetype[a_idx]).move_speed;
                 let tc = ti as usize >> 2;
                 let tl = ti as usize & 3;
                 let tb = &aosoa.bounds[tc];
@@ -1028,22 +1326,96 @@ fn steer_crowd_lane(
         _ => (0.0, 0.0),
     };
 
+    let prev_des = hot.desired_vel(a_idx);
     hot.set_desired_vel(a_idx, vx, vz);
+
+    let mut out_vx = vx;
+    let mut out_vz = vz;
+    if state != AI_STATE_DEAD && state != AI_STATE_IDLE {
+        if let Some(nidx) = neighbor_idx {
+            let sep_r = (def.separation_radius * 1.35).clamp(0.6, 3.0);
+            let sep_r2 = sep_r * sep_r;
+            let mut rep_x = 0.0f32;
+            let mut rep_z = 0.0f32;
+            let mut nb_cnt = 0u32;
+            let self_id = a_idx as u32;
+            nidx.for_each_neighbor(ax, az, |nb_idx| {
+                if nb_idx == self_id || nb_cnt >= 8 {
+                    return;
+                }
+                let np = aosoa.entity_position(nb_idx);
+                let nx = np[0];
+                let nz = if use_xy { np[1] } else { np[2] };
+                let dx = ax - nx;
+                let dz = az - nz;
+                let d2 = dx * dx + dz * dz;
+                if d2 > 1.0e-6 && d2 < sep_r2 {
+                    let d = d2.sqrt();
+                    let w = ((sep_r - d) / sep_r) * spd * 0.55 / d;
+                    rep_x += dx * w;
+                    rep_z += dz * w;
+                    nb_cnt += 1;
+                }
+            });
+            if nb_cnt > 0 {
+                let rep_sq = rep_x * rep_x + rep_z * rep_z;
+                let max_rep = spd * 0.55;
+                if rep_sq > max_rep * max_rep {
+                    let s = max_rep / rep_sq.sqrt();
+                    rep_x *= s;
+                    rep_z *= s;
+                }
+                let check_t = dt_step.max(0.05);
+                if nav_view
+                    .is_none_or(|nv| nv.is_passable(ax + rep_x * check_t, az + rep_z * check_t))
+                {
+                    out_vx += rep_x;
+                    out_vz += rep_z;
+                }
+            }
+        } else if nav_agents.is_some_and(|na| na[chunk_idx].is_enabled(lane)) {
+            // Preserve wall-safe near-field `nav_separation_simd` impulse instead of wiping it!
+            let m_ro = &aosoa.motion[chunk_idx];
+            let cur_mvz = if use_xy {
+                m_ro.vel_y[lane]
+            } else {
+                m_ro.vel_z[lane]
+            };
+            let max_sep = spd * 0.5;
+            let sx = (m_ro.vel_x[lane] - prev_des[0]).clamp(-max_sep, max_sep);
+            let sz = (cur_mvz - prev_des[1]).clamp(-max_sep, max_sep);
+            let check_t = dt_step.max(0.05);
+            if (sx * sx + sz * sz) > 1.0e-4
+                && nav_view.is_none_or(|nv| nv.is_passable(ax + sx * check_t, az + sz * check_t))
+            {
+                out_vx += sx;
+                out_vz += sz;
+            }
+        }
+        let max_tot = (spd * 1.25).max(spd);
+        let tot_sq = out_vx * out_vx + out_vz * out_vz;
+        if tot_sq > max_tot * max_tot && tot_sq > 1.0e-6 {
+            let s = max_tot / tot_sq.sqrt();
+            out_vx *= s;
+            out_vz *= s;
+        }
+    }
+
     let m = &mut aosoa.motion[chunk_idx];
-    m.vel_x[lane] = vx;
+    m.vel_x[lane] = out_vx;
     if use_xy {
-        m.vel_y[lane] = vz;
+        m.vel_y[lane] = out_vz;
     } else {
-        m.vel_z[lane] = vz;
+        m.vel_z[lane] = out_vz;
     }
 
     let q_opt = if let Some([fx, fz]) = face_override {
         Some(unit_dir_to_quat(fx, fz, use_xy))
     } else {
-        let v_sq = vx * vx + vz * vz;
+        let v_sq = out_vx * out_vx + out_vz * out_vz;
         if v_sq > 1.0e-4 {
             let inv = 1.0 / v_sq.sqrt();
-            Some(unit_dir_to_quat(vx * inv, vz * inv, use_xy))
+            Some(unit_dir_to_quat(out_vx * inv, out_vz * inv, use_xy))
         } else {
             None
         }
@@ -1072,12 +1444,27 @@ fn integrate_crowd_lane(
 ) {
     let b = &mut aosoa.bounds[chunk_idx];
     let t = &mut aosoa.transforms[chunk_idx];
-    let px = b.curr_px[lane];
+    let mut px = b.curr_px[lane];
     let py = b.curr_py[lane];
     let pz = b.curr_pz[lane];
     t.prev_px[lane] = px;
     t.prev_py[lane] = py;
     t.prev_pz[lane] = pz;
+
+    let mut cur_z = if use_xy { py } else { pz };
+    if let Some(nv) = nav_view {
+        if nv.is_in_wall(px, cur_z) {
+            let dep = nv.depenetrate(px, cur_z);
+            px = dep[0];
+            cur_z = dep[1];
+            b.curr_px[lane] = px;
+            if use_xy {
+                b.curr_py[lane] = cur_z;
+            } else {
+                b.curr_pz[lane] = cur_z;
+            }
+        }
+    }
 
     let m = &aosoa.motion[chunk_idx];
     let vx = m.vel_x[lane];
@@ -1086,7 +1473,6 @@ fn integrate_crowd_lane(
         return;
     }
 
-    let cur_z = if use_xy { py } else { pz };
     let mut nx = px + vx * dt_step;
     let mut nz = cur_z + vz * dt_step;
     if let Some(nv) = nav_view {
@@ -1127,6 +1513,11 @@ fn step_crowd_chunk4(
     hot: &mut HotAgentArrays,
     defs: &AgentDefTable,
     nav_view: Option<&NavFastView<'_>>,
+    nav_grid: Option<&NavGrid>,
+    nav_solver: Option<&NavFieldSolver>,
+    nav_tiles: Option<&mut crate::nav::tiles::NavTileCache>,
+    nav_agents: Option<&[NavChunk4; WORLD_MAX_CHUNKS4]>,
+    neighbor_idx: Option<&LocomotionNeighborIndex<'_>>,
 ) {
     // 1. Dead-lane velocity clear (4-byte branchless guard)
     let dead0 = hot.state[base] == AI_STATE_DEAD;
@@ -1149,7 +1540,9 @@ fn step_crowd_chunk4(
     }
 
     // 2. Sync previous tick's steered quaternion `curr -> prev` before next steer
-    if auto_integrate_positions && ((lane_mask >> prev_steer_lane) & 1) != 0 {
+    let prev_has_body =
+        entities.is_some_and(|reg| reg.body_slot((base + prev_steer_lane) as u32).is_some());
+    if auto_integrate_positions && !prev_has_body && ((lane_mask >> prev_steer_lane) & 1) != 0 {
         let t = &mut aosoa.transforms[chunk_idx];
         t.prev_qx[prev_steer_lane] = t.curr_qx[prev_steer_lane];
         t.prev_qy[prev_steer_lane] = t.curr_qy[prev_steer_lane];
@@ -1165,8 +1558,22 @@ fn step_crowd_chunk4(
             let lod = hot.lod_tier(a_idx);
             if lod != AI_LOD_DORMANT || ((tick >> 2) & 3) as usize == (chunk_idx & 3) {
                 steer_crowd_lane(
-                    chunk_idx, steer_lane, a_idx, state, use_xy, aosoa, entities, hot, defs,
+                    chunk_idx,
+                    steer_lane,
+                    a_idx,
+                    state,
+                    dt_step,
+                    use_xy,
+                    aosoa,
+                    entities,
+                    hot,
+                    defs,
                     nav_view,
+                    nav_grid,
+                    nav_solver,
+                    nav_tiles,
+                    nav_agents,
+                    neighbor_idx,
                 );
             }
         }
@@ -1176,8 +1583,40 @@ fn step_crowd_chunk4(
         return;
     }
 
-    // 4. Strict IEEE-754 Chunk4 SIMD position integration + NavGrid wall-slide guard
-    if lane_mask == 0b1111 {
+    let any_phys_body = if let Some(reg) = entities {
+        let mut bm = lane_mask;
+        let mut any = false;
+        while bm != 0 {
+            let l = bm.trailing_zeros() as usize;
+            bm &= bm - 1;
+            if reg.body_slot((base + l) as u32).is_some() {
+                any = true;
+                break;
+            }
+        }
+        any
+    } else {
+        false
+    };
+
+    // 4. Strict IEEE-754 Chunk4 SIMD position integration + NavGrid depenetration & wall-slide guard
+    if lane_mask == 0b1111 && !any_phys_body {
+        if let Some(nv) = nav_view {
+            let b = &mut aosoa.bounds[chunk_idx];
+            for l in 0..4 {
+                let px = b.curr_px[l];
+                let cz = if use_xy { b.curr_py[l] } else { b.curr_pz[l] };
+                if nv.is_in_wall(px, cz) {
+                    let dep = nv.depenetrate(px, cz);
+                    b.curr_px[l] = dep[0];
+                    if use_xy {
+                        b.curr_py[l] = dep[1];
+                    } else {
+                        b.curr_pz[l] = dep[1];
+                    }
+                }
+            }
+        }
         let b = &mut aosoa.bounds[chunk_idx];
         let t = &mut aosoa.transforms[chunk_idx];
         let m = &aosoa.motion[chunk_idx];
@@ -1239,7 +1678,9 @@ fn step_crowd_chunk4(
         while m != 0 {
             let l = m.trailing_zeros() as usize;
             m &= m - 1;
-            integrate_crowd_lane(chunk_idx, l, dt_step, use_xy, aosoa, nav_view);
+            if entities.is_none_or(|reg| reg.body_slot((base + l) as u32).is_none()) {
+                integrate_crowd_lane(chunk_idx, l, dt_step, use_xy, aosoa, nav_view);
+            }
         }
     }
 }
@@ -1250,10 +1691,11 @@ fn sample_nav_slot_dir(
     nav_slot: Option<u8>,
     ax: f32,
     az: f32,
+    congestion_idx: Option<&LocomotionNeighborIndex<'_>>,
 ) -> Option<[f32; 2]> {
     let (v, slot) = (nav_view?, nav_slot?);
     let s = slot as usize;
-    if let Some((code, dir)) = v.sample_fast_dir(s, ax, az) {
+    if let Some((code, dir)) = v.sample_bilinear_dir(s, ax, az, congestion_idx) {
         if code != NAV_WALL && code != NAV_UNREACHED && code != NAV_AT_GOAL {
             return Some(dir);
         }
@@ -1272,8 +1714,11 @@ fn follow_astar_or_direct(
     nav_view: Option<&NavFastView<'_>>,
     nav_grid: Option<&crate::nav::grid::NavGrid>,
     nav_solver: Option<&crate::nav::field::NavFieldSolver>,
-    nav_tiles: Option<&mut crate::nav::tiles::NavTileCache>,
+    mut nav_tiles: Option<&mut crate::nav::tiles::NavTileCache>,
+    neighbor_idx: Option<&LocomotionNeighborIndex<'_>>,
     nav_slot: Option<u8>,
+    tiled_goal: Option<u8>,
+    allow_nav_slot: bool,
     goal_tag: u64,
     use_xy: bool,
 ) -> ([f32; 2], f32) {
@@ -1281,7 +1726,11 @@ fn follow_astar_or_direct(
     let tx = target_pt[0];
 
     if let Some(r) = rich.get_mut(rslot) {
-        if r.astar_state == ASTAR_STATUS_READY && r.astar_wp_cursor < r.astar_wp_count {
+        let hash_matches = nav_grid.is_none_or(|g| r.cached_grid_hash == g.grid_hash);
+        if hash_matches
+            && r.astar_state == ASTAR_STATUS_READY
+            && r.astar_wp_cursor < r.astar_wp_count
+        {
             while (r.astar_wp_cursor as usize) < (r.astar_wp_count as usize) {
                 let wp = r.astar_waypoints[r.astar_wp_cursor as usize];
                 let wdx = wp[0] - ax;
@@ -1300,8 +1749,39 @@ fn follow_astar_or_direct(
         }
     }
 
-    if let Some(dir) = sample_nav_slot_dir(nav_view, nav_slot, ax, az) {
-        return (dir, speed);
+    if allow_nav_slot {
+        if let (Some(gid), Some(g), Some(sol), Some(tiles)) =
+            (tiled_goal, nav_grid, nav_solver, nav_tiles.as_deref_mut())
+        {
+            let matches_goal = tiles.find_goal_world(gid as u64).is_some_and(|gw| {
+                let dx = gw[0] - tx;
+                let dz = gw[1] - tz;
+                dx * dx + dz * dz <= 12.25
+            });
+            if matches_goal {
+                if let Some((code, dir)) =
+                    tiles.sample_goal_id_flow_synced(gid as u64, ax, az, g, &sol.lut_x, &sol.lut_z)
+                {
+                    if code < 8 && (dir[0] != 0.0 || dir[1] != 0.0) {
+                        return (dir, speed);
+                    }
+                }
+            }
+        }
+        if let (Some(nv), Some(slot)) = (nav_view, nav_slot) {
+            let s = slot as usize;
+            let gc = nv.goal_center[s];
+            let gdx = gc[0] - tx;
+            let gdz = gc[1] - tz;
+            let astar_pending = rich
+                .get(rslot)
+                .is_some_and(|r| r.astar_state == super::blackboard::ASTAR_STATUS_PENDING);
+            if !astar_pending && (gdx * gdx + gdz * gdz) <= 12.25 {
+                if let Some(dir) = sample_nav_slot_dir(nav_view, nav_slot, ax, az, neighbor_idx) {
+                    return (dir, speed);
+                }
+            }
+        }
     }
 
     if let (Some(g), Some(sol), Some(tiles)) = (nav_grid, nav_solver, nav_tiles) {
@@ -1346,21 +1826,35 @@ fn compute_goal_direction(
     nav_grid: Option<&crate::nav::grid::NavGrid>,
     nav_solver: Option<&crate::nav::field::NavFieldSolver>,
     nav_tiles: Option<&mut crate::nav::tiles::NavTileCache>,
+    neighbor_idx: Option<&LocomotionNeighborIndex<'_>>,
     use_xy: bool,
 ) -> ([f32; 2], f32) {
     let rslot = hot.rich_slot[a_idx];
     let speed = def.move_speed;
     let nav_slot = hot.nav_slot(a_idx);
+    let tiled_goal = hot.tiled_goal(a_idx);
     let target_tag = if hot.target_handle[a_idx] != GAME_NONE_ENTITY {
         0x4000_0000_0000_0000u64 | (hot.target_handle[a_idx] as u64)
     } else {
         0x8000_0000_0000_0000u64 | (agent_idx as u64)
     };
+    let tactical_tag = 0xC000_0000_0000_0000u64 | (agent_idx as u64);
 
     match state {
         AI_STATE_IDLE => ([0.0, 0.0], 0.0),
         AI_STATE_PATROL => {
-            if let Some(dir) = sample_nav_slot_dir(nav_view, nav_slot, ax, az) {
+            if let (Some(gid), Some(g), Some(sol), Some(tiles)) =
+                (tiled_goal, nav_grid, nav_solver, nav_tiles)
+            {
+                if let Some((code, dir)) =
+                    tiles.sample_goal_id_flow_synced(gid as u64, ax, az, g, &sol.lut_x, &sol.lut_z)
+                {
+                    if code != NAV_WALL && code != NAV_UNREACHED && code != NAV_AT_GOAL {
+                        return (dir, speed * 0.65);
+                    }
+                }
+            }
+            if let Some(dir) = sample_nav_slot_dir(nav_view, nav_slot, ax, az, neighbor_idx) {
                 (dir, speed * 0.65)
             } else {
                 ([0.0, 0.0], 0.0)
@@ -1369,14 +1863,25 @@ fn compute_goal_direction(
         AI_STATE_RETURN_HOME => {
             if let Some(r) = rich.get(rslot) {
                 if (r.mem_flags & RICH_MEM_HOME_VALID) != 0 {
-                    let hz = if use_xy { r.home_pos[1] } else { r.home_pos[2] };
-                    let dx = r.home_pos[0] - ax;
-                    let dz = hz - az;
-                    let d2 = dx * dx + dz * dz;
-                    if d2 > 1.0 {
-                        let inv = 1.0 / d2.sqrt();
-                        return ([dx * inv, dz * inv], speed);
-                    }
+                    let hpos = r.home_pos;
+                    return follow_astar_or_direct(
+                        hpos,
+                        ax,
+                        az,
+                        speed,
+                        rslot,
+                        rich,
+                        nav_view,
+                        nav_grid,
+                        nav_solver,
+                        nav_tiles,
+                        neighbor_idx,
+                        nav_slot,
+                        tiled_goal,
+                        false,
+                        tactical_tag,
+                        use_xy,
+                    );
                 }
             }
             ([0.0, 0.0], 0.0)
@@ -1393,8 +1898,22 @@ fn compute_goal_direction(
             });
             if let Some(tp) = pt {
                 follow_astar_or_direct(
-                    tp, ax, az, speed, rslot, rich, nav_view, nav_grid, nav_solver, nav_tiles,
-                    nav_slot, target_tag, use_xy,
+                    tp,
+                    ax,
+                    az,
+                    speed,
+                    rslot,
+                    rich,
+                    nav_view,
+                    nav_grid,
+                    nav_solver,
+                    nav_tiles,
+                    neighbor_idx,
+                    nav_slot,
+                    tiled_goal,
+                    true,
+                    target_tag,
+                    use_xy,
                 )
             } else {
                 ([0.0, 0.0], 0.0)
@@ -1410,16 +1929,44 @@ fn compute_goal_direction(
             });
             if let Some(tp) = tac_pt {
                 return follow_astar_or_direct(
-                    tp, ax, az, speed, rslot, rich, nav_view, nav_grid, nav_solver, nav_tiles,
-                    nav_slot, target_tag, use_xy,
+                    tp,
+                    ax,
+                    az,
+                    speed,
+                    rslot,
+                    rich,
+                    nav_view,
+                    nav_grid,
+                    nav_solver,
+                    nav_tiles,
+                    neighbor_idx,
+                    nav_slot,
+                    tiled_goal,
+                    false,
+                    tactical_tag,
+                    use_xy,
                 );
             }
             if let Some((tp, _)) =
                 agent_known_target_pos(a_idx, hot, rich.get(rslot), entities, aosoa)
             {
                 follow_astar_or_direct(
-                    tp, ax, az, speed, rslot, rich, nav_view, nav_grid, nav_solver, nav_tiles,
-                    nav_slot, target_tag, use_xy,
+                    tp,
+                    ax,
+                    az,
+                    speed,
+                    rslot,
+                    rich,
+                    nav_view,
+                    nav_grid,
+                    nav_solver,
+                    nav_tiles,
+                    neighbor_idx,
+                    nav_slot,
+                    tiled_goal,
+                    false,
+                    target_tag,
+                    use_xy,
                 )
             } else {
                 ([0.0, 0.0], 0.0)
@@ -1435,8 +1982,22 @@ fn compute_goal_direction(
             });
             if let Some(tp) = tac_pt {
                 return follow_astar_or_direct(
-                    tp, ax, az, speed, rslot, rich, nav_view, nav_grid, nav_solver, nav_tiles,
-                    nav_slot, target_tag, use_xy,
+                    tp,
+                    ax,
+                    az,
+                    speed,
+                    rslot,
+                    rich,
+                    nav_view,
+                    nav_grid,
+                    nav_solver,
+                    nav_tiles,
+                    neighbor_idx,
+                    nav_slot,
+                    tiled_goal,
+                    false,
+                    tactical_tag,
+                    use_xy,
                 );
             }
             if let Some((tp, _)) =
@@ -1481,8 +2042,22 @@ fn compute_goal_direction(
                 agent_known_target_pos(a_idx, hot, rich.get(rslot), entities, aosoa)
             {
                 follow_astar_or_direct(
-                    tp, ax, az, speed, rslot, rich, nav_view, nav_grid, nav_solver, nav_tiles,
-                    nav_slot, target_tag, use_xy,
+                    tp,
+                    ax,
+                    az,
+                    speed,
+                    rslot,
+                    rich,
+                    nav_view,
+                    nav_grid,
+                    nav_solver,
+                    nav_tiles,
+                    neighbor_idx,
+                    nav_slot,
+                    tiled_goal,
+                    true,
+                    target_tag,
+                    use_xy,
                 )
             } else {
                 ([0.0, 0.0], 0.0)
@@ -1506,12 +2081,14 @@ fn compute_context_and_orca_vel(
     neighbor_idx: Option<&LocomotionNeighborIndex<'_>>,
     nav_view: Option<&NavFastView<'_>>,
     influence: &TacticalInfluenceMaps,
-    _rich: Option<&RichAgentData>,
+    rich: Option<&RichAgentData>,
     use_xy: bool,
+    dt_step: f32,
     _tick: u32,
 ) -> (f32, f32) {
     let mut interest = [0.0f32; NUM_CONTEXT_SLOTS];
     let mut danger = [0.0f32; NUM_CONTEXT_SLOTS];
+    let horizon_s = rich.map_or(1.2, |r| r.orca_horizon_s.clamp(0.4, 2.5));
 
     // 1. Populate interest map from goal direction
     for i in 0..NUM_CONTEXT_SLOTS {
@@ -1586,7 +2163,7 @@ fn compute_context_and_orca_vel(
                 }
             }
 
-            // ORCA-lite velocity-obstacle projection over time horizon `tau = 1.2 s`
+            // ORCA-lite velocity-obstacle projection over heterogeneous time horizon `horizon_s`
             let nc = (nb_idx as usize) >> 2;
             let nl = (nb_idx as usize) & 3;
             let nvx = aosoa.motion[nc].vel_x[nl];
@@ -1600,7 +2177,7 @@ fn compute_context_and_orca_vel(
             let approach = v_rel_x * dir_x + v_rel_z * dir_z;
 
             let min_sep = sep_radius * 1.15;
-            if dist < min_sep || approach > 0.05 {
+            if dist < min_sep || (approach > 0.05 && (dist - min_sep) <= approach * horizon_s) {
                 // Starboard (right-hand) lateral bias breaks exact head-on deadlocks cleanly!
                 let cross = dir_x * goal_dir[1] - dir_z * goal_dir[0];
                 let star_x = -dir_z;
@@ -1610,7 +2187,9 @@ fn compute_context_and_orca_vel(
                 let push = if dist < min_sep {
                     (min_sep - dist) * 2.5 + 0.5
                 } else {
-                    (approach * prox * 0.7).min(desired_speed)
+                    let ttc = ((dist - min_sep) / approach).max(0.15);
+                    let urgency = (horizon_s / ttc).clamp(0.5, 1.6);
+                    (approach * prox * 0.65 * urgency).min(desired_speed)
                 };
                 orca_dvx += (-dir_x * 0.75 + star_x * lat_push) * push;
                 orca_dvz += (-dir_z * 0.75 + star_z * lat_push) * push;
@@ -1618,7 +2197,7 @@ fn compute_context_and_orca_vel(
             }
         });
 
-        // Pick best context slot
+        // Pick best context slot + temporal smoothing with previous direction
         let mut best_i = 0usize;
         let mut best_net = f32::NEG_INFINITY;
         for i in 0..NUM_CONTEXT_SLOTS {
@@ -1629,17 +2208,55 @@ fn compute_context_and_orca_vel(
             }
         }
 
-        let mut vx = slot_dirs[best_i][0] * desired_speed;
-        let mut vz = slot_dirs[best_i][1] * desired_speed;
+        let mut cx = slot_dirs[best_i][0];
+        let mut cz = slot_dirs[best_i][1];
+        if let Some(r) = rich {
+            let prev = r.prev_ctx_dir();
+            if (prev[0] * prev[0] + prev[1] * prev[1]) > 0.25 {
+                let bx = cx * 0.72 + prev[0] * 0.28;
+                let bz = cz * 0.72 + prev[1] * 0.28;
+                let b2 = bx * bx + bz * bz;
+                if b2 > 1.0e-5 {
+                    let inv = 1.0 / b2.sqrt();
+                    let ux = bx * inv;
+                    let uz = bz * inv;
+                    if nav_view.is_none_or(|nv| nv.is_passable(ax + ux * 0.5, az + uz * 0.5)) {
+                        cx = ux;
+                        cz = uz;
+                    }
+                }
+            }
+        }
+
+        let mut vx = cx * desired_speed;
+        let mut vz = cz * desired_speed;
         if orca_cnt > 0 {
-            let inv_c = 1.0 / (orca_cnt as f32);
-            vx += orca_dvx * inv_c.max(0.5);
-            vz += orca_dvz * inv_c.max(0.5);
+            let inv_c = 1.0 / (orca_cnt as f32).max(1.0);
+            vx += orca_dvx * inv_c;
+            vz += orca_dvz * inv_c;
             let v2 = vx * vx + vz * vz;
             if v2 > desired_speed * desired_speed {
                 let s = desired_speed / v2.sqrt();
                 vx *= s;
                 vz *= s;
+            }
+        }
+        // Post-ORCA NavGrid passability guard so ORCA push never drives into walls
+        if let Some(nv) = nav_view {
+            let look = dt_step.max(0.05) * 2.0;
+            if !nv.is_passable(ax + vx * look, az + vz * look) {
+                if nv.is_passable(ax + vx * look, az) {
+                    vz = 0.0;
+                } else if nv.is_passable(ax, az + vz * look) {
+                    vx = 0.0;
+                } else {
+                    vx = cx * desired_speed * 0.5;
+                    vz = cz * desired_speed * 0.5;
+                    if !nv.is_passable(ax + vx * look, az + vz * look) {
+                        vx = 0.0;
+                        vz = 0.0;
+                    }
+                }
             }
         }
         return (vx, vz);
@@ -1661,8 +2278,53 @@ fn compute_context_and_orca_vel(
     )
 }
 
-/// Integrates position `pos += vel * dt` with NavGrid wall-sliding guard so agents never
-/// tunnel into `NAV_WALL` cells.
+/// Pushes a position trapped inside an in-bounds `NAV_WALL` cell back to the nearest passable cell.
+#[inline]
+pub fn depenetrate_from_nav_wall(grid: &NavGrid, px: f32, pz: f32) -> [f32; 2] {
+    let w = grid.desc.w as usize;
+    let h = grid.desc.h as usize;
+    let Some((ix, iz)) = grid.world_to_cell_raw(px, pz) else {
+        return [px, pz];
+    };
+    if grid.cost[iz * w + ix] != NAV_WALL {
+        return [px, pz];
+    }
+    let cell_w = 1.0 / grid.inv_cell;
+    let mut best_d2 = f32::INFINITY;
+    let mut best = [px, pz];
+    for r in 1..=2isize {
+        for dz in -r..=r {
+            let nz = iz as isize + dz;
+            if nz < 0 || nz >= h as isize {
+                continue;
+            }
+            for dx in -r..=r {
+                let nx = ix as isize + dx;
+                if nx < 0 || nx >= w as isize {
+                    continue;
+                }
+                if grid.cost[(nz as usize) * w + (nx as usize)] != NAV_WALL {
+                    let cx = grid.desc.origin[0] + ((nx as f32) + 0.5) * cell_w;
+                    let cz = grid.desc.origin[1] + ((nz as f32) + 0.5) * cell_w;
+                    let ddx = cx - px;
+                    let ddz = cz - pz;
+                    let d2 = ddx * ddx + ddz * ddz;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best = [cx, cz];
+                    }
+                }
+            }
+        }
+        if best_d2.is_finite() {
+            break;
+        }
+    }
+    best
+}
+
+/// Integrates position `pos += vel * dt` with NavGrid `t=0` depenetration & wall-sliding guard so
+/// agents never tunnel into or stay trapped inside `NAV_WALL` cells.
 #[inline]
 pub fn integrate_agent_with_wall_slide(
     aosoa: &mut AoSoAWorld,
@@ -1681,10 +2343,16 @@ pub fn integrate_agent_with_wall_slide(
     let l = idx & 3;
     aosoa.snapshot_curr_to_prev_single(entity_idx);
 
-    let px = aosoa.bounds[c].curr_px[l];
+    let mut px = aosoa.bounds[c].curr_px[l];
     let py = aosoa.bounds[c].curr_py[l];
     let pz = aosoa.bounds[c].curr_pz[l];
-    let cur_z = if use_xy { py } else { pz };
+    let mut cur_z = if use_xy { py } else { pz };
+
+    if let Some(grid) = nav_grid {
+        let dep = depenetrate_from_nav_wall(grid, px, cur_z);
+        px = dep[0];
+        cur_z = dep[1];
+    }
 
     let mut nx = px + vx * dt;
     let mut nz = cur_z + vz * dt;

@@ -1886,6 +1886,43 @@ impl NavTileCache {
         self.sample_goal_flow_synced(key, x, z, grid, lut_x, lut_z)
     }
 
+    /// Looks up the active `GoalKey` registered for `goal_id`, if any.
+    #[inline]
+    pub fn find_goal_key(&self, goal_id: u64) -> Option<GoalKey> {
+        for g in &self.goals {
+            if g.active && g.key.id == goal_id {
+                return Some(g.key);
+            }
+        }
+        None
+    }
+
+    /// Looks up the world-space `(x, z)` coordinate of active `goal_id`, if registered.
+    #[inline]
+    pub fn find_goal_world(&self, goal_id: u64) -> Option<[f32; 2]> {
+        for g in &self.goals {
+            if g.active && g.key.id == goal_id {
+                return Some(g.goal_world);
+            }
+        }
+        None
+    }
+
+    /// Samples the cached flow tile for an already-registered `goal_id` (`GAME_OP_NAV_SET_TILED_GOAL`).
+    #[inline]
+    pub fn sample_goal_id_flow_synced(
+        &mut self,
+        goal_id: u64,
+        x: f32,
+        z: f32,
+        grid: &NavGrid,
+        lut_x: &[f32; 16],
+        lut_z: &[f32; 16],
+    ) -> Option<(u8, [f32; 2])> {
+        let key = self.find_goal_key(goal_id)?;
+        Some(self.sample_goal_flow_synced(key, x, z, grid, lut_x, lut_z))
+    }
+
     /// Already-synced variant accepting `&NavGrid` (allows split-borrow alongside `&NavFastView`).
     pub fn sample_goal_flow_synced(
         &mut self,

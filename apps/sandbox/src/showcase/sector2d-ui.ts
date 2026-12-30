@@ -2,6 +2,7 @@ import { InputAction } from '@gerry-engine/abi';
 import type { GameHandle } from '@gerry-engine/gameplay';
 import { SECTOR2D_ACTION_BITS, SECTOR2D_UI_SLOTS } from './sector2d.manifest';
 import {
+  applyAttackTokenBits,
   attachShowcaseV04Controls,
   computeTokenCycleSteps,
   createShowcaseAudioCueController,
@@ -134,6 +135,10 @@ export function attachSector2dUi(
         audioCue.unlockAudio();
         pulseInputAction(handle, SECTOR2D_ACTION_BITS.ejectTurret, 100, INPUT_SOURCE_HUD_UI);
       },
+      onAttackTokensChange: (targetTokens) => {
+        audioCue.unlockAudio();
+        applyAttackTokenBits(handle, SECTOR2D_ACTION_BITS, targetTokens, 80, INPUT_SOURCE_HUD_UI);
+      },
       onCycleTokens: (targetTokens) => {
         audioCue.unlockAudio();
         if (targetTokens === undefined) {
@@ -213,6 +218,7 @@ export function attachSector2dUi(
   const stopPauseObserver = observePauseScrim(uiMount, panel);
 
   let disposed = false;
+  let lastSummaryKey = '';
   let prevDoorOpen: boolean | null = null;
   let prevMixMode: number | null = null;
   let prevDoppler: boolean | null = null;
@@ -237,6 +243,10 @@ export function attachSector2dUi(
     const beaconAzimuthRad = ui[SECTOR2D_UI_SLOTS.beaconAzimuthRad] ?? Math.PI * 0.5;
     const dopplerActive = (ui[SECTOR2D_UI_SLOTS.dopplerActive] ?? 0) >= 0.5;
     const richAiCount = Math.round(ui[SECTOR2D_UI_SLOTS.richAiCount] ?? agents);
+    const aiStateMask = Math.round(ui[SECTOR2D_UI_SLOTS.aiStateMask] ?? 0);
+    const aiCombatActive = Math.round(ui[SECTOR2D_UI_SLOTS.aiCombatActive] ?? 0);
+    const aiStateTransitions = Math.round(ui[SECTOR2D_UI_SLOTS.aiStateTransitions] ?? 0);
+    const aiDistinctRolesCount = Math.round(ui[SECTOR2D_UI_SLOTS.aiDistinctRolesCount] ?? 5);
 
     currentTokens = attackTokens;
     currentMixMode = audioMixMode;
@@ -271,11 +281,15 @@ export function attachSector2dUi(
     }
     prevShockwaves = shockwaves;
 
-    doorStat.textContent = doorOpen ? `OPEN (${doorPct}%)` : `LOCKED (${doorPct}%)`;
-    occStat.textContent = `${occPct}%`;
-    agentStat.textContent = String(agents);
-    pulseStat.textContent = String(shockwaves);
-    breachBtn.textContent = doorOpen ? 'Close Vault Gate [E]' : 'Open Vault Gate [E]';
+    const summaryKey = `${doorOpen}|${doorPct}|${occPct}|${agents}|${shockwaves}`;
+    if (summaryKey !== lastSummaryKey) {
+      lastSummaryKey = summaryKey;
+      doorStat.textContent = doorOpen ? `OPEN (${doorPct}%)` : `LOCKED (${doorPct}%)`;
+      occStat.textContent = `${occPct}%`;
+      agentStat.textContent = String(agents);
+      pulseStat.textContent = String(shockwaves);
+      breachBtn.textContent = doorOpen ? 'Close Vault Gate [E]' : 'Open Vault Gate [E]';
+    }
 
     v04Controls.syncBootStats();
     v04Controls.syncLiveState({
@@ -289,6 +303,10 @@ export function attachSector2dUi(
       activeLightsCount: 3,
       activeDecalsCount: 0,
       richAiCount,
+      aiStateMask,
+      aiCombatActive,
+      aiStateTransitions,
+      aiDistinctRolesCount,
     });
   };
 

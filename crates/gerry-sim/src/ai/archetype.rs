@@ -2,9 +2,11 @@
 
 use gerry_abi::{
     AI_BRAIN_BEHAVIOR_TREE, AI_BRAIN_CROWD_FSM, AI_BRAIN_FSM, AI_BRAIN_NONE, AI_BRAIN_UTILITY,
-    AI_DEF_FIELD_ATTACK_COOLDOWN_TICKS, AI_DEF_FIELD_ATTACK_RANGE, AI_DEF_FIELD_BRAIN_KIND,
-    AI_DEF_FIELD_FLAGS, AI_DEF_FIELD_HEARING_RANGE, AI_DEF_FIELD_MAX_HP, AI_DEF_FIELD_MOVE_SPEED,
-    AI_DEF_FIELD_PREFERRED_RANGE, AI_DEF_FIELD_SIGHT_FOV_COS, AI_DEF_FIELD_SIGHT_RANGE,
+    AI_DEF_FIELD_ATTACK_COOLDOWN_TICKS, AI_DEF_FIELD_ATTACK_RANGE, AI_DEF_FIELD_ATTACK_TOKEN_COST,
+    AI_DEF_FIELD_BRAIN_KIND, AI_DEF_FIELD_FLAGS, AI_DEF_FIELD_FORGET_TTL_TICKS,
+    AI_DEF_FIELD_HEARING_RANGE, AI_DEF_FIELD_MAX_HP, AI_DEF_FIELD_MOVE_SPEED,
+    AI_DEF_FIELD_PREFERRED_RANGE, AI_DEF_FIELD_SEPARATION_RADIUS, AI_DEF_FIELD_SIGHT_FOV_COS,
+    AI_DEF_FIELD_SIGHT_RANGE, AI_DEF_FIELD_STRAFE_WEIGHT, AI_DEF_FIELD_TACTICAL_COOLDOWN_TICKS,
     AI_MAX_ARCHETYPES,
 };
 
@@ -257,6 +259,17 @@ impl AgentDefTable {
             AI_DEF_FIELD_MAX_HP => d.max_hp = f32::from_bits(bits),
             AI_DEF_FIELD_PREFERRED_RANGE => d.preferred_range = f32::from_bits(bits),
             AI_DEF_FIELD_FLAGS => d.flags = bits,
+            AI_DEF_FIELD_ATTACK_TOKEN_COST => {
+                d.attack_token_cost = bits.clamp(1, u8::MAX as u32) as u8;
+            }
+            AI_DEF_FIELD_STRAFE_WEIGHT => d.strafe_weight = f32::from_bits(bits),
+            AI_DEF_FIELD_SEPARATION_RADIUS => d.separation_radius = f32::from_bits(bits),
+            AI_DEF_FIELD_TACTICAL_COOLDOWN_TICKS => {
+                d.tactical_cooldown_ticks = bits.clamp(1, u16::MAX as u32) as u16;
+            }
+            AI_DEF_FIELD_FORGET_TTL_TICKS => {
+                d.forget_ttl_ticks = bits.clamp(1, u16::MAX as u32) as u16;
+            }
             _ => return false,
         }
         self.defs[idx] = d.sanitized();

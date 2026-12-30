@@ -176,6 +176,17 @@ export const AiTacticalQueryKind = {{
   Ambush: {AI_TACTICAL_QUERY_AMBUSH},
 }} as const;
 
+export const AiRole = {{
+  Auto: {AI_ROLE_AUTO},
+  Vanguard: {AI_ROLE_VANGUARD},
+  Flanker: {AI_ROLE_FLANKER},
+  Suppressor: {AI_ROLE_SUPPRESSOR},
+  Scout: {AI_ROLE_SCOUT},
+  Guard: {AI_ROLE_GUARD},
+}} as const;
+export const AI_ROLE_COUNT = {AI_ROLE_COUNT} as const;
+export const AI_NO_TILED_GOAL = {AI_NO_TILED_GOAL} as const;
+
 export const AiDefField = {{
   BrainKind: {AI_DEF_FIELD_BRAIN_KIND},
   MoveSpeed: {AI_DEF_FIELD_MOVE_SPEED},
@@ -187,6 +198,11 @@ export const AiDefField = {{
   MaxHp: {AI_DEF_FIELD_MAX_HP},
   PreferredRange: {AI_DEF_FIELD_PREFERRED_RANGE},
   Flags: {AI_DEF_FIELD_FLAGS},
+  AttackTokenCost: {AI_DEF_FIELD_ATTACK_TOKEN_COST},
+  StrafeWeight: {AI_DEF_FIELD_STRAFE_WEIGHT},
+  SeparationRadius: {AI_DEF_FIELD_SEPARATION_RADIUS},
+  TacticalCooldownTicks: {AI_DEF_FIELD_TACTICAL_COOLDOWN_TICKS},
+  ForgetTtlTicks: {AI_DEF_FIELD_FORGET_TTL_TICKS},
 }} as const;
 export const AI_DEF_FIELD_COUNT = {AI_DEF_FIELD_COUNT} as const;
 
@@ -227,6 +243,43 @@ export function packAiAgentWord(brain: number, faction: number, lod: number, fla
       ((faction & 0x3f) << AI_AGENT_WORD_FACTION_SHIFT) |
       ((lod & 0xff) << AI_AGENT_WORD_LOD_SHIFT) |
       ((flags & 0xff) << AI_AGENT_WORD_FLAGS_SHIFT)) >>>
+    0
+  );
+}}
+
+export const AI_AGENT_EXT_TILED_GOAL_SHIFT = {AI_AGENT_EXT_TILED_GOAL_SHIFT} as const;
+export const AI_AGENT_EXT_ROLE_SHIFT = {AI_AGENT_EXT_ROLE_SHIFT} as const;
+export const AI_AGENT_EXT_BT_TREE_SHIFT = {AI_AGENT_EXT_BT_TREE_SHIFT} as const;
+export const AI_AGENT_EXT_BIAS_SHIFT = {AI_AGENT_EXT_BIAS_SHIFT} as const;
+export const AI_AGENT_EXT_NAV_SLOT_SHIFT = {AI_AGENT_EXT_NAV_SLOT_SHIFT} as const;
+
+export const AI_TUNE_FLAG_TILED_GOAL = 0x{AI_TUNE_FLAG_TILED_GOAL:04x} as const;
+export const AI_TUNE_FLAG_ROLE = 0x{AI_TUNE_FLAG_ROLE:04x} as const;
+export const AI_TUNE_FLAG_BT_TREE = 0x{AI_TUNE_FLAG_BT_TREE:04x} as const;
+export const AI_TUNE_FLAG_NAV_SLOT = 0x{AI_TUNE_FLAG_NAV_SLOT:04x} as const;
+export const AI_TUNE_FLAG_PERSONALITY = 0x{AI_TUNE_FLAG_PERSONALITY:04x} as const;
+export const AI_TUNE_FLAG_ORCA_HORIZON = 0x{AI_TUNE_FLAG_ORCA_HORIZON:04x} as const;
+
+export const AiInfluenceLayer = {{
+  Danger: {AI_INFLUENCE_LAYER_DANGER},
+  Threat: {AI_INFLUENCE_LAYER_THREAT},
+  Ally: {AI_INFLUENCE_LAYER_ALLY},
+}} as const;
+
+/** Packs optional `GAME_OP_AI_AGENT_SET` `arg1` / `GAME_OP_AI_TUNE_AGENT` `arg0` extended word. */
+export function packAiAgentExtWord(
+  tiledGoalPlus1: number,
+  role: number,
+  btTreeId: number,
+  personalityBias: number,
+  navSlotPlus1 = 0,
+): number {{
+  return (
+    (((tiledGoalPlus1 & 0x3f) << AI_AGENT_EXT_TILED_GOAL_SHIFT) |
+      ((role & 0x07) << AI_AGENT_EXT_ROLE_SHIFT) |
+      ((btTreeId & 0x07) << AI_AGENT_EXT_BT_TREE_SHIFT) |
+      ((personalityBias & 0x0f) << AI_AGENT_EXT_BIAS_SHIFT) |
+      ((navSlotPlus1 & 0x07) << AI_AGENT_EXT_NAV_SLOT_SHIFT)) >>>
     0
   );
 }}

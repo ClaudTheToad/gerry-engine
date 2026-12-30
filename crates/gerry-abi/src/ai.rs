@@ -26,6 +26,8 @@
 //! | `GAME_OP_AI_SET_DEBUG_MASK` (144) | `0` | `0` | `arg0` = `DEBUG_MASK_*`, `arg1` = agent filter (`GAME_NONE_ENTITY` = all) |
 //! | `GAME_OP_AI_DEF_SET` (145) | `0` | archetype id (`0..64`) | `arg0` = `AI_DEF_FIELD_*`, `arg1` = value bits (`f32::to_bits` for real fields) |
 //! | `GAME_OP_AI_SET_LOD_TIER` (146) | agent handle | `AI_LOD_*` or `AI_LOD_AUTO` | unused |
+//! | `GAME_OP_AI_TUNE_AGENT` (147) | agent handle | `AI_TUNE_FLAG_*` bitmask (`0` = apply non-zero packed fields) | `arg0` = [`pack_ai_agent_ext_word`] (optional `navSlotPlus1 << 16`), `scalar` = ORCA horizon s |
+//! | `GAME_OP_AI_INFLUENCE_STAMP` (148) | `0` | `AI_INFLUENCE_LAYER_*` (`0` = danger, `1` = threat, `2` = ally) | `pos` = center, `scalar` = radius m, `arg0` = strength `f32::to_bits` |
 
 use crate::game::WorldConfig;
 use bytemuck::{Pod, Zeroable};
@@ -98,6 +100,18 @@ pub const AI_TACTICAL_QUERY_FLANK: u16 = 2;
 pub const AI_TACTICAL_QUERY_RETREAT: u16 = 3;
 pub const AI_TACTICAL_QUERY_AMBUSH: u16 = 4;
 
+// Tactical agent roles (`HotAgentArrays::goal_role` bits `5..=7`).
+pub const AI_ROLE_AUTO: u8 = 0;
+pub const AI_ROLE_VANGUARD: u8 = 1;
+pub const AI_ROLE_FLANKER: u8 = 2;
+pub const AI_ROLE_SUPPRESSOR: u8 = 3;
+pub const AI_ROLE_SCOUT: u8 = 4;
+pub const AI_ROLE_GUARD: u8 = 5;
+/// Number of defined tactical roles (`6`; `6..=7` behave as `AI_ROLE_AUTO`).
+pub const AI_ROLE_COUNT: u8 = 6;
+/// Sentinel indicating no explicit `NavTileCache` goal ID (`0..30` valid, `31` = none).
+pub const AI_NO_TILED_GOAL: u8 = 31;
+
 // Archetype definition fields (`GAME_OP_AI_DEF_SET` `arg0`).
 pub const AI_DEF_FIELD_BRAIN_KIND: u32 = 0;
 pub const AI_DEF_FIELD_MOVE_SPEED: u32 = 1;
@@ -109,8 +123,13 @@ pub const AI_DEF_FIELD_ATTACK_COOLDOWN_TICKS: u32 = 6;
 pub const AI_DEF_FIELD_MAX_HP: u32 = 7;
 pub const AI_DEF_FIELD_PREFERRED_RANGE: u32 = 8;
 pub const AI_DEF_FIELD_FLAGS: u32 = 9;
-/// Number of archetype definition fields (`10`).
-pub const AI_DEF_FIELD_COUNT: u32 = 10;
+pub const AI_DEF_FIELD_ATTACK_TOKEN_COST: u32 = 10;
+pub const AI_DEF_FIELD_STRAFE_WEIGHT: u32 = 11;
+pub const AI_DEF_FIELD_SEPARATION_RADIUS: u32 = 12;
+pub const AI_DEF_FIELD_TACTICAL_COOLDOWN_TICKS: u32 = 13;
+pub const AI_DEF_FIELD_FORGET_TTL_TICKS: u32 = 14;
+/// Number of archetype definition fields (`15`).
+pub const AI_DEF_FIELD_COUNT: u32 = 15;
 
 // `AiBudgetConfig` 32-bit word indices targeted by `GAME_OP_AI_CONFIGURE` (`aux16`).
 pub const AI_BUDGET_WORD_QUALITY_TIER: u16 = 0;
@@ -164,6 +183,52 @@ pub const fn unpack_ai_agent_word(word: u32) -> (u8, u8, u8, u8) {
         ((word >> AI_AGENT_WORD_FACTION_SHIFT) & 0x3F) as u8,
         (word >> AI_AGENT_WORD_LOD_SHIFT) as u8,
         (word >> AI_AGENT_WORD_FLAGS_SHIFT) as u8,
+    )
+}
+
+// `AI_AGENT_SET` optional `arg1` / `AI_TUNE_AGENT` `arg0` extended packing:
+// tiledGoalPlus1 (0..6) | role << 6 (6..9) | btTreeId << 9 (9..12) | personalityBias << 12 (12..16) | navSlotPlus1 << 16 (16..19).
+pub const AI_AGENT_EXT_TILED_GOAL_SHIFT: u32 = 0;
+pub const AI_AGENT_EXT_ROLE_SHIFT: u32 = 6;
+pub const AI_AGENT_EXT_BT_TREE_SHIFT: u32 = 9;
+pub const AI_AGENT_EXT_BIAS_SHIFT: u32 = 12;
+pub const AI_AGENT_EXT_NAV_SLOT_SHIFT: u32 = 16;
+
+// `GAME_OP_AI_TUNE_AGENT` `aux16` update mask bits (`0` = apply non-zero fields automatically).
+pub const AI_TUNE_FLAG_TILED_GOAL: u16 = 1 << 0;
+pub const AI_TUNE_FLAG_ROLE: u16 = 1 << 1;
+pub const AI_TUNE_FLAG_BT_TREE: u16 = 1 << 2;
+pub const AI_TUNE_FLAG_NAV_SLOT: u16 = 1 << 3;
+pub const AI_TUNE_FLAG_PERSONALITY: u16 = 1 << 4;
+pub const AI_TUNE_FLAG_ORCA_HORIZON: u16 = 1 << 5;
+
+// `GAME_OP_AI_INFLUENCE_STAMP` `aux16` layer discriminants.
+pub const AI_INFLUENCE_LAYER_DANGER: u16 = 0;
+pub const AI_INFLUENCE_LAYER_THREAT: u16 = 1;
+pub const AI_INFLUENCE_LAYER_ALLY: u16 = 2;
+
+/// Packs the optional `GAME_OP_AI_AGENT_SET` `arg1` extended word (`0` = auto-seeded backward compatible).
+#[inline]
+pub const fn pack_ai_agent_ext_word(
+    tiled_goal_plus_1: u8,
+    role: u8,
+    bt_tree_id: u8,
+    personality_bias: u8,
+) -> u32 {
+    (((tiled_goal_plus_1 as u32) & 0x3F) << AI_AGENT_EXT_TILED_GOAL_SHIFT)
+        | (((role as u32) & 0x07) << AI_AGENT_EXT_ROLE_SHIFT)
+        | (((bt_tree_id as u32) & 0x07) << AI_AGENT_EXT_BT_TREE_SHIFT)
+        | (((personality_bias as u32) & 0x0F) << AI_AGENT_EXT_BIAS_SHIFT)
+}
+
+/// Unpacks `(tiled_goal_plus_1, role, bt_tree_id, personality_bias)` from `arg1`.
+#[inline]
+pub const fn unpack_ai_agent_ext_word(word: u32) -> (u8, u8, u8, u8) {
+    (
+        ((word >> AI_AGENT_EXT_TILED_GOAL_SHIFT) & 0x3F) as u8,
+        ((word >> AI_AGENT_EXT_ROLE_SHIFT) & 0x07) as u8,
+        ((word >> AI_AGENT_EXT_BT_TREE_SHIFT) & 0x07) as u8,
+        ((word >> AI_AGENT_EXT_BIAS_SHIFT) & 0x0F) as u8,
     )
 }
 

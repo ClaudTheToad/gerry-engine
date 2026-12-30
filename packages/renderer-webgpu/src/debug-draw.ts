@@ -247,6 +247,38 @@ export class DebugDrawOverlay {
     return true;
   }
 
+  private pushCircleXy(
+    cx: number,
+    cy: number,
+    cz: number,
+    radius: number,
+    r: number,
+    g: number,
+    b: number,
+  ): boolean {
+    if (this.vertexCursor + CIRCLE_SEGMENTS * 2 > this.maxVertices) {
+      return false;
+    }
+    for (let i = 0; i < CIRCLE_SEGMENTS; i++) {
+      const c0 = CIRCLE_COS[i]!;
+      const s0 = CIRCLE_SIN[i]!;
+      const c1 = CIRCLE_COS[i + 1]!;
+      const s1 = CIRCLE_SIN[i + 1]!;
+      this.pushSegment(
+        cx + c0 * radius,
+        cy + s0 * radius,
+        cz,
+        cx + c1 * radius,
+        cy + s1 * radius,
+        cz,
+        r,
+        g,
+        b,
+      );
+    }
+    return true;
+  }
+
   private pushSphere(
     cx: number,
     cy: number,
@@ -284,6 +316,7 @@ export class DebugDrawOverlay {
     r: number,
     g: number,
     b: number,
+    is2d = false,
   ): boolean {
     if (this.vertexCursor + 6 > this.maxVertices) {
       return false;
@@ -300,19 +333,38 @@ export class DebugDrawOverlay {
       const uz = dz * invLen;
       const headLen = Math.min(len * 0.35, 0.4);
       const wing = headLen * 0.5;
-      // Perpendicular vector orthogonal to shaft (fallback to X axis if vertical)
-      let px = -uz;
-      let py = 0;
-      let pz = ux;
-      const pLenSq = px * px + pz * pz;
-      if (pLenSq < 1e-4) {
-        px = 1;
-        py = 0;
+      // Perpendicular vector orthogonal to shaft (XY plane for 2D, XZ plane for 3D)
+      let px: number;
+      let py: number;
+      let pz: number;
+      if (is2d) {
+        px = -uy;
+        py = ux;
         pz = 0;
+        const pLenSq = px * px + py * py;
+        if (pLenSq < 1e-4) {
+          px = 0;
+          py = 1;
+          pz = 0;
+        } else {
+          const pInv = 1 / Math.sqrt(pLenSq);
+          px *= pInv;
+          py *= pInv;
+        }
       } else {
-        const pInv = 1 / Math.sqrt(pLenSq);
-        px *= pInv;
-        pz *= pInv;
+        px = -uz;
+        py = 0;
+        pz = ux;
+        const pLenSq = px * px + pz * pz;
+        if (pLenSq < 1e-4) {
+          px = 1;
+          py = 0;
+          pz = 0;
+        } else {
+          const pInv = 1 / Math.sqrt(pLenSq);
+          px *= pInv;
+          pz *= pInv;
+        }
       }
       const baseX = bx - ux * headLen;
       const baseY = by - uy * headLen;
@@ -370,6 +422,7 @@ export class DebugDrawOverlay {
     wasmMemory: WebAssembly.Memory,
     debugDrawByteOffset: number,
     categoryMaskOverride?: number,
+    dim: 2 | 3 = 3,
   ): Readonly<DebugDrawSyncStats> {
     const rawBuf = wasmMemory.buffer;
     if (debugDrawByteOffset + DEBUG_DRAW_BUFFER_HEADER_BYTES > rawBuf.byteLength) {
@@ -429,6 +482,7 @@ export class DebugDrawOverlay {
       throw new RangeError('DebugDrawBuffer primitives exceed Wasm memory bounds');
     }
 
+    const is2d = dim === 2;
     const activeMask = (categoryMaskOverride ?? this.categoryMask) >>> 0;
     this.vertexCursor = 0;
     let renderedPrimitives = 0;
@@ -476,13 +530,15 @@ export class DebugDrawOverlay {
             ok = this.pushAabb(p0x, p0y, p0z, p1x, p1y, p1z, r, g, b);
             break;
           case DebugPrimitiveKind.Arrow:
-            ok = this.pushArrow(p0x, p0y, p0z, p1x, p1y, p1z, r, g, b);
+            ok = this.pushArrow(p0x, p0y, p0z, p1x, p1y, p1z, r, g, b, is2d);
             break;
           case DebugPrimitiveKind.Point:
             ok = this.pushPoint(p0x, p0y, p0z, p1x, r, g, b);
             break;
           case DebugPrimitiveKind.Circle:
-            ok = this.pushCircleXz(p0x, p0y, p0z, Math.max(0.01, p1x), r, g, b);
+            ok = is2d
+              ? this.pushCircleXy(p0x, p0y, p0z, Math.max(0.01, p1x), r, g, b)
+              : this.pushCircleXz(p0x, p0y, p0z, Math.max(0.01, p1x), r, g, b);
             break;
           default:
             continue;

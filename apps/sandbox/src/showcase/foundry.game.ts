@@ -13,6 +13,7 @@ import {
   NONE_ENTITY,
   defineGame,
   type ActionId,
+  type AiRole,
   type CharacterState,
   type Entity,
   type RayHit,
@@ -23,11 +24,12 @@ import {
 import { FOUNDRY_MANIFEST } from './foundry.manifest';
 
 const MAX_WAYPOINTS = 4;
-const DOOR_SLIDE_DISTANCE_M = 2.45;
+const DOOR_SLIDE_DISTANCE_M = 2.65;
 const DOOR_SPEED_PER_SEC = 1.6;
 const TOUR_TRANSITION_S = 1.4;
 const DEFAULT_TOUR_DWELL_S = 14.0;
-const TOKEN_CYCLE: readonly number[] = [3, 5, 8, 1, 2];
+const TOKEN_CYCLE: readonly number[] = [3, 4, 5, 6, 7, 8, 1, 2];
+const DRONE_ROLES: readonly AiRole[] = ['vanguard', 'flanker', 'suppressor', 'scout', 'guard'];
 
 const ACTION_ABILITY1 = InputAction.Ability1 as ActionId;
 const ACTION_ABILITY2 = InputAction.Ability2 as ActionId;
@@ -47,7 +49,123 @@ function hash01(idx: number, seed: number): number {
   x ^= x >>> 15;
   x = Math.imul(x, 0x846ca68b) >>> 0;
   x ^= x >>> 16;
-  return x / 4294967296;
+  return (x >>> 0) / 4294967296;
+}
+
+const FOUNDRY_PILLARS: ReadonlyArray<readonly [number, number]> = [
+  [-11.5, 8.0],
+  [11.5, 8.0],
+  [-11.5, -4.0],
+  [11.5, -4.0],
+  [-11.5, -15.0],
+  [11.5, -15.0],
+  [-25.5, 4.0],
+  [25.5, 4.0],
+];
+
+const FOUNDRY_BAY_FALLBACKS: ReadonlyArray<ReadonlyArray<readonly [number, number]>> = [
+  [
+    [-15.5, 9.5],
+    [-15.5, -1.5],
+    [-23.5, -8.5],
+    [-15.5, -18.5],
+  ],
+  [
+    [15.5, 9.5],
+    [15.5, -1.5],
+    [23.5, -8.5],
+    [15.5, -18.5],
+  ],
+  [
+    [-15.5, -21.5],
+    [-8.5, -21.5],
+    [-23.5, -21.5],
+    [-15.5, -14.5],
+  ],
+  [
+    [15.5, -21.5],
+    [8.5, -21.5],
+    [23.5, -21.5],
+    [15.5, -14.5],
+  ],
+];
+
+function isValidFoundryDroneSpawn(x: number, z: number): boolean {
+  // Hall interior excluding perimeter walls + pilasters (`X in [-28.2, 28.2], Z in [-28.2, 16.0]`)
+  if (x < -28.2 || x > 28.2 || z < -28.2 || z > 16.0) return false;
+  // Central foreground prospect aisle (keeps SECTOR 01, oil puddle, hazard strip, secBot & Dais step readable)
+  if (Math.abs(x) < 6.5 && z > -8.0 && z < 16.0) return false;
+  // Dais_Center + Teleporter_Pad
+  if (x >= -6.8 && x <= 6.8 && z >= -10.8 && z <= 2.8) return false;
+  // Arch_Dais_Step_S
+  if (x >= -3.8 && x <= 3.8 && z >= 1.5 && z <= 4.4) return false;
+  // All 8 Hall Pillars (`1.45 m` plinth + `0.45 m` NavGrid inflate + cell snap clearance)
+  for (let p = 0; p < FOUNDRY_PILLARS.length; p++) {
+    const [px, pz] = FOUNDRY_PILLARS[p]!;
+    if (Math.abs(x - px) < 2.35 && Math.abs(z - pz) < 2.35) return false;
+  }
+  // Catwalk Ramp ground hulls (`y <= 2.2`) & support columns
+  const absX = Math.abs(x);
+  if (absX >= 17.3 && absX <= 22.7 && z >= 1.8 && z <= 8.8) return false;
+  if (
+    absX >= 17.2 &&
+    absX <= 22.8 &&
+    ((z >= -20.6 && z <= -18.4) || (z >= -12.6 && z <= -10.4) || (z >= -4.3 && z <= -2.1))
+  ) {
+    return false;
+  }
+  // Prop_Airlock_Generator (guarded even outside airlock bounds)
+  if (x >= -4.8 && x <= -2.4 && z >= 22.8 && z <= 25.2) return false;
+  // secBot (`[-1.0, 0.0, 7.6]`, `3.33x3.18 m`) & Kinetic Rig / sleeping barrel stack zone
+  if (x >= -2.9 && x <= 0.9 && z >= 5.7 && z <= 9.5) return false;
+  if (x >= -8.6 && x <= -1.9 && z >= 3.8 && z <= 7.8) return false;
+  return true;
+}
+
+function sampleValidFoundrySpawn(idx: number, seed: number): [number, number] {
+  // Vanguard Squad Commanders (0..3) lead outer wing bays (clear catwalk rail + +/-12m pillars + center aisle)
+  if (idx < 4) {
+    const west = (idx & 1) === 0;
+    const minX = west ? -18.5 : 15.8;
+    const spanX = 2.7;
+    for (let attempt = 0; attempt < 24; attempt++) {
+      const hBase = idx + attempt * 104_729;
+      const x = minX + hash01(hBase, seed) * spanX;
+      const z = 7.0 + hash01(hBase + 17_389, seed) * 4.8;
+      if (isValidFoundryDroneSpawn(x, z)) {
+        return [x, z];
+      }
+    }
+    const cx = west ? -17.0 : 17.0;
+    if (isValidFoundryDroneSpawn(cx, 9.2)) return [cx, 9.2];
+  }
+
+  // Distribute remaining swarm evenly across 4 wing/perimeter staging bays (0=West, 1=East, 2=NW Reactor, 3=NE Reactor)
+  const bay = idx & 3;
+  const minX = bay === 0 ? -27.5 : bay === 1 ? 7.8 : bay === 2 ? -27.5 : 4.5;
+  const maxX = bay === 0 ? -7.8 : bay === 1 ? 27.5 : bay === 2 ? -4.5 : 27.5;
+  const minZ = bay < 2 ? -24.0 : -27.5;
+  const maxZ = bay < 2 ? 13.0 : -12.0;
+  const spanX = maxX - minX;
+  const spanZ = maxZ - minZ;
+
+  for (let attempt = 0; attempt < 24; attempt++) {
+    const hBase = idx + attempt * 104_729;
+    const u = hash01(hBase, seed);
+    const v = hash01(hBase + 17_389, seed);
+    const x = minX + u * spanX;
+    const z = minZ + v * spanZ;
+    if (isValidFoundryDroneSpawn(x, z)) {
+      return [x, z];
+    }
+  }
+  const bayFallbacks = FOUNDRY_BAY_FALLBACKS[bay]!;
+  const lane = bayFallbacks[(idx >> 2) % bayFallbacks.length]!;
+  const jx = (hash01(idx + 50_021, seed) - 0.5) * 1.2;
+  const jz = (hash01(idx + 99_991, seed) - 0.5) * 1.2;
+  const fx = lane[0] + jx;
+  const fz = lane[1] + jz;
+  return isValidFoundryDroneSpawn(fx, fz) ? [fx, fz] : [lane[0], lane[1]];
 }
 
 function computeLookAtQuatInto(
@@ -343,7 +461,40 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
   let surgeLights: SceneDynamicLightSpec[] = [];
   let activeDecals: SceneProjectedDecalSpec[] = [];
 
+  let droneClipState = new Uint8Array(0);
+  let droneRates = new Float32Array(0);
+  let dronePhaseOffsets = new Float32Array(0);
+  let droneLastX = new Float32Array(0);
+  let droneLastZ = new Float32Array(0);
+  const droneIndexByHandle = new Map<number, number>();
+  const agentStateByHandle = new Map<number, number>();
+
   let playerEntity: Entity = NONE_ENTITY;
+  let busterEntity: Entity = NONE_ENTITY;
+  let secBotEntity: Entity = NONE_ENTITY;
+  let turretWEntity: Entity = NONE_ENTITY;
+  let turretEEntity: Entity = NONE_ENTITY;
+  let busterCombatAnim = false;
+  let secBotCombatAnim = false;
+  let turretWCombatAnim = false;
+  let turretECombatAnim = false;
+  let busterCombatUntilS = -1;
+  let secBotCombatUntilS = -1;
+  let turretWCombatUntilS = -1;
+  let turretECombatUntilS = -1;
+  let desiredHeroCombatBits = 0;
+  let appliedHeroCombatBits = 0;
+  const pendingDroneClipQueue = new Int32Array(256);
+  let pendingDroneClipCount = 0;
+  let hasPendingCollisionFx = false;
+  let pendingColX = 0;
+  let pendingColY = 0;
+  let pendingColZ = 0;
+  let pendingColDanger = 0;
+  let pendingColGain = 0;
+  let pendingColPitch = 1;
+  let busterState = 0;
+
   let craneTrolley: Entity = NONE_ENTITY;
   let craneJointSlot = -1;
   let turretBase: Entity = NONE_ENTITY;
@@ -356,6 +507,7 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
 
   let tourActive = true;
   let doorOpen = false;
+  let flankSweepPhase = 0;
   let doorProgress = 0;
   let lastDoorSlide = -1;
   let shockwaveCount = 0;
@@ -386,10 +538,12 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
   let footstepTimerS = 0;
   let lastCollisionAudioS = -1;
   let stressQueueRemaining = 0;
-  let vatTargetBlend = 0;
-  let vatCurrentBlend = 0;
-  let vatDirtyRemaining = 0;
-  let vatUpdateCursor = 0;
+  let vatWalkSweepCursor = 0;
+  let vatWalkingCount = 0;
+  let aiStateMask = 1;
+  let aiCombatActive = 0;
+  let aiStateTransitions = 0;
+  let tickVatClipBudget = 0;
 
   let fpsYaw = 0;
   let fpsPitch = -0.05;
@@ -498,6 +652,47 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
     g.ui.state.activeDecalsCount = activeDecals.length;
     g.ui.state.dopplerActive = dopplerActive ? 1 : 0;
     g.ui.state.richAiCount = richAiCount;
+    g.ui.state.aiStateMask = aiStateMask;
+    g.ui.state.aiCombatActive = aiCombatActive;
+    g.ui.state.aiVatWalkingCount = vatWalkingCount;
+    g.ui.state.aiDistinctRolesCount = DRONE_ROLES.length;
+  };
+
+  const syncFoundryNavGoals = (isOpen: boolean, sweepPhase = flankSweepPhase): void => {
+    // All 4 NavFieldSolver slots (goal coordinates verified passable on Foundry NavGrid)
+    // Slot 0 (Vanguard Breachers, 25%): North Airlock threshold when open, North Dais perimeter when closed
+    const eastFlankZ = ((sweepPhase ^ (isOpen ? 1 : 0)) & 1) === 0 ? 6.0 : -18.0;
+    const westFlankZ = ((sweepPhase ^ (isOpen ? 0 : 1)) & 1) === 0 ? 6.0 : -18.0;
+    g.ai.nav.setGoal(0, 0.0, isOpen ? 14.0 : -13.0, 0);
+    g.ai.nav.setGoal(1, 15.5, eastFlankZ, 0);
+    g.ai.nav.setGoal(2, -15.5, westFlankZ, 0);
+    g.ai.nav.setGoal(3, -11.0, -21.0, 1);
+    g.ai.nav.addGoal(3, 11.0, -21.0);
+    // 6 distinct NavTileCache tactical rally goals
+    g.ai.nav.setTiledGoal(0, 0.0, isOpen ? 14.0 : -13.0);
+    g.ai.nav.setTiledGoal(1, 15.5, eastFlankZ);
+    g.ai.nav.setTiledGoal(2, -15.5, westFlankZ);
+    g.ai.nav.setTiledGoal(3, -11.0, -21.0);
+    g.ai.nav.setTiledGoal(4, 11.0, -21.0);
+    g.ai.nav.setTiledGoal(5, 0.0, -13.0);
+  };
+
+  const setDroneVatClip = (idx: number, walking: boolean): boolean => {
+    const nextState = walking ? 1 : 0;
+    if (droneClipState[idx] === nextState) return false;
+    droneClipState[idx] = nextState;
+    vatWalkingCount += walking ? 1 : -1;
+    const rate = droneRates[idx] ?? 1.0;
+    const phase = ((dronePhaseOffsets[idx] ?? 0.0) + elapsedS * rate) % 1.0;
+    g.world.setAnimClip(droneEntities[idx]!, {
+      clipA: nextState,
+      clipB: nextState,
+      rate,
+      phase,
+      variation: idx * 0.017,
+      loop: true,
+    });
+    return true;
   };
 
   const updateReverbZoneFromContext = (): void => {
@@ -526,10 +721,7 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
     doorOpen = !doorOpen;
     g.scene.setGroup('vault_door', !doorOpen, doorOpen ? 0 : 1);
     updateReverbZoneFromContext();
-    g.ai.nav.setGoal(0, 0.0, doorOpen ? 24.0 : -4.0, 0);
-    g.ai.nav.setTiledGoal(0, 0.0, doorOpen ? 24.0 : -4.0);
-    vatTargetBlend = doorOpen || lightSurgeActive ? 1.0 : 0.0;
-    vatDirtyRemaining = droneEntities.length;
+    syncFoundryNavGoals(doorOpen);
     g.audio.play3d(
       soundOr('vault_hydraulic', g.audio.builtin.explosion),
       0.0,
@@ -549,7 +741,9 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
     const ox = 0.0;
     const oy = 0.4;
     const oz = 4.0;
-    const hitCount = g.world.overlapSphere(ox, oy, oz, 22.0, overlapHits, 64);
+    const hitCount = g.world.overlapSphere(ox, oy, oz, 22.0, overlapHits, 64, {
+      groups: { membership: 0x0001, filter: 0x7fff },
+    });
 
     for (let i = 0; i < hitCount; i++) {
       const hit = overlapHits[i]!;
@@ -572,6 +766,7 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
     }
 
     g.ai.noise.emit(0.0, 1.5, 2.0, 32.0, { faction: 0, kind: 1 });
+    g.ai.influence.stampDanger(ox, 1.0, oz, 16.0, 18.0);
     for (let i = 0; i < eliteDrones.length; i++) {
       const d = eliteDrones[i]!;
       if (i % 2 === 0) g.ai.tactical.cover(d, 0.0, 1.5, 2.0, 18.0);
@@ -614,8 +809,6 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
   const toggleLightSurge = (): void => {
     lightSurgeActive = !lightSurgeActive;
     g.scene.setLights(lightSurgeActive ? surgeLights : baseLights);
-    vatTargetBlend = doorOpen || lightSurgeActive ? 1.0 : 0.0;
-    vatDirtyRemaining = droneEntities.length;
   };
 
   const cycleMixPreset = (): void => {
@@ -680,6 +873,7 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
       rayHitOut,
       {
         flags: PQ_FLAG_SOLID,
+        groups: { membership: 0x0001, filter: 0x7fff },
         exclude: playerEntity,
       },
     );
@@ -709,6 +903,7 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
     const hy = oy + cam.fy * dist;
     const hz = oz + cam.fz * dist;
     g.ai.noise.emit(hx, hy, hz, 28.0, { faction: 0, kind: 1 });
+    g.ai.influence.stampDanger(hx, hy, hz, 8.0, 14.0);
     g.audio.play3d(g.audio.builtin.rifleShot, ox, oy, oz, {
       bus: 'combat',
       gain: 0.72,
@@ -740,6 +935,7 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
         g.world.setBodyConfig(b, { wake: true });
       }
       g.ai.noise.emit(-5.2, 1.5, 4.8, 30.0, { faction: 0, kind: 1 });
+      g.ai.influence.stampDanger(-5.2, 1.5, 4.8, 10.0, 14.0);
     }
   };
 
@@ -767,7 +963,7 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
       turretEjected = false;
       g.world.setBodyConfig(turretBarrel, {
         kinematic: 'position',
-        collisionGroups: { membership: 0, filter: 0 },
+        collisionGroups: { membership: 0x8000, filter: 0 },
       });
       g.world.setParent(turretBarrel, turretPitch, { inheritRotation: true });
       g.world.setLocalPose(turretBarrel, {
@@ -794,7 +990,11 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
       cam.fz,
       36.0,
       rayHitOut,
-      { flags: PQ_FLAG_SOLID, exclude: playerEntity },
+      {
+        flags: PQ_FLAG_SOLID,
+        groups: { membership: 0x0001, filter: 0x7fff },
+        exclude: playerEntity,
+      },
     );
     const sx = hit ? rayHitOut.px ?? cam.x + cam.fx * 4.0 : cam.x + cam.fx * 4.0;
     const sz = hit ? rayHitOut.pz ?? cam.z + cam.fz * 4.0 : cam.z + cam.fz * 4.0;
@@ -821,6 +1021,109 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
     tokenCycleIdx = (tokenCycleIdx + 1) % TOKEN_CYCLE.length;
     attackTokens = TOKEN_CYCLE[tokenCycleIdx]!;
     g.ai.budget.setLimits({ attackTokens });
+  };
+
+  const setHeroCombatDesired = (hero: number, combat: boolean): void => {
+    if (hero === busterEntity) {
+      busterCombatUntilS = combat ? elapsedS + 2.4 : -1;
+      if (combat) desiredHeroCombatBits |= 1;
+      else desiredHeroCombatBits &= ~1;
+      return;
+    }
+    if (hero === secBotEntity) {
+      secBotCombatUntilS = combat ? elapsedS + 2.4 : -1;
+      if (combat) desiredHeroCombatBits |= 2;
+      else desiredHeroCombatBits &= ~2;
+      return;
+    }
+    if (hero === turretWEntity) {
+      turretWCombatUntilS = combat ? elapsedS + 2.4 : -1;
+      if (combat) desiredHeroCombatBits |= 4;
+      else desiredHeroCombatBits &= ~4;
+      return;
+    }
+    if (hero === turretEEntity) {
+      turretECombatUntilS = combat ? elapsedS + 2.4 : -1;
+      if (combat) desiredHeroCombatBits |= 8;
+      else desiredHeroCombatBits &= ~8;
+    }
+  };
+
+  const applyHeroCombatClip = (hero: Entity, slotBit: number, combat: boolean): void => {
+    if (slotBit === 1) {
+      busterCombatAnim = combat;
+      g.world.setAnimClip(
+        hero,
+        combat
+          ? {
+              clipA: 1,
+              clipB: 1,
+              blend: 0.0,
+              rate: 1.4,
+              loop: true,
+              hero: true,
+              archetype: 0,
+            }
+          : {
+              clipA: 0,
+              clipB: 1,
+              blend: 0.15,
+              rate: 0.9,
+              loop: true,
+              hero: true,
+              archetype: 0,
+            },
+      );
+    } else if (slotBit === 2) {
+      secBotCombatAnim = combat;
+      g.world.setAnimClip(
+        hero,
+        combat
+          ? {
+              clipA: 2,
+              clipB: 2,
+              blend: 0.0,
+              rate: 1.65,
+              loop: true,
+              hero: true,
+              archetype: 1,
+            }
+          : {
+              clipA: 2,
+              clipB: 0,
+              blend: 0.35,
+              rate: 0.85,
+              loop: true,
+              hero: true,
+              archetype: 1,
+            },
+      );
+    } else if (slotBit === 4 || slotBit === 8) {
+      if (slotBit === 4) turretWCombatAnim = combat;
+      else turretECombatAnim = combat;
+      g.world.setAnimClip(
+        hero,
+        combat
+          ? {
+              clipA: 3,
+              clipB: 3,
+              blend: 0.0,
+              rate: 1.8,
+              loop: true,
+              hero: true,
+              archetype: 2,
+            }
+          : {
+              clipA: 3,
+              clipB: 0,
+              blend: 0.45,
+              rate: 0.7,
+              loop: true,
+              hero: true,
+              archetype: 2,
+            },
+      );
+    }
   };
 
   g.behavior('foundry-breach', {
@@ -869,43 +1172,75 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
         }
       }
 
-      // Configure hostile factions & multi-brain AI archetypes
+      // Configure hostile factions & distinct AI archetypes (0=AssaultSwarm, 1=FlankerDrone, 2=ReconScout, 3=CatwalkSentry)
       g.ai.factions.hostile(0, 1, true);
       g.ai.defs.configure(0, {
         brainKind: AiBrainKind.CrowdFsm,
-        moveSpeed: 3.6,
-        sightRange: 26.0,
+        moveSpeed: 3.8,
+        sightRange: 28.0,
         sightFovCos: -0.2,
-        hearingRange: 30.0,
-        attackRange: 2.4,
-        attackCooldownTicks: 45,
+        hearingRange: 32.0,
+        attackRange: 2.6,
+        attackCooldownTicks: 42,
         maxHp: 100.0,
-        preferredRange: 2.0,
+        preferredRange: 1.8,
         flags: 0x1f,
+        attackTokenCost: 1,
+        strafeWeight: 0.2,
+        separationRadius: 1.25,
+        tacticalCooldownTicks: 48,
+        forgetTtlTicks: 240,
       });
       g.ai.defs.configure(1, {
         brainKind: AiBrainKind.Utility,
-        moveSpeed: 4.4,
+        moveSpeed: 4.5,
         sightRange: 34.0,
         sightFovCos: -0.35,
-        hearingRange: 32.0,
+        hearingRange: 34.0,
         attackRange: 14.0,
-        attackCooldownTicks: 42,
+        attackCooldownTicks: 38,
         maxHp: 140.0,
-        preferredRange: 9.0,
+        preferredRange: 8.5,
         flags: 0x1f,
+        attackTokenCost: 1,
+        strafeWeight: 0.85,
+        separationRadius: 1.45,
+        tacticalCooldownTicks: 30,
+        forgetTtlTicks: 360,
       });
       g.ai.defs.configure(2, {
         brainKind: AiBrainKind.BehaviorTree,
-        moveSpeed: 4.0,
-        sightRange: 36.0,
-        sightFovCos: -0.4,
+        moveSpeed: 4.2,
+        sightRange: 38.0,
+        sightFovCos: -0.45,
         hearingRange: 36.0,
         attackRange: 12.0,
-        attackCooldownTicks: 38,
-        maxHp: 220.0,
+        attackCooldownTicks: 36,
+        maxHp: 210.0,
         preferredRange: 7.5,
         flags: 0x1f,
+        attackTokenCost: 2,
+        strafeWeight: 0.5,
+        separationRadius: 1.35,
+        tacticalCooldownTicks: 36,
+        forgetTtlTicks: 420,
+      });
+      g.ai.defs.configure(3, {
+        brainKind: AiBrainKind.BehaviorTree,
+        moveSpeed: 0.0,
+        sightRange: 48.0,
+        sightFovCos: -0.9,
+        hearingRange: 38.0,
+        attackRange: 34.0,
+        attackCooldownTicks: 34,
+        maxHp: 320.0,
+        preferredRange: 2.0,
+        flags: 0x18,
+        attackTokenCost: 1,
+        strafeWeight: 0.0,
+        separationRadius: 1.4,
+        tacticalCooldownTicks: 40,
+        forgetTtlTicks: 480,
       });
 
       // 4 Hero animated characters (`foundry-heroes.glb`)
@@ -914,103 +1249,168 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
         AI_AGENT_FLAG_NAV |
         AI_AGENT_FLAG_USES_ATTACK_TOKENS |
         AI_AGENT_FLAG_ALERTS_SQUAD;
+      const sentryFlags =
+        AI_AGENT_FLAG_TARGETABLE |
+        AI_AGENT_FLAG_USES_ATTACK_TOKENS |
+        AI_AGENT_FLAG_ALERTS_SQUAD;
 
-      const buster = g.world.spawnVatEntity({
+      busterEntity = g.world.spawnVatEntity({
         x: 0.0,
         y: 5.82,
         z: -4.4,
         scale: 1.0,
         cohortBucket: 8,
       });
-      g.world.setAnimClip(buster, { clipA: 0, loop: true, hero: true, archetype: 0 });
-      g.ai.agents.set(buster, {
+      g.world.setAnimClip(busterEntity, {
+        clipA: 0,
+        clipB: 1,
+        blend: 0.15,
+        rate: 0.9,
+        loop: true,
+        hero: true,
+        archetype: 0,
+      });
+      g.ai.agents.set(busterEntity, {
         archetype: 2,
         brain: AiBrainKind.BehaviorTree,
         faction: 0,
         lod: AiLodTier.Full,
-        flags: richFlags,
+        flags: sentryFlags,
         homeX: 0.0,
         homeY: 5.82,
         homeZ: -4.4,
+        leashRadiusM: 6.5,
+        role: 'guard',
+        btTreeId: 0,
+        personalityBias: 3,
       });
-      g.ai.targets.mark(buster, 0, true, 1.0);
+      g.ai.targets.mark(busterEntity, 0, true, 1.0);
 
-      const secBot = g.world.spawnVatEntity({
-        x: -3.8,
+      secBotEntity = g.world.spawnVatEntity({
+        x: -1.0,
         y: 0.0,
-        z: 5.6,
+        z: 7.6,
         scale: 1.0,
         cohortBucket: 8,
       });
-      g.world.setAnimClip(secBot, { clipA: 2, loop: true, hero: true, archetype: 1 });
-      g.ai.agents.set(secBot, {
+      g.world.setAnimClip(secBotEntity, {
+        clipA: 2,
+        clipB: 0,
+        blend: 0.35,
+        rate: 0.85,
+        loop: true,
+        hero: true,
+        archetype: 1,
+      });
+      g.ai.agents.set(secBotEntity, {
         archetype: 1,
         brain: AiBrainKind.Utility,
         faction: 0,
         lod: AiLodTier.Full,
         flags: richFlags,
-        homeX: -3.8,
+        homeX: -1.0,
         homeY: 0.0,
-        homeZ: 5.6,
+        homeZ: 7.6,
+        leashRadiusM: 12.0,
+        navSlot: 0,
+        role: 'guard',
+        personalityBias: 6,
       });
 
-      const turretW = g.world.spawnVatEntity({
+      const turretWYawInit = Math.atan2(-13.5, -18.0);
+      turretWEntity = g.world.spawnVatEntity({
         x: -13.5,
         y: 5.025,
         z: -20.0,
+        qy: Math.sin(turretWYawInit * 0.5),
+        qw: Math.cos(turretWYawInit * 0.5),
         scale: 1.0,
         cohortBucket: 8,
       });
-      g.world.setAnimClip(turretW, { clipA: 3, loop: true, hero: true, archetype: 2 });
-      g.ai.agents.set(turretW, {
+      g.world.setAnimClip(turretWEntity, {
+        clipA: 3,
+        clipB: 0,
+        blend: 0.45,
+        rate: 0.7,
+        loop: true,
+        hero: true,
         archetype: 2,
+      });
+      g.ai.agents.set(turretWEntity, {
+        archetype: 3,
         brain: AiBrainKind.BehaviorTree,
         faction: 0,
         lod: AiLodTier.Full,
-        flags: richFlags,
+        flags: sentryFlags,
         homeX: -13.5,
         homeY: 5.025,
         homeZ: -20.0,
+        role: 'guard',
+        btTreeId: 2,
+        personalityBias: 8,
       });
 
-      const turretYawInit = Math.PI * 0.25;
-      const turretE = g.world.spawnVatEntity({
+      const turretEYawInit = Math.atan2(13.5, -18.0);
+      turretEEntity = g.world.spawnVatEntity({
         x: 13.5,
         y: 5.025,
         z: -20.0,
-        qy: Math.sin(turretYawInit * 0.5),
-        qw: Math.cos(turretYawInit * 0.5),
+        qy: Math.sin(turretEYawInit * 0.5),
+        qw: Math.cos(turretEYawInit * 0.5),
         scale: 1.0,
         cohortBucket: 8,
       });
-      g.world.setAnimClip(turretE, { clipA: 3, loop: true, hero: true, archetype: 2 });
-      g.ai.agents.set(turretE, {
+      g.world.setAnimClip(turretEEntity, {
+        clipA: 3,
+        clipB: 0,
+        blend: 0.45,
+        rate: 0.7,
+        loop: true,
+        hero: true,
         archetype: 2,
+      });
+      g.ai.agents.set(turretEEntity, {
+        archetype: 3,
         brain: AiBrainKind.BehaviorTree,
         faction: 0,
         lod: AiLodTier.Full,
-        flags: richFlags,
+        flags: sentryFlags,
         homeX: 13.5,
         homeY: 5.025,
         homeZ: -20.0,
+        role: 'guard',
+        btTreeId: 2,
+        personalityBias: 9,
       });
 
-      // Twin West & East VAT Drone ribbons (`4,096` mobile / `12,288` desktop)
-      // Promote `16` (`8` mobile) elite drones to Full LOD across Fsm / BehaviorTree / Utility
+      // Validated Hall VAT Drones (`4,096` mobile / `12,288` desktop):
+      // `16` (`8` mobile) Full-LOD elites + `48` (`24` mobile) Reduced-LOD squad leaders + CrowdFsm swarm
       const eliteLimit = g.config.mobilePreset ? 8 : 16;
-      richAiCount = 4 + eliteLimit;
+      const leaderLimit = g.config.mobilePreset ? 24 : 48;
+      richAiCount = 4 + eliteLimit + leaderLimit;
+      droneClipState = new Uint8Array(droneCount);
+      droneRates = new Float32Array(droneCount);
+      dronePhaseOffsets = new Float32Array(droneCount);
+      droneLastX = new Float32Array(droneCount);
+      droneLastZ = new Float32Array(droneCount);
+      droneIndexByHandle.clear();
+      agentStateByHandle.clear();
+
       const seed = g.config.seed;
       for (let i = 0; i < droneCount; i++) {
-        const isEast = (i & 1) === 1;
-        const xBase = isEast ? 13.5 : -13.5;
+        if (i > 0 && i % 160 === 0) {
+          g.world.flushInitCommands();
+        }
+        const [x, z] = sampleValidFoundrySpawn(i, seed);
+        const isEast = x >= 0.0;
         const r0 = hash01(i, seed);
         const r1 = hash01(i + 17_389, seed);
         const r2 = hash01(i + 79_999, seed);
-        const x = xBase + (r0 - 0.5) * 18.0;
-        const z = -22.0 + r1 * 34.0;
+        const r3 = hash01(i + 131_071, seed);
         const yaw = isEast
           ? -Math.PI * 0.35 + (r2 - 0.5) * 0.6
           : Math.PI * 0.35 + (r2 - 0.5) * 0.6;
+        const rate = 0.85 + r2 * 0.35;
         const drone = g.world.spawnVatEntity({
           shape: g.shapes.drone,
           x,
@@ -1021,18 +1421,55 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
           scale: 1.0,
         });
         droneEntities.push(drone);
+        droneIndexByHandle.set(drone, i);
+        droneRates[i] = rate;
+        dronePhaseOffsets[i] = r0;
+        droneLastX[i] = x;
+        droneLastZ[i] = z;
+
         g.world.setAnimClip(drone, {
           clipA: 0,
-          clipB: 1,
-          blend: 0.0,
-          rate: 0.85 + r2 * 0.35,
+          clipB: 0,
+          rate,
           phase: r0,
           variation: i * 0.017,
           loop: true,
         });
-        g.ai.nav.assign(drone, 0, 1.6 + r1 * 1.4);
 
-        if (i < eliteLimit) {
+        // Partition evenly (~25% each) across 4 moving squad corridors matching their staging bays
+        const bay = i & 3;
+        let navSlot = 0;
+        let tiledGoalId: number | null = null;
+        let role: AiRole = 'vanguard';
+        let crowdArch = 0;
+        if (bay === 0) {
+          navSlot = 2;
+          tiledGoalId = i % 3 === 0 ? 2 : null;
+          role = i % 5 === 4 ? 'scout' : 'flanker';
+          crowdArch = i % 5 === 4 ? 2 : 1;
+        } else if (bay === 1) {
+          navSlot = 1;
+          tiledGoalId = i % 3 === 0 ? 1 : null;
+          role = i % 5 === 4 ? 'suppressor' : 'flanker';
+          crowdArch = 1;
+        } else if (((i >> 2) & 1) === 0) {
+          navSlot = 0;
+          tiledGoalId = (i & 1) === 0 ? 0 : 5;
+          role = i % 5 === 4 ? 'scout' : 'vanguard';
+          crowdArch = i % 5 === 4 ? 2 : 0;
+        } else {
+          navSlot = 3;
+          tiledGoalId = (i & 1) === 0 ? 3 : 4;
+          role = i % 5 === 4 ? 'suppressor' : 'guard';
+          crowdArch = i % 5 === 4 ? 1 : 0;
+        }
+
+        const speed = 1.5 + r3 * 2.2;
+        const bias = ((i * 7 + Math.floor(r1 * 16)) % 15) + 1;
+        g.ai.nav.assign(drone, navSlot, speed);
+
+        if (i < eliteLimit + leaderLimit) {
+          const isFull = i < eliteLimit;
           const brain =
             i % 3 === 0
               ? AiBrainKind.BehaviorTree
@@ -1040,17 +1477,51 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
                 ? AiBrainKind.Utility
                 : AiBrainKind.Fsm;
           const archetype = i % 3 === 0 ? 2 : i % 3 === 1 ? 1 : 0;
+          const btTreeId = i % 3;
+          const eliteRole = DRONE_ROLES[i % DRONE_ROLES.length]!;
+          const orcaHorizonS = 0.65 + (i % 7) * 0.2;
           g.ai.agents.set(drone, {
             archetype,
             brain,
             faction: 1,
-            lod: AiLodTier.Full,
+            lod: isFull ? AiLodTier.Full : AiLodTier.Reduced,
             flags: richFlags,
             homeX: x,
             homeY: 0.56,
             homeZ: z,
+            navSlot,
+            tiledGoalId: i % 6,
+            role: eliteRole,
+            btTreeId,
+            personalityBias: bias,
           });
-          eliteDrones.push(drone);
+          g.ai.agents.tune(drone, { orcaHorizonS });
+          if (i < 4) {
+            g.ai.targets.mark(drone, 1, true, 2500.0);
+          }
+          if (isFull) eliteDrones.push(drone);
+        } else {
+          const crowdFlags =
+            i % 4 === 0
+              ? AI_AGENT_FLAG_TARGETABLE |
+                AI_AGENT_FLAG_NAV |
+                AI_AGENT_FLAG_USES_ATTACK_TOKENS |
+                AI_AGENT_FLAG_ALERTS_SQUAD
+              : AI_AGENT_FLAG_TARGETABLE | AI_AGENT_FLAG_NAV;
+          g.ai.agents.set(drone, {
+            archetype: crowdArch,
+            brain: AiBrainKind.CrowdFsm,
+            faction: 1,
+            lod: AiLodTier.Crowd,
+            flags: crowdFlags,
+            homeX: x,
+            homeY: 0.56,
+            homeZ: z,
+            navSlot,
+            tiledGoalId,
+            role,
+            personalityBias: bias,
+          });
         }
       }
 
@@ -1241,19 +1712,69 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
         qw: Math.SQRT1_2,
       });
 
-      g.ai.nav.setTiledGoal(0, 0.0, -4.0);
+      syncFoundryNavGoals(false);
       g.ai.budget.setLimits({ attackTokens });
+
+      const isHeroHandle = (h: number): boolean =>
+        h === busterEntity || h === secBotEntity || h === turretWEntity || h === turretEEntity;
+
+      g.ai.events.onStateChanged((ev) => {
+        const nextState = ev.aux16 & 0xff;
+        aiStateMask |= 1 << nextState;
+        aiStateTransitions += 1;
+
+        const prev = agentStateByHandle.get(ev.a) ?? 0;
+        const wasCombat = prev >= 2 && prev <= 7;
+        const isCombat = nextState >= 2 && nextState <= 7;
+        if (!wasCombat && isCombat) aiCombatActive += 1;
+        else if (wasCombat && !isCombat && aiCombatActive > 0) aiCombatActive -= 1;
+        agentStateByHandle.set(ev.a, nextState);
+
+        if (isHeroHandle(ev.a)) {
+          if (ev.a === busterEntity) busterState = nextState;
+          if (isCombat) {
+            setHeroCombatDesired(ev.a, true);
+          } else if (nextState <= 1 || nextState >= 8) {
+            setHeroCombatDesired(ev.a, false);
+          }
+          return;
+        }
+
+        const droneIdx = droneIndexByHandle.get(ev.a);
+        if (droneIdx !== undefined && pendingDroneClipCount < pendingDroneClipQueue.length) {
+          const walking = nextState !== 0 && nextState !== 9;
+          pendingDroneClipQueue[pendingDroneClipCount++] = droneIdx | (walking ? 0x100000 : 0);
+        }
+      });
+
+      g.ai.events.onTargetAcquired((ev) => {
+        if (!isHeroHandle(ev.a)) return;
+        setHeroCombatDesired(ev.a, true);
+      });
+
+      g.ai.events.onAttackStarted((ev) => {
+        if (!isHeroHandle(ev.a)) return;
+        if (ev.a === busterEntity) busterState = 4;
+        setHeroCombatDesired(ev.a, true);
+      });
+
+      g.ai.events.onTargetLost((ev) => {
+        if (!isHeroHandle(ev.a)) return;
+        if (ev.a === busterEntity) busterState = 0;
+        setHeroCombatDesired(ev.a, false);
+      });
 
       g.world.onCollision((ev) => {
         if (ev.impulse < 1.2) return;
         if (elapsedS - lastCollisionAudioS < 0.14) return;
         lastCollisionAudioS = elapsedS;
-        g.audio.play3d(g.audio.builtin.ricochet, ev.x, ev.y, ev.z, {
-          bus: 'combat',
-          gain: Math.min(0.75, 0.18 + ev.impulse * 0.05),
-          pitch: 0.75 + (ev.impulse % 0.45),
-          priority: 5,
-        });
+        hasPendingCollisionFx = true;
+        pendingColX = ev.x;
+        pendingColY = ev.y;
+        pendingColZ = ev.z;
+        pendingColDanger = ev.impulse >= 4.0 ? Math.min(16.0, ev.impulse * 1.5) : 0;
+        pendingColGain = Math.min(0.75, 0.18 + ev.impulse * 0.05);
+        pendingColPitch = 0.75 + (ev.impulse % 0.45);
       });
 
       // Closed vault enclosure & camera pose committed before spawning looping Reactor Core audio
@@ -1380,6 +1901,16 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
       if (g.input.pressed(g.actions.dropCrane)) toggleCraneDrop();
       if (g.input.pressed(g.actions.ejectTurret)) toggleTurretEject();
       if (g.input.pressed(g.actions.cycleTokens)) cycleAttackTokens();
+      if (g.input.pressed(g.actions.tokenApply)) {
+        const bits =
+          (g.input.down(g.actions.tokenBit0) ? 1 : 0) |
+          (g.input.down(g.actions.tokenBit1) ? 2 : 0) |
+          (g.input.down(g.actions.tokenBit2) ? 4 : 0);
+        attackTokens = bits + 1;
+        const foundIdx = TOKEN_CYCLE.indexOf(attackTokens);
+        if (foundIdx >= 0) tokenCycleIdx = foundIdx;
+        g.ai.budget.setLimits({ attackTokens });
+      }
       if (g.input.pressed(g.actions.stampDecal)) stampRuntimeDecal();
       if (g.input.pressed(g.actions.toggleDoppler)) {
         dopplerActive = !dopplerActive;
@@ -1514,12 +2045,98 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
         g.scene.setNodeOffset('Vault_Door_Leaf_R', slideM, 0, 0);
       }
 
+      const nextFlankSweep = Math.floor(elapsedS / 10.0) & 1;
+      if (nextFlankSweep !== flankSweepPhase) {
+        flankSweepPhase = nextFlankSweep;
+        syncFoundryNavGoals(doorOpen, flankSweepPhase);
+      }
+
       updateReverbZoneFromContext();
       const realOcc = coreVoiceId >= 0 ? g.audio.getVoiceOcclusion(coreVoiceId) : 1.0;
       syncUiSlots(realOcc);
     },
 
     fixedUpdate(fixedDt: number): void {
+      tickVatClipBudget = 0;
+
+      // Flush deferred event-listener commands inside fixedUpdate so beginFrame() never clears them
+      if (hasPendingCollisionFx) {
+        hasPendingCollisionFx = false;
+        if (pendingColDanger > 0) {
+          g.ai.influence.stampDanger(pendingColX, pendingColY, pendingColZ, 6.0, pendingColDanger);
+        }
+        g.audio.play3d(g.audio.builtin.ricochet, pendingColX, pendingColY, pendingColZ, {
+          bus: 'combat',
+          gain: pendingColGain,
+          pitch: pendingColPitch,
+          priority: 5,
+        });
+      }
+      if (pendingDroneClipCount > 0) {
+        const flushCount = Math.min(128, pendingDroneClipCount);
+        for (let k = 0; k < flushCount; k++) {
+          const packed = pendingDroneClipQueue[k]!;
+          const dIdx = packed & 0xfffff;
+          const walking = (packed & 0x100000) !== 0;
+          if (setDroneVatClip(dIdx, walking)) {
+            tickVatClipBudget += 1;
+          }
+        }
+        pendingDroneClipCount = 0;
+      }
+
+      if (busterCombatAnim && busterCombatUntilS >= 0 && elapsedS > busterCombatUntilS) {
+        busterState = 0;
+        setHeroCombatDesired(busterEntity, false);
+      }
+      if (secBotCombatAnim && secBotCombatUntilS >= 0 && elapsedS > secBotCombatUntilS) {
+        setHeroCombatDesired(secBotEntity, false);
+      }
+      if (turretWCombatAnim && turretWCombatUntilS >= 0 && elapsedS > turretWCombatUntilS) {
+        setHeroCombatDesired(turretWEntity, false);
+      }
+      if (turretECombatAnim && turretECombatUntilS >= 0 && elapsedS > turretECombatUntilS) {
+        setHeroCombatDesired(turretEEntity, false);
+      }
+      const heroMaskDiff = desiredHeroCombatBits ^ appliedHeroCombatBits;
+      if (heroMaskDiff !== 0) {
+        if ((heroMaskDiff & 1) !== 0 && busterEntity !== NONE_ENTITY) {
+          applyHeroCombatClip(busterEntity, 1, (desiredHeroCombatBits & 1) !== 0);
+        }
+        if ((heroMaskDiff & 2) !== 0 && secBotEntity !== NONE_ENTITY) {
+          applyHeroCombatClip(secBotEntity, 2, (desiredHeroCombatBits & 2) !== 0);
+        }
+        if ((heroMaskDiff & 4) !== 0 && turretWEntity !== NONE_ENTITY) {
+          applyHeroCombatClip(turretWEntity, 4, (desiredHeroCombatBits & 4) !== 0);
+        }
+        if ((heroMaskDiff & 8) !== 0 && turretEEntity !== NONE_ENTITY) {
+          applyHeroCombatClip(turretEEntity, 8, (desiredHeroCombatBits & 8) !== 0);
+        }
+        appliedHeroCombatBits = desiredHeroCombatBits;
+      }
+
+      // 0. Constrain buster aerial patrol safely inside central open volume (`Y=5.5..6.8`, `r <= 6.5 m`)
+      if (busterEntity !== NONE_ENTITY) {
+        const bx = Math.sin(elapsedS * 0.42) * 3.4;
+        const bz = -4.4 + Math.cos(elapsedS * 0.42) * 3.0;
+        const by = 6.05 + Math.sin(elapsedS * 0.95) * 0.45;
+        if (busterState === 4 && g.world.readPose(busterEntity, poseOut)) {
+          let px = poseOut[0]!;
+          let pz = poseOut[2]!;
+          const dx = px;
+          const dz = pz + 4.4;
+          const d = Math.hypot(dx, dz);
+          if (d > 6.2) {
+            const s = 6.2 / d;
+            px = dx * s;
+            pz = -4.4 + dz * s;
+          }
+          g.world.teleport(busterEntity, px, by, pz);
+        } else {
+          g.world.teleport(busterEntity, bx, by, bz);
+        }
+      }
+
       // 1. Free FPS KinematicCharacterController step
       if (!tourActive && playerEntity !== NONE_ENTITY) {
         const speed = sprintHeld ? 9.5 : 6.4;
@@ -1572,44 +2189,27 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
         g.scene.setLights(activeRig);
       }
 
-      // 3. VAT Dual-Clip Blend (Idle 0 <-> Walk 1) staggered safely under 1024-cmd cap
-      const blendStepped = Math.abs(vatCurrentBlend - vatTargetBlend) > 0.01;
-      if (blendStepped) {
-        const step = fixedDt * 1.4;
-        if (vatCurrentBlend < vatTargetBlend) {
-          vatCurrentBlend = Math.min(vatTargetBlend, vatCurrentBlend + step);
-        } else {
-          vatCurrentBlend = Math.max(vatTargetBlend, vatCurrentBlend - step);
+      // 3. Per-drone staggered VAT Idle<->Walk reconciliation (keeps phase offsets intact & handles event cap)
+      if (droneEntities.length > 0 && g.time.tick >= 4) {
+        const sweepCount = Math.min(128, droneEntities.length);
+        for (let k = 0; k < sweepCount; k++) {
+          const idx = (vatWalkSweepCursor + k) % droneEntities.length;
+          const entity = droneEntities[idx]!;
+          if (!g.world.readPose(entity, poseOut)) continue;
+          const px = poseOut[0]!;
+          const pz = poseOut[2]!;
+          const dx = px - (droneLastX[idx] ?? px);
+          const dz = pz - (droneLastZ[idx] ?? pz);
+          droneLastX[idx] = px;
+          droneLastZ[idx] = pz;
+          const movedSq = dx * dx + dz * dz;
+          if (movedSq > 0.0025 && droneClipState[idx] === 0) {
+            setDroneVatClip(idx, true);
+          } else if (movedSq < 0.0004 && droneClipState[idx] === 1) {
+            setDroneVatClip(idx, false);
+          }
         }
-        vatDirtyRemaining = droneEntities.length;
-        for (let i = 0; i < eliteDrones.length; i++) {
-          g.world.setAnimClip(eliteDrones[i]!, {
-            clipA: 0,
-            clipB: 1,
-            blend: vatCurrentBlend,
-            rate: 1.05,
-            variation: i * 0.017,
-            loop: true,
-          });
-        }
-      }
-      if (vatDirtyRemaining > 0 && droneEntities.length > 0) {
-        const batchCount = Math.min(256, vatDirtyRemaining);
-        const seed = g.config.seed;
-        for (let k = 0; k < batchCount; k++) {
-          const idx = (vatUpdateCursor + k) % droneEntities.length;
-          const r2 = hash01(idx + 79_999, seed);
-          g.world.setAnimClip(droneEntities[idx]!, {
-            clipA: 0,
-            clipB: 1,
-            blend: vatCurrentBlend,
-            rate: 0.85 + r2 * 0.35,
-            variation: idx * 0.017,
-            loop: true,
-          });
-        }
-        vatUpdateCursor = (vatUpdateCursor + batchCount) % droneEntities.length;
-        vatDirtyRemaining -= batchCount;
+        vatWalkSweepCursor = (vatWalkSweepCursor + sweepCount) % droneEntities.length;
       }
 
       // 4. Staggered 80-voice debris cascade (2 voices/tick over 40 ticks -> 64+8 steal-fade)

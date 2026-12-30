@@ -6,12 +6,22 @@ export {
 } from './manifest';
 export { createGame } from './client';
 export {
+  AI_NO_TILED_GOAL,
+  AI_TUNE_FLAG_BT_TREE,
+  AI_TUNE_FLAG_NAV_SLOT,
+  AI_TUNE_FLAG_ORCA_HORIZON,
+  AI_TUNE_FLAG_PERSONALITY,
+  AI_TUNE_FLAG_ROLE,
+  AI_TUNE_FLAG_TILED_GOAL,
   AiBrainKind,
   AiBudgetWord,
   AiDefField,
+  AiInfluenceLayer,
   AiQualityTier,
   AiRelation,
+  AiRole as AiRoleCode,
   AiTacticalQueryKind,
+  packAiAgentExtWord,
   packAiAgentWord,
 } from '@gerry-engine/abi';
 export type { GameplayAi } from './ai';
@@ -20,11 +30,13 @@ export type {
   ActionId,
   ActionSpec,
   AiAgentOptions,
+  AiAgentTuneOptions,
   AiArchetypeDefSpec,
   AiBudgetOverrides,
   AiEvent,
   AiEventListener,
   AiFacade,
+  AiRole,
   AnimClipOptions,
   AnimMarkerEvent,
   AnimMarkerListener,

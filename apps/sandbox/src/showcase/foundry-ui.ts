@@ -3,6 +3,7 @@ import type { GameHandle } from '@gerry-engine/gameplay';
 import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime/flags';
 import { FOUNDRY_ACTION_BITS, FOUNDRY_UI_SLOTS } from './foundry.manifest';
 import {
+  applyAttackTokenBits,
   attachShowcaseV04Controls,
   computeTokenCycleSteps,
   createShowcaseAudioCueController,
@@ -292,6 +293,10 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
         audioCue.unlockAudio();
         pulseInputAction(handle, FOUNDRY_ACTION_BITS.dropHazard);
       },
+      onAttackTokensChange: (targetTokens) => {
+        audioCue.unlockAudio();
+        applyAttackTokenBits(handle, FOUNDRY_ACTION_BITS, targetTokens);
+      },
       onCycleTokens: (targetTokens) => {
         audioCue.unlockAudio();
         if (targetTokens === undefined) {
@@ -472,6 +477,10 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
       const activeDecalsCount = Math.round(slots[FOUNDRY_UI_SLOTS.activeDecalsCount] ?? 16);
       const dopplerActive = (slots[FOUNDRY_UI_SLOTS.dopplerActive] ?? 0) >= 0.5;
       const richAiCount = Math.round(slots[FOUNDRY_UI_SLOTS.richAiCount] ?? 16);
+      const aiStateMask = Math.round(slots[FOUNDRY_UI_SLOTS.aiStateMask] ?? 0);
+      const aiCombatActive = Math.round(slots[FOUNDRY_UI_SLOTS.aiCombatActive] ?? 0);
+      const aiVatWalkingCount = Math.round(slots[FOUNDRY_UI_SLOTS.aiVatWalkingCount] ?? 0);
+      const aiDistinctRolesCount = Math.round(slots[FOUNDRY_UI_SLOTS.aiDistinctRolesCount] ?? 5);
 
       currentTokens = attackTokens;
       currentMixMode = audioMixMode;
@@ -529,6 +538,10 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
         activeLightsCount,
         activeDecalsCount,
         richAiCount,
+        aiStateMask,
+        aiCombatActive,
+        aiVatWalkingCount,
+        aiDistinctRolesCount,
       });
 
       const key = `${doorOpen}|${isFreeFps}|${wpIdx}|${drones}|${props}|${occlusionPct}|${lightSurgeActive}`;
