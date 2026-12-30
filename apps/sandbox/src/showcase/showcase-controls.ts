@@ -818,7 +818,7 @@ export function attachShowcaseV04Controls(
       pendingTokenTimeoutId = window.setTimeout(() => {
         pendingTokenTarget = null;
         pendingTokenTimeoutId = null;
-      }, 3000);
+      }, 25_000);
 
       if (actionCallbacks?.onAttackTokensChange) {
         if (target === lastDispatchedTokenTarget) return;
@@ -1584,6 +1584,9 @@ export function attachShowcaseV04Controls(
         window.clearTimeout(pendingTokenTimeoutId);
         pendingTokenTimeoutId = null;
       }
+      if ('inputTransport' in handle && handle.inputTransport) {
+        clearAttackTokenBits(handle as Pick<GameHandle, 'inputTransport'>);
+      }
       stopTelemetryPolling();
       capRow.remove();
       navRow.remove();
@@ -1641,6 +1644,22 @@ const tokenReleaseTimers = new WeakMap<
   { applyTimer: number; dataTimer: number; heldBits: number[] }
 >();
 
+/** Releases any held attack-token level bits held for slow-frame consumption. */
+export function clearAttackTokenBits(
+  handle: Pick<GameHandle, 'inputTransport'>,
+  source = DEFAULT_PULSE_SOURCE,
+): void {
+  const prev = tokenReleaseTimers.get(handle);
+  if (!prev) return;
+  window.clearTimeout(prev.applyTimer);
+  window.clearTimeout(prev.dataTimer);
+  const clearUs = Math.round(performance.now() * 1000);
+  for (const bit of prev.heldBits) {
+    handle.inputTransport.releaseAction(bit, clearUs, source);
+  }
+  tokenReleaseTimers.delete(handle);
+}
+
 /** Applies exact `1..8` Attack Tokens in a single simulation tick via 3 data bits + strobe bit. */
 export function applyAttackTokenBits(
   handle: Pick<GameHandle, 'inputTransport'>,
@@ -1649,15 +1668,7 @@ export function applyAttackTokenBits(
   holdMs = 80,
   source = DEFAULT_PULSE_SOURCE,
 ): void {
-  const prev = tokenReleaseTimers.get(handle);
-  if (prev) {
-    window.clearTimeout(prev.applyTimer);
-    window.clearTimeout(prev.dataTimer);
-    const clearUs = Math.round(performance.now() * 1000);
-    for (const bit of prev.heldBits) {
-      handle.inputTransport.releaseAction(bit, clearUs, source);
-    }
-  }
+  clearAttackTokenBits(handle, source);
 
   const clamped = Math.max(1, Math.min(8, Math.round(targetTokens)));
   const code = clamped - 1;
@@ -1677,8 +1688,8 @@ export function applyAttackTokenBits(
   }
   handle.inputTransport.pressAction(bits.tokenApply, nowUs, source);
 
-  // Release `tokenApply` after `holdMs`, while keeping `dataBits` held longer (`8000ms`) so
-  // very slow software renderers (<1 FPS) draining the sticky `tokenApply` latch still read `down(tokenBit0..2)`.
+  // Release `tokenApply` after `holdMs`, while keeping `dataBits` latched (`120s` max safety) so
+  // very slow software renderers (<0.2 FPS) draining the sticky `tokenApply` latch always read `down(tokenBit0..2)`.
   const applyTimer = window.setTimeout(() => {
     handle.inputTransport.releaseAction(
       bits.tokenApply,
@@ -1695,7 +1706,7 @@ export function applyAttackTokenBits(
     if (tokenReleaseTimers.get(handle)?.dataTimer === dataTimer) {
       tokenReleaseTimers.delete(handle);
     }
-  }, Math.max(holdMs, 8000));
+  }, Math.max(holdMs, 120_000));
 
   tokenReleaseTimers.set(handle, {
     applyTimer,
