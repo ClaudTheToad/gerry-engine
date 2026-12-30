@@ -514,4 +514,81 @@ describe('@gerry-engine/vite-plugin', () => {
     expect(Buffer.compare(readFileSync(join(outDir, 'scenes', 'levels', 'arena.gscnb')), bundleBytes)).toBe(0);
     expect(Buffer.compare(readFileSync(join(outDir, 'scenes', 'boss.gscnb')), extraBytes)).toBe(0);
   });
+
+  it('validates *.gscene.json, *.vat.json, and gerry.config.json live on HMR via handleHotUpdate without WS overlay', async () => {
+    const tmpRoot = makeTempDir('gerry-vite-hmr-');
+    const wasmDir = join(tmpRoot, 'wasm');
+    mkdirSync(wasmDir, { recursive: true });
+    for (const f of EXPECTED_WASM_FILES) {
+      writeFileSync(join(wasmDir, f), Buffer.from([0x00, 0x61, 0x73, 0x6d]));
+    }
+
+    const errors: string[] = [];
+    const warns: string[] = [];
+    const wsSend = vi.fn();
+    const plugins = createEngineVitePlugins({
+      projectRoot: tmpRoot,
+      wasmDir,
+      logger: {
+        error: (msg) => errors.push(msg),
+        warn: (msg) => warns.push(msg),
+      },
+    });
+    expect(plugins).toHaveLength(3);
+    const sharedWasm = plugins[1] as unknown as {
+      configResolved: (cfg: { root: string; publicDir: string; base: string; build: { outDir: string } }) => Promise<void>;
+      handleHotUpdate: (ctx: {
+        file: string;
+        read: () => Promise<string>;
+        server: { ws: { send: (...args: unknown[]) => void } };
+      }) => Promise<void>;
+    };
+    await sharedWasm.configResolved({
+      root: tmpRoot,
+      publicDir: join(tmpRoot, 'public'),
+      base: '/',
+      build: { outDir: 'dist' },
+    });
+
+    // 1. Unrelated TS file is skipped cleanly
+    await sharedWasm.handleHotUpdate({
+      file: join(tmpRoot, 'src/main.ts'),
+      read: async () => 'invalid json {{{',
+      server: { ws: { send: wsSend } },
+    });
+    expect(errors).toEqual([]);
+    expect(warns).toEqual([]);
+
+    // 2. Invalid *.gscene.json logs GE_* terminal error without triggering WS overlay
+    await sharedWasm.handleHotUpdate({
+      file: join(tmpRoot, 'scenes/bad.gscene.json'),
+      read: async () =>
+        JSON.stringify({
+          schema: 'gerry.scene/99',
+          entities: [{ id: 'broken', emitter: { bus: 'critical' } }],
+        }),
+      server: { ws: { send: wsSend } },
+    });
+    expect(errors.some((e) => e.includes('GE_SCENE_SCHEMA'))).toBe(true);
+    expect(errors.some((e) => e.includes('GE_SCENE_INLINE_EMITTER_SOUND'))).toBe(true);
+    expect(wsSend).not.toHaveBeenCalled();
+
+    // 3. Invalid *.vat.json & gerry.config.json log schema errors cleanly
+    errors.length = 0;
+    await sharedWasm.handleHotUpdate({
+      file: join(tmpRoot, 'assets/bad.vat.json'),
+      read: async () => JSON.stringify({ schema: 'gerry.vat/99' }),
+      server: { ws: { send: wsSend } },
+    });
+    expect(errors.some((e) => e.includes('GE_SCHEMA_'))).toBe(true);
+
+    errors.length = 0;
+    await sharedWasm.handleHotUpdate({
+      file: join(tmpRoot, 'gerry.config.json'),
+      read: async () => JSON.stringify({ schemaVersion: 1, mode: '3d', unknownKey: true }),
+      server: { ws: { send: wsSend } },
+    });
+    expect(errors.some((e) => e.includes('GE_SCHEMA_UNKNOWN_PROPERTY'))).toBe(true);
+    expect(wsSend).not.toHaveBeenCalled();
+  });
 });

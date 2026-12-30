@@ -22,7 +22,8 @@
     ".": {
       "types": "./src/index.d.mts",
       "import": "./src/index.mjs"
-    }
+    },
+    "./schemas/*": "./schemas/*"
   },
   "publishConfig": {
     "access": "public",
@@ -31,6 +32,7 @@
   "files": [
     "bin",
     "src",
+    "schemas",
     "cooker",
     "release-manifest.json",
     "README.md",

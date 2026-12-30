@@ -128,6 +128,11 @@ export function composeTrsMat4F64(
   s: number[],
   out?: Float64Array,
 ): Float64Array;
+export function normalizeComponentValue(
+  raw: number,
+  componentType: number,
+  normalized: boolean,
+): number;
 
 export function parseGlb(
   rawInput: Uint8Array | ArrayBuffer | ArrayBufferView,

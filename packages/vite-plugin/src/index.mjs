@@ -308,6 +308,29 @@ export function resolveExpectedWasmFiles(options = {}, projectRoot = process.cwd
   return EXPECTED_WASM_FILES;
 }
 
+let cachedCliValidatorsPromise = null;
+
+async function loadCliSceneValidators() {
+  if (!cachedCliValidatorsPromise) {
+    cachedCliValidatorsPromise = (async () => {
+      try {
+        const mod = await import('@gerry-engine/cli');
+        if (
+          typeof mod.validateSceneDocument === 'function' &&
+          typeof mod.validateAgainstSchema === 'function' &&
+          typeof mod.loadSchema === 'function'
+        ) {
+          return mod;
+        }
+      } catch {
+        // Fallback inside monorepo workspace before dist/ export resolution
+      }
+      return import('../../cli/src/index.mjs');
+    })();
+  }
+  return cachedCliValidatorsPromise;
+}
+
 async function loadDefaultEnsureWasm() {
   try {
     const cli = await import('@gerry-engine/cli');
@@ -738,6 +761,43 @@ export function createEngineVitePlugins(options = {}) {
           mkdirSync(dirname(safeDst), { recursive: true });
           copyFileSync(srcFile, safeDst);
         }
+      }
+    },
+    async handleHotUpdate({ file, read, server }) {
+      if (options.validateSceneOnHmr === false || typeof file !== 'string') return;
+      const lower = file.toLowerCase();
+      const isScene = lower.endsWith('.gscene.json');
+      const isVat = lower.endsWith('.vat.json');
+      const isConfig = basename(lower) === 'gerry.config.json';
+      if (!isScene && !isVat && !isConfig) return;
+
+      const logger = options.logger ?? server?.config?.logger ?? console;
+      const logDiag = (sev, code, ptr, message) => {
+        const line = `[gerry] [${sev.toUpperCase()}] ${code} (${ptr}): ${message}`;
+        if (sev === 'error') (logger.error ?? console.error)(line);
+        else if (sev === 'warn') (logger.warn ?? console.warn)(line);
+        else (logger.info ?? console.log)(line);
+      };
+
+      try {
+        const text = typeof read === 'function' ? await read() : readFileSync(file, 'utf8');
+        const parsed = JSON.parse(text);
+        const validators = await loadCliSceneValidators();
+        const result = isScene
+          ? validators.validateSceneDocument(parsed, {
+              rootDir: detectedRoot ?? options.projectRoot ?? dirname(file),
+              sceneDir: dirname(file),
+            })
+          : validators.validateAgainstSchema(
+              parsed,
+              validators.loadSchema(isVat ? 'gerry-vat.v1.schema.json' : 'gerry-config.v1.schema.json'),
+              { unknownPropertySeverity: isVat ? 'warn' : 'error' },
+            );
+        for (const d of result.diagnostics ?? []) {
+          logDiag(d.severity, d.code, d.path, d.message);
+        }
+      } catch (err) {
+        logDiag('error', 'GE_HMR_VALIDATION_ERROR', file, err instanceof Error ? err.message : String(err));
       }
     },
   };

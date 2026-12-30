@@ -28,7 +28,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as zlib from 'node:zlib';
 import { cookCollision, inspectGcolBuffer } from './gcol/index.mjs';
@@ -64,15 +64,15 @@ export function printHelp() {
 
 Usage:
   node tools/asset-cooker/cli.mjs --help
-  node tools/asset-cooker/cli.mjs --self-test
-  node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2> [--root <dir>]
+  node tools/asset-cooker/cli.mjs --self-test [--json] [--timing]
+  node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2> [--root <dir>] [--json] [--timing]
   node tools/asset-cooker/cli.mjs --cook-ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s] [--colorspace srgb|linear] [--normal-map] [--root <dir>]
   node tools/asset-cooker/cli.mjs --cook-gltf <in.glb> <out.glb> [--root <dir>]
-  node tools/asset-cooker/cli.mjs --cook-mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--check] [--root <dir>]
-  node tools/asset-cooker/cli.mjs --cook-collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--ppm <n>] [--ldtk-map <spec>] [--materials <path>] [--collision-layer <name>] [--check] [--root <dir>]
-  node tools/asset-cooker/cli.mjs --cook-vat <in.glb> <outDir>/<name> --clips <spec> [--fps <n|clip=n>] [--max-verts <n>] [--budget desktop|mobile] [--normals oct8|none] [--precision f16|f32] [--supercompression zstd|none] [--root-motion strip-xz|strip-xyz|keep] [--event <clip:name@phase>] [--lod-mesh <lod1.glb>] [--emit-rust <path>] [--force-loop] [--json-only] [--check] [--root <dir>]
-  node tools/asset-cooker/cli.mjs --inspect-vat <name.vat.json> [--root <dir>]
-  node tools/asset-cooker/cli.mjs --cook-bundle <scene.gscene.json> --out <out.gscnb> [--check] [--root <dir>]`);
+  node tools/asset-cooker/cli.mjs --cook-mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--check] [--root <dir>] [--json] [--timing]
+  node tools/asset-cooker/cli.mjs --cook-collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--ppm <n>] [--ldtk-map <spec>] [--materials <path>] [--collision-layer <name>] [--check] [--root <dir>] [--json] [--timing]
+  node tools/asset-cooker/cli.mjs --cook-vat <in.glb> <outDir>/<name> --clips <spec> [--fps <n|clip=n>] [--max-verts <n>] [--budget desktop|mobile] [--normals oct8|none] [--precision f16|f32] [--supercompression zstd|none] [--root-motion strip-xz|strip-xyz|keep] [--event <clip:name@phase>] [--lod-mesh <lod1.glb>] [--emit-rust <path>] [--force-loop] [--json-only] [--check] [--root <dir>] [--json] [--timing]
+  node tools/asset-cooker/cli.mjs --inspect-vat <name.vat.json> [--root <dir>] [--json] [--timing]
+  node tools/asset-cooker/cli.mjs --cook-bundle <scene.gscene.json> --out <out.gscnb> [--check] [--root <dir>] [--json] [--timing]`);
 }
 
 function normalizeForComparison(filePath) {
@@ -568,7 +568,7 @@ async function runBundleSelfTest(tmpDir) {
   };
 }
 
-export async function runMeshoptSelfTest() {
+export async function runMeshoptSelfTest(options = {}) {
   const meshopt = await runMeshoptCheck();
   const tmpDir = mkdtempSync(join(tmpdir(), 'gerry-cooker-selftest-'));
   try {
@@ -582,7 +582,9 @@ export async function runMeshoptSelfTest() {
       vat,
       bundle,
     };
-    console.log(JSON.stringify(summary, null, 2));
+    if (!options.silent) {
+      console.log(JSON.stringify(summary, null, 2));
+    }
     return summary;
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
@@ -710,6 +712,8 @@ export function parseCliArgs(argv) {
   let usedMeshFlags = false;
   let lods;
   let out;
+  let json = false;
+  let timing = false;
 
   const setCommand = (next) => {
     if (command !== null && command !== next) {
@@ -915,6 +919,10 @@ export function parseCliArgs(argv) {
     } else if (arg === '--json-only') {
       usedVatFlags = true;
       jsonOnly = true;
+    } else if (arg === '--json') {
+      json = true;
+    } else if (arg === '--timing') {
+      timing = true;
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown flag '${arg}'. Run with --help for usage.`);
     } else {
@@ -933,7 +941,9 @@ export function parseCliArgs(argv) {
     !usedVatFlags &&
     !usedMeshFlags &&
     out === undefined &&
-    !check
+    !check &&
+    !json &&
+    !timing
   ) {
     return { command, positionals, mode, colorspace, normalMap, root };
   }
@@ -967,6 +977,8 @@ export function parseCliArgs(argv) {
     jsonOnly,
     lods,
     out,
+    json,
+    timing,
   };
 }
 
@@ -1141,6 +1153,8 @@ function assertNoOtherFlags(parsed, allowed) {
     jsonOnly: Boolean(parsed.jsonOnly),
     lods: parsed.lods !== undefined,
     out: parsed.out !== undefined,
+    json: Boolean(parsed.json),
+    timing: Boolean(parsed.timing),
   };
   for (const [k, isSet] of Object.entries(flags)) {
     if (isSet && !allowed.has(k)) {
@@ -1149,13 +1163,135 @@ function assertNoOtherFlags(parsed, allowed) {
   }
 }
 
+function canonicalizeCookerJson(value) {
+  if (value === null || typeof value !== 'object') {
+    return typeof value === 'number' && Object.is(value, -0) ? 0 : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeCookerJson(item));
+  }
+  const out = {};
+  for (const key of Object.keys(value).sort()) {
+    const v = value[key];
+    if (v === undefined) continue;
+    out[key] = canonicalizeCookerJson(v);
+  }
+  return out;
+}
+
+function normalizeCookerPath(rawPath, baseDir) {
+  if (typeof rawPath !== 'string' || rawPath.length === 0) return rawPath;
+  const base = resolve(baseDir ?? process.cwd());
+  if (isAbsolute(rawPath)) {
+    const rel = relative(base, rawPath);
+    if (rel === '') return '.';
+    if (!rel.startsWith('..') && !isAbsolute(rel)) {
+      return rel.replace(/\\/g, '/');
+    }
+  }
+  return rawPath.replace(/\\/g, '/');
+}
+
+const COOKER_PATH_FIELDS = new Set([
+  'outPath',
+  'manifestPath',
+  'jsonPath',
+  'scenePath',
+  'rootDir',
+  'inPath',
+]);
+
+function normalizeCookerSummaryPaths(value, baseDir) {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeCookerSummaryPaths(item, baseDir));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (COOKER_PATH_FIELDS.has(k) && typeof v === 'string') {
+      out[k] = normalizeCookerPath(v, baseDir);
+    } else if (v && typeof v === 'object') {
+      out[k] = normalizeCookerSummaryPaths(v, baseDir);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function formatCookerEnvelope({ command, ok, summary, diagnostics = [], timing = false, durationMs = 0, baseDir }) {
+  const normalizedSummary = summary ? normalizeCookerSummaryPaths(summary, baseDir) : null;
+  const combinedDiagnostics = [...diagnostics];
+  if (normalizedSummary && Array.isArray(normalizedSummary.warnings)) {
+    for (const w of normalizedSummary.warnings) {
+      if (typeof w === 'string' && w.length > 0) {
+        combinedDiagnostics.push({
+          code: 'GE_COOK_WARN',
+          message: w,
+          severity: 'warn',
+        });
+      }
+    }
+  }
+  const envelope = {
+    command,
+    diagnostics: combinedDiagnostics,
+    ok: Boolean(ok),
+    schemaVersion: 1,
+    summary: normalizedSummary,
+  };
+  if (timing) {
+    envelope.timing = {
+      durationMs: Number(durationMs.toFixed(3)),
+    };
+  }
+  return canonicalizeCookerJson(envelope);
+}
+
+const COOKER_ENVELOPE_COMMAND_NAMES = new Map([
+  ['cook-collision', 'cook collision'],
+  ['cook-vat', 'cook vat'],
+  ['cook-mesh', 'cook mesh'],
+  ['cook-bundle', 'cook bundle'],
+  ['inspect-ktx2', 'inspect ktx2'],
+  ['inspect-vat', 'inspect vat'],
+  ['self-test', 'self-test'],
+]);
+
 export async function main(argv = process.argv.slice(2)) {
+  const startedAt = performance.now();
+  let wantsJson = argv.includes('--json');
+  let wantsTiming = argv.includes('--timing');
+  let parsedRoot;
+  let activeCommand = 'cook';
+
   try {
     if (argv.length === 0) {
       await runMeshoptSelfTest();
       return;
     }
     const parsed = parseCliArgs(argv);
+    wantsJson = Boolean(parsed.json);
+    wantsTiming = Boolean(parsed.timing);
+    parsedRoot = parsed.root ? resolve(parsed.root) : process.cwd();
+    activeCommand = COOKER_ENVELOPE_COMMAND_NAMES.get(parsed.command) ?? parsed.command ?? 'cook';
+
+    const emitResult = (summary) => {
+      if (wantsJson) {
+        const envelope = formatCookerEnvelope({
+          command: activeCommand,
+          ok: true,
+          summary,
+          timing: wantsTiming,
+          durationMs: performance.now() - startedAt,
+          baseDir: parsedRoot,
+        });
+        console.log(JSON.stringify(envelope, null, 2));
+      } else {
+        console.log(JSON.stringify(summary, null, 2));
+      }
+    };
+
     if (parsed.command === 'help') {
       if (parsed.positionals.length > 0) {
         throw new Error('--help does not accept additional arguments.');
@@ -1166,15 +1302,18 @@ export async function main(argv = process.argv.slice(2)) {
       if (parsed.positionals.length > 0) {
         throw new Error('--self-test does not accept additional arguments.');
       }
-      assertNoOtherFlags(parsed, new Set());
-      await runMeshoptSelfTest();
+      assertNoOtherFlags(parsed, new Set(['json', 'timing']));
+      const summary = await runMeshoptSelfTest({ silent: wantsJson });
+      if (wantsJson) {
+        emitResult(summary);
+      }
     } else if (parsed.command === 'inspect-ktx2') {
       if (parsed.positionals.length !== 1) {
         throw new Error('--inspect-ktx2 expects exactly 1 file path and no KTX2 encode flags.');
       }
-      assertNoOtherFlags(parsed, new Set(['root']));
+      assertNoOtherFlags(parsed, new Set(['root', 'json', 'timing']));
       const filePath = validateSafePathArg('KTX2', parsed.positionals[0], true, parsed.root);
-      console.log(JSON.stringify(inspectKtx2File(filePath), null, 2));
+      emitResult(inspectKtx2File(filePath));
     } else if (parsed.command === 'cook-ktx2') {
       if (parsed.positionals.length !== 2) {
         throw new Error('--cook-ktx2 expects exactly <in.png> <out.ktx2>.');
@@ -1198,19 +1337,19 @@ export async function main(argv = process.argv.slice(2)) {
       if (parsed.positionals.length !== 2) {
         throw new Error('--cook-mesh expects exactly <in.glb> <out.glb>.');
       }
-      assertNoOtherFlags(parsed, new Set(['lods', 'check', 'root']));
+      assertNoOtherFlags(parsed, new Set(['lods', 'check', 'root', 'json', 'timing']));
       const summary = await cookMeshCli(parsed.positionals[0], parsed.positionals[1], parsed);
-      console.log(JSON.stringify(summary, null, 2));
+      emitResult(summary);
     } else if (parsed.command === 'cook-collision') {
       if (parsed.positionals.length !== 2) {
         throw new Error('--cook-collision expects exactly <in.glb|in.tmj|in.ldtk> <out.gcol>.');
       }
       assertNoOtherFlags(
         parsed,
-        new Set(['dim', 'profile', 'ppm', 'ldtkMap', 'materials', 'collisionLayer', 'check', 'root']),
+        new Set(['dim', 'profile', 'ppm', 'ldtkMap', 'materials', 'collisionLayer', 'check', 'root', 'json', 'timing']),
       );
       const summary = await cookCollisionCli(parsed.positionals[0], parsed.positionals[1], parsed);
-      console.log(JSON.stringify(summary, null, 2));
+      emitResult(summary);
     } else if (parsed.command === 'cook-vat') {
       if (parsed.positionals.length !== 2) {
         throw new Error('--cook-vat expects exactly <in.glb> <outDir>/<name>.');
@@ -1233,19 +1372,21 @@ export async function main(argv = process.argv.slice(2)) {
           'jsonOnly',
           'check',
           'root',
+          'json',
+          'timing',
         ]),
       );
       const summary = await cookVatCli(parsed.positionals[0], parsed.positionals[1], parsed);
-      console.log(JSON.stringify(summary, null, 2));
+      emitResult(summary);
     } else if (parsed.command === 'inspect-vat') {
       if (parsed.positionals.length !== 1) {
         throw new Error('--inspect-vat expects exactly <name.vat.json>.');
       }
-      assertNoOtherFlags(parsed, new Set(['root']));
+      assertNoOtherFlags(parsed, new Set(['root', 'json', 'timing']));
       const summary = await inspectVatCli(parsed.positionals[0], parsed);
-      console.log(JSON.stringify(summary, null, 2));
+      emitResult(summary);
     } else if (parsed.command === 'cook-bundle') {
-      assertNoOtherFlags(parsed, new Set(['out', 'root', 'check']));
+      assertNoOtherFlags(parsed, new Set(['out', 'root', 'check', 'json', 'timing']));
       let inSceneRaw;
       let outBundleRaw;
       if (parsed.positionals.length === 1 && parsed.out) {
@@ -1260,12 +1401,26 @@ export async function main(argv = process.argv.slice(2)) {
         );
       }
       const summary = await cookBundleCli(inSceneRaw, outBundleRaw, parsed);
-      console.log(JSON.stringify(summary, null, 2));
+      emitResult(summary);
     } else {
       throw new Error('Missing command flag. Run with --help for usage.');
     }
   } catch (err) {
-    console.error(`[asset-cooker] ${err instanceof Error ? err.message : String(err)}`);
+    const message = err instanceof Error ? err.message : String(err);
+    if (wantsJson) {
+      const envelope = formatCookerEnvelope({
+        command: activeCommand,
+        ok: false,
+        summary: null,
+        diagnostics: [{ code: 'GE_COOK_ERROR', message, severity: 'error' }],
+        timing: wantsTiming,
+        durationMs: performance.now() - startedAt,
+        baseDir: parsedRoot,
+      });
+      console.log(JSON.stringify(envelope, null, 2));
+    } else {
+      console.error(`[asset-cooker] ${message}`);
+    }
     process.exitCode = 1;
   }
 }

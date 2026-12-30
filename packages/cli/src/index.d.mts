@@ -229,6 +229,24 @@ export interface SceneBundleCookSummary {
   }>;
 }
 
+export interface CliDiagnostic {
+  readonly code: string;
+  readonly severity: 'error' | 'warn' | 'info';
+  readonly path: string;
+  readonly message: string;
+  readonly hint?: string;
+  readonly data?: unknown;
+}
+
+export interface CliJsonEnvelope<TSummary = Record<string, unknown> | null> {
+  readonly schemaVersion: 1;
+  readonly command: string;
+  readonly ok: boolean;
+  readonly summary: TSummary;
+  readonly diagnostics: readonly CliDiagnostic[];
+  readonly timing?: { readonly durationMs: number };
+}
+
 export interface SceneValidationSummary {
   readonly status: 'ok';
   readonly schema: 'gerry.scene/1';
@@ -241,8 +259,25 @@ export interface SceneValidationSummary {
   readonly audioEmitterCount: number;
   readonly gcolFiles: readonly string[];
   readonly vatFiles: readonly string[];
+  readonly diagnostics?: readonly CliDiagnostic[];
+  readonly warnings?: readonly string[];
+  readonly warningCount?: number;
+  readonly errorCount?: number;
+  readonly strict?: boolean;
   readonly bundle?: SceneBundleCookSummary;
 }
+
+export interface SpatialOtEntry {
+  readonly id: string;
+  readonly kind: 'entity' | 'static-mesh' | 'gcol-shape' | 'glb-mesh';
+  readonly worldAabbMin: readonly [number, number, number];
+  readonly worldAabbMax: readonly [number, number, number];
+  readonly center: readonly [number, number, number];
+  readonly extents: readonly [number, number, number];
+  readonly gcolOverlapRatio: number | null;
+  readonly nearestClearanceM: number | null;
+}
+
 export function resolveAssetCookerPath(options?: {
   readonly cookerPath?: string;
   readonly cwd?: string;
@@ -254,12 +289,61 @@ export function buildCookerArgs(
 ): {
   readonly cookerArgs: string[];
   readonly json: boolean;
+  readonly timing: boolean;
   readonly quiet: boolean;
   readonly help: boolean;
 };
+export function loadSchema(schemaName: string): Record<string, unknown>;
+export function validateAgainstSchema(
+  value: unknown,
+  schema: Record<string, unknown>,
+  options?: {
+    readonly rootSchema?: Record<string, unknown>;
+    readonly path?: string;
+    readonly unknownPropertySeverity?: 'error' | 'warn';
+  },
+): { readonly ok: boolean; readonly diagnostics: readonly CliDiagnostic[] };
+export function loadManifestShapeNamesPassive(manifestPath: string, rootDir?: string): Set<string>;
+export interface SceneDocumentValidationResult {
+  readonly ok: boolean;
+  readonly status: 'ok' | 'error';
+  readonly schema: unknown;
+  readonly dim: 2 | 3;
+  readonly strict: boolean;
+  readonly rootDir: string;
+  readonly assetCount: number;
+  readonly entityCount: number;
+  readonly collisionGroupCount: number;
+  readonly audioEmitterCount: number;
+  readonly gcolFiles: readonly string[];
+  readonly vatFiles: readonly string[];
+  readonly resolvedAssets: Record<string, unknown>;
+  readonly unreferencedAssets: readonly string[];
+  readonly errorCount: number;
+  readonly warningCount: number;
+  readonly infoCount: number;
+  readonly diagnostics: readonly CliDiagnostic[];
+  readonly warnings: readonly string[];
+}
+
+export function validateSceneDocument(
+  scene: unknown,
+  options?: {
+    readonly rootDir?: string;
+    readonly sceneDir?: string;
+    readonly strict?: boolean;
+    readonly manifestShapes?: Iterable<string>;
+  },
+): SceneDocumentValidationResult;
 export function validateSceneManifest(
   scene: unknown,
-  options?: { readonly rootDir?: string; readonly sceneDir?: string },
+  options?: {
+    readonly rootDir?: string;
+    readonly sceneDir?: string;
+    readonly strict?: boolean;
+    readonly manifest?: string;
+    readonly manifestShapes?: Iterable<string>;
+  },
 ): SceneValidationSummary;
 export function cookScene(
   scenePath: string,
@@ -268,6 +352,9 @@ export function cookScene(
     readonly root?: string;
     readonly bundle?: boolean | string;
     readonly bundleOut?: string;
+    readonly strict?: boolean;
+    readonly manifest?: string;
+    readonly manifestShapes?: Iterable<string>;
   },
 ): SceneValidationSummary;
 export function cookBundle(
@@ -278,6 +365,9 @@ export function cookBundle(
     readonly out?: string;
     readonly outPath?: string;
     readonly check?: boolean;
+    readonly strict?: boolean;
+    readonly manifest?: string;
+    readonly manifestShapes?: Iterable<string>;
   },
   options?: {
     readonly cwd?: string;
@@ -285,6 +375,9 @@ export function cookBundle(
     readonly out?: string;
     readonly outPath?: string;
     readonly check?: boolean;
+    readonly strict?: boolean;
+    readonly manifest?: string;
+    readonly manifestShapes?: Iterable<string>;
   },
 ): SceneBundleCookSummary;
 export function runCookCommand(
@@ -295,9 +388,73 @@ export function runCookCommand(
     readonly cookerPath?: string;
     readonly quiet?: boolean;
     readonly json?: boolean;
+    readonly timing?: boolean;
+    readonly strict?: boolean;
     readonly spawnSync?: (...args: any[]) => unknown;
   },
 ): Promise<number>;
+export function inspectAssetOrScene(
+  targetPath: string,
+  options?: {
+    readonly cwd?: string;
+    readonly root?: string;
+    readonly manifest?: string;
+    readonly manifestShapes?: Iterable<string>;
+    readonly strict?: boolean;
+  },
+): Promise<{
+  readonly ok: boolean;
+  readonly strict: boolean;
+  readonly rootDir: string;
+  readonly errorCount: number;
+  readonly warningCount: number;
+  readonly diagnostics: readonly CliDiagnostic[];
+  readonly summary: Record<string, unknown> & { readonly ot: readonly SpatialOtEntry[] };
+}>;
+export function runInspectCommand(
+  argv: readonly string[],
+  options?: Record<string, unknown>,
+): Promise<number>;
+export function parseSimArgs(args: readonly string[]): Record<string, unknown>;
+export function resolveHeadlessGameplayModule(
+  entryAbsPath: string,
+  cwd: string,
+  deps?: Record<string, unknown>,
+): Promise<{ readonly createHeadlessGame: (...args: any[]) => unknown; readonly source: string }>;
+export function runSim(
+  options?: Record<string, unknown>,
+  deps?: Record<string, unknown>,
+): Promise<{
+  readonly ok: boolean;
+  readonly diagnostics: readonly CliDiagnostic[];
+  readonly rootDir: string;
+  readonly summary: Record<string, unknown>;
+}>;
+export function runSimCommand(
+  argv: readonly string[],
+  options?: Record<string, unknown>,
+): Promise<number>;
+export function toPosixPath(inputPath: string, baseDir?: string): string;
+export function canonicalizeJson<T>(value: T): T;
+export function normalizeSummaryPaths<T>(value: T, baseDir?: string, options?: { readonly timing?: boolean }): T;
+export function buildCliJsonEnvelope<TSummary = Record<string, unknown> | null>(opts: {
+  readonly command: string;
+  readonly ok: boolean;
+  readonly summary?: TSummary;
+  readonly diagnostics?: readonly CliDiagnostic[];
+  readonly timing?: boolean;
+  readonly durationMs?: number;
+  readonly baseDir?: string;
+}): CliJsonEnvelope<TSummary>;
+export function printCliJsonEnvelope<TSummary = Record<string, unknown> | null>(opts: {
+  readonly command: string;
+  readonly ok: boolean;
+  readonly summary?: TSummary;
+  readonly diagnostics?: readonly CliDiagnostic[];
+  readonly timing?: boolean;
+  readonly durationMs?: number;
+  readonly baseDir?: string;
+}): CliJsonEnvelope<TSummary>;
 export interface ParsedCliArgs {
   readonly positionals: readonly string[];
   readonly lockPath: string | undefined;
@@ -315,6 +472,7 @@ export interface ParsedCliArgs {
   readonly force: boolean;
   readonly noFetch: boolean;
   readonly dryRun: boolean;
+  readonly timing: boolean;
   readonly json: boolean;
   readonly quiet: boolean;
   readonly help: boolean;

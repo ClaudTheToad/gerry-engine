@@ -4,18 +4,15 @@ import { basename, dirname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EXIT_ERROR, EXIT_OK } from './constants.mjs';
 import { findProjectRoot } from './fs-utils.mjs';
+import { printCliJsonEnvelope } from './json-envelope.mjs';
+import {
+  loadManifestShapeNamesPassive,
+  validateSceneDocument,
+} from './scene-validator.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const VALID_AUDIO_BUSES = new Set([
-  'dialogue',
-  'critical',
-  'combat',
-  'music',
-  'ambience',
-  'master',
-]);
 const COOK_SUBCOMMANDS = new Set(['collision', 'vat', 'mesh', 'scene', 'bundle']);
 
 const DEFAULT_BUNDLE_COOKER_CANDIDATES = [
@@ -170,6 +167,7 @@ export function buildCookerArgs(subcommand, rawArgs = []) {
   const forwarded = [`--cook-${subcommand}`];
   const positionals = [];
   let json = false;
+  let timing = false;
   let quiet = false;
   let afterDoubleDash = false;
 
@@ -190,6 +188,12 @@ export function buildCookerArgs(subcommand, rawArgs = []) {
     }
     if (arg === '--json') {
       json = true;
+      forwarded.push('--json');
+      continue;
+    }
+    if (arg === '--timing') {
+      timing = true;
+      forwarded.push('--timing');
       continue;
     }
     if (arg === '--quiet' || arg === '-q') {
@@ -197,7 +201,7 @@ export function buildCookerArgs(subcommand, rawArgs = []) {
       continue;
     }
     if (arg === '--help' || arg === '-h') {
-      return { cookerArgs: ['--help'], json, quiet, help: true };
+      return { cookerArgs: ['--help'], json, timing, quiet, help: true };
     }
 
     const eqIdx = arg.indexOf('=');
@@ -243,605 +247,47 @@ export function buildCookerArgs(subcommand, rawArgs = []) {
     throw new Error(`'gerry cook vat' requires '--clips <spec>'.`);
   }
 
-  return { cookerArgs: forwarded, json, quiet, help: false };
-}
-
-function resolveSceneRefPath(label, rawRef, baseDir, rootDir) {
-  if (typeof rawRef !== 'string' || rawRef.trim().length === 0) {
-    throw new Error(`${label} path must be a non-empty string.`);
-  }
-  if (CONTROL_CHAR_RE.test(rawRef)) {
-    throw new Error(`Refusing ${label} containing NUL or ASCII control characters.`);
-  }
-  const withoutFragment = rawRef.trim().split(/[?#]/)[0].trim();
-  if (withoutFragment.length === 0) {
-    throw new Error(`${label} path must be a non-empty string.`);
-  }
-  const trimmed = withoutFragment;
-  if (trimmed.startsWith('-')) {
-    throw new Error(`Refusing ${label} starting with '-' (potential flag injection): ${trimmed}`);
-  }
-  if (/^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|\\\\)/.test(trimmed)) {
-    throw new Error(`Refusing non-local or drive-prefixed ${label} path '${trimmed}'.`);
-  }
-  // Treat `/foo/bar` as rootDir-relative and `foo/bar` as baseDir-relative
-  const absPath = trimmed.startsWith('/')
-    ? resolve(rootDir, trimmed.replace(/^\/+/, ''))
-    : resolve(baseDir, trimmed);
-
-  if (!isPathWithinRoot(absPath, rootDir)) {
-    throw new Error(
-      `Refusing ${label} escaping --root boundary (${resolveCanonicalPath(rootDir)}): ${trimmed}`,
-    );
-  }
-  if (!existsSync(absPath)) {
-    throw new Error(`Missing ${label} file '${absPath}'.`);
-  }
-  if (!statSync(absPath).isFile()) {
-    throw new Error(`${label} must be a regular file: '${absPath}'.`);
-  }
-  return resolveCanonicalPath(absPath);
-}
-
-function extractAssetRefPaths(assetId, spec) {
-  if (typeof spec === 'string') {
-    return [{ field: 'path', value: spec }];
-  }
-  if (!isPlainObject(spec)) {
-    throw new Error(`Asset '${assetId}' must be a path string or asset object.`);
-  }
-  const paths = [];
-  for (const field of ['url', 'path', 'file', 'src', 'mesh', 'vat', 'gcol', 'audio', 'texture']) {
-    if (spec[field] !== undefined) {
-      if (typeof spec[field] !== 'string') {
-        throw new Error(`Asset '${assetId}.${field}' must be a string path.`);
-      }
-      paths.push({ field, value: spec[field] });
-    }
-  }
-  if (spec.textures !== undefined) {
-    if (Array.isArray(spec.textures)) {
-      spec.textures.forEach((item, idx) => {
-        if (typeof item !== 'string') {
-          throw new Error(`Asset '${assetId}.textures[${idx}]' must be a string path.`);
-        }
-        paths.push({ field: `textures[${idx}]`, value: item });
-      });
-    } else if (isPlainObject(spec.textures)) {
-      for (const [k, v] of Object.entries(spec.textures)) {
-        if (typeof v !== 'string') {
-          throw new Error(`Asset '${assetId}.textures.${k}' must be a string path.`);
-        }
-        paths.push({ field: `textures.${k}`, value: v });
-      }
-    } else {
-      throw new Error(`Asset '${assetId}.textures' must be an array or object of paths.`);
-    }
-  }
-  if (paths.length === 0 && !spec.builtin && spec.kind !== 'procedural') {
-    throw new Error(`Asset '${assetId}' does not specify a file path/url.`);
-  }
-  return paths;
-}
-
-function verifyVatFileTree(vatPath, rootDir) {
-  let vat;
-  try {
-    vat = JSON.parse(readFileSync(vatPath, 'utf8'));
-  } catch (err) {
-    throw new Error(
-      `Invalid JSON in VAT manifest '${vatPath}': ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  if (!isPlainObject(vat)) {
-    throw new Error(`Invalid VAT manifest '${vatPath}': expected JSON object.`);
-  }
-  if (vat.schema !== undefined && vat.schema !== 'gerry.vat/1') {
-    throw new Error(
-      `Unsupported VAT schema '${String(vat.schema)}' in '${vatPath}'. Expected 'gerry.vat/1'.`,
-    );
-  }
-  const vatDir = dirname(vatPath);
-  if (vat.mesh?.file) {
-    resolveSceneRefPath('VAT mesh', vat.mesh.file, vatDir, rootDir);
-  }
-  if (vat.textures?.position?.file) {
-    resolveSceneRefPath('VAT position texture', vat.textures.position.file, vatDir, rootDir);
-  }
-  if (vat.textures?.normal?.file) {
-    resolveSceneRefPath('VAT normal texture', vat.textures.normal.file, vatDir, rootDir);
-  }
+  return { cookerArgs: forwarded, json, timing, quiet, help: false };
 }
 
 export function validateSceneManifest(scene, options = {}) {
-  if (!isPlainObject(scene)) {
-    throw new Error('Invalid scene manifest: expected JSON object.');
-  }
-  if (scene.schema !== 'gerry.scene/1') {
-    throw new Error(
-      `Unsupported scene schema '${String(scene.schema)}'. Expected 'gerry.scene/1'.`,
-    );
-  }
-  if (scene.dim !== 2 && scene.dim !== 3) {
-    throw new Error(`Invalid scene 'dim' (${String(scene.dim)}). Expected 2 or 3.`);
-  }
-
   const rootDir = resolveCanonicalPath(options.rootDir ?? process.cwd());
   const sceneDir = resolveCanonicalPath(options.sceneDir ?? rootDir);
-
-  const gcolFiles = new Set();
-  const vatFiles = new Set();
-  const assetRegistry = new Map();
-
-  // 1. Validate `assets` entries and resolve all referenced files inside rootDir
-  if (scene.assets !== undefined) {
-    if (!isPlainObject(scene.assets)) {
-      throw new Error("Scene 'assets' must be a plain object mapping asset IDs to specs.");
-    }
-    const validateMaterialMaps = (labelPrefix, mat) => {
-      if (!isPlainObject(mat)) return [];
-      const out = [];
-      for (const mapField of ['albedoMapUrl', 'normalMapUrl', 'ormMapUrl', 'emissiveMapUrl']) {
-        if (mat[mapField] !== undefined) {
-          out.push(resolveSceneRefPath(`${labelPrefix}.${mapField}`, mat[mapField], sceneDir, rootDir));
-        }
-      }
-      return out;
-    };
-
-    for (const [assetId, rawSpec] of Object.entries(scene.assets)) {
-      if (!assetId) {
-        throw new Error('Scene assets cannot contain empty asset IDs.');
-      }
-      if (assetId === 'shapes') {
-        if (!isPlainObject(rawSpec)) {
-          throw new Error("Scene 'assets.shapes' must be a plain object.");
-        }
-        for (const [shapeKey, shapeSpec] of Object.entries(rawSpec)) {
-          if (!isPlainObject(shapeSpec)) {
-            throw new Error(`Scene 'assets.shapes.${shapeKey}' must be an object.`);
-          }
-          const resolved = [];
-          if (shapeSpec.mesh !== undefined) {
-            resolved.push(
-              resolveSceneRefPath(`assets.shapes.${shapeKey}.mesh`, shapeSpec.mesh, sceneDir, rootDir),
-            );
-          }
-          resolved.push(...validateMaterialMaps(`assets.shapes.${shapeKey}.material`, shapeSpec.material));
-          assetRegistry.set(shapeKey, { spec: shapeSpec, resolvedPaths: resolved });
-        }
-        continue;
-      }
-      if (assetId === 'vatArchetypes') {
-        const entries = Array.isArray(rawSpec)
-          ? rawSpec.map((item, idx) => [`vat[${idx}]`, item])
-          : isPlainObject(rawSpec)
-            ? Object.entries(rawSpec)
-            : null;
-        if (!entries) {
-          throw new Error("Scene 'assets.vatArchetypes' must be an array or object.");
-        }
-        for (const [vatKey, vatSpec] of entries) {
-          if (!isPlainObject(vatSpec)) {
-            throw new Error(`Scene 'assets.vatArchetypes.${vatKey}' must be an object.`);
-          }
-          const resolved = [];
-          if (vatSpec.meshUrl !== undefined) {
-            resolved.push(
-              resolveSceneRefPath(`assets.vatArchetypes.${vatKey}.meshUrl`, vatSpec.meshUrl, sceneDir, rootDir),
-            );
-          }
-          if (vatSpec.vatJsonUrl !== undefined) {
-            const vatAbs = resolveSceneRefPath(
-              `assets.vatArchetypes.${vatKey}.vatJsonUrl`,
-              vatSpec.vatJsonUrl,
-              sceneDir,
-              rootDir,
-            );
-            verifyVatFileTree(vatAbs, rootDir);
-            vatFiles.add(vatAbs);
-            resolved.push(vatAbs);
-          }
-          for (const texField of ['posKtx2Url', 'nrmKtx2Url', 'albedoUrl', 'normalUrl', 'ormUrl', 'emissiveUrl']) {
-            if (vatSpec[texField] !== undefined) {
-              resolved.push(
-                resolveSceneRefPath(`assets.vatArchetypes.${vatKey}.${texField}`, vatSpec[texField], sceneDir, rootDir),
-              );
-            }
-          }
-          resolved.push(...validateMaterialMaps(`assets.vatArchetypes.${vatKey}.material`, vatSpec.material));
-          assetRegistry.set(vatKey, { spec: vatSpec, resolvedPaths: resolved });
-          if (typeof vatSpec.shape === 'string' && vatSpec.shape && !assetRegistry.has(vatSpec.shape)) {
-            assetRegistry.set(vatSpec.shape, { spec: vatSpec, resolvedPaths: resolved });
-          }
-        }
-        continue;
-      }
-      if (assetId === 'heroArchetypes') {
-        const entries = Array.isArray(rawSpec)
-          ? rawSpec.map((item, idx) => [`hero[${idx}]`, item])
-          : isPlainObject(rawSpec)
-            ? Object.entries(rawSpec)
-            : null;
-        if (!entries) {
-          throw new Error("Scene 'assets.heroArchetypes' must be an array or object.");
-        }
-        for (const [heroKey, heroSpec] of entries) {
-          if (!isPlainObject(heroSpec) || typeof heroSpec.url !== 'string') {
-            throw new Error(`Scene 'assets.heroArchetypes.${heroKey}' must specify a valid 'url'.`);
-          }
-          const abs = resolveSceneRefPath(
-            `assets.heroArchetypes.${heroKey}.url`,
-            heroSpec.url,
-            sceneDir,
-            rootDir,
-          );
-          assetRegistry.set(heroKey, { spec: heroSpec, resolvedPaths: [abs] });
-        }
-        continue;
-      }
-      if (assetId === 'sounds') {
-        if (!isPlainObject(rawSpec)) {
-          throw new Error("Scene 'assets.sounds' must be a plain object.");
-        }
-        for (const [soundKey, soundSpec] of Object.entries(rawSpec)) {
-          const url = typeof soundSpec === 'string' ? soundSpec : isPlainObject(soundSpec) ? soundSpec.url : undefined;
-          if (typeof url !== 'string') {
-            throw new Error(`Scene 'assets.sounds.${soundKey}' must be a path string or { url }.`);
-          }
-          const abs = resolveSceneRefPath(`assets.sounds.${soundKey}`, url, sceneDir, rootDir);
-          assetRegistry.set(soundKey, { spec: soundSpec, resolvedPaths: [abs] });
-        }
-        continue;
-      }
-
-      const refPaths = extractAssetRefPaths(assetId, rawSpec);
-      const resolvedPaths = [];
-      for (const { field, value } of refPaths) {
-        const abs = resolveSceneRefPath(`asset '${assetId}.${field}'`, value, sceneDir, rootDir);
-        resolvedPaths.push(abs);
-        if (abs.toLowerCase().endsWith('.gcol')) {
-          gcolFiles.add(abs);
-        }
-        if (abs.toLowerCase().endsWith('.vat.json')) {
-          verifyVatFileTree(abs, rootDir);
-          vatFiles.add(abs);
-        }
-      }
-      assetRegistry.set(assetId, { spec: rawSpec, resolvedPaths });
-    }
+  let manifestShapes = options.manifestShapes;
+  if (!manifestShapes && typeof options.manifest === 'string' && options.manifest.length > 0) {
+    manifestShapes = loadManifestShapeNamesPassive(options.manifest, rootDir);
   }
 
-  // 1b. Validate optional environment, staticChunks, and decals texture references
-  if (isPlainObject(scene.environment) && scene.environment.iblUrl !== undefined) {
-    resolveSceneRefPath('environment.iblUrl', scene.environment.iblUrl, sceneDir, rootDir);
-  }
-  if (Array.isArray(scene.staticChunks)) {
-    for (let i = 0; i < scene.staticChunks.length; i++) {
-      const ch = scene.staticChunks[i];
-      if (!isPlainObject(ch)) {
-        throw new Error(`staticChunks[${i}] must be an object.`);
-      }
-      if (ch.url !== undefined) {
-        resolveSceneRefPath(`staticChunks[${i}].url`, ch.url, sceneDir, rootDir);
-      }
-      if (Array.isArray(ch.lodUrls)) {
-        for (let l = 0; l < ch.lodUrls.length; l++) {
-          resolveSceneRefPath(`staticChunks[${i}].lodUrls[${l}]`, ch.lodUrls[l], sceneDir, rootDir);
-        }
-      }
-    }
-  }
-  if (isPlainObject(scene.decals) && isPlainObject(scene.decals.atlas)) {
-    for (const field of ['albedoUrl', 'normalUrl', 'ormUrl']) {
-      if (scene.decals.atlas[field] !== undefined) {
-        resolveSceneRefPath(`decals.atlas.${field}`, scene.decals.atlas[field], sceneDir, rootDir);
-      }
-    }
-  }
+  const result = validateSceneDocument(scene, {
+    rootDir,
+    sceneDir,
+    strict: Boolean(options.strict),
+    manifestShapes,
+  });
 
-  // 2. Collect entity IDs & validate entity parent hierarchy (existence, cycles, topological order)
-  const entities = scene.entities ?? [];
-  if (!Array.isArray(entities)) {
-    throw new Error("Scene 'entities' must be an array.");
-  }
-
-  const entityIndexById = new Map();
-  const parentById = new Map();
-  for (let i = 0; i < entities.length; i++) {
-    const ent = entities[i];
-    if (!isPlainObject(ent)) {
-      throw new Error(`Entity at index ${i} must be an object.`);
-    }
-    const id = typeof ent.id === 'string' && ent.id.length > 0 ? ent.id : null;
-    if (!id) {
-      throw new Error(`Entity at index ${i} is missing non-empty string 'id'.`);
-    }
-    if (entityIndexById.has(id)) {
-      throw new Error(`Duplicate entity id '${id}' at index ${i}.`);
-    }
-    entityIndexById.set(id, i);
-    if (ent.parent !== undefined && ent.parent !== null) {
-      if (typeof ent.parent !== 'string' || ent.parent.length === 0) {
-        throw new Error(`Entity '${id}' has invalid 'parent' reference.`);
-      }
-      parentById.set(id, ent.parent);
-    }
-  }
-
-  // Verify every parent exists & detect cycles via 3-color DFS
-  for (const [id, parentId] of parentById.entries()) {
-    if (!entityIndexById.has(parentId)) {
-      throw new Error(`Entity '${id}' references missing parent '${parentId}'.`);
-    }
-  }
-  const visitState = new Map(); // 0/undef = unvisited, 1 = visiting, 2 = done
-  for (const id of entityIndexById.keys()) {
-    if (visitState.get(id) === 2) continue;
-    const chain = [];
-    let cur = id;
-    while (cur !== undefined) {
-      const state = visitState.get(cur);
-      if (state === 2) break;
-      if (state === 1) {
-        const cycleStart = chain.indexOf(cur);
-        const cyclePath = [...chain.slice(Math.max(0, cycleStart)), cur].join(' -> ');
-        throw new Error(`Entity parent cycle detected: ${cyclePath}.`);
-      }
-      visitState.set(cur, 1);
-      chain.push(cur);
-      cur = parentById.get(cur);
-    }
-    for (const visitedId of chain) {
-      visitState.set(visitedId, 2);
-    }
-  }
-
-  // Enforce strict topological ordering (parent before child)
-  for (let i = 0; i < entities.length; i++) {
-    const id = entities[i].id;
-    const parentId = parentById.get(id);
-    if (parentId !== undefined) {
-      const parentIdx = entityIndexById.get(parentId);
-      if (parentIdx > i) {
-        throw new Error(
-          `Entities must be topologically ordered (parent before child): '${id}' (index ${i}) appears before parent '${parentId}' (index ${parentIdx}).`,
-        );
-      }
-    }
-  }
-
-  // 3. Validate `collision` and `collision.groups`
-  const collisionGroups = new Set();
-  if (scene.collision !== undefined) {
-    if (!isPlainObject(scene.collision)) {
-      throw new Error("Scene 'collision' must be an object.");
-    }
-    const gcolRef =
-      scene.collision.gcol ??
-      scene.collision.url ??
-      scene.collision.path ??
-      scene.collision.file ??
-      scene.gcol;
-    if (typeof gcolRef !== 'string' || gcolRef.trim().length === 0) {
-      throw new Error("Scene 'collision' must specify a '.gcol' path or asset reference.");
-    }
-    if (assetRegistry.has(gcolRef)) {
-      const asset = assetRegistry.get(gcolRef);
-      const hasGcol = asset.resolvedPaths.some((p) => p.toLowerCase().endsWith('.gcol'));
-      if (!hasGcol) {
-        throw new Error(`Collision asset '${gcolRef}' does not reference a '.gcol' file.`);
-      }
-    } else {
-      const gcolAbs = resolveSceneRefPath('collision.gcol', gcolRef, sceneDir, rootDir);
-      if (!gcolAbs.toLowerCase().endsWith('.gcol')) {
-        throw new Error(`Collision reference '${gcolRef}' must point to a '.gcol' file.`);
-      }
-      gcolFiles.add(gcolAbs);
-    }
-
-    if (scene.collision.groups !== undefined) {
-      if (Array.isArray(scene.collision.groups)) {
-        for (let i = 0; i < scene.collision.groups.length; i++) {
-          const item = scene.collision.groups[i];
-          const groupName =
-            typeof item === 'string'
-              ? item
-              : isPlainObject(item)
-                ? item.id ?? item.name
-                : null;
-          if (typeof groupName !== 'string' || groupName.length === 0) {
-            throw new Error(`Invalid collision.groups[${i}] entry.`);
-          }
-          if (collisionGroups.has(groupName)) {
-            throw new Error(`Duplicate collision group '${groupName}'.`);
-          }
-          collisionGroups.add(groupName);
-          if (isPlainObject(item) && item.entity !== undefined && !entityIndexById.has(item.entity)) {
-            throw new Error(
-              `Collision group '${groupName}' references unknown entity '${String(item.entity)}'.`,
-            );
-          }
-        }
-      } else if (isPlainObject(scene.collision.groups)) {
-        for (const [groupName, groupSpec] of Object.entries(scene.collision.groups)) {
-          if (!groupName) {
-            throw new Error('collision.groups cannot contain empty group names.');
-          }
-          collisionGroups.add(groupName);
-          if (isPlainObject(groupSpec)) {
-            if (groupSpec.entity !== undefined && !entityIndexById.has(groupSpec.entity)) {
-              throw new Error(
-                `Collision group '${groupName}' references unknown entity '${String(groupSpec.entity)}'.`,
-              );
-            }
-            if (groupSpec.asset !== undefined && !assetRegistry.has(groupSpec.asset)) {
-              throw new Error(
-                `Collision group '${groupName}' references unknown asset '${String(groupSpec.asset)}'.`,
-              );
-            }
-          }
-        }
-      } else {
-        throw new Error("Scene 'collision.groups' must be an object or array.");
-      }
-    }
-  } else if (scene.gcol !== undefined) {
-    const gcolAbs = resolveSceneRefPath('scene.gcol', scene.gcol, sceneDir, rootDir);
-    if (!gcolAbs.toLowerCase().endsWith('.gcol')) {
-      throw new Error(`Scene 'gcol' reference '${scene.gcol}' must point to a '.gcol' file.`);
-    }
-    gcolFiles.add(gcolAbs);
-  }
-
-  // 4. Validate `audio.emitters`
-  const audioEmitterIds = new Set();
-  let audioEmitterCount = 0;
-  if (scene.audio !== undefined) {
-    if (!isPlainObject(scene.audio)) {
-      throw new Error("Scene 'audio' must be an object.");
-    }
-    if (scene.audio.emitters !== undefined) {
-      const emitterEntries = Array.isArray(scene.audio.emitters)
-        ? scene.audio.emitters.map((em, idx) => [em?.id ?? `emitter[${idx}]`, em])
-        : isPlainObject(scene.audio.emitters)
-          ? Object.entries(scene.audio.emitters)
-          : null;
-      if (!emitterEntries) {
-        throw new Error("Scene 'audio.emitters' must be an array or object.");
-      }
-      audioEmitterCount = emitterEntries.length;
-      for (const [emitterKey, em] of emitterEntries) {
-        if (!isPlainObject(em)) {
-          throw new Error(`Audio emitter '${emitterKey}' must be an object.`);
-        }
-        if (typeof em.id === 'string' && em.id.length > 0) {
-          if (audioEmitterIds.has(em.id)) {
-            throw new Error(`Duplicate audio emitter id '${em.id}'.`);
-          }
-          audioEmitterIds.add(em.id);
-        } else if (!Array.isArray(scene.audio.emitters)) {
-          audioEmitterIds.add(emitterKey);
-        }
-
-        const assetRef = em.asset ?? em.sound;
-        if (assetRef !== undefined) {
-          if (typeof assetRef !== 'string' || assetRef.length === 0) {
-            throw new Error(`Audio emitter '${emitterKey}' has invalid asset/sound reference.`);
-          }
-          if (!em.builtin && !assetRef.startsWith('builtin:') && !assetRegistry.has(assetRef)) {
-            throw new Error(
-              `Audio emitter '${emitterKey}' references unknown asset '${assetRef}'.`,
-            );
-          }
-        }
-        const pathRef = em.url ?? em.path ?? em.file;
-        if (pathRef !== undefined) {
-          resolveSceneRefPath(`audio emitter '${emitterKey}'`, pathRef, sceneDir, rootDir);
-        }
-        const entityRef = em.entity ?? em.attach;
-        if (entityRef !== undefined && !entityIndexById.has(entityRef)) {
-          throw new Error(
-            `Audio emitter '${emitterKey}' references unknown entity '${String(entityRef)}'.`,
-          );
-        }
-        if (em.bus !== undefined && !VALID_AUDIO_BUSES.has(em.bus)) {
-          throw new Error(
-            `Audio emitter '${emitterKey}' specifies invalid bus '${String(em.bus)}'.`,
-          );
-        }
-      }
-    }
-  }
-
-  // 5. Validate entity references to `assets`, `.vat.json`, `.gcol`, `collision.groups`, and `audio.emitters`
-  for (const ent of entities) {
-    const id = ent.id;
-    const assetKey = ent.asset ?? ent.assetId;
-    if (assetKey !== undefined) {
-      if (typeof assetKey !== 'string' || !assetRegistry.has(assetKey)) {
-        throw new Error(`Entity '${id}' references unknown asset '${String(assetKey)}'.`);
-      }
-    }
-
-    const vatRef = ent.vat ?? ent.vatUrl;
-    if (vatRef !== undefined) {
-      if (typeof vatRef !== 'string' || vatRef.length === 0) {
-        throw new Error(`Entity '${id}' has invalid 'vat' reference.`);
-      }
-      if (assetRegistry.has(vatRef)) {
-        const asset = assetRegistry.get(vatRef);
-        const hasVat = asset.resolvedPaths.some((p) => p.toLowerCase().endsWith('.vat.json'));
-        if (!hasVat) {
-          throw new Error(`Entity '${id}' VAT asset '${vatRef}' does not point to a '.vat.json' manifest.`);
-        }
-      } else {
-        const vatAbs = resolveSceneRefPath(`entity '${id}.vat'`, vatRef, sceneDir, rootDir);
-        if (!vatAbs.toLowerCase().endsWith('.vat.json')) {
-          throw new Error(`Entity '${id}' VAT path '${vatRef}' must point to a '.vat.json' file.`);
-        }
-        verifyVatFileTree(vatAbs, rootDir);
-        vatFiles.add(vatAbs);
-      }
-    }
-
-    const meshRef = ent.mesh ?? ent.meshUrl;
-    if (meshRef !== undefined) {
-      if (typeof meshRef !== 'string' || meshRef.length === 0) {
-        throw new Error(`Entity '${id}' has invalid 'mesh' reference.`);
-      }
-      if (!assetRegistry.has(meshRef)) {
-        resolveSceneRefPath(`entity '${id}.mesh'`, meshRef, sceneDir, rootDir);
-      }
-    }
-
-    const entGcolRef = ent.gcol;
-    if (entGcolRef !== undefined) {
-      if (typeof entGcolRef !== 'string' || entGcolRef.length === 0) {
-        throw new Error(`Entity '${id}' has invalid 'gcol' reference.`);
-      }
-      if (assetRegistry.has(entGcolRef)) {
-        const asset = assetRegistry.get(entGcolRef);
-        if (!asset.resolvedPaths.some((p) => p.toLowerCase().endsWith('.gcol'))) {
-          throw new Error(`Entity '${id}' gcol asset '${entGcolRef}' does not point to a '.gcol' file.`);
-        }
-      } else {
-        const gcolAbs = resolveSceneRefPath(`entity '${id}.gcol'`, entGcolRef, sceneDir, rootDir);
-        if (!gcolAbs.toLowerCase().endsWith('.gcol')) {
-          throw new Error(`Entity '${id}' gcol path '${entGcolRef}' must point to a '.gcol' file.`);
-        }
-        gcolFiles.add(gcolAbs);
-      }
-    }
-
-    const groupRef = ent.collisionGroup ?? ent.group ?? ent.collision?.group;
-    if (groupRef !== undefined) {
-      if (typeof groupRef !== 'string' || !collisionGroups.has(groupRef)) {
-        throw new Error(
-          `Entity '${id}' references unknown collision group '${String(groupRef)}'.`,
-        );
-      }
-    }
-
-    const emitterRef = ent.emitter ?? (typeof ent.audio === 'string' ? ent.audio : undefined);
-    if (emitterRef !== undefined && !audioEmitterIds.has(emitterRef) && !assetRegistry.has(emitterRef)) {
-      throw new Error(
-        `Entity '${id}' references unknown audio emitter or asset '${String(emitterRef)}'.`,
-      );
-    }
+  if (!result.ok) {
+    const firstErr = result.diagnostics.find((d) => d.severity === 'error') ?? result.diagnostics[0];
+    const err = new Error(firstErr?.message ?? 'Scene validation failed.');
+    err.validation = result;
+    throw err;
   }
 
   return {
     status: 'ok',
-    schema: scene.schema,
-    dim: scene.dim,
-    rootDir,
-    assetCount: assetRegistry.size,
-    entityCount: entities.length,
-    collisionGroupCount: collisionGroups.size,
-    audioEmitterCount,
-    gcolFiles: [...gcolFiles].sort(),
-    vatFiles: [...vatFiles].sort(),
+    schema: result.schema,
+    dim: result.dim,
+    rootDir: result.rootDir,
+    assetCount: result.assetCount,
+    entityCount: result.entityCount,
+    collisionGroupCount: result.collisionGroupCount,
+    audioEmitterCount: result.audioEmitterCount,
+    gcolFiles: result.gcolFiles,
+    vatFiles: result.vatFiles,
+    diagnostics: result.diagnostics,
+    warnings: result.warnings,
+    warningCount: result.warningCount,
+    errorCount: result.errorCount,
+    strict: result.strict,
   };
 }
 
@@ -892,6 +338,9 @@ export function cookScene(scenePathRaw, options = {}) {
   const summary = validateSceneManifest(parsed, {
     rootDir,
     sceneDir: dirname(absScenePath),
+    strict: options.strict,
+    manifest: options.manifest,
+    manifestShapes: options.manifestShapes,
   });
 
   const baseResult = {
@@ -977,12 +426,13 @@ export function cookBundle(scenePathRaw, outPathOrOptions, maybeOptions) {
     );
   }
 
-  if (isPlainObject(parsed) && parsed.dim !== undefined) {
-    validateSceneManifest(parsed, {
-      rootDir,
-      sceneDir: dirname(absScenePath),
-    });
-  }
+  validateSceneManifest(parsed, {
+    rootDir,
+    sceneDir: dirname(absScenePath),
+    strict: options.strict,
+    manifest: options.manifest,
+    manifestShapes: options.manifestShapes,
+  });
 
   const effectiveOut = outPathRaw ?? deriveDefaultBundleOutPath(absScenePath);
   if (typeof effectiveOut !== 'string' || effectiveOut.trim().length === 0) {
@@ -1007,6 +457,9 @@ function parseCookSceneArgs(args) {
   let root;
   let bundle = false;
   let bundleOut;
+  let strict = false;
+  let manifest;
+  let timing = false;
   let json = false;
   let quiet = false;
   let help = false;
@@ -1031,6 +484,14 @@ function parseCookSceneArgs(args) {
       json = true;
       continue;
     }
+    if (raw === '--timing') {
+      timing = true;
+      continue;
+    }
+    if (raw === '--strict') {
+      strict = true;
+      continue;
+    }
     if (raw === '--quiet' || raw === '-q') {
       quiet = true;
       continue;
@@ -1045,6 +506,14 @@ function parseCookSceneArgs(args) {
         throw new Error('Missing or invalid directory path for --root.');
       }
       root = val;
+      continue;
+    }
+    if (flag === '--manifest') {
+      const val = inlineVal !== undefined ? inlineVal : args[++i];
+      if (!val || val.startsWith('-')) {
+        throw new Error('Missing or invalid file path for --manifest.');
+      }
+      manifest = val;
       continue;
     }
     if (flag === '--bundle') {
@@ -1075,13 +544,16 @@ function parseCookSceneArgs(args) {
     positionals.push(raw);
   }
 
-  return { root, bundle, bundleOut, json, quiet, help, positionals };
+  return { root, bundle, bundleOut, strict, manifest, timing, json, quiet, help, positionals };
 }
 
 function parseCookBundleArgs(args) {
   let root;
   let out;
+  let manifest;
   let check = false;
+  let strict = false;
+  let timing = false;
   let json = false;
   let quiet = false;
   let help = false;
@@ -1104,6 +576,14 @@ function parseCookBundleArgs(args) {
     }
     if (raw === '--json') {
       json = true;
+      continue;
+    }
+    if (raw === '--timing') {
+      timing = true;
+      continue;
+    }
+    if (raw === '--strict') {
+      strict = true;
       continue;
     }
     if (raw === '--quiet' || raw === '-q') {
@@ -1134,13 +614,21 @@ function parseCookBundleArgs(args) {
       out = val;
       continue;
     }
+    if (flag === '--manifest') {
+      const val = inlineVal !== undefined ? inlineVal : args[++i];
+      if (!val || val.startsWith('-')) {
+        throw new Error('Missing or invalid file path for --manifest.');
+      }
+      manifest = val;
+      continue;
+    }
     if (raw.startsWith('-')) {
       throw new Error(`Unknown flag '${raw}' for 'gerry cook bundle'.`);
     }
     positionals.push(raw);
   }
 
-  return { root, out, check, json, quiet, help, positionals };
+  return { root, out, manifest, check, strict, timing, json, quiet, help, positionals };
 }
 
 function argValueStartsWith(raw) {
@@ -1148,113 +636,271 @@ function argValueStartsWith(raw) {
 }
 
 export async function runCookCommand(argv, options = {}) {
+  const startedAt = performance.now();
   const [sub, ...rest] = argv;
+  const wantsJsonFallback = rest.includes('--json') || Boolean(options.json);
+  const wantsTimingFallback = rest.includes('--timing') || Boolean(options.timing);
+
   if (!sub || sub === '--help' || sub === '-h') {
     if (!options.quiet) {
       console.log(`Usage:
-  gerry cook scene <path/to/scene.gscene.json> [--root <dir>] [--bundle [<out.gscnb>]] [--json]
-  gerry cook bundle <path/to/scene.gscene.json> [--out <out.gscnb>] [--root <dir>] [--check] [--json]
-  gerry cook collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--check] [--root <dir>]
-  gerry cook vat <in.glb> <outDir>/<name> --clips <spec> [options]
-  gerry cook mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--check] [--root <dir>]`);
+  gerry cook scene <path/to/scene.gscene.json> [--root <dir>] [--bundle [<out.gscnb>]] [--manifest <path>] [--strict] [--timing] [--json]
+  gerry cook bundle <path/to/scene.gscene.json> [--out <out.gscnb>] [--root <dir>] [--manifest <path>] [--check] [--strict] [--timing] [--json]
+  gerry cook collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--check] [--root <dir>] [--timing] [--json]
+  gerry cook vat <in.glb> <outDir>/<name> --clips <spec> [options] [--timing] [--json]
+  gerry cook mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--check] [--root <dir>] [--timing] [--json]`);
     }
     return EXIT_OK;
   }
 
   if (!COOK_SUBCOMMANDS.has(sub)) {
-    throw new Error(
-      `Unknown 'gerry cook' target '${sub}'. Expected collision|vat|mesh|scene|bundle.`,
-    );
+    const msg = `Unknown 'gerry cook' target '${sub}'. Expected collision|vat|mesh|scene|bundle.`;
+    if (wantsJsonFallback) {
+      printCliJsonEnvelope({
+        command: 'cook',
+        ok: false,
+        summary: null,
+        diagnostics: [{ code: 'GE_COOK_SUBCOMMAND', severity: 'error', path: '/', message: msg }],
+        timing: wantsTimingFallback,
+        durationMs: performance.now() - startedAt,
+        baseDir: options.cwd ?? process.cwd(),
+      });
+      return EXIT_ERROR;
+    }
+    throw new Error(msg);
   }
 
   if (sub === 'scene') {
-    const parsed = parseCookSceneArgs(rest);
-    if (parsed.help) {
-      if (!options.quiet) {
-        console.log(
-          'Usage: gerry cook scene <path/to/scene.gscene.json> [--root <dir>] [--bundle [<out.gscnb>]] [--json]',
+    let parsed;
+    try {
+      parsed = parseCookSceneArgs(rest);
+      if (parsed.help) {
+        if (!options.quiet) {
+          console.log(
+            'Usage: gerry cook scene <path/to/scene.gscene.json> [--root <dir>] [--bundle [<out.gscnb>]] [--manifest <path>] [--strict] [--timing] [--json]',
+          );
+        }
+        return EXIT_OK;
+      }
+      if (parsed.positionals.length !== 1) {
+        throw new Error(
+          `'gerry cook scene' expects exactly 1 <scene.gscene.json> path, got ${parsed.positionals.length}.`,
         );
       }
+      const summary = cookScene(parsed.positionals[0], {
+        cwd: options.cwd,
+        root: parsed.root,
+        bundle: parsed.bundleOut ?? parsed.bundle,
+        strict: parsed.strict || options.strict,
+        manifest: parsed.manifest,
+      });
+      const diagnostics = summary.diagnostics ?? [];
+      if (parsed.json || options.json) {
+        const { diagnostics: _omitDiags, warnings: _omitWarnings, ...cleanSummary } = summary;
+        printCliJsonEnvelope({
+          command: 'cook scene',
+          ok: true,
+          summary: cleanSummary,
+          diagnostics,
+          timing: Boolean(parsed.timing || options.timing),
+          durationMs: performance.now() - startedAt,
+          baseDir: summary.rootDir ?? options.cwd ?? process.cwd(),
+        });
+      } else if (!parsed.quiet && !options.quiet) {
+        const bundleInfo = summary.bundle
+          ? `, bundle='${summary.bundle.outPath}' (${summary.bundle.entryCount} entries, ${summary.bundle.totalBytes} B)`
+          : '';
+        console.log(
+          `[gerry] Validated scene '${summary.scenePath}' (dim=${summary.dim}, entities=${summary.entityCount}, assets=${summary.assetCount}, gcol=${summary.gcolFiles.length}, vat=${summary.vatFiles.length}${bundleInfo}).`,
+        );
+        for (const w of summary.warnings ?? []) {
+          console.warn(`[gerry] WARN: ${w}`);
+        }
+      }
       return EXIT_OK;
+    } catch (err) {
+      if (parsed?.json || wantsJsonFallback) {
+        const diags = err?.validation?.diagnostics ?? [
+          {
+            code: 'GE_COOK_SCENE_ERROR',
+            severity: 'error',
+            path: '/',
+            message: err instanceof Error ? err.message : String(err),
+          },
+        ];
+        printCliJsonEnvelope({
+          command: 'cook scene',
+          ok: false,
+          summary: null,
+          diagnostics: diags,
+          timing: Boolean(parsed?.timing || wantsTimingFallback),
+          durationMs: performance.now() - startedAt,
+          baseDir: parsed?.root ? resolve(options.cwd ?? process.cwd(), parsed.root) : options.cwd ?? process.cwd(),
+        });
+        return EXIT_ERROR;
+      }
+      throw err;
     }
-    if (parsed.positionals.length !== 1) {
-      throw new Error(
-        `'gerry cook scene' expects exactly 1 <scene.gscene.json> path, got ${parsed.positionals.length}.`,
-      );
-    }
-    const summary = cookScene(parsed.positionals[0], {
-      cwd: options.cwd,
-      root: parsed.root,
-      bundle: parsed.bundleOut ?? parsed.bundle,
-    });
-    if (parsed.json || options.json) {
-      console.log(JSON.stringify(summary, null, 2));
-    } else if (!parsed.quiet && !options.quiet) {
-      const bundleInfo = summary.bundle
-        ? `, bundle='${summary.bundle.outPath}' (${summary.bundle.entryCount} entries, ${summary.bundle.totalBytes} B)`
-        : '';
-      console.log(
-        `[gerry] Validated scene '${summary.scenePath}' (dim=${summary.dim}, entities=${summary.entityCount}, assets=${summary.assetCount}, gcol=${summary.gcolFiles.length}, vat=${summary.vatFiles.length}${bundleInfo}).`,
-      );
-    }
-    return EXIT_OK;
   }
 
   if (sub === 'bundle') {
-    const parsed = parseCookBundleArgs(rest);
-    if (parsed.help) {
-      if (!options.quiet) {
+    let parsed;
+    try {
+      parsed = parseCookBundleArgs(rest);
+      if (parsed.help) {
+        if (!options.quiet) {
+          console.log(
+            'Usage: gerry cook bundle <path/to/scene.gscene.json> [--out <out.gscnb>] [--root <dir>] [--manifest <path>] [--check] [--strict] [--timing] [--json]',
+          );
+        }
+        return EXIT_OK;
+      }
+      if (parsed.positionals.length !== 1 && !(parsed.positionals.length === 2 && !parsed.out)) {
+        throw new Error(
+          `'gerry cook bundle' expects <scene.gscene.json> [--out <out.gscnb>], got ${parsed.positionals.length} positional args.`,
+        );
+      }
+      const inScene = parsed.positionals[0];
+      const outPath = parsed.out ?? parsed.positionals[1];
+      let cookSceneBundleFn;
+      if (options.cookerPath || options.projectRoot) {
+        const modPath = resolveBundleCookerPath(options);
+        const loaded = await import(pathToFileURL(modPath).href);
+        cookSceneBundleFn = loaded.cookSceneBundleFile;
+      } else {
+        cookSceneBundleFn = null;
+      }
+
+      let summary;
+      let validationSummary = null;
+      if (cookSceneBundleFn) {
+        const cwd = resolve(options.cwd ?? process.cwd());
+        const absScene = resolve(cwd, inScene);
+        const rootDir = parsed.root ? resolve(cwd, parsed.root) : dirname(absScene);
+        if (parsed.root) {
+          if (CONTROL_CHAR_RE.test(parsed.root)) {
+            throw new Error('Invalid --root directory path.');
+          }
+          if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) {
+            throw new Error(`--root directory not found: '${rootDir}'.`);
+          }
+          if (!isPathWithinRoot(absScene, rootDir)) {
+            throw new Error(
+              `Refusing scene manifest outside --root boundary (${resolveCanonicalPath(rootDir)}): ${absScene}`,
+            );
+          }
+        }
+        if (!existsSync(absScene) || !statSync(absScene).isFile()) {
+          throw new Error(`Scene manifest file not found: '${absScene}'.`);
+        }
+        const parsedScene = JSON.parse(readFileSync(absScene, 'utf8'));
+        validationSummary = validateSceneManifest(parsedScene, {
+          rootDir,
+          sceneDir: dirname(absScene),
+          strict: parsed.strict || options.strict,
+          manifest: parsed.manifest,
+        });
+        const absOut = resolve(cwd, outPath ?? deriveDefaultBundleOutPath(absScene));
+        summary = cookSceneBundleFn(absScene, absOut, {
+          rootDir,
+          checkOnly: parsed.check,
+        });
+      } else {
+        const cwd = resolve(options.cwd ?? process.cwd());
+        const absScene = resolve(cwd, inScene);
+        const rootDir = parsed.root ? resolve(cwd, parsed.root) : dirname(absScene);
+        if (existsSync(absScene) && statSync(absScene).isFile()) {
+          try {
+            const rawObj = JSON.parse(readFileSync(absScene, 'utf8'));
+            if (isPathWithinRoot(absScene, rootDir)) {
+              validationSummary = validateSceneManifest(rawObj, {
+                rootDir,
+                sceneDir: dirname(absScene),
+                strict: parsed.strict || options.strict,
+                manifest: parsed.manifest,
+              });
+            }
+          } catch {
+            // cookBundle handles throwing canonical error cleanly
+          }
+        }
+        summary = cookBundle(inScene, outPath, {
+          cwd: options.cwd,
+          root: parsed.root,
+          check: parsed.check,
+          strict: parsed.strict || options.strict,
+          manifest: parsed.manifest,
+        });
+      }
+
+      if (parsed.json || options.json) {
+        printCliJsonEnvelope({
+          command: 'cook bundle',
+          ok: true,
+          summary,
+          diagnostics: validationSummary?.diagnostics ?? [],
+          timing: Boolean(parsed.timing || options.timing),
+          durationMs: performance.now() - startedAt,
+          baseDir: summary.rootDir ?? options.cwd ?? process.cwd(),
+        });
+      } else if (!parsed.quiet && !options.quiet) {
         console.log(
-          'Usage: gerry cook bundle <path/to/scene.gscene.json> [--out <out.gscnb>] [--root <dir>] [--check] [--json]',
+          `[gerry] Packed .gscnb '${summary.outPath}' (${summary.entryCount} entries, ${summary.assetCount} assets, ${summary.deduplicatedRefs} deduplicated, ${summary.totalBytes} B, fnv1a64=0x${summary.fnv1a64Hex}).`,
         );
       }
       return EXIT_OK;
+    } catch (err) {
+      if (parsed?.json || wantsJsonFallback) {
+        const diags = err?.validation?.diagnostics ?? [
+          {
+            code: 'GE_COOK_BUNDLE_ERROR',
+            severity: 'error',
+            path: '/',
+            message: err instanceof Error ? err.message : String(err),
+          },
+        ];
+        printCliJsonEnvelope({
+          command: 'cook bundle',
+          ok: false,
+          summary: null,
+          diagnostics: diags,
+          timing: Boolean(parsed?.timing || wantsTimingFallback),
+          durationMs: performance.now() - startedAt,
+          baseDir: parsed?.root ? resolve(options.cwd ?? process.cwd(), parsed.root) : options.cwd ?? process.cwd(),
+        });
+        return EXIT_ERROR;
+      }
+      throw err;
     }
-    if (parsed.positionals.length !== 1 && !(parsed.positionals.length === 2 && !parsed.out)) {
-      throw new Error(
-        `'gerry cook bundle' expects <scene.gscene.json> [--out <out.gscnb>], got ${parsed.positionals.length} positional args.`,
-      );
-    }
-    const inScene = parsed.positionals[0];
-    const outPath = parsed.out ?? parsed.positionals[1];
-    let cookSceneBundleFn;
-    if (options.cookerPath || options.projectRoot) {
-      const modPath = resolveBundleCookerPath(options);
-      const loaded = await import(pathToFileURL(modPath).href);
-      cookSceneBundleFn = loaded.cookSceneBundleFile;
-    } else {
-      cookSceneBundleFn = null;
-    }
-
-    let summary;
-    if (cookSceneBundleFn) {
-      const cwd = resolve(options.cwd ?? process.cwd());
-      const absScene = resolve(cwd, inScene);
-      const rootDir = parsed.root ? resolve(cwd, parsed.root) : dirname(absScene);
-      const absOut = resolve(cwd, outPath ?? deriveDefaultBundleOutPath(absScene));
-      summary = cookSceneBundleFn(absScene, absOut, {
-        rootDir,
-        checkOnly: parsed.check,
-      });
-    } else {
-      summary = cookBundle(inScene, outPath, {
-        cwd: options.cwd,
-        root: parsed.root,
-        check: parsed.check,
-      });
-    }
-
-    if (parsed.json || options.json) {
-      console.log(JSON.stringify(summary, null, 2));
-    } else if (!parsed.quiet && !options.quiet) {
-      console.log(
-        `[gerry] Packed .gscnb '${summary.outPath}' (${summary.entryCount} entries, ${summary.assetCount} assets, ${summary.deduplicatedRefs} deduplicated, ${summary.totalBytes} B, fnv1a64=0x${summary.fnv1a64Hex}).`,
-      );
-    }
-    return EXIT_OK;
   }
 
-  const { cookerArgs, json, quiet, help } = buildCookerArgs(sub, rest);
+  let built;
+  try {
+    built = buildCookerArgs(sub, rest);
+  } catch (err) {
+    if (wantsJsonFallback) {
+      printCliJsonEnvelope({
+        command: `cook ${sub}`,
+        ok: false,
+        summary: null,
+        diagnostics: [
+          {
+            code: 'GE_COOK_ARGS',
+            severity: 'error',
+            path: '/',
+            message: err instanceof Error ? err.message : String(err),
+          },
+        ],
+        timing: wantsTimingFallback,
+        durationMs: performance.now() - startedAt,
+        baseDir: options.cwd ?? process.cwd(),
+      });
+      return EXIT_ERROR;
+    }
+    throw err;
+  }
+
+  const { cookerArgs, json, timing, quiet, help } = built;
   const cookerPath = resolveAssetCookerPath(options);
   const bundledMaterialsPath = resolve(dirname(cookerPath), 'collision-materials.json');
   const effectiveCookerArgs = [...cookerArgs];
@@ -1267,6 +913,12 @@ export async function runCookCommand(argv, options = {}) {
   ) {
     effectiveCookerArgs.push('--materials', bundledMaterialsPath);
   }
+  if (!help && (json || options.json) && !effectiveCookerArgs.includes('--json')) {
+    effectiveCookerArgs.push('--json');
+  }
+  if (!help && (timing || options.timing) && !effectiveCookerArgs.includes('--timing')) {
+    effectiveCookerArgs.push('--timing');
+  }
 
   const spawn = options.spawnSync ?? spawnSync;
   const isQuiet = (quiet || options.quiet) && !json && !options.json && !help;
@@ -1278,6 +930,25 @@ export async function runCookCommand(argv, options = {}) {
   });
 
   if (proc?.error) {
+    if (json || options.json) {
+      printCliJsonEnvelope({
+        command: `cook ${sub}`,
+        ok: false,
+        summary: null,
+        diagnostics: [
+          {
+            code: 'GE_COOK_SPAWN_ERROR',
+            severity: 'error',
+            path: '/',
+            message: `Failed to invoke asset-cooker '${cookerPath}': ${proc.error.message}`,
+          },
+        ],
+        timing: Boolean(timing || options.timing),
+        durationMs: performance.now() - startedAt,
+        baseDir: options.cwd ?? process.cwd(),
+      });
+      return EXIT_ERROR;
+    }
     throw new Error(
       `Failed to invoke asset-cooker '${cookerPath}': ${proc.error.message}`,
     );
