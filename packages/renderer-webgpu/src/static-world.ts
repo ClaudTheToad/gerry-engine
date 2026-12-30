@@ -391,6 +391,15 @@ export class StaticWorldChunkBuilder {
     return Array.from(this.chunks.values());
   }
 
+  /** Sums draw calls across all resident static world chunks without heap allocations. */
+  public getTotalDrawCalls(): number {
+    let total = 0;
+    for (const chunk of this.chunks.values()) {
+      total += chunk.drawCallCount;
+    }
+    return total;
+  }
+
   public getDynamicNode(name: string): THREE.Object3D | undefined {
     return this.dynamicNodesByName.get(name)?.obj;
   }

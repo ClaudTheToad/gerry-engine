@@ -5,9 +5,11 @@ import type {
   EngineRenderer,
   NavDebugLayerOptions,
   NavInfoSnapshot,
+  ProjectWorldAabbResult,
   ProjectedDecalDesc,
   QualityPreset,
   RenderBackendKind,
+  RendererOverlaysVisibility,
 } from '@gerry-engine/renderer-webgpu';
 
 export type EngineHostMode = 'worker-sab' | 'main-fallback';
@@ -325,6 +327,181 @@ export interface EngineStateProbeSnapshot {
   readonly uiState: Float32Array;
 }
 
+export interface WorkerManifestActionMeta {
+  readonly keys?: readonly string[];
+  readonly mouse?: readonly number[];
+  readonly pad?: readonly number[];
+  readonly axis?: {
+    readonly index: number;
+    readonly threshold?: number;
+  };
+}
+
+export interface WorkerManifestMeta {
+  readonly actions?: Readonly<Record<string, WorkerManifestActionMeta>>;
+  readonly world?: {
+    readonly dim?: 2 | 3;
+    readonly seed?: number;
+    readonly quality?: string;
+  };
+}
+
+export interface InspectorInputInjection {
+  readonly heldActions?: readonly number[];
+  readonly pressedActions?: readonly number[];
+  readonly releasedActions?: readonly number[];
+  readonly mouseDx?: number;
+  readonly mouseDy?: number;
+  readonly wheel?: number;
+  readonly axes?: readonly [number?, number?, number?, number?, number?, number?];
+  readonly statusFlags?: number;
+  readonly durationTicks?: number;
+}
+
+export interface StepTicksResult {
+  readonly tickCount: number;
+  readonly metrics: EngineRuntimeMetrics;
+}
+
+export interface InspectPhysicsQueryRequest {
+  readonly kind:
+    | 'rayClosest'
+    | 'rayAny'
+    | 'sphereCast'
+    | 'capsuleCast'
+    | 'boxCast'
+    | 'sphereOverlap'
+    | 'pointProject';
+  readonly origin: readonly [number, number, number];
+  readonly dirOrExtents?: readonly [number, number, number];
+  readonly maxToi?: number;
+  readonly radius?: number;
+  readonly halfHeight?: number;
+  readonly halfExtents?: readonly [number, number, number];
+  readonly maxHits?: number;
+  readonly flags?: number;
+  readonly groupsU32?: number;
+  readonly excludeEntity?: number;
+}
+
+export interface InspectPhysicsHit {
+  readonly entity: number;
+  readonly staticShapeIdx: number;
+  readonly toi: number;
+  readonly flags: number;
+  readonly isStatic: boolean;
+  readonly isDynamic: boolean;
+  readonly isSensor: boolean;
+  readonly startedInside: boolean;
+  readonly point: [number, number, number];
+  readonly materialId: number;
+  readonly normal: [number, number, number];
+}
+
+export interface InspectPhysicsQueryResult {
+  readonly available: boolean;
+  readonly tick: number;
+  readonly hitCount: number;
+  readonly droppedHits: number;
+  readonly hits: readonly InspectPhysicsHit[];
+}
+
+export interface InspectNavQueryResult {
+  readonly available: boolean;
+  readonly connected: boolean;
+  readonly from: {
+    readonly x: number;
+    readonly z: number;
+    readonly status: number;
+    readonly dx: number;
+    readonly dz: number;
+  };
+  readonly to: {
+    readonly x: number;
+    readonly z: number;
+    readonly status: number;
+    readonly dx: number;
+    readonly dz: number;
+  };
+}
+
+export interface InspectCharStateResult {
+  readonly available: boolean;
+  readonly entity: number;
+  readonly found: boolean;
+  readonly pos: [number, number, number];
+  readonly translation: [number, number, number];
+  readonly grounded: boolean;
+  readonly sliding: boolean;
+}
+
+export interface InspectDebugDrawPrimitive {
+  readonly kind: number;
+  readonly flags: number;
+  readonly category: number;
+  readonly colorRgba8: number;
+  readonly p0: [number, number, number];
+  readonly p1: [number, number, number];
+}
+
+export interface InspectDebugDrawResult {
+  readonly available: boolean;
+  readonly tick: number;
+  readonly frameEpoch: number;
+  readonly capacity: number;
+  readonly count: number;
+  readonly dropped: number;
+  readonly categoryMask: number;
+  readonly primitives: readonly InspectDebugDrawPrimitive[];
+}
+
+export interface InspectGameEventRecord {
+  readonly kind: number;
+  readonly flags: number;
+  readonly aux16: number;
+  readonly a: number;
+  readonly b: number;
+  readonly pos: [number, number, number];
+  readonly magnitude: number;
+  readonly tick: number;
+}
+
+export interface InspectEventsResult {
+  readonly available: boolean;
+  readonly capacity: number;
+  readonly count: number;
+  readonly dropped: number;
+  readonly frameEpoch: number;
+  readonly events: readonly InspectGameEventRecord[];
+}
+
+export interface InspectStaticColliderRecord {
+  readonly index: number;
+  readonly center: [number, number, number];
+  readonly halfExtents: [number, number, number];
+  readonly materialTag: number;
+  readonly acousticAbsorption: number;
+}
+
+export interface InspectStaticCollidersResult {
+  readonly available: boolean;
+  readonly count: number;
+  readonly colliders: readonly InspectStaticColliderRecord[];
+}
+
+export type InspectSimQuery =
+  | { readonly type: 'physics'; readonly request: InspectPhysicsQueryRequest }
+  | {
+      readonly type: 'nav';
+      readonly from: readonly [number, number] | readonly [number, number, number];
+      readonly to: readonly [number, number] | readonly [number, number, number];
+      readonly slot?: number;
+    }
+  | { readonly type: 'charState'; readonly entity: number }
+  | { readonly type: 'debugDraw' }
+  | { readonly type: 'events' }
+  | { readonly type: 'staticColliders' };
+
 export interface EngineStateProbe {
   readonly metrics: EngineRuntimeMetrics;
   readonly aiSnapshot: EngineAiSnapshot;
@@ -335,11 +512,26 @@ export interface EngineStateProbe {
     entityIds: readonly number[],
   ): EngineEntityPoseRecord[] | Promise<EngineEntityPoseRecord[]>;
   refresh?(): Promise<EngineStateProbeSnapshot>;
+  queryPhysics?(req: InspectPhysicsQueryRequest): Promise<InspectPhysicsQueryResult>;
+  navQuery?(
+    from: readonly [number, number] | readonly [number, number, number],
+    to: readonly [number, number] | readonly [number, number, number],
+    slot?: number,
+  ): Promise<InspectNavQueryResult>;
+  charState?(entity: number): Promise<InspectCharStateResult>;
+  readDebugDraw?(): Promise<InspectDebugDrawResult>;
+  readRecentEvents?(): Promise<InspectEventsResult>;
+  projectWorldAabb?(
+    min: readonly [number, number, number],
+    max: readonly [number, number, number],
+  ): Promise<ProjectWorldAabbResult>;
 }
 
 export interface EngineGameHostContext {
   readonly sim: SimWasmExports;
-  readonly renderer: EngineRenderer;
+  readonly renderer: EngineRenderer | null;
+  readonly headless?: boolean;
+  readonly readAssetBytes?: (ref: string) => Promise<Uint8Array>;
   readonly inputTransport: InputTransport;
   readonly audioTransport: AudioCommandTransport;
   readonly hostMode: EngineHostMode;
@@ -362,6 +554,9 @@ export interface EngineGameHostContext {
 }
 
 export interface EngineGameHost {
+  getManifestMeta?(): WorkerManifestMeta | undefined;
+  enqueueCommand?(name: string, payload?: unknown): void;
+  handleRpc?(name: string, payload?: unknown): unknown | Promise<unknown>;
   onBeforeInit?(ctx: EngineGameHostContext): void | Promise<void>;
   onInit?(ctx: EngineGameHostContext): void | Promise<void>;
   beforeStep?(dtSeconds: number, ctx: EngineGameHostContext): void;
@@ -401,6 +596,8 @@ export interface EngineRuntimeCoreOptions {
   readonly width: number;
   readonly height: number;
   readonly pixelRatio?: number;
+  readonly headless?: boolean;
+  readonly readAssetBytes?: (ref: string) => Promise<Uint8Array>;
   readonly inputTransport: InputTransport;
   readonly audioTransport: AudioCommandTransport;
   readonly hostMode: EngineHostMode;
@@ -479,6 +676,12 @@ export interface EngineRuntimeMetrics {
   audioUnderruns: number;
   uploadBytesPerFrame: number;
   vramTexturesBytes: number;
+  drawCalls?: number;
+  triangles?: number;
+  staticWorldDrawCalls?: number;
+  activeLights?: number;
+  activeDecals?: number;
+  shaderErrors?: number;
   cameraPosition: [number, number, number];
   cameraQuat: [number, number, number, number];
   backend: RenderBackendKind;
@@ -707,6 +910,47 @@ export type WorkerIncomingMessage =
       readonly requestId: number;
     }
   | {
+      readonly type: 'GAME_CMD';
+      readonly name: string;
+      readonly payload?: unknown;
+    }
+  | {
+      readonly type: 'GAME_RPC_REQ';
+      readonly requestId: number;
+      readonly name: string;
+      readonly payload?: unknown;
+    }
+  | {
+      readonly type: 'STEP_TICKS';
+      readonly requestId: number;
+      readonly ticks: number;
+    }
+  | {
+      readonly type: 'INJECT_INPUT';
+      readonly frame: InspectorInputInjection | null;
+    }
+  | {
+      readonly type: 'SET_CAMERA_POSE';
+      readonly pos: readonly [number, number, number] | null;
+      readonly targetOrQuat?:
+        | readonly [number, number, number]
+        | readonly [number, number, number, number];
+    }
+  | ({
+      readonly type: 'SET_OVERLAYS_VISIBLE';
+    } & RendererOverlaysVisibility)
+  | {
+      readonly type: 'INSPECT_SIM_QUERY';
+      readonly requestId: number;
+      readonly query: InspectSimQuery;
+    }
+  | {
+      readonly type: 'PROJECT_WORLD_AABB';
+      readonly requestId: number;
+      readonly min: readonly [number, number, number];
+      readonly max: readonly [number, number, number];
+    }
+  | {
       readonly type: 'DISPOSE';
     };
 
@@ -719,6 +963,7 @@ export type WorkerOutgoingMessage =
       readonly metrics: EngineRuntimeMetrics;
       readonly nav?: EngineNavSnapshot;
       readonly ai?: EngineAiSnapshot;
+      readonly manifestMeta?: WorkerManifestMeta;
     }
   | {
       readonly type: 'METRICS';
@@ -775,6 +1020,29 @@ export type WorkerOutgoingMessage =
       readonly type: 'WORLD_STATE_HASH';
       readonly requestId: number;
       readonly hash: string;
+    }
+  | {
+      readonly type: 'GAME_RPC_RES';
+      readonly requestId: number;
+      readonly ok: boolean;
+      readonly result?: unknown;
+      readonly error?: string;
+    }
+  | {
+      readonly type: 'STEP_TICKS_DONE';
+      readonly requestId: number;
+      readonly tickCount: number;
+      readonly metrics: EngineRuntimeMetrics;
+    }
+  | {
+      readonly type: 'INSPECT_SIM_RESULT';
+      readonly requestId: number;
+      readonly data: unknown;
+    }
+  | {
+      readonly type: 'PROJECT_WORLD_AABB_RESULT';
+      readonly requestId: number;
+      readonly result: ProjectWorldAabbResult;
     }
   | {
       readonly type: 'DISPOSED';

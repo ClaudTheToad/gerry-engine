@@ -1,4 +1,9 @@
-import type { NavDebugLayerOptions, RenderBackendKind } from '@gerry-engine/renderer-webgpu';
+import type {
+  NavDebugLayerOptions,
+  ProjectWorldAabbResult,
+  RenderBackendKind,
+  RendererOverlaysVisibility,
+} from '@gerry-engine/renderer-webgpu';
 import type {
   EngineAiSnapshot,
   EngineHostMode,
@@ -6,6 +11,16 @@ import type {
   EngineRuntimeMetrics,
   EngineSimdTier,
   EngineStateProbe,
+  InspectCharStateResult,
+  InspectDebugDrawResult,
+  InspectEventsResult,
+  InspectNavQueryResult,
+  InspectPhysicsQueryRequest,
+  InspectPhysicsQueryResult,
+  InspectSimQuery,
+  InspectStaticCollidersResult,
+  InspectorInputInjection,
+  StepTicksResult,
 } from './types';
 
 export interface EngineInspectorDebugState {
@@ -58,6 +73,20 @@ export interface EngineInspectorControllerOptions {
   readonly setGtaoEnabled?: (enabled: boolean) => void;
   readonly setBusGain: (busId: number, linearGain: number) => void;
   readonly toggleHud: () => void;
+  readonly stepTicks?: (ticks: number) => Promise<StepTicksResult>;
+  readonly injectInput?: (frame: InspectorInputInjection | null) => void;
+  readonly setCameraPose?: (
+    pos: readonly [number, number, number] | null,
+    targetOrQuat?:
+      | readonly [number, number, number]
+      | readonly [number, number, number, number],
+  ) => void;
+  readonly setOverlaysVisible?: (opts: RendererOverlaysVisibility) => void;
+  readonly projectWorldAabb?: (
+    min: readonly [number, number, number],
+    max: readonly [number, number, number],
+  ) => ProjectWorldAabbResult | Promise<ProjectWorldAabbResult>;
+  readonly executeInspectQuery?: <T = unknown>(query: InspectSimQuery) => T | Promise<T>;
   readonly broadcastChannel?: boolean | BroadcastChannel;
 }
 
@@ -266,6 +295,151 @@ export class EngineInspectorController {
     this.runMutatingControl(() => this.opts.toggleHud());
   }
 
+  public async stepTicks(n: number): Promise<StepTicksResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.stepTicks) {
+      throw new Error('stepTicks() callback is not available on this runtime');
+    }
+    const result = await this.opts.stepTicks(n);
+    if (this.suppressNotifyDepth === 0) {
+      this.notify();
+    }
+    return result;
+  }
+
+  public injectInput(frame: InspectorInputInjection | null): void {
+    this.runMutatingControl(() => this.opts.injectInput?.(frame));
+  }
+
+  public setCameraPose(
+    pos: readonly [number, number, number] | null,
+    targetOrQuat?:
+      | readonly [number, number, number]
+      | readonly [number, number, number, number],
+  ): void {
+    this.runMutatingControl(() => this.opts.setCameraPose?.(pos, targetOrQuat));
+  }
+
+  public clearCameraPose(): void {
+    this.runMutatingControl(() => this.opts.setCameraPose?.(null));
+  }
+
+  public setOverlaysVisible(opts: RendererOverlaysVisibility): void {
+    this.runMutatingControl(() => this.opts.setOverlaysVisible?.(opts));
+  }
+
+  public async projectWorldAabb(
+    min: readonly [number, number, number],
+    max: readonly [number, number, number],
+  ): Promise<ProjectWorldAabbResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.projectWorldAabb) {
+      return this.opts.projectWorldAabb(min, max);
+    }
+    if (this.opts.probe.projectWorldAabb) {
+      return this.opts.probe.projectWorldAabb(min, max);
+    }
+    throw new Error('projectWorldAabb() is not available on this runtime');
+  }
+
+  public async queryPhysics(
+    req: InspectPhysicsQueryRequest,
+  ): Promise<InspectPhysicsQueryResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.executeInspectQuery) {
+      return this.opts.executeInspectQuery<InspectPhysicsQueryResult>({
+        type: 'physics',
+        request: req,
+      });
+    }
+    if (this.opts.probe.queryPhysics) {
+      return this.opts.probe.queryPhysics(req);
+    }
+    throw new Error('queryPhysics() is not available on this runtime');
+  }
+
+  public async navQuery(
+    from: readonly [number, number] | readonly [number, number, number],
+    to: readonly [number, number] | readonly [number, number, number],
+    slot?: number,
+  ): Promise<InspectNavQueryResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.executeInspectQuery) {
+      return this.opts.executeInspectQuery<InspectNavQueryResult>({
+        type: 'nav',
+        from,
+        to,
+        ...(slot !== undefined ? { slot } : {}),
+      });
+    }
+    if (this.opts.probe.navQuery) {
+      return this.opts.probe.navQuery(from, to, slot);
+    }
+    throw new Error('navQuery() is not available on this runtime');
+  }
+
+  public async charState(entity: number): Promise<InspectCharStateResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.executeInspectQuery) {
+      return this.opts.executeInspectQuery<InspectCharStateResult>({
+        type: 'charState',
+        entity,
+      });
+    }
+    if (this.opts.probe.charState) {
+      return this.opts.probe.charState(entity);
+    }
+    throw new Error('charState() is not available on this runtime');
+  }
+
+  public async readDebugDraw(): Promise<InspectDebugDrawResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.executeInspectQuery) {
+      return this.opts.executeInspectQuery<InspectDebugDrawResult>({ type: 'debugDraw' });
+    }
+    if (this.opts.probe.readDebugDraw) {
+      return this.opts.probe.readDebugDraw();
+    }
+    throw new Error('readDebugDraw() is not available on this runtime');
+  }
+
+  public async readRecentEvents(): Promise<InspectEventsResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.executeInspectQuery) {
+      return this.opts.executeInspectQuery<InspectEventsResult>({ type: 'events' });
+    }
+    if (this.opts.probe.readRecentEvents) {
+      return this.opts.probe.readRecentEvents();
+    }
+    throw new Error('readRecentEvents() is not available on this runtime');
+  }
+
+  public async staticColliders(): Promise<InspectStaticCollidersResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.executeInspectQuery) {
+      return this.opts.executeInspectQuery<InspectStaticCollidersResult>({
+        type: 'staticColliders',
+      });
+    }
+    throw new Error('staticColliders() is not available on this runtime');
+  }
+
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -416,6 +590,122 @@ export class EngineInspectorController {
         case 'TOGGLE_HUD':
           this.toggleHud();
           break;
+        case 'INSPECTOR_STEP_TICKS': {
+          const result = await this.stepTicks(
+            typeof msg.ticks === 'number' ? msg.ticks : 1,
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_STEP_TICKS_DONE',
+            ...(requestId !== undefined ? { requestId } : {}),
+            result,
+          });
+          break;
+        }
+        case 'INSPECTOR_INJECT_INPUT':
+          this.injectInput(
+            (msg.frame as InspectorInputInjection | null | undefined) ?? null,
+          );
+          break;
+        case 'INSPECTOR_SET_CAMERA_POSE':
+          this.setCameraPose(
+            (msg.pos as readonly [number, number, number] | null | undefined) ?? null,
+            msg.targetOrQuat as
+              | readonly [number, number, number]
+              | readonly [number, number, number, number]
+              | undefined,
+          );
+          break;
+        case 'INSPECTOR_CLEAR_CAMERA_POSE':
+          this.clearCameraPose();
+          break;
+        case 'INSPECTOR_SET_OVERLAYS_VISIBLE':
+          this.setOverlaysVisible({
+            ...(msg.hud !== undefined ? { hud: Boolean(msg.hud) } : {}),
+            ...(msg.debug !== undefined ? { debug: Boolean(msg.debug) } : {}),
+          });
+          break;
+        case 'INSPECTOR_PROJECT_WORLD_AABB': {
+          const result = await this.projectWorldAabb(
+            msg.min as readonly [number, number, number],
+            msg.max as readonly [number, number, number],
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_PROJECT_WORLD_AABB_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            result,
+          });
+          break;
+        }
+        case 'INSPECTOR_QUERY_PHYSICS': {
+          const data = await this.queryPhysics(msg.request as InspectPhysicsQueryRequest);
+          this.postToChannel({
+            type: 'INSPECTOR_PHYSICS_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_NAV_QUERY': {
+          const data = await this.navQuery(
+            msg.from as readonly [number, number] | readonly [number, number, number],
+            msg.to as readonly [number, number] | readonly [number, number, number],
+            typeof msg.slot === 'number' ? msg.slot : undefined,
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_NAV_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_CHAR_STATE': {
+          const data = await this.charState(Number(msg.entity ?? 0));
+          this.postToChannel({
+            type: 'INSPECTOR_CHAR_STATE_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_READ_DEBUG_DRAW': {
+          const data = await this.readDebugDraw();
+          this.postToChannel({
+            type: 'INSPECTOR_DEBUG_DRAW_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_READ_RECENT_EVENTS': {
+          const data = await this.readRecentEvents();
+          this.postToChannel({
+            type: 'INSPECTOR_EVENTS_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_STATIC_COLLIDERS': {
+          const data = await this.staticColliders();
+          this.postToChannel({
+            type: 'INSPECTOR_STATIC_COLLIDERS_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_SIM_QUERY': {
+          if (!this.opts.executeInspectQuery) {
+            throw new Error('executeInspectQuery() is not available on this runtime');
+          }
+          const data = await this.opts.executeInspectQuery(msg.query as InspectSimQuery);
+          this.postToChannel({
+            type: 'INSPECTOR_SIM_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
       }
     } catch (err) {
       this.postToChannel({

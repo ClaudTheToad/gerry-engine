@@ -137,3 +137,24 @@ export interface HudTelemetrySnapshot {
   uploadBytesPerFrame: number;
   vramTexturesBytes: number;
 }
+
+export interface EngineRenderDiagnostics {
+  readonly drawCalls: number;
+  readonly triangles: number;
+  readonly staticWorldDrawCalls: number;
+  readonly activeLights: number;
+  readonly activeDecals: number;
+  readonly vramTexturesBytes: number;
+  readonly shaderErrors: number;
+}
+
+export interface ProjectWorldAabbResult {
+  readonly inFrustum: boolean;
+  readonly ndcMin: [number, number, number];
+  readonly ndcMax: [number, number, number];
+}
+
+export interface RendererOverlaysVisibility {
+  readonly hud?: boolean;
+  readonly debug?: boolean;
+}

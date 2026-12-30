@@ -25,8 +25,10 @@ import type {
   DynamicLightDesc,
   NavDebugLayerOptions,
   ProjectedDecalDesc,
+  ProjectWorldAabbResult,
   QualityPreset,
   RenderBackendKind,
+  RendererOverlaysVisibility,
 } from '@gerry-engine/renderer-webgpu';
 import type { EngineUiOverlay, TouchControls } from '@gerry-engine/ui-layer';
 import {
@@ -59,7 +61,18 @@ import type {
   EngineSimdTier,
   EngineStateProbe,
   EngineStateProbeSnapshot,
+  InspectCharStateResult,
+  InspectDebugDrawResult,
+  InspectEventsResult,
+  InspectNavQueryResult,
+  InspectPhysicsQueryRequest,
+  InspectPhysicsQueryResult,
+  InspectSimQuery,
+  InspectStaticCollidersResult,
+  InspectorInputInjection,
+  StepTicksResult,
   WorkerIncomingMessage,
+  WorkerManifestMeta,
   WorkerOutgoingMessage,
 } from './types';
 
@@ -123,6 +136,8 @@ export interface BootstrapEngineOptions {
   ) => void;
   /** Receives structured `ANIM_MARKER` events posted by Mode A workers or Mode B hosts. */
   readonly onAnimMarker?: (marker: EngineAnimMarkerPayload) => void;
+  /** Receives optional game-host manifest metadata emitted once the worker/core is ready. */
+  readonly onManifestMeta?: (meta: WorkerManifestMeta) => void;
   /** Maximum milliseconds to await Mode A Engine Worker `READY` handshake (default `30_000`). */
   readonly initTimeoutMs?: number;
   readonly onRuntimeError?: (err: Error) => void;
@@ -147,6 +162,7 @@ export interface EngineBootstrapHandle {
   readonly ai: EngineAiBridgeApi;
   readonly probe: EngineStateProbe;
   readonly inspector?: EngineInspectorController;
+  readonly manifestMeta?: WorkerManifestMeta;
   requestMetrics(timeoutMs?: number): Promise<EngineRuntimeMetrics>;
   requestNavSnapshot(timeoutMs?: number): Promise<EngineNavSnapshot>;
   requestAiSnapshot(timeoutMs?: number): Promise<EngineAiSnapshot>;
@@ -163,8 +179,12 @@ export interface EngineBootstrapHandle {
   setDynamicLights(lights: readonly DynamicLightDesc[]): void;
   setProjectedDecals(decals: readonly ProjectedDecalDesc[]): void;
   readWorldStateHash(timeoutMs?: number): string | Promise<string>;
+  sendGameCommand(name: string, payload?: unknown): void;
+  callGameRpc<T = unknown>(name: string, payload?: unknown, timeoutMs?: number): Promise<T>;
   dispose(): Promise<void>;
 }
+
+export type BootstrapEngineHandle = EngineBootstrapHandle;
 
 interface SilentFallbackAudioResources {
   readonly transport: AudioCommandTransport;
@@ -208,10 +228,10 @@ function createSilentFallbackAudioTransport(
  * Automatically selects:
  * - **Mode A (`worker-sab`)**: Main Thread captures input & UI -> `64 B` `SharedArrayBuffer` ->
  *   Dedicated Engine Worker (`engine.worker.ts`) running `gerry_sim_*.wasm` + `EngineRenderer`
- *   on `OffscreenCanvas` -> `65,792 B` `SharedArrayBuffer` SPSC -> `AudioWorklet` (`gerry_audio_dsp.wasm`).
+ *   on `OffscreenCanvas` -> `66,048 B` `SharedArrayBuffer` SPSC -> `AudioWorklet` (`gerry_audio_dsp.wasm`).
  * - **Mode B (`main-fallback`)**: Graceful degradation when `!crossOriginIsolated` or `?forceModeB=1`,
  *   mounting the exact same `EngineRuntimeCore` on Main Thread with `LocalBufferInputTransport`
- *   and `4 × 4,160 B` `TransferablePoolAudioTransport` (`0` code duplication).
+ *   and `4 × 4,224 B` `TransferablePoolAudioTransport` (`0` code duplication).
  */
 const GAB_MAGIC_U32 = 0x31424147;
 const GAB_VERSION_U16 = 1;
@@ -778,99 +798,48 @@ export async function bootstrapEngine(
   let nextMetricsReqId = 1;
   const pendingBusGains = new Map<number, number>();
   let pendingHudEnabled: boolean | null = null;
-  const pendingMetrics = new Map<
+  const pendingWorkerRpcs = new Map<
     number,
     {
-      resolve: (m: EngineRuntimeMetrics) => void;
+      resolve: (value: unknown) => void;
       reject: (err: Error) => void;
       timer: ReturnType<typeof setTimeout>;
     }
   >();
-  const pendingAssetProbes = new Map<
-    number,
-    {
-      resolve: (res: AssetStreamingProbeResult) => void;
-      reject: (err: Error) => void;
-      timer: ReturnType<typeof setTimeout>;
+  let resolvedManifestMeta: WorkerManifestMeta | undefined;
+
+  const postWorkerMsg = (msg: WorkerIncomingMessage): boolean => {
+    if (worker && !workerFailed) {
+      worker.postMessage(msg);
+      return true;
     }
-  >();
-  const pendingNavSnapshots = new Map<
-    number,
-    {
-      resolve: (res: EngineNavSnapshot) => void;
-      reject: (err: Error) => void;
-      timer: ReturnType<typeof setTimeout>;
-    }
-  >();
-  const pendingAiSnapshots = new Map<
-    number,
-    {
-      resolve: (res: EngineAiSnapshot) => void;
-      reject: (err: Error) => void;
-      timer: ReturnType<typeof setTimeout>;
-    }
-  >();
-  const pendingVoiceOcclusions = new Map<
-    number,
-    {
-      resolve: (occ: number) => void;
-      reject: (err: Error) => void;
-      timer: ReturnType<typeof setTimeout>;
-    }
-  >();
-  const pendingEntityPoses = new Map<
-    number,
-    {
-      resolve: (poses: EngineEntityPoseRecord[]) => void;
-      reject: (err: Error) => void;
-      timer: ReturnType<typeof setTimeout>;
-    }
-  >();
-  const pendingWorldStateHashes = new Map<
-    number,
-    {
-      resolve: (hash: string) => void;
-      reject: (err: Error) => void;
-      timer: ReturnType<typeof setTimeout>;
-    }
-  >();
+    return false;
+  };
+
+  const resolveWorkerRpc = (requestId: number | undefined, value: unknown): void => {
+    if (requestId === undefined) return;
+    const waiter = pendingWorkerRpcs.get(requestId);
+    if (!waiter) return;
+    clearTimeout(waiter.timer);
+    pendingWorkerRpcs.delete(requestId);
+    waiter.resolve(value);
+  };
+
+  const rejectWorkerRpc = (requestId: number | undefined, err: Error): void => {
+    if (requestId === undefined) return;
+    const waiter = pendingWorkerRpcs.get(requestId);
+    if (!waiter) return;
+    clearTimeout(waiter.timer);
+    pendingWorkerRpcs.delete(requestId);
+    waiter.reject(err);
+  };
 
   const rejectAllPendingMetrics = (err: Error): void => {
-    for (const [, waiter] of pendingMetrics) {
+    for (const [, waiter] of pendingWorkerRpcs) {
       clearTimeout(waiter.timer);
       waiter.reject(err);
     }
-    pendingMetrics.clear();
-    for (const [, waiter] of pendingAssetProbes) {
-      clearTimeout(waiter.timer);
-      waiter.reject(err);
-    }
-    pendingAssetProbes.clear();
-    for (const [, waiter] of pendingNavSnapshots) {
-      clearTimeout(waiter.timer);
-      waiter.reject(err);
-    }
-    pendingNavSnapshots.clear();
-    for (const [, waiter] of pendingAiSnapshots) {
-      clearTimeout(waiter.timer);
-      waiter.reject(err);
-    }
-    pendingAiSnapshots.clear();
-    for (const [, waiter] of pendingVoiceOcclusions) {
-      clearTimeout(waiter.timer);
-      waiter.reject(err);
-    }
-    pendingVoiceOcclusions.clear();
-    for (const [, waiter] of pendingEntityPoses) {
-      clearTimeout(waiter.timer);
-      waiter.reject(err);
-    }
-    pendingEntityPoses.clear();
-    for (const [, waiter] of pendingWorldStateHashes) {
-      clearTimeout(waiter.timer);
-      waiter.reject(err);
-    }
-    pendingWorldStateHashes.clear();
+    pendingWorkerRpcs.clear();
   };
 
   let syncGamepadLoopState = (): void => {};
@@ -1133,6 +1102,10 @@ export async function bootstrapEngine(
             if (data.ai) {
               latestAiSnapshot = data.ai;
             }
+            if (data.manifestMeta !== undefined) {
+              resolvedManifestMeta = data.manifestMeta;
+              options.onManifestMeta?.(data.manifestMeta);
+            }
             if (!bootSettled) {
               bootSettled = true;
               clearReadyTimer();
@@ -1142,22 +1115,12 @@ export async function bootstrapEngine(
             }
           } else if (data.type === 'METRICS') {
             latestMetrics = data.metrics;
-            const waiter = pendingMetrics.get(data.requestId);
-            if (waiter) {
-              clearTimeout(waiter.timer);
-              pendingMetrics.delete(data.requestId);
-              waiter.resolve(data.metrics);
-            }
+            resolveWorkerRpc(data.requestId, data.metrics);
           } else if (data.type === 'NAV_SNAPSHOT') {
             const snap: EngineNavSnapshot = { info: data.info, stats: data.stats };
             latestNavSnapshot = snap;
             if (data.requestId !== undefined) {
-              const waiter = pendingNavSnapshots.get(data.requestId);
-              if (waiter) {
-                clearTimeout(waiter.timer);
-                pendingNavSnapshots.delete(data.requestId);
-                waiter.resolve(snap);
-              }
+              resolveWorkerRpc(data.requestId, snap);
             } else {
               inspectorController?.notify();
             }
@@ -1169,22 +1132,12 @@ export async function bootstrapEngine(
             };
             latestAiSnapshot = snap;
             if (data.requestId !== undefined) {
-              const waiter = pendingAiSnapshots.get(data.requestId);
-              if (waiter) {
-                clearTimeout(waiter.timer);
-                pendingAiSnapshots.delete(data.requestId);
-                waiter.resolve(snap);
-              }
+              resolveWorkerRpc(data.requestId, snap);
             } else {
               inspectorController?.notify();
             }
           } else if (data.type === 'ASSET_STREAMING_PROBE') {
-            const waiter = pendingAssetProbes.get(data.requestId);
-            if (waiter) {
-              clearTimeout(waiter.timer);
-              pendingAssetProbes.delete(data.requestId);
-              waiter.resolve(data.result);
-            }
+            resolveWorkerRpc(data.requestId, data.result);
           } else if (data.type === 'UI_STATE') {
             latestUiState.set(data.slots.subarray(0, GAME_UI_SLOTS));
             options.onUiState?.(latestUiState);
@@ -1219,80 +1172,31 @@ export async function bootstrapEngine(
                 }
               });
           } else if (data.type === 'VOICE_OCCLUSION') {
-            const waiter = pendingVoiceOcclusions.get(data.requestId);
-            if (waiter) {
-              clearTimeout(waiter.timer);
-              pendingVoiceOcclusions.delete(data.requestId);
-              waiter.resolve(data.occlusion);
-            }
+            resolveWorkerRpc(data.requestId, data.occlusion);
           } else if (data.type === 'ENTITY_POSES') {
-            const waiter = pendingEntityPoses.get(data.requestId);
-            if (waiter) {
-              clearTimeout(waiter.timer);
-              pendingEntityPoses.delete(data.requestId);
-              waiter.resolve([...data.poses]);
-            }
+            resolveWorkerRpc(data.requestId, [...data.poses]);
           } else if (data.type === 'WORLD_STATE_HASH') {
-            const waiter = pendingWorldStateHashes.get(data.requestId);
-            if (waiter) {
-              clearTimeout(waiter.timer);
-              pendingWorldStateHashes.delete(data.requestId);
-              waiter.resolve(data.hash);
+            resolveWorkerRpc(data.requestId, data.hash);
+          } else if (data.type === 'GAME_RPC_RES') {
+            if (data.ok) {
+              resolveWorkerRpc(data.requestId, data.result);
+            } else {
+              rejectWorkerRpc(data.requestId, new Error(data.error ?? 'Game RPC failed'));
             }
+          } else if (data.type === 'STEP_TICKS_DONE') {
+            latestMetrics = data.metrics;
+            resolveWorkerRpc(data.requestId, { tickCount: data.tickCount, metrics: data.metrics });
+          } else if (data.type === 'INSPECT_SIM_RESULT') {
+            resolveWorkerRpc(data.requestId, data.data);
+          } else if (data.type === 'PROJECT_WORLD_AABB_RESULT') {
+            resolveWorkerRpc(data.requestId, data.result);
           } else if (data.type === 'DISPOSED') {
             workerDisposedResolve?.();
             workerDisposedResolve = null;
           } else if (data.type === 'ERROR') {
             const err = new Error(data.message);
             if (data.requestId !== undefined) {
-              const metricsWaiter = pendingMetrics.get(data.requestId);
-              if (metricsWaiter) {
-                clearTimeout(metricsWaiter.timer);
-                pendingMetrics.delete(data.requestId);
-                metricsWaiter.reject(err);
-                return;
-              }
-              const navWaiter = pendingNavSnapshots.get(data.requestId);
-              if (navWaiter) {
-                clearTimeout(navWaiter.timer);
-                pendingNavSnapshots.delete(data.requestId);
-                navWaiter.reject(err);
-                return;
-              }
-              const aiWaiter = pendingAiSnapshots.get(data.requestId);
-              if (aiWaiter) {
-                clearTimeout(aiWaiter.timer);
-                pendingAiSnapshots.delete(data.requestId);
-                aiWaiter.reject(err);
-                return;
-              }
-              const probeWaiter = pendingAssetProbes.get(data.requestId);
-              if (probeWaiter) {
-                clearTimeout(probeWaiter.timer);
-                pendingAssetProbes.delete(data.requestId);
-                probeWaiter.reject(err);
-                return;
-              }
-              const occWaiter = pendingVoiceOcclusions.get(data.requestId);
-              if (occWaiter) {
-                clearTimeout(occWaiter.timer);
-                pendingVoiceOcclusions.delete(data.requestId);
-                occWaiter.reject(err);
-                return;
-              }
-              const posesWaiter = pendingEntityPoses.get(data.requestId);
-              if (posesWaiter) {
-                clearTimeout(posesWaiter.timer);
-                pendingEntityPoses.delete(data.requestId);
-                posesWaiter.reject(err);
-                return;
-              }
-              const hashWaiter = pendingWorldStateHashes.get(data.requestId);
-              if (hashWaiter) {
-                clearTimeout(hashWaiter.timer);
-                pendingWorldStateHashes.delete(data.requestId);
-                hashWaiter.reject(err);
-              }
+              rejectWorkerRpc(data.requestId, err);
               return;
             }
             if (!bootSettled) {
@@ -1463,6 +1367,11 @@ export async function bootstrapEngine(
       });
       negotiatedBackend = await mainThreadCore.init();
       negotiatedSimd = mainThreadCore.simdTier;
+      const meta = mainThreadCore.getManifestMeta();
+      if (meta !== undefined) {
+        resolvedManifestMeta = meta;
+        options.onManifestMeta?.(meta);
+      }
       mainThreadCore.startLoop();
     }
   } catch (bootErr) {
@@ -1823,77 +1732,83 @@ export async function bootstrapEngine(
         readStats: () => latestNavSnapshot.stats,
       };
 
-  const requestMetricsFn = async (timeoutMs = 20_000): Promise<EngineRuntimeMetrics> => {
-    if (mainThreadCore) {
-      return mainThreadCore.getMetricsSnapshot();
-    }
+  const postWorkerRpc = <T>(
+    buildMsg: (requestId: number) => WorkerIncomingMessage,
+    timeoutMs = 10_000,
+    transferables?: Transferable[],
+  ): Promise<T> => {
     if (workerFailed) {
-      throw workerFailureError ?? new Error('Engine worker crashed');
+      return Promise.reject(workerFailureError ?? new Error('Engine worker crashed'));
     }
     if (!worker || disposed) {
-      throw new Error('Engine runtime has been disposed');
+      return Promise.reject(new Error('Engine runtime has been disposed'));
     }
-    const safeTimeoutMs =
-      Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
+    const safeMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 10_000;
     const requestId = nextMetricsReqId++;
-    return new Promise<EngineRuntimeMetrics>((resolve, reject) => {
+    return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        pendingMetrics.delete(requestId);
-        reject(new Error(`Timed out waiting for worker metrics response (requestId=${requestId})`));
-      }, safeTimeoutMs);
-      pendingMetrics.set(requestId, { resolve, reject, timer });
-      const msg: WorkerIncomingMessage = { type: 'REQUEST_METRICS', requestId };
-      worker!.postMessage(msg);
+        pendingWorkerRpcs.delete(requestId);
+        reject(new Error(`Timed out waiting for worker RPC (requestId=${requestId})`));
+      }, safeMs);
+      pendingWorkerRpcs.set(requestId, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        timer,
+      });
+      const msg = buildMsg(requestId);
+      if (transferables && transferables.length > 0) {
+        worker!.postMessage(msg, transferables);
+      } else {
+        worker!.postMessage(msg);
+      }
     });
   };
 
-  const requestNavSnapshotFn = async (timeoutMs = 20_000): Promise<EngineNavSnapshot> => {
-    if (mainThreadCore) {
-      return mainThreadCore.getNavSnapshot();
-    }
-    if (workerFailed) {
-      throw workerFailureError ?? new Error('Engine worker crashed');
-    }
-    if (!worker || disposed) {
-      throw new Error('Engine runtime has been disposed');
-    }
-    const safeTimeoutMs =
-      Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
-    const requestId = nextMetricsReqId++;
-    return new Promise<EngineNavSnapshot>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pendingNavSnapshots.delete(requestId);
-        reject(new Error(`Timed out waiting for worker NAV_SNAPSHOT (requestId=${requestId})`));
-      }, safeTimeoutMs);
-      pendingNavSnapshots.set(requestId, { resolve, reject, timer });
-      const msg: WorkerIncomingMessage = { type: 'REQUEST_NAV_SNAPSHOT', requestId };
-      worker!.postMessage(msg);
-    });
-  };
+  const requestMetricsFn = (timeoutMs = 20_000): Promise<EngineRuntimeMetrics> =>
+    mainThreadCore
+      ? Promise.resolve(mainThreadCore.getMetricsSnapshot())
+      : postWorkerRpc<EngineRuntimeMetrics>(
+          (requestId) => ({ type: 'REQUEST_METRICS', requestId }),
+          timeoutMs,
+        );
 
-  const requestAiSnapshotFn = async (timeoutMs = 20_000): Promise<EngineAiSnapshot> => {
-    if (mainThreadCore) {
-      return mainThreadCore.getAiSnapshot();
-    }
-    if (workerFailed) {
-      throw workerFailureError ?? new Error('Engine worker crashed');
-    }
-    if (!worker || disposed) {
-      throw new Error('Engine runtime has been disposed');
-    }
-    const safeTimeoutMs =
-      Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
-    const requestId = nextMetricsReqId++;
-    return new Promise<EngineAiSnapshot>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pendingAiSnapshots.delete(requestId);
-        reject(new Error(`Timed out waiting for worker AI_SNAPSHOT (requestId=${requestId})`));
-      }, safeTimeoutMs);
-      pendingAiSnapshots.set(requestId, { resolve, reject, timer });
-      const msg: WorkerIncomingMessage = { type: 'REQUEST_AI_SNAPSHOT', requestId };
-      worker!.postMessage(msg);
-    });
-  };
+  const requestNavSnapshotFn = (timeoutMs = 20_000): Promise<EngineNavSnapshot> =>
+    mainThreadCore
+      ? Promise.resolve(mainThreadCore.getNavSnapshot())
+      : postWorkerRpc<EngineNavSnapshot>(
+          (requestId) => ({ type: 'REQUEST_NAV_SNAPSHOT', requestId }),
+          timeoutMs,
+        );
+
+  const requestAiSnapshotFn = (timeoutMs = 20_000): Promise<EngineAiSnapshot> =>
+    mainThreadCore
+      ? Promise.resolve(mainThreadCore.getAiSnapshot())
+      : postWorkerRpc<EngineAiSnapshot>(
+          (requestId) => ({ type: 'REQUEST_AI_SNAPSHOT', requestId }),
+          timeoutMs,
+        );
+
+  const projectWorldAabbFn = (
+    min: readonly [number, number, number],
+    max: readonly [number, number, number],
+  ): Promise<ProjectWorldAabbResult> =>
+    mainThreadCore
+      ? Promise.resolve(mainThreadCore.projectWorldAabb(min, max))
+      : postWorkerRpc<ProjectWorldAabbResult>((requestId) => ({
+          type: 'PROJECT_WORLD_AABB',
+          requestId,
+          min,
+          max,
+        }));
+
+  const executeInspectQueryFn = <T>(query: InspectSimQuery): Promise<T> =>
+    mainThreadCore
+      ? Promise.resolve(mainThreadCore.executeInspectQuery(query) as T)
+      : postWorkerRpc<T>((requestId) => ({
+          type: 'INSPECT_SIM_QUERY',
+          requestId,
+          query,
+        }));
 
   const emptyMetricsFallback = (): EngineRuntimeMetrics => ({
     fps: 0,
@@ -1939,56 +1854,24 @@ export async function bootstrapEngine(
 
   const probeObj = {
     voiceOcclusion(voiceId: number): number | Promise<number> {
-      if (mainThreadCore) {
-        return mainThreadCore.readVoiceOcclusion(voiceId);
-      }
-      if (workerFailed) {
-        return Promise.reject(workerFailureError ?? new Error('Engine worker crashed'));
-      }
-      if (!worker || disposed) {
-        return Promise.reject(new Error('Engine runtime has been disposed'));
-      }
-      const requestId = nextMetricsReqId++;
-      return new Promise<number>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pendingVoiceOcclusions.delete(requestId);
-          reject(new Error(`Timed out waiting for worker VOICE_OCCLUSION (requestId=${requestId})`));
-        }, 10_000);
-        pendingVoiceOcclusions.set(requestId, { resolve, reject, timer });
-        const msg: WorkerIncomingMessage = {
-          type: 'PROBE_VOICE_OCCLUSION',
-          requestId,
-          voiceId: voiceId >>> 0,
-        };
-        worker!.postMessage(msg);
-      });
+      return mainThreadCore
+        ? mainThreadCore.readVoiceOcclusion(voiceId)
+        : postWorkerRpc<number>((requestId) => ({
+            type: 'PROBE_VOICE_OCCLUSION',
+            requestId,
+            voiceId: voiceId >>> 0,
+          }));
     },
     entityPoses(
       entityIds: readonly number[],
     ): EngineEntityPoseRecord[] | Promise<EngineEntityPoseRecord[]> {
-      if (mainThreadCore) {
-        return mainThreadCore.readEntityPoses(entityIds);
-      }
-      if (workerFailed) {
-        return Promise.reject(workerFailureError ?? new Error('Engine worker crashed'));
-      }
-      if (!worker || disposed) {
-        return Promise.reject(new Error('Engine runtime has been disposed'));
-      }
-      const requestId = nextMetricsReqId++;
-      return new Promise<EngineEntityPoseRecord[]>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pendingEntityPoses.delete(requestId);
-          reject(new Error(`Timed out waiting for worker ENTITY_POSES (requestId=${requestId})`));
-        }, 10_000);
-        pendingEntityPoses.set(requestId, { resolve, reject, timer });
-        const msg: WorkerIncomingMessage = {
-          type: 'PROBE_ENTITY_POSES',
-          requestId,
-          entityIds: [...entityIds],
-        };
-        worker!.postMessage(msg);
-      });
+      return mainThreadCore
+        ? mainThreadCore.readEntityPoses(entityIds)
+        : postWorkerRpc<EngineEntityPoseRecord[]>((requestId) => ({
+            type: 'PROBE_ENTITY_POSES',
+            requestId,
+            entityIds: [...entityIds],
+          }));
     },
     async refresh(): Promise<EngineStateProbeSnapshot> {
       const [metrics, aiSnapshot, navSnapshot] = await Promise.all([
@@ -2003,6 +1886,36 @@ export async function bootstrapEngine(
         uiState.set(latestUiState.subarray(0, GAME_UI_SLOTS));
       }
       return { metrics, aiSnapshot, navSnapshot, uiState };
+    },
+    queryPhysics(req: InspectPhysicsQueryRequest): Promise<InspectPhysicsQueryResult> {
+      return executeInspectQueryFn({ type: 'physics', request: req });
+    },
+    navQuery(
+      from: readonly [number, number] | readonly [number, number, number],
+      to: readonly [number, number] | readonly [number, number, number],
+      slot?: number,
+    ): Promise<InspectNavQueryResult> {
+      return executeInspectQueryFn({
+        type: 'nav',
+        from,
+        to,
+        ...(slot !== undefined ? { slot } : {}),
+      });
+    },
+    charState(entity: number): Promise<InspectCharStateResult> {
+      return executeInspectQueryFn({ type: 'charState', entity });
+    },
+    readDebugDraw(): Promise<InspectDebugDrawResult> {
+      return executeInspectQueryFn({ type: 'debugDraw' });
+    },
+    readRecentEvents(): Promise<InspectEventsResult> {
+      return executeInspectQueryFn({ type: 'events' });
+    },
+    projectWorldAabb(
+      min: readonly [number, number, number],
+      max: readonly [number, number, number],
+    ): Promise<ProjectWorldAabbResult> {
+      return projectWorldAabbFn(min, max);
     },
   } as Record<string, unknown>;
 
@@ -2054,33 +1967,27 @@ export async function bootstrapEngine(
 
   const setCollisionDebugFn = (enabled: boolean): void => {
     currentCollisionDebug = enabled;
-    if (worker && !workerFailed) {
-      const msg: WorkerIncomingMessage = { type: 'SET_COLLISION_DEBUG', enabled };
-      worker.postMessage(msg);
-    } else if (mainThreadCore) {
-      mainThreadCore.setCollisionDebug(enabled);
-    }
+    postWorkerMsg({ type: 'SET_COLLISION_DEBUG', enabled }) ||
+      mainThreadCore?.setCollisionDebug(enabled);
     inspectorController?.notify();
   };
 
   const setNavDebugFn = (config: boolean | NavDebugLayerOptions): void => {
     currentNavDebug = typeof config === 'boolean' ? config : { ...config };
-    if (worker && !workerFailed) {
-      if (typeof config === 'boolean') {
-        const msg: WorkerIncomingMessage = { type: 'SET_NAV_DEBUG', enabled: config };
-        worker.postMessage(msg);
-      } else {
-        const msg: WorkerIncomingMessage = {
-          type: 'SET_NAV_DEBUG',
-          enabled: config.enabled ?? true,
-          ...(config.slot !== undefined ? { slot: config.slot } : {}),
-          ...(config.layer !== undefined ? { layer: config.layer } : {}),
-          ...(config.yOffset !== undefined ? { yOffset: config.yOffset } : {}),
-        };
-        worker.postMessage(msg);
-      }
-    } else if (mainThreadCore) {
-      mainThreadCore.setNavDebug(config);
+    if (
+      !postWorkerMsg(
+        typeof config === 'boolean'
+          ? { type: 'SET_NAV_DEBUG', enabled: config }
+          : {
+              type: 'SET_NAV_DEBUG',
+              enabled: config.enabled ?? true,
+              ...(config.slot !== undefined ? { slot: config.slot } : {}),
+              ...(config.layer !== undefined ? { layer: config.layer } : {}),
+              ...(config.yOffset !== undefined ? { yOffset: config.yOffset } : {}),
+            },
+      )
+    ) {
+      mainThreadCore?.setNavDebug(config);
     }
     inspectorController?.notify();
   };
@@ -2094,16 +2001,11 @@ export async function bootstrapEngine(
           ? { categoryMask: currentDebugDraw.categoryMask }
           : {}),
     };
-    if (worker && !workerFailed) {
-      const msg: WorkerIncomingMessage = {
-        type: 'SET_DEBUG_DRAW',
-        enabled,
-        ...(categoryMask !== undefined ? { categoryMask } : {}),
-      };
-      worker.postMessage(msg);
-    } else if (mainThreadCore) {
-      mainThreadCore.setDebugDraw(enabled, categoryMask);
-    }
+    postWorkerMsg({
+      type: 'SET_DEBUG_DRAW',
+      enabled,
+      ...(categoryMask !== undefined ? { categoryMask } : {}),
+    }) || mainThreadCore?.setDebugDraw(enabled, categoryMask);
     inspectorController?.notify();
   };
 
@@ -2119,57 +2021,93 @@ export async function bootstrapEngine(
   };
 
   const setGtaoEnabledFn = (enabled: boolean): void => {
-    if (worker && !workerFailed) {
-      const msg: WorkerIncomingMessage = { type: 'SET_GTAO_ENABLED', enabled: Boolean(enabled) };
-      worker.postMessage(msg);
-    } else if (mainThreadCore) {
-      void mainThreadCore.setGtaoEnabled(Boolean(enabled));
-    }
+    postWorkerMsg({ type: 'SET_GTAO_ENABLED', enabled: Boolean(enabled) }) ||
+      void mainThreadCore?.setGtaoEnabled(Boolean(enabled));
     inspectorController?.notify();
   };
 
   const setDynamicLightsFn = (lights: readonly DynamicLightDesc[]): void => {
-    if (worker && !workerFailed) {
-      const msg: WorkerIncomingMessage = { type: 'SET_DYNAMIC_LIGHTS', lights };
-      worker.postMessage(msg);
-    } else if (mainThreadCore) {
-      mainThreadCore.setDynamicLights(lights);
-    }
+    postWorkerMsg({ type: 'SET_DYNAMIC_LIGHTS', lights }) ||
+      mainThreadCore?.setDynamicLights(lights);
   };
 
   const setProjectedDecalsFn = (decals: readonly ProjectedDecalDesc[]): void => {
-    if (worker && !workerFailed) {
-      const msg: WorkerIncomingMessage = { type: 'SET_PROJECTED_DECALS', decals };
-      worker.postMessage(msg);
-    } else if (mainThreadCore) {
-      mainThreadCore.setProjectedDecals(decals);
-    }
+    postWorkerMsg({ type: 'SET_PROJECTED_DECALS', decals }) ||
+      mainThreadCore?.setProjectedDecals(decals);
   };
 
-  const readWorldStateHashFn = (timeoutMs = 20_000): string | Promise<string> => {
-    if (mainThreadCore) {
-      return mainThreadCore.readWorldStateHash();
-    }
-    if (workerFailed) {
-      return Promise.reject(workerFailureError ?? new Error('Engine worker crashed'));
-    }
-    if (!worker || disposed) {
-      return Promise.reject(new Error('Engine runtime has been disposed'));
-    }
-    const safeTimeoutMs =
-      Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 20_000;
-    const requestId = nextMetricsReqId++;
-    return new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pendingWorldStateHashes.delete(requestId);
-        reject(
-          new Error(`Timed out waiting for worker WORLD_STATE_HASH (requestId=${requestId})`),
+  const readWorldStateHashFn = (timeoutMs = 20_000): string | Promise<string> =>
+    mainThreadCore
+      ? mainThreadCore.readWorldStateHash()
+      : postWorkerRpc<string>(
+          (requestId) => ({ type: 'REQUEST_WORLD_STATE_HASH', requestId }),
+          timeoutMs,
         );
-      }, safeTimeoutMs);
-      pendingWorldStateHashes.set(requestId, { resolve, reject, timer });
-      const msg: WorkerIncomingMessage = { type: 'REQUEST_WORLD_STATE_HASH', requestId };
-      worker!.postMessage(msg);
-    });
+
+  const sendGameCommandFn = (name: string, payload?: unknown): void => {
+    postWorkerMsg({ type: 'GAME_CMD', name, payload }) ||
+      mainThreadCore?.enqueueGameCommand(name, payload);
+  };
+
+  const callGameRpcFn = <T = unknown>(
+    name: string,
+    payload?: unknown,
+    timeoutMs?: number,
+  ): Promise<T> =>
+    mainThreadCore
+      ? (mainThreadCore.handleGameRpc(name, payload) as Promise<T>)
+      : postWorkerRpc<T>(
+          (requestId) => ({ type: 'GAME_RPC_REQ', requestId, name, payload }),
+          timeoutMs,
+        );
+
+  const stepTicksFn = (ticks: number): Promise<StepTicksResult> => {
+    if (!uiOverlay.isPaused()) {
+      uiOverlay.pause();
+    }
+    return mainThreadCore
+      ? mainThreadCore.stepTicks(ticks)
+      : postWorkerRpc<StepTicksResult>(
+          (requestId) => ({ type: 'STEP_TICKS', requestId, ticks }),
+          30_000,
+        );
+  };
+
+  const injectInputFn = (frame: InspectorInputInjection | null): void => {
+    postWorkerMsg({ type: 'INJECT_INPUT', frame }) || mainThreadCore?.injectInput(frame);
+  };
+
+  const setCameraPoseFn = (
+    pos: readonly [number, number, number] | null,
+    targetOrQuat?:
+      | readonly [number, number, number]
+      | readonly [number, number, number, number],
+  ): void => {
+    postWorkerMsg({
+      type: 'SET_CAMERA_POSE',
+      pos,
+      ...(targetOrQuat !== undefined ? { targetOrQuat } : {}),
+    }) || mainThreadCore?.setCameraPoseOverride(pos, targetOrQuat);
+  };
+
+  const setOverlaysVisibleFn = (opts: RendererOverlaysVisibility): void => {
+    if (opts.hud !== undefined) currentHudEnabled = opts.hud;
+    if (opts.debug === false) {
+      currentCollisionDebug = false;
+      currentNavDebug = false;
+      currentDebugDraw = {
+        enabled: false,
+        ...(currentDebugDraw.categoryMask !== undefined
+          ? { categoryMask: currentDebugDraw.categoryMask }
+          : {}),
+      };
+    }
+    postWorkerMsg({
+      type: 'SET_OVERLAYS_VISIBLE',
+      ...(opts.hud !== undefined ? { hud: opts.hud } : {}),
+      ...(opts.debug !== undefined ? { debug: opts.debug } : {}),
+    }) || mainThreadCore?.setOverlaysVisible(opts);
+    inspectorController?.notify();
   };
 
   if (inspectorEnabled) {
@@ -2199,6 +2137,12 @@ export async function bootstrapEngine(
       setGtaoEnabled: setGtaoEnabledFn,
       setBusGain: setEngineBusGain,
       toggleHud: toggleEngineHud,
+      stepTicks: stepTicksFn,
+      injectInput: injectInputFn,
+      setCameraPose: setCameraPoseFn,
+      setOverlaysVisible: setOverlaysVisibleFn,
+      projectWorldAabb: projectWorldAabbFn,
+      executeInspectQuery: executeInspectQueryFn,
     });
   }
 
@@ -2221,6 +2165,9 @@ export async function bootstrapEngine(
     ai: aiApi,
     probe: stateProbe,
     ...(inspectorController ? { inspector: inspectorController } : {}),
+    get manifestMeta(): WorkerManifestMeta | undefined {
+      return resolvedManifestMeta;
+    },
     requestMetrics: requestMetricsFn,
     requestNavSnapshot: requestNavSnapshotFn,
     requestAiSnapshot: requestAiSnapshotFn,
@@ -2236,41 +2183,22 @@ export async function bootstrapEngine(
       if (mainThreadCore) {
         return mainThreadCore.probeAssetStreaming(normalizedRequest);
       }
-      if (workerFailed) {
-        throw workerFailureError ?? new Error('Engine worker crashed');
+      const transferables: Transferable[] = [];
+      if (normalizedRequest.ktx2Bytes instanceof ArrayBuffer) {
+        transferables.push(normalizedRequest.ktx2Bytes);
       }
-      if (!worker || disposed) {
-        throw new Error('Engine runtime has been disposed');
+      if (normalizedRequest.glbBytes instanceof ArrayBuffer) {
+        transferables.push(normalizedRequest.glbBytes);
       }
-      const requestId = nextMetricsReqId++;
-      return new Promise<AssetStreamingProbeResult>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pendingAssetProbes.delete(requestId);
-          reject(
-            new Error(
-              `Timed out waiting for worker asset streaming probe (requestId=${requestId})`,
-            ),
-          );
-        }, 30_000);
-        pendingAssetProbes.set(requestId, { resolve, reject, timer });
-        const transferables: Transferable[] = [];
-        if (normalizedRequest.ktx2Bytes instanceof ArrayBuffer) {
-          transferables.push(normalizedRequest.ktx2Bytes);
-        }
-        if (normalizedRequest.glbBytes instanceof ArrayBuffer) {
-          transferables.push(normalizedRequest.glbBytes);
-        }
-        const msg: WorkerIncomingMessage = {
+      return postWorkerRpc<AssetStreamingProbeResult>(
+        (requestId) => ({
           type: 'PROBE_ASSET_STREAMING',
           requestId,
           request: normalizedRequest,
-        };
-        if (transferables.length > 0) {
-          worker!.postMessage(msg, transferables);
-        } else {
-          worker!.postMessage(msg);
-        }
-      });
+        }),
+        30_000,
+        transferables,
+      );
     },
     async resumeAudio(): Promise<void> {
       if (disposed) return;
@@ -2292,6 +2220,8 @@ export async function bootstrapEngine(
     setDynamicLights: setDynamicLightsFn,
     setProjectedDecals: setProjectedDecalsFn,
     readWorldStateHash: readWorldStateHashFn,
+    sendGameCommand: sendGameCommandFn,
+    callGameRpc: callGameRpcFn,
     dispose(): Promise<void> {
       if (disposePromise) return disposePromise;
       disposePromise = (async () => {

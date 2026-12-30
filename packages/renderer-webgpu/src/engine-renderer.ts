@@ -66,11 +66,14 @@ import {
 import type {
   BucketDrawCommand,
   CohortLodSelectionConfig,
+  EngineRenderDiagnostics,
   EngineRendererOptions,
   HudTelemetrySnapshot,
   PbrMaterialSpec,
+  ProjectWorldAabbResult,
   QualityPreset,
   RenderBackendKind,
+  RendererOverlaysVisibility,
   StaticBlockSpec,
   WasmRenderSyncResult,
 } from './types.js';
@@ -120,6 +123,25 @@ export class EngineRenderer {
   private initialized = false;
   private deviceLost = false;
   private desiredGtaoEnabled?: boolean;
+  private desiredHudVisible?: boolean;
+  private lastDrawCalls = 0;
+  private lastTriangles = 0;
+  private hasRenderedFrame = false;
+  private shaderErrorCount = 0;
+  private cameraPoseOverrideActive = false;
+  private readonly cameraOverridePos = new THREE.Vector3();
+  private readonly cameraOverrideQuat = new THREE.Quaternion();
+  private readonly scratchLookTarget = new THREE.Vector3();
+  private readonly scratchLookUp = new THREE.Vector3(0, 1, 0);
+  private readonly scratchLookMat = new THREE.Matrix4();
+  private readonly scratchProjScreenMat = new THREE.Matrix4();
+  private readonly scratchFrustum = new THREE.Frustum();
+  private readonly scratchBox3 = new THREE.Box3();
+  private suppressedDebugOverlays: {
+    collision: boolean;
+    nav: boolean;
+    debugDraw: boolean;
+  } | null = null;
   private backendKind: RenderBackendKind;
   private storageResources: DualTierStorageResources | null = null;
   private animStorageResources: DualTierAnimStorageResources | null = null;
@@ -270,6 +292,7 @@ export class EngineRenderer {
     };
     const defaultError = rendererHooks.onError?.bind(this.renderer);
     rendererHooks.onError = (info) => {
+      this.shaderErrorCount += 1;
       defaultError?.(info);
       this.options.onError?.({
         api: info?.api ?? this.backendKind,
@@ -440,6 +463,10 @@ export class EngineRenderer {
 
     if (this.options.enableHud ?? true) {
       this.hud = new ZeroGcTelemetryHud(this.width, this.height);
+      if (this.desiredHudVisible !== undefined) {
+        this.hud.enabled = this.desiredHudVisible;
+        this.hud.syncEnabledUniform();
+      }
     }
 
     const enablePost = this.options.enablePostProcessing ?? true;
@@ -829,6 +856,7 @@ export class EngineRenderer {
   }
 
   public setCollisionDebug(enabled: boolean, gcolBytes?: Uint8Array): void {
+    this.suppressedDebugOverlays = null;
     if (gcolBytes) {
       this.collisionDebug.buildFromGcolBlob(gcolBytes);
     }
@@ -836,6 +864,7 @@ export class EngineRenderer {
   }
 
   public setNavDebug(config: boolean | NavDebugLayerOptions): void {
+    this.suppressedDebugOverlays = null;
     if (typeof config === 'boolean') {
       this.navDebug.setVisible(config);
       return;
@@ -857,10 +886,240 @@ export class EngineRenderer {
   }
 
   public setDebugDraw(enabled: boolean, categoryMask?: number): void {
+    this.suppressedDebugOverlays = null;
     if (categoryMask !== undefined) {
       this.debugDraw.setCategoryMask(categoryMask);
     }
     this.debugDraw.setVisible(enabled);
+  }
+
+  /** Toggles HUD telemetry & crosshair visibility cleanly for multi-angle captures. */
+  public setHudVisible(visible: boolean): void {
+    this.desiredHudVisible = visible;
+    if (this.hud) {
+      this.hud.enabled = visible;
+      this.hud.syncEnabledUniform();
+    }
+  }
+
+  /** Toggles HUD and debug wireframe/nav overlays cleanly without mutating underlying debug data. */
+  public setOverlaysVisible(opts: RendererOverlaysVisibility): void {
+    if (opts.hud !== undefined) {
+      this.setHudVisible(opts.hud);
+    }
+    if (opts.debug !== undefined) {
+      if (opts.debug) {
+        if (this.suppressedDebugOverlays !== null) {
+          const saved = this.suppressedDebugOverlays;
+          this.suppressedDebugOverlays = null;
+          this.collisionDebug.setVisible(saved.collision);
+          this.navDebug.setVisible(saved.nav);
+          this.debugDraw.setVisible(saved.debugDraw);
+        } else {
+          this.collisionDebug.setVisible(true);
+          this.navDebug.setVisible(true);
+          this.debugDraw.setVisible(true);
+        }
+      } else {
+        if (this.suppressedDebugOverlays === null) {
+          this.suppressedDebugOverlays = {
+            collision: this.collisionDebug.isVisible(),
+            nav: this.navDebug.isVisible(),
+            debugDraw: this.debugDraw.isVisible(),
+          };
+        }
+        this.collisionDebug.setVisible(false);
+        this.navDebug.setVisible(false);
+        this.debugDraw.setVisible(false);
+      }
+    }
+  }
+
+  /**
+   * Overrides the active camera pose (`pos` + either `[tx, ty, tz]` lookAt target or
+   * `[qx, qy, qz, qw]` quaternion) for multi-angle visual inspection without fighting gameplay once cleared.
+   */
+  public setCameraPoseOverride(
+    pos: readonly [number, number, number],
+    targetOrQuat: readonly [number, number, number] | readonly [number, number, number, number],
+  ): void {
+    this.cameraOverridePos.set(pos[0], pos[1], pos[2]);
+    if (targetOrQuat.length === 4) {
+      this.cameraOverrideQuat.set(
+        targetOrQuat[0],
+        targetOrQuat[1],
+        targetOrQuat[2],
+        targetOrQuat[3],
+      );
+      if (this.cameraOverrideQuat.lengthSq() < 1e-8) {
+        this.cameraOverrideQuat.identity();
+      } else {
+        this.cameraOverrideQuat.normalize();
+      }
+    } else {
+      this.scratchLookTarget.set(targetOrQuat[0], targetOrQuat[1], targetOrQuat[2]);
+      const dx = this.scratchLookTarget.x - this.cameraOverridePos.x;
+      const dy = this.scratchLookTarget.y - this.cameraOverridePos.y;
+      const dz = this.scratchLookTarget.z - this.cameraOverridePos.z;
+      const distSq = dx * dx + dy * dy + dz * dz;
+      if (distSq < 1e-10) {
+        this.cameraOverrideQuat.identity();
+      } else {
+        const invDist = 1 / Math.sqrt(distSq);
+        if (Math.abs(dy * invDist) > 0.999) {
+          this.scratchLookUp.set(0, 0, 1);
+        } else {
+          this.scratchLookUp.set(0, 1, 0);
+        }
+        this.scratchLookMat.lookAt(
+          this.cameraOverridePos,
+          this.scratchLookTarget,
+          this.scratchLookUp,
+        );
+        this.cameraOverrideQuat.setFromRotationMatrix(this.scratchLookMat);
+      }
+    }
+    this.cameraPoseOverrideActive = true;
+    this.applyCameraPoseOverride();
+  }
+
+  /** Clears any active camera pose override so normal gameplay/Wasm camera sync resumes cleanly. */
+  public clearCameraPoseOverride(): void {
+    this.cameraPoseOverrideActive = false;
+  }
+
+  private applyCameraPoseOverride(): void {
+    this.camera.position.copy(this.cameraOverridePos);
+    this.camera.quaternion.copy(this.cameraOverrideQuat);
+    this.camera.updateMatrixWorld(true);
+  }
+
+  /**
+   * Projects a world-space AABB `[min, max]` against the active camera frustum, returning
+   * frustum intersection and tight NDC bounds across all 8 corners.
+   */
+  public projectWorldAabb(
+    min: readonly [number, number, number],
+    max: readonly [number, number, number],
+  ): ProjectWorldAabbResult {
+    this.camera.updateWorldMatrix(true, false);
+    this.camera.updateMatrixWorld(true);
+    this.camera.updateProjectionMatrix();
+
+    const minX = Math.min(min[0], max[0]);
+    const minY = Math.min(min[1], max[1]);
+    const minZ = Math.min(min[2], max[2]);
+    const maxX = Math.max(min[0], max[0]);
+    const maxY = Math.max(min[1], max[1]);
+    const maxZ = Math.max(min[2], max[2]);
+
+    this.scratchProjScreenMat.multiplyMatrices(
+      this.camera.projectionMatrix,
+      this.camera.matrixWorldInverse,
+    );
+    this.scratchFrustum.setFromProjectionMatrix(
+      this.scratchProjScreenMat,
+      this.camera.coordinateSystem,
+      this.camera.reversedDepth,
+    );
+    this.scratchBox3.min.set(minX, minY, minZ);
+    this.scratchBox3.max.set(maxX, maxY, maxZ);
+    const inFrustum = this.scratchFrustum.intersectsBox(this.scratchBox3);
+
+    const m = this.scratchProjScreenMat.elements;
+    let ndcMinX = Infinity;
+    let ndcMinY = Infinity;
+    let ndcMinZ = Infinity;
+    let ndcMaxX = -Infinity;
+    let ndcMaxY = -Infinity;
+    let ndcMaxZ = -Infinity;
+
+    for (let i = 0; i < 8; i++) {
+      const x = (i & 1) === 0 ? minX : maxX;
+      const y = (i & 2) === 0 ? minY : maxY;
+      const z = (i & 4) === 0 ? minZ : maxZ;
+
+      const cx = m[0]! * x + m[4]! * y + m[8]! * z + m[12]!;
+      const cy = m[1]! * x + m[5]! * y + m[9]! * z + m[13]!;
+      const cz = m[2]! * x + m[6]! * y + m[10]! * z + m[14]!;
+      const cw = m[3]! * x + m[7]! * y + m[11]! * z + m[15]!;
+      const denom = cw > 1e-6 ? cw : 1e-6;
+      const nx = cx / denom;
+      const ny = cy / denom;
+      const nz = cz / denom;
+
+      if (nx < ndcMinX) ndcMinX = nx;
+      if (ny < ndcMinY) ndcMinY = ny;
+      if (nz < ndcMinZ) ndcMinZ = nz;
+      if (nx > ndcMaxX) ndcMaxX = nx;
+      if (ny > ndcMaxY) ndcMaxY = ny;
+      if (nz > ndcMaxZ) ndcMaxZ = nz;
+    }
+
+    return {
+      inFrustum,
+      ndcMin: [ndcMinX, ndcMinY, ndcMinZ],
+      ndcMax: [ndcMaxX, ndcMaxY, ndcMaxZ],
+    };
+  }
+
+  /**
+   * Returns per-frame render diagnostics (`info.render.drawCalls` — never cumulative `calls`).
+   * Optionally writes into a pre-allocated `out` object for zero-GC polling.
+   */
+  public getRenderDiagnostics(out?: {
+    drawCalls: number;
+    triangles: number;
+    staticWorldDrawCalls: number;
+    activeLights: number;
+    activeDecals: number;
+    vramTexturesBytes: number;
+    shaderErrors: number;
+  }): EngineRenderDiagnostics {
+    const renderInfo = !this.hasRenderedFrame
+      ? (
+          this.renderer as unknown as {
+            info?: { render?: { drawCalls?: number; triangles?: number } };
+          }
+        ).info?.render
+      : undefined;
+    const drawCalls = this.hasRenderedFrame
+      ? this.lastDrawCalls
+      : (renderInfo?.drawCalls ?? 0);
+    const triangles = this.hasRenderedFrame
+      ? this.lastTriangles
+      : (renderInfo?.triangles ?? 0);
+    const staticWorldDrawCalls =
+      typeof this.staticWorld.getTotalDrawCalls === 'function'
+        ? this.staticWorld.getTotalDrawCalls()
+        : this.staticWorld
+            .getAllChunks()
+            .reduce((acc, chunk) => acc + chunk.drawCallCount, 0);
+    const activeLights = this.clusteredLighting?.currentActiveLightCount ?? 0;
+    const activeDecals = this.clusteredLighting?.currentActiveDecalCount ?? 0;
+    const vramTexturesBytes = this.streamer.vramUsedBytes;
+    const shaderErrors = this.shaderErrorCount;
+
+    if (out) {
+      out.drawCalls = drawCalls;
+      out.triangles = triangles;
+      out.staticWorldDrawCalls = staticWorldDrawCalls;
+      out.activeLights = activeLights;
+      out.activeDecals = activeDecals;
+      out.vramTexturesBytes = vramTexturesBytes;
+      out.shaderErrors = shaderErrors;
+      return out;
+    }
+
+    return {
+      drawCalls,
+      triangles,
+      staticWorldDrawCalls,
+      activeLights,
+      activeDecals,
+      vramTexturesBytes,
+      shaderErrors,
+    };
   }
 
   private evictCohortShellsMatching(predicate: (shell: CohortShellHandle) => boolean): void {
@@ -1228,12 +1487,17 @@ export class EngineRenderer {
 
     if (options?.syncCamera ?? true) {
       const projectionChanged = this.arenaSync.applyCameraFromHeader(this.camera);
+      if (this.cameraPoseOverrideActive) {
+        this.applyCameraPoseOverride();
+      }
       if (projectionChanged) {
         this.csmShadowNode?.updateFrustums();
       }
       if (!this.csmShadowNode) {
         this.updateMobileSingleCascadeFrustum();
       }
+    } else if (this.cameraPoseOverrideActive) {
+      this.applyCameraPoseOverride();
     }
 
     // Hide only shells that were active on the previous frame in O(B_prev)
@@ -1353,6 +1617,10 @@ export class EngineRenderer {
   public renderCurrentScene(telemetry?: HudTelemetrySnapshot): void {
     if (this.deviceLost) return;
 
+    if (this.cameraPoseOverrideActive) {
+      this.applyCameraPoseOverride();
+    }
+
     if (!this.csmShadowNode) {
       this.updateMobileSingleCascadeFrustum();
     }
@@ -1383,6 +1651,17 @@ export class EngineRenderer {
       if (this.hud && this.hud.enabled) {
         this.hud.render(this.renderer);
       }
+    }
+
+    const renderInfo = (
+      this.renderer as unknown as {
+        info?: { render?: { drawCalls?: number; triangles?: number } };
+      }
+    ).info?.render;
+    if (renderInfo) {
+      this.lastDrawCalls = renderInfo.drawCalls ?? 0;
+      this.lastTriangles = renderInfo.triangles ?? 0;
+      this.hasRenderedFrame = true;
     }
   }
 

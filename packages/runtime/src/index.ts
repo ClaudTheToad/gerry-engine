@@ -86,9 +86,25 @@ export type {
   EngineSliceStateSnapshot,
   EngineStateProbe,
   EngineStateProbeSnapshot,
+  InspectCharStateResult,
+  InspectDebugDrawPrimitive,
+  InspectDebugDrawResult,
+  InspectEventsResult,
+  InspectGameEventRecord,
+  InspectNavQueryResult,
+  InspectPhysicsHit,
+  InspectPhysicsQueryRequest,
+  InspectPhysicsQueryResult,
+  InspectSimQuery,
+  InspectStaticColliderRecord,
+  InspectStaticCollidersResult,
+  InspectorInputInjection,
   SimFeatureEntry,
   SimWasmExports,
+  StepTicksResult,
   WorkerIncomingMessage,
+  WorkerManifestActionMeta,
+  WorkerManifestMeta,
   WorkerNavCommandMessage,
   WorkerOutgoingMessage,
 } from './types';
@@ -119,6 +135,7 @@ export {
 
 export {
   bootstrapEngine,
+  type BootstrapEngineHandle,
   type BootstrapEngineOptions,
   type EngineBootstrapHandle,
 } from './bootstrap';
