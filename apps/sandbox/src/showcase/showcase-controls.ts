@@ -10,7 +10,7 @@ import {
   WORLD_FLAG_AI_ENABLED,
   WORLD_FLAG_NAV_ENABLED,
 } from '@gerry-engine/abi';
-import type { GameHandle } from '@gerry-engine/gameplay';
+import type { CommandDef, GameHandle, GameManifest } from '@gerry-engine/gameplay';
 import type { RenderBackendKind } from '@gerry-engine/renderer-webgpu';
 import type {
   EngineAiFlightRecord,
@@ -40,10 +40,18 @@ export interface ShowcaseUrlPatch {
   readonly inspector?: boolean;
 }
 
+export interface ShowcaseCommandsManifest extends GameManifest {
+  readonly commands: {
+    readonly setAttackTokens: CommandDef<number, number>;
+  };
+}
+
 export type ShowcaseV04Handle = Pick<
   GameHandle,
   'backend' | 'hostMode' | 'inspector' | 'setGtaoEnabled' | 'readWorldStateHash'
->;
+> & {
+  readonly send?: GameHandle<ShowcaseCommandsManifest>['send'];
+};
 
 export interface ShowcaseAiStateCounts {
   readonly patrol?: number;
@@ -798,7 +806,9 @@ export function attachShowcaseV04Controls(
   tokenCycleBtn.textContent = 'Cycle [K]';
 
   const hasTokenControl = Boolean(
-    actionCallbacks?.onAttackTokensChange || actionCallbacks?.onCycleTokens,
+    actionCallbacks?.onAttackTokensChange ||
+      typeof handle.send === 'function' ||
+      actionCallbacks?.onCycleTokens,
   );
   let pendingTokenTarget: number | null = null;
   let lastDispatchedTokenTarget = -1;
@@ -809,7 +819,8 @@ export function attachShowcaseV04Controls(
     tokenCycleBtn.disabled = false;
 
     const dispatchTokenTarget = (commitFallback: boolean): void => {
-      const target = Math.max(1, Math.min(8, Math.round(Number(tokenSlider.value)) || 3));
+      const raw = Number(tokenSlider.value);
+      const target = Number.isFinite(raw) ? Math.max(1, Math.min(8, Math.round(raw))) : 3;
       setTextIfChanged(tokenValEl, `${target}/8`);
       pendingTokenTarget = target;
       if (pendingTokenTimeoutId !== null) {
@@ -818,12 +829,19 @@ export function attachShowcaseV04Controls(
       pendingTokenTimeoutId = window.setTimeout(() => {
         pendingTokenTarget = null;
         pendingTokenTimeoutId = null;
-      }, 25_000);
+      }, 5_000);
 
       if (actionCallbacks?.onAttackTokensChange) {
         if (target === lastDispatchedTokenTarget) return;
         lastDispatchedTokenTarget = target;
         actionCallbacks.onAttackTokensChange(target);
+      } else if (typeof handle.send === 'function') {
+        if (target === lastDispatchedTokenTarget) return;
+        lastDispatchedTokenTarget = target;
+        sendAttackTokensRpc(
+          handle as Pick<GameHandle<ShowcaseCommandsManifest>, 'send'>,
+          target,
+        );
       } else if (commitFallback && actionCallbacks?.onCycleTokens) {
         lastDispatchedTokenTarget = target;
         actionCallbacks.onCycleTokens(target);
@@ -1584,9 +1602,6 @@ export function attachShowcaseV04Controls(
         window.clearTimeout(pendingTokenTimeoutId);
         pendingTokenTimeoutId = null;
       }
-      if ('inputTransport' in handle && handle.inputTransport) {
-        clearAttackTokenBits(handle as Pick<GameHandle, 'inputTransport'>);
-      }
       stopTelemetryPolling();
       capRow.remove();
       navRow.remove();
@@ -1632,87 +1647,15 @@ export function stepCycledInputAction(
 
 const TOKEN_PRESET_CYCLE: readonly number[] = [3, 4, 5, 6, 7, 8, 1, 2];
 
-export interface TokenActionBits {
-  readonly tokenBit0: number;
-  readonly tokenBit1: number;
-  readonly tokenBit2: number;
-  readonly tokenApply: number;
-}
-
-const tokenReleaseTimers = new WeakMap<
-  Pick<GameHandle, 'inputTransport'>,
-  { applyTimer: number; dataTimer: number; heldBits: number[] }
->();
-
-/** Releases any held attack-token level bits held for slow-frame consumption. */
-export function clearAttackTokenBits(
-  handle: Pick<GameHandle, 'inputTransport'>,
-  source = DEFAULT_PULSE_SOURCE,
-): void {
-  const prev = tokenReleaseTimers.get(handle);
-  if (!prev) return;
-  window.clearTimeout(prev.applyTimer);
-  window.clearTimeout(prev.dataTimer);
-  const clearUs = Math.round(performance.now() * 1000);
-  for (const bit of prev.heldBits) {
-    handle.inputTransport.releaseAction(bit, clearUs, source);
-  }
-  tokenReleaseTimers.delete(handle);
-}
-
-/** Applies exact `1..8` Attack Tokens in a single simulation tick via 3 data bits + strobe bit. */
-export function applyAttackTokenBits(
-  handle: Pick<GameHandle, 'inputTransport'>,
-  bits: TokenActionBits,
+/** Clamps `1..8` and dispatches the typed `setAttackTokens` RPC command cleanly. */
+export function sendAttackTokensRpc(
+  handle: Pick<GameHandle<ShowcaseCommandsManifest>, 'send'>,
   targetTokens: number,
-  holdMs = 80,
-  source = DEFAULT_PULSE_SOURCE,
-): void {
-  clearAttackTokenBits(handle, source);
-
-  const clamped = Math.max(1, Math.min(8, Math.round(targetTokens)));
-  const code = clamped - 1;
-  const nowUs = Math.round(performance.now() * 1000);
-  const dataBits: number[] = [];
-  if ((code & 1) !== 0) {
-    handle.inputTransport.pressAction(bits.tokenBit0, nowUs, source);
-    dataBits.push(bits.tokenBit0);
-  }
-  if ((code & 2) !== 0) {
-    handle.inputTransport.pressAction(bits.tokenBit1, nowUs, source);
-    dataBits.push(bits.tokenBit1);
-  }
-  if ((code & 4) !== 0) {
-    handle.inputTransport.pressAction(bits.tokenBit2, nowUs, source);
-    dataBits.push(bits.tokenBit2);
-  }
-  handle.inputTransport.pressAction(bits.tokenApply, nowUs, source);
-
-  // Release `tokenApply` after `holdMs`, while keeping `dataBits` latched (`120s` max safety) so
-  // very slow software renderers (<0.2 FPS) draining the sticky `tokenApply` latch always read `down(tokenBit0..2)`.
-  const applyTimer = window.setTimeout(() => {
-    handle.inputTransport.releaseAction(
-      bits.tokenApply,
-      Math.round(performance.now() * 1000),
-      source,
-    );
-  }, holdMs);
-
-  const dataTimer = window.setTimeout(() => {
-    const relUs = Math.round(performance.now() * 1000);
-    for (const bit of dataBits) {
-      handle.inputTransport.releaseAction(bit, relUs, source);
-    }
-    if (tokenReleaseTimers.get(handle)?.dataTimer === dataTimer) {
-      tokenReleaseTimers.delete(handle);
-    }
-  }, Math.max(holdMs, 120_000));
-
-  tokenReleaseTimers.set(handle, {
-    applyTimer,
-    dataTimer,
-    heldBits: [...dataBits, bits.tokenApply],
-  });
+): number {
+  const raw = Number(targetTokens);
+  const clamped = Number.isFinite(raw) ? Math.max(1, Math.min(8, Math.round(raw))) : 3;
+  handle.send('setAttackTokens', clamped);
+  return clamped;
 }
 
 /** Computes exact press count along `[3, 4, 5, 6, 7, 8, 1, 2]` to reach the nearest Attack Token preset. */

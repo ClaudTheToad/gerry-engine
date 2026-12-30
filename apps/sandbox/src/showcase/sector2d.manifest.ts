@@ -1,6 +1,6 @@
 import { AiLodTier } from '@gerry-engine/abi';
 import { CUSTOM_ACTION_MIN_BIT } from '@gerry-engine/platform-input';
-import { AiBrainKind, shapes, type GameManifest } from '@gerry-engine/gameplay';
+import { AiBrainKind, cmd, shapes, type GameManifest } from '@gerry-engine/gameplay';
 
 export const SECTOR2D_UI_SLOTS = {
   doorProgress: 0,
@@ -36,10 +36,6 @@ export const SECTOR2D_ACTION_BITS = {
   cycleTokens: CUSTOM_ACTION_MIN_BIT + 7,
   pulseRig: CUSTOM_ACTION_MIN_BIT + 8,
   toggleDoppler: CUSTOM_ACTION_MIN_BIT + 9,
-  tokenBit0: CUSTOM_ACTION_MIN_BIT + 10,
-  tokenBit1: CUSTOM_ACTION_MIN_BIT + 11,
-  tokenBit2: CUSTOM_ACTION_MIN_BIT + 12,
-  tokenApply: CUSTOM_ACTION_MIN_BIT + 13,
 } as const;
 
 export const SECTOR2D_MANIFEST = {
@@ -54,10 +50,9 @@ export const SECTOR2D_MANIFEST = {
     cycleTokens: { keys: ['KeyK'] },
     pulseRig: { keys: ['KeyJ'] },
     toggleDoppler: { keys: ['KeyP'] },
-    tokenBit0: {},
-    tokenBit1: {},
-    tokenBit2: {},
-    tokenApply: {},
+  },
+  commands: {
+    setAttackTokens: cmd<number, number>(),
   },
   shapes: {
     crate: shapes.box(0.46, 0.46, 0.46, {
@@ -75,6 +70,7 @@ export const SECTOR2D_MANIFEST = {
       cohortBucket: 1,
       meshId: 0,
       materialId: 1,
+      allowVisualScaleMismatch: true,
       material: { color: 0x475569, roughness: 0.72 },
     }),
     doorBlock: shapes.box(0.5, 0.5, 0.5, {
@@ -83,6 +79,7 @@ export const SECTOR2D_MANIFEST = {
       cohortBucket: 2,
       meshId: 0,
       materialId: 2,
+      allowVisualScaleMismatch: true,
       material: { color: 0xef4444, roughness: 0.38 },
     }),
     beaconCore: shapes.box(0.55, 0.55, 0.55, {
@@ -91,6 +88,7 @@ export const SECTOR2D_MANIFEST = {
       cohortBucket: 3,
       meshId: 4,
       materialId: 3,
+      allowVisualScaleMismatch: true,
       material: {
         color: 0x38bdf8,
         roughness: 0.2,
@@ -106,6 +104,7 @@ export const SECTOR2D_MANIFEST = {
       cohortBucket: 4,
       meshId: 0,
       materialId: 4,
+      allowVisualScaleMismatch: true,
       material: { color: 0x22d3ee, roughness: 0.35 },
       ai: {
         enabled: true,
@@ -130,6 +129,7 @@ export const SECTOR2D_MANIFEST = {
       cohortBucket: 6,
       meshId: 0,
       materialId: 6,
+      allowVisualScaleMismatch: true,
       material: { color: 0x34d399, roughness: 0.32 },
       ai: {
         enabled: true,
@@ -160,6 +160,7 @@ export const SECTOR2D_MANIFEST = {
       cohortBucket: 8,
       meshId: 0,
       materialId: 8,
+      allowVisualScaleMismatch: true,
       material: { color: 0xa855f7, roughness: 0.35, metalness: 0.55 },
     }),
     turretBase: shapes.box(0.44, 0.44, 0.44, {
@@ -168,6 +169,7 @@ export const SECTOR2D_MANIFEST = {
       cohortBucket: 9,
       meshId: 3,
       materialId: 9,
+      allowVisualScaleMismatch: true,
       material: { color: 0x94a3b8, roughness: 0.4, metalness: 0.75 },
     }),
     turretBarrel: shapes.box(0.48, 0.2, 0.24, {
@@ -176,6 +178,7 @@ export const SECTOR2D_MANIFEST = {
       cohortBucket: 10,
       meshId: 5,
       materialId: 10,
+      allowVisualScaleMismatch: true,
       material: {
         color: 0xfb7185,
         roughness: 0.3,
@@ -189,6 +192,7 @@ export const SECTOR2D_MANIFEST = {
       cohortBucket: 11,
       meshId: 0,
       materialId: 11,
+      allowVisualScaleMismatch: true,
       material: {
         color: 0x38bdf8,
         emissive: 0x22d3ee,
@@ -204,6 +208,7 @@ export const SECTOR2D_MANIFEST = {
       cohortBucket: 12,
       meshId: 4,
       materialId: 12,
+      allowVisualScaleMismatch: true,
       material: {
         color: 0xf97316,
         emissive: 0xea580c,

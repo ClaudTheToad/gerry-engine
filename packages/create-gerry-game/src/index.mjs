@@ -232,11 +232,12 @@ export function renderStarterGame2d() {
   return `// src/game.ts: runs on the sim thread (Worker in Mode A). No DOM access here.
 // Mode: 2d (orthographic XY plane at z = 0, paired with gerry_sim_2d_*.wasm; dim: 2)
 // Optional cooked scenes (.gscene.json or binary .gscnb): await g.scene.load('/scenes/level.gscnb');
-import { defineGame, shapes } from '@gerry-engine/gameplay';
+import { NONE_ENTITY, defineGame, shapes, type Entity } from '@gerry-engine/gameplay';
 
 export default defineGame(
   {
     world: {
+      dim: 2,
       gravity: [0, -9.81, 0],
       builtinPlayer: false,
     },
@@ -257,19 +258,26 @@ export default defineGame(
     g.world.addStaticBox({ x: -5, y: 2, z: 0, hx: 2.5, hy: 0.35, hz: 1 });
     g.world.addStaticBox({ x: 5, y: 4, z: 0, hx: 2.5, hy: 0.35, hz: 1 });
 
-    // Position the camera facing the 2D XY playfield from +Z (orthographic-style framing)
-    g.camera.useBuiltinFps(false);
-    g.camera.set(0, 3, 18, 0, 0, 0, 1);
+    let player: Entity = NONE_ENTITY;
 
-    const player = g.world.spawnBody({
-      shape: g.shapes.player,
-      x: 0,
-      y: 1.5,
-      z: 0,
+    g.behavior('init', {
+      start() {
+        // Position the camera facing the 2D XY playfield from +Z (orthographic-style framing)
+        g.camera.useBuiltinFps(false);
+        g.camera.set(0, 3, 18, 0, 0, 0, 1);
+
+        player = g.world.spawnBody({
+          shape: g.shapes.player,
+          x: 0,
+          y: 1.5,
+          z: 0,
+        });
+      },
     });
 
     g.behavior('platformer2d', {
       fixedUpdate() {
+        if (player === NONE_ENTITY) return;
         const move =
           (g.input.down(g.actions.right) ? 1 : 0) - (g.input.down(g.actions.left) ? 1 : 0);
         if (move !== 0) {

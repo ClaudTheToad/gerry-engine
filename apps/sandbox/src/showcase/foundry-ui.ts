@@ -1,19 +1,19 @@
 import { InputAction } from '@gerry-engine/abi';
 import type { GameHandle } from '@gerry-engine/gameplay';
 import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime/flags';
-import { FOUNDRY_ACTION_BITS, FOUNDRY_UI_SLOTS } from './foundry.manifest';
+import { FOUNDRY_ACTION_BITS, FOUNDRY_UI_SLOTS, type FoundryManifest } from './foundry.manifest';
 import {
-  applyAttackTokenBits,
   attachShowcaseV04Controls,
   computeTokenCycleSteps,
   createShowcaseAudioCueController,
   observePauseScrim,
   pulseInputAction,
+  sendAttackTokensRpc,
   stepCycledInputAction,
 } from './showcase-controls';
 
 export type FoundryUiHandle = Pick<
-  GameHandle,
+  GameHandle<FoundryManifest>,
   | 'backend'
   | 'hostMode'
   | 'inputTransport'
@@ -26,6 +26,8 @@ export type FoundryUiHandle = Pick<
   | 'triggerDualRumble'
   | 'setDualSenseTriggers'
   | 'inspector'
+  | 'send'
+  | 'call'
 >;
 
 export interface FoundryUiOptions {
@@ -295,7 +297,7 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
       },
       onAttackTokensChange: (targetTokens) => {
         audioCue.unlockAudio();
-        applyAttackTokenBits(handle, FOUNDRY_ACTION_BITS, targetTokens);
+        sendAttackTokensRpc(handle, targetTokens);
       },
       onCycleTokens: (targetTokens) => {
         audioCue.unlockAudio();

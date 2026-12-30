@@ -2,12 +2,12 @@ import { InputAction } from '@gerry-engine/abi';
 import type { GameHandle } from '@gerry-engine/gameplay';
 import { SECTOR2D_ACTION_BITS, SECTOR2D_UI_SLOTS } from './sector2d.manifest';
 import {
-  applyAttackTokenBits,
   attachShowcaseV04Controls,
   computeTokenCycleSteps,
   createShowcaseAudioCueController,
   observePauseScrim,
   pulseInputAction,
+  sendAttackTokensRpc,
   stepCycledInputAction,
 } from './showcase-controls';
 
@@ -28,6 +28,7 @@ export function attachSector2dUi(
   const panel = doc.createElement('section');
   panel.id = 'ge-sector2d-hud';
   panel.className = 'ge-foundry-panel';
+  panel.setAttribute('aria-label', 'Sector 2D Showcase Controls');
   panel.setAttribute('data-paused', 'false');
   panel.setAttribute('data-inspector-open', 'false');
   panel.setAttribute('data-backend', handle.backend);
@@ -137,7 +138,7 @@ export function attachSector2dUi(
       },
       onAttackTokensChange: (targetTokens) => {
         audioCue.unlockAudio();
-        applyAttackTokenBits(handle, SECTOR2D_ACTION_BITS, targetTokens, 80, INPUT_SOURCE_HUD_UI);
+        sendAttackTokensRpc(handle, targetTokens);
       },
       onCycleTokens: (targetTokens) => {
         audioCue.unlockAudio();

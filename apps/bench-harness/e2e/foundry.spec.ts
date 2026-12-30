@@ -30,6 +30,7 @@ import { unpackRuntimeSceneBundle } from '../../../packages/runtime/src/scene-bu
 import { expect, test, type Page } from '@playwright/test';
 import { build as viteBuild } from 'vite';
 import { createBasisEsmShimPlugin, gerryEngine } from '../../../packages/vite-plugin/src/index.mjs';
+import { assertNoHudOverlap, assertRenderContract } from './helpers/agent-oracle';
 
 interface SandboxTestWindow {
   __ENGINE__?: GameHandle;
@@ -349,10 +350,36 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     expect(mBoot.totalEntities).toBeGreaterThanOrEqual(isCiSoftware ? 4_000 : 12_000);
     expect(mBoot.visibleInstances).toBeGreaterThan(0);
 
+    await assertRenderContract(page);
+    await assertNoHudOverlap(page, [
+      '#ge-foundry-hud',
+      '.ge-sound-radar',
+      '.ge-caption-box[data-visible="true"]',
+    ]);
+
     // Before first user gesture: Audio Unlock pill & SoundRadar auto-visible; zero inline styles; <10% HUD area
     const hud = page.locator('#ge-foundry-hud');
     await expect(hud).toBeVisible();
     await expect(hud).toHaveAttribute('data-tour', 'true');
+    await expect(hud).toMatchAriaSnapshot(`
+      - region "The Foundry Breach Showcase Controls":
+        - heading "THE FOUNDRY BREACH" [level=1]
+        - button /Audio/
+        - button /CC/
+        - button /Breach \\[E\\]/
+        - button "Shockwave [Space]"
+        - button "Pause [Esc]"
+        - button "Credits"
+        - button /Tour \\[Q\\]|Free FPS \\[Q\\]/
+        - button "1 Arrival"
+        - button "2 Audio"
+        - button "3 AI/Phys"
+        - button "4 Render"
+        - button "Angle [F]"
+        - button "2D Tiled"
+        - button /Loader.*\\.gscnb/
+        - button /Inspector/
+    `);
     const audioPill = page.locator('#ge-foundry-audio-btn');
     await expect(audioPill).toBeVisible();
     await expect(audioPill).toHaveAttribute('data-unlocked', 'false');
@@ -478,6 +505,12 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     expect(page.url()).toBe(urlBeforeInspector);
     await expect(inspDrawer).toHaveAttribute('data-open', 'true');
     await expect(inspDrawer).toBeVisible();
+    await expect(inspDrawer).toMatchAriaSnapshot(`
+      - tablist "Inspector Categories":
+        - tab "Render & Bundle" [selected=true]
+        - tab "AI & Nav"
+        - tab "Audio & Hash"
+    `);
     await expect(page.locator('#ge-foundry-inspector-telemetry')).toContainText('FPS');
 
     await page.click('#ge-inspector-nav-btn');
@@ -544,6 +577,10 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
         foundryPollOpts(isCiSoftware, 8_000, 60_000),
       )
       .toBe(6);
+    const aiAfterRpc3d = await page.evaluate(
+      () => (window as unknown as SandboxTestWindow).__ENGINE__!.requestAiSnapshot(),
+    );
+    expect(aiAfterRpc3d.info?.budget.attackTokens).toBe(6);
     expect(page.url()).toBe(urlBeforeInspector);
 
     // Fire raycast laser from Render tab so noise + tactical reactions enrich AI diversity
@@ -1125,12 +1162,16 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
 
       const distDir = join(projectDir, 'dist');
       const distPkgDir = join(projectDir, 'dist-pkg');
+      type DoctorCheckEntry = {
+        readonly name: string;
+        readonly status: string;
+        readonly data?: { readonly totalEntryBytes?: number; readonly violations?: ReadonlyArray<string> };
+      };
       type DoctorReport = {
-        readonly checks: ReadonlyArray<{
-          readonly name: string;
-          readonly status: string;
-          readonly data?: { readonly totalEntryBytes?: number; readonly violations?: ReadonlyArray<string> };
-        }>;
+        readonly checks?: ReadonlyArray<DoctorCheckEntry>;
+        readonly summary?: {
+          readonly checks?: ReadonlyArray<DoctorCheckEntry>;
+        } | null;
       };
       const runDoctorBundleGate = (bundleDir: string, label: string): number => {
         const doctorProc = spawnSync(
@@ -1147,8 +1188,9 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
           { cwd: projectDir, encoding: 'utf8' },
         );
         const doctorReport = JSON.parse(doctorProc.stdout) as DoctorReport;
-        const entrySizeCheck = doctorReport.checks.find((c) => c.name === 'bundle-entry-size');
-        const noThreeCheck = doctorReport.checks.find((c) => c.name === 'bundle-no-three');
+        const checks = doctorReport.summary?.checks ?? doctorReport.checks ?? [];
+        const entrySizeCheck = checks.find((c) => c.name === 'bundle-entry-size');
+        const noThreeCheck = checks.find((c) => c.name === 'bundle-no-three');
         expect(entrySizeCheck?.status).toBe('pass');
         const bytes = entrySizeCheck?.data?.totalEntryBytes ?? Number.POSITIVE_INFINITY;
         expect(bytes).toBeLessThanOrEqual(102_400);
@@ -1182,6 +1224,25 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
       expect(await page.evaluate(() => window.crossOriginIsolated)).toBe(true);
       expect(wasmStatuses.length).toBeGreaterThan(0);
       for (const st of wasmStatuses) expect(st).toBe(200);
+
+      // Verify Mode A READY.manifestMeta custom keybind ('toss' -> 'KeyG') works out-of-the-box
+      const beforeToss = await page.evaluate(
+        () => (window as unknown as SandboxTestWindow).__ENGINE__!.requestMetrics(),
+      );
+      expect(beforeToss.hostMode).toBe('worker-sab');
+      await page.keyboard.press('KeyG');
+      await expect
+        .poll(
+          async () =>
+            (
+              await page.evaluate(
+                () => (window as unknown as SandboxTestWindow).__ENGINE__!.requestMetrics(),
+              )
+            ).totalEntities,
+          foundryPollOpts(isCiSoftware, 8_000, 30_000),
+        )
+        .toBeGreaterThan(beforeToss.totalEntities);
+
       await assertCleanRuntime(page, tracker);
     } finally {
       await previewServer?.close().catch(() => {});
@@ -1393,6 +1454,24 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
 
     // Verify Sector 2D flex stat separation, capability strip, default .gscnb, and navigation controls
     const hud2d = page.locator('#ge-sector2d-hud');
+    await assertRenderContract(page);
+    await assertNoHudOverlap(page, [
+      '#ge-sector2d-hud',
+      '.ge-sound-radar',
+      '.ge-caption-box[data-visible="true"]',
+    ]);
+    await expect(hud2d).toMatchAriaSnapshot(`
+      - region "Sector 2D Showcase Controls":
+        - heading "SECTOR 2D — TILED BREACH" [level=1]
+        - button /Audio/
+        - button /CC/
+        - button /Vault Gate \\[E\\]/
+        - button "Shockwave [Space]"
+        - button "Pause [Esc]"
+        - button "3D Foundry"
+        - button /Loader.*\\.gscnb/
+        - button /Inspector/
+    `);
     await expect(hud2d.locator('.ge-foundry-cap-row')).toContainText(
       isCiSoftware ? 'WebGL2 UBO' : 'WebGPU Render',
     );
@@ -1472,6 +1551,10 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
         { timeout: isCiSoftware ? 30_000 : 8_000 },
       )
       .toBe(6);
+    const aiAfterRpc2d = await page.evaluate(
+      () => (window as unknown as SandboxTestWindow).__ENGINE__!.requestAiSnapshot(),
+    );
+    expect(aiAfterRpc2d.info?.budget.attackTokens).toBe(6);
 
     // Verify Sector 2D AI decision diversity, opposing-faction navigation & Rapier2D pose sync
     const secStartFrame = (await page.evaluate(() => window.__ENGINE__!.requestMetrics())).frameIndex;

@@ -1023,6 +1023,19 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
     g.ai.budget.setLimits({ attackTokens });
   };
 
+  g.commands.on('setAttackTokens', (rawCount) => {
+    const n = Number(rawCount);
+    const clamped = Number.isFinite(n)
+      ? Math.max(1, Math.min(8, Math.round(n)))
+      : attackTokens;
+    attackTokens = clamped;
+    const foundIdx = TOKEN_CYCLE.indexOf(attackTokens);
+    if (foundIdx >= 0) tokenCycleIdx = foundIdx;
+    g.ai.budget.setLimits({ attackTokens });
+    g.ui.state.attackTokens = attackTokens;
+    return attackTokens;
+  });
+
   const setHeroCombatDesired = (hero: number, combat: boolean): void => {
     if (hero === busterEntity) {
       busterCombatUntilS = combat ? elapsedS + 2.4 : -1;
@@ -1901,16 +1914,6 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
       if (g.input.pressed(g.actions.dropCrane)) toggleCraneDrop();
       if (g.input.pressed(g.actions.ejectTurret)) toggleTurretEject();
       if (g.input.pressed(g.actions.cycleTokens)) cycleAttackTokens();
-      if (g.input.pressed(g.actions.tokenApply)) {
-        const bits =
-          (g.input.down(g.actions.tokenBit0) ? 1 : 0) |
-          (g.input.down(g.actions.tokenBit1) ? 2 : 0) |
-          (g.input.down(g.actions.tokenBit2) ? 4 : 0);
-        attackTokens = bits + 1;
-        const foundIdx = TOKEN_CYCLE.indexOf(attackTokens);
-        if (foundIdx >= 0) tokenCycleIdx = foundIdx;
-        g.ai.budget.setLimits({ attackTokens });
-      }
       if (g.input.pressed(g.actions.stampDecal)) stampRuntimeDecal();
       if (g.input.pressed(g.actions.toggleDoppler)) {
         dopplerActive = !dopplerActive;

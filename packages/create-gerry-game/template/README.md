@@ -11,7 +11,7 @@ Built with **Gerry Engine {{ENGINE_VERSION}}** (`{{MODE}}` mode).
 - `{{PM_RUN}} test:e2e`: Run Playwright E2E boot & Wasm verification (`e2e/smoke.spec.ts`)
 - `{{PM_RUN}} wasm:ensure`: Ensure pinned `.wasm` binaries exist in local cache
 - `{{PM_RUN}} wasm:verify`: Verify SHA-256 hashes and Sigstore provenance via `gh attestation verify`
-- `{{PM_RUN}} doctor`: Check Node.js version, COOP/COEP `_headers`, lock parity, and Wasm ABI version (pass `-- --bundle dist` after `build` to verify the Mode A entry budget)
+- `{{PM_RUN}} doctor`: Check Node.js version, COOP/COEP `_headers`, lock parity, and Wasm ABI version (run `{{PM_EXEC}} gerry doctor --bundle dist` after `build` to verify the Mode A entry budget)
 - `{{PM_RUN}} upgrade`: Upgrade `@gerry-engine/*` packages and `gerry.lock.json`
 
 ## Binary Scene Bundles (`.gscnb`)
