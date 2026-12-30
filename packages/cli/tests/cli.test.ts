@@ -1738,4 +1738,33 @@ describe('@gerry-engine/cli', () => {
     expect(res.status).toBe(0);
     expect(res.stdout).toContain('OK: 5 schemas up-to-date');
   });
+
+  it('auto-detects dim=2 from .gscnb and runs pre-step spawn + post-step penetration oracles for sector2d', () => {
+    const sectorEntry = resolve(REPO_ROOT, 'apps/sandbox/src/showcase/sector2d.game.ts');
+    const sectorGscnb = resolve(REPO_ROOT, 'apps/sandbox/public/assets/sector-2d.gscnb');
+    const res = spawnSync(
+      process.execPath,
+      [
+        CLI_BIN,
+        'sim',
+        sectorEntry,
+        '--root',
+        '.',
+        '--scene',
+        sectorGscnb,
+        '--ticks',
+        '300',
+        '--assert-determinism',
+        '--spatial-check',
+        '--json',
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    expect(res.status).toBe(0);
+    const parsed = JSON.parse(res.stdout);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.summary.dim).toBe(2);
+    expect(parsed.summary.determinismPassed).toBe(true);
+    expect(parsed.summary.oracle.summary.errors).toBe(0);
+  }, 30_000);
 });

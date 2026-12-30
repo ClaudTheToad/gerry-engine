@@ -109,6 +109,11 @@ export function createSpatialOracle(deps: SpatialOracleDeps): SpatialOracle {
     const ignoreSet = opts?.ignoreIds ? new Set(opts.ignoreIds) : null;
     const live = world.inspectLiveEntities();
     const navActive = hasActiveNavGrid(sim, hostCtx);
+    const byHandle = new Map<number, LiveEntityRecord>();
+    for (let i = 0; i < live.length; i++) {
+      const ent = live[i]!;
+      byHandle.set(ent.entity >>> 0, ent);
+    }
     const rayHit: RayHit = { entity: 0 as Entity, toi: 0, nx: 0, ny: 0, nz: 0 };
     const overlapHits: RayHit[] = [];
     const checkFloorVoid = gravityY < -0.1;
@@ -172,6 +177,8 @@ export function createSpatialOracle(deps: SpatialOracleDeps): SpatialOracle {
           const oh = overlapHits[h]!;
           const otherNum = oh.entity >>> 0;
           if (otherNum === (ent.entity >>> 0)) continue;
+          const otherEnt = otherNum !== GAME_NONE_ENTITY ? byHandle.get(otherNum) : undefined;
+          if (otherEnt && shouldSkipPhysicalCheck(otherEnt, ignoreSet)) continue;
           if (
             otherNum !== GAME_NONE_ENTITY &&
             (world.isSelfOrDescendant(ent.entity, oh.entity) ||

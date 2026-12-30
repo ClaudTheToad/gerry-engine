@@ -723,6 +723,28 @@ function resolveDefaultWasmDir(rootDir, cwd) {
   return undefined;
 }
 
+async function readDimFromGscnb(absGscnbPath) {
+  try {
+    const candidates = [
+      resolve(MONOREPO_ROOT, 'tools/asset-cooker/bundle/scene-bundle.mjs'),
+      resolve(__dirname, '../cooker/bundle/scene-bundle.mjs'),
+    ];
+    for (const modPath of candidates) {
+      if (!existsSync(modPath)) continue;
+      const mod = await import(pathToFileURL(modPath).href);
+      if (typeof mod?.unpackSceneBundle === 'function') {
+        const unpacked = mod.unpackSceneBundle(readFileSync(absGscnbPath));
+        const d = unpacked?.manifest?.dim ?? unpacked?.scene?.dim;
+        if (d === 2 || d === 3) return d;
+        return undefined;
+      }
+    }
+  } catch {
+    // fallback cleanly if scene bundle metadata cannot be unpacked
+  }
+  return undefined;
+}
+
 async function executeSessionRun({
   createHeadlessGame,
   game,
@@ -733,6 +755,7 @@ async function executeSessionRun({
   sceneData,
   deterministicWasm,
   recordTrace,
+  spatialCheck,
   rootDir,
   ticks,
   traceData,
@@ -752,18 +775,41 @@ async function executeSessionRun({
   try {
     let executedTicks = 0;
     const checkpoints = [];
+    const preStepSpawnFindings = [];
+
+    const runInitialSpawnCheck = () => {
+      if (!spatialCheck || typeof session.oracle !== 'function') return;
+      const o = session.oracle();
+      if (o && typeof o.checkSpawns === 'function') {
+        preStepSpawnFindings.push(...o.checkSpawns());
+      }
+    };
 
     if (traceData && Array.isArray(traceData.ticks)) {
       if (typeof session.runTrace === 'function') {
-        await session.runTrace(traceData);
-        executedTicks = traceData.ticks.length;
+        if (spatialCheck && traceData.ticks.length > 0 && typeof session.setInput === 'function') {
+          session.setInput(traceData.ticks[0]);
+          await session.step(1);
+          runInitialSpawnCheck();
+          for (let ti = 1; ti < traceData.ticks.length; ti++) {
+            session.setInput(traceData.ticks[ti]);
+            await session.step(1);
+          }
+          executedTicks = traceData.ticks.length;
+        } else {
+          await session.runTrace(traceData);
+          executedTicks = traceData.ticks.length;
+          runInitialSpawnCheck();
+        }
       } else {
-        for (const frame of traceData.ticks) {
+        for (let ti = 0; ti < traceData.ticks.length; ti++) {
+          const frame = traceData.ticks[ti];
           if (typeof session.setInput === 'function') {
             session.setInput(frame);
           }
           await session.step(1);
           executedTicks++;
+          if (ti === 0) runInitialSpawnCheck();
         }
       }
       if (typeof ticks === 'number' && ticks > executedTicks) {
@@ -774,7 +820,13 @@ async function executeSessionRun({
     } else {
       const targetTicks = typeof ticks === 'number' ? ticks : 60;
       if (targetTicks > 0) {
-        await session.step(targetTicks);
+        await session.step(1);
+        runInitialSpawnCheck();
+        if (targetTicks > 1) {
+          await session.step(targetTicks - 1);
+        }
+      } else {
+        runInitialSpawnCheck();
       }
       executedTicks = targetTicks;
     }
@@ -783,12 +835,34 @@ async function executeSessionRun({
       typeof session.stateHash === 'function' ? await session.stateHash() : session.stateHash ?? null;
     const exportedTrace =
       recordTrace && typeof session.exportTrace === 'function' ? await session.exportTrace() : null;
-    const oracleRes =
-      typeof session.oracle === 'function' ? await session.oracle() : null;
-    const oracleReport =
-      oracleRes && typeof oracleRes.runAll === 'function'
-        ? await oracleRes.runAll()
-        : oracleRes;
+    let oracleReport = null;
+    if (spatialCheck && typeof session.oracle === 'function') {
+      const oracleRes = await session.oracle();
+      if (oracleRes && typeof oracleRes.checkPenetrations === 'function') {
+        const penFindings = oracleRes.checkPenetrations();
+        const combined = [...preStepSpawnFindings, ...penFindings];
+        const errs = combined.filter((f) => f.severity === 'error').length;
+        const warns = combined.length - errs;
+        const diags = typeof oracleRes.runAll === 'function' ? (oracleRes.runAll({ spawns: { ignoreIds: [] }, penetrations: { marginM: 0.02 } }).diagnostics ?? []) : [];
+        const checkedEntities = typeof session.snapshot === 'function' ? session.snapshot().entities.length : 0;
+        oracleReport = {
+          ok: errs === 0,
+          summary: {
+            total: combined.length,
+            errors: errs,
+            warnings: warns,
+            checkedEntities,
+          },
+          findings: combined,
+          diagnostics: diags,
+        };
+      } else {
+        oracleReport =
+          oracleRes && typeof oracleRes.runAll === 'function'
+            ? await oracleRes.runAll()
+            : oracleRes;
+      }
+    }
 
     if (exportedTrace && Array.isArray(exportedTrace.checkpoints)) {
       checkpoints.push(...exportedTrace.checkpoints);
@@ -906,7 +980,11 @@ export async function runSim(options = {}, deps = {}) {
     }
   }
 
-  const effectiveDim = options.dim ?? traceData?.dim ?? sceneData?.dim ?? 3;
+  let bundleDim;
+  if (scenePath && scenePath.toLowerCase().endsWith('.gscnb')) {
+    bundleDim = await readDimFromGscnb(scenePath);
+  }
+
   const effectiveSeed = options.seed ?? traceData?.seed ?? 1;
   const effectiveDeterministic = Boolean(
     options.assertDeterminism || options.deterministic || traceData?.deterministicWasm,
@@ -920,16 +998,20 @@ export async function runSim(options = {}, deps = {}) {
   );
 
   const entryModule = await importUserEntryModule(absEntry);
+  const provisionalDim = options.dim ?? traceData?.dim ?? sceneData?.dim ?? bundleDim;
   const game = await extractGameHooks(
     entryModule,
     {
-      dim: effectiveDim,
+      dim: provisionalDim ?? 3,
       seed: effectiveSeed,
       scenePath,
       sceneData,
     },
     selectedExport,
   );
+  const manifestDim = game?.manifest?.world?.dim;
+  const effectiveDim =
+    provisionalDim ?? (manifestDim === 2 || manifestDim === 3 ? manifestDim : 3);
 
   const needsRecord = Boolean(options.record || options.assertDeterminism);
   const run1 = await executeSessionRun({
@@ -942,6 +1024,7 @@ export async function runSim(options = {}, deps = {}) {
     sceneData,
     deterministicWasm: effectiveDeterministic,
     recordTrace: needsRecord,
+    spatialCheck: Boolean(options.spatialCheck),
     rootDir,
     ticks: options.ticks,
     traceData,
@@ -969,6 +1052,7 @@ export async function runSim(options = {}, deps = {}) {
       sceneData,
       deterministicWasm: true,
       recordTrace: false,
+      spatialCheck: false,
       rootDir,
       ticks: options.ticks,
       traceData,
