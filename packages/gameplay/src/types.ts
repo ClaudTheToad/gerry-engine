@@ -28,8 +28,66 @@ import type {
 } from '@gerry-engine/runtime';
 import type { EngineUiOverlay, TouchControls } from '@gerry-engine/ui-layer';
 
+import type {
+  GerryDiagnostic,
+  GerryDiagnosticCode,
+  GerryDiagnosticSeverity,
+  StrictMode,
+} from './diagnostics';
+
+export type {
+  GerryDiagnostic,
+  GerryDiagnosticCode,
+  GerryDiagnosticSeverity,
+  StrictMode,
+};
+
 declare const brand: unique symbol;
 type Brand<T, B extends string> = T & { readonly [brand]: B };
+
+declare const cmdBrand: unique symbol;
+
+export interface CommandDef<TPayload = void, TResult = void> {
+  readonly [cmdBrand]?: {
+    readonly payload: TPayload;
+    readonly result: TResult;
+  };
+}
+
+export type CommandPayloadOf<C> = C extends CommandDef<infer P, any> ? P : unknown;
+export type CommandResultOf<C> = C extends CommandDef<any, infer R> ? R : void;
+export type CommandMapOf<M extends GameManifest> = M extends {
+  readonly commands: infer C extends Readonly<Record<string, CommandDef<any, any>>>;
+}
+  ? C
+  : Readonly<Record<string, CommandDef<any, any>>>;
+
+export type CommandSendArgs<P> = [P] extends [void]
+  ? []
+  : undefined extends P
+    ? [payload?: P]
+    : [payload: P];
+
+export type CommandCallArgs<P> = [P] extends [void]
+  ? [payload?: undefined, opts?: { readonly timeoutMs?: number }]
+  : undefined extends P
+    ? [payload?: P, opts?: { readonly timeoutMs?: number }]
+    : [payload: P, opts?: { readonly timeoutMs?: number }];
+
+export interface CommandsFacade<M extends GameManifest = GameManifest> {
+  on<K extends keyof CommandMapOf<M> & string>(
+    name: K,
+    handler: (
+      payload: CommandPayloadOf<CommandMapOf<M>[K]>,
+    ) =>
+      | CommandResultOf<CommandMapOf<M>[K]>
+      | Promise<CommandResultOf<CommandMapOf<M>[K]>>,
+  ): () => void;
+  on<TPayload = unknown, TResult = unknown>(
+    name: string,
+    handler: (payload: TPayload) => TResult | Promise<TResult>,
+  ): () => void;
+}
 
 /** Generation-checked handle: `(gen16 << 16) | index16`. `NONE_ENTITY = 0xffffffff`. */
 export type Entity = Brand<number, 'Entity'>;
@@ -97,6 +155,7 @@ export interface ShapeSpec {
   readonly mesh?: string;
   readonly material?: ShapeMaterialSpec;
   readonly ai?: ShapeAiSpec;
+  readonly allowVisualScaleMismatch?: boolean;
 }
 
 export interface ActionSpec {
@@ -134,6 +193,8 @@ export interface AiBudgetOverrides {
 }
 
 export interface WorldOptions {
+  readonly dim?: 2 | 3;
+  readonly preset2d?: 'platformer' | 'topdown';
   readonly gravity?: readonly [number, number, number];
   readonly bodyCapacity?: number;
   readonly lightCapacity?: number;
@@ -162,6 +223,7 @@ export interface GameManifest {
   readonly sounds?: Readonly<Record<string, SoundSource>>;
   readonly actions?: Readonly<Record<string, ActionSpec>>;
   readonly shapes?: Readonly<Record<string, ShapeSpec>>;
+  readonly commands?: Readonly<Record<string, CommandDef<any, any>>>;
   readonly ui?: Readonly<Record<string, number>>;
   readonly world?: WorldOptions;
   readonly budget?: BudgetOptions;
@@ -202,6 +264,7 @@ export interface BodyDesc {
   readonly qw?: number;
   /** Visual instance scale (`posScale.w` in `RenderInstanceRecord`). Does not rescale the shape's Rapier collider `dims`. */
   readonly scale?: number;
+  readonly allowVisualScaleMismatch?: boolean;
   readonly tags?: number;
   readonly collisionEvents?: boolean;
   readonly sleeping?: boolean;
@@ -404,6 +467,7 @@ export interface CrowdBatchOptions {
   readonly strideZ?: number;
   readonly columns?: number;
   readonly scale?: number;
+  readonly allowVisualScaleMismatch?: boolean;
   readonly tags?: number;
   readonly collisionEvents?: boolean;
   readonly navSlot?: number;
@@ -509,7 +573,38 @@ export interface World {
   setParent(child: Entity, parent: Entity | number, opts?: ParentOptions): boolean;
   setLocalPose(child: Entity, pose: LocalPoseOptions): boolean;
   onCollision(fn: (ev: CollisionEvent) => void): () => void;
+  inspectLiveEntities(): LiveEntityRecord[];
   readonly stats: WorldStats;
+}
+
+export interface LiveEntityRecord {
+  readonly entity: Entity;
+  readonly index: number;
+  readonly shapeId: number;
+  readonly shapeKey?: string;
+  readonly sceneId?: string;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly qx: number;
+  readonly qy: number;
+  readonly qz: number;
+  readonly qw: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly vz: number;
+  readonly scale: number;
+  readonly dims: readonly [number, number, number];
+  readonly shapeKind: 'box' | 'sphere' | 'capsule' | 'light' | 'unknown';
+  readonly tags: number;
+  readonly stringTags: readonly string[];
+  readonly sensor: boolean;
+  readonly kinematic: boolean;
+  readonly collisionGroupMembership: number;
+  readonly collisionGroupFilter: number;
+  readonly isCharacter: boolean;
+  readonly grounded: boolean;
+  readonly hasNavAi: boolean;
 }
 
 export interface Play3DOptions {
@@ -589,6 +684,13 @@ export interface NavSampleResult {
   readonly status: number;
   readonly dx: number;
   readonly dz: number;
+  readonly dir: readonly [number, number];
+}
+
+export interface Nav2dSampleResult {
+  readonly status: number;
+  readonly dx: number;
+  readonly dy: number;
   readonly dir: readonly [number, number];
 }
 
@@ -705,6 +807,24 @@ export interface AiFacade {
       ax: number,
       az: number,
     ): NavSampleResult | null;
+  };
+  readonly nav2d: {
+    configure(originX: number, originY: number, cellM: number, w: number, h: number): boolean;
+    setGoal(x: number, y: number, slot?: number, flags?: number): boolean;
+    addGoal(slot: number, x: number, y: number): boolean;
+    releaseGoal(slot: number): boolean;
+    assign(entity: Entity, slot: number, speed: number): boolean;
+    stampCircle(cx: number, cy: number, r: number, cost: number, id?: number): number;
+    unstamp(id: number): boolean;
+    setAvoidance(
+      enabled: boolean,
+      focusX?: number,
+      focusY?: number,
+      nearRadius?: number,
+      maxAgents?: number,
+    ): boolean;
+    areConnected(x0: number, y0: number, x1: number, y1: number): boolean;
+    sample(slot: number, x: number, y: number): Nav2dSampleResult | null;
   };
   readonly factions: {
     setRelation(
@@ -998,7 +1118,8 @@ export interface SceneEntitySpec {
   readonly collisionEvents?: boolean;
   readonly collisionGroup?: string;
   readonly group?: string;
-  readonly collision?: { readonly group?: string };
+  readonly collision?: 'solid' | 'visual-only' | 'none' | { readonly group?: string };
+  readonly allowVisualScaleMismatch?: boolean;
   readonly bodyConfig?: BodyConfigOptions;
   readonly ai?: AiAgentOptions & { readonly autoTarget?: boolean; readonly faction?: number; readonly threatWeight?: number };
   readonly anim?: {
@@ -1252,6 +1373,7 @@ export interface GameContext<M extends GameManifest = GameManifest> {
   readonly ui: UiFacade<M>;
   readonly ai: AiFacade;
   readonly scene: SceneFacade;
+  readonly commands: CommandsFacade<M>;
   readonly sounds: M extends { readonly sounds: infer S } ? IdsOf<S, SoundId> : {};
   readonly actions: M extends { readonly actions: infer A } ? IdsOf<A, ActionId> : {};
   readonly shapes: M extends { readonly shapes: infer S } ? IdsOf<S, ShapeId> : {};
@@ -1300,6 +1422,8 @@ export interface CreateGameOptions<M extends GameManifest = GameManifest> {
   readonly onUiEvent?: (kind: number | string, payload?: unknown) => void;
   readonly onAnimMarker?: AnimMarkerListener;
   readonly onRuntimeError?: (err: Error) => void;
+  readonly strict?: StrictMode;
+  readonly onDiagnostic?: (diag: GerryDiagnostic) => void;
 }
 
 export type DualSenseTriggerConfig =
@@ -1309,7 +1433,7 @@ export type DualSenseTriggerConfig =
       readonly right?: AdaptiveTriggerEffect;
     };
 
-export interface GameHandle {
+export interface GameHandle<M extends GameManifest = GameManifest> {
   readonly hostMode: 'worker-sab' | 'main-fallback';
   readonly backend: RenderBackendKind;
   readonly inputTransport: InputTransport;
@@ -1320,6 +1444,14 @@ export interface GameHandle {
   readonly ai: EngineAiBridgeApi;
   readonly probe: EngineStateProbe;
   readonly inspector?: EngineInspectorController;
+  send<K extends keyof CommandMapOf<M> & string>(
+    name: K,
+    ...args: CommandSendArgs<CommandPayloadOf<CommandMapOf<M>[K]>>
+  ): void;
+  call<K extends keyof CommandMapOf<M> & string>(
+    name: K,
+    ...args: CommandCallArgs<CommandPayloadOf<CommandMapOf<M>[K]>>
+  ): Promise<CommandResultOf<CommandMapOf<M>[K]>>;
   readUiState(out?: Float32Array): Float32Array;
   requestMetrics(timeoutMs?: number): Promise<EngineRuntimeMetrics>;
   requestNavSnapshot(timeoutMs?: number): Promise<EngineNavSnapshot>;
@@ -1340,3 +1472,251 @@ export interface GameHandle {
 }
 
 export type UiSlotCount = typeof GAME_UI_SLOTS;
+
+export interface GerryReplayAxisInput {
+  readonly moveX?: number;
+  readonly moveY?: number;
+  readonly lookX?: number;
+  readonly lookY?: number;
+  readonly triggerL?: number;
+  readonly triggerR?: number;
+}
+
+export interface GerryReplayCommandEntry {
+  readonly name: string;
+  readonly payload?: unknown;
+}
+
+export interface GerryReplayTick {
+  readonly tick: number;
+  readonly dt?: number;
+  readonly actions?: readonly string[];
+  readonly axes?: GerryReplayAxisInput;
+  readonly lookDelta?: readonly [number, number];
+  readonly commands?: readonly GerryReplayCommandEntry[];
+}
+
+export interface GerryReplayCheckpoint {
+  readonly tick: number;
+  readonly stateHash: string;
+  readonly entityCount?: number;
+  readonly awakeBodies?: number;
+}
+
+export interface GerryReplayTraceV1 {
+  readonly schema: 'gerry.trace/1';
+  readonly abiVersion: number | string;
+  readonly dim: 2 | 3;
+  readonly seed: number;
+  readonly sceneHash: string | null;
+  readonly deterministicWasm: boolean;
+  readonly ticks: readonly GerryReplayTick[];
+  readonly checkpoints: readonly GerryReplayCheckpoint[];
+}
+
+export interface EntityPoseDiff {
+  readonly entity: Entity;
+  readonly index: number;
+  readonly sceneId?: string;
+  readonly expected: readonly [number, number, number];
+  readonly actual: readonly [number, number, number];
+  readonly deltaM: number;
+}
+
+export interface DeterminismVerificationResult {
+  readonly ok: boolean;
+  readonly deterministicWasm: boolean;
+  readonly abiVersion: number | string;
+  readonly dim: 2 | 3;
+  readonly seed: number;
+  readonly expectedHash: string;
+  readonly actualHash: string;
+  readonly firstDivergentTick: number | null;
+  readonly entityPoseDiffs: readonly EntityPoseDiff[];
+  readonly warnings: readonly string[];
+}
+
+export interface RecordedAudioEvent {
+  readonly kind: 'play3d' | 'play2d' | 'stop' | 'busGain' | 'busLpf' | 'reverb';
+  readonly tick: number;
+  readonly voiceId?: VoiceId;
+  readonly soundId?: SoundId;
+  readonly bus?: BusName | 'master';
+  readonly gain?: number;
+  readonly pitch?: number;
+  readonly loop?: boolean;
+  readonly x?: number;
+  readonly y?: number;
+  readonly z?: number;
+  readonly attach?: Entity;
+  readonly fadeMs?: number;
+}
+
+export interface HeadlessInputFrame {
+  readonly actions?: readonly string[];
+  readonly axes?: GerryReplayAxisInput;
+  readonly lookDelta?: readonly [number, number];
+}
+
+export interface HeadlessGameOptions<M extends GameManifest = GameManifest> {
+  readonly game: GameDefinition<M> | LazyGameLoader<M>;
+  readonly manifest?: M;
+  readonly dim?: 2 | 3;
+  readonly seed?: number;
+  readonly quality?: QualityPreset;
+  readonly aiQuality?: AiQualityTierName;
+  readonly wasmBytes?: Uint8Array | ArrayBuffer;
+  readonly wasmDir?: string;
+  readonly rootDir?: string;
+  readonly deterministicWasm?: boolean;
+  readonly recordTrace?: boolean;
+  readonly checkpointIntervalTicks?: number;
+  readonly scenePath?: string;
+  readonly sceneUrl?: string;
+  readonly sceneData?: GerrySceneV1;
+  readonly sceneGcolBytes?: Uint8Array;
+  readonly sceneBundleBytes?: ArrayBuffer | Uint8Array;
+  readonly audioDsp?: boolean;
+  readonly strict?: StrictMode;
+  readonly onDiagnostic?: (diag: GerryDiagnostic) => void;
+  readonly onUiState?: (slots: Float32Array) => void;
+  readonly onUiEvent?: (kind: number | string, payload?: unknown) => void;
+  readonly onAnimMarker?: AnimMarkerListener;
+  readonly onRuntimeError?: (err: Error) => void;
+}
+
+export interface HeadlessSnapshot {
+  readonly tick: number;
+  readonly frame: number;
+  readonly dim: 2 | 3;
+  readonly seed: number;
+  readonly abiVersion: number;
+  readonly stateHash: string;
+  readonly stats: WorldStats;
+  readonly uiState: Float32Array;
+  readonly entities: readonly LiveEntityRecord[];
+  readonly audioEvents: readonly RecordedAudioEvent[];
+  readonly diagnostics: readonly GerryDiagnostic[];
+}
+
+export type SpatialOracleCategory =
+  | 'spawn_in_solid'
+  | 'spawn_in_void'
+  | 'spawn_on_nav_wall'
+  | 'nav_disconnected'
+  | 'settle_drift'
+  | 'penetration'
+  | 'raycast_self_hit';
+
+export type SpatialOracleSeverity = 'error' | 'warn';
+
+export interface SpatialOracleFinding {
+  readonly category: SpatialOracleCategory;
+  readonly severity: SpatialOracleSeverity;
+  readonly entity?: Entity;
+  readonly index?: number;
+  readonly sceneId?: string;
+  readonly otherEntity?: Entity;
+  readonly otherSceneId?: string;
+  readonly message: string;
+  readonly position?: readonly [number, number, number];
+  readonly value?: number;
+}
+
+export interface CheckSpawnsOptions {
+  readonly maxFloorDropM?: number;
+  readonly ignoreIds?: readonly string[];
+}
+
+export interface CheckSettleStabilityOptions {
+  readonly ticks?: number;
+  readonly maxDriftM?: number;
+  readonly maxSpeedMps?: number;
+  readonly ignoreIds?: readonly string[];
+}
+
+export interface CheckPenetrationsOptions {
+  readonly marginM?: number;
+  readonly maxHitsPerEntity?: number;
+  readonly ignoreIds?: readonly string[];
+}
+
+export interface RaycastSelfHitResult {
+  readonly ok: boolean;
+  readonly hit: boolean;
+  readonly toi?: number;
+  readonly hitEntity?: Entity;
+  readonly message?: string;
+}
+
+export interface SpatialOracleRunAllOptions {
+  readonly spawns?: CheckSpawnsOptions;
+  readonly navPairs?: ReadonlyArray<
+    | readonly [number, number, number, number]
+    | { readonly x0: number; readonly z0: number; readonly x1: number; readonly z1: number }
+  >;
+  readonly settle?: CheckSettleStabilityOptions;
+  readonly penetrations?: CheckPenetrationsOptions;
+  readonly raycastSelfHitChecks?: ReadonlyArray<{
+    readonly originEntity: Entity;
+    readonly direction: readonly [number, number, number];
+    readonly maxToi?: number;
+  }>;
+}
+
+export interface SpatialOracleReport {
+  readonly ok: boolean;
+  readonly summary: {
+    readonly total: number;
+    readonly errors: number;
+    readonly warnings: number;
+    readonly checkedEntities: number;
+  };
+  readonly findings: readonly SpatialOracleFinding[];
+  readonly diagnostics: readonly GerryDiagnostic[];
+}
+
+export interface SpatialOracle {
+  checkSpawns(opts?: CheckSpawnsOptions): SpatialOracleFinding[];
+  checkNavConnectivity(
+    pairs: ReadonlyArray<
+      | readonly [number, number, number, number]
+      | { readonly x0: number; readonly z0: number; readonly x1: number; readonly z1: number }
+    >,
+  ): SpatialOracleFinding[];
+  checkSettleStability(opts?: CheckSettleStabilityOptions): SpatialOracleFinding[];
+  checkPenetrations(opts?: CheckPenetrationsOptions): SpatialOracleFinding[];
+  assertNoRaycastSelfHit(
+    originEntity: Entity,
+    direction: readonly [number, number, number],
+    maxToi?: number,
+  ): RaycastSelfHitResult;
+  runAll(opts?: SpatialOracleRunAllOptions): SpatialOracleReport;
+}
+
+export interface HeadlessGameSession<M extends GameManifest = GameManifest> {
+  readonly hostMode: 'headless';
+  readonly dim: 2 | 3;
+  readonly seed: number;
+  readonly abiVersion: number;
+  readonly deterministicWasm: boolean;
+  readonly game: GameContext<M>;
+  readonly audioEvents: readonly RecordedAudioEvent[];
+  readonly diagnostics: readonly GerryDiagnostic[];
+  setInput(frame: HeadlessInputFrame): void;
+  send<K extends keyof CommandMapOf<M> & string>(
+    name: K,
+    ...args: CommandSendArgs<CommandPayloadOf<CommandMapOf<M>[K]>>
+  ): void;
+  call<K extends keyof CommandMapOf<M> & string>(
+    name: K,
+    ...args: CommandCallArgs<CommandPayloadOf<CommandMapOf<M>[K]>>
+  ): Promise<CommandResultOf<CommandMapOf<M>[K]>>;
+  step(ticks?: number, dtSeconds?: number): void;
+  runTrace(trace: GerryReplayTraceV1): Promise<GerryReplayTraceV1>;
+  exportTrace(): GerryReplayTraceV1;
+  stateHash(): string;
+  snapshot(): HeadlessSnapshot;
+  oracle(): SpatialOracle;
+  dispose(): Promise<void>;
+}

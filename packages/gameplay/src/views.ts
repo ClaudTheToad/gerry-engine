@@ -55,6 +55,7 @@ export class EntityHandlePool {
   private readonly aliveFlags: Uint8Array;
   private freeTop: number;
   private activeCount = 0;
+  private maxAllocatedIndex = -1;
 
   constructor(capacity = 51200) {
     if (capacity <= 0 || capacity > 65535) {
@@ -89,6 +90,7 @@ export class EntityHandlePool {
     const gen = this.generations[index] || 1;
     this.aliveFlags[index] = 1;
     this.activeCount += 1;
+    if (index > this.maxAllocatedIndex) this.maxAllocatedIndex = index;
     return (((gen & 0xffff) << 16) | (index & 0xffff)) >>> 0 as Entity;
   }
 
@@ -104,6 +106,7 @@ export class EntityHandlePool {
     }
     this.generations[index] = gen || 1;
     this.aliveFlags[index] = 1;
+    if (index > this.maxAllocatedIndex) this.maxAllocatedIndex = index;
   }
 
   public free(entity: Entity): boolean {
@@ -136,9 +139,20 @@ export class EntityHandlePool {
     return this.aliveFlags[index] === 1 && this.generations[index] === gen;
   }
 
+  public forEachAlive(fn: (entity: Entity) => void): void {
+    const limit = this.maxAllocatedIndex;
+    for (let i = 0; i <= limit; i++) {
+      if (this.aliveFlags[i] === 1) {
+        const gen = this.generations[i] || 1;
+        fn((((gen & 0xffff) << 16) | (i & 0xffff)) >>> 0 as Entity);
+      }
+    }
+  }
+
   public reset(): void {
     this.freeTop = this.capacity;
     this.activeCount = 0;
+    this.maxAllocatedIndex = -1;
     for (let i = 0; i < this.capacity; i++) {
       this.generations[i] = 1;
       this.aliveFlags[i] = 0;

@@ -13,3 +13,9 @@ export { GameplayCamera } from './camera';
 export { GameplayInput } from './input';
 export { GameplayUi, type UiEventEmitter } from './ui';
 export { GameplayWorld } from './world';
+export {
+  createDiagnosticState,
+  emitDiagnostic,
+  levenshteinDistance,
+  type DiagnosticState,
+} from './diagnostics';

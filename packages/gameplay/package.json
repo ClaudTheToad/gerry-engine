@@ -25,6 +25,7 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./headless": "./src/headless.ts",
     "./worker": "./src/worker.ts",
     "./scene": "./src/scene.ts",
     "./unstable": "./src/unstable.ts"
@@ -38,6 +39,10 @@
       ".": {
         "types": "./dist/index.d.ts",
         "import": "./dist/index.js"
+      },
+      "./headless": {
+        "types": "./dist/headless.d.ts",
+        "import": "./dist/headless.js"
       },
       "./worker": {
         "types": "./dist/worker.d.ts",
