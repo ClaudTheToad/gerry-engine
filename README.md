@@ -139,10 +139,10 @@ Measured empirically on `rustc 1.98.1`, `pnpm 10.22.0` (targeting `Node ^22.22.2
 
 | Artifact | Raw | Gzip-9 | Brotli-11 | SHA-256 (prefix) |
 | :--- | ---: | ---: | ---: | :--- |
-| `gerry_sim_simd128.wasm` | 2296.4 KB | 857.3 KB | 641.1 KB | `81b6417cf64f...` |
-| `gerry_sim_relaxed.wasm` | 2303.0 KB | 857.6 KB | 641.6 KB | `d516cee4d572...` |
-| `gerry_sim_2d_simd128.wasm` | 1729.7 KB | 691.5 KB | 528.5 KB | `8b6bcdf1b282...` |
-| `gerry_sim_2d_relaxed.wasm` | 1736.4 KB | 691.7 KB | 528.1 KB | `8caabb4823ef...` |
+| `gerry_sim_simd128.wasm` | 2296.7 KB | 857.4 KB | 641.8 KB | `a64ce5ed4a12...` |
+| `gerry_sim_relaxed.wasm` | 2360.9 KB | 865.2 KB | 642.3 KB | `7ebff7a8dea1...` |
+| `gerry_sim_2d_simd128.wasm` | 1730.0 KB | 691.6 KB | 528.7 KB | `333a9e6eeb83...` |
+| `gerry_sim_2d_relaxed.wasm` | 1772.3 KB | 696.9 KB | 530.5 KB | `d2f743c77444...` |
 | `gerry_audio_dsp.wasm` | 90.2 KB | 30.9 KB | 25.5 KB | `9de069c4003c...` |
 | `gerry_audio_dsp.lite.wasm` | 70.4 KB | 27.8 KB | 23.1 KB | `4aa67930f583...` |
 
@@ -154,11 +154,11 @@ Measured empirically on `rustc 1.98.1`, `pnpm 10.22.0` (targeting `Node ^22.22.2
 | `@gerry-engine/audio-host` | 240.9 KB | 84.6 KB | 72.1 KB |
 | `@gerry-engine/audio-pack` | 8.1 KB | 3.8 KB | 3.4 KB |
 | `@gerry-engine/audio-three` | 3.0 KB | 1.4 KB | 1.3 KB |
-| `@gerry-engine/gameplay` | 194.1 KB | 63.3 KB | 56.2 KB |
-| `@gerry-engine/mcp` | 180.2 KB | 56.1 KB | 49.7 KB |
+| `@gerry-engine/gameplay` | 201.8 KB | 65.5 KB | 58.3 KB |
+| `@gerry-engine/mcp` | 182.4 KB | 56.6 KB | 50.1 KB |
 | `@gerry-engine/platform-input` | 45.3 KB | 10.9 KB | 9.7 KB |
-| `@gerry-engine/renderer-webgpu` | 223.2 KB | 66.8 KB | 57.0 KB |
-| `@gerry-engine/runtime` | 144.1 KB | 42.0 KB | 37.7 KB |
+| `@gerry-engine/renderer-webgpu` | 280.1 KB | 84.4 KB | 71.6 KB |
+| `@gerry-engine/runtime` | 149.1 KB | 43.8 KB | 39.3 KB |
 | `@gerry-engine/ui-layer` | 55.5 KB | 13.3 KB | 11.7 KB |
 <!-- claims:end -->
 

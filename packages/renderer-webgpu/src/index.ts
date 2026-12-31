@@ -145,10 +145,13 @@ export {
   PROCEDURAL_MATERIAL_PRESETS,
   PROCEDURAL_MATERIAL_PRESET_NAMES,
   ProceduralPbrAssetCatalog,
+  acquireProceduralMaterialPreset,
   createFallbackMipTailTexture,
   createProceduralEnvironmentTexture,
   createProceduralMaterialPreset,
   createProceduralPbrTextureSet,
+  getProceduralMaterialPresetPoolRefCount,
+  releaseProceduralMaterialPreset,
   type ProceduralMaterialPresetConfig,
   type ProceduralPbrTextureSet,
 } from './procedural-pbr-assets.js';
@@ -271,11 +274,25 @@ export {
 export {
   applyAnimVariationAndFxToMaterial,
   applyGeometricSpecularAA,
+  isDesktopWebGpuHexAllowed,
   sampleHexTiledNormalTexture,
+  sampleHexTiledPbrTriplet,
   sampleHexTiledTexture,
   type AnimVariationAndFxOptions,
+  type HexTiledPbrTripletMaps,
+  type HexTiledPbrTripletOptions,
+  type HexTiledPbrTripletResult,
   type HexTilingSampleOptions,
 } from './tsl-surface-quality.js';
+
+export {
+  createLut3DTextureFromCubeBytes,
+  createLut3DTextureFromCubeText,
+  createLut3DTextureFromParsedCubeLut,
+  parseCubeLutBytes,
+  parseCubeLutText,
+  type ParsedCubeLut,
+} from './lut-cube-loader.js';
 
 export {
   HUD_TEX_HEIGHT,

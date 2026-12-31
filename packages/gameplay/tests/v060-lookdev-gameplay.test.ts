@@ -3,7 +3,13 @@ import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { GERRY_ABI_VERSION } from '@gerry-engine/abi';
+import {
+  GERRY_ABI_VERSION,
+  RENDER_ANIM_HEADER_BYTE_OFFSETS,
+  RENDER_ANIM_MAGIC,
+  RENDER_ANIM_RECORD_BYTE_OFFSETS,
+  RENDER_ANIM_RECORD_BYTES,
+} from '@gerry-engine/abi';
 import { SabSpscAudioTransport } from '@gerry-engine/audio-host';
 import { LocalBufferInputTransport } from '@gerry-engine/platform-input';
 import {
@@ -23,9 +29,15 @@ import {
   type WorkerOutgoingMessage,
 } from '@gerry-engine/runtime';
 import * as bootstrapMod from '@gerry-engine/runtime/bootstrap';
+import { GSCNB_ROLE, buildSceneBundle } from '../../../tools/asset-cooker/bundle/scene-bundle.mjs';
 import { validateSceneDocument } from '../../cli/src/index.mjs';
 import { buildGcolBlobFromStaticBoxes } from '../src/commands';
-import { applySceneEnvironment, registerManifestAssets, registerSceneVatArchetype } from '../src/assets';
+import {
+  applySceneEnvironment,
+  registerManifestAssets,
+  registerSceneVatArchetype,
+  resolveAssetUrl,
+} from '../src/assets';
 import { createHeadlessGame } from '../src/headless';
 import { createGameplayHost } from '../src/host';
 import {
@@ -35,6 +47,7 @@ import {
   shapes,
   type GerrySceneV1,
 } from '../src/index';
+import { SceneBundleAssetResolver, unpackGameplaySceneBundle } from '../src/scene-bundle';
 import { hostGameWorker } from '../src/worker';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
@@ -708,14 +721,11 @@ describe('@gerry-engine/gameplay v0.6.0 Look-Dev, Material Presets, Schemas & Wo
         materialPreset: 'wet-asphalt',
         antiTiling: 'hex',
         specularAa: true,
+        materialOverrides: sceneDoc.staticChunks![0]!.materialOverrides,
       }),
     );
     const chunkHandle = await loadStaticWorldChunkSpy.mock.results[0]!.value;
-    expect(chunkHandle.materials[0].userData).toMatchObject({
-      materialPreset: 'painted-steel',
-      antiTiling: 'none',
-      specularAa: false,
-    });
+    expect(chunkHandle.materials[0].userData).toEqual({});
     expect(registerVatCohortSpy).toHaveBeenCalledWith(
       55,
       55,
@@ -967,5 +977,243 @@ describe('@gerry-engine/gameplay v0.6.0 Look-Dev, Material Presets, Schemas & Wo
       scope.onmessage = prevOnMsg;
       scope.postMessage = prevPost;
     }
+  });
+
+  it('DEF-07: wraps spawnVatCrowdBatch variation across 1..255 without clamping for 500 entities', async () => {
+    const readVariations = async (variationStride: number): Promise<number[]> => {
+      const sim = await loadRealSimWasm();
+      const game = defineGame(
+        {
+          shapes: {
+            drone: shapes.box(0.45, 0.45, 0.45, { animated: true, cohortBucket: 8 }),
+          },
+          world: { bodyCapacity: 64, lightCapacity: 1024, ai: false, nav: false },
+        },
+        (g) => {
+          g.behavior('crowd-var', {
+            start() {
+              g.camera.set(0, 0, 25, 0, 0, 0, 1);
+              g.world.spawnVatCrowdBatch({
+                shape: g.shapes.drone,
+                count: 500,
+                originX: -4,
+                originY: 0,
+                originZ: -20,
+                strideX: 0.3,
+                strideZ: 0.3,
+                columns: 25,
+                variationStride,
+              });
+            },
+          });
+        },
+      );
+      const host = createGameplayHost(game);
+      const ctx: EngineGameHostContext = {
+        sim,
+        renderer: null,
+        headless: true,
+        inputTransport: new LocalBufferInputTransport(),
+        audioTransport: new SabSpscAudioTransport(),
+        hostMode: 'main-fallback',
+        abiVersion: GERRY_ABI_VERSION,
+        features: new Map(),
+      };
+      await host.onBeforeInit?.(ctx);
+      sim.sim_init_configured?.();
+      await host.onInit?.(ctx);
+      sim.sim_step_frame(0);
+
+      const hdrPtr = sim.sim_anim_header_ptr?.() ?? 0;
+      expect(hdrPtr).toBeGreaterThan(0);
+      const dv = new DataView(sim.memory.buffer);
+      expect(dv.getUint32(hdrPtr + RENDER_ANIM_HEADER_BYTE_OFFSETS.magic, true)).toBe(
+        RENDER_ANIM_MAGIC,
+      );
+      const bufOffset = dv.getUint32(
+        hdrPtr + RENDER_ANIM_HEADER_BYTE_OFFSETS.animBufByteOffset,
+        true,
+      );
+      const count = dv.getUint32(
+        hdrPtr + RENDER_ANIM_HEADER_BYTE_OFFSETS.animInstanceCount,
+        true,
+      );
+      expect(count).toBe(500);
+
+      const out: number[] = [];
+      for (let i = 0; i < count; i++) {
+        out.push(
+          dv.getFloat32(
+            bufOffset + i * RENDER_ANIM_RECORD_BYTES + RENDER_ANIM_RECORD_BYTE_OFFSETS.variation,
+            true,
+          ),
+        );
+      }
+      host.dispose?.();
+      return out;
+    };
+
+    const strided = await readVariations(7);
+    expect(strided).toHaveLength(500);
+    const unique = new Set(strided);
+    expect(unique.size).toBe(255);
+    for (const v of strided) {
+      expect(Number.isInteger(v)).toBe(true);
+      expect(v).toBeGreaterThanOrEqual(1);
+      expect(v).toBeLessThanOrEqual(255);
+    }
+    expect(strided[36]).toBe(((36 * 7) % 255) + 1);
+    expect(strided[37]).toBe(((37 * 7) % 255) + 1);
+    expect(strided.filter((v) => v === 255).length).toBeLessThan(5);
+
+    const zeroStride = await readVariations(0);
+    expect(zeroStride.every((v) => v === 0)).toBe(true);
+  });
+
+  it('DEF-09: pre-registers .gscnb and local .cube LUT bytes via registerLutCubeBytes before applying Look-Dev', async () => {
+    const cubeText = [
+      'TITLE "BundleGrade"',
+      'LUT_3D_SIZE 2',
+      '0 0 0',
+      '1 0 0',
+      '0 1 0',
+      '1 1 0',
+      '0 0 1',
+      '1 0 1',
+      '0 1 1',
+      '1 1 1',
+      '',
+    ].join('\n');
+    const cubeBytes = new TextEncoder().encode(cubeText);
+    const bundleBytes = buildSceneBundle({
+      manifest: {
+        schema: 'gerry.scene/1',
+        dim: 3,
+        environment: {
+          preset: 'golden-hour',
+          post: {
+            grade: {
+              lutUrl: 'assets/luts/filmic.cube',
+              lutIntensity: 0.82,
+            },
+          },
+        },
+      },
+      entries: [
+        {
+          path: 'assets/luts/filmic.cube',
+          data: cubeBytes,
+          role: GSCNB_ROLE.ENVIRONMENT,
+        },
+      ],
+    });
+
+    const unpacked = unpackGameplaySceneBundle(bundleBytes);
+    const sceneUrl = 'https://assets.test/levels/foundry.gscnb';
+    const resolver = new SceneBundleAssetResolver(unpacked.entries, sceneUrl);
+
+    const fetchSpy = vi.fn(async () => {
+      throw new Error('Unexpected HTTP fetch for bundled .cube LUT');
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const callOrder: string[] = [];
+    const registerLutCubeBytes = vi.fn((_url: string, _bytes: Uint8Array) => {
+      callOrder.push('registerLutCubeBytes');
+    });
+    const applyLookDevAsync = vi.fn(async (patch: LookDevPatch) => {
+      callOrder.push('applyLookDevAsync');
+      return patch;
+    });
+    const applyLookDev = vi.fn();
+
+    const ctx: EngineGameHostContext = {
+      sim: {} as SimWasmExports,
+      renderer: {
+        registerLutCubeBytes,
+        applyLookDevAsync,
+        applyLookDev,
+      } as never,
+      inputTransport: {} as never,
+      audioTransport: {} as never,
+      hostMode: 'main-fallback',
+      abiVersion: GERRY_ABI_VERSION,
+      features: new Map(),
+    };
+
+    await applySceneEnvironment(ctx, unpacked.manifest.environment!, sceneUrl, resolver);
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(callOrder).toEqual([
+      'registerLutCubeBytes',
+      'registerLutCubeBytes',
+      'applyLookDevAsync',
+    ]);
+    expect(registerLutCubeBytes).toHaveBeenCalledTimes(2);
+    expect(registerLutCubeBytes.mock.calls[0]?.[0]).toBe('assets/luts/filmic.cube');
+    expect(Array.from(registerLutCubeBytes.mock.calls[0]![1])).toEqual(Array.from(cubeBytes));
+    expect(registerLutCubeBytes.mock.calls[1]?.[0]).toBe(
+      'https://assets.test/levels/assets/luts/filmic.cube',
+    );
+    expect(Array.from(registerLutCubeBytes.mock.calls[1]![1])).toEqual(Array.from(cubeBytes));
+    expect(applyLookDevAsync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        preset: 'golden-hour',
+        post: expect.objectContaining({
+          grade: expect.objectContaining({
+            lutUrl: 'https://assets.test/levels/assets/luts/filmic.cube',
+            lutIntensity: 0.82,
+          }),
+        }),
+      }),
+    );
+    expect(applyLookDev).not.toHaveBeenCalled();
+
+    // Local relative non-HTTP readAssetBytes fallback + sync applyLookDev fallback
+    const localRegisterSpy = vi.fn();
+    const localApplyLookSpy = vi.fn();
+    const readAssetBytesSpy = vi.fn(async () => cubeBytes);
+    await applySceneEnvironment(
+      {
+        ...ctx,
+        readAssetBytes: readAssetBytesSpy,
+        renderer: {
+          registerLutCubeBytes: localRegisterSpy,
+          applyLookDev: localApplyLookSpy,
+        } as never,
+      },
+      {
+        post: {
+          grade: {
+            lutUrl: '../assets/luts/filmic.cube',
+            lutIntensity: 0.5,
+          },
+        },
+      },
+      'scenes/foundry.gscene.json',
+      null,
+    );
+
+    const expectedLocalHref = resolveAssetUrl(
+      '../assets/luts/filmic.cube',
+      'scenes/foundry.gscene.json',
+    );
+    expect(readAssetBytesSpy).toHaveBeenCalledWith('assets/luts/filmic.cube');
+    expect(localRegisterSpy).toHaveBeenCalledWith('../assets/luts/filmic.cube', expect.anything());
+    expect(localRegisterSpy).toHaveBeenCalledWith(expectedLocalHref, expect.anything());
+    expect(localRegisterSpy).toHaveBeenCalledWith('assets/luts/filmic.cube', expect.anything());
+    for (const [, registeredBytes] of localRegisterSpy.mock.calls) {
+      expect(Array.from(registeredBytes as Uint8Array)).toEqual(Array.from(cubeBytes));
+    }
+    expect(localApplyLookSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        post: {
+          grade: {
+            lutUrl: expectedLocalHref,
+            lutIntensity: 0.5,
+          },
+        },
+      }),
+    );
   });
 });

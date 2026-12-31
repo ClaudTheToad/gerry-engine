@@ -111,7 +111,7 @@ function inferRoleForPath(bundlePath, defaultRole) {
   const lower = bundlePath.toLowerCase();
   if (lower.endsWith('.gcol')) return GSCNB_ROLE.COLLISION;
   if (lower.endsWith('.vat.json')) return GSCNB_ROLE.VAT_JSON;
-  if (lower.endsWith('.f16z')) return GSCNB_ROLE.ENVIRONMENT;
+  if (lower.endsWith('.f16z') || lower.endsWith('.cube')) return GSCNB_ROLE.ENVIRONMENT;
   if (lower.endsWith('.glb') || lower.endsWith('.gltf')) return GSCNB_ROLE.MESH;
   if (
     lower.endsWith('.ktx2') ||
@@ -182,7 +182,7 @@ function looksLikeAssetFilePath(value, logicalKeys) {
   if (!trimmed) return false;
   if (logicalKeys.has(trimmed)) return false;
   if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.startsWith('.')) return true;
-  return /\.(gcol|glb|gltf|vat\.json|json|ktx2|f16z|png|webp|jpg|jpeg|wav|ogg|mp3|flac|opus|gab)(?:[?#].*)?$/i.test(
+  return /\.(gcol|glb|gltf|vat\.json|json|ktx2|f16z|cube|png|webp|jpg|jpeg|wav|ogg|mp3|flac|opus|gab)(?:[?#].*)?$/i.test(
     trimmed,
   );
 }
@@ -370,12 +370,24 @@ export function collectSceneBundleInputs(scenePath, options = {}) {
     }
   }
 
-  // 2. Environment IBL
+  // 2. Environment IBL & Grading LUT
   if (isPlainObject(normalizedManifest.environment)) {
     for (const field of ['iblUrl', 'envMapUrl', 'skyboxUrl']) {
       if (normalizedManifest.environment[field] !== undefined && normalizedManifest.environment[field] !== null) {
         rewriteField(normalizedManifest.environment, field, 'environment', GSCNB_ROLE.ENVIRONMENT);
       }
+    }
+    if (
+      isPlainObject(normalizedManifest.environment.post?.grade) &&
+      normalizedManifest.environment.post.grade.lutUrl !== undefined &&
+      normalizedManifest.environment.post.grade.lutUrl !== null
+    ) {
+      rewriteField(
+        normalizedManifest.environment.post.grade,
+        'lutUrl',
+        'environment.post.grade',
+        GSCNB_ROLE.ENVIRONMENT,
+      );
     }
   }
 

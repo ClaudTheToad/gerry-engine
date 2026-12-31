@@ -659,7 +659,10 @@ function hasV06LookDevFields(env: SceneEnvironmentSpec): boolean {
   );
 }
 
-function buildLookDevPatchFromEnvironment(env: SceneEnvironmentSpec): LookDevPatch {
+function buildLookDevPatchFromEnvironment(
+  env: SceneEnvironmentSpec,
+  baseUrl?: string,
+): LookDevPatch {
   const effEnvIntensity = env.ibl?.envIntensity ?? env.envIntensity;
   const effApplyBg = env.ibl?.applyBackground ?? env.applyBackground;
   const effBgColor = env.ibl?.backgroundColor ?? env.backgroundColor;
@@ -715,6 +718,27 @@ function buildLookDevPatchFromEnvironment(env: SceneEnvironmentSpec): LookDevPat
       }
     : undefined;
 
+  const rawLut = env.post?.grade?.lutUrl;
+  const trimmedLut = typeof rawLut === 'string' ? rawLut.trim() : undefined;
+  const resolvedLut =
+    trimmedLut && trimmedLut.length > 0
+      ? resolveAssetUrl(trimmedLut, baseUrl)
+      : trimmedLut;
+  const postPatch =
+    env.post !== undefined
+      ? env.post.grade !== undefined &&
+        resolvedLut !== undefined &&
+        resolvedLut !== env.post.grade.lutUrl
+        ? {
+            ...env.post,
+            grade: {
+              ...env.post.grade,
+              lutUrl: resolvedLut,
+            },
+          }
+        : env.post
+      : undefined;
+
   return {
     ...(env.preset !== undefined ? { preset: env.preset } : {}),
     ...(env.sky !== undefined ? { sky: env.sky } : {}),
@@ -722,7 +746,7 @@ function buildLookDevPatchFromEnvironment(env: SceneEnvironmentSpec): LookDevPat
     ...(hemiPatch !== undefined ? { hemisphere: hemiPatch } : {}),
     ...(iblPatch !== undefined ? { ibl: iblPatch } : {}),
     ...(fogPatch !== undefined ? { fog: fogPatch } : {}),
-    ...(env.post !== undefined ? { post: env.post } : {}),
+    ...(postPatch !== undefined ? { post: postPatch } : {}),
   };
 }
 
@@ -776,10 +800,78 @@ export async function applySceneEnvironment(
     }
   }
 
-  // 2. Apply v0.6 Look-Dev fields via `applyLookDev()` when present
-  if (hasV06LookDevFields(env) && typeof renderer.applyLookDev === 'function') {
-    renderer.applyLookDev(buildLookDevPatchFromEnvironment(env));
-    return;
+  // 2. Pre-register embedded `.cube` 3D LUT bytes (from `.gscnb` or local `readAssetBytes`)
+  //    before calling `applyLookDevAsync()` / `applyLookDev()` so zero extra HTTP fetches occur.
+  const rawLut = env.post?.grade?.lutUrl;
+  const trimmedLut = typeof rawLut === 'string' ? rawLut.trim() : '';
+  const hasLut = trimmedLut.length > 0;
+  const lookRenderer = renderer as unknown as {
+    registerLutCubeBytes?: (url: string, bytes: Uint8Array) => void;
+    applyLookDevAsync?: (patch: LookDevPatch) => Promise<unknown>;
+  };
+  if (hasLut && typeof lookRenderer.registerLutCubeBytes === 'function') {
+    const lutHref = resolveAssetUrl(trimmedLut, baseUrl);
+    const isLocalRelativeLut =
+      !/^(?:https?:|data:|blob:)/i.test(trimmedLut) &&
+      (!baseUrl || !/^(?:https?:|data:|blob:)/i.test(baseUrl));
+    let localRelPath: string | undefined;
+    if (isLocalRelativeLut) {
+      if (!/^(?:https?:|data:|blob:)/i.test(lutHref)) {
+        localRelPath = lutHref;
+      } else {
+        try {
+          const base = new URL(baseUrl ?? '', 'http://__rel__/');
+          const resolvedRel = new URL(trimmedLut, base);
+          localRelPath =
+            resolvedRel.origin === 'http://__rel__'
+              ? resolvedRel.pathname.replace(/^\/+/, '')
+              : trimmedLut;
+        } catch {
+          localRelPath = trimmedLut;
+        }
+      }
+    }
+
+    let lutBytes: Uint8Array | null | undefined =
+      bundle?.getBytes(trimmedLut) ??
+      (lutHref !== trimmedLut ? bundle?.getBytes(lutHref) : null);
+    if (!lutBytes && isLocalRelativeLut && ctx.readAssetBytes) {
+      try {
+        lutBytes = await ctx.readAssetBytes(localRelPath ?? trimmedLut);
+      } catch {
+        if (localRelPath && trimmedLut !== localRelPath) {
+          try {
+            lutBytes = await ctx.readAssetBytes(trimmedLut);
+          } catch {
+            // Let renderer resolve/report if local read failed
+          }
+        }
+      }
+    }
+    if (lutBytes) {
+      const keysToRegister = new Set<string>([trimmedLut, lutHref]);
+      if (localRelPath) keysToRegister.add(localRelPath);
+      for (const key of keysToRegister) {
+        lookRenderer.registerLutCubeBytes(key, lutBytes);
+      }
+    }
+  }
+
+  // 3. Apply v0.6 Look-Dev fields via `applyLookDevAsync()` (when LUT is present) or `applyLookDev()`
+  if (hasV06LookDevFields(env)) {
+    const patch = buildLookDevPatchFromEnvironment(env, baseUrl);
+    if (hasLut && typeof lookRenderer.applyLookDevAsync === 'function') {
+      await lookRenderer.applyLookDevAsync(patch);
+      return;
+    }
+    if (typeof renderer.applyLookDev === 'function') {
+      renderer.applyLookDev(patch);
+      return;
+    }
+    if (typeof lookRenderer.applyLookDevAsync === 'function') {
+      await lookRenderer.applyLookDevAsync(patch);
+      return;
+    }
   }
 
   // 3. Legacy v0.5 path (preserves exact v0.5 lighting/post defaults without duck-typed fog objects)

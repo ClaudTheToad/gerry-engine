@@ -701,7 +701,7 @@ export class GameplayWorld implements World {
       this.encoder.encodeSetAnimClip(entity, clipA, clipB, {
         phase,
         rate,
-        variation: i * variationStride,
+        variation: variationStride > 0 ? ((i * variationStride) % 255) + 1 : 0,
         loop: opts.loop,
         hero: opts.hero,
         emitEvents: opts.emitEvents,

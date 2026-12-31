@@ -51,14 +51,14 @@ import {
   RENDER_WEBGL2_TEX_HEIGHT,
   RENDER_WEBGL2_TEX_WIDTH,
 } from '@gerry-engine/abi';
-import type { IndirectCullStats, PbrMaterialSpec } from './types.js';
+import type { IndirectCullStats, PbrMaterialSpec, QualityPreset } from './types.js';
 import { createVatSampleNodes } from './tsl-vat.js';
-import { createProceduralMaterialPreset } from './procedural-pbr-assets.js';
+import { acquireProceduralMaterialPreset } from './procedural-pbr-assets.js';
 import {
   applyAnimVariationAndFxToMaterial,
   applyGeometricSpecularAA,
-  sampleHexTiledNormalTexture,
-  sampleHexTiledTexture,
+  isDesktopWebGpuHexAllowed,
+  sampleHexTiledPbrTriplet,
 } from './tsl-surface-quality.js';
 import type { ClusteredLightingSystem } from './clustered-lighting.js';
 
@@ -298,6 +298,7 @@ export function createCohortNodeMaterial(
   animStorageRes?: DualTierAnimStorageResources | null,
   clusteredLighting?: ClusteredLightingSystem | null,
   indirectBinding?: CohortIndirectBinding | null,
+  quality: QualityPreset = 'competitive-120hz',
 ): {
   material: MeshStandardNodeMaterial;
   uFirstInstance: UniformNode<number>;
@@ -324,7 +325,7 @@ export function createCohortNodeMaterial(
       (!spec.albedoMap || !spec.normalMap || !spec.ormMap),
   );
   const ownedPresetSet = needsPresetMaps
-    ? createProceduralMaterialPreset(spec.materialPreset!)
+    ? acquireProceduralMaterialPreset(spec.materialPreset!)
     : null;
   const effectiveAlbedoMap = spec.albedoMap ?? ownedPresetSet?.albedoMap ?? null;
   const effectiveNormalMap = spec.normalMap ?? ownedPresetSet?.normalMap ?? null;
@@ -357,18 +358,29 @@ export function createCohortNodeMaterial(
   }
 
   const useHexTiling = Boolean(
-    !spec.unlit && storageRes.isWebGPU && spec.antiTiling === 'hex',
+    !spec.unlit &&
+      isDesktopWebGpuHexAllowed(storageRes.isWebGPU, quality) &&
+      spec.antiTiling === 'hex',
   );
 
   if (!spec.unlit) {
+    const hexTriplet = useHexTiling
+      ? sampleHexTiledPbrTriplet(
+          {
+            albedoMap: effectiveAlbedoMap,
+            normalMap: effectiveNormalMap,
+            ormMap: effectiveOrmMap,
+          },
+          uv(),
+          { isDesktopWebGPU: true },
+        )
+      : null;
+
     if (effectiveAlbedoMap) {
-      if (useHexTiling) {
-        const hexAlbedo = sampleHexTiledTexture(effectiveAlbedoMap, uv(), 1.0, 1.0, {
-          isWebGPU: true,
-        });
+      if (hexTriplet?.albedoNode) {
         mat.colorNode = vec4(
-          vec3(materialColor).mul(hexAlbedo.rgb),
-          hexAlbedo.a,
+          vec3(materialColor).mul(hexTriplet.albedoNode.rgb),
+          hexTriplet.albedoNode.a,
         ) as unknown as typeof mat.colorNode;
       } else {
         mat.map = effectiveAlbedoMap;
@@ -376,16 +388,9 @@ export function createCohortNodeMaterial(
     }
     if (effectiveNormalMap) {
       const ns = spec.normalScale ?? 1.0;
-      if (useHexTiling) {
-        const hexNormal01 = sampleHexTiledNormalTexture(
-          effectiveNormalMap,
-          uv(),
-          1.0,
-          1.0,
-          { isWebGPU: true },
-        );
+      if (hexTriplet?.normal01Node) {
         mat.normalNode = normalMap(
-          hexNormal01,
+          hexTriplet.normal01Node,
           vec2(ns, ns),
         ) as unknown as typeof mat.normalNode;
       } else {
@@ -394,11 +399,7 @@ export function createCohortNodeMaterial(
       }
     }
     if (effectiveOrmMap) {
-      const ormTexNode = useHexTiling
-        ? sampleHexTiledTexture(effectiveOrmMap, uv(), 1.0, 1.0, {
-            isWebGPU: true,
-          })
-        : texture(effectiveOrmMap);
+      const ormTexNode = hexTriplet?.ormNode ?? texture(effectiveOrmMap);
       mat.aoNode = ormTexNode.r;
       mat.roughnessNode = ormTexNode.g.mul(float(effectiveRoughness ?? 1.0));
       mat.metalnessNode = ormTexNode.b.mul(float(effectiveMetalness ?? 1.0));
@@ -526,6 +527,18 @@ export function createCohortNodeMaterial(
     ) as unknown as Node<'vec2'>;
     applyAnimVariationAndFxToMaterial(mat, vAnimVarFx.x, vAnimVarFx.y, {
       tintStrength: spec.variationTintStrength,
+      fxMode: spec.fxMode,
+      flashColor: spec.fxFlashColor,
+      flashIntensity: spec.fxFlashIntensity,
+    });
+  } else if (!spec.unlit && !hasVat && spec.instanceVariation) {
+    const vInstSeed = varying(
+      float(resolveArenaIndex(indirectEnabled).bitAnd(uint(255)).add(uint(1))),
+      'vCohortInstSeed',
+    ) as unknown as Node<'float'>;
+    applyAnimVariationAndFxToMaterial(mat, vInstSeed, float(0.0), {
+      tintStrength: spec.variationTintStrength,
+      fxMode: spec.fxMode,
       flashColor: spec.fxFlashColor,
       flashIntensity: spec.fxFlashIntensity,
     });
@@ -571,6 +584,7 @@ export function createCohortShell(
   animStorageRes?: DualTierAnimStorageResources | null,
   clusteredLighting?: ClusteredLightingSystem | null,
   indirectBinding?: CohortIndirectBinding | null,
+  quality: QualityPreset = 'competitive-120hz',
 ): CohortShellHandle {
   const instGeom = new THREE.InstancedBufferGeometry();
   instGeom.name = `CohortInstGeom_m${meshId}_mat${materialId}`;
@@ -590,6 +604,7 @@ export function createCohortShell(
       animStorageRes,
       clusteredLighting,
       indirectBinding,
+      quality,
     );
 
   const mesh = new THREE.Mesh(instGeom, material);

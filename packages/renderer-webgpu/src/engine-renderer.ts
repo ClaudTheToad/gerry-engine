@@ -40,6 +40,7 @@ import {
   type LookToneMapping,
 } from './look.js';
 import { EnginePostPipeline } from './post-pipeline.js';
+import { createLut3DTextureFromCubeBytes } from './lut-cube-loader.js';
 import {
   SkyAtmosphereController,
   computeSunDirection,
@@ -134,6 +135,7 @@ export interface EngineSceneGraphSummary {
 
 const GPU_ERROR_RING_CAPACITY = 32 as const;
 const DEFAULT_PROCEDURAL_BG_COLOR = 0x0b101b as const;
+const MAX_CACHED_LUT_TEXTURES = 16 as const;
 
 const LOOK_TONE_MAPPING_MAP: Readonly<Record<LookToneMapping, THREE.ToneMapping>> = {
   agx: THREE.AgXToneMapping,
@@ -245,6 +247,13 @@ export class EngineRenderer {
   private lookAppliedExplicitly = false;
   private atmosphereFog: BranchlessAtmosphereFogHandle | null = null;
   private skyController: SkyAtmosphereController | null = null;
+  private readonly lutCache = new Map<
+    string,
+    { texture: THREE.Data3DTexture; size: number }
+  >();
+  private pendingLutGeneration = 0;
+  private activeLutUrl: string | undefined = undefined;
+  private disposed = false;
 
   private hemiLight: THREE.HemisphereLight | null = null;
   private sunLight: THREE.DirectionalLight | null = null;
@@ -514,6 +523,7 @@ export class EngineRenderer {
     ).backend;
     const isWebGPU = rawBackend?.isWebGPUBackend === true;
     this.backendKind = isWebGPU ? 'webgpu' : 'webgl2';
+    this.staticWorld.setWebGPU(isWebGPU);
 
     this.renderer.setPixelRatio(this.pixelRatio);
     // CRITICAL: `updateStyle = false` prevents crashing on `OffscreenCanvas` (which has no `.style`)!
@@ -657,7 +667,12 @@ export class EngineRenderer {
     }
 
     if (this.lookAppliedExplicitly) {
-      this.applyLookDevInternal(this.lookConfig, undefined, true);
+      const pendingLut = this.applyLookDevInternal(this.lookConfig, undefined, true);
+      if (pendingLut) {
+        await pendingLut.catch((err) => {
+          this.recordLutError(err);
+        });
+      }
     }
 
     this.streamer.bindRenderer(this.renderer);
@@ -926,6 +941,99 @@ export class EngineRenderer {
     return this.lookConfig;
   }
 
+  private cacheLutEntry(url: string, texture: THREE.Data3DTexture): { texture: THREE.Data3DTexture; size: number } {
+    const imgWidth = (texture.image as { width?: number } | undefined)?.width;
+    const size = Math.max(2, Math.floor(typeof imgWidth === 'number' && Number.isFinite(imgWidth) ? imgWidth : 32));
+    const prev = this.lutCache.get(url);
+    if (prev && prev.texture !== texture) {
+      if (this.activeLutUrl === url && this.postPipeline) {
+        this.postPipeline.setLutTexture(texture, size, this.lookConfig.post.grade.lutIntensity);
+      }
+      prev.texture.dispose();
+    }
+    this.lutCache.delete(url);
+    while (this.lutCache.size >= MAX_CACHED_LUT_TEXTURES) {
+      let evictedKey: string | null = null;
+      for (const candidateKey of this.lutCache.keys()) {
+        if (candidateKey !== this.activeLutUrl) {
+          evictedKey = candidateKey;
+          break;
+        }
+      }
+      if (!evictedKey) break;
+      const old = this.lutCache.get(evictedKey);
+      this.lutCache.delete(evictedKey);
+      old?.texture.dispose();
+    }
+    const entry = { texture, size };
+    this.lutCache.set(url, entry);
+    return entry;
+  }
+
+  /**
+   * Synchronously parses and caches embedded `.cube` 3D LUT bytes (e.g. from `.gscnb`)
+   * so `applyLookDev()` / `applyLookDevAsync()` binds `lutUrl` with zero network fetch.
+   */
+  public registerLutCubeBytes(url: string, bytes: Uint8Array): void {
+    const key = url.trim();
+    if (key.length === 0) {
+      throw new Error('registerLutCubeBytes requires a non-empty URL key');
+    }
+    const tex = createLut3DTextureFromCubeBytes(bytes, key);
+    const entry = this.cacheLutEntry(key, tex);
+    if (this.postPipeline && this.lookConfig.post.grade.lutUrl === key) {
+      this.postPipeline.setLutTexture(
+        entry.texture,
+        entry.size,
+        this.lookConfig.post.grade.lutIntensity,
+      );
+      this.activeLutUrl = key;
+    }
+  }
+
+  private async loadAndBindLutUrl(
+    url: string,
+    generation: number,
+    intensity: number,
+  ): Promise<void> {
+    if (this.disposed || generation !== this.pendingLutGeneration) return;
+    if (/^data:/i.test(url.trim())) {
+      throw new Error(`Refused to fetch data: URI for 3D LUT '${url.slice(0, 32)}'`);
+    }
+    const resp = await fetch(url);
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch .cube 3D LUT '${url}': HTTP ${resp.status}`);
+    }
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    if (this.disposed || generation !== this.pendingLutGeneration) return;
+
+    const tex = createLut3DTextureFromCubeBytes(bytes, url);
+    if (this.disposed || generation !== this.pendingLutGeneration) {
+      tex.dispose();
+      return;
+    }
+    const entry = this.cacheLutEntry(url, tex);
+    if (this.lookConfig.post.grade.lutUrl !== url || !this.postPipeline) {
+      return;
+    }
+    this.postPipeline.setLutTexture(
+      entry.texture,
+      entry.size,
+      this.lookConfig.post.grade.lutIntensity ?? intensity,
+    );
+    this.activeLutUrl = url;
+  }
+
+  private recordLutError(err: unknown): void {
+    const msg = err instanceof Error ? err.message : String(err);
+    this.recordGpuError(`[${this.backendKind}:LutLoadError] ${msg}`);
+    this.options.onError?.({
+      api: this.backendKind,
+      type: 'LutLoadError',
+      message: msg,
+    });
+  }
+
   /**
    * Resolves and applies a declarative `LookDevPatch` (or preset switch) with zero scene
    * shader recompilations across sky, directional sun/CSM, hemisphere fill, IBL, height fog,
@@ -937,18 +1045,23 @@ export class EngineRenderer {
     this.lookConfig = next;
     this.lookAppliedExplicitly = true;
 
-    this.applyLookDevInternal(next, prev, false, patch);
+    const pendingLut = this.applyLookDevInternal(next, prev, false, patch);
+    if (pendingLut) {
+      void pendingLut.catch((err) => {
+        this.recordLutError(err);
+      });
+    }
     return next;
   }
 
-  /** Asynchronous companion to `applyLookDev()` awaiting GTAO pipeline warmup when toggled. */
+  /** Asynchronous companion to `applyLookDev()` awaiting `.cube` LUT fetch & GTAO pipeline warmup. */
   public async applyLookDevAsync(patch: LookDevPatch): Promise<LookDevConfig> {
     const prev = this.lookConfig;
     const next = resolveLookDev(patch, prev);
     this.lookConfig = next;
     this.lookAppliedExplicitly = true;
 
-    this.applyLookDevInternal(next, prev, false, patch, false);
+    const pendingLut = this.applyLookDevInternal(next, prev, false, patch, false);
     if (patch.post?.gtao?.enabled !== undefined) {
       await this.setGtaoEnabled(next.post.gtao.enabled);
       this.postPipeline?.setGtaoUniforms({
@@ -956,6 +1069,14 @@ export class EngineRenderer {
         thickness: next.post.gtao.thickness,
         scale: next.post.gtao.scale,
       });
+    }
+    if (pendingLut) {
+      try {
+        await pendingLut;
+      } catch (err) {
+        this.recordLutError(err);
+        throw err;
+      }
     }
     return next;
   }
@@ -966,7 +1087,7 @@ export class EngineRenderer {
     forceSkySync: boolean,
     patch?: LookDevPatch,
     triggerAsyncGtaoToggle = true,
-  ): void {
+  ): Promise<void> | null {
     const sunDir = computeSunDirection(
       next.sky.sunElevationDeg,
       next.sky.sunAzimuthDeg,
@@ -1105,6 +1226,38 @@ export class EngineRenderer {
         thickness: next.post.gtao.thickness,
         scale: next.post.gtao.scale,
       });
+
+      const targetLutUrl = next.post.grade.lutUrl;
+      if (!targetLutUrl) {
+        this.pendingLutGeneration += 1;
+        if (this.activeLutUrl !== undefined || this.postPipeline.isLutBound) {
+          this.postPipeline.setLutTexture(null);
+        }
+        this.activeLutUrl = undefined;
+      } else if (
+        forceSkySync ||
+        targetLutUrl !== this.activeLutUrl ||
+        !this.postPipeline.isLutBound
+      ) {
+        const gen = ++this.pendingLutGeneration;
+        const cached = this.lutCache.get(targetLutUrl);
+        if (cached) {
+          this.lutCache.delete(targetLutUrl);
+          this.lutCache.set(targetLutUrl, cached);
+          this.postPipeline.setLutTexture(
+            cached.texture,
+            cached.size,
+            next.post.grade.lutIntensity,
+          );
+          this.activeLutUrl = targetLutUrl;
+        } else {
+          return this.loadAndBindLutUrl(
+            targetLutUrl,
+            gen,
+            next.post.grade.lutIntensity,
+          );
+        }
+      }
     } else {
       if (patch?.post?.gtao?.enabled !== undefined) {
         this.desiredGtaoEnabled = next.post.gtao.enabled;
@@ -1112,6 +1265,7 @@ export class EngineRenderer {
       this.renderer.toneMapping = LOOK_TONE_MAPPING_MAP[next.post.toneMapping];
       this.renderer.toneMappingExposure = next.post.exposure;
     }
+    return null;
   }
 
   /** Adjusts hemisphere fill intensity (and optionally directional sun intensity) for scene calibration. */
@@ -1856,6 +2010,7 @@ export class EngineRenderer {
   ): StaticWorldChunkHandle {
     const handle = this.staticWorld.buildChunk(source, {
       ...options,
+      isWebGPU: options?.isWebGPU ?? (this.backendKind === 'webgpu'),
       quality: options?.quality ?? this.quality,
       clusteredLighting:
         options?.clusteredLighting !== undefined
@@ -2005,6 +2160,7 @@ export class EngineRenderer {
       this.animStorageResources,
       this.clusteredLighting,
       indirectBinding,
+      this.quality,
     );
     pool[slotIndex] = shell;
     this.scene.add(shell.mesh);
@@ -2365,6 +2521,10 @@ export class EngineRenderer {
   }
 
   public async dispose(): Promise<void> {
+    this.disposed = true;
+    this.pendingLutGeneration += 1;
+    this.activeLutUrl = undefined;
+
     const canvasEvents = this.options.canvas as unknown as {
       removeEventListener?: (type: string, listener: () => void) => void;
     };
@@ -2403,6 +2563,11 @@ export class EngineRenderer {
 
     this.postPipeline?.dispose();
     this.postPipeline = null;
+
+    for (const entry of this.lutCache.values()) {
+      entry.texture.dispose();
+    }
+    this.lutCache.clear();
 
     this.visualProofController?.dispose();
     this.visualProofController = null;

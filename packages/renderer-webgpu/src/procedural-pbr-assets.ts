@@ -240,20 +240,31 @@ export function createProceduralPbrTextureSet(options: {
   );
 }
 
-/**
- * Generates deterministic zero-fetch PBR texture triplets for the 6 curated material presets
- * (`concrete`, `wet-asphalt`, `brushed-metal`, `industrial-grate`, `painted-steel`, `matte-ceramic`),
- * reusing the standard `albedo` / `normal` / `orm` texture slots (`0` extra samplers).
- */
-export function createProceduralMaterialPreset(
+interface PooledPresetEntry {
+  readonly key: string;
+  readonly texSet: ProceduralPbrTextureSet;
+  refCount: number;
+}
+
+const proceduralPresetPool = new Map<string, PooledPresetEntry>();
+
+function releasePooledPresetEntry(key: string, entry: PooledPresetEntry): void {
+  if (proceduralPresetPool.get(key) !== entry) return;
+  entry.refCount -= 1;
+  if (entry.refCount <= 0) {
+    proceduralPresetPool.delete(key);
+    entry.texSet.dispose();
+  }
+}
+
+function buildProceduralMaterialPresetRaw(
   preset: ProceduralMaterialPresetName,
-  size = 128,
+  safeSize: number,
 ): ProceduralPbrTextureSet {
   const cfg = PROCEDURAL_MATERIAL_PRESETS[preset];
   if (!cfg) {
     throw new Error(`Unknown procedural material preset '${String(preset)}'`);
   }
-  const safeSize = Math.max(8, size | 0);
   const pixels = safeSize * safeSize;
   const albedoData = new Uint8Array(pixels * 4);
   const ormData = new Uint8Array(pixels * 4);
@@ -446,6 +457,85 @@ export function createProceduralMaterialPreset(
     cfg.bumpStrength,
     `ProcPreset_${preset}`,
   );
+}
+
+/**
+ * Acquires a ref-counted handle to a cached procedural PBR preset triplet keyed by `${preset}@${size}`.
+ * Duplicate materials share the same underlying `DataTexture`s (`262 KiB` @ 128px); calling `dispose()`
+ * decrements the reference count and disposes the GPU textures only when it reaches `0`.
+ */
+export function acquireProceduralMaterialPreset(
+  preset: ProceduralMaterialPresetName,
+  size = 128,
+): ProceduralPbrTextureSet {
+  const cfg = PROCEDURAL_MATERIAL_PRESETS[preset];
+  if (!cfg) {
+    throw new Error(`Unknown procedural material preset '${String(preset)}'`);
+  }
+  const safeSize = Math.max(8, size | 0);
+  const key = `${preset}@${safeSize}`;
+  let entry = proceduralPresetPool.get(key);
+  if (!entry) {
+    entry = {
+      key,
+      texSet: buildProceduralMaterialPresetRaw(preset, safeSize),
+      refCount: 0,
+    };
+    proceduralPresetPool.set(key, entry);
+  }
+  entry.refCount += 1;
+
+  let disposed = false;
+  return {
+    albedoMap: entry.texSet.albedoMap,
+    normalMap: entry.texSet.normalMap,
+    ormMap: entry.texSet.ormMap,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      releasePooledPresetEntry(key, entry);
+    },
+  };
+}
+
+/**
+ * Releases an acquired preset handle (or decrements the pool entry for `(preset, size)` directly).
+ */
+export function releaseProceduralMaterialPreset(
+  presetOrHandle: ProceduralMaterialPresetName | ProceduralPbrTextureSet,
+  size = 128,
+): void {
+  if (typeof presetOrHandle === 'object' && presetOrHandle !== null) {
+    presetOrHandle.dispose();
+    return;
+  }
+  const safeSize = Math.max(8, size | 0);
+  const key = `${presetOrHandle}@${safeSize}`;
+  const entry = proceduralPresetPool.get(key);
+  if (entry) {
+    releasePooledPresetEntry(key, entry);
+  }
+}
+
+/** Returns the active pool reference count for `${preset}@${size}` (0 when not cached). */
+export function getProceduralMaterialPresetPoolRefCount(
+  preset: ProceduralMaterialPresetName,
+  size = 128,
+): number {
+  const safeSize = Math.max(8, size | 0);
+  return proceduralPresetPool.get(`${preset}@${safeSize}`)?.refCount ?? 0;
+}
+
+/**
+ * Returns a ref-counted deterministic zero-fetch PBR texture triplet for the 6 curated presets
+ * (`concrete`, `wet-asphalt`, `brushed-metal`, `industrial-grate`, `painted-steel`, `matte-ceramic`),
+ * delegating to `acquireProceduralMaterialPreset()` so duplicate materials share 1 triplet without leaking.
+ */
+export function createProceduralMaterialPreset(
+  preset: ProceduralMaterialPresetName,
+  size = 128,
+): ProceduralPbrTextureSet {
+  return acquireProceduralMaterialPreset(preset, size);
 }
 
 /**
@@ -732,7 +822,7 @@ export class ProceduralPbrAssetCatalog {
     const existing = this.presetSpecs.get(preset);
     if (existing) return existing;
 
-    const texSet = createProceduralMaterialPreset(preset, this.textureSize);
+    const texSet = acquireProceduralMaterialPreset(preset, this.textureSize);
     this.ownedTextures.push(texSet);
     const spec: PbrMaterialSpec = {
       name: `Preset_${preset}`,

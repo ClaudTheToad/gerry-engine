@@ -73,6 +73,8 @@ export interface PbrMaterialSpec {
   readonly specularAaVariance?: number;
   readonly antiTiling?: AntiTilingMode;
   readonly variationTintStrength?: number;
+  readonly instanceVariation?: boolean;
+  readonly fxMode?: 'hit-flash' | 'emissive-pulse';
   readonly fxFlashColor?: number | string;
   readonly fxFlashIntensity?: number;
   readonly unlit?: boolean;

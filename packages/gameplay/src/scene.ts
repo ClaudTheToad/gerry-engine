@@ -911,6 +911,9 @@ export class GameplayScene implements SceneFacade {
             ...(chunk.materialPreset !== undefined ? { materialPreset: chunk.materialPreset } : {}),
             ...(chunk.antiTiling !== undefined ? { antiTiling: chunk.antiTiling } : {}),
             ...(chunk.specularAa !== undefined ? { specularAa: chunk.specularAa } : {}),
+            ...(chunk.materialOverrides !== undefined
+              ? { materialOverrides: chunk.materialOverrides }
+              : {}),
             excludeNodes: chunk.excludeNodes,
             excludePrefixes: chunk.excludePrefixes,
             dynamicNodes: chunk.dynamicNodes,
@@ -979,9 +982,6 @@ export class GameplayScene implements SceneFacade {
             }
             if (ov.toneMapped !== undefined) stdMat.toneMapped = ov.toneMapped;
             if (ov.opacity !== undefined) stdMat.opacity = ov.opacity;
-            if (ov.materialPreset !== undefined) stdMat.userData.materialPreset = ov.materialPreset;
-            if (ov.antiTiling !== undefined) stdMat.userData.antiTiling = ov.antiTiling;
-            if (ov.specularAa !== undefined) stdMat.userData.specularAa = ov.specularAa;
             stdMat.needsUpdate = true;
           }
         }
