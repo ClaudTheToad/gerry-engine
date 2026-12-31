@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// gerry-plugin-source-sha256: 4b0b985b0d40016431971c17c8b098e5a2769fc552a62580a5c4b6a10fbad34e
+// gerry-plugin-source-sha256: b6ac70fed176b67a2adf2c4498108f46c65f485c44826b61b09de487fcaf7ab4
 import { Readable, Writable } from "node:stream";
 import { ServerResponse, createServer } from "node:http";
 import { Http2ServerRequest, constants } from "node:http2";
@@ -34166,6 +34166,7 @@ async function runSim(options = {}, deps = {}) {
 	}, selectedExport);
 	const manifestDim = game?.manifest?.world?.dim;
 	const effectiveDim = provisionalDim ?? (manifestDim === 2 || manifestDim === 3 ? manifestDim : 3);
+	const headlessScenePath = scenePath ? relative(rootDir, resolveCanonicalPath$2(scenePath)).replace(/\\/g, "/") : null;
 	const needsRecord = Boolean(options.record || options.assertDeterminism);
 	const run1 = await executeSessionRun({
 		createHeadlessGame,
@@ -34173,7 +34174,7 @@ async function runSim(options = {}, deps = {}) {
 		wasmDir,
 		dim: effectiveDim,
 		seed: effectiveSeed,
-		scenePath,
+		scenePath: headlessScenePath,
 		sceneData,
 		deterministicWasm: effectiveDeterministic,
 		recordTrace: needsRecord,
@@ -34200,7 +34201,7 @@ async function runSim(options = {}, deps = {}) {
 			wasmDir,
 			dim: effectiveDim,
 			seed: effectiveSeed,
-			scenePath,
+			scenePath: headlessScenePath,
 			sceneData,
 			deterministicWasm: true,
 			recordTrace: false,

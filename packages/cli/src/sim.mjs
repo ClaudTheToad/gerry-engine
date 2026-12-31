@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createRequire, registerHooks } from 'node:module';
-import { dirname, extname, isAbsolute, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EXIT_ERROR, EXIT_OK } from './constants.mjs';
 import { atomicWriteFile, findProjectRoot } from './fs-utils.mjs';
@@ -1216,6 +1216,10 @@ export async function runSim(options = {}, deps = {}) {
   const effectiveDim =
     provisionalDim ?? (manifestDim === 2 || manifestDim === 3 ? manifestDim : 3);
 
+  const headlessScenePath = scenePath
+    ? relative(rootDir, resolveCanonicalPath(scenePath)).replace(/\\/g, '/')
+    : null;
+
   const needsRecord = Boolean(options.record || options.assertDeterminism);
   const run1 = await executeSessionRun({
     createHeadlessGame,
@@ -1223,7 +1227,7 @@ export async function runSim(options = {}, deps = {}) {
     wasmDir,
     dim: effectiveDim,
     seed: effectiveSeed,
-    scenePath,
+    scenePath: headlessScenePath,
     sceneData,
     deterministicWasm: effectiveDeterministic,
     recordTrace: needsRecord,
@@ -1256,7 +1260,7 @@ export async function runSim(options = {}, deps = {}) {
       wasmDir,
       dim: effectiveDim,
       seed: effectiveSeed,
-      scenePath,
+      scenePath: headlessScenePath,
       sceneData,
       deterministicWasm: true,
       recordTrace: false,
