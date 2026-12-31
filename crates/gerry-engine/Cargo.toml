@@ -1,0 +1,45 @@
+[package]
+name = "gerry-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/gerry-engine"
+keywords.workspace = true
+categories.workspace = true
+exclude = [".DS_Store"]
+description = "Gerry Engine unified Rust facade crate re-exporting cross-layer ABI contracts, AoSoA/Rapier simulation, and #![no_std] 3D spatial audio DSP"
+
+[package.metadata.docs.rs]
+features = [
+    "abi",
+    "sim",
+    "audio",
+    "dim3",
+    "vertical-slice",
+    "deterministic",
+    "audio-encoder",
+]
+rustdoc-args = ["--cfg", "docsrs"]
+targets = ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
+
+[features]
+default = ["abi", "sim", "audio", "dim3"]
+abi = ["dep:gerry-abi"]
+sim = ["dep:gerry-sim"]
+audio = ["dep:gerry-audio-dsp", "audio-procedural-bank"]
+dim3 = ["gerry-sim?/dim3"]
+dim2 = ["gerry-sim?/dim2"]
+vertical-slice = ["gerry-sim?/vertical-slice", "dim3"]
+deterministic = ["gerry-sim?/deterministic"]
+relaxed-simd = ["gerry-sim?/relaxed-simd"]
+audio-procedural-bank = ["gerry-audio-dsp?/procedural-bank"]
+audio-slab-mib-16 = ["gerry-audio-dsp?/slab-mib-16"]
+audio-encoder = ["gerry-audio-dsp?/encoder"]
+
+[dependencies]
+gerry-abi = { workspace = true, optional = true }
+gerry-sim = { version = "0.6.1", path = "../gerry-sim", default-features = false, optional = true }
+gerry-audio-dsp = { version = "0.6.1", path = "../gerry-audio-dsp", default-features = false, optional = true }
