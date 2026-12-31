@@ -315,6 +315,22 @@ export function validateExpectedRepo(expectedRepo) {
   return { owner, repo, slug: `${owner}/${repo}` };
 }
 
+const LOCAL_REPO_PREFIXES = new Set([
+  'crates',
+  'plugins',
+  'plugin',
+  'packages',
+  'apps',
+  'tools',
+  'examples',
+  'docs',
+  'target',
+  'release-dist',
+  'stage-wasm',
+  'stage-sandbox',
+  'stage-template',
+]);
+
 export function findExpectedRepoDrift(files, expectedRepo) {
   const { owner, repo, slug } = validateExpectedRepo(expectedRepo);
   const expectedPagesOwner = owner.toLowerCase();
@@ -385,11 +401,15 @@ export function findExpectedRepoDrift(files, expectedRepo) {
     const lines = content.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      for (const re of [ghUrlRe, cliOrConfigSlugRe, backtickSlugRe]) {
+      for (const [re, allowLocalPrefix] of [
+        [ghUrlRe, false],
+        [cliOrConfigSlugRe, false],
+        [backtickSlugRe, true],
+      ]) {
         re.lastIndex = 0;
         let m;
         while ((m = re.exec(line)) !== null) {
-          if (m[1] !== owner) {
+          if (m[1] !== owner && (!allowLocalPrefix || !LOCAL_REPO_PREFIXES.has(m[1]))) {
             hits.push(`${rel}:${i + 1}: owner drift '${m[1]}/${repo}' (expected '${slug}')`);
           }
         }

@@ -202,6 +202,7 @@ jobs:
         env:
           VITE_BASE_PATH: "./"
         run: |
+          node scripts/build-packages.mjs --sync-cooker-only
           pnpm typecheck
           node scripts/build-packages.mjs --copy-notices
           node scripts/verify-packages.mjs

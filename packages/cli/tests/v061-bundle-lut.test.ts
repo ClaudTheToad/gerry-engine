@@ -1,9 +1,9 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { cookBundle } from '../src/index.mjs';
-import { cookSceneBundleFile as stagedCookSceneBundleFile } from '../cooker/bundle/cook-bundle.mjs';
 import { collectSceneBundleInputs } from '../../../tools/asset-cooker/bundle/cook-bundle.mjs';
 import {
   GSCNB_ROLE,
@@ -32,7 +32,7 @@ afterEach(() => {
 });
 
 describe('DEF-02: .gscnb bundling of environment.post.grade.lutUrl (.cube)', () => {
-  it('collects, packs with GSCNB_ROLE.ENVIRONMENT, matches staged cooker output, and extracts .cube LUTs cleanly', () => {
+  it('collects, packs with GSCNB_ROLE.ENVIRONMENT, matches staged cooker output, and extracts .cube LUTs cleanly', async () => {
     const parity = verifyCliCookerParity(REPO_ROOT);
     expect(parity.ok, parity.errors.join('\n')).toBe(true);
 
@@ -111,10 +111,19 @@ describe('DEF-02: .gscnb bundling of environment.post.grade.lutUrl (.cube)', () 
     expect(unpacked.manifest.environment.post.grade.lutIntensity).toBe(0.75);
     expect(unpacked.getText('assets/luts/filmic.cube')).toBe(cubeText);
 
+    const stagedCookerMod = (await import(
+      pathToFileURL(resolve(REPO_ROOT, 'packages/cli/cooker/bundle/cook-bundle.mjs')).href
+    )) as {
+      cookSceneBundleFile: (
+        scenePath: string,
+        outPath: string,
+        opts?: { rootDir?: string },
+      ) => unknown;
+    };
     const cliOut = join(root, 'dist/cli.gscnb');
     const stagedOut = join(root, 'dist/staged.gscnb');
     cookBundle(scenePath, cliOut, { root });
-    stagedCookSceneBundleFile(scenePath, stagedOut, { rootDir: root });
+    stagedCookerMod.cookSceneBundleFile(scenePath, stagedOut, { rootDir: root });
     expect(new Uint8Array(readFileSync(cliOut))).toEqual(bundleBytes);
     expect(new Uint8Array(readFileSync(stagedOut))).toEqual(bundleBytes);
   });

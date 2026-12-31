@@ -251,7 +251,9 @@ jobs:
           path: packages/abi/wasm
 
       - name: Typecheck all TypeScript packages & apps
-        run: pnpm typecheck
+        run: |
+          node scripts/build-packages.mjs --sync-cooker-only
+          pnpm typecheck
 
       - name: Verify publishable package ESM dist build & manifest hygiene
         run: |
@@ -344,7 +346,9 @@ jobs:
         run: cargo test --locked --workspace
 
       - name: Typecheck all TypeScript packages & apps
-        run: pnpm typecheck
+        run: |
+          node scripts/build-packages.mjs --sync-cooker-only
+          pnpm typecheck
 
       - name: Build and verify publishable ESM packages
         run: |
