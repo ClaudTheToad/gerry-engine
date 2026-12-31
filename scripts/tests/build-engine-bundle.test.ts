@@ -10,13 +10,15 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
+import { inflateRawSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   assertEntriesClean,
   buildDeterministicTarGzBuffer,
   buildDeterministicZipBuffer,
   buildEngineBundles,
+  crc32,
   extractFilesFromTarGzBuffer,
   parseArgs,
   sha256Hex,
@@ -41,7 +43,125 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-function listArchivePathsWithTar(archivePath: string): string[] {
+function parseZipBuffer(zipBuf: Buffer): Array<{ path: string; data: Buffer }> {
+  let eocdOff = -1;
+  const minOff = Math.max(0, zipBuf.byteLength - 65557);
+  for (let i = zipBuf.byteLength - 22; i >= minOff; i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdOff = i;
+      break;
+    }
+  }
+  if (eocdOff === -1) {
+    throw new Error('Missing ZIP End of Central Directory signature.');
+  }
+  const totalEntries = zipBuf.readUInt16LE(eocdOff + 10);
+  const cdSize = zipBuf.readUInt32LE(eocdOff + 12);
+  const cdOffset = zipBuf.readUInt32LE(eocdOff + 16);
+  const cdEnd = cdOffset + cdSize;
+  if (cdEnd > eocdOff) {
+    throw new Error('ZIP Central Directory extends past EOCD.');
+  }
+
+  const out: Array<{ path: string; data: Buffer }> = [];
+  let pos = cdOffset;
+  for (let idx = 0; idx < totalEntries; idx++) {
+    if (pos + 46 > cdEnd || zipBuf.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error(`Invalid ZIP Central Directory header at offset ${pos}.`);
+    }
+    const flags = zipBuf.readUInt16LE(pos + 8);
+    const method = zipBuf.readUInt16LE(pos + 10);
+    const expectedCrc = zipBuf.readUInt32LE(pos + 16);
+    const compressedSize = zipBuf.readUInt32LE(pos + 20);
+    const uncompressedSize = zipBuf.readUInt32LE(pos + 24);
+    const nameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const localOffset = zipBuf.readUInt32LE(pos + 42);
+    const rawName = zipBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    if ((flags & 0x0001) !== 0) {
+      throw new Error(`Encrypted ZIP entries are unsupported (${rawName}).`);
+    }
+    if (localOffset + 30 > cdOffset || zipBuf.readUInt32LE(localOffset) !== 0x04034b50) {
+      throw new Error(`Invalid ZIP Local File Header for '${rawName}' at ${localOffset}.`);
+    }
+    const lfhNameLen = zipBuf.readUInt16LE(localOffset + 26);
+    const lfhExtraLen = zipBuf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + lfhNameLen + lfhExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > cdOffset) {
+      throw new Error(`ZIP payload out of bounds for '${rawName}'.`);
+    }
+    const payload = zipBuf.subarray(dataStart, dataEnd);
+    const normPath = rawName.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (normPath.endsWith('/')) continue;
+
+    let data: Buffer;
+    if (method === 0) {
+      data = Buffer.from(payload);
+    } else if (method === 8) {
+      data = inflateRawSync(payload);
+    } else {
+      throw new Error(`Unsupported ZIP compression method ${method} for '${rawName}'.`);
+    }
+    if (data.byteLength !== uncompressedSize) {
+      throw new Error(
+        `ZIP size mismatch for '${rawName}': expected ${uncompressedSize}, got ${data.byteLength}.`,
+      );
+    }
+    const actualCrc = crc32(data);
+    if (actualCrc !== expectedCrc) {
+      throw new Error(
+        `ZIP CRC-32 mismatch for '${rawName}': expected ${expectedCrc.toString(16)}, got ${actualCrc.toString(16)}.`,
+      );
+    }
+    out.push({ path: normPath, data });
+  }
+  return out;
+}
+
+function extractZipBufferToDir(zipBuf: Buffer, outDir: string): void {
+  const rootAbs = resolve(outDir);
+  for (const entry of parseZipBuffer(zipBuf)) {
+    const dest = resolve(rootAbs, entry.path);
+    if (!dest.startsWith(`${rootAbs}${sep}`)) {
+      throw new Error(`Unsafe ZIP entry path '${entry.path}'.`);
+    }
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, entry.data);
+  }
+}
+
+function listArchivePaths(archivePath: string): string[] {
+  if (archivePath.endsWith('.zip')) {
+    const paths = parseZipBuffer(readFileSync(archivePath))
+      .map((entry) => entry.path)
+      .sort();
+    if (process.platform === 'win32' || process.platform === 'darwin') {
+      const tarRes = spawnSync('tar', ['-tf', archivePath], { encoding: 'utf8', shell: false });
+      expect(tarRes.status, tarRes.stderr).toBe(0);
+      const tarPaths = tarRes.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim().replace(/^\.\//, ''))
+        .filter(Boolean)
+        .sort();
+      expect(tarPaths).toEqual(paths);
+    } else {
+      const unzipRes = spawnSync('unzip', ['-Z1', archivePath], { encoding: 'utf8', shell: false });
+      if (unzipRes.status === 0) {
+        const unzipPaths = unzipRes.stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim().replace(/^\.\//, ''))
+          .filter(Boolean)
+          .sort();
+        expect(unzipPaths).toEqual(paths);
+      }
+    }
+    return paths;
+  }
+
   const res = spawnSync('tar', ['-tf', archivePath], { encoding: 'utf8', shell: false });
   expect(res.status, res.stderr).toBe(0);
   return res.stdout
@@ -49,6 +169,28 @@ function listArchivePathsWithTar(archivePath: string): string[] {
     .map((l) => l.trim().replace(/^\.\//, ''))
     .filter(Boolean)
     .sort();
+}
+
+function extractZip(zipPath: string, outDir: string): void {
+  const zipBuf = readFileSync(zipPath);
+  parseZipBuffer(zipBuf);
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    const res = spawnSync('tar', ['-xf', zipPath, '-C', outDir], {
+      encoding: 'utf8',
+      shell: false,
+    });
+    expect(res.status, res.stderr).toBe(0);
+    return;
+  }
+  const unzipRes = spawnSync('unzip', ['-o', '-qq', zipPath, '-d', outDir], {
+    encoding: 'utf8',
+    shell: false,
+  });
+  if ((unzipRes.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+    extractZipBufferToDir(zipBuf, outDir);
+    return;
+  }
+  expect(unzipRes.status, unzipRes.stderr).toBe(0);
 }
 
 afterEach(() => {
@@ -130,12 +272,17 @@ describe('scripts/build-engine-bundle.mjs deterministic archives & guards', () =
 
     const outTgz = join(tmp, 'out-tgz');
     const outZip = join(tmp, 'out-zip');
+    const outZipNode = join(tmp, 'out-zip-node');
     mkdirSync(outTgz, { recursive: true });
     mkdirSync(outZip, { recursive: true });
+    mkdirSync(outZipNode, { recursive: true });
     expect(spawnSync('tar', ['-xf', tgzPath, '-C', outTgz], { shell: false }).status).toBe(0);
-    expect(spawnSync('tar', ['-xf', zipPath, '-C', outZip], { shell: false }).status).toBe(0);
+    extractZip(zipPath, outZip);
+    extractZipBufferToDir(readFileSync(zipPath), outZipNode);
     expect(readFileSync(join(outTgz, paxSingleSegPath), 'utf8')).toBe('pax-extract-ok\n');
     expect(readFileSync(join(outZip, longUstarPath), 'utf8')).toBe('export const ok = true;\n');
+    expect(readFileSync(join(outZipNode, paxSingleSegPath), 'utf8')).toBe('pax-extract-ok\n');
+    expect(readFileSync(join(outZipNode, longUstarPath), 'utf8')).toBe('export const ok = true;\n');
   });
 
   it('rejects unallowlisted top-level entries, .git, target, node_modules, and secret leaks via assertEntriesClean', () => {
@@ -245,7 +392,7 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
       'gerry-engine-wasm-v0.6.1.zip',
     ]);
 
-    const sourceFiles = listArchivePathsWithTar(join(outDir, 'gerry-engine-source-v0.6.1.zip'));
+    const sourceFiles = listArchivePaths(join(outDir, 'gerry-engine-source-v0.6.1.zip'));
     expect(sourceFiles).toContain('crates/gerry-abi/src/lib.rs');
     expect(sourceFiles).toContain('LICENSE-CC-BY-4.0');
     expect(sourceFiles).toContain('plugins/gerry-engine/node_modules/meshoptimizer/package.json');
@@ -311,20 +458,20 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
     expect(checkProc.status).toBe(0);
     expect(JSON.parse(checkProc.stdout).ok).toBe(true);
 
-    const wasmEntries = listArchivePathsWithTar(join(outDir1, 'gerry-engine-wasm-v0.6.1.zip'));
+    const wasmEntries = listArchivePaths(join(outDir1, 'gerry-engine-wasm-v0.6.1.zip'));
     expect(wasmEntries).toContain('gerry_sim_simd128.wasm');
     expect(wasmEntries).toContain('release-manifest.json');
     expect(wasmEntries).toContain('LICENSE-CC-BY-4.0');
     expect(wasmEntries).toContain('SHA256SUMS.txt');
 
-    const pluginEntries = listArchivePathsWithTar(join(outDir1, 'gerry-engine-plugin-v0.6.1.zip'));
+    const pluginEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.1.zip'));
     expect(pluginEntries).toContain('plugin.json');
     expect(pluginEntries).toContain('bin/gerry-mcp.bundle.mjs');
     expect(pluginEntries).toContain('node_modules/meshoptimizer/package.json');
     expect(pluginEntries).toContain('LICENSE-CC-BY-4.0');
     expect(pluginEntries).toContain('THIRD_PARTY_NOTICES.md');
 
-    const pluginTgzEntries = listArchivePathsWithTar(join(outDir1, 'gerry-engine-plugin-v0.6.1.tar.gz'));
+    const pluginTgzEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.1.tar.gz'));
     expect(pluginTgzEntries).toEqual(pluginEntries);
   }, 120_000);
 });
