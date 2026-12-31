@@ -17,6 +17,7 @@ import type {
   QualityPreset,
   RenderBackendKind,
   RendererOverlaysVisibility,
+  VfxStats,
   VisualDebugMode,
   VisualDebugOptions,
   VisualProofCapabilityResult,
@@ -552,6 +553,7 @@ export interface InspectRenderBreakdownResult {
   readonly buckets: readonly InspectRenderBucketEntry[];
   readonly animHeader: InspectRenderAnimSummary | null;
   readonly heroes: readonly InspectRenderHeroEntry[];
+  readonly vfx?: VfxStats | null;
   readonly streamer: {
     readonly vramUsedBytes: number;
     readonly baseVramBytes: number;

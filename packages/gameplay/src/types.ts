@@ -15,8 +15,28 @@ import type {
   QualityPreset,
   RenderBackendKind,
   ShadowAtlasResolution,
+  VfxBlendMode,
+  VfxBurstOptions,
+  VfxColorLike,
+  VfxEmitterOptions,
+  VfxPresetName,
+  VfxStats,
+  VfxTrailOptions,
+  VfxVec3Like,
 } from '@gerry-engine/renderer-webgpu';
-export type { AnimFxMode, AntiTilingMode, ProceduralMaterialPresetName };
+export type {
+  AnimFxMode,
+  AntiTilingMode,
+  ProceduralMaterialPresetName,
+  VfxBlendMode,
+  VfxBurstOptions,
+  VfxColorLike,
+  VfxEmitterOptions,
+  VfxPresetName,
+  VfxStats,
+  VfxTrailOptions,
+  VfxVec3Like,
+};
 import type {
   LookAaMode,
   LookBloomMode,
@@ -116,6 +136,24 @@ export type SoundId = Brand<number, 'SoundId'>;
 export type ShapeId = Brand<number, 'ShapeId'>;
 export type ActionId = Brand<number, 'ActionId'>;
 export type VoiceId = Brand<number, 'VoiceId'>;
+export type EmitterHandle = Brand<number, 'EmitterHandle'>;
+export type TrailHandle = Brand<number, 'TrailHandle'>;
+
+export interface VfxEntityTrailOptions extends VfxTrailOptions {
+  readonly localOffset?: readonly [number, number, number];
+}
+
+export interface VfxFacade {
+  burst(opts?: VfxBurstOptions): number;
+  spawnEmitter(opts?: VfxEmitterOptions): EmitterHandle;
+  setEmitterPosition(handle: EmitterHandle, x: number, y: number, z: number): boolean;
+  stopEmitter(handle: EmitterHandle): boolean;
+  attachTrail(entity: Entity, opts?: VfxEntityTrailOptions): TrailHandle;
+  spawnTrail(opts?: VfxTrailOptions): TrailHandle;
+  pushTrailPoint(handle: TrailHandle, x: number, y: number, z: number): boolean;
+  detachTrail(handle: TrailHandle): boolean;
+  clear(): void;
+}
 
 export type BusName = 'dialogue' | 'critical' | 'combat' | 'music' | 'ambience';
 export type Axis = 'moveX' | 'moveY' | 'lookX' | 'lookY' | 'triggerL' | 'triggerR';
@@ -1461,6 +1499,7 @@ export interface GameContext<M extends GameManifest = GameManifest> {
   readonly ui: UiFacade<M>;
   readonly ai: AiFacade;
   readonly scene: SceneFacade;
+  readonly vfx: VfxFacade;
   readonly commands: CommandsFacade<M>;
   readonly sounds: M extends { readonly sounds: infer S } ? IdsOf<S, SoundId> : {};
   readonly actions: M extends { readonly actions: infer A } ? IdsOf<A, ActionId> : {};

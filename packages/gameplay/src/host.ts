@@ -65,6 +65,7 @@ import type {
   SoundId,
 } from './types';
 import { GameplayUi, type UiEventEmitter } from './ui';
+import { GameplayVfx } from './vfx';
 import { WasmMemoryViews } from './views';
 import { GameplayWorld } from './world';
 
@@ -374,6 +375,7 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
     disposables,
     diagState,
   });
+  const vfx = new GameplayVfx();
 
   const commandHandlers = new Map<string, (payload: unknown) => unknown | Promise<unknown>>();
   const queuedCmdNames: string[] = [];
@@ -556,6 +558,7 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
     ui,
     ai,
     scene,
+    vfx,
     commands: {
       on(name: string, handler: (payload: any) => any): () => void {
         commandHandlers.set(name, handler as (payload: unknown) => unknown | Promise<unknown>);
@@ -760,6 +763,7 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
       world.bindContext(ctx);
       ai.bindContext(ctx);
       scene.bindContext(ctx);
+      vfx.bindContext(ctx);
       audio.bindTransport(ctx.audioTransport);
       if (ctx.audioSampleRateHz !== undefined) {
         audio.setSampleRateHz(ctx.audioSampleRateHz);
@@ -828,6 +832,7 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
       world.bindContext(ctx);
       ai.bindContext(ctx);
       scene.bindContext(ctx);
+      vfx.bindContext(ctx);
       if (ctx.audioSampleRateHz !== undefined) {
         audio.setSampleRateHz(ctx.audioSampleRateHz);
       }
@@ -845,6 +850,7 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
           ai.syncTiledIfPending();
           preserveStartupCmds = encoder.hasPendingCommands();
           world.syncStats();
+          vfx.flush(ctx, world, true);
         } finally {
           world.setInitPhase(false);
         }
@@ -895,6 +901,7 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
           ai.syncTiledIfPending();
           preserveStartupCmds = encoder.hasPendingCommands();
           world.syncStats();
+          vfx.flush(ctx, world, true);
         } finally {
           world.setInitPhase(false);
         }
@@ -925,6 +932,7 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
       time.gameplayMs = scheduler.lastGameplayMs;
       camera.syncFromRenderHeader();
       world.syncStats();
+      vfx.flush(ctx, world);
     },
 
     beforeStep(dtSeconds: number, ctx: EngineGameHostContext): void {
@@ -943,6 +951,7 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
       flushEvents(ctx.sim);
       camera.syncFromRenderHeader();
       world.syncStats();
+      vfx.flush(ctx, world);
     },
 
     readUiState(_ctx: EngineGameHostContext, outSlots: Float32Array): boolean {
@@ -952,6 +961,7 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
 
     dispose(): void {
       scheduler.stopAll();
+      vfx.dispose();
       world.setInitPhase(false);
       world.bindContext(null);
       ai.bindContext(null);

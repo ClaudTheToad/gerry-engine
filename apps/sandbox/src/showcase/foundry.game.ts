@@ -15,11 +15,13 @@ import {
   type ActionId,
   type AiRole,
   type CharacterState,
+  type EmitterHandle,
   type Entity,
   type RayHit,
   type SceneDynamicLightSpec,
   type SceneProjectedDecalSpec,
   type SoundId,
+  type TrailHandle,
 } from '@gerry-engine/gameplay';
 import { FOUNDRY_MANIFEST } from './foundry.manifest';
 
@@ -509,6 +511,8 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
   let beaconEntity: Entity = NONE_ENTITY;
   let laserPulseEntity: Entity = NONE_ENTITY;
   let hazardBarricadeEntity: Entity = NONE_ENTITY;
+  let vfxDemoEmitterId: EmitterHandle | null = null;
+  let vfxDemoTrailId: TrailHandle | null = null;
 
   let tourActive = true;
   let doorOpen = false;
@@ -828,6 +832,9 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
       }
     }
 
+    g.vfx.burst({ preset: 'shockwave', position: [ox, oy + 0.5, oz] });
+    g.vfx.burst({ preset: 'spark', position: [ox, oy + 0.5, oz], count: 48 });
+
     g.audio.play3d(g.audio.builtin.explosion, 0.0, 1.5, 4.0, {
       bus: 'combat',
       gain: 0.9,
@@ -1089,6 +1096,106 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
     g.ai.budget.setLimits({ attackTokens });
     g.ui.state.attackTokens = attackTokens;
     return attackTokens;
+  });
+
+  g.commands.on('triggerVfxDemo', () => {
+    if (vfxDemoEmitterId !== null) {
+      g.vfx.stopEmitter(vfxDemoEmitterId);
+      vfxDemoEmitterId = null;
+    }
+    if (vfxDemoTrailId !== null) {
+      g.vfx.detachTrail(vfxDemoTrailId);
+      vfxDemoTrailId = null;
+    }
+
+    const emitterId = g.vfx.spawnEmitter({
+      preset: 'flame',
+      blend: 'additive',
+      position: [0, 1.8, 4.0],
+      rate: 48,
+      burstOnStart: 24,
+      sizeStart: 0.48,
+      sizeEnd: 0.85,
+      speedMin: 2.2,
+      speedMax: 4.8,
+      colorStart: 0xffe484,
+      colorEnd: 0xff4800,
+      alphaStart: 0.95,
+      alphaEnd: 0.0,
+      softness: 0.35,
+    });
+    g.vfx.burst({
+      preset: 'shockwave',
+      blend: 'additive',
+      position: [0, 1.8, 4.0],
+      count: 6,
+      sizeStart: 0.7,
+      sizeEnd: 3.4,
+      colorStart: 0xb8f3ff,
+      colorEnd: 0x38bdf8,
+      alphaStart: 0.95,
+      alphaEnd: 0.0,
+    });
+    g.vfx.burst({
+      preset: 'spark',
+      blend: 'additive',
+      position: [0, 1.8, 4.0],
+      count: 48,
+      sizeStart: 0.22,
+      sizeEnd: 0.06,
+      colorStart: 0xfff6b8,
+      colorEnd: 0xff6b1a,
+      alphaStart: 1.0,
+      alphaEnd: 0.0,
+    });
+
+    const trailTarget =
+      secBotEntity !== NONE_ENTITY && g.world.isAlive(secBotEntity)
+        ? secBotEntity
+        : eliteDrones[0] ?? droneEntities[0] ?? busterEntity;
+    const trailId =
+      trailTarget !== undefined && trailTarget !== NONE_ENTITY
+        ? g.vfx.attachTrail(trailTarget, {
+            preset: 'flame',
+            blend: 'additive',
+            colorStart: 0x7dd3fc,
+            colorEnd: 0xf59e0b,
+            alphaStart: 0.95,
+            alphaEnd: 0.0,
+            widthStart: 0.36,
+            widthEnd: 0.04,
+            lifetime: 0.85,
+            minVertexDistance: 0.05,
+            localOffset: [0, 1.1, 0],
+          })
+        : g.vfx.spawnTrail({
+            preset: 'flame',
+            blend: 'additive',
+            colorStart: 0x7dd3fc,
+            colorEnd: 0xf59e0b,
+            alphaStart: 0.95,
+            alphaEnd: 0.0,
+            widthStart: 0.36,
+            widthEnd: 0.04,
+            lifetime: 0.85,
+          });
+
+    vfxDemoEmitterId = emitterId;
+    vfxDemoTrailId = trailId;
+    return { emitterId, trailId };
+  });
+
+  g.commands.on('clearVfxDemo', () => {
+    if (vfxDemoEmitterId !== null) {
+      g.vfx.stopEmitter(vfxDemoEmitterId);
+      vfxDemoEmitterId = null;
+    }
+    if (vfxDemoTrailId !== null) {
+      g.vfx.detachTrail(vfxDemoTrailId);
+      vfxDemoTrailId = null;
+    }
+    g.vfx.clear();
+    return true;
   });
 
   const setHeroCombatDesired = (hero: number, combat: boolean): void => {

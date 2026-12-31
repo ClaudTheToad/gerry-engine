@@ -1266,6 +1266,10 @@ export class EngineRuntimeCore {
       if (!this.paused) {
         this.renderer.staticWorld?.updateAnimations?.(dtSeconds);
       }
+      const vfxUpdateFn = (
+        this.renderer as unknown as { updateVfx?: (dt: number) => unknown }
+      ).updateVfx;
+      vfxUpdateFn?.call(this.renderer, this.paused ? 0 : dtSeconds);
       const tGpuSyncStart = performance.now();
       const animHeaderByteOffset = this.getValidAnimHeaderOffset(sim);
       const navOffsets = this.getValidNavDebugOffsets(sim);
@@ -2277,6 +2281,10 @@ export class EngineRuntimeCore {
 
     if (!this.headless) {
       this.renderer.staticWorld?.updateAnimations?.(dtSeconds);
+      const vfxUpdateFn = (
+        this.renderer as unknown as { updateVfx?: (dt: number) => unknown }
+      ).updateVfx;
+      vfxUpdateFn?.call(this.renderer, dtSeconds);
       const tGpuSyncStart = performance.now();
       const animHeaderByteOffset = this.getValidAnimHeaderOffset(sim);
       const navOffsets = this.getValidNavDebugOffsets(sim);
@@ -2957,6 +2965,7 @@ export class EngineRuntimeCore {
         buckets: [],
         animHeader: null,
         heroes: [],
+        vfx: this.renderer.getVfxStats?.() ?? null,
         streamer: streamerStats,
         deviceLost: this.renderer.isDeviceLost,
         shaderErrors: this.renderDiagnostics.shaderErrors,
@@ -3089,6 +3098,7 @@ export class EngineRuntimeCore {
       buckets,
       animHeader,
       heroes,
+      vfx: this.renderer.getVfxStats?.() ?? null,
       streamer: streamerStats,
       deviceLost: this.renderer.isDeviceLost,
       shaderErrors: this.renderDiagnostics.shaderErrors,

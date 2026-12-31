@@ -100,6 +100,8 @@ import {
   RENDER_ANIM_WEBGL2_TEX_HEIGHT,
   WasmRenderArenaSync,
 } from './wasm-arena-sync.js';
+import { VfxSystem } from './vfx-system.js';
+import type { VfxStats } from './vfx-types.js';
 import type {
   VisualDebugMode,
   VisualDebugOptions,
@@ -239,12 +241,14 @@ export class EngineRenderer {
   private clusteredLighting: ClusteredLightingSystem | null = null;
   private postPipeline: EnginePostPipeline | null = null;
   private hud: ZeroGcTelemetryHud | null = null;
+  private vfxSystem: VfxSystem | null = null;
 
   private pendingDynamicLights: DynamicLightDesc[] | null = null;
   private pendingProjectedDecals: ProjectedDecalDesc[] | null = null;
   private pendingDecalAtlas: DecalAtlasConfig | null = null;
   private pendingLegacyFog: THREE.Fog | THREE.FogExp2 | null | undefined = undefined;
   private lastTrackedHeroBoneBytes = 0;
+  private lastTrackedVfxVramBytes = 0;
   private warnedUnsetVatHash = false;
 
   private lookConfig: LookDevConfig = LOOK_DEV_PRESETS['foundry-breach'];
@@ -487,6 +491,52 @@ export class EngineRenderer {
     return this.postPipeline;
   }
 
+  public getVfxSystem(): VfxSystem | null {
+    return this.vfxSystem;
+  }
+
+  public getVfxStats(): VfxStats | null {
+    return this.vfxSystem ? this.vfxSystem.getStats() : null;
+  }
+
+  /**
+   * Advances `VfxSystem` simulation & ribbon trails while dynamically syncing E3 soft-particle
+   * opaque depth prepass demand (`wantsSoftDepth <-> EnginePostPipeline`) and VRAM telemetry.
+   */
+  public updateVfx(dtSeconds: number): VfxStats | null {
+    if (!this.initialized || this.disposed || this.deviceLost || !this.vfxSystem) {
+      return null;
+    }
+
+    if (this.postPipeline) {
+      const preChanged = this.postPipeline.setSoftParticlesDepthRequested(
+        this.vfxSystem.wantsSoftDepth,
+      );
+      this.vfxSystem.setSoftDepthNode(this.postPipeline.getOpaqueDepthTextureNode());
+      if (preChanged) {
+        this.updateResidentEngineVramTelemetry();
+      }
+    }
+
+    const stats = this.vfxSystem.update(dtSeconds, this.camera, this.renderer);
+
+    if (
+      this.postPipeline &&
+      this.postPipeline.isSoftParticlesDepthRequested !== this.vfxSystem.wantsSoftDepth
+    ) {
+      if (this.postPipeline.setSoftParticlesDepthRequested(this.vfxSystem.wantsSoftDepth)) {
+        this.vfxSystem.setSoftDepthNode(this.postPipeline.getOpaqueDepthTextureNode());
+        this.updateResidentEngineVramTelemetry();
+      }
+    }
+
+    if (stats.vramBytes !== this.lastTrackedVfxVramBytes) {
+      this.updateResidentEngineVramTelemetry();
+    }
+
+    return this.vfxSystem.getStats();
+  }
+
   public setDynamicLights(lights: readonly DynamicLightDesc[]): void {
     if (this.clusteredLighting) {
       this.clusteredLighting.setDynamicLights(lights);
@@ -566,6 +616,13 @@ export class EngineRenderer {
         ? new CohortIndirectCuller(this.storageResources)
         : null;
 
+    this.vfxSystem = new VfxSystem({
+      isWebGPU,
+      preferCompute: isWebGPU && this.quality !== 'mobile-balanced',
+      maxParticles: this.quality === 'mobile-balanced' ? 2048 : 8192,
+    });
+    this.vfxSystem.attach(this.scene);
+
     this.clusteredLighting = new ClusteredLightingSystem(
       isWebGPU,
       this.quality,
@@ -635,6 +692,8 @@ export class EngineRenderer {
         });
       }
     }
+
+    this.vfxSystem.setSoftDepthNode(this.postPipeline?.getOpaqueDepthTextureNode() ?? null);
 
     this.streamer.bindRenderer(this.renderer);
     if (this.options.transcoderPath !== undefined) {
@@ -706,6 +765,8 @@ export class EngineRenderer {
         : RENDER_ANIM_MAX_INSTANCES * 16;
     const heroBoneBytes = this.heroSkinning.getBoneTexturesVramBytes();
     this.lastTrackedHeroBoneBytes = heroBoneBytes;
+    const vfxBytes = this.vfxSystem?.getVramBytes() ?? 0;
+    this.lastTrackedVfxVramBytes = vfxBytes;
     const clusteredBytes =
       (this.clusteredLighting?.getVramBytes() ?? 0) +
       (this.indirectCullerInstance?.getVramBytes() ?? 0);
@@ -723,6 +784,7 @@ export class EngineRenderer {
         instanceArenaBytes +
         animArenaBytes +
         heroBoneBytes +
+        vfxBytes +
         clusteredBytes +
         fixedMapsAndBuffersBytes,
     );
@@ -998,6 +1060,7 @@ export class EngineRenderer {
     this.lookAppliedExplicitly = true;
 
     const pendingLut = this.applyLookDevInternal(next, prev, false, patch);
+    this.vfxSystem?.setSoftDepthNode(this.postPipeline?.getOpaqueDepthTextureNode() ?? null);
     if (pendingLut) {
       void pendingLut.catch((err) => {
         this.recordLutError(err);
@@ -1144,6 +1207,7 @@ export class EngineRenderer {
       });
       needsWarmup = false; // setGtaoEnabled already warms up if changed
     }
+    this.vfxSystem?.setSoftDepthNode(this.postPipeline?.getOpaqueDepthTextureNode() ?? null);
     if (needsWarmup && this.initialized) {
       await this.warmupScenePipelinesAsync(true);
     }
@@ -1330,6 +1394,7 @@ export class EngineRenderer {
       }
 
       if (vramDirty) {
+        this.vfxSystem?.setSoftDepthNode(this.postPipeline.getOpaqueDepthTextureNode());
         this.updateResidentEngineVramTelemetry();
       }
 
@@ -1532,6 +1597,7 @@ export class EngineRenderer {
     if (!changed) {
       return;
     }
+    this.vfxSystem?.setSoftDepthNode(this.postPipeline.getOpaqueDepthTextureNode());
     this.updateResidentEngineVramTelemetry();
     await this.warmupScenePipelinesAsync(true);
   }
@@ -2712,6 +2778,10 @@ export class EngineRenderer {
 
     this.hud?.dispose();
     this.hud = null;
+
+    this.vfxSystem?.dispose();
+    this.vfxSystem = null;
+    this.lastTrackedVfxVramBytes = 0;
 
     this.staticArchitecture.dispose();
     this.staticWorld.dispose();

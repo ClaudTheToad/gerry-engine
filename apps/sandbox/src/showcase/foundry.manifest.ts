@@ -80,6 +80,8 @@ export const FOUNDRY_MANIFEST = {
   },
   commands: {
     setAttackTokens: cmd<number, number>(),
+    triggerVfxDemo: cmd<void, { readonly emitterId: number; readonly trailId: number }>(),
+    clearVfxDemo: cmd<void, boolean>(),
   },
   shapes: {
     barrel: shapes.box(0.36, 0.54, 0.36, {

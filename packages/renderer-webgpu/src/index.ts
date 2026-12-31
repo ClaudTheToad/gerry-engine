@@ -399,3 +399,74 @@ export type {
   VisualProofSpatialOracleFinding,
   VisualProofAudioSphereInput,
 } from './visual-proof-debug.js';
+
+export {
+  VFX_MAX_SOFTNESS,
+  VFX_PRESET_NAMES,
+  VFX_PRESET_TABLE,
+  createVfxPrng,
+  emitVfxBurstParticles,
+  packVfxBlendSoftFlip,
+  packVfxRgba8,
+  packVfxRotSpin,
+  resolveVfxBurstDefaults,
+  stepParticleCpuMath,
+  unpackVfxRgba8,
+  unpackVfxRotSpin,
+  unpackVfxSoftness,
+  type VfxBlendMode,
+  type VfxBurstOptions,
+  type VfxColorLike,
+  type VfxCpuStepScratch,
+  type VfxEmitterOptions,
+  type VfxGpuParticleConfig,
+  type VfxPresetName,
+  type VfxResolvedBurstParams,
+  type VfxSpawnWriteTarget,
+  type VfxStats,
+  type VfxSystemConfig,
+  type VfxTrailOptions,
+  type VfxVec3Like,
+} from './vfx-types.js';
+
+export {
+  VFX_ATLAS_FRAME_COUNT,
+  VFX_ATLAS_GRID_COLS,
+  VFX_ATLAS_GRID_ROWS,
+  VFX_ATLAS_SIZE,
+  VFX_ATLAS_TILE_SIZE,
+  computeFlipbookAtlasUv,
+  createBillboardCutoutGeometry,
+  createDummyDepthTexture,
+  createSoftDepthOpacityNode,
+  createVfxFlipbookAtlasTexture,
+  flipbookUvNode,
+  syncVfxSoftCameraUniforms,
+} from './vfx-atlas.js';
+
+export {
+  VFX_GPU_DEFAULT_CAPACITY,
+  VFX_GPU_DEFAULT_MAX_SPAWNS,
+  VFX_GPU_MAX_CAPACITY,
+  VfxParticlesGpu,
+  type VfxGpuDebugBuffers,
+  type VfxGpuDebugComputeNodes,
+  type VfxParticlesGpuOptions,
+} from './vfx-particles-gpu.js';
+
+export {
+  VFX_CPU_DEFAULT_CAPACITY,
+  VfxParticlesCpu,
+  type VfxCpuDebugGeometries,
+  type VfxParticlesCpuOptions,
+} from './vfx-particles-cpu.js';
+
+export {
+  VFX_RIBBON_DEFAULT_MAX_POINTS,
+  VFX_RIBBON_DEFAULT_MAX_TRAILS,
+  VfxRibbons,
+  computeRibbonSideVector,
+  type VfxRibbonsOptions,
+} from './vfx-ribbons.js';
+
+export { VfxSystem } from './vfx-system.js';
