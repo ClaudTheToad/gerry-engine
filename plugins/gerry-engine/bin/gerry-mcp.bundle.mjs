@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// gerry-plugin-source-sha256: 5f73663bf3c898d207979d193ece11d7725464b81ab1da4a7ca7ecaf7e7da4fb
+// gerry-plugin-source-sha256: 4b0b985b0d40016431971c17c8b098e5a2769fc552a62580a5c4b6a10fbad34e
 import { Readable, Writable } from "node:stream";
 import { ServerResponse, createServer } from "node:http";
 import { Http2ServerRequest, constants } from "node:http2";
@@ -28854,7 +28854,7 @@ function validateSceneDocument(scene, options = {}) {
 	}
 	if (scene.schema !== "gerry.scene/1") pushDiag("error", "GE_SCENE_SCHEMA", "/schema", `Unsupported scene schema '${String(scene.schema)}'. Expected 'gerry.scene/1'.`);
 	let effectiveDim = 3;
-	if (scene.dim === void 0) pushDiag("warn", "GE_SCENE_DIM_OMITTED", "/dim", "Scene omits optional 'dim'; defaulting to 3.", "Add `\"dim\": 3` (or `2`) explicitly for strict v0.5.0 compliance.");
+	if (scene.dim === void 0) pushDiag("warn", "GE_SCENE_DIM_OMITTED", "/dim", "Scene omits optional 'dim'; defaulting to 3.", "Add `\"dim\": 3` (or `2`) explicitly for strict v0.6.1 compliance.");
 	else if (scene.dim !== 2 && scene.dim !== 3) pushDiag("error", "GE_SCENE_DIM_INVALID", "/dim", `Invalid scene 'dim' (${String(scene.dim)}). Expected 2 or 3.`);
 	else effectiveDim = scene.dim;
 	const rootDir = resolveCanonicalPath$2(options.rootDir ?? process.cwd());
@@ -31816,9 +31816,15 @@ async function runDoctor(options = {}) {
 			if (!deps || typeof deps !== "object") continue;
 			for (const [depName, depRange] of Object.entries(deps)) {
 				if (!depName.startsWith("@gerry-engine/")) continue;
-				if (depRange !== lock.engine && depRange !== "workspace:*") mismatches.push(`${depName}: declared '${depRange}' != lock '${lock.engine}'`);
 				const installedPkg = resolve(projectRoot, "node_modules", depName, "package.json");
-				if (existsSync(installedPkg)) {
+				const hasInstalledPkg = existsSync(installedPkg);
+				if (typeof depRange === "string" && depRange.startsWith("file:")) {
+					const cleanRef = depRange.split("?")[0].split("#")[0];
+					const tarballMatches = !/\.(?:tgz|tar\.gz)$/i.test(cleanRef) || cleanRef.endsWith(`-${lock.engine}.tgz`) || cleanRef.endsWith(`-${lock.engine}.tar.gz`);
+					if (!hasInstalledPkg) mismatches.push(`${depName}: local file ref '${depRange}' is not installed`);
+					else if (!tarballMatches) mismatches.push(`${depName}: declared '${depRange}' != lock '${lock.engine}'`);
+				} else if (depRange !== lock.engine && depRange !== "workspace:*") mismatches.push(`${depName}: declared '${depRange}' != lock '${lock.engine}'`);
+				if (hasInstalledPkg) {
 					const installedVer = JSON.parse(readFileSync(installedPkg, "utf8")).version;
 					if (installedVer !== lock.engine) mismatches.push(`${depName}: installed '${installedVer}' != lock '${lock.engine}'`);
 				}
@@ -33766,7 +33772,7 @@ async function resolveHeadlessGameplayModule(entryAbsPath, cwd, deps = {}, rootD
 			};
 		}
 	}
-	throw new Error("Could not resolve '@gerry-engine/gameplay/headless' (`createHeadlessGame`). Ensure `@gerry-engine/gameplay` v0.5.0+ is installed or built in the workspace.");
+	throw new Error("Could not resolve '@gerry-engine/gameplay/headless' (`createHeadlessGame`). Ensure `@gerry-engine/gameplay` v0.6.1+ is installed or built in the workspace.");
 }
 async function importUserEntryModule(absEntryPath) {
 	try {
@@ -43150,7 +43156,7 @@ var init_register = __esmMin((async () => {
 function createMcpServerForContext(ctx) {
 	const server = new McpServer({
 		name: "gerry-engine",
-		version: "0.5.0"
+		version: "0.6.1"
 	}, {
 		capabilities: {
 			tools: {},
@@ -43414,7 +43420,7 @@ async function startMcpServer(argvOrOpts = [], deps = {}) {
 		version: false
 	};
 	if (parsedMeta.version) {
-		process.stdout.write("0.5.0\n");
+		process.stdout.write("0.6.1\n");
 		return 0;
 	}
 	if (parsedMeta.help) {

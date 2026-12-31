@@ -668,7 +668,7 @@ export function validateSceneDocument(scene, options = {}) {
       'GE_SCENE_DIM_OMITTED',
       '/dim',
       "Scene omits optional 'dim'; defaulting to 3.",
-      'Add `"dim": 3` (or `2`) explicitly for strict v0.5.0 compliance.',
+      'Add `"dim": 3` (or `2`) explicitly for strict v0.6.1 compliance.',
     );
   } else if (scene.dim !== 2 && scene.dim !== 3) {
     pushDiag(

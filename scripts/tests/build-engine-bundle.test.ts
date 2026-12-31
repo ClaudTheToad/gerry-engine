@@ -1,0 +1,474 @@
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  assertEntriesClean,
+  buildDeterministicTarGzBuffer,
+  buildDeterministicZipBuffer,
+  buildEngineBundles,
+  extractFilesFromTarGzBuffer,
+  parseArgs,
+  sha256Hex,
+  verifyBundleOutputs,
+} from '../build-engine-bundle.mjs';
+import {
+  configureProjectOffline,
+  createOfflineGame,
+  parseArgs as parseCreateGameArgs,
+  sanitizePackageName,
+  seedVerifiedWasmCache,
+} from '../sdk-bootstrap/create-game.mjs';
+import { installPluginFromSdk, verifySdkChecksums } from '../sdk-bootstrap/setup-offline.mjs';
+
+const REPO_ROOT = resolve(import.meta.dirname, '../..');
+const BUNDLE_SCRIPT = resolve(REPO_ROOT, 'scripts/build-engine-bundle.mjs');
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function listArchivePathsWithTar(archivePath: string): string[] {
+  const res = spawnSync('tar', ['-tf', archivePath], { encoding: 'utf8', shell: false });
+  expect(res.status, res.stderr).toBe(0);
+  return res.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim().replace(/^\.\//, ''))
+    .filter(Boolean)
+    .sort();
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+describe('scripts/build-engine-bundle.mjs deterministic archives & guards', () => {
+  it('parses CLI flags and rejects invalid arguments', () => {
+    expect(
+      parseArgs([
+        '--',
+        '--out-dir=custom-dist',
+        '--version',
+        '0.6.1',
+        '--tag=v0.6.1',
+        '--only',
+        'wasm,plugin',
+        '--json',
+      ]),
+    ).toMatchObject({
+      outDir: 'custom-dist',
+      version: '0.6.1',
+      tag: 'v0.6.1',
+      only: ['wasm', 'plugin'],
+      json: true,
+      check: false,
+    });
+
+    expect(() => parseArgs(['--unknown'])).toThrow(/Unknown argument/);
+    expect(() => parseArgs(['--only'])).toThrow(/Missing value/);
+  });
+
+  it('produces byte-for-byte deterministic ZIP and TAR.GZ archives and handles long PAX paths', () => {
+    const longUstarPath = `packages/some-really-long-subpackage-name/dist/nested/directory/module-entry-${'a'.repeat(40)}.js`;
+    const paxSingleSegPath = `deep/${'pax_name_'.repeat(12)}end.txt`;
+    const superLongPaxPath = `deep/${'segment_with_many_characters_'.repeat(9)}final_file_name_longer_than_100_bytes_${'x'.repeat(60)}.txt`;
+
+    const entriesA = [
+      { path: 'z-last.txt', data: Buffer.from('last-content\n') },
+      { path: 'bin/cli.mjs', data: Buffer.from('#!/usr/bin/env node\nconsole.log(1);\n') },
+      { path: longUstarPath, data: Buffer.from('export const ok = true;\n') },
+      { path: paxSingleSegPath, data: Buffer.from('pax-extract-ok\n') },
+      { path: superLongPaxPath, data: Buffer.from('pax-payload-ok\n') },
+    ];
+    const entriesB = [...entriesA].reverse();
+
+    const zip1 = buildDeterministicZipBuffer(entriesA);
+    const zip2 = buildDeterministicZipBuffer(entriesB);
+    expect(sha256Hex(zip1)).toBe(sha256Hex(zip2));
+
+    const tgz1 = buildDeterministicTarGzBuffer(entriesA);
+    const tgz2 = buildDeterministicTarGzBuffer(entriesB);
+    expect(sha256Hex(tgz1)).toBe(sha256Hex(tgz2));
+
+    const parsed = extractFilesFromTarGzBuffer(tgz1);
+    expect(parsed.map((f) => f.path)).toEqual([
+      'bin/cli.mjs',
+      paxSingleSegPath,
+      superLongPaxPath,
+      longUstarPath,
+      'z-last.txt',
+    ]);
+    expect(parsed.find((f) => f.path === 'bin/cli.mjs')?.mode).toBe(0o755);
+    expect(parsed.find((f) => f.path === 'z-last.txt')?.mode).toBe(0o644);
+    expect(parsed.find((f) => f.path === superLongPaxPath)?.data.toString('utf8')).toBe(
+      'pax-payload-ok\n',
+    );
+
+    // Real tar extraction check on both .tar.gz and .zip (staying within Windows NTFS 255-char component limit)
+    const tmp = makeTempDir('gerry-archive-rt-');
+    const paxExtractEntries = entriesA.filter((e) => e.path !== superLongPaxPath);
+    const tgzPath = join(tmp, 'test.tar.gz');
+    const zipPath = join(tmp, 'test.zip');
+    writeFileSync(tgzPath, buildDeterministicTarGzBuffer(paxExtractEntries));
+    writeFileSync(zipPath, buildDeterministicZipBuffer(paxExtractEntries));
+
+    const outTgz = join(tmp, 'out-tgz');
+    const outZip = join(tmp, 'out-zip');
+    mkdirSync(outTgz, { recursive: true });
+    mkdirSync(outZip, { recursive: true });
+    expect(spawnSync('tar', ['-xf', tgzPath, '-C', outTgz], { shell: false }).status).toBe(0);
+    expect(spawnSync('tar', ['-xf', zipPath, '-C', outZip], { shell: false }).status).toBe(0);
+    expect(readFileSync(join(outTgz, paxSingleSegPath), 'utf8')).toBe('pax-extract-ok\n');
+    expect(readFileSync(join(outZip, longUstarPath), 'utf8')).toBe('export const ok = true;\n');
+  });
+
+  it('rejects unallowlisted top-level entries, .git, target, node_modules, and secret leaks via assertEntriesClean', () => {
+    expect(() =>
+      assertEntriesClean([{ path: 'private-game/package.json', data: Buffer.from('{}') }], 'source', {
+        allowedTopLevelNames: new Set(['crates', 'packages', 'Cargo.toml']),
+      }),
+    ).toThrow(/Unallowlisted top-level entry/);
+
+    expect(() =>
+      assertEntriesClean([{ path: '.git/HEAD', data: Buffer.from('ref: refs/heads/main') }], 'source'),
+    ).toThrow(/\.git/);
+
+    expect(() =>
+      assertEntriesClean([{ path: 'target/release/lib.rlib', data: Buffer.from('x') }], 'source'),
+    ).toThrow(/target/);
+
+    expect(() =>
+      assertEntriesClean([{ path: 'node_modules/three/index.js', data: Buffer.from('x') }], 'source'),
+    ).toThrow(/node_modules/);
+
+    expect(() =>
+      assertEntriesClean([{ path: '.env.local', data: Buffer.from('SECRET=1') }], 'source'),
+    ).toThrow(/\.env/);
+
+    // Allowlisted plugin meshoptimizer path is permitted
+    expect(() =>
+      assertEntriesClean(
+        [
+          {
+            path: 'plugins/gerry-engine/node_modules/meshoptimizer/package.json',
+            data: Buffer.from('{}'),
+          },
+        ],
+        'source',
+        { allowNodeModulesPrefix: 'plugins/gerry-engine/node_modules/meshoptimizer/' },
+      ),
+    ).not.toThrow();
+  });
+});
+
+describe('scripts/build-engine-bundle.mjs archive generation & source exclusion', () => {
+  it('excludes unallowlisted root directories, non-engine workspace lines, node_modules, target, and .git in synthetic source archive', () => {
+    const fakeRepo = makeTempDir('gerry-source-repo-');
+    const outDir = makeTempDir('gerry-source-out-');
+
+    mkdirSync(join(fakeRepo, 'crates/gerry-abi/src'), { recursive: true });
+    mkdirSync(join(fakeRepo, 'packages/abi/src'), { recursive: true });
+    mkdirSync(join(fakeRepo, 'packages/abi/wasm'), { recursive: true });
+    mkdirSync(join(fakeRepo, 'plugins/gerry-engine/node_modules/meshoptimizer'), {
+      recursive: true,
+    });
+    mkdirSync(join(fakeRepo, 'private-game/src'), { recursive: true });
+    mkdirSync(join(fakeRepo, 'node_modules/three'), { recursive: true });
+    mkdirSync(join(fakeRepo, 'target/debug'), { recursive: true });
+    mkdirSync(join(fakeRepo, 'test-results'), { recursive: true });
+    mkdirSync(join(fakeRepo, 'playwright-report'), { recursive: true });
+    mkdirSync(join(fakeRepo, '.gerry'), { recursive: true });
+    mkdirSync(join(fakeRepo, '.git/objects'), { recursive: true });
+
+    writeFileSync(join(fakeRepo, 'Cargo.toml'), '[workspace.package]\nversion = "0.6.1"\n');
+    writeFileSync(join(fakeRepo, 'package.json'), '{"name":"gerry-engine-monorepo","version":"0.6.1"}\n');
+    writeFileSync(join(fakeRepo, 'LICENSE-CC-BY-4.0'), 'CC-BY-4.0\n');
+    writeFileSync(join(fakeRepo, 'THIRD_PARTY_NOTICES.md'), 'Notices\n');
+    writeFileSync(join(fakeRepo, 'pnpm-workspace.yaml'), 'packages:\n  - "packages/*"\n');
+    writeFileSync(join(fakeRepo, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
+    writeFileSync(join(fakeRepo, 'crates/gerry-abi/src/lib.rs'), 'pub const V: u32 = 1;\n');
+    writeFileSync(
+      join(fakeRepo, 'packages/abi/src/index.ts'),
+      'export const GERRY_ABI_VERSION = 0x00030000;\nexport const DSP_ABI_VERSION = 0x00030000;\n',
+    );
+    for (const wasmName of [
+      'gerry_sim_simd128.wasm',
+      'gerry_sim_relaxed.wasm',
+      'gerry_sim_2d_simd128.wasm',
+      'gerry_sim_2d_relaxed.wasm',
+      'gerry_audio_dsp.wasm',
+    ]) {
+      writeFileSync(join(fakeRepo, 'packages/abi/wasm', wasmName), Buffer.from([0, 97, 115, 109]));
+    }
+    writeFileSync(
+      join(fakeRepo, 'plugins/gerry-engine/node_modules/meshoptimizer/package.json'),
+      '{"name":"meshoptimizer","version":"1.3.0"}\n',
+    );
+
+    // Contamination files that MUST be excluded
+    writeFileSync(join(fakeRepo, 'private-game/package.json'), '{"name":"private-game"}\n');
+    writeFileSync(join(fakeRepo, 'private-game/src/main.ts'), 'export {};\n');
+    writeFileSync(join(fakeRepo, 'node_modules/three/three.js'), 'export {};\n');
+    writeFileSync(join(fakeRepo, 'target/debug/x.exe'), 'bin\n');
+    writeFileSync(join(fakeRepo, 'test-results/out.txt'), 'res\n');
+    writeFileSync(join(fakeRepo, 'playwright-report/index.html'), '<html/>\n');
+    writeFileSync(join(fakeRepo, '.gerry/state.json'), '{}\n');
+    writeFileSync(join(fakeRepo, '.git/HEAD'), 'ref: refs/heads/main\n');
+    writeFileSync(join(fakeRepo, '.env'), 'API_KEY=secret\n');
+
+    const res = buildEngineBundles({
+      repoRoot: fakeRepo,
+      outDir,
+      only: ['wasm', 'source'],
+    });
+    expect(res.ok).toBe(true);
+    expect(res.archives.map((a) => a.name).sort()).toEqual([
+      'gerry-engine-source-v0.6.1.tar.gz',
+      'gerry-engine-source-v0.6.1.zip',
+      'gerry-engine-wasm-v0.6.1.tar.gz',
+      'gerry-engine-wasm-v0.6.1.zip',
+    ]);
+
+    const sourceFiles = listArchivePathsWithTar(join(outDir, 'gerry-engine-source-v0.6.1.zip'));
+    expect(sourceFiles).toContain('crates/gerry-abi/src/lib.rs');
+    expect(sourceFiles).toContain('LICENSE-CC-BY-4.0');
+    expect(sourceFiles).toContain('plugins/gerry-engine/node_modules/meshoptimizer/package.json');
+    expect(sourceFiles.some((p) => p.startsWith('private-game/'))).toBe(false);
+    expect(sourceFiles.some((p) => p.startsWith('target/'))).toBe(false);
+    expect(sourceFiles.some((p) => p.startsWith('test-results/'))).toBe(false);
+    expect(sourceFiles.some((p) => p.startsWith('playwright-report/'))).toBe(false);
+    expect(sourceFiles.some((p) => p.startsWith('.gerry/'))).toBe(false);
+    expect(sourceFiles.some((p) => p.startsWith('.git/'))).toBe(false);
+    expect(sourceFiles.some((p) => p.startsWith('node_modules/'))).toBe(false);
+    expect(sourceFiles.some((p) => p.endsWith('.wasm'))).toBe(false);
+    expect(sourceFiles).not.toContain('.env');
+
+    expect(verifyBundleOutputs({ repoRoot: fakeRepo, outDir }).ok).toBe(true);
+
+    // Tampering an archive or leaving a demo showcase-web archive fails verifyBundleOutputs
+    writeFileSync(join(outDir, 'gerry-engine-wasm-v0.6.1.zip'), Buffer.from('corrupt'));
+    writeFileSync(join(outDir, 'gerry-engine-showcase-web-v0.6.1.zip'), Buffer.from('stale-demo'));
+    const failedVerify = verifyBundleOutputs({ repoRoot: fakeRepo, outDir });
+    expect(failedVerify.ok).toBe(false);
+    expect(failedVerify.errors.some((e) => e.includes('gerry-engine-wasm-v0.6.1.zip'))).toBe(true);
+    expect(failedVerify.errors.some((e) => e.includes('gerry-engine-showcase-web-v0.6.1.zip'))).toBe(true);
+  });
+
+  it('builds real wasm and plugin archives cleanly with deterministic checksums and rejects web target', () => {
+    expect(() =>
+      buildEngineBundles({
+        repoRoot: REPO_ROOT,
+        outDir: makeTempDir('gerry-reject-web-'),
+        only: ['web'],
+      }),
+    ).toThrow(/Unknown bundle target 'web'/);
+
+    const outDir1 = makeTempDir('gerry-real-bundle-1-');
+    const outDir2 = makeTempDir('gerry-real-bundle-2-');
+
+    const res1 = buildEngineBundles({
+      repoRoot: REPO_ROOT,
+      outDir: outDir1,
+      only: ['wasm', 'plugin'],
+    });
+    const res2 = buildEngineBundles({
+      repoRoot: REPO_ROOT,
+      outDir: outDir2,
+      only: ['wasm', 'plugin'],
+    });
+
+    expect(res1.ok).toBe(true);
+    expect(res1.archives.map((a) => a.name).sort()).toEqual([
+      'gerry-engine-plugin-v0.6.1.tar.gz',
+      'gerry-engine-plugin-v0.6.1.zip',
+      'gerry-engine-wasm-v0.6.1.tar.gz',
+      'gerry-engine-wasm-v0.6.1.zip',
+    ]);
+    expect(res1.archives.map((a) => a.sha256)).toEqual(res2.archives.map((a) => a.sha256));
+    expect(existsSync(join(outDir1, 'gerry-engine-showcase-web-v0.6.1.zip'))).toBe(false);
+
+    const checkProc = spawnSync(
+      process.execPath,
+      [BUNDLE_SCRIPT, '--check', '--out-dir', outDir1, '--json'],
+      { cwd: REPO_ROOT, encoding: 'utf8', shell: false },
+    );
+    expect(checkProc.status).toBe(0);
+    expect(JSON.parse(checkProc.stdout).ok).toBe(true);
+
+    const wasmEntries = listArchivePathsWithTar(join(outDir1, 'gerry-engine-wasm-v0.6.1.zip'));
+    expect(wasmEntries).toContain('gerry_sim_simd128.wasm');
+    expect(wasmEntries).toContain('release-manifest.json');
+    expect(wasmEntries).toContain('LICENSE-CC-BY-4.0');
+    expect(wasmEntries).toContain('SHA256SUMS.txt');
+
+    const pluginEntries = listArchivePathsWithTar(join(outDir1, 'gerry-engine-plugin-v0.6.1.zip'));
+    expect(pluginEntries).toContain('plugin.json');
+    expect(pluginEntries).toContain('bin/gerry-mcp.bundle.mjs');
+    expect(pluginEntries).toContain('node_modules/meshoptimizer/package.json');
+    expect(pluginEntries).toContain('LICENSE-CC-BY-4.0');
+    expect(pluginEntries).toContain('THIRD_PARTY_NOTICES.md');
+
+    const pluginTgzEntries = listArchivePathsWithTar(join(outDir1, 'gerry-engine-plugin-v0.6.1.tar.gz'));
+    expect(pluginTgzEntries).toEqual(pluginEntries);
+  }, 120_000);
+});
+
+describe('scripts/sdk-bootstrap create-game.mjs & setup-offline.mjs', () => {
+  it('parses CLI flags, configures offline pnpm/npm overrides, verifies checksums, and scaffolds 3D/2D games', () => {
+    expect(
+      parseCreateGameArgs(['--', 'my-game', '--mode=2d', '--pm', 'npm', '--no-install', '--no-git']),
+    ).toMatchObject({
+      projectDir: 'my-game',
+      mode: '2d',
+      pm: 'npm',
+      noInstall: true,
+      noGit: true,
+    });
+    expect(sanitizePackageName('Super Gerry! 3D')).toBe('super-gerry-3d');
+
+    const root = makeTempDir('gerry-sdk-sim-');
+    const sdkDir = join(root, 'sdk');
+    mkdirSync(join(sdkDir, 'wasm'), { recursive: true });
+    mkdirSync(join(sdkDir, 'npm'), { recursive: true });
+    mkdirSync(join(sdkDir, 'vendor/toolchain'), { recursive: true });
+    mkdirSync(join(sdkDir, 'plugin/gerry-engine'), { recursive: true });
+
+    cpSync(resolve(REPO_ROOT, 'packages/create-gerry-game/template'), join(sdkDir, 'template'), {
+      recursive: true,
+    });
+    cpSync(resolve(REPO_ROOT, 'packages/abi/wasm'), join(sdkDir, 'wasm'), { recursive: true });
+    const releaseManifest = JSON.parse(
+      readFileSync(resolve(REPO_ROOT, 'packages/cli/release-manifest.json'), 'utf8'),
+    );
+    releaseManifest.files = (releaseManifest.files ?? []).map(
+      (entry: { name: string; sha256?: string; bytes?: number }) => {
+        const wasmFile = join(sdkDir, 'wasm', entry.name);
+        if (!existsSync(wasmFile)) return entry;
+        const buf = readFileSync(wasmFile);
+        return {
+          ...entry,
+          sha256: createHash('sha256').update(buf).digest('hex'),
+          bytes: buf.byteLength,
+        };
+      },
+    );
+    writeFileSync(
+      join(sdkDir, 'wasm/release-manifest.json'),
+      `${JSON.stringify(releaseManifest, null, 2)}\n`,
+      'utf8',
+    );
+    writeFileSync(join(sdkDir, 'plugin/gerry-engine/plugin.json'), '{"name":"gerry-engine"}\n');
+
+    const sdkManifest = {
+      schemaVersion: 1,
+      engine: '0.6.1',
+      tag: 'v0.6.1',
+      npmPackages: [
+        { name: '@gerry-engine/abi', version: '0.6.1', path: 'npm/gerry-engine-abi-0.6.1.tgz' },
+        {
+          name: '@gerry-engine/gameplay',
+          version: '0.6.1',
+          path: 'npm/gerry-engine-gameplay-0.6.1.tgz',
+        },
+        { name: '@gerry-engine/cli', version: '0.6.1', path: 'npm/gerry-engine-cli-0.6.1.tgz' },
+      ],
+      vendorRuntime: [{ name: 'three', version: '0.188.0', path: 'vendor/three-0.188.0.tgz' }],
+      vendorToolchain: [
+        { name: 'vite', version: '8.4.6', path: 'vendor/toolchain/vite-8.4.6.tgz' },
+        {
+          name: 'meshoptimizer',
+          version: '1.1.1',
+          path: 'vendor/toolchain/meshoptimizer-1.1.1.tgz',
+        },
+      ],
+      vendorToolchainWin32X64: [],
+    };
+    const manifestStr = `${JSON.stringify(sdkManifest, null, 2)}\n`;
+    writeFileSync(join(sdkDir, 'bundle-manifest.json'), manifestStr);
+    const manifestSha = createHash('sha256').update(manifestStr).digest('hex');
+    writeFileSync(join(sdkDir, 'SHA256SUMS.txt'), `${manifestSha}  bundle-manifest.json\n`);
+
+    expect(verifySdkChecksums(sdkDir)).toMatchObject({ ok: true, checkedFiles: 1 });
+
+    // Tampering fails verifySdkChecksums
+    writeFileSync(join(sdkDir, 'bundle-manifest.json'), '{}\n');
+    expect(verifySdkChecksums(sdkDir).ok).toBe(false);
+    writeFileSync(join(sdkDir, 'bundle-manifest.json'), manifestStr);
+
+    // Scaffold 3D (pnpm) offline without install
+    const res3d = createOfflineGame({
+      sdkRoot: sdkDir,
+      cwd: root,
+      projectDir: 'app-3d',
+      mode: '3d',
+      pm: 'pnpm',
+      noInstall: true,
+      noGit: true,
+    });
+    expect(res3d.ok).toBe(true);
+    expect(res3d.wasmFiles).toContain('gerry_sim_simd128.wasm');
+    const levelScene3d = readFileSync(join(res3d.targetDir, 'assets/level.gscene.json'), 'utf8');
+    expect(levelScene3d).toContain('"preset": "golden-hour"');
+    expect(levelScene3d).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
+    const pkg3d = JSON.parse(readFileSync(join(res3d.targetDir, 'package.json'), 'utf8'));
+    expect(pkg3d.dependencies['@gerry-engine/gameplay']).toBe('0.6.1');
+    expect(pkg3d.devDependencies['@playwright/test']).toBeUndefined();
+    expect(pkg3d.pnpm.overrides['@gerry-engine/gameplay']).toContain('npm/gerry-engine-gameplay-0.6.1.tgz');
+    expect(pkg3d.pnpm.overrides.three).toContain('vendor/three-0.188.0.tgz');
+    expect(
+      existsSync(join(res3d.targetDir, 'node_modules/.cache/gerry-engine/wasm/0.6.1/gerry_sim_simd128.wasm')),
+    ).toBe(true);
+
+    // Scaffold 2D (npm) offline without install
+    const res2d = createOfflineGame({
+      sdkRoot: sdkDir,
+      cwd: root,
+      projectDir: 'app-2d',
+      mode: '2d',
+      pm: 'npm',
+      noInstall: true,
+      noGit: true,
+    });
+    expect(res2d.wasmFiles).toContain('gerry_sim_2d_simd128.wasm');
+    const levelScene2d = readFileSync(join(res2d.targetDir, 'assets/level.gscene.json'), 'utf8');
+    expect(levelScene2d).toContain('"preset": "studio-clean"');
+    const pkg2d = JSON.parse(readFileSync(join(res2d.targetDir, 'package.json'), 'utf8'));
+    expect(pkg2d.dependencies['@gerry-engine/gameplay']).toContain('npm/gerry-engine-gameplay-0.6.1.tgz');
+    expect(pkg2d.overrides['@gerry-engine/gameplay']).toBe('$@gerry-engine/gameplay');
+    expect(readFileSync(join(res2d.targetDir, 'src/game.ts'), 'utf8')).toContain('dim: 2');
+
+    // configureProjectOffline preserves relative option and plugin installer works
+    configureProjectOffline(res3d.targetDir, sdkDir, { pm: 'pnpm', relativePaths: true });
+    const pkgRel = JSON.parse(readFileSync(join(res3d.targetDir, 'package.json'), 'utf8'));
+    expect(pkgRel.pnpm.overrides.three).toBe('file:../sdk/vendor/three-0.188.0.tgz');
+
+    const pluginDest = join(root, 'installed-plugin');
+    expect(installPluginFromSdk(sdkDir, pluginDest)).toBe(pluginDest);
+    expect(existsSync(join(pluginDest, 'plugin.json'))).toBe(true);
+
+    // Wasm checksum verification rejects corruption
+    writeFileSync(join(sdkDir, 'wasm/gerry_sim_simd128.wasm'), Buffer.from('tampered'));
+    expect(() => seedVerifiedWasmCache(res3d.targetDir, sdkDir)).toThrow(/checksum mismatch/);
+  });
+
+  it('wires package.json build:bundle cleanly without breaking hygiene guards', () => {
+    const rootPkg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8'));
+    expect(rootPkg.scripts?.['build:bundle']).toBe('node scripts/build-engine-bundle.mjs');
+  });
+});

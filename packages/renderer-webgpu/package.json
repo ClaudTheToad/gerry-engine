@@ -1,8 +1,8 @@
 {
   "name": "@gerry-engine/renderer-webgpu",
-  "version": "0.5.0",
+  "version": "0.6.1",
   "description": "Gerry Engine dual-tier Three.js r188 WebGPU SSBO / WebGL 2 RGBA32F DataTexture renderer with TSL instancing, CSM shadows, HDR RenderPipeline, KTX2/GLB streaming, and zero-GC HUD.",
-  "license": "Apache-2.0 OR MIT",
+  "license": "CC-BY-4.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/ClaudTheToad/gerry-engine.git",
@@ -15,8 +15,7 @@
   "type": "module",
   "files": [
     "dist",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
+    "LICENSE-CC-BY-4.0",
     "THIRD_PARTY_NOTICES.md",
     "README.md"
   ],

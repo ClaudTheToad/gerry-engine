@@ -8,7 +8,7 @@
  * - Copies `basis_transcoder.wasm` into `packages/renderer-webgpu/dist/` and references it via
  *   `new URL('./basis_transcoder.wasm', import.meta.url).href` (NEVER base64-inlined).
  * - Generates `.d.ts` declarations via `tsc`.
- * - Optionally copies `LICENSE-MIT`, `LICENSE-APACHE`, `THIRD_PARTY_NOTICES.md` (`--copy-notices`).
+ * - Optionally copies `LICENSE-CC-BY-4.0`, `THIRD_PARTY_NOTICES.md` (`--copy-notices`).
  *
  * Usage:
  *   node scripts/build-packages.mjs [--sync-cooker-only] [--packages pkg1,pkg2] [--wasm-dir <dir>] [--all] [--copy-notices] [--no-minify] [--no-dts]
@@ -346,7 +346,10 @@ export function assertCleanDistOutput(distDir) {
 }
 
 export function copyNoticesToPackage(repoRoot, pkgDir) {
-  for (const docName of ['LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES.md']) {
+  for (const staleDoc of ['LICENSE-MIT', 'LICENSE-APACHE']) {
+    rmSync(resolve(pkgDir, staleDoc), { force: true });
+  }
+  for (const docName of ['LICENSE-CC-BY-4.0', 'THIRD_PARTY_NOTICES.md']) {
     const src = resolve(repoRoot, docName);
     const dst = resolve(pkgDir, docName);
     if (existsSync(src)) {

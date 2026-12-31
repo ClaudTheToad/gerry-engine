@@ -48,6 +48,7 @@ const SKIP_DIRS = new Set([
   'release-dist',
   'stage-wasm',
   'stage-sandbox',
+  'stage-template',
 ]);
 
 const SKIP_REL_DIRS = new Set(['playwright/.cache']);

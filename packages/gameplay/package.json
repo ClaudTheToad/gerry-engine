@@ -1,8 +1,8 @@
 {
   "name": "@gerry-engine/gameplay",
-  "version": "0.5.0",
+  "version": "0.6.1",
   "description": "High-level zero-GC TypeScript gameplay authoring SDK for Gerry Engine (defineGame, defineBehavior, world, audio, input, camera, ui, worker host).",
-  "license": "Apache-2.0 OR MIT",
+  "license": "CC-BY-4.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/ClaudTheToad/gerry-engine.git",
@@ -16,8 +16,7 @@
   "sideEffects": false,
   "files": [
     "dist",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
+    "LICENSE-CC-BY-4.0",
     "THIRD_PARTY_NOTICES.md",
     "llms.txt",
     "README.md"

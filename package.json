@@ -1,6 +1,6 @@
 {
   "name": "gerry-engine-monorepo",
-  "version": "0.5.0",
+  "version": "0.6.1",
   "description": "Gerry Engine — High-throughput 3D/2D WebGPU + Zero-Glue Rust/Wasm SIMD128 Game Engine for desktop, web, PWA, and mobile games.",
   "keywords": [
     "gerry-engine",
@@ -18,7 +18,7 @@
     "pwa",
     "html5-games"
   ],
-  "license": "Apache-2.0 OR MIT",
+  "license": "CC-BY-4.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.22.0",
@@ -48,6 +48,7 @@
     "test:e2e": "playwright test",
     "test:e2e:ci": "node scripts/run-env.mjs PLAYWRIGHT_USE_PREVIEW=1 -- pnpm exec playwright test --project=ci-software",
     "build:packages": "node scripts/build-packages.mjs",
+    "build:bundle": "node scripts/build-engine-bundle.mjs",
     "verify:packages": "node scripts/verify-packages.mjs",
     "bench:wasm": "node scripts/bench-sim-wasm.mjs",
     "configure:repo": "node scripts/configure-repo.mjs",

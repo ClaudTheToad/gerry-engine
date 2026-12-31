@@ -994,11 +994,25 @@ export async function runDoctor(options = {}) {
       if (!deps || typeof deps !== 'object') continue;
       for (const [depName, depRange] of Object.entries(deps)) {
         if (!depName.startsWith('@gerry-engine/')) continue;
-        if (depRange !== lock.engine && depRange !== 'workspace:*') {
+        const installedPkg = resolve(projectRoot, 'node_modules', depName, 'package.json');
+        const hasInstalledPkg = existsSync(installedPkg);
+        const isLocalFileDep = typeof depRange === 'string' && depRange.startsWith('file:');
+        if (isLocalFileDep) {
+          const cleanRef = depRange.split('?')[0].split('#')[0];
+          const isTarball = /\.(?:tgz|tar\.gz)$/i.test(cleanRef);
+          const tarballMatches =
+            !isTarball ||
+            cleanRef.endsWith(`-${lock.engine}.tgz`) ||
+            cleanRef.endsWith(`-${lock.engine}.tar.gz`);
+          if (!hasInstalledPkg) {
+            mismatches.push(`${depName}: local file ref '${depRange}' is not installed`);
+          } else if (!tarballMatches) {
+            mismatches.push(`${depName}: declared '${depRange}' != lock '${lock.engine}'`);
+          }
+        } else if (depRange !== lock.engine && depRange !== 'workspace:*') {
           mismatches.push(`${depName}: declared '${depRange}' != lock '${lock.engine}'`);
         }
-        const installedPkg = resolve(projectRoot, 'node_modules', depName, 'package.json');
-        if (existsSync(installedPkg)) {
+        if (hasInstalledPkg) {
           const installedVer = JSON.parse(readFileSync(installedPkg, 'utf8')).version;
           if (installedVer !== lock.engine) {
             mismatches.push(`${depName}: installed '${installedVer}' != lock '${lock.engine}'`);

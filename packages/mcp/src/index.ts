@@ -230,7 +230,7 @@ export async function startMcpServer(
     ? parseServerCliArgs(argvOrOpts as readonly string[], cwd)
     : { help: false, version: false };
   if (parsedMeta.version) {
-    process.stdout.write('0.5.0\n');
+    process.stdout.write('0.6.1\n');
     return 0;
   }
   if (parsedMeta.help) {

@@ -639,7 +639,7 @@ export async function resolveHeadlessGameplayModule(entryAbsPath, cwd, deps = {}
   }
 
   throw new Error(
-    "Could not resolve '@gerry-engine/gameplay/headless' (`createHeadlessGame`). Ensure `@gerry-engine/gameplay` v0.5.0+ is installed or built in the workspace.",
+    "Could not resolve '@gerry-engine/gameplay/headless' (`createHeadlessGame`). Ensure `@gerry-engine/gameplay` v0.6.1+ is installed or built in the workspace.",
   );
 }
 

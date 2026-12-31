@@ -588,6 +588,48 @@ describe('@gerry-engine/cli', () => {
     const docAfter = await runDoctor({ projectRoot, env: {}, nodeVersion: '24.15.0' });
     expect(docAfter.ok).toBe(true);
 
+    // Offline local file:...tgz tarball installs satisfy lock-parity when installed version matches
+    const filePkgDir = join(projectRoot, 'node_modules/@gerry-engine/gameplay');
+    mkdirSync(filePkgDir, { recursive: true });
+    writeFileSync(
+      join(filePkgDir, 'package.json'),
+      JSON.stringify({ name: '@gerry-engine/gameplay', version: '0.2.0' }),
+      'utf8',
+    );
+    const cliPkgDir = join(projectRoot, 'node_modules/@gerry-engine/cli');
+    mkdirSync(cliPkgDir, { recursive: true });
+    writeFileSync(
+      join(cliPkgDir, 'package.json'),
+      JSON.stringify({ name: '@gerry-engine/cli', version: '0.2.0' }),
+      'utf8',
+    );
+    const savedPkgJson = readFileSync(join(projectRoot, 'package.json'), 'utf8');
+    writeFileSync(
+      join(projectRoot, 'package.json'),
+      JSON.stringify({
+        name: 'my-game',
+        dependencies: { '@gerry-engine/gameplay': 'file:../sdk/npm/gerry-engine-gameplay-0.2.0.tgz' },
+        devDependencies: { '@gerry-engine/cli': 'file:../sdk/npm/gerry-engine-cli-0.2.0.tgz' },
+      }),
+      'utf8',
+    );
+    const docLocalFileOk = await runDoctor({ projectRoot, env: {}, nodeVersion: '24.15.0' });
+    expect(docLocalFileOk.ok).toBe(true);
+    expect(docLocalFileOk.checks.find((c) => c.name === 'lock-parity')?.status).toBe('pass');
+
+    writeFileSync(
+      join(projectRoot, 'package.json'),
+      JSON.stringify({
+        name: 'my-game',
+        dependencies: { '@gerry-engine/gameplay': 'file:../sdk/npm/gerry-engine-gameplay-0.1.0.tgz' },
+        devDependencies: { '@gerry-engine/cli': '0.2.0' },
+      }),
+      'utf8',
+    );
+    const docLocalFileBad = await runDoctor({ projectRoot, env: {}, nodeVersion: '24.15.0' });
+    expect(docLocalFileBad.checks.find((c) => c.name === 'lock-parity')?.status).toBe('fail');
+    writeFileSync(join(projectRoot, 'package.json'), savedPkgJson, 'utf8');
+
     // Role -> expected ABI mapping covers dim3, dim2, audio-dsp, and audio-dsp-lite
     expect(resolveExpectedAbiForRole('sim-2d-simd128', 0x00030000, 0x00030001)).toBe(0x00030000);
     expect(resolveExpectedAbiForRole('sim-2d-relaxed', 0x00030000, 0x00030001)).toBe(0x00030000);

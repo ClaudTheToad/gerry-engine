@@ -83,6 +83,7 @@ jobs:
       - name: Verify SHA256SUMS, release-manifest.json, and Sigstore OIDC attestation
         env:
           TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           (
@@ -95,9 +96,14 @@ jobs:
             BUNDLE_ARG=(--bundle release-dist/attestation.sigstore.json)
           fi
 
+          CRATE_VERSION="${VERSION%%-*}"
           for artifact in \
             ${WASM_FILES} \
             gerry_audio_dsp.lite.wasm \
+            "gerry-abi-${CRATE_VERSION}.crate" \
+            "gerry-audio-dsp-${CRATE_VERSION}.crate" \
+            "gerry-sim-${CRATE_VERSION}.crate" \
+            "gerry-engine-${CRATE_VERSION}.crate" \
             "gerry-engine-wasm-${TAG}.tar.gz" \
             "gerry-engine-sandbox-${TAG}.tar.gz" \
             "gerry-engine-template-${TAG}.tar.gz" \
@@ -151,10 +157,11 @@ jobs:
         if: ${{ needs.verify-assets.outputs.dry_run == 'true' }}
         run: |
           cargo package --locked -p gerry-abi
-          cargo package --locked --no-verify -p gerry-audio-dsp
-          cargo package --locked --no-verify -p gerry-sim
+          cargo package --locked --no-verify --exclude-lockfile -p gerry-audio-dsp
+          cargo package --locked --no-verify --exclude-lockfile -p gerry-sim
+          cargo package --locked --no-verify --exclude-lockfile -p gerry-engine
 
-      - name: Publish gerry-abi, then gerry-audio-dsp and gerry-sim to crates.io
+      - name: Publish gerry-abi, then gerry-audio-dsp, gerry-sim, and gerry-engine to crates.io
         if: ${{ needs.verify-assets.outputs.dry_run != 'true' }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates_auth.outputs.token }}
@@ -172,18 +179,28 @@ jobs:
             cargo publish --locked -p "${crate}"
           }
 
-          publish_if_missing gerry-abi
+          wait_for_crate_index() {
+            local crate="$1"
+            for _ in $(seq 1 24); do
+              if cargo info "${crate}@${VERSION}" >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 5
+            done
+            echo "Warning: ${crate}@${VERSION} not yet visible via cargo info; proceeding." >&2
+          }
 
-          # Wait for crates.io sparse index visibility before publishing dependent crates
-          for _ in $(seq 1 24); do
-            if cargo info "gerry-abi@${VERSION}" >/dev/null 2>&1; then
-              break
-            fi
-            sleep 5
-          done
+          publish_if_missing gerry-abi
+          wait_for_crate_index gerry-abi
 
           publish_if_missing gerry-audio-dsp
           publish_if_missing gerry-sim
+
+          # Wait for crates.io sparse index visibility before publishing facade crate
+          wait_for_crate_index gerry-audio-dsp
+          wait_for_crate_index gerry-sim
+
+          publish_if_missing gerry-engine
 
   publish-npm:
     name: Build Standard ESM & Publish npm Packages

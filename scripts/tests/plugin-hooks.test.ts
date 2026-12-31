@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -134,7 +135,7 @@ describe('plugins/gerry-engine manifest, rules, skills, agents & static check', 
     }
     expect(manifest.name).toBe('gerry-engine');
     expect(manifest.displayName).toBe('Gerry Engine');
-    expect(manifest.version).toBe('0.5.0');
+    expect(manifest.version).toBe('0.6.1');
     expect(manifest.logo).toBe('assets/logo.svg');
     expect(manifest.suggestedPrompts).toHaveLength(3);
 
@@ -756,7 +757,9 @@ export function info(): string { return SERVER_NAME; }
     expect(existsSync(join(installDir, 'docs/agent/api-cheatsheet.md'))).toBe(true);
     const reqFromInstalledCooker = createRequire(join(installDir, 'cooker/gltf/probe.mjs'));
     const resolvedMeshopt = reqFromInstalledCooker.resolve('meshoptimizer');
-    expect(dirname(resolvedMeshopt)).toBe(resolve(installDir, 'node_modules/meshoptimizer'));
+    expect(realpathSync(dirname(resolvedMeshopt))).toBe(
+      realpathSync(resolve(installDir, 'node_modules/meshoptimizer')),
+    );
 
     // Stale source detection in --check
     writeFileSync(

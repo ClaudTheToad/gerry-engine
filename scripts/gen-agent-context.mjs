@@ -232,6 +232,7 @@ export function generateApiCheatsheet(repoRoot) {
   const input = extractInterfaceMembers(ts, typesSf, typesText, 'Input');
   const camera = extractInterfaceMembers(ts, typesSf, typesText, 'Camera');
   const scene = extractInterfaceMembers(ts, typesSf, typesText, 'SceneFacade');
+  const vfx = extractInterfaceMembers(ts, typesSf, typesText, 'VfxFacade');
   const commands = extractInterfaceMembers(ts, typesSf, typesText, 'CommandsFacade');
   const ui = extractInterfaceMembers(ts, typesSf, typesText, 'UiFacade');
   const ai = extractInterfaceMembers(ts, typesSf, typesText, 'AiFacade');
@@ -255,7 +256,7 @@ export function generateApiCheatsheet(repoRoot) {
     [...info.fields.map((f) => f.name), ...[...info.subObjects.keys()]].sort().join(', ');
 
   const lines = [
-    '# Gerry Engine v0.5.0 API Cheatsheet',
+    '# Gerry Engine v0.6.1 API Cheatsheet',
     '',
     'Generated mechanically from `packages/gameplay/src/types.ts` and `packages/cli/src/index.mjs`. Do not edit by hand.',
     '',
@@ -299,10 +300,11 @@ export function generateApiCheatsheet(repoRoot) {
       ],
       120,
     ),
-    '// scene, commands, ui',
+    '// scene, vfx, commands, ui',
     ...compactMethodGroup(
       [
         ...scene.methods.map((m) => `scene.${m.sig}`),
+        ...vfx.methods.map((m) => `vfx.${m.sig}`),
         ...commands.methods.map((m) => `commands.${m.sig}`),
         ...ui.methods.map((m) => `ui.${m.sig}`),
         'ui.state[slotName]',

@@ -269,7 +269,7 @@ export async function downloadVerifiedFile({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxRetries = DEFAULT_MAX_RETRIES,
   fallbackMaxBytes = DEFAULT_FALLBACK_MAX_BYTES,
-  userAgent = 'gerry-cli/0.5.0',
+  userAgent = 'gerry-cli/0.6.1',
 }) {
   if (typeof fetchImpl !== 'function') {
     throw new WasmDownloadError('No fetch implementation available.');

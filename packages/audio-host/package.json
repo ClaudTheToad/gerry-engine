@@ -1,7 +1,7 @@
 {
   "name": "@gerry-engine/audio-host",
-  "version": "0.5.0",
-  "license": "Apache-2.0 OR MIT",
+  "version": "0.6.1",
+  "license": "CC-BY-4.0",
   "description": "Gerry Engine zero-GC AudioWorklet host, lock-free SAB SPSC & mobile-ready transferable pool transports, and chunked PCM bank uploader.",
   "repository": {
     "type": "git",
@@ -53,8 +53,7 @@
   },
   "files": [
     "dist",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
+    "LICENSE-CC-BY-4.0",
     "THIRD_PARTY_NOTICES.md",
     "README.md"
   ],

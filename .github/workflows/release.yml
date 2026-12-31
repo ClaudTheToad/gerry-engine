@@ -33,6 +33,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      crate_version: ${{ steps.meta.outputs.crate_version }}
       is_tag: ${{ steps.meta.outputs.is_tag }}
     steps:
       - name: Checkout repository
@@ -67,10 +68,16 @@ jobs:
             IS_TAG="false"
           fi
 
+          CRATE_VERSION=$(awk '/^\[workspace\.package\]/{in_ws=1;next}/^\[/{in_ws=0}in_ws && /^version[[:space:]]*=/{gsub(/"/,"",$3);print $3;exit}' Cargo.toml)
+          if [ -z "${CRATE_VERSION}" ]; then
+            echo "Could not resolve [workspace.package].version from Cargo.toml." >&2
+            exit 1
+          fi
+
           if [[ "${VERSION}" =~ ${SEMVER_RE} ]]; then
             TAG_BASE_VER="${VERSION#v}"
             TAG_BASE_VER="${TAG_BASE_VER%%-*}"
-            CARGO_VER=$(awk '/^\[workspace\.package\]/{in_ws=1;next}/^\[/{in_ws=0}in_ws && /^version[[:space:]]*=/{gsub(/"/,"",$3);print $3;exit}' Cargo.toml)
+            CARGO_VER="${CRATE_VERSION}"
 
             if [ "${TAG_BASE_VER}" != "${CARGO_VER}" ]; then
               echo "Version mismatch: tag base '${TAG_BASE_VER}' vs Cargo.toml '${CARGO_VER}'." >&2
@@ -108,6 +115,7 @@ jobs:
           fi
 
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "crate_version=${CRATE_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "is_tag=${IS_TAG}" >> "${GITHUB_OUTPUT}"
 
       - name: Install Rust stable toolchain (wasm32, rustfmt, clippy)
@@ -207,9 +215,10 @@ jobs:
             test -f "apps/sandbox/dist/wasm/${wasm}"
           done
 
-      - name: Package deterministic release artifacts, release-manifest.json, template tarball, and SHA-256 checksums
+      - name: Package deterministic release artifacts, crates, release-manifest.json, template tarball, and SHA-256 checksums
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          CRATE_VERSION: ${{ steps.meta.outputs.crate_version }}
         run: |
           set -euo pipefail
           rm -rf release-dist stage-wasm stage-sandbox stage-template
@@ -221,12 +230,12 @@ jobs:
           done
           cp "packages/abi/wasm/gerry_audio_dsp.lite.wasm" release-dist/
           cp "packages/abi/wasm/gerry_audio_dsp.lite.wasm" stage-wasm/
-          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md stage-wasm/
+          cp LICENSE-CC-BY-4.0 THIRD_PARTY_NOTICES.md stage-wasm/
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -I 'gzip -n' -cf "release-dist/gerry-engine-wasm-${VERSION}.tar.gz" -C stage-wasm .
 
           cp -R apps/sandbox/dist/. stage-sandbox/
-          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md stage-sandbox/
+          cp LICENSE-CC-BY-4.0 THIRD_PARTY_NOTICES.md stage-sandbox/
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -I 'gzip -n' -cf "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz" -C stage-sandbox .
           SANDBOX_TAR_ENTRIES="$(tar -tzf "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz")"
@@ -242,9 +251,14 @@ jobs:
           done
 
           cp -R packages/create-gerry-game/template/. stage-template/
-          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md stage-template/
+          cp LICENSE-CC-BY-4.0 THIRD_PARTY_NOTICES.md stage-template/
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -I 'gzip -n' -cf "release-dist/gerry-engine-template-${VERSION}.tar.gz" -C stage-template .
+
+          for crate in gerry-abi gerry-audio-dsp gerry-sim gerry-engine; do
+            cargo package --locked --no-verify --exclude-lockfile -p "${crate}"
+            cp "target/package/${crate}-${CRATE_VERSION}.crate" release-dist/
+          done
 
           MANIFEST_VERSION="${VERSION#v}"
           MANIFEST_VERSION="${MANIFEST_VERSION%%-*}"
@@ -274,6 +288,10 @@ jobs:
             sha256sum \
               ${WASM_FILES} \
               gerry_audio_dsp.lite.wasm \
+              "gerry-abi-${CRATE_VERSION}.crate" \
+              "gerry-audio-dsp-${CRATE_VERSION}.crate" \
+              "gerry-sim-${CRATE_VERSION}.crate" \
+              "gerry-engine-${CRATE_VERSION}.crate" \
               "gerry-engine-wasm-${VERSION}.tar.gz" \
               "gerry-engine-sandbox-${VERSION}.tar.gz" \
               "gerry-engine-template-${VERSION}.tar.gz" \
@@ -336,6 +354,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.build.outputs.version }}
+          CRATE_VERSION: ${{ needs.build.outputs.crate_version }}
         run: |
           set -euo pipefail
           EXTRA_FLAGS=(--draft)
@@ -368,6 +387,10 @@ jobs:
           done
           ASSET_PATHS+=(
             "release-dist/gerry_audio_dsp.lite.wasm"
+            "release-dist/gerry-abi-${CRATE_VERSION}.crate"
+            "release-dist/gerry-audio-dsp-${CRATE_VERSION}.crate"
+            "release-dist/gerry-sim-${CRATE_VERSION}.crate"
+            "release-dist/gerry-engine-${CRATE_VERSION}.crate"
             "release-dist/gerry-engine-wasm-${VERSION}.tar.gz"
             "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz"
             "release-dist/gerry-engine-template-${VERSION}.tar.gz"
