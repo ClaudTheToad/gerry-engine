@@ -20,6 +20,7 @@ import type * as THREE from 'three';
 import {
   type DisposableHandle,
   parseColorHex,
+  pickSurfaceAndFxMaterialFields,
   resolveAssetUrl,
   uploadManifestSounds,
   uploadSoundManifestEntries,
@@ -260,9 +261,7 @@ export async function resolvePbrMaterialSpec(
     ormMap,
     emissiveMap,
     normalScale: spec.normalScale,
-    ...(spec.materialPreset !== undefined ? { materialPreset: spec.materialPreset } : {}),
-    ...(spec.antiTiling !== undefined ? { antiTiling: spec.antiTiling } : {}),
-    ...(spec.specularAa !== undefined ? { specularAa: spec.specularAa } : {}),
+    ...pickSurfaceAndFxMaterialFields(spec),
     unlit: spec.unlit,
     castShadow: spec.castShadow,
     receiveShadow: spec.receiveShadow,
@@ -495,15 +494,7 @@ export function bakeNormalizedCohortMesh(
     ormMap:
       (srcMat as { roughnessMap?: THREE.Texture | null } | undefined)?.roughnessMap ??
       null,
-    ...(materialOverride?.materialPreset !== undefined
-      ? { materialPreset: materialOverride.materialPreset }
-      : {}),
-    ...(materialOverride?.antiTiling !== undefined
-      ? { antiTiling: materialOverride.antiTiling }
-      : {}),
-    ...(materialOverride?.specularAa !== undefined
-      ? { specularAa: materialOverride.specularAa }
-      : {}),
+    ...pickSurfaceAndFxMaterialFields(materialOverride),
     unlit: materialOverride?.unlit,
     castShadow: materialOverride?.castShadow ?? true,
     receiveShadow: materialOverride?.receiveShadow ?? true,
@@ -1040,8 +1031,7 @@ export async function registerSceneVatArchetype(
   if (emissiveTex) disposables?.push(emissiveTex);
 
   const vatMaterialPreset = spec.material?.materialPreset ?? spec.materialPreset;
-  const vatAntiTiling = spec.material?.antiTiling ?? spec.antiTiling;
-  const vatSpecularAa = spec.material?.specularAa ?? spec.specularAa;
+  const surfaceAndFxFields = pickSurfaceAndFxMaterialFields(spec.material, spec);
 
   const matSpec: PbrMaterialSpec = {
     name: `Vat_${meshId}`,
@@ -1061,9 +1051,7 @@ export async function registerSceneVatArchetype(
     ...(spec.material?.normalScale !== undefined
       ? { normalScale: spec.material.normalScale }
       : {}),
-    ...(vatMaterialPreset !== undefined ? { materialPreset: vatMaterialPreset } : {}),
-    ...(vatAntiTiling !== undefined ? { antiTiling: vatAntiTiling } : {}),
-    ...(vatSpecularAa !== undefined ? { specularAa: vatSpecularAa } : {}),
+    ...surfaceAndFxFields,
     ...(spec.material?.unlit !== undefined ? { unlit: spec.material.unlit } : {}),
     castShadow: spec.material?.castShadow ?? true,
     receiveShadow: spec.material?.receiveShadow ?? true,

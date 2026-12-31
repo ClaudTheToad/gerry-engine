@@ -19,6 +19,24 @@ export type LookToneMapping = 'agx' | 'aces' | 'neutral';
 
 export type LookFogMode = 'none' | 'linear' | 'exp2' | 'height';
 
+export type LookAaMode = 'smaa' | 'fxaa' | 'none';
+
+export type LookBloomMode = 'dual' | 'legacy';
+
+export interface LookSsaoPatch {
+  readonly enabled?: boolean;
+  readonly radius?: number;
+  readonly intensity?: number;
+  readonly bias?: number;
+}
+
+export interface LookContactShadowsPatch {
+  readonly enabled?: boolean;
+  readonly maxDistance?: number;
+  readonly thickness?: number;
+  readonly intensity?: number;
+}
+
 export type LookColorInput = string | number | readonly [number, number, number];
 
 export type LookVec3 = readonly [number, number, number];
@@ -70,6 +88,7 @@ export interface LookFogConfig {
 
 export interface LookBloomConfig {
   readonly enabled: boolean;
+  readonly mode?: LookBloomMode;
   readonly strength: number;
   readonly radius: number;
   readonly threshold: number;
@@ -98,9 +117,12 @@ export interface LookPostConfig {
   readonly toneMapping: LookToneMapping;
   readonly exposure: number;
   readonly whiteBalance: LookVec3;
+  readonly aaMode?: LookAaMode;
   readonly bloom: LookBloomConfig;
   readonly grade: LookGradeConfig;
   readonly gtao: LookGtaoConfig;
+  readonly ssao?: LookSsaoPatch;
+  readonly contactShadows?: LookContactShadowsPatch;
 }
 
 export interface LookDevConfig {
@@ -160,6 +182,7 @@ export interface LookFogPatch {
 
 export interface LookBloomPatch {
   readonly enabled?: boolean;
+  readonly mode?: LookBloomMode;
   readonly strength?: number;
   readonly radius?: number;
   readonly threshold?: number;
@@ -188,9 +211,12 @@ export interface LookPostPatch {
   readonly toneMapping?: LookToneMapping;
   readonly exposure?: number;
   readonly whiteBalance?: LookVec3;
+  readonly aaMode?: LookAaMode;
   readonly bloom?: LookBloomPatch;
   readonly grade?: LookGradePatch;
   readonly gtao?: LookGtaoPatch;
+  readonly ssao?: LookSsaoPatch;
+  readonly contactShadows?: LookContactShadowsPatch;
 }
 
 export interface LookDevPatch {
@@ -257,6 +283,14 @@ function isLookToneMapping(value: unknown): value is LookToneMapping {
 
 function isLookFogMode(value: unknown): value is LookFogMode {
   return value === 'none' || value === 'linear' || value === 'exp2' || value === 'height';
+}
+
+function isLookAaMode(value: unknown): value is LookAaMode {
+  return value === 'smaa' || value === 'fxaa' || value === 'none';
+}
+
+function isLookBloomMode(value: unknown): value is LookBloomMode {
+  return value === 'dual' || value === 'legacy';
 }
 
 export function isLookPresetName(value: unknown): value is LookPresetName {
@@ -375,6 +409,8 @@ function deepFreezeConfig(cfg: LookDevConfig): LookDevConfig {
   Object.freeze(cfg.post.grade.power);
   Object.freeze(cfg.post.grade);
   Object.freeze(cfg.post.gtao);
+  if (cfg.post.ssao) Object.freeze(cfg.post.ssao);
+  if (cfg.post.contactShadows) Object.freeze(cfg.post.contactShadows);
   Object.freeze(cfg.post);
   return Object.freeze(cfg);
 }
@@ -815,6 +851,41 @@ function sanitizeConfig(cfg: LookDevConfig): LookDevConfig {
   return mergePatchOntoBase(cfg, cfg, true);
 }
 
+function mergeOptionalFields<T extends object>(
+  patch: T | undefined,
+  seed: T | undefined,
+  bounds: Readonly<Record<string, readonly [number, number, number]>>,
+): T | undefined {
+  const p = patch && typeof patch === 'object' ? (patch as Record<string, unknown>) : undefined;
+  const s = seed && typeof seed === 'object' ? (seed as Record<string, unknown>) : undefined;
+  if (!p && !s) return undefined;
+  const out: Record<string, unknown> = {};
+  const enabled = typeof p?.enabled === 'boolean' ? p.enabled : typeof s?.enabled === 'boolean' ? s.enabled : undefined;
+  if (enabled !== undefined) out.enabled = enabled;
+  for (const [k, [min, max, def]] of Object.entries(bounds)) {
+    const hasP = Boolean(p && k in p && p[k] !== undefined);
+    const hasS = Boolean(s && k in s && s[k] !== undefined);
+    if (hasP) {
+      out[k] = clampRange(p![k], min, max, hasS ? finiteOr(s![k], def) : def);
+    } else if (hasS) {
+      out[k] = clampRange(s![k], min, max, def);
+    }
+  }
+  return Object.keys(out).length > 0 ? (out as T) : undefined;
+}
+
+const SSAO_BOUNDS = {
+  radius: [0.05, 5, 0.5],
+  intensity: [0, 4, 1],
+  bias: [0, 1, 0.025],
+} as const;
+
+const CONTACT_SHADOW_BOUNDS = {
+  maxDistance: [0.02, 5, 0.32],
+  thickness: [0.002, 1, 0.035],
+  intensity: [0, 4, 1],
+} as const;
+
 function mergePatchOntoBase(
   patch: LookDevPatch | null | undefined,
   seed: LookDevConfig,
@@ -849,6 +920,22 @@ function mergePatchOntoBase(
   const toneMapping: LookToneMapping = isLookToneMapping(toneCandidate)
     ? toneCandidate
     : seed.post.toneMapping;
+  const aaMode: LookAaMode | undefined = isLookAaMode(postPatch?.aaMode)
+    ? postPatch.aaMode
+    : isLookAaMode(seed.post.aaMode)
+      ? seed.post.aaMode
+      : undefined;
+  const bloomMode: LookBloomMode | undefined = isLookBloomMode(bloomPatch?.mode)
+    ? bloomPatch.mode
+    : isLookBloomMode(seed.post.bloom.mode)
+      ? seed.post.bloom.mode
+      : undefined;
+  const ssao = mergeOptionalFields<LookSsaoPatch>(postPatch?.ssao, seed.post.ssao, SSAO_BOUNDS);
+  const contactShadows = mergeOptionalFields<LookContactShadowsPatch>(
+    postPatch?.contactShadows,
+    seed.post.contactShadows,
+    CONTACT_SHADOW_BOUNDS,
+  );
 
   let backgroundColor: string | undefined = seed.ibl.backgroundColor
     ? normalizeLookColorHex(seed.ibl.backgroundColor)
@@ -937,8 +1024,10 @@ function mergePatchOntoBase(
       toneMapping,
       exposure: clampRange(postPatch?.exposure, 0.05, 10, seed.post.exposure),
       whiteBalance: clampVec3(postPatch?.whiteBalance, 0.1, 4, seed.post.whiteBalance),
+      ...(aaMode !== undefined ? { aaMode } : {}),
       bloom: {
         enabled: boolOr(bloomPatch?.enabled, seed.post.bloom.enabled),
+        ...(bloomMode !== undefined ? { mode: bloomMode } : {}),
         strength: clampRange(bloomPatch?.strength, 0, 4, seed.post.bloom.strength),
         radius: clampRange(bloomPatch?.radius, 0, 1, seed.post.bloom.radius),
         threshold: clampRange(bloomPatch?.threshold, 0, 10, seed.post.bloom.threshold),
@@ -965,6 +1054,8 @@ function mergePatchOntoBase(
         thickness: clampRange(gtaoPatch?.thickness, 0.01, 10, seed.post.gtao.thickness),
         scale: clampRange(gtaoPatch?.scale, 0, 4, seed.post.gtao.scale),
       },
+      ...(ssao !== undefined ? { ssao } : {}),
+      ...(contactShadows !== undefined ? { contactShadows } : {}),
     },
   };
 
@@ -1046,8 +1137,10 @@ export function serializeLookDevToGSceneEnvironment(
       toneMapping: c.post.toneMapping,
       exposure: c.post.exposure,
       whiteBalance: [c.post.whiteBalance[0], c.post.whiteBalance[1], c.post.whiteBalance[2]],
+      ...(c.post.aaMode !== undefined ? { aaMode: c.post.aaMode } : {}),
       bloom: {
         enabled: c.post.bloom.enabled,
+        ...(c.post.bloom.mode !== undefined ? { mode: c.post.bloom.mode } : {}),
         strength: c.post.bloom.strength,
         radius: c.post.bloom.radius,
         threshold: c.post.bloom.threshold,
@@ -1081,6 +1174,10 @@ export function serializeLookDevToGSceneEnvironment(
         thickness: c.post.gtao.thickness,
         scale: c.post.gtao.scale,
       },
+      ...(c.post.ssao !== undefined ? { ssao: { ...c.post.ssao } } : {}),
+      ...(c.post.contactShadows !== undefined
+        ? { contactShadows: { ...c.post.contactShadows } }
+        : {}),
     },
   };
 }

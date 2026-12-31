@@ -25,7 +25,11 @@ import type {
   WorkerManifestActionMeta,
   WorkerManifestMeta,
 } from '@gerry-engine/runtime';
-import { type DisposableHandle, uploadManifestSounds } from './asset-utils';
+import {
+  type DisposableHandle,
+  pickSurfaceAndFxMaterialFields,
+  uploadManifestSounds,
+} from './asset-utils';
 import { GameplayAi } from './ai';
 import { GameplayAudio } from './audio';
 import { GameplayCamera } from './camera';
@@ -237,15 +241,7 @@ function registerSimpleCohortMaterials(
             ? spec.material.emissive
             : undefined,
         emissiveIntensity: spec.material.emissiveIntensity,
-        ...(spec.material.materialPreset !== undefined
-          ? { materialPreset: spec.material.materialPreset }
-          : {}),
-        ...(spec.material.antiTiling !== undefined
-          ? { antiTiling: spec.material.antiTiling }
-          : {}),
-        ...(spec.material.specularAa !== undefined
-          ? { specularAa: spec.material.specularAa }
-          : {}),
+        ...pickSurfaceAndFxMaterialFields(spec.material),
         unlit: spec.material.unlit,
         castShadow: spec.material.castShadow,
         receiveShadow: spec.material.receiveShadow,

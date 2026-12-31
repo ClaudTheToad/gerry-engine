@@ -1,10 +1,41 @@
 import type { EngineAudioUploadRequest, EngineGameHostContext } from '@gerry-engine/runtime';
 import type { ResolvedManifestTables } from './manifest';
 import type { SceneBundleAssetResolver } from './scene-bundle';
-import type { GameManifest, SoundSource } from './types';
+import type { GameManifest, ShapeMaterialSpec, SoundSource } from './types';
 
 export interface DisposableHandle {
   dispose?(): void;
+}
+
+const SURFACE_AND_FX_KEYS = [
+  'materialPreset',
+  'antiTiling',
+  'specularAa',
+  'diffuseRoughness',
+  'microDetail',
+  'microDetailScale',
+  'microDetailStrength',
+  'curvatureWear',
+  'curvatureWearStrength',
+  'cavityAoStrength',
+  'macroBreakup',
+  'fxMode',
+  'dissolveScale',
+] as const;
+
+export function pickSurfaceAndFxMaterialFields(
+  primary?: Partial<ShapeMaterialSpec>,
+  fallback?: Partial<ShapeMaterialSpec>,
+): Partial<ShapeMaterialSpec> {
+  const out: Record<string, unknown> = {};
+  for (let i = 0; i < SURFACE_AND_FX_KEYS.length; i++) {
+    const key = SURFACE_AND_FX_KEYS[i]!;
+    const val = primary?.[key] !== undefined ? primary[key] : fallback?.[key];
+    if (val !== undefined) {
+      out[key] = val;
+    }
+  }
+  return out as Partial<ShapeMaterialSpec>;
 }
 
 export function resolveAssetUrl(rawUrl: string, baseUrl?: string): string {

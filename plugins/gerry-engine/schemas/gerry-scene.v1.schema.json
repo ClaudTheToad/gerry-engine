@@ -263,6 +263,12 @@
         "enabled": {
           "type": "boolean"
         },
+        "mode": {
+          "enum": [
+            "dual",
+            "legacy"
+          ]
+        },
         "radius": {
           "type": "number"
         },
@@ -273,6 +279,24 @@
           "type": "number"
         },
         "threshold": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookContactShadowsPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "maxDistance": {
+          "type": "number"
+        },
+        "thickness": {
           "type": "number"
         }
       },
@@ -431,8 +455,18 @@
     "LookPostPatch": {
       "additionalProperties": false,
       "properties": {
+        "aaMode": {
+          "enum": [
+            "none",
+            "smaa",
+            "fxaa"
+          ]
+        },
         "bloom": {
           "$ref": "#/$defs/LookBloomPatch"
+        },
+        "contactShadows": {
+          "$ref": "#/$defs/LookContactShadowsPatch"
         },
         "exposure": {
           "type": "number"
@@ -442,6 +476,9 @@
         },
         "gtao": {
           "$ref": "#/$defs/LookGtaoPatch"
+        },
+        "ssao": {
+          "$ref": "#/$defs/LookSsaoPatch"
         },
         "toneMapping": {
           "enum": [
@@ -487,6 +524,24 @@
           "type": "number"
         },
         "sunElevationDeg": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookSsaoPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "bias": {
+          "type": "number"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "radius": {
           "type": "number"
         }
       },
@@ -1539,12 +1594,24 @@
         "castShadow": {
           "type": "boolean"
         },
+        "cavityAoStrength": {
+          "type": "number"
+        },
         "collision": {
           "enum": [
             "solid",
             "visual-only",
             "none"
           ]
+        },
+        "curvatureWear": {
+          "type": "boolean"
+        },
+        "curvatureWearStrength": {
+          "type": "number"
+        },
+        "diffuseRoughness": {
+          "type": "number"
         },
         "dynamicNodes": {
           "items": {
@@ -1579,6 +1646,9 @@
           },
           "type": "array"
         },
+        "macroBreakup": {
+          "type": "boolean"
+        },
         "materialOverrides": {
           "additionalProperties": {
             "additionalProperties": false,
@@ -1592,6 +1662,9 @@
                   "hex"
                 ]
               },
+              "cavityAoStrength": {
+                "type": "number"
+              },
               "color": {
                 "anyOf": [
                   {
@@ -1602,11 +1675,23 @@
                   }
                 ]
               },
+              "curvatureWear": {
+                "type": "boolean"
+              },
+              "curvatureWearStrength": {
+                "type": "number"
+              },
               "depthTest": {
                 "type": "boolean"
               },
               "depthWrite": {
                 "type": "boolean"
+              },
+              "diffuseRoughness": {
+                "type": "number"
+              },
+              "dissolveScale": {
+                "type": "number"
               },
               "emissive": {
                 "anyOf": [
@@ -1621,6 +1706,17 @@
               "emissiveIntensity": {
                 "type": "number"
               },
+              "fxMode": {
+                "enum": [
+                  "hit-flash",
+                  "dissolve",
+                  "damage-scorch",
+                  "emissive-pulse"
+                ]
+              },
+              "macroBreakup": {
+                "type": "boolean"
+              },
               "materialPreset": {
                 "enum": [
                   "concrete",
@@ -1628,10 +1724,22 @@
                   "brushed-metal",
                   "industrial-grate",
                   "painted-steel",
-                  "matte-ceramic"
+                  "matte-ceramic",
+                  "terracotta",
+                  "anodized-metal",
+                  "weathered-concrete"
                 ]
               },
               "metalness": {
+                "type": "number"
+              },
+              "microDetail": {
+                "type": "boolean"
+              },
+              "microDetailScale": {
+                "type": "number"
+              },
+              "microDetailStrength": {
                 "type": "number"
               },
               "opacity": {
@@ -1670,8 +1778,20 @@
             "brushed-metal",
             "industrial-grate",
             "painted-steel",
-            "matte-ceramic"
+            "matte-ceramic",
+            "terracotta",
+            "anodized-metal",
+            "weathered-concrete"
           ]
+        },
+        "microDetail": {
+          "type": "boolean"
+        },
+        "microDetailScale": {
+          "type": "number"
+        },
+        "microDetailStrength": {
+          "type": "number"
         },
         "receiveShadow": {
           "type": "boolean"
@@ -1700,8 +1820,34 @@
             "hex"
           ]
         },
+        "cavityAoStrength": {
+          "type": "number"
+        },
+        "curvatureWear": {
+          "type": "boolean"
+        },
+        "curvatureWearStrength": {
+          "type": "number"
+        },
+        "diffuseRoughness": {
+          "type": "number"
+        },
+        "dissolveScale": {
+          "type": "number"
+        },
         "emissiveUrl": {
           "type": "string"
+        },
+        "fxMode": {
+          "enum": [
+            "hit-flash",
+            "dissolve",
+            "damage-scorch",
+            "emissive-pulse"
+          ]
+        },
+        "macroBreakup": {
+          "type": "boolean"
         },
         "material": {
           "$ref": "#/$defs/ShapeMaterialSpec"
@@ -1716,7 +1862,10 @@
             "brushed-metal",
             "industrial-grate",
             "painted-steel",
-            "matte-ceramic"
+            "matte-ceramic",
+            "terracotta",
+            "anodized-metal",
+            "weathered-concrete"
           ]
         },
         "meshId": {
@@ -1724,6 +1873,15 @@
         },
         "meshUrl": {
           "type": "string"
+        },
+        "microDetail": {
+          "type": "boolean"
+        },
+        "microDetailScale": {
+          "type": "number"
+        },
+        "microDetailStrength": {
+          "type": "number"
         },
         "normalUrl": {
           "type": "string"
@@ -1796,6 +1954,9 @@
         "castShadow": {
           "type": "boolean"
         },
+        "cavityAoStrength": {
+          "type": "number"
+        },
         "color": {
           "anyOf": [
             {
@@ -1805,6 +1966,18 @@
               "type": "number"
             }
           ]
+        },
+        "curvatureWear": {
+          "type": "boolean"
+        },
+        "curvatureWearStrength": {
+          "type": "number"
+        },
+        "diffuseRoughness": {
+          "type": "number"
+        },
+        "dissolveScale": {
+          "type": "number"
         },
         "emissive": {
           "anyOf": [
@@ -1822,6 +1995,17 @@
         "emissiveMapUrl": {
           "type": "string"
         },
+        "fxMode": {
+          "enum": [
+            "hit-flash",
+            "dissolve",
+            "damage-scorch",
+            "emissive-pulse"
+          ]
+        },
+        "macroBreakup": {
+          "type": "boolean"
+        },
         "materialPreset": {
           "enum": [
             "concrete",
@@ -1829,10 +2013,22 @@
             "brushed-metal",
             "industrial-grate",
             "painted-steel",
-            "matte-ceramic"
+            "matte-ceramic",
+            "terracotta",
+            "anodized-metal",
+            "weathered-concrete"
           ]
         },
         "metalness": {
+          "type": "number"
+        },
+        "microDetail": {
+          "type": "boolean"
+        },
+        "microDetailScale": {
+          "type": "number"
+        },
+        "microDetailStrength": {
           "type": "number"
         },
         "normalMapUrl": {

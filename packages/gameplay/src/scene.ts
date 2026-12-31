@@ -18,6 +18,7 @@ import type * as THREE from 'three';
 import {
   type DisposableHandle,
   parseColorHex,
+  pickSurfaceAndFxMaterialFields,
   resolveAssetUrl,
   uploadSoundManifestEntries,
 } from './asset-utils';
@@ -175,6 +176,17 @@ function mergeLookPatchPair(prev: LookDevPatch | null, next: LookDevPatch): Look
               : {}),
             ...(prev.post?.gtao || next.post?.gtao
               ? { gtao: { ...prev.post?.gtao, ...next.post?.gtao } }
+              : {}),
+            ...(prev.post?.ssao || next.post?.ssao
+              ? { ssao: { ...prev.post?.ssao, ...next.post?.ssao } }
+              : {}),
+            ...(prev.post?.contactShadows || next.post?.contactShadows
+              ? {
+                  contactShadows: {
+                    ...prev.post?.contactShadows,
+                    ...next.post?.contactShadows,
+                  },
+                }
               : {}),
           },
         }
@@ -908,9 +920,7 @@ export class GameplayScene implements SceneFacade {
             chunkId,
             castShadow: chunk.castShadow,
             receiveShadow: chunk.receiveShadow,
-            ...(chunk.materialPreset !== undefined ? { materialPreset: chunk.materialPreset } : {}),
-            ...(chunk.antiTiling !== undefined ? { antiTiling: chunk.antiTiling } : {}),
-            ...(chunk.specularAa !== undefined ? { specularAa: chunk.specularAa } : {}),
+            ...pickSurfaceAndFxMaterialFields(chunk),
             ...(chunk.materialOverrides !== undefined
               ? { materialOverrides: chunk.materialOverrides }
               : {}),

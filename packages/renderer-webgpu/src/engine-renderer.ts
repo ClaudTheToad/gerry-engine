@@ -39,7 +39,11 @@ import {
   type LookSkyConfig,
   type LookToneMapping,
 } from './look.js';
-import { EnginePostPipeline } from './post-pipeline.js';
+import {
+  EnginePostPipeline,
+  type AaMode,
+  type BloomMode,
+} from './post-pipeline.js';
 import { createLut3DTextureFromCubeBytes } from './lut-cube-loader.js';
 import {
   SkyAtmosphereController,
@@ -609,51 +613,8 @@ export class EngineRenderer {
 
     const enablePost = this.options.enablePostProcessing ?? true;
     if (enablePost) {
-      const lookPost = this.lookAppliedExplicitly ? this.lookConfig.post : null;
-      const gtaoOverride =
-        this.desiredGtaoEnabled !== undefined
-          ? { enableGtao: isWebGPU ? this.desiredGtaoEnabled : false }
-          : lookPost
-            ? {
-                enableGtao:
-                  isWebGPU && this.quality !== 'mobile-balanced'
-                    ? lookPost.gtao.enabled
-                    : false,
-              }
-            : {};
-
-      this.postPipeline = new EnginePostPipeline(
-        this.renderer,
-        this.scene,
-        this.camera,
-        {
-          quality: this.quality,
-          isWebGPU,
-          enableFxaa: this.options.enableFxaa ?? true,
-          ...gtaoOverride,
-          ...(lookPost
-            ? {
-                toneMapping: lookPost.toneMapping,
-                exposure: lookPost.exposure,
-                whiteBalance: lookPost.whiteBalance,
-                enableBloom:
-                  this.quality === 'mobile-balanced' ? false : lookPost.bloom.enabled,
-                bloomStrength: lookPost.bloom.strength,
-                bloomRadius: lookPost.bloom.radius,
-                bloomThreshold: lookPost.bloom.threshold,
-                bloomSmoothWidth: lookPost.bloom.smoothWidth,
-                colorGrading: lookPost.grade,
-                gtaoRadius: lookPost.gtao.radius,
-                gtaoThickness: lookPost.gtao.thickness,
-                gtaoScale: lookPost.gtao.scale,
-              }
-            : {}),
-          hudOverlay: this.hud,
-        },
-      );
-      this.postPipeline.resize(
-        Math.floor(this.width * this.pixelRatio),
-        Math.floor(this.height * this.pixelRatio),
+      this.postPipeline = this.createPostPipelineFromLook(
+        this.lookAppliedExplicitly ? this.lookConfig : null,
       );
     } else {
       // Truly skip `RenderPipeline` when `?noPost=1` so direct swapchain + MSAA rendering runs
@@ -725,20 +686,11 @@ export class EngineRenderer {
     const pxH = Math.max(1, Math.floor(this.height * this.pixelRatio));
     const pixelCount = pxW * pxH;
 
-    // 1. Primary render targets: rgba16float (8 B/px) + depth32float (4 B/px) +
-    //    BloomNode (~0.92 * HDR) + FXAA convertToTexture RTT (~8 B/px) + half-res GTAO/BilateralBlur
     const hdrColorBytes = pixelCount * 8;
     const depthBytes = pixelCount * 4;
-    let postBytes = 0;
-    if (this.postPipeline) {
-      if (this.postPipeline.isBloomEnabled) {
-        postBytes += Math.ceil(hdrColorBytes * 0.92);
-      }
-      if (this.postPipeline.isFxaaEnabled) {
-        postBytes += pixelCount * 8;
-      }
-      postBytes += this.postPipeline.getGtaoVramBytes(pxW, pxH);
-    }
+    const postBytes = this.postPipeline
+      ? this.postPipeline.getPostVramBytes(pxW, pxH)
+      : 0;
 
     // 2. CSM Directional Shadow depth maps (`depth32float` = 4 B/texel per cascade)
     const shadowBytes =
@@ -1054,14 +1006,135 @@ export class EngineRenderer {
     return next;
   }
 
+  private resolveEffectivePostOptions(cfg: LookDevConfig | null) {
+    const isWebGPU = this.backendKind === 'webgpu';
+    const aaMode: AaMode =
+      cfg?.post.aaMode ??
+      this.options.aaMode ??
+      (this.options.enableFxaa === false
+        ? 'none'
+        : this.quality === 'high-60hz'
+          ? 'smaa'
+          : 'fxaa');
+    const bloomMode: BloomMode = cfg?.post.bloom.mode ?? this.options.bloomMode ?? 'dual';
+    const gtaoEnabled =
+      this.desiredGtaoEnabled !== undefined
+        ? isWebGPU
+          ? this.desiredGtaoEnabled
+          : false
+        : cfg
+          ? isWebGPU && this.quality !== 'mobile-balanced'
+            ? cfg.post.gtao.enabled
+            : false
+          : isWebGPU && this.quality !== 'mobile-balanced';
+    const ssaoEnabled =
+      cfg?.post.ssao?.enabled ??
+      this.options.enableSsao ??
+      (!isWebGPU && !gtaoEnabled && this.quality === 'high-60hz');
+    const contactShadowsEnabled =
+      Boolean(this.sunLight) &&
+      (cfg?.post.contactShadows?.enabled ??
+        this.options.enableContactShadows ??
+        (isWebGPU && this.quality === 'high-60hz'));
+
+    return {
+      aaMode,
+      bloomMode,
+      gtaoEnabled,
+      ssaoEnabled,
+      contactShadowsEnabled,
+      ssaoRadius: cfg?.post.ssao?.radius ?? this.options.ssaoRadius,
+      ssaoIntensity: cfg?.post.ssao?.intensity ?? this.options.ssaoIntensity,
+      ssaoBias: cfg?.post.ssao?.bias ?? this.options.ssaoBias,
+      contactShadowMaxDistance:
+        cfg?.post.contactShadows?.maxDistance ?? this.options.contactShadowMaxDistance,
+      contactShadowThickness:
+        cfg?.post.contactShadows?.thickness ?? this.options.contactShadowThickness,
+      contactShadowIntensity:
+        cfg?.post.contactShadows?.intensity ?? this.options.contactShadowIntensity,
+    };
+  }
+
+  private createPostPipelineFromLook(
+    cfg: LookDevConfig | null,
+    softParticlesDepthRequested = false,
+  ): EnginePostPipeline {
+    const isWebGPU = this.backendKind === 'webgpu';
+    const eff = this.resolveEffectivePostOptions(cfg);
+    const lookPost = cfg?.post ?? null;
+
+    const pipeline = new EnginePostPipeline(
+      this.renderer,
+      this.scene,
+      this.camera,
+      {
+        quality: this.quality,
+        isWebGPU,
+        enableFxaa: this.options.enableFxaa ?? true,
+        aaMode: eff.aaMode,
+        bloomMode: eff.bloomMode,
+        enableGtao: eff.gtaoEnabled,
+        enableSsao: eff.ssaoEnabled,
+        ...(eff.ssaoRadius !== undefined ? { ssaoRadius: eff.ssaoRadius } : {}),
+        ...(eff.ssaoIntensity !== undefined ? { ssaoIntensity: eff.ssaoIntensity } : {}),
+        ...(eff.ssaoBias !== undefined ? { ssaoBias: eff.ssaoBias } : {}),
+        enableContactShadows: eff.contactShadowsEnabled,
+        ...(eff.contactShadowMaxDistance !== undefined
+          ? { contactShadowMaxDistance: eff.contactShadowMaxDistance }
+          : {}),
+        ...(eff.contactShadowThickness !== undefined
+          ? { contactShadowThickness: eff.contactShadowThickness }
+          : {}),
+        ...(eff.contactShadowIntensity !== undefined
+          ? { contactShadowIntensity: eff.contactShadowIntensity }
+          : {}),
+        sunLight: this.sunLight,
+        softParticlesDepthRequested,
+        ...(lookPost
+          ? {
+              toneMapping: lookPost.toneMapping,
+              exposure: lookPost.exposure,
+              whiteBalance: lookPost.whiteBalance,
+              enableBloom:
+                this.quality === 'mobile-balanced' ? false : lookPost.bloom.enabled,
+              bloomStrength: lookPost.bloom.strength,
+              bloomRadius: lookPost.bloom.radius,
+              bloomThreshold: lookPost.bloom.threshold,
+              bloomSmoothWidth: lookPost.bloom.smoothWidth,
+              colorGrading: lookPost.grade,
+              gtaoRadius: lookPost.gtao.radius,
+              gtaoThickness: lookPost.gtao.thickness,
+              gtaoScale: lookPost.gtao.scale,
+            }
+          : {}),
+        hudOverlay: this.hud,
+      },
+    );
+    pipeline.resize(
+      Math.floor(this.width * this.pixelRatio),
+      Math.floor(this.height * this.pixelRatio),
+    );
+    return pipeline;
+  }
+
   /** Asynchronous companion to `applyLookDev()` awaiting `.cube` LUT fetch & GTAO pipeline warmup. */
   public async applyLookDevAsync(patch: LookDevPatch): Promise<LookDevConfig> {
     const prev = this.lookConfig;
+    const prevEff = this.postPipeline ? this.resolveEffectivePostOptions(prev) : null;
     const next = resolveLookDev(patch, prev);
     this.lookConfig = next;
     this.lookAppliedExplicitly = true;
 
     const pendingLut = this.applyLookDevInternal(next, prev, false, patch, false);
+    const nextEff = this.postPipeline ? this.resolveEffectivePostOptions(next) : null;
+    let needsWarmup = Boolean(
+      prevEff &&
+        nextEff &&
+        (prevEff.aaMode !== nextEff.aaMode ||
+          prevEff.bloomMode !== nextEff.bloomMode ||
+          prevEff.ssaoEnabled !== nextEff.ssaoEnabled ||
+          prevEff.contactShadowsEnabled !== nextEff.contactShadowsEnabled),
+    );
     if (patch.post?.gtao?.enabled !== undefined) {
       await this.setGtaoEnabled(next.post.gtao.enabled);
       this.postPipeline?.setGtaoUniforms({
@@ -1069,6 +1142,10 @@ export class EngineRenderer {
         thickness: next.post.gtao.thickness,
         scale: next.post.gtao.scale,
       });
+      needsWarmup = false; // setGtaoEnabled already warms up if changed
+    }
+    if (needsWarmup && this.initialized) {
+      await this.warmupScenePipelinesAsync(true);
     }
     if (pendingLut) {
       try {
@@ -1192,11 +1269,68 @@ export class EngineRenderer {
 
     // 4. Canonical Post-Pipeline (or fallback renderer when ?noPost=1)
     if (this.postPipeline) {
+      const eff = this.resolveEffectivePostOptions(next);
+      let vramDirty = false;
+      const modeChanged =
+        this.postPipeline.getAaMode() !== eff.aaMode ||
+        this.postPipeline.getBloomMode() !== eff.bloomMode;
+
       if (patch?.post?.gtao?.enabled !== undefined) {
         this.desiredGtaoEnabled = next.post.gtao.enabled;
-        if (triggerAsyncGtaoToggle && this.initialized) {
+      }
+
+      if (modeChanged) {
+        const keepSoftParticles = this.postPipeline.isSoftParticlesDepthRequested;
+        this.postPipeline.dispose();
+        this.activeLutUrl = undefined;
+        this.postPipeline = this.createPostPipelineFromLook(next, keepSoftParticles);
+        vramDirty = true;
+      } else {
+        if (
+          patch?.post?.gtao?.enabled !== undefined &&
+          triggerAsyncGtaoToggle &&
+          this.initialized
+        ) {
           void this.setGtaoEnabled(next.post.gtao.enabled);
         }
+        if (this.postPipeline.isSsaoEnabled !== eff.ssaoEnabled) {
+          if (this.postPipeline.setSsaoEnabled(eff.ssaoEnabled)) {
+            vramDirty = true;
+          }
+        }
+        if (
+          this.postPipeline.isSsaoEnabled &&
+          (eff.ssaoRadius !== undefined ||
+            eff.ssaoIntensity !== undefined ||
+            eff.ssaoBias !== undefined)
+        ) {
+          this.postPipeline.setSsaoUniforms({
+            radius: eff.ssaoRadius,
+            intensity: eff.ssaoIntensity,
+            bias: eff.ssaoBias,
+          });
+        }
+        if (this.postPipeline.isContactShadowsEnabled !== eff.contactShadowsEnabled) {
+          if (this.postPipeline.setContactShadowsEnabled(eff.contactShadowsEnabled)) {
+            vramDirty = true;
+          }
+        }
+        if (
+          this.postPipeline.isContactShadowsEnabled &&
+          (eff.contactShadowMaxDistance !== undefined ||
+            eff.contactShadowThickness !== undefined ||
+            eff.contactShadowIntensity !== undefined)
+        ) {
+          this.postPipeline.setContactShadowsUniforms({
+            maxDistance: eff.contactShadowMaxDistance,
+            thickness: eff.contactShadowThickness,
+            intensity: eff.contactShadowIntensity,
+          });
+        }
+      }
+
+      if (vramDirty) {
+        this.updateResidentEngineVramTelemetry();
       }
 
       this.postPipeline.setToneMappingMode(next.post.toneMapping);
@@ -1627,12 +1761,15 @@ export class EngineRenderer {
     }
     if (this.visualProofController === null) {
       const { VisualProofDebugController } = await import('./visual-proof-debug.js');
+      const rendererRef = this;
       this.visualProofController = new VisualProofDebugController({
         scene: this.scene,
         camera: this.camera,
         quality: this.quality,
         backend: this.backendKind,
-        postPipeline: this.postPipeline,
+        get postPipeline() {
+          return rendererRef.postPipeline;
+        },
         getDynamicEntityColliderSnapshots: () => this.collectDynamicColliderSnapshots(),
         getStaticColliderMismatchSnapshots: () => this.collectStaticColliderMismatchSnapshots(),
         getLodCullSnapshots: () => this.collectLodCullSnapshots(),

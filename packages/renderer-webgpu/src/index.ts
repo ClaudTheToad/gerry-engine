@@ -6,6 +6,7 @@ export const RENDERER_STAGE1_READY = {
 } as const;
 
 export type {
+  AnimFxMode,
   AntiTilingMode,
   BucketDrawCommand,
   CohortLodSelectionConfig,
@@ -27,9 +28,12 @@ export type {
 } from './types.js';
 
 export type {
+  LookAaMode,
   LookBloomConfig,
+  LookBloomMode,
   LookBloomPatch,
   LookColorInput,
+  LookContactShadowsPatch,
   LookDevConfig,
   LookDevPatch,
   LookFogConfig,
@@ -48,6 +52,7 @@ export type {
   LookPresetName,
   LookSkyConfig,
   LookSkyPatch,
+  LookSsaoPatch,
   LookSunConfig,
   LookSunPatch,
   LookToneMapping,
@@ -241,12 +246,32 @@ export {
 export {
   BLUE_NOISE_LUT_BYTES,
   BLUE_NOISE_LUT_SIZE,
+  ContactShadowsNode,
   DEFAULT_BLOOM_SMOOTH_WIDTH,
+  DUAL_BLOOM_DESKTOP_MIPS,
+  DUAL_BLOOM_MOBILE_MIPS,
+  DepthAwareAoBlurNode,
+  DualKawaseBloomNode,
   EnginePostPipeline,
+  EngineSmaaNode,
+  SMAA_AREA_TEX_HEIGHT,
+  SMAA_AREA_TEX_WIDTH,
+  SMAA_SEARCH_TEX_HEIGHT,
+  SMAA_SEARCH_TEX_WIDTH,
+  WebGlSsaoNode,
+  applyDirectionalSkyBentFactor,
+  applySsaoPostScenePassHdr,
   createBlueNoise64Texture,
+  createContactShadows,
+  createWebGlSsao,
+  dualKawaseBloom,
+  engineSmaa,
   replaceGtaoNoiseTexture,
   resizeBloomNodeSafely,
   setPassContextNode,
+  upsampleAoDepthAware,
+  type AaMode,
+  type BloomMode,
   type ColorGradingParams,
   type GbufferIsolationCapability,
   type GtaoUniformParams,
@@ -255,6 +280,35 @@ export {
   type PostPipelineConfig,
   type ToneMappingMode,
 } from './post-pipeline.js';
+
+export {
+  DUAL_BLOOM_DEFAULT_SMOOTH_WIDTH,
+  evaluateKaris13TapGroupAverage,
+  type DualKawaseBloomOptions,
+} from './tsl-dual-bloom.js';
+
+export {
+  SMAA_AREATEX_MAX_DISTANCE,
+  SMAA_AREATEX_MAX_DISTANCE_DIAG,
+  SMAA_MAX_SEARCH_STEPS,
+  SMAA_THRESHOLD,
+  createSmaaAreaTexture,
+  createSmaaSearchTexture,
+} from './tsl-smaa-worker.js';
+
+export {
+  WEBGL_SSAO_MAX_SCREEN_RADIUS,
+  WEBGL_SSAO_SAMPLES,
+} from './tsl-webgl-ssao.js';
+
+export {
+  CONTACT_SHADOW_DEFAULT_MAX_DISTANCE,
+  CONTACT_SHADOW_DEFAULT_THICKNESS,
+  CONTACT_SHADOW_FADE_END,
+  CONTACT_SHADOW_FADE_START,
+  CONTACT_SHADOW_STEPS,
+  type ContactShadowsOptions,
+} from './tsl-contact-shadows.js';
 
 export {
   SKY_ELEVATION_MAX_DEG,
@@ -273,12 +327,22 @@ export {
 
 export {
   applyAnimVariationAndFxToMaterial,
+  applyCurvatureWearAndCavity,
   applyGeometricSpecularAA,
+  applyMicroDetailSurfaceGradient,
+  applySurfaceDetailLayersToMaterial,
+  applyWetDiffuseRoughnessNode,
+  applyWorldMacroBreakup,
+  createDissolveKeepMaskNode,
   isDesktopWebGpuHexAllowed,
+  resolveEffectiveDiffuseRoughness,
   sampleHexTiledNormalTexture,
   sampleHexTiledPbrTriplet,
   sampleHexTiledTexture,
+  valueNoise3D,
+  valueNoise3DGrad,
   type AnimVariationAndFxOptions,
+  type CurvatureWearAndCavityOptions,
   type HexTiledPbrTripletMaps,
   type HexTiledPbrTripletOptions,
   type HexTiledPbrTripletResult,

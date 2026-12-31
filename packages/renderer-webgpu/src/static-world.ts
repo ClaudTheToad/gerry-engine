@@ -1,16 +1,24 @@
 import * as THREE from 'three';
-import { MeshStandardNodeMaterial } from 'three/webgpu';
+import { MeshPhysicalNodeMaterial, MeshStandardNodeMaterial } from 'three/webgpu';
 import { float, materialColor, materialRoughness, normalMap, texture, uv, vec2, vec3, vec4 } from 'three/tsl';
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import type { ClusteredLightingSystem } from './clustered-lighting.js';
-import { acquireProceduralMaterialPreset } from './procedural-pbr-assets.js';
+import {
+  PROCEDURAL_MATERIAL_PRESETS,
+  acquireProceduralMaterialPreset,
+} from './procedural-pbr-assets.js';
 import {
   applyGeometricSpecularAA,
+  applySurfaceDetailLayersToMaterial,
+  applyWetDiffuseRoughnessNode,
+  applyWorldMacroBreakup,
   isDesktopWebGpuHexAllowed,
+  resolveEffectiveDiffuseRoughness,
   sampleHexTiledPbrTriplet,
   sampleHexTiledTexture,
 } from './tsl-surface-quality.js';
 import type {
+  AnimFxMode,
   AntiTilingMode,
   ProceduralMaterialPresetName,
   QualityPreset,
@@ -31,6 +39,7 @@ export interface ChunkMaterialOverrideSpec {
   readonly color?: number | string;
   readonly roughness?: number;
   readonly metalness?: number;
+  readonly diffuseRoughness?: number;
   readonly emissive?: number | string;
   readonly emissiveIntensity?: number;
   readonly transparent?: boolean;
@@ -45,6 +54,15 @@ export interface ChunkMaterialOverrideSpec {
   readonly specularAa?: boolean;
   readonly antiTiling?: AntiTilingMode;
   readonly materialPreset?: ProceduralMaterialPresetName;
+  readonly microDetail?: boolean;
+  readonly microDetailScale?: number;
+  readonly microDetailStrength?: number;
+  readonly curvatureWear?: boolean;
+  readonly curvatureWearStrength?: number;
+  readonly cavityAoStrength?: number;
+  readonly macroBreakup?: boolean;
+  readonly fxMode?: AnimFxMode;
+  readonly dissolveScale?: number;
 }
 
 export interface StandardUvPbrMaterialOptions {
@@ -53,6 +71,14 @@ export interface StandardUvPbrMaterialOptions {
   readonly specularAaVariance?: number;
   readonly antiTiling?: AntiTilingMode;
   readonly materialPreset?: ProceduralMaterialPresetName;
+  readonly diffuseRoughness?: number;
+  readonly microDetail?: boolean;
+  readonly microDetailScale?: number;
+  readonly microDetailStrength?: number;
+  readonly curvatureWear?: boolean;
+  readonly curvatureWearStrength?: number;
+  readonly cavityAoStrength?: number;
+  readonly macroBreakup?: boolean;
   readonly override?: ChunkMaterialOverrideSpec;
   readonly hexScale?: number;
   readonly hexRotStrength?: number;
@@ -66,6 +92,14 @@ export interface StaticWorldChunkOptions {
   readonly specularAaVariance?: number;
   readonly antiTiling?: AntiTilingMode;
   readonly materialPreset?: ProceduralMaterialPresetName;
+  readonly diffuseRoughness?: number;
+  readonly microDetail?: boolean;
+  readonly microDetailScale?: number;
+  readonly microDetailStrength?: number;
+  readonly curvatureWear?: boolean;
+  readonly curvatureWearStrength?: number;
+  readonly cavityAoStrength?: number;
+  readonly macroBreakup?: boolean;
   readonly materialOverrides?: Readonly<Record<string, ChunkMaterialOverrideSpec>>;
   readonly maxDrawsPerChunk?: number;
   readonly clusteredLighting?: ClusteredLightingSystem | null;
@@ -132,7 +166,7 @@ function getOverrideGroupingSuffix(
   ov: ChunkMaterialOverrideSpec | undefined,
 ): string {
   if (!ov) return '';
-  return `:ov(${matName}:${String(ov.color ?? '')}:${String(ov.roughness ?? '')}:${String(ov.metalness ?? '')}:${String(ov.emissive ?? '')}:${String(ov.emissiveIntensity ?? '')}:${String(ov.transparent ?? '')}:${String(ov.alphaTest ?? '')}:${String(ov.depthWrite ?? '')}:${String(ov.depthTest ?? '')}:${String(ov.polygonOffset ?? '')}:${String(ov.polygonOffsetFactor ?? '')}:${String(ov.polygonOffsetUnits ?? '')}:${String(ov.toneMapped ?? '')}:${String(ov.opacity ?? '')}:${String(ov.specularAa ?? '')}:${String(ov.antiTiling ?? '')}:${String(ov.materialPreset ?? '')})`;
+  return `:ov(${matName}:${String(ov.color ?? '')}:${String(ov.roughness ?? '')}:${String(ov.metalness ?? '')}:${String(ov.diffuseRoughness ?? '')}:${String(ov.emissive ?? '')}:${String(ov.emissiveIntensity ?? '')}:${String(ov.transparent ?? '')}:${String(ov.alphaTest ?? '')}:${String(ov.depthWrite ?? '')}:${String(ov.depthTest ?? '')}:${String(ov.polygonOffset ?? '')}:${String(ov.polygonOffsetFactor ?? '')}:${String(ov.polygonOffsetUnits ?? '')}:${String(ov.toneMapped ?? '')}:${String(ov.opacity ?? '')}:${String(ov.specularAa ?? '')}:${String(ov.antiTiling ?? '')}:${String(ov.materialPreset ?? '')}:${String(ov.microDetail ?? '')}:${String(ov.microDetailScale ?? '')}:${String(ov.microDetailStrength ?? '')}:${String(ov.curvatureWear ?? '')}:${String(ov.curvatureWearStrength ?? '')}:${String(ov.cavityAoStrength ?? '')}:${String(ov.macroBreakup ?? '')}:${String(ov.fxMode ?? '')}:${String(ov.dissolveScale ?? '')})`;
 }
 
 function getMaterialGroupingKey(
@@ -332,7 +366,18 @@ export function buildStandardUvPbrNodeMaterial(
         ? options.specularAa
         : std.userData?.specularAa !== false;
 
-  const mat = new MeshStandardNodeMaterial({
+  const presetCfg = materialPreset
+    ? PROCEDURAL_MATERIAL_PRESETS[materialPreset]
+    : undefined;
+  const effectiveDiffuseRoughness = resolveEffectiveDiffuseRoughness(
+    ov?.diffuseRoughness ??
+      options?.diffuseRoughness ??
+      (std.userData?.diffuseRoughness as number | undefined),
+    presetCfg?.diffuseRoughness,
+  );
+  const useEonDiffuse = effectiveDiffuseRoughness > 0;
+
+  const baseMatParams = {
     name: std.name || (materialPreset ? `StaticWorldPreset_${materialPreset}` : 'StaticWorldUvPBR'),
     color: resolveColorValue(ov?.color, std.color, 0xd8dee9),
     roughness: roughValue,
@@ -360,7 +405,16 @@ export function buildStandardUvPbrNodeMaterial(
         ? ov.polygonOffsetUnits
         : std.polygonOffsetUnits ?? 0,
     toneMapped: ov?.toneMapped !== undefined ? ov.toneMapped : std.toneMapped ?? true,
-  });
+  };
+
+  const mat = (
+    useEonDiffuse
+      ? new MeshPhysicalNodeMaterial({
+          ...baseMatParams,
+          diffuseRoughness: effectiveDiffuseRoughness,
+        })
+      : new MeshStandardNodeMaterial(baseMatParams)
+  ) as MeshStandardNodeMaterial;
 
   mat.userData = {
     ...(mat.userData ?? {}),
@@ -501,10 +555,62 @@ export function buildStandardUvPbrNodeMaterial(
     taps += 1;
   }
 
+  // Drive BRDF_EON proportionally to pre-AA surface roughness for wet-asphalt puddles
+  if (useEonDiffuse && materialPreset === 'wet-asphalt') {
+    applyWetDiffuseRoughnessNode(mat, effectiveDiffuseRoughness, mat.roughnessNode);
+  }
+
+  // 2. Pure-ALU low-frequency world-space macro breakup (when hex-tiling is off & macroBreakup !== false)
+  const macroBreakupOpt =
+    ov?.macroBreakup ??
+    options?.macroBreakup ??
+    (std.userData?.macroBreakup as boolean | undefined);
+  if (!useHexTiling && macroBreakupOpt !== false) {
+    applyWorldMacroBreakup(mat, 1.0);
+  }
+
+  // 3. Pure-ALU Micro-detail normal (Desktop non-mobile on presets) + Curvature wear & cavity AO
+  const isDesktop = quality !== 'mobile-balanced';
+  const microDetailOpt =
+    ov?.microDetail ??
+    options?.microDetail ??
+    (std.userData?.microDetail as boolean | undefined);
+  const enableMicroDetail =
+    microDetailOpt !== undefined ? microDetailOpt : isDesktop && Boolean(materialPreset);
+
+  const curvatureOpt =
+    ov?.curvatureWear ??
+    options?.curvatureWear ??
+    (std.userData?.curvatureWear as boolean | undefined);
+  const enableCurvature =
+    curvatureOpt !== undefined ? curvatureOpt : isDesktop && Boolean(materialPreset);
+
+  if (enableMicroDetail || enableCurvature) {
+    applySurfaceDetailLayersToMaterial(mat, {
+      hasNormalMap: Boolean(mat.normalMap),
+      enableMicroDetail,
+      microDetailScale:
+        ov?.microDetailScale ?? options?.microDetailScale ?? presetCfg?.microDetailScale,
+      microDetailStrength:
+        ov?.microDetailStrength ??
+        options?.microDetailStrength ??
+        presetCfg?.microDetailStrength,
+      enableCurvature,
+      curvatureWearStrength:
+        ov?.curvatureWearStrength ??
+        options?.curvatureWearStrength ??
+        presetCfg?.curvatureWearStrength,
+      cavityAoStrength:
+        ov?.cavityAoStrength ?? options?.cavityAoStrength ?? presetCfg?.cavityAoStrength,
+    });
+  }
+
+  // 4. Clustered Forward+ OBB Decals
   if (clusteredLighting) {
     clusteredLighting.applyDecalsToNodeMaterial(mat);
   }
 
+  // 5. Calibrated geometric/detail Specular AA
   if (specularAaEnabled) {
     // Specular AA uses pure ALU (0 texture taps), preserving mobile <= 3 texture tap budget.
     mat.roughnessNode = applyGeometricSpecularAA(
@@ -769,6 +875,14 @@ export class StaticWorldChunkBuilder {
       specularAaVariance: options?.specularAaVariance,
       antiTiling: options?.antiTiling,
       materialPreset: options?.materialPreset,
+      diffuseRoughness: options?.diffuseRoughness,
+      microDetail: options?.microDetail,
+      microDetailScale: options?.microDetailScale,
+      microDetailStrength: options?.microDetailStrength,
+      curvatureWear: options?.curvatureWear,
+      curvatureWearStrength: options?.curvatureWearStrength,
+      cavityAoStrength: options?.cavityAoStrength,
+      macroBreakup: options?.macroBreakup,
     };
     const castShadow = options?.castShadow ?? true;
     const receiveShadow = options?.receiveShadow ?? true;

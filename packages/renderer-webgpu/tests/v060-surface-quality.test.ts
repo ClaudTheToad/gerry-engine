@@ -676,7 +676,7 @@ describe('Gerry Engine v0.6 Pillar B + D Surface Quality, Presets, Variation/FX 
     geom.dispose();
   });
 
-  it('generates all 6 deterministic PROCEDURAL_MATERIAL_PRESETS and caches them in ProceduralPbrAssetCatalog', () => {
+  it('generates all 9 deterministic PROCEDURAL_MATERIAL_PRESETS and caches them in ProceduralPbrAssetCatalog', () => {
     expect(PROCEDURAL_MATERIAL_PRESET_NAMES).toEqual([
       'concrete',
       'wet-asphalt',
@@ -684,6 +684,9 @@ describe('Gerry Engine v0.6 Pillar B + D Surface Quality, Presets, Variation/FX 
       'industrial-grate',
       'painted-steel',
       'matte-ceramic',
+      'terracotta',
+      'anodized-metal',
+      'weathered-concrete',
     ]);
     expect(Object.keys(PROCEDURAL_MATERIAL_PRESETS).sort()).toEqual(
       [...PROCEDURAL_MATERIAL_PRESET_NAMES].sort(),
@@ -717,7 +720,7 @@ describe('Gerry Engine v0.6 Pillar B + D Surface Quality, Presets, Variation/FX 
       b.dispose();
     }
 
-    expect(seenAlbedos.size).toBe(6);
+    expect(seenAlbedos.size).toBe(9);
 
     // Physical sanity checks: wet-asphalt has glossy puddles (min roughness < 0.25) and dry regions (> 0.65),
     // brushed-metal has high metalness (> 0.8)

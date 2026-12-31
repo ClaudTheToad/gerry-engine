@@ -1,26 +1,44 @@
 import * as THREE from 'three';
 import {
+  Node,
+  NodeMaterial,
+  QuadMesh,
   RenderPipeline,
-  type Node,
+  RendererUtils,
+  NodeUpdateType,
+  type NodeBuilder,
+  type NodeFrame,
   type PassNode,
+  type TextureNode,
   type UniformNode,
   type WebGPURenderer,
 } from 'three/webgpu';
 import {
-  builtinAOContext,
+  Fn,
+  cameraWorldMatrix,
   cdl,
   clamp,
+  context,
+  dFdx,
+  dFdy,
   depthPass,
+  dot,
   float,
   length,
   max,
+  mix,
   mrt,
   normalView,
+  normalWorld,
   pass,
+  passTexture,
+  positionView,
   renderOutput,
   rtt,
   screenUV,
+  select,
   smoothstep,
+  texture,
   texture3D,
   uniform,
   vec2,
@@ -32,10 +50,30 @@ import type BloomNode from 'three/addons/tsl/display/BloomNode.js';
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import type GTAONode from 'three/addons/tsl/display/GTAONode.js';
-import { bilateralBlur } from 'three/addons/tsl/display/BilateralBlurNode.js';
-import type BilateralBlurNode from 'three/addons/tsl/display/BilateralBlurNode.js';
+import { depthAwareBlur } from 'three/addons/tsl/display/depthAwareBlur.js';
 import { lut3D } from 'three/addons/tsl/display/Lut3DNode.js';
 import type Lut3DNode from 'three/addons/tsl/display/Lut3DNode.js';
+import {
+  DUAL_BLOOM_DESKTOP_MIPS,
+  DUAL_BLOOM_MOBILE_MIPS,
+  DualKawaseBloomNode,
+  dualKawaseBloom,
+} from './tsl-dual-bloom.js';
+import {
+  EngineSmaaNode,
+  SMAA_AREA_TEX_HEIGHT,
+  SMAA_AREA_TEX_WIDTH,
+  SMAA_SEARCH_TEX_HEIGHT,
+  SMAA_SEARCH_TEX_WIDTH,
+  engineSmaa,
+} from './tsl-smaa-worker.js';
+import {
+  WebGlSsaoNode,
+  applySsaoPostScenePassHdr,
+  createWebGlSsao,
+  upsampleAoDepthAware,
+} from './tsl-webgl-ssao.js';
+import { ContactShadowsNode, createContactShadows } from './tsl-contact-shadows.js';
 import type { ZeroGcTelemetryHud } from './telemetry-hud.js';
 import type { QualityPreset } from './types.js';
 
@@ -44,12 +82,23 @@ export const BLUE_NOISE_LUT_BYTES = BLUE_NOISE_LUT_SIZE * BLUE_NOISE_LUT_SIZE * 
 export const DEFAULT_BLOOM_SMOOTH_WIDTH = 0.2 as const;
 
 export type ToneMappingMode = 'agx' | 'aces' | 'neutral';
+export type AaMode = 'smaa' | 'fxaa' | 'none';
+export type BloomMode = 'dual' | 'legacy';
 
 const TONE_MAPPING_MAP: Readonly<Record<ToneMappingMode, THREE.ToneMapping>> = {
   agx: THREE.AgXToneMapping,
   aces: THREE.ACESFilmicToneMapping,
   neutral: THREE.NeutralToneMapping,
 };
+
+const _blurQuadMesh = /*@__PURE__*/ new QuadMesh(null as unknown as NodeMaterial);
+const _blurSize = /*@__PURE__*/ new THREE.Vector2();
+let _blurRendererState: RendererUtils.RendererState = {} as RendererUtils.RendererState;
+
+interface InternalNodeBuilder {
+  getSharedContext(): Record<string, unknown>;
+  getNodeProperties(node: Node): Record<string, unknown>;
+}
 
 export interface ColorGradingParams {
   readonly slope?: readonly [number, number, number] | THREE.Vector3;
@@ -85,6 +134,12 @@ export interface PostPipelineCapabilities {
   readonly isGtaoEnabled: boolean;
   readonly isBloomEnabled: boolean;
   readonly isFxaaEnabled: boolean;
+  readonly isSmaaEnabled: boolean;
+  readonly isSsaoEnabled: boolean;
+  readonly isContactShadowsEnabled: boolean;
+  readonly aaMode: AaMode;
+  readonly bloomMode: BloomMode;
+  readonly hasOpaqueDepthPrePass: boolean;
 }
 
 export interface GbufferIsolationCapability {
@@ -97,23 +152,220 @@ export interface PostPipelineConfig {
   readonly isWebGPU?: boolean;
   readonly toneMapping?: ToneMappingMode;
   readonly enableBloom?: boolean;
+  readonly bloomMode?: BloomMode;
   readonly bloomStrength?: number;
   readonly bloomRadius?: number;
   readonly bloomThreshold?: number;
   readonly bloomSmoothWidth?: number;
   readonly enableFxaa?: boolean;
+  readonly aaMode?: AaMode;
   readonly enableGtao?: boolean;
   readonly enableGtaoTemporalFiltering?: boolean;
+  readonly enableGtaoBentFactor?: boolean;
   readonly gtaoSamples?: number;
   readonly gtaoRadius?: number;
   readonly gtaoThickness?: number;
   readonly gtaoScale?: number;
+  readonly enableSsao?: boolean;
+  readonly ssaoRadius?: number;
+  readonly ssaoIntensity?: number;
+  readonly ssaoBias?: number;
+  readonly enableContactShadows?: boolean;
+  readonly contactShadowMaxDistance?: number;
+  readonly contactShadowThickness?: number;
+  readonly contactShadowIntensity?: number;
+  readonly sunLight?: THREE.DirectionalLight | null;
+  readonly softParticlesDepthRequested?: boolean;
   readonly exposure?: number;
   readonly whiteBalance?: readonly [number, number, number];
   readonly colorGrading?: ColorGradingParams;
   readonly lutTexture?: THREE.Data3DTexture | null;
   readonly lutSize?: number;
   readonly hudOverlay?: ZeroGcTelemetryHud | null;
+}
+
+/**
+ * Separable 5-tap `depthAwareBlur` (`RedFormat` ping-pong) replacing `BilateralBlurNode` (`SOTA-2`).
+ * Halves blur VRAM (`-2.1..3.1 MiB` vs RGBA8 `BilateralBlurNode`) while preserving depth silhouettes.
+ */
+export class DepthAwareAoBlurNode extends Node<'float'> {
+  public static get type(): string {
+    return 'DepthAwareAoBlurNode';
+  }
+
+  public inputNode: TextureNode;
+  public depthNode: TextureNode;
+  public readonly sharpness: UniformNode<'float'>;
+  public readonly radius: UniformNode<'float'>;
+  public resolutionScale = 0.5;
+
+  private readonly _camera: THREE.Camera;
+  private readonly _horizontalRT: THREE.RenderTarget;
+  private readonly _verticalRT: THREE.RenderTarget;
+  private readonly _blurInput: TextureNode;
+  private readonly _passDirection: UniformNode<'vec2'>;
+  private _material: NodeMaterial | null = null;
+  private readonly _textureNode: TextureNode;
+  private readonly _resolution = new THREE.Vector2(1, 1);
+
+  constructor(
+    inputNode: TextureNode,
+    depthNode: TextureNode,
+    camera: THREE.Camera,
+    sharpness = 2.0,
+    radius = 0.35,
+  ) {
+    super('float');
+    this.inputNode = inputNode;
+    this.depthNode = depthNode;
+    this._camera = camera;
+    this.sharpness = uniform(sharpness);
+    this.radius = uniform(radius);
+    this.updateBeforeType = NodeUpdateType.FRAME;
+
+    this._horizontalRT = new THREE.RenderTarget(1, 1, {
+      depthBuffer: false,
+      format: THREE.RedFormat,
+      type: THREE.UnsignedByteType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+    });
+    this._horizontalRT.texture.name = 'GTAO_DepthAwareBlur / Horizontal (R8)';
+    this._horizontalRT.texture.generateMipmaps = false;
+
+    this._verticalRT = new THREE.RenderTarget(1, 1, {
+      depthBuffer: false,
+      format: THREE.RedFormat,
+      type: THREE.UnsignedByteType,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+    });
+    this._verticalRT.texture.name = 'GTAO_DepthAwareBlur / Vertical (R8)';
+    this._verticalRT.texture.generateMipmaps = false;
+
+    this._blurInput = texture(inputNode.value);
+    this._passDirection = uniform(new THREE.Vector2(1, 0));
+    this._textureNode = passTexture(this as unknown as PassNode, this._verticalRT.texture);
+    this._textureNode.uvNode = inputNode.uvNode;
+  }
+
+  public get horizontalRenderTarget(): THREE.RenderTarget {
+    return this._horizontalRT;
+  }
+
+  public get verticalRenderTarget(): THREE.RenderTarget {
+    return this._verticalRT;
+  }
+
+  public getTextureNode(): TextureNode {
+    return this._textureNode;
+  }
+
+  public setSize(width: number, height: number): void {
+    const hw = Math.max(1, Math.round(width * this.resolutionScale));
+    const hh = Math.max(1, Math.round(height * this.resolutionScale));
+    this._resolution.set(hw, hh);
+    this._horizontalRT.setSize(hw, hh);
+    this._verticalRT.setSize(hw, hh);
+  }
+
+  public override updateBefore(frame: NodeFrame): boolean | undefined {
+    const renderer = frame.renderer;
+    if (!renderer || !this._material) return undefined;
+
+    _blurRendererState = RendererUtils.resetRendererState(renderer, _blurRendererState);
+
+    const size = renderer.getDrawingBufferSize(_blurSize);
+    this.setSize(size.width, size.height);
+
+    _blurQuadMesh.material = this._material;
+
+    // Horizontal pass: raw AO -> horizontalRT
+    this._blurInput.value = this.inputNode.value;
+    this._passDirection.value.set(1 / this._resolution.x, 0);
+    renderer.setRenderTarget(this._horizontalRT);
+    _blurQuadMesh.name = 'GTAO_DepthAwareBlur / Horizontal';
+    _blurQuadMesh.render(renderer);
+
+    // Vertical pass: horizontalRT -> verticalRT
+    this._blurInput.value = this._horizontalRT.texture;
+    this._passDirection.value.set(0, 1 / this._resolution.y);
+    renderer.setRenderTarget(this._verticalRT);
+    _blurQuadMesh.name = 'GTAO_DepthAwareBlur / Vertical';
+    _blurQuadMesh.render(renderer);
+
+    RendererUtils.restoreRendererState(renderer, _blurRendererState);
+    return undefined;
+  }
+
+  public override setup(builder: NodeBuilder): Node {
+    const internalBuilder = builder as unknown as InternalNodeBuilder;
+    const sharedContext = context(internalBuilder.getSharedContext());
+    const mat = this._material ?? (this._material = new NodeMaterial());
+    mat.contextNode = sharedContext as unknown as NodeMaterial['contextNode'];
+    mat.fragmentNode = depthAwareBlur(
+      this._blurInput,
+      this.depthNode,
+      this._passDirection,
+      this._camera,
+      this.sharpness,
+      this.radius,
+    );
+    mat.name = 'GTAO_DepthAwareBlur';
+    mat.depthTest = false;
+    mat.depthWrite = false;
+    mat.needsUpdate = true;
+
+    const properties = internalBuilder.getNodeProperties(this);
+    properties.textureNode = this.inputNode;
+    return this._textureNode;
+  }
+
+  public override dispose(): void {
+    super.dispose();
+    this._horizontalRT.dispose();
+    this._verticalRT.dispose();
+    this._material?.dispose();
+    this._material = null;
+  }
+}
+
+/**
+ * Closed-form directional sky bent-factor computed purely from screen-space AO + view-position
+ * quad derivatives (`0` extra depth taps, `0` extra texture samplers).
+ */
+export function applyDirectionalSkyBentFactor(upsampledAoNode: Node<'float'>): Node<'float'> {
+  return Fn(() => {
+    const aoVal = clamp(upsampledAoNode, float(0.0), float(1.0)).toConst();
+    const dAodx = dFdx(aoVal);
+    const dAody = dFdy(aoVal);
+    const dPdx = dFdx(positionView);
+    const dPdy = dFdy(positionView);
+
+    const rawTilt = dPdx.mul(dAodx).add(dPdy.mul(dAody)).toConst();
+    const tiltLen = length(rawTilt).toConst();
+    const safeTilt = select(
+      tiltLen.greaterThan(1e-5),
+      rawTilt.div(max(tiltLen, float(1e-5))),
+      vec3(0.0, 0.0, 0.0),
+    );
+
+    const bentView = normalView.add(safeTilt.mul(float(1.0).sub(aoVal).mul(0.65))).normalize();
+    const bentWorld = bentView.transformDirection(cameraWorldMatrix);
+    const bentSkyAlign = clamp(bentWorld.y.mul(0.5).add(0.5), float(0.0), float(1.0));
+    const normalSkyAlign = clamp(normalWorld.y.mul(0.5).add(0.5), float(0.0), float(1.0));
+    const directionalSkyFactor = clamp(
+      bentSkyAlign.sub(normalSkyAlign.mul(0.35)).add(0.35),
+      float(0.7),
+      float(1.15),
+    );
+
+    return clamp(
+      aoVal.mul(mix(float(1.0), directionalSkyFactor, float(1.0).sub(aoVal).mul(0.5))),
+      float(0.0),
+      float(1.0),
+    );
+  })();
 }
 
 /**
@@ -227,17 +479,11 @@ function assignVec3Clamped(
 /**
  * Generates a deterministic `64×64` RGBA8 toroidal Blue-Noise texture LUT (`16 KiB`)
  * using spatial high-pass relaxation over a deterministic R2 quasirandom lattice.
- *
- * Channel layout matches Three.js r188 `GTAONode`:
- * - `R, G`: unit horizon slice cosine/sine `(cos(2pi * bn) * 0.5 + 0.5, sin(2pi * bn) * 0.5 + 0.5)`
- * - `B`: decorrelated second blue-noise scalar
- * - `A`: `255`
  */
 export function createBlueNoise64Texture(): THREE.DataTexture {
   const N = BLUE_NOISE_LUT_SIZE;
   const count = N * N;
 
-  // Deterministic R2 low-discrepancy rank initialization
   const fieldA = new Float32Array(count);
   const fieldB = new Float32Array(count);
   const phi2 = 1.324717957244746;
@@ -251,7 +497,6 @@ export function createBlueNoise64Texture(): THREE.DataTexture {
     }
   }
 
-  // Deterministic toroidal blue-noise relaxation swaps (suppresses low-frequency clumps)
   const relax = (buf: Float32Array, seed: number): void => {
     let rng = seed >>> 0;
     const nextU32 = (): number => {
@@ -319,17 +564,16 @@ export function createBlueNoise64Texture(): THREE.DataTexture {
   return tex;
 }
 
+type RttNodeHandle = Node & {
+  node?: Node;
+  textureNeedsUpdate?: boolean;
+  renderTarget?: THREE.RenderTarget | null;
+  _quadMesh?: { material?: THREE.Material & { fragmentNode?: Node; needsUpdate?: boolean } };
+  dispose?: () => void;
+};
+
 /**
  * Node-based HDR Post-Processing Pipeline built on `THREE.RenderPipeline` (`three@0.188.0`).
- *
- * Canonical post-chain order:
- * `(1) scenePass (HalfFloat HDR)` ->
- * `(2) linear white-balance gain (uWhiteBalance)` ->
- * `(3) soft-knee BloomNode (default smoothWidth = 0.20)` ->
- * `(4) renderOutput(hdrNode) (Exposure + AgX/ACES/Neutral -> sRGB [0,1])` ->
- * `(5) fused display-referred Look pass: cdl(slope, offset, power, saturation) + optional lazy lut3D + analytical radial Vignette` ->
- * `(6) fxaa(fxaaInputRtt)` ->
- * `(7) Zero-GC HUD composite`
  */
 export class EnginePostPipeline {
   private readonly renderer: WebGPURenderer;
@@ -345,6 +589,14 @@ export class EnginePostPipeline {
   private readonly gtaoThicknessConfig: number | undefined;
   private readonly gtaoScaleConfig: number | undefined;
   private readonly gtaoTemporalConfig: boolean | undefined;
+  private readonly enableGtaoBentFactor: boolean;
+  private ssaoRadiusConfig: number | undefined;
+  private ssaoIntensityConfig: number | undefined;
+  private ssaoBiasConfig: number | undefined;
+  private contactShadowMaxDistConfig: number | undefined;
+  private contactShadowThicknessConfig: number | undefined;
+  private contactShadowIntensityConfig: number | undefined;
+  private readonly sunLight: THREE.DirectionalLight | null;
 
   private readonly uWhiteBalance = uniform(new THREE.Vector3(1, 1, 1));
   private readonly uCdlSlope = uniform(new THREE.Vector3(1, 1, 1));
@@ -355,27 +607,34 @@ export class EnginePostPipeline {
   private readonly uVignetteSmoothness = uniform(0.45);
   private readonly uLutIntensity = uniform(1.0);
 
-  private aoPrePassNode: PassNode | null = null;
+  private opaquePrePassNode: PassNode | null = null;
+  private opaquePrePassHasNormals = false;
+  private gtaoEnabled: boolean;
+  private ssaoEnabled: boolean;
+  private contactShadowsEnabled: boolean;
+  private softParticlesDepthRequested: boolean;
+
   private aoNode: GTAONode | null = null;
-  private aoBlurNode: BilateralBlurNode | null = null;
+  private aoBlurNode: DepthAwareAoBlurNode | null = null;
   private blueNoiseTexture: THREE.DataTexture | null = null;
-  private readonly bloomNode: BloomNode | null;
-  private readonly ldrBaseOutputNode: Node;
+  private ssaoNode: WebGlSsaoNode | null = null;
+  private contactShadowsNode: ContactShadowsNode | null = null;
+
+  private readonly bloomMode: BloomMode;
+  private readonly bloomNode: DualKawaseBloomNode | BloomNode | null;
+  private ldrBaseOutputNode: Node;
   private lutTexture: THREE.Data3DTexture | null = null;
   private lutSize = 32;
   private lutTextureNode: ReturnType<typeof texture3D> | null = null;
   private lutNode: Lut3DNode | null = null;
-  private readonly fxaaInputRtt:
-    | (Node & {
-        node?: Node;
-        textureNeedsUpdate?: boolean;
-        renderTarget?: THREE.RenderTarget | null;
-        _quadMesh?: { material?: THREE.Material & { fragmentNode?: Node; needsUpdate?: boolean } };
-        dispose?: () => void;
-      })
-    | null;
-  private readonly fxaaNode: (Node & { textureNode?: { dispose?: () => void }; dispose?: () => void }) | null;
+
+  private readonly aaMode: AaMode;
+  private readonly fxaaInputRtt: RttNodeHandle | null = null;
+  private readonly fxaaNode: (Node & { textureNode?: { dispose?: () => void }; dispose?: () => void }) | null = null;
+  private readonly smaaInputRtt: RttNodeHandle | null = null;
+  private readonly smaaNode: EngineSmaaNode | null = null;
   private readonly fxaaEnabled: boolean;
+
   private activeToneMappingMode: ToneMappingMode;
   private gtaoNormalPrepass = false;
   private gtaoSamplesCount = 0;
@@ -403,10 +662,29 @@ export class EnginePostPipeline {
     this.gtaoThicknessConfig = config?.gtaoThickness;
     this.gtaoScaleConfig = config?.gtaoScale;
     this.gtaoTemporalConfig = config?.enableGtaoTemporalFiltering;
+    this.enableGtaoBentFactor = config?.enableGtaoBentFactor ?? true;
+    this.ssaoRadiusConfig = config?.ssaoRadius;
+    this.ssaoIntensityConfig = config?.ssaoIntensity;
+    this.ssaoBiasConfig = config?.ssaoBias;
+    this.contactShadowMaxDistConfig = config?.contactShadowMaxDistance;
+    this.contactShadowThicknessConfig = config?.contactShadowThickness;
+    this.contactShadowIntensityConfig = config?.contactShadowIntensity;
+    this.sunLight = config?.sunLight ?? null;
+
     const enableBloom = config?.enableBloom ?? quality !== 'mobile-balanced';
-    const enableFxaa = config?.enableFxaa ?? true;
-    const enableGtao = config?.enableGtao ?? (isWebGPU ? quality !== 'mobile-balanced' : false);
-    this.fxaaEnabled = enableFxaa;
+    this.bloomMode = config?.bloomMode ?? 'dual';
+    this.aaMode =
+      config?.aaMode ??
+      (config?.enableFxaa === false ? 'none' : quality === 'high-60hz' ? 'smaa' : 'fxaa');
+    this.fxaaEnabled = this.aaMode === 'fxaa';
+
+    this.gtaoEnabled = config?.enableGtao ?? (isWebGPU ? quality !== 'mobile-balanced' : false);
+    this.ssaoEnabled =
+      config?.enableSsao ?? (!isWebGPU && !this.gtaoEnabled && quality === 'high-60hz');
+    this.contactShadowsEnabled =
+      Boolean(this.sunLight) &&
+      (config?.enableContactShadows ?? (isWebGPU && quality === 'high-60hz'));
+    this.softParticlesDepthRequested = Boolean(config?.softParticlesDepthRequested);
 
     const tmMode = config?.toneMapping ?? 'agx';
     this.activeToneMappingMode = tmMode;
@@ -430,26 +708,30 @@ export class EnginePostPipeline {
     }
 
     this.pipeline = new RenderPipeline(renderer);
-    // Must be false so `renderOutput()` runs explicitly BEFORE CDL + LUT + Vignette + `fxaa()`
+    // Must be false so `renderOutput()` runs explicitly BEFORE CDL + LUT + Vignette + AA
     this.pipeline.outputColorTransform = false;
 
     this.scenePass = pass(scene, camera);
-    this.rebuildGtao(enableGtao);
+    this.syncPrePassAndContextEffects();
 
-    const sceneColor = this.scenePass.getTextureNode('output') as unknown as Node<'vec4'>;
-    const balancedHdr = vec4(
-      sceneColor.rgb.mul(this.uWhiteBalance),
-      sceneColor.a,
-    ) as unknown as Node<'vec4'>;
+    const balancedHdr = this.buildBalancedHdrNode();
 
     let hdrNode: Node = balancedHdr;
     if (enableBloom) {
       const strength = config?.bloomStrength ?? 0.32;
       const radius = config?.bloomRadius ?? 0.38;
       const threshold = config?.bloomThreshold ?? 0.88;
-      const smoothWidth = config?.bloomSmoothWidth ?? DEFAULT_BLOOM_SMOOTH_WIDTH;
-      this.bloomNode = bloom(balancedHdr, strength, radius, threshold);
-      this.bloomNode.smoothWidth.value = Math.max(1e-4, smoothWidth);
+      const smoothWidth = Math.max(1e-4, config?.bloomSmoothWidth ?? DEFAULT_BLOOM_SMOOTH_WIDTH);
+      if (this.bloomMode === 'legacy') {
+        const legacyBloom = bloom(balancedHdr as unknown as Node<'vec4'>, strength, radius, threshold);
+        legacyBloom.smoothWidth.value = smoothWidth;
+        this.bloomNode = legacyBloom;
+      } else {
+        this.bloomNode = dualKawaseBloom(balancedHdr, strength, radius, threshold, {
+          mipCount: quality === 'mobile-balanced' ? DUAL_BLOOM_MOBILE_MIPS : DUAL_BLOOM_DESKTOP_MIPS,
+          smoothWidth,
+        });
+      }
       hdrNode = (balancedHdr as unknown as { add: (n: Node) => Node }).add(this.bloomNode);
     } else {
       this.bloomNode = null;
@@ -458,10 +740,19 @@ export class EnginePostPipeline {
     this.ldrBaseOutputNode = renderOutput(hdrNode);
 
     const lookOutput = this.buildLookNode();
-    if (enableFxaa) {
-      const fxaaInputRtt = rtt(lookOutput, null, null, { depthBuffer: false }) as unknown as NonNullable<
-        EnginePostPipeline['fxaaInputRtt']
-      >;
+    if (this.aaMode === 'smaa') {
+      const smaaInputRtt = rtt(lookOutput, null, null, {
+        type: THREE.UnsignedByteType,
+        depthBuffer: false,
+      }) as unknown as RttNodeHandle;
+      this.smaaInputRtt = smaaInputRtt;
+      const smaaNode = engineSmaa(smaaInputRtt as unknown as TextureNode);
+      this.smaaNode = smaaNode;
+      this.pipeline.outputNode = this.hudOverlay
+        ? this.hudOverlay.composeOverLdrNode(smaaNode)
+        : smaaNode;
+    } else if (this.aaMode === 'fxaa') {
+      const fxaaInputRtt = rtt(lookOutput, null, null, { depthBuffer: false }) as unknown as RttNodeHandle;
       this.fxaaInputRtt = fxaaInputRtt;
       const fxaaNode = fxaa(fxaaInputRtt) as unknown as NonNullable<EnginePostPipeline['fxaaNode']>;
       this.fxaaNode = fxaaNode;
@@ -469,13 +760,64 @@ export class EnginePostPipeline {
         ? this.hudOverlay.composeOverLdrNode(fxaaNode)
         : fxaaNode;
     } else {
-      this.fxaaInputRtt = null;
-      this.fxaaNode = null;
       this.pipeline.outputNode = this.hudOverlay
         ? this.hudOverlay.composeOverLdrNode(lookOutput)
         : lookOutput;
     }
     this.pipeline.needsUpdate = true;
+  }
+
+  private buildBalancedHdrNode(): Node<'vec4'> {
+    const sceneColor = this.scenePass.getTextureNode('output') as unknown as Node<'vec4'>;
+    let balancedHdr = vec4(
+      sceneColor.rgb.mul(this.uWhiteBalance),
+      sceneColor.a,
+    ) as unknown as Node<'vec4'>;
+
+    if (this.ssaoEnabled && this.opaquePrePassNode) {
+      const depthTexNode = this.opaquePrePassNode.getTextureNode('depth') as TextureNode;
+      const ssao = this.ssaoNode ?? createWebGlSsao(depthTexNode, this.camera);
+      ssao.setDepthNode(depthTexNode);
+      if (this.ssaoRadiusConfig !== undefined) {
+        ssao.radius.value = Math.max(0.05, safeFinite(this.ssaoRadiusConfig, ssao.radius.value));
+      }
+      if (this.ssaoIntensityConfig !== undefined) {
+        ssao.intensity.value = Math.max(
+          0,
+          safeFinite(this.ssaoIntensityConfig, ssao.intensity.value),
+        );
+      }
+      if (this.ssaoBiasConfig !== undefined) {
+        ssao.bias.value = Math.max(0, safeFinite(this.ssaoBiasConfig, ssao.bias.value));
+      }
+      if (this.lastWidth > 0 && this.lastHeight > 0) {
+        ssao.setSize(this.lastWidth, this.lastHeight);
+      }
+      this.ssaoNode = ssao;
+      balancedHdr = applySsaoPostScenePassHdr(
+        balancedHdr,
+        ssao.getTextureNode(),
+        depthTexNode,
+        this.camera,
+      );
+    } else {
+      this.ssaoNode?.dispose();
+      this.ssaoNode = null;
+      this.ssaoEnabled = false;
+    }
+
+    return balancedHdr;
+  }
+
+  private rebuildHdrAndOutputGraph(): void {
+    const balancedHdr = this.buildBalancedHdrNode();
+    let hdrNode: Node = balancedHdr;
+    if (this.bloomNode) {
+      this.bloomNode.inputNode = balancedHdr;
+      hdrNode = (balancedHdr as unknown as { add: (n: Node) => Node }).add(this.bloomNode);
+    }
+    this.ldrBaseOutputNode = renderOutput(hdrNode);
+    this.rebuildOutputGraph();
   }
 
   private buildLookNode(): Node {
@@ -517,15 +859,29 @@ export class EnginePostPipeline {
   private rebuildOutputGraph(): void {
     const lookOutput = this.buildLookNode();
     let postAaOutput: Node = lookOutput;
-    if (this.fxaaEnabled && this.fxaaInputRtt && this.fxaaNode) {
-      this.fxaaInputRtt.node = lookOutput;
-      this.fxaaInputRtt.textureNeedsUpdate = true;
-      if (this.fxaaInputRtt._quadMesh?.material) {
-        this.fxaaInputRtt._quadMesh.material.fragmentNode = lookOutput;
-        this.fxaaInputRtt._quadMesh.material.needsUpdate = true;
+    const activeRtt =
+      this.aaMode === 'smaa'
+        ? this.smaaInputRtt
+        : this.aaMode === 'fxaa'
+          ? this.fxaaInputRtt
+          : null;
+    const activeAaNode =
+      this.aaMode === 'smaa'
+        ? this.smaaNode
+        : this.aaMode === 'fxaa'
+          ? this.fxaaNode
+          : null;
+
+    if (activeRtt && activeAaNode) {
+      activeRtt.node = lookOutput;
+      activeRtt.textureNeedsUpdate = true;
+      if (activeRtt._quadMesh?.material) {
+        activeRtt._quadMesh.material.fragmentNode = lookOutput;
+        activeRtt._quadMesh.material.needsUpdate = true;
       }
-      postAaOutput = this.fxaaNode;
+      postAaOutput = activeAaNode;
     }
+
     this.pipeline.outputNode = this.hudOverlay
       ? this.hudOverlay.composeOverLdrNode(postAaOutput)
       : postAaOutput;
@@ -544,8 +900,24 @@ export class EnginePostPipeline {
     return this.webgpuBackend;
   }
 
+  public getAaMode(): AaMode {
+    return this.aaMode;
+  }
+
+  public getBloomMode(): BloomMode {
+    return this.bloomMode;
+  }
+
+  public get isSoftParticlesDepthRequested(): boolean {
+    return this.softParticlesDepthRequested;
+  }
+
   public get isFxaaEnabled(): boolean {
     return this.fxaaEnabled;
+  }
+
+  public get isSmaaEnabled(): boolean {
+    return this.aaMode === 'smaa' && this.smaaNode !== null;
   }
 
   public get isBloomEnabled(): boolean {
@@ -581,6 +953,14 @@ export class EnginePostPipeline {
     return this.aoNode !== null;
   }
 
+  public get isSsaoEnabled(): boolean {
+    return this.ssaoNode !== null;
+  }
+
+  public get isContactShadowsEnabled(): boolean {
+    return this.contactShadowsNode !== null;
+  }
+
   public get hasNormalPrePass(): boolean {
     return this.gtaoNormalPrepass;
   }
@@ -601,6 +981,14 @@ export class EnginePostPipeline {
     return this.fxaaInputRtt?.renderTarget ?? null;
   }
 
+  public get smaaRenderTarget(): THREE.RenderTarget | null {
+    return this.smaaInputRtt?.renderTarget ?? null;
+  }
+
+  public getOpaqueDepthTextureNode(): Node | null {
+    return this.opaquePrePassNode ? this.opaquePrePassNode.getTextureNode('depth') : null;
+  }
+
   public getCapabilities(): PostPipelineCapabilities {
     return {
       quality: this.quality,
@@ -609,6 +997,12 @@ export class EnginePostPipeline {
       isGtaoEnabled: this.aoNode !== null,
       isBloomEnabled: this.bloomNode !== null,
       isFxaaEnabled: this.fxaaEnabled,
+      isSmaaEnabled: this.isSmaaEnabled,
+      isSsaoEnabled: this.isSsaoEnabled,
+      isContactShadowsEnabled: this.isContactShadowsEnabled,
+      aaMode: this.aaMode,
+      bloomMode: this.bloomMode,
+      hasOpaqueDepthPrePass: this.opaquePrePassNode !== null,
     };
   }
 
@@ -641,28 +1035,91 @@ export class EnginePostPipeline {
   public getDebugPassNodes(): {
     readonly scenePass: PassNode;
     readonly aoPrePassNode: PassNode | null;
+    readonly opaquePrePassNode: PassNode | null;
     readonly aoNode: GTAONode | null;
-    readonly aoBlurNode: BilateralBlurNode | null;
+    readonly aoBlurNode: DepthAwareAoBlurNode | null;
+    readonly ssaoNode: WebGlSsaoNode | null;
+    readonly contactShadowsNode: ContactShadowsNode | null;
+    readonly smaaNode: EngineSmaaNode | null;
   } {
     return {
       scenePass: this.scenePass,
-      aoPrePassNode: this.aoPrePassNode,
+      aoPrePassNode: this.opaquePrePassNode,
+      opaquePrePassNode: this.opaquePrePassNode,
       aoNode: this.aoNode,
       aoBlurNode: this.aoBlurNode,
+      ssaoNode: this.ssaoNode,
+      contactShadowsNode: this.contactShadowsNode,
+      smaaNode: this.smaaNode,
     };
   }
 
-  /** Estimates resident GPU VRAM allocated for half-res GTAO, bilateral blur RTs, prepass, and blue-noise LUT. */
+  /** Estimates resident GPU VRAM allocated for half-res GTAO, depth-aware blur RTs, prepass, and blue-noise LUT. */
   public getGtaoVramBytes(width: number, height: number): number {
     if (!this.aoNode) return 0;
     const hw = Math.max(1, Math.round(width * 0.5));
     const hh = Math.max(1, Math.round(height * 0.5));
     const aoRtBytes = hw * hh * 1; // RedFormat UnsignedByte
-    const blurRtBytes = hw * hh * 4 * 2; // horizontal + vertical RGBA8
+    const blurRtBytes = hw * hh * 1 * 2; // horizontal + vertical RedFormat UnsignedByte (SOTA-2)
     const prepassBytes = this.gtaoNormalPrepass
       ? width * height * 8 + width * height * 4 // HalfFloat RGBA normals + depth
       : width * height * 4; // Depth only
     return BLUE_NOISE_LUT_BYTES + aoRtBytes + blurRtBytes + prepassBytes;
+  }
+
+  /** Estimates resident GPU VRAM across all EnginePostPipeline targets, LUTs, AA, Bloom, AO, and Contact Shadows. */
+  public getPostVramBytes(width: number, height: number): number {
+    const w = Math.max(1, Math.floor(width));
+    const h = Math.max(1, Math.floor(height));
+    const px = w * h;
+    const hw = Math.max(1, Math.round(w * 0.5));
+    const hh = Math.max(1, Math.round(h * 0.5));
+
+    let total = 0;
+
+    if (this.opaquePrePassNode) {
+      total += this.opaquePrePassHasNormals ? px * (8 + 4) : px * 4;
+    }
+
+    if (this.aoNode) {
+      total += BLUE_NOISE_LUT_BYTES + hw * hh * 1 + hw * hh * 2;
+    }
+
+    if (this.ssaoNode) {
+      total += this.ssaoNode.getVramBytes(w, h);
+    }
+
+    if (this.contactShadowsNode) {
+      total += this.contactShadowsNode.getVramBytes(w, h);
+    }
+
+    if (this.bloomNode) {
+      if (this.bloomNode instanceof DualKawaseBloomNode) {
+        total += this.bloomNode.getVramBytes(w, h);
+      } else {
+        let bw = Math.max(1, Math.floor(w * 0.5));
+        let bh = Math.max(1, Math.floor(h * 0.5));
+        total += bw * bh * 8;
+        for (let i = 0; i < 5; i++) {
+          total += bw * bh * 8 * 2;
+          bw = Math.max(1, Math.floor(bw / 2));
+          bh = Math.max(1, Math.floor(bh / 2));
+        }
+      }
+    }
+
+    if (this.aaMode === 'smaa' && this.smaaNode) {
+      total += px * 4; // smaaInputRtt (RGBA8 UnsignedByteType)
+      total += this.smaaNode.getVramBytes(w, h);
+    } else if (this.aaMode === 'fxaa' && this.fxaaInputRtt) {
+      total += px * 8; // fxaaInputRtt (HalfFloatType)
+    }
+
+    if (this.lutTexture) {
+      total += this.lutSize * this.lutSize * this.lutSize * 4;
+    }
+
+    return total;
   }
 
   /** Mutates bloom uniforms in-place with zero shader recompilation or object allocation. */
@@ -743,11 +1200,15 @@ export class EnginePostPipeline {
     return true;
   }
 
-  /** Mutates `GTAONode` uniforms in-place with zero shader recompilation. */
+  /** Mutates `GTAONode` and `DepthAwareAoBlurNode` uniforms in-place with zero shader recompilation. */
   public setGtaoUniforms(params: GtaoUniformParams): boolean {
     if (!this.aoNode) return false;
     if (params.radius !== undefined) {
-      this.aoNode.radius.value = Math.max(0.01, safeFinite(params.radius, this.aoNode.radius.value));
+      const nextRadius = Math.max(0.01, safeFinite(params.radius, this.aoNode.radius.value));
+      this.aoNode.radius.value = nextRadius;
+      if (this.aoBlurNode) {
+        this.aoBlurNode.radius.value = nextRadius;
+      }
     }
     if (params.thickness !== undefined) {
       this.aoNode.thickness.value = Math.max(
@@ -757,6 +1218,74 @@ export class EnginePostPipeline {
     }
     if (params.scale !== undefined) {
       this.aoNode.scale.value = Math.max(0, safeFinite(params.scale, this.aoNode.scale.value));
+    }
+    return true;
+  }
+
+  /** Mutates `WebGlSsaoNode` uniforms in-place with zero shader recompilation. */
+  public setSsaoUniforms(params: {
+    readonly radius?: number;
+    readonly intensity?: number;
+    readonly bias?: number;
+  }): boolean {
+    if (params.radius !== undefined) {
+      this.ssaoRadiusConfig = Math.max(0.05, safeFinite(params.radius, this.ssaoRadiusConfig ?? 0.5));
+    }
+    if (params.intensity !== undefined) {
+      this.ssaoIntensityConfig = Math.max(
+        0,
+        safeFinite(params.intensity, this.ssaoIntensityConfig ?? 1.0),
+      );
+    }
+    if (params.bias !== undefined) {
+      this.ssaoBiasConfig = Math.max(0, safeFinite(params.bias, this.ssaoBiasConfig ?? 0.025));
+    }
+    if (!this.ssaoNode) return false;
+    if (this.ssaoRadiusConfig !== undefined) {
+      this.ssaoNode.radius.value = this.ssaoRadiusConfig;
+    }
+    if (this.ssaoIntensityConfig !== undefined) {
+      this.ssaoNode.intensity.value = this.ssaoIntensityConfig;
+    }
+    if (this.ssaoBiasConfig !== undefined) {
+      this.ssaoNode.bias.value = this.ssaoBiasConfig;
+    }
+    return true;
+  }
+
+  /** Mutates `ContactShadowsNode` uniforms in-place with zero shader recompilation. */
+  public setContactShadowsUniforms(params: {
+    readonly maxDistance?: number;
+    readonly thickness?: number;
+    readonly intensity?: number;
+  }): boolean {
+    if (params.maxDistance !== undefined) {
+      this.contactShadowMaxDistConfig = Math.max(
+        0.01,
+        safeFinite(params.maxDistance, this.contactShadowMaxDistConfig ?? 0.32),
+      );
+    }
+    if (params.thickness !== undefined) {
+      this.contactShadowThicknessConfig = Math.max(
+        0.001,
+        safeFinite(params.thickness, this.contactShadowThicknessConfig ?? 0.035),
+      );
+    }
+    if (params.intensity !== undefined) {
+      this.contactShadowIntensityConfig = Math.max(
+        0,
+        safeFinite(params.intensity, this.contactShadowIntensityConfig ?? 1.0),
+      );
+    }
+    if (!this.contactShadowsNode) return false;
+    if (this.contactShadowMaxDistConfig !== undefined) {
+      this.contactShadowsNode.maxDistance.value = this.contactShadowMaxDistConfig;
+    }
+    if (this.contactShadowThicknessConfig !== undefined) {
+      this.contactShadowsNode.thickness.value = this.contactShadowThicknessConfig;
+    }
+    if (this.contactShadowIntensityConfig !== undefined) {
+      this.contactShadowsNode.shadowIntensity.value = this.contactShadowIntensityConfig;
     }
     return true;
   }
@@ -813,42 +1342,65 @@ export class EnginePostPipeline {
   private disposeGtaoResources(): void {
     this.aoBlurNode?.dispose();
     this.aoNode?.dispose();
-    this.aoPrePassNode?.dispose();
     this.blueNoiseTexture?.dispose();
     this.aoBlurNode = null;
     this.aoNode = null;
-    this.aoPrePassNode = null;
     this.blueNoiseTexture = null;
     this.gtaoNormalPrepass = false;
     this.gtaoSamplesCount = 0;
   }
 
-  private rebuildGtao(enableGtao: boolean): void {
+  private syncPrePassAndContextEffects(): boolean {
+    const needNormals = this.webgpuBackend && this.gtaoEnabled && this.quality === 'high-60hz';
+    const needDepth =
+      needNormals ||
+      this.gtaoEnabled ||
+      this.ssaoEnabled ||
+      this.contactShadowsEnabled ||
+      (this.softParticlesDepthRequested && this.quality !== 'mobile-balanced');
+
+    let prePassChanged = false;
+    if (!needDepth) {
+      if (this.opaquePrePassNode !== null) {
+        this.opaquePrePassNode.dispose();
+        this.opaquePrePassNode = null;
+        this.opaquePrePassHasNormals = false;
+        prePassChanged = true;
+      }
+    } else if (this.opaquePrePassNode === null || this.opaquePrePassHasNormals !== needNormals) {
+      this.opaquePrePassNode?.dispose();
+      if (needNormals) {
+        const prePass = pass(this.scene, this.camera);
+        prePass.transparent = false;
+        prePass.setMRT(mrt({ output: normalView }));
+        this.opaquePrePassNode = prePass;
+        this.opaquePrePassHasNormals = true;
+      } else {
+        const dPass = depthPass(this.scene, this.camera);
+        dPass.transparent = false;
+        this.opaquePrePassNode = dPass;
+        this.opaquePrePassHasNormals = false;
+      }
+      if (this.lastWidth > 0 && this.lastHeight > 0) {
+        this.opaquePrePassNode.setSize(this.lastWidth, this.lastHeight);
+      }
+      prePassChanged = true;
+    }
+
+    // 1. Rebuild GTAO (+ DepthAwareAoBlur + 4-tap bilateral upsample + optional bent-sky factor)
     this.disposeGtaoResources();
+    let aoContextNode: Node | null = null;
 
-    setPassContextNode(this.scenePass, null);
-
-    if (enableGtao) {
-      const useNormalPrepass = this.quality === 'high-60hz';
+    if (this.gtaoEnabled && this.opaquePrePassNode) {
+      const useNormalPrepass = this.opaquePrePassHasNormals;
       this.gtaoNormalPrepass = useNormalPrepass;
       const samples = this.gtaoSamplesConfig ?? (useNormalPrepass ? 12 : 8);
       this.gtaoSamplesCount = samples;
 
-      let depthTexNode: Node;
-      let normalTexNode: Node | null = null;
-      if (useNormalPrepass) {
-        const prePass = pass(this.scene, this.camera);
-        prePass.transparent = false;
-        prePass.setMRT(mrt({ output: normalView }));
-        this.aoPrePassNode = prePass;
-        depthTexNode = prePass.getTextureNode('depth');
-        normalTexNode = prePass.getTextureNode('output');
-      } else {
-        const dPass = depthPass(this.scene, this.camera);
-        dPass.transparent = false;
-        this.aoPrePassNode = dPass;
-        depthTexNode = dPass.getTextureNode('depth');
-      }
+      const depthTexNode = this.opaquePrePassNode.getTextureNode('depth');
+      const normalTexNode = useNormalPrepass
+        ? this.opaquePrePassNode.getTextureNode('output')
+        : null;
 
       const gtao = ao(depthTexNode, normalTexNode as unknown as Node, this.camera);
       gtao.resolutionScale = 0.5;
@@ -860,49 +1412,137 @@ export class EnginePostPipeline {
       if (this.gtaoScaleConfig !== undefined) {
         gtao.scale.value = Math.max(0, this.gtaoScaleConfig);
       }
-      // Temporal slice rotation requires TAA (TRAANode) per GTAONode.js:166-176; keep OFF with FXAA-only output
       gtao.useTemporalFiltering = this.gtaoTemporalConfig ?? false;
 
-      // Replace default 5x5 magic-square noise with our 64x64 deterministic Blue-Noise LUT (16 KiB)
       const bnTex = createBlueNoise64Texture();
       this.blueNoiseTexture = bnTex;
       replaceGtaoNoiseTexture(gtao, bnTex);
 
-      const blur = bilateralBlur(gtao.getTextureNode(), undefined, 4, 0.1);
+      const blur = new DepthAwareAoBlurNode(
+        gtao.getTextureNode(),
+        depthTexNode,
+        this.camera,
+        2.0,
+        gtao.radius.value,
+      );
       this.aoNode = gtao;
       this.aoBlurNode = blur;
 
-      setPassContextNode(
-        this.scenePass,
-        builtinAOContext(
-          (blur.getTextureNode() as unknown as { sample: (u: Node) => { r: Node } }).sample(screenUV).r,
-        ),
+      const upsampledAo = upsampleAoDepthAware(
+        blur.getTextureNode(),
+        depthTexNode,
+        this.camera,
       );
+      aoContextNode =
+        this.enableGtaoBentFactor && useNormalPrepass
+          ? applyDirectionalSkyBentFactor(upsampledAo)
+          : upsampledAo;
 
       if (this.lastWidth > 0 && this.lastHeight > 0) {
-        this.aoPrePassNode?.setSize(this.lastWidth, this.lastHeight);
-        this.aoNode?.setSize(this.lastWidth, this.lastHeight);
+        this.aoNode.setSize(this.lastWidth, this.lastHeight);
+        this.aoBlurNode.setSize(this.lastWidth, this.lastHeight);
       }
     }
 
+    // 2. Manage Contact Shadows (applied ONLY to sunLight via builtinShadowContext)
+    if (this.contactShadowsEnabled && this.sunLight && this.opaquePrePassNode) {
+      const depthTexNode = this.opaquePrePassNode.getTextureNode('depth');
+      if (!this.contactShadowsNode || prePassChanged) {
+        this.contactShadowsNode?.dispose();
+        this.contactShadowsNode = createContactShadows(depthTexNode, this.camera, this.sunLight, {
+          maxDistance: this.contactShadowMaxDistConfig,
+          thickness: this.contactShadowThicknessConfig,
+          shadowIntensity: this.contactShadowIntensityConfig,
+        });
+        if (this.lastWidth > 0 && this.lastHeight > 0) {
+          this.contactShadowsNode.setSize(this.lastWidth, this.lastHeight);
+        }
+      }
+    } else if (this.contactShadowsNode) {
+      this.contactShadowsNode.dispose();
+      this.contactShadowsNode = null;
+    }
+
+    // 3. Keep SSAO depth reference synced if pre-pass node changed
+    if (this.ssaoNode && this.opaquePrePassNode) {
+      this.ssaoNode.setDepthNode(this.opaquePrePassNode.getTextureNode('depth'));
+    }
+
+    // 4. Combine builtinAOContext + builtinShadowContext cleanly on scenePass
+    const ctxData: Record<string, unknown> = {};
+    if (aoContextNode) {
+      ctxData.ao = aoContextNode;
+    }
+    if (this.contactShadowsNode && this.sunLight) {
+      ctxData.shadow = this.contactShadowsNode.getTextureNode().sample(screenUV).r;
+      ctxData.shadowLight = this.sunLight;
+    }
+    setPassContextNode(
+      this.scenePass,
+      Object.keys(ctxData).length > 0 ? context(null as unknown as Node, ctxData) : null,
+    );
+
     this.pipeline.needsUpdate = true;
+    return prePassChanged;
   }
 
   /**
    * Dynamically enables or disables GTAO at runtime, disposing previous AO targets
-   * and marking the scene pass / pipeline dirty for graph recompilation.
-   * Safe no-op on WebGL 2 pipelines that do not enable GTAO or when unchanged.
+   * and preserving `opaquePrePassNode` whenever another depth consumer (Contact Shadows,
+   * SSAO, or Soft Particles) still requires it.
    */
   public setGtaoEnabled(enabled: boolean): boolean {
     if (this.disposed) return false;
     if (!this.webgpuBackend && enabled) {
       return false;
     }
-    const currentlyEnabled = this.aoNode !== null;
-    if (currentlyEnabled === enabled) {
+    if (this.gtaoEnabled === enabled && (this.aoNode !== null) === enabled) {
       return false;
     }
-    this.rebuildGtao(enabled);
+    this.gtaoEnabled = enabled;
+    const changed = this.syncPrePassAndContextEffects();
+    if (changed && this.ssaoNode && this.ldrBaseOutputNode) {
+      this.rebuildHdrAndOutputGraph();
+    }
+    return true;
+  }
+
+  /** Dynamically enables or disables WebGL2 Post-Pass SSAO while preserving shared prepass invariants. */
+  public setSsaoEnabled(enabled: boolean): boolean {
+    if (this.disposed) return false;
+    if (this.ssaoEnabled === enabled && (this.ssaoNode !== null) === enabled) {
+      return false;
+    }
+    this.ssaoEnabled = enabled;
+    this.syncPrePassAndContextEffects();
+    this.rebuildHdrAndOutputGraph();
+    return true;
+  }
+
+  /** Dynamically enables or disables Screen-Space Contact Shadows (`sunLight` only). */
+  public setContactShadowsEnabled(enabled: boolean): boolean {
+    if (this.disposed) return false;
+    if (enabled && !this.sunLight) return false;
+    if (this.contactShadowsEnabled === enabled && (this.contactShadowsNode !== null) === enabled) {
+      return false;
+    }
+    this.contactShadowsEnabled = enabled;
+    this.syncPrePassAndContextEffects();
+    return true;
+  }
+
+  /**
+   * Requests or releases the shared `opaquePrePassNode` depth texture for soft particles
+   * without triggering `viewportDepthTexture()` pass splits.
+   */
+  public setSoftParticlesDepthRequested(requested: boolean): boolean {
+    if (this.disposed) return false;
+    if (this.softParticlesDepthRequested === requested) return false;
+    this.softParticlesDepthRequested = requested;
+    const changed = this.syncPrePassAndContextEffects();
+    if (changed && this.ssaoNode && this.ldrBaseOutputNode) {
+      this.rebuildHdrAndOutputGraph();
+    }
     return true;
   }
 
@@ -914,8 +1554,12 @@ export class EnginePostPipeline {
     this.lastWidth = width;
     this.lastHeight = height;
     this.scenePass.setSize(width, height);
-    this.aoPrePassNode?.setSize(width, height);
+    this.opaquePrePassNode?.setSize(width, height);
     this.aoNode?.setSize(width, height);
+    this.aoBlurNode?.setSize(width, height);
+    this.ssaoNode?.setSize(width, height);
+    this.contactShadowsNode?.setSize(width, height);
+    this.smaaNode?.setSize(width, height);
 
     resizeBloomNodeSafely(this.bloomNode, width, height);
   }
@@ -933,12 +1577,40 @@ export class EnginePostPipeline {
     this.lutTexture = null;
     this.bloomNode?.dispose();
     this.disposeGtaoResources();
+    this.ssaoNode?.dispose();
+    this.ssaoNode = null;
+    this.contactShadowsNode?.dispose();
+    this.contactShadowsNode = null;
+    this.opaquePrePassNode?.dispose();
+    this.opaquePrePassNode = null;
+    this.opaquePrePassHasNormals = false;
     this.fxaaInputRtt?.dispose?.();
     if (this.fxaaNode?.textureNode && this.fxaaNode.textureNode !== this.fxaaInputRtt) {
       this.fxaaNode.textureNode.dispose?.();
     }
     this.fxaaNode?.dispose?.();
+    this.smaaInputRtt?.dispose?.();
+    this.smaaNode?.dispose();
     this.scenePass.dispose();
     this.pipeline.dispose();
   }
 }
+
+export {
+  DUAL_BLOOM_DESKTOP_MIPS,
+  DUAL_BLOOM_MOBILE_MIPS,
+  DualKawaseBloomNode,
+  dualKawaseBloom,
+  EngineSmaaNode,
+  SMAA_AREA_TEX_HEIGHT,
+  SMAA_AREA_TEX_WIDTH,
+  SMAA_SEARCH_TEX_HEIGHT,
+  SMAA_SEARCH_TEX_WIDTH,
+  engineSmaa,
+  WebGlSsaoNode,
+  applySsaoPostScenePassHdr,
+  createWebGlSsao,
+  upsampleAoDepthAware,
+  ContactShadowsNode,
+  createContactShadows,
+};

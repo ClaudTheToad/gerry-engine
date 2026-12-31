@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import {
   IndirectStorageBufferAttribute,
   MeshBasicNodeMaterial,
+  MeshPhysicalNodeMaterial,
   MeshStandardNodeMaterial,
   StorageBufferAttribute,
   type ComputeNode,
@@ -53,11 +54,19 @@ import {
 } from '@gerry-engine/abi';
 import type { IndirectCullStats, PbrMaterialSpec, QualityPreset } from './types.js';
 import { createVatSampleNodes } from './tsl-vat.js';
-import { acquireProceduralMaterialPreset } from './procedural-pbr-assets.js';
+import {
+  PROCEDURAL_MATERIAL_PRESETS,
+  acquireProceduralMaterialPreset,
+} from './procedural-pbr-assets.js';
 import {
   applyAnimVariationAndFxToMaterial,
   applyGeometricSpecularAA,
+  applySurfaceDetailLayersToMaterial,
+  applyWetDiffuseRoughnessNode,
+  applyWorldMacroBreakup,
+  createDissolveKeepMaskNode,
   isDesktopWebGpuHexAllowed,
+  resolveEffectiveDiffuseRoughness,
   sampleHexTiledPbrTriplet,
 } from './tsl-surface-quality.js';
 import type { ClusteredLightingSystem } from './clustered-lighting.js';
@@ -335,20 +344,38 @@ export function createCohortNodeMaterial(
   const effectiveMetalness =
     spec.metalness ?? (ownedPresetSet ? 1.0 : undefined);
 
+  const presetCfg = spec.materialPreset
+    ? PROCEDURAL_MATERIAL_PRESETS[spec.materialPreset]
+    : undefined;
+  const effectiveDiffuseRoughness = !spec.unlit
+    ? resolveEffectiveDiffuseRoughness(spec.diffuseRoughness, presetCfg?.diffuseRoughness)
+    : 0;
+  const useEonDiffuse = !spec.unlit && effectiveDiffuseRoughness > 0;
+
   const mat = (
     spec.unlit
       ? new MeshBasicNodeMaterial({
           name: spec.name ?? 'CohortUnlitTSLMaterial',
           color: spec.emissive ?? spec.color ?? 0xffffff,
         })
-      : new MeshStandardNodeMaterial({
-          name: spec.name ?? 'CohortPbrTSLMaterial',
-          color: spec.color ?? (ownedPresetSet ? 0xffffff : 0xd8dee9),
-          roughness: effectiveRoughness ?? 0.55,
-          metalness: effectiveMetalness ?? 0.25,
-          emissive: spec.emissive ?? 0x000000,
-          emissiveIntensity: spec.emissiveIntensity ?? 0.0,
-        })
+      : useEonDiffuse
+        ? new MeshPhysicalNodeMaterial({
+            name: spec.name ?? 'CohortPbrEonTSLMaterial',
+            color: spec.color ?? (ownedPresetSet ? 0xffffff : 0xd8dee9),
+            roughness: effectiveRoughness ?? 1.0,
+            metalness: effectiveMetalness ?? 0.25,
+            emissive: spec.emissive ?? 0x000000,
+            emissiveIntensity: spec.emissiveIntensity ?? 0.0,
+            diffuseRoughness: effectiveDiffuseRoughness,
+          })
+        : new MeshStandardNodeMaterial({
+            name: spec.name ?? 'CohortPbrTSLMaterial',
+            color: spec.color ?? (ownedPresetSet ? 0xffffff : 0xd8dee9),
+            roughness: effectiveRoughness ?? 0.55,
+            metalness: effectiveMetalness ?? 0.25,
+            emissive: spec.emissive ?? 0x000000,
+            emissiveIntensity: spec.emissiveIntensity ?? 0.0,
+          })
   ) as MeshStandardNodeMaterial;
 
   if (ownedPresetSet) {
@@ -363,6 +390,7 @@ export function createCohortNodeMaterial(
       spec.antiTiling === 'hex',
   );
 
+  // 1. Base / Fused Hex PBR sampling
   if (!spec.unlit) {
     const hexTriplet = useHexTiling
       ? sampleHexTiledPbrTriplet(
@@ -406,6 +434,9 @@ export function createCohortNodeMaterial(
     }
     if (spec.emissiveMap) {
       mat.emissiveMap = spec.emissiveMap;
+    }
+    if (useEonDiffuse && spec.materialPreset === 'wet-asphalt') {
+      applyWetDiffuseRoughnessNode(mat, effectiveDiffuseRoughness, mat.roughnessNode);
     }
   }
 
@@ -519,6 +550,16 @@ export function createCohortNodeMaterial(
     return quatRotateTSL(rotQuat, localPos.mul(posScale.w)).add(posScale.xyz);
   })();
 
+  // 2. Macro world-space breakup (when hex-tiling is off) + D1 per-instance variation/fx
+  const hasPreset = Boolean(spec.materialPreset);
+  const enableMacroBreakup =
+    !spec.unlit &&
+    !useHexTiling &&
+    (spec.macroBreakup === true || (hasPreset && spec.macroBreakup !== false));
+  if (enableMacroBreakup) {
+    applyWorldMacroBreakup(mat, 1.0);
+  }
+
   if (!spec.unlit && hasVat && mainAnimRecNode !== null) {
     // Reuse the single already-loaded RenderAnimRecord vec4 without extra SSBO/DataTexture reads.
     const vAnimVarFx = varying(
@@ -528,9 +569,20 @@ export function createCohortNodeMaterial(
     applyAnimVariationAndFxToMaterial(mat, vAnimVarFx.x, vAnimVarFx.y, {
       tintStrength: spec.variationTintStrength,
       fxMode: spec.fxMode,
+      dissolveScale: spec.dissolveScale,
       flashColor: spec.fxFlashColor,
       flashIntensity: spec.fxFlashIntensity,
     });
+    if (indirectEnabled && spec.fxMode === 'dissolve') {
+      const vShadowDissolveFx = varying(
+        readAnimRecord(false).w,
+        'vCohortShadowDissolveFx',
+      ) as unknown as Node<'float'>;
+      mat.maskShadowNode = createDissolveKeepMaskNode(
+        vShadowDissolveFx,
+        spec.dissolveScale,
+      ) as unknown as typeof mat.maskShadowNode;
+    }
   } else if (!spec.unlit && !hasVat && spec.instanceVariation) {
     const vInstSeed = varying(
       float(resolveArenaIndex(indirectEnabled).bitAnd(uint(255)).add(uint(1))),
@@ -539,15 +591,38 @@ export function createCohortNodeMaterial(
     applyAnimVariationAndFxToMaterial(mat, vInstSeed, float(0.0), {
       tintStrength: spec.variationTintStrength,
       fxMode: spec.fxMode,
+      dissolveScale: spec.dissolveScale,
       flashColor: spec.fxFlashColor,
       flashIntensity: spec.fxFlashIntensity,
     });
   }
 
+  // 3. Pure-ALU Micro-detail normal (Desktop non-mobile on presets) + Curvature wear & cavity AO
+  const isDesktop = quality !== 'mobile-balanced';
+  const enableMicroDetail =
+    !spec.unlit &&
+    (spec.microDetail !== undefined ? spec.microDetail : isDesktop && hasPreset);
+  const enableCurvature =
+    !spec.unlit &&
+    (spec.curvatureWear !== undefined ? spec.curvatureWear : isDesktop && hasPreset);
+  if (enableMicroDetail || enableCurvature) {
+    applySurfaceDetailLayersToMaterial(mat, {
+      hasNormalMap: Boolean(effectiveNormalMap),
+      enableMicroDetail,
+      microDetailScale: spec.microDetailScale ?? presetCfg?.microDetailScale,
+      microDetailStrength: spec.microDetailStrength ?? presetCfg?.microDetailStrength,
+      enableCurvature,
+      curvatureWearStrength: spec.curvatureWearStrength ?? presetCfg?.curvatureWearStrength,
+      cavityAoStrength: spec.cavityAoStrength ?? presetCfg?.cavityAoStrength,
+    });
+  }
+
+  // 4. Clustered Forward+ OBB Decals
   if (!spec.unlit && clusteredLighting) {
     clusteredLighting.applyDecalsToNodeMaterial(mat);
   }
 
+  // 5. Calibrated geometric/detail Specular AA
   if (!spec.unlit && spec.specularAa !== false) {
     mat.roughnessNode = applyGeometricSpecularAA(
       mat.roughnessNode ?? materialRoughness,

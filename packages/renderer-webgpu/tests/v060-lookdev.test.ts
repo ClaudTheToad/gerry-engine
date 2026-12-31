@@ -59,7 +59,7 @@ async function initMockEngineRenderer(opts?: {
 
 describe('Gerry Engine v0.6.0 EngineRenderer Look-Dev Integration', () => {
   it('re-exports v0.6 atmosphere, post-pipeline, and surface-quality APIs cleanly from index.ts', () => {
-    expect(Object.keys(PROCEDURAL_MATERIAL_PRESETS)).toHaveLength(6);
+    expect(Object.keys(PROCEDURAL_MATERIAL_PRESETS)).toHaveLength(9);
     expect(SkyAtmosphereController).toBeTypeOf('function');
     expect(createBranchlessAtmosphereFog).toBeTypeOf('function');
   });

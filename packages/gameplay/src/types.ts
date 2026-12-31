@@ -6,6 +6,7 @@ import type {
   MouseButtonInput,
 } from '@gerry-engine/platform-input';
 import type {
+  AnimFxMode,
   AntiTilingMode,
   DynamicLightDesc,
   NavDebugLayerOptions,
@@ -15,9 +16,12 @@ import type {
   RenderBackendKind,
   ShadowAtlasResolution,
 } from '@gerry-engine/renderer-webgpu';
-export type { AntiTilingMode, ProceduralMaterialPresetName };
+export type { AnimFxMode, AntiTilingMode, ProceduralMaterialPresetName };
 import type {
+  LookAaMode,
+  LookBloomMode,
   LookColorInput,
+  LookContactShadowsPatch,
   LookDevConfig,
   LookDevPatch,
   LookFogPatch,
@@ -26,6 +30,7 @@ import type {
   LookPostPatch,
   LookPresetName,
   LookSkyPatch,
+  LookSsaoPatch,
   LookSunPatch,
 } from '@gerry-engine/renderer-webgpu/look';
 import type {
@@ -133,6 +138,7 @@ export interface ShapeMaterialSpec {
   readonly color?: number | string;
   readonly roughness?: number;
   readonly metalness?: number;
+  readonly diffuseRoughness?: number;
   readonly emissive?: number | string;
   readonly emissiveIntensity?: number;
   readonly albedoMapUrl?: string;
@@ -143,6 +149,15 @@ export interface ShapeMaterialSpec {
   readonly materialPreset?: ProceduralMaterialPresetName;
   readonly antiTiling?: AntiTilingMode;
   readonly specularAa?: boolean;
+  readonly microDetail?: boolean;
+  readonly microDetailScale?: number;
+  readonly microDetailStrength?: number;
+  readonly curvatureWear?: boolean;
+  readonly curvatureWearStrength?: number;
+  readonly cavityAoStrength?: number;
+  readonly macroBreakup?: boolean;
+  readonly fxMode?: AnimFxMode;
+  readonly dissolveScale?: number;
   readonly unlit?: boolean;
   readonly castShadow?: boolean;
   readonly receiveShadow?: boolean;
@@ -1040,6 +1055,14 @@ export interface SceneStaticChunkSpec {
   readonly materialPreset?: ProceduralMaterialPresetName;
   readonly antiTiling?: AntiTilingMode;
   readonly specularAa?: boolean;
+  readonly diffuseRoughness?: number;
+  readonly microDetail?: boolean;
+  readonly microDetailScale?: number;
+  readonly microDetailStrength?: number;
+  readonly curvatureWear?: boolean;
+  readonly curvatureWearStrength?: number;
+  readonly cavityAoStrength?: number;
+  readonly macroBreakup?: boolean;
   readonly excludeNodes?: readonly string[];
   readonly excludePrefixes?: readonly string[];
   readonly dynamicNodes?: readonly string[];
@@ -1052,6 +1075,7 @@ export interface SceneStaticChunkSpec {
         readonly color?: number | string;
         readonly roughness?: number;
         readonly metalness?: number;
+        readonly diffuseRoughness?: number;
         readonly emissive?: number | string;
         readonly emissiveIntensity?: number;
         readonly transparent?: boolean;
@@ -1066,6 +1090,15 @@ export interface SceneStaticChunkSpec {
         readonly materialPreset?: ProceduralMaterialPresetName;
         readonly antiTiling?: AntiTilingMode;
         readonly specularAa?: boolean;
+        readonly microDetail?: boolean;
+        readonly microDetailScale?: number;
+        readonly microDetailStrength?: number;
+        readonly curvatureWear?: boolean;
+        readonly curvatureWearStrength?: number;
+        readonly cavityAoStrength?: number;
+        readonly macroBreakup?: boolean;
+        readonly fxMode?: AnimFxMode;
+        readonly dissolveScale?: number;
       }
     >
   >;
@@ -1118,6 +1151,16 @@ export interface SceneVatArchetypeSpec {
   readonly materialPreset?: ProceduralMaterialPresetName;
   readonly antiTiling?: AntiTilingMode;
   readonly specularAa?: boolean;
+  readonly diffuseRoughness?: number;
+  readonly microDetail?: boolean;
+  readonly microDetailScale?: number;
+  readonly microDetailStrength?: number;
+  readonly curvatureWear?: boolean;
+  readonly curvatureWearStrength?: number;
+  readonly cavityAoStrength?: number;
+  readonly macroBreakup?: boolean;
+  readonly fxMode?: AnimFxMode;
+  readonly dissolveScale?: number;
   readonly material?: ShapeMaterialSpec;
 }
 

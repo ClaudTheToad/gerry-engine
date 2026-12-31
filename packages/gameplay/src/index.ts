@@ -13,9 +13,12 @@ export {
 export { createGame } from './client';
 export { LOOK_PRESET_NAMES } from '@gerry-engine/renderer-webgpu/look';
 export type {
+  LookAaMode,
   LookBloomConfig,
+  LookBloomMode,
   LookBloomPatch,
   LookColorInput,
+  LookContactShadowsPatch,
   LookDevConfig,
   LookDevPatch,
   LookFogConfig,
@@ -34,6 +37,7 @@ export type {
   LookPresetName,
   LookSkyConfig,
   LookSkyPatch,
+  LookSsaoPatch,
   LookSunConfig,
   LookSunPatch,
   LookToneMapping,
@@ -72,6 +76,7 @@ export type {
   AiFacade,
   AiRole,
   AnimClipOptions,
+  AnimFxMode,
   AnimMarkerEvent,
   AnimMarkerListener,
   AntiTilingMode,
