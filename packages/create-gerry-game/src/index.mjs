@@ -65,12 +65,41 @@ export function detectPackageManager(env = process.env) {
 }
 
 export function sanitizePackageName(rawName) {
-  const cleaned = rawName
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^[._-]+|[._-]+$/g, '');
-  return cleaned || 'my-gerry-game';
+  const lowered = String(rawName ?? '').trim().toLowerCase();
+  let normalized = '';
+  let lastWasHyphen = false;
+  for (let i = 0; i < lowered.length; i++) {
+    const ch = lowered[i];
+    const code = ch.charCodeAt(0);
+    const isAllowed =
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      ch === '.' ||
+      ch === '_' ||
+      ch === '-';
+    if (isAllowed) {
+      normalized += ch;
+      lastWasHyphen = false;
+    } else if (!lastWasHyphen) {
+      normalized += '-';
+      lastWasHyphen = true;
+    }
+  }
+  let start = 0;
+  let end = normalized.length;
+  while (
+    start < end &&
+    (normalized[start] === '.' || normalized[start] === '_' || normalized[start] === '-')
+  ) {
+    start++;
+  }
+  while (
+    end > start &&
+    (normalized[end - 1] === '.' || normalized[end - 1] === '_' || normalized[end - 1] === '-')
+  ) {
+    end--;
+  }
+  return normalized.slice(start, end) || 'my-gerry-game';
 }
 
 export function pmCommands(pm) {

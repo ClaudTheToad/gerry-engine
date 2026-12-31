@@ -180,10 +180,18 @@ export function resolveSafeSceneBundlePath(bundleDir, rawRelPath) {
   return candidate;
 }
 
+function trimEdgeSlashes(value) {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 47) start++;
+  while (end > start && value.charCodeAt(end - 1) === 47) end--;
+  return value.slice(start, end);
+}
+
 function normalizeMountPrefix(rawMount) {
   const trimmed = typeof rawMount === 'string' ? rawMount.trim() : '';
   if (!trimmed || trimmed === '/') return '/';
-  const stripped = trimmed.replace(/^\/+|\/+$/g, '');
+  const stripped = trimEdgeSlashes(trimmed);
   return stripped ? `/${stripped}/` : '/';
 }
 
@@ -210,7 +218,7 @@ function resolveSceneBundlesConfig(options = {}, projectRoot = process.cwd(), co
   const mountPrefix = normalizeMountPrefix(mountPathRaw);
   const outSubdirRaw =
     (opt && typeof opt === 'object' && typeof opt.outDir === 'string' && opt.outDir.trim()) ||
-    mountPrefix.replace(/^\/+|\/+$/g, '');
+    trimEdgeSlashes(mountPrefix);
 
   const explicit = Boolean(
     options.sceneBundlesDir || options.gscnbDir || options.sceneBundles,

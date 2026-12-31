@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
@@ -537,7 +538,7 @@ export class SimSessionPool {
 
     const sessionId =
       options.sessionId ??
-      `sim-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      `sim-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
     if (this.sessions.has(sessionId)) {
       throw new Error(`Sim session '${sessionId}' already exists.`);
     }

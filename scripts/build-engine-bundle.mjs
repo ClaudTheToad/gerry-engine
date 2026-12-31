@@ -27,7 +27,7 @@ import {
   statSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, posix, relative, resolve } from 'node:path';
+import { basename, delimiter, dirname, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import {
@@ -518,9 +518,69 @@ export function writeDeterministicZip(entries, outPath) {
   return { path: outPath, bytes: buf.byteLength, sha256: sha256Hex(buf) };
 }
 
+function resolveWindowsPnpmInvocation() {
+  const npmExec = process.env.npm_execpath;
+  if (npmExec && /\bpnpm\.(?:c?js|mjs)$/i.test(basename(npmExec)) && existsSync(npmExec)) {
+    return { command: process.execPath, prefixArgs: [npmExec] };
+  }
+
+  const pathDirs = (process.env.PATH || process.env.Path || '')
+    .split(delimiter)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  for (const dir of pathDirs) {
+    const exeCandidate = resolve(dir, 'pnpm.exe');
+    if (existsSync(exeCandidate)) {
+      return { command: exeCandidate, prefixArgs: [] };
+    }
+    const cjsCandidate = resolve(dir, 'pnpm.cjs');
+    if (existsSync(cjsCandidate)) {
+      return { command: process.execPath, prefixArgs: [cjsCandidate] };
+    }
+    const pnpmCmd = resolve(dir, 'pnpm.cmd');
+    if (existsSync(pnpmCmd)) {
+      const siblingCandidates = [
+        resolve(dir, 'node_modules/pnpm/bin/pnpm.cjs'),
+        resolve(dir, 'node_modules/corepack/dist/pnpm.js'),
+      ];
+      for (const scriptPath of siblingCandidates) {
+        if (existsSync(scriptPath)) {
+          return { command: process.execPath, prefixArgs: [scriptPath] };
+        }
+      }
+      const cmdText = readFileSync(pnpmCmd, 'utf8');
+      const jsMatch = /"%~dp0\\([^"\r\n]+?\.(?:c?js|mjs))"/i.exec(cmdText);
+      if (jsMatch?.[1]) {
+        const scriptPath = resolve(dir, jsMatch[1]);
+        if (existsSync(scriptPath)) {
+          return { command: process.execPath, prefixArgs: [scriptPath] };
+        }
+      }
+      const exeMatch = /"%~dp0\\([^"\r\n]+?\.exe)"/i.exec(cmdText);
+      if (exeMatch?.[1]) {
+        const binPath = resolve(dir, exeMatch[1]);
+        if (existsSync(binPath)) {
+          return { command: binPath, prefixArgs: [] };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function runPnpmCommand(args, cwd) {
   if (process.platform === 'win32') {
-    return spawnSync('cmd.exe', ['/d', '/s', '/c', 'pnpm.cmd', ...args], {
+    const resolved = resolveWindowsPnpmInvocation();
+    if (!resolved) {
+      return {
+        status: 1,
+        stdout: '',
+        stderr: 'Unable to locate pnpm executable or pnpm.cjs on PATH without shell.',
+        error: new Error('Unable to locate pnpm on Windows PATH'),
+      };
+    }
+    return spawnSync(resolved.command, [...resolved.prefixArgs, ...args], {
       cwd,
       encoding: 'utf8',
       shell: false,

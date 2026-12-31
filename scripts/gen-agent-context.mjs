@@ -359,7 +359,8 @@ function formatSourceCell(sourceStr) {
 }
 
 export function formatErrorsDocFromGraph(graph) {
-  const sanitizeCell = (s) => collapseWs(String(s)).replace(/\|/g, '\\|');
+  const sanitizeCell = (s) =>
+    collapseWs(String(s)).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
   const formatFixCell = (node) => {
     const steps = Array.isArray(node.fixRecipe) ? node.fixRecipe.join(' ') : String(node.fixRecipe ?? '');
     return node.verifyCmd ? `${steps} (verify: \`${node.verifyCmd}\`)` : steps;

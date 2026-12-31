@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
@@ -1428,7 +1429,7 @@ export class LiveSessionManager {
     const gpu: GpuProfile = options.gpu ?? 'software';
     const sessionId =
       options.sessionId ??
-      `live-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      `live-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
     const timeoutMs = options.timeoutMs ?? 45_000;
     const ttlMs = options.ttlMs;
 

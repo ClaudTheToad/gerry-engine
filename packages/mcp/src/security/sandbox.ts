@@ -67,7 +67,8 @@ function hasWindowsReservedSegment(rawPath: string): boolean {
     // Skip drive-letter prefix at segment 0 (e.g. "C:")
     if (i === 0 && HAS_DRIVE_PREFIX_RE.test(seg) && seg.length === 2) continue;
     // Strip Windows NTFS Alternate Data Stream suffix (`CON:ads` -> `CON`)
-    const noAds = seg.replace(/:.*$/, '');
+    const colonIdx = seg.indexOf(':');
+    const noAds = colonIdx >= 0 ? seg.slice(0, colonIdx) : seg;
     const stem = (noAds.split('.')[0] ?? '').toUpperCase();
     if (WINDOWS_RESERVED_BASENAMES.has(stem)) {
       return true;
@@ -396,7 +397,11 @@ export class WorkspaceRootRegistry {
   }
 
   private static isFilesystemRoot(canonicalPath: string): boolean {
-    const cleaned = canonicalPath.replace(/[\\/]+$/, '');
+    let end = canonicalPath.length;
+    while (end > 0 && (canonicalPath[end - 1] === '/' || canonicalPath[end - 1] === '\\')) {
+      end--;
+    }
+    const cleaned = canonicalPath.slice(0, end);
     if (cleaned.length === 0) return true;
     // Windows drive root (`C:`) or POSIX `/`
     if (/^[A-Za-z]:$/.test(cleaned)) return true;

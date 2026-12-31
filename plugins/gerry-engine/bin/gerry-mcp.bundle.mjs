@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// gerry-plugin-source-sha256: bda2e212f9f94a22ae4ca6200e5ed2926edf2cecdbe44a1c31357dc43ab37ec0
+// gerry-plugin-source-sha256: 2863c8773499df2855b022503c0713e7f219e93bc1b931bd46620d286a23623b
 import { Readable, Writable } from "node:stream";
 import { ServerResponse, createServer } from "node:http";
 import { Http2ServerRequest, constants } from "node:http2";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { cpSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import process$1 from "node:process";
 import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
@@ -36176,7 +36176,8 @@ function hasWindowsReservedSegment(rawPath) {
 		const seg = segments[i];
 		if (seg === "." || seg === "..") continue;
 		if (i === 0 && HAS_DRIVE_PREFIX_RE.test(seg) && seg.length === 2) continue;
-		const stem = (seg.replace(/:.*$/, "").split(".")[0] ?? "").toUpperCase();
+		const colonIdx = seg.indexOf(":");
+		const stem = ((colonIdx >= 0 ? seg.slice(0, colonIdx) : seg).split(".")[0] ?? "").toUpperCase();
 		if (WINDOWS_RESERVED_BASENAMES.has(stem)) return true;
 	}
 	return false;
@@ -36484,7 +36485,9 @@ var init_sandbox = __esmMin((() => {
 			return this.addCanonicalRoot(this.cliRoots, workspacePath);
 		}
 		static isFilesystemRoot(canonicalPath) {
-			const cleaned = canonicalPath.replace(/[\\/]+$/, "");
+			let end = canonicalPath.length;
+			while (end > 0 && (canonicalPath[end - 1] === "/" || canonicalPath[end - 1] === "\\")) end--;
+			const cleaned = canonicalPath.slice(0, end);
 			if (cleaned.length === 0) return true;
 			if (/^[A-Za-z]:$/.test(cleaned)) return true;
 			return dirname(canonicalPath) === canonicalPath;
@@ -38047,7 +38050,7 @@ var init_live_session = __esmMin((() => {
 			const workspaceDir = this.sandbox.resolvePath(options.workspaceDir, { label: "workspaceDir" });
 			const mode = options.mode ?? (options.url ? "url" : "dev");
 			const gpu = options.gpu ?? "software";
-			const sessionId = options.sessionId ?? `live-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+			const sessionId = options.sessionId ?? `live-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
 			const timeoutMs = options.timeoutMs ?? 45e3;
 			const ttlMs = options.ttlMs;
 			const existing = this.sessions.get(sessionId);
@@ -39048,7 +39051,7 @@ process.send?.({ id: 0, ok: true, result: { ready: true } });
 				baseDir: workspaceDir,
 				label: "wasmDir"
 			}) : void 0;
-			const sessionId = options.sessionId ?? `sim-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+			const sessionId = options.sessionId ?? `sim-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`;
 			if (this.sessions.has(sessionId)) throw new Error(`Sim session '${sessionId}' already exists.`);
 			const timeoutMs = options.timeoutMs ?? 3e4;
 			const slotHandle = acquireConcurrencySlot(this.reaper.dataDir, "sim", sessionId, { ttlMs: options.ttlMs });

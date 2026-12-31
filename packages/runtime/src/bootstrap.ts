@@ -530,9 +530,11 @@ export async function bootstrapEngine(
       mainThreadAudioEntries.set(entryPath, useModeA ? bytes.slice() : bytes);
     }
   }
-  const sceneDirHref = resolvedSceneUrl
-    ? resolvedSceneUrl.replace(/[^/]*$/, '')
-    : undefined;
+  const sceneDirHref = (() => {
+    if (!resolvedSceneUrl) return undefined;
+    const lastSlash = resolvedSceneUrl.lastIndexOf('/');
+    return lastSlash >= 0 ? resolvedSceneUrl.slice(0, lastSlash + 1) : '';
+  })();
   const locationBaseDirHref = (() => {
     try {
       const rawLoc = win.location?.href;
