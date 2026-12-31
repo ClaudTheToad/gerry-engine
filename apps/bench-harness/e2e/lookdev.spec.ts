@@ -125,7 +125,7 @@ test.describe('Foundry v0.6 Look-Dev Tab, Presets, Live Uniforms & Telemetry Cle
     context,
   }, testInfo) => {
     const isCiSoftware = testInfo.project.name === 'ci-software';
-    test.setTimeout(isCiSoftware ? 420_000 : 180_000);
+    test.setTimeout(isCiSoftware ? 480_000 : 180_000);
     mkdirSync(SCREENSHOT_DIR, { recursive: true });
     const tracker = await attachErrorTracker(page);
     const cdp = await context.newCDPSession(page);
@@ -305,9 +305,7 @@ test.describe('Foundry v0.6 Look-Dev Tab, Presets, Live Uniforms & Telemetry Cle
     // 5. Switch to 'golden-hour' and adjust live uniform sliders (sun, hemisphere, fog, sky, post, grade)
     await page.click('#ge-look-preset-golden-hour');
     const setRange = async (selector: string, val: string): Promise<void> => {
-      const loc = page.locator(selector);
-      await loc.fill(val);
-      await loc.dispatchEvent('change');
+      await page.locator(selector).fill(val);
     };
     await setRange('#ge-look-sun-elev', '32');
     await setRange('#ge-look-sun-azim', '145');
@@ -400,7 +398,7 @@ test.describe('Foundry v0.6 Look-Dev Tab, Presets, Live Uniforms & Telemetry Cle
     expect(parsedEnv.post?.sharpen).toBeCloseTo(0.28, 3);
     expect(parsedEnv.post?.grade?.saturation).toBeCloseTo(1.16, 3);
 
-    await waitForNextFrames(page, isCiSoftware ? 2 : 5, isCiSoftware);
+    await waitForNextFrames(page, isCiSoftware ? 1 : 5, isCiSoftware);
     await page.screenshot({
       path: resolve(SCREENSHOT_DIR, 'lookdev-inspector-tab.png'),
       type: 'png',

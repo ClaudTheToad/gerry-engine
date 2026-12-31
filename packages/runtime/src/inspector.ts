@@ -106,7 +106,10 @@ export interface EngineInspectorControllerOptions {
     min: readonly [number, number, number],
     max: readonly [number, number, number],
   ) => ProjectWorldAabbResult | Promise<ProjectWorldAabbResult>;
-  readonly executeInspectQuery?: <T = unknown>(query: InspectSimQuery) => T | Promise<T>;
+  readonly executeInspectQuery?: <T = unknown>(
+    query: InspectSimQuery,
+    timeoutMs?: number,
+  ) => T | Promise<T>;
   readonly sendGameCommand?: (name: string, payload?: unknown) => void;
   readonly callGameRpc?: <T = unknown>(
     name: string,
@@ -607,14 +610,17 @@ export class EngineInspectorController {
     await this.opts.flushGpuWork();
   }
 
-  public async executeInspectQuery<T = unknown>(query: InspectSimQuery): Promise<T> {
+  public async executeInspectQuery<T = unknown>(
+    query: InspectSimQuery,
+    timeoutMs?: number,
+  ): Promise<T> {
     if (this.disposed) {
       throw new Error('EngineInspectorController has been disposed');
     }
     if (!this.opts.executeInspectQuery) {
       throw new Error('executeInspectQuery() is not available on this runtime');
     }
-    return await this.opts.executeInspectQuery<T>(query);
+    return await this.opts.executeInspectQuery<T>(query, timeoutMs);
   }
 
   public async entityPoses(
@@ -961,7 +967,10 @@ export class EngineInspectorController {
           if (!this.opts.executeInspectQuery) {
             throw new Error('executeInspectQuery() is not available on this runtime');
           }
-          const data = await this.opts.executeInspectQuery(msg.query as InspectSimQuery);
+          const data = await this.opts.executeInspectQuery(
+            msg.query as InspectSimQuery,
+            typeof msg.timeoutMs === 'number' ? msg.timeoutMs : undefined,
+          );
           this.postToChannel({
             type: 'INSPECTOR_SIM_RESULT',
             ...(requestId !== undefined ? { requestId } : {}),

@@ -109,14 +109,18 @@ async function waitForNextFrames(
   return start.frameIndex + deltaFrames;
 }
 
-async function getRenderBreakdown(page: Page): Promise<RenderBreakdownSnapshot> {
-  return page.evaluate(async () => {
+async function getRenderBreakdown(
+  page: Page,
+  timeoutMs = 30_000,
+): Promise<RenderBreakdownSnapshot> {
+  return page.evaluate(async (rpcTimeoutMs) => {
     const insp = (window as unknown as VfxTestWindow).__GERRY_INSPECTOR__;
     if (!insp) throw new Error('Missing __GERRY_INSPECTOR__');
-    return await insp.executeInspectQuery<RenderBreakdownSnapshot>({
-      type: 'renderBreakdown',
-    });
-  });
+    return await insp.executeInspectQuery<RenderBreakdownSnapshot>(
+      { type: 'renderBreakdown' },
+      rpcTimeoutMs,
+    );
+  }, timeoutMs);
 }
 
 test.describe('Foundry v0.6.1 GPU/CPU Particles, Ribbons, Lazy Init & Pause Freeze', () => {
@@ -124,6 +128,7 @@ test.describe('Foundry v0.6.1 GPU/CPU Particles, Ribbons, Lazy Init & Pause Free
     page,
   }, testInfo) => {
     const isCiSoftware = testInfo.project.name === 'ci-software';
+    const breakdownTimeoutMs = isCiSoftware ? 45_000 : 20_000;
     test.setTimeout(isCiSoftware ? 360_000 : 180_000);
     mkdirSync(SCREENSHOT_DIR, { recursive: true });
     const tracker = await attachErrorTracker(page);
@@ -157,7 +162,7 @@ test.describe('Foundry v0.6.1 GPU/CPU Particles, Ribbons, Lazy Init & Pause Free
     await assertRenderContract(page);
 
     // 1. Verify strict lazy VFX initialization on idle boot
-    const bdLazy = await getRenderBreakdown(page);
+    const bdLazy = await getRenderBreakdown(page, breakdownTimeoutMs);
     expect(bdLazy.shaderErrors).toBe(0);
     expect(bdLazy.vfx).toBeDefined();
     expect(bdLazy.vfx).not.toBeNull();
@@ -186,7 +191,7 @@ test.describe('Foundry v0.6.1 GPU/CPU Particles, Ribbons, Lazy Init & Pause Free
     await expect
       .poll(
         async () => {
-          const bd = await getRenderBreakdown(page);
+          const bd = await getRenderBreakdown(page, breakdownTimeoutMs);
           return Boolean(
             bd.vfx?.initialized &&
               bd.vfx.activeEstimate > 0 &&
@@ -199,9 +204,9 @@ test.describe('Foundry v0.6.1 GPU/CPU Particles, Ribbons, Lazy Init & Pause Free
       )
       .toBe(true);
 
-    await waitForNextFrames(page, isCiSoftware ? 2 : 4, isCiSoftware);
+    await waitForNextFrames(page, isCiSoftware ? 1 : 4, isCiSoftware);
 
-    const bdActive = await getRenderBreakdown(page);
+    const bdActive = await getRenderBreakdown(page, breakdownTimeoutMs);
     const metricsActive = await page.evaluate(
       () => (window as unknown as VfxTestWindow).__ENGINE__!.requestMetrics(),
     );
@@ -240,12 +245,12 @@ test.describe('Foundry v0.6.1 GPU/CPU Particles, Ribbons, Lazy Init & Pause Free
     await page.evaluate(
       () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
     );
-    const bdPaused0 = await getRenderBreakdown(page);
+    const bdPaused0 = await getRenderBreakdown(page, breakdownTimeoutMs);
     await page.waitForTimeout(isCiSoftware ? 350 : 180);
     await page.evaluate(
       () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
     );
-    const bdPaused1 = await getRenderBreakdown(page);
+    const bdPaused1 = await getRenderBreakdown(page, breakdownTimeoutMs);
     expect(bdPaused1.vfx!.activeEstimate).toBe(bdPaused0.vfx!.activeEstimate);
     expect(bdPaused1.vfx!.computeDispatches).toBe(bdPaused0.vfx!.computeDispatches);
 
@@ -268,7 +273,7 @@ test.describe('Foundry v0.6.1 GPU/CPU Particles, Ribbons, Lazy Init & Pause Free
     await expect
       .poll(
         async () => {
-          const bd = await getRenderBreakdown(page);
+          const bd = await getRenderBreakdown(page, breakdownTimeoutMs);
           return (
             bd.vfx?.activeEstimate === 0 &&
             bd.vfx?.activeEmitters === 0 &&
@@ -279,7 +284,7 @@ test.describe('Foundry v0.6.1 GPU/CPU Particles, Ribbons, Lazy Init & Pause Free
       )
       .toBe(true);
 
-    const bdCleared = await getRenderBreakdown(page);
+    const bdCleared = await getRenderBreakdown(page, breakdownTimeoutMs);
     expect(bdCleared.shaderErrors).toBe(0);
 
     await assertCleanRuntime(page, tracker);

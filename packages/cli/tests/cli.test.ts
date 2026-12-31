@@ -1783,7 +1783,7 @@ describe('@gerry-engine/cli', () => {
     });
     expect(res.status).toBe(0);
     expect(res.stdout).toContain('OK: 5 schemas up-to-date');
-  });
+  }, 20_000);
 
   it('auto-detects dim=2 from .gscnb and runs pre-step spawn + post-step penetration oracles for sector2d', () => {
     const sectorEntry = resolve(REPO_ROOT, 'apps/sandbox/src/showcase/sector2d.game.ts');

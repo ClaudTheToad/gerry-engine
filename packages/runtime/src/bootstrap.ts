@@ -1828,7 +1828,7 @@ export async function bootstrapEngine(
     });
   };
 
-  const requestMetricsFn = (timeoutMs = 20_000): Promise<EngineRuntimeMetrics> =>
+  const requestMetricsFn = (timeoutMs = 30_000): Promise<EngineRuntimeMetrics> =>
     mainThreadCore
       ? Promise.resolve(mainThreadCore.getMetricsSnapshot())
       : postWorkerRpc<EngineRuntimeMetrics>(
@@ -1865,14 +1865,20 @@ export async function bootstrapEngine(
           max,
         }));
 
-  const executeInspectQueryFn = <T>(query: InspectSimQuery): Promise<T> =>
+  const executeInspectQueryFn = <T>(
+    query: InspectSimQuery,
+    timeoutMs = 30_000,
+  ): Promise<T> =>
     mainThreadCore
       ? Promise.resolve(mainThreadCore.executeInspectQuery(query) as T)
-      : postWorkerRpc<T>((requestId) => ({
-          type: 'INSPECT_SIM_QUERY',
-          requestId,
-          query,
-        }));
+      : postWorkerRpc<T>(
+          (requestId) => ({
+            type: 'INSPECT_SIM_QUERY',
+            requestId,
+            query,
+          }),
+          timeoutMs,
+        );
 
   const emptyMetricsFallback = (): EngineRuntimeMetrics => ({
     fps: 0,
