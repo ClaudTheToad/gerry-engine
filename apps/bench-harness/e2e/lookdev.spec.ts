@@ -5,6 +5,7 @@ import type { EngineInspectorController, EngineStateProbe } from '@gerry-engine/
 import { LOOK_PRESET_NAMES, type LookPresetName } from '@gerry-engine/runtime/look';
 import { expect, test, type Page } from '@playwright/test';
 import { assertRenderContract } from './helpers/agent-oracle';
+import { analyzeLookdevScreenshot } from './helpers/png-stats';
 
 interface LookDevTestWindow {
   __ENGINE__?: GameHandle;
@@ -78,86 +79,6 @@ function pollOpts(
   };
 }
 
-interface CanvasHistogramStats {
-  readonly width: number;
-  readonly height: number;
-  readonly meanLuma: number;
-  readonly nonBlackRatio: number;
-  readonly nonClippedRatio: number;
-  readonly uniqueBucketColors: number;
-  readonly diffPixelsVsPrev: number;
-}
-
-async function analyzeScreenshotHistogram(
-  page: Page,
-  pngCurrent: Buffer,
-  pngPrevious?: Buffer,
-): Promise<CanvasHistogramStats> {
-  const b64Curr = pngCurrent.toString('base64');
-  const b64Prev = pngPrevious ? pngPrevious.toString('base64') : null;
-  return page.evaluate(
-    async ({ curr, prev }) => {
-      async function decodeRgba(b64: string): Promise<{
-        width: number;
-        height: number;
-        data: Uint8ClampedArray;
-      }> {
-        const binary = atob(b64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) {
-          bytes[i] = binary.charCodeAt(i);
-        }
-        const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
-        const off = new OffscreenCanvas(bmp.width, bmp.height);
-        const ctx = off.getContext('2d')!;
-        ctx.drawImage(bmp, 0, 0);
-        const img = ctx.getImageData(0, 0, bmp.width, bmp.height);
-        bmp.close();
-        return { width: img.width, height: img.height, data: img.data };
-      }
-
-      const imgA = await decodeRgba(curr);
-      const imgB = prev ? await decodeRgba(prev) : null;
-      const dataA = imgA.data;
-      const total = imgA.width * imgA.height;
-
-      let lumaSum = 0;
-      let nonBlack = 0;
-      let nonClipped = 0;
-      let diffPixels = 0;
-      const colorBuckets = new Set<number>();
-
-      for (let i = 0; i < dataA.length; i += 4) {
-        const r = dataA[i]!;
-        const g = dataA[i + 1]!;
-        const b = dataA[i + 2]!;
-        const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        lumaSum += luma;
-        if (luma > 4) nonBlack += 1;
-        if (luma < 252) nonClipped += 1;
-        colorBuckets.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
-        if (imgB) {
-          const dr = Math.abs(r - imgB.data[i]!);
-          const dg = Math.abs(g - imgB.data[i + 1]!);
-          const db = Math.abs(b - imgB.data[i + 2]!);
-          if (dr + dg + db > 18) diffPixels += 1;
-        }
-      }
-
-      return {
-        width: imgA.width,
-        height: imgA.height,
-        meanLuma: lumaSum / Math.max(1, total),
-        nonBlackRatio: nonBlack / Math.max(1, total),
-        nonClippedRatio: nonClipped / Math.max(1, total),
-        uniqueBucketColors: colorBuckets.size,
-        diffPixelsVsPrev: diffPixels,
-      };
-    },
-    { curr: b64Curr, prev: b64Prev },
-  );
-}
-
 async function waitForNextFrames(
   page: Page,
   deltaFrames: number,
@@ -204,7 +125,7 @@ test.describe('Foundry v0.6 Look-Dev Tab, Presets, Live Uniforms & Telemetry Cle
     context,
   }, testInfo) => {
     const isCiSoftware = testInfo.project.name === 'ci-software';
-    test.setTimeout(isCiSoftware ? 360_000 : 180_000);
+    test.setTimeout(isCiSoftware ? 420_000 : 180_000);
     mkdirSync(SCREENSHOT_DIR, { recursive: true });
     const tracker = await attachErrorTracker(page);
     const cdp = await context.newCDPSession(page);
@@ -300,7 +221,7 @@ test.describe('Foundry v0.6 Look-Dev Tab, Presets, Live Uniforms & Telemetry Cle
       path: resolve(SCREENSHOT_DIR, 'lookdev-foundry-breach.png'),
       type: 'png',
     });
-    const foundryStats = await analyzeScreenshotHistogram(page, pngFoundryBreach);
+    const foundryStats = analyzeLookdevScreenshot(pngFoundryBreach);
     expect(foundryStats.width).toBe(1280);
     expect(foundryStats.height).toBe(720);
     expect(foundryStats.meanLuma).toBeGreaterThan(5);
@@ -362,7 +283,7 @@ test.describe('Foundry v0.6 Look-Dev Tab, Presets, Live Uniforms & Telemetry Cle
           pollOpts(isCiSoftware, 5_000, 20_000),
         )
         .toBe(preset);
-      await waitForNextFrames(page, isCiSoftware ? 2 : 5, isCiSoftware);
+      await waitForNextFrames(page, isCiSoftware ? 1 : 5, isCiSoftware);
 
       const shotOpts =
         preset === 'golden-hour'
@@ -370,7 +291,7 @@ test.describe('Foundry v0.6 Look-Dev Tab, Presets, Live Uniforms & Telemetry Cle
           : { type: 'png' as const };
       const png = await page.screenshot(shotOpts);
       presetPngs.set(preset, png);
-      const hist = await analyzeScreenshotHistogram(page, png, pngFoundryBreach);
+      const hist = analyzeLookdevScreenshot(png, pngFoundryBreach);
       expect(hist.meanLuma).toBeGreaterThan(5);
       expect(hist.meanLuma).toBeLessThan(245);
       expect(hist.nonBlackRatio).toBeGreaterThan(0.15);

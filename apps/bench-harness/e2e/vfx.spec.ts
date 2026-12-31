@@ -5,6 +5,7 @@ import type { EngineInspectorController, EngineStateProbe } from '@gerry-engine/
 import { expect, test, type Page } from '@playwright/test';
 import type { FoundryManifest } from '../../sandbox/src/showcase/foundry.manifest';
 import { assertRenderContract } from './helpers/agent-oracle';
+import { analyzeVfxScreenshot } from './helpers/png-stats';
 
 interface RenderBreakdownSnapshot {
   readonly available: boolean;
@@ -118,109 +119,6 @@ async function getRenderBreakdown(page: Page): Promise<RenderBreakdownSnapshot> 
   });
 }
 
-async function analyzeScreenshotHistogram(
-  page: Page,
-  pngCurrent: Buffer,
-  pngPrevious?: Buffer,
-): Promise<{
-  readonly width: number;
-  readonly height: number;
-  readonly meanLuma: number;
-  readonly nonBlackRatio: number;
-  readonly diffPixelsVsPrev: number;
-  readonly centerDiffPixels: number;
-  readonly centerLumaDelta: number;
-}> {
-  const b64Curr = pngCurrent.toString('base64');
-  const b64Prev = pngPrevious ? pngPrevious.toString('base64') : null;
-  return page.evaluate(
-    async ({ curr, prev }) => {
-      async function decodeRgba(b64: string): Promise<{
-        width: number;
-        height: number;
-        data: Uint8ClampedArray;
-      }> {
-        const binary = atob(b64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) {
-          bytes[i] = binary.charCodeAt(i);
-        }
-        const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
-        const off = new OffscreenCanvas(bmp.width, bmp.height);
-        const ctx = off.getContext('2d')!;
-        ctx.drawImage(bmp, 0, 0);
-        const img = ctx.getImageData(0, 0, bmp.width, bmp.height);
-        bmp.close();
-        return { width: img.width, height: img.height, data: img.data };
-      }
-
-      const imgA = await decodeRgba(curr);
-      const imgB = prev ? await decodeRgba(prev) : null;
-      const dataA = imgA.data;
-      const w = imgA.width;
-      const h = imgA.height;
-      const total = w * h;
-      const cx0 = Math.floor(w * 0.36);
-      const cx1 = Math.ceil(w * 0.64);
-      const cy0 = Math.floor(h * 0.30);
-      const cy1 = Math.ceil(h * 0.64);
-
-      let lumaSum = 0;
-      let nonBlack = 0;
-      let diffPixels = 0;
-      let centerDiffPixels = 0;
-      let centerLumaSumA = 0;
-      let centerLumaSumB = 0;
-      let centerCount = 0;
-
-      for (let y = 0; y < h; y++) {
-        const inCy = y >= cy0 && y < cy1;
-        for (let x = 0; x < w; x++) {
-          const i = (y * w + x) * 4;
-          const r = dataA[i]!;
-          const g = dataA[i + 1]!;
-          const b = dataA[i + 2]!;
-          const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-          lumaSum += luma;
-          if (luma > 4) nonBlack += 1;
-          const inCenter = inCy && x >= cx0 && x < cx1;
-          if (inCenter) {
-            centerLumaSumA += luma;
-            centerCount += 1;
-          }
-          if (imgB) {
-            const rb = imgB.data[i]!;
-            const gb = imgB.data[i + 1]!;
-            const bb = imgB.data[i + 2]!;
-            const dr = Math.abs(r - rb);
-            const dg = Math.abs(g - gb);
-            const db = Math.abs(b - bb);
-            if (dr + dg + db > 18) {
-              diffPixels += 1;
-              if (inCenter) centerDiffPixels += 1;
-            }
-            if (inCenter) {
-              centerLumaSumB += 0.2126 * rb + 0.7152 * gb + 0.0722 * bb;
-            }
-          }
-        }
-      }
-
-      const denomCenter = Math.max(1, centerCount);
-      return {
-        width: w,
-        height: h,
-        meanLuma: lumaSum / Math.max(1, total),
-        nonBlackRatio: nonBlack / Math.max(1, total),
-        diffPixelsVsPrev: diffPixels,
-        centerDiffPixels,
-        centerLumaDelta: (centerLumaSumA - centerLumaSumB) / denomCenter,
-      };
-    },
-    { curr: b64Curr, prev: b64Prev },
-  );
-}
-
 test.describe('Foundry v0.6.1 GPU/CPU Particles, Ribbons, Lazy Init & Pause Freeze', () => {
   test('VFX 01 — Lazy Boot, triggerVfxDemo Spawn/Trails, Canvas Delta, Pause Freeze & clearVfxDemo', async ({
     page,
@@ -321,7 +219,7 @@ test.describe('Foundry v0.6.1 GPU/CPU Particles, Ribbons, Lazy Init & Pause Free
       path: resolve(SCREENSHOT_DIR, 'vfx-after-demo.png'),
       type: 'png',
     });
-    const afterStats = await analyzeScreenshotHistogram(page, pngAfter, pngBefore);
+    const afterStats = analyzeVfxScreenshot(pngAfter, pngBefore);
     expect(afterStats.meanLuma).toBeGreaterThan(5);
     expect(afterStats.nonBlackRatio).toBeGreaterThan(0.15);
     expect(afterStats.diffPixelsVsPrev).toBeGreaterThan(1_000);
