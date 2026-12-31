@@ -163,6 +163,7 @@ function mergeLookPatchPair(prev: LookDevPatch | null, next: LookDevPatch): Look
       : {}),
     ...(prev.ibl || next.ibl ? { ibl: { ...prev.ibl, ...next.ibl } } : {}),
     ...(prev.fog || next.fog ? { fog: { ...prev.fog, ...next.fog } } : {}),
+    ...(prev.probes || next.probes ? { probes: { ...prev.probes, ...next.probes } } : {}),
     ...(prev.post || next.post
       ? {
           post: {
@@ -188,13 +189,24 @@ function mergeLookPatchPair(prev: LookDevPatch | null, next: LookDevPatch): Look
                   },
                 }
               : {}),
+            ...(prev.post?.godrays || next.post?.godrays
+              ? { godrays: { ...prev.post?.godrays, ...next.post?.godrays } }
+              : {}),
+            ...(prev.post?.localVolumetric || next.post?.localVolumetric
+              ? {
+                  localVolumetric: {
+                    ...prev.post?.localVolumetric,
+                    ...next.post?.localVolumetric,
+                  },
+                }
+              : {}),
           },
         }
       : {}),
   };
 }
 
-function sceneEnvToLookPatch(env: SceneEnvironmentSpec): LookDevPatch | null {
+export function sceneEnvToLookPatch(env: SceneEnvironmentSpec): LookDevPatch | null {
   const f = env.fog;
   const hasV06Fog = Boolean(
     f &&
@@ -212,6 +224,7 @@ function sceneEnvToLookPatch(env: SceneEnvironmentSpec): LookDevPatch | null {
       env.hemisphere !== undefined ||
       env.ibl !== undefined ||
       env.post !== undefined ||
+      env.probes !== undefined ||
       hasV06Fog,
   );
   if (!hasV06) return null;
@@ -233,6 +246,7 @@ function sceneEnvToLookPatch(env: SceneEnvironmentSpec): LookDevPatch | null {
     ...(env.ibl !== undefined ? { ibl: env.ibl } : {}),
     ...(fogPatch !== undefined ? { fog: fogPatch } : {}),
     ...(env.post !== undefined ? { post: env.post } : {}),
+    ...(env.probes !== undefined ? { probes: env.probes } : {}),
   };
 }
 

@@ -47,6 +47,7 @@ import {
   shapes,
   type GerrySceneV1,
 } from '../src/index';
+import { sceneEnvToLookPatch } from '../src/scene';
 import { SceneBundleAssetResolver, unpackGameplaySceneBundle } from '../src/scene-bundle';
 import { hostGameWorker } from '../src/worker';
 
@@ -1215,5 +1216,149 @@ describe('@gerry-engine/gameplay v0.6.0 Look-Dev, Material Presets, Schemas & Wo
         },
       }),
     );
+  });
+
+  it('forwards Sprint 3 Look-Dev fields (probes, godrays, localVolumetric, sharpen) via sceneEnvToLookPatch and scene.load with zero runtime three imports', async () => {
+    for (const rel of ['../src/index.ts', '../src/scene.ts', '../src/types.ts']) {
+      const src = readFileSync(resolve(import.meta.dirname, rel), 'utf8');
+      expect(src).not.toMatch(/^\s*import\s+(?!type\b).*from\s+['"]three['"]/m);
+      expect(src).not.toMatch(/^\s*import\s+(?!type\b).*from\s+['"]@gerry-engine\/renderer-webgpu['"]/m);
+    }
+
+    expect(sceneEnvToLookPatch({ envIntensity: 0.7 })).toBeNull();
+    expect(
+      sceneEnvToLookPatch({
+        probes: { enabled: true, intensity: 0.42 },
+      }),
+    ).toEqual({
+      probes: { enabled: true, intensity: 0.42 },
+    });
+
+    const fullPatch = sceneEnvToLookPatch({
+      preset: 'studio-clean',
+      probes: { enabled: true, intensity: 0.51 },
+      post: {
+        aaMode: 'smaa',
+        bloom: { mode: 'dual' },
+        godrays: { enabled: true, mode: 'raymarch', intensity: 0.44 },
+        localVolumetric: { enabled: true, intensity: 0.6, fogDensity: 0.02, maxDistance: 75 },
+        sharpen: 0.28,
+      },
+    });
+    expect(fullPatch).toEqual({
+      preset: 'studio-clean',
+      probes: { enabled: true, intensity: 0.51 },
+      post: {
+        aaMode: 'smaa',
+        bloom: { mode: 'dual' },
+        godrays: { enabled: true, mode: 'raymarch', intensity: 0.44 },
+        localVolumetric: { enabled: true, intensity: 0.6, fogDensity: 0.02, maxDistance: 75 },
+        sharpen: 0.28,
+      },
+    });
+
+    let bufferedLook: LookDevConfig | undefined;
+    const game = defineGame(
+      {
+        shapes: { box: shapes.box(0.5, 0.5, 0.5) },
+        world: { dim: 3, builtinPlayer: false },
+      },
+      (g) => {
+        g.scene.setLook({
+          probes: { enabled: true, intensity: 0.25 },
+          post: {
+            godrays: { enabled: true, intensity: 0.3 },
+            localVolumetric: { enabled: true, intensity: 0.4 },
+            sharpen: 0.12,
+          },
+        });
+        g.scene.setLook({
+          probes: { intensity: 0.48 },
+          post: {
+            godrays: { intensity: 0.55 },
+            localVolumetric: { fogDensity: 0.03 },
+          },
+        });
+        g.behavior('look-s3', {
+          start() {
+            bufferedLook = g.scene.getLook();
+          },
+        });
+      },
+    );
+
+    const session = await createHeadlessGame({ game, rootDir: REPO_ROOT });
+    try {
+      expect(bufferedLook?.probes).toEqual({ enabled: true, intensity: 0.48 });
+      expect(bufferedLook?.post.godrays).toEqual({ enabled: true, intensity: 0.55 });
+      expect(bufferedLook?.post.localVolumetric).toEqual({
+        enabled: true,
+        intensity: 0.4,
+        fogDensity: 0.03,
+      });
+      expect(bufferedLook?.post.sharpen).toBeCloseTo(0.12, 5);
+
+      await session.game.scene.load({
+        schema: 'gerry.scene/1',
+        dim: 3,
+        environment: {
+          preset: 'studio-clean',
+          probes: { enabled: true, intensity: 0.4 },
+          post: {
+            aaMode: 'smaa',
+            bloom: { mode: 'dual' },
+            godrays: { enabled: true, intensity: 0.44 },
+            localVolumetric: { enabled: true, intensity: 0.72, fogDensity: 0.02, maxDistance: 64 },
+            sharpen: 0.28,
+          },
+        },
+      });
+      const loadedLook = session.game.scene.getLook();
+      expect(loadedLook.preset).toBe('studio-clean');
+      expect(loadedLook.probes).toEqual({ enabled: true, intensity: 0.4 });
+      expect(loadedLook.post.aaMode).toBe('smaa');
+      expect(loadedLook.post.bloom.mode).toBe('dual');
+      expect(loadedLook.post.godrays).toEqual({ enabled: true, intensity: 0.44 });
+      expect(loadedLook.post.localVolumetric).toEqual({
+        enabled: true,
+        intensity: 0.72,
+        fogDensity: 0.02,
+        maxDistance: 64,
+      });
+      expect(loadedLook.post.sharpen).toBeCloseTo(0.28, 5);
+
+      await session.game.scene.load({
+        schema: 'gerry.scene/1',
+        dim: 3,
+        environment: {
+          probes: { enabled: false, intensity: 0.1 },
+        },
+      });
+      expect(session.game.scene.getLook().probes).toEqual({ enabled: false, intensity: 0.1 });
+    } finally {
+      await session.dispose();
+    }
+
+    // Live-renderer applySceneEnvironment also forwards Sprint 3 probes + post fields
+    const liveApplyLookDev = vi.fn();
+    const liveCtx = {
+      sim: {} as SimWasmExports,
+      renderer: {
+        scene: {},
+        applyLookDev: liveApplyLookDev,
+      } as never,
+      inputTransport: {} as never,
+      audioTransport: {} as never,
+      hostMode: 'main-fallback' as const,
+      abiVersion: GERRY_ABI_VERSION,
+      features: new Map(),
+    } satisfies EngineGameHostContext;
+
+    await applySceneEnvironment(liveCtx, {
+      probes: { enabled: true, intensity: 0.45 },
+    });
+    expect(liveApplyLookDev).toHaveBeenCalledWith({
+      probes: { enabled: true, intensity: 0.45 },
+    });
   });
 });

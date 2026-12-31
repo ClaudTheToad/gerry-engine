@@ -23,6 +23,9 @@ import type {
   ProceduralMaterialPresetName,
   QualityPreset,
 } from './types.js';
+import type { IgnLodCrossFadeOptions } from './tsl-lod-fade.js';
+import { applyIgnLodCrossFadeNode } from './tsl-lod-fade.js';
+import type { Sh9ProbeVolumeSet } from './tsl-sh9-probes.js';
 
 export const STATIC_WORLD_MAX_DRAWS_PER_CHUNK = 12 as const;
 export const STATIC_WORLD_MOBILE_MAX_TEXTURE_TAPS = 3 as const;
@@ -63,6 +66,7 @@ export interface ChunkMaterialOverrideSpec {
   readonly macroBreakup?: boolean;
   readonly fxMode?: AnimFxMode;
   readonly dissolveScale?: number;
+  readonly lodCrossFade?: IgnLodCrossFadeOptions | null;
 }
 
 export interface StandardUvPbrMaterialOptions {
@@ -82,6 +86,8 @@ export interface StandardUvPbrMaterialOptions {
   readonly override?: ChunkMaterialOverrideSpec;
   readonly hexScale?: number;
   readonly hexRotStrength?: number;
+  readonly sh9Probes?: Sh9ProbeVolumeSet | null;
+  readonly lodCrossFade?: IgnLodCrossFadeOptions | null;
 }
 
 export interface StaticWorldChunkOptions {
@@ -103,6 +109,8 @@ export interface StaticWorldChunkOptions {
   readonly materialOverrides?: Readonly<Record<string, ChunkMaterialOverrideSpec>>;
   readonly maxDrawsPerChunk?: number;
   readonly clusteredLighting?: ClusteredLightingSystem | null;
+  readonly sh9Probes?: Sh9ProbeVolumeSet | null;
+  readonly lodCrossFade?: IgnLodCrossFadeOptions | null;
   readonly castShadow?: boolean;
   readonly receiveShadow?: boolean;
   readonly excludeNodes?: readonly string[];
@@ -166,7 +174,10 @@ function getOverrideGroupingSuffix(
   ov: ChunkMaterialOverrideSpec | undefined,
 ): string {
   if (!ov) return '';
-  return `:ov(${matName}:${String(ov.color ?? '')}:${String(ov.roughness ?? '')}:${String(ov.metalness ?? '')}:${String(ov.diffuseRoughness ?? '')}:${String(ov.emissive ?? '')}:${String(ov.emissiveIntensity ?? '')}:${String(ov.transparent ?? '')}:${String(ov.alphaTest ?? '')}:${String(ov.depthWrite ?? '')}:${String(ov.depthTest ?? '')}:${String(ov.polygonOffset ?? '')}:${String(ov.polygonOffsetFactor ?? '')}:${String(ov.polygonOffsetUnits ?? '')}:${String(ov.toneMapped ?? '')}:${String(ov.opacity ?? '')}:${String(ov.specularAa ?? '')}:${String(ov.antiTiling ?? '')}:${String(ov.materialPreset ?? '')}:${String(ov.microDetail ?? '')}:${String(ov.microDetailScale ?? '')}:${String(ov.microDetailStrength ?? '')}:${String(ov.curvatureWear ?? '')}:${String(ov.curvatureWearStrength ?? '')}:${String(ov.cavityAoStrength ?? '')}:${String(ov.macroBreakup ?? '')}:${String(ov.fxMode ?? '')}:${String(ov.dissolveScale ?? '')})`;
+  const lcf = ov.lodCrossFade
+    ? `${ov.lodCrossFade.mode}:${ov.lodCrossFade.lodDistStart}:${ov.lodCrossFade.lodDistEnd}:${String(ov.lodCrossFade.keepOutsideZone ?? '')}:${String(ov.lodCrossFade.complementary ?? '')}:${String(ov.lodCrossFade.ditherShadows ?? '')}`
+    : '';
+  return `:ov(${matName}:${String(ov.color ?? '')}:${String(ov.roughness ?? '')}:${String(ov.metalness ?? '')}:${String(ov.diffuseRoughness ?? '')}:${String(ov.emissive ?? '')}:${String(ov.emissiveIntensity ?? '')}:${String(ov.transparent ?? '')}:${String(ov.alphaTest ?? '')}:${String(ov.depthWrite ?? '')}:${String(ov.depthTest ?? '')}:${String(ov.polygonOffset ?? '')}:${String(ov.polygonOffsetFactor ?? '')}:${String(ov.polygonOffsetUnits ?? '')}:${String(ov.toneMapped ?? '')}:${String(ov.opacity ?? '')}:${String(ov.specularAa ?? '')}:${String(ov.antiTiling ?? '')}:${String(ov.materialPreset ?? '')}:${String(ov.microDetail ?? '')}:${String(ov.microDetailScale ?? '')}:${String(ov.microDetailStrength ?? '')}:${String(ov.curvatureWear ?? '')}:${String(ov.curvatureWearStrength ?? '')}:${String(ov.cavityAoStrength ?? '')}:${String(ov.macroBreakup ?? '')}:${String(ov.fxMode ?? '')}:${String(ov.dissolveScale ?? '')}:${lcf})`;
 }
 
 function getMaterialGroupingKey(
@@ -605,9 +616,12 @@ export function buildStandardUvPbrNodeMaterial(
     });
   }
 
-  // 4. Clustered Forward+ OBB Decals
+  // 4. Clustered Forward+ OBB Decals & SH9 Probes (0 extra samplers)
   if (clusteredLighting) {
     clusteredLighting.applyDecalsToNodeMaterial(mat);
+  }
+  if (options?.sh9Probes) {
+    options.sh9Probes.applyToNodeMaterial(mat);
   }
 
   // 5. Calibrated geometric/detail Specular AA
@@ -617,6 +631,12 @@ export function buildStandardUvPbrNodeMaterial(
       mat.roughnessNode ?? materialRoughness,
       options?.specularAaVariance,
     ) as unknown as typeof mat.roughnessNode;
+  }
+
+  // 6. Optional IGN Dithered LOD Cross-Fade (0 extra samplers, transparent=false)
+  const effectiveLodCrossFade = ov?.lodCrossFade ?? options?.lodCrossFade ?? null;
+  if (effectiveLodCrossFade) {
+    applyIgnLodCrossFadeNode(mat, effectiveLodCrossFade);
   }
 
   return { material: mat, tapsPerFragment: taps };
@@ -695,6 +715,7 @@ interface ChunkMixerRecord {
 export class StaticWorldChunkBuilder {
   private readonly quality: QualityPreset;
   private readonly clusteredLighting: ClusteredLightingSystem | null;
+  private sh9Probes: Sh9ProbeVolumeSet | null;
   private isWebGPU: boolean;
   private readonly chunks = new Map<string, StaticWorldChunkHandle>();
   private readonly dynamicNodesByName = new Map<string, DynamicNodeRecord>();
@@ -709,14 +730,20 @@ export class StaticWorldChunkBuilder {
     quality: QualityPreset = 'competitive-120hz',
     clusteredLighting: ClusteredLightingSystem | null = null,
     isWebGPU = false,
+    sh9Probes: Sh9ProbeVolumeSet | null = null,
   ) {
     this.quality = quality;
     this.clusteredLighting = clusteredLighting;
     this.isWebGPU = isWebGPU;
+    this.sh9Probes = sh9Probes;
   }
 
   public setWebGPU(isWebGPU: boolean): void {
     this.isWebGPU = Boolean(isWebGPU);
+  }
+
+  public setSh9Probes(sh9Probes: Sh9ProbeVolumeSet | null): void {
+    this.sh9Probes = sh9Probes;
   }
 
   public get chunkCount(): number {
@@ -883,6 +910,8 @@ export class StaticWorldChunkBuilder {
       curvatureWearStrength: options?.curvatureWearStrength,
       cavityAoStrength: options?.cavityAoStrength,
       macroBreakup: options?.macroBreakup,
+      sh9Probes: options?.sh9Probes !== undefined ? options.sh9Probes : this.sh9Probes,
+      lodCrossFade: options?.lodCrossFade,
     };
     const castShadow = options?.castShadow ?? true;
     const receiveShadow = options?.receiveShadow ?? true;
@@ -1074,6 +1103,16 @@ export class StaticWorldChunkBuilder {
     for (const chunk of this.chunks.values()) {
       for (const mat of chunk.materials) {
         clusteredLighting.applyDecalsToNodeMaterial(mat);
+      }
+    }
+  }
+
+  /** Attaches SH9 probe irradiance to all resident chunk materials (0 extra samplers). */
+  public attachSh9Probes(sh9Probes: Sh9ProbeVolumeSet): void {
+    this.sh9Probes = sh9Probes;
+    for (const chunk of this.chunks.values()) {
+      for (const mat of chunk.materials) {
+        sh9Probes.applyToNodeMaterial(mat);
       }
     }
   }

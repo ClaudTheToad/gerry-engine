@@ -74,6 +74,23 @@ import {
   upsampleAoDepthAware,
 } from './tsl-webgl-ssao.js';
 import { ContactShadowsNode, createContactShadows } from './tsl-contact-shadows.js';
+import {
+  EngineGodraysNode,
+  GODRAYS_DEFAULT_DENSITY,
+  GODRAYS_DEFAULT_MAX_DISTANCE,
+  GODRAYS_DEFAULT_MIE_G,
+  MacklinLocalVolumetricNode,
+  applyGodraysAdditive,
+  createEngineGodrays,
+  createMacklinLocalVolumetricNode,
+  type GodraysLocalLightInput,
+  type GodraysMode,
+} from './tsl-godrays.js';
+import {
+  EngineRcasNode,
+  RCAS_MAX_SHARPEN,
+  createRcasPassNode,
+} from './tsl-rcas.js';
 import type { ZeroGcTelemetryHud } from './telemetry-hud.js';
 import type { QualityPreset } from './types.js';
 
@@ -137,6 +154,10 @@ export interface PostPipelineCapabilities {
   readonly isSmaaEnabled: boolean;
   readonly isSsaoEnabled: boolean;
   readonly isContactShadowsEnabled: boolean;
+  readonly isGodraysEnabled: boolean;
+  readonly godraysMode: GodraysMode;
+  readonly isLocalVolumetricEnabled: boolean;
+  readonly rcasSharpness: number;
   readonly aaMode: AaMode;
   readonly bloomMode: BloomMode;
   readonly hasOpaqueDepthPrePass: boolean;
@@ -174,6 +195,17 @@ export interface PostPipelineConfig {
   readonly contactShadowMaxDistance?: number;
   readonly contactShadowThickness?: number;
   readonly contactShadowIntensity?: number;
+  readonly enableGodrays?: boolean;
+  readonly godraysMode?: GodraysMode;
+  readonly godraysIntensity?: number;
+  readonly godraysMaxDistance?: number;
+  readonly godraysMieG?: number;
+  readonly godraysFogDensity?: number;
+  readonly enableLocalVolumetric?: boolean;
+  readonly localVolumetricIntensity?: number;
+  readonly localVolumetricFogDensity?: number;
+  readonly localVolumetricMaxDistance?: number;
+  readonly rcasSharpness?: number;
   readonly sunLight?: THREE.DirectionalLight | null;
   readonly softParticlesDepthRequested?: boolean;
   readonly exposure?: number;
@@ -596,6 +628,15 @@ export class EnginePostPipeline {
   private contactShadowMaxDistConfig: number | undefined;
   private contactShadowThicknessConfig: number | undefined;
   private contactShadowIntensityConfig: number | undefined;
+  private godraysModeConfig: GodraysMode;
+  private godraysIntensityConfig: number;
+  private godraysMaxDistanceConfig: number;
+  private godraysMieGConfig: number;
+  private godraysFogDensityConfig: number;
+  private localVolumetricIntensityConfig: number;
+  private localVolumetricFogDensityConfig: number;
+  private localVolumetricMaxDistanceConfig: number;
+  private rcasSharpnessConfig: number;
   private readonly sunLight: THREE.DirectionalLight | null;
 
   private readonly uWhiteBalance = uniform(new THREE.Vector3(1, 1, 1));
@@ -612,6 +653,8 @@ export class EnginePostPipeline {
   private gtaoEnabled: boolean;
   private ssaoEnabled: boolean;
   private contactShadowsEnabled: boolean;
+  private godraysEnabled: boolean;
+  private localVolumetricEnabled: boolean;
   private softParticlesDepthRequested: boolean;
 
   private aoNode: GTAONode | null = null;
@@ -619,6 +662,9 @@ export class EnginePostPipeline {
   private blueNoiseTexture: THREE.DataTexture | null = null;
   private ssaoNode: WebGlSsaoNode | null = null;
   private contactShadowsNode: ContactShadowsNode | null = null;
+  private godraysNode: EngineGodraysNode | null = null;
+  private localVolumetricNode: MacklinLocalVolumetricNode | null = null;
+  private rcasNode: EngineRcasNode | null = null;
 
   private readonly bloomMode: BloomMode;
   private readonly bloomNode: DualKawaseBloomNode | BloomNode | null;
@@ -671,6 +717,39 @@ export class EnginePostPipeline {
     this.contactShadowIntensityConfig = config?.contactShadowIntensity;
     this.sunLight = config?.sunLight ?? null;
 
+    this.godraysModeConfig =
+      config?.godraysMode ??
+      (isWebGPU && quality === 'high-60hz' ? 'raymarch' : 'radial');
+    this.godraysIntensityConfig = Math.max(0, safeFinite(config?.godraysIntensity, 1.0));
+    this.godraysMaxDistanceConfig = Math.max(
+      1,
+      safeFinite(config?.godraysMaxDistance, GODRAYS_DEFAULT_MAX_DISTANCE),
+    );
+    this.godraysMieGConfig = Math.max(
+      -0.99,
+      Math.min(0.99, safeFinite(config?.godraysMieG, GODRAYS_DEFAULT_MIE_G)),
+    );
+    this.godraysFogDensityConfig = Math.max(
+      0,
+      safeFinite(config?.godraysFogDensity, GODRAYS_DEFAULT_DENSITY),
+    );
+    this.localVolumetricIntensityConfig = Math.max(
+      0,
+      safeFinite(config?.localVolumetricIntensity, 1.0),
+    );
+    this.localVolumetricFogDensityConfig = Math.max(
+      0,
+      safeFinite(config?.localVolumetricFogDensity, GODRAYS_DEFAULT_DENSITY),
+    );
+    this.localVolumetricMaxDistanceConfig = Math.max(
+      1,
+      safeFinite(config?.localVolumetricMaxDistance, GODRAYS_DEFAULT_MAX_DISTANCE),
+    );
+    this.rcasSharpnessConfig = Math.max(
+      0,
+      Math.min(RCAS_MAX_SHARPEN, safeFinite(config?.rcasSharpness, 0)),
+    );
+
     const enableBloom = config?.enableBloom ?? quality !== 'mobile-balanced';
     this.bloomMode = config?.bloomMode ?? 'dual';
     this.aaMode =
@@ -684,6 +763,8 @@ export class EnginePostPipeline {
     this.contactShadowsEnabled =
       Boolean(this.sunLight) &&
       (config?.enableContactShadows ?? (isWebGPU && quality === 'high-60hz'));
+    this.godraysEnabled = Boolean(config?.enableGodrays);
+    this.localVolumetricEnabled = Boolean(config?.enableLocalVolumetric);
     this.softParticlesDepthRequested = Boolean(config?.softParticlesDepthRequested);
 
     const tmMode = config?.toneMapping ?? 'agx';
@@ -740,6 +821,7 @@ export class EnginePostPipeline {
     this.ldrBaseOutputNode = renderOutput(hdrNode);
 
     const lookOutput = this.buildLookNode();
+    let postAaOutput: Node = lookOutput;
     if (this.aaMode === 'smaa') {
       const smaaInputRtt = rtt(lookOutput, null, null, {
         type: THREE.UnsignedByteType,
@@ -748,22 +830,19 @@ export class EnginePostPipeline {
       this.smaaInputRtt = smaaInputRtt;
       const smaaNode = engineSmaa(smaaInputRtt as unknown as TextureNode);
       this.smaaNode = smaaNode;
-      this.pipeline.outputNode = this.hudOverlay
-        ? this.hudOverlay.composeOverLdrNode(smaaNode)
-        : smaaNode;
+      postAaOutput = smaaNode;
     } else if (this.aaMode === 'fxaa') {
       const fxaaInputRtt = rtt(lookOutput, null, null, { depthBuffer: false }) as unknown as RttNodeHandle;
       this.fxaaInputRtt = fxaaInputRtt;
       const fxaaNode = fxaa(fxaaInputRtt) as unknown as NonNullable<EnginePostPipeline['fxaaNode']>;
       this.fxaaNode = fxaaNode;
-      this.pipeline.outputNode = this.hudOverlay
-        ? this.hudOverlay.composeOverLdrNode(fxaaNode)
-        : fxaaNode;
-    } else {
-      this.pipeline.outputNode = this.hudOverlay
-        ? this.hudOverlay.composeOverLdrNode(lookOutput)
-        : lookOutput;
+      postAaOutput = fxaaNode;
     }
+    const finalLdrOutput = createRcasPassNode(postAaOutput, this.rcasSharpnessConfig);
+    this.rcasNode = finalLdrOutput instanceof EngineRcasNode ? finalLdrOutput : null;
+    this.pipeline.outputNode = this.hudOverlay
+      ? this.hudOverlay.composeOverLdrNode(finalLdrOutput)
+      : finalLdrOutput;
     this.pipeline.needsUpdate = true;
   }
 
@@ -804,6 +883,70 @@ export class EnginePostPipeline {
       this.ssaoNode?.dispose();
       this.ssaoNode = null;
       this.ssaoEnabled = false;
+    }
+
+    if (this.godraysEnabled && this.opaquePrePassNode) {
+      const depthTexNode = this.opaquePrePassNode.getTextureNode('depth') as TextureNode;
+      const gr =
+        this.godraysNode ??
+        createEngineGodrays(depthTexNode, this.camera, this.sunLight, {
+          mode: this.godraysModeConfig,
+          intensity: this.godraysIntensityConfig,
+          maxDistance: this.godraysMaxDistanceConfig,
+          mieG: this.godraysMieGConfig,
+          fogDensity: this.godraysFogDensityConfig,
+        });
+      if (gr.depthNode !== depthTexNode) {
+        gr.setDepthNode(depthTexNode);
+      }
+      gr.setMode(this.godraysModeConfig);
+      gr.intensity.value = this.godraysIntensityConfig;
+      gr.maxDistance.value = this.godraysMaxDistanceConfig;
+      gr.mieG.value = this.godraysMieGConfig;
+      gr.fogDensity.value = this.godraysFogDensityConfig;
+      if (this.lastWidth > 0 && this.lastHeight > 0) {
+        gr.setSize(this.lastWidth, this.lastHeight);
+      }
+      this.godraysNode = gr;
+      balancedHdr = applyGodraysAdditive(
+        balancedHdr,
+        gr.getTextureNode(),
+        depthTexNode,
+        this.camera,
+      );
+    } else {
+      this.godraysNode?.dispose();
+      this.godraysNode = null;
+      this.godraysEnabled = false;
+    }
+
+    if (this.localVolumetricEnabled && this.opaquePrePassNode) {
+      const depthTexNode = this.opaquePrePassNode.getTextureNode('depth') as TextureNode;
+      const lv =
+        this.localVolumetricNode ??
+        createMacklinLocalVolumetricNode(depthTexNode, this.camera, {
+          intensity: this.localVolumetricIntensityConfig,
+          fogDensity: this.localVolumetricFogDensityConfig,
+          maxDistance: this.localVolumetricMaxDistanceConfig,
+          uvNode: screenUV as unknown as Node<'vec2'>,
+        });
+      if (lv.depthNode !== depthTexNode) {
+        lv.depthNode = depthTexNode;
+        lv.needsUpdate = true;
+      }
+      lv.intensity.value = this.localVolumetricIntensityConfig;
+      lv.fogDensity.value = this.localVolumetricFogDensityConfig;
+      lv.maxDistance.value = this.localVolumetricMaxDistanceConfig;
+      this.localVolumetricNode = lv;
+      const lvColor = lv as unknown as Node<'vec4'>;
+      balancedHdr = vec4(
+        balancedHdr.rgb.add(lvColor.rgb),
+        balancedHdr.a,
+      ) as unknown as Node<'vec4'>;
+    } else {
+      this.localVolumetricNode?.dispose();
+      this.localVolumetricNode = null;
+      this.localVolumetricEnabled = false;
     }
 
     return balancedHdr;
@@ -882,9 +1025,26 @@ export class EnginePostPipeline {
       postAaOutput = activeAaNode;
     }
 
+    let finalLdrOutput: Node = postAaOutput;
+    if (this.rcasSharpnessConfig <= 1e-4) {
+      this.rcasNode?.dispose();
+      this.rcasNode = null;
+    } else if (this.rcasNode && this.rcasNode.inputNode === postAaOutput) {
+      this.rcasNode.setSharpness(this.rcasSharpnessConfig);
+      finalLdrOutput = this.rcasNode;
+    } else {
+      this.rcasNode?.dispose();
+      const created = createRcasPassNode(postAaOutput, this.rcasSharpnessConfig);
+      this.rcasNode = created instanceof EngineRcasNode ? created : null;
+      if (this.rcasNode && this.lastWidth > 0 && this.lastHeight > 0) {
+        this.rcasNode.setSize(this.lastWidth, this.lastHeight);
+      }
+      finalLdrOutput = created;
+    }
+
     this.pipeline.outputNode = this.hudOverlay
-      ? this.hudOverlay.composeOverLdrNode(postAaOutput)
-      : postAaOutput;
+      ? this.hudOverlay.composeOverLdrNode(finalLdrOutput)
+      : finalLdrOutput;
     this.pipeline.needsUpdate = true;
   }
 
@@ -961,6 +1121,22 @@ export class EnginePostPipeline {
     return this.contactShadowsNode !== null;
   }
 
+  public get isGodraysEnabled(): boolean {
+    return this.godraysNode !== null;
+  }
+
+  public get godraysMode(): GodraysMode {
+    return this.godraysModeConfig;
+  }
+
+  public get isLocalVolumetricEnabled(): boolean {
+    return this.localVolumetricNode !== null;
+  }
+
+  public get rcasSharpness(): number {
+    return this.rcasSharpnessConfig;
+  }
+
   public get hasNormalPrePass(): boolean {
     return this.gtaoNormalPrepass;
   }
@@ -1000,6 +1176,10 @@ export class EnginePostPipeline {
       isSmaaEnabled: this.isSmaaEnabled,
       isSsaoEnabled: this.isSsaoEnabled,
       isContactShadowsEnabled: this.isContactShadowsEnabled,
+      isGodraysEnabled: this.isGodraysEnabled,
+      godraysMode: this.godraysModeConfig,
+      isLocalVolumetricEnabled: this.isLocalVolumetricEnabled,
+      rcasSharpness: this.rcasSharpnessConfig,
       aaMode: this.aaMode,
       bloomMode: this.bloomMode,
       hasOpaqueDepthPrePass: this.opaquePrePassNode !== null,
@@ -1041,6 +1221,9 @@ export class EnginePostPipeline {
     readonly ssaoNode: WebGlSsaoNode | null;
     readonly contactShadowsNode: ContactShadowsNode | null;
     readonly smaaNode: EngineSmaaNode | null;
+    readonly godraysNode: EngineGodraysNode | null;
+    readonly localVolumetricNode: MacklinLocalVolumetricNode | null;
+    readonly rcasNode: EngineRcasNode | null;
   } {
     return {
       scenePass: this.scenePass,
@@ -1051,6 +1234,9 @@ export class EnginePostPipeline {
       ssaoNode: this.ssaoNode,
       contactShadowsNode: this.contactShadowsNode,
       smaaNode: this.smaaNode,
+      godraysNode: this.godraysNode,
+      localVolumetricNode: this.localVolumetricNode,
+      rcasNode: this.rcasNode,
     };
   }
 
@@ -1093,6 +1279,8 @@ export class EnginePostPipeline {
       total += this.contactShadowsNode.getVramBytes(w, h);
     }
 
+    total += this.godraysNode?.getVramBytes(w, h) ?? 0;
+
     if (this.bloomNode) {
       if (this.bloomNode instanceof DualKawaseBloomNode) {
         total += this.bloomNode.getVramBytes(w, h);
@@ -1118,6 +1306,8 @@ export class EnginePostPipeline {
     if (this.lutTexture) {
       total += this.lutSize * this.lutSize * this.lutSize * 4;
     }
+
+    total += this.rcasNode?.getVramBytes(w, h) ?? 0;
 
     return total;
   }
@@ -1357,6 +1547,8 @@ export class EnginePostPipeline {
       this.gtaoEnabled ||
       this.ssaoEnabled ||
       this.contactShadowsEnabled ||
+      this.godraysEnabled ||
+      this.localVolumetricEnabled ||
       (this.softParticlesDepthRequested && this.quality !== 'mobile-balanced');
 
     let prePassChanged = false;
@@ -1463,9 +1655,16 @@ export class EnginePostPipeline {
       this.contactShadowsNode = null;
     }
 
-    // 3. Keep SSAO depth reference synced if pre-pass node changed
+    // 3. Keep SSAO / Godrays / Local Volumetric depth references synced if pre-pass node changed
     if (this.ssaoNode && this.opaquePrePassNode) {
       this.ssaoNode.setDepthNode(this.opaquePrePassNode.getTextureNode('depth'));
+    }
+    if (this.godraysNode && this.opaquePrePassNode && prePassChanged) {
+      this.godraysNode.setDepthNode(this.opaquePrePassNode.getTextureNode('depth') as TextureNode);
+    }
+    if (this.localVolumetricNode && this.opaquePrePassNode && prePassChanged) {
+      this.localVolumetricNode.depthNode = this.opaquePrePassNode.getTextureNode('depth') as TextureNode;
+      this.localVolumetricNode.needsUpdate = true;
     }
 
     // 4. Combine builtinAOContext + builtinShadowContext cleanly on scenePass
@@ -1501,7 +1700,11 @@ export class EnginePostPipeline {
     }
     this.gtaoEnabled = enabled;
     const changed = this.syncPrePassAndContextEffects();
-    if (changed && this.ssaoNode && this.ldrBaseOutputNode) {
+    if (
+      changed &&
+      (this.ssaoNode || this.godraysNode || this.localVolumetricNode) &&
+      this.ldrBaseOutputNode
+    ) {
       this.rebuildHdrAndOutputGraph();
     }
     return true;
@@ -1540,9 +1743,201 @@ export class EnginePostPipeline {
     if (this.softParticlesDepthRequested === requested) return false;
     this.softParticlesDepthRequested = requested;
     const changed = this.syncPrePassAndContextEffects();
-    if (changed && this.ssaoNode && this.ldrBaseOutputNode) {
+    if (
+      changed &&
+      (this.ssaoNode || this.godraysNode || this.localVolumetricNode) &&
+      this.ldrBaseOutputNode
+    ) {
       this.rebuildHdrAndOutputGraph();
     }
+    return true;
+  }
+
+  /** Dynamically enables or disables quarter-resolution volumetric Godrays (`EngineGodraysNode`). */
+  public setGodraysEnabled(enabled: boolean): boolean {
+    if (this.disposed) return false;
+    if (this.godraysEnabled === enabled && (this.godraysNode !== null) === enabled) {
+      return false;
+    }
+    this.godraysEnabled = enabled;
+    this.syncPrePassAndContextEffects();
+    this.rebuildHdrAndOutputGraph();
+    return true;
+  }
+
+  /** Mutates `EngineGodraysNode` mode and uniforms cleanly without pipeline graph rebuilds. */
+  public setGodraysUniforms(params: {
+    readonly mode?: GodraysMode;
+    readonly intensity?: number;
+    readonly maxDistance?: number;
+    readonly mieG?: number;
+    readonly fogDensity?: number;
+  }): boolean {
+    if (params.mode === 'raymarch' || params.mode === 'radial') {
+      this.godraysModeConfig = params.mode;
+    }
+    if (params.intensity !== undefined) {
+      this.godraysIntensityConfig = Math.max(
+        0,
+        safeFinite(params.intensity, this.godraysIntensityConfig),
+      );
+    }
+    if (params.maxDistance !== undefined) {
+      this.godraysMaxDistanceConfig = Math.max(
+        1,
+        safeFinite(params.maxDistance, this.godraysMaxDistanceConfig),
+      );
+    }
+    if (params.mieG !== undefined) {
+      this.godraysMieGConfig = Math.max(
+        -0.99,
+        Math.min(0.99, safeFinite(params.mieG, this.godraysMieGConfig)),
+      );
+    }
+    if (params.fogDensity !== undefined) {
+      this.godraysFogDensityConfig = Math.max(
+        0,
+        safeFinite(params.fogDensity, this.godraysFogDensityConfig),
+      );
+    }
+    if (!this.godraysNode) return false;
+    this.godraysNode.setMode(this.godraysModeConfig);
+    this.godraysNode.intensity.value = this.godraysIntensityConfig;
+    this.godraysNode.maxDistance.value = this.godraysMaxDistanceConfig;
+    this.godraysNode.mieG.value = this.godraysMieGConfig;
+    this.godraysNode.fogDensity.value = this.godraysFogDensityConfig;
+    return true;
+  }
+
+  /** Syncs directional sun / CSM cascade 0 shadow map and matrix onto `EngineGodraysNode` safely. */
+  public syncGodraysSunShadow(
+    sunLight: THREE.DirectionalLight | null = this.sunLight,
+    csmShadowNode?: {
+      readonly lights?: readonly {
+        readonly shadow?: {
+          readonly map?: { readonly depthTexture?: THREE.Texture | null } | null;
+          readonly matrix?: THREE.Matrix4;
+        } | null;
+      }[];
+    } | null,
+  ): void {
+    if (!this.godraysNode) return;
+    const resolvedCsm =
+      csmShadowNode !== undefined
+        ? csmShadowNode
+        : ((
+            sunLight?.shadow as
+              | (THREE.DirectionalLightShadow & {
+                  shadowNode?: {
+                    readonly lights?: readonly {
+                      readonly shadow?: {
+                        readonly map?: { readonly depthTexture?: THREE.Texture | null } | null;
+                        readonly matrix?: THREE.Matrix4;
+                      } | null;
+                    }[];
+                  } | null;
+                })
+              | undefined
+          )?.shadowNode ?? null);
+
+    const cascade0Shadow = resolvedCsm?.lights?.[0]?.shadow ?? null;
+    const shadowMap =
+      cascade0Shadow?.map?.depthTexture ??
+      (!resolvedCsm ? (sunLight?.shadow?.map?.depthTexture ?? null) : null);
+    const shadowMatrix = shadowMap
+      ? (cascade0Shadow?.matrix ?? (!resolvedCsm ? (sunLight?.shadow?.matrix ?? null) : null))
+      : null;
+
+    if (shadowMap) {
+      this.godraysNode.setSunLight(sunLight, {
+        shadowMap,
+        shadowMatrix,
+      });
+    } else if (this.godraysNode.sunShadowMap !== null) {
+      this.godraysNode.setSunLight(sunLight, { shadowMap: null });
+    } else {
+      this.godraysNode.setSunLight(sunLight);
+    }
+  }
+
+  /** Dynamically enables or disables SOTA-7 Macklin local volumetric light scattering. */
+  public setLocalVolumetricEnabled(enabled: boolean): boolean {
+    if (this.disposed) return false;
+    if (
+      this.localVolumetricEnabled === enabled &&
+      (this.localVolumetricNode !== null) === enabled
+    ) {
+      return false;
+    }
+    this.localVolumetricEnabled = enabled;
+    this.syncPrePassAndContextEffects();
+    this.rebuildHdrAndOutputGraph();
+    return true;
+  }
+
+  /** Mutates SOTA-7 Macklin local volumetric uniforms in-place with zero shader recompilation. */
+  public setLocalVolumetricUniforms(params: {
+    readonly intensity?: number;
+    readonly fogDensity?: number;
+    readonly maxDistance?: number;
+  }): boolean {
+    if (params.intensity !== undefined) {
+      this.localVolumetricIntensityConfig = Math.max(
+        0,
+        safeFinite(params.intensity, this.localVolumetricIntensityConfig),
+      );
+    }
+    if (params.fogDensity !== undefined) {
+      this.localVolumetricFogDensityConfig = Math.max(
+        0,
+        safeFinite(params.fogDensity, this.localVolumetricFogDensityConfig),
+      );
+    }
+    if (params.maxDistance !== undefined) {
+      this.localVolumetricMaxDistanceConfig = Math.max(
+        1,
+        safeFinite(params.maxDistance, this.localVolumetricMaxDistanceConfig),
+      );
+    }
+    if (!this.localVolumetricNode) return false;
+    this.localVolumetricNode.intensity.value = this.localVolumetricIntensityConfig;
+    this.localVolumetricNode.fogDensity.value = this.localVolumetricFogDensityConfig;
+    this.localVolumetricNode.maxDistance.value = this.localVolumetricMaxDistanceConfig;
+    return true;
+  }
+
+  /** Selects up to 4 nearest local lights into `MacklinLocalVolumetricNode` zero-allocation. */
+  public setLocalVolumetricLights(
+    lights: readonly GodraysLocalLightInput[],
+    cameraPosition?: THREE.Vector3,
+  ): number {
+    if (!this.localVolumetricNode) return 0;
+    return this.localVolumetricNode.setLocalLights(lights, cameraPosition);
+  }
+
+  /**
+   * Updates RCAS sharpness (`[0, 1]`).
+   * Rebuilds the output graph ONLY on active <-> inactive (`0 <-> > 0`) transitions;
+   * scalar adjustments within `(0, 1]` mutate the uniform in-place with 0 recompilation.
+   */
+  public setRcasSharpness(sharpness: number): boolean {
+    if (this.disposed) return false;
+    const next = Number.isFinite(sharpness)
+      ? Math.max(0, Math.min(RCAS_MAX_SHARPEN, sharpness))
+      : 0;
+    const prev = this.rcasSharpnessConfig;
+    this.rcasSharpnessConfig = next;
+    const wasActive = prev > 1e-4;
+    const nowActive = next > 1e-4;
+
+    if (!wasActive && !nowActive) {
+      return false;
+    }
+    if (wasActive && nowActive && this.rcasNode) {
+      this.rcasNode.setSharpness(next);
+      return false;
+    }
+    this.rebuildOutputGraph();
     return true;
   }
 
@@ -1559,7 +1954,9 @@ export class EnginePostPipeline {
     this.aoBlurNode?.setSize(width, height);
     this.ssaoNode?.setSize(width, height);
     this.contactShadowsNode?.setSize(width, height);
+    this.godraysNode?.setSize(width, height);
     this.smaaNode?.setSize(width, height);
+    this.rcasNode?.setSize(width, height);
 
     resizeBloomNodeSafely(this.bloomNode, width, height);
   }
@@ -1581,6 +1978,12 @@ export class EnginePostPipeline {
     this.ssaoNode = null;
     this.contactShadowsNode?.dispose();
     this.contactShadowsNode = null;
+    this.godraysNode?.dispose();
+    this.godraysNode = null;
+    this.localVolumetricNode?.dispose();
+    this.localVolumetricNode = null;
+    this.rcasNode?.dispose();
+    this.rcasNode = null;
     this.opaquePrePassNode?.dispose();
     this.opaquePrePassNode = null;
     this.opaquePrePassHasNormals = false;

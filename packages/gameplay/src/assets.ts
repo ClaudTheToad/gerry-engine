@@ -646,6 +646,7 @@ function hasV06LookDevFields(env: SceneEnvironmentSpec): boolean {
       env.hemisphere !== undefined ||
       env.ibl !== undefined ||
       env.post !== undefined ||
+      env.probes !== undefined ||
       hasV06Fog,
   );
 }
@@ -738,6 +739,7 @@ function buildLookDevPatchFromEnvironment(
     ...(iblPatch !== undefined ? { ibl: iblPatch } : {}),
     ...(fogPatch !== undefined ? { fog: fogPatch } : {}),
     ...(postPatch !== undefined ? { post: postPatch } : {}),
+    ...(env.probes !== undefined ? { probes: env.probes } : {}),
   };
 }
 

@@ -37,6 +37,27 @@ export interface LookContactShadowsPatch {
   readonly intensity?: number;
 }
 
+export interface LookGodraysPatch {
+  readonly enabled?: boolean;
+  readonly mode?: 'raymarch' | 'radial';
+  readonly intensity?: number;
+  readonly maxDistance?: number;
+  readonly mieG?: number;
+  readonly fogDensity?: number;
+}
+
+export interface LookLocalVolumetricPatch {
+  readonly enabled?: boolean;
+  readonly intensity?: number;
+  readonly fogDensity?: number;
+  readonly maxDistance?: number;
+}
+
+export interface LookProbesPatch {
+  readonly enabled?: boolean;
+  readonly intensity?: number;
+}
+
 export type LookColorInput = string | number | readonly [number, number, number];
 
 export type LookVec3 = readonly [number, number, number];
@@ -123,6 +144,9 @@ export interface LookPostConfig {
   readonly gtao: LookGtaoConfig;
   readonly ssao?: LookSsaoPatch;
   readonly contactShadows?: LookContactShadowsPatch;
+  readonly godrays?: LookGodraysPatch;
+  readonly localVolumetric?: LookLocalVolumetricPatch;
+  readonly sharpen?: number;
 }
 
 export interface LookDevConfig {
@@ -133,6 +157,7 @@ export interface LookDevConfig {
   readonly ibl: LookIblConfig;
   readonly fog: LookFogConfig;
   readonly post: LookPostConfig;
+  readonly probes?: LookProbesPatch;
 }
 
 export interface LookSkyPatch {
@@ -217,6 +242,9 @@ export interface LookPostPatch {
   readonly gtao?: LookGtaoPatch;
   readonly ssao?: LookSsaoPatch;
   readonly contactShadows?: LookContactShadowsPatch;
+  readonly godrays?: LookGodraysPatch;
+  readonly localVolumetric?: LookLocalVolumetricPatch;
+  readonly sharpen?: number;
 }
 
 export interface LookDevPatch {
@@ -227,6 +255,7 @@ export interface LookDevPatch {
   readonly ibl?: LookIblPatch;
   readonly fog?: LookFogPatch;
   readonly post?: LookPostPatch;
+  readonly probes?: LookProbesPatch;
 }
 
 const MIN_SUN_ELEVATION_DEG = -5;
@@ -291,6 +320,10 @@ function isLookAaMode(value: unknown): value is LookAaMode {
 
 function isLookBloomMode(value: unknown): value is LookBloomMode {
   return value === 'dual' || value === 'legacy';
+}
+
+function isLookGodraysMode(value: unknown): value is 'raymarch' | 'radial' {
+  return value === 'raymarch' || value === 'radial';
 }
 
 export function isLookPresetName(value: unknown): value is LookPresetName {
@@ -411,7 +444,10 @@ function deepFreezeConfig(cfg: LookDevConfig): LookDevConfig {
   Object.freeze(cfg.post.gtao);
   if (cfg.post.ssao) Object.freeze(cfg.post.ssao);
   if (cfg.post.contactShadows) Object.freeze(cfg.post.contactShadows);
+  if (cfg.post.godrays) Object.freeze(cfg.post.godrays);
+  if (cfg.post.localVolumetric) Object.freeze(cfg.post.localVolumetric);
   Object.freeze(cfg.post);
+  if (cfg.probes) Object.freeze(cfg.probes);
   return Object.freeze(cfg);
 }
 
@@ -483,6 +519,15 @@ const PRESET_FOUNDRY_BREACH: LookDevConfig = deepFreezeConfig({
       thickness: 1,
       scale: 1,
     },
+    godrays: {
+      enabled: true,
+      intensity: 0.25,
+    },
+    sharpen: 0.15,
+  },
+  probes: {
+    enabled: true,
+    intensity: 0.35,
   },
 });
 
@@ -553,6 +598,15 @@ const PRESET_GOLDEN_HOUR: LookDevConfig = deepFreezeConfig({
       thickness: 1,
       scale: 1,
     },
+    godrays: {
+      enabled: true,
+      intensity: 0.38,
+    },
+    sharpen: 0.2,
+  },
+  probes: {
+    enabled: true,
+    intensity: 0.28,
   },
 });
 
@@ -886,6 +940,23 @@ const CONTACT_SHADOW_BOUNDS = {
   intensity: [0, 4, 1],
 } as const;
 
+const GODRAYS_BOUNDS = {
+  intensity: [0, 10, 1],
+  maxDistance: [1, 500, 90],
+  mieG: [-0.99, 0.99, 0.76],
+  fogDensity: [0, 1, 0.018],
+} as const;
+
+const LOCAL_VOLUMETRIC_BOUNDS = {
+  intensity: [0, 10, 1],
+  fogDensity: [0, 1, 0.018],
+  maxDistance: [1, 500, 90],
+} as const;
+
+const PROBES_BOUNDS = {
+  intensity: [0, 4, 0.35],
+} as const;
+
 function mergePatchOntoBase(
   patch: LookDevPatch | null | undefined,
   seed: LookDevConfig,
@@ -936,6 +1007,45 @@ function mergePatchOntoBase(
     seed.post.contactShadows,
     CONTACT_SHADOW_BOUNDS,
   );
+  const godraysBase = mergeOptionalFields<LookGodraysPatch>(
+    postPatch?.godrays,
+    seed.post.godrays,
+    GODRAYS_BOUNDS,
+  );
+  const rawGodraysMode = postPatch?.godrays?.mode ?? seed.post.godrays?.mode;
+  const godraysMode = isLookGodraysMode(rawGodraysMode) ? rawGodraysMode : undefined;
+  const godrays: LookGodraysPatch | undefined =
+    godraysBase !== undefined || godraysMode !== undefined
+      ? {
+          ...(godraysBase ?? {}),
+          ...(godraysMode !== undefined ? { mode: godraysMode } : {}),
+        }
+      : undefined;
+  const localVolumetric = mergeOptionalFields<LookLocalVolumetricPatch>(
+    postPatch?.localVolumetric,
+    seed.post.localVolumetric,
+    LOCAL_VOLUMETRIC_BOUNDS,
+  );
+  const probes = mergeOptionalFields<LookProbesPatch>(
+    patch?.probes,
+    seed.probes,
+    PROBES_BOUNDS,
+  );
+
+  let sharpen: number | undefined;
+  const hasPostSharpen = Boolean(
+    postPatch && 'sharpen' in postPatch && postPatch.sharpen !== undefined,
+  );
+  if (hasPostSharpen) {
+    sharpen = clampRange(
+      postPatch!.sharpen,
+      0,
+      1,
+      seed.post.sharpen !== undefined ? finiteOr(seed.post.sharpen, 0) : 0,
+    );
+  } else if (seed.post.sharpen !== undefined) {
+    sharpen = clampRange(seed.post.sharpen, 0, 1, 0);
+  }
 
   let backgroundColor: string | undefined = seed.ibl.backgroundColor
     ? normalizeLookColorHex(seed.ibl.backgroundColor)
@@ -1056,7 +1166,11 @@ function mergePatchOntoBase(
       },
       ...(ssao !== undefined ? { ssao } : {}),
       ...(contactShadows !== undefined ? { contactShadows } : {}),
+      ...(godrays !== undefined ? { godrays } : {}),
+      ...(localVolumetric !== undefined ? { localVolumetric } : {}),
+      ...(sharpen !== undefined ? { sharpen } : {}),
     },
+    ...(probes !== undefined ? { probes } : {}),
   };
 
   return deepFreezeConfig(out);
@@ -1178,6 +1292,12 @@ export function serializeLookDevToGSceneEnvironment(
       ...(c.post.contactShadows !== undefined
         ? { contactShadows: { ...c.post.contactShadows } }
         : {}),
+      ...(c.post.godrays !== undefined ? { godrays: { ...c.post.godrays } } : {}),
+      ...(c.post.localVolumetric !== undefined
+        ? { localVolumetric: { ...c.post.localVolumetric } }
+        : {}),
+      ...(c.post.sharpen !== undefined ? { sharpen: c.post.sharpen } : {}),
     },
+    ...(c.probes !== undefined ? { probes: { ...c.probes } } : {}),
   };
 }

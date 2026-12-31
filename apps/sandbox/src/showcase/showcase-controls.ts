@@ -26,6 +26,8 @@ import {
   LOOK_DEV_PRESETS,
   LOOK_PRESET_NAMES,
   serializeLookDevToGSceneEnvironment,
+  type LookAaMode,
+  type LookBloomMode,
   type LookDevConfig,
   type LookDevPatch,
   type LookFogMode,
@@ -1422,6 +1424,20 @@ export function attachShowcaseV04Controls(
       ['agx', 'aces', 'neutral'],
       (toneMapping) => applyLookPatch({ post: { toneMapping } }),
     );
+    const aaModeSelect = mkLookSelect<LookAaMode>(
+      postSection,
+      'ge-look-aa-mode',
+      'AA Mode',
+      ['smaa', 'fxaa', 'none'],
+      (aaMode) => applyLookPatch({ post: { aaMode } }),
+    );
+    const bloomModeSelect = mkLookSelect<LookBloomMode>(
+      postSection,
+      'ge-look-bloom-mode',
+      'Bloom Mode',
+      ['dual', 'legacy'],
+      (mode) => applyLookPatch({ post: { bloom: { mode } } }),
+    );
     mkLookSlider(
       postSection,
       'ge-look-exposure',
@@ -1454,6 +1470,39 @@ export function attachShowcaseV04Controls(
       (c) => c.post.bloom.threshold,
       (v) => v.toFixed(2),
       (v) => applyLookPatch({ post: { bloom: { threshold: v } } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-godrays-intensity',
+      'Godrays',
+      0,
+      1,
+      0.02,
+      (c) => (c.post.godrays?.enabled ? (c.post.godrays.intensity ?? 0.3) : 0),
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { godrays: { enabled: v > 0, intensity: v } } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-rcas-sharpen',
+      'RCAS Sharpen',
+      0,
+      1,
+      0.02,
+      (c) => c.post.sharpen ?? 0,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { sharpen: v } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-sh9-intensity',
+      'SH9 Probes',
+      0,
+      1,
+      0.02,
+      (c) => (c.probes?.enabled ? (c.probes.intensity ?? 0.35) : 0),
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ probes: { enabled: v > 0, intensity: v } }),
     );
     mkLookSlider(
       postSection,
@@ -1594,6 +1643,14 @@ export function attachShowcaseV04Controls(
           toneMapSelect.value !== cfg.post.toneMapping
         ) {
           toneMapSelect.value = cfg.post.toneMapping;
+        }
+        const nextAaMode = cfg.post.aaMode ?? 'smaa';
+        if (doc.activeElement !== aaModeSelect && aaModeSelect.value !== nextAaMode) {
+          aaModeSelect.value = nextAaMode;
+        }
+        const nextBloomMode = cfg.post.bloom.mode ?? 'dual';
+        if (doc.activeElement !== bloomModeSelect && bloomModeSelect.value !== nextBloomMode) {
+          bloomModeSelect.value = nextBloomMode;
         }
         for (const b of sliderBindings) {
           const val = b.read(cfg);

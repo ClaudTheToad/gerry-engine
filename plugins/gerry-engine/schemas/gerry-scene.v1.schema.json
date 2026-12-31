@@ -302,6 +302,33 @@
       },
       "type": "object"
     },
+    "LookGodraysPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "fogDensity": {
+          "type": "number"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "maxDistance": {
+          "type": "number"
+        },
+        "mieG": {
+          "type": "number"
+        },
+        "mode": {
+          "enum": [
+            "raymarch",
+            "radial"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "LookGradePatch": {
       "additionalProperties": false,
       "properties": {
@@ -452,6 +479,24 @@
       },
       "type": "object"
     },
+    "LookLocalVolumetricPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "fogDensity": {
+          "type": "number"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "maxDistance": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
     "LookPostPatch": {
       "additionalProperties": false,
       "properties": {
@@ -471,11 +516,20 @@
         "exposure": {
           "type": "number"
         },
+        "godrays": {
+          "$ref": "#/$defs/LookGodraysPatch"
+        },
         "grade": {
           "$ref": "#/$defs/LookGradePatch"
         },
         "gtao": {
           "$ref": "#/$defs/LookGtaoPatch"
+        },
+        "localVolumetric": {
+          "$ref": "#/$defs/LookLocalVolumetricPatch"
+        },
+        "sharpen": {
+          "type": "number"
         },
         "ssao": {
           "$ref": "#/$defs/LookSsaoPatch"
@@ -489,6 +543,18 @@
         },
         "whiteBalance": {
           "$ref": "#/$defs/LookVec3"
+        }
+      },
+      "type": "object"
+    },
+    "LookProbesPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "intensity": {
+          "type": "number"
         }
       },
       "type": "object"
@@ -1396,6 +1462,9 @@
             "neon-cyber",
             "studio-clean"
           ]
+        },
+        "probes": {
+          "$ref": "#/$defs/LookProbesPatch"
         },
         "sky": {
           "$ref": "#/$defs/LookSkyPatch"

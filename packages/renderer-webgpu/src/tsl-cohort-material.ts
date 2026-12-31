@@ -70,9 +70,18 @@ import {
   sampleHexTiledPbrTriplet,
 } from './tsl-surface-quality.js';
 import type { ClusteredLightingSystem } from './clustered-lighting.js';
+import type { IgnLodCrossFadeOptions } from './tsl-lod-fade.js';
+import { applyIgnLodCrossFadeNode } from './tsl-lod-fade.js';
+import type { Sh9ProbeVolumeSet } from './tsl-sh9-probes.js';
 
 export const INDIRECT_DRAW_WORDS_PER_SLOT = 5 as const;
 export const INDIRECT_DEFAULT_MAX_SLOTS = 256 as const;
+
+export type CohortMaterialSpec = PbrMaterialSpec & {
+  readonly visualProofMode?: boolean;
+  readonly sh9Probes?: Sh9ProbeVolumeSet | null;
+  readonly lodCrossFade?: IgnLodCrossFadeOptions | null;
+};
 
 export interface CohortIndirectBinding {
   readonly visibleIndicesReadNode: StorageBufferNode<'uint'>;
@@ -302,12 +311,14 @@ export function createDualTierAnimStorageResources(
  * transformation, Mikkelsen/TBN `normalMap` perturbation, and CSM shadow depth passes all work seamlessly).
  */
 export function createCohortNodeMaterial(
-  spec: PbrMaterialSpec & { readonly visualProofMode?: boolean },
+  spec: CohortMaterialSpec,
   storageRes: DualTierStorageResources,
   animStorageRes?: DualTierAnimStorageResources | null,
   clusteredLighting?: ClusteredLightingSystem | null,
   indirectBinding?: CohortIndirectBinding | null,
   quality: QualityPreset = 'competitive-120hz',
+  sh9Probes?: Sh9ProbeVolumeSet | null,
+  lodCrossFade?: IgnLodCrossFadeOptions | null,
 ): {
   material: MeshStandardNodeMaterial;
   uFirstInstance: UniformNode<number>;
@@ -617,9 +628,13 @@ export function createCohortNodeMaterial(
     });
   }
 
-  // 4. Clustered Forward+ OBB Decals
+  // 4. Clustered Forward+ OBB Decals & SH9 Probes (0 extra samplers)
   if (!spec.unlit && clusteredLighting) {
     clusteredLighting.applyDecalsToNodeMaterial(mat);
+  }
+  const effectiveSh9Probes = sh9Probes ?? spec.sh9Probes ?? null;
+  if (!spec.unlit && effectiveSh9Probes) {
+    effectiveSh9Probes.applyToNodeMaterial(mat);
   }
 
   // 5. Calibrated geometric/detail Specular AA
@@ -628,6 +643,12 @@ export function createCohortNodeMaterial(
       mat.roughnessNode ?? materialRoughness,
       spec.specularAaVariance,
     ) as unknown as typeof mat.roughnessNode;
+  }
+
+  // 6. Optional IGN Dithered LOD Cross-Fade (opaque maskNode, transparent=false, 0 extra samplers)
+  const effectiveLodCrossFade = lodCrossFade ?? spec.lodCrossFade ?? null;
+  if (effectiveLodCrossFade) {
+    applyIgnLodCrossFadeNode(mat, effectiveLodCrossFade);
   }
 
   return { material: mat, uFirstInstance, uAnimFirst, uVisibleBase, uDebugViewMode };
@@ -652,7 +673,7 @@ export function createCohortShell(
   meshId: number,
   materialId: number,
   baseGeometry: THREE.BufferGeometry,
-  spec: PbrMaterialSpec & { readonly visualProofMode?: boolean },
+  spec: CohortMaterialSpec,
   storageRes: DualTierStorageResources,
   castShadow = true,
   receiveShadow = true,
@@ -660,6 +681,8 @@ export function createCohortShell(
   clusteredLighting?: ClusteredLightingSystem | null,
   indirectBinding?: CohortIndirectBinding | null,
   quality: QualityPreset = 'competitive-120hz',
+  sh9Probes?: Sh9ProbeVolumeSet | null,
+  lodCrossFade?: IgnLodCrossFadeOptions | null,
 ): CohortShellHandle {
   const instGeom = new THREE.InstancedBufferGeometry();
   instGeom.name = `CohortInstGeom_m${meshId}_mat${materialId}`;
@@ -680,6 +703,8 @@ export function createCohortShell(
       clusteredLighting,
       indirectBinding,
       quality,
+      sh9Probes,
+      lodCrossFade,
     );
 
   const mesh = new THREE.Mesh(instGeom, material);

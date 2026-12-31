@@ -18,6 +18,7 @@ import {
   rebindEvictedTextureInObject,
 } from './asset-streamer.js';
 import {
+  CLUSTER_MAX_LIGHTS,
   CLUSTER_Z_MAX,
   CLUSTER_Z_NEAR,
   ClusteredLightingSystem,
@@ -51,6 +52,11 @@ import {
   createBranchlessAtmosphereFog,
   type BranchlessAtmosphereFogHandle,
 } from './tsl-atmosphere.js';
+import type { GodraysLocalLightInput, GodraysMode } from './tsl-godrays.js';
+import {
+  Sh9ProbeVolumeSet,
+  createFoundryDefaultSh9Probes,
+} from './tsl-sh9-probes.js';
 import {
   ProceduralPbrAssetCatalog,
   createProceduralEnvironmentTexture,
@@ -239,9 +245,25 @@ export class EngineRenderer {
   private animStorageResources: DualTierAnimStorageResources | null = null;
   private indirectCullerInstance: CohortIndirectCuller | null = null;
   private clusteredLighting: ClusteredLightingSystem | null = null;
+  private sh9Probes: Sh9ProbeVolumeSet | null = null;
   private postPipeline: EnginePostPipeline | null = null;
   private hud: ZeroGcTelemetryHud | null = null;
   private vfxSystem: VfxSystem | null = null;
+  private readonly volumetricLightPool: Array<{
+    position: [number, number, number];
+    color: [number, number, number];
+    intensity: number;
+    radius: number;
+  }> = Array.from({ length: CLUSTER_MAX_LIGHTS }, () => ({
+    position: [0, 0, 0] as [number, number, number],
+    color: [0, 0, 0] as [number, number, number],
+    intensity: 0,
+    radius: 0,
+  }));
+  private readonly volumetricLightScratch: GodraysLocalLightInput[] = [];
+  private mobileGodraysOverride: boolean | undefined = undefined;
+  private mobileLocalVolumetricOverride: boolean | undefined = undefined;
+  private mobileSharpenOverride: number | undefined = undefined;
 
   private pendingDynamicLights: DynamicLightDesc[] | null = null;
   private pendingProjectedDecals: ProjectedDecalDesc[] | null = null;
@@ -483,6 +505,10 @@ export class EngineRenderer {
     return this.clusteredLighting;
   }
 
+  public get sh9ProbeSet(): Sh9ProbeVolumeSet | null {
+    return this.sh9Probes;
+  }
+
   public get indirectCuller(): CohortIndirectCuller | null {
     return this.indirectCullerInstance;
   }
@@ -643,8 +669,18 @@ export class EngineRenderer {
       this.pendingProjectedDecals = null;
     }
     this.scene.add(this.clusteredLighting.lightMarker);
+    // SH9 UBO probes (`vec4[64]`) exceed ANGLE D3D11 PS 5.0 MAX_FRAGMENT_UNIFORM_BLOCKS (12) when stacked
+    // with ClusteredLighting + ClusteredDecals + CSMShadowNode on WebGL 2; gate strictly to Desktop WebGPU.
+    const enableSh9Probes = isWebGPU && this.quality !== 'mobile-balanced';
+    this.sh9Probes = enableSh9Probes
+      ? new Sh9ProbeVolumeSet(createFoundryDefaultSh9Probes(), 0)
+      : null;
     this.staticArchitecture.attachClusteredLighting(this.clusteredLighting);
     this.staticWorld.attachClusteredLighting(this.clusteredLighting);
+    this.staticWorld.setSh9Probes(this.sh9Probes);
+    if (this.sh9Probes) {
+      this.staticWorld.attachSh9Probes(this.sh9Probes);
+    }
 
     this.scene.add(this.collisionDebug.object3d);
     this.scene.add(this.navDebug.object3d);
@@ -1053,9 +1089,42 @@ export class EngineRenderer {
    * shader recompilations across sky, directional sun/CSM, hemisphere fill, IBL, height fog,
    * white balance, bloom, CDL color grading, vignette, and GTAO uniforms.
    */
+  private updateMobileSprint3Overrides(patch: LookDevPatch): void {
+    if (this.quality !== 'mobile-balanced') return;
+    if (patch.preset !== undefined) {
+      this.mobileGodraysOverride = undefined;
+      this.mobileLocalVolumetricOverride = undefined;
+      this.mobileSharpenOverride = undefined;
+      return;
+    }
+    if (patch.post?.godrays?.enabled !== undefined) {
+      this.mobileGodraysOverride = patch.post.godrays.enabled;
+    }
+    if (patch.post?.localVolumetric?.enabled !== undefined) {
+      this.mobileLocalVolumetricOverride = patch.post.localVolumetric.enabled;
+    }
+    if (patch.post?.sharpen !== undefined) {
+      this.mobileSharpenOverride = patch.post.sharpen;
+    }
+  }
+
   public applyLookDev(patch: LookDevPatch): LookDevConfig {
     const prev = this.lookConfig;
-    const next = resolveLookDev(patch, prev);
+    const baseCfg =
+      !this.lookAppliedExplicitly && patch.preset === undefined
+        ? {
+            ...prev,
+            probes: undefined,
+            post: {
+              ...prev.post,
+              godrays: undefined,
+              localVolumetric: undefined,
+              sharpen: undefined,
+            },
+          }
+        : prev;
+    const next = resolveLookDev(patch, baseCfg);
+    this.updateMobileSprint3Overrides(patch);
     this.lookConfig = next;
     this.lookAppliedExplicitly = true;
 
@@ -1100,12 +1169,32 @@ export class EngineRenderer {
         this.options.enableContactShadows ??
         (isWebGPU && this.quality === 'high-60hz'));
 
+    const godraysMode: GodraysMode =
+      cfg?.post.godrays?.mode ??
+      (isWebGPU && this.quality === 'high-60hz' ? 'raymarch' : 'radial');
+    const godraysEnabled =
+      this.quality === 'mobile-balanced'
+        ? (this.mobileGodraysOverride ?? false)
+        : Boolean(cfg?.post.godrays?.enabled);
+    const localVolumetricEnabled =
+      this.quality === 'mobile-balanced'
+        ? (this.mobileLocalVolumetricOverride ?? false)
+        : Boolean(cfg?.post.localVolumetric?.enabled);
+    const rcasSharpness =
+      this.quality === 'mobile-balanced'
+        ? (this.mobileSharpenOverride ?? 0)
+        : (cfg?.post.sharpen ?? 0);
+
     return {
       aaMode,
       bloomMode,
       gtaoEnabled,
       ssaoEnabled,
       contactShadowsEnabled,
+      godraysMode,
+      godraysEnabled,
+      localVolumetricEnabled,
+      rcasSharpness,
       ssaoRadius: cfg?.post.ssao?.radius ?? this.options.ssaoRadius,
       ssaoIntensity: cfg?.post.ssao?.intensity ?? this.options.ssaoIntensity,
       ssaoBias: cfg?.post.ssao?.bias ?? this.options.ssaoBias,
@@ -1151,6 +1240,31 @@ export class EngineRenderer {
         ...(eff.contactShadowIntensity !== undefined
           ? { contactShadowIntensity: eff.contactShadowIntensity }
           : {}),
+        enableGodrays: eff.godraysEnabled,
+        godraysMode: eff.godraysMode,
+        ...(lookPost?.godrays?.intensity !== undefined
+          ? { godraysIntensity: lookPost.godrays.intensity }
+          : {}),
+        ...(lookPost?.godrays?.maxDistance !== undefined
+          ? { godraysMaxDistance: lookPost.godrays.maxDistance }
+          : {}),
+        ...(lookPost?.godrays?.mieG !== undefined
+          ? { godraysMieG: lookPost.godrays.mieG }
+          : {}),
+        ...(lookPost?.godrays?.fogDensity !== undefined
+          ? { godraysFogDensity: lookPost.godrays.fogDensity }
+          : {}),
+        enableLocalVolumetric: eff.localVolumetricEnabled,
+        ...(lookPost?.localVolumetric?.intensity !== undefined
+          ? { localVolumetricIntensity: lookPost.localVolumetric.intensity }
+          : {}),
+        ...(lookPost?.localVolumetric?.fogDensity !== undefined
+          ? { localVolumetricFogDensity: lookPost.localVolumetric.fogDensity }
+          : {}),
+        ...(lookPost?.localVolumetric?.maxDistance !== undefined
+          ? { localVolumetricMaxDistance: lookPost.localVolumetric.maxDistance }
+          : {}),
+        rcasSharpness: eff.rcasSharpness,
         sunLight: this.sunLight,
         softParticlesDepthRequested,
         ...(lookPost
@@ -1183,8 +1297,24 @@ export class EngineRenderer {
   /** Asynchronous companion to `applyLookDev()` awaiting `.cube` LUT fetch & GTAO pipeline warmup. */
   public async applyLookDevAsync(patch: LookDevPatch): Promise<LookDevConfig> {
     const prev = this.lookConfig;
-    const prevEff = this.postPipeline ? this.resolveEffectivePostOptions(prev) : null;
-    const next = resolveLookDev(patch, prev);
+    const prevEff = this.postPipeline
+      ? this.resolveEffectivePostOptions(this.lookAppliedExplicitly ? prev : null)
+      : null;
+    const baseCfg =
+      !this.lookAppliedExplicitly && patch.preset === undefined
+        ? {
+            ...prev,
+            probes: undefined,
+            post: {
+              ...prev.post,
+              godrays: undefined,
+              localVolumetric: undefined,
+              sharpen: undefined,
+            },
+          }
+        : prev;
+    const next = resolveLookDev(patch, baseCfg);
+    this.updateMobileSprint3Overrides(patch);
     this.lookConfig = next;
     this.lookAppliedExplicitly = true;
 
@@ -1196,7 +1326,10 @@ export class EngineRenderer {
         (prevEff.aaMode !== nextEff.aaMode ||
           prevEff.bloomMode !== nextEff.bloomMode ||
           prevEff.ssaoEnabled !== nextEff.ssaoEnabled ||
-          prevEff.contactShadowsEnabled !== nextEff.contactShadowsEnabled),
+          prevEff.contactShadowsEnabled !== nextEff.contactShadowsEnabled ||
+          prevEff.godraysEnabled !== nextEff.godraysEnabled ||
+          prevEff.localVolumetricEnabled !== nextEff.localVolumetricEnabled ||
+          (prevEff.rcasSharpness > 1e-4) !== (nextEff.rcasSharpness > 1e-4)),
     );
     if (patch.post?.gtao?.enabled !== undefined) {
       await this.setGtaoEnabled(next.post.gtao.enabled);
@@ -1205,7 +1338,19 @@ export class EngineRenderer {
         thickness: next.post.gtao.thickness,
         scale: next.post.gtao.scale,
       });
-      needsWarmup = false; // setGtaoEnabled already warms up if changed
+      if (
+        prevEff &&
+        nextEff &&
+        prevEff.aaMode === nextEff.aaMode &&
+        prevEff.bloomMode === nextEff.bloomMode &&
+        prevEff.ssaoEnabled === nextEff.ssaoEnabled &&
+        prevEff.contactShadowsEnabled === nextEff.contactShadowsEnabled &&
+        prevEff.godraysEnabled === nextEff.godraysEnabled &&
+        prevEff.localVolumetricEnabled === nextEff.localVolumetricEnabled &&
+        (prevEff.rcasSharpness > 1e-4) === (nextEff.rcasSharpness > 1e-4)
+      ) {
+        needsWarmup = false; // setGtaoEnabled already warmed up if GTAO changed
+      }
     }
     this.vfxSystem?.setSoftDepthNode(this.postPipeline?.getOpaqueDepthTextureNode() ?? null);
     if (needsWarmup && this.initialized) {
@@ -1331,10 +1476,18 @@ export class EngineRenderer {
       });
     }
 
+    // 3b. Pure-UBO SH9 Probes (0 shader recompiles, 0 texture samplers)
+    if (this.sh9Probes) {
+      const probesEnabled = next.probes?.enabled === true;
+      const probesIntensity = probesEnabled ? (next.probes?.intensity ?? 0.35) : 0;
+      this.sh9Probes.setIntensity(probesIntensity);
+    }
+
     // 4. Canonical Post-Pipeline (or fallback renderer when ?noPost=1)
     if (this.postPipeline) {
       const eff = this.resolveEffectivePostOptions(next);
       let vramDirty = false;
+      let passTopologyChanged = false;
       const modeChanged =
         this.postPipeline.getAaMode() !== eff.aaMode ||
         this.postPipeline.getBloomMode() !== eff.bloomMode;
@@ -1390,6 +1543,54 @@ export class EngineRenderer {
             thickness: eff.contactShadowThickness,
             intensity: eff.contactShadowIntensity,
           });
+        }
+        if (this.postPipeline.isGodraysEnabled !== eff.godraysEnabled) {
+          if (this.postPipeline.setGodraysEnabled(eff.godraysEnabled)) {
+            vramDirty = true;
+            passTopologyChanged = true;
+          }
+        }
+        if (eff.godraysEnabled || next.post.godrays !== undefined) {
+          this.postPipeline.setGodraysUniforms({
+            mode: eff.godraysMode,
+            ...(next.post.godrays?.intensity !== undefined
+              ? { intensity: next.post.godrays.intensity }
+              : {}),
+            ...(next.post.godrays?.maxDistance !== undefined
+              ? { maxDistance: next.post.godrays.maxDistance }
+              : {}),
+            ...(next.post.godrays?.mieG !== undefined
+              ? { mieG: next.post.godrays.mieG }
+              : {}),
+            ...(next.post.godrays?.fogDensity !== undefined
+              ? { fogDensity: next.post.godrays.fogDensity }
+              : {}),
+          });
+        }
+        if (this.postPipeline.isLocalVolumetricEnabled !== eff.localVolumetricEnabled) {
+          if (this.postPipeline.setLocalVolumetricEnabled(eff.localVolumetricEnabled)) {
+            vramDirty = true;
+            passTopologyChanged = true;
+          }
+        }
+        if (eff.localVolumetricEnabled || next.post.localVolumetric !== undefined) {
+          this.postPipeline.setLocalVolumetricUniforms({
+            ...(next.post.localVolumetric?.intensity !== undefined
+              ? { intensity: next.post.localVolumetric.intensity }
+              : {}),
+            ...(next.post.localVolumetric?.fogDensity !== undefined
+              ? { fogDensity: next.post.localVolumetric.fogDensity }
+              : {}),
+            ...(next.post.localVolumetric?.maxDistance !== undefined
+              ? { maxDistance: next.post.localVolumetric.maxDistance }
+              : {}),
+          });
+        }
+        if (this.postPipeline.setRcasSharpness(eff.rcasSharpness)) {
+          vramDirty = true;
+        }
+        if (passTopologyChanged && triggerAsyncGtaoToggle && this.initialized) {
+          void this.warmupScenePipelinesAsync(true);
         }
       }
 
@@ -2364,6 +2565,7 @@ export class EngineRenderer {
       this.clusteredLighting,
       indirectBinding,
       this.quality,
+      this.sh9Probes,
     );
     pool[slotIndex] = shell;
     this.scene.add(shell.mesh);
@@ -2627,6 +2829,75 @@ export class EngineRenderer {
     return syncRes;
   }
 
+  private syncVolumetricLocalLightsToPostPipeline(): void {
+    if (!this.postPipeline || !this.clusteredLighting) return;
+    const clInternal = this.clusteredLighting as unknown as {
+      activeLightSlice?: ReadonlyArray<{
+        readonly wx: number;
+        readonly wy: number;
+        readonly wz: number;
+        readonly radius: number;
+        readonly r: number;
+        readonly g: number;
+        readonly b: number;
+      }>;
+      submittedLights?: readonly DynamicLightDesc[];
+    };
+
+    let outCount = 0;
+    const activeSlice = clInternal.activeLightSlice;
+    if (Array.isArray(activeSlice)) {
+      const len = Math.min(activeSlice.length, this.volumetricLightPool.length);
+      for (let i = 0; i < len; i++) {
+        const s = activeSlice[i]!;
+        const peak = Math.max(s.r, s.g, s.b);
+        if (s.radius <= 1e-4 || peak <= 1e-5) continue;
+        const slot = this.volumetricLightPool[outCount]!;
+        slot.position[0] = s.wx;
+        slot.position[1] = s.wy;
+        slot.position[2] = s.wz;
+        const invPeak = 1 / peak;
+        slot.color[0] = s.r * invPeak;
+        slot.color[1] = s.g * invPeak;
+        slot.color[2] = s.b * invPeak;
+        slot.intensity = peak;
+        slot.radius = s.radius;
+        this.volumetricLightScratch[outCount] = slot;
+        outCount += 1;
+      }
+    } else if (Array.isArray(clInternal.submittedLights)) {
+      const lights = clInternal.submittedLights;
+      const len = Math.min(lights.length, this.volumetricLightPool.length);
+      for (let i = 0; i < len; i++) {
+        const l = lights[i]!;
+        if (l.radius <= 1e-4 || l.intensity <= 1e-5) continue;
+        const slot = this.volumetricLightPool[outCount]!;
+        slot.position[0] = l.position[0];
+        slot.position[1] = l.position[1];
+        slot.position[2] = l.position[2];
+        if (typeof l.color === 'number') {
+          slot.color[0] = ((l.color >> 16) & 0xff) / 255;
+          slot.color[1] = ((l.color >> 8) & 0xff) / 255;
+          slot.color[2] = (l.color & 0xff) / 255;
+        } else {
+          slot.color[0] = l.color[0];
+          slot.color[1] = l.color[1];
+          slot.color[2] = l.color[2];
+        }
+        slot.intensity = l.intensity;
+        slot.radius = l.radius;
+        this.volumetricLightScratch[outCount] = slot;
+        outCount += 1;
+      }
+    }
+
+    this.volumetricLightScratch.length = outCount;
+    this.postPipeline.setLocalVolumetricLights(
+      this.volumetricLightScratch,
+      this.camera.position,
+    );
+  }
+
   /** Renders the currently configured scene + clustered pass + shadow atlas + indirect culling + post-pipeline + optional HUD snapshot. */
   public renderCurrentScene(telemetry?: HudTelemetrySnapshot): void {
     if (this.deviceLost) return;
@@ -2644,6 +2915,15 @@ export class EngineRenderer {
       const pxH = Math.max(1, Math.floor(this.height * this.pixelRatio));
       this.clusteredLighting.prepareAndDispatch(this.camera, this.renderer, pxW, pxH);
       this.clusteredLighting.renderLocalShadowAtlas(this.scene, this.renderer);
+    }
+
+    if (this.postPipeline) {
+      if (this.postPipeline.isLocalVolumetricEnabled && this.clusteredLighting) {
+        this.syncVolumetricLocalLightsToPostPipeline();
+      }
+      if (this.postPipeline.isGodraysEnabled) {
+        this.postPipeline.syncGodraysSunShadow(this.sunLight, this.csmShadowNode);
+      }
     }
 
     if (this.indirectCullerInstance) {
@@ -2785,6 +3065,9 @@ export class EngineRenderer {
 
     this.staticArchitecture.dispose();
     this.staticWorld.dispose();
+    this.staticWorld.setSh9Probes(null);
+    this.sh9Probes?.dispose();
+    this.sh9Probes = null;
     this.clusteredLighting?.dispose();
     this.clusteredLighting = null;
     this.heroSkinning.dispose();

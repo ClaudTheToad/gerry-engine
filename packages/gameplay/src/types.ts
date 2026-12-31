@@ -49,6 +49,7 @@ import type {
   LookIblPatch,
   LookPostPatch,
   LookPresetName,
+  LookProbesPatch,
   LookSkyPatch,
   LookSsaoPatch,
   LookSunPatch,
@@ -1067,6 +1068,7 @@ export interface SceneEnvironmentSpec {
   readonly backgroundColor?: LookColorInput;
   readonly fog?: SceneEnvironmentFogSpec;
   readonly post?: LookPostPatch;
+  readonly probes?: LookProbesPatch;
   readonly ambient?: {
     readonly hemisphereIntensity?: number;
     readonly sunIntensity?: number;
