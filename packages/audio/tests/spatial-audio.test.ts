@@ -25,6 +25,9 @@ const LITE_WASM_PATH = resolve(
   import.meta.dirname,
   '../../audio-host/dist/gerry_audio_dsp.lite.wasm',
 );
+// Deterministic synthetic DSP quantum duration (µs) so parallel Vitest CPU preemption never triggers
+// host-clock underruns while real streaming buffer starvation underruns still surface in `underrunCount`.
+const MOCK_QUANTUM_ELAPSED_US = 50;
 
 async function flushMessages(turns = 4): Promise<void> {
   for (let i = 0; i < turns; i++) {
@@ -43,7 +46,7 @@ async function pumpAudioFrames(
   for (let i = 0; i < frames; i++) {
     audio.update(dt);
     await flushMessages(2);
-    kernel.processQuantum(outL, outR);
+    kernel.processQuantum(outL, outR, MOCK_QUANTUM_ELAPSED_US);
     await flushMessages(2);
   }
   audio.update(dt);
@@ -316,7 +319,7 @@ describe('@gerry-engine/audio — Facade, Buses, Zones, Doppler, Loader, Strings
     for (let q = 0; q < 80; q++) {
       audio.update(128 / 48_000);
       await flushMessages(2);
-      kernel.processQuantum(outL, outR);
+      kernel.processQuantum(outL, outR, MOCK_QUANTUM_ELAPSED_US);
       if (endReason !== null) break;
     }
     await flushMessages(6);
@@ -368,7 +371,7 @@ describe('@gerry-engine/audio — Facade, Buses, Zones, Doppler, Loader, Strings
     await flushMessages(3);
     const outL = new Float32Array(128);
     const outR = new Float32Array(128);
-    kernel.processQuantum(outL, outR);
+    kernel.processQuantum(outL, outR, MOCK_QUANTUM_ELAPSED_US);
     await flushMessages(2);
 
     audio.unload(assetActive);
@@ -448,7 +451,7 @@ describe('@gerry-engine/audio — Facade, Buses, Zones, Doppler, Loader, Strings
     await flushMessages(3);
     const outL = new Float32Array(128);
     const outR = new Float32Array(128);
-    kernel.processQuantum(outL, outR);
+    kernel.processQuantum(outL, outR, MOCK_QUANTUM_ELAPSED_US);
     await flushMessages(3);
 
     // 2. Simultaneous 64-voice stop burst in one frame (> 32 ring capacity!)
@@ -539,7 +542,7 @@ describe('@gerry-engine/audio — Facade, Buses, Zones, Doppler, Loader, Strings
       audio.update(dt);
       await flushMessages(3);
       for (let q = 0; q < 9; q++) {
-        kernel.processQuantum(outL, outR);
+        kernel.processQuantum(outL, outR, MOCK_QUANTUM_ELAPSED_US);
       }
       await flushMessages(3);
       if (streams.every((s) => s.chunkCountCommitted >= 2 && s.crossfadesExecuted >= 1)) {
@@ -561,7 +564,7 @@ describe('@gerry-engine/audio — Facade, Buses, Zones, Doppler, Loader, Strings
       }
       await flushMessages(3);
       for (let q = 0; q < 9; q++) {
-        kernel.processQuantum(outL, outR);
+        kernel.processQuantum(outL, outR, MOCK_QUANTUM_ELAPSED_US);
       }
       await flushMessages(3);
     }
@@ -581,7 +584,7 @@ describe('@gerry-engine/audio — Facade, Buses, Zones, Doppler, Loader, Strings
     });
     audio.update(1 / 60);
     await flushMessages(3);
-    kernel.processQuantum(outL, outR);
+    kernel.processQuantum(outL, outR, MOCK_QUANTUM_ELAPSED_US);
     await flushMessages(3);
     expect(audio.host.uploader.getSlabStats().usedBytes).toBe(1024 * 1024);
 
@@ -677,8 +680,8 @@ describe('@gerry-engine/audio — Facade, Buses, Zones, Doppler, Loader, Strings
     const outR = new Float32Array(128);
     audio.update(1 / 60);
     await flushMessages(3);
-    kernel.processQuantum(outL, outR);
-    kernel.processQuantum(outL, outR);
+    kernel.processQuantum(outL, outR, MOCK_QUANTUM_ELAPSED_US);
+    kernel.processQuantum(outL, outR, MOCK_QUANTUM_ELAPSED_US);
     await flushMessages(3);
     const peakOpus = outL.reduce((m, x) => Math.max(m, Math.abs(x)), 0);
     expect(peakOpus).toBeGreaterThan(0.05);
@@ -696,7 +699,7 @@ describe('@gerry-engine/audio — Facade, Buses, Zones, Doppler, Loader, Strings
     const hfVoice = audio.play(hfAsset, { bus: 'combat', loop: true, spatial3d: false });
     audio.update(1 / 60);
     await flushMessages(2);
-    for (let q = 0; q < 4; q++) kernel.processQuantum(outL, outR);
+    for (let q = 0; q < 4; q++) kernel.processQuantum(outL, outR, MOCK_QUANTUM_ELAPSED_US);
     const rmsOpen = Math.sqrt(outL.reduce((s, x) => s + x * x, 0) / outL.length);
 
     audio.snapshots.push(
@@ -720,7 +723,7 @@ describe('@gerry-engine/audio — Facade, Buses, Zones, Doppler, Loader, Strings
     expect(audio.snapshots.getWeight('paused')).toBeCloseTo(1, 4);
     expect(audio.snapshots.getBusLpfHz('combat')).toBeCloseTo(200, 1);
     await flushMessages(3);
-    for (let q = 0; q < 10; q++) kernel.processQuantum(outL, outR);
+    for (let q = 0; q < 10; q++) kernel.processQuantum(outL, outR, MOCK_QUANTUM_ELAPSED_US);
     const rmsFiltered = Math.sqrt(outL.reduce((s, x) => s + x * x, 0) / outL.length);
     // -6 dB bus attenuation + 12 dB/oct Cytomic LPF @ 200 Hz on 6 kHz tone -> massive attenuation!
     expect(rmsFiltered).toBeLessThan(rmsOpen * 0.1);
@@ -731,7 +734,7 @@ describe('@gerry-engine/audio — Facade, Buses, Zones, Doppler, Loader, Strings
     expect(audio.snapshots.getBusDbOffset('combat')).toBe(0);
     expect(audio.snapshots.getBusLpfHz('combat')).toBe(20_000);
     await flushMessages(3);
-    for (let q = 0; q < 10; q++) kernel.processQuantum(outL, outR);
+    for (let q = 0; q < 10; q++) kernel.processQuantum(outL, outR, MOCK_QUANTUM_ELAPSED_US);
     const rmsRestored = Math.sqrt(outL.reduce((s, x) => s + x * x, 0) / outL.length);
     expect(rmsRestored).toBeGreaterThan(rmsOpen * 0.75);
 
@@ -794,7 +797,7 @@ describe('@gerry-engine/audio — Facade, Buses, Zones, Doppler, Loader, Strings
     // Step once to enter < 1.0s watermark and trigger background refill (`refillInFlight === true`)
     audio.update(0.05);
     await flushMessages(2);
-    kernel.processQuantum(outL, outR);
+    kernel.processQuantum(outL, outR, MOCK_QUANTUM_ELAPSED_US);
     await flushMessages(2);
     expect(resolveDelayedRead).not.toBeNull();
 

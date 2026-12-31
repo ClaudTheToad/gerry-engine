@@ -1303,11 +1303,20 @@ const COOKER_SEVERITY_RANK = {
   info: 2,
 };
 
-function isCookerFilesystemPathString(rawPath) {
+function isCookerFilesystemPathString(rawPath, baseDir) {
   if (typeof rawPath !== 'string' || rawPath.length === 0) return false;
   if (/^[a-zA-Z]:[\\/]/.test(rawPath) || rawPath.startsWith('\\\\')) return true;
   if (rawPath.startsWith('/')) {
-    return rawPath.length > 1 && existsSync(rawPath);
+    if (rawPath.length <= 1) return false;
+    if (existsSync(rawPath)) return true;
+    if (isAbsolute(rawPath)) {
+      const base = resolveCanonicalPath(baseDir ?? process.cwd());
+      if (dirname(base) === base) return false;
+      const target = resolveCanonicalPath(rawPath);
+      const rel = relative(base, target);
+      return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+    }
+    return false;
   }
   return rawPath.includes('\\');
 }
@@ -1354,7 +1363,9 @@ function normalizeCookerDiagnosticItem(diag, baseDir) {
   const out = {
     code: String(diag.code ?? 'GE_COOK_INFO'),
     message: String(diag.message ?? ''),
-    path: isCookerFilesystemPathString(rawPath) ? normalizeCookerPath(rawPath, baseDir) : rawPath,
+    path: isCookerFilesystemPathString(rawPath, baseDir)
+      ? normalizeCookerPath(rawPath, baseDir)
+      : rawPath,
     severity,
   };
   if (typeof diag.hint === 'string' && diag.hint.length > 0) {

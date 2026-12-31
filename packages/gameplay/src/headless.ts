@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -524,23 +524,59 @@ function encodeStereoPcm16WavBase64(
   return Buffer.from(wavBytes.buffer, wavBytes.byteOffset, wavBytes.byteLength).toString('base64');
 }
 
+function resolveCanonicalExistingPath(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  if (!existsSync(abs)) {
+    return abs;
+  }
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+function isConfinedWithinRoot(canonicalRoot: string, canonicalCandidate: string): boolean {
+  const rel = path.relative(canonicalRoot, canonicalCandidate);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 function resolveConfinedAssetPath(rootDir: string, ref: string, baseSceneDir?: string): string {
-  const cleanRef = ref.split(/[?#]/)[0] ?? ref;
+  const canonicalRoot = resolveCanonicalExistingPath(rootDir);
+  const cleanRef = (ref.split(/[?#]/)[0] ?? ref).trim();
+
+  if (path.isAbsolute(cleanRef)) {
+    const canonicalAbs = resolveCanonicalExistingPath(cleanRef);
+    if (isConfinedWithinRoot(canonicalRoot, canonicalAbs)) {
+      if (existsSync(canonicalAbs)) {
+        return canonicalAbs;
+      }
+      throw new Error(`Headless asset not found under rootDir "${rootDir}": ${ref}`);
+    }
+    if (!cleanRef.startsWith('/') || existsSync(canonicalAbs)) {
+      throw new Error(`Headless asset path "${ref}" escapes rootDir "${rootDir}"`);
+    }
+  }
+
   const normalizedRel = cleanRef.replace(/^\/+/, '');
-  const primary = path.resolve(rootDir, normalizedRel);
-  const relToRoot = path.relative(rootDir, primary);
-  if (relToRoot.startsWith('..') || path.isAbsolute(relToRoot)) {
+  const primary = path.resolve(canonicalRoot, normalizedRel);
+  const canonicalPrimary = resolveCanonicalExistingPath(primary);
+  if (!isConfinedWithinRoot(canonicalRoot, canonicalPrimary)) {
     throw new Error(`Headless asset path "${ref}" escapes rootDir "${rootDir}"`);
   }
-  if (existsSync(primary)) {
-    return primary;
+  if (existsSync(canonicalPrimary)) {
+    return canonicalPrimary;
   }
 
   if (baseSceneDir) {
-    const secondary = path.resolve(baseSceneDir, cleanRef.startsWith('./') ? cleanRef : normalizedRel);
-    const secRel = path.relative(rootDir, secondary);
-    if (!secRel.startsWith('..') && !path.isAbsolute(secRel) && existsSync(secondary)) {
-      return secondary;
+    const canonicalBase = resolveCanonicalExistingPath(baseSceneDir);
+    const secondary = path.resolve(
+      canonicalBase,
+      cleanRef.startsWith('./') ? cleanRef : normalizedRel,
+    );
+    const canonicalSecondary = resolveCanonicalExistingPath(secondary);
+    if (isConfinedWithinRoot(canonicalRoot, canonicalSecondary) && existsSync(canonicalSecondary)) {
+      return canonicalSecondary;
     }
   }
 
@@ -548,10 +584,10 @@ function resolveConfinedAssetPath(rootDir: string, ref: string, baseSceneDir?: s
   if (cleanRef.startsWith('/assets/') || cleanRef.startsWith('assets/')) {
     const sub = normalizedRel;
     for (const prefix of ['public', path.join('apps', 'sandbox', 'public')]) {
-      const cand = path.resolve(rootDir, prefix, sub);
-      const candRel = path.relative(rootDir, cand);
-      if (!candRel.startsWith('..') && !path.isAbsolute(candRel) && existsSync(cand)) {
-        return cand;
+      const cand = path.resolve(canonicalRoot, prefix, sub);
+      const canonicalCand = resolveCanonicalExistingPath(cand);
+      if (isConfinedWithinRoot(canonicalRoot, canonicalCand) && existsSync(canonicalCand)) {
+        return canonicalCand;
       }
     }
   }

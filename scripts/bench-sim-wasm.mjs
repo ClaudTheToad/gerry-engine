@@ -46,6 +46,11 @@ function toPosixRelative(targetPath, baseDir = DEFAULT_REPO_ROOT) {
   return (rel || '.').replace(/\\/g, '/');
 }
 
+function normalizeHostPath(spec) {
+  if (typeof spec !== 'string') return spec;
+  return process.platform === 'win32' ? spec : spec.replace(/\\/g, '/');
+}
+
 function formatHexU64(lo, hi) {
   const uLo = BigInt(lo >>> 0);
   const uHi = BigInt(hi >>> 0);
@@ -235,7 +240,7 @@ function resolveManifestAssetGcolPath(manifest, gcolRef) {
 }
 
 export function loadSceneForBench(sceneSpec, repoRoot = DEFAULT_REPO_ROOT) {
-  const absScenePath = path.resolve(repoRoot, sceneSpec);
+  const absScenePath = path.resolve(repoRoot, normalizeHostPath(sceneSpec));
   if (!fs.existsSync(absScenePath)) {
     throw new Error(`Scene file not found: '${absScenePath}'.`);
   }
@@ -278,7 +283,7 @@ export function loadSceneForBench(sceneSpec, repoRoot = DEFAULT_REPO_ROOT) {
     const rawRef = resolveGcolRefFromManifest(manifest);
     if (rawRef) {
       const resolvedRef = resolveManifestAssetGcolPath(manifest, rawRef);
-      const cleanRef = resolvedRef.split(/[?#]/)[0].trim();
+      const cleanRef = resolvedRef.split(/[?#]/)[0].trim().replace(/\\/g, '/');
       const absGcol = cleanRef.startsWith('/')
         ? path.resolve(repoRoot, cleanRef.replace(/^\/+/, ''))
         : path.resolve(path.dirname(absScenePath), cleanRef);
@@ -316,10 +321,16 @@ export function loadSceneForBench(sceneSpec, repoRoot = DEFAULT_REPO_ROOT) {
 }
 
 function resolveWasmFilePath(spec, wasmDir) {
-  if (path.isAbsolute(spec) || spec.startsWith('.') || spec.includes('/') || spec.includes('\\')) {
-    return path.resolve(process.cwd(), spec);
+  const normalizedSpec = normalizeHostPath(spec);
+  if (
+    path.isAbsolute(normalizedSpec) ||
+    normalizedSpec.startsWith('.') ||
+    normalizedSpec.includes('/') ||
+    normalizedSpec.includes('\\')
+  ) {
+    return path.resolve(process.cwd(), normalizedSpec);
   }
-  return path.resolve(wasmDir, spec);
+  return path.resolve(wasmDir, normalizedSpec);
 }
 
 function stageAndCommitSceneGcol(exportsObj, gcolBytes, fileLabel) {
@@ -723,7 +734,7 @@ export function parseArgs(argv) {
       if (!val || val.startsWith('-')) {
         throw new Error('Missing or invalid value for --root');
       }
-      opts.root = path.resolve(val);
+      opts.root = path.resolve(normalizeHostPath(val));
     } else if (raw === '--compare') {
       const basePath = argv[++i];
       const candPath = argv[++i];
@@ -748,9 +759,9 @@ export async function runBenchSimWasm({
   timing = false,
   wasmDir = '',
 } = {}) {
-  const resolvedRoot = path.resolve(repoRoot);
+  const resolvedRoot = path.resolve(normalizeHostPath(repoRoot));
   const resolvedWasmDir = wasmDir
-    ? path.resolve(resolvedRoot, wasmDir)
+    ? path.resolve(resolvedRoot, normalizeHostPath(wasmDir))
     : path.resolve(resolvedRoot, 'packages/abi/wasm');
   const log = !json;
 
