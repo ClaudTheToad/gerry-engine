@@ -278,7 +278,7 @@ Artifact size telemetry tracked in `release-manifest.json` (regenerated during r
 | `@gerry-engine/mcp` | 182.4 KB | 56.6 KB | 50.1 KB |
 | `@gerry-engine/platform-input` | 45.3 KB | 10.9 KB | 9.7 KB |
 | `@gerry-engine/renderer-webgpu` | 453.0 KB | 127.7 KB | 107.1 KB |
-| `@gerry-engine/runtime` | 149.3 KB | 43.8 KB | 39.3 KB |
+| `@gerry-engine/runtime` | 149.4 KB | 43.8 KB | 39.3 KB |
 | `@gerry-engine/ui-layer` | 55.5 KB | 13.3 KB | 11.7 KB |
 <!-- claims:end -->
 

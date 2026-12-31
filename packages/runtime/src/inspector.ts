@@ -620,7 +620,9 @@ export class EngineInspectorController {
     if (!this.opts.executeInspectQuery) {
       throw new Error('executeInspectQuery() is not available on this runtime');
     }
-    return await this.opts.executeInspectQuery<T>(query, timeoutMs);
+    return timeoutMs !== undefined
+      ? await this.opts.executeInspectQuery<T>(query, timeoutMs)
+      : await this.opts.executeInspectQuery<T>(query);
   }
 
   public async entityPoses(
@@ -967,10 +969,11 @@ export class EngineInspectorController {
           if (!this.opts.executeInspectQuery) {
             throw new Error('executeInspectQuery() is not available on this runtime');
           }
-          const data = await this.opts.executeInspectQuery(
-            msg.query as InspectSimQuery,
-            typeof msg.timeoutMs === 'number' ? msg.timeoutMs : undefined,
-          );
+          const query = msg.query as InspectSimQuery;
+          const data =
+            typeof msg.timeoutMs === 'number'
+              ? await this.opts.executeInspectQuery(query, msg.timeoutMs)
+              : await this.opts.executeInspectQuery(query);
           this.postToChannel({
             type: 'INSPECTOR_SIM_RESULT',
             ...(requestId !== undefined ? { requestId } : {}),
