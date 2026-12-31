@@ -35,6 +35,11 @@ import {
 } from '@gerry-engine/platform-input';
 import type { QualityPreset } from '@gerry-engine/renderer-webgpu';
 import type {
+  LookDevConfig,
+  LookDevPatch,
+  LookPresetName,
+} from '@gerry-engine/renderer-webgpu/look';
+import type {
   AiQualityTierName,
   EngineGameHostContext,
   SimFeatureEntry,
@@ -1276,6 +1281,19 @@ export async function createHeadlessGame<M extends GameManifest = GameManifest>(
     audioTransport.dispose();
   };
 
+  const setLook = (patch: LookDevPatch | LookPresetName): LookDevConfig => {
+    const patchObj: LookDevPatch = typeof patch === 'string' ? { preset: patch } : patch;
+    bundle.scene.setLook(patchObj);
+    return bundle.scene.getLook();
+  };
+
+  const applyLookPreset = (preset: LookPresetName): LookDevConfig => {
+    bundle.scene.applyLookPreset(preset);
+    return bundle.scene.getLook();
+  };
+
+  const getLook = (): LookDevConfig => bundle.scene.getLook();
+
   return {
     hostMode: 'headless',
     dim,
@@ -1295,6 +1313,9 @@ export async function createHeadlessGame<M extends GameManifest = GameManifest>(
     snapshot,
     audioProof,
     oracle: () => oracleInstance,
+    setLook,
+    applyLookPreset,
+    getLook,
     dispose,
   };
 }

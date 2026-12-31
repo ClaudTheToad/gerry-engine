@@ -20,8 +20,12 @@ export type FoundryUiHandle = Pick<
   | 'uiOverlay'
   | 'touchControls'
   | 'resumeAudio'
+  | 'toggleHud'
   | 'setPaused'
   | 'setGtaoEnabled'
+  | 'setLook'
+  | 'applyLookPreset'
+  | 'getLook'
   | 'readWorldStateHash'
   | 'triggerDualRumble'
   | 'setDualSenseTriggers'
@@ -134,16 +138,34 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
   const doc = uiMount.ownerDocument;
   uiMount.classList.add('ge-ui-root');
 
+  const searchParams = new URLSearchParams(doc.defaultView?.location.search ?? '');
+  const hudParam = searchParams.get('hud');
+  const tourParam = searchParams.get('tour');
+  const hideDomHud = hudParam === '0' || hudParam === 'false';
+  const hideCanvasTelemetry = hideDomHud || tourParam === '1' || tourParam === 'true';
+
   const panel = doc.createElement('section');
   panel.id = 'ge-foundry-hud';
-  panel.className = 'ge-foundry-panel';
+  panel.className = hideDomHud
+    ? 'ge-foundry-panel ge-foundry-panel--hud-hidden'
+    : 'ge-foundry-panel';
   panel.setAttribute('aria-label', 'The Foundry Breach Showcase Controls');
   panel.setAttribute('data-tour', initialTour ? 'true' : 'false');
+  panel.setAttribute('data-hud-hidden', hideDomHud ? 'true' : 'false');
+  panel.setAttribute('data-telemetry-hidden', hideCanvasTelemetry || opts.flags.disableHud ? 'true' : 'false');
   panel.setAttribute('data-door', 'closed');
   panel.setAttribute('data-paused', 'false');
   panel.setAttribute('data-inspector-open', 'false');
   panel.setAttribute('data-backend', handle.backend);
   panel.setAttribute('data-mode', handle.hostMode);
+
+  if (hideCanvasTelemetry && !opts.flags.disableHud) {
+    if (handle.inspector) {
+      handle.inspector.setOverlaysVisible({ hud: false });
+    } else {
+      handle.toggleHud();
+    }
+  }
 
   const titleRow = doc.createElement('div');
   titleRow.className = 'ge-foundry-title-row';
@@ -340,7 +362,13 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
 
   const onKeyO = (ev: KeyboardEvent): void => {
     if (ev.repeat || ev.code !== 'KeyO' || handle.uiOverlay.isPaused()) return;
-    if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement) return;
+    if (
+      ev.target instanceof HTMLInputElement ||
+      ev.target instanceof HTMLTextAreaElement ||
+      ev.target instanceof HTMLSelectElement
+    ) {
+      return;
+    }
     if (handle.backend !== 'webgpu') return;
     gtaoActive = !gtaoActive;
     handle.setGtaoEnabled(gtaoActive);
@@ -348,7 +376,18 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
     v04Controls.syncLiveState({ gtaoActive });
     audioCue.announceCaption(gtaoActive ? 'Blue-Noise GTAO: ON' : 'Blue-Noise GTAO: OFF');
   };
+  const onKeyF3 = (ev: KeyboardEvent): void => {
+    if (ev.repeat || ev.code !== 'F3') return;
+    const isHidden = panel.getAttribute('data-telemetry-hidden') === 'true';
+    const nextHidden = !isHidden;
+    panel.setAttribute('data-telemetry-hidden', nextHidden ? 'true' : 'false');
+    if (hideDomHud) {
+      panel.classList.toggle('ge-foundry-panel--hud-hidden', nextHidden);
+      panel.setAttribute('data-hud-hidden', nextHidden ? 'true' : 'false');
+    }
+  };
   doc.addEventListener('keydown', onKeyO);
+  doc.addEventListener('keydown', onKeyF3);
 
   uiMount.appendChild(panel);
 
@@ -566,6 +605,7 @@ export function attachFoundryShowcaseUi(opts: FoundryUiOptions): FoundryUiContro
     setCreditsOpen,
     dispose(): void {
       doc.removeEventListener('keydown', onKeyO);
+      doc.removeEventListener('keydown', onKeyF3);
       fireTouchBtn?.removeEventListener('pointerdown', onTouchShockwave);
       stopPauseObserver();
       v04Controls.dispose();

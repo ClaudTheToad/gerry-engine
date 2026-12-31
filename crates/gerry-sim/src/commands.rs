@@ -3,8 +3,8 @@
 use crate::acoustics::{AcousticScheduler, EndedVoiceEvent};
 use crate::ai::AiWorld;
 use crate::anim::{
-    push_game_event, AnimWorld, ANIM_FLAG_EMIT_EVENTS, ANIM_FLAG_HERO, ANIM_FLAG_LOOP,
-    ANIM_FLAG_PLAYING,
+    push_game_event, AnimWorld, ANIM_FLAG_EMIT_EVENTS, ANIM_FLAG_FX_ONLY, ANIM_FLAG_HERO,
+    ANIM_FLAG_LOOP, ANIM_FLAG_PLAYING,
 };
 use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
 use crate::entities::EntityRegistry;
@@ -631,39 +631,45 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                         });
                     if let Some(entity_idx) = target_idx {
                         let words = unsafe { cmd.payload.raw_words };
-                        let rate = f32::from_bits(words[0]);
-                        let phase_or_blend = f32::from_bits(words[1]);
-                        let clip_a = (cmd.aux16 & 0xFF) as u8;
-                        let clip_b = (cmd.aux16 >> 8) as u8;
-                        let looping = (cmd.flags & ANIM_FLAG_LOOP) != 0;
-                        let hero = (cmd.flags & ANIM_FLAG_HERO) != 0;
-                        let emit = (cmd.flags & ANIM_FLAG_EMIT_EVENTS) != 0;
-                        let mut a_flags = ANIM_FLAG_PLAYING;
-                        if looping {
-                            a_flags |= ANIM_FLAG_LOOP;
-                        }
-                        if hero {
-                            a_flags |= ANIM_FLAG_HERO;
-                        }
-                        if emit {
-                            a_flags |= ANIM_FLAG_EMIT_EVENTS;
-                        }
-                        let (phase, blend) = if (cmd.flags & 0x80) != 0 {
-                            (0.0, phase_or_blend)
+                        let fx = ((words[4] & 0xFF) as f32) / 255.0;
+                        if (cmd.flags & ANIM_FLAG_FX_ONLY) != 0 {
+                            a.set_entity_fx(entity_idx, fx);
                         } else {
-                            (phase_or_blend, 0.0)
-                        };
-                        a.set_entity_clip(
-                            entity_idx,
-                            clip_a,
-                            clip_b,
-                            phase,
-                            if rate == 0.0 { 1.0 } else { rate },
-                            blend,
-                            words[2] as f32,
-                            a_flags,
-                            (words[3] & 0xFF) as u8,
-                        );
+                            let rate = f32::from_bits(words[0]);
+                            let phase_or_blend = f32::from_bits(words[1]);
+                            let clip_a = (cmd.aux16 & 0xFF) as u8;
+                            let clip_b = (cmd.aux16 >> 8) as u8;
+                            let looping = (cmd.flags & ANIM_FLAG_LOOP) != 0;
+                            let hero = (cmd.flags & ANIM_FLAG_HERO) != 0;
+                            let emit = (cmd.flags & ANIM_FLAG_EMIT_EVENTS) != 0;
+                            let mut a_flags = ANIM_FLAG_PLAYING;
+                            if looping {
+                                a_flags |= ANIM_FLAG_LOOP;
+                            }
+                            if hero {
+                                a_flags |= ANIM_FLAG_HERO;
+                            }
+                            if emit {
+                                a_flags |= ANIM_FLAG_EMIT_EVENTS;
+                            }
+                            let (phase, blend) = if (cmd.flags & 0x80) != 0 {
+                                (0.0, phase_or_blend)
+                            } else {
+                                (phase_or_blend, 0.0)
+                            };
+                            a.set_entity_clip(
+                                entity_idx,
+                                clip_a,
+                                clip_b,
+                                phase,
+                                if rate == 0.0 { 1.0 } else { rate },
+                                blend,
+                                words[2] as f32,
+                                a_flags,
+                                (words[3] & 0xFF) as u8,
+                            );
+                            a.set_entity_fx(entity_idx, fx);
+                        }
                     }
                 }
             }

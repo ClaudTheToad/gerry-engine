@@ -46,6 +46,13 @@ import {
   resolveWasmBaseUrl,
 } from './flags';
 import type { EngineInspectorController, EngineInspectorDebugState } from './inspector';
+import {
+  LOOK_DEV_PRESETS,
+  resolveLookDev,
+  type LookDevConfig,
+  type LookDevPatch,
+  type LookPresetName,
+} from './look';
 import type { EngineRuntimeCore } from './runtime-core';
 import type {
   AiQualityTierName,
@@ -184,6 +191,9 @@ export interface EngineBootstrapHandle {
   setDebugDraw(enabled: boolean, categoryMask?: number): void;
   setAutoLockOnCanvasClick(enabled: boolean): void;
   setGtaoEnabled(enabled: boolean): void;
+  setLook(patch: LookDevPatch | LookPresetName): LookDevConfig;
+  applyLookPreset(preset: LookPresetName): LookDevConfig;
+  getLook(): LookDevConfig;
   setDynamicLights(lights: readonly DynamicLightDesc[]): void;
   setProjectedDecals(decals: readonly ProjectedDecalDesc[]): void;
   readWorldStateHash(timeoutMs?: number): string | Promise<string>;
@@ -500,6 +510,7 @@ export async function bootstrapEngine(
   let latestNavSnapshot: EngineNavSnapshot = { info: null, stats: null };
   let latestAiSnapshot: EngineAiSnapshot = { info: null, stats: null, flightRecords: [] };
   let latestMetrics: EngineRuntimeMetrics | null = null;
+  let latestLook: LookDevConfig = LOOK_DEV_PRESETS['foundry-breach'];
   let inspectorController: EngineInspectorController | undefined;
 
   // 1. Concurrently load `@gerry-engine/audio-host`, `@gerry-engine/ui-layer`, and optional `.gscnb` bundle
@@ -1137,6 +1148,9 @@ export async function bootstrapEngine(
               resolvedManifestMeta = data.manifestMeta;
               options.onManifestMeta?.(data.manifestMeta);
             }
+            if (data.look !== undefined) {
+              latestLook = data.look;
+            }
             if (!bootSettled) {
               bootSettled = true;
               clearReadyTimer();
@@ -1225,6 +1239,12 @@ export async function bootstrapEngine(
             resolveWorkerRpc(data.requestId, undefined);
           } else if (data.type === 'VISUAL_DEBUG_MODE_RESULT') {
             resolveWorkerRpc(data.requestId, data.result);
+          } else if (data.type === 'LOOK_STATE') {
+            latestLook = data.config;
+            if (data.requestId !== undefined) {
+              resolveWorkerRpc(data.requestId, data.config);
+            }
+            inspectorController?.notify();
           } else if (data.type === 'DISPOSED') {
             workerDisposedResolve?.();
             workerDisposedResolve = null;
@@ -1410,6 +1430,7 @@ export async function bootstrapEngine(
       });
       negotiatedBackend = await mainThreadCore.init();
       negotiatedSimd = mainThreadCore.simdTier;
+      latestLook = mainThreadCore.getLook();
       const meta = mainThreadCore.getManifestMeta();
       if (meta !== undefined) {
         resolvedManifestMeta = meta;
@@ -2066,9 +2087,54 @@ export async function bootstrapEngine(
     }
   };
 
+  const getLookFn = (): LookDevConfig => {
+    if (mainThreadCore) {
+      latestLook = mainThreadCore.getLook();
+    }
+    return latestLook;
+  };
+
+  const setLookFn = (patch: LookDevPatch | LookPresetName): LookDevConfig => {
+    const patchObj: LookDevPatch = typeof patch === 'string' ? { preset: patch } : patch;
+    latestLook = resolveLookDev(patchObj, getLookFn());
+    if (worker && !workerFailed) {
+      postWorkerMsg({ type: 'SET_LOOK', patch: patchObj });
+    } else if (mainThreadCore) {
+      void mainThreadCore
+        .setLook(patchObj)
+        .then((cfg) => {
+          latestLook = cfg;
+          inspectorController?.notify();
+        })
+        .catch((err) => {
+          reportRuntimeError(err instanceof Error ? err : new Error(String(err)));
+        });
+    }
+    inspectorController?.notify();
+    return latestLook;
+  };
+
+  const applyLookPresetFn = (preset: LookPresetName): LookDevConfig =>
+    setLookFn({ preset });
+
   const setGtaoEnabledFn = (enabled: boolean): void => {
-    postWorkerMsg({ type: 'SET_GTAO_ENABLED', enabled: Boolean(enabled) }) ||
-      void mainThreadCore?.setGtaoEnabled(Boolean(enabled));
+    const nextEnabled = Boolean(enabled);
+    latestLook = resolveLookDev({ post: { gtao: { enabled: nextEnabled } } }, getLookFn());
+    if (worker && !workerFailed) {
+      postWorkerMsg({ type: 'SET_GTAO_ENABLED', enabled: nextEnabled });
+    } else if (mainThreadCore) {
+      void mainThreadCore
+        .setGtaoEnabled(nextEnabled)
+        .then(() => {
+          if (mainThreadCore) {
+            latestLook = mainThreadCore.getLook();
+          }
+          inspectorController?.notify();
+        })
+        .catch((err) => {
+          reportRuntimeError(err instanceof Error ? err : new Error(String(err)));
+        });
+    }
     inspectorController?.notify();
   };
 
@@ -2241,6 +2307,9 @@ export async function bootstrapEngine(
       setNavDebug: setNavDebugFn,
       setCollisionDebug: setCollisionDebugFn,
       setGtaoEnabled: setGtaoEnabledFn,
+      setLook: setLookFn,
+      applyLookPreset: applyLookPresetFn,
+      getLook: getLookFn,
       setBusGain: setEngineBusGain,
       toggleHud: toggleEngineHud,
       stepTicks: stepTicksFn,
@@ -2329,6 +2398,9 @@ export async function bootstrapEngine(
     setDebugDraw: setDebugDrawFn,
     setAutoLockOnCanvasClick: setAutoLockOnCanvasClickFn,
     setGtaoEnabled: setGtaoEnabledFn,
+    setLook: setLookFn,
+    applyLookPreset: applyLookPresetFn,
+    getLook: getLookFn,
     setDynamicLights: setDynamicLightsFn,
     setProjectedDecals: setProjectedDecalsFn,
     readWorldStateHash: readWorldStateHashFn,

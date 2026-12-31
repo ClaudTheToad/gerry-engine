@@ -67,7 +67,7 @@ Usage:
   node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2> [--root <dir>] [--json] [--timing]
   node tools/asset-cooker/cli.mjs --cook-ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s] [--colorspace srgb|linear] [--normal-map] [--root <dir>]
   node tools/asset-cooker/cli.mjs --cook-gltf <in.glb> <out.glb> [--root <dir>]
-  node tools/asset-cooker/cli.mjs --cook-mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--check] [--root <dir>] [--json] [--timing]
+  node tools/asset-cooker/cli.mjs --cook-mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--specular-aa] [--check] [--root <dir>] [--json] [--timing]
   node tools/asset-cooker/cli.mjs --cook-collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--ppm <n>] [--ldtk-map <spec>] [--materials <path>] [--collision-layer <name>] [--check] [--root <dir>] [--json] [--timing]
   node tools/asset-cooker/cli.mjs --cook-vat <in.glb> <outDir>/<name> --clips <spec> [--fps <n|clip=n>] [--max-verts <n>] [--budget desktop|mobile] [--normals oct8|none] [--precision f16|f32] [--supercompression zstd|none] [--root-motion strip-xz|strip-xyz|keep] [--event <clip:name@phase>] [--lod-mesh <lod1.glb>] [--emit-rust <path>] [--force-loop] [--json-only] [--check] [--root <dir>] [--json] [--timing]
   node tools/asset-cooker/cli.mjs --inspect-vat <name.vat.json> [--root <dir>] [--json] [--timing]
@@ -763,6 +763,7 @@ export function parseCliArgs(argv) {
   let usedVatFlags = false;
   let usedMeshFlags = false;
   let lods;
+  let specularAa = false;
   let out;
   let json = false;
   let timing = false;
@@ -965,6 +966,9 @@ export function parseCliArgs(argv) {
     } else if (flagName === '--lods') {
       usedMeshFlags = true;
       lods = setUnique(lods, readOptValue('--lods', inlineVal), '--lods');
+    } else if (arg === '--specular-aa') {
+      usedMeshFlags = true;
+      specularAa = true;
     } else if (arg === '--force-loop') {
       usedVatFlags = true;
       forceLoop = true;
@@ -1028,6 +1032,7 @@ export function parseCliArgs(argv) {
     forceLoop,
     jsonOnly,
     lods,
+    specularAa,
     out,
     json,
     timing,
@@ -1184,6 +1189,7 @@ export async function cookMeshCli(inFileRaw, outFileRaw, options = {}) {
   const lods = parseLodRatiosOption(options.lods);
   return cookMeshFile(inPath, outPath, {
     lods,
+    specularAa: Boolean(options.specularAa),
     check: Boolean(options.check),
   });
 }
@@ -1226,6 +1232,7 @@ function assertNoOtherFlags(parsed, allowed) {
     forceLoop: Boolean(parsed.forceLoop),
     jsonOnly: Boolean(parsed.jsonOnly),
     lods: parsed.lods !== undefined,
+    specularAa: Boolean(parsed.specularAa),
     out: parsed.out !== undefined,
     json: Boolean(parsed.json),
     timing: Boolean(parsed.timing),
@@ -1503,7 +1510,7 @@ export async function main(argv = process.argv.slice(2)) {
       if (parsed.positionals.length !== 2) {
         throw new Error('--cook-mesh expects exactly <in.glb> <out.glb>.');
       }
-      assertNoOtherFlags(parsed, new Set(['lods', 'check', 'root', 'json', 'timing']));
+      assertNoOtherFlags(parsed, new Set(['lods', 'specularAa', 'check', 'root', 'json', 'timing']));
       const summary = await cookMeshCli(parsed.positionals[0], parsed.positionals[1], parsed);
       emitResult(summary);
     } else if (parsed.command === 'cook-collision') {

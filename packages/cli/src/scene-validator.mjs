@@ -1125,8 +1125,22 @@ export function validateSceneDocument(scene, options = {}) {
   }
 
   // 2b. Validate optional environment, staticChunks, and decals atlas references
-  if (isPlainObject(scene.environment) && scene.environment.iblUrl !== undefined) {
-    resolveRefPath('environment.iblUrl', scene.environment.iblUrl, sceneDir, '/environment/iblUrl');
+  if (isPlainObject(scene.environment)) {
+    if (scene.environment.iblUrl !== undefined) {
+      resolveRefPath('environment.iblUrl', scene.environment.iblUrl, sceneDir, '/environment/iblUrl');
+    }
+    if (
+      isPlainObject(scene.environment.post) &&
+      isPlainObject(scene.environment.post.grade) &&
+      scene.environment.post.grade.lutUrl !== undefined
+    ) {
+      resolveRefPath(
+        'environment.post.grade.lutUrl',
+        scene.environment.post.grade.lutUrl,
+        sceneDir,
+        '/environment/post/grade/lutUrl',
+      );
+    }
   }
   if (Array.isArray(scene.staticChunks)) {
     for (let i = 0; i < scene.staticChunks.length; i++) {

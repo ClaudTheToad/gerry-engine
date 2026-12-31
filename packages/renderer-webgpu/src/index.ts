@@ -6,6 +6,7 @@ export const RENDERER_STAGE1_READY = {
 } as const;
 
 export type {
+  AntiTilingMode,
   BucketDrawCommand,
   CohortLodSelectionConfig,
   EngineRenderDiagnostics,
@@ -13,6 +14,7 @@ export type {
   HudTelemetrySnapshot,
   IndirectCullStats,
   PbrMaterialSpec,
+  ProceduralMaterialPresetName,
   ProjectWorldAabbResult,
   QualityPreset,
   RenderBackendKind,
@@ -23,6 +25,34 @@ export type {
   StaticBlockSpec,
   WasmRenderSyncResult,
 } from './types.js';
+
+export type {
+  LookBloomConfig,
+  LookBloomPatch,
+  LookColorInput,
+  LookDevConfig,
+  LookDevPatch,
+  LookFogConfig,
+  LookFogMode,
+  LookFogPatch,
+  LookGradeConfig,
+  LookGradePatch,
+  LookGtaoConfig,
+  LookGtaoPatch,
+  LookHemisphereConfig,
+  LookHemispherePatch,
+  LookIblConfig,
+  LookIblPatch,
+  LookPostConfig,
+  LookPostPatch,
+  LookPresetName,
+  LookSkyConfig,
+  LookSkyPatch,
+  LookSunConfig,
+  LookSunPatch,
+  LookToneMapping,
+  LookVec3,
+} from './look.js';
 
 export {
   ANIM_INSTANCES_PER_WEBGL2_ROW,
@@ -112,10 +142,14 @@ export {
 } from './procedural-pbr-assets.js';
 
 export {
+  PROCEDURAL_MATERIAL_PRESETS,
+  PROCEDURAL_MATERIAL_PRESET_NAMES,
   ProceduralPbrAssetCatalog,
   createFallbackMipTailTexture,
   createProceduralEnvironmentTexture,
+  createProceduralMaterialPreset,
   createProceduralPbrTextureSet,
+  type ProceduralMaterialPresetConfig,
   type ProceduralPbrTextureSet,
 } from './procedural-pbr-assets.js';
 
@@ -130,9 +164,11 @@ export {
   STATIC_WORLD_MAX_DRAWS_PER_CHUNK,
   STATIC_WORLD_MOBILE_MAX_TEXTURE_TAPS,
   StaticWorldChunkBuilder,
+  buildStandardUvPbrNodeMaterial,
   extractCookedLodGeometries,
   type ChunkMaterialOverrideSpec,
   type CookedMeshLodDescriptor,
+  type StandardUvPbrMaterialOptions,
   type StaticWorldChunkHandle,
   type StaticWorldChunkOptions,
 } from './static-world.js';
@@ -202,12 +238,44 @@ export {
 export {
   BLUE_NOISE_LUT_BYTES,
   BLUE_NOISE_LUT_SIZE,
+  DEFAULT_BLOOM_SMOOTH_WIDTH,
   EnginePostPipeline,
   createBlueNoise64Texture,
+  replaceGtaoNoiseTexture,
+  resizeBloomNodeSafely,
+  setPassContextNode,
+  type ColorGradingParams,
   type GbufferIsolationCapability,
+  type GtaoUniformParams,
+  type LookUniformsSnapshot,
   type PostPipelineCapabilities,
   type PostPipelineConfig,
+  type ToneMappingMode,
 } from './post-pipeline.js';
+
+export {
+  SKY_ELEVATION_MAX_DEG,
+  SKY_ELEVATION_MIN_DEG,
+  SkyAtmosphereController,
+  clampSunElevationDeg,
+  computeSunDirection,
+  createBranchlessAtmosphereFog,
+  type AtmosphereFogMode,
+  type AtmosphereFogModeIndex,
+  type BranchlessAtmosphereFogHandle,
+  type BranchlessAtmosphereFogParams,
+  type BranchlessAtmosphereFogUniforms,
+  type SkyAtmosphereConfig,
+} from './tsl-atmosphere.js';
+
+export {
+  applyAnimVariationAndFxToMaterial,
+  applyGeometricSpecularAA,
+  sampleHexTiledNormalTexture,
+  sampleHexTiledTexture,
+  type AnimVariationAndFxOptions,
+  type HexTilingSampleOptions,
+} from './tsl-surface-quality.js';
 
 export {
   HUD_TEX_HEIGHT,

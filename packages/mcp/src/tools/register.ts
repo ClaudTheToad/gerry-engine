@@ -201,7 +201,7 @@ export function registerAllTools(server: McpServer, ctx: GerryMcpContext): void 
     'gerry_live_control',
     {
       title: 'Live Session Control',
-      description: 'Control pause, step_ticks, input, camera, debug passes, audio, RPC',
+      description: 'Control pause, step_ticks, input, camera, debug passes, look, audio, RPC',
       inputSchema: LiveControlInputSchema,
       annotations: {
         readOnlyHint: false,

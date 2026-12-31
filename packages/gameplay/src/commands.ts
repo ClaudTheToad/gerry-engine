@@ -675,16 +675,20 @@ export class GameCommandRingEncoder {
       readonly loop?: boolean;
       readonly hero?: boolean;
       readonly emitEvents?: boolean;
+      readonly fx?: number;
+      readonly fxOnly?: boolean;
     },
   ): boolean {
+    const fxOnly = opts?.fxOnly === true || clipA < 0;
     const aux16 = (clipA & 0xff) | ((clipB & 0xff) << 8);
     const useBlend = opts?.blend !== undefined;
-    // Mirror `crates/gerry-sim/src/anim.rs`: LOOP=1, HERO=4, PLAYING=8, EMIT_EVENTS=16, BIT7=blend
+    // Mirror `crates/gerry-sim/src/anim.rs`: LOOP=1, HERO=4, PLAYING=8, EMIT_EVENTS=16, FX_ONLY=32, BIT7=blend
     const flags =
       (opts?.loop !== false ? 1 : 0) |
       (opts?.hero ? 4 : 0) |
       8 |
       (opts?.emitEvents ? 16 : 0) |
+      (fxOnly ? 0x20 : 0) |
       (useBlend ? 0x80 : 0);
     const base = this.allocSlot(GameOpcode.SetAnimClip, flags, aux16, target);
     if (base < 0) return false;
@@ -694,7 +698,10 @@ export class GameCommandRingEncoder {
     views.f32[pw + 1] = useBlend ? (opts?.blend ?? 0) : (opts?.phase ?? 0);
     views.u32[pw + 2] = (opts?.variation ?? 0) >>> 0;
     views.u32[pw + 3] = (opts?.archetype ?? 0) & 0xff;
-    views.u32[pw + 4] = 0;
+    views.u32[pw + 4] =
+      opts?.fx !== undefined && Number.isFinite(opts.fx)
+        ? Math.round(Math.max(0, Math.min(1, opts.fx)) * 255) & 0xff
+        : 0;
     views.u32[pw + 5] = 0;
     return true;
   }

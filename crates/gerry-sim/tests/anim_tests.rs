@@ -1,21 +1,26 @@
 //! VAT Crowd + Hero Skinning Animation Tests (`anim_tests`).
 
 use gerry_abi::{
-    GameCommand, GameCommandPayload, GameEventBuffer, RenderAnimHeader, RenderBucketDescriptor,
-    RenderInstanceRecord, WorldConfig, GAME_CMD_MAGIC, GAME_EVENT_ANIM_CLIP_MARKER,
-    GAME_WORLD_MODE_HORDE, GERRY_ABI_VERSION, RENDER_ANIM_MAGIC, RENDER_HERO_MAX_COUNT,
-    RENDER_HERO_TABLE_MAGIC, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
+    AiBudgetConfig, AudioCommandPacket, DynamicShapeSpec, GameCommand, GameCommandBuffer,
+    GameCommandPayload, GameEventBuffer, RenderAnimHeader, RenderBucketDescriptor,
+    RenderInstanceRecord, WorldConfig, AUDIO_WASM_INBOX_CAPACITY, GAME_CMD_MAGIC,
+    GAME_EVENT_ANIM_CLIP_MARKER, GAME_MAX_COHORTS, GAME_MAX_DYNAMIC_SHAPES, GAME_WORLD_MODE_HORDE,
+    GERRY_ABI_VERSION, RENDER_ANIM_MAGIC, RENDER_HERO_MAX_COUNT, RENDER_HERO_TABLE_MAGIC,
+    RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
 };
+use gerry_sim::acoustics::AcousticScheduler;
 use gerry_sim::anim::{
-    encode_clip_phase, AnimWorld, ANIM_FLAG_FINISHED, ANIM_FLAG_HERO, ANIM_FLAG_LOOP,
-    ANIM_FLAG_PLAYING, HORDE_MAX_CROWD, VAT_MAX_PHASE_F32,
+    encode_clip_phase, AnimWorld, ANIM_FLAG_FINISHED, ANIM_FLAG_FX_ONLY, ANIM_FLAG_HERO,
+    ANIM_FLAG_LOOP, ANIM_FLAG_PLAYING, HORDE_MAX_CROWD, VAT_MAX_PHASE_F32,
 };
 use gerry_sim::aosoa::AoSoAWorld;
 use gerry_sim::arena::FrameBumpArena;
-use gerry_sim::commands::GAME_OP_SET_ANIM_CLIP;
+use gerry_sim::commands::{drain_and_apply_commands, GAME_OP_SET_ANIM_CLIP};
+use gerry_sim::physics::DefaultPhysicsBackend;
 use gerry_sim::simd_kernels::{
     cull_and_compact_visible_instances_with_anim, step_anim_phase_simd, FrustumPlanes,
 };
+use gerry_sim::world_sim::PlayerCameraState;
 use gerry_sim::{
     sim_anim_header_ptr, sim_build_tables_ptr, sim_cmd_ptr, sim_config_ptr, sim_hero_table_ptr,
     sim_init_configured, sim_state_hash_hi, sim_state_hash_lo, sim_step_frame,
@@ -259,4 +264,231 @@ fn pass2_scatter_parity_and_hero_vat_exclusion_exact() {
         assert_eq!(rec.clip_phase_a.floor(), (10 + expected_eid) as f32);
         assert!((rec.variation - (expected_eid * 11) as f32).abs() < 1e-4);
     }
+}
+
+#[test]
+fn set_entity_fx_and_game_op_fx_only_preserve_clip_phase_and_scatter_render_anim_fx() {
+    // Direct `set_entity_fx` bounds + non-finite + missing-entity checks
+    let mut anim = AnimWorld::boxed_initialized(8, 8, 6);
+    assert!(!anim.set_entity_fx(0, 0.5)); // `entity_idx < anim_chunk_base * 4`
+    assert!(anim.set_entity_fx(32, -0.5));
+    assert_eq!(anim.encode_record(32, 0.0).fx, 0.0);
+    assert!(anim.set_entity_fx(32, 1.75));
+    assert_eq!(anim.encode_record(32, 0.0).fx, 1.0);
+    assert!(anim.set_entity_fx(32, f32::NAN));
+    assert_eq!(anim.encode_record(32, 0.0).fx, 0.0);
+    assert!(anim.set_entity_fx(32, f32::INFINITY));
+    assert_eq!(anim.encode_record(32, 0.0).fx, 0.0);
+
+    // Full command -> AnimWorld -> RenderAnimRecord.fx + RenderHeroTable.heroes[0].anim.fx pipeline
+    let mut aosoa = AoSoAWorld::boxed_initialized();
+    let mut arena = FrameBumpArena::boxed_zeroed();
+    let mut anim = AnimWorld::boxed_initialized(0, 8, 6);
+    let mut anim_hdr = RenderAnimHeader::zeroed();
+    let mut out_inst = vec![RenderInstanceRecord::identity(); RENDER_MAX_INSTANCES];
+    let mut out_bkt = [RenderBucketDescriptor::zeroed(); RENDER_MAX_BUCKETS];
+
+    // Entity 1 = VAT crowd in bucket 8; Entity 2 = Hero in bucket 8
+    for (eid, z) in [(1u32, -10.0f32), (2u32, -8.0f32)] {
+        aosoa.spawn_entity_at(
+            eid,
+            [eid as f32, 0.0, z],
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+            0.5,
+            [0.0; 3],
+            0.0,
+            8,
+            true,
+        );
+    }
+
+    let mut physics = DefaultPhysicsBackend::new();
+    let mut acoustics = AcousticScheduler::new();
+    let mut nav = None;
+    let mut ai = None;
+    let mut hierarchy = None;
+    let mut camera = PlayerCameraState::default_arena_view();
+    let mut world_flags = 0u32;
+    let shape_specs = [DynamicShapeSpec::zeroed(); GAME_MAX_DYNAMIC_SHAPES];
+    let cohort_ai_words = [0u32; GAME_MAX_COHORTS];
+    let mut audio_outbox = [AudioCommandPacket::nop(); AUDIO_WASM_INBOX_CAPACITY];
+    let mut pending_slice_restart = false;
+    let mut cmd_buf = Box::new(GameCommandBuffer::zeroed());
+    let mut events = Box::new(GameEventBuffer::zeroed());
+
+    let mut apply_cmds = |cmds: &[GameCommand],
+                          cmd_buf: &mut GameCommandBuffer,
+                          events: &mut GameEventBuffer,
+                          aosoa: &mut AoSoAWorld,
+                          anim: &mut AnimWorld| {
+        cmd_buf.header.magic = GAME_CMD_MAGIC;
+        cmd_buf.header.abi_version = GERRY_ABI_VERSION;
+        cmd_buf.header.capacity = gerry_abi::GAME_CMD_CAPACITY as u32;
+        cmd_buf.header.count = cmds.len() as u32;
+        cmd_buf.slots[..cmds.len()].copy_from_slice(cmds);
+        drain_and_apply_commands(
+            cmd_buf,
+            events,
+            None,
+            aosoa,
+            &mut physics,
+            &mut acoustics,
+            &mut nav,
+            &mut ai,
+            AiBudgetConfig::balanced(),
+            1,
+            &cohort_ai_words,
+            Some(anim),
+            &mut hierarchy,
+            #[cfg(feature = "vertical-slice")]
+            None,
+            &mut camera,
+            &mut world_flags,
+            &shape_specs,
+            0,
+            &mut audio_outbox,
+            1,
+            &mut pending_slice_restart,
+        );
+    };
+
+    // 1. Set initial clips + fx (`204 / 255 = 0.8`) via GAME_OP_SET_ANIM_CLIP
+    apply_cmds(
+        &[
+            GameCommand {
+                opcode: GAME_OP_SET_ANIM_CLIP,
+                flags: ANIM_FLAG_LOOP,
+                aux16: 3 | (5 << 8),
+                target: 1,
+                payload: GameCommandPayload {
+                    raw_words: [2.0f32.to_bits(), 0.25f32.to_bits(), 42, 1, 204, 0],
+                },
+            },
+            GameCommand {
+                opcode: GAME_OP_SET_ANIM_CLIP,
+                flags: ANIM_FLAG_LOOP | ANIM_FLAG_HERO,
+                aux16: 4 | (6 << 8),
+                target: 2,
+                payload: GameCommandPayload {
+                    raw_words: [1.5f32.to_bits(), 0.30f32.to_bits(), 77, 0, 153, 0],
+                },
+            },
+        ],
+        &mut cmd_buf,
+        &mut events,
+        &mut aosoa,
+        &mut anim,
+    );
+    assert!((anim.chunks[0].fx[1] - (204.0 / 255.0)).abs() < 1e-6);
+    assert!((anim.chunks[0].fx[2] - (153.0 / 255.0)).abs() < 1e-6);
+
+    // 2. Advance simulation phase so walk cycle is mid-stride (`0.25 -> 0.45`, `0.30 -> 0.45`)
+    step_anim_phase_simd(&mut anim, 0.1, 1, None);
+    let vat_phase_before = anim.chunks[0].phase_curr[1];
+    let hero_phase_before = anim.chunks[0].phase_curr[2];
+    assert!((vat_phase_before - 0.45).abs() < 1e-5);
+    assert!((hero_phase_before - 0.45).abs() < 1e-5);
+
+    // 3. Apply `ANIM_FLAG_FX_ONLY` (`0x20`) with bogus clip/rate/phase/variation in payload;
+    //    must ONLY update `fx` without snapping phase back to 0 or overwriting clip/rate/variation!
+    apply_cmds(
+        &[
+            GameCommand {
+                opcode: GAME_OP_SET_ANIM_CLIP,
+                flags: ANIM_FLAG_FX_ONLY,
+                aux16: 99 | (88 << 8),
+                target: 1,
+                payload: GameCommandPayload {
+                    raw_words: [9.0f32.to_bits(), 0.0f32.to_bits(), 0, 0, 51, 0],
+                },
+            },
+            GameCommand {
+                opcode: GAME_OP_SET_ANIM_CLIP,
+                flags: ANIM_FLAG_FX_ONLY | ANIM_FLAG_LOOP,
+                aux16: 77 | (66 << 8),
+                target: 2,
+                payload: GameCommandPayload {
+                    raw_words: [8.0f32.to_bits(), 0.0f32.to_bits(), 0, 0, 255, 0],
+                },
+            },
+        ],
+        &mut cmd_buf,
+        &mut events,
+        &mut aosoa,
+        &mut anim,
+    );
+
+    assert_eq!(anim.chunks[0].clip_a[1], 3);
+    assert_eq!(anim.chunks[0].clip_b[1], 5);
+    assert_eq!(anim.chunks[0].phase_curr[1], vat_phase_before);
+    assert_eq!(anim.chunks[0].rate[1], 2.0);
+    assert_eq!(anim.chunks[0].variation[1], 42.0);
+    assert_eq!(anim.chunks[0].flags[1], ANIM_FLAG_PLAYING | ANIM_FLAG_LOOP);
+    assert!((anim.chunks[0].fx[1] - (51.0 / 255.0)).abs() < 1e-6);
+
+    assert_eq!(anim.chunks[0].clip_a[2], 4);
+    assert_eq!(anim.chunks[0].clip_b[2], 6);
+    assert_eq!(anim.chunks[0].phase_curr[2], hero_phase_before);
+    assert_eq!(anim.chunks[0].rate[2], 1.5);
+    assert_eq!(anim.chunks[0].variation[2], 77.0);
+    assert_eq!(
+        anim.chunks[0].flags[2],
+        ANIM_FLAG_PLAYING | ANIM_FLAG_LOOP | ANIM_FLAG_HERO
+    );
+    assert!((anim.chunks[0].fx[2] - 1.0).abs() < 1e-6);
+
+    // 4. Verify Pass-2 scatter writes updated `fx` into `RenderAnimRecord` and `RenderHeroTable`
+    let frustum = FrustumPlanes::from_camera(
+        glam::Vec3::ZERO,
+        glam::Quat::IDENTITY,
+        65.0f32.to_radians(),
+        16.0 / 9.0,
+        0.1,
+        200.0,
+        0.0,
+    );
+    let out_arr: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES] =
+        out_inst.as_mut_slice().try_into().unwrap();
+    let (vis_total, _) = cull_and_compact_visible_instances_with_anim(
+        &aosoa,
+        &frustum,
+        1.0,
+        [0.0; 3],
+        &mut arena,
+        out_arr,
+        &mut out_bkt,
+        Some(&mut anim),
+        Some(&mut anim_hdr),
+        None,
+    );
+    assert_eq!(vis_total, 1);
+    assert_eq!(anim_hdr.anim_instance_count, 1);
+    assert_eq!(anim.hero_table.count, 1);
+    assert!((anim.records[0].fx - (51.0 / 255.0)).abs() < 1e-6);
+    assert_eq!(anim.records[0].clip_phase_a.floor(), 3.0);
+    assert!((anim.records[0].clip_phase_a.fract() - 0.45).abs() < 1e-4);
+    assert!((anim.records[0].variation - 42.0).abs() < 1e-6);
+    assert!((anim.hero_table.heroes[0].anim.fx - 1.0).abs() < 1e-6);
+    assert_eq!(anim.hero_table.heroes[0].anim.clip_phase_a.floor(), 4.0);
+    assert!((anim.hero_table.heroes[0].anim.clip_phase_a.fract() - 0.45).abs() < 1e-4);
+
+    // 5. Full clip replacement without `ANIM_FLAG_FX_ONLY` and `words[4] == 0` resets `fx` to 0.0
+    apply_cmds(
+        &[GameCommand {
+            opcode: GAME_OP_SET_ANIM_CLIP,
+            flags: ANIM_FLAG_LOOP,
+            aux16: 1,
+            target: 1,
+            payload: GameCommandPayload {
+                raw_words: [1.0f32.to_bits(), 0.0f32.to_bits(), 9, 0, 0, 0],
+            },
+        }],
+        &mut cmd_buf,
+        &mut events,
+        &mut aosoa,
+        &mut anim,
+    );
+    assert_eq!(anim.chunks[0].clip_a[1], 1);
+    assert_eq!(anim.chunks[0].fx[1], 0.0);
 }

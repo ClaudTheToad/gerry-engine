@@ -1,0 +1,27 @@
+{
+  "name": "gerry-lookdev-showcase",
+  "private": true,
+  "version": "0.5.0",
+  "type": "module",
+  "scripts": {
+    "predev": "gerry wasm ensure",
+    "prebuild": "gerry wasm ensure",
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@gerry-engine/gameplay": "0.5.0",
+    "@gerry-engine/runtime": "0.5.0",
+    "three": "0.188.0"
+  },
+  "devDependencies": {
+    "@gerry-engine/cli": "0.5.0",
+    "@gerry-engine/vite-plugin": "0.5.0",
+    "@types/three": "0.188.0",
+    "@webgpu/types": "0.1.74",
+    "typescript": "5.8.3",
+    "vite": "^8.4.6"
+  }
+}

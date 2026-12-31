@@ -116,6 +116,7 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
     ? options.lods
     : parseLodRatiosOption(options.lods);
   const check = Boolean(options.check);
+  const specularAa = Boolean(options.specularAa);
 
   const { MeshoptEncoder, MeshoptDecoder } = await loadMeshoptimizer();
   const { json: rawJson, bin: rawBin } = extractRawGlbChunks(inBytes);
@@ -713,6 +714,42 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
     'EXT_meshopt_compression',
   ]);
 
+  let outMaterials = rawJson.materials;
+  if (specularAa && Array.isArray(rawJson.materials)) {
+    outMaterials = rawJson.materials.map((mat) => {
+      if (!mat || typeof mat !== 'object') return mat;
+      const hasNormalMap = mat.normalTexture !== undefined && mat.normalTexture !== null;
+      const clonedMat = {
+        ...mat,
+        extras: {
+          ...(mat.extras && typeof mat.extras === 'object' ? mat.extras : {}),
+          gerrySpecularAa: true,
+        },
+      };
+      if (
+        hasNormalMap &&
+        mat.pbrMetallicRoughness &&
+        typeof mat.pbrMetallicRoughness === 'object'
+      ) {
+        const curRough = mat.pbrMetallicRoughness.roughnessFactor;
+        const nextRough =
+          typeof curRough === 'number' && curRough < 0.08 ? 0.08 : curRough;
+        clonedMat.pbrMetallicRoughness = {
+          ...mat.pbrMetallicRoughness,
+          ...(nextRough !== undefined ? { roughnessFactor: nextRough } : {}),
+        };
+      }
+      return clonedMat;
+    });
+  }
+
+  const outExtras = specularAa
+    ? {
+        ...(rawJson.extras && typeof rawJson.extras === 'object' ? rawJson.extras : {}),
+        gerrySpecularAa: true,
+      }
+    : rawJson.extras;
+
   const outJson = {
     asset: {
       ...(rawJson.asset && typeof rawJson.asset === 'object' ? rawJson.asset : {}),
@@ -721,11 +758,11 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
     },
     extensionsUsed: [...extUsedSet],
     extensionsRequired: [...extReqSet],
-    ...(rawJson.extras !== undefined ? { extras: rawJson.extras } : {}),
+    ...(outExtras !== undefined ? { extras: outExtras } : {}),
     ...(rawJson.scene !== undefined ? { scene: rawJson.scene } : { scene: 0 }),
     ...(Array.isArray(rawJson.scenes) ? { scenes: rawJson.scenes } : {}),
     ...(Array.isArray(rawJson.nodes) ? { nodes: rawJson.nodes } : {}),
-    ...(Array.isArray(rawJson.materials) ? { materials: rawJson.materials } : {}),
+    ...(Array.isArray(outMaterials) ? { materials: outMaterials } : {}),
     ...(Array.isArray(rawJson.textures) ? { textures: rawJson.textures } : {}),
     ...(Array.isArray(rawJson.samplers) ? { samplers: rawJson.samplers } : {}),
     ...(images.length > 0 ? { images } : {}),
@@ -774,6 +811,24 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
     }
     // Decode every LOD accessor directly via MeshoptDecoder to guarantee binary soundness
     const { json: vJson, bin: vBin } = extractRawGlbChunks(glbBytes);
+    if (specularAa) {
+      if (vJson.extras?.gerrySpecularAa !== true) {
+        throw new Error('--cook-mesh check failed: missing root extras.gerrySpecularAa.');
+      }
+      for (const m of vJson.materials ?? []) {
+        if (m?.extras?.gerrySpecularAa !== true) {
+          throw new Error('--cook-mesh check failed: material missing extras.gerrySpecularAa.');
+        }
+        if (
+          m.normalTexture &&
+          m.pbrMetallicRoughness &&
+          typeof m.pbrMetallicRoughness.roughnessFactor === 'number' &&
+          m.pbrMetallicRoughness.roughnessFactor < 0.08
+        ) {
+          throw new Error('--cook-mesh check failed: material roughnessFactor below 0.08 floor.');
+        }
+      }
+    }
     for (const m of vJson.meshes ?? []) {
       for (const p of m.primitives ?? []) {
         const lods = p.extras?.gerryLods;
@@ -805,7 +860,7 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
     sha256: createHash('sha256').update(glbBytes).digest('hex'),
     summary: {
       meshes: outMeshes.length,
-      materials: Array.isArray(rawJson.materials) ? rawJson.materials.length : 0,
+      materials: Array.isArray(outMaterials) ? outMaterials.length : 0,
       skins: outSkins.length,
       animations: outAnimations.length,
       vertices: totalVertices,
@@ -815,6 +870,7 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
       lod2Triangles: totalLod2Tris,
       rawMeshBytes: totalRawMeshBytes,
       compressedMeshBytes: totalCompressedMeshBytes,
+      specularAa,
       outBytes: glbBytes.byteLength,
     },
   };

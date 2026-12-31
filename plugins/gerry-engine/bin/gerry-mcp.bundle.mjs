@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// gerry-plugin-source-sha256: 46d7f726dbae37ac6ba267575a9b3cc3c17ec6891532fc08bd3319a17504f96b
+// gerry-plugin-source-sha256: 5f73663bf3c898d207979d193ece11d7725464b81ab1da4a7ca7ecaf7e7da4fb
 import { Readable, Writable } from "node:stream";
 import { ServerResponse, createServer } from "node:http";
 import { Http2ServerRequest, constants } from "node:http2";
@@ -12016,7 +12016,7 @@ function fillCacheFields(method, result) {
 	delete filled[RESULT_CACHE_HINT_FALLBACK];
 	return filled;
 }
-function isPlainObject$5(value) {
+function isPlainObject$5$1(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 /**
@@ -12044,7 +12044,7 @@ function stampServerInfoMeta(result, serverInfo) {
 		...result,
 		_meta: { [SERVER_INFO_META_KEY]: serverInfo }
 	};
-	if (!isPlainObject$5(meta)) return result;
+	if (!isPlainObject$5$1(meta)) return result;
 	if (meta["io.modelcontextprotocol/serverInfo"] !== void 0) return result;
 	return {
 		...result,
@@ -28191,7 +28191,7 @@ var init_fs_utils = __esmMin((() => {
 	init_constants();
 }));
 // packages/cli/src/json-envelope.mjs
-function isPlainObject$4(value) {
+function isPlainObject$5(value) {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 function resolveCanonical(targetPath) {
@@ -28282,7 +28282,7 @@ function normalizeDiagnosticItem(diag, baseDir) {
 		severity
 	};
 	if (typeof diag.hint === "string" && diag.hint.length > 0) normalized.hint = diag.hint;
-	if (diag.data !== void 0 && isPlainObject$4(diag.data) || Array.isArray(diag.data)) normalized.data = normalizeSummaryPaths(diag.data, baseDir, { timing: true });
+	if (diag.data !== void 0 && isPlainObject$5(diag.data) || Array.isArray(diag.data)) normalized.data = normalizeSummaryPaths(diag.data, baseDir, { timing: true });
 	else if (diag.data !== void 0) normalized.data = diag.data;
 	return normalized;
 }
@@ -28447,7 +28447,7 @@ function getCliResourceCandidates(kind, relPath = "", options = {}) {
 	}
 	return out;
 }
-function isPlainObject$3(value) {
+function isPlainObject$4(value) {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 function normalizeCompare$1(p) {
@@ -28496,7 +28496,7 @@ function jsonTypeOf(val) {
 function matchesSchemaType(val, expected) {
 	if (expected === "integer") return typeof val === "number" && Number.isInteger(val);
 	if (expected === "number") return typeof val === "number" && Number.isFinite(val);
-	if (expected === "object") return isPlainObject$3(val);
+	if (expected === "object") return isPlainObject$4(val);
 	if (expected === "array") return Array.isArray(val);
 	if (expected === "null") return val === null;
 	return typeof val === expected;
@@ -28653,11 +28653,11 @@ function validateAgainstSchema(value, schema, options = {}) {
 						path: ptr,
 						message: `Tuple allows at most ${prefixCount} item(s), got ${val.length}.`
 					});
-				} else if (isPlainObject$3(subSchema.items)) for (let i = prefixCount; i < val.length; i++) runBranch(val[i], subSchema.items, joinPointer(ptr, i), outDiags, depth + 1);
+				} else if (isPlainObject$4(subSchema.items)) for (let i = prefixCount; i < val.length; i++) runBranch(val[i], subSchema.items, joinPointer(ptr, i), outDiags, depth + 1);
 			}
 		}
-		if (isPlainObject$3(val)) {
-			const props = isPlainObject$3(subSchema.properties) ? subSchema.properties : {};
+		if (isPlainObject$4(val)) {
+			const props = isPlainObject$4(subSchema.properties) ? subSchema.properties : {};
 			if (Array.isArray(subSchema.required)) {
 				for (const reqKey of subSchema.required) if (!Object.prototype.hasOwnProperty.call(val, reqKey) || val[reqKey] === void 0) {
 					const sev = (typeof allowMissingFieldSeverity === "function" ? allowMissingFieldSeverity(ptr, reqKey, val) : null) ?? "error";
@@ -28679,7 +28679,7 @@ function validateAgainstSchema(value, schema, options = {}) {
 					path: propPtr,
 					message: `Unknown property '${k}' at '${ptr}'.`
 				});
-				else if (isPlainObject$3(subSchema.additionalProperties)) runBranch(propVal, subSchema.additionalProperties, propPtr, outDiags, depth + 1);
+				else if (isPlainObject$4(subSchema.additionalProperties)) runBranch(propVal, subSchema.additionalProperties, propPtr, outDiags, depth + 1);
 			}
 		}
 		if (Array.isArray(subSchema.anyOf) && subSchema.anyOf.length > 0) {
@@ -28763,8 +28763,8 @@ function loadManifestShapeNamesPassive(manifestPath, rootDir) {
 			for (const item of parsed) if (typeof item === "string" && item.length > 0) names.add(item);
 			return names;
 		}
-		if (isPlainObject$3(parsed)) {
-			const shapesObj = isPlainObject$3(parsed.shapes) ? parsed.shapes : isPlainObject$3(parsed.assets?.shapes) ? parsed.assets.shapes : parsed;
+		if (isPlainObject$4(parsed)) {
+			const shapesObj = isPlainObject$4(parsed.shapes) ? parsed.shapes : isPlainObject$4(parsed.assets?.shapes) ? parsed.assets.shapes : parsed;
 			for (const k of Object.keys(shapesObj)) if (k) names.add(k);
 		}
 		return names;
@@ -28848,7 +28848,7 @@ function validateSceneDocument(scene, options = {}) {
 			...hint ? { hint } : {}
 		});
 	};
-	if (!isPlainObject$3(scene)) {
+	if (!isPlainObject$4(scene)) {
 		pushDiag("error", "GE_SCENE_ROOT_TYPE", "/", "Invalid scene manifest: expected JSON object.");
 		return finalizeValidation(scene, 3, strict, resolveCanonicalPath$2(options.rootDir ?? process.cwd()), diagnostics, {});
 	}
@@ -28953,7 +28953,7 @@ function validateSceneDocument(scene, options = {}) {
 			pushDiag("error", "GE_VAT_JSON", diagPath, `Invalid JSON in VAT manifest '${vatAbs}': ${err instanceof Error ? err.message : String(err)}`);
 			return;
 		}
-		if (!isPlainObject$3(vat)) {
+		if (!isPlainObject$4(vat)) {
 			pushDiag("error", "GE_VAT_TYPE", diagPath, `Invalid VAT manifest '${vatAbs}': expected JSON object.`);
 			return;
 		}
@@ -28967,7 +28967,7 @@ function validateSceneDocument(scene, options = {}) {
 		if (vat.textures?.normal?.file) resolveRefPath("VAT normal texture", vat.textures.normal.file, vatDir, diagPath);
 	};
 	const validateMaterialMaps = (labelPrefix, mat, diagPath) => {
-		if (!isPlainObject$3(mat)) return [];
+		if (!isPlainObject$4(mat)) return [];
 		const out = [];
 		for (const mapField of [
 			"albedoMapUrl",
@@ -28984,20 +28984,20 @@ function validateSceneDocument(scene, options = {}) {
 	const heroMeshIdOwners = /* @__PURE__ */ new Map();
 	const shapeCohortBuckets = /* @__PURE__ */ new Map();
 	if (scene.assets !== void 0) {
-		if (!isPlainObject$3(scene.assets)) pushDiag("error", "GE_SCENE_ASSETS_TYPE", "/assets", "Scene 'assets' must be a plain object mapping asset IDs to specs.");
+		if (!isPlainObject$4(scene.assets)) pushDiag("error", "GE_SCENE_ASSETS_TYPE", "/assets", "Scene 'assets' must be a plain object mapping asset IDs to specs.");
 		else for (const [assetId, rawSpec] of Object.entries(scene.assets)) {
 			if (!assetId) {
 				pushDiag("error", "GE_SCENE_EMPTY_ASSET_ID", "/assets", "Scene assets cannot contain empty asset IDs.");
 				continue;
 			}
 			if (assetId === "shapes") {
-				if (!isPlainObject$3(rawSpec)) {
+				if (!isPlainObject$4(rawSpec)) {
 					pushDiag("error", "GE_SCENE_SHAPES_TYPE", "/assets/shapes", "Scene 'assets.shapes' must be a plain object.");
 					continue;
 				}
 				for (const [shapeKey, shapeSpec] of Object.entries(rawSpec)) {
 					const shapePath = `/assets/shapes/${escapePointerSegment(shapeKey)}`;
-					if (!isPlainObject$3(shapeSpec)) {
+					if (!isPlainObject$4(shapeSpec)) {
 						pushDiag("error", "GE_SCENE_SHAPE_TYPE", shapePath, `Scene 'assets.shapes.${shapeKey}' must be an object.`);
 						continue;
 					}
@@ -29038,14 +29038,14 @@ function validateSceneDocument(scene, options = {}) {
 				continue;
 			}
 			if (assetId === "vatArchetypes") {
-				const entries = Array.isArray(rawSpec) ? rawSpec.map((item, idx) => [String(idx), item]) : isPlainObject$3(rawSpec) ? Object.entries(rawSpec) : null;
+				const entries = Array.isArray(rawSpec) ? rawSpec.map((item, idx) => [String(idx), item]) : isPlainObject$4(rawSpec) ? Object.entries(rawSpec) : null;
 				if (!entries) {
 					pushDiag("error", "GE_SCENE_VAT_TYPE", "/assets/vatArchetypes", "Scene 'assets.vatArchetypes' must be an array or object.");
 					continue;
 				}
 				for (const [vatKey, vatSpec] of entries) {
 					const vatPathPtr = `/assets/vatArchetypes/${escapePointerSegment(vatKey)}`;
-					if (!isPlainObject$3(vatSpec)) {
+					if (!isPlainObject$4(vatSpec)) {
 						pushDiag("error", "GE_SCENE_VAT_ENTRY_TYPE", vatPathPtr, `Scene 'assets.vatArchetypes.${vatKey}' must be an object.`);
 						continue;
 					}
@@ -29099,14 +29099,14 @@ function validateSceneDocument(scene, options = {}) {
 				continue;
 			}
 			if (assetId === "heroArchetypes") {
-				const entries = Array.isArray(rawSpec) ? rawSpec.map((item, idx) => [String(idx), item]) : isPlainObject$3(rawSpec) ? Object.entries(rawSpec) : null;
+				const entries = Array.isArray(rawSpec) ? rawSpec.map((item, idx) => [String(idx), item]) : isPlainObject$4(rawSpec) ? Object.entries(rawSpec) : null;
 				if (!entries) {
 					pushDiag("error", "GE_SCENE_HERO_TYPE", "/assets/heroArchetypes", "Scene 'assets.heroArchetypes' must be an array or object.");
 					continue;
 				}
 				for (const [heroKey, heroSpec] of entries) {
 					const heroPtr = `/assets/heroArchetypes/${escapePointerSegment(heroKey)}`;
-					if (!isPlainObject$3(heroSpec) || typeof heroSpec.url !== "string") {
+					if (!isPlainObject$4(heroSpec) || typeof heroSpec.url !== "string") {
 						pushDiag("error", "GE_SCENE_HERO_URL", heroPtr, `Scene 'assets.heroArchetypes.${heroKey}' must specify a valid 'url'.`);
 						continue;
 					}
@@ -29126,13 +29126,13 @@ function validateSceneDocument(scene, options = {}) {
 				continue;
 			}
 			if (assetId === "sounds") {
-				if (!isPlainObject$3(rawSpec)) {
+				if (!isPlainObject$4(rawSpec)) {
 					pushDiag("error", "GE_SCENE_SOUNDS_TYPE", "/assets/sounds", "Scene 'assets.sounds' must be a plain object.");
 					continue;
 				}
 				for (const [soundKey, soundSpec] of Object.entries(rawSpec)) {
 					const sndPtr = `/assets/sounds/${escapePointerSegment(soundKey)}`;
-					const url = typeof soundSpec === "string" ? soundSpec : isPlainObject$3(soundSpec) ? soundSpec.url ?? soundSpec.file ?? soundSpec.path : void 0;
+					const url = typeof soundSpec === "string" ? soundSpec : isPlainObject$4(soundSpec) ? soundSpec.url ?? soundSpec.file ?? soundSpec.path : void 0;
 					if (typeof url !== "string") {
 						pushDiag("error", "GE_SCENE_SOUND_URL", sndPtr, `Scene 'assets.sounds.${soundKey}' must be a path string or { url }.`);
 						continue;
@@ -29170,11 +29170,14 @@ function validateSceneDocument(scene, options = {}) {
 			});
 		}
 	}
-	if (isPlainObject$3(scene.environment) && scene.environment.iblUrl !== void 0) resolveRefPath("environment.iblUrl", scene.environment.iblUrl, sceneDir, "/environment/iblUrl");
+	if (isPlainObject$4(scene.environment)) {
+		if (scene.environment.iblUrl !== void 0) resolveRefPath("environment.iblUrl", scene.environment.iblUrl, sceneDir, "/environment/iblUrl");
+		if (isPlainObject$4(scene.environment.post) && isPlainObject$4(scene.environment.post.grade) && scene.environment.post.grade.lutUrl !== void 0) resolveRefPath("environment.post.grade.lutUrl", scene.environment.post.grade.lutUrl, sceneDir, "/environment/post/grade/lutUrl");
+	}
 	if (Array.isArray(scene.staticChunks)) for (let i = 0; i < scene.staticChunks.length; i++) {
 		const ch = scene.staticChunks[i];
 		const chPtr = `/staticChunks/${i}`;
-		if (!isPlainObject$3(ch)) {
+		if (!isPlainObject$4(ch)) {
 			pushDiag("error", "GE_STATIC_CHUNK_TYPE", chPtr, `staticChunks[${i}] must be an object.`);
 			continue;
 		}
@@ -29182,7 +29185,7 @@ function validateSceneDocument(scene, options = {}) {
 		if (Array.isArray(ch.lodUrls)) for (let l = 0; l < ch.lodUrls.length; l++) resolveRefPath(`staticChunks[${i}].lodUrls[${l}]`, ch.lodUrls[l], sceneDir, `${chPtr}/lodUrls/${l}`);
 		if (ch.collision !== void 0 && !VALID_COLLISION_MODES.has(ch.collision)) pushDiag("error", "GE_COLLISION_MODE", `${chPtr}/collision`, `Invalid staticChunks[${i}].collision mode '${String(ch.collision)}'.`);
 	}
-	if (isPlainObject$3(scene.decals) && isPlainObject$3(scene.decals.atlas)) {
+	if (isPlainObject$4(scene.decals) && isPlainObject$4(scene.decals.atlas)) {
 		for (const field of [
 			"albedoUrl",
 			"normalUrl",
@@ -29191,10 +29194,10 @@ function validateSceneDocument(scene, options = {}) {
 	}
 	const prefabMap = /* @__PURE__ */ new Map();
 	if (scene.prefabs !== void 0) {
-		if (!isPlainObject$3(scene.prefabs)) pushDiag("error", "GE_SCENE_PREFABS_TYPE", "/prefabs", "Scene 'prefabs' must be a plain object.");
+		if (!isPlainObject$4(scene.prefabs)) pushDiag("error", "GE_SCENE_PREFABS_TYPE", "/prefabs", "Scene 'prefabs' must be a plain object.");
 		else for (const [prefabKey, prefabSpec] of Object.entries(scene.prefabs)) {
 			const pPtr = `/prefabs/${escapePointerSegment(prefabKey)}`;
-			if (!isPlainObject$3(prefabSpec)) {
+			if (!isPlainObject$4(prefabSpec)) {
 				pushDiag("error", "GE_SCENE_PREFAB_TYPE", pPtr, `Prefab '${prefabKey}' must be an object.`);
 				continue;
 			}
@@ -29224,7 +29227,7 @@ function validateSceneDocument(scene, options = {}) {
 		for (let i = 0; i < entities.length; i++) {
 			const ent = entities[i];
 			const entPtr = `/entities/${i}`;
-			if (!isPlainObject$3(ent)) {
+			if (!isPlainObject$4(ent)) {
 				pushDiag("error", "GE_SCENE_ENTITY_TYPE", entPtr, `Entity at index ${i} must be an object.`);
 				continue;
 			}
@@ -29269,7 +29272,7 @@ function validateSceneDocument(scene, options = {}) {
 		}
 		for (let i = 0; i < entities.length; i++) {
 			const ent = entities[i];
-			if (!isPlainObject$3(ent) || typeof ent.id !== "string") continue;
+			if (!isPlainObject$4(ent) || typeof ent.id !== "string") continue;
 			const parentId = parentById.get(ent.id);
 			if (parentId !== void 0) {
 				const parentIdx = entityIndexById.get(parentId);
@@ -29279,7 +29282,7 @@ function validateSceneDocument(scene, options = {}) {
 	}
 	const collisionGroups = /* @__PURE__ */ new Set();
 	if (scene.collision !== void 0) {
-		if (!isPlainObject$3(scene.collision)) pushDiag("error", "GE_SCENE_COLLISION_TYPE", "/collision", "Scene 'collision' must be an object.");
+		if (!isPlainObject$4(scene.collision)) pushDiag("error", "GE_SCENE_COLLISION_TYPE", "/collision", "Scene 'collision' must be an object.");
 		else {
 			const gcolRef = scene.collision.gcol ?? scene.collision.gcolUrl ?? scene.collision.url ?? scene.collision.path ?? scene.collision.file ?? scene.gcol;
 			if (gcolRef !== void 0) {
@@ -29299,7 +29302,7 @@ function validateSceneDocument(scene, options = {}) {
 				if (Array.isArray(scene.collision.groups)) for (let i = 0; i < scene.collision.groups.length; i++) {
 					const item = scene.collision.groups[i];
 					const gPtr = `/collision/groups/${i}`;
-					const groupName = typeof item === "string" ? item : isPlainObject$3(item) ? item.id ?? item.name : null;
+					const groupName = typeof item === "string" ? item : isPlainObject$4(item) ? item.id ?? item.name : null;
 					if (typeof groupName !== "string" || groupName.length === 0) {
 						pushDiag("error", "GE_SCENE_COLLISION_GROUP_INVALID", gPtr, `Invalid collision.groups[${i}] entry.`);
 						continue;
@@ -29309,16 +29312,16 @@ function validateSceneDocument(scene, options = {}) {
 						continue;
 					}
 					collisionGroups.add(groupName);
-					if (isPlainObject$3(item) && item.entity !== void 0 && !entityIndexById.has(item.entity)) pushDiag("error", "GE_SCENE_UNKNOWN_ENTITY", `${gPtr}/entity`, `Collision group '${groupName}' references unknown entity '${String(item.entity)}'.`);
+					if (isPlainObject$4(item) && item.entity !== void 0 && !entityIndexById.has(item.entity)) pushDiag("error", "GE_SCENE_UNKNOWN_ENTITY", `${gPtr}/entity`, `Collision group '${groupName}' references unknown entity '${String(item.entity)}'.`);
 				}
-				else if (isPlainObject$3(scene.collision.groups)) for (const [groupName, groupSpec] of Object.entries(scene.collision.groups)) {
+				else if (isPlainObject$4(scene.collision.groups)) for (const [groupName, groupSpec] of Object.entries(scene.collision.groups)) {
 					const gPtr = `/collision/groups/${escapePointerSegment(groupName)}`;
 					if (!groupName) {
 						pushDiag("error", "GE_SCENE_COLLISION_GROUP_INVALID", gPtr, "collision.groups cannot contain empty group names.");
 						continue;
 					}
 					collisionGroups.add(groupName);
-					if (isPlainObject$3(groupSpec)) {
+					if (isPlainObject$4(groupSpec)) {
 						if (groupSpec.entity !== void 0 && !entityIndexById.has(groupSpec.entity)) pushDiag("error", "GE_SCENE_UNKNOWN_ENTITY", `${gPtr}/entity`, `Collision group '${groupName}' references unknown entity '${String(groupSpec.entity)}'.`);
 						if (groupSpec.asset !== void 0) {
 							if (!assetRegistry.has(groupSpec.asset)) pushDiag("error", "GE_SCENE_UNKNOWN_ASSET", `${gPtr}/asset`, `Collision group '${groupName}' references unknown asset '${String(groupSpec.asset)}'.`);
@@ -29339,15 +29342,15 @@ function validateSceneDocument(scene, options = {}) {
 	const audioEmitterIds = /* @__PURE__ */ new Set();
 	let audioEmitterCount = 0;
 	if (scene.audio !== void 0) {
-		if (!isPlainObject$3(scene.audio)) pushDiag("error", "GE_SCENE_AUDIO_TYPE", "/audio", "Scene 'audio' must be an object.");
+		if (!isPlainObject$4(scene.audio)) pushDiag("error", "GE_SCENE_AUDIO_TYPE", "/audio", "Scene 'audio' must be an object.");
 		else {
-			if (typeof scene.audio.defaultReverbZone === "string" && isPlainObject$3(scene.audio.reverbZones) && !Object.prototype.hasOwnProperty.call(scene.audio.reverbZones, scene.audio.defaultReverbZone)) pushDiag("error", "GE_SCENE_UNKNOWN_REVERB_ZONE", "/audio/defaultReverbZone", `audio.defaultReverbZone '${scene.audio.defaultReverbZone}' is not defined in audio.reverbZones.`);
+			if (typeof scene.audio.defaultReverbZone === "string" && isPlainObject$4(scene.audio.reverbZones) && !Object.prototype.hasOwnProperty.call(scene.audio.reverbZones, scene.audio.defaultReverbZone)) pushDiag("error", "GE_SCENE_UNKNOWN_REVERB_ZONE", "/audio/defaultReverbZone", `audio.defaultReverbZone '${scene.audio.defaultReverbZone}' is not defined in audio.reverbZones.`);
 			if (scene.audio.emitters !== void 0) {
 				const emitterEntries = Array.isArray(scene.audio.emitters) ? scene.audio.emitters.map((em, idx) => [
 					em?.id ?? String(idx),
 					em,
 					`/audio/emitters/${idx}`
-				]) : isPlainObject$3(scene.audio.emitters) ? Object.entries(scene.audio.emitters).map(([k, em]) => [
+				]) : isPlainObject$4(scene.audio.emitters) ? Object.entries(scene.audio.emitters).map(([k, em]) => [
 					k,
 					em,
 					`/audio/emitters/${escapePointerSegment(k)}`
@@ -29356,7 +29359,7 @@ function validateSceneDocument(scene, options = {}) {
 				else {
 					audioEmitterCount = emitterEntries.length;
 					for (const [emitterKey, em, emPtr] of emitterEntries) {
-						if (!isPlainObject$3(em)) {
+						if (!isPlainObject$4(em)) {
 							pushDiag("error", "GE_SCENE_EMITTER_TYPE", emPtr, `Audio emitter '${emitterKey}' must be an object.`);
 							continue;
 						}
@@ -29386,7 +29389,7 @@ function validateSceneDocument(scene, options = {}) {
 	}
 	if (Array.isArray(entities)) for (let i = 0; i < entities.length; i++) {
 		const ent = entities[i];
-		if (!isPlainObject$3(ent)) continue;
+		if (!isPlainObject$4(ent)) continue;
 		const id = typeof ent.id === "string" && ent.id.length > 0 ? ent.id : `#${i}`;
 		const entPtr = `/entities/${i}`;
 		if (ent.prefab !== void 0) {
@@ -29443,7 +29446,7 @@ function validateSceneDocument(scene, options = {}) {
 				}
 			}
 		}
-		const groupRef = ent.collisionGroup ?? ent.group ?? (isPlainObject$3(ent.collision) ? ent.collision.group : void 0);
+		const groupRef = ent.collisionGroup ?? ent.group ?? (isPlainObject$4(ent.collision) ? ent.collision.group : void 0);
 		if (groupRef !== void 0) {
 			if (typeof groupRef !== "string" || !collisionGroups.has(groupRef)) pushDiag("error", "GE_SCENE_UNKNOWN_COLLISION_GROUP", `${entPtr}/collisionGroup`, `Entity '${id}' references unknown collision group '${String(groupRef)}'.`);
 		}
@@ -29465,7 +29468,7 @@ function validateSceneDocument(scene, options = {}) {
 	validateAiSection(scene.ai, scene.nav, pushDiag);
 	validateCamerasSection(scene.cameras, pushDiag);
 	const unreferencedAssets = [];
-	if (scene.assets && isPlainObject$3(scene.assets)) {
+	if (scene.assets && isPlainObject$4(scene.assets)) {
 		for (const [key, entry] of assetRegistry.entries()) if (!(referencedAssets.has(key) || entry.kind === "shape" && referencedShapes.has(key) || entry.kind === "sound" && referencedSounds.has(key) || entry.kind === "vatArchetype" && (referencedVatKeys.has(key) || typeof entry.spec?.shape === "string" && referencedShapes.has(entry.spec.shape)) || entry.kind === "heroArchetype" && referencedHeroKeys.has(key))) {
 			unreferencedAssets.push(key);
 			pushDiag("warn", "GE_SCENE_UNREFERENCED_ASSET", "/assets", `Asset '${key}' (${entry.kind}) is defined in assets but never referenced in scene entities, prefabs, or emitters.`, "Remove unused assets or attach them; --strict treats unreferenced assets as errors.");
@@ -29500,7 +29503,7 @@ function finalizeValidation(scene, effectiveDim, strict, rootDir, rawDiagnostics
 	return {
 		ok,
 		status: ok ? "ok" : "error",
-		schema: isPlainObject$3(scene) ? scene.schema : void 0,
+		schema: isPlainObject$4(scene) ? scene.schema : void 0,
 		dim: effectiveDim,
 		strict,
 		rootDir,
@@ -29524,7 +29527,7 @@ function extractFlatAssetRefPaths(assetId, spec, ptr, pushDiag) {
 		field: "path",
 		value: spec
 	}];
-	if (!isPlainObject$3(spec)) {
+	if (!isPlainObject$4(spec)) {
 		pushDiag("error", "GE_SCENE_ASSET_TYPE", ptr, `Asset '${assetId}' must be a path string or asset object.`);
 		return [];
 	}
@@ -29554,7 +29557,7 @@ function extractFlatAssetRefPaths(assetId, spec, ptr, pushDiag) {
 				value: item
 			});
 		});
-		else if (isPlainObject$3(spec.textures)) for (const [k, v] of Object.entries(spec.textures)) if (typeof v !== "string") pushDiag("error", "GE_SCENE_ASSET_FIELD", `${ptr}/textures/${k}`, `Asset '${assetId}.textures.${k}' must be a string path.`);
+		else if (isPlainObject$4(spec.textures)) for (const [k, v] of Object.entries(spec.textures)) if (typeof v !== "string") pushDiag("error", "GE_SCENE_ASSET_FIELD", `${ptr}/textures/${k}`, `Asset '${assetId}.textures.${k}' must be a string path.`);
 		else paths.push({
 			field: `textures.${k}`,
 			value: v
@@ -29582,7 +29585,7 @@ function validateInlineOrRefAudio(holder, basePtr, ownerLabel, ownerId, ctx) {
 			}
 			continue;
 		}
-		if (isPlainObject$3(val)) {
+		if (isPlainObject$4(val)) {
 			const sound = val.sound;
 			if (typeof sound !== "string" || sound.trim().length === 0) ctx.pushDiag("error", "GE_SCENE_INLINE_EMITTER_SOUND", `${ptr}/sound`, `${ownerLabel} '${ownerId}.${field}' inline object must include a non-empty string 'sound'.`);
 			else if (!sound.startsWith("builtin:")) {
@@ -29610,7 +29613,7 @@ function validateLightsSection(lights, pushDiag) {
 	for (let i = 0; i < lights.length; i++) {
 		const l = lights[i];
 		const ptr = `/lights/${i}`;
-		if (!isPlainObject$3(l)) {
+		if (!isPlainObject$4(l)) {
 			pushDiag("error", "GE_SCENE_LIGHT_TYPE", ptr, `lights[${i}] must be an object.`);
 			continue;
 		}
@@ -29626,9 +29629,9 @@ function validateLightsSection(lights, pushDiag) {
 }
 function validateDecalsSection(decals, pushDiag) {
 	if (decals === void 0) return;
-	const items = Array.isArray(decals) ? decals : isPlainObject$3(decals) ? decals.items : null;
+	const items = Array.isArray(decals) ? decals : isPlainObject$4(decals) ? decals.items : null;
 	if (items === void 0 || items === null) {
-		if (!Array.isArray(decals) && !isPlainObject$3(decals)) pushDiag("error", "GE_SCENE_DECALS_TYPE", "/decals", "Scene 'decals' must be an array or { atlas, items } object.");
+		if (!Array.isArray(decals) && !isPlainObject$4(decals)) pushDiag("error", "GE_SCENE_DECALS_TYPE", "/decals", "Scene 'decals' must be an array or { atlas, items } object.");
 		return;
 	}
 	if (!Array.isArray(items)) {
@@ -29638,7 +29641,7 @@ function validateDecalsSection(decals, pushDiag) {
 	for (let i = 0; i < items.length; i++) {
 		const d = items[i];
 		const ptr = Array.isArray(decals) ? `/decals/${i}` : `/decals/items/${i}`;
-		if (!isPlainObject$3(d)) {
+		if (!isPlainObject$4(d)) {
 			pushDiag("error", "GE_SCENE_DECAL_TYPE", ptr, `Decal at index ${i} must be an object.`);
 			continue;
 		}
@@ -29649,7 +29652,7 @@ function validateDecalsSection(decals, pushDiag) {
 }
 function validateNavSection(nav, entityIndexById, pushDiag) {
 	if (nav === void 0) return;
-	if (!isPlainObject$3(nav)) {
+	if (!isPlainObject$4(nav)) {
 		pushDiag("error", "GE_SCENE_NAV_TYPE", "/nav", "Scene 'nav' must be an object.");
 		return;
 	}
@@ -29663,7 +29666,7 @@ function validateNavSection(nav, entityIndexById, pushDiag) {
 			for (let i = 0; i < nav.goals.length; i++) {
 				const g = nav.goals[i];
 				const ptr = `/nav/goals/${i}`;
-				if (!isPlainObject$3(g)) {
+				if (!isPlainObject$4(g)) {
 					pushDiag("error", "GE_SCENE_NAV_GOAL", ptr, `nav.goals[${i}] must be an object.`);
 					continue;
 				}
@@ -29679,7 +29682,7 @@ function validateNavSection(nav, entityIndexById, pushDiag) {
 }
 function validateAiSection(ai, nav, pushDiag) {
 	if (ai === void 0) return;
-	if (!isPlainObject$3(ai)) {
+	if (!isPlainObject$4(ai)) {
 		pushDiag("error", "GE_SCENE_AI_TYPE", "/ai", "Scene 'ai' must be an object.");
 		return;
 	}
@@ -29689,7 +29692,7 @@ function validateAiSection(ai, nav, pushDiag) {
 		else for (let i = 0; i < ai.archetypes.length; i++) {
 			const arch = ai.archetypes[i];
 			const ptr = `/ai/archetypes/${i}`;
-			if (!isPlainObject$3(arch)) {
+			if (!isPlainObject$4(arch)) {
 				pushDiag("error", "GE_SCENE_AI_ARCHETYPE", ptr, `ai.archetypes[${i}] must be an object.`);
 				continue;
 			}
@@ -29704,7 +29707,7 @@ function validateAiSection(ai, nav, pushDiag) {
 		for (let i = 0; i < ai.spawners.length; i++) {
 			const sp = ai.spawners[i];
 			const ptr = `/ai/spawners/${i}`;
-			if (!isPlainObject$3(sp)) continue;
+			if (!isPlainObject$4(sp)) continue;
 			if (sp.archetype !== void 0 && archetypeIds.size > 0 && !archetypeIds.has(sp.archetype)) pushDiag("error", "GE_SCENE_AI_SPAWNER_ARCHETYPE", `${ptr}/archetype`, `ai.spawners[${i}] references unknown archetype '${String(sp.archetype)}'.`);
 			if (sp.navSlot !== void 0 && navSlots.size > 0 && !navSlots.has(sp.navSlot)) pushDiag("warn", "GE_SCENE_AI_SPAWNER_NAVSLOT", `${ptr}/navSlot`, `ai.spawners[${i}].navSlot ${sp.navSlot} is not defined in nav.goals.`);
 		}
@@ -29712,12 +29715,12 @@ function validateAiSection(ai, nav, pushDiag) {
 }
 function validateCamerasSection(cameras, pushDiag) {
 	if (cameras === void 0) return;
-	if (!isPlainObject$3(cameras)) {
+	if (!isPlainObject$4(cameras)) {
 		pushDiag("error", "GE_SCENE_CAMERAS_TYPE", "/cameras", "Scene 'cameras' must be an object.");
 		return;
 	}
 	const checkCam = (cam, ptr, label) => {
-		if (!isPlainObject$3(cam)) {
+		if (!isPlainObject$4(cam)) {
 			pushDiag("error", "GE_SCENE_CAMERA_TYPE", ptr, `${label} must be an object.`);
 			return;
 		}
@@ -30409,7 +30412,7 @@ var init_cook = __esmMin((async () => {
 		},
 		mesh: {
 			value: /* @__PURE__ */ new Set(["--lods", "--root"]),
-			bool: /* @__PURE__ */ new Set(["--check"])
+			bool: /* @__PURE__ */ new Set(["--check", "--specular-aa"])
 		},
 		ktx2: {
 			value: /* @__PURE__ */ new Set([
@@ -31963,7 +31966,7 @@ async function loadCookerOracleApis(options = {}) {
 	cachedCookerApisByDir.set(baseDir, apis);
 	return apis;
 }
-function isPlainObject$2(value) {
+function isPlainObject$3(value) {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 function cleanNum(n, digits = 4) {
@@ -32448,11 +32451,11 @@ function inspectScenePayload({ scene, sceneDir, rootDir, bundleReader, options, 
 	};
 	function resolveSceneGcolRef(scene, rawRef) {
 		if (typeof rawRef !== "string" || rawRef.length === 0) return null;
-		const assets = isPlainObject$2(scene?.assets) ? scene.assets : null;
+		const assets = isPlainObject$3(scene?.assets) ? scene.assets : null;
 		if (assets && Object.prototype.hasOwnProperty.call(assets, rawRef) && rawRef !== "shapes" && rawRef !== "vatArchetypes" && rawRef !== "heroArchetypes" && rawRef !== "sounds") {
 			const entry = assets[rawRef];
 			if (typeof entry === "string" && entry.length > 0) return entry;
-			if (isPlainObject$2(entry)) {
+			if (isPlainObject$3(entry)) {
 				const candidate = entry.gcol ?? entry.gcolUrl ?? entry.url ?? entry.path ?? entry.file ?? entry.src;
 				if (typeof candidate === "string" && candidate.length > 0) return candidate;
 			}
@@ -32473,7 +32476,7 @@ function inspectScenePayload({ scene, sceneDir, rootDir, bundleReader, options, 
 	const staticSolidBoxes = [];
 	if (Array.isArray(scene.staticChunks)) for (let i = 0; i < scene.staticChunks.length; i++) {
 		const chunk = scene.staticChunks[i];
-		if (!isPlainObject$2(chunk) || typeof chunk.url !== "string") continue;
+		if (!isPlainObject$3(chunk) || typeof chunk.url !== "string") continue;
 		const loaded = getGlbParsed(chunk.url);
 		if (!loaded) continue;
 		const chunkMode = chunk.collision ?? "solid";
@@ -32503,16 +32506,16 @@ function inspectScenePayload({ scene, sceneDir, rootDir, bundleReader, options, 
 			if (gcolShapes.length > 0 && vol > STATIC_UNCOVERED_MIN_VOLUME_M3 && cov !== null && cov < UNCOVERED_COVERAGE_THRESHOLD) pushDiag("warn", "GE_INSPECT_UNCOVERED_MESH", `/staticChunks/${i}`, `Static visual mesh '${box.name}' (volume=${cleanNum(vol, 2)} m^3) has only ${Math.round(cov * 100)}% GCOL coverage (< 50%).`, "Bake into collision .gcol, move to excludeNodes/dynamicNodes, or mark chunk collision: \"visual-only\".");
 		}
 	}
-	const prefabs = isPlainObject$2(scene.prefabs) ? scene.prefabs : {};
-	const shapesDef = isPlainObject$2(scene.assets?.shapes) ? scene.assets.shapes : {};
+	const prefabs = isPlainObject$3(scene.prefabs) ? scene.prefabs : {};
+	const shapesDef = isPlainObject$3(scene.assets?.shapes) ? scene.assets.shapes : {};
 	const entities = Array.isArray(scene.entities) ? scene.entities : [];
 	const entityWorldMap = /* @__PURE__ */ new Map();
 	const staticEntitiesForOverlap = [];
 	for (let i = 0; i < entities.length; i++) {
 		const rawEnt = entities[i];
-		if (!isPlainObject$2(rawEnt) || typeof rawEnt.id !== "string") continue;
+		if (!isPlainObject$3(rawEnt) || typeof rawEnt.id !== "string") continue;
 		const merged = {
-			...typeof rawEnt.prefab === "string" && isPlainObject$2(prefabs[rawEnt.prefab]) ? prefabs[rawEnt.prefab] : {},
+			...typeof rawEnt.prefab === "string" && isPlainObject$3(prefabs[rawEnt.prefab]) ? prefabs[rawEnt.prefab] : {},
 			...rawEnt
 		};
 		const parentWorld = typeof rawEnt.parent === "string" ? entityWorldMap.get(rawEnt.parent) : null;
@@ -32541,7 +32544,7 @@ function inspectScenePayload({ scene, sceneDir, rootDir, bundleReader, options, 
 		if ((Math.abs(worldScale[0] - 1) > 1e-4 || Math.abs(worldScale[1] - 1) > 1e-4 || Math.abs(worldScale[2] - 1) > 1e-4) && hasColliderSemantics) pushDiag("warn", "GE_INSPECT_ENTITY_SCALE_COLLIDER", `/entities/${i}/scale`, `Entity '${rawEnt.id}' specifies non-unit scale [${worldScale.map((n) => cleanNum(n, 3)).join(", ")}]; collider extents may mismatch rendered mesh unless baked at unit scale.`);
 		let entHalfExt = null;
 		const shapeSpec = typeof merged.shape === "string" ? shapesDef[merged.shape] : null;
-		if (isPlainObject$2(shapeSpec) && Array.isArray(shapeSpec.dims) && shapeSpec.dims.length >= 2) {
+		if (isPlainObject$3(shapeSpec) && Array.isArray(shapeSpec.dims) && shapeSpec.dims.length >= 2) {
 			const dx = Number(shapeSpec.dims[0]) || 0;
 			const dy = Number(shapeSpec.dims[1]) || 0;
 			const dz = Number(shapeSpec.dims[2] ?? dx) || 0;
@@ -33004,7 +33007,7 @@ var init_inspect = __esmMin((() => {
 	cachedCookerApisByDir = /* @__PURE__ */ new Map();
 }));
 // packages/cli/src/scene-patch.mjs
-function isPlainObject$1(value) {
+function isPlainObject$2(value) {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 /**
@@ -33048,11 +33051,11 @@ function assertVec3(vec, label) {
 	];
 }
 function applySingleOperation(scene, rawOp, index) {
-	if (!isPlainObject$1(rawOp)) throw new Error(`Patch operation at index ${index} must be a plain object.`);
+	if (!isPlainObject$2(rawOp)) throw new Error(`Patch operation at index ${index} must be a plain object.`);
 	const opName = rawOp.op ?? rawOp.type;
 	if (typeof opName !== "string" || !SUPPORTED_PATCH_OPS.has(opName)) throw new Error(`Unsupported scene patch op '${String(opName)}' at index ${index}. Supported: ${[...SUPPORTED_PATCH_OPS].join(", ")}.`);
 	if (opName === "upsert_entity") {
-		const fromNested = isPlainObject$1(rawOp.entity);
+		const fromNested = isPlainObject$2(rawOp.entity);
 		const payload = fromNested ? safeCloneJson(rawOp.entity) : safeCloneJson(rawOp);
 		if (!fromNested) {
 			delete payload.op;
@@ -33064,7 +33067,7 @@ function applySingleOperation(scene, rawOp, index) {
 		const id = assertValidId(payload.id ?? rawOp.id, "upsert_entity");
 		payload.id = id;
 		if (!Array.isArray(scene.entities)) scene.entities = [];
-		const existingIdx = scene.entities.findIndex((e) => isPlainObject$1(e) && e.id === id);
+		const existingIdx = scene.entities.findIndex((e) => isPlainObject$2(e) && e.id === id);
 		if (existingIdx >= 0) {
 			if (rawOp.replace === true || rawOp.merge === false) scene.entities[existingIdx] = payload;
 			else scene.entities[existingIdx] = {
@@ -33105,7 +33108,7 @@ function applySingleOperation(scene, rawOp, index) {
 			};
 			throw new Error(`Cannot remove entity '${id}': scene has no entities array.`);
 		}
-		const idx = scene.entities.findIndex((e) => isPlainObject$1(e) && e.id === id);
+		const idx = scene.entities.findIndex((e) => isPlainObject$2(e) && e.id === id);
 		if (idx < 0) {
 			if (rawOp.ignoreMissing) return {
 				op: opName,
@@ -33125,7 +33128,7 @@ function applySingleOperation(scene, rawOp, index) {
 	if (opName === "move_entity") {
 		const id = assertValidId(rawOp.id ?? rawOp.entity?.id, "move_entity");
 		if (!Array.isArray(scene.entities)) throw new Error(`Cannot move entity '${id}': scene has no entities array.`);
-		const ent = scene.entities.find((e) => isPlainObject$1(e) && e.id === id);
+		const ent = scene.entities.find((e) => isPlainObject$2(e) && e.id === id);
 		if (!ent) throw new Error(`Entity '${id}' not found for move_entity.`);
 		if (rawOp.position !== void 0) ent.position = assertVec3(rawOp.position, "move_entity.position");
 		else if (rawOp.delta !== void 0) {
@@ -33154,7 +33157,7 @@ function applySingleOperation(scene, rawOp, index) {
 		};
 	}
 	if (opName === "set_static_chunk") {
-		const fromNested = isPlainObject$1(rawOp.chunk);
+		const fromNested = isPlainObject$2(rawOp.chunk);
 		const chunk = fromNested ? safeCloneJson(rawOp.chunk) : safeCloneJson(rawOp);
 		if (!fromNested) {
 			delete chunk.op;
@@ -33164,7 +33167,7 @@ function applySingleOperation(scene, rawOp, index) {
 		const id = assertValidId(chunk.id ?? rawOp.id, "set_static_chunk");
 		chunk.id = id;
 		if (!Array.isArray(scene.staticChunks)) scene.staticChunks = [];
-		const idx = scene.staticChunks.findIndex((c) => isPlainObject$1(c) && c.id === id);
+		const idx = scene.staticChunks.findIndex((c) => isPlainObject$2(c) && c.id === id);
 		if (rawOp.remove === true) {
 			if (idx >= 0) scene.staticChunks.splice(idx, 1);
 			return {
@@ -33194,7 +33197,7 @@ function applySingleOperation(scene, rawOp, index) {
 		};
 	}
 	if (opName === "set_light") {
-		const fromNested = isPlainObject$1(rawOp.light);
+		const fromNested = isPlainObject$2(rawOp.light);
 		const light = fromNested ? safeCloneJson(rawOp.light) : safeCloneJson(rawOp);
 		if (!fromNested) {
 			delete light.op;
@@ -33209,7 +33212,7 @@ function applySingleOperation(scene, rawOp, index) {
 		if (typeof targetId === "string" && targetId.length > 0) {
 			assertValidId(targetId, "set_light");
 			light.id = targetId;
-			idx = scene.lights.findIndex((l) => isPlainObject$1(l) && l.id === targetId);
+			idx = scene.lights.findIndex((l) => isPlainObject$2(l) && l.id === targetId);
 		} else if (Number.isInteger(rawOp.index) && rawOp.index >= 0 && rawOp.index < scene.lights.length) idx = rawOp.index;
 		if (rawOp.remove === true) {
 			if (idx >= 0) scene.lights.splice(idx, 1);
@@ -33240,7 +33243,7 @@ function applySingleOperation(scene, rawOp, index) {
 		};
 	}
 	if (opName === "set_camera") {
-		const fromNested = isPlainObject$1(rawOp.camera);
+		const fromNested = isPlainObject$2(rawOp.camera);
 		const camera = fromNested ? safeCloneJson(rawOp.camera) : safeCloneJson(rawOp);
 		if (!fromNested) {
 			delete camera.op;
@@ -33248,10 +33251,10 @@ function applySingleOperation(scene, rawOp, index) {
 			delete camera.target;
 			delete camera.waypointIndex;
 		}
-		if (!isPlainObject$1(scene.cameras)) scene.cameras = {};
+		if (!isPlainObject$2(scene.cameras)) scene.cameras = {};
 		if ((rawOp.target === "waypoint" || rawOp.waypointIndex !== void 0 ? "waypoint" : "main") === "main") {
 			scene.cameras.main = {
-				...isPlainObject$1(scene.cameras.main) ? scene.cameras.main : {},
+				...isPlainObject$2(scene.cameras.main) ? scene.cameras.main : {},
 				...camera
 			};
 			return {
@@ -33283,7 +33286,7 @@ function applySingleOperation(scene, rawOp, index) {
 		};
 	}
 	if (opName === "set_audio_emitter") {
-		const fromNested = isPlainObject$1(rawOp.emitter);
+		const fromNested = isPlainObject$2(rawOp.emitter);
 		const emitter = fromNested ? safeCloneJson(rawOp.emitter) : safeCloneJson(rawOp);
 		if (!fromNested) {
 			delete emitter.op;
@@ -33292,8 +33295,8 @@ function applySingleOperation(scene, rawOp, index) {
 		}
 		const id = assertValidId(emitter.id ?? rawOp.id, "set_audio_emitter");
 		emitter.id = id;
-		if (!isPlainObject$1(scene.audio)) scene.audio = {};
-		if (isPlainObject$1(scene.audio.emitters)) {
+		if (!isPlainObject$2(scene.audio)) scene.audio = {};
+		if (isPlainObject$2(scene.audio.emitters)) {
 			if (rawOp.remove === true) {
 				const existed = Object.prototype.hasOwnProperty.call(scene.audio.emitters, id);
 				delete scene.audio.emitters[id];
@@ -33303,7 +33306,7 @@ function applySingleOperation(scene, rawOp, index) {
 					action: existed ? "removed" : "noop"
 				};
 			}
-			const prev = isPlainObject$1(scene.audio.emitters[id]) ? scene.audio.emitters[id] : {};
+			const prev = isPlainObject$2(scene.audio.emitters[id]) ? scene.audio.emitters[id] : {};
 			scene.audio.emitters[id] = {
 				...prev,
 				...emitter
@@ -33315,7 +33318,7 @@ function applySingleOperation(scene, rawOp, index) {
 			};
 		}
 		if (!Array.isArray(scene.audio.emitters)) scene.audio.emitters = [];
-		const idx = scene.audio.emitters.findIndex((e) => isPlainObject$1(e) && e.id === id);
+		const idx = scene.audio.emitters.findIndex((e) => isPlainObject$2(e) && e.id === id);
 		if (rawOp.remove === true) {
 			if (idx >= 0) scene.audio.emitters.splice(idx, 1);
 			return {
@@ -33469,7 +33472,7 @@ var init_scene_patch = __esmMin((() => {
 	]);
 }));
 // packages/cli/src/sim.mjs
-function isPlainObject(value) {
+function isPlainObject$1(value) {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 function isRegularFile(absPath) {
@@ -33505,7 +33508,7 @@ function probeFileWithTsExtensions(basePath) {
 }
 function selectExportConditionTarget(entry) {
 	if (typeof entry === "string") return entry;
-	if (!isPlainObject(entry)) return null;
+	if (!isPlainObject$1(entry)) return null;
 	for (const key of [
 		"node",
 		"import",
@@ -33522,7 +33525,7 @@ function resolveWorkspaceExportTarget(pkgDir, pkgJson, subpath) {
 	const exportsField = pkgJson?.exports;
 	const candidates = [];
 	if (typeof exportsField === "string" && !subpath) candidates.push(exportsField);
-	else if (isPlainObject(exportsField)) {
+	else if (isPlainObject$1(exportsField)) {
 		if (Object.prototype.hasOwnProperty.call(exportsField, exportKey)) {
 			const target = selectExportConditionTarget(exportsField[exportKey]);
 			if (target) candidates.push(target);
@@ -33775,10 +33778,10 @@ async function importUserEntryModule(absEntryPath) {
 	}
 }
 function isGameDefinitionObject(value) {
-	return isPlainObject(value) && isPlainObject(value.manifest) && typeof value.setup === "function";
+	return isPlainObject$1(value) && isPlainObject$1(value.manifest) && typeof value.setup === "function";
 }
 function isLegacyGameHooksObject(value) {
-	return isPlainObject(value) && (typeof value.step === "function" || typeof value.fixedUpdate === "function" || typeof value.update === "function" || typeof value.start === "function" || typeof value.reset === "function");
+	return isPlainObject$1(value) && (typeof value.step === "function" || typeof value.fixedUpdate === "function" || typeof value.update === "function" || typeof value.start === "function" || typeof value.reset === "function");
 }
 async function extractGameHooks(mod, contextOpts, exportName) {
 	if (!mod || typeof mod !== "object") throw new Error("Sim entry module did not export a game object or factory.");
@@ -33789,14 +33792,14 @@ async function extractGameHooks(mod, contextOpts, exportName) {
 		}
 		const picked = mod[exportName];
 		const resolved = typeof picked === "function" ? await picked(contextOpts) : picked;
-		if (!isPlainObject(resolved)) throw new Error(`Export '${exportName}' must be a GameDefinition, hook object, or factory returning one.`);
+		if (!isPlainObject$1(resolved)) throw new Error(`Export '${exportName}' must be a GameDefinition, hook object, or factory returning one.`);
 		return resolved;
 	}
 	if (typeof mod.createGame === "function") return await mod.createGame(contextOpts);
 	if (typeof mod.default === "function") return await mod.default(contextOpts);
-	if (isPlainObject(mod.default)) return mod.default;
+	if (isPlainObject$1(mod.default)) return mod.default;
 	if (typeof mod.game === "function") return await mod.game(contextOpts);
-	if (isPlainObject(mod.game)) return mod.game;
+	if (isPlainObject$1(mod.game)) return mod.game;
 	const namedKeys = Object.keys(mod).filter((k) => k !== "default" && k !== "game" && k !== "createGame").sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
 	for (const key of namedKeys) if (isGameDefinitionObject(mod[key])) return mod[key];
 	for (const key of namedKeys) if (isLegacyGameHooksObject(mod[key])) return mod[key];
@@ -34217,7 +34220,7 @@ async function runSim(options = {}, deps = {}) {
 	}
 	let oracleSummary = null;
 	if (options.spatialCheck) {
-		if (run1.oracleReport && isPlainObject(run1.oracleReport)) {
+		if (run1.oracleReport && isPlainObject$1(run1.oracleReport)) {
 			oracleSummary = run1.oracleReport;
 			if (Array.isArray(run1.oracleReport.findings)) for (const f of run1.oracleReport.findings) {
 				const cat = typeof f?.category === "string" ? f.category.toUpperCase() : "FINDING";
@@ -37690,6 +37693,46 @@ var init_live_session = __esmMin((() => {
 				options
 			});
 		}
+		async setLook(patch) {
+			this.touch();
+			return this.page.evaluate(async (lookPatch) => {
+				const insp = window.__GERRY_INSPECTOR__;
+				if (!insp) throw new Error("window.__GERRY_INSPECTOR__ is unavailable");
+				if (typeof insp.setLook !== "function") throw new Error("window.__GERRY_INSPECTOR__.setLook is unavailable; Look-Dev control is not exposed by this runtime.");
+				const next = await insp.setLook(lookPatch);
+				if (next && typeof next === "object") return next;
+				if (typeof insp.getLook === "function") {
+					const current = await insp.getLook();
+					return current && typeof current === "object" ? current : null;
+				}
+				return null;
+			}, patch);
+		}
+		async applyLookPreset(preset) {
+			this.touch();
+			return this.page.evaluate(async (presetName) => {
+				const insp = window.__GERRY_INSPECTOR__;
+				if (!insp) throw new Error("window.__GERRY_INSPECTOR__ is unavailable");
+				if (typeof insp.applyLookPreset !== "function") throw new Error("window.__GERRY_INSPECTOR__.applyLookPreset is unavailable; Look-Dev control is not exposed by this runtime.");
+				const next = await insp.applyLookPreset(presetName);
+				if (next && typeof next === "object") return next;
+				if (typeof insp.getLook === "function") {
+					const current = await insp.getLook();
+					return current && typeof current === "object" ? current : null;
+				}
+				return null;
+			}, preset);
+		}
+		async getLook() {
+			this.touch();
+			return this.page.evaluate(async () => {
+				const insp = window.__GERRY_INSPECTOR__;
+				if (!insp) throw new Error("window.__GERRY_INSPECTOR__ is unavailable");
+				if (typeof insp.getLook !== "function") return null;
+				const current = await insp.getLook();
+				return current && typeof current === "object" ? current : null;
+			});
+		}
 		async projectWorldAabb(min, max) {
 			this.touch();
 			return this.page.evaluate(async (args) => {
@@ -41053,7 +41096,298 @@ var init_visual_proof = __esmMin((() => {
 	init_sandbox();
 	init_compositor();
 }));
+// node_modules/.pnpm/zod@4.6.7/node_modules/zod/index.js
+var init_zod = __esmMin((() => {
+	init_external();
+	init_external();
+}));
+// packages/mcp/src/tools/schemas.ts
+var vec3Schema, StatusInputSchema, PreflightInputSchema, DocsInputSchema, InspectInputSchema, CookInputSchema, ScenePatchInputSchema, SimInputSchema, LiveSessionInputSchema, LOOK_PRESET_NAMES, LiveControlInputSchema, LiveInspectInputSchema, VisualProofInputSchema, EvalRsiInputSchema, AppGetArtifactInputSchema, AppPollTelemetryInputSchema, AppControlInputSchema;
+var init_schemas = __esmMin((() => {
+	init_zod();
+	vec3Schema = tuple([
+		number(),
+		number(),
+		number()
+	]);
+	StatusInputSchema = object({
+		workspace: string().optional().describe("Workspace dir"),
+		includeDoctor: boolean().optional().describe("Include doctor checks"),
+		includeWasm: boolean().optional().describe("Include Wasm status"),
+		includeTruth: boolean().optional().describe("Include truth manifest"),
+		timing: boolean().optional()
+	});
+	PreflightInputSchema = object({
+		mode: _enum([
+			"changed",
+			"fast",
+			"full",
+			"e2e"
+		]).optional().describe("Preflight tier"),
+		dryRun: boolean().optional().describe("Plan only"),
+		files: array(string()).optional().describe("Changed POSIX paths"),
+		timing: boolean().optional(),
+		workspace: string().optional()
+	});
+	DocsInputSchema = object({
+		op: _enum([
+			"lookup",
+			"schema",
+			"diagnose",
+			"truth"
+		]).describe("Docs operation"),
+		query: string().optional().describe("Search, pointer, or code"),
+		schemaName: string().optional().describe("Schema filename"),
+		limit: number().int().positive().optional(),
+		deepTheory: boolean().optional().describe("Optional local library"),
+		includeAst: boolean().optional(),
+		fast: boolean().optional(),
+		workspace: string().optional()
+	});
+	InspectInputSchema = object({
+		target: string().describe("Scene or asset path"),
+		entity: string().optional().describe("Filter entity id"),
+		kind: string().optional().describe("Filter kind"),
+		aabb: array(number()).length(6).optional().describe("Filter AABB [min,max]"),
+		strict: boolean().optional(),
+		compact: boolean().optional(),
+		maxBounds: number().int().positive().optional(),
+		workspace: string().optional()
+	});
+	CookInputSchema = object({
+		subcommand: _enum([
+			"scene",
+			"bundle",
+			"collision",
+			"vat",
+			"mesh",
+			"ktx2",
+			"gltf",
+			"self_test"
+		]).describe("Cooker subcommand"),
+		target: string().optional().describe("Input file path"),
+		out: string().optional().describe("Output path"),
+		args: array(string()).optional().describe("Extra cooker flags"),
+		strict: boolean().optional(),
+		timing: boolean().optional(),
+		workspace: string().optional()
+	});
+	ScenePatchInputSchema = object({
+		scenePath: string().describe("Scene JSON path"),
+		ops: array(record(string(), unknown())).describe("Patch operations"),
+		dryRun: boolean().optional().describe("Validate without writing"),
+		strict: boolean().optional(),
+		rejectOverlaps: boolean().optional(),
+		manifest: string().optional(),
+		workspace: string().optional()
+	});
+	SimInputSchema = object({
+		op: _enum([
+			"run",
+			"open",
+			"step",
+			"inject",
+			"rpc",
+			"oracle",
+			"snapshot",
+			"audio_prove",
+			"trace_diff",
+			"close"
+		]).describe("Sim operation"),
+		sessionId: string().optional(),
+		entry: string().optional().describe("Game entry path"),
+		scene: string().optional(),
+		ticks: number().int().nonnegative().optional(),
+		seed: number().int().optional(),
+		dim: union([literal(2), literal(3)]).optional(),
+		input: record(string(), unknown()).optional(),
+		command: string().optional(),
+		payload: unknown().optional(),
+		tracePath: string().optional().describe("Existing input trace JSON path to replay in run (or trace A in trace_diff)"),
+		traceBPath: string().optional(),
+		outWavPath: string().optional(),
+		includeAudio: boolean().optional().describe("Attach WAV audio block"),
+		audioDsp: boolean().optional(),
+		requireNonSilent: boolean().optional(),
+		requireStereo: boolean().optional(),
+		assertDeterminism: boolean().optional(),
+		assertIdentical: boolean().optional(),
+		spatialCheck: boolean().optional(),
+		strict: boolean().optional(),
+		workspace: string().optional()
+	});
+	LiveSessionInputSchema = object({
+		op: _enum([
+			"start",
+			"status",
+			"reload",
+			"stop",
+			"stop_all"
+		]).describe("Session op"),
+		sessionId: string().optional(),
+		mode: _enum([
+			"dev",
+			"preview",
+			"url"
+		]).optional(),
+		url: string().optional().describe("Loopback URL"),
+		appDir: string().optional(),
+		gpu: _enum(["hardware", "software"]).optional(),
+		dim: union([literal(2), literal(3)]).optional(),
+		seed: number().int().optional(),
+		visualProof: boolean().optional(),
+		forceModeB: boolean().optional(),
+		forceWebGL: boolean().optional(),
+		allowSilentAudioFallback: boolean().optional(),
+		workspace: string().optional()
+	});
+	LOOK_PRESET_NAMES = [
+		"foundry-breach",
+		"golden-hour",
+		"alpine-daylight",
+		"overcast-noir",
+		"neon-cyber",
+		"studio-clean"
+	];
+	LiveControlInputSchema = object({
+		op: _enum([
+			"pause",
+			"resume",
+			"step_ticks",
+			"inject_input",
+			"set_camera",
+			"clear_camera",
+			"set_debug",
+			"set_overlays",
+			"set_bus_gain",
+			"resume_audio",
+			"toggle_hud",
+			"rpc_send",
+			"rpc_call",
+			"set_look",
+			"apply_preset"
+		]).describe("Live control op"),
+		sessionId: string().optional(),
+		ticks: number().int().positive().optional(),
+		input: record(string(), unknown()).optional(),
+		pos: vec3Schema.optional(),
+		target: vec3Schema.optional(),
+		mode: string().optional().describe("Debug mode"),
+		hud: boolean().optional(),
+		debug: boolean().optional(),
+		busId: number().int().nonnegative().optional(),
+		gain: number().optional(),
+		name: string().optional(),
+		payload: unknown().optional(),
+		preset: _enum(LOOK_PRESET_NAMES).optional(),
+		look: record(string(), unknown()).optional()
+	});
+	LiveInspectInputSchema = object({
+		sessionId: string().optional(),
+		queries: array(record(string(), unknown())).optional().describe("Inspect query batch"),
+		voiceId: number().int().nonnegative().optional(),
+		entityIds: array(number().int()).optional()
+	});
+	VisualProofInputSchema = object({
+		op: _enum([
+			"capture",
+			"filmstrip",
+			"diff",
+			"prove"
+		]).describe("Visual proof op"),
+		sessionId: string().optional(),
+		inlineImage: boolean().optional().describe("Include PNG image block"),
+		cameraMode: _enum([
+			"active",
+			"orbit6",
+			"autoFrame",
+			"topDown2d"
+		]).optional(),
+		debugMode: _enum([
+			"pbr",
+			"wireframe",
+			"collider-mismatch",
+			"spatial-oracle",
+			"nav-ai",
+			"frustum-lod-cull",
+			"gbuffer-isolation",
+			"audio-spheres"
+		]).optional(),
+		targetBounds: object({
+			min: vec3Schema,
+			max: vec3Schema
+		}).optional(),
+		targetPoint: vec3Schema.optional(),
+		frameCount: number().int().min(2).max(12).optional(),
+		ticksPerFrame: number().int().positive().optional(),
+		beforePngPath: string().optional(),
+		afterPngPath: string().optional(),
+		checkMobileHud: boolean().optional(),
+		hideHud: boolean().optional(),
+		requireHardwareWebGpu: boolean().optional(),
+		prefix: string().optional(),
+		workspace: string().optional()
+	});
+	EvalRsiInputSchema = object({
+		op: _enum([
+			"eval_list",
+			"eval_self_test",
+			"eval_init",
+			"eval_verify",
+			"rsi_capture",
+			"rsi_query",
+			"rsi_validate"
+		]).describe("Eval or RSI op"),
+		taskId: string().optional(),
+		targetDir: string().optional(),
+		reference: boolean().optional(),
+		category: string().optional(),
+		errorCode: string().optional(),
+		signature: string().optional(),
+		message: string().optional(),
+		incidentSha: string().optional(),
+		scenePath: string().optional(),
+		ops: array(record(string(), unknown())).optional(),
+		checkTruthHash: boolean().optional(),
+		workspace: string().optional()
+	});
+	AppGetArtifactInputSchema = object({
+		artifactId: string().optional(),
+		path: string().optional()
+	});
+	AppPollTelemetryInputSchema = object({
+		sessionId: string().optional(),
+		voiceId: number().int().nonnegative().optional()
+	});
+	AppControlInputSchema = object({
+		action: _enum([
+			"pause",
+			"resume",
+			"step_1",
+			"step_10",
+			"set_debug",
+			"toggle_hud",
+			"resume_audio",
+			"set_bus_gain",
+			"capture",
+			"filmstrip",
+			"prove",
+			"clear_camera",
+			"stop"
+		]),
+		sessionId: string().optional(),
+		mode: string().optional(),
+		hud: boolean().optional(),
+		busId: number().int().nonnegative().optional(),
+		gain: number().optional()
+	});
+}));
 // packages/mcp/src/tools/handlers-live.ts
+function isPlainObject(value) {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
 function resolveActiveLiveSession(ctx, sessionId) {
 	if (sessionId) {
 		const found = ctx.liveManager.get(sessionId);
@@ -41204,6 +41538,7 @@ async function handleLiveControl(ctx, args, signal) {
 		ctx.assertNotAborted(signal);
 		assertSafeInputObject(args.input);
 		assertSafeInputObject(args.payload);
+		assertSafeInputObject(args.look);
 		ctx.assertMutable(`gerry_live_control (${args.op})`);
 		const session = resolveActiveLiveSession(ctx, args.sessionId);
 		let result = {
@@ -41271,6 +41606,25 @@ async function handleLiveControl(ctx, args, signal) {
 					response: await session.callGameRpc(args.name, args.payload)
 				};
 				break;
+			case "set_look": {
+				if (!isPlainObject(args.look)) throw new Error("live_control op='set_look' requires 'look' to be a non-null plain object.");
+				const look = await session.setLook(args.look);
+				if (look) result = {
+					...result,
+					look
+				};
+				break;
+			}
+			case "apply_preset": {
+				if (typeof args.preset !== "string" || !LOOK_PRESET_NAMES.includes(args.preset)) throw new Error(`live_control op='apply_preset' requires 'preset' (${LOOK_PRESET_NAMES.join(", ")}).`);
+				const look = await session.applyLookPreset(args.preset);
+				result = {
+					...result,
+					preset: args.preset,
+					...look ? { look } : {}
+				};
+				break;
+			}
 			default: throw new Error(`Unsupported live_control op '${String(args.op)}'.`);
 		}
 		return ctx.toToolResult({
@@ -41304,12 +41658,14 @@ async function handleLiveInspect(ctx, args = {}, signal) {
 			baseDir: ctx.getPrimaryRoot()
 		});
 		const session = resolveActiveLiveSession(ctx, args.sessionId);
-		const [snapshot, metrics, audio, buffers] = await Promise.all([
+		const [snapshot, metrics, audio, buffers, evaluatedLook] = await Promise.all([
 			session.snapshot(),
 			session.requestMetrics().catch(() => ({})),
 			session.audioTelemetry(args.voiceId ?? 0).catch(() => null),
-			session.getBuffers()
+			session.getBuffers(),
+			typeof session.getLook === "function" ? session.getLook().catch(() => null) : Promise.resolve(null)
 		]);
+		const look = evaluatedLook ?? (snapshot && typeof snapshot === "object" && "look" in snapshot && isPlainObject(snapshot.look) ? snapshot.look : null);
 		const audioProof = audio ? evaluateLiveAudioProof(audio, { requireRunningContext: false }) : null;
 		const queryResults = {};
 		if (args.queries && args.queries.length > 0) for (let i = 0; i < args.queries.length; i++) {
@@ -41337,6 +41693,7 @@ async function handleLiveInspect(ctx, args = {}, signal) {
 				audioTelemetry: audio,
 				audioProof,
 				buffers,
+				...look ? { look } : {},
 				queries: queryResults,
 				artifacts: ctx.listArtifacts()
 			},
@@ -41544,6 +41901,7 @@ var init_handlers_live = __esmMin((async () => {
 	init_visual_proof();
 	await init_context();
 	init_sandbox();
+	init_schemas();
 }));
 // packages/mcp/src/cli.ts
 function generateHarnessConfig(options) {
@@ -42212,11 +42570,6 @@ var init_cli = __esmMin((async () => {
 		"generic"
 	]);
 }));
-// node_modules/.pnpm/zod@4.6.7/node_modules/zod/index.js
-var init_zod = __esmMin((() => {
-	init_external();
-	init_external();
-}));
 // packages/mcp/src/prompts.ts
 function registerAllPrompts(server) {
 	server.registerPrompt("gerry_build_game", {
@@ -42605,275 +42958,6 @@ var init_resources = __esmMin((async () => {
 	init_sandbox();
 	__dirname = dirname(fileURLToPath(import.meta.url));
 }));
-// packages/mcp/src/tools/schemas.ts
-var vec3Schema, StatusInputSchema, PreflightInputSchema, DocsInputSchema, InspectInputSchema, CookInputSchema, ScenePatchInputSchema, SimInputSchema, LiveSessionInputSchema, LiveControlInputSchema, LiveInspectInputSchema, VisualProofInputSchema, EvalRsiInputSchema, AppGetArtifactInputSchema, AppPollTelemetryInputSchema, AppControlInputSchema;
-var init_schemas = __esmMin((() => {
-	init_zod();
-	vec3Schema = tuple([
-		number(),
-		number(),
-		number()
-	]);
-	StatusInputSchema = object({
-		workspace: string().optional().describe("Workspace dir"),
-		includeDoctor: boolean().optional().describe("Include doctor checks"),
-		includeWasm: boolean().optional().describe("Include Wasm status"),
-		includeTruth: boolean().optional().describe("Include truth manifest"),
-		timing: boolean().optional()
-	});
-	PreflightInputSchema = object({
-		mode: _enum([
-			"changed",
-			"fast",
-			"full",
-			"e2e"
-		]).optional().describe("Preflight tier"),
-		dryRun: boolean().optional().describe("Plan only"),
-		files: array(string()).optional().describe("Changed POSIX paths"),
-		timing: boolean().optional(),
-		workspace: string().optional()
-	});
-	DocsInputSchema = object({
-		op: _enum([
-			"lookup",
-			"schema",
-			"diagnose",
-			"truth"
-		]).describe("Docs operation"),
-		query: string().optional().describe("Search, pointer, or code"),
-		schemaName: string().optional().describe("Schema filename"),
-		limit: number().int().positive().optional(),
-		deepTheory: boolean().optional().describe("Optional local library"),
-		includeAst: boolean().optional(),
-		fast: boolean().optional(),
-		workspace: string().optional()
-	});
-	InspectInputSchema = object({
-		target: string().describe("Scene or asset path"),
-		entity: string().optional().describe("Filter entity id"),
-		kind: string().optional().describe("Filter kind"),
-		aabb: array(number()).length(6).optional().describe("Filter AABB [min,max]"),
-		strict: boolean().optional(),
-		compact: boolean().optional(),
-		maxBounds: number().int().positive().optional(),
-		workspace: string().optional()
-	});
-	CookInputSchema = object({
-		subcommand: _enum([
-			"scene",
-			"bundle",
-			"collision",
-			"vat",
-			"mesh",
-			"ktx2",
-			"gltf",
-			"self_test"
-		]).describe("Cooker subcommand"),
-		target: string().optional().describe("Input file path"),
-		out: string().optional().describe("Output path"),
-		args: array(string()).optional().describe("Extra cooker flags"),
-		strict: boolean().optional(),
-		timing: boolean().optional(),
-		workspace: string().optional()
-	});
-	ScenePatchInputSchema = object({
-		scenePath: string().describe("Scene JSON path"),
-		ops: array(record(string(), unknown())).describe("Patch operations"),
-		dryRun: boolean().optional().describe("Validate without writing"),
-		strict: boolean().optional(),
-		rejectOverlaps: boolean().optional(),
-		manifest: string().optional(),
-		workspace: string().optional()
-	});
-	SimInputSchema = object({
-		op: _enum([
-			"run",
-			"open",
-			"step",
-			"inject",
-			"rpc",
-			"oracle",
-			"snapshot",
-			"audio_prove",
-			"trace_diff",
-			"close"
-		]).describe("Sim operation"),
-		sessionId: string().optional(),
-		entry: string().optional().describe("Game entry path"),
-		scene: string().optional(),
-		ticks: number().int().nonnegative().optional(),
-		seed: number().int().optional(),
-		dim: union([literal(2), literal(3)]).optional(),
-		input: record(string(), unknown()).optional(),
-		command: string().optional(),
-		payload: unknown().optional(),
-		tracePath: string().optional().describe("Existing input trace JSON path to replay in run (or trace A in trace_diff)"),
-		traceBPath: string().optional(),
-		outWavPath: string().optional(),
-		includeAudio: boolean().optional().describe("Attach WAV audio block"),
-		audioDsp: boolean().optional(),
-		requireNonSilent: boolean().optional(),
-		requireStereo: boolean().optional(),
-		assertDeterminism: boolean().optional(),
-		assertIdentical: boolean().optional(),
-		spatialCheck: boolean().optional(),
-		strict: boolean().optional(),
-		workspace: string().optional()
-	});
-	LiveSessionInputSchema = object({
-		op: _enum([
-			"start",
-			"status",
-			"reload",
-			"stop",
-			"stop_all"
-		]).describe("Session op"),
-		sessionId: string().optional(),
-		mode: _enum([
-			"dev",
-			"preview",
-			"url"
-		]).optional(),
-		url: string().optional().describe("Loopback URL"),
-		appDir: string().optional(),
-		gpu: _enum(["hardware", "software"]).optional(),
-		dim: union([literal(2), literal(3)]).optional(),
-		seed: number().int().optional(),
-		visualProof: boolean().optional(),
-		forceModeB: boolean().optional(),
-		forceWebGL: boolean().optional(),
-		allowSilentAudioFallback: boolean().optional(),
-		workspace: string().optional()
-	});
-	LiveControlInputSchema = object({
-		op: _enum([
-			"pause",
-			"resume",
-			"step_ticks",
-			"inject_input",
-			"set_camera",
-			"clear_camera",
-			"set_debug",
-			"set_overlays",
-			"set_bus_gain",
-			"resume_audio",
-			"toggle_hud",
-			"rpc_send",
-			"rpc_call"
-		]).describe("Live control op"),
-		sessionId: string().optional(),
-		ticks: number().int().positive().optional(),
-		input: record(string(), unknown()).optional(),
-		pos: vec3Schema.optional(),
-		target: vec3Schema.optional(),
-		mode: string().optional().describe("Debug mode"),
-		hud: boolean().optional(),
-		debug: boolean().optional(),
-		busId: number().int().nonnegative().optional(),
-		gain: number().optional(),
-		name: string().optional(),
-		payload: unknown().optional()
-	});
-	LiveInspectInputSchema = object({
-		sessionId: string().optional(),
-		queries: array(record(string(), unknown())).optional().describe("Inspect query batch"),
-		voiceId: number().int().nonnegative().optional(),
-		entityIds: array(number().int()).optional()
-	});
-	VisualProofInputSchema = object({
-		op: _enum([
-			"capture",
-			"filmstrip",
-			"diff",
-			"prove"
-		]).describe("Visual proof op"),
-		sessionId: string().optional(),
-		inlineImage: boolean().optional().describe("Include PNG image block"),
-		cameraMode: _enum([
-			"active",
-			"orbit6",
-			"autoFrame",
-			"topDown2d"
-		]).optional(),
-		debugMode: _enum([
-			"pbr",
-			"wireframe",
-			"collider-mismatch",
-			"spatial-oracle",
-			"nav-ai",
-			"frustum-lod-cull",
-			"gbuffer-isolation",
-			"audio-spheres"
-		]).optional(),
-		targetBounds: object({
-			min: vec3Schema,
-			max: vec3Schema
-		}).optional(),
-		targetPoint: vec3Schema.optional(),
-		frameCount: number().int().min(2).max(12).optional(),
-		ticksPerFrame: number().int().positive().optional(),
-		beforePngPath: string().optional(),
-		afterPngPath: string().optional(),
-		checkMobileHud: boolean().optional(),
-		hideHud: boolean().optional(),
-		requireHardwareWebGpu: boolean().optional(),
-		prefix: string().optional(),
-		workspace: string().optional()
-	});
-	EvalRsiInputSchema = object({
-		op: _enum([
-			"eval_list",
-			"eval_self_test",
-			"eval_init",
-			"eval_verify",
-			"rsi_capture",
-			"rsi_query",
-			"rsi_validate"
-		]).describe("Eval or RSI op"),
-		taskId: string().optional(),
-		targetDir: string().optional(),
-		reference: boolean().optional(),
-		category: string().optional(),
-		errorCode: string().optional(),
-		signature: string().optional(),
-		message: string().optional(),
-		incidentSha: string().optional(),
-		scenePath: string().optional(),
-		ops: array(record(string(), unknown())).optional(),
-		checkTruthHash: boolean().optional(),
-		workspace: string().optional()
-	});
-	AppGetArtifactInputSchema = object({
-		artifactId: string().optional(),
-		path: string().optional()
-	});
-	AppPollTelemetryInputSchema = object({
-		sessionId: string().optional(),
-		voiceId: number().int().nonnegative().optional()
-	});
-	AppControlInputSchema = object({
-		action: _enum([
-			"pause",
-			"resume",
-			"step_1",
-			"step_10",
-			"set_debug",
-			"toggle_hud",
-			"resume_audio",
-			"set_bus_gain",
-			"capture",
-			"filmstrip",
-			"prove",
-			"clear_camera",
-			"stop"
-		]),
-		sessionId: string().optional(),
-		mode: string().optional(),
-		hud: boolean().optional(),
-		busId: number().int().nonnegative().optional(),
-		gain: number().optional()
-	});
-}));
 // packages/mcp/src/tools/register.ts
 function registerAllTools(server, ctx) {
 	server.registerTool("gerry_status", {
@@ -42966,7 +43050,7 @@ function registerAllTools(server, ctx) {
 	}, async (args, extra) => handleLiveSession(ctx, args, extra.mcpReq.signal));
 	server.registerTool("gerry_live_control", {
 		title: "Live Session Control",
-		description: "Control pause, step_ticks, input, camera, debug passes, audio, RPC",
+		description: "Control pause, step_ticks, input, camera, debug passes, look, audio, RPC",
 		inputSchema: LiveControlInputSchema,
 		annotations: {
 			readOnlyHint: false,

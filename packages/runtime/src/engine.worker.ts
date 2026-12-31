@@ -8,6 +8,7 @@ import type {
   WorkerOutgoingMessage,
 } from './types';
 import { createWorkerSoundUploader } from './worker-sound';
+import { resolveLookDev } from './look';
 
 function sanitizeManifestMeta(raw?: WorkerManifestMeta): WorkerManifestMeta | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -233,6 +234,7 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             metrics: core.getMetricsSnapshot(),
             nav: core.getNavSnapshot(),
             ai: core.getAiSnapshot(),
+            look: core.getLook(),
             ...(manifestMeta !== undefined ? { manifestMeta } : {}),
           });
           break;
@@ -392,10 +394,46 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
         }
 
         case 'SET_GTAO_ENABLED':
+          if (enqueuedGeneration !== sessionGeneration) return;
           if (core) {
             await core.setGtaoEnabled(msg.enabled);
+            if (enqueuedGeneration !== sessionGeneration) return;
+            workerSelf.postMessage({
+              type: 'LOOK_STATE',
+              config: core.getLook(),
+            });
           }
           break;
+
+        case 'SET_LOOK': {
+          if (enqueuedGeneration !== sessionGeneration) return;
+          if (core) {
+            const config = await core.setLook(msg.patch);
+            if (enqueuedGeneration !== sessionGeneration) return;
+            workerSelf.postMessage({
+              type: 'LOOK_STATE',
+              ...(msg.requestId !== undefined ? { requestId: msg.requestId } : {}),
+              config,
+            });
+          } else if (msg.requestId !== undefined) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Engine worker runtime core is not initialized or already disposed',
+            });
+          }
+          break;
+        }
+
+        case 'GET_LOOK': {
+          const config = core ? core.getLook() : resolveLookDev({ preset: 'foundry-breach' });
+          workerSelf.postMessage({
+            type: 'LOOK_STATE',
+            requestId: msg.requestId,
+            config,
+          });
+          break;
+        }
 
         case 'SET_DYNAMIC_LIGHTS':
           core?.setDynamicLights(msg.lights);
@@ -608,7 +646,9 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
         msg.type === 'INSPECT_SIM_QUERY' ||
         msg.type === 'PROJECT_WORLD_AABB' ||
         msg.type === 'FLUSH_GPU_WORK' ||
-        msg.type === 'SET_VISUAL_DEBUG_MODE'
+        msg.type === 'SET_VISUAL_DEBUG_MODE' ||
+        msg.type === 'SET_LOOK' ||
+        msg.type === 'GET_LOOK'
           ? msg.requestId
           : undefined;
       workerSelf.postMessage(

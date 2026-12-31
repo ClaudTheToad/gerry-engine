@@ -21,6 +21,7 @@ import type {
   VisualDebugOptions,
   VisualProofCapabilityResult,
 } from '@gerry-engine/renderer-webgpu';
+import type { LookDevConfig, LookDevPatch, LookPresetName } from './look';
 
 export type EngineHostMode = 'worker-sab' | 'main-fallback';
 export type EngineSimdTier = 'relaxed-simd' | 'simd128';
@@ -1138,6 +1139,15 @@ export type WorkerIncomingMessage =
       readonly options?: VisualDebugOptions;
     }
   | {
+      readonly type: 'SET_LOOK';
+      readonly patch: LookDevPatch | LookPresetName;
+      readonly requestId?: number;
+    }
+  | {
+      readonly type: 'GET_LOOK';
+      readonly requestId: number;
+    }
+  | {
       readonly type: 'DISPOSE';
     };
 
@@ -1151,6 +1161,7 @@ export type WorkerOutgoingMessage =
       readonly nav?: EngineNavSnapshot;
       readonly ai?: EngineAiSnapshot;
       readonly manifestMeta?: WorkerManifestMeta;
+      readonly look?: LookDevConfig;
     }
   | {
       readonly type: 'METRICS';
@@ -1239,6 +1250,11 @@ export type WorkerOutgoingMessage =
       readonly type: 'VISUAL_DEBUG_MODE_RESULT';
       readonly requestId: number;
       readonly result: VisualProofCapabilityResult;
+    }
+  | {
+      readonly type: 'LOOK_STATE';
+      readonly requestId?: number;
+      readonly config: LookDevConfig;
     }
   | {
       readonly type: 'DISPOSED';

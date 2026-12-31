@@ -486,6 +486,11 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
   let appliedHeroCombatBits = 0;
   const pendingDroneClipQueue = new Int32Array(256);
   let pendingDroneClipCount = 0;
+  const FX_COHORT_MAX = 96;
+  const fxEntities = new Int32Array(FX_COHORT_MAX);
+  const fxLevels = new Float32Array(FX_COHORT_MAX);
+  const fxLastByte = new Uint16Array(FX_COHORT_MAX);
+  let fxActiveCount = 0;
   let hasPendingCollisionFx = false;
   let pendingColX = 0;
   let pendingColY = 0;
@@ -689,7 +694,7 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
       clipB: nextState,
       rate,
       phase,
-      variation: idx * 0.017,
+      variation: (idx * 37) & 255,
       loop: true,
     });
     return true;
@@ -717,11 +722,44 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
     }
   };
 
+  const queueEntityFxPulse = (entity: Entity, intensity: number): void => {
+    if (entity === NONE_ENTITY || !g.world.isAlive(entity)) return;
+    const clamped = clamp01(intensity);
+    if (clamped <= 0) return;
+    for (let i = 0; i < fxActiveCount; i++) {
+      if (fxEntities[i] === entity) {
+        if (clamped > fxLevels[i]!) fxLevels[i] = clamped;
+        return;
+      }
+    }
+    if (fxActiveCount >= FX_COHORT_MAX) return;
+    const slot = fxActiveCount++;
+    fxEntities[slot] = entity;
+    fxLevels[slot] = clamped;
+    fxLastByte[slot] = 0xffff;
+  };
+
   const toggleVaultBreach = (): void => {
     doorOpen = !doorOpen;
     g.scene.setGroup('vault_door', !doorOpen, doorOpen ? 0 : 1);
     updateReverbZoneFromContext();
     syncFoundryNavGoals(doorOpen);
+    if (doorOpen) {
+      queueEntityFxPulse(secBotEntity, 0.95);
+      queueEntityFxPulse(busterEntity, 0.75);
+      for (let i = 0; i < eliteDrones.length && i < 8; i++) {
+        queueEntityFxPulse(eliteDrones[i]!, 0.85);
+      }
+      const scanLimit = Math.min(droneEntities.length, 384);
+      let flashed = 0;
+      for (let i = 0; i < scanLimit && flashed < 24; i++) {
+        const d = droneEntities[i]!;
+        if (g.world.readPose(d, poseOut) && poseOut[2]! >= 2.0) {
+          queueEntityFxPulse(d, 0.8);
+          flashed += 1;
+        }
+      }
+    }
     g.audio.play3d(
       soundOr('vault_hydraulic', g.audio.builtin.explosion),
       0.0,
@@ -767,10 +805,27 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
 
     g.ai.noise.emit(0.0, 1.5, 2.0, 32.0, { faction: 0, kind: 1 });
     g.ai.influence.stampDanger(ox, 1.0, oz, 16.0, 18.0);
+    queueEntityFxPulse(secBotEntity, 1.0);
+    queueEntityFxPulse(busterEntity, 0.85);
     for (let i = 0; i < eliteDrones.length; i++) {
       const d = eliteDrones[i]!;
       if (i % 2 === 0) g.ai.tactical.cover(d, 0.0, 1.5, 2.0, 18.0);
       else g.ai.tactical.flank(d, 0.0, 1.5, 2.0, 18.0);
+      const dist = g.world.readPose(d, poseOut)
+        ? Math.hypot(poseOut[0]! - ox, poseOut[2]! - oz)
+        : 12.0;
+      queueEntityFxPulse(d, Math.max(0.6, 1.0 - dist / 28.0));
+    }
+    const stride = Math.max(1, Math.floor(droneEntities.length / 256));
+    let shockFlashed = 0;
+    for (let i = 0; i < droneEntities.length && shockFlashed < 48; i += stride) {
+      const d = droneEntities[i]!;
+      if (!g.world.readPose(d, poseOut)) continue;
+      const dist = Math.hypot(poseOut[0]! - ox, poseOut[2]! - oz);
+      if (dist <= 22.0) {
+        queueEntityFxPulse(d, Math.max(0.5, 1.0 - dist / 24.0));
+        shockFlashed += 1;
+      }
     }
 
     g.audio.play3d(g.audio.builtin.explosion, 0.0, 1.5, 4.0, {
@@ -1039,26 +1094,42 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
   const setHeroCombatDesired = (hero: number, combat: boolean): void => {
     if (hero === busterEntity) {
       busterCombatUntilS = combat ? elapsedS + 2.4 : -1;
-      if (combat) desiredHeroCombatBits |= 1;
-      else desiredHeroCombatBits &= ~1;
+      if (combat) {
+        if ((desiredHeroCombatBits & 1) === 0) queueEntityFxPulse(busterEntity, 0.72);
+        desiredHeroCombatBits |= 1;
+      } else {
+        desiredHeroCombatBits &= ~1;
+      }
       return;
     }
     if (hero === secBotEntity) {
       secBotCombatUntilS = combat ? elapsedS + 2.4 : -1;
-      if (combat) desiredHeroCombatBits |= 2;
-      else desiredHeroCombatBits &= ~2;
+      if (combat) {
+        if ((desiredHeroCombatBits & 2) === 0) queueEntityFxPulse(secBotEntity, 0.72);
+        desiredHeroCombatBits |= 2;
+      } else {
+        desiredHeroCombatBits &= ~2;
+      }
       return;
     }
     if (hero === turretWEntity) {
       turretWCombatUntilS = combat ? elapsedS + 2.4 : -1;
-      if (combat) desiredHeroCombatBits |= 4;
-      else desiredHeroCombatBits &= ~4;
+      if (combat) {
+        if ((desiredHeroCombatBits & 4) === 0) queueEntityFxPulse(turretWEntity, 0.72);
+        desiredHeroCombatBits |= 4;
+      } else {
+        desiredHeroCombatBits &= ~4;
+      }
       return;
     }
     if (hero === turretEEntity) {
       turretECombatUntilS = combat ? elapsedS + 2.4 : -1;
-      if (combat) desiredHeroCombatBits |= 8;
-      else desiredHeroCombatBits &= ~8;
+      if (combat) {
+        if ((desiredHeroCombatBits & 8) === 0) queueEntityFxPulse(turretEEntity, 0.72);
+        desiredHeroCombatBits |= 8;
+      } else {
+        desiredHeroCombatBits &= ~8;
+      }
     }
   };
 
@@ -1445,7 +1516,7 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
           clipB: 0,
           rate,
           phase: r0,
-          variation: i * 0.017,
+          variation: (i * 37) & 255,
           loop: true,
         });
 
@@ -2213,6 +2284,28 @@ export const foundryGame = defineGame(FOUNDRY_MANIFEST, (g) => {
           }
         }
         vatWalkSweepCursor = (vatWalkSweepCursor + sweepCount) % droneEntities.length;
+      }
+
+      // 3b. Deterministic RenderAnimRecord.fx hit-flash / shockwave pulse decay back to 0
+      for (let i = 0; i < fxActiveCount; i++) {
+        const entity = fxEntities[i]! as Entity;
+        const level = fxLevels[i]!;
+        const qByte = Math.round(clamp01(level) * 255) & 0xff;
+        if (qByte !== fxLastByte[i]!) {
+          g.world.setAnimClip(entity, { fx: qByte / 255, fxOnly: true });
+          fxLastByte[i] = qByte;
+        }
+        if (qByte === 0) {
+          const last = fxActiveCount - 1;
+          fxEntities[i] = fxEntities[last]!;
+          fxLevels[i] = fxLevels[last]!;
+          fxLastByte[i] = fxLastByte[last]!;
+          fxActiveCount = last;
+          i -= 1;
+        } else {
+          const next = level - fixedDt * 2.4;
+          fxLevels[i] = next > 0 ? next : 0;
+        }
       }
 
       // 4. Staggered 80-voice debris cascade (2 voices/tick over 40 ticks -> 64+8 steal-fade)

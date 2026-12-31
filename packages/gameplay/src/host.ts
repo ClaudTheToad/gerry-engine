@@ -14,8 +14,12 @@ import {
   MOUSE_BUTTON_NAME_TO_INDEX,
 } from '@gerry-engine/platform-input';
 import type {
+  LookDevConfig,
+  LookDevPatch,
+  LookPresetName,
+} from '@gerry-engine/renderer-webgpu/look';
+import type {
   AiQualityTierName,
-  EngineGameHost,
   EngineGameHostContext,
   SimWasmExports,
   WorkerManifestActionMeta,
@@ -50,6 +54,7 @@ import type {
   GameContext,
   GameDefinition,
   GameManifest,
+  GameplayEngineHost,
   GerrySceneV1,
   ShapeId,
   ShapeSpec,
@@ -215,14 +220,32 @@ function registerSimpleCohortMaterials(
     ) {
       reg.registerCohortMaterial(matId, {
         name: `GameShape_${matId}`,
-        color: typeof spec.material.color === 'number' ? spec.material.color : 0x94a3b8,
-        roughness: spec.material.roughness ?? 0.45,
-        metalness: spec.material.metalness ?? 0.25,
+        color:
+          typeof spec.material.color === 'number'
+            ? spec.material.color
+            : spec.material.materialPreset
+              ? undefined
+              : 0x94a3b8,
+        roughness:
+          spec.material.roughness ??
+          (spec.material.materialPreset ? undefined : 0.45),
+        metalness:
+          spec.material.metalness ??
+          (spec.material.materialPreset ? undefined : 0.25),
         emissive:
           typeof spec.material.emissive === 'number'
             ? spec.material.emissive
             : undefined,
         emissiveIntensity: spec.material.emissiveIntensity,
+        ...(spec.material.materialPreset !== undefined
+          ? { materialPreset: spec.material.materialPreset }
+          : {}),
+        ...(spec.material.antiTiling !== undefined
+          ? { antiTiling: spec.material.antiTiling }
+          : {}),
+        ...(spec.material.specularAa !== undefined
+          ? { specularAa: spec.material.specularAa }
+          : {}),
         unlit: spec.material.unlit,
         castShadow: spec.material.castShadow,
         receiveShadow: spec.material.receiveShadow,
@@ -289,7 +312,7 @@ export interface CreateGameplayHostOptions {
 }
 
 export interface GameplayHostBundle<M extends GameManifest = GameManifest> {
-  readonly host: EngineGameHost;
+  readonly host: GameplayEngineHost;
   readonly gameContext: GameContext<M>;
   readonly world: GameplayWorld;
   readonly ai: GameplayAi;
@@ -311,7 +334,7 @@ export interface GameplayHostBundle<M extends GameManifest = GameManifest> {
 export function createGameplayHost<M extends GameManifest>(
   game: GameDefinition<M>,
   opts?: CreateGameplayHostOptions,
-): EngineGameHost {
+): GameplayEngineHost {
   return createGameplayHostWithInternals(game, opts).host;
 }
 
@@ -700,9 +723,24 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
     drainQueuedCommands();
   };
 
-  const host: EngineGameHost = {
+  const host: GameplayEngineHost = {
     getManifestMeta(): WorkerManifestMeta | undefined {
       return buildManifestMeta();
+    },
+
+    setLook(patch: LookDevPatch | LookPresetName): LookDevConfig {
+      const patchObj: LookDevPatch = typeof patch === 'string' ? { preset: patch } : patch;
+      scene.setLook(patchObj);
+      return scene.getLook();
+    },
+
+    applyLookPreset(preset: LookPresetName): LookDevConfig {
+      scene.applyLookPreset(preset);
+      return scene.getLook();
+    },
+
+    getLook(): LookDevConfig {
+      return scene.getLook();
     },
 
     enqueueCommand(name: string, payload?: unknown): void {

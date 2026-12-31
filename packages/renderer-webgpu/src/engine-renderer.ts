@@ -31,7 +31,21 @@ import {
   type HeroArchetypeDescriptor,
 } from './hero-skinning.js';
 import { NavDebugOverlay, type NavDebugLayerOptions } from './nav-debug.js';
+import {
+  LOOK_DEV_PRESETS,
+  resolveLookDev,
+  type LookDevConfig,
+  type LookDevPatch,
+  type LookSkyConfig,
+  type LookToneMapping,
+} from './look.js';
 import { EnginePostPipeline } from './post-pipeline.js';
+import {
+  SkyAtmosphereController,
+  computeSunDirection,
+  createBranchlessAtmosphereFog,
+  type BranchlessAtmosphereFogHandle,
+} from './tsl-atmosphere.js';
 import {
   ProceduralPbrAssetCatalog,
   createProceduralEnvironmentTexture,
@@ -119,6 +133,28 @@ export interface EngineSceneGraphSummary {
 }
 
 const GPU_ERROR_RING_CAPACITY = 32 as const;
+const DEFAULT_PROCEDURAL_BG_COLOR = 0x0b101b as const;
+
+const LOOK_TONE_MAPPING_MAP: Readonly<Record<LookToneMapping, THREE.ToneMapping>> = {
+  agx: THREE.AgXToneMapping,
+  aces: THREE.ACESFilmicToneMapping,
+  neutral: THREE.NeutralToneMapping,
+};
+
+function hasSkyConfigChanged(a: LookSkyConfig, b: LookSkyConfig): boolean {
+  return (
+    a.enabled !== b.enabled ||
+    a.sunElevationDeg !== b.sunElevationDeg ||
+    a.sunAzimuthDeg !== b.sunAzimuthDeg ||
+    a.rayleigh !== b.rayleigh ||
+    a.mieCoefficient !== b.mieCoefficient ||
+    a.mieDirectionalG !== b.mieDirectionalG ||
+    a.cloudCoverage !== b.cloudCoverage ||
+    a.cloudDensity !== b.cloudDensity ||
+    a.cloudElevation !== b.cloudElevation ||
+    a.bakePmrem !== b.bakePmrem
+  );
+}
 
 /**
  * SOTA Dual-Tier WebGPU / WebGL 2 Engine Renderer (`three@0.188.0` / `r188`).
@@ -201,8 +237,14 @@ export class EngineRenderer {
   private pendingDynamicLights: DynamicLightDesc[] | null = null;
   private pendingProjectedDecals: ProjectedDecalDesc[] | null = null;
   private pendingDecalAtlas: DecalAtlasConfig | null = null;
+  private pendingLegacyFog: THREE.Fog | THREE.FogExp2 | null | undefined = undefined;
   private lastTrackedHeroBoneBytes = 0;
   private warnedUnsetVatHash = false;
+
+  private lookConfig: LookDevConfig = LOOK_DEV_PRESETS['foundry-breach'];
+  private lookAppliedExplicitly = false;
+  private atmosphereFog: BranchlessAtmosphereFogHandle | null = null;
+  private skyController: SkyAtmosphereController | null = null;
 
   private hemiLight: THREE.HemisphereLight | null = null;
   private sunLight: THREE.DirectionalLight | null = null;
@@ -214,6 +256,7 @@ export class EngineRenderer {
   private csmLightMargin = 80;
   private readonly sunLightOffset = new THREE.Vector3(45, 78, 43);
   private readonly scratchForward = new THREE.Vector3();
+  private readonly scratchSunDir = new THREE.Vector3();
   /**
    * Three.js r188 `Renderer._onDeviceLost` permanently latches `_isDeviceLost = true` and
    * `WebGLBackend` does not rebuild destroyed GL textures/VAOs/programs on `webglcontextrestored`.
@@ -480,6 +523,18 @@ export class EngineRenderer {
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     this.scene.background = new THREE.Color(0x0b101b);
+    this.atmosphereFog = createBranchlessAtmosphereFog();
+    this.scene.fogNode = this.atmosphereFog.node;
+    this.skyController = new SkyAtmosphereController(
+      this.renderer,
+      this.scene,
+      this.quality,
+    );
+    if (this.pendingLegacyFog !== undefined && !this.lookAppliedExplicitly) {
+      this.scene.fog = null;
+      this.atmosphereFog.setLegacyFog(this.pendingLegacyFog);
+      this.pendingLegacyFog = undefined;
+    }
 
     // Allocate dual-tier GPU backing (StorageBufferAttribute on WebGPU, 2048x64 RGBA32F DataTexture on WebGL2)
     this.storageResources = createDualTierStorageResources(
@@ -544,6 +599,19 @@ export class EngineRenderer {
 
     const enablePost = this.options.enablePostProcessing ?? true;
     if (enablePost) {
+      const lookPost = this.lookAppliedExplicitly ? this.lookConfig.post : null;
+      const gtaoOverride =
+        this.desiredGtaoEnabled !== undefined
+          ? { enableGtao: isWebGPU ? this.desiredGtaoEnabled : false }
+          : lookPost
+            ? {
+                enableGtao:
+                  isWebGPU && this.quality !== 'mobile-balanced'
+                    ? lookPost.gtao.enabled
+                    : false,
+              }
+            : {};
+
       this.postPipeline = new EnginePostPipeline(
         this.renderer,
         this.scene,
@@ -552,8 +620,23 @@ export class EngineRenderer {
           quality: this.quality,
           isWebGPU,
           enableFxaa: this.options.enableFxaa ?? true,
-          ...(this.desiredGtaoEnabled !== undefined
-            ? { enableGtao: isWebGPU ? this.desiredGtaoEnabled : false }
+          ...gtaoOverride,
+          ...(lookPost
+            ? {
+                toneMapping: lookPost.toneMapping,
+                exposure: lookPost.exposure,
+                whiteBalance: lookPost.whiteBalance,
+                enableBloom:
+                  this.quality === 'mobile-balanced' ? false : lookPost.bloom.enabled,
+                bloomStrength: lookPost.bloom.strength,
+                bloomRadius: lookPost.bloom.radius,
+                bloomThreshold: lookPost.bloom.threshold,
+                bloomSmoothWidth: lookPost.bloom.smoothWidth,
+                colorGrading: lookPost.grade,
+                gtaoRadius: lookPost.gtao.radius,
+                gtaoThickness: lookPost.gtao.thickness,
+                gtaoScale: lookPost.gtao.scale,
+              }
             : {}),
           hudOverlay: this.hud,
         },
@@ -565,8 +648,16 @@ export class EngineRenderer {
     } else {
       // Truly skip `RenderPipeline` when `?noPost=1` so direct swapchain + MSAA rendering runs
       // and `ZeroGcTelemetryHud.render()` executes directly onto the resolved sRGB swapchain.
-      this.renderer.toneMapping = THREE.AgXToneMapping;
-      this.renderer.toneMappingExposure = 1.05;
+      this.renderer.toneMapping = this.lookAppliedExplicitly
+        ? LOOK_TONE_MAPPING_MAP[this.lookConfig.post.toneMapping]
+        : THREE.AgXToneMapping;
+      this.renderer.toneMappingExposure = this.lookAppliedExplicitly
+        ? this.lookConfig.post.exposure
+        : 1.05;
+    }
+
+    if (this.lookAppliedExplicitly) {
+      this.applyLookDevInternal(this.lookConfig, undefined, true);
     }
 
     this.streamer.bindRenderer(this.renderer);
@@ -821,7 +912,206 @@ export class EngineRenderer {
 
   /** Sets or clears scene fog (`THREE.Fog` / `THREE.FogExp2` / `null`). */
   public setFog(fog: THREE.Fog | THREE.FogExp2 | null): void {
+    if (this.atmosphereFog) {
+      this.scene.fog = null;
+      this.atmosphereFog.setLegacyFog(fog);
+      return;
+    }
+    this.pendingLegacyFog = fog;
     this.scene.fog = fog;
+  }
+
+  /** Returns the current resolved Look-Dev configuration snapshot. */
+  public getLookDev(): LookDevConfig {
+    return this.lookConfig;
+  }
+
+  /**
+   * Resolves and applies a declarative `LookDevPatch` (or preset switch) with zero scene
+   * shader recompilations across sky, directional sun/CSM, hemisphere fill, IBL, height fog,
+   * white balance, bloom, CDL color grading, vignette, and GTAO uniforms.
+   */
+  public applyLookDev(patch: LookDevPatch): LookDevConfig {
+    const prev = this.lookConfig;
+    const next = resolveLookDev(patch, prev);
+    this.lookConfig = next;
+    this.lookAppliedExplicitly = true;
+
+    this.applyLookDevInternal(next, prev, false, patch);
+    return next;
+  }
+
+  /** Asynchronous companion to `applyLookDev()` awaiting GTAO pipeline warmup when toggled. */
+  public async applyLookDevAsync(patch: LookDevPatch): Promise<LookDevConfig> {
+    const prev = this.lookConfig;
+    const next = resolveLookDev(patch, prev);
+    this.lookConfig = next;
+    this.lookAppliedExplicitly = true;
+
+    this.applyLookDevInternal(next, prev, false, patch, false);
+    if (patch.post?.gtao?.enabled !== undefined) {
+      await this.setGtaoEnabled(next.post.gtao.enabled);
+      this.postPipeline?.setGtaoUniforms({
+        radius: next.post.gtao.radius,
+        thickness: next.post.gtao.thickness,
+        scale: next.post.gtao.scale,
+      });
+    }
+    return next;
+  }
+
+  private applyLookDevInternal(
+    next: LookDevConfig,
+    prev: LookDevConfig | undefined,
+    forceSkySync: boolean,
+    patch?: LookDevPatch,
+    triggerAsyncGtaoToggle = true,
+  ): void {
+    const sunDir = computeSunDirection(
+      next.sky.sunElevationDeg,
+      next.sky.sunAzimuthDeg,
+      this.scratchSunDir,
+    );
+
+    // 1. Analytical Sky & in-place PMREM (only when sky config/enabled state changes)
+    const skyChanged =
+      forceSkySync ||
+      prev === undefined ||
+      hasSkyConfigChanged(prev.sky, next.sky) ||
+      (next.sky.enabled && this.skyController !== null && !this.skyController.isAllocated);
+
+    if (this.skyController && skyChanged) {
+      this.skyController.update(next.sky);
+    }
+
+    // Preserve procedural/custom IBL environment when sky dome is disabled
+    if (!next.sky.enabled && this.iblRenderTarget?.texture) {
+      this.scene.environment = this.iblRenderTarget.texture;
+    }
+
+    // Scene background sync (mutate existing Color in-place when possible)
+    if (next.sky.enabled) {
+      if (this.scene.background !== null) {
+        this.scene.background = null;
+      }
+    } else if (next.ibl.backgroundColor !== undefined) {
+      if (this.scene.background instanceof THREE.Color) {
+        this.scene.background.set(next.ibl.backgroundColor);
+      } else {
+        this.scene.background = new THREE.Color(next.ibl.backgroundColor);
+      }
+    } else if (next.ibl.applyBackground && this.iblRenderTarget?.texture) {
+      this.scene.background = this.iblRenderTarget.texture;
+    } else if (this.scene.background === null) {
+      this.scene.background = new THREE.Color(DEFAULT_PROCEDURAL_BG_COLOR);
+    }
+
+    this.scene.environmentIntensity = next.ibl.envIntensity;
+
+    // 2. Hemisphere fill & Directional Sun + CSM shadow bias propagation
+    if (this.hemiLight) {
+      this.hemiLight.color.set(next.hemisphere.skyColor);
+      this.hemiLight.groundColor.set(next.hemisphere.groundColor);
+      this.hemiLight.intensity = next.hemisphere.intensity;
+    }
+
+    if (this.sunLight) {
+      const sunDistance = Math.max(50, this.sunLightOffset.length() || 100);
+      this.sunLightOffset.copy(sunDir).multiplyScalar(sunDistance);
+      this.sunLight.color.set(next.sun.color);
+      this.sunLight.intensity = next.sun.intensity;
+      this.sunLight.shadow.bias = next.sun.shadowBias;
+      this.sunLight.shadow.normalBias = next.sun.shadowNormalBias;
+
+      if (this.csmShadowNode) {
+        this.sunLight.position.copy(this.sunLight.target.position).add(this.sunLightOffset);
+        this.sunLight.updateMatrixWorld();
+
+        const csmLights = (
+          this.csmShadowNode as unknown as {
+            lights?: Array<{
+              shadow?: { bias: number; normalBias: number };
+            }>;
+          }
+        ).lights;
+        if (Array.isArray(csmLights)) {
+          for (let i = 0; i < csmLights.length; i++) {
+            const cascadeShadow = csmLights[i]?.shadow;
+            if (cascadeShadow) {
+              cascadeShadow.bias = next.sun.shadowBias * (i + 1);
+              cascadeShadow.normalBias = next.sun.shadowNormalBias;
+            }
+          }
+        }
+        if (skyChanged) {
+          this.csmShadowNode.updateFrustums();
+        }
+      } else {
+        this.updateMobileSingleCascadeFrustum();
+      }
+    }
+
+    // 3. Branchless analytical height fog (0 shader recompiles)
+    if (this.atmosphereFog) {
+      this.scene.fog = null;
+      this.atmosphereFog.setFogParams({
+        mode: next.fog.mode,
+        color: next.fog.color,
+        near: next.fog.near,
+        far: next.fog.far,
+        density: next.fog.density,
+        baseHeight: next.fog.baseHeight,
+        heightFalloff: next.fog.heightFalloff,
+        inscatterColor: next.fog.inscatterColor,
+        inscatterPower: next.fog.inscatterPower,
+        maxOpacity: next.fog.maxOpacity,
+        sunDir,
+      });
+    }
+
+    // 4. Canonical Post-Pipeline (or fallback renderer when ?noPost=1)
+    if (this.postPipeline) {
+      if (patch?.post?.gtao?.enabled !== undefined) {
+        this.desiredGtaoEnabled = next.post.gtao.enabled;
+        if (triggerAsyncGtaoToggle && this.initialized) {
+          void this.setGtaoEnabled(next.post.gtao.enabled);
+        }
+      }
+
+      this.postPipeline.setToneMappingMode(next.post.toneMapping);
+      this.postPipeline.setExposure(next.post.exposure);
+      this.postPipeline.setWhiteBalance(
+        next.post.whiteBalance[0],
+        next.post.whiteBalance[1],
+        next.post.whiteBalance[2],
+      );
+      this.postPipeline.setBloomParameters(
+        next.post.bloom.enabled ? next.post.bloom.strength : 0,
+        next.post.bloom.radius,
+        next.post.bloom.threshold,
+        next.post.bloom.smoothWidth,
+      );
+      this.postPipeline.setColorGrading({
+        slope: next.post.grade.slope,
+        offset: next.post.grade.offset,
+        power: next.post.grade.power,
+        saturation: next.post.grade.saturation,
+        vignette: next.post.grade.vignette,
+        vignetteSmoothness: next.post.grade.vignetteSmoothness,
+        lutIntensity: next.post.grade.lutIntensity,
+      });
+      this.postPipeline.setGtaoUniforms({
+        radius: next.post.gtao.radius,
+        thickness: next.post.gtao.thickness,
+        scale: next.post.gtao.scale,
+      });
+    } else {
+      if (patch?.post?.gtao?.enabled !== undefined) {
+        this.desiredGtaoEnabled = next.post.gtao.enabled;
+      }
+      this.renderer.toneMapping = LOOK_TONE_MAPPING_MAP[next.post.toneMapping];
+      this.renderer.toneMappingExposure = next.post.exposure;
+    }
   }
 
   /** Adjusts hemisphere fill intensity (and optionally directional sun intensity) for scene calibration. */
@@ -2135,6 +2425,12 @@ export class EngineRenderer {
     this.storageResources = null;
     this.animStorageResources?.dispose();
     this.animStorageResources = null;
+
+    this.skyController?.dispose();
+    this.skyController = null;
+    this.atmosphereFog?.dispose();
+    this.atmosphereFog = null;
+    this.scene.fogNode = null;
 
     this.iblRenderTarget?.dispose();
     this.iblRenderTarget = null;

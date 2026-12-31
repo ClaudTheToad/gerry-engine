@@ -9,6 +9,7 @@ import {
   createWorkerSoundUploader,
   dispatchNavCommand,
 } from '@gerry-engine/runtime';
+import { resolveLookDev } from '@gerry-engine/runtime/look';
 import { createGameplayHost } from './host';
 import type { GameDefinition, GameManifest, LazyGameLoader } from './types';
 
@@ -88,6 +89,8 @@ function getRpcRequestId(msg: WorkerIncomingMessage): number | undefined {
     case 'PROJECT_WORLD_AABB':
     case 'FLUSH_GPU_WORK':
     case 'SET_VISUAL_DEBUG_MODE':
+    case 'SET_LOOK':
+    case 'GET_LOOK':
       return msg.requestId;
     default:
       return undefined;
@@ -274,6 +277,7 @@ export function hostGameWorker<M extends GameManifest>(
             metrics: core.getMetricsSnapshot(),
             nav: core.getNavSnapshot(),
             ai: core.getAiSnapshot(),
+            look: core.getLook(),
             ...(manifestMeta ? { manifestMeta } : {}),
           });
           break;
@@ -384,10 +388,40 @@ export function hostGameWorker<M extends GameManifest>(
           });
           break;
         case 'SET_GTAO_ENABLED':
+          if (enqueuedGeneration !== sessionGeneration) return;
           if (core) {
             await core.setGtaoEnabled(msg.enabled);
+            if (enqueuedGeneration !== sessionGeneration) return;
+            workerSelf.postMessage({
+              type: 'LOOK_STATE',
+              config: core.getLook(),
+            });
           }
           break;
+        case 'SET_LOOK': {
+          if (enqueuedGeneration !== sessionGeneration) return;
+          if (core) {
+            const config = await core.setLook(msg.patch);
+            if (enqueuedGeneration !== sessionGeneration) return;
+            workerSelf.postMessage({
+              type: 'LOOK_STATE',
+              ...(msg.requestId !== undefined ? { requestId: msg.requestId } : {}),
+              config,
+            });
+          } else if (msg.requestId !== undefined) {
+            postMissingCoreError(workerSelf, msg.requestId);
+          }
+          break;
+        }
+        case 'GET_LOOK': {
+          const config = core ? core.getLook() : resolveLookDev({ preset: 'foundry-breach' });
+          workerSelf.postMessage({
+            type: 'LOOK_STATE',
+            requestId: msg.requestId,
+            config,
+          });
+          break;
+        }
         case 'SET_DYNAMIC_LIGHTS':
           core?.setDynamicLights(msg.lights);
           break;

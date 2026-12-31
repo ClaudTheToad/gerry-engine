@@ -175,6 +175,13 @@ import {
   unpackRuntimeSceneBundle,
 } from './scene-bundle';
 import { loadSimWasmModule } from './wasm-loader';
+import {
+  LOOK_DEV_PRESETS,
+  resolveLookDev,
+  type LookDevConfig,
+  type LookDevPatch,
+  type LookPresetName,
+} from './look';
 
 const SAMPLE_RING_CAPACITY = 512;
 const RECENT_EVENTS_RING_CAPACITY = 512;
@@ -420,6 +427,8 @@ export class EngineRuntimeCore {
   private readonly hudTelemetry: HudTelemetrySnapshot;
   private lastCameraPos: [number, number, number] = [0, 7.5, 30];
   private lastCameraQuat: [number, number, number, number] = [0, 0, 0, 1];
+  private currentLook: LookDevConfig = LOOK_DEV_PRESETS['foundry-breach'];
+  private lastRendererLookRef: LookDevConfig | null = null;
 
   public constructor(options: EngineRuntimeCoreOptions) {
     this.options = options;
@@ -3441,8 +3450,62 @@ export class EngineRuntimeCore {
     this.renderer.setProjectedDecals(decals);
   }
 
-  public setGtaoEnabled(enabled: boolean): Promise<void> {
-    return this.renderer.setGtaoEnabled(enabled);
+  public async setGtaoEnabled(enabled: boolean): Promise<void> {
+    await this.renderer.setGtaoEnabled(enabled);
+    this.currentLook = resolveLookDev(
+      { post: { gtao: { enabled: Boolean(enabled) } } },
+      this.getLook(),
+    );
+    if (this.paused) {
+      this.needsStaticRenderWhilePaused = true;
+      this.ensureLoopScheduled();
+    }
+  }
+
+  public getLook(): LookDevConfig {
+    if (!this.headless) {
+      const rendererAny = this.renderer as unknown as {
+        getLookDev?: () => LookDevConfig;
+      };
+      if (typeof rendererAny?.getLookDev === 'function') {
+        const rendererLook = rendererAny.getLookDev();
+        if (rendererLook !== this.lastRendererLookRef) {
+          this.lastRendererLookRef = rendererLook;
+          this.currentLook = rendererLook;
+        }
+      }
+    }
+    return this.currentLook;
+  }
+
+  public async setLook(patch: LookDevPatch | LookPresetName): Promise<LookDevConfig> {
+    const patchObj: LookDevPatch = typeof patch === 'string' ? { preset: patch } : patch;
+    const next = resolveLookDev(patchObj, this.getLook());
+    this.currentLook = next;
+    if (!this.headless) {
+      const rendererAny = this.renderer as unknown as {
+        applyLookDevAsync?: (p: LookDevPatch) => Promise<LookDevConfig>;
+        applyLookDev?: (p: LookDevPatch) => LookDevConfig;
+      };
+      if (typeof rendererAny?.applyLookDevAsync === 'function') {
+        const applied = await rendererAny.applyLookDevAsync(patchObj);
+        this.lastRendererLookRef = applied;
+        this.currentLook = applied;
+      } else if (typeof rendererAny?.applyLookDev === 'function') {
+        const applied = rendererAny.applyLookDev(patchObj);
+        this.lastRendererLookRef = applied;
+        this.currentLook = applied;
+      }
+      if (this.paused) {
+        this.needsStaticRenderWhilePaused = true;
+        this.ensureLoopScheduled();
+      }
+    }
+    return this.currentLook;
+  }
+
+  public applyLookPreset(preset: LookPresetName): Promise<LookDevConfig> {
+    return this.setLook({ preset });
   }
 
   public readWorldStateHash(): string {

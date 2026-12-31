@@ -9,6 +9,14 @@ import type {
   VisualDebugOptions,
   VisualProofCapabilityResult,
 } from '@gerry-engine/renderer-webgpu';
+import {
+  LOOK_DEV_PRESETS,
+  isLookPresetName,
+  resolveLookDev,
+  type LookDevConfig,
+  type LookDevPatch,
+  type LookPresetName,
+} from './look';
 import type {
   EngineAiSnapshot,
   EngineEntityPoseRecord,
@@ -48,6 +56,7 @@ export interface EngineInspectorSnapshot {
   readonly paused: boolean;
   readonly hudEnabled: boolean;
   readonly debug: EngineInspectorDebugState;
+  readonly look: LookDevConfig;
   readonly metrics: EngineRuntimeMetrics;
   readonly navSnapshot: EngineNavSnapshot;
   readonly aiSnapshot: EngineAiSnapshot;
@@ -79,6 +88,9 @@ export interface EngineInspectorControllerOptions {
   readonly setNavDebug: (config: boolean | NavDebugLayerOptions) => void;
   readonly setCollisionDebug: (enabled: boolean) => void;
   readonly setGtaoEnabled?: (enabled: boolean) => void;
+  readonly setLook?: (patch: LookDevPatch | LookPresetName) => LookDevConfig | void;
+  readonly applyLookPreset?: (preset: LookPresetName) => LookDevConfig | void;
+  readonly getLook?: () => LookDevConfig;
   readonly setBusGain: (busId: number, linearGain: number) => void;
   readonly toggleHud: () => void;
   readonly stepTicks?: (ticks: number) => Promise<StepTicksResult>;
@@ -133,6 +145,7 @@ function serializeSnapshotForBroadcast(snapshot: EngineInspectorSnapshot): Recor
     paused: snapshot.paused,
     hudEnabled: snapshot.hudEnabled,
     debug: snapshot.debug,
+    look: snapshot.look,
     metrics: snapshot.metrics,
     navSnapshot: snapshot.navSnapshot,
     aiSnapshot: snapshot.aiSnapshot,
@@ -154,6 +167,7 @@ export class EngineInspectorController {
   private pollIntervalMs = 0;
   private suppressNotifyDepth = 0;
   private disposed = false;
+  private cachedLook: LookDevConfig = LOOK_DEV_PRESETS['foundry-breach'];
 
   constructor(opts: EngineInspectorControllerOptions) {
     this.opts = opts;
@@ -205,6 +219,7 @@ export class EngineInspectorController {
           ? { overlaysSuppressed: dbg.overlaysSuppressed }
           : {}),
       },
+      look: this.getLook(),
       metrics: this.opts.probe.metrics,
       navSnapshot: this.opts.probe.navSnapshot,
       aiSnapshot: this.opts.probe.aiSnapshot,
@@ -311,7 +326,66 @@ export class EngineInspectorController {
   }
 
   public setGtaoEnabled(enabled: boolean): void {
-    this.runMutatingControl(() => this.opts.setGtaoEnabled?.(enabled));
+    this.runMutatingControl(() => {
+      this.opts.setGtaoEnabled?.(enabled);
+      if (!this.opts.getLook) {
+        this.cachedLook = resolveLookDev(
+          { post: { gtao: { enabled: Boolean(enabled) } } },
+          this.cachedLook,
+        );
+      }
+    });
+  }
+
+  public getLook(): LookDevConfig {
+    if (this.opts.getLook) {
+      this.cachedLook = this.opts.getLook();
+    }
+    return this.cachedLook;
+  }
+
+  public setLook(patch: LookDevPatch | LookPresetName): LookDevConfig {
+    if (this.disposed) {
+      return this.cachedLook;
+    }
+    const patchObj: LookDevPatch = typeof patch === 'string' ? { preset: patch } : patch;
+    let nextLook: LookDevConfig | undefined;
+    this.runMutatingControl(() => {
+      if (this.opts.setLook) {
+        const ret = this.opts.setLook(patchObj);
+        if (ret) nextLook = ret;
+      } else {
+        nextLook = resolveLookDev(patchObj, this.cachedLook);
+      }
+    });
+    this.cachedLook =
+      nextLook ??
+      this.opts.getLook?.() ??
+      resolveLookDev(patchObj, this.cachedLook);
+    return this.cachedLook;
+  }
+
+  public applyLookPreset(preset: LookPresetName): LookDevConfig {
+    if (this.disposed) {
+      return this.cachedLook;
+    }
+    let nextLook: LookDevConfig | undefined;
+    this.runMutatingControl(() => {
+      if (this.opts.applyLookPreset) {
+        const ret = this.opts.applyLookPreset(preset);
+        if (ret) nextLook = ret;
+      } else if (this.opts.setLook) {
+        const ret = this.opts.setLook({ preset });
+        if (ret) nextLook = ret;
+      } else {
+        nextLook = resolveLookDev({ preset }, this.cachedLook);
+      }
+    });
+    this.cachedLook =
+      nextLook ??
+      this.opts.getLook?.() ??
+      resolveLookDev({ preset }, this.cachedLook);
+    return this.cachedLook;
   }
 
   public async requestWorldStateHash(timeoutMs?: number): Promise<string> {
@@ -710,6 +784,49 @@ export class EngineInspectorController {
         case 'SET_GTAO_ENABLED':
           this.setGtaoEnabled(Boolean(msg.enabled));
           break;
+        case 'INSPECTOR_SET_LOOK': {
+          const rawPatch = msg.patch ?? msg.look;
+          if (
+            !rawPatch ||
+            (typeof rawPatch !== 'object' && typeof rawPatch !== 'string')
+          ) {
+            throw new Error(
+              'INSPECTOR_SET_LOOK requires a LookDevPatch object or preset name',
+            );
+          }
+          const config = this.setLook(rawPatch as LookDevPatch | LookPresetName);
+          if (requestId !== undefined) {
+            this.postToChannel({
+              type: 'INSPECTOR_LOOK_STATE',
+              requestId,
+              config,
+            });
+          }
+          break;
+        }
+        case 'INSPECTOR_APPLY_LOOK_PRESET': {
+          if (!isLookPresetName(msg.preset)) {
+            throw new Error(`Invalid Look-Dev preset '${String(msg.preset)}'`);
+          }
+          const config = this.applyLookPreset(msg.preset);
+          if (requestId !== undefined) {
+            this.postToChannel({
+              type: 'INSPECTOR_LOOK_STATE',
+              requestId,
+              config,
+            });
+          }
+          break;
+        }
+        case 'INSPECTOR_GET_LOOK': {
+          const config = this.getLook();
+          this.postToChannel({
+            type: 'INSPECTOR_LOOK_STATE',
+            ...(requestId !== undefined ? { requestId } : {}),
+            config,
+          });
+          break;
+        }
         case 'SET_PAUSED':
           this.setPaused(Boolean(msg.paused));
           break;

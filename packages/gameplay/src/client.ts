@@ -245,6 +245,9 @@ export async function createGame<M extends GameManifest>(
     setPaused: (paused) => handle.setPaused(paused),
     setAutoLockOnCanvasClick: (enabled) => handle.setAutoLockOnCanvasClick(enabled),
     setGtaoEnabled: (enabled) => handle.setGtaoEnabled(enabled),
+    setLook: (patch) => handle.setLook(patch),
+    applyLookPreset: (preset) => handle.applyLookPreset(preset),
+    getLook: () => handle.getLook(),
     setDynamicLights: (lights) => handle.setDynamicLights(lights),
     setProjectedDecals: (decals) => handle.setProjectedDecals(decals),
     triggerDualRumble: (strong, weak, durationMs = 150) =>

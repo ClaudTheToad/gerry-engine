@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { materialRoughness } from 'three/tsl';
 import {
   GLSLNodeBuilder,
   IndirectStorageBufferAttribute,
@@ -31,6 +32,8 @@ import {
   SHADOW_ATLAS_SIZE,
   StaticArchitectureBuilder,
   allocateShadowAtlasRects,
+  applyGeometricSpecularAA,
+  createBranchlessAtmosphereFog,
   createCohortShell,
   createDefaultStressArenaSpecs,
   createDualTierStorageResources,
@@ -747,10 +750,26 @@ describe('Gerry Engine v0.4.0 Wave 1 Renderer Upgrades', () => {
         });
       };
 
-      const compilePbrShader = (withEmissive: boolean): string => {
+      const compilePbrShader = (withEmissive: boolean, withV060 = false): string => {
         const clustered = new ClusteredLightingSystem(false, 'competitive-120hz', 0.1, 120, true);
         const scene = new THREE.Scene();
         scene.add(clustered.lightMarker);
+
+        const fogHandle = withV060
+          ? createBranchlessAtmosphereFog({
+              mode: 'height',
+              color: '#0d1926',
+              inscatterColor: '#f59e0b',
+              density: 0.015,
+              baseHeight: 0,
+              heightFalloff: 0.12,
+              inscatterPower: 6,
+              maxOpacity: 0.9,
+            })
+          : null;
+        if (fogHandle) {
+          scene.fogNode = fogHandle.node;
+        }
 
         const sun = new THREE.DirectionalLight(0xfff7ed, 2.8);
         sun.position.set(45, 78, 43);
@@ -787,6 +806,9 @@ describe('Gerry Engine v0.4.0 Wave 1 Renderer Upgrades', () => {
           mat.emissiveMap = emissiveMap;
         }
         clustered.applyDecalsToNodeMaterial(mat);
+        if (withV060) {
+          mat.roughnessNode = applyGeometricSpecularAA(materialRoughness);
+        }
 
         const mesh = new THREE.Mesh(geom, mat);
         mesh.receiveShadow = true;
@@ -803,6 +825,7 @@ describe('Gerry Engine v0.4.0 Wave 1 Renderer Upgrades', () => {
           material: THREE.Material;
           camera: THREE.Camera;
           lightsNode: LightsNode;
+          fogNode: unknown;
           context: Record<string, unknown>;
           build: () => void;
           fragmentShader: string;
@@ -811,6 +834,7 @@ describe('Gerry Engine v0.4.0 Wave 1 Renderer Upgrades', () => {
         builder.material = mat;
         builder.camera = camera;
         builder.lightsNode = new LightsNode().setLights([clustered.lightMarker, sun]);
+        builder.fogNode = scene.fogNode ?? null;
         builder.context.material = mat;
 
         expect(() => builder.build()).not.toThrow();
@@ -823,6 +847,7 @@ describe('Gerry Engine v0.4.0 Wave 1 Renderer Upgrades', () => {
         expect(frag).toMatch(/vec4\s+\w+\s*\[\s*4\s*\]\s*;/);
 
         csm.dispose();
+        fogHandle?.dispose();
         mat.dispose();
         map.dispose();
         roughnessMap.dispose();
@@ -841,6 +866,17 @@ describe('Gerry Engine v0.4.0 Wave 1 Renderer Upgrades', () => {
       const emissiveFrag = compilePbrShader(true);
       const emissiveActiveSamplers = countActiveFragmentSamplers(emissiveFrag);
       expect(emissiveActiveSamplers.length).toBeLessThan(16);
+
+      // v0.6.0: branchless height fog + Specular AA add 0 extra WebGL 2 fragment samplers!
+      const v060BaseFrag = compilePbrShader(false, true);
+      const v060BaseSamplers = countActiveFragmentSamplers(v060BaseFrag);
+      expect(v060BaseSamplers.length).toBeLessThanOrEqual(14);
+      expect(v060BaseSamplers.length).toBe(baseActiveSamplers.length);
+
+      const v060EmissiveFrag = compilePbrShader(true, true);
+      const v060EmissiveSamplers = countActiveFragmentSamplers(v060EmissiveFrag);
+      expect(v060EmissiveSamplers.length).toBeLessThan(16);
+      expect(v060EmissiveSamplers.length).toBe(emissiveActiveSamplers.length);
 
       // WebGL 2 high-60hz caps default CSM cascades to 2 (<= 15 samplers with emissiveMap), while WebGPU keeps 3
       const glHighEng = new EngineRenderer({

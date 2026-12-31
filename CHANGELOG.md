@@ -5,6 +5,22 @@ All notable changes to **Gerry Engine** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — v0.6 Look-Dev & Surface Quality
+
+### Added
+- **Unified Look-Dev, Procedural Atmosphere & Post Grading (`@gerry-engine/renderer-webgpu`, `@gerry-engine/runtime/look`, `@gerry-engine/gameplay`, `@gerry-engine/mcp`)**:
+  - Added canonical `LookPresetName` (`LOOK_PRESET_NAMES`: `foundry-breach`, `golden-hour`, `alpine-daylight`, `overcast-noir`, `neon-cyber`, `studio-clean`), `LOOK_DEV_PRESETS`, `resolveLookDev()`, `clampSunElevationDeg()` (`[-5, 85]` deg zenith-safe clamp), `normalizeLookColorHex()`, `serializeLookDevToGSceneEnvironment()`, and zero-Three/zero-DOM subpath exports `@gerry-engine/renderer-webgpu/look` and `@gerry-engine/runtime/look`.
+  - Added `tsl-atmosphere.ts` (`SkyAtmosphereController` with PMREM sky IBL baking + `createBranchlessAtmosphereFog` supporting `none | linear | exp2 | height` with directional inscattering), extended `EnginePostPipeline` (`agx | aces | neutral` tone mapping, `whiteBalance`, `smoothWidth` Bloom, Lift/Gamma/Gain + 3D LUT `grade`, live GTAO uniform updates), and wired `EngineRenderer.applyLookDev()` / `applyLookDevAsync()` (zero shader recompiles or PMREM re-bakes on non-sky live updates).
+  - Added `g.scene.setLook()`, `g.scene.applyLookPreset()`, and `g.scene.getLook()`, `GameHandle` & `HeadlessGameSession` Look-Dev methods, Worker `SET_LOOK` / `INSPECTOR_SET_LOOK` / `INSPECTOR_APPLY_LOOK_PRESET` IPC, v0.6 `gerry-scene.v1.schema.json` environment properties, and `@gerry-engine/mcp` `gerry_live_control` (`set_look`, `apply_preset`) + `gerry_live_inspect` `look` telemetry & App UI readout.
+- **Zero-Sampler Surface Quality & Specular AA (`@gerry-engine/renderer-webgpu`, `tools/asset-cooker`, `@gerry-engine/cli`)**:
+  - Added `tsl-surface-quality.ts`: Kaplanyan/Vlachos screen-space geometric Specular AA (`applyGeometricSpecularAA`, `0` samplers across WebGPU, WebGL 2, and mobile), Desktop-WebGPU-gated Mikkelsen 3-tap simplex hex anti-tiling (`sampleHexTiledTexture`, `sampleHexTiledNormalTexture`, falling back cleanly on WebGL 2 and `mobile-balanced`), and zero-extra-SSBO VAT per-instance `variation` / `fx` shading (`applyAnimVariationAndFxToMaterial`).
+  - Added `6` deterministic zero-fetch `PROCEDURAL_MATERIAL_PRESETS` (`concrete`, `wet-asphalt`, `brushed-metal`, `industrial-grate`, `painted-steel`, `matte-ceramic`) via `materialPreset`, `antiTiling`, and `specularAa` on `ShapeMaterialSpec`, `SceneStaticChunkSpec` / `materialOverrides`, and `SceneVatArchetypeSpec`.
+  - Added `--specular-aa` to `gerry cook mesh` / `tools/asset-cooker` (`--cook-mesh --specular-aa`) stamping `extras.gerrySpecularAa: true` and enforcing a `0.08` minimum `roughnessFactor` floor on normal-mapped PBR materials with verified `packages/cli/cooker` SHA-256 parity.
+- **Starter Template, Look-Dev Showcase & Docs (`create-gerry-game`, `examples/lookdev-showcase/`, `README.md`, `docs/DEPLOYMENT.md`)**:
+  - Upgraded `create-gerry-game` 3D starter (`golden-hour` Look-Dev, procedural PBR shapes, and `assets/level.gscene.json`, keeping Mode A eager entry `< 10 KB`) and 2D starter (`studio-clean`).
+  - Added standalone [`examples/lookdev-showcase/`](./examples/lookdev-showcase/) (`src/game.ts` under 30 lines, all 6 `LOOK_PRESET_NAMES`, procedural PBR props, and live `setLook()`).
+  - Updated `README.md` and `docs/DEPLOYMENT.md` covering Mode A (`COOP`/`COEP`, strict CSP, `<= 160 KiB` bundle check), Mode B fallback, and the Inspector `?inspector=1` / `?noBoot=1&companion=1` workflow.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added

@@ -108,6 +108,17 @@ export const LiveSessionInputSchema = z.object({
   workspace: z.string().optional(),
 });
 
+export const LOOK_PRESET_NAMES = [
+  'foundry-breach',
+  'golden-hour',
+  'alpine-daylight',
+  'overcast-noir',
+  'neon-cyber',
+  'studio-clean',
+] as const;
+
+export type LookPresetName = (typeof LOOK_PRESET_NAMES)[number];
+
 export const LiveControlInputSchema = z.object({
   op: z
     .enum([
@@ -124,6 +135,8 @@ export const LiveControlInputSchema = z.object({
       'toggle_hud',
       'rpc_send',
       'rpc_call',
+      'set_look',
+      'apply_preset',
     ])
     .describe('Live control op'),
   sessionId: z.string().optional(),
@@ -138,6 +151,8 @@ export const LiveControlInputSchema = z.object({
   gain: z.number().optional(),
   name: z.string().optional(),
   payload: z.unknown().optional(),
+  preset: z.enum(LOOK_PRESET_NAMES).optional(),
+  look: z.record(z.string(), z.unknown()).optional(),
 });
 
 export const LiveInspectInputSchema = z.object({

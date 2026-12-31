@@ -1,9 +1,19 @@
 import * as THREE from 'three';
 import { MeshStandardNodeMaterial } from 'three/webgpu';
-import { float, texture } from 'three/tsl';
+import { float, materialColor, materialRoughness, normalMap, texture, uv, vec2, vec3, vec4 } from 'three/tsl';
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import type { ClusteredLightingSystem } from './clustered-lighting.js';
-import type { QualityPreset } from './types.js';
+import { createProceduralMaterialPreset } from './procedural-pbr-assets.js';
+import {
+  applyGeometricSpecularAA,
+  sampleHexTiledNormalTexture,
+  sampleHexTiledTexture,
+} from './tsl-surface-quality.js';
+import type {
+  AntiTilingMode,
+  ProceduralMaterialPresetName,
+  QualityPreset,
+} from './types.js';
 
 export const STATIC_WORLD_MAX_DRAWS_PER_CHUNK = 12 as const;
 export const STATIC_WORLD_MOBILE_MAX_TEXTURE_TAPS = 3 as const;
@@ -31,11 +41,29 @@ export interface ChunkMaterialOverrideSpec {
   readonly polygonOffsetUnits?: number;
   readonly toneMapped?: boolean;
   readonly opacity?: number;
+  readonly specularAa?: boolean;
+  readonly antiTiling?: AntiTilingMode;
+  readonly materialPreset?: ProceduralMaterialPresetName;
+}
+
+export interface StandardUvPbrMaterialOptions {
+  readonly isWebGPU?: boolean;
+  readonly specularAa?: boolean;
+  readonly specularAaVariance?: number;
+  readonly antiTiling?: AntiTilingMode;
+  readonly materialPreset?: ProceduralMaterialPresetName;
+  readonly hexScale?: number;
+  readonly hexRotStrength?: number;
 }
 
 export interface StaticWorldChunkOptions {
   readonly chunkId?: string;
   readonly quality?: QualityPreset;
+  readonly isWebGPU?: boolean;
+  readonly specularAa?: boolean;
+  readonly specularAaVariance?: number;
+  readonly antiTiling?: AntiTilingMode;
+  readonly materialPreset?: ProceduralMaterialPresetName;
   readonly maxDrawsPerChunk?: number;
   readonly clusteredLighting?: ClusteredLightingSystem | null;
   readonly castShadow?: boolean;
@@ -213,17 +241,46 @@ function normalizeGeometryForBatch(
   return out;
 }
 
-function buildStandardUvPbrNodeMaterial(
+export function buildStandardUvPbrNodeMaterial(
   srcMat: THREE.Material,
   quality: QualityPreset,
   clusteredLighting?: ClusteredLightingSystem | null,
+  options?: StandardUvPbrMaterialOptions,
 ): { material: MeshStandardNodeMaterial; tapsPerFragment: number } {
   const std = srcMat as THREE.MeshStandardMaterial;
+  const materialPreset =
+    options?.materialPreset ??
+    (std.userData?.materialPreset as ProceduralMaterialPresetName | undefined);
+  const ownedPresetSet =
+    materialPreset && !std.map && !std.normalMap && !std.roughnessMap
+      ? createProceduralMaterialPreset(materialPreset)
+      : null;
+
+  const albedoTex = std.map ?? ownedPresetSet?.albedoMap ?? null;
+  const normalTex = std.normalMap ?? ownedPresetSet?.normalMap ?? null;
+  const roughTex = std.roughnessMap ?? ownedPresetSet?.ormMap ?? null;
+  const metalTex =
+    std.metalnessMap ?? (ownedPresetSet ? ownedPresetSet.ormMap : null);
+  const aoTex = std.aoMap ?? (ownedPresetSet ? ownedPresetSet.ormMap : null);
+
+  const roughValue =
+    ownedPresetSet && !std.roughnessMap
+      ? 1.0
+      : typeof std.roughness === 'number'
+        ? std.roughness
+        : 0.65;
+  const metalValue =
+    ownedPresetSet && !std.metalnessMap
+      ? 1.0
+      : typeof std.metalness === 'number'
+        ? std.metalness
+        : 0.05;
+
   const mat = new MeshStandardNodeMaterial({
-    name: std.name || 'StaticWorldUvPBR',
+    name: std.name || (materialPreset ? `StaticWorldPreset_${materialPreset}` : 'StaticWorldUvPBR'),
     color: std.color?.isColor ? std.color.clone() : new THREE.Color(0xd8dee9),
-    roughness: typeof std.roughness === 'number' ? std.roughness : 0.65,
-    metalness: typeof std.metalness === 'number' ? std.metalness : 0.05,
+    roughness: roughValue,
+    metalness: metalValue,
     emissive: std.emissive?.isColor ? std.emissive.clone() : new THREE.Color(0x000000),
     emissiveIntensity: typeof std.emissiveIntensity === 'number' ? std.emissiveIntensity : 0,
     side: std.side ?? THREE.FrontSide,
@@ -232,58 +289,157 @@ function buildStandardUvPbrNodeMaterial(
     opacity: typeof std.opacity === 'number' ? std.opacity : 1,
   });
 
+  if (ownedPresetSet) {
+    mat.addEventListener('dispose', () => {
+      ownedPresetSet.dispose();
+    });
+  }
+
+  const isWebGPU = Boolean(options?.isWebGPU);
+  const antiTiling =
+    options?.antiTiling ??
+    (std.userData?.antiTiling as AntiTilingMode | undefined) ??
+    'none';
+  const useHexTiling =
+    isWebGPU && quality !== 'mobile-balanced' && antiTiling === 'hex';
+  const hexScale = options?.hexScale ?? 1.0;
+  const hexRotStrength = options?.hexRotStrength ?? 1.0;
+
   // Strict standard UV PBR: <= 3 texture taps per fragment on mobile (albedo, normal, ORM/roughness)
-  // replacing 9-tap triplanar architectural sampling.
+  // replacing 9-tap triplanar architectural sampling. Hex-tiling is gated strictly on Desktop WebGPU.
   let taps = 0;
   const maxTaps =
     quality === 'mobile-balanced' ? STATIC_WORLD_MOBILE_MAX_TEXTURE_TAPS : 5;
+  const mapTapWeight = useHexTiling ? 3 : 1;
 
-  if (std.map && taps < maxTaps) {
-    mat.map = std.map;
-    taps += 1;
+  if (albedoTex && taps < maxTaps) {
+    if (useHexTiling) {
+      const hexAlbedo = sampleHexTiledTexture(
+        albedoTex,
+        uv(),
+        hexScale,
+        hexRotStrength,
+        { isWebGPU: true },
+      );
+      mat.colorNode = vec4(
+        vec3(materialColor).mul(hexAlbedo.rgb),
+        hexAlbedo.a,
+      ) as unknown as typeof mat.colorNode;
+    } else {
+      mat.map = albedoTex;
+    }
+    taps += mapTapWeight;
   }
 
   const sharedOrmTex =
-    std.roughnessMap && std.metalnessMap && std.roughnessMap === std.metalnessMap
-      ? std.roughnessMap
-      : null;
+    roughTex && metalTex && roughTex === metalTex ? roughTex : null;
 
-  if (sharedOrmTex && taps < maxTaps) {
-    const ormNode = texture(sharedOrmTex);
-    mat.roughnessNode = ormNode.g.mul(float(std.roughness ?? 1.0));
-    mat.metalnessNode = ormNode.b.mul(float(std.metalness ?? 1.0));
-    if (std.aoMap === sharedOrmTex) {
+  if (sharedOrmTex && taps < (useHexTiling ? Number.MAX_SAFE_INTEGER : maxTaps)) {
+    const ormNode = useHexTiling
+      ? sampleHexTiledTexture(sharedOrmTex, uv(), hexScale, hexRotStrength, {
+          isWebGPU: true,
+        })
+      : texture(sharedOrmTex);
+    mat.roughnessNode = ormNode.g.mul(float(roughValue));
+    mat.metalnessNode = ormNode.b.mul(float(metalValue));
+    if (aoTex === sharedOrmTex) {
       mat.aoNode = ormNode.r;
     }
-    taps += 1; // Single ORM texture tap yields Occlusion + Roughness + Metalness
+    taps += mapTapWeight; // Single ORM texture sampler yields Occlusion + Roughness + Metalness
   } else {
-    if (std.roughnessMap && taps < maxTaps) {
-      mat.roughnessMap = std.roughnessMap;
-      taps += 1;
+    if (roughTex && taps < (useHexTiling ? Number.MAX_SAFE_INTEGER : maxTaps)) {
+      if (useHexTiling) {
+        const roughHex = sampleHexTiledTexture(
+          roughTex,
+          uv(),
+          hexScale,
+          hexRotStrength,
+          { isWebGPU: true },
+        );
+        mat.roughnessNode = roughHex.g.mul(float(roughValue));
+      } else {
+        mat.roughnessMap = roughTex;
+      }
+      taps += mapTapWeight;
     }
-    if (std.metalnessMap && std.metalnessMap !== std.roughnessMap && taps < maxTaps) {
-      mat.metalnessMap = std.metalnessMap;
-      taps += 1;
+    if (
+      metalTex &&
+      metalTex !== roughTex &&
+      taps < (useHexTiling ? Number.MAX_SAFE_INTEGER : maxTaps)
+    ) {
+      if (useHexTiling) {
+        const metalHex = sampleHexTiledTexture(
+          metalTex,
+          uv(),
+          hexScale,
+          hexRotStrength,
+          { isWebGPU: true },
+        );
+        mat.metalnessNode = metalHex.b.mul(float(metalValue));
+      } else {
+        mat.metalnessMap = metalTex;
+      }
+      taps += mapTapWeight;
     }
-    if (std.aoMap && std.aoMap !== std.roughnessMap && taps < maxTaps) {
-      mat.aoMap = std.aoMap;
-      taps += 1;
+    if (
+      aoTex &&
+      aoTex !== roughTex &&
+      taps < (useHexTiling ? Number.MAX_SAFE_INTEGER : maxTaps)
+    ) {
+      if (useHexTiling) {
+        const aoHex = sampleHexTiledTexture(
+          aoTex,
+          uv(),
+          hexScale,
+          hexRotStrength,
+          { isWebGPU: true },
+        );
+        mat.aoNode = aoHex.r;
+      } else {
+        mat.aoMap = aoTex;
+      }
+      taps += mapTapWeight;
     }
   }
 
-  if (std.normalMap && taps < maxTaps) {
-    mat.normalMap = std.normalMap;
-    mat.normalScale.copy(std.normalScale ?? new THREE.Vector2(1, 1));
-    taps += 1;
+  if (normalTex && taps < (useHexTiling ? Number.MAX_SAFE_INTEGER : maxTaps)) {
+    const nScale = std.normalScale ?? new THREE.Vector2(1, 1);
+    if (useHexTiling) {
+      const hexNorm01 = sampleHexTiledNormalTexture(
+        normalTex,
+        uv(),
+        hexScale,
+        hexRotStrength,
+        { isWebGPU: true },
+      );
+      mat.normalNode = normalMap(
+        hexNorm01,
+        vec2(nScale.x, nScale.y),
+      ) as unknown as typeof mat.normalNode;
+    } else {
+      mat.normalMap = normalTex;
+      mat.normalScale.copy(nScale);
+    }
+    taps += mapTapWeight;
   }
 
-  if (std.emissiveMap && taps < maxTaps) {
+  if (std.emissiveMap && taps < (useHexTiling ? Number.MAX_SAFE_INTEGER : maxTaps)) {
     mat.emissiveMap = std.emissiveMap;
     taps += 1;
   }
 
   if (clusteredLighting) {
     clusteredLighting.applyDecalsToNodeMaterial(mat);
+  }
+
+  const specularAaEnabled =
+    options?.specularAa !== false && std.userData?.specularAa !== false;
+  if (specularAaEnabled) {
+    // Specular AA uses pure ALU (0 texture taps), preserving mobile <= 3 texture tap budget.
+    mat.roughnessNode = applyGeometricSpecularAA(
+      mat.roughnessNode ?? materialRoughness,
+      options?.specularAaVariance,
+    ) as unknown as typeof mat.roughnessNode;
   }
 
   return { material: mat, tapsPerFragment: taps };
@@ -362,6 +518,7 @@ interface ChunkMixerRecord {
 export class StaticWorldChunkBuilder {
   private readonly quality: QualityPreset;
   private readonly clusteredLighting: ClusteredLightingSystem | null;
+  private readonly isWebGPU: boolean;
   private readonly chunks = new Map<string, StaticWorldChunkHandle>();
   private readonly dynamicNodesByName = new Map<string, DynamicNodeRecord>();
   private readonly chunkMixers = new Map<string, ChunkMixerRecord>();
@@ -374,9 +531,11 @@ export class StaticWorldChunkBuilder {
   constructor(
     quality: QualityPreset = 'competitive-120hz',
     clusteredLighting: ClusteredLightingSystem | null = null,
+    isWebGPU = false,
   ) {
     this.quality = quality;
     this.clusteredLighting = clusteredLighting;
+    this.isWebGPU = isWebGPU;
   }
 
   public get chunkCount(): number {
@@ -529,6 +688,13 @@ export class StaticWorldChunkBuilder {
       options?.clusteredLighting !== undefined
         ? options.clusteredLighting
         : this.clusteredLighting;
+    const matBuildOptions: StandardUvPbrMaterialOptions = {
+      isWebGPU: options?.isWebGPU ?? this.isWebGPU,
+      specularAa: options?.specularAa,
+      specularAaVariance: options?.specularAaVariance,
+      antiTiling: options?.antiTiling,
+      materialPreset: options?.materialPreset,
+    };
     const castShadow = options?.castShadow ?? true;
     const receiveShadow = options?.receiveShadow ?? true;
 
@@ -582,6 +748,7 @@ export class StaticWorldChunkBuilder {
         bucket.sourceMaterial,
         quality,
         clustered,
+        matBuildOptions,
       );
       if (tapsPerFragment > maxTextureTaps) maxTextureTaps = tapsPerFragment;
 
@@ -620,7 +787,12 @@ export class StaticWorldChunkBuilder {
       const convertDynMat = (srcMat: THREE.Material): MeshStandardNodeMaterial => {
         let converted = convertedDynMats.get(srcMat);
         if (!converted) {
-          const built = buildStandardUvPbrNodeMaterial(srcMat, quality, clustered);
+          const built = buildStandardUvPbrNodeMaterial(
+            srcMat,
+            quality,
+            clustered,
+            matBuildOptions,
+          );
           converted = built.material;
           if (built.tapsPerFragment > maxTextureTaps) {
             maxTextureTaps = built.tapsPerFragment;

@@ -159,3 +159,13 @@ export type {
   EngineInspectorSnapshot,
   EngineInspectorSubscribeOptions,
 } from './inspector';
+
+export type {
+  LookColorInput,
+  LookDevConfig,
+  LookDevPatch,
+  LookFogMode,
+  LookPresetName,
+  LookToneMapping,
+  LookVec3,
+} from './look';

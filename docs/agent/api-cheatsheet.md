@@ -4,21 +4,24 @@ Generated mechanically from `packages/gameplay/src/types.ts` and `packages/cli/s
 
 ## Package Entrypoints & Exports
 
-- `@gerry-engine/gameplay`: `AI_NO_TILED_GOAL`, `AI_TUNE_FLAG_BT_TREE`, `AI_TUNE_FLAG_NAV_SLOT`, `AI_TUNE_FLAG_ORCA_HORIZON`, `AI_TUNE_FLAG_PERSONALITY`, `AI_TUNE_FLAG_ROLE`, `AI_TUNE_FLAG_TILED_GOAL`, `AiBrainKind`, `AiBudgetWord`, `AiDefField`, `AiInfluenceLayer`, `AiQualityTier`, `AiRelation`, `AiRoleCode`, `AiTacticalQueryKind`, `GerrySdkError`, `NONE_ENTITY`, `cmd`, `createGame`, `defineBehavior`, `defineGame`, `packAiAgentExtWord`, `packAiAgentWord`, `resolveStrictMode`, `shapes`, `suggestClosestKey`
+- `@gerry-engine/gameplay`: `AI_NO_TILED_GOAL`, `AI_TUNE_FLAG_BT_TREE`, `AI_TUNE_FLAG_NAV_SLOT`, `AI_TUNE_FLAG_ORCA_HORIZON`, `AI_TUNE_FLAG_PERSONALITY`, `AI_TUNE_FLAG_ROLE`, `AI_TUNE_FLAG_TILED_GOAL`, `AiBrainKind`, `AiBudgetWord`, `AiDefField`, `AiInfluenceLayer`, `AiQualityTier`, `AiRelation`, `AiRoleCode`, `AiTacticalQueryKind`, `GerrySdkError`, `LOOK_PRESET_NAMES`, `NONE_ENTITY`, `cmd`, `createGame`, `defineBehavior`, `defineGame`, `packAiAgentExtWord`, `packAiAgentWord`, `resolveStrictMode`, `shapes`, `suggestClosestKey`
 - `@gerry-engine/gameplay/worker`: `hostGameWorker`
 - `@gerry-engine/gameplay/headless`: `GerrySdkError`, `RecordingAudioTransport`, `createHeadlessGame`, `createReplayTrace`, `createSpatialOracle`, `normalizeReplayTrace`, `verifyDeterminism`
-- `@gerry-engine/runtime/{flags,bootstrap,inspector}`, `@gerry-engine/audio-host/{uploader,gate,worklet-entry}`
+- `@gerry-engine/runtime/{flags,bootstrap,inspector,look}`, `@gerry-engine/renderer-webgpu/look`, `@gerry-engine/audio-host/{uploader,gate,worklet-entry}`
 
 ## Manifest & Scene Descriptor Fields
 
 - `GameManifest`: actions?, budget?, commands?, shapes?, sounds?, ui?, world?
 - `WorldOptions`: ai?, anim?, animChunkBase?, animCohortCount?, animCohortFirst?, bodyCapacity?, builtinPlayer?, difficulty?, dim?, gravity?, hierarchy?, lightCapacity?, nav?, preset2d?, quality?, seed?, stressDemo?, tiledNav?
 - `ShapeSpec`: ai?, allowVisualScaleMismatch?, animated?, ccd?, cohortBucket?, collisionGroups?, density?, dims, friction?, kind, kinematic?, lockRot?, lockTransY?, material?, materialId?, mesh?, meshId?, physMaterial?, restitution?, sensor?
+- `ShapeMaterialSpec`: albedoMapUrl?, antiTiling?, castShadow?, color?, emissive?, emissiveIntensity?, emissiveMapUrl?, materialPreset?, metalness?, normalMapUrl?, normalScale?, ormMapUrl?, receiveShadow?, roughness?, specularAa?, unlit? (`materialPreset`, `antiTiling`, `specularAa`)
 - `BodyDesc`: allowVisualScaleMismatch?, angularDamping?, ccd?, collisionEvents?, collisionGroups?, gravityScale?, kinematic?, linearDamping?, lockRot?, lockTransY?, qw?, qx?, qy?, qz?, renderable?, scale?, sensor?, shape, sleeping?, tags?, vx?, vy?, vz?, x, y, z *(note: `scale` is visual-only; does NOT scale collider `dims`)*
 - `BodyConfigOptions`: angularDamping?, ccd?, collisionGroups?, dynamic?, gravityScale?, kinematic?, linearDamping?, lockRot?, lockTransY?, sensor?, wake?
 - `CreateGameOptions`: aiQuality?, autoLockOnCanvasClick?, canvas, dim?, enableIndirectCulling?, game, indirectCullingMinInstances?, inspector?, manifest?, navDebugLayer?, navDebugSlot?, onAnimMarker?, onDiagnostic?, onRuntimeError?, onUiEvent?, onUiState?, probe?, quality?, sceneBundleBytes?, sceneGcolBytes?, sceneUrl?, seed?, skipDefaultStaticArchitectureMesh?, strict?, tour?, uiMount?, wasmBaseUrl?, worker?
 - `HeadlessGameOptions`: aiQuality?, audioDsp?, checkpointIntervalTicks?, deterministicWasm?, dim?, game, manifest?, onAnimMarker?, onDiagnostic?, onRuntimeError?, onUiEvent?, onUiState?, quality?, recordAudioPcm?, recordTrace?, rootDir?, sceneBundleBytes?, sceneData?, sceneGcolBytes?, scenePath?, sceneUrl?, seed?, strict?, wasmBytes?, wasmDir?
 - `GerrySceneV1`: ai, assets?, audio, cameras, collision, decals?, dim?, entities?, environment?, gcol?, lights?, nav, prefabs?, schema, staticChunks?
+- `SceneEnvironmentSpec`: ambient, applyBackground?, backgroundColor?, envIntensity?, fog?, hemisphere?, ibl?, iblUrl?, post?, preset?, sky?, sun? (`LookPresetName`: `foundry-breach | golden-hour | alpine-daylight | overcast-noir | neon-cyber | studio-clean`)
+- `SceneStaticChunkSpec`: animations?, antiTiling?, castShadow?, dynamicNodes?, dynamicPrefixes?, excludeNodes?, excludePrefixes?, id?, lodUrls?, materialOverrides?, materialPreset?, receiveShadow?, specularAa?, url
 
 ## `GameContext` (`setup(g)` & `g.behavior(name, { start, update, fixedUpdate, stop })`)
 
@@ -67,7 +70,8 @@ scene.setLights(lights: SceneDynamicLightSpec[]): void; scene.setDecals(decals: 
 scene.setNodePose(name: string, x: number, y: number, z: number, qx?: number, qy?: number, qz?: number, qw?: number, scale?: number): boolean
 scene.setNodeOffset(name: string, dx: number, dy: number, dz: number, qx?: number, qy?: number, qz?: number, qw?: number, scale?: number): boolean
 scene.entity(id: string): Entity | undefined; scene.entitiesByTag(tagOrName: string | number): Entity[]
-commands.on(name: K, handler: (payload: CommandPayloadOf<CommandMapOf...): () => void
+scene.setLook(patch: LookDevPatch): void; scene.applyLookPreset(preset: LookPresetName): void
+scene.getLook(): LookDevConfig; commands.on(name: K, handler: (payload: CommandPayloadOf<CommandMapOf...): () => void
 commands.on(name: string, handler: (payload: TPayload) => TResult | Promis...): () => void
 ui.emit(kind: number | string, payload?: unknown): void; ui.state[slotName]
 ```
@@ -101,8 +105,9 @@ requestAiSnapshot(timeoutMs?: number): Promise<EngineAiSnapshot>
 readWorldStateHash(timeoutMs?: number): string | Promise<string>; resumeAudio(): Promise<void>; toggleHud(): void
 setNavDebug(config: boolean | NavDebugLayerOptions): void; setDebugDraw(enabled: boolean, categoryMask?: number): void
 setPaused(paused: boolean): void; setAutoLockOnCanvasClick(enabled: boolean): void
-setGtaoEnabled(enabled: boolean): void; setDynamicLights(lights: DynamicLightDesc[]): void
-setProjectedDecals(decals: ProjectedDecalDesc[]): void
+setGtaoEnabled(enabled: boolean): void; setLook(patch: LookDevPatch | LookPresetName): LookDevConfig
+applyLookPreset(preset: LookPresetName): LookDevConfig; getLook(): LookDevConfig
+setDynamicLights(lights: DynamicLightDesc[]): void; setProjectedDecals(decals: ProjectedDecalDesc[]): void
 triggerDualRumble(strong: number, weak: number, durationMs?: number): Promise<boolean>
 setDualSenseTriggers(cfg: DualSenseTriggerConfig): Promise<boolean>; dispose(): Promise<void>
 // HeadlessGameSession (@gerry-engine/gameplay/headless)
@@ -110,7 +115,9 @@ setInput(frame: HeadlessInputFrame): void; send(name: K, ...args: CommandSendArg
 call(name: K, ...args: CommandCallArgs<CommandPayloadOf<Comman...): Promise<CommandResultOf<CommandMapOf<M>[K]>>
 step(ticks?: number, dtSeconds?: number): void; runTrace(trace: GerryReplayTraceV1): Promise<GerryReplayTraceV1>
 exportTrace(): GerryReplayTraceV1; stateHash(): string; snapshot(): HeadlessSnapshot
-audioProof(opts?: AudioProofOptions): AudioProofReport; oracle(): SpatialOracle; dispose(): Promise<void>
+audioProof(opts?: AudioProofOptions): AudioProofReport; oracle(): SpatialOracle
+setLook(patch: LookDevPatch | LookPresetName): LookDevConfig; applyLookPreset(preset: LookPresetName): LookDevConfig
+getLook(): LookDevConfig; dispose(): Promise<void>
 // SpatialOracle (session.oracle())
 checkSpawns(opts?: CheckSpawnsOptions): SpatialOracleFinding[]
 checkNavConnectivity(pairs: ReadonlyArray< | [number, number, numbe...): SpatialOracleFinding[]

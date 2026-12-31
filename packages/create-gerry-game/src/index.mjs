@@ -238,6 +238,7 @@ export default defineGame(
   {
     world: {
       dim: 2,
+      seed: 1,
       gravity: [0, -9.81, 0],
       builtinPlayer: false,
     },
@@ -248,8 +249,12 @@ export default defineGame(
       spawn: { keys: ['KeyG'] },
     },
     shapes: {
-      player: shapes.box(0.4, 0.6, 0.4),
-      crate: shapes.box(0.45, 0.45, 0.45),
+      player: shapes.box(0.4, 0.6, 0.4, {
+        material: { materialPreset: 'painted-steel', specularAa: true },
+      }),
+      crate: shapes.box(0.45, 0.45, 0.45, {
+        material: { materialPreset: 'concrete', specularAa: true },
+      }),
     },
   },
   (g) => {
@@ -262,6 +267,7 @@ export default defineGame(
 
     g.behavior('init', {
       start() {
+        g.scene.applyLookPreset('studio-clean');
         // Position the camera facing the 2D XY playfield from +Z (orthographic-style framing)
         g.camera.useBuiltinFps(false);
         g.camera.set(0, 3, 18, 0, 0, 0, 1);
@@ -375,6 +381,7 @@ export function scaffoldProject(options = {}) {
     ENGINE_VERSION: manifest.engine,
     MODE: mode,
     SIM_DIM: mode === '2d' ? 2 : 3,
+    LOOK_PRESET: mode === '2d' ? 'studio-clean' : 'golden-hour',
     PM: pm,
     PM_RUN: pmMeta.run,
     PM_EXEC: pmMeta.exec,

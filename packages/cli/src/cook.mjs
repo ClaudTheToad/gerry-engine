@@ -105,7 +105,7 @@ const COOKER_ALLOWED_FLAGS = {
   },
   mesh: {
     value: new Set(['--lods', '--root']),
-    bool: new Set(['--check']),
+    bool: new Set(['--check', '--specular-aa']),
   },
   ktx2: {
     value: new Set(['--mode', '--colorspace', '--root']),
@@ -686,7 +686,7 @@ export async function runCookCommand(argv, options = {}) {
   gerry cook bundle <path/to/scene.gscene.json> [--out <out.gscnb>] [--root <dir>] [--manifest <path>] [--check] [--strict] [--timing] [--json]
   gerry cook collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--check] [--root <dir>] [--timing] [--json]
   gerry cook vat <in.glb> <outDir>/<name> --clips <spec> [options] [--timing] [--json]
-  gerry cook mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--check] [--root <dir>] [--timing] [--json]
+  gerry cook mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--specular-aa] [--check] [--root <dir>] [--timing] [--json]
   gerry cook ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s] [--colorspace srgb|linear] [--normal-map] [--root <dir>] [--timing] [--json]
   gerry cook gltf <in.glb> <out.glb> [--root <dir>] [--timing] [--json]
   gerry cook self-test [--timing] [--json]`);

@@ -4,12 +4,17 @@ import {
   type PbrMaterialSpec,
   buildVatClipTableArray,
   computeVatClipTableHash,
+  createBranchlessAtmosphereFog,
   createProceduralEnvironmentTexture,
   createVatBindingFromAsset,
   extractCookedLodGeometries,
   loadVatKtx2DataTexture,
   parseVatMetadata,
 } from '@gerry-engine/renderer-webgpu';
+import type {
+  LookDevPatch,
+  LookFogPatch,
+} from '@gerry-engine/renderer-webgpu/look';
 import type { EngineGameHostContext } from '@gerry-engine/runtime';
 import type * as THREE from 'three';
 import {
@@ -255,6 +260,9 @@ export async function resolvePbrMaterialSpec(
     ormMap,
     emissiveMap,
     normalScale: spec.normalScale,
+    ...(spec.materialPreset !== undefined ? { materialPreset: spec.materialPreset } : {}),
+    ...(spec.antiTiling !== undefined ? { antiTiling: spec.antiTiling } : {}),
+    ...(spec.specularAa !== undefined ? { specularAa: spec.specularAa } : {}),
     unlit: spec.unlit,
     castShadow: spec.castShadow,
     receiveShadow: spec.receiveShadow,
@@ -463,11 +471,17 @@ export function bakeNormalizedCohortMesh(
     color:
       materialOverride?.color !== undefined
         ? parseColorHex(materialOverride.color)
-        : srcMat?.color
-          ? srcMat.color.getHex()
-          : 0x94a3b8,
-    roughness: materialOverride?.roughness ?? srcMat?.roughness ?? 0.45,
-    metalness: materialOverride?.metalness ?? srcMat?.metalness ?? 0.25,
+        : materialOverride?.materialPreset
+          ? undefined
+          : srcMat?.color
+            ? srcMat.color.getHex()
+            : 0x94a3b8,
+    roughness:
+      materialOverride?.roughness ??
+      (materialOverride?.materialPreset ? undefined : srcMat?.roughness ?? 0.45),
+    metalness:
+      materialOverride?.metalness ??
+      (materialOverride?.materialPreset ? undefined : srcMat?.metalness ?? 0.25),
     emissive:
       materialOverride?.emissive !== undefined
         ? parseColorHex(materialOverride.emissive)
@@ -481,6 +495,15 @@ export function bakeNormalizedCohortMesh(
     ormMap:
       (srcMat as { roughnessMap?: THREE.Texture | null } | undefined)?.roughnessMap ??
       null,
+    ...(materialOverride?.materialPreset !== undefined
+      ? { materialPreset: materialOverride.materialPreset }
+      : {}),
+    ...(materialOverride?.antiTiling !== undefined
+      ? { antiTiling: materialOverride.antiTiling }
+      : {}),
+    ...(materialOverride?.specularAa !== undefined
+      ? { specularAa: materialOverride.specularAa }
+      : {}),
     unlit: materialOverride?.unlit,
     castShadow: materialOverride?.castShadow ?? true,
     receiveShadow: materialOverride?.receiveShadow ?? true,
@@ -600,9 +623,9 @@ export async function registerManifestAssets(
         );
         reg.registerCohortMaterial(cohortMatId, {
           ...matSpec,
-          roughness: matSpec.roughness ?? 0.45,
-          metalness: matSpec.metalness ?? 0.25,
-          color: matSpec.color ?? 0x94a3b8,
+          roughness: matSpec.roughness ?? (matSpec.materialPreset ? undefined : 0.45),
+          metalness: matSpec.metalness ?? (matSpec.materialPreset ? undefined : 0.25),
+          color: matSpec.color ?? (matSpec.materialPreset ? undefined : 0x94a3b8),
           ...(spec.kind === 'light'
             ? { unlit: true, castShadow: false, receiveShadow: false }
             : {}),
@@ -614,18 +637,114 @@ export async function registerManifestAssets(
   }
 }
 
-/** Applies declarative environment (`.f16z` Zstd HalfFloat IBL or image IBL, fog, ambient fill). */
+function hasV06LookDevFields(env: SceneEnvironmentSpec): boolean {
+  const f = env.fog;
+  const hasV06Fog = Boolean(
+    f &&
+      (f.mode !== undefined ||
+        f.baseHeight !== undefined ||
+        f.heightFalloff !== undefined ||
+        f.inscatterColor !== undefined ||
+        f.inscatterPower !== undefined ||
+        f.maxOpacity !== undefined),
+  );
+  return Boolean(
+    env.preset !== undefined ||
+      env.sky !== undefined ||
+      env.sun !== undefined ||
+      env.hemisphere !== undefined ||
+      env.ibl !== undefined ||
+      env.post !== undefined ||
+      hasV06Fog,
+  );
+}
+
+function buildLookDevPatchFromEnvironment(env: SceneEnvironmentSpec): LookDevPatch {
+  const effEnvIntensity = env.ibl?.envIntensity ?? env.envIntensity;
+  const effApplyBg = env.ibl?.applyBackground ?? env.applyBackground;
+  const effBgColor = env.ibl?.backgroundColor ?? env.backgroundColor;
+  const hasIblOverrides =
+    env.ibl !== undefined ||
+    effEnvIntensity !== undefined ||
+    effApplyBg !== undefined ||
+    effBgColor !== undefined ||
+    (env.iblUrl !== undefined && effApplyBg === true);
+
+  let fogPatch: LookFogPatch | undefined;
+  if (env.fog) {
+    const { type: legacyFogType, ...restFog } = env.fog;
+    fogPatch = {
+      ...restFog,
+      ...(restFog.mode === undefined && legacyFogType !== undefined
+        ? { mode: legacyFogType }
+        : {}),
+    };
+  }
+
+  const sunPatch =
+    env.sun !== undefined || env.ambient?.sunIntensity !== undefined
+      ? {
+          ...(env.sun ?? {}),
+          ...(env.sun?.intensity === undefined && env.ambient?.sunIntensity !== undefined
+            ? { intensity: env.ambient.sunIntensity }
+            : {}),
+        }
+      : undefined;
+
+  const hemiPatch =
+    env.hemisphere !== undefined || env.ambient?.hemisphereIntensity !== undefined
+      ? {
+          ...(env.hemisphere ?? {}),
+          ...(env.hemisphere?.intensity === undefined &&
+          env.ambient?.hemisphereIntensity !== undefined
+            ? { intensity: env.ambient.hemisphereIntensity }
+            : {}),
+        }
+      : undefined;
+
+  const iblPatch = hasIblOverrides
+    ? {
+        ...(env.ibl ?? {}),
+        ...(effEnvIntensity !== undefined ? { envIntensity: effEnvIntensity } : {}),
+        ...(effApplyBg !== undefined ? { applyBackground: effApplyBg } : {}),
+        ...(effBgColor !== undefined
+          ? { backgroundColor: effBgColor }
+          : env.iblUrl !== undefined && effApplyBg === true
+            ? { backgroundColor: '' }
+            : {}),
+      }
+    : undefined;
+
+  return {
+    ...(env.preset !== undefined ? { preset: env.preset } : {}),
+    ...(env.sky !== undefined ? { sky: env.sky } : {}),
+    ...(sunPatch !== undefined ? { sun: sunPatch } : {}),
+    ...(hemiPatch !== undefined ? { hemisphere: hemiPatch } : {}),
+    ...(iblPatch !== undefined ? { ibl: iblPatch } : {}),
+    ...(fogPatch !== undefined ? { fog: fogPatch } : {}),
+    ...(env.post !== undefined ? { post: env.post } : {}),
+  };
+}
+
+/** Applies declarative environment (`.f16z`/image IBL, v0.6 Look-Dev presets/sky/fog/post, or legacy v0.5 fog/ambient). */
 export async function applySceneEnvironment(
   ctx: EngineGameHostContext,
   env: SceneEnvironmentSpec,
   baseUrl?: string,
   bundle?: SceneBundleAssetResolver | null,
+  disposables?: DisposableHandle[],
 ): Promise<void> {
   const renderer = ctx.renderer;
   if (!renderer) return;
 
+  // 1. Load custom IBL FIRST so `iblRenderTarget` is populated when `sky.enabled !== true`
   if (env.iblUrl && typeof renderer.setEnvironmentTexture === 'function') {
     const url = resolveAssetUrl(env.iblUrl, baseUrl);
+    const texOptions = {
+      envIntensity: env.ibl?.envIntensity ?? env.envIntensity ?? 0.65,
+      applyBackground: env.ibl?.applyBackground ?? env.applyBackground,
+      backgroundColor: parseColorHex(env.ibl?.backgroundColor ?? env.backgroundColor),
+    };
     if (url.split(/[?#]/)[0]?.toLowerCase().endsWith('.f16z')) {
       let compressed = bundle?.getBytes(env.iblUrl) ?? bundle?.getBytes(url);
       if (!compressed) {
@@ -644,11 +763,7 @@ export async function applySceneEnvironment(
       tex.colorSpace = proto.colorSpace;
       tex.needsUpdate = true;
       proto.dispose();
-      renderer.setEnvironmentTexture(tex, {
-        envIntensity: env.envIntensity ?? 0.65,
-        applyBackground: env.applyBackground,
-        backgroundColor: parseColorHex(env.backgroundColor),
-      });
+      renderer.setEnvironmentTexture(tex, texOptions);
       tex.dispose();
     } else {
       const tex = await fetchImageTexture(url, true, bundle, undefined, env.iblUrl);
@@ -656,58 +771,57 @@ export async function applySceneEnvironment(
       tex.mapping = proto.mapping;
       tex.needsUpdate = true;
       proto.dispose();
-      renderer.setEnvironmentTexture(tex, {
-        envIntensity: env.envIntensity ?? 0.65,
-        applyBackground: env.applyBackground,
-        backgroundColor: parseColorHex(env.backgroundColor),
-      });
+      renderer.setEnvironmentTexture(tex, texOptions);
       tex.dispose();
     }
   }
 
-  if (env.fog && typeof renderer.setFog === 'function') {
-    const fogColorHex = parseColorHex(env.fog.color) ?? 0x0b1622;
-    const sunColor = renderer.directionalSunLight?.color;
-    const fogColor = sunColor ? sunColor.clone().setHex(fogColorHex) : undefined;
-    if (fogColor) {
-      if (env.fog.type === 'linear') {
-        const linearFog = {
-          isFog: true,
-          name: '',
-          color: fogColor,
-          near: env.fog.near ?? 10,
-          far: env.fog.far ?? 120,
-          clone() {
-            return { ...this, color: fogColor.clone() };
-          },
-          toJSON() {
-            return {};
-          },
-        };
-        renderer.setFog(linearFog as unknown as THREE.Fog);
-      } else {
-        const exp2Fog = {
-          isFogExp2: true,
-          name: '',
-          color: fogColor,
-          density: env.fog.density ?? 0.015,
-          clone() {
-            return { ...this, color: fogColor.clone() };
-          },
-          toJSON() {
-            return {};
-          },
-        };
-        renderer.setFog(exp2Fog as unknown as THREE.FogExp2);
+  // 2. Apply v0.6 Look-Dev fields via `applyLookDev()` when present
+  if (hasV06LookDevFields(env) && typeof renderer.applyLookDev === 'function') {
+    renderer.applyLookDev(buildLookDevPatchFromEnvironment(env));
+    return;
+  }
+
+  // 3. Legacy v0.5 path (preserves exact v0.5 lighting/post defaults without duck-typed fog objects)
+  if (env.backgroundColor !== undefined && !env.iblUrl && renderer.scene) {
+    const bgHex = parseColorHex(env.backgroundColor);
+    if (bgHex !== undefined) {
+      const bg = renderer.scene.background as { setHex?: (h: number) => void } | null | undefined;
+      if (bg && typeof bg.setHex === 'function') {
+        bg.setHex(bgHex);
+      } else if (renderer.directionalSunLight?.color) {
+        renderer.scene.background = renderer.directionalSunLight.color.clone().setHex(bgHex);
       }
     }
   }
 
-  if (env.ambient && typeof renderer.setAmbientFill === 'function') {
-    renderer.setAmbientFill(
-      env.ambient.hemisphereIntensity ?? 0.55,
-      env.ambient.sunIntensity,
-    );
+  if (env.envIntensity !== undefined && !env.iblUrl && renderer.scene) {
+    renderer.scene.environmentIntensity = env.envIntensity;
+  }
+
+  if (env.fog) {
+    const fogColorHex = parseColorHex(env.fog.color) ?? 0x0b1622;
+    const legacyMode = env.fog.mode ?? env.fog.type ?? 'exp2';
+    const branchlessFog = createBranchlessAtmosphereFog({
+      mode: legacyMode,
+      color: fogColorHex,
+      density: env.fog.density ?? 0.015,
+      near: env.fog.near ?? 10,
+      far: env.fog.far ?? 120,
+      inscatterPower: 0,
+      maxOpacity: 1,
+    });
+    disposables?.push(branchlessFog);
+    if (renderer.scene) {
+      renderer.scene.fog = null;
+      renderer.scene.fogNode = branchlessFog.node;
+    }
+  }
+
+  const hemiIntensity = env.ambient?.hemisphereIntensity ?? env.hemisphere?.intensity;
+  const sunIntensity = env.ambient?.sunIntensity ?? env.sun?.intensity;
+  if ((hemiIntensity !== undefined || sunIntensity !== undefined) && typeof renderer.setAmbientFill === 'function') {
+    renderer.setAmbientFill(hemiIntensity ?? 0.55, sunIntensity);
   }
 }
 
@@ -833,17 +947,32 @@ export async function registerSceneVatArchetype(
   if (ormTex) disposables?.push(ormTex);
   if (emissiveTex) disposables?.push(emissiveTex);
 
+  const vatMaterialPreset = spec.material?.materialPreset ?? spec.materialPreset;
+  const vatAntiTiling = spec.material?.antiTiling ?? spec.antiTiling;
+  const vatSpecularAa = spec.material?.specularAa ?? spec.specularAa;
+
   const matSpec: PbrMaterialSpec = {
     name: `Vat_${meshId}`,
-    color: parseColorHex(spec.material?.color) ?? 0xffffff,
-    roughness: spec.material?.roughness ?? 0.5,
-    metalness: spec.material?.metalness ?? 0.15,
+    color:
+      parseColorHex(spec.material?.color) ??
+      (vatMaterialPreset ? undefined : 0xffffff),
+    roughness:
+      spec.material?.roughness ?? (vatMaterialPreset ? undefined : 0.5),
+    metalness:
+      spec.material?.metalness ?? (vatMaterialPreset ? undefined : 0.15),
     emissive: parseColorHex(spec.material?.emissive),
     emissiveIntensity: spec.material?.emissiveIntensity,
     albedoMap: albedoTex,
     normalMap: normalTex,
     ormMap: ormTex,
     emissiveMap: emissiveTex,
+    ...(spec.material?.normalScale !== undefined
+      ? { normalScale: spec.material.normalScale }
+      : {}),
+    ...(vatMaterialPreset !== undefined ? { materialPreset: vatMaterialPreset } : {}),
+    ...(vatAntiTiling !== undefined ? { antiTiling: vatAntiTiling } : {}),
+    ...(vatSpecularAa !== undefined ? { specularAa: vatSpecularAa } : {}),
+    ...(spec.material?.unlit !== undefined ? { unlit: spec.material.unlit } : {}),
     castShadow: spec.material?.castShadow ?? true,
     receiveShadow: spec.material?.receiveShadow ?? true,
   };

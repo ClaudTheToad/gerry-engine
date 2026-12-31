@@ -17,6 +17,11 @@ interface InspectorSummary {
   snapshot?: Record<string, unknown>;
   metrics?: Record<string, unknown>;
   telemetry?: Record<string, unknown>;
+  look?: {
+    preset?: string;
+    post?: { toneMapping?: string; exposure?: number };
+    fog?: { mode?: string };
+  } | null;
   audioTelemetry?: {
     available?: boolean;
     contextState?: string;
@@ -137,6 +142,7 @@ export async function bootInspectorApp(
     const metrics = (summary.metrics ?? {}) as Record<string, unknown>;
     const rb = (summary.queries?.renderBreakdown ?? {}) as Record<string, unknown>;
     const tel = (summary.telemetry ?? {}) as Record<string, unknown>;
+    const look = (summary.look ?? snap.look ?? null) as InspectorSummary['look'];
 
     renderKvList(el('render-metrics'), [
       ['hostMode', snap.hostMode ?? tel.hostMode ?? summary.mode],
@@ -147,6 +153,12 @@ export async function bootInspectorApp(
       ['activeBuckets', rb.activeBuckets ?? tel.activeBuckets],
       ['frameTimeMs', metrics.frameTimeMs ?? tel.frameTimeMs],
       ['tick', snap.tick],
+      ...(look
+        ? [
+            ['lookPreset', look.preset ?? 'custom'] as const,
+            ['toneMapping', look.post?.toneMapping] as const,
+          ]
+        : []),
     ]);
 
     const audio = summary.audioTelemetry;

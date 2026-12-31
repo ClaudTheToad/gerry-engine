@@ -6,7 +6,7 @@ import { InMemoryTransport, type JSONRPCMessage } from '@modelcontextprotocol/se
 import { afterEach, describe, expect, it } from 'vitest';
 import { createGerryMcpServer, createMcpServerForContext } from '../src/server.js';
 import { APP_ONLY_TOOL_NAMES, MODEL_TOOL_NAMES } from '../src/tools/register.js';
-import { SimInputSchema } from '../src/tools/schemas.js';
+import { LOOK_PRESET_NAMES, SimInputSchema } from '../src/tools/schemas.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
 const DIST_BIN = resolve(REPO_ROOT, 'packages/mcp/dist/bin.js');
@@ -155,6 +155,25 @@ describe('MCP Server Protocol, 12+3 Tool Taxonomy, Resources, Prompts & Security
 
       const liveInspectTool = modelTools.find((t) => t.name === 'gerry_live_inspect');
       expect(liveInspectTool?._meta?.ui?.resourceUri).toBe('ui://gerry-engine/inspector.html');
+
+      const liveControlTool = modelTools.find((t) => t.name === 'gerry_live_control') as
+        | {
+            inputSchema?: {
+              properties?: {
+                op?: { enum?: string[] };
+                preset?: { enum?: string[] };
+                look?: Record<string, unknown>;
+              };
+            };
+          }
+        | undefined;
+      expect(liveControlTool?.inputSchema?.properties?.op?.enum).toEqual(
+        expect.arrayContaining(['set_look', 'apply_preset']),
+      );
+      expect(liveControlTool?.inputSchema?.properties?.preset?.enum).toEqual([
+        ...LOOK_PRESET_NAMES,
+      ]);
+      expect(liveControlTool?.inputSchema?.properties?.look).toBeDefined();
 
       const visualProofTool = modelTools.find((t) => t.name === 'gerry_visual_proof') as
         | { annotations?: { readOnlyHint?: boolean } }

@@ -17,6 +17,15 @@ import {
   type ToolResultExtraBlock,
 } from '../context.js';
 import { MAX_APP_TOOL_RESULT_BYTES, SandboxSecurityError } from '../security/sandbox.js';
+import { LOOK_PRESET_NAMES, type LookPresetName } from './schemas.js';
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
 
 function resolveActiveLiveSession(
   ctx: GerryMcpContext,
@@ -209,7 +218,9 @@ export async function handleLiveControl(
       | 'resume_audio'
       | 'toggle_hud'
       | 'rpc_send'
-      | 'rpc_call';
+      | 'rpc_call'
+      | 'set_look'
+      | 'apply_preset';
     readonly sessionId?: string;
     readonly ticks?: number;
     readonly input?: Record<string, unknown>;
@@ -222,6 +233,8 @@ export async function handleLiveControl(
     readonly gain?: number;
     readonly name?: string;
     readonly payload?: unknown;
+    readonly preset?: LookPresetName;
+    readonly look?: Record<string, unknown>;
   },
   signal?: AbortSignal,
 ): Promise<McpToolEnvelopeResult> {
@@ -230,6 +243,7 @@ export async function handleLiveControl(
     ctx.assertNotAborted(signal);
     assertSafeInputObject(args.input);
     assertSafeInputObject(args.payload);
+    assertSafeInputObject(args.look);
     ctx.assertMutable(`gerry_live_control (${args.op})`);
 
     const session = resolveActiveLiveSession(ctx, args.sessionId);
@@ -284,6 +298,27 @@ export async function handleLiveControl(
         if (!args.name) throw new Error("live_control op='rpc_call' requires 'name'.");
         result = { ...result, response: await session.callGameRpc(args.name, args.payload) };
         break;
+      case 'set_look': {
+        if (!isPlainObject(args.look)) {
+          throw new Error("live_control op='set_look' requires 'look' to be a non-null plain object.");
+        }
+        const look = await session.setLook(args.look);
+        if (look) result = { ...result, look };
+        break;
+      }
+      case 'apply_preset': {
+        if (
+          typeof args.preset !== 'string' ||
+          !LOOK_PRESET_NAMES.includes(args.preset as LookPresetName)
+        ) {
+          throw new Error(
+            `live_control op='apply_preset' requires 'preset' (${LOOK_PRESET_NAMES.join(', ')}).`,
+          );
+        }
+        const look = await session.applyLookPreset(args.preset as LookPresetName);
+        result = { ...result, preset: args.preset, ...(look ? { look } : {}) };
+        break;
+      }
       default:
         throw new Error(`Unsupported live_control op '${String(args.op)}'.`);
     }
@@ -336,12 +371,18 @@ export async function handleLiveInspect(
     }
 
     const session = resolveActiveLiveSession(ctx, args.sessionId);
-    const [snapshot, metrics, audio, buffers] = await Promise.all([
+    const [snapshot, metrics, audio, buffers, evaluatedLook] = await Promise.all([
       session.snapshot(),
       session.requestMetrics().catch(() => ({})),
       session.audioTelemetry(args.voiceId ?? 0).catch(() => null),
       session.getBuffers(),
+      typeof session.getLook === 'function' ? session.getLook().catch(() => null) : Promise.resolve(null),
     ]);
+    const look =
+      evaluatedLook ??
+      (snapshot && typeof snapshot === 'object' && 'look' in snapshot && isPlainObject(snapshot.look)
+        ? snapshot.look
+        : null);
 
     const audioProof = audio ? evaluateLiveAudioProof(audio, { requireRunningContext: false }) : null;
 
@@ -371,6 +412,7 @@ export async function handleLiveInspect(
         audioTelemetry: audio,
         audioProof,
         buffers,
+        ...(look ? { look } : {}),
         queries: queryResults,
         artifacts: ctx.listArtifacts(),
       },

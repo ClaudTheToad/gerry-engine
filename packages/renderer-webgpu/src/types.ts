@@ -45,6 +45,16 @@ export interface EngineRendererOptions {
   }) => void;
 }
 
+export type ProceduralMaterialPresetName =
+  | 'concrete'
+  | 'wet-asphalt'
+  | 'brushed-metal'
+  | 'industrial-grate'
+  | 'painted-steel'
+  | 'matte-ceramic';
+
+export type AntiTilingMode = 'none' | 'hex';
+
 export interface PbrMaterialSpec {
   readonly name?: string;
   readonly color?: number | string;
@@ -58,6 +68,13 @@ export interface PbrMaterialSpec {
   readonly emissiveMap?: THREE.Texture | null;
   readonly normalScale?: number;
   readonly vat?: VatMaterialBinding;
+  readonly materialPreset?: ProceduralMaterialPresetName;
+  readonly specularAa?: boolean;
+  readonly specularAaVariance?: number;
+  readonly antiTiling?: AntiTilingMode;
+  readonly variationTintStrength?: number;
+  readonly fxFlashColor?: number | string;
+  readonly fxFlashIntensity?: number;
   readonly unlit?: boolean;
   readonly castShadow?: boolean;
   readonly receiveShadow?: boolean;

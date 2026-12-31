@@ -247,6 +247,9 @@ export function generateApiCheatsheet(repoRoot) {
   const createOpts = extractInterfaceMembers(ts, typesSf, typesText, 'CreateGameOptions');
   const headlessOpts = extractInterfaceMembers(ts, typesSf, typesText, 'HeadlessGameOptions');
   const sceneV1 = extractInterfaceMembers(ts, typesSf, typesText, 'GerrySceneV1');
+  const sceneEnv = extractInterfaceMembers(ts, typesSf, typesText, 'SceneEnvironmentSpec');
+  const shapeMat = extractInterfaceMembers(ts, typesSf, typesText, 'ShapeMaterialSpec');
+  const staticChunk = extractInterfaceMembers(ts, typesSf, typesText, 'SceneStaticChunkSpec');
 
   const formatFieldNames = (info) =>
     [...info.fields.map((f) => f.name), ...[...info.subObjects.keys()]].sort().join(', ');
@@ -261,18 +264,21 @@ export function generateApiCheatsheet(repoRoot) {
     `- \`@gerry-engine/gameplay\`: \`${pkgExports.join('`, `')}\``,
     `- \`@gerry-engine/gameplay/worker\`: \`hostGameWorker\``,
     `- \`@gerry-engine/gameplay/headless\`: \`${headlessExports.join('`, `')}\``,
-    '- `@gerry-engine/runtime/{flags,bootstrap,inspector}`, `@gerry-engine/audio-host/{uploader,gate,worklet-entry}`',
+    '- `@gerry-engine/runtime/{flags,bootstrap,inspector,look}`, `@gerry-engine/renderer-webgpu/look`, `@gerry-engine/audio-host/{uploader,gate,worklet-entry}`',
     '',
     '## Manifest & Scene Descriptor Fields',
     '',
     `- \`GameManifest\`: ${formatFieldNames(manifest)}`,
     `- \`WorldOptions\`: ${formatFieldNames(worldOpts)}`,
     `- \`ShapeSpec\`: ${formatFieldNames(shapeSpec)}`,
+    `- \`ShapeMaterialSpec\`: ${formatFieldNames(shapeMat)} (\`materialPreset\`, \`antiTiling\`, \`specularAa\`)`,
     `- \`BodyDesc\`: ${formatFieldNames(bodyDesc)} *(note: \`scale\` is visual-only; does NOT scale collider \`dims\`)*`,
     `- \`BodyConfigOptions\`: ${formatFieldNames(bodyCfg)}`,
     `- \`CreateGameOptions\`: ${formatFieldNames(createOpts)}`,
     `- \`HeadlessGameOptions\`: ${formatFieldNames(headlessOpts)}`,
     `- \`GerrySceneV1\`: ${formatFieldNames(sceneV1)}`,
+    `- \`SceneEnvironmentSpec\`: ${formatFieldNames(sceneEnv)} (\`LookPresetName\`: \`foundry-breach | golden-hour | alpine-daylight | overcast-noir | neon-cyber | studio-clean\`)`,
+    `- \`SceneStaticChunkSpec\`: ${formatFieldNames(staticChunk)}`,
     '',
     '## `GameContext` (`setup(g)` & `g.behavior(name, { start, update, fixedUpdate, stop })`)',
     '',

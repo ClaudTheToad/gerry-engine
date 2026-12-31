@@ -6,19 +6,35 @@ import type {
   MouseButtonInput,
 } from '@gerry-engine/platform-input';
 import type {
+  AntiTilingMode,
   DynamicLightDesc,
   NavDebugLayerOptions,
+  ProceduralMaterialPresetName,
   ProjectedDecalDesc,
   QualityPreset,
   RenderBackendKind,
   ShadowAtlasResolution,
 } from '@gerry-engine/renderer-webgpu';
+export type { AntiTilingMode, ProceduralMaterialPresetName };
+import type {
+  LookColorInput,
+  LookDevConfig,
+  LookDevPatch,
+  LookFogPatch,
+  LookHemispherePatch,
+  LookIblPatch,
+  LookPostPatch,
+  LookPresetName,
+  LookSkyPatch,
+  LookSunPatch,
+} from '@gerry-engine/renderer-webgpu/look';
 import type {
   AiQualityTierName,
   EngineAiBridgeApi,
   EngineAiFlightRecord,
   EngineAiInfoSnapshot,
   EngineAiStatsSnapshot,
+  EngineGameHost,
   EngineInspectorController,
   EngineNavApi,
   EngineNavSnapshot,
@@ -124,6 +140,9 @@ export interface ShapeMaterialSpec {
   readonly ormMapUrl?: string;
   readonly emissiveMapUrl?: string;
   readonly normalScale?: number;
+  readonly materialPreset?: ProceduralMaterialPresetName;
+  readonly antiTiling?: AntiTilingMode;
+  readonly specularAa?: boolean;
   readonly unlit?: boolean;
   readonly castShadow?: boolean;
   readonly receiveShadow?: boolean;
@@ -410,6 +429,10 @@ export interface AnimClipOptions {
   readonly loop?: boolean;
   readonly hero?: boolean;
   readonly emitEvents?: boolean;
+  /** Normalized `[0..1]` scalar effect intensity (`RenderAnimRecord.fx` hit flash / dissolve). */
+  readonly fx?: number;
+  /** When `true`, updates only `fx` without resetting active `clipA`/`clipB`/`phase`/`rate`/`variation`. */
+  readonly fxOnly?: boolean;
 }
 
 export interface VatEntityDesc {
@@ -975,18 +998,22 @@ export interface AiFacade {
   };
 }
 
+export interface SceneEnvironmentFogSpec extends LookFogPatch {
+  readonly type?: 'exp2' | 'linear';
+}
+
 export interface SceneEnvironmentSpec {
+  readonly preset?: LookPresetName;
+  readonly sky?: LookSkyPatch;
+  readonly sun?: LookSunPatch;
+  readonly hemisphere?: LookHemispherePatch;
+  readonly ibl?: LookIblPatch;
   readonly iblUrl?: string;
   readonly envIntensity?: number;
   readonly applyBackground?: boolean;
-  readonly backgroundColor?: number | string;
-  readonly fog?: {
-    readonly type?: 'exp2' | 'linear';
-    readonly color?: number | string;
-    readonly density?: number;
-    readonly near?: number;
-    readonly far?: number;
-  };
+  readonly backgroundColor?: LookColorInput;
+  readonly fog?: SceneEnvironmentFogSpec;
+  readonly post?: LookPostPatch;
   readonly ambient?: {
     readonly hemisphereIntensity?: number;
     readonly sunIntensity?: number;
@@ -1010,6 +1037,9 @@ export interface SceneStaticChunkSpec {
   readonly lodUrls?: readonly string[];
   readonly castShadow?: boolean;
   readonly receiveShadow?: boolean;
+  readonly materialPreset?: ProceduralMaterialPresetName;
+  readonly antiTiling?: AntiTilingMode;
+  readonly specularAa?: boolean;
   readonly excludeNodes?: readonly string[];
   readonly excludePrefixes?: readonly string[];
   readonly dynamicNodes?: readonly string[];
@@ -1033,6 +1063,9 @@ export interface SceneStaticChunkSpec {
         readonly polygonOffsetUnits?: number;
         readonly toneMapped?: boolean;
         readonly opacity?: number;
+        readonly materialPreset?: ProceduralMaterialPresetName;
+        readonly antiTiling?: AntiTilingMode;
+        readonly specularAa?: boolean;
       }
     >
   >;
@@ -1082,6 +1115,9 @@ export interface SceneVatArchetypeSpec {
   readonly normalUrl?: string;
   readonly ormUrl?: string;
   readonly emissiveUrl?: string;
+  readonly materialPreset?: ProceduralMaterialPresetName;
+  readonly antiTiling?: AntiTilingMode;
+  readonly specularAa?: boolean;
   readonly material?: ShapeMaterialSpec;
 }
 
@@ -1329,9 +1365,18 @@ export interface SceneFacade {
   ): boolean;
   entity(id: string): Entity | undefined;
   entitiesByTag(tagOrName: string | number): readonly Entity[];
+  setLook(patch: LookDevPatch): void;
+  applyLookPreset(preset: LookPresetName): void;
+  getLook(): LookDevConfig;
   readonly cameras: Readonly<Record<string, SceneCameraSpec>>;
   readonly waypoints: readonly SceneCameraWaypoint[];
   readonly data: GerrySceneV1 | null;
+}
+
+export interface GameplayEngineHost extends EngineGameHost {
+  setLook(patch: LookDevPatch | LookPresetName): LookDevConfig;
+  applyLookPreset(preset: LookPresetName): LookDevConfig;
+  getLook(): LookDevConfig;
 }
 
 export interface GameConfig {
@@ -1464,6 +1509,9 @@ export interface GameHandle<M extends GameManifest = GameManifest> {
   setPaused(paused: boolean): void;
   setAutoLockOnCanvasClick(enabled: boolean): void;
   setGtaoEnabled(enabled: boolean): void;
+  setLook(patch: LookDevPatch | LookPresetName): LookDevConfig;
+  applyLookPreset(preset: LookPresetName): LookDevConfig;
+  getLook(): LookDevConfig;
   setDynamicLights(lights: readonly DynamicLightDesc[]): void;
   setProjectedDecals(decals: readonly ProjectedDecalDesc[]): void;
   triggerDualRumble(strong: number, weak: number, durationMs?: number): Promise<boolean>;
@@ -1753,5 +1801,8 @@ export interface HeadlessGameSession<M extends GameManifest = GameManifest> {
   snapshot(): HeadlessSnapshot;
   audioProof(opts?: AudioProofOptions): AudioProofReport;
   oracle(): SpatialOracle;
+  setLook(patch: LookDevPatch | LookPresetName): LookDevConfig;
+  applyLookPreset(preset: LookPresetName): LookDevConfig;
+  getLook(): LookDevConfig;
   dispose(): Promise<void>;
 }

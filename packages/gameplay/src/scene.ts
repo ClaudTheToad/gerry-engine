@@ -5,6 +5,14 @@ import {
   GcolStatus,
 } from '@gerry-engine/abi';
 import type { DynamicLightDesc, ProjectedDecalDesc } from '@gerry-engine/renderer-webgpu';
+import {
+  LOOK_DEV_PRESETS,
+  resolveLookDev,
+  type LookDevConfig,
+  type LookDevPatch,
+  type LookFogPatch,
+  type LookPresetName,
+} from '@gerry-engine/renderer-webgpu/look';
 import type { EngineGameHostContext } from '@gerry-engine/runtime';
 import type * as THREE from 'three';
 import {
@@ -50,6 +58,7 @@ import type {
   SceneCameraWaypoint,
   SceneDynamicLightSpec,
   SceneEntitySpec,
+  SceneEnvironmentSpec,
   SceneFacade,
   SceneProjectedDecalSpec,
   ShapeId,
@@ -137,6 +146,82 @@ export function computeLookAtQuaternion(
     qw /= qLen;
   }
   return [qx, qy, qz, qw];
+}
+
+function mergeLookPatchPair(prev: LookDevPatch | null, next: LookDevPatch): LookDevPatch {
+  if (!prev || next.preset !== undefined) {
+    return next;
+  }
+  return {
+    ...prev,
+    ...next,
+    ...(prev.sky || next.sky ? { sky: { ...prev.sky, ...next.sky } } : {}),
+    ...(prev.sun || next.sun ? { sun: { ...prev.sun, ...next.sun } } : {}),
+    ...(prev.hemisphere || next.hemisphere
+      ? { hemisphere: { ...prev.hemisphere, ...next.hemisphere } }
+      : {}),
+    ...(prev.ibl || next.ibl ? { ibl: { ...prev.ibl, ...next.ibl } } : {}),
+    ...(prev.fog || next.fog ? { fog: { ...prev.fog, ...next.fog } } : {}),
+    ...(prev.post || next.post
+      ? {
+          post: {
+            ...prev.post,
+            ...next.post,
+            ...(prev.post?.bloom || next.post?.bloom
+              ? { bloom: { ...prev.post?.bloom, ...next.post?.bloom } }
+              : {}),
+            ...(prev.post?.grade || next.post?.grade
+              ? { grade: { ...prev.post?.grade, ...next.post?.grade } }
+              : {}),
+            ...(prev.post?.gtao || next.post?.gtao
+              ? { gtao: { ...prev.post?.gtao, ...next.post?.gtao } }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+function sceneEnvToLookPatch(env: SceneEnvironmentSpec): LookDevPatch | null {
+  const f = env.fog;
+  const hasV06Fog = Boolean(
+    f &&
+      (f.mode !== undefined ||
+        f.baseHeight !== undefined ||
+        f.heightFalloff !== undefined ||
+        f.inscatterColor !== undefined ||
+        f.inscatterPower !== undefined ||
+        f.maxOpacity !== undefined),
+  );
+  const hasV06 = Boolean(
+    env.preset !== undefined ||
+      env.sky !== undefined ||
+      env.sun !== undefined ||
+      env.hemisphere !== undefined ||
+      env.ibl !== undefined ||
+      env.post !== undefined ||
+      hasV06Fog,
+  );
+  if (!hasV06) return null;
+  let fogPatch: LookFogPatch | undefined;
+  if (f) {
+    const { type: legacyFogType, ...restFog } = f;
+    fogPatch = {
+      ...restFog,
+      ...(restFog.mode === undefined && legacyFogType !== undefined
+        ? { mode: legacyFogType }
+        : {}),
+    };
+  }
+  return {
+    ...(env.preset !== undefined ? { preset: env.preset } : {}),
+    ...(env.sky !== undefined ? { sky: env.sky } : {}),
+    ...(env.sun !== undefined ? { sun: env.sun } : {}),
+    ...(env.hemisphere !== undefined ? { hemisphere: env.hemisphere } : {}),
+    ...(env.ibl !== undefined ? { ibl: env.ibl } : {}),
+    ...(fogPatch !== undefined ? { fog: fogPatch } : {}),
+    ...(env.post !== undefined ? { post: env.post } : {}),
+  };
 }
 
 function convertSceneLights(
@@ -313,6 +398,8 @@ export class GameplayScene implements SceneFacade {
   private precommittedBootSceneUrl: string | null = null;
   private pendingLights: readonly SceneDynamicLightSpec[] | null = null;
   private pendingDecals: readonly SceneProjectedDecalSpec[] | null = null;
+  private lookConfig: LookDevConfig = LOOK_DEV_PRESETS['foundry-breach'];
+  private pendingLookPatch: LookDevPatch | null = null;
   private diagState: DiagnosticState | null;
 
   constructor(deps: GameplaySceneDeps) {
@@ -326,7 +413,7 @@ export class GameplayScene implements SceneFacade {
 
   public bindContext(ctx: EngineGameHostContext | null): void {
     this.hostCtx = ctx;
-    if (ctx?.renderer) {
+    if (ctx?.renderer && !ctx.headless) {
       if (
         this.pendingLights &&
         typeof ctx.renderer.setDynamicLights === 'function'
@@ -341,7 +428,37 @@ export class GameplayScene implements SceneFacade {
         ctx.renderer.setProjectedDecals(convertSceneDecals(this.pendingDecals));
         this.pendingDecals = null;
       }
+      if (
+        this.pendingLookPatch &&
+        typeof ctx.renderer.applyLookDev === 'function'
+      ) {
+        this.lookConfig = ctx.renderer.applyLookDev(this.pendingLookPatch);
+        this.pendingLookPatch = null;
+      }
     }
+  }
+
+  public setLook(patch: LookDevPatch): void {
+    this.lookConfig = resolveLookDev(patch, this.lookConfig);
+    const renderer = !this.hostCtx?.headless ? this.hostCtx?.renderer : null;
+    if (renderer && typeof renderer.applyLookDev === 'function') {
+      this.pendingLookPatch = null;
+      this.lookConfig = renderer.applyLookDev(patch);
+    } else {
+      this.pendingLookPatch = mergeLookPatchPair(this.pendingLookPatch, patch);
+    }
+  }
+
+  public applyLookPreset(preset: LookPresetName): void {
+    this.setLook({ preset });
+  }
+
+  public getLook(): LookDevConfig {
+    const renderer = !this.hostCtx?.headless ? this.hostCtx?.renderer : null;
+    if (renderer && typeof renderer.getLookDev === 'function') {
+      this.lookConfig = renderer.getLookDev();
+    }
+    return this.lookConfig;
   }
 
   public setLights(lights: readonly SceneDynamicLightSpec[]): void {
@@ -723,9 +840,25 @@ export class GameplayScene implements SceneFacade {
         ? await import('./assets')
         : null;
 
-    // 3. Environment (IBL / Fog / Ambient)
-    if (scene.environment && ctx && renderer && gpuAssets) {
-      await gpuAssets.applySceneEnvironment(ctx, scene.environment, baseUrl, activeBundle);
+    // 3. Environment (IBL / Look-Dev / Fog / Ambient)
+    if (scene.environment) {
+      if (ctx && renderer && gpuAssets) {
+        await gpuAssets.applySceneEnvironment(
+          ctx,
+          scene.environment,
+          baseUrl,
+          activeBundle,
+          this.deps.disposables,
+        );
+        if (typeof renderer.getLookDev === 'function' && sceneEnvToLookPatch(scene.environment)) {
+          this.lookConfig = renderer.getLookDev();
+        }
+      } else {
+        const headlessPatch = sceneEnvToLookPatch(scene.environment);
+        if (headlessPatch) {
+          this.lookConfig = resolveLookDev(headlessPatch, this.lookConfig);
+        }
+      }
     }
 
     // 4. Static World Chunks (load LOD & chunk assets concurrently, register handles deterministically)
@@ -775,6 +908,9 @@ export class GameplayScene implements SceneFacade {
             chunkId,
             castShadow: chunk.castShadow,
             receiveShadow: chunk.receiveShadow,
+            ...(chunk.materialPreset !== undefined ? { materialPreset: chunk.materialPreset } : {}),
+            ...(chunk.antiTiling !== undefined ? { antiTiling: chunk.antiTiling } : {}),
+            ...(chunk.specularAa !== undefined ? { specularAa: chunk.specularAa } : {}),
             excludeNodes: chunk.excludeNodes,
             excludePrefixes: chunk.excludePrefixes,
             dynamicNodes: chunk.dynamicNodes,
@@ -843,6 +979,9 @@ export class GameplayScene implements SceneFacade {
             }
             if (ov.toneMapped !== undefined) stdMat.toneMapped = ov.toneMapped;
             if (ov.opacity !== undefined) stdMat.opacity = ov.opacity;
+            if (ov.materialPreset !== undefined) stdMat.userData.materialPreset = ov.materialPreset;
+            if (ov.antiTiling !== undefined) stdMat.userData.antiTiling = ov.antiTiling;
+            if (ov.specularAa !== undefined) stdMat.userData.specularAa = ov.specularAa;
             stdMat.needsUpdate = true;
           }
         }

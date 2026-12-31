@@ -1,0 +1,11 @@
+{
+  "schema": "gerry.scene/1",
+  "dim": {{SIM_DIM}},
+  "environment": {
+    "preset": "{{LOOK_PRESET}}",
+    "fog": {
+      "mode": "height",
+      "density": 0.012
+    }
+  }
+}

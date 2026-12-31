@@ -20,8 +20,10 @@ import {
   waitForChildExit,
   type AcquiredSlotHandle,
 } from '../session/reaper.js';
+import type { LookPresetName } from '../tools/schemas.js';
 
 export type LiveMode = 'dev' | 'preview' | 'url';
+export type { LookPresetName };
 export type GpuProfile = 'hardware' | 'software';
 export type VisualDebugMode =
   | 'pbr'
@@ -915,6 +917,83 @@ export class LiveSessionHandle {
       },
       { mode, options },
     );
+  }
+
+  public async setLook(patch: Record<string, unknown>): Promise<Record<string, unknown> | null> {
+    this.touch();
+    return this.page.evaluate(async (lookPatch) => {
+      const insp = (
+        window as unknown as {
+          __GERRY_INSPECTOR__?: {
+            setLook?: (patch: Record<string, unknown>) => unknown;
+            getLook?: () => unknown;
+          };
+        }
+      ).__GERRY_INSPECTOR__;
+      if (!insp) throw new Error('window.__GERRY_INSPECTOR__ is unavailable');
+      if (typeof insp.setLook !== 'function') {
+        throw new Error(
+          'window.__GERRY_INSPECTOR__.setLook is unavailable; Look-Dev control is not exposed by this runtime.',
+        );
+      }
+      const next = await insp.setLook(lookPatch);
+      if (next && typeof next === 'object') {
+        return next as Record<string, unknown>;
+      }
+      if (typeof insp.getLook === 'function') {
+        const current = await insp.getLook();
+        return current && typeof current === 'object' ? (current as Record<string, unknown>) : null;
+      }
+      return null;
+    }, patch);
+  }
+
+  public async applyLookPreset(preset: LookPresetName): Promise<Record<string, unknown> | null> {
+    this.touch();
+    return this.page.evaluate(async (presetName) => {
+      const insp = (
+        window as unknown as {
+          __GERRY_INSPECTOR__?: {
+            applyLookPreset?: (preset: string) => unknown;
+            getLook?: () => unknown;
+          };
+        }
+      ).__GERRY_INSPECTOR__;
+      if (!insp) throw new Error('window.__GERRY_INSPECTOR__ is unavailable');
+      if (typeof insp.applyLookPreset !== 'function') {
+        throw new Error(
+          'window.__GERRY_INSPECTOR__.applyLookPreset is unavailable; Look-Dev control is not exposed by this runtime.',
+        );
+      }
+      const next = await insp.applyLookPreset(presetName);
+      if (next && typeof next === 'object') {
+        return next as Record<string, unknown>;
+      }
+      if (typeof insp.getLook === 'function') {
+        const current = await insp.getLook();
+        return current && typeof current === 'object' ? (current as Record<string, unknown>) : null;
+      }
+      return null;
+    }, preset);
+  }
+
+  public async getLook(): Promise<Record<string, unknown> | null> {
+    this.touch();
+    return this.page.evaluate(async () => {
+      const insp = (
+        window as unknown as {
+          __GERRY_INSPECTOR__?: {
+            getLook?: () => unknown;
+          };
+        }
+      ).__GERRY_INSPECTOR__;
+      if (!insp) throw new Error('window.__GERRY_INSPECTOR__ is unavailable');
+      if (typeof insp.getLook !== 'function') {
+        return null;
+      }
+      const current = await insp.getLook();
+      return current && typeof current === 'object' ? (current as Record<string, unknown>) : null;
+    });
   }
 
   public async projectWorldAabb(

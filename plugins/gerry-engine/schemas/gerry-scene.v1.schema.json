@@ -257,6 +257,300 @@
       },
       "type": "object"
     },
+    "LookBloomPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "radius": {
+          "type": "number"
+        },
+        "smoothWidth": {
+          "type": "number"
+        },
+        "strength": {
+          "type": "number"
+        },
+        "threshold": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookGradePatch": {
+      "additionalProperties": false,
+      "properties": {
+        "lutIntensity": {
+          "type": "number"
+        },
+        "lutUrl": {
+          "type": "string"
+        },
+        "offset": {
+          "$ref": "#/$defs/LookVec3"
+        },
+        "power": {
+          "$ref": "#/$defs/LookVec3"
+        },
+        "saturation": {
+          "type": "number"
+        },
+        "slope": {
+          "$ref": "#/$defs/LookVec3"
+        },
+        "vignette": {
+          "type": "number"
+        },
+        "vignetteSmoothness": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookGtaoPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "radius": {
+          "type": "number"
+        },
+        "scale": {
+          "type": "number"
+        },
+        "thickness": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookHemispherePatch": {
+      "additionalProperties": false,
+      "properties": {
+        "groundColor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "skyColor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "LookIblPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "applyBackground": {
+          "type": "boolean"
+        },
+        "backgroundColor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "envIntensity": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookPostPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "bloom": {
+          "$ref": "#/$defs/LookBloomPatch"
+        },
+        "exposure": {
+          "type": "number"
+        },
+        "grade": {
+          "$ref": "#/$defs/LookGradePatch"
+        },
+        "gtao": {
+          "$ref": "#/$defs/LookGtaoPatch"
+        },
+        "toneMapping": {
+          "enum": [
+            "agx",
+            "aces",
+            "neutral"
+          ]
+        },
+        "whiteBalance": {
+          "$ref": "#/$defs/LookVec3"
+        }
+      },
+      "type": "object"
+    },
+    "LookSkyPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "bakePmrem": {
+          "type": "boolean"
+        },
+        "cloudCoverage": {
+          "type": "number"
+        },
+        "cloudDensity": {
+          "type": "number"
+        },
+        "cloudElevation": {
+          "type": "number"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "mieCoefficient": {
+          "type": "number"
+        },
+        "mieDirectionalG": {
+          "type": "number"
+        },
+        "rayleigh": {
+          "type": "number"
+        },
+        "sunAzimuthDeg": {
+          "type": "number"
+        },
+        "sunElevationDeg": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookSunPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "color": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "shadowBias": {
+          "type": "number"
+        },
+        "shadowNormalBias": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookVec3": {
+      "items": false,
+      "maxItems": 3,
+      "minItems": 3,
+      "prefixItems": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "number"
+        }
+      ],
+      "type": "array"
+    },
     "SceneCameraSpec": {
       "additionalProperties": false,
       "properties": {
@@ -880,6 +1174,101 @@
       ],
       "type": "object"
     },
+    "SceneEnvironmentFogSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "baseHeight": {
+          "type": "number"
+        },
+        "color": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "density": {
+          "type": "number"
+        },
+        "far": {
+          "type": "number"
+        },
+        "heightFalloff": {
+          "type": "number"
+        },
+        "inscatterColor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "inscatterPower": {
+          "type": "number"
+        },
+        "maxOpacity": {
+          "type": "number"
+        },
+        "mode": {
+          "enum": [
+            "exp2",
+            "linear",
+            "none",
+            "height"
+          ]
+        },
+        "near": {
+          "type": "number"
+        },
+        "type": {
+          "enum": [
+            "exp2",
+            "linear"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "SceneEnvironmentSpec": {
       "additionalProperties": false,
       "properties": {
@@ -905,6 +1294,23 @@
             },
             {
               "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
             }
           ]
         },
@@ -912,38 +1318,35 @@
           "type": "number"
         },
         "fog": {
-          "additionalProperties": false,
-          "properties": {
-            "color": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "number"
-                }
-              ]
-            },
-            "density": {
-              "type": "number"
-            },
-            "far": {
-              "type": "number"
-            },
-            "near": {
-              "type": "number"
-            },
-            "type": {
-              "enum": [
-                "exp2",
-                "linear"
-              ]
-            }
-          },
-          "type": "object"
+          "$ref": "#/$defs/SceneEnvironmentFogSpec"
+        },
+        "hemisphere": {
+          "$ref": "#/$defs/LookHemispherePatch"
+        },
+        "ibl": {
+          "$ref": "#/$defs/LookIblPatch"
         },
         "iblUrl": {
           "type": "string"
+        },
+        "post": {
+          "$ref": "#/$defs/LookPostPatch"
+        },
+        "preset": {
+          "enum": [
+            "foundry-breach",
+            "golden-hour",
+            "alpine-daylight",
+            "overcast-noir",
+            "neon-cyber",
+            "studio-clean"
+          ]
+        },
+        "sky": {
+          "$ref": "#/$defs/LookSkyPatch"
+        },
+        "sun": {
+          "$ref": "#/$defs/LookSunPatch"
         }
       },
       "type": "object"
@@ -1127,6 +1530,12 @@
             }
           ]
         },
+        "antiTiling": {
+          "enum": [
+            "none",
+            "hex"
+          ]
+        },
         "castShadow": {
           "type": "boolean"
         },
@@ -1177,6 +1586,12 @@
               "alphaTest": {
                 "type": "number"
               },
+              "antiTiling": {
+                "enum": [
+                  "none",
+                  "hex"
+                ]
+              },
               "color": {
                 "anyOf": [
                   {
@@ -1206,6 +1621,16 @@
               "emissiveIntensity": {
                 "type": "number"
               },
+              "materialPreset": {
+                "enum": [
+                  "concrete",
+                  "wet-asphalt",
+                  "brushed-metal",
+                  "industrial-grate",
+                  "painted-steel",
+                  "matte-ceramic"
+                ]
+              },
               "metalness": {
                 "type": "number"
               },
@@ -1224,6 +1649,9 @@
               "roughness": {
                 "type": "number"
               },
+              "specularAa": {
+                "type": "boolean"
+              },
               "toneMapped": {
                 "type": "boolean"
               },
@@ -1235,7 +1663,20 @@
           },
           "type": "object"
         },
+        "materialPreset": {
+          "enum": [
+            "concrete",
+            "wet-asphalt",
+            "brushed-metal",
+            "industrial-grate",
+            "painted-steel",
+            "matte-ceramic"
+          ]
+        },
         "receiveShadow": {
+          "type": "boolean"
+        },
+        "specularAa": {
           "type": "boolean"
         },
         "url": {
@@ -1253,6 +1694,12 @@
         "albedoUrl": {
           "type": "string"
         },
+        "antiTiling": {
+          "enum": [
+            "none",
+            "hex"
+          ]
+        },
         "emissiveUrl": {
           "type": "string"
         },
@@ -1261,6 +1708,16 @@
         },
         "materialId": {
           "type": "number"
+        },
+        "materialPreset": {
+          "enum": [
+            "concrete",
+            "wet-asphalt",
+            "brushed-metal",
+            "industrial-grate",
+            "painted-steel",
+            "matte-ceramic"
+          ]
         },
         "meshId": {
           "type": "number"
@@ -1282,6 +1739,9 @@
         },
         "shape": {
           "type": "string"
+        },
+        "specularAa": {
+          "type": "boolean"
         },
         "vatJsonUrl": {
           "type": "string"
@@ -1327,6 +1787,12 @@
         "albedoMapUrl": {
           "type": "string"
         },
+        "antiTiling": {
+          "enum": [
+            "none",
+            "hex"
+          ]
+        },
         "castShadow": {
           "type": "boolean"
         },
@@ -1356,6 +1822,16 @@
         "emissiveMapUrl": {
           "type": "string"
         },
+        "materialPreset": {
+          "enum": [
+            "concrete",
+            "wet-asphalt",
+            "brushed-metal",
+            "industrial-grate",
+            "painted-steel",
+            "matte-ceramic"
+          ]
+        },
         "metalness": {
           "type": "number"
         },
@@ -1373,6 +1849,9 @@
         },
         "roughness": {
           "type": "number"
+        },
+        "specularAa": {
+          "type": "boolean"
         },
         "unlit": {
           "type": "boolean"
