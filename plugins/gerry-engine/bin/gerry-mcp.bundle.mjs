@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// gerry-plugin-source-sha256: b6ac70fed176b67a2adf2c4498108f46c65f485c44826b61b09de487fcaf7ab4
+// gerry-plugin-source-sha256: bda2e212f9f94a22ae4ca6200e5ed2926edf2cecdbe44a1c31357dc43ab37ec0
 import { Readable, Writable } from "node:stream";
 import { ServerResponse, createServer } from "node:http";
 import { Http2ServerRequest, constants } from "node:http2";
@@ -28260,10 +28260,21 @@ function normalizeSummaryPaths(value, baseDir, options = {}) {
 	}
 	return out;
 }
-function isFilesystemPathString(rawPath) {
+function isFilesystemPathString(rawPath, baseDir) {
 	if (typeof rawPath !== "string" || rawPath.length === 0) return false;
 	if (/^[a-zA-Z]:[\\/]/.test(rawPath) || rawPath.startsWith("\\\\")) return true;
-	if (rawPath.startsWith("/")) return rawPath.length > 1 && existsSync(rawPath);
+	if (rawPath.startsWith("/")) {
+		if (rawPath.length <= 1) return false;
+		if (existsSync(rawPath)) return true;
+		if (baseDir && isAbsolute(rawPath)) {
+			const base = resolveCanonical(baseDir);
+			if (dirname(base) === base) return false;
+			const target = resolveCanonical(rawPath);
+			const rel = relative(base, target);
+			return rel === "" || !rel.startsWith("..") && !isAbsolute(rel);
+		}
+		return false;
+	}
 	return rawPath.includes("\\");
 }
 function normalizeDiagnosticItem(diag, baseDir) {
@@ -28278,7 +28289,7 @@ function normalizeDiagnosticItem(diag, baseDir) {
 	const normalized = {
 		code: String(diag.code ?? "GE_INFO"),
 		message: String(diag.message ?? ""),
-		path: isFilesystemPathString(rawPath) ? toPosixPath(rawPath, baseDir) : rawPath,
+		path: isFilesystemPathString(rawPath, baseDir) ? toPosixPath(rawPath, baseDir) : rawPath,
 		severity
 	};
 	if (typeof diag.hint === "string" && diag.hint.length > 0) normalized.hint = diag.hint;

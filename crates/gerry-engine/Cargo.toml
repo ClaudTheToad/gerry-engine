@@ -41,5 +41,5 @@ audio-encoder = ["gerry-audio-dsp?/encoder"]
 
 [dependencies]
 gerry-abi = { workspace = true, optional = true }
-gerry-sim = { version = "0.6.1", path = "../gerry-sim", default-features = false, optional = true }
-gerry-audio-dsp = { version = "0.6.1", path = "../gerry-audio-dsp", default-features = false, optional = true }
+gerry-sim = { workspace = true, optional = true }
+gerry-audio-dsp = { workspace = true, optional = true }

@@ -186,10 +186,15 @@ jobs:
           cargo clippy --locked -p gerry-sim --no-default-features --features dim2 --all-targets -- -D warnings
           cargo clippy --locked -p gerry-sim --features deterministic --all-targets -- -D warnings
           cargo clippy --locked -p gerry-sim --no-default-features --features dim2,deterministic --all-targets -- -D warnings
+          cargo clippy --locked -p gerry-engine --no-default-features --features abi --all-targets -- -D warnings
+          cargo clippy --locked -p gerry-engine --no-default-features --features abi,sim,dim2,deterministic,audio,audio-encoder --all-targets -- -D warnings
+          cargo clippy --locked -p gerry-engine --target wasm32-unknown-unknown --no-default-features --features abi,sim,dim3 -- -D warnings
           cargo test --locked --workspace
           cargo test --locked -p gerry-sim --no-default-features --features dim2
           cargo test --locked -p gerry-sim --features deterministic
           cargo test --locked -p gerry-sim --no-default-features --features dim2,deterministic
+          cargo test --locked -p gerry-engine --no-default-features --features abi
+          cargo test --locked -p gerry-engine --no-default-features --features abi,sim,dim2,deterministic,audio,audio-encoder
           cargo run --locked -p xtask -- build-wasm
           XTASK_REQUIRE_WASM_BINARIES=1 cargo test --locked -p xtask
 

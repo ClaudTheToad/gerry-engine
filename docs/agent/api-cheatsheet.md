@@ -1,4 +1,4 @@
-# Gerry Engine v0.5.0 API Cheatsheet
+# Gerry Engine v0.6.1 API Cheatsheet
 
 Generated mechanically from `packages/gameplay/src/types.ts` and `packages/cli/src/index.mjs`. Do not edit by hand.
 
@@ -62,7 +62,7 @@ input.down(a: ActionId): boolean; input.pressed(a: ActionId): boolean; input.rel
 input.axis(a: Axis): number; input.builtin: { jump, primaryFire, interact, sprint }
 camera.set(x: number, y: number, z: number, qx: number, qy: number, qz: number, qw: number): void
 camera.useBuiltinFps(enabled: boolean): void; camera.pose: { x,y,z, fx,fy,fz, qx,qy,qz,qw }
-// scene, commands, ui
+// scene, vfx, commands, ui
 scene.load(urlOrData: string | GerrySceneV1 | ArrayBuffer | U...): Promise<GerrySceneV1>
 scene.setGroup(nameOrId: string | number, enabled: boolean, gain?: number): boolean
 scene.setReverbZone(name: string): boolean; scene.emitterVoice(id: string): VoiceId | undefined
@@ -71,7 +71,15 @@ scene.setNodePose(name: string, x: number, y: number, z: number, qx?: number, qy
 scene.setNodeOffset(name: string, dx: number, dy: number, dz: number, qx?: number, qy?: number, qz?: number, qw?: number, scale?: number): boolean
 scene.entity(id: string): Entity | undefined; scene.entitiesByTag(tagOrName: string | number): Entity[]
 scene.setLook(patch: LookDevPatch): void; scene.applyLookPreset(preset: LookPresetName): void
-scene.getLook(): LookDevConfig; commands.on(name: K, handler: (payload: CommandPayloadOf<CommandMapOf...): () => void
+scene.getLook(): LookDevConfig; vfx.burst(opts?: VfxBurstOptions): number
+vfx.spawnEmitter(opts?: VfxEmitterOptions): EmitterHandle
+vfx.setEmitterPosition(handle: EmitterHandle, x: number, y: number, z: number): boolean
+vfx.stopEmitter(handle: EmitterHandle): boolean
+vfx.attachTrail(entity: Entity, opts?: VfxEntityTrailOptions): TrailHandle
+vfx.spawnTrail(opts?: VfxTrailOptions): TrailHandle
+vfx.pushTrailPoint(handle: TrailHandle, x: number, y: number, z: number): boolean
+vfx.detachTrail(handle: TrailHandle): boolean; vfx.clear(): void
+commands.on(name: K, handler: (payload: CommandPayloadOf<CommandMapOf...): () => void
 commands.on(name: string, handler: (payload: TPayload) => TResult | Promis...): () => void
 ui.emit(kind: number | string, payload?: unknown): void; ui.state[slotName]
 ```

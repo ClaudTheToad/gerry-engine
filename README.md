@@ -255,14 +255,14 @@ Condition 3D/2D assets, inspect scenes, execute headless games, and drive AI age
 Artifact size telemetry tracked in `release-manifest.json` (regenerated during release builds via `scripts/gen-claims.mjs`), alongside Criterion native simulation, AI/navigation, Audio DSP Gate 0.4, and suite measurements (`rustc 1.98.1`, `pnpm 10.22.0`, `Vite 8.4.6`, `Vitest 5.1.2`, `Playwright 1.66.1`, AMD Ryzen 9 7950X3D workstation):
 
 <!-- claims:start -->
-<!-- Generated from release-manifest.json (v0.5.0) — do not edit by hand -->
+<!-- Generated from release-manifest.json (v0.6.1) — do not edit by hand -->
 
 | Artifact | Raw | Gzip-9 | Brotli-11 | SHA-256 (prefix) |
 | :--- | ---: | ---: | ---: | :--- |
-| `gerry_sim_simd128.wasm` | 2296.7 KB | 857.4 KB | 641.8 KB | `a64ce5ed4a12...` |
-| `gerry_sim_relaxed.wasm` | 2360.9 KB | 865.2 KB | 642.3 KB | `7ebff7a8dea1...` |
-| `gerry_sim_2d_simd128.wasm` | 1730.0 KB | 691.6 KB | 528.7 KB | `333a9e6eeb83...` |
-| `gerry_sim_2d_relaxed.wasm` | 1772.3 KB | 696.9 KB | 530.5 KB | `d2f743c77444...` |
+| `gerry_sim_simd128.wasm` | 2296.7 KB | 857.4 KB | 641.5 KB | `1d5a23a1421f...` |
+| `gerry_sim_relaxed.wasm` | 2360.9 KB | 865.2 KB | 642.3 KB | `eab539cbc30c...` |
+| `gerry_sim_2d_simd128.wasm` | 1730.0 KB | 691.6 KB | 528.4 KB | `6b13bd3d5125...` |
+| `gerry_sim_2d_relaxed.wasm` | 1772.3 KB | 697.0 KB | 530.9 KB | `d786771c4993...` |
 | `gerry_audio_dsp.wasm` | 90.2 KB | 30.9 KB | 25.5 KB | `9de069c4003c...` |
 | `gerry_audio_dsp.lite.wasm` | 70.4 KB | 27.8 KB | 23.1 KB | `4aa67930f583...` |
 
@@ -274,7 +274,7 @@ Artifact size telemetry tracked in `release-manifest.json` (regenerated during r
 | `@gerry-engine/audio-host` | 240.9 KB | 84.6 KB | 72.1 KB |
 | `@gerry-engine/audio-pack` | 8.1 KB | 3.8 KB | 3.4 KB |
 | `@gerry-engine/audio-three` | 3.0 KB | 1.4 KB | 1.3 KB |
-| `@gerry-engine/gameplay` | 209.1 KB | 67.8 KB | 60.2 KB |
+| `@gerry-engine/gameplay` | 209.4 KB | 67.9 KB | 60.3 KB |
 | `@gerry-engine/mcp` | 182.4 KB | 56.6 KB | 50.1 KB |
 | `@gerry-engine/platform-input` | 45.3 KB | 10.9 KB | 9.7 KB |
 | `@gerry-engine/renderer-webgpu` | 453.0 KB | 127.7 KB | 107.1 KB |

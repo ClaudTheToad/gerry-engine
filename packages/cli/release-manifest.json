@@ -11,26 +11,26 @@
     {
       "role": "sim-simd128",
       "name": "gerry_sim_simd128.wasm",
-      "sha256": "a64ce5ed4a12188177e3d26ffd23a19aa69c2aef0cc4e5bf6428b34f5498fbfa",
+      "sha256": "1d5a23a1421f595848ad8e658578e5562a7f8ed324ec94319e8b13f828b0e303",
       "bytes": 2296669
     },
     {
       "role": "sim-relaxed",
       "name": "gerry_sim_relaxed.wasm",
-      "sha256": "7ebff7a8dea1768c2a5113b03a85bc2363328641612ba15c216d6da27b3712da",
+      "sha256": "eab539cbc30cb7e688fe4bb49dc86a6d4aa441bd027d850a87a5014f9f5c3788",
       "bytes": 2360935
     },
     {
       "role": "sim-2d-simd128",
       "name": "gerry_sim_2d_simd128.wasm",
-      "sha256": "333a9e6eeb83d419d6a294e69bdaaf6160237e5a6fbe417ae91c98b8efb614b0",
-      "bytes": 1729978
+      "sha256": "6b13bd3d5125b1217419b77510f8cc8a57d2c8d8a6977b4465181a847c7de351",
+      "bytes": 1729982
     },
     {
       "role": "sim-2d-relaxed",
       "name": "gerry_sim_2d_relaxed.wasm",
-      "sha256": "d2f743c774444d08d63321253c46332b12cfba5565f5f50cf7c7506039a726ae",
-      "bytes": 1772336
+      "sha256": "d786771c4993c06d8c57033639d4251e4431d902aeda69a244802ec66403e599",
+      "bytes": 1772332
     },
     {
       "role": "audio-dsp",

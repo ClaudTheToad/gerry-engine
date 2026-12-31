@@ -113,6 +113,9 @@ jobs:
           cargo clippy --locked -p gerry-sim --no-default-features --features dim2 --all-targets -- -D warnings
           cargo clippy --locked -p gerry-sim --features deterministic --all-targets -- -D warnings
           cargo clippy --locked -p gerry-sim --no-default-features --features dim2,deterministic --all-targets -- -D warnings
+          cargo clippy --locked -p gerry-engine --no-default-features --features abi --all-targets -- -D warnings
+          cargo clippy --locked -p gerry-engine --no-default-features --features abi,sim,dim2,deterministic,audio,audio-encoder --all-targets -- -D warnings
+          cargo clippy --locked -p gerry-engine --target wasm32-unknown-unknown --no-default-features --features abi,sim,dim3 -- -D warnings
 
       - name: Run Rust workspace unit & ABI tests (dim3 default)
         run: cargo test --locked --workspace
@@ -122,6 +125,11 @@ jobs:
           cargo test --locked -p gerry-sim --no-default-features --features dim2
           cargo test --locked -p gerry-sim --features deterministic
           cargo test --locked -p gerry-sim --no-default-features --features dim2,deterministic
+
+      - name: Test gerry-engine feature matrix (abi, dim2+deterministic+audio+encoder)
+        run: |
+          cargo test --locked -p gerry-engine --no-default-features --features abi
+          cargo test --locked -p gerry-engine --no-default-features --features abi,sim,dim2,deterministic,audio,audio-encoder
 
       - name: Verify Criterion benchmark target compiles
         run: cargo bench --locked -p gerry-sim --no-run
@@ -188,6 +196,9 @@ jobs:
           cargo check --locked -p gerry-sim --target wasm32-unknown-unknown
           cargo check --locked -p gerry-sim --target wasm32-unknown-unknown --features relaxed-simd
           cargo check --locked -p gerry-audio-dsp --target wasm32-unknown-unknown
+          cargo check --locked -p gerry-engine --no-default-features --features abi --all-targets
+          cargo check --locked -p gerry-engine --no-default-features --features abi,sim,dim2,deterministic,audio,audio-encoder --all-targets
+          cargo check --locked -p gerry-engine --target wasm32-unknown-unknown --no-default-features --features abi,sim,dim3
 
   rust-audit:
     name: Rust Security Advisory Audit (Cargo.lock)

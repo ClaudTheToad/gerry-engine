@@ -258,6 +258,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gerry-engine"
+version = "0.6.1"
+dependencies = [
+ "gerry-abi",
+ "gerry-audio-dsp",
+ "gerry-sim",
+]
+
+[[package]]
 name = "gerry-sim"
 version = "0.6.1"
 dependencies = [
