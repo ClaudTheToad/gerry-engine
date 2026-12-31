@@ -1,6 +1,6 @@
 # Standalone Game Template & `gerry` CLI
 
-Create a standalone Gerry Engine project without cloning the monorepo or installing Rust:
+Create a standalone **Gerry Engine v0.6.1** project without cloning the monorepo or installing Rust:
 
 ```bash
 npm create gerry-game@latest my-game
@@ -19,16 +19,18 @@ my-game/
 ├── vite.config.ts            # Uses gerryEngine({ sceneBundlesDir? }) & createBasisEsmShimPlugin()
 ├── tsconfig.json
 ├── playwright.config.ts
-├── LICENSE-APACHE
-├── LICENSE-MIT
+├── LICENSE-CC-BY-4.0         # Creative Commons Attribution 4.0 International
+├── AGENTS.md                 # Concise project-local game authoring & CLI rules
+├── assets/
+│   └── level.gscene.json     # Starter gerry.scene/1 Look-Dev & height fog manifest
 ├── public/
-│   ├── _headers              # COOP/COEP/CORP + strict CSP + isolated Basis worker CSP
+│   ├── _headers              # COOP/COEP/CORP + strict CSP + isolated Basis worker CSP + .gscnb MIME
 │   ├── favicon.svg
 │   └── manifest.webmanifest
 ├── src/
-│   ├── game.ts               # defineGame() quickstart (sim thread; 3D or 2D template)
+│   ├── game.ts               # defineGame() quickstart (Look-Dev, procedural PBR, 3D or 2D template)
 │   ├── game.worker.ts        # hostGameWorker(() => import('./game'))
-│   ├── main.ts               # Lazy createGame() bootstrap (keeps Mode A entry small)
+│   ├── main.ts               # Lazy createGame() bootstrap (keeps Mode A entry < 10 KB)
 │   ├── styles.css
 │   └── vite-env.d.ts
 ├── e2e/smoke.spec.ts         # Playwright boot & Wasm 200 verification
@@ -63,8 +65,10 @@ my-game/
   - `GERRY_OFFLINE=1`: Fails fast on remote cache misses (exit code `3`) with remediation instructions, while still permitting verified local-directory mirrors.
   - `GERRY_STRICT=1`: Enforces mandatory Sigstore attestation verification.
 
-### Diagnostics, Scenes & Upgrades
+### Diagnostics, Scenes, Simulation & Upgrades
 
 - `gerry doctor [--url <http://...>] [--bundle <distDir>] [--max-entry-bytes <N>]`: Checks Node.js engine compatibility (`^22.22.2 || ^24.15.0 || >=26.0.0`), `public/_headers` COOP/COEP + CSP isolation, `gerry.lock.json` vs `package.json` parity, instantiates cached `.wasm` binaries to verify `sim_abi_version()` / `dsp_abi_version()`, and (with `--bundle dist`) audits the Mode A eager startup JS graph (`<= 160 KiB` default limit and zero eager `three` imports).
 - `gerry cook scene <level.gscene.json> [--bundle [<out.gscnb>]]` / `gerry cook bundle <level.gscene.json> --out public/scenes/level.gscnb`: Validates `gerry.scene/1` manifests and packs single-fetch binary `.gscnb` containers (`gerry.gscene.bin/1`).
+- `gerry cook mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--specular-aa]`: Quantizes `.glb` meshes with 3-tier LODs and optional `0.08` roughness Specular AA clamping.
+- `gerry inspect <scene.gscene.json|.gscnb|.glb|.gcol> --strict --json` & `gerry sim src/game.ts --ticks 300 --spatial-check --assert-determinism --json`: Passive spatial/schema inspection and headless deterministic simulation verification.
 - `gerry upgrade [--to X.Y.Z]`: Updates `@gerry-engine/*` pins in `package.json` and `gerry.lock.json` in lockstep, refusing unsafe cross-minor downgrades unless `--force` is supplied.

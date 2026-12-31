@@ -14,10 +14,11 @@ Built with **Gerry Engine {{ENGINE_VERSION}}** (`{{MODE}}` mode, `{{LOOK_PRESET}
 - `{{PM_RUN}} doctor`: Check Node.js version, COOP/COEP `_headers`, lock parity, and Wasm ABI version (run `{{PM_EXEC}} gerry doctor --bundle dist` after `build` to verify the Mode A entry budget)
 - `{{PM_RUN}} upgrade`: Upgrade `@gerry-engine/*` packages and `gerry.lock.json`
 
-## Look-Dev, Procedural PBR & Live Inspector
+## Look-Dev, Procedural PBR, VFX & Live Inspector
 
 - **Starter Look-Dev (`src/game.ts` & `assets/level.gscene.json`)**: Boots with `g.scene.applyLookPreset('{{LOOK_PRESET}}')` and zero-fetch procedural PBR surfaces (`materialPreset: 'painted-steel' | 'concrete' | 'brushed-metal'`, `antiTiling: 'hex'`, `specularAa: true`).
-- **Live Tweaks & Presets**: Switch across `'foundry-breach'`, `'golden-hour'`, `'alpine-daylight'`, `'overcast-noir'`, `'neon-cyber'`, and `'studio-clean'` via `g.scene.applyLookPreset(...)` / `g.scene.setLook(...)` or import preset metadata without Three.js from `@gerry-engine/runtime/look`.
+- **Live Tweaks & Presets**: Switch across `'foundry-breach'`, `'golden-hour'`, `'alpine-daylight'`, `'overcast-noir'`, `'neon-cyber'`, and `'studio-clean'` via `g.scene.applyLookPreset(...)` / `g.scene.setLook(...)` (supports SMAA, Contact Shadows, Dual-Kawase Bloom, Godrays, RCAS sharpening, and SH9 probes) or import preset metadata without Three.js from `@gerry-engine/runtime/look`.
+- **Particles & Ribbons (`g.vfx`)**: Trigger deterministic bursts, continuous emitters, and soft-depth ribbons (`g.vfx.burst`, `g.vfx.spawnEmitter`, `g.vfx.attachTrail`) using WebGPU Compute SoA + Indirect Instancing (and CPU SoA fallback on WebGL 2).
 - **Live Inspector**: Open `?inspector=1` to attach `EngineInspectorController` (`window.__GERRY_INSPECTOR__`), or open a second tab at `?noBoot=1&companion=1` in inspector-enabled shells.
 
 ## Binary Scene Bundles (`.gscnb`)
@@ -34,4 +35,4 @@ Cook `.gscene.json` scenes into single-fetch binary `.gscnb` containers under `p
 
 ## License
 
-Dual-licensed under `Apache-2.0 OR MIT`. See `LICENSE-APACHE` and `LICENSE-MIT`.
+Licensed under `CC-BY-4.0` ([Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/)). See `LICENSE-CC-BY-4.0`.

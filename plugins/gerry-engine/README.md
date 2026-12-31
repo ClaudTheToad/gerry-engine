@@ -1,11 +1,11 @@
 # Gerry Engine Multi-Harness Plugin (`gerry-engine`)
 
-Portable agent plugin, lifecycle hooks, skills, specialized agents, and standalone MCP bundle for **Gerry Engine** across Antigravity, Claude Code, Claude Desktop, Cursor, Windsurf, VS Code Copilot, OpenAI Codex, and raw CLI.
+Portable agent plugin, lifecycle hooks, skills, specialized agents, and standalone MCP bundle for **Gerry Engine v0.6.1** (`CC-BY-4.0`) across Antigravity, Claude Code, Claude Desktop, Cursor, Windsurf, VS Code Copilot, OpenAI Codex, and raw CLI.
 
 ## Structure
 
 - `plugin.json` — Strict Antigravity plugin manifest (`name: "gerry-engine"`).
-- `mcp_config.json` — Plugin-scoped MCP server (`gerry-mcp`, namespaced cleanly without collisions).
+- `mcp_config.json` — Plugin-scoped MCP server (`gerry-mcp`, namespaced cleanly without collisions, exposing Look-Dev `set_look`/`apply_preset`, `gerry_live_inspect`, `gerry_visual_proof`, `gerry_sim`, `gerry_cook`, and `gerry_eval_rsi`).
 - `hooks.json` & `hooks/*.mjs` — Cross-platform (`cmd /c` + `sh -c`) lifecycle hooks:
   - `SessionStart` (`hooks/session-truth.mjs`): fast parity & Wasm check (`{}` when clean).
   - `PreToolUse` (`hooks/pre-tool-guard.mjs`): blocks hand-edits to generated artifacts, catastrophic shell commands, Windows PS 5.1 `&&`/`||`/`&` chaining, and `pnpm <script> -- --flag`.

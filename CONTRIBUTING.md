@@ -63,34 +63,37 @@ pnpm dev
 
 ### Feature Matrix & Wasm Target Verification (Rust)
 
-Because `cargo test --workspace` only compiles the default `dim3` host target of `gerry-sim`, run the full feature and `wasm32-unknown-unknown` Clippy/test matrix when touching simulation, physics, acoustics, or DSP code:
+Because `cargo test --workspace` only compiles the default `dim3` host target of `gerry-sim` and `gerry-engine`, run the full feature and `wasm32-unknown-unknown` Clippy/test matrix when touching simulation, physics, acoustics, DSP, or facade crate code:
 
 ```bash
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked -p gerry-sim --target wasm32-unknown-unknown -- -D warnings
 cargo clippy --locked -p gerry-sim --target wasm32-unknown-unknown --features relaxed-simd -- -D warnings
 cargo clippy --locked -p gerry-audio-dsp --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --locked -p gerry-engine --target wasm32-unknown-unknown --no-default-features --features abi,sim,dim3 -- -D warnings
 cargo clippy --locked -p gerry-sim --no-default-features --features dim2 --all-targets -- -D warnings
 cargo clippy --locked -p gerry-sim --features deterministic --all-targets -- -D warnings
 cargo clippy --locked -p gerry-sim --no-default-features --features dim2,deterministic --all-targets -- -D warnings
+cargo clippy --locked -p gerry-engine --no-default-features --features abi,sim,dim2,deterministic --all-targets -- -D warnings
 
 cargo test --locked -p gerry-sim --no-default-features --features dim2
 cargo test --locked -p gerry-sim --features deterministic
 cargo test --locked -p gerry-sim --no-default-features --features dim2,deterministic
+cargo test --locked -p gerry-engine
 cargo bench --locked -p gerry-sim --no-run
 ```
 
 ## Cross-Layer ABI Codegen Rule
 
-`packages/abi/src/index.ts` is **auto-generated** from Rust `#[repr(C)]` definitions and `core::mem::offset_of!` assertions in `crates/gerry-abi`.
+`packages/abi/src/index.ts` and `packages/audio-host/src/abi.generated.ts` are **auto-generated** from Rust `#[repr(C)]` definitions and `core::mem::offset_of!` assertions in `crates/gerry-abi`.
 
-- **Never edit `packages/abi/src/index.ts` by hand.**
+- **Never edit generated bindings by hand.**
 - After changing any struct, constant, or offset in `crates/gerry-abi`, regenerate and verify:
   ```bash
   cargo run -p xtask -- codegen-abi
   cargo run -p xtask -- codegen-abi --check
   ```
-- CI runs `cargo run -p xtask -- codegen-abi --check` and fails if TypeScript bindings drift from Rust.
+- CI runs `cargo run --locked -p xtask -- codegen-abi --check` (alongside `pnpm gen:schemas --check` and `pnpm gen:agent-context --check`) and fails if generated bindings or agent docs drift.
 
 ## Code Style & Quality Standards
 
@@ -98,7 +101,7 @@ cargo bench --locked -p gerry-sim --no-run
   - Format all crates with `cargo fmt --all` (CI enforces `cargo fmt --all -- --check`).
   - Zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`.
   - Keep fixed-memory static arenas genuinely zero-initialized (`.bss`) so Wasm binaries stay compact and well below the W3C/V8 data-segment limit.
-  - Keep `crates/gerry-abi` and `crates/gerry-audio-dsp` strictly `#![no_std]` on `wasm32-unknown-unknown` with zero JS imports.
+  - Keep `crates/gerry-abi`, `crates/gerry-audio-dsp`, and `crates/gerry-engine` (with `sim` disabled) strictly `#![no_std]` on `wasm32-unknown-unknown` with zero JS imports.
   - Never enable global `+relaxed-simd` on deterministic simulation/physics code paths.
 - **TypeScript / WebGPU / AudioWorklet**:
   - Maintain strict zero-allocation invariants inside `processQuantum()`, render loops, and `ZeroGcTelemetryHud`.
@@ -129,4 +132,4 @@ When publishing a new fork or repository instance:
 
 ## License
 
-By contributing to Gerry Engine, you agree that your contributions will be dual-licensed under the [Apache License, Version 2.0](./LICENSE-APACHE) or the [MIT License](./LICENSE-MIT), at your option.
+By contributing to Gerry Engine, you agree that your contributions will be licensed under the [Creative Commons Attribution 4.0 International License (`CC-BY-4.0`)](./LICENSE-CC-BY-4.0).

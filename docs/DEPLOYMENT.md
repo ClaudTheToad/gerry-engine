@@ -1,8 +1,8 @@
 # Gerry Engine Static Deployment & Live Inspector Guide
 
-Gerry Engine runs identically across static hosts with and without cross-origin isolation headers by automatically selecting **Mode A** or **Mode B** at boot.
+Gerry Engine (`v0.6.1`) runs identically across static hosts with and without cross-origin isolation headers by automatically selecting **Mode A** or **Mode B** at boot.
 
-> **Playable Showcase Link:** The legacy GitHub Pages showcase deployment has been retired. A direct link to a playable game built on Gerry Engine will be added to [`README.md`](../README.md) once ready. You can still build or run `apps/sandbox` locally (`pnpm dev` / `pnpm build`) or deploy it to any static host.
+> **Local Showcase & Web Homepage:** Run `pnpm dev` (or build `apps/sandbox`) to launch the refreshed **Gerry Engine v0.6.1** showcase (*The Foundry Breach* 3D + *Sector 2D*), featuring the updated launch curtain, 4-tab Live Inspector (`Render & Bundle`, `AI & Nav`, `Audio & Hash`, `Look-Dev`), and strict-CSP zero-reflow HUD.
 
 ## Mode B (Standard Static Hosts & WebViews) vs Mode A (Cloudflare Pages)
 
@@ -14,7 +14,7 @@ Gerry Engine runs identically across static hosts with and without cross-origin 
 | **Cross-Origin Isolation (`COOP` / `COEP`)** | `crossOriginIsolated === false` | `crossOriginIsolated === true` (`same-origin` + `require-corp`) |
 | **Execution Architecture** | **Mode B**: Lazily loaded Main-Thread `EngineRuntimeCore` + `LocalBufferInputTransport` + `4 × 4,224 B` Transferable `MessagePort` pool | **Mode A**: Dedicated Sim/Render Worker + `OffscreenCanvas` + lock-free `SharedArrayBuffer` |
 | **Strict Layered CSP** | Host-dependent | Enforced (`default-src 'self'`, `script-src 'self' 'wasm-unsafe-eval'`, isolated `/assets/basis-transcoder.worker*` CSP) |
-| **Mode A Eager Entry Budget** | N/A (`?forceModeB=1` or non-isolated fallback) | **`<= 160 KiB` (`163,840 B`)** & **`0` eager `three` imports** (`apps/sandbox`: `6,944 B`; `create-gerry-game` starter: `< 10 KB`) |
+| **Mode A Eager Entry Budget** | N/A (`?forceModeB=1` or non-isolated fallback) | **`<= 160 KiB` (`163,840 B`)** & **`0` eager `three` imports** (`apps/sandbox`: `~7 KB`; `create-gerry-game` starter: `< 10 KB`) |
 | **Transport Compression & Caching** | Host-dependent | Edge **Brotli-11** + `Cache-Control: public, max-age=31536000, immutable` on `/assets/*` |
 
 ---
@@ -88,7 +88,7 @@ Gerry Engine's `@gerry-engine/runtime/inspector` (`EngineInspectorController`) i
 
 1. **Attach the Live Inspector (`?inspector=1`)**:
    - Append `?inspector=1` (or `?inspector=true`) to any `createGame()` app URL (or pass `inspector: true` in `createGame()`).
-   - Exposes `game.inspector` and `window.__GERRY_INSPECTOR__` with live `snapshot()`, `requestMetrics()`, `requestNavSnapshot()`, `requestAiSnapshot()`, `requestWorldStateHash()`, Look-Dev controls (`setLook()`, `applyLookPreset()`, `getLook()`), `setGtaoEnabled()`, debug overlays (`setNavDebug()`, `setCollisionDebug()`, `setDebugDraw()`), `stepTicks()`, `injectInput()`, `setCameraPose()`, `queryPhysics()`, `navQuery()`, `audioTelemetry()`, and `BroadcastChannel('gerry-inspector')` sync.
+   - Exposes `game.inspector` and `window.__GERRY_INSPECTOR__` with live `snapshot()`, `subscribe()`, `requestMetrics()`, `requestNavSnapshot()`, `requestAiSnapshot()`, `requestWorldStateHash()`, Look-Dev controls (`setLook()`, `applyLookPreset()`, `getLook()` across Sky Dome, Sun/Hemi, Fog modes, Tone Mapping, SMAA/FXAA, Dual/Legacy Bloom, Godrays, RCAS sharpening, SH9 probes, Color Grading, and `.gscene.json` export), `setGtaoEnabled()`, debug overlays (`setNavDebug()`, `setCollisionDebug()`, `setDebugDraw()`), `stepTicks()`, `injectInput()`, `setCameraPose()`, `queryPhysics()`, `navQuery()`, `audioTelemetry()`, `executeInspectQuery()`, and `BroadcastChannel('gerry-inspector')` sync.
 2. **Pop-Out Companion Window (`?noBoot=1&companion=1`)**:
    - Open a second same-origin browser tab/window to `/?noBoot=1&companion=1` (or click **Pop-Out Companion** inside the `apps/sandbox` Inspector drawer).
    - `?noBoot=1` suppresses launching a duplicate Wasm/WebGPU runtime on the companion tab, while `?companion=1` mounts `#ge-inspector-companion` and requests live `INSPECTOR_SNAPSHOT` telemetry over `BroadcastChannel('gerry-inspector')` (keeping primary-tab rendering unobstructed and avoiding extra GPU contexts).

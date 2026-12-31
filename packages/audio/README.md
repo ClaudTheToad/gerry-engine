@@ -1,6 +1,6 @@
 # `@gerry-engine/audio`
 
-Ergonomic 3D psychoacoustic WebAudio + `#![no_std]` Wasm DSP engine.
+Ergonomic 3D psychoacoustic WebAudio + `#![no_std]` Wasm DSP engine (`v0.6.1`).
 
 - Continuous HRTF (Woodworth ITD + duplex-theory ILD + Top-8 direct 3-biquad Cytomic HRIR)
 - 5-ray cross-aperture acoustic occlusion (`BoxOccluders` with optional wall thickness `engine-v2-thickness` + custom `raycast` callback)
@@ -23,3 +23,7 @@ const audio = await createSpatialAudio();
 const shot = await audio.load('/sfx/shot.wav');
 audio.play(shot, { position: [4, 1.7, -6], bus: 'combat' });
 ```
+
+## License
+
+Licensed under `CC-BY-4.0`. See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.
