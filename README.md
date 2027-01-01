@@ -260,9 +260,9 @@ Artifact size telemetry tracked in `release-manifest.json` (regenerated during r
 | Artifact | Raw | Gzip-9 | Brotli-11 | SHA-256 (prefix) |
 | :--- | ---: | ---: | ---: | :--- |
 | `gerry_sim_simd128.wasm` | 2296.7 KB | 857.4 KB | 641.5 KB | `1d5a23a1421f...` |
-| `gerry_sim_relaxed.wasm` | 2360.9 KB | 865.2 KB | 642.3 KB | `eab539cbc30c...` |
+| `gerry_sim_relaxed.wasm` | 2360.9 KB | 865.0 KB | 642.4 KB | `eab539cbc30c...` |
 | `gerry_sim_2d_simd128.wasm` | 1730.0 KB | 691.6 KB | 528.4 KB | `6b13bd3d5125...` |
-| `gerry_sim_2d_relaxed.wasm` | 1772.3 KB | 697.0 KB | 530.9 KB | `d786771c4993...` |
+| `gerry_sim_2d_relaxed.wasm` | 1772.3 KB | 697.0 KB | 530.4 KB | `d786771c4993...` |
 | `gerry_audio_dsp.wasm` | 90.2 KB | 30.9 KB | 25.5 KB | `9de069c4003c...` |
 | `gerry_audio_dsp.lite.wasm` | 70.4 KB | 27.8 KB | 23.1 KB | `4aa67930f583...` |
 
@@ -278,7 +278,7 @@ Artifact size telemetry tracked in `release-manifest.json` (regenerated during r
 | `@gerry-engine/mcp` | 182.4 KB | 56.6 KB | 50.2 KB |
 | `@gerry-engine/platform-input` | 45.3 KB | 10.9 KB | 9.7 KB |
 | `@gerry-engine/renderer-webgpu` | 453.0 KB | 127.7 KB | 107.1 KB |
-| `@gerry-engine/runtime` | 149.5 KB | 43.8 KB | 39.3 KB |
+| `@gerry-engine/runtime` | 149.5 KB | 43.9 KB | 39.4 KB |
 | `@gerry-engine/ui-layer` | 55.5 KB | 13.3 KB | 11.7 KB |
 <!-- claims:end -->
 

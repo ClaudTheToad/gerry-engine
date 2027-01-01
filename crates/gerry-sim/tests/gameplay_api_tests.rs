@@ -984,9 +984,9 @@ fn gameplay_api_ai_opcodes_features_budgets_and_determinism() {
             assert_eq!(info1.budget.los_rays_per_tick, 256);
             assert_eq!(info1.stats.active_agents, 2);
             assert_eq!(info1.stats.lod_counts[AI_LOD_REDUCED as usize], 1);
-            let dbg_ptr = sim_debug_draw_ptr();
-            assert!(!dbg_ptr.is_null());
-            let dbg = &*dbg_ptr;
+            let dbg = sim_debug_draw_ptr()
+                .as_ref()
+                .expect("expected initialized DebugDrawBuffer");
             assert_eq!(dbg.header.magic, AI_DEBUG_MAGIC);
             assert_eq!(dbg.header.version, AI_ABI_VERSION);
             assert!(dbg.header.count > 0);
@@ -1033,7 +1033,10 @@ fn gameplay_api_ai_opcodes_features_budgets_and_determinism() {
             assert_eq!((*sim_ai_info_ptr()).stats.active_agents, 0);
             // agent_a was despawned (removed from both AiWorld and NavWorld); agent_b only had AI removed
             assert_eq!((*sim_nav_stats_ptr()).near_agents, 1);
-            assert_eq!((*sim_debug_draw_ptr()).header.count, 0);
+            let dbg = sim_debug_draw_ptr()
+                .as_ref()
+                .expect("expected initialized DebugDrawBuffer");
+            assert_eq!(dbg.header.count, 0);
 
             push_cmd(GameCommand {
                 opcode: GAME_OP_DESPAWN,
