@@ -23,7 +23,7 @@ npx create-gerry-game my-game --yes --pm pnpm --mode 3d
 
 ## Scaffold Contents
 
-Generates a standalone Vite 8 + TypeScript + Playwright project with COOP/COEP + strict multi-host CSP `public/_headers` (Cloudflare Pages & Netlify compatible), `gerry.lock.json`, lazy Mode A `createGame()` + `hostGameWorker()` (`src/main.ts`, `src/game.worker.ts`, `src/game.ts` with procedural PBR + Look-Dev), `assets/level.gscene.json`, `.gscnb` binary scene bundle scripts (`cook:scene`, `inspect`, `sim`, `doctor:bundle`), `AGENTS.md`, and CI checks (`gerry wasm verify`, `gerry doctor --bundle dist`).
+Generates a standalone Vite 8 + TypeScript + Playwright project with COOP/COEP + strict multi-host CSP `public/_headers` (Cloudflare Pages & Netlify compatible, entry-scoped document CSP + `/assets/*.gscnb`, `/wasm/*`, `/manifest.webmanifest`), `gerry.lock.json`, lazy Mode A `createGame()` + `hostGameWorker()` (`src/main.ts`, `src/game.worker.ts`, `src/game.ts` with procedural PBR + Look-Dev), `assets/level.gscene.json`, `.gscnb` binary scene bundle scripts (`cook:scene`, `inspect`, `sim`, `doctor:bundle`), `AGENTS.md`, and CI checks (`gerry wasm verify`, `gerry doctor --bundle dist`).
 
 ## Multi-Host Deployment Presets (Mode A)
 

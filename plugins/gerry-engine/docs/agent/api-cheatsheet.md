@@ -7,7 +7,7 @@ Generated mechanically from `packages/gameplay/src/types.ts` and `packages/cli/s
 - `@gerry-engine/gameplay`: `AI_NO_TILED_GOAL`, `AI_TUNE_FLAG_BT_TREE`, `AI_TUNE_FLAG_NAV_SLOT`, `AI_TUNE_FLAG_ORCA_HORIZON`, `AI_TUNE_FLAG_PERSONALITY`, `AI_TUNE_FLAG_ROLE`, `AI_TUNE_FLAG_TILED_GOAL`, `AiBrainKind`, `AiBudgetWord`, `AiDefField`, `AiInfluenceLayer`, `AiQualityTier`, `AiRelation`, `AiRoleCode`, `AiTacticalQueryKind`, `GerrySdkError`, `LOOK_PRESET_NAMES`, `NONE_ENTITY`, `cmd`, `createGame`, `defineBehavior`, `defineGame`, `packAiAgentExtWord`, `packAiAgentWord`, `resolveStrictMode`, `shapes`, `suggestClosestKey`
 - `@gerry-engine/gameplay/worker`: `hostGameWorker`
 - `@gerry-engine/gameplay/headless`: `GerrySdkError`, `RecordingAudioTransport`, `createHeadlessGame`, `createReplayTrace`, `createSpatialOracle`, `normalizeReplayTrace`, `verifyDeterminism`
-- `@gerry-engine/runtime/{flags,bootstrap,inspector,look}`, `@gerry-engine/renderer-webgpu/look`, `@gerry-engine/ui-layer/loading-curtain`, `@gerry-engine/audio-host/{uploader,gate,worklet-entry}`
+- `@gerry-engine/runtime/{flags,bootstrap,inspector,look,bugreport,errors}`, `@gerry-engine/renderer-webgpu/look`, `@gerry-engine/ui-layer/{loading-curtain,error-banner}`, `@gerry-engine/audio-host/{host,uploader,gate,worklet-entry}`
 
 ## Manifest & Scene Descriptor Fields
 

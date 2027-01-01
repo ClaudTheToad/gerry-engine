@@ -265,7 +265,7 @@ export function generateApiCheatsheet(repoRoot) {
     `- \`@gerry-engine/gameplay\`: \`${pkgExports.join('`, `')}\``,
     `- \`@gerry-engine/gameplay/worker\`: \`hostGameWorker\``,
     `- \`@gerry-engine/gameplay/headless\`: \`${headlessExports.join('`, `')}\``,
-    '- `@gerry-engine/runtime/{flags,bootstrap,inspector,look}`, `@gerry-engine/renderer-webgpu/look`, `@gerry-engine/ui-layer/loading-curtain`, `@gerry-engine/audio-host/{uploader,gate,worklet-entry}`',
+    '- `@gerry-engine/runtime/{flags,bootstrap,inspector,look,bugreport,errors}`, `@gerry-engine/renderer-webgpu/look`, `@gerry-engine/ui-layer/{loading-curtain,error-banner}`, `@gerry-engine/audio-host/{host,uploader,gate,worklet-entry}`',
     '',
     '## Manifest & Scene Descriptor Fields',
     '',

@@ -1,6 +1,6 @@
 # `gerry-engine`
 
-Unified Rust facade crate for **Gerry Engine** (`v0.6.6`), re-exporting cross-layer binary ABI contracts (`gerry-abi`), the AoSoA + Rapier/Parry simulation engine (`gerry-sim`), and the `#![no_std]` 3D spatial audio DSP engine (`gerry-audio-dsp`) behind a single dependency with unified feature flags and zero symbol or panic-handler collisions.
+Unified Rust facade crate for **Gerry Engine** (`v0.6.6`), re-exporting cross-layer binary ABI contracts (`gerry-abi`), the `#![no_std]` `#![forbid(unsafe_code)]` optimization core (`gerry-polish`), the AoSoA + Rapier/Parry simulation engine (`gerry-sim`), and the `#![no_std]` 3D spatial audio DSP engine (`gerry-audio-dsp`) behind a single dependency with unified feature flags and zero symbol or panic-handler collisions.
 
 ## Installation
 
@@ -38,6 +38,7 @@ gerry-engine = { version = "0.6.6", default-features = false, features = ["abi",
 ## Module Layout & Symbol Isolation
 
 - `gerry_engine::abi` — re-exports `gerry_abi`.
+- `gerry_engine::polish` — re-exports `gerry_polish` (`#![no_std]` `#![forbid(unsafe_code)]` warmup DAG, 256-bucket SSE LOD, `2Q-SIEVE!` residency planner, and adaptive quality governor; `PolishWorld` is also re-exported at root and in `prelude` when `sim` is active).
 - `gerry_engine::sim` — re-exports `gerry_sim` (compiled with `default-features = false` + selected dimension/determinism flags).
 - `gerry_engine::audio` — re-exports `gerry_audio_dsp` with `c-abi` **disabled**, preventing duplicate `#[panic_handler]` errors and avoiding raw `dsp_*` global `#[no_mangle]` symbol exports. Use `gerry_engine::AudioDsp` (`prelude::AudioDsp`) on native hosts, or depend directly on `gerry-audio-dsp` when compiling the standalone AudioWorklet `.wasm` `cdylib`.
 - `gerry_engine::prelude` — ergonomic imports for core ABI structs, `WorldSimulation`, `AoSoAWorld`, `DefaultPhysicsBackend`, `AudioDsp`, and crate metadata (`VERSION`, `LICENSE`, `active_features()`).

@@ -1,6 +1,6 @@
 //! Physics Query Pipeline Batch & Hit ABI (`crates/gerry-abi`).
 //!
-//! Zero-allocation `.bss`-resident `PhysicsQueryBuffer` (`36,928 B`, `align(64)`) shared between
+//! Zero-allocation `.bss`-resident `PhysicsQueryBuffer` (`49,216 B`, `align(64)`) shared between
 //! TypeScript (`@gerry-engine/gameplay`) and `gerry-sim`'s Rapier/Parry `QueryPipeline`.
 
 use bytemuck::{Pod, Zeroable};
@@ -248,7 +248,7 @@ impl Default for PhysicsQueryHeader {
     }
 }
 
-/// Complete `36,928`-byte (`64 B` header + `256 * 48 B` requests + `512 * 48 B` hits) `.bss` query buffer.
+/// Complete `49,216`-byte (`64 B` header + `256 * 64 B` requests + `512 * 64 B` hits) `.bss` query buffer.
 #[repr(C, align(64))]
 #[derive(Copy, Clone)]
 pub struct PhysicsQueryBuffer {

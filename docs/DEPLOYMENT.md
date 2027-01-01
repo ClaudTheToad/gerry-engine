@@ -18,19 +18,21 @@ npx gerry doctor --bundle dist --url https://your-game.example --json
    - `Cross-Origin-Embedder-Policy: require-corp`
    - `Cross-Origin-Resource-Policy: same-origin`
 2. **Strict Document Content-Security-Policy (NO `'unsafe-inline'`, NO `'unsafe-eval'`, NO `blob:` workers)**:
-   - Apply document CSP to HTML entry routes (`/`, `/index.html`, subpaths) rather than `/*` so `/assets/basis-transcoder.worker*` can keep its isolated CSP on **both** Cloudflare Pages and Netlify without Cloudflare-only `! Content-Security-Policy` overrides.
+   - Apply document CSP to HTML entry routes (`/`, `/index.html`, `/:subpath/`, `/:subpath/index.html`) rather than `/*` so `/assets/basis-transcoder.worker*` can keep its isolated CSP on **both** Cloudflare Pages and Netlify without Cloudflare-only `! Content-Security-Policy` overrides.
 3. **Basis Universal KTX2 Worker Isolation (`/assets/basis-transcoder.worker*`)**:
-   - `Content-Type: application/javascript; charset=utf-8`
-   - `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; worker-src 'self'; object-src 'none';`
-4. **Binary MIME Types**:
-   - `/scenes/*` and `/*.gscnb`: `Content-Type: application/octet-stream` + `Cross-Origin-Resource-Policy: same-origin`
-   - `/*.wasm`: `Content-Type: application/wasm`
+   - `Cross-Origin-Resource-Policy: same-origin`
+   - `Cache-Control: public, max-age=31536000, immutable`
+   - `Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'`
+4. **Binary MIME Types & Manifest**:
+   - `/scenes/*`, `/*.gscnb`, and `/assets/*.gscnb`: `Content-Type: application/octet-stream` + `Cross-Origin-Resource-Policy: same-origin`
+   - `/wasm/*` and `/:subpath/wasm/*`: `Content-Type: application/wasm` + `Cross-Origin-Resource-Policy: same-origin`
+   - `/manifest.webmanifest`: `Content-Type: application/manifest+json; charset=utf-8` + `Cross-Origin-Resource-Policy: same-origin`
 
 ---
 
 ## 1. Cloudflare Pages & Netlify (`public/_headers`)
 
-Both Cloudflare Pages and Netlify read `public/_headers` directly into `dist/_headers`. Scoping document CSP to entry routes avoids `! Content-Security-Policy` (which Netlify rejects):
+Both Cloudflare Pages and Netlify read `public/_headers` directly into `dist/_headers`. Scoping document CSP to entry routes avoids `! Content-Security-Policy` (which Netlify rejects) and multi-splat patterns:
 
 ```text
 /*
@@ -38,33 +40,37 @@ Both Cloudflare Pages and Netlify read `public/_headers` directly into `dist/_he
   Cross-Origin-Embedder-Policy: require-corp
   Cross-Origin-Resource-Policy: same-origin
   X-Content-Type-Options: nosniff
-  Referrer-Policy: no-referrer
+  Referrer-Policy: strict-origin-when-cross-origin
 
 /
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self';
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'
 
 /index.html
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self';
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'
 
 /:subpath/
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self';
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'
 
 /:subpath/index.html
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self';
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Resource-Policy: same-origin
+
+/:subpath/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Resource-Policy: same-origin
 
 /assets/basis-transcoder.worker*
-  Content-Type: application/javascript; charset=utf-8
-  Cross-Origin-Opener-Policy: same-origin
-  Cross-Origin-Embedder-Policy: require-corp
+  Cache-Control: public, max-age=31536000, immutable
   Cross-Origin-Resource-Policy: same-origin
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; worker-src 'self'; object-src 'none';
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'
 
 /:subpath/assets/basis-transcoder.worker*
-  Content-Type: application/javascript; charset=utf-8
-  Cross-Origin-Opener-Policy: same-origin
-  Cross-Origin-Embedder-Policy: require-corp
+  Cache-Control: public, max-age=31536000, immutable
   Cross-Origin-Resource-Policy: same-origin
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; worker-src 'self'; object-src 'none';
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'
 
 /scenes/*
   Content-Type: application/octet-stream
@@ -78,9 +84,29 @@ Both Cloudflare Pages and Netlify read `public/_headers` directly into `dist/_he
   Content-Type: application/octet-stream
   Cross-Origin-Resource-Policy: same-origin
 
-/assets/*.wasm
+/assets/*.gscnb
+  Content-Type: application/octet-stream
+  Cross-Origin-Resource-Policy: same-origin
+
+/:subpath/assets/*.gscnb
+  Content-Type: application/octet-stream
+  Cross-Origin-Resource-Policy: same-origin
+
+/wasm/*
   Content-Type: application/wasm
-  Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Resource-Policy: same-origin
+
+/:subpath/wasm/*
+  Content-Type: application/wasm
+  Cross-Origin-Resource-Policy: same-origin
+
+/manifest.webmanifest
+  Content-Type: application/manifest+json; charset=utf-8
+  Cross-Origin-Resource-Policy: same-origin
+
+/:subpath/manifest.webmanifest
+  Content-Type: application/manifest+json; charset=utf-8
+  Cross-Origin-Resource-Policy: same-origin
 ```
 
 ---

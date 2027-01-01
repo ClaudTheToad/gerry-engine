@@ -24,8 +24,9 @@ Internal monorepo contributor contract. For external game-building docs, read [`
 
 - **Eager startup cap**: Mode A main-thread JS entry + static deps must stay `<= 160 KiB` (`163,840 B`) with **`0` eager `three` imports** (`node packages/cli/bin/gerry.mjs doctor --bundle <distDir> --json`).
 - **Use split subpaths** (never import full barrels on Main Thread or Worklets):
-  - `@gerry-engine/runtime/{flags,bootstrap,inspector}`
-  - `@gerry-engine/audio-host/{uploader,gate}` (+ `/worklet-entry`)
+  - `@gerry-engine/runtime/{flags,bootstrap,inspector,look,bugreport,errors}`
+  - `@gerry-engine/audio-host/{host,uploader,gate}` (+ `/worklet-entry`)
+  - `@gerry-engine/ui-layer/{loading-curtain,error-banner}`
   - `@gerry-engine/gameplay/{worker,headless}` (+ `/scene`, `/unstable`)
 
 ## Asset Cooker Parity & Three.js r188
