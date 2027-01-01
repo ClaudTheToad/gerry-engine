@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import * as THREE from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  GERRY_ABI_VERSION,
   RENDER_BUCKET_DESCRIPTOR_BYTES,
   RENDER_FRAME_HEADER_BYTES,
   RENDER_FRAME_MAGIC,
@@ -129,32 +130,42 @@ describe('Stage 2 — @gerry-engine/renderer-webgpu Empirical Verification Suite
     const instancesOffset = 65_536; // 64 KiB aligned; 65,536 * 32B = 2,097,152 B (2.0 MiB)
 
     const populateFrame = (
-      pages: number,
+      _pages: number,
       frameIdx: number,
       visibleCount: number,
       firstX: number,
     ) => {
-      const hdrU32 = new Uint32Array(wasmMemory.buffer, headerOffset, 16);
-      const hdrF32 = new Float32Array(wasmMemory.buffer, headerOffset, 16);
+      const hdrU32 = new Uint32Array(wasmMemory.buffer, headerOffset, 32);
+      const hdrF32 = new Float32Array(wasmMemory.buffer, headerOffset, 32);
       hdrU32[0] = RENDER_FRAME_MAGIC;
-      hdrU32[1] = pages;
+      hdrU32[1] = GERRY_ABI_VERSION;
       hdrU32[2] = frameIdx;
-      hdrF32[3] = 0.5;
-      hdrU32[4] = instancesOffset;
-      hdrU32[5] = visibleCount;
-      hdrU32[6] = bucketsOffset;
-      hdrU32[7] = 2;
-      hdrF32[8] = 10;
-      hdrF32[9] = 20;
-      hdrF32[10] = 30;
-      hdrF32[11] = 900;
-      hdrF32[12] = 0;
-      hdrF32[13] = 0;
-      hdrF32[14] = 0;
-      hdrF32[15] = 1;
+      hdrU32[3] = frameIdx;
+      hdrU32[4] = visibleCount;
+      hdrU32[5] = 2;
+      hdrU32[8] = instancesOffset;
+      hdrU32[9] = bucketsOffset;
+      hdrF32[11] = 0.5;
+      hdrF32[12] = 10;
+      hdrF32[13] = 20;
+      hdrF32[14] = 30;
+      hdrF32[15] = 900;
+      hdrF32[16] = 0;
+      hdrF32[17] = 0;
+      hdrF32[18] = 0;
+      hdrF32[19] = 1;
 
       const bktU32 = new Uint32Array(wasmMemory.buffer, bucketsOffset, 8);
-      bktU32.set([0, 1, 0, 10_000, 2, 3, 10_000, visibleCount - 10_000]);
+      bktU32.set([
+        0,
+        0,
+        10_000,
+        (0 << 16) | 1,
+        1,
+        10_000,
+        visibleCount - 10_000,
+        (2 << 16) | 3,
+      ]);
 
       const instF32 = new Float32Array(
         wasmMemory.buffer,
@@ -231,6 +242,9 @@ describe('Stage 2 — @gerry-engine/renderer-webgpu Empirical Verification Suite
       instanceCount: 0,
     });
     expect(b1).toEqual({
+      bucketId: 1,
+      lodTier: 0,
+      flags: 0,
       meshId: 2,
       materialId: 3,
       firstInstance: 10_000,
@@ -245,14 +259,17 @@ describe('Stage 2 — @gerry-engine/renderer-webgpu Empirical Verification Suite
     const instancesOffset =
       bucketsOffset + RENDER_MAX_BUCKETS * RENDER_BUCKET_DESCRIPTOR_BYTES;
 
-    const hdrU32 = new Uint32Array(wasmMemory.buffer, headerOffset, 16);
+    const hdrU32 = new Uint32Array(wasmMemory.buffer, headerOffset, 32);
+    const hdrF32 = new Float32Array(wasmMemory.buffer, headerOffset, 32);
     hdrU32[0] = RENDER_FRAME_MAGIC;
-    hdrU32[1] = 64;
+    hdrU32[1] = GERRY_ABI_VERSION;
     hdrU32[2] = 7;
-    hdrU32[4] = instancesOffset;
-    hdrU32[5] = 17_500; // ceil(17500 / 1024) = 18 rows out of 64!
-    hdrU32[6] = bucketsOffset;
-    hdrU32[7] = 1;
+    hdrU32[4] = 17_500; // ceil(17500 / 1024) = 18 rows out of 64!
+    hdrU32[5] = 1;
+    hdrU32[8] = instancesOffset;
+    hdrU32[9] = bucketsOffset;
+    hdrF32[15] = 1000;
+    hdrF32[19] = 1;
 
     const webglRes = createDualTierStorageResources(false);
     expect(webglRes.webglDataTex).not.toBeNull();
@@ -935,16 +952,19 @@ describe('Stage 2 — @gerry-engine/renderer-webgpu Empirical Verification Suite
     const hdrOffset = 0;
     const bktOffset = RENDER_FRAME_HEADER_BYTES;
     const instOffset = bktOffset + RENDER_MAX_BUCKETS * RENDER_BUCKET_DESCRIPTOR_BYTES;
-    const hdrU32 = new Uint32Array(wasmMem.buffer, hdrOffset, 16);
+    const hdrU32 = new Uint32Array(wasmMem.buffer, hdrOffset, 32);
+    const hdrF32 = new Float32Array(wasmMem.buffer, hdrOffset, 32);
     hdrU32[0] = RENDER_FRAME_MAGIC;
-    hdrU32[1] = 64;
+    hdrU32[1] = GERRY_ABI_VERSION;
     hdrU32[2] = 1;
-    hdrU32[4] = instOffset;
-    hdrU32[5] = 250; // visibleInstanceCount = 250
-    hdrU32[6] = bktOffset;
-    hdrU32[7] = 2;
+    hdrU32[4] = 250; // visibleInstanceCount = 250
+    hdrU32[5] = 2;
+    hdrU32[8] = instOffset;
+    hdrU32[9] = bktOffset;
+    hdrF32[15] = 1000;
+    hdrF32[19] = 1;
     // Two buckets with the SAME (meshId=0, materialId=0), second bucket intentionally asks for 500 (> 250) to test clamp
-    new Uint32Array(wasmMem.buffer, bktOffset, 8).set([0, 0, 0, 100, 0, 0, 100, 500]);
+    new Uint32Array(wasmMem.buffer, bktOffset, 8).set([0, 0, 100, 0, 1, 100, 500, 0]);
 
     vi.spyOn(csmRenderer.renderer, 'render').mockImplementation(() => {});
     const csmInternal = csmRenderer as unknown as {
@@ -1553,23 +1573,23 @@ describe('Stage 2 — @gerry-engine/renderer-webgpu Empirical Verification Suite
     const badMem = new WebAssembly.Memory({ initial: 64, maximum: 64 });
     const badBktOffset = RENDER_FRAME_HEADER_BYTES;
     const badInstOffset = badBktOffset + RENDER_MAX_BUCKETS * RENDER_BUCKET_DESCRIPTOR_BYTES;
-    const badU32 = new Uint32Array(badMem.buffer, 0, 16);
+    const badU32 = new Uint32Array(badMem.buffer, 0, 32);
     badU32[0] = RENDER_FRAME_MAGIC;
-    badU32[1] = 64;
+    badU32[1] = GERRY_ABI_VERSION;
     badU32[2] = 1;
-    badU32[4] = badInstOffset;
+    badU32[4] = 0;
     badU32[5] = 0;
-    badU32[6] = badBktOffset;
-    badU32[7] = 0;
-    const badF32 = new Float32Array(badMem.buffer, 0, 16);
-    badF32[8] = Number.NaN;
-    badF32[9] = Number.POSITIVE_INFINITY;
-    badF32[10] = 5;
-    badF32[11] = Number.POSITIVE_INFINITY; // non-finite cameraFar -> preserved
-    badF32[12] = 0;
-    badF32[13] = 0;
-    badF32[14] = 0;
-    badF32[15] = 0; // zero-length quaternion -> must reset to identity (0,0,0,1)
+    badU32[8] = badInstOffset;
+    badU32[9] = badBktOffset;
+    const badF32 = new Float32Array(badMem.buffer, 0, 32);
+    badF32[12] = Number.NaN;
+    badF32[13] = Number.POSITIVE_INFINITY;
+    badF32[14] = 5;
+    badF32[15] = Number.POSITIVE_INFINITY; // non-finite cameraFar -> preserved
+    badF32[16] = 0;
+    badF32[17] = 0;
+    badF32[18] = 0;
+    badF32[19] = 0; // zero-length quaternion -> must reset to identity (0,0,0,1)
     syncer.sync(badMem, 0, {
       isWebGPU: true,
       renderer: null,

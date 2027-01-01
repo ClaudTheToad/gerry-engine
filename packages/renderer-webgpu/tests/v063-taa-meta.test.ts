@@ -10,7 +10,7 @@ import {
   type StorageBufferAttribute,
 } from 'three/webgpu';
 import { context, float, normalView, texture, uniform, uv } from 'three/tsl';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   DynamicShapeKind,
   GAME_CMD_CAPACITY,
@@ -43,6 +43,7 @@ import {
   WORLD_BUILD_TABLES_BYTE_OFFSETS,
   WORLD_CONFIG_BYTE_OFFSETS,
   WORLD_CONFIG_BYTES,
+  WORLD_CONFIG_MAGIC,
   WORLD_FLAG_BUILTIN_PLAYER,
 } from '@gerry-engine/abi';
 import {
@@ -344,7 +345,9 @@ describe('Gerry Engine v0.6.3 Track B — F1 TAA/TAAU, Feature 11 & CohortEntity
       const cfgPtr = sim.sim_config_ptr() >>> 0;
       new Uint8Array(sim.memory.buffer, cfgPtr, WORLD_CONFIG_BYTES).fill(0);
       const dvCfg = new DataView(sim.memory.buffer);
+      dvCfg.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.magic, WORLD_CONFIG_MAGIC, true);
       dvCfg.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
+      dvCfg.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.structBytes, WORLD_CONFIG_BYTES, true);
       dvCfg.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.mode, GameWorldMode.Empty, true);
       dvCfg.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.flags, WORLD_FLAG_BUILTIN_PLAYER, true);
       dvCfg.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.bodyCapacity, 16, true);
@@ -736,6 +739,15 @@ describe('Gerry Engine v0.6.3 Track B — F1 TAA/TAAU, Feature 11 & CohortEntity
   });
 
   describe('3. `EngineTaaNode`, `EnginePostPipeline` F1 TAA/TAAU, VFX Reactive, Skinning & Diagnostics', () => {
+    beforeAll(async () => {
+      await EnginePostPipeline.preloadPassesAsync({
+        smaa: true,
+        godrays: true,
+        ssr: true,
+        ssilvb: true,
+      });
+    });
+
     it('verifies Halton(2,3) jitter, YCoCg variance clipping, Catmull-Rom 5-tap, Lanczos2ApproxSq TAAU 0.75x, mipBias & createReactiveBlendMode()', () => {
       // 1. Halton(2,3) sequence & camera jitter
       expect(TAA_HALTON_COUNT).toBe(16);

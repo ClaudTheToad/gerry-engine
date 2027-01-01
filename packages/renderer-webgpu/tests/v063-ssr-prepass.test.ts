@@ -9,7 +9,7 @@ import {
   type Node,
 } from 'three/webgpu';
 import { float, texture, uv, vec4 } from 'three/tsl';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { LOOK_DEV_PRESETS } from '../src/look.js';
 import {
   EngineHiZSsrNode,
@@ -40,6 +40,15 @@ import {
   upsampleSsrDepthAware,
   type SharedHiZPyramidView,
 } from '../src/index.js';
+
+beforeAll(async () => {
+  await EnginePostPipeline.preloadPassesAsync({
+    smaa: true,
+    godrays: true,
+    ssr: true,
+    ssilvb: true,
+  });
+});
 
 function createHeadlessCanvas(width = 1280, height = 720): HTMLCanvasElement {
   return {

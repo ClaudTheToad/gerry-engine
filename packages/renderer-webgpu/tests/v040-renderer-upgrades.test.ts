@@ -11,6 +11,7 @@ import {
 import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  GERRY_ABI_VERSION,
   RENDER_BUCKET_DESCRIPTOR_BYTES,
   RENDER_FRAME_HEADER_BYTES,
   RENDER_FRAME_MAGIC,
@@ -89,32 +90,33 @@ function makeWasmArena(
   const bktOff = RENDER_FRAME_HEADER_BYTES;
   const instOff = bktOff + RENDER_MAX_BUCKETS * RENDER_BUCKET_DESCRIPTOR_BYTES;
 
-  const hdrU32 = new Uint32Array(mem.buffer, hdrOff, 16);
-  const hdrF32 = new Float32Array(mem.buffer, hdrOff, 16);
+  const hdrU32 = new Uint32Array(mem.buffer, hdrOff, 32);
+  const hdrF32 = new Float32Array(mem.buffer, hdrOff, 32);
   hdrU32[0] = RENDER_FRAME_MAGIC;
-  hdrU32[1] = 64;
+  hdrU32[1] = GERRY_ABI_VERSION;
   hdrU32[2] = 1;
-  hdrF32[3] = 0.5;
-  hdrU32[4] = instOff;
-  hdrU32[5] = instancePosScales.length;
-  hdrU32[6] = bktOff;
-  hdrU32[7] = buckets.length;
-  hdrF32[8] = 0;
-  hdrF32[9] = 2;
-  hdrF32[10] = 10;
-  hdrF32[11] = 600;
+  hdrU32[3] = 1;
+  hdrU32[4] = instancePosScales.length;
+  hdrU32[5] = buckets.length;
+  hdrU32[8] = instOff;
+  hdrU32[9] = bktOff;
+  hdrF32[11] = 0.5;
   hdrF32[12] = 0;
-  hdrF32[13] = 0;
-  hdrF32[14] = 0;
-  hdrF32[15] = 1;
+  hdrF32[13] = 2;
+  hdrF32[14] = 10;
+  hdrF32[15] = 600;
+  hdrF32[16] = 0;
+  hdrF32[17] = 0;
+  hdrF32[18] = 0;
+  hdrF32[19] = 1;
 
   const bktU32 = new Uint32Array(mem.buffer, bktOff, buckets.length * 4);
   for (let i = 0; i < buckets.length; i++) {
     const b = buckets[i]!;
-    bktU32[i * 4] = b[0];
-    bktU32[i * 4 + 1] = b[1];
-    bktU32[i * 4 + 2] = b[2];
-    bktU32[i * 4 + 3] = b[3];
+    bktU32[i * 4] = i & 0xffff;
+    bktU32[i * 4 + 1] = b[2] >>> 0;
+    bktU32[i * 4 + 2] = b[3] >>> 0;
+    bktU32[i * 4 + 3] = ((b[0] & 0xffff) << 16) | (b[1] & 0xffff);
   }
 
   const instF32 = new Float32Array(

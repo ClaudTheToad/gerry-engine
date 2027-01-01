@@ -42,6 +42,10 @@ export interface EngineRendererOptions {
   readonly enableHiZOcclusion?: boolean | 'auto';
   /** Minimum bucket instance count to dispatch Hi-Z occlusion culling (default `128`). */
   readonly hiZMinInstances?: number;
+  /** Skip initial `warmupScenePipelinesAsync()` inside `EngineRenderer.init()` so `EngineRuntimeCore.init()` warms once after `onInit()`. */
+  readonly skipInitialWarmup?: boolean;
+  /** Force heavy 3D passes (`SSILVB`/`HiZ-SSR`/`PCSS`/`Godrays`) even on software fallback renderers. */
+  readonly forceHeavyPassesOnSoftware?: boolean;
   readonly onDeviceLost?: (info: {
     api: string;
     message: string;
@@ -127,6 +131,9 @@ export interface StaticBlockSpec {
 }
 
 export interface BucketDrawCommand {
+  bucketId?: number;
+  lodTier?: number;
+  flags?: number;
   meshId: number;
   materialId: number;
   firstInstance: number;
@@ -202,7 +209,13 @@ export interface PolishGovernorControls {
 }
 
 export interface WasmRenderSyncResult {
+  abiVersion: number;
   frameIndex: number;
+  frameEpoch: number;
+  simTick: number;
+  totalEntityCount: number;
+  frameFlags: number;
+  entityMetaByteOffset: number;
   interpAlpha: number;
   visibleInstanceCount: number;
   activeBucketCount: number;
@@ -212,6 +225,14 @@ export interface WasmRenderSyncResult {
   cameraPosition: [number, number, number];
   cameraFar: number;
   cameraQuat: [number, number, number, number];
+  stateHashLo: number;
+  stateHashHi: number;
+  cameraFovYRad: number;
+  cameraAspect: number;
+  cameraNear: number;
+  subpixelCulledCount: number;
+  cullDurationUsQ8: number;
+  physicsAwakeCount: number;
 }
 
 export type ShadowAtlasResolution = 256 | 512 | 1024;
@@ -271,6 +292,8 @@ export interface EngineRenderDiagnostics {
   readonly indirectDrawCalls?: number;
   readonly totalDrawCalls?: number;
   readonly gpuPassUs?: number;
+  readonly postRebuildMissCount?: number;
+  readonly isSoftwareRenderer?: boolean;
 }
 
 export interface ProjectWorldAabbResult {

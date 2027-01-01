@@ -13,6 +13,10 @@
     "url": "https://github.com/ClaudTheToad/gerry-engine/issues"
   },
   "type": "module",
+  "sideEffects": [
+    "./src/basis-transcoder.worker.ts",
+    "./dist/basis-transcoder.worker.js"
+  ],
   "files": [
     "dist",
     "LICENSE",

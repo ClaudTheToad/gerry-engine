@@ -34,10 +34,13 @@ import {
   vogelDiskSample,
 } from 'three/tsl';
 import { CSMShadowNode, type CSMShadowNodeData } from 'three/addons/csm/CSMShadowNode.js';
+import {
+  PCSS_DEFAULT_LIGHT_SIZE,
+  PCSS_DEFAULT_MAX_PENUMBRA_TEXELS,
+} from './tsl-pass-defaults.js';
 import type { QualityPreset } from './types.js';
 
-export const PCSS_DEFAULT_LIGHT_SIZE = 0.02 as const;
-export const PCSS_DEFAULT_MAX_PENUMBRA_TEXELS = 10.0 as const;
+export { PCSS_DEFAULT_LIGHT_SIZE, PCSS_DEFAULT_MAX_PENUMBRA_TEXELS };
 export const PCSS_DEFAULT_SLOPE_BIAS = 0.0005 as const;
 export const PCSS_DEFAULT_BLOCKER_SAMPLES = 8 as const;
 export const PCSS_DEFAULT_PCF_SAMPLES = 12 as const;

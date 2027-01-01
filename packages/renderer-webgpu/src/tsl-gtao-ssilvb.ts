@@ -71,24 +71,37 @@ import {
 import type { HiZPyramidSystem, SharedHiZPyramidView } from './tsl-hiz-pyramid.js';
 import { PREV_HDR_MIP_COUNT, type PrevHdrPyramidNode } from './tsl-prev-hdr-pyramid.js';
 import { getUnjitteredProjectionMatrix } from './tsl-taa.js';
+import {
+  SH9_DEFAULT_SSILVB_BALANCE,
+  SSILVB_DEFAULT_BACKFACE_LIGHTING,
+  SSILVB_DEFAULT_INTENSITY,
+  SSILVB_DEFAULT_MAX_LUMINANCE,
+  SSILVB_DEFAULT_RADIUS,
+  SSILVB_DEFAULT_SLICE_COUNT,
+  SSILVB_DEFAULT_STEP_COUNT,
+  SSILVB_DEFAULT_TEMPORAL_ALPHA,
+  SSILVB_DEFAULT_THICKNESS,
+} from './tsl-pass-defaults.js';
 
-export const SSILVB_DEFAULT_INTENSITY = 1.0 as const;
-export const SSILVB_DEFAULT_RADIUS = 3.5 as const;
-export const SSILVB_DEFAULT_THICKNESS = 0.65 as const;
+export {
+  SH9_DEFAULT_SSILVB_BALANCE,
+  SSILVB_DEFAULT_BACKFACE_LIGHTING,
+  SSILVB_DEFAULT_INTENSITY,
+  SSILVB_DEFAULT_MAX_LUMINANCE,
+  SSILVB_DEFAULT_RADIUS,
+  SSILVB_DEFAULT_SLICE_COUNT,
+  SSILVB_DEFAULT_STEP_COUNT,
+  SSILVB_DEFAULT_TEMPORAL_ALPHA,
+  SSILVB_DEFAULT_THICKNESS,
+};
 export const SSILVB_DEFAULT_LINEAR_THICKNESS = 0.12 as const;
-export const SSILVB_DEFAULT_SLICE_COUNT = 2 as const;
-export const SSILVB_DEFAULT_STEP_COUNT = 4 as const;
 export const SSILVB_DEFAULT_EXP_FACTOR = 1.75 as const;
 export const SSILVB_DEFAULT_MAX_SCREEN_RADIUS_PX = 160.0 as const;
-export const SSILVB_DEFAULT_BACKFACE_LIGHTING = 0.15 as const;
 export const SSILVB_DEFAULT_HDR_MIP_BIAS = 0.5 as const;
-export const SSILVB_DEFAULT_MAX_LUMINANCE = 6.0 as const;
-export const SSILVB_DEFAULT_TEMPORAL_ALPHA = 0.12 as const;
 export const SSILVB_MAX_HISTORY_LEN = 16.0 as const;
 export const SSILVB_POWER_COMPRESS_EXP = 0.65 as const;
 export const SSILVB_MAX_COVERAGE_ALPHA = 0.85 as const;
 export const SSILVB_MAX_HIZ_MIP = 3 as const;
-export const SH9_DEFAULT_SSILVB_BALANCE = 0.6 as const;
 export const SSILVB_BLUE_NOISE_SIZE = 64 as const;
 export const SSILVB_BLUE_NOISE_BYTES = SSILVB_BLUE_NOISE_SIZE * SSILVB_BLUE_NOISE_SIZE * 4;
 

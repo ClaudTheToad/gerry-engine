@@ -17,7 +17,7 @@ export interface LoadingCurtain {
 
 const MAX_BPS = 10_000;
 const CSS =
-  '[data-ge-curtain]{position:fixed;inset:0;z-index:30;contain:strict;display:grid;place-content:center;place-items:center;gap:10px;background:#090d16;color:#f8fafc;font:14px system-ui;&[data-ready=true]{display:none!important}& progress{width:min(320px,82vw);accent-color:#22d3ee}& p{margin:0;font-size:12px;color:#94a3b8}}';
+  '[data-ge-curtain]{position:fixed;inset:0;z-index:30;contain:strict;display:grid;place-content:center;place-items:center;gap:10px;background:#090d16;color:#f8fafc;font:14px system-ui}[data-ge-curtain][data-ready=true]{display:none!important}[data-ge-curtain] progress{width:min(320px,82vw);accent-color:#22d3ee}[data-ge-curtain] p{margin:0;font-size:12px;color:#94a3b8}';
 
 const SHEETS = new WeakMap<Document, CSSStyleSheet>();
 

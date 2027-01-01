@@ -60,13 +60,22 @@ import {
 } from 'three/tsl';
 import type { HiZPyramidSystem, SharedHiZPyramidView } from './tsl-hiz-pyramid.js';
 import { PREV_HDR_MIP_COUNT, type PrevHdrPyramidNode } from './tsl-prev-hdr-pyramid.js';
+import {
+  SSR_DEFAULT_INTENSITY,
+  SSR_DEFAULT_MAX_DISTANCE,
+  SSR_DEFAULT_MAX_ROUGHNESS,
+  SSR_DEFAULT_MAX_STEPS,
+  SSR_DEFAULT_THICKNESS,
+} from './tsl-pass-defaults.js';
 
-export const SSR_DEFAULT_INTENSITY = 1.0 as const;
-export const SSR_DEFAULT_MAX_DISTANCE = 24.0 as const;
-export const SSR_DEFAULT_MAX_ROUGHNESS = 0.48 as const;
+export {
+  SSR_DEFAULT_INTENSITY,
+  SSR_DEFAULT_MAX_DISTANCE,
+  SSR_DEFAULT_MAX_ROUGHNESS,
+  SSR_DEFAULT_MAX_STEPS,
+  SSR_DEFAULT_THICKNESS,
+};
 export const SSR_ROUGHNESS_FADE_START = 0.35 as const;
-export const SSR_DEFAULT_THICKNESS = 0.18 as const;
-export const SSR_DEFAULT_MAX_STEPS = 28 as const;
 export const SSR_DEFAULT_MAX_LUMINANCE = 12.0 as const;
 export const SSR_FALLBACK_MARCH_STEPS = 20 as const;
 export const SSR_FALLBACK_BINARY_STEPS = 4 as const;

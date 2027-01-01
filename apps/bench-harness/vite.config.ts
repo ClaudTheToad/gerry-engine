@@ -20,10 +20,13 @@ export default defineConfig({
       '@gerry-engine/abi': resolve(monorepoRoot, 'packages/abi/src/index.ts'),
       '@gerry-engine/platform-input': resolve(monorepoRoot, 'packages/platform-input/src/index.ts'),
       '@gerry-engine/ui-layer/loading-curtain': resolve(monorepoRoot, 'packages/ui-layer/src/loading-curtain.ts'),
+      '@gerry-engine/ui-layer/error-banner': resolve(monorepoRoot, 'packages/ui-layer/src/error-banner.ts'),
       '@gerry-engine/ui-layer': resolve(monorepoRoot, 'packages/ui-layer/src/index.ts'),
       '@gerry-engine/renderer-webgpu/look': resolve(monorepoRoot, 'packages/renderer-webgpu/src/look.ts'),
       '@gerry-engine/renderer-webgpu': resolve(monorepoRoot, 'packages/renderer-webgpu/src/index.ts'),
       '@gerry-engine/audio-host/worklet-entry': resolve(monorepoRoot, 'packages/audio-host/src/worklet-entry.ts'),
+      '@gerry-engine/audio-host/gate': resolve(monorepoRoot, 'packages/audio-host/src/gate-0-4-browser.ts'),
+      '@gerry-engine/audio-host/host': resolve(monorepoRoot, 'packages/audio-host/src/host.ts'),
       '@gerry-engine/audio-host': resolve(monorepoRoot, 'packages/audio-host/src/index.ts'),
       '@gerry-engine/audio/occlusion': resolve(monorepoRoot, 'packages/audio/src/occlusion/index.ts'),
       '@gerry-engine/audio/strings': resolve(monorepoRoot, 'packages/audio/src/strings.ts'),
@@ -50,6 +53,7 @@ export default defineConfig({
   build: {
     assetsInlineLimit: 0,
     chunkSizeWarningLimit: 1600,
+    modulePreload: false,
   },
   server: {
     host: '127.0.0.1',

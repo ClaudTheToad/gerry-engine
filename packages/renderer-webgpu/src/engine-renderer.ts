@@ -1,15 +1,17 @@
 import * as THREE from 'three';
+import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import {
   GPUTimer,
   PMREMGenerator,
   WebGPURenderer,
   type MeshStandardNodeMaterial,
 } from 'three/webgpu';
+import type { EngineCsmShadowNode } from './tsl-pcss-shadow.js';
 import {
-  EngineCsmShadowNode,
   PCSS_DEFAULT_LIGHT_SIZE,
   PCSS_DEFAULT_MAX_PENUMBRA_TEXELS,
-} from './tsl-pcss-shadow.js';
+  SH9_DEFAULT_SSILVB_BALANCE,
+} from './tsl-pass-defaults.js';
 import {
   POLISH_COMPILE_STAGE_ASYNC_SPEC,
   POLISH_COMPILE_STAGE_CANVAS_2D,
@@ -70,7 +72,6 @@ import {
   Sh9ProbeVolumeSet,
   createFoundryDefaultSh9Probes,
 } from './tsl-sh9-probes.js';
-import { SH9_DEFAULT_SSILVB_BALANCE } from './tsl-gtao-ssilvb.js';
 import {
   ProceduralPbrAssetCatalog,
   createProceduralEnvironmentTexture,
@@ -178,6 +179,31 @@ const GPU_ERROR_RING_CAPACITY = 32 as const;
 const DEFAULT_PROCEDURAL_BG_COLOR = 0x0b101b as const;
 const MAX_CACHED_LUT_TEXTURES = 16 as const;
 
+type PcssShadowModule = typeof import('./tsl-pcss-shadow.js');
+let cachedPcssShadowModule: PcssShadowModule | null = null;
+let pendingPcssShadowLoad: Promise<PcssShadowModule> | null = null;
+
+function loadPcssShadowModuleAsync(): Promise<PcssShadowModule> {
+  if (cachedPcssShadowModule) return Promise.resolve(cachedPcssShadowModule);
+  pendingPcssShadowLoad ??= import('./tsl-pcss-shadow.js').then(
+    (mod) => {
+      cachedPcssShadowModule = mod;
+      return mod;
+    },
+    (err) => {
+      pendingPcssShadowLoad = null;
+      throw err;
+    },
+  );
+  return pendingPcssShadowLoad;
+}
+
+function isEngineCsmShadowNode(
+  node: EngineCsmShadowNode | CSMShadowNode,
+): node is EngineCsmShadowNode {
+  return 'setPcssEnabled' in node && typeof node.setPcssEnabled === 'function';
+}
+
 const LOOK_TONE_MAPPING_MAP: Readonly<Record<LookToneMapping, THREE.ToneMapping>> = {
   agx: THREE.AgXToneMapping,
   aces: THREE.ACESFilmicToneMapping,
@@ -216,7 +242,7 @@ function hasSkyConfigChanged(a: LookSkyConfig, b: LookSkyConfig): boolean {
 export class EngineRenderer {
   public readonly scene = new THREE.Scene();
   public readonly camera: THREE.PerspectiveCamera;
-  public readonly renderer: WebGPURenderer;
+  public renderer: WebGPURenderer;
   public readonly catalog: ProceduralPbrAssetCatalog;
   public readonly staticArchitecture = new StaticArchitectureBuilder();
   public readonly staticWorld: StaticWorldChunkBuilder;
@@ -247,9 +273,11 @@ export class EngineRenderer {
   private bootCurtainDropped = false;
   private runtimeCompileStageListener: ((stage: number, count: number) => void) | null = null;
   private runtimeDrawMissCount = 0;
+  private postRebuildMissCount = 0;
 
   private initialized = false;
   private deviceLost = false;
+  private reconstructing = false;
   private desiredGtaoEnabled?: boolean;
   private desiredHudVisible?: boolean;
   private lastDrawCalls = 0;
@@ -318,6 +346,8 @@ export class EngineRenderer {
   private pcssOverride: boolean | undefined = undefined;
   private ssrOverride: boolean | undefined = undefined;
   private giOverride: boolean | undefined = undefined;
+  private godraysOverride: boolean | undefined = undefined;
+  private localVolumetricOverride: boolean | undefined = undefined;
 
   private entityHistorySystem: CohortEntityHistorySystem | null = null;
   private readonly uLodFadeFrameSeed = createLodFadeFrameSeedUniform(0.0);
@@ -358,7 +388,7 @@ export class EngineRenderer {
 
   private hemiLight: THREE.HemisphereLight | null = null;
   private sunLight: THREE.DirectionalLight | null = null;
-  private csmShadowNode: EngineCsmShadowNode | null = null;
+  private csmShadowNode: EngineCsmShadowNode | CSMShadowNode | null = null;
   private iblRenderTarget: THREE.RenderTarget | null = null;
   private shadowCascades = 2;
   private shadowMapSize = 2048;
@@ -412,7 +442,13 @@ export class EngineRenderer {
   private readonly activeShellsPrevFrame: CohortShellHandle[] = [];
   private readonly bucketCursorByKey = new Map<number, number>();
   private readonly deviceLostSyncResult: WasmRenderSyncResult = {
+    abiVersion: 0,
     frameIndex: 0,
+    frameEpoch: 0,
+    simTick: 0,
+    totalEntityCount: 0,
+    frameFlags: 0,
+    entityMetaByteOffset: 0,
     interpAlpha: 0,
     visibleInstanceCount: 0,
     activeBucketCount: 0,
@@ -422,13 +458,79 @@ export class EngineRenderer {
     cameraPosition: [0, 0, 0],
     cameraFar: 1000,
     cameraQuat: [0, 0, 0, 1],
+    stateHashLo: 0,
+    stateHashHi: 0,
+    cameraFovYRad: 0,
+    cameraAspect: 0,
+    cameraNear: 0,
+    subpixelCulledCount: 0,
+    cullDurationUsQ8: 0,
+    physicsAwakeCount: 0,
   };
   private readonly scratchBucket: BucketDrawCommand = {
+    bucketId: 0,
+    lodTier: 0,
+    flags: 0,
     meshId: 0,
     materialId: 0,
     firstInstance: 0,
     instanceCount: 0,
   };
+
+  private createWebGPURenderer(forceWebGL: boolean): WebGPURenderer {
+    const enablePost = this.options.enablePostProcessing ?? true;
+    const antialias = this.options.antialias ?? !enablePost;
+    return new WebGPURenderer({
+      canvas: this.options.canvas as HTMLCanvasElement,
+      forceWebGL,
+      reversedDepthBuffer: this.options.reversedDepthBuffer ?? true,
+      antialias,
+      alpha: false,
+      stencil: false,
+      powerPreference: 'high-performance',
+      outputBufferType: THREE.HalfFloatType,
+    });
+  }
+
+  private attachRendererHooks(target: WebGPURenderer): void {
+    // Hook unified Three.js r188 GPU device-loss & uncaptured error callbacks (WebGPU + WebGL 2)
+    const rendererHooks = target as unknown as {
+      onDeviceLost?: (info: { api?: string; message?: string; reason?: string | null }) => void;
+      onError?: (info: { api?: string; type?: string; message?: string }) => void;
+    };
+    const defaultDeviceLost = rendererHooks.onDeviceLost?.bind(target);
+    rendererHooks.onDeviceLost = (info) => {
+      if (this.disposed || this.reconstructing) {
+        defaultDeviceLost?.(info);
+        return;
+      }
+      this.deviceLost = true;
+      this.arenaSync.resetGpuTargets();
+      defaultDeviceLost?.(info);
+      const api = info?.api ?? this.backendKind;
+      const reason = info?.reason ?? null;
+      this.options.onDeviceLost?.({
+        api,
+        message: info?.message ?? 'Unknown device loss',
+        reason,
+        recoverable: reason !== 'destroyed',
+      });
+    };
+    const defaultError = rendererHooks.onError?.bind(target);
+    rendererHooks.onError = (info) => {
+      this.shaderErrorCount += 1;
+      const api = info?.api ?? this.backendKind;
+      const errType = info?.type ?? 'GPUError';
+      const errMessage = info?.message ?? 'Unknown uncaptured GPU error';
+      this.recordGpuError(`[${api}:${errType}] ${errMessage}`);
+      defaultError?.(info);
+      this.options.onError?.({
+        api,
+        type: errType,
+        message: errMessage,
+      });
+    };
+  }
 
   constructor(options: EngineRendererOptions) {
     this.options = options;
@@ -441,9 +543,6 @@ export class EngineRenderer {
     const dim: 2 | 3 = options.dim === 2 ? 2 : 3;
     this.dim = dim;
     this.navDebug = new NavDebugOverlay(dim === 2 ? -0.08 : 0.08, dim);
-
-    const enablePost = options.enablePostProcessing ?? true;
-    const antialias = options.antialias ?? !enablePost;
 
     this.camera = new THREE.PerspectiveCamera(
       75,
@@ -474,16 +573,7 @@ export class EngineRenderer {
       this.baseUpdateProjectionMatrix();
     };
 
-    this.renderer = new WebGPURenderer({
-      canvas: options.canvas as HTMLCanvasElement,
-      forceWebGL: options.forceWebGL ?? false,
-      reversedDepthBuffer: options.reversedDepthBuffer ?? true,
-      antialias,
-      alpha: false,
-      stencil: false,
-      powerPreference: 'high-performance',
-      outputBufferType: THREE.HalfFloatType,
-    });
+    this.renderer = this.createWebGPURenderer(options.forceWebGL ?? false);
 
     this.catalog = new ProceduralPbrAssetCatalog(128);
     this.staticWorld = new StaticWorldChunkBuilder(this.quality);
@@ -502,39 +592,7 @@ export class EngineRenderer {
       this.catalog.rebindEvictedTexture(evicted.texture, fallback);
     });
 
-    // Hook unified Three.js r188 GPU device-loss & uncaptured error callbacks (WebGPU + WebGL 2)
-    const rendererHooks = this.renderer as unknown as {
-      onDeviceLost?: (info: { api?: string; message?: string; reason?: string | null }) => void;
-      onError?: (info: { api?: string; type?: string; message?: string }) => void;
-    };
-    const defaultDeviceLost = rendererHooks.onDeviceLost?.bind(this.renderer);
-    rendererHooks.onDeviceLost = (info) => {
-      this.deviceLost = true;
-      this.arenaSync.resetGpuTargets();
-      defaultDeviceLost?.(info);
-      const api = info?.api ?? this.backendKind;
-      const reason = info?.reason ?? null;
-      this.options.onDeviceLost?.({
-        api,
-        message: info?.message ?? 'Unknown device loss',
-        reason,
-        recoverable: reason !== 'destroyed',
-      });
-    };
-    const defaultError = rendererHooks.onError?.bind(this.renderer);
-    rendererHooks.onError = (info) => {
-      this.shaderErrorCount += 1;
-      const api = info?.api ?? this.backendKind;
-      const errType = info?.type ?? 'GPUError';
-      const errMessage = info?.message ?? 'Unknown uncaptured GPU error';
-      this.recordGpuError(`[${api}:${errType}] ${errMessage}`);
-      defaultError?.(info);
-      this.options.onError?.({
-        api,
-        type: errType,
-        message: errMessage,
-      });
-    };
+    this.attachRendererHooks(this.renderer);
 
     const canvasEvents = options.canvas as unknown as {
       addEventListener?: (type: string, listener: () => void) => void;
@@ -777,7 +835,28 @@ export class EngineRenderer {
       }
     }
 
-    await this.renderer.init();
+    try {
+      await this.renderer.init();
+    } catch (initErr) {
+      if (this.options.forceWebGL || this.disposed) {
+        throw initErr;
+      }
+      const errMsg = initErr instanceof Error ? initErr.message : String(initErr);
+      this.recordGpuError(
+        `[webgpu:InitFallback] WebGPU init rejected (${errMsg}); falling back to WebGL2`,
+      );
+      try {
+        await (
+          this.renderer as unknown as { dispose?: () => Promise<void> | void }
+        ).dispose?.();
+      } catch {
+        // Ignore disposal errors from failed WebGPU initializer
+      }
+      this.renderer = this.createWebGPURenderer(true);
+      this.attachRendererHooks(this.renderer);
+      this.backendKind = 'webgl2';
+      await this.renderer.init();
+    }
 
     const rawBackend = (
       this.renderer as unknown as {
@@ -787,12 +866,27 @@ export class EngineRenderer {
           hasTimestamp?: boolean;
           beginTimer?: unknown;
           gl?: WebGL2RenderingContext;
+          adapter?: {
+            isFallbackAdapter?: boolean;
+            info?: { description?: string; vendor?: string; device?: string };
+          };
         };
       }
     ).backend;
     const isWebGPU = rawBackend?.isWebGPUBackend === true;
     this.backendKind = isWebGPU ? 'webgpu' : 'webgl2';
     this.staticWorld.setWebGPU(isWebGPU);
+
+    if (isWebGPU && rawBackend?.adapter) {
+      const adapterInfo = rawBackend.adapter.info;
+      const adapterDesc = `${adapterInfo?.description ?? ''} ${adapterInfo?.device ?? ''} ${adapterInfo?.vendor ?? ''}`;
+      if (
+        rawBackend.adapter.isFallbackAdapter === true ||
+        /swiftshader|llvmpipe|software|basic render/i.test(adapterDesc)
+      ) {
+        this.isSoftwareRenderer = true;
+      }
+    }
 
     if (!isWebGPU && rawBackend?.gl) {
       try {
@@ -918,6 +1012,34 @@ export class EngineRenderer {
     this.scene.add(this.navDebug.object3d);
     this.scene.add(this.debugDraw.object3d);
 
+    const effPreload = this.resolveEffectivePostOptions(
+      this.lookAppliedExplicitly ? this.lookConfig : null,
+    );
+    const enablePost = this.options.enablePostProcessing ?? true;
+    const needPcssLoad =
+      this.dim === 3 &&
+      isWebGPU &&
+      this.quality !== 'mobile-balanced' &&
+      (this.options.csmCascades === undefined || this.options.csmCascades > 1);
+    const preloadPost =
+      enablePost && this.dim === 3
+        ? EnginePostPipeline.preloadPassesAsync({
+            smaa: isWebGPU || effPreload.aaMode === 'smaa',
+            godrays:
+              isWebGPU ||
+              effPreload.godraysEnabled ||
+              effPreload.localVolumetricEnabled,
+            ssr: isWebGPU,
+            ssilvb: isWebGPU,
+          })
+        : null;
+    if (needPcssLoad || preloadPost) {
+      await Promise.all([
+        needPcssLoad ? loadPcssShadowModuleAsync() : Promise.resolve(),
+        preloadPost ?? Promise.resolve(),
+      ]);
+    }
+
     this.setupLightingAndCsm();
     this.setupProceduralIbl();
 
@@ -936,7 +1058,6 @@ export class EngineRenderer {
       }
     }
 
-    const enablePost = this.options.enablePostProcessing ?? true;
     if (enablePost) {
       this.postPipeline = this.createPostPipelineFromLook(
         this.lookAppliedExplicitly ? this.lookConfig : null,
@@ -977,11 +1098,166 @@ export class EngineRenderer {
       );
     }
 
-    await this.warmupScenePipelinesAsync();
+    if (!this.options.skipInitialWarmup) {
+      await this.warmupScenePipelinesAsync();
+    }
 
     this.updateResidentEngineVramTelemetry();
     this.initialized = true;
     return this.backendKind;
+  }
+
+  /**
+   * Performs a clean GPU resource teardown + `WebGPURenderer` reconstruction after `device.lost`
+   * or an explicit backend downgrade while preserving registered cohorts, LOD chains, and look-dev state.
+   */
+  public async reconstructRenderer(opts?: { readonly forceWebGL?: boolean }): Promise<RenderBackendKind> {
+    if (this.disposed) {
+      throw new Error('Cannot reconstruct a disposed EngineRenderer');
+    }
+    this.reconstructing = true;
+    this.pendingLutGeneration += 1;
+    this.activeLutUrl = undefined;
+    try {
+      for (const pool of this.cohortShells.values()) {
+        for (const shell of pool) {
+          this.scene.remove(shell.mesh);
+          shell.instancedGeometry.dispose();
+          shell.material.dispose();
+        }
+      }
+      this.cohortShells.clear();
+      for (const pool of this.cohortLodShells.values()) {
+        for (const shell of pool) {
+          this.scene.remove(shell.mesh);
+          shell.instancedGeometry.dispose();
+          shell.material.dispose();
+        }
+      }
+      this.cohortLodShells.clear();
+      for (const pool of this.cohortIndirectShells.values()) {
+        for (const shell of pool) {
+          this.scene.remove(shell.mesh);
+          shell.instancedGeometry.dispose();
+          shell.material.dispose();
+        }
+      }
+      this.cohortIndirectShells.clear();
+      this.activeShellsPrevFrame.length = 0;
+      this.bucketCursorByKey.clear();
+
+      this.indirectCullerInstance?.dispose();
+      this.indirectCullerInstance = null;
+      this.entityHistorySystem?.dispose();
+      this.entityHistorySystem = null;
+      this.gpuTimer = null;
+      this.gpuTimerSupported = false;
+      this.lastGpuPassUs = 0;
+
+      this.postPipeline?.dispose();
+      this.postPipeline = null;
+
+      for (const entry of this.lutCache.values()) {
+        entry.texture.dispose();
+      }
+      this.lutCache.clear();
+
+      this.visualProofController?.dispose();
+      this.visualProofController = null;
+      this.visualProofMode = false;
+
+      this.hud?.dispose();
+      this.hud = null;
+
+      this.vfxSystem?.dispose();
+      this.vfxSystem = null;
+      this.lastTrackedVfxVramBytes = 0;
+
+      this.staticArchitecture.attachSh9Probes(null);
+      this.staticArchitecture.dispose();
+      this.staticWorld.dispose();
+      this.staticWorld.setSh9Probes(null);
+      this.heroSkinning.setSh9Probes(null);
+      this.sh9Probes?.dispose();
+      this.sh9Probes = null;
+      this.clusteredLighting?.dispose();
+      this.clusteredLighting = null;
+      this.storageResources?.dispose();
+      this.storageResources = null;
+      this.animStorageResources?.dispose();
+      this.animStorageResources = null;
+
+      this.skyController?.dispose();
+      this.skyController = null;
+      this.atmosphereFog?.dispose();
+      this.atmosphereFog = null;
+      this.scene.fogNode = null;
+
+      this.iblRenderTarget?.dispose();
+      this.iblRenderTarget = null;
+      this.scene.environment = null;
+
+      if (this.csmShadowNode) {
+        const csmInternal = this.csmShadowNode as unknown as {
+          _shadowNodes?: Array<{ dispose?: () => void }>;
+          lights?: Array<{ shadow?: { map?: { dispose?: () => void } | null } }>;
+        };
+        if (Array.isArray(csmInternal._shadowNodes)) {
+          for (const sn of csmInternal._shadowNodes) {
+            sn?.dispose?.();
+          }
+        }
+        if (Array.isArray(csmInternal.lights)) {
+          for (const l of csmInternal.lights) {
+            l?.shadow?.map?.dispose?.();
+          }
+        }
+        this.csmShadowNode.dispose();
+        this.csmShadowNode = null;
+        if (this.sunLight) {
+          (this.sunLight.shadow as unknown as { shadowNode?: unknown }).shadowNode = null;
+        }
+      }
+
+      if (this.sunLight) {
+        const shadowNode = (
+          this.sunLight.shadow as unknown as { shadowNode?: { dispose?: () => void } | null }
+        ).shadowNode;
+        shadowNode?.dispose?.();
+        this.sunLight.shadow.map?.dispose();
+        this.scene.remove(this.sunLight);
+        this.scene.remove(this.sunLight.target);
+        this.sunLight = null;
+      }
+
+      if (this.hemiLight) {
+        this.scene.remove(this.hemiLight);
+        this.hemiLight = null;
+      }
+
+      this.arenaSync.resetGpuTargets();
+      this.hasRenderedFrame = false;
+      this.initialized = false;
+      this.deviceLost = false;
+
+      try {
+        await this.renderer.dispose();
+      } catch {
+        // Ignore backend disposal errors after device/context loss
+      }
+
+      const nextForceWebGL = opts?.forceWebGL ?? this.options.forceWebGL ?? false;
+      this.backendKind = nextForceWebGL ? 'webgl2' : 'webgpu';
+      this.renderer = this.createWebGPURenderer(nextForceWebGL);
+      this.attachRendererHooks(this.renderer);
+    } finally {
+      this.reconstructing = false;
+    }
+    return await this.init();
+  }
+
+  public getPostRebuildMissCount(): number {
+    return this.postRebuildMissCount;
   }
 
   /** Marks that the boot loading curtain has dropped so subsequent lazy shell allocations report Stage 3 misses. */
@@ -1490,13 +1766,15 @@ export class EngineRenderer {
     // failure/context loss; cap default WebGL 2 CSM cascades to 2 (<= 15 samplers) while WebGPU keeps 3.
     const cascades =
       this.options.csmCascades ??
-      (this.quality === 'high-60hz'
-        ? this.backendKind === 'webgl2'
-          ? 2
-          : 3
-        : this.quality === 'competitive-120hz'
-          ? 2
-          : 1);
+      (this.dim === 2
+        ? 1
+        : this.quality === 'high-60hz'
+          ? this.backendKind === 'webgl2'
+            ? 2
+            : 3
+          : this.quality === 'competitive-120hz'
+            ? 2
+            : 1);
     this.shadowCascades = cascades;
 
     const csmMaxFar = this.csmMaxFar;
@@ -1506,32 +1784,36 @@ export class EngineRenderer {
       // never clip across any camera yaw/aspect (Lengyel Vol. 2 Ch. 8.3.4; >= 700 m at maxFar=180).
       sun.shadow.camera.far = this.computeCsmShadowFar(csmMaxFar, csmLightMargin);
       sun.shadow.camera.updateProjectionMatrix();
-      const pcssDefault =
-        this.backendKind === 'webgpu' &&
-        !this.isCompatMode() &&
-        this.quality === 'high-60hz';
-      const pcssEnabled =
-        this.backendKind === 'webgpu' &&
-        !this.isCompatMode() &&
-        this.quality !== 'mobile-balanced'
-          ? (this.pcssOverride ?? pcssDefault)
-          : false;
-      const csm = new EngineCsmShadowNode(
-        sun,
-        {
-          cascades,
-          maxFar: csmMaxFar,
-          mode: 'practical',
-          lightMargin: csmLightMargin,
-        },
-        {
-          enabled: pcssEnabled,
-          lightSize: this.lookConfig.sun.shadowLightSize ?? PCSS_DEFAULT_LIGHT_SIZE,
-          maxPenumbraTexels:
-            this.lookConfig.sun.shadowPcssMaxTexels ?? PCSS_DEFAULT_MAX_PENUMBRA_TEXELS,
-          quality: this.quality,
-        },
+      const pcssEnabled = this.resolveEffectivePcssEnabled(
+        this.lookAppliedExplicitly ? this.lookConfig : null,
       );
+      const useEnginePcssCsm =
+        this.dim === 3 &&
+        this.backendKind === 'webgpu' &&
+        cachedPcssShadowModule !== null;
+      const csm = useEnginePcssCsm
+        ? new cachedPcssShadowModule!.EngineCsmShadowNode(
+            sun,
+            {
+              cascades,
+              maxFar: csmMaxFar,
+              mode: 'practical',
+              lightMargin: csmLightMargin,
+            },
+            {
+              enabled: pcssEnabled,
+              lightSize: this.lookConfig.sun.shadowLightSize ?? PCSS_DEFAULT_LIGHT_SIZE,
+              maxPenumbraTexels:
+                this.lookConfig.sun.shadowPcssMaxTexels ?? PCSS_DEFAULT_MAX_PENUMBRA_TEXELS,
+              quality: this.quality,
+            },
+          )
+        : new CSMShadowNode(sun, {
+            cascades,
+            maxFar: csmMaxFar,
+            mode: 'practical',
+            lightMargin: csmLightMargin,
+          });
       csm.fade = this.quality === 'high-60hz' || this.quality === 'competitive-120hz';
       sun.shadow.shadowNode = csm;
       this.csmShadowNode = csm;
@@ -1753,6 +2035,8 @@ export class EngineRenderer {
       this.pcssOverride = patch.sun?.shadowPcss;
       this.ssrOverride = patch.post?.ssr?.enabled;
       this.giOverride = patch.post?.gi?.enabled;
+      this.godraysOverride = patch.post?.godrays?.enabled;
+      this.localVolumetricOverride = patch.post?.localVolumetric?.enabled;
     } else {
       if (patch.sun?.shadowPcss !== undefined) {
         this.pcssOverride = patch.sun.shadowPcss;
@@ -1763,12 +2047,18 @@ export class EngineRenderer {
       if (patch.post?.gi?.enabled !== undefined) {
         this.giOverride = patch.post.gi.enabled;
       }
+      if (patch.post?.godrays?.enabled !== undefined) {
+        this.godraysOverride = patch.post.godrays.enabled;
+      }
+      if (patch.post?.localVolumetric?.enabled !== undefined) {
+        this.localVolumetricOverride = patch.post.localVolumetric.enabled;
+      }
     }
     if (this.quality !== 'mobile-balanced') return;
     if (patch.preset !== undefined) {
-      this.mobileGodraysOverride = undefined;
-      this.mobileLocalVolumetricOverride = undefined;
-      this.mobileSharpenOverride = undefined;
+      this.mobileGodraysOverride = patch.post?.godrays?.enabled;
+      this.mobileLocalVolumetricOverride = patch.post?.localVolumetric?.enabled;
+      this.mobileSharpenOverride = patch.post?.sharpen;
       return;
     }
     if (patch.post?.godrays?.enabled !== undefined) {
@@ -1784,11 +2074,15 @@ export class EngineRenderer {
 
   private resolveEffectivePcssEnabled(cfg: LookDevConfig | null): boolean {
     if (
+      this.dim !== 3 ||
       this.backendKind !== 'webgpu' ||
       this.isCompatMode() ||
       this.quality === 'mobile-balanced'
     ) {
       return false;
+    }
+    if (this.isSoftwareRenderer && !this.options.forceHeavyPassesOnSoftware) {
+      return this.pcssOverride === true;
     }
     if (this.quality === 'high-60hz') {
       return this.pcssOverride ?? (cfg?.sun.shadowPcss ?? true);
@@ -1868,19 +2162,27 @@ export class EngineRenderer {
         this.options.enableContactShadows ??
         (isWebGPU && this.quality === 'high-60hz'));
 
-    const ssrEligible = isWebGPU && !isCompat && this.quality !== 'mobile-balanced';
+    const softwareRestricted =
+      this.isSoftwareRenderer && !this.options.forceHeavyPassesOnSoftware;
+    const ssrEligible =
+      this.dim === 3 && isWebGPU && !isCompat && this.quality !== 'mobile-balanced';
     const ssrEnabled = !ssrEligible
       ? false
-      : this.quality === 'high-60hz'
-        ? (this.ssrOverride ?? (cfg?.post.ssr?.enabled ?? true))
-        : (this.ssrOverride ?? false);
+      : softwareRestricted
+        ? this.ssrOverride === true
+        : this.quality === 'high-60hz'
+          ? (this.ssrOverride ?? (cfg?.post.ssr?.enabled ?? true))
+          : (this.ssrOverride ?? false);
 
-    const giEligible = isWebGPU && !isCompat && this.quality !== 'mobile-balanced';
+    const giEligible =
+      this.dim === 3 && isWebGPU && !isCompat && this.quality !== 'mobile-balanced';
     const giEnabled = !giEligible
       ? false
-      : this.quality === 'high-60hz'
-        ? (this.giOverride ?? (cfg?.post.gi?.enabled ?? true))
-        : (this.giOverride ?? false);
+      : softwareRestricted
+        ? this.giOverride === true
+        : this.quality === 'high-60hz'
+          ? (this.giOverride ?? (cfg?.post.gi?.enabled ?? true))
+          : (this.giOverride ?? false);
 
     const godraysMode: GodraysMode =
       cfg?.post.godrays?.mode ??
@@ -1888,11 +2190,15 @@ export class EngineRenderer {
     const godraysEnabled =
       this.quality === 'mobile-balanced'
         ? (this.mobileGodraysOverride ?? false)
-        : Boolean(cfg?.post.godrays?.enabled);
+        : softwareRestricted
+          ? this.godraysOverride === true
+          : Boolean(cfg?.post.godrays?.enabled);
     const localVolumetricEnabled =
       this.quality === 'mobile-balanced'
         ? (this.mobileLocalVolumetricOverride ?? false)
-        : Boolean(cfg?.post.localVolumetric?.enabled);
+        : softwareRestricted
+          ? this.localVolumetricOverride === true
+          : Boolean(cfg?.post.localVolumetric?.enabled);
     const rcasSharpness =
       this.quality === 'mobile-balanced'
         ? (this.mobileSharpenOverride ?? 0)
@@ -2050,6 +2356,11 @@ export class EngineRenderer {
             }
           : {}),
         hudOverlay: this.hud,
+        onPostRebuild: () => {
+          if (this.bootCurtainDropped && !this.disposed && !this.reconstructing) {
+            this.postRebuildMissCount += 1;
+          }
+        },
       },
     );
     pipeline.resize(
@@ -2084,6 +2395,16 @@ export class EngineRenderer {
     this.updateMobileSprint3Overrides(patch);
     this.lookConfig = next;
     this.lookAppliedExplicitly = true;
+
+    const effAsyncPreload = this.resolveEffectivePostOptions(next);
+    if (this.dim === 3 && this.initialized) {
+      await EnginePostPipeline.preloadPassesAsync({
+        smaa: effAsyncPreload.aaMode === 'smaa',
+        godrays: effAsyncPreload.godraysEnabled || effAsyncPreload.localVolumetricEnabled,
+        ssr: effAsyncPreload.ssrEnabled,
+        ssilvb: effAsyncPreload.giEnabled && effAsyncPreload.gtaoEnabled,
+      });
+    }
 
     const pendingLut = this.applyLookDevInternal(next, prev, false, patch, false);
     const nextEff = this.postPipeline ? this.resolveEffectivePostOptions(next) : null;
@@ -2205,16 +2526,18 @@ export class EngineRenderer {
         this.sunLight.position.copy(this.sunLight.target.position).add(this.sunLightOffset);
         this.sunLight.updateMatrixWorld();
 
-        this.csmShadowNode.setPcssEnabled(this.resolveEffectivePcssEnabled(next));
-        if (next.sun.shadowLightSize !== undefined) {
-          this.csmShadowNode.setLightSize(next.sun.shadowLightSize);
-        } else {
-          this.csmShadowNode.setLightSize(PCSS_DEFAULT_LIGHT_SIZE);
-        }
-        if (next.sun.shadowPcssMaxTexels !== undefined) {
-          this.csmShadowNode.setMaxPenumbraTexels(next.sun.shadowPcssMaxTexels);
-        } else {
-          this.csmShadowNode.setMaxPenumbraTexels(PCSS_DEFAULT_MAX_PENUMBRA_TEXELS);
+        if (isEngineCsmShadowNode(this.csmShadowNode)) {
+          this.csmShadowNode.setPcssEnabled(this.resolveEffectivePcssEnabled(next));
+          if (next.sun.shadowLightSize !== undefined) {
+            this.csmShadowNode.setLightSize(next.sun.shadowLightSize);
+          } else {
+            this.csmShadowNode.setLightSize(PCSS_DEFAULT_LIGHT_SIZE);
+          }
+          if (next.sun.shadowPcssMaxTexels !== undefined) {
+            this.csmShadowNode.setMaxPenumbraTexels(next.sun.shadowPcssMaxTexels);
+          } else {
+            this.csmShadowNode.setMaxPenumbraTexels(PCSS_DEFAULT_MAX_PENUMBRA_TEXELS);
+          }
         }
 
         const csmLights = (
@@ -2285,6 +2608,9 @@ export class EngineRenderer {
         this.activeLutUrl = undefined;
         this.postPipeline = this.createPostPipelineFromLook(next, keepSoftParticles);
         this.entityHistorySystem?.setEnabled(Boolean(this.postPipeline.isTaaEnabled));
+        if (this.bootCurtainDropped && !this.disposed && !this.reconstructing) {
+          this.postRebuildMissCount += 1;
+        }
         vramDirty = true;
       } else {
         if (
@@ -3265,10 +3591,12 @@ export class EngineRenderer {
     const csmInitRan = Boolean(
       this.csmShadowNode &&
         ((this.csmShadowNode.lights?.length ?? 0) > 0 ||
-          this.csmShadowNode.isPcssAttached),
+          (isEngineCsmShadowNode(this.csmShadowNode) &&
+            this.csmShadowNode.isPcssAttached)),
     );
     const pcssActive = Boolean(
       this.csmShadowNode &&
+        isEngineCsmShadowNode(this.csmShadowNode) &&
         (csmInitRan
           ? this.csmShadowNode.isPcssEnabled
           : this.resolveEffectivePcssEnabled(
@@ -3310,6 +3638,8 @@ export class EngineRenderer {
         aaModeResolved?: LookAaMode;
         taaRenderScale?: number;
         occludedInstances?: number;
+        postRebuildMissCount?: number;
+        isSoftwareRenderer?: boolean;
       };
       mutableOut.drawCalls = drawCalls;
       mutableOut.triangles = triangles;
@@ -3330,7 +3660,9 @@ export class EngineRenderer {
         'hiZActive' in mutableOut ||
         'aaModeResolved' in mutableOut ||
         'taaRenderScale' in mutableOut ||
-        'occludedInstances' in mutableOut
+        'occludedInstances' in mutableOut ||
+        'postRebuildMissCount' in mutableOut ||
+        'isSoftwareRenderer' in mutableOut
       ) {
         mutableOut.pcssActive = pcssActive;
         mutableOut.ssrActive = ssrActive;
@@ -3341,6 +3673,8 @@ export class EngineRenderer {
         mutableOut.aaModeResolved = aaModeResolved;
         mutableOut.taaRenderScale = taaRenderScale;
         mutableOut.occludedInstances = occludedInstances;
+        mutableOut.postRebuildMissCount = this.postRebuildMissCount;
+        mutableOut.isSoftwareRenderer = this.isSoftwareRenderer;
       }
       if ('directDrawCalls' in mutableOut) {
         (mutableOut as { directDrawCalls?: number }).directDrawCalls = directDrawCalls;
@@ -3378,6 +3712,8 @@ export class EngineRenderer {
       indirectDrawCalls,
       totalDrawCalls,
       gpuPassUs,
+      postRebuildMissCount: this.postRebuildMissCount,
+      isSoftwareRenderer: this.isSoftwareRenderer,
     };
   }
 
@@ -3936,6 +4272,13 @@ export class EngineRenderer {
         activeLodTiers !== null && b < activeLodTiers.length ? activeLodTiers[b]! : 255;
       if (wasmTier <= 2) {
         lodTier = wasmTier;
+      } else if (
+        cmd.lodTier !== undefined &&
+        cmd.lodTier > 0 &&
+        cmd.lodTier <= 2 &&
+        this.cohortLodRegistry.has(cmd.meshId >>> 0)
+      ) {
+        lodTier = cmd.lodTier;
       } else if (this.cohortLodRegistry.has(cmd.meshId >>> 0) && instancesView) {
         const lastIdx = cmd.firstInstance + clampedCount - 1;
         const midIdx = cmd.firstInstance + (clampedCount >>> 1);

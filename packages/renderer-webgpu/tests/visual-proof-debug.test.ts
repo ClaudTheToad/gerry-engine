@@ -5,13 +5,22 @@ import {
   WGSLNodeBuilder,
   WebGPURenderer,
 } from 'three/webgpu';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   EnginePostPipeline,
   EngineRenderer,
   createCohortNodeMaterial,
   createDualTierStorageResources,
 } from '../src/index';
+
+beforeAll(async () => {
+  await EnginePostPipeline.preloadPassesAsync({
+    smaa: true,
+    godrays: true,
+    ssr: true,
+    ssilvb: true,
+  });
+});
 
 function createHeadlessCanvas(width = 1280, height = 720): OffscreenCanvas {
   return {

@@ -312,7 +312,6 @@ export {
   DualKawaseBloomNode,
   EngineOpaquePrePassNode,
   EnginePostPipeline,
-  EngineSmaaNode,
   EngineVelocityNode,
   SMAA_AREA_TEX_HEIGHT,
   SMAA_AREA_TEX_WIDTH,
@@ -325,7 +324,6 @@ export {
   createContactShadows,
   createWebGlSsao,
   dualKawaseBloom,
-  engineSmaa,
   replaceGtaoNoiseTexture,
   resizeBloomNodeSafely,
   setPassContextNode,
@@ -350,12 +348,14 @@ export {
 } from './tsl-dual-bloom.js';
 
 export {
+  EngineSmaaNode,
   SMAA_AREATEX_MAX_DISTANCE,
   SMAA_AREATEX_MAX_DISTANCE_DIAG,
   SMAA_MAX_SEARCH_STEPS,
   SMAA_THRESHOLD,
   createSmaaAreaTexture,
   createSmaaSearchTexture,
+  engineSmaa,
 } from './tsl-smaa-worker.js';
 
 export {

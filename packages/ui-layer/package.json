@@ -18,7 +18,8 @@
   "types": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./loading-curtain": "./src/loading-curtain.ts"
+    "./loading-curtain": "./src/loading-curtain.ts",
+    "./error-banner": "./src/error-banner.ts"
   },
   "files": [
     "dist",
@@ -39,6 +40,10 @@
       "./loading-curtain": {
         "types": "./dist/loading-curtain.d.ts",
         "default": "./dist/loading-curtain.js"
+      },
+      "./error-banner": {
+        "types": "./dist/error-banner.d.ts",
+        "default": "./dist/error-banner.js"
       }
     }
   },

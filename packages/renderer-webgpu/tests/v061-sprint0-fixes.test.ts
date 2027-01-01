@@ -11,9 +11,11 @@ import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import { float, uv } from 'three/tsl';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  GERRY_ABI_VERSION,
   RENDER_ANIM_HEADER_BYTE_OFFSETS,
   RENDER_ANIM_MAGIC,
   RENDER_ANIM_MAX_INSTANCES,
+  RENDER_FRAME_HEADER_BYTES,
   RENDER_FRAME_MAGIC,
   RENDER_HERO_RECORD_BYTE_OFFSETS,
   RENDER_HERO_RECORD_BYTES,
@@ -607,19 +609,24 @@ describe('Gerry Engine v0.6.1 Sprint 0 Defect Fixes & Invariants (DEF-03..09)', 
     // Bind Wasm arena so EngineRenderer allocates the real cohort shell via renderFromWasm()
     const wasmMem = new WebAssembly.Memory({ initial: 64, maximum: 64 });
     const dv = new DataView(wasmMem.buffer);
-    const hdrU32 = new Uint32Array(wasmMem.buffer, 0, 16);
+    const bktOff = RENDER_FRAME_HEADER_BYTES;
+    const instOff = bktOff + 256 * 16;
+    const hdrU32 = new Uint32Array(wasmMem.buffer, 0, 32);
+    const hdrF32 = new Float32Array(wasmMem.buffer, 0, 32);
     hdrU32[0] = RENDER_FRAME_MAGIC;
-    hdrU32[1] = 64;
+    hdrU32[1] = GERRY_ABI_VERSION;
     hdrU32[2] = 1;
-    hdrU32[4] = 64 + 256 * 16; // instOff
+    hdrU32[4] = 1;
     hdrU32[5] = 1;
-    hdrU32[6] = 64; // bktOff
-    hdrU32[7] = 1;
-    dv.setUint32(64, 0, true); // meshId=0
-    dv.setUint32(68, 91, true); // materialId=91
-    dv.setUint32(72, 0, true); // firstInstance=0
-    dv.setUint32(76, 1, true); // instanceCount=1
-    const instF32 = new Float32Array(wasmMem.buffer, 64 + 256 * 16, 8);
+    hdrU32[8] = instOff;
+    hdrU32[9] = bktOff;
+    hdrF32[15] = 1000;
+    hdrF32[19] = 1;
+    dv.setUint32(bktOff, 0, true); // bucketId=0, lodTier=0, flags=0
+    dv.setUint32(bktOff + 4, 0, true); // firstInstance=0
+    dv.setUint32(bktOff + 8, 1, true); // instanceCount=1
+    dv.setUint32(bktOff + 12, (0 << 16) | 91, true); // meshId=0, materialId=91
+    const instF32 = new Float32Array(wasmMem.buffer, instOff, 8);
     instF32.set([0, 0, -5, 1, 0, 0, 0, 1]);
     mobEng.renderFromWasm(wasmMem, 0, { syncCamera: false });
 

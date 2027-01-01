@@ -53,14 +53,22 @@ import {
   vec3,
   vec4,
 } from 'three/tsl';
+import {
+  GODRAYS_DEFAULT_DENSITY,
+  GODRAYS_DEFAULT_MAX_DISTANCE,
+  GODRAYS_DEFAULT_MIE_G,
+  GODRAYS_RESOLUTION_SCALE,
+} from './tsl-pass-defaults.js';
 
-export const GODRAYS_RESOLUTION_SCALE = 0.25 as const;
+export {
+  GODRAYS_DEFAULT_DENSITY,
+  GODRAYS_DEFAULT_MAX_DISTANCE,
+  GODRAYS_DEFAULT_MIE_G,
+  GODRAYS_RESOLUTION_SCALE,
+};
 export const GODRAYS_RAYMARCH_STEPS = 16 as const;
 export const GODRAYS_RADIAL_STEPS = 12 as const;
 export const MAX_VOLUMETRIC_LOCAL_LIGHTS = 4 as const;
-export const GODRAYS_DEFAULT_MAX_DISTANCE = 90.0 as const;
-export const GODRAYS_DEFAULT_MIE_G = 0.76 as const;
-export const GODRAYS_DEFAULT_DENSITY = 0.018 as const;
 
 export type GodraysMode = 'raymarch' | 'radial';
 

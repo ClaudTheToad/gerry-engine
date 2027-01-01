@@ -7,7 +7,7 @@ import {
   WebGPURenderer,
   type Node,
 } from 'three/webgpu';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   ClusteredLightingSystem,
   EngineCsmShadowNode,
@@ -36,6 +36,15 @@ import {
   upsampleGtaoSsilvbDepthAware,
   type SharedHiZPyramidView,
 } from '../src/index.js';
+
+beforeAll(async () => {
+  await EnginePostPipeline.preloadPassesAsync({
+    smaa: true,
+    godrays: true,
+    ssr: true,
+    ssilvb: true,
+  });
+});
 
 function createHeadlessCanvas(width = 1920, height = 1080): HTMLCanvasElement {
   return {

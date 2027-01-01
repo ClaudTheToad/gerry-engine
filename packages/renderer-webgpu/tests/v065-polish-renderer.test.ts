@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  GERRY_ABI_VERSION,
   POLISH_COMPILE_STAGE_ASYNC_SPEC,
   POLISH_COMPILE_STAGE_CANVAS_2D,
   POLISH_COMPILE_STAGE_MESH_LOAD,
@@ -117,14 +118,15 @@ function buildWasmFrameArena(
   const instPtr = bucketPtr + RENDER_MAX_BUCKETS * RENDER_BUCKET_DESCRIPTOR_BYTES;
   const dv = new DataView(mem.buffer);
 
-  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.magicVersion, RENDER_FRAME_MAGIC, true);
-  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.wasmMemoryPages, 64, true);
-  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.frameIndex, frameIndex, true);
-  dv.setFloat32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.interpAlpha, 1.0, true);
-  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.instanceBufByteOffset, instPtr, true);
+  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.magic, RENDER_FRAME_MAGIC, true);
+  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
+  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.frameEpoch, frameIndex, true);
+  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.simTick, frameIndex, true);
   dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.visibleInstanceCount, positions.length, true);
-  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.bucketBufByteOffset, bucketPtr, true);
   dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.activeBucketCount, buckets.length, true);
+  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.instanceByteOffset, instPtr, true);
+  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.bucketByteOffset, bucketPtr, true);
+  dv.setFloat32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.interpAlpha, 1.0, true);
   dv.setFloat32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.cameraOriginAndFar, 0, true);
   dv.setFloat32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.cameraOriginAndFar + 4, 2, true);
   dv.setFloat32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.cameraOriginAndFar + 8, 5, true);
@@ -148,10 +150,10 @@ function buildWasmFrameArena(
   for (let b = 0; b < buckets.length; b++) {
     const bkt = buckets[b]!;
     const off = bucketPtr + b * RENDER_BUCKET_DESCRIPTOR_BYTES;
-    dv.setUint32(off, bkt[0], true);
-    dv.setUint32(off + 4, bkt[1], true);
-    dv.setUint32(off + 8, bkt[2], true);
-    dv.setUint32(off + 12, bkt[3], true);
+    dv.setUint32(off, b & 0xffff, true);
+    dv.setUint32(off + 4, bkt[2] >>> 0, true);
+    dv.setUint32(off + 8, bkt[3] >>> 0, true);
+    dv.setUint32(off + 12, ((bkt[0] & 0xffff) << 16) | (bkt[1] & 0xffff), true);
   }
 
   return { mem, headerPtr };

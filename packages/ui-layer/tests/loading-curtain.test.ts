@@ -51,6 +51,9 @@ describe('Tier-1 Strict-CSP Engine Loading Curtain (@gerry-engine/ui-layer)', ()
     expect(cssText).toContain('position: fixed');
     expect(cssText).toContain('display: none !important');
     expect(cssText.toLowerCase()).not.toContain('backdrop-filter');
+    // Safari <17.2 compatibility: flattened rules, zero native CSS nesting (`&`)
+    expect(LOADING_CURTAIN_SRC).not.toContain('&');
+    expect(cssText).not.toContain('&');
 
     curtainA.dispose();
     curtainB.dispose();

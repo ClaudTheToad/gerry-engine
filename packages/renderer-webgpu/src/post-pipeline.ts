@@ -68,14 +68,7 @@ import {
   DualKawaseBloomNode,
   dualKawaseBloom,
 } from './tsl-dual-bloom.js';
-import {
-  EngineSmaaNode,
-  SMAA_AREA_TEX_HEIGHT,
-  SMAA_AREA_TEX_WIDTH,
-  SMAA_SEARCH_TEX_HEIGHT,
-  SMAA_SEARCH_TEX_WIDTH,
-  engineSmaa,
-} from './tsl-smaa-worker.js';
+import type { EngineSmaaNode } from './tsl-smaa-worker.js';
 import {
   WebGlSsaoNode,
   applySsaoPostScenePassHdr,
@@ -83,18 +76,11 @@ import {
   upsampleAoDepthAware,
 } from './tsl-webgl-ssao.js';
 import { ContactShadowsNode, createContactShadows } from './tsl-contact-shadows.js';
-import {
+import type {
   EngineGodraysNode,
-  GODRAYS_DEFAULT_DENSITY,
-  GODRAYS_DEFAULT_MAX_DISTANCE,
-  GODRAYS_DEFAULT_MIE_G,
-  GODRAYS_RESOLUTION_SCALE,
+  GodraysLocalLightInput,
+  GodraysMode,
   MacklinLocalVolumetricNode,
-  applyGodraysAdditive,
-  createEngineGodrays,
-  createMacklinLocalVolumetricNode,
-  type GodraysLocalLightInput,
-  type GodraysMode,
 } from './tsl-godrays.js';
 import {
   EngineRcasNode,
@@ -116,18 +102,17 @@ import {
   PrevHdrPyramidNode,
   createPrevHdrPyramid,
 } from './tsl-prev-hdr-pyramid.js';
+import type { EngineHiZSsrNode } from './tsl-hiz-ssr.js';
+import type { EngineGtaoSsilvbNode } from './tsl-gtao-ssilvb.js';
 import {
-  EngineHiZSsrNode,
-  SSR_DEFAULT_INTENSITY,
-  SSR_DEFAULT_MAX_DISTANCE,
-  SSR_DEFAULT_MAX_ROUGHNESS,
-  SSR_DEFAULT_MAX_STEPS,
-  SSR_DEFAULT_THICKNESS,
-  createEngineHiZSsr,
-  upsampleSsrDepthAware,
-} from './tsl-hiz-ssr.js';
-import {
-  EngineGtaoSsilvbNode,
+  GODRAYS_DEFAULT_DENSITY,
+  GODRAYS_DEFAULT_MAX_DISTANCE,
+  GODRAYS_DEFAULT_MIE_G,
+  GODRAYS_RESOLUTION_SCALE,
+  SMAA_AREA_TEX_HEIGHT,
+  SMAA_AREA_TEX_WIDTH,
+  SMAA_SEARCH_TEX_HEIGHT,
+  SMAA_SEARCH_TEX_WIDTH,
   SSILVB_DEFAULT_BACKFACE_LIGHTING,
   SSILVB_DEFAULT_INTENSITY,
   SSILVB_DEFAULT_MAX_LUMINANCE,
@@ -136,10 +121,12 @@ import {
   SSILVB_DEFAULT_STEP_COUNT,
   SSILVB_DEFAULT_TEMPORAL_ALPHA,
   SSILVB_DEFAULT_THICKNESS,
-  buildSsilvbIndirectDiffuseContext,
-  createEngineGtaoSsilvb,
-  upsampleGtaoSsilvbDepthAware,
-} from './tsl-gtao-ssilvb.js';
+  SSR_DEFAULT_INTENSITY,
+  SSR_DEFAULT_MAX_DISTANCE,
+  SSR_DEFAULT_MAX_ROUGHNESS,
+  SSR_DEFAULT_MAX_STEPS,
+  SSR_DEFAULT_THICKNESS,
+} from './tsl-pass-defaults.js';
 import {
   EngineTaaNode,
   TAAU_DEFAULT_RENDER_SCALE,
@@ -153,6 +140,80 @@ import {
 } from './tsl-taa.js';
 import type { ZeroGcTelemetryHud } from './telemetry-hud.js';
 import type { QualityPreset } from './types.js';
+
+type SmaaPassModule = typeof import('./tsl-smaa-worker.js');
+type GodraysPassModule = typeof import('./tsl-godrays.js');
+type HiZSsrPassModule = typeof import('./tsl-hiz-ssr.js');
+type GtaoSsilvbPassModule = typeof import('./tsl-gtao-ssilvb.js');
+
+let cachedSmaaPassModule: SmaaPassModule | null = null;
+let pendingSmaaPassLoad: Promise<SmaaPassModule> | null = null;
+let cachedGodraysPassModule: GodraysPassModule | null = null;
+let pendingGodraysPassLoad: Promise<GodraysPassModule> | null = null;
+let cachedHiZSsrPassModule: HiZSsrPassModule | null = null;
+let pendingHiZSsrPassLoad: Promise<HiZSsrPassModule> | null = null;
+let cachedGtaoSsilvbPassModule: GtaoSsilvbPassModule | null = null;
+let pendingGtaoSsilvbPassLoad: Promise<GtaoSsilvbPassModule> | null = null;
+
+function loadSmaaPassModuleAsync(): Promise<SmaaPassModule> {
+  if (cachedSmaaPassModule) return Promise.resolve(cachedSmaaPassModule);
+  pendingSmaaPassLoad ??= import('./tsl-smaa-worker.js').then(
+    (mod) => {
+      cachedSmaaPassModule = mod;
+      return mod;
+    },
+    (err) => {
+      pendingSmaaPassLoad = null;
+      throw err;
+    },
+  );
+  return pendingSmaaPassLoad;
+}
+
+function loadGodraysPassModuleAsync(): Promise<GodraysPassModule> {
+  if (cachedGodraysPassModule) return Promise.resolve(cachedGodraysPassModule);
+  pendingGodraysPassLoad ??= import('./tsl-godrays.js').then(
+    (mod) => {
+      cachedGodraysPassModule = mod;
+      return mod;
+    },
+    (err) => {
+      pendingGodraysPassLoad = null;
+      throw err;
+    },
+  );
+  return pendingGodraysPassLoad;
+}
+
+function loadHiZSsrPassModuleAsync(): Promise<HiZSsrPassModule> {
+  if (cachedHiZSsrPassModule) return Promise.resolve(cachedHiZSsrPassModule);
+  pendingHiZSsrPassLoad ??= import('./tsl-hiz-ssr.js').then(
+    (mod) => {
+      cachedHiZSsrPassModule = mod;
+      return mod;
+    },
+    (err) => {
+      pendingHiZSsrPassLoad = null;
+      throw err;
+    },
+  );
+  return pendingHiZSsrPassLoad;
+}
+
+function loadGtaoSsilvbPassModuleAsync(): Promise<GtaoSsilvbPassModule> {
+  if (cachedGtaoSsilvbPassModule) return Promise.resolve(cachedGtaoSsilvbPassModule);
+  pendingGtaoSsilvbPassLoad ??= import('./tsl-gtao-ssilvb.js').then(
+    (mod) => {
+      cachedGtaoSsilvbPassModule = mod;
+      return mod;
+    },
+    (err) => {
+      pendingGtaoSsilvbPassLoad = null;
+      throw err;
+    },
+  );
+  return pendingGtaoSsilvbPassLoad;
+}
 
 export const BLUE_NOISE_LUT_SIZE = 64 as const;
 export const BLUE_NOISE_LUT_BYTES = BLUE_NOISE_LUT_SIZE * BLUE_NOISE_LUT_SIZE * 4; // 16 KiB RGBA8
@@ -320,6 +381,7 @@ export interface PostPipelineConfig {
   readonly lutTexture?: THREE.Data3DTexture | null;
   readonly lutSize?: number;
   readonly hudOverlay?: ZeroGcTelemetryHud | null;
+  readonly onPostRebuild?: () => void;
 }
 
 /**
@@ -614,11 +676,36 @@ function assignVec3Clamped(
   }
 }
 
-/**
- * Generates a deterministic `64×64` RGBA8 toroidal Blue-Noise texture LUT (`16 KiB`)
- * using spatial high-pass relaxation over a deterministic R2 quasirandom lattice.
- */
-export function createBlueNoise64Texture(): THREE.DataTexture {
+const BLUE_NOISE_NEIGHBOR_COUNT = 24;
+const BLUE_NOISE_DX = new Int8Array(BLUE_NOISE_NEIGHBOR_COUNT);
+const BLUE_NOISE_DY = new Int8Array(BLUE_NOISE_NEIGHBOR_COUNT);
+const BLUE_NOISE_WEIGHTS = new Float64Array(BLUE_NOISE_NEIGHBOR_COUNT);
+(() => {
+  const lut = new Map<number, number>([
+    [1, Math.exp(-1 / 2.4)],
+    [2, Math.exp(-2 / 2.4)],
+    [4, Math.exp(-4 / 2.4)],
+    [5, Math.exp(-5 / 2.4)],
+    [8, Math.exp(-8 / 2.4)],
+  ]);
+  let k = 0;
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      BLUE_NOISE_DX[k] = dx;
+      BLUE_NOISE_DY[k] = dy;
+      BLUE_NOISE_WEIGHTS[k] = lut.get(dx * dx + dy * dy)!;
+      k += 1;
+    }
+  }
+})();
+
+let cachedBlueNoise64Bytes: Uint8Array | null = null;
+
+function getOrCreateBlueNoise64Bytes(): Uint8Array {
+  if (cachedBlueNoise64Bytes !== null) {
+    return cachedBlueNoise64Bytes;
+  }
   const N = BLUE_NOISE_LUT_SIZE;
   const count = N * N;
 
@@ -635,6 +722,7 @@ export function createBlueNoise64Texture(): THREE.DataTexture {
     }
   }
 
+  const mask = N - 1;
   const relax = (buf: Float32Array, seed: number): void => {
     let rng = seed >>> 0;
     const nextU32 = (): number => {
@@ -643,15 +731,11 @@ export function createBlueNoise64Texture(): THREE.DataTexture {
     };
     const localEnergy = (px: number, py: number, val: number): number => {
       let e = 0;
-      for (let dy = -2; dy <= 2; dy++) {
-        for (let dx = -2; dx <= 2; dx++) {
-          if (dx === 0 && dy === 0) continue;
-          const nx = (px + dx + N) & (N - 1);
-          const ny = (py + dy + N) & (N - 1);
-          const w = Math.exp(-(dx * dx + dy * dy) / 2.4);
-          const diff = val - buf[ny * N + nx]!;
-          e += w * (1 - Math.abs(diff));
-        }
+      for (let k = 0; k < BLUE_NOISE_NEIGHBOR_COUNT; k++) {
+        const nx = (px + BLUE_NOISE_DX[k]! + N) & mask;
+        const ny = (py + BLUE_NOISE_DY[k]! + N) & mask;
+        const diff = val - buf[ny * N + nx]!;
+        e += BLUE_NOISE_WEIGHTS[k]! * (1 - Math.abs(diff));
       }
       return e;
     };
@@ -660,9 +744,9 @@ export function createBlueNoise64Texture(): THREE.DataTexture {
       const idx0 = nextU32() % count;
       const idx1 = nextU32() % count;
       if (idx0 === idx1) continue;
-      const x0 = idx0 & (N - 1);
+      const x0 = idx0 & mask;
       const y0 = idx0 >>> 6;
-      const x1 = idx1 & (N - 1);
+      const x1 = idx1 & mask;
       const y1 = idx1 >>> 6;
       const v0 = buf[idx0]!;
       const v1 = buf[idx1]!;
@@ -689,6 +773,19 @@ export function createBlueNoise64Texture(): THREE.DataTexture {
     rgba[i * 4 + 3] = 255;
   }
 
+  cachedBlueNoise64Bytes = rgba;
+  return rgba;
+}
+
+/**
+ * Generates (and memoizes) a deterministic `64×64` RGBA8 toroidal Blue-Noise texture LUT (`16 KiB`)
+ * using spatial high-pass relaxation over a deterministic R2 quasirandom lattice.
+ * Returns a fresh `DataTexture` wrapper around the cached pixel buffer so per-pipeline disposal
+ * never invalidates the memoized buffer.
+ */
+export function createBlueNoise64Texture(): THREE.DataTexture {
+  const N = BLUE_NOISE_LUT_SIZE;
+  const rgba = getOrCreateBlueNoise64Bytes();
   const tex = new THREE.DataTexture(rgba, N, N, THREE.RGBAFormat, THREE.UnsignedByteType);
   tex.name = 'BlueNoise64RGBA8LUT';
   tex.wrapS = THREE.RepeatWrapping;
@@ -1155,9 +1252,28 @@ export class EnginePostPipeline {
   private readonly aaMode: AaMode;
   private readonly fxaaInputRtt: RttNodeHandle | null = null;
   private readonly fxaaNode: (Node & { textureNode?: { dispose?: () => void }; dispose?: () => void }) | null = null;
-  private readonly smaaInputRtt: RttNodeHandle | null = null;
-  private readonly smaaNode: EngineSmaaNode | null = null;
+  private smaaInputRtt: RttNodeHandle | null = null;
+  private smaaNode: EngineSmaaNode | null = null;
   private readonly fxaaEnabled: boolean;
+  private readonly onPostRebuild: (() => void) | undefined;
+  private _postRebuildMissCount = 0;
+  private _constructed = false;
+
+  public static async preloadPassesAsync(needs: {
+    readonly smaa?: boolean;
+    readonly godrays?: boolean;
+    readonly ssr?: boolean;
+    readonly ssilvb?: boolean;
+  }): Promise<void> {
+    const tasks: Array<Promise<unknown>> = [];
+    if (needs.smaa) tasks.push(loadSmaaPassModuleAsync());
+    if (needs.godrays) tasks.push(loadGodraysPassModuleAsync());
+    if (needs.ssr) tasks.push(loadHiZSsrPassModuleAsync());
+    if (needs.ssilvb) tasks.push(loadGtaoSsilvbPassModuleAsync());
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
 
   private activeToneMappingMode: ToneMappingMode;
   private gtaoNormalPrepass = false;
@@ -1305,6 +1421,7 @@ export class EnginePostPipeline {
     );
     this.indirectCuller = config?.indirectCuller ?? null;
     this.onBeforeSceneRender = config?.onBeforeSceneRender;
+    this.onPostRebuild = config?.onPostRebuild;
 
     this.rcasSharpnessConfig = Math.max(
       0,
@@ -1372,7 +1489,7 @@ export class EnginePostPipeline {
     this.pipeline.outputColorTransform = false;
 
     this.scenePass = pass(scene, camera);
-    this.syncPrePassAndContextEffects();
+    this.syncPrePassAndContextEffects(true);
 
     const balancedHdr = this.buildBalancedHdrNode();
 
@@ -1402,14 +1519,22 @@ export class EnginePostPipeline {
     const lookOutput = this.buildLookNode();
     let postAaOutput: Node = lookOutput;
     if (this.aaMode === 'smaa') {
-      const smaaInputRtt = rtt(lookOutput, null, null, {
-        type: THREE.UnsignedByteType,
-        depthBuffer: false,
-      }) as unknown as RttNodeHandle;
-      this.smaaInputRtt = smaaInputRtt;
-      const smaaNode = engineSmaa(smaaInputRtt as unknown as TextureNode);
-      this.smaaNode = smaaNode;
-      postAaOutput = smaaNode;
+      if (cachedSmaaPassModule) {
+        const smaaInputRtt = rtt(lookOutput, null, null, {
+          type: THREE.UnsignedByteType,
+          depthBuffer: false,
+        }) as unknown as RttNodeHandle;
+        this.smaaInputRtt = smaaInputRtt;
+        const smaaNode = cachedSmaaPassModule.engineSmaa(smaaInputRtt as unknown as TextureNode);
+        this.smaaNode = smaaNode;
+        postAaOutput = smaaNode;
+      } else {
+        void loadSmaaPassModuleAsync().then(() => {
+          if (!this.disposed && this.aaMode === 'smaa' && !this.smaaNode) {
+            this.rebuildOutputGraph();
+          }
+        });
+      }
     } else if (this.aaMode === 'fxaa') {
       const fxaaInputRtt = rtt(lookOutput, null, null, { depthBuffer: false }) as unknown as RttNodeHandle;
       this.fxaaInputRtt = fxaaInputRtt;
@@ -1423,6 +1548,7 @@ export class EnginePostPipeline {
       ? this.hudOverlay.composeOverLdrNode(finalLdrOutput)
       : finalLdrOutput;
     this.pipeline.needsUpdate = true;
+    this._constructed = true;
   }
 
   private buildBalancedHdrNode(): Node<'vec4'> {
@@ -1467,36 +1593,45 @@ export class EnginePostPipeline {
     }
 
     if (this.godraysEnabled && this.opaquePrePassNode) {
-      const depthTexNode = this.opaquePrePassNode.getTextureNode('depth') as TextureNode;
-      const gr =
-        this.godraysNode ??
-        createEngineGodrays(depthTexNode, this.camera, this.sunLight, {
-          mode: this.godraysModeConfig,
-          intensity: this.godraysIntensityConfig,
-          maxDistance: this.godraysMaxDistanceConfig,
-          mieG: this.godraysMieGConfig,
-          fogDensity: this.godraysFogDensityConfig,
-          resolutionScale: GODRAYS_RESOLUTION_SCALE * renderScale,
+      if (cachedGodraysPassModule) {
+        const depthTexNode = this.opaquePrePassNode.getTextureNode('depth') as TextureNode;
+        const gr =
+          this.godraysNode ??
+          cachedGodraysPassModule.createEngineGodrays(depthTexNode, this.camera, this.sunLight, {
+            mode: this.godraysModeConfig,
+            intensity: this.godraysIntensityConfig,
+            maxDistance: this.godraysMaxDistanceConfig,
+            mieG: this.godraysMieGConfig,
+            fogDensity: this.godraysFogDensityConfig,
+            resolutionScale: GODRAYS_RESOLUTION_SCALE * renderScale,
+          });
+        if (gr.depthNode !== depthTexNode) {
+          gr.setDepthNode(depthTexNode);
+        }
+        gr.resolutionScale = Math.max(0.125, Math.min(0.5, GODRAYS_RESOLUTION_SCALE * renderScale));
+        gr.setMode(this.godraysModeConfig);
+        gr.intensity.value = this.godraysIntensityConfig;
+        gr.maxDistance.value = this.godraysMaxDistanceConfig;
+        gr.mieG.value = this.godraysMieGConfig;
+        gr.fogDensity.value = this.godraysFogDensityConfig;
+        if (this.lastWidth > 0 && this.lastHeight > 0) {
+          gr.setSize(this.lastWidth, this.lastHeight);
+        }
+        this.godraysNode = gr;
+        balancedHdr = cachedGodraysPassModule.applyGodraysAdditive(
+          balancedHdr,
+          gr.getTextureNode(),
+          depthTexNode,
+          this.camera,
+        );
+      } else {
+        void loadGodraysPassModuleAsync().then(() => {
+          if (!this.disposed && this.godraysEnabled && !this.godraysNode) {
+            this.syncPrePassAndContextEffects(true);
+            this.rebuildHdrAndOutputGraph();
+          }
         });
-      if (gr.depthNode !== depthTexNode) {
-        gr.setDepthNode(depthTexNode);
       }
-      gr.resolutionScale = Math.max(0.125, Math.min(0.5, GODRAYS_RESOLUTION_SCALE * renderScale));
-      gr.setMode(this.godraysModeConfig);
-      gr.intensity.value = this.godraysIntensityConfig;
-      gr.maxDistance.value = this.godraysMaxDistanceConfig;
-      gr.mieG.value = this.godraysMieGConfig;
-      gr.fogDensity.value = this.godraysFogDensityConfig;
-      if (this.lastWidth > 0 && this.lastHeight > 0) {
-        gr.setSize(this.lastWidth, this.lastHeight);
-      }
-      this.godraysNode = gr;
-      balancedHdr = applyGodraysAdditive(
-        balancedHdr,
-        gr.getTextureNode(),
-        depthTexNode,
-        this.camera,
-      );
     } else {
       this.godraysNode?.dispose();
       this.godraysNode = null;
@@ -1504,28 +1639,37 @@ export class EnginePostPipeline {
     }
 
     if (this.localVolumetricEnabled && this.opaquePrePassNode) {
-      const depthTexNode = this.opaquePrePassNode.getTextureNode('depth') as TextureNode;
-      const lv =
-        this.localVolumetricNode ??
-        createMacklinLocalVolumetricNode(depthTexNode, this.camera, {
-          intensity: this.localVolumetricIntensityConfig,
-          fogDensity: this.localVolumetricFogDensityConfig,
-          maxDistance: this.localVolumetricMaxDistanceConfig,
-          uvNode: screenUV as unknown as Node<'vec2'>,
+      if (cachedGodraysPassModule) {
+        const depthTexNode = this.opaquePrePassNode.getTextureNode('depth') as TextureNode;
+        const lv =
+          this.localVolumetricNode ??
+          cachedGodraysPassModule.createMacklinLocalVolumetricNode(depthTexNode, this.camera, {
+            intensity: this.localVolumetricIntensityConfig,
+            fogDensity: this.localVolumetricFogDensityConfig,
+            maxDistance: this.localVolumetricMaxDistanceConfig,
+            uvNode: screenUV as unknown as Node<'vec2'>,
+          });
+        if (lv.depthNode !== depthTexNode) {
+          lv.depthNode = depthTexNode;
+          lv.needsUpdate = true;
+        }
+        lv.intensity.value = this.localVolumetricIntensityConfig;
+        lv.fogDensity.value = this.localVolumetricFogDensityConfig;
+        lv.maxDistance.value = this.localVolumetricMaxDistanceConfig;
+        this.localVolumetricNode = lv;
+        const lvColor = lv as unknown as Node<'vec4'>;
+        balancedHdr = vec4(
+          balancedHdr.rgb.add(lvColor.rgb),
+          balancedHdr.a,
+        ) as unknown as Node<'vec4'>;
+      } else {
+        void loadGodraysPassModuleAsync().then(() => {
+          if (!this.disposed && this.localVolumetricEnabled && !this.localVolumetricNode) {
+            this.syncPrePassAndContextEffects(true);
+            this.rebuildHdrAndOutputGraph();
+          }
         });
-      if (lv.depthNode !== depthTexNode) {
-        lv.depthNode = depthTexNode;
-        lv.needsUpdate = true;
       }
-      lv.intensity.value = this.localVolumetricIntensityConfig;
-      lv.fogDensity.value = this.localVolumetricFogDensityConfig;
-      lv.maxDistance.value = this.localVolumetricMaxDistanceConfig;
-      this.localVolumetricNode = lv;
-      const lvColor = lv as unknown as Node<'vec4'>;
-      balancedHdr = vec4(
-        balancedHdr.rgb.add(lvColor.rgb),
-        balancedHdr.a,
-      ) as unknown as Node<'vec4'>;
     } else {
       this.localVolumetricNode?.dispose();
       this.localVolumetricNode = null;
@@ -1627,9 +1771,30 @@ export class EnginePostPipeline {
     );
   }
 
+  private recordPostRebuild(): void {
+    if (!this._constructed || this.disposed) return;
+    this._postRebuildMissCount += 1;
+    this.onPostRebuild?.();
+  }
+
+  public get postRebuildMissCount(): number {
+    return this._postRebuildMissCount;
+  }
+
   private rebuildOutputGraph(): void {
     const lookOutput = this.buildLookNode();
     let postAaOutput: Node = lookOutput;
+    if (this.aaMode === 'smaa' && (!this.smaaInputRtt || !this.smaaNode) && cachedSmaaPassModule) {
+      const smaaInputRtt = rtt(lookOutput, null, null, {
+        type: THREE.UnsignedByteType,
+        depthBuffer: false,
+      }) as unknown as RttNodeHandle;
+      this.smaaInputRtt = smaaInputRtt;
+      this.smaaNode = cachedSmaaPassModule.engineSmaa(smaaInputRtt as unknown as TextureNode);
+      if (this.lastWidth > 0 && this.lastHeight > 0) {
+        this.smaaNode.setSize(this.lastWidth, this.lastHeight);
+      }
+    }
     const activeRtt =
       this.aaMode === 'smaa'
         ? this.smaaInputRtt
@@ -1674,6 +1839,7 @@ export class EnginePostPipeline {
       ? this.hudOverlay.composeOverLdrNode(finalLdrOutput)
       : finalLdrOutput;
     this.pipeline.needsUpdate = true;
+    this.recordPostRebuild();
   }
 
   public get renderPipeline(): RenderPipeline {
@@ -2245,6 +2411,7 @@ export class EnginePostPipeline {
     }
     this.renderer.toneMapping = target;
     this.pipeline.needsUpdate = true;
+    this.recordPostRebuild();
     return true;
   }
 
@@ -2307,12 +2474,12 @@ export class EnginePostPipeline {
     if (!currentlyActive && !nextActive) {
       return false;
     }
-    const changed = this.syncPrePassAndContextEffects();
-    if (
-      changed &&
+    const willRebuild = Boolean(
       (this.ssaoNode || this.godraysNode || this.localVolumetricNode || this.taaNode) &&
-      this.ldrBaseOutputNode
-    ) {
+        this.ldrBaseOutputNode,
+    );
+    const changed = this.syncPrePassAndContextEffects(willRebuild);
+    if (changed && willRebuild) {
       this.rebuildHdrAndOutputGraph();
     }
     return true;
@@ -2517,7 +2684,7 @@ export class EnginePostPipeline {
     this.gtaoSamplesCount = 0;
   }
 
-  private syncPrePassAndContextEffects(): boolean {
+  private syncPrePassAndContextEffects(willRebuildGraph = false): boolean {
     const taaActive = this.isTaaMode();
     const ssrActive = this.isSsrEligible() && this.ssrEnabled;
     const ssilvbActive = this.isSsilvbActiveInPipeline();
@@ -2687,22 +2854,49 @@ export class EnginePostPipeline {
       if (!this.blueNoiseTexture) {
         this.blueNoiseTexture = createBlueNoise64Texture();
       }
-      this.gtaoNormalPrepass = true;
-      this.gtaoSamplesCount = this.giSlicesConfig * this.giStepsConfig * 2;
+      if (cachedGtaoSsilvbPassModule) {
+        this.gtaoNormalPrepass = true;
+        this.gtaoSamplesCount = this.giSlicesConfig * this.giStepsConfig * 2;
 
-      const depthTexNode = this.opaquePrePassNode.getTextureNode('depth') as TextureNode;
-      const packedTexNode = this.opaquePrePassNode.getTextureNode('output') as TextureNode;
-      const velocityTexNode = this.opaquePrePassHasVelocity
-        ? (this.opaquePrePassNode.getTextureNode('velocity') as TextureNode)
-        : null;
+        const depthTexNode = this.opaquePrePassNode.getTextureNode('depth') as TextureNode;
+        const packedTexNode = this.opaquePrePassNode.getTextureNode('output') as TextureNode;
+        const velocityTexNode = this.opaquePrePassHasVelocity
+          ? (this.opaquePrePassNode.getTextureNode('velocity') as TextureNode)
+          : null;
 
-      if (!this.gtaoSsilvbNode) {
-        this.gtaoSsilvbNode = createEngineGtaoSsilvb(
-          depthTexNode,
-          packedTexNode,
-          this.prevHdrPyramid,
-          this.camera,
-          {
+        if (!this.gtaoSsilvbNode) {
+          this.gtaoSsilvbNode = cachedGtaoSsilvbPassModule.createEngineGtaoSsilvb(
+            depthTexNode,
+            packedTexNode,
+            this.prevHdrPyramid,
+            this.camera,
+            {
+              enabled: true,
+              intensity: this.giIntensityConfig,
+              radius: this.giRadiusConfig,
+              thickness: this.giThicknessConfig,
+              aoRadius: this.gtaoRadiusConfig ?? 0.38,
+              aoThickness: this.gtaoThicknessConfig ?? 1.0,
+              aoScale: this.gtaoScaleConfig ?? 1.0,
+              sliceCount: this.giSlicesConfig,
+              stepCount: this.giStepsConfig,
+              backfaceLighting: this.giBackfaceLightingConfig,
+              maxLuminance: this.giMaxLuminanceConfig,
+              temporalAlpha: this.giTemporalAlphaConfig,
+              resolutionScale: 0.5 * renderScale,
+              hiZPyramid: this.hiZPyramid,
+              hiZView: this.hiZPyramid?.getSharedView() ?? null,
+              velocityNode: velocityTexNode,
+              blueNoiseTexture: this.blueNoiseTexture,
+            },
+          );
+        } else {
+          this.gtaoSsilvbNode.setDepthAndPrePassNodes(depthTexNode, packedTexNode);
+          this.gtaoSsilvbNode.setVelocityNode(velocityTexNode);
+          this.gtaoSsilvbNode.setHiZPyramid(this.hiZPyramid);
+          this.gtaoSsilvbNode.setHiZView(this.hiZPyramid?.getSharedView() ?? null);
+          this.gtaoSsilvbNode.resolutionScale = 0.5 * renderScale;
+          this.gtaoSsilvbNode.setUniforms({
             enabled: true,
             intensity: this.giIntensityConfig,
             radius: this.giRadiusConfig,
@@ -2710,63 +2904,52 @@ export class EnginePostPipeline {
             aoRadius: this.gtaoRadiusConfig ?? 0.38,
             aoThickness: this.gtaoThicknessConfig ?? 1.0,
             aoScale: this.gtaoScaleConfig ?? 1.0,
-            sliceCount: this.giSlicesConfig,
-            stepCount: this.giStepsConfig,
+            slices: this.giSlicesConfig,
+            steps: this.giStepsConfig,
             backfaceLighting: this.giBackfaceLightingConfig,
             maxLuminance: this.giMaxLuminanceConfig,
             temporalAlpha: this.giTemporalAlphaConfig,
-            resolutionScale: 0.5 * renderScale,
-            hiZPyramid: this.hiZPyramid,
-            hiZView: this.hiZPyramid?.getSharedView() ?? null,
-            velocityNode: velocityTexNode,
-            blueNoiseTexture: this.blueNoiseTexture,
-          },
+          });
+        }
+
+        if (this.lastWidth > 0 && this.lastHeight > 0) {
+          this.gtaoSsilvbNode.setSize(this.lastWidth, this.lastHeight);
+        }
+
+        const giNodeRef = this.gtaoSsilvbNode;
+        const ssilvbMod = cachedGtaoSsilvbPassModule;
+        const sharedGtaoSsilvb = Fn(() =>
+          ssilvbMod.upsampleGtaoSsilvbDepthAware(
+            giNodeRef.getTextureNode(),
+            depthTexNode,
+            this.camera,
+          ),
+        )
+          .once()()
+          .toVar('gtaoSsilvbPacked') as unknown as Node<'vec4'>;
+
+        aoContextNode = sharedGtaoSsilvb.a;
+        indirectDiffuseContextNode = ssilvbMod.buildSsilvbIndirectDiffuseContext(
+          sharedGtaoSsilvb,
+          this.prevHdrPyramid.uHistoryValid,
+          giNodeRef.uGiIntensity,
+          giNodeRef.uSsilvbEnabled,
         );
+        depthBoundInScenePass = true;
       } else {
-        this.gtaoSsilvbNode.setDepthAndPrePassNodes(depthTexNode, packedTexNode);
-        this.gtaoSsilvbNode.setVelocityNode(velocityTexNode);
-        this.gtaoSsilvbNode.setHiZPyramid(this.hiZPyramid);
-        this.gtaoSsilvbNode.setHiZView(this.hiZPyramid?.getSharedView() ?? null);
-        this.gtaoSsilvbNode.resolutionScale = 0.5 * renderScale;
-        this.gtaoSsilvbNode.setUniforms({
-          enabled: true,
-          intensity: this.giIntensityConfig,
-          radius: this.giRadiusConfig,
-          thickness: this.giThicknessConfig,
-          aoRadius: this.gtaoRadiusConfig ?? 0.38,
-          aoThickness: this.gtaoThicknessConfig ?? 1.0,
-          aoScale: this.gtaoScaleConfig ?? 1.0,
-          slices: this.giSlicesConfig,
-          steps: this.giStepsConfig,
-          backfaceLighting: this.giBackfaceLightingConfig,
-          maxLuminance: this.giMaxLuminanceConfig,
-          temporalAlpha: this.giTemporalAlphaConfig,
+        void loadGtaoSsilvbPassModuleAsync().then(() => {
+          if (!this.disposed && this.isSsilvbActiveInPipeline() && !this.gtaoSsilvbNode) {
+            const willRebuild = Boolean(
+              (this.ssaoNode || this.godraysNode || this.localVolumetricNode || this.taaNode) &&
+                this.ldrBaseOutputNode,
+            );
+            const chg = this.syncPrePassAndContextEffects(willRebuild);
+            if (chg && willRebuild) {
+              this.rebuildHdrAndOutputGraph();
+            }
+          }
         });
       }
-
-      if (this.lastWidth > 0 && this.lastHeight > 0) {
-        this.gtaoSsilvbNode.setSize(this.lastWidth, this.lastHeight);
-      }
-
-      const giNodeRef = this.gtaoSsilvbNode;
-      const sharedGtaoSsilvb = Fn(() =>
-        upsampleGtaoSsilvbDepthAware(
-          giNodeRef.getTextureNode(),
-          depthTexNode,
-          this.camera,
-        ),
-      )
-        .once()()
-        .toVar('gtaoSsilvbPacked') as unknown as Node<'vec4'>;
-
-      aoContextNode = sharedGtaoSsilvb.a;
-      indirectDiffuseContextNode = buildSsilvbIndirectDiffuseContext(
-        sharedGtaoSsilvb,
-        this.prevHdrPyramid.uHistoryValid,
-        giNodeRef.uGiIntensity,
-        giNodeRef.uSsilvbEnabled,
-      );
-      depthBoundInScenePass = true;
     } else if (this.gtaoEnabled && this.opaquePrePassNode) {
       this.disposeGtaoResources();
       const useNormalPrepass = this.opaquePrePassHasNormals;
@@ -2855,53 +3038,68 @@ export class EnginePostPipeline {
     // 2b. Manage EngineHiZSsrNode (F2b indirectSpecular, sharing PrevHdrPyramidNode & HiZ fan-out)
     let ssrContextNode: Node | null = null;
     if (ssrActive && this.opaquePrePassNode && this.opaquePrePassHasNormals && this.prevHdrPyramid) {
-      const depthTexNode = this.opaquePrePassNode.getTextureNode('depth') as TextureNode;
-      const packedTexNode = this.opaquePrePassNode.getTextureNode('output') as TextureNode;
-      const velocityTexNode = this.opaquePrePassHasVelocity
-        ? (this.opaquePrePassNode.getTextureNode('velocity') as TextureNode)
-        : null;
+      if (cachedHiZSsrPassModule) {
+        const depthTexNode = this.opaquePrePassNode.getTextureNode('depth') as TextureNode;
+        const packedTexNode = this.opaquePrePassNode.getTextureNode('output') as TextureNode;
+        const velocityTexNode = this.opaquePrePassHasVelocity
+          ? (this.opaquePrePassNode.getTextureNode('velocity') as TextureNode)
+          : null;
 
-      if (!this.ssrNode) {
-        this.ssrNode = createEngineHiZSsr(
-          depthTexNode,
-          packedTexNode,
-          this.prevHdrPyramid,
+        if (!this.ssrNode) {
+          this.ssrNode = cachedHiZSsrPassModule.createEngineHiZSsr(
+            depthTexNode,
+            packedTexNode,
+            this.prevHdrPyramid,
+            this.camera,
+            {
+              intensity: this.ssrIntensityConfig,
+              maxDistance: this.ssrMaxDistanceConfig,
+              maxRoughness: this.ssrMaxRoughnessConfig,
+              thickness: this.ssrThicknessConfig,
+              maxSteps: this.ssrMaxStepsConfig,
+              resolutionScale: 0.5 * renderScale,
+              hiZPyramid: this.hiZPyramid,
+              hiZView: this.hiZPyramid?.getSharedView() ?? null,
+              velocityNode: velocityTexNode,
+            },
+          );
+        } else {
+          this.ssrNode.setDepthAndPrePassNodes(depthTexNode, packedTexNode);
+          this.ssrNode.setVelocityNode(velocityTexNode);
+          this.ssrNode.setHiZPyramid(this.hiZPyramid);
+          this.ssrNode.setHiZView(this.hiZPyramid?.getSharedView() ?? null);
+          this.ssrNode.resolutionScale = 0.5 * renderScale;
+        }
+        if (this.lastWidth > 0 && this.lastHeight > 0) {
+          this.ssrNode.setSize(this.lastWidth, this.lastHeight);
+        }
+        const maxSampledTextures =
+          (
+            this.renderer as unknown as {
+              backend?: {
+                device?: { limits?: { maxSampledTexturesPerShaderStage?: number } } | null;
+              };
+            }
+          ).backend?.device?.limits?.maxSampledTexturesPerShaderStage ?? 16;
+        ssrContextNode = cachedHiZSsrPassModule.upsampleSsrDepthAware(
+          this.ssrNode.getTextureNode(),
+          maxSampledTextures >= 18 || depthBoundInScenePass ? depthTexNode : null,
           this.camera,
-          {
-            intensity: this.ssrIntensityConfig,
-            maxDistance: this.ssrMaxDistanceConfig,
-            maxRoughness: this.ssrMaxRoughnessConfig,
-            thickness: this.ssrThicknessConfig,
-            maxSteps: this.ssrMaxStepsConfig,
-            resolutionScale: 0.5 * renderScale,
-            hiZPyramid: this.hiZPyramid,
-            hiZView: this.hiZPyramid?.getSharedView() ?? null,
-            velocityNode: velocityTexNode,
-          },
         );
       } else {
-        this.ssrNode.setDepthAndPrePassNodes(depthTexNode, packedTexNode);
-        this.ssrNode.setVelocityNode(velocityTexNode);
-        this.ssrNode.setHiZPyramid(this.hiZPyramid);
-        this.ssrNode.setHiZView(this.hiZPyramid?.getSharedView() ?? null);
-        this.ssrNode.resolutionScale = 0.5 * renderScale;
-      }
-      if (this.lastWidth > 0 && this.lastHeight > 0) {
-        this.ssrNode.setSize(this.lastWidth, this.lastHeight);
-      }
-      const maxSampledTextures =
-        (
-          this.renderer as unknown as {
-            backend?: {
-              device?: { limits?: { maxSampledTexturesPerShaderStage?: number } } | null;
-            };
+        void loadHiZSsrPassModuleAsync().then(() => {
+          if (!this.disposed && this.isSsrEligible() && this.ssrEnabled && !this.ssrNode) {
+            const willRebuild = Boolean(
+              (this.ssaoNode || this.godraysNode || this.localVolumetricNode || this.taaNode) &&
+                this.ldrBaseOutputNode,
+            );
+            const chg = this.syncPrePassAndContextEffects(willRebuild);
+            if (chg && willRebuild) {
+              this.rebuildHdrAndOutputGraph();
+            }
           }
-        ).backend?.device?.limits?.maxSampledTexturesPerShaderStage ?? 16;
-      ssrContextNode = upsampleSsrDepthAware(
-        this.ssrNode.getTextureNode(),
-        maxSampledTextures >= 18 || depthBoundInScenePass ? depthTexNode : null,
-        this.camera,
-      );
+        });
+      }
     } else {
       this.ssrNode?.dispose();
       this.ssrNode = null;
@@ -3124,6 +3322,9 @@ export class EnginePostPipeline {
     );
 
     this.pipeline.needsUpdate = true;
+    if (!willRebuildGraph) {
+      this.recordPostRebuild();
+    }
     return prePassChanged;
   }
 
@@ -3199,12 +3400,12 @@ export class EnginePostPipeline {
     if (this.disposed) return false;
     if (this.indirectCuller === culler) return false;
     this.indirectCuller = culler;
-    const changed = this.syncPrePassAndContextEffects();
-    if (
-      changed &&
+    const willRebuild = Boolean(
       (this.ssaoNode || this.godraysNode || this.localVolumetricNode || this.taaNode) &&
-      this.ldrBaseOutputNode
-    ) {
+        this.ldrBaseOutputNode,
+    );
+    const changed = this.syncPrePassAndContextEffects(willRebuild);
+    if (changed && willRebuild) {
       this.rebuildHdrAndOutputGraph();
     }
     return true;
@@ -3245,12 +3446,12 @@ export class EnginePostPipeline {
       return false;
     }
 
-    const changed = this.syncPrePassAndContextEffects();
-    if (
-      changed &&
+    const willRebuild = Boolean(
       (this.ssaoNode || this.godraysNode || this.localVolumetricNode || this.taaNode) &&
-      this.ldrBaseOutputNode
-    ) {
+        this.ldrBaseOutputNode,
+    );
+    const changed = this.syncPrePassAndContextEffects(willRebuild);
+    if (changed && willRebuild) {
       this.rebuildHdrAndOutputGraph();
     }
     return true;
@@ -3263,12 +3464,12 @@ export class EnginePostPipeline {
       return false;
     }
     this.ssrEnabled = effective;
-    const changed = this.syncPrePassAndContextEffects();
-    if (
-      changed &&
+    const willRebuild = Boolean(
       (this.ssaoNode || this.godraysNode || this.localVolumetricNode || this.taaNode) &&
-      this.ldrBaseOutputNode
-    ) {
+        this.ldrBaseOutputNode,
+    );
+    const changed = this.syncPrePassAndContextEffects(willRebuild);
+    if (changed && willRebuild) {
       this.rebuildHdrAndOutputGraph();
     }
     return true;
@@ -3396,12 +3597,12 @@ export class EnginePostPipeline {
       return false;
     }
     this.gtaoEnabled = enabled;
-    const changed = this.syncPrePassAndContextEffects();
-    if (
-      changed &&
+    const willRebuild = Boolean(
       (this.ssaoNode || this.godraysNode || this.localVolumetricNode || this.taaNode) &&
-      this.ldrBaseOutputNode
-    ) {
+        this.ldrBaseOutputNode,
+    );
+    const changed = this.syncPrePassAndContextEffects(willRebuild);
+    if (changed && willRebuild) {
       this.rebuildHdrAndOutputGraph();
     }
     return true;
@@ -3414,7 +3615,7 @@ export class EnginePostPipeline {
       return false;
     }
     this.ssaoEnabled = enabled;
-    this.syncPrePassAndContextEffects();
+    this.syncPrePassAndContextEffects(true);
     this.rebuildHdrAndOutputGraph();
     return true;
   }
@@ -3439,12 +3640,12 @@ export class EnginePostPipeline {
     if (this.disposed) return false;
     if (this.softParticlesDepthRequested === requested) return false;
     this.softParticlesDepthRequested = requested;
-    const changed = this.syncPrePassAndContextEffects();
-    if (
-      changed &&
+    const willRebuild = Boolean(
       (this.ssaoNode || this.godraysNode || this.localVolumetricNode || this.taaNode) &&
-      this.ldrBaseOutputNode
-    ) {
+        this.ldrBaseOutputNode,
+    );
+    const changed = this.syncPrePassAndContextEffects(willRebuild);
+    if (changed && willRebuild) {
       this.rebuildHdrAndOutputGraph();
     }
     return true;
@@ -3457,7 +3658,7 @@ export class EnginePostPipeline {
       return false;
     }
     this.godraysEnabled = enabled;
-    this.syncPrePassAndContextEffects();
+    this.syncPrePassAndContextEffects(true);
     this.rebuildHdrAndOutputGraph();
     return true;
   }
@@ -3567,7 +3768,7 @@ export class EnginePostPipeline {
       return false;
     }
     this.localVolumetricEnabled = enabled;
-    this.syncPrePassAndContextEffects();
+    this.syncPrePassAndContextEffects(true);
     this.rebuildHdrAndOutputGraph();
     return true;
   }
@@ -3820,12 +4021,10 @@ export {
   DUAL_BLOOM_MOBILE_MIPS,
   DualKawaseBloomNode,
   dualKawaseBloom,
-  EngineSmaaNode,
   SMAA_AREA_TEX_HEIGHT,
   SMAA_AREA_TEX_WIDTH,
   SMAA_SEARCH_TEX_HEIGHT,
   SMAA_SEARCH_TEX_WIDTH,
-  engineSmaa,
   WebGlSsaoNode,
   applySsaoPostScenePassHdr,
   createWebGlSsao,

@@ -177,10 +177,10 @@ describe('Wave 1 + P2 Renderer Hooks (AssetStreamer GLTF cache, dim=2 NavDebug, 
     const instOff = 4096;
     const bktOff = instOff + RENDER_MAX_INSTANCES * 32;
     const dbgOff = bktOff + RENDER_MAX_BUCKETS * 16;
-    dbgDv.setUint32(RENDER_HEADER_BYTE_OFFSETS.magicVersion, RENDER_FRAME_MAGIC, true);
-    dbgDv.setUint32(RENDER_HEADER_BYTE_OFFSETS.magicVersion + 4, 1, true);
-    dbgDv.setUint32(RENDER_HEADER_BYTE_OFFSETS.instanceBufByteOffset, instOff, true);
-    dbgDv.setUint32(RENDER_HEADER_BYTE_OFFSETS.bucketBufByteOffset, bktOff, true);
+    dbgDv.setUint32(RENDER_HEADER_BYTE_OFFSETS.magic, RENDER_FRAME_MAGIC, true);
+    dbgDv.setUint32(RENDER_HEADER_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
+    dbgDv.setUint32(RENDER_HEADER_BYTE_OFFSETS.instanceByteOffset, instOff, true);
+    dbgDv.setUint32(RENDER_HEADER_BYTE_OFFSETS.bucketByteOffset, bktOff, true);
     dbgDv.setFloat32(RENDER_HEADER_BYTE_OFFSETS.cameraOriginAndFar + 12, 1000, true);
     dbgDv.setFloat32(RENDER_HEADER_BYTE_OFFSETS.cameraRotQuat + 12, 1, true);
 

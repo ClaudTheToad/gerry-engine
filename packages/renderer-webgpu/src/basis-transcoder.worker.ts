@@ -48,6 +48,48 @@ interface BasisWorkerScopeLike {
 
 const workerScope = globalThis as unknown as BasisWorkerScopeLike;
 
+export const MAX_BASIS_DIMENSION = 16384 as const;
+export const MAX_BASIS_LAYERS = 256 as const;
+export const MAX_BASIS_LEVELS = 16 as const;
+export const MAX_BASIS_FACES = 6 as const;
+export const MAX_BASIS_TOTAL_TRANSCODED_BYTES = 256 * 1024 * 1024;
+
+export function validateBasisTranscodeDimensions(
+  width: number,
+  height: number,
+  layers: number,
+  levels: number,
+  faces: number,
+): void {
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > MAX_BASIS_DIMENSION ||
+    height > MAX_BASIS_DIMENSION
+  ) {
+    throw new RangeError(
+      `THREE.KTX2Loader: Texture dimensions ${String(width)}x${String(height)} exceed limit (1..${MAX_BASIS_DIMENSION})`,
+    );
+  }
+  if (!Number.isInteger(layers) || layers <= 0 || layers > MAX_BASIS_LAYERS) {
+    throw new RangeError(
+      `THREE.KTX2Loader: Texture layerCount (${String(layers)}) exceeds limit (1..${MAX_BASIS_LAYERS})`,
+    );
+  }
+  if (!Number.isInteger(levels) || levels <= 0 || levels > MAX_BASIS_LEVELS) {
+    throw new RangeError(
+      `THREE.KTX2Loader: Texture levelCount (${String(levels)}) exceeds limit (1..${MAX_BASIS_LEVELS})`,
+    );
+  }
+  if (!Number.isInteger(faces) || faces <= 0 || faces > MAX_BASIS_FACES) {
+    throw new RangeError(
+      `THREE.KTX2Loader: Texture faceCount (${String(faces)}) exceeds limit (1..${MAX_BASIS_FACES})`,
+    );
+  }
+}
+
 export const BasisFormat = {
   ETC1S: 0,
   UASTC: 1,
@@ -345,6 +387,13 @@ function transcodeKtx2(buffer: ArrayBuffer): {
   const hasAlpha = ktx2File.getHasAlpha();
   const dfdFlags = ktx2File.getDFDFlags();
 
+  try {
+    validateBasisTranscodeDimensions(width, height, layerCount, levelCount, faceCount);
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+
   const { transcoderFormat, engineFormat, engineType } = getTranscoderFormat(
     basisFormat,
     width,
@@ -352,10 +401,6 @@ function transcodeKtx2(buffer: ArrayBuffer): {
     hasAlpha,
   );
 
-  if (!width || !height || !levelCount) {
-    cleanup();
-    throw new Error('THREE.KTX2Loader: Invalid texture dimensions');
-  }
   if (!ktx2File.startTranscoding()) {
     cleanup();
     throw new Error('THREE.KTX2Loader: .startTranscoding failed');
@@ -369,6 +414,7 @@ function transcodeKtx2(buffer: ArrayBuffer): {
     type: number;
   }> = [];
   const buffers: ArrayBuffer[] = [];
+  let totalAllocatedBytes = 0;
 
   for (let face = 0; face < faceCount; face++) {
     const mipmaps: Array<{ data: Uint8Array | Uint16Array; width: number; height: number }> = [];
@@ -381,9 +427,25 @@ function transcodeKtx2(buffer: ArrayBuffer): {
         mipWidth = levelCount > 1 ? info.origWidth : info.width;
         mipHeight = levelCount > 1 ? info.origHeight : info.height;
 
-        const dst = new Uint8Array(
-          ktx2File.getImageTranscodedSizeInBytes(mip, layer, face, transcoderFormat),
+        const transcodedByteSize = ktx2File.getImageTranscodedSizeInBytes(
+          mip,
+          layer,
+          face,
+          transcoderFormat,
         );
+        if (
+          !Number.isSafeInteger(transcodedByteSize) ||
+          transcodedByteSize <= 0 ||
+          totalAllocatedBytes + transcodedByteSize > MAX_BASIS_TOTAL_TRANSCODED_BYTES
+        ) {
+          cleanup();
+          throw new RangeError(
+            `THREE.KTX2Loader: Transcoded byte allocation (${totalAllocatedBytes + transcodedByteSize}) exceeds cap (${MAX_BASIS_TOTAL_TRANSCODED_BYTES} B)`,
+          );
+        }
+        totalAllocatedBytes += transcodedByteSize;
+
+        const dst = new Uint8Array(transcodedByteSize);
         const ok = ktx2File.transcodeImage(dst, mip, layer, face, transcoderFormat, 0, -1, -1);
         if (!ok) {
           cleanup();
@@ -393,6 +455,15 @@ function transcodeKtx2(buffer: ArrayBuffer): {
       }
 
       const combined = concatBytes(layerMips);
+      if (
+        engineType === EngineType.HalfFloatType &&
+        combined.byteLength % Uint16Array.BYTES_PER_ELEMENT !== 0
+      ) {
+        cleanup();
+        throw new RangeError(
+          `THREE.KTX2Loader: Half-float mip byte length (${combined.byteLength}) must be 2-byte aligned`,
+        );
+      }
       const mipData: Uint8Array | Uint16Array =
         engineType === EngineType.HalfFloatType
           ? new Uint16Array(

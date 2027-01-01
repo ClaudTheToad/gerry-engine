@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  GERRY_ABI_VERSION,
   RENDER_BUCKET_DESCRIPTOR_BYTES,
   RENDER_FRAME_HEADER_BYTES,
   RENDER_FRAME_MAGIC,
@@ -32,14 +33,15 @@ function makeRenderArenaMemory(cameraPos: readonly [number, number, number] = [0
   const instPtr = bucketPtr + RENDER_MAX_BUCKETS * RENDER_BUCKET_DESCRIPTOR_BYTES;
   const dv = new DataView(mem.buffer);
 
-  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.magicVersion, RENDER_FRAME_MAGIC, true);
-  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.wasmMemoryPages, 64, true);
-  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.frameIndex, 1, true);
-  dv.setFloat32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.interpAlpha, 0.5, true);
-  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.instanceBufByteOffset, instPtr, true);
+  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.magic, RENDER_FRAME_MAGIC, true);
+  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
+  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.frameEpoch, 1, true);
+  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.simTick, 1, true);
   dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.visibleInstanceCount, 0, true);
-  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.bucketBufByteOffset, bucketPtr, true);
   dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.activeBucketCount, 0, true);
+  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.instanceByteOffset, instPtr, true);
+  dv.setUint32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.bucketByteOffset, bucketPtr, true);
+  dv.setFloat32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.interpAlpha, 0.5, true);
   dv.setFloat32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.cameraOriginAndFar, cameraPos[0], true);
   dv.setFloat32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.cameraOriginAndFar + 4, cameraPos[1], true);
   dv.setFloat32(headerPtr + RENDER_HEADER_BYTE_OFFSETS.cameraOriginAndFar + 8, cameraPos[2], true);
