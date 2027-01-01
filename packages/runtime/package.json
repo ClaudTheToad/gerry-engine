@@ -27,7 +27,9 @@
     "./flags": "./src/flags.ts",
     "./bootstrap": "./src/bootstrap.ts",
     "./inspector": "./src/inspector.ts",
-    "./look": "./src/look.ts"
+    "./look": "./src/look.ts",
+    "./bugreport": "./src/bugreport.ts",
+    "./errors": "./src/errors.ts"
   },
   "publishConfig": {
     "access": "public",
@@ -54,6 +56,14 @@
       "./look": {
         "types": "./dist/look.d.ts",
         "import": "./dist/look.js"
+      },
+      "./bugreport": {
+        "types": "./dist/bugreport.d.ts",
+        "import": "./dist/bugreport.js"
+      },
+      "./errors": {
+        "types": "./dist/errors.d.ts",
+        "import": "./dist/errors.js"
       }
     }
   },

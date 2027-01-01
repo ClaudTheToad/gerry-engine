@@ -1,5 +1,6 @@
 import {
   GAME_NONE_ENTITY,
+  GERRY_ABI_VERSION,
   PHYSICS_QUERY_BUFFER_BYTE_OFFSETS,
   PHYSICS_QUERY_HIT_BYTE_OFFSETS,
   PHYSICS_QUERY_HIT_BYTES,
@@ -14,6 +15,7 @@ import {
   SPAWN_FLAG_RENDERABLE,
   SPAWN_FLAG_SLEEPING,
   SPAWN_FLAG_TIER_B,
+  encodeSnorm16,
 } from '@gerry-engine/abi';
 import type { AudioCommandTransport } from '@gerry-engine/audio-host';
 import type { EngineGameHostContext, SimWasmExports } from '@gerry-engine/runtime';
@@ -913,15 +915,18 @@ export class GameplayWorld implements World {
     ox: number,
     oy: number,
     oz: number,
-    arg0: number,
     dx: number,
     dy: number,
     dz: number,
-    arg1: number,
+    hx: number,
+    hy: number,
+    hz: number,
+    quat?: readonly [number, number, number, number],
   ): DataView | null {
     if (!this.sim || bufPtr <= 0) return null;
     const dv = this.getDataView(this.sim.memory.buffer);
     dv.setUint32(bufPtr + PHYSICS_QUERY_HEADER_BYTE_OFFSETS.magic, PHYSICS_QUERY_MAGIC, true);
+    dv.setUint32(bufPtr + PHYSICS_QUERY_HEADER_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
     dv.setUint32(bufPtr + PHYSICS_QUERY_HEADER_BYTE_OFFSETS.reqCap, PHYSICS_QUERY_REQ_CAP, true);
     dv.setUint32(bufPtr + PHYSICS_QUERY_HEADER_BYTE_OFFSETS.hitCap, PHYSICS_QUERY_HIT_CAP, true);
     dv.setUint32(bufPtr + PHYSICS_QUERY_HEADER_BYTE_OFFSETS.reqCount, 1, true);
@@ -938,11 +943,33 @@ export class GameplayWorld implements World {
     dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.origin, ox, true);
     dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.origin + 4, oy, true);
     dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.origin + 8, oz, true);
-    dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.arg0, arg0, true);
-    dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.dirOrExtents, dx, true);
-    dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.dirOrExtents + 4, dy, true);
-    dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.dirOrExtents + 8, dz, true);
-    dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.arg1, arg1, true);
+    dv.setUint32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.userTag, 0, true);
+    dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.dir, dx, true);
+    dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.dir + 4, dy, true);
+    dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.dir + 8, dz, true);
+    dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.shapeExtents, hx, true);
+    dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.shapeExtents + 4, hy, true);
+    dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.shapeExtents + 8, hz, true);
+    dv.setInt16(
+      reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.quatSnorm16,
+      quat ? encodeSnorm16(quat[0]) : 0,
+      true,
+    );
+    dv.setInt16(
+      reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.quatSnorm16 + 2,
+      quat ? encodeSnorm16(quat[1]) : 0,
+      true,
+    );
+    dv.setInt16(
+      reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.quatSnorm16 + 4,
+      quat ? encodeSnorm16(quat[2]) : 0,
+      true,
+    );
+    dv.setInt16(
+      reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.quatSnorm16 + 6,
+      quat ? encodeSnorm16(quat[3]) : 0,
+      true,
+    );
     return dv;
   }
 
@@ -1057,10 +1084,11 @@ export class GameplayWorld implements World {
         ox,
         oy,
         oz,
-        0,
         dx,
         dy,
         dz,
+        0,
+        0,
         0,
       );
       if (!dv) return false;
@@ -1104,13 +1132,15 @@ export class GameplayWorld implements World {
         : shape.kind === 'capsule'
           ? PhysicsQueryKind.CapsuleCast
           : PhysicsQueryKind.BoxCast;
-    const arg0 = shape.kind === 'box' ? shape.halfX : shape.radius;
-    const arg1 =
+    const hx = shape.kind === 'box' ? shape.halfX : shape.radius;
+    const hy =
       shape.kind === 'capsule'
         ? shape.halfHeight
         : shape.kind === 'box'
           ? shape.halfY ?? shape.halfX
           : 0;
+    const hz = shape.kind === 'box' ? (shape.halfZ ?? shape.halfX) : 0;
+    const quat = shape.kind === 'box' ? shape.quat : undefined;
 
     const dv = this.prepareQueryBufferRequest(
       bufPtr,
@@ -1123,11 +1153,13 @@ export class GameplayWorld implements World {
       ox,
       oy,
       oz,
-      arg0,
       dx,
       dy,
       dz,
-      arg1,
+      hx,
+      hy,
+      hz,
+      quat,
     );
     if (!dv) return false;
     const hitCount = sim.sim_physics_query_exec(1);
@@ -1171,9 +1203,10 @@ export class GameplayWorld implements World {
       x,
       y,
       z,
+      0,
+      0,
+      0,
       radius,
-      0,
-      0,
       0,
       0,
     );

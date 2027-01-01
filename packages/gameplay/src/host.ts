@@ -987,6 +987,14 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
       return ui.copySnapshot(outSlots);
     },
 
+    streamChunkLod(
+      chunkId: string,
+      lodIndex: number,
+      opts?: { readonly swap?: boolean },
+    ): Promise<boolean> {
+      return scene.streamChunkLod(chunkId, lodIndex, opts);
+    },
+
     dispose(): void {
       scheduler.stopAll();
       vfx.dispose();

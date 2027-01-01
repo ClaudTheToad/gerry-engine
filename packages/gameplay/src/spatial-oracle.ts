@@ -1,5 +1,6 @@
 import {
   GAME_NONE_ENTITY,
+  GERRY_ABI_VERSION,
   NAV_INFO_BYTE_OFFSETS,
   NAV_INFO_BYTES,
   NAV_INFO_MAGIC,
@@ -350,6 +351,7 @@ export function createSpatialOracle(deps: SpatialOracleDeps): SpatialOracle {
       const batchCount = Math.min(PHYSICS_QUERY_REQ_CAP, candidates.length - offset);
       const dv = new DataView(sim.memory.buffer);
       dv.setUint32(bufPtr + PHYSICS_QUERY_HEADER_BYTE_OFFSETS.magic, PHYSICS_QUERY_MAGIC, true);
+      dv.setUint32(bufPtr + PHYSICS_QUERY_HEADER_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
       dv.setUint32(bufPtr + PHYSICS_QUERY_HEADER_BYTE_OFFSETS.reqCap, PHYSICS_QUERY_REQ_CAP, true);
       dv.setUint32(bufPtr + PHYSICS_QUERY_HEADER_BYTE_OFFSETS.hitCap, PHYSICS_QUERY_HIT_CAP, true);
       dv.setUint32(bufPtr + PHYSICS_QUERY_HEADER_BYTE_OFFSETS.reqCount, batchCount, true);
@@ -381,11 +383,17 @@ export function createSpatialOracle(deps: SpatialOracleDeps): SpatialOracle {
         dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.origin, ent.x, true);
         dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.origin + 4, ent.y, true);
         dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.origin + 8, ent.z, true);
-        dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.arg0, radius, true);
-        dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.dirOrExtents, 0, true);
-        dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.dirOrExtents + 4, 0, true);
-        dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.dirOrExtents + 8, 0, true);
-        dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.arg1, 0, true);
+        dv.setUint32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.userTag, 0, true);
+        dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.dir, 0, true);
+        dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.dir + 4, 0, true);
+        dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.dir + 8, 0, true);
+        dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.shapeExtents, radius, true);
+        dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.shapeExtents + 4, 0, true);
+        dv.setFloat32(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.shapeExtents + 8, 0, true);
+        dv.setInt16(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.quatSnorm16, 0, true);
+        dv.setInt16(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.quatSnorm16 + 2, 0, true);
+        dv.setInt16(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.quatSnorm16 + 4, 0, true);
+        dv.setInt16(reqPtr + PHYSICS_QUERY_REQUEST_BYTE_OFFSETS.quatSnorm16 + 6, 0, true);
       }
 
       const hitCount = Math.min(PHYSICS_QUERY_HIT_CAP, sim.sim_physics_query_exec(batchCount) >>> 0);

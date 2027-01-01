@@ -10,6 +10,7 @@ export interface LoadSimWasmOptions {
 export interface LoadedSimWasmModule {
   readonly sim: SimWasmExports;
   readonly simdTier: EngineSimdTier;
+  readonly simUrl: string;
 }
 
 /**
@@ -63,7 +64,7 @@ export async function loadSimWasmModule(
 ): Promise<LoadedSimWasmModule> {
   if (options.simWasmBytesOverride) {
     const sim = await instantiateSimWasm('', options.simWasmBytesOverride);
-    return { sim, simdTier: options.simdTier };
+    return { sim, simdTier: options.simdTier, simUrl: '<inline-bytes>' };
   }
 
   const rawBaseUrl = options.simWasmBaseUrl ?? 'wasm';
@@ -75,17 +76,20 @@ export async function loadSimWasmModule(
   const prefix = options.dim === 2 ? 'gerry_sim_2d' : 'gerry_sim';
 
   if (options.simdTier === 'relaxed-simd') {
+    const relaxedUrl = `${baseUrl}/${prefix}_relaxed.wasm`;
     try {
-      const sim = await instantiateSimWasm(`${baseUrl}/${prefix}_relaxed.wasm`);
-      return { sim, simdTier: 'relaxed-simd' };
+      const sim = await instantiateSimWasm(relaxedUrl);
+      return { sim, simdTier: 'relaxed-simd', simUrl: relaxedUrl };
     } catch {
-      const sim = await instantiateSimWasm(`${baseUrl}/${prefix}_simd128.wasm`);
-      return { sim, simdTier: 'simd128' };
+      const simd128Url = `${baseUrl}/${prefix}_simd128.wasm`;
+      const sim = await instantiateSimWasm(simd128Url);
+      return { sim, simdTier: 'simd128', simUrl: simd128Url };
     }
   }
 
-  const sim = await instantiateSimWasm(`${baseUrl}/${prefix}_simd128.wasm`);
-  return { sim, simdTier: 'simd128' };
+  const simd128Url = `${baseUrl}/${prefix}_simd128.wasm`;
+  const sim = await instantiateSimWasm(simd128Url);
+  return { sim, simdTier: 'simd128', simUrl: simd128Url };
 }
 
 /**

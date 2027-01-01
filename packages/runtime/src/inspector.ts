@@ -9,6 +9,8 @@ import type {
   VisualDebugOptions,
   VisualProofCapabilityResult,
 } from '@gerry-engine/renderer-webgpu';
+import { assertNoPrototypePollution } from './errors';
+import type { GerryBugReportV1 } from './bugreport';
 import {
   LOOK_DEV_PRESETS,
   isLookPresetName,
@@ -132,6 +134,7 @@ export interface EngineInspectorControllerOptions {
     mode: VisualDebugMode | null,
     options?: VisualDebugOptions,
   ) => Promise<VisualProofCapabilityResult>;
+  readonly exportBugReport?: () => Promise<GerryBugReportV1>;
   readonly broadcastChannel?: boolean | BroadcastChannel;
 }
 
@@ -668,6 +671,16 @@ export class EngineInspectorController {
     return result;
   }
 
+  public async exportBugReport(): Promise<GerryBugReportV1> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.exportBugReport) {
+      throw new Error('exportBugReport() is not available on this runtime');
+    }
+    return this.opts.exportBugReport();
+  }
+
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -731,7 +744,17 @@ export class EngineInspectorController {
 
   private async handleChannelMessage(raw: unknown): Promise<void> {
     if (this.disposed || !raw || typeof raw !== 'object') return;
-    const msg = raw as Record<string, unknown>;
+    let msg: Record<string, unknown>;
+    try {
+      assertNoPrototypePollution(raw, 'BroadcastChannel');
+      msg = raw as Record<string, unknown>;
+    } catch (err) {
+      this.postToChannel({
+        type: 'INSPECTOR_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
     const type = msg.type;
     const requestId = msg.requestId;
 
@@ -1050,6 +1073,15 @@ export class EngineInspectorController {
             type: 'INSPECTOR_VISUAL_DEBUG_MODE_RESULT',
             ...(requestId !== undefined ? { requestId } : {}),
             result,
+          });
+          break;
+        }
+        case 'INSPECTOR_EXPORT_BUG_REPORT': {
+          const report = await this.exportBugReport();
+          this.postToChannel({
+            type: 'INSPECTOR_BUG_REPORT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            report,
           });
           break;
         }

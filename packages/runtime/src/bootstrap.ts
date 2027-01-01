@@ -10,7 +10,7 @@ import type {
   SabSpscAudioTransport,
   TransferableMessagePortLike,
   TransferablePoolAudioTransport,
-} from '@gerry-engine/audio-host';
+} from '@gerry-engine/audio-host/host';
 import {
   GamepadPoller,
   type InputTransport,
@@ -19,7 +19,7 @@ import {
   PointerKeyboardController,
   SabAtomicInputTransport,
   TouchInputController,
-  WebHidDualSenseModule,
+  type WebHidDualSenseModule,
 } from '@gerry-engine/platform-input';
 import type {
   CameraProjectionMode,
@@ -50,6 +50,8 @@ import {
   resolveWasmBaseUrl,
 } from './flags';
 import type { EngineInspectorController, EngineInspectorDebugState } from './inspector';
+import type { GerryBugReportV1 } from './bugreport';
+import { formatAbiVersion } from './errors';
 import {
   LOOK_DEV_PRESETS,
   resolveLookDev,
@@ -63,6 +65,8 @@ import type {
   AssetStreamingProbeRequest,
   AssetStreamingProbeResult,
   BootProgressInfo,
+  BugReportRuntimeCapture,
+  CspViolationTelemetryEvent,
   EngineAiBridgeApi,
   EngineAiSnapshot,
   EngineAnimMarkerPayload,
@@ -218,6 +222,7 @@ export interface EngineBootstrapHandle {
   ) => void;
   setLockCull(locked: boolean): void;
   getLockCull(): boolean;
+  exportBugReport(): Promise<GerryBugReportV1>;
   dispose(): Promise<void>;
 }
 
@@ -620,7 +625,16 @@ export async function bootstrapEngine(
     } else {
       console.error('[Gerry Engine runtime error]', err);
     }
+    onRuntimeFaultTelemetry?.(err);
   };
+  let onRuntimeFaultTelemetry: ((err: Error) => void) | null = null;
+  const CANARY_STEADY_FRAMES = 60;
+  let canaryBaselineFrame: number | null = null;
+  let canaryCleared = false;
+  let canaryRafId: number | null = null;
+  let canaryRafFrameCount = 0;
+  let canaryMainFrameCount = 0;
+  let errorBannerShown = false;
 
   const isIsolated = Boolean(
     (win as { crossOriginIsolated?: boolean }).crossOriginIsolated &&
@@ -644,9 +658,9 @@ export async function bootstrapEngine(
   let latestLook: LookDevConfig = LOOK_DEV_PRESETS['foundry-breach'];
   let inspectorController: EngineInspectorController | undefined;
 
-  // 1. Concurrently load `@gerry-engine/audio-host`, `@gerry-engine/ui-layer`, and optional `.gscnb` bundle
+  // 1. Concurrently load `@gerry-engine/audio-host/host`, `@gerry-engine/ui-layer`, and optional `.gscnb` bundle
   const [audioHostMod, uiLayerMod, loadedBootBundle] = await Promise.all([
-    import('@gerry-engine/audio-host'),
+    import('@gerry-engine/audio-host/host'),
     import('@gerry-engine/ui-layer'),
     maybeLoadBootstrapSceneBundle(resolvedSceneUrl, options.sceneBundleBytes),
   ]);
@@ -916,6 +930,15 @@ export async function bootstrapEngine(
   };
 
   const onAudioContextStateChange = (): void => {
+    const curState = audioHost?.context?.state as string | undefined;
+    if (
+      curState === 'interrupted' &&
+      !disposed &&
+      !win.document.hidden &&
+      !uiOverlay?.isPaused()
+    ) {
+      resumeAudioSafe();
+    }
     syncAudioSuspendedToRuntime();
   };
   let audioStateListenerAttached = false;
@@ -923,6 +946,23 @@ export async function bootstrapEngine(
     audioHost.context.addEventListener('statechange', onAudioContextStateChange);
     audioStateListenerAttached = true;
   }
+
+  // W2-2: Capture-phase audio unlock runs BEFORE touch.ts e.preventDefault() so mobile gestures
+  // always unlock WebAudio and recover iOS Safari 'interrupted' AudioContexts.
+  const AUDIO_UNLOCK_EVENTS = ['pointerdown', 'touchstart', 'keydown', 'click'] as const;
+  const onCaptureAudioUnlock = (): void => {
+    const curState = audioHost?.context?.state as string | undefined;
+    if (curState !== undefined && curState !== 'running') {
+      resumeAudioSafe();
+    }
+  };
+  const captureUnlockOpts: AddEventListenerOptions = { capture: true, passive: true };
+  if (audioHost?.context && typeof win.addEventListener === 'function') {
+    for (const evtName of AUDIO_UNLOCK_EVENTS) {
+      win.addEventListener(evtName, onCaptureAudioUnlock, captureUnlockOpts);
+    }
+  }
+
   const detachAudioStateListener = (): void => {
     if (
       audioStateListenerAttached &&
@@ -932,7 +972,33 @@ export async function bootstrapEngine(
       audioHost.context.removeEventListener('statechange', onAudioContextStateChange);
     }
     audioStateListenerAttached = false;
+    if (typeof win.removeEventListener === 'function') {
+      for (const evtName of AUDIO_UNLOCK_EVENTS) {
+        win.removeEventListener(evtName, onCaptureAudioUnlock, captureUnlockOpts);
+      }
+    }
   };
+
+  const cspViolationsLog: CspViolationTelemetryEvent[] = [];
+  const onSecurityPolicyViolation = (ev: Event): void => {
+    const cspEv = ev as unknown as {
+      blockedURI?: string;
+      violatedDirective?: string;
+      effectiveDirective?: string;
+    };
+    if (cspViolationsLog.length >= 32) {
+      cspViolationsLog.shift();
+    }
+    cspViolationsLog.push({
+      timestampMs: Date.now(),
+      blockedUri: cspEv.blockedURI ?? '',
+      violatedDirective: cspEv.violatedDirective ?? '',
+      ...(cspEv.effectiveDirective ? { effectiveDirective: cspEv.effectiveDirective } : {}),
+    });
+  };
+  win.document?.addEventListener?.('securitypolicyviolation', onSecurityPolicyViolation, {
+    passive: true,
+  });
 
   const suspendAudioSafe = (): void => {
     if (disposed) return;
@@ -1167,20 +1233,58 @@ export async function bootstrapEngine(
     initialVisible: isTouchDevice,
   });
 
-  const webHidDualSense = new WebHidDualSenseModule(inputTransport, undefined, {
-    onDisconnect: () => {
-      uiOverlay.updatePlatformStatus({
-        graphicsBackend: negotiatedBackend,
-        threadingMode:
-          hostMode === 'worker-sab' ? 'mode-a-worker-sab' : 'mode-b-mainthread-fallback',
-        simdTier: negotiatedSimd,
-        webHidAvailable: webHidDualSense.isSupported(),
-        webHidConnected: false,
-      });
-    },
-  });
+  // W2-4: Lazy DualSense WebHID controller — avoids eager HID module instantiation/listeners
+  // unless navigator.hid is supported AND user connects HID.
+  let hidInstance: WebHidDualSenseModule | null = null;
+  let hidInitPromise: Promise<WebHidDualSenseModule | null> | null = null;
+  const isHidHardwareSupported = (): boolean =>
+    Boolean(win.navigator && 'hid' in win.navigator && win.navigator.hid);
+  const ensureHidInstance = async (): Promise<WebHidDualSenseModule | null> => {
+    if (!isHidHardwareSupported()) return null;
+    if (hidInstance) return hidInstance;
+    if (!hidInitPromise) {
+      hidInitPromise = import('@gerry-engine/platform-input')
+        .then(({ WebHidDualSenseModule: HidCtor }) => {
+          const inst = new HidCtor(inputTransport, undefined, {
+            onDisconnect: () => {
+              uiOverlay.updatePlatformStatus({
+                graphicsBackend: negotiatedBackend,
+                threadingMode:
+                  hostMode === 'worker-sab' ? 'mode-a-worker-sab' : 'mode-b-mainthread-fallback',
+                simdTier: negotiatedSimd,
+                webHidAvailable: isHidHardwareSupported(),
+                webHidConnected: false,
+              });
+            },
+          });
+          hidInstance = inst;
+          return inst;
+        })
+        .catch(() => null);
+    }
+    return hidInitPromise;
+  };
 
-  const uiOverlay = new uiLayerMod.EngineUiOverlay({
+  const webHidDualSense = {
+    isSupported: () => (hidInstance ? hidInstance.isSupported() : isHidHardwareSupported()),
+    isConnected: () => hidInstance?.isConnected() ?? false,
+    requestAndConnect: async () => {
+      const mod = await ensureHidInstance();
+      return mod ? mod.requestAndConnect() : false;
+    },
+    setAdaptiveTriggers: async (
+      ...args: Parameters<WebHidDualSenseModule['setAdaptiveTriggers']>
+    ) => {
+      if (!hidInstance || !hidInstance.isConnected()) return false;
+      return hidInstance.setAdaptiveTriggers(...args);
+    },
+    disconnect: async () => {
+      if (!hidInstance) return;
+      await hidInstance.disconnect();
+    },
+  } as unknown as WebHidDualSenseModule;
+
+  const uiOverlayOpts = {
     mountNode: uiMount,
     keybinds,
     initialPaused: false,
@@ -1192,18 +1296,22 @@ export async function bootstrapEngine(
       webHidAvailable: webHidDualSense.isSupported(),
       webHidConnected: false,
     },
-    onPauseChange: (paused) => setEnginePaused(paused),
-    onAudioBusGainChange: (busId, gain) => setEngineBusGain(busId, gain),
-    onMouseSensitivityChange: (sens) => {
+    onPauseChange: (paused: boolean) => setEnginePaused(paused),
+    onAudioBusGainChange: (busId: number, gain: number) => setEngineBusGain(busId, gain),
+    onMouseSensitivityChange: (sens: number) => {
       pointerKeyboard.setMouseSensitivity(sens);
       touchController.setLookSensitivity(sens);
     },
-    onInvertYChange: (invertY) => {
+    onInvertYChange: (invertY: boolean) => {
       pointerKeyboard.setInvertY(invertY);
       touchController.setInvertY(invertY);
     },
     onConnectWebHidRequested: () => webHidDualSense.requestAndConnect(),
-  });
+    onExportBugReport: () => exportBugReportFn(),
+  };
+  const uiOverlay = new uiLayerMod.EngineUiOverlay(
+    uiOverlayOpts as unknown as ConstructorParameters<typeof uiLayerMod.EngineUiOverlay>[0],
+  );
 
   const hasDocFocus = (): boolean =>
     !win.document.hidden &&
@@ -1293,7 +1401,19 @@ export async function bootstrapEngine(
             }
           } else if (data.type === 'METRICS') {
             latestMetrics = data.metrics;
+            evaluateCanaryMetrics(data.metrics);
             resolveWorkerRpc(data.requestId, data.metrics);
+          } else if (data.type === 'DEVICE_LOST_EVENT') {
+            rearmVramCanary();
+            if (!data.event.recovered) {
+              void maybeShowFatalErrorBanner(
+                new Error(
+                  `GPU device lost (${data.event.api}): ${data.event.message}${data.event.reason ? ` [reason: ${data.event.reason}]` : ''}`,
+                ),
+              );
+            }
+          } else if (data.type === 'BUG_REPORT_CAPTURE') {
+            resolveWorkerRpc(data.requestId, data.capture);
           } else if (data.type === 'NAV_SNAPSHOT') {
             const snap: EngineNavSnapshot = { info: data.info, stats: data.stats };
             latestNavSnapshot = snap;
@@ -1503,7 +1623,7 @@ export async function bootstrapEngine(
       worker.postMessage(initMsg, Array.from(initTransferSet));
 
       const ready = await readyPromise;
-      clearVramCrashCanary(win);
+      armCanaryStabilityWatcher();
       if (!readyProgressEmitted) {
         emitBootProgress({
           phase: 'ready',
@@ -1581,12 +1701,23 @@ export async function bootstrapEngine(
         },
         onBeforeFrame: () => {
           gamepadPoller.poll(uiOverlay.isPaused(), windowFocused);
+          checkCanaryMainThreadFrame();
+        },
+        onDeviceLost: (event) => {
+          rearmVramCanary();
+          if (!event.recovered) {
+            void maybeShowFatalErrorBanner(
+              new Error(
+                `GPU device lost (${event.api}): ${event.message}${event.reason ? ` [reason: ${event.reason}]` : ''}`,
+              ),
+            );
+          }
         },
         onRuntimeError: reportRuntimeError,
       });
       setVramCrashCanary(win, maxTextureVramBytes);
       negotiatedBackend = await mainThreadCore.init();
-      clearVramCrashCanary(win);
+      armCanaryStabilityWatcher();
       loadingCurtain?.markReady();
       negotiatedSimd = mainThreadCore.simdTier;
       latestLook = mainThreadCore.getLook();
@@ -1995,11 +2126,154 @@ export async function bootstrapEngine(
 
   const requestMetricsFn = (timeoutMs = 30_000): Promise<EngineRuntimeMetrics> =>
     mainThreadCore
-      ? Promise.resolve(mainThreadCore.getMetricsSnapshot())
+      ? Promise.resolve(mainThreadCore.getMetricsSnapshot()).then((m) => {
+          evaluateCanaryMetrics(m);
+          return m;
+        })
       : postWorkerRpc<EngineRuntimeMetrics>(
           (requestId) => ({ type: 'REQUEST_METRICS', requestId }),
           timeoutMs,
         );
+
+  // W2-2: Keep ge_vram_canary armed across the first 60 steady frames, clearing only after
+  // 60+ frames complete cleanly and re-arming if deviceLost or OOM happens (0 setInterval timers).
+  const stopCanaryWatcher = (): void => {
+    if (canaryRafId !== null) {
+      try {
+        win.cancelAnimationFrame?.(canaryRafId);
+      } catch {
+        // Ignore non-DOM timer cleanup failures
+      }
+      canaryRafId = null;
+    }
+  };
+
+  function evaluateCanaryMetrics(m: EngineRuntimeMetrics): void {
+    if (canaryCleared || canaryBaselineFrame === null || disposed) return;
+    if ((m.frameIndex | 0) - canaryBaselineFrame >= CANARY_STEADY_FRAMES) {
+      canaryCleared = true;
+      clearVramCrashCanary(win);
+      stopCanaryWatcher();
+    }
+  }
+
+  function checkCanaryMainThreadFrame(): void {
+    if (canaryCleared || canaryBaselineFrame === null || disposed || !mainThreadCore) return;
+    canaryMainFrameCount += 1;
+    if (canaryMainFrameCount < CANARY_STEADY_FRAMES) return;
+    if (canaryMainFrameCount === CANARY_STEADY_FRAMES || canaryMainFrameCount % 15 === 0) {
+      evaluateCanaryMetrics(mainThreadCore.getMetricsSnapshot());
+    }
+  }
+
+  function scheduleCanaryRafTick(): void {
+    if (
+      canaryRafId !== null ||
+      canaryCleared ||
+      disposed ||
+      mainThreadCore ||
+      typeof win.requestAnimationFrame !== 'function'
+    ) {
+      return;
+    }
+    const tick = (): void => {
+      canaryRafId = null;
+      if (disposed || canaryCleared || mainThreadCore) return;
+      if (!win.document?.hidden) {
+        canaryRafFrameCount += 1;
+        if (canaryRafFrameCount >= CANARY_STEADY_FRAMES) {
+          canaryRafFrameCount = 0;
+          if (worker && !workerFailed) {
+            void requestMetricsFn(1000).catch(() => {});
+          }
+        }
+      }
+      if (!disposed && !canaryCleared && typeof win.requestAnimationFrame === 'function') {
+        canaryRafId = win.requestAnimationFrame(tick);
+      }
+    };
+    canaryRafId = win.requestAnimationFrame(tick);
+  }
+
+  function armCanaryStabilityWatcher(): void {
+    canaryCleared = false;
+    canaryBaselineFrame = latestMetrics?.frameIndex ?? 0;
+    canaryRafFrameCount = 0;
+    canaryMainFrameCount = 0;
+    if (latestMetrics) {
+      evaluateCanaryMetrics(latestMetrics);
+    }
+    if (!canaryCleared && !disposed) {
+      scheduleCanaryRafTick();
+    }
+  }
+
+  function rearmVramCanary(): void {
+    if (disposed) return;
+    setVramCrashCanary(win, maxTextureVramBytes);
+    armCanaryStabilityWatcher();
+  }
+
+  const exportBugReportFn = async (): Promise<GerryBugReportV1> => {
+    const capture = mainThreadCore
+      ? mainThreadCore.captureBugReportData()
+      : await postWorkerRpc<BugReportRuntimeCapture>(
+          (requestId) => ({ type: 'EXPORT_BUG_REPORT', requestId }),
+          10_000,
+        );
+    const { buildBugReportV1 } = await import('./bugreport');
+    return buildBugReportV1({
+      capture,
+      crossOriginIsolated: isIsolated,
+      userAgent: win.navigator?.userAgent ?? '',
+      viewport: {
+        width: lastCssW,
+        height: lastCssH,
+        pixelRatio: lastDpr,
+      },
+      ...(audioHost ? { dspAbiVersion: formatAbiVersion(GERRY_ABI_VERSION) } : {}),
+      cspViolations: cspViolationsLog,
+    });
+  };
+
+  async function maybeShowFatalErrorBanner(err: Error): Promise<void> {
+    if (disposed || errorBannerShown) return;
+    const msg = err.message || String(err);
+    const isFatalGpuOrAbi =
+      /device lost|destroyed|out of memory|oom|webglcontextlost|abi (version )?mismatch|ge_abi_mismatch/i.test(
+        msg,
+      );
+    if (!isFatalGpuOrAbi) return;
+    errorBannerShown = true;
+    try {
+      const errorBannerPkg: string = '@gerry-engine/ui-layer/error-banner';
+      const mod = (await import(/* @vite-ignore */ errorBannerPkg)) as Record<string, unknown>;
+      if (disposed) return;
+      const showFn = (mod.showRuntimeErrorBanner ?? mod.showErrorBanner ?? mod.createErrorBanner) as
+        | ((opts: Record<string, unknown>) => unknown)
+        | undefined;
+      if (typeof showFn === 'function') {
+        showFn({
+          mountNode: uiMount,
+          title: 'Graphics / Runtime Error',
+          code: (err as { code?: string }).code,
+          message: msg,
+          onExportBugReport: () => exportBugReportFn(),
+          onReload: () => win.location?.reload?.(),
+        });
+      }
+    } catch {
+      // Pre-merge fallback when @gerry-engine/ui-layer/error-banner is not present yet
+    }
+  }
+
+  onRuntimeFaultTelemetry = (err: Error): void => {
+    const msg = err.message || String(err);
+    if (/out of memory|oom|device lost|webglcontextlost/i.test(msg)) {
+      rearmVramCanary();
+    }
+    void maybeShowFatalErrorBanner(err);
+  };
 
   const requestNavSnapshotFn = (timeoutMs = 20_000): Promise<EngineNavSnapshot> =>
     mainThreadCore
@@ -2497,6 +2771,7 @@ export async function bootstrapEngine(
       entityPoses: stateProbe.entityPoses,
       setCameraProjection: setCameraProjectionFn,
       setVisualDebugMode: setVisualDebugModeFn,
+      exportBugReport: exportBugReportFn,
     });
   }
 
@@ -2586,16 +2861,22 @@ export async function bootstrapEngine(
     getLockCull(): boolean {
       return currentLockCull;
     },
+    exportBugReport: exportBugReportFn,
     dispose(): Promise<void> {
       if (disposePromise) return disposePromise;
       disposePromise = (async () => {
         disposed = true;
+        stopCanaryWatcher();
         loadingCurtain?.dispose();
         loadingCurtain = null;
         syncGamepadLoopState();
         win.removeEventListener('blur', onWindowBlur);
         win.removeEventListener('focus', onWindowFocus);
         win.document.removeEventListener('visibilitychange', onVisibilityChange);
+        win.document?.removeEventListener?.(
+          'securitypolicyviolation',
+          onSecurityPolicyViolation,
+        );
         detachAudioStateListener();
         cleanupDprWatch?.();
         cleanupDprWatch = null;
