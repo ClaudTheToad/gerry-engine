@@ -97,10 +97,92 @@ export function buildLockFromManifest(manifest, extra = {}) {
   };
 }
 
-export function validateLockFile(lock, lockPath = 'gerry.lock.json') {
+const REPO_SLUG_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+export const LOCK_TAG_RE = /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
+
+function assertNoProtoPollutionKeys(value, label) {
+  const seen = new Set();
+  const stack = [value];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    if (Array.isArray(cur)) {
+      for (const item of cur) stack.push(item);
+      continue;
+    }
+    const proto = Object.getPrototypeOf(cur);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error(`Invalid lockfile/config '${label}': non-plain prototype.`);
+    }
+    for (const key of Object.getOwnPropertyNames(cur)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        throw new Error(`Invalid lockfile/config '${label}': forbidden property '${key}'.`);
+      }
+      stack.push(cur[key]);
+    }
+  }
+}
+
+function normalizeTrustAllowlist(options = {}) {
+  const configWasm = options.config?.wasm && typeof options.config.wasm === 'object'
+    ? options.config.wasm
+    : null;
+  const allowCustomRepo = Boolean(options.allowCustomRepo || configWasm?.allowCustomRepo);
+  const allowedRepos = new Set([DEFAULT_REPO]);
+  const allowedSignerWorkflows = new Set([DEFAULT_SIGNER_WORKFLOW]);
+  let hasExplicitCustomWorkflowAllowlist = false;
+
+  const addRepoList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (typeof item === 'string' && REPO_SLUG_RE.test(item.trim())) {
+        allowedRepos.add(item.trim());
+      } else if (item && typeof item === 'object') {
+        if (typeof item.repo === 'string' && REPO_SLUG_RE.test(item.repo.trim())) {
+          allowedRepos.add(item.repo.trim());
+        }
+        if (typeof item.signerWorkflow === 'string' && item.signerWorkflow.trim().length > 0) {
+          allowedSignerWorkflows.add(item.signerWorkflow.trim());
+          hasExplicitCustomWorkflowAllowlist = true;
+        }
+      }
+    }
+  };
+  const addWorkflowList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (typeof item === 'string' && item.trim().length > 0) {
+        allowedSignerWorkflows.add(item.trim());
+        hasExplicitCustomWorkflowAllowlist = true;
+      }
+    }
+  };
+
+  addRepoList(options.allowedRepos);
+  addRepoList(configWasm?.allowedRepos);
+  addRepoList(configWasm?.trustedRepos);
+  addWorkflowList(options.allowedSignerWorkflows);
+  addWorkflowList(configWasm?.allowedSignerWorkflows);
+  addWorkflowList(configWasm?.trustedSignerWorkflows);
+  if (typeof configWasm?.signerWorkflow === 'string' && configWasm.signerWorkflow.trim().length > 0) {
+    allowedSignerWorkflows.add(configWasm.signerWorkflow.trim());
+    hasExplicitCustomWorkflowAllowlist = true;
+  }
+
+  return {
+    allowCustomRepo,
+    allowedRepos,
+    allowedSignerWorkflows,
+    hasExplicitCustomWorkflowAllowlist,
+  };
+}
+
+export function validateLockFile(lock, lockPath = 'gerry.lock.json', options = {}) {
   if (!lock || typeof lock !== 'object') {
     throw new Error(`Invalid lockfile '${lockPath}': expected JSON object.`);
   }
+  assertNoProtoPollutionKeys(lock, lockPath);
   if (lock.schemaVersion !== 1) {
     throw new Error(
       `Unsupported gerry.lock.json schemaVersion '${String(lock.schemaVersion)}' in '${lockPath}'. Expected 1.`,
@@ -109,18 +191,39 @@ export function validateLockFile(lock, lockPath = 'gerry.lock.json') {
   if (typeof lock.engine !== 'string' || lock.engine.length === 0) {
     throw new Error(`Invalid lockfile '${lockPath}': missing 'engine' version.`);
   }
-  if (typeof lock.tag !== 'string' || lock.tag.length === 0) {
-    throw new Error(`Invalid lockfile '${lockPath}': missing 'tag'.`);
+  if (
+    typeof lock.tag !== 'string' ||
+    !LOCK_TAG_RE.test(lock.tag) ||
+    lock.tag.includes('..')
+  ) {
+    throw new Error(
+      `Invalid lockfile '${lockPath}': invalid 'tag' '${String(lock.tag)}'. Expected strict semver tag matching ${LOCK_TAG_RE.source}.`,
+    );
   }
-  if (typeof lock.repo !== 'string' || !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(lock.repo)) {
+  if (typeof lock.repo !== 'string' || !REPO_SLUG_RE.test(lock.repo) || lock.repo.includes('..')) {
     throw new Error(`Invalid lockfile '${lockPath}': invalid 'repo' slug '${String(lock.repo)}'.`);
   }
   if (
     typeof lock.signerWorkflow !== 'string' ||
-    !lock.signerWorkflow.startsWith(`${lock.repo}/`)
+    !lock.signerWorkflow.startsWith(`${lock.repo}/`) ||
+    lock.signerWorkflow.startsWith('-') ||
+    lock.signerWorkflow.includes('..') ||
+    /\s/.test(lock.signerWorkflow)
   ) {
     throw new Error(
       `Invalid lockfile '${lockPath}': invalid 'signerWorkflow' '${String(lock.signerWorkflow)}'.`,
+    );
+  }
+  const trust = normalizeTrustAllowlist(options);
+  if (!trust.allowCustomRepo && !trust.allowedRepos.has(lock.repo)) {
+    throw new Error(
+      `Untrusted lockfile '${lockPath}': repo '${lock.repo}' is not allowed (pinned to '${DEFAULT_REPO}'). Pass --allow-custom-repo or add it to gerry.config.json wasm.allowedRepos.`,
+    );
+  }
+  const signerMustMatchAllowlist = !trust.allowCustomRepo || trust.hasExplicitCustomWorkflowAllowlist;
+  if (signerMustMatchAllowlist && !trust.allowedSignerWorkflows.has(lock.signerWorkflow)) {
+    throw new Error(
+      `Untrusted lockfile '${lockPath}': signerWorkflow '${lock.signerWorkflow}' is not trusted (expected '${DEFAULT_SIGNER_WORKFLOW}' or explicit allowlist in gerry.config.json).`,
     );
   }
   if (!Array.isArray(lock.files) || lock.files.length === 0) {
@@ -168,7 +271,7 @@ export function validateLockFile(lock, lockPath = 'gerry.lock.json') {
   return lock;
 }
 
-export function loadLockFile(projectRoot, explicitLockPath) {
+export function loadLockFile(projectRoot, explicitLockPath, options = {}) {
   const lockPath = explicitLockPath
     ? resolve(projectRoot, explicitLockPath)
     : resolve(projectRoot, 'gerry.lock.json');
@@ -178,7 +281,14 @@ export function loadLockFile(projectRoot, explicitLockPath) {
     );
   }
   const parsed = JSON.parse(readFileSync(lockPath, 'utf8'));
-  return { lock: validateLockFile(parsed, lockPath), lockPath };
+  const resolvedConfig =
+    options.config !== undefined
+      ? options.config
+      : loadGerryConfig(projectRoot, options.configPath).config;
+  return {
+    lock: validateLockFile(parsed, lockPath, { ...options, config: resolvedConfig }),
+    lockPath,
+  };
 }
 
 export function loadGerryConfig(projectRoot, explicitConfigPath) {
@@ -186,6 +296,9 @@ export function loadGerryConfig(projectRoot, explicitConfigPath) {
     ? resolve(projectRoot, explicitConfigPath)
     : resolve(projectRoot, 'gerry.config.json');
   const parsed = readJsonIfExists(configPath);
+  if (parsed !== null && typeof parsed === 'object') {
+    assertNoProtoPollutionKeys(parsed, configPath);
+  }
   return { config: parsed, configPath };
 }
 
@@ -206,7 +319,14 @@ export function readVerifiedStamp(projectRoot, lock) {
   const stampPath = getVerifiedStampPath(projectRoot);
   const stamp = readJsonIfExists(stampPath);
   if (!stamp || typeof stamp !== 'object') return null;
-  if (stamp.engine !== lock.engine || stamp.tag !== lock.tag) return null;
+  if (
+    stamp.engine !== lock.engine ||
+    stamp.tag !== lock.tag ||
+    stamp.repo !== lock.repo ||
+    stamp.signerWorkflow !== lock.signerWorkflow
+  ) {
+    return null;
+  }
   if (!stamp.sha256s || typeof stamp.sha256s !== 'object') return null;
   for (const file of lock.files) {
     if (file.optional && !file.sha256) {

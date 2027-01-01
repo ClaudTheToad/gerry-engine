@@ -149,14 +149,44 @@ export interface PlaywrightModuleLike {
   };
 }
 
+export function isCiOrContainerEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+  existsFn: (path: string) => boolean = existsSync,
+): boolean {
+  const ci = env.CI?.trim().toLowerCase();
+  if (ci && ci !== '0' && ci !== 'false') {
+    return true;
+  }
+  if (typeof env.container === 'string' && env.container.trim().length > 0) {
+    return true;
+  }
+  try {
+    return existsFn('/.dockerenv') || existsFn('/.containerenv');
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Exact Chromium launch args matching `playwright.config.ts` (`hardware-gpu` vs `ci-software`).
+ * Gates `--no-sandbox` strictly behind CI / container environments rather than enabling it
+ * unconditionally on macOS/Linux desktops.
  */
 export function buildChromiumLaunchArgs(
   gpu: GpuProfile,
   platform: NodeJS.Platform = process.platform,
+  options: {
+    readonly env?: NodeJS.ProcessEnv;
+    readonly inContainer?: boolean;
+    readonly existsFn?: (path: string) => boolean;
+  } = {},
 ): string[] {
   const isWindows = platform === 'win32';
+  const useNoSandbox =
+    !isWindows &&
+    (options.inContainer ??
+      isCiOrContainerEnvironment(options.env ?? process.env, options.existsFn ?? existsSync));
+  const sandboxFlags = useNoSandbox ? ['--no-sandbox'] : [];
   const common = [
     '--headless=new',
     '--ignore-gpu-blocklist',
@@ -173,7 +203,7 @@ export function buildChromiumLaunchArgs(
       ...common.slice(1),
       ...(isWindows
         ? ['--use-angle=d3d11']
-        : ['--use-angle=vulkan', '--enable-features=Vulkan', '--no-sandbox']),
+        : ['--use-angle=vulkan', '--enable-features=Vulkan', ...sandboxFlags]),
     ];
   }
   return [
@@ -182,7 +212,7 @@ export function buildChromiumLaunchArgs(
     '--use-angle=swiftshader',
     '--enable-unsafe-swiftshader',
     ...common.slice(1),
-    ...(isWindows ? [] : ['--no-sandbox']),
+    ...sandboxFlags,
   ];
 }
 

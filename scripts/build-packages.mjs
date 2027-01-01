@@ -587,7 +587,8 @@ export async function stageCliCooker(repoRoot, cliPkgDir, rolldown = null) {
   // bridging 'meshoptimizer' through read-glb.mjs's universal loader.
   const cookerCoreTs = resolve(repoRoot, 'packages/renderer-webgpu/src/asset-cooker-core.ts');
   if (existsSync(cookerCoreTs)) {
-    const sourceHash = createHash('sha256').update(readFileSync(cookerCoreTs)).digest('hex');
+    const normalizedSource = readFileSync(cookerCoreTs, 'utf8').replace(/\r\n/g, '\n');
+    const sourceHash = createHash('sha256').update(normalizedSource, 'utf8').digest('hex');
     const cacheKey = `${sourceHash}:${LAZY_MESHOPT_SHIM_SHA}`;
     let coreBuf = cachedCookerCoreByHash.get(cacheKey);
     if (!coreBuf) {
@@ -616,7 +617,8 @@ export async function stageCliCooker(repoRoot, cliPkgDir, rolldown = null) {
           minify: false,
           sourcemap: false,
         });
-        coreBuf = Buffer.from(output[0].code, 'utf8');
+        const banner = `// gerry-cooker-core-source-sha256: ${sourceHash}\n`;
+        coreBuf = Buffer.from(`${banner}${output[0].code}`, 'utf8');
         cachedCookerCoreByHash.set(cacheKey, coreBuf);
       } finally {
         await coreBundle.close();

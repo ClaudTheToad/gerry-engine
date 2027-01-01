@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -590,5 +590,68 @@ describe('@gerry-engine/vite-plugin', () => {
     });
     expect(errors.some((e) => e.includes('GE_SCHEMA_UNKNOWN_PROPERTY'))).toBe(true);
     expect(wsSend).not.toHaveBeenCalled();
+  });
+
+  it('rejects symlink escapes via realpathSync, throws loud zstddec shim mismatch, and copies only expectedFiles in closeBundle', async () => {
+    const tmpRoot = makeTempDir('gerry-vite-sec-');
+    const wasmDir = join(tmpRoot, 'wasm-src');
+    const bundlesDir = join(tmpRoot, 'bundles');
+    const outsideDir = join(tmpRoot, 'outside');
+    const outDir = join(tmpRoot, 'dist');
+    mkdirSync(wasmDir, { recursive: true });
+    mkdirSync(bundlesDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    // 1. Symlink/junction escape blocked by realpathSync canonical check
+    writeFileSync(join(outsideDir, 'secret.gscnb'), Buffer.from('GSCN'));
+    writeFileSync(join(outsideDir, 'secret.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d]));
+    const escLinkDir = join(bundlesDir, 'escaped-dir');
+    symlinkSync(outsideDir, escLinkDir, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(resolveSafeSceneBundlePath(bundlesDir, 'escaped-dir/secret.gscnb')).toBeNull();
+
+    // Also test a directory symlink matching wasm dir
+    const escWasmSub = join(wasmDir, 'escaped.wasm');
+    try {
+      symlinkSync(join(outsideDir, 'secret.wasm'), escWasmSub);
+      expect(resolveSafeWasmFilePath(wasmDir, 'escaped.wasm')).toBeNull();
+    } catch {
+      // Unprivileged Windows without Developer Mode may disallow file symlinks; directory junction already verified
+    }
+
+    // 2. Unpatched zstddec.module.js CSP shim mismatch throws loud build error
+    const zstdShim = createBasisEsmShimPlugin('sec-zstd') as unknown as {
+      transform: (code: string, id: string) => { code: string; map: null } | null;
+    };
+    expect(() =>
+      zstdShim.transform(
+        'const url = "data:application/wasm;base64," + wasm; const x = await fetch(url);',
+        '/repo/node_modules/three/examples/jsm/libs/zstddec.module.js',
+      ),
+    ).toThrow(/Failed to rewrite Three\.js zstddec\.module\.js CSP/i);
+
+    // 3. closeBundle copies ONLY EXPECTED_WASM_FILES, ignoring extra/rogue .wasm files in wasmDir
+    for (const fileName of EXPECTED_WASM_FILES) {
+      writeFileSync(join(wasmDir, fileName), Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+    }
+    writeFileSync(join(wasmDir, 'rogue_extra.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x99]));
+
+    const pluginsSec = gerryEngine({ wasmDir }) as unknown as Array<{
+      configResolved: (cfg: Record<string, unknown>) => Promise<void>;
+      closeBundle: { call: (ctx: { warn: () => void; error: (msg: string) => void }) => Promise<void> };
+    }>;
+    const sharedWasm = pluginsSec[1]!;
+    await sharedWasm.configResolved({
+      root: tmpRoot,
+      publicDir: join(tmpRoot, 'public'),
+      base: '/',
+      build: { outDir: 'dist' },
+    });
+    const errSpy = vi.fn();
+    await sharedWasm.closeBundle.call({ warn: vi.fn(), error: errSpy });
+    expect(errSpy).not.toHaveBeenCalled();
+    for (const fileName of EXPECTED_WASM_FILES) {
+      expect(existsSync(join(outDir, 'wasm', fileName))).toBe(true);
+    }
+    expect(existsSync(join(outDir, 'wasm', 'rogue_extra.wasm'))).toBe(false);
   });
 });

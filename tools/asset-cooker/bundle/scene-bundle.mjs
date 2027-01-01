@@ -44,6 +44,60 @@ export const GSCNB_HEADER_BYTES = 32;
 export const GSCNB_TOC_ENTRY_BYTES = 32;
 export const GSCNB_ALIGNMENT = 16;
 export const GSCNB_MANIFEST_PATH = 'scene.gscene.json';
+export const DEFAULT_GSCNB_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
+export const DEFAULT_GSCNB_MAX_ENTRY_COUNT = 16_384;
+const GSCNB_U32_MAX = 0xffff_ffff;
+
+export function assertNoPrototypePollution(value, label = 'JSON') {
+  const seen = new Set();
+  const stack = [value];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    if (Array.isArray(cur)) {
+      for (const item of cur) stack.push(item);
+      continue;
+    }
+    const proto = Object.getPrototypeOf(cur);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error(`Invalid ${label}: non-plain object prototype.`);
+    }
+    for (const key of Object.getOwnPropertyNames(cur)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        throw new Error(`Invalid ${label}: forbidden prototype-pollution key '${key}'.`);
+      }
+      stack.push(cur[key]);
+    }
+  }
+}
+
+function resolveBundleCaps(options = {}) {
+  const maxTotalBytes =
+    options.maxTotalBytes === undefined ? DEFAULT_GSCNB_MAX_TOTAL_BYTES : options.maxTotalBytes;
+  const maxEntryCount =
+    options.maxEntryCount === undefined ? DEFAULT_GSCNB_MAX_ENTRY_COUNT : options.maxEntryCount;
+  if (
+    typeof maxTotalBytes !== 'number' ||
+    !Number.isInteger(maxTotalBytes) ||
+    maxTotalBytes < GSCNB_HEADER_BYTES ||
+    maxTotalBytes > GSCNB_U32_MAX
+  ) {
+    throw new RangeError(
+      `Invalid maxTotalBytes (${String(maxTotalBytes)}): expected integer in [${GSCNB_HEADER_BYTES}, ${GSCNB_U32_MAX}].`,
+    );
+  }
+  if (
+    typeof maxEntryCount !== 'number' ||
+    !Number.isInteger(maxEntryCount) ||
+    maxEntryCount < 1
+  ) {
+    throw new RangeError(
+      `Invalid maxEntryCount (${String(maxEntryCount)}): expected positive integer.`,
+    );
+  }
+  return { maxTotalBytes, maxEntryCount };
+}
 
 export const GSCNB_FLAG_SORTED_PATHS = 1 << 0;
 export const GSCNB_FLAG_NORMALIZED_MANIFEST = 1 << 1;
@@ -101,7 +155,14 @@ const U64_MASK = 0xffffffffffffffffn;
  * @returns {number}
  */
 export function align16(value) {
-  return (value + 15) & ~15;
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`align16 expected non-negative safe integer, got ${String(value)}.`);
+  }
+  const aligned = Math.ceil(value / GSCNB_ALIGNMENT) * GSCNB_ALIGNMENT;
+  if (!Number.isSafeInteger(aligned)) {
+    throw new RangeError(`align16 overflowed safe integer range for ${String(value)}.`);
+  }
+  return aligned;
 }
 
 /**
@@ -377,6 +438,7 @@ export function buildSceneBundle(options) {
   }
 
   const inputEntries = Array.isArray(options.entries) ? options.entries : [];
+  const { maxTotalBytes, maxEntryCount } = resolveBundleCaps(options);
   const manifestPath = normalizeBundlePath(options.manifestPath ?? GSCNB_MANIFEST_PATH);
   const allowDedup = options.deduplicate === true;
   let flags = ((options.flags ?? 0) >>> 0) | GSCNB_FLAG_SORTED_PATHS;
@@ -402,6 +464,12 @@ export function buildSceneBundle(options) {
       return;
     }
 
+    if (preparedMap.size >= maxEntryCount) {
+      throw new Error(
+        `Bundle entry count exceeds maxEntryCount (${preparedMap.size + 1} > ${maxEntryCount}).`,
+      );
+    }
+
     preparedMap.set(path, {
       path,
       pathBytes: textEncoder.encode(path),
@@ -420,6 +488,7 @@ export function buildSceneBundle(options) {
     } else if (options.manifest instanceof Uint8Array || options.manifest instanceof ArrayBuffer || ArrayBuffer.isView(options.manifest)) {
       manifestBytes = coerceEntryBytes(options.manifest);
     } else {
+      assertNoPrototypePollution(options.manifest, 'scene bundle manifest');
       manifestBytes = textEncoder.encode(`${JSON.stringify(options.manifest, null, 2)}\n`);
     }
     registerEntry(
@@ -482,6 +551,11 @@ export function buildSceneBundle(options) {
     const dataBytes = entry.bytes.byteLength;
     const alignedSpan = align16(dataBytes);
     payloadCursor += alignedSpan;
+    if (payloadCursor > maxTotalBytes || payloadCursor > GSCNB_U32_MAX) {
+      throw new Error(
+        `Bundle totalBytes exceeds limit (${payloadCursor} > ${Math.min(maxTotalBytes, GSCNB_U32_MAX)} B).`,
+      );
+    }
     return {
       ...entry,
       dataOffset,
@@ -490,6 +564,11 @@ export function buildSceneBundle(options) {
   });
 
   const totalBytes = align16(payloadCursor);
+  if (totalBytes > maxTotalBytes || totalBytes > GSCNB_U32_MAX) {
+    throw new Error(
+      `Bundle totalBytes exceeds limit (${totalBytes} > ${Math.min(maxTotalBytes, GSCNB_U32_MAX)} B).`,
+    );
+  }
   const buffer = new ArrayBuffer(totalBytes);
   const out = new Uint8Array(buffer);
   const dv = new DataView(buffer);
@@ -568,11 +647,17 @@ export function buildSceneBundle(options) {
  */
 export function parseSceneBundle(input, options = {}) {
   const bytes = toUint8Array(input);
+  const { maxTotalBytes, maxEntryCount } = resolveBundleCaps(options);
   const verifyChecksums = options.verifyChecksums !== false;
   const requireManifest = options.requireManifest !== false;
 
   if (bytes.byteLength < GSCNB_HEADER_BYTES) {
     throw new Error(`Invalid .gscnb bundle: buffer truncated (${bytes.byteLength} bytes < ${GSCNB_HEADER_BYTES})`);
+  }
+  if (bytes.byteLength > maxTotalBytes) {
+    throw new Error(
+      `Invalid .gscnb bundle: size ${bytes.byteLength} B exceeds maxTotalBytes (${maxTotalBytes} B).`,
+    );
   }
 
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -594,6 +679,11 @@ export function parseSceneBundle(input, options = {}) {
   const totalBytes = dv.getUint32(20, true);
   const fnv1a64 = dv.getBigUint64(24, true);
 
+  if (totalBytes > maxTotalBytes) {
+    throw new Error(
+      `Invalid .gscnb totalBytes: header=${totalBytes} exceeds maxTotalBytes (${maxTotalBytes} B).`,
+    );
+  }
   if (totalBytes !== bytes.byteLength) {
     throw new Error(`Invalid .gscnb totalBytes: header=${totalBytes}, actual=${bytes.byteLength}`);
   }
@@ -603,8 +693,10 @@ export function parseSceneBundle(input, options = {}) {
   if ((tocBytes % GSCNB_ALIGNMENT) !== 0) {
     throw new Error(`Invalid .gscnb alignment: tocBytes (${tocBytes}) is not 16-byte aligned`);
   }
-  if (entryCount === 0) {
-    throw new Error('Invalid .gscnb bundle: entryCount must be >= 1');
+  if (entryCount === 0 || entryCount > maxEntryCount) {
+    throw new Error(
+      `Invalid .gscnb bundle: entryCount (${entryCount}) exceeds maxEntryCount [1, ${maxEntryCount}].`,
+    );
   }
 
   const tocRecordsBytes = entryCount * GSCNB_TOC_ENTRY_BYTES;
@@ -739,6 +831,7 @@ export function unpackSceneBundle(input, options = {}) {
   let manifest;
   try {
     manifest = JSON.parse(manifestText);
+    assertNoPrototypePollution(manifest, `.gscnb manifest (${parsed.manifestEntry.path})`);
   } catch (err) {
     throw new Error(
       `Invalid JSON in .gscnb manifest (${parsed.manifestEntry.path}): ${err instanceof Error ? err.message : String(err)}`,
@@ -760,7 +853,11 @@ export function unpackSceneBundle(input, options = {}) {
 
   const getBytes = (ref) => requireEntry(ref).data;
   const getText = (ref) => textDecoder.decode(requireEntry(ref).data);
-  const getJson = (ref) => JSON.parse(getText(ref));
+  const getJson = (ref) => {
+    const parsedJson = JSON.parse(getText(ref));
+    assertNoPrototypePollution(parsedJson, `.gscnb JSON entry (${String(ref)})`);
+    return parsedJson;
+  };
 
   /**
    * Create a zero-copy TypedArray view when the entry's backing memory offset is aligned to `Ctor.BYTES_PER_ELEMENT`

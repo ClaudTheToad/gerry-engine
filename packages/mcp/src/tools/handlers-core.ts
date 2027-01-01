@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
   computeTruthManifest,
@@ -28,7 +28,7 @@ import {
   type McpToolEnvelopeResult,
   type ToolResultExtraBlock,
 } from '../context.js';
-import { SandboxSecurityError } from '../security/sandbox.js';
+import { sanitizeChildEnv, SandboxSecurityError } from '../security/sandbox.js';
 
 export async function handleStatus(
   ctx: GerryMcpContext,
@@ -37,6 +37,8 @@ export async function handleStatus(
     readonly includeDoctor?: boolean;
     readonly includeWasm?: boolean;
     readonly includeTruth?: boolean;
+    readonly bundleDir?: string;
+    readonly maxEntryBytes?: number;
     readonly timing?: boolean;
   } = {},
   signal?: AbortSignal,
@@ -49,6 +51,13 @@ export async function handleStatus(
     const includeDoctor = args.includeDoctor !== false;
     const includeWasm = args.includeWasm !== false;
     const includeTruth = args.includeTruth !== false;
+    const resolvedBundleDir =
+      args.bundleDir !== undefined && args.bundleDir !== ''
+        ? ctx.workspaceRoots.resolvePath(args.bundleDir, {
+            baseDir: workspaceDir,
+            label: 'bundleDir',
+          })
+        : undefined;
 
     const diagnostics: CliDiagnostic[] = [];
     let wasm: Record<string, unknown> | null = null;
@@ -68,7 +77,13 @@ export async function handleStatus(
     let doctor: Record<string, unknown> | null = null;
     if (includeDoctor) {
       try {
-        doctor = await runDoctor({ cwd: workspaceDir, projectRoot: workspaceDir, quiet: true });
+        doctor = await runDoctor({
+          cwd: workspaceDir,
+          projectRoot: workspaceDir,
+          quiet: true,
+          ...(resolvedBundleDir ? { bundleDir: resolvedBundleDir } : {}),
+          ...(args.maxEntryBytes !== undefined ? { maxEntryBytes: args.maxEntryBytes } : {}),
+        });
         const checks = Array.isArray(doctor.checks) ? doctor.checks : [];
         for (const c of checks as Array<{ name?: string; status?: string; detail?: string }>) {
           if (c.status === 'fail') {
@@ -195,17 +210,39 @@ export async function handlePreflight(
     if (args.dryRun) cliArgs.push('--dry-run');
     if (args.timing) cliArgs.push('--timing');
     if (args.files && args.files.length > 0) {
+      const safeRelFiles: string[] = [];
       for (const f of args.files) {
+        if (typeof f !== 'string' || f.trim().length === 0 || f.includes(',')) {
+          throw new SandboxSecurityError('GE_SANDBOX_INVALID_PATH', `Invalid file '${String(f)}'.`);
+        }
         if (f.startsWith('-')) {
           throw new SandboxSecurityError('GE_SANDBOX_FLAG_INJECTION', `Invalid file '${f}'.`);
         }
+        const absFile = ctx.workspaceRoots.resolvePath(f, {
+          baseDir: workspaceDir,
+          label: 'files',
+        });
+        const relFile = relative(workspaceDir, absFile).replace(/\\/g, '/');
+        if (
+          relFile === '..' ||
+          relFile.startsWith('../') ||
+          isAbsolute(relFile) ||
+          relFile.startsWith('-')
+        ) {
+          throw new SandboxSecurityError(
+            'GE_SANDBOX_PATH_ESCAPE',
+            `Preflight file '${f}' must reside inside workspace '${workspaceDir}'.`,
+          );
+        }
+        safeRelFiles.push(relFile || '.');
       }
-      cliArgs.push('--files', args.files.join(','));
+      cliArgs.push('--files', safeRelFiles.join(','));
     }
     cliArgs.push('--root', workspaceDir);
 
     const proc = spawnSync(process.execPath, cliArgs, {
       cwd: workspaceDir,
+      env: sanitizeChildEnv(process.env),
       encoding: 'utf8',
       stdio: 'pipe',
       shell: false,
@@ -1103,6 +1140,7 @@ export async function handleEvalRsi(
 
       const proc = spawnSync(process.execPath, cliArgs, {
         cwd: monoRoot!,
+        env: sanitizeChildEnv(process.env),
         encoding: 'utf8',
         stdio: 'pipe',
         shell: false,

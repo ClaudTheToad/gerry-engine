@@ -30,7 +30,10 @@ import {
 } from './constants.mjs';
 
 function align16(n) {
-  return (n + 15) & ~15;
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new RangeError(`align16 expected non-negative integer, got ${n}`);
+  }
+  return Math.ceil(n / 16) * 16;
 }
 
 function shapeKindLabel(kind) {
@@ -412,6 +415,15 @@ export function buildGcolArtifacts(rawShapes, materialTable, options = {}) {
   return { blob, manifest };
 }
 
+const GCOL_SECTION_ORDER = new Map([
+  [GcolSectionTag.Matl, 0],
+  [GcolSectionTag.Shap, 1],
+  [GcolSectionTag.Boxs, 2],
+  [GcolSectionTag.Vert, 3],
+  [GcolSectionTag.Indx, 4],
+  [GcolSectionTag.Grid, 5],
+]);
+
 /**
  * Parses and validates a GCOL v1 binary buffer (for test parity and inspection).
  */
@@ -419,12 +431,22 @@ export function inspectGcolBuffer(blob) {
   if (!(blob instanceof Uint8Array) || blob.byteLength < GCOL_HEADER_BYTES) {
     throw new Error('Invalid GCOL blob: too small for 64-byte header.');
   }
+  if (blob.byteLength > GCOL_MAX_BLOB_BYTES) {
+    throw new Error(
+      `Invalid GCOL blob: size ${blob.byteLength} B exceeds GCOL_MAX_BLOB_BYTES (${GCOL_MAX_BLOB_BYTES} B).`,
+    );
+  }
   const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
   const magic = dv.getUint32(0, true);
   if (magic !== GCOL_MAGIC) {
     throw new Error(`Invalid GCOL magic: 0x${magic.toString(16)}.`);
   }
   const versionMajor = dv.getUint16(4, true);
+  if (versionMajor !== GCOL_VERSION_MAJOR) {
+    throw new Error(
+      `Unsupported GCOL versionMajor (${versionMajor}); expected ${GCOL_VERSION_MAJOR}.`,
+    );
+  }
   const versionMinor = dv.getUint16(6, true);
   const flags = dv.getUint32(8, true);
   const sectionCount = dv.getUint16(12, true);
@@ -432,11 +454,29 @@ export function inspectGcolBuffer(blob) {
   const totalBytes = dv.getUint32(16, true);
   const shapeCount = dv.getUint32(20, true);
   const storedHash = dv.getBigUint64(48, true);
-  const computedHash = fnv1a64GcolBlob(blob);
+  const reservedHeader = dv.getUint32(60, true);
 
+  if (headerBytes < GCOL_HEADER_BYTES || headerBytes > blob.byteLength) {
+    throw new Error(
+      `Invalid GCOL headerBytes (${headerBytes}); expected [${GCOL_HEADER_BYTES}, ${blob.byteLength}].`,
+    );
+  }
   if (totalBytes !== blob.byteLength) {
     throw new Error(`GCOL totalBytes (${totalBytes}) !== buffer length (${blob.byteLength}).`);
   }
+  if (sectionCount > 16) {
+    throw new Error(`Invalid GCOL sectionCount (${sectionCount}); max is 16.`);
+  }
+  const dirEnd = headerBytes + sectionCount * GCOL_SECTION_ENTRY_BYTES;
+  if (dirEnd > blob.byteLength) {
+    throw new Error(
+      `GCOL section directory overflows blob (${dirEnd} > ${blob.byteLength}).`,
+    );
+  }
+  if (versionMinor === 0 && reservedHeader !== 0) {
+    throw new Error(`Invalid GCOL v1.0 header reserved word: 0x${reservedHeader.toString(16)}.`);
+  }
+  const computedHash = fnv1a64GcolBlob(blob);
   if (storedHash !== computedHash) {
     throw new Error(
       `GCOL payload hash mismatch: stored=0x${storedHash.toString(16)}, computed=0x${computedHash.toString(16)}.`,
@@ -444,14 +484,109 @@ export function inspectGcolBuffer(blob) {
   }
 
   const sections = [];
+  let prevRank = -1;
+  let prevEnd = dirEnd;
+  let matlSec = null;
+  let shapSec = null;
+  let boxsSec = null;
+  let vertSec = null;
+  let indxSec = null;
+  const isDim2 = (flags & GCOL_FLAG_DIM2) !== 0;
+
   for (let i = 0; i < sectionCount; i++) {
     const base = headerBytes + i * GCOL_SECTION_ENTRY_BYTES;
-    sections.push({
-      tag: dv.getUint32(base, true),
-      offset: dv.getUint32(base + 4, true),
-      size: dv.getUint32(base + 8, true),
-      count: dv.getUint32(base + 12, true),
-    });
+    const tag = dv.getUint32(base, true);
+    const offset = dv.getUint32(base + 4, true);
+    const size = dv.getUint32(base + 8, true);
+    const count = dv.getUint32(base + 12, true);
+
+    if ((offset & 15) !== 0 || offset < prevEnd || offset + size > blob.byteLength) {
+      throw new Error(
+        `Invalid GCOL section[${i}] bounds (offset=${offset}, size=${size}, prevEnd=${prevEnd}, total=${blob.byteLength}).`,
+      );
+    }
+    prevEnd = offset + size;
+
+    const rank = GCOL_SECTION_ORDER.get(tag);
+    if (rank === undefined) {
+      if (versionMinor === 0) {
+        throw new Error(`Unknown GCOL v1.0 section tag 0x${tag.toString(16)} at index ${i}.`);
+      }
+    } else {
+      if (rank <= prevRank) {
+        throw new Error(`Invalid/out-of-order GCOL section tag 0x${tag.toString(16)} at index ${i}.`);
+      }
+      prevRank = rank;
+    }
+
+    const sec = { tag, offset, size, count };
+    if (tag === GcolSectionTag.Matl) {
+      if (count < 1 || count > GCOL_MAX_MATERIALS || size !== count * GCOL_MATERIAL_BYTES) {
+        throw new Error(`Invalid GCOL MATL section (count=${count}, size=${size}).`);
+      }
+      matlSec = sec;
+    } else if (tag === GcolSectionTag.Shap) {
+      if (count > GCOL_MAX_SHAPES || count !== shapeCount || size !== count * GCOL_SHAPE_BYTES) {
+        throw new Error(
+          `Invalid GCOL SHAP section (count=${count}, shapeCount=${shapeCount}, size=${size}).`,
+        );
+      }
+      shapSec = sec;
+    } else if (tag === GcolSectionTag.Boxs) {
+      if (size !== count * GCOL_BOX_BYTES) {
+        throw new Error(`Invalid GCOL BOXS section (count=${count}, size=${size}).`);
+      }
+      boxsSec = sec;
+    } else if (tag === GcolSectionTag.Vert) {
+      const req = count * (isDim2 ? 8 : 12);
+      if (size < req || size - req >= 16) {
+        throw new Error(`Invalid GCOL VERT section (count=${count}, size=${size}, req=${req}).`);
+      }
+      vertSec = sec;
+    } else if (tag === GcolSectionTag.Indx) {
+      const req = count * 2;
+      if (size < req || size - req >= 16) {
+        throw new Error(`Invalid GCOL INDX section (count=${count}, size=${size}, req=${req}).`);
+      }
+      indxSec = sec;
+    }
+    sections.push(sec);
+  }
+
+  if (!matlSec || !shapSec) {
+    throw new Error('Invalid GCOL blob: missing required MATL or SHAP section.');
+  }
+  const matlCount = matlSec.count;
+  const boxsCount = boxsSec ? boxsSec.count : 0;
+  const vertTotal = vertSec ? vertSec.count : 0;
+  const indxTotal = indxSec ? indxSec.count : 0;
+
+  for (let i = 0; i < shapSec.count; i++) {
+    const sOff = shapSec.offset + i * GCOL_SHAPE_BYTES;
+    const kind = blob[sOff + 4];
+    const materialId = blob[sOff + 5];
+    const vertFirst = dv.getUint32(sOff + 40, true);
+    const vertCount = dv.getUint32(sOff + 44, true);
+    const idxFirst = dv.getUint32(sOff + 48, true);
+    const idxCount = dv.getUint32(sOff + 52, true);
+    const boxRef = dv.getUint32(sOff + 56, true);
+    if (materialId >= matlCount) {
+      throw new Error(`Invalid GCOL shape[${i}] materialId (${materialId} >= ${matlCount}).`);
+    }
+    if (kind === GcolShapeKind.Box) {
+      if (boxRef === GCOL_NO_BOX_REF || boxRef >= boxsCount) {
+        throw new Error(`Invalid GCOL box shape[${i}] boxRef (${boxRef} >= ${boxsCount}).`);
+      }
+    } else {
+      if (boxRef !== GCOL_NO_BOX_REF) {
+        throw new Error(`Invalid GCOL non-box shape[${i}] expected GCOL_NO_BOX_REF, got ${boxRef}.`);
+      }
+      if (vertFirst + vertCount > vertTotal || idxFirst + idxCount > indxTotal) {
+        throw new Error(
+          `Invalid GCOL shape[${i}] mesh range (verts=${vertFirst}+${vertCount}/${vertTotal}, indx=${idxFirst}+${idxCount}/${indxTotal}).`,
+        );
+      }
+    }
   }
 
   return {

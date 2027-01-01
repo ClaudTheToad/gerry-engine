@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
+import { extname, isAbsolute, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { CliDiagnostic } from '@gerry-engine/cli';
 import { evaluateLiveAudioProof } from '../core/audio-proof.js';
@@ -16,7 +17,14 @@ import {
   type McpToolEnvelopeResult,
   type ToolResultExtraBlock,
 } from '../context.js';
-import { MAX_APP_TOOL_RESULT_BYTES, SandboxSecurityError } from '../security/sandbox.js';
+import {
+  isPathWithinRoot,
+  MAX_APP_TOOL_RESULT_BYTES,
+  SandboxSecurityError,
+} from '../security/sandbox.js';
+
+const MAX_GET_ARTIFACT_FILE_BYTES = 2 * 1024 * 1024;
+const ALLOWED_ARTIFACT_EXTENSIONS = new Set(['.png', '.wav', '.json']);
 import { LOOK_PRESET_NAMES, type LookPresetName } from './schemas.js';
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -597,22 +605,57 @@ export async function handleAppGetArtifact(
       });
     }
     if (args.path) {
-      const abs = ctx.workspaceRoots.resolvePath(args.path, {
-        baseDir: ctx.getPrimaryRoot(),
-        label: 'path',
-      });
-      if (!existsSync(abs) || !statSync(abs).isFile()) {
+      if (typeof args.path !== 'string' || args.path.trim().length === 0) {
+        throw new SandboxSecurityError('GE_SANDBOX_INVALID_PATH', 'Artifact path must be a non-empty string.');
+      }
+      if (/[\0-\x1f\x7f]/.test(args.path) || args.path.trim().startsWith('-')) {
+        throw new SandboxSecurityError('GE_SANDBOX_INVALID_PATH', `Unsafe artifact path '${args.path}'.`);
+      }
+      const trimmedPath = args.path.trim();
+      const candidate = isAbsolute(trimmedPath)
+        ? resolve(trimmedPath)
+        : resolve(ctx.dataDir, trimmedPath);
+      if (!isPathWithinRoot(candidate, ctx.dataDir)) {
+        throw new SandboxSecurityError(
+          'GE_SANDBOX_PATH_ESCAPE',
+          `Artifact path '${args.path}' escapes MCP artifact directory '${ctx.dataDir}'.`,
+        );
+      }
+      const ext = extname(candidate).toLowerCase();
+      if (!ALLOWED_ARTIFACT_EXTENSIONS.has(ext)) {
+        throw new SandboxSecurityError(
+          'GE_SANDBOX_UNSAFE_ARTIFACT_EXT',
+          `Artifact file extension '${ext || '(none)'}' is not allowed; expected .png, .wav, or .json.`,
+        );
+      }
+      if (!existsSync(candidate)) {
         throw new Error(`Artifact file '${args.path}' does not exist.`);
       }
-      const isText = abs.endsWith('.json') || abs.endsWith('.txt') || abs.endsWith('.md');
-      const mimeType = abs.endsWith('.png')
-        ? 'image/png'
-        : abs.endsWith('.wav')
-          ? 'audio/wav'
-          : abs.endsWith('.json')
-            ? 'application/json'
-            : 'text/plain';
-      if (isText) {
+      const lst = lstatSync(candidate);
+      if (lst.isSymbolicLink() && !isPathWithinRoot(candidate, ctx.dataDir)) {
+        throw new SandboxSecurityError(
+          'GE_SANDBOX_SYMLINK_ESCAPE',
+          `Artifact symlink '${args.path}' escapes MCP artifact directory.`,
+        );
+      }
+      const st = statSync(candidate);
+      if (!st.isFile()) {
+        throw new Error(`Artifact file '${args.path}' is not a regular file.`);
+      }
+      if (st.size > MAX_GET_ARTIFACT_FILE_BYTES) {
+        throw new SandboxSecurityError(
+          'GE_SANDBOX_ARTIFACT_TOO_LARGE',
+          `Artifact file '${args.path}' (${st.size} B) exceeds 2 MiB limit (${MAX_GET_ARTIFACT_FILE_BYTES} B).`,
+        );
+      }
+      const abs = candidate;
+      const mimeType =
+        ext === '.png'
+          ? 'image/png'
+          : ext === '.wav'
+            ? 'audio/wav'
+            : 'application/json';
+      if (ext === '.json') {
         const text = readFileSync(abs, 'utf8');
         return ctx.toToolResult({
           command: 'app get_artifact',

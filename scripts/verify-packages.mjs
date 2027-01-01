@@ -178,6 +178,23 @@ export function verifyCliCookerParity(repoRoot = DEFAULT_REPO_ROOT) {
       errors.push(
         `Missing bundled 'packages/cli/cooker/gltf/asset-cooker-core.js'. Run: ${COOKER_SYNC_FIX_CMD}`,
       );
+    } else {
+      const normalizedSource = Buffer.from(
+        readFileSync(cookerCoreTs, 'utf8').replace(/\r\n/g, '\n'),
+        'utf8',
+      );
+      const expectedSourceSha = sha256Hex(normalizedSource);
+      const stagedHead = readFileSync(stagedCore, 'utf8').slice(0, 256);
+      const bannerMatch = /^\/\/ gerry-cooker-core-source-sha256: ([0-9a-f]{64})\r?\n/.exec(stagedHead);
+      if (!bannerMatch) {
+        errors.push(
+          `Missing source SHA-256 banner in 'packages/cli/cooker/gltf/asset-cooker-core.js'. Run: ${COOKER_SYNC_FIX_CMD}`,
+        );
+      } else if (bannerMatch[1] !== expectedSourceSha) {
+        errors.push(
+          `Stale 'packages/cli/cooker/gltf/asset-cooker-core.js' banner SHA-256 (${bannerMatch[1].slice(0, 12)} != ${expectedSourceSha.slice(0, 12)}). Run: ${COOKER_SYNC_FIX_CMD}`,
+        );
+      }
     }
   }
 

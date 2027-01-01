@@ -415,6 +415,27 @@ export async function parseGlb(rawInput, options = {}) {
   if (!json || typeof json !== 'object' || Array.isArray(json)) {
     throw new Error('Invalid GLB JSON root: expected object.');
   }
+  const seenJson = new Set();
+  const stackJson = [json];
+  while (stackJson.length > 0) {
+    const cur = stackJson.pop();
+    if (!cur || typeof cur !== 'object' || seenJson.has(cur)) continue;
+    seenJson.add(cur);
+    if (Array.isArray(cur)) {
+      for (const item of cur) stackJson.push(item);
+      continue;
+    }
+    const proto = Object.getPrototypeOf(cur);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error('Invalid GLB JSON: non-plain object prototype.');
+    }
+    for (const key of Object.getOwnPropertyNames(cur)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        throw new Error(`Invalid GLB JSON: forbidden prototype-pollution key '${key}'.`);
+      }
+      stackJson.push(cur[key]);
+    }
+  }
   const gltfVersion = json.asset?.version;
   if (typeof gltfVersion !== 'string' || (!gltfVersion.startsWith('2.') && gltfVersion !== '2')) {
     throw new Error(`Unsupported glTF asset.version '${String(gltfVersion)}'; expected 2.x.`);
@@ -500,6 +521,7 @@ export async function parseGlb(rawInput, options = {}) {
   }
 
   const bufferViews = [];
+  let cumulativeDecodedMeshoptBytes = 0;
   for (let i = 0; i < rawBufferViews.length; i++) {
     const bv = rawBufferViews[i];
     if (!bv || typeof bv !== 'object') {
@@ -538,8 +560,19 @@ export async function parseGlb(rawInput, options = {}) {
       if (!Number.isInteger(extStride) || extStride <= 0 || extStride > 256) {
         throw new Error(`Invalid EXT_meshopt_compression.byteStride (${extStride}) in bufferView[${i}].`);
       }
-      if (!Number.isInteger(extCount) || extCount <= 0 || extCount * extStride > maxBufferBytes) {
+      const decodedBytes = extCount * extStride;
+      if (
+        !Number.isInteger(extCount) ||
+        extCount <= 0 ||
+        !Number.isSafeInteger(decodedBytes) ||
+        decodedBytes > maxBufferBytes
+      ) {
         throw new Error(`Invalid EXT_meshopt_compression.count (${extCount}) in bufferView[${i}].`);
+      }
+      if (cumulativeDecodedMeshoptBytes + decodedBytes > maxBufferBytes) {
+        throw new Error(
+          `Cumulative EXT_meshopt_compression decoded bytes exceed limit (${cumulativeDecodedMeshoptBytes + decodedBytes} > ${maxBufferBytes} B) at bufferView[${i}].`,
+        );
       }
       if (!VALID_MESHOPT_MODES.has(extMode)) {
         throw new Error(`Invalid EXT_meshopt_compression.mode '${extMode}' in bufferView[${i}].`);
@@ -548,9 +581,10 @@ export async function parseGlb(rawInput, options = {}) {
         throw new Error(`Invalid EXT_meshopt_compression.filter '${extFilter}' in bufferView[${i}].`);
       }
 
-      const decoded = new Uint8Array(extCount * extStride);
+      const decoded = new Uint8Array(decodedBytes);
       const srcSlice = srcBuf.subarray(extOffset, extOffset + extLength);
       meshoptDecoder.decodeGltfBuffer(decoded, extCount, extStride, srcSlice, extMode, extFilter);
+      cumulativeDecodedMeshoptBytes += decodedBytes;
       bufferViews.push({ bytes: decoded, byteStride });
       continue;
     }
@@ -578,6 +612,30 @@ export async function parseGlb(rawInput, options = {}) {
   }
 
   const rawAccessors = Array.isArray(json.accessors) ? json.accessors : [];
+  // Upfront DoS guard across unbacked (zero-bufferView) accessors before typed-array allocation
+  let declaredZeroBufferViewBytes = 0;
+  for (let i = 0; i < rawAccessors.length; i++) {
+    const acc = rawAccessors[i];
+    if (acc && typeof acc === 'object' && acc.bufferView === undefined) {
+      const compSize = COMPONENT_BYTE_SIZES.get(acc.componentType) ?? 8;
+      const numComp = GLTF_TYPE_COUNTS[acc.type] ?? 16;
+      const cnt = Number.isInteger(acc.count) && acc.count >= 0 ? acc.count : 0;
+      const elemBytes = cnt * numComp * Math.max(compSize, 8);
+      if (!Number.isSafeInteger(elemBytes) || elemBytes > maxBufferBytes) {
+        throw new Error(
+          `Zero-bufferView accessor[${i}] exceeds max buffer size (${elemBytes} > ${maxBufferBytes} B).`,
+        );
+      }
+      declaredZeroBufferViewBytes += elemBytes;
+      if (declaredZeroBufferViewBytes > maxBufferBytes) {
+        throw new Error(
+          `Cumulative zero-bufferView accessor size exceeds limit (${declaredZeroBufferViewBytes} > ${maxBufferBytes} B).`,
+        );
+      }
+    }
+  }
+
+  let allocatedZeroBufferViewBytes = 0;
   function readAccessor(accIdx, opts = {}) {
     if (!Number.isInteger(accIdx) || accIdx < 0 || accIdx >= rawAccessors.length) {
       throw new Error(`Accessor index ${accIdx} out of bounds (count=${rawAccessors.length}).`);
@@ -607,7 +665,22 @@ export async function parseGlb(rawInput, options = {}) {
     }
 
     const totalElems = count * numComp;
+    if (!Number.isSafeInteger(totalElems)) {
+      throw new Error(`Accessor[${accIdx}] element count overflows safe integer.`);
+    }
     if (acc.bufferView === undefined) {
+      const elemStride = opts.integer ? Uint32Array.BYTES_PER_ELEMENT : Float64Array.BYTES_PER_ELEMENT;
+      const allocBytes = totalElems * elemStride;
+      if (
+        !Number.isSafeInteger(allocBytes) ||
+        allocBytes > maxBufferBytes ||
+        allocatedZeroBufferViewBytes + allocBytes > maxBufferBytes
+      ) {
+        throw new Error(
+          `Zero-bufferView accessor[${accIdx}] exceeds ${maxBufferBytes} B cap (${allocatedZeroBufferViewBytes + allocBytes} B).`,
+        );
+      }
+      allocatedZeroBufferViewBytes += allocBytes;
       return opts.integer ? new Uint32Array(totalElems) : new Float64Array(totalElems);
     }
 
