@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertNoPrototypePollution } from './fs-utils.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SCHEMAS_DIR = resolve(__dirname, '../schemas');
@@ -230,7 +231,7 @@ function resolveRef(ref, rootSchema) {
     .map((p) => p.replace(/~1/g, '/').replace(/~0/g, '~'));
   let cur = rootSchema;
   for (const part of parts) {
-    if (!cur || typeof cur !== 'object' || !(part in cur)) {
+    if (!cur || typeof cur !== 'object' || !Object.hasOwn(cur, part)) {
       return null;
     }
     cur = cur[part];
@@ -527,6 +528,7 @@ export function loadManifestShapeNamesPassive(manifestPath, rootDir) {
 
   if (/\.json$/i.test(absPath)) {
     const parsed = JSON.parse(text);
+    assertNoPrototypePollution(parsed, manifestPath);
     if (Array.isArray(parsed)) {
       for (const item of parsed) {
         if (typeof item === 'string' && item.length > 0) names.add(item);
@@ -634,6 +636,9 @@ function isFiniteVec3(arr) {
  *   3. v0.4.0 backwards-compatible severities unless `options.strict` is true.
  */
 export function validateSceneDocument(scene, options = {}) {
+  if (scene !== null && typeof scene === 'object') {
+    assertNoPrototypePollution(scene, options.scenePath ?? '/');
+  }
   const strict = Boolean(options.strict);
   const diagnostics = [];
 
@@ -838,6 +843,7 @@ export function validateSceneDocument(scene, options = {}) {
     let vat;
     try {
       vat = JSON.parse(vatText);
+      assertNoPrototypePollution(vat, vatAbs);
     } catch (err) {
       pushDiag(
         'error',

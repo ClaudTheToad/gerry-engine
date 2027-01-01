@@ -713,19 +713,27 @@ export function packWorkspacePackagesToTarballs(repoRoot, stagingRoot) {
   return packed.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export function packVendorDependencyGroups(repoRoot) {
+export function packVendorDependencyGroups(repoRoot, options = {}) {
   const lockVerMap = resolveDependencyVersionMap(repoRoot);
   const pickVer = (name, preferred = null) => {
-    if (preferred) return preferred;
     const set = lockVerMap.get(name);
     if (set && set.size === 1) return [...set][0];
-    return null;
+    if (preferred && (!set || set.has(preferred))) return preferred;
+    if (set && set.size > 0) return [...set].sort().at(-1);
+    return preferred;
+  };
+  const pickMinVer = (name, preferred = null) => {
+    const set = lockVerMap.get(name);
+    if (set && set.size === 1) return [...set][0];
+    if (preferred && (!set || set.has(preferred))) return preferred;
+    if (set && set.size > 0) return [...set].sort()[0];
+    return preferred;
   };
 
-  // Pin exact versions when multiple versions exist in lockfile (e.g. meshoptimizer 1.3.0 vs 1.1.1)
+  // Resolve versions dynamically from pnpm-lock.yaml (selecting highest/lowest when dual-versioned like meshoptimizer)
   const runtimeSpecs = [
     ['three', pickVer('three', '0.188.0')],
-    ['meshoptimizer', '1.3.0'],
+    ['meshoptimizer', pickVer('meshoptimizer', '1.3.0')],
     ['zod', pickVer('zod')],
     ['@modelcontextprotocol/ext-apps', pickVer('@modelcontextprotocol/ext-apps')],
     ['@modelcontextprotocol/node', pickVer('@modelcontextprotocol/node')],
@@ -747,7 +755,7 @@ export function packVendorDependencyGroups(repoRoot) {
     ['@types/stats.js', pickVer('@types/stats.js')],
     ['@types/webxr', pickVer('@types/webxr')],
     ['fflate', pickVer('fflate')],
-    ['meshoptimizer', '1.1.1'],
+    ['meshoptimizer', pickMinVer('meshoptimizer', '1.1.1')],
     ['@types/node', pickVer('@types/node')],
     ['undici-types', pickVer('undici-types')],
     ['vite', pickVer('vite')],
@@ -771,10 +779,16 @@ export function packVendorDependencyGroups(repoRoot) {
     ['napi-windows-process-start-time', pickVer('napi-windows-process-start-time')],
   ];
 
-  const packGroup = (specs, subPrefix, allowNativeBinaries) => {
+  const packGroup = (specs, subPrefix, allowNativeBinaries, { optionalMissing = false } = {}) => {
     const out = [];
     for (const [name, expectedVer] of specs) {
-      const resolved = resolvePackageInPnpmStore(repoRoot, name, expectedVer);
+      let resolved;
+      try {
+        resolved = resolvePackageInPnpmStore(repoRoot, name, expectedVer);
+      } catch (err) {
+        if (optionalMissing) continue;
+        throw err;
+      }
       const pkgEntries = collectDirectoryEntries(resolved.dir, 'package', {
         skipNodeModules: true,
       });
@@ -801,10 +815,13 @@ export function packVendorDependencyGroups(repoRoot) {
     return out.sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version));
   };
 
+  const optionalWin32 = options.optionalWin32 ?? process.platform !== 'win32';
   return {
     runtime: packGroup(runtimeSpecs, 'vendor', false),
     toolchain: packGroup(toolchainPureSpecs, 'vendor/toolchain', false),
-    toolchainWin32X64: packGroup(toolchainWin32Specs, 'vendor/toolchain-win32-x64', true),
+    toolchainWin32X64: packGroup(toolchainWin32Specs, 'vendor/toolchain-win32-x64', true, {
+      optionalMissing: optionalWin32,
+    }),
   };
 }
 
@@ -860,7 +877,17 @@ function buildSha256SumsText(entries) {
   );
 }
 
+function formatPkgPin(list, name, fallbackLabel = name) {
+  const hit = Array.isArray(list) ? list.find((p) => p?.name === name && p?.version) : null;
+  return hit ? `${name}@${hit.version}` : fallbackLabel;
+}
+
 function buildSdkReadmeEn({ version, tag, manifest, bundleSummary }) {
+  const threePin = formatPkgPin(bundleSummary.vendorRuntime, 'three');
+  const meshoptPin = formatPkgPin(bundleSummary.vendorRuntime, 'meshoptimizer');
+  const vitePin = formatPkgPin(bundleSummary.vendorToolchain, 'vite');
+  const tsPin = formatPkgPin(bundleSummary.vendorToolchain, 'typescript');
+  const typesThreePin = formatPkgPin(bundleSummary.vendorToolchain, '@types/three');
   return `# Gerry Engine SDK ${tag} (Standalone Offline Bundle)
 
 Self-contained SDK distribution for **Gerry Engine v${version}** — WebGPU + WebGL 2 + Zero-Glue Rust/Wasm SIMD128 3D/2D Engine & 3D Psychoacoustic Audio DSP.
@@ -868,8 +895,8 @@ Self-contained SDK distribution for **Gerry Engine v${version}** — WebGPU + We
 ## Bundle Contents
 
 - \`npm/\` — All **${bundleSummary.npmPackages.length}** publishable \`@gerry-engine/*\` + \`create-gerry-game\` packages packed via \`pnpm pack\` (\`.tgz\`).
-- \`vendor/\` — **${bundleSummary.vendorRuntime.length}** cross-platform pure-JS/Wasm external runtime dependencies (\`three@0.188.0\`, \`meshoptimizer@1.3.0\`, \`zod\`, \`@modelcontextprotocol/{ext-apps,node,server,core}\`, \`@standard-schema/spec\`, \`@opentelemetry/api\`, \`hono\`, \`@hono/node-server\`, \`playwright-core\`).
-- \`vendor/toolchain/\` — **${bundleSummary.vendorToolchain.length}** cross-platform pure-JS/Wasm build & TypeScript packages (\`vite@8.4.6\`, \`typescript@5.8.3\`, \`@types/three@0.188.0\`, \`@webgpu/types\`, \`@types/node\`, \`rolldown\`, \`lightningcss\`, etc.).
+- \`vendor/\` — **${bundleSummary.vendorRuntime.length}** cross-platform pure-JS/Wasm external runtime dependencies (\`${threePin}\`, \`${meshoptPin}\`, \`zod\`, \`@modelcontextprotocol/{ext-apps,node,server,core}\`, \`@standard-schema/spec\`, \`@opentelemetry/api\`, \`hono\`, \`@hono/node-server\`, \`playwright-core\`).
+- \`vendor/toolchain/\` — **${bundleSummary.vendorToolchain.length}** cross-platform pure-JS/Wasm build & TypeScript packages (\`${vitePin}\`, \`${tsPin}\`, \`${typesThreePin}\`, \`@webgpu/types\`, \`@types/node\`, \`rolldown\`, \`lightningcss\`, etc.).
 - \`vendor/toolchain-win32-x64/\` — **${bundleSummary.vendorToolchainWin32X64.length}** optional Windows x64 native Vite bindings (\`@rolldown/binding-win32-x64-msvc\`, \`lightningcss-win32-x64-msvc\`, \`napi-windows-process-start-time\`).
 - \`wasm/\` — All **${manifest.files.length}** verified zero-glue \`.wasm\` binaries (\`dim3\` simd128/relaxed, \`dim2\` simd128/relaxed, \`gerry_audio_dsp.wasm\` & \`.lite.wasm\`) + \`release-manifest.json\` (ABI \`${manifest.abiVersion}\`, DSP ABI \`${manifest.dspAbiVersion}\`).
 - \`plugin/gerry-engine/\` — Portable multi-harness AI/MCP plugin (\`bin/gerry-mcp.bundle.mjs\`, \`ui/inspector.html\`, staged \`cooker/\`, \`schemas/\`, \`docs/agent/\`, \`harnesses/\`, \`hooks/\`, \`skills/\`, \`agents/\`).
@@ -896,7 +923,9 @@ pnpm exec gerry sim src/game.ts --ticks 60 --spatial-check --json
 \`\`\`
 
 - **Using \`npm\` instead of \`pnpm\`**: Pass \`--pm npm\` to \`create-game.mjs\` or \`setup-offline.mjs\`.
-- **Linux / macOS Build Toolchain**: All engine packages, runtime dependencies, Wasm binaries, CLI, and MCP plugin are 100% cross-platform pure JS/Wasm. On Linux or macOS, pass \`--online-toolchain\` to \`create-game.mjs\` (or run \`pnpm install\`) so \`vite\` downloads your OS's native \`@rolldown/binding-*\` / \`lightningcss-*\` optional binary.
+- **Non-Windows (Linux / macOS) & Pure-JS Fallback**:
+  - All engine packages, Wasm binaries, CLI (\`gerry cook bundle\` / \`gerry sim\`), and MCP plugin are 100% cross-platform pure JS/Wasm; Win32 optional bindings in \`vendor/toolchain-win32-x64/\` are NOT required on Linux/macOS.
+  - On Linux or macOS, pass \`--online-toolchain\` to \`create-game.mjs\` (or run \`pnpm install --ignore-optional\` / \`npm install\` + \`npx @gerry-engine/cli doctor --bundle dist\`) so Vite installs your host native \`@rolldown/binding-*\` / \`lightningcss-*\` package or uses pure-JS CSS/JS bundling without failing on Win32 binaries.
 - **Install Portable MCP Plugin**: Run \`node setup-offline.mjs --install-plugin\` (installs to \`~/.gemini/config/plugins/gerry-engine\`, or pass a custom path).
 
 ## License
@@ -906,6 +935,11 @@ Licensed under the [MIT License](./LICENSE). See \`LICENSE\` and \`THIRD_PARTY_N
 }
 
 function buildSdkGuideFr({ version, tag, manifest, bundleSummary }) {
+  const threePin = formatPkgPin(bundleSummary.vendorRuntime, 'three');
+  const meshoptPin = formatPkgPin(bundleSummary.vendorRuntime, 'meshoptimizer');
+  const vitePin = formatPkgPin(bundleSummary.vendorToolchain, 'vite');
+  const tsPin = formatPkgPin(bundleSummary.vendorToolchain, 'typescript');
+  const typesThreePin = formatPkgPin(bundleSummary.vendorToolchain, '@types/three');
   return `# Gerry Engine SDK ${tag} — Guide de démarrage rapide (Hors-ligne)
 
 Archive autonome complète du moteur **Gerry Engine v${version}** — Moteur 3D/2D WebGPU + repli WebGL 2, cœur Rust/Wasm SIMD128 sans glu JS et moteur audio psychoacoustique 3D (\`AudioWorklet\`).
@@ -913,8 +947,8 @@ Archive autonome complète du moteur **Gerry Engine v${version}** — Moteur 3D/
 ## Contenu de l'archive
 
 - \`npm/\` — Les **${bundleSummary.npmPackages.length}** paquets publiables \`@gerry-engine/*\` + \`create-gerry-game\` empaquetés via \`pnpm pack\` (\`.tgz\`).
-- \`vendor/\` — **${bundleSummary.vendorRuntime.length}** dépendances d'exécution JS/Wasm multiplateformes (\`three@0.188.0\`, \`meshoptimizer@1.3.0\`, \`zod\`, \`@modelcontextprotocol/{ext-apps,node,server,core}\`, \`@standard-schema/spec\`, \`@opentelemetry/api\`, \`hono\`, \`@hono/node-server\`, \`playwright-core\`).
-- \`vendor/toolchain/\` — **${bundleSummary.vendorToolchain.length}** dépendances de compilation TypeScript/Vite multiplateformes (\`vite@8.4.6\`, \`typescript@5.8.3\`, \`@types/three@0.188.0\`, \`@webgpu/types\`, \`@types/node\`, \`rolldown\`, \`lightningcss\`, etc.).
+- \`vendor/\` — **${bundleSummary.vendorRuntime.length}** dépendances d'exécution JS/Wasm multiplateformes (\`${threePin}\`, \`${meshoptPin}\`, \`zod\`, \`@modelcontextprotocol/{ext-apps,node,server,core}\`, \`@standard-schema/spec\`, \`@opentelemetry/api\`, \`hono\`, \`@hono/node-server\`, \`playwright-core\`).
+- \`vendor/toolchain/\` — **${bundleSummary.vendorToolchain.length}** dépendances de compilation TypeScript/Vite multiplateformes (\`${vitePin}\`, \`${tsPin}\`, \`${typesThreePin}\`, \`@webgpu/types\`, \`@types/node\`, \`rolldown\`, \`lightningcss\`, etc.).
 - \`vendor/toolchain-win32-x64/\` — **${bundleSummary.vendorToolchainWin32X64.length}** liaisons natives optionnelles Vite pour Windows x64 (\`@rolldown/binding-win32-x64-msvc\`, \`lightningcss-win32-x64-msvc\`, \`napi-windows-process-start-time\`).
 - \`wasm/\` — Les **${manifest.files.length}** binaires \`.wasm\` vérifiés (\`dim3\` simd128/relaxed, \`dim2\` simd128/relaxed, \`gerry_audio_dsp.wasm\` et \`.lite.wasm\`) + \`release-manifest.json\` (ABI \`${manifest.abiVersion}\`, DSP ABI \`${manifest.dspAbiVersion}\`).
 - \`plugin/gerry-engine/\` — Plugin MCP/IA portable multi-harnais (\`bin/gerry-mcp.bundle.mjs\`, \`ui/inspector.html\`, \`cooker/\`, \`schemas/\`, \`docs/agent/\`, \`harnesses/\`, \`hooks/\`, \`skills/\`, \`agents/\`).
@@ -941,7 +975,9 @@ pnpm exec gerry sim src/game.ts --ticks 60 --spatial-check --json
 \`\`\`
 
 - **Avec \`npm\` plutôt que \`pnpm\`** : Passez \`--pm npm\` à \`create-game.mjs\` ou \`setup-offline.mjs\`.
-- **Sous Linux / macOS** : Tous les paquets Gerry Engine, dépendances d'exécution, binaires Wasm, CLI et plugin MCP sont 100 % portables (JS/Wasm pur). Pour le compilateur Vite, passez \`--online-toolchain\` à \`create-game.mjs\` (ou exécutez \`pnpm install\`) afin de récupérer la liaison native optionnelle \`@rolldown/binding-*\` / \`lightningcss-*\` de votre OS.
+- **Repli pur-JS et systèmes non-Windows (Linux / macOS)** :
+  - Tous les paquets moteur, binaires Wasm, outils CLI (\`gerry cook bundle\`, \`gerry sim\`) et le plugin MCP sont 100 % portables en JS/Wasm pur ; les liaisons Win32 (\`vendor/toolchain-win32-x64/\`) sont optionnelles et ignorées hors Windows.
+  - Sous Linux ou macOS, passez \`--online-toolchain\` à \`create-game.mjs\` (ou \`pnpm install --ignore-optional\`) pour installer la liaison native de votre OS ou utiliser le repli pur-JS.
 - **Installer le plugin MCP** : Exécutez \`node setup-offline.mjs --install-plugin\`.
 
 ## Licence

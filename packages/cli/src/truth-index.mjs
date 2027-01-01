@@ -3,9 +3,16 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  EXPECTED_ABI_VERSION,
+  EXPECTED_ABI_VERSION_MAJOR,
+  EXPECTED_DSP_ABI_VERSION,
+  EXPECTED_DSP_ABI_VERSION_MAJOR,
+  formatAbiVersionHex,
+} from './constants.mjs';
 import { findProjectRoot, sha256Buffer } from './fs-utils.mjs';
 import { canonicalizeJson, toPosixPath } from './json-envelope.mjs';
-import { loadLockFile, resolveWasmCacheDir } from './lock.mjs';
+import { loadLockFile, parseAbiVersionWord, resolveWasmCacheDir } from './lock.mjs';
 import {
   getCliResourceCandidates,
   isPathWithinRoot,
@@ -482,6 +489,14 @@ async function checkCookerParity(rootDir, options = {}) {
   }
 }
 
+export const ABI_MAJOR_MISMATCH_REMEDIATION = Object.freeze({
+  code: 'GE_ABI_MAJOR_MISMATCH',
+  severity: 'error',
+  path: '/',
+  message: `ABI major version mismatch between project gerry.lock.json/Wasm and Gerry Engine ABI v${EXPECTED_ABI_VERSION_MAJOR} (expected ${formatAbiVersionHex(EXPECTED_ABI_VERSION)}).`,
+  hint: 'Run `gerry upgrade --migrate-abi` to migrate gerry.lock.json and scan for v3->v4 changes, then run `gerry wasm ensure` (or `gerry wasm fetch --force`).',
+});
+
 function checkWasmLockParity(rootDir, wasmInfo) {
   const lockPath = resolve(rootDir, 'gerry.lock.json');
   if (!existsSync(lockPath)) {
@@ -493,12 +508,34 @@ function checkWasmLockParity(rootDir, wasmInfo) {
   }
   try {
     const { lock } = loadLockFile(rootDir, lockPath);
+    const lockSimAbi = parseAbiVersionWord(lock.abiVersion, EXPECTED_ABI_VERSION);
+    const lockDspAbi = parseAbiVersionWord(lock.dspAbiVersion, EXPECTED_DSP_ABI_VERSION);
+    const simMajor = (lockSimAbi >>> 16) & 0xffff;
+    const dspMajor = (lockDspAbi >>> 16) & 0xffff;
+    if (simMajor !== EXPECTED_ABI_VERSION_MAJOR || dspMajor !== EXPECTED_DSP_ABI_VERSION_MAJOR) {
+      return {
+        applicable: true,
+        ok: false,
+        code: 'GE_ABI_MAJOR_MISMATCH',
+        reason: `gerry.lock.json ABI major mismatch: sim=${formatAbiVersionHex(lockSimAbi)} (major ${simMajor} !== expected ${EXPECTED_ABI_VERSION_MAJOR}), dsp=${formatAbiVersionHex(lockDspAbi)} (major ${dspMajor} !== expected ${EXPECTED_DSP_ABI_VERSION_MAJOR}).`,
+        fix: ABI_MAJOR_MISMATCH_REMEDIATION.hint,
+        engine: lock.engine,
+        abiVersion: lock.abiVersion,
+        dspAbiVersion: lock.dspAbiVersion,
+        expectedAbiVersion: formatAbiVersionHex(EXPECTED_ABI_VERSION),
+        expectedDspAbiVersion: formatAbiVersionHex(EXPECTED_DSP_ABI_VERSION),
+        fileCount: lock.files.length,
+        wasmPresent: Boolean(wasmInfo.hash),
+      };
+    }
     return {
       applicable: true,
       ok: Boolean(wasmInfo.hash) || lock.files.length > 0,
       engine: lock.engine,
       abiVersion: lock.abiVersion,
       dspAbiVersion: lock.dspAbiVersion,
+      expectedAbiVersion: formatAbiVersionHex(EXPECTED_ABI_VERSION),
+      expectedDspAbiVersion: formatAbiVersionHex(EXPECTED_DSP_ABI_VERSION),
       fileCount: lock.files.length,
       wasmPresent: Boolean(wasmInfo.hash),
     };

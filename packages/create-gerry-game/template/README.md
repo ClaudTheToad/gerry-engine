@@ -8,11 +8,15 @@ Built with **Gerry Engine {{ENGINE_VERSION}}** (`{{MODE}}` mode, `{{LOOK_PRESET}
 - `{{PM_RUN}} build`: Typecheck and build production static bundle into `dist/` (including `dist/wasm/`)
 - `{{PM_RUN}} preview`: Preview the built `dist/` bundle locally with isolation/CSP headers
 - `{{PM_RUN}} typecheck`: Run TypeScript check (`tsc --noEmit`)
-- `{{PM_RUN}} test:e2e`: Run Playwright E2E boot & Wasm verification (`e2e/smoke.spec.ts`)
+- `{{PM_RUN}} cook:scene`: Validate and pack `assets/level.gscene.json` into a binary `.gscnb` bundle
+- `{{PM_RUN}} inspect`: Run strict static/geometry/material inspection on `assets/level.gscene.json`
+- `{{PM_RUN}} sim`: Run headless deterministic simulation & spatial oracle checks (`gerry sim`)
+- `{{PM_RUN}} test:e2e`: Run Playwright E2E boot, Mode A `worker-sab`, `crossOriginIsolated`, CSP & Wasm verification (`e2e/smoke.spec.ts`)
 - `{{PM_RUN}} wasm:ensure`: Ensure pinned `.wasm` binaries exist in local cache
 - `{{PM_RUN}} wasm:verify`: Verify SHA-256 hashes and Sigstore provenance via `gh attestation verify`
-- `{{PM_RUN}} doctor`: Check Node.js version, COOP/COEP `_headers`, lock parity, and Wasm ABI version (run `{{PM_EXEC}} gerry doctor --bundle dist` after `build` to verify the Mode A entry budget)
-- `{{PM_RUN}} upgrade`: Upgrade `@gerry-engine/*` packages and `gerry.lock.json`
+- `{{PM_RUN}} doctor`: Check Node.js version, COOP/COEP/CSP `_headers`, lock parity, and Wasm ABI version (run `{{PM_EXEC}} gerry doctor --bundle dist` after `build` to verify the Mode A entry budget)
+- `{{PM_RUN}} doctor:bundle`: Inspect built `dist/` Mode A eager bundle budget (`<= 160 KiB`) and headers
+- `{{PM_RUN}} upgrade`: Upgrade `@gerry-engine/*` packages and `gerry.lock.json` (`--migrate-abi` for ABI major bumps)
 
 ## Look-Dev, Procedural PBR, VFX & Live Inspector
 

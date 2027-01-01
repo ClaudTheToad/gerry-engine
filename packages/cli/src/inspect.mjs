@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EXIT_ERROR, EXIT_OK } from './constants.mjs';
+import { assertNoPrototypePollution } from './fs-utils.mjs';
 import { printCliJsonEnvelope } from './json-envelope.mjs';
 import {
   getCliResourceCandidates,
@@ -491,7 +492,9 @@ function resolveFileOrBundleRef(rawRef, sceneDir, rootDir, bundleReader) {
     readSidecar: () => {
       if (!isPathWithinRoot(sidecarPath, rootDir) || !existsSync(sidecarPath)) return null;
       try {
-        return JSON.parse(readFileSync(sidecarPath, 'utf8'));
+        const parsed = JSON.parse(readFileSync(sidecarPath, 'utf8'));
+        assertNoPrototypePollution(parsed, sidecarPath);
+        return parsed;
       } catch {
         return null;
       }
@@ -686,9 +689,12 @@ function resolveSceneGcolRef(scene, rawRef) {
   for (let i = 0; i < entities.length; i++) {
     const rawEnt = entities[i];
     if (!isPlainObject(rawEnt) || typeof rawEnt.id !== 'string') continue;
-    const prefab = typeof rawEnt.prefab === 'string' && isPlainObject(prefabs[rawEnt.prefab])
-      ? prefabs[rawEnt.prefab]
-      : {};
+    const prefab =
+      typeof rawEnt.prefab === 'string' &&
+      Object.hasOwn(prefabs, rawEnt.prefab) &&
+      isPlainObject(prefabs[rawEnt.prefab])
+        ? prefabs[rawEnt.prefab]
+        : {};
     const merged = { ...prefab, ...rawEnt };
 
     const parentWorld = typeof rawEnt.parent === 'string' ? entityWorldMap.get(rawEnt.parent) : null;
@@ -728,7 +734,10 @@ function resolveSceneGcolRef(scene, rawRef) {
 
     // Compute world AABB for entity if shape dims / mesh bounds are known
     let entHalfExt = null;
-    const shapeSpec = typeof merged.shape === 'string' ? shapesDef[merged.shape] : null;
+    const shapeSpec =
+      typeof merged.shape === 'string' && Object.hasOwn(shapesDef, merged.shape)
+        ? shapesDef[merged.shape]
+        : null;
     if (isPlainObject(shapeSpec) && Array.isArray(shapeSpec.dims) && shapeSpec.dims.length >= 2) {
       const dx = Number(shapeSpec.dims[0]) || 0;
       const dy = Number(shapeSpec.dims[1]) || 0;
@@ -1122,6 +1131,7 @@ export async function inspectAssetOrScene(targetPathRaw, options = {}) {
     let parsedVat;
     try {
       parsedVat = JSON.parse(rawBytes.toString('utf8'));
+      assertNoPrototypePollution(parsedVat, absTarget);
     } catch (err) {
       throw new Error(
         `Failed to parse VAT JSON '${absTarget}': ${err instanceof Error ? err.message : String(err)}`,
@@ -1218,6 +1228,7 @@ export async function inspectAssetOrScene(targetPathRaw, options = {}) {
     if (isPathWithinRoot(sidecarPath, rootDir) && existsSync(sidecarPath)) {
       try {
         sidecar = JSON.parse(readFileSync(sidecarPath, 'utf8'));
+        assertNoPrototypePollution(sidecar, sidecarPath);
       } catch {
         // ignore broken optional sidecar
       }
@@ -1288,6 +1299,7 @@ export async function inspectAssetOrScene(targetPathRaw, options = {}) {
     let parsedScene;
     try {
       parsedScene = JSON.parse(rawBytes.toString('utf8'));
+      assertNoPrototypePollution(parsedScene, absTarget);
     } catch (err) {
       throw new Error(
         `Failed to parse scene JSON '${absTarget}': ${err instanceof Error ? err.message : String(err)}`,

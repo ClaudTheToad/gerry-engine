@@ -2,6 +2,12 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  generateBugReport,
+  redactBugReportData,
+  runBugReportCommand,
+  validateBugReport,
+} from './bugreport.mjs';
 import { EXIT_ERROR, EXIT_INTEGRITY_MISMATCH, EXIT_OFFLINE, EXIT_OK } from './constants.mjs';
 import {
   buildCookerArgs,
@@ -104,6 +110,7 @@ export {
   ensureWasm,
   extractStaticModuleSpecifiers,
   fetchWasm,
+  generateBugReport,
   getWasmStatus,
   inspectAssetOrScene,
   inspectDistBundle,
@@ -120,6 +127,7 @@ export {
   printCliJsonEnvelope,
   queryDeepTheoryBridge,
   querySchemaPointer,
+  redactBugReportData,
   resolveAssetCookerPath,
   resolveExpectedAbiForRole,
   resolveHeadlessGameplayModule,
@@ -127,6 +135,7 @@ export {
   resolveSafeArtifactName,
   resolveSafeArtifactPath,
   resolveWasmCacheDir,
+  runBugReportCommand,
   runCookCommand,
   runCookProgrammatic,
   runDocCommand,
@@ -142,6 +151,7 @@ export {
   toPosixPath,
   upgradeProject,
   validateAgainstSchema,
+  validateBugReport,
   validateDownloadUrl,
   validateLockFile,
   validateSceneDocument,
@@ -168,8 +178,9 @@ Usage:
   gerry scene patch <scene.gscene.json> (--op <json> | --ops <json> | --ops-file <path>) [--root <dir>] [--dry-run] [--strict] [--timing] [--json]
   gerry trace diff <traceA.json> <traceB.json> [--root <dir>] [--assert-identical] [--strict] [--timing] [--json]
   gerry visual|live|mcp [args]     Optional @gerry-engine/mcp dispatchers (lazy-loaded if installed)
-  gerry upgrade [--to <X.Y.Z>]     Upgrade @gerry-engine/* pins and gerry.lock.json in lockstep
+  gerry upgrade [--to <X.Y.Z>] [--migrate-abi] [--dry-run]  Upgrade @gerry-engine/* pins and gerry.lock.json in lockstep
   gerry doctor [--url <http://...>] [--bundle <distDir>] [--max-entry-bytes <N>] [--timing] [--json]
+  gerry bugreport [--out <path>] [--bundle <distDir>] [--trace <trace.json>] [--timing] [--json]
 
 Options:
   --lock <path>           Path to gerry.lock.json
@@ -179,6 +190,8 @@ Options:
   --max-entry-bytes <N>   Override Mode A eager startup JS byte budget (default 163840) for 'doctor --bundle'
   --attestation           Require Sigstore provenance verification via gh attestation verify
   --allow-unattested      Skip mandatory attestation in strict/CI mode
+  --allow-custom-repo     Allow custom Wasm release repo URLs in gerry.lock.json (disabled by default)
+  --migrate-abi           Confirm crossing an ABI major version boundary in 'gerry upgrade'
   --offline               Forbid network requests (equivalent to GERRY_OFFLINE=1)
   --strict                Enforce strict verification / promote scene & spatial warnings to errors
   --to <X.Y.Z>            Target version for 'gerry upgrade'
@@ -211,6 +224,8 @@ export function parseCliArgs(argv) {
     manifestPath: undefined,
     attestation: false,
     allowUnattested: false,
+    allowCustomRepo: false,
+    migrateAbi: false,
     offline: false,
     strict: false,
     force: false,
@@ -240,6 +255,14 @@ export function parseCliArgs(argv) {
     }
     if (raw === '--allow-unattested') {
       opts.allowUnattested = true;
+      continue;
+    }
+    if (raw === '--allow-custom-repo') {
+      opts.allowCustomRepo = true;
+      continue;
+    }
+    if (raw === '--migrate-abi') {
+      opts.migrateAbi = true;
       continue;
     }
     if (raw === '--offline') {
@@ -1029,6 +1052,20 @@ export async function runCli(argv, deps = {}) {
       return exitCode;
     }
   }
+  if (topCmd === 'bugreport') {
+    try {
+      return await runBugReportCommand(argv.slice(startIdx + 1), deps);
+    } catch (err) {
+      const exitCode =
+        err && typeof err === 'object' && 'exitCode' in err && typeof err.exitCode === 'number'
+          ? err.exitCode
+          : EXIT_ERROR;
+      if (!argv.includes('--json')) {
+        console.error(`[gerry] ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return exitCode;
+    }
+  }
   if (topCmd === 'visual' || topCmd === 'live' || topCmd === 'mcp') {
     try {
       return await runOptionalMcpSubcommand(topCmd, argv.slice(startIdx + 1), deps);
@@ -1103,6 +1140,7 @@ export async function runCli(argv, deps = {}) {
     bundlePath: opts.bundlePath,
     attestation: opts.attestation,
     allowUnattested: opts.allowUnattested,
+    allowCustomRepo: opts.allowCustomRepo,
     offline: opts.offline,
     strict: opts.strict,
     force: opts.force,
@@ -1192,13 +1230,15 @@ export async function runCli(argv, deps = {}) {
         manifestPath: opts.manifestPath,
         noFetch: opts.noFetch,
         dryRun: opts.dryRun,
+        migrateAbi: opts.migrateAbi,
+        json: opts.json,
       });
       if (opts.json) {
         printCliJsonEnvelope({
           command: 'upgrade',
           ok: true,
           summary: res,
-          diagnostics: [],
+          diagnostics: Array.isArray(res.diagnostics) ? res.diagnostics : [],
           timing: opts.timing,
           durationMs: performance.now() - startedAt,
           baseDir: res.lockPath ? dirname(resolve(res.lockPath)) : envelopeBaseDir,
@@ -1218,10 +1258,11 @@ export async function runCli(argv, deps = {}) {
         const diags = res.checks
           .filter((c) => c.status !== 'pass')
           .map((c) => ({
-            code: `GE_DOCTOR_${c.name.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`,
+            code: c.code ?? `GE_DOCTOR_${c.name.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`,
             severity: c.status === 'fail' ? 'error' : 'warn',
             path: '/',
             message: c.detail,
+            ...(c.hint ? { hint: c.hint } : {}),
           }));
         printCliJsonEnvelope({
           command: 'doctor',
@@ -1295,10 +1336,16 @@ export async function runCli(argv, deps = {}) {
         summary: null,
         diagnostics: [
           {
-            code: 'GE_CLI_ERROR',
+            code:
+              err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
+                ? err.code
+                : 'GE_CLI_ERROR',
             severity: 'error',
             path: '/',
             message: err instanceof Error ? err.message : String(err),
+            ...(err && typeof err === 'object' && 'hint' in err && typeof err.hint === 'string'
+              ? { hint: err.hint }
+              : {}),
           },
         ],
         timing: opts.timing,

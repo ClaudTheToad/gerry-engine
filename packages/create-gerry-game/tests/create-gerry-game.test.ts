@@ -156,14 +156,33 @@ describe('create-gerry-game', () => {
       expect(content, `Unresolved placeholder in '${rel}'`).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
     }
 
-    // Verify package.json has exact engine pins and zero postinstall
+    // Verify package.json has template starter version 0.1.0, exact engine pins, Wave 3 scripts, and zero postinstall
     const pkg = JSON.parse(readFileSync(join(result.targetDir, 'package.json'), 'utf8'));
     expect(pkg.name).toBe('neon-arena-2026');
+    expect(pkg.version).toBe('0.1.0');
     expect(pkg.dependencies['@gerry-engine/gameplay']).toBe('0.2.0');
     expect(pkg.devDependencies['@gerry-engine/vite-plugin']).toBe('0.2.0');
     expect(pkg.devDependencies['@gerry-engine/cli']).toBe('0.2.0');
     expect(pkg.scripts.postinstall).toBeUndefined();
     expect(pkg.scripts.predev).toBe('gerry wasm ensure');
+    expect(pkg.scripts['cook:scene']).toBe('gerry cook scene assets/level.gscene.json --bundle');
+    expect(pkg.scripts.inspect).toBe('gerry inspect assets/level.gscene.json --strict');
+    expect(pkg.scripts.sim).toContain('gerry sim src/game.ts');
+    expect(pkg.scripts['doctor:bundle']).toBe('gerry doctor --bundle dist');
+
+    const headersText = readFileSync(join(result.targetDir, 'public/_headers'), 'utf8');
+    expect(headersText).not.toContain('! Content-Security-Policy');
+    expect(headersText).toContain('/scenes/*');
+    expect(headersText).toContain('/assets/basis-transcoder.worker*');
+
+    const ciYaml = readFileSync(join(result.targetDir, '.github/workflows/ci.yml'), 'utf8');
+    expect(ciYaml).toContain('GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}');
+    expect(ciYaml).toContain('doctor:bundle');
+
+    const smokeTs = readFileSync(join(result.targetDir, 'e2e/smoke.spec.ts'), 'utf8');
+    expect(smokeTs).toContain('crossOriginIsolated');
+    expect(smokeTs).toContain("toBe('worker-sab')");
+    expect(smokeTs).toContain('securitypolicyviolation');
 
     // Verify generated gerry.lock.json matches manifest and filters to 3d Wasm entries
     const lock = JSON.parse(readFileSync(join(result.targetDir, 'gerry.lock.json'), 'utf8'));

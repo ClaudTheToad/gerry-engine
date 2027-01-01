@@ -1,6 +1,6 @@
 {
   "domainCounts": {
-    "cli": 168,
+    "cli": 176,
     "environment": 2,
     "gameplay": 12,
     "preflight-eval": 71,
@@ -15,8 +15,59 @@
     "runtime-wasm",
     "spatial-oracle"
   ],
-  "nodeCount": 269,
+  "nodeCount": 277,
   "nodes": [
+    {
+      "canonicalCause": "${transitionSummary} Explicit confirmation via --migrate-abi is required. / ABI major version mismatch between project gerry.lock.json/Wasm and Gerry Engine ABI v${EXPECTED_ABI_VERSION_MAJOR} (expected ${formatAbiVersionHex(EXPECTED_ABI_VERSION)}).",
+      "code": "GE_ABI_MAJOR_MISMATCH",
+      "domain": "cli",
+      "fixRecipe": [
+        "Re-run with `gerry upgrade --migrate-abi` after reviewing the ABI v4 migration checklist (`gerry upgrade --dry-run --json`), then re-cook any .gscnb bundles. / Run `gerry upgrade --migrate-abi` to migrate gerry.lock.json and scan for v3->v4 changes, then run `gerry wasm ensure` (or `gerry wasm fetch --force`). / Run `gerry upgrade --migrate-abi` to migrate lockfile & scene bundles across major ABI versions, or run `gerry wasm ensure` to fetch matching Wasm binaries."
+      ],
+      "invariantViolated": "GE_ABI_MAJOR_MISMATCH constraint must hold without diagnostic errors.",
+      "minimalRepro": "gerry cook scene scene.gscene.json --strict --json",
+      "phase": "cli",
+      "relatedCodes": [],
+      "schema": "gerry.error-node/1",
+      "schemaPointers": [],
+      "severity": "error/error|warn",
+      "source": "packages/cli/src/doctor.mjs, packages/cli/src/truth-index.mjs, packages/cli/src/upgrade.mjs",
+      "verifyCmd": "gerry cook scene scene.gscene.json --strict --json"
+    },
+    {
+      "canonicalCause": "err.message (or String(err))",
+      "code": "GE_BUGREPORT_ERROR",
+      "domain": "cli",
+      "fixRecipe": [
+        "Inspect diagnostic path and message, fix input, and rerun with --strict --json."
+      ],
+      "invariantViolated": "GE_BUGREPORT_ERROR constraint must hold without diagnostic errors.",
+      "minimalRepro": "gerry cook scene scene.gscene.json --strict --json",
+      "phase": "cli",
+      "relatedCodes": [],
+      "schema": "gerry.error-node/1",
+      "schemaPointers": [],
+      "severity": "error",
+      "source": "packages/cli/src/bugreport.mjs",
+      "verifyCmd": "gerry cook scene scene.gscene.json --strict --json"
+    },
+    {
+      "canonicalCause": "gerry.bugreport/1 requires redacted === true.",
+      "code": "GE_BUGREPORT_UNREDACTED",
+      "domain": "cli",
+      "fixRecipe": [
+        "Generate bug reports via `gerry bugreport` or redact all user paths and credentials before sharing."
+      ],
+      "invariantViolated": "GE_BUGREPORT_UNREDACTED constraint must hold without diagnostic errors.",
+      "minimalRepro": "gerry cook scene scene.gscene.json --strict --json",
+      "phase": "cli",
+      "relatedCodes": [],
+      "schema": "gerry.error-node/1",
+      "schemaPointers": [],
+      "severity": "error",
+      "source": "packages/cli/src/bugreport.mjs",
+      "verifyCmd": "gerry cook scene scene.gscene.json --strict --json"
+    },
     {
       "canonicalCause": "Unknown CLI flag or missing/dash-prefixed option value passed to `gerry`.",
       "code": "GE_CLI_ARGS",
@@ -282,6 +333,23 @@
       "severity": "warn",
       "source": "tools/asset-cooker/cli.mjs",
       "verifyCmd": "node tools/asset-cooker/cli.mjs --self-test"
+    },
+    {
+      "canonicalCause": "gerry doctor check 'abi-package' failed or warned.",
+      "code": "GE_DOCTOR_ABI_PACKAGE",
+      "domain": "cli",
+      "fixRecipe": [
+        "Resolve failed check reported by `gerry doctor --json`."
+      ],
+      "invariantViolated": "gerry doctor check 'abi-package' must pass.",
+      "minimalRepro": "gerry doctor --bundle dist --json // check 'abi-package' failing",
+      "phase": "doctor",
+      "relatedCodes": [],
+      "schema": "gerry.error-node/1",
+      "schemaPointers": [],
+      "severity": "error",
+      "source": "packages/cli/src/doctor.mjs",
+      "verifyCmd": "gerry doctor --json"
     },
     {
       "canonicalCause": "Host Node/V8 runtime rejected `relaxed-simd` opcodes during `WebAssembly.Module` compilation for 2D sim.",
@@ -5032,6 +5100,40 @@
       "verifyCmd": "gerry sim src/game.ts --audio-dsp --ticks 60 --json"
     },
     {
+      "canonicalCause": "Bug report recorded with abi.deterministicWasm=${bugReportBundle.abi.deterministicWasm}, whereas current Wasm runtime has deterministicWasm=${currentWasmDeterministic}.",
+      "code": "GE_SIM_BUGREPORT_DETERMINISTIC_MISMATCH",
+      "domain": "cli",
+      "fixRecipe": [
+        "Pass --assert-determinism (or use matching Wasm build) if comparing float/SIMD state hashes."
+      ],
+      "invariantViolated": "GE_SIM_BUGREPORT_DETERMINISTIC_MISMATCH constraint must hold without diagnostic errors.",
+      "minimalRepro": "gerry sim src/game.ts --strict --json",
+      "phase": "sim",
+      "relatedCodes": [],
+      "schema": "gerry.error-node/1",
+      "schemaPointers": [],
+      "severity": "warn",
+      "source": "packages/cli/src/sim.mjs",
+      "verifyCmd": "gerry sim src/game.ts --ticks 60 --strict --json"
+    },
+    {
+      "canonicalCause": "Bug report bundle '${traceAbs}' does not contain a 'trace' payload to replay.",
+      "code": "GE_SIM_BUGREPORT_NO_TRACE",
+      "domain": "cli",
+      "fixRecipe": [
+        "Record or attach a gerry.trace/1 trace when creating the bug report (`gerry bugreport --trace <trace.json>`)."
+      ],
+      "invariantViolated": "GE_SIM_BUGREPORT_NO_TRACE constraint must hold without diagnostic errors.",
+      "minimalRepro": "gerry sim src/game.ts --strict --json",
+      "phase": "sim",
+      "relatedCodes": [],
+      "schema": "gerry.error-node/1",
+      "schemaPointers": [],
+      "severity": "error",
+      "source": "packages/cli/src/sim.mjs",
+      "verifyCmd": "gerry sim src/game.ts --ticks 60 --strict --json"
+    },
+    {
       "canonicalCause": "Simulated stateHash at a checkpoint tick differed from `trace.checkpoints[]` during `gerry sim --trace ... --assert-determinism`.",
       "code": "GE_SIM_CHECKPOINT_MISMATCH",
       "domain": "cli",
@@ -5372,6 +5474,40 @@
       "severity": "error",
       "source": "packages/cli/src/index.mjs",
       "verifyCmd": "gerry trace diff a.trace.json b.trace.json --assert-identical --json"
+    },
+    {
+      "canonicalCause": "${finding.file}: ${finding.message}",
+      "code": "GE_UPGRADE_SRC_SYMBOL",
+      "domain": "cli",
+      "fixRecipe": [
+        "Inspect diagnostic path and message, fix input, and rerun with --strict --json."
+      ],
+      "invariantViolated": "GE_UPGRADE_SRC_SYMBOL constraint must hold without diagnostic errors.",
+      "minimalRepro": "gerry cook scene scene.gscene.json --strict --json",
+      "phase": "cli",
+      "relatedCodes": [],
+      "schema": "gerry.error-node/1",
+      "schemaPointers": [],
+      "severity": "error|warn",
+      "source": "packages/cli/src/upgrade.mjs",
+      "verifyCmd": "gerry cook scene scene.gscene.json --strict --json"
+    },
+    {
+      "canonicalCause": "${bundle.file}: ${bundle.reason}",
+      "code": "GE_UPGRADE_STALE_BUNDLE",
+      "domain": "cli",
+      "fixRecipe": [
+        "Run `gerry cook scene <scene.gscene.json> --bundle` to rebuild for ABI v4."
+      ],
+      "invariantViolated": "GE_UPGRADE_STALE_BUNDLE constraint must hold without diagnostic errors.",
+      "minimalRepro": "gerry cook scene scene.gscene.json --strict --json",
+      "phase": "cli",
+      "relatedCodes": [],
+      "schema": "gerry.error-node/1",
+      "schemaPointers": [],
+      "severity": "error|warn",
+      "source": "packages/cli/src/upgrade.mjs",
+      "verifyCmd": "gerry cook scene scene.gscene.json --strict --json"
     },
     {
       "canonicalCause": "JSON.parse failed while reading a `.vat.json` manifest referenced by `assets.vatArchetypes` or an entity.",

@@ -663,6 +663,47 @@ export function diffTraces(
 export function runDocCommand(argv: readonly string[], options?: Record<string, unknown>): Promise<number>;
 export function runSceneCommand(argv: readonly string[], options?: Record<string, unknown>): Promise<number>;
 export function runTraceCommand(argv: readonly string[], options?: Record<string, unknown>): Promise<number>;
+export function runBugReportCommand(argv: readonly string[], options?: Record<string, unknown>): Promise<number>;
+export function redactBugReportData<T>(value: T, options?: { readonly projectRoot?: string; readonly cwd?: string }): T;
+export function validateBugReport(
+  report: unknown,
+  options?: { readonly cwd?: string; readonly root?: string; readonly rootDir?: string },
+): { readonly ok: boolean; readonly diagnostics: readonly CliDiagnostic[] };
+export function generateBugReport(
+  options?: {
+    readonly cwd?: string;
+    readonly root?: string;
+    readonly projectRoot?: string;
+    readonly lockPath?: string;
+    readonly cacheDir?: string;
+    readonly wasmDir?: string;
+    readonly mirror?: string;
+    readonly bundle?: string;
+    readonly url?: string;
+    readonly trace?: string;
+    readonly entry?: string;
+    readonly scene?: string;
+    readonly notes?: string;
+    readonly out?: string;
+    readonly allowUnattested?: boolean;
+    readonly allowCustomRepo?: boolean;
+    readonly offline?: boolean;
+    readonly deterministicWasm?: boolean;
+    readonly env?: Record<string, string | undefined>;
+  },
+  deps?: Record<string, unknown>,
+): Promise<{
+  readonly ok: boolean;
+  readonly outPath: string | null;
+  readonly rootDir: string;
+  readonly report: Record<string, unknown>;
+  readonly diagnostics: readonly CliDiagnostic[];
+}>;
+export function readInstalledAbiPackageVersions(projectRoot: string): Record<string, unknown>;
+export function scanProjectForAbiV4Migration(projectRoot: string): {
+  readonly srcFindings: readonly Record<string, unknown>[];
+  readonly staleBundles: readonly Record<string, unknown>[];
+};
 export function toPosixPath(inputPath: string, baseDir?: string): string;
 export function canonicalizeJson<T>(value: T): T;
 export function normalizeSummaryPaths<T>(value: T, baseDir?: string, options?: { readonly timing?: boolean }): T;
@@ -696,6 +737,8 @@ export interface ParsedCliArgs {
   readonly manifestPath: string | undefined;
   readonly attestation: boolean;
   readonly allowUnattested: boolean;
+  readonly allowCustomRepo: boolean;
+  readonly migrateAbi: boolean;
   readonly offline: boolean;
   readonly strict: boolean;
   readonly force: boolean;

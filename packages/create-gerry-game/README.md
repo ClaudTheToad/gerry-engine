@@ -23,7 +23,40 @@ npx create-gerry-game my-game --yes --pm pnpm --mode 3d
 
 ## Scaffold Contents
 
-Generates a standalone Vite 8 + TypeScript + Playwright project with COOP/COEP + strict CSP `public/_headers`, `gerry.lock.json`, lazy Mode A `createGame()` + `hostGameWorker()` (`src/main.ts`, `src/game.worker.ts`, `src/game.ts` with procedural PBR + Look-Dev), `assets/level.gscene.json`, `.gscnb` binary scene bundle support, `AGENTS.md`, and CI checks (`gerry wasm verify`, `gerry doctor --bundle dist`).
+Generates a standalone Vite 8 + TypeScript + Playwright project with COOP/COEP + strict multi-host CSP `public/_headers` (Cloudflare Pages & Netlify compatible), `gerry.lock.json`, lazy Mode A `createGame()` + `hostGameWorker()` (`src/main.ts`, `src/game.worker.ts`, `src/game.ts` with procedural PBR + Look-Dev), `assets/level.gscene.json`, `.gscnb` binary scene bundle scripts (`cook:scene`, `inspect`, `sim`, `doctor:bundle`), `AGENTS.md`, and CI checks (`gerry wasm verify`, `gerry doctor --bundle dist`).
+
+## Multi-Host Deployment Presets (Mode A)
+
+See [`docs/DEPLOYMENT.md`](../../docs/DEPLOYMENT.md) for full Nginx, Caddy, Cloudflare Pages, Netlify, and Vercel configs:
+
+- **`netlify.toml`**:
+  ```toml
+  [[headers]]
+    for = "/*"
+    [headers.values]
+      Cross-Origin-Opener-Policy = "same-origin"
+      Cross-Origin-Embedder-Policy = "require-corp"
+      Cross-Origin-Resource-Policy = "same-origin"
+  [[headers]]
+    for = "/"
+    [headers.values]
+      Content-Security-Policy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self';"
+  ```
+- **`vercel.json`**:
+  ```json
+  {
+    "headers": [
+      {
+        "source": "/(.*)",
+        "headers": [
+          { "key": "Cross-Origin-Opener-Policy", "value": "same-origin" },
+          { "key": "Cross-Origin-Embedder-Policy", "value": "require-corp" },
+          { "key": "Cross-Origin-Resource-Policy", "value": "same-origin" }
+        ]
+      }
+    ]
+  }
+  ```
 
 ## License
 
