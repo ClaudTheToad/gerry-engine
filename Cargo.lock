@@ -245,21 +245,21 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "gerry-abi"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "bytemuck",
 ]
 
 [[package]]
 name = "gerry-audio-dsp"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "gerry-abi",
 ]
 
 [[package]]
 name = "gerry-engine"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "gerry-abi",
  "gerry-audio-dsp",
@@ -269,11 +269,11 @@ dependencies = [
 
 [[package]]
 name = "gerry-polish"
-version = "0.6.5"
+version = "0.6.6"
 
 [[package]]
 name = "gerry-sim"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "criterion",
  "gerry-abi",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "gerry-abi",
 ]

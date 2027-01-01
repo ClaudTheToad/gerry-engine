@@ -193,20 +193,20 @@ function makeMockFoundryHandle(inspectorOpenSpy?: ReturnType<typeof vi.fn>): {
   return { handle, pressedActions, calls };
 }
 
-describe('Sandbox Homepage & Studio UI (v0.6.5)', () => {
+describe('Sandbox Homepage & Studio UI (v0.6.6)', () => {
   beforeEach(() => {
     document.body.innerHTML = '';
     window.history.replaceState({}, '', '/');
   });
 
-  it('ships v0.6.5 index.html, manifest.webmanifest & strict-CSP zero-backdrop-filter styles.css', () => {
+  it('ships v0.6.6 index.html, manifest.webmanifest & strict-CSP zero-backdrop-filter styles.css', () => {
     const html = readFileSync(resolve(SANDBOX_ROOT, 'index.html'), 'utf8');
     const manifest = JSON.parse(
       readFileSync(resolve(SANDBOX_ROOT, 'public/manifest.webmanifest'), 'utf8'),
     ) as { name?: string; short_name?: string; theme_color?: string; description?: string };
     const css = readFileSync(resolve(SANDBOX_ROOT, 'src/styles.css'), 'utf8');
 
-    expect(html).toContain('Gerry Engine v0.6.5');
+    expect(html).toContain('Gerry Engine v0.6.6');
     expect(html).toContain('id="engine-canvas"');
     expect(html).toContain('id="ui-layer"');
     expect(html).toContain('id="ge-boot-curtain"');
@@ -219,8 +219,8 @@ describe('Sandbox Homepage & Studio UI (v0.6.5)', () => {
 
     expect(manifest.short_name).toBe('Gerry Engine');
     expect(manifest.theme_color).toBe('#090D16');
-    expect(manifest.name).toContain('v0.6.5');
-    expect(manifest.description).toContain('v0.6.5');
+    expect(manifest.name).toContain('v0.6.6');
+    expect(manifest.description).toContain('v0.6.6');
 
     const cssRulesOnly = css.replace(/\/\*[\s\S]*?\*\//g, '');
     expect(cssRulesOnly).not.toMatch(/backdrop-filter/i);

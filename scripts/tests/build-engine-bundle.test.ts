@@ -443,13 +443,13 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
 
     expect(res1.ok).toBe(true);
     expect(res1.archives.map((a) => a.name).sort()).toEqual([
-      'gerry-engine-plugin-v0.6.5.tar.gz',
-      'gerry-engine-plugin-v0.6.5.zip',
-      'gerry-engine-wasm-v0.6.5.tar.gz',
-      'gerry-engine-wasm-v0.6.5.zip',
+      'gerry-engine-plugin-v0.6.6.tar.gz',
+      'gerry-engine-plugin-v0.6.6.zip',
+      'gerry-engine-wasm-v0.6.6.tar.gz',
+      'gerry-engine-wasm-v0.6.6.zip',
     ]);
     expect(res1.archives.map((a) => a.sha256)).toEqual(res2.archives.map((a) => a.sha256));
-    expect(existsSync(join(outDir1, 'gerry-engine-showcase-web-v0.6.5.zip'))).toBe(false);
+    expect(existsSync(join(outDir1, 'gerry-engine-showcase-web-v0.6.6.zip'))).toBe(false);
 
     const checkProc = spawnSync(
       process.execPath,
@@ -459,20 +459,20 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
     expect(checkProc.status).toBe(0);
     expect(JSON.parse(checkProc.stdout).ok).toBe(true);
 
-    const wasmEntries = listArchivePaths(join(outDir1, 'gerry-engine-wasm-v0.6.5.zip'));
+    const wasmEntries = listArchivePaths(join(outDir1, 'gerry-engine-wasm-v0.6.6.zip'));
     expect(wasmEntries).toContain('gerry_sim_simd128.wasm');
     expect(wasmEntries).toContain('release-manifest.json');
     expect(wasmEntries).toContain('LICENSE');
     expect(wasmEntries).toContain('SHA256SUMS.txt');
 
-    const pluginEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.5.zip'));
+    const pluginEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.6.zip'));
     expect(pluginEntries).toContain('plugin.json');
     expect(pluginEntries).toContain('bin/gerry-mcp.bundle.mjs');
     expect(pluginEntries).toContain('node_modules/meshoptimizer/package.json');
     expect(pluginEntries).toContain('LICENSE');
     expect(pluginEntries).toContain('THIRD_PARTY_NOTICES.md');
 
-    const pluginTgzEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.5.tar.gz'));
+    const pluginTgzEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.6.tar.gz'));
     expect(pluginTgzEntries).toEqual(pluginEntries);
   }, 120_000);
 });
@@ -625,7 +625,7 @@ describe('scripts/sdk-bootstrap create-game.mjs & setup-offline.mjs', () => {
     const root = mkdtempSync(join(tmpdir(), 'gerry-bundle-lock-dyn-'));
     tempDirs.push(root);
 
-    const reqPkgs = [
+    const reqPkgs: ReadonlyArray<readonly [string, string]> = [
       ['three', '0.199.0'],
       ['meshoptimizer', '1.3.0'],
       ['meshoptimizer', '1.1.1'],

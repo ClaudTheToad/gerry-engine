@@ -1,6 +1,6 @@
 # `gerry-audio-dsp`
 
-`#![no_std]` zero-glue 3D spatial & psychoacoustic audio DSP engine (`v0.6.5`) for WebAssembly `AudioWorkletProcessor` and native Rust targets (via `AudioDsp` or the raw C-ABI).
+`#![no_std]` zero-glue 3D spatial & psychoacoustic audio DSP engine (`v0.6.6`) for WebAssembly `AudioWorkletProcessor` and native Rust targets (via `AudioDsp` or the raw C-ABI).
 
 ## Features
 

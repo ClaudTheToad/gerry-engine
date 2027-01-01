@@ -135,7 +135,7 @@ describe('plugins/gerry-engine manifest, rules, skills, agents & static check', 
     }
     expect(manifest.name).toBe('gerry-engine');
     expect(manifest.displayName).toBe('Gerry Engine');
-    expect(manifest.version).toBe('0.6.5');
+    expect(manifest.version).toBe('0.6.6');
     expect(manifest.logo).toBe('assets/logo.svg');
     expect(manifest.suggestedPrompts).toHaveLength(3);
 
@@ -232,11 +232,12 @@ describe('plugins/gerry-engine hooks.json & lifecycle hooks', () => {
       join(missingWasmDir, 'gerry.lock.json'),
       JSON.stringify({
         schemaVersion: 1,
-        engine: '0.4.0',
-        tag: 'v0.4.0',
+        engine: '0.6.6',
+        tag: 'v0.6.6',
         repo: 'ClaudTheToad/gerry-engine',
         signerWorkflow: 'ClaudTheToad/gerry-engine/.github/workflows/release.yml',
-        abiVersion: '0x00030000',
+        abiVersion: '0x00040000',
+        dspAbiVersion: '0x00040000',
         files: [
           {
             role: 'sim-simd128',

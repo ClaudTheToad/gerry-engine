@@ -85,7 +85,7 @@ describe('Wave 2 security hardening: MCP artifact, preflight, and status boundar
     writeFileSync(join(fakeMonorepo, 'pnpm-workspace.yaml'), "packages:\n  - 'packages/*'\n", 'utf8');
     writeFileSync(
       join(fakeMonorepo, 'packages/cli/package.json'),
-      JSON.stringify({ name: '@gerry-engine/cli', version: '0.6.5' }),
+      JSON.stringify({ name: '@gerry-engine/cli', version: '0.6.6' }),
       'utf8',
     );
     writeFileSync(join(fakeMonorepo, 'packages/demo/src/a.ts'), 'export const x = 1;\n', 'utf8');

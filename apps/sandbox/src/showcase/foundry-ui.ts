@@ -245,7 +245,7 @@ function createKeyHintsRow(doc: Document, hints: readonly KeyHintSpec[]): HTMLDi
 }
 
 /**
- * Attaches the non-blocking, zero-reflow Gerry Engine v0.6.5 Studio Welcome & Quick-Action card
+ * Attaches the non-blocking, zero-reflow Gerry Engine v0.6.6 Studio Welcome & Quick-Action card
  * cleanly clear of Top-Left telemetry, Top-Right HUD, Center SoundRadar/VFX, and TouchControls.
  */
 export function attachShowcaseWelcomeCard(
@@ -263,7 +263,7 @@ export function attachShowcaseWelcomeCard(
   card.className = hideDomHud
     ? 'ge-welcome-card ge-welcome-card--hud-hidden'
     : 'ge-welcome-card';
-  card.setAttribute('aria-label', 'Gerry Engine v0.6.5 Studio Welcome');
+  card.setAttribute('aria-label', 'Gerry Engine v0.6.6 Studio Welcome');
   card.setAttribute('data-scene-mode', mode);
   card.setAttribute('data-tour', is3d && initialTour ? 'true' : 'false');
   card.setAttribute('data-mobile', isMobileUi ? 'true' : 'false');
@@ -285,13 +285,13 @@ export function attachShowcaseWelcomeCard(
   pillBtn.className = 'ge-welcome-pill';
   pillBtn.setAttribute('aria-controls', 'ge-welcome-body');
   pillBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-  pillBtn.title = 'Open Gerry Engine v0.6.5 Studio Guide & Quick Actions [G]';
+  pillBtn.title = 'Open Gerry Engine v0.6.6 Studio Guide & Quick Actions [G]';
 
   const pillDot = doc.createElement('span');
   pillDot.className = 'ge-welcome-pill-dot';
   pillDot.setAttribute('aria-hidden', 'true');
   const pillLabel = doc.createElement('span');
-  pillLabel.textContent = 'v0.6.5 Studio Guide';
+  pillLabel.textContent = 'v0.6.6 Studio Guide';
   const pillCaret = doc.createElement('span');
   pillCaret.className = 'ge-welcome-pill-caret';
   pillCaret.setAttribute('aria-hidden', 'true');
@@ -313,7 +313,7 @@ export function attachShowcaseWelcomeCard(
 
   const brandBadge = doc.createElement('span');
   brandBadge.className = 'ge-welcome-tag ge-welcome-tag--cyan';
-  brandBadge.textContent = 'GERRY ENGINE v0.6.5';
+  brandBadge.textContent = 'GERRY ENGINE v0.6.6';
 
   const runtimeBadge = doc.createElement('span');
   runtimeBadge.className = 'ge-welcome-tag';

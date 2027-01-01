@@ -202,7 +202,13 @@ describe('@gerry-engine/runtime v0.6.6 ABI v4, Robustness & BugReport v1', () =>
     });
     const initSpy = vi.spyOn(core.renderer, 'init').mockResolvedValue('webgl2');
     vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 0,
+      frameEpoch: 0,
+      simTick: 0,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 0,
       activeBucketCount: 0,
@@ -212,6 +218,14 @@ describe('@gerry-engine/runtime v0.6.6 ABI v4, Robustness & BugReport v1', () =>
       cameraPosition: [0, 5, 10],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
     vi.spyOn(core.renderer, 'dispose').mockResolvedValue(undefined);
     await core.init();

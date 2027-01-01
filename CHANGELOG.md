@@ -5,6 +5,16 @@ All notable changes to **Gerry Engine** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.6] - 2027-01-01
+
+### Added
+- **ABI v4 (`0x0004_0000`) & 5 Engine Optimization Pillars (`crates/gerry-abi`, `crates/gerry-sim`, `crates/gerry-audio-dsp`, `crates/gerry-engine`, `@gerry-engine/abi`)**: Upgraded `GERRY_ABI_VERSION` and `DSP_ABI_VERSION` to `0x0004_0000` with 64-bit layout hash (`GERRY_ABI_LAYOUT_HASH`) validation on `WorldConfig`, `SimDiagnosticsSnapshot` telemetry, `16-byte` compact `RenderFrameHeader` + `RenderEntityMeta` / `AnimWorld` SoA synchronization, `AudioSpscRingBuffer` v4 (`128 B` cache-line isolation), and zero-copy AoSoA/SIMD optimizations across physics queries, acoustics, flow-field navigation, and AI steering.
+- **Deterministic Wasm Replay & `gerry.bugreport/1` Diagnostic Bundles (`@gerry-engine/runtime/bugreport`, `@gerry-engine/cli`, `@gerry-engine/ui-layer`)**: Added browser `buildBugReportV1()` & fatal `error-banner` / `EngineUiOverlay` `Export Bug Bundle` flow with automatic secret/PII/path redaction, Wasm SHA-256 capture, CSP violation & GPU device-lost telemetry, unified `gerry-bugreport.v1.schema.json` Draft 2020-12 contract, and 1-command `gerry sim --trace <bug-bundle.json>` deterministic replay with build-capability warnings (`GE_SIM_BUGREPORT_DETERMINISTIC_MISMATCH`).
+- **Bootstrap, Mode A & Headless SDK Hardening (`@gerry-engine/runtime/bootstrap`, `@gerry-engine/gameplay`)**: Hardened capture-phase pointer/audio unlock on mobile touch & iOS interruption recovery, `ge_vram_canary` OOM ratchet, lazy WebHID DualSense 2-arg adaptive triggers, strict-CSP dynamic error banner loading, and 100% deterministic `gerry.trace/1` headless replay (`createHeadlessGame` / `exportTrace`).
+
+### Changed
+- **Lockstep `0.6.6` Release & Cross-Layer Security Parity**: Bumped workspace crates, npm packages, CLI, MCP, plugin, schemas, agent context, examples, and showcase UI to `0.6.6`; aligned browser `.gscnb` unpacking (`@gerry-engine/runtime`, `@gerry-engine/gameplay`) with `tools/asset-cooker` (`align16` safe-integer checks, `maxTotalBytes`, `maxEntryCount`, and `assertNoPrototypePollution` across loose JSON scene ingestion and `BroadcastChannel`); enforced blocking `gerry doctor --bundle` verification for both `apps/sandbox/dist` and `apps/bench-harness/dist` in release workflows.
+
 ## [0.6.5] - 2027-01-01
 
 ### Added

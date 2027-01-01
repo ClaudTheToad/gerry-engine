@@ -31,6 +31,7 @@ import {
 import {
   SceneBundleAssetResolver,
   type SceneBundleEntriesInput,
+  assertNoPrototypePollution,
   computeBundlePayloadDigest,
   hasGscnbMagic,
   isGscnbUrl,
@@ -783,6 +784,7 @@ export class GameplayScene implements SceneFacade {
           bundleDigestHex = unpacked.containerDigestHex;
         } else {
           scene = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(copiedBuf)) as GerrySceneV1;
+          assertNoPrototypePollution(scene, urlOrData);
           this.sceneBaseUrl = urlOrData;
           this.bundleResolver = null;
         }
@@ -810,11 +812,13 @@ export class GameplayScene implements SceneFacade {
             bundleDigestHex = unpacked.containerDigestHex;
           } else {
             scene = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBuf)) as GerrySceneV1;
+            assertNoPrototypePollution(scene, resolvedUrl);
             this.sceneBaseUrl = resolvedUrl;
             this.bundleResolver = null;
           }
         } else {
           scene = (await resp.json()) as GerrySceneV1;
+          assertNoPrototypePollution(scene, resolvedUrl);
           this.sceneBaseUrl = resolvedUrl;
           this.bundleResolver = null;
         }

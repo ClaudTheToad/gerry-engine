@@ -196,7 +196,7 @@ export function showRuntimeErrorBanner(
 
     const reloadBtn = mkBtn('reload-engine', 'Reload');
     const recoverBtn = mkBtn('recover-engine', 'Recover');
-    const exportBtn = mkBtn('export-bug-report', 'Export Bug Report');
+    const exportBtn = mkBtn('export-bug-report', 'Export Bug Bundle');
     const dismissBtn = mkBtn('dismiss-error', 'Dismiss');
 
     actionsEl.append(reloadBtn, dismissBtn);

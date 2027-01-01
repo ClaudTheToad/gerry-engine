@@ -18,13 +18,13 @@ Gerry Engine unifies all public npm packages, Rust crates, compiled WebAssembly 
 
 The GitHub repository slug **`ClaudTheToad/gerry-engine`** is pinned across Sigstore OIDC certificate SANs, `gh attestation verify --repo ... --signer-workflow ...`, npm provenance `repository.url`, and `gerry.lock.json`. Keep this slug consistent unless performing a coordinated transfer and re-release.
 
-## Lockstep Versioning (`0.6.5`)
+## Lockstep Versioning (`0.6.6`)
 
 During `0.x`, every Rust crate, workspace `package.json`, and `CHANGELOG.md` release heading moves in lockstep (`scripts/bump-version.mjs`):
 
 ```bash
-node scripts/bump-version.mjs 0.6.5 --date 2027-01-01
-node scripts/bump-version.mjs --check 0.6.5
+node scripts/bump-version.mjs 0.6.6 --date 2027-01-01
+node scripts/bump-version.mjs --check 0.6.6
 ```
 
 ## Automated Naming Guard (`pnpm check:names`)

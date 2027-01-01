@@ -1,10 +1,11 @@
 import type { BrowserAudioGate04Options, BrowserAudioGate04Result } from './gate-0-4-browser';
 import { AudioEngineHost } from './host-core';
 import type { AudioDspProfile } from './wasm-url';
+import workletEntryUrl from './worklet-entry.ts?worker&url';
 
 // Entry-local URL resolution keeps `./worklet-entry.js` and `./gerry_audio_dsp*.wasm` directly
 // in `dist/index.js` without pulling `worklet-url.ts`/`wasm-url.ts` into shared `./chunks/*.js`.
-export const AUDIO_WORKLET_MODULE_URL: string = new URL('./worklet-entry.ts', import.meta.url).href;
+export const AUDIO_WORKLET_MODULE_URL: string = workletEntryUrl;
 
 export function resolveDefaultAudioWasmUrl(profile: AudioDspProfile = 'full'): string {
   const file = profile === 'lite' ? 'gerry_audio_dsp.lite.wasm' : 'gerry_audio_dsp.wasm';

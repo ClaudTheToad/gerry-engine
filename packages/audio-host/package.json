@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/audio-host",
-  "version": "0.6.5",
+  "version": "0.6.6",
   "license": "MIT",
   "description": "Gerry Engine zero-GC AudioWorklet host, lock-free SAB SPSC & mobile-ready transferable pool transports, and chunked PCM bank uploader.",
   "repository": {
@@ -14,7 +14,11 @@
   },
   "type": "module",
   "sideEffects": [
+    "./src/index.ts",
+    "./src/host.ts",
     "./src/worklet-entry.ts",
+    "./dist/index.js",
+    "./dist/host.js",
     "./dist/worklet-entry.js"
   ],
   "main": "./src/index.ts",

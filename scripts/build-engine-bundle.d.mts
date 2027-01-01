@@ -54,6 +54,23 @@ export function resolvePackageInPnpmStore(
   pkgName: string,
   expectedVersion?: string | null,
 ): { dir: string; pkg: Record<string, unknown> };
+export interface PackedVendorPackageRecord {
+  readonly name: string;
+  readonly version: string;
+  readonly filename: string;
+  readonly path: string;
+  readonly data: Buffer;
+  readonly bytes: number;
+  readonly sha256: string;
+}
+export function packVendorDependencyGroups(
+  repoRoot: string,
+  options?: { readonly optionalWin32?: boolean },
+): {
+  readonly runtime: PackedVendorPackageRecord[];
+  readonly toolchain: PackedVendorPackageRecord[];
+  readonly toolchainWin32X64: PackedVendorPackageRecord[];
+};
 export function assertEntriesClean(
   entries: readonly ArchiveEntryInput[],
   label: string,

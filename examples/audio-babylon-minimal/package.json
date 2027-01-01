@@ -1,7 +1,7 @@
 {
   "name": "gerry-audio-babylon-minimal",
   "private": true,
-  "version": "0.6.5",
+  "version": "0.6.6",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -10,8 +10,8 @@
   },
   "dependencies": {
     "@babylonjs/core": ">=7.0.0",
-    "@gerry-engine/audio": "^0.6.5",
-    "@gerry-engine/audio-babylon": "^0.6.5"
+    "@gerry-engine/audio": "^0.6.6",
+    "@gerry-engine/audio-babylon": "^0.6.6"
   },
   "devDependencies": {
     "vite": "^8.4.6"

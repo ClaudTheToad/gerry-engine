@@ -2,8 +2,8 @@
  * VAT Cooker orchestrator (`--cook-vat`, `--inspect-vat`) + `gerry.vat/1` JSON + `crowd_clips.rs` emitter.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import * as zlib from 'node:zlib';
 import { fnv1a32 } from '../gcol/constants.mjs';
 import { readGlbFile } from '../gltf/read-glb.mjs';
@@ -20,6 +20,88 @@ import { encodeOctUnorm8 } from './oct.mjs';
 import { finalizeAndWriteVatMeshGlb } from './write-glb.mjs';
 
 export const VAT_TEXTURE_WIDTH = 2048;
+export const VAT_MAX_KTX2_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
+const VAT_ZSTD_WINDOW_LOG_MAX = 26;
+
+export function assertNoPrototypePollution(value, label = 'JSON') {
+  const seen = new Set();
+  const stack = [value];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    if (Array.isArray(cur)) {
+      for (const item of cur) stack.push(item);
+      continue;
+    }
+    const proto = Object.getPrototypeOf(cur);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error(`Invalid ${label}: non-plain object prototype.`);
+    }
+    for (const key of Object.getOwnPropertyNames(cur)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        throw new Error(`Invalid ${label}: forbidden prototype-pollution key '${key}'.`);
+      }
+      stack.push(cur[key]);
+    }
+  }
+}
+
+export function isPathWithinRoot(candidatePath, rootDir) {
+  if (typeof candidatePath !== 'string' || typeof rootDir !== 'string' || !rootDir.trim()) {
+    return false;
+  }
+  if (candidatePath.includes('\0') || rootDir.includes('\0')) {
+    return false;
+  }
+  const absRoot = resolve(rootDir);
+  const absCandidate = resolve(candidatePath);
+  const lexRel = relative(absRoot, absCandidate);
+  if (lexRel === '..' || lexRel.startsWith('..\\') || lexRel.startsWith('../') || isAbsolute(lexRel)) {
+    return false;
+  }
+  if (!existsSync(absRoot) || !existsSync(absCandidate)) {
+    return false;
+  }
+  const realRoot = realpathSync(absRoot);
+  const realCandidate = realpathSync(absCandidate);
+  const realRel = relative(realRoot, realCandidate);
+  return !(
+    realRel === '..' ||
+    realRel.startsWith('..\\') ||
+    realRel.startsWith('../') ||
+    isAbsolute(realRel)
+  );
+}
+
+function resolveBoundedVatSubfile(baseDir, rawRelPath, rootDir, label) {
+  if (typeof rawRelPath !== 'string' || rawRelPath.trim().length === 0) {
+    throw new Error(`Invalid VAT ${label} file path: expected non-empty string.`);
+  }
+  if (rawRelPath.includes('\0')) {
+    throw new Error(`Invalid VAT ${label} file path: NUL byte is forbidden.`);
+  }
+  const slashNorm = rawRelPath.trim().replace(/\\/g, '/');
+  if (isAbsolute(rawRelPath.trim()) || /^[a-zA-Z]:/.test(slashNorm) || slashNorm.startsWith('//')) {
+    throw new Error(`VAT ${label} path traversal outside root '${rootDir}' is forbidden: '${rawRelPath}'.`);
+  }
+  const absCandidate = resolve(baseDir, rawRelPath.trim());
+  const absRoot = resolve(rootDir);
+  const lexRel = relative(absRoot, absCandidate);
+  if (lexRel === '..' || lexRel.startsWith('..\\') || lexRel.startsWith('../') || isAbsolute(lexRel)) {
+    throw new Error(`VAT ${label} path traversal outside root '${rootDir}' is forbidden: '${rawRelPath}'.`);
+  }
+  if (!existsSync(absCandidate)) {
+    throw new Error(`Missing referenced VAT ${label} '${absCandidate}'.`);
+  }
+  if (!statSync(absCandidate).isFile()) {
+    throw new Error(`Referenced VAT ${label} is not a file: '${absCandidate}'.`);
+  }
+  if (!isPathWithinRoot(absCandidate, absRoot)) {
+    throw new Error(`VAT ${label} symlink escapes root boundary '${rootDir}': '${rawRelPath}'.`);
+  }
+  return absCandidate;
+}
 
 const BUDGET_PRESETS = Object.freeze({
   desktop: {
@@ -506,24 +588,53 @@ function parseKtx2PayloadSha256(bytes, label) {
   if (bytes.byteLength < 104) {
     throw new Error(`${label} KTX2 file too small (${bytes.byteLength} B).`);
   }
+  if (bytes.byteLength > VAT_MAX_KTX2_UNCOMPRESSED_BYTES) {
+    throw new Error(
+      `${label} KTX2 file exceeds max byte cap (${bytes.byteLength} > ${VAT_MAX_KTX2_UNCOMPRESSED_BYTES}).`,
+    );
+  }
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const vkFormat = dv.getUint32(12, true);
   const width = dv.getUint32(20, true);
   const height = dv.getUint32(24, true);
   const scheme = dv.getUint32(44, true);
-  const levelOffset = Number(dv.getBigUint64(80, true));
-  const levelLen = Number(dv.getBigUint64(88, true));
-  const uncompLen = Number(dv.getBigUint64(96, true));
+  const levelOffsetBig = dv.getBigUint64(80, true);
+  const levelLenBig = dv.getBigUint64(88, true);
+  const uncompLenBig = dv.getBigUint64(96, true);
+  const maxSafeBig = BigInt(Number.MAX_SAFE_INTEGER);
 
-  if (levelOffset + levelLen > bytes.byteLength) {
+  if (
+    levelOffsetBig < 104n ||
+    levelOffsetBig > maxSafeBig ||
+    levelLenBig > maxSafeBig ||
+    levelOffsetBig > BigInt(bytes.byteLength) ||
+    levelLenBig > BigInt(bytes.byteLength) - levelOffsetBig
+  ) {
     throw new Error(`${label} KTX2 level 0 overflows file bounds.`);
   }
+  if (uncompLenBig > BigInt(VAT_MAX_KTX2_UNCOMPRESSED_BYTES)) {
+    throw new Error(
+      `${label} KTX2 uncompressedByteLength (${uncompLenBig}) exceeds ${VAT_MAX_KTX2_UNCOMPRESSED_BYTES} B limit.`,
+    );
+  }
+
+  const levelOffset = Number(levelOffsetBig);
+  const levelLen = Number(levelLenBig);
+  const uncompLen = Number(uncompLenBig);
+
   const slice = bytes.subarray(levelOffset, levelOffset + levelLen);
   let payload;
   if (scheme === 0) {
     payload = slice;
   } else if (scheme === KTX2_SUPERCOMPRESSION_ZSTD) {
-    payload = new Uint8Array(zlib.zstdDecompressSync(slice));
+    const zstdOpts = {
+      maxOutputLength: VAT_MAX_KTX2_UNCOMPRESSED_BYTES,
+      rejectGarbageAfterEnd: true,
+    };
+    if (zlib.constants?.ZSTD_d_windowLogMax !== undefined) {
+      zstdOpts.params = { [zlib.constants.ZSTD_d_windowLogMax]: VAT_ZSTD_WINDOW_LOG_MAX };
+    }
+    payload = new Uint8Array(zlib.zstdDecompressSync(slice, zstdOpts));
   } else {
     throw new Error(`${label} KTX2 has unsupported supercompression scheme ${scheme}.`);
   }
@@ -740,18 +851,24 @@ export async function cookVat(inGlbPath, outPrefix, options = {}) {
 /**
  * Validates and summarizes a cooked `<name>.vat.json` + its referenced mesh/KTX2 files.
  */
-export async function inspectVatFile(vatJsonPath) {
-  const raw = readFileSync(vatJsonPath, 'utf8');
+export async function inspectVatFile(vatJsonPath, options = {}) {
+  const absVatPath = resolve(vatJsonPath);
+  const baseDir = dirname(absVatPath);
+  const rootDir = resolve(options.root ?? baseDir);
+  if (options.root !== undefined && !isPathWithinRoot(absVatPath, rootDir)) {
+    throw new Error(`VAT manifest '${vatJsonPath}' escapes --root boundary '${rootDir}'.`);
+  }
+  const raw = readFileSync(absVatPath, 'utf8');
   const vat = JSON.parse(raw);
+  assertNoPrototypePollution(vat, 'VAT manifest');
   if (!vat || vat.schema !== 'gerry.vat/1') {
     throw new Error(`Invalid VAT manifest schema '${vat?.schema}'; expected 'gerry.vat/1'.`);
   }
-
-  const baseDir = dirname(vatJsonPath);
-  const meshPath = resolve(baseDir, vat.mesh.file);
-  if (!existsSync(meshPath)) {
-    throw new Error(`Missing referenced VAT mesh file '${meshPath}'.`);
+  if (!vat.mesh || typeof vat.mesh !== 'object' || !vat.textures?.position) {
+    throw new Error('Invalid VAT manifest: missing mesh or textures.position metadata.');
   }
+
+  const meshPath = resolveBoundedVatSubfile(baseDir, vat.mesh.file, rootDir, 'mesh file');
   const meshGlb = await readGlbFile(meshPath);
   const prim = meshGlb.meshes?.[0]?.primitives?.[0];
   if (!prim || prim.vertexCount !== vat.mesh.vertexCount) {
@@ -767,10 +884,12 @@ export async function inspectVatFile(vatJsonPath) {
     );
   }
 
-  const posPath = resolve(baseDir, vat.textures.position.file);
-  if (!existsSync(posPath)) {
-    throw new Error(`Missing referenced VAT position KTX2 '${posPath}'.`);
-  }
+  const posPath = resolveBoundedVatSubfile(
+    baseDir,
+    vat.textures.position.file,
+    rootDir,
+    'position KTX2',
+  );
   const posInfo = parseKtx2PayloadSha256(readFileSync(posPath), 'position');
   if (posInfo.sha256 !== vat.payloadSha256.pos) {
     throw new Error(
@@ -785,15 +904,29 @@ export async function inspectVatFile(vatJsonPath) {
 
   let nrmInfo = null;
   if (vat.textures.normal) {
-    const nrmPath = resolve(baseDir, vat.textures.normal.file);
-    if (!existsSync(nrmPath)) {
-      throw new Error(`Missing referenced VAT normal KTX2 '${nrmPath}'.`);
-    }
+    const nrmPath = resolveBoundedVatSubfile(
+      baseDir,
+      vat.textures.normal.file,
+      rootDir,
+      'normal KTX2',
+    );
     nrmInfo = parseKtx2PayloadSha256(readFileSync(nrmPath), 'normal');
     if (nrmInfo.sha256 !== vat.payloadSha256.nrm) {
       throw new Error(
         `Normal KTX2 payload SHA-256 mismatch: JSON=${vat.payloadSha256.nrm}, file=${nrmInfo.sha256}.`,
       );
+    }
+  }
+
+  if (vat.lod1 && typeof vat.lod1 === 'object') {
+    if (vat.lod1.mesh?.file) {
+      resolveBoundedVatSubfile(baseDir, vat.lod1.mesh.file, rootDir, 'lod1 mesh file');
+    }
+    if (vat.lod1.textures?.position?.file) {
+      resolveBoundedVatSubfile(baseDir, vat.lod1.textures.position.file, rootDir, 'lod1 position KTX2');
+    }
+    if (vat.lod1.textures?.normal?.file) {
+      resolveBoundedVatSubfile(baseDir, vat.lod1.textures.normal.file, rootDir, 'lod1 normal KTX2');
     }
   }
 

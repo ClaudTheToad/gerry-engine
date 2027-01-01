@@ -1,4 +1,4 @@
-//! Unified Rust Facade Crate for **Gerry Engine** (`v0.6.5`, `MIT`).
+//! Unified Rust Facade Crate for **Gerry Engine** (`v0.6.6`, `MIT`).
 //!
 //! `gerry-engine` re-exports the core Gerry Engine Rust crates behind one dependency with
 //! unified feature flags and zero `#[no_mangle]` or `#[panic_handler]` collisions:

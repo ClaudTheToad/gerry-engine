@@ -316,7 +316,13 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
         .spyOn(core.renderer, 'applyPolishGovernorControls')
         .mockImplementation(() => {});
       vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+        abiVersion: 0x0004_0000,
         frameIndex: 1,
+        frameEpoch: 1,
+        simTick: 1,
+        totalEntityCount: 0,
+        frameFlags: 0,
+        entityMetaByteOffset: 0,
         interpAlpha: 0,
         visibleInstanceCount: 0,
         activeBucketCount: 0,
@@ -326,6 +332,14 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
         cameraPosition: [0, 5, 10],
         cameraFar: 1000,
         cameraQuat: [0, 0, 0, 1],
+        stateHashLo: 0,
+        stateHashHi: 0,
+        cameraFovYRad: Math.PI / 3,
+        cameraAspect: 16 / 9,
+        cameraNear: 0.1,
+        subpixelCulledCount: 0,
+        cullDurationUsQ8: 0,
+        physicsAwakeCount: 0,
       });
       vi.spyOn(core.renderer, 'dispose').mockResolvedValue(undefined);
       const setPlannerSpy = vi.spyOn(core.renderer.streamer, 'setResidencyPlanner');
@@ -467,6 +481,7 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
             advanceFrame?: (frame: number) => ReadonlyArray<unknown> | undefined;
             canStartUpload?: () => boolean;
             completeUpload?: (key: string, actualBytes?: number, ok?: boolean) => void;
+            selectEvictionVictims?: (neededBytes: number, visitor: (key: string) => boolean) => void;
           }
         | undefined;
       expect(adapter).toBeTruthy();
@@ -550,7 +565,13 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
       });
       const vfxGovSpy = vi.spyOn(coreVfx.renderer, 'applyPolishGovernorControls');
       vi.spyOn(coreVfx.renderer, 'renderFromWasm').mockReturnValue({
+        abiVersion: 0x0004_0000,
         frameIndex: 1,
+        frameEpoch: 1,
+        simTick: 1,
+        totalEntityCount: 0,
+        frameFlags: 0,
+        entityMetaByteOffset: 0,
         interpAlpha: 0,
         visibleInstanceCount: 0,
         activeBucketCount: 0,
@@ -560,6 +581,14 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
         cameraPosition: [0, 5, 10],
         cameraFar: 1000,
         cameraQuat: [0, 0, 0, 1],
+        stateHashLo: 0,
+        stateHashHi: 0,
+        cameraFovYRad: Math.PI / 3,
+        cameraAspect: 16 / 9,
+        cameraNear: 0.1,
+        subpixelCulledCount: 0,
+        cullDurationUsQ8: 0,
+        physicsAwakeCount: 0,
       });
       vi.spyOn(coreVfx.renderer, 'dispose').mockResolvedValue(undefined);
 
@@ -609,7 +638,13 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
         .mockResolvedValue(undefined);
       const tierNullSpy = vi.spyOn(coreOff.renderer, 'setPolishBucketLodTiers');
       vi.spyOn(coreOff.renderer, 'renderFromWasm').mockReturnValue({
+        abiVersion: 0x0004_0000,
         frameIndex: 1,
+        frameEpoch: 1,
+        simTick: 1,
+        totalEntityCount: 0,
+        frameFlags: 0,
+        entityMetaByteOffset: 0,
         interpAlpha: 0,
         visibleInstanceCount: 0,
         activeBucketCount: 0,
@@ -619,6 +654,14 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
         cameraPosition: [0, 5, 10],
         cameraFar: 1000,
         cameraQuat: [0, 0, 0, 1],
+        stateHashLo: 0,
+        stateHashHi: 0,
+        cameraFovYRad: Math.PI / 3,
+        cameraAspect: 16 / 9,
+        cameraNear: 0.1,
+        subpixelCulledCount: 0,
+        cullDurationUsQ8: 0,
+        physicsAwakeCount: 0,
       });
       vi.spyOn(coreOff.renderer, 'dispose').mockResolvedValue(undefined);
 
@@ -1057,6 +1100,10 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
           '@gerry-engine/ui-layer/loading-curtain': resolve(
             REPO_ROOT,
             'packages/ui-layer/src/loading-curtain.ts',
+          ),
+          '@gerry-engine/ui-layer/error-banner': resolve(
+            REPO_ROOT,
+            'packages/ui-layer/src/error-banner.ts',
           ),
           '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
           '@gerry-engine/renderer-webgpu/look': resolve(

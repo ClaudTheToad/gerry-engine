@@ -1,4 +1,5 @@
 import {
+  DSP_ABI_VERSION,
   GAME_UI_SLOTS,
   GERRY_ABI_VERSION,
   supportsWasmRelaxedSimd,
@@ -35,7 +36,11 @@ import type {
   VisualDebugOptions,
   VisualProofCapabilityResult,
 } from '@gerry-engine/renderer-webgpu';
-import type { EngineUiOverlay, TouchControls } from '@gerry-engine/ui-layer';
+import type {
+  EngineUiOverlay,
+  EngineUiOverlayOptions,
+  TouchControls,
+} from '@gerry-engine/ui-layer';
 import {
   createLoadingCurtain,
   type LoadingCurtain,
@@ -51,7 +56,7 @@ import {
 } from './flags';
 import type { EngineInspectorController, EngineInspectorDebugState } from './inspector';
 import type { GerryBugReportV1 } from './bugreport';
-import { formatAbiVersion } from './errors';
+import { assertNoPrototypePollution } from './errors';
 import {
   LOOK_DEV_PRESETS,
   resolveLookDev,
@@ -374,7 +379,9 @@ async function maybeLoadBootstrapSceneBundle(
   }
   const text = new TextDecoder('utf-8').decode(rawBuf).trim();
   if (text.startsWith('{')) {
-    return { manifest: JSON.parse(text) as Record<string, unknown> };
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    assertNoPrototypePollution(parsed, resolvedSceneUrl);
+    return { manifest: parsed };
   }
   return { gcolBytes: new Uint8Array(rawBuf), rawBuffer: rawBuf };
 }
@@ -729,6 +736,7 @@ export async function bootstrapEngine(
     if (options.audioWasmUrl) {
       audioHost = await audioHostMod.AudioEngineHost.create({
         wasmUrlOrSource: options.audioWasmUrl,
+        workletModuleUrl: audioHostMod.AUDIO_WORKLET_MODULE_URL,
         sampleRate: 48_000,
         latencyHint: 'interactive',
         forceTransferableFallback: !useModeA,
@@ -738,6 +746,7 @@ export async function bootstrapEngine(
       try {
         audioHost = await audioHostMod.AudioEngineHost.create({
           wasmUrlOrSource: `${wasmBaseUrl}/gerry_audio_dsp.lite.wasm`,
+          workletModuleUrl: audioHostMod.AUDIO_WORKLET_MODULE_URL,
           profile: 'lite',
           sampleRate: 48_000,
           latencyHint: 'interactive',
@@ -747,6 +756,7 @@ export async function bootstrapEngine(
       } catch {
         audioHost = await audioHostMod.AudioEngineHost.create({
           wasmUrlOrSource: `${wasmBaseUrl}/gerry_audio_dsp.wasm`,
+          workletModuleUrl: audioHostMod.AUDIO_WORKLET_MODULE_URL,
           profile: 'full',
           sampleRate: 48_000,
           latencyHint: 'interactive',
@@ -757,6 +767,7 @@ export async function bootstrapEngine(
     } else {
       audioHost = await audioHostMod.AudioEngineHost.create({
         wasmUrlOrSource: `${wasmBaseUrl}/gerry_audio_dsp.wasm`,
+        workletModuleUrl: audioHostMod.AUDIO_WORKLET_MODULE_URL,
         sampleRate: 48_000,
         latencyHint: 'interactive',
         forceTransferableFallback: !useModeA,
@@ -1284,7 +1295,7 @@ export async function bootstrapEngine(
     },
   } as unknown as WebHidDualSenseModule;
 
-  const uiOverlayOpts = {
+  const uiOverlayOpts: EngineUiOverlayOptions = {
     mountNode: uiMount,
     keybinds,
     initialPaused: false,
@@ -1307,11 +1318,11 @@ export async function bootstrapEngine(
       touchController.setInvertY(invertY);
     },
     onConnectWebHidRequested: () => webHidDualSense.requestAndConnect(),
-    onExportBugReport: () => exportBugReportFn(),
+    onExportBugReport: () => {
+      void exportAndDownloadBugReportFn();
+    },
   };
-  const uiOverlay = new uiLayerMod.EngineUiOverlay(
-    uiOverlayOpts as unknown as ConstructorParameters<typeof uiLayerMod.EngineUiOverlay>[0],
-  );
+  const uiOverlay = new uiLayerMod.EngineUiOverlay(uiOverlayOpts);
 
   const hasDocFocus = (): boolean =>
     !win.document.hidden &&
@@ -2231,9 +2242,40 @@ export async function bootstrapEngine(
         height: lastCssH,
         pixelRatio: lastDpr,
       },
-      ...(audioHost ? { dspAbiVersion: formatAbiVersion(GERRY_ABI_VERSION) } : {}),
+      ...(audioHost ? { dspAbiVersion: DSP_ABI_VERSION } : {}),
       cspViolations: cspViolationsLog,
     });
+  };
+
+  const exportAndDownloadBugReportFn = async (): Promise<GerryBugReportV1 | null> => {
+    try {
+      const report = await exportBugReportFn();
+      const doc = win.document;
+      if (
+        doc &&
+        typeof Blob === 'function' &&
+        typeof URL?.createObjectURL === 'function' &&
+        typeof URL?.revokeObjectURL === 'function'
+      ) {
+        const json = `${JSON.stringify(report, null, 2)}\n`;
+        const blob = new Blob([json], { type: 'application/json' });
+        const href = URL.createObjectURL(blob);
+        try {
+          const anchor = doc.createElement('a');
+          anchor.href = href;
+          anchor.download = `gerry-bugreport-${report.createdAt.replace(/[:.]/g, '-')}.json`;
+          doc.body?.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+        } finally {
+          URL.revokeObjectURL(href);
+        }
+      }
+      return report;
+    } catch (exportErr) {
+      console.error('[Gerry Engine] Failed to export bug report:', exportErr);
+      return null;
+    }
   };
 
   async function maybeShowFatalErrorBanner(err: Error): Promise<void> {
@@ -2246,24 +2288,20 @@ export async function bootstrapEngine(
     if (!isFatalGpuOrAbi) return;
     errorBannerShown = true;
     try {
-      const errorBannerPkg: string = '@gerry-engine/ui-layer/error-banner';
-      const mod = (await import(/* @vite-ignore */ errorBannerPkg)) as Record<string, unknown>;
+      const { showRuntimeErrorBanner } = await import('@gerry-engine/ui-layer/error-banner');
       if (disposed) return;
-      const showFn = (mod.showRuntimeErrorBanner ?? mod.showErrorBanner ?? mod.createErrorBanner) as
-        | ((opts: Record<string, unknown>) => unknown)
-        | undefined;
-      if (typeof showFn === 'function') {
-        showFn({
-          mountNode: uiMount,
-          title: 'Graphics / Runtime Error',
-          code: (err as { code?: string }).code,
-          message: msg,
-          onExportBugReport: () => exportBugReportFn(),
-          onReload: () => win.location?.reload?.(),
-        });
-      }
+      showRuntimeErrorBanner({
+        mountNode: uiMount,
+        title: 'Graphics / Runtime Error',
+        code: (err as { code?: string }).code,
+        message: msg,
+        onExportBugReport: () => {
+          void exportAndDownloadBugReportFn();
+        },
+        onReload: () => win.location?.reload?.(),
+      });
     } catch {
-      // Pre-merge fallback when @gerry-engine/ui-layer/error-banner is not present yet
+      // Ignore if DOM or lazy error-banner chunk fails to mount
     }
   }
 

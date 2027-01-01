@@ -543,7 +543,13 @@ describe('@gerry-engine/gameplay v0.4.0 Wave 2 (.gscnb loader, Shadow Atlas, emi
     vi.spyOn(core.renderer, 'resize').mockImplementation(() => {});
     vi.spyOn(core.renderer, 'warmupScenePipelinesAsync').mockResolvedValue(undefined);
     vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 1,
+      frameEpoch: 1,
+      simTick: 1,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 0,
       activeBucketCount: 0,
@@ -553,6 +559,14 @@ describe('@gerry-engine/gameplay v0.4.0 Wave 2 (.gscnb loader, Shadow Atlas, emi
       cameraPosition: [0, 0, 0],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
     vi.spyOn(core.renderer, 'dispose').mockResolvedValue(undefined);
     void renderer;

@@ -1,4 +1,4 @@
-# Gerry Agent Eval Protocol (v0.6.5)
+# Gerry Agent Eval Protocol (v0.6.6)
 
 Empirically validates Gerry Engine's anti-bloat agent context (`AGENTS.md`, `llms.txt`, `docs/agent/*`), headless `SpatialOracle` + `gerry sim`, `gerry inspect`, `audioProof()`, `EngineRuntimeCore` frustum recull, `computeTruthManifest`, and `pnpm preflight` following *ETH Zurich ICLR 2026* (#8: concise mechanical rules over bloated narrative) and *RSIGAME* Table 9 (`>85–90%` static prompt-cache prefix stability).
 

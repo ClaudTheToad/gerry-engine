@@ -82,4 +82,12 @@ export function cookVat(
   lod1: unknown;
 }>;
 
-export function inspectVatFile(vatJsonPath: string): Promise<InspectVatResult>;
+export const VAT_MAX_KTX2_UNCOMPRESSED_BYTES: number;
+
+export function assertNoPrototypePollution(value: unknown, label?: string): void;
+export function isPathWithinRoot(candidatePath: string, rootDir: string): boolean;
+
+export function inspectVatFile(
+  vatJsonPath: string,
+  options?: { root?: string },
+): Promise<InspectVatResult>;

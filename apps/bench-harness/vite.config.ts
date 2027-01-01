@@ -14,6 +14,14 @@ export default defineConfig({
   plugins: createEngineVitePlugins({
     wasmDir: sharedWasmDir,
     namePrefix: 'gerry-engine-bench',
+    expectedWasmFiles: [
+      'gerry_sim_simd128.wasm',
+      'gerry_sim_relaxed.wasm',
+      'gerry_sim_2d_simd128.wasm',
+      'gerry_sim_2d_relaxed.wasm',
+      'gerry_audio_dsp.wasm',
+      'gerry_audio_dsp.lite.wasm',
+    ],
   }),
   resolve: {
     alias: {
@@ -38,6 +46,8 @@ export default defineConfig({
       '@gerry-engine/runtime/bootstrap': resolve(monorepoRoot, 'packages/runtime/src/bootstrap.ts'),
       '@gerry-engine/runtime/inspector': resolve(monorepoRoot, 'packages/runtime/src/inspector.ts'),
       '@gerry-engine/runtime/look': resolve(monorepoRoot, 'packages/runtime/src/look.ts'),
+      '@gerry-engine/runtime/bugreport': resolve(monorepoRoot, 'packages/runtime/src/bugreport.ts'),
+      '@gerry-engine/runtime/errors': resolve(monorepoRoot, 'packages/runtime/src/errors.ts'),
       '@gerry-engine/runtime': resolve(monorepoRoot, 'packages/runtime/src/index.ts'),
       '@gerry-engine/gameplay/headless': resolve(monorepoRoot, 'packages/gameplay/src/headless.ts'),
       '@gerry-engine/gameplay/worker': resolve(monorepoRoot, 'packages/gameplay/src/worker.ts'),

@@ -99,7 +99,13 @@ describe('@gerry-engine/runtime F7 Feature 11 RenderEntityMeta wiring', () => {
     vi.spyOn(core.renderer, 'renderCurrentScene').mockImplementation(() => {});
     const setMetaSpy = vi.spyOn(core.renderer, 'setEntityMetaSource');
     const renderSpy = vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 1,
+      frameEpoch: 1,
+      simTick: 1,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 12,
       activeBucketCount: 2,
@@ -109,6 +115,14 @@ describe('@gerry-engine/runtime F7 Feature 11 RenderEntityMeta wiring', () => {
       cameraPosition: [0, 7.5, 30],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
 
     await core.init();

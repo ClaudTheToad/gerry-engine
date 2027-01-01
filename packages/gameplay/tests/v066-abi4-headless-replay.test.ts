@@ -97,7 +97,7 @@ describe('@gerry-engine/gameplay v0.6.6 ABI v4 headless + replay enforcement', (
           g.behavior('audioProbe', {
             start() {
               g.audio.play3d(g.audio.builtin.ping, 1, 2, 3, { gain: 0.5, pitch: 1.5 });
-              g.audio.setBusGain('sfx', 0.25);
+              g.audio.setBusGain('combat', 0.25);
             },
           });
         },

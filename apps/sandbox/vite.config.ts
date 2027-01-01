@@ -14,12 +14,21 @@ export default defineConfig({
   plugins: createEngineVitePlugins({
     wasmDir: sharedWasmDir,
     namePrefix: 'gerry-engine-sandbox',
+    expectedWasmFiles: [
+      'gerry_sim_simd128.wasm',
+      'gerry_sim_relaxed.wasm',
+      'gerry_sim_2d_simd128.wasm',
+      'gerry_sim_2d_relaxed.wasm',
+      'gerry_audio_dsp.wasm',
+      'gerry_audio_dsp.lite.wasm',
+    ],
   }),
   resolve: {
     alias: {
       '@gerry-engine/abi': resolve(monorepoRoot, 'packages/abi/src/index.ts'),
       '@gerry-engine/platform-input': resolve(monorepoRoot, 'packages/platform-input/src/index.ts'),
       '@gerry-engine/ui-layer/loading-curtain': resolve(monorepoRoot, 'packages/ui-layer/src/loading-curtain.ts'),
+      '@gerry-engine/ui-layer/error-banner': resolve(monorepoRoot, 'packages/ui-layer/src/error-banner.ts'),
       '@gerry-engine/ui-layer': resolve(monorepoRoot, 'packages/ui-layer/src/index.ts'),
       '@gerry-engine/renderer-webgpu/look': resolve(monorepoRoot, 'packages/renderer-webgpu/src/look.ts'),
       '@gerry-engine/renderer-webgpu': resolve(monorepoRoot, 'packages/renderer-webgpu/src/index.ts'),

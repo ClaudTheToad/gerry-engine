@@ -42,7 +42,7 @@ function mountInspectorCompanion(): void {
 
   const title = document.createElement('h1');
   title.className = 'ge-foundry-title';
-  title.textContent = 'GERRY ENGINE v0.6.5 — LIVE INSPECTOR COMPANION';
+  title.textContent = 'GERRY ENGINE v0.6.6 — LIVE INSPECTOR COMPANION';
 
   const badge = document.createElement('span');
   badge.className = 'ge-foundry-badge';

@@ -1,9 +1,26 @@
 import {
+  DEFAULT_GSCNB_MAX_ENTRY_COUNT,
+  DEFAULT_GSCNB_MAX_TOTAL_BYTES,
   GSCNB_MAGIC,
   GSCNB_ROLE,
+  align16,
+  assertNoPrototypePollution,
   resolveBundleLookupRef,
   unpackSceneBundle,
 } from '../../../tools/asset-cooker/bundle/scene-bundle.mjs';
+
+export {
+  DEFAULT_GSCNB_MAX_ENTRY_COUNT,
+  DEFAULT_GSCNB_MAX_TOTAL_BYTES,
+  align16,
+  assertNoPrototypePollution,
+};
+
+export interface UnpackRuntimeSceneBundleOptions {
+  readonly verifyChecksums?: boolean;
+  readonly maxTotalBytes?: number;
+  readonly maxEntryCount?: number;
+}
 
 export interface UnpackedRuntimeSceneBundle {
   readonly schema: string;
@@ -70,8 +87,9 @@ function extractManifestCollisionRef(manifest: Record<string, unknown>): string 
 
 export function unpackRuntimeSceneBundle(
   input: ArrayBuffer | ArrayBufferView,
+  options?: UnpackRuntimeSceneBundleOptions,
 ): UnpackedRuntimeSceneBundle {
-  const unpacked = unpackSceneBundle(input);
+  const unpacked = unpackSceneBundle(input, options);
   const entries: Record<string, Uint8Array> = Object.create(null) as Record<string, Uint8Array>;
   const audioEntries: Record<string, Uint8Array> = Object.create(null) as Record<string, Uint8Array>;
 

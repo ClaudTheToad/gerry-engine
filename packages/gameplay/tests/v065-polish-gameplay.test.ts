@@ -330,6 +330,7 @@ describe('v0.6.5 Polish Gameplay SDK Integration (Stage 3C)', () => {
         callGameRpc: vi.fn(),
         setLockCull: setLockCullSpy,
         getLockCull: getLockCullSpy,
+        exportBugReport: vi.fn(async () => ({}) as never),
         dispose: vi.fn(async () => {}),
       };
     });
@@ -441,6 +442,10 @@ describe('v0.6.5 Polish Gameplay SDK Integration (Stage 3C)', () => {
           '@gerry-engine/ui-layer/loading-curtain': resolve(
             rootDir,
             'packages/ui-layer/src/loading-curtain.ts',
+          ),
+          '@gerry-engine/ui-layer/error-banner': resolve(
+            rootDir,
+            'packages/ui-layer/src/error-banner.ts',
           ),
           '@gerry-engine/ui-layer': resolve(rootDir, 'packages/ui-layer/src/index.ts'),
           '@gerry-engine/renderer-webgpu/look': resolve(rootDir, 'packages/renderer-webgpu/src/look.ts'),

@@ -327,6 +327,10 @@ describe('gerry doctor Polish detection & Mode A loading-curtain bundle budget',
             REPO_ROOT,
             'packages/ui-layer/src/loading-curtain.ts',
           ),
+          '@gerry-engine/ui-layer/error-banner': resolve(
+            REPO_ROOT,
+            'packages/ui-layer/src/error-banner.ts',
+          ),
           '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
           '@gerry-engine/renderer-webgpu/look': resolve(
             REPO_ROOT,
@@ -335,6 +339,10 @@ describe('gerry doctor Polish detection & Mode A loading-curtain bundle budget',
           '@gerry-engine/renderer-webgpu': resolve(
             REPO_ROOT,
             'packages/renderer-webgpu/src/index.ts',
+          ),
+          '@gerry-engine/audio-host/host': resolve(
+            REPO_ROOT,
+            'packages/audio-host/src/host.ts',
           ),
           '@gerry-engine/audio-host/worklet-entry': resolve(
             REPO_ROOT,
@@ -351,6 +359,14 @@ describe('gerry doctor Polish detection & Mode A loading-curtain bundle budget',
             'packages/runtime/src/inspector.ts',
           ),
           '@gerry-engine/runtime/look': resolve(REPO_ROOT, 'packages/runtime/src/look.ts'),
+          '@gerry-engine/runtime/bugreport': resolve(
+            REPO_ROOT,
+            'packages/runtime/src/bugreport.ts',
+          ),
+          '@gerry-engine/runtime/errors': resolve(
+            REPO_ROOT,
+            'packages/runtime/src/errors.ts',
+          ),
           '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/src/index.ts'),
         },
       },

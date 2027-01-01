@@ -1,7 +1,7 @@
 {
   "name": "gerry-audio-three-minimal",
   "private": true,
-  "version": "0.6.5",
+  "version": "0.6.6",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -9,8 +9,8 @@
     "build": "vite build"
   },
   "dependencies": {
-    "@gerry-engine/audio": "^0.6.5",
-    "@gerry-engine/audio-three": "^0.6.5",
+    "@gerry-engine/audio": "^0.6.6",
+    "@gerry-engine/audio-three": "^0.6.6",
     "three": ">=0.170.0"
   },
   "devDependencies": {

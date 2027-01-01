@@ -1,6 +1,6 @@
 # `@gerry-engine/runtime`
 
-Isometric Mode A (Dedicated Worker + `OffscreenCanvas` + `SharedArrayBuffer`) and Mode B (Main-Thread & mobile WebView fallback) runtime host and browser bootstrapper for Gerry Engine `v0.6.5`.
+Isometric Mode A (Dedicated Worker + `OffscreenCanvas` + `SharedArrayBuffer`) and Mode B (Main-Thread & mobile WebView fallback) runtime host and browser bootstrapper for Gerry Engine `v0.6.6`.
 
 ## Exports
 

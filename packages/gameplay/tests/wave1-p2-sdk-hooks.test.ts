@@ -164,6 +164,7 @@ describe('Wave 1 + P2 Gameplay SDK Hooks (client, audio, scene)', () => {
           '@gerry-engine/abi': resolve(rootDir, 'packages/abi/src/index.ts'),
           '@gerry-engine/platform-input': resolve(rootDir, 'packages/platform-input/src/index.ts'),
           '@gerry-engine/ui-layer/loading-curtain': resolve(rootDir, 'packages/ui-layer/src/loading-curtain.ts'),
+          '@gerry-engine/ui-layer/error-banner': resolve(rootDir, 'packages/ui-layer/src/error-banner.ts'),
           '@gerry-engine/ui-layer': resolve(rootDir, 'packages/ui-layer/src/index.ts'),
           '@gerry-engine/renderer-webgpu/look': resolve(rootDir, 'packages/renderer-webgpu/src/look.ts'),
           '@gerry-engine/renderer-webgpu': resolve(rootDir, 'packages/renderer-webgpu/src/index.ts'),

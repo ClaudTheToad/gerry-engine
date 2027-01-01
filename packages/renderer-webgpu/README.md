@@ -1,6 +1,6 @@
 # `@gerry-engine/renderer-webgpu`
 
-Dual-tier `three@0.188.0` WebGPU (`StorageBufferAttribute`) / WebGL 2 (`2048 × 64` `RGBA32F DataTexture`) renderer for Gerry Engine `v0.6.5`, with `reversedDepthBuffer`, `HalfFloatType` HDR/IBL, TSL instancing, unified Look-Dev & procedural atmosphere, zero-sampler surface quality, SOTA post-processing (PCSS, Hi-Z culling, Hi-Z SSR, TAA/TAAU), GPU/CPU VFX & ribbons, SH9 probes, IGN LOD cross-fade, CSM shadows, CSP-safe KTX2/GLB streaming, and zero-GC telemetry HUD.
+Dual-tier `three@0.188.0` WebGPU (`StorageBufferAttribute`) / WebGL 2 (`2048 × 64` `RGBA32F DataTexture`) renderer for Gerry Engine `v0.6.6`, with `reversedDepthBuffer`, `HalfFloatType` HDR/IBL, TSL instancing, unified Look-Dev & procedural atmosphere, zero-sampler surface quality, SOTA post-processing (PCSS, Hi-Z culling, Hi-Z SSR, TAA/TAAU), GPU/CPU VFX & ribbons, SH9 probes, IGN LOD cross-fade, CSM shadows, CSP-safe KTX2/GLB streaming, and zero-GC telemetry HUD.
 
 ## Key Features
 

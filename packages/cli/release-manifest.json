@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "engine": "0.6.5",
-  "tag": "v0.6.5",
+  "engine": "0.6.6",
+  "tag": "v0.6.6",
   "repo": "ClaudTheToad/gerry-engine",
   "signerWorkflow": "ClaudTheToad/gerry-engine/.github/workflows/release.yml",
   "abiVersion": "0x00040000",
@@ -11,7 +11,7 @@
     {
       "role": "sim-simd128",
       "name": "gerry_sim_simd128.wasm",
-      "sha256": "3835d84e6381b0fd60b5ed769e876fa8e226b50477447f91631d307987b31e66",
+      "sha256": "85c9ed042575304761cf4af9361e4c2c0e7d2c1d831a22ec1a957bad2e20500c",
       "bytes": 2327803
     },
     {
@@ -23,7 +23,7 @@
     {
       "role": "sim-2d-simd128",
       "name": "gerry_sim_2d_simd128.wasm",
-      "sha256": "335ed1fab46ef3b53690afa3c3ac2fe724cff824b87a717b3056d418f686c458",
+      "sha256": "b9727872e2f35c8e923bedc172aeb6facd6a936af757aeaa6ac3f1d50d5019d7",
       "bytes": 1761755
     },
     {

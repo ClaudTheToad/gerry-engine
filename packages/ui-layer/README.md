@@ -1,6 +1,6 @@
 # `@gerry-engine/ui-layer`
 
-Tier-1 compositor-isolated HTML/CSS pause menu, keybind remapper, audio mixer, touch controls, and gameplay HUD overlays with zero per-frame DOM reflows (`v0.6.5`).
+Tier-1 compositor-isolated HTML/CSS pause menu, keybind remapper, audio mixer, touch controls, and gameplay HUD overlays with zero per-frame DOM reflows (`v0.6.6`).
 
 ## Key Exports
 

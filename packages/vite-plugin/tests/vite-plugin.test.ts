@@ -8,6 +8,7 @@ import {
   ENGINE_DEV_CSP_HEADER,
   EXPECTED_2D_WASM_FILES,
   EXPECTED_WASM_FILES,
+  OPTIONAL_WASM_FILES,
   applySecurityAndIsolationHeaders,
   createBasisEsmShimPlugin,
   createEngineVitePlugins,
@@ -629,8 +630,8 @@ describe('@gerry-engine/vite-plugin', () => {
       ),
     ).toThrow(/Failed to rewrite Three\.js zstddec\.module\.js CSP/i);
 
-    // 3. closeBundle copies ONLY EXPECTED_WASM_FILES, ignoring extra/rogue .wasm files in wasmDir
-    for (const fileName of EXPECTED_WASM_FILES) {
+    // 3. closeBundle copies EXPECTED_WASM_FILES + OPTIONAL_WASM_FILES (when present), ignoring extra/rogue .wasm files in wasmDir
+    for (const fileName of [...EXPECTED_WASM_FILES, ...OPTIONAL_WASM_FILES]) {
       writeFileSync(join(wasmDir, fileName), Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
     }
     writeFileSync(join(wasmDir, 'rogue_extra.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x99]));
@@ -649,7 +650,7 @@ describe('@gerry-engine/vite-plugin', () => {
     const errSpy = vi.fn();
     await sharedWasm.closeBundle.call({ warn: vi.fn(), error: errSpy });
     expect(errSpy).not.toHaveBeenCalled();
-    for (const fileName of EXPECTED_WASM_FILES) {
+    for (const fileName of [...EXPECTED_WASM_FILES, ...OPTIONAL_WASM_FILES]) {
       expect(existsSync(join(outDir, 'wasm', fileName))).toBe(true);
     }
     expect(existsSync(join(outDir, 'wasm', 'rogue_extra.wasm'))).toBe(false);

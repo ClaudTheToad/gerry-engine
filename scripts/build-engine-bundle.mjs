@@ -12,7 +12,7 @@
  *   - `bundle-manifest.json`, `release-manifest.json`, `SHA256SUMS.txt`
  *
  * Usage:
- *   node scripts/build-engine-bundle.mjs [--out-dir release-dist] [--version 0.6.5] [--tag v0.6.5] [--only sdk,wasm,plugin,source] [--check] [--json]
+ *   node scripts/build-engine-bundle.mjs [--out-dir release-dist] [--version 0.6.6] [--tag v0.6.6] [--only sdk,wasm,plugin,source] [--check] [--json]
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -1571,7 +1571,7 @@ if (isMain) {
     const opts = parseArgs(process.argv.slice(2));
     if (opts.help) {
       console.log(
-        'Usage: node scripts/build-engine-bundle.mjs [--out-dir release-dist] [--version 0.6.5] [--tag v0.6.5] [--only sdk,wasm,plugin,source] [--check] [--json]',
+        'Usage: node scripts/build-engine-bundle.mjs [--out-dir release-dist] [--version 0.6.6] [--tag v0.6.6] [--only sdk,wasm,plugin,source] [--check] [--json]',
       );
       process.exit(0);
     }

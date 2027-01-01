@@ -31,6 +31,12 @@ export const EXPECTED_2D_WASM_FILES = Object.freeze([
 ]);
 
 /**
+ * Optional canonical Gerry Engine Wasm binaries copied into `dist/wasm/` when present
+ * in `wasmDir` (and omitted without error when absent).
+ */
+export const OPTIONAL_WASM_FILES = Object.freeze(['gerry_audio_dsp.lite.wasm']);
+
+/**
  * Strict production Content-Security-Policy (zero `eval`, zero `blob:` workers, zero `'unsafe-inline'` styles).
  * Allows `'wasm-unsafe-eval'` for `WebAssembly.compileStreaming` / `instantiateStreaming`.
  */
@@ -752,9 +758,15 @@ export function createEngineVitePlugins(options = {}) {
         }
       }
 
+      const hasExplicitExpected =
+        Array.isArray(options.expectedWasmFiles) && options.expectedWasmFiles.length > 0;
+      const filesToCopy = hasExplicitExpected
+        ? expectedFiles
+        : [...new Set([...expectedFiles, ...OPTIONAL_WASM_FILES])];
+
       const dstDir = resolve(resolvedOutDir, 'wasm');
       mkdirSync(dstDir, { recursive: true });
-      for (const fileName of expectedFiles) {
+      for (const fileName of filesToCopy) {
         if (!presentSet.has(fileName)) continue;
         const safeSrc = resolveSafeWasmFilePath(wasmDir, fileName);
         if (!safeSrc) continue;

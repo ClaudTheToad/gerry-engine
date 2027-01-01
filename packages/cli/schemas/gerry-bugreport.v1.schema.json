@@ -248,6 +248,20 @@
           },
           "type": "array"
         },
+        "cspViolations": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "deviceLostEvents": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
         "doctorOk": {
           "type": "boolean"
         },
@@ -255,8 +269,28 @@
           "minimum": 0,
           "type": "integer"
         },
+        "errors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "ok": {
           "type": "boolean"
+        },
+        "polish": {
+          "additionalProperties": true,
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "simDiagnostics": {
+          "additionalProperties": true,
+          "type": [
+            "object",
+            "null"
+          ]
         },
         "truthOk": {
           "type": [
@@ -282,6 +316,12 @@
         "arch": {
           "type": "string"
         },
+        "backend": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "bundleDir": {
           "type": [
             "string",
@@ -289,7 +329,10 @@
           ]
         },
         "cliVersion": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "crossOriginIsolated": {
           "type": [
@@ -322,7 +365,10 @@
           ]
         },
         "nodeVersion": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "osRelease": {
           "type": [
@@ -332,6 +378,12 @@
         },
         "platform": {
           "type": "string"
+        },
+        "renderer": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "rootDir": {
           "type": [
@@ -344,6 +396,30 @@
             "string",
             "null"
           ]
+        },
+        "userAgent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "viewport": {
+          "additionalProperties": false,
+          "properties": {
+            "height": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "pixelRatio": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "width": {
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          "type": "object"
         }
       },
       "required": [
@@ -392,6 +468,12 @@
             "null"
           ]
         },
+        "dspSha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "hashMismatches": {
           "items": {
             "type": "string"
@@ -407,6 +489,18 @@
         "roles": {
           "additionalProperties": true,
           "type": "object"
+        },
+        "simSha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "simUrlBasename": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "statusOk": {
           "type": "boolean"

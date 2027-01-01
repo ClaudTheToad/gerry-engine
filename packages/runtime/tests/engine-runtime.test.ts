@@ -226,7 +226,13 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
     internal.lastWasmBytes = wasmMem.buffer.byteLength;
 
     const renderSpy = vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 1,
+      frameEpoch: 1,
+      simTick: 1,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 0,
       activeBucketCount: 0,
@@ -236,6 +242,14 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       cameraPosition: [0, 0, 0],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
     const disposeSpy = vi.spyOn(core.renderer, 'dispose').mockResolvedValue(undefined);
 
@@ -328,7 +342,13 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
     internal.lastWasmBytes = wasmMem.buffer.byteLength;
 
     vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 1,
+      frameEpoch: 1,
+      simTick: 1,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 0,
       activeBucketCount: 0,
@@ -338,6 +358,14 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       cameraPosition: [0, 0, 0],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
 
     try {
@@ -390,7 +418,13 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
     const resizeSpy = vi.spyOn(core.renderer, 'resize');
     vi.spyOn(core.renderer, 'init').mockResolvedValue('webgl2');
     vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 0,
+      frameEpoch: 0,
+      simTick: 0,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 0,
       activeBucketCount: 0,
@@ -400,6 +434,14 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       cameraPosition: [0, 7.5, 30],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
 
     // Load real simd128 Wasm while forcing relaxed Wasm URL to 404 -> verifies automatic simd128 fallback!
@@ -560,7 +602,13 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
 
     vi.spyOn(coreOk.renderer, 'init').mockResolvedValue('webgl2');
     vi.spyOn(coreOk.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 0,
+      frameEpoch: 0,
+      simTick: 0,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 0,
       activeBucketCount: 0,
@@ -570,6 +618,14 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       cameraPosition: [0, 7.5, 30],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
     vi.spyOn(coreOk.renderer, 'dispose').mockResolvedValue(undefined);
 
@@ -669,7 +725,13 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
     internal.lastWasmBytes = wasmMem.buffer.byteLength;
 
     const renderFromWasmSpy = vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 2,
+      frameEpoch: 2,
+      simTick: 2,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 12_345,
       activeBucketCount: 12,
@@ -679,6 +741,14 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       cameraPosition: [0, 7.5, 30],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
     const renderCurrentSpy = vi
       .spyOn(core.renderer, 'renderCurrentScene')

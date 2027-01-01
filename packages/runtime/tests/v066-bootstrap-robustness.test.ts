@@ -17,18 +17,21 @@ function makeFakeMetrics(overrides: Partial<EngineRuntimeMetrics> = {}): EngineR
     gpuEncodeMs: 0.9,
     inputDrainUs: 15,
     gameplayUs: 110,
+    simStepUs: 1200,
+    audioFlushUs: 40,
     gpuSyncUs: 90,
+    gpuEncodeUs: 900,
+    p50SimStepMs: 1.1,
     frameIndex: 0,
     simTickCount: 0,
     p95SimStepMs: 1.4,
+    oddTickSampleCount: 1,
+    evenInterpSampleCount: 1,
     p95EvenInterpMs: 0.3,
     totalEntities: 4,
     visibleInstances: 4,
     activeBuckets: 1,
     awakeBodies: 1,
-    physicsRayHits: 0,
-    animClampedInstances: 0,
-    simHeapPeakBytes: 4096,
     frameArenaUsedBytes: 2048,
     simHeapUsedBytes: 4096,
     lastAcousticRaysCast: 8,
@@ -264,12 +267,10 @@ describe('@gerry-engine/runtime v0.6.6 Bootstrap Robustness (W2-2, W2-4, W3-2)',
       deviceLostEvents: [],
       ticks: [
         {
-          input: {
-            axes: [0, 0, 0, 0, 0, 0],
-            heldActions: [],
-            pressedActions: [],
-            releasedActions: [],
-          },
+          tick: 0,
+          dt: 1 / 60,
+          actions: [],
+          axes: { moveX: 0, moveY: 0, lookX: 0, lookY: 0, triggerL: 0, triggerR: 0 },
         },
       ],
       checkpoints: [{ tick: 1, stateHash: '0x1234abcd' }],
@@ -326,10 +327,10 @@ describe('@gerry-engine/runtime v0.6.6 Bootstrap Robustness (W2-2, W2-4, W3-2)',
       // W2-4: without navigator.hid or connection, adaptive triggers return false safely
       expect(handle.webHidDualSense.isConnected()).toBe(false);
       await expect(
-        handle.webHidDualSense.setAdaptiveTriggers({
-          left: { mode: 'off' },
-          right: { mode: 'off' },
-        }),
+        handle.webHidDualSense.setAdaptiveTriggers(
+          { mode: 'off' },
+          { mode: 'off' },
+        ),
       ).resolves.toBe(false);
 
       // Connect lazily when navigator.hid is enabled and user triggers requestAndConnect()

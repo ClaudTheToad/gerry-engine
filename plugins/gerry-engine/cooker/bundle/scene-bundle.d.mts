@@ -6,6 +6,8 @@ export const GSCNB_HEADER_BYTES: number;
 export const GSCNB_TOC_ENTRY_BYTES: number;
 export const GSCNB_ALIGNMENT: number;
 export const GSCNB_MANIFEST_PATH: 'scene.gscene.json';
+export const DEFAULT_GSCNB_MAX_TOTAL_BYTES: number;
+export const DEFAULT_GSCNB_MAX_ENTRY_COUNT: number;
 
 export const GSCNB_FLAG_SORTED_PATHS: number;
 export const GSCNB_FLAG_NORMALIZED_MANIFEST: number;
@@ -37,6 +39,8 @@ export interface BuildSceneBundleOptions {
   entries?: SceneBundleEntryInput[];
   flags?: number;
   deduplicate?: boolean;
+  maxTotalBytes?: number;
+  maxEntryCount?: number;
 }
 
 export interface ParsedSceneBundleEntry {
@@ -138,16 +142,22 @@ export function normalizeBundleRole(role: string | number | undefined): {
   roleCode: number;
   roleName: string;
 };
+export function assertNoPrototypePollution(value: unknown, label?: string): void;
 export function buildSceneBundle(options: BuildSceneBundleOptions): Uint8Array;
 export function parseSceneBundle(
   input: ArrayBuffer | ArrayBufferView,
-  options?: { verifyChecksums?: boolean; requireManifest?: boolean },
+  options?: {
+    verifyChecksums?: boolean;
+    requireManifest?: boolean;
+    maxTotalBytes?: number;
+    maxEntryCount?: number;
+  },
 ): ParsedSceneBundle;
 export function unpackSceneBundle<TManifest = Record<string, unknown>>(
   input: ArrayBuffer | ArrayBufferView,
-  options?: { verifyChecksums?: boolean },
+  options?: { verifyChecksums?: boolean; maxTotalBytes?: number; maxEntryCount?: number },
 ): UnpackedSceneBundle<TManifest>;
 export function inspectSceneBundle(
   input: ArrayBuffer | ArrayBufferView,
-  options?: { verifyChecksums?: boolean },
+  options?: { verifyChecksums?: boolean; maxTotalBytes?: number; maxEntryCount?: number },
 ): SceneBundleSummary;

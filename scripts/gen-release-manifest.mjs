@@ -3,7 +3,7 @@
  * Generates and verifies deterministic `release-manifest.json` for Gerry Engine.
  *
  * Usage:
- *   node scripts/gen-release-manifest.mjs [--version 0.6.5] [--tag v0.6.5] [--wasm-dir packages/abi/wasm] [--release-dir release-dist] [--out release-dist/release-manifest.json] [--sync-cli] [--check <path>] [--cli]
+ *   node scripts/gen-release-manifest.mjs [--version 0.6.6] [--tag v0.6.6] [--wasm-dir packages/abi/wasm] [--release-dir release-dist] [--out release-dist/release-manifest.json] [--sync-cli] [--check <path>] [--cli]
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -78,7 +78,7 @@ export function atomicWriteFile(absPath, content) {
 
 export function readWorkspaceVersionAndAbi(repoRoot) {
   const cargoTomlPath = resolve(repoRoot, 'Cargo.toml');
-  let engine = '0.6.5';
+  let engine = '0.6.6';
   if (existsSync(cargoTomlPath)) {
     const cargo = readFileSync(cargoTomlPath, 'utf8');
     const match = /\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"/m.exec(cargo);
@@ -306,7 +306,7 @@ export function runGenReleaseManifest(argv) {
   const opts = parseArgs(argv);
   if (opts.help) {
     console.log(
-      'Usage: node scripts/gen-release-manifest.mjs [--version 0.6.5] [--tag v0.6.5] [--wasm-dir <dir>] [--release-dir <dir>] [--out <path>] [--sync-cli] [--check <path>] [--cli]',
+      'Usage: node scripts/gen-release-manifest.mjs [--version 0.6.6] [--tag v0.6.6] [--wasm-dir <dir>] [--release-dir <dir>] [--out <path>] [--sync-cli] [--check <path>] [--cli]',
     );
     return 0;
   }

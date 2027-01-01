@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/sandbox",
-  "version": "0.6.5",
+  "version": "0.6.6",
   "description": "Gerry Engine interactive WebGPU + Rust/Wasm showcase featuring The Foundry Breach (3D) and Sector 2D for desktop and mobile browsers.",
   "license": "MIT",
   "repository": {

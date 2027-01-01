@@ -397,22 +397,24 @@ describe('Gerry Engine v0.6.4 — SH9 Probe Coverage (StaticArchitecture + HeroS
     expect(schema.$defs?.LookPostPatch?.properties?.gi).toBeDefined();
     expect(schema.$defs?.LookProbesPatch?.properties?.ssilvbBalance).toBeDefined();
 
-    // CLI DSP_ABI_VERSION decoupling trap check: a future v4 manifest without dspAbiVersion
-    // MUST NOT poison dspAbiVersion with 0x00040000!
+    // CLI DSP_ABI_VERSION decoupling trap check: a future v5 manifest without dspAbiVersion
+    // MUST NOT poison dspAbiVersion with 0x00050000!
     const cliLockMod = await import('../../../packages/cli/src/lock.mjs');
     const cliConstMod = await import('../../../packages/cli/src/constants.mjs');
-    const futureV4Lock = cliLockMod.buildLockFromManifest({
+    const expectedDspWord = cliConstMod.EXPECTED_DSP_ABI_VERSION;
+    const expectedDspHex = cliConstMod.formatAbiVersionHex(expectedDspWord);
+    const futureV5Lock = cliLockMod.buildLockFromManifest({
       engine: '0.7.0',
-      abiVersion: '0x00040000',
+      abiVersion: '0x00050000',
       files: [],
     });
-    expect(futureV4Lock.abiVersion).toBe('0x00040000');
-    expect(futureV4Lock.dspAbiVersion).toBe('0x00030000');
+    expect(futureV5Lock.abiVersion).toBe('0x00050000');
+    expect(futureV5Lock.dspAbiVersion).toBe(expectedDspHex);
     expect(
       cliLockMod.parseAbiVersionWord('', cliConstMod.EXPECTED_DSP_ABI_VERSION),
-    ).toBe(0x00030000);
+    ).toBe(expectedDspWord);
     expect(
       cliLockMod.parseAbiVersionWord('invalid', cliConstMod.EXPECTED_DSP_ABI_VERSION),
-    ).toBe(0x00030000);
+    ).toBe(expectedDspWord);
   });
 });

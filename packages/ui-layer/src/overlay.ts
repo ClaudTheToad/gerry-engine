@@ -42,6 +42,7 @@ export interface EngineUiOverlayOptions {
   readonly onMouseSensitivityChange?: (sensitivity: number) => void;
   readonly onInvertYChange?: (invertY: boolean) => void;
   readonly onConnectWebHidRequested?: () => Promise<boolean>;
+  readonly onExportBugReport?: () => Promise<unknown> | void;
   readonly onRestartRequested?: () => void;
   readonly onDifficultyChange?: (difficulty: SliceDifficulty) => void;
   readonly onReduceEffectsChange?: (reduced: boolean) => void;
@@ -521,6 +522,17 @@ export class EngineUiOverlay {
       hidHeading,
       this.webHidBtn,
     );
+    if (options.onExportBugReport) {
+      const exportBugBtn = this.doc.createElement('button');
+      exportBugBtn.type = 'button';
+      exportBugBtn.className = 'ge-btn';
+      exportBugBtn.setAttribute('data-action', 'export-bug-report');
+      exportBugBtn.textContent = 'Export Bug Bundle';
+      exportBugBtn.addEventListener('click', () => {
+        void options.onExportBugReport?.();
+      });
+      cardChildren.push(exportBugBtn);
+    }
     card.append(...cardChildren);
     this.scrim.appendChild(card);
     this.doc.addEventListener('keydown', this.boundModalKeyListener);

@@ -11,12 +11,14 @@ import {
   EXPECTED_DSP_ABI_VERSION,
 } from '../src/constants.mjs';
 import {
+  GERRY_ABI_LAYOUT_HASH_HEX,
   GERRY_ABI_VERSION,
   DSP_ABI_VERSION,
   FEATURE_POLISH_ID,
   POLISH_MAGIC,
   POLISH_EXPORT_SYMBOLS,
 } from '../src/abi-constants.generated.mjs';
+import { buildBugReportV1 } from '@gerry-engine/runtime/bugreport';
 import {
   inspectHeadersFile,
   inspectLiveUrlHeaders,
@@ -170,8 +172,8 @@ describe('Wave 3: ABI v4 constants, --allow-custom-repo, doctor & upgrade --migr
       join(root, 'gerry.lock.json'),
       JSON.stringify({
         schemaVersion: 1,
-        engine: '0.6.5',
-        tag: 'v0.6.5',
+        engine: '0.6.6',
+        tag: 'v0.6.6',
         repo: 'custom-org/custom-gerry',
         signerWorkflow: 'custom-org/custom-gerry/.github/workflows/release.yml',
         abiVersion: '0x00040000',
@@ -395,8 +397,8 @@ describe('Wave 3: ABI v4 constants, --allow-custom-repo, doctor & upgrade --migr
 
     const v4Manifest = {
       schemaVersion: 1,
-      engine: '0.6.5',
-      tag: 'v0.6.5',
+      engine: '0.6.6',
+      tag: 'v0.6.6',
       repo: 'ClaudTheToad/gerry-engine',
       signerWorkflow: 'ClaudTheToad/gerry-engine/.github/workflows/release.yml',
       abiVersion: '0x00040000',
@@ -407,7 +409,7 @@ describe('Wave 3: ABI v4 constants, --allow-custom-repo, doctor & upgrade --migr
     // Dry-run succeeds without --migrate-abi and outputs ABI migration checklist + src/gscnb scan
     const dryRes = await upgradeProject({
       projectRoot: root,
-      to: '0.6.5',
+      to: '0.6.6',
       manifest: v4Manifest,
       dryRun: true,
       noFetch: true,
@@ -425,7 +427,7 @@ describe('Wave 3: ABI v4 constants, --allow-custom-repo, doctor & upgrade --migr
     await expect(
       upgradeProject({
         projectRoot: root,
-        to: '0.6.5',
+        to: '0.6.6',
         manifest: v4Manifest,
         noFetch: true,
         quiet: true,
@@ -632,5 +634,116 @@ describe('Wave 3: Security prototype pollution & Object.hasOwn + W3-2 gerry.bugr
     );
     expect(directSim.ok).toBe(true);
     expect(directSim.summary.bugReport?.schema).toBe('gerry.bugreport/1');
+  });
+
+  it('round-trips a browser runtime buildBugReportV1() bundle through validateBugReport and gerry sim --trace', async () => {
+    const root = makeTempDir('gerry-runtime-bugreport-roundtrip-');
+    const wasmDir = join(root, 'public/wasm');
+    mkdirSync(wasmDir, { recursive: true });
+    writeFileSync(
+      join(wasmDir, 'gerry_sim_simd128.wasm'),
+      makeSyntheticAbiWasm('sim_abi_version', GERRY_ABI_VERSION, 0x00),
+    );
+    writeFileSync(
+      join(wasmDir, 'gerry_sim_deterministic.wasm'),
+      makeSyntheticAbiWasm('sim_abi_version', GERRY_ABI_VERSION, 0x75),
+    );
+
+    mkdirSync(join(root, 'src'), { recursive: true });
+    writeFileSync(
+      join(root, 'src/game.mjs'),
+      'export default { manifest: { id: "runtime-bugreport-rt", world: { dim: 3 } }, setup() {} };\n',
+      'utf8',
+    );
+
+    const browserBundle = await buildBugReportV1({
+      createdAt: '2027-01-01T00:00:00.000Z',
+      crossOriginIsolated: true,
+      userAgent: 'Mozilla/5.0 GerryTest/1.0',
+      viewport: { width: 1280, height: 720, pixelRatio: 1 },
+      dspAbiVersion: DSP_ABI_VERSION,
+      cspViolations: [
+        {
+          blockedUri: 'https://evil.example/payload.js?token=secret123',
+          violatedDirective: 'script-src-elem',
+          effectiveDirective: 'script-src-elem',
+          timestampMs: 123,
+        },
+      ],
+      capture: {
+        engineVersion: '0.6.6',
+        abiVersion: GERRY_ABI_VERSION,
+        layoutHash: GERRY_ABI_LAYOUT_HASH_HEX,
+        buildCaps: 0x03,
+        deterministicWasm: true,
+        dim: 3,
+        seed: 42,
+        sceneHash: null,
+        backend: 'webgpu',
+        rendererInfo: 'Three.js r188 WebGPURenderer',
+        hostMode: 'worker-sab',
+        simUrl: 'http://localhost:5173/wasm/gerry_sim_simd128.wasm?token=abc',
+        simSha256: 'deadbeefcafebabe',
+        simDiagnostics: null,
+        polish: null,
+        truthHash: '0x1122334455667788',
+        errors: ['Failed C:\\Users\\alice\\game.mjs for bob@example.org'],
+        deviceLostEvents: [],
+        ticks: [
+          {
+            tick: 0,
+            dt: 1 / 60,
+            actions: ['jump'],
+            axes: { moveX: 0, moveY: 1, lookX: 0, lookY: 0, triggerL: 0, triggerR: 0 },
+          },
+        ],
+        checkpoints: [{ tick: 1, stateHash: '0x1122334455667788' }],
+      },
+    });
+
+    expect(browserBundle.schema).toBe('gerry.bugreport/1');
+    expect(browserBundle.redacted).toBe(true);
+    expect(browserBundle.environment.engineVersion).toBe('0.6.6');
+    expect(browserBundle.environment.cliVersion).toBeNull();
+    expect(browserBundle.environment.nodeVersion).toBeNull();
+    expect(browserBundle.abi.abiVersion).toBe(GERRY_ABI_VERSION);
+    expect(browserBundle.abi.dspAbiVersion).toBe(DSP_ABI_VERSION);
+    expect(browserBundle.diagnostics.errorCount).toBe(1);
+    expect(browserBundle.diagnostics.warningCount).toBe(1);
+    expect(browserBundle.diagnostics.errors[0]).not.toContain('bob@example.org');
+    expect(browserBundle.diagnostics.errors[0]).not.toContain('alice');
+    expect(validateBugReport(browserBundle, { rootDir: root })).toEqual({ ok: true, diagnostics: [] });
+
+    const bundlePath = join(root, 'browser-bug-bundle.json');
+    writeFileSync(bundlePath, JSON.stringify(browserBundle, null, 2), 'utf8');
+
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((m) => logs.push(String(m)));
+
+    const simExit = await runSimCommand(
+      ['--trace', bundlePath, '--root', root, '--wasm-dir', wasmDir, '--assert-determinism', '--json'],
+      {
+        cwd: root,
+        createHeadlessGame: vi.fn(async (opts: { deterministicWasm?: boolean }) => ({
+          dim: 3,
+          seed: 42,
+          tick: 1,
+          deterministicWasm: Boolean(opts.deterministicWasm),
+          step() {},
+          async stepTicks() {},
+          exportTrace: () => browserBundle.trace,
+          stateHash: () => '0x1122334455667788',
+          drainAudioEvents: () => [],
+          spatialOracle: () => ({ ok: true, categories: {}, diagnostics: [] }),
+          async dispose() {},
+        })),
+      },
+    );
+    expect(simExit).toBe(0);
+    const env = JSON.parse(logs.at(-1)!);
+    expect(env.ok).toBe(true);
+    expect(env.summary.bugReport.schema).toBe('gerry.bugreport/1');
+    expect(env.summary.bugReport.recordedDeterministicWasm).toBe(true);
+    expect(env.summary.bugReport.currentWasmDeterministic).toBe(true);
   });
 });

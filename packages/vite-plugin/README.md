@@ -1,6 +1,6 @@
 # @gerry-engine/vite-plugin
 
-Vite 8 plugins for **Gerry Engine v0.6.5** applications:
+Vite 8 plugins for **Gerry Engine v0.6.6** applications:
 
 - Cross-Origin Isolation (`COOP: same-origin`, `COEP: require-corp`, `CORP: same-origin`) for `SharedArrayBuffer` + `OffscreenCanvas` (Mode A)
 - Layered strict Content-Security-Policy (`'wasm-unsafe-eval'` only on document & engine worker; `'unsafe-eval'` strictly quarantined inside `basis-transcoder.worker*`)

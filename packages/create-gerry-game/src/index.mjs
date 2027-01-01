@@ -245,8 +245,6 @@ export function buildLockJsonFromManifest(manifest, mode = '3d') {
       'ClaudTheToad/gerry-engine/.github/workflows/release.yml',
     abiVersion: manifest.abiVersion ?? '0x00040000',
     dspAbiVersion: manifest.dspAbiVersion ?? '0x00040000',
-    abiVersion: manifest.abiVersion ?? '0x00030000',
-    dspAbiVersion: manifest.dspAbiVersion ?? '0x00030000',
     mode,
     attestationBundle: manifest.attestationBundle ?? 'attestation.sigstore.json',
     files: selectedFiles.map((f) => ({

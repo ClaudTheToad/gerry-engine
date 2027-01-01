@@ -1,6 +1,6 @@
 import { DSP_ABI_VERSION } from '@gerry-engine/abi';
 import type { RenderBackendKind } from '@gerry-engine/renderer-webgpu';
-import { type SimDiagnosticsSnapshot, formatAbiVersion } from './errors';
+import { type SimDiagnosticsSnapshot } from './errors';
 import type {
   BugReportRuntimeCapture,
   BugReportTraceCheckpoint,
@@ -22,18 +22,35 @@ export interface BugReportTraceV1 {
   readonly checkpoints: readonly BugReportTraceCheckpoint[];
 }
 
+export interface BugReportCheckEntry {
+  readonly name: string;
+  readonly status: 'pass' | 'warn' | 'fail';
+  readonly code?: string;
+  readonly detail?: string;
+}
+
 export interface GerryBugReportV1 {
   readonly schema: 'gerry.bugreport/1';
   readonly createdAt: string;
-  readonly engineVersion: string;
+  readonly redacted: true;
+  readonly truthHash: string | null;
   readonly abi: {
-    readonly simAbiVersion: string;
-    readonly layoutHash: string;
-    readonly dspAbiVersion?: string;
-    readonly buildCaps: number;
+    readonly abiVersion: number;
+    readonly abiVersionHex: string;
+    readonly abiMajor: number;
+    readonly abiLayoutHash: string | null;
+    readonly dspAbiVersion: number;
+    readonly dspAbiVersionHex: string;
+    readonly dspAbiMajor: number;
     readonly deterministicWasm: boolean;
+    readonly buildCaps: number;
   };
   readonly environment: {
+    readonly cliVersion: string | null;
+    readonly engineVersion: string | null;
+    readonly nodeVersion: string | null;
+    readonly platform: string;
+    readonly arch: string;
     readonly backend: RenderBackendKind;
     readonly renderer?: string;
     readonly crossOriginIsolated: boolean;
@@ -46,19 +63,24 @@ export interface GerryBugReportV1 {
     };
   };
   readonly wasm: {
+    readonly statusOk: boolean;
+    readonly buildCaps: number;
     readonly simUrlBasename: string;
     readonly simSha256?: string;
     readonly dspSha256?: string;
   };
   readonly diagnostics: {
+    readonly ok: boolean;
+    readonly doctorOk: boolean;
+    readonly errorCount: number;
+    readonly warningCount: number;
+    readonly checks: readonly BugReportCheckEntry[];
     readonly simDiagnostics: SimDiagnosticsSnapshot | null;
     readonly polish: PolishSnapshotTelemetry | null;
     readonly errors: readonly string[];
     readonly deviceLostEvents: readonly DeviceLostTelemetryEvent[];
     readonly cspViolations: readonly CspViolationTelemetryEvent[];
   };
-  readonly truthHash?: string;
-  readonly redacted: true;
   readonly trace: BugReportTraceV1;
 }
 
@@ -71,7 +93,7 @@ export interface BuildBugReportOptions {
     readonly height: number;
     readonly pixelRatio: number;
   };
-  readonly dspAbiVersion?: string;
+  readonly dspAbiVersion?: number | string;
   readonly dspSha256?: string;
   readonly cspViolations?: readonly CspViolationTelemetryEvent[];
   readonly createdAt?: string;
@@ -178,6 +200,26 @@ async function trySha256Url(rawUrl: string): Promise<string | undefined> {
   }
 }
 
+function resolveAbiVersionWord(input: number | string | undefined, fallback: number): number {
+  if (typeof input === 'number' && Number.isFinite(input) && input >= 0) {
+    return input >>> 0;
+  }
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    const hexMatch = /0x([0-9a-fA-F]{1,8})/.exec(trimmed);
+    if (hexMatch) {
+      return Number.parseInt(hexMatch[1]!, 16) >>> 0;
+    }
+    const semMatch = /^v?(\d+)(?:\.(\d+))?/.exec(trimmed);
+    if (semMatch) {
+      const major = Number.parseInt(semMatch[1]!, 10) & 0xffff;
+      const minor = Number.parseInt(semMatch[2] ?? '0', 10) & 0xffff;
+      return ((major << 16) | minor) >>> 0;
+    }
+  }
+  return fallback >>> 0;
+}
+
 /**
  * Formats and redacts a schema-valid `gerry.bugreport/1` diagnostic bundle containing a replayable `gerry.trace/1`.
  */
@@ -240,23 +282,95 @@ export async function buildBugReportV1(
     checkpoints: traceCheckpoints,
   };
 
-  const simAbiStr = `${formatAbiVersion(capture.abiVersion)} (0x${(capture.abiVersion >>> 0).toString(16).padStart(8, '0')})`;
-  const dspAbiStr =
-    opts.dspAbiVersion ??
-    `${formatAbiVersion(DSP_ABI_VERSION)} (0x${DSP_ABI_VERSION.toString(16).padStart(8, '0')})`;
+  const simAbiNum = resolveAbiVersionWord(capture.abiVersion, 0x0004_0000);
+  const simAbiHex = `0x${simAbiNum.toString(16).padStart(8, '0')}`;
+  const simAbiMajor = (simAbiNum >>> 16) & 0xffff;
+  const dspAbiNum = resolveAbiVersionWord(opts.dspAbiVersion, DSP_ABI_VERSION);
+  const dspAbiHex = `0x${dspAbiNum.toString(16).padStart(8, '0')}`;
+  const dspAbiMajor = (dspAbiNum >>> 16) & 0xffff;
+
+  const redactedErrors = capture.errors.map((e) => redactBugReportString(e));
+  const redactedDeviceLost = capture.deviceLostEvents.map((ev) => ({
+    ...ev,
+    api: redactBugReportString(ev.api),
+    message: redactBugReportString(ev.message),
+    ...(ev.reason ? { reason: redactBugReportString(ev.reason) } : {}),
+  }));
+  const redactedCsp = (opts.cspViolations ?? []).map((csp) => ({
+    ...csp,
+    blockedUri: redactBugReportString(csp.blockedUri),
+    violatedDirective: redactBugReportString(csp.violatedDirective),
+    ...(csp.effectiveDirective
+      ? { effectiveDirective: redactBugReportString(csp.effectiveDirective) }
+      : {}),
+  }));
+
+  const simDiagFailed =
+    capture.simDiagnostics !== null && capture.simDiagnostics.lastStatusCode !== 0;
+  const fatalDeviceLostCount = redactedDeviceLost.filter((e) => !e.recovered).length;
+  const recoveredDeviceLostCount = redactedDeviceLost.length - fatalDeviceLostCount;
+  const errorCount =
+    redactedErrors.length + (simDiagFailed ? 1 : 0) + fatalDeviceLostCount;
+  const warningCount = redactedCsp.length + recoveredDeviceLostCount;
+  const checks: BugReportCheckEntry[] = [
+    {
+      name: 'sim-diagnostics',
+      status: simDiagFailed ? 'fail' : 'pass',
+      detail: capture.simDiagnostics
+        ? `${capture.simDiagnostics.statusName} (heap ${capture.simDiagnostics.heapUsedBytes}/${capture.simDiagnostics.heapLimitBytes})`
+        : 'No simulation init error recorded.',
+    },
+    ...(redactedDeviceLost.length > 0
+      ? [
+          {
+            name: 'gpu-device-lost',
+            status: (fatalDeviceLostCount > 0 ? 'fail' : 'warn') as 'fail' | 'warn',
+            detail: `${redactedDeviceLost.length} device-lost event(s) (${recoveredDeviceLostCount} recovered).`,
+          },
+        ]
+      : []),
+    ...(redactedCsp.length > 0
+      ? [
+          {
+            name: 'csp-violations',
+            status: 'warn' as const,
+            detail: `${redactedCsp.length} CSP violation(s) captured.`,
+          },
+        ]
+      : []),
+    ...(redactedErrors.length > 0
+      ? [
+          {
+            name: 'runtime-errors',
+            status: 'fail' as const,
+            detail: redactedErrors[0]!,
+          },
+        ]
+      : []),
+  ];
 
   return {
     schema: 'gerry.bugreport/1',
     createdAt: opts.createdAt ?? new Date().toISOString(),
-    engineVersion: capture.engineVersion,
+    redacted: true,
+    truthHash: capture.truthHash ?? null,
     abi: {
-      simAbiVersion: simAbiStr,
-      layoutHash: capture.layoutHash,
-      dspAbiVersion: dspAbiStr,
-      buildCaps: capture.buildCaps >>> 0,
+      abiVersion: simAbiNum,
+      abiVersionHex: simAbiHex,
+      abiMajor: simAbiMajor,
+      abiLayoutHash: capture.layoutHash || null,
+      dspAbiVersion: dspAbiNum,
+      dspAbiVersionHex: dspAbiHex,
+      dspAbiMajor: dspAbiMajor,
       deterministicWasm: Boolean(capture.deterministicWasm),
+      buildCaps: capture.buildCaps >>> 0,
     },
     environment: {
+      cliVersion: null,
+      engineVersion: capture.engineVersion || null,
+      nodeVersion: null,
+      platform: 'browser',
+      arch: 'wasm32',
       backend: capture.backend,
       ...(capture.rendererInfo
         ? { renderer: redactBugReportString(capture.rendererInfo) }
@@ -271,31 +385,24 @@ export async function buildBugReportV1(
       },
     },
     wasm: {
+      statusOk: !simDiagFailed,
+      buildCaps: capture.buildCaps >>> 0,
       simUrlBasename: basenameFromUrl(capture.simUrl),
       ...(simSha256 ? { simSha256 } : {}),
       ...(opts.dspSha256 ? { dspSha256: opts.dspSha256 } : {}),
     },
     diagnostics: {
+      ok: errorCount === 0,
+      doctorOk: errorCount === 0,
+      errorCount,
+      warningCount,
+      checks,
       simDiagnostics: capture.simDiagnostics,
       polish: capture.polish,
-      errors: capture.errors.map((e) => redactBugReportString(e)),
-      deviceLostEvents: capture.deviceLostEvents.map((ev) => ({
-        ...ev,
-        api: redactBugReportString(ev.api),
-        message: redactBugReportString(ev.message),
-        ...(ev.reason ? { reason: redactBugReportString(ev.reason) } : {}),
-      })),
-      cspViolations: (opts.cspViolations ?? []).map((csp) => ({
-        ...csp,
-        blockedUri: redactBugReportString(csp.blockedUri),
-        violatedDirective: redactBugReportString(csp.violatedDirective),
-        ...(csp.effectiveDirective
-          ? { effectiveDirective: redactBugReportString(csp.effectiveDirective) }
-          : {}),
-      })),
+      errors: redactedErrors,
+      deviceLostEvents: redactedDeviceLost,
+      cspViolations: redactedCsp,
     },
-    ...(capture.truthHash ? { truthHash: capture.truthHash } : {}),
-    redacted: true,
     trace,
   };
 }

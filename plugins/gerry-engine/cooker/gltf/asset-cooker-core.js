@@ -1,3 +1,4 @@
+// gerry-cooker-core-source-sha256: 9dce3177bfedab0782950e68c5f2009165481b9f8d0cae8efbff725ade86f31a
 import { loadMeshoptimizer } from "./read-glb.mjs";
 
 // \0gerry-cooker-meshopt

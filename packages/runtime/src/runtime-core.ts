@@ -244,6 +244,7 @@ import {
 import { loadSimWasmModule } from './wasm-loader';
 import {
   assertFeatureEntryVersion,
+  assertNoPrototypePollution,
   assertSimAbiCompatible,
   assertSimInitStatus,
   decodeSimDiagnostics,
@@ -994,6 +995,7 @@ export class EngineRuntimeCore {
               const text = new TextDecoder('utf-8', { fatal: true }).decode(rawBuf);
               if (cleanPath.endsWith('.gscene.json') || text.trimStart().startsWith('{')) {
                 parsedJson = JSON.parse(text) as ParsedBootSceneJson;
+                assertNoPrototypePollution(parsedJson, resolvedSceneUrl);
                 sceneData = parsedJson;
               } else if (!gcolBytes) {
                 gcolBytes = new Uint8Array(rawBuf);
@@ -1001,6 +1003,7 @@ export class EngineRuntimeCore {
             }
           } else if (typeof resp.json === 'function') {
             parsedJson = (await resp.json()) as ParsedBootSceneJson;
+            assertNoPrototypePollution(parsedJson, resolvedSceneUrl);
             sceneData = parsedJson;
           }
           if (parsedJson && !gcolBytes) {

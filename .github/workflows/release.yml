@@ -235,10 +235,7 @@ jobs:
             test -f "apps/bench-harness/dist/wasm/${wasm}"
           done
           node packages/cli/bin/gerry.mjs doctor --bundle apps/sandbox/dist --json
-          # Wave 2 converts apps/bench-harness to lazy runtime subpaths; keep non-blocking until Wave 2 lands.
-          if ! node packages/cli/bin/gerry.mjs doctor --bundle apps/bench-harness/dist --json; then
-            echo "::warning::gerry doctor --bundle apps/bench-harness/dist reported Mode A errors (tracked until Wave 2)."
-          fi
+          node packages/cli/bin/gerry.mjs doctor --bundle apps/bench-harness/dist --json
 
       - name: Package deterministic release artifacts, crates, release-manifest.json, template/plugin tarballs, and SHA-256 checksums
         env:
