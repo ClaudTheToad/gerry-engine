@@ -2,8 +2,14 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { build as viteBuild } from 'vite';
+import ts from 'typescript';
+import { createServer, build as viteBuild } from 'vite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { KeybindRegistry } from '@gerry-engine/platform-input';
+import { createHeadlessGame } from '@gerry-engine/gameplay/headless';
+import { createGameplayHost } from '../../../packages/gameplay/src/host';
+import type { GameDefinition, GerryDiagnostic } from '@gerry-engine/gameplay';
+import { cookScene, inspectDistBundle } from '../../cli/src/index.mjs';
 import { createBasisEsmShimPlugin, gerryEngine } from '../../vite-plugin/src/index.mjs';
 import {
   applyTemplatePlaceholders,
@@ -121,9 +127,10 @@ describe('create-gerry-game', () => {
       '.gitignore',
       '.npmrc',
       '.nvmrc',
-      'LICENSE-APACHE',
-      'LICENSE-MIT',
+      'AGENTS.md',
+      'LICENSE-CC-BY-4.0',
       'README.md',
+      'assets/level.gscene.json',
       'e2e/smoke.spec.ts',
       'gerry.config.json',
       'gerry.lock.json',
@@ -178,6 +185,33 @@ describe('create-gerry-game', () => {
     ]);
     expect(lock.files[0].sha256).toBe('a'.repeat(64));
 
+    const readmeMd = readFileSync(join(result.targetDir, 'README.md'), 'utf8');
+    expect(readmeMd).not.toContain('-- --bundle dist');
+    expect(readmeMd).toContain('pnpm exec gerry doctor --bundle dist');
+
+    const agentsMd = readFileSync(join(result.targetDir, 'AGENTS.md'), 'utf8');
+    const agentsLines = agentsMd.trimEnd().split(/\r?\n/);
+    expect(agentsLines.length).toBeLessThanOrEqual(60);
+    for (const token of [
+      'v0.6.1',
+      './node_modules/@gerry-engine/cli/schemas/gerry-scene.v1.schema.json',
+      "behavior('init'",
+      'game.send',
+      'game.call',
+      'BodyDesc.scale',
+      'nav2d',
+      'gerry cook',
+      'gerry inspect',
+      'gerry sim',
+      'gerry doctor',
+      '@gerry-engine/runtime/flags',
+      '@gerry-engine/runtime/bootstrap',
+      '@gerry-engine/runtime/inspector',
+      '@gerry-engine/gameplay/worker',
+    ]) {
+      expect(agentsMd, `AGENTS.md missing '${token}'`).toContain(token);
+    }
+
     const viteCfg = readFileSync(join(result.targetDir, 'vite.config.ts'), 'utf8');
     expect(viteCfg).toContain("from '@gerry-engine/vite-plugin'");
     expect(viteCfg).toContain('gerryEngine(');
@@ -187,6 +221,21 @@ describe('create-gerry-game', () => {
     expect(gameTs).toContain("from '@gerry-engine/gameplay'");
     expect(gameTs).toContain('defineGame(');
     expect(gameTs).toContain('.gscnb');
+    expect(gameTs).toContain("applyLookPreset('golden-hour')");
+    expect(gameTs).toContain('materialPreset');
+    expect(gameTs).toContain('specularAa: true');
+    const levelScene = JSON.parse(
+      readFileSync(join(result.targetDir, 'assets/level.gscene.json'), 'utf8'),
+    );
+    expect(levelScene.schema).toBe('gerry.scene/1');
+    expect(levelScene.dim).toBe(3);
+    expect(levelScene.environment?.preset).toBe('golden-hour');
+    const sceneCookSummary = cookScene(join(result.targetDir, 'assets/level.gscene.json'), {
+      root: result.targetDir,
+      strict: true,
+    });
+    expect(sceneCookSummary.status).toBe('ok');
+    expect(sceneCookSummary.errorCount).toBe(0);
     expect(readFileSync(join(result.targetDir, 'src/game.worker.ts'), 'utf8')).toContain(
       "from '@gerry-engine/gameplay/worker'",
     );
@@ -243,6 +292,22 @@ describe('create-gerry-game', () => {
     expect(game2dTs).toContain('gravity: [0, -9.81, 0]');
     expect(game2dTs).toContain('gerry_sim_2d_*.wasm');
     expect(game2dTs).toContain('platformer2d');
+    expect(game2dTs).toContain("behavior('init'");
+    expect(game2dTs).toContain("applyLookPreset('studio-clean')");
+    expect(game2dTs).toContain('materialPreset');
+    expect(game2dTs).not.toMatch(/\)\s*=>\s*\{[\s\S]*?const player = g\.world\.spawnBody/);
+    const level2dScene = JSON.parse(
+      readFileSync(join(target, 'assets/level.gscene.json'), 'utf8'),
+    );
+    expect(level2dScene.dim).toBe(2);
+    expect(level2dScene.environment?.preset).toBe('studio-clean');
+    expect(existsSync(join(target, 'AGENTS.md'))).toBe(true);
+    const agents2d = readFileSync(join(target, 'AGENTS.md'), 'utf8');
+    expect(agents2d.trimEnd().split(/\r?\n/).length).toBeLessThanOrEqual(60);
+    expect(agents2d).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
+    const readme2d = readFileSync(join(target, 'README.md'), 'utf8');
+    expect(readme2d).toContain('npx gerry doctor --bundle dist');
+    expect(readme2d).not.toContain('-- --bundle dist');
     const main2dTs = readFileSync(join(target, 'src/main.ts'), 'utf8');
     expect(main2dTs).toContain('dim: 2');
     expect(main2dTs).toContain("await import('@gerry-engine/gameplay')");
@@ -318,13 +383,18 @@ describe('create-gerry-game', () => {
       '@gerry-engine/abi': resolve(REPO_ROOT, 'packages/abi/src/index.ts'),
       '@gerry-engine/audio': resolve(REPO_ROOT, 'packages/audio/src/index.ts'),
       '@gerry-engine/audio-host': resolve(REPO_ROOT, 'packages/audio-host/src/index.ts'),
+      '@gerry-engine/gameplay/headless': resolve(REPO_ROOT, 'packages/gameplay/src/headless.ts'),
       '@gerry-engine/gameplay/worker': resolve(REPO_ROOT, 'packages/gameplay/src/worker.ts'),
+      '@gerry-engine/gameplay/scene': resolve(REPO_ROOT, 'packages/gameplay/src/scene.ts'),
+      '@gerry-engine/gameplay/unstable': resolve(REPO_ROOT, 'packages/gameplay/src/unstable.ts'),
       '@gerry-engine/gameplay': resolve(REPO_ROOT, 'packages/gameplay/src/index.ts'),
       '@gerry-engine/platform-input': resolve(REPO_ROOT, 'packages/platform-input/src/index.ts'),
+      '@gerry-engine/renderer-webgpu/look': resolve(REPO_ROOT, 'packages/renderer-webgpu/src/look.ts'),
       '@gerry-engine/renderer-webgpu': resolve(REPO_ROOT, 'packages/renderer-webgpu/src/index.ts'),
       '@gerry-engine/runtime/flags': resolve(REPO_ROOT, 'packages/runtime/src/flags.ts'),
       '@gerry-engine/runtime/bootstrap': resolve(REPO_ROOT, 'packages/runtime/src/bootstrap.ts'),
       '@gerry-engine/runtime/inspector': resolve(REPO_ROOT, 'packages/runtime/src/inspector.ts'),
+      '@gerry-engine/runtime/look': resolve(REPO_ROOT, 'packages/runtime/src/look.ts'),
       '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/src/index.ts'),
       '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
     };
@@ -368,8 +438,327 @@ describe('create-gerry-game', () => {
       eagerBytes += Buffer.byteLength(code, 'utf8');
       expect(code).not.toMatch(/\b(?:__THREE__|THREE\.REVISION|WebGPURenderer)\b/);
     }
-    expect(eagerBytes).toBeLessThan(102_400);
+    expect(eagerBytes).toBeLessThan(10_240);
+    const bundleChecks = inspectDistBundle(outDir, {
+      projectRoot: res.targetDir,
+      maxEntryBytes: 10_240,
+    });
+    expect(bundleChecks.every((c: { status: string }) => c.status === 'pass')).toBe(true);
     expect(existsSync(join(outDir, 'scenes', 'level.gscnb'))).toBe(true);
     expect(Buffer.compare(readFileSync(join(outDir, 'scenes', 'level.gscnb')), gscnbBytes)).toBe(0);
+  }, 30_000);
+
+  it('typechecks scaffolded v0.6 Look-Dev 3D starter (tsc --noEmit parity) and runs deterministically in headless sim', async () => {
+    const root = makeTempDir('gerry-scaffold-v06-');
+    const res = scaffoldProject({
+      cwd: root,
+      projectDir: 'lookdev-starter-3d',
+      mode: '3d',
+      noInstall: true,
+      noGit: true,
+      quiet: true,
+    });
+
+    const scaffoldTsConfig = JSON.parse(readFileSync(join(res.targetDir, 'tsconfig.json'), 'utf8'));
+    const testCfg = JSON.parse(readFileSync(join(REPO_ROOT, 'tsconfig.test.json'), 'utf8'));
+    const converted = ts.convertCompilerOptionsFromJson(
+      {
+        ...scaffoldTsConfig.compilerOptions,
+        types: ['node', '@webgpu/types'],
+        baseUrl: REPO_ROOT,
+        paths: testCfg.compilerOptions.paths,
+        noEmit: true,
+        skipLibCheck: true,
+      },
+      res.targetDir,
+    );
+    expect(converted.errors).toEqual([]);
+
+    const entryFiles = [
+      join(res.targetDir, 'src/main.ts'),
+      join(res.targetDir, 'src/game.ts'),
+      join(res.targetDir, 'src/game.worker.ts'),
+    ];
+    const program = ts.createProgram(entryFiles, converted.options);
+    const diagnostics = entryFiles.flatMap((file) => {
+      const sf = program.getSourceFile(file);
+      return sf
+        ? [...program.getSyntacticDiagnostics(sf), ...program.getSemanticDiagnostics(sf)]
+        : [];
+    });
+    expect(
+      diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n')),
+    ).toEqual([]);
+
+    const aliasMap: Record<string, string> = {
+      '@gerry-engine/abi': resolve(REPO_ROOT, 'packages/abi/src/index.ts'),
+      '@gerry-engine/audio': resolve(REPO_ROOT, 'packages/audio/src/index.ts'),
+      '@gerry-engine/audio-host': resolve(REPO_ROOT, 'packages/audio-host/src/index.ts'),
+      '@gerry-engine/gameplay/headless': resolve(REPO_ROOT, 'packages/gameplay/src/headless.ts'),
+      '@gerry-engine/gameplay/worker': resolve(REPO_ROOT, 'packages/gameplay/src/worker.ts'),
+      '@gerry-engine/gameplay/scene': resolve(REPO_ROOT, 'packages/gameplay/src/scene.ts'),
+      '@gerry-engine/gameplay/unstable': resolve(REPO_ROOT, 'packages/gameplay/src/unstable.ts'),
+      '@gerry-engine/gameplay': resolve(REPO_ROOT, 'packages/gameplay/src/index.ts'),
+      '@gerry-engine/platform-input': resolve(REPO_ROOT, 'packages/platform-input/src/index.ts'),
+      '@gerry-engine/renderer-webgpu/look': resolve(REPO_ROOT, 'packages/renderer-webgpu/src/look.ts'),
+      '@gerry-engine/renderer-webgpu': resolve(REPO_ROOT, 'packages/renderer-webgpu/src/index.ts'),
+      '@gerry-engine/runtime/flags': resolve(REPO_ROOT, 'packages/runtime/src/flags.ts'),
+      '@gerry-engine/runtime/bootstrap': resolve(REPO_ROOT, 'packages/runtime/src/bootstrap.ts'),
+      '@gerry-engine/runtime/inspector': resolve(REPO_ROOT, 'packages/runtime/src/inspector.ts'),
+      '@gerry-engine/runtime/look': resolve(REPO_ROOT, 'packages/runtime/src/look.ts'),
+      '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/src/index.ts'),
+      '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
+    };
+    const server = await createServer({
+      root: res.targetDir,
+      configFile: false,
+      logLevel: 'silent',
+      resolve: { alias: aliasMap },
+      server: { middlewareMode: true },
+      optimizeDeps: { noDiscovery: true },
+    });
+    let gameDef: GameDefinition;
+    try {
+      gameDef = (await server.ssrLoadModule('/src/game.ts')).default as GameDefinition;
+    } finally {
+      await server.close();
+    }
+
+    const runDeterminismPass = async () => {
+      const session = await createHeadlessGame({
+        game: gameDef,
+        rootDir: REPO_ROOT,
+        dim: 3,
+        seed: 1,
+        deterministicWasm: true,
+        strict: 'throw',
+      });
+      try {
+        expect(session.game.scene.getLook().preset).toBe('golden-hour');
+        expect(session.game.scene.getLook().sky.enabled).toBe(true);
+        session.step(60);
+        session.setInput({ actions: ['toss'] });
+        session.step(60);
+        expect(session.diagnostics).toEqual([]);
+        const oracleReport = session.oracle().runAll({
+          spawns: {},
+          settle: { ticks: 30, maxDriftM: 0.25 },
+          penetrations: {},
+        });
+        expect(oracleReport.summary.errors).toBe(0);
+        return session.stateHash();
+      } finally {
+        await session.dispose();
+      }
+    };
+
+    const hashA = await runDeterminismPass();
+    const hashB = await runDeterminismPass();
+    expect(hashA).toBe(hashB);
+    expect(hashA).not.toBe('0x0000000000000000');
+  }, 30_000);
+
+  it('boots both 3D and 2D scaffolded src/game.ts headlessly with strict: "throw" (0 diagnostics) and registers Mode A READY.manifestMeta keybinds', async () => {
+    const root = makeTempDir('gerry-scaffold-modea-');
+    const res3d = scaffoldProject({
+      cwd: root,
+      projectDir: 'app-3d',
+      mode: '3d',
+      noInstall: true,
+      noGit: true,
+      quiet: true,
+    });
+    const res2d = scaffoldProject({
+      cwd: root,
+      projectDir: 'app-2d',
+      mode: '2d',
+      noInstall: true,
+      noGit: true,
+      quiet: true,
+    });
+
+    const aliasMap: Record<string, string> = {
+      '@gerry-engine/abi': resolve(REPO_ROOT, 'packages/abi/src/index.ts'),
+      '@gerry-engine/audio': resolve(REPO_ROOT, 'packages/audio/src/index.ts'),
+      '@gerry-engine/audio-host': resolve(REPO_ROOT, 'packages/audio-host/src/index.ts'),
+      '@gerry-engine/gameplay/headless': resolve(REPO_ROOT, 'packages/gameplay/src/headless.ts'),
+      '@gerry-engine/gameplay/worker': resolve(REPO_ROOT, 'packages/gameplay/src/worker.ts'),
+      '@gerry-engine/gameplay/scene': resolve(REPO_ROOT, 'packages/gameplay/src/scene.ts'),
+      '@gerry-engine/gameplay/unstable': resolve(REPO_ROOT, 'packages/gameplay/src/unstable.ts'),
+      '@gerry-engine/gameplay': resolve(REPO_ROOT, 'packages/gameplay/src/index.ts'),
+      '@gerry-engine/platform-input': resolve(REPO_ROOT, 'packages/platform-input/src/index.ts'),
+      '@gerry-engine/renderer-webgpu/look': resolve(REPO_ROOT, 'packages/renderer-webgpu/src/look.ts'),
+      '@gerry-engine/renderer-webgpu': resolve(REPO_ROOT, 'packages/renderer-webgpu/src/index.ts'),
+      '@gerry-engine/runtime/flags': resolve(REPO_ROOT, 'packages/runtime/src/flags.ts'),
+      '@gerry-engine/runtime/bootstrap': resolve(REPO_ROOT, 'packages/runtime/src/bootstrap.ts'),
+      '@gerry-engine/runtime/inspector': resolve(REPO_ROOT, 'packages/runtime/src/inspector.ts'),
+      '@gerry-engine/runtime/look': resolve(REPO_ROOT, 'packages/runtime/src/look.ts'),
+      '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/src/index.ts'),
+      '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
+    };
+
+    const loadScaffoldedGame = async (projectDir: string): Promise<GameDefinition> => {
+      const server = await createServer({
+        root: projectDir,
+        configFile: false,
+        logLevel: 'silent',
+        resolve: { alias: aliasMap },
+        server: { middlewareMode: true },
+        optimizeDeps: { noDiscovery: true },
+      });
+      try {
+        const mod = await server.ssrLoadModule('/src/game.ts');
+        return mod.default as GameDefinition;
+      } finally {
+        await server.close();
+      }
+    };
+
+    const [game3d, game2d] = await Promise.all([
+      loadScaffoldedGame(res3d.targetDir),
+      loadScaffoldedGame(res2d.targetDir),
+    ]);
+
+    // 1. Headless execution with strict: 'throw' produces 0 GE_E* diagnostics for BOTH 3D and 2D
+    const s3d = await createHeadlessGame({
+      game: game3d,
+      rootDir: REPO_ROOT,
+      dim: 3,
+      strict: 'throw',
+    });
+    try {
+      s3d.step(5);
+      s3d.setInput({ actions: ['toss'] });
+      s3d.step(2);
+      expect(s3d.diagnostics).toEqual([]);
+      expect(s3d.game.world.inspectLiveEntities().length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await s3d.dispose();
+    }
+
+    const s2d = await createHeadlessGame({
+      game: game2d,
+      rootDir: REPO_ROOT,
+      dim: 2,
+      strict: 'throw',
+    });
+    try {
+      expect(s2d.diagnostics).toEqual([]);
+      expect(s2d.game.world.inspectLiveEntities()).toHaveLength(1);
+      s2d.setInput({ actions: ['jump', 'right', 'spawn'] });
+      s2d.step(5);
+      expect(s2d.diagnostics).toEqual([]);
+      expect(s2d.game.world.inspectLiveEntities()).toHaveLength(2);
+    } finally {
+      await s2d.dispose();
+    }
+
+    // 2. Mode A worker READY.manifestMeta keybind auto-registration for lazy main.ts (`game: () => import('./game')`)
+    const meta3d = createGameplayHost(game3d).getManifestMeta?.();
+    const meta2d = createGameplayHost(game2d).getManifestMeta?.();
+    expect(meta3d?.actions).toEqual({ toss: { keys: ['KeyG'] } });
+    expect(meta2d?.actions).toEqual({
+      jump: { keys: ['Space', 'KeyW', 'ArrowUp'] },
+      left: { keys: ['KeyA', 'ArrowLeft'] },
+      right: { keys: ['KeyD', 'ArrowRight'] },
+      spawn: { keys: ['KeyG'] },
+    });
+
+    vi.resetModules();
+    let activeKeybinds = new KeybindRegistry();
+    let activeMeta: unknown = undefined;
+    let activeDim = 3;
+    vi.doMock('@gerry-engine/runtime/bootstrap', () => ({
+      parseEngineUrlFlags: () => ({
+        forceModeB: false,
+        quality: 'competitive-120hz',
+        aiQuality: 'auto',
+        seed: null,
+        inspector: false,
+        forceWebGL: false,
+        forceSimd128: false,
+        disablePostProcessing: false,
+        disableHud: false,
+        debug: null,
+        navdebug: false,
+        nav: false,
+        debugDraw: false,
+        debugMask: undefined,
+      }),
+      bootstrapEngine: async (opts: { onManifestMeta?: (m: unknown) => void }) => {
+        if (activeMeta) opts.onManifestMeta?.(activeMeta);
+        return {
+          hostMode: 'worker-sab',
+          backend: 'webgpu',
+          inputTransport: {},
+          uiOverlay: {},
+          touchControls: {},
+          nav: {},
+          ai: {},
+          probe: {},
+          keybinds: activeKeybinds,
+          game: { readUiState: () => new Float32Array(16) },
+          gamepadPoller: { triggerDualRumble: async () => true },
+          webHidDualSense: { setAdaptiveTriggers: async () => true },
+          manifestMeta: activeMeta,
+          dim: activeDim,
+          sendGameCommand: () => {},
+          callGameRpc: async () => undefined,
+          dispose: async () => {},
+        };
+      },
+    }));
+
+    try {
+      const { createGame } = await import('@gerry-engine/gameplay');
+      const fakeDoc = {
+        body: { appendChild: (el: unknown) => el },
+        createElement: () => ({}),
+      };
+      const fakeCanvas = { ownerDocument: fakeDoc } as unknown as HTMLCanvasElement;
+
+      // 3D Mode A boot with lazy loader and no opts.manifest
+      activeKeybinds = new KeybindRegistry();
+      activeMeta = meta3d;
+      activeDim = 3;
+      const diags3d: GerryDiagnostic[] = [];
+      await createGame({
+        canvas: fakeCanvas,
+        dim: 3,
+        game: async () => ({ default: game3d }),
+        worker: () => ({}) as Worker,
+        strict: 'throw',
+        onDiagnostic: (d) => diags3d.push(d),
+      });
+      expect(diags3d).toEqual([]);
+      expect(activeKeybinds.resolveCode('KeyG')).toBe(activeKeybinds.getActionId('toss'));
+      expect(activeKeybinds.getActionId('toss')).toBeGreaterThanOrEqual(22);
+
+      // 2D Mode A boot with lazy loader and no opts.manifest
+      activeKeybinds = new KeybindRegistry();
+      activeMeta = meta2d;
+      activeDim = 2;
+      const diags2d: GerryDiagnostic[] = [];
+      await createGame({
+        canvas: fakeCanvas,
+        dim: 2,
+        game: async () => ({ default: game2d }),
+        worker: () => ({}) as Worker,
+        strict: 'throw',
+        onDiagnostic: (d) => diags2d.push(d),
+      });
+      expect(diags2d).toEqual([]);
+      expect(activeKeybinds.resolveCode('Space')).toBe(activeKeybinds.getActionId('jump'));
+      expect(activeKeybinds.resolveCode('KeyW')).toBe(activeKeybinds.getActionId('jump'));
+      expect(activeKeybinds.resolveCode('ArrowUp')).toBe(activeKeybinds.getActionId('jump'));
+      expect(activeKeybinds.resolveCode('KeyA')).toBe(activeKeybinds.getActionId('left'));
+      expect(activeKeybinds.resolveCode('ArrowLeft')).toBe(activeKeybinds.getActionId('left'));
+      expect(activeKeybinds.resolveCode('KeyD')).toBe(activeKeybinds.getActionId('right'));
+      expect(activeKeybinds.resolveCode('ArrowRight')).toBe(activeKeybinds.getActionId('right'));
+      expect(activeKeybinds.resolveCode('KeyG')).toBe(activeKeybinds.getActionId('spawn'));
+    } finally {
+      vi.doUnmock('@gerry-engine/runtime/bootstrap');
+      vi.resetModules();
+    }
   }, 30_000);
 });

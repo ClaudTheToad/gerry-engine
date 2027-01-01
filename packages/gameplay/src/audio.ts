@@ -15,6 +15,7 @@ import {
 } from '@gerry-engine/audio-host';
 import type { SimWasmExports } from '@gerry-engine/runtime';
 import type { GameCommandRingEncoder } from './commands';
+import { type DiagnosticState, emitDiagnostic } from './diagnostics';
 import type {
   Audio,
   AudioReverbParams,
@@ -49,6 +50,8 @@ export class GameplayAudio implements Audio {
   private sampleRateHz = 48_000;
   private nextVoiceToken = 1;
   private readonly spatialVoiceTokens = new Set<number>();
+  private diagState: DiagnosticState | null = null;
+  private inGameSetupPhase = false;
 
   public readonly builtin = {
     rifleShot: BuiltinProceduralAssetId.RifleShot as unknown as SoundId,
@@ -65,11 +68,52 @@ export class GameplayAudio implements Audio {
     encoder: GameCommandRingEncoder,
     audioTransport: AudioCommandTransport | null,
     sampleRateHz = 48_000,
+    diagState: DiagnosticState | null = null,
   ) {
     this.encoder = encoder;
     this.audioTransport = audioTransport;
     this.sampleRateHz =
       Number.isFinite(sampleRateHz) && sampleRateHz > 0 ? sampleRateHz : 48_000;
+    this.diagState = diagState;
+  }
+
+  public setDiagnosticState(diag: DiagnosticState | null): void {
+    this.diagState = diag;
+  }
+
+  public setGameSetupPhase(active: boolean): void {
+    this.inGameSetupPhase = active;
+  }
+
+  private guardCall(methodName: string): void {
+    if (this.inGameSetupPhase && this.diagState) {
+      emitDiagnostic(
+        this.diagState,
+        {
+          code: 'GE_E003',
+          severity: 'warn',
+          phase: 'setup',
+          message: `audio.${methodName}() was called inside setup() before world initialization (onInit).`,
+          fix: `Move runtime mutations into g.behavior('init', { start() { ... } }).`,
+          context: { method: `audio.${methodName}` },
+        },
+        `GE_E003:audio.${methodName}`,
+      );
+    }
+    if (this.audioTransport === null && this.diagState) {
+      emitDiagnostic(
+        this.diagState,
+        {
+          code: 'GE_E010',
+          severity: 'warn',
+          phase: 'audio',
+          message: `audio.${methodName}() was called while audioTransport is null.`,
+          fix: 'Bind an AudioCommandTransport before playing or configuring audio, or skip audio calls when running without audio transport.',
+          context: { method: `audio.${methodName}` },
+        },
+        `GE_E010:audio.${methodName}`,
+      );
+    }
   }
 
   public bindSim(sim: SimWasmExports | null): void {
@@ -108,6 +152,7 @@ export class GameplayAudio implements Audio {
     z: number,
     opts?: Play3DOptions,
   ): VoiceId {
+    this.guardCall('play3d');
     const voiceId = this.allocVoiceId();
     const busId = mapBusNameToId(opts?.bus ?? 'combat');
     const gain = opts?.gain ?? 1.0;
@@ -138,6 +183,7 @@ export class GameplayAudio implements Audio {
   }
 
   public play2d(sound: SoundId, opts?: Omit<Play3DOptions, 'attach'>): VoiceId {
+    this.guardCall('play2d');
     const voiceId = this.allocVoiceId();
     const busId = mapBusNameToId(opts?.bus ?? 'critical');
     const gain = opts?.gain ?? 1.0;
@@ -165,6 +211,7 @@ export class GameplayAudio implements Audio {
   }
 
   public stop(v: VoiceId, fadeMs = 15): void {
+    this.guardCall('stop');
     const voiceNum = (v as number) >>> 0;
     if (this.spatialVoiceTokens.delete(voiceNum)) {
       this.encoder.encodeStopVoice(voiceNum);
@@ -190,6 +237,7 @@ export class GameplayAudio implements Audio {
   }
 
   public setReverbParams(params: AudioReverbParams): void {
+    this.guardCall('setReverbParams');
     if (!this.audioTransport) return;
     const tick = this.sim ? this.sim.sim_tick_count() : 0;
     let enqueued = false;
@@ -249,6 +297,7 @@ export class GameplayAudio implements Audio {
   }
 
   public setBusGain(bus: BusName | 'master', gain: number): void {
+    this.guardCall('setBusGain');
     const busId = mapBusNameToId(bus);
     const tick = this.sim ? this.sim.sim_tick_count() : 0;
     if (this.audioTransport) {
@@ -259,6 +308,7 @@ export class GameplayAudio implements Audio {
   }
 
   public setBusLpf(bus: BusName, cutoffHz: number, smoothMs = 0): void {
+    this.guardCall('setBusLpf');
     if (!this.audioTransport || !Number.isFinite(cutoffHz)) return;
     const busId = mapBusNameToId(bus);
     if (busId >= AudioBusId.Master) return;

@@ -13,3 +13,7 @@ npx gerry-audio-pack assets/sfx -o public/sfx.gab --format adpcm
 ```ts
 import { packGabBank } from '@gerry-engine/audio-pack';
 ```
+
+## License
+
+Licensed under `CC-BY-4.0`. See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.

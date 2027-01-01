@@ -2,10 +2,59 @@ import type { EngineRuntimeCore } from './runtime-core';
 import type {
   EngineGameHost,
   WorkerIncomingMessage,
+  WorkerManifestActionMeta,
+  WorkerManifestMeta,
   WorkerNavCommandMessage,
   WorkerOutgoingMessage,
 } from './types';
 import { createWorkerSoundUploader } from './worker-sound';
+import { resolveLookDev } from './look';
+
+function sanitizeManifestMeta(raw?: WorkerManifestMeta): WorkerManifestMeta | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const outActions: Record<string, WorkerManifestActionMeta> = {};
+  let hasActions = false;
+  if (raw.actions && typeof raw.actions === 'object') {
+    for (const [name, entry] of Object.entries(raw.actions)) {
+      if (!entry || typeof entry !== 'object') continue;
+      hasActions = true;
+      outActions[name] = {
+        ...(Array.isArray(entry.keys)
+          ? { keys: entry.keys.filter((k): k is string => typeof k === 'string') }
+          : {}),
+        ...(Array.isArray(entry.mouse)
+          ? { mouse: entry.mouse.filter((m): m is number => typeof m === 'number') }
+          : {}),
+        ...(Array.isArray(entry.pad)
+          ? { pad: entry.pad.filter((p): p is number => typeof p === 'number') }
+          : {}),
+        ...(entry.axis && typeof entry.axis === 'object' && typeof entry.axis.index === 'number'
+          ? {
+              axis: {
+                index: entry.axis.index,
+                ...(typeof entry.axis.threshold === 'number'
+                  ? { threshold: entry.axis.threshold }
+                  : {}),
+              },
+            }
+          : {}),
+      };
+    }
+  }
+  const outWorld =
+    raw.world && typeof raw.world === 'object'
+      ? {
+          ...(raw.world.dim === 2 || raw.world.dim === 3 ? { dim: raw.world.dim } : {}),
+          ...(typeof raw.world.seed === 'number' ? { seed: raw.world.seed } : {}),
+          ...(typeof raw.world.quality === 'string' ? { quality: raw.world.quality } : {}),
+        }
+      : undefined;
+  if (!hasActions && !outWorld) return undefined;
+  return {
+    ...(hasActions ? { actions: outActions } : {}),
+    ...(outWorld ? { world: outWorld } : {}),
+  };
+}
 
 export interface WorkerSessionHooks {
   readonly createGameHost?: () => EngineGameHost | Promise<EngineGameHost>;
@@ -138,6 +187,8 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             skipDefaultStaticArchitectureMesh: msg.skipDefaultStaticArchitectureMesh,
             enableIndirectCulling: msg.enableIndirectCulling,
             indirectCullingMinInstances: msg.indirectCullingMinInstances,
+            visualProofMode: msg.visualProofMode,
+            visualProofOptions: msg.visualProofOptions,
             gameHost,
             uploadSounds: (requests) => soundUploader.uploadSounds(requests),
             onUiStateSnapshot: (slots) => {
@@ -174,6 +225,7 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
           core = nextCore;
           core.startLoop();
 
+          const manifestMeta = sanitizeManifestMeta(gameHost?.getManifestMeta?.());
           workerSelf.postMessage({
             type: 'READY',
             backend,
@@ -182,6 +234,8 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             metrics: core.getMetricsSnapshot(),
             nav: core.getNavSnapshot(),
             ai: core.getAiSnapshot(),
+            look: core.getLook(),
+            ...(manifestMeta !== undefined ? { manifestMeta } : {}),
           });
           break;
         }
@@ -340,10 +394,46 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
         }
 
         case 'SET_GTAO_ENABLED':
+          if (enqueuedGeneration !== sessionGeneration) return;
           if (core) {
             await core.setGtaoEnabled(msg.enabled);
+            if (enqueuedGeneration !== sessionGeneration) return;
+            workerSelf.postMessage({
+              type: 'LOOK_STATE',
+              config: core.getLook(),
+            });
           }
           break;
+
+        case 'SET_LOOK': {
+          if (enqueuedGeneration !== sessionGeneration) return;
+          if (core) {
+            const config = await core.setLook(msg.patch);
+            if (enqueuedGeneration !== sessionGeneration) return;
+            workerSelf.postMessage({
+              type: 'LOOK_STATE',
+              ...(msg.requestId !== undefined ? { requestId: msg.requestId } : {}),
+              config,
+            });
+          } else if (msg.requestId !== undefined) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Engine worker runtime core is not initialized or already disposed',
+            });
+          }
+          break;
+        }
+
+        case 'GET_LOOK': {
+          const config = core ? core.getLook() : resolveLookDev({ preset: 'foundry-breach' });
+          workerSelf.postMessage({
+            type: 'LOOK_STATE',
+            requestId: msg.requestId,
+            config,
+          });
+          break;
+        }
 
         case 'SET_DYNAMIC_LIGHTS':
           core?.setDynamicLights(msg.lights);
@@ -370,6 +460,155 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
           break;
         }
 
+        case 'GAME_CMD':
+          core?.enqueueGameCommand(msg.name, msg.payload);
+          break;
+
+        case 'GAME_RPC_REQ': {
+          if (enqueuedGeneration !== sessionGeneration) return;
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'GAME_RPC_RES',
+              requestId: msg.requestId,
+              ok: false,
+              error: 'Engine worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          try {
+            const result = await core.handleGameRpc(msg.name, msg.payload);
+            if (enqueuedGeneration !== sessionGeneration) return;
+            workerSelf.postMessage({
+              type: 'GAME_RPC_RES',
+              requestId: msg.requestId,
+              ok: true,
+              ...(result !== undefined ? { result } : {}),
+            });
+          } catch (rpcErr) {
+            if (enqueuedGeneration !== sessionGeneration) return;
+            workerSelf.postMessage({
+              type: 'GAME_RPC_RES',
+              requestId: msg.requestId,
+              ok: false,
+              error: rpcErr instanceof Error ? rpcErr.message : String(rpcErr),
+            });
+          }
+          break;
+        }
+
+        case 'STEP_TICKS': {
+          if (enqueuedGeneration !== sessionGeneration) return;
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Engine worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          const stepped = await core.stepTicks(msg.ticks);
+          if (enqueuedGeneration !== sessionGeneration) return;
+          workerSelf.postMessage({
+            type: 'STEP_TICKS_DONE',
+            requestId: msg.requestId,
+            tickCount: stepped.tickCount,
+            metrics: stepped.metrics,
+          });
+          break;
+        }
+
+        case 'INJECT_INPUT':
+          core?.injectInput(msg.frame);
+          break;
+
+        case 'SET_CAMERA_POSE':
+          core?.setCameraPoseOverride(msg.pos, msg.targetOrQuat);
+          break;
+
+        case 'SET_OVERLAYS_VISIBLE':
+          core?.setOverlaysVisible({
+            ...(msg.hud !== undefined ? { hud: msg.hud } : {}),
+            ...(msg.debug !== undefined ? { debug: msg.debug } : {}),
+          });
+          break;
+
+        case 'INSPECT_SIM_QUERY': {
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Engine worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          workerSelf.postMessage({
+            type: 'INSPECT_SIM_RESULT',
+            requestId: msg.requestId,
+            data: core.executeInspectQuery(msg.query),
+          });
+          break;
+        }
+
+        case 'PROJECT_WORLD_AABB': {
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Engine worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          workerSelf.postMessage({
+            type: 'PROJECT_WORLD_AABB_RESULT',
+            requestId: msg.requestId,
+            result: core.projectWorldAabb(msg.min, msg.max),
+          });
+          break;
+        }
+
+        case 'SET_CAMERA_PROJECTION':
+          core?.setCameraProjection(msg.mode, msg.options);
+          break;
+
+        case 'FLUSH_GPU_WORK': {
+          if (enqueuedGeneration !== sessionGeneration) return;
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Engine worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          await core.flushGpuWork();
+          if (enqueuedGeneration !== sessionGeneration) return;
+          workerSelf.postMessage({
+            type: 'GPU_WORK_FLUSHED',
+            requestId: msg.requestId,
+          });
+          break;
+        }
+
+        case 'SET_VISUAL_DEBUG_MODE': {
+          if (enqueuedGeneration !== sessionGeneration) return;
+          if (!core) {
+            workerSelf.postMessage({
+              type: 'ERROR',
+              requestId: msg.requestId,
+              message: 'Engine worker runtime core is not initialized or already disposed',
+            });
+            break;
+          }
+          const result = await core.setVisualDebugMode(msg.mode, msg.options);
+          if (enqueuedGeneration !== sessionGeneration) return;
+          workerSelf.postMessage({
+            type: 'VISUAL_DEBUG_MODE_RESULT',
+            requestId: msg.requestId,
+            result,
+          });
+          break;
+        }
+
         case 'DISPOSE': {
           soundUploader.abortAll();
           if (core) {
@@ -378,6 +617,19 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
           }
           workerSelf.postMessage({ type: 'DISPOSED' });
           break;
+        }
+
+        case 'SOUNDS_UPLOADED':
+          // Handled synchronously via soundUploader.handleMessage(msg) in onmessage.
+          break;
+
+        default: {
+          const exhaustive: never = msg;
+          throw new Error(
+            `Unhandled engine worker incoming message: ${String(
+              (exhaustive as { type?: unknown })?.type ?? exhaustive,
+            )}`,
+          );
         }
       }
     } catch (err) {
@@ -389,7 +641,14 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
         msg.type === 'PROBE_ASSET_STREAMING' ||
         msg.type === 'PROBE_VOICE_OCCLUSION' ||
         msg.type === 'PROBE_ENTITY_POSES' ||
-        msg.type === 'REQUEST_WORLD_STATE_HASH'
+        msg.type === 'REQUEST_WORLD_STATE_HASH' ||
+        msg.type === 'STEP_TICKS' ||
+        msg.type === 'INSPECT_SIM_QUERY' ||
+        msg.type === 'PROJECT_WORLD_AABB' ||
+        msg.type === 'FLUSH_GPU_WORK' ||
+        msg.type === 'SET_VISUAL_DEBUG_MODE' ||
+        msg.type === 'SET_LOOK' ||
+        msg.type === 'GET_LOOK'
           ? msg.requestId
           : undefined;
       workerSelf.postMessage(

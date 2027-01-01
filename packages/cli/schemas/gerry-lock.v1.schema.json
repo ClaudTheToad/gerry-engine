@@ -1,0 +1,101 @@
+{
+  "$defs": {
+    "GerryLockFileEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "bytes": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "optional": {
+          "type": "boolean"
+        },
+        "role": {
+          "type": "string"
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "bytes",
+        "name",
+        "role",
+        "sha256"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://gerry-engine.dev/schemas/gerry-lock.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Pinned Wasm release lockfile schema (gerry.lock.json).",
+  "properties": {
+    "abiVersion": {
+      "type": "string"
+    },
+    "attestationBundle": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "dspAbiVersion": {
+      "type": "string"
+    },
+    "engine": {
+      "type": "string"
+    },
+    "files": {
+      "items": {
+        "$ref": "#/$defs/GerryLockFileEntry"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "mode": {
+      "enum": [
+        "3d",
+        "2d"
+      ]
+    },
+    "repo": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "signerWorkflow": {
+      "type": "string"
+    },
+    "tag": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "abiVersion",
+    "engine",
+    "files",
+    "repo",
+    "schemaVersion",
+    "signerWorkflow",
+    "tag"
+  ],
+  "title": "GerryLockV1",
+  "type": "object"
+}

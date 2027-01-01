@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import {
   IndirectStorageBufferAttribute,
   MeshBasicNodeMaterial,
+  MeshPhysicalNodeMaterial,
   MeshStandardNodeMaterial,
   StorageBufferAttribute,
   type ComputeNode,
@@ -24,7 +25,10 @@ import {
   globalId,
   instanceIndex,
   ivec2,
+  materialColor,
+  materialRoughness,
   normalLocal,
+  normalMap,
   positionLocal,
   storage,
   tangentLocal,
@@ -34,6 +38,10 @@ import {
   uintBitsToFloat,
   uniform,
   uniformArray,
+  uv,
+  varying,
+  vec2,
+  vec3,
   vec4,
 } from 'three/tsl';
 import {
@@ -44,12 +52,36 @@ import {
   RENDER_WEBGL2_TEX_HEIGHT,
   RENDER_WEBGL2_TEX_WIDTH,
 } from '@gerry-engine/abi';
-import type { IndirectCullStats, PbrMaterialSpec } from './types.js';
+import type { IndirectCullStats, PbrMaterialSpec, QualityPreset } from './types.js';
 import { createVatSampleNodes } from './tsl-vat.js';
+import {
+  PROCEDURAL_MATERIAL_PRESETS,
+  acquireProceduralMaterialPreset,
+} from './procedural-pbr-assets.js';
+import {
+  applyAnimVariationAndFxToMaterial,
+  applyGeometricSpecularAA,
+  applySurfaceDetailLayersToMaterial,
+  applyWetDiffuseRoughnessNode,
+  applyWorldMacroBreakup,
+  createDissolveKeepMaskNode,
+  isDesktopWebGpuHexAllowed,
+  resolveEffectiveDiffuseRoughness,
+  sampleHexTiledPbrTriplet,
+} from './tsl-surface-quality.js';
 import type { ClusteredLightingSystem } from './clustered-lighting.js';
+import type { IgnLodCrossFadeOptions } from './tsl-lod-fade.js';
+import { applyIgnLodCrossFadeNode } from './tsl-lod-fade.js';
+import type { Sh9ProbeVolumeSet } from './tsl-sh9-probes.js';
 
 export const INDIRECT_DRAW_WORDS_PER_SLOT = 5 as const;
 export const INDIRECT_DEFAULT_MAX_SLOTS = 256 as const;
+
+export type CohortMaterialSpec = PbrMaterialSpec & {
+  readonly visualProofMode?: boolean;
+  readonly sh9Probes?: Sh9ProbeVolumeSet | null;
+  readonly lodCrossFade?: IgnLodCrossFadeOptions | null;
+};
 
 export interface CohortIndirectBinding {
   readonly visibleIndicesReadNode: StorageBufferNode<'uint'>;
@@ -81,6 +113,7 @@ export interface CohortShellHandle {
   readonly uFirstInstance: UniformNode<number>;
   readonly uAnimFirst: UniformNode<number> | null;
   readonly uVisibleBase: UniformNode<number> | null;
+  readonly uDebugViewMode: UniformNode<number> | null;
   readonly isVatAnimated: boolean;
   readonly isIndirectEnabled: boolean;
 }
@@ -278,16 +311,20 @@ export function createDualTierAnimStorageResources(
  * transformation, Mikkelsen/TBN `normalMap` perturbation, and CSM shadow depth passes all work seamlessly).
  */
 export function createCohortNodeMaterial(
-  spec: PbrMaterialSpec,
+  spec: CohortMaterialSpec,
   storageRes: DualTierStorageResources,
   animStorageRes?: DualTierAnimStorageResources | null,
   clusteredLighting?: ClusteredLightingSystem | null,
   indirectBinding?: CohortIndirectBinding | null,
+  quality: QualityPreset = 'competitive-120hz',
+  sh9Probes?: Sh9ProbeVolumeSet | null,
+  lodCrossFade?: IgnLodCrossFadeOptions | null,
 ): {
   material: MeshStandardNodeMaterial;
   uFirstInstance: UniformNode<number>;
   uAnimFirst: UniformNode<number> | null;
   uVisibleBase: UniformNode<number> | null;
+  uDebugViewMode: UniformNode<number> | null;
 } {
   const uFirstInstance = uniform(0, 'uint') as unknown as UniformNode<number>;
   const hasVat = Boolean(spec.vat && animStorageRes);
@@ -296,6 +333,35 @@ export function createCohortNodeMaterial(
   const uVisibleBase = indirectEnabled
     ? (uniform(0, 'uint') as unknown as UniformNode<number>)
     : null;
+  // Strictly gated on `visualProofMode === true` so production shaders pay 0 uniform/ALU overhead.
+  const uDebugViewMode =
+    spec.visualProofMode === true
+      ? (uniform(0, 'uint') as unknown as UniformNode<number>)
+      : null;
+
+  const needsPresetMaps = Boolean(
+    !spec.unlit &&
+      spec.materialPreset &&
+      (!spec.albedoMap || !spec.normalMap || !spec.ormMap),
+  );
+  const ownedPresetSet = needsPresetMaps
+    ? acquireProceduralMaterialPreset(spec.materialPreset!)
+    : null;
+  const effectiveAlbedoMap = spec.albedoMap ?? ownedPresetSet?.albedoMap ?? null;
+  const effectiveNormalMap = spec.normalMap ?? ownedPresetSet?.normalMap ?? null;
+  const effectiveOrmMap = spec.ormMap ?? ownedPresetSet?.ormMap ?? null;
+  const effectiveRoughness =
+    spec.roughness ?? (ownedPresetSet ? 1.0 : undefined);
+  const effectiveMetalness =
+    spec.metalness ?? (ownedPresetSet ? 1.0 : undefined);
+
+  const presetCfg = spec.materialPreset
+    ? PROCEDURAL_MATERIAL_PRESETS[spec.materialPreset]
+    : undefined;
+  const effectiveDiffuseRoughness = !spec.unlit
+    ? resolveEffectiveDiffuseRoughness(spec.diffuseRoughness, presetCfg?.diffuseRoughness)
+    : 0;
+  const useEonDiffuse = !spec.unlit && effectiveDiffuseRoughness > 0;
 
   const mat = (
     spec.unlit
@@ -303,33 +369,85 @@ export function createCohortNodeMaterial(
           name: spec.name ?? 'CohortUnlitTSLMaterial',
           color: spec.emissive ?? spec.color ?? 0xffffff,
         })
-      : new MeshStandardNodeMaterial({
-          name: spec.name ?? 'CohortPbrTSLMaterial',
-          color: spec.color ?? 0xd8dee9,
-          roughness: spec.roughness ?? 0.55,
-          metalness: spec.metalness ?? 0.25,
-          emissive: spec.emissive ?? 0x000000,
-          emissiveIntensity: spec.emissiveIntensity ?? 0.0,
-        })
+      : useEonDiffuse
+        ? new MeshPhysicalNodeMaterial({
+            name: spec.name ?? 'CohortPbrEonTSLMaterial',
+            color: spec.color ?? (ownedPresetSet ? 0xffffff : 0xd8dee9),
+            roughness: effectiveRoughness ?? 1.0,
+            metalness: effectiveMetalness ?? 0.25,
+            emissive: spec.emissive ?? 0x000000,
+            emissiveIntensity: spec.emissiveIntensity ?? 0.0,
+            diffuseRoughness: effectiveDiffuseRoughness,
+          })
+        : new MeshStandardNodeMaterial({
+            name: spec.name ?? 'CohortPbrTSLMaterial',
+            color: spec.color ?? (ownedPresetSet ? 0xffffff : 0xd8dee9),
+            roughness: effectiveRoughness ?? 0.55,
+            metalness: effectiveMetalness ?? 0.25,
+            emissive: spec.emissive ?? 0x000000,
+            emissiveIntensity: spec.emissiveIntensity ?? 0.0,
+          })
   ) as MeshStandardNodeMaterial;
 
+  if (ownedPresetSet) {
+    mat.addEventListener('dispose', () => {
+      ownedPresetSet.dispose();
+    });
+  }
+
+  const useHexTiling = Boolean(
+    !spec.unlit &&
+      isDesktopWebGpuHexAllowed(storageRes.isWebGPU, quality) &&
+      spec.antiTiling === 'hex',
+  );
+
+  // 1. Base / Fused Hex PBR sampling
   if (!spec.unlit) {
-    if (spec.albedoMap) {
-      mat.map = spec.albedoMap;
+    const hexTriplet = useHexTiling
+      ? sampleHexTiledPbrTriplet(
+          {
+            albedoMap: effectiveAlbedoMap,
+            normalMap: effectiveNormalMap,
+            ormMap: effectiveOrmMap,
+          },
+          uv(),
+          { isDesktopWebGPU: true },
+        )
+      : null;
+
+    if (effectiveAlbedoMap) {
+      if (hexTriplet?.albedoNode) {
+        mat.colorNode = vec4(
+          vec3(materialColor).mul(hexTriplet.albedoNode.rgb),
+          hexTriplet.albedoNode.a,
+        ) as unknown as typeof mat.colorNode;
+      } else {
+        mat.map = effectiveAlbedoMap;
+      }
     }
-    if (spec.normalMap) {
-      mat.normalMap = spec.normalMap;
+    if (effectiveNormalMap) {
       const ns = spec.normalScale ?? 1.0;
-      mat.normalScale = new THREE.Vector2(ns, ns);
+      if (hexTriplet?.normal01Node) {
+        mat.normalNode = normalMap(
+          hexTriplet.normal01Node,
+          vec2(ns, ns),
+        ) as unknown as typeof mat.normalNode;
+      } else {
+        mat.normalMap = effectiveNormalMap;
+        mat.normalScale = new THREE.Vector2(ns, ns);
+      }
     }
-    if (spec.ormMap) {
-      const ormTexNode = texture(spec.ormMap);
+    if (effectiveOrmMap) {
+      const ormTexNode = hexTriplet?.ormNode ?? texture(effectiveOrmMap);
       mat.aoNode = ormTexNode.r;
-      mat.roughnessNode = ormTexNode.g.mul(float(spec.roughness ?? 1.0));
-      mat.metalnessNode = ormTexNode.b.mul(float(spec.metalness ?? 1.0));
+      mat.roughnessNode = ormTexNode.g.mul(float(effectiveRoughness ?? 1.0));
+      mat.metalnessNode = ormTexNode.b.mul(float(effectiveMetalness ?? 1.0));
     }
     if (spec.emissiveMap) {
       mat.emissiveMap = spec.emissiveMap;
+    }
+    if (useEonDiffuse && spec.materialPreset === 'wet-asphalt') {
+      applyWetDiffuseRoughnessNode(mat, effectiveDiffuseRoughness, mat.roughnessNode);
     }
   }
 
@@ -378,24 +496,39 @@ export function createCohortNodeMaterial(
     };
   };
 
-  const buildVatNodes = (useIndirect: boolean): ReturnType<typeof createVatSampleNodes> | null => {
-    if (!spec.vat || !animStorageRes || !uAnimFirst) return null;
+  const readAnimRecord = (useIndirect: boolean): Node<'vec4'> => {
+    if (!animStorageRes || !uAnimFirst) {
+      return vec4(0, 0, 0, 0) as unknown as Node<'vec4'>;
+    }
     const animIdx = resolveArenaIndex(useIndirect).sub(uAnimFirst as unknown as Node<'uint'>);
-    let animRec: Node<'vec4'> = vec4(0, 0, 0, 0);
     if (animStorageRes.isWebGPU && animStorageRes.ssboNode !== null) {
-      animRec = animStorageRes.ssboNode.element(animIdx) as unknown as Node<'vec4'>;
-    } else if (animStorageRes.webglDataTex !== null) {
+      return animStorageRes.ssboNode.element(animIdx) as unknown as Node<'vec4'>;
+    }
+    if (animStorageRes.webglDataTex !== null) {
       const animUv = ivec2(
         animIdx.bitAnd(uint(2047)).toInt(),
         animIdx.shiftRight(uint(11)).toInt(),
       );
-      animRec = textureLoad(animStorageRes.webglDataTex, animUv) as unknown as Node<'vec4'>;
+      return textureLoad(animStorageRes.webglDataTex, animUv) as unknown as Node<'vec4'>;
     }
+    return vec4(0, 0, 0, 0) as unknown as Node<'vec4'>;
+  };
+
+  const mainAnimRecNode = hasVat
+    ? (Fn(() => readAnimRecord(indirectEnabled)).once()().toVar('cohortAnimRec') as unknown as Node<'vec4'>)
+    : null;
+
+  const buildVatNodes = (
+    useIndirect: boolean,
+    preloadedAnimRec: Node<'vec4'> | null,
+  ): ReturnType<typeof createVatSampleNodes> | null => {
+    if (!spec.vat || !animStorageRes || !uAnimFirst) return null;
+    const animRec = preloadedAnimRec ?? readAnimRecord(useIndirect);
     return createVatSampleNodes(spec.vat, animRec.x, animRec.y);
   };
 
-  const vatNodesMain = buildVatNodes(indirectEnabled);
-  const vatNodesShadow = indirectEnabled ? buildVatNodes(false) : vatNodesMain;
+  const vatNodesMain = buildVatNodes(indirectEnabled, mainAnimRecNode);
+  const vatNodesShadow = indirectEnabled ? buildVatNodes(false, null) : vatNodesMain;
 
   mat.positionNode = Fn((builder: NodeBuilder) => {
     const { posScale, rotQuat } = pullInstanceRecord(indirectEnabled);
@@ -428,11 +561,97 @@ export function createCohortNodeMaterial(
     return quatRotateTSL(rotQuat, localPos.mul(posScale.w)).add(posScale.xyz);
   })();
 
+  // 2. Macro world-space breakup (when hex-tiling is off) + D1 per-instance variation/fx
+  const hasPreset = Boolean(spec.materialPreset);
+  const enableMacroBreakup =
+    !spec.unlit &&
+    !useHexTiling &&
+    (spec.macroBreakup === true || (hasPreset && spec.macroBreakup !== false));
+  if (enableMacroBreakup) {
+    applyWorldMacroBreakup(mat, 1.0);
+  }
+
+  if (!spec.unlit && hasVat && mainAnimRecNode !== null) {
+    // Reuse the single already-loaded RenderAnimRecord vec4 without extra SSBO/DataTexture reads.
+    const vAnimVarFx = varying(
+      vec2(mainAnimRecNode.z, mainAnimRecNode.w),
+      'vCohortAnimVarFx',
+    ) as unknown as Node<'vec2'>;
+    applyAnimVariationAndFxToMaterial(mat, vAnimVarFx.x, vAnimVarFx.y, {
+      tintStrength: spec.variationTintStrength,
+      fxMode: spec.fxMode,
+      dissolveScale: spec.dissolveScale,
+      flashColor: spec.fxFlashColor,
+      flashIntensity: spec.fxFlashIntensity,
+    });
+    if (indirectEnabled && spec.fxMode === 'dissolve') {
+      const vShadowDissolveFx = varying(
+        readAnimRecord(false).w,
+        'vCohortShadowDissolveFx',
+      ) as unknown as Node<'float'>;
+      mat.maskShadowNode = createDissolveKeepMaskNode(
+        vShadowDissolveFx,
+        spec.dissolveScale,
+      ) as unknown as typeof mat.maskShadowNode;
+    }
+  } else if (!spec.unlit && !hasVat && spec.instanceVariation) {
+    const vInstSeed = varying(
+      float(resolveArenaIndex(indirectEnabled).bitAnd(uint(255)).add(uint(1))),
+      'vCohortInstSeed',
+    ) as unknown as Node<'float'>;
+    applyAnimVariationAndFxToMaterial(mat, vInstSeed, float(0.0), {
+      tintStrength: spec.variationTintStrength,
+      fxMode: spec.fxMode,
+      dissolveScale: spec.dissolveScale,
+      flashColor: spec.fxFlashColor,
+      flashIntensity: spec.fxFlashIntensity,
+    });
+  }
+
+  // 3. Pure-ALU Micro-detail normal (Desktop non-mobile on presets) + Curvature wear & cavity AO
+  const isDesktop = quality !== 'mobile-balanced';
+  const enableMicroDetail =
+    !spec.unlit &&
+    (spec.microDetail !== undefined ? spec.microDetail : isDesktop && hasPreset);
+  const enableCurvature =
+    !spec.unlit &&
+    (spec.curvatureWear !== undefined ? spec.curvatureWear : isDesktop && hasPreset);
+  if (enableMicroDetail || enableCurvature) {
+    applySurfaceDetailLayersToMaterial(mat, {
+      hasNormalMap: Boolean(effectiveNormalMap),
+      enableMicroDetail,
+      microDetailScale: spec.microDetailScale ?? presetCfg?.microDetailScale,
+      microDetailStrength: spec.microDetailStrength ?? presetCfg?.microDetailStrength,
+      enableCurvature,
+      curvatureWearStrength: spec.curvatureWearStrength ?? presetCfg?.curvatureWearStrength,
+      cavityAoStrength: spec.cavityAoStrength ?? presetCfg?.cavityAoStrength,
+    });
+  }
+
+  // 4. Clustered Forward+ OBB Decals & SH9 Probes (0 extra samplers)
   if (!spec.unlit && clusteredLighting) {
     clusteredLighting.applyDecalsToNodeMaterial(mat);
   }
+  const effectiveSh9Probes = sh9Probes ?? spec.sh9Probes ?? null;
+  if (!spec.unlit && effectiveSh9Probes) {
+    effectiveSh9Probes.applyToNodeMaterial(mat);
+  }
 
-  return { material: mat, uFirstInstance, uAnimFirst, uVisibleBase };
+  // 5. Calibrated geometric/detail Specular AA
+  if (!spec.unlit && spec.specularAa !== false) {
+    mat.roughnessNode = applyGeometricSpecularAA(
+      mat.roughnessNode ?? materialRoughness,
+      spec.specularAaVariance,
+    ) as unknown as typeof mat.roughnessNode;
+  }
+
+  // 6. Optional IGN Dithered LOD Cross-Fade (opaque maskNode, transparent=false, 0 extra samplers)
+  const effectiveLodCrossFade = lodCrossFade ?? spec.lodCrossFade ?? null;
+  if (effectiveLodCrossFade) {
+    applyIgnLodCrossFadeNode(mat, effectiveLodCrossFade);
+  }
+
+  return { material: mat, uFirstInstance, uAnimFirst, uVisibleBase, uDebugViewMode };
 }
 
 /** Packs `(meshId, materialId)` (`0..65535` each) into a zero-alloc 32-bit unsigned map key. */
@@ -454,13 +673,16 @@ export function createCohortShell(
   meshId: number,
   materialId: number,
   baseGeometry: THREE.BufferGeometry,
-  spec: PbrMaterialSpec,
+  spec: CohortMaterialSpec,
   storageRes: DualTierStorageResources,
   castShadow = true,
   receiveShadow = true,
   animStorageRes?: DualTierAnimStorageResources | null,
   clusteredLighting?: ClusteredLightingSystem | null,
   indirectBinding?: CohortIndirectBinding | null,
+  quality: QualityPreset = 'competitive-120hz',
+  sh9Probes?: Sh9ProbeVolumeSet | null,
+  lodCrossFade?: IgnLodCrossFadeOptions | null,
 ): CohortShellHandle {
   const instGeom = new THREE.InstancedBufferGeometry();
   instGeom.name = `CohortInstGeom_m${meshId}_mat${materialId}`;
@@ -473,13 +695,17 @@ export function createCohortShell(
   }
   instGeom.instanceCount = 0;
 
-  const { material, uFirstInstance, uAnimFirst, uVisibleBase } = createCohortNodeMaterial(
-    spec,
-    storageRes,
-    animStorageRes,
-    clusteredLighting,
-    indirectBinding,
-  );
+  const { material, uFirstInstance, uAnimFirst, uVisibleBase, uDebugViewMode } =
+    createCohortNodeMaterial(
+      spec,
+      storageRes,
+      animStorageRes,
+      clusteredLighting,
+      indirectBinding,
+      quality,
+      sh9Probes,
+      lodCrossFade,
+    );
 
   const mesh = new THREE.Mesh(instGeom, material);
   mesh.name = `CohortShell_m${meshId}_mat${materialId}`;
@@ -516,6 +742,7 @@ export function createCohortShell(
     uFirstInstance,
     uAnimFirst,
     uVisibleBase,
+    uDebugViewMode,
     isVatAnimated: uAnimFirst !== null,
     isIndirectEnabled,
   };

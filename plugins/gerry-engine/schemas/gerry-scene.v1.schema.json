@@ -1,0 +1,3281 @@
+{
+  "$defs": {
+    "AiArchetypeDefSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "attackCooldownTicks": {
+          "type": "number"
+        },
+        "attackRange": {
+          "type": "number"
+        },
+        "attackTokenCost": {
+          "type": "number"
+        },
+        "brainKind": {
+          "type": "number"
+        },
+        "flags": {
+          "type": "number"
+        },
+        "forgetTtlTicks": {
+          "type": "number"
+        },
+        "hearingRange": {
+          "type": "number"
+        },
+        "maxHp": {
+          "type": "number"
+        },
+        "moveSpeed": {
+          "type": "number"
+        },
+        "preferredRange": {
+          "type": "number"
+        },
+        "separationRadius": {
+          "type": "number"
+        },
+        "sightFovCos": {
+          "type": "number"
+        },
+        "sightRange": {
+          "type": "number"
+        },
+        "strafeWeight": {
+          "type": "number"
+        },
+        "tacticalCooldownTicks": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "AiBudgetOverrides": {
+      "additionalProperties": false,
+      "properties": {
+        "aiThinkPerTick": {
+          "type": "number"
+        },
+        "astarExpansionsPerTick": {
+          "type": "number"
+        },
+        "attackTokens": {
+          "type": "number"
+        },
+        "avoidKCand": {
+          "type": "number"
+        },
+        "avoidMaxNear": {
+          "type": "number"
+        },
+        "debugMask": {
+          "type": "number"
+        },
+        "lodCrowdRadiusM": {
+          "type": "number"
+        },
+        "lodFullRadiusM": {
+          "type": "number"
+        },
+        "lodReducedRadiusM": {
+          "type": "number"
+        },
+        "losRaysPerTick": {
+          "type": "number"
+        },
+        "maxAgents": {
+          "type": "number"
+        },
+        "navSliceCells": {
+          "type": "number"
+        },
+        "noiseEventsPerTick": {
+          "type": "number"
+        },
+        "qualityTier": {
+          "anyOf": [
+            {
+              "enum": [
+                "auto",
+                "mobile",
+                "balanced",
+                "desktop",
+                "ultra"
+              ]
+            },
+            {
+              "type": "number"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AudioReverbParams": {
+      "additionalProperties": false,
+      "properties": {
+        "damping": {
+          "type": "number"
+        },
+        "preDelayMs": {
+          "type": "number"
+        },
+        "returnGain": {
+          "type": "number"
+        },
+        "rt60Dc": {
+          "type": "number"
+        },
+        "rt60Hf": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "BodyConfigOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "angularDamping": {
+          "type": "number"
+        },
+        "ccd": {
+          "type": "boolean"
+        },
+        "collisionGroups": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "filter": {
+                  "type": "number"
+                },
+                "membership": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "filter",
+                "membership"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "dynamic": {
+          "type": "boolean"
+        },
+        "gravityScale": {
+          "type": "number"
+        },
+        "kinematic": {
+          "enum": [
+            false,
+            true,
+            "position",
+            "velocity"
+          ]
+        },
+        "linearDamping": {
+          "type": "number"
+        },
+        "lockRot": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "boolean"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "lockTransY": {
+          "type": "boolean"
+        },
+        "sensor": {
+          "type": "boolean"
+        },
+        "wake": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "BusName": {
+      "enum": [
+        "dialogue",
+        "critical",
+        "combat",
+        "music",
+        "ambience"
+      ]
+    },
+    "LocalPoseOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "qw": {
+          "type": "number"
+        },
+        "qx": {
+          "type": "number"
+        },
+        "qy": {
+          "type": "number"
+        },
+        "qz": {
+          "type": "number"
+        },
+        "scale": {
+          "type": "number"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "z": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookBloomPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "mode": {
+          "enum": [
+            "dual",
+            "legacy"
+          ]
+        },
+        "radius": {
+          "type": "number"
+        },
+        "smoothWidth": {
+          "type": "number"
+        },
+        "strength": {
+          "type": "number"
+        },
+        "threshold": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookContactShadowsPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "maxDistance": {
+          "type": "number"
+        },
+        "thickness": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookGodraysPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "fogDensity": {
+          "type": "number"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "maxDistance": {
+          "type": "number"
+        },
+        "mieG": {
+          "type": "number"
+        },
+        "mode": {
+          "enum": [
+            "raymarch",
+            "radial"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "LookGradePatch": {
+      "additionalProperties": false,
+      "properties": {
+        "lutIntensity": {
+          "type": "number"
+        },
+        "lutUrl": {
+          "type": "string"
+        },
+        "offset": {
+          "$ref": "#/$defs/LookVec3"
+        },
+        "power": {
+          "$ref": "#/$defs/LookVec3"
+        },
+        "saturation": {
+          "type": "number"
+        },
+        "slope": {
+          "$ref": "#/$defs/LookVec3"
+        },
+        "vignette": {
+          "type": "number"
+        },
+        "vignetteSmoothness": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookGtaoPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "radius": {
+          "type": "number"
+        },
+        "scale": {
+          "type": "number"
+        },
+        "thickness": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookHemispherePatch": {
+      "additionalProperties": false,
+      "properties": {
+        "groundColor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "skyColor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "LookIblPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "applyBackground": {
+          "type": "boolean"
+        },
+        "backgroundColor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "envIntensity": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookLocalVolumetricPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "fogDensity": {
+          "type": "number"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "maxDistance": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookPostPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "aaMode": {
+          "enum": [
+            "none",
+            "smaa",
+            "fxaa"
+          ]
+        },
+        "bloom": {
+          "$ref": "#/$defs/LookBloomPatch"
+        },
+        "contactShadows": {
+          "$ref": "#/$defs/LookContactShadowsPatch"
+        },
+        "exposure": {
+          "type": "number"
+        },
+        "godrays": {
+          "$ref": "#/$defs/LookGodraysPatch"
+        },
+        "grade": {
+          "$ref": "#/$defs/LookGradePatch"
+        },
+        "gtao": {
+          "$ref": "#/$defs/LookGtaoPatch"
+        },
+        "localVolumetric": {
+          "$ref": "#/$defs/LookLocalVolumetricPatch"
+        },
+        "sharpen": {
+          "type": "number"
+        },
+        "ssao": {
+          "$ref": "#/$defs/LookSsaoPatch"
+        },
+        "toneMapping": {
+          "enum": [
+            "agx",
+            "aces",
+            "neutral"
+          ]
+        },
+        "whiteBalance": {
+          "$ref": "#/$defs/LookVec3"
+        }
+      },
+      "type": "object"
+    },
+    "LookProbesPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "intensity": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookSkyPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "bakePmrem": {
+          "type": "boolean"
+        },
+        "cloudCoverage": {
+          "type": "number"
+        },
+        "cloudDensity": {
+          "type": "number"
+        },
+        "cloudElevation": {
+          "type": "number"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "mieCoefficient": {
+          "type": "number"
+        },
+        "mieDirectionalG": {
+          "type": "number"
+        },
+        "rayleigh": {
+          "type": "number"
+        },
+        "sunAzimuthDeg": {
+          "type": "number"
+        },
+        "sunElevationDeg": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookSsaoPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "bias": {
+          "type": "number"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "radius": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookSunPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "color": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "shadowBias": {
+          "type": "number"
+        },
+        "shadowNormalBias": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookVec3": {
+      "items": false,
+      "maxItems": 3,
+      "minItems": 3,
+      "prefixItems": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "number"
+        }
+      ],
+      "type": "array"
+    },
+    "SceneCameraSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "fov": {
+          "type": "number"
+        },
+        "lookAt": {
+          "items": false,
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "position": {
+          "items": false,
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "rotation": {
+          "items": false,
+          "maxItems": 4,
+          "minItems": 4,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        }
+      },
+      "required": [
+        "position"
+      ],
+      "type": "object"
+    },
+    "SceneCameraWaypoint": {
+      "additionalProperties": false,
+      "properties": {
+        "dwellSeconds": {
+          "type": "number"
+        },
+        "fov": {
+          "type": "number"
+        },
+        "lookAt": {
+          "items": false,
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "position": {
+          "items": false,
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "rotation": {
+          "items": false,
+          "maxItems": 4,
+          "minItems": 4,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        }
+      },
+      "required": [
+        "position"
+      ],
+      "type": "object"
+    },
+    "SceneCollisionGroupSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "asset": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "entity": {
+          "type": "string"
+        },
+        "gain": {
+          "type": "number"
+        },
+        "groupId": {
+          "type": "number"
+        },
+        "id": {
+          "type": "string"
+        },
+        "index": {
+          "type": "number"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "SceneDynamicLightSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "angle": {
+          "type": "number"
+        },
+        "castShadow": {
+          "type": "boolean"
+        },
+        "color": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "direction": {
+          "items": false,
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "innerCos": {
+          "type": "number"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "outerCos": {
+          "type": "number"
+        },
+        "penumbra": {
+          "type": "number"
+        },
+        "position": {
+          "items": false,
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "radius": {
+          "type": "number"
+        },
+        "shadowBias": {
+          "type": "number"
+        },
+        "shadowNormalBias": {
+          "type": "number"
+        },
+        "shadowResolution": {
+          "enum": [
+            256,
+            512,
+            1024
+          ]
+        },
+        "type": {
+          "enum": [
+            "point",
+            "spot"
+          ]
+        }
+      },
+      "required": [
+        "color",
+        "intensity",
+        "position",
+        "radius",
+        "type"
+      ],
+      "type": "object"
+    },
+    "SceneEntitySpec": {
+      "additionalProperties": false,
+      "properties": {
+        "ai": {
+          "additionalProperties": false,
+          "properties": {
+            "archetype": {
+              "type": "number"
+            },
+            "autoTarget": {
+              "type": "boolean"
+            },
+            "brain": {
+              "type": "number"
+            },
+            "btTreeId": {
+              "type": "number"
+            },
+            "faction": {
+              "type": "number"
+            },
+            "flags": {
+              "type": "number"
+            },
+            "homeX": {
+              "type": "number"
+            },
+            "homeY": {
+              "type": "number"
+            },
+            "homeZ": {
+              "type": "number"
+            },
+            "leashRadiusM": {
+              "type": "number"
+            },
+            "lod": {
+              "type": "number"
+            },
+            "navSlot": {
+              "type": "number"
+            },
+            "personalityBias": {
+              "type": "number"
+            },
+            "role": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "auto",
+                    "vanguard",
+                    "flanker",
+                    "suppressor",
+                    "scout",
+                    "guard"
+                  ]
+                },
+                {
+                  "type": "number"
+                }
+              ]
+            },
+            "threatWeight": {
+              "type": "number"
+            },
+            "tiledGoalId": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "number"
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "allowVisualScaleMismatch": {
+          "type": "boolean"
+        },
+        "anim": {
+          "additionalProperties": false,
+          "properties": {
+            "archetype": {
+              "type": "number"
+            },
+            "blend": {
+              "type": "number"
+            },
+            "clipA": {
+              "type": "number"
+            },
+            "clipB": {
+              "type": "number"
+            },
+            "emitEvents": {
+              "type": "boolean"
+            },
+            "hero": {
+              "type": "boolean"
+            },
+            "loop": {
+              "type": "boolean"
+            },
+            "phase": {
+              "type": "number"
+            },
+            "rate": {
+              "type": "number"
+            },
+            "variation": {
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "asset": {
+          "type": "string"
+        },
+        "assetId": {
+          "type": "string"
+        },
+        "audio": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "bus": {
+                  "$ref": "#/$defs/BusName"
+                },
+                "durationTicks": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "gain": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "loop": {
+                  "type": "boolean"
+                },
+                "pitch": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "sound": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sound"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "bodyConfig": {
+          "$ref": "#/$defs/BodyConfigOptions"
+        },
+        "collision": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "group": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            {
+              "enum": [
+                "solid",
+                "visual-only",
+                "none"
+              ]
+            }
+          ]
+        },
+        "collisionEvents": {
+          "type": "boolean"
+        },
+        "collisionGroup": {
+          "type": "string"
+        },
+        "emitter": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "bus": {
+                  "$ref": "#/$defs/BusName"
+                },
+                "durationTicks": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "gain": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "loop": {
+                  "type": "boolean"
+                },
+                "pitch": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "sound": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sound"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "gcol": {
+          "type": "string"
+        },
+        "group": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "inheritRotation": {
+          "type": "boolean"
+        },
+        "inheritScale": {
+          "type": "boolean"
+        },
+        "keepWorldPose": {
+          "type": "boolean"
+        },
+        "localPose": {
+          "$ref": "#/$defs/LocalPoseOptions"
+        },
+        "mesh": {
+          "type": "string"
+        },
+        "meshUrl": {
+          "type": "string"
+        },
+        "parent": {
+          "type": "string"
+        },
+        "position": {
+          "items": false,
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "prefab": {
+          "type": "string"
+        },
+        "rotation": {
+          "items": false,
+          "maxItems": 4,
+          "minItems": 4,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "scale": {
+          "type": "number"
+        },
+        "shape": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "tags": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "type": "array"
+            }
+          ]
+        },
+        "vat": {
+          "type": "string"
+        },
+        "vatUrl": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "SceneEnvironmentFogSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "baseHeight": {
+          "type": "number"
+        },
+        "color": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "density": {
+          "type": "number"
+        },
+        "far": {
+          "type": "number"
+        },
+        "heightFalloff": {
+          "type": "number"
+        },
+        "inscatterColor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "inscatterPower": {
+          "type": "number"
+        },
+        "maxOpacity": {
+          "type": "number"
+        },
+        "mode": {
+          "enum": [
+            "exp2",
+            "linear",
+            "none",
+            "height"
+          ]
+        },
+        "near": {
+          "type": "number"
+        },
+        "type": {
+          "enum": [
+            "exp2",
+            "linear"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SceneEnvironmentSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "ambient": {
+          "additionalProperties": false,
+          "properties": {
+            "hemisphereIntensity": {
+              "type": "number"
+            },
+            "sunIntensity": {
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "applyBackground": {
+          "type": "boolean"
+        },
+        "backgroundColor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "envIntensity": {
+          "type": "number"
+        },
+        "fog": {
+          "$ref": "#/$defs/SceneEnvironmentFogSpec"
+        },
+        "hemisphere": {
+          "$ref": "#/$defs/LookHemispherePatch"
+        },
+        "ibl": {
+          "$ref": "#/$defs/LookIblPatch"
+        },
+        "iblUrl": {
+          "type": "string"
+        },
+        "post": {
+          "$ref": "#/$defs/LookPostPatch"
+        },
+        "preset": {
+          "enum": [
+            "foundry-breach",
+            "golden-hour",
+            "alpine-daylight",
+            "overcast-noir",
+            "neon-cyber",
+            "studio-clean"
+          ]
+        },
+        "probes": {
+          "$ref": "#/$defs/LookProbesPatch"
+        },
+        "sky": {
+          "$ref": "#/$defs/LookSkyPatch"
+        },
+        "sun": {
+          "$ref": "#/$defs/LookSunPatch"
+        }
+      },
+      "type": "object"
+    },
+    "SceneHeroArchetypeSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "castShadow": {
+          "type": "boolean"
+        },
+        "maxBones": {
+          "type": "number"
+        },
+        "maxInstances": {
+          "type": "number"
+        },
+        "meshId": {
+          "type": "number"
+        },
+        "nodeName": {
+          "type": "string"
+        },
+        "receiveShadow": {
+          "type": "boolean"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "meshId",
+        "url"
+      ],
+      "type": "object"
+    },
+    "SceneProjectedDecalSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "atlasRect": {
+          "items": false,
+          "maxItems": 4,
+          "minItems": 4,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "blendAlbedo": {
+          "type": "boolean"
+        },
+        "blendNormal": {
+          "type": "boolean"
+        },
+        "blendOrm": {
+          "type": "boolean"
+        },
+        "halfExtents": {
+          "items": false,
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "metalness": {
+          "type": "number"
+        },
+        "normalStrength": {
+          "type": "number"
+        },
+        "opacity": {
+          "type": "number"
+        },
+        "position": {
+          "items": false,
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "rotationQuat": {
+          "items": false,
+          "maxItems": 4,
+          "minItems": 4,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "roughness": {
+          "type": "number"
+        },
+        "tint": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        }
+      },
+      "required": [
+        "halfExtents",
+        "position"
+      ],
+      "type": "object"
+    },
+    "SceneStaticChunkSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "animations": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          ]
+        },
+        "antiTiling": {
+          "enum": [
+            "none",
+            "hex"
+          ]
+        },
+        "castShadow": {
+          "type": "boolean"
+        },
+        "cavityAoStrength": {
+          "type": "number"
+        },
+        "collision": {
+          "enum": [
+            "solid",
+            "visual-only",
+            "none"
+          ]
+        },
+        "curvatureWear": {
+          "type": "boolean"
+        },
+        "curvatureWearStrength": {
+          "type": "number"
+        },
+        "diffuseRoughness": {
+          "type": "number"
+        },
+        "dynamicNodes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dynamicPrefixes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "excludeNodes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "excludePrefixes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "lodUrls": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "macroBreakup": {
+          "type": "boolean"
+        },
+        "materialOverrides": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "alphaTest": {
+                "type": "number"
+              },
+              "antiTiling": {
+                "enum": [
+                  "none",
+                  "hex"
+                ]
+              },
+              "cavityAoStrength": {
+                "type": "number"
+              },
+              "color": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "curvatureWear": {
+                "type": "boolean"
+              },
+              "curvatureWearStrength": {
+                "type": "number"
+              },
+              "depthTest": {
+                "type": "boolean"
+              },
+              "depthWrite": {
+                "type": "boolean"
+              },
+              "diffuseRoughness": {
+                "type": "number"
+              },
+              "dissolveScale": {
+                "type": "number"
+              },
+              "emissive": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "emissiveIntensity": {
+                "type": "number"
+              },
+              "fxMode": {
+                "enum": [
+                  "hit-flash",
+                  "dissolve",
+                  "damage-scorch",
+                  "emissive-pulse"
+                ]
+              },
+              "macroBreakup": {
+                "type": "boolean"
+              },
+              "materialPreset": {
+                "enum": [
+                  "concrete",
+                  "wet-asphalt",
+                  "brushed-metal",
+                  "industrial-grate",
+                  "painted-steel",
+                  "matte-ceramic",
+                  "terracotta",
+                  "anodized-metal",
+                  "weathered-concrete"
+                ]
+              },
+              "metalness": {
+                "type": "number"
+              },
+              "microDetail": {
+                "type": "boolean"
+              },
+              "microDetailScale": {
+                "type": "number"
+              },
+              "microDetailStrength": {
+                "type": "number"
+              },
+              "opacity": {
+                "type": "number"
+              },
+              "polygonOffset": {
+                "type": "boolean"
+              },
+              "polygonOffsetFactor": {
+                "type": "number"
+              },
+              "polygonOffsetUnits": {
+                "type": "number"
+              },
+              "roughness": {
+                "type": "number"
+              },
+              "specularAa": {
+                "type": "boolean"
+              },
+              "toneMapped": {
+                "type": "boolean"
+              },
+              "transparent": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "type": "object"
+        },
+        "materialPreset": {
+          "enum": [
+            "concrete",
+            "wet-asphalt",
+            "brushed-metal",
+            "industrial-grate",
+            "painted-steel",
+            "matte-ceramic",
+            "terracotta",
+            "anodized-metal",
+            "weathered-concrete"
+          ]
+        },
+        "microDetail": {
+          "type": "boolean"
+        },
+        "microDetailScale": {
+          "type": "number"
+        },
+        "microDetailStrength": {
+          "type": "number"
+        },
+        "receiveShadow": {
+          "type": "boolean"
+        },
+        "specularAa": {
+          "type": "boolean"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "SceneVatArchetypeSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "albedoUrl": {
+          "type": "string"
+        },
+        "antiTiling": {
+          "enum": [
+            "none",
+            "hex"
+          ]
+        },
+        "cavityAoStrength": {
+          "type": "number"
+        },
+        "curvatureWear": {
+          "type": "boolean"
+        },
+        "curvatureWearStrength": {
+          "type": "number"
+        },
+        "diffuseRoughness": {
+          "type": "number"
+        },
+        "dissolveScale": {
+          "type": "number"
+        },
+        "emissiveUrl": {
+          "type": "string"
+        },
+        "fxMode": {
+          "enum": [
+            "hit-flash",
+            "dissolve",
+            "damage-scorch",
+            "emissive-pulse"
+          ]
+        },
+        "macroBreakup": {
+          "type": "boolean"
+        },
+        "material": {
+          "$ref": "#/$defs/ShapeMaterialSpec"
+        },
+        "materialId": {
+          "type": "number"
+        },
+        "materialPreset": {
+          "enum": [
+            "concrete",
+            "wet-asphalt",
+            "brushed-metal",
+            "industrial-grate",
+            "painted-steel",
+            "matte-ceramic",
+            "terracotta",
+            "anodized-metal",
+            "weathered-concrete"
+          ]
+        },
+        "meshId": {
+          "type": "number"
+        },
+        "meshUrl": {
+          "type": "string"
+        },
+        "microDetail": {
+          "type": "boolean"
+        },
+        "microDetailScale": {
+          "type": "number"
+        },
+        "microDetailStrength": {
+          "type": "number"
+        },
+        "normalUrl": {
+          "type": "string"
+        },
+        "nrmKtx2Url": {
+          "type": "string"
+        },
+        "ormUrl": {
+          "type": "string"
+        },
+        "posKtx2Url": {
+          "type": "string"
+        },
+        "shape": {
+          "type": "string"
+        },
+        "specularAa": {
+          "type": "boolean"
+        },
+        "vatJsonUrl": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "meshUrl",
+        "posKtx2Url",
+        "vatJsonUrl"
+      ],
+      "type": "object"
+    },
+    "ShapeAiSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "archetype": {
+          "type": "number"
+        },
+        "brain": {
+          "type": "number"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "faction": {
+          "type": "number"
+        },
+        "lod": {
+          "type": "number"
+        },
+        "nav": {
+          "type": "boolean"
+        },
+        "targetable": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ShapeMaterialSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "albedoMapUrl": {
+          "type": "string"
+        },
+        "antiTiling": {
+          "enum": [
+            "none",
+            "hex"
+          ]
+        },
+        "castShadow": {
+          "type": "boolean"
+        },
+        "cavityAoStrength": {
+          "type": "number"
+        },
+        "color": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "curvatureWear": {
+          "type": "boolean"
+        },
+        "curvatureWearStrength": {
+          "type": "number"
+        },
+        "diffuseRoughness": {
+          "type": "number"
+        },
+        "dissolveScale": {
+          "type": "number"
+        },
+        "emissive": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "emissiveIntensity": {
+          "type": "number"
+        },
+        "emissiveMapUrl": {
+          "type": "string"
+        },
+        "fxMode": {
+          "enum": [
+            "hit-flash",
+            "dissolve",
+            "damage-scorch",
+            "emissive-pulse"
+          ]
+        },
+        "macroBreakup": {
+          "type": "boolean"
+        },
+        "materialPreset": {
+          "enum": [
+            "concrete",
+            "wet-asphalt",
+            "brushed-metal",
+            "industrial-grate",
+            "painted-steel",
+            "matte-ceramic",
+            "terracotta",
+            "anodized-metal",
+            "weathered-concrete"
+          ]
+        },
+        "metalness": {
+          "type": "number"
+        },
+        "microDetail": {
+          "type": "boolean"
+        },
+        "microDetailScale": {
+          "type": "number"
+        },
+        "microDetailStrength": {
+          "type": "number"
+        },
+        "normalMapUrl": {
+          "type": "string"
+        },
+        "normalScale": {
+          "type": "number"
+        },
+        "ormMapUrl": {
+          "type": "string"
+        },
+        "receiveShadow": {
+          "type": "boolean"
+        },
+        "roughness": {
+          "type": "number"
+        },
+        "specularAa": {
+          "type": "boolean"
+        },
+        "unlit": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ShapeSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "ai": {
+          "$ref": "#/$defs/ShapeAiSpec"
+        },
+        "allowVisualScaleMismatch": {
+          "type": "boolean"
+        },
+        "animated": {
+          "type": "boolean"
+        },
+        "ccd": {
+          "type": "boolean"
+        },
+        "cohortBucket": {
+          "type": "number"
+        },
+        "collision": {
+          "enum": [
+            "solid",
+            "visual-only",
+            "none"
+          ]
+        },
+        "collisionGroups": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "filter": {
+                  "type": "number"
+                },
+                "membership": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "filter",
+                "membership"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "density": {
+          "type": "number"
+        },
+        "dims": {
+          "items": false,
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        "friction": {
+          "type": "number"
+        },
+        "kind": {
+          "enum": [
+            "box",
+            "sphere",
+            "capsule",
+            "light"
+          ]
+        },
+        "kinematic": {
+          "enum": [
+            false,
+            true,
+            "position",
+            "velocity"
+          ]
+        },
+        "lockRot": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "items": false,
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "boolean"
+                }
+              ],
+              "type": "array"
+            }
+          ]
+        },
+        "lockTransY": {
+          "type": "boolean"
+        },
+        "material": {
+          "$ref": "#/$defs/ShapeMaterialSpec"
+        },
+        "materialId": {
+          "type": "number"
+        },
+        "mesh": {
+          "type": "string"
+        },
+        "meshId": {
+          "type": "number"
+        },
+        "physMaterial": {
+          "type": "number"
+        },
+        "restitution": {
+          "type": "number"
+        },
+        "sensor": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "dims",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "SoundSource": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "bus": {
+              "enum": [
+                "dialogue",
+                "critical",
+                "combat",
+                "music",
+                "ambience"
+              ]
+            },
+            "gain": {
+              "type": "number"
+            },
+            "loop": {
+              "type": "boolean"
+            },
+            "loopEndFrame": {
+              "type": "number"
+            },
+            "loopStartFrame": {
+              "type": "number"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$id": "https://gerry-engine.dev/schemas/gerry-scene.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Declarative Gerry Engine v1 scene manifest (gerry.scene/1).",
+  "properties": {
+    "ai": {
+      "additionalProperties": false,
+      "properties": {
+        "archetypes": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "number"
+              },
+              "spec": {
+                "$ref": "#/$defs/AiArchetypeDefSpec"
+              }
+            },
+            "required": [
+              "id",
+              "spec"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "budget": {
+          "$ref": "#/$defs/AiBudgetOverrides"
+        },
+        "debugMask": {
+          "type": "number"
+        },
+        "factions": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "a": {
+                "type": "number"
+              },
+              "b": {
+                "type": "number"
+              },
+              "relation": {
+                "type": "number"
+              },
+              "symmetric": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "a",
+              "b",
+              "relation"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "qualityTier": {
+          "anyOf": [
+            {
+              "enum": [
+                "auto",
+                "mobile",
+                "balanced",
+                "desktop",
+                "ultra"
+              ]
+            },
+            {
+              "type": "number"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "assets": {
+      "additionalProperties": true,
+      "properties": {
+        "heroArchetypes": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/SceneHeroArchetypeSpec"
+              },
+              "type": "object"
+            },
+            {
+              "items": {
+                "$ref": "#/$defs/SceneHeroArchetypeSpec"
+              },
+              "type": "array"
+            }
+          ]
+        },
+        "shapes": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ShapeSpec"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "collision": {
+                    "enum": [
+                      "solid",
+                      "visual-only",
+                      "none"
+                    ]
+                  },
+                  "gcol": {
+                    "type": "string"
+                  },
+                  "material": {
+                    "$ref": "#/$defs/ShapeMaterialSpec"
+                  },
+                  "mesh": {
+                    "type": "string"
+                  },
+                  "meshUrl": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            ]
+          },
+          "type": "object"
+        },
+        "sounds": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SoundSource"
+          },
+          "type": "object"
+        },
+        "vatArchetypes": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/SceneVatArchetypeSpec"
+              },
+              "type": "object"
+            },
+            {
+              "items": {
+                "$ref": "#/$defs/SceneVatArchetypeSpec"
+              },
+              "type": "array"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "audio": {
+      "additionalProperties": false,
+      "properties": {
+        "defaultReverbZone": {
+          "type": "string"
+        },
+        "emitters": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "asset": {
+                    "type": "string"
+                  },
+                  "attach": {
+                    "type": "string"
+                  },
+                  "builtin": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "bus": {
+                    "enum": [
+                      "dialogue",
+                      "critical",
+                      "combat",
+                      "music",
+                      "ambience"
+                    ]
+                  },
+                  "durationTicks": {
+                    "type": "number"
+                  },
+                  "entity": {
+                    "type": "string"
+                  },
+                  "file": {
+                    "type": "string"
+                  },
+                  "gain": {
+                    "type": "number"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "loop": {
+                    "type": "boolean"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "pitch": {
+                    "type": "number"
+                  },
+                  "position": {
+                    "items": false,
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  "sound": {
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "type": "object"
+            },
+            {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "asset": {
+                    "type": "string"
+                  },
+                  "attach": {
+                    "type": "string"
+                  },
+                  "builtin": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "bus": {
+                    "enum": [
+                      "dialogue",
+                      "critical",
+                      "combat",
+                      "music",
+                      "ambience"
+                    ]
+                  },
+                  "durationTicks": {
+                    "type": "number"
+                  },
+                  "entity": {
+                    "type": "string"
+                  },
+                  "file": {
+                    "type": "string"
+                  },
+                  "gain": {
+                    "type": "number"
+                  },
+                  "id": {
+                    "type": "string"
+                  },
+                  "loop": {
+                    "type": "boolean"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "pitch": {
+                    "type": "number"
+                  },
+                  "position": {
+                    "items": false,
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  "sound": {
+                    "type": "string"
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "type": "array"
+            }
+          ]
+        },
+        "reverbZones": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/AudioReverbParams"
+              },
+              "type": "object"
+            },
+            {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "damping": {
+                    "type": "number"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "preDelayMs": {
+                    "type": "number"
+                  },
+                  "returnGain": {
+                    "type": "number"
+                  },
+                  "rt60Dc": {
+                    "type": "number"
+                  },
+                  "rt60Hf": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "cameras": {
+      "additionalProperties": true,
+      "properties": {
+        "main": {
+          "$ref": "#/$defs/SceneCameraSpec"
+        },
+        "waypoints": {
+          "items": {
+            "$ref": "#/$defs/SceneCameraWaypoint"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "collision": {
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "gcol": {
+          "type": "string"
+        },
+        "gcolUrl": {
+          "type": "string"
+        },
+        "groups": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "$ref": "#/$defs/SceneCollisionGroupSpec"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/$defs/SceneCollisionGroupSpec"
+                  }
+                ]
+              },
+              "type": "array"
+            }
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "decals": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/SceneProjectedDecalSpec"
+          },
+          "type": "array"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "atlas": {
+              "additionalProperties": false,
+              "properties": {
+                "albedoUrl": {
+                  "type": "string"
+                },
+                "normalUrl": {
+                  "type": "string"
+                },
+                "ormUrl": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "albedoUrl"
+              ],
+              "type": "object"
+            },
+            "items": {
+              "items": {
+                "$ref": "#/$defs/SceneProjectedDecalSpec"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "dim": {
+      "enum": [
+        2,
+        3
+      ]
+    },
+    "entities": {
+      "items": {
+        "$ref": "#/$defs/SceneEntitySpec"
+      },
+      "type": "array"
+    },
+    "environment": {
+      "$ref": "#/$defs/SceneEnvironmentSpec"
+    },
+    "gcol": {
+      "type": "string"
+    },
+    "lights": {
+      "items": {
+        "$ref": "#/$defs/SceneDynamicLightSpec"
+      },
+      "type": "array"
+    },
+    "nav": {
+      "additionalProperties": false,
+      "properties": {
+        "avoidance": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "focusX": {
+              "type": "number"
+            },
+            "focusZ": {
+              "type": "number"
+            },
+            "maxNear": {
+              "type": "number"
+            },
+            "radius": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "enabled"
+          ],
+          "type": "object"
+        },
+        "cellM": {
+          "type": "number"
+        },
+        "goals": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "flags": {
+                "type": "number"
+              },
+              "slot": {
+                "type": "number"
+              },
+              "x": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "x",
+              "z"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "h": {
+          "type": "number"
+        },
+        "originX": {
+          "type": "number"
+        },
+        "originZ": {
+          "type": "number"
+        },
+        "stamps": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "cost": {
+                "type": "number"
+              },
+              "id": {
+                "type": "number"
+              },
+              "radius": {
+                "type": "number"
+              },
+              "x": {
+                "type": "number"
+              },
+              "z": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "cost",
+              "radius",
+              "x",
+              "z"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "w": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "cellM",
+        "h",
+        "originX",
+        "originZ",
+        "w"
+      ],
+      "type": "object"
+    },
+    "prefabs": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "properties": {
+          "ai": {
+            "additionalProperties": false,
+            "properties": {
+              "archetype": {
+                "type": "number"
+              },
+              "autoTarget": {
+                "type": "boolean"
+              },
+              "brain": {
+                "type": "number"
+              },
+              "btTreeId": {
+                "type": "number"
+              },
+              "faction": {
+                "type": "number"
+              },
+              "flags": {
+                "type": "number"
+              },
+              "homeX": {
+                "type": "number"
+              },
+              "homeY": {
+                "type": "number"
+              },
+              "homeZ": {
+                "type": "number"
+              },
+              "leashRadiusM": {
+                "type": "number"
+              },
+              "lod": {
+                "type": "number"
+              },
+              "navSlot": {
+                "type": "number"
+              },
+              "personalityBias": {
+                "type": "number"
+              },
+              "role": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "auto",
+                      "vanguard",
+                      "flanker",
+                      "suppressor",
+                      "scout",
+                      "guard"
+                    ]
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "threatWeight": {
+                "type": "number"
+              },
+              "tiledGoalId": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "allowVisualScaleMismatch": {
+            "type": "boolean"
+          },
+          "anim": {
+            "additionalProperties": false,
+            "properties": {
+              "archetype": {
+                "type": "number"
+              },
+              "blend": {
+                "type": "number"
+              },
+              "clipA": {
+                "type": "number"
+              },
+              "clipB": {
+                "type": "number"
+              },
+              "emitEvents": {
+                "type": "boolean"
+              },
+              "hero": {
+                "type": "boolean"
+              },
+              "loop": {
+                "type": "boolean"
+              },
+              "phase": {
+                "type": "number"
+              },
+              "rate": {
+                "type": "number"
+              },
+              "variation": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          },
+          "asset": {
+            "type": "string"
+          },
+          "assetId": {
+            "type": "string"
+          },
+          "audio": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "bus": {
+                    "enum": [
+                      "dialogue",
+                      "critical",
+                      "combat",
+                      "music",
+                      "ambience"
+                    ]
+                  },
+                  "durationTicks": {
+                    "type": "number"
+                  },
+                  "gain": {
+                    "type": "number"
+                  },
+                  "loop": {
+                    "type": "boolean"
+                  },
+                  "pitch": {
+                    "type": "number"
+                  },
+                  "sound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "sound"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "bodyConfig": {
+            "$ref": "#/$defs/BodyConfigOptions"
+          },
+          "collision": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "group": {
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              {
+                "enum": [
+                  "solid",
+                  "visual-only",
+                  "none"
+                ]
+              }
+            ]
+          },
+          "collisionEvents": {
+            "type": "boolean"
+          },
+          "collisionGroup": {
+            "type": "string"
+          },
+          "emitter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "bus": {
+                    "enum": [
+                      "dialogue",
+                      "critical",
+                      "combat",
+                      "music",
+                      "ambience"
+                    ]
+                  },
+                  "durationTicks": {
+                    "type": "number"
+                  },
+                  "gain": {
+                    "type": "number"
+                  },
+                  "loop": {
+                    "type": "boolean"
+                  },
+                  "pitch": {
+                    "type": "number"
+                  },
+                  "sound": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "sound"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "gcol": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "inheritRotation": {
+            "type": "boolean"
+          },
+          "inheritScale": {
+            "type": "boolean"
+          },
+          "keepWorldPose": {
+            "type": "boolean"
+          },
+          "localPose": {
+            "$ref": "#/$defs/LocalPoseOptions"
+          },
+          "mesh": {
+            "type": "string"
+          },
+          "meshUrl": {
+            "type": "string"
+          },
+          "parent": {
+            "type": "string"
+          },
+          "position": {
+            "items": false,
+            "maxItems": 3,
+            "minItems": 3,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "type": "array"
+          },
+          "prefab": {
+            "type": "string"
+          },
+          "rotation": {
+            "items": false,
+            "maxItems": 4,
+            "minItems": 4,
+            "prefixItems": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "number"
+              }
+            ],
+            "type": "array"
+          },
+          "scale": {
+            "type": "number"
+          },
+          "shape": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              }
+            ]
+          },
+          "tags": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "number"
+                    }
+                  ]
+                },
+                "type": "array"
+              }
+            ]
+          },
+          "vat": {
+            "type": "string"
+          },
+          "vatUrl": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "type": "object"
+    },
+    "schema": {
+      "const": "gerry.scene/1"
+    },
+    "staticChunks": {
+      "items": {
+        "$ref": "#/$defs/SceneStaticChunkSpec"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema"
+  ],
+  "title": "GerrySceneV1",
+  "type": "object"
+}

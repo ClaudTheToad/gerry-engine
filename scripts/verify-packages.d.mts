@@ -11,6 +11,14 @@ export interface VerifyPackagesReport {
   readonly results: readonly PackageVerificationResult[];
 }
 
+export interface CliCookerParityResult {
+  readonly ok: boolean;
+  readonly checkedCount: number;
+  readonly errors: readonly string[];
+}
+
+export function verifyCliCookerParity(repoRoot?: string): CliCookerParityResult;
+
 export function verifySinglePackage(
   pkgDir: string,
   options?: {

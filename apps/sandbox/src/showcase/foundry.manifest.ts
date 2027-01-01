@@ -1,6 +1,6 @@
 import { AiLodTier } from '@gerry-engine/abi';
 import { CUSTOM_ACTION_MIN_BIT } from '@gerry-engine/platform-input';
-import { AiBrainKind, shapes, type GameManifest } from '@gerry-engine/gameplay';
+import { AiBrainKind, cmd, shapes, type GameManifest } from '@gerry-engine/gameplay';
 
 export const FOUNDRY_UI_SLOTS = {
   doorProgress: 0,
@@ -54,10 +54,6 @@ export const FOUNDRY_ACTION_BITS = {
   stampDecal: CUSTOM_ACTION_MIN_BIT + 16,
   toggleDoppler: CUSTOM_ACTION_MIN_BIT + 17,
   toggleGtao: CUSTOM_ACTION_MIN_BIT + 18,
-  tokenBit0: CUSTOM_ACTION_MIN_BIT + 19,
-  tokenBit1: CUSTOM_ACTION_MIN_BIT + 20,
-  tokenBit2: CUSTOM_ACTION_MIN_BIT + 21,
-  tokenApply: CUSTOM_ACTION_MIN_BIT + 22,
 } as const;
 
 export const FOUNDRY_MANIFEST = {
@@ -81,10 +77,11 @@ export const FOUNDRY_MANIFEST = {
     stampDecal: { keys: ['KeyX'] },
     toggleDoppler: { keys: ['KeyP'] },
     toggleGtao: { keys: ['KeyO'] },
-    tokenBit0: {},
-    tokenBit1: {},
-    tokenBit2: {},
-    tokenApply: {},
+  },
+  commands: {
+    setAttackTokens: cmd<number, number>(),
+    triggerVfxDemo: cmd<void, { readonly emitterId: number; readonly trailId: number }>(),
+    clearVfxDemo: cmd<void, boolean>(),
   },
   shapes: {
     barrel: shapes.box(0.36, 0.54, 0.36, {
@@ -149,6 +146,7 @@ export const FOUNDRY_MANIFEST = {
       cohortBucket: 4,
       meshId: 7,
       materialId: 5,
+      allowVisualScaleMismatch: true,
       material: { color: 0xfbbf24, roughness: 0.32, metalness: 0.72 },
     }),
     turretBase: shapes.box(0.42, 0.42, 0.42, {
@@ -157,6 +155,7 @@ export const FOUNDRY_MANIFEST = {
       cohortBucket: 5,
       meshId: 3,
       materialId: 6,
+      allowVisualScaleMismatch: true,
       material: { color: 0x475569, roughness: 0.38, metalness: 0.85 },
     }),
     turretBarrel: shapes.box(0.22, 0.22, 0.62, {
@@ -165,6 +164,7 @@ export const FOUNDRY_MANIFEST = {
       cohortBucket: 6,
       meshId: 5,
       materialId: 7,
+      allowVisualScaleMismatch: true,
       material: {
         color: 0x38bdf8,
         roughness: 0.25,
@@ -179,6 +179,7 @@ export const FOUNDRY_MANIFEST = {
       cohortBucket: 7,
       meshId: 6,
       materialId: 8,
+      allowVisualScaleMismatch: true,
       material: {
         color: 0x22d3ee,
         roughness: 0.2,

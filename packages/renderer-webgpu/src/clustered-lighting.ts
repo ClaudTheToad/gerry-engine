@@ -20,6 +20,8 @@ import {
   bitOr,
   cameraViewMatrix,
   clamp,
+  dFdx,
+  dFdy,
   dot,
   float,
   floor,
@@ -1647,6 +1649,12 @@ export class ClusteredLightingSystem {
         const rmTrans = float(1.0).toVar();
         const volGradAccum = vec3(0.0, 0.0, 0.0).toVar();
 
+        // Compute world-space screen derivatives in strictly uniform control flow BEFORE
+        // any Z-bin / tile / OBB inside branches to avoid WGSL uniformity traps & mip-fringing.
+        const worldP4 = vec4(positionWorld, float(1.0)).toConst();
+        const dWorldPosDx = dFdx(worldP4.xyz).toConst();
+        const dWorldPosDy = dFdy(worldP4.xyz).toConst();
+
         const activeDecals = this.uActiveDecalCount as unknown as Node<'uint'>;
         If(activeDecals.greaterThan(uint(0)), () => {
           const zRangeWord = this.tslReadZBinDecalWord();
@@ -1663,7 +1671,6 @@ export class ClusteredLightingSystem {
               ),
               uint(7),
             );
-            const worldP4 = vec4(positionWorld, float(1.0)).toConst();
 
             namedUintLoop(
               { name: 'wordIdx', start: minWord, end: maxWord, type: 'uint', condition: '<=' },
@@ -1711,6 +1718,23 @@ export class ClusteredLightingSystem {
                             const localUv = vec2(lx, ly).mul(0.5).add(0.5);
                             const atlasUv = w3.xy.add(localUv.mul(w3.zw)).toConst();
 
+                            // Project uniform world-space derivatives onto local decal axes and clamp
+                            // derivative magnitude (Wronski) to prevent horizon/silhouette mip-fringing.
+                            const clampDecalGrad = (dWorld: Node<'vec3'>): Node<'vec2'> => {
+                              const dLocal = vec2(
+                                dot(dWorld, w0.xyz),
+                                dot(dWorld, w1.xyz),
+                              ).mul(0.5);
+                              const gradLen = length(dLocal);
+                              const clampScale = min(
+                                float(1.0),
+                                float(0.25).div(max(gradLen, float(1e-6))),
+                              );
+                              return dLocal.mul(clampScale).mul(w3.zw) as unknown as Node<'vec2'>;
+                            };
+                            const duvDx = clampDecalGrad(dWorldPosDx).toConst();
+                            const duvDy = clampDecalGrad(dWorldPosDy).toConst();
+
                             const tintInt = uint(w4.x);
                             const tintRgb = vec3(
                               float(bitAnd(tintInt.shiftRight(uint(18)), uint(63))).div(63.0),
@@ -1724,7 +1748,9 @@ export class ClusteredLightingSystem {
                             const metalScale = float(bitAnd(paramInt.shiftRight(uint(8)), uint(255))).div(255.0);
                             const flags = bitAnd(paramInt, uint(255));
 
-                            const albedoTexel = this.decalAlbedoNode.sample(atlasUv) as unknown as Node<'vec4'>;
+                            const albedoTexel = this.decalAlbedoNode
+                              .sample(atlasUv)
+                              .grad(duvDx, duvDy) as unknown as Node<'vec4'>;
                             const alpha = clamp(albedoTexel.a.mul(opacity).mul(zFade), float(0.0), float(1.0)).toConst();
 
                             If(alpha.greaterThan(float(0.004)), () => {
@@ -1735,7 +1761,9 @@ export class ClusteredLightingSystem {
                               });
 
                               If(bitAnd(flags, uint(4)).notEqual(uint(0)), () => {
-                                const ormTexel = this.decalOrmNode.sample(atlasUv) as unknown as Node<'vec4'>;
+                                const ormTexel = this.decalOrmNode
+                                  .sample(atlasUv)
+                                  .grad(duvDx, duvDy) as unknown as Node<'vec4'>;
                                 rmAccum.x.assign(mix(rmAccum.x, ormTexel.g.mul(roughScale), alpha));
                                 rmAccum.y.assign(mix(rmAccum.y, ormTexel.b.mul(metalScale), alpha));
                                 rmTrans.mulAssign(float(1.0).sub(alpha));
@@ -1743,7 +1771,11 @@ export class ClusteredLightingSystem {
 
                               if (this.quality !== 'mobile-balanced') {
                                 If(bitAnd(flags, uint(2)).notEqual(uint(0)), () => {
-                                  const nTs = (this.decalNormalNode.sample(atlasUv) as unknown as Node<'vec4'>).xyz
+                                  const nTs = (
+                                    this.decalNormalNode
+                                      .sample(atlasUv)
+                                      .grad(duvDx, duvDy) as unknown as Node<'vec4'>
+                                  ).xyz
                                     .mul(2.0)
                                     .sub(1.0);
                                   const deriv = nTs.xy.negate().div(max(nTs.z, float(0.05)));

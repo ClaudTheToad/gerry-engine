@@ -1,9 +1,31 @@
 import * as THREE from 'three';
-import { MeshStandardNodeMaterial } from 'three/webgpu';
-import { float, texture } from 'three/tsl';
+import { MeshPhysicalNodeMaterial, MeshStandardNodeMaterial } from 'three/webgpu';
+import { float, materialColor, materialRoughness, normalMap, texture, uv, vec2, vec3, vec4 } from 'three/tsl';
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import type { ClusteredLightingSystem } from './clustered-lighting.js';
-import type { QualityPreset } from './types.js';
+import {
+  PROCEDURAL_MATERIAL_PRESETS,
+  acquireProceduralMaterialPreset,
+} from './procedural-pbr-assets.js';
+import {
+  applyGeometricSpecularAA,
+  applySurfaceDetailLayersToMaterial,
+  applyWetDiffuseRoughnessNode,
+  applyWorldMacroBreakup,
+  isDesktopWebGpuHexAllowed,
+  resolveEffectiveDiffuseRoughness,
+  sampleHexTiledPbrTriplet,
+  sampleHexTiledTexture,
+} from './tsl-surface-quality.js';
+import type {
+  AnimFxMode,
+  AntiTilingMode,
+  ProceduralMaterialPresetName,
+  QualityPreset,
+} from './types.js';
+import type { IgnLodCrossFadeOptions } from './tsl-lod-fade.js';
+import { applyIgnLodCrossFadeNode } from './tsl-lod-fade.js';
+import type { Sh9ProbeVolumeSet } from './tsl-sh9-probes.js';
 
 export const STATIC_WORLD_MAX_DRAWS_PER_CHUNK = 12 as const;
 export const STATIC_WORLD_MOBILE_MAX_TEXTURE_TAPS = 3 as const;
@@ -17,10 +39,11 @@ export interface CookedMeshLodDescriptor {
 }
 
 export interface ChunkMaterialOverrideSpec {
-  readonly color?: number;
+  readonly color?: number | string;
   readonly roughness?: number;
   readonly metalness?: number;
-  readonly emissive?: number;
+  readonly diffuseRoughness?: number;
+  readonly emissive?: number | string;
   readonly emissiveIntensity?: number;
   readonly transparent?: boolean;
   readonly alphaTest?: number;
@@ -31,13 +54,63 @@ export interface ChunkMaterialOverrideSpec {
   readonly polygonOffsetUnits?: number;
   readonly toneMapped?: boolean;
   readonly opacity?: number;
+  readonly specularAa?: boolean;
+  readonly antiTiling?: AntiTilingMode;
+  readonly materialPreset?: ProceduralMaterialPresetName;
+  readonly microDetail?: boolean;
+  readonly microDetailScale?: number;
+  readonly microDetailStrength?: number;
+  readonly curvatureWear?: boolean;
+  readonly curvatureWearStrength?: number;
+  readonly cavityAoStrength?: number;
+  readonly macroBreakup?: boolean;
+  readonly fxMode?: AnimFxMode;
+  readonly dissolveScale?: number;
+  readonly lodCrossFade?: IgnLodCrossFadeOptions | null;
+}
+
+export interface StandardUvPbrMaterialOptions {
+  readonly isWebGPU?: boolean;
+  readonly specularAa?: boolean;
+  readonly specularAaVariance?: number;
+  readonly antiTiling?: AntiTilingMode;
+  readonly materialPreset?: ProceduralMaterialPresetName;
+  readonly diffuseRoughness?: number;
+  readonly microDetail?: boolean;
+  readonly microDetailScale?: number;
+  readonly microDetailStrength?: number;
+  readonly curvatureWear?: boolean;
+  readonly curvatureWearStrength?: number;
+  readonly cavityAoStrength?: number;
+  readonly macroBreakup?: boolean;
+  readonly override?: ChunkMaterialOverrideSpec;
+  readonly hexScale?: number;
+  readonly hexRotStrength?: number;
+  readonly sh9Probes?: Sh9ProbeVolumeSet | null;
+  readonly lodCrossFade?: IgnLodCrossFadeOptions | null;
 }
 
 export interface StaticWorldChunkOptions {
   readonly chunkId?: string;
   readonly quality?: QualityPreset;
+  readonly isWebGPU?: boolean;
+  readonly specularAa?: boolean;
+  readonly specularAaVariance?: number;
+  readonly antiTiling?: AntiTilingMode;
+  readonly materialPreset?: ProceduralMaterialPresetName;
+  readonly diffuseRoughness?: number;
+  readonly microDetail?: boolean;
+  readonly microDetailScale?: number;
+  readonly microDetailStrength?: number;
+  readonly curvatureWear?: boolean;
+  readonly curvatureWearStrength?: number;
+  readonly cavityAoStrength?: number;
+  readonly macroBreakup?: boolean;
+  readonly materialOverrides?: Readonly<Record<string, ChunkMaterialOverrideSpec>>;
   readonly maxDrawsPerChunk?: number;
   readonly clusteredLighting?: ClusteredLightingSystem | null;
+  readonly sh9Probes?: Sh9ProbeVolumeSet | null;
+  readonly lodCrossFade?: IgnLodCrossFadeOptions | null;
   readonly castShadow?: boolean;
   readonly receiveShadow?: boolean;
   readonly excludeNodes?: readonly string[];
@@ -70,10 +143,47 @@ interface ExtractedPrimitive {
 interface MaterialGroupBucket {
   readonly key: string;
   readonly sourceMaterial: THREE.Material;
+  readonly override?: ChunkMaterialOverrideSpec;
   readonly items: ExtractedPrimitive[];
 }
 
-function getMaterialGroupingKey(mat: THREE.Material): string {
+function resolveColorValue(
+  input: number | string | undefined,
+  fallback: THREE.Color | undefined,
+  defaultHex: number,
+): THREE.Color {
+  if (typeof input === 'number' && Number.isFinite(input)) {
+    return new THREE.Color(input);
+  }
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (trimmed.length > 0) {
+      if (/^0[xX][0-9a-fA-F]+$/.test(trimmed)) {
+        const parsed = Number.parseInt(trimmed.slice(2), 16);
+        if (Number.isFinite(parsed)) return new THREE.Color(parsed);
+      } else {
+        return new THREE.Color(trimmed);
+      }
+    }
+  }
+  return fallback?.isColor ? fallback.clone() : new THREE.Color(defaultHex);
+}
+
+function getOverrideGroupingSuffix(
+  matName: string,
+  ov: ChunkMaterialOverrideSpec | undefined,
+): string {
+  if (!ov) return '';
+  const lcf = ov.lodCrossFade
+    ? `${ov.lodCrossFade.mode}:${ov.lodCrossFade.lodDistStart}:${ov.lodCrossFade.lodDistEnd}:${String(ov.lodCrossFade.keepOutsideZone ?? '')}:${String(ov.lodCrossFade.complementary ?? '')}:${String(ov.lodCrossFade.ditherShadows ?? '')}`
+    : '';
+  return `:ov(${matName}:${String(ov.color ?? '')}:${String(ov.roughness ?? '')}:${String(ov.metalness ?? '')}:${String(ov.diffuseRoughness ?? '')}:${String(ov.emissive ?? '')}:${String(ov.emissiveIntensity ?? '')}:${String(ov.transparent ?? '')}:${String(ov.alphaTest ?? '')}:${String(ov.depthWrite ?? '')}:${String(ov.depthTest ?? '')}:${String(ov.polygonOffset ?? '')}:${String(ov.polygonOffsetFactor ?? '')}:${String(ov.polygonOffsetUnits ?? '')}:${String(ov.toneMapped ?? '')}:${String(ov.opacity ?? '')}:${String(ov.specularAa ?? '')}:${String(ov.antiTiling ?? '')}:${String(ov.materialPreset ?? '')}:${String(ov.microDetail ?? '')}:${String(ov.microDetailScale ?? '')}:${String(ov.microDetailStrength ?? '')}:${String(ov.curvatureWear ?? '')}:${String(ov.curvatureWearStrength ?? '')}:${String(ov.cavityAoStrength ?? '')}:${String(ov.macroBreakup ?? '')}:${String(ov.fxMode ?? '')}:${String(ov.dissolveScale ?? '')}:${lcf})`;
+}
+
+function getMaterialGroupingKey(
+  mat: THREE.Material,
+  ov?: ChunkMaterialOverrideSpec,
+): string {
   const std = mat as THREE.MeshStandardMaterial;
   const colorHex = std.color?.isColor ? std.color.getHexString() : 'ffffff';
   const r = Math.round((std.roughness ?? 0.5) * 100);
@@ -84,7 +194,7 @@ function getMaterialGroupingKey(mat: THREE.Material): string {
   const metalId = std.metalnessMap?.uuid ?? 'none';
   const aoId = std.aoMap?.uuid ?? 'none';
   const emId = std.emissiveMap?.uuid ?? 'none';
-  return `${mat.type}:${colorHex}:${r}:${m}:${mapId}:${nrmId}:${roughId}:${metalId}:${aoId}:${emId}`;
+  return `${mat.type}:${colorHex}:${r}:${m}:${mapId}:${nrmId}:${roughId}:${metalId}:${aoId}:${emId}${getOverrideGroupingSuffix(mat.name, ov)}`;
 }
 
 function splitPrimitiveByGroups(
@@ -213,77 +323,320 @@ function normalizeGeometryForBatch(
   return out;
 }
 
-function buildStandardUvPbrNodeMaterial(
+export function buildStandardUvPbrNodeMaterial(
   srcMat: THREE.Material,
   quality: QualityPreset,
   clusteredLighting?: ClusteredLightingSystem | null,
+  options?: StandardUvPbrMaterialOptions,
 ): { material: MeshStandardNodeMaterial; tapsPerFragment: number } {
   const std = srcMat as THREE.MeshStandardMaterial;
-  const mat = new MeshStandardNodeMaterial({
-    name: std.name || 'StaticWorldUvPBR',
-    color: std.color?.isColor ? std.color.clone() : new THREE.Color(0xd8dee9),
-    roughness: typeof std.roughness === 'number' ? std.roughness : 0.65,
-    metalness: typeof std.metalness === 'number' ? std.metalness : 0.05,
-    emissive: std.emissive?.isColor ? std.emissive.clone() : new THREE.Color(0x000000),
-    emissiveIntensity: typeof std.emissiveIntensity === 'number' ? std.emissiveIntensity : 0,
+  const ov = options?.override;
+  const materialPreset =
+    ov?.materialPreset ??
+    options?.materialPreset ??
+    (std.userData?.materialPreset as ProceduralMaterialPresetName | undefined);
+  const ownedPresetSet =
+    materialPreset && !std.map && !std.normalMap && !std.roughnessMap
+      ? acquireProceduralMaterialPreset(materialPreset)
+      : null;
+
+  const albedoTex = std.map ?? ownedPresetSet?.albedoMap ?? null;
+  const normalTex = std.normalMap ?? ownedPresetSet?.normalMap ?? null;
+  const roughTex = std.roughnessMap ?? ownedPresetSet?.ormMap ?? null;
+  const metalTex =
+    std.metalnessMap ?? (ownedPresetSet ? ownedPresetSet.ormMap : null);
+  const aoTex = std.aoMap ?? (ownedPresetSet ? ownedPresetSet.ormMap : null);
+
+  const roughValue =
+    ov?.roughness !== undefined
+      ? ov.roughness
+      : ownedPresetSet && !std.roughnessMap
+        ? 1.0
+        : typeof std.roughness === 'number'
+          ? std.roughness
+          : 0.65;
+  const metalValue =
+    ov?.metalness !== undefined
+      ? ov.metalness
+      : ownedPresetSet && !std.metalnessMap
+        ? 1.0
+        : typeof std.metalness === 'number'
+          ? std.metalness
+          : 0.05;
+
+  const isWebGPU = Boolean(options?.isWebGPU);
+  const antiTiling =
+    ov?.antiTiling ??
+    options?.antiTiling ??
+    (std.userData?.antiTiling as AntiTilingMode | undefined) ??
+    'none';
+  const specularAaEnabled =
+    ov?.specularAa !== undefined
+      ? ov.specularAa
+      : options?.specularAa !== undefined
+        ? options.specularAa
+        : std.userData?.specularAa !== false;
+
+  const presetCfg = materialPreset
+    ? PROCEDURAL_MATERIAL_PRESETS[materialPreset]
+    : undefined;
+  const effectiveDiffuseRoughness = resolveEffectiveDiffuseRoughness(
+    ov?.diffuseRoughness ??
+      options?.diffuseRoughness ??
+      (std.userData?.diffuseRoughness as number | undefined),
+    presetCfg?.diffuseRoughness,
+  );
+  const useEonDiffuse = effectiveDiffuseRoughness > 0;
+
+  const baseMatParams = {
+    name: std.name || (materialPreset ? `StaticWorldPreset_${materialPreset}` : 'StaticWorldUvPBR'),
+    color: resolveColorValue(ov?.color, std.color, 0xd8dee9),
+    roughness: roughValue,
+    metalness: metalValue,
+    emissive: resolveColorValue(ov?.emissive, std.emissive, 0x000000),
+    emissiveIntensity:
+      ov?.emissiveIntensity !== undefined
+        ? ov.emissiveIntensity
+        : typeof std.emissiveIntensity === 'number'
+          ? std.emissiveIntensity
+          : 0,
     side: std.side ?? THREE.FrontSide,
-    alphaTest: std.alphaTest ?? 0,
-    transparent: Boolean(std.transparent),
-    opacity: typeof std.opacity === 'number' ? std.opacity : 1,
-  });
+    alphaTest: ov?.alphaTest ?? std.alphaTest ?? 0,
+    transparent: ov?.transparent !== undefined ? ov.transparent : Boolean(std.transparent),
+    opacity: ov?.opacity !== undefined ? ov.opacity : typeof std.opacity === 'number' ? std.opacity : 1,
+    depthWrite: ov?.depthWrite !== undefined ? ov.depthWrite : std.depthWrite ?? true,
+    depthTest: ov?.depthTest !== undefined ? ov.depthTest : std.depthTest ?? true,
+    polygonOffset: ov?.polygonOffset !== undefined ? ov.polygonOffset : Boolean(std.polygonOffset),
+    polygonOffsetFactor:
+      ov?.polygonOffsetFactor !== undefined
+        ? ov.polygonOffsetFactor
+        : std.polygonOffsetFactor ?? 0,
+    polygonOffsetUnits:
+      ov?.polygonOffsetUnits !== undefined
+        ? ov.polygonOffsetUnits
+        : std.polygonOffsetUnits ?? 0,
+    toneMapped: ov?.toneMapped !== undefined ? ov.toneMapped : std.toneMapped ?? true,
+  };
+
+  const mat = (
+    useEonDiffuse
+      ? new MeshPhysicalNodeMaterial({
+          ...baseMatParams,
+          diffuseRoughness: effectiveDiffuseRoughness,
+        })
+      : new MeshStandardNodeMaterial(baseMatParams)
+  ) as MeshStandardNodeMaterial;
+
+  mat.userData = {
+    ...(mat.userData ?? {}),
+    ...(materialPreset !== undefined ? { materialPreset } : {}),
+    antiTiling,
+    specularAa: specularAaEnabled,
+  };
+
+  if (ownedPresetSet) {
+    mat.addEventListener('dispose', () => {
+      ownedPresetSet.dispose();
+    });
+  }
+
+  const useHexTiling =
+    isDesktopWebGpuHexAllowed(isWebGPU, quality) && antiTiling === 'hex';
+  const hexScale = options?.hexScale ?? 1.0;
+  const hexRotStrength = options?.hexRotStrength ?? 1.0;
 
   // Strict standard UV PBR: <= 3 texture taps per fragment on mobile (albedo, normal, ORM/roughness)
-  // replacing 9-tap triplanar architectural sampling.
+  // replacing 9-tap triplanar architectural sampling. Hex-tiling is gated strictly on Desktop WebGPU.
   let taps = 0;
   const maxTaps =
     quality === 'mobile-balanced' ? STATIC_WORLD_MOBILE_MAX_TEXTURE_TAPS : 5;
-
-  if (std.map && taps < maxTaps) {
-    mat.map = std.map;
-    taps += 1;
-  }
+  const mapTapWeight = useHexTiling ? 3 : 1;
 
   const sharedOrmTex =
-    std.roughnessMap && std.metalnessMap && std.roughnessMap === std.metalnessMap
-      ? std.roughnessMap
-      : null;
+    roughTex && metalTex && roughTex === metalTex ? roughTex : null;
 
-  if (sharedOrmTex && taps < maxTaps) {
-    const ormNode = texture(sharedOrmTex);
-    mat.roughnessNode = ormNode.g.mul(float(std.roughness ?? 1.0));
-    mat.metalnessNode = ormNode.b.mul(float(std.metalness ?? 1.0));
-    if (std.aoMap === sharedOrmTex) {
+  const hexTriplet = useHexTiling
+    ? sampleHexTiledPbrTriplet(
+        {
+          albedoMap: albedoTex,
+          normalMap: normalTex,
+          ormMap: sharedOrmTex,
+        },
+        uv(),
+        {
+          scale: hexScale,
+          rotStrength: hexRotStrength,
+          isDesktopWebGPU: true,
+        },
+      )
+    : null;
+
+  if (albedoTex && taps < maxTaps) {
+    if (hexTriplet?.albedoNode) {
+      mat.colorNode = vec4(
+        vec3(materialColor).mul(hexTriplet.albedoNode.rgb),
+        hexTriplet.albedoNode.a,
+      ) as unknown as typeof mat.colorNode;
+    } else {
+      mat.map = albedoTex;
+    }
+    taps += mapTapWeight;
+  }
+
+  if (sharedOrmTex && taps < (useHexTiling ? Number.MAX_SAFE_INTEGER : maxTaps)) {
+    const ormNode = hexTriplet?.ormNode ?? texture(sharedOrmTex);
+    mat.roughnessNode = ormNode.g.mul(float(roughValue));
+    mat.metalnessNode = ormNode.b.mul(float(metalValue));
+    if (aoTex === sharedOrmTex) {
       mat.aoNode = ormNode.r;
     }
-    taps += 1; // Single ORM texture tap yields Occlusion + Roughness + Metalness
+    taps += mapTapWeight; // Single ORM texture sampler yields Occlusion + Roughness + Metalness
   } else {
-    if (std.roughnessMap && taps < maxTaps) {
-      mat.roughnessMap = std.roughnessMap;
-      taps += 1;
+    if (roughTex && taps < (useHexTiling ? Number.MAX_SAFE_INTEGER : maxTaps)) {
+      if (useHexTiling) {
+        const roughHex = sampleHexTiledTexture(
+          roughTex,
+          uv(),
+          hexScale,
+          hexRotStrength,
+          { isWebGPU: true },
+        );
+        mat.roughnessNode = roughHex.g.mul(float(roughValue));
+      } else {
+        mat.roughnessMap = roughTex;
+      }
+      taps += mapTapWeight;
     }
-    if (std.metalnessMap && std.metalnessMap !== std.roughnessMap && taps < maxTaps) {
-      mat.metalnessMap = std.metalnessMap;
-      taps += 1;
+    if (
+      metalTex &&
+      metalTex !== roughTex &&
+      taps < (useHexTiling ? Number.MAX_SAFE_INTEGER : maxTaps)
+    ) {
+      if (useHexTiling) {
+        const metalHex = sampleHexTiledTexture(
+          metalTex,
+          uv(),
+          hexScale,
+          hexRotStrength,
+          { isWebGPU: true },
+        );
+        mat.metalnessNode = metalHex.b.mul(float(metalValue));
+      } else {
+        mat.metalnessMap = metalTex;
+      }
+      taps += mapTapWeight;
     }
-    if (std.aoMap && std.aoMap !== std.roughnessMap && taps < maxTaps) {
-      mat.aoMap = std.aoMap;
-      taps += 1;
+    if (
+      aoTex &&
+      aoTex !== roughTex &&
+      taps < (useHexTiling ? Number.MAX_SAFE_INTEGER : maxTaps)
+    ) {
+      if (useHexTiling) {
+        const aoHex = sampleHexTiledTexture(
+          aoTex,
+          uv(),
+          hexScale,
+          hexRotStrength,
+          { isWebGPU: true },
+        );
+        mat.aoNode = aoHex.r;
+      } else {
+        mat.aoMap = aoTex;
+      }
+      taps += mapTapWeight;
     }
   }
 
-  if (std.normalMap && taps < maxTaps) {
-    mat.normalMap = std.normalMap;
-    mat.normalScale.copy(std.normalScale ?? new THREE.Vector2(1, 1));
-    taps += 1;
+  if (normalTex && taps < (useHexTiling ? Number.MAX_SAFE_INTEGER : maxTaps)) {
+    const nScale = std.normalScale ?? new THREE.Vector2(1, 1);
+    if (hexTriplet?.normal01Node) {
+      mat.normalNode = normalMap(
+        hexTriplet.normal01Node,
+        vec2(nScale.x, nScale.y),
+      ) as unknown as typeof mat.normalNode;
+    } else {
+      mat.normalMap = normalTex;
+      mat.normalScale.copy(nScale);
+    }
+    taps += mapTapWeight;
   }
 
-  if (std.emissiveMap && taps < maxTaps) {
+  if (std.emissiveMap && taps < (useHexTiling ? Number.MAX_SAFE_INTEGER : maxTaps)) {
     mat.emissiveMap = std.emissiveMap;
     taps += 1;
   }
 
+  // Drive BRDF_EON proportionally to pre-AA surface roughness for wet-asphalt puddles
+  if (useEonDiffuse && materialPreset === 'wet-asphalt') {
+    applyWetDiffuseRoughnessNode(mat, effectiveDiffuseRoughness, mat.roughnessNode);
+  }
+
+  // 2. Pure-ALU low-frequency world-space macro breakup (when hex-tiling is off & macroBreakup !== false)
+  const macroBreakupOpt =
+    ov?.macroBreakup ??
+    options?.macroBreakup ??
+    (std.userData?.macroBreakup as boolean | undefined);
+  if (!useHexTiling && macroBreakupOpt !== false) {
+    applyWorldMacroBreakup(mat, 1.0);
+  }
+
+  // 3. Pure-ALU Micro-detail normal (Desktop non-mobile on presets) + Curvature wear & cavity AO
+  const isDesktop = quality !== 'mobile-balanced';
+  const microDetailOpt =
+    ov?.microDetail ??
+    options?.microDetail ??
+    (std.userData?.microDetail as boolean | undefined);
+  const enableMicroDetail =
+    microDetailOpt !== undefined ? microDetailOpt : isDesktop && Boolean(materialPreset);
+
+  const curvatureOpt =
+    ov?.curvatureWear ??
+    options?.curvatureWear ??
+    (std.userData?.curvatureWear as boolean | undefined);
+  const enableCurvature =
+    curvatureOpt !== undefined ? curvatureOpt : isDesktop && Boolean(materialPreset);
+
+  if (enableMicroDetail || enableCurvature) {
+    applySurfaceDetailLayersToMaterial(mat, {
+      hasNormalMap: Boolean(mat.normalMap),
+      enableMicroDetail,
+      microDetailScale:
+        ov?.microDetailScale ?? options?.microDetailScale ?? presetCfg?.microDetailScale,
+      microDetailStrength:
+        ov?.microDetailStrength ??
+        options?.microDetailStrength ??
+        presetCfg?.microDetailStrength,
+      enableCurvature,
+      curvatureWearStrength:
+        ov?.curvatureWearStrength ??
+        options?.curvatureWearStrength ??
+        presetCfg?.curvatureWearStrength,
+      cavityAoStrength:
+        ov?.cavityAoStrength ?? options?.cavityAoStrength ?? presetCfg?.cavityAoStrength,
+    });
+  }
+
+  // 4. Clustered Forward+ OBB Decals & SH9 Probes (0 extra samplers)
   if (clusteredLighting) {
     clusteredLighting.applyDecalsToNodeMaterial(mat);
+  }
+  if (options?.sh9Probes) {
+    options.sh9Probes.applyToNodeMaterial(mat);
+  }
+
+  // 5. Calibrated geometric/detail Specular AA
+  if (specularAaEnabled) {
+    // Specular AA uses pure ALU (0 texture taps), preserving mobile <= 3 texture tap budget.
+    mat.roughnessNode = applyGeometricSpecularAA(
+      mat.roughnessNode ?? materialRoughness,
+      options?.specularAaVariance,
+    ) as unknown as typeof mat.roughnessNode;
+  }
+
+  // 6. Optional IGN Dithered LOD Cross-Fade (0 extra samplers, transparent=false)
+  const effectiveLodCrossFade = ov?.lodCrossFade ?? options?.lodCrossFade ?? null;
+  if (effectiveLodCrossFade) {
+    applyIgnLodCrossFadeNode(mat, effectiveLodCrossFade);
   }
 
   return { material: mat, tapsPerFragment: taps };
@@ -362,6 +715,8 @@ interface ChunkMixerRecord {
 export class StaticWorldChunkBuilder {
   private readonly quality: QualityPreset;
   private readonly clusteredLighting: ClusteredLightingSystem | null;
+  private sh9Probes: Sh9ProbeVolumeSet | null;
+  private isWebGPU: boolean;
   private readonly chunks = new Map<string, StaticWorldChunkHandle>();
   private readonly dynamicNodesByName = new Map<string, DynamicNodeRecord>();
   private readonly chunkMixers = new Map<string, ChunkMixerRecord>();
@@ -374,9 +729,21 @@ export class StaticWorldChunkBuilder {
   constructor(
     quality: QualityPreset = 'competitive-120hz',
     clusteredLighting: ClusteredLightingSystem | null = null,
+    isWebGPU = false,
+    sh9Probes: Sh9ProbeVolumeSet | null = null,
   ) {
     this.quality = quality;
     this.clusteredLighting = clusteredLighting;
+    this.isWebGPU = isWebGPU;
+    this.sh9Probes = sh9Probes;
+  }
+
+  public setWebGPU(isWebGPU: boolean): void {
+    this.isWebGPU = Boolean(isWebGPU);
+  }
+
+  public setSh9Probes(sh9Probes: Sh9ProbeVolumeSet | null): void {
+    this.sh9Probes = sh9Probes;
   }
 
   public get chunkCount(): number {
@@ -389,6 +756,15 @@ export class StaticWorldChunkBuilder {
 
   public getAllChunks(): readonly StaticWorldChunkHandle[] {
     return Array.from(this.chunks.values());
+  }
+
+  /** Sums draw calls across all resident static world chunks without heap allocations. */
+  public getTotalDrawCalls(): number {
+    let total = 0;
+    for (const chunk of this.chunks.values()) {
+      total += chunk.drawCallCount;
+    }
+    return total;
   }
 
   public getDynamicNode(name: string): THREE.Object3D | undefined {
@@ -520,15 +896,33 @@ export class StaticWorldChunkBuilder {
       options?.clusteredLighting !== undefined
         ? options.clusteredLighting
         : this.clusteredLighting;
+    const matBuildOptions: StandardUvPbrMaterialOptions = {
+      isWebGPU: options?.isWebGPU ?? this.isWebGPU,
+      specularAa: options?.specularAa,
+      specularAaVariance: options?.specularAaVariance,
+      antiTiling: options?.antiTiling,
+      materialPreset: options?.materialPreset,
+      diffuseRoughness: options?.diffuseRoughness,
+      microDetail: options?.microDetail,
+      microDetailScale: options?.microDetailScale,
+      microDetailStrength: options?.microDetailStrength,
+      curvatureWear: options?.curvatureWear,
+      curvatureWearStrength: options?.curvatureWearStrength,
+      cavityAoStrength: options?.cavityAoStrength,
+      macroBreakup: options?.macroBreakup,
+      sh9Probes: options?.sh9Probes !== undefined ? options.sh9Probes : this.sh9Probes,
+      lodCrossFade: options?.lodCrossFade,
+    };
     const castShadow = options?.castShadow ?? true;
     const receiveShadow = options?.receiveShadow ?? true;
 
     const bucketsMap = new Map<string, MaterialGroupBucket>();
     for (const item of extracted) {
-      const key = getMaterialGroupingKey(item.material);
+      const ov = options?.materialOverrides?.[item.material.name];
+      const key = getMaterialGroupingKey(item.material, ov);
       let bucket = bucketsMap.get(key);
       if (!bucket) {
-        bucket = { key, sourceMaterial: item.material, items: [] };
+        bucket = { key, sourceMaterial: item.material, override: ov, items: [] };
         bucketsMap.set(key, bucket);
       }
       bucket.items.push(item);
@@ -573,6 +967,9 @@ export class StaticWorldChunkBuilder {
         bucket.sourceMaterial,
         quality,
         clustered,
+        bucket.override
+          ? { ...matBuildOptions, override: bucket.override }
+          : matBuildOptions,
       );
       if (tapsPerFragment > maxTextureTaps) maxTextureTaps = tapsPerFragment;
 
@@ -611,7 +1008,13 @@ export class StaticWorldChunkBuilder {
       const convertDynMat = (srcMat: THREE.Material): MeshStandardNodeMaterial => {
         let converted = convertedDynMats.get(srcMat);
         if (!converted) {
-          const built = buildStandardUvPbrNodeMaterial(srcMat, quality, clustered);
+          const dynOv = options?.materialOverrides?.[srcMat.name];
+          const built = buildStandardUvPbrNodeMaterial(
+            srcMat,
+            quality,
+            clustered,
+            dynOv ? { ...matBuildOptions, override: dynOv } : matBuildOptions,
+          );
           converted = built.material;
           if (built.tapsPerFragment > maxTextureTaps) {
             maxTextureTaps = built.tapsPerFragment;
@@ -700,6 +1103,16 @@ export class StaticWorldChunkBuilder {
     for (const chunk of this.chunks.values()) {
       for (const mat of chunk.materials) {
         clusteredLighting.applyDecalsToNodeMaterial(mat);
+      }
+    }
+  }
+
+  /** Attaches SH9 probe irradiance to all resident chunk materials (0 extra samplers). */
+  public attachSh9Probes(sh9Probes: Sh9ProbeVolumeSet): void {
+    this.sh9Probes = sh9Probes;
+    for (const chunk of this.chunks.values()) {
+      for (const mat of chunk.materials) {
+        sh9Probes.applyToNodeMaterial(mat);
       }
     }
   }

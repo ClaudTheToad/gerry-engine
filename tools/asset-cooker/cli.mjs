@@ -28,7 +28,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as zlib from 'node:zlib';
 import { cookCollision, inspectGcolBuffer } from './gcol/index.mjs';
@@ -38,7 +38,6 @@ import {
   buildProceduralCollisionGlb,
 } from './gltf/synth-fixtures.mjs';
 import { cookVat, inspectVatFile } from './vat/bake.mjs';
-import { cookMeshFile, parseLodRatiosOption } from './gltf/cook-mesh.mjs';
 import { evaluateVatAnimationClips } from './vat/eval.mjs';
 import { decodeF16 } from './vat/f16.mjs';
 import { cookSceneBundleFile } from './bundle/cook-bundle.mjs';
@@ -64,15 +63,15 @@ export function printHelp() {
 
 Usage:
   node tools/asset-cooker/cli.mjs --help
-  node tools/asset-cooker/cli.mjs --self-test
-  node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2> [--root <dir>]
+  node tools/asset-cooker/cli.mjs --self-test [--json] [--timing]
+  node tools/asset-cooker/cli.mjs --inspect-ktx2 <path/to/texture.ktx2> [--root <dir>] [--json] [--timing]
   node tools/asset-cooker/cli.mjs --cook-ktx2 <in.png> <out.ktx2> [--mode uastc|etc1s] [--colorspace srgb|linear] [--normal-map] [--root <dir>]
   node tools/asset-cooker/cli.mjs --cook-gltf <in.glb> <out.glb> [--root <dir>]
-  node tools/asset-cooker/cli.mjs --cook-mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--check] [--root <dir>]
-  node tools/asset-cooker/cli.mjs --cook-collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--ppm <n>] [--ldtk-map <spec>] [--materials <path>] [--collision-layer <name>] [--check] [--root <dir>]
-  node tools/asset-cooker/cli.mjs --cook-vat <in.glb> <outDir>/<name> --clips <spec> [--fps <n|clip=n>] [--max-verts <n>] [--budget desktop|mobile] [--normals oct8|none] [--precision f16|f32] [--supercompression zstd|none] [--root-motion strip-xz|strip-xyz|keep] [--event <clip:name@phase>] [--lod-mesh <lod1.glb>] [--emit-rust <path>] [--force-loop] [--json-only] [--check] [--root <dir>]
-  node tools/asset-cooker/cli.mjs --inspect-vat <name.vat.json> [--root <dir>]
-  node tools/asset-cooker/cli.mjs --cook-bundle <scene.gscene.json> --out <out.gscnb> [--check] [--root <dir>]`);
+  node tools/asset-cooker/cli.mjs --cook-mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--specular-aa] [--check] [--root <dir>] [--json] [--timing]
+  node tools/asset-cooker/cli.mjs --cook-collision <in.glb|in.tmj|in.ldtk> <out.gcol> [--dim 2|3] [--profile desktop|mobile] [--ppm <n>] [--ldtk-map <spec>] [--materials <path>] [--collision-layer <name>] [--check] [--root <dir>] [--json] [--timing]
+  node tools/asset-cooker/cli.mjs --cook-vat <in.glb> <outDir>/<name> --clips <spec> [--fps <n|clip=n>] [--max-verts <n>] [--budget desktop|mobile] [--normals oct8|none] [--precision f16|f32] [--supercompression zstd|none] [--root-motion strip-xz|strip-xyz|keep] [--event <clip:name@phase>] [--lod-mesh <lod1.glb>] [--emit-rust <path>] [--force-loop] [--json-only] [--check] [--root <dir>] [--json] [--timing]
+  node tools/asset-cooker/cli.mjs --inspect-vat <name.vat.json> [--root <dir>] [--json] [--timing]
+  node tools/asset-cooker/cli.mjs --cook-bundle <scene.gscene.json> --out <out.gscnb> [--check] [--root <dir>] [--json] [--timing]`);
 }
 
 function normalizeForComparison(filePath) {
@@ -568,7 +567,7 @@ async function runBundleSelfTest(tmpDir) {
   };
 }
 
-export async function runMeshoptSelfTest() {
+export async function runMeshoptSelfTest(options = {}) {
   const meshopt = await runMeshoptCheck();
   const tmpDir = mkdtempSync(join(tmpdir(), 'gerry-cooker-selftest-'));
   try {
@@ -582,7 +581,9 @@ export async function runMeshoptSelfTest() {
       vat,
       bundle,
     };
-    console.log(JSON.stringify(summary, null, 2));
+    if (!options.silent) {
+      console.log(JSON.stringify(summary, null, 2));
+    }
     return summary;
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
@@ -638,18 +639,46 @@ export function cookKtx2External(inFileRaw, outFileRaw, options = {}) {
   const args = buildToktxArgs(inFile, outFile, options);
   mkdirSync(dirname(outFile), { recursive: true });
 
-  const res = spawnSync('toktx', args, { stdio: 'inherit' });
+  const spawn = options.spawnSync ?? spawnSync;
+  const usePipe = Boolean(options.json || options.silent);
+  const res = spawn('toktx', args, usePipe ? { stdio: 'pipe', encoding: 'utf8' } : { stdio: 'inherit' });
   if (res.error) {
-    console.error(
-      `[asset-cooker] External 'toktx' binary not found on PATH. Command specification:\n  toktx ${args.join(' ')}`,
-    );
+    const msg = `External 'toktx' binary not found on PATH. Command specification: toktx ${args.join(' ')}`;
+    if (options.json) {
+      throw new Error(msg);
+    }
+    console.error(`[asset-cooker] ${msg}`);
     process.exitCode = 1;
-  } else if (res.signal) {
-    console.error(`[asset-cooker] External 'toktx' terminated by signal ${res.signal}.`);
-    process.exitCode = 1;
-  } else {
-    process.exitCode = res.status ?? 1;
+    return null;
   }
+  if (res.signal) {
+    const msg = `External 'toktx' terminated by signal ${res.signal}.`;
+    if (options.json) {
+      throw new Error(msg);
+    }
+    console.error(`[asset-cooker] ${msg}`);
+    process.exitCode = 1;
+    return null;
+  }
+  const code = res.status ?? 1;
+  if (code !== 0) {
+    const detail = usePipe && res.stderr ? `: ${String(res.stderr).trim()}` : '';
+    const msg = `External 'toktx' failed with exit code ${code}${detail}`;
+    if (options.json) {
+      throw new Error(msg);
+    }
+    process.exitCode = code;
+    return null;
+  }
+  process.exitCode = 0;
+  return {
+    status: 'ok',
+    inPath: inFile,
+    outPath: outFile,
+    mode: options.mode ?? 'uastc',
+    colorspace: options.colorspace ?? (options.normalMap ? 'linear' : 'srgb'),
+    normalMap: Boolean(options.normalMap),
+  };
 }
 
 export function cookGltfExternal(inFileRaw, outFileRaw, options = {}) {
@@ -659,18 +688,43 @@ export function cookGltfExternal(inFileRaw, outFileRaw, options = {}) {
   mkdirSync(dirname(outFile), { recursive: true });
 
   const args = buildGltfpackArgs(inFile, outFile);
-  const res = spawnSync('gltfpack', args, { stdio: 'inherit' });
+  const spawn = options.spawnSync ?? spawnSync;
+  const usePipe = Boolean(options.json || options.silent);
+  const res = spawn('gltfpack', args, usePipe ? { stdio: 'pipe', encoding: 'utf8' } : { stdio: 'inherit' });
   if (res.error) {
-    console.error(
-      `[asset-cooker] External 'gltfpack' binary not found on PATH. Command specification:\n  gltfpack ${args.join(' ')}`,
-    );
+    const msg = `External 'gltfpack' binary not found on PATH. Command specification: gltfpack ${args.join(' ')}`;
+    if (options.json) {
+      throw new Error(msg);
+    }
+    console.error(`[asset-cooker] ${msg}`);
     process.exitCode = 1;
-  } else if (res.signal) {
-    console.error(`[asset-cooker] External 'gltfpack' terminated by signal ${res.signal}.`);
-    process.exitCode = 1;
-  } else {
-    process.exitCode = res.status ?? 1;
+    return null;
   }
+  if (res.signal) {
+    const msg = `External 'gltfpack' terminated by signal ${res.signal}.`;
+    if (options.json) {
+      throw new Error(msg);
+    }
+    console.error(`[asset-cooker] ${msg}`);
+    process.exitCode = 1;
+    return null;
+  }
+  const code = res.status ?? 1;
+  if (code !== 0) {
+    const detail = usePipe && res.stderr ? `: ${String(res.stderr).trim()}` : '';
+    const msg = `External 'gltfpack' failed with exit code ${code}${detail}`;
+    if (options.json) {
+      throw new Error(msg);
+    }
+    process.exitCode = code;
+    return null;
+  }
+  process.exitCode = 0;
+  return {
+    status: 'ok',
+    inPath: inFile,
+    outPath: outFile,
+  };
 }
 
 export function parseCliArgs(argv) {
@@ -709,7 +763,10 @@ export function parseCliArgs(argv) {
   let usedVatFlags = false;
   let usedMeshFlags = false;
   let lods;
+  let specularAa = false;
   let out;
+  let json = false;
+  let timing = false;
 
   const setCommand = (next) => {
     if (command !== null && command !== next) {
@@ -909,12 +966,19 @@ export function parseCliArgs(argv) {
     } else if (flagName === '--lods') {
       usedMeshFlags = true;
       lods = setUnique(lods, readOptValue('--lods', inlineVal), '--lods');
+    } else if (arg === '--specular-aa') {
+      usedMeshFlags = true;
+      specularAa = true;
     } else if (arg === '--force-loop') {
       usedVatFlags = true;
       forceLoop = true;
     } else if (arg === '--json-only') {
       usedVatFlags = true;
       jsonOnly = true;
+    } else if (arg === '--json') {
+      json = true;
+    } else if (arg === '--timing') {
+      timing = true;
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown flag '${arg}'. Run with --help for usage.`);
     } else {
@@ -933,7 +997,9 @@ export function parseCliArgs(argv) {
     !usedVatFlags &&
     !usedMeshFlags &&
     out === undefined &&
-    !check
+    !check &&
+    !json &&
+    !timing
   ) {
     return { command, positionals, mode, colorspace, normalMap, root };
   }
@@ -966,7 +1032,10 @@ export function parseCliArgs(argv) {
     forceLoop,
     jsonOnly,
     lods,
+    specularAa,
     out,
+    json,
+    timing,
   };
 }
 
@@ -1087,6 +1156,27 @@ export async function inspectVatCli(vatJsonRaw, options = {}) {
         options.root,
       );
     }
+    if (parsed?.lod1) {
+      if (parsed.lod1?.mesh?.file) {
+        validateSafePathArg('VAT lod1 mesh', resolve(baseDir, parsed.lod1.mesh.file), true, options.root);
+      }
+      if (parsed.lod1?.textures?.position?.file) {
+        validateSafePathArg(
+          'VAT lod1 position texture',
+          resolve(baseDir, parsed.lod1.textures.position.file),
+          true,
+          options.root,
+        );
+      }
+      if (parsed.lod1?.textures?.normal?.file) {
+        validateSafePathArg(
+          'VAT lod1 normal texture',
+          resolve(baseDir, parsed.lod1.textures.normal.file),
+          true,
+          options.root,
+        );
+      }
+    }
   }
   return inspectVatFile(vatPath);
 }
@@ -1095,16 +1185,18 @@ export async function cookMeshCli(inFileRaw, outFileRaw, options = {}) {
   const inPath = validateSafePathArg('input GLB', inFileRaw, true, options.root);
   const outPath = validateSafePathArg('output GLB', outFileRaw, false, options.root);
   assertDistinctInOutPaths(inPath, outPath);
+  const { cookMeshFile, parseLodRatiosOption } = await import('./gltf/cook-mesh.mjs');
   const lods = parseLodRatiosOption(options.lods);
   return cookMeshFile(inPath, outPath, {
     lods,
+    specularAa: Boolean(options.specularAa),
     check: Boolean(options.check),
   });
 }
 
 export async function cookBundleCli(inFileRaw, outFileRaw, options = {}) {
   const inPath = validateSafePathArg('scene manifest', inFileRaw, true, options.root);
-  const outPath = validateSafePathArg('output .gscnb', outFileRaw, false, undefined);
+  const outPath = validateSafePathArg('output .gscnb', outFileRaw, false, options.root);
   assertDistinctInOutPaths(inPath, outPath);
   const rootDir = options.root ? resolve(options.root) : dirname(inPath);
   return cookSceneBundleFile(inPath, outPath, {
@@ -1140,7 +1232,10 @@ function assertNoOtherFlags(parsed, allowed) {
     forceLoop: Boolean(parsed.forceLoop),
     jsonOnly: Boolean(parsed.jsonOnly),
     lods: parsed.lods !== undefined,
+    specularAa: Boolean(parsed.specularAa),
     out: parsed.out !== undefined,
+    json: Boolean(parsed.json),
+    timing: Boolean(parsed.timing),
   };
   for (const [k, isSet] of Object.entries(flags)) {
     if (isSet && !allowed.has(k)) {
@@ -1149,13 +1244,230 @@ function assertNoOtherFlags(parsed, allowed) {
   }
 }
 
+function canonicalizeCookerJson(value) {
+  if (value === null || typeof value !== 'object') {
+    return typeof value === 'number' && Object.is(value, -0) ? 0 : value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeCookerJson(item));
+  }
+  const out = {};
+  for (const key of Object.keys(value).sort()) {
+    const v = value[key];
+    if (v === undefined) continue;
+    out[key] = canonicalizeCookerJson(v);
+  }
+  return out;
+}
+
+function normalizeCookerPath(rawPath, baseDir) {
+  if (typeof rawPath !== 'string' || rawPath.length === 0) return rawPath;
+  if (/^(?:https?:|data:|builtin:)/i.test(rawPath)) return rawPath;
+  if (isAbsolute(rawPath)) {
+    const base = resolveCanonicalPath(baseDir ?? process.cwd());
+    const target = resolveCanonicalPath(rawPath);
+    const rel = relative(base, target);
+    if (rel === '') return '.';
+    if (!rel.startsWith('..') && !isAbsolute(rel)) {
+      return rel.replace(/\\/g, '/');
+    }
+    return target.replace(/\\/g, '/');
+  }
+  return rawPath.replace(/\\/g, '/');
+}
+
+const COOKER_PATH_FIELDS = new Set([
+  'bundlePath',
+  'cacheDir',
+  'dir',
+  'entryPath',
+  'file',
+  'filePath',
+  'inPath',
+  'jsonPath',
+  'lockPath',
+  'manifestPath',
+  'outPath',
+  'path',
+  'projectRoot',
+  'rootDir',
+  'scenePath',
+  'targetPath',
+]);
+
+const COOKER_PATH_ARRAY_FIELDS = new Set(['files', 'gcolFiles', 'vatFiles']);
+
+const COOKER_SEVERITY_RANK = {
+  error: 0,
+  warn: 1,
+  info: 2,
+};
+
+function isCookerFilesystemPathString(rawPath, baseDir) {
+  if (typeof rawPath !== 'string' || rawPath.length === 0) return false;
+  if (/^[a-zA-Z]:[\\/]/.test(rawPath) || rawPath.startsWith('\\\\')) return true;
+  if (rawPath.startsWith('/')) {
+    if (rawPath.length <= 1) return false;
+    if (existsSync(rawPath)) return true;
+    if (isAbsolute(rawPath)) {
+      const base = resolveCanonicalPath(baseDir ?? process.cwd());
+      if (dirname(base) === base) return false;
+      const target = resolveCanonicalPath(rawPath);
+      const rel = relative(base, target);
+      return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+    }
+    return false;
+  }
+  return rawPath.includes('\\');
+}
+
+function normalizeCookerSummaryPaths(value, baseDir) {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeCookerSummaryPaths(item, baseDir));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v === undefined) continue;
+    if (COOKER_PATH_FIELDS.has(k) && typeof v === 'string') {
+      out[k] = normalizeCookerPath(v, baseDir);
+    } else if (COOKER_PATH_ARRAY_FIELDS.has(k) && Array.isArray(v)) {
+      out[k] = v.map((item) =>
+        typeof item === 'string'
+          ? normalizeCookerPath(item, baseDir)
+          : normalizeCookerSummaryPaths(item, baseDir),
+      );
+    } else if (v && typeof v === 'object') {
+      out[k] = normalizeCookerSummaryPaths(v, baseDir);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function normalizeCookerDiagnosticItem(diag, baseDir) {
+  if (!diag || typeof diag !== 'object') {
+    return {
+      code: 'GE_COOK_INFO',
+      message: String(diag ?? ''),
+      path: '/',
+      severity: 'info',
+    };
+  }
+  const severity =
+    diag.severity === 'error' || diag.severity === 'warn' || diag.severity === 'info'
+      ? diag.severity
+      : 'info';
+  const rawPath = typeof diag.path === 'string' && diag.path.length > 0 ? diag.path : '/';
+  const out = {
+    code: String(diag.code ?? 'GE_COOK_INFO'),
+    message: String(diag.message ?? ''),
+    path: isCookerFilesystemPathString(rawPath, baseDir)
+      ? normalizeCookerPath(rawPath, baseDir)
+      : rawPath,
+    severity,
+  };
+  if (typeof diag.hint === 'string' && diag.hint.length > 0) {
+    out.hint = diag.hint;
+  }
+  if (diag.data !== undefined) {
+    out.data =
+      typeof diag.data === 'object' && diag.data !== null
+        ? normalizeCookerSummaryPaths(diag.data, baseDir)
+        : diag.data;
+  }
+  return out;
+}
+
+function compareCookerDiagnostics(a, b) {
+  const rankDiff = (COOKER_SEVERITY_RANK[a.severity] ?? 2) - (COOKER_SEVERITY_RANK[b.severity] ?? 2);
+  if (rankDiff !== 0) return rankDiff;
+  if (a.code !== b.code) return a.code < b.code ? -1 : 1;
+  if (a.path !== b.path) return a.path < b.path ? -1 : 1;
+  if (a.message !== b.message) return a.message < b.message ? -1 : 1;
+  return 0;
+}
+
+export function formatCookerEnvelope({ command, ok, summary, diagnostics = [], timing = false, durationMs = 0, baseDir }) {
+  const normalizedSummary = summary ? normalizeCookerSummaryPaths(summary, baseDir) : null;
+  const combinedDiagnostics = Array.isArray(diagnostics)
+    ? diagnostics.map((d) => normalizeCookerDiagnosticItem(d, baseDir))
+    : [];
+  if (normalizedSummary && Array.isArray(normalizedSummary.warnings)) {
+    for (const w of normalizedSummary.warnings) {
+      if (typeof w === 'string' && w.length > 0) {
+        combinedDiagnostics.push({
+          code: 'GE_COOK_WARN',
+          message: w,
+          path: '/',
+          severity: 'warn',
+        });
+      }
+    }
+  }
+  combinedDiagnostics.sort(compareCookerDiagnostics);
+  const envelope = {
+    command,
+    diagnostics: combinedDiagnostics,
+    ok: Boolean(ok),
+    schemaVersion: 1,
+    summary: normalizedSummary,
+  };
+  if (timing) {
+    envelope.timing = {
+      durationMs: Number(durationMs.toFixed(3)),
+    };
+  }
+  return canonicalizeCookerJson(envelope);
+}
+
+const COOKER_ENVELOPE_COMMAND_NAMES = new Map([
+  ['cook-collision', 'cook collision'],
+  ['cook-vat', 'cook vat'],
+  ['cook-mesh', 'cook mesh'],
+  ['cook-bundle', 'cook bundle'],
+  ['cook-ktx2', 'cook ktx2'],
+  ['cook-gltf', 'cook gltf'],
+  ['inspect-ktx2', 'inspect ktx2'],
+  ['inspect-vat', 'inspect vat'],
+  ['self-test', 'self-test'],
+]);
+
 export async function main(argv = process.argv.slice(2)) {
+  const startedAt = performance.now();
+  let wantsJson = argv.includes('--json');
+  let wantsTiming = argv.includes('--timing');
+  let parsedRoot;
+  let activeCommand = 'cook';
+
   try {
     if (argv.length === 0) {
       await runMeshoptSelfTest();
       return;
     }
     const parsed = parseCliArgs(argv);
+    wantsJson = Boolean(parsed.json);
+    wantsTiming = Boolean(parsed.timing);
+    parsedRoot = parsed.root ? resolve(parsed.root) : process.cwd();
+    activeCommand = COOKER_ENVELOPE_COMMAND_NAMES.get(parsed.command) ?? parsed.command ?? 'cook';
+
+    const emitResult = (summary) => {
+      if (wantsJson) {
+        const envelope = formatCookerEnvelope({
+          command: activeCommand,
+          ok: true,
+          summary,
+          timing: wantsTiming,
+          durationMs: performance.now() - startedAt,
+          baseDir: parsedRoot,
+        });
+        console.log(JSON.stringify(envelope, null, 2));
+      } else {
+        console.log(JSON.stringify(summary, null, 2));
+      }
+    };
+
     if (parsed.command === 'help') {
       if (parsed.positionals.length > 0) {
         throw new Error('--help does not accept additional arguments.');
@@ -1166,51 +1478,62 @@ export async function main(argv = process.argv.slice(2)) {
       if (parsed.positionals.length > 0) {
         throw new Error('--self-test does not accept additional arguments.');
       }
-      assertNoOtherFlags(parsed, new Set());
-      await runMeshoptSelfTest();
+      assertNoOtherFlags(parsed, new Set(['json', 'timing']));
+      const summary = await runMeshoptSelfTest({ silent: wantsJson });
+      if (wantsJson) {
+        emitResult(summary);
+      }
     } else if (parsed.command === 'inspect-ktx2') {
       if (parsed.positionals.length !== 1) {
         throw new Error('--inspect-ktx2 expects exactly 1 file path and no KTX2 encode flags.');
       }
-      assertNoOtherFlags(parsed, new Set(['root']));
+      assertNoOtherFlags(parsed, new Set(['root', 'json', 'timing']));
       const filePath = validateSafePathArg('KTX2', parsed.positionals[0], true, parsed.root);
-      console.log(JSON.stringify(inspectKtx2File(filePath), null, 2));
+      emitResult(inspectKtx2File(filePath));
     } else if (parsed.command === 'cook-ktx2') {
       if (parsed.positionals.length !== 2) {
         throw new Error('--cook-ktx2 expects exactly <in.png> <out.ktx2>.');
       }
-      assertNoOtherFlags(parsed, new Set(['mode', 'colorspace', 'normalMap', 'root']));
-      cookKtx2External(parsed.positionals[0], parsed.positionals[1], {
+      assertNoOtherFlags(parsed, new Set(['mode', 'colorspace', 'normalMap', 'root', 'json', 'timing']));
+      const summary = cookKtx2External(parsed.positionals[0], parsed.positionals[1], {
         mode: parsed.mode,
         colorspace: parsed.colorspace,
         normalMap: parsed.normalMap,
         root: parsed.root,
+        json: wantsJson,
       });
+      if (wantsJson && summary) {
+        emitResult(summary);
+      }
     } else if (parsed.command === 'cook-gltf') {
       if (parsed.positionals.length !== 2) {
         throw new Error('--cook-gltf expects exactly <in.glb> <out.glb> and no KTX2 flags.');
       }
-      assertNoOtherFlags(parsed, new Set(['root']));
-      cookGltfExternal(parsed.positionals[0], parsed.positionals[1], {
+      assertNoOtherFlags(parsed, new Set(['root', 'json', 'timing']));
+      const summary = cookGltfExternal(parsed.positionals[0], parsed.positionals[1], {
         root: parsed.root,
+        json: wantsJson,
       });
+      if (wantsJson && summary) {
+        emitResult(summary);
+      }
     } else if (parsed.command === 'cook-mesh') {
       if (parsed.positionals.length !== 2) {
         throw new Error('--cook-mesh expects exactly <in.glb> <out.glb>.');
       }
-      assertNoOtherFlags(parsed, new Set(['lods', 'check', 'root']));
+      assertNoOtherFlags(parsed, new Set(['lods', 'specularAa', 'check', 'root', 'json', 'timing']));
       const summary = await cookMeshCli(parsed.positionals[0], parsed.positionals[1], parsed);
-      console.log(JSON.stringify(summary, null, 2));
+      emitResult(summary);
     } else if (parsed.command === 'cook-collision') {
       if (parsed.positionals.length !== 2) {
         throw new Error('--cook-collision expects exactly <in.glb|in.tmj|in.ldtk> <out.gcol>.');
       }
       assertNoOtherFlags(
         parsed,
-        new Set(['dim', 'profile', 'ppm', 'ldtkMap', 'materials', 'collisionLayer', 'check', 'root']),
+        new Set(['dim', 'profile', 'ppm', 'ldtkMap', 'materials', 'collisionLayer', 'check', 'root', 'json', 'timing']),
       );
       const summary = await cookCollisionCli(parsed.positionals[0], parsed.positionals[1], parsed);
-      console.log(JSON.stringify(summary, null, 2));
+      emitResult(summary);
     } else if (parsed.command === 'cook-vat') {
       if (parsed.positionals.length !== 2) {
         throw new Error('--cook-vat expects exactly <in.glb> <outDir>/<name>.');
@@ -1233,19 +1556,21 @@ export async function main(argv = process.argv.slice(2)) {
           'jsonOnly',
           'check',
           'root',
+          'json',
+          'timing',
         ]),
       );
       const summary = await cookVatCli(parsed.positionals[0], parsed.positionals[1], parsed);
-      console.log(JSON.stringify(summary, null, 2));
+      emitResult(summary);
     } else if (parsed.command === 'inspect-vat') {
       if (parsed.positionals.length !== 1) {
         throw new Error('--inspect-vat expects exactly <name.vat.json>.');
       }
-      assertNoOtherFlags(parsed, new Set(['root']));
+      assertNoOtherFlags(parsed, new Set(['root', 'json', 'timing']));
       const summary = await inspectVatCli(parsed.positionals[0], parsed);
-      console.log(JSON.stringify(summary, null, 2));
+      emitResult(summary);
     } else if (parsed.command === 'cook-bundle') {
-      assertNoOtherFlags(parsed, new Set(['out', 'root', 'check']));
+      assertNoOtherFlags(parsed, new Set(['out', 'root', 'check', 'json', 'timing']));
       let inSceneRaw;
       let outBundleRaw;
       if (parsed.positionals.length === 1 && parsed.out) {
@@ -1260,12 +1585,26 @@ export async function main(argv = process.argv.slice(2)) {
         );
       }
       const summary = await cookBundleCli(inSceneRaw, outBundleRaw, parsed);
-      console.log(JSON.stringify(summary, null, 2));
+      emitResult(summary);
     } else {
       throw new Error('Missing command flag. Run with --help for usage.');
     }
   } catch (err) {
-    console.error(`[asset-cooker] ${err instanceof Error ? err.message : String(err)}`);
+    const message = err instanceof Error ? err.message : String(err);
+    if (wantsJson) {
+      const envelope = formatCookerEnvelope({
+        command: activeCommand,
+        ok: false,
+        summary: null,
+        diagnostics: [{ code: 'GE_COOK_ERROR', message, path: '/', severity: 'error' }],
+        timing: wantsTiming,
+        durationMs: performance.now() - startedAt,
+        baseDir: parsedRoot,
+      });
+      console.log(JSON.stringify(envelope, null, 2));
+    } else {
+      console.error(`[asset-cooker] ${message}`);
+    }
     process.exitCode = 1;
   }
 }

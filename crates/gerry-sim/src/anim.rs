@@ -41,6 +41,8 @@ pub const ANIM_FLAG_FINISHED: u8 = 1 << 1;
 pub const ANIM_FLAG_HERO: u8 = 1 << 2;
 pub const ANIM_FLAG_PLAYING: u8 = 1 << 3;
 pub const ANIM_FLAG_EMIT_EVENTS: u8 = 1 << 4;
+/// Command flag (`0x20`) for `GAME_OP_SET_ANIM_CLIP` updating `fx` without resetting clip/phase.
+pub const ANIM_FLAG_FX_ONLY: u8 = 1 << 5;
 
 /// Default camera-distance LOD squared thresholds (`18m`, `48m`).
 pub const DEFAULT_LOD_DIST_SQ: [f32; 2] = [18.0 * 18.0, 48.0 * 48.0];
@@ -259,6 +261,22 @@ impl AnimWorld {
         true
     }
 
+    /// Updates an animated entity's normalized shader effect intensity (`0.0..=1.0`) without
+    /// modifying its active clip, phase, playback rate, blend, variation, or flags.
+    #[inline]
+    pub fn set_entity_fx(&mut self, entity_idx: u32, fx: f32) -> bool {
+        let Some(local) = self.anim_index_of(entity_idx) else {
+            return false;
+        };
+        let safe_fx = if fx.is_finite() {
+            fx.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.chunks[local >> 2].fx[local & 3] = safe_fx;
+        true
+    }
+
     /// Removes animation/hero tracking for a despawned AoSoA entity.
     pub fn despawn_entity(&mut self, entity_idx: u32) {
         self.mask_hero_eligible.remove(entity_idx);
@@ -267,6 +285,7 @@ impl AnimWorld {
             let l = local & 3;
             self.chunks[c].flags[l] = 0;
             self.chunks[c].rate[l] = 0.0;
+            self.chunks[c].fx[l] = 0.0;
             self.mask_anim_active.remove(local as u32);
         }
     }

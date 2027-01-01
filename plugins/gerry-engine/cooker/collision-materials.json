@@ -1,0 +1,106 @@
+{
+  "default": {
+    "absorption": 0.55,
+    "tau_mm": 0,
+    "friction": 0.75,
+    "restitution": 0.2,
+    "surface": 0,
+    "enclosure": false
+  },
+  "floor": {
+    "absorption": 0.55,
+    "tau_mm": 0,
+    "friction": 0.75,
+    "restitution": 0.2,
+    "surface": 1,
+    "enclosure": false
+  },
+  "pillar": {
+    "absorption": 0.72,
+    "tau_mm": 250,
+    "friction": 0.75,
+    "restitution": 0.2,
+    "surface": 1,
+    "enclosure": false
+  },
+  "occlusion_wall": {
+    "absorption": 0.94,
+    "tau_mm": 250,
+    "friction": 0.75,
+    "restitution": 0.2,
+    "surface": 1,
+    "enclosure": true
+  },
+  "concrete": {
+    "absorption": 0.9,
+    "tau_mm": 250,
+    "friction": 0.8,
+    "restitution": 0.15,
+    "surface": 1,
+    "enclosure": true
+  },
+  "metal": {
+    "absorption": 0.85,
+    "tau_mm": 120,
+    "friction": 0.55,
+    "restitution": 0.3,
+    "surface": 2,
+    "enclosure": true
+  },
+  "wood": {
+    "absorption": 0.65,
+    "tau_mm": 150,
+    "friction": 0.7,
+    "restitution": 0.2,
+    "surface": 3,
+    "enclosure": false
+  },
+  "door": {
+    "absorption": 0.75,
+    "tau_mm": 150,
+    "friction": 0.65,
+    "restitution": 0.2,
+    "surface": 3,
+    "enclosure": true
+  },
+  "cover": {
+    "absorption": 0.8,
+    "tau_mm": 200,
+    "friction": 0.75,
+    "restitution": 0.2,
+    "surface": 1,
+    "enclosure": false
+  },
+  "hall": {
+    "absorption": 0.88,
+    "tau_mm": 250,
+    "friction": 0.75,
+    "restitution": 0.2,
+    "surface": 1,
+    "enclosure": true
+  },
+  "glass": {
+    "absorption": 0.35,
+    "tau_mm": 60,
+    "friction": 0.4,
+    "restitution": 0.25,
+    "surface": 4,
+    "enclosure": false
+  },
+  "dirt": {
+    "absorption": 0.6,
+    "tau_mm": 0,
+    "friction": 0.85,
+    "restitution": 0.1,
+    "surface": 5,
+    "enclosure": false
+  },
+  "water": {
+    "absorption": 0.2,
+    "tau_mm": 0,
+    "friction": 0.1,
+    "restitution": 0.05,
+    "surface": 6,
+    "enclosure": false
+  }
+}

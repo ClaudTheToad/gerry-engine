@@ -1,11 +1,41 @@
-import type { NavDebugLayerOptions, RenderBackendKind } from '@gerry-engine/renderer-webgpu';
+import type {
+  CameraProjectionMode,
+  CameraProjectionOptions,
+  NavDebugLayerOptions,
+  ProjectWorldAabbResult,
+  RenderBackendKind,
+  RendererOverlaysVisibility,
+  VisualDebugMode,
+  VisualDebugOptions,
+  VisualProofCapabilityResult,
+} from '@gerry-engine/renderer-webgpu';
+import {
+  LOOK_DEV_PRESETS,
+  isLookPresetName,
+  resolveLookDev,
+  type LookDevConfig,
+  type LookDevPatch,
+  type LookPresetName,
+} from './look';
 import type {
   EngineAiSnapshot,
+  EngineEntityPoseRecord,
   EngineHostMode,
+  EngineInspectorAudioTelemetry,
   EngineNavSnapshot,
   EngineRuntimeMetrics,
   EngineSimdTier,
   EngineStateProbe,
+  InspectCharStateResult,
+  InspectDebugDrawResult,
+  InspectEventsResult,
+  InspectNavQueryResult,
+  InspectPhysicsQueryRequest,
+  InspectPhysicsQueryResult,
+  InspectSimQuery,
+  InspectStaticCollidersResult,
+  InspectorInputInjection,
+  StepTicksResult,
 } from './types';
 
 export interface EngineInspectorDebugState {
@@ -15,6 +45,7 @@ export interface EngineInspectorDebugState {
     readonly enabled: boolean;
     readonly categoryMask?: number;
   };
+  readonly overlaysSuppressed?: boolean;
 }
 
 export interface EngineInspectorSnapshot {
@@ -25,6 +56,7 @@ export interface EngineInspectorSnapshot {
   readonly paused: boolean;
   readonly hudEnabled: boolean;
   readonly debug: EngineInspectorDebugState;
+  readonly look: LookDevConfig;
   readonly metrics: EngineRuntimeMetrics;
   readonly navSnapshot: EngineNavSnapshot;
   readonly aiSnapshot: EngineAiSnapshot;
@@ -56,8 +88,50 @@ export interface EngineInspectorControllerOptions {
   readonly setNavDebug: (config: boolean | NavDebugLayerOptions) => void;
   readonly setCollisionDebug: (enabled: boolean) => void;
   readonly setGtaoEnabled?: (enabled: boolean) => void;
+  readonly setLook?: (patch: LookDevPatch | LookPresetName) => LookDevConfig | void;
+  readonly applyLookPreset?: (preset: LookPresetName) => LookDevConfig | void;
+  readonly getLook?: () => LookDevConfig;
   readonly setBusGain: (busId: number, linearGain: number) => void;
   readonly toggleHud: () => void;
+  readonly stepTicks?: (ticks: number) => Promise<StepTicksResult>;
+  readonly injectInput?: (frame: InspectorInputInjection | null) => void;
+  readonly setCameraPose?: (
+    pos: readonly [number, number, number] | null,
+    targetOrQuat?:
+      | readonly [number, number, number]
+      | readonly [number, number, number, number],
+  ) => void;
+  readonly setOverlaysVisible?: (opts: RendererOverlaysVisibility) => void;
+  readonly projectWorldAabb?: (
+    min: readonly [number, number, number],
+    max: readonly [number, number, number],
+  ) => ProjectWorldAabbResult | Promise<ProjectWorldAabbResult>;
+  readonly executeInspectQuery?: <T = unknown>(
+    query: InspectSimQuery,
+    timeoutMs?: number,
+  ) => T | Promise<T>;
+  readonly sendGameCommand?: (name: string, payload?: unknown) => void;
+  readonly callGameRpc?: <T = unknown>(
+    name: string,
+    payload?: unknown,
+    timeoutMs?: number,
+  ) => Promise<T>;
+  readonly audioTelemetry?: (
+    voiceId?: number,
+  ) => EngineInspectorAudioTelemetry | Promise<EngineInspectorAudioTelemetry>;
+  readonly resumeAudio?: () => Promise<void>;
+  readonly flushGpuWork?: () => Promise<void>;
+  readonly entityPoses?: (
+    entityIds: readonly number[],
+  ) => EngineEntityPoseRecord[] | Promise<EngineEntityPoseRecord[]>;
+  readonly setCameraProjection?: (
+    mode: CameraProjectionMode,
+    options?: CameraProjectionOptions,
+  ) => void;
+  readonly setVisualDebugMode?: (
+    mode: VisualDebugMode | null,
+    options?: VisualDebugOptions,
+  ) => Promise<VisualProofCapabilityResult>;
   readonly broadcastChannel?: boolean | BroadcastChannel;
 }
 
@@ -74,6 +148,7 @@ function serializeSnapshotForBroadcast(snapshot: EngineInspectorSnapshot): Recor
     paused: snapshot.paused,
     hudEnabled: snapshot.hudEnabled,
     debug: snapshot.debug,
+    look: snapshot.look,
     metrics: snapshot.metrics,
     navSnapshot: snapshot.navSnapshot,
     aiSnapshot: snapshot.aiSnapshot,
@@ -95,6 +170,7 @@ export class EngineInspectorController {
   private pollIntervalMs = 0;
   private suppressNotifyDepth = 0;
   private disposed = false;
+  private cachedLook: LookDevConfig = LOOK_DEV_PRESETS['foundry-breach'];
 
   constructor(opts: EngineInspectorControllerOptions) {
     this.opts = opts;
@@ -142,7 +218,11 @@ export class EngineInspectorController {
         navDebug:
           typeof dbg.navDebug === 'boolean' ? dbg.navDebug : { ...dbg.navDebug },
         debugDraw: { ...dbg.debugDraw },
+        ...(dbg.overlaysSuppressed !== undefined
+          ? { overlaysSuppressed: dbg.overlaysSuppressed }
+          : {}),
       },
+      look: this.getLook(),
       metrics: this.opts.probe.metrics,
       navSnapshot: this.opts.probe.navSnapshot,
       aiSnapshot: this.opts.probe.aiSnapshot,
@@ -249,7 +329,66 @@ export class EngineInspectorController {
   }
 
   public setGtaoEnabled(enabled: boolean): void {
-    this.runMutatingControl(() => this.opts.setGtaoEnabled?.(enabled));
+    this.runMutatingControl(() => {
+      this.opts.setGtaoEnabled?.(enabled);
+      if (!this.opts.getLook) {
+        this.cachedLook = resolveLookDev(
+          { post: { gtao: { enabled: Boolean(enabled) } } },
+          this.cachedLook,
+        );
+      }
+    });
+  }
+
+  public getLook(): LookDevConfig {
+    if (this.opts.getLook) {
+      this.cachedLook = this.opts.getLook();
+    }
+    return this.cachedLook;
+  }
+
+  public setLook(patch: LookDevPatch | LookPresetName): LookDevConfig {
+    if (this.disposed) {
+      return this.cachedLook;
+    }
+    const patchObj: LookDevPatch = typeof patch === 'string' ? { preset: patch } : patch;
+    let nextLook: LookDevConfig | undefined;
+    this.runMutatingControl(() => {
+      if (this.opts.setLook) {
+        const ret = this.opts.setLook(patchObj);
+        if (ret) nextLook = ret;
+      } else {
+        nextLook = resolveLookDev(patchObj, this.cachedLook);
+      }
+    });
+    this.cachedLook =
+      nextLook ??
+      this.opts.getLook?.() ??
+      resolveLookDev(patchObj, this.cachedLook);
+    return this.cachedLook;
+  }
+
+  public applyLookPreset(preset: LookPresetName): LookDevConfig {
+    if (this.disposed) {
+      return this.cachedLook;
+    }
+    let nextLook: LookDevConfig | undefined;
+    this.runMutatingControl(() => {
+      if (this.opts.applyLookPreset) {
+        const ret = this.opts.applyLookPreset(preset);
+        if (ret) nextLook = ret;
+      } else if (this.opts.setLook) {
+        const ret = this.opts.setLook({ preset });
+        if (ret) nextLook = ret;
+      } else {
+        nextLook = resolveLookDev({ preset }, this.cachedLook);
+      }
+    });
+    this.cachedLook =
+      nextLook ??
+      this.opts.getLook?.() ??
+      resolveLookDev({ preset }, this.cachedLook);
+    return this.cachedLook;
   }
 
   public async requestWorldStateHash(timeoutMs?: number): Promise<string> {
@@ -264,6 +403,269 @@ export class EngineInspectorController {
 
   public toggleHud(): void {
     this.runMutatingControl(() => this.opts.toggleHud());
+  }
+
+  public async stepTicks(n: number): Promise<StepTicksResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.stepTicks) {
+      throw new Error('stepTicks() callback is not available on this runtime');
+    }
+    const result = await this.opts.stepTicks(n);
+    if (this.suppressNotifyDepth === 0) {
+      this.notify();
+    }
+    return result;
+  }
+
+  public injectInput(frame: InspectorInputInjection | null): void {
+    this.runMutatingControl(() => this.opts.injectInput?.(frame));
+  }
+
+  public setCameraPose(
+    pos: readonly [number, number, number] | null,
+    targetOrQuat?:
+      | readonly [number, number, number]
+      | readonly [number, number, number, number],
+  ): void {
+    this.runMutatingControl(() => this.opts.setCameraPose?.(pos, targetOrQuat));
+  }
+
+  public clearCameraPose(): void {
+    this.runMutatingControl(() => this.opts.setCameraPose?.(null));
+  }
+
+  public setOverlaysVisible(opts: RendererOverlaysVisibility): void {
+    this.runMutatingControl(() => this.opts.setOverlaysVisible?.(opts));
+  }
+
+  public async projectWorldAabb(
+    min: readonly [number, number, number],
+    max: readonly [number, number, number],
+  ): Promise<ProjectWorldAabbResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.projectWorldAabb) {
+      return this.opts.projectWorldAabb(min, max);
+    }
+    if (this.opts.probe.projectWorldAabb) {
+      return this.opts.probe.projectWorldAabb(min, max);
+    }
+    throw new Error('projectWorldAabb() is not available on this runtime');
+  }
+
+  public async queryPhysics(
+    req: InspectPhysicsQueryRequest,
+  ): Promise<InspectPhysicsQueryResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.executeInspectQuery) {
+      return this.opts.executeInspectQuery<InspectPhysicsQueryResult>({
+        type: 'physics',
+        request: req,
+      });
+    }
+    if (this.opts.probe.queryPhysics) {
+      return this.opts.probe.queryPhysics(req);
+    }
+    throw new Error('queryPhysics() is not available on this runtime');
+  }
+
+  public async navQuery(
+    from: readonly [number, number] | readonly [number, number, number],
+    to: readonly [number, number] | readonly [number, number, number],
+    slot?: number,
+  ): Promise<InspectNavQueryResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.executeInspectQuery) {
+      return this.opts.executeInspectQuery<InspectNavQueryResult>({
+        type: 'nav',
+        from,
+        to,
+        ...(slot !== undefined ? { slot } : {}),
+      });
+    }
+    if (this.opts.probe.navQuery) {
+      return this.opts.probe.navQuery(from, to, slot);
+    }
+    throw new Error('navQuery() is not available on this runtime');
+  }
+
+  public async charState(entity: number): Promise<InspectCharStateResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.executeInspectQuery) {
+      return this.opts.executeInspectQuery<InspectCharStateResult>({
+        type: 'charState',
+        entity,
+      });
+    }
+    if (this.opts.probe.charState) {
+      return this.opts.probe.charState(entity);
+    }
+    throw new Error('charState() is not available on this runtime');
+  }
+
+  public async readDebugDraw(): Promise<InspectDebugDrawResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.executeInspectQuery) {
+      return this.opts.executeInspectQuery<InspectDebugDrawResult>({ type: 'debugDraw' });
+    }
+    if (this.opts.probe.readDebugDraw) {
+      return this.opts.probe.readDebugDraw();
+    }
+    throw new Error('readDebugDraw() is not available on this runtime');
+  }
+
+  public async readRecentEvents(): Promise<InspectEventsResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.executeInspectQuery) {
+      return this.opts.executeInspectQuery<InspectEventsResult>({ type: 'events' });
+    }
+    if (this.opts.probe.readRecentEvents) {
+      return this.opts.probe.readRecentEvents();
+    }
+    throw new Error('readRecentEvents() is not available on this runtime');
+  }
+
+  public async staticColliders(): Promise<InspectStaticCollidersResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.executeInspectQuery) {
+      return this.opts.executeInspectQuery<InspectStaticCollidersResult>({
+        type: 'staticColliders',
+      });
+    }
+    throw new Error('staticColliders() is not available on this runtime');
+  }
+
+  public sendGameCommand(name: string, payload?: unknown): void {
+    if (this.disposed) return;
+    if (!this.opts.sendGameCommand) {
+      throw new Error('sendGameCommand() is not available on this runtime');
+    }
+    this.opts.sendGameCommand(name, payload);
+  }
+
+  public async callGameRpc<T = unknown>(
+    name: string,
+    payload?: unknown,
+    timeoutMs?: number,
+  ): Promise<T> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.callGameRpc) {
+      throw new Error('callGameRpc() is not available on this runtime');
+    }
+    return this.opts.callGameRpc<T>(name, payload, timeoutMs);
+  }
+
+  public async audioTelemetry(voiceId = 0): Promise<EngineInspectorAudioTelemetry> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.audioTelemetry) {
+      return this.opts.audioTelemetry(voiceId);
+    }
+    const voiceOcclusion = await Promise.resolve(this.opts.probe.voiceOcclusion(voiceId));
+    return {
+      available: false,
+      contextState: 'unavailable',
+      telemetry: null,
+      slabStats: null,
+      voiceId: voiceId >>> 0,
+      voiceOcclusion,
+    };
+  }
+
+  public async resumeAudio(): Promise<void> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.resumeAudio) {
+      throw new Error('resumeAudio() is not available on this runtime');
+    }
+    await this.opts.resumeAudio();
+  }
+
+  public async flushGpuWork(): Promise<void> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.flushGpuWork) {
+      throw new Error('flushGpuWork() is not available on this runtime');
+    }
+    await this.opts.flushGpuWork();
+  }
+
+  public async executeInspectQuery<T = unknown>(
+    query: InspectSimQuery,
+    timeoutMs?: number,
+  ): Promise<T> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.executeInspectQuery) {
+      throw new Error('executeInspectQuery() is not available on this runtime');
+    }
+    return timeoutMs !== undefined
+      ? await this.opts.executeInspectQuery<T>(query, timeoutMs)
+      : await this.opts.executeInspectQuery<T>(query);
+  }
+
+  public async entityPoses(
+    entityIds: readonly number[],
+  ): Promise<EngineEntityPoseRecord[]> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (this.opts.entityPoses) {
+      return this.opts.entityPoses(entityIds);
+    }
+    return this.opts.probe.entityPoses(entityIds);
+  }
+
+  public setCameraProjection(
+    mode: CameraProjectionMode,
+    options?: CameraProjectionOptions,
+  ): void {
+    this.runMutatingControl(() => {
+      this.opts.setCameraProjection?.(mode, options);
+    });
+  }
+
+  public async setVisualDebugMode(
+    mode: VisualDebugMode | null,
+    options?: VisualDebugOptions,
+  ): Promise<VisualProofCapabilityResult> {
+    if (this.disposed) {
+      throw new Error('EngineInspectorController has been disposed');
+    }
+    if (!this.opts.setVisualDebugMode) {
+      return {
+        supported: false,
+        mode: mode ?? 'pbr',
+        reason: 'setVisualDebugMode() is not available on this runtime',
+        drawCallsAdded: 0,
+      };
+    }
+    const result = await this.opts.setVisualDebugMode(mode, options);
+    if (this.suppressNotifyDepth === 0) {
+      this.notify();
+    }
+    return result;
   }
 
   public dispose(): void {
@@ -390,6 +792,49 @@ export class EngineInspectorController {
         case 'SET_GTAO_ENABLED':
           this.setGtaoEnabled(Boolean(msg.enabled));
           break;
+        case 'INSPECTOR_SET_LOOK': {
+          const rawPatch = msg.patch ?? msg.look;
+          if (
+            !rawPatch ||
+            (typeof rawPatch !== 'object' && typeof rawPatch !== 'string')
+          ) {
+            throw new Error(
+              'INSPECTOR_SET_LOOK requires a LookDevPatch object or preset name',
+            );
+          }
+          const config = this.setLook(rawPatch as LookDevPatch | LookPresetName);
+          if (requestId !== undefined) {
+            this.postToChannel({
+              type: 'INSPECTOR_LOOK_STATE',
+              requestId,
+              config,
+            });
+          }
+          break;
+        }
+        case 'INSPECTOR_APPLY_LOOK_PRESET': {
+          if (!isLookPresetName(msg.preset)) {
+            throw new Error(`Invalid Look-Dev preset '${String(msg.preset)}'`);
+          }
+          const config = this.applyLookPreset(msg.preset);
+          if (requestId !== undefined) {
+            this.postToChannel({
+              type: 'INSPECTOR_LOOK_STATE',
+              requestId,
+              config,
+            });
+          }
+          break;
+        }
+        case 'INSPECTOR_GET_LOOK': {
+          const config = this.getLook();
+          this.postToChannel({
+            type: 'INSPECTOR_LOOK_STATE',
+            ...(requestId !== undefined ? { requestId } : {}),
+            config,
+          });
+          break;
+        }
         case 'SET_PAUSED':
           this.setPaused(Boolean(msg.paused));
           break;
@@ -416,6 +861,198 @@ export class EngineInspectorController {
         case 'TOGGLE_HUD':
           this.toggleHud();
           break;
+        case 'INSPECTOR_STEP_TICKS': {
+          const result = await this.stepTicks(
+            typeof msg.ticks === 'number' ? msg.ticks : 1,
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_STEP_TICKS_DONE',
+            ...(requestId !== undefined ? { requestId } : {}),
+            result,
+          });
+          break;
+        }
+        case 'INSPECTOR_INJECT_INPUT':
+          this.injectInput(
+            (msg.frame as InspectorInputInjection | null | undefined) ?? null,
+          );
+          break;
+        case 'INSPECTOR_SET_CAMERA_POSE':
+          this.setCameraPose(
+            (msg.pos as readonly [number, number, number] | null | undefined) ?? null,
+            msg.targetOrQuat as
+              | readonly [number, number, number]
+              | readonly [number, number, number, number]
+              | undefined,
+          );
+          break;
+        case 'INSPECTOR_CLEAR_CAMERA_POSE':
+          this.clearCameraPose();
+          break;
+        case 'INSPECTOR_SET_OVERLAYS_VISIBLE':
+          this.setOverlaysVisible({
+            ...(msg.hud !== undefined ? { hud: Boolean(msg.hud) } : {}),
+            ...(msg.debug !== undefined ? { debug: Boolean(msg.debug) } : {}),
+          });
+          break;
+        case 'INSPECTOR_PROJECT_WORLD_AABB': {
+          const result = await this.projectWorldAabb(
+            msg.min as readonly [number, number, number],
+            msg.max as readonly [number, number, number],
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_PROJECT_WORLD_AABB_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            result,
+          });
+          break;
+        }
+        case 'INSPECTOR_QUERY_PHYSICS': {
+          const data = await this.queryPhysics(msg.request as InspectPhysicsQueryRequest);
+          this.postToChannel({
+            type: 'INSPECTOR_PHYSICS_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_NAV_QUERY': {
+          const data = await this.navQuery(
+            msg.from as readonly [number, number] | readonly [number, number, number],
+            msg.to as readonly [number, number] | readonly [number, number, number],
+            typeof msg.slot === 'number' ? msg.slot : undefined,
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_NAV_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_CHAR_STATE': {
+          const data = await this.charState(Number(msg.entity ?? 0));
+          this.postToChannel({
+            type: 'INSPECTOR_CHAR_STATE_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_READ_DEBUG_DRAW': {
+          const data = await this.readDebugDraw();
+          this.postToChannel({
+            type: 'INSPECTOR_DEBUG_DRAW_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_READ_RECENT_EVENTS': {
+          const data = await this.readRecentEvents();
+          this.postToChannel({
+            type: 'INSPECTOR_EVENTS_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_STATIC_COLLIDERS': {
+          const data = await this.staticColliders();
+          this.postToChannel({
+            type: 'INSPECTOR_STATIC_COLLIDERS_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_SIM_QUERY': {
+          if (!this.opts.executeInspectQuery) {
+            throw new Error('executeInspectQuery() is not available on this runtime');
+          }
+          const query = msg.query as InspectSimQuery;
+          const data =
+            typeof msg.timeoutMs === 'number'
+              ? await this.opts.executeInspectQuery(query, msg.timeoutMs)
+              : await this.opts.executeInspectQuery(query);
+          this.postToChannel({
+            type: 'INSPECTOR_SIM_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_SEND_GAME_COMMAND':
+          this.sendGameCommand(String(msg.name ?? ''), msg.payload);
+          break;
+        case 'INSPECTOR_CALL_GAME_RPC': {
+          const result = await this.callGameRpc(
+            String(msg.name ?? ''),
+            msg.payload,
+            typeof msg.timeoutMs === 'number' ? msg.timeoutMs : undefined,
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_GAME_RPC_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            result,
+          });
+          break;
+        }
+        case 'INSPECTOR_AUDIO_TELEMETRY': {
+          const data = await this.audioTelemetry(
+            typeof msg.voiceId === 'number' ? msg.voiceId : 0,
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_AUDIO_TELEMETRY_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            data,
+          });
+          break;
+        }
+        case 'INSPECTOR_RESUME_AUDIO': {
+          await this.resumeAudio();
+          this.postToChannel({
+            type: 'INSPECTOR_RESUME_AUDIO_DONE',
+            ...(requestId !== undefined ? { requestId } : {}),
+          });
+          break;
+        }
+        case 'INSPECTOR_FLUSH_GPU_WORK': {
+          await this.flushGpuWork();
+          this.postToChannel({
+            type: 'INSPECTOR_FLUSH_GPU_WORK_DONE',
+            ...(requestId !== undefined ? { requestId } : {}),
+          });
+          break;
+        }
+        case 'INSPECTOR_ENTITY_POSES': {
+          const poses = await this.entityPoses(
+            Array.isArray(msg.entityIds) ? (msg.entityIds as number[]) : [],
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_ENTITY_POSES_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            poses,
+          });
+          break;
+        }
+        case 'INSPECTOR_SET_CAMERA_PROJECTION':
+          this.setCameraProjection(
+            msg.mode === 'orthographic' ? 'orthographic' : 'perspective',
+            msg.options as CameraProjectionOptions | undefined,
+          );
+          break;
+        case 'INSPECTOR_SET_VISUAL_DEBUG_MODE': {
+          const result = await this.setVisualDebugMode(
+            (msg.mode as VisualDebugMode | null | undefined) ?? null,
+            msg.options as VisualDebugOptions | undefined,
+          );
+          this.postToChannel({
+            type: 'INSPECTOR_VISUAL_DEBUG_MODE_RESULT',
+            ...(requestId !== undefined ? { requestId } : {}),
+            result,
+          });
+          break;
+        }
       }
     } catch (err) {
       this.postToChannel({

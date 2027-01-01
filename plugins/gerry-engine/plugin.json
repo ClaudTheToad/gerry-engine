@@ -1,0 +1,21 @@
+{
+  "name": "gerry-engine",
+  "displayName": "Gerry Engine",
+  "version": "0.6.1",
+  "description": "Blind-spot-free 3D/2D WebGPU + Rust/Wasm game engineering for Gerry Engine: deterministic simulation, SpatialOracle, scene cooking, visual/audio proof, and zero-drift docs.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Scaffold a Mode A 3D Gerry Engine game with worker isolation, typed commands, and SpatialOracle verification",
+    "Inspect and repair a broken .gscene.json scene for GE_E009 collider mismatch, penetrations, and nav connectivity",
+    "Run a deterministic headless simulation with audio DSP proof and verify Mode A bundle size"
+  ],
+  "author": {
+    "name": "Gerry Engine Contributors",
+    "url": "https://github.com/ClaudTheToad/gerry-engine"
+  },
+  "homepage": "https://github.com/ClaudTheToad/gerry-engine",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ClaudTheToad/gerry-engine.git"
+  }
+}

@@ -62,7 +62,11 @@ import {
   InputAction,
   NAV_AT_GOAL,
   NAV_DIR_N,
+  RENDER_ANIM_HEADER_BYTE_OFFSETS,
+  RENDER_ANIM_RECORD_BYTE_OFFSETS,
   RENDER_HEADER_BYTE_OFFSETS,
+  RENDER_HERO_RECORD_BYTE_OFFSETS,
+  RENDER_HERO_TABLE_BYTE_OFFSETS,
   SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS,
   SIM_FEATURE_TABLE_ENTRY_BYTES,
   SPAWN_FLAG_COLLISION_EVENTS,
@@ -91,6 +95,7 @@ import {
   type AiAgentTuneOptions,
   type AiArchetypeDefSpec,
   type AiRole,
+  type AnimClipOptions,
   type Entity,
   type GameContext,
   type ShapeId,
@@ -607,6 +612,7 @@ describe('@gerry-engine/gameplay SDK, Encoder Parity & Zero-GC Runtime', () => {
     expect(views.f32[((sAnim + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2) + 1]).toBeCloseTo(0.4, 5);
     expect(views.u32[((sAnim + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2) + 2]).toBe(9);
     expect(views.u32[((sAnim + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2) + 3]).toBe(3);
+    expect(views.u32[((sAnim + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2) + 4]).toBe(0);
 
     // SceneGroupSet @ idx 5
     const sGrp = slotBase(5);
@@ -1188,6 +1194,175 @@ describe('@gerry-engine/gameplay SDK, Encoder Parity & Zero-GC Runtime', () => {
     expect(dropped).toBe(0);
     expect(activeCount).toBe(1);
     expect(qualityTierOut).toBe(AiQualityTier.Desktop);
+    host.dispose?.();
+  });
+
+  it('encodes AnimClipOptions.fx and fxOnly (0x20) in words[4]/flags and preserves clip/phase in gerry_sim_simd128.wasm', async () => {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    const views = new WasmMemoryViews(mem);
+    const enc = new GameCommandRingEncoder();
+    const cmdOff = 64;
+    enc.bind(views, cmdOff);
+    enc.beginFrame(1, 1 / 60);
+
+    const e = ((1 << 16) | 3) as Entity;
+    const fxOpts: AnimClipOptions = {
+      clipA: 2,
+      clipB: 5,
+      rate: 1.25,
+      phase: 0.25,
+      fx: 0.8,
+    };
+    expect(enc.encodeSetAnimClip(e, 2, 5, fxOpts)).toBe(true);
+    expect(enc.encodeSetAnimClip(e, 0, 0, { fx: 0.5, fxOnly: true })).toBe(true);
+    expect(enc.encodeSetAnimClip(e, 0, 0, { fx: -0.5 })).toBe(true);
+    expect(enc.encodeSetAnimClip(e, 0, 0, { fx: 1.5 })).toBe(true);
+    expect(enc.encodeSetAnimClip(e, 0, 0, { fx: Number.NaN })).toBe(true);
+    expect(enc.encodeSetAnimClip(e, 0, 0, { fx: Number.POSITIVE_INFINITY })).toBe(true);
+
+    const slotBase = (idx: number) => cmdOff + GAME_COMMAND_BUFFER_BYTE_OFFSETS.slots + idx * 32;
+    const s0 = slotBase(0);
+    expect((views.u8[s0 + GAME_COMMAND_BYTE_OFFSETS.flags] ?? -1) & 0x20).toBe(0);
+    expect(views.u32[((s0 + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2) + 4]).toBe(
+      Math.round(0.8 * 255),
+    );
+
+    const s1 = slotBase(1);
+    expect((views.u8[s1 + GAME_COMMAND_BYTE_OFFSETS.flags] ?? 0) & 0x20).toBe(0x20);
+    expect(views.u32[((s1 + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2) + 4]).toBe(
+      Math.round(0.5 * 255),
+    );
+
+    expect(views.u32[((slotBase(2) + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2) + 4]).toBe(0);
+    expect(views.u32[((slotBase(3) + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2) + 4]).toBe(255);
+    expect(views.u32[((slotBase(4) + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2) + 4]).toBe(0);
+    expect(views.u32[((slotBase(5) + GAME_COMMAND_BYTE_OFFSETS.payload) >>> 2) + 4]).toBe(0);
+
+    // End-to-end round-trip through real gerry_sim_simd128.wasm
+    const wasmBytes = readFileSync(
+      resolve(import.meta.dirname, '../../abi/wasm/gerry_sim_simd128.wasm'),
+    );
+    const instantiated = await WebAssembly.instantiate(wasmBytes, {});
+    const sim = instantiated.instance.exports as unknown as SimWasmExports;
+
+    let vatEnt: Entity = NONE_ENTITY;
+    let heroEnt: Entity = NONE_ENTITY;
+    let frameIdx = 0;
+
+    const def = defineGame(
+      {
+        shapes: {
+          drone: shapes.box(0.5, 0.5, 0.5, { animated: true, cohortBucket: 8 }),
+        },
+        world: { bodyCapacity: 32, lightCapacity: 32 },
+      },
+      (g) => {
+        g.behavior('anim-fx-wasm', {
+          start() {
+            g.camera.set(0, 1, 0, 0, 0, 0, 1);
+            vatEnt = g.world.spawnVatEntity({
+              shape: g.shapes.drone,
+              x: -1,
+              y: 1,
+              z: -8,
+              anim: { clipA: 2, clipB: 5, phase: 0.2, rate: 1.5, variation: 17, fx: 0.8 },
+            });
+            heroEnt = g.world.spawnVatEntity({
+              shape: g.shapes.drone,
+              x: 1,
+              y: 1,
+              z: -8,
+              anim: {
+                clipA: 3,
+                clipB: 6,
+                phase: 0.25,
+                rate: 1.5,
+                variation: 29,
+                hero: true,
+                fx: 0.9,
+              },
+            });
+          },
+          update() {
+            frameIdx += 1;
+            if (frameIdx === 2) {
+              expect(g.world.setAnimClip(vatEnt, { fx: 0.4, fxOnly: true })).toBe(true);
+              expect(g.world.setAnimClip(heroEnt, { fx: 0.6, fxOnly: true })).toBe(true);
+            }
+          },
+        });
+      },
+    );
+
+    const host = createGameplayHost(def);
+    const ctx: EngineGameHostContext = {
+      sim,
+      renderer: {} as never,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      abiVersion: GERRY_ABI_VERSION,
+      features: new Map(),
+    };
+
+    await host.onBeforeInit?.(ctx);
+    sim.sim_init_configured!();
+    sim.sim_set_camera_projection?.((65 * Math.PI) / 180, 16 / 9, 0.1, 200);
+    await host.onInit?.(ctx);
+
+    // Frame 1: drain spawns & initial clips, step 1 tick (`phase_prev = 0.2`, `phase_curr = 0.225`)
+    host.beforeStep?.(1 / 60, ctx);
+    sim.sim_step_frame(1 / 60);
+    host.afterStep?.(1 / 60, ctx);
+
+    const dv = new DataView(sim.memory.buffer);
+    const animHdrPtr = sim.sim_anim_header_ptr!();
+    const animBufPtr1 = dv.getUint32(
+      animHdrPtr + RENDER_ANIM_HEADER_BYTE_OFFSETS.animBufByteOffset,
+      true,
+    );
+    expect(dv.getFloat32(animBufPtr1 + RENDER_ANIM_RECORD_BYTE_OFFSETS.fx, true)).toBeCloseTo(
+      Math.round(0.8 * 255) / 255,
+      5,
+    );
+
+    // Frame 2: issue fxOnly updates, step 1 tick (`phase_prev = 0.225` without snapping back to 0!)
+    host.beforeStep?.(1 / 60, ctx);
+    sim.sim_step_frame(1 / 60);
+    host.afterStep?.(1 / 60, ctx);
+
+    const animBufPtr = dv.getUint32(
+      animHdrPtr + RENDER_ANIM_HEADER_BYTE_OFFSETS.animBufByteOffset,
+      true,
+    );
+    const animCount = dv.getUint32(
+      animHdrPtr + RENDER_ANIM_HEADER_BYTE_OFFSETS.animInstanceCount,
+      true,
+    );
+    expect(animCount).toBe(1);
+    const vatClipPhase = dv.getFloat32(animBufPtr + RENDER_ANIM_RECORD_BYTE_OFFSETS.clipPhaseA, true);
+    const vatVar = dv.getFloat32(animBufPtr + RENDER_ANIM_RECORD_BYTE_OFFSETS.variation, true);
+    const vatFx = dv.getFloat32(animBufPtr + RENDER_ANIM_RECORD_BYTE_OFFSETS.fx, true);
+    expect(Math.floor(vatClipPhase)).toBe(2);
+    expect(vatClipPhase - Math.floor(vatClipPhase)).toBeCloseTo(0.225, 3);
+    expect(vatVar).toBe(17);
+    expect(vatFx).toBeCloseTo(Math.round(0.4 * 255) / 255, 5);
+
+    const heroTblPtr = sim.sim_hero_table_ptr!();
+    expect(dv.getUint32(heroTblPtr + RENDER_HERO_TABLE_BYTE_OFFSETS.count, true)).toBe(1);
+    const heroAnimBase =
+      heroTblPtr + RENDER_HERO_TABLE_BYTE_OFFSETS.heroes + RENDER_HERO_RECORD_BYTE_OFFSETS.anim;
+    const heroClipPhase = dv.getFloat32(
+      heroAnimBase + RENDER_ANIM_RECORD_BYTE_OFFSETS.clipPhaseA,
+      true,
+    );
+    const heroVar = dv.getFloat32(heroAnimBase + RENDER_ANIM_RECORD_BYTE_OFFSETS.variation, true);
+    const heroFx = dv.getFloat32(heroAnimBase + RENDER_ANIM_RECORD_BYTE_OFFSETS.fx, true);
+    expect(Math.floor(heroClipPhase)).toBe(3);
+    expect(heroClipPhase - Math.floor(heroClipPhase)).toBeCloseTo(0.275, 3);
+    expect(heroVar).toBe(29);
+    expect(heroFx).toBeCloseTo(Math.round(0.6 * 255) / 255, 5);
+
     host.dispose?.();
   });
 });

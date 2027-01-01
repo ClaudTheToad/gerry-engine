@@ -1,4 +1,5 @@
 import {
+  GAME_MAX_COHORTS,
   GAME_MAX_DYNAMIC_SHAPES,
   GAME_NONE_ENTITY,
   GAME_UI_SLOTS,
@@ -12,6 +13,7 @@ const MIN_USER_ASSET_ID = 8;
 import type {
   ActionId,
   BehaviorFactory,
+  CommandDef,
   Entity,
   GameContext,
   GameDefinition,
@@ -23,7 +25,17 @@ import type {
 
 export const NONE_ENTITY: Entity = GAME_NONE_ENTITY as Entity;
 
-/** Declarative collider & material builders (`box`, `sphere`, `capsule`, `light`). */
+const FROZEN_CMD_MARKER = Object.freeze({}) as CommandDef<any, any>;
+
+/**
+ * Zero-overhead phantom command descriptor for `manifest.commands`.
+ * Encodes `TPayload` and `TResult` purely at the TypeScript type level.
+ */
+export function cmd<TPayload = void, TResult = void>(): CommandDef<TPayload, TResult> {
+  return FROZEN_CMD_MARKER as CommandDef<TPayload, TResult>;
+}
+
+/** Declarative collider & material builders (`box`, `sphere`, `capsule`, `light`, `box2d`, `circle`). */
 export const shapes = {
   box(
     hx: number,
@@ -68,6 +80,29 @@ export const shapes = {
       kind: 'light',
     };
   },
+  /** 2D box collider builder (`hx`, `hy` half-extents in meters; `hz` defaults to `0.5`). */
+  box2d(
+    hx: number,
+    hy: number,
+    opts?: Partial<Omit<ShapeSpec, 'kind' | 'dims'>>,
+  ): ShapeSpec {
+    return {
+      kind: 'box',
+      dims: [hx, hy, 0.5],
+      ...opts,
+    };
+  },
+  /** 2D circle collider builder (`r` radius in meters). */
+  circle(
+    r: number,
+    opts?: Partial<Omit<ShapeSpec, 'kind' | 'dims'>>,
+  ): ShapeSpec {
+    return {
+      kind: 'sphere',
+      dims: [r, r, r],
+      ...opts,
+    };
+  },
 } as const;
 
 export function defineBehavior<M extends GameManifest = GameManifest>(
@@ -92,6 +127,49 @@ export interface ResolvedManifestTables {
   readonly actionIds: Record<string, ActionId>;
   readonly soundIds: Record<string, SoundId>;
   readonly uiSlots: Record<string, number>;
+  readonly animCohortFirst?: number;
+  readonly animCohortCount?: number;
+}
+
+function allocNextFreeId(used: Set<number>, start = 0, limit = Number.MAX_SAFE_INTEGER): number {
+  for (let candidate = start; candidate < limit; candidate++) {
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      return candidate;
+    }
+  }
+  for (let candidate = 0; candidate < start && candidate < limit; candidate++) {
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      return candidate;
+    }
+  }
+  return start % Math.max(1, limit);
+}
+
+function findContiguousFreeRun(used: Set<number>, count: number, minStart: number, limit: number): number | null {
+  if (count <= 0) return null;
+  for (let start = Math.max(0, minStart); start + count <= limit; start++) {
+    let ok = true;
+    for (let k = 0; k < count; k++) {
+      if (used.has(start + k)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return start;
+  }
+  for (let start = 0; start < minStart && start + count <= limit; start++) {
+    let ok = true;
+    for (let k = 0; k < count; k++) {
+      if (used.has(start + k)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return start;
+  }
+  return null;
 }
 
 /**
@@ -103,6 +181,8 @@ export function resolveManifestTables(
 ): ResolvedManifestTables {
   const shapeList: Array<{ key: string; id: ShapeId; spec: ShapeSpec }> = [];
   const shapeIds: Record<string, ShapeId> = {};
+  let animCohortFirst: number | undefined = manifest.world?.animCohortFirst;
+  let animCohortCount: number | undefined = manifest.world?.animCohortCount;
 
   if (manifest.shapes) {
     const entries = Object.entries(manifest.shapes);
@@ -111,11 +191,129 @@ export function resolveManifestTables(
         `Manifest defines ${entries.length} shapes, exceeding GAME_MAX_DYNAMIC_SHAPES (${GAME_MAX_DYNAMIC_SHAPES})`,
       );
     }
-    for (let i = 0; i < entries.length; i++) {
-      const [key, spec] = entries[i]!;
-      const id = i as ShapeId;
+
+    const usedBuckets = new Set<number>();
+    const usedMeshIds = new Set<number>();
+    const usedMaterialIds = new Set<number>();
+
+    const indexed = entries.map(([key, spec], idx) => {
+      const id = idx as ShapeId;
       shapeIds[key] = id;
-      shapeList.push({ key, id, spec });
+      if (spec.cohortBucket !== undefined) {
+        usedBuckets.add(spec.cohortBucket & (GAME_MAX_COHORTS - 1));
+      }
+      if (spec.meshId !== undefined) {
+        usedMeshIds.add(spec.meshId >>> 0);
+      }
+      if (spec.materialId !== undefined) {
+        usedMaterialIds.add(spec.materialId >>> 0);
+      }
+      return { key, id, spec };
+    });
+
+    const nonAnimSorted = indexed
+      .filter((item) => !item.spec.animated)
+      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    const animSorted = indexed
+      .filter((item) => Boolean(item.spec.animated))
+      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+
+    const assignedBuckets = new Array<number>(entries.length);
+    const assignedMeshIds = new Array<number>(entries.length);
+    const assignedMaterialIds = new Array<number>(entries.length);
+
+    let maxNonAnimBucket = -1;
+    for (const item of nonAnimSorted) {
+      const idx = item.id as number;
+      const bucket =
+        item.spec.cohortBucket !== undefined
+          ? item.spec.cohortBucket & (GAME_MAX_COHORTS - 1)
+          : allocNextFreeId(usedBuckets, 0, GAME_MAX_COHORTS);
+      assignedBuckets[idx] = bucket;
+      if (bucket > maxNonAnimBucket) maxNonAnimBucket = bucket;
+    }
+
+    const omittedAnim = animSorted.filter((item) => item.spec.cohortBucket === undefined);
+    const contiguousTailStart = findContiguousFreeRun(
+      usedBuckets,
+      omittedAnim.length,
+      maxNonAnimBucket + 1,
+      GAME_MAX_COHORTS,
+    );
+    if (contiguousTailStart !== null) {
+      for (let k = 0; k < omittedAnim.length; k++) {
+        const bucket = contiguousTailStart + k;
+        usedBuckets.add(bucket);
+        assignedBuckets[omittedAnim[k]!.id as number] = bucket;
+      }
+    } else {
+      for (const item of omittedAnim) {
+        assignedBuckets[item.id as number] = allocNextFreeId(
+          usedBuckets,
+          Math.max(0, maxNonAnimBucket + 1),
+          GAME_MAX_COHORTS,
+        );
+      }
+    }
+
+    for (const item of animSorted) {
+      const idx = item.id as number;
+      if (item.spec.cohortBucket !== undefined) {
+        assignedBuckets[idx] = item.spec.cohortBucket & (GAME_MAX_COHORTS - 1);
+      }
+    }
+
+    for (const item of nonAnimSorted) {
+      const idx = item.id as number;
+      assignedMeshIds[idx] =
+        item.spec.meshId !== undefined ? item.spec.meshId : allocNextFreeId(usedMeshIds);
+      assignedMaterialIds[idx] =
+        item.spec.materialId !== undefined
+          ? item.spec.materialId
+          : allocNextFreeId(usedMaterialIds);
+    }
+    for (const item of animSorted) {
+      const idx = item.id as number;
+      assignedMeshIds[idx] =
+        item.spec.meshId !== undefined ? item.spec.meshId : allocNextFreeId(usedMeshIds);
+      assignedMaterialIds[idx] =
+        item.spec.materialId !== undefined
+          ? item.spec.materialId
+          : allocNextFreeId(usedMaterialIds);
+    }
+
+    let minAnim: number = GAME_MAX_COHORTS;
+    let maxAnim = -1;
+    for (const item of animSorted) {
+      const bucket = assignedBuckets[item.id as number]!;
+      if (bucket < minAnim) minAnim = bucket;
+      if (bucket > maxAnim) maxAnim = bucket;
+    }
+    if (animSorted.length > 0) {
+      if (animCohortFirst === undefined) animCohortFirst = minAnim;
+      if (animCohortCount === undefined) animCohortCount = maxAnim - minAnim + 1;
+    } else if (manifest.world?.anim) {
+      if (animCohortFirst === undefined) animCohortFirst = GAME_MAX_COHORTS - 1;
+      if (animCohortCount === undefined) animCohortCount = 1;
+    } else {
+      if (animCohortFirst === undefined) animCohortFirst = 0;
+      if (animCohortCount === undefined) animCohortCount = 0;
+    }
+
+    for (let i = 0; i < indexed.length; i++) {
+      const { key, id, spec } = indexed[i]!;
+      const resolvedSpec: ShapeSpec =
+        spec.cohortBucket !== undefined &&
+        spec.meshId !== undefined &&
+        spec.materialId !== undefined
+          ? spec
+          : {
+              ...spec,
+              cohortBucket: assignedBuckets[i]!,
+              meshId: assignedMeshIds[i]!,
+              materialId: assignedMaterialIds[i]!,
+            };
+      shapeList.push({ key, id, spec: resolvedSpec });
     }
   }
 
@@ -170,5 +368,7 @@ export function resolveManifestTables(
     actionIds,
     soundIds,
     uiSlots,
+    animCohortFirst,
+    animCohortCount,
   };
 }

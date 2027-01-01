@@ -10,7 +10,7 @@ import {
   WORLD_FLAG_AI_ENABLED,
   WORLD_FLAG_NAV_ENABLED,
 } from '@gerry-engine/abi';
-import type { GameHandle } from '@gerry-engine/gameplay';
+import type { CommandDef, GameHandle, GameManifest } from '@gerry-engine/gameplay';
 import type { RenderBackendKind } from '@gerry-engine/renderer-webgpu';
 import type {
   EngineAiFlightRecord,
@@ -22,11 +22,23 @@ import type {
   EngineRuntimeMetrics,
 } from '@gerry-engine/runtime';
 import { resolveWasmBaseUrl } from '@gerry-engine/runtime/flags';
+import {
+  LOOK_DEV_PRESETS,
+  LOOK_PRESET_NAMES,
+  serializeLookDevToGSceneEnvironment,
+  type LookAaMode,
+  type LookBloomMode,
+  type LookDevConfig,
+  type LookDevPatch,
+  type LookFogMode,
+  type LookPresetName,
+  type LookToneMapping,
+} from '@gerry-engine/runtime/look';
 import { CaptionBox, SoundRadar } from '@gerry-engine/ui-layer';
 
 export type ShowcaseDimMode = '3d' | '2d';
 
-export type ShowcaseInspectorTab = 'render' | 'ai' | 'audio';
+export type ShowcaseInspectorTab = 'render' | 'ai' | 'audio' | 'look';
 
 export interface ShowcaseBootStats {
   readonly bundleMode?: boolean;
@@ -40,10 +52,19 @@ export interface ShowcaseUrlPatch {
   readonly inspector?: boolean;
 }
 
+export interface ShowcaseCommandsManifest extends GameManifest {
+  readonly commands: {
+    readonly setAttackTokens: CommandDef<number, number>;
+  };
+}
+
 export type ShowcaseV04Handle = Pick<
   GameHandle,
   'backend' | 'hostMode' | 'inspector' | 'setGtaoEnabled' | 'readWorldStateHash'
->;
+> &
+  Partial<Pick<GameHandle, 'setLook' | 'applyLookPreset' | 'getLook'>> & {
+    readonly send?: GameHandle<ShowcaseCommandsManifest>['send'];
+  };
 
 export interface ShowcaseAiStateCounts {
   readonly patrol?: number;
@@ -544,7 +565,8 @@ export function attachShowcaseV04Controls(
   const tabRenderBtn = mkTabBtn('render', 'Render & Bundle');
   const tabAiBtn = mkTabBtn('ai', 'AI & Nav');
   const tabAudioBtn = mkTabBtn('audio', 'Audio & Hash');
-  tabBar.append(tabRenderBtn, tabAiBtn, tabAudioBtn);
+  const tabLookBtn = mkTabBtn('look', 'Look-Dev');
+  tabBar.append(tabRenderBtn, tabAiBtn, tabAudioBtn, tabLookBtn);
 
   // ---- Tab 1: Render & Bundle ----
   const panelRender = doc.createElement('div');
@@ -798,7 +820,9 @@ export function attachShowcaseV04Controls(
   tokenCycleBtn.textContent = 'Cycle [K]';
 
   const hasTokenControl = Boolean(
-    actionCallbacks?.onAttackTokensChange || actionCallbacks?.onCycleTokens,
+    actionCallbacks?.onAttackTokensChange ||
+      typeof handle.send === 'function' ||
+      actionCallbacks?.onCycleTokens,
   );
   let pendingTokenTarget: number | null = null;
   let lastDispatchedTokenTarget = -1;
@@ -809,7 +833,8 @@ export function attachShowcaseV04Controls(
     tokenCycleBtn.disabled = false;
 
     const dispatchTokenTarget = (commitFallback: boolean): void => {
-      const target = Math.max(1, Math.min(8, Math.round(Number(tokenSlider.value)) || 3));
+      const raw = Number(tokenSlider.value);
+      const target = Number.isFinite(raw) ? Math.max(1, Math.min(8, Math.round(raw))) : 3;
       setTextIfChanged(tokenValEl, `${target}/8`);
       pendingTokenTarget = target;
       if (pendingTokenTimeoutId !== null) {
@@ -818,12 +843,19 @@ export function attachShowcaseV04Controls(
       pendingTokenTimeoutId = window.setTimeout(() => {
         pendingTokenTarget = null;
         pendingTokenTimeoutId = null;
-      }, 25_000);
+      }, 5_000);
 
       if (actionCallbacks?.onAttackTokensChange) {
         if (target === lastDispatchedTokenTarget) return;
         lastDispatchedTokenTarget = target;
         actionCallbacks.onAttackTokensChange(target);
+      } else if (typeof handle.send === 'function') {
+        if (target === lastDispatchedTokenTarget) return;
+        lastDispatchedTokenTarget = target;
+        sendAttackTokensRpc(
+          handle as Pick<GameHandle<ShowcaseCommandsManifest>, 'send'>,
+          target,
+        );
       } else if (commitFallback && actionCallbacks?.onCycleTokens) {
         lastDispatchedTokenTarget = target;
         actionCallbacks.onCycleTokens(target);
@@ -1028,12 +1060,625 @@ export function attachShowcaseV04Controls(
   }
   panelAudio.append(audioTelemetryEl, hashRow, replayRow, replayStatusEl);
 
+  // ---- Tab 4: Look-Dev (Lazy-rendered when selected) ----
+  const panelLook = doc.createElement('div');
+  panelLook.className = 'ge-tab-panel ge-look-panel';
+  panelLook.setAttribute('data-tab-panel', 'look');
+  panelLook.setAttribute('role', 'tabpanel');
+
+  const LOOK_PRESET_LABELS: Readonly<Record<LookPresetName, string>> = {
+    'foundry-breach': 'Foundry Breach',
+    'golden-hour': 'Golden Hour',
+    'alpine-daylight': 'Alpine Daylight',
+    'overcast-noir': 'Overcast Noir',
+    'neon-cyber': 'Neon Cyber',
+    'studio-clean': 'Studio Clean',
+  };
+
+  interface LookPanelController {
+    sync(cfg: LookDevConfig): void;
+    dispose(): void;
+  }
+
+  let lookPanelCtrl: LookPanelController | null = null;
+  let cachedLookState: LookDevConfig = LOOK_DEV_PRESETS['foundry-breach'];
+
+  const readCurrentLook = (): LookDevConfig => {
+    const insp = getActiveInspector(doc, handle);
+    if (insp) {
+      cachedLookState = insp.getLook();
+    } else if (typeof handle.getLook === 'function') {
+      cachedLookState = handle.getLook();
+    }
+    return cachedLookState;
+  };
+
+  const syncGtaoRenderButton = (enabled: boolean): void => {
+    if (!is3d || handle.backend !== 'webgpu') return;
+    gtaoActive = enabled;
+    setTextIfChanged(gtaoBtn, gtaoActive ? 'GTAO: On' : 'GTAO: Off');
+    setAttrIfChanged(gtaoBtn, 'data-active', gtaoActive ? 'true' : 'false');
+    setAttrIfChanged(gtaoBtn, 'aria-pressed', gtaoActive ? 'true' : 'false');
+  };
+
+  const applyLookPatch = (patch: LookDevPatch): LookDevConfig => {
+    const insp = getActiveInspector(doc, handle);
+    let nextCfg: LookDevConfig | undefined;
+    if (insp) {
+      nextCfg = insp.setLook(patch);
+    } else if (typeof handle.setLook === 'function') {
+      nextCfg = handle.setLook(patch);
+    }
+    if (nextCfg) {
+      cachedLookState = nextCfg;
+    } else {
+      cachedLookState = readCurrentLook();
+    }
+    syncGtaoRenderButton(cachedLookState.post.gtao.enabled);
+    lookPanelCtrl?.sync(cachedLookState);
+    return cachedLookState;
+  };
+
+  const applyLookPresetChoice = (preset: LookPresetName): LookDevConfig => {
+    const insp = getActiveInspector(doc, handle);
+    let nextCfg: LookDevConfig | undefined;
+    if (insp) {
+      nextCfg = insp.applyLookPreset(preset);
+    } else if (typeof handle.applyLookPreset === 'function') {
+      nextCfg = handle.applyLookPreset(preset);
+    }
+    if (nextCfg) {
+      cachedLookState = nextCfg;
+    } else {
+      cachedLookState = readCurrentLook();
+    }
+    syncGtaoRenderButton(cachedLookState.post.gtao.enabled);
+    lookPanelCtrl?.sync(cachedLookState);
+    return cachedLookState;
+  };
+
+  const ensureLookPanelBuilt = (): void => {
+    if (lookPanelCtrl !== null) return;
+
+    const presetsLabel = doc.createElement('div');
+    presetsLabel.className = 'ge-inspector-section-label';
+    presetsLabel.textContent = 'Look-Dev Presets';
+
+    const presetsGrid = doc.createElement('div');
+    presetsGrid.className = 'ge-look-presets';
+    presetsGrid.setAttribute('role', 'group');
+    presetsGrid.setAttribute('aria-label', 'Look-Dev Presets');
+
+    const presetButtons = new Map<LookPresetName, HTMLButtonElement>();
+    for (const preset of LOOK_PRESET_NAMES) {
+      const btn = doc.createElement('button');
+      btn.id = `ge-look-preset-${preset}`;
+      btn.type = 'button';
+      btn.className = 'ge-foundry-btn ge-look-preset-btn';
+      btn.setAttribute('data-preset', preset);
+      btn.setAttribute('data-active', 'false');
+      btn.setAttribute('aria-pressed', 'false');
+      btn.textContent = LOOK_PRESET_LABELS[preset];
+      btn.addEventListener('click', () => {
+        applyLookPresetChoice(preset);
+      });
+      presetButtons.set(preset, btn);
+      presetsGrid.appendChild(btn);
+    }
+
+    const skySection = doc.createElement('div');
+    skySection.className = 'ge-look-section';
+    const skyHeader = doc.createElement('div');
+    skyHeader.className = 'ge-inspector-toggles';
+
+    const skyEnabledBtn = doc.createElement('button');
+    skyEnabledBtn.id = 'ge-look-sky-enabled';
+    skyEnabledBtn.type = 'button';
+    skyEnabledBtn.className = 'ge-foundry-btn';
+    skyEnabledBtn.textContent = 'Sky Dome: Off';
+    skyEnabledBtn.setAttribute('data-active', 'false');
+    skyEnabledBtn.setAttribute('aria-pressed', 'false');
+    skyEnabledBtn.addEventListener('click', () => {
+      const cur = readCurrentLook();
+      applyLookPatch({ sky: { enabled: !cur.sky.enabled } });
+    });
+
+    const lookGtaoBtn = doc.createElement('button');
+    lookGtaoBtn.id = 'ge-look-gtao-btn';
+    lookGtaoBtn.type = 'button';
+    lookGtaoBtn.className = 'ge-foundry-btn';
+    lookGtaoBtn.textContent = 'GTAO: On';
+    lookGtaoBtn.setAttribute('data-active', 'true');
+    lookGtaoBtn.setAttribute('aria-pressed', 'true');
+    if (!is3d || handle.backend !== 'webgpu') {
+      lookGtaoBtn.disabled = true;
+      lookGtaoBtn.title = 'Blue-Noise GTAO requires 3D WebGPU mode';
+    } else {
+      lookGtaoBtn.addEventListener('click', () => {
+        const cur = readCurrentLook();
+        const nextEnabled = !cur.post.gtao.enabled;
+        handle.setGtaoEnabled(nextEnabled);
+        applyLookPatch({ post: { gtao: { enabled: nextEnabled } } });
+        actionCallbacks?.onToggleGtao?.(nextEnabled);
+      });
+    }
+
+    skyHeader.append(skyEnabledBtn, lookGtaoBtn);
+
+    interface SliderBinding {
+      readonly input: HTMLInputElement;
+      readonly valEl: HTMLSpanElement;
+      readonly format: (v: number) => string;
+      readonly read: (cfg: LookDevConfig) => number;
+    }
+    const sliderBindings: SliderBinding[] = [];
+
+    const mkLookSlider = (
+      parent: HTMLElement,
+      id: string,
+      label: string,
+      min: number,
+      max: number,
+      step: number,
+      read: (cfg: LookDevConfig) => number,
+      format: (v: number) => string,
+      onCommit: (v: number) => void,
+    ): HTMLInputElement => {
+      const row = doc.createElement('div');
+      row.className = 'ge-look-row';
+
+      const lbl = doc.createElement('label');
+      lbl.className = 'ge-look-label';
+      lbl.htmlFor = id;
+      lbl.textContent = label;
+
+      const input = doc.createElement('input');
+      input.id = id;
+      input.type = 'range';
+      input.className = 'ge-inspector-range';
+      input.min = String(min);
+      input.max = String(max);
+      input.step = String(step);
+
+      const valEl = doc.createElement('span');
+      valEl.id = `${id}-val`;
+      valEl.className = 'ge-look-val';
+
+      const applyInput = (): void => {
+        const val = Number(input.value);
+        if (!Number.isFinite(val)) return;
+        setTextIfChanged(valEl, format(val));
+        onCommit(val);
+      };
+
+      input.addEventListener('input', applyInput);
+      input.addEventListener('change', applyInput);
+
+      row.append(lbl, input, valEl);
+      parent.appendChild(row);
+      sliderBindings.push({ input, valEl, format, read });
+      return input;
+    };
+
+    const mkLookSelect = <T extends string>(
+      parent: HTMLElement,
+      id: string,
+      label: string,
+      options: readonly T[],
+      onChange: (val: T) => void,
+    ): HTMLSelectElement => {
+      const row = doc.createElement('div');
+      row.className = 'ge-look-row ge-look-row--select';
+
+      const lbl = doc.createElement('label');
+      lbl.className = 'ge-look-label';
+      lbl.htmlFor = id;
+      lbl.textContent = label;
+
+      const sel = doc.createElement('select');
+      sel.id = id;
+      sel.className = 'ge-look-select';
+      for (const optVal of options) {
+        const opt = doc.createElement('option');
+        opt.value = optVal;
+        opt.textContent = optVal;
+        sel.appendChild(opt);
+      }
+      sel.addEventListener('change', () => {
+        onChange(sel.value as T);
+      });
+
+      row.append(lbl, sel);
+      parent.appendChild(row);
+      return sel;
+    };
+
+    skySection.appendChild(skyHeader);
+    mkLookSlider(
+      skySection,
+      'ge-look-sun-elev',
+      'Sun Elev',
+      -5,
+      85,
+      1,
+      (c) => c.sky.sunElevationDeg,
+      (v) => `${Math.round(v)}°`,
+      (v) => applyLookPatch({ sky: { sunElevationDeg: v } }),
+    );
+    mkLookSlider(
+      skySection,
+      'ge-look-sun-azim',
+      'Sun Azim',
+      0,
+      360,
+      1,
+      (c) => c.sky.sunAzimuthDeg,
+      (v) => `${Math.round(v)}°`,
+      (v) => applyLookPatch({ sky: { sunAzimuthDeg: v } }),
+    );
+    mkLookSlider(
+      skySection,
+      'ge-look-sun-intensity',
+      'Sun Power',
+      0,
+      8,
+      0.05,
+      (c) => c.sun.intensity,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ sun: { intensity: v } }),
+    );
+    mkLookSlider(
+      skySection,
+      'ge-look-hemi-intensity',
+      'Hemi Fill',
+      0,
+      3,
+      0.05,
+      (c) => c.hemisphere.intensity,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ hemisphere: { intensity: v } }),
+    );
+    mkLookSlider(
+      skySection,
+      'ge-look-sky-rayleigh',
+      'Rayleigh',
+      0,
+      8,
+      0.05,
+      (c) => c.sky.rayleigh,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ sky: { rayleigh: v } }),
+    );
+    mkLookSlider(
+      skySection,
+      'ge-look-sky-clouds',
+      'Clouds',
+      0,
+      1,
+      0.02,
+      (c) => c.sky.cloudCoverage,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ sky: { cloudCoverage: v } }),
+    );
+
+    const fogSection = doc.createElement('div');
+    fogSection.className = 'ge-look-section';
+    const fogModeSelect = mkLookSelect<LookFogMode>(
+      fogSection,
+      'ge-look-fog-mode',
+      'Fog Mode',
+      ['none', 'linear', 'exp2', 'height'],
+      (mode) => applyLookPatch({ fog: { mode } }),
+    );
+    mkLookSlider(
+      fogSection,
+      'ge-look-fog-density',
+      'Fog Density',
+      0,
+      0.08,
+      0.001,
+      (c) => c.fog.density,
+      (v) => v.toFixed(3),
+      (v) => applyLookPatch({ fog: { density: v } }),
+    );
+    mkLookSlider(
+      fogSection,
+      'ge-look-fog-base-height',
+      'Base Height',
+      -10,
+      20,
+      0.5,
+      (c) => c.fog.baseHeight,
+      (v) => `${v.toFixed(1)}m`,
+      (v) => applyLookPatch({ fog: { baseHeight: v } }),
+    );
+    mkLookSlider(
+      fogSection,
+      'ge-look-fog-falloff',
+      'Height Fall',
+      0,
+      1,
+      0.01,
+      (c) => c.fog.heightFalloff,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ fog: { heightFalloff: v } }),
+    );
+    mkLookSlider(
+      fogSection,
+      'ge-look-fog-inscatter',
+      'Inscatter',
+      1,
+      32,
+      0.5,
+      (c) => c.fog.inscatterPower,
+      (v) => v.toFixed(1),
+      (v) => applyLookPatch({ fog: { inscatterPower: v } }),
+    );
+
+    const postSection = doc.createElement('div');
+    postSection.className = 'ge-look-section';
+    const toneMapSelect = mkLookSelect<LookToneMapping>(
+      postSection,
+      'ge-look-tonemap',
+      'Tone Map',
+      ['agx', 'aces', 'neutral'],
+      (toneMapping) => applyLookPatch({ post: { toneMapping } }),
+    );
+    const aaModeSelect = mkLookSelect<LookAaMode>(
+      postSection,
+      'ge-look-aa-mode',
+      'AA Mode',
+      ['smaa', 'fxaa', 'none'],
+      (aaMode) => applyLookPatch({ post: { aaMode } }),
+    );
+    const bloomModeSelect = mkLookSelect<LookBloomMode>(
+      postSection,
+      'ge-look-bloom-mode',
+      'Bloom Mode',
+      ['dual', 'legacy'],
+      (mode) => applyLookPatch({ post: { bloom: { mode } } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-exposure',
+      'Exposure',
+      0.2,
+      2.5,
+      0.02,
+      (c) => c.post.exposure,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { exposure: v } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-bloom-strength',
+      'Bloom',
+      0,
+      1.5,
+      0.02,
+      (c) => (c.post.bloom.enabled ? c.post.bloom.strength : 0),
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { bloom: { enabled: v > 0, strength: v } } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-bloom-threshold',
+      'Threshold',
+      0.1,
+      2,
+      0.02,
+      (c) => c.post.bloom.threshold,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { bloom: { threshold: v } } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-godrays-intensity',
+      'Godrays',
+      0,
+      1,
+      0.02,
+      (c) => (c.post.godrays?.enabled ? (c.post.godrays.intensity ?? 0.3) : 0),
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { godrays: { enabled: v > 0, intensity: v } } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-rcas-sharpen',
+      'RCAS Sharpen',
+      0,
+      1,
+      0.02,
+      (c) => c.post.sharpen ?? 0,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { sharpen: v } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-sh9-intensity',
+      'SH9 Probes',
+      0,
+      1,
+      0.02,
+      (c) => (c.probes?.enabled ? (c.probes.intensity ?? 0.35) : 0),
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ probes: { enabled: v > 0, intensity: v } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-grade-temp',
+      'Temp',
+      -0.4,
+      0.4,
+      0.02,
+      (c) => (c.post.whiteBalance[0] - c.post.whiteBalance[2]) * 0.5,
+      (v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2)),
+      (v) => {
+        const cur = readCurrentLook();
+        const wbG = cur.post.whiteBalance[1];
+        applyLookPatch({ post: { whiteBalance: [1 + v, wbG, 1 - v] } });
+      },
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-grade-tint',
+      'Tint',
+      -0.3,
+      0.3,
+      0.02,
+      (c) => c.post.whiteBalance[1] - 1,
+      (v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2)),
+      (v) => {
+        const cur = readCurrentLook();
+        applyLookPatch({
+          post: { whiteBalance: [cur.post.whiteBalance[0], 1 + v, cur.post.whiteBalance[2]] },
+        });
+      },
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-grade-saturation',
+      'Saturation',
+      0,
+      2,
+      0.02,
+      (c) => c.post.grade.saturation,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { grade: { saturation: v } } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-grade-contrast',
+      'Contrast',
+      0.5,
+      1.8,
+      0.02,
+      (c) => (c.post.grade.slope[0] + c.post.grade.slope[1] + c.post.grade.slope[2]) / 3,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { grade: { slope: [v, v, v] } } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-grade-vignette',
+      'Vignette',
+      0,
+      0.6,
+      0.02,
+      (c) => c.post.grade.vignette,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { grade: { vignette: v } } }),
+    );
+
+    const exportRow = doc.createElement('div');
+    exportRow.className = 'ge-look-export-row';
+
+    const copyGsceneBtn = doc.createElement('button');
+    copyGsceneBtn.id = 'ge-look-copy-gscene-btn';
+    copyGsceneBtn.type = 'button';
+    copyGsceneBtn.className = 'ge-foundry-btn ge-foundry-btn-primary';
+    copyGsceneBtn.textContent = 'Copy .gscene.json';
+
+    const exportStatus = doc.createElement('span');
+    exportStatus.id = 'ge-look-export-status';
+    exportStatus.className = 'ge-look-export-status';
+    exportStatus.textContent = 'Ready';
+
+    const jsonPreview = doc.createElement('pre');
+    jsonPreview.id = 'ge-look-gscene-json';
+    jsonPreview.className = 'ge-look-json-pre';
+    jsonPreview.setAttribute('data-visible', 'false');
+
+    let copyTimerId: number | null = null;
+    copyGsceneBtn.addEventListener('click', () => {
+      const cfg = readCurrentLook();
+      const envObj = serializeLookDevToGSceneEnvironment(cfg);
+      const serialized = JSON.stringify(envObj, null, 2);
+      setTextIfChanged(jsonPreview, serialized);
+      setAttrIfChanged(jsonPreview, 'data-visible', 'true');
+      void navigator.clipboard?.writeText(serialized).catch(() => {});
+      setTextIfChanged(copyGsceneBtn, 'Copied .gscene.json ✓');
+      setTextIfChanged(exportStatus, `${serialized.length} B serialized`);
+      if (copyTimerId !== null) {
+        window.clearTimeout(copyTimerId);
+      }
+      copyTimerId = window.setTimeout(() => {
+        copyTimerId = null;
+        if (!disposed) {
+          setTextIfChanged(copyGsceneBtn, 'Copy .gscene.json');
+        }
+      }, 1400);
+    });
+
+    exportRow.append(copyGsceneBtn, exportStatus);
+    panelLook.append(
+      presetsLabel,
+      presetsGrid,
+      skySection,
+      fogSection,
+      postSection,
+      exportRow,
+      jsonPreview,
+    );
+
+    lookPanelCtrl = {
+      sync(cfg: LookDevConfig): void {
+        for (const [pName, btn] of presetButtons) {
+          const isMatch = cfg.preset === pName;
+          setAttrIfChanged(btn, 'data-active', isMatch ? 'true' : 'false');
+          setAttrIfChanged(btn, 'aria-pressed', isMatch ? 'true' : 'false');
+        }
+        setTextIfChanged(skyEnabledBtn, cfg.sky.enabled ? 'Sky Dome: On' : 'Sky Dome: Off');
+        setAttrIfChanged(skyEnabledBtn, 'data-active', cfg.sky.enabled ? 'true' : 'false');
+        setAttrIfChanged(skyEnabledBtn, 'aria-pressed', cfg.sky.enabled ? 'true' : 'false');
+
+        setTextIfChanged(lookGtaoBtn, cfg.post.gtao.enabled ? 'GTAO: On' : 'GTAO: Off');
+        setAttrIfChanged(lookGtaoBtn, 'data-active', cfg.post.gtao.enabled ? 'true' : 'false');
+        setAttrIfChanged(lookGtaoBtn, 'aria-pressed', cfg.post.gtao.enabled ? 'true' : 'false');
+
+        if (doc.activeElement !== fogModeSelect && fogModeSelect.value !== cfg.fog.mode) {
+          fogModeSelect.value = cfg.fog.mode;
+        }
+        if (
+          doc.activeElement !== toneMapSelect &&
+          toneMapSelect.value !== cfg.post.toneMapping
+        ) {
+          toneMapSelect.value = cfg.post.toneMapping;
+        }
+        const nextAaMode = cfg.post.aaMode ?? 'smaa';
+        if (doc.activeElement !== aaModeSelect && aaModeSelect.value !== nextAaMode) {
+          aaModeSelect.value = nextAaMode;
+        }
+        const nextBloomMode = cfg.post.bloom.mode ?? 'dual';
+        if (doc.activeElement !== bloomModeSelect && bloomModeSelect.value !== nextBloomMode) {
+          bloomModeSelect.value = nextBloomMode;
+        }
+        for (const b of sliderBindings) {
+          const val = b.read(cfg);
+          if (!Number.isFinite(val)) continue;
+          if (doc.activeElement !== b.input) {
+            const nextStr = String(val);
+            if (b.input.value !== nextStr) {
+              b.input.value = nextStr;
+            }
+          }
+          setTextIfChanged(b.valEl, b.format(val));
+        }
+      },
+      dispose(): void {
+        if (copyTimerId !== null) {
+          window.clearTimeout(copyTimerId);
+          copyTimerId = null;
+        }
+      },
+    };
+  };
+
   const telemetryEl = doc.createElement('p');
   telemetryEl.id = is3d ? 'ge-foundry-inspector-telemetry' : 'ge-sector2d-inspector-telemetry';
   telemetryEl.className = 'ge-inspector-telemetry';
   telemetryEl.textContent = 'Telemetry paused (open drawer to sample)';
 
-  drawer.append(drawerHead, tabBar, panelRender, panelAi, panelAudio, telemetryEl);
+  drawer.append(drawerHead, tabBar, panelRender, panelAi, panelAudio, panelLook, telemetryEl);
 
   let drawerOpen = false;
   let activeTab: ShowcaseInspectorTab = 'render';
@@ -1053,6 +1698,11 @@ export function attachShowcaseV04Controls(
     setAttrIfChanged(tabRenderBtn, 'aria-selected', tab === 'render' ? 'true' : 'false');
     setAttrIfChanged(tabAiBtn, 'aria-selected', tab === 'ai' ? 'true' : 'false');
     setAttrIfChanged(tabAudioBtn, 'aria-selected', tab === 'audio' ? 'true' : 'false');
+    setAttrIfChanged(tabLookBtn, 'aria-selected', tab === 'look' ? 'true' : 'false');
+    if (tab === 'look') {
+      ensureLookPanelBuilt();
+      lookPanelCtrl?.sync(readCurrentLook());
+    }
   };
 
   const syncDebugButtons = (debug: EngineInspectorDebugState): void => {
@@ -1338,7 +1988,16 @@ export function attachShowcaseV04Controls(
       stopTelemetryPolling();
       unsubscribeInspector = insp.subscribe((nextSnap) => {
         syncDebugButtons(nextSnap.debug);
+        syncGtaoRenderButton(nextSnap.look.post.gtao.enabled);
+        if (activeTab === 'look' && lookPanelCtrl !== null) {
+          cachedLookState = nextSnap.look;
+          lookPanelCtrl.sync(nextSnap.look);
+        }
       });
+      if (activeTab === 'look') {
+        ensureLookPanelBuilt();
+        lookPanelCtrl?.sync(snap.look);
+      }
       void refreshTelemetry();
       telemetryTimer = window.setInterval(() => {
         void refreshTelemetry();
@@ -1584,10 +2243,9 @@ export function attachShowcaseV04Controls(
         window.clearTimeout(pendingTokenTimeoutId);
         pendingTokenTimeoutId = null;
       }
-      if ('inputTransport' in handle && handle.inputTransport) {
-        clearAttackTokenBits(handle as Pick<GameHandle, 'inputTransport'>);
-      }
       stopTelemetryPolling();
+      lookPanelCtrl?.dispose();
+      lookPanelCtrl = null;
       capRow.remove();
       navRow.remove();
       drawer.remove();
@@ -1632,87 +2290,15 @@ export function stepCycledInputAction(
 
 const TOKEN_PRESET_CYCLE: readonly number[] = [3, 4, 5, 6, 7, 8, 1, 2];
 
-export interface TokenActionBits {
-  readonly tokenBit0: number;
-  readonly tokenBit1: number;
-  readonly tokenBit2: number;
-  readonly tokenApply: number;
-}
-
-const tokenReleaseTimers = new WeakMap<
-  Pick<GameHandle, 'inputTransport'>,
-  { applyTimer: number; dataTimer: number; heldBits: number[] }
->();
-
-/** Releases any held attack-token level bits held for slow-frame consumption. */
-export function clearAttackTokenBits(
-  handle: Pick<GameHandle, 'inputTransport'>,
-  source = DEFAULT_PULSE_SOURCE,
-): void {
-  const prev = tokenReleaseTimers.get(handle);
-  if (!prev) return;
-  window.clearTimeout(prev.applyTimer);
-  window.clearTimeout(prev.dataTimer);
-  const clearUs = Math.round(performance.now() * 1000);
-  for (const bit of prev.heldBits) {
-    handle.inputTransport.releaseAction(bit, clearUs, source);
-  }
-  tokenReleaseTimers.delete(handle);
-}
-
-/** Applies exact `1..8` Attack Tokens in a single simulation tick via 3 data bits + strobe bit. */
-export function applyAttackTokenBits(
-  handle: Pick<GameHandle, 'inputTransport'>,
-  bits: TokenActionBits,
+/** Clamps `1..8` and dispatches the typed `setAttackTokens` RPC command cleanly. */
+export function sendAttackTokensRpc(
+  handle: Pick<GameHandle<ShowcaseCommandsManifest>, 'send'>,
   targetTokens: number,
-  holdMs = 80,
-  source = DEFAULT_PULSE_SOURCE,
-): void {
-  clearAttackTokenBits(handle, source);
-
-  const clamped = Math.max(1, Math.min(8, Math.round(targetTokens)));
-  const code = clamped - 1;
-  const nowUs = Math.round(performance.now() * 1000);
-  const dataBits: number[] = [];
-  if ((code & 1) !== 0) {
-    handle.inputTransport.pressAction(bits.tokenBit0, nowUs, source);
-    dataBits.push(bits.tokenBit0);
-  }
-  if ((code & 2) !== 0) {
-    handle.inputTransport.pressAction(bits.tokenBit1, nowUs, source);
-    dataBits.push(bits.tokenBit1);
-  }
-  if ((code & 4) !== 0) {
-    handle.inputTransport.pressAction(bits.tokenBit2, nowUs, source);
-    dataBits.push(bits.tokenBit2);
-  }
-  handle.inputTransport.pressAction(bits.tokenApply, nowUs, source);
-
-  // Release `tokenApply` after `holdMs`, while keeping `dataBits` latched (`120s` max safety) so
-  // very slow software renderers (<0.2 FPS) draining the sticky `tokenApply` latch always read `down(tokenBit0..2)`.
-  const applyTimer = window.setTimeout(() => {
-    handle.inputTransport.releaseAction(
-      bits.tokenApply,
-      Math.round(performance.now() * 1000),
-      source,
-    );
-  }, holdMs);
-
-  const dataTimer = window.setTimeout(() => {
-    const relUs = Math.round(performance.now() * 1000);
-    for (const bit of dataBits) {
-      handle.inputTransport.releaseAction(bit, relUs, source);
-    }
-    if (tokenReleaseTimers.get(handle)?.dataTimer === dataTimer) {
-      tokenReleaseTimers.delete(handle);
-    }
-  }, Math.max(holdMs, 120_000));
-
-  tokenReleaseTimers.set(handle, {
-    applyTimer,
-    dataTimer,
-    heldBits: [...dataBits, bits.tokenApply],
-  });
+): number {
+  const raw = Number(targetTokens);
+  const clamped = Number.isFinite(raw) ? Math.max(1, Math.min(8, Math.round(raw))) : 3;
+  handle.send('setAttackTokens', clamped);
+  return clamped;
 }
 
 /** Computes exact press count along `[3, 4, 5, 6, 7, 8, 1, 2]` to reach the nearest Attack Token preset. */

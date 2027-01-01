@@ -1,14 +1,14 @@
 {
   "name": "@gerry-engine/cli",
-  "version": "0.4.0",
+  "version": "0.6.1",
   "description": "Gerry Engine CLI for verified Wasm fetching & Sigstore attestation (gerry wasm), project diagnostics (gerry doctor), and lockstep upgrades (gerry upgrade).",
-  "license": "Apache-2.0 OR MIT",
+  "license": "CC-BY-4.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/ClaudTheToad/gerry-engine.git",
     "directory": "packages/cli"
   },
-  "homepage": "https://claudthetoad.github.io/gerry-engine/",
+  "homepage": "https://github.com/ClaudTheToad/gerry-engine",
   "bugs": {
     "url": "https://github.com/ClaudTheToad/gerry-engine/issues"
   },
@@ -22,7 +22,8 @@
     ".": {
       "types": "./src/index.d.mts",
       "import": "./src/index.mjs"
-    }
+    },
+    "./schemas/*": "./schemas/*"
   },
   "publishConfig": {
     "access": "public",
@@ -31,15 +32,19 @@
   "files": [
     "bin",
     "src",
+    "schemas",
     "cooker",
     "release-manifest.json",
+    "llms.txt",
     "README.md",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
+    "LICENSE-CC-BY-4.0",
     "THIRD_PARTY_NOTICES.md"
   ],
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
+  "optionalDependencies": {
+    "meshoptimizer": "1.3.0"
   },
   "scripts": {
     "test": "vitest run --root ../.. packages/cli/tests",

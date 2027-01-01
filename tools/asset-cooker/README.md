@@ -1,6 +1,6 @@
 # Gerry Engine Offline Asset Cooker (`tools/asset-cooker`)
 
-Conditioning pipeline for GPU-ready `.glb` meshes (**native `--cook-mesh` 3-tier LODs + meshopt quantization** or external `gltfpack`), `.ktx2` textures (Basis Universal UASTC+Zstd & ETC1S), **GCOL v1** static collision blobs (`--cook-collision`), **soft-body Vertex Animation Textures (VAT)** (`--cook-vat`), and **single-fetch binary `.gscnb` (`gerry.gscene.bin/1`) scene bundles** (`--cook-bundle`) consumed by `@gerry-engine/renderer-webgpu`, `@gerry-engine/gameplay`, and `gerry-sim`.
+Conditioning pipeline (`v0.6.1`) for GPU-ready `.glb` meshes (**native `--cook-mesh` 3-tier LODs + meshopt quantization + `--specular-aa`** or external `gltfpack`), `.ktx2` textures (Basis Universal UASTC+Zstd & ETC1S), **GCOL v1** static collision blobs (`--cook-collision`), **soft-body Vertex Animation Textures (VAT)** (`--cook-vat`), and **single-fetch binary `.gscnb` (`gerry.gscene.bin/1`) scene bundles** (`--cook-bundle`, including `.cube` 3D LUT packing) consumed by `@gerry-engine/renderer-webgpu`, `@gerry-engine/gameplay`, and `gerry-sim`.
 
 ## Prerequisites
 
@@ -28,8 +28,8 @@ pnpm cook:asset --help
 # 1. Self-test meshoptimizer quantization/LOD + GCOL v1 + VAT KTX2 + .gscnb bundle pipelines
 pnpm cook:asset --self-test
 
-# 2. Cook native 3-tier LOD .glb (EXT_meshopt_compression + KHR_mesh_quantization, zero gltfpack)
-pnpm cook:asset --cook-mesh raw_prop.glb cooked_prop.glb --lods 1.0,0.5,0.25 --check
+# 2. Cook native 3-tier LOD .glb (EXT_meshopt_compression + KHR_mesh_quantization + Specular AA floor, zero gltfpack)
+pnpm cook:asset --cook-mesh raw_prop.glb cooked_prop.glb --lods 1.0,0.5,0.25 --specular-aa --check
 
 # 3. Inspect or cook .ktx2 textures (Basis Universal UASTC+Zstd or ETC1S)
 pnpm cook:asset --inspect-ktx2 path/to/normal.ktx2
@@ -54,7 +54,7 @@ pnpm cook:asset --cook-vat zombie.glb out/zombie --clips idle:loop,walk:loop,att
 # 9. Inspect & verify cooked VAT manifest + KTX2 payloads
 pnpm cook:asset --inspect-vat out/zombie.vat.json
 
-# 10. Pack gerry.scene/1 manifest + deduplicated relative assets into a single-fetch .gscnb container
+# 10. Pack gerry.scene/1 manifest + deduplicated relative assets (including .cube 3D LUTs) into a single-fetch .gscnb container
 pnpm cook:asset --cook-bundle assets/foundry/foundry-breach.gscene.json --out apps/sandbox/public/assets/foundry-breach.gscnb --root assets/foundry --check
 ```
 
@@ -62,8 +62,8 @@ pnpm cook:asset --cook-bundle assets/foundry/foundry-breach.gscene.json --out ap
 
 | Command | Required / Supported Flags | Notes |
 | :--- | :--- | :--- |
-| `--cook-mesh <in.glb> <out.glb>` | `[--lods 1.0,0.5,0.25]` `[--check]` `[--root <dir>]` | Native Wasm `meshoptimizer` quantization + 3-tier LOD index cascades (`extras.gerryLods`), preserving hierarchy & PBR materials |
-| `--cook-bundle <scene.gscene.json> --out <out.gscnb>` | `[--out <out.gscnb>]` `[--check]` `[--root <dir>]` | Also accepts `<scene.gscene.json> <out.gscnb>`; packs `gerry.gscene.bin/1` (32 B header, 16-byte aligned payloads, FNV-1a-64 + per-entry FNV-1a-32) |
+| `--cook-mesh <in.glb> <out.glb>` | `[--lods 1.0,0.5,0.25]` `[--specular-aa]` `[--check]` `[--root <dir>]` | Native Wasm `meshoptimizer` quantization + 3-tier LOD index cascades (`extras.gerryLods`), preserving hierarchy & PBR materials; `--specular-aa` stamps `extras.gerrySpecularAa: true` and clamps normal-mapped PBR `roughnessFactor >= 0.08` |
+| `--cook-bundle <scene.gscene.json> --out <out.gscnb>` | `[--out <out.gscnb>]` `[--check]` `[--root <dir>]` | Also accepts `<scene.gscene.json> <out.gscnb>`; packs `gerry.gscene.bin/1` (32 B header, 16-byte aligned payloads, FNV-1a-64 + per-entry FNV-1a-32) including `.glb`, `.gcol`, `.ktx2`, `.gab`, `.f16z`, and `.cube` LUT assets |
 | `--cook-collision <in.glb\|in.tmj\|in.ldtk> <out.gcol>` | `[--dim 2\|3]` `[--profile desktop\|mobile]` `[--ppm <n>]` `[--ldtk-map <spec>]` `[--materials <path>]` `[--collision-layer <name>]` `[--check]` `[--root <dir>]` | Emits deterministic `.gcol` + `.gcol.json` manifest |
 | `--cook-vat <in.glb> <outDir>/<name>` | `--clips <spec>` `[--fps <n\|clip=n>]` `[--max-verts <n>]` `[--budget desktop\|mobile]` `[--normals oct8\|none]` `[--precision f16\|f32]` `[--supercompression zstd\|none]` `[--root-motion strip-xz\|strip-xyz\|keep]` `[--event <clip:name@phase>]` `[--lod-mesh <lod1.glb>]` `[--emit-rust <path>]` `[--force-loop]` `[--json-only]` `[--check]` `[--root <dir>]` | Generates `.mesh.glb`, `.vat.pos.ktx2`, `.vat.nrm.ktx2`, `.vat.json` (`gerry.vat/1`) |
 | `--inspect-vat <name.vat.json>` | `[--root <dir>]` | Verifies VAT manifest, referenced mesh/KTX2 files, and hashes |
@@ -74,7 +74,7 @@ pnpm cook:asset --cook-bundle assets/foundry/foundry-breach.gscene.json --out ap
 
 ## Scene Manifests (`gerry.scene/1`) & `@gerry-engine/cli` Integration
 
-Full `gerry.scene/1` topology validation (parent DAGs, `.gcol` collision groups, `.vat.json` trees, and audio emitters) and single-fetch `.gscnb` bundling are exposed in standalone projects via `@gerry-engine/cli`:
+Full `gerry.scene/1` topology validation (parent DAGs, `.gcol` collision groups, `.vat.json` trees, Look-Dev `environment`, and audio emitters) and single-fetch `.gscnb` bundling are exposed in standalone projects via `@gerry-engine/cli`:
 
 ```powershell
 # Validate a gerry.scene/1 manifest (and optionally pack .gscnb via --bundle)
@@ -84,7 +84,7 @@ gerry cook scene assets/foundry/foundry-breach.gscene.json --root assets/foundry
 gerry cook bundle assets/foundry/foundry-breach.gscene.json --out apps/sandbox/public/assets/foundry-breach.gscnb --root assets/foundry --check
 
 # Delegate mesh / collision / vat subcommands through `gerry cook`
-gerry cook mesh raw_prop.glb cooked_prop.glb --lods 1.0,0.5,0.25 --check
+gerry cook mesh raw_prop.glb cooked_prop.glb --lods 1.0,0.5,0.25 --specular-aa --check
 ```
 
 ## Workspace Asset Layout (`assets/` & `apps/sandbox/public/assets/`)
@@ -128,3 +128,7 @@ apps/sandbox/public/assets/            # Runtime-served showcase artifacts
   - `COL_PHYS_*`: physics-only trimesh
   - `COL_SENS_*`: sensor volume
 - Optional node custom property `extras.gcol`: `{ "kind": "box|hull|tri", "material": "concrete", "flags": ["phys","acoustic","toggle","start_disabled","smooth","thin"], "group": "door_main", "thickness_mm": 0 }`, or Blender material named `GCOL_<material>` looked up in `assets/collision-materials.json`.
+
+## License
+
+Licensed under `CC-BY-4.0` ([Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/)). See [`LICENSE-CC-BY-4.0`](../../LICENSE-CC-BY-4.0) and [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).

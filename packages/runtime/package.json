@@ -1,14 +1,14 @@
 {
   "name": "@gerry-engine/runtime",
-  "version": "0.4.0",
+  "version": "0.6.1",
   "description": "Gerry Engine isometric Mode A (Dedicated Worker + OffscreenCanvas + SAB) and Mode B (Main-Thread & mobile WebView fallback) runtime host & bootstrapper.",
-  "license": "Apache-2.0 OR MIT",
+  "license": "CC-BY-4.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/ClaudTheToad/gerry-engine.git",
     "directory": "packages/runtime"
   },
-  "homepage": "https://claudthetoad.github.io/gerry-engine/",
+  "homepage": "https://github.com/ClaudTheToad/gerry-engine",
   "bugs": {
     "url": "https://github.com/ClaudTheToad/gerry-engine/issues"
   },
@@ -16,8 +16,7 @@
   "sideEffects": false,
   "files": [
     "dist",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
+    "LICENSE-CC-BY-4.0",
     "THIRD_PARTY_NOTICES.md",
     "README.md"
   ],
@@ -27,7 +26,8 @@
     ".": "./src/index.ts",
     "./flags": "./src/flags.ts",
     "./bootstrap": "./src/bootstrap.ts",
-    "./inspector": "./src/inspector.ts"
+    "./inspector": "./src/inspector.ts",
+    "./look": "./src/look.ts"
   },
   "publishConfig": {
     "access": "public",
@@ -50,6 +50,10 @@
       "./inspector": {
         "types": "./dist/inspector.d.ts",
         "import": "./dist/inspector.js"
+      },
+      "./look": {
+        "types": "./dist/look.d.ts",
+        "import": "./dist/look.js"
       }
     }
   },

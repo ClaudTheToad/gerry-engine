@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Gerry Engine v0.6 Look-Dev Showcase</title>
+  </head>
+  <body>
+    <canvas id="engine-canvas" width="1280" height="720"></canvas>
+    <div id="ui-layer"></div>
+    <aside id="lookdev-hud" aria-label="Look-Dev Controls">
+      <div class="ld-title">Gerry Engine Look-Dev &amp; Procedural PBR &bull; <code>[P]</code> Next Preset &bull; <code>[L]</code> Boost &bull; <code>?inspector=1</code></div>
+      <div id="preset-buttons" class="ld-presets"></div>
+      <div class="ld-sliders">
+        <label>Exposure <input id="exposure-slider" type="range" min="0.5" max="2.0" step="0.02" value="1.06" /></label>
+        <label>Fog Density <input id="fog-slider" type="range" min="0" max="0.04" step="0.001" value="0.012" /></label>
+      </div>
+    </aside>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

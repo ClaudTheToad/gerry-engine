@@ -42,6 +42,8 @@ export interface ParsedCookerArgs {
   jsonOnly?: boolean | undefined;
   lods?: string | undefined;
   out?: string | undefined;
+  json?: boolean | undefined;
+  timing?: boolean | undefined;
 }
 
 export interface Ktx2InspectionResult {
@@ -247,7 +249,7 @@ export function validateSafePathArg(
 ): string;
 export function assertDistinctInOutPaths(inFile: string, outFile: string): void;
 export function inspectKtx2File(filePath: string): Ktx2InspectionResult;
-export function runMeshoptSelfTest(): Promise<MeshoptSelfTestSummary>;
+export function runMeshoptSelfTest(options?: { silent?: boolean }): Promise<MeshoptSelfTestSummary>;
 export function buildToktxArgs(
   inFile: string,
   outFile: string,

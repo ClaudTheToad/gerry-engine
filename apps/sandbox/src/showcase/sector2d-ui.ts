@@ -1,13 +1,14 @@
 import { InputAction } from '@gerry-engine/abi';
 import type { GameHandle } from '@gerry-engine/gameplay';
+import { attachShowcaseWelcomeCard, buildSandboxModeUrl } from './foundry-ui';
 import { SECTOR2D_ACTION_BITS, SECTOR2D_UI_SLOTS } from './sector2d.manifest';
 import {
-  applyAttackTokenBits,
   attachShowcaseV04Controls,
   computeTokenCycleSteps,
   createShowcaseAudioCueController,
   observePauseScrim,
   pulseInputAction,
+  sendAttackTokensRpc,
   stepCycledInputAction,
 } from './showcase-controls';
 
@@ -28,6 +29,7 @@ export function attachSector2dUi(
   const panel = doc.createElement('section');
   panel.id = 'ge-sector2d-hud';
   panel.className = 'ge-foundry-panel';
+  panel.setAttribute('aria-label', 'Sector 2D Showcase Controls');
   panel.setAttribute('data-paused', 'false');
   panel.setAttribute('data-inspector-open', 'false');
   panel.setAttribute('data-backend', handle.backend);
@@ -137,7 +139,7 @@ export function attachSector2dUi(
       },
       onAttackTokensChange: (targetTokens) => {
         audioCue.unlockAudio();
-        applyAttackTokenBits(handle, SECTOR2D_ACTION_BITS, targetTokens, 80, INPUT_SOURCE_HUD_UI);
+        sendAttackTokensRpc(handle, targetTokens);
       },
       onCycleTokens: (targetTokens) => {
         audioCue.unlockAudio();
@@ -216,6 +218,37 @@ export function attachSector2dUi(
   laserTouchBtn?.addEventListener('pointerdown', onTouchLaser);
 
   const stopPauseObserver = observePauseScrim(uiMount, panel);
+
+  const hudParam = new URLSearchParams(winSearch()).get('hud');
+  const hideDomHud = hudParam === '0' || hudParam === 'false';
+  if (hideDomHud) {
+    panel.classList.add('ge-foundry-panel--hud-hidden');
+    panel.setAttribute('data-hud-hidden', 'true');
+  }
+
+  const welcomeCard = attachShowcaseWelcomeCard({
+    uiMount,
+    mode: '2d',
+    backend: handle.backend,
+    hostMode: handle.hostMode,
+    initialTour: false,
+    mobilePreset,
+    coarsePointer,
+    hideDomHud,
+    onSwitch3dTour: () => {},
+    onSwitch3dFps: () => {},
+    onOpenInspector: (tab) => {
+      audioCue.unlockAudio();
+      if (handle.inspector && !handle.inspector.isDisposed) {
+        v04Controls.setDrawerOpen(true, tab);
+        return;
+      }
+      const href = doc.defaultView?.location?.href;
+      if (href) {
+        doc.defaultView?.location.assign(buildSandboxModeUrl(href, { inspector: true }));
+      }
+    },
+  });
 
   let disposed = false;
   let lastSummaryKey = '';
@@ -319,6 +352,7 @@ export function attachSector2dUi(
       hazardTouchBtn?.removeEventListener('pointerdown', onTouchHazard);
       laserTouchBtn?.removeEventListener('pointerdown', onTouchLaser);
       stopPauseObserver();
+      welcomeCard.dispose();
       v04Controls.dispose();
       audioCue.dispose();
       panel.remove();

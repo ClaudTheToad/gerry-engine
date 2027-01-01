@@ -4,7 +4,7 @@
  *
  * Updates and verifies lockstep versions across:
  *   - `Cargo.toml` (`[workspace.package].version` + workspace crate pins in `[workspace.dependencies]`)
- *   - All workspace `package.json` manifests (`package.json`, `packages/<pkg>/package.json`, `apps/<app>/package.json`)
+ *   - All workspace `package.json` manifests (`package.json`, `packages/<pkg>/package.json`, `apps/<app>/package.json`, `examples/<ex>/package.json`) and `plugins/gerry-engine/plugin.json`
  *   - `CHANGELOG.md` release section heading (`## [<version>] ...`)
  *
  * Usage:
@@ -126,7 +126,7 @@ export function collectPackageManifests(repoRoot) {
   if (existsSync(rootPkg)) {
     manifests.push({ relPath: 'package.json', absPath: rootPkg });
   }
-  for (const parent of ['packages', 'apps']) {
+  for (const parent of ['packages', 'apps', 'examples']) {
     const parentAbs = resolve(repoRoot, parent);
     if (!existsSync(parentAbs)) continue;
     for (const entry of readdirSync(parentAbs, { withFileTypes: true })) {
@@ -139,6 +139,13 @@ export function collectPackageManifests(repoRoot) {
         });
       }
     }
+  }
+  const pluginJsonAbs = resolve(repoRoot, 'plugins/gerry-engine/plugin.json');
+  if (existsSync(pluginJsonAbs)) {
+    manifests.push({
+      relPath: 'plugins/gerry-engine/plugin.json',
+      absPath: pluginJsonAbs,
+    });
   }
   return manifests.sort((a, b) => a.relPath.localeCompare(b.relPath));
 }

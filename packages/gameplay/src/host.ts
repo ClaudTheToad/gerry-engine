@@ -9,17 +9,27 @@ import {
   GcolStatus,
   GameEventKind,
 } from '@gerry-engine/abi';
+import {
+  GAMEPAD_BUTTON_NAME_TO_INDEX,
+  MOUSE_BUTTON_NAME_TO_INDEX,
+} from '@gerry-engine/platform-input';
+import type {
+  LookDevConfig,
+  LookDevPatch,
+  LookPresetName,
+} from '@gerry-engine/renderer-webgpu/look';
 import type {
   AiQualityTierName,
-  EngineGameHost,
   EngineGameHostContext,
   SimWasmExports,
+  WorkerManifestActionMeta,
+  WorkerManifestMeta,
 } from '@gerry-engine/runtime';
 import {
   type DisposableHandle,
-  registerManifestAssets,
+  pickSurfaceAndFxMaterialFields,
   uploadManifestSounds,
-} from './assets';
+} from './asset-utils';
 import { GameplayAi } from './ai';
 import { GameplayAudio } from './audio';
 import { GameplayCamera } from './camera';
@@ -30,10 +40,17 @@ import {
   mergeStaticBoxesIntoGcol,
   writeWorldConfigAndTables,
 } from './commands';
+import {
+  createDiagnosticState,
+  type DiagnosticState,
+  type GerryDiagnostic,
+  type StrictMode,
+} from './diagnostics';
 import { GameplayInput } from './input';
 import { resolveManifestTables } from './manifest';
 import { GameplayScene } from './scene';
 import type {
+  ActionId,
   AnimMarkerEvent,
   AnimMarkerListener,
   BehaviorFactory,
@@ -41,12 +58,14 @@ import type {
   GameContext,
   GameDefinition,
   GameManifest,
+  GameplayEngineHost,
   GerrySceneV1,
   ShapeId,
   ShapeSpec,
   SoundId,
 } from './types';
 import { GameplayUi, type UiEventEmitter } from './ui';
+import { GameplayVfx } from './vfx';
 import { WasmMemoryViews } from './views';
 import { GameplayWorld } from './world';
 
@@ -195,6 +214,8 @@ function registerSimpleCohortMaterials(
   if (!reg || typeof reg.registerCohortMaterial !== 'function') return;
   for (let i = 0; i < shapeList.length; i++) {
     const { id, spec } = shapeList[i]!;
+    const matId = spec.materialId ?? id;
+    const meshOrBucketId = spec.meshId ?? spec.cohortBucket ?? id;
     if (
       spec.material &&
       !spec.mesh &&
@@ -202,16 +223,26 @@ function registerSimpleCohortMaterials(
       !spec.material.normalMapUrl &&
       !spec.material.ormMapUrl
     ) {
-      reg.registerCohortMaterial(id, {
-        name: `GameShape_${id}`,
-        color: typeof spec.material.color === 'number' ? spec.material.color : 0x94a3b8,
-        roughness: spec.material.roughness ?? 0.45,
-        metalness: spec.material.metalness ?? 0.25,
+      reg.registerCohortMaterial(matId, {
+        name: `GameShape_${matId}`,
+        color:
+          typeof spec.material.color === 'number'
+            ? spec.material.color
+            : spec.material.materialPreset
+              ? undefined
+              : 0x94a3b8,
+        roughness:
+          spec.material.roughness ??
+          (spec.material.materialPreset ? undefined : 0.45),
+        metalness:
+          spec.material.metalness ??
+          (spec.material.materialPreset ? undefined : 0.25),
         emissive:
           typeof spec.material.emissive === 'number'
             ? spec.material.emissive
             : undefined,
         emissiveIntensity: spec.material.emissiveIntensity,
+        ...pickSurfaceAndFxMaterialFields(spec.material),
         unlit: spec.material.unlit,
         castShadow: spec.material.castShadow,
         receiveShadow: spec.material.receiveShadow,
@@ -220,7 +251,10 @@ function registerSimpleCohortMaterials(
           : {}),
       });
     } else if (spec.kind === 'light' && !spec.mesh) {
-      reg.registerCohortShadowPolicy?.(id, { castShadow: false, receiveShadow: false });
+      reg.registerCohortShadowPolicy?.(meshOrBucketId, {
+        castShadow: false,
+        receiveShadow: false,
+      });
     }
   }
 }
@@ -233,15 +267,17 @@ function requiresAsyncAssetInit<M extends GameManifest>(
   if (manifest.sounds && Object.keys(manifest.sounds).length > 0 && ctx.uploadSounds) {
     return true;
   }
-  for (let i = 0; i < shapeList.length; i++) {
-    const s = shapeList[i]!.spec;
-    if (
-      s.mesh ||
-      s.material?.albedoMapUrl ||
-      s.material?.normalMapUrl ||
-      s.material?.ormMapUrl
-    ) {
-      return true;
+  if (!ctx.headless && ctx.renderer !== null) {
+    for (let i = 0; i < shapeList.length; i++) {
+      const s = shapeList[i]!.spec;
+      if (
+        s.mesh ||
+        s.material?.albedoMapUrl ||
+        s.material?.normalMapUrl ||
+        s.material?.ormMapUrl
+      ) {
+        return true;
+      }
     }
   }
   if (
@@ -268,6 +304,24 @@ export interface CreateGameplayHostOptions {
   readonly onUiEvent?: UiEventEmitter;
   readonly onAnimMarker?: AnimMarkerListener;
   readonly onBudgetExceeded?: (ms: number, budgetMs: number) => void;
+  readonly strict?: StrictMode;
+  readonly onDiagnostic?: (diag: GerryDiagnostic) => void;
+}
+
+export interface GameplayHostBundle<M extends GameManifest = GameManifest> {
+  readonly host: GameplayEngineHost;
+  readonly gameContext: GameContext<M>;
+  readonly world: GameplayWorld;
+  readonly ai: GameplayAi;
+  readonly audio: GameplayAudio;
+  readonly scene: GameplayScene;
+  readonly views: WasmMemoryViews;
+  readonly encoder: GameCommandRingEncoder;
+  readonly uiSlots: Readonly<Record<string, number>>;
+  readonly actionIds: Readonly<Record<string, ActionId>>;
+  readonly soundIds: Readonly<Record<string, SoundId>>;
+  readonly scheduler: GameplayScheduler;
+  readonly getDiagnostics?: () => readonly GerryDiagnostic[];
 }
 
 /**
@@ -277,23 +331,36 @@ export interface CreateGameplayHostOptions {
 export function createGameplayHost<M extends GameManifest>(
   game: GameDefinition<M>,
   opts?: CreateGameplayHostOptions,
-): EngineGameHost {
+): GameplayEngineHost {
+  return createGameplayHostWithInternals(game, opts).host;
+}
+
+export function createGameplayHostWithInternals<M extends GameManifest>(
+  game: GameDefinition<M>,
+  opts?: CreateGameplayHostOptions,
+): GameplayHostBundle<M> {
   const views = new WasmMemoryViews();
   const encoder = new GameCommandRingEncoder();
   const resolved = resolveManifestTables(game.manifest);
   const bodyCap = game.manifest.world?.bodyCapacity ?? 512;
 
+  const diagState: DiagnosticState = createDiagnosticState(opts?.strict, opts?.onDiagnostic);
+  encoder.setDiagnosticState(diagState);
+
   const world = new GameplayWorld(encoder, views, bodyCap);
+  world.setDiagnosticState(diagState);
   world.registerShapeSpecs(resolved.shapeList);
   const shapeSpecsMap = new Map<number, ShapeSpec>();
   for (let i = 0; i < resolved.shapeList.length; i++) {
     shapeSpecsMap.set((resolved.shapeList[i]!.id as number) >>> 0, resolved.shapeList[i]!.spec);
   }
-  const audio = new GameplayAudio(encoder, null);
+  const audio = new GameplayAudio(encoder, null, 48_000, diagState);
   const input = new GameplayInput(views, 0);
   const camera = new GameplayCamera(encoder, views);
   const ui = new GameplayUi<M>(views, resolved.uiSlots, opts?.onUiEvent);
   const ai = new GameplayAi(encoder, views);
+  ai.setDiagnosticState(diagState);
+  ai.setAgentNavMetaCallback((entity, hasNavAi) => world.setEntityAiNav(entity, hasNavAi));
   ai.setTiledNavEnabled(Boolean(game.manifest.world?.tiledNav));
   const disposables: DisposableHandle[] = [];
   const scene = new GameplayScene({
@@ -306,7 +373,99 @@ export function createGameplayHost<M extends GameManifest>(
     shapeSpecs: shapeSpecsMap,
     soundIds: resolved.soundIds as Record<string, SoundId>,
     disposables,
+    diagState,
   });
+  const vfx = new GameplayVfx();
+
+  const commandHandlers = new Map<string, (payload: unknown) => unknown | Promise<unknown>>();
+  const queuedCmdNames: string[] = [];
+  const queuedCmdPayloads: unknown[] = [];
+  let queuedCmdCount = 0;
+
+  const drainQueuedCommands = (): void => {
+    if (queuedCmdCount === 0) return;
+    const count = queuedCmdCount;
+    queuedCmdCount = 0;
+    for (let i = 0; i < count; i++) {
+      const name = queuedCmdNames[i]!;
+      const payload = queuedCmdPayloads[i];
+      queuedCmdNames[i] = '';
+      queuedCmdPayloads[i] = undefined;
+      const handler = commandHandlers.get(name);
+      if (handler) {
+        try {
+          const out = handler(payload);
+          if (out && typeof (out as PromiseLike<unknown>).then === 'function') {
+            void Promise.resolve(out).catch(() => {});
+          }
+        } catch {
+          // Swallow isolated async/fire-and-forget command handler throws or route cleanly
+        }
+      }
+    }
+  };
+
+  const buildManifestMeta = (): WorkerManifestMeta | undefined => {
+    const actionsMeta: Record<string, WorkerManifestActionMeta> = {};
+    let hasActions = false;
+    if (game.manifest.actions) {
+      hasActions = true;
+      for (const [name, spec] of Object.entries(game.manifest.actions)) {
+        if (!spec) continue;
+        const keys = Array.isArray(spec.keys)
+          ? spec.keys.filter((k): k is string => typeof k === 'string')
+          : undefined;
+        const mouseNums: number[] = [];
+        if (spec.mouse !== undefined) {
+          const list = Array.isArray(spec.mouse) ? spec.mouse : [spec.mouse];
+          for (const m of list) {
+            if (typeof m === 'number' && Number.isFinite(m)) {
+              mouseNums.push(m | 0);
+            } else if (typeof m === 'string' && m in MOUSE_BUTTON_NAME_TO_INDEX) {
+              mouseNums.push(
+                MOUSE_BUTTON_NAME_TO_INDEX[m as keyof typeof MOUSE_BUTTON_NAME_TO_INDEX],
+              );
+            }
+          }
+        }
+        const padNums: number[] = [];
+        if (spec.pad !== undefined) {
+          const list = Array.isArray(spec.pad) ? spec.pad : [spec.pad];
+          for (const p of list) {
+            if (typeof p === 'number' && Number.isFinite(p)) {
+              padNums.push(p | 0);
+            } else if (typeof p === 'string' && p in GAMEPAD_BUTTON_NAME_TO_INDEX) {
+              padNums.push(
+                GAMEPAD_BUTTON_NAME_TO_INDEX[p as keyof typeof GAMEPAD_BUTTON_NAME_TO_INDEX],
+              );
+            }
+          }
+        }
+        actionsMeta[name] = {
+          ...(keys && keys.length > 0 ? { keys } : {}),
+          ...(mouseNums.length > 0 ? { mouse: mouseNums } : {}),
+          ...(padNums.length > 0 ? { pad: padNums } : {}),
+        };
+      }
+    }
+    const w = game.manifest.world;
+    const explicitDim = w?.dim ?? (w?.preset2d ? 2 : undefined);
+    const hasWorldMeta =
+      explicitDim !== undefined || w?.seed !== undefined || w?.quality !== undefined;
+    if (!hasActions && !hasWorldMeta) return undefined;
+    return {
+      ...(hasActions ? { actions: actionsMeta } : {}),
+      ...(hasWorldMeta
+        ? {
+            world: {
+              ...(explicitDim !== undefined ? { dim: explicitDim } : {}),
+              ...(w?.seed !== undefined ? { seed: w.seed } : {}),
+              ...(w?.quality !== undefined ? { quality: w.quality } : {}),
+            },
+          }
+        : {}),
+    };
+  };
 
   const runtimeConfig: {
     hostMode: 'worker-sab' | 'main-fallback';
@@ -318,7 +477,7 @@ export function createGameplayHost<M extends GameManifest>(
     tour: boolean;
   } = {
     hostMode: 'main-fallback',
-    dim: 3,
+    dim: game.manifest.world?.dim ?? (game.manifest.world?.preset2d ? 2 : 3),
     quality: 'competitive-120hz',
     aiQuality: game.manifest.world?.quality ?? 'auto',
     mobilePreset: false,
@@ -399,6 +558,17 @@ export function createGameplayHost<M extends GameManifest>(
     ui,
     ai,
     scene,
+    vfx,
+    commands: {
+      on(name: string, handler: (payload: any) => any): () => void {
+        commandHandlers.set(name, handler as (payload: unknown) => unknown | Promise<unknown>);
+        return () => {
+          if (commandHandlers.get(name) === handler) {
+            commandHandlers.delete(name);
+          }
+        };
+      },
+    },
     sounds: resolved.soundIds as GameContext<M>['sounds'],
     actions: resolved.actionIds as GameContext<M>['actions'],
     shapes: resolved.shapeIds as GameContext<M>['shapes'],
@@ -549,9 +719,43 @@ export function createGameplayHost<M extends GameManifest>(
       encoder.beginFrame(frameEpoch, dtSeconds);
     }
     world.setCurrentTickIndex(0);
+    drainQueuedCommands();
   };
 
-  return {
+  const host: GameplayEngineHost = {
+    getManifestMeta(): WorkerManifestMeta | undefined {
+      return buildManifestMeta();
+    },
+
+    setLook(patch: LookDevPatch | LookPresetName): LookDevConfig {
+      const patchObj: LookDevPatch = typeof patch === 'string' ? { preset: patch } : patch;
+      scene.setLook(patchObj);
+      return scene.getLook();
+    },
+
+    applyLookPreset(preset: LookPresetName): LookDevConfig {
+      scene.applyLookPreset(preset);
+      return scene.getLook();
+    },
+
+    getLook(): LookDevConfig {
+      return scene.getLook();
+    },
+
+    enqueueCommand(name: string, payload?: unknown): void {
+      queuedCmdNames[queuedCmdCount] = name;
+      queuedCmdPayloads[queuedCmdCount] = payload;
+      queuedCmdCount += 1;
+    },
+
+    handleRpc(name: string, payload?: unknown): unknown | Promise<unknown> {
+      const handler = commandHandlers.get(name);
+      if (!handler) {
+        throw new Error(`No command handler registered for "${name}"`);
+      }
+      return handler(payload);
+    },
+
     onBeforeInit(ctx: EngineGameHostContext): void | Promise<void> {
       boundSim = ctx.sim;
       views.refresh(ctx.sim.memory);
@@ -559,6 +763,7 @@ export function createGameplayHost<M extends GameManifest>(
       world.bindContext(ctx);
       ai.bindContext(ctx);
       scene.bindContext(ctx);
+      vfx.bindContext(ctx);
       audio.bindTransport(ctx.audioTransport);
       if (ctx.audioSampleRateHz !== undefined) {
         audio.setSampleRateHz(ctx.audioSampleRateHz);
@@ -583,13 +788,40 @@ export function createGameplayHost<M extends GameManifest>(
       world.setSetupPhase(true);
       if (!setupCompleted) {
         setupCompleted = true;
-        const setupResult = game.setup(gameContext);
+        world.setGameSetupPhase(true);
+        ai.setGameSetupPhase(true);
+        audio.setGameSetupPhase(true);
+        let setupResult: void | Promise<void>;
+        try {
+          setupResult = game.setup(gameContext);
+        } catch (err) {
+          world.setGameSetupPhase(false);
+          ai.setGameSetupPhase(false);
+          audio.setGameSetupPhase(false);
+          throw err;
+        }
         if (
           setupResult &&
           typeof (setupResult as PromiseLike<void>).then === 'function'
         ) {
-          return (setupResult as Promise<void>).then(() => finalizeBeforeInit(ctx));
+          return (setupResult as Promise<void>).then(
+            () => {
+              world.setGameSetupPhase(false);
+              ai.setGameSetupPhase(false);
+              audio.setGameSetupPhase(false);
+              finalizeBeforeInit(ctx);
+            },
+            (err) => {
+              world.setGameSetupPhase(false);
+              ai.setGameSetupPhase(false);
+              audio.setGameSetupPhase(false);
+              throw err;
+            },
+          );
         }
+        world.setGameSetupPhase(false);
+        ai.setGameSetupPhase(false);
+        audio.setGameSetupPhase(false);
       }
       finalizeBeforeInit(ctx);
     },
@@ -600,6 +832,7 @@ export function createGameplayHost<M extends GameManifest>(
       world.bindContext(ctx);
       ai.bindContext(ctx);
       scene.bindContext(ctx);
+      vfx.bindContext(ctx);
       if (ctx.audioSampleRateHz !== undefined) {
         audio.setSampleRateHz(ctx.audioSampleRateHz);
       }
@@ -617,6 +850,7 @@ export function createGameplayHost<M extends GameManifest>(
           ai.syncTiledIfPending();
           preserveStartupCmds = encoder.hasPendingCommands();
           world.syncStats();
+          vfx.flush(ctx, world, true);
         } finally {
           world.setInitPhase(false);
         }
@@ -626,13 +860,16 @@ export function createGameplayHost<M extends GameManifest>(
       return (async () => {
         try {
           const activeBundle = scene.getBundleResolver();
-          await registerManifestAssets(
-            ctx,
-            resolved.shapeList,
-            ctx.sceneUrl,
-            disposables,
-            activeBundle,
-          );
+          if (!ctx.headless && ctx.renderer !== null) {
+            const { registerManifestAssets } = await import('./assets');
+            await registerManifestAssets(
+              ctx,
+              resolved.shapeList,
+              ctx.sceneUrl,
+              disposables,
+              activeBundle,
+            );
+          }
           await uploadManifestSounds(
             ctx,
             game.manifest,
@@ -664,6 +901,7 @@ export function createGameplayHost<M extends GameManifest>(
           ai.syncTiledIfPending();
           preserveStartupCmds = encoder.hasPendingCommands();
           world.syncStats();
+          vfx.flush(ctx, world, true);
         } finally {
           world.setInitPhase(false);
         }
@@ -694,6 +932,7 @@ export function createGameplayHost<M extends GameManifest>(
       time.gameplayMs = scheduler.lastGameplayMs;
       camera.syncFromRenderHeader();
       world.syncStats();
+      vfx.flush(ctx, world);
     },
 
     beforeStep(dtSeconds: number, ctx: EngineGameHostContext): void {
@@ -712,6 +951,7 @@ export function createGameplayHost<M extends GameManifest>(
       flushEvents(ctx.sim);
       camera.syncFromRenderHeader();
       world.syncStats();
+      vfx.flush(ctx, world);
     },
 
     readUiState(_ctx: EngineGameHostContext, outSlots: Float32Array): boolean {
@@ -721,6 +961,7 @@ export function createGameplayHost<M extends GameManifest>(
 
     dispose(): void {
       scheduler.stopAll();
+      vfx.dispose();
       world.setInitPhase(false);
       world.bindContext(null);
       ai.bindContext(null);
@@ -739,5 +980,20 @@ export function createGameplayHost<M extends GameManifest>(
         boundSim = null;
       }
     },
+  };
+
+  return {
+    host,
+    gameContext,
+    world,
+    ai,
+    audio,
+    scene,
+    views,
+    encoder,
+    uiSlots: resolved.uiSlots,
+    actionIds: resolved.actionIds,
+    soundIds: resolved.soundIds,
+    scheduler,
   };
 }

@@ -83,3 +83,7 @@ Measurements below were collected on the bundled Wasm artifact (`gerry_audio_dsp
 
 - Node `worker_threads` executes V8 Liftoff/TurboFan Wasm compilation cleanly without browser UI jitter, whereas real browser `AudioWorkletGlobalScope` latency depends on OS audio thread scheduling, timer resolution (`performance.now()` coarsening to 1 ms in some non-isolated browsers — guarded explicitly by `EngineAudioWorkletKernel`'s coarse-timer rolling window), and WebKit/Chromium IPC wakeups.
 - When `OfflineAudioContext` is not exposed in headless Node, the offline check runs a contiguous offline render loop over `EngineAudioWorkletKernel` across `240,000` samples and explicitly labels itself as *Node Offline Quantum Render*; run in Chromium/Firefox Playwright for hardware WebAudio device pacing verification.
+
+## License
+
+Licensed under `CC-BY-4.0` ([Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/)). See [`LICENSE-CC-BY-4.0`](../../LICENSE-CC-BY-4.0) and [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).

@@ -46,6 +46,12 @@ export interface EngineVitePluginOptions {
   readonly namePrefix?: string;
   readonly projectRoot?: string;
   readonly expectedWasmFiles?: readonly string[];
+  readonly validateSceneOnHmr?: boolean;
+  readonly logger?: {
+    info?(msg: string): void;
+    warn?(msg: string): void;
+    error?(msg: string): void;
+  };
   readonly env?: Record<string, string | undefined>;
   readonly ensureWasm?: (options: Record<string, unknown>) => Promise<{ readonly wasmDir: string }>;
 }

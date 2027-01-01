@@ -5,6 +5,63 @@ All notable changes to **Gerry Engine** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-31
+
+### Added
+- **Volumetric Godrays, Macklin Local Lighting, RCAS, SH9 Probes & IGN LOD Fade (`@gerry-engine/renderer-webgpu`, `apps/sandbox`)**:
+  - Added `EngineGodraysNode` (`tsl-godrays.ts`, `0.25x` resolution `raymarch` 16-step CSM-shadowed and `radial` 12-step shafts) and `MacklinLocalVolumetricNode` (`<= 4` nearest local lights).
+  - Added `EngineRcasNode` (`tsl-rcas.ts`, 5-tap FidelityFX RCAS sharpening with `RCAS_MAX_SHARPEN = 1.0`), `Sh9ProbeVolumeSet` (`tsl-sh9-probes.ts`, `<= 8` Sloan SH9 UBO irradiance probes with `0` extra samplers on desktop WebGPU), `applyIgnLodCrossFadeNode` (`tsl-lod-fade.ts`, Jimenez IGN LOD screen-door cross-fade), `.cube` 3D LUT parsing & `.gscnb` bundle embedding (`lut-cube-loader.ts`), and the 4th `Look-Dev` tab in the Live Inspector alongside Look-Dev & VFX E2E coverage (`lookdev.spec.ts`, `vfx.spec.ts`).
+- **Unified `gerry-engine` Rust Facade Crate (`crates/gerry-engine`)**:
+  - Added `crates/gerry-engine` (`0.6.1`, `CC-BY-4.0`) exposing structured `abi` (`gerry_abi`), `sim` (`gerry_sim`), `audio` (`gerry_audio_dsp` without `c-abi` so zero `#[panic_handler]` or `#[no_mangle]` collisions occur), non-`wasm32` `AudioDsp`, `EngineFeatureFlags`, `active_features()`, `VERSION`, `LICENSE`, and `prelude`, supporting `#![no_std]` builds when `sim` is disabled.
+- **Offline SDK Bundle Tooling & Refreshed Studio Showcase (`scripts/build-engine-bundle.mjs`, `scripts/sdk-bootstrap/`, `apps/sandbox`)**:
+  - Added offline self-contained SDK bundle packaging (`pnpm build:bundle`) and `gerry doctor --bundle` improvements without breaking Mode A size/no-Three invariants.
+  - Refreshed `apps/sandbox` launch UX (`v0.6.1` `#ge-boot-curtain` launch card + zero-reflow `#ge-welcome-card` quick actions for Tour 3D, Free FPS, Sector 2D, Look-Dev, VFX Demo, Inspector, and Mobile Mode while preserving strict CSP and `0` active-gameplay DOM reflows).
+
+### Changed
+- **License Migration (`CC-BY-4.0`) & Lockstep `0.6.1` Release Alignment**:
+  - Replaced `LICENSE-MIT` and `LICENSE-APACHE` across root, all `packages/*`, and `packages/create-gerry-game/template` with [`LICENSE-CC-BY-4.0`](./LICENSE-CC-BY-4.0), updated [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md), bumped workspace crates, npm packages, CLI, MCP, plugin, examples, and release manifests to `0.6.1`, added `.crate` archive packaging and `gerry-engine` crates.io publish ordering in `release.yml` / `publish.yml`, and refreshed `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `llms.txt`, `docs/*.md`, and all crate/package/example/plugin READMEs.
+
+### Fixed
+- Hardened cross-platform CLI/cooker/test parity across Linux, macOS, and Windows (POSIX diagnostic path resolution for uncreated paths, stdout flush before CLI exit, `--scene` separator normalization in `bench-sim-wasm.mjs`, macOS `realpathSync` symlink resolution in `plugin-hooks.test.ts`, and `packages/cli/cooker` SHA-256 sync).
+
+## [0.6.0] - 2026-12-31
+
+### Added
+- **Unified Look-Dev, Procedural Atmosphere & Post Grading (`@gerry-engine/renderer-webgpu`, `@gerry-engine/runtime/look`, `@gerry-engine/gameplay`, `@gerry-engine/mcp`)**:
+  - Added canonical `LookPresetName` (`LOOK_PRESET_NAMES`: `foundry-breach`, `golden-hour`, `alpine-daylight`, `overcast-noir`, `neon-cyber`, `studio-clean`), `LOOK_DEV_PRESETS`, `resolveLookDev()`, `clampSunElevationDeg()` (`[-5, 85]` deg zenith-safe clamp), `normalizeLookColorHex()`, `serializeLookDevToGSceneEnvironment()`, and zero-Three/zero-DOM subpath exports `@gerry-engine/renderer-webgpu/look` and `@gerry-engine/runtime/look`.
+  - Added `tsl-atmosphere.ts` (`SkyAtmosphereController` with PMREM sky IBL baking + `createBranchlessAtmosphereFog` supporting `none | linear | exp2 | height` with directional inscattering), extended `EnginePostPipeline` (`agx | aces | neutral` tone mapping, `whiteBalance`, `smoothWidth` Bloom, Lift/Gamma/Gain + 3D LUT `grade`, live GTAO uniform updates), and wired `EngineRenderer.applyLookDev()` / `applyLookDevAsync()` (zero shader recompiles or PMREM re-bakes on non-sky live updates).
+  - Added `g.scene.setLook()`, `g.scene.applyLookPreset()`, and `g.scene.getLook()`, `GameHandle` & `HeadlessGameSession` Look-Dev methods, Worker `SET_LOOK` / `INSPECTOR_SET_LOOK` / `INSPECTOR_APPLY_LOOK_PRESET` IPC, v0.6 `gerry-scene.v1.schema.json` environment properties, and `@gerry-engine/mcp` `gerry_live_control` (`set_look`, `apply_preset`) + `gerry_live_inspect` `look` telemetry & App UI readout.
+- **Zero-Sampler Surface Quality & Specular AA (`@gerry-engine/renderer-webgpu`, `tools/asset-cooker`, `@gerry-engine/cli`)**:
+  - Added `tsl-surface-quality.ts`: Kaplanyan/Vlachos screen-space geometric Specular AA (`applyGeometricSpecularAA`, `0` samplers across WebGPU, WebGL 2, and mobile), Desktop-WebGPU-gated Mikkelsen 3-tap simplex hex anti-tiling (`sampleHexTiledTexture`, `sampleHexTiledNormalTexture`, falling back cleanly on WebGL 2 and `mobile-balanced`), and zero-extra-SSBO VAT per-instance `variation` / `fx` shading (`applyAnimVariationAndFxToMaterial`).
+  - Added `9` deterministic zero-fetch `PROCEDURAL_MATERIAL_PRESETS` (`concrete`, `wet-asphalt`, `brushed-metal`, `industrial-grate`, `painted-steel`, `matte-ceramic`, `terracotta`, `anodized-metal`, `weathered-concrete`) via `materialPreset`, `antiTiling`, and `specularAa` on `ShapeMaterialSpec`, `SceneStaticChunkSpec` / `materialOverrides`, and `SceneVatArchetypeSpec`.
+  - Added `--specular-aa` to `gerry cook mesh` / `tools/asset-cooker` (`--cook-mesh --specular-aa`) stamping `extras.gerrySpecularAa: true` and enforcing a `0.08` minimum `roughnessFactor` floor on normal-mapped PBR materials with verified `packages/cli/cooker` SHA-256 parity.
+- **Unified SOTA Post-Processing (`@gerry-engine/renderer-webgpu`)**:
+  - Added `EngineSmaaNode` (`tsl-smaa-worker.ts`, pure-TS SearchTex/AreaTex edge anti-aliasing), `WebGlSsaoNode` (8-sample `vogelDiskSample` + 4-tap depth-aware upsample for WebGL 2), `ContactShadowsNode` (6-step screen-space contact shadows), `DualKawaseBloomNode` (13-tap Karis-weighted bloom), and `DepthAwareAoBlurNode` (`R8` ping-pong bilateral blur + directional sky bent factor).
+- **Hybrid GPU/CPU VFX & Ribbons (`@gerry-engine/gameplay`, `@gerry-engine/renderer-webgpu`)**:
+  - Added zero-Three simulation-thread `g.vfx` facade (`burst`, `spawnEmitter`, `setEmitterPosition`, `stopEmitter`, `attachTrail`, `spawnTrail`, `pushTrailPoint`, `detachTrail`, `clear`, presets `spark | smoke | flame | shockwave | muzzle | debris`) and `VfxSystem` (`VfxParticlesGpu` WebGPU compute `vec4` SoA + indirect instancing up to `16,384` particles, `VfxParticlesCpu` `2,048`-particle SoA fallback, and `VfxRibbons` up to `64` trails × `32` points with camera-aligned strips and soft depth fade).
+- **Starter Template & Look-Dev Showcase (`create-gerry-game`, `examples/lookdev-showcase/`)**:
+  - Upgraded `create-gerry-game` 3D starter (`golden-hour` Look-Dev, procedural PBR shapes, and `assets/level.gscene.json`, keeping Mode A eager entry `< 10 KB`) and 2D starter (`studio-clean`).
+  - Added standalone [`examples/lookdev-showcase/`](./examples/lookdev-showcase/) (`src/game.ts` under 30 lines, all 6 `LOOK_PRESET_NAMES`, procedural PBR props, and live `setLook()`).
+
+## [0.5.0] - 2026-12-30
+
+### Added
+- `@gerry-engine/mcp` (`gerry-mcp`) MCP server with 12 model tools (`<= 16 KiB` total schema footprint) + 3 Antigravity App UI tools, `gerry://` schema/recipe/error resources, stdio and HTTP session transports, atomic PID lockfiles, process-tree reaper, compositor/visual/audio proof tools, and interactive HTML inspector UI.
+- Portable multi-harness plugin under `plugins/gerry-engine/` supporting Antigravity, Claude Code, Claude Desktop, Cursor, VS Code, and Codex with bundled `gerry-mcp.bundle.mjs`, staged CLI schemas/cooker/`release-manifest.json`/agent docs + pure-JS `meshoptimizer`, lifecycle safety hooks, and `gerry-verifier` agent.
+- `@gerry-engine/gameplay/headless` runtime (`createHeadlessGame`), `SpatialOracle`, deterministic `gerry.trace/1` replay verification, typed Mode A Worker RPC (`cmd()`, `g.commands.on()`, `game.send()`, `game.call()`), and `EngineInspectorController.executeInspectQuery()`.
+- New CLI commands and JSON workflows (`gerry inspect`, `gerry sim` with Node `registerHooks` TypeScript loader, `gerry scene patch`, `gerry doc`, `GE_E001..GE_E012` diagnostics, and `pnpm preflight` / `scripts/preflight.mjs`).
+- Agent context & evaluation suite (`llms.txt`, `docs/agent/`, `pnpm gen:agent-context`, `scripts/build-plugin.mjs`, and T1–T10 eval harness).
+
+### Changed
+- Version bump to `0.5.0` across workspace crates (`Cargo.toml`, `Cargo.lock`) and npm packages (`package.json`, `packages/*`, `apps/*`, `plugins/gerry-engine/plugin.json`).
+- Updated `docs/DEPLOYMENT.md`, `CONTRIBUTING.md`, `scripts/configure-repo.mjs`, and `.github/workflows/ci.yml` (`build-plugin.mjs --check --json`).
+
+### Removed
+- Removed `.github/workflows/pages.yml` and retired the automated GitHub Pages showcase demo deployment ahead of linking a standalone game directly.
+
+### Fixed
+- Completed Gameplay Worker RPC parity (`SET_CAMERA_PROJECTION`, `FLUSH_GPU_WORK`, `SET_VISUAL_DEBUG_MODE`, `SOUNDS_UPLOADED`, `visualProofMode` `INIT`, `requestId` errors), Vite 8 + transitive Playwright resolution, standalone `packages/cli/cooker` lazy `meshoptimizer` loading, cross-OS LF-normalized plugin build hashes, and strict `xtask` worktree root / `.gscnb` auto-dim detection.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
@@ -147,6 +204,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Renderer, Runtime, Input, UI & Tooling**: Replaced Three `KTX2Loader` inheritance with standalone `CspSafeKTX2Loader` (eliminating `57.5 KB` dead `basis_transcoder-*.js` emission and fixing cubemap `face` arg), isolated Basis transcoder worker CSP (`'unsafe-eval'` strictly scoped away from document/engine worker), added zero-`blob:` GLB `createImageBitmap` decoder, fixed `?noPost=1` to genuinely skip `EnginePostPipeline` and render fallback HUD with MSAA, wrapped FXAA input in a depthless `rtt` target, added `onDeviceLost`/`onContextRestored` recovery hooks & tuned CSM bias/bidirectional resize `far`, added post-READY worker crash teardown + idempotent `dispose()` + `pageshow` BFCache recovery, fixed initial FPS seeding & hitch clamping + paused resize input zeroing, fixed L2/R2 trigger double-fire & unlocked drag pointer capture, resolved all 4 WCAG 2.1 AA Pause UI ARIA issues + 2-column 720p fit + Mouse Sensitivity / Invert-Y controls, fixed `tools/asset-cooker` normal maps (3-channel RGB), 80 B bounded KTX2 reads, `in===out` rejection & `--root` containment, added `favicon.svg` to both apps, and expanded Playwright E2E to 9 gates.
 - **GitHub Distribution, CI/CD, Legal & Scripts**: Fixed P0 mutually exclusive `gh release create --notes-file --generate-notes` in `release.yml` via `gh api` notes synthesis, upgraded all GitHub Actions across `ci.yml`/`pages.yml`/`release.yml` to live-verified Node 24 / shell-composite SHAs (including `upload-pages-artifact@v5.0.1`), added `rust-audit` (`rustsec/actions/cargo-audit-install`), `dim2,deterministic` CI/MSRV coverage, post-build `xtask` binary verification, `bench-harness-dist` CI E2E upload/download, `pages.yml` base-path & `favicon.svg` checks, full 9-manifest + `CHANGELOG.md` release parity, fixed Cloudflare Pages `_headers` invalid multi-splat patterns, reproduced verbatim `libm-0.2.16/LICENSE.txt` copyrights & Basis/Zstd/Emscripten attributions in `THIRD_PARTY_NOTICES.md`, added local release staging dirs to `.gitignore`, and added `--allow-noop` + GitHub Pages Live Demo URL substitution support to `scripts/configure-repo.mjs`.
 
+[0.6.1]: https://github.com/ClaudTheToad/gerry-engine/releases/tag/v0.6.1
+[0.6.0]: https://github.com/ClaudTheToad/gerry-engine/releases/tag/v0.6.0
+[0.5.0]: https://github.com/ClaudTheToad/gerry-engine/releases/tag/v0.5.0
 [0.4.0]: https://github.com/ClaudTheToad/gerry-engine/releases/tag/v0.4.0
 [0.3.0]: https://github.com/ClaudTheToad/gerry-engine/releases/tag/v0.3.0
 [0.1.0]: https://github.com/ClaudTheToad/gerry-engine/releases/tag/v0.1.0

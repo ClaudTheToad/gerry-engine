@@ -1,0 +1,14 @@
+{
+  "servers": {
+    "gerry-engine": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@gerry-engine/mcp",
+        "--workspace",
+        "${workspaceFolder}"
+      ]
+    }
+  }
+}

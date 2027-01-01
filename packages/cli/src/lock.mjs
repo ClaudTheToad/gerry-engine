@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -8,12 +8,25 @@ import {
   SHA256_HEX_RE,
 } from './constants.mjs';
 import { atomicWriteFile, readJsonIfExists, resolveSafeArtifactName } from './fs-utils.mjs';
+import { getCliResourceCandidates } from './scene-validator.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const EMBEDDED_MANIFEST_PATH = resolve(__dirname, '..', 'release-manifest.json');
 
-export function loadEmbeddedReleaseManifest(manifestPath = EMBEDDED_MANIFEST_PATH) {
-  const raw = readFileSync(manifestPath, 'utf8');
+export function resolveEmbeddedManifestPath(options = {}) {
+  const candidates = getCliResourceCandidates('release-manifest', '', options);
+  for (const candidate of candidates) {
+    if (existsSync(candidate) && statSync(candidate).isFile()) {
+      return candidate;
+    }
+  }
+  return resolve(__dirname, '..', 'release-manifest.json');
+}
+
+export const EMBEDDED_MANIFEST_PATH = resolveEmbeddedManifestPath();
+
+export function loadEmbeddedReleaseManifest(manifestPath, options = {}) {
+  const resolvedPath = manifestPath ?? resolveEmbeddedManifestPath(options);
+  const raw = readFileSync(resolvedPath, 'utf8');
   return JSON.parse(raw);
 }
 

@@ -1,14 +1,14 @@
 {
   "name": "@gerry-engine/abi",
-  "version": "0.4.0",
+  "version": "0.6.1",
   "description": "Gerry Engine auto-generated zero-drift binary ABI definitions shared between Rust Wasm crates and TypeScript runtime packages.",
-  "license": "Apache-2.0 OR MIT",
+  "license": "CC-BY-4.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/ClaudTheToad/gerry-engine.git",
     "directory": "packages/abi"
   },
-  "homepage": "https://claudthetoad.github.io/gerry-engine/",
+  "homepage": "https://github.com/ClaudTheToad/gerry-engine",
   "bugs": {
     "url": "https://github.com/ClaudTheToad/gerry-engine/issues"
   },
@@ -21,8 +21,7 @@
   },
   "files": [
     "dist",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
+    "LICENSE-CC-BY-4.0",
     "THIRD_PARTY_NOTICES.md",
     "README.md"
   ],

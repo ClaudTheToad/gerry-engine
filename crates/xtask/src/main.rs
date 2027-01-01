@@ -84,6 +84,11 @@ const fn is_allowed_presentation_relaxed_op(sub: u32) -> bool {
 }
 
 fn workspace_root() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("Cargo.toml").is_file() && cwd.join("crates/gerry-abi/Cargo.toml").is_file() {
+            return cwd;
+        }
+    }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())

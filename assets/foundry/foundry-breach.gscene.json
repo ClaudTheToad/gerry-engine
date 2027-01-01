@@ -2,18 +2,74 @@
   "schema": "gerry.scene/1",
   "dim": 3,
   "environment": {
+    "preset": "foundry-breach",
     "iblUrl": "foundry-ibl.f16z",
-    "envIntensity": 0.56,
-    "applyBackground": true,
-    "backgroundColor": "0x050911",
-    "fog": {
-      "type": "exp2",
-      "color": "0x0b1622",
-      "density": 0.0135
+    "sky": {
+      "enabled": false,
+      "sunElevationDeg": 50,
+      "sunAzimuthDeg": 46,
+      "rayleigh": 1.2,
+      "mieCoefficient": 0.006,
+      "mieDirectionalG": 0.8,
+      "cloudCoverage": 0,
+      "cloudDensity": 0.35,
+      "cloudElevation": 0.5,
+      "bakePmrem": false
     },
-    "ambient": {
-      "hemisphereIntensity": 0.16,
-      "sunIntensity": 1.35
+    "sun": {
+      "color": "#ffd6a5",
+      "intensity": 2.6,
+      "shadowBias": -0.0001,
+      "shadowNormalBias": 0.025
+    },
+    "hemisphere": {
+      "skyColor": "#7dd3fc",
+      "groundColor": "#172030",
+      "intensity": 0.45
+    },
+    "ibl": {
+      "envIntensity": 0.68,
+      "applyBackground": true,
+      "backgroundColor": "#070c14"
+    },
+    "fog": {
+      "mode": "height",
+      "color": "#0d1926",
+      "near": 16,
+      "far": 185,
+      "density": 0.014,
+      "baseHeight": 0,
+      "heightFalloff": 0.14,
+      "inscatterColor": "#f59e0b",
+      "inscatterPower": 6,
+      "maxOpacity": 0.88
+    },
+    "post": {
+      "toneMapping": "agx",
+      "exposure": 1.08,
+      "whiteBalance": [1.02, 1, 0.98],
+      "bloom": {
+        "enabled": true,
+        "strength": 0.32,
+        "radius": 0.38,
+        "threshold": 0.88,
+        "smoothWidth": 0.22
+      },
+      "grade": {
+        "slope": [1.02, 1, 0.98],
+        "offset": [0, 0, 0],
+        "power": [1.04, 1.03, 1.02],
+        "saturation": 1.06,
+        "vignette": 0.18,
+        "vignetteSmoothness": 0.55,
+        "lutIntensity": 0
+      },
+      "gtao": {
+        "enabled": true,
+        "radius": 0.38,
+        "thickness": 1,
+        "scale": 1
+      }
     }
   },
   "collision": {

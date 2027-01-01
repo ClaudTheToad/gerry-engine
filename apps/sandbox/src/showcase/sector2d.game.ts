@@ -266,6 +266,19 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
     g.ai.budget.setLimits({ attackTokens });
   }
 
+  g.commands.on('setAttackTokens', (rawCount) => {
+    const n = Number(rawCount);
+    const clamped = Number.isFinite(n)
+      ? Math.max(1, Math.min(8, Math.round(n)))
+      : attackTokens;
+    attackTokens = clamped;
+    const foundIdx = TOKEN_CYCLE.indexOf(attackTokens);
+    if (foundIdx >= 0) tokenCycleIdx = foundIdx;
+    g.ai.budget.setLimits({ attackTokens });
+    g.ui.state.attackTokens = attackTokens;
+    return attackTokens;
+  });
+
   function cycleMixPreset(): void {
     audioMixMode = (audioMixMode + 1) % 3;
     if (audioMixMode === 0) {
@@ -868,16 +881,6 @@ export const sector2dGame = defineGame(SECTOR2D_MANIFEST, (g) => {
       }
       if (g.input.pressed(g.actions.cycleTokens)) {
         cycleAttackTokens();
-      }
-      if (g.input.pressed(g.actions.tokenApply)) {
-        const bits =
-          (g.input.down(g.actions.tokenBit0) ? 1 : 0) |
-          (g.input.down(g.actions.tokenBit1) ? 2 : 0) |
-          (g.input.down(g.actions.tokenBit2) ? 4 : 0);
-        attackTokens = bits + 1;
-        const foundIdx = TOKEN_CYCLE.indexOf(attackTokens);
-        if (foundIdx >= 0) tokenCycleIdx = foundIdx;
-        g.ai.budget.setLimits({ attackTokens });
       }
       if (g.input.pressed(g.actions.pulseRig)) {
         pistonToggle = !pistonToggle;

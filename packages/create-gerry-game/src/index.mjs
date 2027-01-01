@@ -65,12 +65,41 @@ export function detectPackageManager(env = process.env) {
 }
 
 export function sanitizePackageName(rawName) {
-  const cleaned = rawName
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^[._-]+|[._-]+$/g, '');
-  return cleaned || 'my-gerry-game';
+  const lowered = String(rawName ?? '').trim().toLowerCase();
+  let normalized = '';
+  let lastWasHyphen = false;
+  for (let i = 0; i < lowered.length; i++) {
+    const ch = lowered[i];
+    const code = ch.charCodeAt(0);
+    const isAllowed =
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      ch === '.' ||
+      ch === '_' ||
+      ch === '-';
+    if (isAllowed) {
+      normalized += ch;
+      lastWasHyphen = false;
+    } else if (!lastWasHyphen) {
+      normalized += '-';
+      lastWasHyphen = true;
+    }
+  }
+  let start = 0;
+  let end = normalized.length;
+  while (
+    start < end &&
+    (normalized[start] === '.' || normalized[start] === '_' || normalized[start] === '-')
+  ) {
+    start++;
+  }
+  while (
+    end > start &&
+    (normalized[end - 1] === '.' || normalized[end - 1] === '_' || normalized[end - 1] === '-')
+  ) {
+    end--;
+  }
+  return normalized.slice(start, end) || 'my-gerry-game';
 }
 
 export function pmCommands(pm) {
@@ -232,11 +261,13 @@ export function renderStarterGame2d() {
   return `// src/game.ts: runs on the sim thread (Worker in Mode A). No DOM access here.
 // Mode: 2d (orthographic XY plane at z = 0, paired with gerry_sim_2d_*.wasm; dim: 2)
 // Optional cooked scenes (.gscene.json or binary .gscnb): await g.scene.load('/scenes/level.gscnb');
-import { defineGame, shapes } from '@gerry-engine/gameplay';
+import { NONE_ENTITY, defineGame, shapes, type Entity } from '@gerry-engine/gameplay';
 
 export default defineGame(
   {
     world: {
+      dim: 2,
+      seed: 1,
       gravity: [0, -9.81, 0],
       builtinPlayer: false,
     },
@@ -247,8 +278,12 @@ export default defineGame(
       spawn: { keys: ['KeyG'] },
     },
     shapes: {
-      player: shapes.box(0.4, 0.6, 0.4),
-      crate: shapes.box(0.45, 0.45, 0.45),
+      player: shapes.box(0.4, 0.6, 0.4, {
+        material: { materialPreset: 'painted-steel', specularAa: true },
+      }),
+      crate: shapes.box(0.45, 0.45, 0.45, {
+        material: { materialPreset: 'concrete', specularAa: true },
+      }),
     },
   },
   (g) => {
@@ -257,19 +292,27 @@ export default defineGame(
     g.world.addStaticBox({ x: -5, y: 2, z: 0, hx: 2.5, hy: 0.35, hz: 1 });
     g.world.addStaticBox({ x: 5, y: 4, z: 0, hx: 2.5, hy: 0.35, hz: 1 });
 
-    // Position the camera facing the 2D XY playfield from +Z (orthographic-style framing)
-    g.camera.useBuiltinFps(false);
-    g.camera.set(0, 3, 18, 0, 0, 0, 1);
+    let player: Entity = NONE_ENTITY;
 
-    const player = g.world.spawnBody({
-      shape: g.shapes.player,
-      x: 0,
-      y: 1.5,
-      z: 0,
+    g.behavior('init', {
+      start() {
+        g.scene.applyLookPreset('studio-clean');
+        // Position the camera facing the 2D XY playfield from +Z (orthographic-style framing)
+        g.camera.useBuiltinFps(false);
+        g.camera.set(0, 3, 18, 0, 0, 0, 1);
+
+        player = g.world.spawnBody({
+          shape: g.shapes.player,
+          x: 0,
+          y: 1.5,
+          z: 0,
+        });
+      },
     });
 
     g.behavior('platformer2d', {
       fixedUpdate() {
+        if (player === NONE_ENTITY) return;
         const move =
           (g.input.down(g.actions.right) ? 1 : 0) - (g.input.down(g.actions.left) ? 1 : 0);
         if (move !== 0) {
@@ -367,6 +410,7 @@ export function scaffoldProject(options = {}) {
     ENGINE_VERSION: manifest.engine,
     MODE: mode,
     SIM_DIM: mode === '2d' ? 2 : 3,
+    LOOK_PRESET: mode === '2d' ? 'studio-clean' : 'golden-hour',
     PM: pm,
     PM_RUN: pmMeta.run,
     PM_EXEC: pmMeta.exec,

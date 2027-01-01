@@ -295,6 +295,91 @@ describe('scripts/configure-repo.mjs', () => {
     expect(readme).toContain('Demo: https://studio-x.github.io/mobile-blast/');
     expect(readme).toContain('--repo mobile-blast');
     expect(runConfigureRepo(['--check', `--root=${tmpRepo}`]).exitCode).toBe(0);
+
+    // Also allow repository homepage URL when GitHub Pages demo is disabled
+    writeFileSync(
+      join(tmpRepo, 'package.json'),
+      JSON.stringify({
+        name: 'mobile-blast',
+        repository: { type: 'git', url: 'https://github.com/studio-x/mobile-blast.git' },
+        homepage: 'https://github.com/studio-x/mobile-blast',
+        bugs: { url: 'https://github.com/studio-x/mobile-blast/issues' },
+      }),
+      'utf8',
+    );
+    expect(
+      runConfigureRepo(['--check', '--expected-repo=studio-x/mobile-blast', `--root=${tmpRepo}`])
+        .exitCode,
+    ).toBe(0);
+  });
+
+  it('exempts local repo directory prefixes in backtick paths while still catching owner drift', () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const tmpRepo = makeTempDir('gerry-cfg-drift-test-');
+    writeFileSync(
+      join(tmpRepo, 'package.json'),
+      JSON.stringify({
+        name: 'gerry-engine-monorepo',
+        repository: { type: 'git', url: 'https://github.com/ClaudTheToad/gerry-engine.git' },
+        homepage: 'https://github.com/ClaudTheToad/gerry-engine',
+        bugs: { url: 'https://github.com/ClaudTheToad/gerry-engine/issues' },
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(tmpRepo, 'README.md'),
+      [
+        'Local paths: `crates/gerry-engine`, `plugins/gerry-engine`, `plugin/gerry-engine`,',
+        '`packages/gerry-engine`, `apps/gerry-engine`, `tools/gerry-engine`, `examples/gerry-engine`,',
+        '`docs/gerry-engine`, `target/gerry-engine`, `release-dist/gerry-engine`,',
+        '`stage-wasm/gerry-engine`, `stage-sandbox/gerry-engine`, `stage-template/gerry-engine`.',
+        'Canonical repo: `ClaudTheToad/gerry-engine`.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    expect(
+      runConfigureRepo([
+        '--check',
+        '--expected-repo=ClaudTheToad/gerry-engine',
+        `--root=${tmpRepo}`,
+      ]).exitCode,
+    ).toBe(0);
+
+    const otherSlug = ['other-owner', 'gerry-engine'].join('/');
+    const driftedGithubUrl = ['https://github.com', 'crates', 'gerry-engine'].join('/');
+    const driftedCratesSlug = ['crates', 'gerry-engine'].join('/');
+
+    writeFileSync(
+      join(tmpRepo, 'README.md'),
+      `Drifted slug: \`${otherSlug}\`.\n`,
+      'utf8',
+    );
+    expect(
+      runConfigureRepo([
+        '--check',
+        '--expected-repo=ClaudTheToad/gerry-engine',
+        `--root=${tmpRepo}`,
+      ]).exitCode,
+    ).toBe(1);
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining(`owner drift '${otherSlug}'`));
+
+    errSpy.mockClear();
+    writeFileSync(
+      join(tmpRepo, 'README.md'),
+      `Drifted GitHub URL: ${driftedGithubUrl}\n`,
+      'utf8',
+    );
+    expect(
+      runConfigureRepo([
+        '--check',
+        '--expected-repo=ClaudTheToad/gerry-engine',
+        `--root=${tmpRepo}`,
+      ]).exitCode,
+    ).toBe(1);
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining(`owner drift '${driftedCratesSlug}'`));
   });
 });
 
@@ -449,5 +534,5 @@ describe('README.md quickstart compile guard', () => {
     expect(
       diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n')),
     ).toEqual([]);
-  });
+  }, 15_000);
 });

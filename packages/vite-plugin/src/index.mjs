@@ -180,10 +180,18 @@ export function resolveSafeSceneBundlePath(bundleDir, rawRelPath) {
   return candidate;
 }
 
+function trimEdgeSlashes(value) {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === 47) start++;
+  while (end > start && value.charCodeAt(end - 1) === 47) end--;
+  return value.slice(start, end);
+}
+
 function normalizeMountPrefix(rawMount) {
   const trimmed = typeof rawMount === 'string' ? rawMount.trim() : '';
   if (!trimmed || trimmed === '/') return '/';
-  const stripped = trimmed.replace(/^\/+|\/+$/g, '');
+  const stripped = trimEdgeSlashes(trimmed);
   return stripped ? `/${stripped}/` : '/';
 }
 
@@ -210,7 +218,7 @@ function resolveSceneBundlesConfig(options = {}, projectRoot = process.cwd(), co
   const mountPrefix = normalizeMountPrefix(mountPathRaw);
   const outSubdirRaw =
     (opt && typeof opt === 'object' && typeof opt.outDir === 'string' && opt.outDir.trim()) ||
-    mountPrefix.replace(/^\/+|\/+$/g, '');
+    trimEdgeSlashes(mountPrefix);
 
   const explicit = Boolean(
     options.sceneBundlesDir || options.gscnbDir || options.sceneBundles,
@@ -306,6 +314,29 @@ export function resolveExpectedWasmFiles(options = {}, projectRoot = process.cwd
   }
 
   return EXPECTED_WASM_FILES;
+}
+
+let cachedCliValidatorsPromise = null;
+
+async function loadCliSceneValidators() {
+  if (!cachedCliValidatorsPromise) {
+    cachedCliValidatorsPromise = (async () => {
+      try {
+        const mod = await import('@gerry-engine/cli');
+        if (
+          typeof mod.validateSceneDocument === 'function' &&
+          typeof mod.validateAgainstSchema === 'function' &&
+          typeof mod.loadSchema === 'function'
+        ) {
+          return mod;
+        }
+      } catch {
+        // Fallback inside monorepo workspace before dist/ export resolution
+      }
+      return import('../../cli/src/index.mjs');
+    })();
+  }
+  return cachedCliValidatorsPromise;
 }
 
 async function loadDefaultEnsureWasm() {
@@ -738,6 +769,43 @@ export function createEngineVitePlugins(options = {}) {
           mkdirSync(dirname(safeDst), { recursive: true });
           copyFileSync(srcFile, safeDst);
         }
+      }
+    },
+    async handleHotUpdate({ file, read, server }) {
+      if (options.validateSceneOnHmr === false || typeof file !== 'string') return;
+      const lower = file.toLowerCase();
+      const isScene = lower.endsWith('.gscene.json');
+      const isVat = lower.endsWith('.vat.json');
+      const isConfig = basename(lower) === 'gerry.config.json';
+      if (!isScene && !isVat && !isConfig) return;
+
+      const logger = options.logger ?? server?.config?.logger ?? console;
+      const logDiag = (sev, code, ptr, message) => {
+        const line = `[gerry] [${sev.toUpperCase()}] ${code} (${ptr}): ${message}`;
+        if (sev === 'error') (logger.error ?? console.error)(line);
+        else if (sev === 'warn') (logger.warn ?? console.warn)(line);
+        else (logger.info ?? console.log)(line);
+      };
+
+      try {
+        const text = typeof read === 'function' ? await read() : readFileSync(file, 'utf8');
+        const parsed = JSON.parse(text);
+        const validators = await loadCliSceneValidators();
+        const result = isScene
+          ? validators.validateSceneDocument(parsed, {
+              rootDir: detectedRoot ?? options.projectRoot ?? dirname(file),
+              sceneDir: dirname(file),
+            })
+          : validators.validateAgainstSchema(
+              parsed,
+              validators.loadSchema(isVat ? 'gerry-vat.v1.schema.json' : 'gerry-config.v1.schema.json'),
+              { unknownPropertySeverity: isVat ? 'warn' : 'error' },
+            );
+        for (const d of result.diagnostics ?? []) {
+          logDiag(d.severity, d.code, d.path, d.message);
+        }
+      } catch (err) {
+        logDiag('error', 'GE_HMR_VALIDATION_ERROR', file, err instanceof Error ? err.message : String(err));
       }
     },
   };

@@ -1,0 +1,56 @@
+{
+  "$id": "https://gerry-engine.dev/schemas/gerry-config.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Project configuration file schema (gerry.config.json).",
+  "properties": {
+    "mode": {
+      "enum": [
+        "2d",
+        "3d"
+      ]
+    },
+    "sceneBundlesDir": {
+      "type": "string"
+    },
+    "scenes": {
+      "additionalProperties": false,
+      "properties": {
+        "bundleDir": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "wasm": {
+      "additionalProperties": false,
+      "properties": {
+        "cacheDir": {
+          "type": "string"
+        },
+        "dir": {
+          "type": "string"
+        },
+        "source": {
+          "enum": [
+            "release",
+            "local",
+            "mirror"
+          ]
+        },
+        "strict": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "required": [
+    "schemaVersion"
+  ],
+  "title": "GerryConfigV1",
+  "type": "object"
+}

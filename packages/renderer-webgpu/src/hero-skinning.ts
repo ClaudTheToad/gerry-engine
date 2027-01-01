@@ -1,6 +1,13 @@
 import * as THREE from 'three';
+import {
+  MeshStandardNodeMaterial,
+  type Node,
+  type UniformNode,
+} from 'three/webgpu';
+import { uniform } from 'three/tsl';
 import { clone as cloneSkinnedHierarchy } from 'three/addons/utils/SkeletonUtils.js';
 import { RENDER_HERO_MAX_COUNT } from '@gerry-engine/abi';
+import { applyAnimVariationAndFxToMaterial } from './tsl-surface-quality.js';
 import { decodeAnimClipPhase } from './vat-asset.js';
 import type { RenderHeroSample, WasmRenderArenaSync } from './wasm-arena-sync.js';
 
@@ -17,11 +24,80 @@ interface PooledHeroInstance {
   readonly root: THREE.Object3D;
   readonly modelRoot: THREE.Object3D;
   readonly skinnedMeshes: THREE.SkinnedMesh[];
+  readonly ownedMaterials: MeshStandardNodeMaterial[];
+  readonly uHeroVariation: UniformNode<number>;
+  readonly uHeroFx: UniformNode<number>;
   readonly mixer: THREE.AnimationMixer;
   readonly actions: THREE.AnimationAction[];
   readonly archetypeId: number;
   entityId: number;
   active: boolean;
+}
+
+function createHeroSlotNodeMaterial(
+  srcMat: THREE.Material,
+  archetypeId: number,
+  uHeroVariation: UniformNode<number>,
+  uHeroFx: UniformNode<number>,
+): MeshStandardNodeMaterial {
+  let nodeMat: MeshStandardNodeMaterial;
+  const asNodeMat = srcMat as Partial<MeshStandardNodeMaterial>;
+  if (asNodeMat.isMeshStandardNodeMaterial) {
+    nodeMat = srcMat.clone() as MeshStandardNodeMaterial;
+    nodeMat.userData = { ...(srcMat.userData ?? {}) };
+    delete nodeMat.userData.animVariationFxApplied;
+  } else {
+    const std = srcMat as THREE.MeshStandardMaterial;
+    nodeMat = new MeshStandardNodeMaterial({
+      name: std.name || `HeroMat_${archetypeId}`,
+      color: std.color?.isColor ? std.color.clone() : new THREE.Color(0xffffff),
+      roughness: typeof std.roughness === 'number' ? std.roughness : 0.6,
+      metalness: typeof std.metalness === 'number' ? std.metalness : 0.1,
+      emissive: std.emissive?.isColor ? std.emissive.clone() : new THREE.Color(0x000000),
+      emissiveIntensity:
+        typeof std.emissiveIntensity === 'number' ? std.emissiveIntensity : 0.0,
+      map: std.map ?? null,
+      normalMap: std.normalMap ?? null,
+      normalScale: std.normalScale?.isVector2
+        ? std.normalScale.clone()
+        : new THREE.Vector2(1, 1),
+      roughnessMap: std.roughnessMap ?? null,
+      metalnessMap: std.metalnessMap ?? null,
+      aoMap: std.aoMap ?? null,
+      aoMapIntensity: typeof std.aoMapIntensity === 'number' ? std.aoMapIntensity : 1.0,
+      bumpMap: std.bumpMap ?? null,
+      bumpScale: typeof std.bumpScale === 'number' ? std.bumpScale : 1.0,
+      emissiveMap: std.emissiveMap ?? null,
+      alphaMap: std.alphaMap ?? null,
+      envMapIntensity: typeof std.envMapIntensity === 'number' ? std.envMapIntensity : 1.0,
+      flatShading: Boolean(std.flatShading),
+      wireframe: Boolean(std.wireframe),
+      transparent: Boolean(std.transparent),
+      opacity: typeof std.opacity === 'number' ? std.opacity : 1.0,
+      alphaTest: std.alphaTest ?? 0,
+      side: std.side ?? THREE.FrontSide,
+      depthWrite: std.depthWrite ?? true,
+      depthTest: std.depthTest ?? true,
+      toneMapped: std.toneMapped ?? true,
+      vertexColors: Boolean(std.vertexColors),
+    });
+    nodeMat.userData = { ...(srcMat.userData ?? {}) };
+  }
+
+  applyAnimVariationAndFxToMaterial(
+    nodeMat,
+    uHeroVariation as unknown as Node<'float'>,
+    uHeroFx as unknown as Node<'float'>,
+  );
+
+  // Share 1 compiled shader program across all <=32 hero slots of the same archetype material
+  const sharedBaseKey = `HeroSkinned_${archetypeId}_${srcMat.uuid}`;
+  nodeMat.customProgramCacheKey = () =>
+    nodeMat.outputNode
+      ? `${sharedBaseKey}_out_${nodeMat.outputNode.getCacheKey(true)}`
+      : sharedBaseKey;
+
+  return nodeMat;
 }
 
 interface RegisteredArchetype {
@@ -168,6 +244,26 @@ export class HeroSkinningManager {
     offsetGroup.add(cloned);
     pivot.add(offsetGroup);
 
+    const uHeroVariation = uniform(0, 'float') as unknown as UniformNode<number>;
+    const uHeroFx = uniform(0, 'float') as unknown as UniformNode<number>;
+    const ownedMaterials: MeshStandardNodeMaterial[] = [];
+    const convertedBySource = new Map<THREE.Material, MeshStandardNodeMaterial>();
+
+    const convertSlotMaterial = (srcMat: THREE.Material): MeshStandardNodeMaterial => {
+      let converted = convertedBySource.get(srcMat);
+      if (!converted) {
+        converted = createHeroSlotNodeMaterial(
+          srcMat,
+          arch.archetypeId,
+          uHeroVariation,
+          uHeroFx,
+        );
+        convertedBySource.set(srcMat, converted);
+        ownedMaterials.push(converted);
+      }
+      return converted;
+    };
+
     const skinnedMeshes: THREE.SkinnedMesh[] = [];
     cloned.traverse((obj) => {
       if ((obj as THREE.SkinnedMesh).isSkinnedMesh) {
@@ -175,6 +271,11 @@ export class HeroSkinningManager {
         sm.frustumCulled = false;
         sm.castShadow = arch.castShadow;
         sm.receiveShadow = arch.receiveShadow;
+        if (Array.isArray(sm.material)) {
+          sm.material = sm.material.map((m) => convertSlotMaterial(m));
+        } else if (sm.material) {
+          sm.material = convertSlotMaterial(sm.material);
+        }
         sm.skeleton.computeBoneTexture();
         skinnedMeshes.push(sm);
       } else if ((obj as THREE.Mesh).isMesh) {
@@ -200,6 +301,9 @@ export class HeroSkinningManager {
       root: pivot,
       modelRoot: cloned,
       skinnedMeshes,
+      ownedMaterials,
+      uHeroVariation,
+      uHeroFx,
       mixer,
       actions,
       archetypeId: arch.archetypeId,
@@ -258,6 +362,9 @@ export class HeroSkinningManager {
         act.setEffectiveWeight(0);
       }
     }
+
+    inst.uHeroVariation.value = Number.isFinite(sample.variation) ? sample.variation : 0;
+    inst.uHeroFx.value = Number.isFinite(sample.fx) ? sample.fx : 0;
 
     // Zero-delta update evaluates interpolants directly at action.time without temporal drift
     inst.mixer.update(0);
@@ -343,6 +450,9 @@ export class HeroSkinningManager {
     inst.mixer.stopAllAction();
     inst.mixer.uncacheRoot(inst.modelRoot);
     this.scene.remove(inst.root);
+    for (const mat of inst.ownedMaterials) {
+      mat.dispose();
+    }
     for (const sm of inst.skinnedMeshes) {
       sm.skeleton.dispose();
     }

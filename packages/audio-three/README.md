@@ -16,3 +16,7 @@ const emitter = audio.attach(enemyMesh, shot, { autoplay: true, loop: true });
 
 renderer.setAnimationLoop((dt) => audio.update(dt / 1000));
 ```
+
+## License
+
+Licensed under `CC-BY-4.0`. See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.

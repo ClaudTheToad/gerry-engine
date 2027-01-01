@@ -97,11 +97,9 @@ import {
   packCohortAiWord,
   packCollisionGroups,
 } from '@gerry-engine/abi';
-import {
-  type AiQualityTierName,
-  aiQualityTierToEnum,
-  resolveAiBudgetPreset,
-} from '@gerry-engine/runtime';
+import type { AiQualityTierName } from '@gerry-engine/runtime';
+import { mapAiQualityTierEnum, resolveAutoAiQualityTierEnum } from './ai-tier';
+import { type DiagnosticState, emitDiagnostic } from './diagnostics';
 import type { ResolvedManifestTables } from './manifest';
 import type {
   BodyConfigOptions,
@@ -232,6 +230,12 @@ export class GameCommandRingEncoder {
   private bufByteOffset = 0;
   private capacity: number = GAME_CMD_CAPACITY;
   private localDropped = 0;
+  private diagState: DiagnosticState | null = null;
+  private currentFrameEpoch = 0;
+
+  public setDiagnosticState(diag: DiagnosticState | null): void {
+    this.diagState = diag;
+  }
 
   public bind(views: WasmMemoryViews, cmdBufByteOffset: number): void {
     this.views = views;
@@ -278,11 +282,12 @@ export class GameCommandRingEncoder {
   }
 
   public beginFrame(frameEpoch: number, frameDtSeconds: number): void {
+    this.currentFrameEpoch = frameEpoch >>> 0;
     if (!this.views || !this.views.isBound()) return;
     const hdrWord = this.bufByteOffset >>> 2;
     this.views.u32[hdrWord + (GAME_COMMAND_BUFFER_BYTE_OFFSETS.count >>> 2)] = 0;
     this.views.u32[hdrWord + (GAME_COMMAND_BUFFER_BYTE_OFFSETS.frameEpoch >>> 2)] =
-      frameEpoch >>> 0;
+      this.currentFrameEpoch;
     this.views.f32[hdrWord + (GAME_COMMAND_BUFFER_BYTE_OFFSETS.frameDtBits >>> 2)] =
       frameDtSeconds;
   }
@@ -299,6 +304,41 @@ export class GameCommandRingEncoder {
     if (idx >= this.capacity) {
       views.u32[hdrWord + (GAME_COMMAND_BUFFER_BYTE_OFFSETS.dropped >>> 2)] =
         (views.u32[hdrWord + (GAME_COMMAND_BUFFER_BYTE_OFFSETS.dropped >>> 2)] ?? 0) + 1;
+      if (this.diagState) {
+        const opcodeNames: Record<number, string> = {};
+        for (const [k, v] of Object.entries(GameOpcode)) {
+          opcodeNames[v as number] = k;
+        }
+        const opcodeHistogram: Record<string, number> = {};
+        const slotsBase = this.bufByteOffset + GAME_COMMAND_BUFFER_BYTE_OFFSETS.slots;
+        const cap = this.capacity;
+        for (let s = 0; s < cap; s++) {
+          const w0 = views.u32[(slotsBase + s * GAME_COMMAND_BYTES) >>> 2] ?? 0;
+          const op = w0 & 0xff;
+          const opName = opcodeNames[op] ?? `op_${op}`;
+          opcodeHistogram[opName] = (opcodeHistogram[opName] ?? 0) + 1;
+        }
+        const attemptedOp = opcode & 0xff;
+        const attemptedName = opcodeNames[attemptedOp] ?? `op_${attemptedOp}`;
+        emitDiagnostic(
+          this.diagState,
+          {
+            code: 'GE_E005',
+            severity: 'warn',
+            phase: 'commands',
+            message: `GameCommandRingEncoder overflow: capacity ${cap} exhausted on epoch ${this.currentFrameEpoch} while encoding "${attemptedName}".`,
+            fix: 'Reduce commands per tick, batch static geometry via GCOL/crowd helpers, or flush/spread init spawns across ticks.',
+            context: {
+              capacity: cap,
+              count: idx,
+              frameEpoch: this.currentFrameEpoch,
+              attemptedOpcode: attemptedName,
+              opcodeHistogram,
+            },
+          },
+          `GE_E005:${this.currentFrameEpoch}`,
+        );
+      }
       return -1;
     }
     views.u32[countWord] = idx + 1;
@@ -635,16 +675,20 @@ export class GameCommandRingEncoder {
       readonly loop?: boolean;
       readonly hero?: boolean;
       readonly emitEvents?: boolean;
+      readonly fx?: number;
+      readonly fxOnly?: boolean;
     },
   ): boolean {
+    const fxOnly = opts?.fxOnly === true || clipA < 0;
     const aux16 = (clipA & 0xff) | ((clipB & 0xff) << 8);
     const useBlend = opts?.blend !== undefined;
-    // Mirror `crates/gerry-sim/src/anim.rs`: LOOP=1, HERO=4, PLAYING=8, EMIT_EVENTS=16, BIT7=blend
+    // Mirror `crates/gerry-sim/src/anim.rs`: LOOP=1, HERO=4, PLAYING=8, EMIT_EVENTS=16, FX_ONLY=32, BIT7=blend
     const flags =
       (opts?.loop !== false ? 1 : 0) |
       (opts?.hero ? 4 : 0) |
       8 |
       (opts?.emitEvents ? 16 : 0) |
+      (fxOnly ? 0x20 : 0) |
       (useBlend ? 0x80 : 0);
     const base = this.allocSlot(GameOpcode.SetAnimClip, flags, aux16, target);
     if (base < 0) return false;
@@ -654,7 +698,10 @@ export class GameCommandRingEncoder {
     views.f32[pw + 1] = useBlend ? (opts?.blend ?? 0) : (opts?.phase ?? 0);
     views.u32[pw + 2] = (opts?.variation ?? 0) >>> 0;
     views.u32[pw + 3] = (opts?.archetype ?? 0) & 0xff;
-    views.u32[pw + 4] = 0;
+    views.u32[pw + 4] =
+      opts?.fx !== undefined && Number.isFinite(opts.fx)
+        ? Math.round(Math.max(0, Math.min(1, opts.fx)) * 255) & 0xff
+        : 0;
     views.u32[pw + 5] = 0;
     return true;
   }
@@ -1371,8 +1418,10 @@ export function writeWorldConfigAndTables(
       : GameWorldMode.Empty;
 
     let flags = 0;
+    const defaultBuiltinPlayer = world.preset2d === 'topdown' ? false : true;
+    const builtinPlayer = world.builtinPlayer ?? defaultBuiltinPlayer;
     if (world.stressDemo) flags |= WORLD_FLAG_STRESS_DEMO;
-    if (world.builtinPlayer !== false) flags |= WORLD_FLAG_BUILTIN_PLAYER;
+    if (builtinPlayer) flags |= WORLD_FLAG_BUILTIN_PLAYER;
     if (world.nav || world.tiledNav) flags |= WORLD_FLAG_NAV_ENABLED;
     if (world.ai) flags |= WORLD_FLAG_AI_ENABLED;
     if (world.hierarchy) flags |= WORLD_FLAG_HIERARCHY_ENABLED;
@@ -1380,7 +1429,8 @@ export function writeWorldConfigAndTables(
     u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.bodyCapacity >>> 2)] = world.bodyCapacity ?? 512;
     u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.lightCapacity >>> 2)] = world.lightCapacity ?? 8192;
 
-    const g = world.gravity ?? [0, -9.81, 0];
+    const g =
+      world.gravity ?? (world.preset2d === 'topdown' ? ([0, 0, 0] as const) : ([0, -9.81, 0] as const));
     const gw = (configByteOffset + WORLD_CONFIG_BYTE_OFFSETS.gravity) >>> 2;
     f32[gw] = g[0];
     f32[gw + 1] = g[1];
@@ -1403,16 +1453,16 @@ export function writeWorldConfigAndTables(
     if (aiBudget?.qualityTier !== undefined) {
       tierWord =
         typeof aiBudget.qualityTier === 'string'
-          ? aiQualityTierToEnum(aiBudget.qualityTier)
+          ? mapAiQualityTierEnum(aiBudget.qualityTier)
           : aiBudget.qualityTier >>> 0;
     } else if (world.quality !== undefined && world.quality !== 'auto') {
-      tierWord = aiQualityTierToEnum(world.quality);
+      tierWord = mapAiQualityTierEnum(world.quality);
     } else if (world.quality === 'auto' || runtimeAiQuality !== undefined) {
       const effectiveQuality = runtimeAiQuality ?? world.quality ?? 'auto';
       tierWord =
         effectiveQuality === 'auto'
-          ? resolveAiBudgetPreset('auto').qualityTier
-          : aiQualityTierToEnum(effectiveQuality);
+          ? resolveAutoAiQualityTierEnum()
+          : mapAiQualityTierEnum(effectiveQuality);
     }
     if (tierWord !== 0) {
       u32[cw + (WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS.qualityTier >>> 2)] = tierWord;

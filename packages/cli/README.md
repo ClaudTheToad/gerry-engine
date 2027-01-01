@@ -1,16 +1,16 @@
 # @gerry-engine/cli
 
-Zero-dependency CLI (`gerry`) for Gerry Engine standalone projects:
+Zero-dependency CLI (`gerry`) for Gerry Engine `v0.6.1` standalone projects:
 
-- `gerry wasm ensure`: verify local cache or download SHA-256-pinned `.wasm` release binaries over HTTPS from allow-listed GitHub hosts (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), writing atomically via `.part` files.
-- `gerry wasm fetch`: force re-download and verification.
-- `gerry wasm verify [--attestation] [--bundle <path>]`: verify local SHA-256 hashes and Sigstore provenance via `gh attestation verify`.
-- `gerry wasm status`: inspect `gerry.lock.json`, cache directory, and environment overrides (`GERRY_WASM_DIR`, `GERRY_WASM_MIRROR`, `GERRY_OFFLINE`, `GERRY_STRICT`).
+- `gerry wasm ensure|fetch|verify|status`: verify local cache or fetch SHA-256-pinned `.wasm` release binaries over HTTPS from allow-listed GitHub hosts (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), write atomically via `.part` files, and verify Sigstore provenance via `gh attestation verify`.
 - `gerry upgrade [--to X.Y.Z] [--no-fetch] [--force]`: lockstep bump of `@gerry-engine/*` dependencies and `gerry.lock.json`.
-- `gerry cook scene <scene.gscene.json> [--root <dir>] [--bundle [<out.gscnb>]] [--json]`: validate `gerry.scene/1` manifests, parent hierarchy topology, `.gcol` collision groups, `.vat.json` manifests, and audio emitters (optionally packing `.gscnb`).
-- `gerry cook bundle <scene.gscene.json> [--out <out.gscnb>] [--root <dir>] [--check] [--json]`: pack `gerry.scene/1` + deduplicated relative assets into a single-fetch binary `.gscnb` (`gerry.gscene.bin/1`) container.
-- `gerry cook <collision|vat|mesh> <in> <out> [options]`: run the bundled offline asset cooker pipeline (`--cook-collision`, `--cook-vat`, `--cook-mesh` 3-tier LODs).
-- `gerry doctor [--url <http://...>] [--bundle <distDir>] [--max-entry-bytes <N>]`: diagnose Node.js version, `public/_headers` COOP/COEP & strict CSP, `gerry.lock.json` parity, Wasm `sim_abi_version()` / `dsp_abi_version()` compatibility, and (with `--bundle`) traverse eager startup JS + `modulepreload` + Vite `__vite__mapDeps` / top-level dynamic imports to verify sorted per-chunk startup size (`<= 160 KiB` / `163,840 B` default) and zero eager `three` imports.
+- `gerry cook scene <scene.gscene.json> [--root <dir>] [--bundle [<out.gscnb>]] [--strict] [--json]`: validate `gerry.scene/1` manifests (including v0.6 Look-Dev `environment`, `.cube` LUTs, and procedural PBR fields), parent hierarchy topology, `.gcol` collision groups, `.vat.json` manifests, and audio emitters.
+- `gerry cook bundle <scene.gscene.json> [--out <out.gscnb>] [--root <dir>] [--check] [--json]`: pack `gerry.scene/1` + deduplicated relative assets (`.glb`, `.ktx2`, `.gcol`, `.gab`, `.f16z`, `.cube`, etc.) into a single-fetch binary `.gscnb` (`gerry.gscene.bin/1`) container.
+- `gerry cook <collision|vat|mesh|ktx2|gltf|self-test> <in> <out> [options]`: run the bundled offline asset cooker pipeline (`--cook-collision`, `--cook-vat`, `--cook-mesh` 3-tier LODs + `--specular-aa` 0.08 roughness floor).
+- `gerry inspect <scene|gscnb|glb|gcol|ktx2|vat> [--strict] [--json]`: passive Draft 2020-12 schema and 15-axis OBB SAT spatial oracle diagnostics (`ot`, uncovered meshes, ghost colliders, static overlaps) with zero user JS execution.
+- `gerry sim <entry.ts|mjs> [--scene <path>] [--ticks <N>] [--spatial-check] [--assert-determinism] [--audio-dsp] [--json]`: execute `defineGame()` headlessly via `@gerry-engine/gameplay/headless` (`SpatialOracle` + `gerry.trace/1`).
+- `gerry scene patch` / `gerry trace diff` / `gerry doc <truth|lookup|schema|diagnose>`: atomic scene patching, deterministic trace diffing, and agent-readable schema/error lookups (`GE_E001..GE_E012`).
+- `gerry doctor [--url <http://...>] [--bundle <distDir>] [--max-entry-bytes <N>]`: verify Node.js compatibility, `public/_headers` COOP/COEP & strict CSP, `gerry.lock.json` parity, Wasm `sim_abi_version()` / `dsp_abi_version()`, and Mode A eager startup JS size (`<= 160 KiB` / `163,840 B`, zero eager `three` imports).
 
 ## Security & Exit Codes
 
@@ -19,4 +19,4 @@ Zero-dependency CLI (`gerry`) for Gerry Engine standalone projects:
 - Exit `2`: SHA-256 integrity mismatch (corrupted `.part` deleted, cache untouched)
 - Exit `3`: offline cache miss (`GERRY_OFFLINE=1` without local mirror)
 
-Zero `postinstall` or install lifecycle scripts. Dual-licensed under `Apache-2.0 OR MIT`.
+Zero `postinstall` or install lifecycle scripts. Licensed under `CC-BY-4.0`. See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.

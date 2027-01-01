@@ -5,6 +5,10 @@ target/
 
 # Node / pnpm
 node_modules/
+!plugins/gerry-engine/node_modules/
+plugins/gerry-engine/node_modules/*
+!plugins/gerry-engine/node_modules/meshoptimizer/
+!plugins/gerry-engine/node_modules/meshoptimizer/**
 .pnpm-store/
 dist/
 build/
@@ -23,10 +27,11 @@ playwright-report/
 blob-report/
 playwright/.cache/
 
-# Local release packaging staging
+# Local release packaging staging & MCP workspace data
 release-dist/
 stage-wasm/
 stage-sandbox/
+.gerry/
 
 # OS / IDE
 .DS_Store

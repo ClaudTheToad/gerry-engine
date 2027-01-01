@@ -96,6 +96,15 @@ export async function loadMeshoptimizer() {
       return mod;
     })().catch((err) => {
       cachedMeshoptPromise = null;
+      const detail = err instanceof Error ? err.message : String(err);
+      if (
+        (err && typeof err === 'object' && err.code === 'MODULE_NOT_FOUND') ||
+        /meshoptimizer/i.test(detail)
+      ) {
+        throw new Error(
+          `Could not resolve 'meshoptimizer' needed to decode EXT_meshopt_compression GLB data. Install '@gerry-engine/renderer-webgpu' or 'meshoptimizer' in your project (or run 'pnpm install' in the monorepo). Note: 'gerry inspect' extracts GLB bounds without requiring 'meshoptimizer'. Original error: ${detail}`,
+        );
+      }
       throw err;
     });
   }
@@ -257,7 +266,7 @@ function decomposeMat4F64(m) {
   };
 }
 
-function normalizeComponentValue(raw, componentType, normalized) {
+export function normalizeComponentValue(raw, componentType, normalized) {
   if (componentType === 5126) {
     if (!Number.isFinite(raw)) {
       throw new Error(`Non-finite float (${raw}) inside GLB accessor.`);

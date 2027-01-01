@@ -1,4 +1,5 @@
 import type * as THREE from 'three';
+import type { LookAaMode, LookBloomMode } from './look.js';
 import type { VatMaterialBinding } from './tsl-vat.js';
 
 export type RenderBackendKind = 'webgpu' | 'webgl2';
@@ -19,6 +20,16 @@ export interface EngineRendererOptions {
   readonly shadowMapSize?: number;
   readonly enablePostProcessing?: boolean;
   readonly enableFxaa?: boolean;
+  readonly aaMode?: LookAaMode;
+  readonly bloomMode?: LookBloomMode;
+  readonly enableSsao?: boolean;
+  readonly ssaoRadius?: number;
+  readonly ssaoIntensity?: number;
+  readonly ssaoBias?: number;
+  readonly enableContactShadows?: boolean;
+  readonly contactShadowMaxDistance?: number;
+  readonly contactShadowThickness?: number;
+  readonly contactShadowIntensity?: number;
   readonly enableHud?: boolean;
   readonly buildDefaultStaticArena?: boolean;
   readonly transcoderPath?: string;
@@ -45,11 +56,31 @@ export interface EngineRendererOptions {
   }) => void;
 }
 
+export type ProceduralMaterialPresetName =
+  | 'concrete'
+  | 'wet-asphalt'
+  | 'brushed-metal'
+  | 'industrial-grate'
+  | 'painted-steel'
+  | 'matte-ceramic'
+  | 'terracotta'
+  | 'anodized-metal'
+  | 'weathered-concrete';
+
+export type AntiTilingMode = 'none' | 'hex';
+
+export type AnimFxMode =
+  | 'hit-flash'
+  | 'dissolve'
+  | 'damage-scorch'
+  | 'emissive-pulse';
+
 export interface PbrMaterialSpec {
   readonly name?: string;
   readonly color?: number | string;
   readonly roughness?: number;
   readonly metalness?: number;
+  readonly diffuseRoughness?: number;
   readonly emissive?: number | string;
   readonly emissiveIntensity?: number;
   readonly albedoMap?: THREE.Texture | null;
@@ -58,6 +89,23 @@ export interface PbrMaterialSpec {
   readonly emissiveMap?: THREE.Texture | null;
   readonly normalScale?: number;
   readonly vat?: VatMaterialBinding;
+  readonly materialPreset?: ProceduralMaterialPresetName;
+  readonly specularAa?: boolean;
+  readonly specularAaVariance?: number;
+  readonly antiTiling?: AntiTilingMode;
+  readonly microDetail?: boolean;
+  readonly microDetailScale?: number;
+  readonly microDetailStrength?: number;
+  readonly curvatureWear?: boolean;
+  readonly curvatureWearStrength?: number;
+  readonly cavityAoStrength?: number;
+  readonly macroBreakup?: boolean;
+  readonly variationTintStrength?: number;
+  readonly instanceVariation?: boolean;
+  readonly fxMode?: AnimFxMode;
+  readonly dissolveScale?: number;
+  readonly fxFlashColor?: number | string;
+  readonly fxFlashIntensity?: number;
   readonly unlit?: boolean;
   readonly castShadow?: boolean;
   readonly receiveShadow?: boolean;
@@ -136,4 +184,25 @@ export interface HudTelemetrySnapshot {
   audioQuantumUs: number;
   uploadBytesPerFrame: number;
   vramTexturesBytes: number;
+}
+
+export interface EngineRenderDiagnostics {
+  readonly drawCalls: number;
+  readonly triangles: number;
+  readonly staticWorldDrawCalls: number;
+  readonly activeLights: number;
+  readonly activeDecals: number;
+  readonly vramTexturesBytes: number;
+  readonly shaderErrors: number;
+}
+
+export interface ProjectWorldAabbResult {
+  readonly inFrustum: boolean;
+  readonly ndcMin: [number, number, number];
+  readonly ndcMax: [number, number, number];
+}
+
+export interface RendererOverlaysVisibility {
+  readonly hud?: boolean;
+  readonly debug?: boolean;
 }

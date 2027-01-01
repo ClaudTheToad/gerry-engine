@@ -1,0 +1,3 @@
+[mcp_servers.gerry-engine]
+command = "npx"
+args = ["-y", "@gerry-engine/mcp", "--workspace", "."]

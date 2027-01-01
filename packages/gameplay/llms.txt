@@ -1,0 +1,44 @@
+# Gerry Engine v0.6.1 — Game Builder Index (`llms.txt`)
+
+> High-throughput 3D & 2D WebGPU + zero-glue Rust/Wasm engine (`CC-BY-4.0`). Write gameplay in `defineGame()` (Dedicated Worker in Mode A, DOM-free), boot lazily via `createGame()`, and verify deterministically via `gerry` CLI `--json`.
+
+## Schemas (Draft 2020-12)
+
+- `packages/cli/schemas/gerry-scene.v1.schema.json` — `gerry.scene/1` (`.gscene.json`, includes Look-Dev `environment` & procedural PBR)
+- `packages/cli/schemas/gerry-vat.v1.schema.json` — `gerry.vat/1` (`.vat.json`)
+- `packages/cli/schemas/gerry-config.v1.schema.json` — `gerry.config.json`
+- `packages/cli/schemas/gerry-lock.v1.schema.json` — `gerry.lock.json`
+- `packages/cli/schemas/gerry-trace.v1.schema.json` — `gerry.trace/1` replay trace
+
+## Agent Docs & Recipes
+
+- `docs/agent/api-cheatsheet.md` — Compact `GameContext` (incl. `vfx`), `World`, `AiFacade`, `SceneFacade`, `HeadlessGameSession`, & CLI signatures
+- `docs/agent/errors.md` — `GE_E001..GE_E012` + `GE_SCENE_*` / `GE_INSPECT_*` / `GE_SIM_*` diagnostic triggers & fixes
+- `docs/agent/recipe-3d.md` — Mode A 3D scaffold, Look-Dev, `g.vfx`, keybind, typed RPC, & headless verification
+- `docs/agent/recipe-2d.md` — `dim: 2` arena, `g.ai.nav2d`, & child hierarchy without self-hit
+
+## Core Gameplay Rules (Read Before Coding)
+
+- **`setup(g)` vs `g.behavior('init', { start() })`**:
+  - `setup(g)` runs BEFORE world init: register `g.world.addStaticBox(...)` (`GE_E004` if called later), `g.commands.on(...)`, and `g.behavior(...)`.
+  - Put runtime spawns (`g.world.spawnBody`), `g.ai.nav`/`nav2d`, `g.scene.load`, `g.scene.applyLookPreset`, `g.vfx.*`, and `g.audio.play3d` inside `g.behavior('init', { start() { ... } })` (`GE_E003` if called in `setup()`).
+  - Never access `window`/`document` inside `defineGame()` (`GE_E012` in headless/Worker).
+- **Mode A Worker Boot & Typed RPC (`game.send` / `game.call`)**:
+  - Main thread (`src/main.ts`) dynamically imports `@gerry-engine/gameplay` and passes `worker: () => new Worker(...)` + `game: () => import('./game')` (or shared `manifest` so `actions` register eagerly without `GE_E001`/`GE_E002`). Import Look-Dev metadata from `@gerry-engine/runtime/look` (0 Three.js).
+  - Worker (`src/game.worker.ts`) calls `hostGameWorker(() => import('./game'))` from `@gerry-engine/gameplay/worker`.
+  - Declare typed commands via `commands: { setRate: cmd<number, number>() }` in manifest; handle in `g.commands.on('setRate', v => ...)` and invoke via `game.send(...)` or `await game.call(...)`.
+- **v0.6.1 Look-Dev, Surface Quality & VFX**:
+  - Apply presets (`foundry-breach`, `golden-hour`, `alpine-daylight`, `overcast-noir`, `neon-cyber`, `studio-clean`) via `g.scene.applyLookPreset(...)`, live patches (`sky`, `fog`, `post` w/ `smaa`, `ssao`, `contactShadows`, `bloom.mode: 'dual'`, `godrays`, `sharpen`, `probes`) via `g.scene.setLook(...)`.
+  - Use zero-fetch `material: { materialPreset, antiTiling: 'hex', specularAa: true }` on shapes/chunks, and `g.vfx` (`burst`, `spawnEmitter`, `attachTrail`, `spawnTrail`, `clear`) for lazy WebGPU compute / WebGL 2 CPU particles & ribbons.
+- **`BodyDesc.scale` is visual-only**: `scale` scales only render `posScale.w` and does NOT rescale Rapier collider `dims` (`GE_E009`). Size `shapes.*` `dims` for `scale = 1` or set `allowVisualScaleMismatch: true`.
+- **2D XY Navigation (`g.ai.nav2d`)**: With `world: { dim: 2, preset2d: 'topdown' | 'platformer', nav: true, ai: true }`, use `shapes.box2d` / `shapes.circle` and `g.ai.nav2d.{configure,setGoal,assign,sample,areConnected}` in XY coordinates (`(x, y)`).
+
+## CLI `--json` Verification Commands
+
+- `gerry cook scene <scene.gscene.json> --strict --json` — Validate `.gscene.json` (add `--bundle <out.gscnb>` to pack)
+- `gerry cook bundle <scene.gscene.json> --out <out.gscnb> --json` — Pack deterministic `gerry.gscene.bin/1` (incl. `.cube` LUTs)
+- `gerry cook <collision|vat|mesh> <in> <out> [--specular-aa] --json` — Bake `.gcol`, `.vat.*`, or quantized 3-LOD `.glb`
+- `gerry inspect <scene.gscene.json|.gscnb|.glb|.gcol> --strict --json` — Passive spatial/schema oracle (`ot`, overlap, uncovered mesh)
+- `gerry sim <entry.ts|mjs> [--scene <path>] --ticks 300 --spatial-check --assert-determinism --json` — Headless run + `SpatialOracle` + `gerry.trace/1`
+- `gerry doctor --bundle dist --json` — Verify Node, headers, Wasm ABI, `<= 160 KiB` Mode A entry, & `0` eager `three`
+- `gerry wasm ensure|fetch|verify|status --json` — Manage pinned SHA-256 Wasm cache & Sigstore attestation

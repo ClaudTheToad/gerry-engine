@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "engine": "0.4.0",
-  "tag": "v0.4.0",
+  "engine": "0.6.1",
+  "tag": "v0.6.1",
   "repo": "ClaudTheToad/gerry-engine",
   "signerWorkflow": "ClaudTheToad/gerry-engine/.github/workflows/release.yml",
   "abiVersion": "0x00030000",
@@ -11,26 +11,26 @@
     {
       "role": "sim-simd128",
       "name": "gerry_sim_simd128.wasm",
-      "sha256": "81b6417cf64fe75a7dea2e1074ae1ca67e01cfd03ebc70a9fb02e9401b825f22",
-      "bytes": 2296411
+      "sha256": "1d5a23a1421f595848ad8e658578e5562a7f8ed324ec94319e8b13f828b0e303",
+      "bytes": 2296669
     },
     {
       "role": "sim-relaxed",
       "name": "gerry_sim_relaxed.wasm",
-      "sha256": "d516cee4d5724df548b973bbd81dda592d72c365ced6486a028a18367ff375e2",
-      "bytes": 2303037
+      "sha256": "eab539cbc30cb7e688fe4bb49dc86a6d4aa441bd027d850a87a5014f9f5c3788",
+      "bytes": 2360935
     },
     {
       "role": "sim-2d-simd128",
       "name": "gerry_sim_2d_simd128.wasm",
-      "sha256": "8b6bcdf1b2821bfa45ef5fedb4ac1a93cbafbb429fe0cb584dab72c9471f2bbe",
-      "bytes": 1729712
+      "sha256": "6b13bd3d5125b1217419b77510f8cc8a57d2c8d8a6977b4465181a847c7de351",
+      "bytes": 1729982
     },
     {
       "role": "sim-2d-relaxed",
       "name": "gerry_sim_2d_relaxed.wasm",
-      "sha256": "8caabb4823efc49f406adb986bd63f186d3bf392fa406d8d3cbba806830be326",
-      "bytes": 1736365
+      "sha256": "d786771c4993c06d8c57033639d4251e4431d902aeda69a244802ec66403e599",
+      "bytes": 1772332
     },
     {
       "role": "audio-dsp",

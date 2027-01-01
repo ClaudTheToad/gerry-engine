@@ -1,14 +1,14 @@
 {
   "name": "@gerry-engine/audio-pack",
-  "version": "0.4.0",
-  "license": "Apache-2.0 OR MIT",
+  "version": "0.6.1",
+  "license": "CC-BY-4.0",
   "description": "Zero-dependency Node CLI & library to pack WAV audio assets into 4:1 IMA-ADPCM .gab soundbanks matching @gerry-engine/audio & gerry-audio-dsp.",
   "repository": {
     "type": "git",
     "url": "https://github.com/ClaudTheToad/gerry-engine.git",
     "directory": "packages/audio-pack"
   },
-  "homepage": "https://claudthetoad.github.io/gerry-engine/",
+  "homepage": "https://github.com/ClaudTheToad/gerry-engine",
   "bugs": {
     "url": "https://github.com/ClaudTheToad/gerry-engine/issues"
   },
@@ -39,8 +39,7 @@
   },
   "files": [
     "dist",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
+    "LICENSE-CC-BY-4.0",
     "THIRD_PARTY_NOTICES.md",
     "README.md"
   ],

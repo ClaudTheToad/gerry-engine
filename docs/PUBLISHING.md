@@ -10,7 +10,7 @@ Pushing a semver tag (`vX.Y.Z`) runs `release.yml`:
    - Validates tag parity across `Cargo.toml`, all depth-1 `packages/*/package.json` and `apps/*/package.json` manifests, and `CHANGELOG.md`.
    - Enforces `pnpm check:names` and `node scripts/configure-repo.mjs --check`.
    - Runs full Rust lint/Clippy/feature tests, builds optimized zero-glue Wasm binaries, and runs TypeScript typechecks, Vitest suites, and sandbox builds.
-   - Packages deterministic tarballs (`gerry-engine-wasm-<tag>.tar.gz`, `gerry-engine-sandbox-<tag>.tar.gz`, `gerry-engine-template-<tag>.tar.gz`), generates `release-manifest.json` (`scripts/gen-release-manifest.mjs`) and `size-report.json` (`scripts/measure-sizes.mjs`), and writes `SHA256SUMS.txt`.
+   - Packages deterministic tarballs (`gerry-engine-wasm-<tag>.tar.gz`, `gerry-engine-sandbox-<tag>.tar.gz`, `gerry-engine-template-<tag>.tar.gz`), packages `.crate` archives (`gerry-abi`, `gerry-audio-dsp`, `gerry-sim`, `gerry-engine` via `cargo package --locked --no-verify --exclude-lockfile`), generates `release-manifest.json` (`scripts/gen-release-manifest.mjs`) and `size-report.json` (`scripts/measure-sizes.mjs`), and writes `SHA256SUMS.txt`.
 2. **`publish` job** (`contents: write`, `id-token: write`, `attestations: write`):
    - Re-verifies `SHA256SUMS.txt`.
    - Generates Sigstore OIDC build provenance (`actions/attest-build-provenance`) and captures the offline bundle as `attestation.sigstore.json`.
@@ -30,8 +30,9 @@ Crates are published via `rust-lang/crates-io-auth-action` (OIDC Trusted Publish
 1. `gerry-abi` (`crates/gerry-abi`)
 2. Wait for sparse index availability (`cargo info gerry-abi@<version>`)
 3. `gerry-audio-dsp` (`crates/gerry-audio-dsp`) and `gerry-sim` (`crates/gerry-sim`)
+4. `gerry-engine` (`crates/gerry-engine`) once `gerry-audio-dsp` and `gerry-sim` resolve in the sparse index
 
-`crates/xtask` stays `publish = false`. Compiled `.wasm` binaries are distributed as signed GitHub Release assets, never inside crates.io tarballs.
+`crates/xtask` stays `publish = false`. Compiled `.wasm` binaries and packaged `.crate` archives are distributed as signed GitHub Release assets; crates.io tarballs do not bundle `.wasm` binaries.
 
 ### npm Multi-Entry Standard ESM Build
 
@@ -39,12 +40,12 @@ Crates are published via `rust-lang/crates-io-auth-action` (OIDC Trusted Publish
 
 - Worker/worklet references become `new URL('./<entry>.js', import.meta.url).href`.
 - `basis_transcoder.wasm` is copied into `packages/renderer-webgpu/dist/basis_transcoder.wasm` and loaded via `new URL('./basis_transcoder.wasm', import.meta.url).href` (preserving strict `connect-src 'self'` CSP).
-- `scripts/verify-packages.mjs` enforces `exports`, `types`, `files`, `publishConfig` (`access: "public"`, `provenance: true`), `LICENSE-MIT`, `LICENSE-APACHE`, `THIRD_PARTY_NOTICES.md`, zero `postinstall` scripts, and clean `dist/` output.
+- `scripts/verify-packages.mjs` enforces `exports`, `types`, `files`, `publishConfig` (`access: "public"`, `provenance: true`), `LICENSE-CC-BY-4.0`, `THIRD_PARTY_NOTICES.md`, zero `postinstall` scripts, and clean `dist/` output.
 
 ### First-Time Trusted Publishing Bootstrap
 
 npm and crates.io require a package/crate to exist before configuring an OIDC Trusted Publisher:
 
-1. Perform the initial `0.4.0` bootstrap publish with a short-lived 2FA/granular token (local or protected environment), then revoke the token immediately.
+1. Perform the initial bootstrap publish (`0.6.1` for new packages/crates such as `gerry-engine`) with a short-lived 2FA/granular token (local or protected environment), then revoke the token immediately.
 2. Register `publish.yml` (`environment: npm` / `environment: crates-io`) as the Trusted Publisher on each npm package and crates.io crate.
 3. Subsequent releases publish purely via short-lived OIDC tokens with zero long-lived secrets stored in GitHub Actions.

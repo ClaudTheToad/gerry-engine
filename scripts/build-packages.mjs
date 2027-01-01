@@ -8,12 +8,13 @@
  * - Copies `basis_transcoder.wasm` into `packages/renderer-webgpu/dist/` and references it via
  *   `new URL('./basis_transcoder.wasm', import.meta.url).href` (NEVER base64-inlined).
  * - Generates `.d.ts` declarations via `tsc`.
- * - Optionally copies `LICENSE-MIT`, `LICENSE-APACHE`, `THIRD_PARTY_NOTICES.md` (`--copy-notices`).
+ * - Optionally copies `LICENSE-CC-BY-4.0`, `THIRD_PARTY_NOTICES.md` (`--copy-notices`).
  *
  * Usage:
- *   node scripts/build-packages.mjs [--packages pkg1,pkg2] [--wasm-dir <dir>] [--all] [--copy-notices] [--no-minify] [--no-dts]
+ *   node scripts/build-packages.mjs [--sync-cooker-only] [--packages pkg1,pkg2] [--wasm-dir <dir>] [--all] [--copy-notices] [--no-minify] [--no-dts]
  */
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -21,10 +22,12 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  rmdirSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -44,6 +47,7 @@ const TOPO_ORDER = [
   'runtime',
   'gameplay',
   'cli',
+  'mcp',
   'vite-plugin',
   'create-gerry-game',
 ];
@@ -58,20 +62,31 @@ const WORKER_STEMS = new Map([
 const STANDALONE_WORKER_ENTRIES = ['worklet-entry', 'opus-decoder.worker'];
 
 async function loadRolldown(repoRoot) {
-  const requireFromRoot = createRequire(resolve(repoRoot, 'package.json'));
-  let rolldownEntry;
-  try {
-    rolldownEntry = requireFromRoot.resolve('rolldown');
-  } catch {
-    const viteEntry = requireFromRoot.resolve('vite');
-    const requireFromVite = createRequire(viteEntry);
-    rolldownEntry = requireFromVite.resolve('rolldown');
+  const roots =
+    resolve(repoRoot) === DEFAULT_REPO_ROOT ? [repoRoot] : [repoRoot, DEFAULT_REPO_ROOT];
+  for (const candidateRoot of roots) {
+    const pkgJsonPath = resolve(candidateRoot, 'package.json');
+    if (!existsSync(pkgJsonPath)) continue;
+    try {
+      const requireFromRoot = createRequire(pkgJsonPath);
+      let rolldownEntry;
+      try {
+        rolldownEntry = requireFromRoot.resolve('rolldown');
+      } catch {
+        const viteEntry = requireFromRoot.resolve('vite');
+        const requireFromVite = createRequire(viteEntry);
+        rolldownEntry = requireFromVite.resolve('rolldown');
+      }
+      const mod = await import(pathToFileURL(rolldownEntry).href);
+      if (typeof mod.rolldown !== 'function') {
+        throw new Error(`Loaded rolldown module from '${rolldownEntry}' does not export rolldown().`);
+      }
+      return mod.rolldown;
+    } catch {
+      // try fallback root
+    }
   }
-  const mod = await import(pathToFileURL(rolldownEntry).href);
-  if (typeof mod.rolldown !== 'function') {
-    throw new Error(`Loaded rolldown module from '${rolldownEntry}' does not export rolldown().`);
-  }
-  return mod.rolldown;
+  throw new Error(`Could not resolve 'rolldown' from '${repoRoot}' or '${DEFAULT_REPO_ROOT}'.`);
 }
 
 function resolveThreeBasisWasm(repoRoot) {
@@ -331,7 +346,10 @@ export function assertCleanDistOutput(distDir) {
 }
 
 export function copyNoticesToPackage(repoRoot, pkgDir) {
-  for (const docName of ['LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES.md']) {
+  for (const staleDoc of ['LICENSE-MIT', 'LICENSE-APACHE']) {
+    rmSync(resolve(pkgDir, staleDoc), { force: true });
+  }
+  for (const docName of ['LICENSE-CC-BY-4.0', 'THIRD_PARTY_NOTICES.md']) {
     const src = resolve(repoRoot, docName);
     const dst = resolve(pkgDir, docName);
     if (existsSync(src)) {
@@ -397,114 +415,120 @@ const UNIVERSAL_MESHOPT_RESOLVER = `function resolveMeshoptimizerPath() {
   );
 }`;
 
-function copyCookerTree(srcDir, dstDir) {
-  mkdirSync(dstDir, { recursive: true });
+const LAZY_MESHOPT_SHIM_SOURCE = [
+  "import { loadMeshoptimizer } from './read-glb.mjs';",
+  'let loadedMeshoptPromise = null;',
+  'let loadedMeshopt = null;',
+  'function ensureMeshoptLoaded() {',
+  '  if (!loadedMeshoptPromise) {',
+  '    loadedMeshoptPromise = loadMeshoptimizer().then((mod) => {',
+  '      loadedMeshopt = mod;',
+  '      return mod;',
+  '    }).catch((err) => {',
+  '      loadedMeshoptPromise = null;',
+  '      throw err;',
+  '    });',
+  '  }',
+  '  return loadedMeshoptPromise;',
+  '}',
+  'function createLazyMeshoptProxy(exportName) {',
+  '  return new Proxy({}, {',
+  '    get(_target, prop) {',
+  "      if (prop === 'ready') {",
+  '        return ensureMeshoptLoaded().then((mod) => mod[exportName]?.ready);',
+  '      }',
+  '      if (loadedMeshopt && loadedMeshopt[exportName]) {',
+  '        const impl = loadedMeshopt[exportName];',
+  '        const val = impl[prop];',
+  "        return typeof val === 'function' ? val.bind(impl) : val;",
+  '      }',
+  '      throw new Error(`${exportName}.${String(prop)} accessed before awaiting ${exportName}.ready`);',
+  '    },',
+  '  });',
+  '}',
+  "export const MeshoptDecoder = createLazyMeshoptProxy('MeshoptDecoder');",
+  "export const MeshoptEncoder = createLazyMeshoptProxy('MeshoptEncoder');",
+  "export const MeshoptSimplifier = createLazyMeshoptProxy('MeshoptSimplifier');",
+  '',
+].join('\n');
+
+const LAZY_MESHOPT_SHIM_SHA = createHash('sha256')
+  .update(LAZY_MESHOPT_SHIM_SOURCE, 'utf8')
+  .digest('hex');
+const PATCHED_STAGED_COOKER_PATHS = new Set([
+  'gltf/cook-mesh.mjs',
+  'gcol/materials.mjs',
+  'gltf/read-glb.mjs',
+  'cli.mjs',
+]);
+const cachedCookerCoreByHash = new Map();
+
+function collectCookerDirBuffers(srcDir, prefixPosix, expectedFiles) {
+  if (!existsSync(srcDir)) return;
   for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
     const srcPath = resolve(srcDir, entry.name);
-    const dstPath = resolve(dstDir, entry.name);
+    const relPosix = `${prefixPosix}/${entry.name}`;
     if (entry.isDirectory()) {
-      copyCookerTree(srcPath, dstPath);
+      collectCookerDirBuffers(srcPath, relPosix, expectedFiles);
     } else if (entry.isFile()) {
-      copyFileSync(srcPath, dstPath);
+      const buf = PATCHED_STAGED_COOKER_PATHS.has(relPosix)
+        ? Buffer.from(transformStagedCookerFile(relPosix, readFileSync(srcPath, 'utf8')), 'utf8')
+        : readFileSync(srcPath);
+      expectedFiles.set(relPosix, buf);
     }
   }
 }
 
-export async function stageCliCooker(repoRoot, cliPkgDir, rolldown) {
-  const srcCookerDir = resolve(repoRoot, 'tools/asset-cooker');
-  if (!existsSync(resolve(srcCookerDir, 'cli.mjs'))) {
-    return false;
-  }
-
-  const dstCookerDir = resolve(cliPkgDir, 'cooker');
-  rmSync(dstCookerDir, { recursive: true, force: true });
-  mkdirSync(dstCookerDir, { recursive: true });
-
-  for (const fileName of ['cli.mjs', 'cli.d.mts']) {
-    const srcFile = resolve(srcCookerDir, fileName);
-    if (existsSync(srcFile)) {
-      copyFileSync(srcFile, resolve(dstCookerDir, fileName));
+function pruneUnexpectedCookerEntries(dirPath, rootCookerDir, expectedFiles, relPrefix = '') {
+  if (!existsSync(dirPath)) return;
+  for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+    const absPath = resolve(dirPath, entry.name);
+    const relPosix = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      pruneUnexpectedCookerEntries(absPath, rootCookerDir, expectedFiles, relPosix);
+      if (readdirSync(absPath).length === 0) {
+        rmdirSync(absPath);
+      }
+    } else if (entry.isFile() && !expectedFiles.has(relPosix)) {
+      rmSync(absPath, { force: true });
     }
   }
-  for (const subDir of ['bundle', 'gcol', 'gltf', 'vat']) {
-    const srcSub = resolve(srcCookerDir, subDir);
-    if (existsSync(srcSub)) {
-      copyCookerTree(srcSub, resolve(dstCookerDir, subDir));
-    }
-  }
+}
 
-  const materialsSrc = resolve(repoRoot, 'assets/collision-materials.json');
-  if (existsSync(materialsSrc)) {
-    copyFileSync(materialsSrc, resolve(dstCookerDir, 'collision-materials.json'));
-  }
-
-  // Bundle renderer-webgpu/src/asset-cooker-core.ts -> cooker/gltf/asset-cooker-core.js
-  // bridging 'meshoptimizer' through read-glb.mjs's universal loader.
-  const cookerCoreTs = resolve(repoRoot, 'packages/renderer-webgpu/src/asset-cooker-core.ts');
-  if (existsSync(cookerCoreTs)) {
-    const meshoptShimPlugin = {
-      name: 'gerry-cooker-meshopt-shim',
-      resolveId(source) {
-        if (source === 'meshoptimizer') return '\0gerry-cooker-meshopt';
-        if (source === './read-glb.mjs') return { id: './read-glb.mjs', external: true };
-        return null;
-      },
-      load(id) {
-        if (id === '\0gerry-cooker-meshopt') {
-          return `import { loadMeshoptimizer } from './read-glb.mjs';\nconst { MeshoptDecoder, MeshoptEncoder, MeshoptSimplifier } = await loadMeshoptimizer();\nexport { MeshoptDecoder, MeshoptEncoder, MeshoptSimplifier };\n`;
-        }
-        return null;
-      },
-    };
-    const coreBundle = await rolldown({
-      input: cookerCoreTs,
-      plugins: [meshoptShimPlugin],
-    });
-    await coreBundle.write({
-      file: resolve(dstCookerDir, 'gltf/asset-cooker-core.js'),
-      format: 'es',
-      minify: false,
-      sourcemap: false,
-    });
-    await coreBundle.close();
-  }
-
-  // Patch staged cook-mesh.mjs to import local ./asset-cooker-core.js
-  const stagedCookMesh = resolve(dstCookerDir, 'gltf/cook-mesh.mjs');
-  if (existsSync(stagedCookMesh)) {
-    const text = readFileSync(stagedCookMesh, 'utf8');
-    writeFileSync(
-      stagedCookMesh,
-      text.replace(
-        /['"]\.\.\/\.\.\/\.\.\/packages\/renderer-webgpu\/src\/asset-cooker-core\.ts['"]/g,
-        "'./asset-cooker-core.js'",
-      ),
-      'utf8',
+/**
+ * Applies the deterministic staged rewrite for a shared cooker source file (`tools/asset-cooker/<relPath>`)
+ * when staged into `packages/cli/cooker/<relPath>`. Shared with `verifyCliCookerParity` so sync and
+ * verification agree byte-for-byte.
+ */
+export function transformStagedCookerFile(relPath, content) {
+  const normRel = relPath.replace(/\\/g, '/');
+  if (normRel === 'gltf/cook-mesh.mjs') {
+    return content.replace(
+      /['"]\.\.\/\.\.\/\.\.\/packages\/renderer-webgpu\/src\/asset-cooker-core\.ts['"]/g,
+      "'./asset-cooker-core.js'",
     );
   }
-
-  // Patch staged gcol/materials.mjs default materials path to ../collision-materials.json
-  const stagedMaterials = resolve(dstCookerDir, 'gcol/materials.mjs');
-  if (existsSync(stagedMaterials)) {
-    const text = readFileSync(stagedMaterials, 'utf8');
-    writeFileSync(
-      stagedMaterials,
-      text.replace(
-        /['"]\.\.\/\.\.\/\.\.\/assets\/collision-materials\.json['"]/g,
-        "'../collision-materials.json'",
-      ),
-      'utf8',
+  if (normRel === 'gcol/materials.mjs') {
+    return content.replace(
+      /['"]\.\.\/\.\.\/\.\.\/assets\/collision-materials\.json['"]/g,
+      "'../collision-materials.json'",
     );
   }
-
-  // Patch staged gltf/read-glb.mjs for standalone npm meshoptimizer resolution
-  const stagedReadGlb = resolve(dstCookerDir, 'gltf/read-glb.mjs');
-  if (existsSync(stagedReadGlb)) {
-    let text = readFileSync(stagedReadGlb, 'utf8');
-    if (!text.includes('existsSync')) {
+  if (normRel === 'gltf/read-glb.mjs') {
+    let text = content;
+    if (!/\bexistsSync\b/.test(text)) {
       text = text.replace(
-        "import { readFileSync, statSync } from 'node:fs';",
-        "import { existsSync, readFileSync, statSync } from 'node:fs';",
+        /import\s*\{([^}]*)\}\s*from\s*['"]node:fs['"];/,
+        (_m, imports) => {
+          const items = imports
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (!items.includes('existsSync')) {
+            items.unshift('existsSync');
+          }
+          return `import { ${items.join(', ')} } from 'node:fs';`;
+        },
       );
     }
     text = text.replace(
@@ -515,13 +539,10 @@ export async function stageCliCooker(repoRoot, cliPkgDir, rolldown) {
       /requireFromRenderer\.resolve\('meshoptimizer'\)/g,
       'resolveMeshoptimizerPath()',
     );
-    writeFileSync(stagedReadGlb, text, 'utf8');
+    return text;
   }
-
-  // Patch staged cli.mjs for standalone npm meshoptimizer resolution (used by --self-test)
-  const stagedCli = resolve(dstCookerDir, 'cli.mjs');
-  if (existsSync(stagedCli)) {
-    let text = readFileSync(stagedCli, 'utf8');
+  if (normRel === 'cli.mjs') {
+    let text = content;
     text = text.replace(
       /const repoRoot = resolve\(__dirname, '\.\.\/\.\.'\);\r?\nconst rendererPkgJson = resolve\(repoRoot, 'packages\/renderer-webgpu\/package\.json'\);\r?\nconst requireFromRenderer = createRequire\(rendererPkgJson\);/,
       UNIVERSAL_MESHOPT_RESOLVER,
@@ -530,10 +551,112 @@ export async function stageCliCooker(repoRoot, cliPkgDir, rolldown) {
       /requireFromRenderer\.resolve\('meshoptimizer'\)/g,
       'resolveMeshoptimizerPath()',
     );
-    writeFileSync(stagedCli, text, 'utf8');
+    return text;
+  }
+  return content;
+}
+
+export async function stageCliCooker(repoRoot, cliPkgDir, rolldown = null) {
+  const srcCookerDir = resolve(repoRoot, 'tools/asset-cooker');
+  if (!existsSync(resolve(srcCookerDir, 'cli.mjs'))) {
+    return false;
   }
 
+  const dstCookerDir = resolve(cliPkgDir, 'cooker');
+  const expectedFiles = new Map();
+
+  for (const fileName of ['cli.mjs', 'cli.d.mts']) {
+    const srcFile = resolve(srcCookerDir, fileName);
+    if (existsSync(srcFile)) {
+      const buf = PATCHED_STAGED_COOKER_PATHS.has(fileName)
+        ? Buffer.from(transformStagedCookerFile(fileName, readFileSync(srcFile, 'utf8')), 'utf8')
+        : readFileSync(srcFile);
+      expectedFiles.set(fileName, buf);
+    }
+  }
+  for (const subDir of ['bundle', 'gcol', 'gltf', 'vat']) {
+    collectCookerDirBuffers(resolve(srcCookerDir, subDir), subDir, expectedFiles);
+  }
+
+  const materialsSrc = resolve(repoRoot, 'assets/collision-materials.json');
+  if (existsSync(materialsSrc)) {
+    expectedFiles.set('collision-materials.json', readFileSync(materialsSrc));
+  }
+
+  // Bundle renderer-webgpu/src/asset-cooker-core.ts -> cooker/gltf/asset-cooker-core.js
+  // bridging 'meshoptimizer' through read-glb.mjs's universal loader.
+  const cookerCoreTs = resolve(repoRoot, 'packages/renderer-webgpu/src/asset-cooker-core.ts');
+  if (existsSync(cookerCoreTs)) {
+    const sourceHash = createHash('sha256').update(readFileSync(cookerCoreTs)).digest('hex');
+    const cacheKey = `${sourceHash}:${LAZY_MESHOPT_SHIM_SHA}`;
+    let coreBuf = cachedCookerCoreByHash.get(cacheKey);
+    if (!coreBuf) {
+      const activeRolldown = rolldown ?? (await loadRolldown(repoRoot));
+      const meshoptShimPlugin = {
+        name: 'gerry-cooker-meshopt-shim',
+        resolveId(source) {
+          if (source === 'meshoptimizer') return '\0gerry-cooker-meshopt';
+          if (source === './read-glb.mjs') return { id: './read-glb.mjs', external: true };
+          return null;
+        },
+        load(id) {
+          if (id === '\0gerry-cooker-meshopt') {
+            return LAZY_MESHOPT_SHIM_SOURCE;
+          }
+          return null;
+        },
+      };
+      const coreBundle = await activeRolldown({
+        input: cookerCoreTs,
+        plugins: [meshoptShimPlugin],
+      });
+      try {
+        const { output } = await coreBundle.generate({
+          format: 'es',
+          minify: false,
+          sourcemap: false,
+        });
+        coreBuf = Buffer.from(output[0].code, 'utf8');
+        cachedCookerCoreByHash.set(cacheKey, coreBuf);
+      } finally {
+        await coreBundle.close();
+      }
+    }
+    expectedFiles.set('gltf/asset-cooker-core.js', coreBuf);
+  }
+
+  // Sync in-place without deleting dstCookerDir so parallel test readers never observe missing files.
+  mkdirSync(dstCookerDir, { recursive: true });
+  for (const [relPosix, expectedBuf] of expectedFiles) {
+    const dstPath = resolve(dstCookerDir, relPosix);
+    if (!existsSync(dstPath) || !readFileSync(dstPath).equals(expectedBuf)) {
+      mkdirSync(dirname(dstPath), { recursive: true });
+      writeFileSync(dstPath, expectedBuf);
+    }
+  }
+  pruneUnexpectedCookerEntries(dstCookerDir, dstCookerDir, expectedFiles);
+
   return true;
+}
+
+export async function syncCliCooker({ repoRoot = DEFAULT_REPO_ROOT } = {}) {
+  const resolvedRoot = resolve(repoRoot);
+  const srcCliPath = resolve(resolvedRoot, 'tools/asset-cooker/cli.mjs');
+  if (!existsSync(srcCliPath)) {
+    throw new Error(`Missing source cooker CLI at '${srcCliPath}'.`);
+  }
+  const cliPkgDir = resolve(resolvedRoot, 'packages/cli');
+  const t0 = performance.now();
+  const staged = await stageCliCooker(resolvedRoot, cliPkgDir, null);
+  const elapsedMs = performance.now() - t0;
+  if (!staged) {
+    throw new Error(`Failed to stage packages/cli/cooker from '${srcCliPath}'.`);
+  }
+  return {
+    ok: true,
+    cookerDir: resolve(cliPkgDir, 'cooker'),
+    elapsedMs,
+  };
 }
 
 export async function buildPackages({
@@ -726,6 +849,42 @@ export async function buildPackages({
       }
     }
 
+    // Bundle single-file MCP App UI HTML for @gerry-engine/mcp
+    if (dirName === 'mcp') {
+      const appIndexHtml = resolve(pkgDir, 'src/app/index.html');
+      const appCssPath = resolve(pkgDir, 'src/app/inspector.css');
+      const appEntryTs = resolve(pkgDir, 'src/app/inspector.ts');
+      if (existsSync(appIndexHtml) && existsSync(appEntryTs)) {
+        const appBundle = await rolldown({
+          input: appEntryTs,
+          plugins: [sharedRewritePlugin],
+        });
+        const generated = await appBundle.generate({
+          format: 'iife',
+          name: 'GerryMcpInspectorApp',
+          codeSplitting: false,
+          minify,
+          sourcemap: false,
+        });
+        await appBundle.close();
+
+        const jsCode = generated.output
+          .filter((chunk) => chunk.type === 'chunk')
+          .map((chunk) => chunk.code)
+          .join('\n')
+          .replace(/<\/script/gi, '<\\/script');
+        const cssCode = existsSync(appCssPath)
+          ? readFileSync(appCssPath, 'utf8').replace(/<\/style/gi, '<\\/style')
+          : '';
+        let html = readFileSync(appIndexHtml, 'utf8');
+        html = html.replace('<!--INLINE_CSS-->', () => `<style>\n${cssCode}\n</style>`);
+        html = html.replace('<!--INLINE_JS-->', () => `<script>\n${jsCode}\n</script>`);
+        const appDistDir = resolve(distDir, 'app');
+        mkdirSync(appDistDir, { recursive: true });
+        writeFileSync(resolve(appDistDir, 'inspector.html'), html, 'utf8');
+      }
+    }
+
     assertCleanDistOutput(distDir);
     built.push({
       name: pkgJson.name,
@@ -748,6 +907,7 @@ export function parseArgs(argv) {
     copyNotices: false,
     minify: true,
     emitDts: true,
+    syncCookerOnly: false,
     help: false,
   };
   let i = argv[0] === '--' ? 1 : 0;
@@ -758,6 +918,7 @@ export function parseArgs(argv) {
     else if (raw === '--copy-notices') opts.copyNotices = true;
     else if (raw === '--no-minify') opts.minify = false;
     else if (raw === '--no-dts') opts.emitDts = false;
+    else if (raw === '--sync-cooker-only') opts.syncCookerOnly = true;
     else if (raw === '--root' || raw.startsWith('--root=')) {
       const val = raw.includes('=') ? raw.slice(raw.indexOf('=') + 1) : argv[++i];
       if (!val) throw new Error('Missing value for --root');
@@ -788,7 +949,14 @@ if (isMain) {
     const opts = parseArgs(process.argv.slice(2));
     if (opts.help) {
       console.log(
-        'Usage: node scripts/build-packages.mjs [--packages a,b] [--wasm-dir <dir>] [--all] [--copy-notices] [--no-minify] [--no-dts]',
+        'Usage: node scripts/build-packages.mjs [--sync-cooker-only] [--packages a,b] [--wasm-dir <dir>] [--all] [--copy-notices] [--no-minify] [--no-dts]',
+      );
+      process.exit(0);
+    }
+    if (opts.syncCookerOnly) {
+      const synced = await syncCliCooker({ repoRoot: opts.root });
+      console.log(
+        `[build-packages] Synced @gerry-engine/cli cooker (${synced.elapsedMs.toFixed(1)} ms)`,
       );
       process.exit(0);
     }

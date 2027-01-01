@@ -22,6 +22,11 @@ import {
   resolveBodyConfigFlags,
   resolveCollisionGroupsU32,
 } from './commands';
+import {
+  type DiagnosticState,
+  emitDiagnostic,
+  GerrySdkError,
+} from './diagnostics';
 import { NONE_ENTITY } from './manifest';
 import type {
   AnimClipOptions,
@@ -30,10 +35,12 @@ import type {
   CharacterOptions,
   CharacterState,
   CollisionEvent,
+  CollisionGroupSpec,
   CrowdBatchOptions,
   Entity,
   JointMotorOptions,
   JointOptions,
+  LiveEntityRecord,
   LocalPoseOptions,
   ParentOptions,
   PhysicsQueryOptions,
@@ -49,6 +56,22 @@ import type {
 } from './types';
 import { EntityHandlePool, type WasmMemoryViews } from './views';
 
+interface EntityInspectMeta {
+  shapeId: number;
+  hasCollider: boolean;
+  scale: number;
+  sensor: boolean;
+  kinematic: boolean;
+  membership: number;
+  filter: number;
+  hasNavAi: boolean;
+  vx: number;
+  vy: number;
+  vz: number;
+  sceneId?: string;
+  stringTags: string[];
+}
+
 /**
  * Sim-thread `World` facade backed by zero-alloc `GameCommand` encoding, generation-checked
  * `Entity` handle tracking, and zero-alloc `readPose` / `onCollision` event dispatch.
@@ -61,14 +84,30 @@ export class GameplayWorld implements World {
   private hostCtx: EngineGameHostContext | null = null;
   private audioTransport: AudioCommandTransport | null = null;
   private readonly shapeSpecsById = new Map<number, ShapeSpec>();
+  private readonly shapeKeysById = new Map<number, string>();
   private bodyCap: number;
   private activeTickIndex = 0;
   private inSetupPhase = true;
+  private inGameSetupPhase = false;
   private inInitPhase = false;
   private initOutboxFlushed = false;
+  private diagState: DiagnosticState | null = null;
 
   private readonly staticBoxes: StaticBoxDesc[] = [];
   private readonly entityTags = new Map<number, number>();
+  private readonly parentByChild = new Map<number, number>();
+  private readonly entityMeta = new Map<number, EntityInspectMeta>();
+  private readonly scratchPose = new Float32Array(7);
+  private readonly scratchCharState: CharacterState = {
+    posX: 0,
+    posY: 0,
+    posZ: 0,
+    transX: 0,
+    transY: 0,
+    transZ: 0,
+    grounded: false,
+    sliding: false,
+  };
   private readonly collisionListeners: Array<(ev: CollisionEvent) => void> = [];
   private cachedDvBuf: ArrayBufferLike | null = null;
   private cachedDv: DataView | null = null;
@@ -121,12 +160,173 @@ export class GameplayWorld implements World {
     this.initOutboxFlushed = false;
   }
 
+  public setDiagnosticState(diag: DiagnosticState | null): void {
+    this.diagState = diag;
+  }
+
+  public setGameSetupPhase(active: boolean): void {
+    this.inGameSetupPhase = active;
+  }
+
+  private guardSetupMutation(methodName: string): void {
+    if (!this.inGameSetupPhase || !this.diagState) return;
+    emitDiagnostic(
+      this.diagState,
+      {
+        code: 'GE_E003',
+        severity: 'warn',
+        phase: 'setup',
+        message: `world.${methodName}() was called inside setup() before world initialization (onInit).`,
+        fix: `Move runtime mutations into g.behavior('init', { start() { ... } }).`,
+        context: { method: `world.${methodName}` },
+      },
+      `GE_E003:world.${methodName}`,
+    );
+  }
+
+  private emitBodyCapacityExhausted(caller: string): void {
+    if (!this.diagState) return;
+    emitDiagnostic(
+      this.diagState,
+      {
+        code: 'GE_E011',
+        severity: 'warn',
+        phase: 'world',
+        message: `world.${caller}() exhausted bodyCapacity (${this.bodyCap}) and returned NONE_ENTITY.`,
+        fix: `Increase manifest.world.bodyCapacity above ${this.bodyCap} or despawn unused entities.`,
+        context: {
+          method: `world.${caller}`,
+          bodyCapacity: this.bodyCap,
+          liveBodies: this.handles.liveCount,
+        },
+      },
+      'GE_E011:bodyCapacity',
+    );
+  }
+
+  private checkScaleMismatch(
+    shapeId: number,
+    shapeSpec: ShapeSpec | undefined,
+    scale: number,
+    sensorOverride: boolean | undefined,
+    allowMismatch: boolean | undefined,
+  ): void {
+    if (!this.diagState || !shapeSpec) return;
+    if (Math.abs(scale - 1) <= 1e-6) return;
+    if (shapeSpec.kind === 'light') return;
+    const isSensor = sensorOverride ?? shapeSpec.sensor ?? false;
+    if (isSensor) return;
+    if (allowMismatch ?? shapeSpec.allowVisualScaleMismatch ?? false) return;
+    const shapeKey = this.shapeKeysById.get(shapeId) ?? String(shapeId);
+    emitDiagnostic(
+      this.diagState,
+      {
+        code: 'GE_E009',
+        severity: 'warn',
+        phase: 'world',
+        message: `BodyDesc.scale (${scale}) differs from 1.0 on physical shape "${shapeKey}". BodyDesc.scale only scales the visual render transform and does NOT rescale the Rapier collider dims.`,
+        fix: 'Size shape dims for scale = 1, create a dedicated shape entry, or set allowVisualScaleMismatch: true.',
+        context: { shapeId, shapeKey, scale, dims: shapeSpec.dims },
+      },
+      `GE_E009:shape:${shapeId}`,
+    );
+  }
+
+  private recordSpawnedEntity(
+    entity: Entity,
+    shapeId: number,
+    shapeSpec: ShapeSpec | undefined,
+    hasCollider: boolean,
+    scale: number,
+    cfg: BodyConfigOptions | undefined,
+    vx = 0,
+    vy = 0,
+    vz = 0,
+  ): void {
+    const groupsSpec = cfg?.collisionGroups ?? shapeSpec?.collisionGroups;
+    const groupsU32 =
+      groupsSpec !== undefined ? resolveCollisionGroupsU32(groupsSpec) : 0xffff_ffff;
+    const sensor = Boolean(cfg?.sensor ?? shapeSpec?.sensor ?? false);
+    const kinVal = cfg?.kinematic ?? shapeSpec?.kinematic ?? false;
+    const kinematic = kinVal === true || kinVal === 'position' || kinVal === 'velocity';
+    const hasNavAi = Boolean(
+      shapeSpec?.ai && (shapeSpec.ai.enabled ?? true) && (shapeSpec.ai.nav ?? true),
+    );
+    this.entityMeta.set(entity >>> 0, {
+      shapeId,
+      hasCollider: hasCollider && shapeSpec?.kind !== 'light',
+      scale,
+      sensor,
+      kinematic,
+      membership: (groupsU32 >>> 16) & 0xffff,
+      filter: groupsU32 & 0xffff,
+      hasNavAi,
+      vx,
+      vy,
+      vz,
+      stringTags: [],
+    });
+  }
+
+  public setEntitySceneMeta(
+    entity: Entity,
+    sceneId: string,
+    stringTags?: readonly string[],
+    collisionGroups?: CollisionGroupSpec,
+    hasNavAi?: boolean,
+  ): void {
+    const key = entity >>> 0;
+    let meta = this.entityMeta.get(key);
+    if (!meta) {
+      meta = {
+        shapeId: -1,
+        hasCollider: true,
+        scale: 1,
+        sensor: false,
+        kinematic: false,
+        membership: 0xffff,
+        filter: 0xffff,
+        hasNavAi: false,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        stringTags: [],
+      };
+      this.entityMeta.set(key, meta);
+    }
+    meta.sceneId = sceneId;
+    if (stringTags && stringTags.length > 0) {
+      meta.stringTags = [...stringTags];
+    }
+    if (collisionGroups !== undefined) {
+      const groupsU32 = resolveCollisionGroupsU32(collisionGroups);
+      meta.membership = (groupsU32 >>> 16) & 0xffff;
+      meta.filter = groupsU32 & 0xffff;
+    }
+    if (hasNavAi !== undefined) {
+      meta.hasNavAi = hasNavAi;
+    }
+  }
+
+  public setEntityAiNav(entity: Entity, hasNavAi: boolean): void {
+    const meta = this.entityMeta.get(entity >>> 0);
+    if (meta) {
+      meta.hasNavAi = hasNavAi;
+    }
+  }
+
   public registerShapeSpecs(
-    list: ReadonlyArray<{ readonly id: ShapeId; readonly spec: ShapeSpec }>,
+    list: ReadonlyArray<{ readonly key?: string; readonly id: ShapeId; readonly spec: ShapeSpec }>,
   ): void {
     this.shapeSpecsById.clear();
+    this.shapeKeysById.clear();
     for (let i = 0; i < list.length; i++) {
-      this.shapeSpecsById.set((list[i]!.id as number) >>> 0, list[i]!.spec);
+      const entry = list[i]!;
+      const id = (entry.id as number) >>> 0;
+      this.shapeSpecsById.set(id, entry.spec);
+      if (entry.key !== undefined) {
+        this.shapeKeysById.set(id, entry.key);
+      }
     }
   }
 
@@ -211,8 +411,10 @@ export class GameplayWorld implements World {
   }
 
   public spawnBody(desc: BodyDesc): Entity {
+    this.guardSetupMutation('spawnBody');
     const entity = this.allocEntityHandle();
     if ((entity >>> 0) === GAME_NONE_ENTITY) {
+      this.emitBodyCapacityExhausted('spawnBody');
       return NONE_ENTITY;
     }
     let flags = desc.renderable === false ? 0 : SPAWN_FLAG_RENDERABLE;
@@ -224,6 +426,14 @@ export class GameplayWorld implements World {
     }
     const shapeId = (desc.shape as number) >>> 0;
     const shapeSpec = this.shapeSpecsById.get(shapeId);
+    const scale = desc.scale ?? 1.0;
+    this.checkScaleMismatch(
+      shapeId,
+      shapeSpec,
+      scale,
+      desc.sensor,
+      desc.allowVisualScaleMismatch,
+    );
     const cohortBucket = (shapeSpec?.cohortBucket ?? shapeId) & 0xff;
     this.ensureInitCommandRoom(4);
     const ok = this.encoder.encodeSpawnBody(
@@ -232,7 +442,7 @@ export class GameplayWorld implements World {
       desc.x,
       desc.y,
       desc.z,
-      desc.scale ?? 1.0,
+      scale,
       desc.tags ?? 0,
       cohortBucket,
       0,
@@ -243,6 +453,10 @@ export class GameplayWorld implements World {
       this.handles.free(entity);
       return NONE_ENTITY;
     }
+    const vx = desc.vx ?? 0;
+    const vy = desc.vy ?? 0;
+    const vz = desc.vz ?? 0;
+    this.recordSpawnedEntity(entity, shapeId, shapeSpec, true, scale, desc, vx, vy, vz);
     if (desc.tags !== undefined && desc.tags !== 0) {
       this.entityTags.set(entity >>> 0, desc.tags >>> 0);
     }
@@ -268,9 +482,6 @@ export class GameplayWorld implements World {
     if (resolveBodyConfigFlags(desc) !== 0) {
       this.encoder.encodeSetBodyConfig(entity, desc);
     }
-    const vx = desc.vx ?? 0;
-    const vy = desc.vy ?? 0;
-    const vz = desc.vz ?? 0;
     if (vx !== 0 || vy !== 0 || vz !== 0) {
       this.encoder.encodeSetVelocity(entity, vx, vy, vz, this.activeTickIndex);
     }
@@ -281,6 +492,7 @@ export class GameplayWorld implements World {
     opts: CrowdBatchOptions,
     outEntities: Entity[] = [],
   ): Entity[] {
+    this.guardSetupMutation('spawnCrowdBatch');
     const count = Math.max(0, opts.count | 0);
     const cols = Math.max(1, opts.columns ?? Math.ceil(Math.sqrt(Math.max(1, count))));
     const strideX = opts.strideX ?? 1.5;
@@ -292,12 +504,22 @@ export class GameplayWorld implements World {
       ? SPAWN_FLAG_RENDERABLE | SPAWN_FLAG_COLLISION_EVENTS
       : SPAWN_FLAG_RENDERABLE;
     const scale = opts.scale ?? 1.0;
+    this.checkScaleMismatch(
+      shapeId,
+      shapeSpec,
+      scale,
+      undefined,
+      opts.allowVisualScaleMismatch,
+    );
     const tags = opts.tags ?? 0;
 
     for (let i = 0; i < count; i++) {
       this.ensureInitCommandRoom(4);
       const entity = this.allocEntityHandle();
-      if ((entity >>> 0) === GAME_NONE_ENTITY) break;
+      if ((entity >>> 0) === GAME_NONE_ENTITY) {
+        this.emitBodyCapacityExhausted('spawnCrowdBatch');
+        break;
+      }
       const col = i % cols;
       const row = (i / cols) | 0;
       const x = opts.originX + col * strideX;
@@ -319,10 +541,12 @@ export class GameplayWorld implements World {
         this.handles.free(entity);
         break;
       }
+      this.recordSpawnedEntity(entity, shapeId, shapeSpec, true, scale, undefined);
       if (tags !== 0) {
         this.entityTags.set(entity >>> 0, tags >>> 0);
       }
       if (opts.navSlot !== undefined) {
+        this.setEntityAiNav(entity, true);
         this.encoder.encodeNavAssign(entity, opts.navSlot, opts.navSpeed ?? 4.0);
       }
       outEntities.push(entity);
@@ -331,9 +555,11 @@ export class GameplayWorld implements World {
   }
 
   public spawnVatEntity(desc: VatEntityDesc): Entity {
+    this.guardSetupMutation('spawnVatEntity');
     this.ensureInitCommandRoom(4);
     const entity = this.allocEntityHandle();
     if ((entity >>> 0) === GAME_NONE_ENTITY) {
+      this.emitBodyCapacityExhausted('spawnVatEntity');
       return NONE_ENTITY;
     }
     const shapeId = desc.shape !== undefined ? (desc.shape as number) >>> 0 : undefined;
@@ -361,6 +587,17 @@ export class GameplayWorld implements World {
       this.handles.free(entity);
       return NONE_ENTITY;
     }
+    this.recordSpawnedEntity(
+      entity,
+      shapeId ?? -1,
+      shapeSpec ?? { kind: 'light', dims: [0.25, 0.25, 0.25] },
+      false,
+      scale,
+      undefined,
+      desc.vx ?? 0,
+      desc.vy ?? 0,
+      desc.vz ?? 0,
+    );
     if (tags !== 0) {
       this.entityTags.set(entity >>> 0, tags >>> 0);
     }
@@ -398,6 +635,7 @@ export class GameplayWorld implements World {
     opts: VatCrowdBatchOptions,
     outEntities: Entity[] = [],
   ): Entity[] {
+    this.guardSetupMutation('spawnVatCrowdBatch');
     const count = Math.max(0, opts.count | 0);
     const cols = Math.max(1, opts.columns ?? Math.ceil(Math.sqrt(Math.max(1, count))));
     const strideX = opts.strideX ?? 1.5;
@@ -419,7 +657,10 @@ export class GameplayWorld implements World {
     for (let i = 0; i < count; i++) {
       this.ensureInitCommandRoom(4);
       const entity = this.allocEntityHandle();
-      if ((entity >>> 0) === GAME_NONE_ENTITY) break;
+      if ((entity >>> 0) === GAME_NONE_ENTITY) {
+        this.emitBodyCapacityExhausted('spawnVatCrowdBatch');
+        break;
+      }
       const col = i % cols;
       const row = (i / cols) | 0;
       const x = opts.originX + col * strideX;
@@ -443,6 +684,14 @@ export class GameplayWorld implements World {
         this.handles.free(entity);
         break;
       }
+      this.recordSpawnedEntity(
+        entity,
+        shapeId ?? -1,
+        shapeSpec ?? { kind: 'light', dims: [0.25, 0.25, 0.25] },
+        false,
+        scale,
+        undefined,
+      );
       if (tags !== 0) {
         this.entityTags.set(entity >>> 0, tags >>> 0);
       }
@@ -452,12 +701,13 @@ export class GameplayWorld implements World {
       this.encoder.encodeSetAnimClip(entity, clipA, clipB, {
         phase,
         rate,
-        variation: i * variationStride,
+        variation: variationStride > 0 ? ((i * variationStride) % 255) + 1 : 0,
         loop: opts.loop,
         hero: opts.hero,
         emitEvents: opts.emitEvents,
       });
       if (opts.navSlot !== undefined) {
+        this.setEntityAiNav(entity, true);
         this.encoder.encodeNavAssign(entity, opts.navSlot, opts.navSpeed ?? 4.0);
       }
       outEntities.push(entity);
@@ -466,6 +716,7 @@ export class GameplayWorld implements World {
   }
 
   public setAnimClip(e: Entity, opts: AnimClipOptions): boolean {
+    this.guardSetupMutation('setAnimClip');
     if (!this.isAlive(e)) return false;
     return this.encoder.encodeSetAnimClip(
       e,
@@ -484,11 +735,15 @@ export class GameplayWorld implements World {
     vy: number,
     vz: number,
   ): Entity {
+    this.guardSetupMutation('spawnBodyAt');
     const entity = this.allocEntityHandle();
     if ((entity >>> 0) === GAME_NONE_ENTITY) {
+      this.emitBodyCapacityExhausted('spawnBodyAt');
       return NONE_ENTITY;
     }
     const shapeId = (shape as number) >>> 0;
+    const shapeSpec = this.shapeSpecsById.get(shapeId);
+    const cohortBucket = (shapeSpec?.cohortBucket ?? shapeId) & 0xff;
     const ok = this.encoder.encodeSpawnBody(
       entity,
       shapeId,
@@ -497,7 +752,7 @@ export class GameplayWorld implements World {
       z,
       1.0,
       0,
-      shapeId & 0xff,
+      cohortBucket,
       0,
       SPAWN_FLAG_RENDERABLE,
       this.activeTickIndex,
@@ -506,6 +761,7 @@ export class GameplayWorld implements World {
       this.handles.free(entity);
       return NONE_ENTITY;
     }
+    this.recordSpawnedEntity(entity, shapeId, shapeSpec, true, 1.0, undefined, vx, vy, vz);
     if (vx !== 0 || vy !== 0 || vz !== 0) {
       this.encoder.encodeSetVelocity(entity, vx, vy, vz, this.activeTickIndex);
     }
@@ -521,8 +777,10 @@ export class GameplayWorld implements World {
     vy: number,
     vz: number,
   ): Entity {
+    this.guardSetupMutation('spawnLight');
     const entity = this.allocEntityHandle();
     if ((entity >>> 0) === GAME_NONE_ENTITY) {
+      this.emitBodyCapacityExhausted('spawnLight');
       return NONE_ENTITY;
     }
     const lightKind = kind === 'orbit' ? 1 : 0;
@@ -541,12 +799,26 @@ export class GameplayWorld implements World {
       this.handles.free(entity);
       return NONE_ENTITY;
     }
+    this.recordSpawnedEntity(
+      entity,
+      -1,
+      { kind: 'light', dims: [0.25, 0.25, 0.25] },
+      false,
+      1.0,
+      undefined,
+      vx,
+      vy,
+      vz,
+    );
     return entity;
   }
 
   public despawn(e: Entity): void {
+    this.guardSetupMutation('despawn');
     if (!this.isAlive(e)) return;
     this.entityTags.delete(e >>> 0);
+    this.parentByChild.delete(e >>> 0);
+    this.entityMeta.delete(e >>> 0);
     this.handles.free(e);
     this.encoder.encodeDespawn(e, this.activeTickIndex);
   }
@@ -560,22 +832,48 @@ export class GameplayWorld implements World {
   }
 
   public teleport(e: Entity, x: number, y: number, z: number): void {
+    this.guardSetupMutation('teleport');
     if (!this.isAlive(e)) return;
     this.encoder.encodeTeleport(e, x, y, z, 0, 0, 0, 1, true, this.activeTickIndex);
   }
 
   public setVelocity(e: Entity, vx: number, vy: number, vz: number): void {
+    this.guardSetupMutation('setVelocity');
     if (!this.isAlive(e)) return;
+    const meta = this.entityMeta.get(e >>> 0);
+    if (meta) {
+      meta.vx = vx;
+      meta.vy = vy;
+      meta.vz = vz;
+    }
     this.encoder.encodeSetVelocity(e, vx, vy, vz, this.activeTickIndex);
   }
 
   public applyImpulse(e: Entity, ix: number, iy: number, iz: number): void {
+    this.guardSetupMutation('applyImpulse');
     if (!this.isAlive(e)) return;
     this.encoder.encodeApplyImpulse(e, ix, iy, iz, 0, 0, 0, this.activeTickIndex);
   }
 
   public setBodyConfig(e: Entity, cfg: BodyConfigOptions): boolean {
+    this.guardSetupMutation('setBodyConfig');
     if (!this.isAlive(e)) return false;
+    const meta = this.entityMeta.get(e >>> 0);
+    if (meta) {
+      if (cfg.sensor !== undefined) meta.sensor = cfg.sensor;
+      if (cfg.kinematic !== undefined) {
+        meta.kinematic =
+          cfg.kinematic === true ||
+          cfg.kinematic === 'position' ||
+          cfg.kinematic === 'velocity';
+      }
+      if (cfg.dynamic) meta.kinematic = false;
+      if (cfg.collisionGroups !== undefined) {
+        const g = resolveCollisionGroupsU32(cfg.collisionGroups);
+        meta.membership = (g >>> 16) & 0xffff;
+        meta.filter = g & 0xffff;
+      }
+    }
     return this.encoder.encodeSetBodyConfig(e, cfg);
   }
 
@@ -676,7 +974,17 @@ export class GameplayWorld implements World {
 
   public addStaticBox(b: StaticBoxDesc): void {
     if (!this.inSetupPhase) {
-      throw new Error('world.addStaticBox() may only be called during setup() before world init');
+      const diag = {
+        code: 'GE_E004' as const,
+        severity: 'error' as const,
+        phase: 'setup',
+        message: 'world.addStaticBox() may only be called during setup() before world init.',
+        fix: 'Move world.addStaticBox(...) directly inside game.setup(g) (not inside behavior hooks).',
+      };
+      if (this.diagState) {
+        emitDiagnostic(this.diagState, diag, 'GE_E004:addStaticBox');
+      }
+      throw new GerrySdkError(diag);
     }
     this.staticBoxes.push(b);
   }
@@ -884,11 +1192,13 @@ export class GameplayWorld implements World {
   }
 
   public createCharacter(e: Entity, opts: CharacterOptions): boolean {
+    this.guardSetupMutation('createCharacter');
     if (!this.isAlive(e)) return false;
     return this.encoder.encodeCharCreate(e, opts);
   }
 
   public moveCharacter(e: Entity, dx: number, dy: number, dz: number): boolean {
+    this.guardSetupMutation('moveCharacter');
     if (!this.isAlive(e)) return false;
     return this.encoder.encodeCharMove(e, dx, dy, dz);
   }
@@ -933,11 +1243,13 @@ export class GameplayWorld implements World {
   }
 
   public removeCharacter(e: Entity): boolean {
+    this.guardSetupMutation('removeCharacter');
     if (!this.isAlive(e)) return false;
     return this.encoder.encodeCharRemove(e);
   }
 
   public createJoint(opts: JointOptions): number {
+    this.guardSetupMutation('createJoint');
     const slot = opts.slot !== undefined ? opts.slot & 0xff : this.nextJointSlot;
     if (opts.slot === undefined) {
       this.nextJointSlot = (this.nextJointSlot + 1) & 0xff;
@@ -956,10 +1268,12 @@ export class GameplayWorld implements World {
   }
 
   public setJointMotor(jointSlot: number, opts: JointMotorOptions): boolean {
+    this.guardSetupMutation('setJointMotor');
     return this.encoder.encodeJointSetMotor(jointSlot, opts);
   }
 
   public removeJoint(jointSlot: number): boolean {
+    this.guardSetupMutation('removeJoint');
     return this.encoder.encodeJointRemove(jointSlot);
   }
 
@@ -968,13 +1282,82 @@ export class GameplayWorld implements World {
     parent: Entity | number,
     opts?: ParentOptions,
   ): boolean {
+    this.guardSetupMutation('setParent');
     if (!this.isAlive(child)) return false;
+    const pNum = (parent as number) >>> 0;
+    if (pNum === GAME_NONE_ENTITY) {
+      this.parentByChild.delete(child >>> 0);
+    } else {
+      this.parentByChild.set(child >>> 0, pNum);
+    }
     return this.encoder.encodeSetParent(child, parent, opts);
   }
 
+  public isSelfOrDescendant(root: Entity, candidate: Entity): boolean {
+    const rootNum = root >>> 0;
+    let cur = candidate >>> 0;
+    if (cur === rootNum) return true;
+    for (let depth = 0; depth < 64; depth++) {
+      const next = this.parentByChild.get(cur);
+      if (next === undefined || next === GAME_NONE_ENTITY) return false;
+      if (next === rootNum) return true;
+      cur = next;
+    }
+    return false;
+  }
+
   public setLocalPose(child: Entity, pose: LocalPoseOptions): boolean {
+    this.guardSetupMutation('setLocalPose');
     if (!this.isAlive(child)) return false;
     return this.encoder.encodeSetLocalPose(child, pose);
+  }
+
+  public inspectLiveEntities(): LiveEntityRecord[] {
+    const out: LiveEntityRecord[] = [];
+    this.handles.forEachAlive((entity) => {
+      const index = (entity >>> 0) & 0xffff;
+      if (this.sim && !this.isAlive(entity)) return;
+      const poseOk = this.readPose(entity, this.scratchPose);
+      const charState = this.readCharacterState(entity, this.scratchCharState);
+      const meta = this.entityMeta.get(entity >>> 0);
+      const shapeId = meta?.shapeId ?? -1;
+      const shapeSpec = shapeId >= 0 ? this.shapeSpecsById.get(shapeId) : undefined;
+      const shapeKey = shapeId >= 0 ? this.shapeKeysById.get(shapeId) : undefined;
+      const x = poseOk ? this.scratchPose[0]! : charState ? charState.posX : 0;
+      const y = poseOk ? this.scratchPose[1]! : charState ? charState.posY : 0;
+      const z = poseOk ? this.scratchPose[2]! : charState ? charState.posZ : 0;
+      out.push({
+        entity,
+        index,
+        shapeId,
+        ...(shapeKey !== undefined ? { shapeKey } : {}),
+        ...(meta?.sceneId !== undefined ? { sceneId: meta.sceneId } : {}),
+        x,
+        y,
+        z,
+        qx: poseOk ? this.scratchPose[3]! : 0,
+        qy: poseOk ? this.scratchPose[4]! : 0,
+        qz: poseOk ? this.scratchPose[5]! : 0,
+        qw: poseOk ? this.scratchPose[6]! : 1,
+        vx: meta?.vx ?? 0,
+        vy: meta?.vy ?? 0,
+        vz: meta?.vz ?? 0,
+        scale: meta?.scale ?? 1,
+        dims: shapeSpec ? shapeSpec.dims : [0, 0, 0],
+        shapeKind:
+          meta && !meta.hasCollider ? 'light' : shapeSpec ? shapeSpec.kind : 'unknown',
+        tags: this.entityTags.get(entity >>> 0) ?? 0,
+        stringTags: meta ? [...meta.stringTags] : [],
+        sensor: meta?.sensor ?? false,
+        kinematic: meta?.kinematic ?? false,
+        collisionGroupMembership: meta?.membership ?? 0xffff,
+        collisionGroupFilter: meta?.filter ?? 0xffff,
+        isCharacter: charState !== null,
+        grounded: charState?.grounded ?? false,
+        hasNavAi: meta?.hasNavAi ?? false,
+      });
+    });
+    return out;
   }
 
   public onCollision(fn: (ev: CollisionEvent) => void): () => void {

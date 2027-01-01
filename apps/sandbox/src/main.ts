@@ -33,9 +33,18 @@ function mountInspectorCompanion(): void {
   shell.id = 'ge-inspector-companion';
   shell.className = 'ge-companion-shell';
 
+  const header = document.createElement('div');
+  header.className = 'ge-companion-head';
+
   const title = document.createElement('h1');
   title.className = 'ge-foundry-title';
-  title.textContent = 'GERRY ENGINE — LIVE INSPECTOR COMPANION';
+  title.textContent = 'GERRY ENGINE v0.6.1 — LIVE INSPECTOR COMPANION';
+
+  const badge = document.createElement('span');
+  badge.className = 'ge-foundry-badge';
+  badge.textContent = 'BroadcastChannel · Live Snapshot';
+
+  header.append(title, badge);
 
   const status = document.createElement('p');
   status.className = 'ge-inspector-telemetry';
@@ -45,7 +54,7 @@ function mountInspectorCompanion(): void {
   pre.className = 'ge-companion-pre';
   pre.textContent = 'Waiting for snapshot from main viewport tab…';
 
-  shell.append(title, status, pre);
+  shell.append(header, status, pre);
   root.appendChild(shell);
 
   if (typeof BroadcastChannel !== 'function') {

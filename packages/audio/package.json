@@ -1,14 +1,14 @@
 {
   "name": "@gerry-engine/audio",
-  "version": "0.4.0",
-  "license": "Apache-2.0 OR MIT",
+  "version": "0.6.1",
+  "license": "CC-BY-4.0",
   "description": "Ergonomic 3D psychoacoustic WebAudio/Wasm spatial audio engine (ITD/ILD/HRIR, 5-ray occlusion, FDN reverb, 5-bus ducking, IMA-ADPCM banks) for games & 3D web apps.",
   "repository": {
     "type": "git",
     "url": "https://github.com/ClaudTheToad/gerry-engine.git",
     "directory": "packages/audio"
   },
-  "homepage": "https://claudthetoad.github.io/gerry-engine/",
+  "homepage": "https://github.com/ClaudTheToad/gerry-engine",
   "bugs": {
     "url": "https://github.com/ClaudTheToad/gerry-engine/issues"
   },
@@ -48,8 +48,7 @@
   },
   "files": [
     "dist",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
+    "LICENSE-CC-BY-4.0",
     "THIRD_PARTY_NOTICES.md",
     "README.md"
   ],
@@ -59,6 +58,6 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@gerry-engine/audio-host": "^0.4.0"
+    "@gerry-engine/audio-host": "^0.6.1"
   }
 }

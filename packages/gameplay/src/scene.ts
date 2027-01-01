@@ -1,22 +1,33 @@
 import {
+  AI_AGENT_FLAG_NAV,
+  AI_AGENT_FLAG_TARGETABLE,
   GAME_NONE_ENTITY,
   GcolStatus,
 } from '@gerry-engine/abi';
 import type { DynamicLightDesc, ProjectedDecalDesc } from '@gerry-engine/renderer-webgpu';
+import {
+  LOOK_DEV_PRESETS,
+  resolveLookDev,
+  type LookDevConfig,
+  type LookDevPatch,
+  type LookFogPatch,
+  type LookPresetName,
+} from '@gerry-engine/renderer-webgpu/look';
 import type { EngineGameHostContext } from '@gerry-engine/runtime';
 import type * as THREE from 'three';
 import {
   type DisposableHandle,
-  applySceneEnvironment,
-  fetchImageTexture,
-  loadGltfAsset,
   parseColorHex,
-  registerManifestAssets,
-  registerSceneHeroArchetype,
-  registerSceneVatArchetype,
+  pickSurfaceAndFxMaterialFields,
   resolveAssetUrl,
   uploadSoundManifestEntries,
-} from './assets';
+} from './asset-utils';
+import {
+  type DiagnosticState,
+  emitDiagnostic,
+  GerrySdkError,
+  suggestClosestKey,
+} from './diagnostics';
 import {
   SceneBundleAssetResolver,
   type SceneBundleEntriesInput,
@@ -48,6 +59,7 @@ import type {
   SceneCameraWaypoint,
   SceneDynamicLightSpec,
   SceneEntitySpec,
+  SceneEnvironmentSpec,
   SceneFacade,
   SceneProjectedDecalSpec,
   ShapeId,
@@ -137,6 +149,107 @@ export function computeLookAtQuaternion(
   return [qx, qy, qz, qw];
 }
 
+function mergeLookPatchPair(prev: LookDevPatch | null, next: LookDevPatch): LookDevPatch {
+  if (!prev || next.preset !== undefined) {
+    return next;
+  }
+  return {
+    ...prev,
+    ...next,
+    ...(prev.sky || next.sky ? { sky: { ...prev.sky, ...next.sky } } : {}),
+    ...(prev.sun || next.sun ? { sun: { ...prev.sun, ...next.sun } } : {}),
+    ...(prev.hemisphere || next.hemisphere
+      ? { hemisphere: { ...prev.hemisphere, ...next.hemisphere } }
+      : {}),
+    ...(prev.ibl || next.ibl ? { ibl: { ...prev.ibl, ...next.ibl } } : {}),
+    ...(prev.fog || next.fog ? { fog: { ...prev.fog, ...next.fog } } : {}),
+    ...(prev.probes || next.probes ? { probes: { ...prev.probes, ...next.probes } } : {}),
+    ...(prev.post || next.post
+      ? {
+          post: {
+            ...prev.post,
+            ...next.post,
+            ...(prev.post?.bloom || next.post?.bloom
+              ? { bloom: { ...prev.post?.bloom, ...next.post?.bloom } }
+              : {}),
+            ...(prev.post?.grade || next.post?.grade
+              ? { grade: { ...prev.post?.grade, ...next.post?.grade } }
+              : {}),
+            ...(prev.post?.gtao || next.post?.gtao
+              ? { gtao: { ...prev.post?.gtao, ...next.post?.gtao } }
+              : {}),
+            ...(prev.post?.ssao || next.post?.ssao
+              ? { ssao: { ...prev.post?.ssao, ...next.post?.ssao } }
+              : {}),
+            ...(prev.post?.contactShadows || next.post?.contactShadows
+              ? {
+                  contactShadows: {
+                    ...prev.post?.contactShadows,
+                    ...next.post?.contactShadows,
+                  },
+                }
+              : {}),
+            ...(prev.post?.godrays || next.post?.godrays
+              ? { godrays: { ...prev.post?.godrays, ...next.post?.godrays } }
+              : {}),
+            ...(prev.post?.localVolumetric || next.post?.localVolumetric
+              ? {
+                  localVolumetric: {
+                    ...prev.post?.localVolumetric,
+                    ...next.post?.localVolumetric,
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+export function sceneEnvToLookPatch(env: SceneEnvironmentSpec): LookDevPatch | null {
+  const f = env.fog;
+  const hasV06Fog = Boolean(
+    f &&
+      (f.mode !== undefined ||
+        f.baseHeight !== undefined ||
+        f.heightFalloff !== undefined ||
+        f.inscatterColor !== undefined ||
+        f.inscatterPower !== undefined ||
+        f.maxOpacity !== undefined),
+  );
+  const hasV06 = Boolean(
+    env.preset !== undefined ||
+      env.sky !== undefined ||
+      env.sun !== undefined ||
+      env.hemisphere !== undefined ||
+      env.ibl !== undefined ||
+      env.post !== undefined ||
+      env.probes !== undefined ||
+      hasV06Fog,
+  );
+  if (!hasV06) return null;
+  let fogPatch: LookFogPatch | undefined;
+  if (f) {
+    const { type: legacyFogType, ...restFog } = f;
+    fogPatch = {
+      ...restFog,
+      ...(restFog.mode === undefined && legacyFogType !== undefined
+        ? { mode: legacyFogType }
+        : {}),
+    };
+  }
+  return {
+    ...(env.preset !== undefined ? { preset: env.preset } : {}),
+    ...(env.sky !== undefined ? { sky: env.sky } : {}),
+    ...(env.sun !== undefined ? { sun: env.sun } : {}),
+    ...(env.hemisphere !== undefined ? { hemisphere: env.hemisphere } : {}),
+    ...(env.ibl !== undefined ? { ibl: env.ibl } : {}),
+    ...(fogPatch !== undefined ? { fog: fogPatch } : {}),
+    ...(env.post !== undefined ? { post: env.post } : {}),
+    ...(env.probes !== undefined ? { probes: env.probes } : {}),
+  };
+}
+
 function convertSceneLights(
   lights: readonly SceneDynamicLightSpec[],
 ): DynamicLightDesc[] {
@@ -190,15 +303,39 @@ function normalizeColorTupleOrHex(
 
 export function validateSceneTopologicalEntities(
   entities: readonly SceneEntitySpec[],
+  diagState?: DiagnosticState | null,
 ): void {
+  const reportTopologyError = (msg: string, fix: string, context?: Record<string, unknown>): never => {
+    const diag = {
+      code: 'GE_E007' as const,
+      severity: 'error' as const,
+      phase: 'scene',
+      message: msg,
+      fix,
+      context,
+    };
+    if (diagState) {
+      emitDiagnostic(diagState, diag);
+    }
+    throw new GerrySdkError(diag);
+  };
+
   const indexById = new Map<string, number>();
   for (let i = 0; i < entities.length; i++) {
     const ent = entities[i]!;
     if (!ent.id) {
-      throw new Error(`Scene entity at index ${i} is missing non-empty id`);
+      reportTopologyError(
+        `Scene entity at index ${i} is missing non-empty id`,
+        'Ensure every entity in scene.entities has a unique non-empty string id.',
+        { index: i },
+      );
     }
     if (indexById.has(ent.id)) {
-      throw new Error(`Duplicate scene entity id '${ent.id}'`);
+      reportTopologyError(
+        `Duplicate scene entity id '${ent.id}'`,
+        'Give each entity in scene.entities a unique id.',
+        { entityId: ent.id, index: i },
+      );
     }
     indexById.set(ent.id, i);
   }
@@ -208,11 +345,20 @@ export function validateSceneTopologicalEntities(
     if (!ent.parent) continue;
     const pIdx = indexById.get(ent.parent);
     if (pIdx === undefined) {
-      throw new Error(`Scene entity '${ent.id}' references missing parent '${ent.parent}'`);
+      const suggestion = suggestClosestKey(ent.parent, indexById.keys());
+      reportTopologyError(
+        `Scene entity '${ent.id}' references missing parent '${ent.parent}'`,
+        suggestion
+          ? `Did you mean '${suggestion}'? Declare parent before child in scene.entities.`
+          : 'Declare the parent entity in scene.entities before referencing it in ent.parent.',
+        { entityId: ent.id, parent: ent.parent, ...(suggestion ? { suggestion } : {}) },
+      );
     }
-    if (pIdx > i) {
-      throw new Error(
+    if (pIdx! > i) {
+      reportTopologyError(
         `Scene entities must be topologically ordered (parent before child): '${ent.id}' (index ${i}) appears before '${ent.parent}' (index ${pIdx})`,
+        `Move parent '${ent.parent}' earlier than '${ent.id}' in scene.entities.`,
+        { entityId: ent.id, index: i, parent: ent.parent, parentIndex: pIdx },
       );
     }
   }
@@ -224,7 +370,11 @@ export function validateSceneTopologicalEntities(
       const st = visited.get(cur.id);
       if (st === 2) break;
       if (st === 1) {
-        throw new Error(`Scene entity parent cycle detected at '${cur.id}'`);
+        reportTopologyError(
+          `Scene entity parent cycle detected at '${cur.id}'`,
+          'Break the parent reference cycle so scene.entities forms a DAG.',
+          { entityId: cur.id, chain },
+        );
       }
       visited.set(cur.id, 1);
       chain.push(cur.id);
@@ -244,6 +394,7 @@ export interface GameplaySceneDeps {
   readonly shapeSpecs?: ReadonlyMap<number, ShapeSpec>;
   readonly soundIds: Record<string, SoundId>;
   readonly disposables: DisposableHandle[];
+  readonly diagState?: DiagnosticState | null;
 }
 
 /**
@@ -273,14 +424,22 @@ export class GameplayScene implements SceneFacade {
   private precommittedBootSceneUrl: string | null = null;
   private pendingLights: readonly SceneDynamicLightSpec[] | null = null;
   private pendingDecals: readonly SceneProjectedDecalSpec[] | null = null;
+  private lookConfig: LookDevConfig = LOOK_DEV_PRESETS['foundry-breach'];
+  private pendingLookPatch: LookDevPatch | null = null;
+  private diagState: DiagnosticState | null;
 
   constructor(deps: GameplaySceneDeps) {
     this.deps = deps;
+    this.diagState = deps.diagState ?? null;
+  }
+
+  public setDiagnosticState(diag: DiagnosticState | null): void {
+    this.diagState = diag;
   }
 
   public bindContext(ctx: EngineGameHostContext | null): void {
     this.hostCtx = ctx;
-    if (ctx?.renderer) {
+    if (ctx?.renderer && !ctx.headless) {
       if (
         this.pendingLights &&
         typeof ctx.renderer.setDynamicLights === 'function'
@@ -295,7 +454,37 @@ export class GameplayScene implements SceneFacade {
         ctx.renderer.setProjectedDecals(convertSceneDecals(this.pendingDecals));
         this.pendingDecals = null;
       }
+      if (
+        this.pendingLookPatch &&
+        typeof ctx.renderer.applyLookDev === 'function'
+      ) {
+        this.lookConfig = ctx.renderer.applyLookDev(this.pendingLookPatch);
+        this.pendingLookPatch = null;
+      }
     }
+  }
+
+  public setLook(patch: LookDevPatch): void {
+    this.lookConfig = resolveLookDev(patch, this.lookConfig);
+    const renderer = !this.hostCtx?.headless ? this.hostCtx?.renderer : null;
+    if (renderer && typeof renderer.applyLookDev === 'function') {
+      this.pendingLookPatch = null;
+      this.lookConfig = renderer.applyLookDev(patch);
+    } else {
+      this.pendingLookPatch = mergeLookPatchPair(this.pendingLookPatch, patch);
+    }
+  }
+
+  public applyLookPreset(preset: LookPresetName): void {
+    this.setLook({ preset });
+  }
+
+  public getLook(): LookDevConfig {
+    const renderer = !this.hostCtx?.headless ? this.hostCtx?.renderer : null;
+    if (renderer && typeof renderer.getLookDev === 'function') {
+      this.lookConfig = renderer.getLookDev();
+    }
+    return this.lookConfig;
   }
 
   public setLights(lights: readonly SceneDynamicLightSpec[]): void {
@@ -468,36 +657,57 @@ export class GameplayScene implements SceneFacade {
       bundleDigestHex = unpacked.containerDigestHex;
     } else if (typeof urlOrData === 'string') {
       resolvedUrl = resolveAssetUrl(urlOrData, hostSceneHref);
-      const resp = await fetch(resolvedUrl);
-      if (!resp.ok) {
-        throw new Error(`Failed to fetch scene (${resolvedUrl}): HTTP ${resp.status}`);
-      }
-      if (isGscnbUrl(resolvedUrl)) {
-        const rawBuf = await resp.arrayBuffer();
-        const unpacked = unpackGameplaySceneBundle(rawBuf);
-        scene = unpacked.manifest;
-        this.sceneBaseUrl = resolvedUrl;
-        this.bundleResolver = new SceneBundleAssetResolver(unpacked.entries, resolvedUrl);
-        bundleCollisionBytes = unpacked.gcolBytes;
-        bundleDigestHex = unpacked.containerDigestHex;
-      } else if (typeof resp.arrayBuffer === 'function') {
-        const rawBuf = await resp.arrayBuffer();
-        if (hasGscnbMagic(rawBuf)) {
+      const readAssetBytes = this.hostCtx?.readAssetBytes;
+      if (readAssetBytes && !/^https?:\/\//i.test(urlOrData)) {
+        const rawBytes = await readAssetBytes(urlOrData);
+        const copiedBuf = rawBytes.buffer.slice(
+          rawBytes.byteOffset,
+          rawBytes.byteOffset + rawBytes.byteLength,
+        );
+        if (isGscnbUrl(urlOrData) || hasGscnbMagic(rawBytes)) {
+          const unpacked = unpackGameplaySceneBundle(rawBytes);
+          scene = unpacked.manifest;
+          this.sceneBaseUrl = urlOrData;
+          this.bundleResolver = new SceneBundleAssetResolver(unpacked.entries, urlOrData);
+          bundleCollisionBytes = unpacked.gcolBytes;
+          bundleDigestHex = unpacked.containerDigestHex;
+        } else {
+          scene = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(copiedBuf)) as GerrySceneV1;
+          this.sceneBaseUrl = urlOrData;
+          this.bundleResolver = null;
+        }
+      } else {
+        const resp = await fetch(resolvedUrl);
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch scene (${resolvedUrl}): HTTP ${resp.status}`);
+        }
+        if (isGscnbUrl(resolvedUrl)) {
+          const rawBuf = await resp.arrayBuffer();
           const unpacked = unpackGameplaySceneBundle(rawBuf);
           scene = unpacked.manifest;
           this.sceneBaseUrl = resolvedUrl;
           this.bundleResolver = new SceneBundleAssetResolver(unpacked.entries, resolvedUrl);
           bundleCollisionBytes = unpacked.gcolBytes;
           bundleDigestHex = unpacked.containerDigestHex;
+        } else if (typeof resp.arrayBuffer === 'function') {
+          const rawBuf = await resp.arrayBuffer();
+          if (hasGscnbMagic(rawBuf)) {
+            const unpacked = unpackGameplaySceneBundle(rawBuf);
+            scene = unpacked.manifest;
+            this.sceneBaseUrl = resolvedUrl;
+            this.bundleResolver = new SceneBundleAssetResolver(unpacked.entries, resolvedUrl);
+            bundleCollisionBytes = unpacked.gcolBytes;
+            bundleDigestHex = unpacked.containerDigestHex;
+          } else {
+            scene = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBuf)) as GerrySceneV1;
+            this.sceneBaseUrl = resolvedUrl;
+            this.bundleResolver = null;
+          }
         } else {
-          scene = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBuf)) as GerrySceneV1;
+          scene = (await resp.json()) as GerrySceneV1;
           this.sceneBaseUrl = resolvedUrl;
           this.bundleResolver = null;
         }
-      } else {
-        scene = (await resp.json()) as GerrySceneV1;
-        this.sceneBaseUrl = resolvedUrl;
-        this.bundleResolver = null;
       }
     } else {
       scene = urlOrData;
@@ -511,7 +721,7 @@ export class GameplayScene implements SceneFacade {
     }
 
     if (scene.entities && scene.entities.length > 0) {
-      validateSceneTopologicalEntities(scene.entities);
+      validateSceneTopologicalEntities(scene.entities, this.diagState);
     }
 
     const isInitialBootWithPrecommittedGcol =
@@ -578,12 +788,22 @@ export class GameplayScene implements SceneFacade {
           : gcolKey === this.committedGcolHref;
 
         if (!alreadyCommitted) {
-          if (!gcolBytes && gcolHref) {
-            const gcolResp = await fetch(gcolHref);
-            if (!gcolResp.ok) {
-              throw new Error(`Failed to fetch scene collision ${gcolHref}: HTTP ${gcolResp.status}`);
+          if (!gcolBytes && (gcolRef || gcolHref)) {
+            if (ctx.readAssetBytes && !/^https?:\/\//i.test(gcolRef ?? gcolHref ?? '')) {
+              try {
+                gcolBytes = await ctx.readAssetBytes(gcolHref ?? gcolRef!);
+              } catch {
+                if (gcolRef && gcolRef !== gcolHref) {
+                  gcolBytes = await ctx.readAssetBytes(gcolRef);
+                }
+              }
+            } else if (gcolHref) {
+              const gcolResp = await fetch(gcolHref);
+              if (!gcolResp.ok) {
+                throw new Error(`Failed to fetch scene collision ${gcolHref}: HTTP ${gcolResp.status}`);
+              }
+              gcolBytes = new Uint8Array(await gcolResp.arrayBuffer());
             }
-            gcolBytes = new Uint8Array(await gcolResp.arrayBuffer());
           }
           if (
             gcolBytes &&
@@ -638,19 +858,44 @@ export class GameplayScene implements SceneFacade {
       }
     }
 
-    // 3. Environment (IBL / Fog / Ambient)
-    if (scene.environment && ctx) {
-      await applySceneEnvironment(ctx, scene.environment, baseUrl, activeBundle);
+    const isHeadless = Boolean(ctx?.headless) || ctx?.renderer === null;
+    const renderer = !isHeadless && ctx?.renderer ? ctx.renderer : null;
+    const gpuAssets =
+      renderer !== null &&
+      (scene.environment || scene.staticChunks || scene.decals || scene.assets)
+        ? await import('./assets')
+        : null;
+
+    // 3. Environment (IBL / Look-Dev / Fog / Ambient)
+    if (scene.environment) {
+      if (ctx && renderer && gpuAssets) {
+        await gpuAssets.applySceneEnvironment(
+          ctx,
+          scene.environment,
+          baseUrl,
+          activeBundle,
+          this.deps.disposables,
+        );
+        if (typeof renderer.getLookDev === 'function' && sceneEnvToLookPatch(scene.environment)) {
+          this.lookConfig = renderer.getLookDev();
+        }
+      } else {
+        const headlessPatch = sceneEnvToLookPatch(scene.environment);
+        if (headlessPatch) {
+          this.lookConfig = resolveLookDev(headlessPatch, this.lookConfig);
+        }
+      }
     }
 
     // 4. Static World Chunks (load LOD & chunk assets concurrently, register handles deterministically)
     if (
       scene.staticChunks &&
-      ctx?.renderer &&
-      (typeof ctx.renderer.loadStaticWorldChunk === 'function' ||
-        typeof ctx.renderer.addStaticWorldChunk === 'function')
+      renderer &&
+      gpuAssets &&
+      (typeof renderer.loadStaticWorldChunk === 'function' ||
+        typeof renderer.addStaticWorldChunk === 'function')
     ) {
-      const streamer = (ctx.renderer as {
+      const streamer = (renderer as {
         streamer?: {
           loadGltf?: (url: string) => Promise<unknown>;
           loadGltfFromBuffer?: (data: ArrayBuffer | string, path?: string) => Promise<unknown>;
@@ -678,7 +923,7 @@ export class GameplayScene implements SceneFacade {
                     (typeof streamer.parseGltf === 'function' ||
                       typeof streamer.loadGltfFromBuffer === 'function');
                   if (canLoadBundledLod || typeof streamer.loadGltf === 'function') {
-                    return loadGltfAsset(ctx.renderer, lodUrl, activeBundle, undefined, rawLod);
+                    return gpuAssets.loadGltfAsset(renderer, lodUrl, activeBundle, undefined, rawLod);
                   }
                   return Promise.resolve();
                 }),
@@ -689,6 +934,10 @@ export class GameplayScene implements SceneFacade {
             chunkId,
             castShadow: chunk.castShadow,
             receiveShadow: chunk.receiveShadow,
+            ...pickSurfaceAndFxMaterialFields(chunk),
+            ...(chunk.materialOverrides !== undefined
+              ? { materialOverrides: chunk.materialOverrides }
+              : {}),
             excludeNodes: chunk.excludeNodes,
             excludePrefixes: chunk.excludePrefixes,
             dynamicNodes: chunk.dynamicNodes,
@@ -698,12 +947,12 @@ export class GameplayScene implements SceneFacade {
           const canParseBundledChunk =
             activeBundle !== null &&
             (activeBundle.has(rawPrimary) || activeBundle.has(chunkUrl)) &&
-            typeof ctx.renderer.addStaticWorldChunk === 'function' &&
+            typeof renderer.addStaticWorldChunk === 'function' &&
             (typeof streamer?.loadGltfFromBuffer === 'function' ||
               typeof streamer?.parseGltf === 'function');
           if (canParseBundledChunk) {
-            const gltf = await loadGltfAsset(
-              ctx.renderer,
+            const gltf = await gpuAssets.loadGltfAsset(
+              renderer,
               chunkUrl,
               activeBundle,
               undefined,
@@ -711,7 +960,7 @@ export class GameplayScene implements SceneFacade {
             );
             return { chunk, gltf, chunkOpts, bundled: true as const };
           }
-          const resolvedHandle = await ctx.renderer.loadStaticWorldChunk(chunkUrl, chunkOpts);
+          const resolvedHandle = await renderer.loadStaticWorldChunk(chunkUrl, chunkOpts);
           return { chunk, resolvedHandle, bundled: false as const };
         }),
       );
@@ -720,7 +969,7 @@ export class GameplayScene implements SceneFacade {
         if (!item) continue;
         const resolvedHandle = item.bundled
           ? (() => {
-              const h = ctx.renderer.addStaticWorldChunk(item.gltf as never, item.chunkOpts);
+              const h = renderer.addStaticWorldChunk(item.gltf as never, item.chunkOpts);
               streamer?.trackMaterialSlots?.(h.group);
               return h;
             })()
@@ -765,12 +1014,12 @@ export class GameplayScene implements SceneFacade {
     }
 
     // 5. Clustered Dynamic Lights & Projected Decals
-    if (scene.lights && ctx?.renderer && typeof ctx.renderer.setDynamicLights === 'function') {
+    if (scene.lights && renderer && typeof renderer.setDynamicLights === 'function') {
       this.pendingLights = null;
-      ctx.renderer.setDynamicLights(convertSceneLights(scene.lights));
+      renderer.setDynamicLights(convertSceneLights(scene.lights));
     }
 
-    if (scene.decals && ctx?.renderer) {
+    if (scene.decals && renderer) {
       const decalsRaw = scene.decals;
       const decalObj = Array.isArray(decalsRaw)
         ? null
@@ -787,9 +1036,9 @@ export class GameplayScene implements SceneFacade {
         : ((decalObj?.items ?? []) as NonNullable<
             Exclude<typeof decalsRaw, readonly unknown[]>['items']
           >);
-      if (decalObj?.atlas && typeof ctx.renderer.registerDecalAtlas === 'function') {
+      if (decalObj?.atlas && typeof renderer.registerDecalAtlas === 'function' && gpuAssets) {
         const loadTex = async (u: string, srgb: boolean): Promise<THREE.Texture> => {
-          const t = await fetchImageTexture(
+          const t = await gpuAssets.fetchImageTexture(
             resolveAssetUrl(u, baseUrl),
             srgb,
             activeBundle,
@@ -804,11 +1053,11 @@ export class GameplayScene implements SceneFacade {
           decalObj.atlas.normalUrl ? loadTex(decalObj.atlas.normalUrl, false) : Promise.resolve(null),
           decalObj.atlas.ormUrl ? loadTex(decalObj.atlas.ormUrl, false) : Promise.resolve(null),
         ]);
-        ctx.renderer.registerDecalAtlas({ albedoMap, normalMap, ormMap });
+        renderer.registerDecalAtlas({ albedoMap, normalMap, ormMap });
       }
-      if (decalItems.length > 0 && typeof ctx.renderer.setProjectedDecals === 'function') {
+      if (decalItems.length > 0 && typeof renderer.setProjectedDecals === 'function') {
         this.pendingDecals = null;
-        ctx.renderer.setProjectedDecals(convertSceneDecals(decalItems as readonly SceneProjectedDecalSpec[]));
+        renderer.setProjectedDecals(convertSceneDecals(decalItems as readonly SceneProjectedDecalSpec[]));
       }
     }
 
@@ -912,20 +1161,24 @@ export class GameplayScene implements SceneFacade {
 
       if (ctx) {
         await Promise.all([
-          extraShapes.length > 0
-            ? registerManifestAssets(ctx, extraShapes, baseUrl, this.deps.disposables, activeBundle)
+          extraShapes.length > 0 && gpuAssets
+            ? gpuAssets.registerManifestAssets(ctx, extraShapes, baseUrl, this.deps.disposables, activeBundle)
             : Promise.resolve(),
-          ...vatItems.map((item) =>
-            registerSceneVatArchetype(
-              ctx,
-              item.spec,
-              item.fallback,
-              baseUrl,
-              this.deps.disposables,
-              activeBundle,
-            ),
-          ),
-          ...heroes.map((h) => registerSceneHeroArchetype(ctx, h, baseUrl, activeBundle)),
+          ...(gpuAssets
+            ? vatItems.map((item) =>
+                gpuAssets.registerSceneVatArchetype(
+                  ctx,
+                  item.spec,
+                  item.fallback,
+                  baseUrl,
+                  this.deps.disposables,
+                  activeBundle,
+                ),
+              )
+            : []),
+          ...(gpuAssets
+            ? heroes.map((h) => gpuAssets.registerSceneHeroArchetype(ctx, h, baseUrl, activeBundle))
+            : []),
           Object.keys(soundsToUpload).length > 0
             ? uploadSoundManifestEntries(ctx, soundsToUpload, sceneSoundIds, baseUrl, activeBundle)
             : Promise.resolve(),
@@ -1063,10 +1316,68 @@ export class GameplayScene implements SceneFacade {
       );
     };
 
+    const allKnownSoundKeys = [
+      ...Object.keys(this.deps.soundIds),
+      ...Object.keys(sceneSoundIds),
+      'builtin:rifleShot',
+      'builtin:ricochet',
+      'builtin:footstep',
+      'builtin:explosion',
+      'builtin:ping',
+      'builtin:dialogue',
+      'builtin:music',
+      'builtin:ambience',
+    ];
+
+    const reportUnknownSound = (ref: string, source: string): void => {
+      if (!this.diagState) return;
+      const suggestion = suggestClosestKey(ref, allKnownSoundKeys);
+      emitDiagnostic(
+        this.diagState,
+        {
+          code: 'GE_E008',
+          severity: 'warn',
+          phase: 'scene',
+          message: `Unknown sound reference "${ref}" in ${source}.`,
+          fix: suggestion
+            ? `Did you mean "${suggestion}"? Declare it in manifest.sounds or scene.assets.sounds.`
+            : 'Declare the sound in manifest.sounds or scene.assets.sounds, or use a valid builtin:* identifier.',
+          context: { sound: ref, source, ...(suggestion ? { suggestion } : {}) },
+        },
+        `GE_E008:${source}:${ref}`,
+      );
+    };
+
     const prefabs = scene.prefabs ?? {};
+    const prefabKeys = Object.keys(prefabs);
+    const shapeKeys = Object.keys(this.deps.shapeIds);
     if (scene.entities) {
       for (const rawEnt of scene.entities) {
-        const prefabBase = rawEnt.prefab ? prefabs[rawEnt.prefab] : undefined;
+        let prefabBase: Partial<SceneEntitySpec> | undefined;
+        if (rawEnt.prefab !== undefined) {
+          prefabBase = prefabs[rawEnt.prefab];
+          if (!prefabBase && this.diagState) {
+            const suggestion = suggestClosestKey(rawEnt.prefab, prefabKeys);
+            emitDiagnostic(
+              this.diagState,
+              {
+                code: 'GE_E006',
+                severity: 'warn',
+                phase: 'scene',
+                message: `Scene entity "${rawEnt.id}" references unknown prefab "${rawEnt.prefab}".`,
+                fix: suggestion
+                  ? `Did you mean "${suggestion}"? Check scene.prefabs.`
+                  : 'Add the prefab definition under scene.prefabs or fix the typo.',
+                context: {
+                  entityId: rawEnt.id,
+                  prefab: rawEnt.prefab,
+                  ...(suggestion ? { suggestion } : {}),
+                },
+              },
+              `GE_E006:prefab:${rawEnt.prefab}`,
+            );
+          }
+        }
         const ent: SceneEntitySpec = prefabBase
           ? {
               ...prefabBase,
@@ -1077,13 +1388,50 @@ export class GameplayScene implements SceneFacade {
             }
           : rawEnt;
 
-        const shapeKey: ShapeId =
-          typeof ent.shape === 'string'
-            ? (this.deps.shapeIds[ent.shape] ?? (0 as ShapeId))
-            : ent.shape !== undefined
-              ? (ent.shape as ShapeId)
-              : (this.deps.shapeIds[Object.keys(this.deps.shapeIds)[0] ?? ''] ??
-                (0 as ShapeId));
+        let shapeKey: ShapeId;
+        if (typeof ent.shape === 'string') {
+          const foundShape = this.deps.shapeIds[ent.shape];
+          if (foundShape === undefined && this.diagState) {
+            const suggestion = suggestClosestKey(ent.shape, shapeKeys);
+            emitDiagnostic(
+              this.diagState,
+              {
+                code: 'GE_E006',
+                severity: 'warn',
+                phase: 'scene',
+                message: `Scene entity "${ent.id}" references unknown shape "${ent.shape}".`,
+                fix: suggestion
+                  ? `Did you mean "${suggestion}"? Declare it in manifest.shapes or scene.assets.shapes.`
+                  : 'Declare the shape in manifest.shapes or scene.assets.shapes.',
+                context: {
+                  entityId: ent.id,
+                  shape: ent.shape,
+                  ...(suggestion ? { suggestion } : {}),
+                },
+              },
+              `GE_E006:shape:${ent.shape}`,
+            );
+          }
+          shapeKey = foundShape ?? (0 as ShapeId);
+        } else if (ent.shape !== undefined) {
+          if (this.deps.shapeSpecs && !this.deps.shapeSpecs.has(ent.shape) && this.diagState) {
+            emitDiagnostic(
+              this.diagState,
+              {
+                code: 'GE_E006',
+                severity: 'warn',
+                phase: 'scene',
+                message: `Scene entity "${ent.id}" references unknown numeric shape id ${ent.shape}.`,
+                fix: 'Use a valid registered shape name or numeric ShapeId.',
+                context: { entityId: ent.id, shape: ent.shape },
+              },
+              `GE_E006:shapeNum:${ent.shape}`,
+            );
+          }
+          shapeKey = ent.shape as ShapeId;
+        } else {
+          shapeKey = this.deps.shapeIds[shapeKeys[0] ?? ''] ?? (0 as ShapeId);
+        }
 
         let numericTags = typeof ent.tags === 'number' ? ent.tags >>> 0 : 0;
         const stringTags: string[] = [];
@@ -1097,17 +1445,25 @@ export class GameplayScene implements SceneFacade {
           }
         }
 
-        const groupRef = ent.collisionGroup ?? ent.group ?? ent.collision?.group;
+        const collisionMode = typeof ent.collision === 'string' ? ent.collision : undefined;
+        const groupRef =
+          ent.collisionGroup ??
+          ent.group ??
+          (typeof ent.collision === 'object' && ent.collision !== null
+            ? ent.collision.group
+            : undefined);
         const groupId = groupRef !== undefined ? this.groupNameToId.get(groupRef) : undefined;
         const groupEnabled =
           groupId !== undefined ? (this.groupEnabledState.get(groupId) ?? true) : true;
         const resolvedCollisionGroups =
           ent.bodyConfig?.collisionGroups ??
-          (groupId !== undefined
-            ? groupEnabled
-              ? { membership: (1 << (groupId & 15)) & 0xffff, filter: 0xffff }
-              : { membership: 0, filter: 0 }
-            : undefined);
+          (collisionMode === 'visual-only' || collisionMode === 'none'
+            ? { membership: 0, filter: 0 }
+            : groupId !== undefined
+              ? groupEnabled
+                ? { membership: (1 << (groupId & 15)) & 0xffff, filter: 0xffff }
+                : { membership: 0, filter: 0 }
+              : undefined);
 
         const pos = ent.position ?? [0, 0, 0];
         const rot = ent.rotation;
@@ -1121,6 +1477,7 @@ export class GameplayScene implements SceneFacade {
           qz: rot?.[2],
           qw: rot?.[3],
           scale: ent.scale,
+          allowVisualScaleMismatch: ent.allowVisualScaleMismatch,
           tags: numericTags,
           collisionEvents: ent.collisionEvents,
           ...ent.bodyConfig,
@@ -1128,6 +1485,17 @@ export class GameplayScene implements SceneFacade {
             ? { collisionGroups: resolvedCollisionGroups }
             : {}),
         });
+        this.deps.world.setEntitySceneMeta(
+          body,
+          ent.id,
+          stringTags,
+          resolvedCollisionGroups,
+          ent.ai
+            ? ((ent.ai.flags ?? (AI_AGENT_FLAG_TARGETABLE | AI_AGENT_FLAG_NAV)) &
+                AI_AGENT_FLAG_NAV) !==
+                0
+            : undefined,
+        );
         this.entityById.set(ent.id, body);
         if (groupId !== undefined) {
           let groupList = this.entityIdsByGroup.get(groupId);
@@ -1206,6 +1574,8 @@ export class GameplayScene implements SceneFacade {
                 loop: specOrRef.loop ?? true,
                 durationTicks: specOrRef.durationTicks,
               });
+            } else {
+              reportUnknownSound(specOrRef.sound, `entity:${ent.id}`);
             }
             return;
           }
@@ -1230,6 +1600,8 @@ export class GameplayScene implements SceneFacade {
               if (recKey) {
                 this.emitterVoices.set(recKey, voiceId);
               }
+            } else {
+              reportUnknownSound(soundRef ?? specOrRef, `entity:${ent.id}:emitter`);
             }
             attachedEmitterKeys.add(`${specOrRef}:${ent.id}`);
             if (!emitterSpec.position && !emitterSpec.entity && !emitterSpec.attach) {
@@ -1247,6 +1619,8 @@ export class GameplayScene implements SceneFacade {
               bus: 'ambience',
               loop: true,
             });
+          } else {
+            reportUnknownSound(specOrRef, `entity:${ent.id}:emitter`);
           }
         };
 
@@ -1277,7 +1651,10 @@ export class GameplayScene implements SceneFacade {
         }
         const ref = em.sound ?? em.asset ?? '';
         const sid = resolveSceneSoundId(ref);
-        if (sid === undefined) continue;
+        if (sid === undefined) {
+          reportUnknownSound(ref || emKey, `scene.audio.emitters.${emKey}`);
+          continue;
+        }
         const attachEnt = attachRef ? this.entityById.get(attachRef) : undefined;
         const p = em.position ?? [0, 0, 0];
         const voiceId = this.deps.audio.play3d(sid, p[0], p[1], p[2], {

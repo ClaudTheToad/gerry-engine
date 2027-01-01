@@ -18,6 +18,7 @@ import {
   rebindEvictedTextureInObject,
 } from './asset-streamer.js';
 import {
+  CLUSTER_MAX_LIGHTS,
   CLUSTER_Z_MAX,
   CLUSTER_Z_NEAR,
   ClusteredLightingSystem,
@@ -31,7 +32,31 @@ import {
   type HeroArchetypeDescriptor,
 } from './hero-skinning.js';
 import { NavDebugOverlay, type NavDebugLayerOptions } from './nav-debug.js';
-import { EnginePostPipeline } from './post-pipeline.js';
+import {
+  LOOK_DEV_PRESETS,
+  resolveLookDev,
+  type LookDevConfig,
+  type LookDevPatch,
+  type LookSkyConfig,
+  type LookToneMapping,
+} from './look.js';
+import {
+  EnginePostPipeline,
+  type AaMode,
+  type BloomMode,
+} from './post-pipeline.js';
+import { createLut3DTextureFromCubeBytes } from './lut-cube-loader.js';
+import {
+  SkyAtmosphereController,
+  computeSunDirection,
+  createBranchlessAtmosphereFog,
+  type BranchlessAtmosphereFogHandle,
+} from './tsl-atmosphere.js';
+import type { GodraysLocalLightInput, GodraysMode } from './tsl-godrays.js';
+import {
+  Sh9ProbeVolumeSet,
+  createFoundryDefaultSh9Probes,
+} from './tsl-sh9-probes.js';
 import {
   ProceduralPbrAssetCatalog,
   createProceduralEnvironmentTexture,
@@ -66,11 +91,14 @@ import {
 import type {
   BucketDrawCommand,
   CohortLodSelectionConfig,
+  EngineRenderDiagnostics,
   EngineRendererOptions,
   HudTelemetrySnapshot,
   PbrMaterialSpec,
+  ProjectWorldAabbResult,
   QualityPreset,
   RenderBackendKind,
+  RendererOverlaysVisibility,
   StaticBlockSpec,
   WasmRenderSyncResult,
 } from './types.js';
@@ -78,6 +106,69 @@ import {
   RENDER_ANIM_WEBGL2_TEX_HEIGHT,
   WasmRenderArenaSync,
 } from './wasm-arena-sync.js';
+import { VfxSystem } from './vfx-system.js';
+import type { VfxStats } from './vfx-types.js';
+import type {
+  VisualDebugMode,
+  VisualDebugOptions,
+  VisualProofCapabilityResult,
+  VisualProofColliderEntityInput,
+  VisualProofColliderStaticInput,
+  VisualProofDebugController,
+  VisualProofLodSampleInput,
+} from './visual-proof-debug.js';
+
+export type CameraProjectionMode = 'perspective' | 'orthographic';
+
+export interface CameraProjectionOptions {
+  readonly orthoHalfHeight?: number;
+  readonly fov?: number;
+  readonly near?: number;
+  readonly far?: number;
+}
+
+export interface EngineSceneGraphNodeSummary {
+  readonly name: string;
+  readonly type: string;
+  readonly visible: boolean;
+  readonly childCount: number;
+}
+
+export interface EngineSceneGraphSummary {
+  readonly sceneName: string;
+  readonly staticBlockCount: number;
+  readonly staticWorldChunkCount: number;
+  readonly staticWorldDrawCalls: number;
+  readonly activeCohortShellCount: number;
+  readonly activeLights: number;
+  readonly activeDecals: number;
+  readonly rootChildren: readonly EngineSceneGraphNodeSummary[];
+}
+
+const GPU_ERROR_RING_CAPACITY = 32 as const;
+const DEFAULT_PROCEDURAL_BG_COLOR = 0x0b101b as const;
+const MAX_CACHED_LUT_TEXTURES = 16 as const;
+
+const LOOK_TONE_MAPPING_MAP: Readonly<Record<LookToneMapping, THREE.ToneMapping>> = {
+  agx: THREE.AgXToneMapping,
+  aces: THREE.ACESFilmicToneMapping,
+  neutral: THREE.NeutralToneMapping,
+};
+
+function hasSkyConfigChanged(a: LookSkyConfig, b: LookSkyConfig): boolean {
+  return (
+    a.enabled !== b.enabled ||
+    a.sunElevationDeg !== b.sunElevationDeg ||
+    a.sunAzimuthDeg !== b.sunAzimuthDeg ||
+    a.rayleigh !== b.rayleigh ||
+    a.mieCoefficient !== b.mieCoefficient ||
+    a.mieDirectionalG !== b.mieDirectionalG ||
+    a.cloudCoverage !== b.cloudCoverage ||
+    a.cloudDensity !== b.cloudDensity ||
+    a.cloudElevation !== b.cloudElevation ||
+    a.bakePmrem !== b.bakePmrem
+  );
+}
 
 /**
  * SOTA Dual-Tier WebGPU / WebGL 2 Engine Renderer (`three@0.188.0` / `r188`).
@@ -120,19 +211,79 @@ export class EngineRenderer {
   private initialized = false;
   private deviceLost = false;
   private desiredGtaoEnabled?: boolean;
+  private desiredHudVisible?: boolean;
+  private lastDrawCalls = 0;
+  private lastTriangles = 0;
+  private hasRenderedFrame = false;
+  private shaderErrorCount = 0;
+  private readonly gpuErrorRing: Array<string | undefined> = new Array(
+    GPU_ERROR_RING_CAPACITY,
+  );
+  private gpuErrorRingCursor = 0;
+  private gpuErrorRingCount = 0;
+  private cameraPoseOverrideActive = false;
+  private cameraProjectionMode: CameraProjectionMode = 'perspective';
+  private orthoHalfHeight = 20;
+  private readonly baseUpdateProjectionMatrix: () => void;
+  private visualProofMode = false;
+  private visualProofController: VisualProofDebugController | null = null;
+  private readonly cameraOverridePos = new THREE.Vector3();
+  private readonly cameraOverrideQuat = new THREE.Quaternion();
+  private readonly scratchLookTarget = new THREE.Vector3();
+  private readonly scratchLookUp = new THREE.Vector3(0, 1, 0);
+  private readonly scratchLookMat = new THREE.Matrix4();
+  private readonly scratchProjScreenMat = new THREE.Matrix4();
+  private readonly scratchFrustum = new THREE.Frustum();
+  private readonly scratchBox3 = new THREE.Box3();
+  private suppressedDebugOverlays: {
+    collision: boolean;
+    nav: boolean;
+    debugDraw: boolean;
+  } | null = null;
   private backendKind: RenderBackendKind;
   private storageResources: DualTierStorageResources | null = null;
   private animStorageResources: DualTierAnimStorageResources | null = null;
   private indirectCullerInstance: CohortIndirectCuller | null = null;
   private clusteredLighting: ClusteredLightingSystem | null = null;
+  private sh9Probes: Sh9ProbeVolumeSet | null = null;
   private postPipeline: EnginePostPipeline | null = null;
   private hud: ZeroGcTelemetryHud | null = null;
+  private vfxSystem: VfxSystem | null = null;
+  private readonly volumetricLightPool: Array<{
+    position: [number, number, number];
+    color: [number, number, number];
+    intensity: number;
+    radius: number;
+  }> = Array.from({ length: CLUSTER_MAX_LIGHTS }, () => ({
+    position: [0, 0, 0] as [number, number, number],
+    color: [0, 0, 0] as [number, number, number],
+    intensity: 0,
+    radius: 0,
+  }));
+  private readonly volumetricLightScratch: GodraysLocalLightInput[] = [];
+  private mobileGodraysOverride: boolean | undefined = undefined;
+  private mobileLocalVolumetricOverride: boolean | undefined = undefined;
+  private mobileSharpenOverride: number | undefined = undefined;
 
   private pendingDynamicLights: DynamicLightDesc[] | null = null;
   private pendingProjectedDecals: ProjectedDecalDesc[] | null = null;
   private pendingDecalAtlas: DecalAtlasConfig | null = null;
+  private pendingLegacyFog: THREE.Fog | THREE.FogExp2 | null | undefined = undefined;
   private lastTrackedHeroBoneBytes = 0;
+  private lastTrackedVfxVramBytes = 0;
   private warnedUnsetVatHash = false;
+
+  private lookConfig: LookDevConfig = LOOK_DEV_PRESETS['foundry-breach'];
+  private lookAppliedExplicitly = false;
+  private atmosphereFog: BranchlessAtmosphereFogHandle | null = null;
+  private skyController: SkyAtmosphereController | null = null;
+  private readonly lutCache = new Map<
+    string,
+    { texture: THREE.Data3DTexture; size: number }
+  >();
+  private pendingLutGeneration = 0;
+  private activeLutUrl: string | undefined = undefined;
+  private disposed = false;
 
   private hemiLight: THREE.HemisphereLight | null = null;
   private sunLight: THREE.DirectionalLight | null = null;
@@ -144,6 +295,7 @@ export class EngineRenderer {
   private csmLightMargin = 80;
   private readonly sunLightOffset = new THREE.Vector3(45, 78, 43);
   private readonly scratchForward = new THREE.Vector3();
+  private readonly scratchSunDir = new THREE.Vector3();
   /**
    * Three.js r188 `Renderer._onDeviceLost` permanently latches `_isDeviceLost = true` and
    * `WebGLBackend` does not rebuild destroyed GL textures/VAOs/programs on `webglcontextrestored`.
@@ -221,6 +373,27 @@ export class EngineRenderer {
       1200,
     );
     this.camera.position.set(0, 6, 26);
+    this.baseUpdateProjectionMatrix = this.camera.updateProjectionMatrix.bind(this.camera);
+    this.camera.updateProjectionMatrix = () => {
+      if (this.cameraProjectionMode === 'orthographic') {
+        const aspect = Math.max(0.1, this.width / Math.max(1, this.height));
+        const halfH = Math.max(0.5, this.orthoHalfHeight);
+        const halfW = halfH * aspect;
+        this.camera.projectionMatrix.makeOrthographic(
+          -halfW,
+          halfW,
+          halfH,
+          -halfH,
+          this.camera.near,
+          this.camera.far,
+          this.camera.coordinateSystem,
+          this.camera.reversedDepth,
+        );
+        this.camera.projectionMatrixInverse.copy(this.camera.projectionMatrix).invert();
+        return;
+      }
+      this.baseUpdateProjectionMatrix();
+    };
 
     this.renderer = new WebGPURenderer({
       canvas: options.canvas as HTMLCanvasElement,
@@ -270,11 +443,16 @@ export class EngineRenderer {
     };
     const defaultError = rendererHooks.onError?.bind(this.renderer);
     rendererHooks.onError = (info) => {
+      this.shaderErrorCount += 1;
+      const api = info?.api ?? this.backendKind;
+      const errType = info?.type ?? 'GPUError';
+      const errMessage = info?.message ?? 'Unknown uncaptured GPU error';
+      this.recordGpuError(`[${api}:${errType}] ${errMessage}`);
       defaultError?.(info);
       this.options.onError?.({
-        api: info?.api ?? this.backendKind,
-        type: info?.type ?? 'GPUError',
-        message: info?.message ?? 'Unknown uncaptured GPU error',
+        api,
+        type: errType,
+        message: errMessage,
       });
     };
 
@@ -327,12 +505,62 @@ export class EngineRenderer {
     return this.clusteredLighting;
   }
 
+  public get sh9ProbeSet(): Sh9ProbeVolumeSet | null {
+    return this.sh9Probes;
+  }
+
   public get indirectCuller(): CohortIndirectCuller | null {
     return this.indirectCullerInstance;
   }
 
   public get postProcessingPipeline(): EnginePostPipeline | null {
     return this.postPipeline;
+  }
+
+  public getVfxSystem(): VfxSystem | null {
+    return this.vfxSystem;
+  }
+
+  public getVfxStats(): VfxStats | null {
+    return this.vfxSystem ? this.vfxSystem.getStats() : null;
+  }
+
+  /**
+   * Advances `VfxSystem` simulation & ribbon trails while dynamically syncing E3 soft-particle
+   * opaque depth prepass demand (`wantsSoftDepth <-> EnginePostPipeline`) and VRAM telemetry.
+   */
+  public updateVfx(dtSeconds: number): VfxStats | null {
+    if (!this.initialized || this.disposed || this.deviceLost || !this.vfxSystem) {
+      return null;
+    }
+
+    if (this.postPipeline) {
+      const preChanged = this.postPipeline.setSoftParticlesDepthRequested(
+        this.vfxSystem.wantsSoftDepth,
+      );
+      this.vfxSystem.setSoftDepthNode(this.postPipeline.getOpaqueDepthTextureNode());
+      if (preChanged) {
+        this.updateResidentEngineVramTelemetry();
+      }
+    }
+
+    const stats = this.vfxSystem.update(dtSeconds, this.camera, this.renderer);
+
+    if (
+      this.postPipeline &&
+      this.postPipeline.isSoftParticlesDepthRequested !== this.vfxSystem.wantsSoftDepth
+    ) {
+      if (this.postPipeline.setSoftParticlesDepthRequested(this.vfxSystem.wantsSoftDepth)) {
+        this.vfxSystem.setSoftDepthNode(this.postPipeline.getOpaqueDepthTextureNode());
+        this.updateResidentEngineVramTelemetry();
+      }
+    }
+
+    if (stats.vramBytes !== this.lastTrackedVfxVramBytes) {
+      this.updateResidentEngineVramTelemetry();
+    }
+
+    return this.vfxSystem.getStats();
   }
 
   public setDynamicLights(lights: readonly DynamicLightDesc[]): void {
@@ -375,6 +603,7 @@ export class EngineRenderer {
     ).backend;
     const isWebGPU = rawBackend?.isWebGPUBackend === true;
     this.backendKind = isWebGPU ? 'webgpu' : 'webgl2';
+    this.staticWorld.setWebGPU(isWebGPU);
 
     this.renderer.setPixelRatio(this.pixelRatio);
     // CRITICAL: `updateStyle = false` prevents crashing on `OffscreenCanvas` (which has no `.style`)!
@@ -384,6 +613,18 @@ export class EngineRenderer {
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     this.scene.background = new THREE.Color(0x0b101b);
+    this.atmosphereFog = createBranchlessAtmosphereFog();
+    this.scene.fogNode = this.atmosphereFog.node;
+    this.skyController = new SkyAtmosphereController(
+      this.renderer,
+      this.scene,
+      this.quality,
+    );
+    if (this.pendingLegacyFog !== undefined && !this.lookAppliedExplicitly) {
+      this.scene.fog = null;
+      this.atmosphereFog.setLegacyFog(this.pendingLegacyFog);
+      this.pendingLegacyFog = undefined;
+    }
 
     // Allocate dual-tier GPU backing (StorageBufferAttribute on WebGPU, 2048x64 RGBA32F DataTexture on WebGL2)
     this.storageResources = createDualTierStorageResources(
@@ -400,6 +641,13 @@ export class EngineRenderer {
       isWebGPU && (this.options.enableIndirectCulling ?? true)
         ? new CohortIndirectCuller(this.storageResources)
         : null;
+
+    this.vfxSystem = new VfxSystem({
+      isWebGPU,
+      preferCompute: isWebGPU && this.quality !== 'mobile-balanced',
+      maxParticles: this.quality === 'mobile-balanced' ? 2048 : 8192,
+    });
+    this.vfxSystem.attach(this.scene);
 
     this.clusteredLighting = new ClusteredLightingSystem(
       isWebGPU,
@@ -421,8 +669,18 @@ export class EngineRenderer {
       this.pendingProjectedDecals = null;
     }
     this.scene.add(this.clusteredLighting.lightMarker);
+    // SH9 UBO probes (`vec4[64]`) exceed ANGLE D3D11 PS 5.0 MAX_FRAGMENT_UNIFORM_BLOCKS (12) when stacked
+    // with ClusteredLighting + ClusteredDecals + CSMShadowNode on WebGL 2; gate strictly to Desktop WebGPU.
+    const enableSh9Probes = isWebGPU && this.quality !== 'mobile-balanced';
+    this.sh9Probes = enableSh9Probes
+      ? new Sh9ProbeVolumeSet(createFoundryDefaultSh9Probes(), 0)
+      : null;
     this.staticArchitecture.attachClusteredLighting(this.clusteredLighting);
     this.staticWorld.attachClusteredLighting(this.clusteredLighting);
+    this.staticWorld.setSh9Probes(this.sh9Probes);
+    if (this.sh9Probes) {
+      this.staticWorld.attachSh9Probes(this.sh9Probes);
+    }
 
     this.scene.add(this.collisionDebug.object3d);
     this.scene.add(this.navDebug.object3d);
@@ -440,34 +698,38 @@ export class EngineRenderer {
 
     if (this.options.enableHud ?? true) {
       this.hud = new ZeroGcTelemetryHud(this.width, this.height);
+      if (this.desiredHudVisible !== undefined) {
+        this.hud.enabled = this.desiredHudVisible;
+        this.hud.syncEnabledUniform();
+      }
     }
 
     const enablePost = this.options.enablePostProcessing ?? true;
     if (enablePost) {
-      this.postPipeline = new EnginePostPipeline(
-        this.renderer,
-        this.scene,
-        this.camera,
-        {
-          quality: this.quality,
-          isWebGPU,
-          enableFxaa: this.options.enableFxaa ?? true,
-          ...(this.desiredGtaoEnabled !== undefined
-            ? { enableGtao: isWebGPU ? this.desiredGtaoEnabled : false }
-            : {}),
-          hudOverlay: this.hud,
-        },
-      );
-      this.postPipeline.resize(
-        Math.floor(this.width * this.pixelRatio),
-        Math.floor(this.height * this.pixelRatio),
+      this.postPipeline = this.createPostPipelineFromLook(
+        this.lookAppliedExplicitly ? this.lookConfig : null,
       );
     } else {
       // Truly skip `RenderPipeline` when `?noPost=1` so direct swapchain + MSAA rendering runs
       // and `ZeroGcTelemetryHud.render()` executes directly onto the resolved sRGB swapchain.
-      this.renderer.toneMapping = THREE.AgXToneMapping;
-      this.renderer.toneMappingExposure = 1.05;
+      this.renderer.toneMapping = this.lookAppliedExplicitly
+        ? LOOK_TONE_MAPPING_MAP[this.lookConfig.post.toneMapping]
+        : THREE.AgXToneMapping;
+      this.renderer.toneMappingExposure = this.lookAppliedExplicitly
+        ? this.lookConfig.post.exposure
+        : 1.05;
     }
+
+    if (this.lookAppliedExplicitly) {
+      const pendingLut = this.applyLookDevInternal(this.lookConfig, undefined, true);
+      if (pendingLut) {
+        await pendingLut.catch((err) => {
+          this.recordLutError(err);
+        });
+      }
+    }
+
+    this.vfxSystem.setSoftDepthNode(this.postPipeline?.getOpaqueDepthTextureNode() ?? null);
 
     this.streamer.bindRenderer(this.renderer);
     if (this.options.transcoderPath !== undefined) {
@@ -519,20 +781,11 @@ export class EngineRenderer {
     const pxH = Math.max(1, Math.floor(this.height * this.pixelRatio));
     const pixelCount = pxW * pxH;
 
-    // 1. Primary render targets: rgba16float (8 B/px) + depth32float (4 B/px) +
-    //    BloomNode (~0.92 * HDR) + FXAA convertToTexture RTT (~8 B/px) + half-res GTAO/BilateralBlur
     const hdrColorBytes = pixelCount * 8;
     const depthBytes = pixelCount * 4;
-    let postBytes = 0;
-    if (this.postPipeline) {
-      if (this.postPipeline.isBloomEnabled) {
-        postBytes += Math.ceil(hdrColorBytes * 0.92);
-      }
-      if (this.postPipeline.isFxaaEnabled) {
-        postBytes += pixelCount * 8;
-      }
-      postBytes += this.postPipeline.getGtaoVramBytes(pxW, pxH);
-    }
+    const postBytes = this.postPipeline
+      ? this.postPipeline.getPostVramBytes(pxW, pxH)
+      : 0;
 
     // 2. CSM Directional Shadow depth maps (`depth32float` = 4 B/texel per cascade)
     const shadowBytes =
@@ -548,6 +801,8 @@ export class EngineRenderer {
         : RENDER_ANIM_MAX_INSTANCES * 16;
     const heroBoneBytes = this.heroSkinning.getBoneTexturesVramBytes();
     this.lastTrackedHeroBoneBytes = heroBoneBytes;
+    const vfxBytes = this.vfxSystem?.getVramBytes() ?? 0;
+    this.lastTrackedVfxVramBytes = vfxBytes;
     const clusteredBytes =
       (this.clusteredLighting?.getVramBytes() ?? 0) +
       (this.indirectCullerInstance?.getVramBytes() ?? 0);
@@ -565,6 +820,7 @@ export class EngineRenderer {
         instanceArenaBytes +
         animArenaBytes +
         heroBoneBytes +
+        vfxBytes +
         clusteredBytes +
         fixedMapsAndBuffersBytes,
     );
@@ -721,7 +977,695 @@ export class EngineRenderer {
 
   /** Sets or clears scene fog (`THREE.Fog` / `THREE.FogExp2` / `null`). */
   public setFog(fog: THREE.Fog | THREE.FogExp2 | null): void {
+    if (this.atmosphereFog) {
+      this.scene.fog = null;
+      this.atmosphereFog.setLegacyFog(fog);
+      return;
+    }
+    this.pendingLegacyFog = fog;
     this.scene.fog = fog;
+  }
+
+  /** Returns the current resolved Look-Dev configuration snapshot. */
+  public getLookDev(): LookDevConfig {
+    return this.lookConfig;
+  }
+
+  private cacheLutEntry(url: string, texture: THREE.Data3DTexture): { texture: THREE.Data3DTexture; size: number } {
+    const imgWidth = (texture.image as { width?: number } | undefined)?.width;
+    const size = Math.max(2, Math.floor(typeof imgWidth === 'number' && Number.isFinite(imgWidth) ? imgWidth : 32));
+    const prev = this.lutCache.get(url);
+    if (prev && prev.texture !== texture) {
+      if (this.activeLutUrl === url && this.postPipeline) {
+        this.postPipeline.setLutTexture(texture, size, this.lookConfig.post.grade.lutIntensity);
+      }
+      prev.texture.dispose();
+    }
+    this.lutCache.delete(url);
+    while (this.lutCache.size >= MAX_CACHED_LUT_TEXTURES) {
+      let evictedKey: string | null = null;
+      for (const candidateKey of this.lutCache.keys()) {
+        if (candidateKey !== this.activeLutUrl) {
+          evictedKey = candidateKey;
+          break;
+        }
+      }
+      if (!evictedKey) break;
+      const old = this.lutCache.get(evictedKey);
+      this.lutCache.delete(evictedKey);
+      old?.texture.dispose();
+    }
+    const entry = { texture, size };
+    this.lutCache.set(url, entry);
+    return entry;
+  }
+
+  /**
+   * Synchronously parses and caches embedded `.cube` 3D LUT bytes (e.g. from `.gscnb`)
+   * so `applyLookDev()` / `applyLookDevAsync()` binds `lutUrl` with zero network fetch.
+   */
+  public registerLutCubeBytes(url: string, bytes: Uint8Array): void {
+    const key = url.trim();
+    if (key.length === 0) {
+      throw new Error('registerLutCubeBytes requires a non-empty URL key');
+    }
+    const tex = createLut3DTextureFromCubeBytes(bytes, key);
+    const entry = this.cacheLutEntry(key, tex);
+    if (this.postPipeline && this.lookConfig.post.grade.lutUrl === key) {
+      this.postPipeline.setLutTexture(
+        entry.texture,
+        entry.size,
+        this.lookConfig.post.grade.lutIntensity,
+      );
+      this.activeLutUrl = key;
+    }
+  }
+
+  private async loadAndBindLutUrl(
+    url: string,
+    generation: number,
+    intensity: number,
+  ): Promise<void> {
+    if (this.disposed || generation !== this.pendingLutGeneration) return;
+    if (/^data:/i.test(url.trim())) {
+      throw new Error(`Refused to fetch data: URI for 3D LUT '${url.slice(0, 32)}'`);
+    }
+    const resp = await fetch(url);
+    if (!resp.ok) {
+      throw new Error(`Failed to fetch .cube 3D LUT '${url}': HTTP ${resp.status}`);
+    }
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    if (this.disposed || generation !== this.pendingLutGeneration) return;
+
+    const tex = createLut3DTextureFromCubeBytes(bytes, url);
+    if (this.disposed || generation !== this.pendingLutGeneration) {
+      tex.dispose();
+      return;
+    }
+    const entry = this.cacheLutEntry(url, tex);
+    if (this.lookConfig.post.grade.lutUrl !== url || !this.postPipeline) {
+      return;
+    }
+    this.postPipeline.setLutTexture(
+      entry.texture,
+      entry.size,
+      this.lookConfig.post.grade.lutIntensity ?? intensity,
+    );
+    this.activeLutUrl = url;
+  }
+
+  private recordLutError(err: unknown): void {
+    const msg = err instanceof Error ? err.message : String(err);
+    this.recordGpuError(`[${this.backendKind}:LutLoadError] ${msg}`);
+    this.options.onError?.({
+      api: this.backendKind,
+      type: 'LutLoadError',
+      message: msg,
+    });
+  }
+
+  /**
+   * Resolves and applies a declarative `LookDevPatch` (or preset switch) with zero scene
+   * shader recompilations across sky, directional sun/CSM, hemisphere fill, IBL, height fog,
+   * white balance, bloom, CDL color grading, vignette, and GTAO uniforms.
+   */
+  private updateMobileSprint3Overrides(patch: LookDevPatch): void {
+    if (this.quality !== 'mobile-balanced') return;
+    if (patch.preset !== undefined) {
+      this.mobileGodraysOverride = undefined;
+      this.mobileLocalVolumetricOverride = undefined;
+      this.mobileSharpenOverride = undefined;
+      return;
+    }
+    if (patch.post?.godrays?.enabled !== undefined) {
+      this.mobileGodraysOverride = patch.post.godrays.enabled;
+    }
+    if (patch.post?.localVolumetric?.enabled !== undefined) {
+      this.mobileLocalVolumetricOverride = patch.post.localVolumetric.enabled;
+    }
+    if (patch.post?.sharpen !== undefined) {
+      this.mobileSharpenOverride = patch.post.sharpen;
+    }
+  }
+
+  public applyLookDev(patch: LookDevPatch): LookDevConfig {
+    const prev = this.lookConfig;
+    const baseCfg =
+      !this.lookAppliedExplicitly && patch.preset === undefined
+        ? {
+            ...prev,
+            probes: undefined,
+            post: {
+              ...prev.post,
+              godrays: undefined,
+              localVolumetric: undefined,
+              sharpen: undefined,
+            },
+          }
+        : prev;
+    const next = resolveLookDev(patch, baseCfg);
+    this.updateMobileSprint3Overrides(patch);
+    this.lookConfig = next;
+    this.lookAppliedExplicitly = true;
+
+    const pendingLut = this.applyLookDevInternal(next, prev, false, patch);
+    this.vfxSystem?.setSoftDepthNode(this.postPipeline?.getOpaqueDepthTextureNode() ?? null);
+    if (pendingLut) {
+      void pendingLut.catch((err) => {
+        this.recordLutError(err);
+      });
+    }
+    return next;
+  }
+
+  private resolveEffectivePostOptions(cfg: LookDevConfig | null) {
+    const isWebGPU = this.backendKind === 'webgpu';
+    const aaMode: AaMode =
+      cfg?.post.aaMode ??
+      this.options.aaMode ??
+      (this.options.enableFxaa === false
+        ? 'none'
+        : this.quality === 'high-60hz'
+          ? 'smaa'
+          : 'fxaa');
+    const bloomMode: BloomMode = cfg?.post.bloom.mode ?? this.options.bloomMode ?? 'dual';
+    const gtaoEnabled =
+      this.desiredGtaoEnabled !== undefined
+        ? isWebGPU
+          ? this.desiredGtaoEnabled
+          : false
+        : cfg
+          ? isWebGPU && this.quality !== 'mobile-balanced'
+            ? cfg.post.gtao.enabled
+            : false
+          : isWebGPU && this.quality !== 'mobile-balanced';
+    const ssaoEnabled =
+      cfg?.post.ssao?.enabled ??
+      this.options.enableSsao ??
+      (!isWebGPU && !gtaoEnabled && this.quality === 'high-60hz');
+    const contactShadowsEnabled =
+      Boolean(this.sunLight) &&
+      (cfg?.post.contactShadows?.enabled ??
+        this.options.enableContactShadows ??
+        (isWebGPU && this.quality === 'high-60hz'));
+
+    const godraysMode: GodraysMode =
+      cfg?.post.godrays?.mode ??
+      (isWebGPU && this.quality === 'high-60hz' ? 'raymarch' : 'radial');
+    const godraysEnabled =
+      this.quality === 'mobile-balanced'
+        ? (this.mobileGodraysOverride ?? false)
+        : Boolean(cfg?.post.godrays?.enabled);
+    const localVolumetricEnabled =
+      this.quality === 'mobile-balanced'
+        ? (this.mobileLocalVolumetricOverride ?? false)
+        : Boolean(cfg?.post.localVolumetric?.enabled);
+    const rcasSharpness =
+      this.quality === 'mobile-balanced'
+        ? (this.mobileSharpenOverride ?? 0)
+        : (cfg?.post.sharpen ?? 0);
+
+    return {
+      aaMode,
+      bloomMode,
+      gtaoEnabled,
+      ssaoEnabled,
+      contactShadowsEnabled,
+      godraysMode,
+      godraysEnabled,
+      localVolumetricEnabled,
+      rcasSharpness,
+      ssaoRadius: cfg?.post.ssao?.radius ?? this.options.ssaoRadius,
+      ssaoIntensity: cfg?.post.ssao?.intensity ?? this.options.ssaoIntensity,
+      ssaoBias: cfg?.post.ssao?.bias ?? this.options.ssaoBias,
+      contactShadowMaxDistance:
+        cfg?.post.contactShadows?.maxDistance ?? this.options.contactShadowMaxDistance,
+      contactShadowThickness:
+        cfg?.post.contactShadows?.thickness ?? this.options.contactShadowThickness,
+      contactShadowIntensity:
+        cfg?.post.contactShadows?.intensity ?? this.options.contactShadowIntensity,
+    };
+  }
+
+  private createPostPipelineFromLook(
+    cfg: LookDevConfig | null,
+    softParticlesDepthRequested = false,
+  ): EnginePostPipeline {
+    const isWebGPU = this.backendKind === 'webgpu';
+    const eff = this.resolveEffectivePostOptions(cfg);
+    const lookPost = cfg?.post ?? null;
+
+    const pipeline = new EnginePostPipeline(
+      this.renderer,
+      this.scene,
+      this.camera,
+      {
+        quality: this.quality,
+        isWebGPU,
+        enableFxaa: this.options.enableFxaa ?? true,
+        aaMode: eff.aaMode,
+        bloomMode: eff.bloomMode,
+        enableGtao: eff.gtaoEnabled,
+        enableSsao: eff.ssaoEnabled,
+        ...(eff.ssaoRadius !== undefined ? { ssaoRadius: eff.ssaoRadius } : {}),
+        ...(eff.ssaoIntensity !== undefined ? { ssaoIntensity: eff.ssaoIntensity } : {}),
+        ...(eff.ssaoBias !== undefined ? { ssaoBias: eff.ssaoBias } : {}),
+        enableContactShadows: eff.contactShadowsEnabled,
+        ...(eff.contactShadowMaxDistance !== undefined
+          ? { contactShadowMaxDistance: eff.contactShadowMaxDistance }
+          : {}),
+        ...(eff.contactShadowThickness !== undefined
+          ? { contactShadowThickness: eff.contactShadowThickness }
+          : {}),
+        ...(eff.contactShadowIntensity !== undefined
+          ? { contactShadowIntensity: eff.contactShadowIntensity }
+          : {}),
+        enableGodrays: eff.godraysEnabled,
+        godraysMode: eff.godraysMode,
+        ...(lookPost?.godrays?.intensity !== undefined
+          ? { godraysIntensity: lookPost.godrays.intensity }
+          : {}),
+        ...(lookPost?.godrays?.maxDistance !== undefined
+          ? { godraysMaxDistance: lookPost.godrays.maxDistance }
+          : {}),
+        ...(lookPost?.godrays?.mieG !== undefined
+          ? { godraysMieG: lookPost.godrays.mieG }
+          : {}),
+        ...(lookPost?.godrays?.fogDensity !== undefined
+          ? { godraysFogDensity: lookPost.godrays.fogDensity }
+          : {}),
+        enableLocalVolumetric: eff.localVolumetricEnabled,
+        ...(lookPost?.localVolumetric?.intensity !== undefined
+          ? { localVolumetricIntensity: lookPost.localVolumetric.intensity }
+          : {}),
+        ...(lookPost?.localVolumetric?.fogDensity !== undefined
+          ? { localVolumetricFogDensity: lookPost.localVolumetric.fogDensity }
+          : {}),
+        ...(lookPost?.localVolumetric?.maxDistance !== undefined
+          ? { localVolumetricMaxDistance: lookPost.localVolumetric.maxDistance }
+          : {}),
+        rcasSharpness: eff.rcasSharpness,
+        sunLight: this.sunLight,
+        softParticlesDepthRequested,
+        ...(lookPost
+          ? {
+              toneMapping: lookPost.toneMapping,
+              exposure: lookPost.exposure,
+              whiteBalance: lookPost.whiteBalance,
+              enableBloom:
+                this.quality === 'mobile-balanced' ? false : lookPost.bloom.enabled,
+              bloomStrength: lookPost.bloom.strength,
+              bloomRadius: lookPost.bloom.radius,
+              bloomThreshold: lookPost.bloom.threshold,
+              bloomSmoothWidth: lookPost.bloom.smoothWidth,
+              colorGrading: lookPost.grade,
+              gtaoRadius: lookPost.gtao.radius,
+              gtaoThickness: lookPost.gtao.thickness,
+              gtaoScale: lookPost.gtao.scale,
+            }
+          : {}),
+        hudOverlay: this.hud,
+      },
+    );
+    pipeline.resize(
+      Math.floor(this.width * this.pixelRatio),
+      Math.floor(this.height * this.pixelRatio),
+    );
+    return pipeline;
+  }
+
+  /** Asynchronous companion to `applyLookDev()` awaiting `.cube` LUT fetch & GTAO pipeline warmup. */
+  public async applyLookDevAsync(patch: LookDevPatch): Promise<LookDevConfig> {
+    const prev = this.lookConfig;
+    const prevEff = this.postPipeline
+      ? this.resolveEffectivePostOptions(this.lookAppliedExplicitly ? prev : null)
+      : null;
+    const baseCfg =
+      !this.lookAppliedExplicitly && patch.preset === undefined
+        ? {
+            ...prev,
+            probes: undefined,
+            post: {
+              ...prev.post,
+              godrays: undefined,
+              localVolumetric: undefined,
+              sharpen: undefined,
+            },
+          }
+        : prev;
+    const next = resolveLookDev(patch, baseCfg);
+    this.updateMobileSprint3Overrides(patch);
+    this.lookConfig = next;
+    this.lookAppliedExplicitly = true;
+
+    const pendingLut = this.applyLookDevInternal(next, prev, false, patch, false);
+    const nextEff = this.postPipeline ? this.resolveEffectivePostOptions(next) : null;
+    let needsWarmup = Boolean(
+      prevEff &&
+        nextEff &&
+        (prevEff.aaMode !== nextEff.aaMode ||
+          prevEff.bloomMode !== nextEff.bloomMode ||
+          prevEff.ssaoEnabled !== nextEff.ssaoEnabled ||
+          prevEff.contactShadowsEnabled !== nextEff.contactShadowsEnabled ||
+          prevEff.godraysEnabled !== nextEff.godraysEnabled ||
+          prevEff.localVolumetricEnabled !== nextEff.localVolumetricEnabled ||
+          (prevEff.rcasSharpness > 1e-4) !== (nextEff.rcasSharpness > 1e-4)),
+    );
+    if (patch.post?.gtao?.enabled !== undefined) {
+      await this.setGtaoEnabled(next.post.gtao.enabled);
+      this.postPipeline?.setGtaoUniforms({
+        radius: next.post.gtao.radius,
+        thickness: next.post.gtao.thickness,
+        scale: next.post.gtao.scale,
+      });
+      if (
+        prevEff &&
+        nextEff &&
+        prevEff.aaMode === nextEff.aaMode &&
+        prevEff.bloomMode === nextEff.bloomMode &&
+        prevEff.ssaoEnabled === nextEff.ssaoEnabled &&
+        prevEff.contactShadowsEnabled === nextEff.contactShadowsEnabled &&
+        prevEff.godraysEnabled === nextEff.godraysEnabled &&
+        prevEff.localVolumetricEnabled === nextEff.localVolumetricEnabled &&
+        (prevEff.rcasSharpness > 1e-4) === (nextEff.rcasSharpness > 1e-4)
+      ) {
+        needsWarmup = false; // setGtaoEnabled already warmed up if GTAO changed
+      }
+    }
+    this.vfxSystem?.setSoftDepthNode(this.postPipeline?.getOpaqueDepthTextureNode() ?? null);
+    if (needsWarmup && this.initialized) {
+      await this.warmupScenePipelinesAsync(true);
+    }
+    if (pendingLut) {
+      try {
+        await pendingLut;
+      } catch (err) {
+        this.recordLutError(err);
+        throw err;
+      }
+    }
+    return next;
+  }
+
+  private applyLookDevInternal(
+    next: LookDevConfig,
+    prev: LookDevConfig | undefined,
+    forceSkySync: boolean,
+    patch?: LookDevPatch,
+    triggerAsyncGtaoToggle = true,
+  ): Promise<void> | null {
+    const sunDir = computeSunDirection(
+      next.sky.sunElevationDeg,
+      next.sky.sunAzimuthDeg,
+      this.scratchSunDir,
+    );
+
+    // 1. Analytical Sky & in-place PMREM (only when sky config/enabled state changes)
+    const skyChanged =
+      forceSkySync ||
+      prev === undefined ||
+      hasSkyConfigChanged(prev.sky, next.sky) ||
+      (next.sky.enabled && this.skyController !== null && !this.skyController.isAllocated);
+
+    if (this.skyController && skyChanged) {
+      this.skyController.update(next.sky);
+    }
+
+    // Preserve procedural/custom IBL environment when sky dome is disabled
+    if (!next.sky.enabled && this.iblRenderTarget?.texture) {
+      this.scene.environment = this.iblRenderTarget.texture;
+    }
+
+    // Scene background sync (mutate existing Color in-place when possible)
+    if (next.sky.enabled) {
+      if (this.scene.background !== null) {
+        this.scene.background = null;
+      }
+    } else if (next.ibl.backgroundColor !== undefined) {
+      if (this.scene.background instanceof THREE.Color) {
+        this.scene.background.set(next.ibl.backgroundColor);
+      } else {
+        this.scene.background = new THREE.Color(next.ibl.backgroundColor);
+      }
+    } else if (next.ibl.applyBackground && this.iblRenderTarget?.texture) {
+      this.scene.background = this.iblRenderTarget.texture;
+    } else if (this.scene.background === null) {
+      this.scene.background = new THREE.Color(DEFAULT_PROCEDURAL_BG_COLOR);
+    }
+
+    this.scene.environmentIntensity = next.ibl.envIntensity;
+
+    // 2. Hemisphere fill & Directional Sun + CSM shadow bias propagation
+    if (this.hemiLight) {
+      this.hemiLight.color.set(next.hemisphere.skyColor);
+      this.hemiLight.groundColor.set(next.hemisphere.groundColor);
+      this.hemiLight.intensity = next.hemisphere.intensity;
+    }
+
+    if (this.sunLight) {
+      const sunDistance = Math.max(50, this.sunLightOffset.length() || 100);
+      this.sunLightOffset.copy(sunDir).multiplyScalar(sunDistance);
+      this.sunLight.color.set(next.sun.color);
+      this.sunLight.intensity = next.sun.intensity;
+      this.sunLight.shadow.bias = next.sun.shadowBias;
+      this.sunLight.shadow.normalBias = next.sun.shadowNormalBias;
+
+      if (this.csmShadowNode) {
+        this.sunLight.position.copy(this.sunLight.target.position).add(this.sunLightOffset);
+        this.sunLight.updateMatrixWorld();
+
+        const csmLights = (
+          this.csmShadowNode as unknown as {
+            lights?: Array<{
+              shadow?: { bias: number; normalBias: number };
+            }>;
+          }
+        ).lights;
+        if (Array.isArray(csmLights)) {
+          for (let i = 0; i < csmLights.length; i++) {
+            const cascadeShadow = csmLights[i]?.shadow;
+            if (cascadeShadow) {
+              cascadeShadow.bias = next.sun.shadowBias * (i + 1);
+              cascadeShadow.normalBias = next.sun.shadowNormalBias;
+            }
+          }
+        }
+        if (skyChanged) {
+          this.csmShadowNode.updateFrustums();
+        }
+      } else {
+        this.updateMobileSingleCascadeFrustum();
+      }
+    }
+
+    // 3. Branchless analytical height fog (0 shader recompiles)
+    if (this.atmosphereFog) {
+      this.scene.fog = null;
+      this.atmosphereFog.setFogParams({
+        mode: next.fog.mode,
+        color: next.fog.color,
+        near: next.fog.near,
+        far: next.fog.far,
+        density: next.fog.density,
+        baseHeight: next.fog.baseHeight,
+        heightFalloff: next.fog.heightFalloff,
+        inscatterColor: next.fog.inscatterColor,
+        inscatterPower: next.fog.inscatterPower,
+        maxOpacity: next.fog.maxOpacity,
+        sunDir,
+      });
+    }
+
+    // 3b. Pure-UBO SH9 Probes (0 shader recompiles, 0 texture samplers)
+    if (this.sh9Probes) {
+      const probesEnabled = next.probes?.enabled === true;
+      const probesIntensity = probesEnabled ? (next.probes?.intensity ?? 0.35) : 0;
+      this.sh9Probes.setIntensity(probesIntensity);
+    }
+
+    // 4. Canonical Post-Pipeline (or fallback renderer when ?noPost=1)
+    if (this.postPipeline) {
+      const eff = this.resolveEffectivePostOptions(next);
+      let vramDirty = false;
+      let passTopologyChanged = false;
+      const modeChanged =
+        this.postPipeline.getAaMode() !== eff.aaMode ||
+        this.postPipeline.getBloomMode() !== eff.bloomMode;
+
+      if (patch?.post?.gtao?.enabled !== undefined) {
+        this.desiredGtaoEnabled = next.post.gtao.enabled;
+      }
+
+      if (modeChanged) {
+        const keepSoftParticles = this.postPipeline.isSoftParticlesDepthRequested;
+        this.postPipeline.dispose();
+        this.activeLutUrl = undefined;
+        this.postPipeline = this.createPostPipelineFromLook(next, keepSoftParticles);
+        vramDirty = true;
+      } else {
+        if (
+          patch?.post?.gtao?.enabled !== undefined &&
+          triggerAsyncGtaoToggle &&
+          this.initialized
+        ) {
+          void this.setGtaoEnabled(next.post.gtao.enabled);
+        }
+        if (this.postPipeline.isSsaoEnabled !== eff.ssaoEnabled) {
+          if (this.postPipeline.setSsaoEnabled(eff.ssaoEnabled)) {
+            vramDirty = true;
+          }
+        }
+        if (
+          this.postPipeline.isSsaoEnabled &&
+          (eff.ssaoRadius !== undefined ||
+            eff.ssaoIntensity !== undefined ||
+            eff.ssaoBias !== undefined)
+        ) {
+          this.postPipeline.setSsaoUniforms({
+            radius: eff.ssaoRadius,
+            intensity: eff.ssaoIntensity,
+            bias: eff.ssaoBias,
+          });
+        }
+        if (this.postPipeline.isContactShadowsEnabled !== eff.contactShadowsEnabled) {
+          if (this.postPipeline.setContactShadowsEnabled(eff.contactShadowsEnabled)) {
+            vramDirty = true;
+          }
+        }
+        if (
+          this.postPipeline.isContactShadowsEnabled &&
+          (eff.contactShadowMaxDistance !== undefined ||
+            eff.contactShadowThickness !== undefined ||
+            eff.contactShadowIntensity !== undefined)
+        ) {
+          this.postPipeline.setContactShadowsUniforms({
+            maxDistance: eff.contactShadowMaxDistance,
+            thickness: eff.contactShadowThickness,
+            intensity: eff.contactShadowIntensity,
+          });
+        }
+        if (this.postPipeline.isGodraysEnabled !== eff.godraysEnabled) {
+          if (this.postPipeline.setGodraysEnabled(eff.godraysEnabled)) {
+            vramDirty = true;
+            passTopologyChanged = true;
+          }
+        }
+        if (eff.godraysEnabled || next.post.godrays !== undefined) {
+          this.postPipeline.setGodraysUniforms({
+            mode: eff.godraysMode,
+            ...(next.post.godrays?.intensity !== undefined
+              ? { intensity: next.post.godrays.intensity }
+              : {}),
+            ...(next.post.godrays?.maxDistance !== undefined
+              ? { maxDistance: next.post.godrays.maxDistance }
+              : {}),
+            ...(next.post.godrays?.mieG !== undefined
+              ? { mieG: next.post.godrays.mieG }
+              : {}),
+            ...(next.post.godrays?.fogDensity !== undefined
+              ? { fogDensity: next.post.godrays.fogDensity }
+              : {}),
+          });
+        }
+        if (this.postPipeline.isLocalVolumetricEnabled !== eff.localVolumetricEnabled) {
+          if (this.postPipeline.setLocalVolumetricEnabled(eff.localVolumetricEnabled)) {
+            vramDirty = true;
+            passTopologyChanged = true;
+          }
+        }
+        if (eff.localVolumetricEnabled || next.post.localVolumetric !== undefined) {
+          this.postPipeline.setLocalVolumetricUniforms({
+            ...(next.post.localVolumetric?.intensity !== undefined
+              ? { intensity: next.post.localVolumetric.intensity }
+              : {}),
+            ...(next.post.localVolumetric?.fogDensity !== undefined
+              ? { fogDensity: next.post.localVolumetric.fogDensity }
+              : {}),
+            ...(next.post.localVolumetric?.maxDistance !== undefined
+              ? { maxDistance: next.post.localVolumetric.maxDistance }
+              : {}),
+          });
+        }
+        if (this.postPipeline.setRcasSharpness(eff.rcasSharpness)) {
+          vramDirty = true;
+        }
+        if (passTopologyChanged && triggerAsyncGtaoToggle && this.initialized) {
+          void this.warmupScenePipelinesAsync(true);
+        }
+      }
+
+      if (vramDirty) {
+        this.vfxSystem?.setSoftDepthNode(this.postPipeline.getOpaqueDepthTextureNode());
+        this.updateResidentEngineVramTelemetry();
+      }
+
+      this.postPipeline.setToneMappingMode(next.post.toneMapping);
+      this.postPipeline.setExposure(next.post.exposure);
+      this.postPipeline.setWhiteBalance(
+        next.post.whiteBalance[0],
+        next.post.whiteBalance[1],
+        next.post.whiteBalance[2],
+      );
+      this.postPipeline.setBloomParameters(
+        next.post.bloom.enabled ? next.post.bloom.strength : 0,
+        next.post.bloom.radius,
+        next.post.bloom.threshold,
+        next.post.bloom.smoothWidth,
+      );
+      this.postPipeline.setColorGrading({
+        slope: next.post.grade.slope,
+        offset: next.post.grade.offset,
+        power: next.post.grade.power,
+        saturation: next.post.grade.saturation,
+        vignette: next.post.grade.vignette,
+        vignetteSmoothness: next.post.grade.vignetteSmoothness,
+        lutIntensity: next.post.grade.lutIntensity,
+      });
+      this.postPipeline.setGtaoUniforms({
+        radius: next.post.gtao.radius,
+        thickness: next.post.gtao.thickness,
+        scale: next.post.gtao.scale,
+      });
+
+      const targetLutUrl = next.post.grade.lutUrl;
+      if (!targetLutUrl) {
+        this.pendingLutGeneration += 1;
+        if (this.activeLutUrl !== undefined || this.postPipeline.isLutBound) {
+          this.postPipeline.setLutTexture(null);
+        }
+        this.activeLutUrl = undefined;
+      } else if (
+        forceSkySync ||
+        targetLutUrl !== this.activeLutUrl ||
+        !this.postPipeline.isLutBound
+      ) {
+        const gen = ++this.pendingLutGeneration;
+        const cached = this.lutCache.get(targetLutUrl);
+        if (cached) {
+          this.lutCache.delete(targetLutUrl);
+          this.lutCache.set(targetLutUrl, cached);
+          this.postPipeline.setLutTexture(
+            cached.texture,
+            cached.size,
+            next.post.grade.lutIntensity,
+          );
+          this.activeLutUrl = targetLutUrl;
+        } else {
+          return this.loadAndBindLutUrl(
+            targetLutUrl,
+            gen,
+            next.post.grade.lutIntensity,
+          );
+        }
+      }
+    } else {
+      if (patch?.post?.gtao?.enabled !== undefined) {
+        this.desiredGtaoEnabled = next.post.gtao.enabled;
+      }
+      this.renderer.toneMapping = LOOK_TONE_MAPPING_MAP[next.post.toneMapping];
+      this.renderer.toneMappingExposure = next.post.exposure;
+    }
+    return null;
   }
 
   /** Adjusts hemisphere fill intensity (and optionally directional sun intensity) for scene calibration. */
@@ -829,6 +1773,7 @@ export class EngineRenderer {
   }
 
   public setCollisionDebug(enabled: boolean, gcolBytes?: Uint8Array): void {
+    this.suppressedDebugOverlays = null;
     if (gcolBytes) {
       this.collisionDebug.buildFromGcolBlob(gcolBytes);
     }
@@ -836,6 +1781,7 @@ export class EngineRenderer {
   }
 
   public setNavDebug(config: boolean | NavDebugLayerOptions): void {
+    this.suppressedDebugOverlays = null;
     if (typeof config === 'boolean') {
       this.navDebug.setVisible(config);
       return;
@@ -852,15 +1798,528 @@ export class EngineRenderer {
     if (!changed) {
       return;
     }
+    this.vfxSystem?.setSoftDepthNode(this.postPipeline.getOpaqueDepthTextureNode());
     this.updateResidentEngineVramTelemetry();
     await this.warmupScenePipelinesAsync(true);
   }
 
   public setDebugDraw(enabled: boolean, categoryMask?: number): void {
+    this.suppressedDebugOverlays = null;
     if (categoryMask !== undefined) {
       this.debugDraw.setCategoryMask(categoryMask);
     }
     this.debugDraw.setVisible(enabled);
+  }
+
+  /** Toggles HUD telemetry & crosshair visibility cleanly for multi-angle captures. */
+  public setHudVisible(visible: boolean): void {
+    this.desiredHudVisible = visible;
+    if (this.hud) {
+      this.hud.enabled = visible;
+      this.hud.syncEnabledUniform();
+    }
+  }
+
+  /** Toggles HUD and debug wireframe/nav overlays cleanly without mutating underlying debug data. */
+  public setOverlaysVisible(opts: RendererOverlaysVisibility): void {
+    if (opts.hud !== undefined) {
+      this.setHudVisible(opts.hud);
+    }
+    if (opts.debug !== undefined) {
+      if (opts.debug) {
+        if (this.suppressedDebugOverlays !== null) {
+          const saved = this.suppressedDebugOverlays;
+          this.suppressedDebugOverlays = null;
+          this.collisionDebug.setVisible(saved.collision);
+          this.navDebug.setVisible(saved.nav);
+          this.debugDraw.setVisible(saved.debugDraw);
+        } else {
+          this.collisionDebug.setVisible(true);
+          this.navDebug.setVisible(true);
+          this.debugDraw.setVisible(true);
+        }
+      } else {
+        if (this.suppressedDebugOverlays === null) {
+          this.suppressedDebugOverlays = {
+            collision: this.collisionDebug.isVisible(),
+            nav: this.navDebug.isVisible(),
+            debugDraw: this.debugDraw.isVisible(),
+          };
+        }
+        this.collisionDebug.setVisible(false);
+        this.navDebug.setVisible(false);
+        this.debugDraw.setVisible(false);
+      }
+    }
+  }
+
+  /**
+   * Overrides the active camera pose (`pos` + either `[tx, ty, tz]` lookAt target or
+   * `[qx, qy, qz, qw]` quaternion) for multi-angle visual inspection without fighting gameplay once cleared.
+   */
+  public setCameraPoseOverride(
+    pos: readonly [number, number, number],
+    targetOrQuat: readonly [number, number, number] | readonly [number, number, number, number],
+  ): void {
+    this.cameraOverridePos.set(pos[0], pos[1], pos[2]);
+    if (targetOrQuat.length === 4) {
+      this.cameraOverrideQuat.set(
+        targetOrQuat[0],
+        targetOrQuat[1],
+        targetOrQuat[2],
+        targetOrQuat[3],
+      );
+      if (this.cameraOverrideQuat.lengthSq() < 1e-8) {
+        this.cameraOverrideQuat.identity();
+      } else {
+        this.cameraOverrideQuat.normalize();
+      }
+    } else {
+      this.scratchLookTarget.set(targetOrQuat[0], targetOrQuat[1], targetOrQuat[2]);
+      const dx = this.scratchLookTarget.x - this.cameraOverridePos.x;
+      const dy = this.scratchLookTarget.y - this.cameraOverridePos.y;
+      const dz = this.scratchLookTarget.z - this.cameraOverridePos.z;
+      const distSq = dx * dx + dy * dy + dz * dz;
+      if (distSq < 1e-10) {
+        this.cameraOverrideQuat.identity();
+      } else {
+        const invDist = 1 / Math.sqrt(distSq);
+        if (Math.abs(dy * invDist) > 0.999) {
+          this.scratchLookUp.set(0, 0, 1);
+        } else {
+          this.scratchLookUp.set(0, 1, 0);
+        }
+        this.scratchLookMat.lookAt(
+          this.cameraOverridePos,
+          this.scratchLookTarget,
+          this.scratchLookUp,
+        );
+        this.cameraOverrideQuat.setFromRotationMatrix(this.scratchLookMat);
+      }
+    }
+    this.cameraPoseOverrideActive = true;
+    this.applyCameraPoseOverride();
+  }
+
+  /** Clears any active camera pose override so normal gameplay/Wasm camera sync resumes cleanly. */
+  public clearCameraPoseOverride(): void {
+    this.cameraPoseOverrideActive = false;
+  }
+
+  public isCameraPoseOverrideActive(): boolean {
+    return this.cameraPoseOverrideActive;
+  }
+
+  public getCameraOverridePose(): {
+    readonly active: boolean;
+    readonly position: [number, number, number];
+    readonly quaternion: [number, number, number, number];
+  } {
+    return {
+      active: this.cameraPoseOverrideActive,
+      position: [
+        this.cameraOverridePos.x,
+        this.cameraOverridePos.y,
+        this.cameraOverridePos.z,
+      ],
+      quaternion: [
+        this.cameraOverrideQuat.x,
+        this.cameraOverrideQuat.y,
+        this.cameraOverrideQuat.z,
+        this.cameraOverrideQuat.w,
+      ],
+    };
+  }
+
+  public getCameraProjectionMode(): CameraProjectionMode {
+    return this.cameraProjectionMode;
+  }
+
+  public getOrthoHalfHeight(): number {
+    return this.orthoHalfHeight;
+  }
+
+  public setCameraProjection(
+    mode: CameraProjectionMode,
+    options?: CameraProjectionOptions,
+  ): void {
+    this.cameraProjectionMode = mode;
+    if (
+      options?.orthoHalfHeight !== undefined &&
+      Number.isFinite(options.orthoHalfHeight) &&
+      options.orthoHalfHeight > 0
+    ) {
+      this.orthoHalfHeight = Math.max(0.5, options.orthoHalfHeight);
+    }
+    if (options?.fov !== undefined && Number.isFinite(options.fov) && options.fov > 1) {
+      this.camera.fov = Math.min(175, Math.max(1, options.fov));
+    }
+    if (options?.near !== undefined && Number.isFinite(options.near) && options.near > 0) {
+      this.camera.near = options.near;
+    }
+    if (
+      options?.far !== undefined &&
+      (options.far === Infinity || (Number.isFinite(options.far) && options.far > this.camera.near))
+    ) {
+      this.camera.far = options.far;
+    }
+    this.camera.aspect = Math.max(0.1, this.width / Math.max(1, this.height));
+    this.camera.updateProjectionMatrix();
+    this.csmShadowNode?.updateFrustums();
+    if (!this.csmShadowNode) {
+      this.updateMobileSingleCascadeFrustum();
+    }
+  }
+
+  private recordGpuError(message: string): void {
+    this.gpuErrorRing[this.gpuErrorRingCursor] = message;
+    this.gpuErrorRingCursor = (this.gpuErrorRingCursor + 1) % GPU_ERROR_RING_CAPACITY;
+    if (this.gpuErrorRingCount < GPU_ERROR_RING_CAPACITY) {
+      this.gpuErrorRingCount += 1;
+    }
+  }
+
+  public getRecentGpuErrors(): string[] {
+    const out: string[] = [];
+    const start =
+      (this.gpuErrorRingCursor - this.gpuErrorRingCount + GPU_ERROR_RING_CAPACITY) %
+      GPU_ERROR_RING_CAPACITY;
+    for (let i = 0; i < this.gpuErrorRingCount; i++) {
+      const msg = this.gpuErrorRing[(start + i) % GPU_ERROR_RING_CAPACITY];
+      if (msg !== undefined) out.push(msg);
+    }
+    return out;
+  }
+
+  public async flushGpuWork(): Promise<void> {
+    if (this.deviceLost) return;
+    const backend = (
+      this.renderer as unknown as {
+        backend?: {
+          device?: { queue?: { onSubmittedWorkDone?: () => Promise<void> } };
+          gl?: WebGL2RenderingContext;
+        };
+      }
+    ).backend;
+    const onDone = backend?.device?.queue?.onSubmittedWorkDone;
+    if (typeof onDone === 'function') {
+      await onDone.call(backend!.device!.queue);
+    } else if (backend?.gl && typeof backend.gl.finish === 'function') {
+      backend.gl.finish();
+    }
+  }
+
+  public getVisualDebugMode(): VisualDebugMode {
+    return this.visualProofController?.currentMode ?? 'pbr';
+  }
+
+  public async setVisualDebugMode(
+    mode: VisualDebugMode | null,
+    options?: VisualDebugOptions,
+  ): Promise<VisualProofCapabilityResult> {
+    const targetMode: VisualDebugMode = mode ?? 'pbr';
+    if (targetMode === 'pbr' && this.visualProofController === null) {
+      this.visualProofMode = false;
+      return {
+        supported: true,
+        mode: 'pbr',
+        drawCallsAdded: 0,
+      };
+    }
+    if (this.visualProofController === null) {
+      const { VisualProofDebugController } = await import('./visual-proof-debug.js');
+      const rendererRef = this;
+      this.visualProofController = new VisualProofDebugController({
+        scene: this.scene,
+        camera: this.camera,
+        quality: this.quality,
+        backend: this.backendKind,
+        get postPipeline() {
+          return rendererRef.postPipeline;
+        },
+        getDynamicEntityColliderSnapshots: () => this.collectDynamicColliderSnapshots(),
+        getStaticColliderMismatchSnapshots: () => this.collectStaticColliderMismatchSnapshots(),
+        getLodCullSnapshots: () => this.collectLodCullSnapshots(),
+        setAuxNavAiOverlays: (enabled) => {
+          this.navDebug.setVisible(enabled);
+          this.debugDraw.setVisible(enabled);
+        },
+      });
+    }
+    const result = this.visualProofController.setMode(targetMode, options);
+    if (result.supported) {
+      this.visualProofMode = targetMode !== 'pbr';
+    }
+    return result;
+  }
+
+  private collectDynamicColliderSnapshots(): VisualProofColliderEntityInput[] {
+    const out: VisualProofColliderEntityInput[] = [];
+    const instances = this.arenaSync.currentInstancesView;
+    if (!instances) return out;
+    const maxBuckets = Math.min(this.activeShellsPrevFrame.length, 32);
+    const seenOffsets = new Set<number>();
+    const maxSamples = 256;
+    for (let i = 0; i < maxBuckets && out.length < maxSamples; i++) {
+      const shell = this.activeShellsPrevFrame[i]!;
+      const first = (shell.uFirstInstance as unknown as { value?: number }).value ?? 0;
+      const count = shell.instancedGeometry.instanceCount;
+      const geom = shell.instancedGeometry;
+      if (!geom.boundingBox) geom.computeBoundingBox();
+      const bb = geom.boundingBox;
+      const hx = bb ? Math.max(0.1, (bb.max.x - bb.min.x) * 0.5) : 0.5;
+      const hy = bb ? Math.max(0.1, (bb.max.y - bb.min.y) * 0.5) : 0.5;
+      const hz = bb ? Math.max(0.1, (bb.max.z - bb.min.z) * 0.5) : 0.5;
+      for (let k = 0; k < count && out.length < maxSamples; k++) {
+        const idx = first + k;
+        if (seenOffsets.has(idx)) continue;
+        seenOffsets.add(idx);
+        const f = idx * RENDER_INSTANCE_FLOATS;
+        if (f + 7 >= instances.length) break;
+        const scale = instances[f + 3] ?? 1;
+        out.push({
+          position: [instances[f] ?? 0, instances[f + 1] ?? 0, instances[f + 2] ?? 0],
+          quat: [
+            instances[f + 4] ?? 0,
+            instances[f + 5] ?? 0,
+            instances[f + 6] ?? 0,
+            instances[f + 7] ?? 1,
+          ],
+          visualHalfExtents: [hx, hy, hz],
+          colliderHalfExtents: [hx, hy, hz],
+          scale,
+          hasMismatchCode: Math.abs(scale - 1.0) > 0.25,
+        });
+      }
+    }
+    return out;
+  }
+
+  private collectStaticColliderMismatchSnapshots(): VisualProofColliderStaticInput[] {
+    const out: VisualProofColliderStaticInput[] = [];
+    const blocks = this.staticArchitecture.blocks;
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i]!;
+      out.push({
+        center: [b.position[0], b.position[1], b.position[2]],
+        halfExtents: [b.halfExtents[0], b.halfExtents[1], b.halfExtents[2]],
+        kind: 'matched',
+      });
+    }
+    return out;
+  }
+
+  private collectLodCullSnapshots(): VisualProofLodSampleInput[] {
+    const out: VisualProofLodSampleInput[] = [];
+    const instances = this.arenaSync.currentInstancesView;
+    if (!instances) return out;
+    const camPos = this.camera.position;
+    const maxSamples = 128;
+    for (let i = 0; i < this.activeShellsPrevFrame.length && out.length < maxSamples; i++) {
+      const shell = this.activeShellsPrevFrame[i]!;
+      const first = (shell.uFirstInstance as unknown as { value?: number }).value ?? 0;
+      const count = shell.instancedGeometry.instanceCount;
+      for (let k = 0; k < count && out.length < maxSamples; k++) {
+        const f = (first + k) * RENDER_INSTANCE_FLOATS;
+        if (f + 3 >= instances.length) break;
+        const px = instances[f] ?? 0;
+        const py = instances[f + 1] ?? 0;
+        const pz = instances[f + 2] ?? 0;
+        const sc = Math.max(0.1, Math.abs(instances[f + 3] ?? 1));
+        const dist = Math.hypot(px - camPos.x, py - camPos.y, pz - camPos.z);
+        const tier = this.selectCohortLodLevel(shell.meshId, dist, sc) as 0 | 1 | 2;
+        out.push({
+          position: [px, py, pz],
+          radius: sc * 0.5,
+          lodTier: tier,
+          culled: false,
+        });
+      }
+    }
+    return out;
+  }
+
+  public getSceneGraphSummary(): EngineSceneGraphSummary {
+    const rootChildren: EngineSceneGraphNodeSummary[] = [];
+    for (let i = 0; i < this.scene.children.length; i++) {
+      const ch = this.scene.children[i]!;
+      rootChildren.push({
+        name: ch.name || ch.type,
+        type: ch.type,
+        visible: ch.visible,
+        childCount: ch.children.length,
+      });
+    }
+    const chunks =
+      typeof this.staticWorld.getAllChunks === 'function'
+        ? this.staticWorld.getAllChunks()
+        : [];
+    const staticWorldDrawCalls =
+      typeof this.staticWorld.getTotalDrawCalls === 'function'
+        ? this.staticWorld.getTotalDrawCalls()
+        : chunks.reduce((acc, chunk) => acc + chunk.drawCallCount, 0);
+    return {
+      sceneName: this.scene.name || 'EngineScene',
+      staticBlockCount: this.staticArchitecture.blocks.length,
+      staticWorldChunkCount: chunks.length,
+      staticWorldDrawCalls,
+      activeCohortShellCount: this.activeShellsPrevFrame.length,
+      activeLights: this.clusteredLighting?.currentActiveLightCount ?? 0,
+      activeDecals: this.clusteredLighting?.currentActiveDecalCount ?? 0,
+      rootChildren,
+    };
+  }
+
+  public getActiveCohortShellBreakdown(): Array<{
+    readonly meshId: number;
+    readonly materialId: number;
+    readonly firstInstance: number;
+    readonly instanceCount: number;
+    readonly isVatAnimated: boolean;
+    readonly isIndirectEnabled: boolean;
+  }> {
+    return this.activeShellsPrevFrame.map((shell) => ({
+      meshId: shell.meshId,
+      materialId: shell.materialId,
+      firstInstance: (shell.uFirstInstance as unknown as { value?: number }).value ?? 0,
+      instanceCount: shell.instancedGeometry.instanceCount,
+      isVatAnimated: shell.isVatAnimated,
+      isIndirectEnabled: shell.isIndirectEnabled,
+    }));
+  }
+
+  private applyCameraPoseOverride(): void {
+    this.camera.position.copy(this.cameraOverridePos);
+    this.camera.quaternion.copy(this.cameraOverrideQuat);
+    this.camera.updateMatrixWorld(true);
+  }
+
+  /**
+   * Projects a world-space AABB `[min, max]` against the active camera frustum, returning
+   * frustum intersection and tight NDC bounds across all 8 corners.
+   */
+  public projectWorldAabb(
+    min: readonly [number, number, number],
+    max: readonly [number, number, number],
+  ): ProjectWorldAabbResult {
+    this.camera.updateWorldMatrix(true, false);
+    this.camera.updateMatrixWorld(true);
+    this.camera.updateProjectionMatrix();
+
+    const minX = Math.min(min[0], max[0]);
+    const minY = Math.min(min[1], max[1]);
+    const minZ = Math.min(min[2], max[2]);
+    const maxX = Math.max(min[0], max[0]);
+    const maxY = Math.max(min[1], max[1]);
+    const maxZ = Math.max(min[2], max[2]);
+
+    this.scratchProjScreenMat.multiplyMatrices(
+      this.camera.projectionMatrix,
+      this.camera.matrixWorldInverse,
+    );
+    this.scratchFrustum.setFromProjectionMatrix(
+      this.scratchProjScreenMat,
+      this.camera.coordinateSystem,
+      this.camera.reversedDepth,
+    );
+    this.scratchBox3.min.set(minX, minY, minZ);
+    this.scratchBox3.max.set(maxX, maxY, maxZ);
+    const inFrustum = this.scratchFrustum.intersectsBox(this.scratchBox3);
+
+    const m = this.scratchProjScreenMat.elements;
+    let ndcMinX = Infinity;
+    let ndcMinY = Infinity;
+    let ndcMinZ = Infinity;
+    let ndcMaxX = -Infinity;
+    let ndcMaxY = -Infinity;
+    let ndcMaxZ = -Infinity;
+
+    for (let i = 0; i < 8; i++) {
+      const x = (i & 1) === 0 ? minX : maxX;
+      const y = (i & 2) === 0 ? minY : maxY;
+      const z = (i & 4) === 0 ? minZ : maxZ;
+
+      const cx = m[0]! * x + m[4]! * y + m[8]! * z + m[12]!;
+      const cy = m[1]! * x + m[5]! * y + m[9]! * z + m[13]!;
+      const cz = m[2]! * x + m[6]! * y + m[10]! * z + m[14]!;
+      const cw = m[3]! * x + m[7]! * y + m[11]! * z + m[15]!;
+      const denom = cw > 1e-6 ? cw : 1e-6;
+      const nx = cx / denom;
+      const ny = cy / denom;
+      const nz = cz / denom;
+
+      if (nx < ndcMinX) ndcMinX = nx;
+      if (ny < ndcMinY) ndcMinY = ny;
+      if (nz < ndcMinZ) ndcMinZ = nz;
+      if (nx > ndcMaxX) ndcMaxX = nx;
+      if (ny > ndcMaxY) ndcMaxY = ny;
+      if (nz > ndcMaxZ) ndcMaxZ = nz;
+    }
+
+    return {
+      inFrustum,
+      ndcMin: [ndcMinX, ndcMinY, ndcMinZ],
+      ndcMax: [ndcMaxX, ndcMaxY, ndcMaxZ],
+    };
+  }
+
+  /**
+   * Returns per-frame render diagnostics (`info.render.drawCalls` — never cumulative `calls`).
+   * Optionally writes into a pre-allocated `out` object for zero-GC polling.
+   */
+  public getRenderDiagnostics(out?: {
+    drawCalls: number;
+    triangles: number;
+    staticWorldDrawCalls: number;
+    activeLights: number;
+    activeDecals: number;
+    vramTexturesBytes: number;
+    shaderErrors: number;
+  }): EngineRenderDiagnostics {
+    const renderInfo = !this.hasRenderedFrame
+      ? (
+          this.renderer as unknown as {
+            info?: { render?: { drawCalls?: number; triangles?: number } };
+          }
+        ).info?.render
+      : undefined;
+    const drawCalls = this.hasRenderedFrame
+      ? this.lastDrawCalls
+      : (renderInfo?.drawCalls ?? 0);
+    const triangles = this.hasRenderedFrame
+      ? this.lastTriangles
+      : (renderInfo?.triangles ?? 0);
+    const staticWorldDrawCalls =
+      typeof this.staticWorld.getTotalDrawCalls === 'function'
+        ? this.staticWorld.getTotalDrawCalls()
+        : this.staticWorld
+            .getAllChunks()
+            .reduce((acc, chunk) => acc + chunk.drawCallCount, 0);
+    const activeLights = this.clusteredLighting?.currentActiveLightCount ?? 0;
+    const activeDecals = this.clusteredLighting?.currentActiveDecalCount ?? 0;
+    const vramTexturesBytes = this.streamer.vramUsedBytes;
+    const shaderErrors = this.shaderErrorCount;
+
+    if (out) {
+      out.drawCalls = drawCalls;
+      out.triangles = triangles;
+      out.staticWorldDrawCalls = staticWorldDrawCalls;
+      out.activeLights = activeLights;
+      out.activeDecals = activeDecals;
+      out.vramTexturesBytes = vramTexturesBytes;
+      out.shaderErrors = shaderErrors;
+      return out;
+    }
+
+    return {
+      drawCalls,
+      triangles,
+      staticWorldDrawCalls,
+      activeLights,
+      activeDecals,
+      vramTexturesBytes,
+      shaderErrors,
+    };
   }
 
   private evictCohortShellsMatching(predicate: (shell: CohortShellHandle) => boolean): void {
@@ -955,6 +2414,7 @@ export class EngineRenderer {
   ): StaticWorldChunkHandle {
     const handle = this.staticWorld.buildChunk(source, {
       ...options,
+      isWebGPU: options?.isWebGPU ?? (this.backendKind === 'webgpu'),
       quality: options?.quality ?? this.quality,
       clusteredLighting:
         options?.clusteredLighting !== undefined
@@ -1097,13 +2557,15 @@ export class EngineRenderer {
       meshId,
       materialId,
       baseGeom,
-      matSpec,
+      this.visualProofMode ? { ...matSpec, visualProofMode: true } : matSpec,
       this.storageResources,
       castShadow,
       receiveShadow,
       this.animStorageResources,
       this.clusteredLighting,
       indirectBinding,
+      this.quality,
+      this.sh9Probes,
     );
     pool[slotIndex] = shell;
     this.scene.add(shell.mesh);
@@ -1168,6 +2630,7 @@ export class EngineRenderer {
           if (wasmHash !== expectedHash) {
             const msg = `VAT clipTableHash mismatch on meshId=${vatMeshId}: Wasm=${wasmHash}, expected=${expectedHash}`;
             if (!isUnsetSentinel || this.options.strictVatClipHash === true) {
+              this.recordGpuError(`[${this.backendKind}:VatClipTableMismatch] ${msg}`);
               this.options.onError?.({
                 api: this.backendKind,
                 type: 'VatClipTableMismatch',
@@ -1227,13 +2690,26 @@ export class EngineRenderer {
     }
 
     if (options?.syncCamera ?? true) {
+      const savedFar = this.camera.far;
       const projectionChanged = this.arenaSync.applyCameraFromHeader(this.camera);
+      if (this.cameraPoseOverrideActive) {
+        if (this.cameraProjectionMode === 'orthographic') {
+          this.camera.far = savedFar;
+          this.camera.updateProjectionMatrix();
+        }
+        this.applyCameraPoseOverride();
+      } else if (this.cameraProjectionMode === 'orthographic') {
+        this.camera.far = savedFar;
+        this.camera.updateProjectionMatrix();
+      }
       if (projectionChanged) {
         this.csmShadowNode?.updateFrustums();
       }
       if (!this.csmShadowNode) {
         this.updateMobileSingleCascadeFrustum();
       }
+    } else if (this.cameraPoseOverrideActive) {
+      this.applyCameraPoseOverride();
     }
 
     // Hide only shells that were active on the previous frame in O(B_prev)
@@ -1345,13 +2821,90 @@ export class EngineRenderer {
       this.activeShellsPrevFrame.push(shell);
     }
 
+    if (this.visualProofController && this.visualProofController.currentMode !== 'pbr') {
+      this.visualProofController.refreshDynamicOverlay();
+    }
+
     this.renderCurrentScene(options?.telemetry);
     return syncRes;
+  }
+
+  private syncVolumetricLocalLightsToPostPipeline(): void {
+    if (!this.postPipeline || !this.clusteredLighting) return;
+    const clInternal = this.clusteredLighting as unknown as {
+      activeLightSlice?: ReadonlyArray<{
+        readonly wx: number;
+        readonly wy: number;
+        readonly wz: number;
+        readonly radius: number;
+        readonly r: number;
+        readonly g: number;
+        readonly b: number;
+      }>;
+      submittedLights?: readonly DynamicLightDesc[];
+    };
+
+    let outCount = 0;
+    const activeSlice = clInternal.activeLightSlice;
+    if (Array.isArray(activeSlice)) {
+      const len = Math.min(activeSlice.length, this.volumetricLightPool.length);
+      for (let i = 0; i < len; i++) {
+        const s = activeSlice[i]!;
+        const peak = Math.max(s.r, s.g, s.b);
+        if (s.radius <= 1e-4 || peak <= 1e-5) continue;
+        const slot = this.volumetricLightPool[outCount]!;
+        slot.position[0] = s.wx;
+        slot.position[1] = s.wy;
+        slot.position[2] = s.wz;
+        const invPeak = 1 / peak;
+        slot.color[0] = s.r * invPeak;
+        slot.color[1] = s.g * invPeak;
+        slot.color[2] = s.b * invPeak;
+        slot.intensity = peak;
+        slot.radius = s.radius;
+        this.volumetricLightScratch[outCount] = slot;
+        outCount += 1;
+      }
+    } else if (Array.isArray(clInternal.submittedLights)) {
+      const lights = clInternal.submittedLights;
+      const len = Math.min(lights.length, this.volumetricLightPool.length);
+      for (let i = 0; i < len; i++) {
+        const l = lights[i]!;
+        if (l.radius <= 1e-4 || l.intensity <= 1e-5) continue;
+        const slot = this.volumetricLightPool[outCount]!;
+        slot.position[0] = l.position[0];
+        slot.position[1] = l.position[1];
+        slot.position[2] = l.position[2];
+        if (typeof l.color === 'number') {
+          slot.color[0] = ((l.color >> 16) & 0xff) / 255;
+          slot.color[1] = ((l.color >> 8) & 0xff) / 255;
+          slot.color[2] = (l.color & 0xff) / 255;
+        } else {
+          slot.color[0] = l.color[0];
+          slot.color[1] = l.color[1];
+          slot.color[2] = l.color[2];
+        }
+        slot.intensity = l.intensity;
+        slot.radius = l.radius;
+        this.volumetricLightScratch[outCount] = slot;
+        outCount += 1;
+      }
+    }
+
+    this.volumetricLightScratch.length = outCount;
+    this.postPipeline.setLocalVolumetricLights(
+      this.volumetricLightScratch,
+      this.camera.position,
+    );
   }
 
   /** Renders the currently configured scene + clustered pass + shadow atlas + indirect culling + post-pipeline + optional HUD snapshot. */
   public renderCurrentScene(telemetry?: HudTelemetrySnapshot): void {
     if (this.deviceLost) return;
+
+    if (this.cameraPoseOverrideActive) {
+      this.applyCameraPoseOverride();
+    }
 
     if (!this.csmShadowNode) {
       this.updateMobileSingleCascadeFrustum();
@@ -1362,6 +2915,15 @@ export class EngineRenderer {
       const pxH = Math.max(1, Math.floor(this.height * this.pixelRatio));
       this.clusteredLighting.prepareAndDispatch(this.camera, this.renderer, pxW, pxH);
       this.clusteredLighting.renderLocalShadowAtlas(this.scene, this.renderer);
+    }
+
+    if (this.postPipeline) {
+      if (this.postPipeline.isLocalVolumetricEnabled && this.clusteredLighting) {
+        this.syncVolumetricLocalLightsToPostPipeline();
+      }
+      if (this.postPipeline.isGodraysEnabled) {
+        this.postPipeline.syncGodraysSunShadow(this.sunLight, this.csmShadowNode);
+      }
     }
 
     if (this.indirectCullerInstance) {
@@ -1383,6 +2945,17 @@ export class EngineRenderer {
       if (this.hud && this.hud.enabled) {
         this.hud.render(this.renderer);
       }
+    }
+
+    const renderInfo = (
+      this.renderer as unknown as {
+        info?: { render?: { drawCalls?: number; triangles?: number } };
+      }
+    ).info?.render;
+    if (renderInfo) {
+      this.lastDrawCalls = renderInfo.drawCalls ?? 0;
+      this.lastTriangles = renderInfo.triangles ?? 0;
+      this.hasRenderedFrame = true;
     }
   }
 
@@ -1431,6 +3004,10 @@ export class EngineRenderer {
   }
 
   public async dispose(): Promise<void> {
+    this.disposed = true;
+    this.pendingLutGeneration += 1;
+    this.activeLutUrl = undefined;
+
     const canvasEvents = this.options.canvas as unknown as {
       removeEventListener?: (type: string, listener: () => void) => void;
     };
@@ -1470,11 +3047,27 @@ export class EngineRenderer {
     this.postPipeline?.dispose();
     this.postPipeline = null;
 
+    for (const entry of this.lutCache.values()) {
+      entry.texture.dispose();
+    }
+    this.lutCache.clear();
+
+    this.visualProofController?.dispose();
+    this.visualProofController = null;
+    this.visualProofMode = false;
+
     this.hud?.dispose();
     this.hud = null;
 
+    this.vfxSystem?.dispose();
+    this.vfxSystem = null;
+    this.lastTrackedVfxVramBytes = 0;
+
     this.staticArchitecture.dispose();
     this.staticWorld.dispose();
+    this.staticWorld.setSh9Probes(null);
+    this.sh9Probes?.dispose();
+    this.sh9Probes = null;
     this.clusteredLighting?.dispose();
     this.clusteredLighting = null;
     this.heroSkinning.dispose();
@@ -1487,6 +3080,12 @@ export class EngineRenderer {
     this.storageResources = null;
     this.animStorageResources?.dispose();
     this.animStorageResources = null;
+
+    this.skyController?.dispose();
+    this.skyController = null;
+    this.atmosphereFog?.dispose();
+    this.atmosphereFog = null;
+    this.scene.fogNode = null;
 
     this.iblRenderTarget?.dispose();
     this.iblRenderTarget = null;

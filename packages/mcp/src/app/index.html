@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gerry Engine Inspector</title>
+  <!--INLINE_CSS-->
+</head>
+<body>
+  <div id="app" class="ge-shell">
+    <header class="ge-header">
+      <div class="ge-title-group">
+        <h1 class="ge-title">Gerry Engine Inspector</h1>
+        <span id="connection-badge" class="ge-badge">Connecting</span>
+      </div>
+      <div class="ge-header-actions">
+        <select id="session-select" class="ge-select" aria-label="Session"></select>
+        <button id="btn-refresh" class="ge-btn ge-btn-primary" type="button">Poll</button>
+        <button id="btn-push-context" class="ge-btn" type="button">Push Context</button>
+      </div>
+    </header>
+
+    <section class="ge-toolbar" aria-label="Simulation Controls">
+      <button class="ge-btn" data-action="pause" type="button">Pause</button>
+      <button class="ge-btn" data-action="resume" type="button">Resume</button>
+      <button class="ge-btn" data-action="step_1" type="button">Step +1</button>
+      <button class="ge-btn" data-action="step_10" type="button">Step +10</button>
+      <button class="ge-btn" data-action="toggle_hud" type="button">Toggle HUD</button>
+      <button class="ge-btn" data-action="clear_camera" type="button">Clear Cam</button>
+      <select id="debug-mode-select" class="ge-select" aria-label="Debug Pass">
+        <option value="pbr">pbr</option>
+        <option value="wireframe">wireframe</option>
+        <option value="collider-mismatch">collider-mismatch</option>
+        <option value="spatial-oracle">spatial-oracle</option>
+        <option value="nav-ai">nav-ai</option>
+        <option value="frustum-lod-cull">frustum-lod-cull</option>
+        <option value="gbuffer-isolation">gbuffer-isolation</option>
+        <option value="audio-spheres">audio-spheres</option>
+      </select>
+      <button class="ge-btn ge-btn-accent" data-action="capture" type="button">Capture</button>
+      <button class="ge-btn ge-btn-accent" data-action="filmstrip" type="button">Filmstrip</button>
+      <button class="ge-btn ge-btn-accent" data-action="prove" type="button">Prove</button>
+    </section>
+
+    <main class="ge-grid">
+      <section class="ge-card">
+        <h2>Mode A &amp; Render Budget</h2>
+        <dl id="render-metrics" class="ge-kv-grid"></dl>
+      </section>
+
+      <section class="ge-card">
+        <h2>Audio DSP Telemetry</h2>
+        <dl id="audio-metrics" class="ge-kv-grid"></dl>
+        <div class="ge-audio-bar">
+          <button class="ge-btn" data-action="resume_audio" type="button">Resume Audio</button>
+          <label class="ge-slider-label">
+            Gain
+            <input id="bus-gain-slider" type="range" min="0" max="1.5" step="0.05" value="1" />
+          </label>
+        </div>
+      </section>
+
+      <section class="ge-card ge-card-wide">
+        <div class="ge-card-head">
+          <h2>Proof Verdicts &amp; Contact Sheets</h2>
+          <span id="proof-verdict-badge" class="ge-badge">IDLE</span>
+        </div>
+        <div id="proof-reasons" class="ge-muted"></div>
+        <div id="artifact-list" class="ge-artifact-list"></div>
+        <div id="artifact-preview" class="ge-preview"></div>
+      </section>
+
+      <section class="ge-card ge-card-wide">
+        <h2>Entity Inspector</h2>
+        <div id="entity-table-wrap" class="ge-table-wrap">
+          <table class="ge-table">
+            <thead>
+              <tr><th>ID</th><th>Kind</th><th>Position</th><th>Info</th></tr>
+            </thead>
+            <tbody id="entity-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <footer id="status-line" class="ge-footer">Ready</footer>
+  </div>
+  <!--INLINE_JS-->
+</body>
+</html>

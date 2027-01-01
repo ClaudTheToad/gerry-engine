@@ -1,6 +1,6 @@
 {
   "name": "gerry-engine-monorepo",
-  "version": "0.4.0",
+  "version": "0.6.1",
   "description": "Gerry Engine — High-throughput 3D/2D WebGPU + Zero-Glue Rust/Wasm SIMD128 Game Engine for desktop, web, PWA, and mobile games.",
   "keywords": [
     "gerry-engine",
@@ -18,7 +18,7 @@
     "pwa",
     "html5-games"
   ],
-  "license": "Apache-2.0 OR MIT",
+  "license": "CC-BY-4.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.22.0",
@@ -26,7 +26,7 @@
     "type": "git",
     "url": "https://github.com/ClaudTheToad/gerry-engine.git"
   },
-  "homepage": "https://claudthetoad.github.io/gerry-engine/",
+  "homepage": "https://github.com/ClaudTheToad/gerry-engine",
   "bugs": {
     "url": "https://github.com/ClaudTheToad/gerry-engine/issues"
   },
@@ -48,11 +48,15 @@
     "test:e2e": "playwright test",
     "test:e2e:ci": "node scripts/run-env.mjs PLAYWRIGHT_USE_PREVIEW=1 -- pnpm exec playwright test --project=ci-software",
     "build:packages": "node scripts/build-packages.mjs",
+    "build:bundle": "node scripts/build-engine-bundle.mjs",
     "verify:packages": "node scripts/verify-packages.mjs",
     "bench:wasm": "node scripts/bench-sim-wasm.mjs",
     "configure:repo": "node scripts/configure-repo.mjs",
     "check:names": "node scripts/rename-codemod.mjs --check",
-    "typecheck": "tsc -b packages/abi packages/platform-input packages/ui-layer packages/renderer-webgpu packages/audio-host packages/runtime packages/gameplay packages/audio packages/audio-three packages/audio-babylon packages/audio-pack && tsc --module ESNext --moduleResolution bundler --noEmit --skipLibCheck packages/vite-plugin/src/index.d.mts packages/cli/src/index.d.mts packages/create-gerry-game/src/index.d.mts tools/vite-engine-plugin.d.mts && tsc -p apps/sandbox/tsconfig.json --noEmit && tsc -p apps/bench-harness/tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "gen:agent-context": "node scripts/gen-agent-context.mjs",
+    "gen:schemas": "node scripts/gen-schemas.mjs",
+    "preflight": "node scripts/preflight.mjs",
+    "typecheck": "tsc -b packages/abi packages/platform-input packages/ui-layer packages/renderer-webgpu packages/audio-host packages/runtime packages/gameplay packages/audio packages/audio-three packages/audio-babylon packages/audio-pack packages/mcp && tsc --module ESNext --moduleResolution bundler --noEmit --skipLibCheck packages/vite-plugin/src/index.d.mts packages/cli/src/index.d.mts packages/create-gerry-game/src/index.d.mts tools/vite-engine-plugin.d.mts && tsc -p apps/sandbox/tsconfig.json --noEmit && tsc -p apps/bench-harness/tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
     "dev": "pnpm --filter @gerry-engine/sandbox dev"
   },
   "devDependencies": {

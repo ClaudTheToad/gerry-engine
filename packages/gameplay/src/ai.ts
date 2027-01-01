@@ -53,40 +53,23 @@ import type {
   SimWasmExports,
 } from '@gerry-engine/runtime';
 
-function mapAiQualityTierEnum(tier: AiQualityTierName): number {
-  switch (tier) {
-    case 'mobile':
-      return AiQualityTier.Mobile;
-    case 'balanced':
-      return AiQualityTier.Balanced;
-    case 'desktop':
-      return AiQualityTier.Desktop;
-    case 'ultra':
-      return AiQualityTier.Ultra;
-    case 'auto':
-    default:
-      return AiQualityTier.Auto;
-  }
-}
-
-function resolveAutoAiQualityTierEnum(): number {
-  const nav = (globalThis as {
-    navigator?: { hardwareConcurrency?: number; deviceMemory?: number; userAgent?: string };
-  }).navigator;
-  const ua = nav?.userAgent ?? '';
-  const mem = typeof nav?.deviceMemory === 'number' ? nav.deviceMemory : undefined;
-  const cores = typeof nav?.hardwareConcurrency === 'number' ? nav.hardwareConcurrency : undefined;
-  if (/android|iphone|ipad|ipod|mobile/i.test(ua) || (mem !== undefined && mem <= 4)) {
-    return AiQualityTier.Mobile;
-  }
-  if (cores !== undefined && cores >= 16) {
-    return AiQualityTier.Ultra;
-  }
-  if (cores !== undefined && cores >= 8) {
-    return AiQualityTier.Desktop;
-  }
-  return AiQualityTier.Balanced;
-}
+import { mapAiQualityTierEnum, resolveAutoAiQualityTierEnum } from './ai-tier';
+import type { GameCommandRingEncoder } from './commands';
+import { type DiagnosticState, emitDiagnostic } from './diagnostics';
+import type {
+  AiAgentOptions,
+  AiAgentTuneOptions,
+  AiArchetypeDefSpec,
+  AiBudgetOverrides,
+  AiEvent,
+  AiEventListener,
+  AiFacade,
+  AiRole,
+  Entity,
+  Nav2dSampleResult,
+  NavSampleResult,
+} from './types';
+import type { WasmMemoryViews } from './views';
 function resolveAiRoleCode(role?: AiRole | number): number {
   if (role === undefined) return AiRoleCode.Auto;
   if (typeof role === 'number') {
@@ -126,29 +109,9 @@ function encodeNavSlotPlus1ForSet(navSlot?: number): number {
   return Math.max(0, Math.min(3, Math.trunc(navSlot))) + 1;
 }
 
-import type { GameCommandRingEncoder } from './commands';
-import type {
-  AiAgentOptions,
-  AiAgentTuneOptions,
-  AiArchetypeDefSpec,
-  AiBudgetOverrides,
-  AiEvent,
-  AiEventListener,
-  AiFacade,
-  AiRole,
-  Entity,
-  NavSampleResult,
-} from './types';
-import type { WasmMemoryViews } from './views';
-
 const NONE_ENTITY = GAME_NONE_ENTITY as Entity;
 const GAMEPLAY_NAV_STAMP_NAMESPACE = 0xa000_0000;
 
-/**
- * Zero-GC `g.ai` facade exposing Navigation (`NavWorld`), Factions, Targets, Agents,
- * Archetype Definitions, Noise, Tactical Queries, Quality/Work-Unit Budgets, Debug/Flight Recorder,
- * and `GameEventKind.Ai*` dispatch (`160..=191`).
- */
 export class GameplayAi implements AiFacade {
   private readonly encoder: GameCommandRingEncoder;
   private readonly views: WasmMemoryViews;
@@ -201,8 +164,25 @@ export class GameplayAi implements AiFacade {
     dz: 0,
     dir: this.scratchSampleDir,
   };
+  private readonly scratchNav2dDir: [number, number] = [0, 0];
+  private readonly scratchNav2dResult: {
+    status: number;
+    dx: number;
+    dy: number;
+    dir: readonly [number, number];
+  } = {
+    status: 0,
+    dx: 0,
+    dy: 0,
+    dir: this.scratchNav2dDir,
+  };
+
+  private diagState: DiagnosticState | null = null;
+  private inGameSetupPhase = false;
+  private onAgentNavMeta?: (entity: Entity, hasNavAi: boolean) => void;
 
   public readonly nav: AiFacade['nav'];
+  public readonly nav2d: AiFacade['nav2d'];
   public readonly factions: AiFacade['factions'];
   public readonly targets: AiFacade['targets'];
   public readonly agents: AiFacade['agents'];
@@ -220,16 +200,28 @@ export class GameplayAi implements AiFacade {
 
     this.nav = {
       configure: (originX, originZ, cellM, w, h) => {
+        this.guardSetupMutation('ai.nav.configure');
         if (this.tiledNavEnabled) this.pendingTiledSync = true;
         return this.encoder.encodeNavConfigure(originX, originZ, cellM, w, h);
       },
-      setGoal: (slot, x, z, flags = 0) =>
-        this.encoder.encodeNavSetGoal(slot, x, z, flags),
-      addGoal: (slot, x, z) => this.encoder.encodeNavGoalAdd(slot, x, z),
-      releaseGoal: (slot) => this.encoder.encodeNavRelease(slot),
-      assign: (entity, slot, speed) =>
-        this.encoder.encodeNavAssign(entity, slot, speed),
+      setGoal: (slot, x, z, flags = 0) => {
+        this.guardSetupMutation('ai.nav.setGoal');
+        return this.encoder.encodeNavSetGoal(slot, x, z, flags);
+      },
+      addGoal: (slot, x, z) => {
+        this.guardSetupMutation('ai.nav.addGoal');
+        return this.encoder.encodeNavGoalAdd(slot, x, z);
+      },
+      releaseGoal: (slot) => {
+        this.guardSetupMutation('ai.nav.releaseGoal');
+        return this.encoder.encodeNavRelease(slot);
+      },
+      assign: (entity, slot, speed) => {
+        this.guardSetupMutation('ai.nav.assign');
+        return this.encoder.encodeNavAssign(entity, slot, speed);
+      },
       stampCircle: (x, z, radius, cost, id): number => {
+        this.guardSetupMutation('ai.nav.stampCircle');
         let stampId: number;
         if (id !== undefined) {
           stampId = id >>> 0;
@@ -241,12 +233,19 @@ export class GameplayAi implements AiFacade {
         this.encoder.encodeNavStampCircle(stampId, x, z, radius, cost);
         return stampId;
       },
-      unstamp: (id) => this.encoder.encodeNavUnstamp(id),
-      setAvoidance: (enabled, focusX = 0, focusZ = 0, radius = 38, maxNear = 4096) =>
-        this.encoder.encodeNavSetAvoidance(enabled, focusX, focusZ, radius, maxNear),
+      unstamp: (id) => {
+        this.guardSetupMutation('ai.nav.unstamp');
+        return this.encoder.encodeNavUnstamp(id);
+      },
+      setAvoidance: (enabled, focusX = 0, focusZ = 0, radius = 38, maxNear = 4096) => {
+        this.guardSetupMutation('ai.nav.setAvoidance');
+        return this.encoder.encodeNavSetAvoidance(enabled, focusX, focusZ, radius, maxNear);
+      },
       sample: (slot, x, z): NavSampleResult | null => this.sampleNavFlow(slot, x, z),
-      setTiledGoal: (goalId, x, z) =>
-        this.encoder.encodeNavSetTiledGoal(goalId, x, z),
+      setTiledGoal: (goalId, x, z) => {
+        this.guardSetupMutation('ai.nav.setTiledGoal');
+        return this.encoder.encodeNavSetTiledGoal(goalId, x, z);
+      },
       areConnected: (x0, z0, x1, z1): boolean =>
         this.sim && typeof this.sim.sim_nav_are_connected === 'function'
           ? this.sim.sim_nav_are_connected(x0, z0, x1, z1) !== 0
@@ -255,37 +254,99 @@ export class GameplayAi implements AiFacade {
         this.sampleNavTiled(goalId, gx, gz, ax, az),
     };
 
+    this.nav2d = {
+      configure: (originX, originY, cellM, w, h) => {
+        this.guardSetupMutation('ai.nav2d.configure');
+        if (this.tiledNavEnabled) this.pendingTiledSync = true;
+        return this.encoder.encodeNavConfigure(originX, originY, cellM, w, h);
+      },
+      setGoal: (x, y, slot = 0, flags = 0) => {
+        this.guardSetupMutation('ai.nav2d.setGoal');
+        return this.encoder.encodeNavSetGoal(slot, x, y, flags);
+      },
+      addGoal: (slot, x, y) => {
+        this.guardSetupMutation('ai.nav2d.addGoal');
+        return this.encoder.encodeNavGoalAdd(slot, x, y);
+      },
+      releaseGoal: (slot) => {
+        this.guardSetupMutation('ai.nav2d.releaseGoal');
+        return this.encoder.encodeNavRelease(slot);
+      },
+      assign: (entity, slot, speed) => {
+        this.guardSetupMutation('ai.nav2d.assign');
+        return this.encoder.encodeNavAssign(entity, slot, speed);
+      },
+      stampCircle: (cx, cy, r, cost, id): number => {
+        this.guardSetupMutation('ai.nav2d.stampCircle');
+        let stampId: number;
+        if (id !== undefined) {
+          stampId = id >>> 0;
+        } else {
+          const seq = this.nextStampSeq;
+          this.nextStampSeq = seq >= 0x1fff_ffff ? 1 : seq + 1;
+          stampId = (GAMEPLAY_NAV_STAMP_NAMESPACE | seq) >>> 0;
+        }
+        this.encoder.encodeNavStampCircle(stampId, cx, cy, r, cost);
+        return stampId;
+      },
+      unstamp: (id) => {
+        this.guardSetupMutation('ai.nav2d.unstamp');
+        return this.encoder.encodeNavUnstamp(id);
+      },
+      setAvoidance: (enabled, focusX = 0, focusY = 0, nearRadius = 38, maxAgents = 4096) => {
+        this.guardSetupMutation('ai.nav2d.setAvoidance');
+        return this.encoder.encodeNavSetAvoidance(enabled, focusX, focusY, nearRadius, maxAgents);
+      },
+      areConnected: (x0, y0, x1, y1): boolean =>
+        this.sim && typeof this.sim.sim_nav_are_connected === 'function'
+          ? this.sim.sim_nav_are_connected(x0, y0, x1, y1) !== 0
+          : false,
+      sample: (slot, x, y): Nav2dSampleResult | null => this.sampleNav2dFlow(slot, x, y),
+    };
+
     this.factions = {
-      setRelation: (factionA, factionB, relation, symmetric = true) =>
-        this.encoder.encodeAiFactionRelation(factionA, factionB, relation, symmetric),
-      hostile: (factionA, factionB, symmetric = true) =>
-        this.encoder.encodeAiFactionRelation(
+      setRelation: (factionA, factionB, relation, symmetric = true) => {
+        this.guardSetupMutation('ai.factions.setRelation');
+        return this.encoder.encodeAiFactionRelation(factionA, factionB, relation, symmetric);
+      },
+      hostile: (factionA, factionB, symmetric = true) => {
+        this.guardSetupMutation('ai.factions.hostile');
+        return this.encoder.encodeAiFactionRelation(
           factionA,
           factionB,
           AiRelation.Hostile,
           symmetric,
-        ),
-      friendly: (factionA, factionB, symmetric = true) =>
-        this.encoder.encodeAiFactionRelation(
+        );
+      },
+      friendly: (factionA, factionB, symmetric = true) => {
+        this.guardSetupMutation('ai.factions.friendly');
+        return this.encoder.encodeAiFactionRelation(
           factionA,
           factionB,
           AiRelation.Friendly,
           symmetric,
-        ),
-      neutral: (factionA, factionB, symmetric = true) =>
-        this.encoder.encodeAiFactionRelation(
+        );
+      },
+      neutral: (factionA, factionB, symmetric = true) => {
+        this.guardSetupMutation('ai.factions.neutral');
+        return this.encoder.encodeAiFactionRelation(
           factionA,
           factionB,
           AiRelation.Neutral,
           symmetric,
-        ),
+        );
+      },
     };
 
     this.targets = {
-      mark: (entity, faction = 0, targetable = true, threatWeight = 1.0) =>
-        this.encoder.encodeAiMarkTargetable(entity, faction, targetable, threatWeight),
-      unmark: (entity, faction = 0) =>
-        this.encoder.encodeAiMarkTargetable(entity, faction, false, 0),
+      mark: (entity, faction = 0, targetable = true, threatWeight = 1.0) => {
+        this.guardSetupMutation('ai.targets.mark');
+        return this.encoder.encodeAiMarkTargetable(entity, faction, targetable, threatWeight);
+      },
+      unmark: (entity, faction = 0) => {
+        this.guardSetupMutation('ai.targets.unmark');
+        return this.encoder.encodeAiMarkTargetable(entity, faction, false, 0);
+      },
       setTarget: (
         agent,
         target,
@@ -293,21 +354,26 @@ export class GameplayAi implements AiFacade {
         fallbackX = 0,
         fallbackY = 0,
         fallbackZ = 0,
-      ) =>
-        this.encoder.encodeAiSetTarget(
+      ) => {
+        this.guardSetupMutation('ai.targets.setTarget');
+        return this.encoder.encodeAiSetTarget(
           agent,
           target,
           priority,
           fallbackX,
           fallbackY,
           fallbackZ,
-        ),
-      clearTarget: (agent) =>
-        this.encoder.encodeAiSetTarget(agent, NONE_ENTITY, 0, 0, 0, 0),
+        );
+      },
+      clearTarget: (agent) => {
+        this.guardSetupMutation('ai.targets.clearTarget');
+        return this.encoder.encodeAiSetTarget(agent, NONE_ENTITY, 0, 0, 0, 0);
+      },
     };
 
     this.agents = {
       set: (agent: Entity, opts: AiAgentOptions = {}) => {
+        this.guardSetupMutation('ai.agents.set');
         const tiledGoalPlus1 = encodeTiledGoalPlus1ForSet(opts.tiledGoalId);
         const role = resolveAiRoleCode(opts.role);
         const btTreeId =
@@ -333,13 +399,15 @@ export class GameplayAi implements AiFacade {
                 navSlotPlus1,
               )
             : 0;
+        const resolvedFlags = opts.flags ?? (AI_AGENT_FLAG_TARGETABLE | AI_AGENT_FLAG_NAV);
+        this.onAgentNavMeta?.(agent, (resolvedFlags & AI_AGENT_FLAG_NAV) !== 0);
         return this.encoder.encodeAiAgentSet(
           agent,
           opts.archetype ?? 0,
           opts.brain ?? AiBrainKind.Fsm,
           opts.faction ?? 0,
           opts.lod === undefined ? AI_LOD_AUTO & 0xff : opts.lod,
-          opts.flags ?? (AI_AGENT_FLAG_TARGETABLE | AI_AGENT_FLAG_NAV),
+          resolvedFlags,
           opts.homeX ?? 0,
           opts.homeY ?? 0,
           opts.homeZ ?? 0,
@@ -348,6 +416,7 @@ export class GameplayAi implements AiFacade {
         );
       },
       tune: (agent: Entity, opts: AiAgentTuneOptions): boolean => {
+        this.guardSetupMutation('ai.agents.tune');
         let tuneFlags = 0;
         let tiledGoalPlus1 = 0;
         let role = 0;
@@ -406,54 +475,70 @@ export class GameplayAi implements AiFacade {
         );
         return this.encoder.encodeAiTuneAgent(agent, tuneFlags, extWord, orcaHorizonS);
       },
-      remove: (agent: Entity) => this.encoder.encodeAiAgentRemove(agent),
-      setLod: (agent: Entity, lod: number | 'auto') =>
-        this.encoder.encodeAiSetLodTier(
+      remove: (agent: Entity) => {
+        this.guardSetupMutation('ai.agents.remove');
+        this.onAgentNavMeta?.(agent, false);
+        return this.encoder.encodeAiAgentRemove(agent);
+      },
+      setLod: (agent: Entity, lod: number | 'auto') => {
+        this.guardSetupMutation('ai.agents.setLod');
+        return this.encoder.encodeAiSetLodTier(
           agent,
           lod === 'auto' ? AI_LOD_AUTO : lod & 0xff,
-        ),
+        );
+      },
     };
 
     this.influence = {
-      stamp: (layer, x, y, z, radius, strength = 10.0) =>
-        this.encoder.encodeAiInfluenceStamp(layer, x, y, z, radius, strength),
-      stampDanger: (x, y, z, radius, strength = 10.0) =>
-        this.encoder.encodeAiInfluenceStamp(
+      stamp: (layer, x, y, z, radius, strength = 10.0) => {
+        this.guardSetupMutation('ai.influence.stamp');
+        return this.encoder.encodeAiInfluenceStamp(layer, x, y, z, radius, strength);
+      },
+      stampDanger: (x, y, z, radius, strength = 10.0) => {
+        this.guardSetupMutation('ai.influence.stampDanger');
+        return this.encoder.encodeAiInfluenceStamp(
           AiInfluenceLayer.Danger,
           x,
           y,
           z,
           radius,
           strength,
-        ),
-      stampThreat: (x, y, z, radius, strength = 10.0) =>
-        this.encoder.encodeAiInfluenceStamp(
+        );
+      },
+      stampThreat: (x, y, z, radius, strength = 10.0) => {
+        this.guardSetupMutation('ai.influence.stampThreat');
+        return this.encoder.encodeAiInfluenceStamp(
           AiInfluenceLayer.Threat,
           x,
           y,
           z,
           radius,
           strength,
-        ),
-      stampAlly: (x, y, z, radius, strength = 10.0) =>
-        this.encoder.encodeAiInfluenceStamp(
+        );
+      },
+      stampAlly: (x, y, z, radius, strength = 10.0) => {
+        this.guardSetupMutation('ai.influence.stampAlly');
+        return this.encoder.encodeAiInfluenceStamp(
           AiInfluenceLayer.Ally,
           x,
           y,
           z,
           radius,
           strength,
-        ),
+        );
+      },
     };
 
     this.defs = {
       setField: (archetypeId, fieldId, value, isFloat = false) => {
+        this.guardSetupMutation('ai.defs.setField');
         if (fieldId < 0 || fieldId >= AI_DEF_FIELD_COUNT) return false;
         return isFloat
           ? this.encoder.encodeAiDefSetF32(archetypeId, fieldId, value)
           : this.encoder.encodeAiDefSetU32(archetypeId, fieldId, value);
       },
       configure: (archetypeId: number, spec: AiArchetypeDefSpec): boolean => {
+        this.guardSetupMutation('ai.defs.configure');
         let ok = true;
         if (spec.brainKind !== undefined) {
           ok =
@@ -580,8 +665,9 @@ export class GameplayAi implements AiFacade {
     };
 
     this.noise = {
-      emit: (x, y, z, loudnessM, opts) =>
-        this.encoder.encodeAiEmitNoise(
+      emit: (x, y, z, loudnessM, opts) => {
+        this.guardSetupMutation('ai.noise.emit');
+        return this.encoder.encodeAiEmitNoise(
           opts?.source ?? GAME_NONE_ENTITY,
           opts?.faction ?? 0,
           x,
@@ -589,11 +675,13 @@ export class GameplayAi implements AiFacade {
           z,
           loudnessM,
           opts?.kind ?? 0,
-        ),
+        );
+      },
     };
 
     this.tactical = {
       query: (agent, queryKind, threatX, threatY, threatZ, searchRadiusM, requestId): number => {
+        this.guardSetupMutation('ai.tactical.query');
         let reqId: number;
         if (requestId !== undefined) {
           reqId = requestId >>> 0;
@@ -656,17 +744,21 @@ export class GameplayAi implements AiFacade {
 
     this.budget = {
       applyPreset: (tier: AiQualityTierName) => {
+        this.guardSetupMutation('ai.budget.applyPreset');
         const enumVal =
           tier === 'auto'
             ? resolveAutoAiQualityTierEnum()
             : mapAiQualityTierEnum(tier);
         return this.encoder.encodeAiApplyPreset(enumVal);
       },
-      setWord: (wordIndex, valueBits, isFloat = false) =>
-        isFloat
+      setWord: (wordIndex, valueBits, isFloat = false) => {
+        this.guardSetupMutation('ai.budget.setWord');
+        return isFloat
           ? this.encoder.encodeAiConfigureFloatWord(wordIndex, valueBits)
-          : this.encoder.encodeAiConfigureWord(wordIndex, valueBits),
+          : this.encoder.encodeAiConfigureWord(wordIndex, valueBits);
+      },
       setLimits: (overrides: AiBudgetOverrides): boolean => {
+        this.guardSetupMutation('ai.budget.setLimits');
         let ok = true;
         if (overrides.qualityTier !== undefined) {
           const tierVal =
@@ -808,6 +900,34 @@ export class GameplayAi implements AiFacade {
     };
   }
 
+  public setDiagnosticState(diag: DiagnosticState | null): void {
+    this.diagState = diag;
+  }
+
+  public setGameSetupPhase(active: boolean): void {
+    this.inGameSetupPhase = active;
+  }
+
+  public setAgentNavMetaCallback(cb?: (entity: Entity, hasNavAi: boolean) => void): void {
+    this.onAgentNavMeta = cb;
+  }
+
+  private guardSetupMutation(methodName: string): void {
+    if (!this.inGameSetupPhase || !this.diagState) return;
+    emitDiagnostic(
+      this.diagState,
+      {
+        code: 'GE_E003',
+        severity: 'warn',
+        phase: 'setup',
+        message: `${methodName}() was called inside setup() before world initialization (onInit).`,
+        fix: `Move runtime mutations into g.behavior('init', { start() { ... } }).`,
+        context: { method: methodName },
+      },
+      `GE_E003:${methodName}`,
+    );
+  }
+
   public bindContext(ctx: EngineGameHostContext | null): void {
     this.hostCtx = ctx;
     this.sim = ctx?.sim ?? null;
@@ -918,6 +1038,17 @@ export class GameplayAi implements AiFacade {
     this.scratchSampleResult.dx = this.scratchSampleDir[0];
     this.scratchSampleResult.dz = this.scratchSampleDir[1];
     return this.scratchSampleResult;
+  }
+
+  private sampleNav2dFlow(slot: number, x: number, y: number): Nav2dSampleResult | null {
+    const res = this.sampleNavFlow(slot, x, y);
+    if (!res) return null;
+    this.scratchNav2dDir[0] = res.dx;
+    this.scratchNav2dDir[1] = res.dz;
+    this.scratchNav2dResult.status = res.status;
+    this.scratchNav2dResult.dx = res.dx;
+    this.scratchNav2dResult.dy = res.dz;
+    return this.scratchNav2dResult;
   }
 
   private sampleNavTiled(
