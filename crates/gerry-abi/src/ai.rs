@@ -472,26 +472,52 @@ impl AiBudgetConfig {
     /// Builds the effective budget from `WorldConfig`: preset from the AI quality-tier override
     /// word, then every non-zero override word (`think`, `los`, `nav_slice`, `astar`, `avoid`,
     /// `max_agents`, `debug_mask`) replaces the preset value, then [`Self::sanitized`].
+    /// Resolves deterministic budgets directly from `WorldConfig::ai_budget` (CL2), falling
+    /// back field-by-field to the selected `quality_tier` preset for any zeroed field.
     #[inline]
     pub fn from_world_config(cfg: &WorldConfig) -> Self {
         let mut b = Self::preset(cfg.ai_quality_tier());
-        if cfg.ai_think_per_tick() != 0 {
-            b.ai_think_per_tick = cfg.ai_think_per_tick();
+        let src = cfg.ai_budget;
+        if src.ai_think_per_tick != 0 {
+            b.ai_think_per_tick = src.ai_think_per_tick;
         }
-        if cfg.los_rays_per_tick() != 0 {
-            b.los_rays_per_tick = cfg.los_rays_per_tick();
+        if src.los_rays_per_tick != 0 {
+            b.los_rays_per_tick = src.los_rays_per_tick;
         }
-        if cfg.nav_slice_cells() != 0 {
-            b.nav_slice_cells = cfg.nav_slice_cells();
+        if src.astar_expansions_per_tick != 0 {
+            b.astar_expansions_per_tick = src.astar_expansions_per_tick;
         }
-        if cfg.astar_expansions_per_tick() != 0 {
-            b.astar_expansions_per_tick = cfg.astar_expansions_per_tick();
+        if src.nav_slice_cells != 0 {
+            b.nav_slice_cells = src.nav_slice_cells;
         }
-        if cfg.avoid_max_near() != 0 {
-            b.avoid_max_near = cfg.avoid_max_near();
+        if src.avoid_max_near != 0 {
+            b.avoid_max_near = src.avoid_max_near;
         }
-        if cfg.ai_max_agents() != 0 {
-            b.max_agents = cfg.ai_max_agents();
+        if src.avoid_k_cand != 0 {
+            b.avoid_k_cand = src.avoid_k_cand;
+        }
+        if src.max_agents != 0 {
+            b.max_agents = src.max_agents;
+        }
+        if src.noise_events_per_tick != 0 {
+            b.noise_events_per_tick = src.noise_events_per_tick;
+        }
+        if src.attack_tokens != 0 {
+            b.attack_tokens = src.attack_tokens;
+        }
+        if src.lod_full_radius_m.is_finite() && src.lod_full_radius_m > 0.0 {
+            b.lod_full_radius_m = src.lod_full_radius_m;
+        }
+        if src.lod_reduced_radius_m.is_finite() && src.lod_reduced_radius_m > 0.0 {
+            b.lod_reduced_radius_m = src.lod_reduced_radius_m;
+        }
+        if src.lod_crowd_radius_m.is_finite() && src.lod_crowd_radius_m > 0.0 {
+            b.lod_crowd_radius_m = src.lod_crowd_radius_m;
+        }
+        for i in 0..AI_LOD_TIER_COUNT {
+            if src.lod_period_ticks[i] != 0 {
+                b.lod_period_ticks[i] = src.lod_period_ticks[i];
+            }
         }
         b.debug_mask = cfg.ai_debug_mask();
         b.sanitized()
@@ -849,6 +875,7 @@ const _: () = assert!(core::mem::offset_of!(DebugDrawBuffer, prims) == 64);
 // SAFETY: `DebugDrawBuffer` is `#[repr(C, align(64))]`, `Copy`, a 64 B `Pod` header followed by
 // `4096 * 32 B` `Pod` primitives (`131_136 B`, a multiple of 64) with zero implicit padding.
 unsafe impl Zeroable for DebugDrawBuffer {}
+// SAFETY: Same invariants as `Zeroable` above; every primitive/header byte pattern is valid.
 unsafe impl Pod for DebugDrawBuffer {}
 
 impl DebugDrawBuffer {

@@ -24,7 +24,7 @@ use super::factions::{FactionRegistry, DEFAULT_ATTACK_TOKEN_TTL_TICKS};
 use super::perception::{agent_known_target_pos, resolve_handle_for_idx, resolve_live_idx};
 use super::splitmix64;
 use super::tactical::{TacticalQueryRequest, TacticalWorld};
-use crate::anim::push_game_event;
+use crate::anim::push_game_event_opt;
 use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
 use crate::entities::EntityRegistry;
 use crate::nav::NavWorld;
@@ -602,7 +602,7 @@ pub fn step_brains<F: FnMut(AiFlightRecord)>(
     tactical: &mut TacticalWorld,
     nav: Option<&NavWorld>,
     budget: &AiBudgetConfig,
-    events: &mut GameEventBuffer,
+    events: Option<&mut GameEventBuffer>,
     tick: u32,
     seed: u32,
     use_xy: bool,
@@ -674,7 +674,7 @@ struct BrainStepCtx<'a, F: FnMut(AiFlightRecord)> {
     tactical: &'a mut TacticalWorld,
     nav: Option<&'a NavWorld>,
     budget: &'a AiBudgetConfig,
-    events: &'a mut GameEventBuffer,
+    events: Option<&'a mut GameEventBuffer>,
     tick: u32,
     seed: u32,
     use_xy: bool,
@@ -701,8 +701,8 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
 
         let brain = self.hot.brain_kind(idx);
         let pos = self.aosoa.entity_position(agent_idx);
-        push_game_event(
-            self.events,
+        push_game_event_opt(
+            self.events.as_deref_mut(),
             GameEvent {
                 kind: GAME_EVENT_AI_STATE_CHANGED,
                 flags: brain,
@@ -769,8 +769,8 @@ impl<'a, F: FnMut(AiFlightRecord)> BrainStepCtx<'a, F> {
         }
         self.hot.attack_cd[idx] = def.attack_cooldown_ticks;
         let t_handle = resolve_handle_for_idx(target_idx, self.entities);
-        push_game_event(
-            self.events,
+        push_game_event_opt(
+            self.events.as_deref_mut(),
             GameEvent {
                 kind: GAME_EVENT_AI_ATTACK_STARTED,
                 flags: def.attack_pattern,

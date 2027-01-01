@@ -43,34 +43,53 @@ pub mod world_sim;
 mod runtime {
     use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
     use crate::arena::FrameBumpArena;
-    use crate::hierarchy::TransformHierarchy;
     use crate::nav::grid::NavGridDesc;
     use crate::nav::{FlowQuery, GoalKey, NavCmdQueue, NavCommand};
     use crate::physics::{build_static_scene_boxes, DefaultPhysicsBackend, PhysicsBackend};
     use crate::static_scene::StaticScene;
     use crate::world_sim::{ApiRuntimeBuffers, CameraProjection, WorldSimulation};
     use core::cell::UnsafeCell;
+    use gerry_abi::bytemuck;
+    #[cfg(feature = "deterministic")]
+    use gerry_abi::SIM_CAP_DETERMINISTIC;
+    #[cfg(all(target_arch = "wasm32", feature = "relaxed-simd"))]
+    use gerry_abi::SIM_CAP_RELAXED_SIMD;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    use gerry_abi::SIM_CAP_SIMD128;
+    #[cfg(feature = "vertical-slice")]
+    use gerry_abi::SIM_CAP_SLICE;
+    #[cfg(target_arch = "wasm32")]
+    use gerry_abi::SIM_CAP_WASM32;
     #[cfg(not(target_arch = "wasm32"))]
     use gerry_abi::SIM_WASM_MEMORY_PAGES;
     use gerry_abi::{
-        AiFlightRecord, AiInfo, AiStats, AudioCommandPacket, DebugDrawBuffer, GameCommandBuffer,
-        GameEventBuffer, GameUiStateBuffer, InputFrameState, NavInfo, NavStats, PhysicsQueryBuffer,
+        AiFlightRecord, AiInfo, AiStats, AudioCommandPacket, DebugDrawBuffer, DebugDrawPrimitive,
+        GameCommand, GameCommandBuffer, GameEventBuffer, GameUiStateBuffer, HierarchyInfo,
+        InputFrameState, NavInfo, NavStats, PhysicsQueryBuffer, PhysicsQueryRequest,
         PolishCmdRingBuffer, PolishCmdRingHeader, PolishResidencyCmd, PolishSnapshot,
         RenderAnimHeader, RenderBucketDescriptor, RenderFrameHeader, RenderHeroTable,
-        RenderInstanceRecord, SceneInfo, SimFeatureTableEntry, StaticBoxColliderDesc,
-        WorldBuildTables, WorldConfig, AI_ABI_VERSION, AI_FLIGHT_RECORD_CAPACITY,
-        AUDIO_WASM_INBOX_CAPACITY, FEATURE_AI, FEATURE_ANIM, FEATURE_COLLISION, FEATURE_DEBUG_DRAW,
-        FEATURE_GAME, FEATURE_HERO, FEATURE_HIERARCHY, FEATURE_NAV, FEATURE_PHYSICS_QUERY,
-        FEATURE_POLISH, FEATURE_RENDER_ENTITY_META, GAME_NONE_ENTITY, GCOL_MAX_BLOB_BYTES,
-        GCOL_STATUS_LIMIT_EXCEEDED, GCOL_STATUS_OK, GCOL_STATUS_OOM, GCOL_STATUS_SIZE_MISMATCH,
-        GERRY_ABI_VERSION, NAV_AT_GOAL, NAV_INFO_FLAG_QUEUE_DROPPED, NAV_INFO_MAGIC, NAV_MAX_SLOTS,
-        NAV_SAMPLE_AT_GOAL, NAV_SAMPLE_DIR, NAV_SAMPLE_UNREACHED, NAV_SAMPLE_WALL, NAV_WALL,
-        PHYSICS_QUERY_HIT_CAP, PHYSICS_QUERY_MAGIC, PHYSICS_QUERY_REQ_CAP, POLISH_ABI_VERSION,
-        POLISH_BOOT_PHASE_READY, POLISH_CMD_RING_MAGIC, POLISH_MAGIC, POLISH_MAX_RESIDENCY_CMDS,
-        POLISH_SNAPSHOT_FLAG_CURTAIN_DROPPED, POLISH_SNAPSHOT_FLAG_DETERMINISTIC_LOCK,
-        POLISH_SNAPSHOT_FLAG_ENABLED, POLISH_SNAPSHOT_FLAG_LOCK_CULL, RENDER_MAX_BUCKETS,
-        RENDER_MAX_INSTANCES, RENDER_META_ABI_VERSION, SIM_FEATURE_TABLE_MAX_ENTRIES,
-        STATIC_BOX_CAPACITY,
+        RenderInstanceRecord, SceneInfo, SimDiagnostics, SimFeatureTableEntry,
+        StaticBoxColliderDesc, WorldBuildTables, WorldConfig, AI_ABI_VERSION,
+        AI_FLIGHT_RECORD_CAPACITY, AUDIO_WASM_INBOX_CAPACITY, DEBUG_DRAW_MAX_PRIMITIVES,
+        FEATURE_AI, FEATURE_AI_FLIGHT, FEATURE_ANIM, FEATURE_COLLISION, FEATURE_DEBUG_DRAW,
+        FEATURE_DIAGNOSTICS, FEATURE_GAME, FEATURE_HERO, FEATURE_HIERARCHY, FEATURE_NAV,
+        FEATURE_PHYSICS_QUERY, FEATURE_POLISH, FEATURE_POLISH_CMD_RING, FEATURE_RENDER_ENTITY_META,
+        GAME_CMD_CAPACITY, GAME_MAX_COHORTS, GAME_MAX_DYNAMIC_SHAPES, GAME_NONE_ENTITY,
+        GCOL_MAX_BLOB_BYTES, GCOL_STATUS_LIMIT_EXCEEDED, GCOL_STATUS_OK, GCOL_STATUS_OOM,
+        GCOL_STATUS_SIZE_MISMATCH, GERRY_ABI_LAYOUT_HASH_HI, GERRY_ABI_LAYOUT_HASH_LO,
+        GERRY_ABI_VERSION, HIERARCHY_ABI_VERSION, NAV_AT_GOAL, NAV_INFO_FLAG_QUEUE_DROPPED,
+        NAV_INFO_MAGIC, NAV_MAX_SLOTS, NAV_SAMPLE_AT_GOAL, NAV_SAMPLE_DIR, NAV_SAMPLE_UNREACHED,
+        NAV_SAMPLE_WALL, NAV_WALL, PHYSICS_QUERY_HIT_CAP, PHYSICS_QUERY_MAGIC,
+        PHYSICS_QUERY_REQ_CAP, POLISH_ABI_VERSION, POLISH_BOOT_PHASE_READY, POLISH_CMD_RING_MAGIC,
+        POLISH_MAGIC, POLISH_MAX_RESIDENCY_CMDS, POLISH_SNAPSHOT_FLAG_CURTAIN_DROPPED,
+        POLISH_SNAPSHOT_FLAG_DETERMINISTIC_LOCK, POLISH_SNAPSHOT_FLAG_ENABLED,
+        POLISH_SNAPSHOT_FLAG_LOCK_CULL, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
+        RENDER_META_ABI_VERSION, SIM_CAP_AUDIO_OCCLUSION, SIM_CAP_POLISH,
+        SIM_DIAGNOSTICS_ABI_VERSION, SIM_DIAGNOSTICS_MAGIC, SIM_ERR_ABI_VERSION, SIM_ERR_BAD_MAGIC,
+        SIM_ERR_INVALID_CAPACITY, SIM_ERR_LAYOUT_HASH, SIM_ERR_OOM, SIM_ERR_STRUCT_BYTES,
+        SIM_FEATURE_FLAG_ACTIVE, SIM_FEATURE_FLAG_ON_DEMAND, SIM_FEATURE_FLAG_READ_ONLY,
+        SIM_FEATURE_TABLE_MAX_ENTRIES, SIM_STATUS_OK, STATIC_BOX_CAPACITY, WORLD_CONFIG_MAGIC,
+        WORLD_FLAG_STRICT_ABI_HASH,
     };
     #[cfg(feature = "vertical-slice")]
     use gerry_abi::{SliceStateHeader, FEATURE_SLICE, SLICE_STATE_MAGIC};
@@ -126,6 +145,12 @@ mod runtime {
                     *PHYSICS_QUERY_BUFFER.0.get() = PhysicsQueryBuffer::zeroed();
                     *POLISH_SNAPSHOT.0.get() = PolishSnapshot::zeroed();
                     *POLISH_CMD_RING.0.get() = PolishCmdRingBuffer::zeroed();
+                    *SIM_DIAGNOSTICS.0.get() = SimDiagnostics::zeroed();
+                    *HIERARCHY_INFO.0.get() = HierarchyInfo::zeroed();
+                    *DIAG_DROPPED_COMMANDS.0.get() = 0;
+                    *DIAG_INVALID_FFI_CALLS.0.get() = 0;
+                    *DIAG_OOM_MASK.0.get() = 0;
+                    *DIAG_LAST_STATUS.0.get() = SIM_STATUS_OK;
                     (*PENDING_NAV_QUEUE.0.get()).clear();
                 }
                 NATIVE_SIM_LOCK.clear_poison();
@@ -207,7 +232,26 @@ mod runtime {
         SyncArena(UnsafeCell::new(PolishSnapshot::zeroed()));
     static POLISH_CMD_RING: SyncArena<PolishCmdRingBuffer> =
         SyncArena(UnsafeCell::new(PolishCmdRingBuffer::zeroed()));
-    static SIM_SCRATCH: SyncArena<[f32; 64]> = SyncArena(UnsafeCell::new([0.0; 64]));
+    static SIM_DIAGNOSTICS: SyncArena<SimDiagnostics> =
+        SyncArena(UnsafeCell::new(SimDiagnostics::zeroed()));
+    static HIERARCHY_INFO: SyncArena<HierarchyInfo> =
+        SyncArena(UnsafeCell::new(HierarchyInfo::zeroed()));
+    static DIAG_DROPPED_COMMANDS: SyncArena<u32> = SyncArena(UnsafeCell::new(0));
+    static DIAG_INVALID_FFI_CALLS: SyncArena<u32> = SyncArena(UnsafeCell::new(0));
+    static DIAG_OOM_MASK: SyncArena<u32> = SyncArena(UnsafeCell::new(0));
+    static DIAG_LAST_STATUS: SyncArena<u32> = SyncArena(UnsafeCell::new(SIM_STATUS_OK));
+
+    #[repr(C, align(16))]
+    struct SimScratchBuffer([f32; 1024]);
+
+    impl SimScratchBuffer {
+        const fn zeroed() -> Self {
+            Self([0.0f32; 1024])
+        }
+    }
+
+    static SIM_SCRATCH: SyncArena<SimScratchBuffer> =
+        SyncArena(UnsafeCell::new(SimScratchBuffer::zeroed()));
 
     /// Fixed `.bss` AoSoA World (`~4.15 MiB`, strictly zero-initialized at link time!).
     static AOSOA_WORLD: SyncArena<AoSoAWorld> = SyncArena(UnsafeCell::new(AoSoAWorld::zeroed()));
@@ -310,8 +354,130 @@ mod runtime {
         dst.subpixel_culled_count = sum.subpixel_culled_count;
         dst.lod_transitions_frame = sum.lod_transitions_frame;
         dst.pending_cmd_count = cmd_ring_count;
-        dst._reserved_tail = [0; 39];
+        dst.sim_p95_us = sum.telemetry.sim_p95_us;
+        dst.encode_p95_us = sum.telemetry.encode_p95_us;
+        dst.post_rebuild_miss_count = sum.post_rebuild_miss_count;
+        dst._reserved_tail = [0; 36];
         dst.bucket_lod_tier = sum.bucket_lod_tier;
+    }
+
+    #[allow(unused_mut)]
+    #[inline]
+    const fn compute_build_caps() -> u32 {
+        let mut caps = SIM_CAP_POLISH | SIM_CAP_AUDIO_OCCLUSION;
+        #[cfg(target_arch = "wasm32")]
+        {
+            caps |= SIM_CAP_WASM32;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            caps |= SIM_CAP_SIMD128;
+        }
+        #[cfg(all(target_arch = "wasm32", feature = "relaxed-simd"))]
+        {
+            caps |= SIM_CAP_RELAXED_SIMD;
+        }
+        #[cfg(feature = "deterministic")]
+        {
+            caps |= SIM_CAP_DETERMINISTIC;
+        }
+        #[cfg(feature = "vertical-slice")]
+        {
+            caps |= SIM_CAP_SLICE;
+        }
+        caps
+    }
+
+    #[inline]
+    unsafe fn heap_used_bytes_unlocked() -> u32 {
+        let sim_bytes = (*WORLD_SIM.0.get())
+            .as_ref()
+            .map_or(0u64, |s| s.estimated_heap_bytes() as u64);
+        let staged_bytes = (*STAGED_GCOL.0.get()).capacity() as u64;
+        let committed_bytes = (*COMMITTED_SCENE.0.get())
+            .as_ref()
+            .map_or(0u64, |sc| (sc.shape_count() * 256) as u64);
+        (sim_bytes + staged_bytes + committed_bytes).min(u32::MAX as u64) as u32
+    }
+
+    #[inline]
+    unsafe fn sync_diagnostics_unlocked() {
+        let dst = &mut *SIM_DIAGNOSTICS.0.get();
+        *dst = SimDiagnostics {
+            magic: SIM_DIAGNOSTICS_MAGIC,
+            abi_version: GERRY_ABI_VERSION,
+            last_status_code: *DIAG_LAST_STATUS.0.get(),
+            oom_subsystem_mask: *DIAG_OOM_MASK.0.get(),
+            heap_used_bytes: heap_used_bytes_unlocked(),
+            heap_limit_bytes: current_wasm_memory_pages().saturating_mul(65_536),
+            dropped_commands: *DIAG_DROPPED_COMMANDS.0.get(),
+            invalid_ffi_calls: *DIAG_INVALID_FFI_CALLS.0.get(),
+            build_caps: compute_build_caps(),
+            layout_hash_lo: GERRY_ABI_LAYOUT_HASH_LO,
+            layout_hash_hi: GERRY_ABI_LAYOUT_HASH_HI,
+            _reserved: [0; 5],
+        };
+    }
+
+    #[inline]
+    unsafe fn sync_hierarchy_info_unlocked() {
+        let info = &mut *HIERARCHY_INFO.0.get();
+        if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
+            if let Some(h) = sim.hierarchy.as_ref() {
+                h.fill_info(info);
+                info.max_entities = WORLD_MAX_ENTITIES as u32;
+                return;
+            }
+        }
+        *info = HierarchyInfo::zeroed();
+    }
+
+    #[inline]
+    fn validate_wasm_ptr(ptr: *const u8, bytes: usize, align: usize) -> bool {
+        if ptr.is_null() || bytes == 0 || !align.is_power_of_two() {
+            return false;
+        }
+        let addr = ptr as usize;
+        if (addr & (align - 1)) != 0 {
+            return false;
+        }
+        let Some(end) = addr.checked_add(bytes) else {
+            return false;
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mem_bytes = (core::arch::wasm32::memory_size(0) as usize).saturating_mul(65_536);
+            addr >= align && end <= mem_bytes
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = end;
+            addr >= 4096
+        }
+    }
+
+    #[inline]
+    unsafe fn note_invalid_ffi_unlocked() {
+        let slot = &mut *DIAG_INVALID_FFI_CALLS.0.get();
+        *slot = slot.saturating_add(1);
+        sync_diagnostics_unlocked();
+    }
+
+    #[inline]
+    unsafe fn consume_sim_diagnostics_deltas_unlocked(
+        sim: &mut WorldSimulation<DefaultPhysicsBackend>,
+    ) {
+        if sim.last_command_dropped > 0 || sim.last_command_invalid {
+            let dropped = &mut *DIAG_DROPPED_COMMANDS.0.get();
+            *dropped = dropped.saturating_add(sim.last_command_dropped);
+            if sim.last_command_invalid {
+                let bad = &mut *DIAG_INVALID_FFI_CALLS.0.get();
+                *bad = bad.saturating_add(1);
+            }
+            sim.last_command_dropped = 0;
+            sim.last_command_invalid = false;
+        }
+        sync_diagnostics_unlocked();
     }
 
     #[inline]
@@ -338,17 +504,29 @@ mod runtime {
 
     #[inline]
     unsafe fn sync_feature_table_unlocked() {
+        sync_hierarchy_info_unlocked();
+        sync_diagnostics_unlocked();
         let table = &mut *SIM_FEATURE_TABLE.0.get();
         table.fill(SimFeatureTableEntry::zeroed());
         let mut count = 0usize;
 
-        let mut push_entry = |feature_id: u32, version: u32, ptr: usize, len: u32| {
+        let mut push_entry = |feature_id: u32,
+                              version: u32,
+                              ptr: usize,
+                              len: u32,
+                              flags: u32,
+                              stride: u32,
+                              capacity: u32| {
             if count < SIM_FEATURE_TABLE_MAX_ENTRIES {
                 table[count] = SimFeatureTableEntry {
                     feature_id,
                     version,
                     ptr: ptr as u32,
                     len,
+                    flags,
+                    stride,
+                    capacity,
+                    _reserved: 0,
                 };
                 count += 1;
             }
@@ -359,18 +537,36 @@ mod runtime {
             GERRY_ABI_VERSION,
             GAME_COMMAND_BUFFER.0.get() as usize,
             GameCommandBuffer::SIZE as u32,
+            SIM_FEATURE_FLAG_ACTIVE,
+            GameCommand::SIZE as u32,
+            GAME_CMD_CAPACITY as u32,
         );
         push_entry(
             FEATURE_COLLISION,
             GERRY_ABI_VERSION,
             SCENE_INFO.0.get() as usize,
             SceneInfo::SIZE as u32,
+            SIM_FEATURE_FLAG_ACTIVE | SIM_FEATURE_FLAG_READ_ONLY,
+            SceneInfo::SIZE as u32,
+            1,
         );
         push_entry(
             FEATURE_PHYSICS_QUERY,
             GERRY_ABI_VERSION,
             PHYSICS_QUERY_BUFFER.0.get() as usize,
             PhysicsQueryBuffer::SIZE as u32,
+            SIM_FEATURE_FLAG_ACTIVE,
+            PhysicsQueryRequest::SIZE as u32,
+            PHYSICS_QUERY_REQ_CAP as u32,
+        );
+        push_entry(
+            FEATURE_DIAGNOSTICS,
+            SIM_DIAGNOSTICS_ABI_VERSION,
+            SIM_DIAGNOSTICS.0.get() as usize,
+            SimDiagnostics::SIZE as u32,
+            SIM_FEATURE_FLAG_ACTIVE | SIM_FEATURE_FLAG_READ_ONLY,
+            SimDiagnostics::SIZE as u32,
+            1,
         );
 
         if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
@@ -380,12 +576,22 @@ mod runtime {
                     GERRY_ABI_VERSION,
                     RENDER_ANIM_HEADER.0.get() as usize,
                     RenderAnimHeader::SIZE as u32,
+                    SIM_FEATURE_FLAG_ACTIVE
+                        | SIM_FEATURE_FLAG_ON_DEMAND
+                        | SIM_FEATURE_FLAG_READ_ONLY,
+                    RenderAnimHeader::SIZE as u32,
+                    1,
                 );
                 push_entry(
                     FEATURE_HERO,
                     GERRY_ABI_VERSION,
                     (&anim.hero_table as *const RenderHeroTable) as usize,
                     RenderHeroTable::SIZE as u32,
+                    SIM_FEATURE_FLAG_ACTIVE
+                        | SIM_FEATURE_FLAG_ON_DEMAND
+                        | SIM_FEATURE_FLAG_READ_ONLY,
+                    RenderHeroTable::SIZE as u32,
+                    1,
                 );
             }
             if sim.nav.is_some() {
@@ -394,6 +600,11 @@ mod runtime {
                     GERRY_ABI_VERSION,
                     NAV_INFO.0.get() as usize,
                     NavInfo::SIZE as u32,
+                    SIM_FEATURE_FLAG_ACTIVE
+                        | SIM_FEATURE_FLAG_ON_DEMAND
+                        | SIM_FEATURE_FLAG_READ_ONLY,
+                    NavInfo::SIZE as u32,
+                    1,
                 );
             }
             #[cfg(feature = "vertical-slice")]
@@ -403,6 +614,11 @@ mod runtime {
                     GERRY_ABI_VERSION,
                     SLICE_STATE_HEADER.0.get() as usize,
                     SliceStateHeader::SIZE as u32,
+                    SIM_FEATURE_FLAG_ACTIVE
+                        | SIM_FEATURE_FLAG_ON_DEMAND
+                        | SIM_FEATURE_FLAG_READ_ONLY,
+                    SliceStateHeader::SIZE as u32,
+                    1,
                 );
             }
             if let Some(ai) = sim.ai.as_ref() {
@@ -411,20 +627,48 @@ mod runtime {
                     AI_ABI_VERSION,
                     AI_INFO.0.get() as usize,
                     AiInfo::SIZE as u32,
+                    SIM_FEATURE_FLAG_ACTIVE
+                        | SIM_FEATURE_FLAG_ON_DEMAND
+                        | SIM_FEATURE_FLAG_READ_ONLY,
+                    AiInfo::SIZE as u32,
+                    1,
                 );
+                push_entry(
+                    FEATURE_AI_FLIGHT,
+                    AI_ABI_VERSION,
+                    ai.flight_records().as_ptr() as usize,
+                    (AI_FLIGHT_RECORD_CAPACITY * AiFlightRecord::SIZE) as u32,
+                    SIM_FEATURE_FLAG_ACTIVE
+                        | SIM_FEATURE_FLAG_ON_DEMAND
+                        | SIM_FEATURE_FLAG_READ_ONLY,
+                    AiFlightRecord::SIZE as u32,
+                    AI_FLIGHT_RECORD_CAPACITY as u32,
+                );
+            }
+            if let Some(dbg) = sim.debug_draw.as_ref() {
                 push_entry(
                     FEATURE_DEBUG_DRAW,
                     AI_ABI_VERSION,
-                    (&ai.debug_draw as *const DebugDrawBuffer) as usize,
+                    (dbg.as_ref() as *const DebugDrawBuffer) as usize,
                     DebugDrawBuffer::SIZE as u32,
+                    SIM_FEATURE_FLAG_ACTIVE
+                        | SIM_FEATURE_FLAG_ON_DEMAND
+                        | SIM_FEATURE_FLAG_READ_ONLY,
+                    DebugDrawPrimitive::SIZE as u32,
+                    DEBUG_DRAW_MAX_PRIMITIVES as u32,
                 );
             }
-            if let Some(h) = sim.hierarchy.as_ref() {
+            if sim.hierarchy.is_some() {
                 push_entry(
                     FEATURE_HIERARCHY,
-                    GERRY_ABI_VERSION,
-                    (h.as_ref() as *const TransformHierarchy) as usize,
-                    core::mem::size_of::<TransformHierarchy>() as u32,
+                    HIERARCHY_ABI_VERSION,
+                    HIERARCHY_INFO.0.get() as usize,
+                    HierarchyInfo::SIZE as u32,
+                    SIM_FEATURE_FLAG_ACTIVE
+                        | SIM_FEATURE_FLAG_ON_DEMAND
+                        | SIM_FEATURE_FLAG_READ_ONLY,
+                    HierarchyInfo::SIZE as u32,
+                    1,
                 );
             }
             if sim.polish.is_some() {
@@ -433,6 +677,20 @@ mod runtime {
                     POLISH_ABI_VERSION,
                     POLISH_SNAPSHOT.0.get() as usize,
                     PolishSnapshot::SIZE as u32,
+                    SIM_FEATURE_FLAG_ACTIVE
+                        | SIM_FEATURE_FLAG_ON_DEMAND
+                        | SIM_FEATURE_FLAG_READ_ONLY,
+                    PolishSnapshot::SIZE as u32,
+                    1,
+                );
+                push_entry(
+                    FEATURE_POLISH_CMD_RING,
+                    POLISH_ABI_VERSION,
+                    POLISH_CMD_RING.0.get() as usize,
+                    PolishCmdRingBuffer::SIZE as u32,
+                    SIM_FEATURE_FLAG_ACTIVE | SIM_FEATURE_FLAG_ON_DEMAND,
+                    PolishResidencyCmd::SIZE as u32,
+                    POLISH_MAX_RESIDENCY_CMDS as u32,
                 );
             }
         }
@@ -441,6 +699,9 @@ mod runtime {
             RENDER_META_ABI_VERSION,
             RENDER_ENTITY_META.0.get() as usize,
             (RENDER_MAX_INSTANCES * core::mem::size_of::<u32>()) as u32,
+            SIM_FEATURE_FLAG_ACTIVE | SIM_FEATURE_FLAG_READ_ONLY,
+            core::mem::size_of::<u32>() as u32,
+            RENDER_MAX_INSTANCES as u32,
         );
         *SIM_FEATURE_TABLE_LEN.0.get() = count as u32;
     }
@@ -450,73 +711,7 @@ mod runtime {
         let Some(sim) = (*WORLD_SIM.0.get()).as_ref() else {
             return 0;
         };
-        #[cfg(feature = "vertical-slice")]
-        if let Some(sw) = sim.slice.as_ref() {
-            return sw.state_hash;
-        }
-        let aosoa = &*AOSOA_WORLD.0.get();
-        let mut h = 0xCBF2_9CE4_8422_2325u64;
-        let mut mix_u32 = |v: u32| {
-            h ^= v as u64;
-            h = h.wrapping_mul(0x0100_0000_01B3);
-        };
-        #[inline]
-        fn f_bits(v: f32) -> u32 {
-            if v == 0.0 {
-                0
-            } else {
-                v.to_bits()
-            }
-        }
-        mix_u32(sim.tick_count);
-        mix_u32(sim.mode);
-        mix_u32(aosoa.active_entity_count());
-        if let Some(reg) = sim.entities.as_ref() {
-            mix_u32(reg.live_count());
-        }
-        aosoa.mask_active.for_each_entity(|eid| {
-            let (p, q, s) = aosoa.entity_pose_scale(eid);
-            let v = aosoa.entity_vel(eid);
-            mix_u32(eid);
-            mix_u32(f_bits(p[0]));
-            mix_u32(f_bits(p[1]));
-            mix_u32(f_bits(p[2]));
-            mix_u32(f_bits(q[0]));
-            mix_u32(f_bits(q[1]));
-            mix_u32(f_bits(q[2]));
-            mix_u32(f_bits(q[3]));
-            mix_u32(f_bits(s));
-            mix_u32(f_bits(v[0]));
-            mix_u32(f_bits(v[1]));
-            mix_u32(f_bits(v[2]));
-        });
-        sim.physics.hash_awake_bodies(&mut mix_u32);
-        if let Some(nav) = sim.nav.as_ref() {
-            let ninfo = nav.info();
-            mix_u32(ninfo.grid_hash_lo);
-            mix_u32(ninfo.grid_hash_hi);
-            mix_u32(ninfo.flags);
-        }
-        if let Some(hier) = sim.hierarchy.as_ref() {
-            let hh = hier.compute_state_hash();
-            mix_u32(hh as u32);
-            mix_u32((hh >> 32) as u32);
-        }
-        if let Some(anim) = sim.anim.as_ref() {
-            anim.mask_anim_active.for_each_entity(|aid| {
-                let c = (aid as usize) >> 2;
-                let l = (aid as usize) & 3;
-                mix_u32(aid);
-                mix_u32(f_bits(anim.chunks[c].phase_curr[l]));
-                mix_u32(anim.chunks[c].clip_a[l] as u32);
-            });
-        }
-        if let Some(ai) = sim.ai.as_ref() {
-            let ah = ai.compute_state_hash();
-            mix_u32(ah as u32);
-            mix_u32((ah >> 32) as u32);
-        }
-        h
+        sim.compute_state_hash(&*AOSOA_WORLD.0.get())
     }
 
     #[inline]
@@ -577,6 +772,8 @@ mod runtime {
             current_wasm_memory_pages(),
         );
         *sim_slot = Some(sim);
+        *DIAG_OOM_MASK.0.get() = 0;
+        *DIAG_LAST_STATUS.0.get() = SIM_STATUS_OK;
         sync_nav_telemetry_unlocked();
         sync_ai_telemetry_unlocked();
         init_polish_bss_unlocked();
@@ -584,13 +781,59 @@ mod runtime {
     }
 
     #[inline(never)]
-    unsafe fn sim_init_configured_unlocked() {
+    unsafe fn sim_init_configured_unlocked() -> u32 {
+        let cfg = *WORLD_CONFIG.0.get();
+        if cfg.magic != WORLD_CONFIG_MAGIC {
+            *DIAG_LAST_STATUS.0.get() = SIM_ERR_BAD_MAGIC;
+            let bad = &mut *DIAG_INVALID_FFI_CALLS.0.get();
+            *bad = bad.saturating_add(1);
+            sync_diagnostics_unlocked();
+            return SIM_ERR_BAD_MAGIC;
+        }
+        if cfg.abi_version != GERRY_ABI_VERSION {
+            *DIAG_LAST_STATUS.0.get() = SIM_ERR_ABI_VERSION;
+            let bad = &mut *DIAG_INVALID_FFI_CALLS.0.get();
+            *bad = bad.saturating_add(1);
+            sync_diagnostics_unlocked();
+            return SIM_ERR_ABI_VERSION;
+        }
+        if cfg.struct_bytes != WorldConfig::SIZE as u32 {
+            *DIAG_LAST_STATUS.0.get() = SIM_ERR_STRUCT_BYTES;
+            let bad = &mut *DIAG_INVALID_FFI_CALLS.0.get();
+            *bad = bad.saturating_add(1);
+            sync_diagnostics_unlocked();
+            return SIM_ERR_STRUCT_BYTES;
+        }
+        let strict_hash = (cfg.flags & WORLD_FLAG_STRICT_ABI_HASH) != 0
+            || cfg.layout_hash_lo != 0
+            || cfg.layout_hash_hi != 0;
+        if strict_hash
+            && (cfg.layout_hash_lo != GERRY_ABI_LAYOUT_HASH_LO
+                || cfg.layout_hash_hi != GERRY_ABI_LAYOUT_HASH_HI)
+        {
+            *DIAG_LAST_STATUS.0.get() = SIM_ERR_LAYOUT_HASH;
+            let bad = &mut *DIAG_INVALID_FFI_CALLS.0.get();
+            *bad = bad.saturating_add(1);
+            sync_diagnostics_unlocked();
+            return SIM_ERR_LAYOUT_HASH;
+        }
+        if cfg.body_capacity as usize > crate::entities::MAX_ENTITY_BODY_POOL
+            || cfg.static_box_count as usize > STATIC_BOX_CAPACITY
+            || cfg.dynamic_shape_count as usize > GAME_MAX_DYNAMIC_SHAPES
+            || cfg.cohort_count as usize > GAME_MAX_COHORTS
+        {
+            *DIAG_LAST_STATUS.0.get() = SIM_ERR_INVALID_CAPACITY;
+            let bad = &mut *DIAG_INVALID_FFI_CALLS.0.get();
+            *bad = bad.saturating_add(1);
+            sync_diagnostics_unlocked();
+            return SIM_ERR_INVALID_CAPACITY;
+        }
+
         (*RENDER_INSTANCES.0.get()).fill(RenderInstanceRecord::identity());
         (*RENDER_ENTITY_META.0.get()).0.fill(0);
         let sim_slot = &mut *WORLD_SIM.0.get();
         drop(sim_slot.take());
 
-        let cfg = *WORLD_CONFIG.0.get();
         let tables = *WORLD_BUILD_TABLES.0.get();
         let committed_ref = (*COMMITTED_SCENE.0.get()).as_ref();
         let default_boxes = build_static_scene_boxes();
@@ -621,6 +864,15 @@ mod runtime {
             current_wasm_memory_pages(),
         );
 
+        let oom_mask = sim.last_oom_mask;
+        let status = if oom_mask != 0 {
+            SIM_ERR_OOM
+        } else {
+            SIM_STATUS_OK
+        };
+        *DIAG_OOM_MASK.0.get() = oom_mask;
+        *DIAG_LAST_STATUS.0.get() = status;
+
         let box_count = sim
             .physics
             .static_scene()
@@ -632,6 +884,7 @@ mod runtime {
         sync_ai_telemetry_unlocked();
         init_polish_bss_unlocked();
         sync_feature_table_unlocked();
+        status
     }
 
     // ============================================================================
@@ -727,15 +980,20 @@ mod runtime {
             };
             let had_ai = sim.ai.is_some();
             let had_nav = sim.nav.is_some();
+            let had_dbg = sim.debug_draw.is_some();
             let had_hierarchy = sim.hierarchy.is_some();
             let had_polish = sim.polish.is_some();
+            let cmd_hdr = (*GAME_COMMAND_BUFFER.0.get()).header;
             let has_api = sim.entities.is_some()
                 || sim.anim.is_some()
                 || sim.hierarchy.is_some()
                 || sim.polish.is_some()
+                || sim.debug_draw.is_some()
+                || sim.debug_draw_mask != 0
                 || sim.is_slice_active()
                 || sim.ai.is_some()
-                || (*GAME_COMMAND_BUFFER.0.get()).header.count != 0;
+                || cmd_hdr.count != 0
+                || (cmd_hdr.magic != 0 && cmd_hdr.abi_version != GERRY_ABI_VERSION);
             let out = if has_api {
                 sim.step_frame_with_api(
                     dt_seconds,
@@ -786,6 +1044,7 @@ mod runtime {
                 )
             };
             *SCENE_INFO.0.get() = sim.physics.static_scene().info();
+            consume_sim_diagnostics_deltas_unlocked(sim);
             sync_nav_telemetry_unlocked();
             sync_ai_telemetry_unlocked();
             if sim.polish.is_some() || had_polish {
@@ -793,6 +1052,7 @@ mod runtime {
             }
             if had_ai != sim.ai.is_some()
                 || had_nav != sim.nav.is_some()
+                || had_dbg != sim.debug_draw.is_some()
                 || had_hierarchy != sim.hierarchy.is_some()
                 || had_polish != sim.polish.is_some()
             {
@@ -931,9 +1191,43 @@ mod runtime {
         GERRY_ABI_VERSION
     }
 
-    /// Pointer to the 16-byte-aligned `.bss` `SimFeatureTableEntry` table.
+    /// Low 32 bits of compile-time FNV-1a ABI struct layout hash (`GERRY_ABI_LAYOUT_HASH`). Valid pre-init.
+    #[no_mangle]
+    pub extern "C" fn sim_abi_layout_hash_lo() -> u32 {
+        GERRY_ABI_LAYOUT_HASH_LO
+    }
+
+    /// High 32 bits of compile-time FNV-1a ABI struct layout hash (`GERRY_ABI_LAYOUT_HASH`). Valid pre-init.
+    #[no_mangle]
+    pub extern "C" fn sim_abi_layout_hash_hi() -> u32 {
+        GERRY_ABI_LAYOUT_HASH_HI
+    }
+
+    /// Compiled capability bitmask (`SIM_CAP_*`). Valid pre-init.
+    #[no_mangle]
+    pub extern "C" fn sim_build_caps() -> u32 {
+        compute_build_caps()
+    }
+
+    /// Pointer to the 64-byte (`align(64)`) pre-init & runtime [`SimDiagnostics`] block (`FEATURE_DIAGNOSTICS`).
+    #[no_mangle]
+    pub extern "C" fn sim_diagnostics_ptr() -> *const SimDiagnostics {
+        let _guard = lock_sim_host();
+        unsafe {
+            sync_diagnostics_unlocked();
+        }
+        SIM_DIAGNOSTICS.0.get()
+    }
+
+    /// Pointer to the 32-byte-aligned `.bss` `SimFeatureTableEntry` table.
     #[no_mangle]
     pub extern "C" fn sim_feature_table_ptr() -> *const SimFeatureTableEntry {
+        let _guard = lock_sim_host();
+        unsafe {
+            if *SIM_FEATURE_TABLE_LEN.0.get() == 0 {
+                sync_feature_table_unlocked();
+            }
+        }
         SIM_FEATURE_TABLE.0.get() as *const SimFeatureTableEntry
     }
 
@@ -941,7 +1235,12 @@ mod runtime {
     #[no_mangle]
     pub extern "C" fn sim_feature_table_len() -> u32 {
         let _guard = lock_sim_host();
-        unsafe { *SIM_FEATURE_TABLE_LEN.0.get() }
+        unsafe {
+            if *SIM_FEATURE_TABLE_LEN.0.get() == 0 {
+                sync_feature_table_unlocked();
+            }
+            *SIM_FEATURE_TABLE_LEN.0.get()
+        }
     }
 
     // ============================================================================
@@ -950,6 +1249,13 @@ mod runtime {
 
     #[no_mangle]
     pub extern "C" fn sim_config_ptr() -> *mut WorldConfig {
+        let _guard = lock_sim_host();
+        unsafe {
+            let cfg = &mut *WORLD_CONFIG.0.get();
+            if cfg.magic == 0 && cfg.abi_version == 0 && cfg.struct_bytes == 0 {
+                *cfg = WorldConfig::initial();
+            }
+        }
         WORLD_CONFIG.0.get()
     }
 
@@ -960,11 +1266,9 @@ mod runtime {
 
     #[inline(never)]
     #[no_mangle]
-    pub extern "C" fn sim_init_configured() {
+    pub extern "C" fn sim_init_configured() -> u32 {
         let _guard = lock_sim_host();
-        unsafe {
-            sim_init_configured_unlocked();
-        }
+        unsafe { sim_init_configured_unlocked() }
     }
 
     #[no_mangle]
@@ -984,7 +1288,7 @@ mod runtime {
 
     #[no_mangle]
     pub extern "C" fn sim_scratch_ptr() -> *mut f32 {
-        SIM_SCRATCH.0.get() as *mut f32
+        unsafe { core::ptr::addr_of_mut!((*SIM_SCRATCH.0.get()).0) as *mut f32 }
     }
 
     #[no_mangle]
@@ -1016,6 +1320,10 @@ mod runtime {
     pub extern "C" fn sim_entity_pose(id: u32, out_ptr: *mut f32) -> u32 {
         let _guard = lock_sim_host();
         unsafe {
+            if !out_ptr.is_null() && !validate_wasm_ptr(out_ptr as *const u8, 7 * 4, 4) {
+                note_invalid_ffi_unlocked();
+                return 0;
+            }
             let Some(sim) = (*WORLD_SIM.0.get()).as_ref() else {
                 return 0;
             };
@@ -1026,14 +1334,16 @@ mod runtime {
             if !reg.read_pose(id, &*AOSOA_WORLD.0.get(), &mut pose) {
                 return 0;
             }
-            let dst = if out_ptr.is_null() {
-                SIM_SCRATCH.0.get() as *mut f32
-            } else {
-                out_ptr
-            };
-            for (k, val) in pose.iter().enumerate() {
-                *dst.add(k) = *val;
+            if out_ptr.is_null() {
+                (&mut (*SIM_SCRATCH.0.get()).0)[..7].copy_from_slice(&pose);
+                return 1;
             }
+            let raw = core::slice::from_raw_parts_mut(out_ptr as *mut u8, 7 * 4);
+            let Ok(dst) = bytemuck::checked::try_from_bytes_mut::<[f32; 7]>(raw) else {
+                note_invalid_ffi_unlocked();
+                return 0;
+            };
+            *dst = pose;
             1
         }
     }
@@ -1099,6 +1409,7 @@ mod runtime {
             };
             let had_ai = sim.ai.is_some();
             let had_nav = sim.nav.is_some();
+            let had_dbg = sim.debug_draw.is_some();
             let had_hierarchy = sim.hierarchy.is_some();
             let had_polish = sim.polish.is_some();
             let ticks = sim.step_ticks_configured(
@@ -1117,6 +1428,7 @@ mod runtime {
                 },
             );
             *SCENE_INFO.0.get() = sim.physics.static_scene().info();
+            consume_sim_diagnostics_deltas_unlocked(sim);
             sync_nav_telemetry_unlocked();
             sync_ai_telemetry_unlocked();
             if sim.polish.is_some() || had_polish {
@@ -1124,6 +1436,7 @@ mod runtime {
             }
             if had_ai != sim.ai.is_some()
                 || had_nav != sim.nav.is_some()
+                || had_dbg != sim.debug_draw.is_some()
                 || had_hierarchy != sim.hierarchy.is_some()
                 || had_polish != sim.polish.is_some()
             {
@@ -1628,22 +1941,29 @@ mod runtime {
     pub extern "C" fn sim_nav_sample(slot: u32, x: f32, z: f32, out: *mut f32) -> u32 {
         let _guard = lock_sim_host();
         unsafe {
-            if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
+            if !out.is_null() && !validate_wasm_ptr(out as *const u8, 8, 4) {
+                note_invalid_ffi_unlocked();
+                return NAV_SAMPLE_UNREACHED;
+            }
+            let (status, dir) = if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
                 if let Some(nav) = sim.nav.as_ref() {
-                    let (status, dir) = nav.sample_status(slot as usize, x, z);
-                    if !out.is_null() {
-                        *out = dir[0];
-                        *out.add(1) = dir[1];
-                    }
-                    return status;
+                    nav.sample_status(slot as usize, x, z)
+                } else {
+                    (NAV_SAMPLE_UNREACHED, [0.0, 0.0])
                 }
-            }
+            } else {
+                (NAV_SAMPLE_UNREACHED, [0.0, 0.0])
+            };
             if !out.is_null() {
-                *out = 0.0;
-                *out.add(1) = 0.0;
+                let raw = core::slice::from_raw_parts_mut(out as *mut u8, 8);
+                let Ok(dst) = bytemuck::checked::try_from_bytes_mut::<[f32; 2]>(raw) else {
+                    note_invalid_ffi_unlocked();
+                    return NAV_SAMPLE_UNREACHED;
+                };
+                *dst = dir;
             }
+            status
         }
-        NAV_SAMPLE_UNREACHED
     }
 
     /// Batch-samples navigation directions for `n` `(x, z)` pairs into caller-provided `out`.
@@ -1655,27 +1975,47 @@ mod runtime {
         n: u32,
         out: *mut f32,
     ) -> u32 {
-        if xz_in.is_null() || out.is_null() || n == 0 {
+        if n == 0 {
             return 0;
         }
         let count = (n as usize).min(65_536);
+        let bytes = count * 8;
         let _guard = lock_sim_host();
         unsafe {
+            if !validate_wasm_ptr(xz_in as *const u8, bytes, 4)
+                || !validate_wasm_ptr(out as *const u8, bytes, 4)
+            {
+                note_invalid_ffi_unlocked();
+                return 0;
+            }
+            let in_addr = xz_in as usize;
+            let out_addr = out as usize;
+            let non_overlapping = in_addr.saturating_add(bytes) <= out_addr
+                || out_addr.saturating_add(bytes) <= in_addr;
+            if !non_overlapping {
+                note_invalid_ffi_unlocked();
+                return 0;
+            }
+            let in_raw = core::slice::from_raw_parts(xz_in as *const u8, bytes);
+            let out_raw = core::slice::from_raw_parts_mut(out as *mut u8, bytes);
+            let (Ok(in_pairs), Ok(out_pairs)) = (
+                bytemuck::checked::try_cast_slice::<u8, [f32; 2]>(in_raw),
+                bytemuck::checked::try_cast_slice_mut::<u8, [f32; 2]>(out_raw),
+            ) else {
+                note_invalid_ffi_unlocked();
+                return 0;
+            };
             if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
                 if let Some(nav) = sim.nav.as_ref() {
-                    for i in 0..count {
-                        let x = *xz_in.add(i * 2);
-                        let z = *xz_in.add(i * 2 + 1);
-                        let (_code, dir) = nav.sample_flow(slot as usize, x, z);
-                        *out.add(i * 2) = dir[0];
-                        *out.add(i * 2 + 1) = dir[1];
+                    for (pair, dst) in in_pairs.iter().zip(out_pairs.iter_mut()) {
+                        let (_code, dir) = nav.sample_flow(slot as usize, pair[0], pair[1]);
+                        *dst = dir;
                     }
                     return count as u32;
                 }
             }
-            for i in 0..count {
-                *out.add(i * 2) = 0.0;
-                *out.add(i * 2 + 1) = 0.0;
+            for dst in out_pairs.iter_mut() {
+                *dst = [0.0, 0.0];
             }
         }
         0
@@ -1736,8 +2076,8 @@ mod runtime {
         let _guard = lock_sim_host();
         unsafe {
             if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
-                if let Some(ai) = sim.ai.as_ref() {
-                    return ai.debug_draw() as *const DebugDrawBuffer;
+                if let Some(dbg) = sim.debug_draw.as_deref() {
+                    return dbg as *const DebugDrawBuffer;
                 }
             }
         }
@@ -1748,7 +2088,7 @@ mod runtime {
     // Wave 2 Physics Queries, KCC State, Tiled Nav, Heap & Occlusion Exports
     // ============================================================================
 
-    /// Pointer to `.bss`-resident [`PhysicsQueryBuffer`] (`36,928 B`, `FEATURE_PHYSICS_QUERY`).
+    /// Pointer to `.bss`-resident [`PhysicsQueryBuffer`] (`49,216 B`, `FEATURE_PHYSICS_QUERY`).
     #[no_mangle]
     pub extern "C" fn sim_physics_query_ptr() -> *mut PhysicsQueryBuffer {
         let _guard = lock_sim_host();
@@ -1773,6 +2113,13 @@ mod runtime {
                 return 0;
             };
             let buf = &mut *PHYSICS_QUERY_BUFFER.0.get();
+            if buf.header.magic != PHYSICS_QUERY_MAGIC
+                || buf.header.abi_version != GERRY_ABI_VERSION
+            {
+                note_invalid_ffi_unlocked();
+                buf.header.hit_count = 0;
+                return 0;
+            }
             buf.header.req_count = count.min(PHYSICS_QUERY_REQ_CAP as u32);
             sim.physics.execute_physics_queries(
                 buf,
@@ -1784,7 +2131,7 @@ mod runtime {
         }
     }
 
-    /// Single-shot zero-alloc raycast writing the 48-byte `PhysicsQueryHit` to `out_ptr`
+    /// Single-shot zero-alloc raycast writing the 64-byte `PhysicsQueryHit` to `out_ptr`
     /// (or `sim_scratch_ptr()` when null). Returns `1` on hit, `0` on miss.
     #[allow(clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
     #[no_mangle]
@@ -1803,6 +2150,13 @@ mod runtime {
     ) -> u32 {
         let _guard = lock_sim_host();
         unsafe {
+            const HIT_WORDS: usize = gerry_abi::PhysicsQueryHit::SIZE / 4;
+            if !out_ptr.is_null()
+                && !validate_wasm_ptr(out_ptr as *const u8, gerry_abi::PhysicsQueryHit::SIZE, 4)
+            {
+                note_invalid_ffi_unlocked();
+                return 0;
+            }
             let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
                 return 0;
             };
@@ -1818,16 +2172,24 @@ mod runtime {
             ) else {
                 return 0;
             };
-            let dst = if out_ptr.is_null() {
-                SIM_SCRATCH.0.get() as *mut u8
-            } else {
-                out_ptr as *mut u8
+            let words = bytemuck::bytes_of(&hit);
+            if out_ptr.is_null() {
+                let scratch_bytes = core::slice::from_raw_parts_mut(
+                    core::ptr::addr_of_mut!((*SIM_SCRATCH.0.get()).0) as *mut u8,
+                    HIT_WORDS * 4,
+                );
+                scratch_bytes.copy_from_slice(words);
+                return 1;
+            }
+            let raw = core::slice::from_raw_parts_mut(out_ptr as *mut u8, HIT_WORDS * 4);
+            let Ok(dst) = bytemuck::checked::try_from_bytes_mut::<[u32; HIT_WORDS]>(raw) else {
+                note_invalid_ffi_unlocked();
+                return 0;
             };
-            core::ptr::copy_nonoverlapping(
-                (&hit as *const gerry_abi::PhysicsQueryHit) as *const u8,
-                dst,
-                gerry_abi::PhysicsQueryHit::SIZE,
-            );
+            let Ok(src) = bytemuck::checked::try_from_bytes::<[u32; HIT_WORDS]>(words) else {
+                return 0;
+            };
+            *dst = *src;
             1
         }
     }
@@ -1839,6 +2201,10 @@ mod runtime {
     pub extern "C" fn sim_char_state(entity_handle: u32, out_ptr: *mut f32) -> u32 {
         let _guard = lock_sim_host();
         unsafe {
+            if !out_ptr.is_null() && !validate_wasm_ptr(out_ptr as *const u8, 8 * 4, 4) {
+                note_invalid_ffi_unlocked();
+                return 0;
+            }
             let Some(sim) = (*WORLD_SIM.0.get()).as_ref() else {
                 return 0;
             };
@@ -1854,11 +2220,6 @@ mod runtime {
             let Some((pos, trans, grounded, sliding)) = sim.physics.char_state(slot) else {
                 return 0;
             };
-            let dst = if out_ptr.is_null() {
-                SIM_SCRATCH.0.get() as *mut f32
-            } else {
-                out_ptr
-            };
             let vals = [
                 pos[0],
                 pos[1],
@@ -1869,7 +2230,16 @@ mod runtime {
                 if grounded { 1.0 } else { 0.0 },
                 if sliding { 1.0 } else { 0.0 },
             ];
-            core::ptr::copy_nonoverlapping(vals.as_ptr(), dst, vals.len());
+            if out_ptr.is_null() {
+                (&mut (*SIM_SCRATCH.0.get()).0)[..8].copy_from_slice(&vals);
+                return 1;
+            }
+            let raw = core::slice::from_raw_parts_mut(out_ptr as *mut u8, 8 * 4);
+            let Ok(dst) = bytemuck::checked::try_from_bytes_mut::<[f32; 8]>(raw) else {
+                note_invalid_ffi_unlocked();
+                return 0;
+            };
+            *dst = vals;
             1
         }
     }
@@ -1909,18 +2279,15 @@ mod runtime {
     ) -> u32 {
         let _guard = lock_sim_host();
         unsafe {
-            let dst = if out.is_null() {
-                SIM_SCRATCH.0.get() as *mut f32
-            } else {
-                out
-            };
-            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+            if !out.is_null() && !validate_wasm_ptr(out as *const u8, 8, 4) {
+                note_invalid_ffi_unlocked();
+                return NAV_SAMPLE_UNREACHED;
+            }
+            let (status, dir) = if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
                 if let Some(nav) = sim.nav.as_mut() {
                     if let Some(key) = GoalKey::from_world(goal_id as u64, gx, gz, &nav.grid) {
                         let (code, dir) = nav.sample_cached_goal_flow(key, ax, az);
-                        *dst = dir[0];
-                        *dst.add(1) = dir[1];
-                        return if code < 8 {
+                        let st = if code < 8 {
                             NAV_SAMPLE_DIR
                         } else if code == NAV_AT_GOAL {
                             NAV_SAMPLE_AT_GOAL
@@ -1929,29 +2296,35 @@ mod runtime {
                         } else {
                             NAV_SAMPLE_UNREACHED
                         };
+                        (st, dir)
+                    } else {
+                        (NAV_SAMPLE_UNREACHED, [0.0, 0.0])
                     }
+                } else {
+                    (NAV_SAMPLE_UNREACHED, [0.0, 0.0])
                 }
+            } else {
+                (NAV_SAMPLE_UNREACHED, [0.0, 0.0])
+            };
+            if out.is_null() {
+                (&mut (*SIM_SCRATCH.0.get()).0)[..2].copy_from_slice(&dir);
+                return status;
             }
-            *dst = 0.0;
-            *dst.add(1) = 0.0;
+            let raw = core::slice::from_raw_parts_mut(out as *mut u8, 8);
+            let Ok(dst) = bytemuck::checked::try_from_bytes_mut::<[f32; 2]>(raw) else {
+                note_invalid_ffi_unlocked();
+                return NAV_SAMPLE_UNREACHED;
+            };
+            *dst = dir;
+            status
         }
-        NAV_SAMPLE_UNREACHED
     }
 
     /// Returns estimated dynamic heap bytes currently held by simulation subsystems & staging.
     #[no_mangle]
     pub extern "C" fn sim_heap_used_bytes() -> u32 {
         let _guard = lock_sim_host();
-        unsafe {
-            let sim_bytes = (*WORLD_SIM.0.get())
-                .as_ref()
-                .map_or(0u64, |s| s.estimated_heap_bytes() as u64);
-            let staged_bytes = (*STAGED_GCOL.0.get()).capacity() as u64;
-            let committed_bytes = (*COMMITTED_SCENE.0.get())
-                .as_ref()
-                .map_or(0u64, |sc| (sc.shape_count() * 256) as u64);
-            (sim_bytes + staged_bytes + committed_bytes).min(u32::MAX as u64) as u32
-        }
+        unsafe { heap_used_bytes_unlocked() }
     }
 
     /// Reads the latest 5-ray BVH acoustic occlusion factor (`0.0..=1.0`) for `voice_token_or_id`.
@@ -1972,18 +2345,19 @@ mod runtime {
     /// Returns a read-only native pointer to the `.bss` [`PolishSnapshot`] (for integration tests).
     #[doc(hidden)]
     pub fn polish_snapshot_host_ptr() -> *const PolishSnapshot {
-        POLISH_SNAPSHOT.0.get()
+        polish_snapshot_ptr()
     }
 
     /// Returns a read-only native pointer to the `.bss` [`PolishCmdRingBuffer`] (for integration tests).
     #[doc(hidden)]
     pub fn polish_cmd_ring_host_ptr() -> *const PolishCmdRingBuffer {
-        POLISH_CMD_RING.0.get()
+        polish_cmd_ring_ptr()
     }
 
-    /// Linear-memory byte offset of the 512-byte `.bss` [`PolishSnapshot`] (`FEATURE_POLISH`).
+    /// Pointer to the 512-byte `.bss` [`PolishSnapshot`] (`FEATURE_POLISH`).
+    /// On `wasm32`, this returns the 32-bit linear-memory byte offset directly without truncating on 64-bit native hosts.
     #[no_mangle]
-    pub extern "C" fn polish_snapshot_ptr() -> u32 {
+    pub extern "C" fn polish_snapshot_ptr() -> *const PolishSnapshot {
         let _guard = lock_sim_host();
         unsafe {
             let snap = &mut *POLISH_SNAPSHOT.0.get();
@@ -1991,20 +2365,20 @@ mod runtime {
                 *snap = PolishSnapshot::initial();
                 snap.bucket_lod_tier.fill(255);
             }
-            (POLISH_SNAPSHOT.0.get() as usize) as u32
+            POLISH_SNAPSHOT.0.get()
         }
     }
 
-    /// Linear-memory byte offset of the 2,064-byte `.bss` [`PolishCmdRingBuffer`].
+    /// Pointer to the 2,064-byte `.bss` [`PolishCmdRingBuffer`] (`FEATURE_POLISH_CMD_RING`).
     #[no_mangle]
-    pub extern "C" fn polish_cmd_ring_ptr() -> u32 {
+    pub extern "C" fn polish_cmd_ring_ptr() -> *mut PolishCmdRingBuffer {
         let _guard = lock_sim_host();
         unsafe {
             let ring = &mut *POLISH_CMD_RING.0.get();
             if ring.header.magic != POLISH_CMD_RING_MAGIC {
                 ring.header = PolishCmdRingHeader::initial();
             }
-            (POLISH_CMD_RING.0.get() as usize) as u32
+            POLISH_CMD_RING.0.get()
         }
     }
 
@@ -2836,7 +3210,8 @@ mod runtime {
             sim_init();
 
             let hdr = unsafe { *sim_render_header_ptr() };
-            assert_eq!(hdr.magic_version, RENDER_FRAME_MAGIC);
+            assert_eq!(hdr.magic, RENDER_FRAME_MAGIC);
+            assert_eq!(hdr.abi_version, GERRY_ABI_VERSION);
             assert!(!sim_input_state_ptr().is_null());
             assert_eq!(sim_input_ptr(), sim_input_state_ptr());
             assert!(!sim_audio_outbox_ptr().is_null());
@@ -3991,14 +4366,13 @@ mod runtime {
                     &mut buf,
                     &world,
                     None,
-                    &ai.hot,
-                    &ai.rich,
-                    &ai.factions,
-                    &ai.budget,
+                    Some((&ai.hot, &ai.rich, &ai.factions)),
+                    ai.budget.debug_mask,
                     GAME_NONE_ENTITY,
                     Some(&nav),
                     Some(&ai.tactical.influence),
                     Some(&acoustics),
+                    None,
                     1,
                     1,
                     use_xy,
@@ -4019,14 +4393,13 @@ mod runtime {
                     &mut buf,
                     &world,
                     None,
-                    &ai.hot,
-                    &ai.rich,
-                    &ai.factions,
-                    &ai.budget,
+                    Some((&ai.hot, &ai.rich, &ai.factions)),
+                    ai.budget.debug_mask,
                     GAME_NONE_ENTITY,
                     Some(&nav),
                     Some(&ai.tactical.influence),
                     Some(&acoustics),
+                    None,
                     2,
                     2,
                     use_xy,
@@ -4053,14 +4426,13 @@ mod runtime {
                     &mut buf,
                     &world,
                     None,
-                    &ai.hot,
-                    &ai.rich,
-                    &ai.factions,
-                    &ai.budget,
+                    Some((&ai.hot, &ai.rich, &ai.factions)),
+                    ai.budget.debug_mask,
                     GAME_NONE_ENTITY,
                     Some(&nav),
                     Some(&ai.tactical.influence),
                     Some(&acoustics),
+                    None,
                     3,
                     3,
                     use_xy,
@@ -4084,14 +4456,13 @@ mod runtime {
                     &mut buf,
                     &world,
                     None,
-                    &ai.hot,
-                    &ai.rich,
-                    &ai.factions,
-                    &ai.budget,
+                    Some((&ai.hot, &ai.rich, &ai.factions)),
+                    ai.budget.debug_mask,
                     GAME_NONE_ENTITY,
                     Some(&nav),
                     Some(&ai.tactical.influence),
                     Some(&acoustics),
+                    None,
                     4,
                     4,
                     use_xy,
@@ -4250,12 +4621,12 @@ mod runtime {
                 }
 
                 let cfg = &mut *sim_config_ptr();
-                *cfg = WorldConfig::zeroed();
-                cfg.abi_version = GERRY_ABI_VERSION;
+                *cfg = WorldConfig::initial();
                 cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
                 cfg.flags = gerry_abi::WORLD_FLAG_AI_ENABLED
                     | gerry_abi::WORLD_FLAG_NAV_ENABLED
-                    | gerry_abi::WORLD_FLAG_BUILTIN_PLAYER;
+                    | gerry_abi::WORLD_FLAG_BUILTIN_PLAYER
+                    | gerry_abi::WORLD_FLAG_DEBUG_DRAW_ENABLED;
                 cfg.body_capacity = 8;
                 cfg.seed = 99;
                 cfg.camera_pos = [-8.0, 2.0, 0.0];
@@ -4404,8 +4775,7 @@ mod runtime {
             unsafe {
                 sim_scene_clear();
                 let cfg = &mut *sim_config_ptr();
-                *cfg = WorldConfig::zeroed();
-                cfg.abi_version = GERRY_ABI_VERSION;
+                *cfg = WorldConfig::initial();
                 cfg.mode = gerry_abi::GAME_WORLD_MODE_SLICE;
                 cfg.flags = gerry_abi::WORLD_FLAG_BUILTIN_PLAYER;
                 cfg.difficulty = 1;
@@ -4588,8 +4958,7 @@ mod runtime {
                 }
 
                 let cfg = &mut *sim_config_ptr();
-                *cfg = WorldConfig::zeroed();
-                cfg.abi_version = GERRY_ABI_VERSION;
+                *cfg = WorldConfig::initial();
                 cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
                 cfg.flags = gerry_abi::WORLD_FLAG_AI_ENABLED
                     | gerry_abi::WORLD_FLAG_NAV_ENABLED
@@ -4885,12 +5254,12 @@ mod runtime {
 
         #[test]
         fn feature_render_entity_meta_zeroed_bss_and_abi_invariants() {
-            // 1. GERRY_ABI_VERSION remains v3.0 (0x0003_0000) and AiWorld <= 2,726,297 B
-            assert_eq!(GERRY_ABI_VERSION, 0x0003_0000);
-            assert_eq!(sim_abi_version(), 0x0003_0000);
+            // 1. GERRY_ABI_VERSION is v4.0 (0x0004_0000) and AiWorld <= 2,595,000 B
+            assert_eq!(GERRY_ABI_VERSION, 0x0004_0000);
+            assert_eq!(sim_abi_version(), 0x0004_0000);
             assert_eq!(FEATURE_RENDER_ENTITY_META, 11);
             assert_eq!(RENDER_META_ABI_VERSION, 0x0001_0000);
-            assert!(core::mem::size_of::<crate::ai::AiWorld>() <= 2_726_297);
+            assert!(core::mem::size_of::<crate::ai::AiWorld>() <= 2_595_000);
 
             // 2. RenderEntityMetaBuffer is 256 KiB, 64B-aligned, strictly all-zero (.bss)
             assert_eq!(
@@ -5077,8 +5446,7 @@ mod runtime {
             unsafe {
                 sim_scene_clear();
                 let cfg = &mut *sim_config_ptr();
-                *cfg = gerry_abi::WorldConfig::zeroed();
-                cfg.abi_version = GERRY_ABI_VERSION;
+                *cfg = gerry_abi::WorldConfig::initial();
                 cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
                 cfg.flags = gerry_abi::WORLD_FLAG_BUILTIN_PLAYER;
                 cfg.body_capacity = 16;
@@ -5199,7 +5567,7 @@ mod runtime {
             assert_eq!(PolishCmdRingBuffer::ALIGN, 16);
             assert!(core::mem::size_of::<PolishWorld>() <= 131_072);
             assert!(core::mem::size_of::<AoSoAWorld>() <= 4_600_000);
-            assert!(core::mem::size_of::<crate::ai::AiWorld>() <= 2_726_297);
+            assert!(core::mem::size_of::<crate::ai::AiWorld>() <= 2_595_000);
 
             let zero_snap = PolishSnapshot::zeroed();
             let snap_bytes = unsafe {
@@ -5239,8 +5607,7 @@ mod runtime {
 
                 // 2. Empty mode without WORLD_FLAG_POLISH_ENABLED -> FEATURE_POLISH absent
                 let cfg = &mut *sim_config_ptr();
-                *cfg = WorldConfig::zeroed();
-                cfg.abi_version = GERRY_ABI_VERSION;
+                *cfg = WorldConfig::initial();
                 cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
                 cfg.flags = gerry_abi::WORLD_FLAG_BUILTIN_PLAYER;
                 cfg.body_capacity = 8;
@@ -5277,7 +5644,7 @@ mod runtime {
                 assert_eq!(entry.version, POLISH_ABI_VERSION);
                 assert_eq!(entry.len, PolishSnapshot::SIZE as u32);
                 assert_eq!(entry.ptr % 64, 0);
-                assert_eq!(entry.ptr, polish_snapshot_ptr());
+                assert_eq!(entry.ptr, polish_snapshot_ptr() as usize as u32);
 
                 let snap0 = *POLISH_SNAPSHOT.0.get();
                 assert_eq!(snap0.magic, POLISH_MAGIC);
@@ -5285,7 +5652,7 @@ mod runtime {
                 assert_ne!(snap0.flags & POLISH_SNAPSHOT_FLAG_ENABLED, 0);
 
                 let ring_ptr = polish_cmd_ring_ptr();
-                assert_eq!(ring_ptr, (POLISH_CMD_RING.0.get() as usize) as u32);
+                assert_eq!(ring_ptr, POLISH_CMD_RING.0.get());
                 assert_eq!(
                     (*POLISH_CMD_RING.0.get()).header.magic,
                     POLISH_CMD_RING_MAGIC
@@ -5390,8 +5757,7 @@ mod runtime {
                 unsafe {
                     sim_scene_clear();
                     let cfg = &mut *sim_config_ptr();
-                    *cfg = WorldConfig::zeroed();
-                    cfg.abi_version = GERRY_ABI_VERSION;
+                    *cfg = WorldConfig::initial();
                     cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
                     cfg.flags =
                         gerry_abi::WORLD_FLAG_BUILTIN_PLAYER | gerry_abi::WORLD_FLAG_POLISH_ENABLED;
@@ -5492,8 +5858,7 @@ mod runtime {
             unsafe {
                 sim_scene_clear();
                 let cfg = &mut *sim_config_ptr();
-                *cfg = WorldConfig::zeroed();
-                cfg.abi_version = GERRY_ABI_VERSION;
+                *cfg = WorldConfig::initial();
                 cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
                 cfg.flags = gerry_abi::WORLD_FLAG_POLISH_ENABLED;
                 cfg.body_capacity = 32;
@@ -5520,7 +5885,10 @@ mod runtime {
                         mesh_id: 100 + b,
                         material_id: 10 + b,
                         flags: 0,
-                        _reserved: 0,
+                        ai_word: 0,
+                        bound_radius: 0.0,
+                        lod_policy: 0,
+                        _reserved: [0; 2],
                     };
                 }
                 sim_init_configured();
@@ -5628,9 +5996,9 @@ mod runtime {
                 let snap = *POLISH_SNAPSHOT.0.get();
                 assert_eq!(snap.subpixel_culled_count, 1);
                 let bkts = *RENDER_BUCKETS.0.get();
-                assert_eq!((bkts[0].mesh_id, snap.bucket_lod_tier[0]), (102, 0));
-                assert_eq!((bkts[1].mesh_id, snap.bucket_lod_tier[1]), (102, 1));
-                assert_eq!((bkts[2].mesh_id, snap.bucket_lod_tier[2]), (103, 0));
+                assert_eq!((bkts[0].mesh_id(), snap.bucket_lod_tier[0]), (102, 0));
+                assert_eq!((bkts[1].mesh_id(), snap.bucket_lod_tier[1]), (102, 1));
+                assert_eq!((bkts[2].mesh_id(), snap.bucket_lod_tier[2]), (103, 0));
                 assert_eq!(snap.bucket_lod_tier[3], 255);
 
                 // Oscillate camera +/-0.1m around LOD0/1 boundary (`d = 50m -> dist_cam = 51m`)
@@ -5742,6 +6110,245 @@ mod runtime {
                 });
                 let _ = sim_step_frame(1.0 / 60.0);
                 assert_eq!(sim_visible_instance_count(), 0);
+            }
+        }
+
+        #[test]
+        fn abi_v4_handshake_diagnostics_ptr_guards_hierarchy_boxcast_and_debug_draw_without_ai() {
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                sim_scene_clear();
+                let _l = lock_sim_host();
+                drop((*WORLD_SIM.0.get()).take());
+                *WORLD_CONFIG.0.get() = WorldConfig::zeroed();
+                *SIM_FEATURE_TABLE_LEN.0.get() = 0;
+                drop(_l);
+
+                // 1. Pre-init exports valid BEFORE `sim_init()` / `sim_init_configured()`
+                assert_eq!(sim_abi_layout_hash_lo(), GERRY_ABI_LAYOUT_HASH_LO);
+                assert_eq!(sim_abi_layout_hash_hi(), GERRY_ABI_LAYOUT_HASH_HI);
+                let caps = sim_build_caps();
+                assert_ne!(caps & SIM_CAP_POLISH, 0);
+                assert_ne!(caps & SIM_CAP_AUDIO_OCCLUSION, 0);
+
+                let diag0 = *sim_diagnostics_ptr();
+                assert_eq!(diag0.magic, SIM_DIAGNOSTICS_MAGIC);
+                assert_eq!(diag0.abi_version, GERRY_ABI_VERSION);
+                assert_eq!(diag0.layout_hash_lo, GERRY_ABI_LAYOUT_HASH_LO);
+                assert_eq!(diag0.layout_hash_hi, GERRY_ABI_LAYOUT_HASH_HI);
+
+                let ft_pre = core::slice::from_raw_parts(
+                    sim_feature_table_ptr(),
+                    sim_feature_table_len() as usize,
+                );
+                let diag_entry = ft_pre
+                    .iter()
+                    .find(|e| e.feature_id == FEATURE_DIAGNOSTICS)
+                    .expect("FEATURE_DIAGNOSTICS must be exposed pre-init");
+                assert_eq!(diag_entry.len, SimDiagnostics::SIZE as u32);
+                assert_eq!(diag_entry.stride, SimDiagnostics::SIZE as u32);
+                assert_eq!(diag_entry.capacity, 1);
+
+                // 2. Handshake failure modes on `sim_init_configured()`
+                let cfg = &mut *sim_config_ptr();
+                *cfg = WorldConfig::initial();
+                cfg.magic = 0xDEAD_BEEF;
+                assert_eq!(sim_init_configured(), SIM_ERR_BAD_MAGIC);
+
+                *cfg = WorldConfig::initial();
+                cfg.abi_version = 0x0003_0000;
+                assert_eq!(sim_init_configured(), SIM_ERR_ABI_VERSION);
+
+                *cfg = WorldConfig::initial();
+                cfg.struct_bytes = 128;
+                assert_eq!(sim_init_configured(), SIM_ERR_STRUCT_BYTES);
+
+                *cfg = WorldConfig::initial();
+                cfg.layout_hash_lo ^= 1;
+                assert_eq!(sim_init_configured(), SIM_ERR_LAYOUT_HASH);
+
+                *cfg = WorldConfig::initial();
+                cfg.body_capacity = 100_000;
+                assert_eq!(sim_init_configured(), SIM_ERR_INVALID_CAPACITY);
+
+                // OOM guard with absurd heap_reserve_mib reserving entire linear slab
+                *cfg = WorldConfig::initial();
+                cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
+                cfg.flags = gerry_abi::WORLD_FLAG_AI_ENABLED
+                    | gerry_abi::WORLD_FLAG_DEBUG_DRAW_ENABLED
+                    | gerry_abi::WORLD_FLAG_HIERARCHY_ENABLED
+                    | gerry_abi::WORLD_FLAG_POLISH_ENABLED;
+                cfg.heap_reserve_mib = 1024;
+                assert_eq!(sim_init_configured(), SIM_ERR_OOM);
+                let diag_oom = *sim_diagnostics_ptr();
+                assert_eq!(diag_oom.last_status_code, SIM_ERR_OOM);
+                assert_ne!(diag_oom.oom_subsystem_mask & gerry_abi::SIM_OOM_AI, 0);
+
+                // 3. Valid empty world with Hierarchy + Nav + DebugDraw (NO AiWorld!)
+                *cfg = WorldConfig::initial();
+                cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
+                cfg.flags = WORLD_FLAG_STRICT_ABI_HASH
+                    | gerry_abi::WORLD_FLAG_HIERARCHY_ENABLED
+                    | gerry_abi::WORLD_FLAG_NAV_ENABLED
+                    | gerry_abi::WORLD_FLAG_DEBUG_DRAW_ENABLED;
+                cfg.debug_draw_mask = gerry_abi::DEBUG_MASK_FLOW_FIELD
+                    | gerry_abi::DEBUG_MASK_NOISE
+                    | gerry_abi::DEBUG_MASK_LOS
+                    | gerry_abi::DEBUG_MASK_TARGETS;
+                cfg.body_capacity = 16;
+                cfg.dynamic_shape_count = 1;
+                cfg.seed = 42;
+                let bt = &mut *sim_build_tables_ptr();
+                *bt = WorldBuildTables::zeroed();
+                bt.shapes[0] = gerry_abi::DynamicShapeSpec {
+                    kind: gerry_abi::DYNAMIC_SHAPE_BOX,
+                    phys_material: 0,
+                    cohort_bucket: 0,
+                    flags: gerry_abi::SHAPE_FLAG_KINEMATIC_POS,
+                    half_extents: [0.4, 0.4, 0.4],
+                    density: 1.0,
+                    friction: 0.5,
+                    restitution: 0.0,
+                    collision_groups_u32: 0xFFFF_FFFF,
+                };
+                assert_eq!(sim_init_configured(), SIM_STATUS_OK);
+                assert!((*WORLD_SIM.0.get()).as_ref().unwrap().ai.is_none());
+                assert!(!sim_debug_draw_ptr().is_null());
+
+                // FEATURE_HIERARCHY points to #[repr(C)] HierarchyInfo ("HIE1")
+                let ft = core::slice::from_raw_parts(
+                    sim_feature_table_ptr(),
+                    sim_feature_table_len() as usize,
+                );
+                let h_entry = ft
+                    .iter()
+                    .find(|e| e.feature_id == FEATURE_HIERARCHY)
+                    .expect("FEATURE_HIERARCHY");
+                assert_eq!(h_entry.version, HIERARCHY_ABI_VERSION);
+                assert_eq!(h_entry.len, HierarchyInfo::SIZE as u32);
+                assert_eq!(
+                    (*HIERARCHY_INFO.0.get()).magic,
+                    gerry_abi::HIERARCHY_INFO_MAGIC
+                );
+                assert!(ft.iter().any(|e| e.feature_id == FEATURE_DEBUG_DRAW));
+
+                // Reject bad ingress command buffer abi_version + count dropped
+                let bad_errs_before = (*sim_diagnostics_ptr()).invalid_ffi_calls;
+                let cmd = &mut *sim_cmd_ptr();
+                cmd.header.magic = gerry_abi::GAME_CMD_MAGIC;
+                cmd.header.abi_version = 0x0003_0000;
+                cmd.header.capacity = GAME_CMD_CAPACITY as u32;
+                cmd.header.count = 2;
+                let _ = sim_step_frame(1.0 / 60.0);
+                let diag_cmd = *sim_diagnostics_ptr();
+                assert_eq!(diag_cmd.dropped_commands, 2);
+                assert!(diag_cmd.invalid_ffi_calls > bad_errs_before);
+
+                // DebugDrawBuffer populated by Physics/Nav/Acoustics even WITHOUT AiWorld!
+                let dbg = &*sim_debug_draw_ptr();
+                assert!(
+                    dbg.header.count > 0,
+                    "Physics/Nav/Acoustics DebugDraw must emit primitives even when AiWorld is None"
+                );
+
+                // 4. Raw-pointer guards on all 6 pointer exports (unaligned + bogus low pointers)
+                let mut unaligned = [0u8; 128];
+                let bad_align_ptr = unaligned.as_mut_ptr().add(1) as *mut f32;
+                let bogus_ptr = 0x10usize as *mut f32;
+                let e0 = sim_entity_alloc();
+                assert_ne!(e0, GAME_NONE_ENTITY);
+
+                let errs0 = (*sim_diagnostics_ptr()).invalid_ffi_calls;
+                assert_eq!(sim_entity_pose(e0, bad_align_ptr), 0);
+                assert_eq!(sim_entity_pose(e0, bogus_ptr), 0);
+                assert_eq!(sim_nav_sample(0, 0.0, 0.0, bogus_ptr), NAV_SAMPLE_UNREACHED);
+                assert_eq!(
+                    sim_nav_sample_batch(0, bogus_ptr as *const f32, 2, bad_align_ptr),
+                    0
+                );
+                assert_eq!(
+                    sim_physics_raycast(
+                        0.0,
+                        5.0,
+                        0.0,
+                        0.0,
+                        -1.0,
+                        0.0,
+                        20.0,
+                        gerry_abi::PQ_FLAG_SOLID as u32,
+                        0,
+                        GAME_NONE_ENTITY,
+                        bogus_ptr
+                    ),
+                    0
+                );
+                assert_eq!(sim_char_state(e0, bad_align_ptr), 0);
+                assert_eq!(
+                    sim_nav_sample_tiled(0, 0.0, 0.0, 0.0, 0.0, bogus_ptr),
+                    NAV_SAMPLE_UNREACHED
+                );
+                let errs1 = (*sim_diagnostics_ptr()).invalid_ffi_calls;
+                assert!(errs1 >= errs0 + 7);
+
+                // Spawn dynamic collider at [4, 2, 0], test non-square BoxCast hx != hz + quat rotation,
+                // and confirm RenderFrameHeader v4 state_hash reflects EntityRegistry
+                let h_before = *sim_render_header_ptr();
+                cmd.header.magic = gerry_abi::GAME_CMD_MAGIC;
+                cmd.header.abi_version = GERRY_ABI_VERSION;
+                cmd.header.capacity = GAME_CMD_CAPACITY as u32;
+                cmd.slots[0] = GameCommand {
+                    opcode: gerry_abi::GAME_OP_SPAWN_BODY,
+                    flags: 0,
+                    aux16: 0,
+                    target: e0,
+                    payload: gerry_abi::GameCommandPayload {
+                        spawn: gerry_abi::SpawnPayload {
+                            pos: [4.0, 2.0, 0.0],
+                            scale: 1.0,
+                            tags: 7,
+                            cohort_bucket: 0,
+                            phys_material: 0,
+                            spawn_flags: gerry_abi::SPAWN_FLAG_RENDERABLE
+                                | gerry_abi::SPAWN_FLAG_SLEEPING,
+                        },
+                    },
+                };
+                cmd.header.count = 1;
+                let _ = sim_step_frame(1.0 / 60.0);
+                let h_after = *sim_render_header_ptr();
+                assert_eq!(h_after.magic, RENDER_FRAME_MAGIC);
+                assert_eq!(h_after.abi_version, GERRY_ABI_VERSION);
+                assert_ne!(
+                    h_after.frame_flags & gerry_abi::RENDER_FRAME_FLAG_HASH_VALID,
+                    0
+                );
+                let rh_before =
+                    ((h_before.state_hash_hi as u64) << 32) | (h_before.state_hash_lo as u64);
+                let rh_after =
+                    ((h_after.state_hash_hi as u64) << 32) | (h_after.state_hash_lo as u64);
+                assert_ne!(rh_before, rh_after);
+
+                let qb = &mut *sim_physics_query_ptr();
+                qb.requests[0] = PhysicsQueryRequest::zeroed();
+                qb.requests[0].kind = gerry_abi::PHYSICS_QUERY_BOX_CAST;
+                qb.requests[0].flags = gerry_abi::PQ_FLAG_DYNAMIC_ONLY | gerry_abi::PQ_FLAG_SOLID;
+                qb.requests[0].origin = [0.0, 2.0, 0.0];
+                qb.requests[0].dir = [1.0, 0.0, 0.0];
+                qb.requests[0].shape_extents = [0.1, 0.2, 0.9]; // hx != hz!
+                let angle = core::f32::consts::FRAC_PI_4;
+                let (s, c) = (0.5 * angle).sin_cos();
+                qb.requests[0].quat_snorm16 = [0, (s * 32767.0) as i16, 0, (c * 32767.0) as i16];
+                qb.requests[0].max_toi = 10.0;
+                qb.requests[0].exclude_entity = GAME_NONE_ENTITY;
+                assert_eq!(sim_physics_query_exec(1), 1);
+                assert_eq!(qb.hits[0].entity_handle, e0);
+
+                // Verify `SIM_SCRATCH` exposes 4 KiB
+                let scratch_slice = core::slice::from_raw_parts_mut(sim_scratch_ptr(), 1024);
+                scratch_slice[1023] = 42.5;
+                assert_eq!(scratch_slice[1023], 42.5);
+
+                sim_scene_clear();
             }
         }
     }

@@ -85,8 +85,7 @@ fn horde_40k_pass2_scatter_hero_exclusion_and_golden_hash() {
     let run_horde = || -> (u32, u32, u32, u32) {
         unsafe {
             let cfg = &mut *sim_config_ptr();
-            *cfg = WorldConfig::zeroed();
-            cfg.abi_version = GERRY_ABI_VERSION;
+            *cfg = WorldConfig::initial();
             cfg.mode = GAME_WORLD_MODE_HORDE;
             cfg.body_capacity = 128;
             cfg.light_capacity = HORDE_MAX_CROWD;

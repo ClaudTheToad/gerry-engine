@@ -36,7 +36,7 @@ use scheduler::{
 };
 use tactical::{TacticalQueryRequest, TacticalWorld};
 
-use crate::anim::push_game_event;
+use crate::anim::push_game_event_opt;
 use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
 use crate::arena::FrameBumpArena;
 use crate::entities::EntityRegistry;
@@ -60,8 +60,8 @@ use gerry_abi::{
     GAME_OP_AI_TUNE_AGENT,
 };
 
-/// Maximum `Box<AiWorld>` footprint (`2.6 MiB = 2,726,297 B`, well below `2,750,000 B`).
-pub const AI_WORLD_MAX_BYTES: usize = 2_750_000;
+/// Maximum `Box<AiWorld>` footprint (`2,595,000 B`, leaving `DebugDrawBuffer` lazily hosted on `WorldSimulation`).
+pub const AI_WORLD_MAX_BYTES: usize = 2_595_000;
 
 /// Deterministic splitmix64 PRNG mixing `(seed, entity_idx, tick)`.
 #[inline(always)]
@@ -93,7 +93,6 @@ pub struct AiWorld {
     pub perception: PerceptionState,
     pub tactical: TacticalWorld,
     pub scheduler: AiScheduler,
-    pub debug_draw: DebugDrawBuffer,
 }
 
 const _: () = assert!(core::mem::size_of::<AiWorld>() <= AI_WORLD_MAX_BYTES);
@@ -133,8 +132,6 @@ impl AiWorld {
         self.perception.reset_in_place();
         self.tactical.reset_in_place();
         self.scheduler.reset_in_place();
-        self.debug_draw = DebugDrawBuffer::zeroed();
-        self.debug_draw.begin_frame(self.budget.debug_mask, 0, 0);
     }
 
     /// Registers or updates an AI agent on `entity_idx` (`0..51,200`).
@@ -295,7 +292,7 @@ impl AiWorld {
         damage: f32,
         aosoa: &AoSoAWorld,
         entities: Option<&EntityRegistry>,
-        events: &mut GameEventBuffer,
+        mut events: Option<&mut GameEventBuffer>,
         tick: u32,
     ) {
         let idx = victim_idx as usize;
@@ -313,8 +310,8 @@ impl AiWorld {
             r.mem_flags |= RICH_MEM_BT_INTERRUPTED;
         }
 
-        push_game_event(
-            events,
+        push_game_event_opt(
+            events.as_deref_mut(),
             GameEvent {
                 kind: GAME_EVENT_AI_DAMAGED,
                 flags: 0,
@@ -350,7 +347,7 @@ impl AiWorld {
                 self.rich.free(rslot);
                 self.hot.rich_slot[idx] = NO_RICH_SLOT;
             }
-            push_game_event(
+            push_game_event_opt(
                 events,
                 GameEvent {
                     kind: GAME_EVENT_AI_KILLED,
@@ -435,7 +432,7 @@ impl AiWorld {
         cmd: &GameCommand,
         entities: Option<&EntityRegistry>,
         aosoa: &AoSoAWorld,
-        _events: &mut GameEventBuffer,
+        _events: Option<&mut GameEventBuffer>,
         tick: u32,
     ) -> bool {
         // SAFETY: `AiPayload` is `Pod` union arm covering bytes `8..32`.
@@ -669,7 +666,8 @@ impl AiWorld {
         aosoa: &mut AoSoAWorld,
         arena: &mut FrameBumpArena,
         entities: Option<&EntityRegistry>,
-        events: &mut GameEventBuffer,
+        mut events: Option<&mut GameEventBuffer>,
+        mut debug_draw: Option<&mut DebugDrawBuffer>,
         focus_pos: [f32; 3],
         dt_step: f32,
         tick: u32,
@@ -801,7 +799,7 @@ impl AiWorld {
                     &mut self.factions,
                     &target_index,
                     &self.budget,
-                    events,
+                    events.as_deref_mut(),
                     tick,
                     &mut los_rays_used,
                     |rec| flight_ring.push_flight(rec),
@@ -816,7 +814,7 @@ impl AiWorld {
                     &self.archetypes,
                     &self.factions,
                     &self.budget,
-                    events,
+                    events.as_deref_mut(),
                     tick,
                     &mut los_rays_used,
                     |rec| flight_ring.push_flight(rec),
@@ -831,7 +829,7 @@ impl AiWorld {
                     &self.hot,
                     &mut self.rich,
                     &self.budget,
-                    events,
+                    events.as_deref_mut(),
                     tick,
                     &mut los_rays_used,
                     |rec| flight_ring.push_flight(rec),
@@ -895,30 +893,32 @@ impl AiWorld {
 
         // 8. Telemetry, flight-record deferral log & debug draw emission
         record_budget_deferral(&mut self.scheduler, tick, deferred_count);
-        if (self.budget.debug_mask & gerry_abi::DEBUG_MASK_FLOW_FIELD) != 0 {
-            if let Some(n) = nav.as_deref_mut() {
-                if n.tiles.sector_count == 0 || n.tiles.seen_grid_hash != n.grid.grid_hash {
-                    let _ = n.tiles.sync_with_grid(&mut n.grid);
+        if let Some(dbg) = debug_draw.as_deref_mut() {
+            if (self.budget.debug_mask & gerry_abi::DEBUG_MASK_FLOW_FIELD) != 0 {
+                if let Some(n) = nav.as_deref_mut() {
+                    if n.tiles.sector_count == 0 || n.tiles.seen_grid_hash != n.grid.grid_hash {
+                        let _ = n.tiles.sync_with_grid(&mut n.grid);
+                    }
                 }
             }
+            emit_debug_draw(
+                dbg,
+                aosoa,
+                entities,
+                Some((&self.hot, &self.rich, &self.factions)),
+                self.budget.debug_mask,
+                self.scheduler.debug_agent_filter,
+                nav.as_deref(),
+                Some(&self.tactical.influence),
+                None,
+                None,
+                frame_epoch,
+                tick,
+                use_xy,
+            );
         }
-        emit_debug_draw(
-            &mut self.debug_draw,
-            aosoa,
-            entities,
-            &self.hot,
-            &self.rich,
-            &self.factions,
-            &self.budget,
-            self.scheduler.debug_agent_filter,
-            nav.as_deref(),
-            Some(&self.tactical.influence),
-            None,
-            frame_epoch,
-            tick,
-            use_xy,
-        );
 
+        let debug_primitives_written = debug_draw.as_deref().map_or(0, |b| b.header.count);
         self.scheduler.stats = AiStats {
             active_agents: self.factions.mask_ai_active.len(),
             targetable_entities: self.factions.mask_targetable.len(),
@@ -930,7 +930,7 @@ impl AiWorld {
             tick,
             lod_counts,
             flight_record_cursor: self.scheduler.flight_cursor,
-            debug_primitives_written: self.debug_draw.header.count,
+            debug_primitives_written,
             thinks_deferred: deferred_count,
             _reserved: 0,
         };
@@ -1014,16 +1014,12 @@ impl AiWorld {
         self.scheduler.stats
     }
 
-    #[inline]
-    pub const fn debug_draw(&self) -> &DebugDrawBuffer {
-        &self.debug_draw
-    }
-
     /// Refreshes [`DebugDrawBuffer`] with optional external subsystems (`nav`, `acoustics`),
     /// syncing `stats.debug_primitives_written` when `sync_stats` is true.
     #[allow(clippy::too_many_arguments)]
     pub fn refresh_debug_draw(
         &mut self,
+        buf: &mut DebugDrawBuffer,
         aosoa: &AoSoAWorld,
         entities: Option<&EntityRegistry>,
         nav: Option<&NavWorld>,
@@ -1034,23 +1030,22 @@ impl AiWorld {
         sync_stats: bool,
     ) {
         emit_debug_draw(
-            &mut self.debug_draw,
+            buf,
             aosoa,
             entities,
-            &self.hot,
-            &self.rich,
-            &self.factions,
-            &self.budget,
+            Some((&self.hot, &self.rich, &self.factions)),
+            self.budget.debug_mask,
             self.scheduler.debug_agent_filter,
             nav,
             Some(&self.tactical.influence),
             acoustics,
+            None,
             frame_epoch,
             tick,
             use_xy,
         );
         if sync_stats {
-            self.scheduler.stats.debug_primitives_written = self.debug_draw.header.count;
+            self.scheduler.stats.debug_primitives_written = buf.header.count;
         }
     }
 

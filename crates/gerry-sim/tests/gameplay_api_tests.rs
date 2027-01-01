@@ -106,8 +106,7 @@ static API_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 unsafe fn setup_empty_world(body_capacity: u32, flags: u32, seed: u32) {
     let cfg = &mut *sim_config_ptr();
-    *cfg = gerry_abi::WorldConfig::zeroed();
-    cfg.abi_version = GERRY_ABI_VERSION;
+    *cfg = gerry_abi::WorldConfig::initial();
     cfg.mode = GAME_WORLD_MODE_EMPTY;
     cfg.flags = flags;
     cfg.body_capacity = body_capacity;
@@ -681,16 +680,18 @@ fn gameplay_api_ai_opcodes_features_budgets_and_determinism() {
         // 2. Quality presets: AI_QUALITY_MOBILE vs AI_QUALITY_ULTRA via WorldConfig
         {
             let cfg = &mut *sim_config_ptr();
-            *cfg = gerry_abi::WorldConfig::zeroed();
-            cfg.abi_version = GERRY_ABI_VERSION;
+            *cfg = gerry_abi::WorldConfig::initial();
             cfg.mode = GAME_WORLD_MODE_EMPTY;
-            cfg.flags = WORLD_FLAG_AI_ENABLED | WORLD_FLAG_NAV_ENABLED | WORLD_FLAG_BUILTIN_PLAYER;
+            cfg.flags = WORLD_FLAG_AI_ENABLED
+                | WORLD_FLAG_NAV_ENABLED
+                | WORLD_FLAG_BUILTIN_PLAYER
+                | gerry_abi::WORLD_FLAG_DEBUG_DRAW_ENABLED;
             cfg.body_capacity = 32;
             cfg.seed = 101;
             cfg.camera_quat = [0.0, 0.0, 0.0, 1.0];
             cfg.set_ai_quality_tier(AI_QUALITY_MOBILE);
             *sim_build_tables_ptr() = gerry_abi::WorldBuildTables::zeroed();
-            sim_init_configured();
+            assert_eq!(sim_init_configured(), gerry_abi::SIM_STATUS_OK);
 
             let mobile_info = *sim_ai_info_ptr();
             assert_eq!(mobile_info.magic, AI_INFO_MAGIC);
@@ -747,7 +748,7 @@ fn gameplay_api_ai_opcodes_features_budgets_and_determinism() {
         let post_ft =
             std::slice::from_raw_parts(sim_feature_table_ptr(), sim_feature_table_len() as usize);
         assert!(post_ft.iter().any(|e| e.feature_id == FEATURE_AI));
-        assert!(post_ft.iter().any(|e| e.feature_id == FEATURE_DEBUG_DRAW));
+        assert!(!post_ft.iter().any(|e| e.feature_id == FEATURE_DEBUG_DRAW));
         assert_eq!((*sim_ai_info_ptr()).magic, AI_INFO_MAGIC);
         assert_ne!((*sim_ai_info_ptr()).flags & AI_INFO_FLAG_ENABLED, 0);
 

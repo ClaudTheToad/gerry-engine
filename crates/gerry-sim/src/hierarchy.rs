@@ -68,6 +68,9 @@ pub struct TransformHierarchy {
     pub cycle_rejects: u32,
     pub depth_overflow_drops: u32,
     pub capacity_drops: u32,
+    pub orphan_cleanups: u32,
+    pub max_depth_seen: u32,
+    pub last_propagate_us_q8: u32,
 }
 
 #[inline]
@@ -133,6 +136,9 @@ impl TransformHierarchy {
         self.cycle_rejects = 0;
         self.depth_overflow_drops = 0;
         self.capacity_drops = 0;
+        self.orphan_cleanups = 0;
+        self.max_depth_seen = 0;
+        self.last_propagate_us_q8 = 0;
     }
 
     #[inline(always)]
@@ -476,7 +482,9 @@ impl TransformHierarchy {
         while self.first_child_slot[idx] != NO_SLOT {
             let child_slot = self.first_child_slot[idx] as usize;
             let child_e = self.slots[child_slot].child_idx as u32;
-            let _ = self.detach_child(child_e);
+            if self.detach_child(child_e) {
+                self.orphan_cleanups = self.orphan_cleanups.saturating_add(1);
+            }
         }
     }
 
@@ -520,22 +528,29 @@ impl TransformHierarchy {
         self.dirty = false;
         let n = self.active_count as usize;
         if n == 0 {
+            self.max_depth_seen = 0;
+            self.last_propagate_us_q8 = 0;
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = std::time::Instant::now();
 
         let scan_end = self.high_water_slot.min(HIERARCHY_MAX_CHILDREN);
         let mark = arena.mark();
 
         if let Some(sorted_uninit) = arena.alloc_uninit_slice::<u16>(n) {
             let mut counts = [0u32; HIERARCHY_MAX_DEPTH];
+            let mut max_d = 0u32;
             for node in self.slots.iter().take(scan_end) {
                 if node.active != 0
                     && node.depth >= 1
                     && (node.depth as usize) <= HIERARCHY_MAX_DEPTH
                 {
                     counts[(node.depth as usize) - 1] += 1;
+                    max_d = max_d.max(node.depth as u32);
                 }
             }
+            self.max_depth_seen = max_d;
             let mut offsets = [0usize; HIERARCHY_MAX_DEPTH];
             let mut total = 0usize;
             for d in 0..HIERARCHY_MAX_DEPTH {
@@ -567,14 +582,40 @@ impl TransformHierarchy {
             arena.rewind(mark);
         } else {
             arena.rewind(mark);
+            let mut max_d = 0u32;
             for d in 1..=(HIERARCHY_MAX_DEPTH as u8) {
                 for node in self.slots.iter().take(scan_end) {
                     if node.active != 0 && node.depth == d {
+                        max_d = max_d.max(d as u32);
                         Self::propagate_single_slot(*node, aosoa, snap_prev);
                     }
                 }
             }
+            self.max_depth_seen = max_d;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ns = t0.elapsed().as_nanos();
+            self.last_propagate_us_q8 = ((ns * 256) / 1000).min(u32::MAX as u128) as u32;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.last_propagate_us_q8 = self.active_count.saturating_mul(16);
+        }
+    }
+
+    /// Populates `out` (`FEATURE_HIERARCHY`, `#[repr(C)] HierarchyInfo`) with safe telemetry.
+    pub fn fill_info(&self, out: &mut gerry_abi::HierarchyInfo) {
+        out.magic = gerry_abi::HIERARCHY_INFO_MAGIC;
+        out.version = gerry_abi::HIERARCHY_ABI_VERSION;
+        out.flags = 1;
+        out.max_entities = WORLD_MAX_ENTITIES as u32;
+        out.attached_count = self.active_count;
+        out.max_depth = self.max_depth_seen;
+        out.cycle_rejects = self.cycle_rejects;
+        out.orphan_cleanups = self.orphan_cleanups;
+        out.last_propagate_us_q8 = self.last_propagate_us_q8;
+        out._reserved = [0; 7];
     }
 
     /// Deterministic FNV-1a 64-bit hash covering all attached parent-child relationships & poses.

@@ -698,7 +698,8 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
                 &mut aosoa,
                 &mut arena,
                 Some(&reg),
-                &mut ev,
+                Some(&mut ev),
+                None,
                 [0.0, 1.0, 0.0],
                 1.0 / 60.0,
                 t,
@@ -771,7 +772,8 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
                 &mut aosoa,
                 &mut arena,
                 Some(&reg),
-                &mut ev,
+                Some(&mut ev),
+                None,
                 [0.0, 1.0, 0.0],
                 1.0 / 60.0,
                 t,
@@ -808,8 +810,7 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
         let base_snap = reset_and_snap();
 
         let cfg = &mut *sim_config_ptr();
-        *cfg = WorldConfig::zeroed();
-        cfg.abi_version = GERRY_ABI_VERSION;
+        *cfg = WorldConfig::initial();
         cfg.mode = GAME_WORLD_MODE_EMPTY;
         cfg.flags = WORLD_FLAG_AI_ENABLED | WORLD_FLAG_NAV_ENABLED;
         cfg.body_capacity = 64;
@@ -847,8 +848,7 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
         assert_eq!(sim_scene_commit(blob.len() as u32), GCOL_STATUS_OK);
 
         let cfg = &mut *sim_config_ptr();
-        *cfg = WorldConfig::zeroed();
-        cfg.abi_version = GERRY_ABI_VERSION;
+        *cfg = WorldConfig::initial();
         cfg.mode = GAME_WORLD_MODE_EMPTY;
         cfg.flags = WORLD_FLAG_HIERARCHY_ENABLED;
         cfg.body_capacity = 64;
@@ -1017,13 +1017,12 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
                 r.exclude_entity = GAME_NONE_ENTITY;
                 r.max_toi = 20.0;
                 r.origin = orig;
-                r.arg0 = arg0;
-                r.dir_or_extents = if kind == PHYSICS_QUERY_BOX_CAST {
+                r.shape_extents = [arg0, 0.4, arg0];
+                r.dir = if kind == PHYSICS_QUERY_BOX_CAST {
                     [0.0, -1.0, 0.0]
                 } else {
                     dir
                 };
-                r.arg1 = 0.4;
                 qb.requests[i] = r;
             }
             let hits = sim_physics_query_exec(reqs.len() as u32);
@@ -1031,7 +1030,7 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
                 hits >= 5,
                 "expected multiple query hits across batch, got {hits}"
             );
-            let mut single_hit = [0.0f32; 12];
+            let mut single_hit = [0.0f32; 16];
             assert_eq!(
                 sim_physics_raycast(
                     0.0,
@@ -1165,8 +1164,7 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
         // 7. Polish subsystem steady-state zero-alloc probe & disabled 0 B heap delta check
         sim_scene_clear();
         let cfg = &mut *sim_config_ptr();
-        *cfg = WorldConfig::zeroed();
-        cfg.abi_version = GERRY_ABI_VERSION;
+        *cfg = WorldConfig::initial();
         cfg.mode = GAME_WORLD_MODE_EMPTY;
         cfg.flags = 0;
         cfg.body_capacity = 16;
@@ -1300,9 +1298,9 @@ fn verify_aosoa_world_forbids_prev_transforms_bss_regression() {
     // Compile-time guardrail preventing any +2..3.56 MiB CPU prev-transforms .bss regression
     // (FEATURE_PREV_TRANSFORMS permanently rejected in favor of Feature 11 GPU entityHistory).
     const _: () = assert!(core::mem::size_of::<AoSoAWorld>() <= 4_600_000);
-    const _: () = assert!(core::mem::size_of::<AiWorld>() <= 2_726_297);
+    const _: () = assert!(core::mem::size_of::<AiWorld>() <= 2_595_000);
     const _: () = assert!(core::mem::size_of::<PolishWorld>() <= 131_072);
     assert!(core::mem::size_of::<AoSoAWorld>() <= 4_600_000);
-    assert!(core::mem::size_of::<AiWorld>() <= 2_726_297);
+    assert!(core::mem::size_of::<AiWorld>() <= 2_595_000);
     assert!(core::mem::size_of::<PolishWorld>() <= 131_072);
 }

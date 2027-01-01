@@ -597,7 +597,10 @@ fn nav_phase1_ring_overflow_guard_cmd_drop_unreachable_goal_and_flags() {
     assert_eq!(bad_flow, 0, "no written cell may have unreached/wall flow");
     arena.reset();
     nav_ov.step_tick(&mut scene, &mut aosoa_mut, &mut arena, 0, 1.0 / 60.0, false);
-    assert_eq!(nav_ov.stats()._reserved[0], nav_ov.solver.overflow_dropped);
+    assert_eq!(
+        nav_ov.stats().ring_overflow_dropped,
+        nav_ov.solver.overflow_dropped
+    );
     assert_ne!(
         nav_ov.info().flags & (1 << 8),
         0,

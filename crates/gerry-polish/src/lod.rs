@@ -63,6 +63,12 @@ impl BucketLodSpec {
         hysteresis_ratio: DEFAULT_HYSTERESIS_RATIO,
     };
 
+    /// Default specification delegating mesh world-radius lookup to hot AoSoA `SpatialBoundsChunk4`.
+    pub const INHERIT_BOUNDS: Self = Self {
+        bound_radius: 0.0,
+        ..Self::DEFAULT
+    };
+
     /// Creates a new specification with sensible defaults (`radius = 1.0`, `subpixel = 1.5 px`,
     /// `hysteresis = 0.20`).
     #[inline]
@@ -247,6 +253,35 @@ impl SseLodState {
             spec,
             dist_cam,
             instance_scale,
+            eff_height,
+            tan_half_fov_y,
+            lod_bias,
+            prev,
+        );
+        self.set_tier(entity_id, next);
+        let transitioned = prev != LOD_TIER_CULLED && next != LOD_TIER_CULLED && prev != next;
+        (next, transitioned)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_entity_sq(
+        &mut self,
+        frame_index: u32,
+        entity_id: usize,
+        spec: &BucketLodSpec,
+        dist_sq: f32,
+        hot_radius: f32,
+        eff_height: f32,
+        tan_half_fov_y: f32,
+        lod_bias: f32,
+    ) -> (u8, bool) {
+        let prev = self.get_tier(entity_id);
+        if !self.should_evaluate(frame_index, entity_id) {
+            return (prev, false);
+        }
+        let next = classify_entity_lod_sq(
+            spec,
+            dist_sq,
+            hot_radius,
             eff_height,
             tan_half_fov_y,
             lod_bias,
@@ -447,6 +482,193 @@ fn classify_by_projected_radius(r_px: f32, hyst_mult: f32, prev_tier: u8) -> u8 
                 LOD_TIER_0
             }
         }
+    }
+}
+
+/// Evaluates squared camera distance `dist_sq` against [`BucketLodSpec`] with **zero `.sqrt()`**,
+/// using `spec.bound_radius` when `> 0.0` or falling back to hot `SpatialBoundsChunk4` radius
+/// `hot_radius` otherwise.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_entity_lod_sq(
+    spec: &BucketLodSpec,
+    dist_sq: f32,
+    hot_radius: f32,
+    eff_height: f32,
+    tan_half_fov_y: f32,
+    lod_bias: f32,
+    prev_tier: u8,
+) -> u8 {
+    let world_radius = if spec.bound_radius.is_finite() && spec.bound_radius > 0.0 {
+        spec.bound_radius
+    } else if hot_radius.is_finite() && hot_radius > 0.0 {
+        hot_radius
+    } else {
+        0.0
+    };
+
+    let safe_dist_sq = if dist_sq.is_finite() && dist_sq > 0.0 {
+        dist_sq
+    } else {
+        0.0
+    };
+
+    if spec.max_distance > 0.0 && spec.max_distance.is_finite() {
+        let limit = spec.max_distance + world_radius;
+        if safe_dist_sq > limit * limit {
+            return LOD_TIER_CULLED;
+        }
+    }
+
+    let safe_height = if eff_height.is_finite() && eff_height > 1.0 {
+        eff_height
+    } else {
+        1.0
+    };
+    let safe_bias = if lod_bias.is_finite() && lod_bias > 1.0e-3 {
+        lod_bias
+    } else {
+        1.0
+    };
+    let safe_tan = if tan_half_fov_y.is_finite() && tan_half_fov_y > 1.0e-5 {
+        tan_half_fov_y
+    } else {
+        1.0e-5
+    };
+
+    let px_per_m = (safe_height * safe_bias) / (2.0 * safe_tan);
+
+    if world_radius > 0.0 && spec.subpixel_min_px.is_finite() && spec.subpixel_min_px > 0.0 {
+        let d_cut = (2.0 * world_radius * px_per_m) / spec.subpixel_min_px;
+        let lim = world_radius + d_cut;
+        if safe_dist_sq > lim * lim {
+            return LOD_TIER_CULLED;
+        }
+    }
+
+    let h = if spec.hysteresis_ratio.is_finite() {
+        spec.hysteresis_ratio.clamp(0.0, 0.90)
+    } else {
+        DEFAULT_HYSTERESIS_RATIO
+    };
+    let hyst_mult = 1.0 + h;
+
+    let simplify_scale = if spec.simplify_scale.is_finite() && spec.simplify_scale > 0.0 {
+        spec.simplify_scale
+    } else {
+        1.0
+    };
+    let err1 = if spec.lod_errors[1].is_finite() && spec.lod_errors[1] > 0.0 {
+        spec.lod_errors[1] * simplify_scale
+    } else {
+        0.0
+    };
+    let err2 = if spec.lod_errors[2].is_finite() && spec.lod_errors[2] > 0.0 {
+        (spec.lod_errors[2] * simplify_scale).max(err1)
+    } else {
+        0.0
+    };
+
+    if err1 > 0.0 || err2 > 0.0 {
+        let safe_px = px_per_m.max(1.0e-6);
+        let sq_for_err = |err: f32| -> f32 {
+            if err > 0.0 {
+                let d_lim = err * safe_px + world_radius;
+                d_lim * d_lim
+            } else {
+                f32::INFINITY
+            }
+        };
+        let s1 = sq_for_err(err1);
+        let s1_h = sq_for_err(err1 * hyst_mult);
+        let s2 = sq_for_err(err2);
+        let s2_h = sq_for_err(err2 * hyst_mult);
+        match prev_tier {
+            LOD_TIER_0 => {
+                if safe_dist_sq >= s2_h {
+                    LOD_TIER_2
+                } else if safe_dist_sq >= s1_h {
+                    LOD_TIER_1
+                } else {
+                    LOD_TIER_0
+                }
+            }
+            LOD_TIER_1 => {
+                if safe_dist_sq < s1 {
+                    LOD_TIER_0
+                } else if safe_dist_sq >= s2_h {
+                    LOD_TIER_2
+                } else {
+                    LOD_TIER_1
+                }
+            }
+            LOD_TIER_2 => {
+                if safe_dist_sq < s1 {
+                    LOD_TIER_0
+                } else if safe_dist_sq < s2 {
+                    LOD_TIER_1
+                } else {
+                    LOD_TIER_2
+                }
+            }
+            _ => {
+                if safe_dist_sq >= s2 {
+                    LOD_TIER_2
+                } else if safe_dist_sq >= s1 {
+                    LOD_TIER_1
+                } else {
+                    LOD_TIER_0
+                }
+            }
+        }
+    } else if world_radius > 0.0 {
+        let sq_for_r = |r_thresh: f32| -> f32 {
+            let d_lim = (world_radius * px_per_m) / r_thresh + world_radius;
+            d_lim * d_lim
+        };
+        let s1 = sq_for_r(FALLBACK_LOD1_R_PX);
+        let s1_h = sq_for_r(FALLBACK_LOD1_R_PX * hyst_mult);
+        let s2 = sq_for_r(FALLBACK_LOD2_R_PX);
+        let s2_h = sq_for_r(FALLBACK_LOD2_R_PX * hyst_mult);
+        match prev_tier {
+            LOD_TIER_0 => {
+                if safe_dist_sq > s2 {
+                    LOD_TIER_2
+                } else if safe_dist_sq > s1 {
+                    LOD_TIER_1
+                } else {
+                    LOD_TIER_0
+                }
+            }
+            LOD_TIER_1 => {
+                if safe_dist_sq <= s1_h {
+                    LOD_TIER_0
+                } else if safe_dist_sq > s2 {
+                    LOD_TIER_2
+                } else {
+                    LOD_TIER_1
+                }
+            }
+            LOD_TIER_2 => {
+                if safe_dist_sq <= s1_h {
+                    LOD_TIER_0
+                } else if safe_dist_sq <= s2_h {
+                    LOD_TIER_1
+                } else {
+                    LOD_TIER_2
+                }
+            }
+            _ => {
+                if safe_dist_sq > s2 {
+                    LOD_TIER_2
+                } else if safe_dist_sq > s1 {
+                    LOD_TIER_1
+                } else {
+                    LOD_TIER_0
+                }
+            }
+        }
+    } else {
+        LOD_TIER_0
     }
 }
 

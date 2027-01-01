@@ -220,16 +220,16 @@ mod tests {
     #[test]
     fn abi_contracts_expose_expected_versions_and_layouts() {
         use core::mem::{align_of, size_of};
-        assert_eq!(abi::GERRY_ABI_VERSION, 0x0003_0000);
+        assert_eq!(abi::GERRY_ABI_VERSION, 0x0004_0000);
         assert_eq!(abi::DSP_ABI_VERSION, 0x0003_0000);
         assert_eq!(abi::AI_ABI_VERSION, 0x0001_0000);
         assert_eq!(size_of::<abi::InputFrameState>(), 64);
         assert_eq!(align_of::<abi::InputFrameState>(), 64);
-        assert_eq!(size_of::<abi::RenderFrameHeader>(), 64);
+        assert_eq!(size_of::<abi::RenderFrameHeader>(), 128);
         assert_eq!(size_of::<abi::RenderInstanceRecord>(), 32);
         assert_eq!(size_of::<abi::AudioCommandPacket>(), 32);
-        assert_eq!(size_of::<abi::WorldConfig>(), 128);
-        assert_eq!(size_of::<abi::PhysicsQueryBuffer>(), 36_928);
+        assert_eq!(size_of::<abi::WorldConfig>(), 256);
+        assert_eq!(size_of::<abi::PhysicsQueryBuffer>(), 49_216);
         assert_eq!(size_of::<prelude::PolishSnapshot>(), 512);
         assert_eq!(align_of::<prelude::PolishSnapshot>(), 64);
         assert_eq!(size_of::<prelude::PolishCmdRingBuffer>(), 2_064);

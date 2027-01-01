@@ -282,6 +282,13 @@ fn run_codegen_abi(check_only: bool) -> Result<(), String> {
                 .join("abi.generated.ts"),
             codegen::generate_audio_host_abi_typescript(),
         ),
+        (
+            root.join("packages")
+                .join("cli")
+                .join("src")
+                .join("abi-constants.generated.mjs"),
+            codegen::generate_cli_abi_constants_mjs(),
+        ),
     ];
 
     if check_only {
@@ -338,6 +345,23 @@ fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
     let sim_memory_bytes = u64::from(sim_memory_pages) * 65_536;
     const SIM_TARGET_FEATURES: &str =
         "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals";
+    const SIM_REQUIRED_EXPORTS: &[&str] = &[
+        "sim_abi_version",
+        "sim_abi_layout_hash_lo",
+        "sim_abi_layout_hash_hi",
+        "sim_build_caps",
+        "sim_diagnostics_ptr",
+        "sim_init",
+        "sim_init_configured",
+        "sim_step_frame",
+        "sim_step_ticks",
+        "sim_feature_table_ptr",
+        "sim_feature_table_len",
+        "sim_config_ptr",
+        "sim_build_tables_ptr",
+        "polish_snapshot_ptr",
+        "polish_cmd_ring_ptr",
+    ];
     [
         WasmArtifactSpec {
             package: "gerry-sim",
@@ -350,7 +374,7 @@ fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
             memory_bytes: sim_memory_bytes,
             max_data_bytes: MAX_SIM_DATA_BYTES,
             max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
-            required_exports: &["sim_abi_version"],
+            required_exports: SIM_REQUIRED_EXPORTS,
             relaxed_simd: false,
             supports_deterministic: true,
             supports_slice: true,
@@ -366,7 +390,7 @@ fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
             memory_bytes: sim_memory_bytes,
             max_data_bytes: MAX_SIM_DATA_BYTES,
             max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
-            required_exports: &["sim_abi_version"],
+            required_exports: SIM_REQUIRED_EXPORTS,
             relaxed_simd: true,
             supports_deterministic: true,
             supports_slice: true,
@@ -382,7 +406,7 @@ fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
             memory_bytes: sim_memory_bytes,
             max_data_bytes: MAX_SIM_DATA_BYTES,
             max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
-            required_exports: &["sim_abi_version"],
+            required_exports: SIM_REQUIRED_EXPORTS,
             relaxed_simd: false,
             supports_deterministic: true,
             supports_slice: false,
@@ -398,7 +422,7 @@ fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
             memory_bytes: sim_memory_bytes,
             max_data_bytes: MAX_SIM_DATA_BYTES,
             max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
-            required_exports: &["sim_abi_version"],
+            required_exports: SIM_REQUIRED_EXPORTS,
             relaxed_simd: true,
             supports_deterministic: true,
             supports_slice: false,

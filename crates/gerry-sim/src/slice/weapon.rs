@@ -69,7 +69,7 @@ impl SliceWeapon {
         bullets: &mut SliceBullets,
         enemies: &mut SliceEnemies,
         mut ai: Option<&mut AiWorld>,
-        events: &mut GameEventBuffer,
+        mut events: Option<&mut GameEventBuffer>,
         door_vulnerable: bool,
         boss_vulnerable: bool,
         tick: u32,
@@ -97,7 +97,7 @@ impl SliceWeapon {
                 PULSE_RADIUS_M,
                 PULSE_DAMAGE,
                 ai.as_deref_mut(),
-                events,
+                events.as_deref_mut(),
                 tick,
             );
             if let Some(ai_w) = ai.as_deref_mut() {
