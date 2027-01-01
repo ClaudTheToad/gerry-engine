@@ -66,7 +66,12 @@ export async function loadSimWasmModule(
     return { sim, simdTier: options.simdTier };
   }
 
-  const baseUrl = (options.simWasmBaseUrl ?? 'wasm').replace(/\/+$/, '');
+  const rawBaseUrl = options.simWasmBaseUrl ?? 'wasm';
+  let baseUrlEnd = rawBaseUrl.length;
+  while (baseUrlEnd > 0 && rawBaseUrl.charCodeAt(baseUrlEnd - 1) === 47) {
+    baseUrlEnd--;
+  }
+  const baseUrl = baseUrlEnd === rawBaseUrl.length ? rawBaseUrl : rawBaseUrl.slice(0, baseUrlEnd);
   const prefix = options.dim === 2 ? 'gerry_sim_2d' : 'gerry_sim';
 
   if (options.simdTier === 'relaxed-simd') {
