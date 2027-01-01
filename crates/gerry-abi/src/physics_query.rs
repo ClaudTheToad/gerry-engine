@@ -35,7 +35,7 @@ pub const PQ_HIT_DYNAMIC: u32 = 1 << 2;
 pub const PQ_HIT_SENSOR: u32 = 1 << 3;
 pub const PQ_HIT_STARTED_INSIDE: u32 = 1 << 4;
 
-/// Exact 48-byte (`align(16)`) physics query request entry inside `PhysicsQueryBuffer`.
+/// Exact 64-byte (`align(16)`) physics query request entry inside `PhysicsQueryBuffer`.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct PhysicsQueryRequest {
@@ -53,22 +53,25 @@ pub struct PhysicsQueryRequest {
     pub max_toi: f32,
     /// Offset `16..28`: Query world-space origin or point `[x, y, z]`.
     pub origin: [f32; 3],
-    /// Offset `28..32`: Shape argument 0 (sphere/capsule radius or box half-extent `hx`).
-    pub arg0: f32,
-    /// Offset `32..44`: Normalized ray/cast direction or box extents `[hx, hy, hz]`.
-    pub dir_or_extents: [f32; 3],
-    /// Offset `44..48`: Shape argument 1 (capsule half-height or box half-extent `hy`).
-    pub arg1: f32,
+    /// Offset `28..32`: Opaque caller tag / reserved padding (`0`).
+    pub user_tag: u32,
+    /// Offset `32..44`: Normalized ray or cast direction `[dx, dy, dz]`.
+    pub dir: [f32; 3],
+    /// Offset `44..56`: Shape half-extents (`[hx, hy, hz]` for box; `[radius, half_height, 0]` for capsule/sphere).
+    pub shape_extents: [f32; 3],
+    /// Offset `56..64`: Normalized shape orientation quaternion encoded as `i16` SNORM (`[0, 0, 0, 0]` => identity).
+    pub quat_snorm16: [i16; 4],
 }
 
-const _: () = assert!(core::mem::size_of::<PhysicsQueryRequest>() == 48);
+const _: () = assert!(core::mem::size_of::<PhysicsQueryRequest>() == 64);
 const _: () = assert!(core::mem::align_of::<PhysicsQueryRequest>() == 16);
 const _: () = assert!(core::mem::offset_of!(PhysicsQueryRequest, origin) == 16);
-const _: () = assert!(core::mem::offset_of!(PhysicsQueryRequest, dir_or_extents) == 32);
-const _: () = assert!(core::mem::offset_of!(PhysicsQueryRequest, arg1) == 44);
+const _: () = assert!(core::mem::offset_of!(PhysicsQueryRequest, dir) == 32);
+const _: () = assert!(core::mem::offset_of!(PhysicsQueryRequest, shape_extents) == 44);
+const _: () = assert!(core::mem::offset_of!(PhysicsQueryRequest, quat_snorm16) == 56);
 
 impl PhysicsQueryRequest {
-    pub const SIZE: usize = 48;
+    pub const SIZE: usize = 64;
     pub const ALIGN: usize = 16;
 
     /// Strictly all-zero bit pattern so static request buffers reside in `.bss` (`SHT_NOBITS`).
@@ -82,9 +85,35 @@ impl PhysicsQueryRequest {
             exclude_entity: 0,
             max_toi: 0.0,
             origin: [0.0; 3],
-            arg0: 0.0,
-            dir_or_extents: [0.0; 3],
-            arg1: 0.0,
+            user_tag: 0,
+            dir: [0.0; 3],
+            shape_extents: [0.0; 3],
+            quat_snorm16: [0; 4],
+        }
+    }
+
+    /// Decodes `quat_snorm16` into a unit `[x, y, z, w]` quaternion, returning identity `[0, 0, 0, 1]` when zeroed.
+    #[inline]
+    pub fn decoded_quat(&self) -> [f32; 4] {
+        let [qx, qy, qz, qw] = self.quat_snorm16;
+        if qx == 0 && qy == 0 && qz == 0 && qw == 0 {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
+        const INV_SNORM16: f32 = 1.0 / 32767.0;
+        let x = (qx as f32) * INV_SNORM16;
+        let y = (qy as f32) * INV_SNORM16;
+        let z = (qz as f32) * INV_SNORM16;
+        let w = (qw as f32) * INV_SNORM16;
+        let len_sq = x * x + y * y + z * z + w * w;
+        if len_sq.is_finite() && len_sq > 1.0e-12 {
+            // Pure `#![no_std]` fast inverse sqrt + 3 Newton-Raphson refinements (`f32` accurate).
+            let mut inv = f32::from_bits(0x5f37_59df_u32.saturating_sub(len_sq.to_bits() >> 1));
+            inv = 0.5 * inv * (3.0 - len_sq * inv * inv);
+            inv = 0.5 * inv * (3.0 - len_sq * inv * inv);
+            inv = 0.5 * inv * (3.0 - len_sq * inv * inv);
+            [x * inv, y * inv, z * inv, w * inv]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
         }
     }
 }
@@ -96,7 +125,7 @@ impl Default for PhysicsQueryRequest {
     }
 }
 
-/// Exact 48-byte (`align(16)`) physics query hit record inside `PhysicsQueryBuffer`.
+/// Exact 64-byte (`align(16)`) physics query hit record inside `PhysicsQueryBuffer`.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct PhysicsQueryHit {
@@ -116,16 +145,25 @@ pub struct PhysicsQueryHit {
     pub normal: [f32; 3],
     /// Offset `44..48`: Source request slot index within `PhysicsQueryBuffer::requests`.
     pub req_index: u32,
+    /// Offset `48..52`: Hit trimesh triangle / feature index (`u32::MAX` when unavailable).
+    pub triangle_idx: u32,
+    /// Offset `52..56`: Hit collider packed `(membership << 16) | filter` bitmask.
+    pub collider_groups: u32,
+    /// Offset `56..60`: Hit collider/shape user flags (`0` when unset).
+    pub user_flags: u32,
+    /// Offset `60..64`: Reserved padding (must be `0`).
+    pub _reserved: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<PhysicsQueryHit>() == 48);
+const _: () = assert!(core::mem::size_of::<PhysicsQueryHit>() == 64);
 const _: () = assert!(core::mem::align_of::<PhysicsQueryHit>() == 16);
 const _: () = assert!(core::mem::offset_of!(PhysicsQueryHit, point) == 16);
 const _: () = assert!(core::mem::offset_of!(PhysicsQueryHit, normal) == 32);
 const _: () = assert!(core::mem::offset_of!(PhysicsQueryHit, req_index) == 44);
+const _: () = assert!(core::mem::offset_of!(PhysicsQueryHit, triangle_idx) == 48);
 
 impl PhysicsQueryHit {
-    pub const SIZE: usize = 48;
+    pub const SIZE: usize = 64;
     pub const ALIGN: usize = 16;
 
     /// Strictly all-zero bit pattern so static hit buffers reside in `.bss` (`SHT_NOBITS`).
@@ -140,6 +178,10 @@ impl PhysicsQueryHit {
             material_id: 0,
             normal: [0.0; 3],
             req_index: 0,
+            triangle_idx: 0,
+            collider_groups: 0,
+            user_flags: 0,
+            _reserved: 0,
         }
     }
 }
@@ -212,16 +254,16 @@ impl Default for PhysicsQueryHeader {
 pub struct PhysicsQueryBuffer {
     /// Bytes `0..64`: Query batch header.
     pub header: PhysicsQueryHeader,
-    /// Bytes `64..12352`: Up to `256` 48-byte query requests.
+    /// Bytes `64..16448`: Up to `256` 64-byte query requests.
     pub requests: [PhysicsQueryRequest; PHYSICS_QUERY_REQ_CAP],
-    /// Bytes `12352..36928`: Up to `512` 48-byte query hit records.
+    /// Bytes `16448..49216`: Up to `512` 64-byte query hit records.
     pub hits: [PhysicsQueryHit; PHYSICS_QUERY_HIT_CAP],
 }
 
-const _: () = assert!(core::mem::size_of::<PhysicsQueryBuffer>() == 36_928);
+const _: () = assert!(core::mem::size_of::<PhysicsQueryBuffer>() == 49_216);
 const _: () = assert!(core::mem::align_of::<PhysicsQueryBuffer>() == 64);
 const _: () = assert!(core::mem::offset_of!(PhysicsQueryBuffer, requests) == 64);
-const _: () = assert!(core::mem::offset_of!(PhysicsQueryBuffer, hits) == 12_352);
+const _: () = assert!(core::mem::offset_of!(PhysicsQueryBuffer, hits) == 16_448);
 const _: () = {
     const fn assert_pod<T: Pod>() {}
     assert_pod::<PhysicsQueryHeader>();
@@ -235,13 +277,14 @@ const _: () = {
     );
 };
 
-// SAFETY: `PhysicsQueryBuffer` is `#[repr(C, align(64))]`, `Copy`, densely packed `64 + 12288 +
-// 24576 = 36928 B` of `Pod + Zeroable` fields with zero implicit padding or interior mutability.
+// SAFETY: `PhysicsQueryBuffer` is `#[repr(C, align(64))]`, `Copy`, densely packed `64 + 16384 +
+// 32768 = 49216 B` of `Pod + Zeroable` fields with zero implicit padding or interior mutability.
 unsafe impl Zeroable for PhysicsQueryBuffer {}
+// SAFETY: Contiguous `Pod` header, request array, and hit array verified by compile-time sum check.
 unsafe impl Pod for PhysicsQueryBuffer {}
 
 impl PhysicsQueryBuffer {
-    pub const SIZE: usize = 36_928;
+    pub const SIZE: usize = 49_216;
     pub const ALIGN: usize = 64;
 
     /// Strictly all-zero bit pattern so static buffers reside in `.bss` (`SHT_NOBITS`).

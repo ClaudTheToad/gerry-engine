@@ -15,6 +15,8 @@ pub fn generate_ts() -> String {
     let off_ni_hlo = offset_of!(NavInfo, grid_hash_lo);
     let off_ni_hhi = offset_of!(NavInfo, grid_hash_hi);
     let off_ni_flags = offset_of!(NavInfo, flags);
+    let off_ni_tile_size = offset_of!(NavInfo, tile_size);
+    let off_ni_max_slots = offset_of!(NavInfo, max_slots);
 
     let stats_size = size_of::<NavStats>();
     let stats_align = align_of::<NavStats>();
@@ -25,9 +27,16 @@ pub fn generate_ts() -> String {
     let off_ns_cand = offset_of!(NavStats, hash_candidates);
     let off_ns_arena = offset_of!(NavStats, arena_peak_bytes);
     let off_ns_tick = offset_of!(NavStats, tick);
-    let off_ns_reserved = offset_of!(NavStats, _reserved);
-    let off_ns_ring_drop = off_ns_reserved + 4 * NAV_STATS_EXT_RING_OVERFLOW_DROPPED;
-    let off_ns_queue_drop = off_ns_reserved + 4 * NAV_STATS_EXT_CMD_QUEUE_DROPPED;
+    let off_ns_ring_drop = offset_of!(NavStats, ring_overflow_dropped);
+    let off_ns_queue_drop = offset_of!(NavStats, cmd_queue_dropped);
+    let off_ns_portal = offset_of!(NavStats, tiled_portal_solves);
+    let off_ns_tile_solves = offset_of!(NavStats, tiled_tile_solves);
+    let off_ns_cache_hits = offset_of!(NavStats, tiled_cache_hits);
+    let off_ns_dirty_tiles = offset_of!(NavStats, tiled_dirty_tiles);
+    let off_ns_active_goals = offset_of!(NavStats, tiled_active_goals);
+    let off_ns_islands = offset_of!(NavStats, island_count);
+    let off_ns_avoid_pairs = offset_of!(NavStats, avoidance_pairs_checked);
+    let off_ns_avoid_us = offset_of!(NavStats, last_avoid_us_q8);
 
     format!(
         r#"
@@ -92,6 +101,8 @@ export const NAV_INFO_BYTE_OFFSETS = {{
   gridHashLo: {off_ni_hlo},
   gridHashHi: {off_ni_hhi},
   flags: {off_ni_flags},
+  tileSize: {off_ni_tile_size},
+  maxSlots: {off_ni_max_slots},
 }} as const;
 
 export const NAV_STATS_BYTES = {stats_size} as const;
@@ -104,9 +115,19 @@ export const NAV_STATS_BYTE_OFFSETS = {{
   hashCandidates: {off_ns_cand},
   arenaPeakBytes: {off_ns_arena},
   tick: {off_ns_tick},
+  ringOverflowDropped: {off_ns_ring_drop},
+  cmdQueueDropped: {off_ns_queue_drop},
+  tiledPortalSolves: {off_ns_portal},
+  tiledTileSolves: {off_ns_tile_solves},
+  tiledCacheHits: {off_ns_cache_hits},
+  tiledDirtyTiles: {off_ns_dirty_tiles},
+  tiledActiveGoals: {off_ns_active_goals},
+  islandCount: {off_ns_islands},
+  avoidancePairsChecked: {off_ns_avoid_pairs},
+  lastAvoidUsQ8: {off_ns_avoid_us},
 }} as const;
 
-/** `NavStats._reserved` extension telemetry words (`NavTelemetryExt`). */
+/** Direct `NavStats` overflow telemetry offsets (alias of `NAV_STATS_BYTE_OFFSETS`). */
 export const NAV_STATS_EXT_BYTE_OFFSETS = {{
   ringOverflowDropped: {off_ns_ring_drop},
   cmdQueueDropped: {off_ns_queue_drop},

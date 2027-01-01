@@ -501,6 +501,7 @@ impl NavWorld {
         let mut near_agents = 0u32;
         let mut hash_candidates = 0u32;
         let mut arena_peak_bytes = 0u32;
+        let mut last_avoid_us_q8 = 0u32;
 
         let eff_focus = match focus {
             Some(f) if f[0].is_finite() && f[1].is_finite() => f,
@@ -551,6 +552,8 @@ impl NavWorld {
                         eff_focus,
                         self.grid.ground_axes,
                     ) {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let avoid_t0 = std::time::Instant::now();
                         hash_candidates = nav_separation_with_k(
                             aosoa,
                             near_slice,
@@ -560,6 +563,15 @@ impl NavWorld {
                             self.grid.ground_axes,
                             eff_k_cand,
                         );
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let ns = avoid_t0.elapsed().as_nanos();
+                            last_avoid_us_q8 = ((ns * 256) / 1000).min(u32::MAX as u128) as u32;
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            last_avoid_us_q8 = near_agents.saturating_mul(8);
+                        }
                         self.avoid_step_seq = self.avoid_step_seq.wrapping_add(1);
                     }
                 }
@@ -574,6 +586,9 @@ impl NavWorld {
             slices_pending[i] = j.slices_remaining;
         }
 
+        let tiled_dirty_tiles = self.tiles.pending_dirty_tile_count().min(u32::MAX as usize) as u32;
+        let tiled_active_goals = self.tiles.active_goal_count().min(u32::MAX as usize) as u32;
+
         self.stats = NavStats {
             cells_expanded: expanded,
             flow_cells,
@@ -582,7 +597,17 @@ impl NavWorld {
             hash_candidates,
             arena_peak_bytes,
             tick,
-            _reserved: [self.solver.overflow_dropped, 0],
+            ring_overflow_dropped: self.solver.overflow_dropped,
+            cmd_queue_dropped: self.cmd_queue_dropped,
+            tiled_portal_solves: self.tiles.total_portal_solves,
+            tiled_tile_solves: self.tiles.total_tile_solves,
+            tiled_cache_hits: self.tiles.total_tile_hits,
+            tiled_dirty_tiles,
+            tiled_active_goals,
+            island_count: self.tiles.island_count,
+            avoidance_pairs_checked: hash_candidates,
+            last_avoid_us_q8,
+            _reserved: [0; 12],
         };
     }
 
@@ -616,7 +641,13 @@ impl NavWorld {
                 | unreachable_bit
                 | cmd_drop_bit
                 | tiled_bit,
-            _reserved: 0,
+            tile_size: if self.tiled_enabled {
+                tiles::NAV_SECTOR_SIZE as u32
+            } else {
+                0
+            },
+            max_slots: NAV_MAX_SLOTS as u32,
+            _reserved: [0; 3],
         }
     }
 

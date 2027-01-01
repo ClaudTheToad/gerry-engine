@@ -37,8 +37,8 @@ use gerry_abi::{
 fn ai_world_footprint_within_2_6_mib_budget() {
     let sz = core::mem::size_of::<AiWorld>();
     assert!(
-        sz <= 2_726_297,
-        "AiWorld size {sz} bytes exceeds 2.6 MiB (2,726,297 B)!"
+        sz <= 2_595_000,
+        "AiWorld size {sz} bytes exceeds 2,595,000 B!"
     );
     assert!(sz <= AI_WORLD_MAX_BYTES);
     let ai = AiWorld::boxed_new();
@@ -174,7 +174,7 @@ fn command_application_and_bt_utility_lifecycle() {
             },
         },
     };
-    assert!(ai.apply_command(&cmd_cfg, None, &aosoa, &mut events, 0));
+    assert!(ai.apply_command(&cmd_cfg, None, &aosoa, Some(&mut events), 0));
     assert_eq!(ai.budget.quality_tier, AI_QUALITY_MOBILE);
 
     let cmd_word = GameCommand {
@@ -191,7 +191,7 @@ fn command_application_and_bt_utility_lifecycle() {
             },
         },
     };
-    assert!(ai.apply_command(&cmd_word, None, &aosoa, &mut events, 0));
+    assert!(ai.apply_command(&cmd_word, None, &aosoa, Some(&mut events), 0));
     assert_eq!(ai.budget.los_rays_per_tick, 96);
 
     let cmd_def = GameCommand {
@@ -208,7 +208,7 @@ fn command_application_and_bt_utility_lifecycle() {
             },
         },
     };
-    assert!(ai.apply_command(&cmd_def, None, &aosoa, &mut events, 0));
+    assert!(ai.apply_command(&cmd_def, None, &aosoa, Some(&mut events), 0));
     assert!((ai.archetypes.get(5).move_speed - 7.5).abs() < 1e-5);
 
     // Register BT agent and Utility targetable enemy
@@ -226,7 +226,7 @@ fn command_application_and_bt_utility_lifecycle() {
             },
         },
     };
-    assert!(ai.apply_command(&cmd_rel, None, &aosoa, &mut events, 0));
+    assert!(ai.apply_command(&cmd_rel, None, &aosoa, Some(&mut events), 0));
 
     let cmd_bt = GameCommand {
         opcode: GAME_OP_AI_AGENT_SET,
@@ -247,7 +247,7 @@ fn command_application_and_bt_utility_lifecycle() {
             },
         },
     };
-    assert!(ai.apply_command(&cmd_bt, None, &aosoa, &mut events, 0));
+    assert!(ai.apply_command(&cmd_bt, None, &aosoa, Some(&mut events), 0));
     assert_ne!(ai.hot.rich_slot[0], NO_RICH_SLOT);
 
     let cmd_ut = GameCommand {
@@ -269,7 +269,7 @@ fn command_application_and_bt_utility_lifecycle() {
             },
         },
     };
-    assert!(ai.apply_command(&cmd_ut, None, &aosoa, &mut events, 0));
+    assert!(ai.apply_command(&cmd_ut, None, &aosoa, Some(&mut events), 0));
 
     let cmd_dbg = GameCommand {
         opcode: GAME_OP_AI_SET_DEBUG_MASK,
@@ -285,7 +285,7 @@ fn command_application_and_bt_utility_lifecycle() {
             },
         },
     };
-    assert!(ai.apply_command(&cmd_dbg, None, &aosoa, &mut events, 0));
+    assert!(ai.apply_command(&cmd_dbg, None, &aosoa, Some(&mut events), 0));
     assert_eq!(
         ai.budget.debug_mask,
         (DEBUG_MASK_LOS | DEBUG_MASK_BRAIN_STATE) & DEBUG_MASK_ALL
@@ -300,7 +300,8 @@ fn command_application_and_bt_utility_lifecycle() {
             &mut aosoa,
             &mut arena,
             None,
-            &mut events,
+            Some(&mut events),
+            None,
             [0.0, 0.5, 0.0],
             1.0 / 60.0,
             tick,
@@ -308,10 +309,13 @@ fn command_application_and_bt_utility_lifecycle() {
         );
     }
     assert!(ai.hot.target_handle[0] == 1);
-    assert!(ai.debug_draw().header.count > 0);
+    let mut dbg_buf: Box<gerry_abi::DebugDrawBuffer> =
+        Box::new(gerry_abi::DebugDrawBuffer::zeroed());
+    ai.refresh_debug_draw(&mut dbg_buf, &aosoa, None, None, None, 20, 20, false, true);
+    assert!(dbg_buf.header.count > 0);
 
     // Damage kill check
-    ai.apply_damage(1, 0, 500.0, &aosoa, None, &mut events, 21);
+    ai.apply_damage(1, 0, 500.0, &aosoa, None, Some(&mut events), 21);
     assert_eq!(ai.hot.state[1], AI_STATE_DEAD);
 
     // Remove / LOD override check
@@ -329,7 +333,7 @@ fn command_application_and_bt_utility_lifecycle() {
             },
         },
     };
-    assert!(ai.apply_command(&cmd_lod, None, &aosoa, &mut events, 22));
+    assert!(ai.apply_command(&cmd_lod, None, &aosoa, Some(&mut events), 22));
     let cmd_rem = GameCommand {
         opcode: GAME_OP_AI_AGENT_REMOVE,
         flags: 0,
@@ -344,7 +348,7 @@ fn command_application_and_bt_utility_lifecycle() {
             },
         },
     };
-    assert!(ai.apply_command(&cmd_rem, None, &aosoa, &mut events, 23));
+    assert!(ai.apply_command(&cmd_rem, None, &aosoa, Some(&mut events), 23));
     assert_eq!(ai.hot.rich_slot[0], NO_RICH_SLOT);
     assert_eq!(ai.rich.used_count(), 0);
 }
@@ -419,7 +423,8 @@ fn crowd_fsm_noise_and_state_hash_consistency() {
         &mut aosoa,
         &mut arena,
         None,
-        &mut events,
+        Some(&mut events),
+        None,
         [0.0; 3],
         1.0 / 60.0,
         1,
@@ -534,7 +539,7 @@ fn bt_wait_tick_loop_exit_interrupts_and_three_trees_distinct() {
             },
         },
     };
-    assert!(ai.apply_command(&set_tgt_0, None, &aosoa, &mut events, 1));
+    assert!(ai.apply_command(&set_tgt_0, None, &aosoa, Some(&mut events), 1));
     {
         let r0 = ai.rich.get_mut(ai.hot.rich_slot[0]).unwrap();
         r0.mem_flags |= RICH_MEM_HAS_LOS;
@@ -547,7 +552,8 @@ fn bt_wait_tick_loop_exit_interrupts_and_three_trees_distinct() {
         &mut aosoa,
         &mut arena,
         None,
-        &mut events,
+        Some(&mut events),
+        None,
         [0.0; 3],
         1.0 / 60.0,
         1,
@@ -566,7 +572,8 @@ fn bt_wait_tick_loop_exit_interrupts_and_three_trees_distinct() {
             &mut aosoa,
             &mut arena,
             None,
-            &mut events,
+            Some(&mut events),
+            None,
             [0.0; 3],
             1.0 / 60.0,
             t,
@@ -608,7 +615,8 @@ fn bt_wait_tick_loop_exit_interrupts_and_three_trees_distinct() {
             &mut aosoa,
             &mut arena,
             None,
-            &mut events,
+            Some(&mut events),
+            None,
             [0.0; 3],
             1.0 / 60.0,
             t,
@@ -695,7 +703,7 @@ fn bt_wait_tick_loop_exit_interrupts_and_three_trees_distinct() {
             },
         },
     };
-    assert!(ai.apply_command(&tune_cmd, None, &aosoa, &mut events, 21));
+    assert!(ai.apply_command(&tune_cmd, None, &aosoa, Some(&mut events), 21));
     ai.hot.target_handle[2] = 9;
     {
         let r2 = ai.rich.get_mut(ai.hot.rich_slot[2]).unwrap();
@@ -709,7 +717,8 @@ fn bt_wait_tick_loop_exit_interrupts_and_three_trees_distinct() {
         &mut aosoa,
         &mut arena,
         None,
-        &mut events,
+        Some(&mut events),
+        None,
         [0.0; 3],
         1.0 / 60.0,
         21,
@@ -795,7 +804,7 @@ fn utility_personality_finish_him_tokens_and_tactical_retreat_ambush() {
                 },
             },
         };
-        assert!(ai.apply_command(&cmd, None, &aosoa, &mut events, 1));
+        assert!(ai.apply_command(&cmd, None, &aosoa, Some(&mut events), 1));
         ai.hot.target_handle[id as usize] = 10;
         let rs = ai.hot.rich_slot[id as usize];
         let rm = ai.rich.get_mut(rs).unwrap();
@@ -814,7 +823,8 @@ fn utility_personality_finish_him_tokens_and_tactical_retreat_ambush() {
         &mut aosoa,
         &mut arena,
         None,
-        &mut events,
+        Some(&mut events),
+        None,
         [0.0; 3],
         1.0 / 60.0,
         1,
@@ -849,7 +859,7 @@ fn utility_personality_finish_him_tokens_and_tactical_retreat_ambush() {
         },
     };
     ai.use_xy = use_xy;
-    assert!(ai.apply_command(&stamp, None, &aosoa, &mut events, 2));
+    assert!(ai.apply_command(&stamp, None, &aosoa, Some(&mut events), 2));
     ai.hot.hp[0] = ai.archetypes.get(2).max_hp * 0.12;
     for t in 2..=6 {
         ai.step_tick(
@@ -858,7 +868,8 @@ fn utility_personality_finish_him_tokens_and_tactical_retreat_ambush() {
             &mut aosoa,
             &mut arena,
             None,
-            &mut events,
+            Some(&mut events),
+            None,
             [0.0; 3],
             1.0 / 60.0,
             t,
@@ -938,7 +949,8 @@ fn crowd_fsm_investigate_dwell_timer_and_seeded_flee_jitter() {
         &mut aosoa,
         &mut arena,
         None,
-        &mut events,
+        Some(&mut events),
+        None,
         [0.0; 3],
         1.0 / 60.0,
         1,
@@ -952,7 +964,8 @@ fn crowd_fsm_investigate_dwell_timer_and_seeded_flee_jitter() {
             &mut aosoa,
             &mut arena,
             None,
-            &mut events,
+            Some(&mut events),
+            None,
             [0.0; 3],
             1.0 / 60.0,
             t,
@@ -970,7 +983,8 @@ fn crowd_fsm_investigate_dwell_timer_and_seeded_flee_jitter() {
             &mut aosoa,
             &mut arena,
             None,
-            &mut events,
+            Some(&mut events),
+            None,
             [0.0; 3],
             1.0 / 60.0,
             t,
@@ -1031,7 +1045,8 @@ fn crowd_fsm_investigate_dwell_timer_and_seeded_flee_jitter() {
         &mut aosoa,
         &mut arena,
         None,
-        &mut events,
+        Some(&mut events),
+        None,
         [0.0; 3],
         1.0 / 60.0,
         191,
@@ -1273,7 +1288,8 @@ fn orca_inv_c_t0_depenetration_and_door_astar_invalidation() {
         &mut aosoa,
         &mut arena,
         None,
-        &mut events,
+        Some(&mut events),
+        None,
         test_pos(0.0, 0.0, use_xy),
         1.0 / 60.0,
         1,
@@ -1325,7 +1341,8 @@ fn orca_inv_c_t0_depenetration_and_door_astar_invalidation() {
             &mut aosoa,
             &mut arena,
             None,
-            &mut events,
+            Some(&mut events),
+            None,
             [0.0; 3],
             1.0 / 60.0,
             t,
@@ -1421,7 +1438,8 @@ fn step_vision_before_noise_rejects_wall_occlusion_over_ray_budget() {
         &mut aosoa,
         &mut arena,
         None,
-        &mut events,
+        Some(&mut events),
+        None,
         [0.0; 3],
         1.0 / 60.0,
         1,

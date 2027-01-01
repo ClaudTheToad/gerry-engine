@@ -2,9 +2,9 @@
 // DO NOT EDIT BY HAND — ZERO BYTE DRIFT GUARANTEED BY RUST `core::mem::offset_of!`.
 // Standalone Audio-Host ABI Subset (zero dependency on engine-private input/render/sim ABIs).
 
-export const GERRY_ABI_VERSION_MAJOR = 3 as const;
+export const GERRY_ABI_VERSION_MAJOR = 4 as const;
 export const GERRY_ABI_VERSION_MINOR = 0 as const;
-export const GERRY_ABI_VERSION = 0x00030000 as const;
+export const GERRY_ABI_VERSION = 0x00040000 as const;
 
 // ============================================================================
 // 3. AUDIO BOUNDARY ABI (`AudioSpscRingBuffer`, `AudioTransferBatchBuffer`, `AudioCommandPacket`)

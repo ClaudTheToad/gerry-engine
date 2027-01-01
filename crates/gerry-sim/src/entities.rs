@@ -332,4 +332,25 @@ impl EntityRegistry {
         out[6] = quat[3];
         true
     }
+
+    /// Mixes active generational handles, body slots, tags, and flags into a deterministic hash.
+    pub fn hash_state(&self, mix: &mut impl FnMut(u32)) {
+        mix(self.live_count);
+        mix(self.body_cap);
+        for (w_idx, &w) in self.alive_words.iter().enumerate() {
+            let mut bits = w;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let idx = (w_idx << 6) | tz;
+                if idx < WORLD_MAX_ENTITIES {
+                    mix(idx as u32);
+                    mix(self.generations[idx] as u32);
+                    mix(self.body_pool_slot[idx] as u32);
+                    mix(self.tags[idx]);
+                    mix(self.flags[idx] as u32);
+                }
+            }
+        }
+    }
 }

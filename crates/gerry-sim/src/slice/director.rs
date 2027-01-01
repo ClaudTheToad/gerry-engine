@@ -6,7 +6,7 @@ use super::level::{
 };
 use crate::acoustics::AcousticScheduler;
 use crate::ai::AiWorld;
-use crate::anim::push_game_event;
+use crate::anim::push_game_event_opt;
 use crate::aosoa::AoSoAWorld;
 use crate::nav::NavWorld;
 use crate::physics::PhysicsBackend;
@@ -66,11 +66,11 @@ impl SliceDirector {
         }
     }
 
-    fn set_phase(&mut self, next: u32, events: &mut GameEventBuffer) {
+    fn set_phase(&mut self, next: u32, events: Option<&mut GameEventBuffer>) {
         if self.phase != next {
             let prev = self.phase;
             self.phase = next;
-            push_game_event(
+            push_game_event_opt(
                 events,
                 GameEvent {
                     kind: GAME_EVENT_SLICE_PHASE_CHANGE,
@@ -101,7 +101,7 @@ impl SliceDirector {
         acoustics: &mut AcousticScheduler,
         mut nav: Option<&mut NavWorld>,
         mut ai: Option<&mut AiWorld>,
-        events: &mut GameEventBuffer,
+        mut events: Option<&mut GameEventBuffer>,
     ) {
         self.tick = self.tick.wrapping_add(1);
 
@@ -110,8 +110,8 @@ impl SliceDirector {
         }
 
         if player_hp <= 0.0 || self.tick >= TICK_OVERRUN_LIMIT {
-            self.set_phase(SLICE_PHASE_LOSE, events);
-            push_game_event(
+            self.set_phase(SLICE_PHASE_LOSE, events.as_deref_mut());
+            push_game_event_opt(
                 events,
                 GameEvent {
                     kind: GAME_EVENT_SLICE_LOSE,
@@ -128,8 +128,8 @@ impl SliceDirector {
         }
 
         if !enemies.boss.alive {
-            self.set_phase(SLICE_PHASE_WIN, events);
-            push_game_event(
+            self.set_phase(SLICE_PHASE_WIN, events.as_deref_mut());
+            push_game_event_opt(
                 events,
                 GameEvent {
                     kind: GAME_EVENT_SLICE_WIN,
@@ -166,8 +166,8 @@ impl SliceDirector {
                     let scene_clone: &mut StaticScene = physics.static_scene_mut();
                     n.on_group_set(scene_clone);
                 }
-                push_game_event(
-                    events,
+                push_game_event_opt(
+                    events.as_deref_mut(),
                     GameEvent {
                         kind: GAME_EVENT_SLICE_DOOR_OPEN,
                         flags: 1,
@@ -193,7 +193,7 @@ impl SliceDirector {
                         aosoa,
                     );
                 }
-                self.set_phase(SLICE_PHASE_WAVE1_CURTAIN, events);
+                self.set_phase(SLICE_PHASE_WAVE1_CURTAIN, events.as_deref_mut());
                 return;
             }
         }
@@ -202,18 +202,18 @@ impl SliceDirector {
             SLICE_PHASE_TUTORIAL => {
                 let in_corridor = player_pos[0] >= -4.2 && player_pos[2] <= 24.0;
                 if enemies.dummies_alive() == 0 || in_corridor || self.tick >= TICK_CORRIDOR_MIN {
-                    self.set_phase(SLICE_PHASE_CORRIDOR, events);
+                    self.set_phase(SLICE_PHASE_CORRIDOR, events.as_deref_mut());
                 }
                 if self.breach_requested {
                     self.door_opening = true;
-                    self.set_phase(SLICE_PHASE_DOOR_BREACH, events);
+                    self.set_phase(SLICE_PHASE_DOOR_BREACH, events.as_deref_mut());
                 }
             }
             SLICE_PHASE_CORRIDOR => {
                 let near_door = player_pos[0] >= -2.5 && player_pos[2] <= 4.0;
                 if self.breach_requested || near_door || self.tick >= TICK_DOOR_FAILSAFE {
                     self.door_opening = true;
-                    self.set_phase(SLICE_PHASE_DOOR_BREACH, events);
+                    self.set_phase(SLICE_PHASE_DOOR_BREACH, events.as_deref_mut());
                 }
             }
             SLICE_PHASE_DOOR_BREACH => {
@@ -235,7 +235,7 @@ impl SliceDirector {
                             aosoa,
                         );
                     }
-                    self.set_phase(SLICE_PHASE_WAVE2_RUSH, events);
+                    self.set_phase(SLICE_PHASE_WAVE2_RUSH, events.as_deref_mut());
                 }
             }
             SLICE_PHASE_WAVE2_RUSH => {

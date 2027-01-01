@@ -32,9 +32,10 @@ pub use governor::{
     GovernorConfig, GovernorMode, TelemetryStats, TELEMETRY_WINDOW_FRAMES,
 };
 pub use lod::{
-    classify_entity_lod, effective_lod_bucket, pack_draw_sort_key, BucketLodSpec, CullPolicy,
-    SseLodState, DEFAULT_HYSTERESIS_RATIO, DEFAULT_SUBPIXEL_MIN_PX, LOD_PACKED_BYTES, LOD_TIER_0,
-    LOD_TIER_1, LOD_TIER_2, LOD_TIER_CULLED, MAX_BASE_BUCKETS, MAX_LOD_ENTITIES,
+    classify_entity_lod, classify_entity_lod_sq, effective_lod_bucket, pack_draw_sort_key,
+    BucketLodSpec, CullPolicy, SseLodState, DEFAULT_HYSTERESIS_RATIO, DEFAULT_SUBPIXEL_MIN_PX,
+    LOD_PACKED_BYTES, LOD_TIER_0, LOD_TIER_1, LOD_TIER_2, LOD_TIER_CULLED, MAX_BASE_BUCKETS,
+    MAX_LOD_ENTITIES,
 };
 pub use pool::{BatchedMeshGuard, DoubleBufferedArena, HandlePool, PolishHandle};
 pub use streaming::{
@@ -71,6 +72,7 @@ pub struct PolishSummary {
     pub subpixel_culled_count: u32,
     pub lod_transitions_frame: u32,
     pub pending_cmd_count: u32,
+    pub post_rebuild_miss_count: u32,
     pub bucket_lod_tier: [u8; MAX_BASE_BUCKETS],
 }
 
@@ -115,7 +117,7 @@ impl PolishWorld {
             boot_dag: BootWarmupDag::new(backend),
             compile_monitor: PipelineCompileMonitor::new(),
             lod_state: SseLodState::new(),
-            bucket_specs: [BucketLodSpec::DEFAULT; MAX_BASE_BUCKETS],
+            bucket_specs: [BucketLodSpec::INHERIT_BOUNDS; MAX_BASE_BUCKETS],
             cull_policy: CullPolicy::new(),
             residency: ResidencyPlanner2QSieve::new(vram_budget_bytes, is_mobile),
             telemetry: FrameTelemetryRing::new(target),
@@ -254,6 +256,56 @@ impl PolishWorld {
         tier
     }
 
+    /// Evaluates one visible entity using squared camera distance `dist_sq` (zero `.sqrt()`)
+    /// and hot AoSoA `SpatialBoundsChunk4` radius fallback when `BucketLodSpec::bound_radius == 0.0`.
+    pub fn classify_entity_sq(
+        &mut self,
+        entity_id: usize,
+        base_bucket: u8,
+        dist_sq: f32,
+        hot_bound_radius: f32,
+    ) -> u8 {
+        if !self.enabled || !self.cull_policy.per_entity_lod_enabled {
+            return LOD_TIER_0;
+        }
+        let spec = self
+            .bucket_specs
+            .get(base_bucket as usize)
+            .copied()
+            .unwrap_or(BucketLodSpec::INHERIT_BOUNDS);
+        let eff_height =
+            self.viewport_height_px * ((self.governor.render_scale_q8() as f32) / 256.0);
+        let lod_bias = self.governor.lod_bias_f32();
+
+        let (tier, transitioned) = self.lod_state.evaluate_entity_sq(
+            self.frame_index,
+            entity_id,
+            &spec,
+            dist_sq,
+            hot_bound_radius,
+            eff_height,
+            self.tan_half_fov_y,
+            lod_bias,
+        );
+
+        if tier == LOD_TIER_CULLED {
+            if self.cull_policy.subpixel_cull_enabled {
+                self.subpixel_culled_count = self.subpixel_culled_count.saturating_add(1);
+                return LOD_TIER_CULLED;
+            }
+            return LOD_TIER_2;
+        }
+
+        if transitioned {
+            self.lod_transitions_frame = self.lod_transitions_frame.saturating_add(1);
+        }
+        let eff_b = effective_lod_bucket(base_bucket, tier, MAX_BASE_BUCKETS);
+        if let Some(slot) = self.bucket_lod_tier.get_mut(eff_b as usize) {
+            *slot = tier;
+        }
+        tier
+    }
+
     /// Marks the loading curtain dropped so subsequent draw-time pipeline misses are flagged.
     #[inline]
     pub fn mark_curtain_dropped(&mut self) {
@@ -265,6 +317,21 @@ impl PolishWorld {
     pub fn record_frame_timing(&mut self, frame_us: u32, sim_us: u32, gpu_us: u32) -> bool {
         let count_hitch = self.compile_monitor.is_curtain_dropped();
         let stats = self.telemetry.record(frame_us, sim_us, gpu_us, count_hitch);
+        self.governor.step(&stats)
+    }
+
+    /// Records full frame timings (`frame_us`, `sim_us`, `encode_us`, `gpu_us`) and steps the governor.
+    pub fn record_frame_timing_detailed(
+        &mut self,
+        frame_us: u32,
+        sim_us: u32,
+        encode_us: u32,
+        gpu_us: u32,
+    ) -> bool {
+        let count_hitch = self.compile_monitor.is_curtain_dropped();
+        let stats =
+            self.telemetry
+                .record_detailed(frame_us, sim_us, encode_us, gpu_us, count_hitch);
         self.governor.step(&stats)
     }
 
@@ -292,6 +359,7 @@ impl PolishWorld {
             subpixel_culled_count: self.subpixel_culled_count,
             lod_transitions_frame: self.lod_transitions_frame,
             pending_cmd_count: self.residency.pending_cmd_count() as u32,
+            post_rebuild_miss_count: self.compile_monitor.post_curtain_draw_misses(),
             bucket_lod_tier: self.bucket_lod_tier,
         }
     }

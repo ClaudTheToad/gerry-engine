@@ -143,8 +143,14 @@ pub struct PolishSnapshot {
     pub lod_transitions_frame: u32,
     /// Offset `96..100`: Pending `PolishResidencyCmd` records in the residency command ring.
     pub pending_cmd_count: u32,
-    /// Offset `100..256`: Reserved tail words (`39 * 4 = 156 B`, must be `0`, zero implicit padding).
-    pub _reserved_tail: [u32; 39],
+    /// Offset `100..104`: P95 simulation tick duration in microseconds over rolling telemetry window.
+    pub sim_p95_us: u32,
+    /// Offset `104..108`: P95 CPU render-encode duration in microseconds over rolling telemetry window.
+    pub encode_p95_us: u32,
+    /// Offset `108..112`: Cumulative post-rebuild shader/PSO stall miss counter reported by warmup monitor.
+    pub post_rebuild_miss_count: u32,
+    /// Offset `112..256`: Reserved tail words (`36 * 4 = 144 B`, must be `0`, zero implicit padding).
+    pub _reserved_tail: [u32; 36],
     /// Offset `256..512`: Cache-aligned per-bucket active LOD tier (`0..=2` or `255` = inactive/culled).
     pub bucket_lod_tier: [u8; POLISH_MAX_BUCKET_SPECS],
 }
@@ -162,14 +168,17 @@ const _: () = assert!(core::mem::offset_of!(PolishSnapshot, governor_tier) == 70
 const _: () = assert!(core::mem::offset_of!(PolishSnapshot, bound_classification) == 71);
 const _: () = assert!(core::mem::offset_of!(PolishSnapshot, vram_used_kib) == 72);
 const _: () = assert!(core::mem::offset_of!(PolishSnapshot, pending_cmd_count) == 96);
-const _: () = assert!(core::mem::offset_of!(PolishSnapshot, _reserved_tail) == 100);
+const _: () = assert!(core::mem::offset_of!(PolishSnapshot, sim_p95_us) == 100);
+const _: () = assert!(core::mem::offset_of!(PolishSnapshot, encode_p95_us) == 104);
+const _: () = assert!(core::mem::offset_of!(PolishSnapshot, post_rebuild_miss_count) == 108);
+const _: () = assert!(core::mem::offset_of!(PolishSnapshot, _reserved_tail) == 112);
 const _: () = assert!(core::mem::offset_of!(PolishSnapshot, bucket_lod_tier) == 256);
 const _: () = assert!(
     16 * core::mem::size_of::<u32>()
         + 3 * core::mem::size_of::<u16>()
         + 2 * core::mem::size_of::<u8>()
-        + 7 * core::mem::size_of::<u32>()
-        + core::mem::size_of::<[u32; 39]>()
+        + 10 * core::mem::size_of::<u32>()
+        + core::mem::size_of::<[u32; 36]>()
         + core::mem::size_of::<[u8; POLISH_MAX_BUCKET_SPECS]>()
         == core::mem::size_of::<PolishSnapshot>()
 );
@@ -210,7 +219,10 @@ impl PolishSnapshot {
             subpixel_culled_count: 0,
             lod_transitions_frame: 0,
             pending_cmd_count: 0,
-            _reserved_tail: [0; 39],
+            sim_p95_us: 0,
+            encode_p95_us: 0,
+            post_rebuild_miss_count: 0,
+            _reserved_tail: [0; 36],
             bucket_lod_tier: [0; POLISH_MAX_BUCKET_SPECS],
         }
     }
@@ -247,7 +259,10 @@ impl PolishSnapshot {
             subpixel_culled_count: 0,
             lod_transitions_frame: 0,
             pending_cmd_count: 0,
-            _reserved_tail: [0; 39],
+            sim_p95_us: 0,
+            encode_p95_us: 0,
+            post_rebuild_miss_count: 0,
+            _reserved_tail: [0; 36],
             bucket_lod_tier: [0; POLISH_MAX_BUCKET_SPECS],
         }
     }

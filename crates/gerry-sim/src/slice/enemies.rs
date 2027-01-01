@@ -606,7 +606,7 @@ impl SliceEnemies {
         dmg: f32,
         boss_vulnerable: bool,
         mut ai: Option<&mut AiWorld>,
-        events: &mut GameEventBuffer,
+        mut events: Option<&mut GameEventBuffer>,
         tick: u32,
     ) -> u32 {
         #[derive(Copy, Clone)]
@@ -675,7 +675,15 @@ impl SliceEnemies {
                 let eid = HUSK_ENTITY_BASE + i as u32;
                 self.husks[i].hp -= dmg;
                 if let Some(ai_w) = ai.as_deref_mut() {
-                    ai_w.apply_damage(eid, SLICE_PLAYER_ENTITY_ID, dmg, aosoa, None, events, tick);
+                    ai_w.apply_damage(
+                        eid,
+                        SLICE_PLAYER_ENTITY_ID,
+                        dmg,
+                        aosoa,
+                        None,
+                        events.as_deref_mut(),
+                        tick,
+                    );
                 }
                 if self.husks[i].hp <= 0.0 {
                     self.husks[i].alive = false;
@@ -696,7 +704,15 @@ impl SliceEnemies {
                 let eid = TURRET_ENTITY_BASE + i as u32;
                 self.turrets[i].hp -= dmg;
                 if let Some(ai_w) = ai.as_deref_mut() {
-                    ai_w.apply_damage(eid, SLICE_PLAYER_ENTITY_ID, dmg, aosoa, None, events, tick);
+                    ai_w.apply_damage(
+                        eid,
+                        SLICE_PLAYER_ENTITY_ID,
+                        dmg,
+                        aosoa,
+                        None,
+                        events.as_deref_mut(),
+                        tick,
+                    );
                 }
                 if self.turrets[i].hp <= 0.0 {
                     self.turrets[i].alive = false;
@@ -751,7 +767,7 @@ impl SliceEnemies {
         radius: f32,
         dmg: f32,
         mut ai: Option<&mut AiWorld>,
-        events: &mut GameEventBuffer,
+        mut events: Option<&mut GameEventBuffer>,
         tick: u32,
     ) {
         let r2 = radius * radius;
@@ -766,7 +782,15 @@ impl SliceEnemies {
                 let eid = HUSK_ENTITY_BASE + i as u32;
                 h.hp -= dmg;
                 if let Some(ai_w) = ai.as_deref_mut() {
-                    ai_w.apply_damage(eid, SLICE_PLAYER_ENTITY_ID, dmg, aosoa, None, events, tick);
+                    ai_w.apply_damage(
+                        eid,
+                        SLICE_PLAYER_ENTITY_ID,
+                        dmg,
+                        aosoa,
+                        None,
+                        events.as_deref_mut(),
+                        tick,
+                    );
                 }
                 if h.hp <= 0.0 {
                     h.alive = false;

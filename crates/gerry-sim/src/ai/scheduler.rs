@@ -19,6 +19,7 @@ use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
 use crate::entities::EntityRegistry;
 use crate::nav::tiles::{NAV_MAX_PORTALS_PER_EDGE, NAV_MAX_SECTOR_EDGES, NAV_SECTOR_SIZE};
 use crate::nav::NavWorld;
+use crate::static_scene::StaticScene;
 use core::mem::MaybeUninit;
 use gerry_abi::{
     AiBudgetConfig, AiFlightRecord, AiStats, DebugDrawBuffer, DebugDrawPrimitive,
@@ -838,29 +839,91 @@ fn emit_acoustic_rays_debug(
     });
 }
 
+fn emit_physics_scene_debug(
+    buf: &mut DebugDrawBuffer,
+    aosoa: &AoSoAWorld,
+    scene: Option<&StaticScene>,
+    mask: u32,
+) {
+    if (mask & DEBUG_MASK_TARGETS) != 0 {
+        let mut emitted = 0usize;
+        let cat = cat_bit_index(DEBUG_MASK_TARGETS);
+        aosoa.mask_active.for_each_entity(|eid| {
+            if emitted >= 256 {
+                return;
+            }
+            let p = aosoa.entity_position(eid);
+            buf.push(DebugDrawPrimitive::sphere(cat, 0xFF44_AAFF, p, 0.5));
+            emitted += 1;
+        });
+    }
+    if (mask & DEBUG_MASK_LOS) != 0 {
+        if let Some(sc) = scene {
+            let cat = cat_bit_index(DEBUG_MASK_LOS);
+            for (idx, s) in sc.shapes().iter().enumerate().take(64) {
+                if !sc.is_shape_enabled(idx) {
+                    continue;
+                }
+                let mn = s.aabb_min;
+                let mx = s.aabb_max;
+                let c = 0xFFAA_6600;
+                let _ = buf.push(DebugDrawPrimitive::line(
+                    cat,
+                    c,
+                    [mn[0], mn[1], mn[2]],
+                    [mx[0], mn[1], mn[2]],
+                ));
+                let _ = buf.push(DebugDrawPrimitive::line(
+                    cat,
+                    c,
+                    [mx[0], mn[1], mn[2]],
+                    [mx[0], mn[1], mx[2]],
+                ));
+                let _ = buf.push(DebugDrawPrimitive::line(
+                    cat,
+                    c,
+                    [mx[0], mn[1], mx[2]],
+                    [mn[0], mn[1], mx[2]],
+                ));
+                let _ = buf.push(DebugDrawPrimitive::line(
+                    cat,
+                    c,
+                    [mn[0], mn[1], mx[2]],
+                    [mn[0], mn[1], mn[2]],
+                ));
+                let _ = buf.push(DebugDrawPrimitive::line(
+                    cat,
+                    c,
+                    [mn[0], mn[1], mn[2]],
+                    [mx[0], mx[1], mx[2]],
+                ));
+            }
+        }
+    }
+}
+
 /// Emits enabled `DEBUG_MASK_*` visualization primitives into [`DebugDrawBuffer`].
 #[allow(clippy::too_many_arguments)]
 pub fn emit_debug_draw(
     buf: &mut DebugDrawBuffer,
     aosoa: &AoSoAWorld,
     entities: Option<&EntityRegistry>,
-    hot: &HotAgentArrays,
-    rich: &RichAgentPool,
-    factions: &FactionRegistry,
-    budget: &AiBudgetConfig,
+    ai_state: Option<(&HotAgentArrays, &RichAgentPool, &FactionRegistry)>,
+    debug_mask: u32,
     agent_filter: u32,
     nav: Option<&NavWorld>,
     tactical: Option<&TacticalInfluenceMaps>,
     acoustics: Option<&AcousticScheduler>,
+    static_scene: Option<&StaticScene>,
     frame_epoch: u32,
     tick: u32,
     use_xy: bool,
 ) {
-    buf.begin_frame(budget.debug_mask, frame_epoch, tick);
-    if budget.debug_mask == 0 {
+    let mask = debug_mask & gerry_abi::DEBUG_MASK_ALL;
+    buf.begin_frame(mask, frame_epoch, tick);
+    if mask == 0 {
         return;
     }
-    let mask = budget.debug_mask;
     let filter_idx = if agent_filter == GAME_NONE_ENTITY {
         None
     } else {
@@ -883,6 +946,11 @@ pub fn emit_debug_draw(
             emit_acoustic_rays_debug(buf, ac, use_xy);
         }
     }
+
+    let Some((hot, rich, factions)) = ai_state else {
+        emit_physics_scene_debug(buf, aosoa, static_scene, mask);
+        return;
+    };
 
     // Targetables markers
     if (mask & DEBUG_MASK_TARGETS) != 0 {

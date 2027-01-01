@@ -17,8 +17,8 @@ use crate::hibitset::HiBitSet64;
 pub const WORLD_MAX_ENTITIES: usize = 51_200;
 /// Number of 4-wide `Chunk4` SIMD blocks (`51,200 / 4 = 12,800`).
 pub const WORLD_MAX_CHUNKS4: usize = WORLD_MAX_ENTITIES / 4;
-/// Number of distinct `(mesh_id, material_id)` render cohort buckets (`32`).
-pub const WORLD_COHORT_BUCKETS: usize = 32;
+/// Number of distinct `(mesh_id, material_id)` render cohort buckets (`64`).
+pub const WORLD_COHORT_BUCKETS: usize = 64;
 
 /// Sentinel radius (`-inf`) stored in inactive/tail `Chunk4` lanes so `-radius = +inf` and
 /// `dist >= -radius` evaluates to `false` across all finite frustum plane distances with zero branches.
@@ -240,7 +240,7 @@ pub struct AoSoAWorld {
     pub pose_epoch: [u16; WORLD_MAX_ENTITIES],
     /// Base unpadded sphere radius per entity slot (used when syncing awake Rapier bodies).
     pub base_radius: [f32; WORLD_MAX_ENTITIES],
-    /// Archetype `(mesh_id, material_id)` table indexed by `bucket_id` (`0..32`).
+    /// Archetype `(mesh_id, material_id)` table indexed by `bucket_id` (`0..64`).
     pub cohorts: [CohortArchetype; WORLD_COHORT_BUCKETS],
 
     // Hierarchical Component & Tier Bitsets

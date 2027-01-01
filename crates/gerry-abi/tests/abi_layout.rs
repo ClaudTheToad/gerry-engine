@@ -37,7 +37,7 @@ fn verify_input_frame_state_byte_exact_layout() {
 
 #[test]
 fn verify_render_abi_byte_exact_layout() {
-    assert_eq!(RENDER_FRAME_MAGIC, 0x3345_4E47);
+    assert_eq!(RENDER_FRAME_MAGIC, 0x3445_4E47);
     assert_eq!(RENDER_MAX_INSTANCES, 65_536);
     assert_eq!(RENDER_ENTITY_META_INDEX_MASK, 0x0000_FFFF);
     assert_eq!(RENDER_ENTITY_META_EPOCH_SHIFT, 16);
@@ -46,25 +46,40 @@ fn verify_render_abi_byte_exact_layout() {
     assert_eq!(pack_render_entity_meta(0x1234, 0xABCD), 0xABCD_1234);
     assert_eq!(pack_render_entity_meta(0xFFFF_0042, 7), 0x0007_0042);
 
-    assert_eq!(size_of::<RenderFrameHeader>(), 64);
+    assert_eq!(size_of::<RenderFrameHeader>(), 128);
     assert_eq!(align_of::<RenderFrameHeader>(), 64);
-    assert_eq!(offset_of!(RenderFrameHeader, magic_version), 0);
-    assert_eq!(offset_of!(RenderFrameHeader, wasm_memory_pages), 4);
-    assert_eq!(offset_of!(RenderFrameHeader, frame_index), 8);
-    assert_eq!(offset_of!(RenderFrameHeader, interp_alpha), 12);
-    assert_eq!(offset_of!(RenderFrameHeader, instance_buf_byte_offset), 16);
-    assert_eq!(offset_of!(RenderFrameHeader, visible_instance_count), 20);
-    assert_eq!(offset_of!(RenderFrameHeader, bucket_buf_byte_offset), 24);
-    assert_eq!(offset_of!(RenderFrameHeader, active_bucket_count), 28);
-    assert_eq!(offset_of!(RenderFrameHeader, camera_origin_and_far), 32);
-    assert_eq!(offset_of!(RenderFrameHeader, camera_rot_quat), 48);
+    assert_eq!(offset_of!(RenderFrameHeader, magic), 0);
+    assert_eq!(offset_of!(RenderFrameHeader, abi_version), 4);
+    assert_eq!(offset_of!(RenderFrameHeader, frame_epoch), 8);
+    assert_eq!(offset_of!(RenderFrameHeader, sim_tick), 12);
+    assert_eq!(offset_of!(RenderFrameHeader, visible_instance_count), 16);
+    assert_eq!(offset_of!(RenderFrameHeader, active_bucket_count), 20);
+    assert_eq!(offset_of!(RenderFrameHeader, total_entity_count), 24);
+    assert_eq!(offset_of!(RenderFrameHeader, frame_flags), 28);
+    assert_eq!(offset_of!(RenderFrameHeader, instance_byte_offset), 32);
+    assert_eq!(offset_of!(RenderFrameHeader, bucket_byte_offset), 36);
+    assert_eq!(offset_of!(RenderFrameHeader, entity_meta_byte_offset), 40);
+    assert_eq!(offset_of!(RenderFrameHeader, interp_alpha), 44);
+    assert_eq!(offset_of!(RenderFrameHeader, camera_origin_and_far), 48);
+    assert_eq!(offset_of!(RenderFrameHeader, camera_rot_quat), 64);
+    assert_eq!(offset_of!(RenderFrameHeader, state_hash_lo), 80);
+    assert_eq!(offset_of!(RenderFrameHeader, state_hash_hi), 84);
+    assert_eq!(offset_of!(RenderFrameHeader, camera_fov_y_rad), 88);
+    assert_eq!(offset_of!(RenderFrameHeader, camera_aspect), 92);
+    assert_eq!(offset_of!(RenderFrameHeader, camera_near), 96);
+    assert_eq!(offset_of!(RenderFrameHeader, subpixel_culled_count), 100);
+    assert_eq!(offset_of!(RenderFrameHeader, cull_duration_us_q8), 104);
+    assert_eq!(offset_of!(RenderFrameHeader, physics_awake_count), 108);
+    assert_eq!(offset_of!(RenderFrameHeader, _reserved), 112);
 
     assert_eq!(size_of::<RenderBucketDescriptor>(), 16);
     assert_eq!(align_of::<RenderBucketDescriptor>(), 16);
-    assert_eq!(offset_of!(RenderBucketDescriptor, mesh_id), 0);
-    assert_eq!(offset_of!(RenderBucketDescriptor, material_id), 4);
-    assert_eq!(offset_of!(RenderBucketDescriptor, first_instance), 8);
-    assert_eq!(offset_of!(RenderBucketDescriptor, instance_count), 12);
+    assert_eq!(offset_of!(RenderBucketDescriptor, bucket_id), 0);
+    assert_eq!(offset_of!(RenderBucketDescriptor, lod_tier), 2);
+    assert_eq!(offset_of!(RenderBucketDescriptor, flags), 3);
+    assert_eq!(offset_of!(RenderBucketDescriptor, first_instance), 4);
+    assert_eq!(offset_of!(RenderBucketDescriptor, instance_count), 8);
+    assert_eq!(offset_of!(RenderBucketDescriptor, mesh_and_material), 12);
 
     assert_eq!(size_of::<RenderInstanceRecord>(), 32);
     assert_eq!(align_of::<RenderInstanceRecord>(), 16);
@@ -358,15 +373,17 @@ fn verify_pod_zeroable_and_strict_bss_zeroed_constructors() {
     assert_eq!(unsafe { roundtrip.payload.voice.fade_samples_u16 }, 384);
 
     let init_hdr = RenderFrameHeader::initial();
-    assert_eq!(init_hdr.magic_version, RENDER_FRAME_MAGIC);
+    assert_eq!(init_hdr.magic, RENDER_FRAME_MAGIC);
+    assert_eq!(init_hdr.abi_version, GERRY_ABI_VERSION);
     assert_eq!(init_hdr.camera_rot_quat, [0.0, 0.0, 0.0, 1.0]);
 }
 
 #[test]
 fn verify_unified_v03_feature_table_and_game_abi_layouts() {
-    assert_eq!(GERRY_ABI_VERSION, 0x0003_0000);
-    assert_eq!(GERRY_ABI_VERSION_MAJOR, 3);
+    assert_eq!(GERRY_ABI_VERSION, 0x0004_0000);
+    assert_eq!(GERRY_ABI_VERSION_MAJOR, 4);
     assert_eq!(GERRY_ABI_VERSION_MINOR, 0);
+    assert_ne!(GERRY_ABI_LAYOUT_HASH, 0);
     assert_eq!(FEATURE_GAME, 1);
     assert_eq!(FEATURE_COLLISION, 2);
     assert_eq!(FEATURE_ANIM, 3);
@@ -378,14 +395,40 @@ fn verify_unified_v03_feature_table_and_game_abi_layouts() {
     assert_eq!(FEATURE_PHYSICS_QUERY, 9);
     assert_eq!(FEATURE_HIERARCHY, 10);
     assert_eq!(FEATURE_RENDER_ENTITY_META, 11);
+    assert_eq!(FEATURE_POLISH, 12);
+    assert_eq!(FEATURE_DIAGNOSTICS, 13);
+    assert_eq!(FEATURE_AI_FLIGHT, 14);
+    assert_eq!(FEATURE_POLISH_CMD_RING, 15);
     assert_eq!(RENDER_META_ABI_VERSION, 0x0001_0000);
+    assert_eq!(SIM_FEATURE_TABLE_MAX_ENTRIES, 32);
 
-    assert_eq!(size_of::<SimFeatureTableEntry>(), 16);
+    assert_eq!(size_of::<SimFeatureTableEntry>(), 32);
     assert_eq!(align_of::<SimFeatureTableEntry>(), 16);
     assert_eq!(offset_of!(SimFeatureTableEntry, feature_id), 0);
     assert_eq!(offset_of!(SimFeatureTableEntry, version), 4);
     assert_eq!(offset_of!(SimFeatureTableEntry, ptr), 8);
     assert_eq!(offset_of!(SimFeatureTableEntry, len), 12);
+    assert_eq!(offset_of!(SimFeatureTableEntry, flags), 16);
+    assert_eq!(offset_of!(SimFeatureTableEntry, stride), 20);
+    assert_eq!(offset_of!(SimFeatureTableEntry, capacity), 24);
+    assert_eq!(offset_of!(SimFeatureTableEntry, _reserved), 28);
+
+    assert_eq!(size_of::<HierarchyInfo>(), 64);
+    assert_eq!(align_of::<HierarchyInfo>(), 64);
+    assert_eq!(offset_of!(HierarchyInfo, magic), 0);
+    assert_eq!(offset_of!(HierarchyInfo, last_propagate_us_q8), 32);
+    assert_eq!(offset_of!(HierarchyInfo, _reserved), 36);
+
+    assert_eq!(size_of::<SimDiagnostics>(), 64);
+    assert_eq!(align_of::<SimDiagnostics>(), 64);
+    assert_eq!(offset_of!(SimDiagnostics, magic), 0);
+    assert_eq!(offset_of!(SimDiagnostics, abi_version), 4);
+    assert_eq!(offset_of!(SimDiagnostics, last_status_code), 8);
+    assert_eq!(offset_of!(SimDiagnostics, oom_subsystem_mask), 12);
+    assert_eq!(offset_of!(SimDiagnostics, build_caps), 32);
+    assert_eq!(offset_of!(SimDiagnostics, layout_hash_lo), 36);
+    assert_eq!(offset_of!(SimDiagnostics, layout_hash_hi), 40);
+    assert_eq!(offset_of!(SimDiagnostics, _reserved), 44);
 
     // GameCommand (32B / 32) and all 6 union arms (24B @ 8..32)
     assert_eq!(size_of::<GameCommand>(), 32);
@@ -525,28 +568,57 @@ fn verify_unified_v03_feature_table_and_game_abi_layouts() {
     assert_eq!(offset_of!(GameEventBuffer, header), 0);
     assert_eq!(offset_of!(GameEventBuffer, slots), 64);
 
-    // WorldConfig (128B / 64), DynamicShapeSpec (32B / 16), CohortArchetype (16B / 16),
-    // WorldBuildTables (1,536B / 64), GameUiStateBuffer (256B / 64)
-    assert_eq!(size_of::<WorldConfig>(), 128);
+    // WorldConfig (256B / 64), DynamicShapeSpec (32B / 16), CohortArchetype (32B / 16),
+    // WorldBuildTables (4,096B / 64), GameUiStateBuffer (256B / 64)
+    assert_eq!(size_of::<WorldConfig>(), 256);
     assert_eq!(align_of::<WorldConfig>(), 64);
-    assert_eq!(offset_of!(WorldConfig, abi_version), 0);
-    assert_eq!(offset_of!(WorldConfig, mode), 4);
-    assert_eq!(offset_of!(WorldConfig, flags), 8);
-    assert_eq!(offset_of!(WorldConfig, body_capacity), 12);
-    assert_eq!(offset_of!(WorldConfig, light_capacity), 16);
-    assert_eq!(offset_of!(WorldConfig, gravity), 20);
-    assert_eq!(offset_of!(WorldConfig, dynamic_shape_count), 32);
-    assert_eq!(offset_of!(WorldConfig, cohort_count), 36);
-    assert_eq!(offset_of!(WorldConfig, seed), 40);
-    assert_eq!(offset_of!(WorldConfig, difficulty), 44);
-    assert_eq!(offset_of!(WorldConfig, camera_pos), 48);
-    assert_eq!(offset_of!(WorldConfig, anim_cohort_first), 60);
-    assert_eq!(offset_of!(WorldConfig, camera_quat), 64);
-    assert_eq!(offset_of!(WorldConfig, scene_hash_lo), 80);
-    assert_eq!(offset_of!(WorldConfig, scene_hash_hi), 84);
-    assert_eq!(offset_of!(WorldConfig, anim_cohort_count), 88);
-    assert_eq!(offset_of!(WorldConfig, anim_chunk_base), 92);
-    assert_eq!(offset_of!(WorldConfig, _reserved), 96);
+    assert_eq!(offset_of!(WorldConfig, magic), 0);
+    assert_eq!(offset_of!(WorldConfig, abi_version), 4);
+    assert_eq!(offset_of!(WorldConfig, struct_bytes), 8);
+    assert_eq!(offset_of!(WorldConfig, layout_hash_lo), 12);
+    assert_eq!(offset_of!(WorldConfig, layout_hash_hi), 16);
+    assert_eq!(offset_of!(WorldConfig, mode), 20);
+    assert_eq!(offset_of!(WorldConfig, flags), 24);
+    assert_eq!(offset_of!(WorldConfig, body_capacity), 28);
+    assert_eq!(offset_of!(WorldConfig, light_capacity), 32);
+    assert_eq!(offset_of!(WorldConfig, static_box_count), 36);
+    assert_eq!(offset_of!(WorldConfig, dynamic_shape_count), 40);
+    assert_eq!(offset_of!(WorldConfig, cohort_count), 44);
+    assert_eq!(offset_of!(WorldConfig, seed), 48);
+    assert_eq!(offset_of!(WorldConfig, fixed_tick_hz), 52);
+    assert_eq!(offset_of!(WorldConfig, max_substeps), 54);
+    assert_eq!(offset_of!(WorldConfig, solver_iterations), 56);
+    assert_eq!(offset_of!(WorldConfig, heap_reserve_mib), 58);
+    assert_eq!(offset_of!(WorldConfig, debug_draw_mask), 60);
+    assert_eq!(offset_of!(WorldConfig, gravity), 64);
+    assert_eq!(offset_of!(WorldConfig, camera_fov_y_rad), 76);
+    assert_eq!(offset_of!(WorldConfig, camera_pos), 80);
+    assert_eq!(offset_of!(WorldConfig, camera_aspect), 92);
+    assert_eq!(offset_of!(WorldConfig, camera_quat), 96);
+    assert_eq!(offset_of!(WorldConfig, camera_near), 112);
+    assert_eq!(offset_of!(WorldConfig, camera_far), 116);
+    assert_eq!(offset_of!(WorldConfig, camera_frustum_pad), 120);
+    assert_eq!(offset_of!(WorldConfig, world_bounds_half_extent), 124);
+    assert_eq!(offset_of!(WorldConfig, ai_budget), 128);
+    assert_eq!(offset_of!(WorldConfig, polish_vram_budget_kib), 192);
+    assert_eq!(offset_of!(WorldConfig, polish_target_frame_us), 196);
+    assert_eq!(offset_of!(WorldConfig, polish_max_in_flight), 200);
+    assert_eq!(offset_of!(WorldConfig, polish_governor_mode), 202);
+    assert_eq!(offset_of!(WorldConfig, polish_flags), 203);
+    assert_eq!(offset_of!(WorldConfig, nav_cell_size_q8), 204);
+    assert_eq!(offset_of!(WorldConfig, nav_max_goals), 206);
+    assert_eq!(offset_of!(WorldConfig, nav_flags), 207);
+    assert_eq!(offset_of!(WorldConfig, nav_grid_w), 208);
+    assert_eq!(offset_of!(WorldConfig, nav_grid_h), 210);
+    assert_eq!(offset_of!(WorldConfig, nav_origin_x), 212);
+    assert_eq!(offset_of!(WorldConfig, nav_origin_z), 216);
+    assert_eq!(offset_of!(WorldConfig, difficulty), 220);
+    assert_eq!(offset_of!(WorldConfig, anim_cohort_first), 224);
+    assert_eq!(offset_of!(WorldConfig, anim_cohort_count), 228);
+    assert_eq!(offset_of!(WorldConfig, anim_chunk_base), 232);
+    assert_eq!(offset_of!(WorldConfig, scene_hash_lo), 236);
+    assert_eq!(offset_of!(WorldConfig, scene_hash_hi), 240);
+    assert_eq!(offset_of!(WorldConfig, _reserved), 244);
 
     assert_eq!(size_of::<DynamicShapeSpec>(), 32);
     assert_eq!(align_of::<DynamicShapeSpec>(), 16);
@@ -560,17 +632,20 @@ fn verify_unified_v03_feature_table_and_game_abi_layouts() {
     assert_eq!(offset_of!(DynamicShapeSpec, restitution), 24);
     assert_eq!(offset_of!(DynamicShapeSpec, collision_groups_u32), 28);
 
-    assert_eq!(size_of::<CohortArchetype>(), 16);
+    assert_eq!(size_of::<CohortArchetype>(), 32);
     assert_eq!(align_of::<CohortArchetype>(), 16);
     assert_eq!(offset_of!(CohortArchetype, mesh_id), 0);
     assert_eq!(offset_of!(CohortArchetype, material_id), 4);
     assert_eq!(offset_of!(CohortArchetype, flags), 8);
-    assert_eq!(offset_of!(CohortArchetype, _reserved), 12);
+    assert_eq!(offset_of!(CohortArchetype, ai_word), 12);
+    assert_eq!(offset_of!(CohortArchetype, bound_radius), 16);
+    assert_eq!(offset_of!(CohortArchetype, lod_policy), 20);
+    assert_eq!(offset_of!(CohortArchetype, _reserved), 24);
 
-    assert_eq!(size_of::<WorldBuildTables>(), 1536);
+    assert_eq!(size_of::<WorldBuildTables>(), 4096);
     assert_eq!(align_of::<WorldBuildTables>(), 64);
     assert_eq!(offset_of!(WorldBuildTables, shapes), 0);
-    assert_eq!(offset_of!(WorldBuildTables, cohorts), 1024);
+    assert_eq!(offset_of!(WorldBuildTables, cohorts), 2048);
 
     assert_eq!(size_of::<GameUiStateBuffer>(), 256);
     assert_eq!(align_of::<GameUiStateBuffer>(), 64);
@@ -747,15 +822,15 @@ fn verify_unified_v02_collision_anim_nav_and_slice_abi_layouts() {
     assert_eq!(offset_of!(RenderHeroTable, _pad), 12);
     assert_eq!(offset_of!(RenderHeroTable, heroes), 64);
 
-    // NavInfo (48B / 16) & NavStats (48B / 16)
+    // NavInfo (64B / 64) & NavStats (128B / 64)
     assert_eq!(NAV_MAX_CELLS, 65_536);
     assert_eq!(NAV_MAX_SLOTS, 4);
     assert_eq!(NAV_AT_GOAL, 8);
     assert_eq!(NAV_UNREACHED, 254);
     assert_eq!(NAV_WALL, 255);
 
-    assert_eq!(size_of::<NavInfo>(), 48);
-    assert_eq!(align_of::<NavInfo>(), 16);
+    assert_eq!(size_of::<NavInfo>(), 64);
+    assert_eq!(align_of::<NavInfo>(), 64);
     assert_eq!(offset_of!(NavInfo, magic), 0);
     assert_eq!(offset_of!(NavInfo, version), 4);
     assert_eq!(offset_of!(NavInfo, origin_x), 8);
@@ -767,10 +842,12 @@ fn verify_unified_v02_collision_anim_nav_and_slice_abi_layouts() {
     assert_eq!(offset_of!(NavInfo, grid_hash_lo), 32);
     assert_eq!(offset_of!(NavInfo, grid_hash_hi), 36);
     assert_eq!(offset_of!(NavInfo, flags), 40);
-    assert_eq!(offset_of!(NavInfo, _reserved), 44);
+    assert_eq!(offset_of!(NavInfo, tile_size), 44);
+    assert_eq!(offset_of!(NavInfo, max_slots), 48);
+    assert_eq!(offset_of!(NavInfo, _reserved), 52);
 
-    assert_eq!(size_of::<NavStats>(), 48);
-    assert_eq!(align_of::<NavStats>(), 16);
+    assert_eq!(size_of::<NavStats>(), 128);
+    assert_eq!(align_of::<NavStats>(), 64);
     assert_eq!(offset_of!(NavStats, cells_expanded), 0);
     assert_eq!(offset_of!(NavStats, flow_cells), 4);
     assert_eq!(offset_of!(NavStats, slices_pending), 8);
@@ -778,7 +855,17 @@ fn verify_unified_v02_collision_anim_nav_and_slice_abi_layouts() {
     assert_eq!(offset_of!(NavStats, hash_candidates), 28);
     assert_eq!(offset_of!(NavStats, arena_peak_bytes), 32);
     assert_eq!(offset_of!(NavStats, tick), 36);
-    assert_eq!(offset_of!(NavStats, _reserved), 40);
+    assert_eq!(offset_of!(NavStats, ring_overflow_dropped), 40);
+    assert_eq!(offset_of!(NavStats, cmd_queue_dropped), 44);
+    assert_eq!(offset_of!(NavStats, tiled_portal_solves), 48);
+    assert_eq!(offset_of!(NavStats, tiled_tile_solves), 52);
+    assert_eq!(offset_of!(NavStats, tiled_cache_hits), 56);
+    assert_eq!(offset_of!(NavStats, tiled_dirty_tiles), 60);
+    assert_eq!(offset_of!(NavStats, tiled_active_goals), 64);
+    assert_eq!(offset_of!(NavStats, island_count), 68);
+    assert_eq!(offset_of!(NavStats, avoidance_pairs_checked), 72);
+    assert_eq!(offset_of!(NavStats, last_avoid_us_q8), 76);
+    assert_eq!(offset_of!(NavStats, _reserved), 80);
 
     // SliceStateHeader (64B / 64)
     assert_eq!(SLICE_STATE_MAGIC, 0x4543_4C53);
@@ -891,7 +978,7 @@ fn verify_ai_command_event_ranges_world_config_overrides_and_cohort_ai_word() {
     assert_eq!(WORLD_FLAG_AI_ENABLED, 1 << 6);
     assert_eq!(WORLD_FLAG_NAV_ENABLED, 1 << 5);
 
-    // WorldConfig keeps 128 B and `_reserved: [u32; 8]`; override words map to bytes 96..128.
+    // WorldConfig v4 (256 B) embeds `ai_budget: AiBudgetConfig` at 128..192 and `debug_draw_mask` at 60..64.
     let mut cfg = WorldConfig::zeroed();
     assert_eq!(cfg.ai_quality_tier(), AI_QUALITY_AUTO);
     cfg.set_ai_quality_tier(AI_QUALITY_MOBILE);
@@ -904,30 +991,33 @@ fn verify_ai_command_event_ranges_world_config_overrides_and_cohort_ai_word() {
     cfg.set_ai_debug_mask(DEBUG_MASK_LOS | DEBUG_MASK_TARGETS);
     let bytes = bytemuck::bytes_of(&cfg);
     let word_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-    assert_eq!(word_at(96 + 4 * WORLD_CONFIG_RESERVED_AI_QUALITY_TIER), 1);
+    assert_eq!(word_at(128 + offset_of!(AiBudgetConfig, quality_tier)), 1);
     assert_eq!(
-        word_at(96 + 4 * WORLD_CONFIG_RESERVED_AI_THINK_PER_TICK),
+        word_at(128 + offset_of!(AiBudgetConfig, ai_think_per_tick)),
         300
     );
     assert_eq!(
-        word_at(96 + 4 * WORLD_CONFIG_RESERVED_LOS_RAYS_PER_TICK),
+        word_at(128 + offset_of!(AiBudgetConfig, los_rays_per_tick)),
         64
     );
     assert_eq!(
-        word_at(96 + 4 * WORLD_CONFIG_RESERVED_NAV_SLICE_CELLS),
+        word_at(128 + offset_of!(AiBudgetConfig, nav_slice_cells)),
         1024
     );
     assert_eq!(
-        word_at(96 + 4 * WORLD_CONFIG_RESERVED_ASTAR_EXPANSIONS_PER_TICK),
+        word_at(128 + offset_of!(AiBudgetConfig, astar_expansions_per_tick)),
         2048
     );
-    assert_eq!(word_at(96 + 4 * WORLD_CONFIG_RESERVED_AVOID_MAX_NEAR), 9999);
     assert_eq!(
-        word_at(96 + 4 * WORLD_CONFIG_RESERVED_AI_MAX_AGENTS),
+        word_at(128 + offset_of!(AiBudgetConfig, avoid_max_near)),
+        9999
+    );
+    assert_eq!(
+        word_at(128 + offset_of!(AiBudgetConfig, max_agents)),
         1_000_000
     );
     assert_eq!(
-        word_at(96 + 4 * WORLD_CONFIG_RESERVED_AI_DEBUG_MASK),
+        word_at(offset_of!(WorldConfig, debug_draw_mask)),
         DEBUG_MASK_LOS | DEBUG_MASK_TARGETS
     );
 
@@ -942,13 +1032,14 @@ fn verify_ai_command_event_ranges_world_config_overrides_and_cohort_ai_word() {
     assert_eq!(eff.avoid_k_cand, AiBudgetConfig::mobile().avoid_k_cand);
     assert_eq!(eff.debug_mask, DEBUG_MASK_LOS | DEBUG_MASK_TARGETS);
     cfg.clear_ai_budget_overrides();
-    assert_eq!(cfg._reserved, [0; 8]);
+    assert_eq!(cfg._reserved, [0; 3]);
+    assert_eq!(cfg.ai_budget, AiBudgetConfig::zeroed());
     assert_eq!(
         AiBudgetConfig::from_world_config(&cfg),
         AiBudgetConfig::balanced()
     );
 
-    // CohortArchetype keeps 16 B; AI binding word lives in `_reserved` (@12).
+    // CohortArchetype v4 is 32 B; AI binding word lives in `ai_word` (@12).
     let mut ca = CohortArchetype::zeroed();
     assert!(!ca.ai_enabled());
     let w = pack_cohort_ai_word(
@@ -1270,7 +1361,7 @@ fn verify_nav_info_flags_and_stats_extension_words() {
     assert_ne!(info.flags & NAV_INFO_FLAG_RING_OVERFLOW, 0);
     assert_ne!(info.flags & NAV_INFO_FLAG_TILED_CACHE, 0);
     assert_eq!(info.flags & NAV_INFO_FLAG_QUEUE_DROPPED, 0);
-    assert_eq!(size_of::<NavInfo>(), 48);
+    assert_eq!(size_of::<NavInfo>(), 64);
 
     let mut stats = NavStats::zeroed();
     stats.set_ring_overflow_dropped(12);
@@ -1280,7 +1371,7 @@ fn verify_nav_info_flags_and_stats_extension_words() {
     let raw = bytemuck::bytes_of(&stats);
     assert_eq!(u32::from_le_bytes(raw[40..44].try_into().unwrap()), 12);
     assert_eq!(u32::from_le_bytes(raw[44..48].try_into().unwrap()), 3);
-    assert_eq!(size_of::<NavStats>(), 48);
+    assert_eq!(size_of::<NavStats>(), 128);
 }
 
 #[test]
@@ -1322,8 +1413,8 @@ fn verify_v03_physics_query_and_game_extensions() {
         [1, 2, 4, 8, 16]
     );
 
-    // PhysicsQueryRequest (48B / 16)
-    assert_eq!(size_of::<PhysicsQueryRequest>(), 48);
+    // PhysicsQueryRequest (64B / 16)
+    assert_eq!(size_of::<PhysicsQueryRequest>(), 64);
     assert_eq!(align_of::<PhysicsQueryRequest>(), 16);
     assert_eq!(offset_of!(PhysicsQueryRequest, kind), 0);
     assert_eq!(offset_of!(PhysicsQueryRequest, flags), 1);
@@ -1332,12 +1423,17 @@ fn verify_v03_physics_query_and_game_extensions() {
     assert_eq!(offset_of!(PhysicsQueryRequest, exclude_entity), 8);
     assert_eq!(offset_of!(PhysicsQueryRequest, max_toi), 12);
     assert_eq!(offset_of!(PhysicsQueryRequest, origin), 16);
-    assert_eq!(offset_of!(PhysicsQueryRequest, arg0), 28);
-    assert_eq!(offset_of!(PhysicsQueryRequest, dir_or_extents), 32);
-    assert_eq!(offset_of!(PhysicsQueryRequest, arg1), 44);
+    assert_eq!(offset_of!(PhysicsQueryRequest, user_tag), 28);
+    assert_eq!(offset_of!(PhysicsQueryRequest, dir), 32);
+    assert_eq!(offset_of!(PhysicsQueryRequest, shape_extents), 44);
+    assert_eq!(offset_of!(PhysicsQueryRequest, quat_snorm16), 56);
+    assert_eq!(
+        PhysicsQueryRequest::zeroed().decoded_quat(),
+        [0.0, 0.0, 0.0, 1.0]
+    );
 
-    // PhysicsQueryHit (48B / 16)
-    assert_eq!(size_of::<PhysicsQueryHit>(), 48);
+    // PhysicsQueryHit (64B / 16)
+    assert_eq!(size_of::<PhysicsQueryHit>(), 64);
     assert_eq!(align_of::<PhysicsQueryHit>(), 16);
     assert_eq!(offset_of!(PhysicsQueryHit, entity_handle), 0);
     assert_eq!(offset_of!(PhysicsQueryHit, static_shape_idx), 4);
@@ -1347,8 +1443,12 @@ fn verify_v03_physics_query_and_game_extensions() {
     assert_eq!(offset_of!(PhysicsQueryHit, material_id), 28);
     assert_eq!(offset_of!(PhysicsQueryHit, normal), 32);
     assert_eq!(offset_of!(PhysicsQueryHit, req_index), 44);
+    assert_eq!(offset_of!(PhysicsQueryHit, triangle_idx), 48);
+    assert_eq!(offset_of!(PhysicsQueryHit, collider_groups), 52);
+    assert_eq!(offset_of!(PhysicsQueryHit, user_flags), 56);
+    assert_eq!(offset_of!(PhysicsQueryHit, _reserved), 60);
 
-    // PhysicsQueryHeader (64B / 64) & PhysicsQueryBuffer (36,928B / 64)
+    // PhysicsQueryHeader (64B / 64) & PhysicsQueryBuffer (49,216B / 64)
     assert_eq!(size_of::<PhysicsQueryHeader>(), 64);
     assert_eq!(align_of::<PhysicsQueryHeader>(), 64);
     assert_eq!(offset_of!(PhysicsQueryHeader, magic), 0);
@@ -1361,11 +1461,11 @@ fn verify_v03_physics_query_and_game_extensions() {
     assert_eq!(offset_of!(PhysicsQueryHeader, tick), 28);
     assert_eq!(offset_of!(PhysicsQueryHeader, _reserved), 32);
 
-    assert_eq!(size_of::<PhysicsQueryBuffer>(), 36_928);
+    assert_eq!(size_of::<PhysicsQueryBuffer>(), 49_216);
     assert_eq!(align_of::<PhysicsQueryBuffer>(), 64);
     assert_eq!(offset_of!(PhysicsQueryBuffer, header), 0);
     assert_eq!(offset_of!(PhysicsQueryBuffer, requests), 64);
-    assert_eq!(offset_of!(PhysicsQueryBuffer, hits), 12_352);
+    assert_eq!(offset_of!(PhysicsQueryBuffer, hits), 16_448);
 
     assert!(bytemuck::bytes_of(&PhysicsQueryRequest::zeroed())
         .iter()
@@ -1462,29 +1562,34 @@ fn verify_v03_physics_query_and_game_extensions() {
 }
 
 #[test]
-fn verify_v064_abi_v4_reservation_and_prev_transforms_rejection() {
-    // v0.6.4 freezes GERRY_ABI_VERSION at v3 (0x0003_0000); ABI v4 (0x0004_0000) is
-    // reserved exclusively for v0.7.0 / v1.0 WorldConfigV4 / NavStatsV4 evolutions.
+fn verify_v070_abi_v4_contracts_and_prev_transforms_rejection() {
+    // ABI v4 (0x0004_0000) promotes WorldConfig (256 B), NavInfo (64 B), NavStats (128 B),
+    // RenderFrameHeader (128 B), PhysicsQueryRequest/Hit (64 B), and SimFeatureTableEntry (32 B).
     // FEATURE_PREV_TRANSFORMS remains permanently rejected in favor of Feature 11
     // (FEATURE_RENDER_ENTITY_META + lazy GPU CohortEntityHistorySystem).
-    const _: () = assert!(GERRY_ABI_VERSION == 0x0003_0000);
-    const _: () = assert!(DSP_ABI_VERSION == 0x0003_0000);
-    const _: () = assert!(core::mem::size_of::<RenderFrameHeader>() == 64);
+    const _: () = assert!(GERRY_ABI_VERSION == 0x0004_0000);
+    const _: () = assert!(GERRY_ABI_LAYOUT_HASH != 0);
+    const _: () = assert!(core::mem::size_of::<RenderFrameHeader>() == 128);
     const _: () = assert!(core::mem::size_of::<[u32; RENDER_ENTITY_META_MAX_ENTRIES]>() == 262_144);
     const _: () = assert!(FEATURE_RENDER_ENTITY_META == 11);
     const _: () = assert!(RENDER_META_ABI_VERSION == 0x0001_0000);
-    const _: () = assert!(core::mem::size_of::<WorldConfig>() == 128);
-    const _: () = assert!(core::mem::size_of::<NavStats>() == 48);
+    const _: () = assert!(core::mem::size_of::<WorldConfig>() == 256);
+    const _: () = assert!(core::mem::size_of::<NavInfo>() == 64);
+    const _: () = assert!(core::mem::size_of::<NavStats>() == 128);
 
-    assert_eq!(GERRY_ABI_VERSION, 0x0003_0000);
-    assert_eq!(DSP_ABI_VERSION, 0x0003_0000);
+    assert_eq!(GERRY_ABI_VERSION, 0x0004_0000);
+    assert_eq!(GERRY_ABI_LAYOUT_HASH_LO, GERRY_ABI_LAYOUT_HASH as u32);
+    assert_eq!(
+        GERRY_ABI_LAYOUT_HASH_HI,
+        (GERRY_ABI_LAYOUT_HASH >> 32) as u32
+    );
     assert_eq!(FEATURE_RENDER_ENTITY_META, 11);
     assert_eq!(RENDER_META_ABI_VERSION, 0x0001_0000);
 }
 
 #[test]
 fn verify_v065_polish_abi_contracts() {
-    assert_eq!(GERRY_ABI_VERSION, 0x0003_0000);
+    assert_eq!(GERRY_ABI_VERSION, 0x0004_0000);
     assert_eq!(FEATURE_POLISH, 12);
     assert!(FEATURE_POLISH < SIM_FEATURE_TABLE_MAX_ENTRIES as u32);
     assert_eq!(POLISH_ABI_VERSION, 0x0001_0000);
@@ -1582,7 +1687,10 @@ fn verify_v065_polish_abi_contracts() {
     assert_eq!(offset_of!(PolishSnapshot, subpixel_culled_count), 88);
     assert_eq!(offset_of!(PolishSnapshot, lod_transitions_frame), 92);
     assert_eq!(offset_of!(PolishSnapshot, pending_cmd_count), 96);
-    assert_eq!(offset_of!(PolishSnapshot, _reserved_tail), 100);
+    assert_eq!(offset_of!(PolishSnapshot, sim_p95_us), 100);
+    assert_eq!(offset_of!(PolishSnapshot, encode_p95_us), 104);
+    assert_eq!(offset_of!(PolishSnapshot, post_rebuild_miss_count), 108);
+    assert_eq!(offset_of!(PolishSnapshot, _reserved_tail), 112);
     assert_eq!(offset_of!(PolishSnapshot, bucket_lod_tier), 256);
 
     assert!(bytemuck::bytes_of(&PolishSnapshot::zeroed())

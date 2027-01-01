@@ -6,8 +6,16 @@
 
 use bytemuck::{Pod, Zeroable};
 
-/// Magic identifier `"3ENG"` (`0x3345_4E47`) stored at `RenderFrameHeader` offset `0..4`.
-pub const RENDER_FRAME_MAGIC: u32 = 0x3345_4E47;
+/// Magic identifier `"GNE4"` (`0x3445_4E47`) stored at `RenderFrameHeader::magic` (`0..4`).
+pub const RENDER_FRAME_MAGIC: u32 = 0x3445_4E47;
+
+// `RenderFrameHeader::frame_flags` bitmasks.
+pub const RENDER_FRAME_FLAG_DIM2: u32 = 1 << 0;
+pub const RENDER_FRAME_FLAG_RELAXED_SIMD: u32 = 1 << 1;
+pub const RENDER_FRAME_FLAG_CULL_LOCKED: u32 = 1 << 2;
+pub const RENDER_FRAME_FLAG_POLISH_ACTIVE: u32 = 1 << 3;
+pub const RENDER_FRAME_FLAG_DETERMINISTIC: u32 = 1 << 4;
+pub const RENDER_FRAME_FLAG_HASH_VALID: u32 = 1 << 5;
 
 /// Fixed pre-allocated instance arena capacity (`64 * 1024 = 65,536` records = `2.00 MiB`).
 pub const RENDER_MAX_INSTANCES: usize = 65_536;
@@ -49,70 +57,122 @@ pub const SIM_WASM_MEMORY_PAGES: u32 = 512;
 /// Fixed Simulation Wasm linear memory cap in bytes (`33,554,432 B`).
 pub const SIM_WASM_MEMORY_BYTES: u32 = 33_554_432;
 
-/// Exact 64-byte frame header exported in `gerry-sim.wasm` linear memory.
+/// Exact 128-byte (`align(64)`, 2 cache lines) frame header exported in `gerry-sim.wasm` linear memory.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct RenderFrameHeader {
-    /// Offset `0..4`: Must equal `RENDER_FRAME_MAGIC` (`0x3345_4E47`).
-    pub magic_version: u32,
-    /// Offset `4..8`: Current Wasm linear memory size in 64 KiB pages (detachment guard).
-    pub wasm_memory_pages: u32,
+    /// Offset `0..4`: Must equal `RENDER_FRAME_MAGIC` (`0x3445_4E47`, `"GNE4"` LE).
+    pub magic: u32,
+    /// Offset `4..8`: Must equal `GERRY_ABI_VERSION`.
+    pub abi_version: u32,
     /// Offset `8..12`: Monotonic render frame counter.
-    pub frame_index: u32,
-    /// Offset `12..16`: Fixed-timestep accumulator interpolation factor `alpha` in `[0.0, 1.0)`.
-    pub interp_alpha: f32,
-    /// Offset `16..20`: 64B-aligned byte offset of `[RenderInstanceRecord; RENDER_MAX_INSTANCES]`.
-    pub instance_buf_byte_offset: u32,
-    /// Offset `20..24`: Total visible compacted instances written this frame (`<= 65,536`).
+    pub frame_epoch: u32,
+    /// Offset `12..16`: Current fixed-step simulation tick.
+    pub sim_tick: u32,
+    /// Offset `16..20`: Total visible compacted instances written this frame (`<= 65,536`).
     pub visible_instance_count: u32,
-    /// Offset `24..28`: 16B-aligned byte offset of `[RenderBucketDescriptor; RENDER_MAX_BUCKETS]`.
-    pub bucket_buf_byte_offset: u32,
-    /// Offset `28..32`: Number of non-empty draw buckets active this frame.
+    /// Offset `20..24`: Number of non-empty draw buckets active this frame.
     pub active_bucket_count: u32,
-    /// Offset `32..48`: `[cam_x, cam_y, cam_z, far_plane]`.
+    /// Offset `24..28`: Total live entities registered in simulation.
+    pub total_entity_count: u32,
+    /// Offset `28..32`: `RENDER_FRAME_FLAG_*` bitmask.
+    pub frame_flags: u32,
+    /// Offset `32..36`: 64B-aligned byte offset of `[RenderInstanceRecord; RENDER_MAX_INSTANCES]`.
+    pub instance_byte_offset: u32,
+    /// Offset `36..40`: 16B-aligned byte offset of `[RenderBucketDescriptor; RENDER_MAX_BUCKETS]`.
+    pub bucket_byte_offset: u32,
+    /// Offset `40..44`: Byte offset of `FEATURE_RENDER_ENTITY_META` `[u32; RENDER_MAX_INSTANCES]`.
+    pub entity_meta_byte_offset: u32,
+    /// Offset `44..48`: Fixed-timestep accumulator interpolation factor `alpha` in `[0.0, 1.0)`.
+    pub interp_alpha: f32,
+    /// Offset `48..64`: `[cam_x, cam_y, cam_z, far_plane]`.
     pub camera_origin_and_far: [f32; 4],
-    /// Offset `48..64`: Normalized camera rotation quaternion `[qx, qy, qz, qw]`.
+    /// Offset `64..80`: Normalized camera rotation quaternion `[qx, qy, qz, qw]`.
     pub camera_rot_quat: [f32; 4],
+    /// Offset `80..84`: Low 32 bits of deterministic simulation state hash (includes `EntityRegistry`).
+    pub state_hash_lo: u32,
+    /// Offset `84..88`: High 32 bits of deterministic simulation state hash.
+    pub state_hash_hi: u32,
+    /// Offset `88..92`: Active vertical camera FOV in radians.
+    pub camera_fov_y_rad: f32,
+    /// Offset `92..96`: Active viewport aspect ratio (`width / height`).
+    pub camera_aspect: f32,
+    /// Offset `96..100`: Active near clip plane in meters.
+    pub camera_near: f32,
+    /// Offset `100..104`: Entities culled this frame via sub-pixel diameter or max-distance check.
+    pub subpixel_culled_count: u32,
+    /// Offset `104..108`: Presentation culling duration in Q24.8 microseconds.
+    pub cull_duration_us_q8: u32,
+    /// Offset `108..112`: Active Tier-A Rapier awake rigid bodies count.
+    pub physics_awake_count: u32,
+    /// Offset `112..128`: Reserved header words (must be `0`).
+    pub _reserved: [u32; 4],
 }
 
-const _: () = assert!(core::mem::size_of::<RenderFrameHeader>() == 64);
+const _: () = assert!(core::mem::size_of::<RenderFrameHeader>() == 128);
 const _: () = assert!(core::mem::align_of::<RenderFrameHeader>() == 64);
 
 impl RenderFrameHeader {
-    pub const SIZE: usize = 64;
+    pub const SIZE: usize = 128;
     pub const ALIGN: usize = 64;
 
     /// Strictly all-zero bit pattern so static headers reside in `.bss` (`SHT_NOBITS`).
     #[inline]
     pub const fn zeroed() -> Self {
         Self {
-            magic_version: 0,
-            wasm_memory_pages: 0,
-            frame_index: 0,
-            interp_alpha: 0.0,
-            instance_buf_byte_offset: 0,
+            magic: 0,
+            abi_version: 0,
+            frame_epoch: 0,
+            sim_tick: 0,
             visible_instance_count: 0,
-            bucket_buf_byte_offset: 0,
             active_bucket_count: 0,
+            total_entity_count: 0,
+            frame_flags: 0,
+            instance_byte_offset: 0,
+            bucket_byte_offset: 0,
+            entity_meta_byte_offset: 0,
+            interp_alpha: 0.0,
             camera_origin_and_far: [0.0; 4],
             camera_rot_quat: [0.0; 4],
+            state_hash_lo: 0,
+            state_hash_hi: 0,
+            camera_fov_y_rad: 0.0,
+            camera_aspect: 0.0,
+            camera_near: 0.0,
+            subpixel_culled_count: 0,
+            cull_duration_us_q8: 0,
+            physics_awake_count: 0,
+            _reserved: [0; 4],
         }
     }
 
-    /// Valid initial header with `RENDER_FRAME_MAGIC`, default `far = 1000.0`, and identity camera quaternion.
+    /// Valid initial header with `RENDER_FRAME_MAGIC`, `GERRY_ABI_VERSION`, default `far = 1000.0`, and identity camera quaternion.
     #[inline]
     pub const fn initial() -> Self {
         Self {
-            magic_version: RENDER_FRAME_MAGIC,
-            wasm_memory_pages: SIM_WASM_MEMORY_PAGES,
-            frame_index: 0,
-            interp_alpha: 0.0,
-            instance_buf_byte_offset: 0,
+            magic: RENDER_FRAME_MAGIC,
+            abi_version: crate::GERRY_ABI_VERSION,
+            frame_epoch: 0,
+            sim_tick: 0,
             visible_instance_count: 0,
-            bucket_buf_byte_offset: 0,
             active_bucket_count: 0,
+            total_entity_count: 0,
+            frame_flags: 0,
+            instance_byte_offset: 0,
+            bucket_byte_offset: 0,
+            entity_meta_byte_offset: 0,
+            interp_alpha: 0.0,
             camera_origin_and_far: [0.0, 0.0, 0.0, 1000.0],
             camera_rot_quat: [0.0, 0.0, 0.0, 1.0],
+            state_hash_lo: 0,
+            state_hash_hi: 0,
+            camera_fov_y_rad: core::f32::consts::FRAC_PI_3,
+            camera_aspect: 16.0 / 9.0,
+            camera_near: 0.1,
+            subpixel_culled_count: 0,
+            cull_duration_us_q8: 0,
+            physics_awake_count: 0,
+            _reserved: [0; 4],
         }
     }
 }
@@ -124,18 +184,22 @@ impl Default for RenderFrameHeader {
     }
 }
 
-/// Exact 16-byte draw bucket descriptor indexing a contiguous slice of `RenderInstanceRecord`s.
+/// Exact 16-byte (`align(16)`) draw bucket descriptor indexing a contiguous slice of `RenderInstanceRecord`s.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct RenderBucketDescriptor {
-    /// Offset `0..4`: Registered static mesh handle ID.
-    pub mesh_id: u32,
-    /// Offset `4..8`: Registered TSL node material handle ID.
-    pub material_id: u32,
-    /// Offset `8..12`: Starting index inside the compacted `RenderInstanceRecord` buffer.
+    /// Offset `0..2`: Source cohort bucket index (`0..63`).
+    pub bucket_id: u16,
+    /// Offset `2..3`: Resolved active LOD tier (`0..=2`).
+    pub lod_tier: u8,
+    /// Offset `3..4`: Bucket draw flags.
+    pub flags: u8,
+    /// Offset `4..8`: Starting index inside the compacted `RenderInstanceRecord` buffer.
     pub first_instance: u32,
-    /// Offset `12..16`: Instance count for `THREE.InstancedBufferGeometry.instanceCount`.
+    /// Offset `8..12`: Instance count for `THREE.InstancedBufferGeometry.instanceCount`.
     pub instance_count: u32,
+    /// Offset `12..16`: Packed `(mesh_id << 16) | (material_id & 0xFFFF)`.
+    pub mesh_and_material: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<RenderBucketDescriptor>() == 16);
@@ -148,11 +212,28 @@ impl RenderBucketDescriptor {
     #[inline]
     pub const fn zeroed() -> Self {
         Self {
-            mesh_id: 0,
-            material_id: 0,
+            bucket_id: 0,
+            lod_tier: 0,
+            flags: 0,
             first_instance: 0,
             instance_count: 0,
+            mesh_and_material: 0,
         }
+    }
+
+    #[inline]
+    pub const fn pack_mesh_and_material(mesh_id: u32, material_id: u32) -> u32 {
+        ((mesh_id & 0xFFFF) << 16) | (material_id & 0xFFFF)
+    }
+
+    #[inline]
+    pub const fn mesh_id(&self) -> u32 {
+        (self.mesh_and_material >> 16) & 0xFFFF
+    }
+
+    #[inline]
+    pub const fn material_id(&self) -> u32 {
+        self.mesh_and_material & 0xFFFF
     }
 }
 

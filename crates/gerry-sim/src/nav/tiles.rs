@@ -179,6 +179,7 @@ pub struct NavTileCache {
     pub total_portal_solves: u32,
     pub total_tile_solves: u32,
     pub total_tile_hits: u32,
+    pub island_count: u32,
 }
 
 impl NavTileCache {
@@ -189,6 +190,7 @@ impl NavTileCache {
         self.sector_count = 0;
         self.seen_grid_hash = 0;
         self.step_seq = 0;
+        self.island_count = 0;
         self.dirty_sectors = [u64::MAX; 4];
 
         self.cell_local_region.fill(255);
@@ -1083,6 +1085,7 @@ impl NavTileCache {
                 self.region_island[node] = isl;
             }
         }
+        self.island_count = next_island.saturating_sub(1) as u32;
 
         for edge_idx in 0..total_edges.min(NAV_MAX_SECTOR_EDGES) {
             let p_cnt = self.edge_portal_count[edge_idx] as usize;

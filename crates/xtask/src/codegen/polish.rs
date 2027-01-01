@@ -33,6 +33,9 @@ pub fn generate_ts() -> String {
     let off_ps_subpixel_culled_count = offset_of!(PolishSnapshot, subpixel_culled_count);
     let off_ps_lod_transitions_frame = offset_of!(PolishSnapshot, lod_transitions_frame);
     let off_ps_pending_cmd_count = offset_of!(PolishSnapshot, pending_cmd_count);
+    let off_ps_sim_p95_us = offset_of!(PolishSnapshot, sim_p95_us);
+    let off_ps_encode_p95_us = offset_of!(PolishSnapshot, encode_p95_us);
+    let off_ps_post_rebuild_miss_count = offset_of!(PolishSnapshot, post_rebuild_miss_count);
     let off_ps_bucket_lod_tier = offset_of!(PolishSnapshot, bucket_lod_tier);
 
     let rc_size = size_of::<PolishResidencyCmd>();
@@ -224,6 +227,9 @@ export const POLISH_SNAPSHOT_BYTE_OFFSETS = {{
   subpixelCulledCount: {off_ps_subpixel_culled_count},
   lodTransitionsFrame: {off_ps_lod_transitions_frame},
   pendingCmdCount: {off_ps_pending_cmd_count},
+  simP95Us: {off_ps_sim_p95_us},
+  encodeP95Us: {off_ps_encode_p95_us},
+  postRebuildMissCount: {off_ps_post_rebuild_miss_count},
   bucketLodTier: {off_ps_bucket_lod_tier},
 }} as const;
 
@@ -251,6 +257,9 @@ export const POLISH_SNAPSHOT_U32_INDEX = {{
   subpixelCulledCount: {u32_ps_subpixel_culled_count},
   lodTransitionsFrame: {u32_ps_lod_transitions_frame},
   pendingCmdCount: {u32_ps_pending_cmd_count},
+  simP95Us: {u32_ps_sim_p95_us},
+  encodeP95Us: {u32_ps_encode_p95_us},
+  postRebuildMissCount: {u32_ps_post_rebuild_miss_count},
 }} as const;
 
 export const POLISH_SNAPSHOT_U16_INDEX = {{
@@ -397,6 +406,9 @@ export const POLISH_CULL_COMMAND_BYTE_OFFSETS = {{
         u32_ps_subpixel_culled_count = off_ps_subpixel_culled_count / 4,
         u32_ps_lod_transitions_frame = off_ps_lod_transitions_frame / 4,
         u32_ps_pending_cmd_count = off_ps_pending_cmd_count / 4,
+        u32_ps_sim_p95_us = off_ps_sim_p95_us / 4,
+        u32_ps_encode_p95_us = off_ps_encode_p95_us / 4,
+        u32_ps_post_rebuild_miss_count = off_ps_post_rebuild_miss_count / 4,
         u16_ps_render_scale_q8 = off_ps_render_scale_q8 / 2,
         u16_ps_lod_bias_q8 = off_ps_lod_bias_q8 / 2,
         u16_ps_vfx_budget_q8 = off_ps_vfx_budget_q8 / 2,

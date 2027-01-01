@@ -389,8 +389,7 @@ fn dim2_nav_avoid_focus_tracks_xy_camera_and_door_toggle() {
     // Configure an empty world with navigation enabled (consumes the committed GCOL scene).
     unsafe {
         let cfg = &mut *sim_config_ptr();
-        *cfg = core::mem::zeroed();
-        cfg.abi_version = GERRY_ABI_VERSION;
+        *cfg = gerry_abi::WorldConfig::initial();
         cfg.mode = GAME_WORLD_MODE_EMPTY;
         cfg.flags = WORLD_FLAG_NAV_ENABLED;
         cfg.body_capacity = 64;

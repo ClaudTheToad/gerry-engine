@@ -1573,14 +1573,14 @@ fn bridge_opt_begin_frame(polish: &mut PolishWorld, cam_pos: [f32; 3]) {
 }
 
 #[inline(never)]
-fn bridge_opt_classify_entity(
+fn bridge_opt_classify_entity_sq(
     polish: &mut PolishWorld,
     entity_id: usize,
     base_bucket: u8,
-    dist_cam: f32,
-    instance_scale: f32,
+    dist_sq: f32,
+    hot_bound_radius: f32,
 ) -> u8 {
-    polish.classify_entity(entity_id, base_bucket, dist_cam, instance_scale)
+    polish.classify_entity_sq(entity_id, base_bucket, dist_sq, hot_bound_radius)
 }
 
 #[inline(never)]
@@ -1641,15 +1641,21 @@ fn compact_buckets_and_anim<const N: usize, const POLISH_LOD: bool>(
 
         let cohort_idx = if POLISH_LOD { b_id / 3 } else { b_id };
         let archetype = world.cohorts[cohort_idx];
+        let tier = if POLISH_LOD { (b_id % 3) as u8 } else { 0 };
         out_buckets[active_buckets] = RenderBucketDescriptor {
-            mesh_id: archetype.mesh_id,
-            material_id: archetype.material_id,
+            bucket_id: cohort_idx as u16,
+            lod_tier: tier,
+            flags: 0,
             first_instance: first,
             instance_count: clamped_count,
+            mesh_and_material: RenderBucketDescriptor::pack_mesh_and_material(
+                archetype.mesh_id,
+                archetype.material_id,
+            ),
         };
         if POLISH_LOD {
             if let Some(ref mut p) = polish_opt {
-                bridge_opt_set_bucket_tier(p, active_buckets, (b_id % 3) as u8);
+                bridge_opt_set_bucket_tier(p, active_buckets, tier);
             }
         }
         active_buckets += 1;
@@ -2083,15 +2089,15 @@ unsafe fn cull_and_compact_visible_instances_inner(
             }
         }
         let anim_ref = anim_opt.as_deref();
-        let transforms_ref = &world.transforms;
         world
             .mask_renderable
             .for_each_chunk4(|chunk_idx, active_lane_mask| {
                 if chunk_idx >= WORLD_MAX_CHUNKS4 {
                     return;
                 }
+                let bounds_chunk = &bounds[chunk_idx];
                 let frustum_mask =
-                    test_chunk4_frustum_simd(&bounds[chunk_idx], &p_nx, &p_ny, &p_nz, &p_d);
+                    test_chunk4_frustum_simd(bounds_chunk, &p_nx, &p_ny, &p_nz, &p_d);
                 let vis_mask = frustum_mask & active_lane_mask;
                 if vis_mask == 0 {
                     return;
@@ -2110,10 +2116,9 @@ unsafe fn cull_and_compact_visible_instances_inner(
 
                 let mut dist_sq_4 = [0.0f32; 4];
                 if use_polish_lod || (lod_mask | hero_mask) != 0 {
-                    let b = &bounds[chunk_idx];
-                    let dx = simd4::sub(simd4::load(&b.curr_px), cam_x_v);
-                    let dy = simd4::sub(simd4::load(&b.curr_py), cam_y_v);
-                    let dz = simd4::sub(simd4::load(&b.curr_pz), cam_z_v);
+                    let dx = simd4::sub(simd4::load(&bounds_chunk.curr_px), cam_x_v);
+                    let dy = simd4::sub(simd4::load(&bounds_chunk.curr_py), cam_y_v);
+                    let dz = simd4::sub(simd4::load(&bounds_chunk.curr_pz), cam_z_v);
                     let d2 = simd4::add(
                         simd4::add(simd4::mul(dx, dx), simd4::mul(dy, dy)),
                         simd4::mul(dz, dz),
@@ -2134,15 +2139,14 @@ unsafe fn cull_and_compact_visible_instances_inner(
                         (entity_bucket[base_entity + lane] as usize) & (WORLD_COHORT_BUCKETS - 1);
 
                     let eff_b = if use_polish_lod {
-                        let scale = transforms_ref[chunk_idx].uniform_scale[lane];
-                        let dist_cam = dist_sq_4[lane].max(0.0).sqrt();
+                        let hot_radius = bounds_chunk.bound_radius_padded[lane].max(0.0);
                         let tier = if let Some(ref mut p) = polish_opt {
-                            bridge_opt_classify_entity(
+                            bridge_opt_classify_entity_sq(
                                 p,
                                 entity_id as usize,
                                 base_b as u8,
-                                dist_cam,
-                                scale,
+                                dist_sq_4[lane],
+                                hot_radius,
                             )
                         } else {
                             0

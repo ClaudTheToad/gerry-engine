@@ -37,12 +37,75 @@ pub enum BoundClassification {
 }
 
 /// Single frame timing sample recorded into [`FrameTelemetryRing`].
+const HIST_BUCKETS: usize = 128;
+
+#[inline]
+fn hist_bucket(us: u32) -> u8 {
+    if us < 1024 {
+        return (us >> 6) as u8;
+    }
+    let msb = 31u32 - us.leading_zeros();
+    let oct = msb - 10;
+    if oct >= 14 {
+        return (HIST_BUCKETS - 1) as u8;
+    }
+    let sub = (us >> (msb - 3)) & 7;
+    (16 + oct * 8 + sub) as u8
+}
+
+#[inline]
+fn hist_bounds(bucket: usize) -> (u32, u32) {
+    if bucket < 16 {
+        let lo = (bucket as u32) * 64;
+        return (lo, lo + 64);
+    }
+    let idx = bucket.min(HIST_BUCKETS - 1) - 16;
+    let oct = (idx >> 3) as u32;
+    let sub = (idx & 7) as u32;
+    let base = 1024u32 << oct;
+    let step = base >> 3;
+    let lo = base + sub * step;
+    (lo, lo + step)
+}
+
+fn hist_percentile(hist: &[u16; HIST_BUCKETS], total: usize, pct: usize) -> u32 {
+    if total == 0 {
+        return 0;
+    }
+    let target_idx = ((total - 1) * pct) / 100;
+    let mut cum = 0usize;
+    for (b, &raw_cnt) in hist.iter().enumerate() {
+        let cnt = raw_cnt as usize;
+        if cnt == 0 {
+            continue;
+        }
+        if cum + cnt > target_idx {
+            let (lo, hi) = hist_bounds(b);
+            let in_bin = target_idx - cum;
+            let width = (hi - lo) as u64;
+            return lo + ((width * (2 * in_bin as u64 + 1)) / (2 * cnt as u64)) as u32;
+        }
+        cum += cnt;
+    }
+    0
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameTimingSample {
     pub frame_us: u32,
     pub sim_us: u32,
+    pub encode_us: u32,
     pub gpu_us: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SampleBuckets {
+    frame_b: u8,
+    sim_b: u8,
+    encode_b: u8,
+    gpu_b: u8,
+    has_gpu: bool,
 }
 
 /// Computed rolling percentiles across up to `256` recent frames.
@@ -54,15 +117,23 @@ pub struct TelemetryStats {
     pub p99_us: u32,
     pub max_us: u32,
     pub gpu_p95_us: u32,
+    pub sim_p95_us: u32,
+    pub encode_p95_us: u32,
     pub latest_sim_us: u32,
     pub hitch_count: u32,
     pub sample_count: u16,
 }
 
-/// Zero-allocation `256`-frame rolling telemetry buffer computing exact `P50 / P95 / P99 / max`.
+/// Zero-allocation `256`-frame rolling telemetry buffer computing O(1) log-histogram
+/// `P50 / P95 / P99` across frame, GPU, simulation, and encode timings with zero sorting.
 pub struct FrameTelemetryRing {
     samples: [FrameTimingSample; TELEMETRY_WINDOW_FRAMES],
-    scratch: [u32; TELEMETRY_WINDOW_FRAMES],
+    sample_buckets: [SampleBuckets; TELEMETRY_WINDOW_FRAMES],
+    frame_hist: [u16; HIST_BUCKETS],
+    sim_hist: [u16; HIST_BUCKETS],
+    encode_hist: [u16; HIST_BUCKETS],
+    gpu_hist: [u16; HIST_BUCKETS],
+    gpu_sample_count: usize,
     head: usize,
     count: usize,
     hitch_count: u32,
@@ -86,9 +157,21 @@ impl FrameTelemetryRing {
             samples: [FrameTimingSample {
                 frame_us: 0,
                 sim_us: 0,
+                encode_us: 0,
                 gpu_us: 0,
             }; TELEMETRY_WINDOW_FRAMES],
-            scratch: [0; TELEMETRY_WINDOW_FRAMES],
+            sample_buckets: [SampleBuckets {
+                frame_b: 0,
+                sim_b: 0,
+                encode_b: 0,
+                gpu_b: 0,
+                has_gpu: false,
+            }; TELEMETRY_WINDOW_FRAMES],
+            frame_hist: [0; HIST_BUCKETS],
+            sim_hist: [0; HIST_BUCKETS],
+            encode_hist: [0; HIST_BUCKETS],
+            gpu_hist: [0; HIST_BUCKETS],
+            gpu_sample_count: 0,
             head: 0,
             count: 0,
             hitch_count: 0,
@@ -99,6 +182,8 @@ impl FrameTelemetryRing {
                 p99_us: 0,
                 max_us: 0,
                 gpu_p95_us: 0,
+                sim_p95_us: 0,
+                encode_p95_us: 0,
                 latest_sim_us: 0,
                 hitch_count: 0,
                 sample_count: 0,
@@ -127,7 +212,8 @@ impl FrameTelemetryRing {
     }
 
     /// Records a frame sample (`frame_us`, `sim_us`, `gpu_us`), counts hitches (`frame_us > 2 * target_us`
-    /// when `count_hitch` is true), and recomputes exact rolling percentiles.
+    /// when `count_hitch` is true), and updates O(1) histogram percentiles.
+    #[inline]
     pub fn record(
         &mut self,
         frame_us: u32,
@@ -135,24 +221,77 @@ impl FrameTelemetryRing {
         gpu_us: u32,
         count_hitch: bool,
     ) -> TelemetryStats {
-        if let Some(slot) = self.samples.get_mut(self.head) {
-            *slot = FrameTimingSample {
-                frame_us,
-                sim_us,
-                gpu_us,
-            };
-        }
-        self.head = (self.head + 1) % TELEMETRY_WINDOW_FRAMES;
-        if self.count < TELEMETRY_WINDOW_FRAMES {
+        self.record_detailed(frame_us, sim_us, 0, gpu_us, count_hitch)
+    }
+
+    /// Records a full frame sample (`frame_us`, `sim_us`, `encode_us`, `gpu_us`) in O(1) histogram time.
+    pub fn record_detailed(
+        &mut self,
+        frame_us: u32,
+        sim_us: u32,
+        encode_us: u32,
+        gpu_us: u32,
+        count_hitch: bool,
+    ) -> TelemetryStats {
+        let mut max_evicted = false;
+        if self.count == TELEMETRY_WINDOW_FRAMES {
+            let old = self.samples[self.head];
+            let old_b = self.sample_buckets[self.head];
+            max_evicted = old.frame_us == self.cached.max_us;
+            self.frame_hist[old_b.frame_b as usize] =
+                self.frame_hist[old_b.frame_b as usize].saturating_sub(1);
+            self.sim_hist[old_b.sim_b as usize] =
+                self.sim_hist[old_b.sim_b as usize].saturating_sub(1);
+            self.encode_hist[old_b.encode_b as usize] =
+                self.encode_hist[old_b.encode_b as usize].saturating_sub(1);
+            if old_b.has_gpu {
+                self.gpu_hist[old_b.gpu_b as usize] =
+                    self.gpu_hist[old_b.gpu_b as usize].saturating_sub(1);
+                self.gpu_sample_count = self.gpu_sample_count.saturating_sub(1);
+            }
+        } else {
             self.count += 1;
         }
+
+        let new_b = SampleBuckets {
+            frame_b: hist_bucket(frame_us),
+            sim_b: hist_bucket(sim_us),
+            encode_b: hist_bucket(encode_us),
+            gpu_b: hist_bucket(gpu_us),
+            has_gpu: gpu_us > 0,
+        };
+        self.samples[self.head] = FrameTimingSample {
+            frame_us,
+            sim_us,
+            encode_us,
+            gpu_us,
+        };
+        self.sample_buckets[self.head] = new_b;
+        self.frame_hist[new_b.frame_b as usize] += 1;
+        self.sim_hist[new_b.sim_b as usize] += 1;
+        self.encode_hist[new_b.encode_b as usize] += 1;
+        if new_b.has_gpu {
+            self.gpu_hist[new_b.gpu_b as usize] += 1;
+            self.gpu_sample_count += 1;
+        }
+        self.head = (self.head + 1) % TELEMETRY_WINDOW_FRAMES;
 
         let hitch_threshold = (self.target_frame_us as u64).saturating_mul(2);
         if count_hitch && (frame_us as u64) > hitch_threshold {
             self.hitch_count = self.hitch_count.saturating_add(1);
         }
 
-        self.recompute_percentiles(sim_us)
+        let max_us = if max_evicted {
+            let mut m = frame_us;
+            for s in self.samples.get(..self.count).unwrap_or(&[]) {
+                m = m.max(s.frame_us);
+            }
+            m
+        } else {
+            self.cached.max_us.max(frame_us)
+        };
+
+        self.recompute_percentiles(sim_us, max_us)
     }
 
     /// Returns the most recently computed percentile snapshot.
@@ -166,43 +305,18 @@ impl FrameTelemetryRing {
         self.target_frame_us
     }
 
-    fn recompute_percentiles(&mut self, latest_sim_us: u32) -> TelemetryStats {
+    fn recompute_percentiles(&mut self, latest_sim_us: u32, max_us: u32) -> TelemetryStats {
         let n = self.count;
         if n == 0 {
             return self.cached;
         }
 
-        // 1. Copy and Shell-sort frame_us into `self.scratch[..n]`.
-        if let (Some(src), Some(dst)) = (self.samples.get(..n), self.scratch.get_mut(..n)) {
-            for (d, s) in dst.iter_mut().zip(src.iter()) {
-                *d = s.frame_us;
-            }
-            shell_sort_u32(dst);
-        }
-
-        let p50_us = percentile_from_sorted(&self.scratch, n, 50);
-        let p95_us = percentile_from_sorted(&self.scratch, n, 95);
-        let p99_us = percentile_from_sorted(&self.scratch, n, 99);
-        let max_us = self.scratch.get(n - 1).copied().unwrap_or(0);
-
-        // 2. Compute GPU P95 over non-zero GPU timer samples (0 if GPUTimer unsupported).
-        let mut gpu_n = 0usize;
-        for s in self.samples.get(..n).unwrap_or(&[]) {
-            if s.gpu_us > 0 {
-                if let Some(dst) = self.scratch.get_mut(gpu_n) {
-                    *dst = s.gpu_us;
-                    gpu_n += 1;
-                }
-            }
-        }
-        let gpu_p95_us = if gpu_n > 0 {
-            if let Some(gpu_slice) = self.scratch.get_mut(..gpu_n) {
-                shell_sort_u32(gpu_slice);
-            }
-            percentile_from_sorted(&self.scratch, gpu_n, 95)
-        } else {
-            0
-        };
+        let p50_us = hist_percentile(&self.frame_hist, n, 50);
+        let p95_us = hist_percentile(&self.frame_hist, n, 95);
+        let p99_us = hist_percentile(&self.frame_hist, n, 99);
+        let sim_p95_us = hist_percentile(&self.sim_hist, n, 95);
+        let encode_p95_us = hist_percentile(&self.encode_hist, n, 95);
+        let gpu_p95_us = hist_percentile(&self.gpu_hist, self.gpu_sample_count, 95);
 
         self.cached = TelemetryStats {
             p50_us,
@@ -210,6 +324,8 @@ impl FrameTelemetryRing {
             p99_us,
             max_us,
             gpu_p95_us,
+            sim_p95_us,
+            encode_p95_us,
             latest_sim_us,
             hitch_count: self.hitch_count,
             sample_count: n as u16,
@@ -222,42 +338,6 @@ impl Default for FrameTelemetryRing {
     #[inline]
     fn default() -> Self {
         Self::new(Self::DEFAULT_TARGET_US)
-    }
-}
-
-#[inline]
-fn percentile_from_sorted(sorted: &[u32], len: usize, pct: usize) -> u32 {
-    if len == 0 {
-        return 0;
-    }
-    let idx = ((len - 1) * pct) / 100;
-    sorted.get(idx).copied().unwrap_or(0)
-}
-
-fn shell_sort_u32(slice: &mut [u32]) {
-    const GAPS: [usize; 5] = [121, 40, 13, 4, 1];
-    let n = slice.len();
-    for &gap in &GAPS {
-        if gap >= n {
-            continue;
-        }
-        for i in gap..n {
-            let val = slice.get(i).copied().unwrap_or(0);
-            let mut j = i;
-            while j >= gap {
-                let prev = slice.get(j - gap).copied().unwrap_or(0);
-                if prev <= val {
-                    break;
-                }
-                if let Some(dst) = slice.get_mut(j) {
-                    *dst = prev;
-                }
-                j -= gap;
-            }
-            if let Some(dst) = slice.get_mut(j) {
-                *dst = val;
-            }
-        }
     }
 }
 
@@ -377,6 +457,13 @@ impl AdaptiveQualityGovernor {
         }
     }
 
+    /// Updates the governor's target frame budget in microseconds when `target_frame_us > 0`.
+    pub fn set_target_frame_us(&mut self, target_frame_us: u32) {
+        if target_frame_us > 0 {
+            self.cfg.target_frame_us = target_frame_us;
+        }
+    }
+
     /// Returns `true` when the governor is actively allowed to scale presentation quality.
     #[inline]
     pub const fn is_active(&self) -> bool {
@@ -398,7 +485,8 @@ impl AdaptiveQualityGovernor {
         let over_threshold = (target * 115) / 100;
         let under_threshold = (target * 80) / 100;
 
-        let is_cpu_bound = (stats.latest_sim_us as u64) >= cpu_bound_threshold;
+        let cpu_p95_us = (stats.sim_p95_us as u64).saturating_add(stats.encode_p95_us as u64);
+        let is_cpu_bound = cpu_p95_us >= cpu_bound_threshold;
         self.bound = if is_cpu_bound {
             BoundClassification::CpuBound
         } else if (stats.gpu_p95_us as u64) >= gpu_bound_threshold
@@ -617,27 +705,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn telemetry_ring_exact_percentiles_and_hitches() {
+    fn telemetry_ring_histogram_percentiles_and_hitches() {
         let mut ring = FrameTelemetryRing::new(16_667);
         for i in 1..=100u32 {
             let gpu = i * 50;
-            let stats = ring.record(i * 100, 1_000, gpu, true);
+            let stats = ring.record_detailed(i * 100, 1_000, 400, gpu, true);
             if i == 100 {
                 assert_eq!(stats.sample_count, 100);
-                // 0-indexed `(99 * 50)/100 = 49` -> 50th value = 5_000
-                assert_eq!(stats.p50_us, 5_000);
-                // `(99 * 95)/100 = 94` -> 95th value = 9_500
-                assert_eq!(stats.p95_us, 9_500);
-                // `(99 * 99)/100 = 98` -> 99th value = 9_900
-                assert_eq!(stats.p99_us, 9_900);
+                // Uniform 100..=10_000: P50 ~ 5_000, P95 ~ 9_500, P99 ~ 9_900 within bin resolution (<= 6.5%)
+                assert!(
+                    (stats.p50_us as i32 - 5_000).abs() <= 350,
+                    "p50={}",
+                    stats.p50_us
+                );
+                assert!(
+                    (stats.p95_us as i32 - 9_500).abs() <= 450,
+                    "p95={}",
+                    stats.p95_us
+                );
+                assert!(
+                    (stats.p99_us as i32 - 9_900).abs() <= 450,
+                    "p99={}",
+                    stats.p99_us
+                );
                 assert_eq!(stats.max_us, 10_000);
-                assert_eq!(stats.gpu_p95_us, 4_750);
+                assert!(
+                    (stats.gpu_p95_us as i32 - 4_750).abs() <= 350,
+                    "gpu_p95={}",
+                    stats.gpu_p95_us
+                );
+                assert!((stats.sim_p95_us as i32 - 1_000).abs() <= 64);
+                assert!((stats.encode_p95_us as i32 - 400).abs() <= 64);
                 assert_eq!(stats.hitch_count, 0);
             }
         }
         // Hitch > 2 * 16_667 = 33_334
         let stats_hitch = ring.record(40_000, 2_000, 35_000, true);
         assert_eq!(stats_hitch.hitch_count, 1);
+
+        // Single-frame GC pause spike must NOT flip governor to CpuBound!
+        let mut gc_ring = FrameTelemetryRing::new(16_667);
+        let mut gc_gov =
+            AdaptiveQualityGovernor::new(GovernorConfig::new(GovernorMode::AutoAll, false, 16_667));
+        for _ in 0..40 {
+            let st = gc_ring.record_detailed(4_000, 1_200, 500, 2_000, true);
+            gc_gov.step(&st);
+        }
+        let gc_spike = gc_ring.record_detailed(45_000, 30_000, 1_000, 2_000, true);
+        gc_gov.step(&gc_spike);
+        assert_ne!(
+            gc_gov.bound_classification(),
+            BoundClassification::CpuBound,
+            "1-frame GC pause spike caused CpuBound false positive: sim_p95={}",
+            gc_spike.sim_p95_us
+        );
     }
 
     #[test]
