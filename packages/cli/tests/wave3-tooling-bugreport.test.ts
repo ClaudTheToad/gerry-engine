@@ -288,12 +288,18 @@ describe('Wave 3: ABI v4 constants, --allow-custom-repo, doctor & upgrade --migr
     expect(goodRes.hasGscnbMimeRule).toBe(true);
     expect(goodRes.hasCloudflareOverrideBang).toBe(false);
 
-    // Checked-in template & lookdev-showcase _headers must pass hardened checks
+    // Checked-in template, lookdev-showcase, sandbox & bench-harness _headers must pass hardened checks
     expect(
       inspectHeadersFile(resolve(REPO_ROOT, 'packages/create-gerry-game/template/public/_headers')).ok,
     ).toBe(true);
     expect(
       inspectHeadersFile(resolve(REPO_ROOT, 'examples/lookdev-showcase/public/_headers')).ok,
+    ).toBe(true);
+    expect(
+      inspectHeadersFile(resolve(REPO_ROOT, 'apps/sandbox/public/_headers')).ok,
+    ).toBe(true);
+    expect(
+      inspectHeadersFile(resolve(REPO_ROOT, 'apps/bench-harness/public/_headers')).ok,
     ).toBe(true);
 
     // Rejects 'unsafe-inline', blob: worker, and Cloudflare ! Content-Security-Policy

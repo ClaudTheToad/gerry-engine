@@ -47,7 +47,7 @@ pub const WORLD_FLAG_AI_ENABLED: u32 = 1 << 6;
 pub const WORLD_FLAG_HIERARCHY_ENABLED: u32 = 1 << 7;
 /// Enables the on-demand `gerry-polish` optimization subsystem (`PolishWorld`, `FEATURE_POLISH`).
 pub const WORLD_FLAG_POLISH_ENABLED: u32 = 1 << 8;
-/// Enables lazy heap allocation of [`DebugDrawBuffer`] (`FEATURE_DEBUG_DRAW`) even without `AiWorld`.
+/// Enables lazy heap allocation of [`crate::ai::DebugDrawBuffer`] (`FEATURE_DEBUG_DRAW`) even without `AiWorld`.
 pub const WORLD_FLAG_DEBUG_DRAW_ENABLED: u32 = 1 << 9;
 /// Enforces exact `GERRY_ABI_LAYOUT_HASH` match during `sim_init_configured()`.
 pub const WORLD_FLAG_STRICT_ABI_HASH: u32 = 1 << 10;
@@ -838,7 +838,7 @@ pub struct WorldConfig {
     pub world_bounds_half_extent: f32,
 
     // ── Cache line 2 (128..192): Embedded deterministic AI budget configuration ──────────────
-    /// Offset `128..192`: Embedded 64-byte [`AiBudgetConfig`].
+    /// Offset `128..192`: Embedded 64-byte [`crate::ai::AiBudgetConfig`].
     pub ai_budget: crate::ai::AiBudgetConfig,
 
     // ── Cache line 3 (192..256): Polish, nav, animation & scene handshake fields ────────────
