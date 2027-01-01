@@ -169,6 +169,7 @@ export function buildReleaseManifest({
     { role: 'wasm-bundle', name: `gerry-engine-wasm-${resolvedTag}.tar.gz` },
     { role: 'sandbox-bundle', name: `gerry-engine-sandbox-${resolvedTag}.tar.gz` },
     { role: 'template-bundle', name: `gerry-engine-template-${resolvedTag}.tar.gz` },
+    { role: 'plugin-bundle', name: `gerry-engine-plugin-${resolvedTag}.tar.gz` },
   ];
   const tarballs = [];
   for (const tb of tarballNames) {
@@ -347,6 +348,7 @@ export function runGenReleaseManifest(argv) {
     for (const rel of [
       'packages/cli/release-manifest.json',
       'packages/create-gerry-game/release-manifest.json',
+      'plugins/gerry-engine/release-manifest.json',
     ]) {
       const target = resolve(repoRoot, rel);
       if (existsSync(dirname(target))) {

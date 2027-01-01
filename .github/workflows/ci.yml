@@ -108,6 +108,8 @@ jobs:
       - name: Run Clippy across workspace, wasm32 & feature matrix
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p gerry-polish --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p gerry-polish --features std --all-targets -- -D warnings
           cargo clippy --locked -p gerry-sim --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p gerry-sim --target wasm32-unknown-unknown --features relaxed-simd -- -D warnings
           cargo clippy --locked -p gerry-audio-dsp --target wasm32-unknown-unknown -- -D warnings
@@ -120,6 +122,11 @@ jobs:
 
       - name: Run Rust workspace unit & ABI tests (dim3 default)
         run: cargo test --locked --workspace
+
+      - name: Test gerry-polish feature matrix (no_std default & std)
+        run: |
+          cargo test --locked -p gerry-polish
+          cargo test --locked -p gerry-polish --features std
 
       - name: Test gerry-sim feature matrix (dim2, deterministic, dim2+deterministic)
         run: |
@@ -191,6 +198,8 @@ jobs:
       - name: Check workspace, feature matrix & wasm32 targets on Rust 1.90.0
         run: |
           cargo check --locked --workspace --all-targets
+          cargo check --locked -p gerry-polish --target wasm32-unknown-unknown
+          cargo check --locked -p gerry-polish --features std --all-targets
           cargo check --locked -p gerry-sim --no-default-features --features dim2 --all-targets
           cargo check --locked -p gerry-sim --features deterministic --all-targets
           cargo check --locked -p gerry-sim --no-default-features --features dim2,deterministic --all-targets
