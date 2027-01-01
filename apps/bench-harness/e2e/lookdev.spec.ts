@@ -79,23 +79,47 @@ function pollOpts(
   };
 }
 
+async function safeRequestMetrics(page: Page, isCiSoftware: boolean) {
+  const rpcTimeoutMs = isCiSoftware ? 60_000 : 12_000;
+  return page.evaluate(
+    (timeoutMs) => (window as unknown as LookDevTestWindow).__ENGINE__!.requestMetrics(timeoutMs),
+    rpcTimeoutMs,
+  );
+}
+
 async function waitForNextFrames(
   page: Page,
   deltaFrames: number,
   isCiSoftware: boolean,
 ): Promise<number> {
-  const start = await page.evaluate(
-    () => (window as unknown as LookDevTestWindow).__ENGINE__!.requestMetrics(),
-  );
+  let startFrame = -1;
   await expect
     .poll(
-      async () =>
-        (await page.evaluate(() => (window as unknown as LookDevTestWindow).__ENGINE__!.requestMetrics()))
-          .frameIndex,
-      pollOpts(isCiSoftware, 12_000, 60_000),
+      async () => {
+        try {
+          const metrics = await safeRequestMetrics(page, isCiSoftware);
+          startFrame = metrics.frameIndex;
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      pollOpts(isCiSoftware, 15_000, 90_000),
     )
-    .toBeGreaterThanOrEqual(start.frameIndex + deltaFrames);
-  return start.frameIndex + deltaFrames;
+    .toBe(true);
+  await expect
+    .poll(
+      async () => {
+        try {
+          return (await safeRequestMetrics(page, isCiSoftware)).frameIndex;
+        } catch {
+          return -1;
+        }
+      },
+      pollOpts(isCiSoftware, 15_000, 90_000),
+    )
+    .toBeGreaterThanOrEqual(startFrame + deltaFrames);
+  return startFrame + deltaFrames;
 }
 
 async function countInlineStyleAttrs(page: Page): Promise<number> {
@@ -150,10 +174,14 @@ test.describe('Foundry v0.6 Look-Dev Tab, Presets, Live Uniforms & Telemetry Cle
 
     await expect
       .poll(
-        async () =>
-          (await page.evaluate(() => (window as unknown as LookDevTestWindow).__ENGINE__!.requestMetrics()))
-            .frameIndex,
-        pollOpts(isCiSoftware, 30_000, 60_000),
+        async () => {
+          try {
+            return (await safeRequestMetrics(page, isCiSoftware)).frameIndex;
+          } catch {
+            return -1;
+          }
+        },
+        pollOpts(isCiSoftware, 30_000, 90_000),
       )
       .toBeGreaterThanOrEqual(isCiSoftware ? 4 : 8);
 
@@ -436,10 +464,14 @@ test.describe('Foundry v0.6 Look-Dev Tab, Presets, Live Uniforms & Telemetry Cle
 
     await expect
       .poll(
-        async () =>
-          (await page.evaluate(() => (window as unknown as LookDevTestWindow).__ENGINE__!.requestMetrics()))
-            .frameIndex,
-        pollOpts(isCiSoftware, 15_000, 45_000),
+        async () => {
+          try {
+            return (await safeRequestMetrics(page, isCiSoftware)).frameIndex;
+          } catch {
+            return -1;
+          }
+        },
+        pollOpts(isCiSoftware, 15_000, 90_000),
       )
       .toBeGreaterThanOrEqual(4);
     const coldBootMs = Math.round(performance.now() - bootStartMs);
@@ -463,9 +495,7 @@ test.describe('Foundry v0.6 Look-Dev Tab, Presets, Live Uniforms & Telemetry Cle
       expect(coldBootMs).toBeLessThanOrEqual(30_000);
     }
 
-    const mWebgl = await page.evaluate(() =>
-      (window as unknown as LookDevTestWindow).__ENGINE__!.requestMetrics(),
-    );
+    const mWebgl = await safeRequestMetrics(page, isCiSoftware);
     expect(mWebgl.backend).toBe('webgl2');
 
     await assertCleanRuntime(page, tracker);

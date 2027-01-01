@@ -178,8 +178,9 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
       freshSab.flush(1);
       poolTransport.flush(1);
 
-      await flushMicrotasksAndPorts();
-      expect(poolTransport.availableBuffers).toBe(AUDIO_TRANSFER_POOL_BUFFERS);
+      await expect
+        .poll(() => poolTransport.availableBuffers, { timeout: 2_000, interval: 10 })
+        .toBe(AUDIO_TRANSFER_POOL_BUFFERS);
 
       const outAL = new Float32Array(128);
       const outAR = new Float32Array(128);
@@ -233,7 +234,9 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
         channels: 2,
         sampleRateHz: 48_000,
       });
-      await flushMicrotasksAndPorts();
+      await expect
+        .poll(() => uploader.pooledBufferCount, { timeout: 2_000, interval: 10 })
+        .toBe(4);
 
       expect(handle.byteLength).toBe(384_000);
       expect(handle.slabByteOffset % 64).toBe(0);
@@ -682,8 +685,9 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
         expect(pool.flush(i + 1)).toBe(1);
       }
       expect(pool.availableBuffers).toBe(0);
-      await flushMicrotasksAndPorts();
-      expect(receivedBatches.length).toBe(AUDIO_TRANSFER_POOL_BUFFERS);
+      await expect
+        .poll(() => receivedBatches.length, { timeout: 2_000, interval: 10 })
+        .toBe(AUDIO_TRANSFER_POOL_BUFFERS);
 
       // Stage a 5th packet while pool is empty -> flush returns 0, packet stays staged
       expect(pool.enqueuePacketWords(pkt)).toBe(true);
@@ -693,9 +697,12 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
       // Return ONE buffer to producer -> recycle MUST auto-flush the stranded 5th packet immediately!
       const retBuf = receivedBatches.shift()!;
       poolCh.port2.postMessage(retBuf, [retBuf]);
-      await flushMicrotasksAndPorts();
-      expect(pool.pendingStagedCount).toBe(0);
-      expect(receivedBatches.length).toBe(AUDIO_TRANSFER_POOL_BUFFERS); // 3 prior + newly auto-flushed 5th!
+      await expect
+        .poll(() => ({ pending: pool.pendingStagedCount, len: receivedBatches.length }), {
+          timeout: 2_000,
+          interval: 10,
+        })
+        .toEqual({ pending: 0, len: AUDIO_TRANSFER_POOL_BUFFERS }); // 3 prior + newly auto-flushed 5th!
 
       pool.dispose();
       poolCh.port1.close();
@@ -729,6 +736,9 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
           sampleRateHz: 48_000,
         });
       }
+      await expect
+        .poll(() => uploader.pooledBufferCount, { timeout: 2_000, interval: 10 })
+        .toBe(4);
       await flushMicrotasksAndPorts();
 
       // Verify asset #279 (well past 256!) was committed directly and plays immediately on first quantum!
@@ -1359,7 +1369,9 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
         }),
       );
       expect(pool.flush(1)).toBe(1);
-      await flushMicrotasksAndPorts();
+      await expect
+        .poll(() => pool.availableBuffers, { timeout: 2_000, interval: 10 })
+        .toBe(AUDIO_TRANSFER_POOL_BUFFERS);
 
       // Worklet processes quanta AFTER batch #1 already returned -> telemetry on producer is stale (0 voices)
       expect(pool.readTelemetry().activeVoices).toBe(0);
@@ -1372,10 +1384,16 @@ describe('Stage 2 & Gate 0.4 — #![no_std] AudioWorklet Wasm DSP, SPSC & 3D Psy
       expect(pool.flush(2)).toBe(0);
       expect(pool.flush(3)).toBe(0);
       expect(pool.flush(4)).toBe(0);
-      await flushMicrotasksAndPorts();
-      expect(pool.readTelemetry().activeVoices).toBe(1);
+      await expect
+        .poll(
+          () => ({
+            activeVoices: pool.readTelemetry().activeVoices,
+            availableBuffers: pool.availableBuffers,
+          }),
+          { timeout: 2_000, interval: 10 },
+        )
+        .toEqual({ activeVoices: 1, availableBuffers: AUDIO_TRANSFER_POOL_BUFFERS });
       expect(pool.readTelemetry().quantumUs).toBeCloseTo(120, 0);
-      expect(pool.availableBuffers).toBe(AUDIO_TRANSFER_POOL_BUFFERS);
     } finally {
       pool.dispose();
       ch.port1.close();

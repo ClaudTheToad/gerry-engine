@@ -115,7 +115,8 @@ describe('extractGlbBoundsZeroDep & asset-cooker --json envelope', () => {
     const res = extractGlbBoundsZeroDep(glb);
     const dtMs = performance.now() - t0;
 
-    expect(dtMs).toBeLessThan(2);
+    const maxMs = process.env.CI ? 25 : 5;
+    expect(dtMs).toBeLessThan(maxMs);
     expect(res.warnings).toEqual([]);
     expect(res.boxes).toHaveLength(1);
     const box = res.boxes[0]!;

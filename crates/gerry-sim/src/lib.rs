@@ -3959,7 +3959,9 @@ mod runtime {
                 let tac_cat = gerry_abi::DEBUG_MASK_TACTICAL.trailing_zeros() as u16;
                 let noise_cat = gerry_abi::DEBUG_MASK_NOISE.trailing_zeros() as u16;
 
-                let dbg = &*sim_debug_draw_ptr();
+                let dbg = sim_debug_draw_ptr()
+                    .as_ref()
+                    .expect("expected initialized DebugDrawBuffer");
                 let count = dbg.header.count as usize;
                 assert!(count > 0 && count <= gerry_abi::DEBUG_DRAW_MAX_PRIMITIVES);
                 assert_eq!(dbg.header.dropped, 0);
@@ -3970,7 +3972,9 @@ mod runtime {
 
                 // 120Hz presentation-only frame (`steps_taken == 0`) also refreshes all 3 categories
                 let _ = sim_step_frame(1.0 / 120.0);
-                let dbg_pres = &*sim_debug_draw_ptr();
+                let dbg_pres = sim_debug_draw_ptr()
+                    .as_ref()
+                    .expect("expected initialized DebugDrawBuffer");
                 let pres_count = dbg_pres.header.count as usize;
                 assert!(pres_count > 0 && pres_count <= gerry_abi::DEBUG_DRAW_MAX_PRIMITIVES);
                 let pres_prims = &dbg_pres.prims[..pres_count];
@@ -4021,7 +4025,9 @@ mod runtime {
 
                 // Before breach: Door D blocks Corridor B / Hall A -> Arena C beacons (`0xFF33_66FF`)
                 let _ = sim_step_frame(1.0 / 60.0);
-                let dbg_closed = &*sim_debug_draw_ptr();
+                let dbg_closed = sim_debug_draw_ptr()
+                    .as_ref()
+                    .expect("expected initialized DebugDrawBuffer");
                 let cnt_closed = dbg_closed.header.count as usize;
                 assert!(cnt_closed > 0 && cnt_closed <= gerry_abi::DEBUG_DRAW_MAX_PRIMITIVES);
                 let noise_cat = gerry_abi::DEBUG_MASK_NOISE.trailing_zeros() as u16;
@@ -4054,7 +4060,9 @@ mod runtime {
                 cmd.header.count = 1;
                 let _ = sim_step_ticks(55);
 
-                let dbg_open = &*sim_debug_draw_ptr();
+                let dbg_open = sim_debug_draw_ptr()
+                    .as_ref()
+                    .expect("expected initialized DebugDrawBuffer");
                 let cnt_open = dbg_open.header.count as usize;
                 assert!(cnt_open > 0 && cnt_open <= gerry_abi::DEBUG_DRAW_MAX_PRIMITIVES);
                 assert!(
@@ -4441,7 +4449,9 @@ mod runtime {
                 );
 
                 // 3. Check debug draw LOD/LOS primitive coordinates preserve XY under dim2 vs Y-up under dim3
-                let dbg = &*sim_debug_draw_ptr();
+                let dbg = sim_debug_draw_ptr()
+                    .as_ref()
+                    .expect("expected initialized DebugDrawBuffer");
                 let cnt = dbg.header.count as usize;
                 let lod_cat = gerry_abi::DEBUG_MASK_LOD.trailing_zeros() as u16;
                 let lod_prim = dbg.prims[..cnt]
