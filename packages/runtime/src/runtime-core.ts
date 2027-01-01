@@ -2712,167 +2712,130 @@ export class EngineRuntimeCore {
     this.inputTransport.drainIntoWasm(sim.memory.buffer, sim.sim_input_ptr());
     this.applyInjectedInputIfActive(sim);
     this.lastInputDrainUs = Math.max(0, Math.round((performance.now() - tInputStart) * 1000));
+    const preStepHeldLo = this.readInputHeldLo(sim);
+    const preStepHeldHi = this.readInputHeldHi(sim);
+    const preStepLookDx = this.readInputLookDx(sim);
+    const preStepLookDy = this.readInputLookDy(sim);
+    const axesSnapshot = this.readInputAxesScratch(sim);
 
     const gameHost = this.options.gameHost;
+    const gameCtx = this.gameContext;
     const primaryFixedHook = gameHost?.stepFixedTick ?? gameHost?.fixedUpdate;
     const fixedHook = gameHost?.onBeforeFixedTick ?? primaryFixedHook;
     const dtSeconds = ticks * FIXED_STEP_DT;
+    const recordStartTick = Math.max(0, ticks - BUG_REPORT_RING_CAPACITY);
 
     let gameplayMsAcc = 0;
     let simMsAcc = 0;
     let audioMsAcc = 0;
 
-    if (this.gameContext) {
+    if (gameCtx) {
       const tFramePre = performance.now();
       if (gameHost?.onBeforeFrame) {
-        gameHost.onBeforeFrame(dtSeconds, this.gameContext);
+        gameHost.onBeforeFrame(dtSeconds, gameCtx);
       } else {
-        gameHost?.beforeStep?.(dtSeconds, this.gameContext);
+        gameHost?.beforeStep?.(dtSeconds, gameCtx);
       }
       gameplayMsAcc += performance.now() - tFramePre;
+    }
 
-      for (let t = 0; t < ticks; t++) {
-        if (fixedHook) {
-          const tGp = performance.now();
-          if (gameHost?.onBeforeFixedTick && primaryFixedHook) {
-            gameHost.onBeforeFixedTick(FIXED_STEP_DT, t, this.gameContext);
-            primaryFixedHook(FIXED_STEP_DT, t, this.gameContext);
-          } else {
-            fixedHook(FIXED_STEP_DT, t, this.gameContext);
-          }
-          gameplayMsAcc += performance.now() - tGp;
-        }
-
-        const tSim = performance.now();
-        if (typeof sim.sim_step_ticks === 'function') {
-          sim.sim_step_ticks(1);
+    for (let t = 0; t < ticks; t++) {
+      if (gameCtx && fixedHook) {
+        const tGp = performance.now();
+        if (gameHost?.onBeforeFixedTick && primaryFixedHook) {
+          gameHost.onBeforeFixedTick(FIXED_STEP_DT, t, gameCtx);
+          primaryFixedHook(FIXED_STEP_DT, t, gameCtx);
         } else {
-          sim.sim_step_frame(FIXED_STEP_DT);
+          fixedHook(FIXED_STEP_DT, t, gameCtx);
         }
-        simMsAcc += performance.now() - tSim;
-        this.checkWasmMemoryGrowth(sim);
-        this.captureRecentEventsFromWasm(sim);
-
-        const tAud = performance.now();
-        const tickAudioCount = sim.sim_audio_outbox_len();
-        if (tickAudioCount > 0) {
-          this.audioTransport.enqueueBatchFromWasmMemory(
-            sim.memory.buffer,
-            sim.sim_audio_outbox_ptr(),
-            tickAudioCount,
-          );
-          this.emittedAudioPacketsTotal += tickAudioCount;
-        }
-        audioMsAcc += performance.now() - tAud;
-
-        if (gameHost?.onAfterFixedTick) {
-          const tPostTick = performance.now();
-          gameHost.onAfterFixedTick(FIXED_STEP_DT, t, this.gameContext);
-          gameplayMsAcc += performance.now() - tPostTick;
-        }
+        gameplayMsAcc += performance.now() - tGp;
       }
 
-      const tPresSim = performance.now();
-      let presAudioCount = 0;
-      if (
-        this.renderer.isCameraPoseOverrideActive() ||
-        this.renderer.getCameraProjectionMode() === 'orthographic'
-      ) {
-        const preAudioCount = sim.sim_step_frame(0);
-        if (preAudioCount > 0) {
-          this.audioTransport.enqueueBatchFromWasmMemory(
-            sim.memory.buffer,
-            sim.sim_audio_outbox_ptr(),
-            preAudioCount,
-          );
-          this.emittedAudioPacketsTotal += preAudioCount;
-        }
-        presAudioCount = this.syncOverrideAndStepFrameZero(sim);
+      const tSim = performance.now();
+      if (typeof sim.sim_step_ticks === 'function') {
+        sim.sim_step_ticks(1);
       } else {
-        presAudioCount = sim.sim_step_frame(0);
+        sim.sim_step_frame(FIXED_STEP_DT);
       }
-      simMsAcc += performance.now() - tPresSim;
+      simMsAcc += performance.now() - tSim;
       this.checkWasmMemoryGrowth(sim);
       this.captureRecentEventsFromWasm(sim);
 
-      const tPresAud = performance.now();
-      if (presAudioCount > 0) {
+      const tAud = performance.now();
+      const tickAudioCount = sim.sim_audio_outbox_len();
+      if (tickAudioCount > 0) {
         this.audioTransport.enqueueBatchFromWasmMemory(
           sim.memory.buffer,
           sim.sim_audio_outbox_ptr(),
-          presAudioCount,
+          tickAudioCount,
         );
-        this.emittedAudioPacketsTotal += presAudioCount;
+        this.emittedAudioPacketsTotal += tickAudioCount;
       }
-      this.audioTransport.flush(sim.sim_tick_count());
-      audioMsAcc += performance.now() - tPresAud;
+      audioMsAcc += performance.now() - tAud;
 
+      if (gameCtx && gameHost?.onAfterFixedTick) {
+        const tPostTick = performance.now();
+        gameHost.onAfterFixedTick(FIXED_STEP_DT, t, gameCtx);
+        gameplayMsAcc += performance.now() - tPostTick;
+      }
+
+      if (t >= recordStartTick) {
+        this.recordTickToBugReportRing(
+          sim,
+          sim.sim_tick_count(),
+          FIXED_STEP_DT,
+          preStepHeldLo,
+          preStepHeldHi,
+          axesSnapshot,
+          t === 0 ? preStepLookDx : 0,
+          t === 0 ? preStepLookDy : 0,
+        );
+      }
+    }
+
+    const tPresSim = performance.now();
+    let presAudioCount = 0;
+    if (
+      this.renderer.isCameraPoseOverrideActive() ||
+      this.renderer.getCameraProjectionMode() === 'orthographic'
+    ) {
+      const preAudioCount = sim.sim_step_frame(0);
+      if (preAudioCount > 0) {
+        this.audioTransport.enqueueBatchFromWasmMemory(
+          sim.memory.buffer,
+          sim.sim_audio_outbox_ptr(),
+          preAudioCount,
+        );
+        this.emittedAudioPacketsTotal += preAudioCount;
+      }
+      presAudioCount = this.syncOverrideAndStepFrameZero(sim);
+    } else {
+      presAudioCount = sim.sim_step_frame(0);
+    }
+    simMsAcc += performance.now() - tPresSim;
+    this.checkWasmMemoryGrowth(sim);
+    this.captureRecentEventsFromWasm(sim);
+
+    const tPresAud = performance.now();
+    if (presAudioCount > 0) {
+      this.audioTransport.enqueueBatchFromWasmMemory(
+        sim.memory.buffer,
+        sim.sim_audio_outbox_ptr(),
+        presAudioCount,
+      );
+      this.emittedAudioPacketsTotal += presAudioCount;
+    }
+    this.audioTransport.flush(sim.sim_tick_count());
+    audioMsAcc += performance.now() - tPresAud;
+
+    if (gameCtx) {
       const tFramePost = performance.now();
       if (gameHost?.onAfterFrame) {
-        gameHost.onAfterFrame(dtSeconds, ticks, this.gameContext);
+        gameHost.onAfterFrame(dtSeconds, ticks, gameCtx);
       } else {
-        gameHost?.afterStep?.(dtSeconds, this.gameContext);
+        gameHost?.afterStep?.(dtSeconds, gameCtx);
       }
       gameplayMsAcc += performance.now() - tFramePost;
-    } else {
-      for (let t = 0; t < ticks; t++) {
-        const tSim = performance.now();
-        if (typeof sim.sim_step_ticks === 'function') {
-          sim.sim_step_ticks(1);
-        } else {
-          sim.sim_step_frame(FIXED_STEP_DT);
-        }
-        simMsAcc += performance.now() - tSim;
-        this.checkWasmMemoryGrowth(sim);
-        this.captureRecentEventsFromWasm(sim);
-
-        const tAud = performance.now();
-        const tickAudioCount = sim.sim_audio_outbox_len();
-        if (tickAudioCount > 0) {
-          this.audioTransport.enqueueBatchFromWasmMemory(
-            sim.memory.buffer,
-            sim.sim_audio_outbox_ptr(),
-            tickAudioCount,
-          );
-          this.emittedAudioPacketsTotal += tickAudioCount;
-        }
-        audioMsAcc += performance.now() - tAud;
-      }
-
-      const tPresSim = performance.now();
-      let presAudioCount = 0;
-      if (
-        this.renderer.isCameraPoseOverrideActive() ||
-        this.renderer.getCameraProjectionMode() === 'orthographic'
-      ) {
-        const preAudioCount = sim.sim_step_frame(0);
-        if (preAudioCount > 0) {
-          this.audioTransport.enqueueBatchFromWasmMemory(
-            sim.memory.buffer,
-            sim.sim_audio_outbox_ptr(),
-            preAudioCount,
-          );
-          this.emittedAudioPacketsTotal += preAudioCount;
-        }
-        presAudioCount = this.syncOverrideAndStepFrameZero(sim);
-      } else {
-        presAudioCount = sim.sim_step_frame(0);
-      }
-      simMsAcc += performance.now() - tPresSim;
-      this.checkWasmMemoryGrowth(sim);
-      this.captureRecentEventsFromWasm(sim);
-
-      const tPresAud = performance.now();
-      if (presAudioCount > 0) {
-        this.audioTransport.enqueueBatchFromWasmMemory(
-          sim.memory.buffer,
-          sim.sim_audio_outbox_ptr(),
-          presAudioCount,
-        );
-        this.emittedAudioPacketsTotal += presAudioCount;
-      }
-      this.audioTransport.flush(sim.sim_tick_count());
-      audioMsAcc += performance.now() - tPresAud;
     }
 
     this.fixedAccumulatorS = 0;
@@ -5621,7 +5584,8 @@ export class EngineRuntimeCore {
         const dv = this.getMemoryDataView(memBuf);
         if (dv.getUint32(hdrPtr + RENDER_HEADER_BYTE_OFFSETS.magic, true) === RENDER_FRAME_MAGIC) {
           const flags = dv.getUint32(hdrPtr + RENDER_HEADER_BYTE_OFFSETS.frameFlags, true);
-          if ((flags & RENDER_FRAME_FLAG_HASH_VALID) !== 0) {
+          const hdrTick = dv.getUint32(hdrPtr + RENDER_HEADER_BYTE_OFFSETS.simTick, true) >>> 0;
+          if ((flags & RENDER_FRAME_FLAG_HASH_VALID) !== 0 && hdrTick === tickU32) {
             const hLo = dv.getUint32(hdrPtr + RENDER_HEADER_BYTE_OFFSETS.stateHashLo, true);
             const hHi = dv.getUint32(hdrPtr + RENDER_HEADER_BYTE_OFFSETS.stateHashHi, true);
             stateHash = `0x${(hHi >>> 0).toString(16).padStart(8, '0')}${(hLo >>> 0).toString(16).padStart(8, '0')}`;

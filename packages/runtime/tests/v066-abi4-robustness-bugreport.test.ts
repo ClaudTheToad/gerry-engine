@@ -11,6 +11,7 @@ import {
   POLISH_RESIDENCY_FLAG_GLB_MESH,
   RENDER_BUCKET_BYTE_OFFSETS,
   RENDER_BUCKET_DESCRIPTOR_BYTES,
+  RENDER_FRAME_FLAG_HASH_VALID,
   RENDER_FRAME_HEADER_BYTES,
   RENDER_FRAME_MAGIC,
   RENDER_HEADER_BYTE_OFFSETS,
@@ -391,5 +392,188 @@ describe('@gerry-engine/runtime v0.6.6 ABI v4, Robustness & BugReport v1', () =>
     expect(JSON.stringify(report.trace)).not.toContain('player@secret.org');
     expect(report.diagnostics.polish?.simP95Us).toBeGreaterThanOrEqual(0);
     await core.dispose();
+  });
+
+  it('records paused stepTicks() ticks, commands, and stateHash checkpoints into bugreport trace ring (W3-2)', async () => {
+    const core = new EngineRuntimeCore({
+      canvas: { width: 320, height: 180 } as unknown as OffscreenCanvas,
+      width: 320,
+      height: 180,
+      headless: true,
+      deterministic: true,
+      seed: 123,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      simWasmBytesOverride: readFileSync(WASM_SIMD128_PATH),
+    });
+    await core.init();
+
+    core.injectInput({
+      heldActions: [0],
+      mouseDx: 2.5,
+      mouseDy: -1.5,
+      axes: [0.5],
+    });
+    core.enqueueGameCommand('step_cmd', { secretToken: 'Bearer abcdef123456' });
+    const stepRes = await core.stepTicks(3);
+    expect(stepRes.tickCount).toBe(3);
+    expect(stepRes.metrics.paused).toBe(true);
+
+    const capture = core.captureBugReportData();
+    expect(capture.ticks).toHaveLength(3);
+    expect(capture.ticks.map((t) => t.tick)).toEqual([1, 2, 3]);
+    expect(capture.ticks[0]?.dt).toBeCloseTo(1 / 60, 6);
+    expect(capture.ticks[0]?.actions).toEqual(['MoveForward']);
+    expect(capture.ticks[0]?.lookDelta?.[0]).toBeCloseTo(2.5, 2);
+    expect(capture.ticks[0]?.lookDelta?.[1]).toBeCloseTo(-1.5, 2);
+    expect(capture.ticks[0]?.axes?.moveX).toBeCloseTo(0.5, 3);
+    expect(capture.ticks[0]?.commands).toEqual([
+      { name: 'step_cmd', payload: { secretToken: 'Bearer abcdef123456' } },
+    ]);
+    expect(capture.ticks[1]?.lookDelta).toBeUndefined();
+    expect(capture.ticks[1]?.commands).toBeUndefined();
+    expect(capture.ticks[2]?.lookDelta).toBeUndefined();
+    expect(capture.ticks[2]?.commands).toBeUndefined();
+
+    expect(capture.checkpoints.length).toBeGreaterThanOrEqual(2);
+    expect(capture.checkpoints[0]?.tick).toBe(1);
+    expect(capture.checkpoints[0]?.stateHash).toMatch(/^0x[0-9a-f]{16}$/);
+    expect(capture.checkpoints[capture.checkpoints.length - 1]?.tick).toBe(3);
+    expect(capture.checkpoints[capture.checkpoints.length - 1]?.stateHash).toMatch(
+      /^0x[0-9a-f]{16}$/,
+    );
+    expect(capture.truthHash).toBe(
+      capture.checkpoints[capture.checkpoints.length - 1]?.stateHash,
+    );
+
+    const report = await buildBugReportV1({
+      capture,
+      crossOriginIsolated: false,
+      userAgent: 'TestAgent/1.0',
+      viewport: { width: 320, height: 180, pixelRatio: 1 },
+    });
+    expect(report.schema).toBe('gerry.bugreport/1');
+    expect(report.redacted).toBe(true);
+    expect(report.trace.schema).toBe('gerry.trace/1');
+    expect(report.trace.ticks).toHaveLength(3);
+    expect(report.trace.ticks[0]?.commands?.[0]).toEqual({
+      name: 'step_cmd',
+      payload: { secretToken: 'Bearer [REDACTED]' },
+    });
+    expect(report.trace.checkpoints.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(report.trace)).not.toContain('abcdef123456');
+
+    await core.dispose();
+  });
+
+  it('caps large paused stepTicks() batches to tail 1,800 ticks, drains commands on first recorded tick, and avoids stale header checkpoint hashes', async () => {
+    const mem = new WebAssembly.Memory({ initial: 2, maximum: 2 });
+    const dv = new DataView(mem.buffer);
+    const renderHdr = 4096;
+    const inputPtr = 512;
+    let tickCount = 0;
+
+    const writeHeader = (tick: number) => {
+      dv.setUint32(renderHdr + RENDER_HEADER_BYTE_OFFSETS.magic, RENDER_FRAME_MAGIC, true);
+      dv.setUint32(renderHdr + RENDER_HEADER_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
+      dv.setUint32(renderHdr + RENDER_HEADER_BYTE_OFFSETS.simTick, tick >>> 0, true);
+      dv.setUint32(
+        renderHdr + RENDER_HEADER_BYTE_OFFSETS.frameFlags,
+        RENDER_FRAME_FLAG_HASH_VALID,
+        true,
+      );
+      dv.setUint32(renderHdr + RENDER_HEADER_BYTE_OFFSETS.stateHashLo, (0x1000 + tick) >>> 0, true);
+      dv.setUint32(renderHdr + RENDER_HEADER_BYTE_OFFSETS.stateHashHi, 0, true);
+    };
+    writeHeader(0);
+
+    const mockSim = {
+      memory: mem,
+      sim_abi_version: () => GERRY_ABI_VERSION,
+      sim_abi_layout_hash_lo: () => GERRY_ABI_LAYOUT_HASH_LO,
+      sim_abi_layout_hash_hi: () => GERRY_ABI_LAYOUT_HASH_HI,
+      sim_init: () => {},
+      sim_input_ptr: () => inputPtr,
+      sim_input_state_ptr: () => inputPtr,
+      sim_render_header_ptr: () => renderHdr,
+      sim_audio_outbox_ptr: () => 640,
+      sim_audio_outbox_len: () => 0,
+      sim_step_frame: (dt: number) => {
+        if (dt === 0) {
+          writeHeader(tickCount);
+        } else {
+          tickCount += 1;
+          writeHeader(tickCount);
+        }
+        return 0;
+      },
+      sim_step_ticks: (n: number) => {
+        tickCount += n;
+        // Real sim_step_ticks does not update renderHdr; leave stale tick=0 hash in header
+        return 0;
+      },
+      sim_step: () => 0,
+      sim_set_camera_projection: () => {},
+      sim_total_entity_count: () => 1,
+      sim_awake_body_count: () => 1,
+      sim_tick_count: () => tickCount,
+      sim_visible_instance_count: () => 0,
+      sim_active_bucket_count: () => 0,
+      sim_static_collider_ptr: () => 0,
+      sim_static_collider_count: () => 0,
+      sim_frame_arena_used_bytes: () => 0,
+      sim_last_acoustic_rays_cast: () => 0,
+      sim_state_hash_lo: () => (0x1000 + tickCount) >>> 0,
+      sim_state_hash_hi: () => 0,
+    };
+
+    const core = new EngineRuntimeCore({
+      canvas: { width: 320, height: 180 } as unknown as OffscreenCanvas,
+      width: 320,
+      height: 180,
+      headless: true,
+      deterministic: true,
+      inputTransport: new LocalBufferInputTransport(),
+      audioTransport: new SabSpscAudioTransport(),
+      hostMode: 'main-fallback',
+      simWasmBytesOverride: WASM_SIMD128_PROBE_BYTES,
+    });
+
+    const instSpy = vi
+      .spyOn(WebAssembly, 'instantiate')
+      .mockResolvedValue({ instance: { exports: mockSim } } as never);
+    try {
+      await core.init();
+      core.enqueueGameCommand('tail_cmd', { secret: 'secret-value' });
+      const res = await core.stepTicks(1850);
+      expect(res.tickCount).toBe(1850);
+
+      const capture = core.captureBugReportData();
+      expect(capture.ticks).toHaveLength(1800);
+      expect(capture.ticks[0]?.tick).toBe(51);
+      expect(capture.ticks[1799]?.tick).toBe(1850);
+      expect(capture.ticks[0]?.commands).toEqual([
+        { name: 'tail_cmd', payload: { secret: 'secret-value' } },
+      ]);
+      expect(capture.ticks[1]?.commands).toBeUndefined();
+
+      expect(capture.checkpoints[0]).toMatchObject({
+        tick: 51,
+        stateHash: `0x00000000${(0x1000 + 51).toString(16).padStart(8, '0')}`,
+      });
+      expect(capture.checkpoints[1]).toMatchObject({
+        tick: 81,
+        stateHash: `0x00000000${(0x1000 + 81).toString(16).padStart(8, '0')}`,
+      });
+      expect(capture.checkpoints[capture.checkpoints.length - 1]).toMatchObject({
+        tick: 1850,
+        stateHash: `0x00000000${(0x1000 + 1850).toString(16).padStart(8, '0')}`,
+      });
+
+      await core.dispose();
+    } finally {
+      instSpy.mockRestore();
+    }
   });
 });
