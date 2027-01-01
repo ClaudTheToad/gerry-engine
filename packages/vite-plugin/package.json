@@ -1,8 +1,8 @@
 {
   "name": "@gerry-engine/vite-plugin",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Vite 8 plugins for Gerry Engine: COOP/COEP/CORP isolation headers, layered strict CSP, Basis ESM shim, and automatic verified Wasm resolution.",
-  "license": "CC-BY-4.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/ClaudTheToad/gerry-engine.git",
@@ -29,7 +29,7 @@
   "files": [
     "src",
     "README.md",
-    "LICENSE-CC-BY-4.0",
+    "LICENSE",
     "THIRD_PARTY_NOTICES.md"
   ],
   "engines": {

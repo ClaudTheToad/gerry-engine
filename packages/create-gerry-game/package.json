@@ -1,8 +1,8 @@
 {
   "name": "create-gerry-game",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Zero-dependency project scaffolder for standalone Gerry Engine 3D/2D WebGPU + Rust/Wasm games.",
-  "license": "CC-BY-4.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/ClaudTheToad/gerry-engine.git",
@@ -34,7 +34,7 @@
     "template",
     "release-manifest.json",
     "README.md",
-    "LICENSE-CC-BY-4.0",
+    "LICENSE",
     "THIRD_PARTY_NOTICES.md"
   ],
   "engines": {

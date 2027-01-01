@@ -1,6 +1,6 @@
-# Gerry Engine v0.6.1 — Game Builder Index (`llms.txt`)
+# Gerry Engine v0.6.2 — Game Builder Index (`llms.txt`)
 
-> High-throughput 3D & 2D WebGPU + zero-glue Rust/Wasm engine (`CC-BY-4.0`). Write gameplay in `defineGame()` (Dedicated Worker in Mode A, DOM-free), boot lazily via `createGame()`, and verify deterministically via `gerry` CLI `--json`.
+> High-throughput 3D & 2D WebGPU + zero-glue Rust/Wasm engine (`MIT`). Write gameplay in `defineGame()` (Dedicated Worker in Mode A, DOM-free), boot lazily via `createGame()`, and verify deterministically via `gerry` CLI `--json`.
 
 ## Schemas (Draft 2020-12)
 

@@ -1,6 +1,6 @@
 # `@gerry-engine/audio-host`
 
-Low-level browser & worker WebAudio/Wasm host for the `#![no_std]` `gerry-audio-dsp` 3D psychoacoustic synthesizer & mixer (`v0.6.1`).
+Low-level browser & worker WebAudio/Wasm host for the `#![no_std]` `gerry-audio-dsp` 3D psychoacoustic synthesizer & mixer (`v0.6.2`).
 
 ## Exports
 
@@ -17,4 +17,4 @@ Low-level browser & worker WebAudio/Wasm host for the `#![no_std]` `gerry-audio-
 
 ## License
 
-Licensed under `CC-BY-4.0`. See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.
+Licensed under `MIT`. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.

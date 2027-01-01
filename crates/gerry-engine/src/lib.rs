@@ -1,4 +1,4 @@
-//! Unified Rust Facade Crate for **Gerry Engine** (`v0.6.1`, `CC-BY-4.0`).
+//! Unified Rust Facade Crate for **Gerry Engine** (`v0.6.2`, `MIT`).
 //!
 //! `gerry-engine` re-exports the core Gerry Engine Rust crates behind one dependency with
 //! unified feature flags and zero `#[no_mangle]` or `#[panic_handler]` collisions:
@@ -46,7 +46,7 @@ compile_error!(
 /// Crate version string from Cargo package metadata.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Crate SPDX license identifier from Cargo package metadata (`CC-BY-4.0`).
+/// Crate SPDX license identifier from Cargo package metadata (`MIT`).
 pub const LICENSE: &str = env!("CARGO_PKG_LICENSE");
 
 /// Canonical crate package name (`gerry-engine`).
@@ -184,7 +184,7 @@ mod tests {
             VERSION.split('.').count() >= 3,
             "Expected semver version string, got {VERSION}"
         );
-        assert_eq!(LICENSE, "CC-BY-4.0");
+        assert_eq!(LICENSE, "MIT");
 
         let flags = active_features();
         assert_eq!(flags.abi, cfg!(feature = "abi"));

@@ -1,6 +1,6 @@
 # `gerry-sim`
 
-Data-oriented 3D & 2D AoSoA simulation, tiered Rapier (`0.36.1`) & Parry (`0.31.1`) physics, flow-field navigation, scalable AI, SIMD128 / presentation-only relaxed-SIMD frustum culling, and 5-ray BVH acoustic occlusion for **Gerry Engine** (`v0.6.1`).
+Data-oriented 3D & 2D AoSoA simulation, tiered Rapier (`0.36.1`) & Parry (`0.31.1`) physics, flow-field navigation, scalable AI, SIMD128 / presentation-only relaxed-SIMD frustum culling, and 5-ray BVH acoustic occlusion for **Gerry Engine** (`v0.6.2`).
 
 Built as a zero-glue Wasm `cdylib` (fixed `32.0 MiB` / `512`-page non-shared linear memory, `0` JS imports, `0` steady-state heap allocations) and embeddable Rust `rlib` (`#[cfg(not(target_arch = "wasm32"))]` host lock protected).
 
@@ -21,4 +21,4 @@ Built as a zero-glue Wasm `cdylib` (fixed `32.0 MiB` / `512`-page non-shared lin
 
 ## License
 
-Licensed under `CC-BY-4.0` ([Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/)). See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.
+Licensed under `MIT`. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.

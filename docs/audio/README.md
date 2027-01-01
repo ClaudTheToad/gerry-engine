@@ -86,4 +86,4 @@ Measurements below were collected on the bundled Wasm artifact (`gerry_audio_dsp
 
 ## License
 
-Licensed under `CC-BY-4.0` ([Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/)). See [`LICENSE-CC-BY-4.0`](../../LICENSE-CC-BY-4.0) and [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).
+Licensed under `MIT`. See [`LICENSE`](../../LICENSE) and [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).

@@ -19,4 +19,4 @@ renderer.setAnimationLoop((dt) => audio.update(dt / 1000));
 
 ## License
 
-Licensed under `CC-BY-4.0`. See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.
+Licensed under `MIT`. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.

@@ -1,6 +1,6 @@
 # `@gerry-engine/ui-layer`
 
-Tier-1 compositor-isolated HTML/CSS pause menu, keybind remapper, audio mixer, touch controls, and gameplay HUD overlays with zero per-frame DOM reflows (`v0.6.1`).
+Tier-1 compositor-isolated HTML/CSS pause menu, keybind remapper, audio mixer, touch controls, and gameplay HUD overlays with zero per-frame DOM reflows (`v0.6.2`).
 
 ## Key Exports
 
@@ -8,4 +8,4 @@ Tier-1 compositor-isolated HTML/CSS pause menu, keybind remapper, audio mixer, t
 - **`TouchControls`**: Pointer-captured virtual twin-stick & action triggers (`>= 48px` targets) for coarse-pointer mobile devices and `?preset=mobile`.
 - **Styles & HUD helpers**: `acquireSharedStyles`, `releaseSharedStyles`, `SLICE_STRINGS`, `SoundRadar`, `CaptionBox`, HUD & card primitives.
 
-Licensed under `CC-BY-4.0`. See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.
+Licensed under `MIT`. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.

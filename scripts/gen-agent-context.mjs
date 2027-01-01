@@ -256,7 +256,7 @@ export function generateApiCheatsheet(repoRoot) {
     [...info.fields.map((f) => f.name), ...[...info.subObjects.keys()]].sort().join(', ');
 
   const lines = [
-    '# Gerry Engine v0.6.1 API Cheatsheet',
+    '# Gerry Engine v0.6.2 API Cheatsheet',
     '',
     'Generated mechanically from `packages/gameplay/src/types.ts` and `packages/cli/src/index.mjs`. Do not edit by hand.',
     '',

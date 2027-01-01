@@ -274,7 +274,7 @@ describe('cooker sync (--sync-cooker-only) & SHA-256 parity guard', () => {
       JSON.stringify({
         name: '@gerry-engine/cli',
         type: 'module',
-        license: 'CC-BY-4.0',
+        license: 'MIT',
         repository: {
           type: 'git',
           url: 'https://github.com/ClaudTheToad/gerry-engine.git',
@@ -286,7 +286,7 @@ describe('cooker sync (--sync-cooker-only) & SHA-256 parity guard', () => {
           './schemas/*': './schemas/*',
         },
         publishConfig: { access: 'public', provenance: true },
-        files: ['src', 'schemas', 'LICENSE-CC-BY-4.0', 'THIRD_PARTY_NOTICES.md'],
+        files: ['src', 'schemas', 'LICENSE', 'THIRD_PARTY_NOTICES.md'],
       }),
       'utf8',
     );

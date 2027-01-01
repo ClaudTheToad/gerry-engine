@@ -1,4 +1,4 @@
-# Gerry Engine v0.6.1 Look-Dev Showcase
+# Gerry Engine v0.6.2 Look-Dev Showcase
 
 Minimal standalone 3D example (`src/game.ts` under 30 lines) demonstrating:
 
@@ -22,4 +22,4 @@ node packages/cli/bin/gerry.mjs sim examples/lookdev-showcase/src/game.ts --tick
 
 ## License
 
-Licensed under `CC-BY-4.0`. See [`LICENSE-CC-BY-4.0`](../../LICENSE-CC-BY-4.0) and [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).
+Licensed under `MIT`. See [`LICENSE`](../../LICENSE) and [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).

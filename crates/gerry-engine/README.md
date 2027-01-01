@@ -1,22 +1,22 @@
 # `gerry-engine`
 
-Unified Rust facade crate for **Gerry Engine** (`v0.6.1`), re-exporting cross-layer binary ABI contracts (`gerry-abi`), the AoSoA + Rapier/Parry simulation engine (`gerry-sim`), and the `#![no_std]` 3D spatial audio DSP engine (`gerry-audio-dsp`) behind a single dependency with unified feature flags and zero symbol or panic-handler collisions.
+Unified Rust facade crate for **Gerry Engine** (`v0.6.2`), re-exporting cross-layer binary ABI contracts (`gerry-abi`), the AoSoA + Rapier/Parry simulation engine (`gerry-sim`), and the `#![no_std]` 3D spatial audio DSP engine (`gerry-audio-dsp`) behind a single dependency with unified feature flags and zero symbol or panic-handler collisions.
 
 ## Installation
 
 ```toml
 [dependencies]
-gerry-engine = "0.6.1"
+gerry-engine = "0.6.2"
 ```
 
 Or enable only the subsystems you need:
 
 ```toml
 # Pure #![no_std] ABI types only
-gerry-engine = { version = "0.6.1", default-features = false, features = ["abi"] }
+gerry-engine = { version = "0.6.2", default-features = false, features = ["abi"] }
 
 # Deterministic 2D simulation + 3D spatial audio with IMA-ADPCM encoder
-gerry-engine = { version = "0.6.1", default-features = false, features = ["abi", "sim", "audio", "dim2", "deterministic", "audio-encoder"] }
+gerry-engine = { version = "0.6.2", default-features = false, features = ["abi", "sim", "audio", "dim2", "deterministic", "audio-encoder"] }
 ```
 
 ## Feature Flags
@@ -109,4 +109,4 @@ Minimum Supported Rust Version: **1.90.0** (`edition = "2021"`).
 
 ## License
 
-Licensed under **CC-BY-4.0** ([`LICENSE-CC-BY-4.0`](../../LICENSE-CC-BY-4.0)).
+Licensed under **MIT** ([`LICENSE`](../../LICENSE)).

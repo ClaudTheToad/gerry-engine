@@ -1,6 +1,6 @@
 # create-gerry-game
 
-Zero-dependency project scaffolder for standalone **Gerry Engine v0.6.1** games (`npm create gerry-game`).
+Zero-dependency project scaffolder for standalone **Gerry Engine v0.6.2** games (`npm create gerry-game`).
 
 ## Usage
 
@@ -27,4 +27,4 @@ Generates a standalone Vite 8 + TypeScript + Playwright project with COOP/COEP +
 
 ## License
 
-Licensed under `CC-BY-4.0`. See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.
+Licensed under `MIT`. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.

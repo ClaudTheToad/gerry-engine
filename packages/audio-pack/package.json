@@ -1,7 +1,7 @@
 {
   "name": "@gerry-engine/audio-pack",
-  "version": "0.6.1",
-  "license": "CC-BY-4.0",
+  "version": "0.6.2",
+  "license": "MIT",
   "description": "Zero-dependency Node CLI & library to pack WAV audio assets into 4:1 IMA-ADPCM .gab soundbanks matching @gerry-engine/audio & gerry-audio-dsp.",
   "repository": {
     "type": "git",
@@ -39,7 +39,7 @@
   },
   "files": [
     "dist",
-    "LICENSE-CC-BY-4.0",
+    "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "README.md"
   ],

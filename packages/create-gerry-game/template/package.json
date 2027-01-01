@@ -1,7 +1,7 @@
 {
   "name": "{{PROJECT_NAME}}",
-  "version": "0.6.1",
-  "license": "CC-BY-4.0",
+  "version": "0.6.2",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {

@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-**Gerry Engine** is licensed under the [Creative Commons Attribution 4.0 International Public License](./LICENSE-CC-BY-4.0) (`CC-BY-4.0`).
+**Gerry Engine** is licensed under the [MIT License](./LICENSE) (`MIT`).
 
 Compiled binary release artifacts (`gerry-engine-wasm-*.tar.gz`, standalone `.wasm` binaries) and bundled web application distributions (`gerry-engine-sandbox-*.tar.gz`) statically link or minify third-party open-source components listed below. When redistributing compiled `gerry_sim_*.wasm` binaries (which statically link Apache-2.0-only physics/math crates such as `rapier3d`, `parry3d`, `nalgebra`, `simba`, and `approx`) or minified sandbox bundles, you must comply with the applicable Apache-2.0, MIT, BSD-3-Clause, and Zlib license conditions and retain these notices.
 
@@ -412,4 +412,4 @@ PBR textures, lighting HDRI, and auxiliary architectural/industrial props source
 
 ### 4.3 Custom-Authored Decal Atlas, Diegetic Telemetry & Procedural `.gab` Audio Banks
 
-The *Foundry Breach* Clustered OBB PBR decal atlas (`foundry-decal-albedo.png`, `foundry-decal-orm.png`) and diegetic `CORE BREACH` CRT telemetry textures were generated with Nano Banana (`image-generator`), composited and channel-packed with mipmap edge-bleed in Krita `5.2.13`, and released under Gerry Engine's `CC-BY-4.0` license. The 4 synthesized 48 kHz IMA-ADPCM `.gab` spatial audio banks (`reactor_turbine.gab`, `beacon_pulse.gab`, `vault_hydraulic.gab`, `anvil_clap.gab`) in `assets/foundry/` were procedurally generated for Gerry Engine and are likewise released under `CC-BY-4.0`.
+The *Foundry Breach* Clustered OBB PBR decal atlas (`foundry-decal-albedo.png`, `foundry-decal-orm.png`) and diegetic `CORE BREACH` CRT telemetry textures were generated with Nano Banana (`image-generator`), composited and channel-packed with mipmap edge-bleed in Krita `5.2.13`, and released under Gerry Engine's `MIT` license. The 4 synthesized 48 kHz IMA-ADPCM `.gab` spatial audio banks (`reactor_turbine.gab`, `beacon_pulse.gab`, `vault_hydraulic.gab`, `anvil_clap.gab`) in `assets/foundry/` were procedurally generated for Gerry Engine and are likewise released under `MIT`.

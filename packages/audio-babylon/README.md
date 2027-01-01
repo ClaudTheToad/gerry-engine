@@ -14,4 +14,4 @@ scene.onBeforeRenderObservable.add(() => audio.update(engine.getDeltaTime() / 10
 
 ## License
 
-Licensed under `CC-BY-4.0`. See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.
+Licensed under `MIT`. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.

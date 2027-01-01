@@ -40,12 +40,12 @@ Crates are published via `rust-lang/crates-io-auth-action` (OIDC Trusted Publish
 
 - Worker/worklet references become `new URL('./<entry>.js', import.meta.url).href`.
 - `basis_transcoder.wasm` is copied into `packages/renderer-webgpu/dist/basis_transcoder.wasm` and loaded via `new URL('./basis_transcoder.wasm', import.meta.url).href` (preserving strict `connect-src 'self'` CSP).
-- `scripts/verify-packages.mjs` enforces `exports`, `types`, `files`, `publishConfig` (`access: "public"`, `provenance: true`), `LICENSE-CC-BY-4.0`, `THIRD_PARTY_NOTICES.md`, zero `postinstall` scripts, and clean `dist/` output.
+- `scripts/verify-packages.mjs` enforces `exports`, `types`, `files`, `publishConfig` (`access: "public"`, `provenance: true`), `LICENSE`, `THIRD_PARTY_NOTICES.md`, zero `postinstall` scripts, and clean `dist/` output.
 
 ### First-Time Trusted Publishing Bootstrap
 
 npm and crates.io require a package/crate to exist before configuring an OIDC Trusted Publisher:
 
-1. Perform the initial bootstrap publish (`0.6.1` for new packages/crates such as `gerry-engine`) with a short-lived 2FA/granular token (local or protected environment), then revoke the token immediately.
+1. Perform the initial bootstrap publish (`0.6.1`/`0.6.2` for new packages/crates such as `gerry-engine`) with a short-lived 2FA/granular token (local or protected environment), then revoke the token immediately.
 2. Register `publish.yml` (`environment: npm` / `environment: crates-io`) as the Trusted Publisher on each npm package and crates.io crate.
 3. Subsequent releases publish purely via short-lived OIDC tokens with zero long-lived secrets stored in GitHub Actions.

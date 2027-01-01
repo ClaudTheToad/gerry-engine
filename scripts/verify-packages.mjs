@@ -2,7 +2,7 @@
 /**
  * Validates npm package publishability across `packages/*`:
  * - `exports`, `types`, `files`, `publishConfig` (`access: "public"`, `provenance: true`)
- * - `LICENSE-CC-BY-4.0`, `THIRD_PARTY_NOTICES.md` presence and `files` inclusion
+ * - `LICENSE`, `THIRD_PARTY_NOTICES.md` presence and `files` inclusion
  * - Effective entrypoints (`main`, `types`, `bin`, `exports`) exist on disk
  * - Zero `postinstall` scripts and zero `?worker&url` / base64 Wasm inside `dist/`
  *
@@ -20,7 +20,7 @@ const __dirname = dirname(__filename);
 const DEFAULT_REPO_ROOT = resolve(__dirname, '..');
 
 const EXPECTED_REPO_URL = 'https://github.com/ClaudTheToad/gerry-engine.git';
-const REQUIRED_NOTICES = ['LICENSE-CC-BY-4.0', 'THIRD_PARTY_NOTICES.md'];
+const REQUIRED_NOTICES = ['LICENSE', 'THIRD_PARTY_NOTICES.md'];
 
 function extractExportTargets(exportsField, acc = []) {
   if (typeof exportsField === 'string') {
@@ -208,8 +208,8 @@ export function verifySinglePackage(pkgDir, options = {}) {
   if (pkg.type !== 'module') {
     errors.push(`Expected "type": "module", got '${pkg.type}'`);
   }
-  if (pkg.license !== 'CC-BY-4.0') {
-    errors.push(`Expected "license": "CC-BY-4.0", got '${pkg.license}'`);
+  if (pkg.license !== 'MIT') {
+    errors.push(`Expected "license": "MIT", got '${pkg.license}'`);
   }
   if (pkg.repository?.url !== EXPECTED_REPO_URL) {
     errors.push(`Expected repository.url '${EXPECTED_REPO_URL}', got '${pkg.repository?.url}'`);

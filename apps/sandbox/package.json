@@ -1,8 +1,8 @@
 {
   "name": "@gerry-engine/sandbox",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Gerry Engine interactive WebGPU + Rust/Wasm showcase featuring The Foundry Breach (3D) and Sector 2D for desktop and mobile browsers.",
-  "license": "CC-BY-4.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/ClaudTheToad/gerry-engine.git",

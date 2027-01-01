@@ -132,4 +132,4 @@ When publishing a new fork or repository instance:
 
 ## License
 
-By contributing to Gerry Engine, you agree that your contributions will be licensed under the [Creative Commons Attribution 4.0 International License (`CC-BY-4.0`)](./LICENSE-CC-BY-4.0).
+By contributing to Gerry Engine, you agree that your contributions will be licensed under the [MIT License](./LICENSE).

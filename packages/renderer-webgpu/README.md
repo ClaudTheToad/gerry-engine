@@ -1,6 +1,6 @@
 # `@gerry-engine/renderer-webgpu`
 
-Dual-tier `three@0.188.0` WebGPU (`StorageBufferAttribute`) / WebGL 2 (`2048 × 64` `RGBA32F DataTexture`) renderer for Gerry Engine `v0.6.1`, with `reversedDepthBuffer`, `HalfFloatType` HDR/IBL, TSL instancing, unified Look-Dev & procedural atmosphere, zero-sampler surface quality, SOTA post-processing, GPU/CPU VFX & ribbons, SH9 probes, IGN LOD cross-fade, CSM shadows, CSP-safe KTX2/GLB streaming, and zero-GC telemetry HUD.
+Dual-tier `three@0.188.0` WebGPU (`StorageBufferAttribute`) / WebGL 2 (`2048 × 64` `RGBA32F DataTexture`) renderer for Gerry Engine `v0.6.2`, with `reversedDepthBuffer`, `HalfFloatType` HDR/IBL, TSL instancing, unified Look-Dev & procedural atmosphere, zero-sampler surface quality, SOTA post-processing, GPU/CPU VFX & ribbons, SH9 probes, IGN LOD cross-fade, CSM shadows, CSP-safe KTX2/GLB streaming, and zero-GC telemetry HUD.
 
 ## Key Features
 
@@ -10,4 +10,4 @@ Dual-tier `three@0.188.0` WebGPU (`StorageBufferAttribute`) / WebGL 2 (`2048 × 
 - **Dual-Tier VFX & Ribbons (`VfxSystem`)**: Strict lazy GPU compute `vec4` SoA + indirect instancing (`VfxParticlesGpu`, up to `16,384` particles) on WebGPU, zero-alloc CPU SoA fallback (`VfxParticlesCpu`) on WebGL 2/mobile, camera-facing `VfxRibbons`, `4×4` flipbook atlas, and dynamic E3 soft-particle depth fading (`wantsSoftDepth`).
 - **Clustered Forward+, SH9 Probes, Static World & IGN LOD Cross-Fade**: `256` lights + `256` OBB projected PBR decals in `70 KiB` GPU buffers + pooled `2048×2048` 4-tap PCF spot shadow atlas, `Sh9ProbeVolumeSet` (`<= 8` UBO probes), `StaticWorldChunkBuilder` (`<= 12` draws/chunk, cooked `extras.gerryLods`), `applyIgnLodCrossFadeNode`, `HeroSkinningManager`, `CohortIndirectCuller`, `NavDebugOverlay`, `DebugDrawOverlay`, `CspSafeKTX2Loader` + `AssetStreamer`, and `ZeroGcTelemetryHud`.
 
-Licensed under `CC-BY-4.0`. See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.
+Licensed under `MIT`. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.

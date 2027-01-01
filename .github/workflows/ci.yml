@@ -50,9 +50,10 @@ jobs:
       - name: Verify publishable npm package manifests
         run: node scripts/verify-packages.mjs --allow-missing-notices --allow-missing-dist
 
-      - name: Verify canonical CC-BY-4.0 license file
+      - name: Verify canonical MIT license file
         run: |
-          test -f LICENSE-CC-BY-4.0
+          test -f LICENSE
+          ! test -e LICENSE-CC-BY-4.0
           ! test -e LICENSE-MIT
           ! test -e LICENSE-APACHE
 

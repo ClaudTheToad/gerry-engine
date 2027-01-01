@@ -35,4 +35,4 @@ Cook `.gscene.json` scenes into single-fetch binary `.gscnb` containers under `p
 
 ## License
 
-Licensed under `CC-BY-4.0` ([Creative Commons Attribution 4.0 International](https://creativecommons.org/licenses/by/4.0/)). See `LICENSE-CC-BY-4.0`.
+Licensed under the [MIT License](https://opensource.org/licenses/MIT). See `LICENSE`.

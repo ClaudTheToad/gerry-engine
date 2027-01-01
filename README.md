@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/branding/gerry-engine-banner.png" alt="Gerry Engine v0.6.1 — High-Throughput 3D/2D WebGPU & Rust/Wasm Game Engine for Desktop & Mobile" width="100%" />
+  <img src="docs/branding/gerry-engine-banner.png" alt="Gerry Engine v0.6.2 — High-Throughput 3D/2D WebGPU & Rust/Wasm Game Engine for Desktop & Mobile" width="100%" />
 </p>
 
 <h1 align="center">Gerry Engine</h1>
@@ -10,16 +10,16 @@
 
 <p align="center">
   <a href="https://github.com/ClaudTheToad/gerry-engine/actions/workflows/ci.yml"><img src="https://github.com/ClaudTheToad/gerry-engine/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/ClaudTheToad/gerry-engine/releases"><img src="https://img.shields.io/github/v/release/ClaudTheToad/gerry-engine?include_prereleases&amp;sort=semver" alt="Release v0.6.1" /></a>
+  <a href="https://github.com/ClaudTheToad/gerry-engine/releases"><img src="https://img.shields.io/github/v/release/ClaudTheToad/gerry-engine?include_prereleases&amp;sort=semver" alt="Release v0.6.2" /></a>
   <a href="#built-for-mobile-games--cross-platform-web"><img src="https://img.shields.io/badge/platform-Desktop%20%26%20Mobile%20WebGPU%20%7C%20WebGL%202-F59E0B.svg" alt="Desktop and Mobile WebGPU / WebGL 2 Ready" /></a>
-  <a href="#license"><img src="https://img.shields.io/badge/license-CC--BY--4.0-lightgrey.svg" alt="License: CC-BY-4.0" /></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
   <a href="./rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.90%2B-orange.svg" alt="Rust MSRV: 1.90+" /></a>
   <a href="./.nvmrc"><img src="https://img.shields.io/badge/node-%5E22.22.2%20%7C%20%5E24.15.0%20%7C%20%3E%3D26-brightgreen.svg" alt="Node: ^22.22.2 | ^24.15.0 | >=26" /></a>
 </p>
 
 <p align="center">
   <a href="#quickstart-in-30-lines">Quickstart</a> ·
-  <a href="#whats-new-in-v06--v061">What's New (v0.6.1)</a> ·
+  <a href="#whats-new-in-v06--v062">What's New (v0.6.2)</a> ·
   <a href="#capabilities--possibilities">Capabilities</a> ·
   <a href="#built-for-mobile-games--cross-platform-web">Mobile &amp; PWAs</a> ·
   <a href="#crates--packages">Rust &amp; npm Packages</a> ·
@@ -28,11 +28,11 @@
   <a href="#documentation--governance">Docs</a>
 </p>
 
-Welcome to **Gerry Engine (`v0.6.1`)** — a high-throughput 3D and 2D game engine pairing a fixed-memory **Rust (`>= 1.90` MSRV, `wasm32-unknown-unknown` `simd128` + call-graph-verified presentation-only `relaxed-simd`)** simulation & AI core, **Three.js `r188` (`WebGPURenderer` + TSL + automatic WebGL 2 `RGBA32F DataTexture` fallback)**, and a **`#![no_std]` `AudioWorklet` 3D Psychoacoustic DSP (`8–192 kHz`)** over lock-free cache-aligned shared-memory ABIs.
+Welcome to **Gerry Engine (`v0.6.2`)** — a high-throughput 3D and 2D game engine pairing a fixed-memory **Rust (`>= 1.90` MSRV, `wasm32-unknown-unknown` `simd128` + call-graph-verified presentation-only `relaxed-simd`)** simulation & AI core, **Three.js `r188` (`WebGPURenderer` + TSL + automatic WebGL 2 `RGBA32F DataTexture` fallback)**, and a **`#![no_std]` `AudioWorklet` 3D Psychoacoustic DSP (`8–192 kHz`)** over lock-free cache-aligned shared-memory ABIs.
 
 Whether you are shipping an **installable mobile PWA**, a **50,000-entity action arena**, a **deterministic 2D platformer**, or embedding standalone **3D occluded spatial audio** in Three.js or Babylon.js, Gerry Engine keeps runtime overhead, eager bundle startup (`<= 160 KiB` Mode A gate with `0` eager Three.js imports), and garbage collection out of your frame budget.
 
-- **Try the Local Showcase (`pnpm dev`)**: Launch the refreshed `v0.6.1` *The Foundry Breach* (3D) and *Sector 2D* interactive showcases at `http://127.0.0.1:5173/`, featuring the sleek `v0.6.1` `#ge-boot-curtain` launch card, zero-reflow `#ge-welcome-card` quick actions (*Tour 3D*, *Free FPS*, *Sector 2D*, *Look-Dev*, *VFX Demo*, *Inspector*, *Mobile Mode*), and 4-tab Live Inspector *(a hosted playable link is planned separately after retiring GitHub Pages)*.
+- **Try the Local Showcase (`pnpm dev`)**: Launch the refreshed `v0.6.2` *The Foundry Breach* (3D) and *Sector 2D* interactive showcases at `http://127.0.0.1:5173/`, featuring the sleek `v0.6.2` `#ge-boot-curtain` launch card, zero-reflow `#ge-welcome-card` quick actions (*Tour 3D*, *Free FPS*, *Sector 2D*, *Look-Dev*, *VFX Demo*, *Inspector*, *Mobile Mode*), and 4-tab Live Inspector *(a hosted playable link is planned separately after retiring GitHub Pages)*.
 - **Quick Showcase URL Presets**: `?tour=0` (Start in Free FPS) · `?dim=2` (*Sector 2D* Showcase) · `?dim=2&bundle=0` (Loose `.gscene.json` Source) · `?inspector=0` (Hide Live Inspector) · `?preset=mobile` (Mobile-Balanced) · `?forceWebGL=1` (WebGL 2 Fallback) · `?forceModeB=1` (Main-Thread Fallback) · `?noPost=1` (Direct Swapchain) · `?nav=1` (Flow-Field Overlay) · `?noHud=1` (Hide Telemetry HUD)
 
 ---
@@ -80,14 +80,14 @@ export default defineGame(
 
 ---
 
-## What's New in v0.6 & v0.6.1
+## What's New in v0.6 & v0.6.2
 
 - **Unified Look-Dev & Procedural Atmosphere (`@gerry-engine/runtime/look`, `tsl-atmosphere.ts`)**: Six canonical presets (`foundry-breach`, `golden-hour`, `alpine-daylight`, `overcast-noir`, `neon-cyber`, `studio-clean`), live zero-recompile `g.scene.applyLookPreset()` / `g.scene.setLook()`, `SkyAtmosphereController` (PMREM sky IBL + `clampSunElevationDeg` `[-5, 85]` deg), branchless fog (`none | linear | exp2 | height` with directional inscattering), `agx | aces | neutral` tone mapping, white balance, Lift/Gamma/Gain + `.cube` 3D LUT color grading, and a live 4-tab Inspector (`Render & Bundle`, `AI & Nav`, `Audio & Hash`, `Look-Dev`).
 - **Surface Quality, Specular AA & Hex Anti-Tiling (`tsl-surface-quality.ts`)**: Kaplanyan/Vlachos screen-space geometric Specular AA (`specularAa: true` and `gerry cook mesh --specular-aa` with `0.08` roughness floor), Desktop-WebGPU Mikkelsen 3-tap simplex hex anti-tiling (`antiTiling: 'hex'`), VAT per-instance `variation`/`fx` pulses, and **`9` deterministic zero-fetch `PROCEDURAL_MATERIAL_PRESETS`** (`concrete`, `wet-asphalt`, `brushed-metal`, `industrial-grate`, `painted-steel`, `matte-ceramic`, `terracotta`, `anodized-metal`, `weathered-concrete`).
 - **SOTA Post-Processing, Godrays, SH9 Probes & LOD Fade**: Pure-TS `EngineSmaaNode` (`64×32` SearchTex & `160×560` AreaTex), `WebGlSsaoNode` (8-sample Vogel disk + 4-tap depth-aware upsample), `ContactShadowsNode`, `DualKawaseBloomNode` (13-tap Karis-weighted), `DepthAwareAoBlurNode` (`R8` ping-pong + directional sky bent factor), `EngineGodraysNode` (`0.25×` raymarch/radial shafts), `MacklinLocalVolumetricNode` (`<= 4` nearest lights), `EngineRcasNode` (5-tap FidelityFX RCAS), `Sh9ProbeVolumeSet` (`<= 8` Sloan SH9 UBO irradiance probes with `0` extra samplers), and `applyIgnLodCrossFadeNode` (Jimenez IGN LOD cross-fade).
 - **Hybrid GPU/CPU VFX & Ribbons (`g.vfx`)**: Simulation-thread `g.vfx` facade (`burst`, `spawnEmitter`, `attachTrail`, `spawnTrail`, presets `spark | smoke | flame | shockwave | muzzle | debris`) backed by `VfxParticlesGpu` (WebGPU compute `vec4` SoA + Indirect Instancing up to `16,384` particles), `VfxParticlesCpu` (`2,048`-particle SoA fallback), and `VfxRibbons` (`64` trails × `32` points with camera-aligned strips and soft depth fade).
-- **New `gerry-engine` Rust Facade Crate (`crates/gerry-engine`)**: Unified `0.6.1` Cargo crate re-exporting `abi`, `sim`, `audio` (`gerry-audio-dsp` linked cleanly without `c-abi` collisions), non-`wasm32` `AudioDsp`, `EngineFeatureFlags`, `active_features()`, and `prelude` — `#![no_std]` when `sim` is disabled.
-- **Refreshed Studio Homepage, Offline SDK & `CC-BY-4.0`**: Upgraded `apps/sandbox` launch card and zero-reflow `#ge-welcome-card` quick actions, offline self-contained SDK bundle (`pnpm build:bundle` / `scripts/sdk-bootstrap/`), cross-OS CLI hardening, and full repository migration to **Creative Commons Attribution 4.0 International (`CC-BY-4.0`)** ([`LICENSE-CC-BY-4.0`](./LICENSE-CC-BY-4.0)).
+- **New `gerry-engine` Rust Facade Crate (`crates/gerry-engine`)**: Unified `0.6.2` Cargo crate re-exporting `abi`, `sim`, `audio` (`gerry-audio-dsp` linked cleanly without `c-abi` collisions), non-`wasm32` `AudioDsp`, `EngineFeatureFlags`, `active_features()`, and `prelude` — `#![no_std]` when `sim` is disabled.
+- **Refreshed Studio Homepage, Offline SDK & Permissive `MIT` License (`0.6.2`)**: Upgraded `apps/sandbox` launch card and zero-reflow `#ge-welcome-card` quick actions, offline self-contained SDK bundle (`pnpm build:bundle` / `scripts/sdk-bootstrap/`), cross-OS CLI hardening, and full repository migration to the permissive **MIT License** ([`LICENSE`](./LICENSE)).
 
 ---
 
@@ -110,7 +110,7 @@ export default defineGame(
 
 | Crate | Kind | Purpose |
 | :--- | :--- | :--- |
-| [`gerry-engine`](./crates/gerry-engine/README.md) | Facade library *(new in v0.6.1)* | Unified Rust entry point (`abi`, `sim`, `audio`, non-`wasm32` `AudioDsp`, `EngineFeatureFlags`, `prelude`); `#![no_std]` without `sim` |
+| [`gerry-engine`](./crates/gerry-engine/README.md) | Facade library *(published on crates.io)* | Unified Rust entry point (`abi`, `sim`, `audio`, non-`wasm32` `AudioDsp`, `EngineFeatureFlags`, `prelude`); `#![no_std]` without `sim` |
 | [`gerry-abi`](./crates/gerry-abi/README.md) | `#![no_std]` ABI contract | `#[repr(C)]` POD buffers (`InputFrameState`, `RenderFrameHeader`, `PhysicsQueryBuffer`, `AudioSpscRingBuffer`), bitfields, and TS codegen source |
 | [`gerry-sim`](./crates/gerry-sim/README.md) | Library & `cdylib` Wasm | 50k AoSoA ECS, `rapier3d`/`rapier2d` physics, `NavWorld`, `AiWorld`, Lengyel SIMD culling, `TransformHierarchy`, and `parry::Bvh` acoustics |
 | [`gerry-audio-dsp`](./crates/gerry-audio-dsp/README.md) | `#![no_std]` library & `cdylib` | Zero-glue 64-voice `8–192 kHz` 3D psychoacoustic AudioWorklet DSP, IMA-ADPCM/Opus streaming, Cytomic SVF/MagLS HRTF, Jot FDN, BS.1770-4 limiter |
@@ -182,7 +182,7 @@ g.ai.agents.set(bot, { faction: 2, brain: 3, flags: 3 }); // Utility + Nav
 
 ### *The Foundry Breach* & *Sector 2D* Showcases (`apps/sandbox`)
 
-- **Refreshed v0.6.1 Studio Launch & Single-Fetch `.gscnb` Container**: Boots cleanly through the redesigned `v0.6.1` `#ge-boot-curtain` launch card into either `?tour=1` (4-stop guided tour), `?tour=0` (Free FPS), or `?dim=2` (*Sector 2D — Tiled Breach*), paired with a zero-reflow `#ge-welcome-card` quick-action panel (*Tour 3D*, *Free FPS*, *Sector 2D*, *Look-Dev* live tab, *VFX Demo*, *Inspector*, *Mobile Mode*), zero-reload 4-tab Live Inspector (`Render & Bundle`, `AI & Nav`, `Audio & Hash`, `Look-Dev`, with `?noBoot=1&companion=1` `BroadcastChannel` pop-out), `SoundRadar`, and `CaptionBox`.
+- **Refreshed Studio Launch & Single-Fetch `.gscnb` Container**: Boots cleanly through the redesigned `v0.6.2` `#ge-boot-curtain` launch card into either `?tour=1` (4-stop guided tour), `?tour=0` (Free FPS), or `?dim=2` (*Sector 2D — Tiled Breach*), paired with a zero-reflow `#ge-welcome-card` quick-action panel (*Tour 3D*, *Free FPS*, *Sector 2D*, *Look-Dev* live tab, *VFX Demo*, *Inspector*, *Mobile Mode*), zero-reload 4-tab Live Inspector (`Render & Bundle`, `AI & Nav`, `Audio & Hash`, `Look-Dev`, with `?noBoot=1&companion=1` `BroadcastChannel` pop-out), `SoundRadar`, and `CaptionBox`.
 - **3-Zone Architectural Scene, 47-Shape GCOL & Clustered Forward+**: Driven by [`foundry-breach.gscnb`](./apps/sandbox/public/assets/foundry-breach.gscnb) (`5,937,968 B` / `5.66 MiB`, 18 entries, cooked from [`foundry-breach.gscene.json`](./assets/foundry/foundry-breach.gscene.json)) and [`sector-2d.gscnb`](./apps/sandbox/public/assets/sector-2d.gscnb) (`4,608 B`), **`21` Clustered Forward+ lights** (`15` mobile) + live **`128`-Light Surge** (`[L]`), **`18` OBB PBR decals** (`[X]` runtime stamp), **GTAO** (`[O]`) / **WebGL SSAO**, **SMAA**, **DualBloom**, **Godrays**, **SH9 probes**, **RCAS**, and **VFX bursts/ribbons**.
 - **Toggleable Vault Door, 4 `.gab` Banks & Spatial Audio (`g.scene.emitterVoice`)**: Armored Vault Door updates `sim_scene_group_set` simultaneously across Rapier3D physics, `NavWorld` (`[H]` hazard), and 5-ray `parry::Bvh` acoustic occlusion (`>= 0.85` sealed -> `<= 0.1` open), paired with `4` 48 kHz IMA-ADPCM `.gab` banks, `3` Jot FDN reverb zones, `[P]` Doppler drone, `[M]` Mix Presets (`Normal` / `Combat Breach` / `Helmet Muffle`), and `[U]` 80-voice cascade.
 - **Multi-Goal VAT Squads, `SkinnedMesh` Heroes & Sector 2D**: Spawns `4,096` mobile / `12,288` desktop `gerry.vat/1` drones partitioned across `4` `NavFieldSolver` slots + `NavTileCache` squads, `5` tactical roles, `3` static BTs, Free FPS `KinematicCharacterController`, `overlapSphere` shockwave (`[B]`/`Space`), `raycast` laser (`[R]`/RMB), 5-joint rig (`[J]`), Depth-3 turret (`[T]`), and Tiled `.tmj`-driven *Sector 2D*.
@@ -241,7 +241,7 @@ Condition 3D/2D assets, inspect scenes, execute headless games, and drive AI age
 
 | Domain | Crate / Package | Key Mechanisms |
 | :--- | :--- | :--- |
-| **Rust Facade & Cross-Layer ABI** | `crates/gerry-engine` (`0.6.1`)<br>`crates/gerry-abi` (`#![no_std]`)<br>`@gerry-engine/abi`<br>`crates/xtask` | Unified `gerry-engine` crate (`abi`, `sim`, `audio` w/out `c-abi`, non-`wasm32` `AudioDsp`, `EngineFeatureFlags`, `prelude`). Byte-exact `#[repr(C)]` contracts verified by `offset_of!` & `xtask codegen-abi --check`; `xtask build-wasm` emits **6 zero-glue Wasm targets** (`dim3`, `dim2`, `audio-dsp`, `audio-dsp.lite`, `--deterministic`, `--include-slice`) with two-pass `wasm-opt -O3`, post-opt Section 3/8/9 `relaxed-simd` call-graph isolation, metadata stripping, non-shared 32-bit memory, `.data` caps, and path scrubbing. |
+| **Rust Facade & Cross-Layer ABI** | `crates/gerry-engine` (`0.6.2`)<br>`crates/gerry-abi` (`#![no_std]`)<br>`@gerry-engine/abi`<br>`crates/xtask` | Unified `gerry-engine` crate (`abi`, `sim`, `audio` w/out `c-abi`, non-`wasm32` `AudioDsp`, `EngineFeatureFlags`, `prelude`). Byte-exact `#[repr(C)]` contracts verified by `offset_of!` & `xtask codegen-abi --check`; `xtask build-wasm` emits **6 zero-glue Wasm targets** (`dim3`, `dim2`, `audio-dsp`, `audio-dsp.lite`, `--deterministic`, `--include-slice`) with two-pass `wasm-opt -O3`, post-opt Section 3/8/9 `relaxed-simd` call-graph isolation, metadata stripping, non-shared 32-bit memory, `.data` caps, and path scrubbing. |
 | **Simulation, Physics & AI** | `crates/gerry-sim` (`cdylib`, `32 MiB` Wasm memory) | `50,000`-entity 2-stream `Chunk4` `.bss` AoSoA world, 3-level `HiBitSet64`, `256 KiB` `FrameBumpArena` (`0` steady-state heap allocs), `rapier3d`/`rapier2d 0.36.1` (`10,000` bodies, `PhysicsQueryBuffer`, `KinematicCharacterController`, `ImpulseJointSet`, `glam/libm` in `deterministic`) + `40,000` `simd128` crowd entities, lazy `TransformHierarchy`, `NavWorld` (`1.678 MiB`), `AiWorld` (`2.60 MiB`), Lengyel 6-plane SIMD culling, `leaf_id`-filtered 5-ray `parry::Bvh` acoustics, and **`0`** `relaxed-simd` ops in physics/acoustics/AI/nav/simulation. |
 | **Rendering, Look-Dev & VFX** | `@gerry-engine/renderer-webgpu`<br>`tools/asset-cooker` | `three@0.188.0` `WebGPURenderer` (`reversedDepthBuffer`, `HalfFloatType` HDR/IBL, **Clustered Forward+** `256` lights + `256` decals, `2048×2048` PCF spot shadow atlas, **GTAO** + **WebGL SSAO**, `CSMShadowNode`, **SMAA**, **ContactShadows**, **DualKawaseBloom**, **Godrays** + **Macklin** local volumetrics, `AgX`/`ACES`/`Neutral` + 3D `.cube` LUTs, **RCAS**, **SH9 probes**, **IGN LOD fade**), `tsl-atmosphere.ts` + `./look`, `tsl-surface-quality.ts` (`Specular AA` + hex anti-tiling + `9` procedural PBR presets), `VfxSystem` (GPU SoA compute + CPU fallback + `VfxRibbons`), `CohortIndirectCuller` + `RGBA32F DataTexture` WebGL 2 fallback, `--cook-mesh --specular-aa`, and `.gscnb` bundles. |
 | **3D Audio DSP** | `crates/gerry-audio-dsp` (`#![no_std]`, `64 MiB` / `20 MiB` lite)<br>`@gerry-engine/audio-host`<br>`@gerry-engine/audio` | Synchronous zero-glue `WebAssembly.Instance(mod, {})` inside CSP-safe bundled ES `AudioWorkletProcessor` (`worklet-entry.js`) with lazy `./uploader` & `./gate`, **`8–192 kHz`** scaling, `64` + `8` steal-fade SIMD voices, Cytomic SVF occlusion + per-bus LPF, cubic Lagrange FIR Woodworth ITD + Cytomic MagLS HRTF, Jot 8-line Householder FDN reverb, 5-bus priority ducking + `Master`, BS.1770-4 true-peak limiter, BVH `BoxOccluders`, `MixSnapshotManager`, and `.gab` / WebCodecs **Opus** streaming. |
@@ -255,7 +255,7 @@ Condition 3D/2D assets, inspect scenes, execute headless games, and drive AI age
 Artifact size telemetry tracked in `release-manifest.json` (regenerated during release builds via `scripts/gen-claims.mjs`), alongside Criterion native simulation, AI/navigation, Audio DSP Gate 0.4, and suite measurements (`rustc 1.98.1`, `pnpm 10.22.0`, `Vite 8.4.6`, `Vitest 5.1.2`, `Playwright 1.66.1`, AMD Ryzen 9 7950X3D workstation):
 
 <!-- claims:start -->
-<!-- Generated from release-manifest.json (v0.6.1) — do not edit by hand -->
+<!-- Generated from release-manifest.json (v0.6.2) — do not edit by hand -->
 
 | Artifact | Raw | Gzip-9 | Brotli-11 | SHA-256 (prefix) |
 | :--- | ---: | ---: | ---: | :--- |
@@ -356,7 +356,7 @@ pnpm audit --audit-level=high
 pnpm cook:asset --self-test
 pnpm build
 node packages/cli/bin/gerry.mjs doctor --bundle apps/sandbox/dist --json
-# node scripts/bump-version.mjs --check 0.6.1 ; node scripts/gen-claims.mjs --sizes <size-report.json> --check --require-markers
+# node scripts/bump-version.mjs --check 0.6.2 ; node scripts/gen-claims.mjs --sizes <size-report.json> --check --require-markers
 
 # 4. Playwright E2E, naming & repo configuration guards, or launch local dev server
 pnpm test:e2e --project=hardware-gpu
@@ -404,14 +404,14 @@ See [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) for deployment setup and header
 
 - **Node 24 SHA-Pinned CI & Cloudflare Pages**: [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) verifies MSRV `1.90.0` across all host/feature/`wasm32` targets, Binaryen `version_134.a`, Rust & npm security audits, `build-plugin.mjs --check`, Verdaccio `create-gerry-game` E2E scaffolds, and Playwright suites.
 - **Two-Job Signed Releases (`v*.*.*`) & Trusted Publishing**:
-  - Pushing a semver tag (`git tag v0.6.1 && git push origin v0.6.1`) runs [`.github/workflows/release.yml`](./.github/workflows/release.yml): enforces tag parity (`Cargo.toml`, workspace `package.json`, `CHANGELOG.md` `## [0.6.1]`), builds deterministic `-I 'gzip -n'` tarballs (`gerry-engine-wasm-<ver>.tar.gz`, `gerry-engine-sandbox-<ver>.tar.gz`, `gerry-engine-template-<ver>.tar.gz`, bundling `LICENSE-CC-BY-4.0` and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)) plus `.crate` archives (`gerry-abi`, `gerry-audio-dsp`, `gerry-sim`, `gerry-engine`), emits `SHA256SUMS.txt` + Sigstore OIDC `attestation.sigstore.json`, and creates a draft release.
+  - Pushing a semver tag (`git tag v0.6.2 && git push origin v0.6.2`) runs [`.github/workflows/release.yml`](./.github/workflows/release.yml): enforces tag parity (`Cargo.toml`, workspace `package.json`, `CHANGELOG.md` `## [0.6.2]`), builds deterministic `-I 'gzip -n'` tarballs (`gerry-engine-wasm-<ver>.tar.gz`, `gerry-engine-sandbox-<ver>.tar.gz`, `gerry-engine-template-<ver>.tar.gz`, bundling `LICENSE` and [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)) plus `.crate` archives (`gerry-abi`, `gerry-audio-dsp`, `gerry-sim`, `gerry-engine`), emits `SHA256SUMS.txt` + Sigstore OIDC `attestation.sigstore.json`, and creates a draft release.
   - Publishing the GitHub Release triggers [`.github/workflows/publish.yml`](./.github/workflows/publish.yml) to verify Sigstore attestations and publish Rust crates (`gerry-abi` -> `gerry-audio-dsp` + `gerry-sim` -> `gerry-engine`) and npm ESM packages via OIDC Trusted Publishing ([`docs/PUBLISHING.md`](./docs/PUBLISHING.md)).
   - Verify downloaded release assets:
     ```bash
     sha256sum --check SHA256SUMS.txt
-    gh attestation verify gerry-engine-wasm-v0.6.1.tar.gz --repo ClaudTheToad/gerry-engine --signer-workflow ClaudTheToad/gerry-engine/.github/workflows/release.yml --bundle attestation.sigstore.json
-    gh attestation verify gerry-engine-sandbox-v0.6.1.tar.gz --repo ClaudTheToad/gerry-engine --signer-workflow ClaudTheToad/gerry-engine/.github/workflows/release.yml --bundle attestation.sigstore.json
-    gh attestation verify gerry-engine-template-v0.6.1.tar.gz --repo ClaudTheToad/gerry-engine --signer-workflow ClaudTheToad/gerry-engine/.github/workflows/release.yml --bundle attestation.sigstore.json
+    gh attestation verify gerry-engine-wasm-v0.6.2.tar.gz --repo ClaudTheToad/gerry-engine --signer-workflow ClaudTheToad/gerry-engine/.github/workflows/release.yml --bundle attestation.sigstore.json
+    gh attestation verify gerry-engine-sandbox-v0.6.2.tar.gz --repo ClaudTheToad/gerry-engine --signer-workflow ClaudTheToad/gerry-engine/.github/workflows/release.yml --bundle attestation.sigstore.json
+    gh attestation verify gerry-engine-template-v0.6.2.tar.gz --repo ClaudTheToad/gerry-engine --signer-workflow ClaudTheToad/gerry-engine/.github/workflows/release.yml --bundle attestation.sigstore.json
     ```
 - **Brand Assets & Fork Utility**: Brand SVGs/PNGs live in [`docs/branding/`](./docs/branding/); downstream forks can run `pnpm configure:repo --owner <owner> --repo gerry-engine --email <email>`.
 
@@ -427,6 +427,6 @@ See [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md) for deployment setup and header
 
 ## License
 
-**Gerry Engine** is licensed under the [Creative Commons Attribution 4.0 International License (`CC-BY-4.0`)](./LICENSE-CC-BY-4.0).
+**Gerry Engine** is licensed under the [MIT License](./LICENSE).
 
 Third-party crates, JS dependencies, fonts, and runtime components included in compiled binaries and bundled web artifacts remain governed by their respective licenses; see [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).

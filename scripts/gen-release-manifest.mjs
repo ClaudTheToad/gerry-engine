@@ -3,7 +3,7 @@
  * Generates and verifies deterministic `release-manifest.json` for Gerry Engine.
  *
  * Usage:
- *   node scripts/gen-release-manifest.mjs [--version 0.6.1] [--tag v0.6.1] [--wasm-dir packages/abi/wasm] [--release-dir release-dist] [--out release-dist/release-manifest.json] [--sync-cli] [--check <path>]
+ *   node scripts/gen-release-manifest.mjs [--version 0.6.2] [--tag v0.6.2] [--wasm-dir packages/abi/wasm] [--release-dir release-dist] [--out release-dist/release-manifest.json] [--sync-cli] [--check <path>]
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -78,7 +78,7 @@ export function atomicWriteFile(absPath, content) {
 
 export function readWorkspaceVersionAndAbi(repoRoot) {
   const cargoTomlPath = resolve(repoRoot, 'Cargo.toml');
-  let engine = '0.6.1';
+  let engine = '0.6.2';
   if (existsSync(cargoTomlPath)) {
     const cargo = readFileSync(cargoTomlPath, 'utf8');
     const match = /\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"/m.exec(cargo);

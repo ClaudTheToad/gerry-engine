@@ -1,6 +1,6 @@
 # @gerry-engine/mcp
 
-Model Context Protocol (MCP) server, live browser/WebGPU visual-proof harness, headless DSP audio-proof verifier, isolated simulation worker pool, and documentary Recursive Self-Improvement (RSI) engine for **Gerry Engine v0.6.1**.
+Model Context Protocol (MCP) server, live browser/WebGPU visual-proof harness, headless DSP audio-proof verifier, isolated simulation worker pool, and documentary Recursive Self-Improvement (RSI) engine for **Gerry Engine v0.6.2**.
 
 ## Core Subpaths
 
@@ -14,4 +14,4 @@ Model Context Protocol (MCP) server, live browser/WebGPU visual-proof harness, h
 - Loopback-only live preview URLs (`http://127.0.0.1:*` / `http://localhost:*`), optional `--read-only` mode, secret redaction, and 512 KiB `CallToolResult` payload guard.
 - Per-session atomic PID lockfiles (`sessions/<sessionId>.pid.json`), file-based concurrency slots (max 2 live browsers, 4 sim workers, 10-min idle TTL), and cross-platform process-tree reaping (`taskkill /PID ... /T /F` on Windows, `process.kill(-pid, 'SIGKILL')` on POSIX).
 
-Licensed under `CC-BY-4.0`. See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.
+Licensed under `MIT`. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.

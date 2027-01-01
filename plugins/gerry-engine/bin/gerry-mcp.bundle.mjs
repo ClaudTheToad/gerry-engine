@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// gerry-plugin-source-sha256: 2863c8773499df2855b022503c0713e7f219e93bc1b931bd46620d286a23623b
+// gerry-plugin-source-sha256: 9ac01de673cf8be6f46963672c2cf2a1ddc1db6dc8d0dd5a30ee626b48f1fb13
 import { Readable, Writable } from "node:stream";
 import { ServerResponse, createServer } from "node:http";
 import { Http2ServerRequest, constants } from "node:http2";
@@ -43171,7 +43171,7 @@ var init_register = __esmMin((async () => {
 function createMcpServerForContext(ctx) {
 	const server = new McpServer({
 		name: "gerry-engine",
-		version: "0.6.1"
+		version: "0.6.2"
 	}, {
 		capabilities: {
 			tools: {},
@@ -43435,7 +43435,7 @@ async function startMcpServer(argvOrOpts = [], deps = {}) {
 		version: false
 	};
 	if (parsedMeta.version) {
-		process.stdout.write("0.6.1\n");
+		process.stdout.write("0.6.2\n");
 		return 0;
 	}
 	if (parsedMeta.help) {
