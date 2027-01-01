@@ -50,11 +50,14 @@ mod imp {
 
         #[inline(always)]
         pub fn load_array(arr: &[f32; 4]) -> Self {
+            // SAFETY: `v128_load` handles unaligned 16-byte loads on wasm32 (`align=1` load instruction)
+            // across the full `[f32; 4]` (16 bytes) lifetime-valid slice.
             unsafe { Self(v128_load(arr.as_ptr() as *const v128)) }
         }
 
         #[inline(always)]
         pub fn store_array(self, out: &mut [f32; 4]) {
+            // SAFETY: `v128_store` handles unaligned 16-byte stores to an exclusive `&mut [f32; 4]`.
             unsafe {
                 v128_store(out.as_mut_ptr() as *mut v128, self.0);
             }

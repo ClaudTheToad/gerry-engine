@@ -113,10 +113,12 @@ impl Default for DistanceParams {
 
 /// Maximum ITD delay in samples (`128.0` covers `0.6558 ms * 192 kHz = 125.92` without clipping).
 pub const MAX_ITD_DELAY_SAMPLES: f32 = 128.0;
+pub const SPEED_OF_SOUND_MPS: f32 = 343.3;
 
 #[derive(Copy, Clone)]
 pub struct ListenerState {
     pub pos: [f32; 3],
+    pub vel: [f32; 3],
     pub rot_quat: [f32; 4],
     pub right: [f32; 3],
     pub up: [f32; 3],
@@ -129,6 +131,7 @@ impl ListenerState {
     pub const fn zeroed() -> Self {
         Self {
             pos: [0.0; 3],
+            vel: [0.0; 3],
             rot_quat: [0.0; 4],
             right: [0.0; 3],
             up: [0.0; 3],
@@ -140,6 +143,7 @@ impl ListenerState {
     pub const fn new() -> Self {
         Self {
             pos: [0.0, 0.0, 0.0],
+            vel: [0.0, 0.0, 0.0],
             rot_quat: [0.0, 0.0, 0.0, 1.0],
             right: [1.0, 0.0, 0.0],
             up: [0.0, 1.0, 0.0],
@@ -156,6 +160,13 @@ impl ListenerState {
     pub fn set_pos(&mut self, pos: [f32; 3]) {
         if pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite() {
             self.pos = pos;
+        }
+    }
+
+    #[inline]
+    pub fn set_vel(&mut self, vel: [f32; 3]) {
+        if vel[0].is_finite() && vel[1].is_finite() && vel[2].is_finite() {
+            self.vel = vel;
         }
     }
 
@@ -199,6 +210,81 @@ impl Default for ListenerState {
     #[inline]
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Computes clamped Doppler pitch multiplier from radial velocities along listener -> source.
+#[inline]
+pub fn compute_doppler_pitch(
+    listener_pos: [f32; 3],
+    listener_vel: [f32; 3],
+    src_pos: [f32; 3],
+    src_vel: [f32; 3],
+) -> f32 {
+    let dx = src_pos[0] - listener_pos[0];
+    let dy = src_pos[1] - listener_pos[1];
+    let dz = src_pos[2] - listener_pos[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if dist_sq <= 1.0e-8 || !dist_sq.is_finite() {
+        return 1.0;
+    }
+    let inv_d = 1.0 / fast_sqrt(dist_sq);
+    let ux = dx * inv_d;
+    let uy = dy * inv_d;
+    let uz = dz * inv_d;
+
+    let max_rel = SPEED_OF_SOUND_MPS * 0.85;
+    let v_l = clamp_f32(
+        listener_vel[0] * ux + listener_vel[1] * uy + listener_vel[2] * uz,
+        -max_rel,
+        max_rel,
+    );
+    let v_s = clamp_f32(
+        src_vel[0] * ux + src_vel[1] * uy + src_vel[2] * uz,
+        -max_rel,
+        max_rel,
+    );
+    clamp_f32(
+        (SPEED_OF_SOUND_MPS + v_l) / (SPEED_OF_SOUND_MPS + v_s),
+        0.25,
+        4.0,
+    )
+}
+
+/// Computes directional cone attenuation multiplier (`[outer_gain..=1.0]`).
+#[inline]
+pub fn compute_cone_gain(
+    listener_pos: [f32; 3],
+    src_pos: [f32; 3],
+    cone_dir: [f32; 3],
+    inner_cos: f32,
+    outer_cos: f32,
+    outer_gain: f32,
+) -> f32 {
+    let dx = listener_pos[0] - src_pos[0];
+    let dy = listener_pos[1] - src_pos[1];
+    let dz = listener_pos[2] - src_pos[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if dist_sq <= 1.0e-8 || !dist_sq.is_finite() {
+        return 1.0;
+    }
+    let inv_d = 1.0 / fast_sqrt(dist_sq);
+    let cos_theta = clamp_f32(
+        (dx * cone_dir[0] + dy * cone_dir[1] + dz * cone_dir[2]) * inv_d,
+        -1.0,
+        1.0,
+    );
+    let inner = clamp_f32(inner_cos, -1.0, 1.0);
+    let outer = clamp_f32(outer_cos, -1.0, inner);
+    let og = clamp_f32(outer_gain, 0.0, 1.0);
+    if cos_theta >= inner {
+        1.0
+    } else if cos_theta <= outer {
+        og
+    } else {
+        let denom = (inner - outer).max(1.0e-5);
+        let t = clamp_f32((cos_theta - outer) / denom, 0.0, 1.0);
+        og + t * (1.0 - og)
     }
 }
 
@@ -356,7 +442,7 @@ pub fn compute_3d_spatial_targets_with_distance(
     let direct_occ_atten = (1.0 - 0.4988 * obs_only) * db_to_linear(-18.0 * occ);
     let rev_occ_atten = db_to_linear(-9.0 * occ); // Obstruction does NOT attenuate reverb!
 
-    let clean_base = clamp_f32(base_gain, 0.0, 2.0);
+    let clean_base = clamp_f32(base_gain, 0.0, 4.0);
     let direct_amp = clean_base * dist_gain * direct_occ_atten;
     // Reverb gain intentionally omits `inv_att` so Direct-to-Reverb ratio cues physical distance.
     let reverb_gain = clean_base * clamp_f32(reverb_send, 0.0, 1.0) * far_fade * rev_occ_atten;

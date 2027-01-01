@@ -12,15 +12,31 @@ const BABYLON_DIST = resolve(import.meta.dirname, '../../audio-babylon/dist');
 describe('Published dist/ Standard ESM & Vite 8 Consumer Integration', () => {
   it('emits clean multi-entry dist/ without Vite ?worker&url query strings and self-contained worklet-entry.js', async () => {
     const indexJs = readFileSync(resolve(HOST_DIST, 'index.js'), 'utf8');
+    const hostJs = readFileSync(resolve(HOST_DIST, 'host.js'), 'utf8');
     const uploaderJs = readFileSync(resolve(HOST_DIST, 'pcm-uploader.js'), 'utf8');
     const gateJs = readFileSync(resolve(HOST_DIST, 'gate-0-4-browser.js'), 'utf8');
     const workletJs = readFileSync(resolve(HOST_DIST, 'worklet-entry.js'), 'utf8');
+    const collectImportedChunks = (entrySrc: string): string => {
+      let combined = entrySrc;
+      for (const m of entrySrc.matchAll(/\.\/(chunks\/[^"']+\.js)/g)) {
+        combined += '\n' + readFileSync(resolve(HOST_DIST, m[1]!), 'utf8');
+      }
+      return combined;
+    };
+    const hostTransitive = collectImportedChunks(hostJs);
     expect(indexJs).not.toContain('?worker&url');
+    expect(hostJs).not.toContain('?worker&url');
     expect(indexJs).toContain('worklet-entry.js');
-    expect(indexJs).toContain('gerry_audio_dsp.wasm');
-    expect(indexJs).toContain('gerry_audio_dsp.lite.wasm');
+    expect(hostJs).toContain('worklet-entry.js');
+    expect(hostJs).toContain('gerry_audio_dsp.wasm');
+    expect(hostJs).toContain('gerry_audio_dsp.lite.wasm');
     expect(indexJs).not.toContain('OfflineAudioContext');
     expect(indexJs).not.toContain('uploadImaAdpcmAsset requires');
+    expect(hostTransitive).not.toContain('OfflineAudioContext');
+    expect(hostTransitive).not.toContain('uploadImaAdpcmAsset requires');
+    expect(hostTransitive).not.toContain('EngineAudioWorkletKernel');
+    expect(existsSync(resolve(HOST_DIST, 'host.js'))).toBe(true);
+    expect(existsSync(resolve(HOST_DIST, 'host.d.ts'))).toBe(true);
     expect(uploaderJs).toContain('uploadImaAdpcmAsset');
     expect(gateJs).toContain('OfflineAudioContext');
     expect(gateJs).not.toContain('./chunks/worklet-url');
@@ -83,6 +99,7 @@ describe('Published dist/ Standard ESM & Vite 8 Consumer Integration', () => {
 
       setupPkg('audio-host', HOST_DIST, {
         '.': { import: './dist/index.js', types: './dist/index.d.ts' },
+        './host': { import: './dist/host.js', types: './dist/host.d.ts' },
         './worklet-entry': { import: './dist/worklet-entry.js' },
         './uploader': { import: './dist/pcm-uploader.js', types: './dist/pcm-uploader.d.ts' },
         './gate': { import: './dist/gate-0-4-browser.js', types: './dist/gate-0-4-browser.d.ts' },
@@ -154,6 +171,7 @@ describe('Published dist/ Standard ESM & Vite 8 Consumer Integration', () => {
             sideEffects: ['./dist/worklet-entry.js'],
             exports: {
               '.': { import: './dist/index.js', types: './dist/index.d.ts' },
+              './host': { import: './dist/host.js', types: './dist/host.d.ts' },
               './worklet-entry': { import: './dist/worklet-entry.js' },
               './uploader': { import: './dist/pcm-uploader.js', types: './dist/pcm-uploader.d.ts' },
               './gate': { import: './dist/gate-0-4-browser.js', types: './dist/gate-0-4-browser.d.ts' },
@@ -170,7 +188,7 @@ describe('Published dist/ Standard ESM & Vite 8 Consumer Integration', () => {
       writeFileSync(
         join(tempDir, 'main.js'),
         [
-          `import { AudioEngineHost, resolveDefaultAudioWasmUrl } from '@gerry-engine/audio-host';`,
+          `import { AudioEngineHost, resolveDefaultAudioWasmUrl } from '@gerry-engine/audio-host/host';`,
           `export async function bootSlim(uploadWanted, gateWanted) {`,
           `  const wasmUrl = resolveDefaultAudioWasmUrl('lite');`,
           `  if (uploadWanted) return import('@gerry-engine/audio-host/uploader');`,

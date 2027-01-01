@@ -8,17 +8,28 @@ import {
   AUDIO_SPSC_MASK,
   AUDIO_SPSC_TOTAL_BYTES,
   AUDIO_SPSC_U32_INDEX,
+  AUDIO_TRANSFER_ABI_MAJOR_MASK,
+  AUDIO_TRANSFER_ABI_MAJOR_SHIFT,
   AUDIO_TRANSFER_BATCH_BYTE_OFFSETS,
   AUDIO_TRANSFER_BATCH_CAPACITY,
   AUDIO_TRANSFER_BATCH_TOTAL_BYTES,
+  AUDIO_TRANSFER_FLAG_REVERB_ACTIVE,
+  AUDIO_TRANSFER_FLAG_TELEMETRY_PROBE,
   AUDIO_TRANSFER_POOL_BUFFERS,
   AUDIO_VOICE_ENDED_RING_CAPACITY,
   AUDIO_VOICE_ENDED_RING_MASK,
   AudioOpcode,
+  DSP_ABI_LAYOUT_HASH_HI,
+  DSP_ABI_LAYOUT_HASH_LO,
+  DSP_ABI_VERSION,
+  DSP_ABI_VERSION_MAJOR,
   isAudioFlagLooping,
   unpackAudioBusId,
   unpackAudioPriorityTier,
 } from './abi.generated';
+
+const MODE_B_ABI_HEADER_FLAGS =
+  ((DSP_ABI_VERSION_MAJOR & 0xff) << AUDIO_TRANSFER_ABI_MAJOR_SHIFT) >>> 0;
 
 export interface VoiceEndedRangeResult {
   seq: number;
@@ -37,6 +48,12 @@ export interface AudioTelemetrySnapshot {
   droppedPackets: number;
   voiceEndedSeq: number;
   lastEndedVoiceId: number;
+  stolenVoicesCount: number;
+  overrunCount: number;
+  limiterGrQ16: number;
+  limiterGrDb: number;
+  dspDroppedPackets: number;
+  reverbActiveFlag: number;
 }
 
 export function createEmptyAudioTelemetry(): AudioTelemetrySnapshot {
@@ -50,6 +67,12 @@ export function createEmptyAudioTelemetry(): AudioTelemetrySnapshot {
     droppedPackets: 0,
     voiceEndedSeq: 0,
     lastEndedVoiceId: 0,
+    stolenVoicesCount: 0,
+    overrunCount: 0,
+    limiterGrQ16: 0,
+    limiterGrDb: 0,
+    dspDroppedPackets: 0,
+    reverbActiveFlag: 0,
   };
 }
 
@@ -85,6 +108,13 @@ export function readSabAudioTelemetry(
   out.droppedPackets = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.droppedPackets) >>> 0;
   out.voiceEndedSeq = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.voiceEndedSeq) >>> 0;
   out.lastEndedVoiceId = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.lastEndedVoiceId) >>> 0;
+  out.stolenVoicesCount = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.stolenVoicesCount) >>> 0;
+  out.overrunCount = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.overrunCount) >>> 0;
+  const grQ16 = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.limiterGrQ16) >>> 0;
+  out.limiterGrQ16 = grQ16;
+  out.limiterGrDb = grQ16 / 65_536;
+  out.dspDroppedPackets = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.dspDroppedPackets) >>> 0;
+  out.reverbActiveFlag = Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.reverbActiveFlag) >>> 0;
   return out;
 }
 
@@ -189,6 +219,19 @@ export function validateAudioSpscRingSab(sab: SharedArrayBuffer): Uint32Array {
   if (mask !== AUDIO_SPSC_MASK) {
     throw new RangeError(
       `Invalid AudioSpscRingBuffer capacityMask: expected ${AUDIO_SPSC_MASK}, got ${mask}`,
+    );
+  }
+  const abiVersion = Atomics.load(u32, AUDIO_SPSC_U32_INDEX.dspAbiVersion) >>> 0;
+  if (abiVersion !== DSP_ABI_VERSION) {
+    throw new RangeError(
+      `GE_ABI_MISMATCH: AudioSpscRingBuffer ABI version mismatch: expected 0x${DSP_ABI_VERSION.toString(16)}, got 0x${abiVersion.toString(16)}`,
+    );
+  }
+  const hashLo = Atomics.load(u32, AUDIO_SPSC_U32_INDEX.layoutHashLo) >>> 0;
+  const hashHi = Atomics.load(u32, AUDIO_SPSC_U32_INDEX.layoutHashHi) >>> 0;
+  if (hashLo !== (DSP_ABI_LAYOUT_HASH_LO >>> 0) || hashHi !== (DSP_ABI_LAYOUT_HASH_HI >>> 0)) {
+    throw new RangeError(
+      `GE_ABI_MISMATCH: AudioSpscRingBuffer layout hash mismatch: expected 0x${(DSP_ABI_LAYOUT_HASH_HI >>> 0).toString(16).padStart(8, '0')}${(DSP_ABI_LAYOUT_HASH_LO >>> 0).toString(16).padStart(8, '0')}, got 0x${hashHi.toString(16).padStart(8, '0')}${hashLo.toString(16).padStart(8, '0')}`,
     );
   }
   return u32;
@@ -584,13 +627,21 @@ export class SabSpscAudioTransport implements AudioCommandTransport {
   private cachedSrcBuffer: ArrayBufferLike | null = null;
   private cachedSrcU32: Uint32Array | null = null;
 
-  public constructor(existingSab?: SharedArrayBuffer) {
+  public constructor(existingSab?: SharedArrayBuffer, sampleRateHz = 48_000) {
     if (!existingSab) {
       this.ownsHostFlags = true;
       this.sharedRingBuffer = new SharedArrayBuffer(AUDIO_SPSC_TOTAL_BYTES);
       this.u32 = new Uint32Array(this.sharedRingBuffer);
       Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.capacityMask, AUDIO_SPSC_MASK);
       Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.magic, AUDIO_SPSC_MAGIC);
+      Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.dspAbiVersion, DSP_ABI_VERSION);
+      Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.layoutHashLo, DSP_ABI_LAYOUT_HASH_LO >>> 0);
+      Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.layoutHashHi, DSP_ABI_LAYOUT_HASH_HI >>> 0);
+      Atomics.store(
+        this.u32,
+        AUDIO_SPSC_U32_INDEX.sampleRateHz,
+        Number.isFinite(sampleRateHz) && sampleRateHz > 0 ? Math.round(sampleRateHz) >>> 0 : 48_000,
+      );
       Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.head, 0);
       Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.tail, 0);
       Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.droppedPackets, 0);
@@ -603,6 +654,12 @@ export class SabSpscAudioTransport implements AudioCommandTransport {
       this.localHead = Atomics.load(this.u32, AUDIO_SPSC_U32_INDEX.head) >>> 0;
       this.cachedTail = Atomics.load(this.u32, AUDIO_SPSC_U32_INDEX.tail) >>> 0;
       this.observedSuspended = isSabHostSuspended(this.u32);
+    }
+  }
+
+  public setSampleRateHz(sampleRateHz: number): void {
+    if (this.ownsHostFlags && !this.producerDetached && Number.isFinite(sampleRateHz) && sampleRateHz > 0) {
+      Atomics.store(this.u32, AUDIO_SPSC_U32_INDEX.sampleRateHz, Math.round(sampleRateHz) >>> 0);
     }
   }
 
@@ -810,6 +867,11 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
   private lastStreamRefillMask = 0;
   private lastVoiceEndedSeq = 0;
   private lastEndedVoiceId = 0;
+  private lastStolenVoicesCount = 0;
+  private lastOverrunCount = 0;
+  private lastLimiterGrQ16 = 0;
+  private lastDspDroppedPackets = 0;
+  private lastReverbActiveFlag = 0;
   private readonly lastVoiceEndedRingPacked = new Uint32Array(16);
 
   private cachedSrcBuffer: ArrayBufferLike | null = null;
@@ -877,6 +939,12 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
     const view = new Uint32Array(buf);
     if (view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.magic >>> 2] === AUDIO_SPSC_MAGIC) {
       const flags = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2]! >>> 0;
+      const abiMajor = (flags & AUDIO_TRANSFER_ABI_MAJOR_MASK) >>> AUDIO_TRANSFER_ABI_MAJOR_SHIFT;
+      if (abiMajor !== 0 && abiMajor !== DSP_ABI_VERSION_MAJOR) {
+        throw new RangeError(
+          `GE_ABI_MISMATCH: Mode B AudioTransferBatchHeader ABI major mismatch: expected ${DSP_ABI_VERSION_MAJOR}, got ${abiMajor}`,
+        );
+      }
       this.lastActiveVoices = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.activeVoices >>> 2]!;
       this.lastQuantumUsQ8 = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.quantumUsQ8 >>> 2]!;
       this.lastPeakLBits = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.peakLBits >>> 2]!;
@@ -885,6 +953,13 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
       this.lastStreamRefillMask = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.streamRefillMask >>> 2]!;
       this.lastVoiceEndedSeq = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.voiceEndedSeq >>> 2]! >>> 0;
       this.lastEndedVoiceId = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.lastEndedVoiceId >>> 2]! >>> 0;
+      this.lastStolenVoicesCount =
+        view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.stolenVoicesCount >>> 2]! >>> 0;
+      this.lastOverrunCount = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.overrunCount >>> 2]! >>> 0;
+      this.lastLimiterGrQ16 = view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.limiterGrQ16 >>> 2]! >>> 0;
+      this.lastDspDroppedPackets =
+        view[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.dspDroppedPackets >>> 2]! >>> 0;
+      this.lastReverbActiveFlag = (flags & AUDIO_TRANSFER_FLAG_REVERB_ACTIVE) !== 0 ? 1 : 0;
       const ringSrcBase = AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.voiceEndedRingPacked >>> 2;
       for (let i = 0; i < 16; i++) {
         this.lastVoiceEndedRingPacked[i] = view[ringSrcBase + i]! >>> 0;
@@ -896,10 +971,11 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
       if (
         this.lastActiveVoices > 0 ||
         this.lastStreamRefillMask !== 0 ||
+        this.lastReverbActiveFlag !== 0 ||
         Math.max(Math.abs(peakL), Math.abs(peakR)) > 1e-4
       ) {
         this.needsTelemetryHeartbeat = true;
-      } else if ((flags & MODE_B_FLAG_TELEMETRY_PROBE) !== 0) {
+      } else if ((flags & AUDIO_TRANSFER_FLAG_TELEMETRY_PROBE) !== 0) {
         this.needsTelemetryHeartbeat = false;
       }
     }
@@ -931,7 +1007,7 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
     outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packetCount >>> 2] = count;
     outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.magic >>> 2] = AUDIO_SPSC_MAGIC;
     outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.simTick >>> 2] = simTick >>> 0;
-    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2] = 0;
+    outU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2] = MODE_B_ABI_HEADER_FLAGS;
 
     const pktWordStart = AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packets >>> 2;
     const totalWords = count * AUDIO_COMMAND_PACKET_U32_WORDS;
@@ -1077,7 +1153,8 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
       probeU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packetCount >>> 2] = 0;
       probeU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.magic >>> 2] = AUDIO_SPSC_MAGIC;
       probeU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.simTick >>> 2] = this.lastSimTick;
-      probeU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2] = MODE_B_FLAG_TELEMETRY_PROBE;
+      probeU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2] =
+        (MODE_B_ABI_HEADER_FLAGS | AUDIO_TRANSFER_FLAG_TELEMETRY_PROBE) >>> 0;
       try {
         this.port.postMessage(probeBuf, [probeBuf]);
       } catch {
@@ -1107,6 +1184,12 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
     out.droppedPackets = this.droppedPackets;
     out.voiceEndedSeq = this.lastVoiceEndedSeq;
     out.lastEndedVoiceId = this.lastEndedVoiceId;
+    out.stolenVoicesCount = this.lastStolenVoicesCount;
+    out.overrunCount = this.lastOverrunCount;
+    out.limiterGrQ16 = this.lastLimiterGrQ16;
+    out.limiterGrDb = this.lastLimiterGrQ16 / 65_536;
+    out.dspDroppedPackets = this.lastDspDroppedPackets;
+    out.reverbActiveFlag = this.lastReverbActiveFlag;
     return out;
   }
 
@@ -1152,6 +1235,7 @@ export class TransferablePoolAudioTransport implements AudioCommandTransport {
 
 export function createOptimalAudioTransport(options: {
   crossOriginIsolated?: boolean;
+  sampleRateHz?: number;
   fallbackPort?: TransferableMessagePortLike;
   existingSab?: SharedArrayBuffer;
   onNonBatchMessage?: (payload: unknown) => void;
@@ -1165,7 +1249,7 @@ export function createOptimalAudioTransport(options: {
     typeof SharedArrayBuffer !== 'undefined';
 
   if (canUseSab) {
-    return new SabSpscAudioTransport(options.existingSab);
+    return new SabSpscAudioTransport(options.existingSab, options.sampleRateHz);
   }
   if (!options.fallbackPort) {
     throw new Error(
