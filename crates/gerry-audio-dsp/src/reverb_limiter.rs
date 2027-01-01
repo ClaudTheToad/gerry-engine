@@ -10,7 +10,8 @@
 //! and integrated LUFS loudness metering are intentionally outside the real-time limiter path.
 
 use crate::math::{
-    clamp_f32, db_to_linear, fast_cos, fast_exp, fast_exp2, fast_sin, fast_sqrt, next_prime,
+    clamp_f32, db_to_linear, fast_cos, fast_exp, fast_exp2, fast_log2, fast_sin, fast_sqrt,
+    next_prime,
 };
 use crate::simd::{sanitize_scalar, F32x4};
 use crate::svf::{BusLpfSvf, StereoBellSvf, BUS_LPF_BYPASS_HZ};
@@ -37,6 +38,8 @@ const REVERB_PRE_DELAY_MASK: usize = REVERB_PRE_DELAY_LEN - 1;
 
 /// `3 * log2(10) = 9.9657843` so `g_i = 10^(-3 * M_i / (RT60 * fs)) = 2^(-9.9657843 * M_i / (RT60 * fs))`.
 const THREE_LOG2_10: f32 = 9.965_784;
+/// Sustained input / tail silence bypass threshold: `-96 dBFS` (`10^(-96 / 20)`).
+const REVERB_SILENCE_THRESHOLD: f32 = 1.584_893_2e-5;
 
 /// 8-Delay-Line Stereo Feedback Delay Network using an $O(N)$ Orthogonal Householder Matrix
 /// (`H_8 = I - (2/8) * 1 * 1^T`), Jot per-line proportional RT60 & HF damping, orthogonal
@@ -94,6 +97,8 @@ pub struct HouseholderFdnReverb8 {
     lfo2_dc: f32,
     lfo2_ds: f32,
     lfo_depth_samples: f32,
+    silence_bypass: bool,
+    silent_quanta: u32,
 }
 
 impl HouseholderFdnReverb8 {
@@ -148,6 +153,8 @@ impl HouseholderFdnReverb8 {
             lfo2_dc: 0.0,
             lfo2_ds: 0.0,
             lfo_depth_samples: 0.0,
+            silence_bypass: false,
+            silent_quanta: 0,
         }
     }
 
@@ -212,6 +219,47 @@ impl HouseholderFdnReverb8 {
         self.lfo2_dc = fast_cos(TAU * 1.07 * sub_dt);
         self.lfo2_ds = fast_sin(TAU * 1.07 * sub_dt);
         self.lfo_depth_samples = clamp_f32(4.0 * scale, 0.75, 16.0);
+        self.silence_bypass = true;
+        self.silent_quanta = 0;
+    }
+
+    /// Returns `true` when the FDN reverb tail is actively processing (not in silence bypass).
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.delays[0] != 0 && !self.silence_bypass
+    }
+
+    #[cold]
+    fn enter_silence_bypass(&mut self) {
+        self.silence_bypass = true;
+        self.silent_quanta = 0;
+        for line in &mut self.lines {
+            line.fill(0.0);
+        }
+        self.pre_delay_ring.fill(0.0);
+        self.pre_delay_write_pos = 0;
+        self.write_pos = 0;
+        self.lp_state_a = [0.0; 4];
+        self.lp_state_b = [0.0; 4];
+        self.dc_in_x = 0.0;
+        self.dc_in_y = 0.0;
+        self.dc_x_l = 0.0;
+        self.dc_y_l = 0.0;
+        self.dc_x_r = 0.0;
+        self.dc_y_r = 0.0;
+        self.return_gain_curr = self.return_gain_target;
+        self.pre_delay_samples_curr = self.pre_delay_samples_target;
+        if self.coeffs_dirty {
+            for i in 0..4 {
+                self.feedback_a[i] = self.feedback_a_target[i];
+                self.feedback_b[i] = self.feedback_b_target[i];
+                self.damp_a[i] = self.damp_a_target[i];
+                self.damp_b[i] = self.damp_b_target[i];
+                self.one_minus_damp_a[i] = 1.0 - self.damp_a[i];
+                self.one_minus_damp_b[i] = 1.0 - self.damp_b[i];
+            }
+            self.coeffs_dirty = false;
+        }
     }
 
     /// Returns the runtime-computed delay lengths (for verification / diagnostics).
@@ -251,7 +299,8 @@ impl HouseholderFdnReverb8 {
             return;
         }
         self.rt60_dc_s = clamp_f32(rt60_dc_s, 0.10, 15.0);
-        self.recompute_jot_targets(smooth_ms);
+        let eff_smooth = if self.silence_bypass { 0.0 } else { smooth_ms };
+        self.recompute_jot_targets(eff_smooth);
     }
 
     /// Updates high-frequency (`8 kHz`) RT60 in seconds (`[0.05, 15.0]`) and recomputes Jot damping.
@@ -261,7 +310,8 @@ impl HouseholderFdnReverb8 {
             return;
         }
         self.rt60_hf_s = clamp_f32(rt60_hf_s, 0.05, 15.0);
-        self.recompute_jot_targets(smooth_ms);
+        let eff_smooth = if self.silence_bypass { 0.0 } else { smooth_ms };
+        self.recompute_jot_targets(eff_smooth);
     }
 
     /// Updates normalized HF room damping (`0.0 = bright`, `1.0 = dark`), deriving `rt60_hf_s`.
@@ -272,7 +322,8 @@ impl HouseholderFdnReverb8 {
         }
         let d = clamp_f32(damping, 0.0, 1.0);
         self.rt60_hf_s = clamp_f32(self.rt60_dc_s * (1.0 - 0.90 * d), 0.05, self.rt60_dc_s);
-        self.recompute_jot_targets(smooth_ms);
+        let eff_smooth = if self.silence_bypass { 0.0 } else { smooth_ms };
+        self.recompute_jot_targets(eff_smooth);
     }
 
     /// Updates global stereo FDN reverb wet return gain (`[0.0, 2.0]`).
@@ -282,7 +333,7 @@ impl HouseholderFdnReverb8 {
             return;
         }
         self.return_gain_target = clamp_f32(gain, 0.0, 2.0);
-        if !smooth_ms.is_finite() || smooth_ms <= 0.0 {
+        if self.silence_bypass || !smooth_ms.is_finite() || smooth_ms <= 0.0 {
             self.return_gain_curr = self.return_gain_target;
             self.return_gain_alpha = 1.0;
         } else {
@@ -301,7 +352,7 @@ impl HouseholderFdnReverb8 {
         let max_samples = (REVERB_PRE_DELAY_LEN - 8) as f32;
         self.pre_delay_samples_target =
             clamp_f32(clamped_ms * 0.001 * self.sample_rate_hz, 0.0, max_samples);
-        if !smooth_ms.is_finite() || smooth_ms <= 0.0 {
+        if self.silence_bypass || !smooth_ms.is_finite() || smooth_ms <= 0.0 {
             self.pre_delay_samples_curr = self.pre_delay_samples_target;
             self.pre_delay_alpha = 1.0;
         } else {
@@ -410,6 +461,28 @@ impl HouseholderFdnReverb8 {
             wet_r.fill(0.0);
             return;
         }
+
+        let mut max_in = 0.0f32;
+        for &s in send_in {
+            if s.is_finite() {
+                let a = s.abs();
+                if a > max_in {
+                    max_in = a;
+                }
+            }
+        }
+
+        if self.silence_bypass {
+            if max_in <= REVERB_SILENCE_THRESHOLD {
+                wet_l.fill(0.0);
+                wet_r.fill(0.0);
+                return;
+            }
+            self.silence_bypass = false;
+            self.silent_quanta = 0;
+        }
+
+        let mut max_raw_wet = 0.0f32;
 
         let mut fb_a = F32x4::load_array(&self.feedback_a);
         let mut fb_b = F32x4::load_array(&self.feedback_b);
@@ -638,6 +711,11 @@ impl HouseholderFdnReverb8 {
                 dc_x_r = raw_r;
                 dc_y_r = blk_r;
 
+                let raw_peak = blk_l.abs().max(blk_r.abs());
+                if raw_peak > max_raw_wet {
+                    max_raw_wet = raw_peak;
+                }
+
                 if ret_moving {
                     ret_g += ret_alpha * (ret_target - ret_g);
                 }
@@ -675,6 +753,35 @@ impl HouseholderFdnReverb8 {
         } else {
             sanitize_scalar(ret_g)
         };
+
+        if max_in <= REVERB_SILENCE_THRESHOLD {
+            let mut state_peak = max_raw_wet
+                .max(dc_in_y.abs())
+                .max(dc_y_l.abs())
+                .max(dc_y_r.abs());
+            for &v in &self.lp_state_a {
+                state_peak = state_peak.max(v.abs());
+            }
+            for &v in &self.lp_state_b {
+                state_peak = state_peak.max(v.abs());
+            }
+            if state_peak <= REVERB_SILENCE_THRESHOLD {
+                let pd_quanta = (self
+                    .pre_delay_samples_curr
+                    .max(self.pre_delay_samples_target) as usize)
+                    .div_ceil(AUDIO_QUANTUM_FRAMES);
+                let fdn_quanta = self.delays[7].div_ceil(AUDIO_QUANTUM_FRAMES);
+                let exhaust_quanta = (pd_quanta + fdn_quanta + 8) as u32;
+                self.silent_quanta = self.silent_quanta.saturating_add(1);
+                if self.silent_quanta >= exhaust_quanta {
+                    self.enter_silence_bypass();
+                }
+            } else {
+                self.silent_quanta = 0;
+            }
+        } else {
+            self.silent_quanta = 0;
+        }
     }
 }
 
@@ -863,7 +970,7 @@ impl PriorityBusMixer5 {
         if !gain_linear.is_finite() {
             return;
         }
-        let g = clamp_f32(gain_linear, 0.0, 2.0);
+        let g = clamp_f32(gain_linear, 0.0, 4.0);
         let idx = bus_id as usize;
         if idx < NUM_MIX_BUSES {
             self.bus_gain_target[idx] = g;
@@ -1309,6 +1416,7 @@ pub struct LookaheadBrickwallLimiter {
     fast_rel_coeff: f32,
     slow_rel_coeff: f32,
     oversample_factor: u8,
+    last_gr_q16: u32,
 }
 
 impl LookaheadBrickwallLimiter {
@@ -1338,7 +1446,14 @@ impl LookaheadBrickwallLimiter {
             fast_rel_coeff: 0.0,
             slow_rel_coeff: 0.0,
             oversample_factor: 0,
+            last_gr_q16: 0,
         }
+    }
+
+    /// Returns peak lookahead gain reduction from the last quantum in Q16.16 dB.
+    #[inline]
+    pub const fn limiter_gr_q16(&self) -> u32 {
+        self.last_gr_q16
     }
 
     /// Returns the BS.1770-4 Annex 2 adaptive oversampling factor (`4`, `2`, or `1`).
@@ -1383,6 +1498,7 @@ impl LookaheadBrickwallLimiter {
         self.write_idx = 0;
         self.block_pos = 0;
         self.curr_block_max = 0.0;
+        self.last_gr_q16 = 0;
         self.gain_smooth = 1.0;
         self.slow_env = 1.0;
         // Dual-stage program-dependent release (`40 ms` transient / `250 ms` sustained)
@@ -1424,6 +1540,7 @@ impl LookaheadBrickwallLimiter {
         if self.delay_len == 0 {
             out_l.fill(0.0);
             out_r.fill(0.0);
+            self.last_gr_q16 = 0;
             return (0.0, 0.0);
         }
 
@@ -1431,6 +1548,7 @@ impl LookaheadBrickwallLimiter {
         let win = self.window_len;
         let mut max_out_l = 0.0f32;
         let mut max_out_r = 0.0f32;
+        let mut min_eff_g = 1.0f32;
 
         for n in 0..AUDIO_QUANTUM_FRAMES {
             let xl = sanitize_scalar(in_l[n]);
@@ -1536,6 +1654,9 @@ impl LookaheadBrickwallLimiter {
                 eff_g = LIMITER_CEILING_LINEAR / del_abs;
                 self.gain_smooth = eff_g;
             }
+            if eff_g < min_eff_g {
+                min_eff_g = eff_g;
+            }
 
             let yl = clamp_f32(
                 delayed_l * eff_g,
@@ -1566,6 +1687,12 @@ impl LookaheadBrickwallLimiter {
         self.prev_p875_r = sanitize_scalar(self.prev_p875_r);
         self.gain_smooth = sanitize_scalar(self.gain_smooth).clamp(1.0e-6, 1.0);
         self.slow_env = sanitize_scalar(self.slow_env).clamp(1.0e-6, 1.0);
+        self.last_gr_q16 = if min_eff_g >= 0.999_999 {
+            0
+        } else {
+            let gr_db = clamp_f32(-6.020_6 * fast_log2(min_eff_g), 0.0, 120.0);
+            (gr_db * 65_536.0 + 0.5) as u32
+        };
         (max_out_l, max_out_r)
     }
 }

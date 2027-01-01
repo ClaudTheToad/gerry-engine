@@ -1,8 +1,10 @@
 import {
   AUDIO_SPSC_MAGIC,
+  AUDIO_TRANSFER_ABI_MAJOR_SHIFT,
   AUDIO_TRANSFER_BATCH_BYTE_OFFSETS,
   AUDIO_TRANSFER_BATCH_TOTAL_BYTES,
   AudioBusId,
+  DSP_ABI_VERSION_MAJOR,
 } from './abi.generated';
 import { AudioPacketScratchEncoder, BuiltinProceduralAssetId } from './packets';
 import { SabSpscAudioTransport } from './transports';
@@ -266,6 +268,8 @@ export async function runBrowserAudioWorkletGate04(
       const u32 = new Uint32Array(probeBuf);
       u32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packetCount >>> 2] = 0;
       u32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.magic >>> 2] = AUDIO_SPSC_MAGIC;
+      u32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2] =
+        ((DSP_ABI_VERSION_MAJOR & 0xff) << AUDIO_TRANSFER_ABI_MAJOR_SHIFT) >>> 0;
       await sendModeBBatchAndAwaitAck(probeBuf);
     };
 
@@ -296,6 +300,8 @@ export async function runBrowserAudioWorkletGate04(
         const u32 = new Uint32Array(batchBuf);
         u32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packetCount >>> 2] = seedPackets.length;
         u32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.magic >>> 2] = AUDIO_SPSC_MAGIC;
+        u32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2] =
+          ((DSP_ABI_VERSION_MAJOR & 0xff) << AUDIO_TRANSFER_ABI_MAJOR_SHIFT) >>> 0;
         let dst = pktWordStart;
         for (const pkt of seedPackets) {
           u32.set(pkt, dst);
@@ -334,6 +340,8 @@ export async function runBrowserAudioWorkletGate04(
         const u32 = new Uint32Array(stopBuf);
         u32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packetCount >>> 2] = 64;
         u32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.magic >>> 2] = AUDIO_SPSC_MAGIC;
+        u32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2] =
+          ((DSP_ABI_VERSION_MAJOR & 0xff) << AUDIO_TRANSFER_ABI_MAJOR_SHIFT) >>> 0;
         let dst = pktWordStart;
         for (let v = 0; v < 64; v++) {
           u32.set(encoder.encodeStopVoice(v + 1, 64), dst);

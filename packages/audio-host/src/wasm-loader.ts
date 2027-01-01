@@ -1,6 +1,8 @@
 import {
   AUDIO_WASM_MEMORY_BYTES,
   AUDIO_WASM_MEMORY_PAGES,
+  DSP_ABI_LAYOUT_HASH_HI,
+  DSP_ABI_LAYOUT_HASH_LO,
   DSP_ABI_VERSION,
 } from './abi.generated';
 import type { AudioDspProfile } from './wasm-url';
@@ -10,6 +12,16 @@ export const LITE_WASM_MIN_MEMORY_BYTES = 16 * 1024 * 1024;
 export interface AudioDspWasmExports {
   readonly memory: WebAssembly.Memory;
   dsp_abi_version(): number;
+  dsp_abi_layout_hash_lo?(): number;
+  dsp_abi_layout_hash_hi?(): number;
+  dsp_query_caps?(): number;
+  dsp_validate_spsc_header?(
+    magic: number,
+    capacityMask: number,
+    abiVersion: number,
+    layoutHashLo: number,
+    layoutHashHi: number,
+  ): number;
   dsp_init(sampleRateHz: number): void;
   dsp_inbox_ptr(): number;
   dsp_telemetry_ptr(): number;
@@ -30,6 +42,7 @@ export interface AudioDspWasmExports {
     encodingAndChannels: number,
   ): number;
   dsp_report_underrun?(delta: number): void;
+  dsp_report_overrun?(delta: number): void;
 }
 
 export type AudioDspWasmSource = string | URL | Response | Promise<Response> | BufferSource;
@@ -238,12 +251,33 @@ export function instantiateAudioDspSync(
   const exports = instance.exports as unknown as AudioDspWasmExports;
 
   if (typeof exports.dsp_abi_version !== 'function') {
-    throw new Error('Missing mandatory C-ABI export dsp_abi_version() on gerry_audio_dsp.wasm');
+    throw new Error(
+      'GE_ABI_MISMATCH: Missing mandatory C-ABI export dsp_abi_version() on gerry_audio_dsp.wasm',
+    );
   }
   const actualAbiVersion = exports.dsp_abi_version() >>> 0;
   if (actualAbiVersion !== DSP_ABI_VERSION) {
     throw new Error(
-      `Incompatible gerry_audio_dsp.wasm ABI version: expected 0x${DSP_ABI_VERSION.toString(16)}, got 0x${actualAbiVersion.toString(16)}`,
+      `GE_ABI_MISMATCH: Incompatible gerry_audio_dsp.wasm ABI version: expected 0x${DSP_ABI_VERSION.toString(16)}, got 0x${actualAbiVersion.toString(16)}`,
+    );
+  }
+
+  if (
+    typeof exports.dsp_abi_layout_hash_lo !== 'function' ||
+    typeof exports.dsp_abi_layout_hash_hi !== 'function'
+  ) {
+    throw new Error(
+      'GE_ABI_MISMATCH: Missing mandatory C-ABI exports dsp_abi_layout_hash_lo/hi() on gerry_audio_dsp.wasm',
+    );
+  }
+  const actualHashLo = exports.dsp_abi_layout_hash_lo() >>> 0;
+  const actualHashHi = exports.dsp_abi_layout_hash_hi() >>> 0;
+  if (
+    actualHashLo !== (DSP_ABI_LAYOUT_HASH_LO >>> 0) ||
+    actualHashHi !== (DSP_ABI_LAYOUT_HASH_HI >>> 0)
+  ) {
+    throw new Error(
+      `GE_ABI_MISMATCH: Incompatible gerry_audio_dsp.wasm layout hash: expected 0x${(DSP_ABI_LAYOUT_HASH_HI >>> 0).toString(16).padStart(8, '0')}${(DSP_ABI_LAYOUT_HASH_LO >>> 0).toString(16).padStart(8, '0')}, got 0x${actualHashHi.toString(16).padStart(8, '0')}${actualHashLo.toString(16).padStart(8, '0')}`,
     );
   }
 

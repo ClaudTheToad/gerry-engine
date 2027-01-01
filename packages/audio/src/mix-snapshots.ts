@@ -315,7 +315,7 @@ export class MixSnapshotManager {
       const base = this.buses ? this.buses.getGain(b) : 1.0;
       const offsetDb = this.busDbOffsets[b]!;
       const effective =
-        b === AUDIO_BUS_MASTER && isMuted ? 0 : clamp(base * dbToLinear(offsetDb), 0, 1);
+        b === AUDIO_BUS_MASTER && isMuted ? 0 : clamp(base * dbToLinear(offsetDb), 0, 4);
       if (this.buses) {
         this.buses.applySnapshotEffectiveGain(b, effective);
       } else if (Math.abs(effective - this.lastSentFallbackGains[b]!) > 1e-5) {

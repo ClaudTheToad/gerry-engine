@@ -505,7 +505,7 @@ export class SpatialAudio {
     const velX = options.velocity?.[0] ?? 0;
     const velY = options.velocity?.[1] ?? 0;
     const velZ = options.velocity?.[2] ?? 0;
-    const gain = Math.max(0, Math.min(1, options.gain ?? 1));
+    const gain = Math.max(0, Math.min(4, options.gain ?? 1));
     const basePitch = Math.max(0.125, Math.min(4.0, options.pitch ?? 1));
 
     const lxM = this.listener.posX * invScale;

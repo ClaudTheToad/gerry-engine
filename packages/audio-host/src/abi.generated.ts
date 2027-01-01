@@ -9,9 +9,14 @@ export const GERRY_ABI_VERSION = 0x00030000 as const;
 // ============================================================================
 // 3. AUDIO BOUNDARY ABI (`AudioSpscRingBuffer`, `AudioTransferBatchBuffer`, `AudioCommandPacket`)
 // ============================================================================
-export const DSP_ABI_VERSION_MAJOR = 3 as const;
+export const DSP_ABI_VERSION_MAJOR = 4 as const;
 export const DSP_ABI_VERSION_MINOR = 0 as const;
-export const DSP_ABI_VERSION = 0x00030000 as const;
+export const DSP_ABI_VERSION = 0x00040000 as const;
+export const DSP_ABI_LAYOUT_HASH_LO = 0xaf83d58c as const;
+export const DSP_ABI_LAYOUT_HASH_HI = 0xe8e2f45b as const;
+export const DSP_ABI_LAYOUT_HASH = 0xe8e2f45baf83d58cn as const;
+export const AUDIO_GAIN_Q2_14_ONE = 16384 as const;
+export const AUDIO_PITCH_Q4_12_ONE = 4096 as const;
 
 export const AUDIO_SPSC_MAGIC = 0x41554431 as const;
 export const AUDIO_SPSC_CAPACITY = 2048 as const;
@@ -31,6 +36,8 @@ export const AUDIO_WASM_INBOX_CAPACITY = 256 as const;
 export const AUDIO_WASM_MEMORY_PAGES = 1024 as const;
 export const AUDIO_WASM_MEMORY_BYTES = 67108864 as const;
 
+export const AUDIO_OP_SET_VOICE_EXT = 9 as const;
+
 export const AudioOpcode = {
   Nop: 0,
   SetListenerPos: 1,
@@ -41,7 +48,36 @@ export const AudioOpcode = {
   SetBusGain: 6,
   CommitAsset: 7,
   SetParam: 8,
+  SetVoiceExt: 9,
 } as const;
+
+export const AUDIO_VOICE_EXT_FLAG_START_OFFSET = 1 as const;
+export const AUDIO_VOICE_EXT_FLAG_DOPPLER = 2 as const;
+export const AUDIO_VOICE_EXT_FLAG_CONE = 4 as const;
+export const AUDIO_VOICE_EXT_FLAG_REVERB_PRESET = 8 as const;
+export const AUDIO_VOICE_EXT_FLAG_LISTENER_VEL = 16 as const;
+
+export const AudioReverbPreset = {
+  Default: 0,
+  SmallRoom: 1,
+  MediumHall: 2,
+  LargeCathedral: 3,
+  OutdoorSlap: 4,
+} as const;
+
+export const AUDIO_CAP_FDN_REVERB8 = 1 as const;
+export const AUDIO_CAP_FDN_SILENCE_FASTPATH = 2 as const;
+export const AUDIO_CAP_GAIN_Q2_14 = 4 as const;
+export const AUDIO_CAP_PITCH_Q4_12 = 8 as const;
+export const AUDIO_CAP_VOICE_EXT = 16 as const;
+export const AUDIO_CAP_TELEMETRY_V4 = 32 as const;
+export const AUDIO_CAP_SIMD128 = 64 as const;
+export const AUDIO_CAP_ABI_LAYOUT_HASH = 128 as const;
+
+export const AUDIO_TRANSFER_FLAG_TELEMETRY_PROBE = 1 as const;
+export const AUDIO_TRANSFER_FLAG_REVERB_ACTIVE = 2 as const;
+export const AUDIO_TRANSFER_ABI_MAJOR_SHIFT = 24 as const;
+export const AUDIO_TRANSFER_ABI_MAJOR_MASK = 0xff000000 as const;
 
 export const AUDIO_PARAM_REVERB_RT60_DC = 0 as const;
 export const AUDIO_PARAM_REVERB_RT60_HF = 1 as const;
@@ -116,6 +152,10 @@ export const AUDIO_SPSC_BYTE_OFFSETS = {
   capacityMask: 4,
   magic: 8,
   droppedPackets: 12,
+  dspAbiVersion: 16,
+  layoutHashLo: 20,
+  layoutHashHi: 24,
+  sampleRateHz: 28,
   appleL2Guard: 64,
   consumerLine: 128,
   tail: 128,
@@ -129,6 +169,11 @@ export const AUDIO_SPSC_BYTE_OFFSETS = {
   voiceEndedSeq: 216,
   lastEndedVoiceId: 220,
   voiceEndedRingPacked: 224,
+  stolenVoicesCount: 288,
+  overrunCount: 292,
+  limiterGrQ16: 296,
+  dspDroppedPackets: 300,
+  reverbActiveFlag: 304,
   appleL2GuardConsumer: 320,
   hostControlLine: 384,
   hostFlags: 384,
@@ -140,6 +185,10 @@ export const AUDIO_SPSC_U32_INDEX = {
   capacityMask: 1,
   magic: 2,
   droppedPackets: 3,
+  dspAbiVersion: 4,
+  layoutHashLo: 5,
+  layoutHashHi: 6,
+  sampleRateHz: 7,
   tail: 32,
   activeVoices: 48,
   quantumUsQ8: 49,
@@ -150,6 +199,11 @@ export const AUDIO_SPSC_U32_INDEX = {
   voiceEndedSeq: 54,
   lastEndedVoiceId: 55,
   voiceEndedRingPackedBase: 56,
+  stolenVoicesCount: 72,
+  overrunCount: 73,
+  limiterGrQ16: 74,
+  dspDroppedPackets: 75,
+  reverbActiveFlag: 76,
   hostFlags: 96,
   slotsBase: 128,
 } as const;
@@ -168,6 +222,10 @@ export const AUDIO_TRANSFER_BATCH_BYTE_OFFSETS = {
   voiceEndedSeq: 40,
   lastEndedVoiceId: 44,
   voiceEndedRingPacked: 48,
+  stolenVoicesCount: 112,
+  overrunCount: 116,
+  limiterGrQ16: 120,
+  dspDroppedPackets: 124,
   packets: 128,
 } as const;
 
@@ -183,8 +241,8 @@ export const AUDIO_PACKET_BYTE_OFFSETS = {
   payload: 8,
   // Arm A: AudioVoiceSpatialPayload
   voicePosXyz: 8,
-  voiceGainUnorm16: 20,
-  voicePitchQ8_8: 22,
+  voiceGainQ2_14: 20,
+  voicePitchQ4_12: 22,
   voiceObstructionUnorm16: 24,
   voiceOcclusionUnorm16: 26,
   voiceReverbSendUnorm16: 28,
@@ -204,7 +262,37 @@ export const AUDIO_PACKET_BYTE_OFFSETS = {
   paramValueF32: 12,
   paramSmoothMs: 16,
   paramValueU32: 20,
+  // Arm E: AudioVoiceExtPayload
+  voiceExtStartOffsetFrames: 8,
+  voiceExtFlags: 12,
+  voiceExtReverbPreset: 14,
+  voiceExtConeOuterGainUnorm8: 15,
+  voiceExtVelCmS: 16,
+  voiceExtConeInnerCosSnorm16: 22,
+  voiceExtConeDirSnorm16: 24,
+  voiceExtConeOuterCosSnorm16: 30,
 } as const;
+
+export function packAudioGainQ2_14(gain: number): number {
+  if (!Number.isFinite(gain) || gain <= 0) return 0;
+  const scaled = Math.round(gain * AUDIO_GAIN_Q2_14_ONE);
+  return scaled >= 65535 ? 65535 : scaled;
+}
+
+export function unpackAudioGainQ2_14(raw: number): number {
+  return (raw & 0xffff) / AUDIO_GAIN_Q2_14_ONE;
+}
+
+export function packAudioPitchQ4_12(pitch: number): number {
+  if (!Number.isFinite(pitch)) return AUDIO_PITCH_Q4_12_ONE;
+  if (pitch <= 0) return 0;
+  const scaled = Math.round(pitch * AUDIO_PITCH_Q4_12_ONE);
+  return scaled >= 65535 ? 65535 : scaled;
+}
+
+export function unpackAudioPitchQ4_12(raw: number): number {
+  return (raw & 0xffff) / AUDIO_PITCH_Q4_12_ONE;
+}
 
 export function packAudioBusAndFlags(
   busId: number,

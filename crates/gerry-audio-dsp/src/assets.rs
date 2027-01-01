@@ -264,6 +264,8 @@ impl AssetRegistry {
         {
             let frames = ((0.28 * sr) as u32).max(64);
             let off = alloc_f32(ASSET_SFX_RIFLE_SHOT, frames, 1, false);
+            // SAFETY: `alloc_f32` verifies `off + frames * 4 <= DSP_SLAB_CAPACITY_BYTES` and 64-byte
+            // alignment on `slab.0`, giving exclusive mutable access to `[off..off + frames * 4]`.
             let dst = unsafe {
                 core::slice::from_raw_parts_mut(
                     slab.0.as_mut_ptr().add(off) as *mut f32,
@@ -290,6 +292,7 @@ impl AssetRegistry {
         {
             let frames = ((0.32 * sr) as u32).max(64);
             let off = alloc_f32(ASSET_SFX_RICOCHET_IMPACT, frames, 1, false);
+            // SAFETY: `alloc_f32` guarantees 64-byte aligned, non-overlapping bounds within `slab.0`.
             let dst = unsafe {
                 core::slice::from_raw_parts_mut(
                     slab.0.as_mut_ptr().add(off) as *mut f32,
@@ -317,6 +320,7 @@ impl AssetRegistry {
         {
             let frames = ((0.15 * sr) as u32).max(64);
             let off = alloc_f32(ASSET_SFX_FOOTSTEP_CONCRETE, frames, 1, false);
+            // SAFETY: `alloc_f32` guarantees 64-byte aligned, non-overlapping bounds within `slab.0`.
             let dst = unsafe {
                 core::slice::from_raw_parts_mut(
                     slab.0.as_mut_ptr().add(off) as *mut f32,
@@ -339,6 +343,7 @@ impl AssetRegistry {
         {
             let frames = ((0.85 * sr) as u32).max(64);
             let off = alloc_f32(ASSET_SFX_EXPLOSION, frames, 1, false);
+            // SAFETY: `alloc_f32` guarantees 64-byte aligned, non-overlapping bounds within `slab.0`.
             let dst = unsafe {
                 core::slice::from_raw_parts_mut(
                     slab.0.as_mut_ptr().add(off) as *mut f32,
@@ -362,6 +367,7 @@ impl AssetRegistry {
         {
             let frames = ((0.12 * sr) as u32).max(64);
             let off = alloc_f32(ASSET_SFX_CRITICAL_PING, frames, 1, false);
+            // SAFETY: `alloc_f32` guarantees 64-byte aligned, non-overlapping bounds within `slab.0`.
             let dst = unsafe {
                 core::slice::from_raw_parts_mut(
                     slab.0.as_mut_ptr().add(off) as *mut f32,
@@ -382,6 +388,7 @@ impl AssetRegistry {
         {
             let frames = ((0.50 * sr) as u32).max(64);
             let off = alloc_f32(ASSET_VO_SYNTH_DIALOGUE, frames, 1, false);
+            // SAFETY: `alloc_f32` guarantees 64-byte aligned, non-overlapping bounds within `slab.0`.
             let dst = unsafe {
                 core::slice::from_raw_parts_mut(
                     slab.0.as_mut_ptr().add(off) as *mut f32,
@@ -403,6 +410,7 @@ impl AssetRegistry {
         {
             let frames = sr_u32;
             let off = alloc_f32(ASSET_MUSIC_COMBAT_STEM, frames, 1, true);
+            // SAFETY: `alloc_f32` guarantees 64-byte aligned, non-overlapping bounds within `slab.0`.
             let dst = unsafe {
                 core::slice::from_raw_parts_mut(
                     slab.0.as_mut_ptr().add(off) as *mut f32,
@@ -424,6 +432,8 @@ impl AssetRegistry {
         {
             let frames = sr_u32;
             let off = alloc_f32(ASSET_AMB_DECORRELATED_WIND, frames, 2, true);
+            // SAFETY: `alloc_f32` guarantees 64-byte aligned, non-overlapping bounds within `slab.0`
+            // covering `frames * 2 * 4` bytes.
             let dst = unsafe {
                 core::slice::from_raw_parts_mut(
                     slab.0.as_mut_ptr().add(off) as *mut f32,
@@ -613,6 +623,7 @@ pub(crate) fn fetch_asset_frame_stereo_cached(
             if (byte_off & 3) != 0 || byte_off + ch * 4 > DSP_SLAB_CAPACITY_BYTES {
                 return (0.0, 0.0);
             }
+            // SAFETY: Guard above verifies 4-byte alignment and `byte_off + ch * 4 <= DSP_SLAB_CAPACITY_BYTES`.
             unsafe {
                 let ptr = slab.0.as_ptr().add(byte_off) as *const f32;
                 let l = sanitize_scalar(*ptr);
@@ -630,6 +641,7 @@ pub(crate) fn fetch_asset_frame_stereo_cached(
                 return (0.0, 0.0);
             }
             // Integer i16 * (1/32768) is strictly finite and never subnormal (`0.0` or `>= 3.05e-5`).
+            // SAFETY: Guard above verifies 2-byte alignment and `byte_off + ch * 2 <= DSP_SLAB_CAPACITY_BYTES`.
             unsafe {
                 let ptr = slab.0.as_ptr().add(byte_off) as *const i16;
                 let l = (*ptr as f32) * (1.0 / 32768.0);
@@ -703,6 +715,7 @@ pub(crate) fn fetch_asset_frame_mono_cached(
             if (byte_off & 3) != 0 || byte_off + ch * 4 > DSP_SLAB_CAPACITY_BYTES {
                 return 0.0;
             }
+            // SAFETY: Guard above verifies 4-byte alignment and `byte_off + ch * 4 <= DSP_SLAB_CAPACITY_BYTES`.
             unsafe {
                 let ptr = slab.0.as_ptr().add(byte_off) as *const f32;
                 let l = sanitize_scalar(*ptr);
@@ -718,6 +731,7 @@ pub(crate) fn fetch_asset_frame_mono_cached(
             if (byte_off & 1) != 0 || byte_off + ch * 2 > DSP_SLAB_CAPACITY_BYTES {
                 return 0.0;
             }
+            // SAFETY: Guard above verifies 2-byte alignment and `byte_off + ch * 2 <= DSP_SLAB_CAPACITY_BYTES`.
             unsafe {
                 let ptr = slab.0.as_ptr().add(byte_off) as *const i16;
                 if ch == 2 {

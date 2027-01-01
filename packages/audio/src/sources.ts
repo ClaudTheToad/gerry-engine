@@ -4,9 +4,9 @@ import {
   AudioBusId,
 } from '@gerry-engine/audio-host';
 
-function quantizePitchQ8_8(pitchRatio: number): number {
+function quantizePitchQ4_12(pitchRatio: number): number {
   const clamped = Math.max(0.125, Math.min(4.0, Number.isFinite(pitchRatio) ? pitchRatio : 1));
-  return Math.max(1, Math.min(65535, Math.round(clamped * 256)));
+  return Math.max(1, Math.min(65535, Math.round(clamped * 4096)));
 }
 import { type AudioBusName, resolveAudioBusId } from './buses';
 import { type DopplerSettings, computeDopplerPitch } from './doppler';
@@ -138,7 +138,7 @@ export class AudioVoice {
 
   public setGain(gain: number): this {
     if (!this.record.active) return this;
-    const clamped = Math.max(0, Math.min(1, Number.isFinite(gain) ? gain : 0));
+    const clamped = Math.max(0, Math.min(4, Number.isFinite(gain) ? gain : 0));
     if (Math.abs(clamped - this.record.gain) > 1e-5) {
       this.record.gain = clamped;
       this.record.spatialDirty = true;
@@ -274,7 +274,7 @@ export class SpatialSource {
   }
 
   public setGain(gain: number): this {
-    this.gainValue = Math.max(0, Math.min(1, gain));
+    this.gainValue = Math.max(0, Math.min(4, gain));
     this.currentVoice?.setGain(this.gainValue);
     return this;
   }
@@ -349,7 +349,7 @@ export function pushVoiceSpatialUpdate(
     Math.abs(record.obstruction - record.lastObstructionSent) > 2e-3 ||
     Math.abs(record.occlusion - record.lastOcclusionSent) > 2e-3 ||
     Math.abs(record.reverbSend - record.lastReverbSent) > 2e-3;
-  const pitchChanged = quantizePitchQ8_8(pitch) !== quantizePitchQ8_8(record.lastSentPitch);
+  const pitchChanged = quantizePitchQ4_12(pitch) !== quantizePitchQ4_12(record.lastSentPitch);
 
   if (!record.spatialDirty && !occChanged && !pitchChanged) {
     return;

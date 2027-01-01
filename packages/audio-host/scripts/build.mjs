@@ -155,6 +155,21 @@ const audioHostDistUrlsPlugin = {
     }
     return null;
   },
+  transform(code, id) {
+    const cleanId = id.split('?')[0] ?? '';
+    if (!cleanId.endsWith('.ts') && !cleanId.endsWith('.mts')) {
+      return null;
+    }
+    let changed = false;
+    const rewritten = code.replace(
+      /new\s+URL\(\s*(['"])(\.\/[^'"]+)\.([cm]?ts)\1\s*,\s*import\.meta\.url\s*\)/g,
+      (_full, quote, stem) => {
+        changed = true;
+        return `new URL(${quote}${stem}.js${quote}, import.meta.url)`;
+      },
+    );
+    return changed ? { code: rewritten, map: null } : null;
+  },
 };
 
 const wasmDir = parseCliWasmDir(process.argv.slice(2));
@@ -172,11 +187,12 @@ execFileSync('node', [tscJs, '-p', resolve(pkgDir, 'tsconfig.json'), '--emitDecl
   stdio: 'inherit',
 });
 
-// Build minified standard ESM entries (`index.js`, `pcm-uploader.js`, `gate-0-4-browser.js`)
+// Build minified standard ESM entries (`index.js`, `host.js`, `pcm-uploader.js`, `gate-0-4-browser.js`)
 // alongside standalone `worklet-entry.js` with zero Vite `?worker&url`
 const indexBundle = await rolldown({
   input: {
     index: resolve(pkgDir, 'src/index.ts'),
+    host: resolve(pkgDir, 'src/host.ts'),
     'pcm-uploader': resolve(pkgDir, 'src/pcm-uploader.ts'),
     'gate-0-4-browser': resolve(pkgDir, 'src/gate-0-4-browser.ts'),
   },
@@ -217,11 +233,13 @@ await workletBundle.close();
 
 // Fail build loudly if any dist JS artifact contains `?worker&url` or split worklet chunks
 const distIndex = readFileSync(resolve(distDir, 'index.js'), 'utf8');
+const distHost = readFileSync(resolve(distDir, 'host.js'), 'utf8');
 const distUploader = readFileSync(resolve(distDir, 'pcm-uploader.js'), 'utf8');
 const distGate = readFileSync(resolve(distDir, 'gate-0-4-browser.js'), 'utf8');
 const distWorklet = readFileSync(resolve(distDir, 'worklet-entry.js'), 'utf8');
 for (const [label, src] of [
   ['index.js', distIndex],
+  ['host.js', distHost],
   ['pcm-uploader.js', distUploader],
   ['gate-0-4-browser.js', distGate],
   ['worklet-entry.js', distWorklet],
@@ -233,11 +251,19 @@ for (const [label, src] of [
 if (distWorklet.includes('./chunks/') || /(?:^|[;\n])\s*import\s*(?:[\w*{]|["'])/.test(distWorklet)) {
   throw new Error('Built dist/worklet-entry.js must be self-contained without chunk imports');
 }
-if (distIndex.includes('OfflineAudioContext')) {
-  throw new Error('Built dist/index.js must not eagerly bundle gate-0-4-browser.ts');
+for (const [label, src] of [
+  ['index.js', distIndex],
+  ['host.js', distHost],
+]) {
+  if (src.includes('OfflineAudioContext')) {
+    throw new Error(`Built dist/${label} must not eagerly bundle gate-0-4-browser.ts`);
+  }
+  if (src.includes('uploadImaAdpcmAsset requires')) {
+    throw new Error(`Built dist/${label} must not eagerly bundle pcm-uploader.ts`);
+  }
 }
-if (distIndex.includes('uploadImaAdpcmAsset requires')) {
-  throw new Error('Built dist/index.js must not eagerly bundle pcm-uploader.ts');
+if (distHost.includes('EngineAudioWorkletKernel')) {
+  throw new Error('Built dist/host.js must not eagerly bundle worklet-processor.ts');
 }
 
 // Keep a copy of compiled wasm-loader signature check
@@ -246,6 +272,7 @@ writeFileSync(
   JSON.stringify(
     {
       indexBytes: Buffer.byteLength(distIndex),
+      hostBytes: Buffer.byteLength(distHost),
       uploaderBytes: Buffer.byteLength(distUploader),
       gateBytes: Buffer.byteLength(distGate),
       workletBytes: Buffer.byteLength(distWorklet),

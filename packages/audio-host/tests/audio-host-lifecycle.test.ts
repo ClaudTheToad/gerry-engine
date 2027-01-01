@@ -7,8 +7,12 @@ import {
   AUDIO_PACKET_BYTE_OFFSETS,
   AUDIO_PARAM_BUS_LPF_HZ_BASE,
   AUDIO_PARAM_REVERB_RETURN_GAIN,
+  AUDIO_PITCH_Q4_12_ONE,
   AUDIO_SPSC_CAPACITY,
+  AUDIO_SPSC_MAGIC,
   AUDIO_SPSC_TOTAL_BYTES,
+  AUDIO_SPSC_U32_INDEX,
+  AUDIO_TRANSFER_ABI_MAJOR_SHIFT,
   AUDIO_TRANSFER_BATCH_BYTE_OFFSETS,
   AUDIO_TRANSFER_BATCH_CAPACITY,
   AUDIO_TRANSFER_BATCH_TOTAL_BYTES,
@@ -17,7 +21,14 @@ import {
   AUDIO_WASM_MEMORY_PAGES,
   AudioBusId,
   AudioOpcode,
+  AudioReverbPreset,
+  DSP_ABI_LAYOUT_HASH_HI,
+  DSP_ABI_LAYOUT_HASH_LO,
   DSP_ABI_VERSION,
+  packAudioGainQ2_14,
+  packAudioPitchQ4_12,
+  unpackAudioGainQ2_14,
+  unpackAudioPitchQ4_12,
 } from '../src/abi.generated';
 import * as AudioHostAbiGenerated from '../src/abi.generated';
 import {
@@ -31,6 +42,7 @@ import {
   TransferablePoolAudioTransport,
   instantiateAudioDspSync,
   isSabHostSuspended,
+  validateAudioSpscRingSab,
   type TransferableMessagePortLike,
 } from '../src/index';
 
@@ -95,14 +107,20 @@ function encodeAscii(str: string): number[] {
 function buildSyntheticDspWasm(opts: {
   includeSlabPtr?: boolean;
   includeAbiVersion?: boolean;
+  includeLayoutHash?: boolean;
   abiVersion?: number;
+  layoutHashLo?: number;
+  layoutHashHi?: number;
   slabPtr?: number;
   slabCap?: number;
   userOffset?: number;
 }): WebAssembly.Module {
   const includeSlabPtr = opts.includeSlabPtr ?? true;
   const includeAbiVersion = opts.includeAbiVersion ?? true;
+  const includeLayoutHash = opts.includeLayoutHash ?? true;
   const abiVersion = opts.abiVersion ?? DSP_ABI_VERSION;
+  const layoutHashLo = opts.layoutHashLo ?? DSP_ABI_LAYOUT_HASH_LO;
+  const layoutHashHi = opts.layoutHashHi ?? DSP_ABI_LAYOUT_HASH_HI;
   const slabPtr = opts.slabPtr ?? 65_536;
   const slabCap = opts.slabCap ?? 1024 * 1024;
   const userOffset = opts.userOffset ?? 65_536;
@@ -121,7 +139,9 @@ function buildSyntheticDspWasm(opts: {
   // 4: dsp_slab_capacity_bytes      [type 1]
   // 5: dsp_user_slab_offset         [type 1]
   // 6: dsp_abi_version              [type 1]
-  pushSection(out, 3, [7, 0, 0, 1, 1, 1, 1, 1]);
+  // 7: dsp_abi_layout_hash_lo       [type 1]
+  // 8: dsp_abi_layout_hash_hi       [type 1]
+  pushSection(out, 3, [9, 0, 0, 1, 1, 1, 1, 1, 1, 1]);
 
   // Memory section: 1 memory, min=max=AUDIO_WASM_MEMORY_PAGES (1024 pages = 64 MiB)
   const memSec: number[] = [1, 0x01];
@@ -148,6 +168,10 @@ function buildSyntheticDspWasm(opts: {
   if (includeAbiVersion) {
     exportsList.push({ name: 'dsp_abi_version', kind: 0x00, idx: 6 });
   }
+  if (includeLayoutHash) {
+    exportsList.push({ name: 'dsp_abi_layout_hash_lo', kind: 0x00, idx: 7 });
+    exportsList.push({ name: 'dsp_abi_layout_hash_hi', kind: 0x00, idx: 8 });
+  }
   const expSec: number[] = [];
   pushUleb(expSec, exportsList.length);
   for (const e of exportsList) {
@@ -168,7 +192,7 @@ function buildSyntheticDspWasm(opts: {
   };
   const emptyBody = [2, 0x00, 0x0b];
   const codeSec: number[] = [
-    7,
+    9,
     ...emptyBody,
     ...emptyBody,
     ...makeConstBody(0),
@@ -176,6 +200,8 @@ function buildSyntheticDspWasm(opts: {
     ...makeConstBody(slabCap),
     ...makeConstBody(userOffset),
     ...makeConstBody(abiVersion),
+    ...makeConstBody(layoutHashLo),
+    ...makeConstBody(layoutHashHi),
   ];
   pushSection(out, 10, codeSec);
 
@@ -833,10 +859,16 @@ describe('Audio Host Phase 2 — Lifecycle, Coalescing, Mode B Burst, Worklet En
     expect(() => instantiateAudioDspSync(oobSlab)).toThrow(/Invalid sample slab bounds/);
 
     const missingAbi = buildSyntheticDspWasm({ includeAbiVersion: false });
-    expect(() => instantiateAudioDspSync(missingAbi)).toThrow(/dsp_abi_version/);
+    expect(() => instantiateAudioDspSync(missingAbi)).toThrow(/GE_ABI_MISMATCH/);
 
-    const staleAbi = buildSyntheticDspWasm({ abiVersion: 0x0001_0000 });
-    expect(() => instantiateAudioDspSync(staleAbi)).toThrow(/Incompatible gerry_audio_dsp\.wasm ABI version/);
+    const staleAbi = buildSyntheticDspWasm({ abiVersion: 0x0003_0000 });
+    expect(() => instantiateAudioDspSync(staleAbi)).toThrow(/GE_ABI_MISMATCH/);
+
+    const missingHash = buildSyntheticDspWasm({ includeLayoutHash: false });
+    expect(() => instantiateAudioDspSync(missingHash)).toThrow(/GE_ABI_MISMATCH/);
+
+    const badHash = buildSyntheticDspWasm({ layoutHashLo: DSP_ABI_LAYOUT_HASH_LO ^ 1 });
+    expect(() => instantiateAudioDspSync(badHash)).toThrow(/GE_ABI_MISMATCH/);
 
     // Verify encodeSetParam writes expected opcode/paramId/valueF32/smoothMs
     enc.encodeSetParam({
@@ -1022,23 +1054,46 @@ describe('Audio Host Phase 2 — Lifecycle, Coalescing, Mode B Burst, Worklet En
     }
   });
 
-  it('emits standalone src/abi.generated.ts with audio + version v0.3.0 constants only', () => {
-    expect(AudioHostAbiGenerated.GERRY_ABI_VERSION).toBe(0x0003_0000);
-    expect(AudioHostAbiGenerated.DSP_ABI_VERSION).toBe(0x0003_0000);
+  it('emits standalone src/abi.generated.ts with audio v4 constants, layout hash, extended telemetry & Q2.14/Q4.12 codecs', () => {
+    expect(AudioHostAbiGenerated.GERRY_ABI_VERSION >>> 16).toBeGreaterThanOrEqual(3);
+    expect(AudioHostAbiGenerated.DSP_ABI_VERSION).toBe(0x0004_0000);
+    expect(AudioHostAbiGenerated.DSP_ABI_LAYOUT_HASH).not.toBe(0n);
+    const recomposedHash =
+      (BigInt(DSP_ABI_LAYOUT_HASH_HI >>> 0) << 32n) | BigInt(DSP_ABI_LAYOUT_HASH_LO >>> 0);
+    expect(AudioHostAbiGenerated.DSP_ABI_LAYOUT_HASH).toBe(recomposedHash);
     expect(AUDIO_SPSC_TOTAL_BYTES).toBe(66_048);
     expect(AUDIO_TRANSFER_BATCH_TOTAL_BYTES).toBe(4_224);
     expect(AUDIO_VOICE_ENDED_RING_CAPACITY).toBe(32);
     expect(AUDIO_PARAM_BUS_LPF_HZ_BASE).toBe(16);
     expect(AudioHostAbiGenerated.AudioOpcode.SetParam).toBe(8);
+    expect(AudioHostAbiGenerated.AudioOpcode.SetVoiceExt).toBe(9);
+    expect(AudioHostAbiGenerated.AUDIO_OP_SET_VOICE_EXT).toBe(9);
     expect(AudioHostAbiGenerated.AUDIO_PARAM_DIST_MODEL).toBe(12);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.dspAbiVersion).toBe(16);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.layoutHashLo).toBe(20);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.layoutHashHi).toBe(24);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.sampleRateHz).toBe(28);
     expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.voiceEndedSeq).toBe(216);
     expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.lastEndedVoiceId).toBe(220);
     expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.voiceEndedRingPacked).toBe(224);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.stolenVoicesCount).toBe(288);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.overrunCount).toBe(292);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.limiterGrQ16).toBe(296);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.dspDroppedPackets).toBe(300);
+    expect(AudioHostAbiGenerated.AUDIO_SPSC_BYTE_OFFSETS.reverbActiveFlag).toBe(304);
     expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.voiceEndedSeq).toBe(40);
     expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.lastEndedVoiceId).toBe(44);
     expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.voiceEndedRingPacked).toBe(48);
+    expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.stolenVoicesCount).toBe(112);
+    expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.overrunCount).toBe(116);
+    expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.limiterGrQ16).toBe(120);
+    expect(AudioHostAbiGenerated.AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.dspDroppedPackets).toBe(124);
+    expect(AudioHostAbiGenerated.AUDIO_PACKET_BYTE_OFFSETS.voiceGainQ2_14).toBe(20);
+    expect(AudioHostAbiGenerated.AUDIO_PACKET_BYTE_OFFSETS.voicePitchQ4_12).toBe(22);
     expect(AudioHostAbiGenerated.AUDIO_PACKET_BYTE_OFFSETS.paramId).toBe(8);
     expect(AudioHostAbiGenerated.AUDIO_PACKET_BYTE_OFFSETS.paramValueU32).toBe(20);
+    expect(AudioHostAbiGenerated.AUDIO_PACKET_BYTE_OFFSETS.voiceExtStartOffsetFrames).toBe(8);
+    expect(AudioHostAbiGenerated.AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeOuterCosSnorm16).toBe(30);
     const exportedKeys = new Set(Object.keys(AudioHostAbiGenerated));
     expect(exportedKeys.has('INPUT_FRAME_STATE_BYTES')).toBe(false);
     expect(exportedKeys.has('RENDER_FRAME_MAGIC')).toBe(false);
@@ -1568,5 +1623,108 @@ describe('Audio Host Phase 2 — Lifecycle, Coalescing, Mode B Burst, Worklet En
       g.AudioContext = origCtx;
       g.AudioWorkletNode = origNode;
     }
+  });
+
+  it('enforces v4 GE_ABI_MISMATCH on SPSC/Mode-B headers, supports Q2.14/Q4.12/SetVoiceExt, and exports slim ./host subpath', async () => {
+    expect(packAudioGainQ2_14(1.0)).toBe(16_384);
+    expect(unpackAudioGainQ2_14(packAudioGainQ2_14(3.98))).toBeCloseTo(3.98, 3);
+    expect(packAudioPitchQ4_12(1.0)).toBe(AUDIO_PITCH_Q4_12_ONE);
+    expect(unpackAudioPitchQ4_12(AUDIO_PITCH_Q4_12_ONE)).toBe(1.0);
+
+    // 1. SPSC v4 header checks + GE_ABI_MISMATCH rejection on version or layout hash drift
+    const sabTransport = new SabSpscAudioTransport(undefined, 96_000);
+    const sabU32 = new Uint32Array(sabTransport.sharedRingBuffer);
+    expect(Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.sampleRateHz)).toBe(96_000);
+    expect(Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.dspAbiVersion)).toBe(DSP_ABI_VERSION);
+    expect(Atomics.load(sabU32, AUDIO_SPSC_U32_INDEX.layoutHashLo) >>> 0).toBe(
+      DSP_ABI_LAYOUT_HASH_LO >>> 0,
+    );
+    expect(() => validateAudioSpscRingSab(sabTransport.sharedRingBuffer)).not.toThrow();
+
+    Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.dspAbiVersion, 0x0003_0000);
+    expect(() => validateAudioSpscRingSab(sabTransport.sharedRingBuffer)).toThrow(/GE_ABI_MISMATCH/);
+    Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.dspAbiVersion, DSP_ABI_VERSION);
+    Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.layoutHashHi, (DSP_ABI_LAYOUT_HASH_HI ^ 0x55) >>> 0);
+    expect(() => validateAudioSpscRingSab(sabTransport.sharedRingBuffer)).toThrow(/GE_ABI_MISMATCH/);
+    Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.layoutHashHi, DSP_ABI_LAYOUT_HASH_HI >>> 0);
+
+    // 2. Mode B Transferable header rejects mismatched ABI major cleanly
+    const modeBKernel = new EngineAudioWorkletKernel();
+    const dspModule = await WebAssembly.compile(new Uint8Array(readFileSync(WASM_PATH)));
+    const exp = modeBKernel.initFromModule(dspModule, 48_000, null, 'full');
+    expect(exp.dsp_query_caps?.()).toBeGreaterThan(0);
+    const ch = new MessageChannel();
+    modeBKernel.attachControlPort(ch.port2 as unknown as TransferableMessagePortLike);
+    const errors: string[] = [];
+    ch.port1.onmessage = (ev: { data: unknown }) => {
+      const msg = ev.data as { type?: string; message?: string };
+      if (msg?.type === 'DSP_ERROR' && typeof msg.message === 'string') {
+        errors.push(msg.message);
+      }
+    };
+    const staleBatch = new ArrayBuffer(AUDIO_TRANSFER_BATCH_TOTAL_BYTES);
+    const staleU32 = new Uint32Array(staleBatch);
+    staleU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.magic >>> 2] = AUDIO_SPSC_MAGIC;
+    staleU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2] =
+      (3 << AUDIO_TRANSFER_ABI_MAJOR_SHIFT) >>> 0;
+    ch.port1.postMessage(staleBatch, [staleBatch]);
+    await flushMicrotasks();
+    expect(errors.some((e) => e.includes('GE_ABI_MISMATCH'))).toBe(true);
+    modeBKernel.handleControlMessage({ type: 'SHUTDOWN' });
+    ch.port1.close();
+
+    // 3. encodeSetVoiceExt + extended telemetry over real Wasm DSP
+    const enc = new AudioPacketScratchEncoder();
+    const dv = new DataView(enc.buffer);
+    enc.encodePlayVoice({
+      voiceId: 9,
+      assetId: BuiltinProceduralAssetId.RifleShot,
+      busId: AudioBusId.Combat,
+      priorityTier: 3,
+      gain: 2.5,
+      pitchRatio: 1.00024,
+      reverbSend: 0.4,
+    });
+    expect(dv.getUint16(AUDIO_PACKET_BYTE_OFFSETS.voiceGainQ2_14, true)).toBe(packAudioGainQ2_14(2.5));
+    expect(dv.getUint16(AUDIO_PACKET_BYTE_OFFSETS.voicePitchQ4_12, true)).toBe(
+      packAudioPitchQ4_12(1.00024),
+    );
+
+    const sab2 = new SabSpscAudioTransport();
+    sab2.enqueuePacketWords(enc.u32, 0);
+    sab2.enqueuePacketWords(
+      enc.encodeSetVoiceExt({
+        voiceId: 9,
+        startOffsetFrames: 64,
+        reverbPreset: AudioReverbPreset.LargeCathedral,
+        enableDoppler: true,
+        velZ: 12.5,
+        coneDirZ: 1.0,
+        coneInnerCos: 0.9,
+        coneOuterCos: 0.5,
+        coneOuterGain: 0.2,
+      }),
+      0,
+    );
+    sab2.flush(1);
+    const sabKernel = new EngineAudioWorkletKernel();
+    sabKernel.initFromModule(dspModule, 48_000, sab2.sharedRingBuffer);
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    sabKernel.processQuantum(outL, outR);
+    sabKernel.processQuantum(outL, outR);
+    const telem = sab2.readTelemetry();
+    expect(telem.reverbActiveFlag).toBe(1);
+    expect(telem.dspDroppedPackets).toBe(0);
+    sabKernel.handleControlMessage({ type: 'SHUTDOWN' });
+
+    // 4. Verify slim ./host subpath excludes EngineAudioWorkletKernel and PcmBankUploader runtime exports
+    const [indexMod, hostMod] = await Promise.all([
+      import('../src/index'),
+      import('../src/host'),
+    ]);
+    expect(hostMod.AudioEngineHost).toBe(indexMod.AudioEngineHost);
+    expect('EngineAudioWorkletKernel' in hostMod).toBe(false);
+    expect('runBrowserAudioWorkletGate04' in hostMod).toBe(false);
   });
 });

@@ -5,11 +5,19 @@ import {
   AUDIO_SPSC_MASK,
   AUDIO_SPSC_TOTAL_BYTES,
   AUDIO_SPSC_U32_INDEX,
+  AUDIO_TRANSFER_ABI_MAJOR_MASK,
+  AUDIO_TRANSFER_ABI_MAJOR_SHIFT,
   AUDIO_TRANSFER_BATCH_BYTE_OFFSETS,
   AUDIO_TRANSFER_BATCH_CAPACITY,
   AUDIO_TRANSFER_BATCH_TOTAL_BYTES,
+  AUDIO_TRANSFER_FLAG_REVERB_ACTIVE,
+  AUDIO_TRANSFER_FLAG_TELEMETRY_PROBE,
   AUDIO_WASM_INBOX_CAPACITY,
   AudioOpcode,
+  DSP_ABI_LAYOUT_HASH_HI,
+  DSP_ABI_LAYOUT_HASH_LO,
+  DSP_ABI_VERSION,
+  DSP_ABI_VERSION_MAJOR,
 } from './abi.generated';
 import {
   type TransferableMessagePortLike,
@@ -182,6 +190,21 @@ export class EngineAudioWorkletKernel {
     this.remPos = AUDIO_QUANTUM_FRAMES_CONST;
 
     if (validatedSabU32 !== null) {
+      if (typeof exp.dsp_validate_spsc_header === 'function') {
+        const sabValid =
+          exp.dsp_validate_spsc_header(
+            Atomics.load(validatedSabU32, AUDIO_SPSC_U32_INDEX.magic) >>> 0,
+            Atomics.load(validatedSabU32, AUDIO_SPSC_U32_INDEX.capacityMask) >>> 0,
+            Atomics.load(validatedSabU32, AUDIO_SPSC_U32_INDEX.dspAbiVersion) >>> 0,
+            Atomics.load(validatedSabU32, AUDIO_SPSC_U32_INDEX.layoutHashLo) >>> 0,
+            Atomics.load(validatedSabU32, AUDIO_SPSC_U32_INDEX.layoutHashHi) >>> 0,
+          ) >>> 0;
+        if (sabValid !== 1) {
+          throw new RangeError(
+            `GE_ABI_MISMATCH: gerry_audio_dsp.wasm rejected SPSC header (expected ABI 0x${DSP_ABI_VERSION.toString(16)}, hash 0x${(DSP_ABI_LAYOUT_HASH_HI >>> 0).toString(16).padStart(8, '0')}${(DSP_ABI_LAYOUT_HASH_LO >>> 0).toString(16).padStart(8, '0')})`,
+          );
+        }
+      }
       this.sabU32 = validatedSabU32;
       this.localTail = Atomics.load(this.sabU32, AUDIO_SPSC_U32_INDEX.tail) >>> 0;
     } else {
@@ -343,6 +366,17 @@ export class EngineAudioWorkletKernel {
     if (wasmU32 !== null) {
       const batchU32 = new Uint32Array(buf);
       if (batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.magic >>> 2] === AUDIO_SPSC_MAGIC) {
+        const inFlags = batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2]! >>> 0;
+        const abiMajor = (inFlags & AUDIO_TRANSFER_ABI_MAJOR_MASK) >>> AUDIO_TRANSFER_ABI_MAJOR_SHIFT;
+        if (abiMajor !== 0 && abiMajor !== DSP_ABI_VERSION_MAJOR) {
+          const msg = `GE_ABI_MISMATCH: Mode B batch ABI major mismatch (expected ${DSP_ABI_VERSION_MAJOR}, got ${abiMajor})`;
+          if (this.controlPort !== null) {
+            this.controlPort.postMessage({ type: 'DSP_ERROR', message: msg });
+            this.controlPort.postMessage(buf, [buf]);
+            return;
+          }
+          throw new RangeError(msg);
+        }
         const rawCount = batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.packetCount >>> 2]! >>> 0;
         // Clamp strictly to `AUDIO_TRANSFER_BATCH_CAPACITY (128)` so malformed headers cannot read OOB!
         const count =
@@ -401,10 +435,18 @@ export class EngineAudioWorkletKernel {
         this.modeBHead = head;
         if (dropped > 0) {
           this.exports?.dsp_report_underrun?.(dropped);
+          this.exports?.dsp_report_overrun?.(dropped);
         }
 
-        // Stamp latest AudioWorklet telemetry into bytes 16..112 before returning ownership
+        // Stamp latest AudioWorklet telemetry into bytes 16..128 + flags before returning ownership
         const tBase = this.telemU32Base;
+        const reverbActive = (wasmU32[tBase + 28]! >>> 0) !== 0;
+        const outFlags =
+          ((inFlags & AUDIO_TRANSFER_FLAG_TELEMETRY_PROBE) |
+            ((DSP_ABI_VERSION_MAJOR & 0xff) << AUDIO_TRANSFER_ABI_MAJOR_SHIFT) |
+            (reverbActive ? AUDIO_TRANSFER_FLAG_REVERB_ACTIVE : 0)) >>>
+          0;
+        batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.flags >>> 2] = outFlags;
         batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.activeVoices >>> 2] = wasmU32[tBase]!;
         batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.quantumUsQ8 >>> 2] = this.lastQuantumUsQ8;
         batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.peakLBits >>> 2] = wasmU32[tBase + 2]!;
@@ -417,6 +459,10 @@ export class EngineAudioWorkletKernel {
         for (let i = 0; i < 16; i++) {
           batchU32[ringDstBase + i] = wasmU32[tBase + 8 + i]!;
         }
+        batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.stolenVoicesCount >>> 2] = wasmU32[tBase + 24]!;
+        batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.overrunCount >>> 2] = wasmU32[tBase + 25]!;
+        batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.limiterGrQ16 >>> 2] = wasmU32[tBase + 26]!;
+        batchU32[AUDIO_TRANSFER_BATCH_BYTE_OFFSETS.dspDroppedPackets >>> 2] = wasmU32[tBase + 27]!;
       }
     }
 
@@ -664,6 +710,11 @@ export class EngineAudioWorkletKernel {
       Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.peakRBits, wasmU32[tBase + 3]!);
       Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.underrunCount, wasmU32[tBase + 4]!);
       Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.streamRefillMask, wasmU32[tBase + 5]!);
+      Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.stolenVoicesCount, wasmU32[tBase + 24]!);
+      Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.overrunCount, wasmU32[tBase + 25]!);
+      Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.limiterGrQ16, wasmU32[tBase + 26]!);
+      Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.dspDroppedPackets, wasmU32[tBase + 27]!);
+      Atomics.store(sabU32, AUDIO_SPSC_U32_INDEX.reverbActiveFlag, wasmU32[tBase + 28]!);
       const endedSeq = wasmU32[tBase + 6]! >>> 0;
       if (endedSeq !== this.lastPublishedVoiceEndedSeq) {
         this.lastPublishedVoiceEndedSeq = endedSeq;
