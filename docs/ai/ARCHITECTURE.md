@@ -30,7 +30,7 @@ All AI and navigation worlds reside **outside `.bss`** (`0 B` static overhead in
 | Component | Heap Footprint (`Box<T>`) | Steady-State Allocs | Wasm Ceiling Context |
 | --- | --- | --- | --- |
 | `NavWorld` (`crates/gerry-sim/src/nav`) | `1,759,360 B` (`1.678 MiB`) | `0` allocs / `0` reallocs | Fixed `512` Wasm pages (`32.0 MiB`) |
-| `AiWorld` (`crates/gerry-sim/src/ai`) | `2,724,992 B` (`2.60 MiB`) | `0` allocs / `0` reallocs | Fixed `512` Wasm pages (`32.0 MiB`; verified `<= 2,726,297 B` via `ai_world_footprint_within_2_6_mib_budget`) |
+| `AiWorld` (`crates/gerry-sim/src/ai`) | `2,593,856 B` (`2.47 MiB`) | `0` allocs / `0` reallocs | Fixed `512` Wasm pages (`32.0 MiB`; verified `<= 2,595,000 B` `AI_WORLD_MAX_BYTES` via `ai_world_footprint_within_2_6_mib_budget`) |
 | `FrameBumpArena` scratch (`.bss`) | `262,144 B` (`256 KiB`) | `mark()` / `rewind()` per subsystem | Reused cleanly across AI, Nav, and Culling |
 
 Per-agent state uses **Hot/Cold SoA splitting**:

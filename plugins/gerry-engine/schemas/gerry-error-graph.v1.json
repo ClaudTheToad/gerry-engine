@@ -5599,15 +5599,15 @@
       "verifyCmd": "gerry cook vat hero.glb out/hero --clips idle:0-10 --json"
     },
     {
-      "canonicalCause": "Adding fields or static arrays to `AiWorld` pushed `size_of::<AiWorld>()` above `2,726,297 B` or introduced `.bss` globals.",
+      "canonicalCause": "Adding fields or static arrays to `AiWorld` pushed `size_of::<AiWorld>()` above `2,595,000 B` (`AI_WORLD_MAX_BYTES`) or introduced `.bss` globals.",
       "code": "GE_WASM_AIWORLD_CAP",
       "domain": "runtime-wasm",
       "fixRecipe": [
-        "Keep `AiWorld` within `2,726,297 B` (`1,305 B` headroom over `2,724,992 B`) by compacting structs or reusing existing slots.",
+        "Keep `AiWorld` within `2,595,000 B` (`1,144 B` headroom over `2,593,856 B`) by compacting structs or reusing existing slots.",
         "Never add mutable static `.bss` buffers; store state in heap-allocated `Box<AiWorld>` within the size cap."
       ],
-      "invariantViolated": "`AiWorld` struct size must remain `<= 2,726,297 B` (`2.6 MiB`) with `0 B` in `.bss`.",
-      "minimalRepro": "cargo test --locked -p gerry-sim // after expanding AiWorld arrays beyond 1,305 B headroom",
+      "invariantViolated": "`AiWorld` struct size must remain `<= 2,595,000 B` (`AI_WORLD_MAX_BYTES`, `2.47 MiB`) with `0 B` in `.bss`.",
+      "minimalRepro": "cargo test --locked -p gerry-sim // after expanding AiWorld arrays beyond 1,144 B headroom",
       "phase": "wasm",
       "relatedCodes": [
         "GE_PREFLIGHT_TEST_RUST",

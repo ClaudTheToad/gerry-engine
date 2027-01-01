@@ -6,10 +6,10 @@ Standalone, zero-GC 3D psychoacoustic WebAudio + `#![no_std]` WebAssembly DSP en
 
 | Package | Role | Bundle Size (Minified / Brotli-11) |
 | --- | --- | --- |
-| [`@gerry-engine/audio-host`](../../packages/audio-host/README.md) | Raw C-ABI Worklet kernel, SAB SPSC (`66,048 B`) & Mode B transferable pool (`4 × 4,224 B`), lazy `./uploader` & `./gate`, standalone `worklet-entry.js` | `23.6 KB` `index.js` (`6.9 KB` br; `49.2 KB` / `13.8 KB` br w/ shared chunks), `11.9 KB` `worklet-entry.js` (`3.5 KB` br); `240.9 KB` `dist/` (`72.1 KB` br, includes `.wasm`) |
-| `gerry_audio_dsp.wasm` (`full`) | `#![no_std]` SIMD128 DSP engine with `56 MiB` sample slab + 8 procedural SFX/VO/Music assets (`64 MiB` fixed memory) | `90.2 KB` raw (`25.5 KB` br) |
-| `gerry_audio_dsp.lite.wasm` (`lite`) | Slim `16 MiB` mobile sample slab (`20 MiB` fixed memory, zero procedural bank) | `70.4 KB` raw (`23.1 KB` br) |
-| [`@gerry-engine/audio`](../../packages/audio/README.md) | Ergonomic façade: `Listener`, `Buses` (`fadeTo`), `reverbZones`, `doppler`, 5-ray occlusion, `.gab` / WebCodecs Opus streaming, `MixSnapshotManager`, EN/FR strings | `57.9 KB` `index.js` (`15.4 KB` br); `75.5 KB` `dist/` (`21.6 KB` br) |
+| [`@gerry-engine/audio-host`](../../packages/audio-host/README.md) | Raw C-ABI Worklet kernel, SAB SPSC (`66,048 B`) & Mode B transferable pool (`4 × 4,224 B`), lazy `./uploader` & `./gate`, standalone `worklet-entry.js` | `15.3 KB` `index.js` (`5.0 KB` br; `57.4 KB` / `16.4 KB` br w/ shared chunks), `13.9 KB` `worklet-entry.js` (`3.9 KB` br); `268.1 KB` `dist/` (`79.2 KB` br, includes `.wasm`) |
+| `gerry_audio_dsp.wasm` (`full`) | `#![no_std]` SIMD128 DSP engine with `56 MiB` sample slab + 8 procedural SFX/VO/Music assets (`64 MiB` fixed memory) | `96.8 KB` raw (`26.8 KB` br) |
+| `gerry_audio_dsp.lite.wasm` (`lite`) | Slim `16 MiB` mobile sample slab (`20 MiB` fixed memory, zero procedural bank) | `77.0 KB` raw (`24.4 KB` br) |
+| [`@gerry-engine/audio`](../../packages/audio/README.md) | Ergonomic façade: `Listener`, `Buses` (`fadeTo`), `reverbZones`, `doppler`, 5-ray occlusion, `.gab` / WebCodecs Opus streaming, `MixSnapshotManager`, EN/FR strings | `57.9 KB` `index.js` (`15.5 KB` br); `75.5 KB` `dist/` (`21.7 KB` br) |
 | [`@gerry-engine/audio-three`](../../packages/audio-three/README.md) | Three.js camera sync, `Object3D` attachment, `threeRaycastOcclusion` (`firstHitOnly` BVH-ready) | `3.0 KB` JS (`1.3 KB` br) |
 | [`@gerry-engine/audio-babylon`](../../packages/audio-babylon/README.md) | Zero-dep structural Babylon.js adapter (`pos'=(x,y,-z)`, `q'=(-x,-y,z,w)`, `useRightHandedSystem` escape, `babylonPickOcclusion`) | `3.4 KB` JS (`1.4 KB` br) |
 | [`@gerry-engine/audio-pack`](../../packages/audio-pack/README.md) | Node CLI & library to convert WAVs (`8/16/24/32-bit PCM` + `IEEE float` + `smpl` loops) into 4:1 IMA-ADPCM `.gab` banks | `8.1 KB` `dist/` (`3.4 KB` br) |
@@ -59,12 +59,12 @@ Or drop directly into **Three.js** ([`@gerry-engine/audio-three`](../../examples
 
 | Criterion | `@gerry-engine/audio` | Native WebAudio `PannerNode` | Google Resonance Audio | Valve Steam Audio (Wasm) | Google Omnitone |
 | --- | --- | --- | --- | --- | --- |
-| **Bundle Cost (Brotli-11)** | ~53.6–56.0 KB entry+chunks + Wasm (~49.1 KB `index.js` entries + Wasm; ~71.8 KB full JS `dist/` + Wasm) | 0 KB (browser built-in) | ~80–120 KB JS + legacy ScriptProcessor/Worklet | Several hundred KB+ Wasm | ~25 KB JS |
+| **Bundle Cost (Brotli-11)** | ~57.6–60.0 KB entry+chunks + Wasm (~64.0 KB incl. `worklet-entry.js`; ~48.5 KB `index.js` entries + Wasm, ~46.1 KB w/ `lite`; ~102.2 KB full `dist/`) | 0 KB (browser built-in) | ~80–120 KB JS + legacy ScriptProcessor/Worklet | Several hundred KB+ Wasm | ~25 KB JS |
 | **Voice Ceiling & Steal Protection** | 64 + 8 dedicated 8 ms click-free steal-fade lanes in single C-ABI Wasm | Per-node JS/C++ overhead scales linearly; browser-dependent HRTF zipper noise & Firefox bugs | Ambisonics bus (no native priority voice stealer) | High voice cost | Ambisonic soundfield only (no point voices) |
 | **Occlusion & Obstruction** | Built-in 5-ray aperture + `BoxOccluders` + wall thickness + BVH raycast adapter | None built-in | Shoebox room reflections only (not arbitrary world geometry) | Multi-bounce Embree/Radeon Rays pathing + geometric diffraction (gold standard for offline/heavy scenes) | None |
 | **Custom DSP Latency & GC** | Single Wasm `AudioWorklet` (`0` JS/Wasm heap allocs in `process()`); SAB SPSC & Mode B pool | Graph node scheduling per source | Higher JS glue overhead | Heavy C++ runtime wrapper | Lightweight SH rotation |
 
-**Choose `@gerry-engine/audio` when** you need deterministic cross-browser 3D binaural sound, built-in 5-ray world geometry occlusion, priority ducking/steal protection, and FDN reverb inside a ~56.0 KB compressed entry+chunks payload (~53.6 KB with `lite` Wasm) without shipping megabytes of C++ runtime.
+**Choose `@gerry-engine/audio` when** you need deterministic cross-browser 3D binaural sound, built-in 5-ray world geometry occlusion, priority ducking/steal protection, and FDN reverb inside a ~60.0 KB compressed entry+chunks payload (~57.6 KB with `lite` Wasm) without shipping megabytes of C++ runtime.
 **Choose Steam Audio when** you need full multi-bounce geometric acoustic ray-tracing, impulse-response convolution reverb, and complex baked acoustic probes and can afford its binary/CPU budget.
 **Choose Omnitone or `PannerNode` when** you only decode Ambisonic 360° video audio streams (`Omnitone`) or have a handful of simple unoccluded SFX and want strictly 0 KiB overhead (`PannerNode`).
 
@@ -74,9 +74,9 @@ Measurements below were collected on the bundled Wasm artifact (`gerry_audio_dsp
 
 | Metric | Measured Result | Conditions / Notes |
 | --- | --- | --- |
-| **Worker 64-Voice Occluded Benchmark (median / p95 / p99)** | **`0.220 ms` / `0.229 ms` / `0.245 ms`** | Node v24.14.1 `worker_threads` Worker, `5,000` quanta @ `48 kHz` (`128` samples = `2.667 ms` budget, `0` underruns, `RTF p99 = 0.092`) |
-| **Post-Decay Silence Quantum (median)** | **`0.0116 ms`** | `1,000` silent quanta (`~5%` of active load) |
-| **Offline 5.0 s Render Check (32 3D voices)** | **`231.2 ms` (`RTF = 0.0462`)** | `1,875` continuous quanta (`240,000` stereo frames @ `48 kHz`, `21.6×` faster than real time) |
+| **Worker 64-Voice Occluded Benchmark (median / p95 / p99)** | **`0.212 ms` / `0.256 ms` / `0.273 ms`** | Node v24.14.1 `worker_threads` Worker, `5,000` quanta @ `48 kHz` (`128` samples = `2.667 ms` budget, `0` underruns, `RTF p99 = 0.102`) |
+| **Post-Decay Silence Quantum (median)** | **`0.0118 ms`** | `1,000` silent quanta (`~5.6%` of active load) |
+| **Offline 5.0 s Render Check (32 3D voices)** | **`230.7 ms` (`RTF = 0.0461`)** | `1,875` continuous quanta (`240,000` stereo frames @ `48 kHz`, `21.7×` faster than real time) |
 | **Gate 0.4 AudioWorklet Kernel Torture (22,500 quanta / 60s)** | **`p99 = 0.349–0.364 ms`** | Vitest `gate-0-4-audio-dsp.test.ts` (see [`packages/audio-host/tests/gate-0-4-audio-dsp.test.ts`](../../packages/audio-host/tests/gate-0-4-audio-dsp.test.ts)) |
 
 ### Methodology Note

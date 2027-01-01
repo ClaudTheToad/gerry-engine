@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Lockstep `0.6.6` Release & Cross-Layer Security Parity**: Bumped workspace crates, npm packages, CLI, MCP, plugin, schemas, agent context, examples, and showcase UI to `0.6.6`; aligned browser `.gscnb` unpacking (`@gerry-engine/runtime`, `@gerry-engine/gameplay`) with `tools/asset-cooker` (`align16` safe-integer checks, `maxTotalBytes`, `maxEntryCount`, and `assertNoPrototypePollution` across loose JSON scene ingestion and `BroadcastChannel`); enforced blocking `gerry doctor --bundle` verification for both `apps/sandbox/dist` and `apps/bench-harness/dist` in release workflows.
+- **Wasm Export Gates & Paused Trace Recording (`crates/xtask`, `@gerry-engine/runtime`)**: Enforced full `SIM_REQUIRED_EXPORTS` and `AUDIO_REQUIRED_EXPORTS` C-ABI export gates across all 6 built Wasm targets in `xtask`, and recorded paused `stepTicks()` batches into the W3-2 `gerry.bugreport/1` trace ring with captured input/axes, drained commands, and verified per-tick `render_header` hashes.
 
 ## [0.6.5] - 2027-01-01
 
