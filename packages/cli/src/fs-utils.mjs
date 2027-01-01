@@ -153,6 +153,34 @@ export function findProjectRoot(startDir = process.cwd(), markerFiles = ['gerry.
   }
 }
 
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Recursively rejects `__proto__`, `constructor`, and `prototype` own/custom-proto keys
+ * to prevent prototype pollution from untrusted agent or JSON payloads.
+ */
+export function assertNoPrototypePollution(value, ptr = '/') {
+  if (value === null || typeof value !== 'object') {
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      assertNoPrototypePollution(value[i], `${ptr}/${i}`);
+    }
+    return;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new Error(`Refusing non-plain object prototype at '${ptr}' (prototype pollution guard).`);
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_PROTO_KEYS.has(key)) {
+      throw new Error(`Refusing forbidden property '${key}' at '${ptr}' (prototype pollution guard).`);
+    }
+    assertNoPrototypePollution(value[key], `${ptr === '/' ? '' : ptr}/${key}`);
+  }
+}
+
 export function readJsonIfExists(absPath) {
   if (!existsSync(absPath)) {
     return null;
@@ -161,5 +189,7 @@ export function readJsonIfExists(absPath) {
   if (!st.isFile()) {
     throw new Error(`Expected file at '${absPath}', found non-file.`);
   }
-  return JSON.parse(readFileSync(absPath, 'utf8'));
+  const parsed = JSON.parse(readFileSync(absPath, 'utf8'));
+  assertNoPrototypePollution(parsed, '/');
+  return parsed;
 }

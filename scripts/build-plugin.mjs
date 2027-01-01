@@ -56,7 +56,7 @@ export const HARNESS_TEMPLATES = {
         mcpServers: {
           'gerry-engine': {
             command: 'npx',
-            args: ['-y', '@gerry-engine/mcp', '--workspace', '.'],
+            args: ['-y', '@gerry-engine/mcp@0.6.6', '--workspace', '.'],
           },
         },
       },
@@ -69,7 +69,7 @@ export const HARNESS_TEMPLATES = {
         mcpServers: {
           'gerry-engine': {
             command: 'npx',
-            args: ['-y', '@gerry-engine/mcp', '--workspace', '${workspaceFolder}'],
+            args: ['-y', '@gerry-engine/mcp@0.6.6', '--workspace', '${workspaceFolder}'],
           },
         },
       },
@@ -83,7 +83,7 @@ export const HARNESS_TEMPLATES = {
           'gerry-engine': {
             type: 'stdio',
             command: 'npx',
-            args: ['-y', '@gerry-engine/mcp', '--workspace', '${workspaceFolder}'],
+            args: ['-y', '@gerry-engine/mcp@0.6.6', '--workspace', '${workspaceFolder}'],
           },
         },
       },
@@ -91,14 +91,14 @@ export const HARNESS_TEMPLATES = {
       2,
     ) + '\n',
   'codex.config.toml':
-    '[mcp_servers.gerry-engine]\ncommand = "npx"\nargs = ["-y", "@gerry-engine/mcp", "--workspace", "."]\n',
+    '[mcp_servers.gerry-engine]\ncommand = "npx"\nargs = ["-y", "@gerry-engine/mcp@0.6.6", "--workspace", "."]\n',
   'claude-desktop.json':
     JSON.stringify(
       {
         mcpServers: {
           'gerry-engine': {
             command: 'npx',
-            args: ['-y', '@gerry-engine/mcp'],
+            args: ['-y', '@gerry-engine/mcp@0.6.6'],
           },
         },
       },

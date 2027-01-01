@@ -1,6 +1,6 @@
 {
   "name": "{{PROJECT_NAME}}",
-  "version": "0.6.5",
+  "version": "0.1.0",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -15,11 +15,15 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "cook:scene": "gerry cook scene assets/level.gscene.json --bundle",
+    "inspect": "gerry inspect assets/level.gscene.json --strict",
+    "sim": "gerry sim src/game.ts --scene assets/level.gscene.json --ticks 60 --assert-determinism --spatial-check",
     "test:e2e": "playwright test",
     "wasm:ensure": "gerry wasm ensure",
     "wasm:verify": "gerry wasm verify --attestation",
     "upgrade": "gerry upgrade",
-    "doctor": "gerry doctor"
+    "doctor": "gerry doctor",
+    "doctor:bundle": "gerry doctor --bundle dist"
   },
   "dependencies": {
     "@gerry-engine/abi": "{{ENGINE_VERSION}}",

@@ -3,7 +3,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { EXIT_ERROR, EXIT_OK } from './constants.mjs';
-import { findProjectRoot } from './fs-utils.mjs';
+import { assertNoPrototypePollution, findProjectRoot } from './fs-utils.mjs';
 import { buildCliJsonEnvelope, printCliJsonEnvelope } from './json-envelope.mjs';
 import {
   getCliResourceCandidates,
@@ -357,6 +357,7 @@ export function cookScene(scenePathRaw, options = {}) {
   let parsed;
   try {
     parsed = JSON.parse(readFileSync(absScenePath, 'utf8'));
+    assertNoPrototypePollution(parsed, absScenePath);
   } catch (err) {
     throw new Error(
       `Failed to parse scene JSON '${absScenePath}': ${err instanceof Error ? err.message : String(err)}`,
@@ -453,6 +454,7 @@ export function cookBundle(scenePathRaw, outPathOrOptions, maybeOptions) {
   let parsed;
   try {
     parsed = JSON.parse(readFileSync(absScenePath, 'utf8'));
+    assertNoPrototypePollution(parsed, absScenePath);
   } catch (err) {
     throw new Error(
       `Failed to parse scene JSON '${absScenePath}': ${err instanceof Error ? err.message : String(err)}`,
@@ -835,6 +837,7 @@ export async function runCookCommand(argv, options = {}) {
           throw new Error(`Scene manifest file not found: '${absScene}'.`);
         }
         const parsedScene = JSON.parse(readFileSync(absScene, 'utf8'));
+        assertNoPrototypePollution(parsedScene, absScene);
         validationSummary = validateSceneManifest(parsedScene, {
           rootDir,
           sceneDir: dirname(absScene),
@@ -858,6 +861,7 @@ export async function runCookCommand(argv, options = {}) {
         if (existsSync(absScene) && statSync(absScene).isFile()) {
           try {
             const rawObj = JSON.parse(readFileSync(absScene, 'utf8'));
+            assertNoPrototypePollution(rawObj, absScene);
             if (isPathWithinRoot(absScene, rootDir)) {
               validationSummary = validateSceneManifest(rawObj, {
                 rootDir,
@@ -1123,6 +1127,7 @@ export async function runCookProgrammatic(argv, options = {}) {
       if (existsSync(absScene) && statSync(absScene).isFile()) {
         try {
           const rawObj = JSON.parse(readFileSync(absScene, 'utf8'));
+          assertNoPrototypePollution(rawObj, absScene);
           if (isPathWithinRoot(absScene, rootDir)) {
             validationSummary = validateSceneManifest(rawObj, {
               rootDir,

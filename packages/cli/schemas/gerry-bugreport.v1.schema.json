@@ -1,0 +1,438 @@
+{
+  "$defs": {
+    "GerryReplayTraceV1": {
+      "additionalProperties": false,
+      "description": "Deterministic input & checkpoint replay trace schema (gerry.trace/1).",
+      "properties": {
+        "abiVersion": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            }
+          ]
+        },
+        "checkpoints": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "awakeBodies": {
+                "type": "number"
+              },
+              "entityCount": {
+                "type": "number"
+              },
+              "stateHash": {
+                "type": "string"
+              },
+              "tick": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "stateHash",
+              "tick"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "deterministicWasm": {
+          "type": "boolean"
+        },
+        "dim": {
+          "enum": [
+            2,
+            3
+          ]
+        },
+        "sceneHash": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "schema": {
+          "const": "gerry.trace/1"
+        },
+        "seed": {
+          "type": "number"
+        },
+        "ticks": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "actions": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "axes": {
+                "additionalProperties": false,
+                "properties": {
+                  "lookX": {
+                    "type": "number"
+                  },
+                  "lookY": {
+                    "type": "number"
+                  },
+                  "moveX": {
+                    "type": "number"
+                  },
+                  "moveY": {
+                    "type": "number"
+                  },
+                  "triggerL": {
+                    "type": "number"
+                  },
+                  "triggerR": {
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "commands": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "payload": {}
+                  },
+                  "required": [
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "dt": {
+                "type": "number"
+              },
+              "lookDelta": {
+                "items": false,
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ],
+                "type": "array"
+              },
+              "tick": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "tick"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "abiVersion",
+        "checkpoints",
+        "deterministicWasm",
+        "dim",
+        "sceneHash",
+        "schema",
+        "seed",
+        "ticks"
+      ],
+      "title": "GerryReplayTraceV1",
+      "type": "object"
+    }
+  },
+  "$id": "https://gerry-engine.dev/schemas/gerry-bugreport.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "1-Click deterministic redacted bug report bundle (gerry.bugreport/1).",
+  "properties": {
+    "abi": {
+      "additionalProperties": true,
+      "properties": {
+        "abiLayoutHash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "abiMajor": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "abiVersion": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "abiVersionHex": {
+          "pattern": "^0x[0-9a-fA-F]{8}$",
+          "type": "string"
+        },
+        "deterministicWasm": {
+          "type": "boolean"
+        },
+        "dspAbiMajor": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dspAbiVersion": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dspAbiVersionHex": {
+          "pattern": "^0x[0-9a-fA-F]{8}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "abiVersion",
+        "abiVersionHex",
+        "abiMajor",
+        "dspAbiVersion",
+        "dspAbiVersionHex",
+        "dspAbiMajor",
+        "deterministicWasm"
+      ],
+      "type": "object"
+    },
+    "createdAt": {
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T",
+      "type": "string"
+    },
+    "diagnostics": {
+      "additionalProperties": true,
+      "properties": {
+        "checks": {
+          "items": {
+            "additionalProperties": true,
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              },
+              "hint": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "pass",
+                  "warn",
+                  "fail"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "doctorOk": {
+          "type": "boolean"
+        },
+        "errorCount": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "truthOk": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "warningCount": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ok",
+        "doctorOk",
+        "checks"
+      ],
+      "type": "object"
+    },
+    "environment": {
+      "additionalProperties": true,
+      "properties": {
+        "arch": {
+          "type": "string"
+        },
+        "bundleDir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cliVersion": {
+          "type": "string"
+        },
+        "crossOriginIsolated": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "engineVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "entryPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hostMode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lockPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nodeVersion": {
+          "type": "string"
+        },
+        "osRelease": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "platform": {
+          "type": "string"
+        },
+        "rootDir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scenePath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "cliVersion",
+        "nodeVersion",
+        "platform",
+        "arch"
+      ],
+      "type": "object"
+    },
+    "notes": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "redacted": {
+      "const": true
+    },
+    "schema": {
+      "const": "gerry.bugreport/1"
+    },
+    "trace": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GerryReplayTraceV1"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "truthHash": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "wasm": {
+      "additionalProperties": true,
+      "properties": {
+        "buildCaps": {
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "hashMismatches": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "missing": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "roles": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "statusOk": {
+          "type": "boolean"
+        },
+        "wasmDir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "statusOk"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "schema",
+    "createdAt",
+    "redacted",
+    "abi",
+    "environment",
+    "wasm",
+    "diagnostics"
+  ],
+  "title": "GerryBugReportV1",
+  "type": "object"
+}

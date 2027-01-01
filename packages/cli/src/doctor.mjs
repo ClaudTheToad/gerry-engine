@@ -1,26 +1,24 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, relative, resolve, sep } from 'node:path';
 import {
+  FEATURE_POLISH_ID,
+  GERRY_ABI_LAYOUT_HASH_HEX,
+  GERRY_ABI_LAYOUT_HASH_HI,
+  GERRY_ABI_LAYOUT_HASH_LO,
+  POLISH_EXPORT_SYMBOLS,
+  POLISH_MAGIC as EXPECTED_POLISH_MAGIC,
+} from './abi-constants.generated.mjs';
+import {
   AUDIO_DSP_WASM_ROLES,
   EXPECTED_ABI_VERSION,
+  EXPECTED_ABI_VERSION_MAJOR,
   EXPECTED_DSP_ABI_VERSION,
+  EXPECTED_DSP_ABI_VERSION_MAJOR,
   MODE_A_ENTRY_MAX_BYTES,
   RELAXED_SIMD_ROLES,
   SEMVER_RE,
+  formatAbiVersionHex,
 } from './constants.mjs';
-
-const FEATURE_POLISH_ID = 12;
-const EXPECTED_POLISH_MAGIC = 0x504f4c49;
-const POLISH_EXPORT_SYMBOLS = [
-  'polish_snapshot_ptr',
-  'polish_cmd_ring_ptr',
-  'polish_boot_advance',
-  'polish_record_compile_stage',
-  'polish_record_frame_timing',
-  'polish_residency_configure',
-  'polish_residency_touch_and_plan',
-  'polish_residency_complete',
-];
 import { findProjectRoot, resolveSafeArtifactPath, sha256File } from './fs-utils.mjs';
 import { loadGerryConfig, loadLockFile, parseAbiVersionWord, resolveWasmCacheDir } from './lock.mjs';
 
@@ -830,6 +828,142 @@ export function checkNodeVersionCompatibility(nodeVersion = process.versions.nod
   };
 }
 
+function extractAbiVersionWordFromText(sourceText, constName) {
+  const esc = constName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const m = sourceText.match(
+    new RegExp(`export\\s+const\\s+${esc}\\b[^=]*=\\s*(0x[0-9a-fA-F_]+|\\d[\\d_]*)`),
+  );
+  if (!m) return null;
+  const cleaned = m[1].replace(/_/g, '');
+  const parsed = Number.parseInt(
+    cleaned,
+    cleaned.startsWith('0x') || cleaned.startsWith('0X') ? 16 : 10,
+  );
+  return Number.isFinite(parsed) ? parsed >>> 0 : null;
+}
+
+export function readInstalledAbiPackageVersions(projectRoot) {
+  if (!projectRoot) return { found: false, reason: 'no projectRoot' };
+  const pkgPath = resolve(projectRoot, 'node_modules/@gerry-engine/abi/package.json');
+  if (!existsSync(pkgPath) || !statSync(pkgPath).isFile()) {
+    return { found: false, path: pkgPath };
+  }
+  let pkg = null;
+  try {
+    pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  } catch (err) {
+    return {
+      found: true,
+      path: pkgPath,
+      error: `Failed to parse @gerry-engine/abi package.json: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  const sourceCandidates = [
+    resolve(projectRoot, 'node_modules/@gerry-engine/abi/dist/index.js'),
+    resolve(projectRoot, 'node_modules/@gerry-engine/abi/dist/index.mjs'),
+    resolve(projectRoot, 'node_modules/@gerry-engine/abi/src/index.ts'),
+  ];
+  let abiVersion = null;
+  let abiMajor = null;
+  let dspAbiVersion = null;
+  let dspAbiMajor = null;
+  let sourcePath = null;
+  for (const cand of sourceCandidates) {
+    if (!existsSync(cand) || !statSync(cand).isFile()) continue;
+    sourcePath = cand;
+    const text = readFileSync(cand, 'utf8');
+    abiVersion = extractAbiVersionWordFromText(text, 'GERRY_ABI_VERSION');
+    abiMajor =
+      extractAbiVersionWordFromText(text, 'GERRY_ABI_VERSION_MAJOR') ??
+      (abiVersion !== null ? (abiVersion >>> 16) & 0xffff : null);
+    dspAbiVersion = extractAbiVersionWordFromText(text, 'DSP_ABI_VERSION');
+    dspAbiMajor =
+      extractAbiVersionWordFromText(text, 'DSP_ABI_VERSION_MAJOR') ??
+      (dspAbiVersion !== null ? (dspAbiVersion >>> 16) & 0xffff : null);
+    if (abiVersion !== null || abiMajor !== null || dspAbiVersion !== null) {
+      break;
+    }
+  }
+  return {
+    found: true,
+    path: pkgPath,
+    sourcePath,
+    packageVersion: typeof pkg?.version === 'string' ? pkg.version : null,
+    abiVersion,
+    abiMajor,
+    dspAbiVersion,
+    dspAbiMajor,
+  };
+}
+
+function validateCspPolicy(cspHeader, { allowUnsafeEval = false, context = 'document' } = {}) {
+  const issues = [];
+  if (!cspHeader || typeof cspHeader !== 'string' || cspHeader.trim().length === 0) {
+    issues.push(`Missing explicit Content-Security-Policy on ${context}.`);
+    return issues;
+  }
+  const normalized = cspHeader.toLowerCase();
+  if (normalized.includes("'unsafe-inline'")) {
+    issues.push(`Content-Security-Policy on ${context} must not contain 'unsafe-inline'.`);
+  }
+  if (!allowUnsafeEval && normalized.includes("'unsafe-eval'")) {
+    issues.push(`Content-Security-Policy on ${context} must not contain 'unsafe-eval'.`);
+  }
+  const directives = normalized
+    .split(';')
+    .map((d) => d.trim())
+    .filter(Boolean);
+  for (const dir of directives) {
+    const tokens = dir.split(/\s+/);
+    const name = tokens[0];
+    if (name === 'worker-src' || name === 'script-src' || name === 'default-src') {
+      if (tokens.includes('blob:')) {
+        issues.push(
+          `Content-Security-Policy on ${context} forbids 'blob:' in '${name}' (use static same-origin workers).`,
+        );
+      }
+    }
+  }
+  return issues;
+}
+
+function parseHeadersBlocks(text) {
+  const blocks = [];
+  let current = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!/^\s/.test(rawLine) && trimmed.startsWith('/')) {
+      current = { path: trimmed, headers: [], rawLines: [trimmed] };
+      blocks.push(current);
+      continue;
+    }
+    if (current) {
+      current.rawLines.push(trimmed);
+      const colonIdx = trimmed.indexOf(':');
+      if (colonIdx > 0) {
+        const name = trimmed.slice(0, colonIdx).trim();
+        const value = trimmed.slice(colonIdx + 1).trim();
+        current.headers.push({ name: name.toLowerCase(), rawName: name, value });
+      }
+    }
+  }
+  return blocks;
+}
+
+function makeAbiMajorMismatchCheck(name, detail, extra = {}) {
+  return {
+    name,
+    code: 'GE_ABI_MAJOR_MISMATCH',
+    status: 'fail',
+    severity: 'error',
+    message: detail,
+    detail,
+    hint: "Run `gerry upgrade --migrate-abi` to migrate lockfile & scene bundles across major ABI versions, or run `gerry wasm ensure` to fetch matching Wasm binaries.",
+    ...extra,
+  };
+}
+
 export function inspectHeadersFile(headersPath) {
   if (!existsSync(headersPath)) {
     return {
@@ -839,52 +973,257 @@ export function inspectHeadersFile(headersPath) {
     };
   }
   const text = readFileSync(headersPath, 'utf8');
+  const blocks = parseHeadersBlocks(text);
   const hasCoop = /Cross-Origin-Opener-Policy:\s*same-origin/i.test(text);
   const hasCoep = /Cross-Origin-Embedder-Policy:\s*require-corp/i.test(text);
-  const hasCorp = /Cross-Origin-Resource-Policy:\s*same-origin/i.test(text);
-  const hasBasisRule = /\/assets\/basis-transcoder\.worker\*/.test(text);
+  const hasCorp = /Cross-Origin-Resource-Policy:\s*(same-origin|cross-origin)/i.test(text);
+  const hasBasisRule = blocks.some((b) => /^\/assets\/basis-transcoder\.worker/.test(b.path));
+  const hasGscnbMimeRule = blocks.some(
+    (b) =>
+      (/^\/scenes\//.test(b.path) || /\.gscnb\b/i.test(b.path)) &&
+      b.headers.some(
+        (h) => h.name === 'content-type' && /application\/octet-stream/i.test(h.value),
+      ),
+  );
+  const hasCloudflareOverrideBang = /^\s*!\s*Content-Security-Policy\b/im.test(text);
 
-  // Verify root /* block never grants unsafe-eval
-  const lines = text.split(/\r?\n/);
-  const rootIdx = lines.findIndex((l) => l.trim() === '/*');
-  let rootHasUnsafeEval = false;
-  if (rootIdx !== -1) {
-    const nextRule = lines.findIndex((l, i) => i > rootIdx && l.trim().startsWith('/'));
-    const rootBlock = lines.slice(rootIdx, nextRule === -1 ? lines.length : nextRule).join('\n');
-    rootHasUnsafeEval = rootBlock.includes("'unsafe-eval'");
+  const rootBlock = blocks.find((b) => b.path === '/*') ?? null;
+  const rootCsp =
+    rootBlock?.headers.filter((h) => h.name === 'content-security-policy').map((h) => h.value) ?? [];
+  const rootHasUnsafeEval = rootCsp.some((v) => v.includes("'unsafe-eval'"));
+  const rootHasCsp = rootCsp.length > 0;
+
+  const docPaths = new Set(['/', '/index.html', '/*.html', '/:subpath/', '/:subpath/index.html', '/*']);
+  const docCspHeaders = [];
+  for (const block of blocks) {
+    if (!docPaths.has(block.path)) continue;
+    for (const h of block.headers) {
+      if (h.name === 'content-security-policy') {
+        docCspHeaders.push({ path: block.path, value: h.value });
+      }
+    }
   }
 
-  const ok = hasCoop && hasCoep && hasCorp && hasBasisRule && !rootHasUnsafeEval;
+  const issues = [];
+  if (!hasCoop) {
+    issues.push('Missing Cross-Origin-Opener-Policy: same-origin.');
+  }
+  if (!hasCoep) {
+    issues.push('Missing Cross-Origin-Embedder-Policy: require-corp.');
+  }
+  if (!hasCorp) {
+    issues.push('Missing Cross-Origin-Resource-Policy (expected same-origin).');
+  }
+  if (!hasBasisRule) {
+    issues.push('Missing /assets/basis-transcoder.worker* isolation rule.');
+  }
+  if (!hasGscnbMimeRule) {
+    issues.push('Missing .gscnb Content-Type: application/octet-stream rule (e.g. /scenes/* or /*.gscnb).');
+  }
+  if (hasCloudflareOverrideBang) {
+    issues.push(
+      "Uses Cloudflare-only '! Content-Security-Policy' override; scope document CSP to /, /index.html, /:subpath/, /:subpath/index.html instead so both Cloudflare Pages and Netlify work cleanly.",
+    );
+  }
+  if (rootHasCsp && hasBasisRule) {
+    issues.push(
+      "Global /* block defines Content-Security-Policy alongside /assets/basis-transcoder.worker*; move document CSP to /, /index.html, /:subpath/, /:subpath/index.html so worker CSP is not overridden on Netlify.",
+    );
+  }
+
+  let hasUnsafeInline = false;
+  let hasBlobWorker = false;
+  if (docCspHeaders.length === 0) {
+    issues.push('Missing explicit Content-Security-Policy on document routes (/, /index.html, or /*).');
+  } else {
+    for (const entry of docCspHeaders) {
+      const cspIssues = validateCspPolicy(entry.value, {
+        allowUnsafeEval: false,
+        context: entry.path,
+      });
+      for (const msg of cspIssues) {
+        if (msg.includes("'unsafe-inline'")) hasUnsafeInline = true;
+        if (msg.includes("'blob:'")) hasBlobWorker = true;
+        issues.push(msg);
+      }
+    }
+  }
+
+  for (const block of blocks) {
+    if (!/^\/assets\/basis-transcoder\.worker/.test(block.path)) continue;
+    const workerCsp = block.headers.find((h) => h.name === 'content-security-policy');
+    if (workerCsp) {
+      const cspIssues = validateCspPolicy(workerCsp.value, {
+        allowUnsafeEval: true,
+        context: block.path,
+      });
+      for (const msg of cspIssues) {
+        if (msg.includes("'unsafe-inline'")) hasUnsafeInline = true;
+        if (msg.includes("'blob:'")) hasBlobWorker = true;
+        issues.push(msg);
+      }
+    }
+  }
+
+  const hasExplicitCsp = docCspHeaders.length > 0;
+  const ok = issues.length === 0;
   return {
     ok,
     status: ok ? 'pass' : 'fail',
     hasCoop,
     hasCoep,
     hasCorp,
+    hasExplicitCsp,
     hasBasisRule,
+    hasGscnbMimeRule,
+    hasCloudflareOverrideBang,
     rootHasUnsafeEval,
+    hasUnsafeInline,
+    hasBlobWorker,
+    issues,
     message: ok
-      ? 'public/_headers enforces Mode A COOP/COEP/CORP and isolated Basis CSP.'
-      : 'public/_headers is missing COOP/COEP/CORP, Basis isolation rule, or leaks unsafe-eval on /*.',
+      ? 'public/_headers enforces Mode A COOP/COEP/CORP, strict document CSP, .gscnb MIME, and multi-host isolated Basis worker CSP.'
+      : `public/_headers failed hardening checks: ${issues.join(' ')}`,
   };
 }
 
-export async function inspectLiveUrlHeaders(rawUrl, fetchImpl = globalThis.fetch) {
-  const res = await fetchImpl(rawUrl, { method: 'HEAD' });
+export async function inspectLiveUrlHeaders(rawUrl, fetchImpl = globalThis.fetch, options = {}) {
+  let res = await fetchImpl(rawUrl, { method: 'HEAD' });
+  if (res && (res.status === 405 || res.status === 501)) {
+    res = await fetchImpl(rawUrl, { method: 'GET' });
+  }
   const coop = res.headers.get('cross-origin-opener-policy');
   const coep = res.headers.get('cross-origin-embedder-policy');
+  const corp = res.headers.get('cross-origin-resource-policy');
   const csp = res.headers.get('content-security-policy');
   const modeA = coop === 'same-origin' && coep === 'require-corp';
+
+  const issues = [];
+  if (coop !== 'same-origin') {
+    issues.push(
+      `Missing or mismatched Cross-Origin-Opener-Policy at ${rawUrl} (got '${coop ?? 'none'}', expected 'same-origin').`,
+    );
+  }
+  if (coep !== 'require-corp') {
+    issues.push(
+      `Missing or mismatched Cross-Origin-Embedder-Policy at ${rawUrl} (got '${coep ?? 'none'}', expected 'require-corp').`,
+    );
+  }
+  if (corp !== 'same-origin' && corp !== 'cross-origin') {
+    issues.push(
+      `Missing or invalid Cross-Origin-Resource-Policy at ${rawUrl} (got '${corp ?? 'none'}', expected 'same-origin' or 'cross-origin').`,
+    );
+  }
+  const cspIssues = validateCspPolicy(csp, { allowUnsafeEval: false, context: rawUrl });
+  issues.push(...cspIssues);
+
+  const workerCandidates =
+    Array.isArray(options.workerUrls) && options.workerUrls.length > 0
+      ? options.workerUrls
+      : [
+          new URL('/assets/basis-transcoder.worker.js', rawUrl).toString(),
+          new URL('/assets/basis-transcoder.worker.mjs', rawUrl).toString(),
+        ];
+  const workerProbe = { checked: [], found: false, issues: [] };
+  for (const wUrl of workerCandidates) {
+    try {
+      let wRes = await fetchImpl(wUrl, { method: 'HEAD' });
+      if (wRes && (wRes.status === 405 || wRes.status === 501)) {
+        wRes = await fetchImpl(wUrl, { method: 'GET' });
+      }
+      if (!wRes || !wRes.ok) {
+        workerProbe.checked.push({ url: wUrl, status: wRes?.status ?? 0, ok: false });
+        continue;
+      }
+      workerProbe.found = true;
+      const wCoop = wRes.headers.get('cross-origin-opener-policy');
+      const wCoep = wRes.headers.get('cross-origin-embedder-policy');
+      const wCorp = wRes.headers.get('cross-origin-resource-policy');
+      const wCsp = wRes.headers.get('content-security-policy');
+      const entryIssues = [];
+      if (wCoep !== 'require-corp') {
+        entryIssues.push(`Basis worker '${wUrl}' missing Cross-Origin-Embedder-Policy: require-corp.`);
+      }
+      if (wCorp !== 'same-origin' && wCorp !== 'cross-origin') {
+        entryIssues.push(`Basis worker '${wUrl}' missing Cross-Origin-Resource-Policy.`);
+      }
+      if (wCsp) {
+        entryIssues.push(...validateCspPolicy(wCsp, { allowUnsafeEval: true, context: wUrl }));
+      }
+      workerProbe.issues.push(...entryIssues);
+      workerProbe.checked.push({
+        url: wUrl,
+        status: wRes.status,
+        ok: entryIssues.length === 0,
+        coop: wCoop,
+        coep: wCoep,
+        corp: wCorp,
+        csp: wCsp,
+        issues: entryIssues,
+      });
+      if (wUrl.endsWith('.js')) break;
+    } catch {
+      // Optional probe failed or mocked fetch rejected secondary path
+    }
+  }
+  issues.push(...workerProbe.issues);
+
+  const gscnbUrls =
+    Array.isArray(options.gscnbUrls) && options.gscnbUrls.length > 0
+      ? options.gscnbUrls
+      : [new URL('/scenes/main.gscnb', rawUrl).toString()];
+  const gscnbProbe = { checked: [], issues: [] };
+  for (const sUrl of gscnbUrls) {
+    try {
+      let sRes = await fetchImpl(sUrl, { method: 'HEAD' });
+      if (sRes && (sRes.status === 405 || sRes.status === 501)) {
+        sRes = await fetchImpl(sUrl, { method: 'GET' });
+      }
+      if (!sRes || !sRes.ok) continue;
+      const contentType = (sRes.headers.get('content-type') ?? '').toLowerCase();
+      const sCorp = sRes.headers.get('cross-origin-resource-policy');
+      const entryIssues = [];
+      if (
+        !contentType.includes('application/octet-stream') &&
+        !contentType.includes('application/wasm')
+      ) {
+        entryIssues.push(
+          `Scene bundle '${sUrl}' returned Content-Type '${contentType || 'none'}', expected 'application/octet-stream'.`,
+        );
+      }
+      if (sCorp !== 'same-origin' && sCorp !== 'cross-origin') {
+        entryIssues.push(`Scene bundle '${sUrl}' missing Cross-Origin-Resource-Policy.`);
+      }
+      gscnbProbe.issues.push(...entryIssues);
+      gscnbProbe.checked.push({
+        url: sUrl,
+        status: sRes.status,
+        contentType,
+        corp: sCorp,
+        issues: entryIssues,
+      });
+    } catch {
+      // Optional probe
+    }
+  }
+  issues.push(...gscnbProbe.issues);
+
+  const ok = modeA && issues.length === 0;
   return {
-    ok: modeA,
-    status: modeA ? 'pass' : 'warn',
+    ok,
+    status: ok ? 'pass' : 'fail',
     url: rawUrl,
     coop,
     coep,
+    corp,
     csp,
-    message: modeA
-      ? `Live headers at ${rawUrl} enable Mode A (COOP=same-origin, COEP=require-corp).`
-      : `Live headers at ${rawUrl} lack COOP/COEP isolation (will degrade to Mode B).`,
+    cspIssues,
+    workerProbe,
+    gscnbProbe,
+    issues,
+    message: ok
+      ? `Live headers at ${rawUrl} satisfy Mode A (COOP=same-origin, COEP=require-corp), CORP, and CSP policies.`
+      : `Live header check failed at ${rawUrl}: ${issues.join(' ')}`,
   };
 }
 
@@ -1078,7 +1417,9 @@ export async function runDoctor(options = {}) {
   const shouldCheckLock = Boolean(options.lockPath) || !bundleDir || existsSync(defaultLockCandidate);
   if (shouldCheckLock) {
     try {
-      const loaded = loadLockFile(projectRoot, options.lockPath);
+      const loaded = loadLockFile(projectRoot, options.lockPath, {
+        allowCustomRepo: options.allowCustomRepo,
+      });
       lock = loaded.lock;
       lockPath = loaded.lockPath;
       checks.push({
@@ -1092,6 +1433,77 @@ export async function runDoctor(options = {}) {
         status: 'fail',
         detail: err instanceof Error ? err.message : String(err),
       });
+    }
+  }
+
+  const installedAbi = readInstalledAbiPackageVersions(projectRoot);
+  if (lock) {
+    const lockSimAbi = parseAbiVersionWord(lock.abiVersion, EXPECTED_ABI_VERSION);
+    const lockDspAbi = parseAbiVersionWord(lock.dspAbiVersion, EXPECTED_DSP_ABI_VERSION);
+    const lockSimMajor = (lockSimAbi >>> 16) & 0xffff;
+    const lockDspMajor = (lockDspAbi >>> 16) & 0xffff;
+
+    if (
+      lockSimMajor !== EXPECTED_ABI_VERSION_MAJOR ||
+      lockDspMajor !== EXPECTED_DSP_ABI_VERSION_MAJOR
+    ) {
+      checks.push(
+        makeAbiMajorMismatchCheck(
+          'abi-lock-cli',
+          `gerry.lock.json targets ABI v${lockSimMajor} (${formatAbiVersionHex(lockSimAbi)}) / DSP v${lockDspMajor} (${formatAbiVersionHex(lockDspAbi)}), but CLI expects ABI v${EXPECTED_ABI_VERSION_MAJOR} (${formatAbiVersionHex(EXPECTED_ABI_VERSION)}) / DSP v${EXPECTED_DSP_ABI_VERSION_MAJOR} (${formatAbiVersionHex(EXPECTED_DSP_ABI_VERSION)}).`,
+          {
+            lockAbiVersion: formatAbiVersionHex(lockSimAbi),
+            lockDspAbiVersion: formatAbiVersionHex(lockDspAbi),
+            expectedAbiVersion: formatAbiVersionHex(EXPECTED_ABI_VERSION),
+            expectedDspAbiVersion: formatAbiVersionHex(EXPECTED_DSP_ABI_VERSION),
+          },
+        ),
+      );
+    }
+
+    if (installedAbi.found && !installedAbi.error) {
+      const pkgMajorMismatch =
+        (installedAbi.abiMajor !== null &&
+          (installedAbi.abiMajor !== EXPECTED_ABI_VERSION_MAJOR ||
+            installedAbi.abiMajor !== lockSimMajor)) ||
+        (installedAbi.dspAbiMajor !== null &&
+          (installedAbi.dspAbiMajor !== EXPECTED_DSP_ABI_VERSION_MAJOR ||
+            installedAbi.dspAbiMajor !== lockDspMajor));
+      if (pkgMajorMismatch) {
+        checks.push(
+          makeAbiMajorMismatchCheck(
+            'abi-package',
+            `@gerry-engine/abi${installedAbi.packageVersion ? `@${installedAbi.packageVersion}` : ''} reports ABI v${installedAbi.abiMajor ?? '?'} / DSP v${installedAbi.dspAbiMajor ?? '?'}, incompatible with gerry.lock.json (ABI v${lockSimMajor} / DSP v${lockDspMajor}) and CLI (ABI v${EXPECTED_ABI_VERSION_MAJOR} / DSP v${EXPECTED_DSP_ABI_VERSION_MAJOR}).`,
+            {
+              installedAbiVersion:
+                installedAbi.abiVersion !== null ? formatAbiVersionHex(installedAbi.abiVersion) : null,
+              installedDspAbiVersion:
+                installedAbi.dspAbiVersion !== null
+                  ? formatAbiVersionHex(installedAbi.dspAbiVersion)
+                  : null,
+              expectedAbiVersion: formatAbiVersionHex(EXPECTED_ABI_VERSION),
+            },
+          ),
+        );
+      } else if (installedAbi.abiMajor !== null) {
+        checks.push({
+          name: 'abi-package',
+          status: 'pass',
+          detail: `@gerry-engine/abi matches ABI v${EXPECTED_ABI_VERSION_MAJOR} / DSP v${EXPECTED_DSP_ABI_VERSION_MAJOR}.`,
+        });
+      }
+    }
+  } else if (installedAbi.found && !installedAbi.error) {
+    if (
+      (installedAbi.abiMajor !== null && installedAbi.abiMajor !== EXPECTED_ABI_VERSION_MAJOR) ||
+      (installedAbi.dspAbiMajor !== null && installedAbi.dspAbiMajor !== EXPECTED_DSP_ABI_VERSION_MAJOR)
+    ) {
+      checks.push(
+        makeAbiMajorMismatchCheck(
+          'abi-package',
+          `@gerry-engine/abi${installedAbi.packageVersion ? `@${installedAbi.packageVersion}` : ''} reports ABI v${installedAbi.abiMajor ?? '?'} / DSP v${installedAbi.dspAbiMajor ?? '?'}, incompatible with CLI ABI v${EXPECTED_ABI_VERSION_MAJOR} / DSP v${EXPECTED_DSP_ABI_VERSION_MAJOR}.`,
+        ),
+      );
     }
   }
 
@@ -1156,6 +1568,7 @@ export async function runDoctor(options = {}) {
     const expectedDspAbi = parseAbiVersionWord(lock.dspAbiVersion, EXPECTED_DSP_ABI_VERSION);
 
     const abiFailures = [];
+    let hasWasmMajorMismatch = false;
     const missingFiles = [];
     const hashMismatches = [];
     let probedCount = 0;
@@ -1181,6 +1594,11 @@ export async function runDoctor(options = {}) {
         probedCount++;
         const abiRes = await inspectWasmAbiExport(filePath, expectedAbi);
         if (!abiRes.ok) {
+          const actualMajor = abiRes.actual !== null ? (abiRes.actual >>> 16) & 0xffff : null;
+          const expectedMajor = (expectedAbi >>> 16) & 0xffff;
+          if (actualMajor !== null && actualMajor !== expectedMajor) {
+            hasWasmMajorMismatch = true;
+          }
           abiFailures.push(
             `${file.name}: ${abiRes.symbol ?? 'missing'} = ${abiRes.actual !== null ? `0x${abiRes.actual.toString(16)}` : 'null'} != 0x${expectedAbi.toString(16)}`,
           );
@@ -1235,11 +1653,16 @@ export async function runDoctor(options = {}) {
     }
 
     if (abiFailures.length > 0) {
-      checks.push({
-        name: 'abi-version',
-        status: 'fail',
-        detail: `ABI handshake mismatch: ${abiFailures.join('; ')}`,
-      });
+      const detail = `ABI handshake mismatch: ${abiFailures.join('; ')}`;
+      checks.push(
+        hasWasmMajorMismatch
+          ? makeAbiMajorMismatchCheck('abi-version', detail)
+          : {
+              name: 'abi-version',
+              status: 'fail',
+              detail,
+            },
+      );
     } else if (probedCount > 0) {
       checks.push({
         name: 'abi-version',
@@ -1257,6 +1680,7 @@ export async function runDoctor(options = {}) {
         (entry) => !seenSimWasmPaths.has(entry.filePath),
       );
       const bundleAbiFailures = [];
+      let hasBundleMajorMismatch = false;
       let bundleProbedCount = 0;
 
       for (const entry of bundleSimFiles) {
@@ -1264,6 +1688,10 @@ export async function runDoctor(options = {}) {
           const abiRes = await inspectWasmAbiExport(entry.filePath, EXPECTED_ABI_VERSION);
           bundleProbedCount++;
           if (!lock && !abiRes.ok) {
+            const actualMajor = abiRes.actual !== null ? (abiRes.actual >>> 16) & 0xffff : null;
+            if (actualMajor !== null && actualMajor !== EXPECTED_ABI_VERSION_MAJOR) {
+              hasBundleMajorMismatch = true;
+            }
             bundleAbiFailures.push(
               `${entry.name}: ${abiRes.symbol ?? 'missing'} = ${abiRes.actual !== null ? `0x${abiRes.actual.toString(16)}` : 'null'} != 0x${EXPECTED_ABI_VERSION.toString(16)}`,
             );
@@ -1293,11 +1721,16 @@ export async function runDoctor(options = {}) {
 
       if (!lock) {
         if (bundleAbiFailures.length > 0) {
-          checks.push({
-            name: 'abi-version',
-            status: 'fail',
-            detail: `Bundle Wasm ABI mismatch: ${bundleAbiFailures.join('; ')}`,
-          });
+          const detail = `Bundle Wasm ABI mismatch: ${bundleAbiFailures.join('; ')}`;
+          checks.push(
+            hasBundleMajorMismatch
+              ? makeAbiMajorMismatchCheck('abi-version', detail)
+              : {
+                  name: 'abi-version',
+                  status: 'fail',
+                  detail,
+                },
+          );
         } else if (bundleProbedCount > 0) {
           checks.push({
             name: 'abi-version',

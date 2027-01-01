@@ -2,17 +2,43 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdn.jsdelivr.net 'wasm-unsafe-eval' 'sha256-6gGLut594JTVuMI0aRddKV7lrR6Yjk94IxKr38ye3t0=' 'sha256-OV7MvLU5nzQmZLatt7M04XqlfIy6/bIbqmmd3MLdm4Y='; style-src 'sha256-g4fJ79un4cMBEkAppvZhkxTGZXrK1ibesHFd8/yimNI='; connect-src 'self' https://cdn.jsdelivr.net; worker-src 'self' blob:; img-src 'self' data:; base-uri 'none';" />
     <title>Gerry Spatial Audio — Zero-Build CDN Demo</title>
+    <!-- Update integrity hashes when publishing new CDN tarball versions -->
+    <link
+      rel="modulepreload"
+      href="https://cdn.jsdelivr.net/npm/@gerry-engine/audio@0.6.5/dist/index.js"
+      integrity="sha384-ouf4/wzQBuBA20HVAVc3Fb0l73+mxbkCBPQ7uQagU0rgTZWUyFOoKqZNty2mvq6T"
+      crossorigin="anonymous"
+    />
+    <link
+      rel="modulepreload"
+      href="https://cdn.jsdelivr.net/npm/@gerry-engine/audio-host@0.6.5/dist/index.js"
+      integrity="sha384-gerryAudioHost065PlaceholderDigestReplaceOnReleasePublish00000000"
+      crossorigin="anonymous"
+    />
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        padding: 2rem;
+        background: #0e1116;
+        color: #e6edf3;
+      }
+    </style>
     <script type="importmap">
       {
         "imports": {
           "@gerry-engine/audio": "https://cdn.jsdelivr.net/npm/@gerry-engine/audio@0.6.5/dist/index.js",
           "@gerry-engine/audio-host": "https://cdn.jsdelivr.net/npm/@gerry-engine/audio-host@0.6.5/dist/index.js"
+        },
+        "integrity": {
+          "https://cdn.jsdelivr.net/npm/@gerry-engine/audio@0.6.5/dist/index.js": "sha384-ouf4/wzQBuBA20HVAVc3Fb0l73+mxbkCBPQ7uQagU0rgTZWUyFOoKqZNty2mvq6T",
+          "https://cdn.jsdelivr.net/npm/@gerry-engine/audio-host@0.6.5/dist/index.js": "sha384-gerryAudioHost065PlaceholderDigestReplaceOnReleasePublish00000000"
         }
       }
     </script>
   </head>
-  <body style="font-family:system-ui,sans-serif;padding:2rem;background:#0e1116;color:#e6edf3">
+  <body>
     <h1>@gerry-engine/audio — Zero-Build ESM CDN Demo</h1>
     <button id="play">Play Orbiting Beacon</button>
     <pre id="stats"></pre>

@@ -85,8 +85,8 @@ export function readWorkspaceVersionAndAbi(repoRoot) {
     if (match) engine = match[1];
   }
 
-  let abiVersion = '0x00030000';
-  let dspAbiVersion = '0x00030000';
+  let abiVersion = '0x00040000';
+  let dspAbiVersion = '0x00040000';
   const abiTsPath = resolve(repoRoot, 'packages/abi/src/index.ts');
   if (existsSync(abiTsPath)) {
     const abiTs = readFileSync(abiTsPath, 'utf8');
@@ -94,6 +94,14 @@ export function readWorkspaceVersionAndAbi(repoRoot) {
     const dspMatch = /export const DSP_ABI_VERSION = (0x[0-9a-fA-F]+)/.exec(abiTs);
     if (gerryMatch) abiVersion = gerryMatch[1].toLowerCase();
     if (dspMatch) dspAbiVersion = dspMatch[1].toLowerCase();
+  }
+  const genConstsPath = resolve(repoRoot, 'packages/cli/src/abi-constants.generated.mjs');
+  if (existsSync(genConstsPath)) {
+    const genSrc = readFileSync(genConstsPath, 'utf8');
+    const simM = /GERRY_ABI_VERSION\s*=\s*(0x[0-9a-fA-F_]+)/.exec(genSrc);
+    const dspM = /DSP_ABI_VERSION\s*=\s*(0x[0-9a-fA-F_]+)/.exec(genSrc);
+    if (simM) abiVersion = `0x${parseInt(simM[1].replace(/_/g, ''), 16).toString(16).padStart(8, '0')}`;
+    if (dspM) dspAbiVersion = `0x${parseInt(dspM[1].replace(/_/g, ''), 16).toString(16).padStart(8, '0')}`;
   }
 
   return { engine, abiVersion, dspAbiVersion };

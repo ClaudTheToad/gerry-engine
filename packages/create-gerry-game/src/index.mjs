@@ -243,6 +243,8 @@ export function buildLockJsonFromManifest(manifest, mode = '3d') {
     signerWorkflow:
       manifest.signerWorkflow ??
       'ClaudTheToad/gerry-engine/.github/workflows/release.yml',
+    abiVersion: manifest.abiVersion ?? '0x00040000',
+    dspAbiVersion: manifest.dspAbiVersion ?? '0x00040000',
     abiVersion: manifest.abiVersion ?? '0x00030000',
     dspAbiVersion: manifest.dspAbiVersion ?? '0x00030000',
     mode,
@@ -418,7 +420,7 @@ export function scaffoldProject(options = {}) {
     SIGNER_WORKFLOW:
       manifest.signerWorkflow ??
       'ClaudTheToad/gerry-engine/.github/workflows/release.yml',
-    ABI_VERSION: manifest.abiVersion ?? '0x00030000',
+    ABI_VERSION: manifest.abiVersion ?? '0x00040000',
     YEAR: String(new Date().getUTCFullYear()),
   };
 
