@@ -669,7 +669,12 @@ describe('Gerry v0.5.0 WS-1: Manifest auto-IDs, dim2 ergonomics, Diagnostics GE_
   it('includes READY.manifestMeta and handles GAME_CMD / GAME_RPC_REQ / STEP_TICKS / INSPECT_SIM_QUERY / PROJECT_WORLD_AABB in worker.ts', () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const workerSrc = readFileSync(path.resolve(here, '../src/worker.ts'), 'utf8');
-    expect(workerSrc).toContain('manifestMeta');
+    const sharedSessionSrc = readFileSync(
+      path.resolve(here, '../../runtime/src/worker-session.ts'),
+      'utf8',
+    );
+    expect(workerSrc).toContain('attachEngineWorkerSession');
+    expect(sharedSessionSrc).toContain('manifestMeta');
     for (const msgType of [
       'GAME_CMD',
       'GAME_RPC_REQ',
@@ -684,7 +689,7 @@ describe('Gerry v0.5.0 WS-1: Manifest auto-IDs, dim2 ergonomics, Diagnostics GE_
       'PROJECT_WORLD_AABB',
       'PROJECT_WORLD_AABB_RESULT',
     ]) {
-      expect(workerSrc).toContain(msgType);
+      expect(sharedSessionSrc).toContain(msgType);
     }
   });
 });

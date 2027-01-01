@@ -137,10 +137,10 @@ function createMockSimWasm(): MockSimHarness {
   const staticColliderPtr = eventPtr + GAME_EVENT_BUFFER_HEADER_BYTES + GAME_EVENT_BYTES * 64;
   const featureTablePtr = staticColliderPtr + 512;
 
-  dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.magicVersion, RENDER_FRAME_MAGIC, true);
-  dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.wasmMemoryPages, 64, true);
-  dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.instanceBufByteOffset, instPtr, true);
-  dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.bucketBufByteOffset, bucketPtr, true);
+  dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.magic, RENDER_FRAME_MAGIC, true);
+  dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
+  dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.instanceByteOffset, instPtr, true);
+  dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.bucketByteOffset, bucketPtr, true);
 
   // Initialize debug draw buffer with 1 line primitive
   dv.setUint32(debugDrawPtr + DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS.magic, AI_DEBUG_MAGIC, true);

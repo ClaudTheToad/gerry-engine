@@ -24,6 +24,7 @@ import type {
   VisualProofCapabilityResult,
 } from '@gerry-engine/renderer-webgpu';
 import type { LookAaMode, LookDevConfig, LookDevPatch, LookPresetName } from './look';
+import type { SimDiagnosticsSnapshot } from './errors';
 
 export type EngineHostMode = 'worker-sab' | 'main-fallback';
 export type EngineSimdTier = 'relaxed-simd' | 'simd128';
@@ -115,11 +116,15 @@ export interface SimWasmExports {
 
   // Optional v0.2 ABI / feature table / configured world / GCOL scene / anim / nav / slice / AI exports
   sim_abi_version?(): number;
+  sim_abi_layout_hash_lo?(): number;
+  sim_abi_layout_hash_hi?(): number;
+  sim_build_caps?(): number;
+  sim_diagnostics_ptr?(): number;
   sim_feature_table_ptr?(): number;
   sim_feature_table_len?(): number;
   sim_config_ptr?(): number;
   sim_build_tables_ptr?(): number;
-  sim_init_configured?(): void;
+  sim_init_configured?(): number | void;
   sim_scene_stage_alloc?(byteLen: number): number;
   sim_scene_commit?(byteLen: number): number;
   sim_scene_clear?(): void;
@@ -475,6 +480,7 @@ export interface InspectPhysicsQueryRequest {
   readonly radius?: number;
   readonly halfHeight?: number;
   readonly halfExtents?: readonly [number, number, number];
+  readonly quat?: readonly [number, number, number, number];
   readonly maxHits?: number;
   readonly flags?: number;
   readonly groupsU32?: number;
@@ -817,6 +823,97 @@ export interface EngineGameHostContext {
   readonly setStagedSceneGcolBytes?: (bytes: Uint8Array | undefined) => void;
   readonly markInitAudioOutboxDrained?: (count: number) => void;
   readonly uploadSounds?: (requests: readonly EngineAudioUploadRequest[]) => Promise<void>;
+  readonly registerDeferredChunkLod?: (entry: {
+    readonly chunkId: string;
+    readonly lodIndex: number;
+    readonly lodUrl: string;
+    readonly estBytes?: number;
+    readonly priorityQ16?: number;
+  }) => void;
+}
+
+export interface DeviceLostTelemetryEvent {
+  readonly timestampMs: number;
+  readonly api: string;
+  readonly message: string;
+  readonly reason?: string;
+  readonly recoverable: boolean;
+  readonly recovered: boolean;
+  readonly recoveryDurationMs?: number;
+}
+
+export interface CspViolationTelemetryEvent {
+  readonly timestampMs: number;
+  readonly blockedUri: string;
+  readonly violatedDirective: string;
+  readonly effectiveDirective?: string;
+}
+
+export interface PolishSnapshotTelemetry {
+  readonly simP95Us: number;
+  readonly encodeP95Us: number;
+  readonly postRebuildMissCount: number;
+  readonly frameP50Ms: number;
+  readonly frameP95Ms: number;
+  readonly frameP99Ms: number;
+  readonly frameMaxMs: number;
+  readonly gpuP95Ms: number;
+  readonly hitchCount: number;
+  readonly residencyInFlight: number;
+  readonly vramUsedKiB: number;
+  readonly vramBudgetKiB: number;
+  readonly evictions: number;
+  readonly subpixelCulled: number;
+  readonly boundClassification: PolishBoundClassification;
+}
+
+export interface BugReportTraceTickEntry {
+  readonly tick: number;
+  readonly dt?: number;
+  readonly actions?: readonly string[];
+  readonly axes?: {
+    readonly moveX?: number;
+    readonly moveY?: number;
+    readonly lookX?: number;
+    readonly lookY?: number;
+    readonly triggerL?: number;
+    readonly triggerR?: number;
+  };
+  readonly lookDelta?: readonly [number, number];
+  readonly commands?: ReadonlyArray<{
+    readonly name: string;
+    readonly payload?: unknown;
+  }>;
+}
+
+export interface BugReportTraceCheckpoint {
+  readonly tick: number;
+  readonly stateHash: string;
+  readonly entityCount?: number;
+  readonly awakeBodies?: number;
+}
+
+export interface BugReportRuntimeCapture {
+  readonly engineVersion: string;
+  readonly abiVersion: number;
+  readonly layoutHash: string;
+  readonly buildCaps: number;
+  readonly deterministicWasm: boolean;
+  readonly dim: 2 | 3;
+  readonly seed: number;
+  readonly sceneHash: string | null;
+  readonly backend: RenderBackendKind;
+  readonly rendererInfo?: string;
+  readonly hostMode: EngineHostMode;
+  readonly simUrl: string;
+  readonly simSha256?: string;
+  readonly simDiagnostics: SimDiagnosticsSnapshot | null;
+  readonly polish: PolishSnapshotTelemetry | null;
+  readonly truthHash?: string;
+  readonly errors: readonly string[];
+  readonly deviceLostEvents: readonly DeviceLostTelemetryEvent[];
+  readonly ticks: readonly BugReportTraceTickEntry[];
+  readonly checkpoints: readonly BugReportTraceCheckpoint[];
 }
 
 export interface EngineGameHost {
@@ -824,6 +921,11 @@ export interface EngineGameHost {
   getDiagnostics?(): readonly EngineDiagnosticRecord[];
   enqueueCommand?(name: string, payload?: unknown): void;
   handleRpc?(name: string, payload?: unknown): unknown | Promise<unknown>;
+  streamChunkLod?(
+    chunkId: string,
+    lodIndex: number,
+    opts?: { readonly swap?: boolean },
+  ): Promise<boolean>;
   onBeforeInit?(ctx: EngineGameHostContext): void | Promise<void>;
   onInit?(ctx: EngineGameHostContext): void | Promise<void>;
   beforeStep?(dtSeconds: number, ctx: EngineGameHostContext): void;
@@ -914,6 +1016,8 @@ export interface EngineRuntimeCoreOptions {
   readonly onBeforeFrame?: () => void;
   /** Optional runtime error & GPU device-loss callback. */
   readonly onRuntimeError?: (err: Error) => void;
+  /** Optional GPU device-lost / context-lost recovery telemetry callback. */
+  readonly onDeviceLost?: (event: DeviceLostTelemetryEvent) => void;
 }
 
 export interface EngineRuntimeMetrics {
@@ -991,6 +1095,12 @@ export interface EngineRuntimeMetrics {
   polishVramBudgetKiB?: number;
   polishEvictions?: number;
   polishSubpixelCulled?: number;
+  polishResidencyInFlight?: number;
+  simP95Us?: number;
+  encodeP95Us?: number;
+  postRebuildMissCount?: number;
+  gpuDeviceLostCount?: number;
+  gpuDeviceRecoveryCount?: number;
   cameraPosition: [number, number, number];
   cameraQuat: [number, number, number, number];
   backend: RenderBackendKind;
@@ -1298,6 +1408,10 @@ export type WorkerIncomingMessage =
       readonly mode: PolishGovernorModeName;
     }
   | {
+      readonly type: 'EXPORT_BUG_REPORT';
+      readonly requestId: number;
+    }
+  | {
       readonly type: 'DISPOSE';
     };
 
@@ -1409,6 +1523,15 @@ export type WorkerOutgoingMessage =
   | {
       readonly type: 'BOOT_PROGRESS';
       readonly progress: BootProgressInfo;
+    }
+  | {
+      readonly type: 'DEVICE_LOST_EVENT';
+      readonly event: DeviceLostTelemetryEvent;
+    }
+  | {
+      readonly type: 'BUG_REPORT_CAPTURE';
+      readonly requestId: number;
+      readonly capture: BugReportRuntimeCapture;
     }
   | {
       readonly type: 'DISPOSED';

@@ -72,7 +72,11 @@ function makeRichFakeSim(mem: WebAssembly.Memory, abiVersion: number = GERRY_ABI
 
   const dv = new DataView(mem.buffer, featureTableOff, 4 * SIM_FEATURE_TABLE_ENTRY_BYTES);
   dv.setUint32(SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.featureId, SimFeatureId.Game, true);
-  dv.setUint32(SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.version, 1, true);
+  dv.setUint32(
+    SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.version,
+    GERRY_ABI_VERSION,
+    true,
+  );
   dv.setUint32(SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.ptr, uiStateOff, true);
   dv.setUint32(SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.len, GAME_UI_SLOTS * 4, true);
 

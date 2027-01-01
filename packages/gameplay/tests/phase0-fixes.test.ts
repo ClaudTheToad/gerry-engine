@@ -18,8 +18,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(HERE, '../../..');
 
 describe('Phase 0 Gameplay & Audio Fixes', () => {
-  it('BUG-1: SpatialOracle.checkPenetrations() detects penetrations at entity index r >= 1 using PHYSICS_QUERY_REQUEST_BYTES (48B)', async () => {
-    expect(PHYSICS_QUERY_REQUEST_BYTES).toBe(48);
+  it('BUG-1: SpatialOracle.checkPenetrations() detects penetrations at entity index r >= 1 using PHYSICS_QUERY_REQUEST_BYTES (64B OBB)', async () => {
+    expect(PHYSICS_QUERY_REQUEST_BYTES).toBe(64);
 
     const game = defineGame(
       {

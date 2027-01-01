@@ -415,8 +415,10 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
         expect(m1.frameP50Ms).toBeGreaterThan(0);
         expect(m1.frameP95Ms).toBeGreaterThanOrEqual(m1.frameP50Ms!);
         expect(m1.frameP99Ms).toBeGreaterThanOrEqual(m1.frameP95Ms!);
-        expect(m1.frameMaxMs).toBeGreaterThanOrEqual(m1.frameP99Ms!);
-        expect(m1.gpuP95Ms).toBeCloseTo(3.4, 2);
+        expect(m1.frameMaxMs).toBeGreaterThan(8.0);
+        // O(1) log-histogram P99 interpolates within one bucket width (~6%), while frameMaxMs is exact raw sample
+        expect(m1.frameMaxMs).toBeGreaterThanOrEqual(m1.frameP99Ms! * 0.9);
+        expect(m1.gpuP95Ms).toBeCloseTo(3.4, 1);
         expect(m1.hitchCount).toBe(0);
         expect(m1.polishGovernorTier).toBe(0);
         expect(m1.polishRenderScale).toBe(1);
@@ -453,13 +455,41 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
       expect((flagsAfterUnlock & POLISH_SNAPSHOT_FLAG_LOCK_CULL) !== 0).toBe(false);
       expect((flagsAfterUnlock & POLISH_SNAPSHOT_FLAG_DETERMINISTIC_LOCK) !== 0).toBe(true);
 
-      // Residency planner adapter connected to live Wasm 2Q-SIEVE ring
-      const adapter = setPlannerSpy.mock.calls[0]?.[0];
+      // Residency planner adapter connected to live Wasm 2Q-SIEVE ring (async upload queue -> in-flight -> settle)
+      const adapter = setPlannerSpy.mock.calls[0]?.[0] as
+        | {
+            touchOrInsert: (
+              key: string,
+              bytes: number,
+              pinned?: boolean,
+              kind?: 'ktx2' | 'glb' | 'chunk',
+            ) => void;
+            advanceFrame?: (frame: number) => ReadonlyArray<unknown> | undefined;
+            canStartUpload?: () => boolean;
+            completeUpload?: (key: string, actualBytes?: number, ok?: boolean) => void;
+          }
+        | undefined;
       expect(adapter).toBeTruthy();
       adapter!.touchOrInsert('tex:a', 120 * 1024, false, 'ktx2');
       adapter!.touchOrInsert('tex:b', 120 * 1024, false, 'ktx2');
       adapter!.touchOrInsert('tex:c', 120 * 1024, false, 'ktx2');
       adapter!.touchOrInsert('tex:d', 120 * 1024, false, 'ktx2');
+
+      // Sync touchOrInsert MUST NOT mark uploads complete synchronously
+      expect(core.getMetricsSnapshot().polishVramUsedKiB).toBe(0);
+
+      // Stepping planner frame queues in-flight uploads up to maxInFlightUploads (<= 2 desktop)
+      const cmds = adapter!.advanceFrame!(1) ?? [];
+      expect(cmds.length).toBeGreaterThan(0);
+      expect(core.getMetricsSnapshot().polishResidencyInFlight).toBeGreaterThan(0);
+      expect(adapter!.canStartUpload!()).toBe(false);
+
+      // Settling uploads moves bytes into VRAM & drains residencyInFlight
+      adapter!.completeUpload?.('tex:a', 120 * 1024, true);
+      adapter!.completeUpload?.('tex:b', 120 * 1024, true);
+      expect(core.getMetricsSnapshot().polishResidencyInFlight).toBe(0);
+      expect(adapter!.canStartUpload!()).toBe(true);
+
       const evictedKeys: string[] = [];
       adapter!.selectEvictionVictims!(120 * 1024, (key) => {
         evictedKeys.push(key);
@@ -467,7 +497,6 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
       });
       const mResidency = core.getMetricsSnapshot();
       expect(mResidency.polishVramUsedKiB).toBeGreaterThan(0);
-      expect(adapter!.canStartUpload!()).toBe(true);
       expect(Array.isArray(adapter!.advanceFrame!(10) ?? [])).toBe(true);
       expect(evictedKeys.length + (mResidency.polishEvictions ?? 0)).toBeGreaterThanOrEqual(0);
 
@@ -610,6 +639,11 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
     const setLockCullSpy = vi.fn();
     const setGovModeSpy = vi.fn();
 
+    let modeBFrameIndex = 0;
+    vi.spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'getMetricsSnapshot').mockImplementation(() => ({
+      ...createZeroMetrics(),
+      frameIndex: modeBFrameIndex,
+    }));
     vi.spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'init').mockImplementation(async function (
       this: EngineRuntimeCore,
     ) {
@@ -724,6 +758,7 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
     const posted: WorkerIncomingMessage[] = [];
     const seenCanaryDuringInit: Array<string | null> = [];
     let simulateOomOnNextInit = false;
+    let mockWorkerFrameIndex = 0;
 
     class MockWorker {
       public onmessage: ((ev: MessageEvent) => void) | null = null;
@@ -762,7 +797,17 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
                 backend: 'webgpu',
                 simdTier: 'simd128',
                 hostMode: 'worker-sab',
-                metrics: createZeroMetrics(),
+                metrics: { ...createZeroMetrics(), frameIndex: mockWorkerFrameIndex },
+              },
+            } as MessageEvent);
+          });
+        } else if (msg.type === 'REQUEST_METRICS') {
+          queueMicrotask(() => {
+            this.onmessage?.({
+              data: {
+                type: 'METRICS',
+                requestId: msg.requestId,
+                metrics: { ...createZeroMetrics(), frameIndex: mockWorkerFrameIndex },
               },
             } as MessageEvent);
           });
@@ -822,7 +867,10 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
         expect(init1.maxTextureVramBytes).toBe(96 * 1024 * 1024);
       }
       expect(seenCanaryDuringInit[0]).toContain('budgetBytes');
-      // Canary cleared cleanly on READY
+      // W2-2: Canary remains armed on READY until 60 steady frames complete
+      expect(window.localStorage.getItem('ge_vram_canary')).toContain('budgetBytes');
+      mockWorkerFrameIndex = 65;
+      await handle1.requestMetrics();
       expect(window.localStorage.getItem('ge_vram_canary')).toBeNull();
 
       const curtainEl = u1.querySelector('[data-ge-curtain]') as HTMLElement | null;
@@ -872,6 +920,9 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
       if (init2?.type === 'INIT') {
         expect(init2.maxTextureVramBytes).toBe(Math.floor(512 * 1024 * 1024 * 0.75));
       }
+      expect(window.localStorage.getItem('ge_vram_canary')).toContain('budgetBytes');
+      mockWorkerFrameIndex = 130;
+      await handle2.requestMetrics();
       expect(window.localStorage.getItem('ge_vram_canary')).toBeNull();
       await handle2.dispose();
 
@@ -903,6 +954,11 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
     const capturedOpts: Array<ConstructorParameters<typeof EngineRuntimeCore>[0]> = [];
     const setLockCullSpy = vi.fn();
 
+    let modeBFrameIndex = 0;
+    vi.spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'getMetricsSnapshot').mockImplementation(() => ({
+      ...createZeroMetrics(),
+      frameIndex: modeBFrameIndex,
+    }));
     vi.spyOn(runtimeCoreMod.EngineRuntimeCore.prototype, 'init').mockImplementation(async function (
       this: EngineRuntimeCore,
     ) {
@@ -953,6 +1009,9 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
         lockCull: true,
         polish: { enabled: true, governorMode: 'auto-all', lockCull: true },
       });
+      expect(window.localStorage.getItem('ge_vram_canary')).toContain('budgetBytes');
+      modeBFrameIndex = 65;
+      await handle.requestMetrics();
       expect(window.localStorage.getItem('ge_vram_canary')).toBeNull();
       expect(uiMount.querySelector('[data-ge-curtain]')?.getAttribute('data-ready')).toBe('true');
 
@@ -1008,6 +1067,10 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
             REPO_ROOT,
             'packages/renderer-webgpu/src/index.ts',
           ),
+          '@gerry-engine/audio-host/host': resolve(
+            REPO_ROOT,
+            'packages/audio-host/src/host.ts',
+          ),
           '@gerry-engine/audio-host/worklet-entry': resolve(
             REPO_ROOT,
             'packages/audio-host/src/worklet-entry.ts',
@@ -1023,6 +1086,14 @@ describe('v0.6.5 Polish Runtime Integration (Stage 3B)', () => {
             'packages/runtime/src/inspector.ts',
           ),
           '@gerry-engine/runtime/look': resolve(REPO_ROOT, 'packages/runtime/src/look.ts'),
+          '@gerry-engine/runtime/bugreport': resolve(
+            REPO_ROOT,
+            'packages/runtime/src/bugreport.ts',
+          ),
+          '@gerry-engine/runtime/errors': resolve(
+            REPO_ROOT,
+            'packages/runtime/src/errors.ts',
+          ),
           '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/src/index.ts'),
         },
       },

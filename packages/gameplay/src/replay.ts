@@ -1,3 +1,7 @@
+import {
+  assertNoPrototypePollution,
+  assertTraceAbiCompatible,
+} from '@gerry-engine/runtime/errors';
 import type {
   DeterminismVerificationResult,
   EntityPoseDiff,
@@ -129,6 +133,7 @@ export function normalizeReplayTrace(raw: unknown): GerryReplayTraceV1 {
   if (!raw || typeof raw !== 'object') {
     throw new Error('Invalid gerry.trace/1 payload: expected non-null object.');
   }
+  assertNoPrototypePollution(raw, 'gerry.trace/1');
   const obj = raw as Record<string, unknown>;
   if (obj.schema !== 'gerry.trace/1') {
     throw new Error(`Unsupported trace schema "${String(obj.schema)}"; expected "gerry.trace/1".`);
@@ -137,6 +142,7 @@ export function normalizeReplayTrace(raw: unknown): GerryReplayTraceV1 {
   if (typeof abiVersion !== 'number' && typeof abiVersion !== 'string') {
     throw new Error('Invalid gerry.trace/1: abiVersion must be a number or string.');
   }
+  assertTraceAbiCompatible(abiVersion, 'replay-trace');
   const dim = obj.dim;
   if (dim !== 2 && dim !== 3) {
     throw new Error(`Invalid gerry.trace/1: dim must be 2 or 3 (got ${String(dim)}).`);

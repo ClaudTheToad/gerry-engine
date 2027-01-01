@@ -563,13 +563,13 @@ describe('Wave 1 Phase 0 Runtime Fixes: BUG-4, BUG-5, Inspector Wiring & Worker 
     const scratchPtr = 71168;
 
     // RenderFrameHeader + 1 bucket
-    dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.magicVersion, RENDER_FRAME_MAGIC, true);
-    dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.frameIndex, 9, true);
+    dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.magic, RENDER_FRAME_MAGIC, true);
+    dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
+    dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.simTick, 9, true);
     dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.visibleInstanceCount, 3, true);
-    dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.bucketBufByteOffset, bucketPtr, true);
+    dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.bucketByteOffset, bucketPtr, true);
     dv.setUint32(renderPtr + RENDER_HEADER_BYTE_OFFSETS.activeBucketCount, 1, true);
-    dv.setUint32(bucketPtr + RENDER_BUCKET_BYTE_OFFSETS.meshId, 2, true);
-    dv.setUint32(bucketPtr + RENDER_BUCKET_BYTE_OFFSETS.materialId, 5, true);
+    dv.setUint32(bucketPtr + RENDER_BUCKET_BYTE_OFFSETS.meshAndMaterial, ((2 << 16) | 5) >>> 0, true);
     dv.setUint32(bucketPtr + RENDER_BUCKET_BYTE_OFFSETS.firstInstance, 0, true);
     dv.setUint32(bucketPtr + RENDER_BUCKET_BYTE_OFFSETS.instanceCount, 3, true);
 

@@ -1156,6 +1156,15 @@ export class GameplayScene implements SceneFacade {
             bundle: activeBundle,
             renderer,
           });
+          if (typeof this.hostCtx?.registerDeferredChunkLod === 'function') {
+            for (const sec of item.secondaryLods) {
+              this.hostCtx.registerDeferredChunkLod({
+                chunkId: item.chunkId,
+                lodIndex: sec.lodIndex,
+                lodUrl: sec.lodUrl,
+              });
+            }
+          }
         }
         const chunk = item.chunk;
         if (chunk.materialOverrides) {

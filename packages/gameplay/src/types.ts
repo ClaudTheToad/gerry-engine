@@ -428,7 +428,13 @@ export interface PhysicsQueryOptions {
 export type ShapeCastShape =
   | { readonly kind: 'sphere'; readonly radius: number }
   | { readonly kind: 'capsule'; readonly radius: number; readonly halfHeight: number }
-  | { readonly kind: 'box'; readonly halfX: number; readonly halfY?: number };
+  | {
+      readonly kind: 'box';
+      readonly halfX: number;
+      readonly halfY?: number;
+      readonly halfZ?: number;
+      readonly quat?: readonly [number, number, number, number];
+    };
 
 export interface CharacterOptions {
   readonly shape: ShapeId;
