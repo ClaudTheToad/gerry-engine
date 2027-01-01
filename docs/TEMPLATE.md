@@ -1,6 +1,6 @@
 # Standalone Game Template & `gerry` CLI
 
-Create a standalone **Gerry Engine v0.6.1** project without cloning the monorepo or installing Rust:
+Create a standalone **Gerry Engine v0.6.2** project without cloning the monorepo or installing Rust:
 
 ```bash
 npm create gerry-game@latest my-game
@@ -19,7 +19,7 @@ my-game/
 ├── vite.config.ts            # Uses gerryEngine({ sceneBundlesDir? }) & createBasisEsmShimPlugin()
 ├── tsconfig.json
 ├── playwright.config.ts
-├── LICENSE-CC-BY-4.0         # Creative Commons Attribution 4.0 International
+├── LICENSE                   # MIT License
 ├── AGENTS.md                 # Concise project-local game authoring & CLI rules
 ├── assets/
 │   └── level.gscene.json     # Starter gerry.scene/1 Look-Dev & height fog manifest

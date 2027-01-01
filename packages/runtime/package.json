@@ -1,8 +1,8 @@
 {
   "name": "@gerry-engine/runtime",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Gerry Engine isometric Mode A (Dedicated Worker + OffscreenCanvas + SAB) and Mode B (Main-Thread & mobile WebView fallback) runtime host & bootstrapper.",
-  "license": "CC-BY-4.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/ClaudTheToad/gerry-engine.git",
@@ -16,7 +16,7 @@
   "sideEffects": false,
   "files": [
     "dist",
-    "LICENSE-CC-BY-4.0",
+    "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "README.md"
   ],

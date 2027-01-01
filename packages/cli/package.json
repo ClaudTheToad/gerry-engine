@@ -1,8 +1,8 @@
 {
   "name": "@gerry-engine/cli",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Gerry Engine CLI for verified Wasm fetching & Sigstore attestation (gerry wasm), project diagnostics (gerry doctor), and lockstep upgrades (gerry upgrade).",
-  "license": "CC-BY-4.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/ClaudTheToad/gerry-engine.git",
@@ -37,7 +37,7 @@
     "release-manifest.json",
     "llms.txt",
     "README.md",
-    "LICENSE-CC-BY-4.0",
+    "LICENSE",
     "THIRD_PARTY_NOTICES.md"
   ],
   "engines": {

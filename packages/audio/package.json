@@ -1,7 +1,7 @@
 {
   "name": "@gerry-engine/audio",
-  "version": "0.6.1",
-  "license": "CC-BY-4.0",
+  "version": "0.6.2",
+  "license": "MIT",
   "description": "Ergonomic 3D psychoacoustic WebAudio/Wasm spatial audio engine (ITD/ILD/HRIR, 5-ray occlusion, FDN reverb, 5-bus ducking, IMA-ADPCM banks) for games & 3D web apps.",
   "repository": {
     "type": "git",
@@ -48,7 +48,7 @@
   },
   "files": [
     "dist",
-    "LICENSE-CC-BY-4.0",
+    "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "README.md"
   ],

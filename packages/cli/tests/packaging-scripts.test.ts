@@ -189,7 +189,7 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
       JSON.stringify({
         name: '@gerry-engine/test-prebuild',
         type: 'module',
-        license: 'CC-BY-4.0',
+        license: 'MIT',
         repository: {
           type: 'git',
           url: 'https://github.com/ClaudTheToad/gerry-engine.git',
@@ -204,7 +204,7 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
           types: './dist/index.d.ts',
           exports: { '.': { types: './dist/index.d.ts', import: './dist/index.js' } },
         },
-        files: ['dist', 'LICENSE-CC-BY-4.0', 'THIRD_PARTY_NOTICES.md'],
+        files: ['dist', 'LICENSE', 'THIRD_PARTY_NOTICES.md'],
       }),
       'utf8',
     );

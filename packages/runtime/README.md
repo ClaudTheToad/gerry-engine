@@ -1,6 +1,6 @@
 # `@gerry-engine/runtime`
 
-Isometric Mode A (Dedicated Worker + `OffscreenCanvas` + `SharedArrayBuffer`) and Mode B (Main-Thread & mobile WebView fallback) runtime host and browser bootstrapper for Gerry Engine `v0.6.1`.
+Isometric Mode A (Dedicated Worker + `OffscreenCanvas` + `SharedArrayBuffer`) and Mode B (Main-Thread & mobile WebView fallback) runtime host and browser bootstrapper for Gerry Engine `v0.6.2`.
 
 ## Exports
 
@@ -14,4 +14,4 @@ Isometric Mode A (Dedicated Worker + `OffscreenCanvas` + `SharedArrayBuffer`) an
 
 - `readWorldStateHash(timeoutMs?)` on `EngineRuntimeCore` and `EngineBootstrapHandle` returns the deterministic 64-bit simulation state digest (`sim_state_hash_hi` / `sim_state_hash_lo`) consistently across both Mode A worker IPC and Mode B main thread.
 
-Licensed under `CC-BY-4.0`. See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.
+Licensed under `MIT`. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.

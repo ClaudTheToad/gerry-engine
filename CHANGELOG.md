@@ -5,6 +5,13 @@ All notable changes to **Gerry Engine** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-31
+
+### Changed
+- **Permissive MIT License Migration & Lockstep `0.6.2` Release**:
+  - Migrated the entire Gerry Engine workspace (Rust crates `gerry-abi`, `gerry-audio-dsp`, `gerry-sim`, `gerry-engine`, all 15 npm packages, `apps/sandbox`, `apps/bench-harness`, `examples/*`, `plugins/gerry-engine`, `tools/asset-cooker`, `packages/create-gerry-game/template`, CI/release workflows, and documentation) from `CC-BY-4.0` to the permissive **MIT License** ([`LICENSE`](./LICENSE)), while preserving third-party component notices in [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).
+  - Bumped lockstep workspace, Rust crate, npm package, CLI, MCP, plugin, and showcase version strings to `0.6.2` so crates.io and npm publish with updated `MIT` package metadata.
+
 ## [0.6.1] - 2026-12-31
 
 ### Added

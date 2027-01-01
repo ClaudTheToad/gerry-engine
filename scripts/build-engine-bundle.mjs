@@ -122,7 +122,7 @@ const SOURCE_ROOT_FILES = [
   'CONTRIBUTING.md',
   'Cargo.lock',
   'Cargo.toml',
-  'LICENSE-CC-BY-4.0',
+  'LICENSE',
   'README.md',
   'SECURITY.md',
   'THIRD_PARTY_NOTICES.md',
@@ -876,7 +876,7 @@ Self-contained SDK distribution for **Gerry Engine v${version}** — WebGPU + We
 - \`template/\` — Clean 3D & 2D game starter template.
 - \`schemas/\` & \`docs/agent/\` + \`llms.txt\` — Draft 2020-12 JSON Schemas, API cheatsheet, error reference, and 3D/2D recipes.
 - \`create-game.mjs\` & \`setup-offline.mjs\` — Zero-dependency Node.js bootstrap scripts (\`Node ^22.22.2 || ^24.15.0 || >=26.0.0\`).
-- \`bundle-manifest.json\`, \`SHA256SUMS.txt\`, \`LICENSE-CC-BY-4.0\`, \`THIRD_PARTY_NOTICES.md\`.
+- \`bundle-manifest.json\`, \`SHA256SUMS.txt\`, \`LICENSE\`, \`THIRD_PARTY_NOTICES.md\`.
 
 ## Offline Quickstart
 
@@ -901,7 +901,7 @@ pnpm exec gerry sim src/game.ts --ticks 60 --spatial-check --json
 
 ## License
 
-Licensed under [CC-BY-4.0](./LICENSE-CC-BY-4.0) (Creative Commons Attribution 4.0 International). See \`LICENSE-CC-BY-4.0\` and \`THIRD_PARTY_NOTICES.md\`.
+Licensed under the [MIT License](./LICENSE). See \`LICENSE\` and \`THIRD_PARTY_NOTICES.md\`.
 `;
 }
 
@@ -921,7 +921,7 @@ Archive autonome complète du moteur **Gerry Engine v${version}** — Moteur 3D/
 - \`template/\` — Gabarit de projet de démarrage 3D et 2D.
 - \`schemas/\`, \`docs/agent/\` et \`llms.txt\` — Schémas JSON Draft 2020-12, antisèche API, diagnostics \`GE_*\` et recettes 3D/2D.
 - \`create-game.mjs\` & \`setup-offline.mjs\` — Scripts Node.js sans dépendance externe (\`Node ^22.22.2 || ^24.15.0 || >=26.0.0\`).
-- \`bundle-manifest.json\`, \`SHA256SUMS.txt\`, \`LICENSE-CC-BY-4.0\`, \`THIRD_PARTY_NOTICES.md\`.
+- \`bundle-manifest.json\`, \`SHA256SUMS.txt\`, \`LICENSE\`, \`THIRD_PARTY_NOTICES.md\`.
 
 ## Démarrage rapide hors-ligne
 
@@ -946,7 +946,7 @@ pnpm exec gerry sim src/game.ts --ticks 60 --spatial-check --json
 
 ## Licence
 
-Sous licence [CC-BY-4.0](./LICENSE-CC-BY-4.0) (Creative Commons Attribution 4.0 International). Voir \`LICENSE-CC-BY-4.0\` et \`THIRD_PARTY_NOTICES.md\`.
+Sous licence [MIT](./LICENSE). Voir \`LICENSE\` et \`THIRD_PARTY_NOTICES.md\`.
 `;
 }
 
@@ -1102,7 +1102,7 @@ export function buildEngineBundles(options = {}) {
   const producedArchives = [];
 
   try {
-    const noticeEntries = ['LICENSE-CC-BY-4.0', 'THIRD_PARTY_NOTICES.md'].map(
+    const noticeEntries = ['LICENSE', 'THIRD_PARTY_NOTICES.md'].map(
       (name) => {
         const abs = resolve(repoRoot, name);
         if (!existsSync(abs)) {

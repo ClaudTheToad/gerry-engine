@@ -543,7 +543,7 @@ export function seedVerifiedWasmCache(projectDir, sdkRoot) {
     throw new Error(`Missing gerry.lock.json in '${projectDir}'.`);
   }
   const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
-  const safeEngine = String(lock.engine ?? '0.6.1').replace(/[^A-Za-z0-9._-]/g, '_');
+  const safeEngine = String(lock.engine ?? '0.6.2').replace(/[^A-Za-z0-9._-]/g, '_');
   const cacheDir = resolve(projectDir, 'node_modules/.cache/gerry-engine/wasm', safeEngine);
   const wasmSrcDir = resolve(sdkRoot, 'wasm');
   mkdirSync(cacheDir, { recursive: true });

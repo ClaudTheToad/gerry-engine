@@ -6,7 +6,7 @@ use gerry_engine::prelude::*;
 fn facade_prelude_and_metadata_smoke() {
     let flags = active_features();
     assert_eq!(CRATE_NAME, "gerry-engine");
-    assert_eq!(LICENSE, "CC-BY-4.0");
+    assert_eq!(LICENSE, "MIT");
     assert!(!VERSION.is_empty());
     assert_eq!(flags, EngineFeatureFlags::current());
 }

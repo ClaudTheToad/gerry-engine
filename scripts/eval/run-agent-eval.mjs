@@ -2830,7 +2830,7 @@ export async function runAgentEvalCli(argv = process.argv.slice(2)) {
 
   if (parsed.list) {
     const summary = {
-      suite: 'gerry-agent-eval/v0.6.1',
+      suite: 'gerry-agent-eval/v0.6.2',
       taskCount: EVAL_TASKS.length,
       tasks: EVAL_TASKS,
       thresholds: EVAL_TARGET_THRESHOLDS,

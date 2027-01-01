@@ -1,7 +1,7 @@
 {
   "name": "gerry-engine",
   "displayName": "Gerry Engine",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Blind-spot-free 3D/2D WebGPU + Rust/Wasm game engineering for Gerry Engine: deterministic simulation, SpatialOracle, scene cooking, visual/audio proof, and zero-drift docs.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

@@ -128,7 +128,7 @@ describe('create-gerry-game', () => {
       '.npmrc',
       '.nvmrc',
       'AGENTS.md',
-      'LICENSE-CC-BY-4.0',
+      'LICENSE',
       'README.md',
       'assets/level.gscene.json',
       'e2e/smoke.spec.ts',
@@ -193,7 +193,7 @@ describe('create-gerry-game', () => {
     const agentsLines = agentsMd.trimEnd().split(/\r?\n/);
     expect(agentsLines.length).toBeLessThanOrEqual(60);
     for (const token of [
-      'v0.6.1',
+      'v0.6.2',
       './node_modules/@gerry-engine/cli/schemas/gerry-scene.v1.schema.json',
       "behavior('init'",
       'game.send',

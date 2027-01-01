@@ -236,12 +236,12 @@ jobs:
           done
           cp "packages/abi/wasm/gerry_audio_dsp.lite.wasm" release-dist/
           cp "packages/abi/wasm/gerry_audio_dsp.lite.wasm" stage-wasm/
-          cp LICENSE-CC-BY-4.0 THIRD_PARTY_NOTICES.md stage-wasm/
+          cp LICENSE THIRD_PARTY_NOTICES.md stage-wasm/
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -I 'gzip -n' -cf "release-dist/gerry-engine-wasm-${VERSION}.tar.gz" -C stage-wasm .
 
           cp -R apps/sandbox/dist/. stage-sandbox/
-          cp LICENSE-CC-BY-4.0 THIRD_PARTY_NOTICES.md stage-sandbox/
+          cp LICENSE THIRD_PARTY_NOTICES.md stage-sandbox/
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -I 'gzip -n' -cf "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz" -C stage-sandbox .
           SANDBOX_TAR_ENTRIES="$(tar -tzf "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz")"
@@ -257,7 +257,7 @@ jobs:
           done
 
           cp -R packages/create-gerry-game/template/. stage-template/
-          cp LICENSE-CC-BY-4.0 THIRD_PARTY_NOTICES.md stage-template/
+          cp LICENSE THIRD_PARTY_NOTICES.md stage-template/
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -I 'gzip -n' -cf "release-dist/gerry-engine-template-${VERSION}.tar.gz" -C stage-template .
 

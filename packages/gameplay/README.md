@@ -1,6 +1,6 @@
 # `@gerry-engine/gameplay`
 
-High-level zero-GC TypeScript gameplay authoring SDK for Gerry Engine `v0.6.1` (`defineGame`, `defineBehavior`, `shapes`, `cmd`, `createGame`, `hostGameWorker`).
+High-level zero-GC TypeScript gameplay authoring SDK for Gerry Engine `v0.6.2` (`defineGame`, `defineBehavior`, `shapes`, `cmd`, `createGame`, `hostGameWorker`).
 
 ## Entrypoints
 
@@ -18,4 +18,4 @@ High-level zero-GC TypeScript gameplay authoring SDK for Gerry Engine `v0.6.1` (
 - **`g.world` / `g.ai` / `g.input` / `g.camera` / `g.commands` / `g.ui`**: Rapier 2D/3D bodies, ray/shape casts, joints, character controller, `NavWorld` + `AiWorld` (`nav`, `nav2d`, `factions`, `targets`, `agents`, `defs`, `noise`, `tactical`, `budget`, `debug`, `events`), typed Mode A RPC (`cmd()` / `g.commands.on()`), and UI state slots.
 - **`GameHandle` (Main Thread)**: `send`, `call`, `readUiState`, `requestMetrics`, `requestNavSnapshot`, `requestAiSnapshot`, `readWorldStateHash`, `setLook`, `applyLookPreset`, `getLook`, `setGtaoEnabled`, `setDynamicLights`, `setProjectedDecals`, `setNavDebug`, `setDebugDraw`, `setPaused`, `toggleHud`, `inspector`, `triggerDualRumble`, `setDualSenseTriggers`, and `dispose`.
 
-Licensed under `CC-BY-4.0`. See `LICENSE-CC-BY-4.0` and `THIRD_PARTY_NOTICES.md`.
+Licensed under `MIT`. See `LICENSE` and `THIRD_PARTY_NOTICES.md`.
