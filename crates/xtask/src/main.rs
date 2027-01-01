@@ -341,27 +341,52 @@ struct WasmArtifactSpec<'a> {
     supports_slice: bool,
 }
 
+/// Unconditional C-ABI function exports required in every built `gerry-sim` Wasm artifact.
+const SIM_REQUIRED_EXPORTS: &[&str] = &[
+    "sim_abi_version",
+    "sim_abi_layout_hash_lo",
+    "sim_abi_layout_hash_hi",
+    "sim_build_caps",
+    "sim_diagnostics_ptr",
+    "sim_init",
+    "sim_init_configured",
+    "sim_step_frame",
+    "sim_step_ticks",
+    "sim_feature_table_ptr",
+    "sim_feature_table_len",
+    "sim_config_ptr",
+    "sim_build_tables_ptr",
+    "polish_snapshot_ptr",
+    "polish_cmd_ring_ptr",
+];
+
+/// Unconditional C-ABI function exports required in both `gerry_audio_dsp.wasm` and
+/// `gerry_audio_dsp.lite.wasm`.
+const AUDIO_REQUIRED_EXPORTS: &[&str] = &[
+    "dsp_abi_version",
+    "dsp_abi_layout_hash_lo",
+    "dsp_abi_layout_hash_hi",
+    "dsp_query_caps",
+    "dsp_validate_spsc_header",
+    "dsp_init",
+    "dsp_inbox_ptr",
+    "dsp_telemetry_ptr",
+    "dsp_out_l_ptr",
+    "dsp_out_r_ptr",
+    "dsp_slab_ptr",
+    "dsp_slab_capacity_bytes",
+    "dsp_user_slab_offset",
+    "dsp_active_voice_count",
+    "dsp_commit_asset_direct",
+    "dsp_report_underrun",
+    "dsp_report_overrun",
+    "dsp_process_quantum",
+];
+
 fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
     let sim_memory_bytes = u64::from(sim_memory_pages) * 65_536;
     const SIM_TARGET_FEATURES: &str =
         "+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext,+mutable-globals";
-    const SIM_REQUIRED_EXPORTS: &[&str] = &[
-        "sim_abi_version",
-        "sim_abi_layout_hash_lo",
-        "sim_abi_layout_hash_hi",
-        "sim_build_caps",
-        "sim_diagnostics_ptr",
-        "sim_init",
-        "sim_init_configured",
-        "sim_step_frame",
-        "sim_step_ticks",
-        "sim_feature_table_ptr",
-        "sim_feature_table_len",
-        "sim_config_ptr",
-        "sim_build_tables_ptr",
-        "polish_snapshot_ptr",
-        "polish_cmd_ring_ptr",
-    ];
     [
         WasmArtifactSpec {
             package: "gerry-sim",
@@ -438,7 +463,7 @@ fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
             memory_bytes: u64::from(AUDIO_WASM_MEMORY_BYTES),
             max_data_bytes: MAX_DSP_DATA_BYTES,
             max_func_body_bytes: None,
-            required_exports: &["dsp_abi_version"],
+            required_exports: AUDIO_REQUIRED_EXPORTS,
             relaxed_simd: false,
             supports_deterministic: false,
             supports_slice: false,
@@ -454,7 +479,7 @@ fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
             memory_bytes: 320 * 65_536,
             max_data_bytes: MAX_DSP_DATA_BYTES,
             max_func_body_bytes: None,
-            required_exports: &["dsp_abi_version"],
+            required_exports: AUDIO_REQUIRED_EXPORTS,
             relaxed_simd: false,
             supports_deterministic: false,
             supports_slice: false,
@@ -2234,6 +2259,13 @@ mod tests {
         }
         assert_eq!(custom_specs[4].memory_pages, AUDIO_WASM_MEMORY_PAGES);
         assert_eq!(custom_specs[5].memory_pages, 320);
+
+        for sim_spec in &default_specs[0..4] {
+            assert_eq!(sim_spec.required_exports, SIM_REQUIRED_EXPORTS);
+        }
+        for audio_spec in &default_specs[4..6] {
+            assert_eq!(audio_spec.required_exports, AUDIO_REQUIRED_EXPORTS);
+        }
     }
 
     #[test]
@@ -2951,7 +2983,7 @@ mod tests {
                 SIM_WASM_MEMORY_PAGES,
                 MAX_SIM_DATA_BYTES,
                 Some(MAX_SIM_FN_BYTES),
-                &["sim_abi_version"],
+                SIM_REQUIRED_EXPORTS,
                 RelaxedSimdPolicy::ForbidAll,
                 &[],
             )
@@ -2973,7 +3005,7 @@ mod tests {
                 SIM_WASM_MEMORY_PAGES,
                 MAX_SIM_DATA_BYTES,
                 Some(MAX_SIM_FN_BYTES),
-                &["sim_abi_version"],
+                SIM_REQUIRED_EXPORTS,
                 RelaxedSimdPolicy::PresentationFmaOnly {
                     allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
                     allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
@@ -3006,7 +3038,7 @@ mod tests {
                 SIM_WASM_MEMORY_PAGES,
                 MAX_SIM_DATA_BYTES,
                 Some(MAX_SIM_FN_BYTES),
-                &["sim_abi_version"],
+                SIM_REQUIRED_EXPORTS,
                 RelaxedSimdPolicy::ForbidAll,
                 &[],
             )
@@ -3028,7 +3060,7 @@ mod tests {
                 SIM_WASM_MEMORY_PAGES,
                 MAX_SIM_DATA_BYTES,
                 Some(MAX_SIM_FN_BYTES),
-                &["sim_abi_version"],
+                SIM_REQUIRED_EXPORTS,
                 RelaxedSimdPolicy::PresentationFmaOnly {
                     allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
                     allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
@@ -3061,7 +3093,7 @@ mod tests {
                 AUDIO_WASM_MEMORY_PAGES,
                 MAX_DSP_DATA_BYTES,
                 None,
-                &["dsp_abi_version"],
+                AUDIO_REQUIRED_EXPORTS,
                 RelaxedSimdPolicy::ForbidAll,
                 &[],
             )
@@ -3083,7 +3115,7 @@ mod tests {
                 320,
                 MAX_DSP_DATA_BYTES,
                 None,
-                &["dsp_abi_version"],
+                AUDIO_REQUIRED_EXPORTS,
                 RelaxedSimdPolicy::ForbidAll,
                 &[],
             )
