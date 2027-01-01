@@ -8,6 +8,7 @@ import {
   Fn,
   If,
   Loop,
+  clamp,
   dot,
   float,
   materialLightMap,
@@ -497,6 +498,8 @@ export class Sh9ProbeVolumeSet {
 
   public readonly uSh9ActiveCount: UniformNode<number>;
   public readonly uSh9Intensity: UniformNode<number>;
+  /** Live `[0, 1]` attenuation applied when F2a SSILVB is active (`0` shader recompiles). */
+  public readonly uSh9SsilvbBalance: UniformNode<number>;
 
   private activeProbeSpecs: Sh9ProbeSpec[] = [];
 
@@ -517,6 +520,7 @@ export class Sh9ProbeVolumeSet {
 
     this.uSh9ActiveCount = uniform(0, 'uint') as unknown as UniformNode<number>;
     this.uSh9Intensity = uniform(1.0) as unknown as UniformNode<number>;
+    this.uSh9SsilvbBalance = uniform(1.0) as unknown as UniformNode<number>;
 
     this.setIntensity(intensity);
     if (initialProbes && initialProbes.length > 0) {
@@ -530,6 +534,14 @@ export class Sh9ProbeVolumeSet {
 
   public get intensity(): number {
     return (this.uSh9Intensity as unknown as { value: number }).value;
+  }
+
+  public get ssilvbBalance(): number {
+    return (this.uSh9SsilvbBalance as unknown as { value: number }).value;
+  }
+
+  public get effectiveIntensity(): number {
+    return Math.max(0, this.intensity) * Math.max(0, Math.min(1, this.ssilvbBalance));
   }
 
   public get probes(): readonly Sh9ProbeSpec[] {
@@ -610,9 +622,20 @@ export class Sh9ProbeVolumeSet {
   }
 
   /**
+   * Updates the live SSILVB energy-balance attenuation multiplier (`[0, 1]`, default `1.0`
+   * when SSILVB is inactive, typically `0.60` when SSILVB is active) with zero recompiles.
+   */
+  public setSsilvbBalance(balance: number): void {
+    (this.uSh9SsilvbBalance as unknown as { value: number }).value = Math.max(
+      0,
+      Math.min(1, finiteOr(balance, 1.0)),
+    );
+  }
+
+  /**
    * Builds a zero-sampler TSL node returning additive diffuse irradiance `vec3` (`>= 0`)
    * blended smoothly across all active probes containing `worldPosNode`.
-   * Early-exits when `uSh9ActiveCount === 0` or `uSh9Intensity <= 0`.
+   * Early-exits when `uSh9ActiveCount === 0` or `effectiveIntensity <= 0`.
    */
   public sampleIrradianceNode(
     worldPosNode: Node<'vec3'> = positionWorld as unknown as Node<'vec3'>,
@@ -623,10 +646,16 @@ export class Sh9ProbeVolumeSet {
       const activeCount = (
         min as unknown as (a: Node<'uint'>, b: Node<'uint'>) => Node<'uint'>
       )(this.uSh9ActiveCount as unknown as Node<'uint'>, uint(SH9_MAX_PROBES)).toConst();
-      const intensity = max(
+      const baseIntensity = max(
         float(0.0),
         this.uSh9Intensity as unknown as Node<'float'>,
       ).toConst();
+      const balance = clamp(
+        this.uSh9SsilvbBalance as unknown as Node<'float'>,
+        float(0.0),
+        float(1.0),
+      ).toConst();
+      const intensity = baseIntensity.mul(balance).toConst();
 
       If(activeCount.greaterThan(uint(0)).and(intensity.greaterThan(float(0.0))), () => {
         const n = normalize(vec3(worldNormalNode)).toConst();
@@ -705,7 +734,7 @@ export class Sh9ProbeVolumeSet {
     worldNormal: Sh9Vec3Like,
   ): [number, number, number] {
     const count = Math.min(SH9_MAX_PROBES, Math.max(0, Math.floor(this.activeCount)));
-    const intensity = Math.max(0, finiteOr(this.intensity, 0));
+    const intensity = Math.max(0, finiteOr(this.effectiveIntensity, 0));
     if (count === 0 || intensity <= 0) {
       return [0, 0, 0];
     }
@@ -791,5 +820,6 @@ export class Sh9ProbeVolumeSet {
   public dispose(): void {
     this.setProbes([]);
     this.setIntensity(1.0);
+    this.setSsilvbBalance(1.0);
   }
 }

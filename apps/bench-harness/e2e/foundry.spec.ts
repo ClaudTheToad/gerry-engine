@@ -1093,6 +1093,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
             alias: {
               '@gerry-engine/abi': resolve(REPO_ROOT, 'packages/abi/src/index.ts'),
               '@gerry-engine/platform-input': resolve(REPO_ROOT, 'packages/platform-input/src/index.ts'),
+              '@gerry-engine/ui-layer/loading-curtain': resolve(REPO_ROOT, 'packages/ui-layer/src/loading-curtain.ts'),
               '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
               '@gerry-engine/renderer-webgpu/look': resolve(
                 REPO_ROOT,
@@ -1134,6 +1135,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
             alias: {
               '@gerry-engine/abi': resolve(REPO_ROOT, 'packages/abi/dist/index.js'),
               '@gerry-engine/platform-input': resolve(REPO_ROOT, 'packages/platform-input/dist/index.js'),
+              '@gerry-engine/ui-layer/loading-curtain': resolve(REPO_ROOT, 'packages/ui-layer/dist/loading-curtain.js'),
               '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/dist/index.js'),
               '@gerry-engine/renderer-webgpu/look': resolve(
                 REPO_ROOT,

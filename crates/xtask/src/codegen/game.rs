@@ -169,6 +169,7 @@ export const WORLD_FLAG_BUILTIN_HORDE = 0x{WORLD_FLAG_BUILTIN_HORDE:08x} as cons
 export const WORLD_FLAG_NAV_ENABLED = 0x{WORLD_FLAG_NAV_ENABLED:08x} as const;
 export const WORLD_FLAG_AI_ENABLED = 0x{WORLD_FLAG_AI_ENABLED:08x} as const;
 export const WORLD_FLAG_HIERARCHY_ENABLED = 0x{WORLD_FLAG_HIERARCHY_ENABLED:08x} as const;
+export const WORLD_FLAG_POLISH_ENABLED = 0x{WORLD_FLAG_POLISH_ENABLED:08x} as const;
 
 export const SPAWN_FLAG_RENDERABLE = 0x{SPAWN_FLAG_RENDERABLE:04x} as const;
 export const SPAWN_FLAG_COLLISION_EVENTS = 0x{SPAWN_FLAG_COLLISION_EVENTS:04x} as const;
@@ -274,6 +275,8 @@ export const GAME_OP_RANGE_AI_MIN = {GAME_OP_RANGE_AI_MIN} as const;
 export const GAME_OP_RANGE_AI_MAX = {GAME_OP_RANGE_AI_MAX} as const;
 export const GAME_OP_RANGE_SCENE_MIN = {GAME_OP_RANGE_SCENE_MIN} as const;
 export const GAME_OP_RANGE_SCENE_MAX = {GAME_OP_RANGE_SCENE_MAX} as const;
+export const GAME_OP_RANGE_POLISH_MIN = {GAME_OP_RANGE_POLISH_MIN} as const;
+export const GAME_OP_RANGE_POLISH_MAX = {GAME_OP_RANGE_POLISH_MAX} as const;
 
 export const GameOpcode = {{
   Nop: {GAME_OP_NOP},
@@ -325,6 +328,10 @@ export const GameOpcode = {{
   AiTuneAgent: {GAME_OP_AI_TUNE_AGENT},
   AiInfluenceStamp: {GAME_OP_AI_INFLUENCE_STAMP},
   SceneGroupSet: {GAME_OP_SCENE_GROUP_SET},
+  PolishSetBucketLodSpec: {GAME_OP_POLISH_SET_BUCKET_LOD_SPEC},
+  PolishSetGovernorCfg: {GAME_OP_POLISH_SET_GOVERNOR_CFG},
+  PolishSetCullPolicy: {GAME_OP_POLISH_SET_CULL_POLICY},
+  PolishLockCull: {GAME_OP_POLISH_LOCK_CULL},
 }} as const;
 
 export const GAME_EVENT_RANGE_API_MIN = {GAME_EVENT_RANGE_API_MIN} as const;

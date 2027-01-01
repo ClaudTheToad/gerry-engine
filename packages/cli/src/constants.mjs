@@ -22,6 +22,8 @@ export const EXIT_OFFLINE = 3;
 
 export const EXPECTED_ABI_VERSION = 0x00030000;
 export const EXPECTED_ABI_VERSION_MAJOR = 3;
+export const EXPECTED_DSP_ABI_VERSION = 0x00030000;
+export const EXPECTED_DSP_ABI_VERSION_MAJOR = 3;
 
 export const MODE_A_ENTRY_MAX_BYTES = 163_840;
 

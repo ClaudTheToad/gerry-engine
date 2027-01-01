@@ -1,6 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { EXPECTED_ABI_VERSION_MAJOR, SEMVER_RE } from './constants.mjs';
+import {
+  EXPECTED_ABI_VERSION_MAJOR,
+  EXPECTED_DSP_ABI_VERSION,
+  EXPECTED_DSP_ABI_VERSION_MAJOR,
+  SEMVER_RE,
+} from './constants.mjs';
 import { atomicWriteFile, findProjectRoot } from './fs-utils.mjs';
 import {
   buildLockFromManifest,
@@ -50,6 +55,14 @@ export async function upgradeProject(options = {}) {
   if (targetAbiMajor !== EXPECTED_ABI_VERSION_MAJOR) {
     throw new Error(
       `Refusing upgrade across incompatible ABI major version (${targetAbiMajor} !== ${EXPECTED_ABI_VERSION_MAJOR}).`,
+    );
+  }
+
+  const targetDspAbiMajor =
+    (parseAbiVersionWord(manifest.dspAbiVersion, EXPECTED_DSP_ABI_VERSION) >>> 16) & 0xffff;
+  if (targetDspAbiMajor !== EXPECTED_DSP_ABI_VERSION_MAJOR) {
+    throw new Error(
+      `Refusing upgrade across incompatible DSP ABI major version (${targetDspAbiMajor} !== ${EXPECTED_DSP_ABI_VERSION_MAJOR}).`,
     );
   }
 

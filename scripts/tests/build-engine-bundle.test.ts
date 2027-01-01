@@ -343,8 +343,8 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
     mkdirSync(join(fakeRepo, '.gerry'), { recursive: true });
     mkdirSync(join(fakeRepo, '.git/objects'), { recursive: true });
 
-    writeFileSync(join(fakeRepo, 'Cargo.toml'), '[workspace.package]\nversion = "0.6.2"\n');
-    writeFileSync(join(fakeRepo, 'package.json'), '{"name":"gerry-engine-monorepo","version":"0.6.2"}\n');
+    writeFileSync(join(fakeRepo, 'Cargo.toml'), '[workspace.package]\nversion = "0.6.4"\n');
+    writeFileSync(join(fakeRepo, 'package.json'), '{"name":"gerry-engine-monorepo","version":"0.6.4"}\n');
     writeFileSync(join(fakeRepo, 'LICENSE'), 'MIT License\n');
     writeFileSync(join(fakeRepo, 'THIRD_PARTY_NOTICES.md'), 'Notices\n');
     writeFileSync(join(fakeRepo, 'pnpm-workspace.yaml'), 'packages:\n  - "packages/*"\n');
@@ -386,13 +386,13 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
     });
     expect(res.ok).toBe(true);
     expect(res.archives.map((a) => a.name).sort()).toEqual([
-      'gerry-engine-source-v0.6.2.tar.gz',
-      'gerry-engine-source-v0.6.2.zip',
-      'gerry-engine-wasm-v0.6.2.tar.gz',
-      'gerry-engine-wasm-v0.6.2.zip',
+      'gerry-engine-source-v0.6.4.tar.gz',
+      'gerry-engine-source-v0.6.4.zip',
+      'gerry-engine-wasm-v0.6.4.tar.gz',
+      'gerry-engine-wasm-v0.6.4.zip',
     ]);
 
-    const sourceFiles = listArchivePaths(join(outDir, 'gerry-engine-source-v0.6.2.zip'));
+    const sourceFiles = listArchivePaths(join(outDir, 'gerry-engine-source-v0.6.4.zip'));
     expect(sourceFiles).toContain('crates/gerry-abi/src/lib.rs');
     expect(sourceFiles).toContain('LICENSE');
     expect(sourceFiles).toContain('plugins/gerry-engine/node_modules/meshoptimizer/package.json');
@@ -409,12 +409,12 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
     expect(verifyBundleOutputs({ repoRoot: fakeRepo, outDir }).ok).toBe(true);
 
     // Tampering an archive or leaving a demo showcase-web archive fails verifyBundleOutputs
-    writeFileSync(join(outDir, 'gerry-engine-wasm-v0.6.2.zip'), Buffer.from('corrupt'));
-    writeFileSync(join(outDir, 'gerry-engine-showcase-web-v0.6.2.zip'), Buffer.from('stale-demo'));
+    writeFileSync(join(outDir, 'gerry-engine-wasm-v0.6.4.zip'), Buffer.from('corrupt'));
+    writeFileSync(join(outDir, 'gerry-engine-showcase-web-v0.6.4.zip'), Buffer.from('stale-demo'));
     const failedVerify = verifyBundleOutputs({ repoRoot: fakeRepo, outDir });
     expect(failedVerify.ok).toBe(false);
-    expect(failedVerify.errors.some((e) => e.includes('gerry-engine-wasm-v0.6.2.zip'))).toBe(true);
-    expect(failedVerify.errors.some((e) => e.includes('gerry-engine-showcase-web-v0.6.2.zip'))).toBe(true);
+    expect(failedVerify.errors.some((e) => e.includes('gerry-engine-wasm-v0.6.4.zip'))).toBe(true);
+    expect(failedVerify.errors.some((e) => e.includes('gerry-engine-showcase-web-v0.6.4.zip'))).toBe(true);
   });
 
   it('builds real wasm and plugin archives cleanly with deterministic checksums and rejects web target', () => {
@@ -442,13 +442,13 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
 
     expect(res1.ok).toBe(true);
     expect(res1.archives.map((a) => a.name).sort()).toEqual([
-      'gerry-engine-plugin-v0.6.2.tar.gz',
-      'gerry-engine-plugin-v0.6.2.zip',
-      'gerry-engine-wasm-v0.6.2.tar.gz',
-      'gerry-engine-wasm-v0.6.2.zip',
+      'gerry-engine-plugin-v0.6.5.tar.gz',
+      'gerry-engine-plugin-v0.6.5.zip',
+      'gerry-engine-wasm-v0.6.5.tar.gz',
+      'gerry-engine-wasm-v0.6.5.zip',
     ]);
     expect(res1.archives.map((a) => a.sha256)).toEqual(res2.archives.map((a) => a.sha256));
-    expect(existsSync(join(outDir1, 'gerry-engine-showcase-web-v0.6.2.zip'))).toBe(false);
+    expect(existsSync(join(outDir1, 'gerry-engine-showcase-web-v0.6.5.zip'))).toBe(false);
 
     const checkProc = spawnSync(
       process.execPath,
@@ -458,20 +458,20 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
     expect(checkProc.status).toBe(0);
     expect(JSON.parse(checkProc.stdout).ok).toBe(true);
 
-    const wasmEntries = listArchivePaths(join(outDir1, 'gerry-engine-wasm-v0.6.2.zip'));
+    const wasmEntries = listArchivePaths(join(outDir1, 'gerry-engine-wasm-v0.6.5.zip'));
     expect(wasmEntries).toContain('gerry_sim_simd128.wasm');
     expect(wasmEntries).toContain('release-manifest.json');
     expect(wasmEntries).toContain('LICENSE');
     expect(wasmEntries).toContain('SHA256SUMS.txt');
 
-    const pluginEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.2.zip'));
+    const pluginEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.5.zip'));
     expect(pluginEntries).toContain('plugin.json');
     expect(pluginEntries).toContain('bin/gerry-mcp.bundle.mjs');
     expect(pluginEntries).toContain('node_modules/meshoptimizer/package.json');
     expect(pluginEntries).toContain('LICENSE');
     expect(pluginEntries).toContain('THIRD_PARTY_NOTICES.md');
 
-    const pluginTgzEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.2.tar.gz'));
+    const pluginTgzEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.5.tar.gz'));
     expect(pluginTgzEntries).toEqual(pluginEntries);
   }, 120_000);
 });
@@ -522,7 +522,7 @@ describe('scripts/sdk-bootstrap create-game.mjs & setup-offline.mjs', () => {
     );
     writeFileSync(join(sdkDir, 'plugin/gerry-engine/plugin.json'), '{"name":"gerry-engine"}\n');
 
-    const engineVer = String(releaseManifest.engine ?? '0.6.2');
+    const engineVer = String(releaseManifest.engine ?? '0.6.4');
     const sdkManifest = {
       schemaVersion: 1,
       engine: engineVer,

@@ -1,6 +1,6 @@
 # Gerry Engine Multi-Harness Plugin (`gerry-engine`)
 
-Portable agent plugin, lifecycle hooks, skills, specialized agents, and standalone MCP bundle for **Gerry Engine v0.6.2** (`MIT`) across Antigravity, Claude Code, Claude Desktop, Cursor, Windsurf, VS Code Copilot, OpenAI Codex, and raw CLI.
+Portable agent plugin, lifecycle hooks, skills, specialized agents, and standalone MCP bundle for **Gerry Engine v0.6.5** (`MIT`) across Antigravity, Claude Code, Claude Desktop, Cursor, Windsurf, VS Code Copilot, OpenAI Codex, and raw CLI.
 
 ## Structure
 

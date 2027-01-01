@@ -47,7 +47,7 @@ import {
   type StrictMode,
 } from './diagnostics';
 import { GameplayInput } from './input';
-import { resolveManifestTables } from './manifest';
+import { resolveManifestTables, resolveManifestVfxCount } from './manifest';
 import { GameplayScene } from './scene';
 import type {
   ActionId,
@@ -722,6 +722,32 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
     drainQueuedCommands();
   };
 
+  const maybePrewarmAutoVfx = (ctx: EngineGameHostContext): void => {
+    if (ctx.headless || ctx.renderer === null) return;
+    if (ctx.polish?.enabled === false) return;
+    if (ctx.polish?.vfxPrewarm === false || game.manifest.polish?.vfxPrewarm === false) return;
+    const manifestVfxUsed =
+      resolveManifestVfxCount(game.manifest.vfx) > 0 ||
+      game.manifest.polish?.vfxPrewarm === true;
+    const sceneVfxUsed = scene.hasDeclaredVfx();
+    if (!manifestVfxUsed && !sceneVfxUsed) return;
+    const rendererAny = ctx.renderer as unknown as {
+      getVfxStats?: () => { readonly initialized?: boolean } | null;
+      getVfxSystem?: () => { prewarm?: () => boolean } | null;
+    };
+    if (rendererAny.getVfxStats?.()?.initialized) return;
+    const alreadySeenByRuntime =
+      (ctx.polish?.declaredVfxCount ?? 0) > 0 ||
+      ctx.polish?.vfxPrewarm === true ||
+      (ctx.sceneData &&
+        typeof ctx.sceneData === 'object' &&
+        (Array.isArray((ctx.sceneData as { vfx?: unknown }).vfx) ||
+          Array.isArray((ctx.sceneData as { emitters?: unknown }).emitters)) &&
+        ctx.sceneData === scene.data);
+    if (alreadySeenByRuntime) return;
+    rendererAny.getVfxSystem?.()?.prewarm?.();
+  };
+
   const host: GameplayEngineHost = {
     getManifestMeta(): WorkerManifestMeta | undefined {
       return buildManifestMeta();
@@ -851,6 +877,7 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
           preserveStartupCmds = encoder.hasPendingCommands();
           world.syncStats();
           vfx.flush(ctx, world, true);
+          maybePrewarmAutoVfx(ctx);
         } finally {
           world.setInitPhase(false);
         }
@@ -902,6 +929,7 @@ export function createGameplayHostWithInternals<M extends GameManifest>(
           preserveStartupCmds = encoder.hasPendingCommands();
           world.syncStats();
           vfx.flush(ctx, world, true);
+          maybePrewarmAutoVfx(ctx);
         } finally {
           world.setInitPhase(false);
         }

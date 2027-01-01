@@ -1,6 +1,6 @@
 # @gerry-engine/cli
 
-Zero-dependency CLI (`gerry`) for Gerry Engine `v0.6.2` standalone projects:
+Zero-dependency CLI (`gerry`) for Gerry Engine `v0.6.5` standalone projects:
 
 - `gerry wasm ensure|fetch|verify|status`: verify local cache or fetch SHA-256-pinned `.wasm` release binaries over HTTPS from allow-listed GitHub hosts (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), write atomically via `.part` files, and verify Sigstore provenance via `gh attestation verify`.
 - `gerry upgrade [--to X.Y.Z] [--no-fetch] [--force]`: lockstep bump of `@gerry-engine/*` dependencies and `gerry.lock.json`.

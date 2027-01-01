@@ -1,12 +1,20 @@
 import * as THREE from 'three';
-import { MeshStandardNodeMaterial } from 'three/webgpu';
 import {
+  MeshStandardNodeMaterial,
+  type Node,
+  type NodeBuilder,
+} from 'three/webgpu';
+import {
+  Fn,
   abs,
   cameraViewMatrix,
+  dFdx,
+  dFdy,
   dot,
   float,
   normalWorldGeometry,
   positionWorld,
+  struct,
   texture,
   vec3,
   vec4,
@@ -39,8 +47,13 @@ import {
   createProceduralPbrTextureSet,
   type ProceduralPbrTextureSet,
 } from './procedural-pbr-assets.js';
+import { applyGeometricSpecularAA } from './tsl-surface-quality.js';
 import type { ClusteredLightingSystem } from './clustered-lighting.js';
+import type { Sh9ProbeVolumeSet } from './tsl-sh9-probes.js';
 import type { PbrMaterialSpec, StaticBlockSpec } from './types.js';
+
+/** Layer index enabled on static opaque `BatchedMesh` occluders for Pass 2a Hi-Z generation. */
+export const STATIC_OCCLUDER_LAYER = 1 as const;
 
 /**
  * Generates the default 50k-entity stress-arena static architecture layout:
@@ -174,6 +187,7 @@ export class StaticArchitectureBuilder {
   private textureSet: ProceduralPbrTextureSet | null = null;
   private blockSpecs: StaticBlockSpec[] = [];
   private clusteredLighting: ClusteredLightingSystem | null;
+  private sh9Probes: Sh9ProbeVolumeSet | null = null;
 
   private readonly scratchMat = new THREE.Matrix4();
   private readonly scratchPos = new THREE.Vector3();
@@ -205,6 +219,14 @@ export class StaticArchitectureBuilder {
     }
   }
 
+  /** Attaches pure-UBO SH9 irradiance probes onto the static architecture material (`0` extra samplers). */
+  public attachSh9Probes(sh9Probes: Sh9ProbeVolumeSet | null): void {
+    this.sh9Probes = sh9Probes;
+    if (this.material && sh9Probes) {
+      sh9Probes.applyToNodeMaterial(this.material);
+    }
+  }
+
   /**
    * Builds (or rebuilds) the `THREE.BatchedMesh` from an array of `StaticBlockSpec` definitions.
    */
@@ -224,43 +246,111 @@ export class StaticArchitectureBuilder {
       });
 
       // True triplanar world-space mapping using unperturbed `normalWorldGeometry` (cycle-free)
-      // with Mikkelsen (2020 §4.4) surface-gradient triplanar normal perturbation.
-      const nW = normalWorldGeometry.normalize();
-      const triWeightsRaw = abs(nW).pow(float(4.0));
-      const triWeights = triWeightsRaw.div(
-        triWeightsRaw.x.add(triWeightsRaw.y).add(triWeightsRaw.z).max(float(1e-4)),
+      // with Mikkelsen (2020 §4.4) surface-gradient triplanar normal perturbation and
+      // TAA/TAAU mip-scale gradient propagation when active in pass context.
+      const texSet = this.textureSet;
+      const ArchTriplanarStruct = struct(
+        { albedo: 'vec4', orm: 'vec4', viewNormal: 'vec3' },
+        'StaticArchTriplanarPbr',
       );
-      const uvX = positionWorld.zy.mul(float(0.25));
-      const uvY = positionWorld.xz.mul(float(0.25));
-      const uvZ = positionWorld.xy.mul(float(0.25));
+      const evalTriplanarOnce = (
+        Fn((builder: NodeBuilder) => {
+          const ctx = (
+            builder as unknown as {
+              context?: Record<string, Node<'float'> | undefined>;
+            }
+          )?.context;
+          const mipScale = ctx?.taaMipScale;
+          const dataMipScale = ctx?.taaDataMipScale ?? mipScale;
 
-      const albedoSample = texture(this.textureSet.albedoMap, uvX)
-        .mul(triWeights.x)
-        .add(texture(this.textureSet.albedoMap, uvY).mul(triWeights.y))
-        .add(texture(this.textureSet.albedoMap, uvZ).mul(triWeights.z));
-      const ormSample = texture(this.textureSet.ormMap, uvX)
-        .mul(triWeights.x)
-        .add(texture(this.textureSet.ormMap, uvY).mul(triWeights.y))
-        .add(texture(this.textureSet.ormMap, uvZ).mul(triWeights.z));
+          const nW = normalWorldGeometry.normalize();
+          const triWeightsRaw = abs(nW).pow(float(4.0));
+          const triWeights = triWeightsRaw.div(
+            triWeightsRaw.x.add(triWeightsRaw.y).add(triWeightsRaw.z).max(float(1e-4)),
+          );
+          const uvX = positionWorld.zy.mul(float(0.25));
+          const uvY = positionWorld.xz.mul(float(0.25));
+          const uvZ = positionWorld.xy.mul(float(0.25));
 
-      // Surface-gradient derivatives `(-nx/nz, -ny/nz)` from each triplanar tangent-space normal sample
-      const nTsX = texture(this.textureSet.normalMap, uvX).xyz.mul(2.0).sub(1.0);
-      const nTsY = texture(this.textureSet.normalMap, uvY).xyz.mul(2.0).sub(1.0);
-      const nTsZ = texture(this.textureSet.normalMap, uvZ).xyz.mul(2.0).sub(1.0);
-      const dX = nTsX.xy.negate().div(nTsX.z.max(float(0.05)));
-      const dY = nTsY.xy.negate().div(nTsY.z.max(float(0.05)));
-      const dZ = nTsZ.xy.negate().div(nTsZ.z.max(float(0.05)));
+          let albedoSample: Node<'vec4'>;
+          let ormSample: Node<'vec4'>;
+          let nTsX: Node<'vec3'>;
+          let nTsY: Node<'vec3'>;
+          let nTsZ: Node<'vec3'>;
 
-      const volGrad = vec3(
-        triWeights.y.mul(dY.x).add(triWeights.z.mul(dZ.x)),
-        triWeights.x.mul(dX.y).add(triWeights.z.mul(dZ.y)),
-        triWeights.x.mul(dX.x).add(triWeights.y.mul(dY.y)),
-      );
-      const surfGrad = volGrad.sub(nW.mul(dot(nW, volGrad)));
-      const perturbedWorldNormal = nW.sub(surfGrad.mul(float(0.65))).normalize();
-      const perturbedViewNormal = cameraViewMatrix
-        .mul(vec4(perturbedWorldNormal, float(0.0)))
-        .xyz.normalize();
+          if (mipScale || dataMipScale) {
+            const dxX = dFdx(uvX).toConst();
+            const dyX = dFdy(uvX).toConst();
+            const dxY = dFdx(uvY).toConst();
+            const dyY = dFdy(uvY).toConst();
+            const dxZ = dFdx(uvZ).toConst();
+            const dyZ = dFdy(uvZ).toConst();
+
+            const cScale = mipScale ?? float(1.0);
+            const dScale = dataMipScale ?? float(1.0);
+
+            albedoSample = texture(texSet.albedoMap, uvX)
+              .grad(dxX.mul(cScale), dyX.mul(cScale))
+              .mul(triWeights.x)
+              .add(texture(texSet.albedoMap, uvY).grad(dxY.mul(cScale), dyY.mul(cScale)).mul(triWeights.y))
+              .add(texture(texSet.albedoMap, uvZ).grad(dxZ.mul(cScale), dyZ.mul(cScale)).mul(triWeights.z));
+            ormSample = texture(texSet.ormMap, uvX)
+              .grad(dxX.mul(dScale), dyX.mul(dScale))
+              .mul(triWeights.x)
+              .add(texture(texSet.ormMap, uvY).grad(dxY.mul(dScale), dyY.mul(dScale)).mul(triWeights.y))
+              .add(texture(texSet.ormMap, uvZ).grad(dxZ.mul(dScale), dyZ.mul(dScale)).mul(triWeights.z));
+            nTsX = texture(texSet.normalMap, uvX).grad(dxX.mul(dScale), dyX.mul(dScale)).xyz.mul(2.0).sub(1.0);
+            nTsY = texture(texSet.normalMap, uvY).grad(dxY.mul(dScale), dyY.mul(dScale)).xyz.mul(2.0).sub(1.0);
+            nTsZ = texture(texSet.normalMap, uvZ).grad(dxZ.mul(dScale), dyZ.mul(dScale)).xyz.mul(2.0).sub(1.0);
+          } else {
+            albedoSample = texture(texSet.albedoMap, uvX)
+              .mul(triWeights.x)
+              .add(texture(texSet.albedoMap, uvY).mul(triWeights.y))
+              .add(texture(texSet.albedoMap, uvZ).mul(triWeights.z));
+            ormSample = texture(texSet.ormMap, uvX)
+              .mul(triWeights.x)
+              .add(texture(texSet.ormMap, uvY).mul(triWeights.y))
+              .add(texture(texSet.ormMap, uvZ).mul(triWeights.z));
+            nTsX = texture(texSet.normalMap, uvX).xyz.mul(2.0).sub(1.0);
+            nTsY = texture(texSet.normalMap, uvY).xyz.mul(2.0).sub(1.0);
+            nTsZ = texture(texSet.normalMap, uvZ).xyz.mul(2.0).sub(1.0);
+          }
+
+          // Surface-gradient derivatives `(-nx/nz, -ny/nz)` from each triplanar tangent-space normal sample
+          const dX = nTsX.xy.negate().div(nTsX.z.max(float(0.05)));
+          const dY = nTsY.xy.negate().div(nTsY.z.max(float(0.05)));
+          const dZ = nTsZ.xy.negate().div(nTsZ.z.max(float(0.05)));
+
+          const volGrad = vec3(
+            triWeights.y.mul(dY.x).add(triWeights.z.mul(dZ.x)),
+            triWeights.x.mul(dX.y).add(triWeights.z.mul(dZ.y)),
+            triWeights.x.mul(dX.x).add(triWeights.y.mul(dY.y)),
+          );
+          const surfGrad = volGrad.sub(nW.mul(dot(nW, volGrad)));
+          const perturbedWorldNormal = nW.sub(surfGrad.mul(float(0.65))).normalize();
+          const perturbedViewNormal = cameraViewMatrix
+            .mul(vec4(perturbedWorldNormal, float(0.0)))
+            .xyz.normalize();
+
+          return (ArchTriplanarStruct as unknown as (fields: {
+            albedo: Node<'vec4'>;
+            orm: Node<'vec4'>;
+            viewNormal: Node<'vec3'>;
+          }) => Node)({
+            albedo: albedoSample,
+            orm: ormSample,
+            viewNormal: perturbedViewNormal,
+          });
+        }) as unknown as {
+          once: () => () => Node & { toVar: (name?: string) => Node };
+        }
+      )
+        .once()()
+        .toVar('staticArchTriplanarPbr');
+
+      const albedoSample = evalTriplanarOnce.get('albedo') as unknown as Node<'vec4'>;
+      const ormSample = evalTriplanarOnce.get('orm') as unknown as Node<'vec4'>;
+      const perturbedViewNormal = evalTriplanarOnce.get('viewNormal') as unknown as Node<'vec3'>;
 
       this.material = new MeshStandardNodeMaterial({
         name: 'StaticArchitectureBatchedPBR',
@@ -268,10 +358,15 @@ export class StaticArchitectureBuilder {
       this.material.colorNode = albedoSample;
       this.material.normalNode = perturbedViewNormal;
       this.material.aoNode = ormSample.r;
-      this.material.roughnessNode = ormSample.g;
+      this.material.roughnessNode = applyGeometricSpecularAA(
+        ormSample.g,
+      ) as unknown as typeof this.material.roughnessNode;
       this.material.metalnessNode = ormSample.b;
       if (this.clusteredLighting) {
         this.clusteredLighting.applyDecalsToNodeMaterial(this.material);
+      }
+      if (this.sh9Probes) {
+        this.sh9Probes.applyToNodeMaterial(this.material);
       }
     }
 
@@ -299,6 +394,9 @@ export class StaticArchitectureBuilder {
     batch.sortObjects = true;
     batch.castShadow = true;
     batch.receiveShadow = true;
+    // Stay on layer 0 for scenePass/CSM while opting into layer 1 for static-first Hi-Z Pass 2a.
+    batch.layers.enable(0);
+    batch.layers.enable(STATIC_OCCLUDER_LAYER);
 
     const boxGeomId = batch.addGeometry(unitBox);
     const cylGeomId = batch.addGeometry(unitCylinder);

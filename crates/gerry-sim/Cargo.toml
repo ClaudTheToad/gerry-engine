@@ -37,6 +37,7 @@ relaxed-simd = []
 
 [dependencies]
 gerry-abi = { workspace = true }
+gerry-polish = { workspace = true }
 glam = { workspace = true }
 rapier3d = { workspace = true, optional = true }
 parry3d = { workspace = true, optional = true }

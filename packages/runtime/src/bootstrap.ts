@@ -37,6 +37,10 @@ import type {
 } from '@gerry-engine/renderer-webgpu';
 import type { EngineUiOverlay, TouchControls } from '@gerry-engine/ui-layer';
 import {
+  createLoadingCurtain,
+  type LoadingCurtain,
+} from '@gerry-engine/ui-layer/loading-curtain';
+import {
   type EngineDifficultyPreset,
   type EngineRunMode,
   type ParsedEngineUrlFlags,
@@ -58,6 +62,7 @@ import type {
   AiQualityTierName,
   AssetStreamingProbeRequest,
   AssetStreamingProbeResult,
+  BootProgressInfo,
   EngineAiBridgeApi,
   EngineAiSnapshot,
   EngineAnimMarkerPayload,
@@ -83,6 +88,8 @@ import type {
   InspectSimQuery,
   InspectStaticCollidersResult,
   InspectorInputInjection,
+  LoadingScreenOptions,
+  PolishConfig,
   StepTicksResult,
   WorkerIncomingMessage,
   WorkerManifestMeta,
@@ -142,6 +149,12 @@ export interface BootstrapEngineOptions {
   readonly indirectCullingMinInstances?: number;
   readonly visualProofMode?: VisualDebugMode;
   readonly visualProofOptions?: VisualDebugOptions;
+  readonly polish?: PolishConfig;
+  readonly lockCull?: boolean;
+  readonly loadingScreen?: boolean | LoadingScreenOptions;
+  readonly replay?: string | boolean | null;
+  readonly deterministic?: boolean;
+  readonly onBootProgress?: (progress: BootProgressInfo) => void;
   /** Receives `g.ui.state` Float32Array snapshots (`<= 30 Hz` in Mode A worker bridge). */
   readonly onUiState?: (slots: Float32Array) => void;
   /** Receives structured `UI_EVENT` notifications posted by Mode A workers or Mode B hosts. */
@@ -199,6 +212,12 @@ export interface EngineBootstrapHandle {
   readWorldStateHash(timeoutMs?: number): string | Promise<string>;
   sendGameCommand(name: string, payload?: unknown): void;
   callGameRpc<T = unknown>(name: string, payload?: unknown, timeoutMs?: number): Promise<T>;
+  setCameraProjection?: (
+    mode: CameraProjectionMode,
+    options?: CameraProjectionOptions,
+  ) => void;
+  setLockCull(locked: boolean): void;
+  getLockCull(): boolean;
   dispose(): Promise<void>;
 }
 
@@ -458,30 +477,142 @@ async function uploadGabEntryToAudioHost(
   }
 }
 
+const VRAM_CANARY_STORAGE_KEY = 'ge_vram_canary';
+const VRAM_CANARY_FLOOR_BYTES = 96 * 1024 * 1024;
+
+function resolveCanaryRatchetedVramBytes(win: Window, baseBytes: number): number {
+  const floorBytes = Math.min(baseBytes, VRAM_CANARY_FLOOR_BYTES);
+  try {
+    const raw = win.localStorage?.getItem(VRAM_CANARY_STORAGE_KEY);
+    if (!raw) return baseBytes;
+    let prevBudget = baseBytes;
+    try {
+      const parsed = JSON.parse(raw) as { budgetBytes?: unknown } | null;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        typeof parsed.budgetBytes === 'number' &&
+        Number.isFinite(parsed.budgetBytes) &&
+        parsed.budgetBytes > 0
+      ) {
+        prevBudget = Math.min(baseBytes, parsed.budgetBytes);
+      }
+    } catch {
+      // Non-JSON truthy canary string (e.g. '1') ratchets down from baseBytes
+    }
+    return Math.max(floorBytes, Math.floor(prevBudget * 0.75));
+  } catch {
+    return baseBytes;
+  }
+}
+
+function setVramCrashCanary(win: Window, budgetBytes: number): void {
+  try {
+    win.localStorage?.setItem(
+      VRAM_CANARY_STORAGE_KEY,
+      JSON.stringify({ budgetBytes, ts: Date.now() }),
+    );
+  } catch {
+    // Ignore SecurityError / QuotaExceededError in private mode or sandboxed iframes
+  }
+}
+
+function clearVramCrashCanary(win: Window): void {
+  try {
+    win.localStorage?.removeItem(VRAM_CANARY_STORAGE_KEY);
+  } catch {
+    // Ignore SecurityError in private mode or sandboxed iframes
+  }
+}
+
 export async function bootstrapEngine(
   options: BootstrapEngineOptions,
 ): Promise<EngineBootstrapHandle> {
   const { canvas, uiMount } = options;
   const win = canvas.ownerDocument.defaultView ?? window;
+  const urlSearch = win.location?.search ?? '';
+  const urlParams = urlSearch ? new URLSearchParams(urlSearch) : null;
+  const urlFlags = parseEngineUrlFlags(urlSearch);
   const wasmBaseUrl = resolveWasmBaseUrl(win, options.wasmBaseUrl);
   const resolvedSceneUrl = resolveSceneUrl(win, options.sceneUrl);
   const dim = options.dim === 2 ? 2 : 3;
   const probeEnabled =
-    options.probe ?? parseProbeUrlFlag(win.location?.search ?? '');
+    options.probe ?? parseProbeUrlFlag(urlSearch);
   const inspectorEnabled =
-    options.inspector ?? parseInspectorUrlFlag(win.location?.search ?? '');
+    options.inspector ?? parseInspectorUrlFlag(urlSearch);
   const visualProofMode =
-    options.visualProofMode ?? parseVisualProofUrlFlag(win.location?.search ?? '');
+    options.visualProofMode ?? parseVisualProofUrlFlag(urlSearch);
   const forceWebGL = options.forceWebGL ?? false;
   const forceModeB = options.forceModeB ?? false;
   const forceSimd128 = options.forceSimd128 ?? false;
   const quality = options.quality ?? 'competitive-120hz';
-  const maxTextureVramBytes =
+  const baseMaxTextureVramBytes =
     options.maxTextureVramBytes ??
     (quality === 'mobile-balanced' ? 256 * 1024 * 1024 : 512 * 1024 * 1024);
+  const maxTextureVramBytes = resolveCanaryRatchetedVramBytes(win, baseMaxTextureVramBytes);
   const enablePostProcessing = options.enablePostProcessing ?? true;
   const enableHud = options.enableHud ?? true;
   const initTimeoutMs = options.initTimeoutMs ?? (forceWebGL ? 60_000 : 30_000);
+
+  const hasPolishParam = urlParams?.has('polish') ?? false;
+  const hasGovernorParam = urlParams?.has('governor') ?? false;
+  const hasLockCullParam = urlParams?.has('lockCull') ?? false;
+  let currentLockCull = Boolean(
+    options.lockCull ??
+      options.polish?.lockCull ??
+      (hasLockCullParam ? urlFlags.lockCull : false),
+  );
+  const effectivePolishEnabled =
+    options.polish?.enabled ?? (hasPolishParam ? urlFlags.polish : true);
+  const effectiveGovernorMode =
+    options.polish?.governorMode ??
+    options.polish?.governor?.mode ??
+    (hasGovernorParam ? urlFlags.governor : undefined);
+  const isCoarseOnlyMobile = Boolean(
+    typeof win.matchMedia === 'function' &&
+      win.matchMedia('(pointer: coarse)').matches &&
+      !win.matchMedia('(pointer: fine)').matches,
+  );
+  const effectiveIsMobile = Boolean(
+    options.polish?.isMobile ?? (quality === 'mobile-balanced' || isCoarseOnlyMobile),
+  );
+  const resolvedPolish: PolishConfig = {
+    ...options.polish,
+    enabled: effectivePolishEnabled,
+    ...(effectiveGovernorMode !== undefined ? { governorMode: effectiveGovernorMode } : {}),
+    isMobile: effectiveIsMobile,
+    lockCull: currentLockCull,
+  };
+  const resolvedReplay = options.replay ?? (urlFlags.replay !== null ? urlFlags.replay : undefined);
+
+  const showLoadingCurtain =
+    options.loadingScreen !== false &&
+    !(typeof options.loadingScreen === 'object' && options.loadingScreen.enabled === false);
+  let loadingCurtain: LoadingCurtain | null = null;
+  if (showLoadingCurtain) {
+    try {
+      const curtainOpts =
+        typeof options.loadingScreen === 'object' ? options.loadingScreen : undefined;
+      loadingCurtain = createLoadingCurtain({
+        mountNode: uiMount,
+        document: win.document,
+        title: curtainOpts?.title,
+        label: curtainOpts?.label ?? 'Initializing engine...',
+        phase: 'bootstrap',
+      });
+    } catch {
+      loadingCurtain = null;
+    }
+  }
+  let readyProgressEmitted = false;
+  const emitBootProgress = (progress: BootProgressInfo): void => {
+    loadingCurtain?.setProgress(progress.phase, progress.progressBps, progress.label);
+    if (progress.curtainDropped || progress.phase === 'ready') {
+      readyProgressEmitted = true;
+      loadingCurtain?.markReady();
+    }
+    options.onBootProgress?.(progress);
+  };
 
   const reportRuntimeError = (err: Error): void => {
     if (options.onRuntimeError) {
@@ -1247,6 +1378,8 @@ export async function bootstrapEngine(
               resolveWorkerRpc(data.requestId, data.config);
             }
             inspectorController?.notify();
+          } else if (data.type === 'BOOT_PROGRESS') {
+            emitBootProgress(data.progress);
           } else if (data.type === 'DISPOSED') {
             workerDisposedResolve?.();
             workerDisposedResolve = null;
@@ -1341,6 +1474,10 @@ export async function bootstrapEngine(
         ...(options.visualProofOptions !== undefined
           ? { visualProofOptions: options.visualProofOptions }
           : {}),
+        polish: resolvedPolish,
+        lockCull: currentLockCull,
+        ...(resolvedReplay !== undefined ? { replay: resolvedReplay } : {}),
+        ...(options.deterministic !== undefined ? { deterministic: options.deterministic } : {}),
       };
       // Transfer exclusive SPSC SAB producer ownership to `engine.worker.ts` BEFORE posting `INIT`,
       // so Main Thread AudioContext resume/statechange can never race writes to SAB `head`.
@@ -1362,9 +1499,21 @@ export async function bootstrapEngine(
           }
         }
       }
+      setVramCrashCanary(win, maxTextureVramBytes);
       worker.postMessage(initMsg, Array.from(initTransferSet));
 
       const ready = await readyPromise;
+      clearVramCrashCanary(win);
+      if (!readyProgressEmitted) {
+        emitBootProgress({
+          phase: 'ready',
+          phaseCode: 6,
+          progressBps: 10_000,
+          label: 'Ready',
+          curtainDropped: true,
+        });
+      }
+      loadingCurtain?.markReady();
       negotiatedBackend = ready.backend;
       negotiatedSimd = ready.simdTier;
     } else {
@@ -1418,6 +1567,11 @@ export async function bootstrapEngine(
         ...(options.visualProofOptions !== undefined
           ? { visualProofOptions: options.visualProofOptions }
           : {}),
+        polish: resolvedPolish,
+        lockCull: currentLockCull,
+        ...(resolvedReplay !== undefined ? { replay: resolvedReplay } : {}),
+        ...(options.deterministic !== undefined ? { deterministic: options.deterministic } : {}),
+        onBootProgress: emitBootProgress,
         probe: probeEnabled,
         gameHost: resolvedGameHost,
         uploadSounds: uploadAudioRequests,
@@ -1430,7 +1584,10 @@ export async function bootstrapEngine(
         },
         onRuntimeError: reportRuntimeError,
       });
+      setVramCrashCanary(win, maxTextureVramBytes);
       negotiatedBackend = await mainThreadCore.init();
+      clearVramCrashCanary(win);
+      loadingCurtain?.markReady();
       negotiatedSimd = mainThreadCore.simdTier;
       latestLook = mainThreadCore.getLook();
       const meta = mainThreadCore.getManifestMeta();
@@ -1441,6 +1598,12 @@ export async function bootstrapEngine(
       mainThreadCore.startLoop();
     }
   } catch (bootErr) {
+    const errMsg = bootErr instanceof Error ? bootErr.message : String(bootErr);
+    if (!/oom|out of memory|allocation/i.test(errMsg)) {
+      clearVramCrashCanary(win);
+    }
+    loadingCurtain?.dispose();
+    loadingCurtain = null;
     win.removeEventListener('blur', onWindowBlur);
     win.removeEventListener('focus', onWindowFocus);
     detachAudioStateListener();
@@ -2414,10 +2577,21 @@ export async function bootstrapEngine(
     readWorldStateHash: readWorldStateHashFn,
     sendGameCommand: sendGameCommandFn,
     callGameRpc: callGameRpcFn,
+    setLockCull(locked: boolean): void {
+      currentLockCull = Boolean(locked);
+      if (!postWorkerMsg({ type: 'SET_LOCK_CULL', locked: currentLockCull })) {
+        mainThreadCore?.setLockCull(currentLockCull);
+      }
+    },
+    getLockCull(): boolean {
+      return currentLockCull;
+    },
     dispose(): Promise<void> {
       if (disposePromise) return disposePromise;
       disposePromise = (async () => {
         disposed = true;
+        loadingCurtain?.dispose();
+        loadingCurtain = null;
         syncGamepadLoopState();
         win.removeEventListener('blur', onWindowBlur);
         win.removeEventListener('focus', onWindowFocus);

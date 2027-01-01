@@ -6,6 +6,7 @@ pub mod game;
 pub mod input;
 pub mod nav;
 pub mod physics_query;
+pub mod polish;
 pub mod render;
 pub mod slice;
 
@@ -39,6 +40,8 @@ export const SimFeatureId = {{
   DebugDraw: {FEATURE_DEBUG_DRAW},
   PhysicsQuery: {FEATURE_PHYSICS_QUERY},
   Hierarchy: {FEATURE_HIERARCHY},
+  RenderEntityMeta: {FEATURE_RENDER_ENTITY_META},
+  Polish: {FEATURE_POLISH},
 }} as const;
 
 export const SIM_FEATURE_TABLE_MAX_ENTRIES = {SIM_FEATURE_TABLE_MAX_ENTRIES} as const;
@@ -114,6 +117,7 @@ pub fn generate_abi_typescript() -> String {
     out.push_str(generate_wasm_probes_ts());
     out.push_str(&ai::generate_ts());
     out.push_str(&physics_query::generate_ts());
+    out.push_str(&polish::generate_ts());
     out
 }
 

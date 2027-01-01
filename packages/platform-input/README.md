@@ -1,6 +1,6 @@
 # `@gerry-engine/platform-input`
 
-Low-latency coalesced touch, mouse, stylus, physical scancode keyboard, W3C Gamepad, opt-in DualSense WebHID, and lock-free `SharedArrayBuffer` / `LocalBuffer` input transports for Gerry Engine (`v0.6.2`).
+Low-latency coalesced touch, mouse, stylus, physical scancode keyboard, W3C Gamepad, opt-in DualSense WebHID, and lock-free `SharedArrayBuffer` / `LocalBuffer` input transports for Gerry Engine (`v0.6.5`).
 
 ## Key Exports
 

@@ -55,20 +55,26 @@ mod runtime {
     use gerry_abi::{
         AiFlightRecord, AiInfo, AiStats, AudioCommandPacket, DebugDrawBuffer, GameCommandBuffer,
         GameEventBuffer, GameUiStateBuffer, InputFrameState, NavInfo, NavStats, PhysicsQueryBuffer,
+        PolishCmdRingBuffer, PolishCmdRingHeader, PolishResidencyCmd, PolishSnapshot,
         RenderAnimHeader, RenderBucketDescriptor, RenderFrameHeader, RenderHeroTable,
         RenderInstanceRecord, SceneInfo, SimFeatureTableEntry, StaticBoxColliderDesc,
         WorldBuildTables, WorldConfig, AI_ABI_VERSION, AI_FLIGHT_RECORD_CAPACITY,
         AUDIO_WASM_INBOX_CAPACITY, FEATURE_AI, FEATURE_ANIM, FEATURE_COLLISION, FEATURE_DEBUG_DRAW,
         FEATURE_GAME, FEATURE_HERO, FEATURE_HIERARCHY, FEATURE_NAV, FEATURE_PHYSICS_QUERY,
-        GAME_NONE_ENTITY, GCOL_MAX_BLOB_BYTES, GCOL_STATUS_LIMIT_EXCEEDED, GCOL_STATUS_OK,
-        GCOL_STATUS_OOM, GCOL_STATUS_SIZE_MISMATCH, GERRY_ABI_VERSION, NAV_AT_GOAL,
-        NAV_INFO_FLAG_QUEUE_DROPPED, NAV_INFO_MAGIC, NAV_MAX_SLOTS, NAV_SAMPLE_AT_GOAL,
-        NAV_SAMPLE_DIR, NAV_SAMPLE_UNREACHED, NAV_SAMPLE_WALL, NAV_WALL, PHYSICS_QUERY_HIT_CAP,
-        PHYSICS_QUERY_MAGIC, PHYSICS_QUERY_REQ_CAP, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
-        SIM_FEATURE_TABLE_MAX_ENTRIES, STATIC_BOX_CAPACITY,
+        FEATURE_POLISH, FEATURE_RENDER_ENTITY_META, GAME_NONE_ENTITY, GCOL_MAX_BLOB_BYTES,
+        GCOL_STATUS_LIMIT_EXCEEDED, GCOL_STATUS_OK, GCOL_STATUS_OOM, GCOL_STATUS_SIZE_MISMATCH,
+        GERRY_ABI_VERSION, NAV_AT_GOAL, NAV_INFO_FLAG_QUEUE_DROPPED, NAV_INFO_MAGIC, NAV_MAX_SLOTS,
+        NAV_SAMPLE_AT_GOAL, NAV_SAMPLE_DIR, NAV_SAMPLE_UNREACHED, NAV_SAMPLE_WALL, NAV_WALL,
+        PHYSICS_QUERY_HIT_CAP, PHYSICS_QUERY_MAGIC, PHYSICS_QUERY_REQ_CAP, POLISH_ABI_VERSION,
+        POLISH_BOOT_PHASE_READY, POLISH_CMD_RING_MAGIC, POLISH_MAGIC, POLISH_MAX_RESIDENCY_CMDS,
+        POLISH_SNAPSHOT_FLAG_CURTAIN_DROPPED, POLISH_SNAPSHOT_FLAG_DETERMINISTIC_LOCK,
+        POLISH_SNAPSHOT_FLAG_ENABLED, POLISH_SNAPSHOT_FLAG_LOCK_CULL, RENDER_MAX_BUCKETS,
+        RENDER_MAX_INSTANCES, RENDER_META_ABI_VERSION, SIM_FEATURE_TABLE_MAX_ENTRIES,
+        STATIC_BOX_CAPACITY,
     };
     #[cfg(feature = "vertical-slice")]
     use gerry_abi::{SliceStateHeader, FEATURE_SLICE, SLICE_STATE_MAGIC};
+    use gerry_polish::{BootPhase, CompileStage, PolishWorld, ResidencyCommand};
 
     struct SyncArena<T>(UnsafeCell<T>);
 
@@ -101,6 +107,7 @@ mod runtime {
                     (*AOSOA_WORLD.0.get()).clear();
                     (*FRAME_ARENA.0.get()).reset();
                     (*RENDER_HEADER.0.get()) = RenderFrameHeader::zeroed();
+                    (*RENDER_ENTITY_META.0.get()).0.fill(0);
                     *LIVE_STATIC_BOX_COUNT.0.get() = 0;
                     *SCENE_INFO.0.get() = SceneInfo::zeroed();
                     *NAV_INFO.0.get() = NavInfo::zeroed();
@@ -117,6 +124,8 @@ mod runtime {
                     }
                     *SIM_FEATURE_TABLE_LEN.0.get() = 0;
                     *PHYSICS_QUERY_BUFFER.0.get() = PhysicsQueryBuffer::zeroed();
+                    *POLISH_SNAPSHOT.0.get() = PolishSnapshot::zeroed();
+                    *POLISH_CMD_RING.0.get() = PolishCmdRingBuffer::zeroed();
                     (*PENDING_NAV_QUEUE.0.get()).clear();
                 }
                 NATIVE_SIM_LOCK.clear_poison();
@@ -142,9 +151,20 @@ mod runtime {
         SyncArena(UnsafeCell::new(InputFrameState::zeroed()));
     static RENDER_HEADER: SyncArena<RenderFrameHeader> =
         SyncArena(UnsafeCell::new(RenderFrameHeader::zeroed()));
+    #[repr(C, align(64))]
+    struct RenderEntityMetaBuffer([u32; RENDER_MAX_INSTANCES]);
+
+    impl RenderEntityMetaBuffer {
+        const fn zeroed() -> Self {
+            Self([0u32; RENDER_MAX_INSTANCES])
+        }
+    }
+
     static RENDER_INSTANCES: SyncArena<[RenderInstanceRecord; RENDER_MAX_INSTANCES]> = SyncArena(
         UnsafeCell::new([RenderInstanceRecord::zeroed(); RENDER_MAX_INSTANCES]),
     );
+    static RENDER_ENTITY_META: SyncArena<RenderEntityMetaBuffer> =
+        SyncArena(UnsafeCell::new(RenderEntityMetaBuffer::zeroed()));
     static RENDER_BUCKETS: SyncArena<[RenderBucketDescriptor; RENDER_MAX_BUCKETS]> = SyncArena(
         UnsafeCell::new([RenderBucketDescriptor::zeroed(); RENDER_MAX_BUCKETS]),
     );
@@ -183,6 +203,10 @@ mod runtime {
         SyncArena(UnsafeCell::new(SliceStateHeader::zeroed()));
     static PHYSICS_QUERY_BUFFER: SyncArena<PhysicsQueryBuffer> =
         SyncArena(UnsafeCell::new(PhysicsQueryBuffer::zeroed()));
+    static POLISH_SNAPSHOT: SyncArena<PolishSnapshot> =
+        SyncArena(UnsafeCell::new(PolishSnapshot::zeroed()));
+    static POLISH_CMD_RING: SyncArena<PolishCmdRingBuffer> =
+        SyncArena(UnsafeCell::new(PolishCmdRingBuffer::zeroed()));
     static SIM_SCRATCH: SyncArena<[f32; 64]> = SyncArena(UnsafeCell::new([0.0; 64]));
 
     /// Fixed `.bss` AoSoA World (`~4.15 MiB`, strictly zero-initialized at link time!).
@@ -236,6 +260,80 @@ mod runtime {
         }
         *AI_INFO.0.get() = AiInfo::zeroed();
         *AI_STATS.0.get() = AiStats::zeroed();
+    }
+
+    #[inline]
+    fn write_polish_snapshot_from_world(
+        dst: &mut PolishSnapshot,
+        polish: &PolishWorld,
+        cmd_ring_count: u32,
+    ) {
+        let sum = polish.summary();
+        dst.magic = POLISH_MAGIC;
+        dst.version = POLISH_ABI_VERSION;
+        let mut flags = 0u32;
+        if sum.enabled {
+            flags |= POLISH_SNAPSHOT_FLAG_ENABLED;
+        }
+        if sum.deterministic_lock {
+            flags |= POLISH_SNAPSHOT_FLAG_DETERMINISTIC_LOCK;
+        }
+        if sum.lock_cull {
+            flags |= POLISH_SNAPSHOT_FLAG_LOCK_CULL;
+        }
+        if sum.curtain_dropped {
+            flags |= POLISH_SNAPSHOT_FLAG_CURTAIN_DROPPED;
+        }
+        dst.flags = flags;
+        dst.boot_phase = sum.boot_phase.as_u32();
+        dst.boot_progress_bps = sum.boot_progress_bps;
+        dst.compile_canvas_2d = sum.compile_counts[0];
+        dst.compile_mesh_load = sum.compile_counts[1];
+        dst.compile_surface_add = sum.compile_counts[2];
+        dst.compile_draw_miss = sum.compile_counts[3];
+        dst.compile_async_spec = sum.compile_counts[4];
+        dst.frame_p50_us = sum.telemetry.p50_us;
+        dst.frame_p95_us = sum.telemetry.p95_us;
+        dst.frame_p99_us = sum.telemetry.p99_us;
+        dst.frame_max_us = sum.telemetry.max_us;
+        dst.gpu_p95_us = sum.telemetry.gpu_p95_us;
+        dst.hitch_count = sum.telemetry.hitch_count;
+        dst.render_scale_q8 = sum.render_scale_q8;
+        dst.lod_bias_q8 = sum.lod_bias_q8;
+        dst.vfx_budget_q8 = sum.vfx_budget_q8;
+        dst.governor_tier = sum.governor_tier;
+        dst.bound_classification = sum.bound_classification as u8;
+        dst.vram_used_kib = sum.vram_used_kib;
+        dst.vram_budget_kib = sum.vram_budget_kib;
+        dst.residency_evictions = sum.residency_evictions;
+        dst.residency_in_flight = sum.residency_in_flight;
+        dst.subpixel_culled_count = sum.subpixel_culled_count;
+        dst.lod_transitions_frame = sum.lod_transitions_frame;
+        dst.pending_cmd_count = cmd_ring_count;
+        dst._reserved_tail = [0; 39];
+        dst.bucket_lod_tier = sum.bucket_lod_tier;
+    }
+
+    #[inline]
+    unsafe fn sync_polish_snapshot_unlocked() {
+        let dst = &mut *POLISH_SNAPSHOT.0.get();
+        if let Some(sim) = (*WORLD_SIM.0.get()).as_ref() {
+            if let Some(polish) = sim.polish.as_ref() {
+                let ring_count = (*POLISH_CMD_RING.0.get()).header.count;
+                write_polish_snapshot_from_world(dst, polish, ring_count);
+                return;
+            }
+        }
+        *dst = PolishSnapshot::initial();
+        dst.bucket_lod_tier.fill(255);
+    }
+
+    #[inline]
+    unsafe fn init_polish_bss_unlocked() {
+        let ring = &mut *POLISH_CMD_RING.0.get();
+        *ring = PolishCmdRingBuffer::zeroed();
+        ring.header = PolishCmdRingHeader::initial();
+        sync_polish_snapshot_unlocked();
     }
 
     #[inline]
@@ -329,7 +427,21 @@ mod runtime {
                     core::mem::size_of::<TransformHierarchy>() as u32,
                 );
             }
+            if sim.polish.is_some() {
+                push_entry(
+                    FEATURE_POLISH,
+                    POLISH_ABI_VERSION,
+                    POLISH_SNAPSHOT.0.get() as usize,
+                    PolishSnapshot::SIZE as u32,
+                );
+            }
         }
+        push_entry(
+            FEATURE_RENDER_ENTITY_META,
+            RENDER_META_ABI_VERSION,
+            RENDER_ENTITY_META.0.get() as usize,
+            (RENDER_MAX_INSTANCES * core::mem::size_of::<u32>()) as u32,
+        );
         *SIM_FEATURE_TABLE_LEN.0.get() = count as u32;
     }
 
@@ -432,6 +544,7 @@ mod runtime {
             *INPUT_FRAME.0.get() = InputFrameState::zeroed();
         }
         (*RENDER_INSTANCES.0.get()).fill(RenderInstanceRecord::identity());
+        (*RENDER_ENTITY_META.0.get()).0.fill(0);
 
         // CRITICAL 32 MiB FIXED-MEMORY GUARD: Drop any previous solver instance BEFORE
         // constructing/re-initializing so two ~11 MiB Rapier worlds + NavWorlds never coexist in RAM!
@@ -450,7 +563,7 @@ mod runtime {
         let mut sim = Box::new(WorldSimulation::new(DefaultPhysicsBackend::new()));
         let nav_q = &mut *PENDING_NAV_QUEUE.0.get();
         let nav_opt = if nav_q.is_empty() { None } else { Some(nav_q) };
-        sim.init_world_with_scene(
+        sim.init_world_with_scene_and_meta(
             &scene,
             *PENDING_CAMERA_PROJ.0.get(),
             nav_opt,
@@ -459,18 +572,21 @@ mod runtime {
             &mut *RENDER_HEADER.0.get(),
             &mut *RENDER_INSTANCES.0.get(),
             &mut *RENDER_BUCKETS.0.get(),
+            Some(&mut (*RENDER_ENTITY_META.0.get()).0),
             &mut *AUDIO_OUTBOX.0.get(),
             current_wasm_memory_pages(),
         );
         *sim_slot = Some(sim);
         sync_nav_telemetry_unlocked();
         sync_ai_telemetry_unlocked();
+        init_polish_bss_unlocked();
         sync_feature_table_unlocked();
     }
 
     #[inline(never)]
     unsafe fn sim_init_configured_unlocked() {
         (*RENDER_INSTANCES.0.get()).fill(RenderInstanceRecord::identity());
+        (*RENDER_ENTITY_META.0.get()).0.fill(0);
         let sim_slot = &mut *WORLD_SIM.0.get();
         drop(sim_slot.take());
 
@@ -514,6 +630,7 @@ mod runtime {
         *sim_slot = Some(sim);
         sync_nav_telemetry_unlocked();
         sync_ai_telemetry_unlocked();
+        init_polish_bss_unlocked();
         sync_feature_table_unlocked();
     }
 
@@ -611,9 +728,11 @@ mod runtime {
             let had_ai = sim.ai.is_some();
             let had_nav = sim.nav.is_some();
             let had_hierarchy = sim.hierarchy.is_some();
+            let had_polish = sim.polish.is_some();
             let has_api = sim.entities.is_some()
                 || sim.anim.is_some()
                 || sim.hierarchy.is_some()
+                || sim.polish.is_some()
                 || sim.is_slice_active()
                 || sim.ai.is_some()
                 || (*GAME_COMMAND_BUFFER.0.get()).header.count != 0;
@@ -626,6 +745,7 @@ mod runtime {
                     &mut *RENDER_HEADER.0.get(),
                     &mut *RENDER_INSTANCES.0.get(),
                     &mut *RENDER_BUCKETS.0.get(),
+                    Some(&mut (*RENDER_ENTITY_META.0.get()).0),
                     &mut *AUDIO_OUTBOX.0.get(),
                     current_wasm_memory_pages(),
                     auto_initialized,
@@ -647,11 +767,12 @@ mod runtime {
                     &mut *RENDER_HEADER.0.get(),
                     &mut *RENDER_INSTANCES.0.get(),
                     &mut *RENDER_BUCKETS.0.get(),
+                    Some(&mut (*RENDER_ENTITY_META.0.get()).0),
                     &mut *AUDIO_OUTBOX.0.get(),
                     current_wasm_memory_pages(),
                 )
             } else {
-                sim.step_frame(
+                sim.step_frame_with_meta(
                     dt_seconds,
                     &mut *INPUT_FRAME.0.get(),
                     &mut *AOSOA_WORLD.0.get(),
@@ -659,6 +780,7 @@ mod runtime {
                     &mut *RENDER_HEADER.0.get(),
                     &mut *RENDER_INSTANCES.0.get(),
                     &mut *RENDER_BUCKETS.0.get(),
+                    Some(&mut (*RENDER_ENTITY_META.0.get()).0),
                     &mut *AUDIO_OUTBOX.0.get(),
                     current_wasm_memory_pages(),
                 )
@@ -666,9 +788,13 @@ mod runtime {
             *SCENE_INFO.0.get() = sim.physics.static_scene().info();
             sync_nav_telemetry_unlocked();
             sync_ai_telemetry_unlocked();
+            if sim.polish.is_some() || had_polish {
+                sync_polish_snapshot_unlocked();
+            }
             if had_ai != sim.ai.is_some()
                 || had_nav != sim.nav.is_some()
                 || had_hierarchy != sim.hierarchy.is_some()
+                || had_polish != sim.polish.is_some()
             {
                 sync_feature_table_unlocked();
             }
@@ -704,6 +830,13 @@ mod runtime {
             *PENDING_CAMERA_PROJ.0.get() = Some(proj);
             if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
                 sim.camera.apply_projection(proj);
+                if let Some(polish) = sim.polish.as_deref_mut() {
+                    let half = 0.5 * proj.fov_y_rad;
+                    let sc = glam::Vec2::from_angle(half);
+                    let tan_half = (sc.y / sc.x.max(1.0e-6)).max(1.0e-4);
+                    polish.set_projection(polish.viewport_height_px, tan_half);
+                    polish.lod_state.trigger_full_eval(1);
+                }
             }
         }
     }
@@ -949,6 +1082,9 @@ mod runtime {
             *SCENE_INFO.0.get() = sim.physics.static_scene().info();
             sync_nav_telemetry_unlocked();
             sync_ai_telemetry_unlocked();
+            if sim.polish.is_some() {
+                sync_polish_snapshot_unlocked();
+            }
             sync_feature_table_unlocked();
         }
     }
@@ -964,6 +1100,7 @@ mod runtime {
             let had_ai = sim.ai.is_some();
             let had_nav = sim.nav.is_some();
             let had_hierarchy = sim.hierarchy.is_some();
+            let had_polish = sim.polish.is_some();
             let ticks = sim.step_ticks_configured(
                 n,
                 &mut *INPUT_FRAME.0.get(),
@@ -982,9 +1119,13 @@ mod runtime {
             *SCENE_INFO.0.get() = sim.physics.static_scene().info();
             sync_nav_telemetry_unlocked();
             sync_ai_telemetry_unlocked();
+            if sim.polish.is_some() || had_polish {
+                sync_polish_snapshot_unlocked();
+            }
             if had_ai != sim.ai.is_some()
                 || had_nav != sim.nav.is_some()
                 || had_hierarchy != sim.hierarchy.is_some()
+                || had_polish != sim.polish.is_some()
             {
                 sync_feature_table_unlocked();
             }
@@ -1821,6 +1962,276 @@ mod runtime {
             (*WORLD_SIM.0.get()).as_ref().map_or(0.0, |s| {
                 s.acoustics.occlusion_for_token_or_id(voice_token_or_id)
             })
+        }
+    }
+
+    // ============================================================================
+    // `gerry-polish` Zero-Glue Wasm Exports (Never Reachable from `relaxed-simd`)
+    // ============================================================================
+
+    /// Returns a read-only native pointer to the `.bss` [`PolishSnapshot`] (for integration tests).
+    #[doc(hidden)]
+    pub fn polish_snapshot_host_ptr() -> *const PolishSnapshot {
+        POLISH_SNAPSHOT.0.get()
+    }
+
+    /// Returns a read-only native pointer to the `.bss` [`PolishCmdRingBuffer`] (for integration tests).
+    #[doc(hidden)]
+    pub fn polish_cmd_ring_host_ptr() -> *const PolishCmdRingBuffer {
+        POLISH_CMD_RING.0.get()
+    }
+
+    /// Linear-memory byte offset of the 512-byte `.bss` [`PolishSnapshot`] (`FEATURE_POLISH`).
+    #[no_mangle]
+    pub extern "C" fn polish_snapshot_ptr() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let snap = &mut *POLISH_SNAPSHOT.0.get();
+            if snap.magic != POLISH_MAGIC {
+                *snap = PolishSnapshot::initial();
+                snap.bucket_lod_tier.fill(255);
+            }
+            (POLISH_SNAPSHOT.0.get() as usize) as u32
+        }
+    }
+
+    /// Linear-memory byte offset of the 2,064-byte `.bss` [`PolishCmdRingBuffer`].
+    #[no_mangle]
+    pub extern "C" fn polish_cmd_ring_ptr() -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let ring = &mut *POLISH_CMD_RING.0.get();
+            if ring.header.magic != POLISH_CMD_RING_MAGIC {
+                ring.header = PolishCmdRingHeader::initial();
+            }
+            (POLISH_CMD_RING.0.get() as usize) as u32
+        }
+    }
+
+    /// Advances boot progression phase/basis-points monotonically and optionally drops the loading curtain.
+    #[no_mangle]
+    pub extern "C" fn polish_boot_advance(
+        phase: u32,
+        progress_bps: u32,
+        curtain_dropped: u32,
+    ) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                let had_polish = sim.polish.is_some();
+                let pw = sim.ensure_polish();
+                if let Some(bp) = BootPhase::from_u32(phase) {
+                    pw.boot_dag.advance_milestone(bp, progress_bps.min(10_000));
+                }
+                if curtain_dropped != 0 {
+                    pw.mark_curtain_dropped();
+                }
+                let bps = pw.boot_dag.boot_progress_bps();
+                sync_polish_snapshot_unlocked();
+                if !had_polish {
+                    sync_feature_table_unlocked();
+                }
+                return bps;
+            }
+            let snap = &mut *POLISH_SNAPSHOT.0.get();
+            if snap.magic != POLISH_MAGIC {
+                *snap = PolishSnapshot::initial();
+                snap.bucket_lod_tier.fill(255);
+            }
+            if let Some(bp) = BootPhase::from_u32(phase) {
+                if bp.as_u32() > snap.boot_phase {
+                    snap.boot_phase = bp.as_u32();
+                }
+                let clamped = progress_bps.min(10_000);
+                if clamped > snap.boot_progress_bps {
+                    snap.boot_progress_bps = clamped;
+                }
+                if snap.boot_phase == POLISH_BOOT_PHASE_READY {
+                    snap.boot_progress_bps = 10_000;
+                }
+            }
+            if curtain_dropped != 0 {
+                snap.flags |= POLISH_SNAPSHOT_FLAG_CURTAIN_DROPPED;
+                snap.hitch_count = 0;
+            }
+            snap.boot_progress_bps
+        }
+    }
+
+    /// Records `count` pipeline compilation events for `stage` (`0..=4`).
+    #[no_mangle]
+    pub extern "C" fn polish_record_compile_stage(stage: u32, count: u32) -> u32 {
+        let Some(cs) = CompileStage::from_u32(stage) else {
+            return 0;
+        };
+        let _guard = lock_sim_host();
+        unsafe {
+            if let Some(sim) = (*WORLD_SIM.0.get()).as_mut() {
+                let had_polish = sim.polish.is_some();
+                let pw = sim.ensure_polish();
+                let _ = pw.compile_monitor.record(cs, count);
+                let total = pw.compile_monitor.count(cs);
+                sync_polish_snapshot_unlocked();
+                if !had_polish {
+                    sync_feature_table_unlocked();
+                }
+                return total;
+            }
+            let snap = &mut *POLISH_SNAPSHOT.0.get();
+            if snap.magic != POLISH_MAGIC {
+                *snap = PolishSnapshot::initial();
+                snap.bucket_lod_tier.fill(255);
+            }
+            let field = match cs {
+                CompileStage::Canvas2d => &mut snap.compile_canvas_2d,
+                CompileStage::MeshLoad => &mut snap.compile_mesh_load,
+                CompileStage::SurfaceAdd => &mut snap.compile_surface_add,
+                CompileStage::RuntimeDrawMiss => &mut snap.compile_draw_miss,
+                CompileStage::AsyncSpec => &mut snap.compile_async_spec,
+            };
+            *field = field.saturating_add(count);
+            *field
+        }
+    }
+
+    /// Records frame/sim/GPU timings into the rolling 256-frame telemetry ring and steps the governor.
+    #[no_mangle]
+    pub extern "C" fn polish_record_frame_timing(frame_us: u32, sim_us: u32, gpu_us: u32) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
+                return 0;
+            };
+            let had_polish = sim.polish.is_some();
+            let pw = sim.ensure_polish();
+            let changed = pw.record_frame_timing(frame_us, sim_us, gpu_us);
+            sync_polish_snapshot_unlocked();
+            if !had_polish {
+                sync_feature_table_unlocked();
+            }
+            u32::from(changed)
+        }
+    }
+
+    /// Configures `2Q-SIEVE!` streaming residency VRAM budget and upload concurrency.
+    #[no_mangle]
+    pub extern "C" fn polish_residency_configure(
+        vram_budget_kib: u32,
+        is_mobile: u32,
+        max_in_flight: u32,
+    ) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
+                return 0;
+            };
+            let had_polish = sim.polish.is_some();
+            let pw = sim.ensure_polish();
+            if vram_budget_kib > 0 {
+                pw.residency
+                    .set_vram_budget_bytes((vram_budget_kib as u64).saturating_mul(1024));
+            }
+            pw.residency.set_mobile(is_mobile != 0);
+            if max_in_flight > 0 {
+                pw.residency.set_max_in_flight_uploads(max_in_flight);
+            }
+            let budget_kib = (pw.residency.vram_budget_bytes() / 1024).min(u32::MAX as u64) as u32;
+            sync_polish_snapshot_unlocked();
+            if !had_polish {
+                sync_feature_table_unlocked();
+            }
+            budget_kib
+        }
+    }
+
+    /// Touches an asset in the residency planner and optionally flushes frame commands into `POLISH_CMD_RING`.
+    #[no_mangle]
+    pub extern "C" fn polish_residency_touch_and_plan(
+        asset_id: u32,
+        est_bytes: u32,
+        flags: u16,
+        target_tier: u8,
+        priority_q16: u32,
+        flush_frame: u32,
+    ) -> u32 {
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
+                return 0;
+            };
+            let had_polish = sim.polish.is_some();
+            let pw = sim.ensure_polish();
+            if est_bytes > 0 || flush_frame == 0 {
+                let _ = pw.residency.touch(
+                    asset_id,
+                    est_bytes,
+                    target_tier.min(2),
+                    flags,
+                    priority_q16,
+                );
+            }
+            let mut written = 0u32;
+            if flush_frame != 0 {
+                let _ = pw.residency.step_frame();
+                let ring = &mut *POLISH_CMD_RING.0.get();
+                *ring = PolishCmdRingBuffer::zeroed();
+                ring.header = PolishCmdRingHeader::initial();
+                let mut tmp = [ResidencyCommand::ZEROED; POLISH_MAX_RESIDENCY_CMDS];
+                let count = pw.residency.drain_commands(&mut tmp);
+                for i in 0..count {
+                    let c = tmp[i];
+                    ring.cmds[i] = PolishResidencyCmd {
+                        asset_id: c.asset_id,
+                        op: c.op as u8,
+                        target_tier: c.target_tier,
+                        flags: c.flags,
+                        est_bytes: c.est_bytes,
+                        priority_q16: c.priority_q16,
+                    };
+                }
+                ring.header.count = count as u32;
+                written = count as u32;
+            }
+            sync_polish_snapshot_unlocked();
+            if !had_polish {
+                sync_feature_table_unlocked();
+            }
+            written
+        }
+    }
+
+    /// Marks an in-flight residency upload completed (`ok != 0`) or cancelled (`ok == 0`).
+    #[no_mangle]
+    pub extern "C" fn polish_residency_complete(
+        asset_id: u32,
+        actual_bytes: u32,
+        target_tier: u8,
+        flags: u16,
+        ok: u32,
+    ) -> u32 {
+        let _ = (target_tier, flags);
+        let _guard = lock_sim_host();
+        unsafe {
+            let Some(sim) = (*WORLD_SIM.0.get()).as_mut() else {
+                return 0;
+            };
+            let had_polish = sim.polish.is_some();
+            let pw = sim.ensure_polish();
+            let done = if ok != 0 {
+                let actual = if actual_bytes > 0 {
+                    Some(actual_bytes)
+                } else {
+                    None
+                };
+                pw.residency.complete_upload(asset_id, actual)
+            } else {
+                pw.residency.cancel_upload(asset_id)
+            };
+            sync_polish_snapshot_unlocked();
+            if !had_polish {
+                sync_feature_table_unlocked();
+            }
+            u32::from(done)
         }
     }
 
@@ -4459,6 +4870,868 @@ mod runtime {
                 }
 
                 sim_scene_clear();
+            }
+        }
+
+        #[test]
+        fn feature_render_entity_meta_zeroed_bss_and_abi_invariants() {
+            // 1. GERRY_ABI_VERSION remains v3.0 (0x0003_0000) and AiWorld <= 2,726,297 B
+            assert_eq!(GERRY_ABI_VERSION, 0x0003_0000);
+            assert_eq!(sim_abi_version(), 0x0003_0000);
+            assert_eq!(FEATURE_RENDER_ENTITY_META, 11);
+            assert_eq!(RENDER_META_ABI_VERSION, 0x0001_0000);
+            assert!(core::mem::size_of::<crate::ai::AiWorld>() <= 2_726_297);
+
+            // 2. RenderEntityMetaBuffer is 256 KiB, 64B-aligned, strictly all-zero (.bss)
+            assert_eq!(
+                core::mem::size_of::<RenderEntityMetaBuffer>(),
+                RENDER_MAX_INSTANCES * 4
+            );
+            assert_eq!(core::mem::align_of::<RenderEntityMetaBuffer>(), 64);
+            let zero_meta = RenderEntityMetaBuffer::zeroed();
+            let meta_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (&zero_meta as *const RenderEntityMetaBuffer) as *const u8,
+                    core::mem::size_of::<RenderEntityMetaBuffer>(),
+                )
+            };
+            assert!(
+                meta_bytes.iter().all(|&b| b == 0),
+                "RenderEntityMetaBuffer::zeroed() must contain 0 non-zero bytes so static lands in .bss!"
+            );
+
+            // 3. Verify feature table registration after sim_init() + compacted entity meta
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap();
+            sim_init();
+            unsafe {
+                let ft = core::slice::from_raw_parts(
+                    sim_feature_table_ptr(),
+                    sim_feature_table_len() as usize,
+                );
+                let entry = ft
+                    .iter()
+                    .find(|e| e.feature_id == FEATURE_RENDER_ENTITY_META)
+                    .expect("FEATURE_RENDER_ENTITY_META must be registered in sim_feature_table");
+                assert_eq!(entry.version, RENDER_META_ABI_VERSION);
+                assert_eq!(entry.len, (RENDER_MAX_INSTANCES * 4) as u32);
+                assert_eq!(entry.ptr % 64, 0);
+                assert_eq!(entry.ptr, (RENDER_ENTITY_META.0.get() as usize) as u32);
+
+                let hdr = *sim_render_header_ptr();
+                assert!(hdr.visible_instance_count > 0);
+                let aosoa = &*AOSOA_WORLD.0.get();
+                let meta_buf = &(*RENDER_ENTITY_META.0.get()).0;
+                let inst_buf = &*RENDER_INSTANCES.0.get();
+                for dst in 0..(hdr.visible_instance_count as usize).min(256) {
+                    let word = meta_buf[dst];
+                    let eid = word & gerry_abi::RENDER_ENTITY_META_INDEX_MASK;
+                    let epoch = (word >> gerry_abi::RENDER_ENTITY_META_EPOCH_SHIFT) as u16;
+                    assert!((eid as usize) < WORLD_MAX_ENTITIES);
+                    assert_eq!(epoch, aosoa.pose_epoch[eid as usize]);
+                    assert!(epoch >= 1);
+                    let pos = aosoa.entity_position(eid);
+                    assert!(
+                        (inst_buf[dst].pos_scale[0] - pos[0]).abs() < 1.0e-3
+                            && (inst_buf[dst].pos_scale[1] - pos[1]).abs() < 1.0e-3
+                            && (inst_buf[dst].pos_scale[2] - pos[2]).abs() < 1.0e-3
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn aosoa_pose_epoch_and_frustum_cull_scatter_entity_meta() {
+            let mut world = new_test_world();
+            assert_eq!(world.pose_epoch[5], 0);
+            assert_eq!(world.pose_epoch[12], 0);
+
+            // Spawn visible entities 5 (bucket 0) and 12 (bucket 3), plus offscreen entity 9 (bucket 0)
+            world.spawn_entity_at(
+                5,
+                [-1.5, 0.0, -12.0],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                0.5,
+                [0.0; 3],
+                0.0,
+                0,
+                true,
+            );
+            assert_eq!(world.pose_epoch[5], 1);
+
+            world.spawn_entity_at(
+                9,
+                [0.0, 0.0, 40.0], // Behind camera at origin looking -Z -> culled!
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                0.5,
+                [0.0; 3],
+                0.0,
+                0,
+                true,
+            );
+            assert_eq!(world.pose_epoch[9], 1);
+
+            world.spawn_entity_at(
+                12,
+                [2.5, 1.0, -15.0],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                0.5,
+                [0.0; 3],
+                0.0,
+                3,
+                true,
+            );
+            assert_eq!(world.pose_epoch[12], 1);
+
+            // Teleport entity 12 -> bumps epoch 1 -> 2
+            world.teleport_entity(12, [3.5, 1.0, -14.0], [0.0, 0.0, 0.0, 1.0], true);
+            assert_eq!(world.pose_epoch[12], 2);
+
+            // Hierarchy pose write: snap_prev=false keeps epoch 2; snap_prev=true bumps 2 -> 3
+            world.write_hierarchy_pose(12, [3.5, 1.0, -14.0], [0.0, 0.0, 0.0, 1.0], 1.0, false);
+            assert_eq!(world.pose_epoch[12], 2);
+            world.write_hierarchy_pose(12, [4.5, 1.0, -14.0], [0.0, 0.0, 0.0, 1.0], 1.0, true);
+            assert_eq!(world.pose_epoch[12], 3);
+
+            // Despawn entity 9 and re-spawn in frustum -> epoch bumps on despawn (1 -> 2) and spawn (2 -> 3)
+            world.despawn_entity(9);
+            assert_eq!(world.pose_epoch[9], 2);
+            world.spawn_entity_at(
+                9,
+                [0.5, -1.0, -10.0],
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+                0.5,
+                [0.0; 3],
+                0.0,
+                0,
+                true,
+            );
+            assert_eq!(world.pose_epoch[9], 3);
+
+            // Toggle renderable off/on on entity 5 -> bumps 1 -> 2 -> 3
+            world.set_renderable(5, false);
+            assert_eq!(world.pose_epoch[5], 2);
+            world.set_renderable(5, false); // Idempotent -> no bump
+            assert_eq!(world.pose_epoch[5], 2);
+            world.set_renderable(5, true);
+            assert_eq!(world.pose_epoch[5], 3);
+
+            // Despawn entity 5 cleanly -> epoch 3 -> 4 and culled from output
+            world.despawn_entity(5);
+            assert_eq!(world.pose_epoch[5], 4);
+
+            let frustum = FrustumPlanes::from_camera(
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                65.0f32.to_radians(),
+                16.0 / 9.0,
+                0.1,
+                100.0,
+                0.0,
+            );
+            let mut arena = new_test_arena();
+            let mut out_inst: Box<[RenderInstanceRecord; RENDER_MAX_INSTANCES]> =
+                unsafe { alloc_boxed_zeroed() };
+            let mut out_meta: Box<[u32; RENDER_MAX_INSTANCES]> = unsafe { alloc_boxed_zeroed() };
+            let mut out_bkt = [RenderBucketDescriptor::zeroed(); RENDER_MAX_BUCKETS];
+
+            let (vis, bkts) =
+                crate::simd_kernels::cull_and_compact_visible_instances_with_anim_and_meta(
+                    &world,
+                    &frustum,
+                    0.5,
+                    [0.0; 3],
+                    &mut arena,
+                    &mut out_inst,
+                    &mut out_bkt,
+                    Some(&mut out_meta),
+                    None,
+                    None,
+                    None,
+                );
+            assert_eq!(vis, 2);
+            assert_eq!(bkts, 2);
+            // Bucket 0 -> entity 9 (epoch 3); Bucket 3 -> entity 12 (epoch 3)
+            assert_eq!(out_meta[0], gerry_abi::pack_render_entity_meta(9, 3));
+            assert_eq!(out_meta[1], gerry_abi::pack_render_entity_meta(12, 3));
+            assert!((out_inst[0].pos_scale[0] - 0.5).abs() < 1.0e-5);
+            assert!((out_inst[1].pos_scale[0] - 4.5).abs() < 1.0e-5);
+        }
+
+        #[test]
+        fn configured_world_c_abi_updates_render_entity_meta_on_spawn_teleport_and_despawn() {
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap();
+            unsafe {
+                sim_scene_clear();
+                let cfg = &mut *sim_config_ptr();
+                *cfg = gerry_abi::WorldConfig::zeroed();
+                cfg.abi_version = GERRY_ABI_VERSION;
+                cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
+                cfg.flags = gerry_abi::WORLD_FLAG_BUILTIN_PLAYER;
+                cfg.body_capacity = 16;
+                cfg.dynamic_shape_count = 1;
+                cfg.cohort_count = 1;
+                cfg.seed = 7;
+                cfg.camera_quat = [0.0, 0.0, 0.0, 1.0];
+                let tables = &mut *sim_build_tables_ptr();
+                *tables = gerry_abi::WorldBuildTables::zeroed();
+                tables.shapes[0] = gerry_abi::DynamicShapeSpec {
+                    kind: gerry_abi::DYNAMIC_SHAPE_SPHERE,
+                    phys_material: 0,
+                    cohort_bucket: 0,
+                    flags: 0,
+                    half_extents: [0.5, 0.5, 0.5],
+                    density: 1.0,
+                    friction: 0.5,
+                    restitution: 0.0,
+                    collision_groups_u32: 0,
+                };
+                sim_init_configured();
+
+                let ft = core::slice::from_raw_parts(
+                    sim_feature_table_ptr(),
+                    sim_feature_table_len() as usize,
+                );
+                assert!(ft.iter().any(|e| {
+                    e.feature_id == FEATURE_RENDER_ENTITY_META
+                        && e.version == RENDER_META_ABI_VERSION
+                }));
+
+                let e_handle = sim_entity_alloc();
+                assert_ne!(e_handle, GAME_NONE_ENTITY);
+                let e_slot = (*WORLD_SIM.0.get())
+                    .as_ref()
+                    .unwrap()
+                    .entities
+                    .as_ref()
+                    .unwrap()
+                    .index_of_live(e_handle)
+                    .unwrap();
+
+                let push_cmd = |cmd: gerry_abi::GameCommand| {
+                    let buf = &mut *sim_cmd_ptr();
+                    if buf.header.magic != gerry_abi::GAME_CMD_MAGIC {
+                        buf.header.magic = gerry_abi::GAME_CMD_MAGIC;
+                        buf.header.abi_version = GERRY_ABI_VERSION;
+                        buf.header.capacity = gerry_abi::GAME_CMD_CAPACITY as u32;
+                        buf.header.count = 0;
+                    }
+                    let idx = buf.header.count as usize;
+                    buf.slots[idx] = cmd;
+                    buf.header.count = (idx + 1) as u32;
+                };
+
+                // 1. Spawn visible entity dead-center in front of default camera `(0, 7.5, 30)`
+                push_cmd(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_SPAWN_BODY,
+                    flags: 0,
+                    aux16: 0,
+                    target: e_handle,
+                    payload: gerry_abi::GameCommandPayload {
+                        spawn: gerry_abi::SpawnPayload {
+                            pos: [0.0, 2.0, 0.0],
+                            scale: 1.0,
+                            tags: 1,
+                            cohort_bucket: 0,
+                            phys_material: 0,
+                            spawn_flags: gerry_abi::SPAWN_FLAG_RENDERABLE,
+                        },
+                    },
+                });
+                let _ = sim_step_frame(1.0 / 60.0);
+                assert_eq!(sim_visible_instance_count(), 1);
+                let word1 = (*RENDER_ENTITY_META.0.get()).0[0];
+                let epoch1 = (word1 >> gerry_abi::RENDER_ENTITY_META_EPOCH_SHIFT) as u16;
+                assert_eq!(word1 & gerry_abi::RENDER_ENTITY_META_INDEX_MASK, e_slot);
+                assert_eq!(epoch1, 1);
+
+                // 2. Teleport entity -> epoch bumps to 2
+                push_cmd(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_TELEPORT,
+                    flags: 0,
+                    aux16: 0,
+                    target: e_handle,
+                    payload: gerry_abi::GameCommandPayload {
+                        pose: gerry_abi::PoseQuatPayload {
+                            pos: [1.0, 2.5, 0.0],
+                            quat_snorm16: [0, 0, 0, i16::MAX],
+                            _reserved: 0,
+                        },
+                    },
+                });
+                let _ = sim_step_frame(1.0 / 60.0);
+                assert_eq!(sim_visible_instance_count(), 1);
+                let word2 = (*RENDER_ENTITY_META.0.get()).0[0];
+                assert_eq!(word2, gerry_abi::pack_render_entity_meta(e_slot, 2));
+
+                // 3. Despawn entity -> visible count drops to 0 and pose_epoch bumps to 3
+                push_cmd(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_DESPAWN,
+                    flags: 0,
+                    aux16: 0,
+                    target: e_handle,
+                    payload: gerry_abi::GameCommandPayload { raw_words: [0; 6] },
+                });
+                let _ = sim_step_frame(1.0 / 60.0);
+                assert_eq!(sim_visible_instance_count(), 0);
+                assert_eq!((*AOSOA_WORLD.0.get()).pose_epoch[e_slot as usize], 3);
+            }
+        }
+
+        #[test]
+        fn feature_polish_zeroed_bss_lazy_init_and_abi_invariants() {
+            assert_eq!(PolishSnapshot::SIZE, 512);
+            assert_eq!(PolishSnapshot::ALIGN, 64);
+            assert_eq!(PolishCmdRingBuffer::SIZE, 2_064);
+            assert_eq!(PolishCmdRingBuffer::ALIGN, 16);
+            assert!(core::mem::size_of::<PolishWorld>() <= 131_072);
+            assert!(core::mem::size_of::<AoSoAWorld>() <= 4_600_000);
+            assert!(core::mem::size_of::<crate::ai::AiWorld>() <= 2_726_297);
+
+            let zero_snap = PolishSnapshot::zeroed();
+            let snap_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (&zero_snap as *const PolishSnapshot) as *const u8,
+                    PolishSnapshot::SIZE,
+                )
+            };
+            assert!(
+                snap_bytes.iter().all(|&b| b == 0),
+                "PolishSnapshot::zeroed() must contain 0 non-zero bytes (.bss)"
+            );
+
+            let zero_ring = PolishCmdRingBuffer::zeroed();
+            let ring_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (&zero_ring as *const PolishCmdRingBuffer) as *const u8,
+                    PolishCmdRingBuffer::SIZE,
+                )
+            };
+            assert!(
+                ring_bytes.iter().all(|&b| b == 0),
+                "PolishCmdRingBuffer::zeroed() must contain 0 non-zero bytes (.bss)"
+            );
+
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap();
+            unsafe {
+                sim_scene_clear();
+                // 1. Disabled by default in Stress mode -> FEATURE_POLISH absent and 0 B Polish heap
+                sim_init();
+                let ft_stress = core::slice::from_raw_parts(
+                    sim_feature_table_ptr(),
+                    sim_feature_table_len() as usize,
+                );
+                assert!(!ft_stress.iter().any(|e| e.feature_id == FEATURE_POLISH));
+                assert!((*WORLD_SIM.0.get()).as_ref().unwrap().polish.is_none());
+
+                // 2. Empty mode without WORLD_FLAG_POLISH_ENABLED -> FEATURE_POLISH absent
+                let cfg = &mut *sim_config_ptr();
+                *cfg = WorldConfig::zeroed();
+                cfg.abi_version = GERRY_ABI_VERSION;
+                cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
+                cfg.flags = gerry_abi::WORLD_FLAG_BUILTIN_PLAYER;
+                cfg.body_capacity = 8;
+                cfg.camera_quat = [0.0, 0.0, 0.0, 1.0];
+                *sim_build_tables_ptr() = WorldBuildTables::zeroed();
+                sim_init_configured();
+                let heap_without_polish = sim_heap_used_bytes();
+                let ft_no_polish = core::slice::from_raw_parts(
+                    sim_feature_table_ptr(),
+                    sim_feature_table_len() as usize,
+                );
+                assert!(!ft_no_polish.iter().any(|e| e.feature_id == FEATURE_POLISH));
+
+                // 3. Enabled via WORLD_FLAG_POLISH_ENABLED -> FEATURE_POLISH = 12 present + exports work
+                cfg.flags =
+                    gerry_abi::WORLD_FLAG_BUILTIN_PLAYER | gerry_abi::WORLD_FLAG_POLISH_ENABLED;
+                sim_init_configured();
+                let heap_with_polish = sim_heap_used_bytes();
+                assert!(
+                    heap_with_polish
+                        >= heap_without_polish + core::mem::size_of::<PolishWorld>() as u32,
+                    "Expected PolishWorld heap accounting"
+                );
+                let ft_polish = core::slice::from_raw_parts(
+                    sim_feature_table_ptr(),
+                    sim_feature_table_len() as usize,
+                );
+                let entry = ft_polish
+                    .iter()
+                    .find(|e| e.feature_id == FEATURE_POLISH)
+                    .expect(
+                        "FEATURE_POLISH must be registered when WORLD_FLAG_POLISH_ENABLED is set",
+                    );
+                assert_eq!(entry.version, POLISH_ABI_VERSION);
+                assert_eq!(entry.len, PolishSnapshot::SIZE as u32);
+                assert_eq!(entry.ptr % 64, 0);
+                assert_eq!(entry.ptr, polish_snapshot_ptr());
+
+                let snap0 = *POLISH_SNAPSHOT.0.get();
+                assert_eq!(snap0.magic, POLISH_MAGIC);
+                assert_eq!(snap0.version, POLISH_ABI_VERSION);
+                assert_ne!(snap0.flags & POLISH_SNAPSHOT_FLAG_ENABLED, 0);
+
+                let ring_ptr = polish_cmd_ring_ptr();
+                assert_eq!(ring_ptr, (POLISH_CMD_RING.0.get() as usize) as u32);
+                assert_eq!(
+                    (*POLISH_CMD_RING.0.get()).header.magic,
+                    POLISH_CMD_RING_MAGIC
+                );
+
+                // Boot + Compile monitor + Invalid input sanitization
+                assert_eq!(polish_record_compile_stage(999, 5), 0);
+                assert_eq!(
+                    polish_record_compile_stage(gerry_abi::POLISH_COMPILE_STAGE_MESH_LOAD, 3),
+                    3
+                );
+                assert_eq!(
+                    polish_boot_advance(gerry_abi::POLISH_BOOT_PHASE_PIPELINE_WARMUP, 8_500, 0),
+                    8_500
+                );
+                assert_eq!(polish_boot_advance(999, 15_000, 1), 8_500);
+                assert_eq!(
+                    polish_record_compile_stage(
+                        gerry_abi::POLISH_COMPILE_STAGE_RUNTIME_DRAW_MISS,
+                        2
+                    ),
+                    2
+                );
+                let snap1 = *POLISH_SNAPSHOT.0.get();
+                assert_eq!(snap1.compile_mesh_load, 3);
+                assert_eq!(snap1.compile_draw_miss, 2);
+                assert_ne!(snap1.flags & POLISH_SNAPSHOT_FLAG_CURTAIN_DROPPED, 0);
+
+                // Residency configure + touch/flush + complete + cancel
+                assert_eq!(polish_residency_configure(100, 1, 1), 100);
+                let emitted = polish_residency_touch_and_plan(
+                    77,
+                    4096,
+                    gerry_abi::POLISH_RESIDENCY_FLAG_GLB_MESH,
+                    1,
+                    0x0002_0000,
+                    1,
+                );
+                assert_eq!(emitted, 1);
+                let ring = *POLISH_CMD_RING.0.get();
+                assert_eq!(ring.header.count, 1);
+                assert_eq!(ring.cmds[0].asset_id, 77);
+                assert_eq!(ring.cmds[0].op, gerry_abi::POLISH_RESIDENCY_OP_LOAD);
+                assert_eq!(ring.cmds[0].target_tier, 1);
+                let snap2 = *POLISH_SNAPSHOT.0.get();
+                assert_eq!(snap2.pending_cmd_count, 1);
+                assert_eq!(snap2.residency_in_flight, 1);
+
+                assert_eq!(polish_residency_complete(77, 4096, 1, 0, 1), 1);
+                let snap3 = *POLISH_SNAPSHOT.0.get();
+                assert_eq!(snap3.vram_used_kib, 4);
+                assert_eq!(snap3.residency_in_flight, 0);
+
+                // Touch second asset, flush, cancel (`ok = 0`)
+                assert_eq!(polish_residency_touch_and_plan(88, 2048, 0, 0, 100, 1), 1);
+                assert_eq!(polish_residency_complete(88, 0, 0, 0, 0), 1);
+                assert_eq!((*POLISH_SNAPSHOT.0.get()).residency_in_flight, 0);
+
+                // 4. Lazy initialization via GAME_OP_POLISH_* command when flag initially 0
+                cfg.flags = gerry_abi::WORLD_FLAG_BUILTIN_PLAYER;
+                sim_init_configured();
+                let buf = &mut *sim_cmd_ptr();
+                buf.header.magic = gerry_abi::GAME_CMD_MAGIC;
+                buf.header.abi_version = GERRY_ABI_VERSION;
+                buf.header.capacity = gerry_abi::GAME_CMD_CAPACITY as u32;
+                buf.slots[0] = gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_POLISH_SET_GOVERNOR_CFG,
+                    flags: 0,
+                    aux16: 0,
+                    target: 0,
+                    payload: gerry_abi::GameCommandPayload {
+                        polish_gov: gerry_abi::PolishGovernorCfgPayload {
+                            mode: gerry_abi::POLISH_GOVERNOR_MODE_AUTO_ALL,
+                            flags: 0,
+                            render_scale_min_q8: 0,
+                            target_frame_us: 16_667,
+                            downgrade_frames: 10,
+                            upgrade_frames: 20,
+                            cooldown_frames: 5,
+                            lod_bias_min_q8: 0,
+                            lod_bias_max_q8: 0,
+                            vfx_budget_min_q8: 0,
+                            vram_budget_kib: 65_536,
+                        },
+                    },
+                };
+                buf.header.count = 1;
+                let _ = sim_step_ticks(1);
+                let ft_lazy = core::slice::from_raw_parts(
+                    sim_feature_table_ptr(),
+                    sim_feature_table_len() as usize,
+                );
+                assert!(ft_lazy.iter().any(|e| e.feature_id == FEATURE_POLISH));
+                assert_eq!((*POLISH_SNAPSHOT.0.get()).vram_budget_kib, 65_536);
+            }
+        }
+
+        #[test]
+        fn polish_deterministic_state_hash_invariance_under_varying_frame_timings() {
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap();
+            let run_with_frame_time = |frame_us: u32, gpu_us: u32| -> (u32, u32, u16) {
+                unsafe {
+                    sim_scene_clear();
+                    let cfg = &mut *sim_config_ptr();
+                    *cfg = WorldConfig::zeroed();
+                    cfg.abi_version = GERRY_ABI_VERSION;
+                    cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
+                    cfg.flags =
+                        gerry_abi::WORLD_FLAG_BUILTIN_PLAYER | gerry_abi::WORLD_FLAG_POLISH_ENABLED;
+                    cfg.body_capacity = 16;
+                    cfg.dynamic_shape_count = 1;
+                    cfg.cohort_count = 1;
+                    cfg.seed = 777;
+                    cfg.gravity = [0.0, -9.81, 0.0];
+                    cfg.camera_quat = [0.0, 0.0, 0.0, 1.0];
+                    let tables = &mut *sim_build_tables_ptr();
+                    *tables = WorldBuildTables::zeroed();
+                    tables.shapes[0] = gerry_abi::DynamicShapeSpec {
+                        kind: gerry_abi::DYNAMIC_SHAPE_SPHERE,
+                        phys_material: 0,
+                        cohort_bucket: 0,
+                        flags: 0,
+                        half_extents: [0.5, 0.5, 0.5],
+                        density: 1.0,
+                        friction: 0.5,
+                        restitution: 0.4,
+                        collision_groups_u32: 0,
+                    };
+                    sim_init_configured();
+
+                    let cmd_buf = &mut *sim_cmd_ptr();
+                    cmd_buf.header.magic = gerry_abi::GAME_CMD_MAGIC;
+                    cmd_buf.header.abi_version = GERRY_ABI_VERSION;
+                    cmd_buf.header.capacity = gerry_abi::GAME_CMD_CAPACITY as u32;
+                    cmd_buf.slots[0] = gerry_abi::GameCommand {
+                        opcode: gerry_abi::GAME_OP_POLISH_SET_GOVERNOR_CFG,
+                        flags: 0,
+                        aux16: 0,
+                        target: 0,
+                        payload: gerry_abi::GameCommandPayload {
+                            polish_gov: gerry_abi::PolishGovernorCfgPayload {
+                                mode: gerry_abi::POLISH_GOVERNOR_MODE_AUTO_ALL,
+                                flags: 0,
+                                render_scale_min_q8: 171,
+                                target_frame_us: 16_667,
+                                downgrade_frames: 5,
+                                upgrade_frames: 30,
+                                cooldown_frames: 2,
+                                lod_bias_min_q8: 192,
+                                lod_bias_max_q8: 384,
+                                vfx_budget_min_q8: 64,
+                                vram_budget_kib: 0,
+                            },
+                        },
+                    };
+                    let e = sim_entity_alloc();
+                    cmd_buf.slots[1] = gerry_abi::GameCommand {
+                        opcode: gerry_abi::GAME_OP_SPAWN_BODY,
+                        flags: 0,
+                        aux16: 0,
+                        target: e,
+                        payload: gerry_abi::GameCommandPayload {
+                            spawn: gerry_abi::SpawnPayload {
+                                pos: [0.0, 4.0, -5.0],
+                                scale: 1.0,
+                                tags: 1,
+                                cohort_bucket: 0,
+                                phys_material: 0,
+                                spawn_flags: gerry_abi::SPAWN_FLAG_RENDERABLE,
+                            },
+                        },
+                    };
+                    cmd_buf.header.count = 2;
+
+                    for _ in 0..30 {
+                        let _ = polish_record_frame_timing(frame_us, 1_000, gpu_us);
+                        let _ = sim_step_frame(1.0 / 60.0);
+                    }
+                    (
+                        sim_state_hash_lo(),
+                        sim_state_hash_hi(),
+                        (*POLISH_SNAPSHOT.0.get()).render_scale_q8,
+                    )
+                }
+            };
+
+            let (lo_fast, hi_fast, scale_fast) = run_with_frame_time(8_000, 6_000);
+            let (lo_slow, hi_slow, scale_slow) = run_with_frame_time(45_000, 40_000);
+            assert_eq!((lo_fast, hi_fast), (lo_slow, hi_slow));
+            assert_eq!(scale_fast, 256);
+            if cfg!(feature = "deterministic") {
+                assert_eq!(scale_slow, 256);
+            } else {
+                assert!(
+                    scale_slow < 256,
+                    "Expected governor to scale down on slow GPU"
+                );
+            }
+        }
+
+        #[test]
+        fn polish_sse_lod_buckets_hysteresis_subpixel_cull_lock_cull_and_pose_epoch() {
+            let _guard = C_ABI_TEST_LOCK.lock().unwrap();
+            unsafe {
+                sim_scene_clear();
+                let cfg = &mut *sim_config_ptr();
+                *cfg = WorldConfig::zeroed();
+                cfg.abi_version = GERRY_ABI_VERSION;
+                cfg.mode = gerry_abi::GAME_WORLD_MODE_EMPTY;
+                cfg.flags = gerry_abi::WORLD_FLAG_POLISH_ENABLED;
+                cfg.body_capacity = 32;
+                cfg.dynamic_shape_count = 1;
+                cfg.cohort_count = 4;
+                cfg.seed = 333;
+                cfg.camera_pos = [0.0, 2.0, 0.0];
+                cfg.camera_quat = [0.0, 0.0, 0.0, 1.0];
+                let tables = &mut *sim_build_tables_ptr();
+                *tables = WorldBuildTables::zeroed();
+                tables.shapes[0] = gerry_abi::DynamicShapeSpec {
+                    kind: gerry_abi::DYNAMIC_SHAPE_SPHERE,
+                    phys_material: 0,
+                    cohort_bucket: 0,
+                    flags: 0,
+                    half_extents: [0.5, 0.5, 0.5],
+                    density: 1.0,
+                    friction: 0.5,
+                    restitution: 0.0,
+                    collision_groups_u32: 0,
+                };
+                for b in 0..4u32 {
+                    tables.cohorts[b as usize] = gerry_abi::CohortArchetype {
+                        mesh_id: 100 + b,
+                        material_id: 10 + b,
+                        flags: 0,
+                        _reserved: 0,
+                    };
+                }
+                sim_init_configured();
+
+                let push_cmd = |cmd: gerry_abi::GameCommand| {
+                    let buf = &mut *sim_cmd_ptr();
+                    if buf.header.magic != gerry_abi::GAME_CMD_MAGIC {
+                        buf.header.magic = gerry_abi::GAME_CMD_MAGIC;
+                        buf.header.abi_version = GERRY_ABI_VERSION;
+                        buf.header.capacity = gerry_abi::GAME_CMD_CAPACITY as u32;
+                        buf.header.count = 0;
+                    }
+                    let idx = buf.header.count as usize;
+                    buf.slots[idx] = cmd;
+                    buf.header.count = (idx + 1) as u32;
+                };
+
+                // Configure projection (`eff_height=1000, tan_half_fov=0.5 => px_per_m=1000`) & bucket specs:
+                // Bucket 2: errors [0, 0.05, 0.15] => LOD0 < 50m, LOD1 [50..150m), LOD2 >= 150m
+                // Bucket 3: tiny radius 0.2m + subpixel_min_px=1.5 => culled at 300m (`2*r_px ~= 1.33 < 1.5`)
+                push_cmd(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_POLISH_SET_CULL_POLICY,
+                    flags: 0,
+                    aux16: 0,
+                    target: 0,
+                    payload: gerry_abi::GameCommandPayload {
+                        polish_cull: gerry_abi::PolishCullPolicyPayload {
+                            viewport_height_px: 1000.0,
+                            tan_half_fov_y: 0.5,
+                            subpixel_min_px: 1.5,
+                            hysteresis_ratio: 0.20,
+                            policy_flags: gerry_abi::POLISH_CULL_POLICY_FLAG_SUBPIXEL
+                                | gerry_abi::POLISH_CULL_POLICY_FLAG_PER_ENTITY_LOD
+                                | gerry_abi::POLISH_CULL_POLICY_FLAG_FORCE_EVAL,
+                            min_dwell_frames: 16,
+                        },
+                    },
+                });
+                push_cmd(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_POLISH_SET_BUCKET_LOD_SPEC,
+                    flags: 0,
+                    aux16: 2000,
+                    target: 2,
+                    payload: gerry_abi::GameCommandPayload {
+                        polish_lod: gerry_abi::PolishBucketLodSpec {
+                            bound_radius: 1.0,
+                            simplify_scale: 1.0,
+                            lod1_error: 0.05,
+                            lod2_error: 0.15,
+                            subpixel_min_px: 1.5,
+                            max_distance: 0.0,
+                        },
+                    },
+                });
+                push_cmd(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_POLISH_SET_BUCKET_LOD_SPEC,
+                    flags: 0,
+                    aux16: 2000,
+                    target: 3,
+                    payload: gerry_abi::GameCommandPayload {
+                        polish_lod: gerry_abi::PolishBucketLodSpec {
+                            bound_radius: 0.2,
+                            simplify_scale: 1.0,
+                            lod1_error: 0.05,
+                            lod2_error: 0.15,
+                            subpixel_min_px: 1.5,
+                            max_distance: 0.0,
+                        },
+                    },
+                });
+
+                let e_near = sim_entity_alloc(); // bucket 2 @ z=-20 -> LOD 0
+                let e_mid = sim_entity_alloc(); // bucket 2 @ z=-80 -> LOD 1
+                let e_b3_near = sim_entity_alloc(); // bucket 3 @ z=-10 -> LOD 0 (non-colliding with bucket 2!)
+                let e_tiny = sim_entity_alloc(); // bucket 3 @ z=-290 -> sub-pixel culled!
+                for (e, b, x, z) in [
+                    (e_near, 2u8, 0.0f32, -20.0f32),
+                    (e_mid, 2u8, 5.0f32, -80.0f32),
+                    (e_b3_near, 3u8, -5.0f32, -10.0f32),
+                    (e_tiny, 3u8, 10.0f32, -290.0f32),
+                ] {
+                    push_cmd(gerry_abi::GameCommand {
+                        opcode: gerry_abi::GAME_OP_SPAWN_BODY,
+                        flags: 0,
+                        aux16: 0,
+                        target: e,
+                        payload: gerry_abi::GameCommandPayload {
+                            spawn: gerry_abi::SpawnPayload {
+                                pos: [x, 2.0, z],
+                                scale: 1.0,
+                                tags: 1,
+                                cohort_bucket: b,
+                                phys_material: 0,
+                                spawn_flags: gerry_abi::SPAWN_FLAG_RENDERABLE
+                                    | gerry_abi::SPAWN_FLAG_SLEEPING,
+                            },
+                        },
+                    });
+                }
+                let _ = sim_step_frame(1.0 / 60.0);
+
+                // e_tiny must be sub-pixel culled -> 3 visible instances across 3 non-colliding buckets!
+                assert_eq!(sim_visible_instance_count(), 3);
+                assert_eq!(sim_active_bucket_count(), 3);
+                let snap = *POLISH_SNAPSHOT.0.get();
+                assert_eq!(snap.subpixel_culled_count, 1);
+                let bkts = *RENDER_BUCKETS.0.get();
+                assert_eq!((bkts[0].mesh_id, snap.bucket_lod_tier[0]), (102, 0));
+                assert_eq!((bkts[1].mesh_id, snap.bucket_lod_tier[1]), (102, 1));
+                assert_eq!((bkts[2].mesh_id, snap.bucket_lod_tier[2]), (103, 0));
+                assert_eq!(snap.bucket_lod_tier[3], 255);
+
+                // Oscillate camera +/-0.1m around LOD0/1 boundary (`d = 50m -> dist_cam = 51m`)
+                // across 300 frames: <= 1 transition and pose_epoch MUST NOT increment!
+                let slot_near = (*WORLD_SIM.0.get())
+                    .as_ref()
+                    .unwrap()
+                    .entities
+                    .as_ref()
+                    .unwrap()
+                    .index_of_live(e_near)
+                    .unwrap() as usize;
+                let epoch_before = (*AOSOA_WORLD.0.get()).pose_epoch[slot_near];
+
+                let mut near_transitions = 0u32;
+                let mut prev_near_tier = snap.bucket_lod_tier[0];
+                for f in 0..300u32 {
+                    let osc = if (f & 1) == 0 { 0.1f32 } else { -0.1f32 };
+                    push_cmd(gerry_abi::GameCommand {
+                        opcode: gerry_abi::GAME_OP_SET_CAMERA_POSE,
+                        flags: 0,
+                        aux16: 0,
+                        target: 0,
+                        payload: gerry_abi::GameCommandPayload {
+                            pose: gerry_abi::PoseQuatPayload {
+                                pos: [0.0, 2.0, 31.0 + osc],
+                                quat_snorm16: [0, 0, 0, i16::MAX],
+                                _reserved: 0,
+                            },
+                        },
+                    });
+                    let _ = sim_step_frame(1.0 / 60.0);
+                    let cur_tier = (*WORLD_SIM.0.get())
+                        .as_ref()
+                        .unwrap()
+                        .polish
+                        .as_ref()
+                        .unwrap()
+                        .lod_state
+                        .get_tier(slot_near);
+                    if cur_tier != prev_near_tier && cur_tier != gerry_polish::LOD_TIER_CULLED {
+                        near_transitions += 1;
+                        prev_near_tier = cur_tier;
+                    }
+                }
+                assert!(
+                    near_transitions <= 1,
+                    "Expected <= 1 LOD transition over 300 frames of +/-0.1m oscillation, got {near_transitions}"
+                );
+                assert_eq!(
+                    (*AOSOA_WORLD.0.get()).pose_epoch[slot_near],
+                    epoch_before,
+                    "LOD transitions MUST NEVER bump pose_epoch (preserves TAA history)"
+                );
+
+                // Verify GAME_OP_POLISH_LOCK_CULL keeps frustum frozen while live camera moves away
+                push_cmd(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_SET_CAMERA_POSE,
+                    flags: 0,
+                    aux16: 0,
+                    target: 0,
+                    payload: gerry_abi::GameCommandPayload {
+                        pose: gerry_abi::PoseQuatPayload {
+                            pos: [0.0, 2.0, 0.0],
+                            quat_snorm16: [0, 0, 0, i16::MAX],
+                            _reserved: 0,
+                        },
+                    },
+                });
+                let _ = sim_step_frame(1.0 / 60.0);
+                assert_eq!(sim_visible_instance_count(), 3);
+
+                push_cmd(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_POLISH_LOCK_CULL,
+                    flags: 0,
+                    aux16: 0,
+                    target: 1,
+                    payload: gerry_abi::GameCommandPayload { raw_words: [0; 6] },
+                });
+                push_cmd(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_SET_CAMERA_POSE,
+                    flags: 0,
+                    aux16: 0,
+                    target: 0,
+                    payload: gerry_abi::GameCommandPayload {
+                        pose: gerry_abi::PoseQuatPayload {
+                            pos: [0.0, 2.0, -500.0],
+                            quat_snorm16: [0, 0, 0, i16::MAX],
+                            _reserved: 0,
+                        },
+                    },
+                });
+                let _ = sim_step_frame(1.0 / 60.0);
+                assert_eq!(
+                    sim_visible_instance_count(),
+                    3,
+                    "Locked cull frustum must keep original 3 instances visible even as live camera moves to z=-500"
+                );
+                let hdr = *sim_render_header_ptr();
+                assert!((hdr.camera_origin_and_far[2] - (-500.0)).abs() < 1.0e-3);
+
+                // Unlocking cull immediately applies the live camera at z=-500 (culling all entities at z=-10..-290 behind camera)
+                push_cmd(gerry_abi::GameCommand {
+                    opcode: gerry_abi::GAME_OP_POLISH_LOCK_CULL,
+                    flags: 0,
+                    aux16: 0,
+                    target: 0,
+                    payload: gerry_abi::GameCommandPayload { raw_words: [0; 6] },
+                });
+                let _ = sim_step_frame(1.0 / 60.0);
+                assert_eq!(sim_visible_instance_count(), 0);
             }
         }
     }

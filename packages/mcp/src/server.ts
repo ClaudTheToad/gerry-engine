@@ -13,7 +13,7 @@ export function createMcpServerForContext(ctx: GerryMcpContext): McpServer {
   const server = new McpServer(
     {
       name: 'gerry-engine',
-      version: '0.6.2',
+      version: '0.6.5',
     },
     {
       capabilities: {

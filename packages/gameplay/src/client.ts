@@ -5,7 +5,7 @@ import {
   parseEngineUrlFlags,
 } from '@gerry-engine/runtime/bootstrap';
 import { createDiagnosticState, emitDiagnostic } from './diagnostics';
-import { resolveManifestTables } from './manifest';
+import { mergePolishConfigs, resolveManifestTables } from './manifest';
 import type {
   ActionSpec,
   CreateGameOptions,
@@ -69,6 +69,9 @@ export async function createGame<M extends GameManifest>(
           : manifestQuality) ??
     urlFlags.aiQuality;
   const resolvedSeed = opts.seed ?? urlFlags.seed ?? initManifest?.world?.seed;
+  const mergedPolish = mergePolishConfigs(initManifest, opts.polish, opts.lockCull);
+  const resolvedLockCull =
+    opts.lockCull ?? opts.polish?.lockCull ?? initManifest?.polish?.lockCull;
 
   let receivedWorkerMeta:
     | Parameters<NonNullable<BootstrapEngineOptions['onManifestMeta']>>[0]
@@ -94,6 +97,10 @@ export async function createGame<M extends GameManifest>(
     skipDefaultStaticArchitectureMesh: opts.skipDefaultStaticArchitectureMesh,
     enableIndirectCulling: opts.enableIndirectCulling,
     indirectCullingMinInstances: opts.indirectCullingMinInstances,
+    ...(mergedPolish !== undefined ? { polish: mergedPolish } : {}),
+    ...(resolvedLockCull !== undefined ? { lockCull: resolvedLockCull } : {}),
+    ...(opts.loadingScreen !== undefined ? { loadingScreen: opts.loadingScreen } : {}),
+    ...(opts.onBootProgress !== undefined ? { onBootProgress: opts.onBootProgress } : {}),
     workerFactory: opts.worker,
     gameHostFactory: async () => {
       const [{ createGameplayHost }, def] = await Promise.all([
@@ -234,6 +241,7 @@ export async function createGame<M extends GameManifest>(
       return handle.callGameRpc(name, args[0], callOpts?.timeoutMs) as Promise<any>;
     },
     readUiState: (out) => handle.game.readUiState(out),
+    getMetrics: () => handle.probe.metrics,
     requestMetrics: (timeoutMs) => handle.requestMetrics(timeoutMs),
     requestNavSnapshot: (timeoutMs) => handle.requestNavSnapshot(timeoutMs),
     requestAiSnapshot: (timeoutMs) => handle.requestAiSnapshot(timeoutMs),
@@ -244,6 +252,8 @@ export async function createGame<M extends GameManifest>(
     setDebugDraw: (enabled, categoryMask) => handle.setDebugDraw(enabled, categoryMask),
     setPaused: (paused) => handle.setPaused(paused),
     setAutoLockOnCanvasClick: (enabled) => handle.setAutoLockOnCanvasClick(enabled),
+    setLockCull: (locked) => handle.setLockCull(locked),
+    getLockCull: () => handle.getLockCull(),
     setGtaoEnabled: (enabled) => handle.setGtaoEnabled(enabled),
     setLook: (patch) => handle.setLook(patch),
     applyLookPreset: (preset) => handle.applyLookPreset(preset),

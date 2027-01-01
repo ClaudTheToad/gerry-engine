@@ -41,6 +41,9 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       replay: null,
       e2e: false,
       inspector: false,
+      lockCull: false,
+      polish: true,
+      governor: 'auto-mobile-only',
     });
 
     expect(
@@ -67,7 +70,28 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       replay: 'run1',
       e2e: true,
       inspector: false,
+      lockCull: false,
+      polish: true,
+      governor: 'auto-mobile-only',
     });
+
+    expect(
+      parseEngineUrlFlags('?lockCull=1&polish=0&governor=off'),
+    ).toMatchObject({
+      lockCull: true,
+      polish: false,
+      governor: 'off',
+    });
+
+    expect(
+      parseEngineUrlFlags('?lockCull=true&polish=off&governor=all'),
+    ).toMatchObject({
+      lockCull: true,
+      polish: false,
+      governor: 'auto-all',
+    });
+
+    expect(parseEngineUrlFlags('?governor=mobile').governor).toBe('auto-mobile-only');
 
     const mobileFlags = parseEngineUrlFlags('?preset=mobile&debug=ai&debugMask=17');
     expect(mobileFlags.quality).toBe('mobile-balanced');

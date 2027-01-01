@@ -63,6 +63,7 @@ export type {
   AiQualityTierName,
   AssetStreamingProbeRequest,
   AssetStreamingProbeResult,
+  BootProgressInfo,
   EngineAiBridgeApi,
   EngineAiBudgetSnapshot,
   EngineAiFlightRecord,
@@ -99,6 +100,12 @@ export type {
   InspectStaticColliderRecord,
   InspectStaticCollidersResult,
   InspectorInputInjection,
+  LoadingScreenOptions,
+  PolishBootPhaseName,
+  PolishBoundClassification,
+  PolishConfig,
+  PolishGovernorConfig,
+  PolishGovernorModeName,
   SimFeatureEntry,
   SimWasmExports,
   StepTicksResult,
@@ -119,6 +126,7 @@ export {
 export { EngineRuntimeCore } from './runtime-core';
 
 export {
+  hasPolishWasmExports,
   instantiateSimWasm,
   loadSimWasmModule,
   type LoadSimWasmOptions,
@@ -146,6 +154,7 @@ export {
   resolveWasmBaseUrl,
   type EngineDifficultyPreset,
   type EngineFlagsAiQualityTier,
+  type EngineFlagsPolishGovernorMode,
   type EngineFlagsQualityPreset,
   type EngineRunMode,
   type ParsedEngineUrlFlags,

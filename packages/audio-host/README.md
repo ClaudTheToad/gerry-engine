@@ -1,6 +1,6 @@
 # `@gerry-engine/audio-host`
 
-Low-level browser & worker WebAudio/Wasm host for the `#![no_std]` `gerry-audio-dsp` 3D psychoacoustic synthesizer & mixer (`v0.6.2`).
+Low-level browser & worker WebAudio/Wasm host for the `#![no_std]` `gerry-audio-dsp` 3D psychoacoustic synthesizer & mixer (`v0.6.5`).
 
 ## Exports
 

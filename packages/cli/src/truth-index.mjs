@@ -498,6 +498,7 @@ function checkWasmLockParity(rootDir, wasmInfo) {
       ok: Boolean(wasmInfo.hash) || lock.files.length > 0,
       engine: lock.engine,
       abiVersion: lock.abiVersion,
+      dspAbiVersion: lock.dspAbiVersion,
       fileCount: lock.files.length,
       wasmPresent: Boolean(wasmInfo.hash),
     };

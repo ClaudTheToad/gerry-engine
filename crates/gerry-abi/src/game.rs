@@ -3,6 +3,7 @@
 //! Shared across TypeScript `@gerry-engine/gameplay` / `@gerry-engine/runtime` and
 //! `gerry-sim.wasm` linear memory (`.bss`-resident buffers, zero steady-state allocations).
 
+use crate::polish::{PolishBucketLodSpec, PolishCullPolicyPayload, PolishGovernorCfgPayload};
 use bytemuck::{Pod, Zeroable};
 
 /// Magic identifier `"GCMD"` little-endian (`0x444D_4347`) for `GameCommandBufferHeader`.
@@ -42,6 +43,8 @@ pub const WORLD_FLAG_NAV_ENABLED: u32 = 1 << 5;
 pub const WORLD_FLAG_AI_ENABLED: u32 = 1 << 6;
 /// Enables the on-demand parent-child transform hierarchy (`TransformHierarchy`, `FEATURE_HIERARCHY`).
 pub const WORLD_FLAG_HIERARCHY_ENABLED: u32 = 1 << 7;
+/// Enables the on-demand `gerry-polish` optimization subsystem (`PolishWorld`, `FEATURE_POLISH`).
+pub const WORLD_FLAG_POLISH_ENABLED: u32 = 1 << 8;
 
 // `WorldConfig::_reserved` word indices carrying deterministic AI/nav work-unit budget overrides
 // (`0` = use the quality-tier preset value). Byte offset = `96 + 4 * index`.
@@ -164,7 +167,7 @@ pub const fn pack_cohort_ai_word(
         | (((lod as u32) << COHORT_AI_LOD_SHIFT) & COHORT_AI_LOD_MASK)
 }
 
-// `GameCommand::opcode` domain ranges (`0..223`).
+// `GameCommand::opcode` domain ranges (`0..=239`).
 pub const GAME_OP_RANGE_API_MIN: u8 = 0;
 pub const GAME_OP_RANGE_API_MAX: u8 = 63;
 pub const GAME_OP_RANGE_SLICE_MIN: u8 = 64;
@@ -178,6 +181,9 @@ pub const GAME_OP_RANGE_AI_MIN: u8 = 136;
 pub const GAME_OP_RANGE_AI_MAX: u8 = 159;
 pub const GAME_OP_RANGE_SCENE_MIN: u8 = 192;
 pub const GAME_OP_RANGE_SCENE_MAX: u8 = 223;
+/// Additive `gerry-polish` command domain block (`224..=239`).
+pub const GAME_OP_RANGE_POLISH_MIN: u8 = 224;
+pub const GAME_OP_RANGE_POLISH_MAX: u8 = 239;
 
 // API command opcodes (`0..=63`).
 pub const GAME_OP_NOP: u8 = 0;
@@ -260,6 +266,22 @@ const _: () = assert!(GAME_OP_NAV_SET_TILED_GOAL <= GAME_OP_RANGE_API_MAX);
 
 // Scene command opcodes (`192..=223`).
 pub const GAME_OP_SCENE_GROUP_SET: u8 = 192;
+
+// `gerry-polish` command opcodes (`224..=239`).
+/// Sets per-bucket SSE LOD and sub-pixel culling parameters (`target` = base bucket `0..=255`,
+/// `aux16` = optional hysteresis bps, payload = `GameCommandPayload::polish_lod`).
+pub const GAME_OP_POLISH_SET_BUCKET_LOD_SPEC: u8 = 224;
+/// Configures adaptive quality governor and residency budget (`GameCommandPayload::polish_gov`).
+pub const GAME_OP_POLISH_SET_GOVERNOR_CFG: u8 = 225;
+/// Configures viewport projection and global LOD/cull policy (`GameCommandPayload::polish_cull`).
+pub const GAME_OP_POLISH_SET_CULL_POLICY: u8 = 226;
+/// Locks or unlocks the culling camera (`aux16 != 0` locks; `flags` bit 0 uses `pose` payload).
+pub const GAME_OP_POLISH_LOCK_CULL: u8 = 227;
+
+const _: () = assert!(GAME_OP_RANGE_POLISH_MIN > GAME_OP_RANGE_SCENE_MAX);
+const _: () = assert!(GAME_OP_RANGE_POLISH_MIN <= GAME_OP_RANGE_POLISH_MAX);
+const _: () = assert!(GAME_OP_POLISH_SET_BUCKET_LOD_SPEC >= GAME_OP_RANGE_POLISH_MIN);
+const _: () = assert!(GAME_OP_POLISH_LOCK_CULL <= GAME_OP_RANGE_POLISH_MAX);
 
 // `GameEvent::kind` domain ranges (`1..159`).
 pub const GAME_EVENT_RANGE_API_MIN: u8 = 1;
@@ -460,6 +482,9 @@ pub union GameCommandPayload {
     pub nav: NavPayload,
     pub ai: AiPayload,
     pub joint: JointPayload,
+    pub polish_lod: PolishBucketLodSpec,
+    pub polish_gov: PolishGovernorCfgPayload,
+    pub polish_cull: PolishCullPolicyPayload,
     pub raw_words: [u32; 6],
 }
 
@@ -475,6 +500,9 @@ const _: () = {
     assert_pod::<NavPayload>();
     assert_pod::<AiPayload>();
     assert_pod::<JointPayload>();
+    assert_pod::<PolishBucketLodSpec>();
+    assert_pod::<PolishGovernorCfgPayload>();
+    assert_pod::<PolishCullPolicyPayload>();
     assert_pod::<[u32; 6]>();
 };
 
@@ -487,7 +515,7 @@ unsafe impl Pod for GameCommandPayload {}
 #[repr(C, align(32))]
 #[derive(Copy, Clone)]
 pub struct GameCommand {
-    /// Offset `0..1`: Raw `GAME_OP_*` discriminant (`0..=223`).
+    /// Offset `0..1`: Raw `GAME_OP_*` discriminant (`0..=239`).
     pub opcode: u8,
     /// Offset `1..2`: Bits `0..1` tick_offset; bits `2..7` opcode-specific flags.
     pub flags: u8,

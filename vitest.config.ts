@@ -6,6 +6,7 @@ export default defineConfig({
     alias: {
       '@gerry-engine/abi': resolve(import.meta.dirname, 'packages/abi/src/index.ts'),
       '@gerry-engine/platform-input': resolve(import.meta.dirname, 'packages/platform-input/src/index.ts'),
+      '@gerry-engine/ui-layer/loading-curtain': resolve(import.meta.dirname, 'packages/ui-layer/src/loading-curtain.ts'),
       '@gerry-engine/ui-layer': resolve(import.meta.dirname, 'packages/ui-layer/src/index.ts'),
       '@gerry-engine/renderer-webgpu/look': resolve(import.meta.dirname, 'packages/renderer-webgpu/src/look.ts'),
       '@gerry-engine/renderer-webgpu': resolve(import.meta.dirname, 'packages/renderer-webgpu/src/index.ts'),

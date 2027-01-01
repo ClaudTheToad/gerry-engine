@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/gerry-abi",
+    "crates/gerry-polish",
     "crates/gerry-sim",
     "crates/gerry-audio-dsp",
     "crates/gerry-engine",
@@ -9,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.2"
+version = "0.6.5"
 edition = "2021"
 license = "MIT"
 rust-version = "1.90"
@@ -20,9 +21,10 @@ keywords = ["gerry-engine", "game-engine", "webgpu", "wasm", "mobile-games"]
 categories = ["game-engines", "wasm"]
 
 [workspace.dependencies]
-gerry-abi = { version = "0.6.2", path = "crates/gerry-abi" }
-gerry-sim = { version = "0.6.2", path = "crates/gerry-sim", default-features = false }
-gerry-audio-dsp = { version = "0.6.2", path = "crates/gerry-audio-dsp", default-features = false }
+gerry-abi = { version = "0.6.5", path = "crates/gerry-abi" }
+gerry-polish = { version = "0.6.5", path = "crates/gerry-polish", default-features = false }
+gerry-sim = { version = "0.6.5", path = "crates/gerry-sim", default-features = false }
+gerry-audio-dsp = { version = "0.6.5", path = "crates/gerry-audio-dsp", default-features = false }
 rapier3d = { version = "0.36.1", default-features = false, features = ["dim3", "f32", "std"] }
 parry3d = { version = "0.31.1", default-features = false, features = ["required-features", "std"] }
 rapier2d = { version = "0.36.1", default-features = false, features = ["dim2", "f32", "std"] }

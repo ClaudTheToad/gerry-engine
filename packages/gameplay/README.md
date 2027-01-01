@@ -1,6 +1,6 @@
 # `@gerry-engine/gameplay`
 
-High-level zero-GC TypeScript gameplay authoring SDK for Gerry Engine `v0.6.2` (`defineGame`, `defineBehavior`, `shapes`, `cmd`, `createGame`, `hostGameWorker`).
+High-level zero-GC TypeScript gameplay authoring SDK for Gerry Engine `v0.6.5` (`defineGame`, `defineBehavior`, `shapes`, `cmd`, `createGame`, `hostGameWorker`).
 
 ## Entrypoints
 

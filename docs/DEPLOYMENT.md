@@ -1,8 +1,8 @@
 # Gerry Engine Static Deployment & Live Inspector Guide
 
-Gerry Engine (`v0.6.2`) runs identically across static hosts with and without cross-origin isolation headers by automatically selecting **Mode A** or **Mode B** at boot.
+Gerry Engine (`v0.6.5`) runs identically across static hosts with and without cross-origin isolation headers by automatically selecting **Mode A** or **Mode B** at boot.
 
-> **Local Showcase & Web Homepage:** Run `pnpm dev` (or build `apps/sandbox`) to launch the refreshed **Gerry Engine v0.6.2** showcase (*The Foundry Breach* 3D + *Sector 2D*), featuring the updated launch curtain, 4-tab Live Inspector (`Render & Bundle`, `AI & Nav`, `Audio & Hash`, `Look-Dev`), and strict-CSP zero-reflow HUD.
+> **Local Showcase & Web Homepage:** Run `pnpm dev` (or build `apps/sandbox`) to launch the refreshed **Gerry Engine v0.6.5** showcase (*The Foundry Breach* 3D + *Sector 2D*), featuring the updated launch curtain, 4-tab Live Inspector (`Render & Bundle`, `AI & Nav`, `Audio & Hash`, `Look-Dev`), and strict-CSP zero-reflow HUD.
 
 ## Mode B (Standard Static Hosts & WebViews) vs Mode A (Cloudflare Pages)
 

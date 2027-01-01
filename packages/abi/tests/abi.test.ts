@@ -192,6 +192,9 @@ import {
   RENDER_ANIM_RECORD_FLOATS,
   RENDER_BUCKET_BYTE_OFFSETS,
   RENDER_BUCKET_DESCRIPTOR_BYTES,
+  RENDER_ENTITY_META_EPOCH_SHIFT,
+  RENDER_ENTITY_META_INDEX_MASK,
+  RENDER_ENTITY_META_MAX_ENTRIES,
   RENDER_FRAME_HEADER_BYTES,
   RENDER_FRAME_MAGIC,
   RENDER_HEADER_BYTE_OFFSETS,
@@ -206,6 +209,7 @@ import {
   RENDER_INSTANCE_BYTE_OFFSETS,
   RENDER_INSTANCE_RECORD_BYTES,
   RENDER_MAX_INSTANCES,
+  RENDER_META_ABI_VERSION,
   RENDER_WEBGL2_TEX_HEIGHT,
   RENDER_WEBGL2_TEX_WIDTH,
   SCENE_INFO_ALIGN,
@@ -256,7 +260,35 @@ import {
   WORLD_FLAG_BUILTIN_PLAYER,
   WORLD_FLAG_BUILTIN_SLICE,
   WORLD_FLAG_NAV_ENABLED,
+  WORLD_FLAG_POLISH_ENABLED,
   WORLD_FLAG_STRESS_DEMO,
+  POLISH_ABI_VERSION,
+  POLISH_BUCKET_LOD_SPEC_BYTES,
+  POLISH_CMD_RING_BUFFER_ALIGN,
+  POLISH_CMD_RING_BUFFER_BYTE_OFFSETS,
+  POLISH_CMD_RING_BUFFER_BYTES,
+  POLISH_CMD_RING_HEADER_BYTES,
+  POLISH_CMD_RING_MAGIC,
+  POLISH_CULL_POLICY_PAYLOAD_BYTES,
+  POLISH_GOVERNOR_CFG_PAYLOAD_BYTES,
+  POLISH_MAGIC,
+  POLISH_MAX_BUCKET_SPECS,
+  POLISH_MAX_RESIDENCY_CMDS,
+  POLISH_MAX_TELEMETRY_FRAMES,
+  POLISH_Q8_ONE,
+  POLISH_RESIDENCY_CMD_ALIGN,
+  POLISH_RESIDENCY_CMD_BYTE_OFFSETS,
+  POLISH_RESIDENCY_CMD_BYTES,
+  POLISH_SNAPSHOT_ALIGN,
+  POLISH_SNAPSHOT_BYTE_OFFSETS,
+  POLISH_SNAPSHOT_BYTES,
+  PolishBootPhase,
+  PolishBoundKind,
+  PolishCompileStage,
+  PolishGovernorMode,
+  PolishResidencyOp,
+  GAME_OP_RANGE_POLISH_MAX,
+  GAME_OP_RANGE_POLISH_MIN,
   createInputBufferViews,
   decodeQ24_8,
   decodeSnorm16,
@@ -690,6 +722,46 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     const hdrU32 = new Uint32Array(simExports.memory.buffer, hdrOffset, 16);
     expect(hdrU32[0]).toBe(RENDER_FRAME_MAGIC);
     expect(hdrU32[1]).toBe(SIM_WASM_MEMORY_PAGES);
+    const visCount = (hdrU32[5] ?? 0) >>> 0;
+    expect(visCount).toBeGreaterThan(0);
+
+    const ftPtr = simExports.sim_feature_table_ptr();
+    const ftLen = simExports.sim_feature_table_len();
+    expect(ftLen).toBeGreaterThan(0);
+    const ftDv = new DataView(
+      simExports.memory.buffer,
+      ftPtr,
+      ftLen * SIM_FEATURE_TABLE_ENTRY_BYTES,
+    );
+    let metaEntry: { version: number; ptr: number; len: number } | null = null;
+    for (let i = 0; i < ftLen; i += 1) {
+      const base = i * SIM_FEATURE_TABLE_ENTRY_BYTES;
+      const fid = ftDv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.featureId, true);
+      if (fid === SimFeatureId.RenderEntityMeta) {
+        metaEntry = {
+          version: ftDv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.version, true),
+          ptr: ftDv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.ptr, true),
+          len: ftDv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.len, true),
+        };
+        break;
+      }
+    }
+    expect(metaEntry).not.toBeNull();
+    expect(metaEntry!.version).toBe(RENDER_META_ABI_VERSION);
+    expect(metaEntry!.ptr % 64).toBe(0);
+    expect(metaEntry!.len).toBe(RENDER_ENTITY_META_MAX_ENTRIES * 4);
+    const metaU32 = new Uint32Array(
+      simExports.memory.buffer,
+      metaEntry!.ptr,
+      RENDER_ENTITY_META_MAX_ENTRIES,
+    );
+    for (let i = 0; i < Math.min(visCount, 64); i += 1) {
+      const word = (metaU32[i] ?? 0) >>> 0;
+      const entityIdx = word & RENDER_ENTITY_META_INDEX_MASK;
+      const poseEpoch = (word >>> RENDER_ENTITY_META_EPOCH_SHIFT) & 0xffff;
+      expect(entityIdx).toBeLessThan(51_200);
+      expect(poseEpoch).toBeGreaterThanOrEqual(1);
+    }
 
     const inputOffset = simExports.sim_input_state_ptr();
     expect(inputOffset % 64).toBe(0);
@@ -715,7 +787,78 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       DebugDraw: 8,
       PhysicsQuery: 9,
       Hierarchy: 10,
+      RenderEntityMeta: 11,
+      Polish: 12,
     });
+    expect(SimFeatureId.Polish).toBe(12);
+    expect(POLISH_ABI_VERSION).toBe(0x0001_0000);
+    expect(POLISH_MAGIC).toBe(0x504f_4c49);
+    expect(POLISH_CMD_RING_MAGIC).toBe(0x5043_4d44);
+    expect(POLISH_SNAPSHOT_BYTES).toBe(512);
+    expect(POLISH_SNAPSHOT_ALIGN).toBe(64);
+    expect(POLISH_RESIDENCY_CMD_BYTES).toBe(16);
+    expect(POLISH_RESIDENCY_CMD_ALIGN).toBe(16);
+    expect(POLISH_CMD_RING_HEADER_BYTES).toBe(16);
+    expect(POLISH_CMD_RING_BUFFER_BYTES).toBe(2064);
+    expect(POLISH_CMD_RING_BUFFER_ALIGN).toBe(16);
+    expect(POLISH_MAX_RESIDENCY_CMDS).toBe(128);
+    expect(POLISH_MAX_TELEMETRY_FRAMES).toBe(256);
+    expect(POLISH_MAX_BUCKET_SPECS).toBe(256);
+    expect(POLISH_Q8_ONE).toBe(256);
+    expect(POLISH_BUCKET_LOD_SPEC_BYTES).toBe(24);
+    expect(POLISH_GOVERNOR_CFG_PAYLOAD_BYTES).toBe(24);
+    expect(POLISH_CULL_POLICY_PAYLOAD_BYTES).toBe(24);
+    expect(POLISH_SNAPSHOT_BYTE_OFFSETS.bucketLodTier).toBe(256);
+    expect(POLISH_RESIDENCY_CMD_BYTE_OFFSETS).toEqual({
+      assetId: 0,
+      op: 4,
+      targetTier: 5,
+      flags: 6,
+      estBytes: 8,
+      priorityQ16: 12,
+    });
+    expect(POLISH_CMD_RING_BUFFER_BYTE_OFFSETS).toEqual({
+      header: 0,
+      cmds: 16,
+    });
+    expect(PolishBootPhase).toEqual({
+      Idle: 0,
+      Bootstrap: 1,
+      WasmDevice: 2,
+      SceneDecode: 3,
+      PreInstantiate: 4,
+      PipelineWarmup: 5,
+      Ready: 6,
+    });
+    expect(PolishCompileStage).toEqual({
+      Canvas2D: 0,
+      MeshLoad: 1,
+      SurfaceAdd: 2,
+      RuntimeDrawMiss: 3,
+      AsyncSpec: 4,
+    });
+    expect(PolishBoundKind).toEqual({
+      Balanced: 0,
+      Gpu: 1,
+      Cpu: 2,
+    });
+    expect(PolishResidencyOp).toEqual({
+      None: 0,
+      Load: 1,
+      UpgradeLod: 2,
+      DowngradeLod: 3,
+      Evict: 4,
+      RetireDispose: 5,
+    });
+    expect(PolishGovernorMode).toEqual({
+      Off: 0,
+      AutoMobileOnly: 1,
+      AutoAll: 2,
+    });
+    expect(RENDER_META_ABI_VERSION).toBe(0x0001_0000);
+    expect(RENDER_ENTITY_META_INDEX_MASK).toBe(0x0000_ffff);
+    expect(RENDER_ENTITY_META_EPOCH_SHIFT).toBe(16);
+    expect(RENDER_ENTITY_META_MAX_ENTRIES).toBe(RENDER_MAX_INSTANCES);
     expect(SIM_FEATURE_TABLE_MAX_ENTRIES).toBe(16);
     expect(SIM_FEATURE_TABLE_ENTRY_BYTES).toBe(16);
     expect(SIM_FEATURE_TABLE_ENTRY_ALIGN).toBe(16);
@@ -745,6 +888,7 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(WORLD_FLAG_BUILTIN_SLICE).toBe(0x0000_0008);
     expect(WORLD_FLAG_BUILTIN_HORDE).toBe(0x0000_0010);
     expect(WORLD_FLAG_NAV_ENABLED).toBe(0x0000_0020);
+    expect(WORLD_FLAG_POLISH_ENABLED).toBe(0x100);
     expect(SPAWN_FLAG_RENDERABLE).toBe(0x0001);
     expect(SPAWN_FLAG_COLLISION_EVENTS).toBe(0x0002);
     expect(SPAWN_FLAG_SLEEPING).toBe(0x0004);
@@ -757,6 +901,13 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect([GAME_OP_RANGE_SLICE_MIN, GAME_OP_RANGE_SLICE_MAX]).toEqual([64, 127]);
     expect([GAME_OP_RANGE_NAV_MIN, GAME_OP_RANGE_NAV_MAX]).toEqual([128, 191]);
     expect([GAME_OP_RANGE_SCENE_MIN, GAME_OP_RANGE_SCENE_MAX]).toEqual([192, 223]);
+    expect([GAME_OP_RANGE_POLISH_MIN, GAME_OP_RANGE_POLISH_MAX]).toEqual([224, 239]);
+    expect([
+      GameOpcode.PolishSetBucketLodSpec,
+      GameOpcode.PolishSetGovernorCfg,
+      GameOpcode.PolishSetCullPolicy,
+      GameOpcode.PolishLockCull,
+    ]).toEqual([224, 225, 226, 227]);
     expect(GameOpcode.SpawnBody).toBe(1);
     expect(GameOpcode.SetGravity).toBe(13);
     expect(GameOpcode.SliceBreachDoor).toBe(64);
@@ -1442,5 +1593,22 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       GameOpcode.SetLocalPose,
       GameOpcode.NavSetTiledGoal,
     ]).toEqual([15, 16, 17, 18, 19, 20, 21, 22, 23, 24]);
+  });
+
+  it('enforces v0.6.4 zero-break ABI v3, F7 v4 reservation, and permanent rejection of FEATURE_PREV_TRANSFORMS', () => {
+    expect(GERRY_ABI_VERSION).toBe(0x0003_0000);
+    expect(DSP_ABI_VERSION).toBe(0x0003_0000);
+    expect(SimFeatureId.RenderEntityMeta).toBe(11);
+    expect(RENDER_META_ABI_VERSION).toBe(0x0001_0000);
+    expect(RENDER_FRAME_HEADER_BYTES).toBe(64);
+    expect(RENDER_ENTITY_META_MAX_ENTRIES * 4).toBe(262_144);
+    expect(WORLD_CONFIG_BYTES).toBe(128);
+    expect(NAV_STATS_BYTES).toBe(48);
+
+    // FEATURE_PREV_TRANSFORMS is permanently rejected in favor of Feature 11
+    const featureKeys = Object.keys(SimFeatureId);
+    expect(featureKeys).not.toContain('PrevTransforms');
+    expect(featureKeys).not.toContain('RenderPrevTransforms');
+    expect(featureKeys).not.toContain('FEATURE_PREV_TRANSFORMS');
   });
 });

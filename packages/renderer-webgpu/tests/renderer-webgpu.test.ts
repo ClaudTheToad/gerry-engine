@@ -1277,6 +1277,9 @@ describe('Stage 2 — @gerry-engine/renderer-webgpu Empirical Verification Suite
       streamer.registerTexture('extra_evictable', extraTex, 3 * MB, false);
       streamer.setBaseEngineVramBytes(4 * MB);
       expect(streamer.vramUsedBytes).toBeLessThanOrEqual(6 * MB);
+      // 3-frame deferred GPU retirement: evicted texture is unbound immediately, disposed after 3 frames
+      expect(extraDisposeSpy.mock.calls.length + preExistingDisposeSpy.mock.calls.length).toBe(0);
+      streamer.advanceFrame(3);
       expect(extraDisposeSpy.mock.calls.length + preExistingDisposeSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
       expect(streamer.cachedCount).toBeLessThan(3);
 

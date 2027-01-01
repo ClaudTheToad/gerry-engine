@@ -1,6 +1,6 @@
 # `gerry-abi`
 
-Byte-exact `#![no_std]` cross-layer binary ABI contracts for **Gerry Engine** (`v0.6.2`, ABI `0x0003_0000`).
+Byte-exact `#![no_std]` cross-layer binary ABI contracts for **Gerry Engine** (`v0.6.5`, ABI `0x0003_0000`).
 
 Every struct is `#[repr(C)]` with explicit cache-line or SIMD alignment, verified at compile time and unit-test time via `core::mem::size_of`, `align_of`, and `offset_of!`. `crates/xtask` uses these definitions to auto-generate `@gerry-engine/abi` (`packages/abi/src/index.ts`) and `packages/audio-host/src/abi.generated.ts` with zero byte drift between Rust and TypeScript.
 

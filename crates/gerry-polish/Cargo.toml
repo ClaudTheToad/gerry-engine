@@ -1,0 +1,15 @@
+[package]
+name = "gerry-polish"
+version.workspace = true
+edition = "2021"
+license = "MIT"
+rust-version = "1.90"
+repository = "https://github.com/ClaudTheToad/gerry-engine"
+homepage = "https://github.com/ClaudTheToad/gerry-engine"
+keywords = ["gerry-engine", "game-engine", "webgpu", "wasm", "no-std"]
+categories = ["game-engines", "wasm", "no-std"]
+description = "Gerry Engine pure-Rust #![no_std] zero-alloc optimization subsystem: boot warmup DAG, SSE LOD hysteresis, 2Q-SIEVE! streaming residency, generational pools & adaptive quality governor"
+
+[features]
+default = []
+std = []

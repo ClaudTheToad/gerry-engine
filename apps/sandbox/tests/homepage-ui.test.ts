@@ -4,7 +4,9 @@ import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { InputAction } from '@gerry-engine/abi';
 import { attachFoundryShowcaseUi, buildSandboxModeUrl, type FoundryUiHandle } from '../src/showcase/foundry-ui';
+import { createStaticBootCurtainController } from '../src/showcase/boot-curtain';
 import { attachSector2dUi } from '../src/showcase/sector2d-ui';
+import { formatTelemetryReadout } from '../src/showcase/showcase-controls';
 import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime/flags';
 
 const SANDBOX_ROOT = resolve(import.meta.dirname, '..');
@@ -30,6 +32,9 @@ function makeDefaultFlags(inspector = true): ParsedEngineUrlFlags {
     replay: null,
     e2e: false,
     inspector,
+    lockCull: false,
+    polish: true,
+    governor: 'auto-mobile-only',
   };
 }
 
@@ -188,20 +193,20 @@ function makeMockFoundryHandle(inspectorOpenSpy?: ReturnType<typeof vi.fn>): {
   return { handle, pressedActions, calls };
 }
 
-describe('Sandbox Homepage & Studio UI (v0.6.1)', () => {
+describe('Sandbox Homepage & Studio UI (v0.6.5)', () => {
   beforeEach(() => {
     document.body.innerHTML = '';
     window.history.replaceState({}, '', '/');
   });
 
-  it('ships v0.6.1 index.html, manifest.webmanifest & strict-CSP zero-backdrop-filter styles.css', () => {
+  it('ships v0.6.5 index.html, manifest.webmanifest & strict-CSP zero-backdrop-filter styles.css', () => {
     const html = readFileSync(resolve(SANDBOX_ROOT, 'index.html'), 'utf8');
     const manifest = JSON.parse(
       readFileSync(resolve(SANDBOX_ROOT, 'public/manifest.webmanifest'), 'utf8'),
     ) as { name?: string; short_name?: string; theme_color?: string; description?: string };
     const css = readFileSync(resolve(SANDBOX_ROOT, 'src/styles.css'), 'utf8');
 
-    expect(html).toContain('Gerry Engine v0.6.1');
+    expect(html).toContain('Gerry Engine v0.6.5');
     expect(html).toContain('id="engine-canvas"');
     expect(html).toContain('id="ui-layer"');
     expect(html).toContain('id="ge-boot-curtain"');
@@ -214,8 +219,8 @@ describe('Sandbox Homepage & Studio UI (v0.6.1)', () => {
 
     expect(manifest.short_name).toBe('Gerry Engine');
     expect(manifest.theme_color).toBe('#090D16');
-    expect(manifest.name).toContain('v0.6.1');
-    expect(manifest.description).toContain('v0.6.1');
+    expect(manifest.name).toContain('v0.6.5');
+    expect(manifest.description).toContain('v0.6.5');
 
     const cssRulesOnly = css.replace(/\/\*[\s\S]*?\*\//g, '');
     expect(cssRulesOnly).not.toMatch(/backdrop-filter/i);
@@ -354,5 +359,136 @@ describe('Sandbox Homepage & Studio UI (v0.6.1)', () => {
     expect(document.getElementById('ge-welcome-action-vfx')).toBeNull();
     expect(document.querySelectorAll('[style]')).toHaveLength(0);
     ctrl2d.dispose();
+  });
+
+  it('wires dirty-checked #ge-boot-curtain progress updates without inline styles and formats Polish telemetry in Inspector only while open', () => {
+    document.body.innerHTML = `
+      <div id="ge-boot-curtain" class="ge-boot-curtain" data-ready="false">
+        <div class="ge-boot-track"><div class="ge-boot-bar"></div></div>
+        <div class="ge-boot-footer"><span class="ge-boot-hint">Initial hint</span></div>
+      </div>
+      <div id="ui-layer"></div>
+    `;
+
+    const curtainEl = document.getElementById('ge-boot-curtain')!;
+    const bootCtrl = createStaticBootCurtainController(document);
+    expect(bootCtrl.hasStaticCurtain).toBe(true);
+
+    const setAttrSpy = vi.spyOn(curtainEl, 'setAttribute');
+    bootCtrl.update({
+      phase: 'pipeline-warmup',
+      phaseCode: 5,
+      progressBps: 7250,
+      label: 'Warming up render pipelines...',
+    });
+
+    expect(curtainEl.getAttribute('data-phase')).toBe('pipeline-warmup');
+    expect(curtainEl.getAttribute('data-progress-bps')).toBe('7250');
+    expect(curtainEl.getAttribute('data-progress-active')).toBe('true');
+    expect(curtainEl.getAttribute('data-ready')).toBe('false');
+    expect(curtainEl.querySelector('.ge-boot-hint')?.textContent).toBe('Warming up render pipelines...');
+    const prog = curtainEl.querySelector<HTMLProgressElement>('progress.ge-boot-progress');
+    expect(prog).not.toBeNull();
+    expect(prog!.max).toBe(10_000);
+    expect(prog!.value).toBe(7250);
+    expect(document.querySelectorAll('[style]')).toHaveLength(0);
+
+    // Identical repeat skips redundant attribute writes
+    const callsAfterFirst = setAttrSpy.mock.calls.length;
+    bootCtrl.update({
+      phase: 'pipeline-warmup',
+      phaseCode: 5,
+      progressBps: 7250,
+      label: 'Warming up render pipelines...',
+    });
+    expect(setAttrSpy).toHaveBeenCalledTimes(callsAfterFirst);
+
+    bootCtrl.update({
+      phase: 'ready',
+      phaseCode: 6,
+      progressBps: 10_000,
+      label: 'Ready',
+      curtainDropped: true,
+    });
+    expect(curtainEl.getAttribute('data-ready')).toBe('true');
+    expect(curtainEl.getAttribute('aria-hidden')).toBe('true');
+    expect(prog!.value).toBe(10_000);
+
+    // Telemetry formatter surfaces Polish fields cleanly
+    const formatted = formatTelemetryReadout(
+      {
+        fps: 120,
+        frameTimeMs: 8.3,
+        simStepMs: 0.4,
+        gpuEncodeMs: 0.3,
+        inputDrainUs: 10,
+        gameplayUs: 50,
+        simStepUs: 400,
+        audioFlushUs: 10,
+        gpuSyncUs: 20,
+        gpuEncodeUs: 300,
+        p50SimStepMs: 0.4,
+        p95SimStepMs: 0.45,
+        oddTickSampleCount: 10,
+        evenInterpSampleCount: 10,
+        p95EvenInterpMs: 0.1,
+        frameIndex: 60,
+        simTickCount: 60,
+        totalEntities: 12288,
+        visibleInstances: 100,
+        activeBuckets: 4,
+        awakeBodies: 18,
+        frameArenaUsedBytes: 1024,
+        simHeapUsedBytes: 4096,
+        lastAcousticRaysCast: 8,
+        lastVoiceOcclusion: 0.5,
+        wasmMemoryBytes: 33554432,
+        memoryGrowCount: 0,
+        emittedAudioPacketsTotal: 1,
+        activeAudioVoices: 2,
+        audioQuantumUs: 50,
+        audioUnderruns: 0,
+        uploadBytesPerFrame: 4096,
+        vramTexturesBytes: 1024 * 1024,
+        frameP95Ms: 8.4,
+        hitchCount: 1,
+        totalDrawCalls: 24,
+        compileDrawMiss: 2,
+        polishRenderScale: 0.85,
+        cameraPosition: [0, 2, 20],
+        cameraQuat: [0, 0, 0, 1],
+        backend: 'webgpu',
+        simdTier: 'simd128',
+        hostMode: 'worker-sab',
+        paused: false,
+      },
+      { info: { width: 64, height: 64, cellMeters: 1, originX: -32, originZ: -32, slotsLive: 1, flags: 1 }, stats: null },
+      { info: null, stats: { activeAgents: 16, targetableEntities: 1, thinksThisTick: 1, losRaysThisTick: 1, noiseEventsThisTick: 0, astarExpansionsThisTick: 0, attackTokensActive: 2, tick: 60, lodCounts: [4, 4, 8, 0], flightRecordCursor: 0, debugPrimitivesWritten: 0, thinksDeferred: 0 }, flightRecords: [] },
+    );
+    expect(formatted).toContain('120 FPS');
+    expect(formatted).toContain('P95 8.4ms');
+    expect(formatted).toContain('Hitch 1');
+    expect(formatted).toContain('Draws 24');
+    expect(formatted).toContain('Miss 2');
+    expect(formatted).toContain('Scale 0.85x');
+
+    // Inspector telemetry remains paused when drawer is closed (zero gameplay DOM reflows)
+    const uiMount = document.getElementById('ui-layer')!;
+    const { handle } = makeMockFoundryHandle(vi.fn());
+    const ctrl = attachFoundryShowcaseUi({
+      uiMount,
+      handle,
+      flags: makeDefaultFlags(true),
+      initialTour: true,
+      mobilePreset: false,
+      bundleMode: true,
+      inspectorMode: true,
+    });
+    const inspTelemetry = document.getElementById('ge-foundry-inspector-telemetry')!;
+    expect(inspTelemetry.textContent).toContain('Telemetry paused');
+    (document.getElementById('ge-foundry-inspector-btn') as HTMLButtonElement).click();
+    expect(inspTelemetry.textContent).toContain('120 FPS');
+    expect(inspTelemetry.textContent).toContain('Draws 12');
+    ctrl.dispose();
   });
 });

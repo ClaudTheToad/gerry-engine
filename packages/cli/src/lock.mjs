@@ -5,6 +5,7 @@ import {
   DEFAULT_REPO,
   DEFAULT_SIGNER_WORKFLOW,
   EXPECTED_ABI_VERSION,
+  EXPECTED_DSP_ABI_VERSION,
   SHA256_HEX_RE,
 } from './constants.mjs';
 import { atomicWriteFile, readJsonIfExists, resolveSafeArtifactName } from './fs-utils.mjs';
@@ -30,7 +31,7 @@ export function loadEmbeddedReleaseManifest(manifestPath, options = {}) {
   return JSON.parse(raw);
 }
 
-export function parseAbiVersionWord(value) {
+export function parseAbiVersionWord(value, fallback = EXPECTED_ABI_VERSION) {
   if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
     return value >>> 0;
   }
@@ -43,7 +44,7 @@ export function parseAbiVersionWord(value) {
       return Number.parseInt(trimmed, 10) >>> 0;
     }
   }
-  return EXPECTED_ABI_VERSION;
+  return fallback >>> 0;
 }
 
 export function selectFilesForMode(files, mode) {
@@ -83,9 +84,7 @@ export function buildLockFromManifest(manifest, extra = {}) {
     signerWorkflow: manifest.signerWorkflow ?? DEFAULT_SIGNER_WORKFLOW,
     abiVersion: manifest.abiVersion ?? `0x${EXPECTED_ABI_VERSION.toString(16).padStart(8, '0')}`,
     dspAbiVersion:
-      manifest.dspAbiVersion ??
-      manifest.abiVersion ??
-      `0x${EXPECTED_ABI_VERSION.toString(16).padStart(8, '0')}`,
+      manifest.dspAbiVersion ?? `0x${EXPECTED_DSP_ABI_VERSION.toString(16).padStart(8, '0')}`,
     attestationBundle: manifest.attestationBundle ?? 'attestation.sigstore.json',
     files: selectedFiles.map((entry) => ({
       role: entry.role,

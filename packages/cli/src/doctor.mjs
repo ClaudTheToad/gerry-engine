@@ -1,12 +1,26 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, relative, resolve, sep } from 'node:path';
+import { basename, dirname, relative, resolve, sep } from 'node:path';
 import {
   AUDIO_DSP_WASM_ROLES,
   EXPECTED_ABI_VERSION,
+  EXPECTED_DSP_ABI_VERSION,
   MODE_A_ENTRY_MAX_BYTES,
   RELAXED_SIMD_ROLES,
   SEMVER_RE,
 } from './constants.mjs';
+
+const FEATURE_POLISH_ID = 12;
+const EXPECTED_POLISH_MAGIC = 0x504f4c49;
+const POLISH_EXPORT_SYMBOLS = [
+  'polish_snapshot_ptr',
+  'polish_cmd_ring_ptr',
+  'polish_boot_advance',
+  'polish_record_compile_stage',
+  'polish_record_frame_timing',
+  'polish_residency_configure',
+  'polish_residency_touch_and_plan',
+  'polish_residency_complete',
+];
 import { findProjectRoot, resolveSafeArtifactPath, sha256File } from './fs-utils.mjs';
 import { loadGerryConfig, loadLockFile, parseAbiVersionWord, resolveWasmCacheDir } from './lock.mjs';
 
@@ -874,6 +888,43 @@ export async function inspectLiveUrlHeaders(rawUrl, fetchImpl = globalThis.fetch
   };
 }
 
+function probePolishExports(exportsObj) {
+  const foundExports = POLISH_EXPORT_SYMBOLS.filter((sym) => typeof exportsObj[sym] === 'function');
+  const hasSnapshotPtr = typeof exportsObj.polish_snapshot_ptr === 'function';
+  const hasFeatureTableExports =
+    typeof exportsObj.sim_feature_table_ptr === 'function' &&
+    typeof exportsObj.sim_feature_table_len === 'function';
+  let snapshotMagicOk = null;
+  let polishAbiVersion = null;
+  if (hasSnapshotPtr) {
+    try {
+      const ptr = Number(exportsObj.polish_snapshot_ptr()) >>> 0;
+      if (
+        exportsObj.memory instanceof WebAssembly.Memory &&
+        ptr > 0 &&
+        ptr + 8 <= exportsObj.memory.buffer.byteLength
+      ) {
+        const dv = new DataView(exportsObj.memory.buffer);
+        const magic = dv.getUint32(ptr, true);
+        const version = dv.getUint32(ptr + 4, true);
+        snapshotMagicOk = magic === EXPECTED_POLISH_MAGIC;
+        polishAbiVersion = `0x${version.toString(16).padStart(8, '0')}`;
+      }
+    } catch {
+      snapshotMagicOk = false;
+    }
+  }
+  return {
+    supported: hasSnapshotPtr,
+    featureId: FEATURE_POLISH_ID,
+    symbol: 'polish_snapshot_ptr',
+    hasFeatureTableExports,
+    exports: foundExports,
+    snapshotMagicOk,
+    polishAbiVersion,
+  };
+}
+
 export async function inspectWasmAbiExport(wasmPath, expectedAbiVersion) {
   const bytes = readFileSync(wasmPath);
   const mod = new WebAssembly.Module(bytes);
@@ -889,6 +940,7 @@ export async function inspectWasmAbiExport(wasmPath, expectedAbiVersion) {
       actual,
       expected: expectedAbiVersion,
       ok: actual === expectedAbiVersion,
+      polish: probePolishExports(exports),
     };
   }
   if (typeof dspFn === 'function') {
@@ -906,6 +958,64 @@ export async function inspectWasmAbiExport(wasmPath, expectedAbiVersion) {
     expected: expectedAbiVersion,
     ok: false,
     reason: 'Missing sim_abi_version / dsp_abi_version export.',
+  };
+}
+
+function collectBundleSimWasmFiles(absDist) {
+  const candidates = [];
+  const seen = new Set();
+  for (const dir of [resolve(absDist, 'wasm'), absDist]) {
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
+    for (const name of readdirSync(dir).sort()) {
+      if (!/^gerry_sim.*\.wasm$/i.test(name)) continue;
+      const abs = resolve(dir, name);
+      if (seen.has(abs) || !statSync(abs).isFile()) continue;
+      seen.add(abs);
+      candidates.push({
+        filePath: abs,
+        name,
+        isRelaxed: /relaxed\.wasm$/i.test(name),
+      });
+    }
+  }
+  return candidates;
+}
+
+function buildPolishCapabilityCheck(probedSimPolish) {
+  const active = probedSimPolish.filter((entry) => !entry.skipped);
+  const supportedCount = active.filter((entry) => entry.supported).length;
+  const skippedCount = probedSimPolish.length - active.length;
+  const polishAbiVersion = active.find((entry) => entry.polishAbiVersion)?.polishAbiVersion ?? null;
+
+  let status = 'pass';
+  let detail;
+  if (active.length === 0) {
+    detail = 'Polish capability check skipped (no sim Wasm binaries available to inspect).';
+  } else if (supportedCount === active.length) {
+    detail = `Polish capability detected (FEATURE_POLISH=${FEATURE_POLISH_ID}, polish_snapshot_ptr present on ${supportedCount}/${active.length} sim Wasm binary/binaries).`;
+  } else if (supportedCount > 0) {
+    status = 'warn';
+    detail = `Polish capability partially detected (${supportedCount}/${active.length} sim Wasm binaries export polish_snapshot_ptr).`;
+  } else {
+    status = 'warn';
+    detail = `Polish capability not detected (polish_snapshot_ptr missing on ${active.length} sim Wasm binary/binaries; optional v0.6.5 Polish runtime disabled).`;
+  }
+
+  return {
+    name: 'polish-capability',
+    status,
+    detail,
+    data: {
+      supported: active.length > 0 ? supportedCount === active.length : null,
+      partial: active.length > 0 && supportedCount > 0 && supportedCount < active.length,
+      featureId: FEATURE_POLISH_ID,
+      symbol: 'polish_snapshot_ptr',
+      polishAbiVersion,
+      probedCount: active.length,
+      supportedCount,
+      skippedCount,
+      binaries: probedSimPolish,
+    },
   };
 }
 
@@ -1031,6 +1141,9 @@ export async function runDoctor(options = {}) {
   }
 
   // 4. Wasm cache & ABI version handshake
+  const probedSimPolish = [];
+  const seenSimWasmPaths = new Set();
+
   if (lock) {
     const { config } = loadGerryConfig(projectRoot, options.configPath);
     const wasmDir =
@@ -1039,8 +1152,8 @@ export async function runDoctor(options = {}) {
         ? resolve(projectRoot, env.GERRY_WASM_DIR.trim())
         : resolveWasmCacheDir(projectRoot, lock, options, config));
 
-    const expectedSimAbi = parseAbiVersionWord(lock.abiVersion ?? EXPECTED_ABI_VERSION);
-    const expectedDspAbi = parseAbiVersionWord(lock.dspAbiVersion ?? lock.abiVersion ?? EXPECTED_ABI_VERSION);
+    const expectedSimAbi = parseAbiVersionWord(lock.abiVersion, EXPECTED_ABI_VERSION);
+    const expectedDspAbi = parseAbiVersionWord(lock.dspAbiVersion, EXPECTED_DSP_ABI_VERSION);
 
     const abiFailures = [];
     const missingFiles = [];
@@ -1055,6 +1168,7 @@ export async function runDoctor(options = {}) {
         }
         continue;
       }
+      seenSimWasmPaths.add(resolve(filePath));
       if (file.sha256) {
         const actualSha = await sha256File(filePath);
         if (actualSha !== file.sha256) {
@@ -1071,6 +1185,12 @@ export async function runDoctor(options = {}) {
             `${file.name}: ${abiRes.symbol ?? 'missing'} = ${abiRes.actual !== null ? `0x${abiRes.actual.toString(16)}` : 'null'} != 0x${expectedAbi.toString(16)}`,
           );
         }
+        if (!AUDIO_DSP_WASM_ROLES.has(file.role) && abiRes.symbol === 'sim_abi_version' && abiRes.polish) {
+          probedSimPolish.push({
+            file: basename(filePath),
+            ...abiRes.polish,
+          });
+        }
       } catch (err) {
         // Relaxed-SIMD modules (dim3 & dim2) may fail WebAssembly.Module compilation on non-relaxed-simd hosts/flags
         if (RELAXED_SIMD_ROLES.has(file.role)) {
@@ -1078,6 +1198,13 @@ export async function runDoctor(options = {}) {
             name: `abi-${file.role}`,
             status: 'warn',
             detail: `Skipped ABI probe on ${file.name} (host runtime rejected relaxed-simd opcode: ${err instanceof Error ? err.message : String(err)}).`,
+          });
+          probedSimPolish.push({
+            file: basename(filePath),
+            supported: null,
+            featureId: FEATURE_POLISH_ID,
+            symbol: 'polish_snapshot_ptr',
+            skipped: true,
           });
         } else {
           abiFailures.push(
@@ -1117,10 +1244,72 @@ export async function runDoctor(options = {}) {
       checks.push({
         name: 'abi-version',
         status: 'pass',
-        detail: `Wasm ABI version matches lock (0x${expectedSimAbi.toString(16).padStart(8, '0')}).`,
+        detail: `Wasm ABI version matches lock (simAbi=0x${expectedSimAbi.toString(16).padStart(8, '0')}, dspAbi=0x${expectedDspAbi.toString(16).padStart(8, '0')}).`,
       });
     }
   }
+
+  // 4b. Bundle Wasm ABI & Polish capability probe (for `--bundle <distDir>` even without gerry.lock.json)
+  if (bundleDir) {
+    const absDist = resolve(projectRoot, bundleDir);
+    if (existsSync(absDist) && statSync(absDist).isDirectory()) {
+      const bundleSimFiles = collectBundleSimWasmFiles(absDist).filter(
+        (entry) => !seenSimWasmPaths.has(entry.filePath),
+      );
+      const bundleAbiFailures = [];
+      let bundleProbedCount = 0;
+
+      for (const entry of bundleSimFiles) {
+        try {
+          const abiRes = await inspectWasmAbiExport(entry.filePath, EXPECTED_ABI_VERSION);
+          bundleProbedCount++;
+          if (!lock && !abiRes.ok) {
+            bundleAbiFailures.push(
+              `${entry.name}: ${abiRes.symbol ?? 'missing'} = ${abiRes.actual !== null ? `0x${abiRes.actual.toString(16)}` : 'null'} != 0x${EXPECTED_ABI_VERSION.toString(16)}`,
+            );
+          }
+          if (abiRes.symbol === 'sim_abi_version' && abiRes.polish) {
+            probedSimPolish.push({
+              file: entry.name,
+              ...abiRes.polish,
+            });
+          }
+        } catch (err) {
+          if (entry.isRelaxed) {
+            probedSimPolish.push({
+              file: entry.name,
+              supported: null,
+              featureId: FEATURE_POLISH_ID,
+              symbol: 'polish_snapshot_ptr',
+              skipped: true,
+            });
+          } else if (!lock) {
+            bundleAbiFailures.push(
+              `${entry.name}: Wasm instantiation failed (${err instanceof Error ? err.message : String(err)})`,
+            );
+          }
+        }
+      }
+
+      if (!lock) {
+        if (bundleAbiFailures.length > 0) {
+          checks.push({
+            name: 'abi-version',
+            status: 'fail',
+            detail: `Bundle Wasm ABI mismatch: ${bundleAbiFailures.join('; ')}`,
+          });
+        } else if (bundleProbedCount > 0) {
+          checks.push({
+            name: 'abi-version',
+            status: 'pass',
+            detail: `Bundle Wasm ABI version matches expected (simAbi=0x${EXPECTED_ABI_VERSION.toString(16).padStart(8, '0')}).`,
+          });
+        }
+      }
+    }
+  }
+
+  checks.push(buildPolishCapabilityCheck(probedSimPolish));
 
   const ok = !checks.some((c) => c.status === 'fail');
   return { ok, projectRoot, lockPath, checks };

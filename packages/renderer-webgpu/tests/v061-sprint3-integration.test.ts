@@ -704,6 +704,7 @@ describe('Gerry Engine v0.6.1 Sprint 3 Integration', () => {
 
     // Apply foundry-breach -> raymarch godrays + probes + RCAS
     const compileSpy = vi.spyOn(gpuHigh.renderer, 'compileAsync');
+    compileSpy.mockClear();
     await gpuHigh.applyLookDevAsync({ preset: 'foundry-breach' });
     expect(gpuHigh.sh9ProbeSet!.intensity).toBeCloseTo(0.35, 5);
     expect(gpuHigh.postProcessingPipeline!.isGodraysEnabled).toBe(true);

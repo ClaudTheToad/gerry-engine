@@ -1,6 +1,6 @@
 # Standalone Game Template & `gerry` CLI
 
-Create a standalone **Gerry Engine v0.6.2** project without cloning the monorepo or installing Rust:
+Create a standalone **Gerry Engine v0.6.5** project without cloning the monorepo or installing Rust:
 
 ```bash
 npm create gerry-game@latest my-game

@@ -128,7 +128,7 @@ describe('MCP Server Protocol, 12+3 Tool Taxonomy, Resources, Prompts & Security
         capabilities: {},
         clientInfo: { name: 'vitest-client', version: '1.0.0' },
       });
-      expect(init.serverInfo).toEqual({ name: 'gerry-engine', version: '0.6.2' });
+      expect(init.serverInfo).toEqual({ name: 'gerry-engine', version: '0.6.5' });
       await client.notify('notifications/initialized', {});
 
       const toolsList = await client.request('tools/list', {});

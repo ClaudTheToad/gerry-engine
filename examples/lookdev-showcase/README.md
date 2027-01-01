@@ -1,4 +1,4 @@
-# Gerry Engine v0.6.2 Look-Dev Showcase
+# Gerry Engine v0.6.5 Look-Dev Showcase
 
 Minimal standalone 3D example (`src/game.ts` under 30 lines) demonstrating:
 

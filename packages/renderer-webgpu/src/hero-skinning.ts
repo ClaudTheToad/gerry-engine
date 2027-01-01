@@ -4,10 +4,14 @@ import {
   type Node,
   type UniformNode,
 } from 'three/webgpu';
-import { uniform } from 'three/tsl';
+import { materialRoughness, uniform } from 'three/tsl';
 import { clone as cloneSkinnedHierarchy } from 'three/addons/utils/SkeletonUtils.js';
 import { RENDER_HERO_MAX_COUNT } from '@gerry-engine/abi';
-import { applyAnimVariationAndFxToMaterial } from './tsl-surface-quality.js';
+import {
+  applyAnimVariationAndFxToMaterial,
+  applyGeometricSpecularAA,
+} from './tsl-surface-quality.js';
+import type { Sh9ProbeVolumeSet } from './tsl-sh9-probes.js';
 import { decodeAnimClipPhase } from './vat-asset.js';
 import type { RenderHeroSample, WasmRenderArenaSync } from './wasm-arena-sync.js';
 
@@ -20,10 +24,20 @@ export interface HeroArchetypeDescriptor {
   readonly receiveShadow?: boolean;
 }
 
+interface SkeletonVelocityState {
+  readonly skeleton: THREE.Skeleton;
+  prevSnap: Float32Array;
+  initialized: boolean;
+  pendingRenderSync: boolean;
+}
+
 interface PooledHeroInstance {
   readonly root: THREE.Object3D;
   readonly modelRoot: THREE.Object3D;
   readonly skinnedMeshes: THREE.SkinnedMesh[];
+  readonly allMeshes: THREE.Mesh[];
+  readonly skeletonStates: SkeletonVelocityState[];
+  readonly origOnBeforeRenders: Array<THREE.Object3D['onBeforeRender']>;
   readonly ownedMaterials: MeshStandardNodeMaterial[];
   readonly uHeroVariation: UniformNode<number>;
   readonly uHeroFx: UniformNode<number>;
@@ -31,7 +45,24 @@ interface PooledHeroInstance {
   readonly actions: THREE.AnimationAction[];
   readonly archetypeId: number;
   entityId: number;
+  lastRenderedEntityId: number;
   active: boolean;
+  wasActivePrevFrame: boolean;
+}
+
+function resetObjectVelocityUserData(obj: THREE.Object3D, entityId: number, reset: boolean): void {
+  const ud = obj.userData as Record<string, unknown>;
+  if (reset) {
+    ud.velocityReset = true;
+    ud.resetVelocityFrame = true;
+    ud.heroEntityId = entityId;
+    ud.velocityResetEpoch = (typeof ud.velocityResetEpoch === 'number' ? ud.velocityResetEpoch : 0) + 1;
+    delete ud.previousModelWorldMatrix;
+    delete ud.prevWorldMatrix;
+  } else {
+    ud.velocityReset = false;
+    ud.resetVelocityFrame = false;
+  }
 }
 
 function createHeroSlotNodeMaterial(
@@ -39,6 +70,7 @@ function createHeroSlotNodeMaterial(
   archetypeId: number,
   uHeroVariation: UniformNode<number>,
   uHeroFx: UniformNode<number>,
+  sh9Probes?: Sh9ProbeVolumeSet | null,
 ): MeshStandardNodeMaterial {
   let nodeMat: MeshStandardNodeMaterial;
   const asNodeMat = srcMat as Partial<MeshStandardNodeMaterial>;
@@ -89,13 +121,24 @@ function createHeroSlotNodeMaterial(
     uHeroVariation as unknown as Node<'float'>,
     uHeroFx as unknown as Node<'float'>,
   );
+  if (sh9Probes) {
+    sh9Probes.applyToNodeMaterial(nodeMat);
+  }
+  if (!nodeMat.userData?.unlit) {
+    nodeMat.roughnessNode = applyGeometricSpecularAA(
+      nodeMat.roughnessNode ?? materialRoughness,
+    ) as unknown as typeof nodeMat.roughnessNode;
+  }
 
   // Share 1 compiled shader program across all <=32 hero slots of the same archetype material
-  const sharedBaseKey = `HeroSkinned_${archetypeId}_${srcMat.uuid}`;
-  nodeMat.customProgramCacheKey = () =>
-    nodeMat.outputNode
-      ? `${sharedBaseKey}_out_${nodeMat.outputNode.getCacheKey(true)}`
-      : sharedBaseKey;
+  const sharedBaseKey = `HeroSkinned_${archetypeId}_${srcMat.uuid}${sh9Probes ? '_sh9' : ''}`;
+  nodeMat.customProgramCacheKey = () => {
+    const sh9Tag = nodeMat.userData?.sh9ProbesApplied === true && !sh9Probes ? '_sh9' : '';
+    const base = `${sharedBaseKey}${sh9Tag}`;
+    return nodeMat.outputNode
+      ? `${base}_out_${nodeMat.outputNode.getCacheKey(true)}`
+      : base;
+  };
 
   return nodeMat;
 }
@@ -138,6 +181,7 @@ export class HeroSkinningManager {
   };
   private readonly clipDecodeScratch: [number, number] = [0, 0];
   private readonly blendDecodeScratch: [number, number] = [0, 0];
+  private sh9Probes: Sh9ProbeVolumeSet | null = null;
   private activeHeroCount = 0;
 
   constructor(scene: THREE.Scene, maxHeroes: number = RENDER_HERO_MAX_COUNT) {
@@ -147,6 +191,23 @@ export class HeroSkinningManager {
 
   public get currentActiveCount(): number {
     return this.activeHeroCount;
+  }
+
+  /** Attaches pure-UBO SH9 irradiance probes to existing and future pooled hero materials. */
+  public setSh9Probes(sh9Probes: Sh9ProbeVolumeSet | null): void {
+    this.sh9Probes = sh9Probes;
+    if (!sh9Probes) return;
+    for (const arch of this.archetypes.values()) {
+      for (const inst of arch.pool) {
+        for (const mat of inst.ownedMaterials) {
+          sh9Probes.applyToNodeMaterial(mat);
+        }
+      }
+    }
+  }
+
+  public attachSh9Probes(sh9Probes: Sh9ProbeVolumeSet | null): void {
+    this.setSh9Probes(sh9Probes);
   }
 
   /** Registers an animated GLTF / SkinnedMesh hierarchy + clips for hero promotion. */
@@ -257,6 +318,7 @@ export class HeroSkinningManager {
           arch.archetypeId,
           uHeroVariation,
           uHeroFx,
+          this.sh9Probes,
         );
         convertedBySource.set(srcMat, converted);
         ownedMaterials.push(converted);
@@ -265,6 +327,11 @@ export class HeroSkinningManager {
     };
 
     const skinnedMeshes: THREE.SkinnedMesh[] = [];
+    const allMeshes: THREE.Mesh[] = [];
+    const skeletonStates: SkeletonVelocityState[] = [];
+    const skelToState = new Map<THREE.Skeleton, SkeletonVelocityState>();
+    const origOnBeforeRenders: Array<THREE.Object3D['onBeforeRender']> = [];
+
     cloned.traverse((obj) => {
       if ((obj as THREE.SkinnedMesh).isSkinnedMesh) {
         const sm = obj as THREE.SkinnedMesh;
@@ -277,11 +344,39 @@ export class HeroSkinningManager {
           sm.material = convertSlotMaterial(sm.material);
         }
         sm.skeleton.computeBoneTexture();
+        let skelState = skelToState.get(sm.skeleton);
+        if (!skelState) {
+          skelState = {
+            skeleton: sm.skeleton,
+            prevSnap: new Float32Array(sm.skeleton.boneMatrices?.length ?? 0),
+            initialized: false,
+            pendingRenderSync: false,
+          };
+          skelToState.set(sm.skeleton, skelState);
+          skeletonStates.push(skelState);
+        }
+        const resolvedSkelState = skelState;
+        const origOnBeforeRender = sm.onBeforeRender;
+        origOnBeforeRenders.push(origOnBeforeRender);
+        sm.onBeforeRender = function (renderer, scene, camera, geometry, material, group) {
+          // Restore t-1 (or snapped t on swap) right before Skinning.js OnObjectUpdate copies
+          // boneMatrices -> previousBoneMatrices and recomputes current pose via skeleton.update().
+          if (resolvedSkelState.pendingRenderSync) {
+            resolvedSkelState.pendingRenderSync = false;
+            const bm = sm.skeleton.boneMatrices;
+            if (bm && resolvedSkelState.prevSnap.length === bm.length) {
+              bm.set(resolvedSkelState.prevSnap);
+            }
+          }
+          origOnBeforeRender.call(this, renderer, scene, camera, geometry, material, group);
+        };
         skinnedMeshes.push(sm);
+        allMeshes.push(sm);
       } else if ((obj as THREE.Mesh).isMesh) {
         const mesh = obj as THREE.Mesh;
         mesh.castShadow = arch.castShadow;
         mesh.receiveShadow = arch.receiveShadow;
+        allMeshes.push(mesh);
       }
     });
 
@@ -301,6 +396,9 @@ export class HeroSkinningManager {
       root: pivot,
       modelRoot: cloned,
       skinnedMeshes,
+      allMeshes,
+      skeletonStates,
+      origOnBeforeRenders,
       ownedMaterials,
       uHeroVariation,
       uHeroFx,
@@ -308,13 +406,20 @@ export class HeroSkinningManager {
       actions,
       archetypeId: arch.archetypeId,
       entityId: -1,
+      lastRenderedEntityId: -1,
       active: true,
+      wasActivePrevFrame: false,
     };
     arch.pool.push(created);
     return created;
   }
 
-  private poseInstance(inst: PooledHeroInstance, sample: RenderHeroSample): void {
+  private poseInstance(
+    inst: PooledHeroInstance,
+    sample: RenderHeroSample,
+    resetVelocity: boolean,
+  ): void {
+    const entityId = sample.entityId >>> 0;
     inst.root.position.set(sample.posScale[0], sample.posScale[1], sample.posScale[2]);
     const scale = Number.isFinite(sample.posScale[3]) && sample.posScale[3] > 0 ? sample.posScale[3] : 1;
     inst.root.scale.setScalar(scale);
@@ -328,7 +433,6 @@ export class HeroSkinningManager {
       inst.root.quaternion.identity();
     }
     inst.root.visible = true;
-    inst.root.updateMatrixWorld(true);
 
     const [clipAIdx, phaseA] = decodeAnimClipPhase(
       sample.clipPhaseA,
@@ -366,12 +470,68 @@ export class HeroSkinningManager {
     inst.uHeroVariation.value = Number.isFinite(sample.variation) ? sample.variation : 0;
     inst.uHeroFx.value = Number.isFinite(sample.fx) ? sample.fx : 0;
 
-    // Zero-delta update evaluates interpolants directly at action.time without temporal drift
-    inst.mixer.update(0);
-    for (let i = 0; i < inst.skinnedMeshes.length; i++) {
-      const sm = inst.skinnedMeshes[i]!;
-      sm.skeleton.update();
+    // Bug 1 fix: capture t-1 boneMatrices BEFORE mixer/skeleton update overwrites them.
+    for (let i = 0; i < inst.skeletonStates.length; i++) {
+      const state = inst.skeletonStates[i]!;
+      const bm = state.skeleton.boneMatrices;
+      if (!bm) continue;
+      if (state.prevSnap.length !== bm.length) {
+        state.prevSnap = new Float32Array(bm.length);
+      }
+      if (!resetVelocity && state.initialized) {
+        state.prevSnap.set(bm);
+        const pbm = state.skeleton.previousBoneMatrices;
+        if (pbm && pbm.length === bm.length) {
+          pbm.set(bm);
+          if (state.skeleton.previousBoneTexture) {
+            state.skeleton.previousBoneTexture.needsUpdate = true;
+          }
+        }
+      }
     }
+
+    // Zero-delta update evaluates interpolants directly at action.time without temporal drift;
+    // updateMatrixWorld(true) afterwards updates bone.matrixWorld before skeleton.update().
+    inst.mixer.update(0);
+    inst.root.updateMatrixWorld(true);
+
+    for (let i = 0; i < inst.skeletonStates.length; i++) {
+      const state = inst.skeletonStates[i]!;
+      const skel = state.skeleton;
+      skel.update();
+      const bm = skel.boneMatrices;
+      if (bm) {
+        if (state.prevSnap.length !== bm.length) {
+          state.prevSnap = new Float32Array(bm.length);
+        }
+        if (resetVelocity || !state.initialized) {
+          // Bug 2 fix: on hero slot swap/activation, snap previous pose from the newly updated
+          // boneMatrices so VelocityNode produces zero 1-frame teleport streak.
+          state.prevSnap.set(bm);
+          const pbm = skel.previousBoneMatrices;
+          if (pbm && pbm.length === bm.length) {
+            pbm.set(bm);
+            if (skel.previousBoneTexture) {
+              skel.previousBoneTexture.needsUpdate = true;
+            }
+          }
+          state.initialized = true;
+        }
+      }
+      state.pendingRenderSync = true;
+    }
+
+    resetObjectVelocityUserData(inst.root, entityId, resetVelocity);
+    if (inst.modelRoot !== inst.root) {
+      resetObjectVelocityUserData(inst.modelRoot, entityId, resetVelocity);
+    }
+    for (let i = 0; i < inst.allMeshes.length; i++) {
+      const m = inst.allMeshes[i]!;
+      if (m !== (inst.modelRoot as THREE.Object3D) && m !== (inst.root as THREE.Object3D)) {
+        resetObjectVelocityUserData(m, entityId, resetVelocity);
+      }
+    }
+    inst.lastRenderedEntityId = entityId;
   }
 
   /**
@@ -380,6 +540,7 @@ export class HeroSkinningManager {
   public syncFromArena(arenaSync: WasmRenderArenaSync, heroCount: number): number {
     for (const arch of this.archetypes.values()) {
       for (const inst of arch.pool) {
+        inst.wasActivePrevFrame = inst.active;
         inst.active = false;
       }
     }
@@ -401,7 +562,9 @@ export class HeroSkinningManager {
       if (existing && existing.archetypeId === archId && !existing.active) {
         existing.active = true;
         this.matchedScratch[i] = existing;
-        this.poseInstance(existing, this.heroSample);
+        const resetVelocity =
+          !existing.wasActivePrevFrame || existing.lastRenderedEntityId !== entityId;
+        this.poseInstance(existing, this.heroSample, resetVelocity);
         posedCount += 1;
       } else {
         this.matchedScratch[i] = null;
@@ -430,7 +593,9 @@ export class HeroSkinningManager {
       if (!this.entityToInstance.has(entityId)) {
         this.entityToInstance.set(entityId, inst);
       }
-      this.poseInstance(inst, this.heroSample);
+      const resetVelocity =
+        !inst.wasActivePrevFrame || inst.lastRenderedEntityId !== entityId;
+      this.poseInstance(inst, this.heroSample, resetVelocity);
       posedCount += 1;
     }
 
@@ -438,6 +603,9 @@ export class HeroSkinningManager {
       for (const inst of arch.pool) {
         if (!inst.active) {
           inst.root.visible = false;
+          for (let s = 0; s < inst.skeletonStates.length; s++) {
+            inst.skeletonStates[s]!.pendingRenderSync = false;
+          }
         }
       }
     }
@@ -450,6 +618,13 @@ export class HeroSkinningManager {
     inst.mixer.stopAllAction();
     inst.mixer.uncacheRoot(inst.modelRoot);
     this.scene.remove(inst.root);
+    for (let i = 0; i < inst.skinnedMeshes.length; i++) {
+      const sm = inst.skinnedMeshes[i]!;
+      const orig = inst.origOnBeforeRenders[i];
+      if (orig) {
+        sm.onBeforeRender = orig;
+      }
+    }
     for (const mat of inst.ownedMaterials) {
       mat.dispose();
     }

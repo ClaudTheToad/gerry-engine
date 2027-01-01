@@ -22,8 +22,12 @@ async function runSandboxAudioGate04(
 function hideBootCurtain(): void {
   const curtain = document.getElementById('ge-boot-curtain');
   if (!curtain) return;
-  curtain.setAttribute('data-ready', 'true');
-  curtain.setAttribute('aria-hidden', 'true');
+  if (curtain.getAttribute('data-ready') !== 'true') {
+    curtain.setAttribute('data-ready', 'true');
+  }
+  if (curtain.getAttribute('aria-hidden') !== 'true') {
+    curtain.setAttribute('aria-hidden', 'true');
+  }
 }
 
 function mountInspectorCompanion(): void {
@@ -38,7 +42,7 @@ function mountInspectorCompanion(): void {
 
   const title = document.createElement('h1');
   title.className = 'ge-foundry-title';
-  title.textContent = 'GERRY ENGINE v0.6.2 — LIVE INSPECTOR COMPANION';
+  title.textContent = 'GERRY ENGINE v0.6.5 — LIVE INSPECTOR COMPANION';
 
   const badge = document.createElement('span');
   badge.className = 'ge-foundry-badge';

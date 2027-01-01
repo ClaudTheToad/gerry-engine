@@ -1642,7 +1642,15 @@ export class ClusteredLightingSystem {
 
     // Single shared Z-bin + 2D tile bitmask traversal executed ONCE per fragment via `.once()`
     const evaluateDecalsOnce = (
-      Fn(() => {
+      Fn((builder: NodeBuilder) => {
+        const ctx = (
+          builder as unknown as {
+            context?: Record<string, Node<'float'> | undefined>;
+          }
+        )?.context;
+        const taaMipScale = ctx?.taaMipScale;
+        const taaDataMipScale = ctx?.taaDataMipScale ?? taaMipScale;
+
         const albedoAccum = vec3(0.0, 0.0, 0.0).toVar();
         const albedoTrans = float(1.0).toVar();
         const rmAccum = vec2(0.0, 0.0).toVar();
@@ -1734,6 +1742,18 @@ export class ClusteredLightingSystem {
                             };
                             const duvDx = clampDecalGrad(dWorldPosDx).toConst();
                             const duvDy = clampDecalGrad(dWorldPosDy).toConst();
+                            const cDuvDx = taaMipScale
+                              ? (duvDx.mul(taaMipScale) as unknown as Node<'vec2'>)
+                              : duvDx;
+                            const cDuvDy = taaMipScale
+                              ? (duvDy.mul(taaMipScale) as unknown as Node<'vec2'>)
+                              : duvDy;
+                            const dDuvDx = taaDataMipScale
+                              ? (duvDx.mul(taaDataMipScale) as unknown as Node<'vec2'>)
+                              : duvDx;
+                            const dDuvDy = taaDataMipScale
+                              ? (duvDy.mul(taaDataMipScale) as unknown as Node<'vec2'>)
+                              : duvDy;
 
                             const tintInt = uint(w4.x);
                             const tintRgb = vec3(
@@ -1750,7 +1770,7 @@ export class ClusteredLightingSystem {
 
                             const albedoTexel = this.decalAlbedoNode
                               .sample(atlasUv)
-                              .grad(duvDx, duvDy) as unknown as Node<'vec4'>;
+                              .grad(cDuvDx, cDuvDy) as unknown as Node<'vec4'>;
                             const alpha = clamp(albedoTexel.a.mul(opacity).mul(zFade), float(0.0), float(1.0)).toConst();
 
                             If(alpha.greaterThan(float(0.004)), () => {
@@ -1763,7 +1783,7 @@ export class ClusteredLightingSystem {
                               If(bitAnd(flags, uint(4)).notEqual(uint(0)), () => {
                                 const ormTexel = this.decalOrmNode
                                   .sample(atlasUv)
-                                  .grad(duvDx, duvDy) as unknown as Node<'vec4'>;
+                                  .grad(dDuvDx, dDuvDy) as unknown as Node<'vec4'>;
                                 rmAccum.x.assign(mix(rmAccum.x, ormTexel.g.mul(roughScale), alpha));
                                 rmAccum.y.assign(mix(rmAccum.y, ormTexel.b.mul(metalScale), alpha));
                                 rmTrans.mulAssign(float(1.0).sub(alpha));
@@ -1774,7 +1794,7 @@ export class ClusteredLightingSystem {
                                   const nTs = (
                                     this.decalNormalNode
                                       .sample(atlasUv)
-                                      .grad(duvDx, duvDy) as unknown as Node<'vec4'>
+                                      .grad(dDuvDx, dDuvDy) as unknown as Node<'vec4'>
                                   ).xyz
                                     .mul(2.0)
                                     .sub(1.0);

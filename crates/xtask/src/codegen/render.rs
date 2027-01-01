@@ -93,6 +93,11 @@ export const STATIC_BOX_COLLIDER_BYTE_OFFSETS = {{
   halfExtents: {off_sb_half},
   meta: {off_sb_meta},
 }} as const;
+
+export const RENDER_META_ABI_VERSION = 0x{RENDER_META_ABI_VERSION:08x} as const;
+export const RENDER_ENTITY_META_INDEX_MASK = 0x{RENDER_ENTITY_META_INDEX_MASK:08x} as const;
+export const RENDER_ENTITY_META_EPOCH_SHIFT = {RENDER_ENTITY_META_EPOCH_SHIFT} as const;
+export const RENDER_ENTITY_META_MAX_ENTRIES = {RENDER_ENTITY_META_MAX_ENTRIES} as const;
 "#
     )
 }

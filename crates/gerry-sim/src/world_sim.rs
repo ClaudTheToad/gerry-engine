@@ -9,14 +9,15 @@ use crate::anim::AnimWorld;
 use crate::aosoa::AoSoAWorld;
 use crate::arena::FrameBumpArena;
 use crate::commands::{
-    drain_and_apply_commands, flush_collision_and_voice_events, reset_event_buffer_frame,
+    drain_and_apply_commands_with_polish, flush_collision_and_voice_events,
+    reset_event_buffer_frame,
 };
 use crate::entities::EntityRegistry;
 use crate::hierarchy::TransformHierarchy;
 use crate::nav::{NavCmdQueue, NavWorld};
 use crate::physics::{det_cos_sin, PhysicsBackend, PhysicsCollisionEvent, TIER_A_RIGID_BODY_COUNT};
 use crate::simd_kernels::{
-    cull_and_compact_visible_instances_with_anim, step_anim_phase_simd, step_tier_b_entities_simd,
+    cull_and_compact_visible_instances_full, step_anim_phase_simd, step_tier_b_entities_simd,
     step_tier_b_nav_entities_filtered_simd, FrustumPlanes, MAX_CAMERA_ASPECT, MAX_CAMERA_FOV_Y_RAD,
     MIN_CAMERA_ASPECT, MIN_CAMERA_FAR_SPAN, MIN_CAMERA_FOV_Y_RAD, MIN_CAMERA_NEAR,
 };
@@ -39,9 +40,10 @@ use gerry_abi::{
     GAME_WORLD_MODE_STRESS, RENDER_FRAME_MAGIC, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
     STATIC_SCENE_BOX_COUNT, WORLD_FLAG_AI_ENABLED, WORLD_FLAG_BUILTIN_FIRE,
     WORLD_FLAG_BUILTIN_PLAYER, WORLD_FLAG_HIERARCHY_ENABLED, WORLD_FLAG_NAV_ENABLED,
-    WORLD_FLAG_STRESS_DEMO,
+    WORLD_FLAG_POLISH_ENABLED, WORLD_FLAG_STRESS_DEMO,
 };
-use glam::{Quat, Vec3};
+use gerry_polish::{FrameTelemetryRing, PolishWorld, RendererBackendKind};
+use glam::{Quat, Vec2, Vec3};
 
 /// Exact 50,000 dynamic entities (`10,000` Tier-A Rapier bodies + `40,000` Tier-B SIMD AoSoA).
 pub const STRESS_TOTAL_ENTITIES: u32 = 50_000;
@@ -321,6 +323,24 @@ pub struct ApiRuntimeBuffers<'a> {
     pub slice_header: &'a mut SliceStateHeader,
 }
 
+#[inline(never)]
+pub(crate) fn alloc_default_polish_world(fov_y_rad: f32) -> Box<PolishWorld> {
+    let mut pw = Box::new(PolishWorld::new(
+        RendererBackendKind::WebGpu,
+        FrameTelemetryRing::DEFAULT_TARGET_US,
+        256 * 1024 * 1024,
+        false,
+    ));
+    pw.bucket_lod_tier.fill(255);
+    #[cfg(feature = "deterministic")]
+    pw.governor.set_deterministic_lock(true);
+    let half = 0.5 * fov_y_rad.clamp(MIN_CAMERA_FOV_Y_RAD, MAX_CAMERA_FOV_Y_RAD);
+    let sc = Vec2::from_angle(half);
+    let tan_half = (sc.y / sc.x.max(1.0e-6)).max(1.0e-4);
+    pw.set_projection(pw.viewport_height_px, tan_half);
+    pw
+}
+
 /// Top-level monomorphized Simulation Coordinator owning the physics solver, acoustic scheduler,
 /// Fiedler timestep accumulator, and player camera state.
 pub struct WorldSimulation<B: PhysicsBackend> {
@@ -333,6 +353,8 @@ pub struct WorldSimulation<B: PhysicsBackend> {
     pub entities: Option<Box<EntityRegistry>>,
     pub anim: Option<Box<AnimWorld>>,
     pub hierarchy: Option<Box<TransformHierarchy>>,
+    pub polish: Option<Box<PolishWorld>>,
+    pub locked_cull_pose: Option<(Vec3, Quat)>,
     #[cfg(feature = "vertical-slice")]
     pub slice: Option<Box<SliceWorld>>,
     pub mode: u32,
@@ -368,6 +390,8 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             entities: None,
             anim: None,
             hierarchy: None,
+            polish: None,
+            locked_cull_pose: None,
             #[cfg(feature = "vertical-slice")]
             slice: None,
             mode: GAME_WORLD_MODE_STRESS,
@@ -421,6 +445,13 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             .get_or_insert_with(|| AiWorld::boxed_with_budget(budget, seed))
     }
 
+    /// Lazily allocates [`PolishWorld`] on the heap (zero `.bss` / heap cost when disabled).
+    pub fn ensure_polish(&mut self) -> &mut PolishWorld {
+        let fov_y = self.camera.fov_y_rad;
+        self.polish
+            .get_or_insert_with(|| alloc_default_polish_world(fov_y))
+    }
+
     /// Estimates dynamic heap bytes held by simulation subsystems (zero-alloc read-only helper).
     pub fn estimated_heap_bytes(&self) -> u32 {
         let mut total = self.physics.estimated_heap_bytes() as u64;
@@ -438,6 +469,9 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         }
         if self.hierarchy.is_some() {
             total = total.saturating_add(core::mem::size_of::<TransformHierarchy>() as u64);
+        }
+        if self.polish.is_some() {
+            total = total.saturating_add(core::mem::size_of::<PolishWorld>() as u64);
         }
         #[cfg(feature = "vertical-slice")]
         if self.slice.is_some() {
@@ -485,6 +519,8 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         self.entities = None;
         self.anim = None;
         self.hierarchy = None;
+        self.polish = None;
+        self.locked_cull_pose = None;
         #[cfg(feature = "vertical-slice")]
         {
             self.slice = None;
@@ -835,6 +871,15 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         {
             self.hierarchy = Some(TransformHierarchy::boxed_new());
         }
+        if (config.flags & WORLD_FLAG_POLISH_ENABLED) != 0
+            && self.polish.is_none()
+            && self
+                .estimated_heap_bytes()
+                .saturating_add(core::mem::size_of::<PolishWorld>() as u32)
+                <= heap_budget
+        {
+            self.polish = Some(alloc_default_polish_world(self.camera.fov_y_rad));
+        }
 
         self.last_listener_pos = self.camera.curr_pos;
         self.last_listener_rot = self.camera.orientation();
@@ -904,6 +949,12 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         self.frame_count = 0;
         self.pending_pressed_latch = 0;
         self.pending_slice_restart = false;
+        self.locked_cull_pose = None;
+        if let Some(p) = self.polish.as_deref_mut() {
+            p.lod_state.reset();
+            p.cull_policy.lock_cull = false;
+            p.bucket_lod_tier.fill(255);
+        }
         reset_event_buffer_frame(event_buf, 0);
 
         let slice_scene = crate::slice::level::build_slice_static_scene();
@@ -985,7 +1036,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         for i in 0..ticks {
             arena.reset();
             if i == 0 {
-                let _ = drain_and_apply_commands(
+                let _ = drain_and_apply_commands_with_polish(
                     api.cmd_buf,
                     api.event_buf,
                     self.entities.as_deref_mut(),
@@ -999,6 +1050,8 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                     &self.cohort_ai_words,
                     self.anim.as_deref_mut(),
                     &mut self.hierarchy,
+                    &mut self.polish,
+                    &mut self.locked_cull_pose,
                     #[cfg(feature = "vertical-slice")]
                     self.slice.as_deref_mut(),
                     &mut self.camera,
@@ -1052,6 +1105,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         render_header: &mut RenderFrameHeader,
         render_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
         render_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+        render_entity_meta: Option<&mut [u32; RENDER_MAX_INSTANCES]>,
         audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
         wasm_memory_pages: u32,
         preserve_outbox: bool,
@@ -1065,6 +1119,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             render_header,
             render_instances,
             render_buckets,
+            render_entity_meta,
             audio_outbox,
             wasm_memory_pages,
             preserve_outbox,
@@ -1118,6 +1173,36 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
         wasm_memory_pages: u32,
     ) {
+        self.init_world_with_scene_and_meta(
+            scene,
+            pending_projection,
+            nav_queue,
+            aosoa,
+            arena,
+            render_header,
+            render_instances,
+            render_buckets,
+            None,
+            audio_outbox,
+            wasm_memory_pages,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn init_world_with_scene_and_meta(
+        &mut self,
+        scene: &StaticScene,
+        pending_projection: Option<CameraProjection>,
+        nav_queue: Option<&mut NavCmdQueue>,
+        aosoa: &mut AoSoAWorld,
+        arena: &mut FrameBumpArena,
+        render_header: &mut RenderFrameHeader,
+        render_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
+        render_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+        render_entity_meta: Option<&mut [u32; RENDER_MAX_INSTANCES]>,
+        audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
+        wasm_memory_pages: u32,
+    ) {
         self.nav = None;
         self.ai = None;
         self.ai_budget = AiBudgetConfig::balanced();
@@ -1125,6 +1210,8 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         self.entities = None;
         self.anim = None;
         self.hierarchy = None;
+        self.polish = None;
+        self.locked_cull_pose = None;
         #[cfg(feature = "vertical-slice")]
         {
             self.slice = None;
@@ -1256,6 +1343,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             render_header,
             render_instances,
             render_buckets,
+            render_entity_meta,
             wasm_memory_pages,
         );
     }
@@ -1284,6 +1372,37 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             render_header,
             render_instances,
             render_buckets,
+            None,
+            audio_outbox,
+            wasm_memory_pages,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_frame_with_meta(
+        &mut self,
+        dt_seconds: f32,
+        input: &mut InputFrameState,
+        aosoa: &mut AoSoAWorld,
+        arena: &mut FrameBumpArena,
+        render_header: &mut RenderFrameHeader,
+        render_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
+        render_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+        render_entity_meta: Option<&mut [u32; RENDER_MAX_INSTANCES]>,
+        audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
+        wasm_memory_pages: u32,
+    ) -> u32 {
+        self.step_frame_internal(
+            dt_seconds,
+            input,
+            aosoa,
+            arena,
+            render_header,
+            render_instances,
+            render_buckets,
+            render_entity_meta,
             audio_outbox,
             wasm_memory_pages,
             false,
@@ -1303,6 +1422,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         render_header: &mut RenderFrameHeader,
         render_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
         render_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+        render_entity_meta: Option<&mut [u32; RENDER_MAX_INSTANCES]>,
         audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
         wasm_memory_pages: u32,
     ) -> u32 {
@@ -1314,6 +1434,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             render_header,
             render_instances,
             render_buckets,
+            render_entity_meta,
             audio_outbox,
             wasm_memory_pages,
             true,
@@ -1331,6 +1452,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         render_header: &mut RenderFrameHeader,
         render_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
         render_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+        render_entity_meta: Option<&mut [u32; RENDER_MAX_INSTANCES]>,
         audio_outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
         wasm_memory_pages: u32,
         preserve_outbox: bool,
@@ -1348,7 +1470,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                 api.cmd_buf.header.frame_dt_bits = dt_seconds.to_bits();
             }
             reset_event_buffer_frame(api.event_buf, epoch);
-            let _ = drain_and_apply_commands(
+            let _ = drain_and_apply_commands_with_polish(
                 api.cmd_buf,
                 api.event_buf,
                 self.entities.as_deref_mut(),
@@ -1362,6 +1484,8 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
                 &self.cohort_ai_words,
                 self.anim.as_deref_mut(),
                 &mut self.hierarchy,
+                &mut self.polish,
+                &mut self.locked_cull_pose,
                 #[cfg(feature = "vertical-slice")]
                 self.slice.as_deref_mut(),
                 &mut self.camera,
@@ -1554,6 +1678,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             render_header,
             render_instances,
             render_buckets,
+            render_entity_meta,
             anim_hdr_opt,
             wasm_memory_pages,
         );
@@ -1840,6 +1965,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         render_header: &mut RenderFrameHeader,
         render_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
         render_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+        render_entity_meta: Option<&mut [u32; RENDER_MAX_INSTANCES]>,
         wasm_memory_pages: u32,
     ) {
         self.publish_render_frame_with_anim(
@@ -1849,6 +1975,7 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             render_header,
             render_instances,
             render_buckets,
+            render_entity_meta,
             None,
             wasm_memory_pages,
         );
@@ -1863,15 +1990,25 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
         render_header: &mut RenderFrameHeader,
         render_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
         render_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+        render_entity_meta: Option<&mut [u32; RENDER_MAX_INSTANCES]>,
         anim_header: Option<&mut RenderAnimHeader>,
         wasm_memory_pages: u32,
     ) {
         let cam_pos = self.camera.interpolated_pos(interp_alpha);
         let cam_rot = self.camera.interpolated_orientation(interp_alpha);
+        let (cull_pos, cull_rot) = if self
+            .polish
+            .as_ref()
+            .is_some_and(|p| p.cull_policy.lock_cull)
+        {
+            *self.locked_cull_pose.get_or_insert((cam_pos, cam_rot))
+        } else {
+            (cam_pos, cam_rot)
+        };
         // `3.5m` shadow padding retains near-frustum off-screen shadow casters
         let frustum = FrustumPlanes::from_camera(
-            cam_pos,
-            cam_rot,
+            cull_pos,
+            cull_rot,
             self.camera.fov_y_rad,
             self.camera.aspect_ratio,
             self.camera.near_plane,
@@ -1879,17 +2016,19 @@ impl<B: PhysicsBackend> WorldSimulation<B> {
             3.5,
         );
 
-        let (visible_count, bucket_count) = cull_and_compact_visible_instances_with_anim(
+        let (visible_count, bucket_count) = cull_and_compact_visible_instances_full(
             aosoa,
             &frustum,
             interp_alpha,
-            cam_pos.to_array(),
+            cull_pos.to_array(),
             arena,
             render_instances,
             render_buckets,
+            render_entity_meta,
             self.anim.as_deref_mut(),
             anim_header,
             self.entities.as_deref(),
+            self.polish.as_deref_mut(),
         );
 
         #[cfg(target_arch = "wasm32")]

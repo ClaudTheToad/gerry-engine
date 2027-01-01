@@ -11,6 +11,8 @@ import {
   AI_STATS_BYTE_OFFSETS,
   AI_STATS_BYTES,
   AiFlightRecordKind,
+  COHORT_ARCHETYPE_BYTE_OFFSETS,
+  COHORT_ARCHETYPE_BYTES,
   DEBUG_DRAW_BUFFER_BYTE_OFFSETS,
   DEBUG_DRAW_BUFFER_HEADER_BYTE_OFFSETS,
   DEBUG_DRAW_BUFFER_HEADER_BYTES,
@@ -28,6 +30,7 @@ import {
   GAME_EVENT_BYTE_OFFSETS,
   GAME_EVENT_BYTES,
   GAME_EVENT_MAGIC,
+  GAME_MAX_COHORTS,
   GAME_NONE_ENTITY,
   GAME_UI_SLOTS,
   GERRY_ABI_VERSION,
@@ -53,6 +56,45 @@ import {
   PHYSICS_QUERY_MAGIC,
   PHYSICS_QUERY_REQ_CAP,
   PHYSICS_QUERY_REQUEST_BYTE_OFFSETS,
+  POLISH_ABI_VERSION,
+  POLISH_BOOT_PHASE_BOOTSTRAP,
+  POLISH_BOOT_PHASE_PIPELINE_WARMUP,
+  POLISH_BOOT_PHASE_PRE_INSTANTIATE,
+  POLISH_BOOT_PHASE_READY,
+  POLISH_BOOT_PHASE_SCENE_DECODE,
+  POLISH_BOOT_PHASE_WASM_DEVICE,
+  POLISH_BOUND_CPU,
+  POLISH_BOUND_GPU,
+  POLISH_CMD_RING_BUFFER_BYTE_OFFSETS,
+  POLISH_CMD_RING_HEADER_BYTE_OFFSETS,
+  POLISH_CMD_RING_MAGIC,
+  POLISH_CULL_COMMAND_BYTE_OFFSETS,
+  POLISH_CULL_POLICY_FLAG_FORCE_EVAL,
+  POLISH_CULL_POLICY_FLAG_PER_ENTITY_LOD,
+  POLISH_CULL_POLICY_FLAG_SUBPIXEL,
+  POLISH_GOVERNOR_CFG_FLAG_DETERMINISTIC_LOCK,
+  POLISH_GOVERNOR_COMMAND_BYTE_OFFSETS,
+  POLISH_GOVERNOR_MODE_AUTO_ALL,
+  POLISH_GOVERNOR_MODE_AUTO_MOBILE_ONLY,
+  POLISH_GOVERNOR_MODE_OFF,
+  POLISH_LOD_COMMAND_BYTE_OFFSETS,
+  POLISH_MAGIC,
+  POLISH_MAX_BUCKET_SPECS,
+  POLISH_MAX_RESIDENCY_CMDS,
+  POLISH_RESIDENCY_CMD_BYTE_OFFSETS,
+  POLISH_RESIDENCY_CMD_BYTES,
+  POLISH_RESIDENCY_FLAG_CHUNK_LOD,
+  POLISH_RESIDENCY_FLAG_GLB_MESH,
+  POLISH_RESIDENCY_FLAG_KTX2_TEX,
+  POLISH_RESIDENCY_FLAG_PINNED,
+  POLISH_RESIDENCY_OP_DOWNGRADE_LOD,
+  POLISH_RESIDENCY_OP_EVICT,
+  POLISH_RESIDENCY_OP_LOAD,
+  POLISH_RESIDENCY_OP_RETIRE_DISPOSE,
+  POLISH_RESIDENCY_OP_UPGRADE_LOD,
+  POLISH_SNAPSHOT_BYTE_OFFSETS,
+  POLISH_SNAPSHOT_BYTES,
+  POLISH_SNAPSHOT_FLAG_ENABLED,
   PQ_FLAG_SOLID,
   PQ_HIT_DYNAMIC,
   PQ_HIT_SENSOR,
@@ -83,9 +125,11 @@ import {
   SLICE_STATE_MAGIC,
   STATIC_BOX_COLLIDER_DESC_FLOATS,
   SimFeatureId,
+  WORLD_BUILD_TABLES_BYTE_OFFSETS,
   WORLD_CONFIG_BYTE_OFFSETS,
   WORLD_CONFIG_BYTES,
   WORLD_FLAG_BUILTIN_PLAYER,
+  WORLD_FLAG_POLISH_ENABLED,
   encodeQ24_8,
   encodeSnorm16,
   supportsWasmRelaxedSimd,
@@ -98,20 +142,28 @@ import {
 } from '@gerry-engine/audio-host';
 import type { InputTransport } from '@gerry-engine/platform-input';
 import {
+  type BootWarmupCohortSpec,
   type CameraProjectionMode,
   type CameraProjectionOptions,
+  type CohortLodSpecSnapshot,
   type DecalAtlasConfig,
   type DynamicLightDesc,
+  type EngineFrameStats,
   type EngineRenderDiagnostics,
   EngineRenderer,
   type HudTelemetrySnapshot,
   type NavDebugLayerOptions,
   type NavInfoSnapshot,
+  type PolishGovernorControls,
   type ProjectWorldAabbResult,
   type ProjectedDecalDesc,
   type QualityPreset,
   type RenderBackendKind,
+  type RenderEntityMetaSource,
   type RendererOverlaysVisibility,
+  type ResidencyPlannerAdapter,
+  type ResidencyPlannerCommand,
+  type ResidencyPlannerOp,
   type StaticWorldChunkHandle,
   type StaticWorldChunkOptions,
   type VisualDebugMode,
@@ -163,6 +215,9 @@ import type {
   InspectStaticColliderRecord,
   InspectStaticCollidersResult,
   InspectorInputInjection,
+  PolishBootPhaseName,
+  PolishBoundClassification,
+  PolishGovernorModeName,
   SimFeatureEntry,
   SimWasmExports,
   StepTicksResult,
@@ -178,6 +233,7 @@ import { loadSimWasmModule } from './wasm-loader';
 import {
   LOOK_DEV_PRESETS,
   resolveLookDev,
+  type LookAaMode,
   type LookDevConfig,
   type LookDevPatch,
   type LookPresetName,
@@ -395,6 +451,15 @@ export class EngineRuntimeCore {
     activeDecals: number;
     vramTexturesBytes: number;
     shaderErrors: number;
+    pcssActive?: boolean;
+    ssrActive?: boolean;
+    ssilvbActive?: boolean;
+    ssilvbVramBytes?: number;
+    sh9EffectiveIntensity?: number;
+    hiZActive?: boolean;
+    aaModeResolved?: LookAaMode;
+    taaRenderScale?: number;
+    occludedInstances?: number;
   } = {
     drawCalls: 0,
     triangles: 0,
@@ -423,12 +488,95 @@ export class EngineRuntimeCore {
   private readonly evenInterpRing = new Float32Array(SAMPLE_RING_CAPACITY);
   private evenInterpCount = 0;
 
-  // Pre-allocated HUD telemetry object mutated in-place every frame (0 heap allocations)
+  // Pre-allocated HUD telemetry & Feature 11 entity-meta source wrapper (0 per-frame heap allocs)
+  private readonly entityMetaSourceRef: { simExports: SimWasmExports | null } = {
+    simExports: null,
+  };
   private readonly hudTelemetry: HudTelemetrySnapshot;
   private lastCameraPos: [number, number, number] = [0, 7.5, 30];
   private lastCameraQuat: [number, number, number, number] = [0, 0, 0, 1];
   private currentLook: LookDevConfig = LOOK_DEV_PRESETS['foundry-breach'];
   private lastRendererLookRef: LookDevConfig | null = null;
+
+  // Stage 3B Polish runtime state (strictly zero-alloc per frame)
+  private readonly polishEnabled: boolean;
+  private readonly isMobileDevice: boolean;
+  private governorMode: PolishGovernorModeName;
+  private isDeterministicLock: boolean;
+  private lockCullEnabled: boolean;
+  private currentViewportWidth: number;
+  private currentViewportHeight: number;
+  private currentPixelRatio: number;
+  private readonly effectiveMaxTextureVramBytes: number;
+  private cachedPolishBucketBuffer: ArrayBufferLike | null = null;
+  private cachedPolishBucketOffset = -1;
+  private cachedPolishBucketTiers: Uint8Array | null = null;
+  private lastSyncedCohortLodSpecs: readonly CohortLodSpecSnapshot[] | null = null;
+  private polishSnapshotValid = false;
+  private lastTtffMs = -1;
+  private lastTtiMs = -1;
+  private lastWarmupMs = -1;
+  private readonly compileCounts: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+  private readonly frameStatsScratch: EngineFrameStats = {
+    directDrawCalls: 0,
+    indirectDrawCalls: 0,
+    totalDrawCalls: 0,
+    triangles: 0,
+    gpuPassUs: 0,
+    gpuTimerSupported: false,
+  };
+  private readonly governorControlsScratch: {
+    renderScale: number;
+    lodBias: number;
+    vfxBudgetScale: number;
+  } = {
+    renderScale: 1,
+    lodBias: 1,
+    vfxBudgetScale: 1,
+  };
+  private readonly polishMetricsScratch: {
+    frameP50Ms: number;
+    frameP95Ms: number;
+    frameP99Ms: number;
+    frameMaxMs: number;
+    gpuP95Ms: number;
+    hitchCount: number;
+    compileCanvas2d: number;
+    compileMeshLoad: number;
+    compileSurfaceAdd: number;
+    compileDrawMiss: number;
+    compileAsyncSpec: number;
+    polishGovernorTier: number;
+    polishRenderScale: number;
+    polishLodBias: number;
+    polishVfxBudgetScale: number;
+    polishBoundClassification: PolishBoundClassification;
+    polishVramUsedKiB: number;
+    polishVramBudgetKiB: number;
+    polishEvictions: number;
+    polishSubpixelCulled: number;
+  } = {
+    frameP50Ms: 0,
+    frameP95Ms: 0,
+    frameP99Ms: 0,
+    frameMaxMs: 0,
+    gpuP95Ms: 0,
+    hitchCount: 0,
+    compileCanvas2d: 0,
+    compileMeshLoad: 0,
+    compileSurfaceAdd: 0,
+    compileDrawMiss: 0,
+    compileAsyncSpec: 0,
+    polishGovernorTier: 0,
+    polishRenderScale: 1,
+    polishLodBias: 1,
+    polishVfxBudgetScale: 1,
+    polishBoundClassification: 'balanced',
+    polishVramUsedKiB: 0,
+    polishVramBudgetKiB: 0,
+    polishEvictions: 0,
+    polishSubpixelCulled: 0,
+  };
 
   public constructor(options: EngineRuntimeCoreOptions) {
     this.options = options;
@@ -437,6 +585,26 @@ export class EngineRuntimeCore {
     this.audioTransport = options.audioTransport;
     this.hostMode = options.hostMode;
     this.hudEnabled = options.enableHud ?? true;
+    this.polishEnabled = options.polish?.enabled !== false;
+    this.currentViewportWidth = Math.max(1, options.width);
+    this.currentViewportHeight = Math.max(1, options.height);
+    this.currentPixelRatio = options.pixelRatio ?? 1;
+    this.lockCullEnabled = Boolean(options.lockCull ?? options.polish?.lockCull);
+    this.governorMode =
+      options.polish?.governorMode ?? options.polish?.governor?.mode ?? 'auto-mobile-only';
+    const explicitGovernorMode =
+      options.polish?.governorMode ?? options.polish?.governor?.mode;
+    this.isMobileDevice = Boolean(
+      options.polish?.isMobile ?? (options.quality === 'mobile-balanced'),
+    );
+    this.isDeterministicLock = Boolean(
+      this.headless ||
+        options.deterministic ||
+        options.replay ||
+        options.polish?.governor?.deterministicLock ||
+        this.governorMode === 'off' ||
+        (options.seed !== undefined && explicitGovernorMode === undefined),
+    );
     if (options.audioSuspended !== undefined) {
       this.audioTransport.setSuspended?.(options.audioSuspended);
     }
@@ -448,6 +616,7 @@ export class EngineRuntimeCore {
     const effectiveMaxTextureVramBytes =
       options.maxTextureVramBytes ??
       (effectiveQuality === 'mobile-balanced' ? 256 * 1024 * 1024 : 512 * 1024 * 1024);
+    this.effectiveMaxTextureVramBytes = effectiveMaxTextureVramBytes;
 
     this.renderer = new EngineRenderer({
       canvas: options.canvas,
@@ -564,6 +733,15 @@ export class EngineRuntimeCore {
       );
     }
 
+    const bootStartMs = performance.now();
+    this.lastTtffMs = -1;
+    this.lastTtiMs = -1;
+    this.lastWarmupMs = -1;
+    this.compileCounts.fill(0);
+    this.polishSnapshotValid = false;
+    this.lastSyncedCohortLodSpecs = null;
+    this.emitBootProgress('bootstrap', POLISH_BOOT_PHASE_BOOTSTRAP, 500, 'Initializing engine...');
+
     const loadSimWasm = async (): Promise<SimWasmExports> => {
       const loaded = await loadSimWasmModule({
         simWasmBaseUrl: this.options.simWasmBaseUrl,
@@ -614,10 +792,21 @@ export class EngineRuntimeCore {
       }
 
       this.refreshFeatureTable(simExports);
+      const entityMetaSource = this.syncEntityMetaSource(simExports);
+      if (!this.headless) {
+        this.renderer.setEntityMetaSource?.(entityMetaSource);
+      }
 
       this.lastWasmBuffer = simExports.memory.buffer;
       this.lastWasmBytes = simExports.memory.buffer.byteLength;
       this.memoryGrowCount = 0;
+
+      this.emitBootProgress(
+        'wasm-device',
+        POLISH_BOOT_PHASE_WASM_DEVICE,
+        2000,
+        'Simulation & GPU device ready',
+      );
 
       // Load optional GCOL, `.gscene.json`, or `.gscnb` container BEFORE `onBeforeInit`,
       // and defer `sim_scene_commit` until AFTER `onBeforeInit` so `addStaticBox()` never silently
@@ -736,6 +925,8 @@ export class EngineRuntimeCore {
         sceneBundleEntries,
         enableIndirectCulling: this.options.enableIndirectCulling,
         indirectCullingMinInstances: this.options.indirectCullingMinInstances,
+        ...(this.options.polish !== undefined ? { polish: this.options.polish } : {}),
+        ...(this.lockCullEnabled ? { lockCull: true } : {}),
         setStagedSceneGcolBytes: (bytes: Uint8Array | undefined) => {
           stagedGcolBytes = bytes;
         },
@@ -770,16 +961,28 @@ export class EngineRuntimeCore {
       }
 
       // 1. Initialize world (`sim_init_configured` when game/scene configured and exported, else back-compatible `sim_init`)
-      if (
+      const useConfigured =
         typeof simExports.sim_init_configured === 'function' &&
-        (this.options.useConfiguredInit || stagedGcolBytes !== undefined || this.options.gameHost !== undefined)
-      ) {
-        simExports.sim_init_configured();
+        (this.options.useConfiguredInit ||
+          stagedGcolBytes !== undefined ||
+          this.options.gameHost !== undefined);
+      if (useConfigured) {
+        this.syncWorldConfigPolishFlag(simExports);
+        simExports.sim_init_configured!();
       } else {
         simExports.sim_init();
       }
       this.checkWasmMemoryGrowth(simExports);
+      if (this.polishEnabled) {
+        simExports.polish_boot_advance?.(POLISH_BOOT_PHASE_SCENE_DECODE, 3500, 0);
+      }
       this.refreshFeatureTable(simExports);
+      this.emitBootProgress(
+        'scene-decode',
+        POLISH_BOOT_PHASE_SCENE_DECODE,
+        3500,
+        'Decoding scene & assets...',
+      );
 
       await this.options.gameHost?.onInit?.(this.gameContext);
 
@@ -836,6 +1039,12 @@ export class EngineRuntimeCore {
       // 3. Apply any resize that arrived during async init, then sync camera frustum to Wasm
       const effectiveW = this.pendingResize ? this.pendingResize.width : this.options.width;
       const effectiveH = this.pendingResize ? this.pendingResize.height : this.options.height;
+      const effectivePixelRatio = this.pendingResize
+        ? this.pendingResize.pixelRatio
+        : this.currentPixelRatio;
+      this.currentViewportWidth = effectiveW;
+      this.currentViewportHeight = effectiveH;
+      this.currentPixelRatio = effectivePixelRatio;
       if (this.pendingResize) {
         const pr = this.pendingResize;
         this.pendingResize = null;
@@ -845,10 +1054,87 @@ export class EngineRuntimeCore {
       }
       this.syncCameraProjectionToWasm(effectiveW, effectiveH);
 
-      // Warm up WebGL 2 shader pipelines after onInit + static chunks/decals/lights registration
-      if (!this.headless) {
-        await this.renderer.warmupScenePipelinesAsync?.();
+      if (this.polishEnabled) {
+        if (!this.headless && this.renderer.streamer?.setResidencyPlanner) {
+          const maxInFlight = Math.max(
+            1,
+            Math.min(
+              this.isMobileDevice ? 1 : 2,
+              this.options.polish?.maxInFlightUploads ?? (this.isMobileDevice ? 1 : 2),
+            ),
+          );
+          const vramBudgetKib = Math.max(1, Math.floor(this.effectiveMaxTextureVramBytes / 1024));
+          simExports.polish_residency_configure?.(
+            vramBudgetKib,
+            this.isMobileDevice ? 1 : 0,
+            maxInFlight,
+          );
+          this.renderer.streamer.setResidencyPlanner(
+            this.createPolishResidencyAdapter(simExports),
+          );
+        }
+        this.syncPolishGovernorConfigToWasm(simExports);
+        this.syncPolishCullPolicyToWasm(simExports, effectiveW, effectiveH, effectivePixelRatio, true);
+        this.syncPolishCohortLodSpecsToWasm(simExports);
+        if (this.lockCullEnabled) {
+          this.enqueuePolishLockCullCommand(simExports, true);
+        }
+        simExports.polish_boot_advance?.(POLISH_BOOT_PHASE_PRE_INSTANTIATE, 5000, 0);
+        this.refreshFeatureTable(simExports);
+      } else if (!this.headless) {
+        this.renderer.setPolishBucketLodTiers?.(null);
+        this.renderer.streamer?.setResidencyPlanner?.(null);
       }
+      this.emitBootProgress(
+        'pre-instantiate',
+        POLISH_BOOT_PHASE_PRE_INSTANTIATE,
+        5000,
+        'Preparing scene cohorts...',
+      );
+
+      // Warm up shader/compute pipelines behind the boot curtain after onInit + chunks/cohorts registration
+      this.emitBootProgress(
+        'pipeline-warmup',
+        POLISH_BOOT_PHASE_PIPELINE_WARMUP,
+        5500,
+        'Compiling render pipelines...',
+        false,
+        this.polishEnabled,
+      );
+      const warmupStartMs = performance.now();
+      if (!this.headless) {
+        if (this.polishEnabled && typeof this.renderer.warmupBootPipelinesAsync === 'function') {
+          const declaredCohorts = this.resolveBootWarmupCohorts(simExports);
+          const vfxPrewarm = this.shouldPrewarmBootVfx(sceneData);
+          await this.renderer.warmupBootPipelinesAsync({
+            ...(declaredCohorts.length > 0 ? { declaredCohorts } : {}),
+            vfxPrewarm,
+            ...(this.options.polish?.warmupBudgetMs !== undefined
+              ? { budgetMs: this.options.polish.warmupBudgetMs }
+              : {}),
+            wasmMemory: simExports.memory,
+            renderHeaderByteOffset: simExports.sim_render_header_ptr(),
+            onProgress: (progress01) => {
+              const clamped = Math.max(0, Math.min(1, Number.isFinite(progress01) ? progress01 : 0));
+              const bps = Math.round(5500 + clamped * 4000);
+              this.emitBootProgress(
+                'pipeline-warmup',
+                POLISH_BOOT_PHASE_PIPELINE_WARMUP,
+                bps,
+                'Compiling render pipelines...',
+                false,
+                true,
+              );
+            },
+            onCompileStage: (stage, count) => {
+              this.recordCompileStage(simExports, stage, count);
+            },
+          });
+        } else {
+          await this.renderer.warmupScenePipelinesAsync?.();
+        }
+      }
+      this.lastWarmupMs = Math.max(0, performance.now() - warmupStartMs);
 
       // 4. Forward Frame-0 seeded spatial audio emitter `PlayVoice` packets to AudioWorklet
       //    (skip re-reading Wasm outbox when flushInitCommands() already drained during onInit())
@@ -872,6 +1158,7 @@ export class EngineRuntimeCore {
 
       // 5. Render initial Frame 0 immediately so canvas swapchain is populated before rAF tick 1
       this.stepSingleFrame(0);
+      this.lastTtffMs = Math.max(0, performance.now() - bootStartMs);
       if (!this.headless && this.options.visualProofMode) {
         await this.renderer.setVisualDebugMode(
           this.options.visualProofMode,
@@ -881,6 +1168,23 @@ export class EngineRuntimeCore {
           this.needsStaticRenderWhilePaused = true;
         }
       }
+
+      if (!this.headless) {
+        this.renderer.markBootCurtainDropped?.(
+          this.polishEnabled
+            ? (stage, count) => {
+                this.recordCompileStage(simExports, stage, count);
+              }
+            : null,
+        );
+      }
+      if (this.polishEnabled) {
+        simExports.polish_boot_advance?.(POLISH_BOOT_PHASE_READY, 10_000, 1);
+        this.refreshFeatureTable(simExports);
+        this.refreshPolishSnapshotAndLodTiers(simExports);
+      }
+      this.lastTtiMs = Math.max(0, performance.now() - bootStartMs);
+      this.emitBootProgress('ready', POLISH_BOOT_PHASE_READY, 10_000, 'Ready', true, false);
       return backend;
     } catch (err) {
       await this.dispose().catch(() => {});
@@ -926,6 +1230,7 @@ export class EngineRuntimeCore {
               }
               this.syncOverrideAndStepFrameZero(this.simExports);
               this.checkWasmMemoryGrowth(this.simExports);
+              this.refreshPolishSnapshotAndLodTiers(this.simExports);
               this.hudTelemetry.visibleInstances = this.simExports.sim_visible_instance_count();
               this.hudTelemetry.activeBuckets = this.simExports.sim_active_bucket_count();
               const animHeaderByteOffset = this.getValidAnimHeaderOffset(this.simExports);
@@ -937,6 +1242,10 @@ export class EngineRuntimeCore {
                 {
                   syncCamera: !this.renderer.isCameraPoseOverrideActive(),
                   telemetry: this.hudTelemetry,
+                  metaSource: this.syncEntityMetaSource(this.simExports),
+                  polishBucketLodTiers: this.polishEnabled
+                    ? this.cachedPolishBucketTiers
+                    : null,
                   ...(animHeaderByteOffset !== undefined ? { animHeaderByteOffset } : {}),
                   ...(navOffsets ?? {}),
                   ...(debugDrawByteOffset !== undefined
@@ -1261,7 +1570,17 @@ export class EngineRuntimeCore {
     hud.uploadBytesPerFrame = this.lastUploadBytes;
     hud.vramTexturesBytes = this.renderer.streamer.vramUsedBytes;
 
-    // 5. Execute zero-copy Wasm arena sync + VAT/Hero sync + WebGPU/WebGL2 draw + Debug overlays + Tier-2 HUD pass
+    // 5. Refresh Polish snapshot & O(1) bucket LOD tiers, then execute zero-copy Wasm arena sync + render
+    if (this.polishEnabled) {
+      if (!this.headless) {
+        const curSpecs = this.renderer.getCohortLodSpecs?.();
+        if (curSpecs && curSpecs !== this.lastSyncedCohortLodSpecs) {
+          this.syncPolishCohortLodSpecsToWasm(sim);
+        }
+      }
+      this.refreshPolishSnapshotAndLodTiers(sim);
+    }
+
     if (!this.headless) {
       if (!this.paused) {
         this.renderer.staticWorld?.updateAnimations?.(dtSeconds);
@@ -1281,6 +1600,8 @@ export class EngineRuntimeCore {
         {
           syncCamera: !this.renderer.isCameraPoseOverrideActive(),
           telemetry: hud,
+          metaSource: this.syncEntityMetaSource(sim),
+          polishBucketLodTiers: this.polishEnabled ? this.cachedPolishBucketTiers : null,
           ...(animHeaderByteOffset !== undefined ? { animHeaderByteOffset } : {}),
           ...(navOffsets ?? {}),
           ...(debugDrawByteOffset !== undefined
@@ -1312,6 +1633,18 @@ export class EngineRuntimeCore {
         this.lastCameraQuat[3] = syncRes.cameraQuat[3];
       }
       this.refreshRenderDiagnostics();
+    }
+
+    if (this.polishEnabled && !this.paused && dtSeconds > 0) {
+      const frameMs = this.hasFpsSample
+        ? this.lastFrameTimeMs
+        : Math.max(dtSeconds * 1000, simStepMs + this.lastGpuEncodeMs);
+      const frameUs = Math.max(1, Math.round(frameMs * 1000));
+      const simUs = Math.max(0, Math.round(simStepMs * 1000));
+      const gpuUs = Math.max(0, Math.round(this.frameStatsScratch.gpuPassUs));
+      sim.polish_record_frame_timing?.(frameUs, simUs, gpuUs);
+      this.refreshPolishSnapshotAndLodTiers(sim);
+      this.applyPolishGovernorToRenderer();
     }
     this.renderedFrameCount += 1;
 
@@ -1769,6 +2102,9 @@ export class EngineRuntimeCore {
   public resize(width: number, height: number, pixelRatio = 1): void {
     const safeW = Math.max(1, width);
     const safeH = Math.max(1, height);
+    this.currentViewportWidth = safeW;
+    this.currentViewportHeight = safeH;
+    this.currentPixelRatio = pixelRatio;
     if (!this.headless && (!this.renderer.isInitialized || !this.simExports)) {
       this.pendingResize = { width: safeW, height: safeH, pixelRatio };
     }
@@ -1776,6 +2112,9 @@ export class EngineRuntimeCore {
       this.renderer.resize(safeW, safeH, pixelRatio);
     }
     this.syncCameraProjectionToWasm(safeW, safeH);
+    if (this.polishEnabled && this.simExports) {
+      this.syncPolishCullPolicyToWasm(this.simExports, safeW, safeH, pixelRatio, true);
+    }
     if (this.paused) {
       if (this.simExports) {
         this.needsPausedFrustumRecull = true;
@@ -1785,11 +2124,46 @@ export class EngineRuntimeCore {
     }
   }
 
+  public isLockCullEnabled(): boolean {
+    return this.lockCullEnabled;
+  }
+
+  public setLockCull(locked: boolean): void {
+    const next = Boolean(locked);
+    this.lockCullEnabled = next;
+    if (this.polishEnabled && this.simExports) {
+      this.enqueuePolishLockCullCommand(this.simExports, next);
+      if (this.paused) {
+        this.needsPausedFrustumRecull = true;
+        this.needsStaticRenderWhilePaused = true;
+        this.ensureLoopScheduled();
+      }
+    }
+  }
+
+  public setPolishGovernorMode(mode: PolishGovernorModeName): void {
+    this.governorMode = mode;
+    const explicitDeterministic = Boolean(
+      this.headless ||
+        this.options.deterministic ||
+        this.options.replay ||
+        this.options.polish?.governor?.deterministicLock,
+    );
+    this.isDeterministicLock = explicitDeterministic || mode === 'off';
+    if (this.polishEnabled && this.simExports) {
+      this.syncPolishGovernorConfigToWasm(this.simExports);
+      this.applyPolishGovernorToRenderer();
+    }
+  }
+
   public getMetricsSnapshot(): EngineRuntimeMetrics {
     const sim = this.simExports;
     this.audioTransport.readTelemetry(this.audioTelemetry);
     if (!this.headless) {
       this.refreshRenderDiagnostics();
+    }
+    if (sim && this.polishEnabled) {
+      this.refreshPolishSnapshotFields(sim);
     }
     const simHeapUsedBytes =
       sim && typeof sim.sim_heap_used_bytes === 'function'
@@ -1801,6 +2175,8 @@ export class EngineRuntimeCore {
         this.lastVoiceOcclusion = sampled;
       }
     }
+    const pm = this.polishMetricsScratch;
+    const hasPolishSnap = this.polishEnabled && this.polishSnapshotValid;
     return {
       fps: this.smoothedFps,
       frameTimeMs: this.lastFrameTimeMs,
@@ -1841,6 +2217,37 @@ export class EngineRuntimeCore {
       activeLights: this.renderDiagnostics.activeLights,
       activeDecals: this.renderDiagnostics.activeDecals,
       shaderErrors: this.renderDiagnostics.shaderErrors,
+      directDrawCalls: this.frameStatsScratch.directDrawCalls,
+      indirectDrawCalls: this.frameStatsScratch.indirectDrawCalls,
+      totalDrawCalls: this.frameStatsScratch.totalDrawCalls,
+      ...(this.lastTtffMs >= 0 ? { ttffMs: this.lastTtffMs } : {}),
+      ...(this.lastTtiMs >= 0 ? { ttiMs: this.lastTtiMs } : {}),
+      ...(this.lastWarmupMs >= 0 ? { warmupMs: this.lastWarmupMs } : {}),
+      compileCanvas2d: hasPolishSnap ? pm.compileCanvas2d : this.compileCounts[0],
+      compileMeshLoad: hasPolishSnap ? pm.compileMeshLoad : this.compileCounts[1],
+      compileSurfaceAdd: hasPolishSnap ? pm.compileSurfaceAdd : this.compileCounts[2],
+      compileDrawMiss: hasPolishSnap ? pm.compileDrawMiss : this.compileCounts[3],
+      compileAsyncSpec: hasPolishSnap ? pm.compileAsyncSpec : this.compileCounts[4],
+      ...(hasPolishSnap
+        ? {
+            frameP50Ms: pm.frameP50Ms,
+            frameP95Ms: pm.frameP95Ms,
+            frameP99Ms: pm.frameP99Ms,
+            frameMaxMs: pm.frameMaxMs,
+            gpuP95Ms: pm.gpuP95Ms,
+            hitchCount: pm.hitchCount,
+            polishGovernorTier: pm.polishGovernorTier,
+            polishRenderScale: pm.polishRenderScale,
+            polishLodBias: pm.polishLodBias,
+            polishVfxBudgetScale: pm.polishVfxBudgetScale,
+            polishBoundClassification: pm.polishBoundClassification,
+            polishVramUsedKiB: pm.polishVramUsedKiB,
+            polishVramBudgetKiB: pm.polishVramBudgetKiB,
+            polishEvictions: pm.polishEvictions,
+            polishSubpixelCulled: pm.polishSubpixelCulled,
+          }
+        : {}),
+      ...this.pickOptionalRenderDiagnostics(),
       cameraPosition: [...this.lastCameraPos],
       cameraQuat: [...this.lastCameraQuat],
       backend: this.renderer.backend,
@@ -1961,9 +2368,18 @@ export class EngineRuntimeCore {
   ): void {
     this.renderer.setCameraProjection(mode, options);
     this.syncCameraProjectionToWasm(
-      this.options.width,
-      this.options.height,
+      this.currentViewportWidth,
+      this.currentViewportHeight,
     );
+    if (this.polishEnabled && this.simExports) {
+      this.syncPolishCullPolicyToWasm(
+        this.simExports,
+        this.currentViewportWidth,
+        this.currentViewportHeight,
+        this.currentPixelRatio,
+        true,
+      );
+    }
     if (this.paused) {
       if (this.simExports) {
         this.needsPausedFrustumRecull = true;
@@ -2279,6 +2695,10 @@ export class EngineRuntimeCore {
     hud.uploadBytesPerFrame = this.lastUploadBytes;
     hud.vramTexturesBytes = this.renderer.streamer.vramUsedBytes;
 
+    if (this.polishEnabled) {
+      this.refreshPolishSnapshotAndLodTiers(sim);
+    }
+
     if (!this.headless) {
       this.renderer.staticWorld?.updateAnimations?.(dtSeconds);
       const vfxUpdateFn = (
@@ -2296,6 +2716,8 @@ export class EngineRuntimeCore {
         {
           syncCamera: !this.renderer.isCameraPoseOverrideActive(),
           telemetry: hud,
+          metaSource: this.syncEntityMetaSource(sim),
+          polishBucketLodTiers: this.polishEnabled ? this.cachedPolishBucketTiers : null,
           ...(animHeaderByteOffset !== undefined ? { animHeaderByteOffset } : {}),
           ...(navOffsets ?? {}),
           ...(debugDrawByteOffset !== undefined
@@ -2943,6 +3365,9 @@ export class EngineRuntimeCore {
   }
 
   private inspectRenderBreakdown(): InspectRenderBreakdownResult {
+    if (!this.headless) {
+      this.refreshRenderDiagnostics();
+    }
     const sim = this.simExports;
     const streamer = this.renderer.streamer;
     const streamerStats = {
@@ -2970,6 +3395,7 @@ export class EngineRuntimeCore {
         deviceLost: this.renderer.isDeviceLost,
         shaderErrors: this.renderDiagnostics.shaderErrors,
         recentGpuErrors,
+        ...this.pickOptionalRenderDiagnostics(),
       };
     }
 
@@ -3103,6 +3529,7 @@ export class EngineRuntimeCore {
       deviceLost: this.renderer.isDeviceLost,
       shaderErrors: this.renderDiagnostics.shaderErrors,
       recentGpuErrors,
+      ...this.pickOptionalRenderDiagnostics(),
     };
   }
 
@@ -3428,14 +3855,47 @@ export class EngineRuntimeCore {
     }
   }
 
+  private pickOptionalRenderDiagnostics(): {
+    readonly pcssActive?: boolean;
+    readonly ssrActive?: boolean;
+    readonly ssilvbActive?: boolean;
+    readonly ssilvbVramBytes?: number;
+    readonly sh9EffectiveIntensity?: number;
+    readonly hiZActive?: boolean;
+    readonly aaModeResolved?: LookAaMode;
+    readonly taaRenderScale?: number;
+    readonly occludedInstances?: number;
+  } {
+    const rd = this.renderDiagnostics;
+    return {
+      ...(rd.pcssActive !== undefined ? { pcssActive: rd.pcssActive } : {}),
+      ...(rd.ssrActive !== undefined ? { ssrActive: rd.ssrActive } : {}),
+      ...(rd.ssilvbActive !== undefined ? { ssilvbActive: rd.ssilvbActive } : {}),
+      ...(rd.ssilvbVramBytes !== undefined ? { ssilvbVramBytes: rd.ssilvbVramBytes } : {}),
+      ...(rd.sh9EffectiveIntensity !== undefined
+        ? { sh9EffectiveIntensity: rd.sh9EffectiveIntensity }
+        : {}),
+      ...(rd.hiZActive !== undefined ? { hiZActive: rd.hiZActive } : {}),
+      ...(rd.aaModeResolved !== undefined ? { aaModeResolved: rd.aaModeResolved } : {}),
+      ...(rd.taaRenderScale !== undefined ? { taaRenderScale: rd.taaRenderScale } : {}),
+      ...(rd.occludedInstances !== undefined ? { occludedInstances: rd.occludedInstances } : {}),
+    };
+  }
+
   private refreshRenderDiagnostics(): void {
-    const fn = (
-      this.renderer as unknown as {
-        getRenderDiagnostics?: (out?: EngineRenderDiagnostics) => EngineRenderDiagnostics;
-      }
-    ).getRenderDiagnostics;
-    if (typeof fn === 'function') {
-      const diag = fn.call(this.renderer, this.renderDiagnostics);
+    const rendererAny = this.renderer as unknown as {
+      getRenderDiagnostics?: (
+        out?: EngineRenderDiagnostics,
+      ) => EngineRenderDiagnostics & { readonly occludedInstances?: number };
+      getIndirectCullStats?: () => { readonly occludedInstances?: number } | null;
+      indirectCuller?: {
+        readonly lastStats?: { readonly occludedInstances?: number } | null;
+        getStats?: () => { readonly occludedInstances?: number } | null;
+      } | null;
+    };
+    let diagOccluded: number | undefined;
+    if (typeof rendererAny.getRenderDiagnostics === 'function') {
+      const diag = rendererAny.getRenderDiagnostics(this.renderDiagnostics);
       if (diag && diag !== this.renderDiagnostics) {
         this.renderDiagnostics.drawCalls = diag.drawCalls;
         this.renderDiagnostics.triangles = diag.triangles;
@@ -3444,8 +3904,33 @@ export class EngineRuntimeCore {
         this.renderDiagnostics.activeDecals = diag.activeDecals;
         this.renderDiagnostics.vramTexturesBytes = diag.vramTexturesBytes;
         this.renderDiagnostics.shaderErrors = diag.shaderErrors;
+        this.renderDiagnostics.pcssActive = diag.pcssActive;
+        this.renderDiagnostics.ssrActive = diag.ssrActive;
+        this.renderDiagnostics.ssilvbActive = diag.ssilvbActive;
+        this.renderDiagnostics.ssilvbVramBytes = diag.ssilvbVramBytes;
+        this.renderDiagnostics.sh9EffectiveIntensity = diag.sh9EffectiveIntensity;
+        this.renderDiagnostics.hiZActive = diag.hiZActive;
+        this.renderDiagnostics.aaModeResolved = diag.aaModeResolved;
+        this.renderDiagnostics.taaRenderScale = diag.taaRenderScale;
+      }
+      if (typeof diag?.occludedInstances === 'number') {
+        diagOccluded = diag.occludedInstances;
       }
     }
+    const cullStats =
+      typeof rendererAny.getIndirectCullStats === 'function'
+        ? rendererAny.getIndirectCullStats()
+        : typeof rendererAny.indirectCuller?.getStats === 'function'
+          ? rendererAny.indirectCuller.getStats()
+          : rendererAny.indirectCuller?.lastStats;
+    if (typeof cullStats?.occludedInstances === 'number') {
+      this.renderDiagnostics.occludedInstances = cullStats.occludedInstances;
+    } else if (diagOccluded !== undefined) {
+      this.renderDiagnostics.occludedInstances = diagOccluded;
+    } else {
+      this.renderDiagnostics.occludedInstances = undefined;
+    }
+    this.renderer.getFrameStats?.(this.frameStatsScratch);
   }
 
   public getRenderer(): EngineRenderer {
@@ -3732,10 +4217,663 @@ export class EngineRuntimeCore {
     }
     await this.options.gameHost?.dispose?.();
     this.gameContext = null;
+    this.syncEntityMetaSource(null);
+    this.cachedPolishBucketBuffer = null;
+    this.cachedPolishBucketOffset = -1;
+    this.cachedPolishBucketTiers = null;
+    this.cachedMagicBuffer = null;
+    this.cachedMagicDv = null;
+    this.lastSyncedCohortLodSpecs = null;
+    this.polishSnapshotValid = false;
     if (!this.headless) {
+      this.renderer.setEntityMetaSource?.(null);
+      this.renderer.setPolishBucketLodTiers?.(null);
+      this.renderer.markBootCurtainDropped?.(null);
+      this.renderer.streamer?.setResidencyPlanner?.(null);
       await this.renderer.dispose();
     }
     this.simExports = null;
+  }
+
+  private emitBootProgress(
+    phase: PolishBootPhaseName,
+    phaseCode: number,
+    progressBps: number,
+    label?: string,
+    curtainDropped = false,
+    advanceWasm = false,
+  ): void {
+    const clampedBps = Math.max(0, Math.min(10_000, Math.round(progressBps)));
+    if (advanceWasm && this.polishEnabled && this.simExports) {
+      this.simExports.polish_boot_advance?.(phaseCode, clampedBps, curtainDropped ? 1 : 0);
+    }
+    this.options.onBootProgress?.({
+      phase,
+      phaseCode,
+      progressBps: clampedBps,
+      ...(label !== undefined ? { label } : {}),
+      ...(curtainDropped ? { curtainDropped: true } : {}),
+    });
+  }
+
+  private recordCompileStage(sim: SimWasmExports, stage: number, count: number): void {
+    if (stage < 0 || stage > 4 || count <= 0) return;
+    const safeCount = Math.max(0, Math.trunc(count));
+    this.compileCounts[stage] = (this.compileCounts[stage] ?? 0) + safeCount;
+    if (this.polishEnabled) {
+      sim.polish_record_compile_stage?.(stage, safeCount);
+    }
+  }
+
+  private syncWorldConfigPolishFlag(sim: SimWasmExports): void {
+    if (typeof sim.sim_config_ptr !== 'function') return;
+    const cfgPtr = sim.sim_config_ptr() >>> 0;
+    const memBuf = sim.memory.buffer;
+    if (cfgPtr === 0 || cfgPtr + WORLD_CONFIG_BYTES > memBuf.byteLength) return;
+    const dv = this.getMemoryDataView(memBuf);
+    const curFlags = dv.getUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.flags, true);
+    const nextFlags = this.polishEnabled
+      ? (curFlags | WORLD_FLAG_POLISH_ENABLED) >>> 0
+      : (curFlags & ~WORLD_FLAG_POLISH_ENABLED) >>> 0;
+    dv.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.flags, nextFlags, true);
+  }
+
+  private resolveBootWarmupCohorts(sim: SimWasmExports): BootWarmupCohortSpec[] {
+    if (this.options.polish?.declaredCohorts && this.options.polish.declaredCohorts.length > 0) {
+      return [...this.options.polish.declaredCohorts];
+    }
+    const out: BootWarmupCohortSpec[] = [];
+    const seen = new Set<string>();
+    const cfgPtr = typeof sim.sim_config_ptr === 'function' ? sim.sim_config_ptr() >>> 0 : 0;
+    const tblPtr =
+      typeof sim.sim_build_tables_ptr === 'function' ? sim.sim_build_tables_ptr() >>> 0 : 0;
+    const memBuf = sim.memory.buffer;
+    if (
+      cfgPtr > 0 &&
+      tblPtr > 0 &&
+      cfgPtr + WORLD_CONFIG_BYTES <= memBuf.byteLength &&
+      tblPtr + WORLD_BUILD_TABLES_BYTE_OFFSETS.cohorts + GAME_MAX_COHORTS * COHORT_ARCHETYPE_BYTES <=
+        memBuf.byteLength
+    ) {
+      const dv = this.getMemoryDataView(memBuf);
+      const cohortCount = Math.min(
+        GAME_MAX_COHORTS,
+        dv.getUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.cohortCount, true),
+      );
+      for (let i = 0; i < cohortCount; i++) {
+        const cOff =
+          tblPtr + WORLD_BUILD_TABLES_BYTE_OFFSETS.cohorts + i * COHORT_ARCHETYPE_BYTES;
+        const meshId = dv.getUint32(cOff + COHORT_ARCHETYPE_BYTE_OFFSETS.meshId, true);
+        const materialId = dv.getUint32(cOff + COHORT_ARCHETYPE_BYTE_OFFSETS.materialId, true);
+        const key = `${meshId}:${materialId}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({ meshId, materialId, includeIndirect: true });
+        }
+      }
+    }
+    return out;
+  }
+
+  private shouldPrewarmBootVfx(sceneData: unknown): boolean {
+    if (this.options.polish?.vfxPrewarm !== undefined) {
+      return Boolean(this.options.polish.vfxPrewarm);
+    }
+    if ((this.options.polish?.declaredVfxCount ?? 0) > 0) {
+      return true;
+    }
+    if (sceneData && typeof sceneData === 'object') {
+      const rec = sceneData as Record<string, unknown>;
+      if (
+        (Array.isArray(rec.vfx) && rec.vfx.length > 0) ||
+        (Array.isArray(rec.emitters) && rec.emitters.length > 0)
+      ) {
+        return true;
+      }
+    }
+    const vfxStats = this.renderer.getVfxStats?.();
+    if (
+      vfxStats &&
+      (vfxStats.initialized ||
+        vfxStats.activeEmitters > 0 ||
+        vfxStats.activeTrails > 0 ||
+        vfxStats.activeEstimate > 0)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private enqueuePolishGameCommand(
+    sim: SimWasmExports,
+    fillFn: (dv: DataView, slotOff: number) => void,
+  ): boolean {
+    if (typeof sim.sim_cmd_ptr !== 'function') return false;
+    const cmdBufPtr = sim.sim_cmd_ptr() >>> 0;
+    const memBuf = sim.memory.buffer;
+    if (
+      cmdBufPtr === 0 ||
+      cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.slots + GAME_COMMAND_BYTES > memBuf.byteLength
+    ) {
+      return false;
+    }
+    const dv = this.getMemoryDataView(memBuf);
+    if (dv.getUint32(cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.magic, true) !== GAME_CMD_MAGIC) {
+      dv.setUint32(cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.magic, GAME_CMD_MAGIC, true);
+      dv.setUint32(cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.abiVersion, this.abiVersion, true);
+      dv.setUint32(cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.capacity, GAME_CMD_CAPACITY, true);
+      dv.setUint32(cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.count, 0, true);
+      dv.setUint32(cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.dropped, 0, true);
+      dv.setUint32(cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.appliedTotal, 0, true);
+      dv.setUint32(cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.frameEpoch, 0, true);
+      dv.setUint32(cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.frameDtBits, 0, true);
+    }
+    const cap = Math.min(
+      GAME_CMD_CAPACITY,
+      dv.getUint32(cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.capacity, true) || GAME_CMD_CAPACITY,
+    );
+    const count = dv.getUint32(cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.count, true);
+    if (count >= cap) return false;
+    const slotOff = cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.slots + count * GAME_COMMAND_BYTES;
+    if (slotOff + GAME_COMMAND_BYTES > memBuf.byteLength) return false;
+    new Uint8Array(memBuf, slotOff, GAME_COMMAND_BYTES).fill(0);
+    fillFn(dv, slotOff);
+    dv.setUint32(cmdBufPtr + GAME_COMMAND_BUFFER_BYTE_OFFSETS.count, count + 1, true);
+    return true;
+  }
+
+  private syncPolishCohortLodSpecsToWasm(sim: SimWasmExports): void {
+    const specs = this.renderer.getCohortLodSpecs?.();
+    if (!specs || specs.length === 0) {
+      this.lastSyncedCohortLodSpecs = specs ?? null;
+      return;
+    }
+
+    const meshToBuckets = new Map<number, number[]>();
+    const cfgPtr = typeof sim.sim_config_ptr === 'function' ? sim.sim_config_ptr() >>> 0 : 0;
+    const tblPtr =
+      typeof sim.sim_build_tables_ptr === 'function' ? sim.sim_build_tables_ptr() >>> 0 : 0;
+    const memBuf = sim.memory.buffer;
+    if (
+      cfgPtr > 0 &&
+      tblPtr > 0 &&
+      cfgPtr + WORLD_CONFIG_BYTES <= memBuf.byteLength &&
+      tblPtr + WORLD_BUILD_TABLES_BYTE_OFFSETS.cohorts + GAME_MAX_COHORTS * COHORT_ARCHETYPE_BYTES <=
+        memBuf.byteLength
+    ) {
+      const dv = this.getMemoryDataView(memBuf);
+      const cohortCount = Math.min(
+        GAME_MAX_COHORTS,
+        dv.getUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.cohortCount, true),
+      );
+      for (let b = 0; b < cohortCount; b++) {
+        const cOff =
+          tblPtr + WORLD_BUILD_TABLES_BYTE_OFFSETS.cohorts + b * COHORT_ARCHETYPE_BYTES;
+        const meshId = dv.getUint32(cOff + COHORT_ARCHETYPE_BYTE_OFFSETS.meshId, true);
+        let list = meshToBuckets.get(meshId);
+        if (!list) {
+          list = [];
+          meshToBuckets.set(meshId, list);
+        }
+        list.push(b);
+      }
+    }
+
+    const hystRatio = this.options.polish?.hysteresisRatio;
+    const auxHyst =
+      hystRatio !== undefined && Number.isFinite(hystRatio) && hystRatio > 0
+        ? Math.max(1, Math.min(9000, Math.round(hystRatio * 10_000)))
+        : 0;
+
+    for (let i = 0; i < specs.length; i++) {
+      const spec = specs[i]!;
+      const mapped = meshToBuckets.get(spec.meshId);
+      if (mapped && mapped.length > 0) {
+        for (let m = 0; m < mapped.length; m++) {
+          const bucket = mapped[m]!;
+          this.enqueuePolishGameCommand(sim, (dv, off) => {
+            dv.setUint8(off + GAME_COMMAND_BYTE_OFFSETS.opcode, GameOpcode.PolishSetBucketLodSpec);
+            dv.setUint16(off + GAME_COMMAND_BYTE_OFFSETS.aux16, auxHyst, true);
+            dv.setUint32(off + GAME_COMMAND_BYTE_OFFSETS.target, bucket >>> 0, true);
+            dv.setFloat32(off + POLISH_LOD_COMMAND_BYTE_OFFSETS.boundRadius, spec.boundRadius, true);
+            dv.setFloat32(
+              off + POLISH_LOD_COMMAND_BYTE_OFFSETS.simplifyScale,
+              spec.simplifyScale,
+              true,
+            );
+            dv.setFloat32(off + POLISH_LOD_COMMAND_BYTE_OFFSETS.lod1Error, spec.lod1Error, true);
+            dv.setFloat32(off + POLISH_LOD_COMMAND_BYTE_OFFSETS.lod2Error, spec.lod2Error, true);
+            dv.setFloat32(
+              off + POLISH_LOD_COMMAND_BYTE_OFFSETS.subpixelMinPx,
+              spec.subpixelMinPx,
+              true,
+            );
+            dv.setFloat32(off + POLISH_LOD_COMMAND_BYTE_OFFSETS.maxDistance, spec.maxDistance, true);
+          });
+        }
+      } else if (spec.meshId >= 0 && spec.meshId < POLISH_MAX_BUCKET_SPECS) {
+        this.enqueuePolishGameCommand(sim, (dv, off) => {
+          dv.setUint8(off + GAME_COMMAND_BYTE_OFFSETS.opcode, GameOpcode.PolishSetBucketLodSpec);
+          dv.setUint16(off + GAME_COMMAND_BYTE_OFFSETS.aux16, auxHyst, true);
+          dv.setUint32(off + GAME_COMMAND_BYTE_OFFSETS.target, spec.meshId >>> 0, true);
+          dv.setFloat32(off + POLISH_LOD_COMMAND_BYTE_OFFSETS.boundRadius, spec.boundRadius, true);
+          dv.setFloat32(
+            off + POLISH_LOD_COMMAND_BYTE_OFFSETS.simplifyScale,
+            spec.simplifyScale,
+            true,
+          );
+          dv.setFloat32(off + POLISH_LOD_COMMAND_BYTE_OFFSETS.lod1Error, spec.lod1Error, true);
+          dv.setFloat32(off + POLISH_LOD_COMMAND_BYTE_OFFSETS.lod2Error, spec.lod2Error, true);
+          dv.setFloat32(
+            off + POLISH_LOD_COMMAND_BYTE_OFFSETS.subpixelMinPx,
+            spec.subpixelMinPx,
+            true,
+          );
+          dv.setFloat32(off + POLISH_LOD_COMMAND_BYTE_OFFSETS.maxDistance, spec.maxDistance, true);
+        });
+      }
+    }
+    this.lastSyncedCohortLodSpecs = specs;
+  }
+
+  private syncPolishGovernorConfigToWasm(sim: SimWasmExports): void {
+    const gov = this.options.polish?.governor;
+    const rawMode =
+      this.governorMode === 'off' || this.isDeterministicLock
+        ? POLISH_GOVERNOR_MODE_OFF
+        : this.governorMode === 'auto-all'
+          ? POLISH_GOVERNOR_MODE_AUTO_ALL
+          : this.isMobileDevice
+            ? POLISH_GOVERNOR_MODE_AUTO_ALL
+            : POLISH_GOVERNOR_MODE_AUTO_MOBILE_ONLY;
+    const flags = this.isDeterministicLock ? POLISH_GOVERNOR_CFG_FLAG_DETERMINISTIC_LOCK : 0;
+    const targetFps = gov?.targetFps ?? this.options.polish?.targetFps;
+    const targetFrameUs =
+      gov?.targetFrameMs && gov.targetFrameMs > 0
+        ? Math.round(gov.targetFrameMs * 1000)
+        : targetFps && targetFps > 0
+          ? Math.round(1_000_000 / targetFps)
+          : (this.options.quality ?? 'competitive-120hz') === 'competitive-120hz'
+            ? 8_333
+            : 16_667;
+    const renderScaleMinQ8 =
+      gov?.renderScaleMin !== undefined && Number.isFinite(gov.renderScaleMin)
+        ? Math.max(171, Math.min(256, Math.round(gov.renderScaleMin * 256)))
+        : 0;
+    const lodBiasMinQ8 =
+      gov?.lodBiasMin !== undefined && Number.isFinite(gov.lodBiasMin)
+        ? Math.max(192, Math.min(256, Math.round(gov.lodBiasMin * 256)))
+        : 0;
+    const lodBiasMaxQ8 =
+      gov?.lodBiasMax !== undefined && Number.isFinite(gov.lodBiasMax)
+        ? Math.max(256, Math.min(384, Math.round(gov.lodBiasMax * 256)))
+        : 0;
+    const vfxBudgetMinQ8 =
+      gov?.vfxBudgetMin !== undefined && Number.isFinite(gov.vfxBudgetMin)
+        ? Math.max(64, Math.min(256, Math.round(gov.vfxBudgetMin * 256)))
+        : 0;
+    const vramBudgetKib = Math.max(1, Math.floor(this.effectiveMaxTextureVramBytes / 1024));
+
+    this.enqueuePolishGameCommand(sim, (dv, off) => {
+      dv.setUint8(off + GAME_COMMAND_BYTE_OFFSETS.opcode, GameOpcode.PolishSetGovernorCfg);
+      dv.setUint8(off + POLISH_GOVERNOR_COMMAND_BYTE_OFFSETS.mode, rawMode);
+      dv.setUint8(off + POLISH_GOVERNOR_COMMAND_BYTE_OFFSETS.flags, flags);
+      dv.setUint16(off + POLISH_GOVERNOR_COMMAND_BYTE_OFFSETS.renderScaleMinQ8, renderScaleMinQ8, true);
+      dv.setUint32(off + POLISH_GOVERNOR_COMMAND_BYTE_OFFSETS.targetFrameUs, targetFrameUs, true);
+      dv.setUint16(
+        off + POLISH_GOVERNOR_COMMAND_BYTE_OFFSETS.downgradeFrames,
+        gov?.downgradeFrames ?? 0,
+        true,
+      );
+      dv.setUint16(
+        off + POLISH_GOVERNOR_COMMAND_BYTE_OFFSETS.upgradeFrames,
+        gov?.upgradeFrames ?? 0,
+        true,
+      );
+      dv.setUint16(
+        off + POLISH_GOVERNOR_COMMAND_BYTE_OFFSETS.cooldownFrames,
+        gov?.cooldownFrames ?? 0,
+        true,
+      );
+      dv.setUint16(off + POLISH_GOVERNOR_COMMAND_BYTE_OFFSETS.lodBiasMinQ8, lodBiasMinQ8, true);
+      dv.setUint16(off + POLISH_GOVERNOR_COMMAND_BYTE_OFFSETS.lodBiasMaxQ8, lodBiasMaxQ8, true);
+      dv.setUint16(off + POLISH_GOVERNOR_COMMAND_BYTE_OFFSETS.vfxBudgetMinQ8, vfxBudgetMinQ8, true);
+      dv.setUint32(off + POLISH_GOVERNOR_COMMAND_BYTE_OFFSETS.vramBudgetKib, vramBudgetKib, true);
+    });
+  }
+
+  private syncPolishCullPolicyToWasm(
+    sim: SimWasmExports,
+    width: number,
+    height: number,
+    pixelRatio: number,
+    forceEval = false,
+  ): void {
+    const cull = this.computeWasmCullingCameraForRenderer(width, height);
+    const viewportHeightPx = Math.max(1, height * Math.max(0.25, pixelRatio));
+    const tanHalfFovY = Math.max(1e-4, Math.tan(cull.fovYRad * 0.5));
+    const subpixelMinPx = this.options.polish?.subpixelMinPx ?? 1.5;
+    const hysteresisRatio = this.options.polish?.hysteresisRatio ?? 0.2;
+    const minDwellFrames = this.options.polish?.minDwellFrames ?? 16;
+    const policyFlags =
+      (this.options.polish?.subpixelCull !== false ? POLISH_CULL_POLICY_FLAG_SUBPIXEL : 0) |
+      (this.options.polish?.perEntityLod !== false ? POLISH_CULL_POLICY_FLAG_PER_ENTITY_LOD : 0) |
+      (forceEval ? POLISH_CULL_POLICY_FLAG_FORCE_EVAL : 0);
+
+    this.enqueuePolishGameCommand(sim, (dv, off) => {
+      dv.setUint8(off + GAME_COMMAND_BYTE_OFFSETS.opcode, GameOpcode.PolishSetCullPolicy);
+      dv.setFloat32(
+        off + POLISH_CULL_COMMAND_BYTE_OFFSETS.viewportHeightPx,
+        viewportHeightPx,
+        true,
+      );
+      dv.setFloat32(off + POLISH_CULL_COMMAND_BYTE_OFFSETS.tanHalfFovY, tanHalfFovY, true);
+      dv.setFloat32(off + POLISH_CULL_COMMAND_BYTE_OFFSETS.subpixelMinPx, subpixelMinPx, true);
+      dv.setFloat32(
+        off + POLISH_CULL_COMMAND_BYTE_OFFSETS.hysteresisRatio,
+        hysteresisRatio,
+        true,
+      );
+      dv.setUint32(off + POLISH_CULL_COMMAND_BYTE_OFFSETS.policyFlags, policyFlags >>> 0, true);
+      dv.setUint32(off + POLISH_CULL_COMMAND_BYTE_OFFSETS.minDwellFrames, minDwellFrames >>> 0, true);
+    });
+  }
+
+  private enqueuePolishLockCullCommand(sim: SimWasmExports, locked: boolean): void {
+    const val = locked ? 1 : 0;
+    this.enqueuePolishGameCommand(sim, (dv, off) => {
+      dv.setUint8(off + GAME_COMMAND_BYTE_OFFSETS.opcode, GameOpcode.PolishLockCull);
+      dv.setUint16(off + GAME_COMMAND_BYTE_OFFSETS.aux16, val, true);
+      dv.setUint32(off + GAME_COMMAND_BYTE_OFFSETS.target, val, true);
+    });
+  }
+
+  private resolvePolishSnapshotPtr(sim: SimWasmExports): number {
+    const featPtr = this.featureTable.get(SimFeatureId.Polish)?.ptr ?? 0;
+    if (featPtr > 0) return featPtr;
+    return typeof sim.polish_snapshot_ptr === 'function' ? sim.polish_snapshot_ptr() >>> 0 : 0;
+  }
+
+  private refreshPolishSnapshotFields(sim: SimWasmExports): number {
+    const ptr = this.resolvePolishSnapshotPtr(sim);
+    const memBuf = sim.memory.buffer;
+    if (ptr === 0 || ptr + POLISH_SNAPSHOT_BYTES > memBuf.byteLength) {
+      this.polishSnapshotValid = false;
+      return 0;
+    }
+    const dv = this.getMemoryDataView(memBuf);
+    const magic = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.magic, true);
+    const version = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.version, true);
+    if (magic !== POLISH_MAGIC || version !== POLISH_ABI_VERSION) {
+      this.polishSnapshotValid = false;
+      return 0;
+    }
+    const flags = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.flags, true);
+    const featPresent = this.featureTable.has(SimFeatureId.Polish);
+    if ((flags & POLISH_SNAPSHOT_FLAG_ENABLED) === 0 && !featPresent) {
+      this.polishSnapshotValid = false;
+      return 0;
+    }
+
+    this.polishSnapshotValid = true;
+    const pm = this.polishMetricsScratch;
+    pm.compileCanvas2d = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.compileCanvas2d, true);
+    pm.compileMeshLoad = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.compileMeshLoad, true);
+    pm.compileSurfaceAdd = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.compileSurfaceAdd, true);
+    pm.compileDrawMiss = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.compileDrawMiss, true);
+    pm.compileAsyncSpec = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.compileAsyncSpec, true);
+    pm.frameP50Ms = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.frameP50Us, true) * 0.001;
+    pm.frameP95Ms = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.frameP95Us, true) * 0.001;
+    pm.frameP99Ms = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.frameP99Us, true) * 0.001;
+    pm.frameMaxMs = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.frameMaxUs, true) * 0.001;
+    pm.gpuP95Ms = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.gpuP95Us, true) * 0.001;
+    pm.hitchCount = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.hitchCount, true);
+    pm.polishRenderScale =
+      dv.getUint16(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.renderScaleQ8, true) / 256;
+    pm.polishLodBias = dv.getUint16(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.lodBiasQ8, true) / 256;
+    pm.polishVfxBudgetScale =
+      dv.getUint16(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.vfxBudgetQ8, true) / 256;
+    pm.polishGovernorTier = dv.getUint8(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.governorTier);
+    const boundCode = dv.getUint8(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.boundClassification);
+    pm.polishBoundClassification =
+      boundCode === POLISH_BOUND_CPU
+        ? 'cpu'
+        : boundCode === POLISH_BOUND_GPU
+          ? 'gpu'
+          : 'balanced';
+    pm.polishVramUsedKiB = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.vramUsedKib, true);
+    pm.polishVramBudgetKiB = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.vramBudgetKib, true);
+    pm.polishEvictions = dv.getUint32(ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.residencyEvictions, true);
+    pm.polishSubpixelCulled = dv.getUint32(
+      ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.subpixelCulledCount,
+      true,
+    );
+    return ptr;
+  }
+
+  private refreshPolishSnapshotAndLodTiers(sim: SimWasmExports): void {
+    const ptr = this.refreshPolishSnapshotFields(sim);
+    if (ptr === 0) {
+      if (this.cachedPolishBucketTiers !== null) {
+        this.cachedPolishBucketTiers = null;
+        this.cachedPolishBucketBuffer = null;
+        this.cachedPolishBucketOffset = -1;
+      }
+      if (!this.headless) {
+        this.renderer.setPolishBucketLodTiers?.(null);
+      }
+      return;
+    }
+    const memBuf = sim.memory.buffer;
+    if (
+      this.cachedPolishBucketBuffer !== memBuf ||
+      this.cachedPolishBucketOffset !== ptr ||
+      this.cachedPolishBucketTiers === null
+    ) {
+      this.cachedPolishBucketBuffer = memBuf;
+      this.cachedPolishBucketOffset = ptr;
+      this.cachedPolishBucketTiers = new Uint8Array(
+        memBuf,
+        ptr + POLISH_SNAPSHOT_BYTE_OFFSETS.bucketLodTier,
+        POLISH_MAX_BUCKET_SPECS,
+      );
+    }
+    if (!this.headless) {
+      this.renderer.setPolishBucketLodTiers?.(this.cachedPolishBucketTiers);
+    }
+  }
+
+  private applyPolishGovernorToRenderer(): void {
+    if (this.headless || typeof this.renderer.applyPolishGovernorControls !== 'function') {
+      return;
+    }
+    const shouldApply =
+      !this.isDeterministicLock &&
+      (this.governorMode === 'auto-all' ||
+        (this.governorMode === 'auto-mobile-only' && this.isMobileDevice));
+    if (!shouldApply || !this.polishSnapshotValid) {
+      return;
+    }
+    const pm = this.polishMetricsScratch;
+    this.governorControlsScratch.renderScale = pm.polishRenderScale;
+    this.governorControlsScratch.lodBias = pm.polishLodBias;
+    this.governorControlsScratch.vfxBudgetScale = pm.polishVfxBudgetScale;
+    this.renderer.applyPolishGovernorControls(this.governorControlsScratch);
+  }
+
+  private createPolishResidencyAdapter(sim: SimWasmExports): ResidencyPlannerAdapter {
+    const keyToId = new Map<string, number>();
+    const idToKey = new Map<number, string>();
+    const residentFlags = new Map<number, number>();
+    const cmdScratch: ResidencyPlannerCommand[] = [];
+    const evictKeysScratch: string[] = [];
+    let nextAssetId = 1;
+    let internalEvicting = false;
+
+    const mapOp = (opCode: number): ResidencyPlannerOp => {
+      switch (opCode) {
+        case POLISH_RESIDENCY_OP_LOAD:
+          return 'load';
+        case POLISH_RESIDENCY_OP_UPGRADE_LOD:
+          return 'upgrade-lod';
+        case POLISH_RESIDENCY_OP_DOWNGRADE_LOD:
+          return 'downgrade-lod';
+        case POLISH_RESIDENCY_OP_EVICT:
+          return 'evict';
+        case POLISH_RESIDENCY_OP_RETIRE_DISPOSE:
+          return 'retire-dispose';
+        default:
+          return 'none';
+      }
+    };
+
+    const readRingCommands = (
+      expectedCount: number,
+      collectEvicts: boolean,
+    ): ResidencyPlannerCommand[] => {
+      cmdScratch.length = 0;
+      evictKeysScratch.length = 0;
+      if (expectedCount <= 0 || typeof sim.polish_cmd_ring_ptr !== 'function') {
+        return cmdScratch;
+      }
+      const ringPtr = sim.polish_cmd_ring_ptr() >>> 0;
+      const memBuf = sim.memory.buffer;
+      if (ringPtr === 0 || ringPtr + POLISH_CMD_RING_BUFFER_BYTE_OFFSETS.cmds > memBuf.byteLength) {
+        return cmdScratch;
+      }
+      const dv = this.getMemoryDataView(memBuf);
+      const magic = dv.getUint32(ringPtr + POLISH_CMD_RING_HEADER_BYTE_OFFSETS.magic, true);
+      if (magic !== POLISH_CMD_RING_MAGIC) {
+        return cmdScratch;
+      }
+      const count = Math.min(
+        POLISH_MAX_RESIDENCY_CMDS,
+        expectedCount,
+        dv.getUint32(ringPtr + POLISH_CMD_RING_HEADER_BYTE_OFFSETS.count, true),
+      );
+      const cmdsBase = ringPtr + POLISH_CMD_RING_BUFFER_BYTE_OFFSETS.cmds;
+      for (let i = 0; i < count; i++) {
+        const cOff = cmdsBase + i * POLISH_RESIDENCY_CMD_BYTES;
+        if (cOff + POLISH_RESIDENCY_CMD_BYTES > memBuf.byteLength) break;
+        const assetId = dv.getUint32(cOff + POLISH_RESIDENCY_CMD_BYTE_OFFSETS.assetId, true);
+        const opCode = dv.getUint8(cOff + POLISH_RESIDENCY_CMD_BYTE_OFFSETS.op);
+        const targetTier = dv.getUint8(cOff + POLISH_RESIDENCY_CMD_BYTE_OFFSETS.targetTier);
+        const flags = dv.getUint16(cOff + POLISH_RESIDENCY_CMD_BYTE_OFFSETS.flags, true);
+        const estBytes = dv.getUint32(cOff + POLISH_RESIDENCY_CMD_BYTE_OFFSETS.estBytes, true);
+        const assetKey = idToKey.get(assetId) ?? '';
+        const op = mapOp(opCode);
+        if (op === 'evict' && assetKey) {
+          residentFlags.delete(assetId);
+          if (collectEvicts) {
+            evictKeysScratch.push(assetKey);
+          }
+        }
+        cmdScratch.push({
+          assetKey,
+          assetId,
+          op,
+          targetTier,
+          estBytes,
+        });
+      }
+      return cmdScratch;
+    };
+
+    return {
+      touchOrInsert: (key, estBytes, pinned, kind) => {
+        let id = keyToId.get(key);
+        if (id === undefined) {
+          id = nextAssetId++;
+          keyToId.set(key, id);
+          idToKey.set(id, key);
+        }
+        const kindFlag =
+          kind === 'ktx2' ? POLISH_RESIDENCY_FLAG_KTX2_TEX : POLISH_RESIDENCY_FLAG_GLB_MESH;
+        const flags = (pinned ? POLISH_RESIDENCY_FLAG_PINNED : 0) | kindFlag;
+        const bytesU32 = Math.max(0, Math.floor(estBytes)) >>> 0;
+        sim.polish_residency_touch_and_plan?.(id, bytesU32, flags, 0, 0x10000, 0);
+        if (!residentFlags.has(id)) {
+          residentFlags.set(id, flags);
+          sim.polish_residency_complete?.(id, bytesU32, 0, flags, 1);
+        }
+      },
+      selectEvictionVictims: (_neededBytes, visitor) => {
+        const count = sim.polish_residency_touch_and_plan?.(0, 0, 0, 0, 0, 1) ?? 0;
+        if (count <= 0) return;
+        const cmds = readRingCommands(count, true);
+        for (let i = 0; i < cmds.length; i++) {
+          const c = cmds[i]!;
+          if (c.op === 'evict' && c.assetKey) {
+            internalEvicting = true;
+            try {
+              if (!visitor(c.assetKey)) break;
+            } finally {
+              internalEvicting = false;
+            }
+          }
+        }
+      },
+      onEvicted: (key) => {
+        const id = keyToId.get(key);
+        if (id === undefined) return;
+        const prevFlags = residentFlags.get(id) ?? 0;
+        residentFlags.delete(id);
+        if (!internalEvicting) {
+          sim.polish_residency_complete?.(id, 0, 0, prevFlags, 0);
+        }
+      },
+      advanceFrame: (_frameIndex) => {
+        const count = sim.polish_residency_touch_and_plan?.(0, 0, 0, 0, 0, 1) ?? 0;
+        if (count <= 0) return;
+        const cmds = readRingCommands(count, true);
+        for (let i = 0; i < cmds.length; i++) {
+          const c = cmds[i]!;
+          if (c.op === 'evict' && c.assetKey) {
+            internalEvicting = true;
+            try {
+              this.renderer.streamer?.evictByKey?.(c.assetKey);
+            } finally {
+              internalEvicting = false;
+            }
+          } else if (
+            (c.op === 'upgrade-lod' || c.op === 'downgrade-lod') &&
+            c.assetKey &&
+            c.targetTier !== undefined
+          ) {
+            this.renderer.staticWorld?.swapChunkLod?.(c.assetKey, c.targetTier);
+          }
+        }
+        return cmds;
+      },
+      canStartUpload: () => {
+        const maxInFlight = this.isMobileDevice ? 1 : 2;
+        const snapPtr = this.resolvePolishSnapshotPtr(sim);
+        const memBuf = sim.memory.buffer;
+        if (snapPtr > 0 && snapPtr + POLISH_SNAPSHOT_BYTES <= memBuf.byteLength) {
+          const dv = this.getMemoryDataView(memBuf);
+          const inFlight = dv.getUint32(
+            snapPtr + POLISH_SNAPSHOT_BYTE_OFFSETS.residencyInFlight,
+            true,
+          );
+          return inFlight < maxInFlight;
+        }
+        return true;
+      },
+    };
+  }
+
+  private async disposeUnusedHelperGuard(): Promise<void> {
+    // Kept private and unused; ensures POLISH_RESIDENCY_FLAG_CHUNK_LOD stays referenced if chunk registration expands.
+    void POLISH_RESIDENCY_FLAG_CHUNK_LOD;
+  }
+
+  /**
+   * Updates the pre-allocated Feature 11 (`SimFeatureId.RenderEntityMeta`) source wrapper
+   * without heap allocations on the per-frame render path.
+   */
+  private syncEntityMetaSource(simExports: SimWasmExports | null): RenderEntityMetaSource | null {
+    this.entityMetaSourceRef.simExports = simExports;
+    return simExports ? this.entityMetaSourceRef : null;
   }
 
   private refreshFeatureTable(simExports: SimWasmExports): void {

@@ -1,6 +1,6 @@
 # create-gerry-game
 
-Zero-dependency project scaffolder for standalone **Gerry Engine v0.6.2** games (`npm create gerry-game`).
+Zero-dependency project scaffolder for standalone **Gerry Engine v0.6.5** games (`npm create gerry-game`).
 
 ## Usage
 

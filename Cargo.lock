@@ -245,33 +245,39 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "gerry-abi"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "bytemuck",
 ]
 
 [[package]]
 name = "gerry-audio-dsp"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "gerry-abi",
 ]
 
 [[package]]
 name = "gerry-engine"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "gerry-abi",
  "gerry-audio-dsp",
+ "gerry-polish",
  "gerry-sim",
 ]
 
 [[package]]
+name = "gerry-polish"
+version = "0.6.5"
+
+[[package]]
 name = "gerry-sim"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "criterion",
  "gerry-abi",
+ "gerry-polish",
  "glam 0.33.12",
  "parry2d",
  "parry3d",
@@ -974,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "gerry-abi",
 ]

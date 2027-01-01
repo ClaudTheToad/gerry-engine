@@ -18,6 +18,25 @@ pub const RENDER_MAX_BUCKETS: usize = 256;
 /// `f32` scalar count per `RenderInstanceRecord` (`2 * vec4<f32> = 8` floats = `32 B`).
 pub const RENDER_INSTANCE_FLOATS: usize = 8;
 
+/// Bitmask extracting the `AoSoAWorld` entity slot index (`bits 0..16`) from a packed
+/// [`crate::FEATURE_RENDER_ENTITY_META`] word (`(pose_epoch << 16) | (entity_index & 0xFFFF)`).
+pub const RENDER_ENTITY_META_INDEX_MASK: u32 = 0x0000_FFFF;
+
+/// Bit shift placing the 16-bit entity `pose_epoch` into `bits 16..32` of a packed
+/// [`crate::FEATURE_RENDER_ENTITY_META`] word.
+pub const RENDER_ENTITY_META_EPOCH_SHIFT: u32 = 16;
+
+/// Capacity (in `u32` words) of the compacted [`crate::FEATURE_RENDER_ENTITY_META`] table (`256 KiB`).
+pub const RENDER_ENTITY_META_MAX_ENTRIES: usize = RENDER_MAX_INSTANCES;
+
+/// Packs an `AoSoAWorld` entity slot index and wrapping 16-bit discontinuity `pose_epoch`
+/// into one `u32` metadata entry (`(entity_index & 0xFFFF) | ((pose_epoch as u32) << 16)`).
+#[inline]
+pub const fn pack_render_entity_meta(entity_index: u32, pose_epoch: u16) -> u32 {
+    (entity_index & RENDER_ENTITY_META_INDEX_MASK)
+        | ((pose_epoch as u32) << RENDER_ENTITY_META_EPOCH_SHIFT)
+}
+
 /// WebGL 2 `RGBA32F DataTexture` width in texels (`1024` instances * `2` texels/instance = `2048`).
 pub const RENDER_WEBGL2_TEX_WIDTH: u32 = 2048;
 

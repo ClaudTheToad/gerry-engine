@@ -145,6 +145,7 @@ function resolveWorkspaceAliases(repoRoot) {
   return new Map([
     ['@gerry-engine/abi', resolve(repoRoot, 'packages/abi/src/index.ts')],
     ['@gerry-engine/platform-input', resolve(repoRoot, 'packages/platform-input/src/index.ts')],
+    ['@gerry-engine/ui-layer/loading-curtain', resolve(repoRoot, 'packages/ui-layer/src/loading-curtain.ts')],
     ['@gerry-engine/ui-layer', resolve(repoRoot, 'packages/ui-layer/src/index.ts')],
     ['@gerry-engine/renderer-webgpu', resolve(repoRoot, 'packages/renderer-webgpu/src/index.ts')],
     ['@gerry-engine/audio-host/worklet-entry', resolve(repoRoot, 'packages/audio-host/src/worklet-entry.ts')],
@@ -2830,7 +2831,7 @@ export async function runAgentEvalCli(argv = process.argv.slice(2)) {
 
   if (parsed.list) {
     const summary = {
-      suite: 'gerry-agent-eval/v0.6.2',
+      suite: 'gerry-agent-eval/v0.6.5',
       taskCount: EVAL_TASKS.length,
       tasks: EVAL_TASKS,
       thresholds: EVAL_TARGET_THRESHOLDS,

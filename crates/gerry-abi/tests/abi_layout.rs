@@ -39,6 +39,12 @@ fn verify_input_frame_state_byte_exact_layout() {
 fn verify_render_abi_byte_exact_layout() {
     assert_eq!(RENDER_FRAME_MAGIC, 0x3345_4E47);
     assert_eq!(RENDER_MAX_INSTANCES, 65_536);
+    assert_eq!(RENDER_ENTITY_META_INDEX_MASK, 0x0000_FFFF);
+    assert_eq!(RENDER_ENTITY_META_EPOCH_SHIFT, 16);
+    assert_eq!(RENDER_ENTITY_META_MAX_ENTRIES, RENDER_MAX_INSTANCES);
+    assert_eq!(pack_render_entity_meta(0, 0), 0);
+    assert_eq!(pack_render_entity_meta(0x1234, 0xABCD), 0xABCD_1234);
+    assert_eq!(pack_render_entity_meta(0xFFFF_0042, 7), 0x0007_0042);
 
     assert_eq!(size_of::<RenderFrameHeader>(), 64);
     assert_eq!(align_of::<RenderFrameHeader>(), 64);
@@ -371,6 +377,8 @@ fn verify_unified_v03_feature_table_and_game_abi_layouts() {
     assert_eq!(FEATURE_DEBUG_DRAW, 8);
     assert_eq!(FEATURE_PHYSICS_QUERY, 9);
     assert_eq!(FEATURE_HIERARCHY, 10);
+    assert_eq!(FEATURE_RENDER_ENTITY_META, 11);
+    assert_eq!(RENDER_META_ABI_VERSION, 0x0001_0000);
 
     assert_eq!(size_of::<SimFeatureTableEntry>(), 16);
     assert_eq!(align_of::<SimFeatureTableEntry>(), 16);
@@ -1451,4 +1459,308 @@ fn verify_v03_physics_query_and_game_extensions() {
     let packed_groups = pack_collision_groups(0x00A5, 0x003C);
     assert_eq!(packed_groups, 0x00A5_003C);
     assert_eq!(unpack_collision_groups(packed_groups), (0x00A5, 0x003C));
+}
+
+#[test]
+fn verify_v064_abi_v4_reservation_and_prev_transforms_rejection() {
+    // v0.6.4 freezes GERRY_ABI_VERSION at v3 (0x0003_0000); ABI v4 (0x0004_0000) is
+    // reserved exclusively for v0.7.0 / v1.0 WorldConfigV4 / NavStatsV4 evolutions.
+    // FEATURE_PREV_TRANSFORMS remains permanently rejected in favor of Feature 11
+    // (FEATURE_RENDER_ENTITY_META + lazy GPU CohortEntityHistorySystem).
+    const _: () = assert!(GERRY_ABI_VERSION == 0x0003_0000);
+    const _: () = assert!(DSP_ABI_VERSION == 0x0003_0000);
+    const _: () = assert!(core::mem::size_of::<RenderFrameHeader>() == 64);
+    const _: () = assert!(core::mem::size_of::<[u32; RENDER_ENTITY_META_MAX_ENTRIES]>() == 262_144);
+    const _: () = assert!(FEATURE_RENDER_ENTITY_META == 11);
+    const _: () = assert!(RENDER_META_ABI_VERSION == 0x0001_0000);
+    const _: () = assert!(core::mem::size_of::<WorldConfig>() == 128);
+    const _: () = assert!(core::mem::size_of::<NavStats>() == 48);
+
+    assert_eq!(GERRY_ABI_VERSION, 0x0003_0000);
+    assert_eq!(DSP_ABI_VERSION, 0x0003_0000);
+    assert_eq!(FEATURE_RENDER_ENTITY_META, 11);
+    assert_eq!(RENDER_META_ABI_VERSION, 0x0001_0000);
+}
+
+#[test]
+fn verify_v065_polish_abi_contracts() {
+    assert_eq!(GERRY_ABI_VERSION, 0x0003_0000);
+    assert_eq!(FEATURE_POLISH, 12);
+    assert!(FEATURE_POLISH < SIM_FEATURE_TABLE_MAX_ENTRIES as u32);
+    assert_eq!(POLISH_ABI_VERSION, 0x0001_0000);
+    assert_eq!(POLISH_MAGIC, 0x504F_4C49);
+    assert_eq!(POLISH_CMD_RING_MAGIC, 0x5043_4D44);
+    assert_eq!(POLISH_MAX_RESIDENCY_CMDS, 128);
+    assert_eq!(POLISH_MAX_TELEMETRY_FRAMES, 256);
+    assert_eq!(POLISH_MAX_BUCKET_SPECS, 256);
+    assert_eq!(POLISH_Q8_ONE, 256);
+
+    assert_eq!(
+        [
+            POLISH_SNAPSHOT_FLAG_ENABLED,
+            POLISH_SNAPSHOT_FLAG_DETERMINISTIC_LOCK,
+            POLISH_SNAPSHOT_FLAG_LOCK_CULL,
+            POLISH_SNAPSHOT_FLAG_CURTAIN_DROPPED,
+        ],
+        [1, 2, 4, 8]
+    );
+    assert_eq!(
+        [
+            POLISH_BOOT_PHASE_IDLE,
+            POLISH_BOOT_PHASE_BOOTSTRAP,
+            POLISH_BOOT_PHASE_WASM_DEVICE,
+            POLISH_BOOT_PHASE_SCENE_DECODE,
+            POLISH_BOOT_PHASE_PRE_INSTANTIATE,
+            POLISH_BOOT_PHASE_PIPELINE_WARMUP,
+            POLISH_BOOT_PHASE_READY,
+        ],
+        [0, 1, 2, 3, 4, 5, 6]
+    );
+    assert_eq!(
+        [
+            POLISH_COMPILE_STAGE_CANVAS_2D,
+            POLISH_COMPILE_STAGE_MESH_LOAD,
+            POLISH_COMPILE_STAGE_SURFACE_ADD,
+            POLISH_COMPILE_STAGE_RUNTIME_DRAW_MISS,
+            POLISH_COMPILE_STAGE_ASYNC_SPEC,
+        ],
+        [0, 1, 2, 3, 4]
+    );
+    assert_eq!(
+        [POLISH_BOUND_BALANCED, POLISH_BOUND_GPU, POLISH_BOUND_CPU],
+        [0, 1, 2]
+    );
+    assert_eq!(
+        [
+            POLISH_RESIDENCY_OP_NONE,
+            POLISH_RESIDENCY_OP_LOAD,
+            POLISH_RESIDENCY_OP_UPGRADE_LOD,
+            POLISH_RESIDENCY_OP_DOWNGRADE_LOD,
+            POLISH_RESIDENCY_OP_EVICT,
+            POLISH_RESIDENCY_OP_RETIRE_DISPOSE,
+        ],
+        [0, 1, 2, 3, 4, 5]
+    );
+    assert_eq!(
+        [
+            POLISH_RESIDENCY_FLAG_PINNED,
+            POLISH_RESIDENCY_FLAG_CHUNK_LOD,
+            POLISH_RESIDENCY_FLAG_KTX2_TEX,
+            POLISH_RESIDENCY_FLAG_GLB_MESH,
+        ],
+        [1, 2, 4, 8]
+    );
+
+    // PolishSnapshot (512 B / align 64, zero implicit padding)
+    assert_eq!(size_of::<PolishSnapshot>(), 512);
+    assert_eq!(align_of::<PolishSnapshot>(), 64);
+    assert_eq!(offset_of!(PolishSnapshot, magic), 0);
+    assert_eq!(offset_of!(PolishSnapshot, version), 4);
+    assert_eq!(offset_of!(PolishSnapshot, flags), 8);
+    assert_eq!(offset_of!(PolishSnapshot, boot_phase), 12);
+    assert_eq!(offset_of!(PolishSnapshot, boot_progress_bps), 16);
+    assert_eq!(offset_of!(PolishSnapshot, compile_canvas_2d), 20);
+    assert_eq!(offset_of!(PolishSnapshot, compile_mesh_load), 24);
+    assert_eq!(offset_of!(PolishSnapshot, compile_surface_add), 28);
+    assert_eq!(offset_of!(PolishSnapshot, compile_draw_miss), 32);
+    assert_eq!(offset_of!(PolishSnapshot, compile_async_spec), 36);
+    assert_eq!(offset_of!(PolishSnapshot, frame_p50_us), 40);
+    assert_eq!(offset_of!(PolishSnapshot, frame_p95_us), 44);
+    assert_eq!(offset_of!(PolishSnapshot, frame_p99_us), 48);
+    assert_eq!(offset_of!(PolishSnapshot, frame_max_us), 52);
+    assert_eq!(offset_of!(PolishSnapshot, gpu_p95_us), 56);
+    assert_eq!(offset_of!(PolishSnapshot, hitch_count), 60);
+    assert_eq!(offset_of!(PolishSnapshot, render_scale_q8), 64);
+    assert_eq!(offset_of!(PolishSnapshot, lod_bias_q8), 66);
+    assert_eq!(offset_of!(PolishSnapshot, vfx_budget_q8), 68);
+    assert_eq!(offset_of!(PolishSnapshot, governor_tier), 70);
+    assert_eq!(offset_of!(PolishSnapshot, bound_classification), 71);
+    assert_eq!(offset_of!(PolishSnapshot, vram_used_kib), 72);
+    assert_eq!(offset_of!(PolishSnapshot, vram_budget_kib), 76);
+    assert_eq!(offset_of!(PolishSnapshot, residency_evictions), 80);
+    assert_eq!(offset_of!(PolishSnapshot, residency_in_flight), 84);
+    assert_eq!(offset_of!(PolishSnapshot, subpixel_culled_count), 88);
+    assert_eq!(offset_of!(PolishSnapshot, lod_transitions_frame), 92);
+    assert_eq!(offset_of!(PolishSnapshot, pending_cmd_count), 96);
+    assert_eq!(offset_of!(PolishSnapshot, _reserved_tail), 100);
+    assert_eq!(offset_of!(PolishSnapshot, bucket_lod_tier), 256);
+
+    assert!(bytemuck::bytes_of(&PolishSnapshot::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    let init_snap = PolishSnapshot::initial();
+    assert_eq!(init_snap.magic, POLISH_MAGIC);
+    assert_eq!(init_snap.version, POLISH_ABI_VERSION);
+    assert_eq!(init_snap.render_scale_q8, 256);
+    assert_eq!(init_snap.lod_bias_q8, 256);
+    assert_eq!(init_snap.vfx_budget_q8, 256);
+    assert_eq!(init_snap.bound_classification, POLISH_BOUND_BALANCED);
+    let snap_raw = bytemuck::bytes_of(&init_snap);
+    assert_eq!(snap_raw.len(), 512);
+    let snap_rt: PolishSnapshot = bytemuck::pod_read_unaligned(snap_raw);
+    assert_eq!(snap_rt, init_snap);
+
+    // PolishResidencyCmd (16 B / align 16)
+    assert_eq!(size_of::<PolishResidencyCmd>(), 16);
+    assert_eq!(align_of::<PolishResidencyCmd>(), 16);
+    assert_eq!(offset_of!(PolishResidencyCmd, asset_id), 0);
+    assert_eq!(offset_of!(PolishResidencyCmd, op), 4);
+    assert_eq!(offset_of!(PolishResidencyCmd, target_tier), 5);
+    assert_eq!(offset_of!(PolishResidencyCmd, flags), 6);
+    assert_eq!(offset_of!(PolishResidencyCmd, est_bytes), 8);
+    assert_eq!(offset_of!(PolishResidencyCmd, priority_q16), 12);
+    assert!(bytemuck::bytes_of(&PolishResidencyCmd::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+
+    let cmd_entry = PolishResidencyCmd {
+        asset_id: 0x0010_0042,
+        op: POLISH_RESIDENCY_OP_UPGRADE_LOD,
+        target_tier: 1,
+        flags: POLISH_RESIDENCY_FLAG_PINNED | POLISH_RESIDENCY_FLAG_KTX2_TEX,
+        est_bytes: 1_048_576,
+        priority_q16: 0x0002_8000,
+    };
+    let cmd_rt: PolishResidencyCmd = bytemuck::pod_read_unaligned(bytemuck::bytes_of(&cmd_entry));
+    assert_eq!(cmd_rt, cmd_entry);
+
+    // PolishCmdRingHeader (16 B / align 16) & PolishCmdRingBuffer (2,064 B / align 16)
+    assert_eq!(size_of::<PolishCmdRingHeader>(), 16);
+    assert_eq!(align_of::<PolishCmdRingHeader>(), 16);
+    assert_eq!(offset_of!(PolishCmdRingHeader, magic), 0);
+    assert_eq!(offset_of!(PolishCmdRingHeader, version), 4);
+    assert_eq!(offset_of!(PolishCmdRingHeader, capacity), 8);
+    assert_eq!(offset_of!(PolishCmdRingHeader, count), 12);
+    assert!(bytemuck::bytes_of(&PolishCmdRingHeader::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+    let ring_init = PolishCmdRingHeader::initial();
+    assert_eq!(ring_init.magic, POLISH_CMD_RING_MAGIC);
+    assert_eq!(ring_init.version, POLISH_ABI_VERSION);
+    assert_eq!(ring_init.capacity, 128);
+    assert_eq!(ring_init.count, 0);
+
+    assert_eq!(size_of::<PolishCmdRingBuffer>(), 2_064);
+    assert_eq!(align_of::<PolishCmdRingBuffer>(), 16);
+    assert_eq!(offset_of!(PolishCmdRingBuffer, header), 0);
+    assert_eq!(offset_of!(PolishCmdRingBuffer, cmds), 16);
+    assert!(bytemuck::bytes_of(&PolishCmdRingBuffer::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+
+    // 24-byte GameCommand payload arms for POLISH opcodes
+    assert_eq!(size_of::<PolishBucketLodSpec>(), 24);
+    assert_eq!(align_of::<PolishBucketLodSpec>(), 4);
+    assert_eq!(8 + offset_of!(PolishBucketLodSpec, bound_radius), 8);
+    assert_eq!(8 + offset_of!(PolishBucketLodSpec, simplify_scale), 12);
+    assert_eq!(8 + offset_of!(PolishBucketLodSpec, lod1_error), 16);
+    assert_eq!(8 + offset_of!(PolishBucketLodSpec, lod2_error), 20);
+    assert_eq!(8 + offset_of!(PolishBucketLodSpec, subpixel_min_px), 24);
+    assert_eq!(8 + offset_of!(PolishBucketLodSpec, max_distance), 28);
+    assert!(bytemuck::bytes_of(&PolishBucketLodSpec::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+
+    assert_eq!(size_of::<PolishGovernorCfgPayload>(), 24);
+    assert_eq!(align_of::<PolishGovernorCfgPayload>(), 4);
+    assert_eq!(8 + offset_of!(PolishGovernorCfgPayload, mode), 8);
+    assert_eq!(8 + offset_of!(PolishGovernorCfgPayload, flags), 9);
+    assert_eq!(
+        8 + offset_of!(PolishGovernorCfgPayload, render_scale_min_q8),
+        10
+    );
+    assert_eq!(
+        8 + offset_of!(PolishGovernorCfgPayload, target_frame_us),
+        12
+    );
+    assert_eq!(
+        8 + offset_of!(PolishGovernorCfgPayload, downgrade_frames),
+        16
+    );
+    assert_eq!(8 + offset_of!(PolishGovernorCfgPayload, upgrade_frames), 18);
+    assert_eq!(
+        8 + offset_of!(PolishGovernorCfgPayload, cooldown_frames),
+        20
+    );
+    assert_eq!(
+        8 + offset_of!(PolishGovernorCfgPayload, lod_bias_min_q8),
+        22
+    );
+    assert_eq!(
+        8 + offset_of!(PolishGovernorCfgPayload, lod_bias_max_q8),
+        24
+    );
+    assert_eq!(
+        8 + offset_of!(PolishGovernorCfgPayload, vfx_budget_min_q8),
+        26
+    );
+    assert_eq!(
+        8 + offset_of!(PolishGovernorCfgPayload, vram_budget_kib),
+        28
+    );
+    assert!(bytemuck::bytes_of(&PolishGovernorCfgPayload::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+
+    assert_eq!(size_of::<PolishCullPolicyPayload>(), 24);
+    assert_eq!(align_of::<PolishCullPolicyPayload>(), 4);
+    assert_eq!(
+        8 + offset_of!(PolishCullPolicyPayload, viewport_height_px),
+        8
+    );
+    assert_eq!(8 + offset_of!(PolishCullPolicyPayload, tan_half_fov_y), 12);
+    assert_eq!(8 + offset_of!(PolishCullPolicyPayload, subpixel_min_px), 16);
+    assert_eq!(
+        8 + offset_of!(PolishCullPolicyPayload, hysteresis_ratio),
+        20
+    );
+    assert_eq!(8 + offset_of!(PolishCullPolicyPayload, policy_flags), 24);
+    assert_eq!(
+        8 + offset_of!(PolishCullPolicyPayload, min_dwell_frames),
+        28
+    );
+    assert!(bytemuck::bytes_of(&PolishCullPolicyPayload::zeroed())
+        .iter()
+        .all(|&b| b == 0));
+
+    // WorldConfig flag & GameCommand opcode range invariants
+    assert_eq!(WORLD_FLAG_POLISH_ENABLED, 1 << 8);
+    assert_ne!(WORLD_FLAG_POLISH_ENABLED, WORLD_FLAG_HIERARCHY_ENABLED);
+    assert_eq!(
+        (GAME_OP_RANGE_POLISH_MIN, GAME_OP_RANGE_POLISH_MAX),
+        (224, 239)
+    );
+    const { assert!(GAME_OP_RANGE_POLISH_MIN > GAME_OP_RANGE_SCENE_MAX) };
+    let polish_ops = [
+        GAME_OP_POLISH_SET_BUCKET_LOD_SPEC,
+        GAME_OP_POLISH_SET_GOVERNOR_CFG,
+        GAME_OP_POLISH_SET_CULL_POLICY,
+        GAME_OP_POLISH_LOCK_CULL,
+    ];
+    assert_eq!(polish_ops, [224, 225, 226, 227]);
+    assert!(polish_ops
+        .iter()
+        .all(|op| (GAME_OP_RANGE_POLISH_MIN..=GAME_OP_RANGE_POLISH_MAX).contains(op)));
+
+    let lod_cmd = GameCommand {
+        opcode: GAME_OP_POLISH_SET_BUCKET_LOD_SPEC,
+        flags: 0,
+        aux16: 2000,
+        target: 7,
+        payload: GameCommandPayload {
+            polish_lod: PolishBucketLodSpec {
+                bound_radius: 2.5,
+                simplify_scale: 1.25,
+                lod1_error: 0.02,
+                lod2_error: 0.06,
+                subpixel_min_px: 1.5,
+                max_distance: 250.0,
+            },
+        },
+    };
+    let lod_rt: GameCommand = bytemuck::pod_read_unaligned(bytemuck::bytes_of(&lod_cmd));
+    assert_eq!(lod_rt.opcode, GAME_OP_POLISH_SET_BUCKET_LOD_SPEC);
+    assert_eq!(lod_rt.target, 7);
+    assert_eq!(unsafe { lod_rt.payload.polish_lod.bound_radius }, 2.5);
+    assert_eq!(unsafe { lod_rt.payload.polish_lod.max_distance }, 250.0);
 }

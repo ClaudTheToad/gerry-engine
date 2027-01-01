@@ -20,6 +20,7 @@ pub mod game;
 pub mod input;
 pub mod nav;
 pub mod physics_query;
+pub mod polish;
 pub mod render;
 pub mod slice_state;
 
@@ -30,6 +31,7 @@ pub use game::*;
 pub use input::*;
 pub use nav::*;
 pub use physics_query::*;
+pub use polish::*;
 pub use render::*;
 pub use slice_state::*;
 
@@ -55,6 +57,13 @@ pub const FEATURE_DEBUG_DRAW: u32 = 8;
 pub const FEATURE_PHYSICS_QUERY: u32 = 9;
 /// Topological parent-child transform hierarchy feature (`TransformHierarchy`).
 pub const FEATURE_HIERARCHY: u32 = 10;
+/// Compacted per-instance entity metadata table (`[u32; RENDER_MAX_INSTANCES]`, version `RENDER_META_ABI_VERSION`).
+pub const FEATURE_RENDER_ENTITY_META: u32 = 11;
+/// Polish orchestrator, warmup monitor, LOD & residency snapshot (`PolishSnapshot`, version `POLISH_ABI_VERSION`, slot 12 of `SIM_FEATURE_TABLE_MAX_ENTRIES = 16`).
+pub const FEATURE_POLISH: u32 = 12;
+
+/// Sub-ABI version for [`FEATURE_RENDER_ENTITY_META`] (`v1.0` => `0x0001_0000`).
+pub const RENDER_META_ABI_VERSION: u32 = 0x0001_0000;
 
 /// Maximum number of entries in `gerry-sim`'s static feature table.
 pub const SIM_FEATURE_TABLE_MAX_ENTRIES: usize = 16;

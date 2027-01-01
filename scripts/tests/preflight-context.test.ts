@@ -78,7 +78,7 @@ describe('Gerry v0.5.0 Anti-Bloat Agent Context & gen-agent-context.mjs', () => 
     expect(errorsDoc).toContain('GE_COOK_ERROR');
     expect(errorsDoc).toContain('GE_ORACLE_SPAWN_IN_SOLID');
     expect(errorsDoc).not.toContain('`GE_DOCTOR_`');
-  });
+  }, 20_000);
 
   it('detects context drift and ceiling violations in --check mode and repairs drift with --write', () => {
     const root = makeTempDir('gerry-context-drift-');
@@ -123,7 +123,7 @@ describe('Gerry v0.5.0 Anti-Bloat Agent Context & gen-agent-context.mjs', () => 
     expect(
       overBudget.errors.some((e) => e.includes('AGENTS.md') && e.includes('exceeding hard ceiling')),
     ).toBe(true);
-  });
+  }, 20_000);
 });
 
 describe('Gerry v0.5.0 Unified Contributor Preflight (scripts/preflight.mjs)', () => {

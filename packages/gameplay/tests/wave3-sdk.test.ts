@@ -190,6 +190,7 @@ describe('@gerry-engine/gameplay Wave 3A SDK v1.0 & .gscene v1', () => {
         alias: {
           '@gerry-engine/abi': resolve(rootDir, 'packages/abi/src/index.ts'),
           '@gerry-engine/platform-input': resolve(rootDir, 'packages/platform-input/src/index.ts'),
+          '@gerry-engine/ui-layer/loading-curtain': resolve(rootDir, 'packages/ui-layer/src/loading-curtain.ts'),
           '@gerry-engine/ui-layer': resolve(rootDir, 'packages/ui-layer/src/index.ts'),
           '@gerry-engine/renderer-webgpu/look': resolve(rootDir, 'packages/renderer-webgpu/src/look.ts'),
           '@gerry-engine/renderer-webgpu': resolve(rootDir, 'packages/renderer-webgpu/src/index.ts'),
@@ -1052,6 +1053,9 @@ describe('@gerry-engine/gameplay Wave 3A SDK v1.0 & .gscene v1', () => {
       'https://scene.test/foundry_lod1.glb',
       'https://scene.test/foundry_lod2.glb',
     ]);
+    // Polish streaming defers secondary lodUrls upfront during scene.load(), then streams on demand
+    expect(loadGltfMock).not.toHaveBeenCalled();
+    expect(await sceneFacade.streamChunkLod('foundry-shell')).toBe(true);
     expect(loadGltfMock).toHaveBeenCalledWith('https://scene.test/foundry_lod1.glb');
     expect(loadGltfMock).toHaveBeenCalledWith('https://scene.test/foundry_lod2.glb');
     expect(renderer.setDynamicLights).toHaveBeenCalledTimes(1);

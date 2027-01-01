@@ -336,7 +336,7 @@ describe('Gerry Engine v0.4.0 Wave 1 Renderer Upgrades', () => {
       await expect(glEng.warmupScenePipelinesAsync()).resolves.toBeUndefined();
       await glEng.dispose();
 
-      // 2. WebGPU init() enables GTAO and skips compileAsync unless forced
+      // 2. WebGPU init() enables GTAO and runs cold-boot compileAsync warmup (v0.6.5+)
       const gpuEng = new EngineRenderer({
         canvas: createHeadlessCanvas(),
         width: 1280,
@@ -361,10 +361,10 @@ describe('Gerry Engine v0.4.0 Wave 1 Renderer Upgrades', () => {
       const gpuBackend = await gpuEng.init();
       expect(gpuBackend).toBe('webgpu');
       expect(gpuEng.postProcessingPipeline!.isGtaoEnabled).toBe(true);
-      expect(gpuCompileSpy).not.toHaveBeenCalled();
+      expect(gpuCompileSpy).toHaveBeenCalledTimes(1);
 
       await gpuEng.warmupScenePipelinesAsync(true);
-      expect(gpuCompileSpy).toHaveBeenCalledTimes(1);
+      expect(gpuCompileSpy).toHaveBeenCalledTimes(2);
       await gpuEng.dispose();
     });
   });

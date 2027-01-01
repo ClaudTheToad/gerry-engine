@@ -1,6 +1,6 @@
 # `@gerry-engine/abi`
 
-Auto-generated zero-drift binary ABI definitions shared between Gerry Engine Rust Wasm crates (`crates/gerry-abi`, verified by `offset_of!` and `xtask codegen-abi --check`) and TypeScript packages (`v0.6.2`).
+Auto-generated zero-drift binary ABI definitions shared between Gerry Engine Rust Wasm crates (`crates/gerry-abi`, verified by `offset_of!` and `xtask codegen-abi --check`) and TypeScript packages (`v0.6.5`).
 
 ## Highlights
 

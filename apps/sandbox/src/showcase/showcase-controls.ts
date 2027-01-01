@@ -255,12 +255,60 @@ function getNavDebugSlotValue(navDebug: EngineInspectorDebugState['navDebug']): 
   return Math.max(0, Math.min(3, Math.round(navDebug.slot ?? 0)));
 }
 
-function formatTelemetryReadout(
+type ShowcaseRenderMetricsExt = EngineRuntimeMetrics & {
+  readonly occludedInstances?: number;
+  readonly pcssActive?: boolean;
+  readonly ssrActive?: boolean;
+  readonly ssilvbActive?: boolean;
+  readonly sh9EffectiveIntensity?: number;
+  readonly hiZActive?: boolean;
+  readonly aaModeResolved?: LookAaMode;
+  readonly taaRenderScale?: number;
+};
+
+function formatPipelineReadout(m: ShowcaseRenderMetricsExt | null): string {
+  if (!m) {
+    return 'AA: — · PCSS: — · SSR: — · GI: — · Hi-Z: — · Occ: —';
+  }
+  const aaStr = m.aaModeResolved ?? '—';
+  const scaleStr =
+    typeof m.taaRenderScale === 'number' ? ` (${m.taaRenderScale.toFixed(2)}x)` : '';
+  const pcssStr = m.pcssActive !== undefined ? (m.pcssActive ? 'ON' : 'OFF') : '—';
+  const ssrStr = m.ssrActive !== undefined ? (m.ssrActive ? 'ON' : 'OFF') : '—';
+  const giStr = m.ssilvbActive !== undefined ? (m.ssilvbActive ? 'ON' : 'OFF') : '—';
+  const hiZStr = m.hiZActive !== undefined ? (m.hiZActive ? 'ON' : 'OFF') : '—';
+  const occStr =
+    typeof m.occludedInstances === 'number' ? String(m.occludedInstances) : '—';
+  return `AA: ${aaStr}${scaleStr} · PCSS: ${pcssStr} · SSR: ${ssrStr} · GI: ${giStr} · Hi-Z: ${hiZStr} · Occ: ${occStr}`;
+}
+
+export function formatTelemetryReadout(
   metrics: EngineRuntimeMetrics,
   navSnapshot: EngineNavSnapshot,
   aiSnapshot: EngineAiSnapshot,
 ): string {
   const fpsStr = Number.isFinite(metrics.fps) ? metrics.fps.toFixed(0) : '0';
+  const p95Str =
+    typeof metrics.frameP95Ms === 'number' && Number.isFinite(metrics.frameP95Ms)
+      ? `${metrics.frameP95Ms.toFixed(1)}ms`
+      : '—';
+  const hitchStr =
+    typeof metrics.hitchCount === 'number' && Number.isFinite(metrics.hitchCount)
+      ? String(Math.round(metrics.hitchCount))
+      : '—';
+  const totalDraws = metrics.totalDrawCalls ?? metrics.drawCalls;
+  const drawsStr =
+    typeof totalDraws === 'number' && Number.isFinite(totalDraws)
+      ? String(Math.round(totalDraws))
+      : '—';
+  const missStr =
+    typeof metrics.compileDrawMiss === 'number' && Number.isFinite(metrics.compileDrawMiss)
+      ? String(Math.round(metrics.compileDrawMiss))
+      : '—';
+  const scaleStr =
+    typeof metrics.polishRenderScale === 'number' && Number.isFinite(metrics.polishRenderScale)
+      ? `${metrics.polishRenderScale.toFixed(2)}x`
+      : '—';
   const simUsStr = Math.round(metrics.simStepUs).toLocaleString();
   const gpuUsStr = Math.round(metrics.gpuEncodeUs).toLocaleString();
   const vramMbStr = (metrics.vramTexturesBytes / (1024 * 1024)).toFixed(1);
@@ -268,7 +316,7 @@ function formatTelemetryReadout(
     ? `${navSnapshot.info.width}x${navSnapshot.info.height}`
     : '—';
   const aiCount = aiSnapshot.stats?.activeAgents ?? 0;
-  return `${fpsStr} FPS · Sim ${simUsStr} µs · GPU ${gpuUsStr} µs · VRAM ${vramMbStr} MB · Nav ${navStr} · AI ${aiCount}`;
+  return `${fpsStr} FPS · P95 ${p95Str} · Hitch ${hitchStr} · Draws ${drawsStr} · Miss ${missStr} · Scale ${scaleStr} · Sim ${simUsStr} µs · GPU ${gpuUsStr} µs · VRAM ${vramMbStr} MB · Nav ${navStr} · AI ${aiCount}`;
 }
 
 function formatFlightRecord(rec: EngineAiFlightRecord): string {
@@ -687,11 +735,16 @@ export function attachShowcaseV04Controls(
   bundleReadout.className = 'ge-inspector-row';
   bundleReadout.textContent = `${formatBundlePill()} · Loading telemetry…`;
 
+  const pipelineReadout = doc.createElement('div');
+  pipelineReadout.id = 'ge-inspector-pipeline-readout';
+  pipelineReadout.className = 'ge-inspector-row';
+  pipelineReadout.textContent = formatPipelineReadout(null);
+
   panelRender.append(debugRow);
   if (renderActionsRow.childElementCount > 0) {
     panelRender.appendChild(renderActionsRow);
   }
-  panelRender.appendChild(bundleReadout);
+  panelRender.append(bundleReadout, pipelineReadout);
 
   // ---- Tab 2: AI & Nav ----
   const panelAi = doc.createElement('div');
@@ -1077,6 +1130,7 @@ export function attachShowcaseV04Controls(
 
   interface LookPanelController {
     sync(cfg: LookDevConfig): void;
+    syncDiagnostics(m: ShowcaseRenderMetricsExt | null): void;
     dispose(): void;
   }
 
@@ -1203,7 +1257,20 @@ export function attachShowcaseV04Controls(
       });
     }
 
-    skyHeader.append(skyEnabledBtn, lookGtaoBtn);
+    const pcssBtn = doc.createElement('button');
+    pcssBtn.id = 'ge-look-shadow-pcss';
+    pcssBtn.type = 'button';
+    pcssBtn.className = 'ge-foundry-btn';
+    pcssBtn.textContent = 'PCSS: On';
+    pcssBtn.setAttribute('data-active', 'true');
+    pcssBtn.setAttribute('aria-pressed', 'true');
+    pcssBtn.addEventListener('click', () => {
+      const cur = readCurrentLook();
+      const curPcss = cur.sun.shadowPcss ?? true;
+      applyLookPatch({ sun: { shadowPcss: !curPcss } });
+    });
+
+    skyHeader.append(skyEnabledBtn, lookGtaoBtn, pcssBtn);
 
     interface SliderBinding {
       readonly input: HTMLInputElement;
@@ -1329,6 +1396,17 @@ export function attachShowcaseV04Controls(
     );
     mkLookSlider(
       skySection,
+      'ge-look-sun-light-size',
+      'Light Size',
+      0,
+      0.08,
+      0.002,
+      (c) => c.sun.shadowLightSize ?? 0.02,
+      (v) => v.toFixed(3),
+      (v) => applyLookPatch({ sun: { shadowLightSize: v } }),
+    );
+    mkLookSlider(
+      skySection,
       'ge-look-hemi-intensity',
       'Hemi Fill',
       0,
@@ -1417,6 +1495,36 @@ export function attachShowcaseV04Controls(
 
     const postSection = doc.createElement('div');
     postSection.className = 'ge-look-section';
+    const postHeader = doc.createElement('div');
+    postHeader.className = 'ge-inspector-toggles';
+    const ssrEnabledBtn = doc.createElement('button');
+    ssrEnabledBtn.id = 'ge-look-ssr-enabled';
+    ssrEnabledBtn.type = 'button';
+    ssrEnabledBtn.className = 'ge-foundry-btn';
+    ssrEnabledBtn.textContent = 'SSR: Off';
+    ssrEnabledBtn.setAttribute('data-active', 'false');
+    ssrEnabledBtn.setAttribute('aria-pressed', 'false');
+    ssrEnabledBtn.addEventListener('click', () => {
+      const cur = readCurrentLook();
+      const curSsr = Boolean(cur.post.ssr?.enabled);
+      applyLookPatch({ post: { ssr: { enabled: !curSsr } } });
+    });
+    postHeader.appendChild(ssrEnabledBtn);
+    const giEnabledBtn = doc.createElement('button');
+    giEnabledBtn.id = 'ge-look-gi-enabled';
+    giEnabledBtn.type = 'button';
+    giEnabledBtn.className = 'ge-foundry-btn';
+    giEnabledBtn.textContent = 'GI: Off';
+    giEnabledBtn.setAttribute('data-active', 'false');
+    giEnabledBtn.setAttribute('aria-pressed', 'false');
+    giEnabledBtn.addEventListener('click', () => {
+      const cur = readCurrentLook();
+      const curGi = Boolean(cur.post.gi?.enabled);
+      applyLookPatch({ post: { gi: { enabled: !curGi } } });
+    });
+    postHeader.appendChild(giEnabledBtn);
+    postSection.appendChild(postHeader);
+
     const toneMapSelect = mkLookSelect<LookToneMapping>(
       postSection,
       'ge-look-tonemap',
@@ -1428,8 +1536,52 @@ export function attachShowcaseV04Controls(
       postSection,
       'ge-look-aa-mode',
       'AA Mode',
-      ['smaa', 'fxaa', 'none'],
+      ['taa', 'taau', 'smaa', 'fxaa', 'none'],
       (aaMode) => applyLookPatch({ post: { aaMode } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-taa-render-scale',
+      'TAA Scale',
+      0.67,
+      1,
+      0.01,
+      (c) => c.post.taa?.renderScale ?? (c.post.aaMode === 'taau' ? 0.75 : 1.0),
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { taa: { renderScale: v } } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-ssr-intensity',
+      'SSR Power',
+      0,
+      2,
+      0.05,
+      (c) => c.post.ssr?.intensity ?? 1.0,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { ssr: { intensity: v } } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-ssr-max-roughness',
+      'SSR Rough',
+      0.05,
+      0.75,
+      0.01,
+      (c) => c.post.ssr?.maxRoughness ?? 0.48,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { ssr: { maxRoughness: v } } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-gi-intensity',
+      'GI Power',
+      0,
+      3,
+      0.05,
+      (c) => c.post.gi?.intensity ?? 1.0,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ post: { gi: { intensity: v } } }),
     );
     const bloomModeSelect = mkLookSelect<LookBloomMode>(
       postSection,
@@ -1503,6 +1655,17 @@ export function attachShowcaseV04Controls(
       (c) => (c.probes?.enabled ? (c.probes.intensity ?? 0.35) : 0),
       (v) => v.toFixed(2),
       (v) => applyLookPatch({ probes: { enabled: v > 0, intensity: v } }),
+    );
+    mkLookSlider(
+      postSection,
+      'ge-look-sh9-balance',
+      'SH9 Balance',
+      0,
+      1,
+      0.02,
+      (c) => c.probes?.ssilvbBalance ?? 0.6,
+      (v) => v.toFixed(2),
+      (v) => applyLookPatch({ probes: { ssilvbBalance: v } }),
     );
     mkLookSlider(
       postSection,
@@ -1609,6 +1772,13 @@ export function attachShowcaseV04Controls(
       }, 1400);
     });
 
+    const lookDiagReadout = doc.createElement('div');
+    lookDiagReadout.id = 'ge-look-diagnostics';
+    lookDiagReadout.className = 'ge-inspector-row';
+    lookDiagReadout.textContent = formatPipelineReadout(
+      lastMetricsSnapshot as ShowcaseRenderMetricsExt | null,
+    );
+
     exportRow.append(copyGsceneBtn, exportStatus);
     panelLook.append(
       presetsLabel,
@@ -1616,6 +1786,7 @@ export function attachShowcaseV04Controls(
       skySection,
       fogSection,
       postSection,
+      lookDiagReadout,
       exportRow,
       jsonPreview,
     );
@@ -1635,6 +1806,21 @@ export function attachShowcaseV04Controls(
         setAttrIfChanged(lookGtaoBtn, 'data-active', cfg.post.gtao.enabled ? 'true' : 'false');
         setAttrIfChanged(lookGtaoBtn, 'aria-pressed', cfg.post.gtao.enabled ? 'true' : 'false');
 
+        const pcssOn = cfg.sun.shadowPcss ?? true;
+        setTextIfChanged(pcssBtn, pcssOn ? 'PCSS: On' : 'PCSS: Off');
+        setAttrIfChanged(pcssBtn, 'data-active', pcssOn ? 'true' : 'false');
+        setAttrIfChanged(pcssBtn, 'aria-pressed', pcssOn ? 'true' : 'false');
+
+        const ssrOn = Boolean(cfg.post.ssr?.enabled);
+        setTextIfChanged(ssrEnabledBtn, ssrOn ? 'SSR: On' : 'SSR: Off');
+        setAttrIfChanged(ssrEnabledBtn, 'data-active', ssrOn ? 'true' : 'false');
+        setAttrIfChanged(ssrEnabledBtn, 'aria-pressed', ssrOn ? 'true' : 'false');
+
+        const giOn = Boolean(cfg.post.gi?.enabled);
+        setTextIfChanged(giEnabledBtn, giOn ? 'GI: On' : 'GI: Off');
+        setAttrIfChanged(giEnabledBtn, 'data-active', giOn ? 'true' : 'false');
+        setAttrIfChanged(giEnabledBtn, 'aria-pressed', giOn ? 'true' : 'false');
+
         if (doc.activeElement !== fogModeSelect && fogModeSelect.value !== cfg.fog.mode) {
           fogModeSelect.value = cfg.fog.mode;
         }
@@ -1644,7 +1830,8 @@ export function attachShowcaseV04Controls(
         ) {
           toneMapSelect.value = cfg.post.toneMapping;
         }
-        const nextAaMode = cfg.post.aaMode ?? 'smaa';
+        const resolvedMetrics = lastMetricsSnapshot as ShowcaseRenderMetricsExt | null;
+        const nextAaMode = cfg.post.aaMode ?? resolvedMetrics?.aaModeResolved ?? 'smaa';
         if (doc.activeElement !== aaModeSelect && aaModeSelect.value !== nextAaMode) {
           aaModeSelect.value = nextAaMode;
         }
@@ -1663,6 +1850,10 @@ export function attachShowcaseV04Controls(
           }
           setTextIfChanged(b.valEl, b.format(val));
         }
+        setTextIfChanged(lookDiagReadout, formatPipelineReadout(resolvedMetrics));
+      },
+      syncDiagnostics(m: ShowcaseRenderMetricsExt | null): void {
+        setTextIfChanged(lookDiagReadout, formatPipelineReadout(m));
       },
       dispose(): void {
         if (copyTimerId !== null) {
@@ -1780,6 +1971,8 @@ export function attachShowcaseV04Controls(
         : '';
     if (!m) {
       setTextIfChanged(bundleReadout, `${formatBundlePill()} · ${lightsStr}/${decalsStr}${rayStr}`);
+      setTextIfChanged(pipelineReadout, formatPipelineReadout(null));
+      lookPanelCtrl?.syncDiagnostics(null);
       return;
     }
     const vramMb = (m.vramTexturesBytes / (1024 * 1024)).toFixed(1);
@@ -1788,6 +1981,9 @@ export function attachShowcaseV04Controls(
       bundleReadout,
       `${formatBundlePill()} · ${lightsStr}/${decalsStr}${rayStr} · ${m.visibleInstances} inst · VRAM ${vramMb} MB · ${upKb} KB/f`,
     );
+    const ext = m as ShowcaseRenderMetricsExt;
+    setTextIfChanged(pipelineReadout, formatPipelineReadout(ext));
+    lookPanelCtrl?.syncDiagnostics(ext);
   };
 
   const renderNavAndAiSummary = (
@@ -1989,6 +2185,11 @@ export function attachShowcaseV04Controls(
       unsubscribeInspector = insp.subscribe((nextSnap) => {
         syncDebugButtons(nextSnap.debug);
         syncGtaoRenderButton(nextSnap.look.post.gtao.enabled);
+        lastMetricsSnapshot = nextSnap.metrics;
+        setTextIfChanged(
+          pipelineReadout,
+          formatPipelineReadout(nextSnap.metrics as ShowcaseRenderMetricsExt),
+        );
         if (activeTab === 'look' && lookPanelCtrl !== null) {
           cachedLookState = nextSnap.look;
           lookPanelCtrl.sync(nextSnap.look);

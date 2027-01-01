@@ -232,13 +232,43 @@ describe('Native --cook-mesh (EXT_meshopt_compression + 3-Tier LODs) & VAT Schem
     expect(runA.summary.lod2Triangles).toBeLessThanOrEqual(runA.summary.lod1Triangles);
 
     // Inspect emitted GLB JSON extensions and extras.gerryLods
-    const dv = new DataView(runA.glbBytes.buffer, runA.glbBytes.byteOffset, runA.glbBytes.byteLength);
-    const jsonLen = dv.getUint32(12, true);
-    const json = JSON.parse(new TextDecoder().decode(runA.glbBytes.subarray(20, 20 + jsonLen))) as {
-      extensionsUsed: string[];
-      extensionsRequired: string[];
-      meshes: Array<{ extras?: { gerryLods?: unknown[] }; primitives: Array<{ extras?: { gerryLods?: unknown[] } }> }>;
+    const parseGlbJson = (glbBytes: Uint8Array) => {
+      const dv = new DataView(glbBytes.buffer, glbBytes.byteOffset, glbBytes.byteLength);
+      const jsonLen = dv.getUint32(12, true);
+      return JSON.parse(new TextDecoder().decode(glbBytes.subarray(20, 20 + jsonLen))) as {
+        extensionsUsed: string[];
+        extensionsRequired: string[];
+        meshes: Array<{
+          extras?: {
+            gerryBounds?: { boundRadius: number; simplifyScale: number };
+            gerryLods?: Array<{
+              lodIndex: number;
+              ratio: number;
+              indexCount: number;
+              maxError: number;
+              simplifyScale: number;
+              boundRadius: number;
+              accessor: number;
+            }>;
+          };
+          primitives: Array<{
+            extras?: {
+              gerryLods?: Array<{
+                lodIndex: number;
+                ratio: number;
+                indexCount: number;
+                maxError: number;
+                simplifyScale: number;
+                boundRadius: number;
+                accessor: number;
+              }>;
+            };
+          }>;
+        }>;
+      };
     };
+    const json = parseGlbJson(runA.glbBytes);
+    const jsonB = parseGlbJson(runB.glbBytes);
     expect(json.extensionsUsed).toEqual(
       expect.arrayContaining(['KHR_mesh_quantization', 'EXT_meshopt_compression']),
     );
@@ -247,6 +277,29 @@ describe('Native --cook-mesh (EXT_meshopt_compression + 3-Tier LODs) & VAT Schem
     );
     expect(json.meshes[0]!.primitives[0]!.extras?.gerryLods).toHaveLength(3);
     expect(json.meshes[0]!.extras?.gerryLods).toHaveLength(3);
+
+    // Verify Tier-2 additive simplifyScale & boundRadius metadata + determinism across cooks
+    const expectedMeshRadii = [1.4, 0.9];
+    const expectedMeshScales = [2.8, 1.8];
+    for (let m = 0; m < json.meshes.length; m++) {
+      const meshA = json.meshes[m]!;
+      const meshB = jsonB.meshes[m]!;
+      const lodsA = meshA.primitives[0]!.extras!.gerryLods!;
+      const lodsB = meshB.primitives[0]!.extras!.gerryLods!;
+      expect(meshA.extras?.gerryBounds?.boundRadius).toBeCloseTo(expectedMeshRadii[m]!, 2);
+      expect(meshA.extras?.gerryBounds?.simplifyScale).toBeCloseTo(expectedMeshScales[m]!, 2);
+      expect(meshA.extras?.gerryBounds).toEqual(meshB.extras?.gerryBounds);
+      for (let i = 0; i < lodsA.length; i++) {
+        expect(lodsA[i]!.simplifyScale).toBeGreaterThan(0);
+        expect(lodsA[i]!.boundRadius).toBeGreaterThan(0);
+        expect(lodsA[i]!.simplifyScale).toBeCloseTo(expectedMeshScales[m]!, 2);
+        expect(lodsA[i]!.boundRadius).toBeCloseTo(expectedMeshRadii[m]!, 2);
+        expect(lodsA[i]!.maxError).toBe(lodsB[i]!.maxError);
+        expect(lodsA[i]!.simplifyScale).toBe(lodsB[i]!.simplifyScale);
+        expect(lodsA[i]!.boundRadius).toBe(lodsB[i]!.boundRadius);
+      }
+      expect(meshA.extras?.gerryLods).toEqual(lodsA);
+    }
 
     // Load cooked GLB via AssetStreamer + MeshoptDecoder and extract all 3 LODs
     const streamer = new AssetStreamer({ maxTextureVramBytes: 64 * 1024 * 1024 });
@@ -481,5 +534,148 @@ describe('Native --cook-mesh (EXT_meshopt_compression + 3-Tier LODs) & VAT Schem
     expect(parsedOut.skins).toHaveLength(1);
     expect(parsedOut.meshes[0]!.primitives[0]!.joints).not.toBeNull();
     expect(parsedOut.meshes[0]!.primitives[0]!.weights).not.toBeNull();
+  });
+
+  it('emits world-space LOD0 boundRadius across scaled node hierarchies and multi-primitive meshes deterministically', async () => {
+    const unitSphere = buildUvSphereData(1.0, 16, 10);
+    const offsetSphereA = buildUvSphereData(0.5, 12, 8);
+    const offsetSphereB = buildUvSphereData(0.5, 12, 8);
+    for (let i = 0; i < offsetSphereA.positions.length; i += 3) {
+      offsetSphereA.positions[i]! -= 2.0;
+      offsetSphereB.positions[i]! += 2.0;
+    }
+
+    const chunks: Uint8Array[] = [];
+    const bufferViews: Array<Record<string, unknown>> = [];
+    const accessors: Array<Record<string, unknown>> = [];
+    let cursor = 0;
+    const addBv = (view: ArrayBufferView, target: number): number => {
+      const b = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+      const off = cursor;
+      chunks.push(b);
+      cursor = (cursor + b.byteLength + 3) & ~3;
+      const idx = bufferViews.length;
+      bufferViews.push({ buffer: 0, byteOffset: off, byteLength: b.byteLength, target });
+      return idx;
+    };
+    const pushPrim = (
+      geom: { positions: Float32Array; normals: Float32Array; uvs: Float32Array; indices: Uint16Array },
+      matIdx: number,
+    ) => {
+      const vCount = geom.positions.length / 3;
+      let minX = Infinity, minY = Infinity, minZ = Infinity;
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      for (let v = 0; v < vCount; v++) {
+        const x = geom.positions[v * 3]!, y = geom.positions[v * 3 + 1]!, z = geom.positions[v * 3 + 2]!;
+        if (x < minX) minX = x; if (y < minY) minY = y; if (z < minZ) minZ = z;
+        if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z;
+      }
+      const pAcc = accessors.length;
+      accessors.push({
+        bufferView: addBv(geom.positions, 34962),
+        componentType: 5126,
+        count: vCount,
+        type: 'VEC3',
+        min: [minX, minY, minZ],
+        max: [maxX, maxY, maxZ],
+      });
+      const nAcc = accessors.length;
+      accessors.push({ bufferView: addBv(geom.normals, 34962), componentType: 5126, count: vCount, type: 'VEC3' });
+      const uAcc = accessors.length;
+      accessors.push({ bufferView: addBv(geom.uvs, 34962), componentType: 5126, count: vCount, type: 'VEC2' });
+      const iAcc = accessors.length;
+      accessors.push({ bufferView: addBv(geom.indices, 34963), componentType: 5123, count: geom.indices.length, type: 'SCALAR' });
+      return {
+        attributes: { POSITION: pAcc, NORMAL: nAcc, TEXCOORD_0: uAcc },
+        indices: iAcc,
+        material: matIdx,
+        mode: 4,
+      };
+    };
+
+    const primScaled = pushPrim(unitSphere, 0);
+    const primMultiA = pushPrim(offsetSphereA, 0);
+    const primMultiB = pushPrim(offsetSphereB, 1);
+
+    const gltf = {
+      asset: { version: '2.0', generator: 'scale-bounds-fixture' },
+      scene: 0,
+      scenes: [{ nodes: [0, 2] }],
+      nodes: [
+        { name: 'ParentScale', scale: [2, 2, 2], children: [1] },
+        { name: 'ScaledSphereNode', mesh: 0, scale: [1.5, 1.5, 1.5], translation: [10, 0, -4] },
+        { name: 'MultiPrimNode', mesh: 1, translation: [0, 5, 0] },
+      ],
+      materials: [{ name: 'MatA' }, { name: 'MatB' }],
+      meshes: [
+        { name: 'ScaledUnitSphere', primitives: [primScaled] },
+        { name: 'DualSphereMesh', primitives: [primMultiA, primMultiB] },
+      ],
+      buffers: [{ byteLength: cursor }],
+      bufferViews,
+      accessors,
+    };
+
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(gltf));
+    const jsonPad = (jsonBytes.byteLength + 3) & ~3;
+    const total = 12 + 8 + jsonPad + 8 + cursor;
+    const inGlb = new Uint8Array(total);
+    const dv = new DataView(inGlb.buffer);
+    dv.setUint32(0, 0x46546c67, true);
+    dv.setUint32(4, 2, true);
+    dv.setUint32(8, total, true);
+    dv.setUint32(12, jsonPad, true);
+    dv.setUint32(16, 0x4e4f534a, true);
+    inGlb.set(jsonBytes, 20);
+    for (let i = jsonBytes.byteLength; i < jsonPad; i++) inGlb[20 + i] = 0x20;
+    const binHdr = 20 + jsonPad;
+    dv.setUint32(binHdr, cursor, true);
+    dv.setUint32(binHdr + 4, 0x004e4942, true);
+    let writeOff = binHdr + 8;
+    for (const c of chunks) {
+      inGlb.set(c, writeOff);
+      writeOff += (c.byteLength + 3) & ~3;
+    }
+
+    const cook1 = await cookMeshGlbBuffer(inGlb, { lods: [1.0, 0.5, 0.25], check: true });
+    const cook2 = await cookMeshGlbBuffer(inGlb, { lods: [1.0, 0.5, 0.25], check: true });
+    expect(cook1.sha256).toBe(cook2.sha256);
+
+    const outDv = new DataView(cook1.glbBytes.buffer, cook1.glbBytes.byteOffset, cook1.glbBytes.byteLength);
+    const outJsonLen = outDv.getUint32(12, true);
+    const outJson = JSON.parse(new TextDecoder().decode(cook1.glbBytes.subarray(20, 20 + outJsonLen))) as {
+      meshes: Array<{
+        extras?: {
+          gerryBounds?: { boundRadius: number; simplifyScale: number };
+          gerryLods?: Array<{ maxError: number; simplifyScale: number; boundRadius: number }>;
+        };
+        primitives: Array<{
+          extras?: {
+            gerryLods?: Array<{ maxError: number; simplifyScale: number; boundRadius: number }>;
+          };
+        }>;
+      }>;
+    };
+
+    // ScaledUnitSphere: local diameter = 2.0 (simplifyScale), world radius = 2 * 1.5 * 1.0 = 3.0
+    const scaledMesh = outJson.meshes[0]!;
+    expect(scaledMesh.extras?.gerryBounds?.simplifyScale).toBeCloseTo(2.0, 2);
+    expect(scaledMesh.extras?.gerryBounds?.boundRadius).toBeCloseTo(3.0, 2);
+    for (const lod of scaledMesh.primitives[0]!.extras!.gerryLods!) {
+      expect(lod.simplifyScale).toBeCloseTo(2.0, 2);
+      expect(lod.boundRadius).toBeCloseTo(3.0, 2);
+    }
+
+    // DualSphereMesh: 2 primitives at x=-2 and x=+2 (each r=0.5) -> combined mesh boundRadius ~ 2.5, simplifyScale ~ 5.0
+    const multiMesh = outJson.meshes[1]!;
+    expect(multiMesh.primitives).toHaveLength(2);
+    expect(multiMesh.extras?.gerryBounds?.boundRadius).toBeCloseTo(2.5, 2);
+    expect(multiMesh.extras?.gerryBounds?.simplifyScale).toBeCloseTo(5.0, 2);
+    for (const prim of multiMesh.primitives) {
+      for (const lod of prim.extras!.gerryLods!) {
+        expect(lod.simplifyScale).toBeCloseTo(1.0, 2);
+        expect(lod.boundRadius).toBeCloseTo(0.5, 2);
+      }
+    }
   });
 });

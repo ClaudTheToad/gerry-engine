@@ -189,8 +189,15 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
             indirectCullingMinInstances: msg.indirectCullingMinInstances,
             visualProofMode: msg.visualProofMode,
             visualProofOptions: msg.visualProofOptions,
+            polish: msg.polish,
+            lockCull: msg.lockCull,
+            replay: msg.replay,
+            deterministic: msg.deterministic,
             gameHost,
             uploadSounds: (requests) => soundUploader.uploadSounds(requests),
+            onBootProgress: (progress) => {
+              workerSelf.postMessage({ type: 'BOOT_PROGRESS', progress });
+            },
             onUiStateSnapshot: (slots) => {
               workerSelf.postMessage({ type: 'UI_STATE', slots }, [slots.buffer]);
             },
@@ -568,6 +575,14 @@ export function attachEngineWorkerSession(hooks?: WorkerSessionHooks): void {
 
         case 'SET_CAMERA_PROJECTION':
           core?.setCameraProjection(msg.mode, msg.options);
+          break;
+
+        case 'SET_LOCK_CULL':
+          core?.setLockCull(msg.locked);
+          break;
+
+        case 'SET_POLISH_GOVERNOR_MODE':
+          core?.setPolishGovernorMode(msg.mode);
           break;
 
         case 'FLUSH_GPU_WORK': {

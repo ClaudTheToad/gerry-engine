@@ -1,6 +1,6 @@
 {
   "name": "gerry-engine-monorepo",
-  "version": "0.6.2",
+  "version": "0.6.5",
   "description": "Gerry Engine — High-throughput 3D/2D WebGPU + Zero-Glue Rust/Wasm SIMD128 Game Engine for desktop, web, PWA, and mobile games.",
   "keywords": [
     "gerry-engine",

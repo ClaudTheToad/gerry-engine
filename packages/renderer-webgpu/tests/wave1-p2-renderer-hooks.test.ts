@@ -233,6 +233,8 @@ describe('Wave 1 + P2 Renderer Hooks (AssetStreamer GLTF cache, dim=2 NavDebug, 
     rAny.renderAsync = vi.fn().mockResolvedValue(undefined);
 
     await gpuEng.init();
+    expect(compileSpy).toHaveBeenCalledTimes(1);
+    compileSpy.mockClear();
     const pipeline = gpuEng.postProcessingPipeline!;
     expect(pipeline).toBeInstanceOf(EnginePostPipeline);
     expect(pipeline.isGtaoEnabled).toBe(true);

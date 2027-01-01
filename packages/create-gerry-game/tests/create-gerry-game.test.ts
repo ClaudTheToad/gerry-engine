@@ -193,7 +193,7 @@ describe('create-gerry-game', () => {
     const agentsLines = agentsMd.trimEnd().split(/\r?\n/);
     expect(agentsLines.length).toBeLessThanOrEqual(60);
     for (const token of [
-      'v0.6.2',
+      'v0.6.5',
       './node_modules/@gerry-engine/cli/schemas/gerry-scene.v1.schema.json',
       "behavior('init'",
       'game.send',
@@ -396,6 +396,7 @@ describe('create-gerry-game', () => {
       '@gerry-engine/runtime/inspector': resolve(REPO_ROOT, 'packages/runtime/src/inspector.ts'),
       '@gerry-engine/runtime/look': resolve(REPO_ROOT, 'packages/runtime/src/look.ts'),
       '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/src/index.ts'),
+      '@gerry-engine/ui-layer/loading-curtain': resolve(REPO_ROOT, 'packages/ui-layer/src/loading-curtain.ts'),
       '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
     };
 
@@ -507,6 +508,7 @@ describe('create-gerry-game', () => {
       '@gerry-engine/runtime/inspector': resolve(REPO_ROOT, 'packages/runtime/src/inspector.ts'),
       '@gerry-engine/runtime/look': resolve(REPO_ROOT, 'packages/runtime/src/look.ts'),
       '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/src/index.ts'),
+      '@gerry-engine/ui-layer/loading-curtain': resolve(REPO_ROOT, 'packages/ui-layer/src/loading-curtain.ts'),
       '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
     };
     const server = await createServer({
@@ -594,6 +596,7 @@ describe('create-gerry-game', () => {
       '@gerry-engine/runtime/inspector': resolve(REPO_ROOT, 'packages/runtime/src/inspector.ts'),
       '@gerry-engine/runtime/look': resolve(REPO_ROOT, 'packages/runtime/src/look.ts'),
       '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/src/index.ts'),
+      '@gerry-engine/ui-layer/loading-curtain': resolve(REPO_ROOT, 'packages/ui-layer/src/loading-curtain.ts'),
       '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
     };
 

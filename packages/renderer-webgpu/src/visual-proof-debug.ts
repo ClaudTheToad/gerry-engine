@@ -1,20 +1,24 @@
 import * as THREE from 'three';
-import type { Node, UniformNode } from 'three/webgpu';
+import type { Node, NodeBuilder, TextureNode, UniformNode } from 'three/webgpu';
 import {
+  Fn,
   clamp,
   float,
   materialColor,
   materialMetalness,
   materialNormal,
   materialRoughness,
+  max,
   normalView,
   positionView,
+  screenUV,
   select,
   uniform,
   vec3,
   vec4,
 } from 'three/tsl';
 import type { EnginePostPipeline } from './post-pipeline.js';
+import { upsampleGtaoSsilvbDepthAware } from './tsl-gtao-ssilvb.js';
 import type { QualityPreset, RenderBackendKind } from './types.js';
 
 export type VisualDebugMode =
@@ -32,6 +36,8 @@ export type GbufferIsolationSubMode =
   | 'normal-view'
   | 'depth-linear'
   | 'ao'
+  | 'gi'
+  | 'indirect-diffuse'
   | 'roughness-metalness'
   | 'cluster-lights';
 
@@ -156,6 +162,8 @@ const GBUFFER_SUBMODE_INDEX: Record<GbufferIsolationSubMode, number> = {
   ao: 4,
   'roughness-metalness': 5,
   'cluster-lights': 6,
+  gi: 7,
+  'indirect-diffuse': 7,
 };
 
 function appendBoxLines(
@@ -343,12 +351,20 @@ export class VisualProofDebugController {
             drawCallsAdded: 0,
           };
         }
-      } else if (targetSub === 'normal-view' || targetSub === 'ao') {
+      } else if (
+        targetSub === 'normal-view' ||
+        targetSub === 'ao' ||
+        targetSub === 'gi' ||
+        targetSub === 'indirect-diffuse'
+      ) {
         return {
           supported: false,
           mode,
           subMode: targetSub,
-          reason: `MRT normalView unavailable on tier ${this.adapter.quality} (${this.adapter.backend}, post-processing inactive)`,
+          reason:
+            targetSub === 'gi' || targetSub === 'indirect-diffuse'
+              ? `SSILVB indirect-diffuse unavailable on tier ${this.adapter.quality} (${this.adapter.backend}, post-processing inactive)`
+              : `MRT normalView unavailable on tier ${this.adapter.quality} (${this.adapter.backend}, post-processing inactive)`,
           drawCallsAdded: 0,
         };
       }
@@ -475,6 +491,7 @@ export class VisualProofDebugController {
 
   private restoreMaterials(): void {
     (this.uDebugViewMode as unknown as { value: number }).value = 0;
+    this.adapter.postPipeline?.setPrevHdrCaptureFrozen(false);
     for (const saved of this.savedMaterials.values()) {
       const m = saved.material;
       m.wireframe = saved.wireframe;
@@ -503,64 +520,124 @@ export class VisualProofDebugController {
     (this.uDebugViewMode as unknown as { value: number }).value = modeIdx;
     const modeNode = this.uDebugViewMode as unknown as Node<'uint'>;
 
+    // Freeze PrevHdrPyramid capture while scene materials emit isolated debug output so
+    // `'gi'` / `'indirect-diffuse'` does not overwrite t-1 HDR radiance and self-decay to black.
+    this.adapter.postPipeline?.setPrevHdrCaptureFrozen(true);
+
+    const dbgNodes = this.adapter.postPipeline?.getDebugPassNodes() ?? null;
+    const ssilvbTex = (dbgNodes?.gtaoSsilvbNode?.getTextureNode() ?? null) as TextureNode | null;
+    const legacyAoTex = ((dbgNodes?.aoBlurNode?.getTextureNode() ??
+      dbgNodes?.aoNode?.getTextureNode() ??
+      null) as TextureNode | null);
+    const opaqueDepthTex = (this.adapter.postPipeline?.getOpaqueDepthTextureNode() ??
+      null) as TextureNode | null;
+
+    const camera = this.adapter.camera;
+
     for (const mat of this.collectSceneMaterials()) {
       const isNodeMat = Boolean((mat as { isNodeMaterial?: boolean }).isNodeMaterial);
       if (!isNodeMat) continue;
       this.snapshotMaterial(mat);
 
-      const albedoRgb = materialColor.rgb;
-      const normalRgb = normalView.mul(0.5).add(0.5);
-      const linearDepth = clamp(
-        positionView.z.negate().div(this.uDepthMaxMeters as unknown as Node<'float'>),
-        float(0.0),
-        float(1.0),
-      );
-      const depthRgb = vec3(linearDepth, linearDepth, linearDepth);
-      const rmoRgb = vec3(
-        float(1.0),
-        clamp(materialRoughness, float(0.0), float(1.0)),
-        clamp(materialMetalness, float(0.0), float(1.0)),
-      );
-      const aoRgb = vec3(
-        clamp(materialNormal.z.mul(0.5).add(0.5), float(0.0), float(1.0)),
-        clamp(materialNormal.z.mul(0.5).add(0.5), float(0.0), float(1.0)),
-        clamp(materialNormal.z.mul(0.5).add(0.5), float(0.0), float(1.0)),
-      );
-      const clusterRgb = vec3(
-        clamp(positionView.x.abs().mul(0.05), float(0.0), float(1.0)),
-        clamp(positionView.z.negate().div(this.uDepthMaxMeters as unknown as Node<'float'>), float(0.0), float(1.0)),
-        float(0.35),
-      );
+      // Guard inside `Fn(builder => ...)` per WebGPU render pass: `EngineOpaquePrePassNode`
+      // renders scene materials while `"Pass / Depth"` (`opaqueDepthTex`) is a writable
+      // RenderAttachment, so binding `opaqueDepthTex` (or `ssilvbTex`) inside the pre-pass
+      // or shadow pass triggers a WebGPU `TextureBinding | RenderAttachment` validation error.
+      mat.outputNode = Fn((builder: NodeBuilder) => {
+        const b = builder as unknown as {
+          material?: { isShadowPassMaterial?: boolean };
+          renderer?: {
+            getRenderTarget?: () => { depthTexture?: unknown } | null;
+            getMRT?: () => unknown;
+          };
+        };
+        const curRt = b.renderer?.getRenderTarget?.() ?? null;
+        const curMrt = b.renderer?.getMRT?.() ?? null;
+        const prePassRT = dbgNodes?.opaquePrePassNode?.renderTarget ?? null;
+        const prePassMrt = dbgNodes?.opaquePrePassNode?.getMRT() ?? null;
+        const opaqueDepthVal =
+          (opaqueDepthTex as unknown as { value?: unknown } | null)?.value ?? null;
+        const isDepthWriteHazard =
+          b.material?.isShadowPassMaterial === true ||
+          (prePassRT !== null && curRt === prePassRT) ||
+          (prePassMrt !== null && curMrt === prePassMrt) ||
+          (opaqueDepthVal !== null &&
+            curRt !== null &&
+            curRt.depthTexture === opaqueDepthVal);
+        if (isDepthWriteHazard) {
+          return vec4(0.0, 0.0, 0.0, 1.0);
+        }
 
-      let chosenRgb = albedoRgb as unknown as Node<'vec3'>;
-      chosenRgb = select(
-        modeNode.equal(2),
-        normalRgb as unknown as Node<'vec3'>,
-        chosenRgb,
-      ) as unknown as Node<'vec3'>;
-      chosenRgb = select(
-        modeNode.equal(3),
-        depthRgb as unknown as Node<'vec3'>,
-        chosenRgb,
-      ) as unknown as Node<'vec3'>;
-      chosenRgb = select(
-        modeNode.equal(4),
-        aoRgb as unknown as Node<'vec3'>,
-        chosenRgb,
-      ) as unknown as Node<'vec3'>;
-      chosenRgb = select(
-        modeNode.equal(5),
-        rmoRgb as unknown as Node<'vec3'>,
-        chosenRgb,
-      ) as unknown as Node<'vec3'>;
-      chosenRgb = select(
-        modeNode.equal(6),
-        clusterRgb as unknown as Node<'vec3'>,
-        chosenRgb,
-      ) as unknown as Node<'vec3'>;
+        const albedoRgb = materialColor.rgb;
+        const normalRgb = normalView.mul(0.5).add(0.5);
+        const linearDepth = clamp(
+          positionView.z.negate().div(this.uDepthMaxMeters as unknown as Node<'float'>),
+          float(0.0),
+          float(1.0),
+        );
+        const depthRgb = vec3(linearDepth, linearDepth, linearDepth);
+        const rmoRgb = vec3(
+          float(1.0),
+          clamp(materialRoughness, float(0.0), float(1.0)),
+          clamp(materialMetalness, float(0.0), float(1.0)),
+        );
+        const packedGiAo = ssilvbTex
+          ? upsampleGtaoSsilvbDepthAware(ssilvbTex, opaqueDepthTex, camera).toVar()
+          : null;
+        const aoScalar = packedGiAo
+          ? clamp(packedGiAo.a, float(0.0), float(1.0))
+          : legacyAoTex
+            ? clamp(legacyAoTex.sample(screenUV).level(float(0.0)).r, float(0.0), float(1.0))
+            : clamp(materialNormal.z.mul(0.5).add(0.5), float(0.0), float(1.0));
+        const aoRgb = vec3(aoScalar, aoScalar, aoScalar);
+        const giRgb = packedGiAo
+          ? max(packedGiAo.rgb, vec3(0.0))
+          : vec3(0.0, 0.0, 0.0);
+        const clusterRgb = vec3(
+          clamp(positionView.x.abs().mul(0.05), float(0.0), float(1.0)),
+          clamp(
+            positionView.z.negate().div(this.uDepthMaxMeters as unknown as Node<'float'>),
+            float(0.0),
+            float(1.0),
+          ),
+          float(0.35),
+        );
 
-      // Override `outputNode` directly so lighting/shadow shading is bypassed while `positionNode` stays intact!
-      mat.outputNode = vec4(chosenRgb, float(1.0)) as unknown as Node;
+        let chosenRgb = albedoRgb as unknown as Node<'vec3'>;
+        chosenRgb = select(
+          modeNode.equal(2),
+          normalRgb as unknown as Node<'vec3'>,
+          chosenRgb,
+        ) as unknown as Node<'vec3'>;
+        chosenRgb = select(
+          modeNode.equal(3),
+          depthRgb as unknown as Node<'vec3'>,
+          chosenRgb,
+        ) as unknown as Node<'vec3'>;
+        chosenRgb = select(
+          modeNode.equal(4),
+          aoRgb as unknown as Node<'vec3'>,
+          chosenRgb,
+        ) as unknown as Node<'vec3'>;
+        chosenRgb = select(
+          modeNode.equal(5),
+          rmoRgb as unknown as Node<'vec3'>,
+          chosenRgb,
+        ) as unknown as Node<'vec3'>;
+        chosenRgb = select(
+          modeNode.equal(6),
+          clusterRgb as unknown as Node<'vec3'>,
+          chosenRgb,
+        ) as unknown as Node<'vec3'>;
+        chosenRgb = select(
+          modeNode.equal(7),
+          giRgb as unknown as Node<'vec3'>,
+          chosenRgb,
+        ) as unknown as Node<'vec3'>;
+
+        // Override `outputNode` directly so lighting/shadow shading is bypassed while `positionNode` stays intact!
+        return vec4(chosenRgb, float(1.0));
+      })() as unknown as Node;
       mat.needsUpdate = true;
     }
   }

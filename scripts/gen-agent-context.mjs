@@ -256,7 +256,7 @@ export function generateApiCheatsheet(repoRoot) {
     [...info.fields.map((f) => f.name), ...[...info.subObjects.keys()]].sort().join(', ');
 
   const lines = [
-    '# Gerry Engine v0.6.2 API Cheatsheet',
+    '# Gerry Engine v0.6.5 API Cheatsheet',
     '',
     'Generated mechanically from `packages/gameplay/src/types.ts` and `packages/cli/src/index.mjs`. Do not edit by hand.',
     '',
@@ -265,7 +265,7 @@ export function generateApiCheatsheet(repoRoot) {
     `- \`@gerry-engine/gameplay\`: \`${pkgExports.join('`, `')}\``,
     `- \`@gerry-engine/gameplay/worker\`: \`hostGameWorker\``,
     `- \`@gerry-engine/gameplay/headless\`: \`${headlessExports.join('`, `')}\``,
-    '- `@gerry-engine/runtime/{flags,bootstrap,inspector,look}`, `@gerry-engine/renderer-webgpu/look`, `@gerry-engine/audio-host/{uploader,gate,worklet-entry}`',
+    '- `@gerry-engine/runtime/{flags,bootstrap,inspector,look}`, `@gerry-engine/renderer-webgpu/look`, `@gerry-engine/ui-layer/loading-curtain`, `@gerry-engine/audio-host/{uploader,gate,worklet-entry}`',
     '',
     '## Manifest & Scene Descriptor Fields',
     '',
@@ -280,6 +280,9 @@ export function generateApiCheatsheet(repoRoot) {
     `- \`GerrySceneV1\`: ${formatFieldNames(sceneV1)}`,
     `- \`SceneEnvironmentSpec\`: ${formatFieldNames(sceneEnv)} (\`LookPresetName\`: \`foundry-breach | golden-hour | alpine-daylight | overcast-noir | neon-cyber | studio-clean\`)`,
     `- \`SceneStaticChunkSpec\`: ${formatFieldNames(staticChunk)}`,
+    '- `PolishConfig` (`polish?`): enabled?, governorMode? (`off|auto-mobile-only|auto-all`), governor?, targetFps?, isMobile?, vfxPrewarm?, declaredVfxCount?, declaredCohorts?, warmupBudgetMs?, subpixelCull?, subpixelMinPx?, perEntityLod?, hysteresisRatio?, minDwellFrames?, lockCull?, maxInFlightUploads?',
+    '- `LoadingScreenOptions` / `BootProgressInfo` (`loadingScreen?`, `onBootProgress?`): enabled?, title?, label?; `{ phase, phaseCode, progressBps, label?, curtainDropped? }`',
+    '- `EngineRuntimeMetrics` (`getMetrics()` / `requestMetrics()`): `frameP50Ms`, `frameP95Ms`, `frameP99Ms`, `frameMaxMs`, `gpuP95Ms`, `hitchCount`, `directDrawCalls`, `indirectDrawCalls`, `totalDrawCalls`, `ttffMs`, `ttiMs`, `warmupMs`, `compileDrawMiss`, `polishGovernorTier`, `polishRenderScale`, `polishLodBias`, `polishVfxBudgetScale`, `polishBoundClassification`, `polishVramUsedKiB`, `polishVramBudgetKiB`, `polishEvictions`, `polishSubpixelCulled`',
     '',
     '## `GameContext` (`setup(g)` & `g.behavior(name, { start, update, fixedUpdate, stop })`)',
     '',

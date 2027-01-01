@@ -16,6 +16,8 @@ export const SimFeatureId = {
   DebugDraw: 8,
   PhysicsQuery: 9,
   Hierarchy: 10,
+  RenderEntityMeta: 11,
+  Polish: 12,
 } as const;
 
 export const SIM_FEATURE_TABLE_MAX_ENTRIES = 16 as const;
@@ -238,6 +240,11 @@ export const STATIC_BOX_COLLIDER_BYTE_OFFSETS = {
   halfExtents: 12,
   meta: 24,
 } as const;
+
+export const RENDER_META_ABI_VERSION = 0x00010000 as const;
+export const RENDER_ENTITY_META_INDEX_MASK = 0x0000ffff as const;
+export const RENDER_ENTITY_META_EPOCH_SHIFT = 16 as const;
+export const RENDER_ENTITY_META_MAX_ENTRIES = 65536 as const;
 
 // ============================================================================
 // 3. AUDIO BOUNDARY ABI (`AudioSpscRingBuffer`, `AudioTransferBatchBuffer`, `AudioCommandPacket`)
@@ -497,6 +504,7 @@ export const WORLD_FLAG_BUILTIN_HORDE = 0x00000010 as const;
 export const WORLD_FLAG_NAV_ENABLED = 0x00000020 as const;
 export const WORLD_FLAG_AI_ENABLED = 0x00000040 as const;
 export const WORLD_FLAG_HIERARCHY_ENABLED = 0x00000080 as const;
+export const WORLD_FLAG_POLISH_ENABLED = 0x00000100 as const;
 
 export const SPAWN_FLAG_RENDERABLE = 0x0001 as const;
 export const SPAWN_FLAG_COLLISION_EVENTS = 0x0002 as const;
@@ -602,6 +610,8 @@ export const GAME_OP_RANGE_AI_MIN = 136 as const;
 export const GAME_OP_RANGE_AI_MAX = 159 as const;
 export const GAME_OP_RANGE_SCENE_MIN = 192 as const;
 export const GAME_OP_RANGE_SCENE_MAX = 223 as const;
+export const GAME_OP_RANGE_POLISH_MIN = 224 as const;
+export const GAME_OP_RANGE_POLISH_MAX = 239 as const;
 
 export const GameOpcode = {
   Nop: 0,
@@ -653,6 +663,10 @@ export const GameOpcode = {
   AiTuneAgent: 147,
   AiInfluenceStamp: 148,
   SceneGroupSet: 192,
+  PolishSetBucketLodSpec: 224,
+  PolishSetGovernorCfg: 225,
+  PolishSetCullPolicy: 226,
+  PolishLockCull: 227,
 } as const;
 
 export const GAME_EVENT_RANGE_API_MIN = 1 as const;
@@ -1613,4 +1627,281 @@ export const PHYSICS_QUERY_BUFFER_BYTE_OFFSETS = {
   header: 0,
   requests: 64,
   hits: 12352,
+} as const;
+
+// ============================================================================
+// 12. POLISH WARMUP, TELEMETRY, GOVERNOR, STREAMING & LOD ABI (`PolishSnapshot`, `PolishCmdRingBuffer`)
+// ============================================================================
+export const POLISH_ABI_VERSION = 0x00010000 as const;
+export const POLISH_MAGIC = 0x504f4c49 as const;
+export const POLISH_CMD_RING_MAGIC = 0x50434d44 as const;
+export const POLISH_MAX_RESIDENCY_CMDS = 128 as const;
+export const POLISH_MAX_TELEMETRY_FRAMES = 256 as const;
+export const POLISH_MAX_BUCKET_SPECS = 256 as const;
+export const POLISH_Q8_ONE = 256 as const;
+
+export const POLISH_SNAPSHOT_FLAG_ENABLED = 0x00000001 as const;
+export const POLISH_SNAPSHOT_FLAG_DETERMINISTIC_LOCK = 0x00000002 as const;
+export const POLISH_SNAPSHOT_FLAG_LOCK_CULL = 0x00000004 as const;
+export const POLISH_SNAPSHOT_FLAG_CURTAIN_DROPPED = 0x00000008 as const;
+
+export const POLISH_BOOT_PHASE_IDLE = 0 as const;
+export const POLISH_BOOT_PHASE_BOOTSTRAP = 1 as const;
+export const POLISH_BOOT_PHASE_WASM_DEVICE = 2 as const;
+export const POLISH_BOOT_PHASE_SCENE_DECODE = 3 as const;
+export const POLISH_BOOT_PHASE_PRE_INSTANTIATE = 4 as const;
+export const POLISH_BOOT_PHASE_PIPELINE_WARMUP = 5 as const;
+export const POLISH_BOOT_PHASE_READY = 6 as const;
+
+export const PolishBootPhase = {
+  Idle: 0,
+  Bootstrap: 1,
+  WasmDevice: 2,
+  SceneDecode: 3,
+  PreInstantiate: 4,
+  PipelineWarmup: 5,
+  Ready: 6,
+} as const;
+
+export const POLISH_COMPILE_STAGE_CANVAS_2D = 0 as const;
+export const POLISH_COMPILE_STAGE_MESH_LOAD = 1 as const;
+export const POLISH_COMPILE_STAGE_SURFACE_ADD = 2 as const;
+export const POLISH_COMPILE_STAGE_RUNTIME_DRAW_MISS = 3 as const;
+export const POLISH_COMPILE_STAGE_ASYNC_SPEC = 4 as const;
+
+export const PolishCompileStage = {
+  Canvas2D: 0,
+  MeshLoad: 1,
+  SurfaceAdd: 2,
+  RuntimeDrawMiss: 3,
+  AsyncSpec: 4,
+} as const;
+
+export const POLISH_BOUND_BALANCED = 0 as const;
+export const POLISH_BOUND_GPU = 1 as const;
+export const POLISH_BOUND_CPU = 2 as const;
+
+export const PolishBoundKind = {
+  Balanced: 0,
+  Gpu: 1,
+  Cpu: 2,
+} as const;
+
+export const POLISH_RESIDENCY_OP_NONE = 0 as const;
+export const POLISH_RESIDENCY_OP_LOAD = 1 as const;
+export const POLISH_RESIDENCY_OP_UPGRADE_LOD = 2 as const;
+export const POLISH_RESIDENCY_OP_DOWNGRADE_LOD = 3 as const;
+export const POLISH_RESIDENCY_OP_EVICT = 4 as const;
+export const POLISH_RESIDENCY_OP_RETIRE_DISPOSE = 5 as const;
+
+export const PolishResidencyOp = {
+  None: 0,
+  Load: 1,
+  UpgradeLod: 2,
+  DowngradeLod: 3,
+  Evict: 4,
+  RetireDispose: 5,
+} as const;
+
+export const POLISH_RESIDENCY_FLAG_PINNED = 0x0001 as const;
+export const POLISH_RESIDENCY_FLAG_CHUNK_LOD = 0x0002 as const;
+export const POLISH_RESIDENCY_FLAG_KTX2_TEX = 0x0004 as const;
+export const POLISH_RESIDENCY_FLAG_GLB_MESH = 0x0008 as const;
+
+export const POLISH_GOVERNOR_MODE_OFF = 0 as const;
+export const POLISH_GOVERNOR_MODE_AUTO_MOBILE_ONLY = 1 as const;
+export const POLISH_GOVERNOR_MODE_AUTO_ALL = 2 as const;
+
+export const PolishGovernorMode = {
+  Off: 0,
+  AutoMobileOnly: 1,
+  AutoAll: 2,
+} as const;
+
+export const POLISH_GOVERNOR_CFG_FLAG_DETERMINISTIC_LOCK = 0x01 as const;
+
+export const POLISH_CULL_POLICY_FLAG_SUBPIXEL = 0x00000001 as const;
+export const POLISH_CULL_POLICY_FLAG_PER_ENTITY_LOD = 0x00000002 as const;
+export const POLISH_CULL_POLICY_FLAG_FORCE_EVAL = 0x00000004 as const;
+
+export const POLISH_SNAPSHOT_BYTES = 512 as const;
+export const POLISH_SNAPSHOT_ALIGN = 64 as const;
+export const POLISH_SNAPSHOT_U32_WORDS = 128 as const;
+export const POLISH_SNAPSHOT_BYTE_OFFSETS = {
+  magic: 0,
+  version: 4,
+  flags: 8,
+  bootPhase: 12,
+  bootProgressBps: 16,
+  compileCanvas2d: 20,
+  compileMeshLoad: 24,
+  compileSurfaceAdd: 28,
+  compileDrawMiss: 32,
+  compileAsyncSpec: 36,
+  frameP50Us: 40,
+  frameP95Us: 44,
+  frameP99Us: 48,
+  frameMaxUs: 52,
+  gpuP95Us: 56,
+  hitchCount: 60,
+  renderScaleQ8: 64,
+  lodBiasQ8: 66,
+  vfxBudgetQ8: 68,
+  governorTier: 70,
+  boundClassification: 71,
+  vramUsedKib: 72,
+  vramBudgetKib: 76,
+  residencyEvictions: 80,
+  residencyInFlight: 84,
+  subpixelCulledCount: 88,
+  lodTransitionsFrame: 92,
+  pendingCmdCount: 96,
+  bucketLodTier: 256,
+} as const;
+
+export const POLISH_SNAPSHOT_U32_INDEX = {
+  magic: 0,
+  version: 1,
+  flags: 2,
+  bootPhase: 3,
+  bootProgressBps: 4,
+  compileCanvas2d: 5,
+  compileMeshLoad: 6,
+  compileSurfaceAdd: 7,
+  compileDrawMiss: 8,
+  compileAsyncSpec: 9,
+  frameP50Us: 10,
+  frameP95Us: 11,
+  frameP99Us: 12,
+  frameMaxUs: 13,
+  gpuP95Us: 14,
+  hitchCount: 15,
+  vramUsedKib: 18,
+  vramBudgetKib: 19,
+  residencyEvictions: 20,
+  residencyInFlight: 21,
+  subpixelCulledCount: 22,
+  lodTransitionsFrame: 23,
+  pendingCmdCount: 24,
+} as const;
+
+export const POLISH_SNAPSHOT_U16_INDEX = {
+  renderScaleQ8: 32,
+  lodBiasQ8: 33,
+  vfxBudgetQ8: 34,
+} as const;
+
+export const POLISH_SNAPSHOT_U8_INDEX = {
+  governorTier: 70,
+  boundClassification: 71,
+  bucketLodTierBase: 256,
+} as const;
+
+export const POLISH_RESIDENCY_CMD_BYTES = 16 as const;
+export const POLISH_RESIDENCY_CMD_ALIGN = 16 as const;
+export const POLISH_RESIDENCY_CMD_U32_WORDS = 4 as const;
+export const POLISH_RESIDENCY_CMD_BYTE_OFFSETS = {
+  assetId: 0,
+  op: 4,
+  targetTier: 5,
+  flags: 6,
+  estBytes: 8,
+  priorityQ16: 12,
+} as const;
+
+export const POLISH_CMD_RING_HEADER_BYTES = 16 as const;
+export const POLISH_CMD_RING_HEADER_ALIGN = 16 as const;
+export const POLISH_CMD_RING_HEADER_BYTE_OFFSETS = {
+  magic: 0,
+  version: 4,
+  capacity: 8,
+  count: 12,
+} as const;
+
+export const POLISH_CMD_RING_BUFFER_BYTES = 2064 as const;
+export const POLISH_CMD_RING_BUFFER_ALIGN = 16 as const;
+export const POLISH_CMD_RING_BUFFER_BYTE_OFFSETS = {
+  header: 0,
+  cmds: 16,
+} as const;
+
+export const POLISH_CMD_RING_BUFFER_U32_INDEX = {
+  magic: 0,
+  version: 1,
+  capacity: 2,
+  count: 3,
+  cmdsBase: 4,
+} as const;
+
+export const POLISH_BUCKET_LOD_SPEC_BYTES = 24 as const;
+export const POLISH_BUCKET_LOD_SPEC_ALIGN = 4 as const;
+export const POLISH_BUCKET_LOD_SPEC_BYTE_OFFSETS = {
+  boundRadius: 0,
+  simplifyScale: 4,
+  lod1Error: 8,
+  lod2Error: 12,
+  subpixelMinPx: 16,
+  maxDistance: 20,
+} as const;
+
+/** `GameCommand` byte offsets of `PolishBucketLodSpec` (`GAME_OP_POLISH_SET_BUCKET_LOD_SPEC`). */
+export const POLISH_LOD_COMMAND_BYTE_OFFSETS = {
+  boundRadius: 8,
+  simplifyScale: 12,
+  lod1Error: 16,
+  lod2Error: 20,
+  subpixelMinPx: 24,
+  maxDistance: 28,
+} as const;
+
+export const POLISH_GOVERNOR_CFG_PAYLOAD_BYTES = 24 as const;
+export const POLISH_GOVERNOR_CFG_PAYLOAD_ALIGN = 4 as const;
+export const POLISH_GOVERNOR_CFG_PAYLOAD_BYTE_OFFSETS = {
+  mode: 0,
+  flags: 1,
+  renderScaleMinQ8: 2,
+  targetFrameUs: 4,
+  downgradeFrames: 8,
+  upgradeFrames: 10,
+  cooldownFrames: 12,
+  lodBiasMinQ8: 14,
+  lodBiasMaxQ8: 16,
+  vfxBudgetMinQ8: 18,
+  vramBudgetKib: 20,
+} as const;
+
+/** `GameCommand` byte offsets of `PolishGovernorCfgPayload` (`GAME_OP_POLISH_SET_GOVERNOR_CFG`). */
+export const POLISH_GOVERNOR_COMMAND_BYTE_OFFSETS = {
+  mode: 8,
+  flags: 9,
+  renderScaleMinQ8: 10,
+  targetFrameUs: 12,
+  downgradeFrames: 16,
+  upgradeFrames: 18,
+  cooldownFrames: 20,
+  lodBiasMinQ8: 22,
+  lodBiasMaxQ8: 24,
+  vfxBudgetMinQ8: 26,
+  vramBudgetKib: 28,
+} as const;
+
+export const POLISH_CULL_POLICY_PAYLOAD_BYTES = 24 as const;
+export const POLISH_CULL_POLICY_PAYLOAD_ALIGN = 4 as const;
+export const POLISH_CULL_POLICY_PAYLOAD_BYTE_OFFSETS = {
+  viewportHeightPx: 0,
+  tanHalfFovY: 4,
+  subpixelMinPx: 8,
+  hysteresisRatio: 12,
+  policyFlags: 16,
+  minDwellFrames: 20,
+} as const;
+
+/** `GameCommand` byte offsets of `PolishCullPolicyPayload` (`GAME_OP_POLISH_SET_CULL_POLICY`). */
+export const POLISH_CULL_COMMAND_BYTE_OFFSETS = {
+  viewportHeightPx: 8,
+  tanHalfFovY: 12,
+  subpixelMinPx: 16,
+  hysteresisRatio: 20,
+  policyFlags: 24,
+  minDwellFrames: 28,
 } as const;

@@ -1,4 +1,4 @@
-//! Unified Rust Facade Crate for **Gerry Engine** (`v0.6.2`, `MIT`).
+//! Unified Rust Facade Crate for **Gerry Engine** (`v0.6.5`, `MIT`).
 //!
 //! `gerry-engine` re-exports the core Gerry Engine Rust crates behind one dependency with
 //! unified feature flags and zero `#[no_mangle]` or `#[panic_handler]` collisions:
@@ -106,6 +106,13 @@ pub use gerry_sim as sim;
 #[cfg(feature = "audio")]
 pub use gerry_audio_dsp as audio;
 
+/// `#![no_std]` pure-Rust optimization subsystem (`gerry-polish`).
+pub use gerry_polish as polish;
+
+/// Unified optimization world state (`gerry_polish::PolishWorld`) re-exported when `sim` is active.
+#[cfg(feature = "sim")]
+pub use gerry_polish::PolishWorld;
+
 /// Safe, heap-owned 3D spatial audio DSP engine (`gerry_audio_dsp::AudioDsp`) for native hosts.
 #[cfg(all(feature = "audio", not(target_arch = "wasm32")))]
 pub use gerry_audio_dsp::AudioDsp;
@@ -120,12 +127,18 @@ pub mod prelude {
         AudioCommandPacket, AudioTelemetryLine, CohortArchetype, DebugDrawBuffer, DynamicShapeSpec,
         GameCommand, GameCommandBuffer, GameEvent, GameEventBuffer, GameUiStateBuffer,
         InputFrameState, NavInfo, NavStats, PhysicsQueryBuffer, PhysicsQueryHit,
-        PhysicsQueryRequest, RenderAnimHeader, RenderBucketDescriptor, RenderFrameHeader,
-        RenderHeroTable, RenderInstanceRecord, SceneInfo, SimFeatureTableEntry, SliceStateHeader,
+        PhysicsQueryRequest, PolishBucketLodSpec, PolishCmdRingBuffer, PolishCmdRingHeader,
+        PolishCullPolicyPayload, PolishGovernorCfgPayload, PolishResidencyCmd, PolishSnapshot,
+        RenderAnimHeader, RenderBucketDescriptor, RenderFrameHeader, RenderHeroTable,
+        RenderInstanceRecord, SceneInfo, SimFeatureTableEntry, SliceStateHeader,
         StaticBoxColliderDesc, WorldBuildTables, WorldConfig, AI_ABI_VERSION, DSP_ABI_VERSION,
-        GAME_NONE_ENTITY, GAME_WORLD_MODE_EMPTY, GAME_WORLD_MODE_HORDE, GAME_WORLD_MODE_SLICE,
-        GAME_WORLD_MODE_STRESS, GERRY_ABI_VERSION, SLICE_STATE_MAGIC,
+        FEATURE_POLISH, GAME_NONE_ENTITY, GAME_WORLD_MODE_EMPTY, GAME_WORLD_MODE_HORDE,
+        GAME_WORLD_MODE_SLICE, GAME_WORLD_MODE_STRESS, GERRY_ABI_VERSION, POLISH_ABI_VERSION,
+        SLICE_STATE_MAGIC, WORLD_FLAG_POLISH_ENABLED,
     };
+
+    #[cfg(feature = "sim")]
+    pub use gerry_polish::PolishWorld;
 
     #[cfg(feature = "sim")]
     pub use gerry_sim::acoustics::AcousticScheduler;
@@ -217,6 +230,19 @@ mod tests {
         assert_eq!(size_of::<abi::AudioCommandPacket>(), 32);
         assert_eq!(size_of::<abi::WorldConfig>(), 128);
         assert_eq!(size_of::<abi::PhysicsQueryBuffer>(), 36_928);
+        assert_eq!(size_of::<prelude::PolishSnapshot>(), 512);
+        assert_eq!(align_of::<prelude::PolishSnapshot>(), 64);
+        assert_eq!(size_of::<prelude::PolishCmdRingBuffer>(), 2_064);
+        assert_eq!(prelude::FEATURE_POLISH, 12);
+        assert_eq!(prelude::POLISH_ABI_VERSION, 0x0001_0000);
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn polish_world_reexported_under_sim_feature() {
+        assert!(core::mem::size_of::<prelude::PolishWorld>() <= 131_072);
+        let pw = polish::PolishWorld::default();
+        assert_eq!(pw.summary().render_scale_q8, 256);
     }
 
     #[cfg(all(feature = "abi", feature = "audio", not(target_arch = "wasm32")))]

@@ -11,6 +11,7 @@ import {
 } from '@gerry-engine/runtime';
 import { resolveLookDev } from '@gerry-engine/runtime/look';
 import { createGameplayHost } from './host';
+import { mergePolishConfigs } from './manifest';
 import type { GameDefinition, GameManifest, LazyGameLoader } from './types';
 
 function sanitizeManifestMeta(raw?: WorkerManifestMeta): WorkerManifestMeta | undefined {
@@ -194,6 +195,11 @@ export function hostGameWorker<M extends GameManifest>(
           });
 
           const manifestMeta = sanitizeManifestMeta(gameHost.getManifestMeta?.());
+          const resolvedPolish = mergePolishConfigs(
+            resolvedGame.manifest,
+            msg.polish,
+            msg.lockCull,
+          );
 
           const nextCore = new EngineRuntimeCore({
             canvas: msg.canvas,
@@ -233,8 +239,15 @@ export function hostGameWorker<M extends GameManifest>(
             indirectCullingMinInstances: msg.indirectCullingMinInstances,
             visualProofMode: msg.visualProofMode,
             visualProofOptions: msg.visualProofOptions,
+            ...(resolvedPolish !== undefined ? { polish: resolvedPolish } : {}),
+            ...(msg.lockCull !== undefined ? { lockCull: msg.lockCull } : {}),
+            ...(msg.replay !== undefined ? { replay: msg.replay } : {}),
+            ...(msg.deterministic !== undefined ? { deterministic: msg.deterministic } : {}),
             gameHost,
             uploadSounds: (requests) => soundUploader.uploadSounds(requests),
+            onBootProgress: (progress) => {
+              workerSelf.postMessage({ type: 'BOOT_PROGRESS', progress });
+            },
             onUiStateSnapshot: (slots) => {
               workerSelf.postMessage({ type: 'UI_STATE', slots }, [slots.buffer]);
             },
@@ -525,6 +538,12 @@ export function hostGameWorker<M extends GameManifest>(
           break;
         case 'SET_CAMERA_PROJECTION':
           core?.setCameraProjection(msg.mode, msg.options);
+          break;
+        case 'SET_LOCK_CULL':
+          core?.setLockCull(msg.locked);
+          break;
+        case 'SET_POLISH_GOVERNOR_MODE':
+          core?.setPolishGovernorMode(msg.mode);
           break;
         case 'FLUSH_GPU_WORK': {
           if (enqueuedGeneration !== sessionGeneration) return;

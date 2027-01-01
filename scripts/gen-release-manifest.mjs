@@ -3,7 +3,7 @@
  * Generates and verifies deterministic `release-manifest.json` for Gerry Engine.
  *
  * Usage:
- *   node scripts/gen-release-manifest.mjs [--version 0.6.2] [--tag v0.6.2] [--wasm-dir packages/abi/wasm] [--release-dir release-dist] [--out release-dist/release-manifest.json] [--sync-cli] [--check <path>]
+ *   node scripts/gen-release-manifest.mjs [--version 0.6.5] [--tag v0.6.5] [--wasm-dir packages/abi/wasm] [--release-dir release-dist] [--out release-dist/release-manifest.json] [--sync-cli] [--check <path>] [--cli]
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -78,7 +78,7 @@ export function atomicWriteFile(absPath, content) {
 
 export function readWorkspaceVersionAndAbi(repoRoot) {
   const cargoTomlPath = resolve(repoRoot, 'Cargo.toml');
-  let engine = '0.6.2';
+  let engine = '0.6.5';
   if (existsSync(cargoTomlPath)) {
     const cargo = readFileSync(cargoTomlPath, 'utf8');
     const match = /\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"/m.exec(cargo);
@@ -205,6 +205,38 @@ function readOptVal(argv, index, flag, inlineValue) {
   return { val, consumedNext: inlineValue === undefined };
 }
 
+export function buildCliReleaseManifest(manifest) {
+  return {
+    schemaVersion: manifest.schemaVersion,
+    engine: manifest.engine,
+    tag: manifest.tag,
+    repo: manifest.repo,
+    signerWorkflow: manifest.signerWorkflow,
+    abiVersion: manifest.abiVersion,
+    dspAbiVersion: manifest.dspAbiVersion,
+    attestationBundle: manifest.attestationBundle,
+    files: (manifest.files ?? []).map((f) => ({
+      role: f.role,
+      name: f.name,
+      sha256: f.sha256,
+      bytes: f.bytes,
+      ...(f.optional === true ? { optional: true } : {}),
+    })),
+  };
+}
+
+export function isCliReleaseManifestPath(targetPath) {
+  const posix = String(targetPath ?? '').replace(/\\/g, '/');
+  return (
+    posix === 'packages/cli/release-manifest.json' ||
+    posix === 'packages/create-gerry-game/release-manifest.json' ||
+    posix === 'plugins/gerry-engine/release-manifest.json' ||
+    posix.endsWith('/packages/cli/release-manifest.json') ||
+    posix.endsWith('/packages/create-gerry-game/release-manifest.json') ||
+    posix.endsWith('/plugins/gerry-engine/release-manifest.json')
+  );
+}
+
 export function parseArgs(argv) {
   const opts = {
     root: DEFAULT_REPO_ROOT,
@@ -214,6 +246,7 @@ export function parseArgs(argv) {
     releaseDir: '',
     out: '',
     check: '',
+    cli: false,
     syncCli: false,
     allowMissingWasm: false,
     help: false,
@@ -224,6 +257,10 @@ export function parseArgs(argv) {
     const raw = argv[i];
     if (raw === '--help' || raw === '-h') {
       opts.help = true;
+      continue;
+    }
+    if (raw === '--cli' || raw === '--check-cli') {
+      opts.cli = true;
       continue;
     }
     if (raw === '--sync-cli') {
@@ -260,7 +297,7 @@ export function runGenReleaseManifest(argv) {
   const opts = parseArgs(argv);
   if (opts.help) {
     console.log(
-      'Usage: node scripts/gen-release-manifest.mjs [--version 0.6.1] [--tag v0.6.1] [--wasm-dir <dir>] [--release-dir <dir>] [--out <path>] [--sync-cli] [--check <path>]',
+      'Usage: node scripts/gen-release-manifest.mjs [--version 0.6.5] [--tag v0.6.5] [--wasm-dir <dir>] [--release-dir <dir>] [--out <path>] [--sync-cli] [--check <path>] [--cli]',
     );
     return 0;
   }
@@ -283,7 +320,12 @@ export function runGenReleaseManifest(argv) {
       return 1;
     }
     const actual = readFileSync(checkPath, 'utf8').replace(/\r\n/g, '\n');
-    if (actual !== serialized) {
+    const checkAsCli =
+      opts.cli || isCliReleaseManifestPath(opts.check) || isCliReleaseManifestPath(checkPath);
+    const expectedSerialized = checkAsCli
+      ? `${JSON.stringify(buildCliReleaseManifest(manifest), null, 2)}\n`
+      : serialized;
+    if (actual !== expectedSerialized) {
       console.error(`[gen-release-manifest] Manifest drift detected at '${checkPath}'.`);
       return 1;
     }
@@ -300,23 +342,7 @@ export function runGenReleaseManifest(argv) {
   }
 
   if (opts.syncCli) {
-    const cliManifest = {
-      schemaVersion: manifest.schemaVersion,
-      engine: manifest.engine,
-      tag: manifest.tag,
-      repo: manifest.repo,
-      signerWorkflow: manifest.signerWorkflow,
-      abiVersion: manifest.abiVersion,
-      dspAbiVersion: manifest.dspAbiVersion,
-      attestationBundle: manifest.attestationBundle,
-      files: manifest.files.map((f) => ({
-        role: f.role,
-        name: f.name,
-        sha256: f.sha256,
-        bytes: f.bytes,
-        ...(f.optional === true ? { optional: true } : {}),
-      })),
-    };
+    const cliManifest = buildCliReleaseManifest(manifest);
     const cliText = `${JSON.stringify(cliManifest, null, 2)}\n`;
     for (const rel of [
       'packages/cli/release-manifest.json',
