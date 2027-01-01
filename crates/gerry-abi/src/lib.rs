@@ -7,6 +7,7 @@
 //! with zero byte drift between Rust and TypeScript.
 
 #![cfg_attr(not(test), no_std)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("Gerry Engine ABI requires little-endian memory layout");
@@ -14,24 +15,15 @@ compile_error!("Gerry Engine ABI requires little-endian memory layout");
 pub use bytemuck;
 use bytemuck::{Pod, Zeroable};
 
-#[deny(clippy::undocumented_unsafe_blocks)]
 pub mod ai;
 pub mod audio;
-#[deny(clippy::undocumented_unsafe_blocks)]
 pub mod collision;
-#[deny(clippy::undocumented_unsafe_blocks)]
 pub mod game;
-#[deny(clippy::undocumented_unsafe_blocks)]
 pub mod input;
-#[deny(clippy::undocumented_unsafe_blocks)]
 pub mod nav;
-#[deny(clippy::undocumented_unsafe_blocks)]
 pub mod physics_query;
-#[deny(clippy::undocumented_unsafe_blocks)]
 pub mod polish;
-#[deny(clippy::undocumented_unsafe_blocks)]
 pub mod render;
-#[deny(clippy::undocumented_unsafe_blocks)]
 pub mod slice_state;
 
 pub use ai::*;

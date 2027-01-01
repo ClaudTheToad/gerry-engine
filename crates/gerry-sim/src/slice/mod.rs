@@ -45,8 +45,8 @@ mod inner {
     use gerry_abi::{
         AiBudgetConfig, AudioCommandPacket, DebugDrawBuffer, GameEvent, GameEventBuffer,
         GameUiStateBuffer, InputFrameState, SliceStateHeader, AUDIO_BUS_AMBIENCE, AUDIO_BUS_COMBAT,
-        AUDIO_WASM_INBOX_CAPACITY, GAME_EVENT_SLICE_PICKUP, GAME_EVENT_SLICE_PLAYER_HIT,
-        GAME_EVENT_SLICE_SOUND_CAPTION,
+        AUDIO_PITCH_Q4_12_ONE, AUDIO_WASM_INBOX_CAPACITY, GAME_EVENT_SLICE_PICKUP,
+        GAME_EVENT_SLICE_PLAYER_HIT, GAME_EVENT_SLICE_SOUND_CAPTION,
     };
     use glam::Vec3;
 
@@ -151,7 +151,7 @@ mod inner {
                     u32::MAX,
                     pos,
                     0.85,
-                    0x0100,
+                    AUDIO_PITCH_Q4_12_ONE,
                     0,
                     0,
                     0,
@@ -279,7 +279,7 @@ mod inner {
                     u32::MAX,
                     self.player.pos,
                     0.7,
-                    0x0100,
+                    AUDIO_PITCH_Q4_12_ONE,
                     30,
                     128,
                     self.director.tick,

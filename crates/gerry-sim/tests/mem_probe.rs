@@ -545,7 +545,7 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
             u32::MAX,
             [2.0, 1.5, 0.0],
             0.8,
-            0x0100,
+            gerry_abi::AUDIO_PITCH_Q4_12_ONE,
             2,
             128,
             tick,

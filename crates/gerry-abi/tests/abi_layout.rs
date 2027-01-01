@@ -116,8 +116,8 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
     // Union Arms (each 24B, sitting at packet offset 8..32)
     assert_eq!(size_of::<AudioVoiceSpatialPayload>(), 24);
     assert_eq!(8 + offset_of!(AudioVoiceSpatialPayload, pos_xyz), 8);
-    assert_eq!(8 + offset_of!(AudioVoiceSpatialPayload, gain_unorm16), 20);
-    assert_eq!(8 + offset_of!(AudioVoiceSpatialPayload, pitch_q8_8), 22);
+    assert_eq!(8 + offset_of!(AudioVoiceSpatialPayload, gain_q2_14), 20);
+    assert_eq!(8 + offset_of!(AudioVoiceSpatialPayload, pitch_q4_12), 22);
     assert_eq!(
         8 + offset_of!(AudioVoiceSpatialPayload, obstruction_unorm16),
         24
@@ -173,6 +173,11 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
     assert_eq!(offset_of!(SpscProducerLine, capacity_mask), 4);
     assert_eq!(offset_of!(SpscProducerLine, magic), 8);
     assert_eq!(offset_of!(SpscProducerLine, dropped_packets), 12);
+    assert_eq!(offset_of!(SpscProducerLine, dsp_abi_version), 16);
+    assert_eq!(offset_of!(SpscProducerLine, layout_hash_lo), 20);
+    assert_eq!(offset_of!(SpscProducerLine, layout_hash_hi), 24);
+    assert_eq!(offset_of!(SpscProducerLine, sample_rate_hz), 28);
+    assert_eq!(offset_of!(SpscProducerLine, _pad0), 32);
     assert_eq!(offset_of!(AudioSpscRingBuffer, _apple_l2_guard), 64);
     assert_eq!(offset_of!(AudioSpscRingBuffer, consumer), 128);
     assert_eq!(128 + offset_of!(SpscConsumerLine, tail), 128);
@@ -195,7 +200,21 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
         192 + offset_of!(AudioTelemetryLine, voice_ended_ring_packed),
         224
     );
-    assert_eq!(192 + offset_of!(AudioTelemetryLine, _pad2), 288);
+    assert_eq!(
+        192 + offset_of!(AudioTelemetryLine, stolen_voices_count),
+        288
+    );
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, overrun_count), 292);
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, limiter_gr_q16), 296);
+    assert_eq!(
+        192 + offset_of!(AudioTelemetryLine, dsp_dropped_packets),
+        300
+    );
+    assert_eq!(
+        192 + offset_of!(AudioTelemetryLine, reverb_active_flag),
+        304
+    );
+    assert_eq!(192 + offset_of!(AudioTelemetryLine, _pad2), 308);
     assert_eq!(
         offset_of!(AudioSpscRingBuffer, _apple_l2_guard_consumer),
         320
@@ -219,16 +238,28 @@ fn verify_audio_spsc_and_packet_byte_exact_layout() {
         offset_of!(AudioTransferBatchHeader, voice_ended_ring_packed),
         48
     );
-    assert_eq!(offset_of!(AudioTransferBatchHeader, _pad), 112);
+    assert_eq!(
+        offset_of!(AudioTransferBatchHeader, stolen_voices_count),
+        112
+    );
+    assert_eq!(offset_of!(AudioTransferBatchHeader, overrun_count), 116);
+    assert_eq!(offset_of!(AudioTransferBatchHeader, limiter_gr_q16), 120);
+    assert_eq!(
+        offset_of!(AudioTransferBatchHeader, dsp_dropped_packets),
+        124
+    );
     assert_eq!(size_of::<AudioTransferBatchBuffer>(), 4_224);
     assert_eq!(align_of::<AudioTransferBatchBuffer>(), 64);
     assert_eq!(offset_of!(AudioTransferBatchBuffer, header), 0);
     assert_eq!(offset_of!(AudioTransferBatchBuffer, packets), 128);
 
     // Arm D: AudioParamPayload (24B @ packet offset 8..32), AUDIO_OP_SET_PARAM = 8, Bus LPF params
-    assert_eq!(DSP_ABI_VERSION_MAJOR, 3);
+    assert_eq!(DSP_ABI_VERSION_MAJOR, 4);
     assert_eq!(DSP_ABI_VERSION_MINOR, 0);
-    assert_eq!(DSP_ABI_VERSION, 0x0003_0000);
+    assert_eq!(DSP_ABI_VERSION, 0x0004_0000);
+    assert_eq!(AUDIO_GAIN_Q2_14_ONE, 16_384);
+    assert_eq!(AUDIO_PITCH_Q4_12_ONE, 4_096);
+    assert_eq!(AUDIO_OP_SET_VOICE_EXT, 9);
     assert_eq!(AUDIO_OP_SET_PARAM, 8);
     assert_eq!(AUDIO_PARAM_REVERB_RT60_DC, 0);
     assert_eq!(AUDIO_PARAM_DIST_MODEL, 12);
@@ -351,8 +382,8 @@ fn verify_pod_zeroable_and_strict_bss_zeroed_constructors() {
         payload: AudioCommandPayload {
             voice: AudioVoiceSpatialPayload {
                 pos_xyz: [1.5, -2.25, 10.0],
-                gain_unorm16: 60_000,
-                pitch_q8_8: 0x0104,
+                gain_q2_14: 15_000,
+                pitch_q4_12: 4_160,
                 obstruction_unorm16: 12_345,
                 occlusion_unorm16: 23_456,
                 reverb_send_unorm16: 34_567,
@@ -370,6 +401,8 @@ fn verify_pod_zeroable_and_strict_bss_zeroed_constructors() {
         unsafe { roundtrip.payload.voice.pos_xyz },
         [1.5, -2.25, 10.0]
     );
+    assert_eq!(unsafe { roundtrip.payload.voice.gain_q2_14 }, 15_000);
+    assert_eq!(unsafe { roundtrip.payload.voice.pitch_q4_12 }, 4_160);
     assert_eq!(unsafe { roundtrip.payload.voice.fade_samples_u16 }, 384);
 
     let init_hdr = RenderFrameHeader::initial();

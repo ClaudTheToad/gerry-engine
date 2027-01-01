@@ -9,9 +9,9 @@ export const GERRY_ABI_LAYOUT_HASH_LO = 0x1eb9d17c;
 export const GERRY_ABI_LAYOUT_HASH_HI = 0x3d14821f;
 export const GERRY_ABI_LAYOUT_HASH_HEX = '0x3d14821f1eb9d17c';
 
-export const DSP_ABI_VERSION_MAJOR = 3;
+export const DSP_ABI_VERSION_MAJOR = 4;
 export const DSP_ABI_VERSION_MINOR = 0;
-export const DSP_ABI_VERSION = 0x00030000;
+export const DSP_ABI_VERSION = 0x00040000;
 
 export const AI_ABI_VERSION = 0x00010000;
 export const POLISH_ABI_VERSION = 0x00010000;

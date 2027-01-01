@@ -3753,7 +3753,7 @@ mod runtime {
                 proj_vids.push(vid);
             }
 
-            // Step 1 tick + flush spatial packets: verify <= 200 ray budget AND preserved `0x0104` pitch!
+            // Step 1 tick + flush spatial packets: verify <= 200 ray budget AND preserved `4160` (`0x1040`) Q4.12 pitch!
             sched.begin_frame_outbox();
             sched.step_60hz_acoustics(1, listener, Quat::IDENTITY, &physics, &world, &mut outbox);
             assert!(sched.last_tick_rays_cast() <= MAX_ACOUSTIC_RAYS_PER_TICK);
@@ -3764,10 +3764,10 @@ mod runtime {
                 if pkt.opcode == gerry_abi::AUDIO_OP_UPDATE_VOICE_SPATIAL
                     && proj_vids.contains(&pkt.voice_id)
                 {
-                    let pitch = unsafe { pkt.payload.voice.pitch_q8_8 };
+                    let pitch = unsafe { pkt.payload.voice.pitch_q4_12 };
                     assert_eq!(
-                        pitch, 0x0104,
-                        "Projectile spatial update must preserve 0x0104 pitch (got 0x{pitch:04x})"
+                        pitch, 4160,
+                        "Projectile spatial update must preserve 4160 Q4.12 pitch (got {pitch})"
                     );
                     saw_proj_pitch = true;
                 }
@@ -4324,7 +4324,7 @@ mod runtime {
                     u32::MAX,
                     [15.0, 2.0, -20.0],
                     0.8,
-                    0x0100,
+                    gerry_abi::AUDIO_PITCH_Q4_12_ONE,
                     0,
                     0,
                     0,
@@ -4342,7 +4342,7 @@ mod runtime {
                     u32::MAX,
                     [30.0, 2.0, -30.0],
                     0.85,
-                    0x0100,
+                    gerry_abi::AUDIO_PITCH_Q4_12_ONE,
                     0,
                     0,
                     0,
@@ -4486,7 +4486,7 @@ mod runtime {
                     u32::MAX,
                     [15.0 + (i as f32) * 0.5, 2.0, -20.0],
                     0.5,
-                    0x0100,
+                    gerry_abi::AUDIO_PITCH_Q4_12_ONE,
                     0,
                     0,
                     1,

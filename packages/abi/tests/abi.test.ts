@@ -4,11 +4,21 @@ import { describe, expect, it } from 'vitest';
 import {
   AUDIO_BUS_COUNT,
   AUDIO_BUS_MASTER,
+  AUDIO_CAP_ABI_LAYOUT_HASH,
+  AUDIO_CAP_FDN_REVERB8,
+  AUDIO_CAP_FDN_SILENCE_FASTPATH,
+  AUDIO_CAP_GAIN_Q2_14,
+  AUDIO_CAP_PITCH_Q4_12,
+  AUDIO_CAP_SIMD128,
+  AUDIO_CAP_TELEMETRY_V4,
+  AUDIO_CAP_VOICE_EXT,
   AUDIO_COMMAND_PACKET_BYTES,
   AUDIO_FMT_IMA_ADPCM,
   AUDIO_FMT_PCM_F32,
   AUDIO_FMT_PCM_I16,
+  AUDIO_GAIN_Q2_14_ONE,
   AUDIO_HOST_FLAG_SUSPENDED,
+  AUDIO_OP_SET_VOICE_EXT,
   AUDIO_PACKET_BYTE_OFFSETS,
   AUDIO_PARAM_DIST_MAX_M,
   AUDIO_PARAM_DIST_MODEL,
@@ -23,6 +33,7 @@ import {
   AUDIO_PARAM_REVERB_RETURN_GAIN,
   AUDIO_PARAM_REVERB_RT60_DC,
   AUDIO_PARAM_REVERB_RT60_HF,
+  AUDIO_PITCH_Q4_12_ONE,
   AUDIO_SPSC_ALIGN,
   AUDIO_SPSC_BYTE_OFFSETS,
   AUDIO_SPSC_CAPACITY,
@@ -43,12 +54,16 @@ import {
   AudioBusId,
   AudioOpcode,
   AudioParamId,
+  AudioReverbPreset,
   AudioSampleFormat,
   COHORT_ARCHETYPE_ALIGN,
   COHORT_ARCHETYPE_BYTES,
   COHORT_ARCHETYPE_BYTE_OFFSETS,
   COHORT_FLAG_ANIMATED,
   COHORT_FLAG_NO_SHADOW,
+  DSP_ABI_LAYOUT_HASH,
+  DSP_ABI_LAYOUT_HASH_HI,
+  DSP_ABI_LAYOUT_HASH_LO,
   DSP_ABI_VERSION,
   DSP_ABI_VERSION_MAJOR,
   DSP_ABI_VERSION_MINOR,
@@ -339,10 +354,14 @@ import {
   isAudioFlagLooping,
   isAudioFlagSpatial3d,
   packAudioBusAndFlags,
+  packAudioGainQ2_14,
+  packAudioPitchQ4_12,
   packI16PairLE,
   supportsWasmRelaxedSimd,
   supportsWasmSimd128,
   unpackAudioBusId,
+  unpackAudioGainQ2_14,
+  unpackAudioPitchQ4_12,
   unpackAudioPriorityTier,
   AI_ABI_VERSION,
   AI_BUDGET_CONFIG_ALIGN,
@@ -582,9 +601,32 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(AUDIO_BUS_MASTER).toBe(5);
     expect(AudioBusId.Master).toBe(5);
 
-    expect(DSP_ABI_VERSION_MAJOR).toBe(3);
+    expect(DSP_ABI_VERSION_MAJOR).toBe(4);
     expect(DSP_ABI_VERSION_MINOR).toBe(0);
-    expect(DSP_ABI_VERSION).toBe(0x0003_0000);
+    expect(DSP_ABI_VERSION).toBe(0x0004_0000);
+    expect(DSP_ABI_LAYOUT_HASH).toBe(
+      (BigInt(DSP_ABI_LAYOUT_HASH_HI) << 32n) | BigInt(DSP_ABI_LAYOUT_HASH_LO),
+    );
+    expect(AUDIO_GAIN_Q2_14_ONE).toBe(16_384);
+    expect(AUDIO_PITCH_Q4_12_ONE).toBe(4_096);
+    expect(AUDIO_OP_SET_VOICE_EXT).toBe(9);
+    expect([
+      AUDIO_CAP_FDN_REVERB8,
+      AUDIO_CAP_FDN_SILENCE_FASTPATH,
+      AUDIO_CAP_GAIN_Q2_14,
+      AUDIO_CAP_PITCH_Q4_12,
+      AUDIO_CAP_VOICE_EXT,
+      AUDIO_CAP_TELEMETRY_V4,
+      AUDIO_CAP_SIMD128,
+      AUDIO_CAP_ABI_LAYOUT_HASH,
+    ]).toEqual([1, 2, 4, 8, 16, 32, 64, 128]);
+    expect(AudioReverbPreset).toEqual({
+      Default: 0,
+      SmallRoom: 1,
+      MediumHall: 2,
+      LargeCathedral: 3,
+      OutdoorSlap: 4,
+    });
 
     expect(AUDIO_SPSC_BYTE_OFFSETS).toEqual({
       producerLine: 0,
@@ -592,6 +634,10 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       capacityMask: 4,
       magic: 8,
       droppedPackets: 12,
+      dspAbiVersion: 16,
+      layoutHashLo: 20,
+      layoutHashHi: 24,
+      sampleRateHz: 28,
       appleL2Guard: 64,
       consumerLine: 128,
       tail: 128,
@@ -605,6 +651,11 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       voiceEndedSeq: 216,
       lastEndedVoiceId: 220,
       voiceEndedRingPacked: 224,
+      stolenVoicesCount: 288,
+      overrunCount: 292,
+      limiterGrQ16: 296,
+      dspDroppedPackets: 300,
+      reverbActiveFlag: 304,
       appleL2GuardConsumer: 320,
       hostControlLine: 384,
       hostFlags: 384,
@@ -615,6 +666,10 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       capacityMask: 1,
       magic: 2,
       droppedPackets: 3,
+      dspAbiVersion: 4,
+      layoutHashLo: 5,
+      layoutHashHi: 6,
+      sampleRateHz: 7,
       tail: 32,
       activeVoices: 48,
       quantumUsQ8: 49,
@@ -625,6 +680,11 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       voiceEndedSeq: 54,
       lastEndedVoiceId: 55,
       voiceEndedRingPackedBase: 56,
+      stolenVoicesCount: 72,
+      overrunCount: 73,
+      limiterGrQ16: 74,
+      dspDroppedPackets: 75,
+      reverbActiveFlag: 76,
       hostFlags: 96,
       slotsBase: 128,
     });
@@ -647,12 +707,17 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       voiceEndedSeq: 40,
       lastEndedVoiceId: 44,
       voiceEndedRingPacked: 48,
+      stolenVoicesCount: 112,
+      overrunCount: 116,
+      limiterGrQ16: 120,
+      dspDroppedPackets: 124,
       packets: 128,
     });
 
     expect(AUDIO_COMMAND_PACKET_BYTES).toBe(32);
     expect(AudioOpcode.CommitAsset).toBe(7);
     expect(AudioOpcode.SetParam).toBe(8);
+    expect(AudioOpcode.SetVoiceExt).toBe(9);
     expect(AUDIO_PARAM_REVERB_RT60_DC).toBe(0);
     expect(AUDIO_PARAM_REVERB_RT60_HF).toBe(1);
     expect(AUDIO_PARAM_REVERB_DAMPING).toBe(2);
@@ -682,6 +747,8 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(AudioSampleFormat).toEqual({ PcmF32: 0, PcmI16: 1, ImaAdpcm: 2 });
     expect(AUDIO_PACKET_BYTE_OFFSETS.opcode).toBe(0);
     expect(AUDIO_PACKET_BYTE_OFFSETS.payload).toBe(8);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceGainQ2_14).toBe(20);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voicePitchQ4_12).toBe(22);
     expect(AUDIO_PACKET_BYTE_OFFSETS.voiceFadeSamplesU16).toBe(30);
     expect(AUDIO_PACKET_BYTE_OFFSETS.commitEncodingAndChannels).toBe(28);
     expect(AUDIO_PACKET_BYTE_OFFSETS.paramId).toBe(8);
@@ -689,6 +756,18 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(AUDIO_PACKET_BYTE_OFFSETS.paramValueF32).toBe(12);
     expect(AUDIO_PACKET_BYTE_OFFSETS.paramSmoothMs).toBe(16);
     expect(AUDIO_PACKET_BYTE_OFFSETS.paramValueU32).toBe(20);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtStartOffsetFrames).toBe(8);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtFlags).toBe(12);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtReverbPreset).toBe(14);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeOuterGainUnorm8).toBe(15);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtVelCmS).toBe(16);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeInnerCosSnorm16).toBe(22);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeDirSnorm16).toBe(24);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeOuterCosSnorm16).toBe(30);
+    expect(packAudioGainQ2_14(1.0)).toBe(16_384);
+    expect(unpackAudioGainQ2_14(16_384)).toBe(1);
+    expect(packAudioPitchQ4_12(1.0)).toBe(4_096);
+    expect(unpackAudioPitchQ4_12(4_096)).toBe(1);
     const packed = packAudioBusAndFlags(2, 3, true, true);
     expect(packed).toBe(0xda);
     expect(unpackAudioBusId(packed)).toBe(2);
@@ -1805,7 +1884,7 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
 
   it('enforces ABI v4 layout contracts and permanent rejection of FEATURE_PREV_TRANSFORMS', () => {
     expect(GERRY_ABI_VERSION).toBe(0x0004_0000);
-    expect(DSP_ABI_VERSION).toBe(0x0003_0000);
+    expect(DSP_ABI_VERSION).toBe(0x0004_0000);
     expect(SimFeatureId.RenderEntityMeta).toBe(11);
     expect(RENDER_META_ABI_VERSION).toBe(0x0001_0000);
     expect(RENDER_FRAME_HEADER_BYTES).toBe(128);

@@ -616,6 +616,11 @@ pub(crate) fn drain_and_apply_commands_with_polish<B: PhysicsBackend>(
                 let looping = (cmd.flags & 0x40) != 0;
                 let duration_ticks = if looping { 0 } else { sp.duration_ticks.max(1) };
                 let base_gain = (sp.gain_unorm16 as f32) * (1.0 / 65535.0);
+                let pitch_q4_12 = if sp.pitch_q8_8 == 0 {
+                    gerry_abi::AUDIO_PITCH_Q4_12_ONE
+                } else {
+                    sp.pitch_q8_8.saturating_mul(16)
+                };
                 let fade_samples =
                     (sp.fade_ms as u32).saturating_mul(48).min(u16::MAX as u32) as u16;
                 let voice_token = (cmd.target & 0xFFFF) as u16;
@@ -635,7 +640,7 @@ pub(crate) fn drain_and_apply_commands_with_polish<B: PhysicsBackend>(
                     attached_idx,
                     sp.pos,
                     base_gain,
-                    sp.pitch_q8_8,
+                    pitch_q4_12,
                     duration_ticks,
                     fade_samples,
                     tick,

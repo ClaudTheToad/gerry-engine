@@ -221,7 +221,7 @@ mod tests {
     fn abi_contracts_expose_expected_versions_and_layouts() {
         use core::mem::{align_of, size_of};
         assert_eq!(abi::GERRY_ABI_VERSION, 0x0004_0000);
-        assert_eq!(abi::DSP_ABI_VERSION, 0x0003_0000);
+        assert_eq!(abi::DSP_ABI_VERSION, 0x0004_0000);
         assert_eq!(abi::AI_ABI_VERSION, 0x0001_0000);
         assert_eq!(size_of::<abi::InputFrameState>(), 64);
         assert_eq!(align_of::<abi::InputFrameState>(), 64);
@@ -265,8 +265,8 @@ mod tests {
                 payload: abi::AudioCommandPayload {
                     voice: abi::AudioVoiceSpatialPayload {
                         pos_xyz: [2.5, 0.0, -3.0],
-                        gain_unorm16: 60_000,
-                        pitch_q8_8: 256,
+                        gain_q2_14: abi::pack_gain_q2_14(0.92),
+                        pitch_q4_12: abi::AUDIO_PITCH_Q4_12_ONE,
                         obstruction_unorm16: 0,
                         occlusion_unorm16: 0,
                         reverb_send_unorm16: 8_192,

@@ -13,10 +13,11 @@
 use crate::aosoa::AoSoAWorld;
 use crate::physics::PhysicsBackend;
 use gerry_abi::{
-    pack_bus_and_flags, AudioCommandPacket, AudioCommandPayload, AudioListenerRotPayload,
-    AudioVoiceSpatialPayload, AUDIO_BUS_AMBIENCE, AUDIO_BUS_COMBAT, AUDIO_OP_PLAY_VOICE,
-    AUDIO_OP_SET_LISTENER_POS, AUDIO_OP_SET_LISTENER_ROT, AUDIO_OP_STOP_VOICE,
-    AUDIO_OP_UPDATE_VOICE_SPATIAL, AUDIO_WASM_INBOX_CAPACITY,
+    pack_bus_and_flags, pack_gain_q2_14, AudioCommandPacket, AudioCommandPayload,
+    AudioListenerRotPayload, AudioVoiceSpatialPayload, AUDIO_BUS_AMBIENCE, AUDIO_BUS_COMBAT,
+    AUDIO_GAIN_Q2_14_ONE, AUDIO_OP_PLAY_VOICE, AUDIO_OP_SET_LISTENER_POS,
+    AUDIO_OP_SET_LISTENER_ROT, AUDIO_OP_STOP_VOICE, AUDIO_OP_UPDATE_VOICE_SPATIAL,
+    AUDIO_PITCH_Q4_12_ONE, AUDIO_WASM_INBOX_CAPACITY,
 };
 use glam::{Quat, Vec3};
 
@@ -93,8 +94,8 @@ pub struct SpatialEmitterSlot {
     pub attached_entity: u32,
     pub world_pos: [f32; 3],
     pub base_gain: f32,
-    /// Q8.8 pitch ratio (`0x0100 = 1.0x`), preserved across per-frame spatial updates.
-    pub pitch_q8_8: u16,
+    /// Q4.12 pitch ratio (`4096 = 0x1000 = 1.0x`), preserved across per-frame spatial updates.
+    pub pitch_q4_12: u16,
     /// Remaining ticks for one-shot voices (`0` = persistent/looping).
     pub remaining_ticks: u16,
     /// Ticks lived since activation, used as tiebreaker when stealing equal-priority slots.
@@ -126,7 +127,7 @@ impl SpatialEmitterSlot {
             attached_entity: u32::MAX,
             world_pos: [0.0; 3],
             base_gain: 0.8,
-            pitch_q8_8: 0x0100,
+            pitch_q4_12: AUDIO_PITCH_Q4_12_ONE,
             remaining_ticks: 0,
             age_ticks: 0,
             frequency: 2,
@@ -706,7 +707,7 @@ impl AcousticScheduler {
         let obs_u16 = quantize_unorm16(probe.obstruction);
         let occ_u16 = quantize_unorm16(probe.occlusion);
         let rev_u16 = quantize_unorm16(probe.reverb_send);
-        let gain_u16 = quantize_unorm16(base_gain);
+        let gain_q2_14 = pack_gain_q2_14(base_gain);
 
         self.slots[slot_idx] = SpatialEmitterSlot {
             active: true,
@@ -719,7 +720,7 @@ impl AcousticScheduler {
             attached_entity,
             world_pos: pos,
             base_gain,
-            pitch_q8_8: 0x0100,
+            pitch_q4_12: AUDIO_PITCH_Q4_12_ONE,
             remaining_ticks: 0,
             age_ticks: 0,
             frequency,
@@ -741,8 +742,8 @@ impl AcousticScheduler {
                 payload: AudioCommandPayload {
                     voice: AudioVoiceSpatialPayload {
                         pos_xyz: pos,
-                        gain_unorm16: gain_u16,
-                        pitch_q8_8: 0x0100,
+                        gain_q2_14,
+                        pitch_q4_12: AUDIO_PITCH_Q4_12_ONE,
                         obstruction_unorm16: obs_u16,
                         occlusion_unorm16: occ_u16,
                         reverb_send_unorm16: rev_u16,
@@ -766,7 +767,7 @@ impl AcousticScheduler {
         attached_entity: u32,
         pos: [f32; 3],
         base_gain: f32,
-        pitch_q8_8: u16,
+        pitch_q4_12: u16,
         duration_ticks: u16,
         fade_samples_u16: u16,
         tick: u32,
@@ -834,7 +835,12 @@ impl AcousticScheduler {
         let obs_u16 = quantize_unorm16(probe.obstruction);
         let occ_u16 = quantize_unorm16(probe.occlusion);
         let rev_u16 = quantize_unorm16(probe.reverb_send);
-        let gain_u16 = quantize_unorm16(base_gain);
+        let gain_q2_14 = pack_gain_q2_14(base_gain);
+        let pitch_q4_12 = if pitch_q4_12 == 0 {
+            AUDIO_PITCH_Q4_12_ONE
+        } else {
+            pitch_q4_12
+        };
         let voice_id = slot_idx as u16;
 
         self.slots[slot_idx] = SpatialEmitterSlot {
@@ -848,7 +854,7 @@ impl AcousticScheduler {
             attached_entity,
             world_pos: pos,
             base_gain,
-            pitch_q8_8: if pitch_q8_8 == 0 { 0x0100 } else { pitch_q8_8 },
+            pitch_q4_12,
             remaining_ticks: duration_ticks,
             age_ticks: 0,
             frequency,
@@ -870,8 +876,8 @@ impl AcousticScheduler {
                 payload: AudioCommandPayload {
                     voice: AudioVoiceSpatialPayload {
                         pos_xyz: pos,
-                        gain_unorm16: gain_u16,
-                        pitch_q8_8: self.slots[slot_idx].pitch_q8_8,
+                        gain_q2_14,
+                        pitch_q4_12,
                         obstruction_unorm16: obs_u16,
                         occlusion_unorm16: occ_u16,
                         reverb_send_unorm16: rev_u16,
@@ -990,9 +996,9 @@ impl AcousticScheduler {
         self.slots[slot_idx].active = false;
         let phase = self.select_wright_optimal_phase(2);
         let voice_id = slot_idx as u16;
-        let gain_u16 = quantize_unorm16(0.92);
+        let gain_q2_14 = pack_gain_q2_14(0.92);
         let rev_u16 = quantize_unorm16(0.32);
-        let pitch_q8_8 = 0x0104; // Slight +1.5% crisp transient pitch
+        let pitch_q4_12 = 4160; // Slight +1.56% crisp transient pitch (`0x1040` in Q4.12)
 
         self.slots[slot_idx] = SpatialEmitterSlot {
             active: true,
@@ -1005,7 +1011,7 @@ impl AcousticScheduler {
             attached_entity: projectile_entity_id,
             world_pos: origin,
             base_gain: 0.92,
-            pitch_q8_8,
+            pitch_q4_12,
             remaining_ticks: 120, // 2.0 seconds tracking lifetime @ 60 Hz
             age_ticks: 0,
             frequency: 2,
@@ -1027,8 +1033,8 @@ impl AcousticScheduler {
                 payload: AudioCommandPayload {
                     voice: AudioVoiceSpatialPayload {
                         pos_xyz: origin,
-                        gain_unorm16: gain_u16,
-                        pitch_q8_8,
+                        gain_q2_14,
+                        pitch_q4_12,
                         obstruction_unorm16: 0,
                         occlusion_unorm16: 0,
                         reverb_send_unorm16: rev_u16,
@@ -1107,8 +1113,8 @@ impl AcousticScheduler {
             payload: AudioCommandPayload {
                 voice: AudioVoiceSpatialPayload {
                     pos_xyz: listener_pos.to_array(),
-                    gain_unorm16: 65535,
-                    pitch_q8_8: 0x0100,
+                    gain_q2_14: AUDIO_GAIN_Q2_14_ONE,
+                    pitch_q4_12: AUDIO_PITCH_Q4_12_ONE,
                     obstruction_unorm16: 0,
                     occlusion_unorm16: 0,
                     reverb_send_unorm16: 0,
@@ -1177,8 +1183,8 @@ impl AcousticScheduler {
                     payload: AudioCommandPayload {
                         voice: AudioVoiceSpatialPayload {
                             pos_xyz: s.world_pos,
-                            gain_unorm16: quantize_unorm16(s.base_gain),
-                            pitch_q8_8: s.pitch_q8_8,
+                            gain_q2_14: pack_gain_q2_14(s.base_gain),
+                            pitch_q4_12: s.pitch_q4_12,
                             obstruction_unorm16: s.cached_obstruction,
                             occlusion_unorm16: s.cached_occlusion,
                             reverb_send_unorm16: s.cached_reverb_send,

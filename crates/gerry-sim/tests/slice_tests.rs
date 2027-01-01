@@ -135,7 +135,7 @@ mod slice_dim3_tests {
                     u32::MAX,
                     pos,
                     0.85,
-                    0x0100,
+                    gerry_abi::AUDIO_PITCH_Q4_12_ONE,
                     0,
                     0,
                     0,
