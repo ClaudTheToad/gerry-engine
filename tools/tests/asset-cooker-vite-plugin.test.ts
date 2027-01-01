@@ -367,52 +367,182 @@ describe('tools/vite-engine-plugin.mjs & apps/*/public/_headers — Strict CSP, 
     expect(transform('console.log(1);', '/src/main.ts')).toBeNull();
   });
 
-  it('validates Cloudflare Pages _headers syntax and isolated Basis worker CSP across sandbox & bench-harness', () => {
+  it('validates multi-host Cloudflare Pages & Netlify _headers syntax, document CSP, .gscnb MIME, and isolated Basis worker CSP across sandbox & bench-harness', () => {
+    type HeadersBlock = {
+      rule: string;
+      lines: string[];
+      headers: Array<{ name: string; value: string }>;
+    };
+
+    const parseHeadersBlocks = (content: string): HeadersBlock[] => {
+      const blocks: HeadersBlock[] = [];
+      let current: HeadersBlock | null = null;
+      for (const rawLine of content.split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        if (!/^\s/.test(rawLine) && trimmed.startsWith('/')) {
+          current = { rule: trimmed, lines: [], headers: [] };
+          blocks.push(current);
+          continue;
+        }
+        if (current) {
+          current.lines.push(trimmed);
+          const colonIdx = trimmed.indexOf(':');
+          if (colonIdx > 0) {
+            current.headers.push({
+              name: trimmed.slice(0, colonIdx).trim().toLowerCase(),
+              value: trimmed.slice(colonIdx + 1).trim(),
+            });
+          }
+        }
+      }
+      return blocks;
+    };
+
+    const getHeaderValues = (block: HeadersBlock, headerName: string): string[] =>
+      block.headers
+        .filter((h) => h.name === headerName.toLowerCase())
+        .map((h) => h.value);
+
+    const requiredRoutes = [
+      '/*',
+      '/',
+      '/index.html',
+      '/:subpath/',
+      '/:subpath/index.html',
+      '/assets/*',
+      '/:subpath/assets/*',
+      '/assets/basis-transcoder.worker*',
+      '/:subpath/assets/basis-transcoder.worker*',
+      '/scenes/*',
+      '/:subpath/scenes/*',
+      '/*.gscnb',
+      '/wasm/*',
+      '/:subpath/wasm/*',
+    ];
+    const htmlEntryRoutes = ['/', '/index.html', '/:subpath/', '/:subpath/index.html'];
+
     for (const relPath of ['apps/sandbox/public/_headers', 'apps/bench-harness/public/_headers']) {
       const content = readFileSync(resolve(REPO_ROOT, relPath), 'utf8');
-      const lines = content.split(/\r?\n/);
+      const blocks = parseHeadersBlocks(content);
+      const ruleLines = blocks.map((b) => b.rule);
+      const blockByRule = new Map<string, HeadersBlock>();
+      for (const block of blocks) {
+        expect(blockByRule.has(block.rule), `Duplicate rule ${block.rule} in ${relPath}`).toBe(
+          false,
+        );
+        blockByRule.set(block.rule, block);
+      }
 
-      // Must NOT use invalid Cloudflare Pages non-trailing splat rules like /*/assets/* or /*.wasm
-      const ruleLines = lines.filter((l) => l.startsWith('/'));
+      // Reject multi-splat patterns (e.g. /*/assets/*) while allowing extension globs (e.g. /*.gscnb)
       for (const rule of ruleLines) {
+        const splatCount = (rule.match(/\*/g) ?? []).length;
+        expect(splatCount, `Multi-splat rule in ${relPath}: ${rule}`).toBeLessThanOrEqual(1);
         const starIdx = rule.indexOf('*');
-        if (starIdx !== -1) {
-          expect(starIdx, `Non-trailing splat in ${relPath}: ${rule}`).toBe(rule.length - 1);
+        if (starIdx !== -1 && starIdx !== rule.length - 1) {
+          expect(
+            rule,
+            `Invalid non-trailing non-extension splat in ${relPath}: ${rule}`,
+          ).toMatch(/\/\*\.([a-z0-9]+)$/i);
         }
       }
 
-      // Must include isolated Basis worker CSP rules AND keep root /* free of unsafe-eval
-      expect(ruleLines).toContain('/*');
-      expect(ruleLines).toContain('/assets/basis-transcoder.worker*');
-      expect(ruleLines).toContain('/:subpath/assets/basis-transcoder.worker*');
-      expect(ruleLines).toContain('/:subpath/assets/*');
-      expect(ruleLines).toContain('/wasm/*');
-      expect(ruleLines).toContain('/:subpath/wasm/*');
+      // Require all Wave 3 multi-host routes
+      for (const route of requiredRoutes) {
+        expect(ruleLines, `Missing required route ${route} in ${relPath}`).toContain(route);
+      }
 
-      // Verify root /* block never grants unsafe-eval and ONLY basis-transcoder.worker* rules do
-      const rootRuleIdx = lines.indexOf('/*');
-      expect(rootRuleIdx).toBeGreaterThanOrEqual(0);
-      const nextRuleIdx = lines.findIndex((l, idx) => idx > rootRuleIdx && l.startsWith('/'));
-      const rootBlock = lines
-        .slice(rootRuleIdx, nextRuleIdx === -1 ? lines.length : nextRuleIdx)
-        .join('\n');
-      expect(rootBlock).not.toContain("'unsafe-eval'");
-      expect(rootBlock).toContain("script-src 'self' 'wasm-unsafe-eval'");
+      // Root /* sets COOP/COEP/CORP without Content-Security-Policy or 'unsafe-eval'
+      const rootBlock = blockByRule.get('/*')!;
+      expect(getHeaderValues(rootBlock, 'cross-origin-opener-policy')).toContain('same-origin');
+      expect(getHeaderValues(rootBlock, 'cross-origin-embedder-policy')).toContain('require-corp');
+      expect(getHeaderValues(rootBlock, 'cross-origin-resource-policy')).toContain('same-origin');
+      expect(getHeaderValues(rootBlock, 'content-security-policy')).toHaveLength(0);
+      expect(rootBlock.lines.join('\n')).not.toContain("'unsafe-eval'");
 
-      // Parse every rule section: unsafe-eval appears exclusively under basis-transcoder.worker*
-      // AND each basis-transcoder.worker* rule detaches the inherited global CSP via `! Content-Security-Policy`
-      let currentRule = '';
-      let sawDetachForCurrentRule = false;
-      for (const line of lines) {
-        if (line.startsWith('/')) {
-          currentRule = line.trim();
-          sawDetachForCurrentRule = false;
-        } else if (line.trim() === '! Content-Security-Policy') {
-          sawDetachForCurrentRule = true;
-        } else if (line.includes("'unsafe-eval'")) {
-          expect(currentRule).toMatch(/basis-transcoder\.worker\*$/);
-          expect(sawDetachForCurrentRule, `Missing '! Content-Security-Policy' detach in ${relPath} for ${currentRule}`).toBe(true);
+      // HTML entry routes set strict document CSP without 'unsafe-eval', 'unsafe-inline', or blob: in execution/worker directives
+      for (const docRoute of htmlEntryRoutes) {
+        const docBlock = blockByRule.get(docRoute)!;
+        const cspValues = getHeaderValues(docBlock, 'content-security-policy');
+        expect(cspValues, `Missing CSP in ${relPath} for ${docRoute}`).toHaveLength(1);
+        const csp = cspValues[0] ?? '';
+        expect(csp).toContain("script-src 'self' 'wasm-unsafe-eval'");
+        expect(csp).toContain("worker-src 'self'");
+        expect(csp).not.toContain("'unsafe-eval'");
+        expect(csp).not.toContain("'unsafe-inline'");
+
+        const directives = csp
+          .toLowerCase()
+          .split(';')
+          .map((d) => d.trim())
+          .filter(Boolean);
+        for (const dir of directives) {
+          const tokens = dir.split(/\s+/);
+          const directiveName = tokens[0];
+          if (
+            directiveName === 'default-src' ||
+            directiveName === 'script-src' ||
+            directiveName === 'worker-src'
+          ) {
+            expect(
+              tokens,
+              `Forbidden blob: in ${directiveName} for ${relPath} (${docRoute})`,
+            ).not.toContain('blob:');
+          }
         }
+      }
+
+      // No Cloudflare-only '! Content-Security-Policy' override anywhere in the file;
+      // 'unsafe-eval' appears exclusively inside basis-transcoder.worker* rules.
+      expect(
+        content,
+        `Forbidden '! Content-Security-Policy' override in ${relPath}`,
+      ).not.toMatch(/^\s*!\s*Content-Security-Policy\b/im);
+
+      let basisWorkerCount = 0;
+      for (const block of blocks) {
+        expect(
+          block.lines.some((l) => l.startsWith('!')),
+          `Unexpected '!' header override under ${block.rule} in ${relPath}`,
+        ).toBe(false);
+        if (/basis-transcoder\.worker\*$/.test(block.rule)) {
+          basisWorkerCount += 1;
+          const workerCsp = getHeaderValues(block, 'content-security-policy');
+          expect(workerCsp, `Missing CSP on ${block.rule} in ${relPath}`).toHaveLength(1);
+          const workerCspValue = workerCsp[0] ?? '';
+          expect(workerCspValue).toContain("'unsafe-eval'");
+          expect(workerCspValue).toContain("'wasm-unsafe-eval'");
+          expect(workerCspValue).not.toContain("'unsafe-inline'");
+        } else {
+          expect(
+            block.lines.join('\n'),
+            `Unexpected 'unsafe-eval' outside basis-transcoder.worker* in ${relPath} (${block.rule})`,
+          ).not.toContain("'unsafe-eval'");
+        }
+      }
+      expect(basisWorkerCount).toBe(2);
+
+      // .gscnb & /scenes/* rules set binary MIME + CORP same-origin
+      const gscnbBlocks = blocks.filter(
+        (b) => b.rule === '/scenes/*' || b.rule === '/:subpath/scenes/*' || b.rule.endsWith('.gscnb'),
+      );
+      expect(gscnbBlocks.length).toBeGreaterThanOrEqual(3);
+      for (const block of gscnbBlocks) {
+        expect(
+          getHeaderValues(block, 'content-type'),
+          `Missing application/octet-stream on ${block.rule} in ${relPath}`,
+        ).toContain('application/octet-stream');
+        expect(
+          getHeaderValues(block, 'cross-origin-resource-policy'),
+          `Missing CORP same-origin on ${block.rule} in ${relPath}`,
+        ).toContain('same-origin');
+      }
+
+      // /wasm/* rules set application/wasm + CORP same-origin
+      for (const wasmRoute of ['/wasm/*', '/:subpath/wasm/*']) {
+        const wasmBlock = blockByRule.get(wasmRoute)!;
+        expect(getHeaderValues(wasmBlock, 'content-type')).toContain('application/wasm');
+        expect(getHeaderValues(wasmBlock, 'cross-origin-resource-policy')).toContain('same-origin');
       }
     }
   });
