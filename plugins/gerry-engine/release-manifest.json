@@ -11,37 +11,37 @@
     {
       "role": "sim-simd128",
       "name": "gerry_sim_simd128.wasm",
-      "sha256": "85c9ed042575304761cf4af9361e4c2c0e7d2c1d831a22ec1a957bad2e20500c",
-      "bytes": 2327803
+      "sha256": "f9d481993b8665a7bb0c1bfba9b798ecbd188d45f473c1120479a285556c6868",
+      "bytes": 2327719
     },
     {
       "role": "sim-relaxed",
       "name": "gerry_sim_relaxed.wasm",
-      "sha256": "563aef93d52f7578ace15b122cf96e7df16aa8d9f34e18a549694732786a563c",
-      "bytes": 2392263
+      "sha256": "d4f6f64313707bfcd69aa606569e0a56db0ad67cd5064cdb4d3272104622f1fe",
+      "bytes": 2392184
     },
     {
       "role": "sim-2d-simd128",
       "name": "gerry_sim_2d_simd128.wasm",
-      "sha256": "b9727872e2f35c8e923bedc172aeb6facd6a936af757aeaa6ac3f1d50d5019d7",
-      "bytes": 1761755
+      "sha256": "efde47ed78cb6fba2d36f6735a94f8e33d3dc257c978a6de89007aca8edacfde",
+      "bytes": 1761685
     },
     {
       "role": "sim-2d-relaxed",
       "name": "gerry_sim_2d_relaxed.wasm",
-      "sha256": "0a55822e9679bb88c646c7632fa776682c862c98160e3c079a78a7781db9defb",
-      "bytes": 1804242
+      "sha256": "51a29c8799880efbf7c87ba20df08efa7ba3fb800d6b136e4683c124b3b0d551",
+      "bytes": 1804147
     },
     {
       "role": "audio-dsp",
       "name": "gerry_audio_dsp.wasm",
-      "sha256": "ed37f82d3e1edcbfa1ad4a894ab966d0f4ad2593d7a190d775691fe96395fcf9",
+      "sha256": "9def5867fe148d8fdd7482f74a1fe2f921b6090d7720fc3275be526ad94cbccf",
       "bytes": 96772
     },
     {
       "role": "audio-dsp-lite",
       "name": "gerry_audio_dsp.lite.wasm",
-      "sha256": "1fc3de24a388dfa8a1cce0aec75a05be765803862be22261eb0e1a2a6a234760",
+      "sha256": "56dc4d8eb90869b736752fbd5d55fd422a641244447e5ccd432a634bd4803f4a",
       "bytes": 76987,
       "optional": true
     }

@@ -1,19 +1,20 @@
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkgDir = resolve(__dirname, '..');
 const repoRoot = resolve(pkgDir, '../..');
-const distDir = resolve(pkgDir, 'dist');
+const defaultDistDir = resolve(pkgDir, 'dist');
 const require = createRequire(import.meta.url);
 const rolldownPath = createRequire(import.meta.resolve('vite')).resolve('rolldown');
 const { rolldown } = await import(`file://${rolldownPath.replace(/\\/g, '/')}`);
 
-function parseCliWasmDir(argv) {
+function parseCliArgs(argv) {
   let wasmDirArg = '';
+  let outDirArg = '';
   for (let i = 0; i < argv.length; i++) {
     const raw = argv[i];
     if (raw === '--wasm-dir') {
@@ -21,11 +22,22 @@ function parseCliWasmDir(argv) {
       i++;
     } else if (raw.startsWith('--wasm-dir=')) {
       wasmDirArg = raw.slice('--wasm-dir='.length);
+    } else if (raw === '--out-dir') {
+      outDirArg = argv[i + 1] ?? '';
+      i++;
+    } else if (raw.startsWith('--out-dir=')) {
+      outDirArg = raw.slice('--out-dir='.length);
     }
   }
   const resolved = wasmDirArg || process.env.GERRY_WASM_DIR?.trim() || 'packages/abi/wasm';
-  return resolve(repoRoot, resolved);
+  return {
+    wasmDir: resolve(repoRoot, resolved),
+    distDir: outDirArg ? resolve(repoRoot, outDirArg) : defaultDistDir,
+    customOutDir: Boolean(outDirArg),
+  };
 }
+
+const { wasmDir, distDir, customOutDir } = parseCliArgs(process.argv.slice(2));
 
 function locateCargoTargetDir() {
   const envTarget = process.env.CARGO_TARGET_DIR?.trim();
@@ -145,8 +157,21 @@ const wasmUrlPath = resolve(pkgDir, 'src/wasm-url.ts').replace(/\\/g, '/').toLow
 
 const audioHostDistUrlsPlugin = {
   name: 'audio-host-dist-urls',
+  resolveId(source) {
+    const clean = source.split('?')[0] ?? '';
+    const query = source.includes('?') ? source.slice(source.indexOf('?') + 1) : '';
+    if (query.includes('worker') && query.includes('url')) {
+      const stem = basename(clean).replace(/\.(?:m?[jt]s)$/, '.js');
+      return `\0gerry-worker-url:${stem}`;
+    }
+    return null;
+  },
   load(id) {
-    const norm = id.replace(/\\/g, '/').toLowerCase();
+    if (id.startsWith('\0gerry-worker-url:')) {
+      const jsFile = id.slice('\0gerry-worker-url:'.length);
+      return `export default new URL('./${jsFile}', import.meta.url).href;\n`;
+    }
+    const norm = id.split('?')[0].replace(/\\/g, '/').toLowerCase();
     if (norm === workletUrlPath) {
       return `export const AUDIO_WORKLET_MODULE_URL = new URL('./worklet-entry.js', import.meta.url).href;\n`;
     }
@@ -172,17 +197,21 @@ const audioHostDistUrlsPlugin = {
   },
 };
 
-const wasmDir = parseCliWasmDir(process.argv.slice(2));
-
 rmSync(distDir, { recursive: true, force: true });
-rmSync(resolve(pkgDir, 'tsconfig.tsbuildinfo'), { force: true });
+if (!customOutDir) {
+  rmSync(resolve(pkgDir, 'tsconfig.tsbuildinfo'), { force: true });
+}
 mkdirSync(distDir, { recursive: true });
 
 buildWasmVariants(wasmDir);
 
 // Build TypeScript declaration files first
 const tscJs = require.resolve('typescript/bin/tsc');
-execFileSync('node', [tscJs, '-p', resolve(pkgDir, 'tsconfig.json'), '--emitDeclarationOnly'], {
+const tscArgs = [tscJs, '-p', resolve(pkgDir, 'tsconfig.json'), '--emitDeclarationOnly'];
+if (customOutDir) {
+  tscArgs.push('--composite', 'false', '--incremental', 'false', '--declarationDir', distDir, '--outDir', distDir);
+}
+execFileSync('node', tscArgs, {
   cwd: repoRoot,
   stdio: 'inherit',
 });

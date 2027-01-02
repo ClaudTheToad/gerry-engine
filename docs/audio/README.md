@@ -6,8 +6,8 @@ Standalone, zero-GC 3D psychoacoustic WebAudio + `#![no_std]` WebAssembly DSP en
 
 | Package | Role | Bundle Size (Minified / Brotli-11) |
 | --- | --- | --- |
-| [`@gerry-engine/audio-host`](../../packages/audio-host/README.md) | Raw C-ABI Worklet kernel, SAB SPSC (`66,048 B`) & Mode B transferable pool (`4 × 4,224 B`), lazy `./uploader` & `./gate`, standalone `worklet-entry.js` | `15.3 KB` `index.js` (`5.0 KB` br; `57.4 KB` / `16.4 KB` br w/ shared chunks), `13.9 KB` `worklet-entry.js` (`3.9 KB` br); `268.1 KB` `dist/` (`79.2 KB` br, includes `.wasm`) |
-| `gerry_audio_dsp.wasm` (`full`) | `#![no_std]` SIMD128 DSP engine with `56 MiB` sample slab + 8 procedural SFX/VO/Music assets (`64 MiB` fixed memory) | `96.8 KB` raw (`26.8 KB` br) |
+| [`@gerry-engine/audio-host`](../../packages/audio-host/README.md) | Raw C-ABI Worklet kernel, SAB SPSC (`66,048 B`) & Mode B transferable pool (`4 × 4,224 B`), lazy `./uploader` & `./gate`, standalone `worklet-entry.js` | `15.3 KB` `index.js` (`5.0 KB` br; `57.4 KB` / `16.4 KB` br w/ shared chunks), `13.9 KB` `worklet-entry.js` (`3.9 KB` br); `268.1 KB` `dist/` (`79.3 KB` br, includes `.wasm`) |
+| `gerry_audio_dsp.wasm` (`full`) | `#![no_std]` SIMD128 DSP engine with `56 MiB` sample slab + 8 procedural SFX/VO/Music assets (`64 MiB` fixed memory) | `96.8 KB` raw (`26.9 KB` br) |
 | `gerry_audio_dsp.lite.wasm` (`lite`) | Slim `16 MiB` mobile sample slab (`20 MiB` fixed memory, zero procedural bank) | `77.0 KB` raw (`24.4 KB` br) |
 | [`@gerry-engine/audio`](../../packages/audio/README.md) | Ergonomic façade: `Listener`, `Buses` (`fadeTo`), `reverbZones`, `doppler`, 5-ray occlusion, `.gab` / WebCodecs Opus streaming, `MixSnapshotManager`, EN/FR strings | `57.9 KB` `index.js` (`15.5 KB` br); `75.5 KB` `dist/` (`21.7 KB` br) |
 | [`@gerry-engine/audio-three`](../../packages/audio-three/README.md) | Three.js camera sync, `Object3D` attachment, `threeRaycastOcclusion` (`firstHitOnly` BVH-ready) | `3.0 KB` JS (`1.3 KB` br) |

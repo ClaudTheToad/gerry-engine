@@ -412,20 +412,28 @@ jobs:
             EXTRA_FLAGS+=(--prerelease)
           fi
 
-          cat > release-notes-header.md <<EOF
+          cat > release-notes-header.md <<'EOF'
           ## Release Artifacts & Verification
 
-          Verify integrity using \`SHA256SUMS.txt\`, \`release-manifest.json\`, and GitHub Artifact Attestations (Sigstore OIDC provenance, including offline \`--bundle attestation.sigstore.json\`):
+          Verify integrity using `SHA256SUMS.txt`, `release-manifest.json`, and GitHub Artifact Attestations (Sigstore OIDC provenance, including offline `--bundle attestation.sigstore.json`):
 
           ```bash
           sha256sum --check SHA256SUMS.txt
-          gh attestation verify "gerry-engine-wasm-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" --bundle attestation.sigstore.json
-          gh attestation verify "gerry-engine-sandbox-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" --bundle attestation.sigstore.json
-          gh attestation verify "gerry-engine-template-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" --bundle attestation.sigstore.json
-          gh attestation verify "gerry-engine-plugin-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" --bundle attestation.sigstore.json
-          gh attestation verify "size-report.json" --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" --bundle attestation.sigstore.json
+          gh attestation verify "gerry-engine-wasm-__VERSION__.tar.gz" --repo "__REPO__" --signer-workflow "__REPO__/.github/workflows/release.yml" --bundle attestation.sigstore.json
+          gh attestation verify "gerry-engine-sandbox-__VERSION__.tar.gz" --repo "__REPO__" --signer-workflow "__REPO__/.github/workflows/release.yml" --bundle attestation.sigstore.json
+          gh attestation verify "gerry-engine-template-__VERSION__.tar.gz" --repo "__REPO__" --signer-workflow "__REPO__/.github/workflows/release.yml" --bundle attestation.sigstore.json
+          gh attestation verify "gerry-engine-plugin-__VERSION__.tar.gz" --repo "__REPO__" --signer-workflow "__REPO__/.github/workflows/release.yml" --bundle attestation.sigstore.json
+          gh attestation verify "size-report.json" --repo "__REPO__" --signer-workflow "__REPO__/.github/workflows/release.yml" --bundle attestation.sigstore.json
           ```
           EOF
+          node -e '
+            const fs = require("node:fs");
+            let text = fs.readFileSync("release-notes-header.md", "utf8");
+            text = text
+              .replaceAll("__VERSION__", process.env.VERSION)
+              .replaceAll("__REPO__", process.env.GITHUB_REPOSITORY);
+            fs.writeFileSync("release-notes-header.md", text, "utf8");
+          '
 
           cp release-notes-header.md release-notes.md
           AUTO_NOTES="$(gh api --method POST "/repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${VERSION}" --jq '.body' 2>/dev/null || true)"

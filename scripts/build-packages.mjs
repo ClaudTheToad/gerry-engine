@@ -857,9 +857,9 @@ export async function buildPackages({
             [audioHostBuildScript, '--wasm-dir', resolvedWasmDir],
             { cwd: repoRoot, encoding: 'utf8' },
           );
-          if (buildRes.status !== 0 && existsSync(fullAudioWasm) && !existsSync(dstLite)) {
+          if (buildRes.status !== 0) {
             throw new Error(
-              `Failed to build audio-host lite wasm via '${audioHostBuildScript}':\n${buildRes.stderr || buildRes.stdout}`,
+              `Failed to build audio-host via '${audioHostBuildScript}':\n${buildRes.stderr || buildRes.stdout}`,
             );
           }
         }
