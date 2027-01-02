@@ -282,6 +282,17 @@ jobs:
             cp "target/package/${crate}-${CRATE_VERSION}.crate" release-dist/
           done
 
+          # Validate README.md claims against committed packages/cli/release-manifest.json before --sync-cli
+          # overwrites it with host-compiled Linux .wasm hashes for the packaged plugin manifest.
+          node scripts/measure-sizes.mjs --wasm-dir release-dist --out release-dist/size-report.json
+          if [ "${{ steps.meta.outputs.is_tag }}" = "true" ]; then
+            node scripts/gen-claims.mjs \
+              --sizes release-dist/size-report.json \
+              --check \
+              --require-markers \
+              --allow-wasm-drift
+          fi
+
           MANIFEST_VERSION="${VERSION#v}"
           MANIFEST_VERSION="${MANIFEST_VERSION%%-*}"
           node scripts/gen-release-manifest.mjs \
@@ -318,14 +329,6 @@ jobs:
             --tag "${VERSION}" \
             --wasm-dir release-dist \
             --release-dir release-dist
-          node scripts/measure-sizes.mjs --wasm-dir release-dist --out release-dist/size-report.json
-          if [ "${{ steps.meta.outputs.is_tag }}" = "true" ]; then
-            node scripts/gen-claims.mjs \
-              --sizes release-dist/size-report.json \
-              --check \
-              --require-markers \
-              --allow-wasm-drift
-          fi
 
           (
             cd release-dist
