@@ -26,6 +26,7 @@
 # Basis Universal KTX2 transcoder fallback requires an isolated worker CSP.
 /assets/basis-transcoder.worker*
   Content-Type: application/javascript; charset=utf-8
+  Cache-Control: public, max-age=31536000, immutable
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp
   Cross-Origin-Resource-Policy: same-origin
@@ -33,6 +34,7 @@
 
 /:subpath/assets/basis-transcoder.worker*
   Content-Type: application/javascript; charset=utf-8
+  Cache-Control: public, max-age=31536000, immutable
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp
   Cross-Origin-Resource-Policy: same-origin
