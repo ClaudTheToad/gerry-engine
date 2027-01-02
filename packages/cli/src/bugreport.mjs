@@ -39,18 +39,49 @@ function safeIsFile(filePath) {
   }
 }
 
+function replaceCaseInsensitiveLiteral(text, needle, replacement) {
+  if (!needle || text.length < needle.length) return text;
+  const lowerText = text.toLowerCase();
+  const lowerNeedle = needle.toLowerCase();
+  if (lowerText.length !== text.length) {
+    let out = text;
+    let idx = out.toLowerCase().indexOf(lowerNeedle);
+    while (idx !== -1) {
+      out = `${out.slice(0, idx)}${replacement}${out.slice(idx + needle.length)}`;
+      idx = out.toLowerCase().indexOf(lowerNeedle, idx + replacement.length);
+    }
+    return out;
+  }
+  let pos = 0;
+  let idx = lowerText.indexOf(lowerNeedle, pos);
+  if (idx === -1) return text;
+  let out = '';
+  while (idx !== -1) {
+    out += text.slice(pos, idx) + replacement;
+    pos = idx + needle.length;
+    idx = lowerText.indexOf(lowerNeedle, pos);
+  }
+  return out + text.slice(pos);
+}
+
 export function redactSensitiveString(input, options = {}) {
   if (typeof input !== 'string' || input.length === 0) return input;
   let out = input;
 
   for (const base of [options.projectRoot, options.cwd]) {
     if (!base || typeof base !== 'string') continue;
-    const normBase = base.replace(/\\/g, '/').replace(/\/+$/, '');
+    const slashNorm = base.replaceAll('\\', '/');
+    let end = slashNorm.length;
+    while (end > 0 && slashNorm.charCodeAt(end - 1) === 47) {
+      end--;
+    }
+    const normBase = slashNorm.slice(0, end);
     if (normBase.length >= 3) {
-      const escapedSlash = normBase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const escapedBack = normBase.replace(/\//g, '\\').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      out = out.replace(new RegExp(escapedSlash, 'gi'), '.');
-      out = out.replace(new RegExp(escapedBack, 'gi'), '.');
+      out = replaceCaseInsensitiveLiteral(out, normBase, '.');
+      const backBase = normBase.replaceAll('/', '\\');
+      if (backBase !== normBase) {
+        out = replaceCaseInsensitiveLiteral(out, backBase, '.');
+      }
     }
   }
 

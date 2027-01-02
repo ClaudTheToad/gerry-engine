@@ -50,6 +50,9 @@ describe('MCP App Single-File UI & App-Only Tools', () => {
     expect(html).not.toMatch(/localStorage|sessionStorage|indexedDB/i);
     expect(html).not.toMatch(/<script[^>]+src=/i);
     expect(html).not.toMatch(/<link[^>]+href=["']https?:/i);
+    expect(html).not.toContain('new Function');
+    expect(html).not.toContain('Function(');
+    expect(html).not.toContain('=Function');
   });
 
   it('serves ui://gerry-engine/inspector.html with RESOURCE_MIME_TYPE and executes app-only tools', async () => {

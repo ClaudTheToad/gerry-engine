@@ -552,6 +552,20 @@ describe('Wave 3: Security prototype pollution & Object.hasOwn + W3-2 gerry.bugr
     expect(redactedSample.path).toContain('<HOME>');
     expect(redactedSample.notes).toContain('[REDACTED]');
 
+    // Regression: projectRoot / cwd redaction handles trailing slashes & adversarial '/' runs linearly
+    const slashFlood = '/'.repeat(50_000) + 'a';
+    const rootRedacted = redactBugReportData(
+      {
+        winPath: `${root.toUpperCase()}\\src\\main.ts`,
+        posixPath: `${root.replaceAll('\\', '/')}/src/main.ts`,
+        flood: slashFlood,
+      },
+      { projectRoot: `${slashFlood}///`, cwd: `${root}///` },
+    );
+    expect(rootRedacted.winPath).toBe('.\\src\\main.ts');
+    expect(rootRedacted.posixPath).toBe('./src/main.ts');
+    expect(rootRedacted.flood).toBe('.');
+
     const outBundlePath = join(root, 'bug-bundle.json');
     const logs: string[] = [];
     vi.spyOn(console, 'log').mockImplementation((m) => logs.push(String(m)));

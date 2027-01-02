@@ -6245,7 +6245,9 @@ mod runtime {
                 assert!(diag_cmd.invalid_ffi_calls > bad_errs_before);
 
                 // DebugDrawBuffer populated by Physics/Nav/Acoustics even WITHOUT AiWorld!
-                let dbg = &*sim_debug_draw_ptr();
+                let dbg = sim_debug_draw_ptr()
+                    .as_ref()
+                    .expect("expected initialized DebugDrawBuffer");
                 assert!(
                     dbg.header.count > 0,
                     "Physics/Nav/Acoustics DebugDraw must emit primitives even when AiWorld is None"
