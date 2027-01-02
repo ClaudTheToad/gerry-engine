@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -9,6 +10,7 @@ import {
   rmSync,
   symlinkSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -282,6 +284,7 @@ async function startStaticDistServer(distDir: string): Promise<{ url: string; cl
     url: `http://127.0.0.1:${addr.port}`,
     close: () =>
       new Promise<void>((resolveClose) => {
+        server.closeAllConnections?.();
         server.close(() => resolveClose());
       }),
   };
@@ -1028,9 +1031,25 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
     const wasmDir = existsSync(resolve(REPO_ROOT, 'packages/abi/wasm/gerry_sim_simd128.wasm'))
       ? resolve(REPO_ROOT, 'packages/abi/wasm')
       : resolve(REPO_ROOT, 'apps/sandbox/dist/wasm');
+    const localManifestPath = join(tmpRoot, 'local-release-manifest.json');
     let previewServer: { url: string; close: () => Promise<void> } | null = null;
 
     try {
+      const baseManifest = JSON.parse(
+        readFileSync(resolve(REPO_ROOT, 'packages/create-gerry-game/release-manifest.json'), 'utf8'),
+      ) as {
+        files: Array<{ role: string; name: string; sha256: string; bytes: number; optional?: boolean }>;
+      };
+      for (const entry of baseManifest.files) {
+        const candidatePath = join(wasmDir, entry.name);
+        if (existsSync(candidatePath)) {
+          const buf = readFileSync(candidatePath);
+          entry.sha256 = createHash('sha256').update(buf).digest('hex');
+          entry.bytes = buf.byteLength;
+        }
+      }
+      writeFileSync(localManifestPath, JSON.stringify(baseManifest, null, 2));
+
       const scaffoldProc = spawnSync(
         process.execPath,
         [
@@ -1041,6 +1060,8 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
           'pnpm',
           '--mode',
           '3d',
+          '--manifest',
+          localManifestPath,
           '--no-install',
           '--no-git',
           '--quiet',
@@ -1278,6 +1299,7 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
 
       await assertCleanRuntime(page, tracker);
     } finally {
+      await page.goto('about:blank').catch(() => {});
       await previewServer?.close().catch(() => {});
       try {
         lstatSync(threeJunction);
