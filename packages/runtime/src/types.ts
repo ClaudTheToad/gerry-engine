@@ -5,6 +5,7 @@ import type {
 } from '@gerry-engine/audio-host';
 import type { InputTransport } from '@gerry-engine/platform-input';
 import type {
+  BootWarmupCohortSpec,
   CameraProjectionMode,
   CameraProjectionOptions,
   DynamicLightDesc,
@@ -22,11 +23,69 @@ import type {
   VisualDebugOptions,
   VisualProofCapabilityResult,
 } from '@gerry-engine/renderer-webgpu';
-import type { LookDevConfig, LookDevPatch, LookPresetName } from './look';
+import type { LookAaMode, LookDevConfig, LookDevPatch, LookPresetName } from './look';
+import type { SimDiagnosticsSnapshot } from './errors';
 
 export type EngineHostMode = 'worker-sab' | 'main-fallback';
 export type EngineSimdTier = 'relaxed-simd' | 'simd128';
 export type AiQualityTierName = 'auto' | 'mobile' | 'balanced' | 'desktop' | 'ultra';
+export type PolishGovernorModeName = 'off' | 'auto-mobile-only' | 'auto-all';
+export type PolishBootPhaseName =
+  | 'idle'
+  | 'bootstrap'
+  | 'wasm-device'
+  | 'scene-decode'
+  | 'pre-instantiate'
+  | 'pipeline-warmup'
+  | 'ready';
+export type PolishBoundClassification = 'balanced' | 'gpu' | 'cpu';
+
+export interface PolishGovernorConfig {
+  readonly mode?: PolishGovernorModeName;
+  readonly targetFps?: number;
+  readonly targetFrameMs?: number;
+  readonly renderScaleMin?: number;
+  readonly lodBiasMin?: number;
+  readonly lodBiasMax?: number;
+  readonly vfxBudgetMin?: number;
+  readonly downgradeFrames?: number;
+  readonly upgradeFrames?: number;
+  readonly cooldownFrames?: number;
+  readonly deterministicLock?: boolean;
+}
+
+export interface PolishConfig {
+  readonly enabled?: boolean;
+  readonly governorMode?: PolishGovernorModeName;
+  readonly governor?: PolishGovernorConfig;
+  readonly targetFps?: number;
+  readonly isMobile?: boolean;
+  readonly vfxPrewarm?: boolean;
+  readonly declaredVfxCount?: number;
+  readonly declaredCohorts?: readonly BootWarmupCohortSpec[];
+  readonly warmupBudgetMs?: number;
+  readonly subpixelCull?: boolean;
+  readonly subpixelMinPx?: number;
+  readonly perEntityLod?: boolean;
+  readonly hysteresisRatio?: number;
+  readonly minDwellFrames?: number;
+  readonly lockCull?: boolean;
+  readonly maxInFlightUploads?: number;
+}
+
+export interface BootProgressInfo {
+  readonly phase: PolishBootPhaseName;
+  readonly phaseCode: number;
+  readonly progressBps: number;
+  readonly label?: string;
+  readonly curtainDropped?: boolean;
+}
+
+export interface LoadingScreenOptions {
+  readonly enabled?: boolean;
+  readonly title?: string;
+  readonly label?: string;
+}
 
 /** Raw zero-glue `extern "C"` exports from `crates/gerry-sim` (`gerry_sim_*.wasm`). */
 export interface SimWasmExports {
@@ -57,11 +116,15 @@ export interface SimWasmExports {
 
   // Optional v0.2 ABI / feature table / configured world / GCOL scene / anim / nav / slice / AI exports
   sim_abi_version?(): number;
+  sim_abi_layout_hash_lo?(): number;
+  sim_abi_layout_hash_hi?(): number;
+  sim_build_caps?(): number;
+  sim_diagnostics_ptr?(): number;
   sim_feature_table_ptr?(): number;
   sim_feature_table_len?(): number;
   sim_config_ptr?(): number;
   sim_build_tables_ptr?(): number;
-  sim_init_configured?(): void;
+  sim_init_configured?(): number | void;
   sim_scene_stage_alloc?(byteLen: number): number;
   sim_scene_commit?(byteLen: number): number;
   sim_scene_clear?(): void;
@@ -140,6 +203,33 @@ export interface SimWasmExports {
   ): number;
   sim_voice_occlusion?(voiceTokenOrId: number): number;
   sim_heap_used_bytes?(): number;
+
+  // Optional v0.6.5 Polish boot warmup, telemetry, governor, LOD & residency exports
+  polish_snapshot_ptr?(): number;
+  polish_cmd_ring_ptr?(): number;
+  polish_boot_advance?(phase: number, progressBps: number, curtainDropped: number): number;
+  polish_record_compile_stage?(stage: number, count: number): number;
+  polish_record_frame_timing?(frameUs: number, simUs: number, gpuUs: number): number;
+  polish_residency_configure?(
+    vramBudgetKib: number,
+    isMobile: number,
+    maxInFlight: number,
+  ): number;
+  polish_residency_touch_and_plan?(
+    assetId: number,
+    estBytes: number,
+    flags: number,
+    targetTier: number,
+    priorityQ16: number,
+    flushFrame: number,
+  ): number;
+  polish_residency_complete?(
+    assetId: number,
+    actualBytes: number,
+    targetTier: number,
+    flags: number,
+    ok: number,
+  ): number;
 }
 
 export interface SimFeatureEntry {
@@ -390,6 +480,7 @@ export interface InspectPhysicsQueryRequest {
   readonly radius?: number;
   readonly halfHeight?: number;
   readonly halfExtents?: readonly [number, number, number];
+  readonly quat?: readonly [number, number, number, number];
   readonly maxHits?: number;
   readonly flags?: number;
   readonly groupsU32?: number;
@@ -566,6 +657,15 @@ export interface InspectRenderBreakdownResult {
   readonly deviceLost: boolean;
   readonly shaderErrors: number;
   readonly recentGpuErrors: readonly string[];
+  readonly pcssActive?: boolean;
+  readonly ssrActive?: boolean;
+  readonly ssilvbActive?: boolean;
+  readonly ssilvbVramBytes?: number;
+  readonly sh9EffectiveIntensity?: number;
+  readonly hiZActive?: boolean;
+  readonly aaModeResolved?: LookAaMode;
+  readonly taaRenderScale?: number;
+  readonly occludedInstances?: number;
 }
 
 export interface InspectSceneInfoSummary {
@@ -718,9 +818,102 @@ export interface EngineGameHostContext {
   readonly sceneBundleEntries?: Readonly<Record<string, Uint8Array>>;
   readonly enableIndirectCulling?: boolean;
   readonly indirectCullingMinInstances?: number;
+  readonly polish?: PolishConfig;
+  readonly lockCull?: boolean;
   readonly setStagedSceneGcolBytes?: (bytes: Uint8Array | undefined) => void;
   readonly markInitAudioOutboxDrained?: (count: number) => void;
   readonly uploadSounds?: (requests: readonly EngineAudioUploadRequest[]) => Promise<void>;
+  readonly registerDeferredChunkLod?: (entry: {
+    readonly chunkId: string;
+    readonly lodIndex: number;
+    readonly lodUrl: string;
+    readonly estBytes?: number;
+    readonly priorityQ16?: number;
+  }) => void;
+}
+
+export interface DeviceLostTelemetryEvent {
+  readonly timestampMs: number;
+  readonly api: string;
+  readonly message: string;
+  readonly reason?: string;
+  readonly recoverable: boolean;
+  readonly recovered: boolean;
+  readonly recoveryDurationMs?: number;
+}
+
+export interface CspViolationTelemetryEvent {
+  readonly timestampMs: number;
+  readonly blockedUri: string;
+  readonly violatedDirective: string;
+  readonly effectiveDirective?: string;
+}
+
+export interface PolishSnapshotTelemetry {
+  readonly simP95Us: number;
+  readonly encodeP95Us: number;
+  readonly postRebuildMissCount: number;
+  readonly frameP50Ms: number;
+  readonly frameP95Ms: number;
+  readonly frameP99Ms: number;
+  readonly frameMaxMs: number;
+  readonly gpuP95Ms: number;
+  readonly hitchCount: number;
+  readonly residencyInFlight: number;
+  readonly vramUsedKiB: number;
+  readonly vramBudgetKiB: number;
+  readonly evictions: number;
+  readonly subpixelCulled: number;
+  readonly boundClassification: PolishBoundClassification;
+}
+
+export interface BugReportTraceTickEntry {
+  readonly tick: number;
+  readonly dt?: number;
+  readonly actions?: readonly string[];
+  readonly axes?: {
+    readonly moveX?: number;
+    readonly moveY?: number;
+    readonly lookX?: number;
+    readonly lookY?: number;
+    readonly triggerL?: number;
+    readonly triggerR?: number;
+  };
+  readonly lookDelta?: readonly [number, number];
+  readonly commands?: ReadonlyArray<{
+    readonly name: string;
+    readonly payload?: unknown;
+  }>;
+}
+
+export interface BugReportTraceCheckpoint {
+  readonly tick: number;
+  readonly stateHash: string;
+  readonly entityCount?: number;
+  readonly awakeBodies?: number;
+}
+
+export interface BugReportRuntimeCapture {
+  readonly engineVersion: string;
+  readonly abiVersion: number;
+  readonly layoutHash: string;
+  readonly buildCaps: number;
+  readonly deterministicWasm: boolean;
+  readonly dim: 2 | 3;
+  readonly seed: number;
+  readonly sceneHash: string | null;
+  readonly backend: RenderBackendKind;
+  readonly rendererInfo?: string;
+  readonly hostMode: EngineHostMode;
+  readonly simUrl: string;
+  readonly simSha256?: string;
+  readonly simDiagnostics: SimDiagnosticsSnapshot | null;
+  readonly polish: PolishSnapshotTelemetry | null;
+  readonly truthHash?: string;
+  readonly errors: readonly string[];
+  readonly deviceLostEvents: readonly DeviceLostTelemetryEvent[];
+  readonly ticks: readonly BugReportTraceTickEntry[];
+  readonly checkpoints: readonly BugReportTraceCheckpoint[];
 }
 
 export interface EngineGameHost {
@@ -728,6 +921,11 @@ export interface EngineGameHost {
   getDiagnostics?(): readonly EngineDiagnosticRecord[];
   enqueueCommand?(name: string, payload?: unknown): void;
   handleRpc?(name: string, payload?: unknown): unknown | Promise<unknown>;
+  streamChunkLod?(
+    chunkId: string,
+    lodIndex: number,
+    opts?: { readonly swap?: boolean },
+  ): Promise<boolean>;
   onBeforeInit?(ctx: EngineGameHostContext): void | Promise<void>;
   onInit?(ctx: EngineGameHostContext): void | Promise<void>;
   beforeStep?(dtSeconds: number, ctx: EngineGameHostContext): void;
@@ -804,6 +1002,11 @@ export interface EngineRuntimeCoreOptions {
   readonly visualProofMode?: VisualDebugMode;
   readonly visualProofOptions?: VisualDebugOptions;
   readonly probe?: boolean;
+  readonly polish?: PolishConfig;
+  readonly lockCull?: boolean;
+  readonly replay?: string | boolean | null;
+  readonly deterministic?: boolean;
+  readonly onBootProgress?: (progress: BootProgressInfo) => void;
   readonly gameHost?: EngineGameHost;
   readonly uploadSounds?: (requests: readonly EngineAudioUploadRequest[]) => Promise<void>;
   readonly onUiStateSnapshot?: (slots: Float32Array) => void;
@@ -813,6 +1016,8 @@ export interface EngineRuntimeCoreOptions {
   readonly onBeforeFrame?: () => void;
   /** Optional runtime error & GPU device-loss callback. */
   readonly onRuntimeError?: (err: Error) => void;
+  /** Optional GPU device-lost / context-lost recovery telemetry callback. */
+  readonly onDeviceLost?: (event: DeviceLostTelemetryEvent) => void;
 }
 
 export interface EngineRuntimeMetrics {
@@ -855,6 +1060,47 @@ export interface EngineRuntimeMetrics {
   activeLights?: number;
   activeDecals?: number;
   shaderErrors?: number;
+  pcssActive?: boolean;
+  ssrActive?: boolean;
+  ssilvbActive?: boolean;
+  ssilvbVramBytes?: number;
+  sh9EffectiveIntensity?: number;
+  hiZActive?: boolean;
+  aaModeResolved?: LookAaMode;
+  taaRenderScale?: number;
+  occludedInstances?: number;
+  frameP50Ms?: number;
+  frameP95Ms?: number;
+  frameP99Ms?: number;
+  frameMaxMs?: number;
+  gpuP95Ms?: number;
+  hitchCount?: number;
+  directDrawCalls?: number;
+  indirectDrawCalls?: number;
+  totalDrawCalls?: number;
+  ttffMs?: number;
+  ttiMs?: number;
+  warmupMs?: number;
+  compileCanvas2d?: number;
+  compileMeshLoad?: number;
+  compileSurfaceAdd?: number;
+  compileDrawMiss?: number;
+  compileAsyncSpec?: number;
+  polishGovernorTier?: number;
+  polishRenderScale?: number;
+  polishLodBias?: number;
+  polishVfxBudgetScale?: number;
+  polishBoundClassification?: PolishBoundClassification;
+  polishVramUsedKiB?: number;
+  polishVramBudgetKiB?: number;
+  polishEvictions?: number;
+  polishSubpixelCulled?: number;
+  polishResidencyInFlight?: number;
+  simP95Us?: number;
+  encodeP95Us?: number;
+  postRebuildMissCount?: number;
+  gpuDeviceLostCount?: number;
+  gpuDeviceRecoveryCount?: number;
   cameraPosition: [number, number, number];
   cameraQuat: [number, number, number, number];
   backend: RenderBackendKind;
@@ -993,6 +1239,10 @@ export type WorkerIncomingMessage =
       readonly indirectCullingMinInstances?: number;
       readonly visualProofMode?: VisualDebugMode;
       readonly visualProofOptions?: VisualDebugOptions;
+      readonly polish?: PolishConfig;
+      readonly lockCull?: boolean;
+      readonly replay?: string | boolean | null;
+      readonly deterministic?: boolean;
     }
   | {
       readonly type: 'SET_COLLISION_DEBUG';
@@ -1150,6 +1400,18 @@ export type WorkerIncomingMessage =
       readonly requestId: number;
     }
   | {
+      readonly type: 'SET_LOCK_CULL';
+      readonly locked: boolean;
+    }
+  | {
+      readonly type: 'SET_POLISH_GOVERNOR_MODE';
+      readonly mode: PolishGovernorModeName;
+    }
+  | {
+      readonly type: 'EXPORT_BUG_REPORT';
+      readonly requestId: number;
+    }
+  | {
       readonly type: 'DISPOSE';
     };
 
@@ -1257,6 +1519,19 @@ export type WorkerOutgoingMessage =
       readonly type: 'LOOK_STATE';
       readonly requestId?: number;
       readonly config: LookDevConfig;
+    }
+  | {
+      readonly type: 'BOOT_PROGRESS';
+      readonly progress: BootProgressInfo;
+    }
+  | {
+      readonly type: 'DEVICE_LOST_EVENT';
+      readonly event: DeviceLostTelemetryEvent;
+    }
+  | {
+      readonly type: 'BUG_REPORT_CAPTURE';
+      readonly requestId: number;
+      readonly capture: BugReportRuntimeCapture;
     }
   | {
       readonly type: 'DISPOSED';

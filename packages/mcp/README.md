@@ -1,6 +1,6 @@
 # @gerry-engine/mcp
 
-Model Context Protocol (MCP) server, live browser/WebGPU visual-proof harness, headless DSP audio-proof verifier, isolated simulation worker pool, and documentary Recursive Self-Improvement (RSI) engine for **Gerry Engine v0.6.2**.
+Model Context Protocol (MCP) server, live browser/WebGPU visual-proof harness, headless DSP audio-proof verifier, isolated simulation worker pool, and documentary Recursive Self-Improvement (RSI) engine for **Gerry Engine v0.6.6**.
 
 ## Core Subpaths
 

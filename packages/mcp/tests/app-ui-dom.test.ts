@@ -138,4 +138,75 @@ describe('MCP App UI Inspector DOM Lifecycle', () => {
     await runWithMockHost({ supportUpdateModelContext: false });
     await runWithMockHost({ supportUpdateModelContext: true });
   });
+
+  it('surfaces SOTA pipeline diagnostics (pcssActive, ssrActive, hiZActive, occludedInstances, aaModeResolved, taaRenderScale) when telemetry includes them', async () => {
+    const html = readFileSync(SRC_APP_HTML, 'utf8');
+    document.open();
+    document.write(html);
+    document.close();
+
+    const transport: InspectorTransport = {
+      async start() {},
+      async close() {},
+      async send(rawMsg: JSONRPCMessage) {
+        const msg = rawMsg as unknown as { id?: number; method?: string; params?: { name?: string } };
+        if (msg.id === undefined) return;
+        const respond = (result: Record<string, unknown>) => {
+          queueMicrotask(() => {
+            transport.onmessage?.({
+              jsonrpc: '2.0',
+              id: msg.id!,
+              result,
+            } as unknown as JSONRPCMessage);
+          });
+        };
+        if (msg.method === 'ui/initialize') {
+          respond({
+            protocolVersion: '2026-01-26',
+            hostInfo: { name: 'test-host', version: '1.0.0' },
+            hostCapabilities: { serverTools: {} },
+            hostContext: { theme: 'dark' },
+          });
+          return;
+        }
+        if (msg.method === 'tools/call' && msg.params?.name === 'gerry_app_poll_telemetry') {
+          respond({
+            content: [{ type: 'text', text: '{}' }],
+            structuredContent: {
+              ok: true,
+              summary: {
+                sessionId: 'live-diag',
+                mode: 'worker-sab',
+                snapshot: { hostMode: 'worker-sab', backend: 'webgpu', tick: 99 },
+                metrics: {
+                  drawCalls: 18,
+                  frameTimeMs: 4.2,
+                  pcssActive: true,
+                  ssrActive: true,
+                  hiZActive: true,
+                  occludedInstances: 142,
+                  aaModeResolved: 'taau',
+                  taaRenderScale: 0.75,
+                },
+              },
+            },
+          });
+          return;
+        }
+        respond({});
+      },
+    };
+
+    await bootInspectorApp({ transport, doc: document });
+    const renderMetricsText = document.getElementById('render-metrics')?.textContent ?? '';
+    expect(renderMetricsText).toContain('pcssActive');
+    expect(renderMetricsText).toContain('ssrActive');
+    expect(renderMetricsText).toContain('hiZActive');
+    expect(renderMetricsText).toContain('occludedInstances');
+    expect(renderMetricsText).toContain('142');
+    expect(renderMetricsText).toContain('aaModeResolved');
+    expect(renderMetricsText).toContain('taau');
+    expect(renderMetricsText).toContain('taaRenderScale');
+    expect(renderMetricsText).toContain('0.75');
+  });
 });

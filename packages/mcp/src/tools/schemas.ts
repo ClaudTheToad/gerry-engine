@@ -7,6 +7,8 @@ export const StatusInputSchema = z.object({
   includeDoctor: z.boolean().optional().describe('Include doctor checks'),
   includeWasm: z.boolean().optional().describe('Include Wasm status'),
   includeTruth: z.boolean().optional().describe('Include truth manifest'),
+  bundleDir: z.string().optional().describe('Dist dir for Mode A doctor check'),
+  maxEntryBytes: z.number().int().positive().optional().describe('Mode A eager JS byte cap'),
   timing: z.boolean().optional(),
 });
 

@@ -83,19 +83,48 @@ pub fn generate_ts() -> String {
 
     let wc_size = size_of::<WorldConfig>();
     let wc_align = align_of::<WorldConfig>();
+    let off_wc_magic = offset_of!(WorldConfig, magic);
     let off_wc_ver = offset_of!(WorldConfig, abi_version);
+    let off_wc_struct_bytes = offset_of!(WorldConfig, struct_bytes);
+    let off_wc_lhash_lo = offset_of!(WorldConfig, layout_hash_lo);
+    let off_wc_lhash_hi = offset_of!(WorldConfig, layout_hash_hi);
     let off_wc_mode = offset_of!(WorldConfig, mode);
     let off_wc_flags = offset_of!(WorldConfig, flags);
     let off_wc_body_cap = offset_of!(WorldConfig, body_capacity);
     let off_wc_light_cap = offset_of!(WorldConfig, light_capacity);
-    let off_wc_grav = offset_of!(WorldConfig, gravity);
+    let off_wc_static_boxes = offset_of!(WorldConfig, static_box_count);
     let off_wc_shapes = offset_of!(WorldConfig, dynamic_shape_count);
     let off_wc_cohorts = offset_of!(WorldConfig, cohort_count);
     let off_wc_seed = offset_of!(WorldConfig, seed);
-    let off_wc_diff = offset_of!(WorldConfig, difficulty);
+    let off_wc_fixed_hz = offset_of!(WorldConfig, fixed_tick_hz);
+    let off_wc_max_substeps = offset_of!(WorldConfig, max_substeps);
+    let off_wc_solver_iters = offset_of!(WorldConfig, solver_iterations);
+    let off_wc_heap_mib = offset_of!(WorldConfig, heap_reserve_mib);
+    let off_wc_debug_mask = offset_of!(WorldConfig, debug_draw_mask);
+    let off_wc_grav = offset_of!(WorldConfig, gravity);
+    let off_wc_cam_fov = offset_of!(WorldConfig, camera_fov_y_rad);
     let off_wc_cam_pos = offset_of!(WorldConfig, camera_pos);
-    let off_wc_anim_first = offset_of!(WorldConfig, anim_cohort_first);
+    let off_wc_cam_aspect = offset_of!(WorldConfig, camera_aspect);
     let off_wc_cam_quat = offset_of!(WorldConfig, camera_quat);
+    let off_wc_cam_near = offset_of!(WorldConfig, camera_near);
+    let off_wc_cam_far = offset_of!(WorldConfig, camera_far);
+    let off_wc_frustum_pad = offset_of!(WorldConfig, camera_frustum_pad);
+    let off_wc_bounds_half = offset_of!(WorldConfig, world_bounds_half_extent);
+    let off_wc_ai_budget = offset_of!(WorldConfig, ai_budget);
+    let off_wc_polish_vram = offset_of!(WorldConfig, polish_vram_budget_kib);
+    let off_wc_polish_frame = offset_of!(WorldConfig, polish_target_frame_us);
+    let off_wc_polish_inflight = offset_of!(WorldConfig, polish_max_in_flight);
+    let off_wc_polish_gov = offset_of!(WorldConfig, polish_governor_mode);
+    let off_wc_polish_flags = offset_of!(WorldConfig, polish_flags);
+    let off_wc_nav_cell = offset_of!(WorldConfig, nav_cell_size_q8);
+    let off_wc_nav_goals = offset_of!(WorldConfig, nav_max_goals);
+    let off_wc_nav_flags = offset_of!(WorldConfig, nav_flags);
+    let off_wc_nav_gw = offset_of!(WorldConfig, nav_grid_w);
+    let off_wc_nav_gh = offset_of!(WorldConfig, nav_grid_h);
+    let off_wc_nav_ox = offset_of!(WorldConfig, nav_origin_x);
+    let off_wc_nav_oz = offset_of!(WorldConfig, nav_origin_z);
+    let off_wc_diff = offset_of!(WorldConfig, difficulty);
+    let off_wc_anim_first = offset_of!(WorldConfig, anim_cohort_first);
     let off_wc_hash_lo = offset_of!(WorldConfig, scene_hash_lo);
     let off_wc_hash_hi = offset_of!(WorldConfig, scene_hash_hi);
     let off_wc_anim_cnt = offset_of!(WorldConfig, anim_cohort_count);
@@ -118,17 +147,25 @@ pub fn generate_ts() -> String {
     let off_ca_mesh = offset_of!(CohortArchetype, mesh_id);
     let off_ca_mat = offset_of!(CohortArchetype, material_id);
     let off_ca_flags = offset_of!(CohortArchetype, flags);
-    let off_ca_ai_word = offset_of!(CohortArchetype, _reserved);
+    let off_ca_ai_word = offset_of!(CohortArchetype, ai_word);
+    let off_ca_bound_radius = offset_of!(CohortArchetype, bound_radius);
+    let off_ca_lod_policy = offset_of!(CohortArchetype, lod_policy);
 
-    let off_wc_reserved = offset_of!(WorldConfig, _reserved);
-    let off_wc_ai_tier = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_AI_QUALITY_TIER;
-    let off_wc_ai_think = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_AI_THINK_PER_TICK;
-    let off_wc_ai_los = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_LOS_RAYS_PER_TICK;
-    let off_wc_ai_slice = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_NAV_SLICE_CELLS;
-    let off_wc_ai_astar = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_ASTAR_EXPANSIONS_PER_TICK;
-    let off_wc_ai_near = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_AVOID_MAX_NEAR;
-    let off_wc_ai_agents = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_AI_MAX_AGENTS;
-    let off_wc_ai_debug = off_wc_reserved + 4 * WORLD_CONFIG_RESERVED_AI_DEBUG_MASK;
+    let off_wc_ai_tier = off_wc_ai_budget + offset_of!(AiBudgetConfig, quality_tier);
+    let off_wc_ai_think = off_wc_ai_budget + offset_of!(AiBudgetConfig, ai_think_per_tick);
+    let off_wc_ai_los = off_wc_ai_budget + offset_of!(AiBudgetConfig, los_rays_per_tick);
+    let off_wc_ai_slice = off_wc_ai_budget + offset_of!(AiBudgetConfig, nav_slice_cells);
+    let off_wc_ai_astar = off_wc_ai_budget + offset_of!(AiBudgetConfig, astar_expansions_per_tick);
+    let off_wc_ai_near = off_wc_ai_budget + offset_of!(AiBudgetConfig, avoid_max_near);
+    let off_wc_ai_kcand = off_wc_ai_budget + offset_of!(AiBudgetConfig, avoid_k_cand);
+    let off_wc_ai_agents = off_wc_ai_budget + offset_of!(AiBudgetConfig, max_agents);
+    let off_wc_ai_noise = off_wc_ai_budget + offset_of!(AiBudgetConfig, noise_events_per_tick);
+    let off_wc_ai_tokens = off_wc_ai_budget + offset_of!(AiBudgetConfig, attack_tokens);
+    let off_wc_ai_lod_full = off_wc_ai_budget + offset_of!(AiBudgetConfig, lod_full_radius_m);
+    let off_wc_ai_lod_red = off_wc_ai_budget + offset_of!(AiBudgetConfig, lod_reduced_radius_m);
+    let off_wc_ai_lod_crowd = off_wc_ai_budget + offset_of!(AiBudgetConfig, lod_crowd_radius_m);
+    let off_wc_ai_lod_period = off_wc_ai_budget + offset_of!(AiBudgetConfig, lod_period_ticks);
+    let off_wc_ai_debug = off_wc_ai_budget + offset_of!(AiBudgetConfig, debug_mask);
 
     let wt_size = size_of::<WorldBuildTables>();
     let wt_align = align_of::<WorldBuildTables>();
@@ -149,6 +186,7 @@ export const GAME_EVENT_MAGIC = 0x{GAME_EVENT_MAGIC:08x} as const;
 export const GAME_UI_STATE_MAGIC = 0x{GAME_UI_STATE_MAGIC:08x} as const;
 export const GAME_CMD_CAPACITY = {GAME_CMD_CAPACITY} as const;
 export const GAME_EVENT_CAPACITY = {GAME_EVENT_CAPACITY} as const;
+export const WORLD_CONFIG_MAGIC = 0x{WORLD_CONFIG_MAGIC:08x} as const;
 export const GAME_MAX_DYNAMIC_SHAPES = {GAME_MAX_DYNAMIC_SHAPES} as const;
 export const GAME_MAX_COHORTS = {GAME_MAX_COHORTS} as const;
 export const GAME_UI_SLOTS = {GAME_UI_SLOTS} as const;
@@ -169,6 +207,10 @@ export const WORLD_FLAG_BUILTIN_HORDE = 0x{WORLD_FLAG_BUILTIN_HORDE:08x} as cons
 export const WORLD_FLAG_NAV_ENABLED = 0x{WORLD_FLAG_NAV_ENABLED:08x} as const;
 export const WORLD_FLAG_AI_ENABLED = 0x{WORLD_FLAG_AI_ENABLED:08x} as const;
 export const WORLD_FLAG_HIERARCHY_ENABLED = 0x{WORLD_FLAG_HIERARCHY_ENABLED:08x} as const;
+export const WORLD_FLAG_POLISH_ENABLED = 0x{WORLD_FLAG_POLISH_ENABLED:08x} as const;
+export const WORLD_FLAG_DEBUG_DRAW_ENABLED = 0x{WORLD_FLAG_DEBUG_DRAW_ENABLED:08x} as const;
+export const WORLD_FLAG_STRICT_ABI_HASH = 0x{WORLD_FLAG_STRICT_ABI_HASH:08x} as const;
+export const WORLD_FLAG_DETERMINISTIC = 0x{WORLD_FLAG_DETERMINISTIC:08x} as const;
 
 export const SPAWN_FLAG_RENDERABLE = 0x{SPAWN_FLAG_RENDERABLE:04x} as const;
 export const SPAWN_FLAG_COLLISION_EVENTS = 0x{SPAWN_FLAG_COLLISION_EVENTS:04x} as const;
@@ -274,6 +316,8 @@ export const GAME_OP_RANGE_AI_MIN = {GAME_OP_RANGE_AI_MIN} as const;
 export const GAME_OP_RANGE_AI_MAX = {GAME_OP_RANGE_AI_MAX} as const;
 export const GAME_OP_RANGE_SCENE_MIN = {GAME_OP_RANGE_SCENE_MIN} as const;
 export const GAME_OP_RANGE_SCENE_MAX = {GAME_OP_RANGE_SCENE_MAX} as const;
+export const GAME_OP_RANGE_POLISH_MIN = {GAME_OP_RANGE_POLISH_MIN} as const;
+export const GAME_OP_RANGE_POLISH_MAX = {GAME_OP_RANGE_POLISH_MAX} as const;
 
 export const GameOpcode = {{
   Nop: {GAME_OP_NOP},
@@ -325,6 +369,10 @@ export const GameOpcode = {{
   AiTuneAgent: {GAME_OP_AI_TUNE_AGENT},
   AiInfluenceStamp: {GAME_OP_AI_INFLUENCE_STAMP},
   SceneGroupSet: {GAME_OP_SCENE_GROUP_SET},
+  PolishSetBucketLodSpec: {GAME_OP_POLISH_SET_BUCKET_LOD_SPEC},
+  PolishSetGovernorCfg: {GAME_OP_POLISH_SET_GOVERNOR_CFG},
+  PolishSetCullPolicy: {GAME_OP_POLISH_SET_CULL_POLICY},
+  PolishLockCull: {GAME_OP_POLISH_LOCK_CULL},
 }} as const;
 
 export const GAME_EVENT_RANGE_API_MIN = {GAME_EVENT_RANGE_API_MIN} as const;
@@ -452,26 +500,55 @@ export const GAME_EVENT_BUFFER_BYTE_OFFSETS = {{
 export const WORLD_CONFIG_BYTES = {wc_size} as const;
 export const WORLD_CONFIG_ALIGN = {wc_align} as const;
 export const WORLD_CONFIG_BYTE_OFFSETS = {{
+  magic: {off_wc_magic},
   abiVersion: {off_wc_ver},
+  structBytes: {off_wc_struct_bytes},
+  layoutHashLo: {off_wc_lhash_lo},
+  layoutHashHi: {off_wc_lhash_hi},
   mode: {off_wc_mode},
   flags: {off_wc_flags},
   bodyCapacity: {off_wc_body_cap},
   lightCapacity: {off_wc_light_cap},
-  gravity: {off_wc_grav},
+  staticBoxCount: {off_wc_static_boxes},
   dynamicShapeCount: {off_wc_shapes},
   cohortCount: {off_wc_cohorts},
   seed: {off_wc_seed},
-  difficulty: {off_wc_diff},
+  fixedTickHz: {off_wc_fixed_hz},
+  maxSubsteps: {off_wc_max_substeps},
+  solverIterations: {off_wc_solver_iters},
+  heapReserveMib: {off_wc_heap_mib},
+  debugDrawMask: {off_wc_debug_mask},
+  gravity: {off_wc_grav},
+  cameraFovYRad: {off_wc_cam_fov},
   cameraPos: {off_wc_cam_pos},
-  animCohortFirst: {off_wc_anim_first},
+  cameraAspect: {off_wc_cam_aspect},
   cameraQuat: {off_wc_cam_quat},
-  sceneHashLo: {off_wc_hash_lo},
-  sceneHashHi: {off_wc_hash_hi},
+  cameraNear: {off_wc_cam_near},
+  cameraFar: {off_wc_cam_far},
+  cameraFrustumPad: {off_wc_frustum_pad},
+  worldBoundsHalfExtent: {off_wc_bounds_half},
+  aiBudget: {off_wc_ai_budget},
+  polishVramBudgetKib: {off_wc_polish_vram},
+  polishTargetFrameUs: {off_wc_polish_frame},
+  polishMaxInFlight: {off_wc_polish_inflight},
+  polishGovernorMode: {off_wc_polish_gov},
+  polishFlags: {off_wc_polish_flags},
+  navCellSizeQ8: {off_wc_nav_cell},
+  navMaxGoals: {off_wc_nav_goals},
+  navFlags: {off_wc_nav_flags},
+  navGridW: {off_wc_nav_gw},
+  navGridH: {off_wc_nav_gh},
+  navOriginX: {off_wc_nav_ox},
+  navOriginZ: {off_wc_nav_oz},
+  difficulty: {off_wc_diff},
+  animCohortFirst: {off_wc_anim_first},
   animCohortCount: {off_wc_anim_cnt},
   animChunkBase: {off_wc_anim_base},
+  sceneHashLo: {off_wc_hash_lo},
+  sceneHashHi: {off_wc_hash_hi},
 }} as const;
 
-/** `WorldConfig._reserved` deterministic AI/nav work-unit budget override words (`0` = preset). */
+/** Embedded `WorldConfig.ai_budget` deterministic AI/nav work-unit budget override offsets (`0` = preset). */
 export const WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS = {{
   qualityTier: {off_wc_ai_tier},
   aiThinkPerTick: {off_wc_ai_think},
@@ -479,7 +556,14 @@ export const WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS = {{
   navSliceCells: {off_wc_ai_slice},
   astarExpansionsPerTick: {off_wc_ai_astar},
   avoidMaxNear: {off_wc_ai_near},
+  avoidKCand: {off_wc_ai_kcand},
   aiMaxAgents: {off_wc_ai_agents},
+  noiseEventsPerTick: {off_wc_ai_noise},
+  attackTokens: {off_wc_ai_tokens},
+  lodFullRadiusM: {off_wc_ai_lod_full},
+  lodReducedRadiusM: {off_wc_ai_lod_red},
+  lodCrowdRadiusM: {off_wc_ai_lod_crowd},
+  lodPeriodTicks: {off_wc_ai_lod_period},
   aiDebugMask: {off_wc_ai_debug},
 }} as const;
 
@@ -503,6 +587,9 @@ export const COHORT_ARCHETYPE_BYTE_OFFSETS = {{
   meshId: {off_ca_mesh},
   materialId: {off_ca_mat},
   flags: {off_ca_flags},
+  aiWord: {off_ca_ai_word},
+  boundRadius: {off_ca_bound_radius},
+  lodPolicy: {off_ca_lod_policy},
 }} as const;
 
 export const WORLD_BUILD_TABLES_BYTES = {wt_size} as const;

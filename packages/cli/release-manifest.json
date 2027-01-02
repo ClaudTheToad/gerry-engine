@@ -1,48 +1,48 @@
 {
   "schemaVersion": 1,
-  "engine": "0.6.2",
-  "tag": "v0.6.2",
+  "engine": "0.6.6",
+  "tag": "v0.6.6",
   "repo": "ClaudTheToad/gerry-engine",
   "signerWorkflow": "ClaudTheToad/gerry-engine/.github/workflows/release.yml",
-  "abiVersion": "0x00030000",
-  "dspAbiVersion": "0x00030000",
+  "abiVersion": "0x00040000",
+  "dspAbiVersion": "0x00040000",
   "attestationBundle": "attestation.sigstore.json",
   "files": [
     {
       "role": "sim-simd128",
       "name": "gerry_sim_simd128.wasm",
-      "sha256": "1d5a23a1421f595848ad8e658578e5562a7f8ed324ec94319e8b13f828b0e303",
-      "bytes": 2296669
+      "sha256": "85c9ed042575304761cf4af9361e4c2c0e7d2c1d831a22ec1a957bad2e20500c",
+      "bytes": 2327803
     },
     {
       "role": "sim-relaxed",
       "name": "gerry_sim_relaxed.wasm",
-      "sha256": "eab539cbc30cb7e688fe4bb49dc86a6d4aa441bd027d850a87a5014f9f5c3788",
-      "bytes": 2360935
+      "sha256": "563aef93d52f7578ace15b122cf96e7df16aa8d9f34e18a549694732786a563c",
+      "bytes": 2392263
     },
     {
       "role": "sim-2d-simd128",
       "name": "gerry_sim_2d_simd128.wasm",
-      "sha256": "6b13bd3d5125b1217419b77510f8cc8a57d2c8d8a6977b4465181a847c7de351",
-      "bytes": 1729982
+      "sha256": "b9727872e2f35c8e923bedc172aeb6facd6a936af757aeaa6ac3f1d50d5019d7",
+      "bytes": 1761755
     },
     {
       "role": "sim-2d-relaxed",
       "name": "gerry_sim_2d_relaxed.wasm",
-      "sha256": "d786771c4993c06d8c57033639d4251e4431d902aeda69a244802ec66403e599",
-      "bytes": 1772332
+      "sha256": "0a55822e9679bb88c646c7632fa776682c862c98160e3c079a78a7781db9defb",
+      "bytes": 1804242
     },
     {
       "role": "audio-dsp",
       "name": "gerry_audio_dsp.wasm",
-      "sha256": "9de069c4003cf361e5ff2d5fd1626b157d12e2152283aae263e3893cc60fd69b",
-      "bytes": 90210
+      "sha256": "ed37f82d3e1edcbfa1ad4a894ab966d0f4ad2593d7a190d775691fe96395fcf9",
+      "bytes": 96772
     },
     {
       "role": "audio-dsp-lite",
       "name": "gerry_audio_dsp.lite.wasm",
-      "sha256": "4aa67930f583739cdda7b7f17df99306c231ad9fe004a9f25fb59ff4d802d7b8",
-      "bytes": 70425,
+      "sha256": "1fc3de24a388dfa8a1cce0aec75a05be765803862be22261eb0e1a2a6a234760",
+      "bytes": 76987,
       "optional": true
     }
   ]

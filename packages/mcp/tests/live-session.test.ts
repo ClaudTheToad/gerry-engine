@@ -74,15 +74,32 @@ describe('LiveSessionManager & Chromium Profiles', () => {
     expect(hwWin).toContain('--use-angle=d3d11');
     expect(hwWin).not.toContain('--no-sandbox');
 
-    const hwLinux = buildChromiumLaunchArgs('hardware', 'linux');
-    expect(hwLinux).toContain('--use-angle=vulkan');
-    expect(hwLinux).toContain('--enable-features=Vulkan');
-    expect(hwLinux).toContain('--no-sandbox');
+    const hwLinuxDesktop = buildChromiumLaunchArgs('hardware', 'linux', {
+      env: {},
+      inContainer: false,
+    });
+    expect(hwLinuxDesktop).toContain('--use-angle=vulkan');
+    expect(hwLinuxDesktop).toContain('--enable-features=Vulkan');
+    expect(hwLinuxDesktop).not.toContain('--no-sandbox');
 
-    const swWin = buildChromiumLaunchArgs('software', 'win32');
+    const hwLinuxCi = buildChromiumLaunchArgs('hardware', 'linux', {
+      env: { CI: 'true' },
+      existsFn: () => false,
+    });
+    expect(hwLinuxCi).toContain('--use-angle=vulkan');
+    expect(hwLinuxCi).toContain('--no-sandbox');
+
+    const swMacContainer = buildChromiumLaunchArgs('software', 'darwin', {
+      env: {},
+      existsFn: (p) => p === '/.dockerenv',
+    });
+    expect(swMacContainer).toContain('--no-sandbox');
+
+    const swWin = buildChromiumLaunchArgs('software', 'win32', { inContainer: true });
     expect(swWin).toContain('--use-gl=angle');
     expect(swWin).toContain('--use-angle=swiftshader');
     expect(swWin).toContain('--enable-unsafe-swiftshader');
+    expect(swWin).not.toContain('--no-sandbox');
   });
 
   it('verifies COOP/COEP, worker-sab, audioHost, and respawns cleanly on 3D<->2D or deviceLost', async () => {

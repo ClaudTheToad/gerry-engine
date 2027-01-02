@@ -302,6 +302,39 @@
       },
       "type": "object"
     },
+    "LookGiPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "backfaceLighting": {
+          "type": "number"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "maxLuminance": {
+          "type": "number"
+        },
+        "radius": {
+          "type": "number"
+        },
+        "slices": {
+          "type": "number"
+        },
+        "steps": {
+          "type": "number"
+        },
+        "temporalAlpha": {
+          "type": "number"
+        },
+        "thickness": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
     "LookGodraysPatch": {
       "additionalProperties": false,
       "properties": {
@@ -503,6 +536,8 @@
         "aaMode": {
           "enum": [
             "none",
+            "taa",
+            "taau",
             "smaa",
             "fxaa"
           ]
@@ -515,6 +550,9 @@
         },
         "exposure": {
           "type": "number"
+        },
+        "gi": {
+          "$ref": "#/$defs/LookGiPatch"
         },
         "godrays": {
           "$ref": "#/$defs/LookGodraysPatch"
@@ -533,6 +571,12 @@
         },
         "ssao": {
           "$ref": "#/$defs/LookSsaoPatch"
+        },
+        "ssr": {
+          "$ref": "#/$defs/LookSsrPatch"
+        },
+        "taa": {
+          "$ref": "#/$defs/LookTaaPatch"
         },
         "toneMapping": {
           "enum": [
@@ -554,6 +598,9 @@
           "type": "boolean"
         },
         "intensity": {
+          "type": "number"
+        },
+        "ssilvbBalance": {
           "type": "number"
         }
       },
@@ -613,6 +660,30 @@
       },
       "type": "object"
     },
+    "LookSsrPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "maxDistance": {
+          "type": "number"
+        },
+        "maxRoughness": {
+          "type": "number"
+        },
+        "maxSteps": {
+          "type": "number"
+        },
+        "thickness": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
     "LookSunPatch": {
       "additionalProperties": false,
       "properties": {
@@ -649,7 +720,31 @@
         "shadowBias": {
           "type": "number"
         },
+        "shadowLightSize": {
+          "type": "number"
+        },
         "shadowNormalBias": {
+          "type": "number"
+        },
+        "shadowPcss": {
+          "type": "boolean"
+        },
+        "shadowPcssMaxTexels": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "LookTaaPatch": {
+      "additionalProperties": false,
+      "properties": {
+        "historyWeight": {
+          "type": "number"
+        },
+        "mipBias": {
+          "type": "number"
+        },
+        "renderScale": {
           "type": "number"
         }
       },
@@ -1862,6 +1957,9 @@
         "microDetailStrength": {
           "type": "number"
         },
+        "preloadAllLods": {
+          "type": "boolean"
+        },
         "receiveShadow": {
           "type": "boolean"
         },
@@ -2791,6 +2889,10 @@
         3
       ]
     },
+    "emitters": {
+      "items": {},
+      "type": "array"
+    },
     "entities": {
       "items": {
         "$ref": "#/$defs/SceneEntitySpec"
@@ -3263,6 +3365,9 @@
       },
       "type": "object"
     },
+    "preloadAllLods": {
+      "type": "boolean"
+    },
     "schema": {
       "const": "gerry.scene/1"
     },
@@ -3271,6 +3376,18 @@
         "$ref": "#/$defs/SceneStaticChunkSpec"
       },
       "type": "array"
+    },
+    "vfx": {
+      "anyOf": [
+        {
+          "items": {},
+          "type": "array"
+        },
+        {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      ]
     }
   },
   "required": [

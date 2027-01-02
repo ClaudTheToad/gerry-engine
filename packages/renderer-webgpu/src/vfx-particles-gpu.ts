@@ -46,10 +46,19 @@ import {
   syncVfxSoftCameraUniforms,
 } from './vfx-atlas.js';
 import {
+  TAA_REACTIVE_MRT_NAME,
+  VFX_REACTIVE_MASK_SCALE,
+  applyVfxReactiveMaskToMaterial,
+  createReactiveBlendMode,
+  createVfxReactiveMaskNode,
+  createVfxReactiveMrtNode,
+} from './tsl-taa.js';
+import {
   VFX_MAX_SOFTNESS,
   emitVfxBurstParticles,
   resolveVfxBurstDefaults,
   type VfxBurstOptions,
+  type VfxResolvedBurstParams,
   type VfxSpawnWriteTarget,
 } from './vfx-types.js';
 
@@ -67,6 +76,8 @@ export interface VfxParticlesGpuOptions {
   readonly atlasTexture?: THREE.DataTexture | null;
   readonly dummyDepthTexture?: THREE.DataTexture | null;
   readonly softDepthNode?: Node | null;
+  /** Emits `clamp(alpha * 0.85, 0.0, 1.0)` into the `'reactive'` MRT attachment when active (default `true`). */
+  readonly reactiveMaskEnabled?: boolean;
 }
 
 export interface VfxGpuDebugComputeNodes {
@@ -158,6 +169,7 @@ export class VfxParticlesGpu implements VfxSpawnWriteTarget {
   private uHasSoftDepth: UniformNode<number> | null = null;
 
   private softDepthNode: Node | null = null;
+  private reactiveMaskEnabled: boolean;
   private softCameraRef: THREE.Camera = new THREE.PerspectiveCamera(60, 1, 0.1, 1000);
   private softCameraIsOrtho = false;
 
@@ -188,6 +200,7 @@ export class VfxParticlesGpu implements VfxSpawnWriteTarget {
     this.externalAtlasTexture = options?.atlasTexture ?? null;
     this.externalDummyDepthTexture = options?.dummyDepthTexture ?? null;
     this.softDepthNode = options?.softDepthNode ?? null;
+    this.reactiveMaskEnabled = options?.reactiveMaskEnabled ?? true;
     this.group.name = 'VfxParticlesGpuGroup';
   }
 
@@ -205,6 +218,38 @@ export class VfxParticlesGpu implements VfxSpawnWriteTarget {
 
   public get wantsSoftDepth(): boolean {
     return this.activeSoftCount > 0 || this.pendingSoftCount > 0;
+  }
+
+  public get reactiveEnabled(): boolean {
+    return this.reactiveMaskEnabled;
+  }
+
+  public getReactiveNodes(): {
+    readonly alpha: Node<'float'> | null;
+    readonly additive: Node<'float'> | null;
+  } {
+    return {
+      alpha:
+        (this.alphaMaterial?.userData.reactiveNode as Node<'float'> | undefined) ?? null,
+      additive:
+        (this.addMaterial?.userData.reactiveNode as Node<'float'> | undefined) ?? null,
+    };
+  }
+
+  /**
+   * Enables or disables writing `clamp(alpha * 0.85, 0.0, 1.0)` into the `'reactive'` MRT attachment
+   * (`CustomBlending` + `MaxEquation`). Safe when `scenePass` MRT omits `'reactive'` or on WebGL 2.
+   */
+  public setReactiveMaskEnabled(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.reactiveMaskEnabled === next) return;
+    this.reactiveMaskEnabled = next;
+    if (!this.isInitialized) return;
+    for (const mat of [this.alphaMaterial, this.addMaterial]) {
+      if (!mat || !mat.opacityNode) continue;
+      applyVfxReactiveMaskToMaterial(mat, mat.opacityNode as Node<'float'>, next);
+      mat.needsUpdate = true;
+    }
   }
 
   public get computeDispatches(): number {
@@ -609,6 +654,11 @@ export class VfxParticlesGpu implements VfxSpawnWriteTarget {
       mat.userData.vfxBaseAlpha as Node<'float'>,
       mat.userData.vfxSoftness as Node<'float'>,
     ) as unknown as Node;
+    applyVfxReactiveMaskToMaterial(
+      mat,
+      mat.opacityNode as Node<'float'>,
+      this.reactiveMaskEnabled,
+    );
 
     return mat;
   }
@@ -636,17 +686,52 @@ export class VfxParticlesGpu implements VfxSpawnWriteTarget {
       const softness = mat.userData.vfxSoftness as Node<'float'> | undefined;
       if (!baseAlpha || !softness) continue;
       mat.opacityNode = this.buildSoftDepthOpacityNode(baseAlpha, softness) as unknown as Node;
+      applyVfxReactiveMaskToMaterial(
+        mat,
+        mat.opacityNode as Node<'float'>,
+        this.reactiveMaskEnabled,
+      );
       mat.needsUpdate = true;
     }
   }
 
-  public queueBurst(opts?: VfxBurstOptions, seedOffset = 0): number {
+  public queueBurst(opts?: VfxBurstOptions, seedOffset = 0, countScale = 1): number {
     if (this.disposed) return 0;
     const resolved = resolveVfxBurstDefaults(opts);
     if (resolved.count <= 0) return 0;
+    return this.queueResolvedBurst(resolved, seedOffset, countScale);
+  }
+
+  /** Queues a pre-resolved burst with optional `countScale` or explicit `countOverride` (zero-GC). */
+  public queueResolvedBurst(
+    resolved: VfxResolvedBurstParams,
+    seedOffset = 0,
+    countScale = 1,
+    countOverride?: number,
+  ): number {
+    if (this.disposed) return 0;
+    const rawCount =
+      countOverride !== undefined ? Math.max(0, Math.floor(countOverride)) : resolved.count;
+    if (rawCount <= 0) return 0;
+    const safeScale =
+      typeof countScale === 'number' && Number.isFinite(countScale)
+        ? Math.max(0, Math.min(1, countScale))
+        : 1;
+    const scaledCount =
+      safeScale >= 0.9999 ? rawCount : Math.max(1, Math.round(rawCount * safeScale));
     this.ensureInitialized(this.attachedScene);
     const before = this.pendingSpawnCount;
-    emitVfxBurstParticles(resolved, this, seedOffset);
+    if (scaledCount === resolved.count) {
+      emitVfxBurstParticles(resolved, this, seedOffset);
+    } else {
+      const prevCount = resolved.count;
+      (resolved as { count: number }).count = scaledCount;
+      try {
+        emitVfxBurstParticles(resolved, this, seedOffset);
+      } finally {
+        (resolved as { count: number }).count = prevCount;
+      }
+    }
     return this.pendingSpawnCount - before;
   }
 
@@ -984,3 +1069,12 @@ export class VfxParticlesGpu implements VfxSpawnWriteTarget {
     this.disposed = true;
   }
 }
+
+export {
+  TAA_REACTIVE_MRT_NAME,
+  VFX_REACTIVE_MASK_SCALE,
+  applyVfxReactiveMaskToMaterial,
+  createReactiveBlendMode,
+  createVfxReactiveMaskNode,
+  createVfxReactiveMrtNode,
+};

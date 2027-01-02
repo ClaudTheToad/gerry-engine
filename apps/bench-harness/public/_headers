@@ -1,12 +1,26 @@
 # Cross-Origin Isolation & Strict CSP headers for Cloudflare Pages / Netlify static hosting
 # Enables Mode A (Dedicated Worker + OffscreenCanvas + SharedArrayBuffer)
 # Follows Cloudflare Pages `_headers` syntax (single trailing `*` splat or named `:placeholder`).
+# NOTE: Document Content-Security-Policy is scoped to HTML entry routes instead of
+# `/*` (avoiding Cloudflare-only bang CSP overrides) so the
+# Basis KTX2 worker rule applies cleanly across both Cloudflare Pages and Netlify.
 /*
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp
   Cross-Origin-Resource-Policy: same-origin
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
+
+/
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'
+
+/index.html
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'
+
+/:subpath/
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'
+
+/:subpath/index.html
   Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'
 
 /assets/*
@@ -22,14 +36,33 @@
 /assets/basis-transcoder.worker*
   Cache-Control: public, max-age=31536000, immutable
   Cross-Origin-Resource-Policy: same-origin
-  ! Content-Security-Policy
   Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'
 
 /:subpath/assets/basis-transcoder.worker*
   Cache-Control: public, max-age=31536000, immutable
   Cross-Origin-Resource-Policy: same-origin
-  ! Content-Security-Policy
   Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'
+
+# Cooked binary scene bundles (.gscnb) must be served with binary MIME + CORP.
+/scenes/*
+  Content-Type: application/octet-stream
+  Cross-Origin-Resource-Policy: same-origin
+
+/:subpath/scenes/*
+  Content-Type: application/octet-stream
+  Cross-Origin-Resource-Policy: same-origin
+
+/*.gscnb
+  Content-Type: application/octet-stream
+  Cross-Origin-Resource-Policy: same-origin
+
+/assets/*.gscnb
+  Content-Type: application/octet-stream
+  Cross-Origin-Resource-Policy: same-origin
+
+/:subpath/assets/*.gscnb
+  Content-Type: application/octet-stream
+  Cross-Origin-Resource-Policy: same-origin
 
 /wasm/*
   Content-Type: application/wasm

@@ -30,11 +30,11 @@ export interface CookSceneBundleResult extends SceneBundleSummary {
 
 export function collectSceneBundleInputs(
   scenePath: string,
-  options?: { rootDir?: string },
+  options?: { rootDir?: string; maxTotalBytes?: number; maxEntryCount?: number },
 ): CollectedSceneBundleInputs;
 
 export function cookSceneBundleFile(
   scenePath: string,
   outPath: string,
-  options?: { rootDir?: string; checkOnly?: boolean },
+  options?: { rootDir?: string; checkOnly?: boolean; maxTotalBytes?: number; maxEntryCount?: number },
 ): CookSceneBundleResult;

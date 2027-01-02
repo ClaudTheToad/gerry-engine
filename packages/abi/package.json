@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/abi",
-  "version": "0.6.2",
+  "version": "0.6.6",
   "description": "Gerry Engine auto-generated zero-drift binary ABI definitions shared between Rust Wasm crates and TypeScript runtime packages.",
   "license": "MIT",
   "repository": {

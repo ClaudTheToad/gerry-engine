@@ -2,7 +2,7 @@
 //! Shadow Steal-Fade Lanes) (`voices.rs`).
 //!
 //! Processes 8 sub-quanta of 16 samples per 128-sample Web Audio quantum (`8_000..=192_000 Hz`),
-//! executing mono-first 4-point Catmull-Rom cubic `pitch_q8_8` resampling (with Hann-weighted
+//! executing mono-first 4-point Catmull-Rom cubic `pitch_q4_12` resampling (with Hann-weighted
 //! multi-tap source-domain pre-decimation up to 24 taps when `step_ratio > 1.05` for both 3D & 2D
 //! voices), $O(1)$ 2-slot block-cached IMA-ADPCM decoding, dirty-gated 4-wide Cytomic SVF occlusion
 //! filtering, zero-subnormal smoother flushing, unified 4-point cubic Lagrange FIR Woodworth ITD +
@@ -15,29 +15,34 @@ use crate::assets::{
     fetch_asset_frame_mono_cached, fetch_asset_frame_stereo_cached, AssetEntry, AssetRegistry,
     ImaAdpcmBlockCache, SampleSlab, DSP_SLAB_CAPACITY_BYTES, MAX_AUDIO_ASSETS,
 };
-use crate::math::{clamp_f32, fast_exp};
+use crate::math::{clamp_f32, fast_exp, fast_sqrt};
 use crate::reverb_limiter::{
     HouseholderFdnReverb8, LookaheadBrickwallLimiter, PriorityBusMixer5, NUM_MIX_BUSES,
 };
 use crate::simd::{sanitize_scalar, F32x4};
 use crate::spatial::{
-    compute_3d_spatial_targets_with_distance, DistanceParams, HrtfBiquadVoiceState, HrtfEarTarget,
-    ListenerState, MagLsHrtfBank, MAX_ITD_DELAY_SAMPLES,
+    compute_3d_spatial_targets_with_distance, compute_cone_gain, compute_doppler_pitch,
+    DistanceParams, HrtfBiquadVoiceState, HrtfEarTarget, ListenerState, MagLsHrtfBank,
+    MAX_ITD_DELAY_SAMPLES,
 };
 use crate::svf::{SvfLowPassBatch4, DEFAULT_LOG2_CUTOFF_HZ};
 use crate::AUDIO_QUANTUM_FRAMES;
 use gerry_abi::{
-    is_flag_looping, is_flag_spatial_3d, unpack_bus_id, unpack_priority_tier,
-    AudioAssetCommitPayload, AudioCommandPacket, AudioParamPayload, AudioTelemetryLine,
-    AUDIO_FMT_PCM_F32, AUDIO_OP_COMMIT_ASSET, AUDIO_OP_NOP, AUDIO_OP_PLAY_VOICE,
-    AUDIO_OP_SET_BUS_GAIN, AUDIO_OP_SET_LISTENER_POS, AUDIO_OP_SET_LISTENER_ROT,
-    AUDIO_OP_SET_PARAM, AUDIO_OP_STOP_VOICE, AUDIO_OP_UPDATE_VOICE_SPATIAL,
-    AUDIO_PARAM_BUS_LPF_AMBIENCE, AUDIO_PARAM_BUS_LPF_HZ_BASE, AUDIO_PARAM_DIST_MAX_M,
-    AUDIO_PARAM_DIST_MODEL, AUDIO_PARAM_DIST_REF_M, AUDIO_PARAM_DIST_ROLLOFF,
-    AUDIO_PARAM_DUCK_ATTACK_MS, AUDIO_PARAM_DUCK_CARVE_DB, AUDIO_PARAM_DUCK_DEPTH_DB,
-    AUDIO_PARAM_DUCK_RELEASE_MS, AUDIO_PARAM_REVERB_DAMPING, AUDIO_PARAM_REVERB_PRE_DELAY_MS,
-    AUDIO_PARAM_REVERB_RETURN_GAIN, AUDIO_PARAM_REVERB_RT60_DC, AUDIO_PARAM_REVERB_RT60_HF,
-    AUDIO_VOICE_ENDED_RING_CAPACITY, AUDIO_VOICE_ENDED_RING_MASK,
+    is_flag_looping, is_flag_spatial_3d, unpack_bus_id, unpack_gain_q2_14, unpack_pitch_q4_12,
+    unpack_priority_tier, AudioAssetCommitPayload, AudioCommandPacket, AudioParamPayload,
+    AudioTelemetryLine, AudioVoiceExtPayload, AUDIO_FMT_PCM_F32, AUDIO_OP_COMMIT_ASSET,
+    AUDIO_OP_NOP, AUDIO_OP_PLAY_VOICE, AUDIO_OP_SET_BUS_GAIN, AUDIO_OP_SET_LISTENER_POS,
+    AUDIO_OP_SET_LISTENER_ROT, AUDIO_OP_SET_PARAM, AUDIO_OP_SET_VOICE_EXT, AUDIO_OP_STOP_VOICE,
+    AUDIO_OP_UPDATE_VOICE_SPATIAL, AUDIO_PARAM_BUS_LPF_AMBIENCE, AUDIO_PARAM_BUS_LPF_HZ_BASE,
+    AUDIO_PARAM_DIST_MAX_M, AUDIO_PARAM_DIST_MODEL, AUDIO_PARAM_DIST_REF_M,
+    AUDIO_PARAM_DIST_ROLLOFF, AUDIO_PARAM_DUCK_ATTACK_MS, AUDIO_PARAM_DUCK_CARVE_DB,
+    AUDIO_PARAM_DUCK_DEPTH_DB, AUDIO_PARAM_DUCK_RELEASE_MS, AUDIO_PARAM_REVERB_DAMPING,
+    AUDIO_PARAM_REVERB_PRE_DELAY_MS, AUDIO_PARAM_REVERB_RETURN_GAIN, AUDIO_PARAM_REVERB_RT60_DC,
+    AUDIO_PARAM_REVERB_RT60_HF, AUDIO_REVERB_PRESET_LARGE_CATHEDRAL,
+    AUDIO_REVERB_PRESET_MEDIUM_HALL, AUDIO_REVERB_PRESET_OUTDOOR_SLAP,
+    AUDIO_REVERB_PRESET_SMALL_ROOM, AUDIO_VOICE_ENDED_RING_CAPACITY, AUDIO_VOICE_ENDED_RING_MASK,
+    AUDIO_VOICE_EXT_FLAG_CONE, AUDIO_VOICE_EXT_FLAG_DOPPLER, AUDIO_VOICE_EXT_FLAG_LISTENER_VEL,
+    AUDIO_VOICE_EXT_FLAG_REVERB_PRESET, AUDIO_VOICE_EXT_FLAG_START_OFFSET,
 };
 
 pub const PRIMARY_BATCHES: usize = 16; // 16 * 4 = 64 active voices
@@ -97,11 +102,19 @@ pub struct VoiceBatch4 {
     pub frame_int: [u32; 4],
     pub frame_frac: [f32; 4],
     pub step_ratio: [f32; 4],
+    pub base_pitch: [f32; 4],
 
     // Spatial raw state (preserved across Listener moves so moving camera updates all 3D voices)
     pub pos_x: [f32; 4],
     pub pos_y: [f32; 4],
     pub pos_z: [f32; 4],
+    pub vel_xyz: [[f32; 3]; 4],
+    pub has_doppler: [bool; 4],
+    pub cone_enabled: [bool; 4],
+    pub cone_dir: [[f32; 3]; 4],
+    pub cone_inner_cos: [f32; 4],
+    pub cone_outer_cos: [f32; 4],
+    pub cone_outer_gain: [f32; 4],
     pub base_gain: [f32; 4],
     pub obstruction: [f32; 4],
     pub occlusion: [f32; 4],
@@ -164,9 +177,17 @@ impl VoiceBatch4 {
             frame_int: [0; 4],
             frame_frac: [0.0; 4],
             step_ratio: [0.0; 4],
+            base_pitch: [0.0; 4],
             pos_x: [0.0; 4],
             pos_y: [0.0; 4],
             pos_z: [0.0; 4],
+            vel_xyz: [[0.0; 3]; 4],
+            has_doppler: [false; 4],
+            cone_enabled: [false; 4],
+            cone_dir: [[0.0; 3]; 4],
+            cone_inner_cos: [0.0; 4],
+            cone_outer_cos: [0.0; 4],
+            cone_outer_gain: [0.0; 4],
             base_gain: [0.0; 4],
             obstruction: [0.0; 4],
             occlusion: [0.0; 4],
@@ -217,9 +238,17 @@ impl VoiceBatch4 {
         self.frame_int.fill(0);
         self.frame_frac.fill(0.0);
         self.step_ratio.fill(0.0);
+        self.base_pitch.fill(0.0);
         self.pos_x.fill(0.0);
         self.pos_y.fill(0.0);
         self.pos_z.fill(0.0);
+        self.vel_xyz.fill([0.0; 3]);
+        self.has_doppler.fill(false);
+        self.cone_enabled.fill(false);
+        self.cone_dir.fill([0.0, 0.0, -1.0]);
+        self.cone_inner_cos.fill(1.0);
+        self.cone_outer_cos.fill(-1.0);
+        self.cone_outer_gain.fill(1.0);
         self.base_gain.fill(0.0);
         self.obstruction.fill(0.0);
         self.occlusion.fill(0.0);
@@ -286,6 +315,9 @@ pub struct DspEngine {
     pub stream_refill_mask: u32,
     pub voice_ended_seq: u32,
     pub last_ended_voice_id: u32,
+    pub stolen_voices_count: u32,
+    pub overrun_count: u32,
+    pub dsp_dropped_packets: u32,
     synced_voice_ended_seq: u32,
     voice_ended_ring_staging: [u16; AUDIO_VOICE_ENDED_RING_CAPACITY],
 
@@ -334,6 +366,9 @@ impl DspEngine {
             stream_refill_mask: 0,
             voice_ended_seq: 0,
             last_ended_voice_id: 0,
+            stolen_voices_count: 0,
+            overrun_count: 0,
+            dsp_dropped_packets: 0,
             synced_voice_ended_seq: 0,
             voice_ended_ring_staging: [0; AUDIO_VOICE_ENDED_RING_CAPACITY],
             voice_id_to_slot: [UNMAPPED_SLOT; 65_536],
@@ -408,6 +443,9 @@ impl DspEngine {
         self.stream_refill_mask = 0;
         self.voice_ended_seq = 0;
         self.last_ended_voice_id = 0;
+        self.stolen_voices_count = 0;
+        self.overrun_count = 0;
+        self.dsp_dropped_packets = 0;
         self.synced_voice_ended_seq = 0;
         self.voice_ended_ring_staging.fill(0);
         self.voice_id_to_slot.fill(UNMAPPED_SLOT);
@@ -519,6 +557,16 @@ impl DspEngine {
         self.underrun_count = self.underrun_count.saturating_add(delta);
     }
 
+    #[inline]
+    pub fn record_overrun(&mut self, delta: u32) {
+        self.overrun_count = self.overrun_count.saturating_add(delta);
+    }
+
+    #[inline]
+    pub fn record_dsp_dropped(&mut self, delta: u32) {
+        self.dsp_dropped_packets = self.dsp_dropped_packets.saturating_add(delta);
+    }
+
     /// Updates a voice's continuous 3-biquad HRIR target and marks its filter dirty iff any
     /// stage parameter diverged beyond deadband (`1e-4`), slewing smoothly on the next sub-quantum.
     #[inline(always)]
@@ -544,11 +592,13 @@ impl DspEngine {
         match pkt.opcode {
             AUDIO_OP_NOP => {}
             AUDIO_OP_SET_LISTENER_POS => {
+                // SAFETY: `pkt.opcode == AUDIO_OP_SET_LISTENER_POS` identifies the `voice` payload arm (`Pod`).
                 let v = unsafe { pkt.payload.voice };
                 self.listener.set_pos(v.pos_xyz);
                 self.listener_dirty = true;
             }
             AUDIO_OP_SET_LISTENER_ROT => {
+                // SAFETY: `pkt.opcode == AUDIO_OP_SET_LISTENER_ROT` identifies the `rot` payload arm (`Pod`).
                 let r = unsafe { pkt.payload.rot };
                 self.listener.set_rot_quat(r.quat_xyzw);
                 self.listener_dirty = true;
@@ -563,22 +613,203 @@ impl DspEngine {
                 self.handle_stop_voice(pkt);
             }
             AUDIO_OP_SET_BUS_GAIN => {
+                // SAFETY: `pkt.opcode == AUDIO_OP_SET_BUS_GAIN` identifies the `voice` payload arm (`Pod`).
                 let v = unsafe { pkt.payload.voice };
                 let bus_id = unpack_bus_id(pkt.bus_and_flags);
-                let gain = (v.gain_unorm16 as f32) * (1.0 / 65535.0);
+                let gain = unpack_gain_q2_14(v.gain_q2_14);
                 self.mixer.set_bus_gain(bus_id, gain);
             }
             AUDIO_OP_COMMIT_ASSET => {
+                // SAFETY: `pkt.opcode == AUDIO_OP_COMMIT_ASSET` identifies the `asset_commit` payload arm (`Pod`).
                 let meta = unsafe { pkt.payload.asset_commit };
                 self.commit_asset_direct(pkt.asset_or_tick, meta);
             }
             AUDIO_OP_SET_PARAM => {
+                // SAFETY: `pkt.opcode == AUDIO_OP_SET_PARAM` identifies the `param` payload arm (`Pod`).
                 let param = unsafe { pkt.payload.param };
                 self.handle_set_param(param);
             }
-            _ => {
-                // Unknown raw u8 opcode safely ignored (zero UB).
+            AUDIO_OP_SET_VOICE_EXT => {
+                // SAFETY: `pkt.opcode == AUDIO_OP_SET_VOICE_EXT` identifies the `voice_ext` payload arm (`Pod`).
+                let ext = unsafe { pkt.payload.voice_ext };
+                self.handle_set_voice_ext(pkt.voice_id, ext);
             }
+            _ => {
+                // Unknown raw u8 opcode safely ignored (zero UB), counted as dropped packet.
+                self.dsp_dropped_packets = self.dsp_dropped_packets.saturating_add(1);
+            }
+        }
+    }
+
+    fn apply_reverb_preset(&mut self, preset: u8) {
+        let smooth_ms = if self.reverb.is_active() { 35.0 } else { 0.0 };
+        match preset {
+            AUDIO_REVERB_PRESET_SMALL_ROOM => {
+                self.reverb.set_rt60_dc(0.55, smooth_ms);
+                self.reverb.set_rt60_hf(0.28, smooth_ms);
+                self.reverb.set_pre_delay_ms(6.0, smooth_ms);
+                self.reverb.set_return_gain(0.65, smooth_ms);
+            }
+            AUDIO_REVERB_PRESET_MEDIUM_HALL => {
+                self.reverb.set_rt60_dc(1.45, smooth_ms);
+                self.reverb.set_rt60_hf(0.48, smooth_ms);
+                self.reverb.set_pre_delay_ms(18.0, smooth_ms);
+                self.reverb.set_return_gain(0.85, smooth_ms);
+            }
+            AUDIO_REVERB_PRESET_LARGE_CATHEDRAL => {
+                self.reverb.set_rt60_dc(3.60, smooth_ms);
+                self.reverb.set_rt60_hf(1.15, smooth_ms);
+                self.reverb.set_pre_delay_ms(32.0, smooth_ms);
+                self.reverb.set_return_gain(1.0, smooth_ms);
+            }
+            AUDIO_REVERB_PRESET_OUTDOOR_SLAP => {
+                self.reverb.set_rt60_dc(0.42, smooth_ms);
+                self.reverb.set_rt60_hf(0.18, smooth_ms);
+                self.reverb.set_pre_delay_ms(48.0, smooth_ms);
+                self.reverb.set_return_gain(0.50, smooth_ms);
+            }
+            _ => {
+                self.reverb.set_rt60_dc(1.45, smooth_ms);
+                self.reverb.set_rt60_hf(0.48, smooth_ms);
+                self.reverb.set_pre_delay_ms(0.0, smooth_ms);
+                self.reverb.set_return_gain(1.0, smooth_ms);
+            }
+        }
+    }
+
+    #[inline]
+    fn recompute_voice_spatial_slot(&mut self, bi: usize, li: usize) {
+        let batch = &mut self.batches[bi];
+        if !batch.active[li] {
+            return;
+        }
+        let pos = [batch.pos_x[li], batch.pos_y[li], batch.pos_z[li]];
+        let cone_gain = if batch.cone_enabled[li] && batch.spatial_3d[li] {
+            compute_cone_gain(
+                self.listener.pos,
+                pos,
+                batch.cone_dir[li],
+                batch.cone_inner_cos[li],
+                batch.cone_outer_cos[li],
+                batch.cone_outer_gain[li],
+            )
+        } else {
+            1.0
+        };
+        let eff_gain = batch.base_gain[li] * cone_gain;
+        if batch.spatial_3d[li] {
+            let t = compute_3d_spatial_targets_with_distance(
+                &self.listener,
+                pos,
+                eff_gain,
+                batch.obstruction[li],
+                batch.occlusion[li],
+                batch.reverb_send[li],
+                self.sample_rate_hz,
+                None,
+                self.distance_params,
+            );
+            batch.gain_l_target[li] = t.gain_l;
+            batch.gain_r_target[li] = t.gain_r;
+            batch.rev_target[li] = t.reverb_gain;
+            batch.delay_l_target[li] = t.delay_l_samples;
+            batch.delay_r_target[li] = t.delay_r_samples;
+            batch.shadow_mix_l_target[li] = t.shadow_mix_l;
+            batch.shadow_mix_r_target[li] = t.shadow_mix_r;
+            batch.svf.set_target_log2_fc(li, t.log2_fc_target);
+            Self::update_voice_hrtf_target(batch, li, t.hrtf_targets);
+        } else {
+            batch.gain_l_target[li] = eff_gain;
+            batch.gain_r_target[li] = eff_gain;
+            batch.rev_target[li] = eff_gain * batch.reverb_send[li];
+        }
+
+        if batch.has_doppler[li] {
+            let asset_id = batch.asset_id[li] as usize;
+            let asset_sr = self.assets.entries[asset_id].sample_rate_hz as f32;
+            let doppler =
+                compute_doppler_pitch(self.listener.pos, self.listener.vel, pos, batch.vel_xyz[li]);
+            let eff_pitch = clamp_f32(batch.base_pitch[li] * doppler, 0.125, 4.0);
+            batch.step_ratio[li] =
+                clamp_f32(eff_pitch * (asset_sr * self.inv_sample_rate), 0.01, 16.0);
+        }
+    }
+
+    fn handle_set_voice_ext(&mut self, voice_id: u16, ext: AudioVoiceExtPayload) {
+        if (ext.ext_flags & AUDIO_VOICE_EXT_FLAG_LISTENER_VEL) != 0 {
+            let vel = [
+                (ext.vel_cm_s[0] as f32) * 0.01,
+                (ext.vel_cm_s[1] as f32) * 0.01,
+                (ext.vel_cm_s[2] as f32) * 0.01,
+            ];
+            self.listener.set_vel(vel);
+            self.listener_dirty = true;
+        }
+        if (ext.ext_flags & AUDIO_VOICE_EXT_FLAG_REVERB_PRESET) != 0 {
+            self.apply_reverb_preset(ext.reverb_preset);
+        }
+
+        let encoded = self.voice_id_to_slot[voice_id as usize];
+        if encoded == UNMAPPED_SLOT {
+            return;
+        }
+        let s = (encoded - 1) as usize;
+        let bi = s >> 2;
+        let li = s & 3;
+        if !self.batches[bi].active[li] {
+            return;
+        }
+
+        if (ext.ext_flags & AUDIO_VOICE_EXT_FLAG_START_OFFSET) != 0 {
+            let asset_id = self.batches[bi].asset_id[li] as usize;
+            let sample_frames = self.assets.entries[asset_id].sample_frames;
+            if sample_frames > 0 {
+                self.batches[bi].frame_int[li] =
+                    ext.start_offset_frames.min(sample_frames.saturating_sub(1));
+                self.batches[bi].frame_frac[li] = 0.0;
+                self.batches[bi].adpcm_cache[li].invalidate();
+            }
+        }
+        if (ext.ext_flags & AUDIO_VOICE_EXT_FLAG_DOPPLER) != 0 {
+            self.batches[bi].has_doppler[li] = true;
+            self.batches[bi].vel_xyz[li] = [
+                (ext.vel_cm_s[0] as f32) * 0.01,
+                (ext.vel_cm_s[1] as f32) * 0.01,
+                (ext.vel_cm_s[2] as f32) * 0.01,
+            ];
+        }
+        if (ext.ext_flags & AUDIO_VOICE_EXT_FLAG_CONE) != 0 {
+            let dx = (ext.cone_dir_snorm16[0] as f32) * (1.0 / 32_767.0);
+            let dy = (ext.cone_dir_snorm16[1] as f32) * (1.0 / 32_767.0);
+            let dz = (ext.cone_dir_snorm16[2] as f32) * (1.0 / 32_767.0);
+            let n_sq = dx * dx + dy * dy + dz * dz;
+            let dir = if n_sq > 1.0e-8 {
+                let inv = 1.0 / fast_sqrt(n_sq);
+                [dx * inv, dy * inv, dz * inv]
+            } else {
+                [0.0, 0.0, -1.0]
+            };
+            self.batches[bi].cone_enabled[li] = true;
+            self.batches[bi].cone_dir[li] = dir;
+            self.batches[bi].cone_inner_cos[li] = clamp_f32(
+                (ext.cone_inner_cos_snorm16 as f32) * (1.0 / 32_767.0),
+                -1.0,
+                1.0,
+            );
+            self.batches[bi].cone_outer_cos[li] = clamp_f32(
+                (ext.cone_outer_cos_snorm16 as f32) * (1.0 / 32_767.0),
+                -1.0,
+                1.0,
+            );
+            self.batches[bi].cone_outer_gain[li] = clamp_f32(
+                (ext.cone_outer_gain_unorm8 as f32) * (1.0 / 255.0),
+                0.0,
+                1.0,
+            );
+        }
+
+        if (ext.ext_flags & (AUDIO_VOICE_EXT_FLAG_DOPPLER | AUDIO_VOICE_EXT_FLAG_CONE)) != 0 {
+            self.recompute_voice_spatial_slot(bi, li);
         }
     }
 
@@ -589,9 +820,11 @@ impl DspEngine {
     ) {
         let asset_idx = pkt.asset_or_tick as usize;
         if asset_idx >= MAX_AUDIO_ASSETS || !self.assets.entries[asset_idx].ready {
+            self.dsp_dropped_packets = self.dsp_dropped_packets.saturating_add(1);
             return;
         }
         let entry = self.assets.entries[asset_idx];
+        // SAFETY: `pkt.opcode == AUDIO_OP_PLAY_VOICE` identifies the `voice` payload arm (`Pod`).
         let v = unsafe { pkt.payload.voice };
 
         let bus_id = unpack_bus_id(pkt.bus_and_flags).min((NUM_MIX_BUSES - 1) as u8);
@@ -618,11 +851,11 @@ impl DspEngine {
         self.voice_id_to_slot[pkt.voice_id as usize] = (target_slot + 1) as u8;
         self.spawn_clock = self.spawn_clock.wrapping_add(1);
 
-        let base_gain = (v.gain_unorm16 as f32) * (1.0 / 65535.0);
-        let raw_pitch = if v.pitch_q8_8 == 0 {
+        let base_gain = unpack_gain_q2_14(v.gain_q2_14);
+        let raw_pitch = if v.pitch_q4_12 == 0 {
             1.0
         } else {
-            clamp_f32((v.pitch_q8_8 as f32) * (1.0 / 256.0), 0.125, 4.0)
+            clamp_f32(unpack_pitch_q4_12(v.pitch_q4_12), 0.125, 4.0)
         };
         let step_ratio = clamp_f32(
             raw_pitch * ((entry.sample_rate_hz as f32) * self.inv_sample_rate),
@@ -712,10 +945,18 @@ impl DspEngine {
         batch.frame_int[li] = 0;
         batch.frame_frac[li] = 0.0;
         batch.step_ratio[li] = step_ratio;
+        batch.base_pitch[li] = raw_pitch;
 
         batch.pos_x[li] = clean_pos[0];
         batch.pos_y[li] = clean_pos[1];
         batch.pos_z[li] = clean_pos[2];
+        batch.vel_xyz[li] = [0.0; 3];
+        batch.has_doppler[li] = false;
+        batch.cone_enabled[li] = false;
+        batch.cone_dir[li] = [0.0, 0.0, -1.0];
+        batch.cone_inner_cos[li] = 1.0;
+        batch.cone_outer_cos[li] = -1.0;
+        batch.cone_outer_gain[li] = 1.0;
         batch.base_gain[li] = base_gain;
         batch.obstruction[li] = obs;
         batch.occlusion[li] = occ;
@@ -769,18 +1010,35 @@ impl DspEngine {
             return;
         }
 
+        // SAFETY: `pkt.opcode == AUDIO_OP_UPDATE_VOICE_SPATIAL` identifies the `voice` payload arm (`Pod`).
         let v = unsafe { pkt.payload.voice };
-        let base_gain = (v.gain_unorm16 as f32) * (1.0 / 65535.0);
+        let base_gain = unpack_gain_q2_14(v.gain_q2_14);
         let obs = (v.obstruction_unorm16 as f32) * (1.0 / 65535.0);
         let occ = (v.occlusion_unorm16 as f32) * (1.0 / 65535.0);
         let rev = (v.reverb_send_unorm16 as f32) * (1.0 / 65535.0);
 
-        if v.pitch_q8_8 > 0 {
+        if v.pitch_q4_12 > 0 {
             let asset_id = self.batches[bi].asset_id[li] as usize;
             let asset_sr = self.assets.entries[asset_id].sample_rate_hz as f32;
-            let raw_pitch = clamp_f32((v.pitch_q8_8 as f32) * (1.0 / 256.0), 0.125, 4.0);
+            let raw_pitch = clamp_f32(unpack_pitch_q4_12(v.pitch_q4_12), 0.125, 4.0);
+            self.batches[bi].base_pitch[li] = raw_pitch;
+            let doppler = if self.batches[bi].has_doppler[li] {
+                compute_doppler_pitch(
+                    self.listener.pos,
+                    self.listener.vel,
+                    [
+                        self.batches[bi].pos_x[li],
+                        self.batches[bi].pos_y[li],
+                        self.batches[bi].pos_z[li],
+                    ],
+                    self.batches[bi].vel_xyz[li],
+                )
+            } else {
+                1.0
+            };
+            let eff_pitch = clamp_f32(raw_pitch * doppler, 0.125, 4.0);
             self.batches[bi].step_ratio[li] =
-                clamp_f32(raw_pitch * (asset_sr * self.inv_sample_rate), 0.01, 16.0);
+                clamp_f32(eff_pitch * (asset_sr * self.inv_sample_rate), 0.01, 16.0);
         }
 
         if v.pos_xyz[0].is_finite() && v.pos_xyz[1].is_finite() && v.pos_xyz[2].is_finite() {
@@ -793,39 +1051,7 @@ impl DspEngine {
         self.batches[bi].occlusion[li] = occ;
         self.batches[bi].reverb_send[li] = rev;
 
-        if self.batches[bi].spatial_3d[li] {
-            let pos = [
-                self.batches[bi].pos_x[li],
-                self.batches[bi].pos_y[li],
-                self.batches[bi].pos_z[li],
-            ];
-            let t = compute_3d_spatial_targets_with_distance(
-                &self.listener,
-                pos,
-                base_gain,
-                obs,
-                occ,
-                rev,
-                self.sample_rate_hz,
-                None,
-                self.distance_params,
-            );
-            let batch = &mut self.batches[bi];
-            batch.gain_l_target[li] = t.gain_l;
-            batch.gain_r_target[li] = t.gain_r;
-            batch.rev_target[li] = t.reverb_gain;
-            batch.delay_l_target[li] = t.delay_l_samples;
-            batch.delay_r_target[li] = t.delay_r_samples;
-            batch.shadow_mix_l_target[li] = t.shadow_mix_l;
-            batch.shadow_mix_r_target[li] = t.shadow_mix_r;
-            batch.svf.set_target_log2_fc(li, t.log2_fc_target);
-            Self::update_voice_hrtf_target(batch, li, t.hrtf_targets);
-        } else {
-            let batch = &mut self.batches[bi];
-            batch.gain_l_target[li] = base_gain;
-            batch.gain_r_target[li] = base_gain;
-            batch.rev_target[li] = base_gain * rev;
-        }
+        self.recompute_voice_spatial_slot(bi, li);
     }
 
     fn handle_stop_voice(&mut self, pkt: &AudioCommandPacket) {
@@ -836,6 +1062,7 @@ impl DspEngine {
         let s = (encoded - 1) as usize;
         let bi = s >> 2;
         let li = s & 3;
+        // SAFETY: `pkt.opcode == AUDIO_OP_STOP_VOICE` identifies the `voice` payload arm (`Pod`).
         let v = unsafe { pkt.payload.voice };
         let fade_samples = if v.fade_samples_u16 > 0 {
             v.fade_samples_u16 as u32
@@ -917,6 +1144,7 @@ impl DspEngine {
             if self.voice_id_to_slot[old_handle as usize] == (victim + 1) as u8 {
                 self.voice_id_to_slot[old_handle as usize] = UNMAPPED_SLOT;
             }
+            self.stolen_voices_count = self.stolen_voices_count.saturating_add(1);
             self.migrate_primary_to_shadow_fade(victim);
             self.record_voice_ended(old_handle, telemetry);
             Some(victim)
@@ -1022,34 +1250,12 @@ impl DspEngine {
     }
 
     fn refresh_all_spatial_targets_for_listener(&mut self) {
-        let listener = self.listener;
-        let sr = self.sample_rate_hz;
-        let dist_params = self.distance_params;
-        for batch in &mut self.batches[..PRIMARY_BATCHES] {
+        for bi in 0..PRIMARY_BATCHES {
             for li in 0..4 {
-                if batch.active[li] && batch.spatial_3d[li] {
-                    let pos = [batch.pos_x[li], batch.pos_y[li], batch.pos_z[li]];
-                    let t = compute_3d_spatial_targets_with_distance(
-                        &listener,
-                        pos,
-                        batch.base_gain[li],
-                        batch.obstruction[li],
-                        batch.occlusion[li],
-                        batch.reverb_send[li],
-                        sr,
-                        None,
-                        dist_params,
-                    );
-
-                    batch.gain_l_target[li] = t.gain_l;
-                    batch.gain_r_target[li] = t.gain_r;
-                    batch.rev_target[li] = t.reverb_gain;
-                    batch.delay_l_target[li] = t.delay_l_samples;
-                    batch.delay_r_target[li] = t.delay_r_samples;
-                    batch.shadow_mix_l_target[li] = t.shadow_mix_l;
-                    batch.shadow_mix_r_target[li] = t.shadow_mix_r;
-                    batch.svf.set_target_log2_fc(li, t.log2_fc_target);
-                    Self::update_voice_hrtf_target(batch, li, t.hrtf_targets);
+                if self.batches[bi].active[li]
+                    && (self.batches[bi].spatial_3d[li] || self.batches[bi].has_doppler[li])
+                {
+                    self.recompute_voice_spatial_slot(bi, li);
                 }
             }
         }
@@ -1195,6 +1401,13 @@ impl DspEngine {
             self.underrun_count,
             self.stream_refill_mask,
         );
+        telemetry.store_extended_metrics(
+            self.stolen_voices_count,
+            self.overrun_count,
+            self.limiter.limiter_gr_q16(),
+            self.dsp_dropped_packets,
+            u32::from(self.reverb.is_active()),
+        );
     }
 
     #[inline]
@@ -1276,6 +1489,7 @@ impl DspEngine {
                         .saturating_add((entry.sample_frames as usize) * f32_ch * 4)
                         <= DSP_SLAB_CAPACITY_BYTES
                 {
+                    // SAFETY: Guard above guarantees 4-byte alignment and `slab_byte_offset + frames * ch * 4 <= DSP_SLAB_CAPACITY_BYTES`.
                     unsafe { slab.0.as_ptr().add(entry.slab_byte_offset as usize) as *const f32 }
                 } else {
                     core::ptr::null()
@@ -1287,6 +1501,7 @@ impl DspEngine {
                         } else {
                             (entry.sample_frames - 1) as usize
                         };
+                        // SAFETY: `f < entry.sample_frames`, and `f32_ptr` was validated above to span `sample_frames * f32_ch` floats inside `slab.0`.
                         unsafe {
                             if f32_ch == 2 {
                                 let p = f32_ptr.add(f * 2);

@@ -44,10 +44,7 @@ fn simulation_initializes_and_steps_via_facade() {
         gerry_engine::abi::SIM_WASM_MEMORY_PAGES,
     );
 
-    assert_eq!(
-        render_header.magic_version,
-        gerry_engine::abi::RENDER_FRAME_MAGIC
-    );
+    assert_eq!(render_header.magic, gerry_engine::abi::RENDER_FRAME_MAGIC);
     assert_eq!(sim.tick_count, 0);
 
     let mut input = InputFrameState::zeroed();
@@ -150,8 +147,7 @@ fn vertical_slice_feature_initializes_configured_slice_world() {
     let mut arena = FrameBumpArena::boxed_zeroed();
     let mut sim = WorldSimulation::new(DefaultPhysicsBackend::new());
 
-    let mut cfg = WorldConfig::zeroed();
-    cfg.abi_version = GERRY_ABI_VERSION;
+    let mut cfg = WorldConfig::initial();
     cfg.mode = GAME_WORLD_MODE_SLICE;
     cfg.flags = gerry_engine::abi::WORLD_FLAG_BUILTIN_PLAYER;
     cfg.body_capacity = 16;
@@ -213,8 +209,7 @@ fn deterministic_feature_replays_identical_c_abi_ticks() {
 
     let run_once = || unsafe {
         let cfg = &mut *sim_config_ptr();
-        *cfg = WorldConfig::zeroed();
-        cfg.abi_version = GERRY_ABI_VERSION;
+        *cfg = WorldConfig::initial();
         cfg.mode = GAME_WORLD_MODE_EMPTY;
         cfg.flags = gerry_engine::abi::WORLD_FLAG_BUILTIN_PLAYER;
         cfg.body_capacity = 8;
@@ -222,7 +217,7 @@ fn deterministic_feature_replays_identical_c_abi_ticks() {
         cfg.camera_pos = [0.0, 2.0, 0.0];
         cfg.camera_quat = [0.0, 0.0, 0.0, 1.0];
         *sim_build_tables_ptr() = WorldBuildTables::zeroed();
-        sim_init_configured();
+        assert_eq!(sim_init_configured(), gerry_engine::abi::SIM_STATUS_OK);
         let _ = sim_step_ticks(30);
         ((sim_state_hash_hi() as u64) << 32) | (sim_state_hash_lo() as u64)
     };

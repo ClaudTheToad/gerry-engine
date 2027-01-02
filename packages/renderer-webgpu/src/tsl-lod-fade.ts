@@ -10,6 +10,7 @@ import {
   bool,
   cameraPosition,
   float,
+  fract,
   interleavedGradientNoise,
   length,
   max,
@@ -20,6 +21,8 @@ import {
   uniform,
   vec3,
 } from 'three/tsl';
+
+export const LOD_FADE_GOLDEN_RATIO = 0.6180339887498949 as const;
 
 export type LodCrossFadeMode = 'fade-in' | 'fade-out';
 
@@ -32,6 +35,8 @@ export interface IgnLodCrossFadeOptions {
   readonly mode: LodCrossFadeMode;
   /** Optional `vec2(d0, d1)` or `vec4(d0, d1, ...)` uniform for live distance tuning without recompile. */
   readonly uFadeBand?: UniformNode<THREE.Vector2> | UniformNode<THREE.Vector4>;
+  /** Optional scalar temporal IGN offset (`0.0` when TAA inactive -> bit-exact v0.6.2 IGN). */
+  readonly uLodFadeFrameSeed?: UniformNode<number>;
   /** Optional camera world position node (defaults to `cameraPosition`). */
   readonly cameraPositionNode?: Node<'vec3'>;
   /** Optional fragment world position node (defaults to `positionWorld`). */
@@ -66,16 +71,37 @@ function normalizeFadeBand(fadeStart: number, fadeEnd: number): [number, number]
 }
 
 /**
- * Pure CPU reference of Jimenez (2014) Interleaved Gradient Noise (`three/tsl` `interleavedGradientNoise`).
+ * Returns the stabilized IGN cross-fade phase (`0.0`) so opaque prepass depth, packed normals,
+ * SSILVB/SSR 2x2 closest-depth blocks, and TAAU 3x3 YCoCg variance clipping remain free of
+ * frame-to-frame binary screen-door thrashing. Explicit `uLodFadeFrameSeed` overrides still work.
+ */
+export function computeLodFadeTemporalSeed(
+  frameIndex: number,
+  taaActive: boolean,
+): number {
+  void frameIndex;
+  void taaActive;
+  return 0.0;
+}
+
+/**
+ * Pure CPU reference of Jimenez (2014) Interleaved Gradient Noise (`three/tsl` `interleavedGradientNoise`),
+ * optionally shifted by `frameSeed` in `[0, 1)` when TAA temporal cross-fade is active.
  * Returns a deterministic value in `[0, 1)`.
  */
-export function evalIgnCpu(x: number, y: number): number {
+export function evalIgnCpu(x: number, y: number, frameSeed = 0): number {
   const safeX = finiteOr(x, 0);
   const safeY = finiteOr(y, 0);
   const dotVal = safeX * 0.06711056 + safeY * 0.00583715;
   const frac1 = dotVal - Math.floor(dotVal);
   const scaled = 52.9829189 * frac1;
-  return scaled - Math.floor(scaled);
+  const baseIgn = scaled - Math.floor(scaled);
+  const safeSeed = finiteOr(frameSeed, 0);
+  if (safeSeed === 0) {
+    return baseIgn;
+  }
+  const shifted = baseIgn + safeSeed;
+  return shifted - Math.floor(shifted);
 }
 
 /**
@@ -109,6 +135,7 @@ export function shouldKeepLodCrossFadePixelCpu(
   options?: {
     readonly keepOutsideZone?: boolean;
     readonly complementary?: boolean;
+    readonly frameSeed?: number;
   },
 ): boolean {
   const d = Math.max(0, finiteOr(distance, 0));
@@ -129,7 +156,7 @@ export function shouldKeepLodCrossFadePixelCpu(
   }
 
   const coverage = computeLodCrossFadeCoverage(d, lo, hi, mode);
-  const ign = evalIgnCpu(screenX, screenY);
+  const ign = evalIgnCpu(screenX, screenY, options?.frameSeed ?? 0);
   if (mode === 'fade-out' && complementary) {
     return ign >= 1.0 - coverage;
   }
@@ -143,6 +170,22 @@ export function createLodFadeBandUniform(
 ): UniformNode<THREE.Vector2> {
   const [lo, hi] = normalizeFadeBand(lodDistStart, lodDistEnd);
   return uniform(new THREE.Vector2(lo, hi)) as unknown as UniformNode<THREE.Vector2>;
+}
+
+/** Creates a live-tunable scalar temporal IGN offset uniform (defaults to `0.0` for bit-exact v0.6.2 IGN). */
+export function createLodFadeFrameSeedUniform(initialSeed = 0.0): UniformNode<number> {
+  return uniform(finiteOr(initialSeed, 0.0), 'float') as unknown as UniformNode<number>;
+}
+
+/** Updates a `uLodFadeFrameSeed` uniform in-place for the current frame (`0.0` when TAA inactive). */
+export function updateLodFadeFrameSeedUniform(
+  uLodFadeFrameSeed: UniformNode<number>,
+  frameIndex: number,
+  taaActive: boolean,
+): number {
+  const seed = computeLodFadeTemporalSeed(frameIndex, taaActive);
+  (uLodFadeFrameSeed as unknown as { value: number }).value = seed;
+  return seed;
 }
 
 /**
@@ -176,7 +219,10 @@ export function createIgnLodCrossFadeMaskNode(
 
     const evalBandKeep = () => {
       const t = smoothstep(d0, d1, dist).toConst();
-      const ign = interleavedGradientNoise(screenCoordinate.xy);
+      const baseIgn = interleavedGradientNoise(screenCoordinate.xy);
+      const ign = options.uLodFadeFrameSeed
+        ? fract(baseIgn.add(options.uLodFadeFrameSeed as unknown as Node<'float'>))
+        : baseIgn;
       if (isFadeOutComplementary) {
         keep.assign(ign.greaterThanEqual(t));
       } else {
@@ -216,9 +262,12 @@ export function applyIgnLodCrossFadeNode<T extends MeshStandardNodeMaterial>(
   const bandUniform =
     options.uFadeBand ??
     createLodFadeBandUniform(options.lodDistStart, options.lodDistEnd);
+  const seedUniform =
+    options.uLodFadeFrameSeed ?? createLodFadeFrameSeedUniform(0.0);
   const lodKeepMask = createIgnLodCrossFadeMaskNode({
     ...options,
     uFadeBand: bandUniform,
+    uLodFadeFrameSeed: seedUniform,
   });
 
   const existingMask = mat.maskNode as unknown as Node<'bool'> | null;
@@ -246,6 +295,7 @@ export function applyIgnLodCrossFadeNode<T extends MeshStandardNodeMaterial>(
     ignLodCrossFadeApplied: true,
     lodCrossFadeMode: options.mode,
     lodCrossFadeUniform: bandUniform,
+    lodFadeFrameSeedUniform: seedUniform,
   };
   mat.needsUpdate = true;
   return mat;

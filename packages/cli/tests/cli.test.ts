@@ -83,7 +83,7 @@ function makeSyntheticAbiWasm(exportName: 'sim_abi_version' | 'dsp_abi_version',
 function writeTestLockProject(
   root: string,
   bytesByName: Record<string, Buffer>,
-  abiHex = '0x00030000',
+  abiHex = '0x00040000',
 ) {
   const roleByName: Record<string, string> = {
     'gerry_sim_simd128.wasm': 'sim-simd128',
@@ -485,11 +485,11 @@ describe('@gerry-engine/cli', () => {
     ).rejects.toThrow(/Sigstore attestation verification failed/i);
   });
 
-  it('runs gerry doctor (Node, headers, lock parity, ABI v3 + dim2 export) and gerry upgrade', async () => {
+  it('runs gerry doctor (Node, headers, lock parity, ABI v4 + dim2 export) and gerry upgrade', async () => {
     const projectRoot = makeTempDir('gerry-cli-doctor-');
-    const simBytes = makeSyntheticAbiWasm('sim_abi_version', 0x00030000);
-    const sim2dBytes = makeSyntheticAbiWasm('sim_abi_version', 0x00030000);
-    const dspBytes = makeSyntheticAbiWasm('dsp_abi_version', 0x00030000);
+    const simBytes = makeSyntheticAbiWasm('sim_abi_version', 0x00040000);
+    const sim2dBytes = makeSyntheticAbiWasm('sim_abi_version', 0x00040000);
+    const dspBytes = makeSyntheticAbiWasm('dsp_abi_version', 0x00040000);
     writeTestLockProject(projectRoot, {
       'gerry_sim_simd128.wasm': simBytes,
       'gerry_sim_2d_simd128.wasm': sim2dBytes,
@@ -518,11 +518,22 @@ describe('@gerry-engine/cli', () => {
         '  Cross-Origin-Opener-Policy: same-origin',
         '  Cross-Origin-Embedder-Policy: require-corp',
         '  Cross-Origin-Resource-Policy: same-origin',
-        "  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'",
+        '',
+        '/',
+        "  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self';",
+        '',
+        '/index.html',
+        "  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self';",
         '',
         '/assets/basis-transcoder.worker*',
-        '  ! Content-Security-Policy',
-        "  Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; worker-src 'none'",
+        '  Content-Type: application/javascript; charset=utf-8',
+        '  Cross-Origin-Embedder-Policy: require-corp',
+        '  Cross-Origin-Resource-Policy: same-origin',
+        "  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; worker-src 'self';",
+        '',
+        '/scenes/*',
+        '  Content-Type: application/octet-stream',
+        '  Cross-Origin-Resource-Policy: same-origin',
         '',
       ].join('\n'),
       'utf8',
@@ -558,15 +569,15 @@ describe('@gerry-engine/cli', () => {
       }),
     ).rejects.toThrow(/incompatible ABI major version/i);
 
-    // Upgrade aligns package.json to 0.2.0 and preserves manifest checksums (ABI v3 + dim2)
+    // Upgrade aligns package.json to 0.2.0 and preserves manifest checksums (ABI v4 + dim2)
     const customManifest = {
       schemaVersion: 1,
       engine: '0.2.0',
       tag: 'v0.2.0',
       repo: 'ClaudTheToad/gerry-engine',
       signerWorkflow: 'ClaudTheToad/gerry-engine/.github/workflows/release.yml',
-      abiVersion: '0x00030000',
-      dspAbiVersion: '0x00030000',
+      abiVersion: '0x00040000',
+      dspAbiVersion: '0x00040000',
       files: [
         { role: 'sim-simd128', name: 'gerry_sim_simd128.wasm', sha256: sha256Buffer(simBytes), bytes: simBytes.byteLength },
         { role: 'sim-2d-simd128', name: 'gerry_sim_2d_simd128.wasm', sha256: sha256Buffer(sim2dBytes), bytes: sim2dBytes.byteLength },
@@ -1782,7 +1793,7 @@ describe('@gerry-engine/cli', () => {
       encoding: 'utf8',
     });
     expect(res.status).toBe(0);
-    expect(res.stdout).toContain('OK: 5 schemas up-to-date');
+    expect(res.stdout).toContain('OK: 6 schemas up-to-date');
   }, 20_000);
 
   it('auto-detects dim=2 from .gscnb and runs pre-step spawn + post-step penetration oracles for sector2d', () => {

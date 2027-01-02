@@ -372,6 +372,7 @@ function finalizeProceduralTextureTriplet(
     tex.wrapT = THREE.RepeatWrapping;
     tex.minFilter = THREE.LinearMipmapLinearFilter;
     tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = 4;
     tex.generateMipmaps = true;
     tex.needsUpdate = true;
     return tex;

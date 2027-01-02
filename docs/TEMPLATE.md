@@ -1,6 +1,6 @@
 # Standalone Game Template & `gerry` CLI
 
-Create a standalone **Gerry Engine v0.6.2** project without cloning the monorepo or installing Rust:
+Create a standalone **Gerry Engine v0.6.6** project without cloning the monorepo or installing Rust:
 
 ```bash
 npm create gerry-game@latest my-game
@@ -67,8 +67,8 @@ my-game/
 
 ### Diagnostics, Scenes, Simulation & Upgrades
 
-- `gerry doctor [--url <http://...>] [--bundle <distDir>] [--max-entry-bytes <N>]`: Checks Node.js engine compatibility (`^22.22.2 || ^24.15.0 || >=26.0.0`), `public/_headers` COOP/COEP + CSP isolation, `gerry.lock.json` vs `package.json` parity, instantiates cached `.wasm` binaries to verify `sim_abi_version()` / `dsp_abi_version()`, and (with `--bundle dist`) audits the Mode A eager startup JS graph (`<= 160 KiB` default limit and zero eager `three` imports).
+- `gerry doctor [--url <http://...>] [--bundle <distDir>] [--max-entry-bytes <N>]`: Checks Node.js engine compatibility (`^22.22.2 || ^24.15.0 || >=26.0.0`), multi-host `public/_headers` COOP/COEP + CSP isolation, `gerry.lock.json` vs `package.json` parity, instantiates cached `.wasm` binaries to verify `sim_abi_version()` / `dsp_abi_version()` + `GERRY_ABI_LAYOUT_HASH` (`0x0004_0000`) & `FEATURE_POLISH` (`12`), and (with `--bundle dist`) audits the Mode A eager startup JS graph (`<= 160 KiB` default limit and zero eager `three` imports).
 - `gerry cook scene <level.gscene.json> [--bundle [<out.gscnb>]]` / `gerry cook bundle <level.gscene.json> --out public/scenes/level.gscnb`: Validates `gerry.scene/1` manifests and packs single-fetch binary `.gscnb` containers (`gerry.gscene.bin/1`).
 - `gerry cook mesh <in.glb> <out.glb> [--lods 1.0,0.5,0.25] [--specular-aa]`: Quantizes `.glb` meshes with 3-tier LODs and optional `0.08` roughness Specular AA clamping.
-- `gerry inspect <scene.gscene.json|.gscnb|.glb|.gcol> --strict --json` & `gerry sim src/game.ts --ticks 300 --spatial-check --assert-determinism --json`: Passive spatial/schema inspection and headless deterministic simulation verification.
+- `gerry inspect <scene.gscene.json|.gscnb|.glb|.gcol> --strict --json`, `gerry sim src/game.ts --ticks 300 --spatial-check --assert-determinism --json`, and `gerry bugreport` / `gerry sim --trace <bug-bundle.json>`: Passive spatial/schema inspection, headless deterministic simulation verification, and redacted `gerry.bugreport/1` diagnostic bundle export & replay.
 - `gerry upgrade [--to X.Y.Z]`: Updates `@gerry-engine/*` pins in `package.json` and `gerry.lock.json` in lockstep, refusing unsafe cross-minor downgrades unless `--force` is supplied.

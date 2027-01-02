@@ -20,6 +20,7 @@ import {
   buildEngineBundles,
   crc32,
   extractFilesFromTarGzBuffer,
+  packVendorDependencyGroups,
   parseArgs,
   sha256Hex,
   verifyBundleOutputs,
@@ -343,8 +344,8 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
     mkdirSync(join(fakeRepo, '.gerry'), { recursive: true });
     mkdirSync(join(fakeRepo, '.git/objects'), { recursive: true });
 
-    writeFileSync(join(fakeRepo, 'Cargo.toml'), '[workspace.package]\nversion = "0.6.2"\n');
-    writeFileSync(join(fakeRepo, 'package.json'), '{"name":"gerry-engine-monorepo","version":"0.6.2"}\n');
+    writeFileSync(join(fakeRepo, 'Cargo.toml'), '[workspace.package]\nversion = "0.6.4"\n');
+    writeFileSync(join(fakeRepo, 'package.json'), '{"name":"gerry-engine-monorepo","version":"0.6.4"}\n');
     writeFileSync(join(fakeRepo, 'LICENSE'), 'MIT License\n');
     writeFileSync(join(fakeRepo, 'THIRD_PARTY_NOTICES.md'), 'Notices\n');
     writeFileSync(join(fakeRepo, 'pnpm-workspace.yaml'), 'packages:\n  - "packages/*"\n');
@@ -386,13 +387,13 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
     });
     expect(res.ok).toBe(true);
     expect(res.archives.map((a) => a.name).sort()).toEqual([
-      'gerry-engine-source-v0.6.2.tar.gz',
-      'gerry-engine-source-v0.6.2.zip',
-      'gerry-engine-wasm-v0.6.2.tar.gz',
-      'gerry-engine-wasm-v0.6.2.zip',
+      'gerry-engine-source-v0.6.4.tar.gz',
+      'gerry-engine-source-v0.6.4.zip',
+      'gerry-engine-wasm-v0.6.4.tar.gz',
+      'gerry-engine-wasm-v0.6.4.zip',
     ]);
 
-    const sourceFiles = listArchivePaths(join(outDir, 'gerry-engine-source-v0.6.2.zip'));
+    const sourceFiles = listArchivePaths(join(outDir, 'gerry-engine-source-v0.6.4.zip'));
     expect(sourceFiles).toContain('crates/gerry-abi/src/lib.rs');
     expect(sourceFiles).toContain('LICENSE');
     expect(sourceFiles).toContain('plugins/gerry-engine/node_modules/meshoptimizer/package.json');
@@ -409,12 +410,12 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
     expect(verifyBundleOutputs({ repoRoot: fakeRepo, outDir }).ok).toBe(true);
 
     // Tampering an archive or leaving a demo showcase-web archive fails verifyBundleOutputs
-    writeFileSync(join(outDir, 'gerry-engine-wasm-v0.6.2.zip'), Buffer.from('corrupt'));
-    writeFileSync(join(outDir, 'gerry-engine-showcase-web-v0.6.2.zip'), Buffer.from('stale-demo'));
+    writeFileSync(join(outDir, 'gerry-engine-wasm-v0.6.4.zip'), Buffer.from('corrupt'));
+    writeFileSync(join(outDir, 'gerry-engine-showcase-web-v0.6.4.zip'), Buffer.from('stale-demo'));
     const failedVerify = verifyBundleOutputs({ repoRoot: fakeRepo, outDir });
     expect(failedVerify.ok).toBe(false);
-    expect(failedVerify.errors.some((e) => e.includes('gerry-engine-wasm-v0.6.2.zip'))).toBe(true);
-    expect(failedVerify.errors.some((e) => e.includes('gerry-engine-showcase-web-v0.6.2.zip'))).toBe(true);
+    expect(failedVerify.errors.some((e) => e.includes('gerry-engine-wasm-v0.6.4.zip'))).toBe(true);
+    expect(failedVerify.errors.some((e) => e.includes('gerry-engine-showcase-web-v0.6.4.zip'))).toBe(true);
   });
 
   it('builds real wasm and plugin archives cleanly with deterministic checksums and rejects web target', () => {
@@ -442,13 +443,13 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
 
     expect(res1.ok).toBe(true);
     expect(res1.archives.map((a) => a.name).sort()).toEqual([
-      'gerry-engine-plugin-v0.6.2.tar.gz',
-      'gerry-engine-plugin-v0.6.2.zip',
-      'gerry-engine-wasm-v0.6.2.tar.gz',
-      'gerry-engine-wasm-v0.6.2.zip',
+      'gerry-engine-plugin-v0.6.6.tar.gz',
+      'gerry-engine-plugin-v0.6.6.zip',
+      'gerry-engine-wasm-v0.6.6.tar.gz',
+      'gerry-engine-wasm-v0.6.6.zip',
     ]);
     expect(res1.archives.map((a) => a.sha256)).toEqual(res2.archives.map((a) => a.sha256));
-    expect(existsSync(join(outDir1, 'gerry-engine-showcase-web-v0.6.2.zip'))).toBe(false);
+    expect(existsSync(join(outDir1, 'gerry-engine-showcase-web-v0.6.6.zip'))).toBe(false);
 
     const checkProc = spawnSync(
       process.execPath,
@@ -458,20 +459,20 @@ describe('scripts/build-engine-bundle.mjs archive generation & source exclusion'
     expect(checkProc.status).toBe(0);
     expect(JSON.parse(checkProc.stdout).ok).toBe(true);
 
-    const wasmEntries = listArchivePaths(join(outDir1, 'gerry-engine-wasm-v0.6.2.zip'));
+    const wasmEntries = listArchivePaths(join(outDir1, 'gerry-engine-wasm-v0.6.6.zip'));
     expect(wasmEntries).toContain('gerry_sim_simd128.wasm');
     expect(wasmEntries).toContain('release-manifest.json');
     expect(wasmEntries).toContain('LICENSE');
     expect(wasmEntries).toContain('SHA256SUMS.txt');
 
-    const pluginEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.2.zip'));
+    const pluginEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.6.zip'));
     expect(pluginEntries).toContain('plugin.json');
     expect(pluginEntries).toContain('bin/gerry-mcp.bundle.mjs');
     expect(pluginEntries).toContain('node_modules/meshoptimizer/package.json');
     expect(pluginEntries).toContain('LICENSE');
     expect(pluginEntries).toContain('THIRD_PARTY_NOTICES.md');
 
-    const pluginTgzEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.2.tar.gz'));
+    const pluginTgzEntries = listArchivePaths(join(outDir1, 'gerry-engine-plugin-v0.6.6.tar.gz'));
     expect(pluginTgzEntries).toEqual(pluginEntries);
   }, 120_000);
 });
@@ -522,7 +523,7 @@ describe('scripts/sdk-bootstrap create-game.mjs & setup-offline.mjs', () => {
     );
     writeFileSync(join(sdkDir, 'plugin/gerry-engine/plugin.json'), '{"name":"gerry-engine"}\n');
 
-    const engineVer = String(releaseManifest.engine ?? '0.6.2');
+    const engineVer = String(releaseManifest.engine ?? '0.6.4');
     const sdkManifest = {
       schemaVersion: 1,
       engine: engineVer,
@@ -618,5 +619,65 @@ describe('scripts/sdk-bootstrap create-game.mjs & setup-offline.mjs', () => {
   it('wires package.json build:bundle cleanly without breaking hygiene guards', () => {
     const rootPkg = JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8'));
     expect(rootPkg.scripts?.['build:bundle']).toBe('node scripts/build-engine-bundle.mjs');
+  });
+
+  it('resolves vendor versions dynamically from pnpm-lock.yaml and handles missing win32 bindings optionally', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gerry-bundle-lock-dyn-'));
+    tempDirs.push(root);
+
+    const reqPkgs: ReadonlyArray<readonly [string, string]> = [
+      ['three', '0.199.0'],
+      ['meshoptimizer', '1.3.0'],
+      ['meshoptimizer', '1.1.1'],
+      ['zod', '3.25.0'],
+      ['@modelcontextprotocol/ext-apps', '1.0.0'],
+      ['@modelcontextprotocol/node', '1.0.0'],
+      ['@modelcontextprotocol/server', '1.0.0'],
+      ['@modelcontextprotocol/core', '1.0.0'],
+      ['@standard-schema/spec', '1.0.0'],
+      ['@opentelemetry/api', '1.9.0'],
+      ['hono', '4.7.0'],
+      ['@hono/node-server', '1.13.0'],
+      ['playwright-core', '1.66.1'],
+      ['typescript', '5.8.3'],
+      ['@webgpu/types', '0.1.74'],
+      ['@types/three', '0.199.0'],
+      ['@dimforge/rapier3d-compat', '0.14.0'],
+      ['@tweenjs/tween.js', '25.0.0'],
+      ['@types/stats.js', '0.17.3'],
+      ['@types/webxr', '0.5.21'],
+      ['fflate', '0.8.2'],
+      ['@types/node', '22.0.0'],
+      ['undici-types', '6.20.0'],
+      ['vite', '8.4.6'],
+      ['rolldown', '1.0.0'],
+      ['@oxc-project/types', '0.60.0'],
+      ['@rolldown/pluginutils', '1.0.0'],
+      ['lightningcss', '1.29.0'],
+      ['detect-libc', '2.0.3'],
+      ['postcss', '8.5.0'],
+      ['nanoid', '5.1.0'],
+      ['picocolors', '1.1.1'],
+      ['source-map-js', '1.2.1'],
+      ['tinyglobby', '0.2.12'],
+      ['fdir', '6.4.3'],
+      ['picomatch', '4.0.2'],
+    ];
+
+    const lockLines = ['lockfileVersion: 9.0', '', 'packages:'];
+    for (const [name, ver] of reqPkgs) {
+      const storeId = `${name.replace('/', '+')}@${ver}`;
+      const pkgDir = join(root, 'node_modules/.pnpm', storeId, 'node_modules', name);
+      mkdirSync(pkgDir, { recursive: true });
+      writeFileSync(join(pkgDir, 'package.json'), JSON.stringify({ name, version: ver }), 'utf8');
+      writeFileSync(join(pkgDir, 'index.js'), `export const v = "${ver}";\n`, 'utf8');
+      lockLines.push(`  '${name}@${ver}': {}`);
+    }
+    writeFileSync(join(root, 'pnpm-lock.yaml'), `${lockLines.join('\n')}\n`, 'utf8');
+
+    const packed = packVendorDependencyGroups(root, { optionalWin32: true });
+    expect(packed.runtime.find((p: { name: string }) => p.name === 'three')?.version).toBe('0.199.0');
+    expect(packed.toolchain.find((p: { name: string }) => p.name === '@types/three')?.version).toBe('0.199.0');
+    expect(packed.toolchainWin32X64).toEqual([]);
   });
 });

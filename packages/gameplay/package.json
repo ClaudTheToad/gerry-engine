@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/gameplay",
-  "version": "0.6.2",
+  "version": "0.6.6",
   "description": "High-level zero-GC TypeScript gameplay authoring SDK for Gerry Engine (defineGame, defineBehavior, world, audio, input, camera, ui, worker host).",
   "license": "MIT",
   "repository": {

@@ -11,9 +11,10 @@ pub fn generate_ts() -> String {
     let off_r_excl = offset_of!(PhysicsQueryRequest, exclude_entity);
     let off_r_toi = offset_of!(PhysicsQueryRequest, max_toi);
     let off_r_origin = offset_of!(PhysicsQueryRequest, origin);
-    let off_r_arg0 = offset_of!(PhysicsQueryRequest, arg0);
-    let off_r_dir = offset_of!(PhysicsQueryRequest, dir_or_extents);
-    let off_r_arg1 = offset_of!(PhysicsQueryRequest, arg1);
+    let off_r_user_tag = offset_of!(PhysicsQueryRequest, user_tag);
+    let off_r_dir = offset_of!(PhysicsQueryRequest, dir);
+    let off_r_shape_extents = offset_of!(PhysicsQueryRequest, shape_extents);
+    let off_r_quat_snorm16 = offset_of!(PhysicsQueryRequest, quat_snorm16);
 
     let hit_size = size_of::<PhysicsQueryHit>();
     let hit_align = align_of::<PhysicsQueryHit>();
@@ -25,6 +26,9 @@ pub fn generate_ts() -> String {
     let off_h_mat = offset_of!(PhysicsQueryHit, material_id);
     let off_h_norm = offset_of!(PhysicsQueryHit, normal);
     let off_h_req = offset_of!(PhysicsQueryHit, req_index);
+    let off_h_tri = offset_of!(PhysicsQueryHit, triangle_idx);
+    let off_h_groups = offset_of!(PhysicsQueryHit, collider_groups);
+    let off_h_uflags = offset_of!(PhysicsQueryHit, user_flags);
 
     let hdr_size = size_of::<PhysicsQueryHeader>();
     let hdr_align = align_of::<PhysicsQueryHeader>();
@@ -84,9 +88,10 @@ export const PHYSICS_QUERY_REQUEST_BYTE_OFFSETS = {{
   excludeEntity: {off_r_excl},
   maxToi: {off_r_toi},
   origin: {off_r_origin},
-  arg0: {off_r_arg0},
-  dirOrExtents: {off_r_dir},
-  arg1: {off_r_arg1},
+  userTag: {off_r_user_tag},
+  dir: {off_r_dir},
+  shapeExtents: {off_r_shape_extents},
+  quatSnorm16: {off_r_quat_snorm16},
 }} as const;
 
 export const PHYSICS_QUERY_HIT_BYTES = {hit_size} as const;
@@ -100,6 +105,9 @@ export const PHYSICS_QUERY_HIT_BYTE_OFFSETS = {{
   materialId: {off_h_mat},
   normal: {off_h_norm},
   reqIndex: {off_h_req},
+  triangleIdx: {off_h_tri},
+  colliderGroups: {off_h_groups},
+  userFlags: {off_h_uflags},
 }} as const;
 
 export const PHYSICS_QUERY_HEADER_BYTES = {hdr_size} as const;

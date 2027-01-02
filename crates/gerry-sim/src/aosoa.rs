@@ -17,8 +17,8 @@ use crate::hibitset::HiBitSet64;
 pub const WORLD_MAX_ENTITIES: usize = 51_200;
 /// Number of 4-wide `Chunk4` SIMD blocks (`51,200 / 4 = 12,800`).
 pub const WORLD_MAX_CHUNKS4: usize = WORLD_MAX_ENTITIES / 4;
-/// Number of distinct `(mesh_id, material_id)` render cohort buckets (`32`).
-pub const WORLD_COHORT_BUCKETS: usize = 32;
+/// Number of distinct `(mesh_id, material_id)` render cohort buckets (`64`).
+pub const WORLD_COHORT_BUCKETS: usize = 64;
 
 /// Sentinel radius (`-inf`) stored in inactive/tail `Chunk4` lanes so `-radius = +inf` and
 /// `dist >= -radius` evaluates to `false` across all finite frustum plane distances with zero branches.
@@ -235,9 +235,12 @@ pub struct AoSoAWorld {
     pub motion: [MotionChunk4; WORLD_MAX_CHUNKS4],
     /// Render cohort bucket index (`0..31`) per entity slot.
     pub entity_bucket: [u8; WORLD_MAX_ENTITIES],
+    /// Wrapping 16-bit discontinuity epoch per entity slot (`100 KiB` `.bss`), incremented on
+    /// spawn, despawn, teleport, renderable toggle, and hierarchy snap resets.
+    pub pose_epoch: [u16; WORLD_MAX_ENTITIES],
     /// Base unpadded sphere radius per entity slot (used when syncing awake Rapier bodies).
     pub base_radius: [f32; WORLD_MAX_ENTITIES],
-    /// Archetype `(mesh_id, material_id)` table indexed by `bucket_id` (`0..32`).
+    /// Archetype `(mesh_id, material_id)` table indexed by `bucket_id` (`0..64`).
     pub cohorts: [CohortArchetype; WORLD_COHORT_BUCKETS],
 
     // Hierarchical Component & Tier Bitsets
@@ -263,6 +266,7 @@ impl AoSoAWorld {
             transforms: [KinematicsTransformChunk4::zeroed(); WORLD_MAX_CHUNKS4],
             motion: [MotionChunk4::zeroed(); WORLD_MAX_CHUNKS4],
             entity_bucket: [0u8; WORLD_MAX_ENTITIES],
+            pose_epoch: [0u16; WORLD_MAX_ENTITIES],
             base_radius: [0.0f32; WORLD_MAX_ENTITIES],
             cohorts: [CohortArchetype {
                 mesh_id: 0,
@@ -309,6 +313,7 @@ impl AoSoAWorld {
         self.transforms.fill(KinematicsTransformChunk4::identity());
         self.motion.fill(MotionChunk4::zeroed());
         self.entity_bucket.fill(0);
+        self.pose_epoch.fill(0);
         self.base_radius.fill(0.5);
         for (i, cohort) in self.cohorts.iter_mut().enumerate() {
             *cohort = CohortArchetype {
@@ -327,6 +332,15 @@ impl AoSoAWorld {
     #[inline(always)]
     pub const fn active_entity_count(&self) -> u32 {
         self.mask_active.len()
+    }
+
+    /// Wrapping-increments the discontinuity `pose_epoch` for `idx` so GPU temporal history
+    /// invalidates `t-1` motion vectors across spawns, despawns, teleports, and pose snaps.
+    #[inline]
+    pub fn bump_pose_epoch(&mut self, idx: usize) {
+        if idx < WORLD_MAX_ENTITIES {
+            self.pose_epoch[idx] = self.pose_epoch[idx].wrapping_add(1);
+        }
     }
 
     /// Initializes an entity slot in AoSoA storage with identical `prev` and `curr` pose.
@@ -425,6 +439,7 @@ impl AoSoAWorld {
         } else {
             self.mask_renderable.remove(entity_id);
         }
+        self.bump_pose_epoch(idx);
     }
 
     /// Sets conservative motion padding (`base_radius * scale + motion_pad`) on an active entity
@@ -565,6 +580,7 @@ impl AoSoAWorld {
         } else {
             self.mask_renderable.remove(entity_id);
         }
+        self.bump_pose_epoch(idx);
     }
 
     #[inline(always)]
@@ -706,6 +722,9 @@ impl AoSoAWorld {
         t.curr_qy[lane] = safe_quat[1];
         t.curr_qz[lane] = safe_quat[2];
         t.curr_qw[lane] = safe_quat[3];
+        if snap_prev {
+            self.bump_pose_epoch(idx);
+        }
     }
 
     /// Clears all component/tier masks and resets sentinel bounds on `entity_id` without heap allocations.
@@ -730,6 +749,7 @@ impl AoSoAWorld {
         self.mask_tier_b_ballistic.remove(entity_id);
         self.mask_lod_crowd.remove(entity_id);
         self.mask_tier_b_bullets.remove(entity_id);
+        self.bump_pose_epoch(idx);
     }
 
     /// Toggles renderable culling participation for an already-spawned entity.
@@ -739,6 +759,7 @@ impl AoSoAWorld {
         if idx >= WORLD_MAX_ENTITIES {
             return;
         }
+        let was_renderable = self.mask_renderable.contains(entity_id);
         let b = &mut self.bounds[idx >> 2];
         let lane = idx & 3;
         if renderable {
@@ -747,6 +768,9 @@ impl AoSoAWorld {
         } else {
             b.bound_radius_padded[lane] = INACTIVE_BOUND_RADIUS_SENTINEL;
             self.mask_renderable.remove(entity_id);
+        }
+        if was_renderable != renderable {
+            self.bump_pose_epoch(idx);
         }
     }
 

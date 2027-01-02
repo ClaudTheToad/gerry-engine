@@ -1,7 +1,7 @@
 {
   "name": "gerry-lookdev-showcase",
   "private": true,
-  "version": "0.6.2",
+  "version": "0.6.6",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -13,13 +13,13 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@gerry-engine/gameplay": "0.6.2",
-    "@gerry-engine/runtime": "0.6.2",
+    "@gerry-engine/gameplay": "0.6.6",
+    "@gerry-engine/runtime": "0.6.6",
     "three": "0.188.0"
   },
   "devDependencies": {
-    "@gerry-engine/cli": "0.6.2",
-    "@gerry-engine/vite-plugin": "0.6.2",
+    "@gerry-engine/cli": "0.6.6",
+    "@gerry-engine/vite-plugin": "0.6.6",
     "@types/three": "0.188.0",
     "@webgpu/types": "0.1.74",
     "typescript": "5.8.3",

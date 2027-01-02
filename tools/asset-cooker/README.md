@@ -1,6 +1,6 @@
 # Gerry Engine Offline Asset Cooker (`tools/asset-cooker`)
 
-Conditioning pipeline (`v0.6.2`) for GPU-ready `.glb` meshes (**native `--cook-mesh` 3-tier LODs + meshopt quantization + `--specular-aa`** or external `gltfpack`), `.ktx2` textures (Basis Universal UASTC+Zstd & ETC1S), **GCOL v1** static collision blobs (`--cook-collision`), **soft-body Vertex Animation Textures (VAT)** (`--cook-vat`), and **single-fetch binary `.gscnb` (`gerry.gscene.bin/1`) scene bundles** (`--cook-bundle`, including `.cube` 3D LUT packing) consumed by `@gerry-engine/renderer-webgpu`, `@gerry-engine/gameplay`, and `gerry-sim`.
+Conditioning pipeline (`v0.6.6`) for GPU-ready `.glb` meshes (**native `--cook-mesh` 3-tier LODs + meshopt quantization + `--specular-aa`** or external `gltfpack`), `.ktx2` textures (Basis Universal UASTC+Zstd & ETC1S), **GCOL v1** static collision blobs (`--cook-collision`), **soft-body Vertex Animation Textures (VAT)** (`--cook-vat`), and **single-fetch binary `.gscnb` (`gerry.gscene.bin/1`) scene bundles** (`--cook-bundle`, including `.cube` 3D LUT packing) consumed by `@gerry-engine/renderer-webgpu`, `@gerry-engine/gameplay`, and `gerry-sim`.
 
 ## Prerequisites
 

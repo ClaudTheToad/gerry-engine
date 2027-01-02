@@ -82,7 +82,7 @@ async function assertCleanRuntime(page: Page, tracker: ErrorTracker): Promise<vo
 function pollOpts(
   isCiSoftware: boolean,
   hwTimeoutMs: number,
-  ciTimeoutMs = Math.max(hwTimeoutMs * 2, 60_000),
+  ciTimeoutMs = Math.max(hwTimeoutMs * 2, 90_000),
 ): { timeout: number; intervals: number[] } {
   return {
     timeout: isCiSoftware ? ciTimeoutMs : hwTimeoutMs,
@@ -90,23 +90,47 @@ function pollOpts(
   };
 }
 
+async function safeRequestMetrics(page: Page, isCiSoftware: boolean) {
+  const rpcTimeoutMs = isCiSoftware ? 90_000 : 12_000;
+  return page.evaluate(
+    (timeoutMs) => (window as unknown as VfxTestWindow).__ENGINE__!.requestMetrics(timeoutMs),
+    rpcTimeoutMs,
+  );
+}
+
 async function waitForNextFrames(
   page: Page,
   deltaFrames: number,
   isCiSoftware: boolean,
 ): Promise<number> {
-  const start = await page.evaluate(
-    () => (window as unknown as VfxTestWindow).__ENGINE__!.requestMetrics(),
-  );
+  let startFrame = -1;
   await expect
     .poll(
-      async () =>
-        (await page.evaluate(() => (window as unknown as VfxTestWindow).__ENGINE__!.requestMetrics()))
-          .frameIndex,
-      pollOpts(isCiSoftware, 12_000, 60_000),
+      async () => {
+        try {
+          const metrics = await safeRequestMetrics(page, isCiSoftware);
+          startFrame = metrics.frameIndex;
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      pollOpts(isCiSoftware, 15_000, 90_000),
     )
-    .toBeGreaterThanOrEqual(start.frameIndex + deltaFrames);
-  return start.frameIndex + deltaFrames;
+    .toBe(true);
+  await expect
+    .poll(
+      async () => {
+        try {
+          return (await safeRequestMetrics(page, isCiSoftware)).frameIndex;
+        } catch {
+          return -1;
+        }
+      },
+      pollOpts(isCiSoftware, 15_000, 90_000),
+    )
+    .toBeGreaterThanOrEqual(startFrame + deltaFrames);
+  return startFrame + deltaFrames;
 }
 
 async function getRenderBreakdown(

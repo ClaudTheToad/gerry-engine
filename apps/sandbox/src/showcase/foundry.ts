@@ -1,5 +1,6 @@
 import { createGame, type GameHandle } from '@gerry-engine/gameplay';
 import type { ParsedEngineUrlFlags } from '@gerry-engine/runtime/flags';
+import { createStaticBootCurtainController } from './boot-curtain';
 import { FOUNDRY_MANIFEST } from './foundry.manifest';
 import type { FoundryUiController } from './foundry-ui';
 
@@ -43,37 +44,52 @@ export async function startFoundryShowcase(
   let uiController: FoundryUiController | null = null;
   let gameHandle: GameHandle | null = null;
   let lastAutoLockFps = !initialTour;
+  const bootCurtain = createStaticBootCurtainController(opts.canvas.ownerDocument);
   const bootStartMs = performance.now();
 
-  const handle = await createGame({
-    canvas: opts.canvas,
-    uiMount: opts.uiMount,
-    wasmBaseUrl: opts.wasmBaseUrl,
-    probe: probeEnabled,
-    inspector: inspectorEnabled,
-    quality: opts.flags.quality,
-    aiQuality: opts.flags.aiQuality,
-    seed: opts.flags.seed ?? undefined,
-    tour: initialTour,
-    manifest: FOUNDRY_MANIFEST,
-    sceneUrl: `${assetsBaseUrl}/${bundleMode ? 'foundry-breach.gscnb' : 'foundry-breach.gscene.json'}`,
-    skipDefaultStaticArchitectureMesh: true,
-    autoLockOnCanvasClick: !initialTour,
-    game: () => import('./foundry.game'),
-    worker: () =>
-      new Worker(new URL('./foundry.worker.ts', import.meta.url), {
-        type: 'module',
-      }),
-    onUiState: (slots) => {
-      const isFreeFps = (slots[1] ?? 0) >= 0.5;
-      if (isFreeFps !== lastAutoLockFps) {
-        lastAutoLockFps = isFreeFps;
-        gameHandle?.setAutoLockOnCanvasClick(isFreeFps);
-      }
-      uiController?.syncFromUiState(slots);
-    },
-    onRuntimeError: opts.onRuntimeError,
-  });
+  let handle: GameHandle;
+  try {
+    handle = await createGame({
+      canvas: opts.canvas,
+      uiMount: opts.uiMount,
+      wasmBaseUrl: opts.wasmBaseUrl,
+      probe: probeEnabled,
+      inspector: inspectorEnabled,
+      quality: opts.flags.quality,
+      aiQuality: opts.flags.aiQuality,
+      seed: opts.flags.seed ?? undefined,
+      tour: initialTour,
+      polish: {
+        enabled: opts.flags.polish,
+        governorMode: opts.flags.governor,
+      },
+      lockCull: opts.flags.lockCull,
+      loadingScreen: bootCurtain.hasStaticCurtain ? false : { title: 'The Foundry Breach' },
+      onBootProgress: (progress) => bootCurtain.update(progress),
+      manifest: FOUNDRY_MANIFEST,
+      sceneUrl: `${assetsBaseUrl}/${bundleMode ? 'foundry-breach.gscnb' : 'foundry-breach.gscene.json'}`,
+      skipDefaultStaticArchitectureMesh: true,
+      autoLockOnCanvasClick: !initialTour,
+      game: () => import('./foundry.game'),
+      worker: () =>
+        new Worker(new URL('./foundry.worker.ts', import.meta.url), {
+          type: 'module',
+        }),
+      onUiState: (slots) => {
+        const isFreeFps = (slots[1] ?? 0) >= 0.5;
+        if (isFreeFps !== lastAutoLockFps) {
+          lastAutoLockFps = isFreeFps;
+          gameHandle?.setAutoLockOnCanvasClick(isFreeFps);
+        }
+        uiController?.syncFromUiState(slots);
+      },
+      onRuntimeError: opts.onRuntimeError,
+    });
+  } catch (err) {
+    bootCurtain.hide();
+    throw err;
+  }
+  bootCurtain.hide();
   gameHandle = handle;
 
   const assetLoadMs = Math.round(performance.now() - bootStartMs);

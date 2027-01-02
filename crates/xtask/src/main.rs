@@ -83,6 +83,14 @@ const fn is_allowed_presentation_relaxed_op(sub: u32) -> bool {
     matches!(sub, 0x105 | 0x106)
 }
 
+#[inline]
+fn is_forbidden_polish_relaxed_symbol(name: &str) -> bool {
+    name.contains("gerry_polish")
+        || name.contains("::polish::")
+        || name.contains("polish_")
+        || (name.starts_with("_ZN") && name.contains("6polish"))
+}
+
 fn workspace_root() -> PathBuf {
     if let Ok(cwd) = std::env::current_dir() {
         if cwd.join("Cargo.toml").is_file() && cwd.join("crates/gerry-abi/Cargo.toml").is_file() {
@@ -274,6 +282,13 @@ fn run_codegen_abi(check_only: bool) -> Result<(), String> {
                 .join("abi.generated.ts"),
             codegen::generate_audio_host_abi_typescript(),
         ),
+        (
+            root.join("packages")
+                .join("cli")
+                .join("src")
+                .join("abi-constants.generated.mjs"),
+            codegen::generate_cli_abi_constants_mjs(),
+        ),
     ];
 
     if check_only {
@@ -326,6 +341,48 @@ struct WasmArtifactSpec<'a> {
     supports_slice: bool,
 }
 
+/// Unconditional C-ABI function exports required in every built `gerry-sim` Wasm artifact.
+const SIM_REQUIRED_EXPORTS: &[&str] = &[
+    "sim_abi_version",
+    "sim_abi_layout_hash_lo",
+    "sim_abi_layout_hash_hi",
+    "sim_build_caps",
+    "sim_diagnostics_ptr",
+    "sim_init",
+    "sim_init_configured",
+    "sim_step_frame",
+    "sim_step_ticks",
+    "sim_feature_table_ptr",
+    "sim_feature_table_len",
+    "sim_config_ptr",
+    "sim_build_tables_ptr",
+    "polish_snapshot_ptr",
+    "polish_cmd_ring_ptr",
+];
+
+/// Unconditional C-ABI function exports required in both `gerry_audio_dsp.wasm` and
+/// `gerry_audio_dsp.lite.wasm`.
+const AUDIO_REQUIRED_EXPORTS: &[&str] = &[
+    "dsp_abi_version",
+    "dsp_abi_layout_hash_lo",
+    "dsp_abi_layout_hash_hi",
+    "dsp_query_caps",
+    "dsp_validate_spsc_header",
+    "dsp_init",
+    "dsp_inbox_ptr",
+    "dsp_telemetry_ptr",
+    "dsp_out_l_ptr",
+    "dsp_out_r_ptr",
+    "dsp_slab_ptr",
+    "dsp_slab_capacity_bytes",
+    "dsp_user_slab_offset",
+    "dsp_active_voice_count",
+    "dsp_commit_asset_direct",
+    "dsp_report_underrun",
+    "dsp_report_overrun",
+    "dsp_process_quantum",
+];
+
 fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
     let sim_memory_bytes = u64::from(sim_memory_pages) * 65_536;
     const SIM_TARGET_FEATURES: &str =
@@ -342,7 +399,7 @@ fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
             memory_bytes: sim_memory_bytes,
             max_data_bytes: MAX_SIM_DATA_BYTES,
             max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
-            required_exports: &["sim_abi_version"],
+            required_exports: SIM_REQUIRED_EXPORTS,
             relaxed_simd: false,
             supports_deterministic: true,
             supports_slice: true,
@@ -358,7 +415,7 @@ fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
             memory_bytes: sim_memory_bytes,
             max_data_bytes: MAX_SIM_DATA_BYTES,
             max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
-            required_exports: &["sim_abi_version"],
+            required_exports: SIM_REQUIRED_EXPORTS,
             relaxed_simd: true,
             supports_deterministic: true,
             supports_slice: true,
@@ -374,7 +431,7 @@ fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
             memory_bytes: sim_memory_bytes,
             max_data_bytes: MAX_SIM_DATA_BYTES,
             max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
-            required_exports: &["sim_abi_version"],
+            required_exports: SIM_REQUIRED_EXPORTS,
             relaxed_simd: false,
             supports_deterministic: true,
             supports_slice: false,
@@ -390,7 +447,7 @@ fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
             memory_bytes: sim_memory_bytes,
             max_data_bytes: MAX_SIM_DATA_BYTES,
             max_func_body_bytes: Some(MAX_SIM_FN_BYTES),
-            required_exports: &["sim_abi_version"],
+            required_exports: SIM_REQUIRED_EXPORTS,
             relaxed_simd: true,
             supports_deterministic: true,
             supports_slice: false,
@@ -406,7 +463,7 @@ fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
             memory_bytes: u64::from(AUDIO_WASM_MEMORY_BYTES),
             max_data_bytes: MAX_DSP_DATA_BYTES,
             max_func_body_bytes: None,
-            required_exports: &["dsp_abi_version"],
+            required_exports: AUDIO_REQUIRED_EXPORTS,
             relaxed_simd: false,
             supports_deterministic: false,
             supports_slice: false,
@@ -422,7 +479,7 @@ fn build_wasm_specs(sim_memory_pages: u32) -> [WasmArtifactSpec<'static>; 6] {
             memory_bytes: 320 * 65_536,
             max_data_bytes: MAX_DSP_DATA_BYTES,
             max_func_body_bytes: None,
-            required_exports: &["dsp_abi_version"],
+            required_exports: AUDIO_REQUIRED_EXPORTS,
             relaxed_simd: false,
             supports_deterministic: false,
             supports_slice: false,
@@ -1756,6 +1813,26 @@ fn verify_wasm_binary(
                 }
             }
 
+            // 1B. Explicitly forbid ANY polish symbol (`gerry_polish`, `::polish::`, `polish_`,
+            //     or mangled `6polish`) from containing relaxed-simd opcodes, even if its name
+            //     also happened to match a presentation substring.
+            for (&func_idx, ops) in &relaxed_by_func {
+                let forbidden_polish_debug = debug_func_names
+                    .get(&func_idx)
+                    .is_some_and(|n| is_forbidden_polish_relaxed_symbol(n));
+                let forbidden_polish_export = export_func_names
+                    .get(&func_idx)
+                    .is_some_and(|exps| exps.iter().any(|n| is_forbidden_polish_relaxed_symbol(n)));
+                if forbidden_polish_debug || forbidden_polish_export {
+                    let hex_ops: Vec<String> = ops.iter().map(|o| format!("0x{o:x}")).collect();
+                    return Err(format!(
+                        "{name}: polish code MUST NOT emit relaxed-simd opcodes [{}] in {} (gerry_polish / ::polish:: / polish_ strictly forbidden from relaxed-simd)!",
+                        hex_ops.join(", "),
+                        describe_func(func_idx),
+                    ));
+                }
+            }
+
             // 2. When a Wasm `name` section is present, EVERY function containing `0x105`/`0x106`
             //    (exported OR internal) MUST match `allowed_name_substrings` — rejecting any
             //    non-exported physics/acoustics/simulation callee that leaked FMA relaxed ops!
@@ -2182,6 +2259,13 @@ mod tests {
         }
         assert_eq!(custom_specs[4].memory_pages, AUDIO_WASM_MEMORY_PAGES);
         assert_eq!(custom_specs[5].memory_pages, 320);
+
+        for sim_spec in &default_specs[0..4] {
+            assert_eq!(sim_spec.required_exports, SIM_REQUIRED_EXPORTS);
+        }
+        for audio_spec in &default_specs[4..6] {
+            assert_eq!(audio_spec.required_exports, AUDIO_REQUIRED_EXPORTS);
+        }
     }
 
     #[test]
@@ -2885,14 +2969,21 @@ mod tests {
         let wasm_dir = workspace_root().join("packages").join("abi").join("wasm");
         let sim_path = wasm_dir.join("gerry_sim_simd128.wasm");
         if sim_path.is_file() {
+            const MAX_SIM_WASM_BYTES: usize = 2_621_440;
             let bytes = fs::read(&sim_path).expect("read gerry_sim_simd128.wasm");
+            assert!(
+                bytes.len() <= MAX_SIM_WASM_BYTES,
+                "gerry_sim_simd128.wasm size regression: {} B exceeds guardrail ceiling {} B",
+                bytes.len(),
+                MAX_SIM_WASM_BYTES
+            );
             let summary = verify_wasm_binary(
                 "gerry_sim_simd128.wasm",
                 &bytes,
                 SIM_WASM_MEMORY_PAGES,
                 MAX_SIM_DATA_BYTES,
                 Some(MAX_SIM_FN_BYTES),
-                &["sim_abi_version"],
+                SIM_REQUIRED_EXPORTS,
                 RelaxedSimdPolicy::ForbidAll,
                 &[],
             )
@@ -2914,7 +3005,7 @@ mod tests {
                 SIM_WASM_MEMORY_PAGES,
                 MAX_SIM_DATA_BYTES,
                 Some(MAX_SIM_FN_BYTES),
-                &["sim_abi_version"],
+                SIM_REQUIRED_EXPORTS,
                 RelaxedSimdPolicy::PresentationFmaOnly {
                     allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
                     allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
@@ -2947,7 +3038,7 @@ mod tests {
                 SIM_WASM_MEMORY_PAGES,
                 MAX_SIM_DATA_BYTES,
                 Some(MAX_SIM_FN_BYTES),
-                &["sim_abi_version"],
+                SIM_REQUIRED_EXPORTS,
                 RelaxedSimdPolicy::ForbidAll,
                 &[],
             )
@@ -2969,7 +3060,7 @@ mod tests {
                 SIM_WASM_MEMORY_PAGES,
                 MAX_SIM_DATA_BYTES,
                 Some(MAX_SIM_FN_BYTES),
-                &["sim_abi_version"],
+                SIM_REQUIRED_EXPORTS,
                 RelaxedSimdPolicy::PresentationFmaOnly {
                     allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
                     allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
@@ -3002,7 +3093,7 @@ mod tests {
                 AUDIO_WASM_MEMORY_PAGES,
                 MAX_DSP_DATA_BYTES,
                 None,
-                &["dsp_abi_version"],
+                AUDIO_REQUIRED_EXPORTS,
                 RelaxedSimdPolicy::ForbidAll,
                 &[],
             )
@@ -3024,7 +3115,7 @@ mod tests {
                 320,
                 MAX_DSP_DATA_BYTES,
                 None,
-                &["dsp_abi_version"],
+                AUDIO_REQUIRED_EXPORTS,
                 RelaxedSimdPolicy::ForbidAll,
                 &[],
             )
@@ -3173,6 +3264,105 @@ mod tests {
                 "audio-host ABI subset leaked private symbol `{forbidden}`"
             );
         }
+    }
+
+    #[test]
+    fn wasm_verifier_rejects_polish_symbols_in_relaxed_simd_even_if_named_like_presentation() {
+        let mut fma_instrs = Vec::new();
+        for _ in 0..3 {
+            fma_instrs.extend_from_slice(&[0xfd, 0x0c]);
+            fma_instrs.extend_from_slice(&[0u8; 16]);
+        }
+        fma_instrs.extend_from_slice(&[0xfd, 0x85, 0x02, 0x1a]); // 0x105 f32x4.relaxed_madd + drop
+
+        let policy = RelaxedSimdPolicy::PresentationFmaOnly {
+            allowed_name_substrings: ALLOWED_RELAXED_PRESENTATION_NAMES,
+            allowed_relaxed_exports: ALLOWED_RELAXED_EXPORTS,
+            max_relaxed_funcs: Some(4),
+            max_relaxed_ops: None,
+        };
+
+        for (case_label, export_name, debug_name) in [
+            (
+                "gerry_polish crate debug symbol (even containing frustum_cull)",
+                "sim_step_frame",
+                "gerry_polish::frustum_cull_helper",
+            ),
+            (
+                "::polish:: module path",
+                "sim_step_frame",
+                "gerry_sim::polish::update_governor",
+            ),
+            (
+                "legacy mangled ::polish:: symbol",
+                "sim_step_frame",
+                "_ZN9gerry_sim6polish15update_governorE",
+            ),
+            (
+                "polish_ prefix debug symbol",
+                "sim_step_frame",
+                "polish_step_residency",
+            ),
+        ] {
+            let wasm = build_synthetic_wasm(
+                1,
+                0x01,
+                512,
+                true,
+                false,
+                &[(export_name, 0)],
+                &[&[0x10, 0x01], &fma_instrs],
+                None,
+                Some(&[(0, export_name), (1, debug_name)]),
+            );
+            let err = verify_wasm_binary(
+                "polish_relaxed.wasm",
+                &wasm,
+                512,
+                MAX_SIM_DATA_BYTES,
+                Some(MAX_SIM_FN_BYTES),
+                &[],
+                policy,
+                &[],
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("polish code MUST NOT emit relaxed-simd opcodes")
+                    && err.contains("0x105"),
+                "Case `{case_label}` should trigger explicit polish relaxed-simd rejection, got: {err}"
+            );
+        }
+
+        // Even on a stripped binary (no `name` section), an export symbol matching `polish_`
+        // with relaxed-simd ops MUST trigger the explicit polish rejection!
+        let stripped_polish_export = build_synthetic_wasm(
+            1,
+            0x01,
+            512,
+            true,
+            false,
+            &[("polish_cull_fast", 0)],
+            &[&fma_instrs],
+            None,
+            None,
+        );
+        let err_export = verify_wasm_binary(
+            "stripped_polish_export.wasm",
+            &stripped_polish_export,
+            512,
+            MAX_SIM_DATA_BYTES,
+            Some(MAX_SIM_FN_BYTES),
+            &[],
+            policy,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_export.contains("polish code MUST NOT emit relaxed-simd opcodes")
+                && err_export.contains("polish_cull_fast")
+                && err_export.contains("0x105"),
+            "Expected stripped polish export relaxed-simd rejection, got: {err_export}"
+        );
     }
 
     #[test]

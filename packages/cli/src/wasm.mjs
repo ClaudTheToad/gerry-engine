@@ -25,6 +25,7 @@ import {
   sha256File,
 } from './fs-utils.mjs';
 import {
+  LOCK_TAG_RE,
   loadGerryConfig,
   loadLockFile,
   readVerifiedStamp,
@@ -269,7 +270,7 @@ export async function downloadVerifiedFile({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxRetries = DEFAULT_MAX_RETRIES,
   fallbackMaxBytes = DEFAULT_FALLBACK_MAX_BYTES,
-  userAgent = 'gerry-cli/0.6.2',
+  userAgent = 'gerry-cli/0.6.6',
 }) {
   if (typeof fetchImpl !== 'function') {
     throw new WasmDownloadError('No fetch implementation available.');
@@ -393,6 +394,30 @@ export async function downloadVerifiedFile({
 }
 
 export function buildGhAttestationArgs({ filePath, lock, bundlePath = null }) {
+  if (!lock || typeof lock !== 'object') {
+    throw new WasmDownloadError('Invalid lockfile metadata passed to buildGhAttestationArgs.');
+  }
+  if (typeof lock.tag !== 'string' || !LOCK_TAG_RE.test(lock.tag) || lock.tag.includes('..')) {
+    throw new WasmDownloadError(`Refusing unsafe lockfile tag '${String(lock.tag)}' in gh attestation args.`);
+  }
+  if (
+    typeof lock.repo !== 'string' ||
+    !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(lock.repo) ||
+    lock.repo.includes('..')
+  ) {
+    throw new WasmDownloadError(`Refusing unsafe lockfile repo '${String(lock.repo)}' in gh attestation args.`);
+  }
+  if (
+    typeof lock.signerWorkflow !== 'string' ||
+    !lock.signerWorkflow.startsWith(`${lock.repo}/`) ||
+    lock.signerWorkflow.startsWith('-') ||
+    lock.signerWorkflow.includes('..') ||
+    /\s/.test(lock.signerWorkflow)
+  ) {
+    throw new WasmDownloadError(
+      `Refusing unsafe signerWorkflow '${String(lock.signerWorkflow)}' in gh attestation args.`,
+    );
+  }
   const args = [
     'attestation',
     'verify',
@@ -445,8 +470,16 @@ function isTruthyFlag(val) {
 export async function ensureWasm(options = {}) {
   const env = options.env ?? process.env;
   const projectRoot = resolve(options.projectRoot ?? findProjectRoot(options.cwd ?? process.cwd()));
-  const { lock, lockPath } = loadLockFile(projectRoot, options.lockPath);
   const { config } = loadGerryConfig(projectRoot, options.configPath);
+  const allowCustomRepo = Boolean(
+    options.allowCustomRepo || isTruthyFlag(env.GERRY_ALLOW_CUSTOM_REPO),
+  );
+  const { lock, lockPath } = loadLockFile(projectRoot, options.lockPath, {
+    config,
+    allowCustomRepo,
+    allowedRepos: options.allowedRepos,
+    allowedSignerWorkflows: options.allowedSignerWorkflows,
+  });
 
   const offline = Boolean(options.offline || isTruthyFlag(env.GERRY_OFFLINE));
   const strict = Boolean(
@@ -483,21 +516,56 @@ export async function ensureWasm(options = {}) {
         break;
       }
       if (file.sha256) {
+        if (!SHA256_HEX_RE.test(file.sha256)) {
+          throw new WasmDownloadError(
+            `gerry.lock.json entry '${file.name}' has invalid sha256 checksum.`,
+          );
+        }
         const actual = await sha256File(target);
         if (actual !== file.sha256) {
           throw new WasmIntegrityError(file.name, file.sha256, actual);
         }
+      } else if (strict || requireAttestation) {
+        throw new WasmDownloadError(
+          `gerry.lock.json entry '${file.name}' has no pinned sha256 checksum (required in strict mode when using GERRY_WASM_DIR).`,
+        );
       }
       verifiedFiles.push(target);
     }
     const requiredCount = lock.files.filter((f) => !f.optional).length;
     if (allPresentAndValid && verifiedFiles.length >= requiredCount) {
+      let attested = false;
+      if (requireAttestation) {
+        const stamp = readVerifiedStamp(projectRoot, lock);
+        if (stamp) {
+          attested = true;
+        } else {
+          const bundlePath =
+            options.bundlePath ??
+            (lock.attestationBundle
+              ? resolveSafeArtifactPath(resolvedEnvDir, lock.attestationBundle)
+              : null);
+          verifyAttestation({
+            filePaths: verifiedFiles,
+            lock,
+            bundlePath,
+            spawnImpl: options.spawnSync ?? spawnSync,
+            cwd: projectRoot,
+          });
+          writeVerifiedStamp(
+            projectRoot,
+            lock,
+            bundlePath && existsSync(bundlePath) ? 'gh-bundle' : 'gh-api',
+          );
+          attested = true;
+        }
+      }
       return {
         wasmDir: resolvedEnvDir,
         cacheHit: true,
         source: 'env:GERRY_WASM_DIR',
         files: verifiedFiles,
-        attested: false,
+        attested,
         lockPath,
       };
     }
@@ -527,8 +595,8 @@ export async function ensureWasm(options = {}) {
     const actualSha = await sha256File(destPath);
     if (actualSha !== file.sha256) {
       if (!forceDownload) {
-        // Tampered or mismatched cached binary must either fail loudly or re-fetch if force
-        missingOrStale.push({ file, destPath, hadHashMismatch: actualSha });
+        // Tampered or mismatched cached binary must fail loudly unless --force is explicitly passed.
+        throw new WasmIntegrityError(file.name, file.sha256, actualSha);
       }
     }
     cachedPaths.push(destPath);
@@ -700,8 +768,16 @@ export async function fetchWasm(options = {}) {
 export async function verifyWasm(options = {}) {
   const env = options.env ?? process.env;
   const projectRoot = resolve(options.projectRoot ?? findProjectRoot(options.cwd ?? process.cwd()));
-  const { lock, lockPath } = loadLockFile(projectRoot, options.lockPath);
   const { config } = loadGerryConfig(projectRoot, options.configPath);
+  const allowCustomRepo = Boolean(
+    options.allowCustomRepo || isTruthyFlag(env.GERRY_ALLOW_CUSTOM_REPO),
+  );
+  const { lock, lockPath } = loadLockFile(projectRoot, options.lockPath, {
+    config,
+    allowCustomRepo,
+    allowedRepos: options.allowedRepos,
+    allowedSignerWorkflows: options.allowedSignerWorkflows,
+  });
   const wasmDir =
     options.wasmDir ??
     (env.GERRY_WASM_DIR?.trim()
@@ -765,8 +841,16 @@ export async function verifyWasm(options = {}) {
 export async function getWasmStatus(options = {}) {
   const env = options.env ?? process.env;
   const projectRoot = resolve(options.projectRoot ?? findProjectRoot(options.cwd ?? process.cwd()));
-  const { lock, lockPath } = loadLockFile(projectRoot, options.lockPath);
   const { config } = loadGerryConfig(projectRoot, options.configPath);
+  const allowCustomRepo = Boolean(
+    options.allowCustomRepo || isTruthyFlag(env.GERRY_ALLOW_CUSTOM_REPO),
+  );
+  const { lock, lockPath } = loadLockFile(projectRoot, options.lockPath, {
+    config,
+    allowCustomRepo,
+    allowedRepos: options.allowedRepos,
+    allowedSignerWorkflows: options.allowedSignerWorkflows,
+  });
   const cacheDir = resolveWasmCacheDir(projectRoot, lock, options, config);
   const activeDir = env.GERRY_WASM_DIR?.trim()
     ? resolve(projectRoot, env.GERRY_WASM_DIR.trim())

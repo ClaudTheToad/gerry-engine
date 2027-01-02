@@ -13,7 +13,7 @@ use super::blackboard::{
     RICH_MEM_LKP_VALID, RICH_MEM_NOISE_VALID, RICH_MEM_TLS_VALID,
 };
 use super::factions::{FactionRegistry, TargetIndex};
-use crate::anim::push_game_event;
+use crate::anim::push_game_event_opt;
 use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
 use crate::entities::EntityRegistry;
 use crate::static_scene::StaticScene;
@@ -225,7 +225,7 @@ pub fn step_noise_events<F: FnMut(AiFlightRecord)>(
     defs: &AgentDefTable,
     factions: &FactionRegistry,
     budget: &AiBudgetConfig,
-    events: &mut GameEventBuffer,
+    mut events: Option<&mut GameEventBuffer>,
     tick: u32,
     los_rays_used: &mut u32,
     mut record_flight: F,
@@ -317,8 +317,8 @@ pub fn step_noise_events<F: FnMut(AiFlightRecord)>(
                 hot.state_timer[a_idx] = 0;
             }
 
-            push_game_event(
-                events,
+            push_game_event_opt(
+                events.as_deref_mut(),
                 GameEvent {
                     kind: GAME_EVENT_AI_NOISE_HEARD,
                     flags: (ev.kind & 0xFF) as u8,
@@ -370,7 +370,7 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
     factions: &mut FactionRegistry,
     target_index: &TargetIndex<'_>,
     budget: &AiBudgetConfig,
-    events: &mut GameEventBuffer,
+    mut events: Option<&mut GameEventBuffer>,
     tick: u32,
     los_rays_used: &mut u32,
     mut record_flight: F,
@@ -427,8 +427,8 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
                 r.mem_flags &= !(RICH_MEM_HAS_LOS | RICH_MEM_TLS_VALID | RICH_MEM_LKP_VALID);
                 r.mem_flags |= RICH_MEM_BT_INTERRUPTED;
             }
-            push_game_event(
-                events,
+            push_game_event_opt(
+                events.as_deref_mut(),
                 GameEvent {
                     kind: GAME_EVENT_AI_TARGET_LOST,
                     flags: 1,
@@ -532,8 +532,8 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
                             r.forget_ttl_ticks = def.forget_ttl_ticks;
                         }
                         if acquired_new {
-                            push_game_event(
-                                events,
+                            push_game_event_opt(
+                                events.as_deref_mut(),
                                 GameEvent {
                                     kind: GAME_EVENT_AI_TARGET_ACQUIRED,
                                     flags: 0,
@@ -586,8 +586,8 @@ pub fn step_vision_and_memory<F: FnMut(AiFlightRecord)>(
                         r.mem_flags &= !(RICH_MEM_TLS_VALID | RICH_MEM_LKP_VALID);
                         r.mem_flags |= RICH_MEM_BT_INTERRUPTED;
                         factions.tokens.release_all_for_agent(agent_idx);
-                        push_game_event(
-                            events,
+                        push_game_event_opt(
+                            events.as_deref_mut(),
                             GameEvent {
                                 kind: GAME_EVENT_AI_TARGET_LOST,
                                 flags: 0,

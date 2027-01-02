@@ -5,6 +5,7 @@ import {
   MeshPhysicalNodeMaterial,
   MeshStandardNodeMaterial,
   StorageBufferAttribute,
+  StorageTexture,
   type ComputeNode,
   type Node,
   type NodeBuilder,
@@ -19,18 +20,31 @@ import {
   abs,
   atomicAdd,
   atomicStore,
+  bool,
+  ceil,
+  clamp,
   cross,
   dot,
   float,
+  floatBitsToUint,
+  floor,
   globalId,
   instanceIndex,
+  int,
   ivec2,
+  length,
+  log2,
   materialColor,
   materialRoughness,
+  max,
+  min,
   normalLocal,
   normalMap,
+  positionGeometry,
   positionLocal,
+  positionPrevious,
   storage,
+  sqrt,
   tangentLocal,
   texture,
   textureLoad,
@@ -39,21 +53,27 @@ import {
   uniform,
   uniformArray,
   uv,
+  uvec4,
   varying,
   vec2,
   vec3,
   vec4,
 } from 'three/tsl';
 import {
+  AI_MAX_AGENTS,
   RENDER_ANIM_MAX_INSTANCES,
   RENDER_ANIM_RECORD_FLOATS,
+  RENDER_ENTITY_META_EPOCH_SHIFT,
+  RENDER_ENTITY_META_INDEX_MASK,
+  RENDER_ENTITY_META_MAX_ENTRIES,
   RENDER_INSTANCE_FLOATS,
   RENDER_MAX_INSTANCES,
   RENDER_WEBGL2_TEX_HEIGHT,
   RENDER_WEBGL2_TEX_WIDTH,
 } from '@gerry-engine/abi';
 import type { IndirectCullStats, PbrMaterialSpec, QualityPreset } from './types.js';
-import { createVatSampleNodes } from './tsl-vat.js';
+import { createVatPositionDeltaNode, createVatSampleNodes } from './tsl-vat.js';
+import type { SharedHiZPyramidView } from './tsl-hiz-pyramid.js';
 import {
   PROCEDURAL_MATERIAL_PRESETS,
   acquireProceduralMaterialPreset,
@@ -76,11 +96,22 @@ import type { Sh9ProbeVolumeSet } from './tsl-sh9-probes.js';
 
 export const INDIRECT_DRAW_WORDS_PER_SLOT = 5 as const;
 export const INDIRECT_DEFAULT_MAX_SLOTS = 256 as const;
+export const HIZ_DEFAULT_MIN_INSTANCES = 128 as const;
+
+export const COHORT_ENTITY_HISTORY_MAX_ENTITIES = AI_MAX_AGENTS; // 51,200
+export const COHORT_ENTITY_HISTORY_STRIDE_WORDS = 12 as const; // 3 * uvec4 = 48 B
+export const COHORT_ENTITY_HISTORY_STRIDE_BYTES = 48 as const;
+export const COHORT_ENTITY_HISTORY_BYTES =
+  COHORT_ENTITY_HISTORY_MAX_ENTITIES * COHORT_ENTITY_HISTORY_STRIDE_BYTES; // 2,457,600 B (2.34 MiB)
+export const COHORT_ENTITY_META_MAX_ENTRIES = RENDER_ENTITY_META_MAX_ENTRIES; // 65,536
+export const COHORT_ENTITY_META_BYTES = COHORT_ENTITY_META_MAX_ENTRIES * 4; // 262,144 B (256 KiB)
+export const COHORT_HISTORY_VALID_BIT = 0x80000000 as const;
 
 export type CohortMaterialSpec = PbrMaterialSpec & {
   readonly visualProofMode?: boolean;
   readonly sh9Probes?: Sh9ProbeVolumeSet | null;
   readonly lodCrossFade?: IgnLodCrossFadeOptions | null;
+  readonly entityHistory?: CohortEntityHistorySystem | null;
 };
 
 export interface CohortIndirectBinding {
@@ -319,6 +350,7 @@ export function createCohortNodeMaterial(
   quality: QualityPreset = 'competitive-120hz',
   sh9Probes?: Sh9ProbeVolumeSet | null,
   lodCrossFade?: IgnLodCrossFadeOptions | null,
+  entityHistory?: CohortEntityHistorySystem | null,
 ): {
   material: MeshStandardNodeMaterial;
   uFirstInstance: UniformNode<number>;
@@ -464,10 +496,10 @@ export function createCohortNodeMaterial(
     return (uFirstInstance as unknown as Node<'uint'>).add(instanceIndex);
   };
 
-  const pullInstanceRecord = (
-    useIndirect: boolean,
+  const pullInstanceRecordAt = (
+    arenaIdx: Node<'uint'>,
   ): { posScale: Node<'vec4'>; rotQuat: Node<'vec4'> } => {
-    const baseTexel = resolveArenaIndex(useIndirect).mul(uint(2));
+    const baseTexel = arenaIdx.mul(uint(2));
     const nextTexel = baseTexel.add(uint(1));
 
     if (isWebGPU && ssboNode !== null) {
@@ -495,6 +527,11 @@ export function createCohortNodeMaterial(
       rotQuat: vec4(0, 0, 0, 1),
     };
   };
+
+  const pullInstanceRecord = (
+    useIndirect: boolean,
+  ): { posScale: Node<'vec4'>; rotQuat: Node<'vec4'> } =>
+    pullInstanceRecordAt(resolveArenaIndex(useIndirect));
 
   const readAnimRecord = (useIndirect: boolean): Node<'vec4'> => {
     if (!animStorageRes || !uAnimFirst) {
@@ -529,13 +566,26 @@ export function createCohortNodeMaterial(
 
   const vatNodesMain = buildVatNodes(indirectEnabled, mainAnimRecNode);
   const vatNodesShadow = indirectEnabled ? buildVatNodes(false, null) : vatNodesMain;
+  const effectiveEntityHistory = entityHistory ?? spec.entityHistory ?? null;
 
   mat.positionNode = Fn((builder: NodeBuilder) => {
-    const { posScale, rotQuat } = pullInstanceRecord(indirectEnabled);
-
     const nb = builder as unknown as {
       hasGeometryAttribute?: (name: string) => boolean;
+      needsPreviousData?: () => boolean;
     };
+    const needPrevData = Boolean(
+      isWebGPU &&
+        effectiveEntityHistory &&
+        effectiveEntityHistory.isSupported &&
+        nb?.needsPreviousData?.() === true,
+    );
+    const arenaIdx = needPrevData
+      ? resolveArenaIndex(indirectEnabled).toConst('cohortArenaIdx')
+      : null;
+    const { posScale, rotQuat } = arenaIdx
+      ? pullInstanceRecordAt(arenaIdx)
+      : pullInstanceRecord(indirectEnabled);
+
     const localPos = vatNodesMain
       ? positionLocal.add(vatNodesMain.positionDeltaNode)
       : positionLocal;
@@ -548,7 +598,61 @@ export function createCohortNodeMaterial(
       tangentLocal.assign(quatRotateTSL(rotQuat, tangentLocal));
     }
 
-    return quatRotateTSL(rotQuat, localPos.mul(posScale.w)).add(posScale.xyz);
+    const currWorldPos = quatRotateTSL(rotQuat, localPos.mul(posScale.w)).add(posScale.xyz);
+
+    if (needPrevData && effectiveEntityHistory && arenaIdx) {
+      const currWorldPosVar = currWorldPos.toConst('cohortCurrWorldPos');
+      const prevWorldPos = currWorldPosVar.toVar('cohortPrevWorldPos');
+      const readNodes = effectiveEntityHistory.acquireReadNodes();
+      if (readNodes) {
+        const metaWord = readNodes.entityMetaReadNode.element(arenaIdx).toConst();
+        const entityIdx = metaWord.bitAnd(uint(RENDER_ENTITY_META_INDEX_MASK)).toConst();
+        const currEpoch = metaWord.shiftRight(uint(RENDER_ENTITY_META_EPOCH_SHIFT)).toConst();
+        const validEpochTag = currEpoch.bitOr(uint(COHORT_HISTORY_VALID_BIT)).toConst();
+
+        const canLookup = readNodes.uHistoryValid
+          .notEqual(uint(0))
+          .and(readNodes.uFrameIndex.greaterThan(uint(0)))
+          .and(entityIdx.lessThan(uint(readNodes.maxEntities)));
+
+        If(canLookup, () => {
+          const baseIdx = entityIdx.mul(uint(3)).toConst();
+          const h2 = readNodes.entityHistoryReadNode.element(baseIdx.add(uint(2))).toConst();
+          const expectedPrevFrame = readNodes.uFrameIndex.sub(uint(1));
+          const historyMatches = h2.z
+            .equal(validEpochTag)
+            .and(h2.w.equal(expectedPrevFrame));
+
+          If(historyMatches, () => {
+            const h0 = readNodes.entityHistoryReadNode.element(baseIdx).toConst();
+            const h1 = readNodes.entityHistoryReadNode.element(baseIdx.add(uint(1))).toConst();
+            const prevPosScale = uintBitsToFloat(h0) as unknown as Node<'vec4'>;
+            const prevQuat = uintBitsToFloat(h1) as unknown as Node<'vec4'>;
+
+            let prevLocalPos: Node<'vec3'> = positionGeometry as unknown as Node<'vec3'>;
+            if (spec.vat && vatNodesMain) {
+              const prevClipPhaseA = uintBitsToFloat(h2.x) as unknown as Node<'float'>;
+              const prevClipBlendB = uintBitsToFloat(h2.y) as unknown as Node<'float'>;
+              const prevVatDelta = createVatPositionDeltaNode(
+                spec.vat,
+                prevClipPhaseA,
+                prevClipBlendB,
+                vatNodesMain.clipTableNode,
+              );
+              prevLocalPos = positionGeometry.add(prevVatDelta) as unknown as Node<'vec3'>;
+            }
+
+            prevWorldPos.assign(
+              quatRotateTSL(prevQuat, prevLocalPos.mul(prevPosScale.w)).add(prevPosScale.xyz),
+            );
+          });
+        });
+      }
+      positionPrevious.assign(prevWorldPos);
+      return currWorldPosVar;
+    }
+
+    return currWorldPos;
   })();
 
   // Lean position-only TRS(+VAT posDelta) pull for CSM/spot shadow passes (direct arena range,
@@ -683,6 +787,7 @@ export function createCohortShell(
   quality: QualityPreset = 'competitive-120hz',
   sh9Probes?: Sh9ProbeVolumeSet | null,
   lodCrossFade?: IgnLodCrossFadeOptions | null,
+  entityHistory?: CohortEntityHistorySystem | null,
 ): CohortShellHandle {
   const instGeom = new THREE.InstancedBufferGeometry();
   instGeom.name = `CohortInstGeom_m${meshId}_mat${materialId}`;
@@ -705,6 +810,7 @@ export function createCohortShell(
       quality,
       sh9Probes,
       lodCrossFade,
+      entityHistory,
     );
 
   const mesh = new THREE.Mesh(instGeom, material);
@@ -859,14 +965,241 @@ function floatToU32Bits(v: number): number {
   return _f32ToU32ScratchU[0] ?? 0;
 }
 
+function maxUintNode(a: Node<'uint'>, b: Node<'uint'>): Node<'uint'> {
+  return max(
+    a as unknown as Node<'float'>,
+    b as unknown as Node<'float'>,
+  ) as unknown as Node<'uint'>;
+}
+
+function clampIntNode(
+  v: Node<'int'>,
+  lo: Node<'int'>,
+  hi: Node<'int'>,
+): Node<'int'> {
+  return clamp(
+    v as unknown as Node<'float'>,
+    lo as unknown as Node<'float'>,
+    hi as unknown as Node<'float'>,
+  ) as unknown as Node<'int'>;
+}
+
+function createPlaceholderHiZFarTexture(): StorageTexture {
+  const tex = new StorageTexture(1, 1);
+  tex.name = 'CohortIndirectCuller / PlaceholderHiZFar';
+  tex.format = THREE.RedFormat;
+  tex.type = THREE.FloatType;
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.generateMipmaps = true;
+  tex.mipmapsAutoUpdate = false;
+  return tex;
+}
+
+export interface CohortIndirectCullerOptions {
+  readonly enableHiZOcclusion?: boolean | 'auto';
+  readonly hiZMinInstances?: number;
+  readonly hiZView?: SharedHiZPyramidView | null;
+}
+
+export interface MaraMcGuireHiZOcclusionParams {
+  readonly worldCenter: readonly [number, number, number];
+  readonly worldRadius: number;
+  readonly viewMatrix: THREE.Matrix4;
+  readonly projMatrix: THREE.Matrix4;
+  readonly cameraNear: number;
+  readonly hiZWidth: number;
+  readonly hiZHeight: number;
+  readonly mipTexels: readonly Float32Array[];
+  readonly mipDimensions: readonly (readonly [number, number])[];
+  readonly reversedDepthBuffer?: boolean;
+}
+
+export interface MaraMcGuireHiZOcclusionResult {
+  readonly visible: boolean;
+  readonly culled: boolean;
+  readonly nearGuardTriggered: boolean;
+  readonly mipLevel: number;
+  readonly uvRect: readonly [number, number, number, number];
+  readonly zSphereClosest: number;
+  readonly tileFarZ: number;
+}
+
 /**
- * WebGPU secondary compute frustum-culling + indirect draw compaction pass (`drawIndexedIndirect` / `drawIndirect`).
+ * Pure CPU reference of the Mara & McGuire (2013) conservative perspective sphere-to-AABB
+ * Hi-Z occlusion test running inside `CohortIndirectCuller.cullComputeNode`.
+ */
+export function testSphereHiZOcclusionMaraMcGuireCpu(
+  params: MaraMcGuireHiZOcclusionParams,
+): MaraMcGuireHiZOcclusionResult {
+  const reversedDepth = params.reversedDepthBuffer ?? true;
+  const radius = Math.max(0.05, params.worldRadius);
+  const ve = params.viewMatrix.elements;
+  const wx = params.worldCenter[0];
+  const wy = params.worldCenter[1];
+  const wz = params.worldCenter[2];
+
+  const vx = ve[0]! * wx + ve[4]! * wy + ve[8]! * wz + ve[12]!;
+  const vy = ve[1]! * wx + ve[5]! * wy + ve[9]! * wz + ve[13]!;
+  const vz = ve[2]! * wx + ve[6]! * wy + ve[10]! * wz + ve[14]!;
+  const d = -vz;
+  const lenVc = Math.hypot(vx, vy, vz);
+
+  if (
+    d - radius <= params.cameraNear * 1.05 ||
+    lenVc <= radius * 1.05 ||
+    params.mipTexels.length === 0
+  ) {
+    return {
+      visible: true,
+      culled: false,
+      nearGuardTriggered: true,
+      mipLevel: 0,
+      uvRect: [0, 0, 1, 1],
+      zSphereClosest: reversedDepth ? 1 : 0,
+      tileFarZ: reversedDepth ? 0 : 1,
+    };
+  }
+
+  const r2 = radius * radius;
+  const d2 = d * d;
+  const invDenom = 1 / Math.max(1e-8, d2 - r2);
+  const tx = Math.sqrt(Math.max(1e-8, vx * vx + d2 - r2));
+  const ty = Math.sqrt(Math.max(1e-8, vy * vy + d2 - r2));
+
+  const slopeMinX = (vx * d - radius * tx) * invDenom;
+  const slopeMaxX = (vx * d + radius * tx) * invDenom;
+  const slopeMinY = (vy * d - radius * ty) * invDenom;
+  const slopeMaxY = (vy * d + radius * ty) * invDenom;
+
+  const pe = params.projMatrix.elements;
+  const clipMinX = pe[0]! * slopeMinX + pe[4]! * slopeMinY - pe[8]!;
+  const clipMinY = pe[1]! * slopeMinX + pe[5]! * slopeMinY - pe[9]!;
+  const clipMinW = Math.max(1e-6, pe[3]! * slopeMinX + pe[7]! * slopeMinY - pe[11]!);
+
+  const clipMaxX = pe[0]! * slopeMaxX + pe[4]! * slopeMaxY - pe[8]!;
+  const clipMaxY = pe[1]! * slopeMaxX + pe[5]! * slopeMaxY - pe[9]!;
+  const clipMaxW = Math.max(1e-6, pe[3]! * slopeMaxX + pe[7]! * slopeMaxY - pe[11]!);
+
+  const ndcMinX = clipMinX / clipMinW;
+  const ndcMaxX = clipMaxX / clipMaxW;
+  const ndcMinY = clipMinY / clipMinW;
+  const ndcMaxY = clipMaxY / clipMaxW;
+
+  const u0 = Math.max(0, Math.min(1, ndcMinX * 0.5 + 0.5));
+  const u1 = Math.max(0, Math.min(1, ndcMaxX * 0.5 + 0.5));
+  const v0 = Math.max(0, Math.min(1, 0.5 - ndcMaxY * 0.5));
+  const v1 = Math.max(0, Math.min(1, 0.5 - ndcMinY * 0.5));
+
+  const rectPxX = Math.max(0, u1 - u0) * Math.max(1, params.hiZWidth);
+  const rectPxY = Math.max(0, v1 - v0) * Math.max(1, params.hiZHeight);
+  const maxSpanPx = Math.max(1, rectPxX, rectPxY);
+  const maxMip = Math.max(0, params.mipTexels.length - 1);
+  const mipLevel = Math.max(0, Math.min(maxMip, Math.ceil(Math.log2(maxSpanPx))));
+
+  const mipData = params.mipTexels[mipLevel]!;
+  const [mipW, mipH] = params.mipDimensions[mipLevel]!;
+  const maxX = Math.max(0, mipW - 1);
+  const maxY = Math.max(0, mipH - 1);
+
+  const x0 = Math.max(0, Math.min(maxX, Math.floor(u0 * mipW)));
+  const x1 = Math.max(0, Math.min(maxX, Math.floor(u1 * mipW)));
+  const y0 = Math.max(0, Math.min(maxY, Math.floor(v0 * mipH)));
+  const y1 = Math.max(0, Math.min(maxY, Math.floor(v1 * mipH)));
+
+  const d00 = mipData[y0 * mipW + x0]!;
+  const d10 = mipData[y0 * mipW + x1]!;
+  const d01 = mipData[y1 * mipW + x0]!;
+  const d11 = mipData[y1 * mipW + x1]!;
+
+  const tileFarZ = reversedDepth
+    ? Math.min(d00, d10, d01, d11)
+    : Math.max(d00, d10, d01, d11);
+
+  const dClosest = d - radius;
+  const clipClosestZ = pe[10]! * -dClosest + pe[14]!;
+  const clipClosestW = Math.max(1e-6, pe[11]! * -dClosest + pe[15]!);
+  const zSphereClosest = clipClosestZ / clipClosestW;
+
+  const culled = reversedDepth
+    ? zSphereClosest < tileFarZ - 1e-6
+    : zSphereClosest > tileFarZ + 1e-6;
+
+  return {
+    visible: !culled,
+    culled,
+    nearGuardTriggered: false,
+    mipLevel,
+    uvRect: [u0, v0, u1, v1],
+    zSphereClosest,
+    tileFarZ,
+  };
+}
+
+/**
+ * Pure-CPU reference compaction matching `CohortIndirectCuller` (6-plane frustum + optional
+ * Mara & McGuire Hi-Z occlusion culling) over `[firstInstance .. firstInstance + count)`.
+ */
+export function cullBucketInstancesHiZCpu(
+  planes: readonly THREE.Vector4[],
+  instancesF32: ArrayLike<number>,
+  firstInstance: number,
+  count: number,
+  boundingRadius: number,
+  hiZParams: Omit<MaraMcGuireHiZOcclusionParams, 'worldCenter' | 'worldRadius'> | null,
+  outVisibleIndices?: Uint32Array,
+  outOffset = 0,
+): { readonly visible: number; readonly occluded: number } {
+  let visible = 0;
+  let occluded = 0;
+  for (let i = 0; i < count; i++) {
+    const arenaIdx = firstInstance + i;
+    const base = arenaIdx * RENDER_INSTANCE_FLOATS;
+    const cx = instancesF32[base] ?? 0;
+    const cy = instancesF32[base + 1] ?? 0;
+    const cz = instancesF32[base + 2] ?? 0;
+    const sc = Math.abs(instancesF32[base + 3] ?? 1);
+    const worldR = boundingRadius * sc;
+    if (!sphereIntersectsFrustum6Cpu(planes, cx, cy, cz, worldR)) {
+      continue;
+    }
+    if (hiZParams) {
+      const hiz = testSphereHiZOcclusionMaraMcGuireCpu({
+        ...hiZParams,
+        worldCenter: [cx, cy, cz],
+        worldRadius: worldR,
+      });
+      if (hiz.culled) {
+        occluded += 1;
+        continue;
+      }
+    }
+    if (outVisibleIndices) {
+      outVisibleIndices[outOffset + visible] = arenaIdx >>> 0;
+    }
+    visible += 1;
+  }
+  return { visible, occluded };
+}
+
+function isOrthographicProjMatrix(proj: THREE.Matrix4): boolean {
+  const pe = proj.elements;
+  return Math.abs(pe[11] ?? -1) < 0.5 || Math.abs(pe[15] ?? 0) > 0.5;
+}
+
+/**
+ * WebGPU secondary compute frustum-culling + SOTA-6 Hi-Z occlusion + indirect draw compaction pass
+ * (`drawIndexedIndirect` / `drawIndirect`).
  *
- * - Pass 1 (`resetComputeNode`): zeros atomic `instanceCount` and initializes `[drawCount, 0, firstIndex, 0, 0]`
- *   for active slots inside `IndirectStorageBufferAttribute` (`5 u32`s per slot).
+ * - Pass 1 (`resetComputeNode`): zeros atomic `instanceCount`, initializes `[drawCount, 0, firstIndex, 0, 0]`
+ *   for active slots inside `IndirectStorageBufferAttribute` (`5 u32`s per slot), and resets `cullStats`.
  * - Pass 2 (`cullComputeNode`): tests every instance in `[firstInstance .. firstInstance + count)` against
- *   the 6 camera frustum planes, atomically increments `indirect[slot * 5 + 1]`, and compacts visible
- *   arena indices into `visibleIndicesAttr` (`u32[]`).
+ *   the 6 camera frustum planes, optionally performs conservative Mara & McGuire Hi-Z occlusion culling
+ *   against `SharedHiZPyramidView.hiZFar`, atomically increments `indirect[slot * 5 + 1]`, and compacts
+ *   surviving arena indices into `visibleIndicesAttr` (`u32[]`).
  */
 export class CohortIndirectCuller {
   public readonly isSupported: boolean;
@@ -878,14 +1211,26 @@ export class CohortIndirectCuller {
   public readonly visibleIndicesReadNode: StorageBufferNode<'uint'> | null;
   public readonly slotRangesAttr: StorageBufferAttribute | null;
   public readonly slotDrawMetaAttr: StorageBufferAttribute | null;
+  public readonly cullStatsAttr: StorageBufferAttribute | null;
   public readonly resetComputeNode: ComputeNode | null;
   public readonly cullComputeNode: ComputeNode | null;
+
+  public readonly uCurrViewMatrix: UniformNode<THREE.Matrix4>;
+  public readonly uCurrProjMatrix: UniformNode<THREE.Matrix4>;
+  public readonly uCameraNear: UniformNode<number>;
+  public readonly uHiZSize: UniformNode<THREE.Vector2>;
+  public readonly uHiZMaxMip: UniformNode<number>;
+  public readonly uIsReversedDepth: UniformNode<number>;
+  public readonly uHiZEnabled: UniformNode<number>;
 
   private readonly storageRes: DualTierStorageResources;
   private readonly indirectArray: Uint32Array | null;
   private readonly visibleIndicesArray: Uint32Array | null;
   private readonly slotRangesU32: Uint32Array | null;
   private readonly slotDrawMetaU32: Uint32Array | null;
+  private readonly cullStatsArray: Uint32Array | null;
+  private readonly placeholderHiZFar: StorageTexture | null;
+  private readonly uHiZFarTexNode: ReturnType<typeof textureLoad> | null;
   private readonly frustumPlaneVec4s: THREE.Vector4[] = Array.from(
     { length: 6 },
     () => new THREE.Vector4(),
@@ -893,6 +1238,15 @@ export class CohortIndirectCuller {
   private readonly uFrustumPlanes: ReturnType<typeof uniformArray<'vec4'>>;
   private readonly uActiveSlots: UniformNode<number>;
   private readonly uTotalInstances: UniformNode<number>;
+
+  private enableHiZOcclusionMode: boolean | 'auto';
+  private hiZMinInstancesCount: number;
+  private activeHiZView: SharedHiZPyramidView | null;
+  private hiZActiveLastDispatch = false;
+  private hasAnyHiZSlot = false;
+  private lastOccludedInstances = 0;
+  private readbackStagingBuffer: GPUBuffer | null = null;
+  private readbackInFlight = false;
 
   private activeSlotCount = 0;
   private totalInputInstances = 0;
@@ -902,15 +1256,30 @@ export class CohortIndirectCuller {
     storageRes: DualTierStorageResources,
     maxSlots: number = INDIRECT_DEFAULT_MAX_SLOTS,
     maxInstances: number = RENDER_MAX_INSTANCES,
+    options?: CohortIndirectCullerOptions,
   ) {
     this.storageRes = storageRes;
     this.maxSlots = Math.max(1, maxSlots);
     this.maxInstances = Math.max(1, maxInstances);
     this.isSupported = Boolean(storageRes.isWebGPU && storageRes.ssboNode !== null);
+    this.enableHiZOcclusionMode = options?.enableHiZOcclusion ?? 'auto';
+    this.hiZMinInstancesCount = Math.max(
+      1,
+      Math.floor(options?.hiZMinInstances ?? HIZ_DEFAULT_MIN_INSTANCES),
+    );
+    this.activeHiZView = options?.hiZView ?? null;
 
     this.uActiveSlots = uniform(0, 'uint') as unknown as UniformNode<number>;
     this.uTotalInstances = uniform(0, 'uint') as unknown as UniformNode<number>;
     this.uFrustumPlanes = uniformArray<'vec4'>(this.frustumPlaneVec4s, 'vec4');
+
+    this.uCurrViewMatrix = uniform(new THREE.Matrix4()) as unknown as UniformNode<THREE.Matrix4>;
+    this.uCurrProjMatrix = uniform(new THREE.Matrix4()) as unknown as UniformNode<THREE.Matrix4>;
+    this.uCameraNear = uniform(0.1, 'float') as unknown as UniformNode<number>;
+    this.uHiZSize = uniform(new THREE.Vector2(1, 1), 'uvec2') as unknown as UniformNode<THREE.Vector2>;
+    this.uHiZMaxMip = uniform(0, 'uint') as unknown as UniformNode<number>;
+    this.uIsReversedDepth = uniform(1, 'uint') as unknown as UniformNode<number>;
+    this.uHiZEnabled = uniform(0, 'uint') as unknown as UniformNode<number>;
 
     if (!this.isSupported) {
       this.indirectAttr = null;
@@ -918,10 +1287,14 @@ export class CohortIndirectCuller {
       this.visibleIndicesReadNode = null;
       this.slotRangesAttr = null;
       this.slotDrawMetaAttr = null;
+      this.cullStatsAttr = null;
       this.indirectArray = null;
       this.visibleIndicesArray = null;
       this.slotRangesU32 = null;
       this.slotDrawMetaU32 = null;
+      this.cullStatsArray = null;
+      this.placeholderHiZFar = null;
+      this.uHiZFarTexNode = null;
       this.resetComputeNode = null;
       this.cullComputeNode = null;
       return;
@@ -958,6 +1331,18 @@ export class CohortIndirectCuller {
       'uvec4',
     ).toReadOnly() as unknown as StorageBufferNode<'uvec4'>;
 
+    this.cullStatsArray = new Uint32Array(4);
+    this.cullStatsAttr = new StorageBufferAttribute(this.cullStatsArray, 1);
+    const cullStatsAtomicNode = storage(
+      this.cullStatsAttr,
+      'uint',
+    ).toAtomic() as unknown as StorageBufferNode<'uint'>;
+
+    this.placeholderHiZFar = createPlaceholderHiZFarTexture();
+    const uHiZFarTexNode = textureLoad(this.placeholderHiZFar);
+    uHiZFarTexNode.mergeable = false;
+    this.uHiZFarTexNode = uHiZFarTexNode;
+
     const indirectAtomicNode = storage(
       this.indirectAttr,
       'uint',
@@ -965,10 +1350,22 @@ export class CohortIndirectCuller {
 
     const uActiveSlotsNode = this.uActiveSlots as unknown as Node<'uint'>;
     const uTotalInstancesNode = this.uTotalInstances as unknown as Node<'uint'>;
+    const uCurrViewMatNode = this.uCurrViewMatrix as unknown as Node<'mat4'>;
+    const uCurrProjMatNode = this.uCurrProjMatrix as unknown as Node<'mat4'>;
+    const uCamNearNode = this.uCameraNear as unknown as Node<'float'>;
+    const uHiZSizeNode = this.uHiZSize as unknown as Node<'uvec2'>;
+    const uHiZMaxMipNode = this.uHiZMaxMip as unknown as Node<'uint'>;
+    const uIsRevZNode = this.uIsReversedDepth as unknown as Node<'uint'>;
+    const uHiZEnabledNode = this.uHiZEnabled as unknown as Node<'uint'>;
     const instanceSsboRead = storageRes.ssboNode!;
 
     const resetFn = Fn(() => {
       const slot = globalId.x.toConst();
+      If(slot.equal(uint(0)), () => {
+        atomicStore(cullStatsAtomicNode.element(uint(0)), uint(0));
+        atomicStore(cullStatsAtomicNode.element(uint(1)), uint(0));
+        atomicStore(cullStatsAtomicNode.element(uint(2)), uint(0));
+      });
       If(slot.lessThan(uActiveSlotsNode), () => {
         const meta = slotDrawMetaReadNode.element(slot).toConst();
         const baseWord = slot.mul(uint(INDIRECT_DRAW_WORDS_PER_SLOT)).toConst();
@@ -1023,21 +1420,111 @@ export class CohortIndirectCuller {
         const p4 = this.uFrustumPlanes.element(uint(4));
         const p5 = this.uFrustumPlanes.element(uint(5));
 
-        const visible = dot(p0.xyz, worldCenter).add(p0.w).greaterThanEqual(negR)
+        const frustumVisible = dot(p0.xyz, worldCenter).add(p0.w).greaterThanEqual(negR)
           .and(dot(p1.xyz, worldCenter).add(p1.w).greaterThanEqual(negR))
           .and(dot(p2.xyz, worldCenter).add(p2.w).greaterThanEqual(negR))
           .and(dot(p3.xyz, worldCenter).add(p3.w).greaterThanEqual(negR))
           .and(dot(p4.xyz, worldCenter).add(p4.w).greaterThanEqual(negR))
           .and(dot(p5.xyz, worldCenter).add(p5.w).greaterThanEqual(negR));
 
-        If(visible, () => {
-          const outLocal = atomicAdd(
-            indirectAtomicNode.element(
-              slot.mul(uint(INDIRECT_DRAW_WORDS_PER_SLOT)).add(uint(1)),
-            ),
-            uint(1),
-          ).toConst();
-          visibleIndicesWriteNode.element(sRange.w.add(outLocal)).assign(arenaIdx);
+        If(frustumVisible, () => {
+          atomicAdd(cullStatsAtomicNode.element(uint(1)), uint(1));
+          const hiZKeep = bool(true).toVar();
+
+          If(uHiZEnabledNode.notEqual(uint(0)).and(sMeta.w.notEqual(uint(0))), () => {
+            const vC = uCurrViewMatNode.mul(vec4(worldCenter, float(1.0))).xyz.toConst();
+            const d = vC.z.negate().toConst();
+            const nearGuard = d
+              .sub(worldRadius)
+              .lessThanEqual(uCamNearNode.mul(1.05))
+              .or(length(vC).lessThanEqual(worldRadius.mul(1.05)));
+
+            If(nearGuard.not(), () => {
+              const r2 = worldRadius.mul(worldRadius).toConst();
+              const d2 = d.mul(d).toConst();
+              const invDenom = float(1.0).div(max(float(1e-8), d2.sub(r2))).toConst();
+              const tx = sqrt(max(float(1e-8), vC.x.mul(vC.x).add(d2).sub(r2))).toConst();
+              const ty = sqrt(max(float(1e-8), vC.y.mul(vC.y).add(d2).sub(r2))).toConst();
+
+              const slopeMinX = vC.x.mul(d).sub(worldRadius.mul(tx)).mul(invDenom).toConst();
+              const slopeMaxX = vC.x.mul(d).add(worldRadius.mul(tx)).mul(invDenom).toConst();
+              const slopeMinY = vC.y.mul(d).sub(worldRadius.mul(ty)).mul(invDenom).toConst();
+              const slopeMaxY = vC.y.mul(d).add(worldRadius.mul(ty)).mul(invDenom).toConst();
+
+              const clipMinXY = uCurrProjMatNode
+                .mul(vec4(slopeMinX, slopeMinY, float(-1.0), float(0.0)))
+                .toConst();
+              const clipMaxXY = uCurrProjMatNode
+                .mul(vec4(slopeMaxX, slopeMaxY, float(-1.0), float(0.0)))
+                .toConst();
+              const minW = max(clipMinXY.w, float(1e-6));
+              const maxW = max(clipMaxXY.w, float(1e-6));
+              const ndcMinX = clipMinXY.x.div(minW);
+              const ndcMaxX = clipMaxXY.x.div(maxW);
+              const ndcMinY = clipMinXY.y.div(minW);
+              const ndcMaxY = clipMaxXY.y.div(maxW);
+
+              const u0 = clamp(ndcMinX.mul(0.5).add(0.5), float(0.0), float(1.0)).toConst();
+              const u1 = clamp(ndcMaxX.mul(0.5).add(0.5), float(0.0), float(1.0)).toConst();
+              const v0 = clamp(float(0.5).sub(ndcMaxY.mul(0.5)), float(0.0), float(1.0)).toConst();
+              const v1 = clamp(float(0.5).sub(ndcMinY.mul(0.5)), float(0.0), float(1.0)).toConst();
+
+              const hiZSizeF = vec2(uHiZSizeNode).toConst();
+              const rectPx = vec2(u1.sub(u0), v1.sub(v0)).mul(hiZSizeF).toConst();
+              const maxSpanPx = max(rectPx.x, rectPx.y).toConst();
+              const mipF = clamp(
+                ceil(log2(max(float(1.0), maxSpanPx))),
+                float(0.0),
+                float(uHiZMaxMipNode),
+              ).toConst();
+              const mipI = int(mipF).toConst();
+
+              const mipU = maxUintNode(uint(1), uHiZSizeNode.x.shiftRight(uint(mipI))).toConst();
+              const mipV = maxUintNode(uint(1), uHiZSizeNode.y.shiftRight(uint(mipI))).toConst();
+              const maxCoordX = int(mipU).sub(int(1)).toConst();
+              const maxCoordY = int(mipV).sub(int(1)).toConst();
+
+              const x0 = clampIntNode(int(floor(u0.mul(float(mipU)))), int(0), maxCoordX).toConst();
+              const x1 = clampIntNode(int(floor(u1.mul(float(mipU)))), int(0), maxCoordX).toConst();
+              const y0 = clampIntNode(int(floor(v0.mul(float(mipV)))), int(0), maxCoordY).toConst();
+              const y1 = clampIntNode(int(floor(v1.mul(float(mipV)))), int(0), maxCoordY).toConst();
+
+              const d00 = textureLoad(uHiZFarTexNode, ivec2(x0, y0), mipF).r;
+              const d10 = textureLoad(uHiZFarTexNode, ivec2(x1, y0), mipF).r;
+              const d01 = textureLoad(uHiZFarTexNode, ivec2(x0, y1), mipF).r;
+              const d11 = textureLoad(uHiZFarTexNode, ivec2(x1, y1), mipF).r;
+
+              const dClosest = d.sub(worldRadius).toConst();
+              const clipClosest = uCurrProjMatNode
+                .mul(vec4(float(0.0), float(0.0), dClosest.negate(), float(1.0)))
+                .toConst();
+              const zSphereClosest = clipClosest.z.div(max(clipClosest.w, float(1e-6))).toConst();
+
+              const isRevZ = uIsRevZNode.notEqual(uint(0));
+              const tileFarRev = min(min(d00, d10), min(d01, d11));
+              const tileFarStd = max(max(d00, d10), max(d01, d11));
+
+              const occluded = isRevZ
+                .and(zSphereClosest.lessThan(tileFarRev.sub(float(1e-6))))
+                .or(isRevZ.not().and(zSphereClosest.greaterThan(tileFarStd.add(float(1e-6)))));
+              If(occluded, () => {
+                hiZKeep.assign(bool(false));
+              });
+            });
+          });
+
+          If(hiZKeep, () => {
+            atomicAdd(cullStatsAtomicNode.element(uint(2)), uint(1));
+            const outLocal = atomicAdd(
+              indirectAtomicNode.element(
+                slot.mul(uint(INDIRECT_DRAW_WORDS_PER_SLOT)).add(uint(1)),
+              ),
+              uint(1),
+            ).toConst();
+            visibleIndicesWriteNode.element(sRange.w.add(outLocal)).assign(arenaIdx);
+          }).Else(() => {
+            atomicAdd(cullStatsAtomicNode.element(uint(0)), uint(1));
+          });
         });
       });
     });
@@ -1045,7 +1532,7 @@ export class CohortIndirectCuller {
     const cullNode = (
       cullFn() as unknown as { computeKernel: (ws: number[]) => ComputeNode }
     ).computeKernel([64, 1, 1]);
-    cullNode.setName('CohortIndirectFrustumCull');
+    cullNode.setName('CohortIndirectFrustumHiZCull');
     this.cullComputeNode = cullNode;
   }
 
@@ -1066,24 +1553,58 @@ export class CohortIndirectCuller {
     return this.totalDispatches;
   }
 
+  public get occludedInstances(): number {
+    return this.hiZActiveLastDispatch ? this.lastOccludedInstances : 0;
+  }
+
+  public get isHiZActive(): boolean {
+    return this.hiZActiveLastDispatch;
+  }
+
+  public get enableHiZOcclusion(): boolean | 'auto' {
+    return this.enableHiZOcclusionMode;
+  }
+
+  public get hiZMinInstances(): number {
+    return this.hiZMinInstancesCount;
+  }
+
+  public setHiZOptions(options: {
+    readonly enableHiZOcclusion?: boolean | 'auto';
+    readonly hiZMinInstances?: number;
+  }): void {
+    if (options.enableHiZOcclusion !== undefined) {
+      this.enableHiZOcclusionMode = options.enableHiZOcclusion;
+    }
+    if (options.hiZMinInstances !== undefined && Number.isFinite(options.hiZMinInstances)) {
+      this.hiZMinInstancesCount = Math.max(1, Math.floor(options.hiZMinInstances));
+    }
+  }
+
+  public setHiZPyramidView(view: SharedHiZPyramidView | null): void {
+    this.activeHiZView = view;
+  }
+
   public getVramBytes(): number {
     if (!this.isSupported) return 0;
     return (
       (this.indirectArray?.byteLength ?? 0) +
       (this.visibleIndicesArray?.byteLength ?? 0) +
       (this.slotRangesU32?.byteLength ?? 0) +
-      (this.slotDrawMetaU32?.byteLength ?? 0)
+      (this.slotDrawMetaU32?.byteLength ?? 0) +
+      (this.cullStatsArray?.byteLength ?? 0)
     );
   }
 
   public beginFrame(): void {
     this.activeSlotCount = 0;
     this.totalInputInstances = 0;
+    this.hasAnyHiZSlot = false;
   }
 
   /**
    * Registers an active bucket range `[firstInstance .. firstInstance + instanceCount)` for
-   * GPU secondary frustum culling and binds `geometry.setIndirect(indirectAttr, slot * 20)`.
+   * GPU secondary frustum + Hi-Z culling and binds `geometry.setIndirect(indirectAttr, slot * 20)`.
    */
   public enqueueSlot(
     shell: CohortShellHandle,
@@ -1122,6 +1643,10 @@ export class CohortIndirectCuller {
     const threadStart = this.totalInputInstances;
     const threadEnd = threadStart + instanceCount;
     const visibleBase = threadStart;
+    const useHiZForSlot = instanceCount >= this.hiZMinInstancesCount;
+    if (useHiZForSlot) {
+      this.hasAnyHiZSlot = true;
+    }
 
     const rBase = slot * 4;
     this.slotRangesU32[rBase] = threadStart;
@@ -1132,7 +1657,7 @@ export class CohortIndirectCuller {
     this.slotDrawMetaU32[rBase] = drawCount >>> 0;
     this.slotDrawMetaU32[rBase + 1] = firstVertex >>> 0;
     this.slotDrawMetaU32[rBase + 2] = floatToU32Bits(Math.max(0.05, boundingRadius));
-    this.slotDrawMetaU32[rBase + 3] = 0;
+    this.slotDrawMetaU32[rBase + 3] = useHiZForSlot ? 1 : 0;
 
     if (this.indirectArray) {
       const iBase = slot * INDIRECT_DRAW_WORDS_PER_SLOT;
@@ -1156,22 +1681,141 @@ export class CohortIndirectCuller {
     return { slot, visibleBase };
   }
 
-  /** Dispatches reset + frustum-cull compaction compute passes for all enqueued indirect slots. */
+  /**
+   * Non-blocking async GPU readback of `[occluded, frustumPassed, survived]` counters from
+   * `cullStatsAttr` (updates `occludedInstances` with 1-frame latency without stalling).
+   */
+  public async readbackCullStatsAsync(
+    renderer: WebGPURenderer | null,
+  ): Promise<{ readonly occluded: number; readonly frustumPassed: number; readonly survived: number } | null> {
+    if (!this.isSupported || !this.cullStatsAttr || !renderer || this.readbackInFlight) {
+      return null;
+    }
+    const rInternal = renderer as unknown as {
+      backend?: {
+        device?: GPUDevice;
+        get?: (attr: unknown) => { buffer?: GPUBuffer } | undefined;
+      };
+    };
+    const device = rInternal.backend?.device;
+    const srcGpuBuffer = rInternal.backend?.get?.(this.cullStatsAttr)?.buffer;
+    if (
+      !device ||
+      !srcGpuBuffer ||
+      typeof device.createBuffer !== 'function' ||
+      typeof device.createCommandEncoder !== 'function'
+    ) {
+      return null;
+    }
+
+    if (!this.readbackStagingBuffer) {
+      const mapRead = typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.MAP_READ : 0x0001;
+      const copyDst = typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.COPY_DST : 0x0008;
+      this.readbackStagingBuffer = device.createBuffer({
+        label: 'CohortIndirectCullStatsReadback',
+        size: 16,
+        usage: mapRead | copyDst,
+      });
+    }
+
+    this.readbackInFlight = true;
+    try {
+      const encoder = device.createCommandEncoder();
+      encoder.copyBufferToBuffer(srcGpuBuffer, 0, this.readbackStagingBuffer, 0, 16);
+      device.queue.submit([encoder.finish()]);
+      const readMode = typeof GPUMapMode !== 'undefined' ? GPUMapMode.READ : 0x0001;
+      await this.readbackStagingBuffer.mapAsync(readMode, 0, 16);
+      const mapped = this.readbackStagingBuffer.getMappedRange(0, 16);
+      const u32 = new Uint32Array(mapped);
+      const occluded = u32[0] ?? 0;
+      const frustumPassed = u32[1] ?? 0;
+      const survived = u32[2] ?? 0;
+      this.readbackStagingBuffer.unmap();
+      this.lastOccludedInstances = occluded;
+      return { occluded, frustumPassed, survived };
+    } catch {
+      return null;
+    } finally {
+      this.readbackInFlight = false;
+    }
+  }
+
+  /** Dispatches reset + frustum-cull + optional Hi-Z occlusion compaction compute passes. */
   public dispatch(
     camera: THREE.Camera,
     renderer: WebGPURenderer | null,
+    hiZViewOverride?: SharedHiZPyramidView | null,
   ): IndirectCullStats {
     if (
       !this.isSupported ||
       this.activeSlotCount === 0 ||
       this.totalInputInstances === 0
     ) {
-      return { activeSlots: 0, totalInputInstances: 0, dispatches: 0 };
+      this.hiZActiveLastDispatch = false;
+      this.lastOccludedInstances = 0;
+      return { activeSlots: 0, totalInputInstances: 0, dispatches: 0, occludedInstances: 0 };
     }
 
     extractFrustumPlanes6(camera, this.frustumPlaneVec4s);
     (this.uActiveSlots as unknown as { value: number }).value = this.activeSlotCount;
     (this.uTotalInstances as unknown as { value: number }).value = this.totalInputInstances;
+
+    const hiZView = hiZViewOverride !== undefined ? hiZViewOverride : this.activeHiZView;
+    const hiZFarTex = hiZView
+      ? hiZView.isPackedDual && hiZView.packedDualTexture
+        ? hiZView.packedDualTexture
+        : hiZView.hiZFar
+      : null;
+    const isOrtho =
+      (camera as unknown as { isOrthographicCamera?: boolean }).isOrthographicCamera === true ||
+      isOrthographicProjMatrix(camera.projectionMatrix);
+
+    const hiZAllowed = Boolean(
+      this.enableHiZOcclusionMode !== false &&
+        !isOrtho &&
+        hiZView !== null &&
+        hiZFarTex !== null &&
+        hiZView.width > 0 &&
+        hiZView.height > 0 &&
+        hiZView.mipCount > 0 &&
+        this.hasAnyHiZSlot &&
+        this.uHiZFarTexNode !== null,
+    );
+
+    this.hiZActiveLastDispatch = hiZAllowed;
+    if (hiZAllowed && hiZView && hiZFarTex && this.uHiZFarTexNode) {
+      if (this.uHiZFarTexNode.value !== hiZFarTex) {
+        this.uHiZFarTexNode.value = hiZFarTex;
+      }
+      const camNear =
+        'near' in camera && typeof (camera as { near?: unknown }).near === 'number'
+          ? Math.max(1e-4, (camera as THREE.PerspectiveCamera).near)
+          : 0.1;
+      const isRevZ =
+        hiZView.reversedDepthBuffer ??
+        ((camera as unknown as { reversedDepth?: boolean }).reversedDepth === true);
+
+      (this.uCurrViewMatrix as unknown as { value: THREE.Matrix4 }).value.copy(
+        camera.matrixWorldInverse,
+      );
+      (this.uCurrProjMatrix as unknown as { value: THREE.Matrix4 }).value.copy(
+        camera.projectionMatrix,
+      );
+      (this.uCameraNear as unknown as { value: number }).value = camNear;
+      (this.uHiZSize as unknown as { value: THREE.Vector2 }).value.set(
+        hiZView.width,
+        hiZView.height,
+      );
+      (this.uHiZMaxMip as unknown as { value: number }).value = Math.max(
+        0,
+        hiZView.mipCount - 1,
+      );
+      (this.uIsReversedDepth as unknown as { value: number }).value = isRevZ ? 1 : 0;
+      (this.uHiZEnabled as unknown as { value: number }).value = 1;
+    } else {
+      (this.uHiZEnabled as unknown as { value: number }).value = 0;
+      this.lastOccludedInstances = 0;
+    }
 
     if (this.slotRangesAttr) {
       this.slotRangesAttr.clearUpdateRanges();
@@ -1197,17 +1841,448 @@ export class CohortIndirectCuller {
       renderer.compute(this.cullComputeNode, [cullGroups, 1, 1]);
       dispatches = 2;
       this.totalDispatches += 2;
+      if (hiZAllowed) {
+        void this.readbackCullStatsAsync(renderer);
+      }
     }
 
     return {
       activeSlots: this.activeSlotCount,
       totalInputInstances: this.totalInputInstances,
       dispatches,
+      occludedInstances: hiZAllowed ? this.lastOccludedInstances : 0,
     };
   }
 
   public dispose(): void {
     this.resetComputeNode?.dispose();
     this.cullComputeNode?.dispose();
+    this.placeholderHiZFar?.dispose();
+    this.readbackStagingBuffer?.destroy?.();
+    this.readbackStagingBuffer = null;
+  }
+}
+
+export interface CohortEntityHistoryReadNodes {
+  readonly entityHistoryReadNode: StorageBufferNode<'uvec4'>;
+  readonly entityMetaReadNode: StorageBufferNode<'uint'>;
+  readonly uFrameIndex: Node<'uint'>;
+  readonly uHistoryValid: Node<'uint'>;
+  readonly maxEntities: number;
+}
+
+export interface CohortEntityHistoryOptions {
+  readonly maxEntities?: number;
+  readonly maxInstances?: number;
+}
+
+export interface EntityHistoryCpuInput {
+  readonly entityIndex: number;
+  readonly poseEpoch: number;
+  readonly currPosScale: readonly [number, number, number, number];
+  readonly currRotQuat: readonly [number, number, number, number];
+  readonly currClipPhaseA?: number;
+  readonly currClipBlendB?: number;
+  readonly frameIndex: number;
+  readonly historyValid?: boolean;
+}
+
+export interface EntityHistoryCpuSlot {
+  prevPosScale: [number, number, number, number];
+  prevRotQuat: [number, number, number, number];
+  prevClipPhaseA: number;
+  prevClipBlendB: number;
+  epochTag: number;
+  frameIndex: number;
+}
+
+export interface EntityHistoryCpuEvalResult {
+  readonly usedHistory: boolean;
+  readonly prevPosScale: readonly [number, number, number, number];
+  readonly prevRotQuat: readonly [number, number, number, number];
+  readonly prevClipPhaseA: number;
+  readonly prevClipBlendB: number;
+}
+
+/**
+ * Pure CPU reference of `CohortEntityHistorySystem` history validation matching the vertex stage:
+ * returns `t-1` pose & VAT phase iff `historyValid && frameIndex > 0 && prevEpochTag === (poseEpoch | 0x80000000) && prevFrame === frameIndex - 1`,
+ * otherwise falling back to current pose (`0` velocity streak on spawn/despawn/teleport/re-entry).
+ */
+export function evaluateEntityHistoryMotionCpu(
+  historyMap: ReadonlyMap<number, EntityHistoryCpuSlot>,
+  input: EntityHistoryCpuInput,
+): EntityHistoryCpuEvalResult {
+  const historyValid = input.historyValid ?? true;
+  const expectedTag = ((input.poseEpoch & 0xffff) | COHORT_HISTORY_VALID_BIT) >>> 0;
+  const prevSlot =
+    historyValid && input.frameIndex > 0 && input.entityIndex >= 0
+      ? historyMap.get(input.entityIndex)
+      : undefined;
+
+  if (
+    prevSlot &&
+    prevSlot.epochTag === expectedTag &&
+    prevSlot.frameIndex === input.frameIndex - 1
+  ) {
+    return {
+      usedHistory: true,
+      prevPosScale: prevSlot.prevPosScale,
+      prevRotQuat: prevSlot.prevRotQuat,
+      prevClipPhaseA: prevSlot.prevClipPhaseA,
+      prevClipBlendB: prevSlot.prevClipBlendB,
+    };
+  }
+
+  return {
+    usedHistory: false,
+    prevPosScale: input.currPosScale,
+    prevRotQuat: input.currRotQuat,
+    prevClipPhaseA: input.currClipPhaseA ?? 0,
+    prevClipBlendB: input.currClipBlendB ?? 0,
+  };
+}
+
+/** Returns resident GPU VRAM bytes used by `historySystem` (`0` when unallocated or null). */
+export function getCohortHistoryVramBytes(
+  historySystem?: CohortEntityHistorySystem | null,
+): number {
+  return historySystem ? historySystem.getCohortHistoryVramBytes() : 0;
+}
+
+/**
+ * F1 WebGPU-only lazy GPU `entityHistory` SSBO (`51,200 * 48 B = 2.34 MiB`) + `entityMeta` SSBO
+ * (`65,536 * 4 B = 256 KiB`) and post-render scatter compute kernel.
+ *
+ * - Allocates **0 B** when WebGPU TAA/TAAU is inactive (WebGL 2, mobile, or TAA-off).
+ * - Iterates ALL `0..visibleInstanceCount` Wasm compacted slots (NOT Hi-Z `visibleIndices`) so
+ *   temporarily Hi-Z-occluded entities retain valid `t-1` poses upon re-emerging.
+ */
+export class CohortEntityHistorySystem {
+  public readonly isSupported: boolean;
+  public readonly maxEntities: number;
+  public readonly maxInstances: number;
+
+  public readonly uFrameIndex: UniformNode<number>;
+  public readonly uHistoryValid: UniformNode<number>;
+  public readonly uScatterVisibleCount: UniformNode<number>;
+  public readonly uScatterFrameIndex: UniformNode<number>;
+  public readonly uScatterAnimFirst: UniformNode<number>;
+  public readonly uScatterAnimCount: UniformNode<number>;
+
+  private readonly storageRes: DualTierStorageResources;
+  private readonly animStorageRes: DualTierAnimStorageResources | null;
+
+  private entityHistoryU32: Uint32Array | null = null;
+  private entityHistoryAttrInternal: StorageBufferAttribute | null = null;
+  private entityHistoryReadNodeInternal: StorageBufferNode<'uvec4'> | null = null;
+  private entityHistoryWriteNodeInternal: StorageBufferNode<'uvec4'> | null = null;
+
+  private entityMetaU32: Uint32Array | null = null;
+  private entityMetaAttrInternal: StorageBufferAttribute | null = null;
+  private entityMetaReadNodeInternal: StorageBufferNode<'uint'> | null = null;
+
+  private scatterComputeNodeInternal: ComputeNode | null = null;
+
+  private enabledFlag = false;
+  private allocatedFlag = false;
+  private historyResetPending = false;
+  private totalScatterDispatches = 0;
+  private disposed = false;
+
+  constructor(
+    storageRes: DualTierStorageResources,
+    animStorageRes?: DualTierAnimStorageResources | null,
+    options?: CohortEntityHistoryOptions,
+  ) {
+    this.storageRes = storageRes;
+    this.animStorageRes = animStorageRes ?? null;
+    this.isSupported = Boolean(storageRes.isWebGPU && storageRes.ssboNode !== null);
+    this.maxEntities = Math.max(
+      1,
+      Math.floor(options?.maxEntities ?? COHORT_ENTITY_HISTORY_MAX_ENTITIES),
+    );
+    this.maxInstances = Math.max(
+      1,
+      Math.floor(options?.maxInstances ?? COHORT_ENTITY_META_MAX_ENTRIES),
+    );
+
+    this.uFrameIndex = uniform(0, 'uint') as unknown as UniformNode<number>;
+    this.uHistoryValid = uniform(0, 'uint') as unknown as UniformNode<number>;
+    this.uScatterVisibleCount = uniform(0, 'uint') as unknown as UniformNode<number>;
+    this.uScatterFrameIndex = uniform(0, 'uint') as unknown as UniformNode<number>;
+    this.uScatterAnimFirst = uniform(0, 'uint') as unknown as UniformNode<number>;
+    this.uScatterAnimCount = uniform(0, 'uint') as unknown as UniformNode<number>;
+  }
+
+  public get isAllocated(): boolean {
+    return this.allocatedFlag;
+  }
+
+  public get isEnabled(): boolean {
+    return this.enabledFlag;
+  }
+
+  public get dispatchCount(): number {
+    return this.totalScatterDispatches;
+  }
+
+  public get entityHistoryAttr(): StorageBufferAttribute | null {
+    return this.entityHistoryAttrInternal;
+  }
+
+  public get entityMetaAttr(): StorageBufferAttribute | null {
+    return this.entityMetaAttrInternal;
+  }
+
+  public get scatterComputeNode(): ComputeNode | null {
+    return this.scatterComputeNodeInternal;
+  }
+
+  /** Enables or disables WebGPU TAA cohort history tracking, freeing VRAM immediately when off. */
+  public setEnabled(enabled: boolean): boolean {
+    if (this.disposed || !this.isSupported) {
+      this.enabledFlag = false;
+      return false;
+    }
+    this.enabledFlag = Boolean(enabled);
+    if (this.enabledFlag) {
+      this.ensureAllocated();
+      this.historyResetPending = true;
+      (this.uHistoryValid as unknown as { value: number }).value = 0;
+    } else {
+      this.releaseGpuBuffers();
+    }
+    return this.enabledFlag;
+  }
+
+  /**
+   * Lazily allocates `entityHistory` (`51,200 * 48 B = 2.34 MiB`) and `entityMeta` (`65,536 * 4 B = 256 KiB`)
+   * SSBOs + scatter compute node strictly on WebGPU.
+   */
+  public ensureAllocated(): boolean {
+    if (this.disposed || !this.isSupported || !this.storageRes.ssboNode) {
+      return false;
+    }
+    if (this.allocatedFlag) {
+      return true;
+    }
+
+    const historyWords = this.maxEntities * COHORT_ENTITY_HISTORY_STRIDE_WORDS;
+    this.entityHistoryU32 = new Uint32Array(historyWords);
+    this.entityHistoryAttrInternal = new StorageBufferAttribute(this.entityHistoryU32, 4);
+    this.entityHistoryReadNodeInternal = storage(
+      this.entityHistoryAttrInternal,
+      'uvec4',
+    ).toReadOnly() as unknown as StorageBufferNode<'uvec4'>;
+    this.entityHistoryWriteNodeInternal = storage(
+      this.entityHistoryAttrInternal,
+      'uvec4',
+    ) as unknown as StorageBufferNode<'uvec4'>;
+
+    this.entityMetaU32 = new Uint32Array(this.maxInstances);
+    this.entityMetaAttrInternal = new StorageBufferAttribute(this.entityMetaU32, 1);
+    this.entityMetaReadNodeInternal = storage(
+      this.entityMetaAttrInternal,
+      'uint',
+    ).toReadOnly() as unknown as StorageBufferNode<'uint'>;
+
+    const uVisibleCountNode = this.uScatterVisibleCount as unknown as Node<'uint'>;
+    const uScatterFrameNode = this.uScatterFrameIndex as unknown as Node<'uint'>;
+    const uAnimFirstNode = this.uScatterAnimFirst as unknown as Node<'uint'>;
+    const uAnimCountNode = this.uScatterAnimCount as unknown as Node<'uint'>;
+    const instancesSsboRead = this.storageRes.ssboNode;
+    const animSsboRead =
+      this.animStorageRes?.isWebGPU && this.animStorageRes.ssboNode !== null
+        ? this.animStorageRes.ssboNode
+        : null;
+    const entityMetaRead = this.entityMetaReadNodeInternal;
+    const entityHistoryWrite = this.entityHistoryWriteNodeInternal;
+    const maxEntities = this.maxEntities;
+
+    const scatterFn = Fn(() => {
+      const gid = globalId.x.toConst();
+      If(gid.lessThan(uVisibleCountNode), () => {
+        const metaWord = entityMetaRead.element(gid).toConst();
+        const entityIdx = metaWord.bitAnd(uint(RENDER_ENTITY_META_INDEX_MASK)).toConst();
+        const currEpoch = metaWord.shiftRight(uint(RENDER_ENTITY_META_EPOCH_SHIFT)).toConst();
+
+        If(entityIdx.lessThan(uint(maxEntities)), () => {
+          const baseInstTexel = gid.mul(uint(2)).toConst();
+          const posScale = instancesSsboRead.element(baseInstTexel).toConst();
+          const rotQuat = instancesSsboRead.element(baseInstTexel.add(uint(1))).toConst();
+
+          const phaseBits = uint(0).toVar();
+          const blendBits = uint(0).toVar();
+          if (animSsboRead) {
+            const hasAnim = uAnimCountNode
+              .greaterThan(uint(0))
+              .and(gid.greaterThanEqual(uAnimFirstNode))
+              .and(gid.sub(uAnimFirstNode).lessThan(uAnimCountNode));
+            If(hasAnim, () => {
+              const animRec = animSsboRead.element(gid.sub(uAnimFirstNode)).toConst();
+              phaseBits.assign(floatBitsToUint(animRec.x) as unknown as Node<'uint'>);
+              blendBits.assign(floatBitsToUint(animRec.y) as unknown as Node<'uint'>);
+            });
+          }
+
+          const outBase = entityIdx.mul(uint(3)).toConst();
+          entityHistoryWrite
+            .element(outBase)
+            .assign(floatBitsToUint(posScale) as unknown as Node<'uvec4'>);
+          entityHistoryWrite
+            .element(outBase.add(uint(1)))
+            .assign(floatBitsToUint(rotQuat) as unknown as Node<'uvec4'>);
+          entityHistoryWrite
+            .element(outBase.add(uint(2)))
+            .assign(
+              uvec4(
+                phaseBits,
+                blendBits,
+                currEpoch.bitOr(uint(COHORT_HISTORY_VALID_BIT)),
+                uScatterFrameNode,
+              ),
+            );
+        });
+      });
+    });
+
+    const scatterNode = (
+      scatterFn() as unknown as { computeKernel: (ws: number[]) => ComputeNode }
+    ).computeKernel([64, 1, 1]);
+    scatterNode.setName('CohortEntityHistoryScatter');
+    this.scatterComputeNodeInternal = scatterNode;
+    this.allocatedFlag = true;
+    return true;
+  }
+
+  /** Lazily binds and returns read-only TSL nodes for `mat.positionNode` `positionPrevious` lookup. */
+  public acquireReadNodes(): CohortEntityHistoryReadNodes | null {
+    if (!this.ensureAllocated()) return null;
+    if (!this.entityHistoryReadNodeInternal || !this.entityMetaReadNodeInternal) return null;
+    return {
+      entityHistoryReadNode: this.entityHistoryReadNodeInternal,
+      entityMetaReadNode: this.entityMetaReadNodeInternal,
+      uFrameIndex: this.uFrameIndex as unknown as Node<'uint'>,
+      uHistoryValid: this.uHistoryValid as unknown as Node<'uint'>,
+      maxEntities: this.maxEntities,
+    };
+  }
+
+  /** Updates pre-render frame uniforms (`frameIndex` & `historyValid`) before drawing frame `t`. */
+  public prepareFrame(frameIndex: number, historyValid?: boolean): void {
+    const safeFrame = Math.max(0, Math.floor(frameIndex)) >>> 0;
+    const isValid =
+      historyValid !== undefined
+        ? Boolean(historyValid)
+        : !this.historyResetPending && safeFrame > 0;
+    this.historyResetPending = false;
+    (this.uFrameIndex as unknown as { value: number }).value = safeFrame;
+    (this.uHistoryValid as unknown as { value: number }).value =
+      this.enabledFlag && this.allocatedFlag && isValid ? 1 : 0;
+  }
+
+  /** Invalidates `t-1` entity history on the upcoming frame (zero velocity streak). */
+  public resetHistory(): void {
+    this.historyResetPending = true;
+    (this.uHistoryValid as unknown as { value: number }).value = 0;
+  }
+
+  /** Clears CPU/GPU `entityHistory` SSBO contents to zero and invalidates the current frame. */
+  public clearHistory(): void {
+    this.resetHistory();
+    if (this.entityHistoryU32 && this.entityHistoryAttrInternal) {
+      this.entityHistoryU32.fill(0);
+      this.entityHistoryAttrInternal.clearUpdateRanges();
+      this.entityHistoryAttrInternal.needsUpdate = true;
+    }
+  }
+
+  /**
+   * Dispatches post-render `entityHistory` scatter across ALL `0..visibleInstanceCount` Wasm
+   * compacted slots (`0` dispatches when WebGPU TAA is inactive or `visibleInstanceCount <= 0`).
+   */
+  public dispatchEntityHistoryScatter(
+    renderer: WebGPURenderer | null,
+    visibleInstanceCount: number,
+    frameIndex: number,
+    animFirstInstance = 0,
+    animInstanceCount = 0,
+  ): number {
+    if (
+      this.disposed ||
+      !this.isSupported ||
+      !this.enabledFlag ||
+      !renderer ||
+      visibleInstanceCount <= 0
+    ) {
+      return 0;
+    }
+
+    if (!this.ensureAllocated() || !this.scatterComputeNodeInternal) {
+      return 0;
+    }
+
+    const safeVisible = Math.min(
+      this.maxInstances,
+      Math.max(0, Math.floor(visibleInstanceCount)),
+    ) >>> 0;
+    if (safeVisible === 0) return 0;
+
+    (this.uScatterVisibleCount as unknown as { value: number }).value = safeVisible;
+    (this.uScatterFrameIndex as unknown as { value: number }).value =
+      Math.max(0, Math.floor(frameIndex)) >>> 0;
+    (this.uScatterAnimFirst as unknown as { value: number }).value =
+      Math.max(0, Math.floor(animFirstInstance)) >>> 0;
+    (this.uScatterAnimCount as unknown as { value: number }).value =
+      Math.max(0, Math.floor(animInstanceCount)) >>> 0;
+
+    if (typeof (renderer as unknown as { compute?: unknown }).compute === 'function') {
+      const groups = Math.max(1, Math.ceil(safeVisible / 64));
+      renderer.compute(this.scatterComputeNodeInternal, [groups, 1, 1]);
+      this.totalScatterDispatches += 1;
+      return 1;
+    }
+
+    return 0;
+  }
+
+  public getEntityHistoryBufferBytes(): number {
+    if (!this.allocatedFlag || !this.entityHistoryAttrInternal) return 0;
+    return this.entityHistoryAttrInternal.array.byteLength;
+  }
+
+  public getEntityMetaBufferBytes(): number {
+    if (!this.allocatedFlag || !this.entityMetaAttrInternal) return 0;
+    return this.entityMetaAttrInternal.array.byteLength;
+  }
+
+  /** Returns total GPU VRAM bytes allocated by `entityHistory` + `entityMeta` (`0 B` when inactive). */
+  public getCohortHistoryVramBytes(): number {
+    return this.getEntityHistoryBufferBytes() + this.getEntityMetaBufferBytes();
+  }
+
+  public getVramBytes(): number {
+    return this.getCohortHistoryVramBytes();
+  }
+
+  public releaseGpuBuffers(): void {
+    this.scatterComputeNodeInternal?.dispose();
+    this.scatterComputeNodeInternal = null;
+    this.entityHistoryReadNodeInternal = null;
+    this.entityHistoryWriteNodeInternal = null;
+    this.entityHistoryAttrInternal = null;
+    this.entityHistoryU32 = null;
+    this.entityMetaReadNodeInternal = null;
+    this.entityMetaAttrInternal = null;
+    this.entityMetaU32 = null;
+    this.allocatedFlag = false;
+    (this.uHistoryValid as unknown as { value: number }).value = 0;
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.enabledFlag = false;
+    this.releaseGpuBuffers();
   }
 }

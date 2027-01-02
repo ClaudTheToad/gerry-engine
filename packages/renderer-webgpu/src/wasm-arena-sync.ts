@@ -1,6 +1,7 @@
 import type * as THREE from 'three';
 import type { StorageBufferAttribute, WebGPURenderer } from 'three/webgpu';
 import {
+  GERRY_ABI_VERSION_MAJOR,
   RENDER_ANIM_HEADER_ALIGN,
   RENDER_ANIM_HEADER_BYTE_OFFSETS,
   RENDER_ANIM_HEADER_BYTES,
@@ -9,9 +10,14 @@ import {
   RENDER_ANIM_RECORD_ALIGN,
   RENDER_ANIM_RECORD_BYTES,
   RENDER_ANIM_RECORD_FLOATS,
+  RENDER_BUCKET_BYTE_OFFSETS,
   RENDER_BUCKET_DESCRIPTOR_BYTES,
+  RENDER_ENTITY_META_EPOCH_SHIFT,
+  RENDER_ENTITY_META_INDEX_MASK,
+  RENDER_ENTITY_META_MAX_ENTRIES,
   RENDER_FRAME_HEADER_BYTES,
   RENDER_FRAME_MAGIC,
+  RENDER_HEADER_BYTE_OFFSETS,
   RENDER_HERO_MAX_COUNT,
   RENDER_HERO_RECORD_BYTE_OFFSETS,
   RENDER_HERO_RECORD_BYTES,
@@ -23,10 +29,44 @@ import {
   RENDER_INSTANCE_RECORD_BYTES,
   RENDER_MAX_BUCKETS,
   RENDER_MAX_INSTANCES,
+  RENDER_META_ABI_VERSION,
   RENDER_WEBGL2_TEX_HEIGHT,
   RENDER_WEBGL2_TEX_WIDTH,
+  SIM_FEATURE_TABLE_ENTRY_ALIGN,
+  SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS,
+  SIM_FEATURE_TABLE_ENTRY_BYTES,
+  SIM_FEATURE_TABLE_MAX_ENTRIES,
+  SimFeatureId,
 } from '@gerry-engine/abi';
 import type { BucketDrawCommand, WasmRenderSyncResult } from './types.js';
+
+const HDR_WORDS = RENDER_FRAME_HEADER_BYTES >>> 2;
+const HDR_W_MAGIC = RENDER_HEADER_BYTE_OFFSETS.magic >>> 2;
+const HDR_W_ABI_VERSION = RENDER_HEADER_BYTE_OFFSETS.abiVersion >>> 2;
+const HDR_W_FRAME_EPOCH = RENDER_HEADER_BYTE_OFFSETS.frameEpoch >>> 2;
+const HDR_W_SIM_TICK = RENDER_HEADER_BYTE_OFFSETS.simTick >>> 2;
+const HDR_W_VISIBLE_INSTANCE_COUNT = RENDER_HEADER_BYTE_OFFSETS.visibleInstanceCount >>> 2;
+const HDR_W_ACTIVE_BUCKET_COUNT = RENDER_HEADER_BYTE_OFFSETS.activeBucketCount >>> 2;
+const HDR_W_TOTAL_ENTITY_COUNT = RENDER_HEADER_BYTE_OFFSETS.totalEntityCount >>> 2;
+const HDR_W_FRAME_FLAGS = RENDER_HEADER_BYTE_OFFSETS.frameFlags >>> 2;
+const HDR_W_INSTANCE_BYTE_OFFSET = RENDER_HEADER_BYTE_OFFSETS.instanceByteOffset >>> 2;
+const HDR_W_BUCKET_BYTE_OFFSET = RENDER_HEADER_BYTE_OFFSETS.bucketByteOffset >>> 2;
+const HDR_W_ENTITY_META_BYTE_OFFSET = RENDER_HEADER_BYTE_OFFSETS.entityMetaByteOffset >>> 2;
+const HDR_W_INTERP_ALPHA = RENDER_HEADER_BYTE_OFFSETS.interpAlpha >>> 2;
+const HDR_W_CAM_ORIGIN = RENDER_HEADER_BYTE_OFFSETS.cameraOriginAndFar >>> 2;
+const HDR_W_CAM_QUAT = RENDER_HEADER_BYTE_OFFSETS.cameraRotQuat >>> 2;
+const HDR_W_STATE_HASH_LO = RENDER_HEADER_BYTE_OFFSETS.stateHashLo >>> 2;
+const HDR_W_STATE_HASH_HI = RENDER_HEADER_BYTE_OFFSETS.stateHashHi >>> 2;
+const HDR_W_CAM_FOV_Y_RAD = RENDER_HEADER_BYTE_OFFSETS.cameraFovYRad >>> 2;
+const HDR_W_CAM_ASPECT = RENDER_HEADER_BYTE_OFFSETS.cameraAspect >>> 2;
+const HDR_W_CAM_NEAR = RENDER_HEADER_BYTE_OFFSETS.cameraNear >>> 2;
+const HDR_W_SUBPIXEL_CULLED_COUNT = RENDER_HEADER_BYTE_OFFSETS.subpixelCulledCount >>> 2;
+const HDR_W_CULL_DURATION_US_Q8 = RENDER_HEADER_BYTE_OFFSETS.cullDurationUsQ8 >>> 2;
+const HDR_W_PHYSICS_AWAKE_COUNT = RENDER_HEADER_BYTE_OFFSETS.physicsAwakeCount >>> 2;
+const BKT_W_META = RENDER_BUCKET_BYTE_OFFSETS.bucketId >>> 2;
+const BKT_W_FIRST = RENDER_BUCKET_BYTE_OFFSETS.firstInstance >>> 2;
+const BKT_W_COUNT = RENDER_BUCKET_BYTE_OFFSETS.instanceCount >>> 2;
+const BKT_W_MESH_MAT = RENDER_BUCKET_BYTE_OFFSETS.meshAndMaterial >>> 2;
 
 /** Instances packed per 2048-texel RGBA32F row (`2048 / 2 texels per record = 1024`). */
 export const INSTANCES_PER_WEBGL2_ROW = RENDER_WEBGL2_TEX_WIDTH >>> 1;
@@ -39,11 +79,218 @@ export const RENDER_ANIM_WEBGL2_TEX_HEIGHT = Math.ceil(
   RENDER_ANIM_MAX_INSTANCES / ANIM_INSTANCES_PER_WEBGL2_ROW,
 );
 
+export interface RenderEntityMetaFeatureInfo {
+  available: boolean;
+  version: number;
+  byteOffset: number;
+  byteLength: number;
+  entryCount: number;
+}
+
+export interface RenderEntityMetaSimExportsLike {
+  readonly sim_feature_table_ptr?: () => number;
+  readonly sim_feature_table_len?: () => number;
+}
+
+export interface RenderEntityMetaSource {
+  readonly metaByteOffset?: number;
+  readonly metaEntryCount?: number;
+  readonly featureTablePtr?: number;
+  readonly featureTableLen?: number;
+  readonly simExports?: RenderEntityMetaSimExportsLike | null;
+}
+
+export interface RenderEntityMetaSyncTargets {
+  readonly isWebGPU: boolean;
+  readonly taaActive: boolean;
+  readonly metaSsboAttr: StorageBufferAttribute | null;
+}
+
+export interface WasmEntityMetaSyncResult {
+  available: boolean;
+  uploaded: boolean;
+  visibleInstanceCount: number;
+  bufferRebound: boolean;
+  uploadedBytes: number;
+}
+
 export interface DualTierGpuTargets {
   readonly isWebGPU: boolean;
   readonly renderer: WebGPURenderer | null;
   readonly ssboAttr: StorageBufferAttribute | null;
   readonly webglDataTex: THREE.DataTexture | null;
+  readonly taaActive?: boolean;
+  readonly metaSsboAttr?: StorageBufferAttribute | null;
+  readonly metaSource?: RenderEntityMetaSource | null;
+}
+
+/** Decodes the 16-bit AoSoA entity slot index from a packed `RenderEntityMeta` word. */
+export function decodeRenderEntityIndex(packedMeta: number): number {
+  return (packedMeta >>> 0) & RENDER_ENTITY_META_INDEX_MASK;
+}
+
+/** Decodes the 16-bit discontinuity pose epoch from a packed `RenderEntityMeta` word. */
+export function decodeRenderEntityPoseEpoch(packedMeta: number): number {
+  return (packedMeta >>> RENDER_ENTITY_META_EPOCH_SHIFT) & 0xffff;
+}
+
+function clearMetaFeatureInfo(out: RenderEntityMetaFeatureInfo): RenderEntityMetaFeatureInfo {
+  out.available = false;
+  out.version = 0;
+  out.byteOffset = 0;
+  out.byteLength = 0;
+  out.entryCount = 0;
+  return out;
+}
+
+/**
+ * Resolves `SimFeatureId.RenderEntityMeta` (`11`) from the Wasm simulation feature table.
+ * Gracefully returns `{ available: false, ... }` with zero errors on WebGL 2 or older Wasm builds.
+ */
+export function resolveRenderEntityMetaFromFeatureTable(
+  wasmMemory: WebAssembly.Memory,
+  featureTableByteOffset: number,
+  featureTableLength: number,
+  out: RenderEntityMetaFeatureInfo = {
+    available: false,
+    version: 0,
+    byteOffset: 0,
+    byteLength: 0,
+    entryCount: 0,
+  },
+  cachedDataView?: DataView | null,
+): RenderEntityMetaFeatureInfo {
+  clearMetaFeatureInfo(out);
+  if (
+    !Number.isFinite(featureTableByteOffset) ||
+    !Number.isFinite(featureTableLength) ||
+    featureTableByteOffset <= 0 ||
+    featureTableLength <= 0
+  ) {
+    return out;
+  }
+
+  const tablePtr = featureTableByteOffset >>> 0;
+  const tableLen = Math.min(SIM_FEATURE_TABLE_MAX_ENTRIES, featureTableLength >>> 0);
+  if (tablePtr === 0 || tableLen === 0 || tablePtr % SIM_FEATURE_TABLE_ENTRY_ALIGN !== 0) {
+    return out;
+  }
+
+  const rawBuf = wasmMemory.buffer;
+  const tableBytes = tableLen * SIM_FEATURE_TABLE_ENTRY_BYTES;
+  if (tablePtr + tableBytes > rawBuf.byteLength) {
+    return out;
+  }
+
+  const dv =
+    cachedDataView && cachedDataView.buffer === rawBuf
+      ? cachedDataView
+      : new DataView(rawBuf);
+
+  for (let i = 0; i < tableLen; i++) {
+    const base = tablePtr + i * SIM_FEATURE_TABLE_ENTRY_BYTES;
+    const featureId = dv.getUint32(
+      base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.featureId,
+      true,
+    );
+    if (featureId !== SimFeatureId.RenderEntityMeta) continue;
+
+    const version = dv.getUint32(
+      base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.version,
+      true,
+    );
+    const ptr = dv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.ptr, true);
+    const len = dv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.len, true);
+
+    if (
+      version !== RENDER_META_ABI_VERSION ||
+      ptr === 0 ||
+      ptr % 4 !== 0 ||
+      len < 4 ||
+      ptr + len > rawBuf.byteLength
+    ) {
+      return out;
+    }
+
+    const entryCount = Math.min(RENDER_ENTITY_META_MAX_ENTRIES, Math.floor(len / 4));
+    if (entryCount <= 0) {
+      return out;
+    }
+
+    out.available = true;
+    out.version = version;
+    out.byteOffset = ptr;
+    out.byteLength = entryCount * 4;
+    out.entryCount = entryCount;
+    return out;
+  }
+
+  return out;
+}
+
+/**
+ * Resolves `RenderEntityMeta` bounds from an explicit byte offset, explicit feature-table pointers,
+ * or Wasm `simExports` (`sim_feature_table_ptr`/`len`) with zero-error fallback when absent.
+ */
+export function resolveRenderEntityMetaSource(
+  wasmMemory: WebAssembly.Memory,
+  source: RenderEntityMetaSource | null | undefined,
+  out: RenderEntityMetaFeatureInfo = {
+    available: false,
+    version: 0,
+    byteOffset: 0,
+    byteLength: 0,
+    entryCount: 0,
+  },
+  cachedDataView?: DataView | null,
+): RenderEntityMetaFeatureInfo {
+  clearMetaFeatureInfo(out);
+  if (!source) return out;
+
+  const rawBuf = wasmMemory.buffer;
+  if (source.metaByteOffset !== undefined) {
+    const ptr = source.metaByteOffset >>> 0;
+    const entryCount = Math.min(
+      RENDER_ENTITY_META_MAX_ENTRIES,
+      Math.max(0, Math.floor(source.metaEntryCount ?? RENDER_ENTITY_META_MAX_ENTRIES)),
+    );
+    const byteLength = entryCount * 4;
+    if (ptr > 0 && ptr % 4 === 0 && entryCount > 0 && ptr + byteLength <= rawBuf.byteLength) {
+      out.available = true;
+      out.version = RENDER_META_ABI_VERSION;
+      out.byteOffset = ptr;
+      out.byteLength = byteLength;
+      out.entryCount = entryCount;
+    }
+    return out;
+  }
+
+  if (source.featureTablePtr !== undefined && source.featureTableLen !== undefined) {
+    return resolveRenderEntityMetaFromFeatureTable(
+      wasmMemory,
+      source.featureTablePtr,
+      source.featureTableLen,
+      out,
+      cachedDataView,
+    );
+  }
+
+  const exports = source.simExports;
+  if (
+    exports &&
+    typeof exports.sim_feature_table_ptr === 'function' &&
+    typeof exports.sim_feature_table_len === 'function'
+  ) {
+    return resolveRenderEntityMetaFromFeatureTable(
+      wasmMemory,
+      exports.sim_feature_table_ptr() >>> 0,
+      exports.sim_feature_table_len() >>> 0,
+      out,
+      cachedDataView,
+    );
+  }
+
+  return out;
 }
 
 export interface DualTierAnimGpuTargets {
@@ -232,7 +479,7 @@ function uploadWebgl2FloatRows(
 export class WasmRenderArenaSync {
   private cachedBuffer: ArrayBufferLike | null = null;
   private cachedHeaderByteOffset = -1;
-  private cachedWasmPages = -1;
+  private cachedBufferByteLength = -1;
   private cachedInstByteOffset = -1;
   private cachedBucketByteOffset = -1;
   private cachedSsboAttr: StorageBufferAttribute | null = null;
@@ -256,6 +503,30 @@ export class WasmRenderArenaSync {
   private heroTableU32: Uint32Array | null = null;
   private heroTableF32: Float32Array | null = null;
 
+  // Track B / v0.6.4 Feature 11: RenderEntityMeta (packed entityIdx | poseEpoch << 16)
+  private cachedMetaBuffer: ArrayBufferLike | null = null;
+  private cachedMetaDv: DataView | null = null;
+  private cachedMetaByteOffset = -1;
+  private cachedMetaEntryCount = 0;
+  private cachedMetaSsboAttr: StorageBufferAttribute | null = null;
+  private entityMetaU32: Uint32Array | null = null;
+  private metaRebindCount = 0;
+  private lastVisibleInstanceCount = 0;
+  private readonly scratchMetaFeatureInfo: RenderEntityMetaFeatureInfo = {
+    available: false,
+    version: 0,
+    byteOffset: 0,
+    byteLength: 0,
+    entryCount: 0,
+  };
+  private readonly metaSyncResult: WasmEntityMetaSyncResult = {
+    available: false,
+    uploaded: false,
+    visibleInstanceCount: 0,
+    bufferRebound: false,
+    uploadedBytes: 0,
+  };
+
   private readonly animSyncResult: WasmAnimSyncResult = {
     flags: 0,
     animFirstInstance: 0,
@@ -273,7 +544,13 @@ export class WasmRenderArenaSync {
   private animRebindCount = 0;
 
   private readonly syncResult: WasmRenderSyncResult = {
+    abiVersion: 0,
     frameIndex: 0,
+    frameEpoch: 0,
+    simTick: 0,
+    totalEntityCount: 0,
+    frameFlags: 0,
+    entityMetaByteOffset: 0,
     interpAlpha: 0,
     visibleInstanceCount: 0,
     activeBucketCount: 0,
@@ -283,6 +560,14 @@ export class WasmRenderArenaSync {
     cameraPosition: [0, 0, 0],
     cameraFar: 1000,
     cameraQuat: [0, 0, 0, 1],
+    stateHashLo: 0,
+    stateHashHi: 0,
+    cameraFovYRad: 0,
+    cameraAspect: 0,
+    cameraNear: 0,
+    subpixelCulledCount: 0,
+    cullDurationUsQ8: 0,
+    physicsAwakeCount: 0,
   };
 
   constructor(
@@ -306,6 +591,10 @@ export class WasmRenderArenaSync {
     return this.animRebindCount;
   }
 
+  public get totalMetaRebinds(): number {
+    return this.metaRebindCount;
+  }
+
   public get currentInstancesView(): Float32Array | null {
     return this.instancesF32;
   }
@@ -318,15 +607,28 @@ export class WasmRenderArenaSync {
     return this.animF32;
   }
 
+  public get currentEntityMetaView(): Uint32Array | null {
+    return this.entityMetaU32;
+  }
+
+  public get currentVisibleInstanceCount(): number {
+    return this.lastVisibleInstanceCount;
+  }
+
+  public get currentFrameIndex(): number {
+    return this.syncResult.frameIndex;
+  }
+
   /**
    * Resets cached GPU target bindings (e.g. after WebGL context loss/restoration or target recreation)
-   * so the next `sync()` / `syncAnim()` rebinds linear memory views and forces full initial texture allocation.
+   * so the next `sync()` / `syncAnim()` / `syncEntityMeta()` rebinds linear memory views and forces full initial texture allocation.
    */
   public resetGpuTargets(): void {
     this.cachedSsboAttr = null;
     this.cachedWebglDataTex = null;
     this.cachedAnimSsboAttr = null;
     this.cachedAnimWebglDataTex = null;
+    this.cachedMetaSsboAttr = null;
   }
 
   /**
@@ -353,15 +655,17 @@ export class WasmRenderArenaSync {
     let bufferRebound = false;
     if (
       this.cachedBuffer !== rawBuf ||
+      this.cachedBufferByteLength !== rawBuf.byteLength ||
       this.cachedHeaderByteOffset !== headerByteOffset ||
       this.headerU32 === null ||
       this.headerF32 === null ||
       this.headerU32.byteLength === 0
     ) {
       this.cachedBuffer = rawBuf;
+      this.cachedBufferByteLength = rawBuf.byteLength;
       this.cachedHeaderByteOffset = headerByteOffset;
-      this.headerU32 = new Uint32Array(rawBuf, headerByteOffset, 16);
-      this.headerF32 = new Float32Array(rawBuf, headerByteOffset, 16);
+      this.headerU32 = new Uint32Array(rawBuf, headerByteOffset, HDR_WORDS);
+      this.headerF32 = new Float32Array(rawBuf, headerByteOffset, HDR_WORDS);
       // Force downstream arena views to rebind onto the new ArrayBuffer
       this.instancesF32 = null;
       this.bucketsU32 = null;
@@ -371,20 +675,39 @@ export class WasmRenderArenaSync {
     const hdrU32 = this.headerU32;
     const hdrF32 = this.headerF32;
 
-    const magic = hdrU32[0] ?? 0;
+    const magic = hdrU32[HDR_W_MAGIC] ?? 0;
     if (magic !== RENDER_FRAME_MAGIC) {
       throw new Error(
         `Invalid RenderFrameHeader magic: expected 0x${RENDER_FRAME_MAGIC.toString(16)}, got 0x${magic.toString(16)}`,
       );
     }
 
-    const wasmPages = hdrU32[1] ?? 0;
-    const frameIndex = hdrU32[2] ?? 0;
-    const interpAlpha = hdrF32[3] ?? 0;
-    const instByteOffset = hdrU32[4] ?? 0;
-    const rawVisibleCount = hdrU32[5] ?? 0;
-    const bucketByteOffset = hdrU32[6] ?? 0;
-    const rawBucketCount = hdrU32[7] ?? 0;
+    const abiVersion = hdrU32[HDR_W_ABI_VERSION] ?? 0;
+    const abiMajor = abiVersion >>> 16;
+    if (abiVersion !== 0 && abiMajor !== GERRY_ABI_VERSION_MAJOR) {
+      throw new Error(
+        `Incompatible RenderFrameHeader ABI version: expected major ${GERRY_ABI_VERSION_MAJOR}, got ${abiMajor} (0x${abiVersion.toString(16)})`,
+      );
+    }
+
+    const frameEpoch = hdrU32[HDR_W_FRAME_EPOCH] ?? 0;
+    const simTick = hdrU32[HDR_W_SIM_TICK] ?? 0;
+    const rawVisibleCount = hdrU32[HDR_W_VISIBLE_INSTANCE_COUNT] ?? 0;
+    const rawBucketCount = hdrU32[HDR_W_ACTIVE_BUCKET_COUNT] ?? 0;
+    const totalEntityCount = hdrU32[HDR_W_TOTAL_ENTITY_COUNT] ?? 0;
+    const frameFlags = hdrU32[HDR_W_FRAME_FLAGS] ?? 0;
+    const instByteOffset = hdrU32[HDR_W_INSTANCE_BYTE_OFFSET] ?? 0;
+    const bucketByteOffset = hdrU32[HDR_W_BUCKET_BYTE_OFFSET] ?? 0;
+    const entityMetaByteOffset = hdrU32[HDR_W_ENTITY_META_BYTE_OFFSET] ?? 0;
+    const interpAlpha = hdrF32[HDR_W_INTERP_ALPHA] ?? 0;
+    const stateHashLo = hdrU32[HDR_W_STATE_HASH_LO] ?? 0;
+    const stateHashHi = hdrU32[HDR_W_STATE_HASH_HI] ?? 0;
+    const cameraFovYRad = hdrF32[HDR_W_CAM_FOV_Y_RAD] ?? 0;
+    const cameraAspect = hdrF32[HDR_W_CAM_ASPECT] ?? 0;
+    const cameraNear = hdrF32[HDR_W_CAM_NEAR] ?? 0;
+    const subpixelCulledCount = hdrU32[HDR_W_SUBPIXEL_CULLED_COUNT] ?? 0;
+    const cullDurationUsQ8 = hdrU32[HDR_W_CULL_DURATION_US_Q8] ?? 0;
+    const physicsAwakeCount = hdrU32[HDR_W_PHYSICS_AWAKE_COUNT] ?? 0;
 
     const visibleCount =
       rawVisibleCount > this.maxInstances ? this.maxInstances : rawVisibleCount;
@@ -421,12 +744,10 @@ export class WasmRenderArenaSync {
       this.instancesF32.buffer !== rawBuf ||
       this.instancesF32.byteLength === 0 ||
       this.cachedInstByteOffset !== instByteOffset ||
-      this.cachedWasmPages !== wasmPages ||
       this.cachedSsboAttr !== targets.ssboAttr ||
       this.cachedWebglDataTex !== targets.webglDataTex
     ) {
       this.cachedInstByteOffset = instByteOffset;
-      this.cachedWasmPages = wasmPages;
       this.cachedSsboAttr = targets.ssboAttr;
       this.cachedWebglDataTex = targets.webglDataTex;
       this.instancesF32 = new Float32Array(
@@ -495,8 +816,36 @@ export class WasmRenderArenaSync {
       }
     }
 
+    this.lastVisibleInstanceCount = visibleCount;
+
+    if (
+      targets.isWebGPU &&
+      targets.taaActive === true &&
+      targets.metaSsboAttr !== undefined &&
+      targets.metaSsboAttr !== null &&
+      targets.metaSource !== undefined
+    ) {
+      const metaRes = this.syncEntityMeta(
+        wasmMemory,
+        targets.metaSource,
+        {
+          isWebGPU: targets.isWebGPU,
+          taaActive: targets.taaActive,
+          metaSsboAttr: targets.metaSsboAttr,
+        },
+        visibleCount,
+      );
+      uploadedBytes += metaRes.uploadedBytes;
+    }
+
     const res = this.syncResult;
-    res.frameIndex = frameIndex;
+    res.abiVersion = abiVersion;
+    res.frameIndex = frameEpoch;
+    res.frameEpoch = frameEpoch;
+    res.simTick = simTick;
+    res.totalEntityCount = totalEntityCount;
+    res.frameFlags = frameFlags;
+    res.entityMetaByteOffset = entityMetaByteOffset;
     res.interpAlpha = interpAlpha;
     res.visibleInstanceCount = visibleCount;
     res.activeBucketCount = activeBucketCount;
@@ -504,23 +853,165 @@ export class WasmRenderArenaSync {
     res.uploadedBytes = uploadedBytes;
     res.activeWebGL2Rows = activeRows;
 
-    res.cameraPosition[0] = hdrF32[8] ?? 0;
-    res.cameraPosition[1] = hdrF32[9] ?? 0;
-    res.cameraPosition[2] = hdrF32[10] ?? 0;
-    res.cameraFar = hdrF32[11] ?? 1000;
+    res.cameraPosition[0] = hdrF32[HDR_W_CAM_ORIGIN] ?? 0;
+    res.cameraPosition[1] = hdrF32[HDR_W_CAM_ORIGIN + 1] ?? 0;
+    res.cameraPosition[2] = hdrF32[HDR_W_CAM_ORIGIN + 2] ?? 0;
+    res.cameraFar = hdrF32[HDR_W_CAM_ORIGIN + 3] ?? 1000;
 
-    res.cameraQuat[0] = hdrF32[12] ?? 0;
-    res.cameraQuat[1] = hdrF32[13] ?? 0;
-    res.cameraQuat[2] = hdrF32[14] ?? 0;
-    res.cameraQuat[3] = hdrF32[15] ?? 1;
+    res.cameraQuat[0] = hdrF32[HDR_W_CAM_QUAT] ?? 0;
+    res.cameraQuat[1] = hdrF32[HDR_W_CAM_QUAT + 1] ?? 0;
+    res.cameraQuat[2] = hdrF32[HDR_W_CAM_QUAT + 2] ?? 0;
+    res.cameraQuat[3] = hdrF32[HDR_W_CAM_QUAT + 3] ?? 1;
+
+    res.stateHashLo = stateHashLo;
+    res.stateHashHi = stateHashHi;
+    res.cameraFovYRad = cameraFovYRad;
+    res.cameraAspect = cameraAspect;
+    res.cameraNear = cameraNear;
+    res.subpixelCulledCount = subpixelCulledCount;
+    res.cullDurationUsQ8 = cullDurationUsQ8;
+    res.physicsAwakeCount = physicsAwakeCount;
 
     return res;
   }
 
-  /** Reads bucket `index` into `out` with zero object allocations. */
+  /**
+   * Resolves `SimFeatureId.RenderEntityMeta` (`11`) from `source` and binds a detachment-safe
+   * `Uint32Array` view over Wasm linear memory without performing any GPU upload.
+   * Gracefully clears `currentEntityMetaView` with zero errors when absent.
+   */
+  public syncEntityMetaView(
+    wasmMemory: WebAssembly.Memory,
+    source: RenderEntityMetaSource | null | undefined,
+  ): RenderEntityMetaFeatureInfo {
+    const rawBuf = wasmMemory.buffer;
+    if (this.cachedMetaBuffer !== rawBuf || this.cachedMetaDv === null) {
+      this.cachedMetaBuffer = rawBuf;
+      this.cachedMetaDv = new DataView(rawBuf);
+    }
+
+    const info = resolveRenderEntityMetaSource(
+      wasmMemory,
+      source,
+      this.scratchMetaFeatureInfo,
+      this.cachedMetaDv,
+    );
+    if (!info.available) {
+      this.cachedMetaByteOffset = -1;
+      this.cachedMetaEntryCount = 0;
+      this.entityMetaU32 = null;
+      return info;
+    }
+
+    if (
+      this.entityMetaU32 === null ||
+      this.entityMetaU32.buffer !== rawBuf ||
+      this.entityMetaU32.byteLength === 0 ||
+      this.cachedMetaByteOffset !== info.byteOffset ||
+      this.cachedMetaEntryCount !== info.entryCount
+    ) {
+      this.cachedMetaByteOffset = info.byteOffset;
+      this.cachedMetaEntryCount = info.entryCount;
+      this.entityMetaU32 = new Uint32Array(rawBuf, info.byteOffset, info.entryCount);
+      this.metaRebindCount += 1;
+    }
+
+    return info;
+  }
+
+  /**
+   * Synchronizes `RenderEntityMeta` (`0..visibleInstanceCount`) to the WebGPU `u32` SSBO ONLY
+   * when WebGPU TAA/TAAU is active (`0 B` GPU upload on WebGL 2 / mobile / TAA-off / older Wasm).
+   */
+  public syncEntityMeta(
+    wasmMemory: WebAssembly.Memory,
+    source: RenderEntityMetaSource | null | undefined,
+    targets: RenderEntityMetaSyncTargets,
+    visibleInstanceCount: number = this.lastVisibleInstanceCount,
+  ): WasmEntityMetaSyncResult {
+    const out = this.metaSyncResult;
+    const rawVisible = Math.max(0, Math.floor(visibleInstanceCount));
+    const clampedVisible = rawVisible > this.maxInstances ? this.maxInstances : rawVisible;
+
+    if (!targets.isWebGPU || !targets.taaActive || targets.metaSsboAttr === null) {
+      out.available = false;
+      out.uploaded = false;
+      out.visibleInstanceCount = clampedVisible;
+      out.bufferRebound = false;
+      out.uploadedBytes = 0;
+      return out;
+    }
+
+    const rawBuf = wasmMemory.buffer;
+    if (this.cachedMetaBuffer !== rawBuf || this.cachedMetaDv === null) {
+      this.cachedMetaBuffer = rawBuf;
+      this.cachedMetaDv = new DataView(rawBuf);
+    }
+
+    const info = resolveRenderEntityMetaSource(
+      wasmMemory,
+      source,
+      this.scratchMetaFeatureInfo,
+      this.cachedMetaDv,
+    );
+    if (!info.available) {
+      this.cachedMetaByteOffset = -1;
+      this.cachedMetaEntryCount = 0;
+      this.entityMetaU32 = null;
+      out.available = false;
+      out.uploaded = false;
+      out.visibleInstanceCount = clampedVisible;
+      out.bufferRebound = false;
+      out.uploadedBytes = 0;
+      return out;
+    }
+
+    let bufferRebound = false;
+    if (
+      this.entityMetaU32 === null ||
+      this.entityMetaU32.buffer !== rawBuf ||
+      this.entityMetaU32.byteLength === 0 ||
+      this.cachedMetaByteOffset !== info.byteOffset ||
+      this.cachedMetaEntryCount !== info.entryCount ||
+      this.cachedMetaSsboAttr !== targets.metaSsboAttr
+    ) {
+      this.cachedMetaByteOffset = info.byteOffset;
+      this.cachedMetaEntryCount = info.entryCount;
+      this.cachedMetaSsboAttr = targets.metaSsboAttr;
+      this.entityMetaU32 = new Uint32Array(rawBuf, info.byteOffset, info.entryCount);
+      targets.metaSsboAttr.array = this.entityMetaU32;
+      (targets.metaSsboAttr as { count: number }).count =
+        this.entityMetaU32.length / targets.metaSsboAttr.itemSize;
+      bufferRebound = true;
+      this.metaRebindCount += 1;
+    }
+
+    const uploadCount = Math.min(clampedVisible, info.entryCount);
+    let uploadedBytes = 0;
+    let uploaded = false;
+    if (uploadCount > 0) {
+      targets.metaSsboAttr.clearUpdateRanges();
+      targets.metaSsboAttr.addUpdateRange(0, uploadCount);
+      targets.metaSsboAttr.needsUpdate = true;
+      uploadedBytes = uploadCount * Uint32Array.BYTES_PER_ELEMENT;
+      uploaded = true;
+    }
+
+    out.available = true;
+    out.uploaded = uploaded;
+    out.visibleInstanceCount = uploadCount;
+    out.bufferRebound = bufferRebound;
+    out.uploadedBytes = uploadedBytes;
+    return out;
+  }
+
+  /** Reads ABI v4 bucket `index` (`16 B` RenderBucketDescriptor) into `out` with zero allocations. */
   public readBucket(index: number, out: BucketDrawCommand): BucketDrawCommand {
     const view = this.bucketsU32;
     if (!view || index < 0 || index >= this.maxBuckets) {
+      out.bucketId = 0;
+      out.lodTier = 0;
+      out.flags = 0;
       out.meshId = 0;
       out.materialId = 0;
       out.firstInstance = 0;
@@ -528,10 +1019,15 @@ export class WasmRenderArenaSync {
       return out;
     }
     const base = index << 2;
-    out.meshId = view[base] ?? 0;
-    out.materialId = view[base + 1] ?? 0;
-    out.firstInstance = view[base + 2] ?? 0;
-    out.instanceCount = view[base + 3] ?? 0;
+    const w0 = (view[base + BKT_W_META] ?? 0) >>> 0;
+    const w3 = (view[base + BKT_W_MESH_MAT] ?? 0) >>> 0;
+    out.bucketId = w0 & 0xffff;
+    out.lodTier = (w0 >>> 16) & 0xff;
+    out.flags = (w0 >>> 24) & 0xff;
+    out.firstInstance = (view[base + BKT_W_FIRST] ?? 0) >>> 0;
+    out.instanceCount = (view[base + BKT_W_COUNT] ?? 0) >>> 0;
+    out.meshId = (w3 >>> 16) & 0xffff;
+    out.materialId = w3 & 0xffff;
     return out;
   }
 

@@ -1093,6 +1093,8 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
             alias: {
               '@gerry-engine/abi': resolve(REPO_ROOT, 'packages/abi/src/index.ts'),
               '@gerry-engine/platform-input': resolve(REPO_ROOT, 'packages/platform-input/src/index.ts'),
+              '@gerry-engine/ui-layer/loading-curtain': resolve(REPO_ROOT, 'packages/ui-layer/src/loading-curtain.ts'),
+              '@gerry-engine/ui-layer/error-banner': resolve(REPO_ROOT, 'packages/ui-layer/src/error-banner.ts'),
               '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
               '@gerry-engine/renderer-webgpu/look': resolve(
                 REPO_ROOT,
@@ -1101,6 +1103,10 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
               '@gerry-engine/renderer-webgpu': resolve(
                 REPO_ROOT,
                 'packages/renderer-webgpu/src/index.ts',
+              ),
+              '@gerry-engine/audio-host/host': resolve(
+                REPO_ROOT,
+                'packages/audio-host/src/host.ts',
               ),
               '@gerry-engine/audio-host/worklet-entry': resolve(
                 REPO_ROOT,
@@ -1111,6 +1117,8 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
               '@gerry-engine/runtime/bootstrap': resolve(REPO_ROOT, 'packages/runtime/src/bootstrap.ts'),
               '@gerry-engine/runtime/inspector': resolve(REPO_ROOT, 'packages/runtime/src/inspector.ts'),
               '@gerry-engine/runtime/look': resolve(REPO_ROOT, 'packages/runtime/src/look.ts'),
+              '@gerry-engine/runtime/bugreport': resolve(REPO_ROOT, 'packages/runtime/src/bugreport.ts'),
+              '@gerry-engine/runtime/errors': resolve(REPO_ROOT, 'packages/runtime/src/errors.ts'),
               '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/src/index.ts'),
               '@gerry-engine/gameplay/headless': resolve(REPO_ROOT, 'packages/gameplay/src/headless.ts'),
               '@gerry-engine/gameplay/worker': resolve(REPO_ROOT, 'packages/gameplay/src/worker.ts'),
@@ -1134,6 +1142,8 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
             alias: {
               '@gerry-engine/abi': resolve(REPO_ROOT, 'packages/abi/dist/index.js'),
               '@gerry-engine/platform-input': resolve(REPO_ROOT, 'packages/platform-input/dist/index.js'),
+              '@gerry-engine/ui-layer/loading-curtain': resolve(REPO_ROOT, 'packages/ui-layer/dist/loading-curtain.js'),
+              '@gerry-engine/ui-layer/error-banner': resolve(REPO_ROOT, 'packages/ui-layer/dist/error-banner.js'),
               '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/dist/index.js'),
               '@gerry-engine/renderer-webgpu/look': resolve(
                 REPO_ROOT,
@@ -1142,6 +1152,10 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
               '@gerry-engine/renderer-webgpu': resolve(
                 REPO_ROOT,
                 'packages/renderer-webgpu/dist/index.js',
+              ),
+              '@gerry-engine/audio-host/host': resolve(
+                REPO_ROOT,
+                'packages/audio-host/dist/host.js',
               ),
               '@gerry-engine/audio-host/worklet-entry': resolve(
                 REPO_ROOT,
@@ -1153,6 +1167,8 @@ test.describe('The Foundry Breach Showcase (apps/sandbox)', () => {
               '@gerry-engine/runtime/bootstrap': resolve(REPO_ROOT, 'packages/runtime/dist/bootstrap.js'),
               '@gerry-engine/runtime/inspector': resolve(REPO_ROOT, 'packages/runtime/dist/inspector.js'),
               '@gerry-engine/runtime/look': resolve(REPO_ROOT, 'packages/runtime/dist/look.js'),
+              '@gerry-engine/runtime/bugreport': resolve(REPO_ROOT, 'packages/runtime/dist/bugreport.js'),
+              '@gerry-engine/runtime/errors': resolve(REPO_ROOT, 'packages/runtime/dist/errors.js'),
               '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/dist/index.js'),
               '@gerry-engine/gameplay/headless': resolve(REPO_ROOT, 'packages/gameplay/dist/headless.js'),
               '@gerry-engine/gameplay/worker': resolve(REPO_ROOT, 'packages/gameplay/dist/worker.js'),

@@ -18,6 +18,14 @@ import {
   syncVfxSoftCameraUniforms,
 } from './vfx-atlas.js';
 import {
+  TAA_REACTIVE_MRT_NAME,
+  VFX_REACTIVE_MASK_SCALE,
+  applyVfxReactiveMaskToMaterial,
+  createReactiveBlendMode,
+  createVfxReactiveMaskNode,
+  createVfxReactiveMrtNode,
+} from './tsl-taa.js';
+import {
   packVfxRgba8,
   unpackVfxRgba8,
   VFX_PRESET_TABLE,
@@ -34,6 +42,8 @@ export interface VfxRibbonsOptions {
   readonly maxTrailPoints?: number;
   readonly dummyDepthTexture?: THREE.DataTexture | null;
   readonly softDepthNode?: Node | null;
+  /** Emits `clamp(alpha * 0.85, 0.0, 1.0)` into the `'reactive'` MRT attachment when active (default `true`). */
+  readonly reactiveMaskEnabled?: boolean;
 }
 
 interface RibbonTrailSlot {
@@ -164,6 +174,7 @@ export class VfxRibbons {
   private uCameraFar: UniformNode<number> | null = null;
   private uHasSoftDepth: UniformNode<number> | null = null;
   private softDepthNode: Node | null = null;
+  private reactiveMaskEnabled: boolean;
   private softCameraRef: THREE.Camera = new THREE.PerspectiveCamera(60, 1, 0.1, 1000);
   private softCameraIsOrtho = false;
 
@@ -193,6 +204,7 @@ export class VfxRibbons {
     );
     this.externalDummyDepthTexture = options?.dummyDepthTexture ?? null;
     this.softDepthNode = options?.softDepthNode ?? null;
+    this.reactiveMaskEnabled = options?.reactiveMaskEnabled ?? true;
     this.group.name = 'VfxRibbonsGroup';
   }
 
@@ -206,6 +218,42 @@ export class VfxRibbons {
 
   public get wantsSoftDepth(): boolean {
     return this.activeSoftCount > 0;
+  }
+
+  public get reactiveEnabled(): boolean {
+    return this.reactiveMaskEnabled;
+  }
+
+  public getReactiveNodes(): {
+    readonly alpha: Node<'float'> | null;
+    readonly additive: Node<'float'> | null;
+  } {
+    return {
+      alpha:
+        (this.alphaBucket?.material.userData.reactiveNode as Node<'float'> | undefined) ?? null,
+      additive:
+        (this.addBucket?.material.userData.reactiveNode as Node<'float'> | undefined) ?? null,
+    };
+  }
+
+  /**
+   * Enables or disables writing `clamp(alpha * 0.85, 0.0, 1.0)` into the `'reactive'` MRT attachment
+   * (`CustomBlending` + `MaxEquation`). Safe when `scenePass` MRT omits `'reactive'` or on WebGL 2.
+   */
+  public setReactiveMaskEnabled(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.reactiveMaskEnabled === next) return;
+    this.reactiveMaskEnabled = next;
+    if (!this.isInitialized) return;
+    for (const bucket of [this.alphaBucket, this.addBucket]) {
+      if (!bucket || !bucket.material.opacityNode) continue;
+      applyVfxReactiveMaskToMaterial(
+        bucket.material,
+        bucket.material.opacityNode as Node<'float'>,
+        next,
+      );
+      bucket.material.needsUpdate = true;
+    }
   }
 
   public get alphaMesh(): THREE.Mesh<THREE.BufferGeometry, MeshBasicNodeMaterial> | null {
@@ -394,6 +442,11 @@ export class VfxRibbons {
     material.userData.vfxBaseAlpha = vColor.a;
     material.userData.vfxSoftness = vSoft;
     material.opacityNode = this.buildSoftDepthOpacityNode(vColor.a, vSoft) as unknown as Node;
+    applyVfxReactiveMaskToMaterial(
+      material,
+      material.opacityNode as Node<'float'>,
+      this.reactiveMaskEnabled,
+    );
 
     const mesh = new THREE.Mesh(geometry, material);
     mesh.name = `${name}Mesh`;
@@ -445,6 +498,11 @@ export class VfxRibbons {
         baseAlpha,
         softness,
       ) as unknown as Node;
+      applyVfxReactiveMaskToMaterial(
+        bucket.material,
+        bucket.material.opacityNode as Node<'float'>,
+        this.reactiveMaskEnabled,
+      );
       bucket.material.needsUpdate = true;
     }
   }
@@ -879,3 +937,12 @@ export class VfxRibbons {
     this.disposed = true;
   }
 }
+
+export {
+  TAA_REACTIVE_MRT_NAME,
+  VFX_REACTIVE_MASK_SCALE,
+  applyVfxReactiveMaskToMaterial,
+  createReactiveBlendMode,
+  createVfxReactiveMaskNode,
+  createVfxReactiveMrtNode,
+};

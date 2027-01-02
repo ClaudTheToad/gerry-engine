@@ -14,15 +14,17 @@ use crate::anim::{
 };
 use crate::aosoa::{
     AoSoAWorld, KinematicsTransformChunk4, NavChunk4, SpatialBoundsChunk4, WORLD_COHORT_BUCKETS,
-    WORLD_MAX_CHUNKS4,
+    WORLD_MAX_CHUNKS4, WORLD_MAX_ENTITIES,
 };
 use crate::arena::FrameBumpArena;
 use crate::entities::EntityRegistry;
 use gerry_abi::{
-    GameEvent, GameEventBuffer, RenderAnimHeader, RenderBucketDescriptor, RenderHeroRecord,
-    RenderInstanceRecord, GAME_EVENT_ANIM_CLIP_MARKER, GAME_NONE_ENTITY, RENDER_ANIM_MAX_INSTANCES,
-    RENDER_HERO_MAX_COUNT, RENDER_HERO_TABLE_MAGIC, RENDER_MAX_BUCKETS, RENDER_MAX_INSTANCES,
+    pack_render_entity_meta, GameEvent, GameEventBuffer, RenderAnimHeader, RenderBucketDescriptor,
+    RenderHeroRecord, RenderInstanceRecord, GAME_EVENT_ANIM_CLIP_MARKER, GAME_NONE_ENTITY,
+    RENDER_ANIM_MAX_INSTANCES, RENDER_HERO_MAX_COUNT, RENDER_HERO_TABLE_MAGIC, RENDER_MAX_BUCKETS,
+    RENDER_MAX_INSTANCES,
 };
+use gerry_polish::{PolishWorld, LOD_TIER_CULLED};
 use glam::{Mat4, Quat, Vec2, Vec3};
 
 /// Canonical perspective projection limits shared between C-ABI validation and frustum extraction.
@@ -1558,6 +1560,229 @@ unsafe fn interpolate_and_transpose_chunk4_simd(
     out
 }
 
+/// Non-relaxed `#[inline(never)]` bridge helpers ensuring LLVM NEVER emits `0x105`/`0x106`
+/// inside `gerry_polish` when compiling `cull_and_compact_visible_instances_inner`.
+#[inline(never)]
+fn bridge_opt_lod_active(polish: &PolishWorld) -> bool {
+    polish.enabled && polish.cull_policy.per_entity_lod_enabled
+}
+
+#[inline(never)]
+fn bridge_opt_begin_frame(polish: &mut PolishWorld, cam_pos: [f32; 3]) {
+    polish.begin_frame(cam_pos);
+}
+
+#[inline(never)]
+fn bridge_opt_classify_entity_sq(
+    polish: &mut PolishWorld,
+    entity_id: usize,
+    base_bucket: u8,
+    dist_sq: f32,
+    hot_bound_radius: f32,
+) -> u8 {
+    polish.classify_entity_sq(entity_id, base_bucket, dist_sq, hot_bound_radius)
+}
+
+#[inline(never)]
+fn bridge_opt_end_frame(polish: &mut PolishWorld) {
+    polish.end_frame();
+}
+
+#[inline(never)]
+fn bridge_opt_clear_bucket_tiers(polish: &mut PolishWorld) {
+    polish.bucket_lod_tier.fill(255);
+}
+
+#[inline(never)]
+fn bridge_opt_set_bucket_tier(polish: &mut PolishWorld, active_idx: usize, tier: u8) {
+    if active_idx < RENDER_MAX_BUCKETS {
+        polish.bucket_lod_tier[active_idx] = tier;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn compact_buckets_and_anim<const N: usize, const POLISH_LOD: bool>(
+    world: &AoSoAWorld,
+    counts: &[u32; N],
+    cursors: &mut [u32; N],
+    limits: &mut [u32; N],
+    firsts: &mut [u32; N],
+    clamped: &mut [u32; N],
+    out_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+    mut polish_opt: Option<&mut PolishWorld>,
+    anim_opt: Option<&mut AnimWorld>,
+    anim_header_opt: Option<&mut RenderAnimHeader>,
+) -> (u32, usize, u32, u32) {
+    if POLISH_LOD {
+        if let Some(ref mut p) = polish_opt {
+            bridge_opt_clear_bucket_tiers(p);
+        }
+    }
+
+    let mut total_visible: u32 = 0;
+    let mut active_buckets: usize = 0;
+
+    for b_id in 0..N {
+        let count = counts[b_id];
+        if count == 0 {
+            continue;
+        }
+        let room = (RENDER_MAX_INSTANCES as u32).saturating_sub(total_visible);
+        let clamped_count = count.min(room);
+        if clamped_count == 0 || active_buckets >= RENDER_MAX_BUCKETS {
+            break;
+        }
+        let first = total_visible;
+        cursors[b_id] = first;
+        limits[b_id] = first + clamped_count;
+        firsts[b_id] = first;
+        clamped[b_id] = clamped_count;
+
+        let cohort_idx = if POLISH_LOD { b_id / 3 } else { b_id };
+        let archetype = world.cohorts[cohort_idx];
+        let tier = if POLISH_LOD { (b_id % 3) as u8 } else { 0 };
+        out_buckets[active_buckets] = RenderBucketDescriptor {
+            bucket_id: cohort_idx as u16,
+            lod_tier: tier,
+            flags: 0,
+            first_instance: first,
+            instance_count: clamped_count,
+            mesh_and_material: RenderBucketDescriptor::pack_mesh_and_material(
+                archetype.mesh_id,
+                archetype.material_id,
+            ),
+        };
+        if POLISH_LOD {
+            if let Some(ref mut p) = polish_opt {
+                bridge_opt_set_bucket_tier(p, active_buckets, tier);
+            }
+        }
+        active_buckets += 1;
+        total_visible += clamped_count;
+    }
+
+    let (anim_first_instance, anim_instance_count) = if let Some(anim) = anim_opt.as_deref() {
+        let (c_first, c_end) = if anim.anim_cohort_count > 0 {
+            if POLISH_LOD {
+                let f = (anim.anim_cohort_first as usize).saturating_mul(3).min(N);
+                let e = f
+                    .saturating_add((anim.anim_cohort_count as usize).saturating_mul(3))
+                    .min(N);
+                (f, e)
+            } else {
+                let f = (anim.anim_cohort_first as usize).min(N);
+                let e = f.saturating_add(anim.anim_cohort_count as usize).min(N);
+                (f, e)
+            }
+        } else {
+            (0, N)
+        };
+        let mut first_anim = u32::MAX;
+        let mut count_anim = 0u32;
+        for b_id in c_first..c_end {
+            if clamped[b_id] > 0 {
+                if first_anim == u32::MAX {
+                    first_anim = firsts[b_id];
+                }
+                count_anim = count_anim.saturating_add(clamped[b_id]);
+            }
+        }
+        if first_anim == u32::MAX {
+            (0, 0)
+        } else {
+            (first_anim, count_anim.min(RENDER_ANIM_MAX_INSTANCES as u32))
+        }
+    } else {
+        (0, 0)
+    };
+
+    if let (Some(anim), Some(hdr)) = (anim_opt, anim_header_opt) {
+        anim.write_header(hdr, anim_first_instance, anim_instance_count);
+    }
+
+    (
+        total_visible,
+        active_buckets,
+        anim_first_instance,
+        anim_instance_count,
+    )
+}
+
+struct PolishCompactScratch<'a, const N: usize> {
+    counts: &'a mut [u32; N],
+    cursors: &'a mut [u32; N],
+    limits: &'a mut [u32; N],
+    firsts: &'a mut [u32; N],
+    clamped: &'a mut [u32; N],
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn scatter_chunk4_visible_lanes<const N: usize, const POLISH_LOD: bool>(
+    records4: &[RenderInstanceRecord; 4],
+    base_entity: usize,
+    mut vis_mask: u8,
+    packed_lods: u8,
+    chunk_has_hero: bool,
+    promoted_ids: &[u32; RENDER_HERO_MAX_COUNT],
+    promoted_count: usize,
+    safe_alpha: f32,
+    anim_first_instance: u32,
+    anim_instance_count: u32,
+    entity_bucket: &[u8; WORLD_MAX_ENTITIES],
+    pose_epochs: &[u16; WORLD_MAX_ENTITIES],
+    bucket_cursors: &mut [u32; N],
+    bucket_limits: &[u32; N],
+    out_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
+    entity_meta_out: &mut Option<&mut [u32; RENDER_MAX_INSTANCES]>,
+    anim_mut: &mut Option<&mut AnimWorld>,
+) {
+    while vis_mask != 0 {
+        let lane = vis_mask.trailing_zeros() as usize;
+        vis_mask &= vis_mask - 1;
+        let entity_idx = (base_entity + lane) as u32;
+
+        if chunk_has_hero {
+            let mut is_promoted = false;
+            for &hid in &promoted_ids[..promoted_count] {
+                if hid == entity_idx {
+                    is_promoted = true;
+                    break;
+                }
+            }
+            if is_promoted {
+                continue;
+            }
+        }
+
+        let base_b = (entity_bucket[base_entity + lane] as usize) & (WORLD_COHORT_BUCKETS - 1);
+        let lod = ((packed_lods >> (lane * 2)) & 3) as usize;
+        let b_id = if POLISH_LOD {
+            (base_b * 3 + lod.min(2)).min(N - 1)
+        } else {
+            (base_b + lod).min(N - 1)
+        };
+        let dst = bucket_cursors[b_id];
+        if dst < bucket_limits[b_id] {
+            out_instances[dst as usize] = records4[lane];
+            if let Some(meta_out) = entity_meta_out.as_deref_mut() {
+                meta_out[dst as usize] =
+                    pack_render_entity_meta(entity_idx, pose_epochs[entity_idx as usize]);
+            }
+            if let Some(anim) = anim_mut.as_deref_mut() {
+                if dst >= anim_first_instance {
+                    let anim_slot = (dst - anim_first_instance) as usize;
+                    if anim_slot < anim_instance_count as usize {
+                        anim.records[anim_slot] = anim.encode_record(entity_idx, safe_alpha);
+                    }
+                }
+            }
+            bucket_cursors[b_id] = dst + 1;
+        }
+    }
+}
+
 /// Executes 2-pass Zero-Alloc Arena-Backed SIMD Frustum Culling + Lazy Interpolation + Bucket Compaction.
 ///
 /// Returns `(total_visible_instances, active_bucket_count)`.
@@ -1575,12 +1800,15 @@ pub fn cull_and_compact_visible_instances(
     unsafe {
         cull_and_compact_visible_instances_inner(
             world,
+            &world.pose_epoch,
             frustum,
             interp_alpha,
             [0.0; 3],
             arena,
             out_instances,
             out_buckets,
+            None,
+            None,
             None,
             None,
             None,
@@ -1605,15 +1833,89 @@ pub fn cull_and_compact_visible_instances_with_anim(
     unsafe {
         cull_and_compact_visible_instances_inner(
             world,
+            &world.pose_epoch,
             frustum,
             interp_alpha,
             camera_pos,
             arena,
             out_instances,
             out_buckets,
+            None,
             anim,
             anim_header,
             entities,
+            None,
+        )
+    }
+}
+
+/// Culls and compacts visible instances AND scatters `RenderAnimRecord`, `RenderHeroTable`,
+/// and packed `(entity_index, pose_epoch)` metadata (`FEATURE_RENDER_ENTITY_META`).
+#[allow(clippy::too_many_arguments)]
+pub fn cull_and_compact_visible_instances_with_anim_and_meta(
+    world: &AoSoAWorld,
+    frustum: &FrustumPlanes,
+    interp_alpha: f32,
+    camera_pos: [f32; 3],
+    arena: &mut FrameBumpArena,
+    out_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
+    out_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+    out_entity_meta: Option<&mut [u32; RENDER_MAX_INSTANCES]>,
+    anim: Option<&mut AnimWorld>,
+    anim_header: Option<&mut RenderAnimHeader>,
+    entities: Option<&EntityRegistry>,
+) -> (u32, u32) {
+    unsafe {
+        cull_and_compact_visible_instances_inner(
+            world,
+            &world.pose_epoch,
+            frustum,
+            interp_alpha,
+            camera_pos,
+            arena,
+            out_instances,
+            out_buckets,
+            out_entity_meta,
+            anim,
+            anim_header,
+            entities,
+            None,
+        )
+    }
+}
+
+/// Culls and compacts visible instances with `AnimWorld`, `FEATURE_RENDER_ENTITY_META`, and
+/// optional `PolishWorld` SSE LOD + sub-pixel culling.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cull_and_compact_visible_instances_full(
+    world: &AoSoAWorld,
+    frustum: &FrustumPlanes,
+    interp_alpha: f32,
+    camera_pos: [f32; 3],
+    arena: &mut FrameBumpArena,
+    out_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
+    out_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+    out_entity_meta: Option<&mut [u32; RENDER_MAX_INSTANCES]>,
+    anim: Option<&mut AnimWorld>,
+    anim_header: Option<&mut RenderAnimHeader>,
+    entities: Option<&EntityRegistry>,
+    polish: Option<&mut PolishWorld>,
+) -> (u32, u32) {
+    unsafe {
+        cull_and_compact_visible_instances_inner(
+            world,
+            &world.pose_epoch,
+            frustum,
+            interp_alpha,
+            camera_pos,
+            arena,
+            out_instances,
+            out_buckets,
+            out_entity_meta,
+            anim,
+            anim_header,
+            entities,
+            polish,
         )
     }
 }
@@ -1626,16 +1928,22 @@ pub fn cull_and_compact_visible_instances_with_anim(
 #[allow(clippy::too_many_arguments)]
 unsafe fn cull_and_compact_visible_instances_inner(
     world: &AoSoAWorld,
+    pose_epochs: &[u16; WORLD_MAX_ENTITIES],
     frustum: &FrustumPlanes,
     interp_alpha: f32,
     camera_pos: [f32; 3],
     arena: &mut FrameBumpArena,
     out_instances: &mut [RenderInstanceRecord; RENDER_MAX_INSTANCES],
     out_buckets: &mut [RenderBucketDescriptor; RENDER_MAX_BUCKETS],
+    mut entity_meta_out: Option<&mut [u32; RENDER_MAX_INSTANCES]>,
     mut anim_opt: Option<&mut AnimWorld>,
     anim_header_opt: Option<&mut RenderAnimHeader>,
     entities: Option<&EntityRegistry>,
+    mut polish_opt: Option<&mut PolishWorld>,
 ) -> (u32, u32) {
+    const MAX_COMPACT_BUCKETS: usize = WORLD_COHORT_BUCKETS * 3;
+    const _: () = assert!(MAX_COMPACT_BUCKETS <= RENDER_MAX_BUCKETS);
+
     let p_nx = [
         simd4::splat(frustum.planes[0][0]),
         simd4::splat(frustum.planes[1][0]),
@@ -1669,12 +1977,62 @@ unsafe fn cull_and_compact_visible_instances_inner(
         simd4::splat(frustum.planes[5][3]),
     ];
 
-    let mut bucket_counts = [0u32; WORLD_COHORT_BUCKETS];
-    let Some(mut visible_chunks) =
-        arena.alloc_uninit_cursor::<VisibleChunkEntry>(WORLD_MAX_CHUNKS4)
+    let is_horde_anim = anim_opt.as_ref().is_some_and(|a| a.anim_cohort_count > 0);
+    let use_polish_lod = !is_horde_anim
+        && match polish_opt {
+            Some(ref p) => bridge_opt_lod_active(p),
+            None => false,
+        };
+
+    if !use_polish_lod {
+        if let Some(ref mut p) = polish_opt {
+            bridge_opt_clear_bucket_tiers(p);
+        }
+    }
+
+    let scratch_u32_len = if use_polish_lod {
+        MAX_COMPACT_BUCKETS * 5
+    } else {
+        0
+    };
+    let Some((mut visible_chunks, polish_scratch)) = arena
+        .alloc_cursor_and_zeroed_scratch::<VisibleChunkEntry>(WORLD_MAX_CHUNKS4, scratch_u32_len)
     else {
+        if use_polish_lod {
+            if let Some(p) = polish_opt {
+                bridge_opt_clear_bucket_tiers(p);
+            }
+        }
         return (0, 0);
     };
+
+    let mut stack_counts = [0u32; WORLD_COHORT_BUCKETS];
+    let mut polish_compact: Option<PolishCompactScratch<'_, MAX_COMPACT_BUCKETS>> =
+        if use_polish_lod && polish_scratch.len() == MAX_COMPACT_BUCKETS * 5 {
+            let (c, r1) = polish_scratch.split_at_mut(MAX_COMPACT_BUCKETS);
+            let (cur, r2) = r1.split_at_mut(MAX_COMPACT_BUCKETS);
+            let (lim, r3) = r2.split_at_mut(MAX_COMPACT_BUCKETS);
+            let (fir, clm) = r3.split_at_mut(MAX_COMPACT_BUCKETS);
+            if let (Ok(counts), Ok(cursors), Ok(limits), Ok(firsts), Ok(clamped)) = (
+                c.try_into(),
+                cur.try_into(),
+                lim.try_into(),
+                fir.try_into(),
+                clm.try_into(),
+            ) {
+                Some(PolishCompactScratch {
+                    counts,
+                    cursors,
+                    limits,
+                    firsts,
+                    clamped,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
     let bounds = &world.bounds;
     let entity_bucket = &world.entity_bucket;
@@ -1697,7 +2055,7 @@ unsafe fn cull_and_compact_visible_instances_inner(
     let mut worst_hero_idx: usize = 0;
 
     // PASS 1: Scan ONLY Hot Stream A (`SpatialBoundsChunk4`, 64 B / 4 entities).
-    if !has_lod && !has_hero {
+    if !has_lod && !has_hero && !use_polish_lod {
         world
             .mask_renderable
             .for_each_chunk4(|chunk_idx, active_lane_mask| {
@@ -1720,11 +2078,16 @@ unsafe fn cull_and_compact_visible_instances_inner(
                         m &= m - 1;
                         let b_id = (entity_bucket[base_entity + lane] as usize)
                             & (WORLD_COHORT_BUCKETS - 1);
-                        bucket_counts[b_id] += 1;
+                        stack_counts[b_id] += 1;
                     }
                 }
             });
     } else {
+        if use_polish_lod {
+            if let Some(ref mut p) = polish_opt {
+                bridge_opt_begin_frame(p, camera_pos);
+            }
+        }
         let anim_ref = anim_opt.as_deref();
         world
             .mask_renderable
@@ -1732,14 +2095,15 @@ unsafe fn cull_and_compact_visible_instances_inner(
                 if chunk_idx >= WORLD_MAX_CHUNKS4 {
                     return;
                 }
+                let bounds_chunk = &bounds[chunk_idx];
                 let frustum_mask =
-                    test_chunk4_frustum_simd(&bounds[chunk_idx], &p_nx, &p_ny, &p_nz, &p_d);
+                    test_chunk4_frustum_simd(bounds_chunk, &p_nx, &p_ny, &p_nz, &p_d);
                 let vis_mask = frustum_mask & active_lane_mask;
                 if vis_mask == 0 {
                     return;
                 }
 
-                let lod_mask = if has_lod {
+                let lod_mask = if !use_polish_lod && has_lod {
                     world.mask_lod_crowd.chunk4_lane_mask(chunk_idx) & vis_mask
                 } else {
                     0
@@ -1751,11 +2115,10 @@ unsafe fn cull_and_compact_visible_instances_inner(
                 };
 
                 let mut dist_sq_4 = [0.0f32; 4];
-                if (lod_mask | hero_mask) != 0 {
-                    let b = &bounds[chunk_idx];
-                    let dx = simd4::sub(simd4::load(&b.curr_px), cam_x_v);
-                    let dy = simd4::sub(simd4::load(&b.curr_py), cam_y_v);
-                    let dz = simd4::sub(simd4::load(&b.curr_pz), cam_z_v);
+                if use_polish_lod || (lod_mask | hero_mask) != 0 {
+                    let dx = simd4::sub(simd4::load(&bounds_chunk.curr_px), cam_x_v);
+                    let dy = simd4::sub(simd4::load(&bounds_chunk.curr_py), cam_y_v);
+                    let dz = simd4::sub(simd4::load(&bounds_chunk.curr_pz), cam_z_v);
                     let d2 = simd4::add(
                         simd4::add(simd4::mul(dx, dx), simd4::mul(dy, dy)),
                         simd4::mul(dz, dz),
@@ -1763,6 +2126,7 @@ unsafe fn cull_and_compact_visible_instances_inner(
                     simd4::store(&mut dist_sq_4, d2);
                 }
 
+                let mut out_vis_mask = vis_mask;
                 let mut packed_lods: u8 = 0;
                 let base_entity = chunk_idx << 2;
                 let mut m = vis_mask;
@@ -1774,21 +2138,42 @@ unsafe fn cull_and_compact_visible_instances_inner(
                     let base_b =
                         (entity_bucket[base_entity + lane] as usize) & (WORLD_COHORT_BUCKETS - 1);
 
-                    let lod = if (lod_mask & lane_bit) != 0 {
-                        let d2 = dist_sq_4[lane];
-                        let l = if d2 < lod_t1_sq {
-                            0u8
-                        } else if d2 < lod_t2_sq {
-                            1u8
+                    let eff_b = if use_polish_lod {
+                        let hot_radius = bounds_chunk.bound_radius_padded[lane].max(0.0);
+                        let tier = if let Some(ref mut p) = polish_opt {
+                            bridge_opt_classify_entity_sq(
+                                p,
+                                entity_id as usize,
+                                base_b as u8,
+                                dist_sq_4[lane],
+                                hot_radius,
+                            )
                         } else {
-                            2u8
+                            0
                         };
-                        packed_lods |= l << (lane * 2);
-                        l as usize
+                        if tier >= LOD_TIER_CULLED {
+                            out_vis_mask &= !lane_bit;
+                            continue;
+                        }
+                        packed_lods |= (tier & 3) << (lane * 2);
+                        base_b * 3 + (tier as usize)
                     } else {
-                        0
+                        let lod = if (lod_mask & lane_bit) != 0 {
+                            let d2 = dist_sq_4[lane];
+                            let l = if d2 < lod_t1_sq {
+                                0u8
+                            } else if d2 < lod_t2_sq {
+                                1u8
+                            } else {
+                                2u8
+                            };
+                            packed_lods |= l << (lane * 2);
+                            l as usize
+                        } else {
+                            0
+                        };
+                        (base_b + lod).min(WORLD_COHORT_BUCKETS - 1)
                     };
-                    let eff_b = (base_b + lod).min(WORLD_COHORT_BUCKETS - 1);
 
                     if (hero_mask & lane_bit) != 0 {
                         let cand = HeroCandidate {
@@ -1806,7 +2191,12 @@ unsafe fn cull_and_compact_visible_instances_inner(
                             top_hero_len += 1;
                         } else if hero_is_better(&cand, &top_heroes[worst_hero_idx]) {
                             let evicted = top_heroes[worst_hero_idx];
-                            bucket_counts[evicted.eff_bucket as usize] += 1;
+                            let ev_idx = evicted.eff_bucket as usize;
+                            if let Some(ref mut pc) = polish_compact {
+                                pc.counts[ev_idx.min(MAX_COMPACT_BUCKETS - 1)] += 1;
+                            } else {
+                                stack_counts[ev_idx & (WORLD_COHORT_BUCKETS - 1)] += 1;
+                            }
                             top_heroes[worst_hero_idx] = cand;
                             worst_hero_idx = 0;
                             for k in 1..RENDER_HERO_MAX_COUNT {
@@ -1814,20 +2204,31 @@ unsafe fn cull_and_compact_visible_instances_inner(
                                     worst_hero_idx = k;
                                 }
                             }
+                        } else if let Some(ref mut pc) = polish_compact {
+                            pc.counts[eff_b.min(MAX_COMPACT_BUCKETS - 1)] += 1;
                         } else {
-                            bucket_counts[eff_b] += 1;
+                            stack_counts[eff_b & (WORLD_COHORT_BUCKETS - 1)] += 1;
                         }
+                    } else if let Some(ref mut pc) = polish_compact {
+                        pc.counts[eff_b.min(MAX_COMPACT_BUCKETS - 1)] += 1;
                     } else {
-                        bucket_counts[eff_b] += 1;
+                        stack_counts[eff_b & (WORLD_COHORT_BUCKETS - 1)] += 1;
                     }
                 }
 
-                let _ = visible_chunks.push(VisibleChunkEntry {
-                    chunk_idx: chunk_idx as u16,
-                    vis_mask,
-                    _pad: packed_lods,
-                });
+                if out_vis_mask != 0 {
+                    let _ = visible_chunks.push(VisibleChunkEntry {
+                        chunk_idx: chunk_idx as u16,
+                        vis_mask: out_vis_mask,
+                        _pad: packed_lods,
+                    });
+                }
             });
+        if use_polish_lod {
+            if let Some(ref mut p) = polish_opt {
+                bridge_opt_end_frame(p);
+            }
+        }
     }
 
     let safe_alpha = if interp_alpha.is_finite() {
@@ -1851,73 +2252,41 @@ unsafe fn cull_and_compact_visible_instances_inner(
         0
     };
 
-    // Prefix sum across the 32 cohort buckets, clamping gracefully to `RENDER_MAX_INSTANCES`.
-    let mut bucket_cursors = [0u32; WORLD_COHORT_BUCKETS];
-    let mut bucket_limits = [0u32; WORLD_COHORT_BUCKETS];
-    let mut bucket_firsts = [0u32; WORLD_COHORT_BUCKETS];
-    let mut bucket_clamped = [0u32; WORLD_COHORT_BUCKETS];
-    let mut total_visible: u32 = 0;
-    let mut active_buckets: usize = 0;
+    // Prefix sum across active buckets (`32` legacy stack or `96` Polish arena),
+    // clamping gracefully to `RENDER_MAX_INSTANCES`.
+    let mut stack_cursors = [0u32; WORLD_COHORT_BUCKETS];
+    let mut stack_limits = [0u32; WORLD_COHORT_BUCKETS];
+    let mut stack_firsts = [0u32; WORLD_COHORT_BUCKETS];
+    let mut stack_clamped = [0u32; WORLD_COHORT_BUCKETS];
 
-    for b_id in 0..WORLD_COHORT_BUCKETS {
-        let count = bucket_counts[b_id];
-        if count == 0 {
-            continue;
-        }
-        let room = (RENDER_MAX_INSTANCES as u32).saturating_sub(total_visible);
-        let clamped_count = count.min(room);
-        if clamped_count == 0 || active_buckets >= RENDER_MAX_BUCKETS {
-            break;
-        }
-        let first = total_visible;
-        bucket_cursors[b_id] = first;
-        bucket_limits[b_id] = first + clamped_count;
-        bucket_firsts[b_id] = first;
-        bucket_clamped[b_id] = clamped_count;
-
-        let archetype = world.cohorts[b_id];
-        out_buckets[active_buckets] = RenderBucketDescriptor {
-            mesh_id: archetype.mesh_id,
-            material_id: archetype.material_id,
-            first_instance: first,
-            instance_count: clamped_count,
-        };
-        active_buckets += 1;
-        total_visible += clamped_count;
-    }
-
-    let (anim_first_instance, anim_instance_count) = if let Some(anim) = anim_opt.as_deref() {
-        let (c_first, c_end) = if anim.anim_cohort_count > 0 {
-            let f = (anim.anim_cohort_first as usize).min(WORLD_COHORT_BUCKETS);
-            let e = f
-                .saturating_add(anim.anim_cohort_count as usize)
-                .min(WORLD_COHORT_BUCKETS);
-            (f, e)
+    let (total_visible, active_buckets, anim_first_instance, anim_instance_count) =
+        if let (true, Some(pc)) = (use_polish_lod, polish_compact.as_mut()) {
+            compact_buckets_and_anim::<MAX_COMPACT_BUCKETS, true>(
+                world,
+                pc.counts,
+                pc.cursors,
+                pc.limits,
+                pc.firsts,
+                pc.clamped,
+                out_buckets,
+                polish_opt,
+                anim_opt.as_deref_mut(),
+                anim_header_opt,
+            )
         } else {
-            (0, WORLD_COHORT_BUCKETS)
+            compact_buckets_and_anim::<WORLD_COHORT_BUCKETS, false>(
+                world,
+                &stack_counts,
+                &mut stack_cursors,
+                &mut stack_limits,
+                &mut stack_firsts,
+                &mut stack_clamped,
+                out_buckets,
+                polish_opt,
+                anim_opt.as_deref_mut(),
+                anim_header_opt,
+            )
         };
-        let mut first_anim = u32::MAX;
-        let mut count_anim = 0u32;
-        for b_id in c_first..c_end {
-            if bucket_clamped[b_id] > 0 {
-                if first_anim == u32::MAX {
-                    first_anim = bucket_firsts[b_id];
-                }
-                count_anim = count_anim.saturating_add(bucket_clamped[b_id]);
-            }
-        }
-        if first_anim == u32::MAX {
-            (0, 0)
-        } else {
-            (first_anim, count_anim.min(RENDER_ANIM_MAX_INSTANCES as u32))
-        }
-    } else {
-        (0, 0)
-    };
-
-    if let (Some(anim), Some(hdr)) = (anim_opt.as_deref(), anim_header_opt) {
-        anim.write_header(hdr, anim_first_instance, anim_instance_count);
-    }
 
     if total_visible == 0 {
         return (0, 0);
@@ -1942,41 +2311,46 @@ unsafe fn cull_and_compact_visible_instances_inner(
                 .as_deref()
                 .is_some_and(|a| a.mask_hero_eligible.chunk4_lane_mask(chunk_idx) != 0);
 
-        let mut m = entry.vis_mask;
-        while m != 0 {
-            let lane = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let entity_idx = (base_entity + lane) as u32;
-
-            if chunk_has_hero {
-                let mut is_promoted = false;
-                for &hid in &promoted_ids[..promoted_count] {
-                    if hid == entity_idx {
-                        is_promoted = true;
-                        break;
-                    }
-                }
-                if is_promoted {
-                    continue;
-                }
-            }
-
-            let base_b = (entity_bucket[base_entity + lane] as usize) & (WORLD_COHORT_BUCKETS - 1);
-            let lod = ((entry._pad >> (lane * 2)) & 3) as usize;
-            let b_id = (base_b + lod).min(WORLD_COHORT_BUCKETS - 1);
-            let dst = bucket_cursors[b_id];
-            if dst < bucket_limits[b_id] {
-                out_instances[dst as usize] = records4[lane];
-                if let Some(anim) = anim_mut.as_deref_mut() {
-                    if dst >= anim_first_instance {
-                        let anim_slot = (dst - anim_first_instance) as usize;
-                        if anim_slot < anim_instance_count as usize {
-                            anim.records[anim_slot] = anim.encode_record(entity_idx, safe_alpha);
-                        }
-                    }
-                }
-                bucket_cursors[b_id] = dst + 1;
-            }
+        if let (true, Some(pc)) = (use_polish_lod, polish_compact.as_mut()) {
+            scatter_chunk4_visible_lanes::<MAX_COMPACT_BUCKETS, true>(
+                &records4,
+                base_entity,
+                entry.vis_mask,
+                entry._pad,
+                chunk_has_hero,
+                &promoted_ids,
+                promoted_count,
+                safe_alpha,
+                anim_first_instance,
+                anim_instance_count,
+                entity_bucket,
+                pose_epochs,
+                pc.cursors,
+                pc.limits,
+                out_instances,
+                &mut entity_meta_out,
+                &mut anim_mut,
+            );
+        } else {
+            scatter_chunk4_visible_lanes::<WORLD_COHORT_BUCKETS, false>(
+                &records4,
+                base_entity,
+                entry.vis_mask,
+                entry._pad,
+                chunk_has_hero,
+                &promoted_ids,
+                promoted_count,
+                safe_alpha,
+                anim_first_instance,
+                anim_instance_count,
+                entity_bucket,
+                pose_epochs,
+                &mut stack_cursors,
+                &stack_limits,
+                out_instances,
+                &mut entity_meta_out,
+                &mut anim_mut,
+            );
         }
     }
 

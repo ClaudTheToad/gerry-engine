@@ -12,11 +12,13 @@ import {
 import { describe, expect, it, vi } from 'vitest';
 import { float, storage, uniform } from 'three/tsl';
 import {
+  GERRY_ABI_VERSION,
   RENDER_ANIM_HEADER_BYTE_OFFSETS,
   RENDER_ANIM_MAGIC,
   RENDER_ANIM_MAX_INSTANCES,
   RENDER_FRAME_HEADER_BYTES,
   RENDER_FRAME_MAGIC,
+  RENDER_HEADER_BYTE_OFFSETS,
   RENDER_HERO_RECORD_BYTE_OFFSETS,
   RENDER_HERO_RECORD_BYTES,
   RENDER_HERO_TABLE_BYTE_OFFSETS,
@@ -298,10 +300,14 @@ describe('Gerry Engine v0.3.0 Renderer & Cooker Upgrades', () => {
     // Build minimal Wasm frame header + mismatched anim header
     const mem = new WebAssembly.Memory({ initial: 60 });
     const dv = new DataView(mem.buffer);
-    dv.setUint32(0, RENDER_FRAME_MAGIC, true);
-    dv.setUint32(4, 1, true);
-    dv.setUint32(16, 4096, true); // instOffset
-    dv.setUint32(24, 4096 + RENDER_MAX_INSTANCES * 32, true); // bktOffset
+    dv.setUint32(RENDER_HEADER_BYTE_OFFSETS.magic, RENDER_FRAME_MAGIC, true);
+    dv.setUint32(RENDER_HEADER_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
+    dv.setUint32(RENDER_HEADER_BYTE_OFFSETS.instanceByteOffset, 4096, true); // instOffset
+    dv.setUint32(
+      RENDER_HEADER_BYTE_OFFSETS.bucketByteOffset,
+      4096 + RENDER_MAX_INSTANCES * 32,
+      true,
+    ); // bktOffset
 
     const animHdr = 256;
     dv.setUint32(animHdr + RENDER_ANIM_HEADER_BYTE_OFFSETS.magic, RENDER_ANIM_MAGIC, true);
@@ -731,17 +737,19 @@ describe('Gerry Engine v0.3.0 Renderer & Cooker Upgrades', () => {
     const dv = new DataView(mem.buffer);
     const instOff = 4096;
     const bktOff = instOff + RENDER_MAX_INSTANCES * 32;
-    dv.setUint32(0, RENDER_FRAME_MAGIC, true);
-    dv.setUint32(4, 1, true);
-    dv.setUint32(16, instOff, true);
-    dv.setUint32(20, 1, true);
-    dv.setUint32(24, bktOff, true);
-    dv.setUint32(28, 1, true);
-    // Bucket (meshId=42, matId=0, first=0, count=1)
-    dv.setUint32(bktOff, 42, true);
+    dv.setUint32(RENDER_HEADER_BYTE_OFFSETS.magic, RENDER_FRAME_MAGIC, true);
+    dv.setUint32(RENDER_HEADER_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
+    dv.setUint32(RENDER_HEADER_BYTE_OFFSETS.visibleInstanceCount, 1, true);
+    dv.setUint32(RENDER_HEADER_BYTE_OFFSETS.activeBucketCount, 1, true);
+    dv.setUint32(RENDER_HEADER_BYTE_OFFSETS.instanceByteOffset, instOff, true);
+    dv.setUint32(RENDER_HEADER_BYTE_OFFSETS.bucketByteOffset, bktOff, true);
+    dv.setFloat32(RENDER_HEADER_BYTE_OFFSETS.cameraOriginAndFar + 12, 1000, true);
+    dv.setFloat32(RENDER_HEADER_BYTE_OFFSETS.cameraRotQuat + 12, 1, true);
+    // Bucket (meshId=42, matId=0, first=0, count=1) in ABI v4
+    dv.setUint32(bktOff, 0, true);
     dv.setUint32(bktOff + 4, 0, true);
-    dv.setUint32(bktOff + 8, 0, true);
-    dv.setUint32(bktOff + 12, 1, true);
+    dv.setUint32(bktOff + 8, 1, true);
+    dv.setUint32(bktOff + 12, (42 << 16) | 0, true);
 
     // Place instance at z=-50 (camera at (0,6,26) -> ~76m -> LOD2!)
     const f32 = new Float32Array(mem.buffer, instOff, 8);

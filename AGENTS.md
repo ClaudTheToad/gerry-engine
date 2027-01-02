@@ -15,7 +15,7 @@ Internal monorepo contributor contract. For external game-building docs, read [`
 
 ## Rust, ABI & Wasm Invariants
 
-- **`AiWorld` cap**: `crates/gerry-sim/src/ai/mod.rs` `AiWorld` is `2,724,992 B`, tested `<= 2,726,297 B` (**`1,305 B` headroom**); keep `0 B` in `.bss`.
+- **`AiWorld` cap**: `crates/gerry-sim/src/ai/mod.rs` `AiWorld` is `2,593,856 B` (`2.47 MiB`), capped at `AI_WORLD_MAX_BYTES = 2_595_000` (**`1,144 B` headroom**); keep `0 B` in `.bss`.
 - **`WorldConfig` & `NavStats` have `0` free reserved words**: all 8 words of `WorldConfig::_reserved` (`WORLD_CONFIG_RESERVED_AI_*`) and both words of `NavStats::_reserved` (`NAV_STATS_EXT_*`) are occupied. Do not reuse them without an ABI bump.
 - **`relaxed-simd` call-graph allowlist**: ONLY `sim_init`, `sim_step`, and `sim_step_frame` (via presentation culling helpers `cull_and_compact_visible_instances`, `test_chunk4_frustum_simd`, `interpolate_and_transpose_chunk4_simd`, `frustum_cull`) may reach `0x105`/`0x106` FMA ops. Never pass global `+relaxed-simd` target features; physics, acoustics, AI, and nav must emit `0` relaxed ops.
 - **Zero-glue & zero-alloc**: `crates/gerry-abi` and `crates/gerry-audio-dsp` are `#![no_std]` on `wasm32-unknown-unknown` with `0` JS imports, fixed non-shared 32-bit linear memory, and `0` steady-state heap allocs in `sim_step` / DSP `process()`.
@@ -24,8 +24,9 @@ Internal monorepo contributor contract. For external game-building docs, read [`
 
 - **Eager startup cap**: Mode A main-thread JS entry + static deps must stay `<= 160 KiB` (`163,840 B`) with **`0` eager `three` imports** (`node packages/cli/bin/gerry.mjs doctor --bundle <distDir> --json`).
 - **Use split subpaths** (never import full barrels on Main Thread or Worklets):
-  - `@gerry-engine/runtime/{flags,bootstrap,inspector}`
-  - `@gerry-engine/audio-host/{uploader,gate}` (+ `/worklet-entry`)
+  - `@gerry-engine/runtime/{flags,bootstrap,inspector,look,bugreport,errors}`
+  - `@gerry-engine/audio-host/{host,uploader,gate}` (+ `/worklet-entry`)
+  - `@gerry-engine/ui-layer/{loading-curtain,error-banner}`
   - `@gerry-engine/gameplay/{worker,headless}` (+ `/scene`, `/unstable`)
 
 ## Asset Cooker Parity & Three.js r188

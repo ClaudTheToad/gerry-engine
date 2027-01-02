@@ -4,11 +4,21 @@ import { describe, expect, it } from 'vitest';
 import {
   AUDIO_BUS_COUNT,
   AUDIO_BUS_MASTER,
+  AUDIO_CAP_ABI_LAYOUT_HASH,
+  AUDIO_CAP_FDN_REVERB8,
+  AUDIO_CAP_FDN_SILENCE_FASTPATH,
+  AUDIO_CAP_GAIN_Q2_14,
+  AUDIO_CAP_PITCH_Q4_12,
+  AUDIO_CAP_SIMD128,
+  AUDIO_CAP_TELEMETRY_V4,
+  AUDIO_CAP_VOICE_EXT,
   AUDIO_COMMAND_PACKET_BYTES,
   AUDIO_FMT_IMA_ADPCM,
   AUDIO_FMT_PCM_F32,
   AUDIO_FMT_PCM_I16,
+  AUDIO_GAIN_Q2_14_ONE,
   AUDIO_HOST_FLAG_SUSPENDED,
+  AUDIO_OP_SET_VOICE_EXT,
   AUDIO_PACKET_BYTE_OFFSETS,
   AUDIO_PARAM_DIST_MAX_M,
   AUDIO_PARAM_DIST_MODEL,
@@ -23,6 +33,7 @@ import {
   AUDIO_PARAM_REVERB_RETURN_GAIN,
   AUDIO_PARAM_REVERB_RT60_DC,
   AUDIO_PARAM_REVERB_RT60_HF,
+  AUDIO_PITCH_Q4_12_ONE,
   AUDIO_SPSC_ALIGN,
   AUDIO_SPSC_BYTE_OFFSETS,
   AUDIO_SPSC_CAPACITY,
@@ -43,12 +54,16 @@ import {
   AudioBusId,
   AudioOpcode,
   AudioParamId,
+  AudioReverbPreset,
   AudioSampleFormat,
   COHORT_ARCHETYPE_ALIGN,
   COHORT_ARCHETYPE_BYTES,
   COHORT_ARCHETYPE_BYTE_OFFSETS,
   COHORT_FLAG_ANIMATED,
   COHORT_FLAG_NO_SHADOW,
+  DSP_ABI_LAYOUT_HASH,
+  DSP_ABI_LAYOUT_HASH_HI,
+  DSP_ABI_LAYOUT_HASH_LO,
   DSP_ABI_VERSION,
   DSP_ABI_VERSION_MAJOR,
   DSP_ABI_VERSION_MINOR,
@@ -142,9 +157,18 @@ import {
   GCOL_SHAPE_FLAG_TOGGLEABLE,
   GCOL_VERSION_MAJOR,
   GCOL_VERSION_MINOR,
+  GERRY_ABI_LAYOUT_HASH,
+  GERRY_ABI_LAYOUT_HASH_HEX,
+  GERRY_ABI_LAYOUT_HASH_HI,
+  GERRY_ABI_LAYOUT_HASH_LO,
   GERRY_ABI_VERSION,
   GERRY_ABI_VERSION_MAJOR,
   GERRY_ABI_VERSION_MINOR,
+  HIERARCHY_ABI_VERSION,
+  HIERARCHY_INFO_ALIGN,
+  HIERARCHY_INFO_BYTES,
+  HIERARCHY_INFO_BYTE_OFFSETS,
+  HIERARCHY_INFO_MAGIC,
   GameEventKind,
   GameOpcode,
   GameWorldMode,
@@ -192,6 +216,15 @@ import {
   RENDER_ANIM_RECORD_FLOATS,
   RENDER_BUCKET_BYTE_OFFSETS,
   RENDER_BUCKET_DESCRIPTOR_BYTES,
+  RENDER_ENTITY_META_EPOCH_SHIFT,
+  RENDER_ENTITY_META_INDEX_MASK,
+  RENDER_ENTITY_META_MAX_ENTRIES,
+  RENDER_FRAME_FLAG_CULL_LOCKED,
+  RENDER_FRAME_FLAG_DETERMINISTIC,
+  RENDER_FRAME_FLAG_DIM2,
+  RENDER_FRAME_FLAG_HASH_VALID,
+  RENDER_FRAME_FLAG_POLISH_ACTIVE,
+  RENDER_FRAME_FLAG_RELAXED_SIMD,
   RENDER_FRAME_HEADER_BYTES,
   RENDER_FRAME_MAGIC,
   RENDER_HEADER_BYTE_OFFSETS,
@@ -206,15 +239,39 @@ import {
   RENDER_INSTANCE_BYTE_OFFSETS,
   RENDER_INSTANCE_RECORD_BYTES,
   RENDER_MAX_INSTANCES,
+  RENDER_META_ABI_VERSION,
   RENDER_WEBGL2_TEX_HEIGHT,
   RENDER_WEBGL2_TEX_WIDTH,
   SCENE_INFO_ALIGN,
   SCENE_INFO_BYTES,
   SCENE_INFO_BYTE_OFFSETS,
+  SIM_CAP_AUDIO_OCCLUSION,
+  SIM_CAP_DETERMINISTIC,
+  SIM_CAP_POLISH,
+  SIM_CAP_RELAXED_SIMD,
+  SIM_CAP_SIMD128,
+  SIM_CAP_SLICE,
+  SIM_CAP_WASM32,
+  SIM_DIAGNOSTICS_ABI_VERSION,
+  SIM_DIAGNOSTICS_ALIGN,
+  SIM_DIAGNOSTICS_BYTES,
+  SIM_DIAGNOSTICS_BYTE_OFFSETS,
+  SIM_DIAGNOSTICS_MAGIC,
+  SIM_ERR_ABI_VERSION,
+  SIM_ERR_BAD_MAGIC,
+  SIM_ERR_INVALID_CAPACITY,
+  SIM_ERR_INVALID_PTR,
+  SIM_ERR_LAYOUT_HASH,
+  SIM_ERR_OOM,
+  SIM_ERR_STRUCT_BYTES,
+  SIM_FEATURE_FLAG_ACTIVE,
+  SIM_FEATURE_FLAG_ON_DEMAND,
+  SIM_FEATURE_FLAG_READ_ONLY,
   SIM_FEATURE_TABLE_ENTRY_ALIGN,
   SIM_FEATURE_TABLE_ENTRY_BYTES,
   SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS,
   SIM_FEATURE_TABLE_MAX_ENTRIES,
+  SIM_STATUS_OK,
   SIM_WASM_MEMORY_BYTES,
   SIM_WASM_MEMORY_PAGES,
   SLICE_FLAG_BOSS_ENRAGED,
@@ -251,12 +308,44 @@ import {
   WORLD_CONFIG_ALIGN,
   WORLD_CONFIG_BYTES,
   WORLD_CONFIG_BYTE_OFFSETS,
+  WORLD_CONFIG_MAGIC,
   WORLD_FLAG_BUILTIN_FIRE,
   WORLD_FLAG_BUILTIN_HORDE,
   WORLD_FLAG_BUILTIN_PLAYER,
   WORLD_FLAG_BUILTIN_SLICE,
+  WORLD_FLAG_DEBUG_DRAW_ENABLED,
+  WORLD_FLAG_DETERMINISTIC,
   WORLD_FLAG_NAV_ENABLED,
+  WORLD_FLAG_POLISH_ENABLED,
   WORLD_FLAG_STRESS_DEMO,
+  WORLD_FLAG_STRICT_ABI_HASH,
+  POLISH_ABI_VERSION,
+  POLISH_BUCKET_LOD_SPEC_BYTES,
+  POLISH_CMD_RING_BUFFER_ALIGN,
+  POLISH_CMD_RING_BUFFER_BYTE_OFFSETS,
+  POLISH_CMD_RING_BUFFER_BYTES,
+  POLISH_CMD_RING_HEADER_BYTES,
+  POLISH_CMD_RING_MAGIC,
+  POLISH_CULL_POLICY_PAYLOAD_BYTES,
+  POLISH_GOVERNOR_CFG_PAYLOAD_BYTES,
+  POLISH_MAGIC,
+  POLISH_MAX_BUCKET_SPECS,
+  POLISH_MAX_RESIDENCY_CMDS,
+  POLISH_MAX_TELEMETRY_FRAMES,
+  POLISH_Q8_ONE,
+  POLISH_RESIDENCY_CMD_ALIGN,
+  POLISH_RESIDENCY_CMD_BYTE_OFFSETS,
+  POLISH_RESIDENCY_CMD_BYTES,
+  POLISH_SNAPSHOT_ALIGN,
+  POLISH_SNAPSHOT_BYTE_OFFSETS,
+  POLISH_SNAPSHOT_BYTES,
+  PolishBootPhase,
+  PolishBoundKind,
+  PolishCompileStage,
+  PolishGovernorMode,
+  PolishResidencyOp,
+  GAME_OP_RANGE_POLISH_MAX,
+  GAME_OP_RANGE_POLISH_MIN,
   createInputBufferViews,
   decodeQ24_8,
   decodeSnorm16,
@@ -265,10 +354,14 @@ import {
   isAudioFlagLooping,
   isAudioFlagSpatial3d,
   packAudioBusAndFlags,
+  packAudioGainQ2_14,
+  packAudioPitchQ4_12,
   packI16PairLE,
   supportsWasmRelaxedSimd,
   supportsWasmSimd128,
   unpackAudioBusId,
+  unpackAudioGainQ2_14,
+  unpackAudioPitchQ4_12,
   unpackAudioPriorityTier,
   AI_ABI_VERSION,
   AI_BUDGET_CONFIG_ALIGN,
@@ -417,34 +510,56 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     });
   });
 
-  it('matches RenderFrameHeader (64B), RenderBucketDescriptor (16B), and RenderInstanceRecord (32B)', () => {
-    expect(RENDER_FRAME_MAGIC).toBe(0x33454e47);
+  it('matches RenderFrameHeader (128B), RenderBucketDescriptor (16B), and RenderInstanceRecord (32B)', () => {
+    expect(RENDER_FRAME_MAGIC).toBe(0x34454e47);
+    expect([
+      RENDER_FRAME_FLAG_DIM2,
+      RENDER_FRAME_FLAG_RELAXED_SIMD,
+      RENDER_FRAME_FLAG_CULL_LOCKED,
+      RENDER_FRAME_FLAG_POLISH_ACTIVE,
+      RENDER_FRAME_FLAG_DETERMINISTIC,
+      RENDER_FRAME_FLAG_HASH_VALID,
+    ]).toEqual([1, 2, 4, 8, 16, 32]);
     expect(RENDER_MAX_INSTANCES).toBe(65_536);
     expect(RENDER_WEBGL2_TEX_WIDTH).toBe(2048);
     expect(RENDER_WEBGL2_TEX_HEIGHT).toBe(64);
     expect(SIM_WASM_MEMORY_PAGES).toBe(512);
     expect(SIM_WASM_MEMORY_BYTES).toBe(33_554_432);
 
-    expect(RENDER_FRAME_HEADER_BYTES).toBe(64);
+    expect(RENDER_FRAME_HEADER_BYTES).toBe(128);
     expect(RENDER_HEADER_BYTE_OFFSETS).toEqual({
-      magicVersion: 0,
-      wasmMemoryPages: 4,
-      frameIndex: 8,
-      interpAlpha: 12,
-      instanceBufByteOffset: 16,
-      visibleInstanceCount: 20,
-      bucketBufByteOffset: 24,
-      activeBucketCount: 28,
-      cameraOriginAndFar: 32,
-      cameraRotQuat: 48,
+      magic: 0,
+      abiVersion: 4,
+      frameEpoch: 8,
+      simTick: 12,
+      visibleInstanceCount: 16,
+      activeBucketCount: 20,
+      totalEntityCount: 24,
+      frameFlags: 28,
+      instanceByteOffset: 32,
+      bucketByteOffset: 36,
+      entityMetaByteOffset: 40,
+      interpAlpha: 44,
+      cameraOriginAndFar: 48,
+      cameraRotQuat: 64,
+      stateHashLo: 80,
+      stateHashHi: 84,
+      cameraFovYRad: 88,
+      cameraAspect: 92,
+      cameraNear: 96,
+      subpixelCulledCount: 100,
+      cullDurationUsQ8: 104,
+      physicsAwakeCount: 108,
     });
 
     expect(RENDER_BUCKET_DESCRIPTOR_BYTES).toBe(16);
     expect(RENDER_BUCKET_BYTE_OFFSETS).toEqual({
-      meshId: 0,
-      materialId: 4,
-      firstInstance: 8,
-      instanceCount: 12,
+      bucketId: 0,
+      lodTier: 2,
+      flags: 3,
+      firstInstance: 4,
+      instanceCount: 8,
+      meshAndMaterial: 12,
     });
 
     expect(RENDER_INSTANCE_RECORD_BYTES).toBe(32);
@@ -486,9 +601,32 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(AUDIO_BUS_MASTER).toBe(5);
     expect(AudioBusId.Master).toBe(5);
 
-    expect(DSP_ABI_VERSION_MAJOR).toBe(3);
+    expect(DSP_ABI_VERSION_MAJOR).toBe(4);
     expect(DSP_ABI_VERSION_MINOR).toBe(0);
-    expect(DSP_ABI_VERSION).toBe(0x0003_0000);
+    expect(DSP_ABI_VERSION).toBe(0x0004_0000);
+    expect(DSP_ABI_LAYOUT_HASH).toBe(
+      (BigInt(DSP_ABI_LAYOUT_HASH_HI) << 32n) | BigInt(DSP_ABI_LAYOUT_HASH_LO),
+    );
+    expect(AUDIO_GAIN_Q2_14_ONE).toBe(16_384);
+    expect(AUDIO_PITCH_Q4_12_ONE).toBe(4_096);
+    expect(AUDIO_OP_SET_VOICE_EXT).toBe(9);
+    expect([
+      AUDIO_CAP_FDN_REVERB8,
+      AUDIO_CAP_FDN_SILENCE_FASTPATH,
+      AUDIO_CAP_GAIN_Q2_14,
+      AUDIO_CAP_PITCH_Q4_12,
+      AUDIO_CAP_VOICE_EXT,
+      AUDIO_CAP_TELEMETRY_V4,
+      AUDIO_CAP_SIMD128,
+      AUDIO_CAP_ABI_LAYOUT_HASH,
+    ]).toEqual([1, 2, 4, 8, 16, 32, 64, 128]);
+    expect(AudioReverbPreset).toEqual({
+      Default: 0,
+      SmallRoom: 1,
+      MediumHall: 2,
+      LargeCathedral: 3,
+      OutdoorSlap: 4,
+    });
 
     expect(AUDIO_SPSC_BYTE_OFFSETS).toEqual({
       producerLine: 0,
@@ -496,6 +634,10 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       capacityMask: 4,
       magic: 8,
       droppedPackets: 12,
+      dspAbiVersion: 16,
+      layoutHashLo: 20,
+      layoutHashHi: 24,
+      sampleRateHz: 28,
       appleL2Guard: 64,
       consumerLine: 128,
       tail: 128,
@@ -509,6 +651,11 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       voiceEndedSeq: 216,
       lastEndedVoiceId: 220,
       voiceEndedRingPacked: 224,
+      stolenVoicesCount: 288,
+      overrunCount: 292,
+      limiterGrQ16: 296,
+      dspDroppedPackets: 300,
+      reverbActiveFlag: 304,
       appleL2GuardConsumer: 320,
       hostControlLine: 384,
       hostFlags: 384,
@@ -519,6 +666,10 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       capacityMask: 1,
       magic: 2,
       droppedPackets: 3,
+      dspAbiVersion: 4,
+      layoutHashLo: 5,
+      layoutHashHi: 6,
+      sampleRateHz: 7,
       tail: 32,
       activeVoices: 48,
       quantumUsQ8: 49,
@@ -529,6 +680,11 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       voiceEndedSeq: 54,
       lastEndedVoiceId: 55,
       voiceEndedRingPackedBase: 56,
+      stolenVoicesCount: 72,
+      overrunCount: 73,
+      limiterGrQ16: 74,
+      dspDroppedPackets: 75,
+      reverbActiveFlag: 76,
       hostFlags: 96,
       slotsBase: 128,
     });
@@ -551,12 +707,17 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       voiceEndedSeq: 40,
       lastEndedVoiceId: 44,
       voiceEndedRingPacked: 48,
+      stolenVoicesCount: 112,
+      overrunCount: 116,
+      limiterGrQ16: 120,
+      dspDroppedPackets: 124,
       packets: 128,
     });
 
     expect(AUDIO_COMMAND_PACKET_BYTES).toBe(32);
     expect(AudioOpcode.CommitAsset).toBe(7);
     expect(AudioOpcode.SetParam).toBe(8);
+    expect(AudioOpcode.SetVoiceExt).toBe(9);
     expect(AUDIO_PARAM_REVERB_RT60_DC).toBe(0);
     expect(AUDIO_PARAM_REVERB_RT60_HF).toBe(1);
     expect(AUDIO_PARAM_REVERB_DAMPING).toBe(2);
@@ -586,6 +747,8 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(AudioSampleFormat).toEqual({ PcmF32: 0, PcmI16: 1, ImaAdpcm: 2 });
     expect(AUDIO_PACKET_BYTE_OFFSETS.opcode).toBe(0);
     expect(AUDIO_PACKET_BYTE_OFFSETS.payload).toBe(8);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceGainQ2_14).toBe(20);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voicePitchQ4_12).toBe(22);
     expect(AUDIO_PACKET_BYTE_OFFSETS.voiceFadeSamplesU16).toBe(30);
     expect(AUDIO_PACKET_BYTE_OFFSETS.commitEncodingAndChannels).toBe(28);
     expect(AUDIO_PACKET_BYTE_OFFSETS.paramId).toBe(8);
@@ -593,6 +756,18 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(AUDIO_PACKET_BYTE_OFFSETS.paramValueF32).toBe(12);
     expect(AUDIO_PACKET_BYTE_OFFSETS.paramSmoothMs).toBe(16);
     expect(AUDIO_PACKET_BYTE_OFFSETS.paramValueU32).toBe(20);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtStartOffsetFrames).toBe(8);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtFlags).toBe(12);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtReverbPreset).toBe(14);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeOuterGainUnorm8).toBe(15);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtVelCmS).toBe(16);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeInnerCosSnorm16).toBe(22);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeDirSnorm16).toBe(24);
+    expect(AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeOuterCosSnorm16).toBe(30);
+    expect(packAudioGainQ2_14(1.0)).toBe(16_384);
+    expect(unpackAudioGainQ2_14(16_384)).toBe(1);
+    expect(packAudioPitchQ4_12(1.0)).toBe(4_096);
+    expect(unpackAudioPitchQ4_12(4_096)).toBe(1);
     const packed = packAudioBusAndFlags(2, 3, true, true);
     expect(packed).toBe(0xda);
     expect(unpackAudioBusId(packed)).toBe(2);
@@ -662,6 +837,10 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     const simExports = simInst.exports as {
       memory: WebAssembly.Memory;
       sim_abi_version: () => number;
+      sim_abi_layout_hash_lo: () => number;
+      sim_abi_layout_hash_hi: () => number;
+      sim_build_caps: () => number;
+      sim_diagnostics_ptr: () => number;
       sim_feature_table_ptr: () => number;
       sim_feature_table_len: () => number;
       sim_init: () => void;
@@ -681,15 +860,65 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(simExports.memory.buffer.byteLength).toBe(SIM_WASM_MEMORY_BYTES);
     expect(dspExports.memory.buffer.byteLength).toBe(AUDIO_WASM_MEMORY_BYTES);
     expect(simExports.sim_abi_version() >>> 0).toBe(GERRY_ABI_VERSION);
+    expect(simExports.sim_abi_layout_hash_lo() >>> 0).toBe(GERRY_ABI_LAYOUT_HASH_LO);
+    expect(simExports.sim_abi_layout_hash_hi() >>> 0).toBe(GERRY_ABI_LAYOUT_HASH_HI);
+    const diagPtr = simExports.sim_diagnostics_ptr();
+    expect(diagPtr % SIM_DIAGNOSTICS_ALIGN).toBe(0);
+    const diagDv = new DataView(simExports.memory.buffer, diagPtr, SIM_DIAGNOSTICS_BYTES);
+    expect(diagDv.getUint32(SIM_DIAGNOSTICS_BYTE_OFFSETS.magic, true)).toBe(SIM_DIAGNOSTICS_MAGIC);
+    expect(diagDv.getUint32(SIM_DIAGNOSTICS_BYTE_OFFSETS.abiVersion, true)).toBe(GERRY_ABI_VERSION);
+    expect(diagDv.getUint32(SIM_DIAGNOSTICS_BYTE_OFFSETS.buildCaps, true)).toBe(
+      simExports.sim_build_caps() >>> 0,
+    );
     expect(simExports.sim_feature_table_ptr() % 16).toBe(0);
-    expect(simExports.sim_feature_table_len()).toBe(0);
+    expect(simExports.sim_feature_table_len()).toBeGreaterThan(0);
     expect(dspExports.dsp_abi_version() >>> 0).toBe(DSP_ABI_VERSION);
 
     simExports.sim_init();
     const hdrOffset = simExports.sim_render_header_ptr();
-    const hdrU32 = new Uint32Array(simExports.memory.buffer, hdrOffset, 16);
+    const hdrU32 = new Uint32Array(simExports.memory.buffer, hdrOffset, 32);
     expect(hdrU32[0]).toBe(RENDER_FRAME_MAGIC);
-    expect(hdrU32[1]).toBe(SIM_WASM_MEMORY_PAGES);
+    expect(hdrU32[1]).toBe(GERRY_ABI_VERSION);
+    const visCount = (hdrU32[4] ?? 0) >>> 0;
+    expect(visCount).toBeGreaterThan(0);
+
+    const ftPtr = simExports.sim_feature_table_ptr();
+    const ftLen = simExports.sim_feature_table_len();
+    expect(ftLen).toBeGreaterThan(0);
+    const ftDv = new DataView(
+      simExports.memory.buffer,
+      ftPtr,
+      ftLen * SIM_FEATURE_TABLE_ENTRY_BYTES,
+    );
+    let metaEntry: { version: number; ptr: number; len: number } | null = null;
+    for (let i = 0; i < ftLen; i += 1) {
+      const base = i * SIM_FEATURE_TABLE_ENTRY_BYTES;
+      const fid = ftDv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.featureId, true);
+      if (fid === SimFeatureId.RenderEntityMeta) {
+        metaEntry = {
+          version: ftDv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.version, true),
+          ptr: ftDv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.ptr, true),
+          len: ftDv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.len, true),
+        };
+        break;
+      }
+    }
+    expect(metaEntry).not.toBeNull();
+    expect(metaEntry!.version).toBe(RENDER_META_ABI_VERSION);
+    expect(metaEntry!.ptr % 64).toBe(0);
+    expect(metaEntry!.len).toBe(RENDER_ENTITY_META_MAX_ENTRIES * 4);
+    const metaU32 = new Uint32Array(
+      simExports.memory.buffer,
+      metaEntry!.ptr,
+      RENDER_ENTITY_META_MAX_ENTRIES,
+    );
+    for (let i = 0; i < Math.min(visCount, 64); i += 1) {
+      const word = (metaU32[i] ?? 0) >>> 0;
+      const entityIdx = word & RENDER_ENTITY_META_INDEX_MASK;
+      const poseEpoch = (word >>> RENDER_ENTITY_META_EPOCH_SHIFT) & 0xffff;
+      expect(entityIdx).toBeLessThan(51_200);
+      expect(poseEpoch).toBeGreaterThanOrEqual(1);
+    }
 
     const inputOffset = simExports.sim_input_state_ptr();
     expect(inputOffset % 64).toBe(0);
@@ -700,10 +929,42 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     dspExports.dsp_process_quantum(0);
   });
 
-  it('matches unified v0.3 ABI version and SimFeatureTableEntry layout', () => {
-    expect(GERRY_ABI_VERSION_MAJOR).toBe(3);
+  it('matches unified v0.4 ABI version, layout hash, SimDiagnostics, HierarchyInfo, and SimFeatureTableEntry layout', () => {
+    expect(GERRY_ABI_VERSION_MAJOR).toBe(4);
     expect(GERRY_ABI_VERSION_MINOR).toBe(0);
-    expect(GERRY_ABI_VERSION).toBe(0x0003_0000);
+    expect(GERRY_ABI_VERSION).toBe(0x0004_0000);
+    expect(GERRY_ABI_LAYOUT_HASH).toBe(
+      ((BigInt(GERRY_ABI_LAYOUT_HASH_HI) << 32n) | BigInt(GERRY_ABI_LAYOUT_HASH_LO)),
+    );
+    expect(GERRY_ABI_LAYOUT_HASH_HEX).toBe(
+      `0x${GERRY_ABI_LAYOUT_HASH.toString(16).padStart(16, '0')}`,
+    );
+    expect(HIERARCHY_ABI_VERSION).toBe(0x0001_0000);
+    expect(SIM_DIAGNOSTICS_ABI_VERSION).toBe(0x0001_0000);
+    expect(HIERARCHY_INFO_MAGIC).toBe(0x3145_4948);
+    expect(SIM_DIAGNOSTICS_MAGIC).toBe(0x4149_4447);
+    expect([
+      SIM_STATUS_OK,
+      SIM_ERR_BAD_MAGIC,
+      SIM_ERR_ABI_VERSION,
+      SIM_ERR_STRUCT_BYTES,
+      SIM_ERR_LAYOUT_HASH,
+      SIM_ERR_INVALID_CAPACITY,
+      SIM_ERR_OOM,
+      SIM_ERR_INVALID_PTR,
+    ]).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect([
+      SIM_CAP_SIMD128,
+      SIM_CAP_RELAXED_SIMD,
+      SIM_CAP_DETERMINISTIC,
+      SIM_CAP_SLICE,
+      SIM_CAP_WASM32,
+      SIM_CAP_POLISH,
+      SIM_CAP_AUDIO_OCCLUSION,
+    ]).toEqual([1, 2, 4, 8, 16, 32, 64]);
+    expect([SIM_FEATURE_FLAG_ACTIVE, SIM_FEATURE_FLAG_ON_DEMAND, SIM_FEATURE_FLAG_READ_ONLY]).toEqual([
+      1, 2, 4,
+    ]);
     expect(SimFeatureId).toEqual({
       Game: 1,
       Collision: 2,
@@ -715,15 +976,124 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       DebugDraw: 8,
       PhysicsQuery: 9,
       Hierarchy: 10,
+      RenderEntityMeta: 11,
+      Polish: 12,
+      Diagnostics: 13,
+      AiFlight: 14,
+      PolishCmdRing: 15,
     });
-    expect(SIM_FEATURE_TABLE_MAX_ENTRIES).toBe(16);
-    expect(SIM_FEATURE_TABLE_ENTRY_BYTES).toBe(16);
+    expect(SimFeatureId.Polish).toBe(12);
+    expect(POLISH_ABI_VERSION).toBe(0x0001_0000);
+    expect(POLISH_MAGIC).toBe(0x504f_4c49);
+    expect(POLISH_CMD_RING_MAGIC).toBe(0x5043_4d44);
+    expect(POLISH_SNAPSHOT_BYTES).toBe(512);
+    expect(POLISH_SNAPSHOT_ALIGN).toBe(64);
+    expect(POLISH_RESIDENCY_CMD_BYTES).toBe(16);
+    expect(POLISH_RESIDENCY_CMD_ALIGN).toBe(16);
+    expect(POLISH_CMD_RING_HEADER_BYTES).toBe(16);
+    expect(POLISH_CMD_RING_BUFFER_BYTES).toBe(2064);
+    expect(POLISH_CMD_RING_BUFFER_ALIGN).toBe(16);
+    expect(POLISH_MAX_RESIDENCY_CMDS).toBe(128);
+    expect(POLISH_MAX_TELEMETRY_FRAMES).toBe(256);
+    expect(POLISH_MAX_BUCKET_SPECS).toBe(256);
+    expect(POLISH_Q8_ONE).toBe(256);
+    expect(POLISH_BUCKET_LOD_SPEC_BYTES).toBe(24);
+    expect(POLISH_GOVERNOR_CFG_PAYLOAD_BYTES).toBe(24);
+    expect(POLISH_CULL_POLICY_PAYLOAD_BYTES).toBe(24);
+    expect(POLISH_SNAPSHOT_BYTE_OFFSETS.simP95Us).toBe(100);
+    expect(POLISH_SNAPSHOT_BYTE_OFFSETS.encodeP95Us).toBe(104);
+    expect(POLISH_SNAPSHOT_BYTE_OFFSETS.postRebuildMissCount).toBe(108);
+    expect(POLISH_SNAPSHOT_BYTE_OFFSETS.bucketLodTier).toBe(256);
+    expect(POLISH_RESIDENCY_CMD_BYTE_OFFSETS).toEqual({
+      assetId: 0,
+      op: 4,
+      targetTier: 5,
+      flags: 6,
+      estBytes: 8,
+      priorityQ16: 12,
+    });
+    expect(POLISH_CMD_RING_BUFFER_BYTE_OFFSETS).toEqual({
+      header: 0,
+      cmds: 16,
+    });
+    expect(PolishBootPhase).toEqual({
+      Idle: 0,
+      Bootstrap: 1,
+      WasmDevice: 2,
+      SceneDecode: 3,
+      PreInstantiate: 4,
+      PipelineWarmup: 5,
+      Ready: 6,
+    });
+    expect(PolishCompileStage).toEqual({
+      Canvas2D: 0,
+      MeshLoad: 1,
+      SurfaceAdd: 2,
+      RuntimeDrawMiss: 3,
+      AsyncSpec: 4,
+    });
+    expect(PolishBoundKind).toEqual({
+      Balanced: 0,
+      Gpu: 1,
+      Cpu: 2,
+    });
+    expect(PolishResidencyOp).toEqual({
+      None: 0,
+      Load: 1,
+      UpgradeLod: 2,
+      DowngradeLod: 3,
+      Evict: 4,
+      RetireDispose: 5,
+    });
+    expect(PolishGovernorMode).toEqual({
+      Off: 0,
+      AutoMobileOnly: 1,
+      AutoAll: 2,
+    });
+    expect(RENDER_META_ABI_VERSION).toBe(0x0001_0000);
+    expect(RENDER_ENTITY_META_INDEX_MASK).toBe(0x0000_ffff);
+    expect(RENDER_ENTITY_META_EPOCH_SHIFT).toBe(16);
+    expect(RENDER_ENTITY_META_MAX_ENTRIES).toBe(RENDER_MAX_INSTANCES);
+    expect(SIM_FEATURE_TABLE_MAX_ENTRIES).toBe(32);
+    expect(SIM_FEATURE_TABLE_ENTRY_BYTES).toBe(32);
     expect(SIM_FEATURE_TABLE_ENTRY_ALIGN).toBe(16);
     expect(SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS).toEqual({
       featureId: 0,
       version: 4,
       ptr: 8,
       len: 12,
+      flags: 16,
+      stride: 20,
+      capacity: 24,
+      reserved: 28,
+    });
+    expect(HIERARCHY_INFO_BYTES).toBe(64);
+    expect(HIERARCHY_INFO_ALIGN).toBe(64);
+    expect(HIERARCHY_INFO_BYTE_OFFSETS).toEqual({
+      magic: 0,
+      version: 4,
+      flags: 8,
+      maxEntities: 12,
+      attachedCount: 16,
+      maxDepth: 20,
+      cycleRejects: 24,
+      orphanCleanups: 28,
+      lastPropagateUsQ8: 32,
+    });
+    expect(SIM_DIAGNOSTICS_BYTES).toBe(64);
+    expect(SIM_DIAGNOSTICS_ALIGN).toBe(64);
+    expect(SIM_DIAGNOSTICS_BYTE_OFFSETS).toEqual({
+      magic: 0,
+      abiVersion: 4,
+      lastStatusCode: 8,
+      oomSubsystemMask: 12,
+      heapUsedBytes: 16,
+      heapLimitBytes: 20,
+      droppedCommands: 24,
+      invalidFfiCalls: 28,
+      buildCaps: 32,
+      layoutHashLo: 36,
+      layoutHashHi: 40,
     });
   });
 
@@ -733,8 +1103,8 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(GAME_UI_STATE_MAGIC).toBe(0x5349_5547);
     expect(GAME_CMD_CAPACITY).toBe(1024);
     expect(GAME_EVENT_CAPACITY).toBe(512);
-    expect(GAME_MAX_DYNAMIC_SHAPES).toBe(32);
-    expect(GAME_MAX_COHORTS).toBe(32);
+    expect(GAME_MAX_DYNAMIC_SHAPES).toBe(64);
+    expect(GAME_MAX_COHORTS).toBe(64);
     expect(GAME_UI_SLOTS).toBe(64);
     expect(GAME_NONE_ENTITY).toBe(0xffff_ffff);
 
@@ -745,6 +1115,7 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect(WORLD_FLAG_BUILTIN_SLICE).toBe(0x0000_0008);
     expect(WORLD_FLAG_BUILTIN_HORDE).toBe(0x0000_0010);
     expect(WORLD_FLAG_NAV_ENABLED).toBe(0x0000_0020);
+    expect(WORLD_FLAG_POLISH_ENABLED).toBe(0x100);
     expect(SPAWN_FLAG_RENDERABLE).toBe(0x0001);
     expect(SPAWN_FLAG_COLLISION_EVENTS).toBe(0x0002);
     expect(SPAWN_FLAG_SLEEPING).toBe(0x0004);
@@ -757,6 +1128,13 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     expect([GAME_OP_RANGE_SLICE_MIN, GAME_OP_RANGE_SLICE_MAX]).toEqual([64, 127]);
     expect([GAME_OP_RANGE_NAV_MIN, GAME_OP_RANGE_NAV_MAX]).toEqual([128, 191]);
     expect([GAME_OP_RANGE_SCENE_MIN, GAME_OP_RANGE_SCENE_MAX]).toEqual([192, 223]);
+    expect([GAME_OP_RANGE_POLISH_MIN, GAME_OP_RANGE_POLISH_MAX]).toEqual([224, 239]);
+    expect([
+      GameOpcode.PolishSetBucketLodSpec,
+      GameOpcode.PolishSetGovernorCfg,
+      GameOpcode.PolishSetCullPolicy,
+      GameOpcode.PolishLockCull,
+    ]).toEqual([224, 225, 226, 227]);
     expect(GameOpcode.SpawnBody).toBe(1);
     expect(GameOpcode.SetGravity).toBe(13);
     expect(GameOpcode.SliceBreachDoor).toBe(64);
@@ -850,26 +1228,61 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       slots: 64,
     });
 
-    expect(WORLD_CONFIG_BYTES).toBe(128);
+    expect(WORLD_CONFIG_MAGIC).toBe(0x4643_5747);
+    expect([
+      WORLD_FLAG_DEBUG_DRAW_ENABLED,
+      WORLD_FLAG_STRICT_ABI_HASH,
+      WORLD_FLAG_DETERMINISTIC,
+    ]).toEqual([0x200, 0x400, 0x800]);
+    expect(WORLD_CONFIG_BYTES).toBe(256);
     expect(WORLD_CONFIG_ALIGN).toBe(64);
     expect(WORLD_CONFIG_BYTE_OFFSETS).toEqual({
-      abiVersion: 0,
-      mode: 4,
-      flags: 8,
-      bodyCapacity: 12,
-      lightCapacity: 16,
-      gravity: 20,
-      dynamicShapeCount: 32,
-      cohortCount: 36,
-      seed: 40,
-      difficulty: 44,
-      cameraPos: 48,
-      animCohortFirst: 60,
-      cameraQuat: 64,
-      sceneHashLo: 80,
-      sceneHashHi: 84,
-      animCohortCount: 88,
-      animChunkBase: 92,
+      magic: 0,
+      abiVersion: 4,
+      structBytes: 8,
+      layoutHashLo: 12,
+      layoutHashHi: 16,
+      mode: 20,
+      flags: 24,
+      bodyCapacity: 28,
+      lightCapacity: 32,
+      staticBoxCount: 36,
+      dynamicShapeCount: 40,
+      cohortCount: 44,
+      seed: 48,
+      fixedTickHz: 52,
+      maxSubsteps: 54,
+      solverIterations: 56,
+      heapReserveMib: 58,
+      debugDrawMask: 60,
+      gravity: 64,
+      cameraFovYRad: 76,
+      cameraPos: 80,
+      cameraAspect: 92,
+      cameraQuat: 96,
+      cameraNear: 112,
+      cameraFar: 116,
+      cameraFrustumPad: 120,
+      worldBoundsHalfExtent: 124,
+      aiBudget: 128,
+      polishVramBudgetKib: 192,
+      polishTargetFrameUs: 196,
+      polishMaxInFlight: 200,
+      polishGovernorMode: 202,
+      polishFlags: 203,
+      navCellSizeQ8: 204,
+      navMaxGoals: 206,
+      navFlags: 207,
+      navGridW: 208,
+      navGridH: 210,
+      navOriginX: 212,
+      navOriginZ: 216,
+      difficulty: 220,
+      animCohortFirst: 224,
+      animCohortCount: 228,
+      animChunkBase: 232,
+      sceneHashLo: 236,
+      sceneHashHi: 240,
     });
 
     expect(DYNAMIC_SHAPE_SPEC_BYTES).toBe(32);
@@ -886,19 +1299,22 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       collisionGroups: 28,
     });
 
-    expect(COHORT_ARCHETYPE_BYTES).toBe(16);
+    expect(COHORT_ARCHETYPE_BYTES).toBe(32);
     expect(COHORT_ARCHETYPE_ALIGN).toBe(16);
     expect(COHORT_ARCHETYPE_BYTE_OFFSETS).toEqual({
       meshId: 0,
       materialId: 4,
       flags: 8,
+      aiWord: 12,
+      boundRadius: 16,
+      lodPolicy: 20,
     });
 
-    expect(WORLD_BUILD_TABLES_BYTES).toBe(1536);
+    expect(WORLD_BUILD_TABLES_BYTES).toBe(4096);
     expect(WORLD_BUILD_TABLES_ALIGN).toBe(64);
     expect(WORLD_BUILD_TABLES_BYTE_OFFSETS).toEqual({
       shapes: 0,
-      cohorts: 1024,
+      cohorts: 2048,
     });
 
     expect(GAME_UI_STATE_BUFFER_BYTES).toBe(256);
@@ -1091,8 +1507,8 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     ]);
     expect(NavSampleStatus).toEqual({ Dir: 0, AtGoal: 1, Unreached: 2, Wall: 3 });
     expect(NavDebugLayer).toEqual({ Cost: 0, Flow: 1, Integ: 2, Overlay: 3 });
-    expect(NAV_INFO_BYTES).toBe(48);
-    expect(NAV_INFO_ALIGN).toBe(16);
+    expect(NAV_INFO_BYTES).toBe(64);
+    expect(NAV_INFO_ALIGN).toBe(64);
     expect(NAV_INFO_BYTE_OFFSETS).toEqual({
       magic: 0,
       version: 4,
@@ -1105,9 +1521,11 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       gridHashLo: 32,
       gridHashHi: 36,
       flags: 40,
+      tileSize: 44,
+      maxSlots: 48,
     });
-    expect(NAV_STATS_BYTES).toBe(48);
-    expect(NAV_STATS_ALIGN).toBe(16);
+    expect(NAV_STATS_BYTES).toBe(128);
+    expect(NAV_STATS_ALIGN).toBe(64);
     expect(NAV_STATS_BYTE_OFFSETS).toEqual({
       cellsExpanded: 0,
       flowCells: 4,
@@ -1116,6 +1534,16 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       hashCandidates: 28,
       arenaPeakBytes: 32,
       tick: 36,
+      ringOverflowDropped: 40,
+      cmdQueueDropped: 44,
+      tiledPortalSolves: 48,
+      tiledTileSolves: 52,
+      tiledCacheHits: 56,
+      tiledDirtyTiles: 60,
+      tiledActiveGoals: 64,
+      islandCount: 68,
+      avoidancePairsChecked: 72,
+      lastAvoidUsQ8: 76,
     });
 
     expect(SLICE_STATE_MAGIC).toBe(0x4543_4c53);
@@ -1158,8 +1586,8 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     });
   });
 
-  it('matches v0.2 additive AI director / debug-draw / nav telemetry ABI (no struct resize)', () => {
-    expect(GERRY_ABI_VERSION).toBe(0x0003_0000);
+  it('matches v0.4 AI director / debug-draw / nav telemetry ABI', () => {
+    expect(GERRY_ABI_VERSION).toBe(0x0004_0000);
     expect(AI_ABI_VERSION).toBe(0x0001_0000);
     expect(AI_INFO_MAGIC).toBe(0x3149_4941);
     expect(AI_DEBUG_MAGIC).toBe(0x3147_4244);
@@ -1199,22 +1627,28 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
     ]).toEqual([160, 161, 162, 163, 164, 165, 166, 167]);
     expect(AI_COMMAND_BYTE_OFFSETS).toEqual({ pos: 8, scalar: 20, arg0: 24, arg1: 28 });
 
-    // Existing struct sizes stay byte-identical; AI overrides live in reserved words.
-    expect(WORLD_CONFIG_BYTES).toBe(128);
-    expect(COHORT_ARCHETYPE_BYTES).toBe(16);
-    expect(NAV_INFO_BYTES).toBe(48);
-    expect(NAV_STATS_BYTES).toBe(48);
+    expect(WORLD_CONFIG_BYTES).toBe(256);
+    expect(COHORT_ARCHETYPE_BYTES).toBe(32);
+    expect(NAV_INFO_BYTES).toBe(64);
+    expect(NAV_STATS_BYTES).toBe(128);
     expect(GAME_COMMAND_BYTES).toBe(32);
     expect(GAME_EVENT_BYTES).toBe(32);
     expect(WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS).toEqual({
-      qualityTier: 96,
-      aiThinkPerTick: 100,
-      losRaysPerTick: 104,
-      navSliceCells: 108,
-      astarExpansionsPerTick: 112,
-      avoidMaxNear: 116,
-      aiMaxAgents: 120,
-      aiDebugMask: 124,
+      qualityTier: 128,
+      aiThinkPerTick: 136,
+      losRaysPerTick: 132,
+      navSliceCells: 144,
+      astarExpansionsPerTick: 140,
+      avoidMaxNear: 148,
+      avoidKCand: 152,
+      aiMaxAgents: 156,
+      noiseEventsPerTick: 160,
+      attackTokens: 164,
+      lodFullRadiusM: 168,
+      lodReducedRadiusM: 172,
+      lodCrowdRadiusM: 176,
+      lodPeriodTicks: 180,
+      aiDebugMask: 184,
     });
     expect(COHORT_ARCHETYPE_AI_WORD_BYTE_OFFSET).toBe(12);
     const cohortWord = packCohortAiWord(0x07, AiBrainKind.Utility, 63, 42, AiLodTier.Crowd);
@@ -1334,7 +1768,7 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       PQ_HIT_STARTED_INSIDE,
     ]).toEqual([1, 2, 4, 8, 16]);
 
-    expect(PHYSICS_QUERY_REQUEST_BYTES).toBe(48);
+    expect(PHYSICS_QUERY_REQUEST_BYTES).toBe(64);
     expect(PHYSICS_QUERY_REQUEST_ALIGN).toBe(16);
     expect(PHYSICS_QUERY_REQUEST_BYTE_OFFSETS).toEqual({
       kind: 0,
@@ -1344,12 +1778,13 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       excludeEntity: 8,
       maxToi: 12,
       origin: 16,
-      arg0: 28,
-      dirOrExtents: 32,
-      arg1: 44,
+      userTag: 28,
+      dir: 32,
+      shapeExtents: 44,
+      quatSnorm16: 56,
     });
 
-    expect(PHYSICS_QUERY_HIT_BYTES).toBe(48);
+    expect(PHYSICS_QUERY_HIT_BYTES).toBe(64);
     expect(PHYSICS_QUERY_HIT_ALIGN).toBe(16);
     expect(PHYSICS_QUERY_HIT_BYTE_OFFSETS).toEqual({
       entityHandle: 0,
@@ -1360,6 +1795,9 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       materialId: 28,
       normal: 32,
       reqIndex: 44,
+      triangleIdx: 48,
+      colliderGroups: 52,
+      userFlags: 56,
     });
 
     expect(PHYSICS_QUERY_HEADER_BYTES).toBe(64);
@@ -1375,12 +1813,12 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       tick: 28,
     });
 
-    expect(PHYSICS_QUERY_BUFFER_BYTES).toBe(36_928);
+    expect(PHYSICS_QUERY_BUFFER_BYTES).toBe(49_216);
     expect(PHYSICS_QUERY_BUFFER_ALIGN).toBe(64);
     expect(PHYSICS_QUERY_BUFFER_BYTE_OFFSETS).toEqual({
       header: 0,
       requests: 64,
-      hits: 12_352,
+      hits: 16_448,
     });
 
     expect(WORLD_FLAG_HIERARCHY_ENABLED).toBe(0x0000_0080);
@@ -1442,5 +1880,22 @@ describe('Gate 0.1 — Cross-Layer Rust <-> TypeScript ABI Byte-Exact Parity', (
       GameOpcode.SetLocalPose,
       GameOpcode.NavSetTiledGoal,
     ]).toEqual([15, 16, 17, 18, 19, 20, 21, 22, 23, 24]);
+  });
+
+  it('enforces ABI v4 layout contracts and permanent rejection of FEATURE_PREV_TRANSFORMS', () => {
+    expect(GERRY_ABI_VERSION).toBe(0x0004_0000);
+    expect(DSP_ABI_VERSION).toBe(0x0004_0000);
+    expect(SimFeatureId.RenderEntityMeta).toBe(11);
+    expect(RENDER_META_ABI_VERSION).toBe(0x0001_0000);
+    expect(RENDER_FRAME_HEADER_BYTES).toBe(128);
+    expect(RENDER_ENTITY_META_MAX_ENTRIES * 4).toBe(262_144);
+    expect(WORLD_CONFIG_BYTES).toBe(256);
+    expect(NAV_STATS_BYTES).toBe(128);
+
+    // FEATURE_PREV_TRANSFORMS is permanently rejected in favor of Feature 11
+    const featureKeys = Object.keys(SimFeatureId);
+    expect(featureKeys).not.toContain('PrevTransforms');
+    expect(featureKeys).not.toContain('RenderPrevTransforms');
+    expect(featureKeys).not.toContain('FEATURE_PREV_TRANSFORMS');
   });
 });

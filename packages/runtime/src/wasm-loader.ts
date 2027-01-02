@@ -10,6 +10,7 @@ export interface LoadSimWasmOptions {
 export interface LoadedSimWasmModule {
   readonly sim: SimWasmExports;
   readonly simdTier: EngineSimdTier;
+  readonly simUrl: string;
 }
 
 /**
@@ -63,7 +64,7 @@ export async function loadSimWasmModule(
 ): Promise<LoadedSimWasmModule> {
   if (options.simWasmBytesOverride) {
     const sim = await instantiateSimWasm('', options.simWasmBytesOverride);
-    return { sim, simdTier: options.simdTier };
+    return { sim, simdTier: options.simdTier, simUrl: '<inline-bytes>' };
   }
 
   const rawBaseUrl = options.simWasmBaseUrl ?? 'wasm';
@@ -75,15 +76,35 @@ export async function loadSimWasmModule(
   const prefix = options.dim === 2 ? 'gerry_sim_2d' : 'gerry_sim';
 
   if (options.simdTier === 'relaxed-simd') {
+    const relaxedUrl = `${baseUrl}/${prefix}_relaxed.wasm`;
     try {
-      const sim = await instantiateSimWasm(`${baseUrl}/${prefix}_relaxed.wasm`);
-      return { sim, simdTier: 'relaxed-simd' };
+      const sim = await instantiateSimWasm(relaxedUrl);
+      return { sim, simdTier: 'relaxed-simd', simUrl: relaxedUrl };
     } catch {
-      const sim = await instantiateSimWasm(`${baseUrl}/${prefix}_simd128.wasm`);
-      return { sim, simdTier: 'simd128' };
+      const simd128Url = `${baseUrl}/${prefix}_simd128.wasm`;
+      const sim = await instantiateSimWasm(simd128Url);
+      return { sim, simdTier: 'simd128', simUrl: simd128Url };
     }
   }
 
-  const sim = await instantiateSimWasm(`${baseUrl}/${prefix}_simd128.wasm`);
-  return { sim, simdTier: 'simd128' };
+  const simd128Url = `${baseUrl}/${prefix}_simd128.wasm`;
+  const sim = await instantiateSimWasm(simd128Url);
+  return { sim, simdTier: 'simd128', simUrl: simd128Url };
+}
+
+/**
+ * Returns `true` when the loaded simulation Wasm exports the optional v0.6.5 Polish ABI
+ * functions (`polish_snapshot_ptr`, `polish_cmd_ring_ptr`, `polish_boot_advance`, etc.).
+ */
+export function hasPolishWasmExports(sim: SimWasmExports): boolean {
+  return (
+    typeof sim.polish_snapshot_ptr === 'function' &&
+    typeof sim.polish_cmd_ring_ptr === 'function' &&
+    typeof sim.polish_boot_advance === 'function' &&
+    typeof sim.polish_record_compile_stage === 'function' &&
+    typeof sim.polish_record_frame_timing === 'function' &&
+    typeof sim.polish_residency_configure === 'function' &&
+    typeof sim.polish_residency_touch_and_plan === 'function' &&
+    typeof sim.polish_residency_complete === 'function'
+  );
 }

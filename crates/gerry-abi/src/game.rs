@@ -3,6 +3,7 @@
 //! Shared across TypeScript `@gerry-engine/gameplay` / `@gerry-engine/runtime` and
 //! `gerry-sim.wasm` linear memory (`.bss`-resident buffers, zero steady-state allocations).
 
+use crate::polish::{PolishBucketLodSpec, PolishCullPolicyPayload, PolishGovernorCfgPayload};
 use bytemuck::{Pod, Zeroable};
 
 /// Magic identifier `"GCMD"` little-endian (`0x444D_4347`) for `GameCommandBufferHeader`.
@@ -17,9 +18,11 @@ pub const GAME_CMD_CAPACITY: usize = 1024;
 /// Capacity of the `GameEventBuffer` ring (`512 * 32 B = 16,384 B` payload).
 pub const GAME_EVENT_CAPACITY: usize = 512;
 /// Maximum dynamic physics/spawn shape specs in `WorldBuildTables`.
-pub const GAME_MAX_DYNAMIC_SHAPES: usize = 32;
+pub const GAME_MAX_DYNAMIC_SHAPES: usize = 64;
 /// Maximum render cohort archetype entries in `WorldBuildTables`.
-pub const GAME_MAX_COHORTS: usize = 32;
+pub const GAME_MAX_COHORTS: usize = 64;
+/// Magic word for [`WorldConfig`] (`"GWCF"` little-endian).
+pub const WORLD_CONFIG_MAGIC: u32 = u32::from_le_bytes(*b"GWCF");
 /// Number of `f32` slots in `GameUiStateBuffer` (`64 * 4 = 256 B`).
 pub const GAME_UI_SLOTS: usize = 64;
 /// Sentinel generational entity handle representing "no entity / allocation exhausted".
@@ -42,17 +45,14 @@ pub const WORLD_FLAG_NAV_ENABLED: u32 = 1 << 5;
 pub const WORLD_FLAG_AI_ENABLED: u32 = 1 << 6;
 /// Enables the on-demand parent-child transform hierarchy (`TransformHierarchy`, `FEATURE_HIERARCHY`).
 pub const WORLD_FLAG_HIERARCHY_ENABLED: u32 = 1 << 7;
-
-// `WorldConfig::_reserved` word indices carrying deterministic AI/nav work-unit budget overrides
-// (`0` = use the quality-tier preset value). Byte offset = `96 + 4 * index`.
-pub const WORLD_CONFIG_RESERVED_AI_QUALITY_TIER: usize = 0;
-pub const WORLD_CONFIG_RESERVED_AI_THINK_PER_TICK: usize = 1;
-pub const WORLD_CONFIG_RESERVED_LOS_RAYS_PER_TICK: usize = 2;
-pub const WORLD_CONFIG_RESERVED_NAV_SLICE_CELLS: usize = 3;
-pub const WORLD_CONFIG_RESERVED_ASTAR_EXPANSIONS_PER_TICK: usize = 4;
-pub const WORLD_CONFIG_RESERVED_AVOID_MAX_NEAR: usize = 5;
-pub const WORLD_CONFIG_RESERVED_AI_MAX_AGENTS: usize = 6;
-pub const WORLD_CONFIG_RESERVED_AI_DEBUG_MASK: usize = 7;
+/// Enables the on-demand `gerry-polish` optimization subsystem (`PolishWorld`, `FEATURE_POLISH`).
+pub const WORLD_FLAG_POLISH_ENABLED: u32 = 1 << 8;
+/// Enables lazy heap allocation of [`crate::ai::DebugDrawBuffer`] (`FEATURE_DEBUG_DRAW`) even without `AiWorld`.
+pub const WORLD_FLAG_DEBUG_DRAW_ENABLED: u32 = 1 << 9;
+/// Enforces exact `GERRY_ABI_LAYOUT_HASH` match during `sim_init_configured()`.
+pub const WORLD_FLAG_STRICT_ABI_HASH: u32 = 1 << 10;
+/// Requests deterministic execution/replay flags where compiled capabilities support it.
+pub const WORLD_FLAG_DETERMINISTIC: u32 = 1 << 11;
 
 // `SpawnPayload::spawn_flags` bitmasks.
 pub const SPAWN_FLAG_RENDERABLE: u16 = 1 << 0;
@@ -164,7 +164,7 @@ pub const fn pack_cohort_ai_word(
         | (((lod as u32) << COHORT_AI_LOD_SHIFT) & COHORT_AI_LOD_MASK)
 }
 
-// `GameCommand::opcode` domain ranges (`0..223`).
+// `GameCommand::opcode` domain ranges (`0..=239`).
 pub const GAME_OP_RANGE_API_MIN: u8 = 0;
 pub const GAME_OP_RANGE_API_MAX: u8 = 63;
 pub const GAME_OP_RANGE_SLICE_MIN: u8 = 64;
@@ -178,6 +178,9 @@ pub const GAME_OP_RANGE_AI_MIN: u8 = 136;
 pub const GAME_OP_RANGE_AI_MAX: u8 = 159;
 pub const GAME_OP_RANGE_SCENE_MIN: u8 = 192;
 pub const GAME_OP_RANGE_SCENE_MAX: u8 = 223;
+/// Additive `gerry-polish` command domain block (`224..=239`).
+pub const GAME_OP_RANGE_POLISH_MIN: u8 = 224;
+pub const GAME_OP_RANGE_POLISH_MAX: u8 = 239;
 
 // API command opcodes (`0..=63`).
 pub const GAME_OP_NOP: u8 = 0;
@@ -260,6 +263,22 @@ const _: () = assert!(GAME_OP_NAV_SET_TILED_GOAL <= GAME_OP_RANGE_API_MAX);
 
 // Scene command opcodes (`192..=223`).
 pub const GAME_OP_SCENE_GROUP_SET: u8 = 192;
+
+// `gerry-polish` command opcodes (`224..=239`).
+/// Sets per-bucket SSE LOD and sub-pixel culling parameters (`target` = base bucket `0..=255`,
+/// `aux16` = optional hysteresis bps, payload = `GameCommandPayload::polish_lod`).
+pub const GAME_OP_POLISH_SET_BUCKET_LOD_SPEC: u8 = 224;
+/// Configures adaptive quality governor and residency budget (`GameCommandPayload::polish_gov`).
+pub const GAME_OP_POLISH_SET_GOVERNOR_CFG: u8 = 225;
+/// Configures viewport projection and global LOD/cull policy (`GameCommandPayload::polish_cull`).
+pub const GAME_OP_POLISH_SET_CULL_POLICY: u8 = 226;
+/// Locks or unlocks the culling camera (`aux16 != 0` locks; `flags` bit 0 uses `pose` payload).
+pub const GAME_OP_POLISH_LOCK_CULL: u8 = 227;
+
+const _: () = assert!(GAME_OP_RANGE_POLISH_MIN > GAME_OP_RANGE_SCENE_MAX);
+const _: () = assert!(GAME_OP_RANGE_POLISH_MIN <= GAME_OP_RANGE_POLISH_MAX);
+const _: () = assert!(GAME_OP_POLISH_SET_BUCKET_LOD_SPEC >= GAME_OP_RANGE_POLISH_MIN);
+const _: () = assert!(GAME_OP_POLISH_LOCK_CULL <= GAME_OP_RANGE_POLISH_MAX);
 
 // `GameEvent::kind` domain ranges (`1..159`).
 pub const GAME_EVENT_RANGE_API_MIN: u8 = 1;
@@ -460,6 +479,9 @@ pub union GameCommandPayload {
     pub nav: NavPayload,
     pub ai: AiPayload,
     pub joint: JointPayload,
+    pub polish_lod: PolishBucketLodSpec,
+    pub polish_gov: PolishGovernorCfgPayload,
+    pub polish_cull: PolishCullPolicyPayload,
     pub raw_words: [u32; 6],
 }
 
@@ -475,19 +497,23 @@ const _: () = {
     assert_pod::<NavPayload>();
     assert_pod::<AiPayload>();
     assert_pod::<JointPayload>();
+    assert_pod::<PolishBucketLodSpec>();
+    assert_pod::<PolishGovernorCfgPayload>();
+    assert_pod::<PolishCullPolicyPayload>();
     assert_pod::<[u32; 6]>();
 };
 
 // SAFETY: `GameCommandPayload` is `#[repr(C)]`, `Copy`, `24 B`, `align(4)`, and every union arm
 // is `Pod + Zeroable` and exactly `24 B` with zero implicit padding or interior mutability.
 unsafe impl Zeroable for GameCommandPayload {}
+// SAFETY: Every union arm is `24 B` of `Pod` primitives with no uninitialized padding bytes.
 unsafe impl Pod for GameCommandPayload {}
 
 /// Exact 32-byte gameplay command packet (`2` packets per 64-byte cache line).
 #[repr(C, align(32))]
 #[derive(Copy, Clone)]
 pub struct GameCommand {
-    /// Offset `0..1`: Raw `GAME_OP_*` discriminant (`0..=223`).
+    /// Offset `0..1`: Raw `GAME_OP_*` discriminant (`0..=239`).
     pub opcode: u8,
     /// Offset `1..2`: Bits `0..1` tick_offset; bits `2..7` opcode-specific flags.
     pub flags: u8,
@@ -513,6 +539,7 @@ const _: () = assert!(
 // SAFETY: `GameCommand` is `#[repr(C, align(32))]`, `Copy`, densely packed `1+1+2+4+24 = 32 B`
 // of `Pod` fields with zero implicit padding or interior mutability.
 unsafe impl Zeroable for GameCommand {}
+// SAFETY: Densely packed `32 B` `#[repr(C)]` layout of `Pod` primitives with zero padding.
 unsafe impl Pod for GameCommand {}
 
 impl GameCommand {
@@ -601,6 +628,7 @@ const _: () = assert!(core::mem::align_of::<GameCommandBuffer>() == 64);
 // SAFETY: `GameCommandBuffer` is `#[repr(C, align(64))]`, `Copy`, containing 64B header +
 // `1024 * 32 B` `Pod` slots with zero implicit padding.
 unsafe impl Zeroable for GameCommandBuffer {}
+// SAFETY: Contiguous `Pod` header and command array with compile-time byte-sum assertion.
 unsafe impl Pod for GameCommandBuffer {}
 
 impl GameCommandBuffer {
@@ -731,6 +759,7 @@ const _: () = assert!(core::mem::align_of::<GameEventBuffer>() == 64);
 // SAFETY: `GameEventBuffer` is `#[repr(C, align(64))]`, `Copy`, containing 64B header +
 // `512 * 32 B` `Pod` slots with zero implicit padding.
 unsafe impl Zeroable for GameEventBuffer {}
+// SAFETY: Contiguous `Pod` header and event array with compile-time byte-sum assertion.
 unsafe impl Pod for GameEventBuffer {}
 
 impl GameEventBuffer {
@@ -746,77 +775,189 @@ impl GameEventBuffer {
     }
 }
 
-/// 128-byte world initialization configuration filled before calling `sim_init_configured()`.
+/// 256-byte (`align(64)`, 4 cache lines) world initialization configuration populated before `sim_init_configured()`.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct WorldConfig {
-    /// Offset `0..4`: Must equal `GERRY_ABI_VERSION`.
+    // ── Cache line 0 (0..64): ABI handshake & capacities ─────────────────────────────────────
+    /// Offset `0..4`: Must equal `WORLD_CONFIG_MAGIC` (`"GWCF"` LE).
+    pub magic: u32,
+    /// Offset `4..8`: Must equal `GERRY_ABI_VERSION`.
     pub abi_version: u32,
-    /// Offset `4..8`: World mode (`0=Stress, 1=Empty, 2=Slice, 3=Horde`).
+    /// Offset `8..12`: Must equal `WorldConfig::SIZE` (`256`).
+    pub struct_bytes: u32,
+    /// Offset `12..16`: Low 32 bits of expected `GERRY_ABI_LAYOUT_HASH`.
+    pub layout_hash_lo: u32,
+    /// Offset `16..20`: High 32 bits of expected `GERRY_ABI_LAYOUT_HASH`.
+    pub layout_hash_hi: u32,
+    /// Offset `20..24`: World mode (`0=Stress, 1=Empty, 2=Slice, 3=Horde`).
     pub mode: u32,
-    /// Offset `8..12`: `WORLD_FLAG_*` bitmask.
+    /// Offset `24..28`: `WORLD_FLAG_*` bitmask.
     pub flags: u32,
-    /// Offset `12..16`: Tier-A Rapier rigid body pool capacity (`<= 10_000`).
+    /// Offset `28..32`: Tier-A Rapier rigid body pool capacity (`<= 16_384`).
     pub body_capacity: u32,
-    /// Offset `16..20`: Tier-B light/ballistic/crowd capacity.
+    /// Offset `32..36`: Tier-B light/ballistic/crowd capacity (`<= 65_536`).
     pub light_capacity: u32,
-    /// Offset `20..32`: Gravity vector `[gx, gy, gz]` in m/s^2.
-    pub gravity: [f32; 3],
-    /// Offset `32..36`: Valid entry count in `WorldBuildTables::shapes` (`<= 32`).
+    /// Offset `36..40`: Initial static box collider count (`<= STATIC_BOX_CAPACITY`).
+    pub static_box_count: u32,
+    /// Offset `40..44`: Valid entry count in `WorldBuildTables::shapes` (`<= 64`).
     pub dynamic_shape_count: u32,
-    /// Offset `36..40`: Valid entry count in `WorldBuildTables::cohorts` (`<= 32`).
+    /// Offset `44..48`: Valid entry count in `WorldBuildTables::cohorts` (`<= 64`).
     pub cohort_count: u32,
-    /// Offset `40..44`: Deterministic run RNG seed.
+    /// Offset `48..52`: Deterministic run RNG seed.
     pub seed: u32,
-    /// Offset `44..48`: Mode-specific difficulty preset.
-    pub difficulty: u32,
-    /// Offset `48..60`: Initial camera position `[x, y, z]`.
+    /// Offset `52..54`: Fixed simulation tick rate in Hz (`0` -> default `60`).
+    pub fixed_tick_hz: u16,
+    /// Offset `54..56`: Maximum physics substeps per frame (`0` -> default `4`).
+    pub max_substeps: u16,
+    /// Offset `56..58`: Rapier solver iterations (`0` -> default `4`).
+    pub solver_iterations: u16,
+    /// Offset `58..60`: Target heap reserve budget in MiB (`0` -> default linear budget).
+    pub heap_reserve_mib: u16,
+    /// Offset `60..64`: Active `DEBUG_MASK_*` debug-draw bitmask (`0` = disabled unless `WORLD_FLAG_DEBUG_DRAW_ENABLED`).
+    pub debug_draw_mask: u32,
+
+    // ── Cache line 1 (64..128): Physics gravity, camera & world bounds ───────────────────────
+    /// Offset `64..76`: Gravity vector `[gx, gy, gz]` in m/s^2.
+    pub gravity: [f32; 3],
+    /// Offset `76..80`: Initial vertical camera FOV in radians (`0` -> default).
+    pub camera_fov_y_rad: f32,
+    /// Offset `80..92`: Initial camera position `[x, y, z]`.
     pub camera_pos: [f32; 3],
-    /// Offset `60..64`: First animated cohort bucket index (`0..31`).
-    pub anim_cohort_first: u32,
-    /// Offset `64..80`: Initial normalized camera quaternion `[qx, qy, qz, qw]`.
+    /// Offset `92..96`: Initial viewport aspect ratio (`w / h`, `0` -> default).
+    pub camera_aspect: f32,
+    /// Offset `96..112`: Initial normalized camera quaternion `[qx, qy, qz, qw]`.
     pub camera_quat: [f32; 4],
-    /// Offset `80..84`: Expected committed GCOL scene hash low 32 bits (`0` = ignore).
-    pub scene_hash_lo: u32,
-    /// Offset `84..88`: Expected committed GCOL scene hash high 32 bits (`0` = ignore).
-    pub scene_hash_hi: u32,
-    /// Offset `88..92`: Number of animated cohort buckets (`0..32`).
+    /// Offset `112..116`: Camera near clip plane in meters (`0` -> default).
+    pub camera_near: f32,
+    /// Offset `116..120`: Camera far clip plane in meters (`0` -> default).
+    pub camera_far: f32,
+    /// Offset `120..124`: Frustum culling radial padding in meters.
+    pub camera_frustum_pad: f32,
+    /// Offset `124..128`: Half-extent of the active simulation bounds in meters (`0` -> default).
+    pub world_bounds_half_extent: f32,
+
+    // ── Cache line 2 (128..192): Embedded deterministic AI budget configuration ──────────────
+    /// Offset `128..192`: Embedded 64-byte [`crate::ai::AiBudgetConfig`].
+    pub ai_budget: crate::ai::AiBudgetConfig,
+
+    // ── Cache line 3 (192..256): Polish, nav, animation & scene handshake fields ────────────
+    /// Offset `192..196`: Polish GPU residency VRAM budget in KiB (`0` -> default).
+    pub polish_vram_budget_kib: u32,
+    /// Offset `196..200`: Polish target frame budget in microseconds (`0` -> default).
+    pub polish_target_frame_us: u32,
+    /// Offset `200..202`: Maximum in-flight GPU uploads (`0` -> default).
+    pub polish_max_in_flight: u16,
+    /// Offset `202..203`: Adaptive quality governor mode (`0` = default).
+    pub polish_governor_mode: u8,
+    /// Offset `203..204`: Polish configuration bitflags.
+    pub polish_flags: u8,
+    /// Offset `204..206`: Navigation grid cell size in Q8.8 meters (`0` -> default `1.0m = 256`).
+    pub nav_cell_size_q8: u16,
+    /// Offset `206..207`: Maximum concurrent nav goal slots (`0` -> default).
+    pub nav_max_goals: u8,
+    /// Offset `207..208`: Navigation initialization bitflags.
+    pub nav_flags: u8,
+    /// Offset `208..210`: Requested nav grid width in cells (`0` -> default).
+    pub nav_grid_w: u16,
+    /// Offset `210..212`: Requested nav grid height in cells (`0` -> default).
+    pub nav_grid_h: u16,
+    /// Offset `212..216`: Requested nav world origin X in meters.
+    pub nav_origin_x: f32,
+    /// Offset `216..220`: Requested nav world origin Z in meters.
+    pub nav_origin_z: f32,
+    /// Offset `220..224`: Mode-specific difficulty preset.
+    pub difficulty: u32,
+    /// Offset `224..228`: First animated cohort bucket index (`0..63`).
+    pub anim_cohort_first: u32,
+    /// Offset `228..232`: Number of animated cohort buckets (`0..64`).
     pub anim_cohort_count: u32,
-    /// Offset `92..96`: Starting AoSoA chunk index for animated crowd entities.
+    /// Offset `232..236`: Starting AoSoA chunk index for animated crowd entities.
     pub anim_chunk_base: u32,
-    /// Offset `96..128`: Reserved configuration words (must be `0`).
-    pub _reserved: [u32; 8],
+    /// Offset `236..240`: Expected committed GCOL scene hash low 32 bits (`0` = ignore).
+    pub scene_hash_lo: u32,
+    /// Offset `240..244`: Expected committed GCOL scene hash high 32 bits (`0` = ignore).
+    pub scene_hash_hi: u32,
+    /// Offset `244..256`: Reserved configuration words (must be `0`).
+    pub _reserved: [u32; 3],
 }
 
-const _: () = assert!(core::mem::size_of::<WorldConfig>() == 128);
+const _: () = assert!(core::mem::size_of::<WorldConfig>() == 256);
 const _: () = assert!(core::mem::align_of::<WorldConfig>() == 64);
 
 impl WorldConfig {
-    pub const SIZE: usize = 128;
+    pub const SIZE: usize = 256;
     pub const ALIGN: usize = 64;
 
+    /// Strictly all-zero bit pattern so static config instances reside in `.bss` (`SHT_NOBITS`).
     #[inline]
     pub const fn zeroed() -> Self {
         Self {
+            magic: 0,
             abi_version: 0,
+            struct_bytes: 0,
+            layout_hash_lo: 0,
+            layout_hash_hi: 0,
             mode: 0,
             flags: 0,
             body_capacity: 0,
             light_capacity: 0,
-            gravity: [0.0; 3],
+            static_box_count: 0,
             dynamic_shape_count: 0,
             cohort_count: 0,
             seed: 0,
-            difficulty: 0,
+            fixed_tick_hz: 0,
+            max_substeps: 0,
+            solver_iterations: 0,
+            heap_reserve_mib: 0,
+            debug_draw_mask: 0,
+            gravity: [0.0; 3],
+            camera_fov_y_rad: 0.0,
             camera_pos: [0.0; 3],
-            anim_cohort_first: 0,
+            camera_aspect: 0.0,
             camera_quat: [0.0; 4],
-            scene_hash_lo: 0,
-            scene_hash_hi: 0,
+            camera_near: 0.0,
+            camera_far: 0.0,
+            camera_frustum_pad: 0.0,
+            world_bounds_half_extent: 0.0,
+            ai_budget: crate::ai::AiBudgetConfig::zeroed(),
+            polish_vram_budget_kib: 0,
+            polish_target_frame_us: 0,
+            polish_max_in_flight: 0,
+            polish_governor_mode: 0,
+            polish_flags: 0,
+            nav_cell_size_q8: 0,
+            nav_max_goals: 0,
+            nav_flags: 0,
+            nav_grid_w: 0,
+            nav_grid_h: 0,
+            nav_origin_x: 0.0,
+            nav_origin_z: 0.0,
+            difficulty: 0,
+            anim_cohort_first: 0,
             anim_cohort_count: 0,
             anim_chunk_base: 0,
-            _reserved: [0; 8],
+            scene_hash_lo: 0,
+            scene_hash_hi: 0,
+            _reserved: [0; 3],
         }
+    }
+
+    /// Valid ABI v4 configuration with `WORLD_CONFIG_MAGIC`, `GERRY_ABI_VERSION`, `struct_bytes = 256`,
+    /// `GERRY_ABI_LAYOUT_HASH`, and `WORLD_FLAG_STRICT_ABI_HASH`.
+    #[inline]
+    pub const fn initial() -> Self {
+        let mut cfg = Self::zeroed();
+        cfg.magic = WORLD_CONFIG_MAGIC;
+        cfg.abi_version = crate::GERRY_ABI_VERSION;
+        cfg.struct_bytes = Self::SIZE as u32;
+        cfg.layout_hash_lo = crate::GERRY_ABI_LAYOUT_HASH_LO;
+        cfg.layout_hash_hi = crate::GERRY_ABI_LAYOUT_HASH_HI;
+        cfg.flags = WORLD_FLAG_STRICT_ABI_HASH;
+        cfg.fixed_tick_hz = 60;
+        cfg.max_substeps = 4;
+        cfg.solver_iterations = 4;
+        cfg
     }
 }
 
@@ -824,94 +965,96 @@ impl WorldConfig {
     /// AI quality tier override (`AI_QUALITY_*`, `0` = auto).
     #[inline]
     pub const fn ai_quality_tier(&self) -> u32 {
-        self._reserved[WORLD_CONFIG_RESERVED_AI_QUALITY_TIER]
+        self.ai_budget.quality_tier
     }
     #[inline]
     pub fn set_ai_quality_tier(&mut self, tier: u32) {
-        self._reserved[WORLD_CONFIG_RESERVED_AI_QUALITY_TIER] = tier;
+        self.ai_budget.quality_tier = tier;
     }
 
     /// Brain evaluations per tick override (`0` = preset).
     #[inline]
     pub const fn ai_think_per_tick(&self) -> u32 {
-        self._reserved[WORLD_CONFIG_RESERVED_AI_THINK_PER_TICK]
+        self.ai_budget.ai_think_per_tick
     }
     #[inline]
     pub fn set_ai_think_per_tick(&mut self, v: u32) {
-        self._reserved[WORLD_CONFIG_RESERVED_AI_THINK_PER_TICK] = v;
+        self.ai_budget.ai_think_per_tick = v;
     }
 
     /// Line-of-sight rays per tick override (`0` = preset).
     #[inline]
     pub const fn los_rays_per_tick(&self) -> u32 {
-        self._reserved[WORLD_CONFIG_RESERVED_LOS_RAYS_PER_TICK]
+        self.ai_budget.los_rays_per_tick
     }
     #[inline]
     pub fn set_los_rays_per_tick(&mut self, v: u32) {
-        self._reserved[WORLD_CONFIG_RESERVED_LOS_RAYS_PER_TICK] = v;
+        self.ai_budget.los_rays_per_tick = v;
     }
 
     /// Flow-field cells expanded per tick override (`0` = preset).
     #[inline]
     pub const fn nav_slice_cells(&self) -> u32 {
-        self._reserved[WORLD_CONFIG_RESERVED_NAV_SLICE_CELLS]
+        self.ai_budget.nav_slice_cells
     }
     #[inline]
     pub fn set_nav_slice_cells(&mut self, v: u32) {
-        self._reserved[WORLD_CONFIG_RESERVED_NAV_SLICE_CELLS] = v;
+        self.ai_budget.nav_slice_cells = v;
     }
 
     /// A* / portal node expansions per tick override (`0` = preset).
     #[inline]
     pub const fn astar_expansions_per_tick(&self) -> u32 {
-        self._reserved[WORLD_CONFIG_RESERVED_ASTAR_EXPANSIONS_PER_TICK]
+        self.ai_budget.astar_expansions_per_tick
     }
     #[inline]
     pub fn set_astar_expansions_per_tick(&mut self, v: u32) {
-        self._reserved[WORLD_CONFIG_RESERVED_ASTAR_EXPANSIONS_PER_TICK] = v;
+        self.ai_budget.astar_expansions_per_tick = v;
     }
 
     /// Near-field avoidance agents per tick override (`0` = preset).
     #[inline]
     pub const fn avoid_max_near(&self) -> u32 {
-        self._reserved[WORLD_CONFIG_RESERVED_AVOID_MAX_NEAR]
+        self.ai_budget.avoid_max_near
     }
     #[inline]
     pub fn set_avoid_max_near(&mut self, v: u32) {
-        self._reserved[WORLD_CONFIG_RESERVED_AVOID_MAX_NEAR] = v;
+        self.ai_budget.avoid_max_near = v;
     }
 
     /// Maximum active AI agents override (`0` = preset).
     #[inline]
     pub const fn ai_max_agents(&self) -> u32 {
-        self._reserved[WORLD_CONFIG_RESERVED_AI_MAX_AGENTS]
+        self.ai_budget.max_agents
     }
     #[inline]
     pub fn set_ai_max_agents(&mut self, v: u32) {
-        self._reserved[WORLD_CONFIG_RESERVED_AI_MAX_AGENTS] = v;
+        self.ai_budget.max_agents = v;
     }
 
     /// Initial `DEBUG_MASK_*` categories (`0` = debug draw disabled).
     #[inline]
     pub const fn ai_debug_mask(&self) -> u32 {
-        self._reserved[WORLD_CONFIG_RESERVED_AI_DEBUG_MASK]
+        self.debug_draw_mask | self.ai_budget.debug_mask
     }
     #[inline]
     pub fn set_ai_debug_mask(&mut self, v: u32) {
-        self._reserved[WORLD_CONFIG_RESERVED_AI_DEBUG_MASK] = v;
+        self.debug_draw_mask = v;
+        self.ai_budget.debug_mask = v;
     }
 
     /// Resets every AI/nav budget override word to `0` (preset defaults).
     #[inline]
     pub fn clear_ai_budget_overrides(&mut self) {
-        self._reserved = [0; 8];
+        self.ai_budget = crate::ai::AiBudgetConfig::zeroed();
+        self.debug_draw_mask = 0;
     }
 }
 
 impl Default for WorldConfig {
     #[inline]
     fn default() -> Self {
-        Self::zeroed()
+        Self::initial()
     }
 }
 
@@ -970,9 +1113,9 @@ impl Default for DynamicShapeSpec {
     }
 }
 
-/// 16-byte cohort archetype descriptor shared between `WorldBuildTables` and renderer buckets.
+/// 32-byte (`align(16)`) cohort archetype descriptor shared between `WorldBuildTables` and renderer buckets.
 #[repr(C, align(16))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct CohortArchetype {
     /// Offset `0..4`: Registered mesh handle ID.
     pub mesh_id: u32,
@@ -980,15 +1123,21 @@ pub struct CohortArchetype {
     pub material_id: u32,
     /// Offset `8..12`: Cohort behavior flags (`COHORT_FLAG_*`).
     pub flags: u32,
-    /// Offset `12..16`: Reserved padding (must be `0`).
-    pub _reserved: u32,
+    /// Offset `12..16`: Raw AI binding word (`0` = no AI binding).
+    pub ai_word: u32,
+    /// Offset `16..20`: Default world-space bounding radius in meters (`0` = engine default).
+    pub bound_radius: f32,
+    /// Offset `20..24`: Packed LOD tier policy / Q8.8 SSE bias (`0` = default).
+    pub lod_policy: u32,
+    /// Offset `24..32`: Reserved padding (must be `0`).
+    pub _reserved: [u32; 2],
 }
 
-const _: () = assert!(core::mem::size_of::<CohortArchetype>() == 16);
+const _: () = assert!(core::mem::size_of::<CohortArchetype>() == 32);
 const _: () = assert!(core::mem::align_of::<CohortArchetype>() == 16);
 
 impl CohortArchetype {
-    pub const SIZE: usize = 16;
+    pub const SIZE: usize = 32;
     pub const ALIGN: usize = 16;
 
     #[inline]
@@ -997,48 +1146,51 @@ impl CohortArchetype {
             mesh_id: 0,
             material_id: 0,
             flags: 0,
-            _reserved: 0,
+            ai_word: 0,
+            bound_radius: 0.0,
+            lod_policy: 0,
+            _reserved: [0; 2],
         }
     }
 }
 
 impl CohortArchetype {
-    /// Raw AI binding word stored in `_reserved` (`0` = no AI binding).
+    /// Raw AI binding word (`0` = no AI binding).
     #[inline]
     pub const fn ai_word(&self) -> u32 {
-        self._reserved
+        self.ai_word
     }
     #[inline]
     pub fn set_ai_word(&mut self, word: u32) {
-        self._reserved = word;
+        self.ai_word = word;
     }
     #[inline]
     pub const fn ai_enabled(&self) -> bool {
-        (self._reserved & COHORT_AI_FLAG_ENABLED) != 0
+        (self.ai_word & COHORT_AI_FLAG_ENABLED) != 0
     }
     #[inline]
     pub const fn ai_targetable(&self) -> bool {
-        (self._reserved & COHORT_AI_FLAG_TARGETABLE) != 0
+        (self.ai_word & COHORT_AI_FLAG_TARGETABLE) != 0
     }
     #[inline]
     pub const fn ai_nav(&self) -> bool {
-        (self._reserved & COHORT_AI_FLAG_NAV) != 0
+        (self.ai_word & COHORT_AI_FLAG_NAV) != 0
     }
     #[inline]
     pub const fn ai_brain(&self) -> u8 {
-        ((self._reserved & COHORT_AI_BRAIN_MASK) >> COHORT_AI_BRAIN_SHIFT) as u8
+        ((self.ai_word & COHORT_AI_BRAIN_MASK) >> COHORT_AI_BRAIN_SHIFT) as u8
     }
     #[inline]
     pub const fn ai_faction(&self) -> u8 {
-        ((self._reserved & COHORT_AI_FACTION_MASK) >> COHORT_AI_FACTION_SHIFT) as u8
+        ((self.ai_word & COHORT_AI_FACTION_MASK) >> COHORT_AI_FACTION_SHIFT) as u8
     }
     #[inline]
     pub const fn ai_archetype(&self) -> u8 {
-        ((self._reserved & COHORT_AI_ARCHETYPE_MASK) >> COHORT_AI_ARCHETYPE_SHIFT) as u8
+        ((self.ai_word & COHORT_AI_ARCHETYPE_MASK) >> COHORT_AI_ARCHETYPE_SHIFT) as u8
     }
     #[inline]
     pub const fn ai_lod(&self) -> u8 {
-        ((self._reserved & COHORT_AI_LOD_MASK) >> COHORT_AI_LOD_SHIFT) as u8
+        ((self.ai_word & COHORT_AI_LOD_MASK) >> COHORT_AI_LOD_SHIFT) as u8
     }
 }
 
@@ -1049,21 +1201,21 @@ impl Default for CohortArchetype {
     }
 }
 
-/// 1,536-byte pre-init shape and cohort lookup tables populated before `sim_init_configured()`.
+/// 4,096-byte pre-init shape and cohort lookup tables populated before `sim_init_configured()`.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct WorldBuildTables {
-    /// Offset `0..1024`: `32` dynamic spawn shape palette entries.
+    /// Offset `0..2048`: `64` dynamic spawn shape palette entries.
     pub shapes: [DynamicShapeSpec; GAME_MAX_DYNAMIC_SHAPES],
-    /// Offset `1024..1536`: `32` render cohort archetype entries.
+    /// Offset `2048..4096`: `64` render cohort archetype entries.
     pub cohorts: [CohortArchetype; GAME_MAX_COHORTS],
 }
 
-const _: () = assert!(core::mem::size_of::<WorldBuildTables>() == 1536);
+const _: () = assert!(core::mem::size_of::<WorldBuildTables>() == 4096);
 const _: () = assert!(core::mem::align_of::<WorldBuildTables>() == 64);
 
 impl WorldBuildTables {
-    pub const SIZE: usize = 1536;
+    pub const SIZE: usize = 4096;
     pub const ALIGN: usize = 64;
 
     #[inline]

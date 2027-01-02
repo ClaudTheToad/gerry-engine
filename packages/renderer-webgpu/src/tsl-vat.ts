@@ -37,6 +37,13 @@ export interface VatBindingOptions {
   readonly enableCrossfade?: boolean;
 }
 
+export interface VatSampleOptions {
+  /** Set `false` to skip `nrmTex` decoding & fetches (`0` normal reads for `t-1` velocity pass). Default `true`. */
+  readonly includeNormal?: boolean;
+  /** Optional pre-built `clipTable` UBO array shared with another VAT sample pass (`0` duplicate UBOs). */
+  readonly clipTableNode?: ReturnType<typeof uniformArray<'vec4'>> | null;
+}
+
 export interface VatSampleNodes {
   readonly positionDeltaNode: Node<'vec3'>;
   readonly normalNode: Node<'vec3'> | null;
@@ -119,6 +126,7 @@ export function createVatSampleNodes(
   binding: VatMaterialBinding,
   clipPhaseNode: Node<'float'>,
   clipBlendNode?: Node<'float'> | null,
+  options?: VatSampleOptions,
 ): VatSampleNodes {
   const texWidth = binding.texWidth ?? VAT_DEFAULT_TEX_WIDTH;
   const posScale = binding.posScale ?? 1.0;
@@ -126,10 +134,9 @@ export function createVatSampleNodes(
   const widthMask = texWidth - 1;
   const widthShift = isPow2 ? Math.round(Math.log2(texWidth)) : 0;
 
-  const clipTableNode = uniformArray<'vec4'>(
-    binding.clipTable as THREE.Vector4[],
-    'vec4',
-  );
+  const clipTableNode =
+    options?.clipTableNode ??
+    uniformArray<'vec4'>(binding.clipTable as THREE.Vector4[], 'vec4');
 
   const texelUvForFrame = (
     frameIdx: Node<'int'>,
@@ -216,7 +223,8 @@ export function createVatSampleNodes(
     return deltaA;
   })() as unknown as Node<'vec3'>;
 
-  const nrmTex = binding.nrmTex ?? null;
+  const includeNormal = options?.includeNormal !== false;
+  const nrmTex = includeNormal ? (binding.nrmTex ?? null) : null;
   const normalNode = nrmTex
     ? (Fn(() => {
         const { phase, uv0, uv1, frac } = resolveFrameSample(clipPhaseNode);
@@ -251,4 +259,20 @@ export function createVatSampleNodes(
       castShadowSkipsNormalFetch: true,
     },
   };
+}
+
+/**
+ * Lightweight `posTex`-only VAT displacement helper (`0` `nrmTex` fetches) for `t-1` motion-vector
+ * reconstruction (`positionPrevious`) or position-only shadow passes.
+ */
+export function createVatPositionDeltaNode(
+  binding: VatMaterialBinding,
+  clipPhaseNode: Node<'float'>,
+  clipBlendNode?: Node<'float'> | null,
+  sharedClipTableNode?: ReturnType<typeof uniformArray<'vec4'>> | null,
+): Node<'vec3'> {
+  return createVatSampleNodes(binding, clipPhaseNode, clipBlendNode, {
+    includeNormal: false,
+    clipTableNode: sharedClipTableNode,
+  }).positionDeltaNode;
 }

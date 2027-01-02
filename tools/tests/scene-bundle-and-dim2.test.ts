@@ -3,6 +3,14 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  GERRY_ABI_LAYOUT_HASH_HI,
+  GERRY_ABI_LAYOUT_HASH_LO,
+  GERRY_ABI_VERSION,
+  WORLD_CONFIG_BYTE_OFFSETS,
+  WORLD_CONFIG_BYTES,
+  WORLD_CONFIG_MAGIC,
+} from '@gerry-engine/abi';
+import {
   GSCNB_ALIGNMENT,
   GSCNB_HEADER_BYTES,
   GSCNB_MAGIC,
@@ -39,8 +47,7 @@ afterEach(() => {
   }
 });
 
-// Exact C-ABI constants from crates/gerry-abi/src/
-const GERRY_ABI_VERSION = 0x0003_0000;
+// Exact C-ABI constants from @gerry-engine/abi & crates/gerry-abi/src/
 const GAME_CMD_MAGIC = 0x444d_4347;
 const GAME_CMD_CAPACITY = 1024;
 const GAME_NONE_ENTITY = 0xffff_ffff;
@@ -268,21 +275,37 @@ function initEmptyDim2World(sim: Dim2WasmExports): void {
   const tblPtr = sim.sim_build_tables_ptr();
   const dv = new DataView(sim.memory.buffer);
 
-  for (let i = 0; i < 128; i += 4) {
+  for (let i = 0; i < WORLD_CONFIG_BYTES; i += 4) {
     dv.setUint32(cfgPtr + i, 0, true);
   }
-  dv.setUint32(cfgPtr + 0, GERRY_ABI_VERSION, true);
-  dv.setUint32(cfgPtr + 4, GAME_WORLD_MODE_EMPTY, true);
-  dv.setUint32(cfgPtr + 8, WORLD_FLAG_NAV_ENABLED | WORLD_FLAG_AI_ENABLED, true);
-  dv.setUint32(cfgPtr + 12, 64, true); // body_capacity
-  dv.setUint32(cfgPtr + 16, 128, true); // light_capacity
-  dv.setFloat32(cfgPtr + 20, 0.0, true); // gx
-  dv.setFloat32(cfgPtr + 24, -9.81, true); // gy
-  dv.setFloat32(cfgPtr + 28, 0.0, true); // gz
-  dv.setUint32(cfgPtr + 32, 1, true); // dynamic_shape_count
-  dv.setUint32(cfgPtr + 36, 1, true); // cohort_count
-  dv.setUint32(cfgPtr + 40, 42, true); // seed
-  dv.setFloat32(cfgPtr + 64 + 12, 1.0, true); // camera_quat w = 1
+  dv.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.magic, WORLD_CONFIG_MAGIC, true);
+  dv.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.abiVersion, GERRY_ABI_VERSION, true);
+  dv.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.structBytes, WORLD_CONFIG_BYTES, true);
+  dv.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.layoutHashLo, GERRY_ABI_LAYOUT_HASH_LO, true);
+  dv.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.layoutHashHi, GERRY_ABI_LAYOUT_HASH_HI, true);
+  dv.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.mode, GAME_WORLD_MODE_EMPTY, true);
+  dv.setUint32(
+    cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.flags,
+    WORLD_FLAG_NAV_ENABLED | WORLD_FLAG_AI_ENABLED,
+    true,
+  );
+  dv.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.bodyCapacity, 64, true); // body_capacity
+  dv.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.lightCapacity, 128, true); // light_capacity
+  dv.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.dynamicShapeCount, 1, true); // dynamic_shape_count
+  dv.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.cohortCount, 1, true); // cohort_count
+  dv.setUint32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.seed, 42, true); // seed
+  dv.setUint16(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.fixedTickHz, 60, true);
+  dv.setUint16(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.maxSubsteps, 4, true);
+  dv.setUint16(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.solverIterations, 4, true);
+  dv.setFloat32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.gravity + 0, 0.0, true); // gx
+  dv.setFloat32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.gravity + 4, -9.81, true); // gy
+  dv.setFloat32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.gravity + 8, 0.0, true); // gz
+  dv.setFloat32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.cameraFovYRad, Math.PI / 3, true);
+  dv.setFloat32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.cameraAspect, 16 / 9, true);
+  dv.setFloat32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.cameraQuat + 12, 1.0, true); // camera_quat w = 1
+  dv.setFloat32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.cameraNear, 0.1, true);
+  dv.setFloat32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.cameraFar, 1000, true);
+  dv.setFloat32(cfgPtr + WORLD_CONFIG_BYTE_OFFSETS.worldBoundsHalfExtent, 256, true);
 
   // DynamicShapeSpec[0] at tblPtr+0: sphere radius=0.5m, full collision mask 0xFFFF_FFFF
   for (let i = 0; i < 32; i += 4) {

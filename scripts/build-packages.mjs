@@ -114,6 +114,10 @@ const ZSTD_DATA_FETCH_RE =
   /fetch\(\s*(["'`])data:application\/wasm;base64,\$\{wasm\}\1\s*\)\.then\(\s*\(?([A-Za-z_$][\w$]*)\)?\s*=>\s*\2\.arrayBuffer\(\)\s*\)/g;
 const ZSTD_CSP_SAFE_DECODE_EXPR =
   'Promise.resolve(Uint8Array.from(atob(wasm), (c) => c.charCodeAt(0)).buffer)';
+const ZOD_ALLOWS_EVAL_RE =
+  /try\s*\{\s*return\s+(?:new\s+)?Function\(\s*(["'])\1\s*\)\s*,\s*!0\s*;?\s*\}\s*catch(?:\s*\(\s*[A-Za-z_$][\w$]*\s*\))?\s*\{\s*return\s*!1\s*;?\s*\}/g;
+const ZOD_JIT_COMPILE_RE =
+  /compile\(\)\{let\s+[A-Za-z_$][\w$]*=Function,[A-Za-z_$][\w$]*=this\?\.content\?\?\[(?:""|``|'')\];return new [A-Za-z_$][\w$]*\(\.\.\.Object\.keys\(this\.closed\),`return function \(\$\{this\.args\.join\(", "\)\}\) \{[\s\S]*?\};`\)\(\.\.\.Object\.values\(this\.closed\)\)\}/g;
 
 /**
  * Rolldown plugin converting Vite-only `?worker&url`, `basis_transcoder.wasm?url`, and `.ts`
@@ -163,12 +167,23 @@ export function createStandardEsmRewritePlugin({ pkgDir, repoRoot, onBasisWasmUs
     },
     transform(code, id) {
       const cleanId = id.split('?')[0] ?? '';
-      if (
-        cleanId.endsWith('/libs/zstddec.module.js') ||
-        cleanId.endsWith('\\libs\\zstddec.module.js')
-      ) {
+      const normCleanId = cleanId.replace(/\\/g, '/');
+      if (normCleanId.endsWith('/libs/zstddec.module.js')) {
         ZSTD_DATA_FETCH_RE.lastIndex = 0;
         const replaced = code.replace(ZSTD_DATA_FETCH_RE, ZSTD_CSP_SAFE_DECODE_EXPR);
+        if (replaced !== code) {
+          return { code: replaced, map: null };
+        }
+      }
+      if (
+        normCleanId.includes('@modelcontextprotocol/ext-apps/') &&
+        normCleanId.endsWith('/app-with-deps.js')
+      ) {
+        ZOD_ALLOWS_EVAL_RE.lastIndex = 0;
+        ZOD_JIT_COMPILE_RE.lastIndex = 0;
+        const replaced = code
+          .replace(ZOD_ALLOWS_EVAL_RE, 'return!1')
+          .replace(ZOD_JIT_COMPILE_RE, 'compile(){throw new Error("Zod JIT disabled")}');
         if (replaced !== code) {
           return { code: replaced, map: null };
         }
@@ -587,7 +602,8 @@ export async function stageCliCooker(repoRoot, cliPkgDir, rolldown = null) {
   // bridging 'meshoptimizer' through read-glb.mjs's universal loader.
   const cookerCoreTs = resolve(repoRoot, 'packages/renderer-webgpu/src/asset-cooker-core.ts');
   if (existsSync(cookerCoreTs)) {
-    const sourceHash = createHash('sha256').update(readFileSync(cookerCoreTs)).digest('hex');
+    const normalizedSource = readFileSync(cookerCoreTs, 'utf8').replace(/\r\n/g, '\n');
+    const sourceHash = createHash('sha256').update(normalizedSource, 'utf8').digest('hex');
     const cacheKey = `${sourceHash}:${LAZY_MESHOPT_SHIM_SHA}`;
     let coreBuf = cachedCookerCoreByHash.get(cacheKey);
     if (!coreBuf) {
@@ -616,7 +632,8 @@ export async function stageCliCooker(repoRoot, cliPkgDir, rolldown = null) {
           minify: false,
           sourcemap: false,
         });
-        coreBuf = Buffer.from(output[0].code, 'utf8');
+        const banner = `// gerry-cooker-core-source-sha256: ${sourceHash}\n`;
+        coreBuf = Buffer.from(`${banner}${output[0].code}`, 'utf8');
         cachedCookerCoreByHash.set(cacheKey, coreBuf);
       } finally {
         await coreBundle.close();

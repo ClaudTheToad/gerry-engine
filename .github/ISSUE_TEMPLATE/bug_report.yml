@@ -1,56 +1,81 @@
 name: Bug Report
-description: Report a reproducible bug, crash, rendering glitch, or performance regression in Gerry Engine.
+description: Report a Gerry Engine runtime, rendering, audio, physics, or CLI bug with deterministic repro
 title: "[Bug]: "
-labels: ["bug", "triage"]
+labels: ["bug", "needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug in **Gerry Engine**! Please fill out the details below so we can reproduce it quickly.
+        ### 1-Click Deterministic Repro (`gerry.bugreport/1`)
+
+        Generate a redacted `gerry.bugreport/1` bundle directly from the CLI (or click **Download Bug Report Bundle** in the in-game Gerry Inspector):
+
+        ```bash
+        gerry bugreport --out bug-bundle.json --trace trace.json --bundle dist --json
+        ```
+
+        Maintainers can reproduce deterministically in one command:
+
+        ```bash
+        gerry sim --trace bug-bundle.json --assert-determinism --spatial-check --json
+        ```
+
+        `gerry.bugreport/1` automatically sets `redacted: true` and strips home directories, emails, tokens, and credentials.
+
+  - type: textarea
+    id: bugreport_bundle
+    attributes:
+      label: "Bug Report Bundle (`gerry.bugreport/1` JSON or attached `.json`)"
+      description: Paste your redacted `gerry.bugreport/1` JSON payload here (or drag-and-drop `bug-bundle.json` into this comment box).
+      placeholder: |
+        {
+          "schema": "gerry.bugreport/1",
+          "redacted": true,
+          "truthHash": "...",
+          "abi": { "abiVersionHex": "0x00040000", "deterministicWasm": true },
+          ...
+        }
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: Gerry Engine / CLI Version
+      description: e.g. `gerry --version` or version in `gerry.lock.json`
+      placeholder: "0.6.6"
+    validations:
+      required: true
+
   - type: dropdown
-    id: subsystem
+    id: host_mode
     attributes:
-      label: Affected Subsystem
+      label: Host Isolation Mode
+      description: Mode A (`worker-sab`) requires COOP/COEP headers (`crossOriginIsolated === true`).
       options:
-        - Cross-Layer ABI / xtask (gerry-abi, @gerry-engine/abi)
-        - Simulation & Physics (gerry-sim)
-        - 3D Audio DSP / Worklet (gerry-audio-dsp, @gerry-engine/audio-host)
-        - WebGPU / WebGL 2 Renderer (@gerry-engine/renderer-webgpu)
-        - Runtime / Input / UI (@gerry-engine/runtime, @gerry-engine/platform-input, @gerry-engine/ui-layer)
-        - Apps / E2E / Asset Cooker (sandbox, bench-harness, tools/asset-cooker)
-        - Build / CI / Documentation
+        - Mode A (worker-sab, crossOriginIsolated=true)
+        - Mode B (fallback, crossOriginIsolated=false)
+        - Headless Node (`gerry sim`)
+        - Unknown
     validations:
-      required: true
-  - type: textarea
-    id: description
-    attributes:
-      label: What happened?
-      description: Describe the bug, expected behavior, and actual behavior.
-    validations:
-      required: true
-  - type: textarea
-    id: reproduction
-    attributes:
-      label: Steps to Reproduce
-      description: Exact commands, URL query flags (e.g., `?forceWebGL=1`, `?forceModeB=1`), or minimal test case.
-    validations:
-      required: true
+      required: false
+
   - type: textarea
     id: environment
     attributes:
-      label: Environment
-      description: OS / mobile platform, browser + version, GPU + driver, Rust (`rustc --version`), Node (`node -v`), and pnpm (`pnpm -v`).
+      label: Environment (OS, Node, Browser / GPU)
+      description: Platform, Node version (`node -v`), browser/GPU driver, and hosting provider if deployed.
       placeholder: |
-        - OS / Device (Desktop, iOS, Android, PWA/WebView):
-        - Browser & Version:
-        - GPU & Driver:
-        - Mode (Mode A Worker+SAB / Mode B Main Thread) & Backend (WebGPU / WebGL 2):
-        - rustc / node / pnpm:
+        OS: Windows 11 / macOS / Linux
+        Node: v24.x
+        Browser / GPU: Chrome 134 WebGPU (RTX 4070)
     validations:
       required: true
+
   - type: textarea
-    id: logs
+    id: steps
     attributes:
-      label: Console Errors / Logs / Screenshots
-      description: Paste any console errors, panics, or stack traces.
-      render: text
+      label: Steps to Reproduce & Expected vs Actual Behavior
+      description: Describe how to trigger the bug and what you observed vs expected.
+    validations:
+      required: true

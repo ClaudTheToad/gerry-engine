@@ -14,6 +14,33 @@ import { ZSTDDecoder } from 'three/addons/libs/zstddec.module.js';
 export const VAT_ASSET_FORMAT = 'gerry.vat/1' as const;
 export const VAT_DEFAULT_TEX_WIDTH = 2048 as const;
 export const VAT_MAX_CLIPS = 32 as const;
+export const VAT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+export const VAT_MAX_TEXTURE_DIMENSION = 16384 as const;
+
+export function assertNoPrototypePollution(value: unknown, label = 'gerry.vat/1 JSON'): void {
+  const seen = new Set<object>();
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    if (Array.isArray(cur)) {
+      for (let i = 0; i < cur.length; i++) stack.push(cur[i]);
+      continue;
+    }
+    const proto = Object.getPrototypeOf(cur);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error(`Invalid ${label}: non-plain object prototype.`);
+    }
+    const rec = cur as Record<string, unknown>;
+    for (const key of Object.getOwnPropertyNames(rec)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        throw new Error(`Invalid ${label}: forbidden prototype-pollution key '${key}'.`);
+      }
+      stack.push(rec[key]);
+    }
+  }
+}
 
 /**
  * Maximum normalized animation phase (`1 - 2^-15`) so `clipId + phase` in IEEE-754 `f32`
@@ -107,9 +134,10 @@ function parseVec3Tuple(value: unknown): [number, number, number] | undefined {
  */
 export function parseVatMetadata(input: string | Record<string, unknown>): VatAssetMetadata {
   const raw: unknown = typeof input === 'string' ? JSON.parse(input) : input;
-  if (!raw || typeof raw !== 'object') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('Invalid gerry.vat/1 metadata: expected JSON object');
   }
+  assertNoPrototypePollution(raw, 'gerry.vat/1 metadata');
   const obj = raw as Record<string, unknown>;
   const isCanonicalSchema = obj.schema === VAT_ASSET_FORMAT;
   const isDeprecatedFlat = !isCanonicalSchema && obj.format === VAT_ASSET_FORMAT;
@@ -504,8 +532,66 @@ export async function loadVatKtx2DataTexture(
     throw new Error('VAT KTX2 container has no mip levels');
   }
 
+  const width = ktx.pixelWidth;
+  const height = ktx.pixelHeight;
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    width > VAT_MAX_TEXTURE_DIMENSION ||
+    height > VAT_MAX_TEXTURE_DIMENSION
+  ) {
+    throw new RangeError(
+      `Invalid VAT KTX2 dimensions ${String(width)}x${String(height)} (must be 1..${VAT_MAX_TEXTURE_DIMENSION})`,
+    );
+  }
+
+  let bpp: number;
+  let format: THREE.PixelFormat;
+  let type: THREE.TextureDataType;
+  if (ktx.vkFormat === VK_FORMAT_R32G32B32A32_SFLOAT) {
+    bpp = 16;
+    format = THREE.RGBAFormat;
+    type = THREE.FloatType;
+  } else if (ktx.vkFormat === VK_FORMAT_R16G16B16A16_SFLOAT) {
+    bpp = 8;
+    format = THREE.RGBAFormat;
+    type = THREE.HalfFloatType;
+  } else if (ktx.vkFormat === VK_FORMAT_R8G8_UNORM) {
+    bpp = 2;
+    format = THREE.RGFormat;
+    type = THREE.UnsignedByteType;
+  } else if (ktx.vkFormat === VK_FORMAT_R8G8B8A8_UNORM) {
+    bpp = 4;
+    format = THREE.RGBAFormat;
+    type = THREE.UnsignedByteType;
+  } else {
+    throw new Error(`Unsupported VAT KTX2 vkFormat ${ktx.vkFormat}`);
+  }
+
+  const expectedBytes = width * height * bpp;
+  if (
+    !Number.isSafeInteger(expectedBytes) ||
+    expectedBytes <= 0 ||
+    expectedBytes > VAT_MAX_DECOMPRESSED_BYTES
+  ) {
+    throw new RangeError(
+      `VAT KTX2 texture byte size (${expectedBytes}) exceeds cap of ${VAT_MAX_DECOMPRESSED_BYTES} bytes`,
+    );
+  }
+
   let levelData = level0.levelData;
   if (ktx.supercompressionScheme === KHR_SUPERCOMPRESSION_ZSTD) {
+    if (
+      !Number.isInteger(level0.uncompressedByteLength) ||
+      level0.uncompressedByteLength <= 0 ||
+      level0.uncompressedByteLength > VAT_MAX_DECOMPRESSED_BYTES
+    ) {
+      throw new RangeError(
+        `VAT KTX2 Zstd uncompressedByteLength (${String(level0.uncompressedByteLength)}) exceeds cap of ${VAT_MAX_DECOMPRESSED_BYTES} bytes`,
+      );
+    }
     const decoder = await getZstdDecoder();
     levelData = decoder.decode(levelData, level0.uncompressedByteLength);
   } else if (ktx.supercompressionScheme !== KHR_SUPERCOMPRESSION_NONE) {
@@ -514,35 +600,36 @@ export async function loadVatKtx2DataTexture(
     );
   }
 
-  const width = Math.max(1, ktx.pixelWidth);
-  const height = Math.max(1, ktx.pixelHeight);
+  if (levelData.byteLength !== expectedBytes) {
+    throw new RangeError(
+      `VAT KTX2 level-0 byte length mismatch: expected ${expectedBytes} (${width}x${height}x${bpp}), got ${levelData.byteLength}`,
+    );
+  }
 
   let data: Float32Array | Uint16Array | Uint8Array;
-  let format: THREE.PixelFormat;
-  let type: THREE.TextureDataType;
-
   if (ktx.vkFormat === VK_FORMAT_R32G32B32A32_SFLOAT) {
-    format = THREE.RGBAFormat;
-    type = THREE.FloatType;
+    if (levelData.byteLength % 4 !== 0) {
+      throw new RangeError(
+        `VAT KTX2 RGBA32F byteLength (${levelData.byteLength}) must be 4-byte aligned`,
+      );
+    }
     const copy = new Uint8Array(levelData.byteLength);
     copy.set(levelData);
+    if (copy.byteOffset % 4 !== 0 || copy.buffer.byteLength % 4 !== 0) {
+      throw new RangeError('VAT KTX2 RGBA32F buffer must be 4-byte aligned');
+    }
     data = new Float32Array(copy.buffer);
   } else if (ktx.vkFormat === VK_FORMAT_R16G16B16A16_SFLOAT) {
-    format = THREE.RGBAFormat;
-    type = THREE.HalfFloatType;
+    if (levelData.byteLength % 2 !== 0) {
+      throw new RangeError(
+        `VAT KTX2 RGBA16F byteLength (${levelData.byteLength}) must be 2-byte aligned`,
+      );
+    }
     const copy = new Uint8Array(levelData.byteLength);
     copy.set(levelData);
     data = new Uint16Array(copy.buffer);
-  } else if (ktx.vkFormat === VK_FORMAT_R8G8_UNORM) {
-    format = THREE.RGFormat;
-    type = THREE.UnsignedByteType;
-    data = new Uint8Array(levelData);
-  } else if (ktx.vkFormat === VK_FORMAT_R8G8B8A8_UNORM) {
-    format = THREE.RGBAFormat;
-    type = THREE.UnsignedByteType;
-    data = new Uint8Array(levelData);
   } else {
-    throw new Error(`Unsupported VAT KTX2 vkFormat ${ktx.vkFormat}`);
+    data = new Uint8Array(levelData);
   }
 
   const tex = new THREE.DataTexture(data, width, height, format, type);

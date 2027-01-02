@@ -1,4 +1,4 @@
-# {{PROJECT_NAME}} — Gerry Engine v0.6.2 Agent Guide
+# {{PROJECT_NAME}} — Gerry Engine v0.6.6 Agent Guide
 
 Mode: `{{MODE}}` (`dim: {{SIM_DIM}}`). Keep `@gerry-engine/*` and `gerry.lock.json` synced via `{{PM_EXEC}} gerry upgrade`.
 

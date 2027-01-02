@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/mcp",
-  "version": "0.6.2",
+  "version": "0.6.6",
   "description": "Gerry Engine MCP Server, Visual/Audio Proof Harness, Headless Sim Pool, and Documentary RSI Engine.",
   "license": "MIT",
   "repository": {

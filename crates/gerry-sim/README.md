@@ -1,8 +1,8 @@
 # `gerry-sim`
 
-Data-oriented 3D & 2D AoSoA simulation, tiered Rapier (`0.36.1`) & Parry (`0.31.1`) physics, flow-field navigation, scalable AI, SIMD128 / presentation-only relaxed-SIMD frustum culling, and 5-ray BVH acoustic occlusion for **Gerry Engine** (`v0.6.2`).
+Data-oriented 3D & 2D AoSoA simulation, tiered Rapier (`0.36.1`) & Parry (`0.31.1`) physics, flow-field navigation, scalable AI, `gerry-polish` SSE LOD / residency / governor integration, SIMD128 / presentation-only relaxed-SIMD frustum culling, and 5-ray BVH acoustic occlusion for **Gerry Engine** (`v0.6.6`, ABI `0x0004_0000`).
 
-Built as a zero-glue Wasm `cdylib` (fixed `32.0 MiB` / `512`-page non-shared linear memory, `0` JS imports, `0` steady-state heap allocations) and embeddable Rust `rlib` (`#[cfg(not(target_arch = "wasm32"))]` host lock protected).
+Built as a zero-glue Wasm `cdylib` (fixed `32.0 MiB` / `512`-page non-shared linear memory, `0` JS imports, `0` steady-state heap allocations, `GERRY_ABI_LAYOUT_HASH` handshake in `sim_init_configured()`, `sim_build_caps()`, and `SimDiagnostics`) and embeddable Rust `rlib` (`#[cfg(not(target_arch = "wasm32"))]` host lock protected).
 
 ## Features
 
@@ -16,8 +16,8 @@ Built as a zero-glue Wasm `cdylib` (fixed `32.0 MiB` / `512`-page non-shared lin
 
 - `aosoa` / `arena` / `hibitset`: `50,000`-entity 2-stream `Chunk4` AoSoA storage, 3-level `HiBitSet64`, and `256 KiB` `FrameBumpArena`.
 - `physics` / `static_scene` / `hierarchy`: `10,000` Rapier bodies, `PhysicsQueryBuffer`, `KinematicCharacterController`, `ImpulseJointSet`, `.gcol` static BVH, and `TransformHierarchy`.
-- `nav` / `ai`: On-demand zero-alloc `NavWorld` (`1.678 MiB`) with Octile Dijkstra + `16×16` tiled LRU cache and `AiWorld` (`2.60 MiB`) with `64` factions, BVH perception, FSM/BT/Utility brains, `64×64` influence maps, A\*/Theta\*, and Context Steering + ORCA-lite.
-- `acoustics` / `anim`: Leaf-ID-filtered 5-ray `parry::Bvh` acoustic obstruction/occlusion and `AnimWorld` VAT clip blending.
+- `nav` / `ai`: On-demand zero-alloc `NavWorld` (`1.678 MiB`) with Octile Dijkstra + `16×16` tiled LRU cache and `AiWorld` (`2.47 MiB` / `2,593,856 B`, capped at `2,595,000 B`) with `64` factions, BVH perception, FSM/BT/Utility brains, `64×64` influence maps, A\*/Theta\*, and Context Steering + ORCA-lite.
+- `acoustics` / `anim` / `polish`: Leaf-ID-filtered 5-ray `parry::Bvh` acoustic obstruction/occlusion, `AnimWorld` VAT clip blending + `FEATURE_RENDER_ENTITY_META` (`11`), and `gerry-polish` (`FEATURE_POLISH = 12` / `FEATURE_POLISH_CMD_RING = 15`, `polish_*` Wasm exports).
 
 ## License
 

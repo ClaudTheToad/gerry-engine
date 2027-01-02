@@ -2,14 +2,34 @@ import {
   AUDIO_COMMAND_PACKET_BYTES,
   AUDIO_COMMAND_PACKET_U32_WORDS,
   AUDIO_PACKET_BYTE_OFFSETS,
+  AUDIO_PITCH_Q4_12_ONE,
+  AUDIO_VOICE_EXT_FLAG_CONE,
+  AUDIO_VOICE_EXT_FLAG_DOPPLER,
+  AUDIO_VOICE_EXT_FLAG_LISTENER_VEL,
+  AUDIO_VOICE_EXT_FLAG_REVERB_PRESET,
+  AUDIO_VOICE_EXT_FLAG_START_OFFSET,
   AudioBusId,
   AudioOpcode,
   AudioParamId,
+  AudioReverbPreset,
   AudioSampleFormat,
   packAudioBusAndFlags,
+  packAudioGainQ2_14,
+  packAudioPitchQ4_12,
+  unpackAudioGainQ2_14,
+  unpackAudioPitchQ4_12,
 } from './abi.generated';
 
-export { AudioBusId, AudioParamId, AudioSampleFormat };
+export {
+  AudioBusId,
+  AudioParamId,
+  AudioReverbPreset,
+  AudioSampleFormat,
+  packAudioGainQ2_14,
+  packAudioPitchQ4_12,
+  unpackAudioGainQ2_14,
+  unpackAudioPitchQ4_12,
+};
 
 export const DEFAULT_USER_SLAB_START_OFFSET = 4_718_592; // 4.5 MiB fallback before DSP_READY (safe up to 192 kHz)
 export const DEFAULT_SLAB_CAPACITY_BYTES = 56 * 1024 * 1024; // 56.0 MiB static sample slab
@@ -83,16 +103,51 @@ export interface CommitAssetParams {
   streamSlot?: number;
 }
 
+export interface SetVoiceExtParams {
+  voiceId?: number;
+  startOffsetFrames?: number;
+  reverbPreset?: number;
+  velX?: number;
+  velY?: number;
+  velZ?: number;
+  isListenerVel?: boolean;
+  enableDoppler?: boolean;
+  coneDirX?: number;
+  coneDirY?: number;
+  coneDirZ?: number;
+  coneInnerCos?: number;
+  coneOuterCos?: number;
+  coneOuterGain?: number;
+}
+
 function clampUnorm16(v: number): number {
   if (!Number.isFinite(v) || v <= 0) return 0;
   if (v >= 1) return 65535;
   return Math.round(v * 65535) >>> 0;
 }
 
-function clampPitchQ8_8(ratio: number): number {
-  if (!Number.isFinite(ratio) || ratio <= 0) return 256;
+function clampUnorm8(v: number): number {
+  if (!Number.isFinite(v) || v <= 0) return 0;
+  if (v >= 1) return 255;
+  return Math.round(v * 255) & 0xff;
+}
+
+function clampSnorm16(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  const clamped = v < -1 ? -1 : v > 1 ? 1 : v;
+  return Math.round(clamped * 32_767);
+}
+
+function clampCmPerSecI16(vMetersPerSec: number): number {
+  if (!Number.isFinite(vMetersPerSec)) return 0;
+  const cm = Math.round(vMetersPerSec * 100);
+  return cm < -32_767 ? -32_767 : cm > 32_767 ? 32_767 : cm;
+}
+
+function clampPitchQ4_12(ratio: number): number {
+  if (!Number.isFinite(ratio) || ratio <= 0) return AUDIO_PITCH_Q4_12_ONE;
   const clamped = ratio < 0.125 ? 0.125 : ratio > 4.0 ? 4.0 : ratio;
-  return Math.round(clamped * 256) & 0xffff;
+  return packAudioPitchQ4_12(clamped);
 }
 
 /**
@@ -167,10 +222,10 @@ export class AudioPacketScratchEncoder {
     dv.setFloat32(AUDIO_PACKET_BYTE_OFFSETS.voicePosXyz, p.posX ?? 0, true);
     dv.setFloat32(AUDIO_PACKET_BYTE_OFFSETS.voicePosXyz + 4, p.posY ?? 0, true);
     dv.setFloat32(AUDIO_PACKET_BYTE_OFFSETS.voicePosXyz + 8, p.posZ ?? 0, true);
-    dv.setUint16(AUDIO_PACKET_BYTE_OFFSETS.voiceGainUnorm16, clampUnorm16(p.gain ?? 1.0), true);
+    dv.setUint16(AUDIO_PACKET_BYTE_OFFSETS.voiceGainQ2_14, packAudioGainQ2_14(p.gain ?? 1.0), true);
     dv.setUint16(
-      AUDIO_PACKET_BYTE_OFFSETS.voicePitchQ8_8,
-      clampPitchQ8_8(p.pitchRatio ?? 1.0),
+      AUDIO_PACKET_BYTE_OFFSETS.voicePitchQ4_12,
+      clampPitchQ4_12(p.pitchRatio ?? 1.0),
       true,
     );
     dv.setUint16(
@@ -205,10 +260,10 @@ export class AudioPacketScratchEncoder {
     dv.setFloat32(AUDIO_PACKET_BYTE_OFFSETS.voicePosXyz, p.posX, true);
     dv.setFloat32(AUDIO_PACKET_BYTE_OFFSETS.voicePosXyz + 4, p.posY, true);
     dv.setFloat32(AUDIO_PACKET_BYTE_OFFSETS.voicePosXyz + 8, p.posZ, true);
-    dv.setUint16(AUDIO_PACKET_BYTE_OFFSETS.voiceGainUnorm16, clampUnorm16(p.gain), true);
+    dv.setUint16(AUDIO_PACKET_BYTE_OFFSETS.voiceGainQ2_14, packAudioGainQ2_14(p.gain), true);
     dv.setUint16(
-      AUDIO_PACKET_BYTE_OFFSETS.voicePitchQ8_8,
-      p.pitchRatio !== undefined ? clampPitchQ8_8(p.pitchRatio) : 0,
+      AUDIO_PACKET_BYTE_OFFSETS.voicePitchQ4_12,
+      p.pitchRatio !== undefined ? clampPitchQ4_12(p.pitchRatio) : 0,
       true,
     );
     dv.setUint16(
@@ -243,7 +298,7 @@ export class AudioPacketScratchEncoder {
     const dv = this.view;
     dv.setUint8(AUDIO_PACKET_BYTE_OFFSETS.opcode, AudioOpcode.SetBusGain);
     dv.setUint8(AUDIO_PACKET_BYTE_OFFSETS.busAndFlags, busId & 0x07);
-    dv.setUint16(AUDIO_PACKET_BYTE_OFFSETS.voiceGainUnorm16, clampUnorm16(gain), true);
+    dv.setUint16(AUDIO_PACKET_BYTE_OFFSETS.voiceGainQ2_14, packAudioGainQ2_14(gain), true);
     return this.u32;
   }
 
@@ -298,6 +353,71 @@ export class AudioPacketScratchEncoder {
       true,
     );
     dv.setUint32(AUDIO_PACKET_BYTE_OFFSETS.paramValueU32, u32Val, true);
+    return this.u32;
+  }
+
+  public encodeSetVoiceExt(p: SetVoiceExtParams): Uint32Array {
+    this.clear();
+    const dv = this.view;
+    let extFlags = 0;
+    if (p.startOffsetFrames !== undefined) extFlags |= AUDIO_VOICE_EXT_FLAG_START_OFFSET;
+    if (p.enableDoppler || (!p.isListenerVel && (p.velX !== undefined || p.velY !== undefined || p.velZ !== undefined))) {
+      extFlags |= AUDIO_VOICE_EXT_FLAG_DOPPLER;
+    }
+    if (p.isListenerVel) extFlags |= AUDIO_VOICE_EXT_FLAG_LISTENER_VEL;
+    if (p.reverbPreset !== undefined) extFlags |= AUDIO_VOICE_EXT_FLAG_REVERB_PRESET;
+    if (
+      p.coneDirX !== undefined ||
+      p.coneDirY !== undefined ||
+      p.coneDirZ !== undefined ||
+      p.coneInnerCos !== undefined ||
+      p.coneOuterCos !== undefined ||
+      p.coneOuterGain !== undefined
+    ) {
+      extFlags |= AUDIO_VOICE_EXT_FLAG_CONE;
+    }
+
+    dv.setUint8(AUDIO_PACKET_BYTE_OFFSETS.opcode, AudioOpcode.SetVoiceExt);
+    dv.setUint16(AUDIO_PACKET_BYTE_OFFSETS.voiceId, (p.voiceId ?? 0) & 0xffff, true);
+    dv.setUint32(
+      AUDIO_PACKET_BYTE_OFFSETS.voiceExtStartOffsetFrames,
+      (p.startOffsetFrames ?? 0) >>> 0,
+      true,
+    );
+    dv.setUint16(AUDIO_PACKET_BYTE_OFFSETS.voiceExtFlags, extFlags & 0xffff, true);
+    dv.setUint8(AUDIO_PACKET_BYTE_OFFSETS.voiceExtReverbPreset, (p.reverbPreset ?? 0) & 0xff);
+    dv.setUint8(
+      AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeOuterGainUnorm8,
+      clampUnorm8(p.coneOuterGain ?? 1.0),
+    );
+    dv.setInt16(AUDIO_PACKET_BYTE_OFFSETS.voiceExtVelCmS, clampCmPerSecI16(p.velX ?? 0), true);
+    dv.setInt16(AUDIO_PACKET_BYTE_OFFSETS.voiceExtVelCmS + 2, clampCmPerSecI16(p.velY ?? 0), true);
+    dv.setInt16(AUDIO_PACKET_BYTE_OFFSETS.voiceExtVelCmS + 4, clampCmPerSecI16(p.velZ ?? 0), true);
+    dv.setInt16(
+      AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeInnerCosSnorm16,
+      clampSnorm16(p.coneInnerCos ?? 1.0),
+      true,
+    );
+    dv.setInt16(
+      AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeDirSnorm16,
+      clampSnorm16(p.coneDirX ?? 0),
+      true,
+    );
+    dv.setInt16(
+      AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeDirSnorm16 + 2,
+      clampSnorm16(p.coneDirY ?? 0),
+      true,
+    );
+    dv.setInt16(
+      AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeDirSnorm16 + 4,
+      clampSnorm16(p.coneDirZ ?? -1),
+      true,
+    );
+    dv.setInt16(
+      AUDIO_PACKET_BYTE_OFFSETS.voiceExtConeOuterCosSnorm16,
+      clampSnorm16(p.coneOuterCos ?? -1.0),
+      true,
+    );
     return this.u32;
   }
 }

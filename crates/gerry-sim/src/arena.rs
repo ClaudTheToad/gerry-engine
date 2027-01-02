@@ -209,6 +209,99 @@ impl FrameBumpArena {
             _marker: core::marker::PhantomData,
         })
     }
+
+    /// Allocates an uninitialized bounded write cursor plus an optional disjoint zeroed `u32`
+    /// scratch slice from a single `self.buf` borrow (`split_at_mut`, Stacked-Borrows safe).
+    #[inline]
+    pub fn alloc_cursor_and_zeroed_scratch<T: Copy>(
+        &mut self,
+        cursor_cap: usize,
+        scratch_u32_len: usize,
+    ) -> Option<(ArenaCursor<'_, T>, &mut [u32])> {
+        if scratch_u32_len == 0 {
+            let cursor = self.alloc_uninit_cursor::<T>(cursor_cap)?;
+            return Some((cursor, &mut []));
+        }
+        if size_of::<T>() == 0 {
+            if cursor_cap > isize::MAX as usize {
+                return None;
+            }
+            let scratch_ptr = self.alloc_aligned_ptr::<u32>(scratch_u32_len)?;
+            // SAFETY: `scratch_ptr` owns `scratch_u32_len` 64-byte-aligned slots within `self.buf`.
+            let scratch = unsafe {
+                for i in 0..scratch_u32_len {
+                    scratch_ptr.add(i).write(0);
+                }
+                core::slice::from_raw_parts_mut(scratch_ptr, scratch_u32_len)
+            };
+            let cursor = ArenaCursor {
+                ptr: NonNull::<T>::dangling().as_ptr(),
+                len: 0,
+                cap: cursor_cap,
+                _marker: core::marker::PhantomData,
+            };
+            return Some((cursor, scratch));
+        }
+
+        let cursor_align = align_of::<T>().max(CACHE_LINE_ALIGN);
+        let cursor_bytes = cursor_cap.checked_mul(size_of::<T>())?;
+        let scratch_align = align_of::<u32>().max(CACHE_LINE_ALIGN);
+        let scratch_bytes = scratch_u32_len.checked_mul(size_of::<u32>())?;
+
+        let base_ptr = self.buf.as_mut_ptr();
+        // SAFETY: `self.offset <= FRAME_ARENA_BYTES` is maintained by all arena allocators.
+        let cur_ptr = unsafe { base_ptr.add(self.offset) };
+        let pad1 = if cursor_cap == 0 {
+            0
+        } else {
+            cur_ptr.align_offset(cursor_align)
+        };
+        if pad1 == usize::MAX {
+            return None;
+        }
+        let c_start = self.offset.checked_add(pad1)?;
+        let c_end = c_start.checked_add(cursor_bytes)?;
+        if c_end > FRAME_ARENA_BYTES {
+            return None;
+        }
+        // SAFETY: `c_end <= FRAME_ARENA_BYTES`, so `base_ptr.add(c_end)` stays within `self.buf`.
+        let s_cur_ptr = unsafe { base_ptr.add(c_end) };
+        let pad2 = s_cur_ptr.align_offset(scratch_align);
+        if pad2 == usize::MAX {
+            return None;
+        }
+        let s_start = c_end.checked_add(pad2)?;
+        let s_end = s_start.checked_add(scratch_bytes)?;
+        if s_end > FRAME_ARENA_BYTES {
+            return None;
+        }
+        self.offset = s_end;
+
+        let active = &mut self.buf[c_start..s_end];
+        let (c_bytes, rest) = active.split_at_mut(c_end - c_start);
+        let (_, s_bytes) = rest.split_at_mut(s_start - c_end);
+        let c_ptr = if cursor_cap == 0 {
+            NonNull::<T>::dangling().as_ptr()
+        } else {
+            c_bytes.as_mut_ptr() as *mut T
+        };
+        let s_ptr = s_bytes.as_mut_ptr() as *mut u32;
+        // SAFETY: `s_ptr` points to `scratch_u32_len` writable, 64-byte-aligned slots inside
+        // `s_bytes`, completely disjoint from `c_bytes`.
+        let scratch = unsafe {
+            for i in 0..scratch_u32_len {
+                s_ptr.add(i).write(0);
+            }
+            core::slice::from_raw_parts_mut(s_ptr, scratch_u32_len)
+        };
+        let cursor = ArenaCursor {
+            ptr: c_ptr,
+            len: 0,
+            cap: cursor_cap,
+            _marker: core::marker::PhantomData,
+        };
+        Some((cursor, scratch))
+    }
 }
 
 impl Default for FrameBumpArena {

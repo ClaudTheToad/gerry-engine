@@ -101,12 +101,15 @@ jobs:
             ${WASM_FILES} \
             gerry_audio_dsp.lite.wasm \
             "gerry-abi-${CRATE_VERSION}.crate" \
+            "gerry-polish-${CRATE_VERSION}.crate" \
             "gerry-audio-dsp-${CRATE_VERSION}.crate" \
             "gerry-sim-${CRATE_VERSION}.crate" \
             "gerry-engine-${CRATE_VERSION}.crate" \
             "gerry-engine-wasm-${TAG}.tar.gz" \
             "gerry-engine-sandbox-${TAG}.tar.gz" \
             "gerry-engine-template-${TAG}.tar.gz" \
+            "gerry-engine-plugin-${TAG}.tar.gz" \
+            "size-report.json" \
             "release-manifest.json"; do
             gh attestation verify "release-dist/${artifact}" \
               --repo "${GITHUB_REPOSITORY}" \
@@ -157,11 +160,12 @@ jobs:
         if: ${{ needs.verify-assets.outputs.dry_run == 'true' }}
         run: |
           cargo package --locked -p gerry-abi
+          cargo package --locked -p gerry-polish
           cargo package --locked --no-verify --exclude-lockfile -p gerry-audio-dsp
           cargo package --locked --no-verify --exclude-lockfile -p gerry-sim
           cargo package --locked --no-verify --exclude-lockfile -p gerry-engine
 
-      - name: Publish gerry-abi, then gerry-audio-dsp, gerry-sim, and gerry-engine to crates.io
+      - name: Publish gerry-abi, gerry-polish, then gerry-audio-dsp, gerry-sim, and gerry-engine to crates.io
         if: ${{ needs.verify-assets.outputs.dry_run != 'true' }}
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates_auth.outputs.token }}
@@ -192,6 +196,9 @@ jobs:
 
           publish_if_missing gerry-abi
           wait_for_crate_index gerry-abi
+
+          publish_if_missing gerry-polish
+          wait_for_crate_index gerry-polish
 
           publish_if_missing gerry-audio-dsp
           publish_if_missing gerry-sim
@@ -237,7 +244,7 @@ jobs:
           name: verified-release-dist-${{ needs.verify-assets.outputs.tag }}
           path: release-dist
 
-      - name: Sync verified release-manifest.json into CLI & create-gerry-game, build ESM dist, and verify
+      - name: Sync verified release-manifest.json into CLI, create-gerry-game & plugin, build ESM dist, and verify
         env:
           TAG: ${{ needs.verify-assets.outputs.tag }}
           VERSION: ${{ needs.verify-assets.outputs.version }}
@@ -251,6 +258,7 @@ jobs:
             --sync-cli
           node scripts/build-packages.mjs --wasm-dir release-dist --copy-notices
           node scripts/verify-packages.mjs
+          node scripts/build-plugin.mjs --check --json
 
       - name: Dry-run npm pack when workflow_dispatch dry_run=true
         if: ${{ needs.verify-assets.outputs.dry_run == 'true' }}

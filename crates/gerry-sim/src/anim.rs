@@ -106,6 +106,14 @@ pub fn push_game_event(buf: &mut GameEventBuffer, evt: GameEvent) {
     }
 }
 
+/// Optional-buffer wrapper for [`push_game_event`] avoiding temporary dummy stack buffers.
+#[inline]
+pub fn push_game_event_opt(buf: Option<&mut GameEventBuffer>, evt: GameEvent) {
+    if let Some(b) = buf {
+        push_game_event(b, evt);
+    }
+}
+
 /// Encodes `(clip_id, phase)` into a single IEEE-754 `f32` where `floor(val) == clip_id.min(255)`
 /// even when `clip_id == 255`.
 #[inline(always)]

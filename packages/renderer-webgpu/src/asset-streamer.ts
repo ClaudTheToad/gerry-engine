@@ -823,9 +823,66 @@ export function registerCspSafeGlbImagePlugin(gltfLoader: GLTFLoader): void {
 
 export type GpuCompressedBlockKind = 'bc7-astc4x4' | 'bc1-etc2' | 'rgba8' | 'rgba16f';
 
+export type ResidencyPlannerOp =
+  | 'none'
+  | 'load'
+  | 'upgrade-lod'
+  | 'downgrade-lod'
+  | 'evict'
+  | 'retire-dispose';
+
+export interface ResidencyPlannerCommand {
+  readonly assetKey: string;
+  readonly assetId?: number;
+  readonly op: ResidencyPlannerOp;
+  readonly targetTier?: number;
+  readonly estBytes?: number;
+}
+
+export interface ResidencyPlannerAdapter {
+  /** Registers or touches a resident asset under the unified planner budget. */
+  touchOrInsert(
+    key: string,
+    estBytes: number,
+    pinned: boolean,
+    kind: 'ktx2' | 'gltf',
+  ): readonly string[] | void;
+  /** Selects eviction victims in zero-allocation visitor order while `visitor(key)` returns `true`. */
+  selectEvictionVictims?(
+    neededBytes: number,
+    visitor: (victimKey: string) => boolean,
+  ): void;
+  /** Notifies the planner when an asset is evicted or removed. */
+  onEvicted?(key: string): void;
+  /** Advances the planner frame clock and optionally returns pending residency commands. */
+  advanceFrame?(frameIndex: number): readonly ResidencyPlannerCommand[] | void;
+  /** Returns whether a new GPU upload/upgrade is allowed within `maxInFlightUploads`. */
+  canStartUpload?(): boolean;
+}
+
+export interface AssetStreamerOptions {
+  readonly maxTextureVramBytes?: number;
+  readonly maxConcurrentLoads?: number;
+  readonly maxInFlightUploads?: number;
+  readonly mobile?: boolean;
+  readonly retireDelayFrames?: number;
+  readonly basisTranscoderPath?: string;
+  readonly baseUrl?: string;
+  readonly onEvict?: (record: StreamedTextureRecord) => void;
+  readonly residencyPlanner?: ResidencyPlannerAdapter | null;
+}
+
 export interface StreamedTextureRecord {
   readonly key: string;
   readonly texture: THREE.Texture;
+  readonly vramBytes: number;
+  lastUsedTick: number;
+  pinned: boolean;
+}
+
+interface StreamedGltfRecord {
+  readonly key: string;
+  readonly gltf: GLTF;
   readonly vramBytes: number;
   lastUsedTick: number;
   pinned: boolean;
@@ -840,6 +897,7 @@ export interface StreamRequestOptions {
   readonly distanceSq: number;
   readonly blockKind?: GpuCompressedBlockKind;
   readonly pinned?: boolean;
+  readonly isUpgrade?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -919,6 +977,20 @@ interface PendingTextureJob {
   readonly reject: (err: unknown) => void;
 }
 
+interface PendingUpgradeJob<T = unknown> {
+  readonly key: string;
+  readonly run: () => Promise<T>;
+  readonly resolve: (value: T) => void;
+  readonly reject: (err: unknown) => void;
+}
+
+interface PendingRetirementEntry {
+  readonly kind: 'texture' | 'gltf';
+  readonly resource: THREE.Texture | GLTF;
+  readonly ownedTextures?: readonly THREE.Texture[];
+  readonly retireFrame: number;
+}
+
 interface InFlightStreamEntry {
   readonly key: string;
   readonly promise: Promise<THREE.Texture>;
@@ -933,11 +1005,82 @@ function resolveDefaultTranscoderPath(_baseUrl?: string, explicitPath?: string):
   return explicitPath ? explicitPath : '';
 }
 
-function disposeGltfSceneResources(gltf: GLTF): void {
-  const disposedTextures = new Set<THREE.Texture>();
+function estimateSingleTextureBytes(tex: THREE.Texture): number {
+  const img = tex.image as { width?: number; height?: number } | undefined;
+  const w = typeof img?.width === 'number' && img.width > 0 ? img.width : 0;
+  const h = typeof img?.height === 'number' && img.height > 0 ? img.height : 0;
+  if (w === 0 || h === 0) return 0;
+  const kind = inferCompressedBlockKind(tex, 'rgba8');
+  const hasMips =
+    (Array.isArray((tex as THREE.CompressedTexture).mipmaps) &&
+      (tex as THREE.CompressedTexture).mipmaps.length > 1) ||
+    tex.generateMipmaps;
+  return estimateTextureVramBytes(w, h, kind, hasMips);
+}
+
+function estimateGltfGpuBytes(gltf: GLTF): number {
+  let total = 0;
+  const seenArrays = new Set<object>();
+  const seenTextures = new Set<THREE.Texture>();
+  let hasResource = false;
+
   gltf.scene?.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
-    mesh.geometry?.dispose?.();
+    if (mesh.geometry) {
+      hasResource = true;
+      for (const attr of Object.values(mesh.geometry.attributes)) {
+        if (attr && attr.array && !seenArrays.has(attr.array)) {
+          seenArrays.add(attr.array);
+          total += attr.array.byteLength;
+        }
+      }
+      const idx = mesh.geometry.index;
+      if (idx && idx.array && !seenArrays.has(idx.array)) {
+        seenArrays.add(idx.array);
+        total += idx.array.byteLength;
+      }
+    }
+    const mats = Array.isArray(mesh.material)
+      ? mesh.material
+      : mesh.material
+        ? [mesh.material]
+        : [];
+    for (const m of mats) {
+      if (!m) continue;
+      hasResource = true;
+      const rec = m as unknown as Record<string, unknown>;
+      for (const slot of MATERIAL_TEXTURE_SLOTS) {
+        const tex = rec[slot];
+        if (tex && (tex as THREE.Texture).isTexture) {
+          const t = tex as THREE.Texture;
+          if (!seenTextures.has(t)) {
+            seenTextures.add(t);
+            total += Math.max(256, estimateSingleTextureBytes(t));
+          }
+        }
+      }
+    }
+  });
+
+  if (!hasResource) return 0;
+  return Math.max(256, total);
+}
+
+function disposeGltfSceneResources(
+  gltf: GLTF,
+  disposedResources?: WeakSet<object>,
+  protectedTextures?: ReadonlySet<THREE.Texture>,
+  fallbackTexture?: THREE.Texture | null,
+): void {
+  const seenTextures = new Set<THREE.Texture>();
+  gltf.scene?.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (mesh.geometry && typeof mesh.geometry.dispose === 'function') {
+      if (!disposedResources || !disposedResources.has(mesh.geometry)) {
+        disposedResources?.add(mesh.geometry);
+        mesh.geometry.dispose();
+      }
+    }
     const mats = Array.isArray(mesh.material)
       ? mesh.material
       : mesh.material
@@ -950,13 +1093,22 @@ function disposeGltfSceneResources(gltf: GLTF): void {
         const tex = rec[slot];
         if (tex && typeof (tex as THREE.Texture).dispose === 'function') {
           const t = tex as THREE.Texture;
-          if (!disposedTextures.has(t)) {
-            disposedTextures.add(t);
+          if (
+            t !== fallbackTexture &&
+            !seenTextures.has(t) &&
+            !protectedTextures?.has(t) &&
+            (!disposedResources || !disposedResources.has(t))
+          ) {
+            seenTextures.add(t);
+            disposedResources?.add(t);
             t.dispose();
           }
         }
       }
-      m.dispose?.();
+      if (typeof m.dispose === 'function' && (!disposedResources || !disposedResources.has(m))) {
+        disposedResources?.add(m);
+        m.dispose();
+      }
     }
   });
 }
@@ -1004,8 +1156,11 @@ export function rebindEvictedTextureInObject(
 export class AssetStreamer {
   private readonly maxVramBytes: number;
   private readonly maxConcurrentLoads: number;
+  private readonly maxInFlightUploads: number;
+  private readonly retireDelayFrames: number;
   private readonly defaultTranscoderPath: string;
   private readonly onEvict?: (record: StreamedTextureRecord) => void;
+  private residencyPlanner: ResidencyPlannerAdapter | null = null;
   private readonly evictionListeners = new Set<(record: StreamedTextureRecord) => void>();
   private readonly trackedBindings = new Map<
     THREE.Texture,
@@ -1014,15 +1169,22 @@ export class AssetStreamer {
   private baseEngineVramBytes = 0;
   private residentVramBytes = 0;
   private accessTick = 0;
+  private currentFrameIndex = 0;
   private disposed = false;
 
   private readonly cache = new Map<string, StreamedTextureRecord>();
   private readonly inFlight = new Map<string, InFlightStreamEntry>();
-  private readonly gltfCache = new Map<string, GLTF>();
+  private readonly gltfCache = new Map<string, StreamedGltfRecord>();
   private readonly gltfInFlight = new Map<string, Promise<GLTF>>();
   private readonly activeControllers = new Set<AbortController>();
   private readonly queue: PendingTextureJob[] = [];
+  private queueDirty = false;
+  private readonly upgradeQueue: PendingUpgradeJob[] = [];
+  private readonly pendingRetirements: PendingRetirementEntry[] = [];
+  private readonly pendingRetireSet = new WeakSet<object>();
+  private readonly disposedResources = new WeakSet<object>();
   private activeLoads = 0;
+  private activeUploads = 0;
 
   private boundRenderer: WebGPURenderer | null = null;
   private initLoadersPromise: Promise<void> | null = null;
@@ -1030,22 +1192,46 @@ export class AssetStreamer {
   private gltfLoader: GLTFLoader | null = null;
   private readonly fallbackMipTail: THREE.DataTexture;
 
-  constructor(options?: {
-    maxTextureVramBytes?: number;
-    maxConcurrentLoads?: number;
-    basisTranscoderPath?: string;
-    baseUrl?: string;
-    onEvict?: (record: StreamedTextureRecord) => void;
-  }) {
+  constructor(options?: AssetStreamerOptions) {
     // Default 512 MiB VRAM cap (Desktop: 768 MiB, Mobile: 256 MiB)
     this.maxVramBytes = options?.maxTextureVramBytes ?? 512 * 1024 * 1024;
     this.maxConcurrentLoads = Math.max(1, options?.maxConcurrentLoads ?? 4);
+    const uploadCap = options?.mobile ? 1 : 2;
+    this.maxInFlightUploads = Math.max(
+      1,
+      Math.min(uploadCap, Math.floor(options?.maxInFlightUploads ?? uploadCap)),
+    );
+    this.retireDelayFrames = Math.max(
+      1,
+      Math.floor(options?.retireDelayFrames ?? 3),
+    );
     this.defaultTranscoderPath = resolveDefaultTranscoderPath(
       options?.baseUrl,
       options?.basisTranscoderPath,
     );
     this.onEvict = options?.onEvict;
+    this.residencyPlanner = options?.residencyPlanner ?? null;
     this.fallbackMipTail = createFallbackMipTailTexture();
+  }
+
+  public get inFlightUploads(): number {
+    return this.activeUploads;
+  }
+
+  public get maxInFlightUploadLimit(): number {
+    return this.maxInFlightUploads;
+  }
+
+  public get pendingRetirementCount(): number {
+    return this.pendingRetirements.length;
+  }
+
+  public setResidencyPlanner(adapter: ResidencyPlannerAdapter | null): void {
+    this.residencyPlanner = adapter;
+  }
+
+  public getResidencyPlanner(): ResidencyPlannerAdapter | null {
+    return this.residencyPlanner;
   }
 
   public get vramUsedBytes(): number {
@@ -1160,11 +1346,13 @@ export class AssetStreamer {
   ): StreamedTextureRecord {
     const existing = this.cache.get(key);
     if (existing) {
-      existing.lastUsedTick = ++this.accessTick;
+      this.touchCacheRecordMru(key, existing);
       existing.pinned = existing.pinned || pinned;
-      if (texture !== existing.texture) {
+      if (texture !== existing.texture && !this.disposedResources.has(texture)) {
+        this.disposedResources.add(texture);
         texture.dispose();
       }
+      this.residencyPlanner?.touchOrInsert(key, existing.vramBytes, existing.pinned, 'ktx2');
       return existing;
     }
 
@@ -1179,7 +1367,203 @@ export class AssetStreamer {
     };
     this.cache.set(key, record);
     this.residentVramBytes += vramBytes;
+    const plannerEvicts = this.residencyPlanner?.touchOrInsert(key, vramBytes, pinned, 'ktx2');
+    if (Array.isArray(plannerEvicts)) {
+      for (let i = 0; i < plannerEvicts.length; i++) {
+        this.evictByKey(plannerEvicts[i]!);
+      }
+    }
     return record;
+  }
+
+  private touchCacheRecordMru(key: string, rec: StreamedTextureRecord): void {
+    rec.lastUsedTick = ++this.accessTick;
+    // O(1) Map move-to-back keeps `this.cache` in strict ascending LRU order with 0 sorts/allocs
+    this.cache.delete(key);
+    this.cache.set(key, rec);
+  }
+
+  private touchGltfRecordMru(key: string, rec: StreamedGltfRecord): void {
+    rec.lastUsedTick = ++this.accessTick;
+    this.gltfCache.delete(key);
+    this.gltfCache.set(key, rec);
+  }
+
+  private rebindTextureSlotsToFallback(tex: THREE.Texture): void {
+    const boundSlots = this.trackedBindings.get(tex);
+    if (!boundSlots) return;
+    for (const binding of boundSlots) {
+      const matRec = binding.material as Record<string, unknown>;
+      if (matRec[binding.slot] === tex) {
+        matRec[binding.slot] = this.fallbackMipTail;
+        if ('needsUpdate' in matRec) {
+          matRec.needsUpdate = true;
+        }
+      }
+    }
+    this.trackedBindings.delete(tex);
+  }
+
+  private scheduleDeferredRetirement(
+    kind: 'texture' | 'gltf',
+    resource: THREE.Texture | GLTF,
+    ownedTextures?: readonly THREE.Texture[],
+  ): void {
+    if (
+      this.pendingRetireSet.has(resource as object) ||
+      this.disposedResources.has(resource as object)
+    ) {
+      return;
+    }
+    this.pendingRetireSet.add(resource as object);
+    this.pendingRetirements.push({
+      kind,
+      resource,
+      ownedTextures,
+      retireFrame: this.currentFrameIndex + this.retireDelayFrames,
+    });
+  }
+
+  private retireEntryNow(entry: PendingRetirementEntry): void {
+    if (entry.kind === 'texture') {
+      const tex = entry.resource as THREE.Texture;
+      if (tex !== this.fallbackMipTail && !this.disposedResources.has(tex)) {
+        this.disposedResources.add(tex);
+        tex.dispose();
+      }
+      return;
+    }
+    const gltf = entry.resource as GLTF;
+    let protectedTextures: Set<THREE.Texture> | undefined;
+    if (this.cache.size > 0) {
+      protectedTextures = new Set<THREE.Texture>();
+      for (const rec of this.cache.values()) {
+        protectedTextures.add(rec.texture);
+      }
+    }
+    if (entry.ownedTextures) {
+      for (let i = 0; i < entry.ownedTextures.length; i++) {
+        const tex = entry.ownedTextures[i]!;
+        if (
+          tex !== this.fallbackMipTail &&
+          !protectedTextures?.has(tex) &&
+          !this.disposedResources.has(tex)
+        ) {
+          this.disposedResources.add(tex);
+          tex.dispose();
+        }
+      }
+    }
+    disposeGltfSceneResources(
+      gltf,
+      this.disposedResources,
+      protectedTextures,
+      this.fallbackMipTail,
+    );
+  }
+
+  /**
+   * Advances frame clock and disposes GPU resources whose 3-frame deferred retirement window
+   * (`retireFrame <= frameIndex`) has elapsed (`0` double-dispose, `0` use-after-free).
+   */
+  private isTextureInCache(tex: THREE.Texture): boolean {
+    if (this.cache.size === 0) return false;
+    for (const rec of this.cache.values()) {
+      if (rec.texture === tex) return true;
+    }
+    return false;
+  }
+
+  public advanceFrame(frameIndex: number): number {
+    const safeFrame = Math.max(0, Math.floor(frameIndex));
+    this.currentFrameIndex = safeFrame;
+    this.residencyPlanner?.advanceFrame?.(safeFrame);
+
+    let retiredCount = 0;
+    if (this.pendingRetirements.length > 0) {
+      let writeIdx = 0;
+      for (let i = 0; i < this.pendingRetirements.length; i++) {
+        const entry = this.pendingRetirements[i]!;
+        if (entry.retireFrame <= safeFrame) {
+          this.pendingRetireSet.delete(entry.resource as object);
+          this.retireEntryNow(entry);
+          retiredCount += 1;
+        } else {
+          this.pendingRetirements[writeIdx++] = entry;
+        }
+      }
+      this.pendingRetirements.length = writeIdx;
+    }
+
+    if (
+      (this.queue.length > 0 || this.upgradeQueue.length > 0) &&
+      !this.disposed
+    ) {
+      this.pumpQueue();
+    }
+
+    return retiredCount;
+  }
+
+  private evictTextureRecord(victim: StreamedTextureRecord): void {
+    this.cache.delete(victim.key);
+    this.residentVramBytes = Math.max(0, this.residentVramBytes - victim.vramBytes);
+    this.rebindTextureSlotsToFallback(victim.texture);
+    this.onEvict?.(victim);
+    for (const listener of this.evictionListeners) {
+      listener(victim);
+    }
+    this.residencyPlanner?.onEvicted?.(victim.key);
+    this.scheduleDeferredRetirement('texture', victim.texture);
+  }
+
+  private evictGltfRecord(victim: StreamedGltfRecord): void {
+    this.gltfCache.delete(victim.key);
+    this.residentVramBytes = Math.max(0, this.residentVramBytes - victim.vramBytes);
+    const ownedTextures: THREE.Texture[] = [];
+    const seen = new Set<THREE.Texture>();
+    victim.gltf.scene?.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      const mats = Array.isArray(mesh.material)
+        ? mesh.material
+        : mesh.material
+          ? [mesh.material]
+          : [];
+      for (const m of mats) {
+        if (!m) continue;
+        const rec = m as unknown as Record<string, unknown>;
+        for (const slot of MATERIAL_TEXTURE_SLOTS) {
+          const tex = rec[slot];
+          if (tex && (tex as THREE.Texture).isTexture) {
+            const t = tex as THREE.Texture;
+            if (t !== this.fallbackMipTail && !this.isTextureInCache(t)) {
+              if (!seen.has(t)) {
+                seen.add(t);
+                ownedTextures.push(t);
+              }
+              this.rebindTextureSlotsToFallback(t);
+            }
+          }
+        }
+      }
+    });
+    this.residencyPlanner?.onEvicted?.(victim.key);
+    this.scheduleDeferredRetirement('gltf', victim.gltf, ownedTextures);
+  }
+
+  /** Evicts a cached texture or GLTF by key if unpinned, returning `true` if evicted. */
+  public evictByKey(key: string): boolean {
+    const texRec = this.cache.get(key);
+    if (texRec && !texRec.pinned) {
+      this.evictTextureRecord(texRec);
+      return true;
+    }
+    const gltfRec = this.gltfCache.get(key);
+    if (gltfRec && !gltfRec.pinned) {
+      this.evictGltfRecord(gltfRec);
+      return true;
+    }
+    return false;
   }
 
   /** Registers an additional eviction listener (returns unsubscribe callback). */
@@ -1235,49 +1619,61 @@ export class AssetStreamer {
   public touchOrFallback(key: string): THREE.Texture {
     const rec = this.cache.get(key);
     if (!rec) return this.fallbackMipTail;
-    rec.lastUsedTick = ++this.accessTick;
+    this.touchCacheRecordMru(key, rec);
+    this.residencyPlanner?.touchOrInsert(key, rec.vramBytes, rec.pinned, 'ktx2');
     return rec.texture;
   }
 
-  /** Evicts unpinned textures in strict ascending `lastUsedTick` (LRU) order until `incomingBytes` fits. */
+  private findOldestUnpinnedTexture(): StreamedTextureRecord | null {
+    for (const rec of this.cache.values()) {
+      if (!rec.pinned) return rec;
+    }
+    return null;
+  }
+
+  private findOldestUnpinnedGltf(): StreamedGltfRecord | null {
+    for (const rec of this.gltfCache.values()) {
+      if (!rec.pinned) return rec;
+    }
+    return null;
+  }
+
+  /**
+   * Evicts unpinned textures and cached GLTFs under the unified `maxVramBytes` budget in
+   * zero-allocation LRU order (or delegates victim selection to `residencyPlanner`),
+   * immediately rebinding evicted texture slots to `fallbackMipTail` and deferring GPU
+   * `.dispose()` by 3 frames.
+   */
   public evictToFit(incomingBytes: number): number {
     if (this.vramUsedBytes + incomingBytes <= this.maxVramBytes) {
       return 0;
     }
 
-    const candidates: StreamedTextureRecord[] = [];
-    for (const rec of this.cache.values()) {
-      if (!rec.pinned) {
-        candidates.push(rec);
+    let evictedCount = 0;
+
+    if (this.residencyPlanner?.selectEvictionVictims) {
+      this.residencyPlanner.selectEvictionVictims(incomingBytes, (victimKey) => {
+        if (this.evictByKey(victimKey)) {
+          evictedCount += 1;
+        }
+        return this.vramUsedBytes + incomingBytes > this.maxVramBytes;
+      });
+      if (this.vramUsedBytes + incomingBytes <= this.maxVramBytes) {
+        return evictedCount;
       }
     }
-    candidates.sort((a, b) => a.lastUsedTick - b.lastUsedTick);
 
-    let evictedCount = 0;
-    for (const victim of candidates) {
-      if (this.vramUsedBytes + incomingBytes <= this.maxVramBytes) {
+    while (this.vramUsedBytes + incomingBytes > this.maxVramBytes) {
+      const texVictim = this.findOldestUnpinnedTexture();
+      const gltfVictim = this.findOldestUnpinnedGltf();
+      if (!texVictim && !gltfVictim) {
         break;
       }
-      this.cache.delete(victim.key);
-      this.residentVramBytes = Math.max(0, this.residentVramBytes - victim.vramBytes);
-      const boundSlots = this.trackedBindings.get(victim.texture);
-      if (boundSlots) {
-        for (const binding of boundSlots) {
-          const matRec = binding.material as Record<string, unknown>;
-          if (matRec[binding.slot] === victim.texture) {
-            matRec[binding.slot] = this.fallbackMipTail;
-            if ('needsUpdate' in matRec) {
-              matRec.needsUpdate = true;
-            }
-          }
-        }
-        this.trackedBindings.delete(victim.texture);
+      if (texVictim && (!gltfVictim || texVictim.lastUsedTick <= gltfVictim.lastUsedTick)) {
+        this.evictTextureRecord(texVictim);
+      } else if (gltfVictim) {
+        this.evictGltfRecord(gltfVictim);
       }
-      this.onEvict?.(victim);
-      for (const listener of this.evictionListeners) {
-        listener(victim);
-      }
-      victim.texture.dispose();
       evictedCount += 1;
     }
     return evictedCount;
@@ -1294,7 +1690,13 @@ export class AssetStreamer {
 
     const existing = this.cache.get(options.key);
     if (existing) {
-      existing.lastUsedTick = ++this.accessTick;
+      this.touchCacheRecordMru(options.key, existing);
+      this.residencyPlanner?.touchOrInsert(
+        options.key,
+        existing.vramBytes,
+        existing.pinned,
+        'ktx2',
+      );
       return Promise.resolve(existing.texture);
     }
 
@@ -1324,8 +1726,7 @@ export class AssetStreamer {
         resolve,
         reject,
       });
-      // Descending priority sort so highest solid-angle pops from end in O(1)
-      this.queue.sort((a, b) => a.priority - b.priority);
+      this.queueDirty = true;
       this.pumpQueue();
     });
 
@@ -1405,18 +1806,73 @@ export class AssetStreamer {
     });
   }
 
+  /**
+   * Queues a bounded mip/LOD upgrade task respecting `maxInFlightUploads` (`<= 2` desktop /
+   * `<= 1` mobile) to avoid 2× mip-chain VRAM OOM spikes.
+   */
+  public enqueueUpgrade<T>(key: string, run: () => Promise<T>): Promise<T> {
+    if (this.disposed) {
+      return Promise.reject(new DOMException('AssetStreamer disposed', 'AbortError'));
+    }
+    return new Promise<T>((resolve, reject) => {
+      this.upgradeQueue.push({
+        key,
+        run,
+        resolve: resolve as (v: unknown) => void,
+        reject,
+      });
+      this.pumpQueue();
+    });
+  }
+
   private pumpQueue(): void {
-    while (this.activeLoads < this.maxConcurrentLoads && this.queue.length > 0) {
+    while (
+      this.activeLoads < this.maxConcurrentLoads &&
+      this.activeUploads < this.maxInFlightUploads &&
+      (this.residencyPlanner?.canStartUpload?.() ?? true) &&
+      this.queue.length > 0
+    ) {
+      if (this.queueDirty) {
+        if (this.queue.length > 1) {
+          this.queue.sort((a, b) => a.priority - b.priority);
+        }
+        this.queueDirty = false;
+      }
       const job = this.queue.pop()!;
       if (this.disposed || job.abortController.signal.aborted) {
         job.reject(new DOMException('Stream aborted in queue', 'AbortError'));
         continue;
       }
       this.activeLoads += 1;
+      this.activeUploads += 1;
       void this.executeKtx2Job(job).finally(() => {
         this.activeLoads -= 1;
+        this.activeUploads -= 1;
         this.pumpQueue();
       });
+    }
+
+    while (
+      this.activeUploads < this.maxInFlightUploads &&
+      (this.residencyPlanner?.canStartUpload?.() ?? true) &&
+      this.upgradeQueue.length > 0
+    ) {
+      const upg = this.upgradeQueue.shift()!;
+      if (this.disposed) {
+        upg.reject(new DOMException('AssetStreamer disposed', 'AbortError'));
+        continue;
+      }
+      this.activeUploads += 1;
+      void upg
+        .run()
+        .then(
+          (res) => upg.resolve(res),
+          (err) => upg.reject(err),
+        )
+        .finally(() => {
+          this.activeUploads -= 1;
+          this.pumpQueue();
+        });
     }
   }
 
@@ -1475,7 +1931,8 @@ export class AssetStreamer {
     }
     const existing = this.cache.get(key);
     if (existing) {
-      existing.lastUsedTick = ++this.accessTick;
+      this.touchCacheRecordMru(key, existing);
+      this.residencyPlanner?.touchOrInsert(key, existing.vramBytes, existing.pinned, 'ktx2');
       return existing.texture;
     }
     if (!this.ktx2Loader) {
@@ -1539,8 +1996,38 @@ export class AssetStreamer {
     return `bin:${path}:${len}:${h1.toString(16)}_${h2.toString(16)}`;
   }
 
+  private storeGltfInCache(key: string, gltf: GLTF, pinned = false): void {
+    const existing = this.gltfCache.get(key);
+    if (existing) {
+      this.touchGltfRecordMru(key, existing);
+      existing.pinned = existing.pinned || pinned;
+      this.residencyPlanner?.touchOrInsert(key, existing.vramBytes, existing.pinned, 'gltf');
+      return;
+    }
+    const vramBytes = estimateGltfGpuBytes(gltf);
+    this.evictToFit(vramBytes);
+    const rec: StreamedGltfRecord = {
+      key,
+      gltf,
+      vramBytes,
+      lastUsedTick: ++this.accessTick,
+      pinned,
+    };
+    this.gltfCache.set(key, rec);
+    this.residentVramBytes += vramBytes;
+    const plannerEvicts = this.residencyPlanner?.touchOrInsert(key, vramBytes, pinned, 'gltf');
+    if (Array.isArray(plannerEvicts)) {
+      for (let i = 0; i < plannerEvicts.length; i++) {
+        this.evictByKey(plannerEvicts[i]!);
+      }
+    }
+  }
+
   /** Loads an `EXT_meshopt_compression` + KTX2 `.glb` / `.gltf` asset via `GLTFLoader`. */
-  public async loadGltf(url: string, options?: { readonly cache?: boolean }): Promise<GLTF> {
+  public async loadGltf(
+    url: string,
+    options?: { readonly cache?: boolean; readonly pinned?: boolean },
+  ): Promise<GLTF> {
     if (this.disposed) {
       throw new DOMException('AssetStreamer disposed', 'AbortError');
     }
@@ -1548,7 +2035,11 @@ export class AssetStreamer {
     const cacheKey = `url:${url}`;
     if (useCache) {
       const cached = this.gltfCache.get(cacheKey);
-      if (cached) return cached;
+      if (cached) {
+        this.touchGltfRecordMru(cacheKey, cached);
+        this.residencyPlanner?.touchOrInsert(cacheKey, cached.vramBytes, cached.pinned, 'gltf');
+        return cached.gltf;
+      }
       const pending = this.gltfInFlight.get(cacheKey);
       if (pending) return pending;
     }
@@ -1562,11 +2053,11 @@ export class AssetStreamer {
       }
       const gltf = await this.gltfLoader!.loadAsync(url);
       if (this.disposed) {
-        disposeGltfSceneResources(gltf);
+        disposeGltfSceneResources(gltf, this.disposedResources);
         throw new DOMException('AssetStreamer disposed while loading glTF', 'AbortError');
       }
       if (useCache) {
-        this.gltfCache.set(cacheKey, gltf);
+        this.storeGltfInCache(cacheKey, gltf, options?.pinned ?? false);
       }
       return gltf;
     };
@@ -1585,7 +2076,7 @@ export class AssetStreamer {
   public async parseGltf(
     data: ArrayBuffer | string,
     path = '',
-    options?: { readonly cache?: boolean },
+    options?: { readonly cache?: boolean; readonly pinned?: boolean },
   ): Promise<GLTF> {
     if (this.disposed) {
       throw new DOMException('AssetStreamer disposed', 'AbortError');
@@ -1594,7 +2085,11 @@ export class AssetStreamer {
     const cacheKey = useCache ? this.computeParseGltfCacheKey(data, path) : '';
     if (useCache) {
       const cached = this.gltfCache.get(cacheKey);
-      if (cached) return cached;
+      if (cached) {
+        this.touchGltfRecordMru(cacheKey, cached);
+        this.residencyPlanner?.touchOrInsert(cacheKey, cached.vramBytes, cached.pinned, 'gltf');
+        return cached.gltf;
+      }
       const pending = this.gltfInFlight.get(cacheKey);
       if (pending) return pending;
     }
@@ -1608,11 +2103,11 @@ export class AssetStreamer {
       }
       const gltf = await this.gltfLoader!.parseAsync(data, path);
       if (this.disposed) {
-        disposeGltfSceneResources(gltf);
+        disposeGltfSceneResources(gltf, this.disposedResources);
         throw new DOMException('AssetStreamer disposed while parsing glTF', 'AbortError');
       }
       if (useCache) {
-        this.gltfCache.set(cacheKey, gltf);
+        this.storeGltfInCache(cacheKey, gltf, options?.pinned ?? false);
       }
       return gltf;
     };
@@ -1630,7 +2125,11 @@ export class AssetStreamer {
   public dispose(): void {
     this.disposed = true;
     this.gltfInFlight.clear();
-    this.gltfCache.clear();
+
+    for (const upg of this.upgradeQueue) {
+      upg.reject(new DOMException('AssetStreamer disposed', 'AbortError'));
+    }
+    this.upgradeQueue.length = 0;
 
     for (const ctrl of this.activeControllers) {
       ctrl.abort();
@@ -1649,13 +2148,36 @@ export class AssetStreamer {
       job.reject(new DOMException('AssetStreamer disposed', 'AbortError'));
     }
     this.queue.length = 0;
+    this.queueDirty = false;
+
+    for (let i = 0; i < this.pendingRetirements.length; i++) {
+      const entry = this.pendingRetirements[i]!;
+      this.pendingRetireSet.delete(entry.resource as object);
+      this.retireEntryNow(entry);
+    }
+    this.pendingRetirements.length = 0;
 
     for (const rec of this.cache.values()) {
-      rec.texture.dispose();
+      if (!this.disposedResources.has(rec.texture)) {
+        this.disposedResources.add(rec.texture);
+        rec.texture.dispose();
+      }
     }
     this.cache.clear();
+
+    for (const gltfRec of this.gltfCache.values()) {
+      disposeGltfSceneResources(
+        gltfRec.gltf,
+        this.disposedResources,
+        undefined,
+        this.fallbackMipTail,
+      );
+    }
+    this.gltfCache.clear();
+
     this.trackedBindings.clear();
     this.evictionListeners.clear();
+    this.residencyPlanner = null;
     this.residentVramBytes = 0;
     this.baseEngineVramBytes = 0;
 
@@ -1664,6 +2186,9 @@ export class AssetStreamer {
     this.gltfLoader = null;
     this.boundRenderer = null;
     this.initLoadersPromise = null;
-    this.fallbackMipTail.dispose();
+    if (!this.disposedResources.has(this.fallbackMipTail)) {
+      this.disposedResources.add(this.fallbackMipTail);
+      this.fallbackMipTail.dispose();
+    }
   }
 }

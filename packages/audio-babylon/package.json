@@ -1,6 +1,6 @@
 {
   "name": "@gerry-engine/audio-babylon",
-  "version": "0.6.2",
+  "version": "0.6.6",
   "license": "MIT",
   "description": "Zero-dependency Babylon.js adapter for @gerry-engine/audio (left/right handedness Z-mirror, TransformNode follow, and pickWithRay occlusion).",
   "repository": {
@@ -43,7 +43,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@gerry-engine/audio": "^0.6.1"
+    "@gerry-engine/audio": "^0.6.6"
   },
   "peerDependencies": {
     "@babylonjs/core": ">=6.0.0"

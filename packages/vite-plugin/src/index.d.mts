@@ -12,6 +12,8 @@ export const EXPECTED_2D_WASM_FILES: readonly [
   'gerry_audio_dsp.wasm',
 ];
 
+export const OPTIONAL_WASM_FILES: readonly ['gerry_audio_dsp.lite.wasm'];
+
 export const ENGINE_CSP_HEADER: string;
 export const ENGINE_DEV_CSP_HEADER: string;
 export const BASIS_WORKER_CSP_HEADER: string;

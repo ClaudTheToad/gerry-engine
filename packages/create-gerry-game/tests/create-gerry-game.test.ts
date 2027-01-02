@@ -156,14 +156,33 @@ describe('create-gerry-game', () => {
       expect(content, `Unresolved placeholder in '${rel}'`).not.toMatch(/\{\{[A-Z0-9_]+\}\}/);
     }
 
-    // Verify package.json has exact engine pins and zero postinstall
+    // Verify package.json has template starter version 0.1.0, exact engine pins, Wave 3 scripts, and zero postinstall
     const pkg = JSON.parse(readFileSync(join(result.targetDir, 'package.json'), 'utf8'));
     expect(pkg.name).toBe('neon-arena-2026');
+    expect(pkg.version).toBe('0.1.0');
     expect(pkg.dependencies['@gerry-engine/gameplay']).toBe('0.2.0');
     expect(pkg.devDependencies['@gerry-engine/vite-plugin']).toBe('0.2.0');
     expect(pkg.devDependencies['@gerry-engine/cli']).toBe('0.2.0');
     expect(pkg.scripts.postinstall).toBeUndefined();
     expect(pkg.scripts.predev).toBe('gerry wasm ensure');
+    expect(pkg.scripts['cook:scene']).toBe('gerry cook scene assets/level.gscene.json --bundle');
+    expect(pkg.scripts.inspect).toBe('gerry inspect assets/level.gscene.json --strict');
+    expect(pkg.scripts.sim).toContain('gerry sim src/game.ts');
+    expect(pkg.scripts['doctor:bundle']).toBe('gerry doctor --bundle dist');
+
+    const headersText = readFileSync(join(result.targetDir, 'public/_headers'), 'utf8');
+    expect(headersText).not.toContain('! Content-Security-Policy');
+    expect(headersText).toContain('/scenes/*');
+    expect(headersText).toContain('/assets/basis-transcoder.worker*');
+
+    const ciYaml = readFileSync(join(result.targetDir, '.github/workflows/ci.yml'), 'utf8');
+    expect(ciYaml).toContain('GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}');
+    expect(ciYaml).toContain('doctor:bundle');
+
+    const smokeTs = readFileSync(join(result.targetDir, 'e2e/smoke.spec.ts'), 'utf8');
+    expect(smokeTs).toContain('crossOriginIsolated');
+    expect(smokeTs).toContain("toBe('worker-sab')");
+    expect(smokeTs).toContain('securitypolicyviolation');
 
     // Verify generated gerry.lock.json matches manifest and filters to 3d Wasm entries
     const lock = JSON.parse(readFileSync(join(result.targetDir, 'gerry.lock.json'), 'utf8'));
@@ -193,7 +212,7 @@ describe('create-gerry-game', () => {
     const agentsLines = agentsMd.trimEnd().split(/\r?\n/);
     expect(agentsLines.length).toBeLessThanOrEqual(60);
     for (const token of [
-      'v0.6.2',
+      'v0.6.6',
       './node_modules/@gerry-engine/cli/schemas/gerry-scene.v1.schema.json',
       "behavior('init'",
       'game.send',
@@ -382,6 +401,8 @@ describe('create-gerry-game', () => {
     const aliasMap: Record<string, string> = {
       '@gerry-engine/abi': resolve(REPO_ROOT, 'packages/abi/src/index.ts'),
       '@gerry-engine/audio': resolve(REPO_ROOT, 'packages/audio/src/index.ts'),
+      '@gerry-engine/audio-host/host': resolve(REPO_ROOT, 'packages/audio-host/src/host.ts'),
+      '@gerry-engine/audio-host/worklet-entry': resolve(REPO_ROOT, 'packages/audio-host/src/worklet-entry.ts'),
       '@gerry-engine/audio-host': resolve(REPO_ROOT, 'packages/audio-host/src/index.ts'),
       '@gerry-engine/gameplay/headless': resolve(REPO_ROOT, 'packages/gameplay/src/headless.ts'),
       '@gerry-engine/gameplay/worker': resolve(REPO_ROOT, 'packages/gameplay/src/worker.ts'),
@@ -395,7 +416,11 @@ describe('create-gerry-game', () => {
       '@gerry-engine/runtime/bootstrap': resolve(REPO_ROOT, 'packages/runtime/src/bootstrap.ts'),
       '@gerry-engine/runtime/inspector': resolve(REPO_ROOT, 'packages/runtime/src/inspector.ts'),
       '@gerry-engine/runtime/look': resolve(REPO_ROOT, 'packages/runtime/src/look.ts'),
+      '@gerry-engine/runtime/bugreport': resolve(REPO_ROOT, 'packages/runtime/src/bugreport.ts'),
+      '@gerry-engine/runtime/errors': resolve(REPO_ROOT, 'packages/runtime/src/errors.ts'),
       '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/src/index.ts'),
+      '@gerry-engine/ui-layer/loading-curtain': resolve(REPO_ROOT, 'packages/ui-layer/src/loading-curtain.ts'),
+      '@gerry-engine/ui-layer/error-banner': resolve(REPO_ROOT, 'packages/ui-layer/src/error-banner.ts'),
       '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
     };
 
@@ -493,6 +518,8 @@ describe('create-gerry-game', () => {
     const aliasMap: Record<string, string> = {
       '@gerry-engine/abi': resolve(REPO_ROOT, 'packages/abi/src/index.ts'),
       '@gerry-engine/audio': resolve(REPO_ROOT, 'packages/audio/src/index.ts'),
+      '@gerry-engine/audio-host/host': resolve(REPO_ROOT, 'packages/audio-host/src/host.ts'),
+      '@gerry-engine/audio-host/worklet-entry': resolve(REPO_ROOT, 'packages/audio-host/src/worklet-entry.ts'),
       '@gerry-engine/audio-host': resolve(REPO_ROOT, 'packages/audio-host/src/index.ts'),
       '@gerry-engine/gameplay/headless': resolve(REPO_ROOT, 'packages/gameplay/src/headless.ts'),
       '@gerry-engine/gameplay/worker': resolve(REPO_ROOT, 'packages/gameplay/src/worker.ts'),
@@ -506,7 +533,11 @@ describe('create-gerry-game', () => {
       '@gerry-engine/runtime/bootstrap': resolve(REPO_ROOT, 'packages/runtime/src/bootstrap.ts'),
       '@gerry-engine/runtime/inspector': resolve(REPO_ROOT, 'packages/runtime/src/inspector.ts'),
       '@gerry-engine/runtime/look': resolve(REPO_ROOT, 'packages/runtime/src/look.ts'),
+      '@gerry-engine/runtime/bugreport': resolve(REPO_ROOT, 'packages/runtime/src/bugreport.ts'),
+      '@gerry-engine/runtime/errors': resolve(REPO_ROOT, 'packages/runtime/src/errors.ts'),
       '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/src/index.ts'),
+      '@gerry-engine/ui-layer/loading-curtain': resolve(REPO_ROOT, 'packages/ui-layer/src/loading-curtain.ts'),
+      '@gerry-engine/ui-layer/error-banner': resolve(REPO_ROOT, 'packages/ui-layer/src/error-banner.ts'),
       '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
     };
     const server = await createServer({
@@ -580,6 +611,8 @@ describe('create-gerry-game', () => {
     const aliasMap: Record<string, string> = {
       '@gerry-engine/abi': resolve(REPO_ROOT, 'packages/abi/src/index.ts'),
       '@gerry-engine/audio': resolve(REPO_ROOT, 'packages/audio/src/index.ts'),
+      '@gerry-engine/audio-host/host': resolve(REPO_ROOT, 'packages/audio-host/src/host.ts'),
+      '@gerry-engine/audio-host/worklet-entry': resolve(REPO_ROOT, 'packages/audio-host/src/worklet-entry.ts'),
       '@gerry-engine/audio-host': resolve(REPO_ROOT, 'packages/audio-host/src/index.ts'),
       '@gerry-engine/gameplay/headless': resolve(REPO_ROOT, 'packages/gameplay/src/headless.ts'),
       '@gerry-engine/gameplay/worker': resolve(REPO_ROOT, 'packages/gameplay/src/worker.ts'),
@@ -593,7 +626,11 @@ describe('create-gerry-game', () => {
       '@gerry-engine/runtime/bootstrap': resolve(REPO_ROOT, 'packages/runtime/src/bootstrap.ts'),
       '@gerry-engine/runtime/inspector': resolve(REPO_ROOT, 'packages/runtime/src/inspector.ts'),
       '@gerry-engine/runtime/look': resolve(REPO_ROOT, 'packages/runtime/src/look.ts'),
+      '@gerry-engine/runtime/bugreport': resolve(REPO_ROOT, 'packages/runtime/src/bugreport.ts'),
+      '@gerry-engine/runtime/errors': resolve(REPO_ROOT, 'packages/runtime/src/errors.ts'),
       '@gerry-engine/runtime': resolve(REPO_ROOT, 'packages/runtime/src/index.ts'),
+      '@gerry-engine/ui-layer/loading-curtain': resolve(REPO_ROOT, 'packages/ui-layer/src/loading-curtain.ts'),
+      '@gerry-engine/ui-layer/error-banner': resolve(REPO_ROOT, 'packages/ui-layer/src/error-banner.ts'),
       '@gerry-engine/ui-layer': resolve(REPO_ROOT, 'packages/ui-layer/src/index.ts'),
     };
 

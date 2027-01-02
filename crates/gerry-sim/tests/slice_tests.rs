@@ -27,8 +27,7 @@ mod slice_dim3_tests {
 
     unsafe fn init_slice_with(difficulty: u32, seed: u32) {
         let cfg = &mut *sim_config_ptr();
-        *cfg = gerry_abi::WorldConfig::zeroed();
-        cfg.abi_version = GERRY_ABI_VERSION;
+        *cfg = gerry_abi::WorldConfig::initial();
         cfg.mode = GAME_WORLD_MODE_SLICE;
         cfg.flags = WORLD_FLAG_BUILTIN_PLAYER;
         cfg.difficulty = difficulty;
@@ -136,7 +135,7 @@ mod slice_dim3_tests {
                     u32::MAX,
                     pos,
                     0.85,
-                    0x0100,
+                    gerry_abi::AUDIO_PITCH_Q4_12_ONE,
                     0,
                     0,
                     0,

@@ -35,7 +35,7 @@ mod inner {
         SFX_ASSET_PROJECTILE_FIRE,
     };
     use crate::ai::AiWorld;
-    use crate::anim::push_game_event;
+    use crate::anim::push_game_event_opt;
     use crate::aosoa::AoSoAWorld;
     use crate::arena::FrameBumpArena;
     use crate::nav::grid::{NavGridDesc, NAV_DEFAULT_INFLATE_M, NAV_MASK_DEFAULT};
@@ -43,10 +43,10 @@ mod inner {
     use crate::physics::PhysicsBackend;
     use crate::static_scene::StaticScene;
     use gerry_abi::{
-        AiBudgetConfig, AudioCommandPacket, GameEvent, GameEventBuffer, GameUiStateBuffer,
-        InputFrameState, SliceStateHeader, AUDIO_BUS_AMBIENCE, AUDIO_BUS_COMBAT,
-        AUDIO_WASM_INBOX_CAPACITY, GAME_EVENT_SLICE_PICKUP, GAME_EVENT_SLICE_PLAYER_HIT,
-        GAME_EVENT_SLICE_SOUND_CAPTION,
+        AiBudgetConfig, AudioCommandPacket, DebugDrawBuffer, GameEvent, GameEventBuffer,
+        GameUiStateBuffer, InputFrameState, SliceStateHeader, AUDIO_BUS_AMBIENCE, AUDIO_BUS_COMBAT,
+        AUDIO_PITCH_Q4_12_ONE, AUDIO_WASM_INBOX_CAPACITY, GAME_EVENT_SLICE_PICKUP,
+        GAME_EVENT_SLICE_PLAYER_HIT, GAME_EVENT_SLICE_SOUND_CAPTION,
     };
     use glam::Vec3;
 
@@ -151,7 +151,7 @@ mod inner {
                     u32::MAX,
                     pos,
                     0.85,
-                    0x0100,
+                    AUDIO_PITCH_Q4_12_ONE,
                     0,
                     0,
                     0,
@@ -216,7 +216,8 @@ mod inner {
             mut ai: Option<&mut AiWorld>,
             ai_budget: AiBudgetConfig,
             outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
-            events: &mut GameEventBuffer,
+            mut events: Option<&mut GameEventBuffer>,
+            debug_draw: Option<&mut DebugDrawBuffer>,
             out_hdr: &mut SliceStateHeader,
             out_ui: &mut GameUiStateBuffer,
         ) {
@@ -260,7 +261,7 @@ mod inner {
                 &mut self.bullets,
                 &mut self.enemies,
                 ai.as_deref_mut(),
-                events,
+                events.as_deref_mut(),
                 self.director.door_open,
                 boss_vuln,
                 self.director.tick,
@@ -278,7 +279,7 @@ mod inner {
                     u32::MAX,
                     self.player.pos,
                     0.7,
-                    0x0100,
+                    AUDIO_PITCH_Q4_12_ONE,
                     30,
                     128,
                     self.director.tick,
@@ -298,7 +299,7 @@ mod inner {
                 acoustics,
                 nav.as_deref_mut(),
                 ai.as_deref_mut(),
-                events,
+                events.as_deref_mut(),
             );
             if self.director.door_open && self.director.tick.is_multiple_of(10) {
                 if let Some(n) = nav.as_deref_mut() {
@@ -341,7 +342,8 @@ mod inner {
                     aosoa,
                     arena,
                     None,
-                    events,
+                    events.as_deref_mut(),
+                    debug_draw,
                     self.player.pos,
                     dt,
                     self.director.tick,
@@ -363,8 +365,8 @@ mod inner {
                 &mut self.bullets,
             );
             if esum.melee_damage > 0.0 && self.player.try_take_damage(esum.melee_damage) {
-                push_game_event(
-                    events,
+                push_game_event_opt(
+                    events.as_deref_mut(),
                     GameEvent {
                         kind: GAME_EVENT_SLICE_PLAYER_HIT,
                         flags: 1,
@@ -379,8 +381,8 @@ mod inner {
             }
             if esum.pickup_healed > 0.0 {
                 self.player.hp = (self.player.hp + esum.pickup_healed).min(self.player.hp_max);
-                push_game_event(
-                    events,
+                push_game_event_opt(
+                    events.as_deref_mut(),
                     GameEvent {
                         kind: GAME_EVENT_SLICE_PICKUP,
                         flags: 0,
@@ -403,8 +405,8 @@ mod inner {
                 self.player.pos,
             );
             if bsum.player_hits > 0 && self.player.try_take_damage(10.0) {
-                push_game_event(
-                    events,
+                push_game_event_opt(
+                    events.as_deref_mut(),
                     GameEvent {
                         kind: GAME_EVENT_SLICE_PLAYER_HIT,
                         flags: 0,
@@ -420,7 +422,7 @@ mod inner {
 
             // Periodic caption beacon cue during breach / boss phase
             if self.director.tick == 50 {
-                push_game_event(
+                push_game_event_opt(
                     events,
                     GameEvent {
                         kind: GAME_EVENT_SLICE_SOUND_CAPTION,

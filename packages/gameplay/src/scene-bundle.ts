@@ -1,12 +1,29 @@
 import {
+  DEFAULT_GSCNB_MAX_ENTRY_COUNT,
+  DEFAULT_GSCNB_MAX_TOTAL_BYTES,
   GSCNB_MAGIC,
   GSCNB_ROLE,
+  align16,
+  assertNoPrototypePollution,
   computeFnv1a64,
   isBuiltinAssetRef,
   resolveBundleLookupRef,
   unpackSceneBundle,
 } from '../../../tools/asset-cooker/bundle/scene-bundle.mjs';
 import type { GerrySceneV1 } from './types';
+
+export {
+  DEFAULT_GSCNB_MAX_ENTRY_COUNT,
+  DEFAULT_GSCNB_MAX_TOTAL_BYTES,
+  align16,
+  assertNoPrototypePollution,
+};
+
+export interface UnpackGameplaySceneBundleOptions {
+  readonly verifyChecksums?: boolean;
+  readonly maxTotalBytes?: number;
+  readonly maxEntryCount?: number;
+}
 
 export type SceneBundleEntriesInput =
   | ReadonlyMap<string, Uint8Array>
@@ -80,8 +97,9 @@ function extractManifestCollisionRef(manifest: GerrySceneV1): string | undefined
 
 export function unpackGameplaySceneBundle(
   input: ArrayBuffer | ArrayBufferView,
+  options?: UnpackGameplaySceneBundleOptions,
 ): UnpackedGameplaySceneBundle {
-  const unpacked = unpackSceneBundle<GerrySceneV1>(input);
+  const unpacked = unpackSceneBundle<GerrySceneV1>(input, options);
   const entries = new Map<string, Uint8Array>();
   let collisionFallback: Uint8Array | undefined;
 
@@ -317,7 +335,9 @@ export class SceneBundleAssetResolver {
   public getJson<T = unknown>(refOrUrl: string, parentRefOrUrl?: string): T | null {
     const text = this.getText(refOrUrl, parentRefOrUrl);
     if (text === null) return null;
-    return JSON.parse(text) as T;
+    const parsed = JSON.parse(text) as T;
+    assertNoPrototypePollution(parsed, `scene bundle JSON (${refOrUrl})`);
+    return parsed;
   }
 
   private httpUrlToRelativeCandidates(cleanUrl: string, allowEmptyDir = false): string[] {

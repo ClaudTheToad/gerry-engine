@@ -18,6 +18,7 @@ import type {
   GameContext,
   GameDefinition,
   GameManifest,
+  PolishConfig,
   ShapeId,
   ShapeSpec,
   SoundId,
@@ -371,4 +372,86 @@ export function resolveManifestTables(
     animCohortFirst,
     animCohortCount,
   };
+}
+
+function normalizeVfxPrewarmFlag(raw: unknown): boolean | undefined {
+  if (raw === undefined || raw === 'auto') return undefined;
+  return Boolean(raw);
+}
+
+/**
+ * Counts manifest-declared VFX presets/emitters so `'auto'` `vfxPrewarm` activates only
+ * when VFX are actually declared or spawned.
+ */
+export function resolveManifestVfxCount(vfx: GameManifest['vfx']): number {
+  if (vfx === undefined || vfx === null || vfx === false) return 0;
+  if (vfx === true) return 1;
+  if (typeof vfx === 'number') {
+    return Number.isFinite(vfx) && vfx > 0 ? Math.floor(vfx) : 0;
+  }
+  if (Array.isArray(vfx)) {
+    return vfx.length;
+  }
+  if (typeof vfx === 'object') {
+    const rec = vfx as Record<string, unknown>;
+    if (rec.enabled === false) return 0;
+    const keys = Object.keys(rec);
+    if (keys.length === 1 && keys[0] === 'prewarm' && rec.prewarm === false) {
+      return 0;
+    }
+    return keys.length;
+  }
+  return 0;
+}
+
+/**
+ * Merges manifest `polish` / `vfx` defaults with runtime `CreateGameOptions` overrides
+ * without importing DOM or Three.js dependencies.
+ */
+export function mergePolishConfigs(
+  manifest?: GameManifest,
+  overridePolish?: PolishConfig,
+  overrideLockCull?: boolean,
+): PolishConfig | undefined {
+  const mPolish = manifest?.polish;
+  const oPolish = overridePolish;
+  const vfxCount = resolveManifestVfxCount(manifest?.vfx);
+  if (!mPolish && !oPolish && vfxCount === 0 && overrideLockCull === undefined) {
+    return undefined;
+  }
+
+  const resolvedVfxPrewarm =
+    normalizeVfxPrewarmFlag(oPolish?.vfxPrewarm) ??
+    normalizeVfxPrewarmFlag(mPolish?.vfxPrewarm);
+  const resolvedDeclaredVfxCount =
+    oPolish?.declaredVfxCount ??
+    mPolish?.declaredVfxCount ??
+    (resolvedVfxPrewarm === undefined && vfxCount > 0 ? vfxCount : undefined);
+
+  const mergedGovernor =
+    mPolish?.governor || oPolish?.governor
+      ? {
+          ...mPolish?.governor,
+          ...oPolish?.governor,
+        }
+      : undefined;
+
+  const combined: Record<string, unknown> = {
+    ...mPolish,
+    ...oPolish,
+  };
+  delete combined.vfxPrewarm;
+  if (resolvedVfxPrewarm !== undefined) {
+    combined.vfxPrewarm = resolvedVfxPrewarm;
+  }
+  if (resolvedDeclaredVfxCount !== undefined) {
+    combined.declaredVfxCount = resolvedDeclaredVfxCount;
+  }
+  if (mergedGovernor !== undefined) {
+    combined.governor = mergedGovernor;
+  }
+  if (overrideLockCull !== undefined) {
+    combined.lockCull = Boolean(overrideLockCull);
+  }
+  return combined as PolishConfig;
 }

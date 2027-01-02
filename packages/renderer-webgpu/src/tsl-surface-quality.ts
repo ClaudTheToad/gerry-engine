@@ -55,6 +55,17 @@ import {
 } from 'three/tsl';
 import type { AnimFxMode, QualityPreset } from './types.js';
 
+function getContextTaaFloat(
+  builder: NodeBuilder,
+  key: 'taaMipScale' | 'taaDataMipScale' | 'taaRenderScaleInv',
+): Node<'float'> | undefined {
+  return (
+    builder as unknown as {
+      context?: Record<string, Node<'float'> | undefined>;
+    }
+  )?.context?.[key];
+}
+
 export interface HexTilingSampleOptions {
   /** S-curve contrast ramp (`0.5` = linear, `> 0.5` sharpens transitions, default `0.65` for color, `0.5` for normals). */
   readonly contrast?: number;
@@ -169,14 +180,25 @@ export function applyGeometricSpecularAA(
     const hasDetailNormal = Boolean(
       nb?.material?.normalMap || nb?.material?.normalNode || nb?.material?.bumpMap,
     );
-    const normalForDerivative = hasDetailNormal
-      ? normalView.sub(normalViewGeometry)
-      : normalWorld;
-    const dndu = dFdx(normalForDerivative);
-    const dndv = dFdy(normalForDerivative);
-    const geometricVariance = dot(dndu, dndu)
-      .add(dot(dndv, dndv))
-      .mul(float(safeVariance));
+    let rawVariance: Node<'float'>;
+    if (hasDetailNormal) {
+      // Preserve BOTH macro geometry curvature (v_normalViewGeometry) and normal-mapped
+      // detail variation without adding an extra world-normal varying.
+      const dndu = dFdx(normalView);
+      const dndv = dFdy(normalView);
+      const detailVar = dot(dndu, dndu).add(dot(dndv, dndv));
+      const dgdu = dFdx(normalViewGeometry);
+      const dgdv = dFdy(normalViewGeometry);
+      const geomVar = dot(dgdu, dgdu).add(dot(dgdv, dgdv));
+      rawVariance = max(detailVar, geomVar);
+    } else {
+      const dndu = dFdx(normalWorld);
+      const dndv = dFdy(normalWorld);
+      rawVariance = dot(dndu, dndu).add(dot(dndv, dndv));
+    }
+    const scaleInv = getContextTaaFloat(builder, 'taaRenderScaleInv');
+    const scaledVar = scaleInv ? rawVariance.mul(scaleInv) : rawVariance;
+    const geometricVariance = scaledVar.mul(float(safeVariance));
     const kernelRoughness2 = min(geometricVariance.mul(2.0), float(safeThreshold));
     const r2 = baseR.mul(baseR);
     return sqrt(clamp(r2.add(kernelRoughness2), float(0.0), float(1.0)));
@@ -484,6 +506,23 @@ export function sampleHexTiledPbrTriplet(
       }
 
       const lat = buildHexLattice(st, safeRot);
+      const colorMipScale = getContextTaaFloat(builder, 'taaMipScale');
+      const dataMipScale = getContextTaaFloat(builder, 'taaDataMipScale') ?? colorMipScale;
+      const scaleGrad = (
+        dx: Node<'vec2'>,
+        dy: Node<'vec2'>,
+        scale: Node<'float'> | undefined,
+      ): readonly [Node<'vec2'>, Node<'vec2'>] =>
+        scale
+          ? ([dx.mul(scale) as unknown as Node<'vec2'>, dy.mul(scale) as unknown as Node<'vec2'>] as const)
+          : ([dx, dy] as const);
+      const [cdx1, cdy1] = scaleGrad(lat.dx1, lat.dy1, colorMipScale);
+      const [cdx2, cdy2] = scaleGrad(lat.dx2, lat.dy2, colorMipScale);
+      const [cdx3, cdy3] = scaleGrad(lat.dx3, lat.dy3, colorMipScale);
+      const [ddx1, ddy1] = scaleGrad(lat.dx1, lat.dy1, dataMipScale);
+      const [ddx2, ddy2] = scaleGrad(lat.dx2, lat.dy2, dataMipScale);
+      const [ddx3, ddy3] = scaleGrad(lat.dx3, lat.dy3, dataMipScale);
+
       const baryPow = pow(
         max(vec3(lat.w1, lat.w2, lat.w3), float(1e-5)),
         vec3(gamma),
@@ -492,9 +531,9 @@ export function sampleHexTiledPbrTriplet(
       let albedoVal = vec4(1.0) as unknown as Node<'vec4'>;
       let coherentW: Node<'vec3'> | null = null;
       if (maps.albedoMap) {
-        const c1 = texture(maps.albedoMap, lat.st1).grad(lat.dx1, lat.dy1).toConst();
-        const c2 = texture(maps.albedoMap, lat.st2).grad(lat.dx2, lat.dy2).toConst();
-        const c3 = texture(maps.albedoMap, lat.st3).grad(lat.dx3, lat.dy3).toConst();
+        const c1 = texture(maps.albedoMap, lat.st1).grad(cdx1, cdy1).toConst();
+        const c2 = texture(maps.albedoMap, lat.st2).grad(cdx2, cdy2).toConst();
+        const c3 = texture(maps.albedoMap, lat.st3).grad(cdx3, cdy3).toConst();
         coherentW = computeColorHexWeights(
           c1 as unknown as Node<'vec4'>,
           c2 as unknown as Node<'vec4'>,
@@ -511,9 +550,9 @@ export function sampleHexTiledPbrTriplet(
 
       let ormVal = vec4(1.0) as unknown as Node<'vec4'>;
       if (maps.ormMap) {
-        const o1 = texture(maps.ormMap, lat.st1).grad(lat.dx1, lat.dy1);
-        const o2 = texture(maps.ormMap, lat.st2).grad(lat.dx2, lat.dy2);
-        const o3 = texture(maps.ormMap, lat.st3).grad(lat.dx3, lat.dy3);
+        const o1 = texture(maps.ormMap, lat.st1).grad(ddx1, ddy1);
+        const o2 = texture(maps.ormMap, lat.st2).grad(ddx2, ddy2);
+        const o3 = texture(maps.ormMap, lat.st3).grad(ddx3, ddy3);
         const wOrm =
           coherentW ??
           hexGain3(
@@ -527,9 +566,9 @@ export function sampleHexTiledPbrTriplet(
 
       let normal01Val = vec3(0.5, 0.5, 1.0) as unknown as Node<'vec3'>;
       if (maps.normalMap) {
-        const n1 = texture(maps.normalMap, lat.st1).grad(lat.dx1, lat.dy1).xyz as unknown as Node<'vec3'>;
-        const n2 = texture(maps.normalMap, lat.st2).grad(lat.dx2, lat.dy2).xyz as unknown as Node<'vec3'>;
-        const n3 = texture(maps.normalMap, lat.st3).grad(lat.dx3, lat.dy3).xyz as unknown as Node<'vec3'>;
+        const n1 = texture(maps.normalMap, lat.st1).grad(ddx1, ddy1).xyz as unknown as Node<'vec3'>;
+        const n2 = texture(maps.normalMap, lat.st2).grad(ddx2, ddy2).xyz as unknown as Node<'vec3'>;
+        const n3 = texture(maps.normalMap, lat.st3).grad(ddx3, ddy3).xyz as unknown as Node<'vec3'>;
         normal01Val = computeHexNormalFromSamples(
           n1,
           n2,
@@ -602,13 +641,24 @@ export function sampleHexTiledTexture(
     }
 
     const lat = buildHexLattice(st, safeRot);
+    const isDataTex = tex.colorSpace === THREE.NoColorSpace;
+    const texMipScale = isDataTex
+      ? getContextTaaFloat(builder, 'taaDataMipScale') ??
+        getContextTaaFloat(builder, 'taaMipScale')
+      : getContextTaaFloat(builder, 'taaMipScale');
     const baryPow = pow(
       max(vec3(lat.w1, lat.w2, lat.w3), float(1e-5)),
       vec3(opts.falloffExponent),
     ).toConst();
-    const c1 = texture(tex, lat.st1).grad(lat.dx1, lat.dy1);
-    const c2 = texture(tex, lat.st2).grad(lat.dx2, lat.dy2);
-    const c3 = texture(tex, lat.st3).grad(lat.dx3, lat.dy3);
+    const dx1 = texMipScale ? (lat.dx1.mul(texMipScale) as unknown as Node<'vec2'>) : lat.dx1;
+    const dy1 = texMipScale ? (lat.dy1.mul(texMipScale) as unknown as Node<'vec2'>) : lat.dy1;
+    const dx2 = texMipScale ? (lat.dx2.mul(texMipScale) as unknown as Node<'vec2'>) : lat.dx2;
+    const dy2 = texMipScale ? (lat.dy2.mul(texMipScale) as unknown as Node<'vec2'>) : lat.dy2;
+    const dx3 = texMipScale ? (lat.dx3.mul(texMipScale) as unknown as Node<'vec2'>) : lat.dx3;
+    const dy3 = texMipScale ? (lat.dy3.mul(texMipScale) as unknown as Node<'vec2'>) : lat.dy3;
+    const c1 = texture(tex, lat.st1).grad(dx1, dy1);
+    const c2 = texture(tex, lat.st2).grad(dx2, dy2);
+    const c3 = texture(tex, lat.st3).grad(dx3, dy3);
 
     const W = computeColorHexWeights(
       c1 as unknown as Node<'vec4'>,
@@ -655,13 +705,22 @@ export function sampleHexTiledNormalTexture(
     }
 
     const lat = buildHexLattice(st, safeRot);
+    const dataMipScale =
+      getContextTaaFloat(builder, 'taaDataMipScale') ??
+      getContextTaaFloat(builder, 'taaMipScale');
     const baryPow = pow(
       max(vec3(lat.w1, lat.w2, lat.w3), float(1e-5)),
       vec3(opts.falloffExponent),
     ).toConst();
-    const n1 = texture(tex, lat.st1).grad(lat.dx1, lat.dy1).xyz as unknown as Node<'vec3'>;
-    const n2 = texture(tex, lat.st2).grad(lat.dx2, lat.dy2).xyz as unknown as Node<'vec3'>;
-    const n3 = texture(tex, lat.st3).grad(lat.dx3, lat.dy3).xyz as unknown as Node<'vec3'>;
+    const dx1 = dataMipScale ? (lat.dx1.mul(dataMipScale) as unknown as Node<'vec2'>) : lat.dx1;
+    const dy1 = dataMipScale ? (lat.dy1.mul(dataMipScale) as unknown as Node<'vec2'>) : lat.dy1;
+    const dx2 = dataMipScale ? (lat.dx2.mul(dataMipScale) as unknown as Node<'vec2'>) : lat.dx2;
+    const dy2 = dataMipScale ? (lat.dy2.mul(dataMipScale) as unknown as Node<'vec2'>) : lat.dy2;
+    const dx3 = dataMipScale ? (lat.dx3.mul(dataMipScale) as unknown as Node<'vec2'>) : lat.dx3;
+    const dy3 = dataMipScale ? (lat.dy3.mul(dataMipScale) as unknown as Node<'vec2'>) : lat.dy3;
+    const n1 = texture(tex, lat.st1).grad(dx1, dy1).xyz as unknown as Node<'vec3'>;
+    const n2 = texture(tex, lat.st2).grad(dx2, dy2).xyz as unknown as Node<'vec3'>;
+    const n3 = texture(tex, lat.st3).grad(dx3, dy3).xyz as unknown as Node<'vec3'>;
 
     return computeHexNormalFromSamples(
       n1,
@@ -766,16 +825,21 @@ export function applyMicroDetailSurfaceGradient(
   const safeFreq = Number.isFinite(freq) && freq > 0 ? freq : 14.0;
   const safeStrength = Number.isFinite(strength) ? Math.max(0, strength) : 0.16;
 
-  return Fn(() => {
+  return Fn((builder: NodeBuilder) => {
     const nV = normalize(
       (baseNormalView ?? normalView) as unknown as Node<'vec3'>,
     );
     if (safeStrength <= 0) {
       return nV;
     }
+    const rawScaleInv = getContextTaaFloat(builder, 'taaRenderScaleInv');
     const p = positionWorld.mul(float(safeFreq));
-    const footprint = length(fwidth(p));
-    const fade = float(1.0).sub(smoothstep(float(0.25), float(0.85), footprint));
+    const footprint = rawScaleInv
+      ? length(fwidth(p)).mul(rawScaleInv)
+      : length(fwidth(p));
+    const fade = rawScaleInv
+      ? float(1.0).sub(smoothstep(float(0.18), float(0.45), footprint))
+      : float(1.0).sub(smoothstep(float(0.25), float(0.85), footprint));
     const volGradW = valueNoise3DGrad(p).yzw.mul(float(safeStrength)).mul(fade);
     const volGradV = cameraViewMatrix.mul(vec4(volGradW, float(0.0))).xyz;
     // SurfgradFromVolumeGradient (Mikkelsen 2020 Listing 8): grad - dot(n, grad) * n

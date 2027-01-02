@@ -10,6 +10,7 @@ export interface ParsedCubeLut {
 
 const MIN_CUBE_LUT_SIZE = 2;
 const MAX_CUBE_LUT_SIZE = 64;
+export const MAX_CUBE_LUT_BYTES = 16 * 1024 * 1024;
 const EPSILON_DOMAIN = 1e-6;
 
 function parseTriplet(parts: readonly string[], lineNum: number, label: string): [number, number, number] {
@@ -85,6 +86,11 @@ function sampleCubeTableTrilinear(
 export function parseCubeLutText(text: string): ParsedCubeLut {
   if (typeof text !== 'string') {
     throw new TypeError('parseCubeLutText expected a string');
+  }
+  if (text.length > MAX_CUBE_LUT_BYTES) {
+    throw new RangeError(
+      `.cube LUT text length (${text.length}) exceeds maximum (${MAX_CUBE_LUT_BYTES} bytes)`,
+    );
   }
 
   let title: string | undefined;
@@ -207,9 +213,17 @@ export function parseCubeLutText(text: string): ParsedCubeLut {
   };
 }
 
-/** Parses UTF-8 encoded `.cube` LUT bytes synchronously. */
+/** Parses UTF-8 encoded `.cube` LUT bytes synchronously (enforcing 16 MiB cap and strict UTF-8). */
 export function parseCubeLutBytes(bytes: Uint8Array): ParsedCubeLut {
-  const text = new TextDecoder('utf-8').decode(bytes);
+  if (!(bytes instanceof Uint8Array)) {
+    throw new TypeError('parseCubeLutBytes expected a Uint8Array');
+  }
+  if (bytes.byteLength > MAX_CUBE_LUT_BYTES) {
+    throw new RangeError(
+      `.cube LUT byteLength (${bytes.byteLength}) exceeds maximum (${MAX_CUBE_LUT_BYTES} bytes)`,
+    );
+  }
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   return parseCubeLutText(text);
 }
 

@@ -7,8 +7,12 @@ import {
   WebGPURenderer,
 } from 'three/webgpu';
 import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { RENDER_FRAME_MAGIC } from '@gerry-engine/abi';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  GERRY_ABI_VERSION,
+  RENDER_FRAME_HEADER_BYTES,
+  RENDER_FRAME_MAGIC,
+} from '@gerry-engine/abi';
 import {
   LOOK_DEV_PRESETS,
   LOOK_PRESET_NAMES,
@@ -49,6 +53,15 @@ import {
   type LookLocalVolumetricPatch,
   type LookProbesPatch,
 } from '../src/index.js';
+
+beforeAll(async () => {
+  await EnginePostPipeline.preloadPassesAsync({
+    smaa: true,
+    godrays: true,
+    ssr: true,
+    ssilvb: true,
+  });
+});
 
 function createHeadlessCanvas(width = 1280, height = 720): HTMLCanvasElement {
   return {
@@ -683,19 +696,24 @@ describe('Gerry Engine v0.6.1 Sprint 3 Integration', () => {
 
     const wasmMem = new WebAssembly.Memory({ initial: 64, maximum: 64 });
     const dv = new DataView(wasmMem.buffer);
-    const hdrU32 = new Uint32Array(wasmMem.buffer, 0, 16);
+    const bktOff = RENDER_FRAME_HEADER_BYTES;
+    const instOff = bktOff + 256 * 16;
+    const hdrU32 = new Uint32Array(wasmMem.buffer, 0, 32);
+    const hdrF32 = new Float32Array(wasmMem.buffer, 0, 32);
     hdrU32[0] = RENDER_FRAME_MAGIC;
-    hdrU32[1] = 64;
+    hdrU32[1] = GERRY_ABI_VERSION;
     hdrU32[2] = 1;
-    hdrU32[4] = 64 + 256 * 16;
+    hdrU32[4] = 1;
     hdrU32[5] = 1;
-    hdrU32[6] = 64;
-    hdrU32[7] = 1;
-    dv.setUint32(64, 0, true);
-    dv.setUint32(68, 0, true);
-    dv.setUint32(72, 0, true);
-    dv.setUint32(76, 1, true);
-    new Float32Array(wasmMem.buffer, 64 + 256 * 16, 8).set([0, 0, -5, 1, 0, 0, 0, 1]);
+    hdrU32[8] = instOff;
+    hdrU32[9] = bktOff;
+    hdrF32[15] = 1000;
+    hdrF32[19] = 1;
+    dv.setUint32(bktOff, 0, true);
+    dv.setUint32(bktOff + 4, 0, true);
+    dv.setUint32(bktOff + 8, 1, true);
+    dv.setUint32(bktOff + 12, 0, true);
+    new Float32Array(wasmMem.buffer, instOff, 8).set([0, 0, -5, 1, 0, 0, 0, 1]);
     gpuHigh.renderFromWasm(wasmMem, 0, { syncCamera: false });
     const activeCohortMat = (
       gpuHigh as unknown as { activeShellsPrevFrame: Array<{ material: MeshStandardNodeMaterial }> }
@@ -704,6 +722,7 @@ describe('Gerry Engine v0.6.1 Sprint 3 Integration', () => {
 
     // Apply foundry-breach -> raymarch godrays + probes + RCAS
     const compileSpy = vi.spyOn(gpuHigh.renderer, 'compileAsync');
+    compileSpy.mockClear();
     await gpuHigh.applyLookDevAsync({ preset: 'foundry-breach' });
     expect(gpuHigh.sh9ProbeSet!.intensity).toBeCloseTo(0.35, 5);
     expect(gpuHigh.postProcessingPipeline!.isGodraysEnabled).toBe(true);

@@ -1,4 +1,12 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import { basename, dirname, relative, resolve, sep } from 'node:path';
 
 const WASM_PATH_RE = /\/wasm\/([a-zA-Z0-9._-]+\.wasm)$/;
@@ -21,6 +29,12 @@ export const EXPECTED_2D_WASM_FILES = Object.freeze([
   'gerry_sim_2d_relaxed.wasm',
   'gerry_audio_dsp.wasm',
 ]);
+
+/**
+ * Optional canonical Gerry Engine Wasm binaries copied into `dist/wasm/` when present
+ * in `wasmDir` (and omitted without error when absent).
+ */
+export const OPTIONAL_WASM_FILES = Object.freeze(['gerry_audio_dsp.lite.wasm']);
 
 /**
  * Strict production Content-Security-Policy (zero `eval`, zero `blob:` workers, zero `'unsafe-inline'` styles).
@@ -115,16 +129,37 @@ export function createBasisEsmShimPlugin(namePrefix = 'gerry-engine') {
             map: null,
           };
         }
+        if (code.includes('data:application/wasm;base64,') || (/\bfetch\s*\(/.test(code) && !code.includes('atob(wasm)'))) {
+          throw new Error(
+            `[@gerry-engine/vite-plugin] Failed to rewrite Three.js zstddec.module.js CSP data-URI fetch pattern in '${cleanId}'. Update ZSTD_DATA_FETCH_RE to prevent runtime connect-src CSP failure.`,
+          );
+        }
       }
       return null;
     },
   };
 }
 
+function resolveCanonicalPath(targetPath) {
+  let current = resolve(targetPath);
+  const tail = [];
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) {
+      return resolve(targetPath);
+    }
+    tail.unshift(basename(current));
+    current = parent;
+  }
+  const realBase = realpathSync(current);
+  return tail.length === 0 ? realBase : resolve(realBase, ...tail);
+}
+
 function isPathInsideDir(candidate, rootDir) {
-  const normRoot = process.platform === 'win32' ? resolve(rootDir).toLowerCase() : resolve(rootDir);
-  const normCand =
-    process.platform === 'win32' ? resolve(candidate).toLowerCase() : resolve(candidate);
+  const canonicalRoot = resolveCanonicalPath(rootDir);
+  const canonicalCand = resolveCanonicalPath(candidate);
+  const normRoot = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot;
+  const normCand = process.platform === 'win32' ? canonicalCand.toLowerCase() : canonicalCand;
   const rootPrefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
   return normCand.startsWith(rootPrefix);
 }
@@ -723,9 +758,16 @@ export function createEngineVitePlugins(options = {}) {
         }
       }
 
+      const hasExplicitExpected =
+        Array.isArray(options.expectedWasmFiles) && options.expectedWasmFiles.length > 0;
+      const filesToCopy = hasExplicitExpected
+        ? expectedFiles
+        : [...new Set([...expectedFiles, ...OPTIONAL_WASM_FILES])];
+
       const dstDir = resolve(resolvedOutDir, 'wasm');
       mkdirSync(dstDir, { recursive: true });
-      for (const fileName of present) {
+      for (const fileName of filesToCopy) {
+        if (!presentSet.has(fileName)) continue;
         const safeSrc = resolveSafeWasmFilePath(wasmDir, fileName);
         if (!safeSrc) continue;
         copyFileSync(safeSrc, resolve(dstDir, fileName));

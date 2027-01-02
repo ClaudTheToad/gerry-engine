@@ -242,8 +242,8 @@ function buildLockJsonFromManifest(manifest, mode = '3d') {
     repo: manifest.repo ?? 'ClaudTheToad/gerry-engine',
     signerWorkflow:
       manifest.signerWorkflow ?? 'ClaudTheToad/gerry-engine/.github/workflows/release.yml',
-    abiVersion: manifest.abiVersion ?? '0x00030000',
-    dspAbiVersion: manifest.dspAbiVersion ?? manifest.abiVersion ?? '0x00030000',
+    abiVersion: manifest.abiVersion ?? '0x00040000',
+    dspAbiVersion: manifest.dspAbiVersion ?? '0x00040000',
     mode,
     attestationBundle: manifest.attestationBundle ?? 'attestation.sigstore.json',
     files: selectedFiles.map((f) => ({
@@ -543,7 +543,7 @@ export function seedVerifiedWasmCache(projectDir, sdkRoot) {
     throw new Error(`Missing gerry.lock.json in '${projectDir}'.`);
   }
   const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
-  const safeEngine = String(lock.engine ?? '0.6.2').replace(/[^A-Za-z0-9._-]/g, '_');
+  const safeEngine = String(lock.engine ?? '0.6.6').replace(/[^A-Za-z0-9._-]/g, '_');
   const cacheDir = resolve(projectDir, 'node_modules/.cache/gerry-engine/wasm', safeEngine);
   const wasmSrcDir = resolve(sdkRoot, 'wasm');
   mkdirSync(cacheDir, { recursive: true });
@@ -613,7 +613,7 @@ export function createOfflineGame(options = {}) {
     REPO_SLUG: manifest.repo ?? 'ClaudTheToad/gerry-engine',
     SIGNER_WORKFLOW:
       manifest.signerWorkflow ?? 'ClaudTheToad/gerry-engine/.github/workflows/release.yml',
-    ABI_VERSION: manifest.abiVersion ?? '0x00030000',
+    ABI_VERSION: manifest.abiVersion ?? '0x00040000',
     YEAR: String(new Date().getUTCFullYear()),
   };
 

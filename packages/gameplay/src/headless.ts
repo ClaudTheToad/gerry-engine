@@ -5,8 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   AUDIO_BUS_COUNT,
+  AUDIO_GAIN_Q2_14_ONE,
   AUDIO_PACKET_BYTE_OFFSETS,
   AUDIO_PARAM_BUS_LPF_HZ_BASE,
+  AUDIO_PITCH_Q4_12_ONE,
   AudioBusId,
   AudioOpcode,
   GAME_NONE_ENTITY,
@@ -39,6 +41,11 @@ import type {
   LookDevPatch,
   LookPresetName,
 } from '@gerry-engine/renderer-webgpu/look';
+import {
+  assertFeatureEntryVersion,
+  assertSimAbiCompatible,
+  assertSimInitStatus,
+} from '@gerry-engine/runtime/errors';
 import type {
   AiQualityTierName,
   EngineGameHostContext,
@@ -153,9 +160,11 @@ export class RecordingAudioTransport implements AudioCommandTransport {
 
     if (opcode === AudioOpcode.PlayVoice) {
       const gain =
-        dv.getUint16(byteOff + AUDIO_PACKET_BYTE_OFFSETS.voiceGainUnorm16, true) / 65535;
+        dv.getUint16(byteOff + AUDIO_PACKET_BYTE_OFFSETS.voiceGainQ2_14, true) /
+        AUDIO_GAIN_Q2_14_ONE;
       const pitch =
-        dv.getUint16(byteOff + AUDIO_PACKET_BYTE_OFFSETS.voicePitchQ8_8, true) / 256;
+        dv.getUint16(byteOff + AUDIO_PACKET_BYTE_OFFSETS.voicePitchQ4_12, true) /
+        AUDIO_PITCH_Q4_12_ONE;
       const x = dv.getFloat32(byteOff + AUDIO_PACKET_BYTE_OFFSETS.voicePosXyz, true);
       const y = dv.getFloat32(byteOff + AUDIO_PACKET_BYTE_OFFSETS.voicePosXyz + 4, true);
       const z = dv.getFloat32(byteOff + AUDIO_PACKET_BYTE_OFFSETS.voicePosXyz + 8, true);
@@ -178,7 +187,8 @@ export class RecordingAudioTransport implements AudioCommandTransport {
       });
     } else if (opcode === AudioOpcode.SetBusGain) {
       const gain =
-        dv.getUint16(byteOff + AUDIO_PACKET_BYTE_OFFSETS.voiceGainUnorm16, true) / 65535;
+        dv.getUint16(byteOff + AUDIO_PACKET_BYTE_OFFSETS.voiceGainQ2_14, true) /
+        AUDIO_GAIN_Q2_14_ONE;
       this.events.push({
         kind: 'busGain',
         tick: this.currentTick,
@@ -595,7 +605,7 @@ function resolveConfinedAssetPath(rootDir: string, ref: string, baseSceneDir?: s
   throw new Error(`Headless asset not found under rootDir "${rootDir}": ${ref}`);
 }
 
-function readFeatureTable(sim: SimWasmExports): Map<number, SimFeatureEntry> {
+function readFeatureTable(sim: SimWasmExports, wasmPath?: string): Map<number, SimFeatureEntry> {
   const features = new Map<number, SimFeatureEntry>();
   if (
     typeof sim.sim_feature_table_ptr !== 'function' ||
@@ -626,6 +636,7 @@ function readFeatureTable(sim: SimWasmExports): Map<number, SimFeatureEntry> {
       base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.version,
       true,
     );
+    assertFeatureEntryVersion(featureId, version, wasmPath, 'headless-feature-table');
     const ptr = dv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.ptr, true);
     const len = dv.getUint32(base + SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.len, true);
     features.set(featureId, { featureId, version, ptr, len });
@@ -732,8 +743,22 @@ export async function createHeadlessGame<M extends GameManifest = GameManifest>(
   const wasmModule = await WebAssembly.compile(resolvedWasm.bytes);
   const wasmInstance = await WebAssembly.instantiate(wasmModule, {});
   const sim = wasmInstance.exports as unknown as SimWasmExports;
-  const abiVersion =
-    typeof sim.sim_abi_version === 'function' ? sim.sim_abi_version() : GERRY_ABI_VERSION;
+  const abiVersion = assertSimAbiCompatible({
+    reportedAbi:
+      typeof sim.sim_abi_version === 'function' ? sim.sim_abi_version() : undefined,
+    layoutHashLo:
+      typeof sim.sim_abi_layout_hash_lo === 'function'
+        ? sim.sim_abi_layout_hash_lo()
+        : undefined,
+    layoutHashHi:
+      typeof sim.sim_abi_layout_hash_hi === 'function'
+        ? sim.sim_abi_layout_hash_hi()
+        : undefined,
+    requireAbiExport: true,
+    requireLayoutHashExports: true,
+    wasmUrl: resolvedWasm.sourcePath,
+    phase: 'headless-init',
+  });
 
   const audioDspEnabled = Boolean(opts.audioDsp);
   const capturePcmChunks = audioDspEnabled && opts.recordAudioPcm !== false;
@@ -838,7 +863,7 @@ export async function createHeadlessGame<M extends GameManifest = GameManifest>(
     },
   });
 
-  const features = readFeatureTable(sim);
+  const features = readFeatureTable(sim, resolvedWasm.sourcePath);
   const hostCtx: EngineGameHostContext = {
     sim,
     renderer: null,
@@ -889,7 +914,8 @@ export async function createHeadlessGame<M extends GameManifest = GameManifest>(
   }
 
   if (typeof sim.sim_init_configured === 'function') {
-    sim.sim_init_configured();
+    const initStatus = sim.sim_init_configured();
+    assertSimInitStatus(initStatus, sim, resolvedWasm.sourcePath, 'headless-init');
   } else {
     sim.sim_init();
   }
@@ -897,7 +923,7 @@ export async function createHeadlessGame<M extends GameManifest = GameManifest>(
     sim.sim_set_seed(seed >>> 0);
   }
 
-  const refreshedFeatures = readFeatureTable(sim);
+  const refreshedFeatures = readFeatureTable(sim, resolvedWasm.sourcePath);
   features.clear();
   for (const [k, v] of refreshedFeatures) {
     features.set(k, v);

@@ -2,8 +2,9 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createRequire, registerHooks } from 'node:module';
 import { dirname, extname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { SIM_CAP_DETERMINISTIC } from './abi-constants.generated.mjs';
 import { EXIT_ERROR, EXIT_OK } from './constants.mjs';
-import { atomicWriteFile, findProjectRoot } from './fs-utils.mjs';
+import { assertNoPrototypePollution, atomicWriteFile, findProjectRoot } from './fs-utils.mjs';
 import { printCliJsonEnvelope } from './json-envelope.mjs';
 import {
   getCliResourceCandidates,
@@ -1136,10 +1137,12 @@ export async function runSim(options = {}, deps = {}) {
     }
     if (!scenePath.toLowerCase().endsWith('.gscnb')) {
       sceneData = JSON.parse(readFileSync(scenePath, 'utf8'));
+      assertNoPrototypePollution(sceneData, scenePath);
     }
   }
 
   let traceData = null;
+  let bugReportBundle = null;
   if (options.trace) {
     if (CONTROL_CHAR_RE.test(options.trace) || options.trace.startsWith('-')) {
       throw new Error(`Invalid --trace path '${options.trace}'.`);
@@ -1151,7 +1154,40 @@ export async function runSim(options = {}, deps = {}) {
     if (!existsSync(traceAbs) || !statSync(traceAbs).isFile()) {
       throw new Error(`Trace file not found: '${traceAbs}'.`);
     }
-    traceData = JSON.parse(readFileSync(traceAbs, 'utf8'));
+    const rawTraceInput = JSON.parse(readFileSync(traceAbs, 'utf8'));
+    assertNoPrototypePollution(rawTraceInput, traceAbs);
+    if (rawTraceInput && typeof rawTraceInput === 'object' && rawTraceInput.schema === 'gerry.bugreport/1') {
+      const bugreportSchema = loadSchema('gerry-bugreport.v1.schema.json', { rootDir, cwd });
+      const bugreportRes = validateAgainstSchema(rawTraceInput, bugreportSchema, {
+        unknownPropertySeverity: 'error',
+      });
+      if (!bugreportRes.ok) {
+        for (const d of bugreportRes.diagnostics) {
+          diagnostics.push(d);
+        }
+        const err = new Error(bugreportRes.diagnostics[0]?.message ?? 'Invalid bugreport bundle.');
+        err.diagnostics = diagnostics;
+        throw err;
+      }
+      if (!rawTraceInput.trace || typeof rawTraceInput.trace !== 'object') {
+        const diag = {
+          code: 'GE_SIM_BUGREPORT_NO_TRACE',
+          severity: 'error',
+          path: '/trace',
+          message: `Bug report bundle '${traceAbs}' does not contain a 'trace' payload to replay.`,
+          hint: 'Record or attach a gerry.trace/1 trace when creating the bug report (`gerry bugreport --trace <trace.json>`).',
+        };
+        diagnostics.push(diag);
+        const err = new Error(diag.message);
+        err.code = diag.code;
+        err.diagnostics = diagnostics;
+        throw err;
+      }
+      bugReportBundle = rawTraceInput;
+      traceData = rawTraceInput.trace;
+    } else {
+      traceData = rawTraceInput;
+    }
     const traceSchema = loadSchema('gerry-trace.v1.schema.json', { rootDir, cwd });
     const traceRes = validateAgainstSchema(traceData, traceSchema, {
       unknownPropertySeverity: 'error',
@@ -1163,6 +1199,21 @@ export async function runSim(options = {}, deps = {}) {
       const err = new Error(traceRes.diagnostics[0]?.message ?? 'Invalid trace file.');
       err.diagnostics = diagnostics;
       throw err;
+    }
+  }
+
+  if (!scenePath && bugReportBundle?.environment?.scenePath) {
+    const reportedScene = resolve(rootDir, bugReportBundle.environment.scenePath);
+    if (
+      isPathWithinRoot(reportedScene, rootDir) &&
+      existsSync(reportedScene) &&
+      statSync(reportedScene).isFile()
+    ) {
+      scenePath = reportedScene;
+      if (!scenePath.toLowerCase().endsWith('.gscnb')) {
+        sceneData = JSON.parse(readFileSync(scenePath, 'utf8'));
+        assertNoPrototypePollution(sceneData, scenePath);
+      }
     }
   }
 
@@ -1340,6 +1391,47 @@ export async function runSim(options = {}, deps = {}) {
     }
   }
 
+  let probedDeterministicCap = null;
+  const wasmCapCandidates = effectiveDeterministic
+    ? ['gerry_sim_deterministic.wasm', 'gerry_sim_baseline.wasm', 'gerry_sim_simd128.wasm']
+    : ['gerry_sim_simd128.wasm', 'gerry_sim_baseline.wasm', 'gerry_sim_deterministic.wasm'];
+  for (const wasmName of wasmCapCandidates) {
+    const wasmCand = resolve(wasmDir, wasmName);
+    if (!existsSync(wasmCand) || !statSync(wasmCand).isFile()) continue;
+    try {
+      const mod = await WebAssembly.compile(readFileSync(wasmCand));
+      const inst = await WebAssembly.instantiate(mod, {});
+      if (typeof inst.exports.sim_build_caps === 'function') {
+        const caps = Number(inst.exports.sim_build_caps()) >>> 0;
+        probedDeterministicCap = (caps & SIM_CAP_DETERMINISTIC) !== 0;
+        break;
+      }
+    } catch {
+      // try next Wasm candidate
+    }
+  }
+
+  const currentWasmDeterministic =
+    typeof deps.createHeadlessGame === 'function' && typeof run1.deterministicWasm === 'boolean'
+      ? Boolean(run1.deterministicWasm)
+      : probedDeterministicCap !== null
+        ? Boolean(probedDeterministicCap && run1.deterministicWasm !== false)
+        : Boolean(run1.deterministicWasm ?? effectiveDeterministic);
+
+  if (
+    bugReportBundle &&
+    typeof bugReportBundle.abi?.deterministicWasm === 'boolean' &&
+    bugReportBundle.abi.deterministicWasm !== currentWasmDeterministic
+  ) {
+    diagnostics.push({
+      code: 'GE_SIM_BUGREPORT_DETERMINISTIC_MISMATCH',
+      severity: 'warn',
+      path: '/trace',
+      message: `Bug report recorded with abi.deterministicWasm=${bugReportBundle.abi.deterministicWasm}, whereas current Wasm runtime has deterministicWasm=${currentWasmDeterministic}.`,
+      hint: 'Pass --assert-determinism (or use matching Wasm build) if comparing float/SIMD state hashes.',
+    });
+  }
+
   if (options.audioDsp && run1.audioProof?.metrics?.nonFiniteSamples > 0) {
     pushDiag(
       'error',
@@ -1391,6 +1483,17 @@ export async function runSim(options = {}, deps = {}) {
       gameplaySource: isAbsolute(gameplaySource) ? resolveCanonicalPath(gameplaySource) : gameplaySource,
       entryPath: absEntry,
       ...(scenePath ? { scenePath } : {}),
+      ...(bugReportBundle
+        ? {
+            bugReport: {
+              schema: bugReportBundle.schema,
+              truthHash: bugReportBundle.truthHash ?? null,
+              abiVersionHex: bugReportBundle.abi?.abiVersionHex ?? null,
+              recordedDeterministicWasm: bugReportBundle.abi?.deterministicWasm ?? null,
+              currentWasmDeterministic,
+            },
+          }
+        : {}),
       ...(recordOutPath ? { recordPath: recordOutPath } : {}),
       ...(run1.snapshotSummary ? { snapshot: run1.snapshotSummary } : {}),
       audioEvents: run1.audioEvents,
@@ -1415,7 +1518,51 @@ export async function runSimCommand(argv, options = {}) {
   let parsed;
   try {
     parsed = parseSimArgs(argv);
-    if (parsed.help || parsed.positionals.length === 0) {
+    let entryArg = parsed.positionals[0];
+    let autoScene = parsed.scene;
+    if (!entryArg && parsed.trace) {
+      const cmdCwd = resolve(options.cwd ?? process.cwd());
+      const cmdRoot = parsed.root ? resolve(cmdCwd, parsed.root) : findProjectRoot(cmdCwd);
+      const rawTraceAbs = resolve(cmdCwd, parsed.trace);
+      let reportedEntry = null;
+      let reportedScene = null;
+      if (existsSync(rawTraceAbs) && statSync(rawTraceAbs).isFile()) {
+        try {
+          const rawPeek = JSON.parse(readFileSync(rawTraceAbs, 'utf8'));
+          assertNoPrototypePollution(rawPeek, rawTraceAbs);
+          if (rawPeek?.schema === 'gerry.bugreport/1') {
+            reportedEntry = rawPeek.environment?.entryPath ?? null;
+            reportedScene = rawPeek.environment?.scenePath ?? null;
+          }
+        } catch {
+          // runSim will emit structured JSON validation error if malformed
+        }
+      }
+      const entryCandidates = [
+        reportedEntry,
+        'src/game.ts',
+        'src/game.mts',
+        'src/game.mjs',
+        'src/game.js',
+        'src/main.ts',
+        'src/main.mjs',
+      ].filter((p) => typeof p === 'string' && p.length > 0);
+      for (const cand of entryCandidates) {
+        const absCand = resolve(cmdRoot, cand);
+        if (isPathWithinRoot(absCand, cmdRoot) && existsSync(absCand) && statSync(absCand).isFile()) {
+          entryArg = absCand;
+          break;
+        }
+      }
+      if (!autoScene && typeof reportedScene === 'string' && reportedScene.length > 0) {
+        const absScene = resolve(cmdRoot, reportedScene);
+        if (isPathWithinRoot(absScene, cmdRoot) && existsSync(absScene) && statSync(absScene).isFile()) {
+          autoScene = reportedScene;
+        }
+      }
+    }
+
+    if (parsed.help || !entryArg) {
       if (!options.quiet && !parsed.json) {
         console.log(
           'Usage: gerry sim <entry.ts|mjs[#export]> [--scene <path>] [--export <name>] [--ticks <N>] [--seed <N>] [--dim <2|3>] [--wasm-dir <dir>] [--trace <in>] [--record <out>] [--assert-determinism] [--spatial-check] [--settle-ticks <N>] [--nav-pairs <x0,z0,x1,z1;...>] [--audio-dsp] [--strict] [--timing] [--json]',
@@ -1424,16 +1571,16 @@ export async function runSimCommand(argv, options = {}) {
       if (parsed.help) return EXIT_OK;
       throw new Error('Missing simulation entry file (<entry.ts|mjs>).');
     }
-    if (parsed.positionals.length !== 1) {
+    if (parsed.positionals.length > 1) {
       throw new Error(`'gerry sim' expects 1 <entry.ts|mjs> file, got ${parsed.positionals.length}.`);
     }
 
     const res = await runSim(
       {
-        entry: parsed.positionals[0],
+        entry: entryArg,
         cwd: options.cwd,
         root: parsed.root,
-        scene: parsed.scene,
+        scene: autoScene,
         ticks: parsed.ticks,
         seed: parsed.seed,
         dim: parsed.dim,

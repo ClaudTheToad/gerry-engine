@@ -578,6 +578,8 @@ export async function runParityCliCommand(
         includeDoctor: boolFlag('no-doctor') ? false : true,
         includeWasm: boolFlag('no-wasm') ? false : true,
         includeTruth: boolFlag('no-truth') ? false : true,
+        bundleDir: strFlag('bundle') ?? strFlag('bundle-dir') ?? strFlag('bundleDir'),
+        maxEntryBytes: numFlag('max-entry-bytes') ?? numFlag('maxEntryBytes'),
         timing: parsed.timing,
       });
     } else if (sub === 'preflight') {

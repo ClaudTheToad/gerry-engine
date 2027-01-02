@@ -1,4 +1,4 @@
-# Gerry Engine v0.6.2 — Game Builder Index (`llms.txt`)
+# Gerry Engine v0.6.6 — Game Builder Index (`llms.txt`)
 
 > High-throughput 3D & 2D WebGPU + zero-glue Rust/Wasm engine (`MIT`). Write gameplay in `defineGame()` (Dedicated Worker in Mode A, DOM-free), boot lazily via `createGame()`, and verify deterministically via `gerry` CLI `--json`.
 
@@ -27,6 +27,8 @@
   - Main thread (`src/main.ts`) dynamically imports `@gerry-engine/gameplay` and passes `worker: () => new Worker(...)` + `game: () => import('./game')` (or shared `manifest` so `actions` register eagerly without `GE_E001`/`GE_E002`). Import Look-Dev metadata from `@gerry-engine/runtime/look` (0 Three.js).
   - Worker (`src/game.worker.ts`) calls `hostGameWorker(() => import('./game'))` from `@gerry-engine/gameplay/worker`.
   - Declare typed commands via `commands: { setRate: cmd<number, number>() }` in manifest; handle in `g.commands.on('setRate', v => ...)` and invoke via `game.send(...)` or `await game.call(...)`.
+- **v0.6.5 Polish, Boot Curtain & LOD Streaming**: Configure `polish`, `lockCull`, `loadingScreen`, and `onBootProgress` on `CreateGameOptions` (`@gerry-engine/ui-layer/loading-curtain`), toggle `?lockCull=1` / `?polish=0` / `?governor=off|mobile|all`, call `game.setLockCull()`, and read `game.getMetrics()` (`frameP95Ms`, `gpuP95Ms`, `hitchCount`, `totalDrawCalls`, `compileDrawMiss`, `polishRenderScale`, `polishVramUsedKiB`). Secondary `chunk.lodUrls[1..]` stream lazily under `2Q-SIEVE!` unless `preloadAllLods: true`.
+- **v0.6.6 ABI v4 & `gerry.bugreport/1`**: ABI `0x0004_0000` (`sim` & `dsp`); export redacted diagnostic + trace bundles (`Export Bug Bundle` / `handle.exportBugReport()` / `gerry bugreport`) and replay in one command via `gerry sim --trace <bundle.json>`.
 - **v0.6.1 Look-Dev, Surface Quality & VFX**:
   - Apply presets (`foundry-breach`, `golden-hour`, `alpine-daylight`, `overcast-noir`, `neon-cyber`, `studio-clean`) via `g.scene.applyLookPreset(...)`, live patches (`sky`, `fog`, `post` w/ `smaa`, `ssao`, `contactShadows`, `bloom.mode: 'dual'`, `godrays`, `sharpen`, `probes`) via `g.scene.setLook(...)`.
   - Use zero-fetch `material: { materialPreset, antiTiling: 'hex', specularAa: true }` on shapes/chunks, and `g.vfx` (`burst`, `spawnEmitter`, `attachTrail`, `spawnTrail`, `clear`) for lazy WebGPU compute / WebGL 2 CPU particles & ribbons.

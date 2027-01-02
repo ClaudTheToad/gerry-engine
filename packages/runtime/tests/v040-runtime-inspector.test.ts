@@ -445,7 +445,7 @@ describe('@gerry-engine/runtime v0.4.0 Wave 2 (.gscnb, warmup/indirect, init aud
     }
   });
 
-  it('forwards indirect culling options to EngineRenderer, calls warmupScenePipelinesAsync() after onInit before Frame 0, and prevents duplicate init audio enqueue', async () => {
+  it('forwards indirect culling options to EngineRenderer, calls warmupBootPipelinesAsync() after onInit before Frame 0, and prevents duplicate init audio enqueue', async () => {
     const mem = new WebAssembly.Memory({ initial: 2 });
     const callOrder: string[] = [];
     const packetPtr = 512;
@@ -551,14 +551,31 @@ describe('@gerry-engine/runtime v0.4.0 Wave 2 (.gscnb, warmup/indirect, init aud
 
     vi.spyOn(core.renderer, 'init').mockResolvedValue('webgl2');
     const warmupSpy = vi
-      .spyOn(core.renderer, 'warmupScenePipelinesAsync')
+      .spyOn(core.renderer, 'warmupBootPipelinesAsync')
       .mockImplementation(async () => {
-        callOrder.push('warmupScenePipelinesAsync');
+        callOrder.push('warmupBootPipelinesAsync');
+        return {
+          backend: 'webgl2',
+          timedOut: false,
+          elapsedMs: 0,
+          budgetMs: 0,
+          preinstantiatedShellCount: 0,
+          compiledPostPassCount: 0,
+          vfxPrewarmed: false,
+          webglWarmupRendered: false,
+          stageCounts: [0, 0, 0, 0, 0],
+        };
       });
     vi.spyOn(core.renderer, 'renderFromWasm').mockImplementation(() => {
       callOrder.push('renderFromWasm:Frame0');
       return {
+        abiVersion: 0x0004_0000,
         frameIndex: 1,
+        frameEpoch: 1,
+        simTick: 1,
+        totalEntityCount: 0,
+        frameFlags: 0,
+        entityMetaByteOffset: 0,
         interpAlpha: 0,
         visibleInstanceCount: 0,
         activeBucketCount: 0,
@@ -568,6 +585,14 @@ describe('@gerry-engine/runtime v0.4.0 Wave 2 (.gscnb, warmup/indirect, init aud
         cameraPosition: [0, 0, 0],
         cameraFar: 1000,
         cameraQuat: [0, 0, 0, 1],
+        stateHashLo: 0,
+        stateHashHi: 0,
+        cameraFovYRad: Math.PI / 3,
+        cameraAspect: 16 / 9,
+        cameraNear: 0.1,
+        subpixelCulledCount: 0,
+        cullDurationUsQ8: 0,
+        physicsAwakeCount: 0,
       };
     });
     vi.spyOn(core.renderer, 'dispose').mockResolvedValue(undefined);
@@ -577,7 +602,7 @@ describe('@gerry-engine/runtime v0.4.0 Wave 2 (.gscnb, warmup/indirect, init aud
     // Warmup ran right after onInit and BEFORE Frame 0 renderFromWasm
     expect(warmupSpy).toHaveBeenCalledOnce();
     const onInitIdx = callOrder.indexOf('onInit_done');
-    const warmupIdx = callOrder.indexOf('warmupScenePipelinesAsync');
+    const warmupIdx = callOrder.indexOf('warmupBootPipelinesAsync');
     const frame0Idx = callOrder.indexOf('renderFromWasm:Frame0');
     expect(onInitIdx).toBeGreaterThan(-1);
     expect(warmupIdx).toBeGreaterThan(onInitIdx);

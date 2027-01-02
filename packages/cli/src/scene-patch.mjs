@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { atomicWriteFile, sha256Buffer } from './fs-utils.mjs';
+import { assertNoPrototypePollution, atomicWriteFile, sha256Buffer } from './fs-utils.mjs';
 import { inspectSceneObject } from './inspect.mjs';
 import {
   isPathWithinRoot,
@@ -12,6 +12,8 @@ import {
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export { assertNoPrototypePollution };
 
 const SUPPORTED_PATCH_OPS = new Set([
   'upsert_entity',
@@ -25,32 +27,6 @@ const SUPPORTED_PATCH_OPS = new Set([
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-/**
- * Recursively rejects `__proto__`, `constructor`, and `prototype` own/custom-proto keys
- * to prevent prototype pollution from untrusted agent or JSON payloads.
- */
-export function assertNoPrototypePollution(value, ptr = '/') {
-  if (value === null || typeof value !== 'object') {
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      assertNoPrototypePollution(value[i], `${ptr}/${i}`);
-    }
-    return;
-  }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
-    throw new Error(`Refusing non-plain object prototype at '${ptr}' (prototype pollution guard).`);
-  }
-  for (const key of Object.getOwnPropertyNames(value)) {
-    if (FORBIDDEN_PROTO_KEYS.has(key)) {
-      throw new Error(`Refusing forbidden property key '${key}' at '${ptr}' (prototype pollution guard).`);
-    }
-    assertNoPrototypePollution(value[key], `${ptr === '/' ? '' : ptr}/${key}`);
-  }
 }
 
 function safeCloneJson(value) {

@@ -3,7 +3,7 @@
 use crate::acoustics::{AcousticScheduler, EndedVoiceEvent};
 use crate::ai::AiWorld;
 use crate::anim::{
-    push_game_event, AnimWorld, ANIM_FLAG_EMIT_EVENTS, ANIM_FLAG_FX_ONLY, ANIM_FLAG_HERO,
+    push_game_event_opt, AnimWorld, ANIM_FLAG_EMIT_EVENTS, ANIM_FLAG_FX_ONLY, ANIM_FLAG_HERO,
     ANIM_FLAG_LOOP, ANIM_FLAG_PLAYING,
 };
 use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
@@ -14,29 +14,35 @@ use crate::nav::{NavCommand, NavWorld};
 use crate::physics::{PhysicsBackend, PhysicsCollisionEvent};
 #[cfg(feature = "vertical-slice")]
 use crate::slice::SliceWorld;
-use crate::world_sim::PlayerCameraState;
+use crate::world_sim::{alloc_default_polish_world, PlayerCameraState};
 use gerry_abi::{
     AiBudgetConfig, AudioCommandPacket, DynamicShapeSpec, GameCommandBuffer, GameEvent,
     GameEventBuffer, AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_TARGETABLE, AI_BRAIN_NONE, AI_LOD_AUTO,
     AUDIO_WASM_INBOX_CAPACITY, COHORT_AI_ARCHETYPE_MASK, COHORT_AI_ARCHETYPE_SHIFT,
     COHORT_AI_BRAIN_MASK, COHORT_AI_BRAIN_SHIFT, COHORT_AI_FACTION_MASK, COHORT_AI_FACTION_SHIFT,
     COHORT_AI_FLAG_ENABLED, COHORT_AI_FLAG_NAV, COHORT_AI_FLAG_TARGETABLE, COHORT_AI_LOD_MASK,
-    COHORT_AI_LOD_SHIFT, DYNAMIC_SHAPE_CAPSULE, DYNAMIC_SHAPE_CYLINDER, DYNAMIC_SHAPE_SPHERE,
-    GAME_CMD_CAPACITY, GAME_CMD_MAGIC, GAME_EVENT_CAPACITY, GAME_EVENT_COLLISION_START,
-    GAME_EVENT_COLLISION_STOP, GAME_EVENT_MAGIC, GAME_EVENT_SPAWN_FAILED, GAME_EVENT_VOICE_ENDED,
-    GAME_MAX_COHORTS, GAME_MAX_DYNAMIC_SHAPES, GAME_NONE_ENTITY, GAME_OP_AI_CONFIGURE,
-    GAME_OP_AI_INFLUENCE_STAMP, GAME_OP_APPLY_IMPULSE, GAME_OP_CHAR_CREATE, GAME_OP_CHAR_MOVE,
-    GAME_OP_CHAR_REMOVE, GAME_OP_DESPAWN, GAME_OP_JOINT_CREATE, GAME_OP_JOINT_REMOVE,
-    GAME_OP_JOINT_SET_MOTOR, GAME_OP_NAV_ASSIGN, GAME_OP_NAV_CONFIGURE, GAME_OP_NAV_GOAL_ADD,
-    GAME_OP_NAV_RELEASE, GAME_OP_NAV_SET_AVOIDANCE, GAME_OP_NAV_SET_GOAL,
-    GAME_OP_NAV_SET_TILED_GOAL, GAME_OP_NAV_STAMP_CIRCLE, GAME_OP_NAV_UNSTAMP, GAME_OP_NOP,
-    GAME_OP_PLAY_SOUND_3D, GAME_OP_SCENE_GROUP_SET, GAME_OP_SET_ANG_VEL, GAME_OP_SET_BODY_CONFIG,
-    GAME_OP_SET_CAMERA_MODE, GAME_OP_SET_CAMERA_POSE, GAME_OP_SET_ENTITY_FLAGS,
-    GAME_OP_SET_GRAVITY, GAME_OP_SET_LIN_VEL, GAME_OP_SET_LOCAL_POSE, GAME_OP_SET_PARENT,
-    GAME_OP_SLICE_BREACH_DOOR, GAME_OP_SLICE_RESTART, GAME_OP_SPAWN_BODY, GAME_OP_SPAWN_LIGHT,
-    GAME_OP_STOP_VOICE, GAME_OP_TELEPORT, GERRY_ABI_VERSION, SPAWN_FLAG_COLLISION_EVENTS,
-    SPAWN_FLAG_RENDERABLE, SPAWN_FLAG_SLEEPING, SPAWN_FLAG_TIER_B, WORLD_FLAG_BUILTIN_PLAYER,
+    COHORT_AI_LOD_SHIFT, DEBUG_MASK_ALL, DYNAMIC_SHAPE_CAPSULE, DYNAMIC_SHAPE_CYLINDER,
+    DYNAMIC_SHAPE_SPHERE, GAME_CMD_CAPACITY, GAME_CMD_MAGIC, GAME_EVENT_CAPACITY,
+    GAME_EVENT_COLLISION_START, GAME_EVENT_COLLISION_STOP, GAME_EVENT_MAGIC,
+    GAME_EVENT_SPAWN_FAILED, GAME_EVENT_VOICE_ENDED, GAME_MAX_COHORTS, GAME_MAX_DYNAMIC_SHAPES,
+    GAME_NONE_ENTITY, GAME_OP_AI_CONFIGURE, GAME_OP_AI_INFLUENCE_STAMP, GAME_OP_AI_SET_DEBUG_MASK,
+    GAME_OP_APPLY_IMPULSE, GAME_OP_CHAR_CREATE, GAME_OP_CHAR_MOVE, GAME_OP_CHAR_REMOVE,
+    GAME_OP_DESPAWN, GAME_OP_JOINT_CREATE, GAME_OP_JOINT_REMOVE, GAME_OP_JOINT_SET_MOTOR,
+    GAME_OP_NAV_ASSIGN, GAME_OP_NAV_CONFIGURE, GAME_OP_NAV_GOAL_ADD, GAME_OP_NAV_RELEASE,
+    GAME_OP_NAV_SET_AVOIDANCE, GAME_OP_NAV_SET_GOAL, GAME_OP_NAV_SET_TILED_GOAL,
+    GAME_OP_NAV_STAMP_CIRCLE, GAME_OP_NAV_UNSTAMP, GAME_OP_NOP, GAME_OP_PLAY_SOUND_3D,
+    GAME_OP_POLISH_LOCK_CULL, GAME_OP_POLISH_SET_BUCKET_LOD_SPEC, GAME_OP_POLISH_SET_CULL_POLICY,
+    GAME_OP_POLISH_SET_GOVERNOR_CFG, GAME_OP_RANGE_POLISH_MAX, GAME_OP_RANGE_POLISH_MIN,
+    GAME_OP_SCENE_GROUP_SET, GAME_OP_SET_ANG_VEL, GAME_OP_SET_BODY_CONFIG, GAME_OP_SET_CAMERA_MODE,
+    GAME_OP_SET_CAMERA_POSE, GAME_OP_SET_ENTITY_FLAGS, GAME_OP_SET_GRAVITY, GAME_OP_SET_LIN_VEL,
+    GAME_OP_SET_LOCAL_POSE, GAME_OP_SET_PARENT, GAME_OP_SLICE_BREACH_DOOR, GAME_OP_SLICE_RESTART,
+    GAME_OP_SPAWN_BODY, GAME_OP_SPAWN_LIGHT, GAME_OP_STOP_VOICE, GAME_OP_TELEPORT,
+    GERRY_ABI_VERSION, POLISH_CULL_POLICY_FLAG_FORCE_EVAL, POLISH_CULL_POLICY_FLAG_PER_ENTITY_LOD,
+    POLISH_CULL_POLICY_FLAG_SUBPIXEL, POLISH_GOVERNOR_CFG_FLAG_DETERMINISTIC_LOCK,
+    POLISH_MAX_BUCKET_SPECS, POLISH_Q8_ONE, SPAWN_FLAG_COLLISION_EVENTS, SPAWN_FLAG_RENDERABLE,
+    SPAWN_FLAG_SLEEPING, SPAWN_FLAG_TIER_B, WORLD_FLAG_BUILTIN_PLAYER,
 };
+use gerry_polish::{BucketLodSpec, GovernorConfig, GovernorMode, PolishWorld};
 use glam::{Quat, Vec3};
 
 /// Custom gameplay command opcode (`14`, inside `0..=63` API domain) setting an entity's VAT clip.
@@ -45,6 +51,14 @@ pub const GAME_OP_SET_ANIM_CLIP: u8 = 14;
 pub const ENTITY_FLAG_EXT_LOD_CROWD: u32 = 1 << 4;
 /// Extended entity flag (`SetEntityFlags` bit 5) marking an entity hero-eligible for `RenderHeroTable`.
 pub const ENTITY_FLAG_EXT_HERO: u32 = 1 << 5;
+
+/// Outcome of draining and validating [`GameCommandBuffer`] on tick ingress.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CommandDrainOutcome {
+    pub applied: u32,
+    pub dropped: u32,
+    pub invalid_header: bool,
+}
 
 #[inline]
 fn decode_snorm16_quat(q16: [i16; 4]) -> [f32; 4] {
@@ -170,19 +184,95 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
     tick: u32,
     pending_slice_restart: &mut bool,
 ) -> u32 {
-    if cmd_buf.header.magic != GAME_CMD_MAGIC {
+    let mut no_polish: Option<Box<PolishWorld>> = None;
+    let mut no_lock: Option<(Vec3, Quat)> = None;
+    let mut dbg_mask = ai.as_ref().map_or(0, |a| a.budget.debug_mask);
+    drain_and_apply_commands_with_polish(
+        cmd_buf,
+        Some(events),
+        entities,
+        aosoa,
+        physics,
+        acoustics,
+        nav,
+        ai,
+        ai_budget,
+        seed,
+        cohort_ai_words,
+        anim,
+        hierarchy,
+        &mut no_polish,
+        &mut no_lock,
+        &mut dbg_mask,
+        #[cfg(feature = "vertical-slice")]
+        slice,
+        camera,
+        world_flags,
+        shape_specs,
+        shape_count,
+        outbox,
+        tick,
+        pending_slice_restart,
+    )
+    .applied
+}
+
+/// Drains `cmd_buf` in deterministic ring order, including on-demand `gerry-polish` commands.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drain_and_apply_commands_with_polish<B: PhysicsBackend>(
+    cmd_buf: &mut GameCommandBuffer,
+    mut events: Option<&mut GameEventBuffer>,
+    entities: Option<&mut EntityRegistry>,
+    aosoa: &mut AoSoAWorld,
+    physics: &mut B,
+    acoustics: &mut AcousticScheduler,
+    nav: &mut Option<Box<NavWorld>>,
+    ai: &mut Option<Box<AiWorld>>,
+    ai_budget: AiBudgetConfig,
+    seed: u32,
+    cohort_ai_words: &[u32; GAME_MAX_COHORTS],
+    anim: Option<&mut AnimWorld>,
+    hierarchy: &mut Option<Box<TransformHierarchy>>,
+    polish: &mut Option<Box<PolishWorld>>,
+    locked_cull_pose: &mut Option<(Vec3, Quat)>,
+    debug_draw_mask: &mut u32,
+    #[cfg(feature = "vertical-slice")] slice: Option<&mut SliceWorld>,
+    camera: &mut PlayerCameraState,
+    world_flags: &mut u32,
+    shape_specs: &[DynamicShapeSpec; GAME_MAX_DYNAMIC_SHAPES],
+    shape_count: usize,
+    outbox: &mut [AudioCommandPacket; AUDIO_WASM_INBOX_CAPACITY],
+    tick: u32,
+    pending_slice_restart: &mut bool,
+) -> CommandDrainOutcome {
+    // Allow pristine zeroed rings (`count == 0`, zero magic/version) to initialize lazily;
+    // reject any corrupt header or mismatched `abi_version != GERRY_ABI_VERSION` on ingress.
+    if cmd_buf.header.magic == 0 && cmd_buf.header.abi_version == 0 && cmd_buf.header.count == 0 {
         cmd_buf.header.magic = GAME_CMD_MAGIC;
         cmd_buf.header.abi_version = GERRY_ABI_VERSION;
         cmd_buf.header.capacity = GAME_CMD_CAPACITY as u32;
         cmd_buf.header.count = 0;
-        return 0;
+        return CommandDrainOutcome::default();
+    }
+    if cmd_buf.header.magic != GAME_CMD_MAGIC || cmd_buf.header.abi_version != GERRY_ABI_VERSION {
+        let cap = (cmd_buf.header.capacity as usize).min(GAME_CMD_CAPACITY);
+        let dropped = (cmd_buf.header.count as usize).min(cap) as u32;
+        cmd_buf.header.magic = GAME_CMD_MAGIC;
+        cmd_buf.header.abi_version = GERRY_ABI_VERSION;
+        cmd_buf.header.capacity = GAME_CMD_CAPACITY as u32;
+        cmd_buf.header.count = 0;
+        return CommandDrainOutcome {
+            applied: 0,
+            dropped,
+            invalid_header: true,
+        };
     }
 
     let cap = (cmd_buf.header.capacity as usize).min(GAME_CMD_CAPACITY);
     let count = (cmd_buf.header.count as usize).min(cap);
     if count == 0 {
         cmd_buf.header.count = 0;
-        return 0;
+        return CommandDrainOutcome::default();
     }
 
     let mut applied = 0u32;
@@ -202,8 +292,8 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                 let sp = unsafe { cmd.payload.spawn };
                 let shape_id = cmd.aux16;
                 let Some(reg) = entities_opt.as_deref_mut() else {
-                    push_game_event(
-                        events,
+                    push_game_event_opt(
+                        events.as_deref_mut(),
                         GameEvent {
                             kind: GAME_EVENT_SPAWN_FAILED,
                             flags: 0,
@@ -218,8 +308,8 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                     continue;
                 };
                 let Some(entity_idx) = reg.index_of_live(cmd.target) else {
-                    push_game_event(
-                        events,
+                    push_game_event_opt(
+                        events.as_deref_mut(),
                         GameEvent {
                             kind: GAME_EVENT_SPAWN_FAILED,
                             flags: 1,
@@ -244,8 +334,8 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                         ai.as_deref_mut(),
                         hierarchy.as_deref_mut(),
                     );
-                    push_game_event(
-                        events,
+                    push_game_event_opt(
+                        events.as_deref_mut(),
                         GameEvent {
                             kind: GAME_EVENT_SPAWN_FAILED,
                             flags: 2,
@@ -268,8 +358,8 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                         ai.as_deref_mut(),
                         hierarchy.as_deref_mut(),
                     );
-                    push_game_event(
-                        events,
+                    push_game_event_opt(
+                        events.as_deref_mut(),
                         GameEvent {
                             kind: GAME_EVENT_SPAWN_FAILED,
                             flags: 3,
@@ -311,8 +401,8 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                         ai.as_deref_mut(),
                         hierarchy.as_deref_mut(),
                     );
-                    push_game_event(
-                        events,
+                    push_game_event_opt(
+                        events.as_deref_mut(),
                         GameEvent {
                             kind: GAME_EVENT_SPAWN_FAILED,
                             flags: 4,
@@ -355,8 +445,8 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
             GAME_OP_SPAWN_LIGHT => {
                 let sp = unsafe { cmd.payload.spawn };
                 let Some(reg) = entities_opt.as_deref_mut() else {
-                    push_game_event(
-                        events,
+                    push_game_event_opt(
+                        events.as_deref_mut(),
                         GameEvent {
                             kind: GAME_EVENT_SPAWN_FAILED,
                             flags: 0,
@@ -371,8 +461,8 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                     continue;
                 };
                 let Some(entity_idx) = reg.index_of_live(cmd.target) else {
-                    push_game_event(
-                        events,
+                    push_game_event_opt(
+                        events.as_deref_mut(),
                         GameEvent {
                             kind: GAME_EVENT_SPAWN_FAILED,
                             flags: 1,
@@ -526,6 +616,11 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                 let looping = (cmd.flags & 0x40) != 0;
                 let duration_ticks = if looping { 0 } else { sp.duration_ticks.max(1) };
                 let base_gain = (sp.gain_unorm16 as f32) * (1.0 / 65535.0);
+                let pitch_q4_12 = if sp.pitch_q8_8 == 0 {
+                    gerry_abi::AUDIO_PITCH_Q4_12_ONE
+                } else {
+                    sp.pitch_q8_8.saturating_mul(16)
+                };
                 let fade_samples =
                     (sp.fade_ms as u32).saturating_mul(48).min(u16::MAX as u32) as u16;
                 let voice_token = (cmd.target & 0xFFFF) as u16;
@@ -545,7 +640,7 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                     attached_idx,
                     sp.pos,
                     base_gain,
-                    sp.pitch_q8_8,
+                    pitch_q4_12,
                     duration_ticks,
                     fade_samples,
                     tick,
@@ -913,11 +1008,39 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                 }
             }
 
+            GAME_OP_AI_SET_DEBUG_MASK => {
+                // SAFETY: `AiPayload` is `Pod` union arm covering bytes `8..32`.
+                let ap = unsafe { cmd.payload.ai };
+                *debug_draw_mask = ap.arg0 & DEBUG_MASK_ALL;
+                if let Some(ai_world) = ai.as_deref_mut() {
+                    let _ = ai_world.apply_command(
+                        &cmd,
+                        entities_opt.as_deref(),
+                        aosoa,
+                        events.as_deref_mut(),
+                        tick,
+                    );
+                }
+            }
+
             GAME_OP_AI_CONFIGURE..=GAME_OP_AI_INFLUENCE_STAMP => {
+                let mut init_budget = ai_budget;
+                if *debug_draw_mask != 0 && init_budget.debug_mask == 0 {
+                    init_budget.debug_mask = *debug_draw_mask;
+                }
                 let ai_world =
-                    ai.get_or_insert_with(|| AiWorld::boxed_with_budget(ai_budget, seed));
+                    ai.get_or_insert_with(|| AiWorld::boxed_with_budget(init_budget, seed));
                 ai_world.use_xy = physics.static_scene().ground_axes()[1] == 1;
-                let _ = ai_world.apply_command(&cmd, entities_opt.as_deref(), aosoa, events, tick);
+                let _ = ai_world.apply_command(
+                    &cmd,
+                    entities_opt.as_deref(),
+                    aosoa,
+                    events.as_deref_mut(),
+                    tick,
+                );
+                if cmd.opcode == GAME_OP_AI_CONFIGURE && ai_world.budget.debug_mask != 0 {
+                    *debug_draw_mask = ai_world.budget.debug_mask;
+                }
             }
 
             GAME_OP_SCENE_GROUP_SET => {
@@ -937,13 +1060,219 @@ pub fn drain_and_apply_commands<B: PhysicsBackend>(
                 }
             }
 
+            GAME_OP_RANGE_POLISH_MIN..=GAME_OP_RANGE_POLISH_MAX => {
+                let fov_y = camera.fov_y_rad;
+                let pw = polish.get_or_insert_with(|| alloc_default_polish_world(fov_y));
+                match cmd.opcode {
+                    GAME_OP_POLISH_SET_BUCKET_LOD_SPEC => {
+                        if (cmd.target as usize) < POLISH_MAX_BUCKET_SPECS {
+                            let spec_in = unsafe { cmd.payload.polish_lod };
+                            let bound_radius =
+                                if spec_in.bound_radius.is_finite() && spec_in.bound_radius > 0.0 {
+                                    spec_in.bound_radius
+                                } else {
+                                    BucketLodSpec::DEFAULT.bound_radius
+                                };
+                            let simplify_scale = if spec_in.simplify_scale.is_finite()
+                                && spec_in.simplify_scale > 0.0
+                            {
+                                spec_in.simplify_scale
+                            } else {
+                                1.0
+                            };
+                            let lod1_error =
+                                if spec_in.lod1_error.is_finite() && spec_in.lod1_error > 0.0 {
+                                    spec_in.lod1_error
+                                } else {
+                                    0.0
+                                };
+                            let lod2_error =
+                                if spec_in.lod2_error.is_finite() && spec_in.lod2_error > 0.0 {
+                                    spec_in.lod2_error.max(lod1_error)
+                                } else {
+                                    0.0
+                                };
+                            let subpixel_min_px = if spec_in.subpixel_min_px.is_finite()
+                                && spec_in.subpixel_min_px > 0.0
+                            {
+                                spec_in.subpixel_min_px
+                            } else {
+                                pw.cull_policy.default_subpixel_min_px
+                            };
+                            let max_distance =
+                                if spec_in.max_distance.is_finite() && spec_in.max_distance > 0.0 {
+                                    spec_in.max_distance
+                                } else {
+                                    0.0
+                                };
+                            let hysteresis_ratio = if cmd.aux16 > 0 {
+                                ((cmd.aux16 as f32) * 1.0e-4).clamp(0.0, 0.90)
+                            } else {
+                                pw.cull_policy.default_hysteresis_ratio
+                            };
+                            pw.set_bucket_spec(
+                                cmd.target as u8,
+                                BucketLodSpec {
+                                    bound_radius,
+                                    simplify_scale,
+                                    lod_errors: [0.0, lod1_error, lod2_error],
+                                    subpixel_min_px,
+                                    max_distance,
+                                    hysteresis_ratio,
+                                },
+                            );
+                            pw.lod_state.trigger_full_eval(1);
+                        }
+                    }
+
+                    GAME_OP_POLISH_SET_GOVERNOR_CFG => {
+                        let gc = unsafe { cmd.payload.polish_gov };
+                        let target_frame_us = if gc.target_frame_us > 0 {
+                            gc.target_frame_us
+                        } else {
+                            pw.telemetry.target_frame_us()
+                        };
+                        pw.telemetry.set_target_frame_us(target_frame_us);
+                        let det_lock = cfg!(feature = "deterministic")
+                            || (gc.flags & POLISH_GOVERNOR_CFG_FLAG_DETERMINISTIC_LOCK) != 0;
+                        let lod_min = if gc.lod_bias_min_q8 > 0 {
+                            gc.lod_bias_min_q8.clamp(192, POLISH_Q8_ONE)
+                        } else {
+                            GovernorConfig::DEFAULT_LOD_BIAS_MIN_Q8
+                        };
+                        let lod_max = if gc.lod_bias_max_q8 > 0 {
+                            gc.lod_bias_max_q8.clamp(POLISH_Q8_ONE, 384)
+                        } else {
+                            GovernorConfig::DEFAULT_LOD_BIAS_MAX_Q8
+                        };
+                        let gov_cfg = GovernorConfig {
+                            mode: GovernorMode::from_u8(gc.mode),
+                            is_mobile: pw.governor.config().is_mobile,
+                            deterministic_lock: det_lock,
+                            target_frame_us,
+                            render_scale_min_q8: if gc.render_scale_min_q8 > 0 {
+                                gc.render_scale_min_q8.clamp(171, POLISH_Q8_ONE)
+                            } else {
+                                GovernorConfig::DEFAULT_RENDER_SCALE_MIN_Q8
+                            },
+                            lod_bias_min_q8: lod_min,
+                            lod_bias_max_q8: lod_max,
+                            vfx_budget_min_q8: if gc.vfx_budget_min_q8 > 0 {
+                                gc.vfx_budget_min_q8.clamp(64, POLISH_Q8_ONE)
+                            } else {
+                                GovernorConfig::DEFAULT_VFX_BUDGET_MIN_Q8
+                            },
+                            downgrade_frames: if gc.downgrade_frames > 0 {
+                                gc.downgrade_frames
+                            } else {
+                                GovernorConfig::DEFAULT_DOWNGRADE_FRAMES
+                            },
+                            upgrade_frames: if gc.upgrade_frames > 0 {
+                                gc.upgrade_frames
+                            } else {
+                                GovernorConfig::DEFAULT_UPGRADE_FRAMES
+                            },
+                            cooldown_frames: if gc.cooldown_frames > 0 {
+                                gc.cooldown_frames
+                            } else {
+                                GovernorConfig::DEFAULT_COOLDOWN_FRAMES
+                            },
+                        };
+                        pw.governor.configure(gov_cfg);
+                        if gc.vram_budget_kib > 0 {
+                            pw.residency.set_vram_budget_bytes(
+                                (gc.vram_budget_kib as u64).saturating_mul(1024),
+                            );
+                        }
+                    }
+
+                    GAME_OP_POLISH_SET_CULL_POLICY => {
+                        let cp = unsafe { cmd.payload.polish_cull };
+                        let next_h =
+                            if cp.viewport_height_px.is_finite() && cp.viewport_height_px > 1.0 {
+                                cp.viewport_height_px
+                            } else {
+                                pw.viewport_height_px
+                            };
+                        let next_tan =
+                            if cp.tan_half_fov_y.is_finite() && cp.tan_half_fov_y > 1.0e-5 {
+                                cp.tan_half_fov_y
+                            } else {
+                                pw.tan_half_fov_y
+                            };
+                        pw.set_projection(next_h, next_tan);
+                        pw.cull_policy.subpixel_cull_enabled =
+                            (cp.policy_flags & POLISH_CULL_POLICY_FLAG_SUBPIXEL) != 0;
+                        pw.cull_policy.per_entity_lod_enabled =
+                            (cp.policy_flags & POLISH_CULL_POLICY_FLAG_PER_ENTITY_LOD) != 0;
+                        if cp.subpixel_min_px.is_finite() && cp.subpixel_min_px > 0.0 {
+                            pw.cull_policy.default_subpixel_min_px = cp.subpixel_min_px;
+                        }
+                        if cp.hysteresis_ratio.is_finite() && cp.hysteresis_ratio > 0.0 {
+                            pw.cull_policy.default_hysteresis_ratio =
+                                cp.hysteresis_ratio.clamp(0.0, 0.90);
+                        }
+                        if cp.min_dwell_frames > 0 {
+                            pw.cull_policy.min_dwell_frames = cp.min_dwell_frames;
+                        }
+                        if (cp.policy_flags & POLISH_CULL_POLICY_FLAG_FORCE_EVAL) != 0
+                            || cp.viewport_height_px > 1.0
+                            || cp.tan_half_fov_y > 1.0e-5
+                        {
+                            pw.lod_state.trigger_full_eval(1);
+                        }
+                    }
+
+                    GAME_OP_POLISH_LOCK_CULL => {
+                        let lock = cmd.target != 0 || cmd.aux16 != 0;
+                        pw.cull_policy.lock_cull = lock;
+                        if lock {
+                            if (cmd.flags & 1) != 0 {
+                                let pq = unsafe { cmd.payload.pose };
+                                let pos = Vec3::new(
+                                    if pq.pos[0].is_finite() {
+                                        pq.pos[0]
+                                    } else {
+                                        0.0
+                                    },
+                                    if pq.pos[1].is_finite() {
+                                        pq.pos[1]
+                                    } else {
+                                        0.0
+                                    },
+                                    if pq.pos[2].is_finite() {
+                                        pq.pos[2]
+                                    } else {
+                                        0.0
+                                    },
+                                );
+                                let q = decode_snorm16_quat(pq.quat_snorm16);
+                                *locked_cull_pose =
+                                    Some((pos, Quat::from_xyzw(q[0], q[1], q[2], q[3])));
+                            } else {
+                                *locked_cull_pose = Some((camera.curr_pos, camera.orientation()));
+                            }
+                        } else {
+                            *locked_cull_pose = None;
+                            pw.lod_state.trigger_full_eval(1);
+                        }
+                    }
+
+                    _ => {}
+                }
+            }
+
             _ => {}
         }
     }
 
     cmd_buf.header.count = 0;
     cmd_buf.header.applied_total = cmd_buf.header.applied_total.wrapping_add(applied);
-    applied
+    CommandDrainOutcome {
+        applied,
+        dropped: 0,
+        invalid_header: false,
+    }
 }
 
 /// Drains buffered physics collision events & acoustic ended voices into [`GameEventBuffer`]
@@ -955,12 +1284,14 @@ pub fn flush_collision_and_voice_events<B: PhysicsBackend>(
     entities: Option<&EntityRegistry>,
     col_scratch: &mut Vec<PhysicsCollisionEvent>,
     voice_scratch: &mut Vec<EndedVoiceEvent>,
-    events: &mut GameEventBuffer,
+    mut events: Option<&mut GameEventBuffer>,
     tick: u32,
 ) {
     col_scratch.clear();
     let dropped_cols = physics.drain_collision_events(col_scratch);
-    events.header.dropped = events.header.dropped.saturating_add(dropped_cols);
+    if let Some(ev) = events.as_deref_mut() {
+        ev.header.dropped = ev.header.dropped.saturating_add(dropped_cols);
+    }
 
     let resolve_handle = |raw_idx: u32| -> u32 {
         if raw_idx == GAME_NONE_ENTITY {
@@ -973,8 +1304,8 @@ pub fn flush_collision_and_voice_events<B: PhysicsBackend>(
     };
 
     for ce in col_scratch.drain(..) {
-        push_game_event(
-            events,
+        push_game_event_opt(
+            events.as_deref_mut(),
             GameEvent {
                 kind: if ce.started {
                     GAME_EVENT_COLLISION_START
@@ -995,8 +1326,8 @@ pub fn flush_collision_and_voice_events<B: PhysicsBackend>(
     voice_scratch.clear();
     acoustics.drain_ended_voices(voice_scratch);
     for ve in voice_scratch.drain(..) {
-        push_game_event(
-            events,
+        push_game_event_opt(
+            events.as_deref_mut(),
             GameEvent {
                 kind: GAME_EVENT_VOICE_ENDED,
                 flags: 0,

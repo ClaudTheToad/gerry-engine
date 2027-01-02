@@ -31,12 +31,6 @@ pub const NAV_INFO_FLAG_QUEUE_DROPPED: u32 = 1 << 10;
 /// Bit 11: tiled sector flow-field cache (`nav::tiles`) is active.
 pub const NAV_INFO_FLAG_TILED_CACHE: u32 = 1 << 11;
 
-// `NavStats::_reserved` extension word indices (`NavTelemetryExt`, byte offset `40 + 4 * index`).
-/// Cumulative frontier cells dropped due to ring overflow.
-pub const NAV_STATS_EXT_RING_OVERFLOW_DROPPED: usize = 0;
-/// Cumulative nav commands dropped by the pre-init / runtime command queue.
-pub const NAV_STATS_EXT_CMD_QUEUE_DROPPED: usize = 1;
-
 // Flow direction cell values (`0..=7` clockwise from +X East, plus sentinel states).
 pub const NAV_DIR_E: u8 = 0;
 pub const NAV_DIR_SE: u8 = 1;
@@ -67,8 +61,8 @@ pub const NAV_DEBUG_LAYER_FLOW: u32 = 1;
 pub const NAV_DEBUG_LAYER_INTEG: u32 = 2;
 pub const NAV_DEBUG_LAYER_OVERLAY: u32 = 3;
 
-/// 48-byte (`align(16)`) navigation grid configuration & state summary (`sim_nav_info_ptr()`).
-#[repr(C, align(16))]
+/// 64-byte (`align(64)`) navigation grid configuration & state summary (`sim_nav_info_ptr()`).
+#[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct NavInfo {
     /// Offset `0..4`: Must equal `NAV_INFO_MAGIC` (`0x3156_414E`).
@@ -93,16 +87,20 @@ pub struct NavInfo {
     pub grid_hash_hi: u32,
     /// Offset `40..44`: Configuration / readiness flags.
     pub flags: u32,
-    /// Offset `44..48`: Reserved padding (must be `0`).
-    pub _reserved: u32,
+    /// Offset `44..48`: Tiled sector dimension in cells (`0` if tiled cache inactive).
+    pub tile_size: u32,
+    /// Offset `48..52`: Configured maximum goal slots (`<= NAV_MAX_SLOTS`).
+    pub max_slots: u32,
+    /// Offset `52..64`: Reserved padding (must be `0`).
+    pub _reserved: [u32; 3],
 }
 
-const _: () = assert!(core::mem::size_of::<NavInfo>() == 48);
-const _: () = assert!(core::mem::align_of::<NavInfo>() == 16);
+const _: () = assert!(core::mem::size_of::<NavInfo>() == 64);
+const _: () = assert!(core::mem::align_of::<NavInfo>() == 64);
 
 impl NavInfo {
-    pub const SIZE: usize = 48;
-    pub const ALIGN: usize = 16;
+    pub const SIZE: usize = 64;
+    pub const ALIGN: usize = 64;
 
     #[inline]
     pub const fn zeroed() -> Self {
@@ -118,7 +116,9 @@ impl NavInfo {
             grid_hash_lo: 0,
             grid_hash_hi: 0,
             flags: 0,
-            _reserved: 0,
+            tile_size: 0,
+            max_slots: 0,
+            _reserved: [0; 3],
         }
     }
 }
@@ -153,8 +153,8 @@ impl Default for NavInfo {
     }
 }
 
-/// 48-byte (`align(16)`) navigation per-tick telemetry (`sim_nav_stats_ptr()`).
-#[repr(C, align(16))]
+/// 128-byte (`align(64)`) navigation per-tick telemetry (`sim_nav_stats_ptr()`).
+#[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct NavStats {
     /// Offset `0..4`: BFS cells expanded during the latest tick.
@@ -171,16 +171,36 @@ pub struct NavStats {
     pub arena_peak_bytes: u32,
     /// Offset `36..40`: Simulation tick of the latest nav update.
     pub tick: u32,
-    /// Offset `40..48`: Reserved padding (must be `0`).
-    pub _reserved: [u32; 2],
+    /// Offset `40..44`: Cumulative frontier cells dropped due to ring overflow.
+    pub ring_overflow_dropped: u32,
+    /// Offset `44..48`: Cumulative nav commands dropped by ingress queue.
+    pub cmd_queue_dropped: u32,
+    /// Offset `48..52`: Cumulative tiled sector portal graph solves (`NavTileCache`).
+    pub tiled_portal_solves: u32,
+    /// Offset `52..56`: Cumulative tiled sector local flow-field solves (`NavTileCache`).
+    pub tiled_tile_solves: u32,
+    /// Offset `56..60`: Cumulative tiled flow-field cache hits (`NavTileCache`).
+    pub tiled_cache_hits: u32,
+    /// Offset `60..64`: Number of dirty tiles currently pending incremental rebuild.
+    pub tiled_dirty_tiles: u32,
+    /// Offset `64..68`: Number of live tiled navigation goals currently tracked.
+    pub tiled_active_goals: u32,
+    /// Offset `68..72`: Connected traversable island count on current grid.
+    pub island_count: u32,
+    /// Offset `72..76`: Total avoidance pairs checked during local separation pass.
+    pub avoidance_pairs_checked: u32,
+    /// Offset `76..80`: Duration of the last local avoidance pass in Q24.8 microseconds.
+    pub last_avoid_us_q8: u32,
+    /// Offset `80..128`: Reserved padding (must be `0`).
+    pub _reserved: [u32; 12],
 }
 
-const _: () = assert!(core::mem::size_of::<NavStats>() == 48);
-const _: () = assert!(core::mem::align_of::<NavStats>() == 16);
+const _: () = assert!(core::mem::size_of::<NavStats>() == 128);
+const _: () = assert!(core::mem::align_of::<NavStats>() == 64);
 
 impl NavStats {
-    pub const SIZE: usize = 48;
-    pub const ALIGN: usize = 16;
+    pub const SIZE: usize = 128;
+    pub const ALIGN: usize = 64;
 
     #[inline]
     pub const fn zeroed() -> Self {
@@ -192,31 +212,41 @@ impl NavStats {
             hash_candidates: 0,
             arena_peak_bytes: 0,
             tick: 0,
-            _reserved: [0; 2],
+            ring_overflow_dropped: 0,
+            cmd_queue_dropped: 0,
+            tiled_portal_solves: 0,
+            tiled_tile_solves: 0,
+            tiled_cache_hits: 0,
+            tiled_dirty_tiles: 0,
+            tiled_active_goals: 0,
+            island_count: 0,
+            avoidance_pairs_checked: 0,
+            last_avoid_us_q8: 0,
+            _reserved: [0; 12],
         }
     }
 }
 
-/// Typed accessors over the `NavStats::_reserved` extension words (`NavTelemetryExt`).
+/// Typed accessors preserving helper compatibility over direct ABI v4 `NavStats` fields.
 impl NavStats {
-    /// Cumulative frontier cells dropped due to ring overflow (ext word 0).
+    /// Cumulative frontier cells dropped due to ring overflow.
     #[inline]
     pub const fn ring_overflow_dropped(&self) -> u32 {
-        self._reserved[NAV_STATS_EXT_RING_OVERFLOW_DROPPED]
+        self.ring_overflow_dropped
     }
     #[inline]
     pub fn set_ring_overflow_dropped(&mut self, v: u32) {
-        self._reserved[NAV_STATS_EXT_RING_OVERFLOW_DROPPED] = v;
+        self.ring_overflow_dropped = v;
     }
 
-    /// Cumulative nav commands dropped by the command queue (ext word 1).
+    /// Cumulative nav commands dropped by the command queue.
     #[inline]
     pub const fn cmd_queue_dropped(&self) -> u32 {
-        self._reserved[NAV_STATS_EXT_CMD_QUEUE_DROPPED]
+        self.cmd_queue_dropped
     }
     #[inline]
     pub fn set_cmd_queue_dropped(&mut self, v: u32) {
-        self._reserved[NAV_STATS_EXT_CMD_QUEUE_DROPPED] = v;
+        self.cmd_queue_dropped = v;
     }
 }
 

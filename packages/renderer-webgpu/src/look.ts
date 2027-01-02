@@ -19,9 +19,38 @@ export type LookToneMapping = 'agx' | 'aces' | 'neutral';
 
 export type LookFogMode = 'none' | 'linear' | 'exp2' | 'height';
 
-export type LookAaMode = 'smaa' | 'fxaa' | 'none';
+export type LookAaMode = 'taa' | 'taau' | 'smaa' | 'fxaa' | 'none';
 
 export type LookBloomMode = 'dual' | 'legacy';
+
+export interface LookSsrPatch {
+  readonly enabled?: boolean;
+  readonly intensity?: number;
+  readonly maxDistance?: number;
+  readonly maxRoughness?: number;
+  readonly thickness?: number;
+  readonly maxSteps?: number;
+}
+
+export interface LookGiPatch {
+  readonly enabled?: boolean;
+  readonly intensity?: number;
+  readonly radius?: number;
+  readonly thickness?: number;
+  readonly slices?: number;
+  readonly steps?: number;
+  readonly backfaceLighting?: number;
+  readonly maxLuminance?: number;
+  readonly temporalAlpha?: number;
+}
+
+export type LookSsilvbPatch = LookGiPatch;
+
+export interface LookTaaPatch {
+  readonly renderScale?: number;
+  readonly historyWeight?: number;
+  readonly mipBias?: number;
+}
 
 export interface LookSsaoPatch {
   readonly enabled?: boolean;
@@ -56,6 +85,7 @@ export interface LookLocalVolumetricPatch {
 export interface LookProbesPatch {
   readonly enabled?: boolean;
   readonly intensity?: number;
+  readonly ssilvbBalance?: number;
 }
 
 export type LookColorInput = string | number | readonly [number, number, number];
@@ -80,6 +110,9 @@ export interface LookSunConfig {
   readonly intensity: number;
   readonly shadowBias: number;
   readonly shadowNormalBias: number;
+  readonly shadowPcss?: boolean;
+  readonly shadowLightSize?: number;
+  readonly shadowPcssMaxTexels?: number;
 }
 
 export interface LookHemisphereConfig {
@@ -146,6 +179,9 @@ export interface LookPostConfig {
   readonly contactShadows?: LookContactShadowsPatch;
   readonly godrays?: LookGodraysPatch;
   readonly localVolumetric?: LookLocalVolumetricPatch;
+  readonly ssr?: LookSsrPatch;
+  readonly gi?: LookGiPatch;
+  readonly taa?: LookTaaPatch;
   readonly sharpen?: number;
 }
 
@@ -178,6 +214,9 @@ export interface LookSunPatch {
   readonly intensity?: number;
   readonly shadowBias?: number;
   readonly shadowNormalBias?: number;
+  readonly shadowPcss?: boolean;
+  readonly shadowLightSize?: number;
+  readonly shadowPcssMaxTexels?: number;
 }
 
 export interface LookHemispherePatch {
@@ -244,6 +283,9 @@ export interface LookPostPatch {
   readonly contactShadows?: LookContactShadowsPatch;
   readonly godrays?: LookGodraysPatch;
   readonly localVolumetric?: LookLocalVolumetricPatch;
+  readonly ssr?: LookSsrPatch;
+  readonly gi?: LookGiPatch;
+  readonly taa?: LookTaaPatch;
   readonly sharpen?: number;
 }
 
@@ -266,13 +308,20 @@ function normalizeZero(n: number): number {
   return n === 0 ? 0 : n;
 }
 
-function clampRange(value: unknown, min: number, max: number, fallback: number): number {
+function clampRange(
+  value: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+  integer = false,
+): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return normalizeZero(fallback);
+    return normalizeZero(integer ? Math.round(fallback) : fallback);
   }
-  if (value <= min) return normalizeZero(min);
-  if (value >= max) return normalizeZero(max);
-  return normalizeZero(value);
+  const v = integer ? Math.round(value) : value;
+  if (v <= min) return normalizeZero(min);
+  if (v >= max) return normalizeZero(max);
+  return normalizeZero(v);
 }
 
 function finiteOr(value: unknown, fallback: number): number {
@@ -315,7 +364,13 @@ function isLookFogMode(value: unknown): value is LookFogMode {
 }
 
 function isLookAaMode(value: unknown): value is LookAaMode {
-  return value === 'smaa' || value === 'fxaa' || value === 'none';
+  return (
+    value === 'taa' ||
+    value === 'taau' ||
+    value === 'smaa' ||
+    value === 'fxaa' ||
+    value === 'none'
+  );
 }
 
 function isLookBloomMode(value: unknown): value is LookBloomMode {
@@ -446,6 +501,8 @@ function deepFreezeConfig(cfg: LookDevConfig): LookDevConfig {
   if (cfg.post.contactShadows) Object.freeze(cfg.post.contactShadows);
   if (cfg.post.godrays) Object.freeze(cfg.post.godrays);
   if (cfg.post.localVolumetric) Object.freeze(cfg.post.localVolumetric);
+  if (cfg.post.ssr) Object.freeze(cfg.post.ssr);
+  if (cfg.post.taa) Object.freeze(cfg.post.taa);
   Object.freeze(cfg.post);
   if (cfg.probes) Object.freeze(cfg.probes);
   return Object.freeze(cfg);
@@ -470,6 +527,7 @@ const PRESET_FOUNDRY_BREACH: LookDevConfig = deepFreezeConfig({
     intensity: 2.6,
     shadowBias: -0.0001,
     shadowNormalBias: 0.025,
+    shadowPcss: true,
   },
   hemisphere: {
     skyColor: '#7dd3fc',
@@ -523,6 +581,12 @@ const PRESET_FOUNDRY_BREACH: LookDevConfig = deepFreezeConfig({
       enabled: true,
       intensity: 0.25,
     },
+    ssr: {
+      enabled: true,
+    },
+    gi: {
+      enabled: true,
+    },
     sharpen: 0.15,
   },
   probes: {
@@ -550,6 +614,7 @@ const PRESET_GOLDEN_HOUR: LookDevConfig = deepFreezeConfig({
     intensity: 3.1,
     shadowBias: -0.00012,
     shadowNormalBias: 0.028,
+    shadowPcss: true,
   },
   hemisphere: {
     skyColor: '#93c5fd',
@@ -602,6 +667,9 @@ const PRESET_GOLDEN_HOUR: LookDevConfig = deepFreezeConfig({
       enabled: true,
       intensity: 0.38,
     },
+    gi: {
+      enabled: true,
+    },
     sharpen: 0.2,
   },
   probes: {
@@ -629,6 +697,7 @@ const PRESET_ALPINE_DAYLIGHT: LookDevConfig = deepFreezeConfig({
     intensity: 3.4,
     shadowBias: -0.0001,
     shadowNormalBias: 0.022,
+    shadowPcss: true,
   },
   hemisphere: {
     skyColor: '#93c5fd',
@@ -699,6 +768,7 @@ const PRESET_OVERCAST_NOIR: LookDevConfig = deepFreezeConfig({
     intensity: 1.45,
     shadowBias: -0.00012,
     shadowNormalBias: 0.03,
+    shadowPcss: true,
   },
   hemisphere: {
     skyColor: '#94a3b8',
@@ -769,6 +839,7 @@ const PRESET_NEON_CYBER: LookDevConfig = deepFreezeConfig({
     intensity: 1.6,
     shadowBias: -0.0001,
     shadowNormalBias: 0.025,
+    shadowPcss: true,
   },
   hemisphere: {
     skyColor: '#38bdf8',
@@ -818,6 +889,12 @@ const PRESET_NEON_CYBER: LookDevConfig = deepFreezeConfig({
       thickness: 1,
       scale: 1.05,
     },
+    ssr: {
+      enabled: true,
+    },
+    gi: {
+      enabled: true,
+    },
   },
 });
 
@@ -840,6 +917,7 @@ const PRESET_STUDIO_CLEAN: LookDevConfig = deepFreezeConfig({
     intensity: 2.85,
     shadowBias: -0.0001,
     shadowNormalBias: 0.02,
+    shadowPcss: true,
   },
   hemisphere: {
     skyColor: '#e2e8f0',
@@ -905,10 +983,34 @@ function sanitizeConfig(cfg: LookDevConfig): LookDevConfig {
   return mergePatchOntoBase(cfg, cfg, true);
 }
 
+function mergeOptionalNumber(
+  patchObj: unknown,
+  seedObj: unknown,
+  key: string,
+  min: number,
+  max: number,
+  fallback: number,
+): number | undefined {
+  const p = patchObj && typeof patchObj === 'object' ? (patchObj as Record<string, unknown>) : undefined;
+  const s = seedObj && typeof seedObj === 'object' ? (seedObj as Record<string, unknown>) : undefined;
+  const hasS = Boolean(s && key in s && s[key] !== undefined);
+  if (p && key in p && p[key] !== undefined) {
+    return clampRange(p[key], min, max, hasS ? finiteOr(s![key], fallback) : fallback);
+  }
+  if (hasS) {
+    return clampRange(s![key], min, max, fallback);
+  }
+  return undefined;
+}
+
+type OptionalFieldBound =
+  | readonly [number, number, number]
+  | readonly [number, number, number, boolean];
+
 function mergeOptionalFields<T extends object>(
   patch: T | undefined,
   seed: T | undefined,
-  bounds: Readonly<Record<string, readonly [number, number, number]>>,
+  bounds: Readonly<Record<string, OptionalFieldBound>>,
 ): T | undefined {
   const p = patch && typeof patch === 'object' ? (patch as Record<string, unknown>) : undefined;
   const s = seed && typeof seed === 'object' ? (seed as Record<string, unknown>) : undefined;
@@ -916,13 +1018,13 @@ function mergeOptionalFields<T extends object>(
   const out: Record<string, unknown> = {};
   const enabled = typeof p?.enabled === 'boolean' ? p.enabled : typeof s?.enabled === 'boolean' ? s.enabled : undefined;
   if (enabled !== undefined) out.enabled = enabled;
-  for (const [k, [min, max, def]] of Object.entries(bounds)) {
+  for (const [k, [min, max, def, integer]] of Object.entries(bounds)) {
     const hasP = Boolean(p && k in p && p[k] !== undefined);
     const hasS = Boolean(s && k in s && s[k] !== undefined);
     if (hasP) {
-      out[k] = clampRange(p![k], min, max, hasS ? finiteOr(s![k], def) : def);
+      out[k] = clampRange(p![k], min, max, hasS ? finiteOr(s![k], def) : def, Boolean(integer));
     } else if (hasS) {
-      out[k] = clampRange(s![k], min, max, def);
+      out[k] = clampRange(s![k], min, max, def, Boolean(integer));
     }
   }
   return Object.keys(out).length > 0 ? (out as T) : undefined;
@@ -953,8 +1055,28 @@ const LOCAL_VOLUMETRIC_BOUNDS = {
   maxDistance: [1, 500, 90],
 } as const;
 
+const SSR_BOUNDS = {
+  intensity: [0.0, 2.0, 1.0],
+  maxDistance: [1.0, 100.0, 24.0],
+  maxRoughness: [0.05, 0.75, 0.48],
+  thickness: [0.02, 2.0, 0.18],
+  maxSteps: [8, 48, 28, true],
+} as const;
+
+const GI_BOUNDS = {
+  intensity: [0.0, 3.0, 1.0],
+  radius: [0.25, 16.0, 3.5],
+  thickness: [0.05, 4.0, 0.65],
+  slices: [1, 4, 2, true],
+  steps: [2, 8, 4, true],
+  backfaceLighting: [0.0, 1.0, 0.15],
+  maxLuminance: [1.0, 16.0, 6.0],
+  temporalAlpha: [0.04, 1.0, 0.12],
+} as const;
+
 const PROBES_BOUNDS = {
   intensity: [0, 4, 0.35],
+  ssilvbBalance: [0, 1, 0.6],
 } as const;
 
 function mergePatchOntoBase(
@@ -1026,26 +1148,71 @@ function mergePatchOntoBase(
     seed.post.localVolumetric,
     LOCAL_VOLUMETRIC_BOUNDS,
   );
+  const ssr = mergeOptionalFields<LookSsrPatch>(
+    postPatch?.ssr,
+    seed.post.ssr,
+    SSR_BOUNDS,
+  );
+  const gi = mergeOptionalFields<LookGiPatch>(
+    postPatch?.gi,
+    seed.post.gi,
+    GI_BOUNDS,
+  );
+  const taaDefaultScale = aaMode === 'taau' ? 0.75 : 1.0;
+  const taaDefaultHistoryWeight = aaMode === 'taau' ? 0.04 : 0.08;
+  const taaScaleCandidate =
+    postPatch?.taa?.renderScale !== undefined
+      ? clampRange(
+          postPatch.taa.renderScale,
+          0.67,
+          1.0,
+          seed.post.taa?.renderScale !== undefined
+            ? finiteOr(seed.post.taa.renderScale, taaDefaultScale)
+            : taaDefaultScale,
+        )
+      : seed.post.taa?.renderScale !== undefined
+        ? clampRange(seed.post.taa.renderScale, 0.67, 1.0, taaDefaultScale)
+        : taaDefaultScale;
+  const taaAutoMipBias = clampRange(
+    -Math.log2(1 / taaScaleCandidate) - 0.5,
+    -1.5,
+    0.0,
+    -0.5,
+  );
+  const taa = mergeOptionalFields<LookTaaPatch>(postPatch?.taa, seed.post.taa, {
+    renderScale: [0.67, 1.0, taaDefaultScale],
+    historyWeight: [0.02, 0.5, taaDefaultHistoryWeight],
+    mipBias: [-1.5, 0.0, taaAutoMipBias],
+  });
   const probes = mergeOptionalFields<LookProbesPatch>(
     patch?.probes,
     seed.probes,
     PROBES_BOUNDS,
   );
 
-  let sharpen: number | undefined;
-  const hasPostSharpen = Boolean(
-    postPatch && 'sharpen' in postPatch && postPatch.sharpen !== undefined,
+  const shadowPcss: boolean | undefined =
+    typeof sunPatch?.shadowPcss === 'boolean'
+      ? sunPatch.shadowPcss
+      : typeof seed.sun.shadowPcss === 'boolean'
+        ? seed.sun.shadowPcss
+        : undefined;
+  const shadowLightSize = mergeOptionalNumber(
+    sunPatch,
+    seed.sun,
+    'shadowLightSize',
+    0.0,
+    0.08,
+    0.02,
   );
-  if (hasPostSharpen) {
-    sharpen = clampRange(
-      postPatch!.sharpen,
-      0,
-      1,
-      seed.post.sharpen !== undefined ? finiteOr(seed.post.sharpen, 0) : 0,
-    );
-  } else if (seed.post.sharpen !== undefined) {
-    sharpen = clampRange(seed.post.sharpen, 0, 1, 0);
-  }
+  const shadowPcssMaxTexels = mergeOptionalNumber(
+    sunPatch,
+    seed.sun,
+    'shadowPcssMaxTexels',
+    2.0,
+    16.0,
+    10.0,
+  );
+  const sharpen = mergeOptionalNumber(postPatch, seed.post, 'sharpen', 0, 1, 0);
 
   let backgroundColor: string | undefined = seed.ibl.backgroundColor
     ? normalizeLookColorHex(seed.ibl.backgroundColor)
@@ -1104,6 +1271,9 @@ function mergePatchOntoBase(
         0.5,
         seed.sun.shadowNormalBias,
       ),
+      ...(shadowPcss !== undefined ? { shadowPcss } : {}),
+      ...(shadowLightSize !== undefined ? { shadowLightSize } : {}),
+      ...(shadowPcssMaxTexels !== undefined ? { shadowPcssMaxTexels } : {}),
     },
     hemisphere: {
       skyColor: normalizeLookColorHex(hemiPatch?.skyColor, seed.hemisphere.skyColor),
@@ -1168,6 +1338,9 @@ function mergePatchOntoBase(
       ...(contactShadows !== undefined ? { contactShadows } : {}),
       ...(godrays !== undefined ? { godrays } : {}),
       ...(localVolumetric !== undefined ? { localVolumetric } : {}),
+      ...(ssr !== undefined ? { ssr } : {}),
+      ...(gi !== undefined ? { gi } : {}),
+      ...(taa !== undefined ? { taa } : {}),
       ...(sharpen !== undefined ? { sharpen } : {}),
     },
     ...(probes !== undefined ? { probes } : {}),
@@ -1222,6 +1395,13 @@ export function serializeLookDevToGSceneEnvironment(
       intensity: c.sun.intensity,
       shadowBias: c.sun.shadowBias,
       shadowNormalBias: c.sun.shadowNormalBias,
+      ...(c.sun.shadowPcss !== undefined ? { shadowPcss: c.sun.shadowPcss } : {}),
+      ...(c.sun.shadowLightSize !== undefined
+        ? { shadowLightSize: c.sun.shadowLightSize }
+        : {}),
+      ...(c.sun.shadowPcssMaxTexels !== undefined
+        ? { shadowPcssMaxTexels: c.sun.shadowPcssMaxTexels }
+        : {}),
     },
     hemisphere: {
       skyColor: c.hemisphere.skyColor,
@@ -1296,6 +1476,9 @@ export function serializeLookDevToGSceneEnvironment(
       ...(c.post.localVolumetric !== undefined
         ? { localVolumetric: { ...c.post.localVolumetric } }
         : {}),
+      ...(c.post.ssr !== undefined ? { ssr: { ...c.post.ssr } } : {}),
+      ...(c.post.gi !== undefined ? { gi: { ...c.post.gi } } : {}),
+      ...(c.post.taa !== undefined ? { taa: { ...c.post.taa } } : {}),
       ...(c.post.sharpen !== undefined ? { sharpen: c.post.sharpen } : {}),
     },
     ...(c.probes !== undefined ? { probes: { ...c.probes } } : {}),

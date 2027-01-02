@@ -1,4 +1,5 @@
 import {
+  DSP_ABI_VERSION,
   GAME_UI_SLOTS,
   GERRY_ABI_VERSION,
   supportsWasmRelaxedSimd,
@@ -10,7 +11,7 @@ import type {
   SabSpscAudioTransport,
   TransferableMessagePortLike,
   TransferablePoolAudioTransport,
-} from '@gerry-engine/audio-host';
+} from '@gerry-engine/audio-host/host';
 import {
   GamepadPoller,
   type InputTransport,
@@ -19,7 +20,7 @@ import {
   PointerKeyboardController,
   SabAtomicInputTransport,
   TouchInputController,
-  WebHidDualSenseModule,
+  type WebHidDualSenseModule,
 } from '@gerry-engine/platform-input';
 import type {
   CameraProjectionMode,
@@ -35,7 +36,15 @@ import type {
   VisualDebugOptions,
   VisualProofCapabilityResult,
 } from '@gerry-engine/renderer-webgpu';
-import type { EngineUiOverlay, TouchControls } from '@gerry-engine/ui-layer';
+import type {
+  EngineUiOverlay,
+  EngineUiOverlayOptions,
+  TouchControls,
+} from '@gerry-engine/ui-layer';
+import {
+  createLoadingCurtain,
+  type LoadingCurtain,
+} from '@gerry-engine/ui-layer/loading-curtain';
 import {
   type EngineDifficultyPreset,
   type EngineRunMode,
@@ -46,6 +55,8 @@ import {
   resolveWasmBaseUrl,
 } from './flags';
 import type { EngineInspectorController, EngineInspectorDebugState } from './inspector';
+import type { GerryBugReportV1 } from './bugreport';
+import { assertNoPrototypePollution } from './errors';
 import {
   LOOK_DEV_PRESETS,
   resolveLookDev,
@@ -58,6 +69,9 @@ import type {
   AiQualityTierName,
   AssetStreamingProbeRequest,
   AssetStreamingProbeResult,
+  BootProgressInfo,
+  BugReportRuntimeCapture,
+  CspViolationTelemetryEvent,
   EngineAiBridgeApi,
   EngineAiSnapshot,
   EngineAnimMarkerPayload,
@@ -83,6 +97,8 @@ import type {
   InspectSimQuery,
   InspectStaticCollidersResult,
   InspectorInputInjection,
+  LoadingScreenOptions,
+  PolishConfig,
   StepTicksResult,
   WorkerIncomingMessage,
   WorkerManifestMeta,
@@ -142,6 +158,12 @@ export interface BootstrapEngineOptions {
   readonly indirectCullingMinInstances?: number;
   readonly visualProofMode?: VisualDebugMode;
   readonly visualProofOptions?: VisualDebugOptions;
+  readonly polish?: PolishConfig;
+  readonly lockCull?: boolean;
+  readonly loadingScreen?: boolean | LoadingScreenOptions;
+  readonly replay?: string | boolean | null;
+  readonly deterministic?: boolean;
+  readonly onBootProgress?: (progress: BootProgressInfo) => void;
   /** Receives `g.ui.state` Float32Array snapshots (`<= 30 Hz` in Mode A worker bridge). */
   readonly onUiState?: (slots: Float32Array) => void;
   /** Receives structured `UI_EVENT` notifications posted by Mode A workers or Mode B hosts. */
@@ -199,6 +221,13 @@ export interface EngineBootstrapHandle {
   readWorldStateHash(timeoutMs?: number): string | Promise<string>;
   sendGameCommand(name: string, payload?: unknown): void;
   callGameRpc<T = unknown>(name: string, payload?: unknown, timeoutMs?: number): Promise<T>;
+  setCameraProjection?: (
+    mode: CameraProjectionMode,
+    options?: CameraProjectionOptions,
+  ) => void;
+  setLockCull(locked: boolean): void;
+  getLockCull(): boolean;
+  exportBugReport(): Promise<GerryBugReportV1>;
   dispose(): Promise<void>;
 }
 
@@ -350,7 +379,9 @@ async function maybeLoadBootstrapSceneBundle(
   }
   const text = new TextDecoder('utf-8').decode(rawBuf).trim();
   if (text.startsWith('{')) {
-    return { manifest: JSON.parse(text) as Record<string, unknown> };
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    assertNoPrototypePollution(parsed, resolvedSceneUrl);
+    return { manifest: parsed };
   }
   return { gcolBytes: new Uint8Array(rawBuf), rawBuffer: rawBuf };
 }
@@ -458,30 +489,142 @@ async function uploadGabEntryToAudioHost(
   }
 }
 
+const VRAM_CANARY_STORAGE_KEY = 'ge_vram_canary';
+const VRAM_CANARY_FLOOR_BYTES = 96 * 1024 * 1024;
+
+function resolveCanaryRatchetedVramBytes(win: Window, baseBytes: number): number {
+  const floorBytes = Math.min(baseBytes, VRAM_CANARY_FLOOR_BYTES);
+  try {
+    const raw = win.localStorage?.getItem(VRAM_CANARY_STORAGE_KEY);
+    if (!raw) return baseBytes;
+    let prevBudget = baseBytes;
+    try {
+      const parsed = JSON.parse(raw) as { budgetBytes?: unknown } | null;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        typeof parsed.budgetBytes === 'number' &&
+        Number.isFinite(parsed.budgetBytes) &&
+        parsed.budgetBytes > 0
+      ) {
+        prevBudget = Math.min(baseBytes, parsed.budgetBytes);
+      }
+    } catch {
+      // Non-JSON truthy canary string (e.g. '1') ratchets down from baseBytes
+    }
+    return Math.max(floorBytes, Math.floor(prevBudget * 0.75));
+  } catch {
+    return baseBytes;
+  }
+}
+
+function setVramCrashCanary(win: Window, budgetBytes: number): void {
+  try {
+    win.localStorage?.setItem(
+      VRAM_CANARY_STORAGE_KEY,
+      JSON.stringify({ budgetBytes, ts: Date.now() }),
+    );
+  } catch {
+    // Ignore SecurityError / QuotaExceededError in private mode or sandboxed iframes
+  }
+}
+
+function clearVramCrashCanary(win: Window): void {
+  try {
+    win.localStorage?.removeItem(VRAM_CANARY_STORAGE_KEY);
+  } catch {
+    // Ignore SecurityError in private mode or sandboxed iframes
+  }
+}
+
 export async function bootstrapEngine(
   options: BootstrapEngineOptions,
 ): Promise<EngineBootstrapHandle> {
   const { canvas, uiMount } = options;
   const win = canvas.ownerDocument.defaultView ?? window;
+  const urlSearch = win.location?.search ?? '';
+  const urlParams = urlSearch ? new URLSearchParams(urlSearch) : null;
+  const urlFlags = parseEngineUrlFlags(urlSearch);
   const wasmBaseUrl = resolveWasmBaseUrl(win, options.wasmBaseUrl);
   const resolvedSceneUrl = resolveSceneUrl(win, options.sceneUrl);
   const dim = options.dim === 2 ? 2 : 3;
   const probeEnabled =
-    options.probe ?? parseProbeUrlFlag(win.location?.search ?? '');
+    options.probe ?? parseProbeUrlFlag(urlSearch);
   const inspectorEnabled =
-    options.inspector ?? parseInspectorUrlFlag(win.location?.search ?? '');
+    options.inspector ?? parseInspectorUrlFlag(urlSearch);
   const visualProofMode =
-    options.visualProofMode ?? parseVisualProofUrlFlag(win.location?.search ?? '');
+    options.visualProofMode ?? parseVisualProofUrlFlag(urlSearch);
   const forceWebGL = options.forceWebGL ?? false;
   const forceModeB = options.forceModeB ?? false;
   const forceSimd128 = options.forceSimd128 ?? false;
   const quality = options.quality ?? 'competitive-120hz';
-  const maxTextureVramBytes =
+  const baseMaxTextureVramBytes =
     options.maxTextureVramBytes ??
     (quality === 'mobile-balanced' ? 256 * 1024 * 1024 : 512 * 1024 * 1024);
+  const maxTextureVramBytes = resolveCanaryRatchetedVramBytes(win, baseMaxTextureVramBytes);
   const enablePostProcessing = options.enablePostProcessing ?? true;
   const enableHud = options.enableHud ?? true;
   const initTimeoutMs = options.initTimeoutMs ?? (forceWebGL ? 60_000 : 30_000);
+
+  const hasPolishParam = urlParams?.has('polish') ?? false;
+  const hasGovernorParam = urlParams?.has('governor') ?? false;
+  const hasLockCullParam = urlParams?.has('lockCull') ?? false;
+  let currentLockCull = Boolean(
+    options.lockCull ??
+      options.polish?.lockCull ??
+      (hasLockCullParam ? urlFlags.lockCull : false),
+  );
+  const effectivePolishEnabled =
+    options.polish?.enabled ?? (hasPolishParam ? urlFlags.polish : true);
+  const effectiveGovernorMode =
+    options.polish?.governorMode ??
+    options.polish?.governor?.mode ??
+    (hasGovernorParam ? urlFlags.governor : undefined);
+  const isCoarseOnlyMobile = Boolean(
+    typeof win.matchMedia === 'function' &&
+      win.matchMedia('(pointer: coarse)').matches &&
+      !win.matchMedia('(pointer: fine)').matches,
+  );
+  const effectiveIsMobile = Boolean(
+    options.polish?.isMobile ?? (quality === 'mobile-balanced' || isCoarseOnlyMobile),
+  );
+  const resolvedPolish: PolishConfig = {
+    ...options.polish,
+    enabled: effectivePolishEnabled,
+    ...(effectiveGovernorMode !== undefined ? { governorMode: effectiveGovernorMode } : {}),
+    isMobile: effectiveIsMobile,
+    lockCull: currentLockCull,
+  };
+  const resolvedReplay = options.replay ?? (urlFlags.replay !== null ? urlFlags.replay : undefined);
+
+  const showLoadingCurtain =
+    options.loadingScreen !== false &&
+    !(typeof options.loadingScreen === 'object' && options.loadingScreen.enabled === false);
+  let loadingCurtain: LoadingCurtain | null = null;
+  if (showLoadingCurtain) {
+    try {
+      const curtainOpts =
+        typeof options.loadingScreen === 'object' ? options.loadingScreen : undefined;
+      loadingCurtain = createLoadingCurtain({
+        mountNode: uiMount,
+        document: win.document,
+        title: curtainOpts?.title,
+        label: curtainOpts?.label ?? 'Initializing engine...',
+        phase: 'bootstrap',
+      });
+    } catch {
+      loadingCurtain = null;
+    }
+  }
+  let readyProgressEmitted = false;
+  const emitBootProgress = (progress: BootProgressInfo): void => {
+    loadingCurtain?.setProgress(progress.phase, progress.progressBps, progress.label);
+    if (progress.curtainDropped || progress.phase === 'ready') {
+      readyProgressEmitted = true;
+      loadingCurtain?.markReady();
+    }
+    options.onBootProgress?.(progress);
+  };
 
   const reportRuntimeError = (err: Error): void => {
     if (options.onRuntimeError) {
@@ -489,7 +632,16 @@ export async function bootstrapEngine(
     } else {
       console.error('[Gerry Engine runtime error]', err);
     }
+    onRuntimeFaultTelemetry?.(err);
   };
+  let onRuntimeFaultTelemetry: ((err: Error) => void) | null = null;
+  const CANARY_STEADY_FRAMES = 60;
+  let canaryBaselineFrame: number | null = null;
+  let canaryCleared = false;
+  let canaryRafId: number | null = null;
+  let canaryRafFrameCount = 0;
+  let canaryMainFrameCount = 0;
+  let errorBannerShown = false;
 
   const isIsolated = Boolean(
     (win as { crossOriginIsolated?: boolean }).crossOriginIsolated &&
@@ -513,9 +665,9 @@ export async function bootstrapEngine(
   let latestLook: LookDevConfig = LOOK_DEV_PRESETS['foundry-breach'];
   let inspectorController: EngineInspectorController | undefined;
 
-  // 1. Concurrently load `@gerry-engine/audio-host`, `@gerry-engine/ui-layer`, and optional `.gscnb` bundle
+  // 1. Concurrently load `@gerry-engine/audio-host/host`, `@gerry-engine/ui-layer`, and optional `.gscnb` bundle
   const [audioHostMod, uiLayerMod, loadedBootBundle] = await Promise.all([
-    import('@gerry-engine/audio-host'),
+    import('@gerry-engine/audio-host/host'),
     import('@gerry-engine/ui-layer'),
     maybeLoadBootstrapSceneBundle(resolvedSceneUrl, options.sceneBundleBytes),
   ]);
@@ -584,6 +736,7 @@ export async function bootstrapEngine(
     if (options.audioWasmUrl) {
       audioHost = await audioHostMod.AudioEngineHost.create({
         wasmUrlOrSource: options.audioWasmUrl,
+        workletModuleUrl: audioHostMod.AUDIO_WORKLET_MODULE_URL,
         sampleRate: 48_000,
         latencyHint: 'interactive',
         forceTransferableFallback: !useModeA,
@@ -593,6 +746,7 @@ export async function bootstrapEngine(
       try {
         audioHost = await audioHostMod.AudioEngineHost.create({
           wasmUrlOrSource: `${wasmBaseUrl}/gerry_audio_dsp.lite.wasm`,
+          workletModuleUrl: audioHostMod.AUDIO_WORKLET_MODULE_URL,
           profile: 'lite',
           sampleRate: 48_000,
           latencyHint: 'interactive',
@@ -602,6 +756,7 @@ export async function bootstrapEngine(
       } catch {
         audioHost = await audioHostMod.AudioEngineHost.create({
           wasmUrlOrSource: `${wasmBaseUrl}/gerry_audio_dsp.wasm`,
+          workletModuleUrl: audioHostMod.AUDIO_WORKLET_MODULE_URL,
           profile: 'full',
           sampleRate: 48_000,
           latencyHint: 'interactive',
@@ -612,6 +767,7 @@ export async function bootstrapEngine(
     } else {
       audioHost = await audioHostMod.AudioEngineHost.create({
         wasmUrlOrSource: `${wasmBaseUrl}/gerry_audio_dsp.wasm`,
+        workletModuleUrl: audioHostMod.AUDIO_WORKLET_MODULE_URL,
         sampleRate: 48_000,
         latencyHint: 'interactive',
         forceTransferableFallback: !useModeA,
@@ -785,6 +941,15 @@ export async function bootstrapEngine(
   };
 
   const onAudioContextStateChange = (): void => {
+    const curState = audioHost?.context?.state as string | undefined;
+    if (
+      curState === 'interrupted' &&
+      !disposed &&
+      !win.document.hidden &&
+      !uiOverlay?.isPaused()
+    ) {
+      resumeAudioSafe();
+    }
     syncAudioSuspendedToRuntime();
   };
   let audioStateListenerAttached = false;
@@ -792,6 +957,23 @@ export async function bootstrapEngine(
     audioHost.context.addEventListener('statechange', onAudioContextStateChange);
     audioStateListenerAttached = true;
   }
+
+  // W2-2: Capture-phase audio unlock runs BEFORE touch.ts e.preventDefault() so mobile gestures
+  // always unlock WebAudio and recover iOS Safari 'interrupted' AudioContexts.
+  const AUDIO_UNLOCK_EVENTS = ['pointerdown', 'touchstart', 'keydown', 'click'] as const;
+  const onCaptureAudioUnlock = (): void => {
+    const curState = audioHost?.context?.state as string | undefined;
+    if (curState !== undefined && curState !== 'running') {
+      resumeAudioSafe();
+    }
+  };
+  const captureUnlockOpts: AddEventListenerOptions = { capture: true, passive: true };
+  if (audioHost?.context && typeof win.addEventListener === 'function') {
+    for (const evtName of AUDIO_UNLOCK_EVENTS) {
+      win.addEventListener(evtName, onCaptureAudioUnlock, captureUnlockOpts);
+    }
+  }
+
   const detachAudioStateListener = (): void => {
     if (
       audioStateListenerAttached &&
@@ -801,7 +983,33 @@ export async function bootstrapEngine(
       audioHost.context.removeEventListener('statechange', onAudioContextStateChange);
     }
     audioStateListenerAttached = false;
+    if (typeof win.removeEventListener === 'function') {
+      for (const evtName of AUDIO_UNLOCK_EVENTS) {
+        win.removeEventListener(evtName, onCaptureAudioUnlock, captureUnlockOpts);
+      }
+    }
   };
+
+  const cspViolationsLog: CspViolationTelemetryEvent[] = [];
+  const onSecurityPolicyViolation = (ev: Event): void => {
+    const cspEv = ev as unknown as {
+      blockedURI?: string;
+      violatedDirective?: string;
+      effectiveDirective?: string;
+    };
+    if (cspViolationsLog.length >= 32) {
+      cspViolationsLog.shift();
+    }
+    cspViolationsLog.push({
+      timestampMs: Date.now(),
+      blockedUri: cspEv.blockedURI ?? '',
+      violatedDirective: cspEv.violatedDirective ?? '',
+      ...(cspEv.effectiveDirective ? { effectiveDirective: cspEv.effectiveDirective } : {}),
+    });
+  };
+  win.document?.addEventListener?.('securitypolicyviolation', onSecurityPolicyViolation, {
+    passive: true,
+  });
 
   const suspendAudioSafe = (): void => {
     if (disposed) return;
@@ -1036,20 +1244,58 @@ export async function bootstrapEngine(
     initialVisible: isTouchDevice,
   });
 
-  const webHidDualSense = new WebHidDualSenseModule(inputTransport, undefined, {
-    onDisconnect: () => {
-      uiOverlay.updatePlatformStatus({
-        graphicsBackend: negotiatedBackend,
-        threadingMode:
-          hostMode === 'worker-sab' ? 'mode-a-worker-sab' : 'mode-b-mainthread-fallback',
-        simdTier: negotiatedSimd,
-        webHidAvailable: webHidDualSense.isSupported(),
-        webHidConnected: false,
-      });
-    },
-  });
+  // W2-4: Lazy DualSense WebHID controller — avoids eager HID module instantiation/listeners
+  // unless navigator.hid is supported AND user connects HID.
+  let hidInstance: WebHidDualSenseModule | null = null;
+  let hidInitPromise: Promise<WebHidDualSenseModule | null> | null = null;
+  const isHidHardwareSupported = (): boolean =>
+    Boolean(win.navigator && 'hid' in win.navigator && win.navigator.hid);
+  const ensureHidInstance = async (): Promise<WebHidDualSenseModule | null> => {
+    if (!isHidHardwareSupported()) return null;
+    if (hidInstance) return hidInstance;
+    if (!hidInitPromise) {
+      hidInitPromise = import('@gerry-engine/platform-input')
+        .then(({ WebHidDualSenseModule: HidCtor }) => {
+          const inst = new HidCtor(inputTransport, undefined, {
+            onDisconnect: () => {
+              uiOverlay.updatePlatformStatus({
+                graphicsBackend: negotiatedBackend,
+                threadingMode:
+                  hostMode === 'worker-sab' ? 'mode-a-worker-sab' : 'mode-b-mainthread-fallback',
+                simdTier: negotiatedSimd,
+                webHidAvailable: isHidHardwareSupported(),
+                webHidConnected: false,
+              });
+            },
+          });
+          hidInstance = inst;
+          return inst;
+        })
+        .catch(() => null);
+    }
+    return hidInitPromise;
+  };
 
-  const uiOverlay = new uiLayerMod.EngineUiOverlay({
+  const webHidDualSense = {
+    isSupported: () => (hidInstance ? hidInstance.isSupported() : isHidHardwareSupported()),
+    isConnected: () => hidInstance?.isConnected() ?? false,
+    requestAndConnect: async () => {
+      const mod = await ensureHidInstance();
+      return mod ? mod.requestAndConnect() : false;
+    },
+    setAdaptiveTriggers: async (
+      ...args: Parameters<WebHidDualSenseModule['setAdaptiveTriggers']>
+    ) => {
+      if (!hidInstance || !hidInstance.isConnected()) return false;
+      return hidInstance.setAdaptiveTriggers(...args);
+    },
+    disconnect: async () => {
+      if (!hidInstance) return;
+      await hidInstance.disconnect();
+    },
+  } as unknown as WebHidDualSenseModule;
+
+  const uiOverlayOpts: EngineUiOverlayOptions = {
     mountNode: uiMount,
     keybinds,
     initialPaused: false,
@@ -1061,18 +1307,22 @@ export async function bootstrapEngine(
       webHidAvailable: webHidDualSense.isSupported(),
       webHidConnected: false,
     },
-    onPauseChange: (paused) => setEnginePaused(paused),
-    onAudioBusGainChange: (busId, gain) => setEngineBusGain(busId, gain),
-    onMouseSensitivityChange: (sens) => {
+    onPauseChange: (paused: boolean) => setEnginePaused(paused),
+    onAudioBusGainChange: (busId: number, gain: number) => setEngineBusGain(busId, gain),
+    onMouseSensitivityChange: (sens: number) => {
       pointerKeyboard.setMouseSensitivity(sens);
       touchController.setLookSensitivity(sens);
     },
-    onInvertYChange: (invertY) => {
+    onInvertYChange: (invertY: boolean) => {
       pointerKeyboard.setInvertY(invertY);
       touchController.setInvertY(invertY);
     },
     onConnectWebHidRequested: () => webHidDualSense.requestAndConnect(),
-  });
+    onExportBugReport: () => {
+      void exportAndDownloadBugReportFn();
+    },
+  };
+  const uiOverlay = new uiLayerMod.EngineUiOverlay(uiOverlayOpts);
 
   const hasDocFocus = (): boolean =>
     !win.document.hidden &&
@@ -1162,7 +1412,19 @@ export async function bootstrapEngine(
             }
           } else if (data.type === 'METRICS') {
             latestMetrics = data.metrics;
+            evaluateCanaryMetrics(data.metrics);
             resolveWorkerRpc(data.requestId, data.metrics);
+          } else if (data.type === 'DEVICE_LOST_EVENT') {
+            rearmVramCanary();
+            if (!data.event.recovered) {
+              void maybeShowFatalErrorBanner(
+                new Error(
+                  `GPU device lost (${data.event.api}): ${data.event.message}${data.event.reason ? ` [reason: ${data.event.reason}]` : ''}`,
+                ),
+              );
+            }
+          } else if (data.type === 'BUG_REPORT_CAPTURE') {
+            resolveWorkerRpc(data.requestId, data.capture);
           } else if (data.type === 'NAV_SNAPSHOT') {
             const snap: EngineNavSnapshot = { info: data.info, stats: data.stats };
             latestNavSnapshot = snap;
@@ -1247,6 +1509,8 @@ export async function bootstrapEngine(
               resolveWorkerRpc(data.requestId, data.config);
             }
             inspectorController?.notify();
+          } else if (data.type === 'BOOT_PROGRESS') {
+            emitBootProgress(data.progress);
           } else if (data.type === 'DISPOSED') {
             workerDisposedResolve?.();
             workerDisposedResolve = null;
@@ -1341,6 +1605,10 @@ export async function bootstrapEngine(
         ...(options.visualProofOptions !== undefined
           ? { visualProofOptions: options.visualProofOptions }
           : {}),
+        polish: resolvedPolish,
+        lockCull: currentLockCull,
+        ...(resolvedReplay !== undefined ? { replay: resolvedReplay } : {}),
+        ...(options.deterministic !== undefined ? { deterministic: options.deterministic } : {}),
       };
       // Transfer exclusive SPSC SAB producer ownership to `engine.worker.ts` BEFORE posting `INIT`,
       // so Main Thread AudioContext resume/statechange can never race writes to SAB `head`.
@@ -1362,9 +1630,21 @@ export async function bootstrapEngine(
           }
         }
       }
+      setVramCrashCanary(win, maxTextureVramBytes);
       worker.postMessage(initMsg, Array.from(initTransferSet));
 
       const ready = await readyPromise;
+      armCanaryStabilityWatcher();
+      if (!readyProgressEmitted) {
+        emitBootProgress({
+          phase: 'ready',
+          phaseCode: 6,
+          progressBps: 10_000,
+          label: 'Ready',
+          curtainDropped: true,
+        });
+      }
+      loadingCurtain?.markReady();
       negotiatedBackend = ready.backend;
       negotiatedSimd = ready.simdTier;
     } else {
@@ -1418,6 +1698,11 @@ export async function bootstrapEngine(
         ...(options.visualProofOptions !== undefined
           ? { visualProofOptions: options.visualProofOptions }
           : {}),
+        polish: resolvedPolish,
+        lockCull: currentLockCull,
+        ...(resolvedReplay !== undefined ? { replay: resolvedReplay } : {}),
+        ...(options.deterministic !== undefined ? { deterministic: options.deterministic } : {}),
+        onBootProgress: emitBootProgress,
         probe: probeEnabled,
         gameHost: resolvedGameHost,
         uploadSounds: uploadAudioRequests,
@@ -1427,10 +1712,24 @@ export async function bootstrapEngine(
         },
         onBeforeFrame: () => {
           gamepadPoller.poll(uiOverlay.isPaused(), windowFocused);
+          checkCanaryMainThreadFrame();
+        },
+        onDeviceLost: (event) => {
+          rearmVramCanary();
+          if (!event.recovered) {
+            void maybeShowFatalErrorBanner(
+              new Error(
+                `GPU device lost (${event.api}): ${event.message}${event.reason ? ` [reason: ${event.reason}]` : ''}`,
+              ),
+            );
+          }
         },
         onRuntimeError: reportRuntimeError,
       });
+      setVramCrashCanary(win, maxTextureVramBytes);
       negotiatedBackend = await mainThreadCore.init();
+      armCanaryStabilityWatcher();
+      loadingCurtain?.markReady();
       negotiatedSimd = mainThreadCore.simdTier;
       latestLook = mainThreadCore.getLook();
       const meta = mainThreadCore.getManifestMeta();
@@ -1441,6 +1740,12 @@ export async function bootstrapEngine(
       mainThreadCore.startLoop();
     }
   } catch (bootErr) {
+    const errMsg = bootErr instanceof Error ? bootErr.message : String(bootErr);
+    if (!/oom|out of memory|allocation/i.test(errMsg)) {
+      clearVramCrashCanary(win);
+    }
+    loadingCurtain?.dispose();
+    loadingCurtain = null;
     win.removeEventListener('blur', onWindowBlur);
     win.removeEventListener('focus', onWindowFocus);
     detachAudioStateListener();
@@ -1832,11 +2137,181 @@ export async function bootstrapEngine(
 
   const requestMetricsFn = (timeoutMs = 30_000): Promise<EngineRuntimeMetrics> =>
     mainThreadCore
-      ? Promise.resolve(mainThreadCore.getMetricsSnapshot())
+      ? Promise.resolve(mainThreadCore.getMetricsSnapshot()).then((m) => {
+          evaluateCanaryMetrics(m);
+          return m;
+        })
       : postWorkerRpc<EngineRuntimeMetrics>(
           (requestId) => ({ type: 'REQUEST_METRICS', requestId }),
           timeoutMs,
         );
+
+  // W2-2: Keep ge_vram_canary armed across the first 60 steady frames, clearing only after
+  // 60+ frames complete cleanly and re-arming if deviceLost or OOM happens (0 setInterval timers).
+  const stopCanaryWatcher = (): void => {
+    if (canaryRafId !== null) {
+      try {
+        win.cancelAnimationFrame?.(canaryRafId);
+      } catch {
+        // Ignore non-DOM timer cleanup failures
+      }
+      canaryRafId = null;
+    }
+  };
+
+  function evaluateCanaryMetrics(m: EngineRuntimeMetrics): void {
+    if (canaryCleared || canaryBaselineFrame === null || disposed) return;
+    if ((m.frameIndex | 0) - canaryBaselineFrame >= CANARY_STEADY_FRAMES) {
+      canaryCleared = true;
+      clearVramCrashCanary(win);
+      stopCanaryWatcher();
+    }
+  }
+
+  function checkCanaryMainThreadFrame(): void {
+    if (canaryCleared || canaryBaselineFrame === null || disposed || !mainThreadCore) return;
+    canaryMainFrameCount += 1;
+    if (canaryMainFrameCount < CANARY_STEADY_FRAMES) return;
+    if (canaryMainFrameCount === CANARY_STEADY_FRAMES || canaryMainFrameCount % 15 === 0) {
+      evaluateCanaryMetrics(mainThreadCore.getMetricsSnapshot());
+    }
+  }
+
+  function scheduleCanaryRafTick(): void {
+    if (
+      canaryRafId !== null ||
+      canaryCleared ||
+      disposed ||
+      mainThreadCore ||
+      typeof win.requestAnimationFrame !== 'function'
+    ) {
+      return;
+    }
+    const tick = (): void => {
+      canaryRafId = null;
+      if (disposed || canaryCleared || mainThreadCore) return;
+      if (!win.document?.hidden) {
+        canaryRafFrameCount += 1;
+        if (canaryRafFrameCount >= CANARY_STEADY_FRAMES) {
+          canaryRafFrameCount = 0;
+          if (worker && !workerFailed) {
+            void requestMetricsFn(1000).catch(() => {});
+          }
+        }
+      }
+      if (!disposed && !canaryCleared && typeof win.requestAnimationFrame === 'function') {
+        canaryRafId = win.requestAnimationFrame(tick);
+      }
+    };
+    canaryRafId = win.requestAnimationFrame(tick);
+  }
+
+  function armCanaryStabilityWatcher(): void {
+    canaryCleared = false;
+    canaryBaselineFrame = latestMetrics?.frameIndex ?? 0;
+    canaryRafFrameCount = 0;
+    canaryMainFrameCount = 0;
+    if (latestMetrics) {
+      evaluateCanaryMetrics(latestMetrics);
+    }
+    if (!canaryCleared && !disposed) {
+      scheduleCanaryRafTick();
+    }
+  }
+
+  function rearmVramCanary(): void {
+    if (disposed) return;
+    setVramCrashCanary(win, maxTextureVramBytes);
+    armCanaryStabilityWatcher();
+  }
+
+  const exportBugReportFn = async (): Promise<GerryBugReportV1> => {
+    const capture = mainThreadCore
+      ? mainThreadCore.captureBugReportData()
+      : await postWorkerRpc<BugReportRuntimeCapture>(
+          (requestId) => ({ type: 'EXPORT_BUG_REPORT', requestId }),
+          10_000,
+        );
+    const { buildBugReportV1 } = await import('./bugreport');
+    return buildBugReportV1({
+      capture,
+      crossOriginIsolated: isIsolated,
+      userAgent: win.navigator?.userAgent ?? '',
+      viewport: {
+        width: lastCssW,
+        height: lastCssH,
+        pixelRatio: lastDpr,
+      },
+      ...(audioHost ? { dspAbiVersion: DSP_ABI_VERSION } : {}),
+      cspViolations: cspViolationsLog,
+    });
+  };
+
+  const exportAndDownloadBugReportFn = async (): Promise<GerryBugReportV1 | null> => {
+    try {
+      const report = await exportBugReportFn();
+      const doc = win.document;
+      if (
+        doc &&
+        typeof Blob === 'function' &&
+        typeof URL?.createObjectURL === 'function' &&
+        typeof URL?.revokeObjectURL === 'function'
+      ) {
+        const json = `${JSON.stringify(report, null, 2)}\n`;
+        const blob = new Blob([json], { type: 'application/json' });
+        const href = URL.createObjectURL(blob);
+        try {
+          const anchor = doc.createElement('a');
+          anchor.href = href;
+          anchor.download = `gerry-bugreport-${report.createdAt.replace(/[:.]/g, '-')}.json`;
+          doc.body?.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+        } finally {
+          URL.revokeObjectURL(href);
+        }
+      }
+      return report;
+    } catch (exportErr) {
+      console.error('[Gerry Engine] Failed to export bug report:', exportErr);
+      return null;
+    }
+  };
+
+  async function maybeShowFatalErrorBanner(err: Error): Promise<void> {
+    if (disposed || errorBannerShown) return;
+    const msg = err.message || String(err);
+    const isFatalGpuOrAbi =
+      /device lost|destroyed|out of memory|oom|webglcontextlost|abi (version )?mismatch|ge_abi_mismatch/i.test(
+        msg,
+      );
+    if (!isFatalGpuOrAbi) return;
+    errorBannerShown = true;
+    try {
+      const { showRuntimeErrorBanner } = await import('@gerry-engine/ui-layer/error-banner');
+      if (disposed) return;
+      showRuntimeErrorBanner({
+        mountNode: uiMount,
+        title: 'Graphics / Runtime Error',
+        code: (err as { code?: string }).code,
+        message: msg,
+        onExportBugReport: () => {
+          void exportAndDownloadBugReportFn();
+        },
+        onReload: () => win.location?.reload?.(),
+      });
+    } catch {
+      // Ignore if DOM or lazy error-banner chunk fails to mount
+    }
+  }
+
+  onRuntimeFaultTelemetry = (err: Error): void => {
+    const msg = err.message || String(err);
+    if (/out of memory|oom|device lost|webglcontextlost/i.test(msg)) {
+      rearmVramCanary();
+    }
+    void maybeShowFatalErrorBanner(err);
+  };
 
   const requestNavSnapshotFn = (timeoutMs = 20_000): Promise<EngineNavSnapshot> =>
     mainThreadCore
@@ -2334,6 +2809,7 @@ export async function bootstrapEngine(
       entityPoses: stateProbe.entityPoses,
       setCameraProjection: setCameraProjectionFn,
       setVisualDebugMode: setVisualDebugModeFn,
+      exportBugReport: exportBugReportFn,
     });
   }
 
@@ -2414,14 +2890,31 @@ export async function bootstrapEngine(
     readWorldStateHash: readWorldStateHashFn,
     sendGameCommand: sendGameCommandFn,
     callGameRpc: callGameRpcFn,
+    setLockCull(locked: boolean): void {
+      currentLockCull = Boolean(locked);
+      if (!postWorkerMsg({ type: 'SET_LOCK_CULL', locked: currentLockCull })) {
+        mainThreadCore?.setLockCull(currentLockCull);
+      }
+    },
+    getLockCull(): boolean {
+      return currentLockCull;
+    },
+    exportBugReport: exportBugReportFn,
     dispose(): Promise<void> {
       if (disposePromise) return disposePromise;
       disposePromise = (async () => {
         disposed = true;
+        stopCanaryWatcher();
+        loadingCurtain?.dispose();
+        loadingCurtain = null;
         syncGamepadLoopState();
         win.removeEventListener('blur', onWindowBlur);
         win.removeEventListener('focus', onWindowFocus);
         win.document.removeEventListener('visibilitychange', onVisibilityChange);
+        win.document?.removeEventListener?.(
+          'securitypolicyviolation',
+          onSecurityPolicyViolation,
+        );
         detachAudioStateListener();
         cleanupDprWatch?.();
         cleanupDprWatch = null;

@@ -16,6 +16,7 @@
 //!   sliding-max ITU-R BS.1770-4 Annex 2 adaptive (`4×`/`2×`/`1×`) true-peak lookahead brickwall limiter.
 
 #![cfg_attr(all(target_arch = "wasm32", not(test)), no_std)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod assets;
 pub mod math;
@@ -49,11 +50,12 @@ unsafe fn alloc_zeroed_box<T>() -> Box<T> {
     assert!(layout.size() > 0, "zero-sized allocation unsupported");
     // SAFETY: Caller guarantees all-zero bytes form a valid bit representation for `T`,
     // and any sentinel values are initialized via `init()` before observation.
-    let ptr = std::alloc::alloc_zeroed(layout) as *mut T;
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut T };
     if ptr.is_null() {
         std::alloc::handle_alloc_error(layout);
     }
-    Box::from_raw(ptr)
+    // SAFETY: `ptr` is non-null, properly aligned for `T`, and allocated via global allocator with `Layout::new::<T>()`.
+    unsafe { Box::from_raw(ptr) }
 }
 
 /// Safe, zero-global-static heap-owned DSP instance for native Rust engines & desktop consumers.
@@ -70,7 +72,10 @@ pub struct AudioDsp {
 impl AudioDsp {
     /// Creates and initializes a standalone heap-allocated DSP engine at `sample_rate_hz`.
     pub fn new(sample_rate_hz: f32) -> Self {
+        // SAFETY: `SampleSlab` (`[u8; N]`) is valid when all-zero.
         let mut slab: Box<SampleSlab> = unsafe { alloc_zeroed_box() };
+        // SAFETY: `DspEngine::zeroed()` proves zero bit pattern validity for all fields of `DspEngine`,
+        // followed immediately by `engine.init(...)`.
         let mut engine: Box<DspEngine> = unsafe { alloc_zeroed_box() };
         let telemetry = AudioTelemetryLine::zeroed();
         telemetry.reset();
@@ -95,6 +100,55 @@ impl AudioDsp {
     #[inline]
     pub const fn abi_version() -> u32 {
         gerry_abi::DSP_ABI_VERSION
+    }
+
+    #[inline]
+    pub const fn abi_layout_hash_lo() -> u32 {
+        gerry_abi::DSP_ABI_LAYOUT_HASH_LO
+    }
+
+    #[inline]
+    pub const fn abi_layout_hash_hi() -> u32 {
+        gerry_abi::DSP_ABI_LAYOUT_HASH_HI
+    }
+
+    #[inline]
+    pub const fn query_caps() -> u32 {
+        #[allow(unused_mut)]
+        let mut caps = gerry_abi::AUDIO_CAP_FDN_REVERB8
+            | gerry_abi::AUDIO_CAP_FDN_SILENCE_FASTPATH
+            | gerry_abi::AUDIO_CAP_GAIN_Q2_14
+            | gerry_abi::AUDIO_CAP_PITCH_Q4_12
+            | gerry_abi::AUDIO_CAP_VOICE_EXT
+            | gerry_abi::AUDIO_CAP_TELEMETRY_V4
+            | gerry_abi::AUDIO_CAP_ABI_LAYOUT_HASH;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            caps |= gerry_abi::AUDIO_CAP_SIMD128;
+        }
+        caps
+    }
+
+    #[inline]
+    pub fn validate_spsc_header(ring: &gerry_abi::AudioSpscRingBuffer) -> bool {
+        ring.validate_v4()
+    }
+
+    #[inline]
+    pub fn validate_transfer_header(header: &gerry_abi::AudioTransferBatchHeader) -> bool {
+        let abi_major = header.flags >> gerry_abi::AUDIO_TRANSFER_ABI_MAJOR_SHIFT;
+        header.magic == gerry_abi::AUDIO_SPSC_MAGIC
+            && (header.packet_count as usize) <= gerry_abi::AUDIO_TRANSFER_BATCH_CAPACITY
+            && (abi_major == 0 || abi_major == gerry_abi::DSP_ABI_VERSION_MAJOR)
+    }
+
+    #[inline]
+    pub fn record_overrun(&mut self, delta: u32) {
+        use core::sync::atomic::Ordering;
+        self.engine.record_overrun(delta);
+        self.telemetry
+            .overrun_count
+            .store(self.engine.overrun_count, Ordering::Relaxed);
     }
 
     #[inline]
@@ -256,6 +310,58 @@ mod c_abi {
         gerry_abi::DSP_ABI_VERSION
     }
 
+    /// Returns the low 32 bits of `gerry_abi::DSP_ABI_LAYOUT_HASH`.
+    #[no_mangle]
+    pub extern "C" fn dsp_abi_layout_hash_lo() -> u32 {
+        gerry_abi::DSP_ABI_LAYOUT_HASH_LO
+    }
+
+    /// Returns the high 32 bits of `gerry_abi::DSP_ABI_LAYOUT_HASH`.
+    #[no_mangle]
+    pub extern "C" fn dsp_abi_layout_hash_hi() -> u32 {
+        gerry_abi::DSP_ABI_LAYOUT_HASH_HI
+    }
+
+    /// Returns bitmask of compiled DSP engine capabilities (`AUDIO_CAP_*`).
+    #[no_mangle]
+    pub extern "C" fn dsp_query_caps() -> u32 {
+        #[allow(unused_mut)]
+        let mut caps = gerry_abi::AUDIO_CAP_FDN_REVERB8
+            | gerry_abi::AUDIO_CAP_FDN_SILENCE_FASTPATH
+            | gerry_abi::AUDIO_CAP_GAIN_Q2_14
+            | gerry_abi::AUDIO_CAP_PITCH_Q4_12
+            | gerry_abi::AUDIO_CAP_VOICE_EXT
+            | gerry_abi::AUDIO_CAP_TELEMETRY_V4
+            | gerry_abi::AUDIO_CAP_ABI_LAYOUT_HASH;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            caps |= gerry_abi::AUDIO_CAP_SIMD128;
+        }
+        caps
+    }
+
+    /// Validates SPSC producer header fields (`magic`, `capacity_mask`, `dsp_abi_version`, 64-bit layout hash).
+    /// Returns `1` on match, `0` on ABI/layout mismatch.
+    #[no_mangle]
+    pub extern "C" fn dsp_validate_spsc_header(
+        magic: u32,
+        capacity_mask: u32,
+        abi_version: u32,
+        layout_hash_lo: u32,
+        layout_hash_hi: u32,
+    ) -> u32 {
+        if magic == gerry_abi::AUDIO_SPSC_MAGIC
+            && capacity_mask == gerry_abi::AUDIO_SPSC_MASK
+            && abi_version == gerry_abi::DSP_ABI_VERSION
+            && layout_hash_lo == gerry_abi::DSP_ABI_LAYOUT_HASH_LO
+            && layout_hash_hi == gerry_abi::DSP_ABI_LAYOUT_HASH_HI
+        {
+            1
+        } else {
+            0
+        }
+    }
+
     /// Initializes the DSP engine across `8_000..=192_000 Hz`, precomputes continuous 3-biquad
     /// Minimum-Phase Cytomic HRIR reference tables & pairwise-prime FDN delay lengths, and populates
     /// built-in procedural SFX/VO/Music/Ambience assets when `procedural-bank` is enabled.
@@ -263,6 +369,7 @@ mod c_abi {
     pub extern "C" fn dsp_init(sample_rate_hz: f32) {
         let _guard = lock_dsp();
 
+        // SAFETY: `lock_dsp()` serializes exclusive mutable access to all static DSP cells.
         unsafe {
             (*DSP_TELEMETRY.0.get()).reset();
             (*DSP_OUT_L.0.get()).0.fill(0.0);
@@ -315,6 +422,7 @@ mod c_abi {
     pub extern "C" fn dsp_user_slab_offset() -> u32 {
         let _guard = lock_dsp();
 
+        // SAFETY: `lock_dsp()` serializes read access to `DSP_ENGINE`.
         unsafe { (*DSP_ENGINE.0.get()).assets.user_slab_offset }
     }
 
@@ -323,6 +431,7 @@ mod c_abi {
     pub extern "C" fn dsp_active_voice_count() -> u32 {
         let _guard = lock_dsp();
 
+        // SAFETY: `lock_dsp()` serializes read access to `DSP_ENGINE`.
         unsafe { (*DSP_ENGINE.0.get()).count_active_primary_voices() }
     }
 
@@ -350,6 +459,7 @@ mod c_abi {
             encoding_and_channels,
             _reserved: 0,
         };
+        // SAFETY: `lock_dsp()` serializes exclusive mutable access to `DSP_ENGINE`.
         unsafe {
             if (*DSP_ENGINE.0.get()).commit_asset_direct(asset_id, meta) {
                 1
@@ -365,12 +475,28 @@ mod c_abi {
     pub extern "C" fn dsp_report_underrun(delta: u32) {
         let _guard = lock_dsp();
 
+        // SAFETY: `lock_dsp()` serializes exclusive mutable access to `DSP_ENGINE` and `DSP_TELEMETRY`.
         unsafe {
             let engine = &mut *DSP_ENGINE.0.get();
             engine.record_underrun(delta);
             (*DSP_TELEMETRY.0.get())
                 .underrun_count
                 .store(engine.underrun_count, Ordering::Relaxed);
+        }
+    }
+
+    /// Increments the real-time producer/worklet ring overrun saturation telemetry counter.
+    #[no_mangle]
+    pub extern "C" fn dsp_report_overrun(delta: u32) {
+        let _guard = lock_dsp();
+
+        // SAFETY: `lock_dsp()` serializes exclusive mutable access to `DSP_ENGINE` and `DSP_TELEMETRY`.
+        unsafe {
+            let engine = &mut *DSP_ENGINE.0.get();
+            engine.record_overrun(delta);
+            (*DSP_TELEMETRY.0.get())
+                .overrun_count
+                .store(engine.overrun_count, Ordering::Relaxed);
         }
     }
 
@@ -382,6 +508,7 @@ mod c_abi {
 
         let truncated = (packet_count as usize) > AUDIO_WASM_INBOX_CAPACITY;
         let count = (packet_count as usize).min(AUDIO_WASM_INBOX_CAPACITY);
+        // SAFETY: `lock_dsp()` serializes exclusive mutable access to all static DSP cells, and `count <= AUDIO_WASM_INBOX_CAPACITY`.
         unsafe {
             let inbox = core::slice::from_raw_parts((*DSP_INBOX.0.get()).0.as_ptr(), count);
             let slab = &*DSP_SAMPLE_SLAB.0.get();
@@ -391,6 +518,7 @@ mod c_abi {
             let engine = &mut *DSP_ENGINE.0.get();
             if truncated {
                 engine.record_underrun(1);
+                engine.record_dsp_dropped((packet_count as usize - count) as u32);
             }
             engine.process_quantum(slab, inbox, out_l, out_r, telemetry);
         }
@@ -421,23 +549,31 @@ mod tests {
     use crate::reverb_limiter::LIMITER_CEILING_LINEAR;
     #[cfg(feature = "c-abi")]
     use gerry_abi::{
-        pack_bus_and_flags, AudioAssetCommitPayload, AudioCommandPayload, AudioListenerRotPayload,
-        AudioParamPayload, AudioVoiceSpatialPayload, AUDIO_BUS_AMBIENCE, AUDIO_BUS_COMBAT,
+        pack_bus_and_flags, pack_gain_q2_14, pack_pitch_q4_12, AudioAssetCommitPayload,
+        AudioCommandPayload, AudioListenerRotPayload, AudioParamPayload, AudioSpscRingBuffer,
+        AudioVoiceExtPayload, AudioVoiceSpatialPayload, AUDIO_BUS_AMBIENCE, AUDIO_BUS_COMBAT,
         AUDIO_BUS_CRITICAL, AUDIO_BUS_DIALOGUE, AUDIO_BUS_MASTER, AUDIO_BUS_MUSIC,
+        AUDIO_CAP_ABI_LAYOUT_HASH, AUDIO_CAP_FDN_REVERB8, AUDIO_CAP_FDN_SILENCE_FASTPATH,
+        AUDIO_CAP_GAIN_Q2_14, AUDIO_CAP_PITCH_Q4_12, AUDIO_CAP_TELEMETRY_V4, AUDIO_CAP_VOICE_EXT,
         AUDIO_FMT_IMA_ADPCM, AUDIO_FMT_PCM_F32, AUDIO_FMT_PCM_I16, AUDIO_OP_COMMIT_ASSET,
         AUDIO_OP_PLAY_VOICE, AUDIO_OP_SET_BUS_GAIN, AUDIO_OP_SET_LISTENER_ROT, AUDIO_OP_SET_PARAM,
-        AUDIO_OP_STOP_VOICE, AUDIO_OP_UPDATE_VOICE_SPATIAL, AUDIO_PARAM_BUS_LPF_HZ_BASE,
-        AUDIO_PARAM_DIST_MAX_M, AUDIO_PARAM_DIST_MODEL, AUDIO_PARAM_DIST_REF_M,
-        AUDIO_PARAM_DIST_ROLLOFF, AUDIO_PARAM_DUCK_ATTACK_MS, AUDIO_PARAM_DUCK_CARVE_DB,
-        AUDIO_PARAM_DUCK_DEPTH_DB, AUDIO_PARAM_DUCK_RELEASE_MS, AUDIO_PARAM_REVERB_DAMPING,
-        AUDIO_PARAM_REVERB_PRE_DELAY_MS, AUDIO_PARAM_REVERB_RETURN_GAIN,
-        AUDIO_PARAM_REVERB_RT60_DC, AUDIO_PARAM_REVERB_RT60_HF,
+        AUDIO_OP_SET_VOICE_EXT, AUDIO_OP_STOP_VOICE, AUDIO_OP_UPDATE_VOICE_SPATIAL,
+        AUDIO_PARAM_BUS_LPF_HZ_BASE, AUDIO_PARAM_DIST_MAX_M, AUDIO_PARAM_DIST_MODEL,
+        AUDIO_PARAM_DIST_REF_M, AUDIO_PARAM_DIST_ROLLOFF, AUDIO_PARAM_DUCK_ATTACK_MS,
+        AUDIO_PARAM_DUCK_CARVE_DB, AUDIO_PARAM_DUCK_DEPTH_DB, AUDIO_PARAM_DUCK_RELEASE_MS,
+        AUDIO_PARAM_REVERB_DAMPING, AUDIO_PARAM_REVERB_PRE_DELAY_MS,
+        AUDIO_PARAM_REVERB_RETURN_GAIN, AUDIO_PARAM_REVERB_RT60_DC, AUDIO_PARAM_REVERB_RT60_HF,
+        AUDIO_PITCH_Q4_12_ONE, AUDIO_REVERB_PRESET_LARGE_CATHEDRAL, AUDIO_SPSC_MAGIC,
+        AUDIO_SPSC_MASK, AUDIO_VOICE_EXT_FLAG_CONE, AUDIO_VOICE_EXT_FLAG_DOPPLER,
+        AUDIO_VOICE_EXT_FLAG_REVERB_PRESET, AUDIO_VOICE_EXT_FLAG_START_OFFSET,
+        DSP_ABI_LAYOUT_HASH_HI, DSP_ABI_LAYOUT_HASH_LO, DSP_ABI_VERSION,
     };
     #[cfg(all(not(feature = "c-abi"), not(target_arch = "wasm32")))]
     use gerry_abi::{
-        pack_bus_and_flags, AudioAssetCommitPayload, AudioCommandPayload, AudioParamPayload,
-        AudioVoiceSpatialPayload, AUDIO_BUS_COMBAT, AUDIO_FMT_PCM_F32, AUDIO_OP_PLAY_VOICE,
-        AUDIO_OP_SET_PARAM, AUDIO_OP_STOP_VOICE, AUDIO_PARAM_REVERB_RETURN_GAIN,
+        pack_bus_and_flags, pack_gain_q2_14, AudioAssetCommitPayload, AudioCommandPayload,
+        AudioParamPayload, AudioVoiceSpatialPayload, AUDIO_BUS_COMBAT, AUDIO_FMT_PCM_F32,
+        AUDIO_OP_PLAY_VOICE, AUDIO_OP_SET_PARAM, AUDIO_OP_STOP_VOICE,
+        AUDIO_PARAM_REVERB_RETURN_GAIN, AUDIO_PITCH_Q4_12_ONE,
     };
     use std::sync::Mutex;
 
@@ -467,8 +603,8 @@ mod tests {
             payload: AudioCommandPayload {
                 voice: AudioVoiceSpatialPayload {
                     pos_xyz: pos,
-                    gain_unorm16: (gain.clamp(0.0, 1.0) * 65535.0) as u16,
-                    pitch_q8_8: 256,
+                    gain_q2_14: pack_gain_q2_14(gain),
+                    pitch_q4_12: AUDIO_PITCH_Q4_12_ONE,
                     obstruction_unorm16: (obs.clamp(0.0, 1.0) * 65535.0) as u16,
                     occlusion_unorm16: (occ.clamp(0.0, 1.0) * 65535.0) as u16,
                     reverb_send_unorm16: (rev.clamp(0.0, 1.0) * 65535.0) as u16,
@@ -486,8 +622,8 @@ mod tests {
         p.payload = AudioCommandPayload {
             voice: AudioVoiceSpatialPayload {
                 pos_xyz: [0.0; 3],
-                gain_unorm16: (gain.clamp(0.0, 1.0) * 65535.0) as u16,
-                pitch_q8_8: 0,
+                gain_q2_14: pack_gain_q2_14(gain),
+                pitch_q4_12: 0,
                 obstruction_unorm16: 0,
                 occlusion_unorm16: 0,
                 reverb_send_unorm16: 0,
@@ -568,6 +704,7 @@ mod tests {
         dsp_init(48_000.0);
         // Upload a 4 kHz tone to verify strong Duplex-Theory HF ILD alongside RifleShot broadband lateralization
         let off = dsp_user_slab_offset();
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst =
                 core::slice::from_raw_parts_mut(dsp_slab_ptr().add(off as usize) as *mut f32, 2048);
@@ -581,6 +718,7 @@ mod tests {
         let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
         assert_eq!(dsp_commit_asset_direct(12, off, 2048, 0, 0, 48_000, enc), 1);
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 4) };
         inbox[0] = make_play_packet(
             1,
@@ -600,7 +738,9 @@ mod tests {
         let mut energy_l = 0.0f32;
         let mut energy_r = 0.0f32;
         for _ in 0..8 {
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let out_l = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let out_r = unsafe { core::slice::from_raw_parts(dsp_out_r_ptr(), 128) };
             for i in 0..128 {
                 energy_l += out_l[i] * out_l[i];
@@ -618,6 +758,7 @@ mod tests {
         );
 
         dsp_init(48_000.0);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox2 = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 4) };
         inbox2[0] = make_play_packet(
             2,
@@ -636,7 +777,9 @@ mod tests {
         let mut right_el = 0.0f32;
         let mut right_er = 0.0f32;
         for _ in 0..6 {
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let out_l = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let out_r = unsafe { core::slice::from_raw_parts(dsp_out_r_ptr(), 128) };
             for i in 0..128 {
                 right_el += out_l[i] * out_l[i];
@@ -661,6 +804,7 @@ mod tests {
         dsp_init(48_000.0);
         let off = dsp_user_slab_offset();
         let frames = 256u32;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -682,6 +826,7 @@ mod tests {
             1
         );
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         let mut p = make_play_packet(
             1,
@@ -701,10 +846,14 @@ mod tests {
         dsp_process_quantum(1);
         let mut cap_l = Vec::with_capacity(256);
         let mut cap_r = Vec::with_capacity(256);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         cap_l.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         cap_r.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_r_ptr(), 128) });
         dsp_process_quantum(0);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         cap_l.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         cap_r.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_r_ptr(), 128) });
 
         let first_l = cap_l
@@ -727,6 +876,7 @@ mod tests {
     fn hard_90_deg_preserves_contralateral_ear_and_overhead_zenith_is_symmetric() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         dsp_init(48_000.0);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         inbox[0] = make_play_packet(
             1,
@@ -745,7 +895,9 @@ mod tests {
         let mut e_l = 0.0f32;
         let mut e_r = 0.0f32;
         for _ in 0..8 {
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let or = unsafe { core::slice::from_raw_parts(dsp_out_r_ptr(), 128) };
             for i in 0..128 {
                 e_l += ol[i] * ol[i];
@@ -763,6 +915,7 @@ mod tests {
         );
 
         dsp_init(48_000.0);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox2 = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         inbox2[0] = make_play_packet(
             2,
@@ -781,7 +934,9 @@ mod tests {
         let mut ov_l = 0.0f32;
         let mut ov_r = 0.0f32;
         for _ in 0..8 {
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let or = unsafe { core::slice::from_raw_parts(dsp_out_r_ptr(), 128) };
             for i in 0..128 {
                 ov_l += ol[i] * ol[i];
@@ -803,6 +958,7 @@ mod tests {
         dsp_init(48_000.0);
         let bad_off = dsp_user_slab_offset();
         let good_off = bad_off + 2048;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let bad = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(bad_off as usize) as *mut f32,
@@ -829,6 +985,7 @@ mod tests {
             1
         );
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
         let mut p_bad = make_play_packet(
             1,
@@ -863,8 +1020,10 @@ mod tests {
 
         dsp_process_quantum(2);
         let mut cap = Vec::with_capacity(256);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         cap.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
         dsp_process_quantum(0);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         cap.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
 
         for (idx, &s) in cap[100..130].iter().enumerate() {
@@ -886,6 +1045,7 @@ mod tests {
         let measure_true_peak_16x = |gen: &dyn Fn(usize) -> f32| -> f32 {
             dsp_init(48_000.0);
             let off = dsp_user_slab_offset();
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             unsafe {
                 let dst = core::slice::from_raw_parts_mut(
                     dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -899,6 +1059,7 @@ mod tests {
                 dsp_commit_asset_direct(30, off, 2048, 0, 2048, 48_000, enc),
                 1
             );
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
             let mut p = make_play_packet(
                 1,
@@ -922,6 +1083,7 @@ mod tests {
             let mut cap = Vec::with_capacity(512);
             for _ in 0..4 {
                 dsp_process_quantum(0);
+                // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
                 cap.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
             }
             let mut tp = 0.0f32;
@@ -970,6 +1132,7 @@ mod tests {
         // 2. Steady 0.80 DC input in soft knee (`[-3.0 .. -1.3 dBFS]`): gain must NEVER exceed 1.0!
         dsp_init(48_000.0);
         let off2 = dsp_user_slab_offset();
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off2 as usize) as *mut f32,
@@ -981,6 +1144,7 @@ mod tests {
             dsp_commit_asset_direct(31, off2, 1024, 0, 0, 48_000, enc),
             1
         );
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox2 = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         let mut p2 = make_play_packet(
             2,
@@ -1001,6 +1165,7 @@ mod tests {
         let mut max_dc_out = 0.0f32;
         for _ in 0..5 {
             dsp_process_quantum(0);
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
             for &s in ol {
                 max_dc_out = max_dc_out.max(s.abs());
@@ -1114,6 +1279,7 @@ mod tests {
             let v = crate::math::fast_sin(core::f32::consts::TAU * 660.0 * (i as f32 / 48_000.0));
             *sample = (v * 24_000.0) as i16;
         }
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let slab_bytes = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize),
@@ -1132,6 +1298,7 @@ mod tests {
             1
         );
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         let mut p = make_play_packet(
             1,
@@ -1147,10 +1314,11 @@ mod tests {
             0.0,
         );
         p.payload.voice.fade_samples_u16 = 16;
-        p.payload.voice.pitch_q8_8 = 248; // 0.96875x fractional pitch crossing 64-frame block boundaries!
+        p.payload.voice.pitch_q4_12 = 3968; // 0.96875x fractional pitch crossing 64-frame block boundaries!
         inbox[0] = p;
         dsp_process_quantum(1);
         dsp_process_quantum(0);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
         let rms: f32 = crate::math::fast_sqrt(ol.iter().map(|s| s * s).sum::<f32>() / 128.0);
         assert!(
@@ -1159,6 +1327,7 @@ mod tests {
         );
 
         // Overwrite SAME slab offset with silence and re-commit asset 50 -> commit_gen MUST invalidate cache!
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let slab_bytes = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize),
@@ -1173,6 +1342,7 @@ mod tests {
         for _ in 0..3 {
             dsp_process_quantum(0);
         }
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let ol2 = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
         let peak_after = ol2.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         assert!(
@@ -1187,12 +1357,14 @@ mod tests {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         dsp_init(48_000.0);
         let off = dsp_user_slab_offset();
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dc =
                 core::slice::from_raw_parts_mut(dsp_slab_ptr().add(off as usize) as *mut f32, 4096);
             dc.fill(0.5);
         }
         let sil_off = off + 20_000;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let sil = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(sil_off as usize) as *mut f32,
@@ -1207,6 +1379,7 @@ mod tests {
             1
         );
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         let mut p1 = make_play_packet(
             1,
@@ -1226,6 +1399,7 @@ mod tests {
         dsp_process_quantum(1);
         dsp_process_quantum(0);
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox2 = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         let mut p2 = make_play_packet(
             1,
@@ -1244,6 +1418,7 @@ mod tests {
         inbox2[0] = p2;
         dsp_process_quantum(1);
         dsp_process_quantum(0);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
         assert!(
             ol[120] > 0.15,
@@ -1262,6 +1437,7 @@ mod tests {
             dsp_init(48_000.0);
             let off = dsp_user_slab_offset();
             let frames = 2400u32; // 50 ms burst of 4 kHz sine
+                                  // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             unsafe {
                 let dst = core::slice::from_raw_parts_mut(
                     dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -1278,6 +1454,7 @@ mod tests {
                 dsp_commit_asset_direct(70, off, frames, 0, 0, 48_000, enc),
                 1
             );
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
             let mut p = make_play_packet(
                 10,
@@ -1302,6 +1479,7 @@ mod tests {
             let mut energy = 0.0f32;
             for _ in 0..30 {
                 dsp_process_quantum(0);
+                // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
                 let out_l = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
                 for &s in out_l {
                     energy += s * s;
@@ -1329,6 +1507,7 @@ mod tests {
     fn voice_stealing_64_plus_8_shadow_fades_and_brickwall_limiter_never_clip() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         dsp_init(48_000.0);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 80) };
         for (i, slot) in inbox.iter_mut().enumerate() {
             let pri = ((i % 6) as u8).min(5);
@@ -1357,6 +1536,7 @@ mod tests {
         let mut max_abs = 0.0f32;
         for q in 0..40 {
             if q == 5 {
+                // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
                 let ib = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 3) };
                 ib[0] = make_play_packet(
                     500,
@@ -1402,7 +1582,9 @@ mod tests {
                 dsp_process_quantum(0);
             }
 
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let out_l = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let out_r = unsafe { core::slice::from_raw_parts(dsp_out_r_ptr(), 128) };
             for i in 0..128 {
                 assert!(
@@ -1425,6 +1607,7 @@ mod tests {
         dsp_init(48_000.0);
         let user_off = dsp_user_slab_offset();
         let frames = 512u32;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(user_off as usize) as *mut f32,
@@ -1437,6 +1620,7 @@ mod tests {
             }
         }
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 4) };
         inbox[0] = AudioCommandPacket {
             opcode: AUDIO_OP_COMMIT_ASSET,
@@ -1489,6 +1673,7 @@ mod tests {
         };
         dsp_process_quantum(4);
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let out_l = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
         let rms: f32 = out_l.iter().map(|s| s * s).sum();
         assert!(
@@ -1496,6 +1681,7 @@ mod tests {
             "Uploaded CommitAsset #42 must render non-zero audio"
         );
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let ib = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         ib[0] = AudioCommandPacket {
             opcode: AUDIO_OP_STOP_VOICE,
@@ -1507,6 +1693,7 @@ mod tests {
         dsp_process_quantum(1);
         for _ in 0..400 {
             dsp_process_quantum(0);
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
             for &s in ol {
                 assert!(
@@ -1528,6 +1715,7 @@ mod tests {
             dsp_init(sr);
             let off = dsp_user_slab_offset();
             let frames = 48_000u32;
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             unsafe {
                 let dst = core::slice::from_raw_parts_mut(
                     dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -1541,6 +1729,7 @@ mod tests {
                 dsp_commit_asset_direct(80, off, frames, 0, frames, 48_000, enc),
                 1
             );
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
             let mut p = make_play_packet(
                 1,
@@ -1567,6 +1756,7 @@ mod tests {
             let mut prev = 0.0f32;
             for _ in 0..quanta {
                 dsp_process_quantum(0);
+                // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
                 let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
                 for &s in ol {
                     if prev <= 0.0 && s > 0.0 {
@@ -1587,6 +1777,7 @@ mod tests {
             dsp_init(192_000.0);
             let off = dsp_user_slab_offset();
             let frames = 16_384u32;
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             unsafe {
                 let dst = core::slice::from_raw_parts_mut(
                     dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -1600,6 +1791,7 @@ mod tests {
                 dsp_commit_asset_direct(81, off, frames, 0, frames, 192_000, enc),
                 1
             );
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
             let mut p = make_play_packet(
                 1,
@@ -1623,6 +1815,7 @@ mod tests {
             let mut energy = 0.0f32;
             for _ in 0..32 {
                 dsp_process_quantum(0);
+                // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
                 let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
                 for &s in ol {
                     energy += s * s;
@@ -1646,6 +1839,7 @@ mod tests {
         dsp_init(48_000.0);
 
         // Set Music bus = 0.25, Dialogue bus = 0.80, then mute Master (bus=5) -> 0.0
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 3) };
         inbox[0] = make_bus_gain_packet(AUDIO_BUS_MUSIC, 0.25);
         inbox[1] = make_bus_gain_packet(AUDIO_BUS_DIALOGUE, 0.80);
@@ -1657,6 +1851,7 @@ mod tests {
         }
 
         // Play loud 3D voice with full reverb send while Master is muted
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox2 = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         inbox2[0] = make_play_packet(
             1,
@@ -1675,7 +1870,9 @@ mod tests {
         let mut max_muted = 0.0f32;
         for _ in 0..24 {
             dsp_process_quantum(0);
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let or = unsafe { core::slice::from_raw_parts(dsp_out_r_ptr(), 128) };
             for i in 0..128 {
                 max_muted = max_muted.max(ol[i].abs()).max(or[i].abs());
@@ -1687,9 +1884,11 @@ mod tests {
         );
 
         // Unmute Master -> 1.0 and verify Music (0.25) and Dialogue (0.80) bus gains were NOT clobbered!
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox3 = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         inbox3[0] = make_bus_gain_packet(AUDIO_BUS_MASTER, 1.0);
         dsp_process_quantum(1);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let eng = &*DSP_ENGINE.0.get();
             assert!((eng.mixer.bus_gain_target[AUDIO_BUS_MUSIC as usize] - 0.25).abs() < 1e-4);
@@ -1705,6 +1904,7 @@ mod tests {
         dsp_init(48_000.0);
         let off = dsp_user_slab_offset();
         let total = 2000u32;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -1724,6 +1924,7 @@ mod tests {
             1
         );
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         let mut p = make_play_packet(
             1,
@@ -1739,10 +1940,11 @@ mod tests {
             0.0,
         );
         p.payload.voice.fade_samples_u16 = 16;
-        p.payload.voice.pitch_q8_8 = 192; // 0.75x fractional pitch
+        p.payload.voice.pitch_q4_12 = 3_072; // 0.75x fractional pitch
         inbox[0] = p;
         dsp_process_quantum(1);
         dsp_process_quantum(0);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
         // Output samples (delayed 72 by limiter) are still solidly inside intro [0..1000] -> must stay +0.25!
         for (idx, &s) in ol[0..96].iter().enumerate() {
@@ -1760,6 +1962,7 @@ mod tests {
         dsp_init(48_000.0);
         let off = dsp_user_slab_offset();
         let frames = 2048u32;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize) as *mut i16,
@@ -1778,6 +1981,7 @@ mod tests {
 
         // Emitter at world Left `[-4, 0, -1]`, listener facing +Z (180 deg Y rotation -> quat [0, 1, 0, 0])
         // After 180-deg yaw rotation, world Left `[-4, 0, -1]` is now on the listener's RIGHT ear!
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
         inbox[0] = AudioCommandPacket {
             opcode: AUDIO_OP_SET_LISTENER_ROT,
@@ -1809,7 +2013,9 @@ mod tests {
         let mut e_r = 0.0f32;
         for _ in 0..8 {
             dsp_process_quantum(0);
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let or = unsafe { core::slice::from_raw_parts(dsp_out_r_ptr(), 128) };
             for i in 0..128 {
                 e_l += ol[i] * ol[i];
@@ -1830,6 +2036,7 @@ mod tests {
             dsp_init(sr);
             let off = dsp_user_slab_offset();
             let frames = 256u32;
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             unsafe {
                 let dst = core::slice::from_raw_parts_mut(
                     dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -1843,6 +2050,7 @@ mod tests {
                 dsp_commit_asset_direct(92, off, frames, 0, 0, sr as u32, enc),
                 1
             );
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
             let mut p = make_play_packet(
                 1,
@@ -1861,9 +2069,11 @@ mod tests {
             inbox[0] = p;
             dsp_process_quantum(1);
             let mut ir = Vec::with_capacity(512);
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             ir.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
             for _ in 0..3 {
                 dsp_process_quantum(0);
+                // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
                 ir.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
             }
             let dft_db = |freq: f32| -> f32 {
@@ -1898,6 +2108,7 @@ mod tests {
         dsp_init(48_000.0);
 
         // Start 16 looping 3D voices panned left with reverb, then decay to gain=0.0 & centered (staying active!)
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 16) };
         for (v, slot) in inbox.iter_mut().enumerate() {
             *slot = make_play_packet(
@@ -1919,6 +2130,7 @@ mod tests {
             dsp_process_quantum(0);
         }
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox2 = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 16) };
         for (v, slot) in inbox2.iter_mut().enumerate() {
             let mut p = make_play_packet(
@@ -1945,6 +2157,7 @@ mod tests {
         }
 
         let is_subnormal = |x: f32| -> bool { x != 0.0 && x.abs() < f32::MIN_POSITIVE };
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let eng = &*DSP_ENGINE.0.get();
             for b in &eng.batches {
@@ -1993,6 +2206,7 @@ mod tests {
             dsp_init(out_sr);
             let off = dsp_user_slab_offset();
             let frames = 48_000u32;
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             unsafe {
                 let dst = core::slice::from_raw_parts_mut(
                     dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -2006,6 +2220,7 @@ mod tests {
                 dsp_commit_asset_direct(100, off, frames, 0, frames, 48_000, enc),
                 1
             );
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
             let mut p = make_play_packet(
                 1,
@@ -2030,6 +2245,7 @@ mod tests {
             let mut count = 0usize;
             for _ in 0..8 {
                 dsp_process_quantum(0);
+                // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
                 let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
                 for &s in ol {
                     assert!(s.is_finite());
@@ -2094,6 +2310,7 @@ mod tests {
             dsp_init(192_000.0);
             let off = dsp_user_slab_offset();
             let frames = 1024u32;
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             unsafe {
                 let dst = core::slice::from_raw_parts_mut(
                     dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -2107,6 +2324,7 @@ mod tests {
                 dsp_commit_asset_direct(101, off, frames, 0, 0, 192_000, enc),
                 1
             );
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
             let mut p = make_play_packet(
                 1,
@@ -2125,9 +2343,11 @@ mod tests {
             inbox[0] = p;
             dsp_process_quantum(1);
             let mut ir = Vec::with_capacity(2048);
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             ir.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
             for _ in 0..15 {
                 dsp_process_quantum(0);
+                // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
                 ir.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
             }
             let dft_db = |freq: f32| -> f32 {
@@ -2234,6 +2454,7 @@ mod tests {
         dsp_init(48_000.0);
 
         // Fill all 64 primary slots with priority_tier = 5 voices (voice IDs 1..=64)
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 64) };
         for (i, slot) in inbox.iter_mut().enumerate() {
             *slot = make_play_packet(
@@ -2254,6 +2475,7 @@ mod tests {
         assert_eq!(dsp_active_voice_count(), 64);
 
         // Attempt to play a lower-priority voice (priority_tier = 2, voice_id = 999) -> MUST be rejected!
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox2 = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         inbox2[0] = make_play_packet(
             999,
@@ -2269,6 +2491,7 @@ mod tests {
             0.0,
         );
         dsp_process_quantum(1);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let eng = &*DSP_ENGINE.0.get();
             assert_eq!(
@@ -2299,6 +2522,7 @@ mod tests {
             ch_r[i] = 0; // Silence on R -> proves L/R stereo channel separation!
         }
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let slab_bytes = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize),
@@ -2321,6 +2545,7 @@ mod tests {
             1
         );
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         let mut p = make_play_packet(
             1,
@@ -2336,14 +2561,16 @@ mod tests {
             0.0,
         );
         p.payload.voice.fade_samples_u16 = 16;
-        p.payload.voice.pitch_q8_8 = 272; // 1.0625x fractional pitch
+        p.payload.voice.pitch_q4_12 = 4352; // 1.0625x fractional pitch
         inbox[0] = p;
         dsp_process_quantum(1);
         let mut e_l = 0.0f32;
         let mut e_r = 0.0f32;
         for _ in 0..4 {
             dsp_process_quantum(0);
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let or = unsafe { core::slice::from_raw_parts(dsp_out_r_ptr(), 128) };
             for i in 0..128 {
                 assert!(ol[i].is_finite() && or[i].is_finite());
@@ -2358,6 +2585,7 @@ mod tests {
 
         // Corrupt IMA-ADPCM block (step_idx = 255, all 0xFF nibbles) must never panic or emit NaN/Inf!
         let corrupt_off = ((off as usize) + 1024 + 63) & !63;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(corrupt_off),
@@ -2370,6 +2598,7 @@ mod tests {
             dsp_commit_asset_direct(111, corrupt_off as u32, 64, 0, 64, 48_000, enc_mono),
             1
         );
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox2 = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         inbox2[0] = make_play_packet(
             2,
@@ -2387,6 +2616,7 @@ mod tests {
         dsp_process_quantum(1);
         for _ in 0..3 {
             dsp_process_quantum(0);
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
             assert!(ol.iter().all(|s| s.is_finite()));
         }
@@ -2403,6 +2633,7 @@ mod tests {
             dsp_init(48_000.0);
             let off = dsp_user_slab_offset();
             let frames = 4096u32;
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             unsafe {
                 let dst = core::slice::from_raw_parts_mut(
                     dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -2416,6 +2647,7 @@ mod tests {
                 dsp_commit_asset_direct(120, off, frames, 0, frames, 48_000, enc),
                 1
             );
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 3) };
             let mut p_c = make_play_packet(
                 1,
@@ -2458,6 +2690,7 @@ mod tests {
             let mut energy = 0.0f32;
             for _ in 0..8 {
                 dsp_process_quantum(0);
+                // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
                 let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
                 for &s in ol {
                     energy += s * s;
@@ -2483,6 +2716,7 @@ mod tests {
         //    and converges cleanly to exact 0.0 via the SR-invariant `tau = 10 ms` exponential fader.
         dsp_init(48_000.0);
         let off = dsp_user_slab_offset();
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst =
                 core::slice::from_raw_parts_mut(dsp_slab_ptr().add(off as usize) as *mut f32, 512);
@@ -2492,6 +2726,7 @@ mod tests {
             dsp_commit_asset_direct(121, off, 512, 0, 512, 48_000, enc),
             1
         );
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
         inbox[0] = make_bus_gain_packet(AUDIO_BUS_COMBAT, 0.0);
         let mut p_rev = make_play_packet(
@@ -2510,6 +2745,7 @@ mod tests {
         p_rev.payload.voice.fade_samples_u16 = 16;
         inbox[1] = p_rev;
         dsp_process_quantum(2);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let eng = &*DSP_ENGINE.0.get();
             // After attack (sample 16), reverb_send must already be decaying smoothly across quantum 0
@@ -2524,6 +2760,7 @@ mod tests {
         for _ in 0..48 {
             dsp_process_quantum(0);
         }
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let eng = &*DSP_ENGINE.0.get();
             assert!(
@@ -2541,6 +2778,7 @@ mod tests {
         dsp_init(48_000.0);
         let off = dsp_user_slab_offset();
         let frames = 256u32; // < 1.0s (48,000 frames) -> triggers stream_refill_mask immediately!
+                             // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -2555,6 +2793,7 @@ mod tests {
             1
         );
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         inbox[0] = make_play_packet(
             5,
@@ -2570,6 +2809,7 @@ mod tests {
             0.0,
         );
         dsp_process_quantum(1);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let telem = unsafe { &*dsp_telemetry_ptr() };
         assert_ne!(
             telem.load_stream_refill_mask() & (1 << 2),
@@ -2637,6 +2877,7 @@ mod tests {
         for &(sr, frames) in &[(48_000.0f32, 15u32), (192_000.0f32, 16u32)] {
             dsp_init(sr);
             let off = dsp_user_slab_offset();
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             unsafe {
                 let dst = core::slice::from_raw_parts_mut(
                     dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -2648,6 +2889,7 @@ mod tests {
                 dsp_commit_asset_direct(140, off, frames, 0, 0, sr as u32, stream_enc),
                 1
             );
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
             let mut p = make_play_packet(
                 1,
@@ -2667,12 +2909,15 @@ mod tests {
             dsp_process_quantum(1);
 
             let mut out = Vec::with_capacity(12 * 128);
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             out.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
             for _ in 0..11 {
                 dsp_process_quantum(0);
+                // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
                 out.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
             }
 
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let telem = unsafe { &*dsp_telemetry_ptr() };
             assert_eq!(
                 dsp_active_voice_count(),
@@ -2698,6 +2943,7 @@ mod tests {
         // 2. 2D one-shot at 48 kHz (`16` frames @ 0.25x pitch -> exact 64 samples, ends on s == 15)
         dsp_init(48_000.0);
         let off = dsp_user_slab_offset();
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst =
                 core::slice::from_raw_parts_mut(dsp_slab_ptr().add(off as usize) as *mut f32, 16);
@@ -2707,6 +2953,7 @@ mod tests {
             dsp_commit_asset_direct(141, off, 16, 0, 0, 48_000, stream_enc),
             1
         );
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         let mut p2d = make_play_packet(
             2,
@@ -2721,7 +2968,7 @@ mod tests {
             0.0,
             0.0,
         );
-        p2d.payload.voice.pitch_q8_8 = 64; // 0.25x -> 64 output samples
+        p2d.payload.voice.pitch_q4_12 = 1024; // 0.25x -> 64 output samples
         p2d.payload.voice.fade_samples_u16 = 4;
         inbox[0] = p2d;
         dsp_process_quantum(1);
@@ -2731,6 +2978,7 @@ mod tests {
             "2D s==15 EOF (64 samples) must deactivate inside quantum 0"
         );
         dsp_process_quantum(0);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let telem = unsafe { &*dsp_telemetry_ptr() };
         assert_eq!(
             telem.load_underrun_count(),
@@ -2738,6 +2986,7 @@ mod tests {
             "2D s==15 EOF must increment underrun_count exactly once"
         );
         // Check samples strictly past 64 + 72-sample limiter lookahead (= 136 -> index 8 of quantum 1) are silent
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let ol_q1 = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
         let max_post_eof = ol_q1[16..].iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         assert!(
@@ -2753,6 +3002,7 @@ mod tests {
         dsp_init(8_000.0);
         let max_expected_log2 = crate::math::fast_log2(0.44 * 8_000.0);
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
         inbox[0] = make_play_packet(
             1,
@@ -2784,6 +3034,7 @@ mod tests {
         inbox[1] = upd;
         dsp_process_quantum(2);
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let eng = &*DSP_ENGINE.0.get();
             let target = eng.batches[0].svf.log2_fc_target[0];
@@ -2835,6 +3086,7 @@ mod tests {
         dsp_init(48_000.0);
         let off = dsp_user_slab_offset();
         let frames = 4096u32;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -2852,6 +3104,7 @@ mod tests {
         );
 
         // Start slightly right (ITD ~ 0.8 samples), then sweep across 1.0 and 2.0 integer sample delays!
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         let mut p = make_play_packet(
             1,
@@ -2891,9 +3144,11 @@ mod tests {
                 0.0,
             );
             upd.opcode = AUDIO_OP_UPDATE_VOICE_SPATIAL;
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let ib = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
             ib[0] = upd;
             dsp_process_quantum(1);
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             cap_l.extend_from_slice(unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) });
         }
 
@@ -2925,11 +3180,13 @@ mod tests {
             0.0,
         );
         upd_zero.opcode = AUDIO_OP_UPDATE_VOICE_SPATIAL;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let ib = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         ib[0] = upd_zero;
         dsp_process_quantum(1);
         for _ in 0..120 {
             dsp_process_quantum(0);
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
             for &s in ol {
                 assert!(
@@ -2946,11 +3203,13 @@ mod tests {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         dsp_init(192_000.0);
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         inbox[0] = make_bus_gain_packet(AUDIO_BUS_MASTER, 0.0);
         dsp_process_quantum(1);
 
         // After 1 quantum @ 192 kHz (`0.667 ms`), tau = 10 ms fader MUST still be ~0.935 (not snapped to 0!)
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let mg1 = (*DSP_ENGINE.0.get()).mixer.master_gain_curr;
             assert!(
@@ -2963,6 +3222,7 @@ mod tests {
         for _ in 0..14 {
             dsp_process_quantum(0);
         }
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let mg15 = (*DSP_ENGINE.0.get()).mixer.master_gain_curr;
             assert!(
@@ -2975,6 +3235,7 @@ mod tests {
         for _ in 0..200 {
             dsp_process_quantum(0);
         }
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let mg_end = (*DSP_ENGINE.0.get()).mixer.master_gain_curr;
             assert_eq!(mg_end, 0.0, "192 kHz Master fader must settle to exact 0.0");
@@ -2988,6 +3249,7 @@ mod tests {
         dsp_init(48_000.0);
         let off = dsp_user_slab_offset();
         let frames = 128u32; // Short 2.67 ms chunk on slot 19 (> 4, < 32!)
+                             // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -3002,6 +3264,7 @@ mod tests {
             1
         );
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         inbox[0] = make_play_packet(
             7,
@@ -3021,6 +3284,7 @@ mod tests {
         for _ in 0..10 {
             dsp_process_quantum(0);
         }
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let telem = unsafe { &*dsp_telemetry_ptr() };
         assert_ne!(
             telem.load_stream_refill_mask() & (1 << 19),
@@ -3125,10 +3389,11 @@ mod tests {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
 
-        let measure_rms = |out_sr: f32, tone_hz: f32, pitch_q8_8: u16| -> f32 {
+        let measure_rms = |out_sr: f32, tone_hz: f32, pitch_q4_12: u16| -> f32 {
             dsp_init(out_sr);
             let off = dsp_user_slab_offset();
             let frames = 48_000u32;
+            // SAFETY: `off` and `frames` fit inside the initialized static sample slab.
             unsafe {
                 let dst = core::slice::from_raw_parts_mut(
                     dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -3142,6 +3407,7 @@ mod tests {
                 dsp_commit_asset_direct(160, off, frames, 0, frames, 48_000, enc),
                 1
             );
+            // SAFETY: Serialized test holds `C_ABI_TEST_LOCK`; reading 1-slot inbox slice.
             let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
             let mut p = make_play_packet(
                 1,
@@ -3157,7 +3423,7 @@ mod tests {
                 0.0,
             );
             p.payload.voice.fade_samples_u16 = 16;
-            p.payload.voice.pitch_q8_8 = pitch_q8_8;
+            p.payload.voice.pitch_q4_12 = pitch_q4_12;
             inbox[0] = p;
             dsp_process_quantum(1);
             for _ in 0..8 {
@@ -3167,6 +3433,7 @@ mod tests {
             let mut count = 0usize;
             for _ in 0..8 {
                 dsp_process_quantum(0);
+                // SAFETY: Serialized test reads initialized 128-sample output buffer.
                 let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
                 for &s in ol {
                     sum_sq += s * s;
@@ -3177,8 +3444,8 @@ mod tests {
         };
 
         // 1. At 8 kHz output (`step = 6.0`), `0.75 * fs_out = 6,000 Hz` must be rejected by > 13 dB vs 500 Hz
-        let ref_8k = measure_rms(8_000.0, 500.0, 256);
-        let alias_075 = measure_rms(8_000.0, 6_000.0, 256);
+        let ref_8k = measure_rms(8_000.0, 500.0, AUDIO_PITCH_Q4_12_ONE);
+        let alias_075 = measure_rms(8_000.0, 6_000.0, AUDIO_PITCH_Q4_12_ONE);
         let rej_075_db = 20.0 * ((alias_075 + 1e-9) / (ref_8k + 1e-9)).log10();
         assert!(
             rej_075_db < -13.0,
@@ -3187,8 +3454,8 @@ mod tests {
 
         // 2. At `step = 10.0` (48 kHz asset at 2.5x pitch on 12 kHz output: `fs_out_eff = 4.8 kHz`),
         //    the old 4-tap box had a 0 dB grating lobe at `4 * 4.8 kHz = 19.2 kHz`!
-        let ref_step10 = measure_rms(12_000.0, 500.0, 640); // 2.5x * (48k/12k) = step 10.0
-        let alias_grating = measure_rms(12_000.0, 19_200.0, 640);
+        let ref_step10 = measure_rms(12_000.0, 500.0, 10_240); // 2.5x * (48k/12k) = step 10.0
+        let alias_grating = measure_rms(12_000.0, 19_200.0, 10_240);
         let rej_grating_db = 20.0 * ((alias_grating + 1e-9) / (ref_step10 + 1e-9)).log10();
         assert!(
             rej_grating_db < -25.0,
@@ -3212,6 +3479,7 @@ mod tests {
         dsp_init(192_000.0);
         let off = dsp_user_slab_offset();
         let frames = 256u32;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -3224,6 +3492,7 @@ mod tests {
             dsp_commit_asset_direct(165, off, frames, 0, 0, 192_000, enc),
             1
         );
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         let mut p = make_play_packet(
             1,
@@ -3258,6 +3527,7 @@ mod tests {
         assert_eq!(AudioDsp::abi_version(), gerry_abi::DSP_ABI_VERSION);
         let off = dsp.user_slab_offset() as usize;
         let frames = 1024u32;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let dst = unsafe {
             core::slice::from_raw_parts_mut(
                 dsp.slab_mut().as_mut_ptr().add(off) as *mut f32,
@@ -3363,6 +3633,7 @@ mod tests {
         let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
         let off = dsp_user_slab_offset();
         let frames = 2048u32;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -3378,6 +3649,7 @@ mod tests {
         );
 
         // 1. Test distance model LINEAR vs INVERSE_CLAMPED via SET_PARAM
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 5) };
         inbox[0] = make_set_param_packet(AUDIO_PARAM_DIST_REF_M, 0, 1.0, 0.0, 0);
         inbox[1] = make_set_param_packet(AUDIO_PARAM_DIST_MAX_M, 0, 10.0, 0.0, 0);
@@ -3400,6 +3672,7 @@ mod tests {
         for _ in 0..8 {
             dsp_process_quantum(0);
         }
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let rms_linear_far: f32 = unsafe {
             core::slice::from_raw_parts(dsp_out_l_ptr(), AUDIO_QUANTUM_FRAMES)
                 .iter()
@@ -3412,12 +3685,14 @@ mod tests {
         );
 
         // Switch distance model to INVERSE (1, unclamped past max_m) at runtime -> source becomes audible
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         inbox[0] = make_set_param_packet(AUDIO_PARAM_DIST_MODEL, 1, 1.0, 0.0, 1);
         dsp_process_quantum(1);
         for _ in 0..16 {
             dsp_process_quantum(0);
         }
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let rms_inv_far: f32 = unsafe {
             core::slice::from_raw_parts(dsp_out_l_ptr(), AUDIO_QUANTUM_FRAMES)
                 .iter()
@@ -3431,6 +3706,7 @@ mod tests {
 
         // 2. Test reverb RT60, damping, pre-delay, return gain & ducking params execute cleanly and visibly shape tail
         dsp_init(48_000.0);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -3444,6 +3720,7 @@ mod tests {
             dsp_commit_asset_direct(210, off, frames, 0, frames, 48_000, enc),
             1
         );
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 10) };
         inbox[0] = make_set_param_packet(AUDIO_PARAM_REVERB_RT60_DC, 0, 2.5, 5.0, 0);
         inbox[1] = make_set_param_packet(AUDIO_PARAM_REVERB_RT60_HF, 0, 1.8, 5.0, 0);
@@ -3471,6 +3748,7 @@ mod tests {
         for _ in 0..24 {
             dsp_process_quantum(0);
         }
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), AUDIO_QUANTUM_FRAMES) };
         assert!(ol.iter().all(|x| x.is_finite()));
         assert!(ol.iter().map(|x| x * x).sum::<f32>() > 1e-3);
@@ -3485,6 +3763,7 @@ mod tests {
         let off = dsp_user_slab_offset();
         let short_frames = 128u32;
         let long_frames = 4096u32;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let p_short = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -3506,6 +3785,7 @@ mod tests {
             1
         );
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let telem = unsafe { &*dsp_telemetry_ptr() };
         assert_eq!(
             telem
@@ -3515,6 +3795,7 @@ mod tests {
         );
 
         // 1. Natural EOF
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         let mut p1 = make_play_packet(
             101,
@@ -3549,6 +3830,7 @@ mod tests {
         );
 
         // 2. Explicit STOP_VOICE
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         inbox[0] = make_play_packet(
             202,
@@ -3564,6 +3846,7 @@ mod tests {
             0.0,
         );
         dsp_process_quantum(1);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         let mut stop = AudioCommandPacket::nop();
         stop.opcode = AUDIO_OP_STOP_VOICE;
@@ -3587,6 +3870,7 @@ mod tests {
         );
 
         // 3. Stealing when filling all 64 primary slots + 1 higher-priority incoming voice
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 64) };
         for (i, slot) in inbox.iter_mut().enumerate() {
             let pri = if i == 0 { 1 } else { 3 };
@@ -3609,6 +3893,7 @@ mod tests {
         let seq_before_steal = telem
             .voice_ended_seq
             .load(core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         inbox[0] = make_play_packet(
             500,
@@ -3644,11 +3929,12 @@ mod tests {
     #[test]
     fn voice_ended_ring_packed_captures_32plus_burst_ends_and_wraps_cleanly() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(dsp_abi_version(), 0x0003_0000);
+        assert_eq!(dsp_abi_version(), 0x0004_0000);
         dsp_init(48_000.0);
         let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
         let off = dsp_user_slab_offset();
         let short_frames = 64u32;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let p_short = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -3662,6 +3948,7 @@ mod tests {
         );
 
         // Spawn 40 one-shot 2D 64-frame voices simultaneously -> all 40 naturally end inside quantum 0!
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 40) };
         for (i, slot) in inbox.iter_mut().enumerate() {
             let mut p = make_play_packet(
@@ -3683,6 +3970,7 @@ mod tests {
         dsp_process_quantum(40);
         assert_eq!(dsp_active_voice_count(), 0);
 
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let telem = unsafe { &*dsp_telemetry_ptr() };
         let seq = telem
             .voice_ended_seq
@@ -3719,6 +4007,7 @@ mod tests {
                 dsp_init(48_000.0);
                 let off = dsp_user_slab_offset();
                 let frames = 4096u32;
+                // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
                 unsafe {
                     let dst = core::slice::from_raw_parts_mut(
                         dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -3736,6 +4025,7 @@ mod tests {
                     1
                 );
 
+                // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
                 let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
                 inbox[0] = make_set_param_packet(
                     AUDIO_PARAM_BUS_LPF_HZ_BASE + bus_id as u16,
@@ -3755,6 +4045,7 @@ mod tests {
                 let mut count = 0usize;
                 for _ in 0..8 {
                     dsp_process_quantum(0);
+                    // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
                     let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
                     for &s in ol {
                         assert!(s.is_finite());
@@ -3784,6 +4075,7 @@ mod tests {
         dsp_init(48_000.0);
         let off = dsp_user_slab_offset();
         let frames = 4096u32;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let dst = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -3800,6 +4092,7 @@ mod tests {
             dsp_commit_asset_direct(241, off, frames, 0, frames, 48_000, enc),
             1
         );
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
         inbox[0] = make_set_param_packet(
             AUDIO_PARAM_BUS_LPF_HZ_BASE + AUDIO_BUS_MUSIC as u16,
@@ -3826,6 +4119,7 @@ mod tests {
             dsp_process_quantum(0);
         }
         let combat_rms = {
+            // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
             let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
             (ol.iter().map(|s| s * s).sum::<f32>() / 128.0).sqrt()
         };
@@ -3833,6 +4127,7 @@ mod tests {
             combat_rms > 0.25,
             "LPF on Music bus must not attenuate Combat bus, got rms={combat_rms}"
         );
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let eng = &*DSP_ENGINE.0.get();
             assert_eq!(eng.mixer.bus_lpf_cutoff_hz(AUDIO_BUS_MUSIC as usize), 400.0);
@@ -3848,12 +4143,14 @@ mod tests {
     fn graceful_stop_across_streaming_eof_triggers_zero_false_underruns() {
         let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         dsp_init(48_000.0);
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let telem = unsafe { &*dsp_telemetry_ptr() };
 
         // Commit a short 256-frame streaming asset (`stream_slot = 1`, 48 kHz mono F32)
         let enc_stream1: u16 = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (1 << 8);
         let off = dsp_user_slab_offset();
         let frames = 256u32;
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         unsafe {
             let p = core::slice::from_raw_parts_mut(
                 dsp_slab_ptr().add(off as usize) as *mut f32,
@@ -3868,6 +4165,7 @@ mod tests {
 
         // 1. Play and immediately issue graceful StopVoice (`fade_samples = 384`, 8 ms) so it hits
         //    chunk EOF while `batch.stopping[li] == true` -> MUST report 0 underruns!
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
         inbox[0] = make_play_packet(
             901,
@@ -3900,6 +4198,7 @@ mod tests {
         );
 
         // 2. Playing a non-stopping streaming chunk to starvation EOF still increments underrun_count
+        // SAFETY: Serialized test invocation using initialized static DSP state/buffers.
         let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
         inbox[0] = make_play_packet(
             902,
@@ -3925,5 +4224,230 @@ mod tests {
             1,
             "Unstopped streaming chunk hitting EOF must still report genuine underrun"
         );
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[test]
+    fn abi_v4_caps_layout_hash_and_extended_telemetry() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(dsp_abi_version(), DSP_ABI_VERSION);
+        assert_eq!(dsp_abi_layout_hash_lo(), DSP_ABI_LAYOUT_HASH_LO);
+        assert_eq!(dsp_abi_layout_hash_hi(), DSP_ABI_LAYOUT_HASH_HI);
+        let caps = dsp_query_caps();
+        assert_ne!(caps & AUDIO_CAP_FDN_REVERB8, 0);
+        assert_ne!(caps & AUDIO_CAP_FDN_SILENCE_FASTPATH, 0);
+        assert_ne!(caps & AUDIO_CAP_GAIN_Q2_14, 0);
+        assert_ne!(caps & AUDIO_CAP_PITCH_Q4_12, 0);
+        assert_ne!(caps & AUDIO_CAP_VOICE_EXT, 0);
+        assert_ne!(caps & AUDIO_CAP_TELEMETRY_V4, 0);
+        assert_ne!(caps & AUDIO_CAP_ABI_LAYOUT_HASH, 0);
+
+        let mut ring = AudioSpscRingBuffer::zeroed();
+        ring.init_v4(48_000);
+        assert_eq!(
+            dsp_validate_spsc_header(
+                ring.producer.magic,
+                ring.producer.capacity_mask,
+                ring.producer.dsp_abi_version,
+                ring.producer.layout_hash_lo,
+                ring.producer.layout_hash_hi,
+            ),
+            1
+        );
+        assert_eq!(
+            dsp_validate_spsc_header(
+                AUDIO_SPSC_MAGIC,
+                AUDIO_SPSC_MASK,
+                0x0003_0000,
+                DSP_ABI_LAYOUT_HASH_LO,
+                DSP_ABI_LAYOUT_HASH_HI,
+            ),
+            0
+        );
+
+        dsp_init(48_000.0);
+        let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
+        let off = dsp_user_slab_offset();
+        let frames = 48_000u32;
+        // SAFETY: Serialized test writes deterministic loud mono test wave within slab bounds.
+        unsafe {
+            let dst = core::slice::from_raw_parts_mut(
+                dsp_slab_ptr().add(off as usize) as *mut f32,
+                frames as usize,
+            );
+            for (i, s) in dst.iter_mut().enumerate() {
+                *s = 0.85 * (core::f32::consts::TAU * 440.0 * (i as f32 / 48_000.0)).sin();
+            }
+        }
+        assert_eq!(
+            dsp_commit_asset_direct(243, off, frames, 0, frames, 48_000, enc),
+            1
+        );
+
+        // Spawn 65 low/high priority voices -> trigger 1 priority steal, plus +9 dB gain driving limiter GR!
+        // SAFETY: Serialized test holds `C_ABI_TEST_LOCK`; mutating 65 inbox packets (< 256 cap).
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 65) };
+        for (i, slot) in inbox.iter_mut().enumerate() {
+            *slot = make_play_packet(
+                (i + 1) as u16,
+                243,
+                AUDIO_BUS_COMBAT,
+                if i == 0 { 1 } else { 4 },
+                true,
+                false,
+                [0.0; 3],
+                2.8,
+                0.0,
+                0.0,
+                0.25,
+            );
+        }
+        dsp_process_quantum(65);
+        for _ in 0..4 {
+            dsp_process_quantum(0);
+        }
+        dsp_report_overrun(2);
+
+        // Inject an unknown opcode to verify `dsp_dropped_packets` telemetry
+        // SAFETY: Serialized test holds `C_ABI_TEST_LOCK`; mutating 1 inbox packet.
+        let inbox_unk = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 1) };
+        let mut bad = AudioCommandPacket::nop();
+        bad.opcode = 250;
+        inbox_unk[0] = bad;
+        dsp_process_quantum(1);
+
+        // SAFETY: Serialized test reads static telemetry struct after quantum execution.
+        let telem = unsafe { &*dsp_telemetry_ptr() };
+        assert_eq!(telem.load_stolen_voices_count(), 1);
+        assert_eq!(telem.load_overrun_count(), 2);
+        assert_eq!(telem.load_dsp_dropped_packets(), 1);
+        assert!(
+            telem.load_limiter_gr_q16() > 0,
+            "Overdriven +9 dB mix must report non-zero limiter gain reduction in Q16.16 dB"
+        );
+        assert_eq!(telem.load_reverb_active_flag(), 1);
+    }
+
+    #[cfg(feature = "c-abi")]
+    #[test]
+    fn voice_ext_doppler_cone_start_offset_and_reverb_preset_work() {
+        let _guard = C_ABI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        dsp_init(48_000.0);
+        let enc = 1 | ((AUDIO_FMT_PCM_F32 as u16) << 4) | (0xFF << 8);
+        let off = dsp_user_slab_offset();
+        let frames = 4_800u32;
+        // First half silent, second half 1.0 pulse so start_offset seeks cleanly into active region!
+        // SAFETY: Serialized test writes within committed slab allocation.
+        unsafe {
+            let dst = core::slice::from_raw_parts_mut(
+                dsp_slab_ptr().add(off as usize) as *mut f32,
+                frames as usize,
+            );
+            dst[..2_400].fill(0.0);
+            for (i, s) in dst[2_400..].iter_mut().enumerate() {
+                *s = 0.5 * (core::f32::consts::TAU * 600.0 * (i as f32 / 48_000.0)).sin();
+            }
+        }
+        assert_eq!(
+            dsp_commit_asset_direct(244, off, frames, 0, frames, 48_000, enc),
+            1
+        );
+
+        let mut p = make_play_packet(
+            77,
+            244,
+            AUDIO_BUS_COMBAT,
+            4,
+            true,
+            true,
+            [0.0, 0.0, -5.0],
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        p.payload.voice.pitch_q4_12 = pack_pitch_q4_12(1.0);
+        let mut ext = AudioCommandPacket::nop();
+        ext.opcode = AUDIO_OP_SET_VOICE_EXT;
+        ext.voice_id = 77;
+        ext.payload = AudioCommandPayload {
+            voice_ext: AudioVoiceExtPayload {
+                start_offset_frames: 2_450,
+                ext_flags: AUDIO_VOICE_EXT_FLAG_START_OFFSET
+                    | AUDIO_VOICE_EXT_FLAG_DOPPLER
+                    | AUDIO_VOICE_EXT_FLAG_CONE
+                    | AUDIO_VOICE_EXT_FLAG_REVERB_PRESET,
+                reverb_preset: AUDIO_REVERB_PRESET_LARGE_CATHEDRAL,
+                cone_outer_gain_unorm8: 25,
+                vel_cm_s: [0, 0, 3_433], // Moving +34.33 m/s (toward listener at origin -> ~1.11x Doppler)
+                cone_inner_cos_snorm16: 29_000,
+                cone_dir_snorm16: [0, 0, 32_767], // Pointed at listener (+Z from -5)
+                cone_outer_cos_snorm16: 16_384,
+            },
+        };
+        // SAFETY: Serialized test holds `C_ABI_TEST_LOCK`; writes 2 inbox packets.
+        let inbox = unsafe { core::slice::from_raw_parts_mut(dsp_inbox_ptr(), 2) };
+        inbox[0] = p;
+        inbox[1] = ext;
+        dsp_process_quantum(2);
+        for _ in 0..3 {
+            dsp_process_quantum(0);
+        }
+        // SAFETY: Serialized test reads static DSP output slice.
+        let ol = unsafe { core::slice::from_raw_parts(dsp_out_l_ptr(), 128) };
+        let rms = (ol.iter().map(|s| s * s).sum::<f32>() / 128.0).sqrt();
+        assert!(
+            rms > 0.01,
+            "Start offset seek into active tail must emit non-silent audio immediately, got rms={rms}"
+        );
+        // SAFETY: Serialized test reads static DSP engine state for verified Doppler & cathedral preset.
+        unsafe {
+            let eng = &*c_abi::DSP_ENGINE.0.get();
+            assert!((eng.reverb.rt60_dc_s() - 3.60).abs() < 0.02);
+            let slot = (eng.voice_id_to_slot[77] - 1) as usize;
+            assert!(eng.batches[slot >> 2].step_ratio[slot & 3] > 1.05);
+        }
+    }
+
+    #[test]
+    fn fdn_reverb_silence_fast_path_and_clean_wakeup() {
+        let mut rev = HouseholderFdnReverb8::zeroed();
+        rev.init(48_000.0);
+        assert!(
+            !rev.is_active(),
+            "Newly initialized FDN reverb starts cleanly in idle silence fast-path"
+        );
+
+        let silent = [0.0f32; AUDIO_QUANTUM_FRAMES];
+        let mut wet_l = [1.0f32; AUDIO_QUANTUM_FRAMES];
+        let mut wet_r = [1.0f32; AUDIO_QUANTUM_FRAMES];
+        rev.process_quantum_128(&silent, &mut wet_l, &mut wet_r);
+        assert!(!rev.is_active());
+        assert!(wet_l.iter().all(|&s| s == 0.0));
+        assert!(wet_r.iter().all(|&s| s == 0.0));
+
+        // Inject an impulse -> wakes reverb cleanly without NaN/DC
+        let mut impulse = [0.0f32; AUDIO_QUANTUM_FRAMES];
+        impulse[0] = 0.8;
+        impulse[1] = -0.8;
+        rev.process_quantum_128(&impulse, &mut wet_l, &mut wet_r);
+        assert!(rev.is_active());
+        assert!(wet_l.iter().chain(wet_r.iter()).all(|&s| s.is_finite()));
+
+        // Shorten RT60 and let tail decay below -96 dBFS so silence fast-path re-engages cleanly
+        rev.set_rt60_dc(0.10, 0.0);
+        rev.set_rt60_hf(0.05, 0.0);
+        for _ in 0..300 {
+            rev.process_quantum_128(&silent, &mut wet_l, &mut wet_r);
+        }
+        assert!(
+            !rev.is_active(),
+            "FDN reverb must re-enter silence bypass after decay tail exhausts below -96 dBFS"
+        );
+
+        // Next non-silent burst wakes immediately with zero click/DC spike
+        rev.process_quantum_128(&impulse, &mut wet_l, &mut wet_r);
+        assert!(rev.is_active());
+        assert!(wet_l.iter().all(|&s| s.is_finite() && s.abs() < 2.0));
     }
 }

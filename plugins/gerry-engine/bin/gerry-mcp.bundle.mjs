@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// gerry-plugin-source-sha256: 9ac01de673cf8be6f46963672c2cf2a1ddc1db6dc8d0dd5a30ee626b48f1fb13
+// gerry-plugin-source-sha256: 220dd9d6f992e2415c72071e17d96646a7ac3c384c0fb2ccfc40f3d7c26a0811
 import { Readable, Writable } from "node:stream";
 import { ServerResponse, createServer } from "node:http";
 import { Http2ServerRequest, constants } from "node:http2";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { cpSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import process$1 from "node:process";
 import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -28064,11 +28064,54 @@ var init_stdio = __esmMin((() => {
 			});
 		}
 	};
+})), 
+// packages/cli/src/abi-constants.generated.mjs
+GERRY_ABI_VERSION, DSP_ABI_VERSION, POLISH_MAGIC, POLISH_EXPORT_SYMBOLS;
+var init_abi_constants_generated = __esmMin((() => {
+	GERRY_ABI_VERSION = 262144;
+	DSP_ABI_VERSION = 262144;
+	POLISH_MAGIC = 0x504f4c49;
+	POLISH_EXPORT_SYMBOLS = Object.freeze([
+		"polish_snapshot_ptr",
+		"polish_cmd_ring_ptr",
+		"polish_boot_advance",
+		"polish_record_compile_stage",
+		"polish_record_frame_timing",
+		"polish_residency_configure",
+		"polish_residency_touch_and_plan",
+		"polish_residency_complete"
+	]);
+	Object.freeze([
+		"sim_abi_version",
+		"sim_abi_layout_hash_lo",
+		"sim_abi_layout_hash_hi",
+		"sim_build_caps",
+		"sim_diagnostics_ptr",
+		"sim_init",
+		"sim_init_configured",
+		"sim_step_frame",
+		"sim_step_ticks",
+		"sim_feature_table_ptr",
+		"sim_feature_table_len",
+		"sim_config_ptr",
+		"sim_build_tables_ptr",
+		"polish_snapshot_ptr",
+		"polish_cmd_ring_ptr"
+	]);
 }));
 // packages/cli/src/constants.mjs
-var EXPECTED_ABI_VERSION, MODE_A_ENTRY_MAX_BYTES, RELAXED_SIMD_ROLES, AUDIO_DSP_WASM_ROLES, SHA256_HEX_RE, SEMVER_RE, SAFE_FILENAME_RE$1, WINDOWS_RESERVED_BASENAMES$1;
+function formatAbiVersionHex(versionWord) {
+	return `0x${(Number(versionWord) >>> 0).toString(16).padStart(8, "0")}`;
+}
+var DEFAULT_REPO, DEFAULT_SIGNER_WORKFLOW, EXPECTED_ABI_VERSION, EXPECTED_ABI_VERSION_MAJOR, EXPECTED_DSP_ABI_VERSION, EXPECTED_DSP_ABI_VERSION_MAJOR, MODE_A_ENTRY_MAX_BYTES, RELAXED_SIMD_ROLES, AUDIO_DSP_WASM_ROLES, SHA256_HEX_RE, SEMVER_RE, SAFE_FILENAME_RE$1, WINDOWS_RESERVED_BASENAMES$1;
 var init_constants = __esmMin((() => {
-	EXPECTED_ABI_VERSION = 196608;
+	init_abi_constants_generated();
+	DEFAULT_REPO = "ClaudTheToad/gerry-engine";
+	DEFAULT_SIGNER_WORKFLOW = "ClaudTheToad/gerry-engine/.github/workflows/release.yml";
+	EXPECTED_ABI_VERSION = GERRY_ABI_VERSION;
+	EXPECTED_ABI_VERSION_MAJOR = 4;
+	EXPECTED_DSP_ABI_VERSION = DSP_ABI_VERSION;
+	EXPECTED_DSP_ABI_VERSION_MAJOR = 4;
 	MODE_A_ENTRY_MAX_BYTES = 163840;
 	RELAXED_SIMD_ROLES = /* @__PURE__ */ new Set(["sim-relaxed", "sim-2d-relaxed"]);
 	AUDIO_DSP_WASM_ROLES = /* @__PURE__ */ new Set(["audio-dsp", "audio-dsp-lite"]);
@@ -28182,194 +28225,38 @@ function findProjectRoot(startDir = process.cwd(), markerFiles = ["gerry.lock.js
 		current = parent;
 	}
 }
+/**
+* Recursively rejects `__proto__`, `constructor`, and `prototype` own/custom-proto keys
+* to prevent prototype pollution from untrusted agent or JSON payloads.
+*/
+function assertNoPrototypePollution$1(value, ptr = "/") {
+	if (value === null || typeof value !== "object") return;
+	if (Array.isArray(value)) {
+		for (let i = 0; i < value.length; i++) assertNoPrototypePollution$1(value[i], `${ptr}/${i}`);
+		return;
+	}
+	const proto = Object.getPrototypeOf(value);
+	if (proto !== Object.prototype && proto !== null) throw new Error(`Refusing non-plain object prototype at '${ptr}' (prototype pollution guard).`);
+	for (const key of Object.getOwnPropertyNames(value)) {
+		if (FORBIDDEN_PROTO_KEYS$2.has(key)) throw new Error(`Refusing forbidden property '${key}' at '${ptr}' (prototype pollution guard).`);
+		assertNoPrototypePollution$1(value[key], `${ptr === "/" ? "" : ptr}/${key}`);
+	}
+}
 function readJsonIfExists(absPath) {
 	if (!existsSync(absPath)) return null;
 	if (!statSync(absPath).isFile()) throw new Error(`Expected file at '${absPath}', found non-file.`);
-	return JSON.parse(readFileSync(absPath, "utf8"));
+	const parsed = JSON.parse(readFileSync(absPath, "utf8"));
+	assertNoPrototypePollution$1(parsed, "/");
+	return parsed;
 }
+var FORBIDDEN_PROTO_KEYS$2;
 var init_fs_utils = __esmMin((() => {
 	init_constants();
-}));
-// packages/cli/src/json-envelope.mjs
-function isPlainObject$5(value) {
-	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-function resolveCanonical(targetPath) {
-	let cur = resolve(targetPath);
-	const tail = [];
-	while (!existsSync(cur)) {
-		const parent = dirname(cur);
-		if (parent === cur) return resolve(targetPath);
-		tail.unshift(basename(cur));
-		cur = parent;
-	}
-	try {
-		const realBase = realpathSync(cur);
-		return tail.length === 0 ? realBase : resolve(realBase, ...tail);
-	} catch {
-		return resolve(targetPath);
-	}
-}
-/**
-* Converts a filesystem path to canonical POSIX format, relativized to `baseDir`
-* when the path lies inside `baseDir`.
-*/
-function toPosixPath(inputPath, baseDir) {
-	if (typeof inputPath !== "string" || inputPath.length === 0) return inputPath;
-	if (/^(?:https?:|data:|builtin:)/i.test(inputPath)) return inputPath;
-	if (baseDir && isAbsolute(inputPath)) {
-		const base = resolveCanonical(baseDir);
-		const target = resolveCanonical(inputPath);
-		const rel = relative(base, target);
-		if (rel === "") return ".";
-		if (!rel.startsWith("..") && !isAbsolute(rel)) return rel.replace(/\\/g, "/");
-		return target.replace(/\\/g, "/");
-	}
-	return inputPath.replace(/\\/g, "/");
-}
-/**
-* Recursively sorts plain-object keys deterministically (code-point order)
-* and strips `undefined` properties.
-*/
-function canonicalizeJson(value) {
-	if (value === null || typeof value !== "object") return value;
-	if (Array.isArray(value)) return value.map((item) => item === void 0 ? null : canonicalizeJson(item));
-	const out = {};
-	const keys = Object.keys(value).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
-	for (const key of keys) {
-		const v = value[key];
-		if (v !== void 0) out[key] = canonicalizeJson(v);
-	}
-	return out;
-}
-/**
-* Normalizes known path fields and strips wall-clock timestamps when `!timing`.
-*/
-function normalizeSummaryPaths(value, baseDir, options = {}) {
-	const keepTiming = Boolean(options.timing);
-	if (value === null || typeof value !== "object") return value;
-	if (Array.isArray(value)) return value.map((item) => normalizeSummaryPaths(item, baseDir, options));
-	const out = {};
-	for (const [k, v] of Object.entries(value)) {
-		if (v === void 0) continue;
-		if (!keepTiming && TIMESTAMP_KEYS.has(k)) continue;
-		if (PATH_STRING_KEYS.has(k) && typeof v === "string") out[k] = toPosixPath(v, baseDir);
-		else if (PATH_ARRAY_KEYS.has(k) && Array.isArray(v)) out[k] = v.map((item) => typeof item === "string" ? toPosixPath(item, baseDir) : normalizeSummaryPaths(item, baseDir, options));
-		else if (typeof v === "object" && v !== null) out[k] = normalizeSummaryPaths(v, baseDir, options);
-		else out[k] = v;
-	}
-	return out;
-}
-function isFilesystemPathString(rawPath, baseDir) {
-	if (typeof rawPath !== "string" || rawPath.length === 0) return false;
-	if (/^[a-zA-Z]:[\\/]/.test(rawPath) || rawPath.startsWith("\\\\")) return true;
-	if (rawPath.startsWith("/")) {
-		if (rawPath.length <= 1) return false;
-		if (existsSync(rawPath)) return true;
-		if (baseDir && isAbsolute(rawPath)) {
-			const base = resolveCanonical(baseDir);
-			if (dirname(base) === base) return false;
-			const target = resolveCanonical(rawPath);
-			const rel = relative(base, target);
-			return rel === "" || !rel.startsWith("..") && !isAbsolute(rel);
-		}
-		return false;
-	}
-	return rawPath.includes("\\");
-}
-function normalizeDiagnosticItem(diag, baseDir) {
-	if (!diag || typeof diag !== "object") return {
-		code: "GE_INFO",
-		message: String(diag ?? ""),
-		path: "/",
-		severity: "info"
-	};
-	const severity = diag.severity === "error" || diag.severity === "warn" || diag.severity === "info" ? diag.severity : "info";
-	const rawPath = typeof diag.path === "string" && diag.path.length > 0 ? diag.path : "/";
-	const normalized = {
-		code: String(diag.code ?? "GE_INFO"),
-		message: String(diag.message ?? ""),
-		path: isFilesystemPathString(rawPath, baseDir) ? toPosixPath(rawPath, baseDir) : rawPath,
-		severity
-	};
-	if (typeof diag.hint === "string" && diag.hint.length > 0) normalized.hint = diag.hint;
-	if (diag.data !== void 0 && isPlainObject$5(diag.data) || Array.isArray(diag.data)) normalized.data = normalizeSummaryPaths(diag.data, baseDir, { timing: true });
-	else if (diag.data !== void 0) normalized.data = diag.data;
-	return normalized;
-}
-function compareDiagnostics(a, b) {
-	const rankDiff = (SEVERITY_RANK$1[a.severity] ?? 2) - (SEVERITY_RANK$1[b.severity] ?? 2);
-	if (rankDiff !== 0) return rankDiff;
-	if (a.code !== b.code) return a.code < b.code ? -1 : 1;
-	if (a.path !== b.path) return a.path < b.path ? -1 : 1;
-	if (a.message !== b.message) return a.message < b.message ? -1 : 1;
-	return 0;
-}
-/**
-* Builds the canonical sorted v0.5.0 CLI `--json` envelope:
-* `{ command, diagnostics, ok, schemaVersion: 1, summary }` (plus `timing` only if `timing === true`).
-*/
-function buildCliJsonEnvelope({ command, ok, summary = null, diagnostics = [], timing = false, durationMs, baseDir }) {
-	const normalizedSummary = summary !== void 0 && summary !== null ? normalizeSummaryPaths(summary, baseDir, { timing }) : null;
-	const diagList = Array.isArray(diagnostics) ? diagnostics.map((d) => normalizeDiagnosticItem(d, baseDir)).sort(compareDiagnostics) : [];
-	const envelope = {
-		command: String(command),
-		diagnostics: diagList,
-		ok: Boolean(ok),
-		schemaVersion: 1,
-		summary: normalizedSummary
-	};
-	if (timing === true && typeof durationMs === "number" && Number.isFinite(durationMs)) envelope.timing = { durationMs: Number(durationMs.toFixed(3)) };
-	return canonicalizeJson(envelope);
-}
-/**
-* Prints the canonical JSON envelope to stdout.
-*/
-function printCliJsonEnvelope(opts) {
-	const envelope = buildCliJsonEnvelope(opts);
-	console.log(JSON.stringify(envelope, null, 2));
-	return envelope;
-}
-var TIMESTAMP_KEYS, PATH_STRING_KEYS, PATH_ARRAY_KEYS, SEVERITY_RANK$1;
-var init_json_envelope = __esmMin((() => {
-	TIMESTAMP_KEYS = /* @__PURE__ */ new Set([
-		"timestamp",
-		"timestampMs",
-		"durationMs",
-		"verifiedAt"
+	FORBIDDEN_PROTO_KEYS$2 = /* @__PURE__ */ new Set([
+		"__proto__",
+		"constructor",
+		"prototype"
 	]);
-	PATH_STRING_KEYS = /* @__PURE__ */ new Set([
-		"bundlePath",
-		"cacheDir",
-		"dir",
-		"entryPath",
-		"file",
-		"filePath",
-		"gameplaySource",
-		"inPath",
-		"jsonPath",
-		"lockPath",
-		"manifestPath",
-		"outPath",
-		"path",
-		"projectRoot",
-		"recordPath",
-		"rootDir",
-		"scenePath",
-		"targetPath",
-		"tracePath",
-		"wasmDir"
-	]);
-	PATH_ARRAY_KEYS = /* @__PURE__ */ new Set([
-		"files",
-		"gcolFiles",
-		"vatFiles"
-	]);
-	SEVERITY_RANK$1 = {
-		error: 0,
-		warn: 1,
-		info: 2
-	};
 }));
 // packages/cli/src/scene-validator.mjs
 function pushUniqueCandidate(acc, seen, candidatePath) {
@@ -28411,9 +28298,9 @@ function getCliResourceCandidates(kind, relPath = "", options = {}) {
 			pushUniqueCandidate(out, seen, resolve(ws, "node_modules/@gerry-engine/cli/schemas", ...suffix));
 		}
 		pushUniqueCandidate(out, seen, resolve(SCHEMAS_DIR, ...suffix));
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../../cli/schemas", ...suffix));
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../../packages/cli/schemas", ...suffix));
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../../../packages/cli/schemas", ...suffix));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../../cli/schemas", ...suffix));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../../packages/cli/schemas", ...suffix));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../../../packages/cli/schemas", ...suffix));
 		return out;
 	}
 	if (kind === "cooker") {
@@ -28426,11 +28313,11 @@ function getCliResourceCandidates(kind, relPath = "", options = {}) {
 			pushUniqueCandidate(out, seen, resolve(ws, "packages/cli/cooker", ...suffix));
 			pushUniqueCandidate(out, seen, resolve(ws, "node_modules/@gerry-engine/cli/cooker", ...suffix));
 		}
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../../../tools/asset-cooker", ...suffix));
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../cooker", ...suffix));
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../../cli/cooker", ...suffix));
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../../packages/cli/cooker", ...suffix));
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../../../packages/cli/cooker", ...suffix));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../../../tools/asset-cooker", ...suffix));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../cooker", ...suffix));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../../cli/cooker", ...suffix));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../../packages/cli/cooker", ...suffix));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../../../packages/cli/cooker", ...suffix));
 		return out;
 	}
 	if (kind === "release-manifest") {
@@ -28439,10 +28326,10 @@ function getCliResourceCandidates(kind, relPath = "", options = {}) {
 			pushUniqueCandidate(out, seen, resolve(ws, "packages/cli/release-manifest.json"));
 			pushUniqueCandidate(out, seen, resolve(ws, "node_modules/@gerry-engine/cli/release-manifest.json"));
 		}
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../release-manifest.json"));
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../../cli/release-manifest.json"));
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../../packages/cli/release-manifest.json"));
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../../../packages/cli/release-manifest.json"));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../release-manifest.json"));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../../cli/release-manifest.json"));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../../packages/cli/release-manifest.json"));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../../../packages/cli/release-manifest.json"));
 		return out;
 	}
 	if (kind === "docs-agent") {
@@ -28451,14 +28338,14 @@ function getCliResourceCandidates(kind, relPath = "", options = {}) {
 			pushUniqueCandidate(out, seen, resolve(ws, "node_modules/@gerry-engine/cli/docs/agent", ...suffix));
 		}
 		if (envCliRoot) pushUniqueCandidate(out, seen, resolve(envCliRoot, "docs/agent", ...suffix));
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../docs/agent", ...suffix));
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../../docs/agent", ...suffix));
-		pushUniqueCandidate(out, seen, resolve(__dirname$6, "../../../docs/agent", ...suffix));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../docs/agent", ...suffix));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../../docs/agent", ...suffix));
+		pushUniqueCandidate(out, seen, resolve(__dirname$7, "../../../docs/agent", ...suffix));
 		return out;
 	}
 	return out;
 }
-function isPlainObject$4(value) {
+function isPlainObject$5(value) {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 function normalizeCompare$1(p) {
@@ -28507,7 +28394,7 @@ function jsonTypeOf(val) {
 function matchesSchemaType(val, expected) {
 	if (expected === "integer") return typeof val === "number" && Number.isInteger(val);
 	if (expected === "number") return typeof val === "number" && Number.isFinite(val);
-	if (expected === "object") return isPlainObject$4(val);
+	if (expected === "object") return isPlainObject$5(val);
 	if (expected === "array") return Array.isArray(val);
 	if (expected === "null") return val === null;
 	return typeof val === expected;
@@ -28539,7 +28426,7 @@ function resolveRef(ref, rootSchema) {
 	const parts = ref.slice(2).split("/").map((p) => p.replace(/~1/g, "/").replace(/~0/g, "~"));
 	let cur = rootSchema;
 	for (const part of parts) {
-		if (!cur || typeof cur !== "object" || !(part in cur)) return null;
+		if (!cur || typeof cur !== "object" || !Object.hasOwn(cur, part)) return null;
 		cur = cur[part];
 	}
 	return cur;
@@ -28664,11 +28551,11 @@ function validateAgainstSchema(value, schema, options = {}) {
 						path: ptr,
 						message: `Tuple allows at most ${prefixCount} item(s), got ${val.length}.`
 					});
-				} else if (isPlainObject$4(subSchema.items)) for (let i = prefixCount; i < val.length; i++) runBranch(val[i], subSchema.items, joinPointer(ptr, i), outDiags, depth + 1);
+				} else if (isPlainObject$5(subSchema.items)) for (let i = prefixCount; i < val.length; i++) runBranch(val[i], subSchema.items, joinPointer(ptr, i), outDiags, depth + 1);
 			}
 		}
-		if (isPlainObject$4(val)) {
-			const props = isPlainObject$4(subSchema.properties) ? subSchema.properties : {};
+		if (isPlainObject$5(val)) {
+			const props = isPlainObject$5(subSchema.properties) ? subSchema.properties : {};
 			if (Array.isArray(subSchema.required)) {
 				for (const reqKey of subSchema.required) if (!Object.prototype.hasOwnProperty.call(val, reqKey) || val[reqKey] === void 0) {
 					const sev = (typeof allowMissingFieldSeverity === "function" ? allowMissingFieldSeverity(ptr, reqKey, val) : null) ?? "error";
@@ -28690,7 +28577,7 @@ function validateAgainstSchema(value, schema, options = {}) {
 					path: propPtr,
 					message: `Unknown property '${k}' at '${ptr}'.`
 				});
-				else if (isPlainObject$4(subSchema.additionalProperties)) runBranch(propVal, subSchema.additionalProperties, propPtr, outDiags, depth + 1);
+				else if (isPlainObject$5(subSchema.additionalProperties)) runBranch(propVal, subSchema.additionalProperties, propPtr, outDiags, depth + 1);
 			}
 		}
 		if (Array.isArray(subSchema.anyOf) && subSchema.anyOf.length > 0) {
@@ -28770,12 +28657,13 @@ function loadManifestShapeNamesPassive(manifestPath, rootDir) {
 	const names = /* @__PURE__ */ new Set();
 	if (/\.json$/i.test(absPath)) {
 		const parsed = JSON.parse(text);
+		assertNoPrototypePollution$1(parsed, manifestPath);
 		if (Array.isArray(parsed)) {
 			for (const item of parsed) if (typeof item === "string" && item.length > 0) names.add(item);
 			return names;
 		}
-		if (isPlainObject$4(parsed)) {
-			const shapesObj = isPlainObject$4(parsed.shapes) ? parsed.shapes : isPlainObject$4(parsed.assets?.shapes) ? parsed.assets.shapes : parsed;
+		if (isPlainObject$5(parsed)) {
+			const shapesObj = isPlainObject$5(parsed.shapes) ? parsed.shapes : isPlainObject$5(parsed.assets?.shapes) ? parsed.assets.shapes : parsed;
 			for (const k of Object.keys(shapesObj)) if (k) names.add(k);
 		}
 		return names;
@@ -28848,6 +28736,7 @@ function isFiniteVec3(arr) {
 *   3. v0.4.0 backwards-compatible severities unless `options.strict` is true.
 */
 function validateSceneDocument(scene, options = {}) {
+	if (scene !== null && typeof scene === "object") assertNoPrototypePollution$1(scene, options.scenePath ?? "/");
 	const strict = Boolean(options.strict);
 	const diagnostics = [];
 	const pushDiag = (severity, code, path, message, hint) => {
@@ -28859,7 +28748,7 @@ function validateSceneDocument(scene, options = {}) {
 			...hint ? { hint } : {}
 		});
 	};
-	if (!isPlainObject$4(scene)) {
+	if (!isPlainObject$5(scene)) {
 		pushDiag("error", "GE_SCENE_ROOT_TYPE", "/", "Invalid scene manifest: expected JSON object.");
 		return finalizeValidation(scene, 3, strict, resolveCanonicalPath$2(options.rootDir ?? process.cwd()), diagnostics, {});
 	}
@@ -28960,11 +28849,12 @@ function validateSceneDocument(scene, options = {}) {
 		let vat;
 		try {
 			vat = JSON.parse(vatText);
+			assertNoPrototypePollution$1(vat, vatAbs);
 		} catch (err) {
 			pushDiag("error", "GE_VAT_JSON", diagPath, `Invalid JSON in VAT manifest '${vatAbs}': ${err instanceof Error ? err.message : String(err)}`);
 			return;
 		}
-		if (!isPlainObject$4(vat)) {
+		if (!isPlainObject$5(vat)) {
 			pushDiag("error", "GE_VAT_TYPE", diagPath, `Invalid VAT manifest '${vatAbs}': expected JSON object.`);
 			return;
 		}
@@ -28978,7 +28868,7 @@ function validateSceneDocument(scene, options = {}) {
 		if (vat.textures?.normal?.file) resolveRefPath("VAT normal texture", vat.textures.normal.file, vatDir, diagPath);
 	};
 	const validateMaterialMaps = (labelPrefix, mat, diagPath) => {
-		if (!isPlainObject$4(mat)) return [];
+		if (!isPlainObject$5(mat)) return [];
 		const out = [];
 		for (const mapField of [
 			"albedoMapUrl",
@@ -28995,20 +28885,20 @@ function validateSceneDocument(scene, options = {}) {
 	const heroMeshIdOwners = /* @__PURE__ */ new Map();
 	const shapeCohortBuckets = /* @__PURE__ */ new Map();
 	if (scene.assets !== void 0) {
-		if (!isPlainObject$4(scene.assets)) pushDiag("error", "GE_SCENE_ASSETS_TYPE", "/assets", "Scene 'assets' must be a plain object mapping asset IDs to specs.");
+		if (!isPlainObject$5(scene.assets)) pushDiag("error", "GE_SCENE_ASSETS_TYPE", "/assets", "Scene 'assets' must be a plain object mapping asset IDs to specs.");
 		else for (const [assetId, rawSpec] of Object.entries(scene.assets)) {
 			if (!assetId) {
 				pushDiag("error", "GE_SCENE_EMPTY_ASSET_ID", "/assets", "Scene assets cannot contain empty asset IDs.");
 				continue;
 			}
 			if (assetId === "shapes") {
-				if (!isPlainObject$4(rawSpec)) {
+				if (!isPlainObject$5(rawSpec)) {
 					pushDiag("error", "GE_SCENE_SHAPES_TYPE", "/assets/shapes", "Scene 'assets.shapes' must be a plain object.");
 					continue;
 				}
 				for (const [shapeKey, shapeSpec] of Object.entries(rawSpec)) {
 					const shapePath = `/assets/shapes/${escapePointerSegment(shapeKey)}`;
-					if (!isPlainObject$4(shapeSpec)) {
+					if (!isPlainObject$5(shapeSpec)) {
 						pushDiag("error", "GE_SCENE_SHAPE_TYPE", shapePath, `Scene 'assets.shapes.${shapeKey}' must be an object.`);
 						continue;
 					}
@@ -29049,14 +28939,14 @@ function validateSceneDocument(scene, options = {}) {
 				continue;
 			}
 			if (assetId === "vatArchetypes") {
-				const entries = Array.isArray(rawSpec) ? rawSpec.map((item, idx) => [String(idx), item]) : isPlainObject$4(rawSpec) ? Object.entries(rawSpec) : null;
+				const entries = Array.isArray(rawSpec) ? rawSpec.map((item, idx) => [String(idx), item]) : isPlainObject$5(rawSpec) ? Object.entries(rawSpec) : null;
 				if (!entries) {
 					pushDiag("error", "GE_SCENE_VAT_TYPE", "/assets/vatArchetypes", "Scene 'assets.vatArchetypes' must be an array or object.");
 					continue;
 				}
 				for (const [vatKey, vatSpec] of entries) {
 					const vatPathPtr = `/assets/vatArchetypes/${escapePointerSegment(vatKey)}`;
-					if (!isPlainObject$4(vatSpec)) {
+					if (!isPlainObject$5(vatSpec)) {
 						pushDiag("error", "GE_SCENE_VAT_ENTRY_TYPE", vatPathPtr, `Scene 'assets.vatArchetypes.${vatKey}' must be an object.`);
 						continue;
 					}
@@ -29110,14 +29000,14 @@ function validateSceneDocument(scene, options = {}) {
 				continue;
 			}
 			if (assetId === "heroArchetypes") {
-				const entries = Array.isArray(rawSpec) ? rawSpec.map((item, idx) => [String(idx), item]) : isPlainObject$4(rawSpec) ? Object.entries(rawSpec) : null;
+				const entries = Array.isArray(rawSpec) ? rawSpec.map((item, idx) => [String(idx), item]) : isPlainObject$5(rawSpec) ? Object.entries(rawSpec) : null;
 				if (!entries) {
 					pushDiag("error", "GE_SCENE_HERO_TYPE", "/assets/heroArchetypes", "Scene 'assets.heroArchetypes' must be an array or object.");
 					continue;
 				}
 				for (const [heroKey, heroSpec] of entries) {
 					const heroPtr = `/assets/heroArchetypes/${escapePointerSegment(heroKey)}`;
-					if (!isPlainObject$4(heroSpec) || typeof heroSpec.url !== "string") {
+					if (!isPlainObject$5(heroSpec) || typeof heroSpec.url !== "string") {
 						pushDiag("error", "GE_SCENE_HERO_URL", heroPtr, `Scene 'assets.heroArchetypes.${heroKey}' must specify a valid 'url'.`);
 						continue;
 					}
@@ -29137,13 +29027,13 @@ function validateSceneDocument(scene, options = {}) {
 				continue;
 			}
 			if (assetId === "sounds") {
-				if (!isPlainObject$4(rawSpec)) {
+				if (!isPlainObject$5(rawSpec)) {
 					pushDiag("error", "GE_SCENE_SOUNDS_TYPE", "/assets/sounds", "Scene 'assets.sounds' must be a plain object.");
 					continue;
 				}
 				for (const [soundKey, soundSpec] of Object.entries(rawSpec)) {
 					const sndPtr = `/assets/sounds/${escapePointerSegment(soundKey)}`;
-					const url = typeof soundSpec === "string" ? soundSpec : isPlainObject$4(soundSpec) ? soundSpec.url ?? soundSpec.file ?? soundSpec.path : void 0;
+					const url = typeof soundSpec === "string" ? soundSpec : isPlainObject$5(soundSpec) ? soundSpec.url ?? soundSpec.file ?? soundSpec.path : void 0;
 					if (typeof url !== "string") {
 						pushDiag("error", "GE_SCENE_SOUND_URL", sndPtr, `Scene 'assets.sounds.${soundKey}' must be a path string or { url }.`);
 						continue;
@@ -29181,14 +29071,14 @@ function validateSceneDocument(scene, options = {}) {
 			});
 		}
 	}
-	if (isPlainObject$4(scene.environment)) {
+	if (isPlainObject$5(scene.environment)) {
 		if (scene.environment.iblUrl !== void 0) resolveRefPath("environment.iblUrl", scene.environment.iblUrl, sceneDir, "/environment/iblUrl");
-		if (isPlainObject$4(scene.environment.post) && isPlainObject$4(scene.environment.post.grade) && scene.environment.post.grade.lutUrl !== void 0) resolveRefPath("environment.post.grade.lutUrl", scene.environment.post.grade.lutUrl, sceneDir, "/environment/post/grade/lutUrl");
+		if (isPlainObject$5(scene.environment.post) && isPlainObject$5(scene.environment.post.grade) && scene.environment.post.grade.lutUrl !== void 0) resolveRefPath("environment.post.grade.lutUrl", scene.environment.post.grade.lutUrl, sceneDir, "/environment/post/grade/lutUrl");
 	}
 	if (Array.isArray(scene.staticChunks)) for (let i = 0; i < scene.staticChunks.length; i++) {
 		const ch = scene.staticChunks[i];
 		const chPtr = `/staticChunks/${i}`;
-		if (!isPlainObject$4(ch)) {
+		if (!isPlainObject$5(ch)) {
 			pushDiag("error", "GE_STATIC_CHUNK_TYPE", chPtr, `staticChunks[${i}] must be an object.`);
 			continue;
 		}
@@ -29196,7 +29086,7 @@ function validateSceneDocument(scene, options = {}) {
 		if (Array.isArray(ch.lodUrls)) for (let l = 0; l < ch.lodUrls.length; l++) resolveRefPath(`staticChunks[${i}].lodUrls[${l}]`, ch.lodUrls[l], sceneDir, `${chPtr}/lodUrls/${l}`);
 		if (ch.collision !== void 0 && !VALID_COLLISION_MODES.has(ch.collision)) pushDiag("error", "GE_COLLISION_MODE", `${chPtr}/collision`, `Invalid staticChunks[${i}].collision mode '${String(ch.collision)}'.`);
 	}
-	if (isPlainObject$4(scene.decals) && isPlainObject$4(scene.decals.atlas)) {
+	if (isPlainObject$5(scene.decals) && isPlainObject$5(scene.decals.atlas)) {
 		for (const field of [
 			"albedoUrl",
 			"normalUrl",
@@ -29205,10 +29095,10 @@ function validateSceneDocument(scene, options = {}) {
 	}
 	const prefabMap = /* @__PURE__ */ new Map();
 	if (scene.prefabs !== void 0) {
-		if (!isPlainObject$4(scene.prefabs)) pushDiag("error", "GE_SCENE_PREFABS_TYPE", "/prefabs", "Scene 'prefabs' must be a plain object.");
+		if (!isPlainObject$5(scene.prefabs)) pushDiag("error", "GE_SCENE_PREFABS_TYPE", "/prefabs", "Scene 'prefabs' must be a plain object.");
 		else for (const [prefabKey, prefabSpec] of Object.entries(scene.prefabs)) {
 			const pPtr = `/prefabs/${escapePointerSegment(prefabKey)}`;
-			if (!isPlainObject$4(prefabSpec)) {
+			if (!isPlainObject$5(prefabSpec)) {
 				pushDiag("error", "GE_SCENE_PREFAB_TYPE", pPtr, `Prefab '${prefabKey}' must be an object.`);
 				continue;
 			}
@@ -29238,7 +29128,7 @@ function validateSceneDocument(scene, options = {}) {
 		for (let i = 0; i < entities.length; i++) {
 			const ent = entities[i];
 			const entPtr = `/entities/${i}`;
-			if (!isPlainObject$4(ent)) {
+			if (!isPlainObject$5(ent)) {
 				pushDiag("error", "GE_SCENE_ENTITY_TYPE", entPtr, `Entity at index ${i} must be an object.`);
 				continue;
 			}
@@ -29283,7 +29173,7 @@ function validateSceneDocument(scene, options = {}) {
 		}
 		for (let i = 0; i < entities.length; i++) {
 			const ent = entities[i];
-			if (!isPlainObject$4(ent) || typeof ent.id !== "string") continue;
+			if (!isPlainObject$5(ent) || typeof ent.id !== "string") continue;
 			const parentId = parentById.get(ent.id);
 			if (parentId !== void 0) {
 				const parentIdx = entityIndexById.get(parentId);
@@ -29293,7 +29183,7 @@ function validateSceneDocument(scene, options = {}) {
 	}
 	const collisionGroups = /* @__PURE__ */ new Set();
 	if (scene.collision !== void 0) {
-		if (!isPlainObject$4(scene.collision)) pushDiag("error", "GE_SCENE_COLLISION_TYPE", "/collision", "Scene 'collision' must be an object.");
+		if (!isPlainObject$5(scene.collision)) pushDiag("error", "GE_SCENE_COLLISION_TYPE", "/collision", "Scene 'collision' must be an object.");
 		else {
 			const gcolRef = scene.collision.gcol ?? scene.collision.gcolUrl ?? scene.collision.url ?? scene.collision.path ?? scene.collision.file ?? scene.gcol;
 			if (gcolRef !== void 0) {
@@ -29313,7 +29203,7 @@ function validateSceneDocument(scene, options = {}) {
 				if (Array.isArray(scene.collision.groups)) for (let i = 0; i < scene.collision.groups.length; i++) {
 					const item = scene.collision.groups[i];
 					const gPtr = `/collision/groups/${i}`;
-					const groupName = typeof item === "string" ? item : isPlainObject$4(item) ? item.id ?? item.name : null;
+					const groupName = typeof item === "string" ? item : isPlainObject$5(item) ? item.id ?? item.name : null;
 					if (typeof groupName !== "string" || groupName.length === 0) {
 						pushDiag("error", "GE_SCENE_COLLISION_GROUP_INVALID", gPtr, `Invalid collision.groups[${i}] entry.`);
 						continue;
@@ -29323,16 +29213,16 @@ function validateSceneDocument(scene, options = {}) {
 						continue;
 					}
 					collisionGroups.add(groupName);
-					if (isPlainObject$4(item) && item.entity !== void 0 && !entityIndexById.has(item.entity)) pushDiag("error", "GE_SCENE_UNKNOWN_ENTITY", `${gPtr}/entity`, `Collision group '${groupName}' references unknown entity '${String(item.entity)}'.`);
+					if (isPlainObject$5(item) && item.entity !== void 0 && !entityIndexById.has(item.entity)) pushDiag("error", "GE_SCENE_UNKNOWN_ENTITY", `${gPtr}/entity`, `Collision group '${groupName}' references unknown entity '${String(item.entity)}'.`);
 				}
-				else if (isPlainObject$4(scene.collision.groups)) for (const [groupName, groupSpec] of Object.entries(scene.collision.groups)) {
+				else if (isPlainObject$5(scene.collision.groups)) for (const [groupName, groupSpec] of Object.entries(scene.collision.groups)) {
 					const gPtr = `/collision/groups/${escapePointerSegment(groupName)}`;
 					if (!groupName) {
 						pushDiag("error", "GE_SCENE_COLLISION_GROUP_INVALID", gPtr, "collision.groups cannot contain empty group names.");
 						continue;
 					}
 					collisionGroups.add(groupName);
-					if (isPlainObject$4(groupSpec)) {
+					if (isPlainObject$5(groupSpec)) {
 						if (groupSpec.entity !== void 0 && !entityIndexById.has(groupSpec.entity)) pushDiag("error", "GE_SCENE_UNKNOWN_ENTITY", `${gPtr}/entity`, `Collision group '${groupName}' references unknown entity '${String(groupSpec.entity)}'.`);
 						if (groupSpec.asset !== void 0) {
 							if (!assetRegistry.has(groupSpec.asset)) pushDiag("error", "GE_SCENE_UNKNOWN_ASSET", `${gPtr}/asset`, `Collision group '${groupName}' references unknown asset '${String(groupSpec.asset)}'.`);
@@ -29353,15 +29243,15 @@ function validateSceneDocument(scene, options = {}) {
 	const audioEmitterIds = /* @__PURE__ */ new Set();
 	let audioEmitterCount = 0;
 	if (scene.audio !== void 0) {
-		if (!isPlainObject$4(scene.audio)) pushDiag("error", "GE_SCENE_AUDIO_TYPE", "/audio", "Scene 'audio' must be an object.");
+		if (!isPlainObject$5(scene.audio)) pushDiag("error", "GE_SCENE_AUDIO_TYPE", "/audio", "Scene 'audio' must be an object.");
 		else {
-			if (typeof scene.audio.defaultReverbZone === "string" && isPlainObject$4(scene.audio.reverbZones) && !Object.prototype.hasOwnProperty.call(scene.audio.reverbZones, scene.audio.defaultReverbZone)) pushDiag("error", "GE_SCENE_UNKNOWN_REVERB_ZONE", "/audio/defaultReverbZone", `audio.defaultReverbZone '${scene.audio.defaultReverbZone}' is not defined in audio.reverbZones.`);
+			if (typeof scene.audio.defaultReverbZone === "string" && isPlainObject$5(scene.audio.reverbZones) && !Object.prototype.hasOwnProperty.call(scene.audio.reverbZones, scene.audio.defaultReverbZone)) pushDiag("error", "GE_SCENE_UNKNOWN_REVERB_ZONE", "/audio/defaultReverbZone", `audio.defaultReverbZone '${scene.audio.defaultReverbZone}' is not defined in audio.reverbZones.`);
 			if (scene.audio.emitters !== void 0) {
 				const emitterEntries = Array.isArray(scene.audio.emitters) ? scene.audio.emitters.map((em, idx) => [
 					em?.id ?? String(idx),
 					em,
 					`/audio/emitters/${idx}`
-				]) : isPlainObject$4(scene.audio.emitters) ? Object.entries(scene.audio.emitters).map(([k, em]) => [
+				]) : isPlainObject$5(scene.audio.emitters) ? Object.entries(scene.audio.emitters).map(([k, em]) => [
 					k,
 					em,
 					`/audio/emitters/${escapePointerSegment(k)}`
@@ -29370,7 +29260,7 @@ function validateSceneDocument(scene, options = {}) {
 				else {
 					audioEmitterCount = emitterEntries.length;
 					for (const [emitterKey, em, emPtr] of emitterEntries) {
-						if (!isPlainObject$4(em)) {
+						if (!isPlainObject$5(em)) {
 							pushDiag("error", "GE_SCENE_EMITTER_TYPE", emPtr, `Audio emitter '${emitterKey}' must be an object.`);
 							continue;
 						}
@@ -29400,7 +29290,7 @@ function validateSceneDocument(scene, options = {}) {
 	}
 	if (Array.isArray(entities)) for (let i = 0; i < entities.length; i++) {
 		const ent = entities[i];
-		if (!isPlainObject$4(ent)) continue;
+		if (!isPlainObject$5(ent)) continue;
 		const id = typeof ent.id === "string" && ent.id.length > 0 ? ent.id : `#${i}`;
 		const entPtr = `/entities/${i}`;
 		if (ent.prefab !== void 0) {
@@ -29457,7 +29347,7 @@ function validateSceneDocument(scene, options = {}) {
 				}
 			}
 		}
-		const groupRef = ent.collisionGroup ?? ent.group ?? (isPlainObject$4(ent.collision) ? ent.collision.group : void 0);
+		const groupRef = ent.collisionGroup ?? ent.group ?? (isPlainObject$5(ent.collision) ? ent.collision.group : void 0);
 		if (groupRef !== void 0) {
 			if (typeof groupRef !== "string" || !collisionGroups.has(groupRef)) pushDiag("error", "GE_SCENE_UNKNOWN_COLLISION_GROUP", `${entPtr}/collisionGroup`, `Entity '${id}' references unknown collision group '${String(groupRef)}'.`);
 		}
@@ -29479,7 +29369,7 @@ function validateSceneDocument(scene, options = {}) {
 	validateAiSection(scene.ai, scene.nav, pushDiag);
 	validateCamerasSection(scene.cameras, pushDiag);
 	const unreferencedAssets = [];
-	if (scene.assets && isPlainObject$4(scene.assets)) {
+	if (scene.assets && isPlainObject$5(scene.assets)) {
 		for (const [key, entry] of assetRegistry.entries()) if (!(referencedAssets.has(key) || entry.kind === "shape" && referencedShapes.has(key) || entry.kind === "sound" && referencedSounds.has(key) || entry.kind === "vatArchetype" && (referencedVatKeys.has(key) || typeof entry.spec?.shape === "string" && referencedShapes.has(entry.spec.shape)) || entry.kind === "heroArchetype" && referencedHeroKeys.has(key))) {
 			unreferencedAssets.push(key);
 			pushDiag("warn", "GE_SCENE_UNREFERENCED_ASSET", "/assets", `Asset '${key}' (${entry.kind}) is defined in assets but never referenced in scene entities, prefabs, or emitters.`, "Remove unused assets or attach them; --strict treats unreferenced assets as errors.");
@@ -29514,7 +29404,7 @@ function finalizeValidation(scene, effectiveDim, strict, rootDir, rawDiagnostics
 	return {
 		ok,
 		status: ok ? "ok" : "error",
-		schema: isPlainObject$4(scene) ? scene.schema : void 0,
+		schema: isPlainObject$5(scene) ? scene.schema : void 0,
 		dim: effectiveDim,
 		strict,
 		rootDir,
@@ -29538,7 +29428,7 @@ function extractFlatAssetRefPaths(assetId, spec, ptr, pushDiag) {
 		field: "path",
 		value: spec
 	}];
-	if (!isPlainObject$4(spec)) {
+	if (!isPlainObject$5(spec)) {
 		pushDiag("error", "GE_SCENE_ASSET_TYPE", ptr, `Asset '${assetId}' must be a path string or asset object.`);
 		return [];
 	}
@@ -29568,7 +29458,7 @@ function extractFlatAssetRefPaths(assetId, spec, ptr, pushDiag) {
 				value: item
 			});
 		});
-		else if (isPlainObject$4(spec.textures)) for (const [k, v] of Object.entries(spec.textures)) if (typeof v !== "string") pushDiag("error", "GE_SCENE_ASSET_FIELD", `${ptr}/textures/${k}`, `Asset '${assetId}.textures.${k}' must be a string path.`);
+		else if (isPlainObject$5(spec.textures)) for (const [k, v] of Object.entries(spec.textures)) if (typeof v !== "string") pushDiag("error", "GE_SCENE_ASSET_FIELD", `${ptr}/textures/${k}`, `Asset '${assetId}.textures.${k}' must be a string path.`);
 		else paths.push({
 			field: `textures.${k}`,
 			value: v
@@ -29596,7 +29486,7 @@ function validateInlineOrRefAudio(holder, basePtr, ownerLabel, ownerId, ctx) {
 			}
 			continue;
 		}
-		if (isPlainObject$4(val)) {
+		if (isPlainObject$5(val)) {
 			const sound = val.sound;
 			if (typeof sound !== "string" || sound.trim().length === 0) ctx.pushDiag("error", "GE_SCENE_INLINE_EMITTER_SOUND", `${ptr}/sound`, `${ownerLabel} '${ownerId}.${field}' inline object must include a non-empty string 'sound'.`);
 			else if (!sound.startsWith("builtin:")) {
@@ -29624,7 +29514,7 @@ function validateLightsSection(lights, pushDiag) {
 	for (let i = 0; i < lights.length; i++) {
 		const l = lights[i];
 		const ptr = `/lights/${i}`;
-		if (!isPlainObject$4(l)) {
+		if (!isPlainObject$5(l)) {
 			pushDiag("error", "GE_SCENE_LIGHT_TYPE", ptr, `lights[${i}] must be an object.`);
 			continue;
 		}
@@ -29640,9 +29530,9 @@ function validateLightsSection(lights, pushDiag) {
 }
 function validateDecalsSection(decals, pushDiag) {
 	if (decals === void 0) return;
-	const items = Array.isArray(decals) ? decals : isPlainObject$4(decals) ? decals.items : null;
+	const items = Array.isArray(decals) ? decals : isPlainObject$5(decals) ? decals.items : null;
 	if (items === void 0 || items === null) {
-		if (!Array.isArray(decals) && !isPlainObject$4(decals)) pushDiag("error", "GE_SCENE_DECALS_TYPE", "/decals", "Scene 'decals' must be an array or { atlas, items } object.");
+		if (!Array.isArray(decals) && !isPlainObject$5(decals)) pushDiag("error", "GE_SCENE_DECALS_TYPE", "/decals", "Scene 'decals' must be an array or { atlas, items } object.");
 		return;
 	}
 	if (!Array.isArray(items)) {
@@ -29652,7 +29542,7 @@ function validateDecalsSection(decals, pushDiag) {
 	for (let i = 0; i < items.length; i++) {
 		const d = items[i];
 		const ptr = Array.isArray(decals) ? `/decals/${i}` : `/decals/items/${i}`;
-		if (!isPlainObject$4(d)) {
+		if (!isPlainObject$5(d)) {
 			pushDiag("error", "GE_SCENE_DECAL_TYPE", ptr, `Decal at index ${i} must be an object.`);
 			continue;
 		}
@@ -29663,7 +29553,7 @@ function validateDecalsSection(decals, pushDiag) {
 }
 function validateNavSection(nav, entityIndexById, pushDiag) {
 	if (nav === void 0) return;
-	if (!isPlainObject$4(nav)) {
+	if (!isPlainObject$5(nav)) {
 		pushDiag("error", "GE_SCENE_NAV_TYPE", "/nav", "Scene 'nav' must be an object.");
 		return;
 	}
@@ -29677,7 +29567,7 @@ function validateNavSection(nav, entityIndexById, pushDiag) {
 			for (let i = 0; i < nav.goals.length; i++) {
 				const g = nav.goals[i];
 				const ptr = `/nav/goals/${i}`;
-				if (!isPlainObject$4(g)) {
+				if (!isPlainObject$5(g)) {
 					pushDiag("error", "GE_SCENE_NAV_GOAL", ptr, `nav.goals[${i}] must be an object.`);
 					continue;
 				}
@@ -29693,7 +29583,7 @@ function validateNavSection(nav, entityIndexById, pushDiag) {
 }
 function validateAiSection(ai, nav, pushDiag) {
 	if (ai === void 0) return;
-	if (!isPlainObject$4(ai)) {
+	if (!isPlainObject$5(ai)) {
 		pushDiag("error", "GE_SCENE_AI_TYPE", "/ai", "Scene 'ai' must be an object.");
 		return;
 	}
@@ -29703,7 +29593,7 @@ function validateAiSection(ai, nav, pushDiag) {
 		else for (let i = 0; i < ai.archetypes.length; i++) {
 			const arch = ai.archetypes[i];
 			const ptr = `/ai/archetypes/${i}`;
-			if (!isPlainObject$4(arch)) {
+			if (!isPlainObject$5(arch)) {
 				pushDiag("error", "GE_SCENE_AI_ARCHETYPE", ptr, `ai.archetypes[${i}] must be an object.`);
 				continue;
 			}
@@ -29718,7 +29608,7 @@ function validateAiSection(ai, nav, pushDiag) {
 		for (let i = 0; i < ai.spawners.length; i++) {
 			const sp = ai.spawners[i];
 			const ptr = `/ai/spawners/${i}`;
-			if (!isPlainObject$4(sp)) continue;
+			if (!isPlainObject$5(sp)) continue;
 			if (sp.archetype !== void 0 && archetypeIds.size > 0 && !archetypeIds.has(sp.archetype)) pushDiag("error", "GE_SCENE_AI_SPAWNER_ARCHETYPE", `${ptr}/archetype`, `ai.spawners[${i}] references unknown archetype '${String(sp.archetype)}'.`);
 			if (sp.navSlot !== void 0 && navSlots.size > 0 && !navSlots.has(sp.navSlot)) pushDiag("warn", "GE_SCENE_AI_SPAWNER_NAVSLOT", `${ptr}/navSlot`, `ai.spawners[${i}].navSlot ${sp.navSlot} is not defined in nav.goals.`);
 		}
@@ -29726,12 +29616,12 @@ function validateAiSection(ai, nav, pushDiag) {
 }
 function validateCamerasSection(cameras, pushDiag) {
 	if (cameras === void 0) return;
-	if (!isPlainObject$4(cameras)) {
+	if (!isPlainObject$5(cameras)) {
 		pushDiag("error", "GE_SCENE_CAMERAS_TYPE", "/cameras", "Scene 'cameras' must be an object.");
 		return;
 	}
 	const checkCam = (cam, ptr, label) => {
-		if (!isPlainObject$4(cam)) {
+		if (!isPlainObject$5(cam)) {
 			pushDiag("error", "GE_SCENE_CAMERA_TYPE", ptr, `${label} must be an object.`);
 			return;
 		}
@@ -29745,10 +29635,11 @@ function validateCamerasSection(cameras, pushDiag) {
 		else for (let i = 0; i < cameras.waypoints.length; i++) checkCam(cameras.waypoints[i], `/cameras/waypoints/${i}`, `cameras.waypoints[${i}]`);
 	}
 }
-var __dirname$6, SCHEMAS_DIR, CONTROL_CHAR_RE$6, VALID_AUDIO_BUSES, VALID_COLLISION_MODES, schemaCache;
+var __dirname$7, SCHEMAS_DIR, CONTROL_CHAR_RE$6, VALID_AUDIO_BUSES, VALID_COLLISION_MODES, schemaCache;
 var init_scene_validator = __esmMin((() => {
-	__dirname$6 = dirname(fileURLToPath(import.meta.url));
-	SCHEMAS_DIR = resolve(__dirname$6, "../schemas");
+	init_fs_utils();
+	__dirname$7 = dirname(fileURLToPath(import.meta.url));
+	SCHEMAS_DIR = resolve(__dirname$7, "../schemas");
 	CONTROL_CHAR_RE$6 = /[\x00-\x1f\x7f]/;
 	VALID_AUDIO_BUSES = /* @__PURE__ */ new Set([
 		"dialogue",
@@ -29765,1265 +29656,92 @@ var init_scene_validator = __esmMin((() => {
 	]);
 	schemaCache = /* @__PURE__ */ new Map();
 }));
-// packages/cli/src/cook.mjs
-function getBundleCookerSync() {
-	if (!defaultBundleCookerModule || typeof defaultBundleCookerModule.cookSceneBundleFile !== "function") throw new Error("Could not locate bundle/cook-bundle.mjs alongside @gerry-engine/cli or monorepo tools.");
-	return defaultBundleCookerModule.cookSceneBundleFile;
-}
-function deriveDefaultBundleOutPath(absScenePath) {
-	if (/\.gscene\.json$/i.test(absScenePath)) return absScenePath.replace(/\.gscene\.json$/i, ".gscnb");
-	if (/\.json$/i.test(absScenePath)) return absScenePath.replace(/\.json$/i, ".gscnb");
-	return `${absScenePath}.gscnb`;
-}
-function normalizeCompare(p) {
-	return process.platform === "win32" ? p.toLowerCase() : p;
-}
-function resolveCanonicalPath$1(targetPath) {
-	let current = resolve(targetPath);
-	const tail = [];
-	while (!existsSync(current)) {
-		const parent = dirname(current);
-		if (parent === current) return resolve(targetPath);
-		tail.unshift(basename(current));
-		current = parent;
-	}
-	const realBase = realpathSync(current);
-	return tail.length === 0 ? realBase : resolve(realBase, ...tail);
-}
-function isPathWithinRoot$1(candidatePath, rootDir) {
-	const canonicalRoot = resolveCanonicalPath$1(rootDir);
-	const canonicalCandidate = resolveCanonicalPath$1(candidatePath);
-	const normRoot = normalizeCompare(canonicalRoot);
-	const normCandidate = normalizeCompare(canonicalCandidate);
-	const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
-	return normCandidate === normRoot || normCandidate.startsWith(prefix);
-}
-function resolveAssetCookerPath(options = {}) {
-	if (typeof options.cookerPath === "string" && options.cookerPath.trim().length > 0) {
-		const explicit = resolve(options.cwd ?? process.cwd(), options.cookerPath);
-		if (!existsSync(explicit)) throw new Error(`Asset cooker CLI not found at '${explicit}'.`);
-		return explicit;
-	}
-	const candidates = getCliResourceCandidates("cooker", "cli.mjs", {
-		projectRoot: resolve(options.projectRoot ?? findProjectRoot(options.cwd ?? process.cwd())),
-		root: options.root,
-		cwd: options.cwd,
-		env: options.env
-	});
-	for (const candidate of candidates) if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
-	throw new Error(`Could not locate tools/asset-cooker/cli.mjs or bundled cooker/cli.mjs (searched: ${candidates.join(", ")}).`);
-}
-function buildCookerArgs(subcommand, rawArgs = []) {
-	if (!Object.prototype.hasOwnProperty.call(COOKER_ALLOWED_FLAGS, subcommand)) throw new Error(`Unsupported cook asset target '${subcommand}'. Expected collision, vat, mesh, ktx2, gltf, or self-test.`);
-	const spec = COOKER_ALLOWED_FLAGS[subcommand];
-	const forwarded = [subcommand === "self-test" ? "--self-test" : `--cook-${subcommand}`];
-	const positionals = [];
-	let json = false;
-	let timing = false;
-	let quiet = false;
-	let afterDoubleDash = false;
-	for (let i = 0; i < rawArgs.length; i++) {
-		const arg = rawArgs[i];
-		if (typeof arg !== "string" || CONTROL_CHAR_RE$5.test(arg)) throw new Error(`Invalid cook argument containing control characters.`);
-		if (!afterDoubleDash && arg === "--") {
-			afterDoubleDash = true;
-			forwarded.push("--");
-			continue;
-		}
-		if (afterDoubleDash) {
-			positionals.push(arg);
-			forwarded.push(arg);
-			continue;
-		}
-		if (arg === "--json") {
-			json = true;
-			forwarded.push("--json");
-			continue;
-		}
-		if (arg === "--timing") {
-			timing = true;
-			forwarded.push("--timing");
-			continue;
-		}
-		if (arg === "--quiet" || arg === "-q") {
-			quiet = true;
-			continue;
-		}
-		if (arg === "--help" || arg === "-h") return {
-			cookerArgs: ["--help"],
-			json,
-			timing,
-			quiet,
-			help: true
-		};
-		const eqIdx = arg.indexOf("=");
-		const flag = eqIdx > 0 && arg.startsWith("--") ? arg.slice(0, eqIdx) : arg;
-		const inlineVal = eqIdx > 0 && arg.startsWith("--") ? arg.slice(eqIdx + 1) : void 0;
-		if (spec.bool.has(flag)) {
-			if (inlineVal !== void 0) throw new Error(`Boolean flag '${flag}' does not accept a value.`);
-			forwarded.push(flag);
-			continue;
-		}
-		if (spec.value.has(flag)) {
-			let val = inlineVal;
-			if (val === void 0) {
-				val = rawArgs[++i];
-				if (val === void 0 || val === "" || val.startsWith("-")) throw new Error(`Missing or invalid value for '${flag}'.`);
-			} else if (val.length === 0 || CONTROL_CHAR_RE$5.test(val)) throw new Error(`Missing or invalid value for '${flag}'.`);
-			if (CONTROL_CHAR_RE$5.test(val)) throw new Error(`Invalid control character in value for '${flag}'.`);
-			forwarded.push(flag, val);
-			continue;
-		}
-		if (arg.startsWith("-")) throw new Error(`Unsupported flag '${arg}' for 'gerry cook ${subcommand}'.`);
-		positionals.push(arg);
-		forwarded.push(arg);
-	}
-	if (subcommand === "self-test") {
-		if (positionals.length !== 0) throw new Error(`'gerry cook self-test' does not accept positional arguments, got ${positionals.length}.`);
-	} else if (positionals.length !== 2) throw new Error(`'gerry cook ${subcommand}' requires exactly 2 positional paths (<input> <output>), got ${positionals.length}.`);
-	if (subcommand === "vat" && !forwarded.includes("--clips")) throw new Error(`'gerry cook vat' requires '--clips <spec>'.`);
-	return {
-		cookerArgs: forwarded,
-		json,
-		timing,
-		quiet,
-		help: false
-	};
-}
-function validateSceneManifest(scene, options = {}) {
-	const rootDir = resolveCanonicalPath$1(options.rootDir ?? process.cwd());
-	const sceneDir = resolveCanonicalPath$1(options.sceneDir ?? rootDir);
-	let manifestShapes = options.manifestShapes;
-	if (!manifestShapes && typeof options.manifest === "string" && options.manifest.length > 0) manifestShapes = loadManifestShapeNamesPassive(options.manifest, rootDir);
-	const result = validateSceneDocument(scene, {
-		rootDir,
-		sceneDir,
-		strict: Boolean(options.strict),
-		manifestShapes
-	});
-	if (!result.ok) {
-		const firstErr = result.diagnostics.find((d) => d.severity === "error") ?? result.diagnostics[0];
-		const err = new Error(firstErr?.message ?? "Scene validation failed.");
-		err.validation = result;
-		throw err;
-	}
-	return {
-		status: "ok",
-		schema: result.schema,
-		dim: result.dim,
-		rootDir: result.rootDir,
-		assetCount: result.assetCount,
-		entityCount: result.entityCount,
-		collisionGroupCount: result.collisionGroupCount,
-		audioEmitterCount: result.audioEmitterCount,
-		gcolFiles: result.gcolFiles,
-		vatFiles: result.vatFiles,
-		diagnostics: result.diagnostics,
-		warnings: result.warnings,
-		warningCount: result.warningCount,
-		errorCount: result.errorCount,
-		strict: result.strict
-	};
-}
-function cookScene(scenePathRaw, options = {}) {
-	if (typeof scenePathRaw !== "string" || scenePathRaw.trim().length === 0) throw new Error("Missing required scene file path (<path/to/scene.gscene.json>).");
-	if (CONTROL_CHAR_RE$5.test(scenePathRaw)) throw new Error("Refusing scene path containing NUL or ASCII control characters.");
-	if (scenePathRaw.startsWith("-")) throw new Error(`Refusing scene path starting with '-': ${scenePathRaw}`);
-	const cwd = resolve(options.cwd ?? process.cwd());
-	const absScenePath = resolve(cwd, scenePathRaw);
-	const rootDir = options.root ? resolve(cwd, options.root) : dirname(absScenePath);
-	if (options.root) {
-		if (CONTROL_CHAR_RE$5.test(options.root)) throw new Error("Invalid --root directory path.");
-		if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) throw new Error(`--root directory not found: '${rootDir}'.`);
-		if (!isPathWithinRoot$1(absScenePath, rootDir)) throw new Error(`Refusing scene manifest outside --root boundary (${resolveCanonicalPath$1(rootDir)}): ${absScenePath}`);
-	}
-	if (!existsSync(absScenePath) || !statSync(absScenePath).isFile()) throw new Error(`Scene manifest file not found: '${absScenePath}'.`);
-	let parsed;
-	try {
-		parsed = JSON.parse(readFileSync(absScenePath, "utf8"));
-	} catch (err) {
-		throw new Error(`Failed to parse scene JSON '${absScenePath}': ${err instanceof Error ? err.message : String(err)}`);
-	}
-	const baseResult = {
-		...validateSceneManifest(parsed, {
-			rootDir,
-			sceneDir: dirname(absScenePath),
-			strict: options.strict,
-			manifest: options.manifest,
-			manifestShapes: options.manifestShapes
-		}),
-		scenePath: resolveCanonicalPath$1(absScenePath)
-	};
-	if (!(Boolean(options.bundle) || typeof options.bundleOut === "string")) return baseResult;
-	const outRaw = typeof options.bundle === "string" && options.bundle.trim().length > 0 ? options.bundle : typeof options.bundleOut === "string" && options.bundleOut.trim().length > 0 ? options.bundleOut : deriveDefaultBundleOutPath(absScenePath);
-	if (CONTROL_CHAR_RE$5.test(outRaw)) throw new Error("Refusing --bundle output path containing NUL or ASCII control characters.");
-	if (outRaw.startsWith("-")) throw new Error(`Refusing --bundle output path starting with '-': ${outRaw}`);
-	const absOutPath = resolve(cwd, outRaw);
-	if (options.root && !isPathWithinRoot$1(absOutPath, rootDir)) throw new Error(`Refusing --bundle output outside --root boundary (${resolveCanonicalPath$1(rootDir)}): ${absOutPath}`);
-	const bundleResult = getBundleCookerSync()(absScenePath, absOutPath, { rootDir });
-	return {
-		...baseResult,
-		bundle: bundleResult
-	};
-}
-function cookBundle(scenePathRaw, outPathOrOptions, maybeOptions) {
-	let outPathRaw;
-	let options;
-	if (typeof outPathOrOptions === "string") {
-		outPathRaw = outPathOrOptions;
-		options = maybeOptions ?? {};
-	} else {
-		options = outPathOrOptions ?? {};
-		outPathRaw = options.out ?? options.outPath;
-	}
-	if (typeof scenePathRaw !== "string" || scenePathRaw.trim().length === 0) throw new Error("Missing required scene file path (<path/to/scene.gscene.json>).");
-	if (CONTROL_CHAR_RE$5.test(scenePathRaw)) throw new Error("Refusing scene path containing NUL or ASCII control characters.");
-	if (scenePathRaw.startsWith("-")) throw new Error(`Refusing scene path starting with '-': ${scenePathRaw}`);
-	const cwd = resolve(options.cwd ?? process.cwd());
-	const absScenePath = resolve(cwd, scenePathRaw);
-	const rootDir = options.root ? resolve(cwd, options.root) : dirname(absScenePath);
-	if (options.root) {
-		if (CONTROL_CHAR_RE$5.test(options.root)) throw new Error("Invalid --root directory path.");
-		if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) throw new Error(`--root directory not found: '${rootDir}'.`);
-		if (!isPathWithinRoot$1(absScenePath, rootDir)) throw new Error(`Refusing scene manifest outside --root boundary (${resolveCanonicalPath$1(rootDir)}): ${absScenePath}`);
-	}
-	if (!existsSync(absScenePath) || !statSync(absScenePath).isFile()) throw new Error(`Scene manifest file not found: '${absScenePath}'.`);
-	let parsed;
-	try {
-		parsed = JSON.parse(readFileSync(absScenePath, "utf8"));
-	} catch (err) {
-		throw new Error(`Failed to parse scene JSON '${absScenePath}': ${err instanceof Error ? err.message : String(err)}`);
-	}
-	validateSceneManifest(parsed, {
-		rootDir,
-		sceneDir: dirname(absScenePath),
-		strict: options.strict,
-		manifest: options.manifest,
-		manifestShapes: options.manifestShapes
-	});
-	const effectiveOut = outPathRaw ?? deriveDefaultBundleOutPath(absScenePath);
-	if (typeof effectiveOut !== "string" || effectiveOut.trim().length === 0) throw new Error("Invalid --out bundle output path.");
-	if (CONTROL_CHAR_RE$5.test(effectiveOut)) throw new Error("Refusing output path containing NUL or ASCII control characters.");
-	if (effectiveOut.startsWith("-")) throw new Error(`Refusing output path starting with '-': ${effectiveOut}`);
-	const absOutPath = resolve(cwd, effectiveOut);
-	if (options.root && !isPathWithinRoot$1(absOutPath, rootDir)) throw new Error(`Refusing bundle output outside --root boundary (${resolveCanonicalPath$1(rootDir)}): ${absOutPath}`);
-	return getBundleCookerSync()(absScenePath, absOutPath, {
-		rootDir,
-		checkOnly: Boolean(options.check)
-	});
-}
-function parseCookSceneArgs(args) {
-	let root;
-	let bundle = false;
-	let bundleOut;
-	let strict = false;
-	let manifest;
-	let timing = false;
-	let json = false;
-	let quiet = false;
-	let help = false;
-	const positionals = [];
-	let afterDoubleDash = false;
-	for (let i = 0; i < args.length; i++) {
-		const raw = args[i];
-		if (!afterDoubleDash && raw === "--") {
-			afterDoubleDash = true;
-			continue;
-		}
-		if (afterDoubleDash) {
-			positionals.push(raw);
-			continue;
-		}
-		if (raw === "--help" || raw === "-h") {
-			help = true;
-			continue;
-		}
-		if (raw === "--json") {
-			json = true;
-			continue;
-		}
-		if (raw === "--timing") {
-			timing = true;
-			continue;
-		}
-		if (raw === "--strict") {
-			strict = true;
-			continue;
-		}
-		if (raw === "--quiet" || raw === "-q") {
-			quiet = true;
-			continue;
-		}
-		const eqIdx = raw.indexOf("=");
-		const flag = eqIdx > 0 && raw.startsWith("--") ? raw.slice(0, eqIdx) : raw;
-		const inlineVal = eqIdx > 0 && argValueStartsWith(raw) ? raw.slice(eqIdx + 1) : void 0;
-		if (flag === "--root") {
-			const val = inlineVal !== void 0 ? inlineVal : args[++i];
-			if (!val || val.startsWith("-")) throw new Error("Missing or invalid directory path for --root.");
-			root = val;
-			continue;
-		}
-		if (flag === "--manifest") {
-			const val = inlineVal !== void 0 ? inlineVal : args[++i];
-			if (!val || val.startsWith("-")) throw new Error("Missing or invalid file path for --manifest.");
-			manifest = val;
-			continue;
-		}
-		if (flag === "--bundle") {
-			bundle = true;
-			if (inlineVal !== void 0) {
-				if (!inlineVal || CONTROL_CHAR_RE$5.test(inlineVal)) throw new Error("Missing or invalid output path for --bundle=.");
-				bundleOut = inlineVal;
-			} else {
-				const next = args[i + 1];
-				const looksLikeInputScene = typeof next === "string" && /\.gscene\.json$/i.test(next);
-				const looksLikeOutBundle = typeof next === "string" && /\.gscnb$/i.test(next);
-				if (next !== void 0 && !next.startsWith("-") && (looksLikeOutBundle || !looksLikeInputScene && positionals.length >= 1)) {
-					bundleOut = next;
-					i += 1;
-				}
-			}
-			continue;
-		}
-		if (raw.startsWith("-")) throw new Error(`Unknown flag '${raw}' for 'gerry cook scene'.`);
-		positionals.push(raw);
-	}
-	return {
-		root,
-		bundle,
-		bundleOut,
-		strict,
-		manifest,
-		timing,
-		json,
-		quiet,
-		help,
-		positionals
-	};
-}
-function parseCookBundleArgs(args) {
-	let root;
-	let out;
-	let manifest;
-	let check = false;
-	let strict = false;
-	let timing = false;
-	let json = false;
-	let quiet = false;
-	let help = false;
-	const positionals = [];
-	let afterDoubleDash = false;
-	for (let i = 0; i < args.length; i++) {
-		const raw = args[i];
-		if (!afterDoubleDash && raw === "--") {
-			afterDoubleDash = true;
-			continue;
-		}
-		if (afterDoubleDash) {
-			positionals.push(raw);
-			continue;
-		}
-		if (raw === "--help" || raw === "-h") {
-			help = true;
-			continue;
-		}
-		if (raw === "--json") {
-			json = true;
-			continue;
-		}
-		if (raw === "--timing") {
-			timing = true;
-			continue;
-		}
-		if (raw === "--strict") {
-			strict = true;
-			continue;
-		}
-		if (raw === "--quiet" || raw === "-q") {
-			quiet = true;
-			continue;
-		}
-		if (raw === "--check") {
-			check = true;
-			continue;
-		}
-		const eqIdx = raw.indexOf("=");
-		const flag = eqIdx > 0 && raw.startsWith("--") ? raw.slice(0, eqIdx) : raw;
-		const inlineVal = eqIdx > 0 && argValueStartsWith(raw) ? raw.slice(eqIdx + 1) : void 0;
-		if (flag === "--root") {
-			const val = inlineVal !== void 0 ? inlineVal : args[++i];
-			if (!val || val.startsWith("-")) throw new Error("Missing or invalid directory path for --root.");
-			root = val;
-			continue;
-		}
-		if (flag === "--out") {
-			const val = inlineVal !== void 0 ? inlineVal : args[++i];
-			if (!val || val.startsWith("-")) throw new Error("Missing or invalid output path for --out.");
-			out = val;
-			continue;
-		}
-		if (flag === "--manifest") {
-			const val = inlineVal !== void 0 ? inlineVal : args[++i];
-			if (!val || val.startsWith("-")) throw new Error("Missing or invalid file path for --manifest.");
-			manifest = val;
-			continue;
-		}
-		if (raw.startsWith("-")) throw new Error(`Unknown flag '${raw}' for 'gerry cook bundle'.`);
-		positionals.push(raw);
-	}
-	return {
-		root,
-		out,
-		manifest,
-		check,
-		strict,
-		timing,
-		json,
-		quiet,
-		help,
-		positionals
-	};
-}
-function argValueStartsWith(raw) {
-	return raw.startsWith("--");
-}
-/**
-* Programmatic silent wrapper for `gerry cook <subcommand>` that NEVER touches `stdio: 'inherit'`
-* and NEVER prints directly to stdout/stderr, returning a canonical `CliJsonEnvelope`.
-*/
-async function runCookProgrammatic(argv, options = {}) {
-	const startedAt = performance.now();
-	const [sub, ...rest] = Array.isArray(argv) ? argv : [];
-	const cwd = options.cwd ?? process.cwd();
-	const wantsTiming = rest.includes("--timing") || Boolean(options.timing);
-	if (!sub || !COOK_SUBCOMMANDS.has(sub)) return buildCliJsonEnvelope({
-		command: "cook",
-		ok: false,
-		summary: null,
-		diagnostics: [{
-			code: "GE_COOK_SUBCOMMAND",
-			severity: "error",
-			path: "/",
-			message: `Unknown 'gerry cook' target '${sub ?? ""}'. Expected collision|vat|mesh|ktx2|gltf|self-test|scene|bundle.`
-		}],
-		timing: wantsTiming,
-		durationMs: performance.now() - startedAt,
-		baseDir: cwd
-	});
-	if (sub === "scene") {
-		let parsed;
-		try {
-			parsed = parseCookSceneArgs(rest);
-			if (parsed.positionals.length !== 1) throw new Error(`'gerry cook scene' expects exactly 1 <scene.gscene.json> path, got ${parsed.positionals.length}.`);
-			const summary = cookScene(parsed.positionals[0], {
-				cwd,
-				root: parsed.root ?? options.root,
-				bundle: parsed.bundleOut ?? parsed.bundle,
-				strict: parsed.strict || options.strict,
-				manifest: parsed.manifest ?? options.manifest
-			});
-			const diagnostics = summary.diagnostics ?? [];
-			const { diagnostics: _omitDiags, warnings: _omitWarnings, ...cleanSummary } = summary;
-			return buildCliJsonEnvelope({
-				command: "cook scene",
-				ok: true,
-				summary: cleanSummary,
-				diagnostics,
-				timing: Boolean(parsed.timing || options.timing),
-				durationMs: performance.now() - startedAt,
-				baseDir: summary.rootDir ?? cwd
-			});
-		} catch (err) {
-			return buildCliJsonEnvelope({
-				command: "cook scene",
-				ok: false,
-				summary: null,
-				diagnostics: err?.validation?.diagnostics ?? [{
-					code: "GE_COOK_SCENE_ERROR",
-					severity: "error",
-					path: "/",
-					message: err instanceof Error ? err.message : String(err)
-				}],
-				timing: Boolean(parsed?.timing || wantsTiming),
-				durationMs: performance.now() - startedAt,
-				baseDir: parsed?.root ? resolve(cwd, parsed.root) : cwd
-			});
-		}
-	}
-	if (sub === "bundle") {
-		let parsed;
-		try {
-			parsed = parseCookBundleArgs(rest);
-			if (parsed.positionals.length !== 1 && !(parsed.positionals.length === 2 && !parsed.out)) throw new Error(`'gerry cook bundle' expects <scene.gscene.json> [--out <out.gscnb>], got ${parsed.positionals.length} positional args.`);
-			const inScene = parsed.positionals[0];
-			const outPath = parsed.out ?? parsed.positionals[1];
-			const absScene = resolve(cwd, inScene);
-			const rootDir = parsed.root ? resolve(cwd, parsed.root) : dirname(absScene);
-			let validationSummary = null;
-			if (existsSync(absScene) && statSync(absScene).isFile()) try {
-				const rawObj = JSON.parse(readFileSync(absScene, "utf8"));
-				if (isPathWithinRoot$1(absScene, rootDir)) validationSummary = validateSceneManifest(rawObj, {
-					rootDir,
-					sceneDir: dirname(absScene),
-					strict: parsed.strict || options.strict,
-					manifest: parsed.manifest ?? options.manifest
-				});
-			} catch {}
-			const summary = cookBundle(inScene, outPath, {
-				cwd,
-				root: parsed.root ?? options.root,
-				check: parsed.check,
-				strict: parsed.strict || options.strict,
-				manifest: parsed.manifest ?? options.manifest
-			});
-			return buildCliJsonEnvelope({
-				command: "cook bundle",
-				ok: true,
-				summary,
-				diagnostics: validationSummary?.diagnostics ?? [],
-				timing: Boolean(parsed.timing || options.timing),
-				durationMs: performance.now() - startedAt,
-				baseDir: summary.rootDir ?? cwd
-			});
-		} catch (err) {
-			return buildCliJsonEnvelope({
-				command: "cook bundle",
-				ok: false,
-				summary: null,
-				diagnostics: err?.validation?.diagnostics ?? [{
-					code: "GE_COOK_BUNDLE_ERROR",
-					severity: "error",
-					path: "/",
-					message: err instanceof Error ? err.message : String(err)
-				}],
-				timing: Boolean(parsed?.timing || wantsTiming),
-				durationMs: performance.now() - startedAt,
-				baseDir: parsed?.root ? resolve(cwd, parsed.root) : cwd
-			});
-		}
-	}
-	let built;
-	try {
-		built = buildCookerArgs(sub, rest);
-	} catch (err) {
-		return buildCliJsonEnvelope({
-			command: `cook ${sub}`,
-			ok: false,
-			summary: null,
-			diagnostics: [{
-				code: "GE_COOK_ARGS",
-				severity: "error",
-				path: "/",
-				message: err instanceof Error ? err.message : String(err)
-			}],
-			timing: wantsTiming,
-			durationMs: performance.now() - startedAt,
-			baseDir: cwd
-		});
-	}
-	const cookerPath = resolveAssetCookerPath(options);
-	const bundledMaterialsPath = resolve(dirname(cookerPath), "collision-materials.json");
-	const effectiveCookerArgs = [...built.cookerArgs];
-	if (sub === "collision" && !built.help && !effectiveCookerArgs.includes("--materials") && !effectiveCookerArgs.includes("--root") && existsSync(bundledMaterialsPath)) effectiveCookerArgs.push("--materials", bundledMaterialsPath);
-	if (!built.help && !effectiveCookerArgs.includes("--json")) effectiveCookerArgs.push("--json");
-	if (!built.help && (built.timing || options.timing) && !effectiveCookerArgs.includes("--timing")) effectiveCookerArgs.push("--timing");
-	const proc = (options.spawnSync ?? spawnSync)(process.execPath, [cookerPath, ...effectiveCookerArgs], {
-		cwd,
-		encoding: "utf8",
-		stdio: "pipe"
-	});
-	if (proc?.error) return buildCliJsonEnvelope({
-		command: `cook ${sub}`,
-		ok: false,
-		summary: null,
-		diagnostics: [{
-			code: "GE_COOK_SPAWN_ERROR",
-			severity: "error",
-			path: "/",
-			message: `Failed to invoke asset-cooker '${cookerPath}': ${proc.error.message}`
-		}],
-		timing: Boolean(built.timing || options.timing),
-		durationMs: performance.now() - startedAt,
-		baseDir: cwd
-	});
-	const stdoutText = typeof proc?.stdout === "string" ? proc.stdout.trim() : "";
-	if (stdoutText.length > 0) try {
-		const parsedEnvelope = JSON.parse(stdoutText);
-		if (parsedEnvelope && typeof parsedEnvelope === "object" && "schemaVersion" in parsedEnvelope) return parsedEnvelope;
-	} catch {}
-	const stderrText = typeof proc?.stderr === "string" ? proc.stderr.trim() : "";
-	return buildCliJsonEnvelope({
-		command: `cook ${sub}`,
-		ok: proc?.status === 0,
-		summary: null,
-		diagnostics: proc?.status === 0 ? [] : [{
-			code: "GE_COOK_ERROR",
-			severity: "error",
-			path: "/",
-			message: stderrText || stdoutText || `Asset cooker failed with status ${String(proc?.status ?? 1)}.`
-		}],
-		timing: Boolean(built.timing || options.timing),
-		durationMs: performance.now() - startedAt,
-		baseDir: cwd
-	});
-}
-var CONTROL_CHAR_RE$5, COOK_SUBCOMMANDS, defaultBundleCookerPath, defaultBundleCookerModule, COOKER_ALLOWED_FLAGS;
-var init_cook = __esmMin((async () => {
-	init_constants();
-	init_fs_utils();
-	init_json_envelope();
-	init_scene_validator();
-	dirname(fileURLToPath(import.meta.url));
-	CONTROL_CHAR_RE$5 = /[\x00-\x1f\x7f]/;
-	COOK_SUBCOMMANDS = /* @__PURE__ */ new Set([
-		"collision",
-		"vat",
-		"mesh",
-		"scene",
-		"bundle",
-		"ktx2",
-		"gltf",
-		"self-test"
-	]);
-	defaultBundleCookerPath = getCliResourceCandidates("cooker", "bundle/cook-bundle.mjs").find((candidate) => existsSync(candidate));
-	defaultBundleCookerModule = defaultBundleCookerPath ? await import(pathToFileURL(defaultBundleCookerPath).href) : null;
-	COOKER_ALLOWED_FLAGS = {
-		collision: {
-			value: /* @__PURE__ */ new Set([
-				"--dim",
-				"--profile",
-				"--ppm",
-				"--ldtk-map",
-				"--materials",
-				"--collision-layer",
-				"--root"
-			]),
-			bool: /* @__PURE__ */ new Set(["--check"])
-		},
-		vat: {
-			value: /* @__PURE__ */ new Set([
-				"--clips",
-				"--fps",
-				"--max-verts",
-				"--budget",
-				"--normals",
-				"--precision",
-				"--supercompression",
-				"--root-motion",
-				"--event",
-				"--lod-mesh",
-				"--emit-rust",
-				"--root"
-			]),
-			bool: /* @__PURE__ */ new Set([
-				"--force-loop",
-				"--json-only",
-				"--check"
-			])
-		},
-		mesh: {
-			value: /* @__PURE__ */ new Set(["--lods", "--root"]),
-			bool: /* @__PURE__ */ new Set(["--check", "--specular-aa"])
-		},
-		ktx2: {
-			value: /* @__PURE__ */ new Set([
-				"--mode",
-				"--colorspace",
-				"--root"
-			]),
-			bool: /* @__PURE__ */ new Set(["--normal-map"])
-		},
-		gltf: {
-			value: /* @__PURE__ */ new Set(["--root"]),
-			bool: /* @__PURE__ */ new Set()
-		},
-		"self-test": {
-			value: /* @__PURE__ */ new Set(),
-			bool: /* @__PURE__ */ new Set()
-		}
-	};
-}));
-// packages/cli/src/docs-lookup.mjs
-function isHoldoutPath(relPosix) {
-	return HOLDOUT_PATH_RE.test(String(relPosix).replace(/\\/g, "/"));
-}
-function resolveLibraryCliBridge(env = process.env) {
-	const explicitCli = env?.GERRY_TECH_LIBRARY_CLI;
-	if (typeof explicitCli === "string" && explicitCli.trim().length > 0) {
-		const absCli = resolve(explicitCli.trim());
-		if (existsSync(absCli) && statSync(absCli).isFile()) return {
-			kind: "cli",
-			cliPath: absCli
-		};
-	}
-	const libDir = env?.AGENT_LIBRARY_DIR;
-	if (typeof libDir === "string" && libDir.trim().length > 0) {
-		const absDir = resolve(libDir.trim());
-		const scriptPath = resolve(absDir, "scripts/library_cli.py");
-		if (existsSync(scriptPath) && statSync(scriptPath).isFile()) return {
-			kind: "python",
-			pythonBin: [
-				resolve(absDir, ".venv/Scripts/python.exe"),
-				resolve(absDir, ".venv/bin/python"),
-				"python3",
-				"python"
-			].find((p) => !p.includes("/") && !p.includes("\\") ? true : existsSync(p)) ?? "python",
-			scriptPath
-		};
-	}
-	return null;
-}
-/**
-* Env-var gated optional bridge to an external local technical library CLI
-* (`GERRY_TECH_LIBRARY_CLI` or `AGENT_LIBRARY_DIR`). Never uses hardcoded local paths.
-*/
-function queryDeepTheoryBridge(query, options = {}) {
-	const bridge = resolveLibraryCliBridge(options.env ?? process.env);
-	if (!bridge) return {
-		available: false,
-		reason: "No local tech library configured"
-	};
-	const limit = Number.isInteger(options.limit) && options.limit > 0 ? options.limit : 5;
-	const proc = (options.spawnSync ?? spawnSync)(bridge.kind === "cli" ? bridge.cliPath : bridge.pythonBin, bridge.kind === "cli" ? [
-		"search",
-		String(query),
-		"--limit",
-		String(limit),
-		"--json"
-	] : [
-		bridge.scriptPath,
-		"search",
-		String(query),
-		"--limit",
-		String(limit),
-		"--json"
-	], {
-		encoding: "utf8",
-		shell: false,
-		stdio: "pipe",
-		timeout: options.timeoutMs ?? 1e4
-	});
-	if (proc?.error || proc?.status !== 0) return {
-		available: false,
-		reason: proc?.error?.message ?? `Library CLI exited with status ${String(proc?.status ?? 1)}`
-	};
-	try {
-		return {
-			available: true,
-			results: JSON.parse(String(proc.stdout ?? "{}"))
-		};
-	} catch {
-		return {
-			available: false,
-			reason: "Local tech library returned invalid JSON."
-		};
-	}
-}
-function unescapeJsonPointerSegment(seg) {
-	return seg.replace(/~1/g, "/").replace(/~0/g, "~");
-}
-function collectLocalSchemaRefs(node, rootSchema, acc = {}, depth = 0) {
-	if (!node || typeof node !== "object" || depth > 4) return acc;
-	if (Array.isArray(node)) {
-		for (const item of node) collectLocalSchemaRefs(item, rootSchema, acc, depth + 1);
-		return acc;
-	}
-	if (typeof node.$ref === "string" && node.$ref.startsWith("#/$defs/")) {
-		const defName = unescapeJsonPointerSegment(node.$ref.slice(8).split("/")[0] ?? "");
-		if (defName && !Object.prototype.hasOwnProperty.call(acc, defName) && rootSchema?.$defs?.[defName]) {
-			acc[defName] = rootSchema.$defs[defName];
-			collectLocalSchemaRefs(rootSchema.$defs[defName], rootSchema, acc, depth + 1);
-		}
-	}
-	for (const [k, v] of Object.entries(node)) if (k !== "$ref" && v && typeof v === "object") collectLocalSchemaRefs(v, rootSchema, acc, depth + 1);
-	return acc;
-}
-/**
-* Slices a JSON Pointer from a Gerry JSON Schema (e.g. `gerry-scene.v1.schema.json#/$defs/SceneEntitySpec`).
-*/
-function querySchemaPointer(pointerOrRef, options = {}) {
-	if (typeof pointerOrRef !== "string" || pointerOrRef.trim().length === 0) throw new Error("Missing schema pointer or reference.");
-	const cwd = resolve(options.cwd ?? process.cwd());
-	const rootDir = resolveCanonicalPath$2(options.root ? resolve(cwd, options.root) : findProjectRoot(cwd));
-	let schemaName = options.schema ?? "gerry-scene.v1.schema.json";
-	let pointer = pointerOrRef.trim();
-	const hashIdx = pointer.indexOf("#");
-	if (hashIdx >= 0) {
-		const filePart = pointer.slice(0, hashIdx).trim();
-		pointer = pointer.slice(hashIdx + 1).trim();
-		if (filePart.length > 0) schemaName = filePart;
-	} else if (pointer.endsWith(".json") && !pointer.startsWith("/")) {
-		schemaName = pointer;
-		pointer = "";
-	}
-	if (schemaName.includes("..") || schemaName.includes("/") || schemaName.includes("\\")) throw new Error(`Invalid schema filename '${schemaName}': expected bundled schema name.`);
-	if (!schemaName.endsWith(".json")) schemaName = schemaName.endsWith(".v1") ? `${schemaName}.schema.json` : `${schemaName}.v1.schema.json`;
-	const schemaObj = loadSchema(schemaName, {
-		rootDir,
-		cwd: options.cwd,
-		env: options.env
-	});
-	const normalizedPointer = pointer === "" || pointer === "/" ? "" : pointer.startsWith("/") ? pointer : `/${pointer}`;
-	const segments = normalizedPointer ? normalizedPointer.slice(1).split("/").map(unescapeJsonPointerSegment) : [];
-	let current = schemaObj;
-	for (const seg of segments) if (current && typeof current === "object" && Object.prototype.hasOwnProperty.call(current, seg)) current = current[seg];
-	else {
-		const availableKeys = current && typeof current === "object" ? Object.keys(current).sort().slice(0, 40) : [];
-		return {
-			ok: false,
-			found: false,
-			schema: schemaName,
-			pointer: normalizedPointer || "/",
-			value: null,
-			availableKeys,
-			error: `JSON Pointer '${normalizedPointer || "/"}' not found in '${schemaName}'.`
-		};
-	}
-	const referencedDefs = options.resolveRefs === false ? {} : collectLocalSchemaRefs(current, schemaObj);
-	return {
-		ok: true,
-		found: true,
-		schema: schemaName,
-		pointer: normalizedPointer || "/",
-		value: current,
-		...Object.keys(referencedDefs).length > 0 ? { $defs: referencedDefs } : {}
-	};
-}
-function parseErrorsMarkdownFallback(mdText) {
-	const nodes = [];
-	for (const rawLine of mdText.split(/\r?\n/)) {
-		const line = rawLine.trim();
-		if (!line.startsWith("| `GE_")) continue;
-		const cols = line.split("|").slice(1, -1).map((c) => c.trim().replace(/^`|`$/g, ""));
-		if (cols.length < 5) continue;
-		const [code, severity, phaseOrSource, trigger, fix] = cols;
-		const domain = code.startsWith("GE_E") ? "gameplay" : code.startsWith("GE_SCENE_") || code.startsWith("GE_SCHEMA_") ? "scene" : code.startsWith("GE_INSPECT_") ? "inspect" : code.startsWith("GE_SIM_") ? "sim" : code.startsWith("GE_COOK_") ? "cook" : code.startsWith("GE_WASM_") ? "wasm" : "cli";
-		nodes.push({
-			schema: "gerry.error-node/1",
-			code,
-			domain,
-			severity: severity || "error",
-			phase: phaseOrSource || domain,
-			source: phaseOrSource || "docs/agent/errors.md",
-			invariantViolated: trigger || "",
-			canonicalCause: trigger || "",
-			minimalRepro: "",
-			fixRecipe: fix || "",
-			verifyCmd: "gerry doctor --json",
-			relatedCodes: [],
-			schemaPointers: []
-		});
-	}
-	return {
-		schemaVersion: 1,
-		schema: "gerry.error-graph/1",
-		source: "errors-md-fallback",
-		nodes: nodes.sort((a, b) => a.code < b.code ? -1 : a.code > b.code ? 1 : 0)
-	};
-}
-function loadErrorGraph(rootDir, options = {}) {
-	const candidates = getCliResourceCandidates("schemas", "gerry-error-graph.v1.json", {
-		rootDir,
-		cwd: options.cwd,
-		env: options.env
-	});
-	for (const p of candidates) if (existsSync(p) && statSync(p).isFile()) {
-		const parsed = JSON.parse(readFileSync(p, "utf8"));
-		if (parsed && Array.isArray(parsed.nodes)) return {
-			source: "error-graph",
-			nodes: parsed.nodes
-		};
-	}
-	const mdCandidates = getCliResourceCandidates("docs-agent", "errors.md", {
-		rootDir,
-		cwd: options.cwd,
-		env: options.env
-	});
-	for (const p of mdCandidates) if (existsSync(p) && statSync(p).isFile()) return {
-		source: "errors-md-fallback",
-		nodes: parseErrorsMarkdownFallback(readFileSync(p, "utf8")).nodes
-	};
-	return {
-		source: "empty",
-		nodes: []
-	};
-}
-function inferNodePhaseRank(node) {
-	const phaseLower = String(node.phase ?? "").toLowerCase();
-	const domainLower = String(node.domain ?? "").toLowerCase();
-	const code = String(node.code ?? "");
-	if (code.startsWith("GE_REF_") || code === "GE_ROOT_TRAVERSAL" || code === "GE_MISSING_FILE") return 0;
-	if (code.startsWith("GE_SCHEMA_")) return 0;
-	if (code.startsWith("GE_SCENE_")) return 1;
-	if (code === "GE_E001" || code === "GE_E002" || code === "GE_E003" || code === "GE_E004" || code === "GE_E012") return 1;
-	if (code.startsWith("GE_WASM_")) return 2;
-	if (code.startsWith("GE_INSPECT_")) return 3;
-	if (code === "GE_E006" || code === "GE_E007" || code === "GE_E008" || code === "GE_E009" || code === "GE_E011") return 3;
-	if (code.startsWith("GE_SIM_SPATIAL_")) return 4;
-	if (code === "GE_SIM_NONDETERMINISTIC" || code === "GE_SIM_CHECKPOINT_MISMATCH") return 4;
-	if (GENERIC_WRAPPER_CODES.has(code)) return 8;
-	for (const [key, rank] of PHASE_PRECEDENCE.entries()) if (phaseLower.includes(key) || domainLower.includes(key)) return rank;
-	return 5;
-}
-/**
-* Diagnoses a Gerry Engine error code, log snippet, or diagnostic array using
-* `gerry-error-graph.v1.json` (with graceful fallback to `docs/agent/errors.md`)
-* and causal root-cause sorting.
-*/
-function diagnoseError(input, options = {}) {
-	const cwd = resolve(options.cwd ?? process.cwd());
-	const { source, nodes } = loadErrorGraph(resolveCanonicalPath$2(options.root ? resolve(cwd, options.root) : findProjectRoot(cwd)), options);
-	let queryText = "";
-	const explicitCodes = /* @__PURE__ */ new Set();
-	if (typeof input === "string") queryText = input;
-	else if (Array.isArray(input)) {
-		queryText = input.map((item) => typeof item === "string" ? item : `${item?.code ?? ""} ${item?.message ?? ""}`).join("\n");
-		for (const item of input) if (item && typeof item === "object" && typeof item.code === "string") explicitCodes.add(item.code.trim().toUpperCase());
-	} else if (input && typeof input === "object") {
-		if (typeof input.code === "string") explicitCodes.add(input.code.trim().toUpperCase());
-		if (Array.isArray(input.diagnostics)) {
-			for (const d of input.diagnostics) if (d && typeof d.code === "string") explicitCodes.add(d.code.trim().toUpperCase());
-		}
-		queryText = [
-			input.code ?? "",
-			input.message ?? "",
-			input.stderr ?? "",
-			input.logs ?? "",
-			Array.isArray(input.diagnostics) ? input.diagnostics.map((d) => `${d?.code ?? ""} ${d?.message ?? ""}`).join("\n") : ""
-		].filter(Boolean).join("\n");
-	}
-	for (const m of queryText.matchAll(/\b(GE_[A-Z0-9_]+)\b/g)) explicitCodes.add(m[1]);
-	const tokens = queryText.toLowerCase().split(/[^a-z0-9_]+/).filter((t) => t.length >= 3);
-	const matched = [];
-	const matchedByCode = /* @__PURE__ */ new Map();
-	for (const node of nodes) {
-		let score = 0;
-		const isExactCode = explicitCodes.has(node.code);
-		if (isExactCode) score += 1e3;
-		else if (tokens.length > 0) {
-			const haystack = [
-				node.code,
-				node.domain,
-				node.phase,
-				node.canonicalCause,
-				node.invariantViolated,
-				node.fixRecipe
-			].join(" ").toLowerCase();
-			for (const tok of tokens) if (haystack.includes(tok)) score += tok === node.code.toLowerCase() ? 500 : 20;
-		}
-		if (score > 0) {
-			const entry = {
-				...node,
-				_matchScore: score,
-				_exactCode: isExactCode
-			};
-			matched.push(entry);
-			matchedByCode.set(node.code, entry);
-		}
-	}
-	for (const m of matched) if (Array.isArray(m.relatedCodes)) for (const relCode of m.relatedCodes) {
-		const target = matchedByCode.get(relCode);
-		if (target && GENERIC_WRAPPER_CODES.has(m.code) && !GENERIC_WRAPPER_CODES.has(target.code)) target._causalBoost = (target._causalBoost ?? 0) + 1;
-	}
-	matched.sort((a, b) => {
-		const aWrap = GENERIC_WRAPPER_CODES.has(a.code) ? 1 : 0;
-		const bWrap = GENERIC_WRAPPER_CODES.has(b.code) ? 1 : 0;
-		if (aWrap !== bWrap) return aWrap - bWrap;
-		const aPhase = inferNodePhaseRank(a);
-		const bPhase = inferNodePhaseRank(b);
-		if (aPhase !== bPhase) return aPhase - bPhase;
-		const boostDiff = (b._causalBoost ?? 0) - (a._causalBoost ?? 0);
-		if (boostDiff !== 0) return boostDiff;
-		if (a._exactCode !== b._exactCode) return a._exactCode ? -1 : 1;
-		const sevDiff = (SEVERITY_RANK[a.severity] ?? 2) - (SEVERITY_RANK[b.severity] ?? 2);
-		if (sevDiff !== 0) return sevDiff;
-		if (b._matchScore !== a._matchScore) return b._matchScore - a._matchScore;
-		return a.code < b.code ? -1 : a.code > b.code ? 1 : 0;
-	});
-	const limit = Number.isInteger(options.limit) && options.limit > 0 ? options.limit : 15;
-	const cleanedMatches = matched.slice(0, limit).map(({ _matchScore, _exactCode, _causalBoost, ...rest }) => ({
-		...rest,
-		causalRank: inferNodePhaseRank(rest),
-		isWrapper: GENERIC_WRAPPER_CODES.has(rest.code)
-	}));
-	const deepTheory = options.deepTheory ? queryDeepTheoryBridge(queryText || [...explicitCodes].join(" "), options) : void 0;
-	return {
-		ok: true,
-		source,
-		query: queryText.trim(),
-		matchedCodes: [...explicitCodes].sort(),
-		rootCause: cleanedMatches[0] ?? null,
-		matches: cleanedMatches,
-		...deepTheory !== void 0 ? { deepTheory } : {}
-	};
-}
-function splitMarkdownSections(mdText) {
-	const lines = mdText.split(/\r?\n/);
-	const sections = [];
-	let currentHeading = "Overview";
-	let startLine = 1;
-	let buf = [];
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
-		if (/^#{1,3}\s+/.test(line)) {
-			if (buf.length > 0) sections.push({
-				heading: currentHeading,
-				lineStart: startLine,
-				lineEnd: i,
-				text: buf.join("\n").trim()
-			});
-			currentHeading = line.replace(/^#{1,3}\s+/, "").trim();
-			startLine = i + 1;
-			buf = [line];
-		} else buf.push(line);
-	}
-	if (buf.length > 0) sections.push({
-		heading: currentHeading,
-		lineStart: startLine,
-		lineEnd: lines.length,
-		text: buf.join("\n").trim()
-	});
-	return sections;
-}
-function extractTsExportSymbols(text) {
-	const hits = [];
-	const lines = text.split(/\r?\n/);
-	const declRe = /^export\s+(?:async\s+)?(?:function|class|interface|type|const|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/;
-	for (let i = 0; i < lines.length; i++) {
-		const m = declRe.exec(lines[i]);
-		if (!m) continue;
-		const symbol = m[1];
-		const start = Math.max(0, i - 2);
-		const end = Math.min(lines.length, i + 4);
-		hits.push({
-			symbol,
-			lineStart: i + 1,
-			lineEnd: end,
-			excerpt: lines.slice(start, end).join("\n").trim()
-		});
-	}
-	return hits;
-}
-function scoreTextMatch(haystack, tokens, exactQuery) {
-	const lower = haystack.toLowerCase();
-	let score = 0;
-	if (exactQuery && lower.includes(exactQuery)) score += 120;
-	for (const tok of tokens) if (lower.includes(tok)) score += 20;
-	return score;
-}
-function collectSafeTsFiles(baseDir, rootDir, acc = []) {
-	if (!existsSync(baseDir) || !statSync(baseDir).isDirectory()) return acc;
-	for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
-		if (SKIP_DIR_NAMES.has(entry.name)) continue;
-		const abs = resolve(baseDir, entry.name);
-		const rel = relative(rootDir, abs).replace(/\\/g, "/");
-		if (isHoldoutPath(rel)) continue;
-		if (entry.isDirectory()) collectSafeTsFiles(abs, rootDir, acc);
-		else if (entry.isFile() && /\.(?:ts|mts|mjs)$/.test(entry.name) && !entry.name.endsWith(".test.ts")) acc.push({
-			rel,
-			abs
-		});
-	}
-	return acc;
-}
-/**
-* Targeted documentation, schema, error-graph, and AST-symbol lookup.
-* Strictly excludes `scripts/eval/holdout/` and gates `deepTheory` strictly on env vars.
-*/
-function lookupDocs(query, options = {}) {
-	if (typeof query !== "string" || query.trim().length === 0) throw new Error("Missing non-empty lookup query.");
-	if (/scripts[\\/]eval[\\/]holdout/i.test(query)) throw new Error("Refusing lookup targeting excluded holdout directory.");
-	const cwd = resolve(options.cwd ?? process.cwd());
-	const rootDir = resolveCanonicalPath$2(options.root ? resolve(cwd, options.root) : findProjectRoot(cwd));
-	const limit = Number.isInteger(options.limit) && options.limit > 0 ? options.limit : 10;
-	const exactQuery = query.trim().toLowerCase();
-	const tokens = exactQuery.split(/[^a-z0-9_]+/).filter((t) => t.length >= 2);
-	const results = [];
-	const docFiles = [
-		"llms.txt",
-		"AGENTS.md",
-		"docs/agent/api-cheatsheet.md",
-		"docs/agent/recipe-3d.md",
-		"docs/agent/recipe-2d.md",
-		"docs/agent/errors.md",
-		"docs/agent/EVAL_PROTOCOL.md",
-		"packages/cli/llms.txt",
-		"packages/gameplay/llms.txt"
-	];
-	const envCliRoot = resolveEnvCliRoot(options);
-	for (const rel of docFiles) {
-		if (isHoldoutPath(rel)) continue;
-		const candidates = [resolve(rootDir, rel)];
-		if (rel.startsWith("docs/agent/")) candidates.push(...getCliResourceCandidates("docs-agent", basename(rel), {
-			rootDir,
-			cwd: options.cwd,
-			env: options.env
-		}));
-		else if (rel === "packages/cli/llms.txt") {
-			if (envCliRoot) candidates.push(resolve(envCliRoot, "llms.txt"));
-			candidates.push(resolve(rootDir, "node_modules/@gerry-engine/cli/llms.txt"), resolve(__dirname$5, "../llms.txt"), resolve(__dirname$5, "../../cli/llms.txt"));
-		} else if (rel === "packages/gameplay/llms.txt") candidates.push(resolve(rootDir, "node_modules/@gerry-engine/gameplay/llms.txt"), resolve(__dirname$5, "../../gameplay/llms.txt"));
-		const abs = candidates.find((c) => existsSync(c) && statSync(c).isFile());
-		if (!abs) continue;
-		const content = readFileSync(abs, "utf8");
-		for (const sec of splitMarkdownSections(content)) {
-			const score = scoreTextMatch(`${sec.heading}\n${sec.text}`, tokens, exactQuery);
-			if (score > 0) results.push({
-				kind: "doc",
-				source: rel,
-				heading: sec.heading,
-				lineStart: sec.lineStart,
-				lineEnd: sec.lineEnd,
-				score: score + (sec.heading.toLowerCase().includes(exactQuery) ? 60 : 0),
-				excerpt: sec.text.slice(0, 600)
-			});
-		}
-	}
-	const { nodes } = loadErrorGraph(rootDir, options);
-	for (const node of nodes) {
-		const score = scoreTextMatch(`${node.code} ${node.domain} ${node.phase} ${node.canonicalCause} ${node.invariantViolated} ${node.fixRecipe}`, tokens, exactQuery);
-		if (score > 0) results.push({
-			kind: "error",
-			source: "packages/cli/schemas/gerry-error-graph.v1.json",
-			heading: node.code,
-			score: score + (node.code.toLowerCase() === exactQuery ? 300 : 0),
-			excerpt: `${node.code} (${node.severity}, ${node.phase}): ${node.canonicalCause} | Fix: ${node.fixRecipe}`
-		});
-	}
-	const schemasDir = getCliResourceCandidates("schemas", "", {
-		rootDir,
-		cwd: options.cwd,
-		env: options.env
-	}).find((dir) => existsSync(dir) && statSync(dir).isDirectory());
-	if (schemasDir) for (const file of readdirSync(schemasDir).filter((f) => f.endsWith(".schema.json")).sort()) {
-		const defs = JSON.parse(readFileSync(resolve(schemasDir, file), "utf8"))?.$defs ?? {};
-		for (const [defName, defBody] of Object.entries(defs)) {
-			const score = scoreTextMatch(`${defName} ${JSON.stringify(defBody)}`, tokens, exactQuery);
-			if (score > 0) results.push({
-				kind: "schema",
-				source: `packages/cli/schemas/${file}#/$defs/${defName}`,
-				heading: defName,
-				score: score + (defName.toLowerCase().includes(exactQuery) ? 80 : 0),
-				excerpt: JSON.stringify(defBody).slice(0, 500)
-			});
-		}
-	}
-	if (options.includeAst !== false) {
-		const pkgsDir = resolve(rootDir, "packages");
-		if (existsSync(pkgsDir)) {
-			const srcFiles = collectSafeTsFiles(pkgsDir, rootDir);
-			for (const { rel, abs } of srcFiles) {
-				if (isHoldoutPath(rel)) continue;
-				const text = readFileSync(abs, "utf8");
-				for (const sym of extractTsExportSymbols(text)) {
-					const score = scoreTextMatch(`${sym.symbol}\n${sym.excerpt}`, tokens, exactQuery);
-					if (score > 0) results.push({
-						kind: "symbol",
-						source: rel,
-						heading: sym.symbol,
-						lineStart: sym.lineStart,
-						lineEnd: sym.lineEnd,
-						score: score + (sym.symbol.toLowerCase() === exactQuery ? 150 : 0),
-						excerpt: sym.excerpt
-					});
-				}
-			}
-		}
-	}
-	results.sort((a, b) => {
-		if (b.score !== a.score) return b.score - a.score;
-		if (a.source !== b.source) return a.source < b.source ? -1 : 1;
-		return (a.heading ?? "").localeCompare(b.heading ?? "");
-	});
-	const sliced = results.slice(0, limit);
-	const deepTheory = options.deepTheory ? queryDeepTheoryBridge(query, options) : void 0;
-	return {
-		ok: true,
-		query,
-		rootDir,
-		totalHits: results.length,
-		hits: sliced,
-		...deepTheory !== void 0 ? { deepTheory } : {}
-	};
-}
-var __dirname$5, HOLDOUT_PATH_RE, SKIP_DIR_NAMES, PHASE_PRECEDENCE, GENERIC_WRAPPER_CODES, SEVERITY_RANK;
-var init_docs_lookup = __esmMin((() => {
-	init_fs_utils();
-	init_scene_validator();
-	__dirname$5 = dirname(fileURLToPath(import.meta.url));
-	HOLDOUT_PATH_RE = /(?:^|\/)scripts\/eval\/holdout(?:\/|$)/i;
-	SKIP_DIR_NAMES = /* @__PURE__ */ new Set([
-		".git",
-		".pnpm-store",
-		".venv",
-		"node_modules",
-		"dist",
-		"target",
-		"build",
-		"coverage",
-		"playwright-report",
-		"test-results",
-		"holdout"
-	]);
-	PHASE_PRECEDENCE = /* @__PURE__ */ new Map([
-		["ref", 0],
-		["schema", 0],
-		["boot", 1],
-		["setup", 1],
-		["scene", 1],
-		["lock", 2],
-		["wasm", 2],
-		["cook", 2],
-		["inspect", 3],
-		["init", 3],
-		["world", 4],
-		["commands", 4],
-		["audio", 4],
-		["ai", 4],
-		["sim", 5],
-		["runtime", 5],
-		["doctor", 6],
-		["preflight", 6],
-		["cli", 7]
-	]);
-	GENERIC_WRAPPER_CODES = /* @__PURE__ */ new Set([
-		"GE_CLI_ERROR",
-		"GE_CLI_ARGS",
-		"GE_SIM_ERROR",
-		"GE_COOK_SCENE_ERROR",
-		"GE_COOK_BUNDLE_ERROR",
-		"GE_COOK_ERROR",
-		"GE_INSPECT_ERROR",
-		"GE_E010"
-	]);
-	SEVERITY_RANK = {
-		error: 0,
-		warn: 1,
-		info: 2
-	};
-}));
 // packages/cli/src/lock.mjs
 function resolveEmbeddedManifestPath(options = {}) {
 	const candidates = getCliResourceCandidates("release-manifest", "", options);
 	for (const candidate of candidates) if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
-	return resolve(__dirname$4, "..", "release-manifest.json");
+	return resolve(__dirname$6, "..", "release-manifest.json");
 }
-function parseAbiVersionWord(value) {
+function parseAbiVersionWord(value, fallback = EXPECTED_ABI_VERSION) {
 	if (typeof value === "number" && Number.isInteger(value) && value >= 0) return value >>> 0;
 	if (typeof value === "string") {
 		const trimmed = value.trim();
 		if (/^0x[0-9a-fA-F]+$/.test(trimmed)) return Number.parseInt(trimmed, 16) >>> 0;
 		if (/^[0-9]+$/.test(trimmed)) return Number.parseInt(trimmed, 10) >>> 0;
 	}
-	return EXPECTED_ABI_VERSION;
+	return fallback >>> 0;
 }
-function validateLockFile(lock, lockPath = "gerry.lock.json") {
+function assertNoProtoPollutionKeys(value, label) {
+	const seen = /* @__PURE__ */ new Set();
+	const stack = [value];
+	while (stack.length > 0) {
+		const cur = stack.pop();
+		if (!cur || typeof cur !== "object" || seen.has(cur)) continue;
+		seen.add(cur);
+		if (Array.isArray(cur)) {
+			for (const item of cur) stack.push(item);
+			continue;
+		}
+		const proto = Object.getPrototypeOf(cur);
+		if (proto !== Object.prototype && proto !== null) throw new Error(`Invalid lockfile/config '${label}': non-plain prototype.`);
+		for (const key of Object.getOwnPropertyNames(cur)) {
+			if (key === "__proto__" || key === "constructor" || key === "prototype") throw new Error(`Invalid lockfile/config '${label}': forbidden property '${key}'.`);
+			stack.push(cur[key]);
+		}
+	}
+}
+function normalizeTrustAllowlist(options = {}) {
+	const configWasm = options.config?.wasm && typeof options.config.wasm === "object" ? options.config.wasm : null;
+	const allowCustomRepo = Boolean(options.allowCustomRepo || configWasm?.allowCustomRepo);
+	const allowedRepos = /* @__PURE__ */ new Set([DEFAULT_REPO]);
+	const allowedSignerWorkflows = /* @__PURE__ */ new Set([DEFAULT_SIGNER_WORKFLOW]);
+	let hasExplicitCustomWorkflowAllowlist = false;
+	const addRepoList = (list) => {
+		if (!Array.isArray(list)) return;
+		for (const item of list) if (typeof item === "string" && REPO_SLUG_RE.test(item.trim())) allowedRepos.add(item.trim());
+		else if (item && typeof item === "object") {
+			if (typeof item.repo === "string" && REPO_SLUG_RE.test(item.repo.trim())) allowedRepos.add(item.repo.trim());
+			if (typeof item.signerWorkflow === "string" && item.signerWorkflow.trim().length > 0) {
+				allowedSignerWorkflows.add(item.signerWorkflow.trim());
+				hasExplicitCustomWorkflowAllowlist = true;
+			}
+		}
+	};
+	const addWorkflowList = (list) => {
+		if (!Array.isArray(list)) return;
+		for (const item of list) if (typeof item === "string" && item.trim().length > 0) {
+			allowedSignerWorkflows.add(item.trim());
+			hasExplicitCustomWorkflowAllowlist = true;
+		}
+	};
+	addRepoList(options.allowedRepos);
+	addRepoList(configWasm?.allowedRepos);
+	addRepoList(configWasm?.trustedRepos);
+	addWorkflowList(options.allowedSignerWorkflows);
+	addWorkflowList(configWasm?.allowedSignerWorkflows);
+	addWorkflowList(configWasm?.trustedSignerWorkflows);
+	if (typeof configWasm?.signerWorkflow === "string" && configWasm.signerWorkflow.trim().length > 0) {
+		allowedSignerWorkflows.add(configWasm.signerWorkflow.trim());
+		hasExplicitCustomWorkflowAllowlist = true;
+	}
+	return {
+		allowCustomRepo,
+		allowedRepos,
+		allowedSignerWorkflows,
+		hasExplicitCustomWorkflowAllowlist
+	};
+}
+function validateLockFile(lock, lockPath = "gerry.lock.json", options = {}) {
 	if (!lock || typeof lock !== "object") throw new Error(`Invalid lockfile '${lockPath}': expected JSON object.`);
+	assertNoProtoPollutionKeys(lock, lockPath);
 	if (lock.schemaVersion !== 1) throw new Error(`Unsupported gerry.lock.json schemaVersion '${String(lock.schemaVersion)}' in '${lockPath}'. Expected 1.`);
 	if (typeof lock.engine !== "string" || lock.engine.length === 0) throw new Error(`Invalid lockfile '${lockPath}': missing 'engine' version.`);
-	if (typeof lock.tag !== "string" || lock.tag.length === 0) throw new Error(`Invalid lockfile '${lockPath}': missing 'tag'.`);
-	if (typeof lock.repo !== "string" || !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(lock.repo)) throw new Error(`Invalid lockfile '${lockPath}': invalid 'repo' slug '${String(lock.repo)}'.`);
-	if (typeof lock.signerWorkflow !== "string" || !lock.signerWorkflow.startsWith(`${lock.repo}/`)) throw new Error(`Invalid lockfile '${lockPath}': invalid 'signerWorkflow' '${String(lock.signerWorkflow)}'.`);
+	if (typeof lock.tag !== "string" || !LOCK_TAG_RE.test(lock.tag) || lock.tag.includes("..")) throw new Error(`Invalid lockfile '${lockPath}': invalid 'tag' '${String(lock.tag)}'. Expected strict semver tag matching ${LOCK_TAG_RE.source}.`);
+	if (typeof lock.repo !== "string" || !REPO_SLUG_RE.test(lock.repo) || lock.repo.includes("..")) throw new Error(`Invalid lockfile '${lockPath}': invalid 'repo' slug '${String(lock.repo)}'.`);
+	if (typeof lock.signerWorkflow !== "string" || !lock.signerWorkflow.startsWith(`${lock.repo}/`) || lock.signerWorkflow.startsWith("-") || lock.signerWorkflow.includes("..") || /\s/.test(lock.signerWorkflow)) throw new Error(`Invalid lockfile '${lockPath}': invalid 'signerWorkflow' '${String(lock.signerWorkflow)}'.`);
+	const trust = normalizeTrustAllowlist(options);
+	if (!trust.allowCustomRepo && !trust.allowedRepos.has(lock.repo)) throw new Error(`Untrusted lockfile '${lockPath}': repo '${lock.repo}' is not allowed (pinned to '${DEFAULT_REPO}'). Pass --allow-custom-repo or add it to gerry.config.json wasm.allowedRepos.`);
+	if ((!trust.allowCustomRepo || trust.hasExplicitCustomWorkflowAllowlist) && !trust.allowedSignerWorkflows.has(lock.signerWorkflow)) throw new Error(`Untrusted lockfile '${lockPath}': signerWorkflow '${lock.signerWorkflow}' is not trusted (expected '${DEFAULT_SIGNER_WORKFLOW}' or explicit allowlist in gerry.config.json).`);
 	if (!Array.isArray(lock.files) || lock.files.length === 0) throw new Error(`Invalid lockfile '${lockPath}': 'files' must be a non-empty array.`);
 	if (lock.mode !== void 0 && lock.mode !== "2d" && lock.mode !== "3d") throw new Error(`Invalid lockfile '${lockPath}': unsupported mode '${String(lock.mode)}'. Expected '2d' or '3d'.`);
 	for (const entry of lock.files) {
@@ -31039,18 +29757,25 @@ function validateLockFile(lock, lockPath = "gerry.lock.json") {
 	}
 	return lock;
 }
-function loadLockFile(projectRoot, explicitLockPath) {
+function loadLockFile(projectRoot, explicitLockPath, options = {}) {
 	const lockPath = explicitLockPath ? resolve(projectRoot, explicitLockPath) : resolve(projectRoot, "gerry.lock.json");
 	if (!existsSync(lockPath)) throw new Error(`Missing gerry.lock.json at '${lockPath}'. Run 'npx create-gerry-game' or create gerry.lock.json first.`);
+	const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
+	const resolvedConfig = options.config !== void 0 ? options.config : loadGerryConfig(projectRoot, options.configPath).config;
 	return {
-		lock: validateLockFile(JSON.parse(readFileSync(lockPath, "utf8")), lockPath),
+		lock: validateLockFile(parsed, lockPath, {
+			...options,
+			config: resolvedConfig
+		}),
 		lockPath
 	};
 }
 function loadGerryConfig(projectRoot, explicitConfigPath) {
 	const configPath = explicitConfigPath ? resolve(projectRoot, explicitConfigPath) : resolve(projectRoot, "gerry.config.json");
+	const parsed = readJsonIfExists(configPath);
+	if (parsed !== null && typeof parsed === "object") assertNoProtoPollutionKeys(parsed, configPath);
 	return {
-		config: readJsonIfExists(configPath),
+		config: parsed,
 		configPath
 	};
 }
@@ -31066,7 +29791,7 @@ function getVerifiedStampPath(projectRoot) {
 function readVerifiedStamp(projectRoot, lock) {
 	const stamp = readJsonIfExists(getVerifiedStampPath(projectRoot));
 	if (!stamp || typeof stamp !== "object") return null;
-	if (stamp.engine !== lock.engine || stamp.tag !== lock.tag) return null;
+	if (stamp.engine !== lock.engine || stamp.tag !== lock.tag || stamp.repo !== lock.repo || stamp.signerWorkflow !== lock.signerWorkflow) return null;
 	if (!stamp.sha256s || typeof stamp.sha256s !== "object") return null;
 	for (const file of lock.files) {
 		if (file.optional && !file.sha256) continue;
@@ -31074,13 +29799,15 @@ function readVerifiedStamp(projectRoot, lock) {
 	}
 	return stamp;
 }
-var __dirname$4;
+var __dirname$6, REPO_SLUG_RE, LOCK_TAG_RE;
 var init_lock = __esmMin((() => {
 	init_constants();
 	init_fs_utils();
 	init_scene_validator();
-	__dirname$4 = dirname(fileURLToPath(import.meta.url));
+	__dirname$6 = dirname(fileURLToPath(import.meta.url));
 	resolveEmbeddedManifestPath();
+	REPO_SLUG_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+	LOCK_TAG_RE = /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
 }));
 // packages/cli/src/doctor.mjs
 function resolveExpectedAbiForRole(role, expectedSimAbi, expectedDspAbi) {
@@ -31680,6 +30407,127 @@ function checkNodeVersionCompatibility(nodeVersion = process.versions.node) {
 		reason: supported ? `Node.js ${nodeVersion} satisfies engine constraint.` : `Node.js ${nodeVersion} does not satisfy ^22.22.2 || ^24.15.0 || >=26.0.0.`
 	};
 }
+function extractAbiVersionWordFromText(sourceText, constName) {
+	const esc = constName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	const m = sourceText.match(new RegExp(`export\\s+const\\s+${esc}\\b[^=]*=\\s*(0x[0-9a-fA-F_]+|\\d[\\d_]*)`));
+	if (!m) return null;
+	const cleaned = m[1].replace(/_/g, "");
+	const parsed = Number.parseInt(cleaned, cleaned.startsWith("0x") || cleaned.startsWith("0X") ? 16 : 10);
+	return Number.isFinite(parsed) ? parsed >>> 0 : null;
+}
+function readInstalledAbiPackageVersions(projectRoot) {
+	if (!projectRoot) return {
+		found: false,
+		reason: "no projectRoot"
+	};
+	const pkgPath = resolve(projectRoot, "node_modules/@gerry-engine/abi/package.json");
+	if (!existsSync(pkgPath) || !statSync(pkgPath).isFile()) return {
+		found: false,
+		path: pkgPath
+	};
+	let pkg = null;
+	try {
+		pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+	} catch (err) {
+		return {
+			found: true,
+			path: pkgPath,
+			error: `Failed to parse @gerry-engine/abi package.json: ${err instanceof Error ? err.message : String(err)}`
+		};
+	}
+	const sourceCandidates = [
+		resolve(projectRoot, "node_modules/@gerry-engine/abi/dist/index.js"),
+		resolve(projectRoot, "node_modules/@gerry-engine/abi/dist/index.mjs"),
+		resolve(projectRoot, "node_modules/@gerry-engine/abi/src/index.ts")
+	];
+	let abiVersion = null;
+	let abiMajor = null;
+	let dspAbiVersion = null;
+	let dspAbiMajor = null;
+	let sourcePath = null;
+	for (const cand of sourceCandidates) {
+		if (!existsSync(cand) || !statSync(cand).isFile()) continue;
+		sourcePath = cand;
+		const text = readFileSync(cand, "utf8");
+		abiVersion = extractAbiVersionWordFromText(text, "GERRY_ABI_VERSION");
+		abiMajor = extractAbiVersionWordFromText(text, "GERRY_ABI_VERSION_MAJOR") ?? (abiVersion !== null ? abiVersion >>> 16 & 65535 : null);
+		dspAbiVersion = extractAbiVersionWordFromText(text, "DSP_ABI_VERSION");
+		dspAbiMajor = extractAbiVersionWordFromText(text, "DSP_ABI_VERSION_MAJOR") ?? (dspAbiVersion !== null ? dspAbiVersion >>> 16 & 65535 : null);
+		if (abiVersion !== null || abiMajor !== null || dspAbiVersion !== null) break;
+	}
+	return {
+		found: true,
+		path: pkgPath,
+		sourcePath,
+		packageVersion: typeof pkg?.version === "string" ? pkg.version : null,
+		abiVersion,
+		abiMajor,
+		dspAbiVersion,
+		dspAbiMajor
+	};
+}
+function validateCspPolicy(cspHeader, { allowUnsafeEval = false, context = "document" } = {}) {
+	const issues = [];
+	if (!cspHeader || typeof cspHeader !== "string" || cspHeader.trim().length === 0) {
+		issues.push(`Missing explicit Content-Security-Policy on ${context}.`);
+		return issues;
+	}
+	const normalized = cspHeader.toLowerCase();
+	if (normalized.includes("'unsafe-inline'")) issues.push(`Content-Security-Policy on ${context} must not contain 'unsafe-inline'.`);
+	if (!allowUnsafeEval && normalized.includes("'unsafe-eval'")) issues.push(`Content-Security-Policy on ${context} must not contain 'unsafe-eval'.`);
+	const directives = normalized.split(";").map((d) => d.trim()).filter(Boolean);
+	for (const dir of directives) {
+		const tokens = dir.split(/\s+/);
+		const name = tokens[0];
+		if (name === "worker-src" || name === "script-src" || name === "default-src") {
+			if (tokens.includes("blob:")) issues.push(`Content-Security-Policy on ${context} forbids 'blob:' in '${name}' (use static same-origin workers).`);
+		}
+	}
+	return issues;
+}
+function parseHeadersBlocks(text) {
+	const blocks = [];
+	let current = null;
+	for (const rawLine of text.split(/\r?\n/)) {
+		const trimmed = rawLine.trim();
+		if (!trimmed || trimmed.startsWith("#")) continue;
+		if (!/^\s/.test(rawLine) && trimmed.startsWith("/")) {
+			current = {
+				path: trimmed,
+				headers: [],
+				rawLines: [trimmed]
+			};
+			blocks.push(current);
+			continue;
+		}
+		if (current) {
+			current.rawLines.push(trimmed);
+			const colonIdx = trimmed.indexOf(":");
+			if (colonIdx > 0) {
+				const name = trimmed.slice(0, colonIdx).trim();
+				const value = trimmed.slice(colonIdx + 1).trim();
+				current.headers.push({
+					name: name.toLowerCase(),
+					rawName: name,
+					value
+				});
+			}
+		}
+	}
+	return blocks;
+}
+function makeAbiMajorMismatchCheck(name, detail, extra = {}) {
+	return {
+		name,
+		code: "GE_ABI_MAJOR_MISMATCH",
+		status: "fail",
+		severity: "error",
+		message: detail,
+		detail,
+		hint: "Run `gerry upgrade --migrate-abi` to migrate lockfile & scene bundles across major ABI versions, or run `gerry wasm ensure` to fetch matching Wasm binaries.",
+		...extra
+	};
+}
 function inspectHeadersFile(headersPath) {
 	if (!existsSync(headersPath)) return {
 		ok: false,
@@ -31687,43 +30535,214 @@ function inspectHeadersFile(headersPath) {
 		message: `No public/_headers file at '${headersPath}' (Mode A requires COOP/COEP headers on static hosts; dev server injects them via @gerry-engine/vite-plugin).`
 	};
 	const text = readFileSync(headersPath, "utf8");
+	const blocks = parseHeadersBlocks(text);
 	const hasCoop = /Cross-Origin-Opener-Policy:\s*same-origin/i.test(text);
 	const hasCoep = /Cross-Origin-Embedder-Policy:\s*require-corp/i.test(text);
-	const hasCorp = /Cross-Origin-Resource-Policy:\s*same-origin/i.test(text);
-	const hasBasisRule = /\/assets\/basis-transcoder\.worker\*/.test(text);
-	const lines = text.split(/\r?\n/);
-	const rootIdx = lines.findIndex((l) => l.trim() === "/*");
-	let rootHasUnsafeEval = false;
-	if (rootIdx !== -1) {
-		const nextRule = lines.findIndex((l, i) => i > rootIdx && l.trim().startsWith("/"));
-		rootHasUnsafeEval = lines.slice(rootIdx, nextRule === -1 ? lines.length : nextRule).join("\n").includes("'unsafe-eval'");
+	const hasCorp = /Cross-Origin-Resource-Policy:\s*(same-origin|cross-origin)/i.test(text);
+	const hasBasisRule = blocks.some((b) => /^\/assets\/basis-transcoder\.worker/.test(b.path));
+	const hasGscnbMimeRule = blocks.some((b) => (/^\/scenes\//.test(b.path) || /\.gscnb\b/i.test(b.path)) && b.headers.some((h) => h.name === "content-type" && /application\/octet-stream/i.test(h.value)));
+	const hasCloudflareOverrideBang = /^\s*!\s*Content-Security-Policy\b/im.test(text);
+	const rootCsp = (blocks.find((b) => b.path === "/*") ?? null)?.headers.filter((h) => h.name === "content-security-policy").map((h) => h.value) ?? [];
+	const rootHasUnsafeEval = rootCsp.some((v) => v.includes("'unsafe-eval'"));
+	const rootHasCsp = rootCsp.length > 0;
+	const docPaths = /* @__PURE__ */ new Set([
+		"/",
+		"/index.html",
+		"/*.html",
+		"/:subpath/",
+		"/:subpath/index.html",
+		"/*"
+	]);
+	const docCspHeaders = [];
+	for (const block of blocks) {
+		if (!docPaths.has(block.path)) continue;
+		for (const h of block.headers) if (h.name === "content-security-policy") docCspHeaders.push({
+			path: block.path,
+			value: h.value
+		});
 	}
-	const ok = hasCoop && hasCoep && hasCorp && hasBasisRule && !rootHasUnsafeEval;
+	const issues = [];
+	if (!hasCoop) issues.push("Missing Cross-Origin-Opener-Policy: same-origin.");
+	if (!hasCoep) issues.push("Missing Cross-Origin-Embedder-Policy: require-corp.");
+	if (!hasCorp) issues.push("Missing Cross-Origin-Resource-Policy (expected same-origin).");
+	if (!hasBasisRule) issues.push("Missing /assets/basis-transcoder.worker* isolation rule.");
+	if (!hasGscnbMimeRule) issues.push("Missing .gscnb Content-Type: application/octet-stream rule (e.g. /scenes/* or /*.gscnb).");
+	if (hasCloudflareOverrideBang) issues.push("Uses Cloudflare-only '! Content-Security-Policy' override; scope document CSP to /, /index.html, /:subpath/, /:subpath/index.html instead so both Cloudflare Pages and Netlify work cleanly.");
+	if (rootHasCsp && hasBasisRule) issues.push("Global /* block defines Content-Security-Policy alongside /assets/basis-transcoder.worker*; move document CSP to /, /index.html, /:subpath/, /:subpath/index.html so worker CSP is not overridden on Netlify.");
+	let hasUnsafeInline = false;
+	let hasBlobWorker = false;
+	if (docCspHeaders.length === 0) issues.push("Missing explicit Content-Security-Policy on document routes (/, /index.html, or /*).");
+	else for (const entry of docCspHeaders) {
+		const cspIssues = validateCspPolicy(entry.value, {
+			allowUnsafeEval: false,
+			context: entry.path
+		});
+		for (const msg of cspIssues) {
+			if (msg.includes("'unsafe-inline'")) hasUnsafeInline = true;
+			if (msg.includes("'blob:'")) hasBlobWorker = true;
+			issues.push(msg);
+		}
+	}
+	for (const block of blocks) {
+		if (!/^\/assets\/basis-transcoder\.worker/.test(block.path)) continue;
+		const workerCsp = block.headers.find((h) => h.name === "content-security-policy");
+		if (workerCsp) {
+			const cspIssues = validateCspPolicy(workerCsp.value, {
+				allowUnsafeEval: true,
+				context: block.path
+			});
+			for (const msg of cspIssues) {
+				if (msg.includes("'unsafe-inline'")) hasUnsafeInline = true;
+				if (msg.includes("'blob:'")) hasBlobWorker = true;
+				issues.push(msg);
+			}
+		}
+	}
+	const hasExplicitCsp = docCspHeaders.length > 0;
+	const ok = issues.length === 0;
 	return {
 		ok,
 		status: ok ? "pass" : "fail",
 		hasCoop,
 		hasCoep,
 		hasCorp,
+		hasExplicitCsp,
 		hasBasisRule,
+		hasGscnbMimeRule,
+		hasCloudflareOverrideBang,
 		rootHasUnsafeEval,
-		message: ok ? "public/_headers enforces Mode A COOP/COEP/CORP and isolated Basis CSP." : "public/_headers is missing COOP/COEP/CORP, Basis isolation rule, or leaks unsafe-eval on /*."
+		hasUnsafeInline,
+		hasBlobWorker,
+		issues,
+		message: ok ? "public/_headers enforces Mode A COOP/COEP/CORP, strict document CSP, .gscnb MIME, and multi-host isolated Basis worker CSP." : `public/_headers failed hardening checks: ${issues.join(" ")}`
 	};
 }
-async function inspectLiveUrlHeaders(rawUrl, fetchImpl = globalThis.fetch) {
-	const res = await fetchImpl(rawUrl, { method: "HEAD" });
+async function inspectLiveUrlHeaders(rawUrl, fetchImpl = globalThis.fetch, options = {}) {
+	let res = await fetchImpl(rawUrl, { method: "HEAD" });
+	if (res && (res.status === 405 || res.status === 501)) res = await fetchImpl(rawUrl, { method: "GET" });
 	const coop = res.headers.get("cross-origin-opener-policy");
 	const coep = res.headers.get("cross-origin-embedder-policy");
+	const corp = res.headers.get("cross-origin-resource-policy");
 	const csp = res.headers.get("content-security-policy");
 	const modeA = coop === "same-origin" && coep === "require-corp";
+	const issues = [];
+	if (coop !== "same-origin") issues.push(`Missing or mismatched Cross-Origin-Opener-Policy at ${rawUrl} (got '${coop ?? "none"}', expected 'same-origin').`);
+	if (coep !== "require-corp") issues.push(`Missing or mismatched Cross-Origin-Embedder-Policy at ${rawUrl} (got '${coep ?? "none"}', expected 'require-corp').`);
+	if (corp !== "same-origin" && corp !== "cross-origin") issues.push(`Missing or invalid Cross-Origin-Resource-Policy at ${rawUrl} (got '${corp ?? "none"}', expected 'same-origin' or 'cross-origin').`);
+	const cspIssues = validateCspPolicy(csp, {
+		allowUnsafeEval: false,
+		context: rawUrl
+	});
+	issues.push(...cspIssues);
+	const workerCandidates = Array.isArray(options.workerUrls) && options.workerUrls.length > 0 ? options.workerUrls : [new URL("/assets/basis-transcoder.worker.js", rawUrl).toString(), new URL("/assets/basis-transcoder.worker.mjs", rawUrl).toString()];
+	const workerProbe = {
+		checked: [],
+		found: false,
+		issues: []
+	};
+	for (const wUrl of workerCandidates) try {
+		let wRes = await fetchImpl(wUrl, { method: "HEAD" });
+		if (wRes && (wRes.status === 405 || wRes.status === 501)) wRes = await fetchImpl(wUrl, { method: "GET" });
+		if (!wRes || !wRes.ok) {
+			workerProbe.checked.push({
+				url: wUrl,
+				status: wRes?.status ?? 0,
+				ok: false
+			});
+			continue;
+		}
+		workerProbe.found = true;
+		const wCoop = wRes.headers.get("cross-origin-opener-policy");
+		const wCoep = wRes.headers.get("cross-origin-embedder-policy");
+		const wCorp = wRes.headers.get("cross-origin-resource-policy");
+		const wCsp = wRes.headers.get("content-security-policy");
+		const entryIssues = [];
+		if (wCoep !== "require-corp") entryIssues.push(`Basis worker '${wUrl}' missing Cross-Origin-Embedder-Policy: require-corp.`);
+		if (wCorp !== "same-origin" && wCorp !== "cross-origin") entryIssues.push(`Basis worker '${wUrl}' missing Cross-Origin-Resource-Policy.`);
+		if (wCsp) entryIssues.push(...validateCspPolicy(wCsp, {
+			allowUnsafeEval: true,
+			context: wUrl
+		}));
+		workerProbe.issues.push(...entryIssues);
+		workerProbe.checked.push({
+			url: wUrl,
+			status: wRes.status,
+			ok: entryIssues.length === 0,
+			coop: wCoop,
+			coep: wCoep,
+			corp: wCorp,
+			csp: wCsp,
+			issues: entryIssues
+		});
+		if (wUrl.endsWith(".js")) break;
+	} catch {}
+	issues.push(...workerProbe.issues);
+	const gscnbUrls = Array.isArray(options.gscnbUrls) && options.gscnbUrls.length > 0 ? options.gscnbUrls : [new URL("/scenes/main.gscnb", rawUrl).toString()];
+	const gscnbProbe = {
+		checked: [],
+		issues: []
+	};
+	for (const sUrl of gscnbUrls) try {
+		let sRes = await fetchImpl(sUrl, { method: "HEAD" });
+		if (sRes && (sRes.status === 405 || sRes.status === 501)) sRes = await fetchImpl(sUrl, { method: "GET" });
+		if (!sRes || !sRes.ok) continue;
+		const contentType = (sRes.headers.get("content-type") ?? "").toLowerCase();
+		const sCorp = sRes.headers.get("cross-origin-resource-policy");
+		const entryIssues = [];
+		if (!contentType.includes("application/octet-stream") && !contentType.includes("application/wasm")) entryIssues.push(`Scene bundle '${sUrl}' returned Content-Type '${contentType || "none"}', expected 'application/octet-stream'.`);
+		if (sCorp !== "same-origin" && sCorp !== "cross-origin") entryIssues.push(`Scene bundle '${sUrl}' missing Cross-Origin-Resource-Policy.`);
+		gscnbProbe.issues.push(...entryIssues);
+		gscnbProbe.checked.push({
+			url: sUrl,
+			status: sRes.status,
+			contentType,
+			corp: sCorp,
+			issues: entryIssues
+		});
+	} catch {}
+	issues.push(...gscnbProbe.issues);
+	const ok = modeA && issues.length === 0;
 	return {
-		ok: modeA,
-		status: modeA ? "pass" : "warn",
+		ok,
+		status: ok ? "pass" : "fail",
 		url: rawUrl,
 		coop,
 		coep,
+		corp,
 		csp,
-		message: modeA ? `Live headers at ${rawUrl} enable Mode A (COOP=same-origin, COEP=require-corp).` : `Live headers at ${rawUrl} lack COOP/COEP isolation (will degrade to Mode B).`
+		cspIssues,
+		workerProbe,
+		gscnbProbe,
+		issues,
+		message: ok ? `Live headers at ${rawUrl} satisfy Mode A (COOP=same-origin, COEP=require-corp), CORP, and CSP policies.` : `Live header check failed at ${rawUrl}: ${issues.join(" ")}`
+	};
+}
+function probePolishExports(exportsObj) {
+	const foundExports = POLISH_EXPORT_SYMBOLS.filter((sym) => typeof exportsObj[sym] === "function");
+	const hasSnapshotPtr = typeof exportsObj.polish_snapshot_ptr === "function";
+	const hasFeatureTableExports = typeof exportsObj.sim_feature_table_ptr === "function" && typeof exportsObj.sim_feature_table_len === "function";
+	let snapshotMagicOk = null;
+	let polishAbiVersion = null;
+	if (hasSnapshotPtr) try {
+		const ptr = Number(exportsObj.polish_snapshot_ptr()) >>> 0;
+		if (exportsObj.memory instanceof WebAssembly.Memory && ptr > 0 && ptr + 8 <= exportsObj.memory.buffer.byteLength) {
+			const dv = new DataView(exportsObj.memory.buffer);
+			const magic = dv.getUint32(ptr, true);
+			const version = dv.getUint32(ptr + 4, true);
+			snapshotMagicOk = magic === POLISH_MAGIC;
+			polishAbiVersion = `0x${version.toString(16).padStart(8, "0")}`;
+		}
+	} catch {
+		snapshotMagicOk = false;
+	}
+	return {
+		supported: hasSnapshotPtr,
+		featureId: 12,
+		symbol: "polish_snapshot_ptr",
+		hasFeatureTableExports,
+		exports: foundExports,
+		snapshotMagicOk,
+		polishAbiVersion
 	};
 }
 async function inspectWasmAbiExport(wasmPath, expectedAbiVersion) {
@@ -31738,7 +30757,8 @@ async function inspectWasmAbiExport(wasmPath, expectedAbiVersion) {
 			symbol: "sim_abi_version",
 			actual,
 			expected: expectedAbiVersion,
-			ok: actual === expectedAbiVersion
+			ok: actual === expectedAbiVersion,
+			polish: probePolishExports(exports)
 		};
 	}
 	if (typeof dspFn === "function") {
@@ -31756,6 +30776,58 @@ async function inspectWasmAbiExport(wasmPath, expectedAbiVersion) {
 		expected: expectedAbiVersion,
 		ok: false,
 		reason: "Missing sim_abi_version / dsp_abi_version export."
+	};
+}
+function collectBundleSimWasmFiles(absDist) {
+	const candidates = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const dir of [resolve(absDist, "wasm"), absDist]) {
+		if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
+		for (const name of readdirSync(dir).sort()) {
+			if (!/^gerry_sim.*\.wasm$/i.test(name)) continue;
+			const abs = resolve(dir, name);
+			if (seen.has(abs) || !statSync(abs).isFile()) continue;
+			seen.add(abs);
+			candidates.push({
+				filePath: abs,
+				name,
+				isRelaxed: /relaxed\.wasm$/i.test(name)
+			});
+		}
+	}
+	return candidates;
+}
+function buildPolishCapabilityCheck(probedSimPolish) {
+	const active = probedSimPolish.filter((entry) => !entry.skipped);
+	const supportedCount = active.filter((entry) => entry.supported).length;
+	const skippedCount = probedSimPolish.length - active.length;
+	const polishAbiVersion = active.find((entry) => entry.polishAbiVersion)?.polishAbiVersion ?? null;
+	let status = "pass";
+	let detail;
+	if (active.length === 0) detail = "Polish capability check skipped (no sim Wasm binaries available to inspect).";
+	else if (supportedCount === active.length) detail = `Polish capability detected (FEATURE_POLISH=12, polish_snapshot_ptr present on ${supportedCount}/${active.length} sim Wasm binary/binaries).`;
+	else if (supportedCount > 0) {
+		status = "warn";
+		detail = `Polish capability partially detected (${supportedCount}/${active.length} sim Wasm binaries export polish_snapshot_ptr).`;
+	} else {
+		status = "warn";
+		detail = `Polish capability not detected (polish_snapshot_ptr missing on ${active.length} sim Wasm binary/binaries; optional v0.6.5 Polish runtime disabled).`;
+	}
+	return {
+		name: "polish-capability",
+		status,
+		detail,
+		data: {
+			supported: active.length > 0 ? supportedCount === active.length : null,
+			partial: active.length > 0 && supportedCount > 0 && supportedCount < active.length,
+			featureId: 12,
+			symbol: "polish_snapshot_ptr",
+			polishAbiVersion,
+			probedCount: active.length,
+			supportedCount,
+			skippedCount,
+			binaries: probedSimPolish
+		}
 	};
 }
 async function runDoctor(options = {}) {
@@ -31803,7 +30875,7 @@ async function runDoctor(options = {}) {
 	let lockPath = null;
 	const defaultLockCandidate = resolve(projectRoot, "gerry.lock.json");
 	if (Boolean(options.lockPath) || !bundleDir || existsSync(defaultLockCandidate)) try {
-		const loaded = loadLockFile(projectRoot, options.lockPath);
+		const loaded = loadLockFile(projectRoot, options.lockPath, { allowCustomRepo: options.allowCustomRepo });
 		lock = loaded.lock;
 		lockPath = loaded.lockPath;
 		checks.push({
@@ -31817,6 +30889,33 @@ async function runDoctor(options = {}) {
 			status: "fail",
 			detail: err instanceof Error ? err.message : String(err)
 		});
+	}
+	const installedAbi = readInstalledAbiPackageVersions(projectRoot);
+	if (lock) {
+		const lockSimAbi = parseAbiVersionWord(lock.abiVersion, EXPECTED_ABI_VERSION);
+		const lockDspAbi = parseAbiVersionWord(lock.dspAbiVersion, EXPECTED_DSP_ABI_VERSION);
+		const lockSimMajor = lockSimAbi >>> 16 & 65535;
+		const lockDspMajor = lockDspAbi >>> 16 & 65535;
+		if (lockSimMajor !== EXPECTED_ABI_VERSION_MAJOR || lockDspMajor !== EXPECTED_DSP_ABI_VERSION_MAJOR) checks.push(makeAbiMajorMismatchCheck("abi-lock-cli", `gerry.lock.json targets ABI v${lockSimMajor} (${formatAbiVersionHex(lockSimAbi)}) / DSP v${lockDspMajor} (${formatAbiVersionHex(lockDspAbi)}), but CLI expects ABI v${EXPECTED_ABI_VERSION_MAJOR} (${formatAbiVersionHex(EXPECTED_ABI_VERSION)}) / DSP v${EXPECTED_DSP_ABI_VERSION_MAJOR} (${formatAbiVersionHex(EXPECTED_DSP_ABI_VERSION)}).`, {
+			lockAbiVersion: formatAbiVersionHex(lockSimAbi),
+			lockDspAbiVersion: formatAbiVersionHex(lockDspAbi),
+			expectedAbiVersion: formatAbiVersionHex(EXPECTED_ABI_VERSION),
+			expectedDspAbiVersion: formatAbiVersionHex(EXPECTED_DSP_ABI_VERSION)
+		}));
+		if (installedAbi.found && !installedAbi.error) {
+			if (installedAbi.abiMajor !== null && (installedAbi.abiMajor !== EXPECTED_ABI_VERSION_MAJOR || installedAbi.abiMajor !== lockSimMajor) || installedAbi.dspAbiMajor !== null && (installedAbi.dspAbiMajor !== EXPECTED_DSP_ABI_VERSION_MAJOR || installedAbi.dspAbiMajor !== lockDspMajor)) checks.push(makeAbiMajorMismatchCheck("abi-package", `@gerry-engine/abi${installedAbi.packageVersion ? `@${installedAbi.packageVersion}` : ""} reports ABI v${installedAbi.abiMajor ?? "?"} / DSP v${installedAbi.dspAbiMajor ?? "?"}, incompatible with gerry.lock.json (ABI v${lockSimMajor} / DSP v${lockDspMajor}) and CLI (ABI v${EXPECTED_ABI_VERSION_MAJOR} / DSP v${EXPECTED_DSP_ABI_VERSION_MAJOR}).`, {
+				installedAbiVersion: installedAbi.abiVersion !== null ? formatAbiVersionHex(installedAbi.abiVersion) : null,
+				installedDspAbiVersion: installedAbi.dspAbiVersion !== null ? formatAbiVersionHex(installedAbi.dspAbiVersion) : null,
+				expectedAbiVersion: formatAbiVersionHex(EXPECTED_ABI_VERSION)
+			}));
+			else if (installedAbi.abiMajor !== null) checks.push({
+				name: "abi-package",
+				status: "pass",
+				detail: `@gerry-engine/abi matches ABI v${EXPECTED_ABI_VERSION_MAJOR} / DSP v${EXPECTED_DSP_ABI_VERSION_MAJOR}.`
+			});
+		}
+	} else if (installedAbi.found && !installedAbi.error) {
+		if (installedAbi.abiMajor !== null && installedAbi.abiMajor !== EXPECTED_ABI_VERSION_MAJOR || installedAbi.dspAbiMajor !== null && installedAbi.dspAbiMajor !== EXPECTED_DSP_ABI_VERSION_MAJOR) checks.push(makeAbiMajorMismatchCheck("abi-package", `@gerry-engine/abi${installedAbi.packageVersion ? `@${installedAbi.packageVersion}` : ""} reports ABI v${installedAbi.abiMajor ?? "?"} / DSP v${installedAbi.dspAbiMajor ?? "?"}, incompatible with CLI ABI v${EXPECTED_ABI_VERSION_MAJOR} / DSP v${EXPECTED_DSP_ABI_VERSION_MAJOR}.`));
 	}
 	const pkgPath = resolve(projectRoot, "package.json");
 	if (lock && existsSync(pkgPath)) {
@@ -31847,12 +30946,15 @@ async function runDoctor(options = {}) {
 			detail: mismatches.length === 0 ? `All @gerry-engine/* packages match lock engine ${lock.engine}.` : `Lock parity mismatch: ${mismatches.join("; ")}`
 		});
 	}
+	const probedSimPolish = [];
+	const seenSimWasmPaths = /* @__PURE__ */ new Set();
 	if (lock) {
 		const { config } = loadGerryConfig(projectRoot, options.configPath);
 		const wasmDir = options.wasmDir ?? (env.GERRY_WASM_DIR?.trim() ? resolve(projectRoot, env.GERRY_WASM_DIR.trim()) : resolveWasmCacheDir(projectRoot, lock, options, config));
-		const expectedSimAbi = parseAbiVersionWord(lock.abiVersion ?? 196608);
-		const expectedDspAbi = parseAbiVersionWord(lock.dspAbiVersion ?? lock.abiVersion ?? 196608);
+		const expectedSimAbi = parseAbiVersionWord(lock.abiVersion, EXPECTED_ABI_VERSION);
+		const expectedDspAbi = parseAbiVersionWord(lock.dspAbiVersion, EXPECTED_DSP_ABI_VERSION);
 		const abiFailures = [];
+		let hasWasmMajorMismatch = false;
 		const missingFiles = [];
 		const hashMismatches = [];
 		let probedCount = 0;
@@ -31862,6 +30964,7 @@ async function runDoctor(options = {}) {
 				if (!file.optional) missingFiles.push(file.name);
 				continue;
 			}
+			seenSimWasmPaths.add(resolve(filePath));
 			if (file.sha256) {
 				const actualSha = await sha256File(filePath);
 				if (actualSha !== file.sha256) {
@@ -31873,14 +30976,31 @@ async function runDoctor(options = {}) {
 			try {
 				probedCount++;
 				const abiRes = await inspectWasmAbiExport(filePath, expectedAbi);
-				if (!abiRes.ok) abiFailures.push(`${file.name}: ${abiRes.symbol ?? "missing"} = ${abiRes.actual !== null ? `0x${abiRes.actual.toString(16)}` : "null"} != 0x${expectedAbi.toString(16)}`);
-			} catch (err) {
-				if (RELAXED_SIMD_ROLES.has(file.role)) checks.push({
-					name: `abi-${file.role}`,
-					status: "warn",
-					detail: `Skipped ABI probe on ${file.name} (host runtime rejected relaxed-simd opcode: ${err instanceof Error ? err.message : String(err)}).`
+				if (!abiRes.ok) {
+					const actualMajor = abiRes.actual !== null ? abiRes.actual >>> 16 & 65535 : null;
+					const expectedMajor = expectedAbi >>> 16 & 65535;
+					if (actualMajor !== null && actualMajor !== expectedMajor) hasWasmMajorMismatch = true;
+					abiFailures.push(`${file.name}: ${abiRes.symbol ?? "missing"} = ${abiRes.actual !== null ? `0x${abiRes.actual.toString(16)}` : "null"} != 0x${expectedAbi.toString(16)}`);
+				}
+				if (!AUDIO_DSP_WASM_ROLES.has(file.role) && abiRes.symbol === "sim_abi_version" && abiRes.polish) probedSimPolish.push({
+					file: basename(filePath),
+					...abiRes.polish
 				});
-				else abiFailures.push(`${file.name}: Wasm instantiation failed (${err instanceof Error ? err.message : String(err)})`);
+			} catch (err) {
+				if (RELAXED_SIMD_ROLES.has(file.role)) {
+					checks.push({
+						name: `abi-${file.role}`,
+						status: "warn",
+						detail: `Skipped ABI probe on ${file.name} (host runtime rejected relaxed-simd opcode: ${err instanceof Error ? err.message : String(err)}).`
+					});
+					probedSimPolish.push({
+						file: basename(filePath),
+						supported: null,
+						featureId: 12,
+						symbol: "polish_snapshot_ptr",
+						skipped: true
+					});
+				} else abiFailures.push(`${file.name}: Wasm instantiation failed (${err instanceof Error ? err.message : String(err)})`);
 			}
 		}
 		if (missingFiles.length > 0) checks.push({
@@ -31898,17 +31018,65 @@ async function runDoctor(options = {}) {
 			status: "pass",
 			detail: `All ${lock.files.filter((f) => !f.optional).length} required Wasm binaries present in '${wasmDir}'.`
 		});
-		if (abiFailures.length > 0) checks.push({
-			name: "abi-version",
-			status: "fail",
-			detail: `ABI handshake mismatch: ${abiFailures.join("; ")}`
-		});
-		else if (probedCount > 0) checks.push({
+		if (abiFailures.length > 0) {
+			const detail = `ABI handshake mismatch: ${abiFailures.join("; ")}`;
+			checks.push(hasWasmMajorMismatch ? makeAbiMajorMismatchCheck("abi-version", detail) : {
+				name: "abi-version",
+				status: "fail",
+				detail
+			});
+		} else if (probedCount > 0) checks.push({
 			name: "abi-version",
 			status: "pass",
-			detail: `Wasm ABI version matches lock (0x${expectedSimAbi.toString(16).padStart(8, "0")}).`
+			detail: `Wasm ABI version matches lock (simAbi=0x${expectedSimAbi.toString(16).padStart(8, "0")}, dspAbi=0x${expectedDspAbi.toString(16).padStart(8, "0")}).`
 		});
 	}
+	if (bundleDir) {
+		const absDist = resolve(projectRoot, bundleDir);
+		if (existsSync(absDist) && statSync(absDist).isDirectory()) {
+			const bundleSimFiles = collectBundleSimWasmFiles(absDist).filter((entry) => !seenSimWasmPaths.has(entry.filePath));
+			const bundleAbiFailures = [];
+			let hasBundleMajorMismatch = false;
+			let bundleProbedCount = 0;
+			for (const entry of bundleSimFiles) try {
+				const abiRes = await inspectWasmAbiExport(entry.filePath, EXPECTED_ABI_VERSION);
+				bundleProbedCount++;
+				if (!lock && !abiRes.ok) {
+					const actualMajor = abiRes.actual !== null ? abiRes.actual >>> 16 & 65535 : null;
+					if (actualMajor !== null && actualMajor !== EXPECTED_ABI_VERSION_MAJOR) hasBundleMajorMismatch = true;
+					bundleAbiFailures.push(`${entry.name}: ${abiRes.symbol ?? "missing"} = ${abiRes.actual !== null ? `0x${abiRes.actual.toString(16)}` : "null"} != 0x${EXPECTED_ABI_VERSION.toString(16)}`);
+				}
+				if (abiRes.symbol === "sim_abi_version" && abiRes.polish) probedSimPolish.push({
+					file: entry.name,
+					...abiRes.polish
+				});
+			} catch (err) {
+				if (entry.isRelaxed) probedSimPolish.push({
+					file: entry.name,
+					supported: null,
+					featureId: 12,
+					symbol: "polish_snapshot_ptr",
+					skipped: true
+				});
+				else if (!lock) bundleAbiFailures.push(`${entry.name}: Wasm instantiation failed (${err instanceof Error ? err.message : String(err)})`);
+			}
+			if (!lock) {
+				if (bundleAbiFailures.length > 0) {
+					const detail = `Bundle Wasm ABI mismatch: ${bundleAbiFailures.join("; ")}`;
+					checks.push(hasBundleMajorMismatch ? makeAbiMajorMismatchCheck("abi-version", detail) : {
+						name: "abi-version",
+						status: "fail",
+						detail
+					});
+				} else if (bundleProbedCount > 0) checks.push({
+					name: "abi-version",
+					status: "pass",
+					detail: `Bundle Wasm ABI version matches expected (simAbi=0x${EXPECTED_ABI_VERSION.toString(16).padStart(8, "0")}).`
+				});
+			}
+		}
+	}
+	checks.push(buildPolishCapabilityCheck(probedSimPolish));
 	return {
 		ok: !checks.some((c) => c.status === "fail"),
 		projectRoot,
@@ -31918,6 +31086,7 @@ async function runDoctor(options = {}) {
 }
 var EAGER_THREE_BUNDLE_PATTERNS, THREE_SPECIFIER_RE, REGEX_PREFIX_KEYWORDS;
 var init_doctor = __esmMin((() => {
+	init_abi_constants_generated();
 	init_constants();
 	init_fs_utils();
 	init_lock();
@@ -31955,6 +31124,2026 @@ var init_doctor = __esmMin((() => {
 		"else",
 		"do"
 	]);
+}));
+// packages/cli/src/json-envelope.mjs
+function isPlainObject$4(value) {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function resolveCanonical(targetPath) {
+	let cur = resolve(targetPath);
+	const tail = [];
+	while (!existsSync(cur)) {
+		const parent = dirname(cur);
+		if (parent === cur) return resolve(targetPath);
+		tail.unshift(basename(cur));
+		cur = parent;
+	}
+	try {
+		const realBase = realpathSync(cur);
+		return tail.length === 0 ? realBase : resolve(realBase, ...tail);
+	} catch {
+		return resolve(targetPath);
+	}
+}
+/**
+* Converts a filesystem path to canonical POSIX format, relativized to `baseDir`
+* when the path lies inside `baseDir`.
+*/
+function toPosixPath(inputPath, baseDir) {
+	if (typeof inputPath !== "string" || inputPath.length === 0) return inputPath;
+	if (/^(?:https?:|data:|builtin:)/i.test(inputPath)) return inputPath;
+	if (baseDir && isAbsolute(inputPath)) {
+		const base = resolveCanonical(baseDir);
+		const target = resolveCanonical(inputPath);
+		const rel = relative(base, target);
+		if (rel === "") return ".";
+		if (!rel.startsWith("..") && !isAbsolute(rel)) return rel.replace(/\\/g, "/");
+		return target.replace(/\\/g, "/");
+	}
+	return inputPath.replace(/\\/g, "/");
+}
+/**
+* Recursively sorts plain-object keys deterministically (code-point order)
+* and strips `undefined` properties.
+*/
+function canonicalizeJson(value) {
+	if (value === null || typeof value !== "object") return value;
+	if (Array.isArray(value)) return value.map((item) => item === void 0 ? null : canonicalizeJson(item));
+	const out = {};
+	const keys = Object.keys(value).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+	for (const key of keys) {
+		const v = value[key];
+		if (v !== void 0) out[key] = canonicalizeJson(v);
+	}
+	return out;
+}
+/**
+* Normalizes known path fields and strips wall-clock timestamps when `!timing`.
+*/
+function normalizeSummaryPaths(value, baseDir, options = {}) {
+	const keepTiming = Boolean(options.timing);
+	if (value === null || typeof value !== "object") return value;
+	if (Array.isArray(value)) return value.map((item) => normalizeSummaryPaths(item, baseDir, options));
+	const out = {};
+	for (const [k, v] of Object.entries(value)) {
+		if (v === void 0) continue;
+		if (!keepTiming && TIMESTAMP_KEYS.has(k)) continue;
+		if (PATH_STRING_KEYS.has(k) && typeof v === "string") out[k] = toPosixPath(v, baseDir);
+		else if (PATH_ARRAY_KEYS.has(k) && Array.isArray(v)) out[k] = v.map((item) => typeof item === "string" ? toPosixPath(item, baseDir) : normalizeSummaryPaths(item, baseDir, options));
+		else if (typeof v === "object" && v !== null) out[k] = normalizeSummaryPaths(v, baseDir, options);
+		else out[k] = v;
+	}
+	return out;
+}
+function isFilesystemPathString(rawPath, baseDir) {
+	if (typeof rawPath !== "string" || rawPath.length === 0) return false;
+	if (/^[a-zA-Z]:[\\/]/.test(rawPath) || rawPath.startsWith("\\\\")) return true;
+	if (rawPath.startsWith("/")) {
+		if (rawPath.length <= 1) return false;
+		if (existsSync(rawPath)) return true;
+		if (baseDir && isAbsolute(rawPath)) {
+			const base = resolveCanonical(baseDir);
+			if (dirname(base) === base) return false;
+			const target = resolveCanonical(rawPath);
+			const rel = relative(base, target);
+			return rel === "" || !rel.startsWith("..") && !isAbsolute(rel);
+		}
+		return false;
+	}
+	return rawPath.includes("\\");
+}
+function normalizeDiagnosticItem(diag, baseDir) {
+	if (!diag || typeof diag !== "object") return {
+		code: "GE_INFO",
+		message: String(diag ?? ""),
+		path: "/",
+		severity: "info"
+	};
+	const severity = diag.severity === "error" || diag.severity === "warn" || diag.severity === "info" ? diag.severity : "info";
+	const rawPath = typeof diag.path === "string" && diag.path.length > 0 ? diag.path : "/";
+	const normalized = {
+		code: String(diag.code ?? "GE_INFO"),
+		message: String(diag.message ?? ""),
+		path: isFilesystemPathString(rawPath, baseDir) ? toPosixPath(rawPath, baseDir) : rawPath,
+		severity
+	};
+	if (typeof diag.hint === "string" && diag.hint.length > 0) normalized.hint = diag.hint;
+	if (diag.data !== void 0 && isPlainObject$4(diag.data) || Array.isArray(diag.data)) normalized.data = normalizeSummaryPaths(diag.data, baseDir, { timing: true });
+	else if (diag.data !== void 0) normalized.data = diag.data;
+	return normalized;
+}
+function compareDiagnostics(a, b) {
+	const rankDiff = (SEVERITY_RANK$1[a.severity] ?? 2) - (SEVERITY_RANK$1[b.severity] ?? 2);
+	if (rankDiff !== 0) return rankDiff;
+	if (a.code !== b.code) return a.code < b.code ? -1 : 1;
+	if (a.path !== b.path) return a.path < b.path ? -1 : 1;
+	if (a.message !== b.message) return a.message < b.message ? -1 : 1;
+	return 0;
+}
+/**
+* Builds the canonical sorted v0.5.0 CLI `--json` envelope:
+* `{ command, diagnostics, ok, schemaVersion: 1, summary }` (plus `timing` only if `timing === true`).
+*/
+function buildCliJsonEnvelope({ command, ok, summary = null, diagnostics = [], timing = false, durationMs, baseDir }) {
+	const normalizedSummary = summary !== void 0 && summary !== null ? normalizeSummaryPaths(summary, baseDir, { timing }) : null;
+	const diagList = Array.isArray(diagnostics) ? diagnostics.map((d) => normalizeDiagnosticItem(d, baseDir)).sort(compareDiagnostics) : [];
+	const envelope = {
+		command: String(command),
+		diagnostics: diagList,
+		ok: Boolean(ok),
+		schemaVersion: 1,
+		summary: normalizedSummary
+	};
+	if (timing === true && typeof durationMs === "number" && Number.isFinite(durationMs)) envelope.timing = { durationMs: Number(durationMs.toFixed(3)) };
+	return canonicalizeJson(envelope);
+}
+/**
+* Prints the canonical JSON envelope to stdout.
+*/
+function printCliJsonEnvelope(opts) {
+	const envelope = buildCliJsonEnvelope(opts);
+	console.log(JSON.stringify(envelope, null, 2));
+	return envelope;
+}
+var TIMESTAMP_KEYS, PATH_STRING_KEYS, PATH_ARRAY_KEYS, SEVERITY_RANK$1;
+var init_json_envelope = __esmMin((() => {
+	TIMESTAMP_KEYS = /* @__PURE__ */ new Set([
+		"timestamp",
+		"timestampMs",
+		"durationMs",
+		"verifiedAt"
+	]);
+	PATH_STRING_KEYS = /* @__PURE__ */ new Set([
+		"bundlePath",
+		"cacheDir",
+		"dir",
+		"entryPath",
+		"file",
+		"filePath",
+		"gameplaySource",
+		"inPath",
+		"jsonPath",
+		"lockPath",
+		"manifestPath",
+		"outPath",
+		"path",
+		"projectRoot",
+		"recordPath",
+		"rootDir",
+		"scenePath",
+		"targetPath",
+		"tracePath",
+		"wasmDir"
+	]);
+	PATH_ARRAY_KEYS = /* @__PURE__ */ new Set([
+		"files",
+		"gcolFiles",
+		"vatFiles"
+	]);
+	SEVERITY_RANK$1 = {
+		error: 0,
+		warn: 1,
+		info: 2
+	};
+}));
+// packages/cli/src/truth-index.mjs
+function normalizeScriptTextBytes(filePath) {
+	return Buffer.from(readFileSync(filePath, "utf8").replace(/\r\n/g, "\n"), "utf8");
+}
+function isTrustedMonorepoScript(rootDir, scriptRel, extraDeps = [], options = {}) {
+	if (!isPathWithinRoot$2(resolve(rootDir, scriptRel), rootDir)) return false;
+	if (options.trustRepoScripts === true) return true;
+	if (resolveCanonicalPath$2(rootDir) === TRUSTED_MONOREPO_ROOT) return true;
+	const matchesTrustedCopy = (rel, required) => {
+		const candidate = resolve(rootDir, rel);
+		if (!existsSync(candidate)) return !required;
+		if (!isPathWithinRoot$2(candidate, rootDir) || !statSync(candidate).isFile()) return false;
+		const trusted = resolve(TRUSTED_MONOREPO_ROOT, rel);
+		if (!existsSync(trusted) || !statSync(trusted).isFile()) return false;
+		return sha256Buffer(normalizeScriptTextBytes(candidate)) === sha256Buffer(normalizeScriptTextBytes(trusted));
+	};
+	if (!matchesTrustedCopy(scriptRel, true)) return false;
+	for (const depRel of extraDeps) if (!matchesTrustedCopy(depRel, false)) return false;
+	return true;
+}
+function collectSortedFiles(dirPath, rootDir, predicate = () => true, acc = []) {
+	if (!existsSync(dirPath) || !statSync(dirPath).isDirectory()) return acc;
+	const entries = readdirSync(dirPath, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+	for (const entry of entries) {
+		const abs = resolve(dirPath, entry.name);
+		if (entry.isDirectory()) {
+			if (entry.name === "node_modules" || entry.name === "target" || entry.name === ".git" || entry.name === "dist") continue;
+			collectSortedFiles(abs, rootDir, predicate, acc);
+		} else if (entry.isFile()) {
+			const rel = relative(rootDir, abs).replace(/\\/g, "/");
+			if (predicate(rel, abs)) acc.push({
+				rel,
+				abs
+			});
+		}
+	}
+	return acc;
+}
+function hashFileList(entries, normalizeText = true) {
+	if (!entries || entries.length === 0) return null;
+	const sorted = [...entries].sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
+	const hash = createHash("sha256");
+	for (const { rel, abs } of sorted) {
+		if (!existsSync(abs) || !statSync(abs).isFile()) continue;
+		let buf = readFileSync(abs);
+		if (normalizeText && !rel.endsWith(".wasm") && !rel.endsWith(".ktx2") && !rel.endsWith(".glb") && !rel.endsWith(".gcol")) {
+			const str = buf.toString("utf8").replace(/\r\n/g, "\n");
+			buf = Buffer.from(str, "utf8");
+		}
+		hash.update(rel);
+		hash.update("\0");
+		hash.update(sha256Buffer(buf));
+		hash.update("\n");
+	}
+	return hash.digest("hex");
+}
+function computeAbiHash(rootDir) {
+	const files = [];
+	const rustAbiDir = resolve(rootDir, "crates/gerry-abi/src");
+	if (existsSync(rustAbiDir)) collectSortedFiles(rustAbiDir, rootDir, (rel) => rel.endsWith(".rs"), files);
+	for (const rel of [
+		"packages/abi/src/index.ts",
+		"packages/audio-host/src/abi.generated.ts",
+		"node_modules/@gerry-engine/abi/dist/index.d.ts",
+		"node_modules/@gerry-engine/abi/package.json"
+	]) {
+		const abs = resolve(rootDir, rel);
+		if (existsSync(abs) && statSync(abs).isFile()) files.push({
+			rel,
+			abs
+		});
+	}
+	return hashFileList(files, true);
+}
+function computeSchemaHash(rootDir, options = {}) {
+	const schemasDir = getCliResourceCandidates("schemas", "", {
+		rootDir,
+		cwd: options.cwd,
+		env: options.env
+	}).find((d) => existsSync(d) && statSync(d).isDirectory());
+	if (!schemasDir) return {
+		hash: null,
+		source: "missing",
+		fileCount: 0
+	};
+	const isWorkspace = schemasDir === resolve(rootDir, "packages/cli/schemas");
+	const files = collectSortedFiles(schemasDir, isWorkspace ? rootDir : dirname(schemasDir), (rel) => rel.endsWith(".json"));
+	return {
+		hash: hashFileList(files, true),
+		source: isWorkspace ? "workspace" : "bundled",
+		fileCount: files.length
+	};
+}
+function computeContextHash(rootDir, options = {}) {
+	const candidates = [
+		"AGENTS.md",
+		"llms.txt",
+		"docs/agent/api-cheatsheet.md",
+		"docs/agent/errors.md",
+		"docs/agent/recipe-3d.md",
+		"docs/agent/recipe-2d.md",
+		"packages/gameplay/llms.txt",
+		"packages/cli/llms.txt",
+		"node_modules/@gerry-engine/cli/llms.txt",
+		"node_modules/@gerry-engine/gameplay/llms.txt"
+	];
+	const files = [];
+	const seenAbs = /* @__PURE__ */ new Set();
+	for (const rel of candidates) {
+		const abs = resolve(rootDir, rel);
+		if (existsSync(abs) && statSync(abs).isFile() && !seenAbs.has(abs)) {
+			seenAbs.add(abs);
+			files.push({
+				rel,
+				abs
+			});
+		}
+	}
+	for (const docName of [
+		"api-cheatsheet.md",
+		"errors.md",
+		"recipe-3d.md",
+		"recipe-2d.md"
+	]) {
+		const wsDoc = resolve(rootDir, "docs/agent", docName);
+		if (seenAbs.has(wsDoc)) continue;
+		const found = getCliResourceCandidates("docs-agent", docName, {
+			rootDir,
+			cwd: options.cwd,
+			env: options.env
+		}).find((p) => existsSync(p) && statSync(p).isFile());
+		if (found && !seenAbs.has(found)) {
+			seenAbs.add(found);
+			files.push({
+				rel: `docs/agent/${docName}`,
+				abs: found
+			});
+		}
+	}
+	return {
+		hash: hashFileList(files, true),
+		fileCount: files.length
+	};
+}
+function computeCookerHash(rootDir, options = {}) {
+	const files = [];
+	const toolsCookerDir = resolve(rootDir, "tools/asset-cooker");
+	const cliCookerDir = resolve(rootDir, "packages/cli/cooker");
+	if (existsSync(toolsCookerDir)) collectSortedFiles(toolsCookerDir, rootDir, (rel) => /\.(?:m?js|d\.mts|json)$/.test(rel), files);
+	const matFile = resolve(rootDir, "assets/collision-materials.json");
+	if (existsSync(matFile) && statSync(matFile).isFile()) files.push({
+		rel: "assets/collision-materials.json",
+		abs: matFile
+	});
+	if (existsSync(cliCookerDir)) collectSortedFiles(cliCookerDir, rootDir, (rel) => /\.(?:m?js|d\.mts|json)$/.test(rel), files);
+	if (files.length === 0) {
+		const envCliRoot = resolveEnvCliRoot(options);
+		const fallbackCooker = getCliResourceCandidates("cooker", "", {
+			rootDir,
+			cwd: options.cwd,
+			env: options.env
+		}).find((d) => existsSync(d) && statSync(d).isDirectory());
+		if (fallbackCooker) collectSortedFiles(fallbackCooker, envCliRoot && fallbackCooker.startsWith(envCliRoot) ? envCliRoot : dirname(fallbackCooker), (rel) => /\.(?:m?js|d\.mts|json)$/.test(rel), files);
+	}
+	return {
+		hash: hashFileList(files, true),
+		fileCount: files.length
+	};
+}
+function computeWasmHash(rootDir, options = {}) {
+	const files = [];
+	const candidateDirs = [];
+	if (options.wasmDir) candidateDirs.push(resolve(rootDir, options.wasmDir));
+	const lockPath = resolve(rootDir, "gerry.lock.json");
+	if (existsSync(lockPath)) try {
+		const { lock } = loadLockFile(rootDir, lockPath);
+		const cacheDir = resolveWasmCacheDir(rootDir, lock, options);
+		candidateDirs.push(cacheDir);
+	} catch {}
+	candidateDirs.push(resolve(rootDir, "packages/abi/wasm"), resolve(rootDir, "node_modules/@gerry-engine/abi/wasm"));
+	let selectedDir = null;
+	for (const dir of candidateDirs) {
+		if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
+		const found = readdirSync(dir).filter((n) => n.endsWith(".wasm")).sort().map((name) => ({
+			rel: name,
+			abs: resolve(dir, name)
+		}));
+		if (found.length > 0) {
+			files.push(...found);
+			selectedDir = dir;
+			break;
+		}
+	}
+	return {
+		hash: hashFileList(files, false),
+		wasmDir: selectedDir ? toPosixPath(selectedDir, rootDir) : null,
+		fileCount: files.length
+	};
+}
+async function checkAbiParity(rootDir, options = {}) {
+	const hasRustAbi = existsSync(resolve(rootDir, "crates/gerry-abi/src"));
+	const hasXtask = existsSync(resolve(rootDir, "crates/xtask/src/main.rs"));
+	if (!hasRustAbi || !hasXtask) return {
+		applicable: false,
+		ok: null,
+		reason: "Monorepo Rust crates (crates/gerry-abi, crates/xtask) not present."
+	};
+	if (options.runCargo === false || options.fast === true) return {
+		applicable: true,
+		ok: null,
+		skipped: true,
+		reason: "Cargo codegen-abi check skipped in fast/no-cargo mode."
+	};
+	const spawn = options.spawnSync ?? spawnSync;
+	const cargoProbe = spawn("cargo", ["--version"], {
+		cwd: rootDir,
+		encoding: "utf8",
+		shell: false,
+		stdio: "pipe"
+	});
+	if (cargoProbe?.error || cargoProbe?.status !== 0) return {
+		applicable: false,
+		ok: null,
+		reason: "Optional cargo toolchain is unavailable on PATH."
+	};
+	const checkProc = spawn("cargo", [
+		"run",
+		"--locked",
+		"-p",
+		"xtask",
+		"--",
+		"codegen-abi",
+		"--check"
+	], {
+		cwd: rootDir,
+		encoding: "utf8",
+		shell: false,
+		stdio: "pipe",
+		timeout: options.cargoTimeoutMs ?? 3e4
+	});
+	const ok = !checkProc?.error && checkProc?.status === 0;
+	return {
+		applicable: true,
+		ok,
+		...ok ? {} : {
+			reason: (checkProc?.stderr || checkProc?.stdout || checkProc?.error?.message || "ABI codegen drift detected.").toString().trim().split(/\r?\n/)[0],
+			fix: "cargo run -p xtask -- codegen-abi"
+		}
+	};
+}
+async function checkSchemasParity(rootDir, options = {}) {
+	const scriptPath = resolve(rootDir, "scripts/gen-schemas.mjs");
+	if (!existsSync(scriptPath)) return {
+		applicable: false,
+		ok: null,
+		reason: "Monorepo scripts/gen-schemas.mjs not present."
+	};
+	if (!isTrustedMonorepoScript(rootDir, "scripts/gen-schemas.mjs", [], options)) return {
+		applicable: false,
+		ok: null,
+		reason: "Skipped executing workspace parity script outside trusted monorepo runtime."
+	};
+	try {
+		const mod = await import(pathToFileURL(scriptPath).href);
+		if (typeof mod.runGenSchemas !== "function") return {
+			applicable: false,
+			ok: null,
+			reason: "scripts/gen-schemas.mjs does not export runGenSchemas."
+		};
+		const res = mod.runGenSchemas({
+			repoRoot: rootDir,
+			check: true
+		});
+		return {
+			applicable: true,
+			ok: Boolean(res.ok),
+			count: res.count,
+			...res.ok ? {} : {
+				drifted: res.drifted,
+				fix: "node scripts/gen-schemas.mjs --write"
+			}
+		};
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		if (/Failed to load TypeScript|Cannot find module 'typescript'/i.test(msg)) return {
+			applicable: false,
+			ok: null,
+			reason: "TypeScript compiler API unavailable for schema generation check."
+		};
+		return {
+			applicable: true,
+			ok: false,
+			reason: msg,
+			fix: "node scripts/gen-schemas.mjs --write"
+		};
+	}
+}
+async function checkContextParity(rootDir, options = {}) {
+	const scriptPath = resolve(rootDir, "scripts/gen-agent-context.mjs");
+	if (!existsSync(scriptPath) || !existsSync(resolve(rootDir, "llms.txt"))) return {
+		applicable: false,
+		ok: null,
+		reason: "Monorepo scripts/gen-agent-context.mjs or root llms.txt not present."
+	};
+	if (!isTrustedMonorepoScript(rootDir, "scripts/gen-agent-context.mjs", ["scripts/gen-error-graph.mjs"], options)) return {
+		applicable: false,
+		ok: null,
+		reason: "Skipped executing workspace parity script outside trusted monorepo runtime."
+	};
+	try {
+		const mod = await import(pathToFileURL(scriptPath).href);
+		if (typeof mod.runGenAgentContext !== "function") return {
+			applicable: false,
+			ok: null,
+			reason: "scripts/gen-agent-context.mjs does not export runGenAgentContext."
+		};
+		const res = mod.runGenAgentContext({
+			repoRoot: rootDir,
+			check: true
+		});
+		return {
+			applicable: true,
+			ok: Boolean(res.ok),
+			lineCounts: res.lineCounts,
+			...res.ok ? {} : {
+				errors: res.errors,
+				fix: "node scripts/gen-agent-context.mjs --write"
+			}
+		};
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		if (/Failed to load TypeScript|Cannot find module 'typescript'/i.test(msg)) return {
+			applicable: false,
+			ok: null,
+			reason: "TypeScript compiler API unavailable for agent context parity check."
+		};
+		return {
+			applicable: true,
+			ok: false,
+			reason: msg,
+			fix: "node scripts/gen-agent-context.mjs --write"
+		};
+	}
+}
+async function checkCookerParity(rootDir, options = {}) {
+	const verifyPath = resolve(rootDir, "scripts/verify-packages.mjs");
+	const toolsCli = resolve(rootDir, "tools/asset-cooker/cli.mjs");
+	if (!existsSync(verifyPath) || !existsSync(toolsCli)) return {
+		applicable: false,
+		ok: null,
+		reason: "Monorepo tools/asset-cooker or scripts/verify-packages.mjs not present."
+	};
+	if (!isTrustedMonorepoScript(rootDir, "scripts/verify-packages.mjs", ["scripts/build-packages.mjs"], options)) return {
+		applicable: false,
+		ok: null,
+		reason: "Skipped executing workspace parity script outside trusted monorepo runtime."
+	};
+	try {
+		const mod = await import(pathToFileURL(verifyPath).href);
+		if (typeof mod.verifyCliCookerParity !== "function") return {
+			applicable: false,
+			ok: null,
+			reason: "scripts/verify-packages.mjs does not export verifyCliCookerParity."
+		};
+		const res = mod.verifyCliCookerParity(rootDir);
+		return {
+			applicable: true,
+			ok: Boolean(res.ok),
+			checkedCount: res.checkedCount,
+			...res.ok ? {} : {
+				errors: res.errors,
+				fix: "node scripts/build-packages.mjs --sync-cooker-only"
+			}
+		};
+	} catch (err) {
+		return {
+			applicable: false,
+			ok: null,
+			reason: err instanceof Error ? err.message : String(err)
+		};
+	}
+}
+function checkWasmLockParity(rootDir, wasmInfo) {
+	const lockPath = resolve(rootDir, "gerry.lock.json");
+	if (!existsSync(lockPath)) return {
+		applicable: false,
+		ok: null,
+		reason: "No gerry.lock.json present in project root."
+	};
+	try {
+		const { lock } = loadLockFile(rootDir, lockPath);
+		const lockSimAbi = parseAbiVersionWord(lock.abiVersion, EXPECTED_ABI_VERSION);
+		const lockDspAbi = parseAbiVersionWord(lock.dspAbiVersion, EXPECTED_DSP_ABI_VERSION);
+		const simMajor = lockSimAbi >>> 16 & 65535;
+		const dspMajor = lockDspAbi >>> 16 & 65535;
+		if (simMajor !== EXPECTED_ABI_VERSION_MAJOR || dspMajor !== EXPECTED_DSP_ABI_VERSION_MAJOR) return {
+			applicable: true,
+			ok: false,
+			code: "GE_ABI_MAJOR_MISMATCH",
+			reason: `gerry.lock.json ABI major mismatch: sim=${formatAbiVersionHex(lockSimAbi)} (major ${simMajor} !== expected ${EXPECTED_ABI_VERSION_MAJOR}), dsp=${formatAbiVersionHex(lockDspAbi)} (major ${dspMajor} !== expected ${EXPECTED_DSP_ABI_VERSION_MAJOR}).`,
+			fix: ABI_MAJOR_MISMATCH_REMEDIATION.hint,
+			engine: lock.engine,
+			abiVersion: lock.abiVersion,
+			dspAbiVersion: lock.dspAbiVersion,
+			expectedAbiVersion: formatAbiVersionHex(EXPECTED_ABI_VERSION),
+			expectedDspAbiVersion: formatAbiVersionHex(EXPECTED_DSP_ABI_VERSION),
+			fileCount: lock.files.length,
+			wasmPresent: Boolean(wasmInfo.hash)
+		};
+		return {
+			applicable: true,
+			ok: Boolean(wasmInfo.hash) || lock.files.length > 0,
+			engine: lock.engine,
+			abiVersion: lock.abiVersion,
+			dspAbiVersion: lock.dspAbiVersion,
+			expectedAbiVersion: formatAbiVersionHex(EXPECTED_ABI_VERSION),
+			expectedDspAbiVersion: formatAbiVersionHex(EXPECTED_DSP_ABI_VERSION),
+			fileCount: lock.files.length,
+			wasmPresent: Boolean(wasmInfo.hash)
+		};
+	} catch (err) {
+		return {
+			applicable: true,
+			ok: false,
+			reason: err instanceof Error ? err.message : String(err),
+			fix: "gerry wasm ensure"
+		};
+	}
+}
+/**
+* Computes the deterministic 5-way SHA-256 truth manifest (`abiHash`, `schemaHash`,
+* `contextHash`, `cookerHash`, `wasmHash`) and runs applicable in-process parity checks.
+* Never fails if optional Rust/Cargo or monorepo scripts are absent outside a monorepo.
+*/
+async function computeTruthManifest(options = {}) {
+	const cwd = resolve(options.cwd ?? process.cwd());
+	const rootDir = resolveCanonicalPath$2(options.root ? resolve(cwd, options.root) : findProjectRoot(cwd));
+	const isMonorepo = existsSync(resolve(rootDir, "crates/gerry-abi/src")) || existsSync(resolve(rootDir, "scripts/gen-schemas.mjs")) || existsSync(resolve(rootDir, "tools/asset-cooker/cli.mjs"));
+	const abiHash = computeAbiHash(rootDir);
+	const schemaInfo = computeSchemaHash(rootDir, options);
+	const contextInfo = computeContextHash(rootDir, options);
+	const cookerInfo = computeCookerHash(rootDir, options);
+	const wasmInfo = computeWasmHash(rootDir, options);
+	const parity = options.verifyParity !== false ? {
+		abi: await checkAbiParity(rootDir, options),
+		schemas: await checkSchemasParity(rootDir, options),
+		context: await checkContextParity(rootDir, options),
+		cooker: await checkCookerParity(rootDir, options),
+		wasm: checkWasmLockParity(rootDir, wasmInfo)
+	} : {
+		abi: {
+			applicable: false,
+			ok: null,
+			reason: "Parity verification disabled."
+		},
+		schemas: {
+			applicable: false,
+			ok: null,
+			reason: "Parity verification disabled."
+		},
+		context: {
+			applicable: false,
+			ok: null,
+			reason: "Parity verification disabled."
+		},
+		cooker: {
+			applicable: false,
+			ok: null,
+			reason: "Parity verification disabled."
+		},
+		wasm: {
+			applicable: false,
+			ok: null,
+			reason: "Parity verification disabled."
+		}
+	};
+	const hashes = {
+		abiHash,
+		schemaHash: schemaInfo.hash,
+		contextHash: contextInfo.hash,
+		cookerHash: cookerInfo.hash,
+		wasmHash: wasmInfo.hash
+	};
+	const truthHash = sha256Buffer(Buffer.from(JSON.stringify(canonicalizeJson(hashes)), "utf8"));
+	return {
+		ok: Object.values(parity).every((check) => !check.applicable || check.ok !== false),
+		schema: "gerry.truth-manifest/1",
+		rootDir,
+		isMonorepo,
+		truthHash,
+		...hashes,
+		sources: {
+			schemaSource: schemaInfo.source,
+			schemaFileCount: schemaInfo.fileCount,
+			contextFileCount: contextInfo.fileCount,
+			cookerFileCount: cookerInfo.fileCount,
+			wasmFileCount: wasmInfo.fileCount,
+			wasmDir: wasmInfo.wasmDir
+		},
+		parity
+	};
+}
+var __dirname$5, TRUSTED_MONOREPO_ROOT, ABI_MAJOR_MISMATCH_REMEDIATION;
+var init_truth_index = __esmMin((() => {
+	init_constants();
+	init_fs_utils();
+	init_json_envelope();
+	init_lock();
+	init_scene_validator();
+	__dirname$5 = dirname(fileURLToPath(import.meta.url));
+	TRUSTED_MONOREPO_ROOT = resolveCanonicalPath$2(resolve(__dirname$5, "../../.."));
+	ABI_MAJOR_MISMATCH_REMEDIATION = Object.freeze({
+		code: "GE_ABI_MAJOR_MISMATCH",
+		severity: "error",
+		path: "/",
+		message: `ABI major version mismatch between project gerry.lock.json/Wasm and Gerry Engine ABI v${EXPECTED_ABI_VERSION_MAJOR} (expected ${formatAbiVersionHex(EXPECTED_ABI_VERSION)}).`,
+		hint: "Run `gerry upgrade --migrate-abi` to migrate gerry.lock.json and scan for v3->v4 changes, then run `gerry wasm ensure` (or `gerry wasm fetch --force`)."
+	});
+}));
+// packages/cli/src/wasm.mjs
+function isTruthyFlag(val) {
+	return val === "1" || val === "true" || val === "yes";
+}
+async function getWasmStatus(options = {}) {
+	const env = options.env ?? process.env;
+	const projectRoot = resolve(options.projectRoot ?? findProjectRoot(options.cwd ?? process.cwd()));
+	const { config } = loadGerryConfig(projectRoot, options.configPath);
+	const allowCustomRepo = Boolean(options.allowCustomRepo || isTruthyFlag(env.GERRY_ALLOW_CUSTOM_REPO));
+	const { lock, lockPath } = loadLockFile(projectRoot, options.lockPath, {
+		config,
+		allowCustomRepo,
+		allowedRepos: options.allowedRepos,
+		allowedSignerWorkflows: options.allowedSignerWorkflows
+	});
+	const cacheDir = resolveWasmCacheDir(projectRoot, lock, options, config);
+	const activeDir = env.GERRY_WASM_DIR?.trim() ? resolve(projectRoot, env.GERRY_WASM_DIR.trim()) : cacheDir;
+	const files = [];
+	let allPresent = true;
+	let allValid = true;
+	for (const file of lock.files) {
+		const filePath = resolveSafeArtifactPath$1(activeDir, file.name);
+		const present = Boolean(filePath && existsSync(filePath));
+		let actualSha256 = null;
+		let actualBytes = 0;
+		let shaMatch = false;
+		if (present && filePath) {
+			actualBytes = statSync(filePath).size;
+			actualSha256 = await sha256File(filePath);
+			shaMatch = Boolean(file.sha256 && actualSha256 === file.sha256);
+		} else if (!file.optional) allPresent = false;
+		if (!shaMatch && (!file.optional || present)) allValid = false;
+		files.push({
+			role: file.role,
+			name: file.name,
+			optional: Boolean(file.optional),
+			path: filePath,
+			present,
+			expectedBytes: file.bytes,
+			actualBytes,
+			expectedSha256: file.sha256,
+			actualSha256,
+			shaMatch
+		});
+	}
+	const stamp = readVerifiedStamp(projectRoot, lock);
+	return {
+		projectRoot,
+		lockPath,
+		engine: lock.engine,
+		tag: lock.tag,
+		repo: lock.repo,
+		wasmDir: activeDir,
+		envOverride: env.GERRY_WASM_DIR?.trim() || null,
+		mirror: env.GERRY_WASM_MIRROR?.trim() || null,
+		offline: isTruthyFlag(env.GERRY_OFFLINE),
+		strict: isTruthyFlag(env.GERRY_STRICT),
+		allPresent,
+		allValid,
+		attestedStamp: stamp,
+		files
+	};
+}
+var init_wasm = __esmMin((() => {
+	init_constants();
+	init_fs_utils();
+	init_lock();
+}));
+var init_bugreport = __esmMin((() => {
+	init_abi_constants_generated();
+	init_constants();
+	init_doctor();
+	init_fs_utils();
+	init_lock();
+	init_scene_validator();
+	init_truth_index();
+	init_wasm();
+	dirname(fileURLToPath(import.meta.url));
+	createRequire(import.meta.url)("../package.json");
+}));
+// packages/cli/src/cook.mjs
+function getBundleCookerSync() {
+	if (!defaultBundleCookerModule || typeof defaultBundleCookerModule.cookSceneBundleFile !== "function") throw new Error("Could not locate bundle/cook-bundle.mjs alongside @gerry-engine/cli or monorepo tools.");
+	return defaultBundleCookerModule.cookSceneBundleFile;
+}
+function deriveDefaultBundleOutPath(absScenePath) {
+	if (/\.gscene\.json$/i.test(absScenePath)) return absScenePath.replace(/\.gscene\.json$/i, ".gscnb");
+	if (/\.json$/i.test(absScenePath)) return absScenePath.replace(/\.json$/i, ".gscnb");
+	return `${absScenePath}.gscnb`;
+}
+function normalizeCompare(p) {
+	return process.platform === "win32" ? p.toLowerCase() : p;
+}
+function resolveCanonicalPath$1(targetPath) {
+	let current = resolve(targetPath);
+	const tail = [];
+	while (!existsSync(current)) {
+		const parent = dirname(current);
+		if (parent === current) return resolve(targetPath);
+		tail.unshift(basename(current));
+		current = parent;
+	}
+	const realBase = realpathSync(current);
+	return tail.length === 0 ? realBase : resolve(realBase, ...tail);
+}
+function isPathWithinRoot$1(candidatePath, rootDir) {
+	const canonicalRoot = resolveCanonicalPath$1(rootDir);
+	const canonicalCandidate = resolveCanonicalPath$1(candidatePath);
+	const normRoot = normalizeCompare(canonicalRoot);
+	const normCandidate = normalizeCompare(canonicalCandidate);
+	const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`;
+	return normCandidate === normRoot || normCandidate.startsWith(prefix);
+}
+function resolveAssetCookerPath(options = {}) {
+	if (typeof options.cookerPath === "string" && options.cookerPath.trim().length > 0) {
+		const explicit = resolve(options.cwd ?? process.cwd(), options.cookerPath);
+		if (!existsSync(explicit)) throw new Error(`Asset cooker CLI not found at '${explicit}'.`);
+		return explicit;
+	}
+	const candidates = getCliResourceCandidates("cooker", "cli.mjs", {
+		projectRoot: resolve(options.projectRoot ?? findProjectRoot(options.cwd ?? process.cwd())),
+		root: options.root,
+		cwd: options.cwd,
+		env: options.env
+	});
+	for (const candidate of candidates) if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
+	throw new Error(`Could not locate tools/asset-cooker/cli.mjs or bundled cooker/cli.mjs (searched: ${candidates.join(", ")}).`);
+}
+function buildCookerArgs(subcommand, rawArgs = []) {
+	if (!Object.prototype.hasOwnProperty.call(COOKER_ALLOWED_FLAGS, subcommand)) throw new Error(`Unsupported cook asset target '${subcommand}'. Expected collision, vat, mesh, ktx2, gltf, or self-test.`);
+	const spec = COOKER_ALLOWED_FLAGS[subcommand];
+	const forwarded = [subcommand === "self-test" ? "--self-test" : `--cook-${subcommand}`];
+	const positionals = [];
+	let json = false;
+	let timing = false;
+	let quiet = false;
+	let afterDoubleDash = false;
+	for (let i = 0; i < rawArgs.length; i++) {
+		const arg = rawArgs[i];
+		if (typeof arg !== "string" || CONTROL_CHAR_RE$5.test(arg)) throw new Error(`Invalid cook argument containing control characters.`);
+		if (!afterDoubleDash && arg === "--") {
+			afterDoubleDash = true;
+			forwarded.push("--");
+			continue;
+		}
+		if (afterDoubleDash) {
+			positionals.push(arg);
+			forwarded.push(arg);
+			continue;
+		}
+		if (arg === "--json") {
+			json = true;
+			forwarded.push("--json");
+			continue;
+		}
+		if (arg === "--timing") {
+			timing = true;
+			forwarded.push("--timing");
+			continue;
+		}
+		if (arg === "--quiet" || arg === "-q") {
+			quiet = true;
+			continue;
+		}
+		if (arg === "--help" || arg === "-h") return {
+			cookerArgs: ["--help"],
+			json,
+			timing,
+			quiet,
+			help: true
+		};
+		const eqIdx = arg.indexOf("=");
+		const flag = eqIdx > 0 && arg.startsWith("--") ? arg.slice(0, eqIdx) : arg;
+		const inlineVal = eqIdx > 0 && arg.startsWith("--") ? arg.slice(eqIdx + 1) : void 0;
+		if (spec.bool.has(flag)) {
+			if (inlineVal !== void 0) throw new Error(`Boolean flag '${flag}' does not accept a value.`);
+			forwarded.push(flag);
+			continue;
+		}
+		if (spec.value.has(flag)) {
+			let val = inlineVal;
+			if (val === void 0) {
+				val = rawArgs[++i];
+				if (val === void 0 || val === "" || val.startsWith("-")) throw new Error(`Missing or invalid value for '${flag}'.`);
+			} else if (val.length === 0 || CONTROL_CHAR_RE$5.test(val)) throw new Error(`Missing or invalid value for '${flag}'.`);
+			if (CONTROL_CHAR_RE$5.test(val)) throw new Error(`Invalid control character in value for '${flag}'.`);
+			forwarded.push(flag, val);
+			continue;
+		}
+		if (arg.startsWith("-")) throw new Error(`Unsupported flag '${arg}' for 'gerry cook ${subcommand}'.`);
+		positionals.push(arg);
+		forwarded.push(arg);
+	}
+	if (subcommand === "self-test") {
+		if (positionals.length !== 0) throw new Error(`'gerry cook self-test' does not accept positional arguments, got ${positionals.length}.`);
+	} else if (positionals.length !== 2) throw new Error(`'gerry cook ${subcommand}' requires exactly 2 positional paths (<input> <output>), got ${positionals.length}.`);
+	if (subcommand === "vat" && !forwarded.includes("--clips")) throw new Error(`'gerry cook vat' requires '--clips <spec>'.`);
+	return {
+		cookerArgs: forwarded,
+		json,
+		timing,
+		quiet,
+		help: false
+	};
+}
+function validateSceneManifest(scene, options = {}) {
+	const rootDir = resolveCanonicalPath$1(options.rootDir ?? process.cwd());
+	const sceneDir = resolveCanonicalPath$1(options.sceneDir ?? rootDir);
+	let manifestShapes = options.manifestShapes;
+	if (!manifestShapes && typeof options.manifest === "string" && options.manifest.length > 0) manifestShapes = loadManifestShapeNamesPassive(options.manifest, rootDir);
+	const result = validateSceneDocument(scene, {
+		rootDir,
+		sceneDir,
+		strict: Boolean(options.strict),
+		manifestShapes
+	});
+	if (!result.ok) {
+		const firstErr = result.diagnostics.find((d) => d.severity === "error") ?? result.diagnostics[0];
+		const err = new Error(firstErr?.message ?? "Scene validation failed.");
+		err.validation = result;
+		throw err;
+	}
+	return {
+		status: "ok",
+		schema: result.schema,
+		dim: result.dim,
+		rootDir: result.rootDir,
+		assetCount: result.assetCount,
+		entityCount: result.entityCount,
+		collisionGroupCount: result.collisionGroupCount,
+		audioEmitterCount: result.audioEmitterCount,
+		gcolFiles: result.gcolFiles,
+		vatFiles: result.vatFiles,
+		diagnostics: result.diagnostics,
+		warnings: result.warnings,
+		warningCount: result.warningCount,
+		errorCount: result.errorCount,
+		strict: result.strict
+	};
+}
+function cookScene(scenePathRaw, options = {}) {
+	if (typeof scenePathRaw !== "string" || scenePathRaw.trim().length === 0) throw new Error("Missing required scene file path (<path/to/scene.gscene.json>).");
+	if (CONTROL_CHAR_RE$5.test(scenePathRaw)) throw new Error("Refusing scene path containing NUL or ASCII control characters.");
+	if (scenePathRaw.startsWith("-")) throw new Error(`Refusing scene path starting with '-': ${scenePathRaw}`);
+	const cwd = resolve(options.cwd ?? process.cwd());
+	const absScenePath = resolve(cwd, scenePathRaw);
+	const rootDir = options.root ? resolve(cwd, options.root) : dirname(absScenePath);
+	if (options.root) {
+		if (CONTROL_CHAR_RE$5.test(options.root)) throw new Error("Invalid --root directory path.");
+		if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) throw new Error(`--root directory not found: '${rootDir}'.`);
+		if (!isPathWithinRoot$1(absScenePath, rootDir)) throw new Error(`Refusing scene manifest outside --root boundary (${resolveCanonicalPath$1(rootDir)}): ${absScenePath}`);
+	}
+	if (!existsSync(absScenePath) || !statSync(absScenePath).isFile()) throw new Error(`Scene manifest file not found: '${absScenePath}'.`);
+	let parsed;
+	try {
+		parsed = JSON.parse(readFileSync(absScenePath, "utf8"));
+		assertNoPrototypePollution$1(parsed, absScenePath);
+	} catch (err) {
+		throw new Error(`Failed to parse scene JSON '${absScenePath}': ${err instanceof Error ? err.message : String(err)}`);
+	}
+	const baseResult = {
+		...validateSceneManifest(parsed, {
+			rootDir,
+			sceneDir: dirname(absScenePath),
+			strict: options.strict,
+			manifest: options.manifest,
+			manifestShapes: options.manifestShapes
+		}),
+		scenePath: resolveCanonicalPath$1(absScenePath)
+	};
+	if (!(Boolean(options.bundle) || typeof options.bundleOut === "string")) return baseResult;
+	const outRaw = typeof options.bundle === "string" && options.bundle.trim().length > 0 ? options.bundle : typeof options.bundleOut === "string" && options.bundleOut.trim().length > 0 ? options.bundleOut : deriveDefaultBundleOutPath(absScenePath);
+	if (CONTROL_CHAR_RE$5.test(outRaw)) throw new Error("Refusing --bundle output path containing NUL or ASCII control characters.");
+	if (outRaw.startsWith("-")) throw new Error(`Refusing --bundle output path starting with '-': ${outRaw}`);
+	const absOutPath = resolve(cwd, outRaw);
+	if (options.root && !isPathWithinRoot$1(absOutPath, rootDir)) throw new Error(`Refusing --bundle output outside --root boundary (${resolveCanonicalPath$1(rootDir)}): ${absOutPath}`);
+	const bundleResult = getBundleCookerSync()(absScenePath, absOutPath, { rootDir });
+	return {
+		...baseResult,
+		bundle: bundleResult
+	};
+}
+function cookBundle(scenePathRaw, outPathOrOptions, maybeOptions) {
+	let outPathRaw;
+	let options;
+	if (typeof outPathOrOptions === "string") {
+		outPathRaw = outPathOrOptions;
+		options = maybeOptions ?? {};
+	} else {
+		options = outPathOrOptions ?? {};
+		outPathRaw = options.out ?? options.outPath;
+	}
+	if (typeof scenePathRaw !== "string" || scenePathRaw.trim().length === 0) throw new Error("Missing required scene file path (<path/to/scene.gscene.json>).");
+	if (CONTROL_CHAR_RE$5.test(scenePathRaw)) throw new Error("Refusing scene path containing NUL or ASCII control characters.");
+	if (scenePathRaw.startsWith("-")) throw new Error(`Refusing scene path starting with '-': ${scenePathRaw}`);
+	const cwd = resolve(options.cwd ?? process.cwd());
+	const absScenePath = resolve(cwd, scenePathRaw);
+	const rootDir = options.root ? resolve(cwd, options.root) : dirname(absScenePath);
+	if (options.root) {
+		if (CONTROL_CHAR_RE$5.test(options.root)) throw new Error("Invalid --root directory path.");
+		if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) throw new Error(`--root directory not found: '${rootDir}'.`);
+		if (!isPathWithinRoot$1(absScenePath, rootDir)) throw new Error(`Refusing scene manifest outside --root boundary (${resolveCanonicalPath$1(rootDir)}): ${absScenePath}`);
+	}
+	if (!existsSync(absScenePath) || !statSync(absScenePath).isFile()) throw new Error(`Scene manifest file not found: '${absScenePath}'.`);
+	let parsed;
+	try {
+		parsed = JSON.parse(readFileSync(absScenePath, "utf8"));
+		assertNoPrototypePollution$1(parsed, absScenePath);
+	} catch (err) {
+		throw new Error(`Failed to parse scene JSON '${absScenePath}': ${err instanceof Error ? err.message : String(err)}`);
+	}
+	validateSceneManifest(parsed, {
+		rootDir,
+		sceneDir: dirname(absScenePath),
+		strict: options.strict,
+		manifest: options.manifest,
+		manifestShapes: options.manifestShapes
+	});
+	const effectiveOut = outPathRaw ?? deriveDefaultBundleOutPath(absScenePath);
+	if (typeof effectiveOut !== "string" || effectiveOut.trim().length === 0) throw new Error("Invalid --out bundle output path.");
+	if (CONTROL_CHAR_RE$5.test(effectiveOut)) throw new Error("Refusing output path containing NUL or ASCII control characters.");
+	if (effectiveOut.startsWith("-")) throw new Error(`Refusing output path starting with '-': ${effectiveOut}`);
+	const absOutPath = resolve(cwd, effectiveOut);
+	if (options.root && !isPathWithinRoot$1(absOutPath, rootDir)) throw new Error(`Refusing bundle output outside --root boundary (${resolveCanonicalPath$1(rootDir)}): ${absOutPath}`);
+	return getBundleCookerSync()(absScenePath, absOutPath, {
+		rootDir,
+		checkOnly: Boolean(options.check)
+	});
+}
+function parseCookSceneArgs(args) {
+	let root;
+	let bundle = false;
+	let bundleOut;
+	let strict = false;
+	let manifest;
+	let timing = false;
+	let json = false;
+	let quiet = false;
+	let help = false;
+	const positionals = [];
+	let afterDoubleDash = false;
+	for (let i = 0; i < args.length; i++) {
+		const raw = args[i];
+		if (!afterDoubleDash && raw === "--") {
+			afterDoubleDash = true;
+			continue;
+		}
+		if (afterDoubleDash) {
+			positionals.push(raw);
+			continue;
+		}
+		if (raw === "--help" || raw === "-h") {
+			help = true;
+			continue;
+		}
+		if (raw === "--json") {
+			json = true;
+			continue;
+		}
+		if (raw === "--timing") {
+			timing = true;
+			continue;
+		}
+		if (raw === "--strict") {
+			strict = true;
+			continue;
+		}
+		if (raw === "--quiet" || raw === "-q") {
+			quiet = true;
+			continue;
+		}
+		const eqIdx = raw.indexOf("=");
+		const flag = eqIdx > 0 && raw.startsWith("--") ? raw.slice(0, eqIdx) : raw;
+		const inlineVal = eqIdx > 0 && argValueStartsWith(raw) ? raw.slice(eqIdx + 1) : void 0;
+		if (flag === "--root") {
+			const val = inlineVal !== void 0 ? inlineVal : args[++i];
+			if (!val || val.startsWith("-")) throw new Error("Missing or invalid directory path for --root.");
+			root = val;
+			continue;
+		}
+		if (flag === "--manifest") {
+			const val = inlineVal !== void 0 ? inlineVal : args[++i];
+			if (!val || val.startsWith("-")) throw new Error("Missing or invalid file path for --manifest.");
+			manifest = val;
+			continue;
+		}
+		if (flag === "--bundle") {
+			bundle = true;
+			if (inlineVal !== void 0) {
+				if (!inlineVal || CONTROL_CHAR_RE$5.test(inlineVal)) throw new Error("Missing or invalid output path for --bundle=.");
+				bundleOut = inlineVal;
+			} else {
+				const next = args[i + 1];
+				const looksLikeInputScene = typeof next === "string" && /\.gscene\.json$/i.test(next);
+				const looksLikeOutBundle = typeof next === "string" && /\.gscnb$/i.test(next);
+				if (next !== void 0 && !next.startsWith("-") && (looksLikeOutBundle || !looksLikeInputScene && positionals.length >= 1)) {
+					bundleOut = next;
+					i += 1;
+				}
+			}
+			continue;
+		}
+		if (raw.startsWith("-")) throw new Error(`Unknown flag '${raw}' for 'gerry cook scene'.`);
+		positionals.push(raw);
+	}
+	return {
+		root,
+		bundle,
+		bundleOut,
+		strict,
+		manifest,
+		timing,
+		json,
+		quiet,
+		help,
+		positionals
+	};
+}
+function parseCookBundleArgs(args) {
+	let root;
+	let out;
+	let manifest;
+	let check = false;
+	let strict = false;
+	let timing = false;
+	let json = false;
+	let quiet = false;
+	let help = false;
+	const positionals = [];
+	let afterDoubleDash = false;
+	for (let i = 0; i < args.length; i++) {
+		const raw = args[i];
+		if (!afterDoubleDash && raw === "--") {
+			afterDoubleDash = true;
+			continue;
+		}
+		if (afterDoubleDash) {
+			positionals.push(raw);
+			continue;
+		}
+		if (raw === "--help" || raw === "-h") {
+			help = true;
+			continue;
+		}
+		if (raw === "--json") {
+			json = true;
+			continue;
+		}
+		if (raw === "--timing") {
+			timing = true;
+			continue;
+		}
+		if (raw === "--strict") {
+			strict = true;
+			continue;
+		}
+		if (raw === "--quiet" || raw === "-q") {
+			quiet = true;
+			continue;
+		}
+		if (raw === "--check") {
+			check = true;
+			continue;
+		}
+		const eqIdx = raw.indexOf("=");
+		const flag = eqIdx > 0 && raw.startsWith("--") ? raw.slice(0, eqIdx) : raw;
+		const inlineVal = eqIdx > 0 && argValueStartsWith(raw) ? raw.slice(eqIdx + 1) : void 0;
+		if (flag === "--root") {
+			const val = inlineVal !== void 0 ? inlineVal : args[++i];
+			if (!val || val.startsWith("-")) throw new Error("Missing or invalid directory path for --root.");
+			root = val;
+			continue;
+		}
+		if (flag === "--out") {
+			const val = inlineVal !== void 0 ? inlineVal : args[++i];
+			if (!val || val.startsWith("-")) throw new Error("Missing or invalid output path for --out.");
+			out = val;
+			continue;
+		}
+		if (flag === "--manifest") {
+			const val = inlineVal !== void 0 ? inlineVal : args[++i];
+			if (!val || val.startsWith("-")) throw new Error("Missing or invalid file path for --manifest.");
+			manifest = val;
+			continue;
+		}
+		if (raw.startsWith("-")) throw new Error(`Unknown flag '${raw}' for 'gerry cook bundle'.`);
+		positionals.push(raw);
+	}
+	return {
+		root,
+		out,
+		manifest,
+		check,
+		strict,
+		timing,
+		json,
+		quiet,
+		help,
+		positionals
+	};
+}
+function argValueStartsWith(raw) {
+	return raw.startsWith("--");
+}
+/**
+* Programmatic silent wrapper for `gerry cook <subcommand>` that NEVER touches `stdio: 'inherit'`
+* and NEVER prints directly to stdout/stderr, returning a canonical `CliJsonEnvelope`.
+*/
+async function runCookProgrammatic(argv, options = {}) {
+	const startedAt = performance.now();
+	const [sub, ...rest] = Array.isArray(argv) ? argv : [];
+	const cwd = options.cwd ?? process.cwd();
+	const wantsTiming = rest.includes("--timing") || Boolean(options.timing);
+	if (!sub || !COOK_SUBCOMMANDS.has(sub)) return buildCliJsonEnvelope({
+		command: "cook",
+		ok: false,
+		summary: null,
+		diagnostics: [{
+			code: "GE_COOK_SUBCOMMAND",
+			severity: "error",
+			path: "/",
+			message: `Unknown 'gerry cook' target '${sub ?? ""}'. Expected collision|vat|mesh|ktx2|gltf|self-test|scene|bundle.`
+		}],
+		timing: wantsTiming,
+		durationMs: performance.now() - startedAt,
+		baseDir: cwd
+	});
+	if (sub === "scene") {
+		let parsed;
+		try {
+			parsed = parseCookSceneArgs(rest);
+			if (parsed.positionals.length !== 1) throw new Error(`'gerry cook scene' expects exactly 1 <scene.gscene.json> path, got ${parsed.positionals.length}.`);
+			const summary = cookScene(parsed.positionals[0], {
+				cwd,
+				root: parsed.root ?? options.root,
+				bundle: parsed.bundleOut ?? parsed.bundle,
+				strict: parsed.strict || options.strict,
+				manifest: parsed.manifest ?? options.manifest
+			});
+			const diagnostics = summary.diagnostics ?? [];
+			const { diagnostics: _omitDiags, warnings: _omitWarnings, ...cleanSummary } = summary;
+			return buildCliJsonEnvelope({
+				command: "cook scene",
+				ok: true,
+				summary: cleanSummary,
+				diagnostics,
+				timing: Boolean(parsed.timing || options.timing),
+				durationMs: performance.now() - startedAt,
+				baseDir: summary.rootDir ?? cwd
+			});
+		} catch (err) {
+			return buildCliJsonEnvelope({
+				command: "cook scene",
+				ok: false,
+				summary: null,
+				diagnostics: err?.validation?.diagnostics ?? [{
+					code: "GE_COOK_SCENE_ERROR",
+					severity: "error",
+					path: "/",
+					message: err instanceof Error ? err.message : String(err)
+				}],
+				timing: Boolean(parsed?.timing || wantsTiming),
+				durationMs: performance.now() - startedAt,
+				baseDir: parsed?.root ? resolve(cwd, parsed.root) : cwd
+			});
+		}
+	}
+	if (sub === "bundle") {
+		let parsed;
+		try {
+			parsed = parseCookBundleArgs(rest);
+			if (parsed.positionals.length !== 1 && !(parsed.positionals.length === 2 && !parsed.out)) throw new Error(`'gerry cook bundle' expects <scene.gscene.json> [--out <out.gscnb>], got ${parsed.positionals.length} positional args.`);
+			const inScene = parsed.positionals[0];
+			const outPath = parsed.out ?? parsed.positionals[1];
+			const absScene = resolve(cwd, inScene);
+			const rootDir = parsed.root ? resolve(cwd, parsed.root) : dirname(absScene);
+			let validationSummary = null;
+			if (existsSync(absScene) && statSync(absScene).isFile()) try {
+				const rawObj = JSON.parse(readFileSync(absScene, "utf8"));
+				assertNoPrototypePollution$1(rawObj, absScene);
+				if (isPathWithinRoot$1(absScene, rootDir)) validationSummary = validateSceneManifest(rawObj, {
+					rootDir,
+					sceneDir: dirname(absScene),
+					strict: parsed.strict || options.strict,
+					manifest: parsed.manifest ?? options.manifest
+				});
+			} catch {}
+			const summary = cookBundle(inScene, outPath, {
+				cwd,
+				root: parsed.root ?? options.root,
+				check: parsed.check,
+				strict: parsed.strict || options.strict,
+				manifest: parsed.manifest ?? options.manifest
+			});
+			return buildCliJsonEnvelope({
+				command: "cook bundle",
+				ok: true,
+				summary,
+				diagnostics: validationSummary?.diagnostics ?? [],
+				timing: Boolean(parsed.timing || options.timing),
+				durationMs: performance.now() - startedAt,
+				baseDir: summary.rootDir ?? cwd
+			});
+		} catch (err) {
+			return buildCliJsonEnvelope({
+				command: "cook bundle",
+				ok: false,
+				summary: null,
+				diagnostics: err?.validation?.diagnostics ?? [{
+					code: "GE_COOK_BUNDLE_ERROR",
+					severity: "error",
+					path: "/",
+					message: err instanceof Error ? err.message : String(err)
+				}],
+				timing: Boolean(parsed?.timing || wantsTiming),
+				durationMs: performance.now() - startedAt,
+				baseDir: parsed?.root ? resolve(cwd, parsed.root) : cwd
+			});
+		}
+	}
+	let built;
+	try {
+		built = buildCookerArgs(sub, rest);
+	} catch (err) {
+		return buildCliJsonEnvelope({
+			command: `cook ${sub}`,
+			ok: false,
+			summary: null,
+			diagnostics: [{
+				code: "GE_COOK_ARGS",
+				severity: "error",
+				path: "/",
+				message: err instanceof Error ? err.message : String(err)
+			}],
+			timing: wantsTiming,
+			durationMs: performance.now() - startedAt,
+			baseDir: cwd
+		});
+	}
+	const cookerPath = resolveAssetCookerPath(options);
+	const bundledMaterialsPath = resolve(dirname(cookerPath), "collision-materials.json");
+	const effectiveCookerArgs = [...built.cookerArgs];
+	if (sub === "collision" && !built.help && !effectiveCookerArgs.includes("--materials") && !effectiveCookerArgs.includes("--root") && existsSync(bundledMaterialsPath)) effectiveCookerArgs.push("--materials", bundledMaterialsPath);
+	if (!built.help && !effectiveCookerArgs.includes("--json")) effectiveCookerArgs.push("--json");
+	if (!built.help && (built.timing || options.timing) && !effectiveCookerArgs.includes("--timing")) effectiveCookerArgs.push("--timing");
+	const proc = (options.spawnSync ?? spawnSync)(process.execPath, [cookerPath, ...effectiveCookerArgs], {
+		cwd,
+		encoding: "utf8",
+		stdio: "pipe"
+	});
+	if (proc?.error) return buildCliJsonEnvelope({
+		command: `cook ${sub}`,
+		ok: false,
+		summary: null,
+		diagnostics: [{
+			code: "GE_COOK_SPAWN_ERROR",
+			severity: "error",
+			path: "/",
+			message: `Failed to invoke asset-cooker '${cookerPath}': ${proc.error.message}`
+		}],
+		timing: Boolean(built.timing || options.timing),
+		durationMs: performance.now() - startedAt,
+		baseDir: cwd
+	});
+	const stdoutText = typeof proc?.stdout === "string" ? proc.stdout.trim() : "";
+	if (stdoutText.length > 0) try {
+		const parsedEnvelope = JSON.parse(stdoutText);
+		if (parsedEnvelope && typeof parsedEnvelope === "object" && "schemaVersion" in parsedEnvelope) return parsedEnvelope;
+	} catch {}
+	const stderrText = typeof proc?.stderr === "string" ? proc.stderr.trim() : "";
+	return buildCliJsonEnvelope({
+		command: `cook ${sub}`,
+		ok: proc?.status === 0,
+		summary: null,
+		diagnostics: proc?.status === 0 ? [] : [{
+			code: "GE_COOK_ERROR",
+			severity: "error",
+			path: "/",
+			message: stderrText || stdoutText || `Asset cooker failed with status ${String(proc?.status ?? 1)}.`
+		}],
+		timing: Boolean(built.timing || options.timing),
+		durationMs: performance.now() - startedAt,
+		baseDir: cwd
+	});
+}
+var CONTROL_CHAR_RE$5, COOK_SUBCOMMANDS, defaultBundleCookerPath, defaultBundleCookerModule, COOKER_ALLOWED_FLAGS;
+var init_cook = __esmMin((async () => {
+	init_constants();
+	init_fs_utils();
+	init_json_envelope();
+	init_scene_validator();
+	dirname(fileURLToPath(import.meta.url));
+	CONTROL_CHAR_RE$5 = /[\x00-\x1f\x7f]/;
+	COOK_SUBCOMMANDS = /* @__PURE__ */ new Set([
+		"collision",
+		"vat",
+		"mesh",
+		"scene",
+		"bundle",
+		"ktx2",
+		"gltf",
+		"self-test"
+	]);
+	defaultBundleCookerPath = getCliResourceCandidates("cooker", "bundle/cook-bundle.mjs").find((candidate) => existsSync(candidate));
+	defaultBundleCookerModule = defaultBundleCookerPath ? await import(pathToFileURL(defaultBundleCookerPath).href) : null;
+	COOKER_ALLOWED_FLAGS = {
+		collision: {
+			value: /* @__PURE__ */ new Set([
+				"--dim",
+				"--profile",
+				"--ppm",
+				"--ldtk-map",
+				"--materials",
+				"--collision-layer",
+				"--root"
+			]),
+			bool: /* @__PURE__ */ new Set(["--check"])
+		},
+		vat: {
+			value: /* @__PURE__ */ new Set([
+				"--clips",
+				"--fps",
+				"--max-verts",
+				"--budget",
+				"--normals",
+				"--precision",
+				"--supercompression",
+				"--root-motion",
+				"--event",
+				"--lod-mesh",
+				"--emit-rust",
+				"--root"
+			]),
+			bool: /* @__PURE__ */ new Set([
+				"--force-loop",
+				"--json-only",
+				"--check"
+			])
+		},
+		mesh: {
+			value: /* @__PURE__ */ new Set(["--lods", "--root"]),
+			bool: /* @__PURE__ */ new Set(["--check", "--specular-aa"])
+		},
+		ktx2: {
+			value: /* @__PURE__ */ new Set([
+				"--mode",
+				"--colorspace",
+				"--root"
+			]),
+			bool: /* @__PURE__ */ new Set(["--normal-map"])
+		},
+		gltf: {
+			value: /* @__PURE__ */ new Set(["--root"]),
+			bool: /* @__PURE__ */ new Set()
+		},
+		"self-test": {
+			value: /* @__PURE__ */ new Set(),
+			bool: /* @__PURE__ */ new Set()
+		}
+	};
+}));
+// packages/cli/src/docs-lookup.mjs
+function isHoldoutPath(relPosix) {
+	return HOLDOUT_PATH_RE.test(String(relPosix).replace(/\\/g, "/"));
+}
+function resolveLibraryCliBridge(env = process.env) {
+	const explicitCli = env?.GERRY_TECH_LIBRARY_CLI;
+	if (typeof explicitCli === "string" && explicitCli.trim().length > 0) {
+		const absCli = resolve(explicitCli.trim());
+		if (existsSync(absCli) && statSync(absCli).isFile()) return {
+			kind: "cli",
+			cliPath: absCli
+		};
+	}
+	const libDir = env?.AGENT_LIBRARY_DIR;
+	if (typeof libDir === "string" && libDir.trim().length > 0) {
+		const absDir = resolve(libDir.trim());
+		const scriptPath = resolve(absDir, "scripts/library_cli.py");
+		if (existsSync(scriptPath) && statSync(scriptPath).isFile()) return {
+			kind: "python",
+			pythonBin: [
+				resolve(absDir, ".venv/Scripts/python.exe"),
+				resolve(absDir, ".venv/bin/python"),
+				"python3",
+				"python"
+			].find((p) => !p.includes("/") && !p.includes("\\") ? true : existsSync(p)) ?? "python",
+			scriptPath
+		};
+	}
+	return null;
+}
+/**
+* Env-var gated optional bridge to an external local technical library CLI
+* (`GERRY_TECH_LIBRARY_CLI` or `AGENT_LIBRARY_DIR`). Never uses hardcoded local paths.
+*/
+function queryDeepTheoryBridge(query, options = {}) {
+	const bridge = resolveLibraryCliBridge(options.env ?? process.env);
+	if (!bridge) return {
+		available: false,
+		reason: "No local tech library configured"
+	};
+	const limit = Number.isInteger(options.limit) && options.limit > 0 ? options.limit : 5;
+	const proc = (options.spawnSync ?? spawnSync)(bridge.kind === "cli" ? bridge.cliPath : bridge.pythonBin, bridge.kind === "cli" ? [
+		"search",
+		String(query),
+		"--limit",
+		String(limit),
+		"--json"
+	] : [
+		bridge.scriptPath,
+		"search",
+		String(query),
+		"--limit",
+		String(limit),
+		"--json"
+	], {
+		encoding: "utf8",
+		shell: false,
+		stdio: "pipe",
+		timeout: options.timeoutMs ?? 1e4
+	});
+	if (proc?.error || proc?.status !== 0) return {
+		available: false,
+		reason: proc?.error?.message ?? `Library CLI exited with status ${String(proc?.status ?? 1)}`
+	};
+	try {
+		return {
+			available: true,
+			results: JSON.parse(String(proc.stdout ?? "{}"))
+		};
+	} catch {
+		return {
+			available: false,
+			reason: "Local tech library returned invalid JSON."
+		};
+	}
+}
+function unescapeJsonPointerSegment(seg) {
+	return seg.replace(/~1/g, "/").replace(/~0/g, "~");
+}
+function collectLocalSchemaRefs(node, rootSchema, acc = {}, depth = 0) {
+	if (!node || typeof node !== "object" || depth > 4) return acc;
+	if (Array.isArray(node)) {
+		for (const item of node) collectLocalSchemaRefs(item, rootSchema, acc, depth + 1);
+		return acc;
+	}
+	if (typeof node.$ref === "string" && node.$ref.startsWith("#/$defs/")) {
+		const defName = unescapeJsonPointerSegment(node.$ref.slice(8).split("/")[0] ?? "");
+		if (defName && !Object.prototype.hasOwnProperty.call(acc, defName) && rootSchema?.$defs?.[defName]) {
+			acc[defName] = rootSchema.$defs[defName];
+			collectLocalSchemaRefs(rootSchema.$defs[defName], rootSchema, acc, depth + 1);
+		}
+	}
+	for (const [k, v] of Object.entries(node)) if (k !== "$ref" && v && typeof v === "object") collectLocalSchemaRefs(v, rootSchema, acc, depth + 1);
+	return acc;
+}
+/**
+* Slices a JSON Pointer from a Gerry JSON Schema (e.g. `gerry-scene.v1.schema.json#/$defs/SceneEntitySpec`).
+*/
+function querySchemaPointer(pointerOrRef, options = {}) {
+	if (typeof pointerOrRef !== "string" || pointerOrRef.trim().length === 0) throw new Error("Missing schema pointer or reference.");
+	const cwd = resolve(options.cwd ?? process.cwd());
+	const rootDir = resolveCanonicalPath$2(options.root ? resolve(cwd, options.root) : findProjectRoot(cwd));
+	let schemaName = options.schema ?? "gerry-scene.v1.schema.json";
+	let pointer = pointerOrRef.trim();
+	const hashIdx = pointer.indexOf("#");
+	if (hashIdx >= 0) {
+		const filePart = pointer.slice(0, hashIdx).trim();
+		pointer = pointer.slice(hashIdx + 1).trim();
+		if (filePart.length > 0) schemaName = filePart;
+	} else if (pointer.endsWith(".json") && !pointer.startsWith("/")) {
+		schemaName = pointer;
+		pointer = "";
+	}
+	if (schemaName.includes("..") || schemaName.includes("/") || schemaName.includes("\\")) throw new Error(`Invalid schema filename '${schemaName}': expected bundled schema name.`);
+	if (!schemaName.endsWith(".json")) schemaName = schemaName.endsWith(".v1") ? `${schemaName}.schema.json` : `${schemaName}.v1.schema.json`;
+	const schemaObj = loadSchema(schemaName, {
+		rootDir,
+		cwd: options.cwd,
+		env: options.env
+	});
+	const normalizedPointer = pointer === "" || pointer === "/" ? "" : pointer.startsWith("/") ? pointer : `/${pointer}`;
+	const segments = normalizedPointer ? normalizedPointer.slice(1).split("/").map(unescapeJsonPointerSegment) : [];
+	let current = schemaObj;
+	for (const seg of segments) if (current && typeof current === "object" && Object.prototype.hasOwnProperty.call(current, seg)) current = current[seg];
+	else {
+		const availableKeys = current && typeof current === "object" ? Object.keys(current).sort().slice(0, 40) : [];
+		return {
+			ok: false,
+			found: false,
+			schema: schemaName,
+			pointer: normalizedPointer || "/",
+			value: null,
+			availableKeys,
+			error: `JSON Pointer '${normalizedPointer || "/"}' not found in '${schemaName}'.`
+		};
+	}
+	const referencedDefs = options.resolveRefs === false ? {} : collectLocalSchemaRefs(current, schemaObj);
+	return {
+		ok: true,
+		found: true,
+		schema: schemaName,
+		pointer: normalizedPointer || "/",
+		value: current,
+		...Object.keys(referencedDefs).length > 0 ? { $defs: referencedDefs } : {}
+	};
+}
+function parseErrorsMarkdownFallback(mdText) {
+	const nodes = [];
+	for (const rawLine of mdText.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line.startsWith("| `GE_")) continue;
+		const cols = line.split("|").slice(1, -1).map((c) => c.trim().replace(/^`|`$/g, ""));
+		if (cols.length < 5) continue;
+		const [code, severity, phaseOrSource, trigger, fix] = cols;
+		const domain = code.startsWith("GE_E") ? "gameplay" : code.startsWith("GE_SCENE_") || code.startsWith("GE_SCHEMA_") ? "scene" : code.startsWith("GE_INSPECT_") ? "inspect" : code.startsWith("GE_SIM_") ? "sim" : code.startsWith("GE_COOK_") ? "cook" : code.startsWith("GE_WASM_") ? "wasm" : "cli";
+		nodes.push({
+			schema: "gerry.error-node/1",
+			code,
+			domain,
+			severity: severity || "error",
+			phase: phaseOrSource || domain,
+			source: phaseOrSource || "docs/agent/errors.md",
+			invariantViolated: trigger || "",
+			canonicalCause: trigger || "",
+			minimalRepro: "",
+			fixRecipe: fix || "",
+			verifyCmd: "gerry doctor --json",
+			relatedCodes: [],
+			schemaPointers: []
+		});
+	}
+	return {
+		schemaVersion: 1,
+		schema: "gerry.error-graph/1",
+		source: "errors-md-fallback",
+		nodes: nodes.sort((a, b) => a.code < b.code ? -1 : a.code > b.code ? 1 : 0)
+	};
+}
+function loadErrorGraph(rootDir, options = {}) {
+	const candidates = getCliResourceCandidates("schemas", "gerry-error-graph.v1.json", {
+		rootDir,
+		cwd: options.cwd,
+		env: options.env
+	});
+	for (const p of candidates) if (existsSync(p) && statSync(p).isFile()) {
+		const parsed = JSON.parse(readFileSync(p, "utf8"));
+		if (parsed && Array.isArray(parsed.nodes)) return {
+			source: "error-graph",
+			nodes: parsed.nodes
+		};
+	}
+	const mdCandidates = getCliResourceCandidates("docs-agent", "errors.md", {
+		rootDir,
+		cwd: options.cwd,
+		env: options.env
+	});
+	for (const p of mdCandidates) if (existsSync(p) && statSync(p).isFile()) return {
+		source: "errors-md-fallback",
+		nodes: parseErrorsMarkdownFallback(readFileSync(p, "utf8")).nodes
+	};
+	return {
+		source: "empty",
+		nodes: []
+	};
+}
+function inferNodePhaseRank(node) {
+	const phaseLower = String(node.phase ?? "").toLowerCase();
+	const domainLower = String(node.domain ?? "").toLowerCase();
+	const code = String(node.code ?? "");
+	if (code.startsWith("GE_REF_") || code === "GE_ROOT_TRAVERSAL" || code === "GE_MISSING_FILE") return 0;
+	if (code.startsWith("GE_SCHEMA_")) return 0;
+	if (code.startsWith("GE_SCENE_")) return 1;
+	if (code === "GE_E001" || code === "GE_E002" || code === "GE_E003" || code === "GE_E004" || code === "GE_E012") return 1;
+	if (code.startsWith("GE_WASM_")) return 2;
+	if (code.startsWith("GE_INSPECT_")) return 3;
+	if (code === "GE_E006" || code === "GE_E007" || code === "GE_E008" || code === "GE_E009" || code === "GE_E011") return 3;
+	if (code.startsWith("GE_SIM_SPATIAL_")) return 4;
+	if (code === "GE_SIM_NONDETERMINISTIC" || code === "GE_SIM_CHECKPOINT_MISMATCH") return 4;
+	if (GENERIC_WRAPPER_CODES.has(code)) return 8;
+	for (const [key, rank] of PHASE_PRECEDENCE.entries()) if (phaseLower.includes(key) || domainLower.includes(key)) return rank;
+	return 5;
+}
+/**
+* Diagnoses a Gerry Engine error code, log snippet, or diagnostic array using
+* `gerry-error-graph.v1.json` (with graceful fallback to `docs/agent/errors.md`)
+* and causal root-cause sorting.
+*/
+function diagnoseError(input, options = {}) {
+	const cwd = resolve(options.cwd ?? process.cwd());
+	const { source, nodes } = loadErrorGraph(resolveCanonicalPath$2(options.root ? resolve(cwd, options.root) : findProjectRoot(cwd)), options);
+	let queryText = "";
+	const explicitCodes = /* @__PURE__ */ new Set();
+	if (typeof input === "string") queryText = input;
+	else if (Array.isArray(input)) {
+		queryText = input.map((item) => typeof item === "string" ? item : `${item?.code ?? ""} ${item?.message ?? ""}`).join("\n");
+		for (const item of input) if (item && typeof item === "object" && typeof item.code === "string") explicitCodes.add(item.code.trim().toUpperCase());
+	} else if (input && typeof input === "object") {
+		if (typeof input.code === "string") explicitCodes.add(input.code.trim().toUpperCase());
+		if (Array.isArray(input.diagnostics)) {
+			for (const d of input.diagnostics) if (d && typeof d.code === "string") explicitCodes.add(d.code.trim().toUpperCase());
+		}
+		queryText = [
+			input.code ?? "",
+			input.message ?? "",
+			input.stderr ?? "",
+			input.logs ?? "",
+			Array.isArray(input.diagnostics) ? input.diagnostics.map((d) => `${d?.code ?? ""} ${d?.message ?? ""}`).join("\n") : ""
+		].filter(Boolean).join("\n");
+	}
+	for (const m of queryText.matchAll(/\b(GE_[A-Z0-9_]+)\b/g)) explicitCodes.add(m[1]);
+	const tokens = queryText.toLowerCase().split(/[^a-z0-9_]+/).filter((t) => t.length >= 3);
+	const matched = [];
+	const matchedByCode = /* @__PURE__ */ new Map();
+	for (const node of nodes) {
+		let score = 0;
+		const isExactCode = explicitCodes.has(node.code);
+		if (isExactCode) score += 1e3;
+		else if (tokens.length > 0) {
+			const haystack = [
+				node.code,
+				node.domain,
+				node.phase,
+				node.canonicalCause,
+				node.invariantViolated,
+				node.fixRecipe
+			].join(" ").toLowerCase();
+			for (const tok of tokens) if (haystack.includes(tok)) score += tok === node.code.toLowerCase() ? 500 : 20;
+		}
+		if (score > 0) {
+			const entry = {
+				...node,
+				_matchScore: score,
+				_exactCode: isExactCode
+			};
+			matched.push(entry);
+			matchedByCode.set(node.code, entry);
+		}
+	}
+	for (const m of matched) if (Array.isArray(m.relatedCodes)) for (const relCode of m.relatedCodes) {
+		const target = matchedByCode.get(relCode);
+		if (target && GENERIC_WRAPPER_CODES.has(m.code) && !GENERIC_WRAPPER_CODES.has(target.code)) target._causalBoost = (target._causalBoost ?? 0) + 1;
+	}
+	matched.sort((a, b) => {
+		const aWrap = GENERIC_WRAPPER_CODES.has(a.code) ? 1 : 0;
+		const bWrap = GENERIC_WRAPPER_CODES.has(b.code) ? 1 : 0;
+		if (aWrap !== bWrap) return aWrap - bWrap;
+		const aPhase = inferNodePhaseRank(a);
+		const bPhase = inferNodePhaseRank(b);
+		if (aPhase !== bPhase) return aPhase - bPhase;
+		const boostDiff = (b._causalBoost ?? 0) - (a._causalBoost ?? 0);
+		if (boostDiff !== 0) return boostDiff;
+		if (a._exactCode !== b._exactCode) return a._exactCode ? -1 : 1;
+		const sevDiff = (SEVERITY_RANK[a.severity] ?? 2) - (SEVERITY_RANK[b.severity] ?? 2);
+		if (sevDiff !== 0) return sevDiff;
+		if (b._matchScore !== a._matchScore) return b._matchScore - a._matchScore;
+		return a.code < b.code ? -1 : a.code > b.code ? 1 : 0;
+	});
+	const limit = Number.isInteger(options.limit) && options.limit > 0 ? options.limit : 15;
+	const cleanedMatches = matched.slice(0, limit).map(({ _matchScore, _exactCode, _causalBoost, ...rest }) => ({
+		...rest,
+		causalRank: inferNodePhaseRank(rest),
+		isWrapper: GENERIC_WRAPPER_CODES.has(rest.code)
+	}));
+	const deepTheory = options.deepTheory ? queryDeepTheoryBridge(queryText || [...explicitCodes].join(" "), options) : void 0;
+	return {
+		ok: true,
+		source,
+		query: queryText.trim(),
+		matchedCodes: [...explicitCodes].sort(),
+		rootCause: cleanedMatches[0] ?? null,
+		matches: cleanedMatches,
+		...deepTheory !== void 0 ? { deepTheory } : {}
+	};
+}
+function splitMarkdownSections(mdText) {
+	const lines = mdText.split(/\r?\n/);
+	const sections = [];
+	let currentHeading = "Overview";
+	let startLine = 1;
+	let buf = [];
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		if (/^#{1,3}\s+/.test(line)) {
+			if (buf.length > 0) sections.push({
+				heading: currentHeading,
+				lineStart: startLine,
+				lineEnd: i,
+				text: buf.join("\n").trim()
+			});
+			currentHeading = line.replace(/^#{1,3}\s+/, "").trim();
+			startLine = i + 1;
+			buf = [line];
+		} else buf.push(line);
+	}
+	if (buf.length > 0) sections.push({
+		heading: currentHeading,
+		lineStart: startLine,
+		lineEnd: lines.length,
+		text: buf.join("\n").trim()
+	});
+	return sections;
+}
+function extractTsExportSymbols(text) {
+	const hits = [];
+	const lines = text.split(/\r?\n/);
+	const declRe = /^export\s+(?:async\s+)?(?:function|class|interface|type|const|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)/;
+	for (let i = 0; i < lines.length; i++) {
+		const m = declRe.exec(lines[i]);
+		if (!m) continue;
+		const symbol = m[1];
+		const start = Math.max(0, i - 2);
+		const end = Math.min(lines.length, i + 4);
+		hits.push({
+			symbol,
+			lineStart: i + 1,
+			lineEnd: end,
+			excerpt: lines.slice(start, end).join("\n").trim()
+		});
+	}
+	return hits;
+}
+function scoreTextMatch(haystack, tokens, exactQuery) {
+	const lower = haystack.toLowerCase();
+	let score = 0;
+	if (exactQuery && lower.includes(exactQuery)) score += 120;
+	for (const tok of tokens) if (lower.includes(tok)) score += 20;
+	return score;
+}
+function collectSafeTsFiles(baseDir, rootDir, acc = []) {
+	if (!existsSync(baseDir) || !statSync(baseDir).isDirectory()) return acc;
+	for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
+		if (SKIP_DIR_NAMES.has(entry.name)) continue;
+		const abs = resolve(baseDir, entry.name);
+		const rel = relative(rootDir, abs).replace(/\\/g, "/");
+		if (isHoldoutPath(rel)) continue;
+		if (entry.isDirectory()) collectSafeTsFiles(abs, rootDir, acc);
+		else if (entry.isFile() && /\.(?:ts|mts|mjs)$/.test(entry.name) && !entry.name.endsWith(".test.ts")) acc.push({
+			rel,
+			abs
+		});
+	}
+	return acc;
+}
+/**
+* Targeted documentation, schema, error-graph, and AST-symbol lookup.
+* Strictly excludes `scripts/eval/holdout/` and gates `deepTheory` strictly on env vars.
+*/
+function lookupDocs(query, options = {}) {
+	if (typeof query !== "string" || query.trim().length === 0) throw new Error("Missing non-empty lookup query.");
+	if (/scripts[\\/]eval[\\/]holdout/i.test(query)) throw new Error("Refusing lookup targeting excluded holdout directory.");
+	const cwd = resolve(options.cwd ?? process.cwd());
+	const rootDir = resolveCanonicalPath$2(options.root ? resolve(cwd, options.root) : findProjectRoot(cwd));
+	const limit = Number.isInteger(options.limit) && options.limit > 0 ? options.limit : 10;
+	const exactQuery = query.trim().toLowerCase();
+	const tokens = exactQuery.split(/[^a-z0-9_]+/).filter((t) => t.length >= 2);
+	const results = [];
+	const docFiles = [
+		"llms.txt",
+		"AGENTS.md",
+		"docs/agent/api-cheatsheet.md",
+		"docs/agent/recipe-3d.md",
+		"docs/agent/recipe-2d.md",
+		"docs/agent/errors.md",
+		"docs/agent/EVAL_PROTOCOL.md",
+		"packages/cli/llms.txt",
+		"packages/gameplay/llms.txt"
+	];
+	const envCliRoot = resolveEnvCliRoot(options);
+	for (const rel of docFiles) {
+		if (isHoldoutPath(rel)) continue;
+		const candidates = [resolve(rootDir, rel)];
+		if (rel.startsWith("docs/agent/")) candidates.push(...getCliResourceCandidates("docs-agent", basename(rel), {
+			rootDir,
+			cwd: options.cwd,
+			env: options.env
+		}));
+		else if (rel === "packages/cli/llms.txt") {
+			if (envCliRoot) candidates.push(resolve(envCliRoot, "llms.txt"));
+			candidates.push(resolve(rootDir, "node_modules/@gerry-engine/cli/llms.txt"), resolve(__dirname$3, "../llms.txt"), resolve(__dirname$3, "../../cli/llms.txt"));
+		} else if (rel === "packages/gameplay/llms.txt") candidates.push(resolve(rootDir, "node_modules/@gerry-engine/gameplay/llms.txt"), resolve(__dirname$3, "../../gameplay/llms.txt"));
+		const abs = candidates.find((c) => existsSync(c) && statSync(c).isFile());
+		if (!abs) continue;
+		const content = readFileSync(abs, "utf8");
+		for (const sec of splitMarkdownSections(content)) {
+			const score = scoreTextMatch(`${sec.heading}\n${sec.text}`, tokens, exactQuery);
+			if (score > 0) results.push({
+				kind: "doc",
+				source: rel,
+				heading: sec.heading,
+				lineStart: sec.lineStart,
+				lineEnd: sec.lineEnd,
+				score: score + (sec.heading.toLowerCase().includes(exactQuery) ? 60 : 0),
+				excerpt: sec.text.slice(0, 600)
+			});
+		}
+	}
+	const { nodes } = loadErrorGraph(rootDir, options);
+	for (const node of nodes) {
+		const score = scoreTextMatch(`${node.code} ${node.domain} ${node.phase} ${node.canonicalCause} ${node.invariantViolated} ${node.fixRecipe}`, tokens, exactQuery);
+		if (score > 0) results.push({
+			kind: "error",
+			source: "packages/cli/schemas/gerry-error-graph.v1.json",
+			heading: node.code,
+			score: score + (node.code.toLowerCase() === exactQuery ? 300 : 0),
+			excerpt: `${node.code} (${node.severity}, ${node.phase}): ${node.canonicalCause} | Fix: ${node.fixRecipe}`
+		});
+	}
+	const schemasDir = getCliResourceCandidates("schemas", "", {
+		rootDir,
+		cwd: options.cwd,
+		env: options.env
+	}).find((dir) => existsSync(dir) && statSync(dir).isDirectory());
+	if (schemasDir) for (const file of readdirSync(schemasDir).filter((f) => f.endsWith(".schema.json")).sort()) {
+		const defs = JSON.parse(readFileSync(resolve(schemasDir, file), "utf8"))?.$defs ?? {};
+		for (const [defName, defBody] of Object.entries(defs)) {
+			const score = scoreTextMatch(`${defName} ${JSON.stringify(defBody)}`, tokens, exactQuery);
+			if (score > 0) results.push({
+				kind: "schema",
+				source: `packages/cli/schemas/${file}#/$defs/${defName}`,
+				heading: defName,
+				score: score + (defName.toLowerCase().includes(exactQuery) ? 80 : 0),
+				excerpt: JSON.stringify(defBody).slice(0, 500)
+			});
+		}
+	}
+	if (options.includeAst !== false) {
+		const pkgsDir = resolve(rootDir, "packages");
+		if (existsSync(pkgsDir)) {
+			const srcFiles = collectSafeTsFiles(pkgsDir, rootDir);
+			for (const { rel, abs } of srcFiles) {
+				if (isHoldoutPath(rel)) continue;
+				const text = readFileSync(abs, "utf8");
+				for (const sym of extractTsExportSymbols(text)) {
+					const score = scoreTextMatch(`${sym.symbol}\n${sym.excerpt}`, tokens, exactQuery);
+					if (score > 0) results.push({
+						kind: "symbol",
+						source: rel,
+						heading: sym.symbol,
+						lineStart: sym.lineStart,
+						lineEnd: sym.lineEnd,
+						score: score + (sym.symbol.toLowerCase() === exactQuery ? 150 : 0),
+						excerpt: sym.excerpt
+					});
+				}
+			}
+		}
+	}
+	results.sort((a, b) => {
+		if (b.score !== a.score) return b.score - a.score;
+		if (a.source !== b.source) return a.source < b.source ? -1 : 1;
+		return (a.heading ?? "").localeCompare(b.heading ?? "");
+	});
+	const sliced = results.slice(0, limit);
+	const deepTheory = options.deepTheory ? queryDeepTheoryBridge(query, options) : void 0;
+	return {
+		ok: true,
+		query,
+		rootDir,
+		totalHits: results.length,
+		hits: sliced,
+		...deepTheory !== void 0 ? { deepTheory } : {}
+	};
+}
+var __dirname$3, HOLDOUT_PATH_RE, SKIP_DIR_NAMES, PHASE_PRECEDENCE, GENERIC_WRAPPER_CODES, SEVERITY_RANK;
+var init_docs_lookup = __esmMin((() => {
+	init_fs_utils();
+	init_scene_validator();
+	__dirname$3 = dirname(fileURLToPath(import.meta.url));
+	HOLDOUT_PATH_RE = /(?:^|\/)scripts\/eval\/holdout(?:\/|$)/i;
+	SKIP_DIR_NAMES = /* @__PURE__ */ new Set([
+		".git",
+		".pnpm-store",
+		".venv",
+		"node_modules",
+		"dist",
+		"target",
+		"build",
+		"coverage",
+		"playwright-report",
+		"test-results",
+		"holdout"
+	]);
+	PHASE_PRECEDENCE = /* @__PURE__ */ new Map([
+		["ref", 0],
+		["schema", 0],
+		["boot", 1],
+		["setup", 1],
+		["scene", 1],
+		["lock", 2],
+		["wasm", 2],
+		["cook", 2],
+		["inspect", 3],
+		["init", 3],
+		["world", 4],
+		["commands", 4],
+		["audio", 4],
+		["ai", 4],
+		["sim", 5],
+		["runtime", 5],
+		["doctor", 6],
+		["preflight", 6],
+		["cli", 7]
+	]);
+	GENERIC_WRAPPER_CODES = /* @__PURE__ */ new Set([
+		"GE_CLI_ERROR",
+		"GE_CLI_ARGS",
+		"GE_SIM_ERROR",
+		"GE_COOK_SCENE_ERROR",
+		"GE_COOK_BUNDLE_ERROR",
+		"GE_COOK_ERROR",
+		"GE_INSPECT_ERROR",
+		"GE_E010"
+	]);
+	SEVERITY_RANK = {
+		error: 0,
+		warn: 1,
+		info: 2
+	};
 }));
 // packages/cli/src/inspect.mjs
 async function loadCookerOracleApis(options = {}) {
@@ -32387,7 +33576,9 @@ function resolveFileOrBundleRef(rawRef, sceneDir, rootDir, bundleReader) {
 		readSidecar: () => {
 			if (!isPathWithinRoot$2(sidecarPath, rootDir) || !existsSync(sidecarPath)) return null;
 			try {
-				return JSON.parse(readFileSync(sidecarPath, "utf8"));
+				const parsed = JSON.parse(readFileSync(sidecarPath, "utf8"));
+				assertNoPrototypePollution$1(parsed, sidecarPath);
+				return parsed;
 			} catch {
 				return null;
 			}
@@ -32532,7 +33723,7 @@ function inspectScenePayload({ scene, sceneDir, rootDir, bundleReader, options, 
 		const rawEnt = entities[i];
 		if (!isPlainObject$3(rawEnt) || typeof rawEnt.id !== "string") continue;
 		const merged = {
-			...typeof rawEnt.prefab === "string" && isPlainObject$3(prefabs[rawEnt.prefab]) ? prefabs[rawEnt.prefab] : {},
+			...typeof rawEnt.prefab === "string" && Object.hasOwn(prefabs, rawEnt.prefab) && isPlainObject$3(prefabs[rawEnt.prefab]) ? prefabs[rawEnt.prefab] : {},
 			...rawEnt
 		};
 		const parentWorld = typeof rawEnt.parent === "string" ? entityWorldMap.get(rawEnt.parent) : null;
@@ -32560,7 +33751,7 @@ function inspectScenePayload({ scene, sceneDir, rootDir, bundleReader, options, 
 		const hasColliderSemantics = collisionMode !== "visual-only" && collisionMode !== "none" && (Boolean(merged.shape) || Boolean(merged.collisionGroup) || Boolean(merged.gcol) || Boolean(merged.bodyConfig));
 		if ((Math.abs(worldScale[0] - 1) > 1e-4 || Math.abs(worldScale[1] - 1) > 1e-4 || Math.abs(worldScale[2] - 1) > 1e-4) && hasColliderSemantics) pushDiag("warn", "GE_INSPECT_ENTITY_SCALE_COLLIDER", `/entities/${i}/scale`, `Entity '${rawEnt.id}' specifies non-unit scale [${worldScale.map((n) => cleanNum(n, 3)).join(", ")}]; collider extents may mismatch rendered mesh unless baked at unit scale.`);
 		let entHalfExt = null;
-		const shapeSpec = typeof merged.shape === "string" ? shapesDef[merged.shape] : null;
+		const shapeSpec = typeof merged.shape === "string" && Object.hasOwn(shapesDef, merged.shape) ? shapesDef[merged.shape] : null;
 		if (isPlainObject$3(shapeSpec) && Array.isArray(shapeSpec.dims) && shapeSpec.dims.length >= 2) {
 			const dx = Number(shapeSpec.dims[0]) || 0;
 			const dy = Number(shapeSpec.dims[1]) || 0;
@@ -32843,6 +34034,7 @@ async function inspectAssetOrScene(targetPathRaw, options = {}) {
 		let parsedVat;
 		try {
 			parsedVat = JSON.parse(rawBytes.toString("utf8"));
+			assertNoPrototypePollution$1(parsedVat, absTarget);
 		} catch (err) {
 			throw new Error(`Failed to parse VAT JSON '${absTarget}': ${err instanceof Error ? err.message : String(err)}`);
 		}
@@ -32924,6 +34116,7 @@ async function inspectAssetOrScene(targetPathRaw, options = {}) {
 		let sidecar = null;
 		if (isPathWithinRoot$2(sidecarPath, rootDir) && existsSync(sidecarPath)) try {
 			sidecar = JSON.parse(readFileSync(sidecarPath, "utf8"));
+			assertNoPrototypePollution$1(sidecar, sidecarPath);
 		} catch {}
 		const { header, shapes } = parseGcolShapesDetailed(rawBytes, sidecar, apis);
 		for (let i = 0; i < shapes.length; i++) {
@@ -32986,6 +34179,7 @@ async function inspectAssetOrScene(targetPathRaw, options = {}) {
 		let parsedScene;
 		try {
 			parsedScene = JSON.parse(rawBytes.toString("utf8"));
+			assertNoPrototypePollution$1(parsedScene, absTarget);
 		} catch (err) {
 			throw new Error(`Failed to parse scene JSON '${absTarget}': ${err instanceof Error ? err.message : String(err)}`);
 		}
@@ -33013,6 +34207,8 @@ async function inspectAssetOrScene(targetPathRaw, options = {}) {
 }
 var CONTROL_CHAR_RE$4, STATIC_UNCOVERED_MIN_VOLUME_M3, UNCOVERED_COVERAGE_THRESHOLD, GHOST_MAX_COVERAGE_THRESHOLD, OVERLAP_MIN_DEPTH_M, OVERLAP_MIN_RATIO, cachedCookerApisByDir;
 var init_inspect = __esmMin((() => {
+	init_constants();
+	init_fs_utils();
 	init_scene_validator();
 	dirname(fileURLToPath(import.meta.url));
 	CONTROL_CHAR_RE$4 = /[\x00-\x1f\x7f]/;
@@ -33026,23 +34222,6 @@ var init_inspect = __esmMin((() => {
 // packages/cli/src/scene-patch.mjs
 function isPlainObject$2(value) {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-/**
-* Recursively rejects `__proto__`, `constructor`, and `prototype` own/custom-proto keys
-* to prevent prototype pollution from untrusted agent or JSON payloads.
-*/
-function assertNoPrototypePollution$1(value, ptr = "/") {
-	if (value === null || typeof value !== "object") return;
-	if (Array.isArray(value)) {
-		for (let i = 0; i < value.length; i++) assertNoPrototypePollution$1(value[i], `${ptr}/${i}`);
-		return;
-	}
-	const proto = Object.getPrototypeOf(value);
-	if (proto !== Object.prototype && proto !== null) throw new Error(`Refusing non-plain object prototype at '${ptr}' (prototype pollution guard).`);
-	for (const key of Object.getOwnPropertyNames(value)) {
-		if (FORBIDDEN_PROTO_KEYS$1.has(key)) throw new Error(`Refusing forbidden property key '${key}' at '${ptr}' (prototype pollution guard).`);
-		assertNoPrototypePollution$1(value[key], `${ptr === "/" ? "" : ptr}/${key}`);
-	}
 }
 function safeCloneJson(value) {
 	if (value === null || typeof value !== "object") return value;
@@ -33739,7 +34918,7 @@ async function resolveHeadlessGameplayModule(entryAbsPath, cwd, deps = {}, rootD
 		entryAbsPath,
 		...rootDir ? [resolve(rootDir, "package.json")] : [],
 		resolve(cwd, "package.json"),
-		resolve(__dirname$3, "../package.json")
+		resolve(__dirname$2, "../package.json")
 	];
 	const envCliRoot = resolveEnvCliRoot(deps);
 	if (envCliRoot) probeBases.push(resolve(envCliRoot, "package.json"));
@@ -33763,8 +34942,8 @@ async function resolveHeadlessGameplayModule(entryAbsPath, cwd, deps = {}, rootD
 		findProjectRoot(dirname(entryAbsPath)),
 		findProjectRoot(cwd),
 		...envCliRoot ? [resolve(envCliRoot, ".."), resolve(envCliRoot, "../..")] : [],
-		resolve(__dirname$3, "../.."),
-		resolve(__dirname$3, "../../..")
+		resolve(__dirname$2, "../.."),
+		resolve(__dirname$2, "../../..")
 	];
 	const relCandidates = [
 		"packages/gameplay/dist/headless.js",
@@ -34132,15 +35311,48 @@ async function runSim(options = {}, deps = {}) {
 		scenePath = resolve(cwd, options.scene);
 		if (!isPathWithinRoot$2(scenePath, rootDir)) throw new Error(`Refusing --scene escaping --root boundary (${rootDir}): ${scenePath}`);
 		if (!existsSync(scenePath) || !statSync(scenePath).isFile()) throw new Error(`Scene file not found: '${scenePath}'.`);
-		if (!scenePath.toLowerCase().endsWith(".gscnb")) sceneData = JSON.parse(readFileSync(scenePath, "utf8"));
+		if (!scenePath.toLowerCase().endsWith(".gscnb")) {
+			sceneData = JSON.parse(readFileSync(scenePath, "utf8"));
+			assertNoPrototypePollution$1(sceneData, scenePath);
+		}
 	}
 	let traceData = null;
+	let bugReportBundle = null;
 	if (options.trace) {
 		if (CONTROL_CHAR_RE$2.test(options.trace) || options.trace.startsWith("-")) throw new Error(`Invalid --trace path '${options.trace}'.`);
 		const traceAbs = resolve(cwd, options.trace);
 		if (options.root && !isPathWithinRoot$2(traceAbs, rootDir)) throw new Error(`Refusing --trace escaping --root boundary (${rootDir}): ${traceAbs}`);
 		if (!existsSync(traceAbs) || !statSync(traceAbs).isFile()) throw new Error(`Trace file not found: '${traceAbs}'.`);
-		traceData = JSON.parse(readFileSync(traceAbs, "utf8"));
+		const rawTraceInput = JSON.parse(readFileSync(traceAbs, "utf8"));
+		assertNoPrototypePollution$1(rawTraceInput, traceAbs);
+		if (rawTraceInput && typeof rawTraceInput === "object" && rawTraceInput.schema === "gerry.bugreport/1") {
+			const bugreportRes = validateAgainstSchema(rawTraceInput, loadSchema("gerry-bugreport.v1.schema.json", {
+				rootDir,
+				cwd
+			}), { unknownPropertySeverity: "error" });
+			if (!bugreportRes.ok) {
+				for (const d of bugreportRes.diagnostics) diagnostics.push(d);
+				const err = new Error(bugreportRes.diagnostics[0]?.message ?? "Invalid bugreport bundle.");
+				err.diagnostics = diagnostics;
+				throw err;
+			}
+			if (!rawTraceInput.trace || typeof rawTraceInput.trace !== "object") {
+				const diag = {
+					code: "GE_SIM_BUGREPORT_NO_TRACE",
+					severity: "error",
+					path: "/trace",
+					message: `Bug report bundle '${traceAbs}' does not contain a 'trace' payload to replay.`,
+					hint: "Record or attach a gerry.trace/1 trace when creating the bug report (`gerry bugreport --trace <trace.json>`)."
+				};
+				diagnostics.push(diag);
+				const err = new Error(diag.message);
+				err.code = diag.code;
+				err.diagnostics = diagnostics;
+				throw err;
+			}
+			bugReportBundle = rawTraceInput;
+			traceData = rawTraceInput.trace;
+		} else traceData = rawTraceInput;
 		const traceSchema = loadSchema("gerry-trace.v1.schema.json", {
 			rootDir,
 			cwd
@@ -34151,6 +35363,16 @@ async function runSim(options = {}, deps = {}) {
 			const err = new Error(traceRes.diagnostics[0]?.message ?? "Invalid trace file.");
 			err.diagnostics = diagnostics;
 			throw err;
+		}
+	}
+	if (!scenePath && bugReportBundle?.environment?.scenePath) {
+		const reportedScene = resolve(rootDir, bugReportBundle.environment.scenePath);
+		if (isPathWithinRoot$2(reportedScene, rootDir) && existsSync(reportedScene) && statSync(reportedScene).isFile()) {
+			scenePath = reportedScene;
+			if (!scenePath.toLowerCase().endsWith(".gscnb")) {
+				sceneData = JSON.parse(readFileSync(scenePath, "utf8"));
+				assertNoPrototypePollution$1(sceneData, scenePath);
+			}
 		}
 	}
 	let bundleDim;
@@ -34251,6 +35473,36 @@ async function runSim(options = {}, deps = {}) {
 			for (const item of run1.oracleReport) pushDiag(item?.severity ?? "warn", item?.code ?? "GE_SIM_SPATIAL", item?.path ?? "/", item?.message ?? String(item));
 		}
 	} else if (Array.isArray(run1.sessionDiagnostics) && run1.sessionDiagnostics.length > 0) for (const d of run1.sessionDiagnostics) pushDiag(d.severity ?? "warn", d.code ?? "GE_SIM_DIAGNOSTIC", d.path ?? "/", d.message ?? "Simulation diagnostic");
+	let probedDeterministicCap = null;
+	const wasmCapCandidates = effectiveDeterministic ? [
+		"gerry_sim_deterministic.wasm",
+		"gerry_sim_baseline.wasm",
+		"gerry_sim_simd128.wasm"
+	] : [
+		"gerry_sim_simd128.wasm",
+		"gerry_sim_baseline.wasm",
+		"gerry_sim_deterministic.wasm"
+	];
+	for (const wasmName of wasmCapCandidates) {
+		const wasmCand = resolve(wasmDir, wasmName);
+		if (!existsSync(wasmCand) || !statSync(wasmCand).isFile()) continue;
+		try {
+			const mod = await WebAssembly.compile(readFileSync(wasmCand));
+			const inst = await WebAssembly.instantiate(mod, {});
+			if (typeof inst.exports.sim_build_caps === "function") {
+				probedDeterministicCap = (Number(inst.exports.sim_build_caps()) >>> 0 & 4) !== 0;
+				break;
+			}
+		} catch {}
+	}
+	const currentWasmDeterministic = typeof deps.createHeadlessGame === "function" && typeof run1.deterministicWasm === "boolean" ? Boolean(run1.deterministicWasm) : probedDeterministicCap !== null ? Boolean(probedDeterministicCap && run1.deterministicWasm !== false) : Boolean(run1.deterministicWasm ?? effectiveDeterministic);
+	if (bugReportBundle && typeof bugReportBundle.abi?.deterministicWasm === "boolean" && bugReportBundle.abi.deterministicWasm !== currentWasmDeterministic) diagnostics.push({
+		code: "GE_SIM_BUGREPORT_DETERMINISTIC_MISMATCH",
+		severity: "warn",
+		path: "/trace",
+		message: `Bug report recorded with abi.deterministicWasm=${bugReportBundle.abi.deterministicWasm}, whereas current Wasm runtime has deterministicWasm=${currentWasmDeterministic}.`,
+		hint: "Pass --assert-determinism (or use matching Wasm build) if comparing float/SIMD state hashes."
+	});
 	if (options.audioDsp && run1.audioProof?.metrics?.nonFiniteSamples > 0) pushDiag("error", "GE_SIM_AUDIO_NONFINITE", "/audio", `Headless audio DSP produced ${run1.audioProof.metrics.nonFiniteSamples} non-finite sample(s).`);
 	let recordOutPath = null;
 	if (options.record) {
@@ -34291,6 +35543,13 @@ async function runSim(options = {}, deps = {}) {
 			gameplaySource: isAbsolute(gameplaySource) ? resolveCanonicalPath$2(gameplaySource) : gameplaySource,
 			entryPath: absEntry,
 			...scenePath ? { scenePath } : {},
+			...bugReportBundle ? { bugReport: {
+				schema: bugReportBundle.schema,
+				truthHash: bugReportBundle.truthHash ?? null,
+				abiVersionHex: bugReportBundle.abi?.abiVersionHex ?? null,
+				recordedDeterministicWasm: bugReportBundle.abi?.deterministicWasm ?? null,
+				currentWasmDeterministic
+			} } : {},
 			...recordOutPath ? { recordPath: recordOutPath } : {},
 			...run1.snapshotSummary ? { snapshot: run1.snapshotSummary } : {},
 			audioEvents: run1.audioEvents,
@@ -34302,13 +35561,15 @@ async function runSim(options = {}, deps = {}) {
 		}
 	};
 }
-var __dirname$3, CONTROL_CHAR_RE$2, MONOREPO_ROOT, RELATIVE_TS_PROBES, JS_TO_TS_REPLACEMENTS, GERRY_WORKSPACE_SPEC_RE, NON_ERASABLE_TS_RE, simTsHooksRegistered, simWorkspaceRoots, cachedOptionalTs;
+var __dirname$2, CONTROL_CHAR_RE$2, MONOREPO_ROOT, RELATIVE_TS_PROBES, JS_TO_TS_REPLACEMENTS, GERRY_WORKSPACE_SPEC_RE, NON_ERASABLE_TS_RE, simTsHooksRegistered, simWorkspaceRoots, cachedOptionalTs;
 var init_sim = __esmMin((() => {
+	init_abi_constants_generated();
+	init_constants();
 	init_fs_utils();
 	init_scene_validator();
-	__dirname$3 = dirname(fileURLToPath(import.meta.url));
+	__dirname$2 = dirname(fileURLToPath(import.meta.url));
 	CONTROL_CHAR_RE$2 = /[\x00-\x1f\x7f]/;
-	MONOREPO_ROOT = resolve(__dirname$3, "../../..");
+	MONOREPO_ROOT = resolve(__dirname$2, "../../..");
 	RELATIVE_TS_PROBES = [
 		".ts",
 		".mts",
@@ -34564,566 +35825,40 @@ var init_trace_diff = __esmMin((() => {
 	init_scene_validator();
 	CONTROL_CHAR_RE$1 = /[\x00-\x1f\x7f]/;
 }));
-// packages/cli/src/truth-index.mjs
-function normalizeScriptTextBytes(filePath) {
-	return Buffer.from(readFileSync(filePath, "utf8").replace(/\r\n/g, "\n"), "utf8");
-}
-function isTrustedMonorepoScript(rootDir, scriptRel, extraDeps = [], options = {}) {
-	if (!isPathWithinRoot$2(resolve(rootDir, scriptRel), rootDir)) return false;
-	if (options.trustRepoScripts === true) return true;
-	if (resolveCanonicalPath$2(rootDir) === TRUSTED_MONOREPO_ROOT) return true;
-	const matchesTrustedCopy = (rel, required) => {
-		const candidate = resolve(rootDir, rel);
-		if (!existsSync(candidate)) return !required;
-		if (!isPathWithinRoot$2(candidate, rootDir) || !statSync(candidate).isFile()) return false;
-		const trusted = resolve(TRUSTED_MONOREPO_ROOT, rel);
-		if (!existsSync(trusted) || !statSync(trusted).isFile()) return false;
-		return sha256Buffer(normalizeScriptTextBytes(candidate)) === sha256Buffer(normalizeScriptTextBytes(trusted));
-	};
-	if (!matchesTrustedCopy(scriptRel, true)) return false;
-	for (const depRel of extraDeps) if (!matchesTrustedCopy(depRel, false)) return false;
-	return true;
-}
-function collectSortedFiles(dirPath, rootDir, predicate = () => true, acc = []) {
-	if (!existsSync(dirPath) || !statSync(dirPath).isDirectory()) return acc;
-	const entries = readdirSync(dirPath, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
-	for (const entry of entries) {
-		const abs = resolve(dirPath, entry.name);
-		if (entry.isDirectory()) {
-			if (entry.name === "node_modules" || entry.name === "target" || entry.name === ".git" || entry.name === "dist") continue;
-			collectSortedFiles(abs, rootDir, predicate, acc);
-		} else if (entry.isFile()) {
-			const rel = relative(rootDir, abs).replace(/\\/g, "/");
-			if (predicate(rel, abs)) acc.push({
-				rel,
-				abs
-			});
-		}
-	}
-	return acc;
-}
-function hashFileList(entries, normalizeText = true) {
-	if (!entries || entries.length === 0) return null;
-	const sorted = [...entries].sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
-	const hash = createHash("sha256");
-	for (const { rel, abs } of sorted) {
-		if (!existsSync(abs) || !statSync(abs).isFile()) continue;
-		let buf = readFileSync(abs);
-		if (normalizeText && !rel.endsWith(".wasm") && !rel.endsWith(".ktx2") && !rel.endsWith(".glb") && !rel.endsWith(".gcol")) {
-			const str = buf.toString("utf8").replace(/\r\n/g, "\n");
-			buf = Buffer.from(str, "utf8");
-		}
-		hash.update(rel);
-		hash.update("\0");
-		hash.update(sha256Buffer(buf));
-		hash.update("\n");
-	}
-	return hash.digest("hex");
-}
-function computeAbiHash(rootDir) {
-	const files = [];
-	const rustAbiDir = resolve(rootDir, "crates/gerry-abi/src");
-	if (existsSync(rustAbiDir)) collectSortedFiles(rustAbiDir, rootDir, (rel) => rel.endsWith(".rs"), files);
-	for (const rel of [
-		"packages/abi/src/index.ts",
-		"packages/audio-host/src/abi.generated.ts",
-		"node_modules/@gerry-engine/abi/dist/index.d.ts",
-		"node_modules/@gerry-engine/abi/package.json"
-	]) {
-		const abs = resolve(rootDir, rel);
-		if (existsSync(abs) && statSync(abs).isFile()) files.push({
-			rel,
-			abs
-		});
-	}
-	return hashFileList(files, true);
-}
-function computeSchemaHash(rootDir, options = {}) {
-	const schemasDir = getCliResourceCandidates("schemas", "", {
-		rootDir,
-		cwd: options.cwd,
-		env: options.env
-	}).find((d) => existsSync(d) && statSync(d).isDirectory());
-	if (!schemasDir) return {
-		hash: null,
-		source: "missing",
-		fileCount: 0
-	};
-	const isWorkspace = schemasDir === resolve(rootDir, "packages/cli/schemas");
-	const files = collectSortedFiles(schemasDir, isWorkspace ? rootDir : dirname(schemasDir), (rel) => rel.endsWith(".json"));
-	return {
-		hash: hashFileList(files, true),
-		source: isWorkspace ? "workspace" : "bundled",
-		fileCount: files.length
-	};
-}
-function computeContextHash(rootDir, options = {}) {
-	const candidates = [
-		"AGENTS.md",
-		"llms.txt",
-		"docs/agent/api-cheatsheet.md",
-		"docs/agent/errors.md",
-		"docs/agent/recipe-3d.md",
-		"docs/agent/recipe-2d.md",
-		"packages/gameplay/llms.txt",
-		"packages/cli/llms.txt",
-		"node_modules/@gerry-engine/cli/llms.txt",
-		"node_modules/@gerry-engine/gameplay/llms.txt"
-	];
-	const files = [];
-	const seenAbs = /* @__PURE__ */ new Set();
-	for (const rel of candidates) {
-		const abs = resolve(rootDir, rel);
-		if (existsSync(abs) && statSync(abs).isFile() && !seenAbs.has(abs)) {
-			seenAbs.add(abs);
-			files.push({
-				rel,
-				abs
-			});
-		}
-	}
-	for (const docName of [
-		"api-cheatsheet.md",
-		"errors.md",
-		"recipe-3d.md",
-		"recipe-2d.md"
-	]) {
-		const wsDoc = resolve(rootDir, "docs/agent", docName);
-		if (seenAbs.has(wsDoc)) continue;
-		const found = getCliResourceCandidates("docs-agent", docName, {
-			rootDir,
-			cwd: options.cwd,
-			env: options.env
-		}).find((p) => existsSync(p) && statSync(p).isFile());
-		if (found && !seenAbs.has(found)) {
-			seenAbs.add(found);
-			files.push({
-				rel: `docs/agent/${docName}`,
-				abs: found
-			});
-		}
-	}
-	return {
-		hash: hashFileList(files, true),
-		fileCount: files.length
-	};
-}
-function computeCookerHash(rootDir, options = {}) {
-	const files = [];
-	const toolsCookerDir = resolve(rootDir, "tools/asset-cooker");
-	const cliCookerDir = resolve(rootDir, "packages/cli/cooker");
-	if (existsSync(toolsCookerDir)) collectSortedFiles(toolsCookerDir, rootDir, (rel) => /\.(?:m?js|d\.mts|json)$/.test(rel), files);
-	const matFile = resolve(rootDir, "assets/collision-materials.json");
-	if (existsSync(matFile) && statSync(matFile).isFile()) files.push({
-		rel: "assets/collision-materials.json",
-		abs: matFile
-	});
-	if (existsSync(cliCookerDir)) collectSortedFiles(cliCookerDir, rootDir, (rel) => /\.(?:m?js|d\.mts|json)$/.test(rel), files);
-	if (files.length === 0) {
-		const envCliRoot = resolveEnvCliRoot(options);
-		const fallbackCooker = getCliResourceCandidates("cooker", "", {
-			rootDir,
-			cwd: options.cwd,
-			env: options.env
-		}).find((d) => existsSync(d) && statSync(d).isDirectory());
-		if (fallbackCooker) collectSortedFiles(fallbackCooker, envCliRoot && fallbackCooker.startsWith(envCliRoot) ? envCliRoot : dirname(fallbackCooker), (rel) => /\.(?:m?js|d\.mts|json)$/.test(rel), files);
-	}
-	return {
-		hash: hashFileList(files, true),
-		fileCount: files.length
-	};
-}
-function computeWasmHash(rootDir, options = {}) {
-	const files = [];
-	const candidateDirs = [];
-	if (options.wasmDir) candidateDirs.push(resolve(rootDir, options.wasmDir));
-	const lockPath = resolve(rootDir, "gerry.lock.json");
-	if (existsSync(lockPath)) try {
-		const { lock } = loadLockFile(rootDir, lockPath);
-		const cacheDir = resolveWasmCacheDir(rootDir, lock, options);
-		candidateDirs.push(cacheDir);
-	} catch {}
-	candidateDirs.push(resolve(rootDir, "packages/abi/wasm"), resolve(rootDir, "node_modules/@gerry-engine/abi/wasm"));
-	let selectedDir = null;
-	for (const dir of candidateDirs) {
-		if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
-		const found = readdirSync(dir).filter((n) => n.endsWith(".wasm")).sort().map((name) => ({
-			rel: name,
-			abs: resolve(dir, name)
-		}));
-		if (found.length > 0) {
-			files.push(...found);
-			selectedDir = dir;
-			break;
-		}
-	}
-	return {
-		hash: hashFileList(files, false),
-		wasmDir: selectedDir ? toPosixPath(selectedDir, rootDir) : null,
-		fileCount: files.length
-	};
-}
-async function checkAbiParity(rootDir, options = {}) {
-	const hasRustAbi = existsSync(resolve(rootDir, "crates/gerry-abi/src"));
-	const hasXtask = existsSync(resolve(rootDir, "crates/xtask/src/main.rs"));
-	if (!hasRustAbi || !hasXtask) return {
-		applicable: false,
-		ok: null,
-		reason: "Monorepo Rust crates (crates/gerry-abi, crates/xtask) not present."
-	};
-	if (options.runCargo === false || options.fast === true) return {
-		applicable: true,
-		ok: null,
-		skipped: true,
-		reason: "Cargo codegen-abi check skipped in fast/no-cargo mode."
-	};
-	const spawn = options.spawnSync ?? spawnSync;
-	const cargoProbe = spawn("cargo", ["--version"], {
-		cwd: rootDir,
-		encoding: "utf8",
-		shell: false,
-		stdio: "pipe"
-	});
-	if (cargoProbe?.error || cargoProbe?.status !== 0) return {
-		applicable: false,
-		ok: null,
-		reason: "Optional cargo toolchain is unavailable on PATH."
-	};
-	const checkProc = spawn("cargo", [
-		"run",
-		"--locked",
-		"-p",
-		"xtask",
-		"--",
-		"codegen-abi",
-		"--check"
-	], {
-		cwd: rootDir,
-		encoding: "utf8",
-		shell: false,
-		stdio: "pipe",
-		timeout: options.cargoTimeoutMs ?? 3e4
-	});
-	const ok = !checkProc?.error && checkProc?.status === 0;
-	return {
-		applicable: true,
-		ok,
-		...ok ? {} : {
-			reason: (checkProc?.stderr || checkProc?.stdout || checkProc?.error?.message || "ABI codegen drift detected.").toString().trim().split(/\r?\n/)[0],
-			fix: "cargo run -p xtask -- codegen-abi"
-		}
-	};
-}
-async function checkSchemasParity(rootDir, options = {}) {
-	const scriptPath = resolve(rootDir, "scripts/gen-schemas.mjs");
-	if (!existsSync(scriptPath)) return {
-		applicable: false,
-		ok: null,
-		reason: "Monorepo scripts/gen-schemas.mjs not present."
-	};
-	if (!isTrustedMonorepoScript(rootDir, "scripts/gen-schemas.mjs", [], options)) return {
-		applicable: false,
-		ok: null,
-		reason: "Skipped executing workspace parity script outside trusted monorepo runtime."
-	};
-	try {
-		const mod = await import(pathToFileURL(scriptPath).href);
-		if (typeof mod.runGenSchemas !== "function") return {
-			applicable: false,
-			ok: null,
-			reason: "scripts/gen-schemas.mjs does not export runGenSchemas."
-		};
-		const res = mod.runGenSchemas({
-			repoRoot: rootDir,
-			check: true
-		});
-		return {
-			applicable: true,
-			ok: Boolean(res.ok),
-			count: res.count,
-			...res.ok ? {} : {
-				drifted: res.drifted,
-				fix: "node scripts/gen-schemas.mjs --write"
-			}
-		};
-	} catch (err) {
-		const msg = err instanceof Error ? err.message : String(err);
-		if (/Failed to load TypeScript|Cannot find module 'typescript'/i.test(msg)) return {
-			applicable: false,
-			ok: null,
-			reason: "TypeScript compiler API unavailable for schema generation check."
-		};
-		return {
-			applicable: true,
-			ok: false,
-			reason: msg,
-			fix: "node scripts/gen-schemas.mjs --write"
-		};
-	}
-}
-async function checkContextParity(rootDir, options = {}) {
-	const scriptPath = resolve(rootDir, "scripts/gen-agent-context.mjs");
-	if (!existsSync(scriptPath) || !existsSync(resolve(rootDir, "llms.txt"))) return {
-		applicable: false,
-		ok: null,
-		reason: "Monorepo scripts/gen-agent-context.mjs or root llms.txt not present."
-	};
-	if (!isTrustedMonorepoScript(rootDir, "scripts/gen-agent-context.mjs", ["scripts/gen-error-graph.mjs"], options)) return {
-		applicable: false,
-		ok: null,
-		reason: "Skipped executing workspace parity script outside trusted monorepo runtime."
-	};
-	try {
-		const mod = await import(pathToFileURL(scriptPath).href);
-		if (typeof mod.runGenAgentContext !== "function") return {
-			applicable: false,
-			ok: null,
-			reason: "scripts/gen-agent-context.mjs does not export runGenAgentContext."
-		};
-		const res = mod.runGenAgentContext({
-			repoRoot: rootDir,
-			check: true
-		});
-		return {
-			applicable: true,
-			ok: Boolean(res.ok),
-			lineCounts: res.lineCounts,
-			...res.ok ? {} : {
-				errors: res.errors,
-				fix: "node scripts/gen-agent-context.mjs --write"
-			}
-		};
-	} catch (err) {
-		const msg = err instanceof Error ? err.message : String(err);
-		if (/Failed to load TypeScript|Cannot find module 'typescript'/i.test(msg)) return {
-			applicable: false,
-			ok: null,
-			reason: "TypeScript compiler API unavailable for agent context parity check."
-		};
-		return {
-			applicable: true,
-			ok: false,
-			reason: msg,
-			fix: "node scripts/gen-agent-context.mjs --write"
-		};
-	}
-}
-async function checkCookerParity(rootDir, options = {}) {
-	const verifyPath = resolve(rootDir, "scripts/verify-packages.mjs");
-	const toolsCli = resolve(rootDir, "tools/asset-cooker/cli.mjs");
-	if (!existsSync(verifyPath) || !existsSync(toolsCli)) return {
-		applicable: false,
-		ok: null,
-		reason: "Monorepo tools/asset-cooker or scripts/verify-packages.mjs not present."
-	};
-	if (!isTrustedMonorepoScript(rootDir, "scripts/verify-packages.mjs", ["scripts/build-packages.mjs"], options)) return {
-		applicable: false,
-		ok: null,
-		reason: "Skipped executing workspace parity script outside trusted monorepo runtime."
-	};
-	try {
-		const mod = await import(pathToFileURL(verifyPath).href);
-		if (typeof mod.verifyCliCookerParity !== "function") return {
-			applicable: false,
-			ok: null,
-			reason: "scripts/verify-packages.mjs does not export verifyCliCookerParity."
-		};
-		const res = mod.verifyCliCookerParity(rootDir);
-		return {
-			applicable: true,
-			ok: Boolean(res.ok),
-			checkedCount: res.checkedCount,
-			...res.ok ? {} : {
-				errors: res.errors,
-				fix: "node scripts/build-packages.mjs --sync-cooker-only"
-			}
-		};
-	} catch (err) {
-		return {
-			applicable: false,
-			ok: null,
-			reason: err instanceof Error ? err.message : String(err)
-		};
-	}
-}
-function checkWasmLockParity(rootDir, wasmInfo) {
-	const lockPath = resolve(rootDir, "gerry.lock.json");
-	if (!existsSync(lockPath)) return {
-		applicable: false,
-		ok: null,
-		reason: "No gerry.lock.json present in project root."
-	};
-	try {
-		const { lock } = loadLockFile(rootDir, lockPath);
-		return {
-			applicable: true,
-			ok: Boolean(wasmInfo.hash) || lock.files.length > 0,
-			engine: lock.engine,
-			abiVersion: lock.abiVersion,
-			fileCount: lock.files.length,
-			wasmPresent: Boolean(wasmInfo.hash)
-		};
-	} catch (err) {
-		return {
-			applicable: true,
-			ok: false,
-			reason: err instanceof Error ? err.message : String(err),
-			fix: "gerry wasm ensure"
-		};
-	}
-}
-/**
-* Computes the deterministic 5-way SHA-256 truth manifest (`abiHash`, `schemaHash`,
-* `contextHash`, `cookerHash`, `wasmHash`) and runs applicable in-process parity checks.
-* Never fails if optional Rust/Cargo or monorepo scripts are absent outside a monorepo.
-*/
-async function computeTruthManifest(options = {}) {
-	const cwd = resolve(options.cwd ?? process.cwd());
-	const rootDir = resolveCanonicalPath$2(options.root ? resolve(cwd, options.root) : findProjectRoot(cwd));
-	const isMonorepo = existsSync(resolve(rootDir, "crates/gerry-abi/src")) || existsSync(resolve(rootDir, "scripts/gen-schemas.mjs")) || existsSync(resolve(rootDir, "tools/asset-cooker/cli.mjs"));
-	const abiHash = computeAbiHash(rootDir);
-	const schemaInfo = computeSchemaHash(rootDir, options);
-	const contextInfo = computeContextHash(rootDir, options);
-	const cookerInfo = computeCookerHash(rootDir, options);
-	const wasmInfo = computeWasmHash(rootDir, options);
-	const parity = options.verifyParity !== false ? {
-		abi: await checkAbiParity(rootDir, options),
-		schemas: await checkSchemasParity(rootDir, options),
-		context: await checkContextParity(rootDir, options),
-		cooker: await checkCookerParity(rootDir, options),
-		wasm: checkWasmLockParity(rootDir, wasmInfo)
-	} : {
-		abi: {
-			applicable: false,
-			ok: null,
-			reason: "Parity verification disabled."
-		},
-		schemas: {
-			applicable: false,
-			ok: null,
-			reason: "Parity verification disabled."
-		},
-		context: {
-			applicable: false,
-			ok: null,
-			reason: "Parity verification disabled."
-		},
-		cooker: {
-			applicable: false,
-			ok: null,
-			reason: "Parity verification disabled."
-		},
-		wasm: {
-			applicable: false,
-			ok: null,
-			reason: "Parity verification disabled."
-		}
-	};
-	const hashes = {
-		abiHash,
-		schemaHash: schemaInfo.hash,
-		contextHash: contextInfo.hash,
-		cookerHash: cookerInfo.hash,
-		wasmHash: wasmInfo.hash
-	};
-	const truthHash = sha256Buffer(Buffer.from(JSON.stringify(canonicalizeJson(hashes)), "utf8"));
-	return {
-		ok: Object.values(parity).every((check) => !check.applicable || check.ok !== false),
-		schema: "gerry.truth-manifest/1",
-		rootDir,
-		isMonorepo,
-		truthHash,
-		...hashes,
-		sources: {
-			schemaSource: schemaInfo.source,
-			schemaFileCount: schemaInfo.fileCount,
-			contextFileCount: contextInfo.fileCount,
-			cookerFileCount: cookerInfo.fileCount,
-			wasmFileCount: wasmInfo.fileCount,
-			wasmDir: wasmInfo.wasmDir
-		},
-		parity
-	};
-}
-var __dirname$2, TRUSTED_MONOREPO_ROOT;
-var init_truth_index = __esmMin((() => {
-	init_fs_utils();
-	init_json_envelope();
-	init_lock();
-	init_scene_validator();
-	__dirname$2 = dirname(fileURLToPath(import.meta.url));
-	TRUSTED_MONOREPO_ROOT = resolveCanonicalPath$2(resolve(__dirname$2, "../../.."));
-}));
-// packages/cli/src/wasm.mjs
-function isTruthyFlag(val) {
-	return val === "1" || val === "true" || val === "yes";
-}
-async function getWasmStatus(options = {}) {
-	const env = options.env ?? process.env;
-	const projectRoot = resolve(options.projectRoot ?? findProjectRoot(options.cwd ?? process.cwd()));
-	const { lock, lockPath } = loadLockFile(projectRoot, options.lockPath);
-	const { config } = loadGerryConfig(projectRoot, options.configPath);
-	const cacheDir = resolveWasmCacheDir(projectRoot, lock, options, config);
-	const activeDir = env.GERRY_WASM_DIR?.trim() ? resolve(projectRoot, env.GERRY_WASM_DIR.trim()) : cacheDir;
-	const files = [];
-	let allPresent = true;
-	let allValid = true;
-	for (const file of lock.files) {
-		const filePath = resolveSafeArtifactPath$1(activeDir, file.name);
-		const present = Boolean(filePath && existsSync(filePath));
-		let actualSha256 = null;
-		let actualBytes = 0;
-		let shaMatch = false;
-		if (present && filePath) {
-			actualBytes = statSync(filePath).size;
-			actualSha256 = await sha256File(filePath);
-			shaMatch = Boolean(file.sha256 && actualSha256 === file.sha256);
-		} else if (!file.optional) allPresent = false;
-		if (!shaMatch && (!file.optional || present)) allValid = false;
-		files.push({
-			role: file.role,
-			name: file.name,
-			optional: Boolean(file.optional),
-			path: filePath,
-			present,
-			expectedBytes: file.bytes,
-			actualBytes,
-			expectedSha256: file.sha256,
-			actualSha256,
-			shaMatch
-		});
-	}
-	const stamp = readVerifiedStamp(projectRoot, lock);
-	return {
-		projectRoot,
-		lockPath,
-		engine: lock.engine,
-		tag: lock.tag,
-		repo: lock.repo,
-		wasmDir: activeDir,
-		envOverride: env.GERRY_WASM_DIR?.trim() || null,
-		mirror: env.GERRY_WASM_MIRROR?.trim() || null,
-		offline: isTruthyFlag(env.GERRY_OFFLINE),
-		strict: isTruthyFlag(env.GERRY_STRICT),
-		allPresent,
-		allValid,
-		attestedStamp: stamp,
-		files
-	};
-}
-var init_wasm = __esmMin((() => {
-	init_fs_utils();
-	init_lock();
-}));
-// packages/cli/src/upgrade.mjs
 var init_upgrade = __esmMin((() => {
+	init_constants();
+	init_fs_utils();
 	init_lock();
 	init_wasm();
+	Object.freeze([
+		{
+			id: "abi-lock-sync",
+			title: "Bump gerry.lock.json & Wasm artifacts to ABI v4 (0x00040000)",
+			command: "gerry upgrade --migrate-abi"
+		},
+		{
+			id: "recook-scenes",
+			title: "Re-cook all .gscnb scene bundles so static bounds & material descriptors match ABI v4",
+			command: "gerry cook scene scenes/main.gscene.json --bundle"
+		},
+		{
+			id: "drawcalls-r188",
+			title: "Update any custom renderer instrumentation from renderer.info.render.calls to renderer.info.render.drawCalls (Three.js r188 WebGPU)"
+		},
+		{
+			id: "headers-csp",
+			title: "Scope document Content-Security-Policy in public/_headers to HTML entry routes without Cloudflare-only ! overrides",
+			command: "gerry doctor --bundle dist --json"
+		}
+	]);
 }));
 var init_src$1 = __esmMin((async () => {
+	init_bugreport();
+	init_constants();
 	await init_cook();
 	init_docs_lookup();
 	init_doctor();
+	init_fs_utils();
 	init_inspect();
 	init_json_envelope();
 	init_lock();
@@ -37182,11 +37917,24 @@ var init_reaper = __esmMin((() => {
 	};
 }));
 // packages/mcp/src/core/live-session.ts
+function isCiOrContainerEnvironment(env = process.env, existsFn = existsSync) {
+	const ci = env.CI?.trim().toLowerCase();
+	if (ci && ci !== "0" && ci !== "false") return true;
+	if (typeof env.container === "string" && env.container.trim().length > 0) return true;
+	try {
+		return existsFn("/.dockerenv") || existsFn("/.containerenv");
+	} catch {
+		return false;
+	}
+}
 /**
 * Exact Chromium launch args matching `playwright.config.ts` (`hardware-gpu` vs `ci-software`).
+* Gates `--no-sandbox` strictly behind CI / container environments rather than enabling it
+* unconditionally on macOS/Linux desktops.
 */
-function buildChromiumLaunchArgs(gpu, platform = process.platform) {
+function buildChromiumLaunchArgs(gpu, platform = process.platform, options = {}) {
 	const isWindows = platform === "win32";
+	const sandboxFlags = !isWindows && (options.inContainer ?? isCiOrContainerEnvironment(options.env ?? process.env, options.existsFn ?? existsSync)) ? ["--no-sandbox"] : [];
 	const common = [
 		"--headless=new",
 		"--ignore-gpu-blocklist",
@@ -37203,7 +37951,7 @@ function buildChromiumLaunchArgs(gpu, platform = process.platform) {
 		...isWindows ? ["--use-angle=d3d11"] : [
 			"--use-angle=vulkan",
 			"--enable-features=Vulkan",
-			"--no-sandbox"
+			...sandboxFlags
 		]
 	];
 	return [
@@ -37212,7 +37960,7 @@ function buildChromiumLaunchArgs(gpu, platform = process.platform) {
 		"--use-angle=swiftshader",
 		"--enable-unsafe-swiftshader",
 		...common.slice(1),
-		...isWindows ? [] : ["--no-sandbox"]
+		...sandboxFlags
 	];
 }
 function resolveViteBinPath(appDir, workspaceDir) {
@@ -39555,6 +40303,10 @@ async function handleStatus(ctx, args = {}, signal) {
 		const includeDoctor = args.includeDoctor !== false;
 		const includeWasm = args.includeWasm !== false;
 		const includeTruth = args.includeTruth !== false;
+		const resolvedBundleDir = args.bundleDir !== void 0 && args.bundleDir !== "" ? ctx.workspaceRoots.resolvePath(args.bundleDir, {
+			baseDir: workspaceDir,
+			label: "bundleDir"
+		}) : void 0;
 		const diagnostics = [];
 		let wasm = null;
 		if (includeWasm) try {
@@ -39576,7 +40328,9 @@ async function handleStatus(ctx, args = {}, signal) {
 			doctor = await runDoctor({
 				cwd: workspaceDir,
 				projectRoot: workspaceDir,
-				quiet: true
+				quiet: true,
+				...resolvedBundleDir ? { bundleDir: resolvedBundleDir } : {},
+				...args.maxEntryBytes !== void 0 ? { maxEntryBytes: args.maxEntryBytes } : {}
 			});
 			const checks = Array.isArray(doctor.checks) ? doctor.checks : [];
 			for (const c of checks) if (c.status === "fail") diagnostics.push({
@@ -39683,12 +40437,24 @@ async function handlePreflight(ctx, args = {}, signal) {
 		if (args.dryRun) cliArgs.push("--dry-run");
 		if (args.timing) cliArgs.push("--timing");
 		if (args.files && args.files.length > 0) {
-			for (const f of args.files) if (f.startsWith("-")) throw new SandboxSecurityError("GE_SANDBOX_FLAG_INJECTION", `Invalid file '${f}'.`);
-			cliArgs.push("--files", args.files.join(","));
+			const safeRelFiles = [];
+			for (const f of args.files) {
+				if (typeof f !== "string" || f.trim().length === 0 || f.includes(",")) throw new SandboxSecurityError("GE_SANDBOX_INVALID_PATH", `Invalid file '${String(f)}'.`);
+				if (f.startsWith("-")) throw new SandboxSecurityError("GE_SANDBOX_FLAG_INJECTION", `Invalid file '${f}'.`);
+				const absFile = ctx.workspaceRoots.resolvePath(f, {
+					baseDir: workspaceDir,
+					label: "files"
+				});
+				const relFile = relative(workspaceDir, absFile).replace(/\\/g, "/");
+				if (relFile === ".." || relFile.startsWith("../") || isAbsolute(relFile) || relFile.startsWith("-")) throw new SandboxSecurityError("GE_SANDBOX_PATH_ESCAPE", `Preflight file '${f}' must reside inside workspace '${workspaceDir}'.`);
+				safeRelFiles.push(relFile || ".");
+			}
+			cliArgs.push("--files", safeRelFiles.join(","));
 		}
 		cliArgs.push("--root", workspaceDir);
 		const proc = spawnSync(process.execPath, cliArgs, {
 			cwd: workspaceDir,
+			env: sanitizeChildEnv(process.env),
 			encoding: "utf8",
 			stdio: "pipe",
 			shell: false,
@@ -40346,6 +41112,7 @@ async function handleEvalRsi(ctx, args, signal) {
 			cliArgs.push("--root", monoRoot, "--json");
 			const proc = spawnSync(process.execPath, cliArgs, {
 				cwd: monoRoot,
+				env: sanitizeChildEnv(process.env),
 				encoding: "utf8",
 				stdio: "pipe",
 				shell: false,
@@ -41136,6 +41903,8 @@ var init_schemas = __esmMin((() => {
 		includeDoctor: boolean().optional().describe("Include doctor checks"),
 		includeWasm: boolean().optional().describe("Include Wasm status"),
 		includeTruth: boolean().optional().describe("Include truth manifest"),
+		bundleDir: string().optional().describe("Dist dir for Mode A doctor check"),
+		maxEntryBytes: number().int().positive().optional().describe("Mode A eager JS byte cap"),
 		timing: boolean().optional()
 	});
 	PreflightInputSchema = object({
@@ -41827,14 +42596,21 @@ async function handleAppGetArtifact(ctx, args) {
 			});
 		}
 		if (args.path) {
-			const abs = ctx.workspaceRoots.resolvePath(args.path, {
-				baseDir: ctx.getPrimaryRoot(),
-				label: "path"
-			});
-			if (!existsSync(abs) || !statSync(abs).isFile()) throw new Error(`Artifact file '${args.path}' does not exist.`);
-			const isText = abs.endsWith(".json") || abs.endsWith(".txt") || abs.endsWith(".md");
-			const mimeType = abs.endsWith(".png") ? "image/png" : abs.endsWith(".wav") ? "audio/wav" : abs.endsWith(".json") ? "application/json" : "text/plain";
-			if (isText) {
+			if (typeof args.path !== "string" || args.path.trim().length === 0) throw new SandboxSecurityError("GE_SANDBOX_INVALID_PATH", "Artifact path must be a non-empty string.");
+			if (/[\0-\x1f\x7f]/.test(args.path) || args.path.trim().startsWith("-")) throw new SandboxSecurityError("GE_SANDBOX_INVALID_PATH", `Unsafe artifact path '${args.path}'.`);
+			const trimmedPath = args.path.trim();
+			const candidate = isAbsolute(trimmedPath) ? resolve(trimmedPath) : resolve(ctx.dataDir, trimmedPath);
+			if (!isPathWithinRoot(candidate, ctx.dataDir)) throw new SandboxSecurityError("GE_SANDBOX_PATH_ESCAPE", `Artifact path '${args.path}' escapes MCP artifact directory '${ctx.dataDir}'.`);
+			const ext = extname(candidate).toLowerCase();
+			if (!ALLOWED_ARTIFACT_EXTENSIONS.has(ext)) throw new SandboxSecurityError("GE_SANDBOX_UNSAFE_ARTIFACT_EXT", `Artifact file extension '${ext || "(none)"}' is not allowed; expected .png, .wav, or .json.`);
+			if (!existsSync(candidate)) throw new Error(`Artifact file '${args.path}' does not exist.`);
+			if (lstatSync(candidate).isSymbolicLink() && !isPathWithinRoot(candidate, ctx.dataDir)) throw new SandboxSecurityError("GE_SANDBOX_SYMLINK_ESCAPE", `Artifact symlink '${args.path}' escapes MCP artifact directory.`);
+			const st = statSync(candidate);
+			if (!st.isFile()) throw new Error(`Artifact file '${args.path}' is not a regular file.`);
+			if (st.size > MAX_GET_ARTIFACT_FILE_BYTES) throw new SandboxSecurityError("GE_SANDBOX_ARTIFACT_TOO_LARGE", `Artifact file '${args.path}' (${st.size} B) exceeds 2 MiB limit (${MAX_GET_ARTIFACT_FILE_BYTES} B).`);
+			const abs = candidate;
+			const mimeType = ext === ".png" ? "image/png" : ext === ".wav" ? "audio/wav" : "application/json";
+			if (ext === ".json") {
 				const text = readFileSync(abs, "utf8");
 				return ctx.toToolResult({
 					command: "app get_artifact",
@@ -41917,12 +42693,19 @@ async function handleAppControl(ctx, args, signal) {
 		return ctx.errorToToolResult("app control", err);
 	}
 }
+var MAX_GET_ARTIFACT_FILE_BYTES, ALLOWED_ARTIFACT_EXTENSIONS;
 var init_handlers_live = __esmMin((async () => {
 	await init_audio_proof();
 	init_visual_proof();
 	await init_context();
 	init_sandbox();
 	init_schemas();
+	MAX_GET_ARTIFACT_FILE_BYTES = 2097152;
+	ALLOWED_ARTIFACT_EXTENSIONS = /* @__PURE__ */ new Set([
+		".png",
+		".wav",
+		".json"
+	]);
 }));
 // packages/mcp/src/cli.ts
 function generateHarnessConfig(options) {
@@ -42356,6 +43139,8 @@ async function runParityCliCommand(argv, deps = {}) {
 			includeDoctor: boolFlag("no-doctor") ? false : true,
 			includeWasm: boolFlag("no-wasm") ? false : true,
 			includeTruth: boolFlag("no-truth") ? false : true,
+			bundleDir: strFlag("bundle") ?? strFlag("bundle-dir") ?? strFlag("bundleDir"),
+			maxEntryBytes: numFlag("max-entry-bytes") ?? numFlag("maxEntryBytes"),
 			timing: parsed.timing
 		});
 		else if (sub === "preflight") {
@@ -43171,7 +43956,7 @@ var init_register = __esmMin((async () => {
 function createMcpServerForContext(ctx) {
 	const server = new McpServer({
 		name: "gerry-engine",
-		version: "0.6.2"
+		version: "0.6.6"
 	}, {
 		capabilities: {
 			tools: {},
@@ -43271,6 +44056,7 @@ var src_exports = /* @__PURE__ */ __exportAll({
 	generateHarnessConfig: () => generateHarnessConfig,
 	guardToolResultPayload: () => guardToolResultPayload,
 	installStdioPurityGuard: () => installStdioPurityGuard,
+	isCiOrContainerEnvironment: () => isCiOrContainerEnvironment,
 	isLoopbackUrl: () => isLoopbackUrl,
 	isPathWithinRoot: () => isPathWithinRoot,
 	isPidAlive: () => isPidAlive,
@@ -43435,7 +44221,7 @@ async function startMcpServer(argvOrOpts = [], deps = {}) {
 		version: false
 	};
 	if (parsedMeta.version) {
-		process.stdout.write("0.6.2\n");
+		process.stdout.write("0.6.6\n");
 		return 0;
 	}
 	if (parsedMeta.help) {

@@ -196,8 +196,7 @@ fn buf_inc(ring: &mut gerry_abi::GameCommandBuffer, c: usize) {
 
 unsafe fn init_world_with_shapes(flags: u32, shapes: &[DynamicShapeSpec], gravity: f32) {
     let cfg = &mut *sim_config_ptr();
-    *cfg = WorldConfig::zeroed();
-    cfg.abi_version = GERRY_ABI_VERSION;
+    *cfg = WorldConfig::initial();
     cfg.mode = GAME_WORLD_MODE_EMPTY;
     cfg.flags = flags;
     cfg.body_capacity = 64;
@@ -345,7 +344,7 @@ fn wave2_physics_query_all_kinds_filters_groups_and_raycast() {
         qb.requests[0].kind = PHYSICS_QUERY_RAY_CLOSEST;
         qb.requests[0].flags = PQ_FLAG_SOLID;
         qb.requests[0].origin = [0.0, 1.0, 0.0];
-        qb.requests[0].dir_or_extents = [1.0, 0.0, 0.0];
+        qb.requests[0].dir = [1.0, 0.0, 0.0];
         qb.requests[0].max_toi = 20.0;
         qb.requests[0].exclude_entity = GAME_NONE_ENTITY;
 
@@ -367,7 +366,7 @@ fn wave2_physics_query_all_kinds_filters_groups_and_raycast() {
         qb.requests[4].kind = PHYSICS_QUERY_RAY_ANY;
         qb.requests[4].flags = PQ_FLAG_STATIC_ONLY | PQ_FLAG_SOLID;
         qb.requests[4].origin = [0.0, 2.0, 0.0];
-        qb.requests[4].dir_or_extents = [0.0, -1.0, 0.0];
+        qb.requests[4].dir = [0.0, -1.0, 0.0];
         qb.requests[4].max_toi = 5.0;
         qb.requests[4].exclude_entity = GAME_NONE_ENTITY;
 
@@ -375,29 +374,27 @@ fn wave2_physics_query_all_kinds_filters_groups_and_raycast() {
         qb.requests[5].kind = PHYSICS_QUERY_SPHERE_CAST;
         qb.requests[5].flags = PQ_FLAG_DYNAMIC_ONLY | PQ_FLAG_SOLID;
         qb.requests[5].origin = [0.0, 1.0, 0.0];
-        qb.requests[5].dir_or_extents = [1.0, 0.0, 0.0];
-        qb.requests[5].arg0 = 0.25;
+        qb.requests[5].dir = [1.0, 0.0, 0.0];
+        qb.requests[5].shape_extents = [0.25, 0.0, 0.0];
         qb.requests[5].max_toi = 10.0;
         qb.requests[5].exclude_entity = GAME_NONE_ENTITY;
 
         // 6: CAPSULE_CAST along +X
         qb.requests[6] = qb.requests[5];
         qb.requests[6].kind = PHYSICS_QUERY_CAPSULE_CAST;
-        qb.requests[6].arg0 = 0.2;
-        qb.requests[6].arg1 = 0.4;
+        qb.requests[6].shape_extents = [0.2, 0.4, 0.0];
 
-        // 7: BOX_CAST along +X
+        // 7: BOX_CAST along +X (supports non-square shape_extents + rotated quat!)
         qb.requests[7] = qb.requests[5];
         qb.requests[7].kind = PHYSICS_QUERY_BOX_CAST;
-        qb.requests[7].arg0 = 0.2;
-        qb.requests[7].arg1 = 0.2;
+        qb.requests[7].shape_extents = [0.2, 0.3, 0.2];
 
         // 8: SPHERE_OVERLAP centered at [4.0, 1.0, 0.0] radius 4.0 -> captures e_sensor, e_solid, e_iso + floor!
         qb.requests[8].kind = PHYSICS_QUERY_SPHERE_OVERLAP;
         qb.requests[8].flags = PQ_FLAG_SOLID | PQ_FLAG_INCLUDE_SENSORS;
         qb.requests[8].max_hits = 16;
         qb.requests[8].origin = [4.0, 1.0, 0.0];
-        qb.requests[8].arg0 = 4.0;
+        qb.requests[8].shape_extents = [4.0, 0.0, 0.0];
         qb.requests[8].exclude_entity = GAME_NONE_ENTITY;
 
         // 9: POINT_PROJECT inside e_solid (`[4.0, 1.0, 0.0]`) -> `PQ_HIT_STARTED_INSIDE`!
@@ -1220,8 +1217,7 @@ fn wave2_vertical_slice_off_graceful_fallback() {
     unsafe {
         sim_scene_clear();
         let cfg = &mut *sim_config_ptr();
-        *cfg = WorldConfig::zeroed();
-        cfg.abi_version = GERRY_ABI_VERSION;
+        *cfg = WorldConfig::initial();
         cfg.mode = gerry_abi::GAME_WORLD_MODE_SLICE;
         cfg.flags = 0;
         cfg.body_capacity = 16;
@@ -1240,8 +1236,7 @@ fn wave2_slice_player_climbs_boss_dais_via_kcc() {
     let _g = WAVE2_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let cfg = &mut *sim_config_ptr();
-        *cfg = WorldConfig::zeroed();
-        cfg.abi_version = GERRY_ABI_VERSION;
+        *cfg = WorldConfig::initial();
         cfg.mode = gerry_abi::GAME_WORLD_MODE_SLICE;
         cfg.flags = gerry_abi::WORLD_FLAG_BUILTIN_PLAYER;
         cfg.difficulty = 1;

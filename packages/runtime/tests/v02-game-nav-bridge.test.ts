@@ -72,7 +72,11 @@ function makeRichFakeSim(mem: WebAssembly.Memory, abiVersion: number = GERRY_ABI
 
   const dv = new DataView(mem.buffer, featureTableOff, 4 * SIM_FEATURE_TABLE_ENTRY_BYTES);
   dv.setUint32(SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.featureId, SimFeatureId.Game, true);
-  dv.setUint32(SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.version, 1, true);
+  dv.setUint32(
+    SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.version,
+    GERRY_ABI_VERSION,
+    true,
+  );
   dv.setUint32(SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.ptr, uiStateOff, true);
   dv.setUint32(SIM_FEATURE_TABLE_ENTRY_BYTE_OFFSETS.len, GAME_UI_SLOTS * 4, true);
 
@@ -345,7 +349,13 @@ describe('@gerry-engine/runtime v0.2 ABI, GCOL staging, GameHost, Nav & Mode A/B
     vi.spyOn(core.renderer, 'init').mockResolvedValue('webgpu');
     vi.spyOn(core.renderer, 'setNavDebug').mockImplementation(() => {});
     const renderSpy = vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 1,
+      frameEpoch: 1,
+      simTick: 1,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 0,
       activeBucketCount: 0,
@@ -355,6 +365,14 @@ describe('@gerry-engine/runtime v0.2 ABI, GCOL staging, GameHost, Nav & Mode A/B
       cameraPosition: [0, 0, 0],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
     vi.spyOn(core.renderer, 'dispose').mockResolvedValue(undefined);
 
@@ -478,7 +496,13 @@ describe('@gerry-engine/runtime v0.2 ABI, GCOL staging, GameHost, Nav & Mode A/B
 
     vi.spyOn(core.renderer, 'init').mockResolvedValue('webgl2');
     const renderSpy = vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 1,
+      frameEpoch: 1,
+      simTick: 1,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 0,
       activeBucketCount: 0,
@@ -488,6 +512,14 @@ describe('@gerry-engine/runtime v0.2 ABI, GCOL staging, GameHost, Nav & Mode A/B
       cameraPosition: [0, 0, 0],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
     vi.spyOn(core.renderer, 'dispose').mockResolvedValue(undefined);
 

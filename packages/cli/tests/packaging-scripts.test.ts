@@ -132,6 +132,64 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
         'release-dist/release-manifest.json',
       ]),
     ).toBe(0);
+
+    // --sync-cli updates CLI, create-gerry-game, and plugin release-manifest.json parity targets
+    mkdirSync(join(root, 'packages/cli'), { recursive: true });
+    mkdirSync(join(root, 'packages/create-gerry-game'), { recursive: true });
+    mkdirSync(join(root, 'plugins/gerry-engine'), { recursive: true });
+    expect(
+      runGenReleaseManifest([
+        '--root',
+        root,
+        '--version',
+        '0.2.0',
+        '--tag',
+        'v0.2.0',
+        '--wasm-dir',
+        'release-dist',
+        '--release-dir',
+        'release-dist',
+        '--sync-cli',
+      ]),
+    ).toBe(0);
+    for (const relTarget of [
+      'packages/cli/release-manifest.json',
+      'packages/create-gerry-game/release-manifest.json',
+      'plugins/gerry-engine/release-manifest.json',
+    ]) {
+      expect(existsSync(join(root, relTarget)), relTarget).toBe(true);
+      expect(
+        runGenReleaseManifest([
+          '--root',
+          root,
+          '--version',
+          '0.2.0',
+          '--tag',
+          'v0.2.0',
+          '--wasm-dir',
+          'release-dist',
+          '--release-dir',
+          'release-dist',
+          '--check',
+          relTarget,
+        ]),
+        relTarget,
+      ).toBe(0);
+    }
+
+    // Optional plugin-bundle tarball is recorded when gerry-engine-plugin-<tag>.tar.gz exists
+    writeFileSync(join(wasmDir, 'gerry-engine-plugin-v0.2.0.tar.gz'), Buffer.from('plugin-tar'));
+    const manifestWithPlugin = buildReleaseManifest({
+      repoRoot: root,
+      version: '0.2.0',
+      tag: 'v0.2.0',
+      wasmDir: 'release-dist',
+      releaseDir: 'release-dist',
+    });
+    expect(manifestWithPlugin.tarballs.map((t) => t.role)).toEqual([
+      'template-bundle',
+      'plugin-bundle',
+    ]);
   });
 
   it('verifies real repository packaging packages and rejects forbidden dist patterns', () => {

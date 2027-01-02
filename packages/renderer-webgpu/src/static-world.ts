@@ -26,9 +26,17 @@ import type {
 import type { IgnLodCrossFadeOptions } from './tsl-lod-fade.js';
 import { applyIgnLodCrossFadeNode } from './tsl-lod-fade.js';
 import type { Sh9ProbeVolumeSet } from './tsl-sh9-probes.js';
+import { STATIC_OCCLUDER_LAYER } from './static-architecture.js';
+
+export { STATIC_OCCLUDER_LAYER };
 
 export const STATIC_WORLD_MAX_DRAWS_PER_CHUNK = 12 as const;
 export const STATIC_WORLD_MOBILE_MAX_TEXTURE_TAPS = 3 as const;
+
+export interface CookedMeshBoundsDescriptor {
+  readonly boundRadius: number;
+  readonly simplifyScale: number;
+}
 
 export interface CookedMeshLodDescriptor {
   readonly lodIndex: number;
@@ -36,6 +44,8 @@ export interface CookedMeshLodDescriptor {
   readonly indexCount: number;
   readonly maxError: number;
   readonly accessor: number;
+  readonly simplifyScale?: number;
+  readonly boundRadius?: number;
 }
 
 export interface ChunkMaterialOverrideSpec {
@@ -118,6 +128,8 @@ export interface StaticWorldChunkOptions {
   readonly dynamicNodes?: readonly string[];
   readonly dynamicPrefixes?: readonly string[];
   readonly animations?: boolean | readonly string[];
+  readonly lodChains?: ReadonlyMap<THREE.Object3D, readonly THREE.BufferGeometry[]>;
+  readonly reserveLodHeadroom?: boolean;
 }
 
 export interface StaticWorldChunkHandle {
@@ -138,6 +150,44 @@ interface ExtractedPrimitive {
   readonly worldMatrix: THREE.Matrix4;
   readonly castShadow: boolean;
   readonly receiveShadow: boolean;
+  readonly sourceObject?: THREE.Object3D;
+}
+
+export const BATCHED_MESH_MIN_INSTANCE_SCALE = 1e-4 as const;
+export const BATCHED_MESH_LOD_RESERVE_HEADROOM = 1.1 as const;
+export const BATCHED_MESH_OPTIMIZE_FRAG_THRESHOLD = 0.35 as const;
+export const BATCHED_MESH_OPTIMIZE_HEADROOM_MS = 6.0 as const;
+
+/** Clamps a `THREE.BatchedMesh` instance scale component strictly `>= 1e-4` (never zero/negative/NaN). */
+export function sanitizeBatchedInstanceScale(scale: number): number {
+  if (typeof scale !== 'number' || !Number.isFinite(scale) || scale < BATCHED_MESH_MIN_INSTANCE_SCALE) {
+    return BATCHED_MESH_MIN_INSTANCE_SCALE;
+  }
+  return scale;
+}
+
+/**
+ * Computes `BatchedMesh` pre-reserved vertex & index counts as `ceil(max(lod0..2) * 1.10)`
+ * so runtime `setGeometryAt()` LOD swaps never throw on capacity overflow.
+ */
+export function computeBatchedMeshReservedCounts(
+  vertexCounts: readonly number[],
+  indexCounts: readonly number[],
+): { readonly reservedVertexCount: number; readonly reservedIndexCount: number } {
+  let maxVerts = 0;
+  for (let i = 0; i < vertexCounts.length; i++) {
+    const v = vertexCounts[i]!;
+    if (Number.isFinite(v) && v > maxVerts) maxVerts = v;
+  }
+  let maxIndices = 0;
+  for (let i = 0; i < indexCounts.length; i++) {
+    const idx = indexCounts[i]!;
+    if (Number.isFinite(idx) && idx > maxIndices) maxIndices = idx;
+  }
+  return {
+    reservedVertexCount: maxVerts > 0 ? Math.floor((maxVerts * 11 + 9) / 10) : 0,
+    reservedIndexCount: maxIndices > 0 ? Math.floor((maxIndices * 11 + 9) / 10) : 0,
+  };
 }
 
 interface MaterialGroupBucket {
@@ -217,6 +267,7 @@ function splitPrimitiveByGroups(
       worldMatrix: mesh.matrixWorld.clone(),
       castShadow: mesh.castShadow,
       receiveShadow: mesh.receiveShadow,
+      sourceObject: mesh,
     });
     return;
   }
@@ -241,6 +292,7 @@ function splitPrimitiveByGroups(
       worldMatrix: mesh.matrixWorld.clone(),
       castShadow: mesh.castShadow,
       receiveShadow: mesh.receiveShadow,
+      sourceObject: mesh,
     });
   }
 }
@@ -642,15 +694,25 @@ export function buildStandardUvPbrNodeMaterial(
   return { material: mat, tapsPerFragment: taps };
 }
 
+function positiveFiniteOr(val: unknown, fallback: number): number {
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : fallback;
+}
+
 /**
  * Extracts cooked 3-tier `LOD0 / LOD1 / LOD2` geometries embedded via `extras.gerryLods`
- * from a loaded `.glb` (`GLTF`), sharing LOD0 vertex attribute buffers across LOD IBOs.
+ * from a loaded `.glb` (`GLTF`), sharing LOD0 vertex attribute buffers across LOD IBOs
+ * and parsing additive `simplifyScale` & `boundRadius` (`extras.gerryLods` / `extras.gerryBounds`)
+ * with fallback to `boundingSphere.radius` on older GLBs.
  */
 export async function extractCookedLodGeometries(
   gltf: GLTF,
 ): Promise<Map<THREE.Object3D, readonly THREE.BufferGeometry[]>> {
   const result = new Map<THREE.Object3D, readonly THREE.BufferGeometry[]>();
-  const meshJobs: Array<{ mesh: THREE.Mesh; lodEntries: CookedMeshLodDescriptor[] }> = [];
+  const meshJobs: Array<{
+    mesh: THREE.Mesh;
+    lodEntries: CookedMeshLodDescriptor[];
+    meshBounds?: CookedMeshBoundsDescriptor;
+  }> = [];
 
   gltf.scene.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
@@ -659,16 +721,58 @@ export async function extractCookedLodGeometries(
       (mesh.geometry.userData?.gerryLods as CookedMeshLodDescriptor[] | undefined) ??
       (mesh.userData?.gerryLods as CookedMeshLodDescriptor[] | undefined);
     if (!Array.isArray(rawLods) || rawLods.length === 0) return;
+    const rawBounds =
+      (mesh.geometry.userData?.gerryBounds as Partial<CookedMeshBoundsDescriptor> | undefined) ??
+      (mesh.userData?.gerryBounds as Partial<CookedMeshBoundsDescriptor> | undefined);
     const sorted = [...rawLods].sort((a, b) => a.lodIndex - b.lodIndex);
-    meshJobs.push({ mesh, lodEntries: sorted });
+    meshJobs.push({
+      mesh,
+      lodEntries: sorted,
+      meshBounds:
+        rawBounds && (typeof rawBounds.boundRadius === 'number' || typeof rawBounds.simplifyScale === 'number')
+          ? {
+              boundRadius: positiveFiniteOr(rawBounds.boundRadius, 0),
+              simplifyScale: positiveFiniteOr(rawBounds.simplifyScale, 0),
+            }
+          : undefined,
+    });
   });
 
   for (const job of meshJobs) {
     const baseGeom = job.mesh.geometry;
+    if (!baseGeom.boundingSphere) baseGeom.computeBoundingSphere();
+    const fallbackRadius = positiveFiniteOr(baseGeom.boundingSphere?.radius, 1.0);
+    const meshBoundRadius = positiveFiniteOr(
+      job.meshBounds?.boundRadius,
+      positiveFiniteOr(job.lodEntries[0]?.boundRadius, fallbackRadius),
+    );
+    const meshSimplifyScale = positiveFiniteOr(
+      job.meshBounds?.simplifyScale,
+      positiveFiniteOr(job.lodEntries[0]?.simplifyScale, fallbackRadius),
+    );
+    const resolvedBounds: CookedMeshBoundsDescriptor = {
+      boundRadius: meshBoundRadius,
+      simplifyScale: meshSimplifyScale,
+    };
+    const normalizedEntries: CookedMeshLodDescriptor[] = job.lodEntries.map((entry) => ({
+      lodIndex: entry.lodIndex,
+      ratio: entry.ratio,
+      indexCount: entry.indexCount,
+      maxError: entry.maxError,
+      accessor: entry.accessor,
+      boundRadius: positiveFiniteOr(entry.boundRadius, meshBoundRadius),
+      simplifyScale: positiveFiniteOr(entry.simplifyScale, meshSimplifyScale),
+    }));
+
     const chain: THREE.BufferGeometry[] = [];
-    for (let i = 0; i < job.lodEntries.length; i++) {
-      const entry = job.lodEntries[i]!;
+    for (let i = 0; i < normalizedEntries.length; i++) {
+      const entry = normalizedEntries[i]!;
       if (i === 0) {
+        baseGeom.userData = {
+          ...(baseGeom.userData ?? {}),
+          gerryLods: normalizedEntries,
+          gerryBounds: resolvedBounds,
+        };
         chain.push(baseGeom);
         continue;
       }
@@ -684,6 +788,11 @@ export async function extractCookedLodGeometries(
       lodGeom.setIndex(idxAttr);
       lodGeom.boundingBox = baseGeom.boundingBox ? baseGeom.boundingBox.clone() : null;
       lodGeom.boundingSphere = baseGeom.boundingSphere ? baseGeom.boundingSphere.clone() : null;
+      lodGeom.userData = {
+        gerryLods: normalizedEntries,
+        gerryBounds: resolvedBounds,
+        gerryLodTier: entry.lodIndex,
+      };
       chain.push(lodGeom);
     }
     result.set(job.mesh, chain);
@@ -706,6 +815,17 @@ interface ChunkMixerRecord {
   readonly root: THREE.Object3D;
 }
 
+interface ChunkBatchSlotMeta {
+  readonly batch: THREE.BatchedMesh;
+  readonly allHaveTangents: boolean;
+  readonly geomIds: number[];
+  readonly itemLodChains: Array<readonly THREE.BufferGeometry[] | null>;
+}
+
+interface ChunkMetaRecord {
+  readonly batches: ChunkBatchSlotMeta[];
+}
+
 /**
  * Multi-material static world chunk builder:
  * ingests cooked `.glb` environment chunks, groups primitives by material ID into strictly
@@ -718,12 +838,14 @@ export class StaticWorldChunkBuilder {
   private sh9Probes: Sh9ProbeVolumeSet | null;
   private isWebGPU: boolean;
   private readonly chunks = new Map<string, StaticWorldChunkHandle>();
+  private readonly chunkMeta = new Map<string, ChunkMetaRecord>();
   private readonly dynamicNodesByName = new Map<string, DynamicNodeRecord>();
   private readonly chunkMixers = new Map<string, ChunkMixerRecord>();
   private readonly scratchPos = new THREE.Vector3();
   private readonly scratchQuat = new THREE.Quaternion();
   private readonly scratchScale = new THREE.Vector3();
   private readonly scratchDeltaQuat = new THREE.Quaternion();
+  private readonly scratchSanitizedMat = new THREE.Matrix4();
   private chunkCounter = 0;
 
   constructor(
@@ -942,6 +1064,7 @@ export class StaticWorldChunkBuilder {
     const group = new THREE.Group();
     group.name = `StaticWorldChunk_${chunkId}`;
     const batches: THREE.BatchedMesh[] = [];
+    const batchMetas: ChunkBatchSlotMeta[] = [];
     const materials: MeshStandardNodeMaterial[] = [];
     const dynNodeMap = new Map<string, THREE.Object3D>();
     let maxTextureTaps = 0;
@@ -953,14 +1076,61 @@ export class StaticWorldChunkBuilder {
         (it) => it.geometry.getAttribute('tangent') !== undefined,
       );
 
-      let maxVerts = 0;
-      let maxIndices = 0;
+      let totalReservedVerts = 0;
+      let totalReservedIndices = 0;
       const normGeoms: THREE.BufferGeometry[] = [];
+      const itemReservedVerts: number[] = [];
+      const itemReservedIndices: number[] = [];
+      const itemLodChains: Array<readonly THREE.BufferGeometry[] | null> = [];
+
       for (const item of bucket.items) {
         const ng = normalizeGeometryForBatch(item.geometry, allHaveTangents);
         normGeoms.push(ng);
-        maxVerts += ng.getAttribute('position').count;
-        maxIndices += ng.index ? ng.index.count : ng.getAttribute('position').count;
+        const v0 = ng.getAttribute('position').count;
+        const i0 = ng.index ? ng.index.count : v0;
+
+        const lodChain =
+          item.sourceObject && options?.lodChains
+            ? (options.lodChains.get(item.sourceObject) ?? null)
+            : null;
+        itemLodChains.push(lodChain);
+
+        let maxItemVerts = v0;
+        let maxItemIndices = i0;
+        if (lodChain && lodChain.length > 0) {
+          for (let l = 0; l < lodChain.length; l++) {
+            const lg = lodChain[l]!;
+            const lv = lg.getAttribute('position')?.count ?? 0;
+            const li = lg.index ? lg.index.count : lv;
+            if (lv > maxItemVerts) maxItemVerts = lv;
+            if (li > maxItemIndices) maxItemIndices = li;
+          }
+        }
+        const gerryLods =
+          (item.geometry.userData?.gerryLods as CookedMeshLodDescriptor[] | undefined) ??
+          (item.sourceObject?.userData?.gerryLods as CookedMeshLodDescriptor[] | undefined);
+        if (Array.isArray(gerryLods)) {
+          for (let l = 0; l < gerryLods.length; l++) {
+            const gl = gerryLods[l]!;
+            if (Number.isFinite(gl.indexCount) && gl.indexCount > maxItemIndices) {
+              maxItemIndices = gl.indexCount;
+            }
+          }
+        }
+
+        const shouldReserveHeadroom =
+          options?.reserveLodHeadroom !== false &&
+          (lodChain !== null || Array.isArray(gerryLods) || options?.reserveLodHeadroom === true);
+        const resCounts = shouldReserveHeadroom
+          ? computeBatchedMeshReservedCounts([maxItemVerts], [maxItemIndices])
+          : { reservedVertexCount: maxItemVerts, reservedIndexCount: maxItemIndices };
+        const rv = Math.max(v0, resCounts.reservedVertexCount);
+        const ri = Math.max(i0, resCounts.reservedIndexCount);
+
+        itemReservedVerts.push(rv);
+        itemReservedIndices.push(ri);
+        totalReservedVerts += rv;
+        totalReservedIndices += ri;
       }
 
       const { material, tapsPerFragment } = buildStandardUvPbrNodeMaterial(
@@ -975,8 +1145,8 @@ export class StaticWorldChunkBuilder {
 
       const batch = new THREE.BatchedMesh(
         Math.max(1, bucket.items.length),
-        Math.max(3, maxVerts),
-        Math.max(3, maxIndices),
+        Math.max(3, totalReservedVerts),
+        Math.max(3, totalReservedIndices),
         material,
       );
       batch.name = `StaticWorldBatch_${chunkId}_mat${bIdx}`;
@@ -984,13 +1154,64 @@ export class StaticWorldChunkBuilder {
       batch.sortObjects = true;
       batch.castShadow = castShadow && bucket.items.some((it) => it.castShadow);
       batch.receiveShadow = receiveShadow && bucket.items.some((it) => it.receiveShadow);
+      // Keep static world chunks on layer 0 (scenePass/CSM) and layer 1 (Pass 2a static Hi-Z occluders).
+      batch.layers.enable(0);
+      batch.layers.enable(STATIC_OCCLUDER_LAYER);
 
+      const geomIds: number[] = [];
       for (let i = 0; i < bucket.items.length; i++) {
         const item = bucket.items[i]!;
         const geom = normGeoms[i]!;
-        const geomId = batch.addGeometry(geom);
+        const rv = itemReservedVerts[i]!;
+        const ri = itemReservedIndices[i]!;
+        const geomId = batch.addGeometry(geom, rv, ri);
+        geomIds.push(geomId);
         const instId = batch.addInstance(geomId);
-        batch.setMatrixAt(instId, item.worldMatrix);
+
+        const e = item.worldMatrix.elements;
+        const lx = Math.hypot(e[0]!, e[1]!, e[2]!);
+        const ly = Math.hypot(e[4]!, e[5]!, e[6]!);
+        const lz = Math.hypot(e[8]!, e[9]!, e[10]!);
+        const det = item.worldMatrix.determinant();
+        if (
+          !Number.isFinite(det) ||
+          det < 0 ||
+          lx < BATCHED_MESH_MIN_INSTANCE_SCALE ||
+          ly < BATCHED_MESH_MIN_INSTANCE_SCALE ||
+          lz < BATCHED_MESH_MIN_INSTANCE_SCALE
+        ) {
+          this.scratchSanitizedMat.copy(item.worldMatrix);
+          const se = this.scratchSanitizedMat.elements;
+          const sanitizeAxis = (colOffset: number, len: number, ax: number, ay: number, az: number): void => {
+            if (!Number.isFinite(len) || len < BATCHED_MESH_MIN_INSTANCE_SCALE) {
+              se[colOffset] = ax * BATCHED_MESH_MIN_INSTANCE_SCALE;
+              se[colOffset + 1] = ay * BATCHED_MESH_MIN_INSTANCE_SCALE;
+              se[colOffset + 2] = az * BATCHED_MESH_MIN_INSTANCE_SCALE;
+            }
+          };
+          sanitizeAxis(0, lx, 1, 0, 0);
+          sanitizeAxis(4, ly, 0, 1, 0);
+          sanitizeAxis(8, lz, 0, 0, 1);
+          if (this.scratchSanitizedMat.determinant() < 0) {
+            // Flip mirrored axis so BatchedMesh never receives a negative-determinant matrix
+            if (item.sourceObject && item.sourceObject.scale.y < 0) {
+              se[4] = -se[4]!;
+              se[5] = -se[5]!;
+              se[6] = -se[6]!;
+            } else if (item.sourceObject && item.sourceObject.scale.z < 0) {
+              se[8] = -se[8]!;
+              se[9] = -se[9]!;
+              se[10] = -se[10]!;
+            } else {
+              se[0] = -se[0]!;
+              se[1] = -se[1]!;
+              se[2] = -se[2]!;
+            }
+          }
+          batch.setMatrixAt(instId, this.scratchSanitizedMat);
+        } else {
+          batch.setMatrixAt(instId, item.worldMatrix);
+        }
         geom.dispose();
         totalInstances += 1;
       }
@@ -999,6 +1220,12 @@ export class StaticWorldChunkBuilder {
       batch.computeBoundingSphere();
 
       batches.push(batch);
+      batchMetas.push({
+        batch,
+        allHaveTangents,
+        geomIds,
+        itemLodChains,
+      });
       materials.push(material);
       group.add(batch);
     }
@@ -1034,6 +1261,9 @@ export class StaticWorldChunkBuilder {
         cloned.scale.copy(this.scratchScale);
 
         cloned.traverse((obj) => {
+          // Keep dynamic nodes strictly on layer 0 so moving doors/props are not baked into static Pass 2a Hi-Z.
+          obj.layers.enable(0);
+          obj.layers.disable(STATIC_OCCLUDER_LAYER);
           const m = obj as THREE.Mesh;
           if (!m.isMesh) return;
           m.castShadow = castShadow && m.castShadow;
@@ -1095,7 +1325,226 @@ export class StaticWorldChunkBuilder {
       },
     };
     this.chunks.set(chunkId, handle);
+    this.chunkMeta.set(chunkId, { batches: batchMetas });
     return handle;
+  }
+
+  /**
+   * Computes vertex buffer fragmentation ratio (`[0..1]`) for a `THREE.BatchedMesh`.
+   */
+  public getBatchFragmentation(batch: THREE.BatchedMesh): number {
+    const internal = batch as unknown as {
+      _geometryInfo?: ReadonlyArray<{
+        readonly active?: boolean;
+        readonly reservedVertexCount?: number;
+      }>;
+      _nextVertexStart?: number;
+    };
+    const infoList = internal._geometryInfo;
+    const span = internal._nextVertexStart ?? 0;
+    if (!Array.isArray(infoList) || span <= 0) return 0;
+    let activeVerts = 0;
+    for (let i = 0; i < infoList.length; i++) {
+      const g = infoList[i];
+      if (g && g.active !== false) {
+        activeVerts += Math.max(0, g.reservedVertexCount ?? 0);
+      }
+    }
+    return Math.max(0, Math.min(1, (span - activeVerts) / span));
+  }
+
+  /**
+   * Runs `BatchedMesh.optimize()` ONLY when fragmentation `> 0.35` and idle frame headroom
+   * exceeds `6 ms` (or behind the boot loading curtain), preventing gameplay frame stalls.
+   */
+  public maybeOptimizeBatch(
+    batch: THREE.BatchedMesh,
+    headroomMs: number,
+    behindCurtain = false,
+  ): boolean {
+    const safeHeadroom = Number.isFinite(headroomMs) ? headroomMs : 0;
+    if (safeHeadroom <= BATCHED_MESH_OPTIMIZE_HEADROOM_MS && !behindCurtain) {
+      return false;
+    }
+    const frag = this.getBatchFragmentation(batch);
+    if (frag <= BATCHED_MESH_OPTIMIZE_FRAG_THRESHOLD) {
+      return false;
+    }
+    batch.optimize();
+    return true;
+  }
+
+  /** Iterates resident chunk batches and repacks fragmented ones when frame headroom permits. */
+  public optimizeIdleChunks(headroomMs: number, behindCurtain = false): number {
+    let optimized = 0;
+    for (const chunk of this.chunks.values()) {
+      for (let i = 0; i < chunk.batches.length; i++) {
+        if (this.maybeOptimizeBatch(chunk.batches[i]!, headroomMs, behindCurtain)) {
+          optimized += 1;
+        }
+      }
+    }
+    return optimized;
+  }
+
+  /** Extracts and attaches cooked LOD chains from `gltf` onto a resident chunk for tier swaps. */
+  public async prepareChunkLodChains(chunkId: string, gltf: GLTF): Promise<number> {
+    const meta = this.chunkMeta.get(chunkId);
+    if (!meta) return 0;
+    const lodMap = await extractCookedLodGeometries(gltf);
+    const chains = Array.from(lodMap.values());
+    let assigned = 0;
+    let cursor = 0;
+    for (const bMeta of meta.batches) {
+      for (let i = 0; i < bMeta.itemLodChains.length && cursor < chains.length; i++) {
+        if (bMeta.itemLodChains[i] === null) {
+          bMeta.itemLodChains[i] = chains[cursor++]!;
+          assigned += 1;
+        }
+      }
+    }
+    return assigned;
+  }
+
+  private trySetGeometryInBatch(
+    batch: THREE.BatchedMesh,
+    geomId: number,
+    geom: THREE.BufferGeometry,
+    allHaveTangents: boolean,
+  ): boolean {
+    const normGeom = normalizeGeometryForBatch(geom, allHaveTangents);
+    try {
+      const internal = batch as unknown as {
+        _geometryInfo?: ReadonlyArray<{
+          readonly active?: boolean;
+          readonly reservedVertexCount?: number;
+          readonly reservedIndexCount?: number;
+        }>;
+      };
+      const gInfo = internal._geometryInfo?.[geomId];
+      if (!gInfo || gInfo.active === false) {
+        return false;
+      }
+      const needVerts = normGeom.getAttribute('position').count;
+      const needIdx = normGeom.index ? normGeom.index.count : needVerts;
+      if (
+        (gInfo.reservedVertexCount !== undefined && needVerts > gInfo.reservedVertexCount) ||
+        (gInfo.reservedIndexCount !== undefined && needIdx > gInfo.reservedIndexCount)
+      ) {
+        return false;
+      }
+      batch.setGeometryAt(geomId, normGeom);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      normGeom.dispose();
+    }
+  }
+
+  /**
+   * Swaps geometries inside a resident chunk's `BatchedMesh` in-place via `setGeometryAt()`
+   * without throwing on insufficient reservation or allocating extra draw calls.
+   */
+  public swapChunkLod(
+    chunkId: string,
+    lodOrSource:
+      | number
+      | THREE.Object3D
+      | GLTF
+      | readonly THREE.BufferGeometry[]
+      | ReadonlyMap<number, THREE.BufferGeometry>,
+    options?: {
+      readonly targetTier?: number;
+      readonly batchIndex?: number;
+      readonly geometryId?: number;
+      readonly optimizeIfNeeded?: boolean;
+      readonly frameHeadroomMs?: number;
+      readonly behindCurtain?: boolean;
+    },
+  ): boolean {
+    const meta = this.chunkMeta.get(chunkId);
+    if (!meta || meta.batches.length === 0) return false;
+
+    let anySwapped = false;
+
+    if (typeof lodOrSource === 'number') {
+      const tier = Math.max(0, Math.min(2, Math.floor(lodOrSource)));
+      const startB = options?.batchIndex ?? 0;
+      const endB = options?.batchIndex !== undefined ? startB + 1 : meta.batches.length;
+      for (let bIdx = startB; bIdx < endB && bIdx < meta.batches.length; bIdx++) {
+        const bMeta = meta.batches[bIdx]!;
+        for (let i = 0; i < bMeta.geomIds.length; i++) {
+          if (options?.geometryId !== undefined && bMeta.geomIds[i] !== options.geometryId) continue;
+          const chain = bMeta.itemLodChains[i];
+          if (!chain || chain.length === 0) continue;
+          const targetGeom = chain[Math.min(tier, chain.length - 1)]!;
+          if (this.trySetGeometryInBatch(bMeta.batch, bMeta.geomIds[i]!, targetGeom, bMeta.allHaveTangents)) {
+            anySwapped = true;
+          }
+        }
+      }
+    } else if (Array.isArray(lodOrSource)) {
+      const geoms = lodOrSource as readonly THREE.BufferGeometry[];
+      const bMeta = meta.batches[options?.batchIndex ?? 0];
+      if (bMeta) {
+        const count = Math.min(geoms.length, bMeta.geomIds.length);
+        for (let i = 0; i < count; i++) {
+          const g = geoms[i];
+          if (!g) continue;
+          if (this.trySetGeometryInBatch(bMeta.batch, bMeta.geomIds[i]!, g, bMeta.allHaveTangents)) {
+            anySwapped = true;
+          }
+        }
+      }
+    } else if (lodOrSource instanceof Map) {
+      const bMeta = meta.batches[options?.batchIndex ?? 0];
+      if (bMeta) {
+        for (const [geomId, g] of lodOrSource) {
+          if (this.trySetGeometryInBatch(bMeta.batch, geomId, g, bMeta.allHaveTangents)) {
+            anySwapped = true;
+          }
+        }
+      }
+    } else {
+      const srcObj = lodOrSource as THREE.Object3D | GLTF;
+      const rootObj = 'scene' in srcObj ? srcObj.scene : srcObj;
+      const extracted: ExtractedPrimitive[] = [];
+      rootObj.traverse((obj: THREE.Object3D) => {
+        const m = obj as THREE.Mesh;
+        if (m.isMesh && m.visible && m.geometry) {
+          splitPrimitiveByGroups(m, extracted);
+        }
+      });
+      let cursor = 0;
+      const startB = options?.batchIndex ?? 0;
+      const endB = options?.batchIndex !== undefined ? startB + 1 : meta.batches.length;
+      for (let bIdx = startB; bIdx < endB && bIdx < meta.batches.length; bIdx++) {
+        const bMeta = meta.batches[bIdx]!;
+        for (let i = 0; i < bMeta.geomIds.length && cursor < extracted.length; i++) {
+          const item = extracted[cursor++]!;
+          if (this.trySetGeometryInBatch(bMeta.batch, bMeta.geomIds[i]!, item.geometry, bMeta.allHaveTangents)) {
+            anySwapped = true;
+          }
+        }
+      }
+    }
+
+    if (anySwapped) {
+      for (const bMeta of meta.batches) {
+        bMeta.batch.computeBoundingBox();
+        bMeta.batch.computeBoundingSphere();
+        if (options?.optimizeIfNeeded) {
+          this.maybeOptimizeBatch(
+            bMeta.batch,
+            options.frameHeadroomMs ?? 0,
+            options.behindCurtain ?? false,
+          );
+        }
+      }
+    }
+
+    return anySwapped;
   }
 
   /** Attaches clustered lighting/decals to all resident chunk materials. */
@@ -1170,6 +1619,7 @@ export class StaticWorldChunkBuilder {
       mat.dispose();
     }
     this.chunks.delete(chunkId);
+    this.chunkMeta.delete(chunkId);
   }
 
   public dispose(): void {

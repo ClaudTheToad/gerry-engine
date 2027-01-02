@@ -1,6 +1,6 @@
 # `@gerry-engine/audio`
 
-Ergonomic 3D psychoacoustic WebAudio + `#![no_std]` Wasm DSP engine (`v0.6.2`).
+Ergonomic 3D psychoacoustic WebAudio + `#![no_std]` Wasm DSP engine (`v0.6.6`).
 
 - Continuous HRTF (Woodworth ITD + duplex-theory ILD + Top-8 direct 3-biquad Cytomic HRIR)
 - 5-ray cross-aperture acoustic occlusion (`BoxOccluders` with optional wall thickness `engine-v2-thickness` + custom `raycast` callback)

@@ -84,6 +84,7 @@ export class VfxSystem {
   private softDepthNode: Node | null = null;
   private initialized = false;
   private disposed = false;
+  private budgetScale = 1.0;
 
   private nextHandleId = 1;
   private readonly emitters = new Map<number, ActiveEmitterState>();
@@ -111,6 +112,38 @@ export class VfxSystem {
   }
 
   public get isInitialized(): boolean {
+    return this.initialized;
+  }
+
+  public getBudgetScale(): number {
+    return this.budgetScale;
+  }
+
+  /**
+   * Scales VFX spawn rates and burst counts in `[0.25, 1.0]` with zero allocations.
+   */
+  public setBudgetScale(scale: number): void {
+    if (typeof scale !== 'number' || !Number.isFinite(scale)) return;
+    this.budgetScale = Math.max(0.25, Math.min(1.0, scale));
+  }
+
+  /**
+   * Explicitly allocates VFX particle & ribbon GPU/CPU buffers behind the loading curtain.
+   * Never invoked automatically on `attach(scene)` so lazy boot stays `0 B` unless requested.
+   */
+  public prewarm(renderer?: WebGPURenderer | null): boolean {
+    if (this.disposed) return false;
+    if (this.detectedIsWebGPU === null) {
+      const detected = detectRendererIsWebGPU(renderer);
+      if (detected !== null) {
+        this.detectedIsWebGPU = detected;
+        this.activeBackendKind = detected ? 'webgpu-compute' : 'cpu-soa';
+      }
+    }
+    const useGpu =
+      this.config.preferCompute === false ? false : (this.detectedIsWebGPU ?? false);
+    this.ensureParticlesInitialized(useGpu);
+    this.ensureRibbonsInitialized();
     return this.initialized;
   }
 
@@ -239,75 +272,23 @@ export class VfxSystem {
   private dispatchBurstToBackend(
     params: VfxResolvedBurstParams,
     seedOffset: number,
+    countOverride?: number,
+    countScale = 1,
   ): number {
     if (this.activeBackendKind === 'webgpu-compute' && this.gpuParticles) {
-      return this.gpuParticles.queueBurst(
-        {
-          preset: params.preset,
-          position: params.position,
-          velocity: params.velocity,
-          count: params.count,
-          seed: params.seed,
-          blend: params.blend,
-          lifeMin: params.lifeMin,
-          lifeMax: params.lifeMax,
-          speedMin: params.speedMin,
-          speedMax: params.speedMax,
-          spread: params.spread,
-          spawnRadius: params.spawnRadius,
-          sizeStart: params.sizeStart,
-          sizeEnd: params.sizeEnd,
-          sizeJitter: params.sizeJitter,
-          gravity: params.gravity,
-          drag: params.drag,
-          rotationMin: params.rotationMin,
-          rotationMax: params.rotationMax,
-          spinMin: params.spinMin,
-          spinMax: params.spinMax,
-          softness: params.softness,
-          frameStart: params.frameStart,
-          frameCount: params.frameCount,
-          colorStart: params.rgbaStart & 0xffffff,
-          colorEnd: params.rgbaEnd & 0xffffff,
-          alphaStart: ((params.rgbaStart >>> 24) & 0xff) / 255,
-          alphaEnd: ((params.rgbaEnd >>> 24) & 0xff) / 255,
-        },
+      return this.gpuParticles.queueResolvedBurst(
+        params,
         seedOffset,
+        countScale,
+        countOverride,
       );
     }
     if (this.cpuParticles) {
-      return this.cpuParticles.queueBurst(
-        {
-          preset: params.preset,
-          position: params.position,
-          velocity: params.velocity,
-          count: params.count,
-          seed: params.seed,
-          blend: params.blend,
-          lifeMin: params.lifeMin,
-          lifeMax: params.lifeMax,
-          speedMin: params.speedMin,
-          speedMax: params.speedMax,
-          spread: params.spread,
-          spawnRadius: params.spawnRadius,
-          sizeStart: params.sizeStart,
-          sizeEnd: params.sizeEnd,
-          sizeJitter: params.sizeJitter,
-          gravity: params.gravity,
-          drag: params.drag,
-          rotationMin: params.rotationMin,
-          rotationMax: params.rotationMax,
-          spinMin: params.spinMin,
-          spinMax: params.spinMax,
-          softness: params.softness,
-          frameStart: params.frameStart,
-          frameCount: params.frameCount,
-          colorStart: params.rgbaStart & 0xffffff,
-          colorEnd: params.rgbaEnd & 0xffffff,
-          alphaStart: ((params.rgbaStart >>> 24) & 0xff) / 255,
-          alphaEnd: ((params.rgbaEnd >>> 24) & 0xff) / 255,
-        },
+      return this.cpuParticles.queueResolvedBurst(
+        params,
         seedOffset,
+        countScale,
+        countOverride,
       );
     }
     return 0;
@@ -318,17 +299,24 @@ export class VfxSystem {
     if (resolved.count <= 0) return 0;
 
     if (this.gpuParticles) {
-      return this.gpuParticles.queueBurst(opts, seedOffset);
+      return this.gpuParticles.queueResolvedBurst(resolved, seedOffset, this.budgetScale);
     }
     if (this.cpuParticles) {
-      return this.cpuParticles.queueBurst(opts, seedOffset);
+      return this.cpuParticles.queueResolvedBurst(resolved, seedOffset, this.budgetScale);
     }
     if (this.detectedIsWebGPU !== null) {
       const target = this.ensureParticlesInitialized(this.detectedIsWebGPU);
-      return target.queueBurst(opts, seedOffset);
+      return target.queueResolvedBurst(resolved, seedOffset, this.budgetScale);
     }
 
     // Backend not yet known (auto-detect mode prior to first update(dt, camera, renderer))
+    const scaledCount =
+      this.budgetScale >= 0.9999
+        ? resolved.count
+        : Math.max(1, Math.round(resolved.count * this.budgetScale));
+    if (scaledCount !== resolved.count) {
+      (resolved as { count: number }).count = scaledCount;
+    }
     this.pendingBursts.push({ params: resolved, seedOffset });
     return resolved.count;
   }
@@ -438,9 +426,7 @@ export class VfxSystem {
 
   private emitFromResolvedParams(params: VfxResolvedBurstParams, count: number, seedOffset: number): void {
     if (count <= 0) return;
-    const scaled: VfxResolvedBurstParams =
-      params.count === count ? params : { ...params, count };
-    this.dispatchBurstToBackend(scaled, seedOffset);
+    this.dispatchBurstToBackend(params, seedOffset, count, 1);
   }
 
   public update(
@@ -486,7 +472,7 @@ export class VfxSystem {
       for (const [id, emitter] of this.emitters) {
         emitter.elapsed += dt;
         if (emitter.enabled && emitter.rate > 0) {
-          emitter.accumulator += dt * emitter.rate;
+          emitter.accumulator += dt * emitter.rate * this.budgetScale;
           const emitCount = Math.floor(emitter.accumulator);
           if (emitCount > 0) {
             emitter.accumulator -= emitCount;

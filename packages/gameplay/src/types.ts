@@ -45,6 +45,7 @@ import type {
   LookDevConfig,
   LookDevPatch,
   LookFogPatch,
+  LookGiPatch,
   LookHemispherePatch,
   LookIblPatch,
   LookPostPatch,
@@ -52,22 +53,42 @@ import type {
   LookProbesPatch,
   LookSkyPatch,
   LookSsaoPatch,
+  LookSsrPatch,
+  LookSsilvbPatch,
   LookSunPatch,
+  LookTaaPatch,
 } from '@gerry-engine/renderer-webgpu/look';
 import type {
   AiQualityTierName,
+  BootProgressInfo,
   EngineAiBridgeApi,
   EngineAiFlightRecord,
   EngineAiInfoSnapshot,
+  EngineAiSnapshot,
   EngineAiStatsSnapshot,
   EngineGameHost,
   EngineInspectorController,
   EngineNavApi,
   EngineNavSnapshot,
-  EngineAiSnapshot,
   EngineRuntimeMetrics,
   EngineStateProbe,
+  LoadingScreenOptions,
+  PolishBootPhaseName,
+  PolishBoundClassification,
+  PolishConfig,
+  PolishGovernorConfig,
+  PolishGovernorModeName,
 } from '@gerry-engine/runtime';
+export type {
+  BootProgressInfo,
+  EngineRuntimeMetrics,
+  LoadingScreenOptions,
+  PolishBootPhaseName,
+  PolishBoundClassification,
+  PolishConfig,
+  PolishGovernorConfig,
+  PolishGovernorModeName,
+};
 import type { EngineUiOverlay, TouchControls } from '@gerry-engine/ui-layer';
 
 import type {
@@ -300,6 +321,12 @@ export interface GameManifest {
   readonly ui?: Readonly<Record<string, number>>;
   readonly world?: WorldOptions;
   readonly budget?: BudgetOptions;
+  readonly polish?: PolishConfig;
+  readonly vfx?:
+    | boolean
+    | number
+    | ReadonlyArray<unknown>
+    | Readonly<Record<string, unknown>>;
 }
 
 export type IdsOf<R, Id> = R extends Readonly<Record<string, unknown>>
@@ -401,7 +428,13 @@ export interface PhysicsQueryOptions {
 export type ShapeCastShape =
   | { readonly kind: 'sphere'; readonly radius: number }
   | { readonly kind: 'capsule'; readonly radius: number; readonly halfHeight: number }
-  | { readonly kind: 'box'; readonly halfX: number; readonly halfY?: number };
+  | {
+      readonly kind: 'box';
+      readonly halfX: number;
+      readonly halfY?: number;
+      readonly halfZ?: number;
+      readonly quat?: readonly [number, number, number, number];
+    };
 
 export interface CharacterOptions {
   readonly shape: ShapeId;
@@ -1090,6 +1123,7 @@ export interface SceneStaticChunkSpec {
   readonly id?: string;
   readonly url: string;
   readonly lodUrls?: readonly string[];
+  readonly preloadAllLods?: boolean;
   readonly castShadow?: boolean;
   readonly receiveShadow?: boolean;
   readonly materialPreset?: ProceduralMaterialPresetName;
@@ -1291,6 +1325,9 @@ export interface GerrySceneV1 {
   readonly schema: 'gerry.scene/1';
   readonly dim?: 2 | 3;
   readonly gcol?: string;
+  readonly preloadAllLods?: boolean;
+  readonly vfx?: ReadonlyArray<unknown> | Readonly<Record<string, unknown>>;
+  readonly emitters?: ReadonlyArray<unknown>;
   readonly environment?: SceneEnvironmentSpec;
   readonly collision?: {
     readonly gcolUrl?: string;
@@ -1451,6 +1488,12 @@ export interface SceneFacade {
   setLook(patch: LookDevPatch): void;
   applyLookPreset(preset: LookPresetName): void;
   getLook(): LookDevConfig;
+  getChunkLodUrls?(chunkId: string): readonly string[] | undefined;
+  streamChunkLod?(
+    chunkId: string,
+    lodIndex?: number,
+    opts?: { readonly swap?: boolean },
+  ): Promise<boolean>;
   readonly cameras: Readonly<Record<string, SceneCameraSpec>>;
   readonly waypoints: readonly SceneCameraWaypoint[];
   readonly data: GerrySceneV1 | null;
@@ -1542,6 +1585,10 @@ export interface CreateGameOptions<M extends GameManifest = GameManifest> {
   readonly enableIndirectCulling?: boolean;
   readonly indirectCullingMinInstances?: number;
   readonly autoLockOnCanvasClick?: boolean;
+  readonly polish?: PolishConfig;
+  readonly lockCull?: boolean;
+  readonly loadingScreen?: LoadingScreenOptions | boolean;
+  readonly onBootProgress?: (info: BootProgressInfo) => void;
   readonly sceneUrl?: string;
   readonly sceneGcolBytes?: Uint8Array;
   readonly sceneBundleBytes?: ArrayBuffer | Uint8Array;
@@ -1582,6 +1629,7 @@ export interface GameHandle<M extends GameManifest = GameManifest> {
     ...args: CommandCallArgs<CommandPayloadOf<CommandMapOf<M>[K]>>
   ): Promise<CommandResultOf<CommandMapOf<M>[K]>>;
   readUiState(out?: Float32Array): Float32Array;
+  getMetrics(): EngineRuntimeMetrics;
   requestMetrics(timeoutMs?: number): Promise<EngineRuntimeMetrics>;
   requestNavSnapshot(timeoutMs?: number): Promise<EngineNavSnapshot>;
   requestAiSnapshot(timeoutMs?: number): Promise<EngineAiSnapshot>;
@@ -1592,6 +1640,8 @@ export interface GameHandle<M extends GameManifest = GameManifest> {
   setDebugDraw(enabled: boolean, categoryMask?: number): void;
   setPaused(paused: boolean): void;
   setAutoLockOnCanvasClick(enabled: boolean): void;
+  setLockCull(locked: boolean): void;
+  getLockCull(): boolean;
   setGtaoEnabled(enabled: boolean): void;
   setLook(patch: LookDevPatch | LookPresetName): LookDevConfig;
   applyLookPreset(preset: LookPresetName): LookDevConfig;

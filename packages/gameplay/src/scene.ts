@@ -31,6 +31,7 @@ import {
 import {
   SceneBundleAssetResolver,
   type SceneBundleEntriesInput,
+  assertNoPrototypePollution,
   computeBundlePayloadDigest,
   hasGscnbMagic,
   isGscnbUrl,
@@ -199,6 +200,15 @@ function mergeLookPatchPair(prev: LookDevPatch | null, next: LookDevPatch): Look
                     ...next.post?.localVolumetric,
                   },
                 }
+              : {}),
+            ...(prev.post?.ssr || next.post?.ssr
+              ? { ssr: { ...prev.post?.ssr, ...next.post?.ssr } }
+              : {}),
+            ...(prev.post?.gi || next.post?.gi
+              ? { gi: { ...prev.post?.gi, ...next.post?.gi } }
+              : {}),
+            ...(prev.post?.taa || next.post?.taa
+              ? { taa: { ...prev.post?.taa, ...next.post?.taa } }
               : {}),
           },
         }
@@ -413,6 +423,23 @@ export class GameplayScene implements SceneFacade {
   private readonly entityById = new Map<string, Entity>();
   private readonly entitiesByStringTag = new Map<string, Entity[]>();
   private readonly chunkLodUrls = new Map<string, readonly string[]>();
+  private readonly deferredChunkLods = new Map<
+    string,
+    {
+      readonly rawLods: ReadonlyArray<{
+        readonly rawLod: string;
+        readonly lodUrl: string;
+        readonly lodIndex: number;
+      }>;
+      readonly loadedByIndex: Map<number, unknown>;
+      readonly inFlightByIndex: Map<number, Promise<boolean>>;
+      readonly epoch: number;
+      readonly bundle: SceneBundleAssetResolver | null;
+      readonly renderer: NonNullable<EngineGameHostContext['renderer']>;
+    }
+  >();
+  private loadEpoch = 0;
+  private declaredSceneVfx = false;
   private readonly loadedCameras: Record<string, SceneCameraSpec> = {};
   private loadedWaypoints: SceneCameraWaypoint[] = [];
   private readonly emitterVoices = new Map<string, VoiceId>();
@@ -536,6 +563,90 @@ export class GameplayScene implements SceneFacade {
 
   public getChunkLodUrls(chunkId: string): readonly string[] | undefined {
     return this.chunkLodUrls.get(chunkId);
+  }
+
+  public getDeferredChunkLodUrls(chunkId: string): readonly string[] {
+    const entry = this.deferredChunkLods.get(chunkId);
+    return entry ? entry.rawLods.map((r) => r.lodUrl) : [];
+  }
+
+  public hasDeclaredVfx(): boolean {
+    return this.declaredSceneVfx;
+  }
+
+  /**
+   * Streams deferred secondary `chunk.lodUrls` lazily via `renderer.streamer.enqueueUpgrade`
+   * and attaches them to the resident chunk via `renderer.staticWorld.prepareChunkLodChains`.
+   */
+  public async streamChunkLod(
+    chunkId: string,
+    lodIndex?: number,
+    opts?: { readonly swap?: boolean },
+  ): Promise<boolean> {
+    const entry = this.deferredChunkLods.get(chunkId);
+    if (!entry || entry.epoch !== this.loadEpoch) return false;
+    const targets =
+      lodIndex === undefined
+        ? entry.rawLods
+        : entry.rawLods.filter((r) => r.lodIndex === lodIndex);
+    if (targets.length === 0) return false;
+
+    const { loadGltfAsset } = await import('./assets');
+    const streamer = (entry.renderer as {
+      streamer?: {
+        enqueueUpgrade?: <T>(key: string, run: () => Promise<T>) => Promise<T>;
+      };
+    }).streamer;
+    const staticWorld = (entry.renderer as {
+      staticWorld?: {
+        prepareChunkLodChains?: (id: string, gltf: unknown) => Promise<number>;
+        swapChunkLod?: (id: string, lodOrSource: unknown, options?: unknown) => boolean;
+      };
+    }).staticWorld;
+
+    const results = await Promise.all(
+      targets.map(async (target) => {
+        if (entry.epoch !== this.loadEpoch) return false;
+        const cached = entry.loadedByIndex.get(target.lodIndex);
+        if (cached !== undefined) {
+          if (opts?.swap && lodIndex !== undefined) {
+            staticWorld?.swapChunkLod?.(chunkId, cached);
+          }
+          return true;
+        }
+        let task = entry.inFlightByIndex.get(target.lodIndex);
+        if (!task) {
+          const runLoad = async (): Promise<boolean> => {
+            const loadFn = () =>
+              loadGltfAsset(
+                entry.renderer,
+                target.lodUrl,
+                entry.bundle,
+                undefined,
+                target.rawLod,
+              );
+            const lodGltf =
+              typeof streamer?.enqueueUpgrade === 'function'
+                ? await streamer.enqueueUpgrade(`chunk_lod:${chunkId}:${target.lodUrl}`, loadFn)
+                : await loadFn();
+            if (entry.epoch !== this.loadEpoch) return false;
+            entry.loadedByIndex.set(target.lodIndex, lodGltf);
+            await staticWorld?.prepareChunkLodChains?.(chunkId, lodGltf);
+            if (opts?.swap && lodIndex !== undefined) {
+              staticWorld?.swapChunkLod?.(chunkId, lodGltf);
+            }
+            return true;
+          };
+          task = runLoad().finally(() => {
+            entry.inFlightByIndex.delete(target.lodIndex);
+          });
+          entry.inFlightByIndex.set(target.lodIndex, task);
+        }
+        return task;
+      }),
+    );
+
+    return results.every(Boolean);
   }
 
   public get data(): GerrySceneV1 | null {
@@ -673,6 +784,7 @@ export class GameplayScene implements SceneFacade {
           bundleDigestHex = unpacked.containerDigestHex;
         } else {
           scene = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(copiedBuf)) as GerrySceneV1;
+          assertNoPrototypePollution(scene, urlOrData);
           this.sceneBaseUrl = urlOrData;
           this.bundleResolver = null;
         }
@@ -700,11 +812,13 @@ export class GameplayScene implements SceneFacade {
             bundleDigestHex = unpacked.containerDigestHex;
           } else {
             scene = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBuf)) as GerrySceneV1;
+            assertNoPrototypePollution(scene, resolvedUrl);
             this.sceneBaseUrl = resolvedUrl;
             this.bundleResolver = null;
           }
         } else {
           scene = (await resp.json()) as GerrySceneV1;
+          assertNoPrototypePollution(scene, resolvedUrl);
           this.sceneBaseUrl = resolvedUrl;
           this.bundleResolver = null;
         }
@@ -734,6 +848,13 @@ export class GameplayScene implements SceneFacade {
     this.precommittedBootGcol = false;
 
     this.sceneData = scene;
+    this.loadEpoch += 1;
+    const currentLoadEpoch = this.loadEpoch;
+    this.declaredSceneVfx = Boolean(
+      (Array.isArray(scene.vfx) && scene.vfx.length > 0) ||
+        (scene.vfx && !Array.isArray(scene.vfx) && typeof scene.vfx === 'object' && Object.keys(scene.vfx).length > 0) ||
+        (Array.isArray(scene.emitters) && scene.emitters.length > 0),
+    );
     this.groupNameToId.clear();
     this.groupEnabledState.clear();
     this.entityIdsByGroup.clear();
@@ -741,6 +862,7 @@ export class GameplayScene implements SceneFacade {
     this.entityById.clear();
     this.entitiesByStringTag.clear();
     this.chunkLodUrls.clear();
+    this.deferredChunkLods.clear();
     this.emitterVoices.clear();
     for (const key of Object.keys(this.loadedCameras)) {
       delete this.loadedCameras[key];
@@ -887,7 +1009,7 @@ export class GameplayScene implements SceneFacade {
       }
     }
 
-    // 4. Static World Chunks (load LOD & chunk assets concurrently, register handles deterministically)
+    // 4. Static World Chunks (load base LOD upfront; defer secondary lodUrls under Polish streaming)
     if (
       scene.staticChunks &&
       renderer &&
@@ -900,34 +1022,64 @@ export class GameplayScene implements SceneFacade {
           loadGltf?: (url: string) => Promise<unknown>;
           loadGltfFromBuffer?: (data: ArrayBuffer | string, path?: string) => Promise<unknown>;
           parseGltf?: (data: ArrayBuffer | string, path?: string) => Promise<unknown>;
+          enqueueUpgrade?: <T>(key: string, run: () => Promise<T>) => Promise<T>;
           trackMaterialSlots?: (obj: unknown) => number;
         };
       }).streamer;
+      const staticWorld = (renderer as {
+        staticWorld?: {
+          prepareChunkLodChains?: (chunkId: string, gltf: unknown) => Promise<number>;
+          swapChunkLod?: (chunkId: string, lodOrSource: unknown, options?: unknown) => boolean;
+        };
+      }).staticWorld;
+      const polishStreamingEnabled =
+        ctx?.polish?.enabled !== false && scene.preloadAllLods !== true;
 
       const chunkResults = await Promise.all(
         scene.staticChunks.map(async (chunk, i) => {
           const chunkId = chunk.id ?? `scene_chunk_${i}`;
-          const rawPrimary = chunk.url ?? chunk.lodUrls?.[0];
+          const rawPrimary = chunk.url || chunk.lodUrls?.[0];
           if (!rawPrimary) return null;
           const chunkUrl = resolveAssetUrl(rawPrimary, baseUrl);
+          const eagerAllLods = !polishStreamingEnabled || chunk.preloadAllLods === true;
+          const secondaryLods: Array<{
+            readonly rawLod: string;
+            readonly lodUrl: string;
+            readonly lodIndex: number;
+          }> = [];
+          const eagerLodGltfs: unknown[] = [];
+
           if (chunk.lodUrls && chunk.lodUrls.length > 0) {
             const resolvedLods = chunk.lodUrls.map((u) => resolveAssetUrl(u, baseUrl));
             this.chunkLodUrls.set(chunkId, resolvedLods);
-            if (streamer) {
-              await Promise.all(
-                chunk.lodUrls.map((rawLod, li) => {
-                  const lodUrl = resolvedLods[li]!;
-                  if (lodUrl === chunkUrl) return Promise.resolve();
+            for (let li = 0; li < chunk.lodUrls.length; li++) {
+              const rawLod = chunk.lodUrls[li]!;
+              const lodUrl = resolvedLods[li]!;
+              if (lodUrl === chunkUrl) continue;
+              secondaryLods.push({ rawLod, lodUrl, lodIndex: li });
+            }
+            if (eagerAllLods && streamer && secondaryLods.length > 0) {
+              const loaded = await Promise.all(
+                secondaryLods.map((sec) => {
                   const canLoadBundledLod =
-                    (activeBundle?.has(rawLod) || activeBundle?.has(lodUrl)) &&
+                    (activeBundle?.has(sec.rawLod) || activeBundle?.has(sec.lodUrl)) &&
                     (typeof streamer.parseGltf === 'function' ||
                       typeof streamer.loadGltfFromBuffer === 'function');
                   if (canLoadBundledLod || typeof streamer.loadGltf === 'function') {
-                    return gpuAssets.loadGltfAsset(renderer, lodUrl, activeBundle, undefined, rawLod);
+                    return gpuAssets.loadGltfAsset(
+                      renderer,
+                      sec.lodUrl,
+                      activeBundle,
+                      undefined,
+                      sec.rawLod,
+                    );
                   }
-                  return Promise.resolve();
+                  return Promise.resolve(null);
                 }),
               );
+              for (const g of loaded) {
+                if (g !== null) eagerLodGltfs.push(g);
+              }
             }
           }
           const chunkOpts = {
@@ -958,10 +1110,27 @@ export class GameplayScene implements SceneFacade {
               undefined,
               rawPrimary,
             );
-            return { chunk, gltf, chunkOpts, bundled: true as const };
+            return {
+              chunkId,
+              chunk,
+              gltf,
+              chunkOpts,
+              eagerAllLods,
+              secondaryLods,
+              eagerLodGltfs,
+              bundled: true as const,
+            };
           }
           const resolvedHandle = await renderer.loadStaticWorldChunk(chunkUrl, chunkOpts);
-          return { chunk, resolvedHandle, bundled: false as const };
+          return {
+            chunkId,
+            chunk,
+            resolvedHandle,
+            eagerAllLods,
+            secondaryLods,
+            eagerLodGltfs,
+            bundled: false as const,
+          };
         }),
       );
 
@@ -974,6 +1143,33 @@ export class GameplayScene implements SceneFacade {
               return h;
             })()
           : item.resolvedHandle;
+        if (item.bundled && typeof staticWorld?.prepareChunkLodChains === 'function') {
+          await staticWorld.prepareChunkLodChains(item.chunkId, item.gltf);
+        }
+        if (item.eagerLodGltfs.length > 0 && typeof staticWorld?.prepareChunkLodChains === 'function') {
+          for (const lodGltf of item.eagerLodGltfs) {
+            await staticWorld.prepareChunkLodChains(item.chunkId, lodGltf);
+          }
+        }
+        if (!item.eagerAllLods && item.secondaryLods.length > 0) {
+          this.deferredChunkLods.set(item.chunkId, {
+            rawLods: item.secondaryLods,
+            loadedByIndex: new Map(),
+            inFlightByIndex: new Map(),
+            epoch: currentLoadEpoch,
+            bundle: activeBundle,
+            renderer,
+          });
+          if (typeof this.hostCtx?.registerDeferredChunkLod === 'function') {
+            for (const sec of item.secondaryLods) {
+              this.hostCtx.registerDeferredChunkLod({
+                chunkId: item.chunkId,
+                lodIndex: sec.lodIndex,
+                lodUrl: sec.lodUrl,
+              });
+            }
+          }
+        }
         const chunk = item.chunk;
         if (chunk.materialOverrides) {
           for (const mat of resolvedHandle.materials) {

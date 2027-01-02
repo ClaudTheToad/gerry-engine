@@ -41,6 +41,9 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       replay: null,
       e2e: false,
       inspector: false,
+      lockCull: false,
+      polish: true,
+      governor: 'auto-mobile-only',
     });
 
     expect(
@@ -67,7 +70,28 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       replay: 'run1',
       e2e: true,
       inspector: false,
+      lockCull: false,
+      polish: true,
+      governor: 'auto-mobile-only',
     });
+
+    expect(
+      parseEngineUrlFlags('?lockCull=1&polish=0&governor=off'),
+    ).toMatchObject({
+      lockCull: true,
+      polish: false,
+      governor: 'off',
+    });
+
+    expect(
+      parseEngineUrlFlags('?lockCull=true&polish=off&governor=all'),
+    ).toMatchObject({
+      lockCull: true,
+      polish: false,
+      governor: 'auto-all',
+    });
+
+    expect(parseEngineUrlFlags('?governor=mobile').governor).toBe('auto-mobile-only');
 
     const mobileFlags = parseEngineUrlFlags('?preset=mobile&debug=ai&debugMask=17');
     expect(mobileFlags.quality).toBe('mobile-balanced');
@@ -202,7 +226,13 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
     internal.lastWasmBytes = wasmMem.buffer.byteLength;
 
     const renderSpy = vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 1,
+      frameEpoch: 1,
+      simTick: 1,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 0,
       activeBucketCount: 0,
@@ -212,6 +242,14 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       cameraPosition: [0, 0, 0],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
     const disposeSpy = vi.spyOn(core.renderer, 'dispose').mockResolvedValue(undefined);
 
@@ -304,7 +342,13 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
     internal.lastWasmBytes = wasmMem.buffer.byteLength;
 
     vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 1,
+      frameEpoch: 1,
+      simTick: 1,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 0,
       activeBucketCount: 0,
@@ -314,6 +358,14 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       cameraPosition: [0, 0, 0],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
 
     try {
@@ -366,7 +418,13 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
     const resizeSpy = vi.spyOn(core.renderer, 'resize');
     vi.spyOn(core.renderer, 'init').mockResolvedValue('webgl2');
     vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 0,
+      frameEpoch: 0,
+      simTick: 0,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 0,
       activeBucketCount: 0,
@@ -376,6 +434,14 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       cameraPosition: [0, 7.5, 30],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
 
     // Load real simd128 Wasm while forcing relaxed Wasm URL to 404 -> verifies automatic simd128 fallback!
@@ -431,10 +497,15 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       resolve(import.meta.dirname, '../src/engine.worker.ts'),
       'utf8',
     );
-    expect(workerSrc).toContain('messageQueue');
-    expect(workerSrc).toContain('sessionGeneration');
-    expect(workerSrc).toContain("case 'TOGGLE_HUD'");
-    expect(workerSrc).toContain("case 'AUDIO_SUSPENDED'");
+    const sessionSrc = readFileSync(
+      resolve(import.meta.dirname, '../src/worker-session.ts'),
+      'utf8',
+    );
+    expect(workerSrc).toContain('attachEngineWorkerSession');
+    expect(sessionSrc).toContain('messageQueue');
+    expect(sessionSrc).toContain('sessionGeneration');
+    expect(sessionSrc).toContain("case 'TOGGLE_HUD'");
+    expect(sessionSrc).toContain("case 'AUDIO_SUSPENDED'");
 
     // Dynamically import worker against globalThis worker scope (`workerSelf = globalThis`)
     const posted: unknown[] = [];
@@ -531,7 +602,13 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
 
     vi.spyOn(coreOk.renderer, 'init').mockResolvedValue('webgl2');
     vi.spyOn(coreOk.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 0,
+      frameEpoch: 0,
+      simTick: 0,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 0,
       activeBucketCount: 0,
@@ -541,6 +618,14 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       cameraPosition: [0, 7.5, 30],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
     vi.spyOn(coreOk.renderer, 'dispose').mockResolvedValue(undefined);
 
@@ -640,7 +725,13 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
     internal.lastWasmBytes = wasmMem.buffer.byteLength;
 
     const renderFromWasmSpy = vi.spyOn(core.renderer, 'renderFromWasm').mockReturnValue({
+      abiVersion: 0x0004_0000,
       frameIndex: 2,
+      frameEpoch: 2,
+      simTick: 2,
+      totalEntityCount: 0,
+      frameFlags: 0,
+      entityMetaByteOffset: 0,
       interpAlpha: 0,
       visibleInstanceCount: 12_345,
       activeBucketCount: 12,
@@ -650,6 +741,14 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       cameraPosition: [0, 7.5, 30],
       cameraFar: 1000,
       cameraQuat: [0, 0, 0, 1],
+      stateHashLo: 0,
+      stateHashHi: 0,
+      cameraFovYRad: Math.PI / 3,
+      cameraAspect: 16 / 9,
+      cameraNear: 0.1,
+      subpixelCulledCount: 0,
+      cullDurationUsQ8: 0,
+      physicsAwakeCount: 0,
     });
     const renderCurrentSpy = vi
       .spyOn(core.renderer, 'renderCurrentScene')
@@ -900,6 +999,7 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
 
   it('forwards renderer onDeviceLost (recoverable/destroyed) & onContextRestored (requiresReinit) to onRuntimeError and cleans up probeAssetStreaming', async () => {
     const errors: Error[] = [];
+    const deviceLostEvents: Array<{ recovered: boolean; reason?: string; api: string }> = [];
     const canvasListeners = new Map<string, () => void>();
     const mockCanvas = {
       width: 640,
@@ -920,10 +1020,21 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       audioTransport: new SabSpscAudioTransport(),
       hostMode: 'main-fallback',
       forceWebGL: true,
+      onDeviceLost: (ev) => deviceLostEvents.push(ev),
       onRuntimeError: (err) => errors.push(err),
     });
 
-    // Trigger renderer's internal hooked onDeviceLost (recoverable + destroyed)
+    // Recoverable device.lost triggers in-worker renderer reconstruction instead of stopping unconditionally
+    const origRebuiltInit = vi
+      .spyOn(core.renderer, 'dispose')
+      .mockResolvedValue(undefined);
+    const rendererCtor = core.renderer.constructor as {
+      prototype: { init: (opts?: unknown) => Promise<'webgpu' | 'webgl2'> };
+    };
+    const rebuiltInitSpy = vi
+      .spyOn(rendererCtor.prototype, 'init')
+      .mockResolvedValue('webgl2');
+
     const innerRenderer = core.renderer.renderer as unknown as {
       onDeviceLost?: (info: { api?: string; message?: string; reason?: string | null }) => void;
     };
@@ -932,20 +1043,27 @@ describe('@gerry-engine/runtime isometric core & URL configuration', () => {
       message: 'Context lost by GPU reset',
       reason: 'unknown',
     });
-    expect(errors[0]?.message).toContain('GPU device lost (webgl2)');
-    expect(errors[0]?.message).toContain('reload to re-initialize GPU context');
+    await vi.waitFor(() => expect(deviceLostEvents.length).toBeGreaterThanOrEqual(1));
+    expect(deviceLostEvents[0]?.recovered).toBe(true);
+    expect(errors.length).toBe(0);
+    expect(core.getMetricsSnapshot().gpuDeviceRecoveryCount).toBe(1);
 
+    // WebGL context restored triggers recovery cleanly as well
+    canvasListeners.get('webglcontextrestored')?.();
+    await vi.waitFor(() => expect(deviceLostEvents.length).toBeGreaterThanOrEqual(2));
+    expect(deviceLostEvents[1]?.reason).toBe('context-restored');
+    expect(deviceLostEvents[1]?.recovered).toBe(true);
+
+    // Non-recoverable ('destroyed') device.lost stops loop and surfaces fatal onRuntimeError
     innerRenderer.onDeviceLost?.({
       api: 'webgpu',
       message: 'Explicitly destroyed',
       reason: 'destroyed',
     });
-    expect(errors[1]?.message).toContain('GPU device destroyed');
-
-    // Trigger webglcontextrestored on canvas -> onContextRestored({ requiresReinit: true })
-    canvasListeners.get('webglcontextrestored')?.();
-    expect(errors[2]?.message).toContain('GPU context restored');
-    expect(errors[2]?.message).toContain('reload');
+    expect(errors[0]?.message).toContain('GPU device lost (webgpu)');
+    expect(errors[0]?.message).toContain('GPU device destroyed');
+    origRebuiltInit.mockRestore();
+    rebuiltInitSpy.mockRestore();
 
     // Exercise probeAssetStreaming() across both KTX2 & GLB paths and verify resource disposal
     const closeBitmapSpy = vi.fn();

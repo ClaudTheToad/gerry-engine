@@ -4,6 +4,7 @@ export type EngineRunMode = 'stress' | 'slice' | 'horde';
 export type EngineDifficultyPreset = 'story' | 'normal' | 'stress' | 'mobile';
 export type EngineFlagsQualityPreset = 'competitive-120hz' | 'high-60hz' | 'mobile-balanced';
 export type EngineFlagsAiQualityTier = 'mobile' | 'balanced' | 'desktop' | 'ultra' | 'auto';
+export type EngineFlagsPolishGovernorMode = 'off' | 'auto-mobile-only' | 'auto-all';
 
 export interface ParsedEngineUrlFlags {
   readonly forceWebGL: boolean;
@@ -25,6 +26,9 @@ export interface ParsedEngineUrlFlags {
   readonly replay: string | null;
   readonly e2e: boolean;
   readonly inspector: boolean;
+  readonly lockCull: boolean;
+  readonly polish: boolean;
+  readonly governor: EngineFlagsPolishGovernorMode;
 }
 
 export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
@@ -92,6 +96,19 @@ export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
     }
   }
 
+  const polishRaw = (params.get('polish') ?? '').toLowerCase();
+  const polish = polishRaw !== '0' && polishRaw !== 'off' && polishRaw !== 'false';
+
+  const governorRaw = (params.get('governor') ?? '').toLowerCase();
+  let governor: EngineFlagsPolishGovernorMode = 'auto-mobile-only';
+  if (governorRaw === 'off' || governorRaw === '0' || governorRaw === 'false') {
+    governor = 'off';
+  } else if (governorRaw === 'all' || governorRaw === 'auto-all') {
+    governor = 'auto-all';
+  } else if (governorRaw === 'mobile' || governorRaw === 'auto-mobile-only') {
+    governor = 'auto-mobile-only';
+  }
+
   return {
     forceWebGL: flag('forceWebGL'),
     forceModeB: flag('forceModeB'),
@@ -112,6 +129,9 @@ export function parseEngineUrlFlags(search = ''): ParsedEngineUrlFlags {
     replay: params.get('replay'),
     e2e: flag('e2e'),
     inspector: flag('inspector'),
+    lockCull: flag('lockCull'),
+    polish,
+    governor,
   };
 }
 

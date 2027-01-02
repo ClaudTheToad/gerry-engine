@@ -49,6 +49,8 @@ import {
   GCOL_SHAPE_FLAG_PHYS,
   GCOL_VERSION_MAJOR,
   GCOL_VERSION_MINOR,
+  GERRY_ABI_LAYOUT_HASH_HI,
+  GERRY_ABI_LAYOUT_HASH_LO,
   GERRY_ABI_VERSION,
   GameOpcode,
   GameWorldMode,
@@ -83,14 +85,17 @@ import {
   COHORT_ARCHETYPE_AI_WORD_BYTE_OFFSET,
   SPAWN_FLAG_TIER_B,
   WORLD_BUILD_TABLES_BYTE_OFFSETS,
+  WORLD_BUILD_TABLES_BYTES,
   WORLD_CONFIG_AI_BUDGET_BYTE_OFFSETS,
   WORLD_CONFIG_BYTE_OFFSETS,
   WORLD_CONFIG_BYTES,
+  WORLD_CONFIG_MAGIC,
   WORLD_FLAG_AI_ENABLED,
   WORLD_FLAG_BUILTIN_PLAYER,
   WORLD_FLAG_HIERARCHY_ENABLED,
   WORLD_FLAG_NAV_ENABLED,
   WORLD_FLAG_STRESS_DEMO,
+  WORLD_FLAG_STRICT_ABI_HASH,
   packAiAgentExtWord,
   packAiAgentWord,
   packAudioBusAndFlags,
@@ -1412,12 +1417,16 @@ export function writeWorldConfigAndTables(
   if (configByteOffset > 0 && configByteOffset + WORLD_CONFIG_BYTES <= u8.byteLength) {
     u8.fill(0, configByteOffset, configByteOffset + WORLD_CONFIG_BYTES);
     const cw = configByteOffset >>> 2;
+    u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.magic >>> 2)] = WORLD_CONFIG_MAGIC;
     u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.abiVersion >>> 2)] = GERRY_ABI_VERSION;
+    u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.structBytes >>> 2)] = WORLD_CONFIG_BYTES;
+    u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.layoutHashLo >>> 2)] = GERRY_ABI_LAYOUT_HASH_LO >>> 0;
+    u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.layoutHashHi >>> 2)] = GERRY_ABI_LAYOUT_HASH_HI >>> 0;
     u32[cw + (WORLD_CONFIG_BYTE_OFFSETS.mode >>> 2)] = world.stressDemo
       ? GameWorldMode.Stress
       : GameWorldMode.Empty;
 
-    let flags = 0;
+    let flags = WORLD_FLAG_STRICT_ABI_HASH;
     const defaultBuiltinPlayer = world.preset2d === 'topdown' ? false : true;
     const builtinPlayer = world.builtinPlayer ?? defaultBuiltinPlayer;
     if (world.stressDemo) flags |= WORLD_FLAG_STRESS_DEMO;
@@ -1499,8 +1508,8 @@ export function writeWorldConfigAndTables(
     }
   }
 
-  if (tablesByteOffset > 0 && tablesByteOffset + 1536 <= u8.byteLength) {
-    u8.fill(0, tablesByteOffset, tablesByteOffset + 1536);
+  if (tablesByteOffset > 0 && tablesByteOffset + WORLD_BUILD_TABLES_BYTES <= u8.byteLength) {
+    u8.fill(0, tablesByteOffset, tablesByteOffset + WORLD_BUILD_TABLES_BYTES);
     for (let i = 0; i < resolved.shapeList.length; i++) {
       const { id, spec } = resolved.shapeList[i]!;
       const bucket = (spec.cohortBucket ?? (id as number)) & (GAME_MAX_COHORTS - 1);

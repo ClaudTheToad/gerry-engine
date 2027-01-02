@@ -464,6 +464,7 @@ export function scheduleChecksForFiles(changedFiles, repoRoot = DEFAULT_REPO_ROO
     if (
       f === 'packages/gameplay/src/types.ts' ||
       f === 'packages/gameplay/src/replay.ts' ||
+      f === 'packages/renderer-webgpu/src/look.ts' ||
       f === 'packages/renderer-webgpu/src/vat-asset.ts' ||
       f === 'packages/cli/src/index.d.mts' ||
       f.startsWith('packages/cli/schemas/') ||

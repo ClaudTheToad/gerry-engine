@@ -7,8 +7,12 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import {
+  DEFAULT_GSCNB_MAX_ENTRY_COUNT,
+  DEFAULT_GSCNB_MAX_TOTAL_BYTES,
   GSCNB_MANIFEST_PATH,
   GSCNB_ROLE,
+  align16,
+  assertNoPrototypePollution,
   buildSceneBundle,
   inspectSceneBundle,
   isBuiltinAssetRef,
@@ -148,8 +152,11 @@ function cloneJsonValue(value) {
   if (isPlainObject(value)) {
     /** @type {Record<string, unknown>} */
     const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      out[k] = cloneJsonValue(v);
+    for (const k of Object.getOwnPropertyNames(value)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+        throw new Error(`Forbidden prototype-pollution key '${k}' in JSON object`);
+      }
+      out[k] = cloneJsonValue(value[k]);
     }
     return /** @type {any} */ (out);
   }
@@ -215,9 +222,14 @@ export function collectSceneBundleInputs(scenePath, options = {}) {
     );
   }
 
+  const maxTotalBytes =
+    options.maxTotalBytes === undefined ? DEFAULT_GSCNB_MAX_TOTAL_BYTES : options.maxTotalBytes;
+  const maxEntryCount =
+    options.maxEntryCount === undefined ? DEFAULT_GSCNB_MAX_ENTRY_COUNT : options.maxEntryCount;
   if (!isPlainObject(rawScene)) {
     throw new Error(`Scene manifest must be a JSON object: ${absScenePath}`);
   }
+  assertNoPrototypePollution(rawScene, `scene manifest (${absScenePath})`);
   if (rawScene.schema !== 'gerry.scene/1') {
     throw new Error(`Unsupported scene schema in ${absScenePath}: expected "gerry.scene/1", got ${JSON.stringify(rawScene.schema)}`);
   }
@@ -230,6 +242,22 @@ export function collectSceneBundleInputs(scenePath, options = {}) {
   /** @type {Set<string>} */
   const visitedVatJson = new Set();
   let totalRefsSeen = 0;
+  let runningAssetBytes = 0;
+
+  const trackAssetPayloadSize = (byteLen, bundlePath) => {
+    // 1 for manifest + collected entries must respect maxEntryCount and maxTotalBytes
+    if (assetMap.size + 2 > maxEntryCount) {
+      throw new Error(
+        `Scene bundle entry count exceeds maxEntryCount (${assetMap.size + 2} > ${maxEntryCount}) at '${bundlePath}'.`,
+      );
+    }
+    runningAssetBytes += align16(byteLen);
+    if (runningAssetBytes > maxTotalBytes) {
+      throw new Error(
+        `Scene bundle cumulative asset bytes exceed maxTotalBytes (${runningAssetBytes} > ${maxTotalBytes} B) at '${bundlePath}'.`,
+      );
+    }
+  };
 
   const registerFileRef = (rawRef, baseDir, label, defaultRole = GSCNB_ROLE.ASSET) => {
     totalRefsSeen += 1;
@@ -243,6 +271,7 @@ export function collectSceneBundleInputs(scenePath, options = {}) {
     let record = assetMap.get(bundlePath);
     if (!record) {
       const data = new Uint8Array(readFileSync(absPath));
+      trackAssetPayloadSize(data.byteLength, bundlePath);
       record = {
         path: bundlePath,
         absPath,
@@ -272,6 +301,7 @@ export function collectSceneBundleInputs(scenePath, options = {}) {
       if (!isPlainObject(vatMeta)) {
         throw new Error(`VAT manifest must be a JSON object: ${absPath}`);
       }
+      assertNoPrototypePollution(vatMeta, `VAT manifest (${absPath})`);
       const vatDir = dirname(absPath);
       const vatClone = cloneJsonValue(vatMeta);
       let vatMutated = false;
@@ -283,10 +313,12 @@ export function collectSceneBundleInputs(scenePath, options = {}) {
         totalRefsSeen += 1;
         const existingSub = assetMap.get(resolvedSub.bundlePath);
         if (!existingSub) {
+          const subData = new Uint8Array(readFileSync(resolvedSub.absPath));
+          trackAssetPayloadSize(subData.byteLength, resolvedSub.bundlePath);
           assetMap.set(resolvedSub.bundlePath, {
             path: resolvedSub.bundlePath,
             absPath: resolvedSub.absPath,
-            data: new Uint8Array(readFileSync(resolvedSub.absPath)),
+            data: subData,
             roleCode: inferRoleForPath(resolvedSub.bundlePath, subRole),
             refCount: 1,
             originalRefs: [resolvedSub.originalRef],
@@ -666,6 +698,8 @@ export function cookSceneBundleFile(scenePath, outPath, options = {}) {
       data: asset.data,
       role: asset.roleCode,
     })),
+    maxTotalBytes: options.maxTotalBytes,
+    maxEntryCount: options.maxEntryCount,
   });
 
   if (!options.checkOnly) {
@@ -673,7 +707,10 @@ export function cookSceneBundleFile(scenePath, outPath, options = {}) {
     writeFileSync(absOutPath, bundleBytes);
   }
 
-  const summary = inspectSceneBundle(bundleBytes);
+  const summary = inspectSceneBundle(bundleBytes, {
+    maxTotalBytes: options.maxTotalBytes,
+    maxEntryCount: options.maxEntryCount,
+  });
   return {
     ...summary,
     outPath: absOutPath,

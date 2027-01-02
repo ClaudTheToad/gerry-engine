@@ -190,14 +190,22 @@ describe('@gerry-engine/gameplay Wave 3A SDK v1.0 & .gscene v1', () => {
         alias: {
           '@gerry-engine/abi': resolve(rootDir, 'packages/abi/src/index.ts'),
           '@gerry-engine/platform-input': resolve(rootDir, 'packages/platform-input/src/index.ts'),
+          '@gerry-engine/ui-layer/loading-curtain': resolve(rootDir, 'packages/ui-layer/src/loading-curtain.ts'),
+          '@gerry-engine/ui-layer/error-banner': resolve(rootDir, 'packages/ui-layer/src/error-banner.ts'),
           '@gerry-engine/ui-layer': resolve(rootDir, 'packages/ui-layer/src/index.ts'),
           '@gerry-engine/renderer-webgpu/look': resolve(rootDir, 'packages/renderer-webgpu/src/look.ts'),
           '@gerry-engine/renderer-webgpu': resolve(rootDir, 'packages/renderer-webgpu/src/index.ts'),
+          '@gerry-engine/audio-host/host': resolve(rootDir, 'packages/audio-host/src/host.ts'),
+          '@gerry-engine/audio-host/uploader': resolve(rootDir, 'packages/audio-host/src/uploader.ts'),
+          '@gerry-engine/audio-host/gate': resolve(rootDir, 'packages/audio-host/src/gate.ts'),
+          '@gerry-engine/audio-host/worklet-entry': resolve(rootDir, 'packages/audio-host/src/worklet-entry.ts'),
           '@gerry-engine/audio-host': resolve(rootDir, 'packages/audio-host/src/index.ts'),
           '@gerry-engine/runtime/flags': resolve(rootDir, 'packages/runtime/src/flags.ts'),
           '@gerry-engine/runtime/bootstrap': resolve(rootDir, 'packages/runtime/src/bootstrap.ts'),
           '@gerry-engine/runtime/inspector': resolve(rootDir, 'packages/runtime/src/inspector.ts'),
           '@gerry-engine/runtime/look': resolve(rootDir, 'packages/runtime/src/look.ts'),
+          '@gerry-engine/runtime/errors': resolve(rootDir, 'packages/runtime/src/errors.ts'),
+          '@gerry-engine/runtime/bugreport': resolve(rootDir, 'packages/runtime/src/bugreport.ts'),
           '@gerry-engine/runtime': resolve(rootDir, 'packages/runtime/src/index.ts'),
           '@gerry-engine/gameplay/headless': resolve(rootDir, 'packages/gameplay/src/headless.ts'),
           '@gerry-engine/gameplay/worker': resolve(rootDir, 'packages/gameplay/src/worker.ts'),
@@ -1052,6 +1060,9 @@ describe('@gerry-engine/gameplay Wave 3A SDK v1.0 & .gscene v1', () => {
       'https://scene.test/foundry_lod1.glb',
       'https://scene.test/foundry_lod2.glb',
     ]);
+    // Polish streaming defers secondary lodUrls upfront during scene.load(), then streams on demand
+    expect(loadGltfMock).not.toHaveBeenCalled();
+    expect(await sceneFacade.streamChunkLod('foundry-shell')).toBe(true);
     expect(loadGltfMock).toHaveBeenCalledWith('https://scene.test/foundry_lod1.glb');
     expect(loadGltfMock).toHaveBeenCalledWith('https://scene.test/foundry_lod2.glb');
     expect(renderer.setDynamicLights).toHaveBeenCalledTimes(1);

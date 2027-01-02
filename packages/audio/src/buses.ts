@@ -81,7 +81,7 @@ export class AudioBuses {
     const db = this.snapshotDbOffsets ? (this.snapshotDbOffsets[id] ?? 0) : 0;
     if (Math.abs(db) <= 1e-6) return baseGain;
     const scaled = baseGain * Math.pow(10, db / 20);
-    return scaled < 0 ? 0 : scaled > 1 ? 1 : scaled;
+    return scaled < 0 ? 0 : scaled > 4 ? 4 : scaled;
   }
 
   public get muted(): boolean {
@@ -98,7 +98,7 @@ export class AudioBuses {
 
   public setGain(bus: AudioBusName | number, gain: number): void {
     const id = resolveAudioBusId(bus);
-    const clamped = Math.max(0, Math.min(1, Number.isFinite(gain) ? gain : 0));
+    const clamped = Math.max(0, Math.min(4, Number.isFinite(gain) ? gain : 0));
     this.fadeActive[id] = 0;
 
     if (id === AudioBusId.Master && this.isMuted) {
@@ -124,7 +124,7 @@ export class AudioBuses {
     curve: FadeCurve = 'exponential',
   ): void {
     const id = resolveAudioBusId(bus);
-    const clamped = Math.max(0, Math.min(1, Number.isFinite(targetGain) ? targetGain : 0));
+    const clamped = Math.max(0, Math.min(4, Number.isFinite(targetGain) ? targetGain : 0));
     if (!Number.isFinite(durationMs) || durationMs <= 0) {
       this.setGain(id, clamped);
       return;

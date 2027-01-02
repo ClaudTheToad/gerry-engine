@@ -41,5 +41,6 @@ audio-encoder = ["gerry-audio-dsp?/encoder"]
 
 [dependencies]
 gerry-abi = { workspace = true, optional = true }
+gerry-polish = { workspace = true }
 gerry-sim = { workspace = true, optional = true }
 gerry-audio-dsp = { workspace = true, optional = true }

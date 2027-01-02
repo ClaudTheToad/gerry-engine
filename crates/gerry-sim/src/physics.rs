@@ -17,6 +17,8 @@ use crate::arena::FrameBumpArena;
 use crate::entities::EntityRegistry;
 use crate::hierarchy::TransformHierarchy;
 use crate::static_scene::StaticScene;
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+use core::cell::RefCell;
 pub use gerry_abi::{
     DynamicShapeSpec, JointPayload, PhysicsQueryBuffer, PhysicsQueryHit, PhysicsQueryRequest,
     StaticBoxColliderDesc, BODY_CONFIG_FLAG_APPLY_DAMPING, BODY_CONFIG_FLAG_APPLY_GRAVITY_SCALE,
@@ -39,6 +41,7 @@ pub use gerry_abi::{
     STATIC_SCENE_BOX_COUNT,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use std::sync::Mutex;
 
 /// Deterministic `(cos(angle), sin(angle))` routing through `glam::Vec2::from_angle`,
@@ -178,30 +181,59 @@ pub struct PhysicsCollisionEvent {
 }
 
 /// Fixed-capacity pre-reserved queue fed by Rapier's `EventHandler` (replaces `ChannelEventCollector`).
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+struct SyncEventVec(RefCell<Vec<PhysicsCollisionEvent>>);
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+// SAFETY: Single-threaded `wasm32-unknown-unknown` (no `+atomics`) never accesses across threads.
+unsafe impl Sync for SyncEventVec {}
+
+/// Zero-allocation bounded collision event collector implementing `rapier::EventHandler` (`&self`).
 struct CollisionEventQueue {
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     ring: Mutex<Vec<PhysicsCollisionEvent>>,
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    ring: SyncEventVec,
     dropped: AtomicU32,
 }
 
 impl CollisionEventQueue {
     fn new(capacity: usize) -> Self {
         Self {
+            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
             ring: Mutex::new(Vec::with_capacity(capacity)),
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+            ring: SyncEventVec(RefCell::new(Vec::with_capacity(capacity))),
             dropped: AtomicU32::new(0),
         }
     }
 
     #[inline]
     fn clear(&self) {
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         if let Ok(mut guard) = self.ring.lock() {
             guard.clear();
+        }
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            self.ring.0.borrow_mut().clear();
         }
         self.dropped.store(0, Ordering::Relaxed);
     }
 
     #[inline]
     fn push(&self, event: PhysicsCollisionEvent) {
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         if let Ok(mut guard) = self.ring.lock() {
+            if guard.len() < guard.capacity() {
+                guard.push(event);
+            } else {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            let mut guard = self.ring.0.borrow_mut();
             if guard.len() < guard.capacity() {
                 guard.push(event);
             } else {
@@ -212,7 +244,13 @@ impl CollisionEventQueue {
 
     #[inline]
     fn drain_into(&self, out: &mut Vec<PhysicsCollisionEvent>) -> u32 {
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         if let Ok(mut guard) = self.ring.lock() {
+            out.extend(guard.drain(..));
+        }
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            let mut guard = self.ring.0.borrow_mut();
             out.extend(guard.drain(..));
         }
         self.dropped.swap(0, Ordering::Relaxed)
@@ -875,26 +913,29 @@ pub mod backend_3d {
             if started_inside {
                 flags |= PQ_HIT_STARTED_INSIDE;
             }
-            let (entity_handle, static_shape_idx, material_id) =
+            let cg = col.collision_groups();
+            let collider_groups = gerry_abi::pack_collision_groups(
+                cg.memberships.bits() as u16,
+                cg.filter.bits() as u16,
+            );
+            let (entity_handle, static_shape_idx, material_id, user_flags) =
                 if let Some(rb) = col.parent().and_then(|p| self.bodies.get(p)) {
                     if rb.is_fixed() {
                         flags |= PQ_HIT_STATIC;
                         let s_idx = col.user_data as u32;
-                        let mat_id = self
-                            .static_scene
-                            .shapes()
-                            .get(s_idx as usize)
-                            .map_or(0, |s| s.material_id as u32);
-                        (GAME_NONE_ENTITY, s_idx, mat_id)
+                        let shape_ref = self.static_scene.shapes().get(s_idx as usize);
+                        let mat_id = shape_ref.map_or(0, |s| s.material_id as u32);
+                        let uflags = shape_ref.map_or(0, |s| s.flags as u32);
+                        (GAME_NONE_ENTITY, s_idx, mat_id, uflags)
                     } else {
                         flags |= PQ_HIT_DYNAMIC;
                         let e_idx = rb.user_data as u32;
                         let handle = entities.map_or(e_idx, |reg| reg.handle_at(e_idx));
-                        (handle, u32::MAX, col.user_data as u32)
+                        (handle, u32::MAX, col.user_data as u32, 0)
                     }
                 } else {
                     flags |= PQ_HIT_STATIC;
-                    (GAME_NONE_ENTITY, col.user_data as u32, 0)
+                    (GAME_NONE_ENTITY, col.user_data as u32, 0, 0)
                 };
             PhysicsQueryHit {
                 entity_handle,
@@ -905,6 +946,10 @@ pub mod backend_3d {
                 material_id,
                 normal,
                 req_index,
+                triangle_idx: u32::MAX,
+                collider_groups,
+                user_flags,
+                _reserved: 0,
             }
         }
 
@@ -1845,9 +1890,17 @@ pub mod backend_3d {
             tick: u32,
         ) -> u32 {
             self.sync_broad_phase_if_dirty();
+            if buf.header.magic != PHYSICS_QUERY_MAGIC
+                || buf.header.abi_version != gerry_abi::GERRY_ABI_VERSION
+            {
+                buf.header.hit_count = 0;
+                buf.header.dropped_hits = 0;
+                buf.header.req_cap = PHYSICS_QUERY_REQ_CAP as u32;
+                buf.header.hit_cap = PHYSICS_QUERY_HIT_CAP as u32;
+                buf.header.tick = tick;
+                return 0;
+            }
             let req_count = (buf.header.req_count as usize).min(PHYSICS_QUERY_REQ_CAP);
-            buf.header.magic = PHYSICS_QUERY_MAGIC;
-            buf.header.abi_version = gerry_abi::GERRY_ABI_VERSION;
             buf.header.req_cap = PHYSICS_QUERY_REQ_CAP as u32;
             buf.header.hit_cap = PHYSICS_QUERY_HIT_CAP as u32;
             buf.header.hit_count = 0;
@@ -1863,10 +1916,11 @@ pub mod backend_3d {
                     continue;
                 }
                 if req.kind == PHYSICS_QUERY_BOX_CAST {
-                    let hx = req.arg0.max(1.0e-4);
-                    let hy = if req.arg1 > 0.0 { req.arg1 } else { hx };
+                    let hx = req.shape_extents[0].max(1.0e-4);
+                    let hy = req.shape_extents[1].max(1.0e-4);
+                    let hz = req.shape_extents[2].max(1.0e-4);
                     if let Some(cub) = self.box_cast_scratch.make_mut().as_cuboid_mut() {
-                        cub.half_extents = Vector::new(hx, hy, hx);
+                        cub.half_extents = Vector::new(hx, hy, hz);
                     }
                 }
                 let dyn_only = (req.flags & PQ_FLAG_DYNAMIC_ONLY) != 0;
@@ -1940,7 +1994,7 @@ pub mod backend_3d {
 
                 match req.kind {
                     PHYSICS_QUERY_RAY_CLOSEST | PHYSICS_QUERY_RAY_ANY => {
-                        let d = sanitize_vec3(req.dir_or_extents, [0.0, 0.0, -1.0]);
+                        let d = sanitize_vec3(req.dir, [0.0, 0.0, -1.0]);
                         let dv = Vector::new(d[0], d[1], d[2]);
                         let dlen_sq = dv.length_squared();
                         if dlen_sq <= 1.0e-12 {
@@ -1957,7 +2011,7 @@ pub mod backend_3d {
                                     && hit.normal.length_squared() < 1.0e-6;
                                 let nrm = [hit.normal.x, hit.normal.y, hit.normal.z];
                                 if hit_written < PHYSICS_QUERY_HIT_CAP {
-                                    buf.hits[hit_written] = self.resolve_hit_3d(
+                                    let mut out_hit = self.resolve_hit_3d(
                                         col_h,
                                         hit.time_of_impact,
                                         [pt.x, pt.y, pt.z],
@@ -1966,6 +2020,11 @@ pub mod backend_3d {
                                         req_idx as u32,
                                         entities,
                                     );
+                                    out_hit.triangle_idx = match hit.feature {
+                                        rapier3d::parry::shape::FeatureId::Face(id) => id,
+                                        _ => u32::MAX,
+                                    };
+                                    buf.hits[hit_written] = out_hit;
                                     hit_written += 1;
                                 } else {
                                     dropped = dropped.saturating_add(1);
@@ -1993,14 +2052,18 @@ pub mod backend_3d {
                     PHYSICS_QUERY_SPHERE_CAST
                     | PHYSICS_QUERY_CAPSULE_CAST
                     | PHYSICS_QUERY_BOX_CAST => {
-                        let d = sanitize_vec3(req.dir_or_extents, [0.0, -1.0, 0.0]);
+                        let d = sanitize_vec3(req.dir, [0.0, -1.0, 0.0]);
                         let dv = Vector::new(d[0], d[1], d[2]);
                         let dlen_sq = dv.length_squared();
                         if dlen_sq <= 1.0e-12 {
                             continue;
                         }
                         let dir_norm = dv / dlen_sq.sqrt();
-                        let pose = Pose::from_translation(origin);
+                        let dq = req.decoded_quat();
+                        let pose = Pose::from_parts(
+                            origin,
+                            Rotation::from_xyzw(dq[0], dq[1], dq[2], dq[3]),
+                        );
                         let opts = rapier3d::parry::query::ShapeCastOptions {
                             max_time_of_impact: max_toi,
                             target_distance: 0.0,
@@ -2009,13 +2072,13 @@ pub mod backend_3d {
                         };
                         let cast_res = match req.kind {
                             PHYSICS_QUERY_SPHERE_CAST => {
-                                let r = req.arg0.max(1.0e-4);
+                                let r = req.shape_extents[0].max(1.0e-4);
                                 let ball = Ball::new(r);
                                 qp.cast_shape(&pose, dir_norm, &ball, opts)
                             }
                             PHYSICS_QUERY_CAPSULE_CAST => {
-                                let r = req.arg0.max(1.0e-4);
-                                let hh = req.arg1.max(1.0e-4);
+                                let r = req.shape_extents[0].max(1.0e-4);
+                                let hh = req.shape_extents[1].max(1.0e-4);
                                 let cap = Capsule::new_y(hh, r);
                                 qp.cast_shape(&pose, dir_norm, &cap, opts)
                             }
@@ -2047,8 +2110,8 @@ pub mod backend_3d {
                     }
 
                     PHYSICS_QUERY_SPHERE_OVERLAP => {
-                        let radius = if req.arg0 > 0.0 {
-                            req.arg0
+                        let radius = if req.shape_extents[0] > 0.0 {
+                            req.shape_extents[0]
                         } else if req.max_toi > 0.0 {
                             req.max_toi
                         } else {
@@ -2330,7 +2393,7 @@ pub mod backend_3d {
                     let pt = ray.point_at(hit.time_of_impact);
                     let started_inside =
                         hit.time_of_impact <= 0.0 && hit.normal.length_squared() < 1.0e-6;
-                    self.resolve_hit_3d(
+                    let mut out_hit = self.resolve_hit_3d(
                         col_h,
                         hit.time_of_impact,
                         [pt.x, pt.y, pt.z],
@@ -2338,7 +2401,12 @@ pub mod backend_3d {
                         started_inside,
                         0,
                         entities,
-                    )
+                    );
+                    out_hit.triangle_idx = match hit.feature {
+                        rapier3d::parry::shape::FeatureId::Face(id) => id,
+                        _ => u32::MAX,
+                    };
+                    out_hit
                 })
         }
 
@@ -2885,11 +2953,39 @@ pub mod backend_3d {
                     v.to_bits()
                 }
             }
-            let mut entries: Vec<(u32, [u32; 13])> = Vec::with_capacity(if self.has_stepped {
-                self.islands.num_active_bodies()
-            } else {
-                64
-            });
+            #[inline]
+            fn avalanche64(mut x: u64) -> u64 {
+                x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                x ^ (x >> 31)
+            }
+            #[inline]
+            fn accum_body(
+                sum1: &mut u64,
+                sum2: &mut u64,
+                xor_acc: &mut u64,
+                count: &mut u32,
+                eid: u32,
+                words: [u32; 13],
+            ) {
+                let mut d = 0xCBF2_9CE4_8422_2325u64 ^ (eid as u64);
+                d = d.wrapping_mul(0x0100_0000_01B3);
+                for w in words {
+                    d ^= w as u64;
+                    d = d.wrapping_mul(0x0100_0000_01B3);
+                }
+                let h1 = avalanche64(d);
+                let h2 = avalanche64(d ^ 0x517C_C1B7_2722_0A95);
+                *sum1 = sum1.wrapping_add(h1);
+                *sum2 = sum2.wrapping_add(h2);
+                *xor_acc ^= h1 ^ h2.rotate_left(17);
+                *count = count.wrapping_add(1);
+            }
+            let mut sum1 = 0u64;
+            let mut sum2 = 0u64;
+            let mut xor_acc = 0u64;
+            let mut count = 0u32;
             if self.has_stepped {
                 for handle in self.islands.active_bodies() {
                     if let Some(rb) = self.bodies.get(handle) {
@@ -2904,7 +3000,11 @@ pub mod backend_3d {
                         let r = rb.rotation().to_array();
                         let lv = rb.linvel();
                         let av = rb.angvel();
-                        entries.push((
+                        accum_body(
+                            &mut sum1,
+                            &mut sum2,
+                            &mut xor_acc,
+                            &mut count,
                             eid,
                             [
                                 f_bits(t.x),
@@ -2921,7 +3021,7 @@ pub mod backend_3d {
                                 f_bits(av.y),
                                 f_bits(av.z),
                             ],
-                        ));
+                        );
                     }
                 }
             } else {
@@ -2937,7 +3037,11 @@ pub mod backend_3d {
                     let r = rb.rotation().to_array();
                     let lv = rb.linvel();
                     let av = rb.angvel();
-                    entries.push((
+                    accum_body(
+                        &mut sum1,
+                        &mut sum2,
+                        &mut xor_acc,
+                        &mut count,
                         eid,
                         [
                             f_bits(t.x),
@@ -2954,17 +3058,16 @@ pub mod backend_3d {
                             f_bits(av.y),
                             f_bits(av.z),
                         ],
-                    ));
+                    );
                 }
             }
-            entries.sort_unstable_by_key(|e| e.0);
-            mix_u32(entries.len() as u32);
-            for (eid, words) in entries {
-                mix_u32(eid);
-                for w in words {
-                    mix_u32(w);
-                }
-            }
+            mix_u32(count);
+            mix_u32(sum1 as u32);
+            mix_u32((sum1 >> 32) as u32);
+            mix_u32(sum2 as u32);
+            mix_u32((sum2 >> 32) as u32);
+            mix_u32(xor_acc as u32);
+            mix_u32((xor_acc >> 32) as u32);
         }
     }
 }
@@ -3313,26 +3416,29 @@ pub mod backend_2d {
             if started_inside {
                 flags |= PQ_HIT_STARTED_INSIDE;
             }
-            let (entity_handle, static_shape_idx, material_id) =
+            let cg = col.collision_groups();
+            let collider_groups = gerry_abi::pack_collision_groups(
+                cg.memberships.bits() as u16,
+                cg.filter.bits() as u16,
+            );
+            let (entity_handle, static_shape_idx, material_id, user_flags) =
                 if let Some(rb) = col.parent().and_then(|p| self.bodies.get(p)) {
                     if rb.is_fixed() {
                         flags |= PQ_HIT_STATIC;
                         let s_idx = col.user_data as u32;
-                        let mat_id = self
-                            .static_scene
-                            .shapes()
-                            .get(s_idx as usize)
-                            .map_or(0, |s| s.material_id as u32);
-                        (GAME_NONE_ENTITY, s_idx, mat_id)
+                        let shape_ref = self.static_scene.shapes().get(s_idx as usize);
+                        let mat_id = shape_ref.map_or(0, |s| s.material_id as u32);
+                        let uflags = shape_ref.map_or(0, |s| s.flags as u32);
+                        (GAME_NONE_ENTITY, s_idx, mat_id, uflags)
                     } else {
                         flags |= PQ_HIT_DYNAMIC;
                         let e_idx = rb.user_data as u32;
                         let handle = entities.map_or(e_idx, |reg| reg.handle_at(e_idx));
-                        (handle, u32::MAX, col.user_data as u32)
+                        (handle, u32::MAX, col.user_data as u32, 0)
                     }
                 } else {
                     flags |= PQ_HIT_STATIC;
-                    (GAME_NONE_ENTITY, col.user_data as u32, 0)
+                    (GAME_NONE_ENTITY, col.user_data as u32, 0, 0)
                 };
             PhysicsQueryHit {
                 entity_handle,
@@ -3343,6 +3449,10 @@ pub mod backend_2d {
                 material_id,
                 normal,
                 req_index,
+                triangle_idx: u32::MAX,
+                collider_groups,
+                user_flags,
+                _reserved: 0,
             }
         }
 
@@ -4252,9 +4362,17 @@ pub mod backend_2d {
             tick: u32,
         ) -> u32 {
             self.sync_broad_phase_if_dirty();
+            if buf.header.magic != PHYSICS_QUERY_MAGIC
+                || buf.header.abi_version != gerry_abi::GERRY_ABI_VERSION
+            {
+                buf.header.hit_count = 0;
+                buf.header.dropped_hits = 0;
+                buf.header.req_cap = PHYSICS_QUERY_REQ_CAP as u32;
+                buf.header.hit_cap = PHYSICS_QUERY_HIT_CAP as u32;
+                buf.header.tick = tick;
+                return 0;
+            }
             let req_count = (buf.header.req_count as usize).min(PHYSICS_QUERY_REQ_CAP);
-            buf.header.magic = PHYSICS_QUERY_MAGIC;
-            buf.header.abi_version = gerry_abi::GERRY_ABI_VERSION;
             buf.header.req_cap = PHYSICS_QUERY_REQ_CAP as u32;
             buf.header.hit_cap = PHYSICS_QUERY_HIT_CAP as u32;
             buf.header.hit_count = 0;
@@ -4270,8 +4388,8 @@ pub mod backend_2d {
                     continue;
                 }
                 if req.kind == PHYSICS_QUERY_BOX_CAST {
-                    let hx = req.arg0.max(1.0e-4);
-                    let hy = if req.arg1 > 0.0 { req.arg1 } else { hx };
+                    let hx = req.shape_extents[0].max(1.0e-4);
+                    let hy = req.shape_extents[1].max(1.0e-4);
                     if let Some(cub) = self.box_cast_scratch.make_mut().as_cuboid_mut() {
                         cub.half_extents = Vector::new(hx, hy);
                     }
@@ -4347,7 +4465,7 @@ pub mod backend_2d {
 
                 match req.kind {
                     PHYSICS_QUERY_RAY_CLOSEST | PHYSICS_QUERY_RAY_ANY => {
-                        let d = sanitize_vec3(req.dir_or_extents, [1.0, 0.0, 0.0]);
+                        let d = sanitize_vec3(req.dir, [1.0, 0.0, 0.0]);
                         let dv = Vector::new(d[0], d[1]);
                         let dlen_sq = dv.length_squared();
                         if dlen_sq <= 1.0e-12 {
@@ -4363,7 +4481,7 @@ pub mod backend_2d {
                                 let started_inside = hit.time_of_impact <= 0.0
                                     && hit.normal.length_squared() < 1.0e-6;
                                 if hit_written < PHYSICS_QUERY_HIT_CAP {
-                                    buf.hits[hit_written] = self.resolve_hit_2d(
+                                    let mut out_hit = self.resolve_hit_2d(
                                         col_h,
                                         hit.time_of_impact,
                                         [pt.x, pt.y, 0.0],
@@ -4372,6 +4490,11 @@ pub mod backend_2d {
                                         req_idx as u32,
                                         entities,
                                     );
+                                    out_hit.triangle_idx = match hit.feature {
+                                        rapier2d::parry::shape::FeatureId::Face(id) => id,
+                                        _ => u32::MAX,
+                                    };
+                                    buf.hits[hit_written] = out_hit;
                                     hit_written += 1;
                                 } else {
                                     dropped = dropped.saturating_add(1);
@@ -4399,14 +4522,16 @@ pub mod backend_2d {
                     PHYSICS_QUERY_SPHERE_CAST
                     | PHYSICS_QUERY_CAPSULE_CAST
                     | PHYSICS_QUERY_BOX_CAST => {
-                        let d = sanitize_vec3(req.dir_or_extents, [0.0, -1.0, 0.0]);
+                        let d = sanitize_vec3(req.dir, [0.0, -1.0, 0.0]);
                         let dv = Vector::new(d[0], d[1]);
                         let dlen_sq = dv.length_squared();
                         if dlen_sq <= 1.0e-12 {
                             continue;
                         }
                         let dir_norm = dv / dlen_sq.sqrt();
-                        let pose = Pose::from_translation(origin);
+                        let dq = req.decoded_quat();
+                        let angle = 2.0 * dq[2].atan2(dq[3]);
+                        let pose = Pose::from_parts(origin, Rotation::from_angle(angle));
                         let opts = rapier2d::parry::query::ShapeCastOptions {
                             max_time_of_impact: max_toi,
                             target_distance: 0.0,
@@ -4415,13 +4540,13 @@ pub mod backend_2d {
                         };
                         let cast_res = match req.kind {
                             PHYSICS_QUERY_SPHERE_CAST => {
-                                let r = req.arg0.max(1.0e-4);
+                                let r = req.shape_extents[0].max(1.0e-4);
                                 let ball = Ball::new(r);
                                 qp.cast_shape(&pose, dir_norm, &ball, opts)
                             }
                             PHYSICS_QUERY_CAPSULE_CAST => {
-                                let r = req.arg0.max(1.0e-4);
-                                let hh = req.arg1.max(1.0e-4);
+                                let r = req.shape_extents[0].max(1.0e-4);
+                                let hh = req.shape_extents[1].max(1.0e-4);
                                 let cap = Capsule::new_y(hh, r);
                                 qp.cast_shape(&pose, dir_norm, &cap, opts)
                             }
@@ -4453,8 +4578,8 @@ pub mod backend_2d {
                     }
 
                     PHYSICS_QUERY_SPHERE_OVERLAP => {
-                        let radius = if req.arg0 > 0.0 {
-                            req.arg0
+                        let radius = if req.shape_extents[0] > 0.0 {
+                            req.shape_extents[0]
                         } else if req.max_toi > 0.0 {
                             req.max_toi
                         } else {
@@ -4724,7 +4849,7 @@ pub mod backend_2d {
                     let pt = ray.point_at(hit.time_of_impact);
                     let started_inside =
                         hit.time_of_impact <= 0.0 && hit.normal.length_squared() < 1.0e-6;
-                    self.resolve_hit_2d(
+                    let mut out_hit = self.resolve_hit_2d(
                         col_h,
                         hit.time_of_impact,
                         [pt.x, pt.y, 0.0],
@@ -4732,7 +4857,12 @@ pub mod backend_2d {
                         started_inside,
                         0,
                         entities,
-                    )
+                    );
+                    out_hit.triangle_idx = match hit.feature {
+                        rapier2d::parry::shape::FeatureId::Face(id) => id,
+                        _ => u32::MAX,
+                    };
+                    out_hit
                 })
         }
 
@@ -5271,11 +5401,39 @@ pub mod backend_2d {
                     v.to_bits()
                 }
             }
-            let mut entries: Vec<(u32, [u32; 9])> = Vec::with_capacity(if self.has_stepped {
-                self.islands.num_active_bodies()
-            } else {
-                64
-            });
+            #[inline]
+            fn avalanche64(mut x: u64) -> u64 {
+                x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                x ^ (x >> 31)
+            }
+            #[inline]
+            fn accum_body(
+                sum1: &mut u64,
+                sum2: &mut u64,
+                xor_acc: &mut u64,
+                count: &mut u32,
+                eid: u32,
+                words: [u32; 9],
+            ) {
+                let mut d = 0xCBF2_9CE4_8422_2325u64 ^ (eid as u64);
+                d = d.wrapping_mul(0x0100_0000_01B3);
+                for w in words {
+                    d ^= w as u64;
+                    d = d.wrapping_mul(0x0100_0000_01B3);
+                }
+                let h1 = avalanche64(d);
+                let h2 = avalanche64(d ^ 0x517C_C1B7_2722_0A95);
+                *sum1 = sum1.wrapping_add(h1);
+                *sum2 = sum2.wrapping_add(h2);
+                *xor_acc ^= h1 ^ h2.rotate_left(17);
+                *count = count.wrapping_add(1);
+            }
+            let mut sum1 = 0u64;
+            let mut sum2 = 0u64;
+            let mut xor_acc = 0u64;
+            let mut count = 0u32;
             if self.has_stepped {
                 for handle in self.islands.active_bodies() {
                     if let Some(rb) = self.bodies.get(handle) {
@@ -5290,7 +5448,11 @@ pub mod backend_2d {
                         let q = rot2_to_quat(rb.rotation());
                         let lv = rb.linvel();
                         let av = rb.angvel();
-                        entries.push((
+                        accum_body(
+                            &mut sum1,
+                            &mut sum2,
+                            &mut xor_acc,
+                            &mut count,
                             eid,
                             [
                                 f_bits(t.x),
@@ -5303,7 +5465,7 @@ pub mod backend_2d {
                                 0,
                                 0,
                             ],
-                        ));
+                        );
                     }
                 }
             } else {
@@ -5319,7 +5481,11 @@ pub mod backend_2d {
                     let q = rot2_to_quat(rb.rotation());
                     let lv = rb.linvel();
                     let av = rb.angvel();
-                    entries.push((
+                    accum_body(
+                        &mut sum1,
+                        &mut sum2,
+                        &mut xor_acc,
+                        &mut count,
                         eid,
                         [
                             f_bits(t.x),
@@ -5332,17 +5498,16 @@ pub mod backend_2d {
                             0,
                             0,
                         ],
-                    ));
+                    );
                 }
             }
-            entries.sort_unstable_by_key(|e| e.0);
-            mix_u32(entries.len() as u32);
-            for (eid, words) in entries {
-                mix_u32(eid);
-                for w in words {
-                    mix_u32(w);
-                }
-            }
+            mix_u32(count);
+            mix_u32(sum1 as u32);
+            mix_u32((sum1 >> 32) as u32);
+            mix_u32(sum2 as u32);
+            mix_u32((sum2 >> 32) as u32);
+            mix_u32(xor_acc as u32);
+            mix_u32((xor_acc >> 32) as u32);
         }
     }
 }

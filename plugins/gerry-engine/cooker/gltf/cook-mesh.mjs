@@ -28,6 +28,42 @@ function cleanF32(v) {
   return r === 0 ? 0 : r;
 }
 
+function formatPositiveMetric(val) {
+  if (!Number.isFinite(val) || val <= 0) return 1e-5;
+  if (val >= 1e-4) return Number(val.toFixed(6));
+  return Number(val.toPrecision(6));
+}
+
+function computeWorldBoundRadius(positionsF32List, center, worldMatrices) {
+  const [cx, cy, cz] = center;
+  const matrices = worldMatrices && worldMatrices.length > 0 ? worldMatrices : [null];
+  let maxR2 = 0;
+
+  for (let mIdx = 0; mIdx < matrices.length; mIdx++) {
+    const m = matrices[mIdx];
+    for (let pIdx = 0; pIdx < positionsF32List.length; pIdx++) {
+      const pos = positionsF32List[pIdx];
+      const vCount = Math.floor(pos.length / 3);
+      for (let i = 0; i < vCount; i++) {
+        const dx = pos[i * 3] - cx;
+        const dy = pos[i * 3 + 1] - cy;
+        const dz = pos[i * 3 + 2] - cz;
+        let r2;
+        if (m) {
+          const wx = m[0] * dx + m[4] * dy + m[8] * dz;
+          const wy = m[1] * dx + m[5] * dy + m[9] * dz;
+          const wz = m[2] * dx + m[6] * dy + m[10] * dz;
+          r2 = wx * wx + wy * wy + wz * wz;
+        } else {
+          r2 = dx * dx + dy * dy + dz * dz;
+        }
+        if (r2 > maxR2) maxR2 = r2;
+      }
+    }
+  }
+  return formatPositiveMetric(Math.sqrt(maxR2));
+}
+
 function extractRawGlbChunks(bytes) {
   if (bytes.byteLength < 20) {
     throw new Error('Invalid GLB: container too short.');
@@ -118,7 +154,7 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
   const check = Boolean(options.check);
   const specularAa = Boolean(options.specularAa);
 
-  const { MeshoptEncoder, MeshoptDecoder } = await loadMeshoptimizer();
+  const { MeshoptEncoder, MeshoptDecoder, MeshoptSimplifier } = await loadMeshoptimizer();
   const { json: rawJson, bin: rawBin } = extractRawGlbChunks(inBytes);
   const parsed = await parseGlb(inBytes);
 
@@ -264,6 +300,14 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
   for (let mIdx = 0; mIdx < parsed.meshes.length; mIdx++) {
     const srcMesh = parsed.meshes[mIdx];
     const origMeshDef = rawJson.meshes?.[mIdx] ?? {};
+    const meshWorldMatrices = parsed.nodes
+      .filter((n) => n.mesh === mIdx && n.worldMatrix)
+      .map((n) => n.worldMatrix);
+    const meshDecPositions = [];
+    let meshMinX = Infinity, meshMinY = Infinity, meshMinZ = Infinity;
+    let meshMaxX = -Infinity, meshMaxY = -Infinity, meshMaxZ = -Infinity;
+    let lastPrimSimplifyScale = 1e-5;
+    let lastPrimBoundRadius = 1e-5;
     const outPrims = [];
 
     for (let pIdx = 0; pIdx < srcMesh.primitives.length; pIdx++) {
@@ -366,6 +410,32 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
         if (y > maxY) maxY = y;
         if (z > maxZ) maxZ = z;
       }
+
+      if (minX < meshMinX) meshMinX = minX;
+      if (minY < meshMinY) meshMinY = minY;
+      if (minZ < meshMinZ) meshMinZ = minZ;
+      if (maxX > meshMaxX) meshMaxX = maxX;
+      if (maxY > meshMaxY) meshMaxY = maxY;
+      if (maxZ > meshMaxZ) meshMaxZ = maxZ;
+      meshDecPositions.push(decPosF32);
+
+      const rawPrimScale = MeshoptSimplifier.getScale(decPosF32, 3);
+      const primExtent = Math.max(maxX - minX, maxY - minY, maxZ - minZ);
+      const primSimplifyScale = formatPositiveMetric(
+        Number.isFinite(rawPrimScale) && rawPrimScale > 0 ? rawPrimScale : primExtent,
+      );
+      const primLocalCenter = [
+        (minX + maxX) * 0.5,
+        (minY + maxY) * 0.5,
+        (minZ + maxZ) * 0.5,
+      ];
+      const primBoundRadius = computeWorldBoundRadius(
+        [decPosF32],
+        primLocalCenter,
+        meshWorldMatrices,
+      );
+      lastPrimSimplifyScale = primSimplifyScale;
+      lastPrimBoundRadius = primBoundRadius;
 
       // 2. NORMAL (oct8 BYTE normalized + OCTAHEDRAL filter + meshopt ATTRIBUTES)
       const filteredNrmBytes = MeshoptEncoder.encodeFilterOct(nrm4F32, uniqueV, 4, 8);
@@ -553,6 +623,8 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
           ratio: lod.targetRatio,
           indexCount: lod.indices.length,
           maxError: Number(lod.relativeError.toFixed(6)),
+          simplifyScale: primSimplifyScale,
+          boundRadius: primBoundRadius,
           accessor: idxAccIdx,
         });
       }
@@ -663,10 +735,53 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
       outPrims.push(outPrim);
     }
 
+    let meshSimplifyScale = lastPrimSimplifyScale;
+    let meshBoundRadius = lastPrimBoundRadius;
+    if (meshDecPositions.length > 1) {
+      let totalFloats = 0;
+      for (const pos of meshDecPositions) totalFloats += pos.length;
+      const combinedPos = new Float32Array(totalFloats);
+      let posCursor = 0;
+      for (const pos of meshDecPositions) {
+        combinedPos.set(pos, posCursor);
+        posCursor += pos.length;
+      }
+      const rawMeshScale = MeshoptSimplifier.getScale(combinedPos, 3);
+      const meshExtent = Math.max(meshMaxX - meshMinX, meshMaxY - meshMinY, meshMaxZ - meshMinZ);
+      meshSimplifyScale = formatPositiveMetric(
+        Number.isFinite(rawMeshScale) && rawMeshScale > 0 ? rawMeshScale : meshExtent,
+      );
+      const meshLocalCenter = [
+        (meshMinX + meshMaxX) * 0.5,
+        (meshMinY + meshMaxY) * 0.5,
+        (meshMinZ + meshMaxZ) * 0.5,
+      ];
+      meshBoundRadius = computeWorldBoundRadius(
+        meshDecPositions,
+        meshLocalCenter,
+        meshWorldMatrices,
+      );
+    }
+
     const meshExtras =
       outPrims.length === 1 && outPrims[0].extras?.gerryLods
-        ? { ...(origMeshDef.extras ?? {}), gerryLods: outPrims[0].extras.gerryLods }
-        : origMeshDef.extras;
+        ? {
+            ...(origMeshDef.extras ?? {}),
+            gerryLods: outPrims[0].extras.gerryLods,
+            gerryBounds: {
+              boundRadius: meshBoundRadius,
+              simplifyScale: meshSimplifyScale,
+            },
+          }
+        : meshDecPositions.length > 0
+          ? {
+              ...(origMeshDef.extras ?? {}),
+              gerryBounds: {
+                boundRadius: meshBoundRadius,
+                simplifyScale: meshSimplifyScale,
+              },
+            }
+          : origMeshDef.extras;
 
     outMeshes.push({
       ...(origMeshDef.name ? { name: origMeshDef.name } : {}),
@@ -830,12 +945,41 @@ export async function cookMeshGlbBuffer(inBytes, options = {}) {
       }
     }
     for (const m of vJson.meshes ?? []) {
+      if (
+        (m.primitives?.length ?? 0) > 0 &&
+        !(
+          typeof m.extras?.gerryBounds?.simplifyScale === 'number' &&
+          Number.isFinite(m.extras.gerryBounds.simplifyScale) &&
+          m.extras.gerryBounds.simplifyScale > 0 &&
+          typeof m.extras?.gerryBounds?.boundRadius === 'number' &&
+          Number.isFinite(m.extras.gerryBounds.boundRadius) &&
+          m.extras.gerryBounds.boundRadius > 0
+        )
+      ) {
+        throw new Error('--cook-mesh check failed: mesh missing positive extras.gerryBounds.');
+      }
       for (const p of m.primitives ?? []) {
         const lods = p.extras?.gerryLods;
         if (!Array.isArray(lods) || lods.length !== lodRatios.length) {
           throw new Error('--cook-mesh check failed: missing extras.gerryLods.');
         }
         for (const lod of lods) {
+          if (
+            !(
+              typeof lod.simplifyScale === 'number' &&
+              Number.isFinite(lod.simplifyScale) &&
+              lod.simplifyScale > 0
+            ) ||
+            !(
+              typeof lod.boundRadius === 'number' &&
+              Number.isFinite(lod.boundRadius) &&
+              lod.boundRadius > 0
+            )
+          ) {
+            throw new Error(
+              '--cook-mesh check failed: LOD missing positive simplifyScale/boundRadius.',
+            );
+          }
           const acc = vJson.accessors[lod.accessor];
           const bv = vJson.bufferViews[acc.bufferView];
           const ext = bv.extensions?.EXT_meshopt_compression;

@@ -1,7 +1,7 @@
 {
-  "name": "Gerry Engine v0.6.2 — The Foundry Breach & Sector 2D Showcase",
+  "name": "Gerry Engine v0.6.6 — The Foundry Breach & Sector 2D Showcase",
   "short_name": "Gerry Engine",
-  "description": "Gerry Engine v0.6.2 Studio Showcase — 3D WebGPU & 2D Tiled Rust/Wasm SIMD128 Engine featuring Look-Dev presets, procedural atmosphere & godrays, GPU/CPU VFX ribbons, .gscnb scenes, Rapier physics, and 3D Spatial Audio.",
+  "description": "Gerry Engine v0.6.6 Studio Showcase — 3D WebGPU & 2D Tiled Rust/Wasm SIMD128 Engine featuring Look-Dev presets, procedural atmosphere & godrays, GPU/CPU VFX ribbons, .gscnb scenes, Rapier physics, and 3D Spatial Audio.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

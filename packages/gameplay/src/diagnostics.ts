@@ -1,49 +1,14 @@
-export type GerryDiagnosticSeverity = 'warn' | 'error';
+import {
+  type GerryDiagnostic,
+  type GerryDiagnosticCode,
+  type GerryDiagnosticSeverity,
+  GerrySdkError,
+} from '@gerry-engine/runtime/errors';
 
-export type GerryDiagnosticCode =
-  | 'GE_E001'
-  | 'GE_E002'
-  | 'GE_E003'
-  | 'GE_E004'
-  | 'GE_E005'
-  | 'GE_E006'
-  | 'GE_E007'
-  | 'GE_E008'
-  | 'GE_E009'
-  | 'GE_E010'
-  | 'GE_E011'
-  | 'GE_E012';
+export { GerrySdkError };
+export type { GerryDiagnostic, GerryDiagnosticCode, GerryDiagnosticSeverity };
 
 export type StrictMode = false | 'warn' | 'throw';
-
-export interface GerryDiagnostic {
-  readonly code: GerryDiagnosticCode;
-  readonly severity: GerryDiagnosticSeverity;
-  readonly phase: string;
-  readonly message: string;
-  readonly fix: string;
-  readonly context?: Readonly<Record<string, unknown>>;
-}
-
-export class GerrySdkError extends Error {
-  public readonly code: GerryDiagnosticCode;
-  public readonly severity: GerryDiagnosticSeverity;
-  public readonly phase: string;
-  public readonly fix: string;
-  public readonly context?: Readonly<Record<string, unknown>>;
-
-  constructor(diag: GerryDiagnostic, options?: ErrorOptions) {
-    super(`[${diag.code}] (${diag.phase}): ${diag.message} Fix: ${diag.fix}`, options);
-    this.name = 'GerrySdkError';
-    this.code = diag.code;
-    this.severity = diag.severity;
-    this.phase = diag.phase;
-    this.fix = diag.fix;
-    if (diag.context !== undefined) {
-      this.context = diag.context;
-    }
-  }
-}
 
 export interface DiagnosticState {
   strict: StrictMode;

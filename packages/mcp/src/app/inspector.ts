@@ -87,7 +87,7 @@ export async function bootInspectorApp(
   };
 
   const app = new App(
-    { name: 'gerry-engine-inspector', version: '0.6.2' },
+    { name: 'gerry-engine-inspector', version: '0.6.6' },
     {},
     { autoResize: typeof ResizeObserver !== 'undefined' },
   );
@@ -143,6 +143,21 @@ export async function bootInspectorApp(
     const rb = (summary.queries?.renderBreakdown ?? {}) as Record<string, unknown>;
     const tel = (summary.telemetry ?? {}) as Record<string, unknown>;
     const look = (summary.look ?? snap.look ?? null) as InspectorSummary['look'];
+    const rbIndirect = (rb.indirectCull ?? null) as Record<string, unknown> | null;
+
+    const pcssActive = metrics.pcssActive ?? tel.pcssActive ?? rb.pcssActive;
+    const ssrActive = metrics.ssrActive ?? tel.ssrActive ?? rb.ssrActive;
+    const ssilvbActive = metrics.ssilvbActive ?? tel.ssilvbActive ?? rb.ssilvbActive;
+    const sh9EffectiveIntensity =
+      metrics.sh9EffectiveIntensity ?? tel.sh9EffectiveIntensity ?? rb.sh9EffectiveIntensity;
+    const hiZActive = metrics.hiZActive ?? tel.hiZActive ?? rb.hiZActive;
+    const occludedInstances =
+      metrics.occludedInstances ??
+      tel.occludedInstances ??
+      rb.occludedInstances ??
+      rbIndirect?.occludedInstances;
+    const aaModeResolved = metrics.aaModeResolved ?? tel.aaModeResolved ?? rb.aaModeResolved;
+    const taaRenderScale = metrics.taaRenderScale ?? tel.taaRenderScale ?? rb.taaRenderScale;
 
     renderKvList(el('render-metrics'), [
       ['hostMode', snap.hostMode ?? tel.hostMode ?? summary.mode],
@@ -153,6 +168,34 @@ export async function bootInspectorApp(
       ['activeBuckets', rb.activeBuckets ?? tel.activeBuckets],
       ['frameTimeMs', metrics.frameTimeMs ?? tel.frameTimeMs],
       ['tick', snap.tick],
+      ...(pcssActive !== undefined ? [['pcssActive', pcssActive] as const] : []),
+      ...(ssrActive !== undefined ? [['ssrActive', ssrActive] as const] : []),
+      ...(ssilvbActive !== undefined ? [['ssilvbActive', ssilvbActive] as const] : []),
+      ...(sh9EffectiveIntensity !== undefined
+        ? [
+            [
+              'sh9EffectiveIntensity',
+              typeof sh9EffectiveIntensity === 'number'
+                ? Number(sh9EffectiveIntensity.toFixed(3))
+                : sh9EffectiveIntensity,
+            ] as const,
+          ]
+        : []),
+      ...(hiZActive !== undefined ? [['hiZActive', hiZActive] as const] : []),
+      ...(occludedInstances !== undefined
+        ? [['occludedInstances', occludedInstances] as const]
+        : []),
+      ...(aaModeResolved !== undefined ? [['aaModeResolved', aaModeResolved] as const] : []),
+      ...(taaRenderScale !== undefined
+        ? [
+            [
+              'taaRenderScale',
+              typeof taaRenderScale === 'number'
+                ? Number(taaRenderScale.toFixed(2))
+                : taaRenderScale,
+            ] as const,
+          ]
+        : []),
       ...(look
         ? [
             ['lookPreset', look.preset ?? 'custom'] as const,

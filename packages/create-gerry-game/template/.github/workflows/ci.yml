@@ -36,9 +36,17 @@ jobs:
       - name: Ensure and verify signed Gerry Engine Wasm binaries
         env:
           GERRY_STRICT: "1"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: {{PM_EXEC}} gerry wasm ensure
 
       - name: Typecheck and build
         run: |
           {{PM_RUN}} typecheck
           {{PM_RUN}} build
+
+      - name: Verify production bundle, Mode A headers, and Wasm ABI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {{PM_RUN}} doctor:bundle
+          {{PM_RUN}} wasm:verify && {{PM_RUN}} doctor

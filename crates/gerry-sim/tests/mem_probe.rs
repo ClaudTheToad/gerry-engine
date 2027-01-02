@@ -9,23 +9,28 @@
 use gerry_abi::{
     gcol_compute_blob_hash, AiBudgetConfig, AudioCommandPacket, DynamicShapeSpec, GameCommand,
     GameCommandPayload, GameEventBuffer, GcolBox, GcolHeader, GcolMaterial, GcolSectionEntry,
-    GcolShape, JointPayload, PhysicsQueryRequest, PoseQuatPayload, SpawnPayload, Vec3Payload,
-    WorldConfig, AI_AGENT_FLAG_ALERTS_SQUAD, AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_USES_ATTACK_TOKENS,
-    AI_BRAIN_BEHAVIOR_TREE, AI_LOD_FULL, AI_QUALITY_BALANCED, AI_RELATION_HOSTILE,
-    AI_TACTICAL_QUERY_COVER, AUDIO_BUS_COMBAT, AUDIO_WASM_INBOX_CAPACITY, DYNAMIC_SHAPE_BOX,
-    DYNAMIC_SHAPE_SPHERE, GAME_CMD_CAPACITY, GAME_CMD_MAGIC, GAME_NONE_ENTITY, GAME_OP_CHAR_CREATE,
-    GAME_OP_CHAR_MOVE, GAME_OP_JOINT_CREATE, GAME_OP_JOINT_SET_MOTOR, GAME_OP_SET_LOCAL_POSE,
-    GAME_OP_SET_PARENT, GAME_WORLD_MODE_EMPTY, GCOL_FLAG_DIM2, GCOL_HEADER_BYTES, GCOL_MAGIC,
+    GcolShape, JointPayload, PhysicsQueryRequest, PolishBucketLodSpec, PolishCullPolicyPayload,
+    PoseQuatPayload, SpawnPayload, Vec3Payload, WorldConfig, AI_AGENT_FLAG_ALERTS_SQUAD,
+    AI_AGENT_FLAG_NAV, AI_AGENT_FLAG_USES_ATTACK_TOKENS, AI_BRAIN_BEHAVIOR_TREE, AI_LOD_FULL,
+    AI_QUALITY_BALANCED, AI_RELATION_HOSTILE, AI_TACTICAL_QUERY_COVER, AUDIO_BUS_COMBAT,
+    AUDIO_WASM_INBOX_CAPACITY, DYNAMIC_SHAPE_BOX, DYNAMIC_SHAPE_SPHERE, FEATURE_POLISH,
+    GAME_CMD_CAPACITY, GAME_CMD_MAGIC, GAME_NONE_ENTITY, GAME_OP_CHAR_CREATE, GAME_OP_CHAR_MOVE,
+    GAME_OP_JOINT_CREATE, GAME_OP_JOINT_SET_MOTOR, GAME_OP_POLISH_SET_BUCKET_LOD_SPEC,
+    GAME_OP_POLISH_SET_CULL_POLICY, GAME_OP_SET_LOCAL_POSE, GAME_OP_SET_PARENT,
+    GAME_WORLD_MODE_EMPTY, GCOL_FLAG_DIM2, GCOL_HEADER_BYTES, GCOL_MAGIC,
     GCOL_MAT_FLAG_ENCLOSURE_WALL, GCOL_SHAPE_BOX, GCOL_SHAPE_FLAG_ACOUSTIC,
     GCOL_SHAPE_FLAG_AXIS_ALIGNED, GCOL_SHAPE_FLAG_PHYS, GCOL_SHAPE_FLAG_TOGGLEABLE, GCOL_STATUS_OK,
     GCOL_TAG_BOXS, GCOL_TAG_MATL, GCOL_TAG_SHAP, GCOL_VERSION_MAJOR, GERRY_ABI_VERSION,
     JOINT_FLAG_MOTOR_ENABLED, JOINT_KIND_REVOLUTE, PARENT_FLAG_INHERIT_ROT,
     PARENT_FLAG_INHERIT_SCALE, PHYSICS_QUERY_BOX_CAST, PHYSICS_QUERY_CAPSULE_CAST,
     PHYSICS_QUERY_POINT_PROJECT, PHYSICS_QUERY_RAY_ANY, PHYSICS_QUERY_RAY_CLOSEST,
-    PHYSICS_QUERY_SPHERE_CAST, PHYSICS_QUERY_SPHERE_OVERLAP, PQ_FLAG_INCLUDE_SENSORS,
-    PQ_FLAG_SOLID, SHAPE_FLAG_KINEMATIC_POS, SPAWN_FLAG_RENDERABLE, WORLD_FLAG_AI_ENABLED,
-    WORLD_FLAG_HIERARCHY_ENABLED, WORLD_FLAG_NAV_ENABLED,
+    PHYSICS_QUERY_SPHERE_CAST, PHYSICS_QUERY_SPHERE_OVERLAP, POLISH_COMPILE_STAGE_MESH_LOAD,
+    POLISH_CULL_POLICY_FLAG_PER_ENTITY_LOD, POLISH_CULL_POLICY_FLAG_SUBPIXEL,
+    PQ_FLAG_INCLUDE_SENSORS, PQ_FLAG_SOLID, SHAPE_FLAG_KINEMATIC_POS, SPAWN_FLAG_RENDERABLE,
+    WORLD_FLAG_AI_ENABLED, WORLD_FLAG_HIERARCHY_ENABLED, WORLD_FLAG_NAV_ENABLED,
+    WORLD_FLAG_POLISH_ENABLED,
 };
+use gerry_polish::PolishWorld;
 use gerry_sim::acoustics::AcousticScheduler;
 use gerry_sim::ai::AiWorld;
 use gerry_sim::aosoa::AoSoAWorld;
@@ -38,10 +43,13 @@ use gerry_sim::physics::{
 };
 use gerry_sim::static_scene::StaticScene;
 use gerry_sim::{
-    sim_build_tables_ptr, sim_char_state, sim_cmd_ptr, sim_config_ptr, sim_entity_alloc,
-    sim_heap_used_bytes, sim_init, sim_init_configured, sim_physics_query_exec,
-    sim_physics_query_ptr, sim_physics_raycast, sim_scene_clear, sim_scene_commit,
-    sim_scene_stage_alloc, sim_step_frame, sim_voice_occlusion,
+    polish_boot_advance, polish_cmd_ring_host_ptr, polish_record_compile_stage,
+    polish_record_frame_timing, polish_residency_complete, polish_residency_configure,
+    polish_residency_touch_and_plan, polish_snapshot_host_ptr, sim_build_tables_ptr,
+    sim_char_state, sim_cmd_ptr, sim_config_ptr, sim_entity_alloc, sim_feature_table_len,
+    sim_feature_table_ptr, sim_heap_used_bytes, sim_init, sim_init_configured,
+    sim_physics_query_exec, sim_physics_query_ptr, sim_physics_raycast, sim_scene_clear,
+    sim_scene_commit, sim_scene_stage_alloc, sim_step_frame, sim_voice_occlusion,
 };
 use glam::Vec3;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -537,7 +545,7 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
             u32::MAX,
             [2.0, 1.5, 0.0],
             0.8,
-            0x0100,
+            gerry_abi::AUDIO_PITCH_Q4_12_ONE,
             2,
             128,
             tick,
@@ -690,7 +698,8 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
                 &mut aosoa,
                 &mut arena,
                 Some(&reg),
-                &mut ev,
+                Some(&mut ev),
+                None,
                 [0.0, 1.0, 0.0],
                 1.0 / 60.0,
                 t,
@@ -763,7 +772,8 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
                 &mut aosoa,
                 &mut arena,
                 Some(&reg),
-                &mut ev,
+                Some(&mut ev),
+                None,
                 [0.0, 1.0, 0.0],
                 1.0 / 60.0,
                 t,
@@ -800,8 +810,7 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
         let base_snap = reset_and_snap();
 
         let cfg = &mut *sim_config_ptr();
-        *cfg = WorldConfig::zeroed();
-        cfg.abi_version = GERRY_ABI_VERSION;
+        *cfg = WorldConfig::initial();
         cfg.mode = GAME_WORLD_MODE_EMPTY;
         cfg.flags = WORLD_FLAG_AI_ENABLED | WORLD_FLAG_NAV_ENABLED;
         cfg.body_capacity = 64;
@@ -839,8 +848,7 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
         assert_eq!(sim_scene_commit(blob.len() as u32), GCOL_STATUS_OK);
 
         let cfg = &mut *sim_config_ptr();
-        *cfg = WorldConfig::zeroed();
-        cfg.abi_version = GERRY_ABI_VERSION;
+        *cfg = WorldConfig::initial();
         cfg.mode = GAME_WORLD_MODE_EMPTY;
         cfg.flags = WORLD_FLAG_HIERARCHY_ENABLED;
         cfg.body_capacity = 64;
@@ -1009,13 +1017,12 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
                 r.exclude_entity = GAME_NONE_ENTITY;
                 r.max_toi = 20.0;
                 r.origin = orig;
-                r.arg0 = arg0;
-                r.dir_or_extents = if kind == PHYSICS_QUERY_BOX_CAST {
+                r.shape_extents = [arg0, 0.4, arg0];
+                r.dir = if kind == PHYSICS_QUERY_BOX_CAST {
                     [0.0, -1.0, 0.0]
                 } else {
                     dir
                 };
-                r.arg1 = 0.4;
                 qb.requests[i] = r;
             }
             let hits = sim_physics_query_exec(reqs.len() as u32);
@@ -1023,7 +1030,7 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
                 hits >= 5,
                 "expected multiple query hits across batch, got {hits}"
             );
-            let mut single_hit = [0.0f32; 12];
+            let mut single_hit = [0.0f32; 16];
             assert_eq!(
                 sim_physics_raycast(
                     0.0,
@@ -1153,7 +1160,147 @@ fn mem_probe_zero_steady_state_allocations_across_scene_nav_acoustics_and_pool()
             "Steady-state Wave 2 QueryPipeline + TransformHierarchy reallocated {} times!",
             w1.reallocs - w0.reallocs
         );
+
+        // 7. Polish subsystem steady-state zero-alloc probe & disabled 0 B heap delta check
+        sim_scene_clear();
+        let cfg = &mut *sim_config_ptr();
+        *cfg = WorldConfig::initial();
+        cfg.mode = GAME_WORLD_MODE_EMPTY;
+        cfg.flags = 0;
+        cfg.body_capacity = 16;
+        cfg.dynamic_shape_count = 1;
+        cfg.cohort_count = 1;
+        cfg.seed = 909;
+        cfg.camera_quat = [0.0, 0.0, 0.0, 1.0];
+        let bt = &mut *sim_build_tables_ptr();
+        *bt = gerry_abi::WorldBuildTables::zeroed();
+        bt.shapes[0] = DynamicShapeSpec {
+            kind: DYNAMIC_SHAPE_SPHERE,
+            phys_material: 0,
+            cohort_bucket: 0,
+            flags: SHAPE_FLAG_KINEMATIC_POS,
+            half_extents: [0.5, 0.5, 0.5],
+            density: 1.0,
+            friction: 0.5,
+            restitution: 0.0,
+            collision_groups_u32: 0,
+        };
+        sim_init_configured();
+        let ft_off =
+            core::slice::from_raw_parts(sim_feature_table_ptr(), sim_feature_table_len() as usize);
+        assert!(!ft_off.iter().any(|e| e.feature_id == FEATURE_POLISH));
+        let heap_off = sim_heap_used_bytes();
+
+        cfg.flags = WORLD_FLAG_POLISH_ENABLED;
+        let pre_polish_snap = reset_and_snap();
+        sim_init_configured();
+        let post_polish_snap = snap();
+        let ft_on =
+            core::slice::from_raw_parts(sim_feature_table_ptr(), sim_feature_table_len() as usize);
+        assert!(ft_on.iter().any(|e| e.feature_id == FEATURE_POLISH));
+        let heap_on = sim_heap_used_bytes();
+        assert!(heap_on > heap_off);
+        assert!(
+            post_polish_snap.peak_live_bytes < 26 * 1024 * 1024,
+            "Polish transition peak {} B threatens 32 MiB Wasm budget",
+            post_polish_snap.peak_live_bytes
+        );
+        let _ = pre_polish_snap;
+
+        let e_lod = sim_entity_alloc();
+        push(GameCommand {
+            opcode: gerry_abi::GAME_OP_SPAWN_BODY,
+            flags: 0,
+            aux16: 0,
+            target: e_lod,
+            payload: GameCommandPayload {
+                spawn: SpawnPayload {
+                    pos: [0.0, 2.0, -20.0],
+                    scale: 1.0,
+                    tags: 1,
+                    cohort_bucket: 0,
+                    phys_material: 0,
+                    spawn_flags: SPAWN_FLAG_RENDERABLE,
+                },
+            },
+        });
+        push(GameCommand {
+            opcode: GAME_OP_POLISH_SET_CULL_POLICY,
+            flags: 0,
+            aux16: 0,
+            target: 0,
+            payload: GameCommandPayload {
+                polish_cull: PolishCullPolicyPayload {
+                    viewport_height_px: 1000.0,
+                    tan_half_fov_y: 0.5,
+                    subpixel_min_px: 1.5,
+                    hysteresis_ratio: 0.20,
+                    policy_flags: POLISH_CULL_POLICY_FLAG_PER_ENTITY_LOD
+                        | POLISH_CULL_POLICY_FLAG_SUBPIXEL,
+                    min_dwell_frames: 16,
+                },
+            },
+        });
+        push(GameCommand {
+            opcode: GAME_OP_POLISH_SET_BUCKET_LOD_SPEC,
+            flags: 0,
+            aux16: 2000,
+            target: 0,
+            payload: GameCommandPayload {
+                polish_lod: PolishBucketLodSpec {
+                    bound_radius: 1.0,
+                    simplify_scale: 1.0,
+                    lod1_error: 0.05,
+                    lod2_error: 0.15,
+                    subpixel_min_px: 1.5,
+                    max_distance: 0.0,
+                },
+            },
+        });
+        let _ = polish_residency_configure(1024, 0, 2);
+        let _ = polish_boot_advance(5, 8_000, 1);
+        let _ = polish_record_compile_stage(POLISH_COMPILE_STAGE_MESH_LOAD, 1);
+        let _ = sim_step_frame(0.0);
+
+        let pol0 = reset_and_snap();
+        for f in 1..=32u32 {
+            let _ = polish_record_frame_timing(16_000, 1_500, 10_000);
+            let _ = polish_residency_touch_and_plan(f, 4096, 0, 0, 100, 1);
+            let _ = polish_residency_complete(f, 4096, 0, 0, 1);
+            let _ = sim_step_frame(0.0);
+        }
+        let pol1 = snap();
+        assert_eq!(
+            pol1.allocs - pol0.allocs,
+            0,
+            "Polish steady state allocated {} times!",
+            pol1.allocs - pol0.allocs
+        );
+        assert_eq!(
+            pol1.reallocs - pol0.reallocs,
+            0,
+            "Polish steady state reallocated {} times!",
+            pol1.reallocs - pol0.reallocs
+        );
+        assert_eq!((*polish_snapshot_host_ptr()).magic, gerry_abi::POLISH_MAGIC);
+        assert_eq!(
+            (*polish_cmd_ring_host_ptr()).header.magic,
+            gerry_abi::POLISH_CMD_RING_MAGIC
+        );
+
         sim_scene_clear();
         sim_init();
     }
+}
+
+#[test]
+fn verify_aosoa_world_forbids_prev_transforms_bss_regression() {
+    // Compile-time guardrail preventing any +2..3.56 MiB CPU prev-transforms .bss regression
+    // (FEATURE_PREV_TRANSFORMS permanently rejected in favor of Feature 11 GPU entityHistory).
+    const _: () = assert!(core::mem::size_of::<AoSoAWorld>() <= 4_600_000);
+    const _: () = assert!(core::mem::size_of::<AiWorld>() <= 2_595_000);
+    const _: () = assert!(core::mem::size_of::<PolishWorld>() <= 131_072);
+    assert!(core::mem::size_of::<AoSoAWorld>() <= 4_600_000);
+    assert!(core::mem::size_of::<AiWorld>() <= 2_595_000);
+    assert!(core::mem::size_of::<PolishWorld>() <= 131_072);
 }

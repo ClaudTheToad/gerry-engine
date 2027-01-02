@@ -7,7 +7,17 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -153,6 +163,76 @@ export function verifySdkChecksums(sdkRoot = SDK_ROOT) {
  * @param {string | null} [destDir]
  * @returns {string}
  */
+function assertSafePluginInstallTarget(targetDir, sdkRoot) {
+  const absTarget = resolve(targetDir);
+  if (dirname(absTarget) === absTarget) {
+    throw new Error(`Refusing to install plugin into filesystem root '${absTarget}'.`);
+  }
+  const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const absHome = resolve(homedir());
+  const absSdk = resolve(sdkRoot);
+  if (norm(absTarget) === norm(absHome)) {
+    throw new Error(`Refusing to delete home directory '${absTarget}'.`);
+  }
+  if (norm(absTarget) === norm(absSdk) || norm(absSdk).startsWith(`${norm(absTarget)}`)) {
+    const targetPrefix = norm(absTarget).endsWith('/') || norm(absTarget).endsWith('\\')
+      ? norm(absTarget)
+      : `${norm(absTarget)}${process.platform === 'win32' ? '\\' : '/'}`;
+    if (norm(absTarget) === norm(absSdk) || norm(absSdk).startsWith(targetPrefix)) {
+      throw new Error(`Refusing to delete SDK root or ancestor directory '${absTarget}'.`);
+    }
+  }
+
+  if (!existsSync(absTarget)) {
+    return;
+  }
+
+  const lst = lstatSync(absTarget);
+  if (lst.isSymbolicLink() || !statSync(absTarget).isDirectory()) {
+    throw new Error(`Refusing to delete non-directory or symlink path '${absTarget}'.`);
+  }
+
+  const realTarget = realpathSync(absTarget);
+  if (existsSync(absHome) && norm(realTarget) === norm(realpathSync(absHome))) {
+    throw new Error(`Refusing to delete home directory '${absTarget}'.`);
+  }
+
+  const entries = readdirSync(absTarget);
+  if (entries.length === 0) {
+    return;
+  }
+
+  for (const dangerousMarker of ['.git', 'Cargo.toml', 'pnpm-workspace.yaml']) {
+    if (existsSync(resolve(absTarget, dangerousMarker))) {
+      throw new Error(
+        `Refusing to delete repository/workspace directory '${absTarget}' (contains '${dangerousMarker}'). Pass a dedicated 'gerry-engine' plugin subdirectory.`,
+      );
+    }
+  }
+
+  const pluginMarkerPath = resolve(absTarget, 'plugin.json');
+  let validPluginMarker = false;
+  if (existsSync(pluginMarkerPath) && statSync(pluginMarkerPath).isFile()) {
+    try {
+      const parsed = JSON.parse(readFileSync(pluginMarkerPath, 'utf8'));
+      validPluginMarker = parsed && typeof parsed === 'object' && parsed.name === 'gerry-engine';
+    } catch {
+      validPluginMarker = false;
+    }
+  }
+  if (!validPluginMarker) {
+    throw new Error(
+      `Refusing to delete non-empty non-plugin directory '${absTarget}' (missing gerry-engine plugin.json marker).`,
+    );
+  }
+}
+
+/**
+ * Copies `plugin/gerry-engine` from an extracted SDK bundle into `destDir`.
+ * @param {string} [sdkRoot]
+ * @param {string | null} [destDir]
+ * @returns {string}
+ */
 export function installPluginFromSdk(sdkRoot = SDK_ROOT, destDir = null) {
   const srcPluginDir = resolve(sdkRoot, 'plugin/gerry-engine');
   if (!existsSync(srcPluginDir)) {
@@ -161,7 +241,10 @@ export function installPluginFromSdk(sdkRoot = SDK_ROOT, destDir = null) {
   const targetDir = resolve(
     destDir || resolve(homedir(), '.gemini', 'config', 'plugins', 'gerry-engine'),
   );
-  rmSync(targetDir, { recursive: true, force: true });
+  assertSafePluginInstallTarget(targetDir, sdkRoot);
+  if (existsSync(targetDir)) {
+    rmSync(targetDir, { recursive: true, force: true });
+  }
   mkdirSync(targetDir, { recursive: true });
   cpSync(srcPluginDir, targetDir, { recursive: true });
   return targetDir;

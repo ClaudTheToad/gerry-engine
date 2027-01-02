@@ -1,45 +1,45 @@
-# Cross-Origin Isolation & Strict CSP headers for Cloudflare Pages / Netlify static hosting
-# Enables Mode A (Dedicated Worker + OffscreenCanvas + SharedArrayBuffer)
-# Follows Cloudflare Pages `_headers` syntax (single trailing `*` splat or named `:placeholder`).
+# Cross-origin isolation & security headers (Cloudflare Pages + Netlify compatible)
+# NOTE: Document Content-Security-Policy is scoped to HTML entry routes instead of
+# `/*` (avoiding Cloudflare-only bang CSP overrides) so the
+# Basis KTX2 worker rule applies cleanly across both Cloudflare Pages and Netlify.
+
 /*
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp
   Cross-Origin-Resource-Policy: same-origin
   X-Content-Type-Options: nosniff
-  Referrer-Policy: strict-origin-when-cross-origin
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'
+  Referrer-Policy: no-referrer
 
-/assets/*
-  Cache-Control: public, max-age=31536000, immutable
-  Cross-Origin-Resource-Policy: same-origin
+/
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self';
 
-/:subpath/assets/*
-  Cache-Control: public, max-age=31536000, immutable
-  Cross-Origin-Resource-Policy: same-origin
+/index.html
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self';
 
-# Isolated CSP strictly for the stateless Basis Universal KTX2 transcoder worker
-# (Emscripten Embind invokes `new Function(...)` inside `basis_transcoder.js`)
+/:subpath/
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self';
+
+/:subpath/index.html
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self';
+
+# Basis Universal KTX2 transcoder fallback requires an isolated worker CSP.
 /assets/basis-transcoder.worker*
+  Content-Type: application/javascript; charset=utf-8
   Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
   Cross-Origin-Resource-Policy: same-origin
-  ! Content-Security-Policy
-  Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; connect-src 'self'; worker-src 'none'; object-src 'none';
 
 /:subpath/assets/basis-transcoder.worker*
+  Content-Type: application/javascript; charset=utf-8
   Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
   Cross-Origin-Resource-Policy: same-origin
-  ! Content-Security-Policy
-  Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; connect-src 'self'; worker-src 'none'
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; connect-src 'self'; worker-src 'none'; object-src 'none';
 
-/wasm/*
-  Content-Type: application/wasm
-  Cross-Origin-Resource-Policy: same-origin
-
-/:subpath/wasm/*
-  Content-Type: application/wasm
-  Cross-Origin-Resource-Policy: same-origin
-
-# Binary .gscnb scene bundles (`gerry.gscene.bin/1`)
+# Cooked binary scene bundles (.gscnb) must be served with binary MIME + CORP.
 /scenes/*
   Content-Type: application/octet-stream
   Cross-Origin-Resource-Policy: same-origin
@@ -48,10 +48,10 @@
   Content-Type: application/octet-stream
   Cross-Origin-Resource-Policy: same-origin
 
-/manifest.webmanifest
-  Content-Type: application/manifest+json; charset=utf-8
+/*.gscnb
+  Content-Type: application/octet-stream
   Cross-Origin-Resource-Policy: same-origin
 
-/:subpath/manifest.webmanifest
-  Content-Type: application/manifest+json; charset=utf-8
-  Cross-Origin-Resource-Policy: same-origin
+/assets/*.wasm
+  Content-Type: application/wasm
+  Cache-Control: public, max-age=31536000, immutable

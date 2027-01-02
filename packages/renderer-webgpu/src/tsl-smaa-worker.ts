@@ -37,14 +37,26 @@ import {
   vec4,
 } from 'three/tsl';
 
-export const SMAA_SEARCH_TEX_WIDTH = 64 as const;
-export const SMAA_SEARCH_TEX_HEIGHT = 32 as const;
-export const SMAA_AREA_TEX_WIDTH = 160 as const;
-export const SMAA_AREA_TEX_HEIGHT = 560 as const;
+import {
+  SMAA_AREA_TEX_HEIGHT,
+  SMAA_AREA_TEX_WIDTH,
+  SMAA_SEARCH_TEX_HEIGHT,
+  SMAA_SEARCH_TEX_WIDTH,
+} from './tsl-pass-defaults.js';
+
+export {
+  SMAA_AREA_TEX_HEIGHT,
+  SMAA_AREA_TEX_WIDTH,
+  SMAA_SEARCH_TEX_HEIGHT,
+  SMAA_SEARCH_TEX_WIDTH,
+};
 export const SMAA_MAX_SEARCH_STEPS = 8 as const;
 export const SMAA_THRESHOLD = 0.1 as const;
 export const SMAA_AREATEX_MAX_DISTANCE = 16 as const;
 export const SMAA_AREATEX_MAX_DISTANCE_DIAG = 20 as const;
+
+let cachedSmaaSearchBytes: Uint8Array | null = null;
+let cachedSmaaAreaBytes: Uint8Array | null = null;
 
 const _quadMesh = /*@__PURE__*/ new QuadMesh(null as unknown as NodeMaterial);
 const _size = /*@__PURE__*/ new THREE.Vector2();
@@ -93,11 +105,8 @@ function searchDeltaRight(
   return trV === 1 || brV === 1 ? 1 : 2;
 }
 
-/**
- * Deterministically synthesizes SMAA `SearchTex` (`64×32` `RedFormat` `UnsignedByteType`)
- * purely in TypeScript (`0` DOM, `0` `Image`, `0` base64, `OffscreenCanvas`/Worker safe).
- */
-export function createSmaaSearchTexture(): THREE.DataTexture {
+function getOrCreateSmaaSearchBytes(): Uint8Array {
+  if (cachedSmaaSearchBytes) return cachedSmaaSearchBytes;
   const W = SMAA_SEARCH_TEX_WIDTH;
   const H = SMAA_SEARCH_TEX_HEIGHT;
   const data = new Uint8Array(W * H);
@@ -110,8 +119,25 @@ export function createSmaaSearchTexture(): THREE.DataTexture {
       data[y * W + 32 + x] = searchDeltaRight(leftBits, topBits);
     }
   }
+  cachedSmaaSearchBytes = data;
+  return data;
+}
 
-  const tex = new THREE.DataTexture(data, W, H, THREE.RedFormat, THREE.UnsignedByteType);
+/**
+ * Deterministically synthesizes SMAA `SearchTex` (`64×32` `RedFormat` `UnsignedByteType`)
+ * purely in TypeScript (`0` DOM, `0` `Image`, `0` base64, `OffscreenCanvas`/Worker safe).
+ * Pixel LUT is module-cached; returns a fresh `DataTexture` wrapper so disposal never
+ * destroys the cached buffer.
+ */
+export function createSmaaSearchTexture(): THREE.DataTexture {
+  const data = getOrCreateSmaaSearchBytes();
+  const tex = new THREE.DataTexture(
+    data,
+    SMAA_SEARCH_TEX_WIDTH,
+    SMAA_SEARCH_TEX_HEIGHT,
+    THREE.RedFormat,
+    THREE.UnsignedByteType,
+  );
   tex.name = 'SMAA / SearchTex (Procedural)';
   tex.minFilter = THREE.NearestFilter;
   tex.magFilter = THREE.NearestFilter;
@@ -236,11 +262,8 @@ function computeDiagArea(
   return [rWeight, gWeight];
 }
 
-/**
- * Deterministically synthesizes SMAA `AreaTex` (`160×560` `RGFormat` `UnsignedByteType`)
- * using Jimenez analytical orthogonal & diagonal edge-area equations (`0` DOM, `0` base64).
- */
-export function createSmaaAreaTexture(): THREE.DataTexture {
+function getOrCreateSmaaAreaBytes(): Uint8Array {
+  if (cachedSmaaAreaBytes) return cachedSmaaAreaBytes;
   const W = SMAA_AREA_TEX_WIDTH;
   const H = SMAA_AREA_TEX_HEIGHT;
   const data = new Uint8Array(W * H * 2);
@@ -281,7 +304,25 @@ export function createSmaaAreaTexture(): THREE.DataTexture {
     }
   }
 
-  const tex = new THREE.DataTexture(data, W, H, THREE.RGFormat, THREE.UnsignedByteType);
+  cachedSmaaAreaBytes = data;
+  return data;
+}
+
+/**
+ * Deterministically synthesizes SMAA `AreaTex` (`160×560` `RGFormat` `UnsignedByteType`)
+ * using Jimenez analytical orthogonal & diagonal edge-area equations (`0` DOM, `0` base64).
+ * Pixel LUT is module-cached; returns a fresh `DataTexture` wrapper so disposal never
+ * destroys the cached buffer.
+ */
+export function createSmaaAreaTexture(): THREE.DataTexture {
+  const data = getOrCreateSmaaAreaBytes();
+  const tex = new THREE.DataTexture(
+    data,
+    SMAA_AREA_TEX_WIDTH,
+    SMAA_AREA_TEX_HEIGHT,
+    THREE.RGFormat,
+    THREE.UnsignedByteType,
+  );
   tex.name = 'SMAA / AreaTex (Procedural)';
   tex.minFilter = THREE.LinearFilter;
   tex.magFilter = THREE.LinearFilter;

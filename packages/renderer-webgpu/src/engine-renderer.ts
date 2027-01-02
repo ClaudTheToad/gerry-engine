@@ -1,12 +1,26 @@
 import * as THREE from 'three';
+import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
 import {
+  GPUTimer,
   PMREMGenerator,
   WebGPURenderer,
   type MeshStandardNodeMaterial,
 } from 'three/webgpu';
-import { CSMShadowNode } from 'three/addons/csm/CSMShadowNode.js';
+import type { EngineCsmShadowNode } from './tsl-pcss-shadow.js';
 import {
+  PCSS_DEFAULT_LIGHT_SIZE,
+  PCSS_DEFAULT_MAX_PENUMBRA_TEXELS,
+  SH9_DEFAULT_SSILVB_BALANCE,
+} from './tsl-pass-defaults.js';
+import {
+  POLISH_COMPILE_STAGE_ASYNC_SPEC,
+  POLISH_COMPILE_STAGE_CANVAS_2D,
+  POLISH_COMPILE_STAGE_MESH_LOAD,
+  POLISH_COMPILE_STAGE_RUNTIME_DRAW_MISS,
+  POLISH_COMPILE_STAGE_SURFACE_ADD,
   RENDER_ANIM_MAX_INSTANCES,
+  RENDER_ANIM_RECORD_BYTES,
+  RENDER_ANIM_RECORD_FLOATS,
   RENDER_INSTANCE_FLOATS,
   RENDER_INSTANCE_RECORD_BYTES,
   RENDER_MAX_BUCKETS,
@@ -35,6 +49,7 @@ import { NavDebugOverlay, type NavDebugLayerOptions } from './nav-debug.js';
 import {
   LOOK_DEV_PRESETS,
   resolveLookDev,
+  type LookAaMode,
   type LookDevConfig,
   type LookDevPatch,
   type LookSkyConfig,
@@ -68,13 +83,17 @@ import {
 } from './static-architecture.js';
 import {
   StaticWorldChunkBuilder,
+  type CookedMeshBoundsDescriptor,
+  type CookedMeshLodDescriptor,
   type StaticWorldChunkHandle,
   type StaticWorldChunkOptions,
 } from './static-world.js';
 import type { GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { ZeroGcTelemetryHud } from './telemetry-hud.js';
 import {
+  CohortEntityHistorySystem,
   CohortIndirectCuller,
+  HIZ_DEFAULT_MIN_INSTANCES,
   createCohortShell,
   createDualTierAnimStorageResources,
   createDualTierStorageResources,
@@ -85,16 +104,27 @@ import {
   type DualTierStorageResources,
 } from './tsl-cohort-material.js';
 import {
+  createLodFadeFrameSeedUniform,
+  updateLodFadeFrameSeedUniform,
+} from './tsl-lod-fade.js';
+import {
   validateIndexedVatGeometry,
   type VatMaterialBinding,
 } from './tsl-vat.js';
+import type { RenderEntityMetaSource } from './wasm-arena-sync.js';
 import type {
+  BootWarmupOptions,
+  BootWarmupReport,
   BucketDrawCommand,
   CohortLodSelectionConfig,
+  CohortLodSpecSnapshot,
+  EngineFrameStats,
   EngineRenderDiagnostics,
   EngineRendererOptions,
+  IndirectCullStats,
   HudTelemetrySnapshot,
   PbrMaterialSpec,
+  PolishGovernorControls,
   ProjectWorldAabbResult,
   QualityPreset,
   RenderBackendKind,
@@ -149,6 +179,31 @@ const GPU_ERROR_RING_CAPACITY = 32 as const;
 const DEFAULT_PROCEDURAL_BG_COLOR = 0x0b101b as const;
 const MAX_CACHED_LUT_TEXTURES = 16 as const;
 
+type PcssShadowModule = typeof import('./tsl-pcss-shadow.js');
+let cachedPcssShadowModule: PcssShadowModule | null = null;
+let pendingPcssShadowLoad: Promise<PcssShadowModule> | null = null;
+
+function loadPcssShadowModuleAsync(): Promise<PcssShadowModule> {
+  if (cachedPcssShadowModule) return Promise.resolve(cachedPcssShadowModule);
+  pendingPcssShadowLoad ??= import('./tsl-pcss-shadow.js').then(
+    (mod) => {
+      cachedPcssShadowModule = mod;
+      return mod;
+    },
+    (err) => {
+      pendingPcssShadowLoad = null;
+      throw err;
+    },
+  );
+  return pendingPcssShadowLoad;
+}
+
+function isEngineCsmShadowNode(
+  node: EngineCsmShadowNode | CSMShadowNode,
+): node is EngineCsmShadowNode {
+  return 'setPcssEnabled' in node && typeof node.setPcssEnabled === 'function';
+}
+
 const LOOK_TONE_MAPPING_MAP: Readonly<Record<LookToneMapping, THREE.ToneMapping>> = {
   agx: THREE.AgXToneMapping,
   aces: THREE.ACESFilmicToneMapping,
@@ -187,7 +242,7 @@ function hasSkyConfigChanged(a: LookSkyConfig, b: LookSkyConfig): boolean {
 export class EngineRenderer {
   public readonly scene = new THREE.Scene();
   public readonly camera: THREE.PerspectiveCamera;
-  public readonly renderer: WebGPURenderer;
+  public renderer: WebGPURenderer;
   public readonly catalog: ProceduralPbrAssetCatalog;
   public readonly staticArchitecture = new StaticArchitectureBuilder();
   public readonly staticWorld: StaticWorldChunkBuilder;
@@ -207,14 +262,38 @@ export class EngineRenderer {
   private width: number;
   private height: number;
   private pixelRatio: number;
+  private basePixelRatio: number;
+  private governorRenderScale = 1.0;
+  private governorLodBias = 1.0;
+  private polishBucketLodTiers: Uint8Array | null = null;
+  private gpuTimer: GPUTimer | null = null;
+  private gpuTimerSupported = false;
+  private lastGpuPassUs = 0;
+  private isSoftwareRenderer = false;
+  private bootCurtainDropped = false;
+  private runtimeCompileStageListener: ((stage: number, count: number) => void) | null = null;
+  private runtimeDrawMissCount = 0;
+  private postRebuildMissCount = 0;
 
   private initialized = false;
   private deviceLost = false;
+  private reconstructing = false;
   private desiredGtaoEnabled?: boolean;
   private desiredHudVisible?: boolean;
   private lastDrawCalls = 0;
+  private lastDirectDrawCalls = 0;
+  private lastIndirectDrawCalls = 0;
+  private lastTotalDrawCalls = 0;
   private lastTriangles = 0;
   private hasRenderedFrame = false;
+  private readonly scratchFrameStats: EngineFrameStats = {
+    directDrawCalls: 0,
+    indirectDrawCalls: 0,
+    totalDrawCalls: 0,
+    triangles: 0,
+    gpuPassUs: 0,
+    gpuTimerSupported: false,
+  };
   private shaderErrorCount = 0;
   private readonly gpuErrorRing: Array<string | undefined> = new Array(
     GPU_ERROR_RING_CAPACITY,
@@ -264,6 +343,28 @@ export class EngineRenderer {
   private mobileGodraysOverride: boolean | undefined = undefined;
   private mobileLocalVolumetricOverride: boolean | undefined = undefined;
   private mobileSharpenOverride: number | undefined = undefined;
+  private pcssOverride: boolean | undefined = undefined;
+  private ssrOverride: boolean | undefined = undefined;
+  private giOverride: boolean | undefined = undefined;
+  private godraysOverride: boolean | undefined = undefined;
+  private localVolumetricOverride: boolean | undefined = undefined;
+
+  private entityHistorySystem: CohortEntityHistorySystem | null = null;
+  private readonly uLodFadeFrameSeed = createLodFadeFrameSeedUniform(0.0);
+  private entityMetaSource: RenderEntityMetaSource | null = null;
+  private lastVisibleInstanceCount = 0;
+  private lastFrameIndex = 0;
+  private lastAnimFirstInstance = 0;
+  private lastAnimInstanceCount = 0;
+  private entityHistoryPrevFrame = -1;
+  private lastEnqueuedIndirectInstances = 0;
+  private readonly lastIndirectCullStatsScratch: IndirectCullStats = {
+    activeSlots: 0,
+    totalInputInstances: 0,
+    dispatches: 0,
+    occludedInstances: 0,
+  };
+  private lastIndirectActiveSlots = 0;
 
   private pendingDynamicLights: DynamicLightDesc[] | null = null;
   private pendingProjectedDecals: ProjectedDecalDesc[] | null = null;
@@ -287,7 +388,7 @@ export class EngineRenderer {
 
   private hemiLight: THREE.HemisphereLight | null = null;
   private sunLight: THREE.DirectionalLight | null = null;
-  private csmShadowNode: CSMShadowNode | null = null;
+  private csmShadowNode: EngineCsmShadowNode | CSMShadowNode | null = null;
   private iblRenderTarget: THREE.RenderTarget | null = null;
   private shadowCascades = 2;
   private shadowMapSize = 2048;
@@ -324,8 +425,15 @@ export class EngineRenderer {
       readonly minSolidAngleLod0?: number;
       readonly minSolidAngleLod1?: number;
       readonly boundingRadius: number;
+      readonly simplifyScale: number;
+      readonly lod1Error: number;
+      readonly lod2Error: number;
+      readonly subpixelMinPx: number;
+      readonly maxDistance: number;
     }
   >();
+  private cohortLodSpecsDirty = true;
+  private cachedCohortLodSpecs: CohortLodSpecSnapshot[] = [];
   private readonly registeredVatHashes = new Map<number, number>();
   private readonly cohortShadowPolicy = new Map<
     number,
@@ -334,7 +442,13 @@ export class EngineRenderer {
   private readonly activeShellsPrevFrame: CohortShellHandle[] = [];
   private readonly bucketCursorByKey = new Map<number, number>();
   private readonly deviceLostSyncResult: WasmRenderSyncResult = {
+    abiVersion: 0,
     frameIndex: 0,
+    frameEpoch: 0,
+    simTick: 0,
+    totalEntityCount: 0,
+    frameFlags: 0,
+    entityMetaByteOffset: 0,
     interpAlpha: 0,
     visibleInstanceCount: 0,
     activeBucketCount: 0,
@@ -344,13 +458,79 @@ export class EngineRenderer {
     cameraPosition: [0, 0, 0],
     cameraFar: 1000,
     cameraQuat: [0, 0, 0, 1],
+    stateHashLo: 0,
+    stateHashHi: 0,
+    cameraFovYRad: 0,
+    cameraAspect: 0,
+    cameraNear: 0,
+    subpixelCulledCount: 0,
+    cullDurationUsQ8: 0,
+    physicsAwakeCount: 0,
   };
   private readonly scratchBucket: BucketDrawCommand = {
+    bucketId: 0,
+    lodTier: 0,
+    flags: 0,
     meshId: 0,
     materialId: 0,
     firstInstance: 0,
     instanceCount: 0,
   };
+
+  private createWebGPURenderer(forceWebGL: boolean): WebGPURenderer {
+    const enablePost = this.options.enablePostProcessing ?? true;
+    const antialias = this.options.antialias ?? !enablePost;
+    return new WebGPURenderer({
+      canvas: this.options.canvas as HTMLCanvasElement,
+      forceWebGL,
+      reversedDepthBuffer: this.options.reversedDepthBuffer ?? true,
+      antialias,
+      alpha: false,
+      stencil: false,
+      powerPreference: 'high-performance',
+      outputBufferType: THREE.HalfFloatType,
+    });
+  }
+
+  private attachRendererHooks(target: WebGPURenderer): void {
+    // Hook unified Three.js r188 GPU device-loss & uncaptured error callbacks (WebGPU + WebGL 2)
+    const rendererHooks = target as unknown as {
+      onDeviceLost?: (info: { api?: string; message?: string; reason?: string | null }) => void;
+      onError?: (info: { api?: string; type?: string; message?: string }) => void;
+    };
+    const defaultDeviceLost = rendererHooks.onDeviceLost?.bind(target);
+    rendererHooks.onDeviceLost = (info) => {
+      if (this.disposed || this.reconstructing) {
+        defaultDeviceLost?.(info);
+        return;
+      }
+      this.deviceLost = true;
+      this.arenaSync.resetGpuTargets();
+      defaultDeviceLost?.(info);
+      const api = info?.api ?? this.backendKind;
+      const reason = info?.reason ?? null;
+      this.options.onDeviceLost?.({
+        api,
+        message: info?.message ?? 'Unknown device loss',
+        reason,
+        recoverable: reason !== 'destroyed',
+      });
+    };
+    const defaultError = rendererHooks.onError?.bind(target);
+    rendererHooks.onError = (info) => {
+      this.shaderErrorCount += 1;
+      const api = info?.api ?? this.backendKind;
+      const errType = info?.type ?? 'GPUError';
+      const errMessage = info?.message ?? 'Unknown uncaptured GPU error';
+      this.recordGpuError(`[${api}:${errType}] ${errMessage}`);
+      defaultError?.(info);
+      this.options.onError?.({
+        api,
+        type: errType,
+        message: errMessage,
+      });
+    };
+  }
 
   constructor(options: EngineRendererOptions) {
     this.options = options;
@@ -359,12 +539,10 @@ export class EngineRenderer {
     this.width = Math.max(1, Math.floor(options.width));
     this.height = Math.max(1, Math.floor(options.height));
     this.pixelRatio = options.pixelRatio ?? 1;
+    this.basePixelRatio = this.pixelRatio;
     const dim: 2 | 3 = options.dim === 2 ? 2 : 3;
     this.dim = dim;
     this.navDebug = new NavDebugOverlay(dim === 2 ? -0.08 : 0.08, dim);
-
-    const enablePost = options.enablePostProcessing ?? true;
-    const antialias = options.antialias ?? !enablePost;
 
     this.camera = new THREE.PerspectiveCamera(
       75,
@@ -395,22 +573,14 @@ export class EngineRenderer {
       this.baseUpdateProjectionMatrix();
     };
 
-    this.renderer = new WebGPURenderer({
-      canvas: options.canvas as HTMLCanvasElement,
-      forceWebGL: options.forceWebGL ?? false,
-      reversedDepthBuffer: options.reversedDepthBuffer ?? true,
-      antialias,
-      alpha: false,
-      stencil: false,
-      powerPreference: 'high-performance',
-      outputBufferType: THREE.HalfFloatType,
-    });
+    this.renderer = this.createWebGPURenderer(options.forceWebGL ?? false);
 
     this.catalog = new ProceduralPbrAssetCatalog(128);
     this.staticWorld = new StaticWorldChunkBuilder(this.quality);
     this.streamer = new AssetStreamer({
       maxTextureVramBytes: options.maxTextureVramBytes,
       maxConcurrentLoads: options.ktx2WorkerLimit,
+      mobile: this.quality === 'mobile-balanced',
       baseUrl: options.baseUrl,
       basisTranscoderPath: options.transcoderPath,
     });
@@ -422,39 +592,7 @@ export class EngineRenderer {
       this.catalog.rebindEvictedTexture(evicted.texture, fallback);
     });
 
-    // Hook unified Three.js r188 GPU device-loss & uncaptured error callbacks (WebGPU + WebGL 2)
-    const rendererHooks = this.renderer as unknown as {
-      onDeviceLost?: (info: { api?: string; message?: string; reason?: string | null }) => void;
-      onError?: (info: { api?: string; type?: string; message?: string }) => void;
-    };
-    const defaultDeviceLost = rendererHooks.onDeviceLost?.bind(this.renderer);
-    rendererHooks.onDeviceLost = (info) => {
-      this.deviceLost = true;
-      this.arenaSync.resetGpuTargets();
-      defaultDeviceLost?.(info);
-      const api = info?.api ?? this.backendKind;
-      const reason = info?.reason ?? null;
-      this.options.onDeviceLost?.({
-        api,
-        message: info?.message ?? 'Unknown device loss',
-        reason,
-        recoverable: reason !== 'destroyed',
-      });
-    };
-    const defaultError = rendererHooks.onError?.bind(this.renderer);
-    rendererHooks.onError = (info) => {
-      this.shaderErrorCount += 1;
-      const api = info?.api ?? this.backendKind;
-      const errType = info?.type ?? 'GPUError';
-      const errMessage = info?.message ?? 'Unknown uncaptured GPU error';
-      this.recordGpuError(`[${api}:${errType}] ${errMessage}`);
-      defaultError?.(info);
-      this.options.onError?.({
-        api,
-        type: errType,
-        message: errMessage,
-      });
-    };
+    this.attachRendererHooks(this.renderer);
 
     const canvasEvents = options.canvas as unknown as {
       addEventListener?: (type: string, listener: () => void) => void;
@@ -511,6 +649,43 @@ export class EngineRenderer {
 
   public get indirectCuller(): CohortIndirectCuller | null {
     return this.indirectCullerInstance;
+  }
+
+  public get entityHistory(): CohortEntityHistorySystem | null {
+    return this.entityHistorySystem;
+  }
+
+  public get lodFadeFrameSeedUniform() {
+    return this.uLodFadeFrameSeed;
+  }
+
+  public setEntityMetaSource(source: RenderEntityMetaSource | null): void {
+    this.entityMetaSource = source;
+  }
+
+  public getIndirectCullStats(): IndirectCullStats | null {
+    if (!this.indirectCullerInstance) return null;
+    const out = this.lastIndirectCullStatsScratch as {
+      activeSlots: number;
+      totalInputInstances: number;
+      dispatches: number;
+      occludedInstances: number;
+    };
+    out.activeSlots = this.lastIndirectActiveSlots;
+    out.totalInputInstances = this.indirectCullerInstance.currentTotalInputInstances;
+    out.dispatches = this.indirectCullerInstance.dispatchCount;
+    out.occludedInstances = this.indirectCullerInstance.occludedInstances;
+    return out;
+  }
+
+  private isCompatMode(): boolean {
+    return Boolean(
+      (
+        this.renderer as unknown as {
+          backend?: { compatibilityMode?: boolean };
+        }
+      ).backend?.compatibilityMode,
+    );
   }
 
   public get postProcessingPipeline(): EnginePostPipeline | null {
@@ -594,16 +769,155 @@ export class EngineRenderer {
   public async init(): Promise<RenderBackendKind> {
     if (this.initialized) return this.backendKind;
 
-    await this.renderer.init();
+    if (
+      !this.options.forceWebGL &&
+      typeof navigator !== 'undefined' &&
+      'gpu' in navigator &&
+      navigator.gpu &&
+      typeof navigator.gpu.requestAdapter === 'function'
+    ) {
+      try {
+        const adapter = await navigator.gpu.requestAdapter({
+          powerPreference: 'high-performance',
+        });
+        if (adapter) {
+          const backendAny = (
+            this.renderer as unknown as {
+              backend?: {
+                isWebGPUBackend?: boolean;
+                parameters?: {
+                  requiredLimits?: Record<string, number>;
+                  requiredFeatures?: string[];
+                };
+              };
+            }
+          ).backend;
+          const adapterAny = adapter as unknown as {
+            isFallbackAdapter?: boolean;
+            info?: { description?: string; vendor?: string; device?: string };
+            features?: { has?: (name: string) => boolean };
+            limits?: GPUAdapter['limits'];
+          };
+          const adapterInfoStr = `${adapterAny.info?.description ?? ''} ${adapterAny.info?.device ?? ''} ${adapterAny.info?.vendor ?? ''}`;
+          if (
+            adapterAny.isFallbackAdapter === true ||
+            /swiftshader|llvmpipe|software|basic render/i.test(adapterInfoStr)
+          ) {
+            this.isSoftwareRenderer = true;
+          }
+          if (
+            backendAny &&
+            backendAny.isWebGPUBackend === true &&
+            adapterAny.features?.has?.('timestamp-query')
+          ) {
+            backendAny.parameters ??= {};
+            backendAny.parameters.requiredFeatures ??= [];
+            if (!backendAny.parameters.requiredFeatures.includes('timestamp-query')) {
+              backendAny.parameters.requiredFeatures.push('timestamp-query');
+            }
+          }
+          const limits = adapter.limits;
+          if (limits && backendAny && backendAny.isWebGPUBackend === true) {
+            backendAny.parameters ??= {};
+            backendAny.parameters.requiredLimits ??= {};
+            if (limits.maxSampledTexturesPerShaderStage > 16) {
+              backendAny.parameters.requiredLimits.maxSampledTexturesPerShaderStage =
+                Math.min(32, limits.maxSampledTexturesPerShaderStage);
+            }
+            if (limits.maxStorageTexturesPerShaderStage > 4) {
+              backendAny.parameters.requiredLimits.maxStorageTexturesPerShaderStage =
+                Math.min(8, limits.maxStorageTexturesPerShaderStage);
+            }
+          }
+        }
+      } catch {
+        // Ignore adapter probe failures and fall back to default WebGPU/WebGL limits
+      }
+    }
+
+    try {
+      await this.renderer.init();
+    } catch (initErr) {
+      if (this.options.forceWebGL || this.disposed) {
+        throw initErr;
+      }
+      const errMsg = initErr instanceof Error ? initErr.message : String(initErr);
+      this.recordGpuError(
+        `[webgpu:InitFallback] WebGPU init rejected (${errMsg}); falling back to WebGL2`,
+      );
+      try {
+        await (
+          this.renderer as unknown as { dispose?: () => Promise<void> | void }
+        ).dispose?.();
+      } catch {
+        // Ignore disposal errors from failed WebGPU initializer
+      }
+      this.renderer = this.createWebGPURenderer(true);
+      this.attachRendererHooks(this.renderer);
+      this.backendKind = 'webgl2';
+      await this.renderer.init();
+    }
 
     const rawBackend = (
       this.renderer as unknown as {
-        backend?: { isWebGPUBackend?: boolean; isWebGLBackend?: boolean };
+        backend?: {
+          isWebGPUBackend?: boolean;
+          isWebGLBackend?: boolean;
+          hasTimestamp?: boolean;
+          beginTimer?: unknown;
+          gl?: WebGL2RenderingContext;
+          adapter?: {
+            isFallbackAdapter?: boolean;
+            info?: { description?: string; vendor?: string; device?: string };
+          };
+        };
       }
     ).backend;
     const isWebGPU = rawBackend?.isWebGPUBackend === true;
     this.backendKind = isWebGPU ? 'webgpu' : 'webgl2';
     this.staticWorld.setWebGPU(isWebGPU);
+
+    if (isWebGPU && rawBackend?.adapter) {
+      const adapterInfo = rawBackend.adapter.info;
+      const adapterDesc = `${adapterInfo?.description ?? ''} ${adapterInfo?.device ?? ''} ${adapterInfo?.vendor ?? ''}`;
+      if (
+        rawBackend.adapter.isFallbackAdapter === true ||
+        /swiftshader|llvmpipe|software|basic render/i.test(adapterDesc)
+      ) {
+        this.isSoftwareRenderer = true;
+      }
+    }
+
+    if (!isWebGPU && rawBackend?.gl) {
+      try {
+        const gl = rawBackend.gl;
+        const dbgExt = gl.getExtension?.('WEBGL_debug_renderer_info');
+        const rendererStr = String(
+          (dbgExt ? gl.getParameter(dbgExt.UNMASKED_RENDERER_WEBGL) : null) ??
+            gl.getParameter(gl.RENDERER) ??
+            '',
+        );
+        if (/swiftshader|llvmpipe|software|basic render/i.test(rendererStr)) {
+          this.isSoftwareRenderer = true;
+        }
+      } catch {
+        // Ignore GL renderer probe failures
+      }
+    }
+
+    this.gpuTimer = null;
+    this.gpuTimerSupported = false;
+    this.lastGpuPassUs = 0;
+    try {
+      const hasTs = rawBackend?.hasTimestamp === true;
+      if (hasTs) {
+        this.gpuTimer = new GPUTimer(this.renderer);
+        this.gpuTimerSupported = true;
+      }
+    } catch {
+      this.gpuTimer = null;
+      this.gpuTimerSupported = false;
+    }
 
     this.renderer.setPixelRatio(this.pixelRatio);
     // CRITICAL: `updateStyle = false` prevents crashing on `OffscreenCanvas` (which has no `.style`)!
@@ -639,7 +953,17 @@ export class EngineRenderer {
     );
     this.indirectCullerInstance =
       isWebGPU && (this.options.enableIndirectCulling ?? true)
-        ? new CohortIndirectCuller(this.storageResources)
+        ? new CohortIndirectCuller(this.storageResources, undefined, undefined, {
+            enableHiZOcclusion: this.options.enableHiZOcclusion ?? 'auto',
+            hiZMinInstances: this.options.hiZMinInstances ?? HIZ_DEFAULT_MIN_INSTANCES,
+          })
+        : null;
+    this.entityHistorySystem =
+      isWebGPU && this.quality !== 'mobile-balanced'
+        ? new CohortEntityHistorySystem(
+            this.storageResources,
+            this.animStorageResources,
+          )
         : null;
 
     this.vfxSystem = new VfxSystem({
@@ -676,6 +1000,8 @@ export class EngineRenderer {
       ? new Sh9ProbeVolumeSet(createFoundryDefaultSh9Probes(), 0)
       : null;
     this.staticArchitecture.attachClusteredLighting(this.clusteredLighting);
+    this.staticArchitecture.attachSh9Probes(this.sh9Probes);
+    this.heroSkinning.setSh9Probes(this.sh9Probes);
     this.staticWorld.attachClusteredLighting(this.clusteredLighting);
     this.staticWorld.setSh9Probes(this.sh9Probes);
     if (this.sh9Probes) {
@@ -685,6 +1011,34 @@ export class EngineRenderer {
     this.scene.add(this.collisionDebug.object3d);
     this.scene.add(this.navDebug.object3d);
     this.scene.add(this.debugDraw.object3d);
+
+    const effPreload = this.resolveEffectivePostOptions(
+      this.lookAppliedExplicitly ? this.lookConfig : null,
+    );
+    const enablePost = this.options.enablePostProcessing ?? true;
+    const needPcssLoad =
+      this.dim === 3 &&
+      isWebGPU &&
+      this.quality !== 'mobile-balanced' &&
+      (this.options.csmCascades === undefined || this.options.csmCascades > 1);
+    const preloadPost =
+      enablePost && this.dim === 3
+        ? EnginePostPipeline.preloadPassesAsync({
+            smaa: isWebGPU || effPreload.aaMode === 'smaa',
+            godrays:
+              isWebGPU ||
+              effPreload.godraysEnabled ||
+              effPreload.localVolumetricEnabled,
+            ssr: isWebGPU,
+            ssilvb: isWebGPU,
+          })
+        : null;
+    if (needPcssLoad || preloadPost) {
+      await Promise.all([
+        needPcssLoad ? loadPcssShadowModuleAsync() : Promise.resolve(),
+        preloadPost ?? Promise.resolve(),
+      ]);
+    }
 
     this.setupLightingAndCsm();
     this.setupProceduralIbl();
@@ -704,7 +1058,6 @@ export class EngineRenderer {
       }
     }
 
-    const enablePost = this.options.enablePostProcessing ?? true;
     if (enablePost) {
       this.postPipeline = this.createPostPipelineFromLook(
         this.lookAppliedExplicitly ? this.lookConfig : null,
@@ -729,6 +1082,11 @@ export class EngineRenderer {
       }
     }
 
+    this.entityHistorySystem?.setEnabled(Boolean(this.postPipeline?.isTaaEnabled));
+    this.governorRenderScale =
+      this.postPipeline?.getAaMode() === 'taau' ? this.postPipeline.taaRenderScale : 1.0;
+    this.syncSh9SsilvbBalance(this.lookAppliedExplicitly ? this.lookConfig : null);
+
     this.vfxSystem.setSoftDepthNode(this.postPipeline?.getOpaqueDepthTextureNode() ?? null);
 
     this.streamer.bindRenderer(this.renderer);
@@ -740,7 +1098,9 @@ export class EngineRenderer {
       );
     }
 
-    await this.warmupScenePipelinesAsync();
+    if (!this.options.skipInitialWarmup) {
+      await this.warmupScenePipelinesAsync();
+    }
 
     this.updateResidentEngineVramTelemetry();
     this.initialized = true;
@@ -748,13 +1108,243 @@ export class EngineRenderer {
   }
 
   /**
-   * Pre-compiles scene shader pipelines during cold boot (`WebGL 2` by default, or when
-   * `force === true`) to eliminate Frame-0 shader compilation stutter while safely handling
-   * mock renderers lacking `compileAsync()`.
+   * Performs a clean GPU resource teardown + `WebGPURenderer` reconstruction after `device.lost`
+   * or an explicit backend downgrade while preserving registered cohorts, LOD chains, and look-dev state.
+   */
+  public async reconstructRenderer(opts?: { readonly forceWebGL?: boolean }): Promise<RenderBackendKind> {
+    if (this.disposed) {
+      throw new Error('Cannot reconstruct a disposed EngineRenderer');
+    }
+    this.reconstructing = true;
+    this.pendingLutGeneration += 1;
+    this.activeLutUrl = undefined;
+    try {
+      for (const pool of this.cohortShells.values()) {
+        for (const shell of pool) {
+          this.scene.remove(shell.mesh);
+          shell.instancedGeometry.dispose();
+          shell.material.dispose();
+        }
+      }
+      this.cohortShells.clear();
+      for (const pool of this.cohortLodShells.values()) {
+        for (const shell of pool) {
+          this.scene.remove(shell.mesh);
+          shell.instancedGeometry.dispose();
+          shell.material.dispose();
+        }
+      }
+      this.cohortLodShells.clear();
+      for (const pool of this.cohortIndirectShells.values()) {
+        for (const shell of pool) {
+          this.scene.remove(shell.mesh);
+          shell.instancedGeometry.dispose();
+          shell.material.dispose();
+        }
+      }
+      this.cohortIndirectShells.clear();
+      this.activeShellsPrevFrame.length = 0;
+      this.bucketCursorByKey.clear();
+
+      this.indirectCullerInstance?.dispose();
+      this.indirectCullerInstance = null;
+      this.entityHistorySystem?.dispose();
+      this.entityHistorySystem = null;
+      this.gpuTimer = null;
+      this.gpuTimerSupported = false;
+      this.lastGpuPassUs = 0;
+
+      this.postPipeline?.dispose();
+      this.postPipeline = null;
+
+      for (const entry of this.lutCache.values()) {
+        entry.texture.dispose();
+      }
+      this.lutCache.clear();
+
+      this.visualProofController?.dispose();
+      this.visualProofController = null;
+      this.visualProofMode = false;
+
+      this.hud?.dispose();
+      this.hud = null;
+
+      this.vfxSystem?.dispose();
+      this.vfxSystem = null;
+      this.lastTrackedVfxVramBytes = 0;
+
+      this.staticArchitecture.attachSh9Probes(null);
+      this.staticArchitecture.dispose();
+      this.staticWorld.dispose();
+      this.staticWorld.setSh9Probes(null);
+      this.heroSkinning.setSh9Probes(null);
+      this.sh9Probes?.dispose();
+      this.sh9Probes = null;
+      this.clusteredLighting?.dispose();
+      this.clusteredLighting = null;
+      this.storageResources?.dispose();
+      this.storageResources = null;
+      this.animStorageResources?.dispose();
+      this.animStorageResources = null;
+
+      this.skyController?.dispose();
+      this.skyController = null;
+      this.atmosphereFog?.dispose();
+      this.atmosphereFog = null;
+      this.scene.fogNode = null;
+
+      this.iblRenderTarget?.dispose();
+      this.iblRenderTarget = null;
+      this.scene.environment = null;
+
+      if (this.csmShadowNode) {
+        const csmInternal = this.csmShadowNode as unknown as {
+          _shadowNodes?: Array<{ dispose?: () => void }>;
+          lights?: Array<{ shadow?: { map?: { dispose?: () => void } | null } }>;
+        };
+        if (Array.isArray(csmInternal._shadowNodes)) {
+          for (const sn of csmInternal._shadowNodes) {
+            sn?.dispose?.();
+          }
+        }
+        if (Array.isArray(csmInternal.lights)) {
+          for (const l of csmInternal.lights) {
+            l?.shadow?.map?.dispose?.();
+          }
+        }
+        this.csmShadowNode.dispose();
+        this.csmShadowNode = null;
+        if (this.sunLight) {
+          (this.sunLight.shadow as unknown as { shadowNode?: unknown }).shadowNode = null;
+        }
+      }
+
+      if (this.sunLight) {
+        const shadowNode = (
+          this.sunLight.shadow as unknown as { shadowNode?: { dispose?: () => void } | null }
+        ).shadowNode;
+        shadowNode?.dispose?.();
+        this.sunLight.shadow.map?.dispose();
+        this.scene.remove(this.sunLight);
+        this.scene.remove(this.sunLight.target);
+        this.sunLight = null;
+      }
+
+      if (this.hemiLight) {
+        this.scene.remove(this.hemiLight);
+        this.hemiLight = null;
+      }
+
+      this.arenaSync.resetGpuTargets();
+      this.hasRenderedFrame = false;
+      this.initialized = false;
+      this.deviceLost = false;
+
+      try {
+        await this.renderer.dispose();
+      } catch {
+        // Ignore backend disposal errors after device/context loss
+      }
+
+      const nextForceWebGL = opts?.forceWebGL ?? this.options.forceWebGL ?? false;
+      this.backendKind = nextForceWebGL ? 'webgl2' : 'webgpu';
+      this.renderer = this.createWebGPURenderer(nextForceWebGL);
+      this.attachRendererHooks(this.renderer);
+    } finally {
+      this.reconstructing = false;
+    }
+    return await this.init();
+  }
+
+  public getPostRebuildMissCount(): number {
+    return this.postRebuildMissCount;
+  }
+
+  /** Marks that the boot loading curtain has dropped so subsequent lazy shell allocations report Stage 3 misses. */
+  public markBootCurtainDropped(
+    onRuntimeCompileStage?: ((stage: number, count: number) => void) | null,
+  ): void {
+    this.bootCurtainDropped = true;
+    if (onRuntimeCompileStage !== undefined) {
+      this.runtimeCompileStageListener = onRuntimeCompileStage;
+    }
+  }
+
+  public getRuntimeDrawMissCount(): number {
+    return this.runtimeDrawMissCount;
+  }
+
+  /**
+   * Ensures WebGPU instance (`2.00 MiB`) and VAT anim (`640 KiB`) `StorageBufferAttribute`
+   * backings reach full ABI byte capacity before any `compileAsync`, `compileComputeAsync`,
+   * shell pre-instantiation, or render call can lock a smaller placeholder `GPUBuffer`.
+   */
+  private ensureWebGpuArenaSsbosReady(
+    wasmMemory?: WebAssembly.Memory,
+    renderHeaderByteOffset?: number,
+    animHeaderByteOffset?: number,
+  ): void {
+    const requiredInstanceBytes = RENDER_MAX_INSTANCES * RENDER_INSTANCE_RECORD_BYTES;
+    if (
+      this.storageResources?.isWebGPU &&
+      this.storageResources.ssboAttr &&
+      this.storageResources.ssboAttr.array.byteLength < requiredInstanceBytes
+    ) {
+      if (wasmMemory && renderHeaderByteOffset !== undefined) {
+        this.arenaSync.sync(wasmMemory, renderHeaderByteOffset, {
+          isWebGPU: true,
+          renderer: this.renderer,
+          ssboAttr: this.storageResources.ssboAttr,
+          webglDataTex: null,
+          taaActive: Boolean(this.postPipeline?.isTaaEnabled),
+          metaSsboAttr: this.entityHistorySystem?.entityMetaAttr ?? null,
+          metaSource: this.entityMetaSource,
+        });
+      } else {
+        const fullBacking = new Float32Array(RENDER_MAX_INSTANCES * RENDER_INSTANCE_FLOATS);
+        this.storageResources.ssboAttr.array = fullBacking;
+        (this.storageResources.ssboAttr as { count: number }).count =
+          fullBacking.length / this.storageResources.ssboAttr.itemSize;
+      }
+    }
+
+    const requiredAnimBytes = RENDER_ANIM_MAX_INSTANCES * RENDER_ANIM_RECORD_BYTES;
+    if (
+      this.animStorageResources?.isWebGPU &&
+      this.animStorageResources.ssboAttr &&
+      this.animStorageResources.ssboAttr.array.byteLength < requiredAnimBytes
+    ) {
+      if (
+        wasmMemory &&
+        animHeaderByteOffset !== undefined &&
+        animHeaderByteOffset !== 0
+      ) {
+        this.arenaSync.syncAnim(wasmMemory, animHeaderByteOffset, {
+          isWebGPU: true,
+          renderer: this.renderer,
+          animSsboAttr: this.animStorageResources.ssboAttr,
+          animWebglDataTex: null,
+        });
+      } else {
+        const fullAnimBacking = new Float32Array(
+          RENDER_ANIM_MAX_INSTANCES * RENDER_ANIM_RECORD_FLOATS,
+        );
+        this.animStorageResources.ssboAttr.array = fullAnimBacking;
+        (this.animStorageResources.ssboAttr as { count: number }).count =
+          fullAnimBacking.length / this.animStorageResources.ssboAttr.itemSize;
+      }
+    }
+  }
+
+  /**
+   * Pre-compiles scene shader pipelines during cold boot across both WebGPU and WebGL 2
+   * to eliminate Frame-0 shader compilation stutter while safely handling mock renderers
+   * lacking `compileAsync()`.
    */
   public async warmupScenePipelinesAsync(force = false): Promise<void> {
+    void force;
     if (this.deviceLost) return;
-    if (this.backendKind === 'webgpu' && !force) return;
+    this.ensureWebGpuArenaSsbosReady();
 
     const rAny = this.renderer as unknown as {
       _initialized?: boolean;
@@ -770,6 +1360,330 @@ export class EngineRenderer {
     }
 
     await rAny.compileAsync.call(this.renderer, this.scene, this.camera);
+  }
+
+  /**
+   * Executes full boot warmup behind the loading curtain:
+   * - Pre-instantiates declared cohort shells (`0..=2`, direct & indirect)
+   * - Conditionally prewarms `VfxSystem` ONLY when `opts.vfxPrewarm === true` (`0 B` otherwise)
+   * - Invokes `compileAsync` + `EnginePostPipeline` passes (WebGPU) or `compileAsync` + 1 hidden
+   *   render pass (WebGL 2), bounded by `budgetMs` (`8000` default / `2500` software fallback)
+   * - Emits monotonic `onProgress(0..1)` and 5-stage `onCompileStage(stage, count)` telemetry.
+   */
+  public async warmupBootPipelinesAsync(opts?: BootWarmupOptions): Promise<BootWarmupReport> {
+    const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const defaultBudgetMs = this.isSoftwareRenderer ? 2500 : 8000;
+    const budgetMs =
+      opts?.budgetMs !== undefined && Number.isFinite(opts.budgetMs) && opts.budgetMs > 0
+        ? opts.budgetMs
+        : defaultBudgetMs;
+    const stageCounts: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+    let lastProgress = 0;
+
+    const emitStage = (stage: number, count: number): void => {
+      if (count <= 0 || stage < 0 || stage > 4) return;
+      stageCounts[stage] = (stageCounts[stage] ?? 0) + count;
+      opts?.onCompileStage?.(stage, count);
+    };
+    const reportProgress = (p: number): void => {
+      const clamped = Math.max(lastProgress, Math.min(1, Number.isFinite(p) ? p : 0));
+      lastProgress = clamped;
+      opts?.onProgress?.(clamped);
+    };
+
+    reportProgress(0);
+
+    if (!this.initialized || this.disposed || this.deviceLost) {
+      const endMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      return {
+        backend: this.backendKind,
+        timedOut: false,
+        elapsedMs: Math.max(0, endMs - startMs),
+        budgetMs,
+        preinstantiatedShellCount: 0,
+        compiledPostPassCount: 0,
+        vfxPrewarmed: false,
+        webglWarmupRendered: false,
+        stageCounts,
+      };
+    }
+
+    if (this.hud) {
+      this.hud.syncEnabledUniform();
+      emitStage(POLISH_COMPILE_STAGE_CANVAS_2D, 1);
+    }
+
+    const meshLoadCount = this.cohortLodRegistry.size + this.staticWorld.chunkCount;
+    if (meshLoadCount > 0) {
+      emitStage(POLISH_COMPILE_STAGE_MESH_LOAD, meshLoadCount);
+    }
+
+    const touchedShellStates: Array<{
+      readonly shell: CohortShellHandle;
+      readonly prevVisible: boolean;
+      readonly prevInstanceCount: number;
+    }> = [];
+    let preinstantiatedShellCount = 0;
+
+    this.ensureWebGpuArenaSsbosReady(
+      opts?.wasmMemory,
+      opts?.renderHeaderByteOffset,
+      opts?.animHeaderByteOffset,
+    );
+
+    const cohorts = opts?.declaredCohorts;
+    if (cohorts && cohorts.length > 0 && this.storageResources) {
+
+      const canIndirect =
+        this.backendKind === 'webgpu' &&
+        this.options.enableIndirectCulling !== false &&
+        Boolean(this.indirectCullerInstance?.isSupported);
+      const seenKeys = new Set<number>();
+
+      for (let c = 0; c < cohorts.length; c++) {
+        const spec = cohorts[c]!;
+        const tiers =
+          spec.lodTiers && spec.lodTiers.length > 0 ? spec.lodTiers : [0, 1, 2];
+        const useIndirect = (spec.includeIndirect ?? true) && canIndirect;
+
+        for (let t = 0; t < tiers.length; t++) {
+          const lodTier = Math.max(0, Math.min(2, Math.floor(tiers[t]!)));
+          const directKey =
+            ((((packCohortKey(spec.meshId, spec.materialId) >>> 0) * 4 + lodTier) * 2) >>> 0);
+          if (!seenKeys.has(directKey)) {
+            seenKeys.add(directKey);
+            const existed = this.hasCohortShell(spec.meshId, spec.materialId, 0, lodTier, false);
+            const shell = this.getOrCreateCohortShell(
+              spec.meshId,
+              spec.materialId,
+              0,
+              lodTier,
+              false,
+            );
+            if (!existed) preinstantiatedShellCount += 1;
+            touchedShellStates.push({
+              shell,
+              prevVisible: shell.mesh.visible,
+              prevInstanceCount: shell.instancedGeometry.instanceCount,
+            });
+            shell.mesh.visible = true;
+          }
+
+          if (useIndirect) {
+            const indKey =
+              ((((packCohortKey(spec.meshId, spec.materialId) >>> 0) * 4 + lodTier) * 2 + 1) >>>
+                0);
+            if (!seenKeys.has(indKey)) {
+              seenKeys.add(indKey);
+              const existed = this.hasCohortShell(spec.meshId, spec.materialId, 0, lodTier, true);
+              const indShell = this.getOrCreateCohortShell(
+                spec.meshId,
+                spec.materialId,
+                0,
+                lodTier,
+                true,
+              );
+              if (!existed) preinstantiatedShellCount += 1;
+              touchedShellStates.push({
+                shell: indShell,
+                prevVisible: indShell.mesh.visible,
+                prevInstanceCount: indShell.instancedGeometry.instanceCount,
+              });
+              indShell.mesh.visible = true;
+            }
+          }
+        }
+      }
+
+      if (preinstantiatedShellCount > 0) {
+        emitStage(POLISH_COMPILE_STAGE_SURFACE_ADD, preinstantiatedShellCount);
+      }
+    }
+
+    let vfxPrewarmed = false;
+    let prevSoftDepthRequested = false;
+    let toggledSoftDepth = false;
+    if (opts?.vfxPrewarm === true && this.vfxSystem) {
+      vfxPrewarmed = this.vfxSystem.prewarm(this.renderer);
+      if (this.postPipeline) {
+        prevSoftDepthRequested = this.postPipeline.isSoftParticlesDepthRequested;
+        if (!prevSoftDepthRequested) {
+          toggledSoftDepth = this.postPipeline.setSoftParticlesDepthRequested(true);
+          this.vfxSystem.setSoftDepthNode(this.postPipeline.getOpaqueDepthTextureNode());
+        }
+      }
+      this.updateResidentEngineVramTelemetry();
+    }
+
+    reportProgress(0.25);
+
+    let timedOut = false;
+    let compiledPostPassCount = 0;
+    let webglWarmupRendered = false;
+
+    const rAny = this.renderer as unknown as {
+      _initialized?: boolean;
+      backend?: { gl?: unknown; device?: unknown };
+      compileAsync?: (
+        scene: THREE.Object3D,
+        camera: THREE.Camera,
+        targetScene?: THREE.Scene | null,
+        onProgress?: ((event: ProgressEvent | number) => void) | null,
+      ) => Promise<void>;
+      compileComputeAsync?: (computeNodes: unknown[]) => Promise<void>;
+      render?: (scene: THREE.Object3D, camera: THREE.Camera) => void;
+    };
+
+    const hasActiveBackend = Boolean(rAny.backend?.gl || rAny.backend?.device);
+    const hasCompileAsync = typeof rAny.compileAsync === 'function';
+    const isCustomOrSpiedCompile =
+      hasCompileAsync && rAny.compileAsync !== WebGPURenderer.prototype.compileAsync;
+    const canRunCompileAsync =
+      hasCompileAsync && (Boolean(rAny._initialized) || hasActiveBackend || isCustomOrSpiedCompile);
+
+    const runBounded = async (work: () => Promise<void>): Promise<void> => {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const remaining = budgetMs - (now - startMs);
+      if (remaining <= 0) {
+        timedOut = true;
+        return;
+      }
+      let timerId: ReturnType<typeof setTimeout> | null = null;
+      const timeoutPromise = new Promise<'timeout'>((resolve) => {
+        timerId = setTimeout(() => resolve('timeout'), Math.max(1, remaining));
+      });
+      try {
+        const raceResult = await Promise.race([
+          work().then(() => 'done' as const),
+          timeoutPromise,
+        ]);
+        if (raceResult === 'timeout') {
+          timedOut = true;
+        }
+      } finally {
+        if (timerId !== null) {
+          clearTimeout(timerId);
+        }
+      }
+    };
+
+    try {
+      await runBounded(async () => {
+        let asyncCompiledItems = 0;
+
+        if (canRunCompileAsync) {
+          const onCompileProgress = (ev: ProgressEvent | number): void => {
+            if (typeof ev === 'number') {
+              reportProgress(0.25 + 0.65 * Math.max(0, Math.min(1, ev)));
+            } else if (ev && ev.total > 0) {
+              reportProgress(0.25 + 0.65 * Math.max(0, Math.min(1, ev.loaded / ev.total)));
+            }
+          };
+          await rAny.compileAsync!.call(
+            this.renderer,
+            this.scene,
+            this.camera,
+            null,
+            onCompileProgress,
+          );
+          asyncCompiledItems += 1;
+        }
+
+        if (this.backendKind === 'webgpu') {
+          const postPasses = this.postPipeline?.getActiveWarmupPasses() ?? [];
+          if (postPasses.length > 0) {
+            await Promise.all(
+              postPasses.map((p) => p.compileAsync(this.renderer)),
+            );
+            compiledPostPassCount = postPasses.length;
+            asyncCompiledItems += postPasses.length;
+          }
+
+          if (
+            rAny.backend?.device &&
+            typeof rAny.compileComputeAsync === 'function'
+          ) {
+            const computeNodes: unknown[] = [];
+            if (this.clusteredLighting?.webGpuComputeNode) {
+              computeNodes.push(this.clusteredLighting.webGpuComputeNode);
+            }
+            if (this.indirectCullerInstance?.isSupported) {
+              computeNodes.push(
+                this.indirectCullerInstance.resetComputeNode,
+                this.indirectCullerInstance.cullComputeNode,
+              );
+            }
+            if (this.entityHistorySystem?.scatterComputeNode) {
+              computeNodes.push(this.entityHistorySystem.scatterComputeNode);
+            }
+            const gpuVfx = this.vfxSystem?.getVfxGpuBackend() as
+              | { getDebugComputeNodes?: () => { spawnComputeNode?: unknown; simComputeNode?: unknown } }
+              | null;
+            const vfxCompute = gpuVfx?.getDebugComputeNodes?.();
+            if (vfxCompute?.spawnComputeNode) computeNodes.push(vfxCompute.spawnComputeNode);
+            if (vfxCompute?.simComputeNode) computeNodes.push(vfxCompute.simComputeNode);
+
+            if (computeNodes.length > 0) {
+              await rAny.compileComputeAsync.call(this.renderer, computeNodes);
+              asyncCompiledItems += computeNodes.length;
+            }
+          }
+        } else {
+          // WebGL2: 1 hidden warmup render pass behind the curtain links programs before curtain drop.
+          const isCustomRender =
+            typeof rAny.render === 'function' &&
+            rAny.render !== WebGPURenderer.prototype.render;
+          if (Boolean(rAny._initialized) || hasActiveBackend || isCustomRender) {
+            for (let i = 0; i < touchedShellStates.length; i++) {
+              const s = touchedShellStates[i]!.shell;
+              if (s.instancedGeometry.instanceCount === 0) {
+                s.instancedGeometry.instanceCount = 1;
+              }
+            }
+            try {
+              if (this.postPipeline) {
+                this.postPipeline.render();
+              } else {
+                rAny.render?.call(this.renderer, this.scene, this.camera);
+              }
+              webglWarmupRendered = true;
+              asyncCompiledItems += 1;
+            } catch {
+              // Ignore headless mock render errors lacking WebGL context
+            }
+          }
+        }
+
+        if (asyncCompiledItems > 0) {
+          emitStage(POLISH_COMPILE_STAGE_ASYNC_SPEC, asyncCompiledItems);
+        }
+      });
+    } finally {
+      for (let i = 0; i < touchedShellStates.length; i++) {
+        const entry = touchedShellStates[i]!;
+        entry.shell.mesh.visible = entry.prevVisible;
+        entry.shell.instancedGeometry.instanceCount = entry.prevInstanceCount;
+      }
+      if (toggledSoftDepth && this.postPipeline) {
+        this.postPipeline.setSoftParticlesDepthRequested(prevSoftDepthRequested);
+        this.vfxSystem?.setSoftDepthNode(this.postPipeline.getOpaqueDepthTextureNode());
+        this.updateResidentEngineVramTelemetry();
+      }
+    }
+
+    reportProgress(1.0);
+    const endMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    return {
+      backend: this.backendKind,
+      timedOut,
+      elapsedMs: Math.max(0, endMs - startMs),
+      budgetMs,
+      preinstantiatedShellCount,
+      compiledPostPassCount,
+      vfxPrewarmed,
+      webglWarmupRendered,
+      stageCounts,
+    };
   }
 
   /**
@@ -805,7 +1719,8 @@ export class EngineRenderer {
     this.lastTrackedVfxVramBytes = vfxBytes;
     const clusteredBytes =
       (this.clusteredLighting?.getVramBytes() ?? 0) +
-      (this.indirectCullerInstance?.getVramBytes() ?? 0);
+      (this.indirectCullerInstance?.getVramBytes() ?? 0) +
+      (this.entityHistorySystem?.getCohortHistoryVramBytes() ?? 0);
 
     // 4. Procedural PBR texture sets + PMREM IBL + VBOs + HUD
     const fixedMapsAndBuffersBytes = Math.ceil(
@@ -851,13 +1766,15 @@ export class EngineRenderer {
     // failure/context loss; cap default WebGL 2 CSM cascades to 2 (<= 15 samplers) while WebGPU keeps 3.
     const cascades =
       this.options.csmCascades ??
-      (this.quality === 'high-60hz'
-        ? this.backendKind === 'webgl2'
-          ? 2
-          : 3
-        : this.quality === 'competitive-120hz'
-          ? 2
-          : 1);
+      (this.dim === 2
+        ? 1
+        : this.quality === 'high-60hz'
+          ? this.backendKind === 'webgl2'
+            ? 2
+            : 3
+          : this.quality === 'competitive-120hz'
+            ? 2
+            : 1);
     this.shadowCascades = cascades;
 
     const csmMaxFar = this.csmMaxFar;
@@ -867,12 +1784,36 @@ export class EngineRenderer {
       // never clip across any camera yaw/aspect (Lengyel Vol. 2 Ch. 8.3.4; >= 700 m at maxFar=180).
       sun.shadow.camera.far = this.computeCsmShadowFar(csmMaxFar, csmLightMargin);
       sun.shadow.camera.updateProjectionMatrix();
-      const csm = new CSMShadowNode(sun, {
-        cascades,
-        maxFar: csmMaxFar,
-        mode: 'practical',
-        lightMargin: csmLightMargin,
-      });
+      const pcssEnabled = this.resolveEffectivePcssEnabled(
+        this.lookAppliedExplicitly ? this.lookConfig : null,
+      );
+      const useEnginePcssCsm =
+        this.dim === 3 &&
+        this.backendKind === 'webgpu' &&
+        cachedPcssShadowModule !== null;
+      const csm = useEnginePcssCsm
+        ? new cachedPcssShadowModule!.EngineCsmShadowNode(
+            sun,
+            {
+              cascades,
+              maxFar: csmMaxFar,
+              mode: 'practical',
+              lightMargin: csmLightMargin,
+            },
+            {
+              enabled: pcssEnabled,
+              lightSize: this.lookConfig.sun.shadowLightSize ?? PCSS_DEFAULT_LIGHT_SIZE,
+              maxPenumbraTexels:
+                this.lookConfig.sun.shadowPcssMaxTexels ?? PCSS_DEFAULT_MAX_PENUMBRA_TEXELS,
+              quality: this.quality,
+            },
+          )
+        : new CSMShadowNode(sun, {
+            cascades,
+            maxFar: csmMaxFar,
+            mode: 'practical',
+            lightMargin: csmLightMargin,
+          });
       csm.fade = this.quality === 'high-60hz' || this.quality === 'competitive-120hz';
       sun.shadow.shadowNode = csm;
       this.csmShadowNode = csm;
@@ -1090,11 +2031,34 @@ export class EngineRenderer {
    * white balance, bloom, CDL color grading, vignette, and GTAO uniforms.
    */
   private updateMobileSprint3Overrides(patch: LookDevPatch): void {
+    if (patch.preset !== undefined) {
+      this.pcssOverride = patch.sun?.shadowPcss;
+      this.ssrOverride = patch.post?.ssr?.enabled;
+      this.giOverride = patch.post?.gi?.enabled;
+      this.godraysOverride = patch.post?.godrays?.enabled;
+      this.localVolumetricOverride = patch.post?.localVolumetric?.enabled;
+    } else {
+      if (patch.sun?.shadowPcss !== undefined) {
+        this.pcssOverride = patch.sun.shadowPcss;
+      }
+      if (patch.post?.ssr?.enabled !== undefined) {
+        this.ssrOverride = patch.post.ssr.enabled;
+      }
+      if (patch.post?.gi?.enabled !== undefined) {
+        this.giOverride = patch.post.gi.enabled;
+      }
+      if (patch.post?.godrays?.enabled !== undefined) {
+        this.godraysOverride = patch.post.godrays.enabled;
+      }
+      if (patch.post?.localVolumetric?.enabled !== undefined) {
+        this.localVolumetricOverride = patch.post.localVolumetric.enabled;
+      }
+    }
     if (this.quality !== 'mobile-balanced') return;
     if (patch.preset !== undefined) {
-      this.mobileGodraysOverride = undefined;
-      this.mobileLocalVolumetricOverride = undefined;
-      this.mobileSharpenOverride = undefined;
+      this.mobileGodraysOverride = patch.post?.godrays?.enabled;
+      this.mobileLocalVolumetricOverride = patch.post?.localVolumetric?.enabled;
+      this.mobileSharpenOverride = patch.post?.sharpen;
       return;
     }
     if (patch.post?.godrays?.enabled !== undefined) {
@@ -1108,6 +2072,24 @@ export class EngineRenderer {
     }
   }
 
+  private resolveEffectivePcssEnabled(cfg: LookDevConfig | null): boolean {
+    if (
+      this.dim !== 3 ||
+      this.backendKind !== 'webgpu' ||
+      this.isCompatMode() ||
+      this.quality === 'mobile-balanced'
+    ) {
+      return false;
+    }
+    if (this.isSoftwareRenderer && !this.options.forceHeavyPassesOnSoftware) {
+      return this.pcssOverride === true;
+    }
+    if (this.quality === 'high-60hz') {
+      return this.pcssOverride ?? (cfg?.sun.shadowPcss ?? true);
+    }
+    return this.pcssOverride ?? false;
+  }
+
   public applyLookDev(patch: LookDevPatch): LookDevConfig {
     const prev = this.lookConfig;
     const baseCfg =
@@ -1117,6 +2099,8 @@ export class EngineRenderer {
             probes: undefined,
             post: {
               ...prev.post,
+              ssr: undefined,
+              gi: undefined,
               godrays: undefined,
               localVolumetric: undefined,
               sharpen: undefined,
@@ -1140,7 +2124,8 @@ export class EngineRenderer {
 
   private resolveEffectivePostOptions(cfg: LookDevConfig | null) {
     const isWebGPU = this.backendKind === 'webgpu';
-    const aaMode: AaMode =
+    const isCompat = this.isCompatMode();
+    const rawAaMode: AaMode =
       cfg?.post.aaMode ??
       this.options.aaMode ??
       (this.options.enableFxaa === false
@@ -1148,6 +2133,14 @@ export class EngineRenderer {
         : this.quality === 'high-60hz'
           ? 'smaa'
           : 'fxaa');
+    const aaMode: AaMode =
+      rawAaMode === 'taa' || rawAaMode === 'taau'
+        ? this.quality === 'mobile-balanced'
+          ? 'fxaa'
+          : !isWebGPU || isCompat
+            ? 'smaa'
+            : rawAaMode
+        : rawAaMode;
     const bloomMode: BloomMode = cfg?.post.bloom.mode ?? this.options.bloomMode ?? 'dual';
     const gtaoEnabled =
       this.desiredGtaoEnabled !== undefined
@@ -1169,17 +2162,43 @@ export class EngineRenderer {
         this.options.enableContactShadows ??
         (isWebGPU && this.quality === 'high-60hz'));
 
+    const softwareRestricted =
+      this.isSoftwareRenderer && !this.options.forceHeavyPassesOnSoftware;
+    const ssrEligible =
+      this.dim === 3 && isWebGPU && !isCompat && this.quality !== 'mobile-balanced';
+    const ssrEnabled = !ssrEligible
+      ? false
+      : softwareRestricted
+        ? this.ssrOverride === true
+        : this.quality === 'high-60hz'
+          ? (this.ssrOverride ?? (cfg?.post.ssr?.enabled ?? true))
+          : (this.ssrOverride ?? false);
+
+    const giEligible =
+      this.dim === 3 && isWebGPU && !isCompat && this.quality !== 'mobile-balanced';
+    const giEnabled = !giEligible
+      ? false
+      : softwareRestricted
+        ? this.giOverride === true
+        : this.quality === 'high-60hz'
+          ? (this.giOverride ?? (cfg?.post.gi?.enabled ?? true))
+          : (this.giOverride ?? false);
+
     const godraysMode: GodraysMode =
       cfg?.post.godrays?.mode ??
       (isWebGPU && this.quality === 'high-60hz' ? 'raymarch' : 'radial');
     const godraysEnabled =
       this.quality === 'mobile-balanced'
         ? (this.mobileGodraysOverride ?? false)
-        : Boolean(cfg?.post.godrays?.enabled);
+        : softwareRestricted
+          ? this.godraysOverride === true
+          : Boolean(cfg?.post.godrays?.enabled);
     const localVolumetricEnabled =
       this.quality === 'mobile-balanced'
         ? (this.mobileLocalVolumetricOverride ?? false)
-        : Boolean(cfg?.post.localVolumetric?.enabled);
+        : softwareRestricted
+          ? this.localVolumetricOverride === true
+          : Boolean(cfg?.post.localVolumetric?.enabled);
     const rcasSharpness =
       this.quality === 'mobile-balanced'
         ? (this.mobileSharpenOverride ?? 0)
@@ -1191,6 +2210,24 @@ export class EngineRenderer {
       gtaoEnabled,
       ssaoEnabled,
       contactShadowsEnabled,
+      ssrEnabled,
+      ssrIntensity: cfg?.post.ssr?.intensity,
+      ssrMaxDistance: cfg?.post.ssr?.maxDistance,
+      ssrMaxRoughness: cfg?.post.ssr?.maxRoughness,
+      ssrThickness: cfg?.post.ssr?.thickness,
+      ssrMaxSteps: cfg?.post.ssr?.maxSteps,
+      giEnabled,
+      giIntensity: cfg?.post.gi?.intensity,
+      giRadius: cfg?.post.gi?.radius,
+      giThickness: cfg?.post.gi?.thickness,
+      giSlices: cfg?.post.gi?.slices,
+      giSteps: cfg?.post.gi?.steps,
+      giBackfaceLighting: cfg?.post.gi?.backfaceLighting,
+      giMaxLuminance: cfg?.post.gi?.maxLuminance,
+      giTemporalAlpha: cfg?.post.gi?.temporalAlpha,
+      taaRenderScale: cfg?.post.taa?.renderScale,
+      taaHistoryWeight: cfg?.post.taa?.historyWeight,
+      taaMipBias: cfg?.post.taa?.mipBias,
       godraysMode,
       godraysEnabled,
       localVolumetricEnabled,
@@ -1212,6 +2249,7 @@ export class EngineRenderer {
     softParticlesDepthRequested = false,
   ): EnginePostPipeline {
     const isWebGPU = this.backendKind === 'webgpu';
+    const isCompat = this.isCompatMode();
     const eff = this.resolveEffectivePostOptions(cfg);
     const lookPost = cfg?.post ?? null;
 
@@ -1222,10 +2260,43 @@ export class EngineRenderer {
       {
         quality: this.quality,
         isWebGPU,
+        isCompatMode: isCompat,
         enableFxaa: this.options.enableFxaa ?? true,
         aaMode: eff.aaMode,
+        ...(eff.taaRenderScale !== undefined ? { taaRenderScale: eff.taaRenderScale } : {}),
+        ...(eff.taaHistoryWeight !== undefined
+          ? { taaHistoryWeight: eff.taaHistoryWeight }
+          : {}),
+        ...(eff.taaMipBias !== undefined ? { taaMipBias: eff.taaMipBias } : {}),
+        enableSsr: eff.ssrEnabled,
+        ...(eff.ssrIntensity !== undefined ? { ssrIntensity: eff.ssrIntensity } : {}),
+        ...(eff.ssrMaxDistance !== undefined ? { ssrMaxDistance: eff.ssrMaxDistance } : {}),
+        ...(eff.ssrMaxRoughness !== undefined ? { ssrMaxRoughness: eff.ssrMaxRoughness } : {}),
+        ...(eff.ssrThickness !== undefined ? { ssrThickness: eff.ssrThickness } : {}),
+        ...(eff.ssrMaxSteps !== undefined ? { ssrMaxSteps: eff.ssrMaxSteps } : {}),
+        enableHiZOcclusion: this.options.enableHiZOcclusion ?? 'auto',
+        hiZMinInstances: this.options.hiZMinInstances ?? HIZ_DEFAULT_MIN_INSTANCES,
+        activeIndirectInstances: this.lastEnqueuedIndirectInstances,
+        indirectCuller: this.indirectCullerInstance,
+        onBeforeSceneRender: () => {
+          this.csmShadowNode?.updateFrustums();
+          if (!this.csmShadowNode) {
+            this.updateMobileSingleCascadeFrustum();
+          }
+        },
         bloomMode: eff.bloomMode,
         enableGtao: eff.gtaoEnabled,
+        enableGi: eff.giEnabled,
+        ...(eff.giIntensity !== undefined ? { giIntensity: eff.giIntensity } : {}),
+        ...(eff.giRadius !== undefined ? { giRadius: eff.giRadius } : {}),
+        ...(eff.giThickness !== undefined ? { giThickness: eff.giThickness } : {}),
+        ...(eff.giSlices !== undefined ? { giSlices: eff.giSlices } : {}),
+        ...(eff.giSteps !== undefined ? { giSteps: eff.giSteps } : {}),
+        ...(eff.giBackfaceLighting !== undefined
+          ? { giBackfaceLighting: eff.giBackfaceLighting }
+          : {}),
+        ...(eff.giMaxLuminance !== undefined ? { giMaxLuminance: eff.giMaxLuminance } : {}),
+        ...(eff.giTemporalAlpha !== undefined ? { giTemporalAlpha: eff.giTemporalAlpha } : {}),
         enableSsao: eff.ssaoEnabled,
         ...(eff.ssaoRadius !== undefined ? { ssaoRadius: eff.ssaoRadius } : {}),
         ...(eff.ssaoIntensity !== undefined ? { ssaoIntensity: eff.ssaoIntensity } : {}),
@@ -1285,6 +2356,11 @@ export class EngineRenderer {
             }
           : {}),
         hudOverlay: this.hud,
+        onPostRebuild: () => {
+          if (this.bootCurtainDropped && !this.disposed && !this.reconstructing) {
+            this.postRebuildMissCount += 1;
+          }
+        },
       },
     );
     pipeline.resize(
@@ -1307,6 +2383,8 @@ export class EngineRenderer {
             probes: undefined,
             post: {
               ...prev.post,
+              ssr: undefined,
+              gi: undefined,
               godrays: undefined,
               localVolumetric: undefined,
               sharpen: undefined,
@@ -1318,6 +2396,16 @@ export class EngineRenderer {
     this.lookConfig = next;
     this.lookAppliedExplicitly = true;
 
+    const effAsyncPreload = this.resolveEffectivePostOptions(next);
+    if (this.dim === 3 && this.initialized) {
+      await EnginePostPipeline.preloadPassesAsync({
+        smaa: effAsyncPreload.aaMode === 'smaa',
+        godrays: effAsyncPreload.godraysEnabled || effAsyncPreload.localVolumetricEnabled,
+        ssr: effAsyncPreload.ssrEnabled,
+        ssilvb: effAsyncPreload.giEnabled && effAsyncPreload.gtaoEnabled,
+      });
+    }
+
     const pendingLut = this.applyLookDevInternal(next, prev, false, patch, false);
     const nextEff = this.postPipeline ? this.resolveEffectivePostOptions(next) : null;
     let needsWarmup = Boolean(
@@ -1327,6 +2415,8 @@ export class EngineRenderer {
           prevEff.bloomMode !== nextEff.bloomMode ||
           prevEff.ssaoEnabled !== nextEff.ssaoEnabled ||
           prevEff.contactShadowsEnabled !== nextEff.contactShadowsEnabled ||
+          prevEff.ssrEnabled !== nextEff.ssrEnabled ||
+          prevEff.giEnabled !== nextEff.giEnabled ||
           prevEff.godraysEnabled !== nextEff.godraysEnabled ||
           prevEff.localVolumetricEnabled !== nextEff.localVolumetricEnabled ||
           (prevEff.rcasSharpness > 1e-4) !== (nextEff.rcasSharpness > 1e-4)),
@@ -1345,6 +2435,8 @@ export class EngineRenderer {
         prevEff.bloomMode === nextEff.bloomMode &&
         prevEff.ssaoEnabled === nextEff.ssaoEnabled &&
         prevEff.contactShadowsEnabled === nextEff.contactShadowsEnabled &&
+        prevEff.ssrEnabled === nextEff.ssrEnabled &&
+        prevEff.giEnabled === nextEff.giEnabled &&
         prevEff.godraysEnabled === nextEff.godraysEnabled &&
         prevEff.localVolumetricEnabled === nextEff.localVolumetricEnabled &&
         (prevEff.rcasSharpness > 1e-4) === (nextEff.rcasSharpness > 1e-4)
@@ -1434,6 +2526,20 @@ export class EngineRenderer {
         this.sunLight.position.copy(this.sunLight.target.position).add(this.sunLightOffset);
         this.sunLight.updateMatrixWorld();
 
+        if (isEngineCsmShadowNode(this.csmShadowNode)) {
+          this.csmShadowNode.setPcssEnabled(this.resolveEffectivePcssEnabled(next));
+          if (next.sun.shadowLightSize !== undefined) {
+            this.csmShadowNode.setLightSize(next.sun.shadowLightSize);
+          } else {
+            this.csmShadowNode.setLightSize(PCSS_DEFAULT_LIGHT_SIZE);
+          }
+          if (next.sun.shadowPcssMaxTexels !== undefined) {
+            this.csmShadowNode.setMaxPenumbraTexels(next.sun.shadowPcssMaxTexels);
+          } else {
+            this.csmShadowNode.setMaxPenumbraTexels(PCSS_DEFAULT_MAX_PENUMBRA_TEXELS);
+          }
+        }
+
         const csmLights = (
           this.csmShadowNode as unknown as {
             lights?: Array<{
@@ -1501,6 +2607,10 @@ export class EngineRenderer {
         this.postPipeline.dispose();
         this.activeLutUrl = undefined;
         this.postPipeline = this.createPostPipelineFromLook(next, keepSoftParticles);
+        this.entityHistorySystem?.setEnabled(Boolean(this.postPipeline.isTaaEnabled));
+        if (this.bootCurtainDropped && !this.disposed && !this.reconstructing) {
+          this.postRebuildMissCount += 1;
+        }
         vramDirty = true;
       } else {
         if (
@@ -1586,6 +2696,82 @@ export class EngineRenderer {
               : {}),
           });
         }
+        if (this.postPipeline.isSsrEnabled !== eff.ssrEnabled) {
+          if (this.postPipeline.setSsrEnabled(eff.ssrEnabled)) {
+            vramDirty = true;
+            passTopologyChanged = true;
+          }
+        }
+        if (
+          eff.ssrEnabled ||
+          eff.ssrIntensity !== undefined ||
+          eff.ssrMaxDistance !== undefined ||
+          eff.ssrMaxRoughness !== undefined ||
+          eff.ssrThickness !== undefined ||
+          eff.ssrMaxSteps !== undefined
+        ) {
+          this.postPipeline.setSsrUniforms({
+            ...(eff.ssrIntensity !== undefined ? { intensity: eff.ssrIntensity } : {}),
+            ...(eff.ssrMaxDistance !== undefined ? { maxDistance: eff.ssrMaxDistance } : {}),
+            ...(eff.ssrMaxRoughness !== undefined ? { maxRoughness: eff.ssrMaxRoughness } : {}),
+            ...(eff.ssrThickness !== undefined ? { thickness: eff.ssrThickness } : {}),
+            ...(eff.ssrMaxSteps !== undefined ? { maxSteps: eff.ssrMaxSteps } : {}),
+          });
+        }
+        if (this.postPipeline.setGiEnabled(eff.giEnabled)) {
+          vramDirty = true;
+          passTopologyChanged = true;
+        }
+        if (
+          eff.giEnabled ||
+          eff.giIntensity !== undefined ||
+          eff.giRadius !== undefined ||
+          eff.giThickness !== undefined ||
+          eff.giSlices !== undefined ||
+          eff.giSteps !== undefined ||
+          eff.giBackfaceLighting !== undefined ||
+          eff.giMaxLuminance !== undefined ||
+          eff.giTemporalAlpha !== undefined
+        ) {
+          this.postPipeline.setGiUniforms({
+            ...(eff.giIntensity !== undefined ? { intensity: eff.giIntensity } : {}),
+            ...(eff.giRadius !== undefined ? { radius: eff.giRadius } : {}),
+            ...(eff.giThickness !== undefined ? { thickness: eff.giThickness } : {}),
+            ...(eff.giSlices !== undefined ? { slices: eff.giSlices } : {}),
+            ...(eff.giSteps !== undefined ? { steps: eff.giSteps } : {}),
+            ...(eff.giBackfaceLighting !== undefined
+              ? { backfaceLighting: eff.giBackfaceLighting }
+              : {}),
+            ...(eff.giMaxLuminance !== undefined ? { maxLuminance: eff.giMaxLuminance } : {}),
+            ...(eff.giTemporalAlpha !== undefined ? { temporalAlpha: eff.giTemporalAlpha } : {}),
+          });
+        }
+        if (
+          this.postPipeline.isTaaEnabled &&
+          (eff.taaRenderScale !== undefined ||
+            eff.taaHistoryWeight !== undefined ||
+            eff.taaMipBias !== undefined)
+        ) {
+          const prevScale = this.postPipeline.taaRenderScale;
+          this.postPipeline.setTaaUniforms({
+            ...(eff.taaRenderScale !== undefined ? { renderScale: eff.taaRenderScale } : {}),
+            ...(eff.taaHistoryWeight !== undefined
+              ? { historyWeight: eff.taaHistoryWeight }
+              : {}),
+            ...(eff.taaMipBias !== undefined ? { mipBias: eff.taaMipBias } : {}),
+          });
+          if (Math.abs(this.postPipeline.taaRenderScale - prevScale) > 1e-4) {
+            vramDirty = true;
+          }
+        }
+        if (this.entityHistorySystem) {
+          const prevHistEnabled = this.entityHistorySystem.isEnabled;
+          const nextHistEnabled = Boolean(this.postPipeline.isTaaEnabled);
+          if (prevHistEnabled !== nextHistEnabled) {
+            this.entityHistorySystem.setEnabled(nextHistEnabled);
+            vramDirty = true;
+          }
+        }
         if (this.postPipeline.setRcasSharpness(eff.rcasSharpness)) {
           vramDirty = true;
         }
@@ -1598,6 +2784,7 @@ export class EngineRenderer {
         this.vfxSystem?.setSoftDepthNode(this.postPipeline.getOpaqueDepthTextureNode());
         this.updateResidentEngineVramTelemetry();
       }
+      this.syncSh9SsilvbBalance(next);
 
       this.postPipeline.setToneMappingMode(next.post.toneMapping);
       this.postPipeline.setExposure(next.post.exposure);
@@ -1789,12 +2976,22 @@ export class EngineRenderer {
     this.navDebug.setLayerConfig(config);
   }
 
+  private syncSh9SsilvbBalance(cfg: LookDevConfig | null): void {
+    if (!this.sh9Probes) return;
+    const ssilvbActive = Boolean(this.postPipeline?.isSsilvbEnabled);
+    const balance = ssilvbActive
+      ? (cfg?.probes?.ssilvbBalance ?? SH9_DEFAULT_SSILVB_BALANCE)
+      : 1.0;
+    this.sh9Probes.setSsilvbBalance(balance);
+  }
+
   public async setGtaoEnabled(enabled: boolean): Promise<void> {
     this.desiredGtaoEnabled = enabled;
     if (!this.postPipeline) {
       return;
     }
     const changed = this.postPipeline.setGtaoEnabled(enabled);
+    this.syncSh9SsilvbBalance(this.lookAppliedExplicitly ? this.lookConfig : null);
     if (!changed) {
       return;
     }
@@ -2264,18 +3461,103 @@ export class EngineRenderer {
   }
 
   /**
+   * Sets an active Wasm `PolishSnapshot.bucketLodTier` `Uint8Array` (`0..=2` or `>= 255` fallback)
+   * so `renderFromWasm()` selects LOD tiers in O(1) without the 3-sample JS distance heuristic.
+   */
+  public setPolishBucketLodTiers(tiers: Uint8Array | null): void {
+    this.polishBucketLodTiers = tiers;
+  }
+
+  /**
+   * Applies adaptive governor presentation controls without recreating `EnginePostPipeline`
+   * or mutating `aaMode`, `bloomMode`, `ssilvb`, `ssr`, or `godrays`.
+   */
+  public applyPolishGovernorControls(controls: PolishGovernorControls): void {
+    if (this.disposed) return;
+
+    if (controls.vfxBudgetScale !== undefined && Number.isFinite(controls.vfxBudgetScale)) {
+      this.vfxSystem?.setBudgetScale(controls.vfxBudgetScale);
+    }
+
+    if (controls.lodBias !== undefined && Number.isFinite(controls.lodBias)) {
+      this.governorLodBias = Math.max(0.5, Math.min(2.0, controls.lodBias));
+    }
+
+    if (controls.renderScale !== undefined && Number.isFinite(controls.renderScale)) {
+      const clamped = Math.max(0.668, Math.min(1.0, controls.renderScale));
+      const isTaau = this.postPipeline?.getAaMode() === 'taau';
+      const currentScale = isTaau ? this.postPipeline!.taaRenderScale : this.governorRenderScale;
+
+      if (Math.abs(clamped - currentScale) >= 0.02 - 1e-6) {
+        const quantized = Math.max(0.668, Math.min(1.0, Math.round(clamped * 50) / 50));
+        if (isTaau && this.postPipeline) {
+          this.postPipeline.setTaaUniforms({ renderScale: quantized });
+          this.governorRenderScale = this.postPipeline.taaRenderScale;
+        } else {
+          this.governorRenderScale = quantized;
+          const nextPr = Math.max(0.25, this.basePixelRatio * quantized);
+          this.pixelRatio = nextPr;
+          if (this.initialized) {
+            this.renderer.setPixelRatio(nextPr);
+            this.renderer.setSize(this.width, this.height, false);
+            this.postPipeline?.resize(
+              Math.floor(this.width * nextPr),
+              Math.floor(this.height * nextPr),
+            );
+          }
+        }
+        if (this.initialized) {
+          this.updateResidentEngineVramTelemetry();
+        }
+      }
+    }
+  }
+
+  public getPolishGovernorControls(): Required<PolishGovernorControls> {
+    return {
+      renderScale:
+        this.postPipeline?.getAaMode() === 'taau'
+          ? this.postPipeline.taaRenderScale
+          : this.governorRenderScale,
+      lodBias: this.governorLodBias,
+      vfxBudgetScale: this.vfxSystem?.getBudgetScale() ?? 1.0,
+    };
+  }
+
+  /**
+   * Zero-GC per-frame draw split & GPU pass timing snapshot.
+   */
+  public getFrameStats(out?: EngineFrameStats): EngineFrameStats {
+    const target = out ?? this.scratchFrameStats;
+    const renderInfo = !this.hasRenderedFrame
+      ? (
+          this.renderer as unknown as {
+            info?: { render?: { drawCalls?: number; triangles?: number } };
+          }
+        ).info?.render
+      : undefined;
+    target.directDrawCalls = this.hasRenderedFrame
+      ? this.lastDirectDrawCalls
+      : (renderInfo?.drawCalls ?? 0);
+    target.indirectDrawCalls = this.hasRenderedFrame
+      ? this.lastIndirectDrawCalls
+      : (this.indirectCullerInstance?.currentActiveSlotCount ?? 0);
+    target.totalDrawCalls = target.directDrawCalls + target.indirectDrawCalls;
+    target.triangles = this.hasRenderedFrame
+      ? this.lastTriangles
+      : (renderInfo?.triangles ?? 0);
+    target.gpuPassUs = this.lastGpuPassUs;
+    target.gpuTimerSupported = this.gpuTimerSupported;
+    return target;
+  }
+
+  /**
    * Returns per-frame render diagnostics (`info.render.drawCalls` — never cumulative `calls`).
    * Optionally writes into a pre-allocated `out` object for zero-GC polling.
    */
-  public getRenderDiagnostics(out?: {
-    drawCalls: number;
-    triangles: number;
-    staticWorldDrawCalls: number;
-    activeLights: number;
-    activeDecals: number;
-    vramTexturesBytes: number;
-    shaderErrors: number;
-  }): EngineRenderDiagnostics {
+  public getRenderDiagnostics(
+    out?: EngineRenderDiagnostics & { occludedInstances?: number },
+  ): EngineRenderDiagnostics & { occludedInstances?: number } {
     const renderInfo = !this.hasRenderedFrame
       ? (
           this.renderer as unknown as {
@@ -2286,6 +3568,12 @@ export class EngineRenderer {
     const drawCalls = this.hasRenderedFrame
       ? this.lastDrawCalls
       : (renderInfo?.drawCalls ?? 0);
+    const directDrawCalls = drawCalls;
+    const indirectDrawCalls = this.hasRenderedFrame
+      ? this.lastIndirectDrawCalls
+      : (this.indirectCullerInstance?.currentActiveSlotCount ?? 0);
+    const totalDrawCalls = directDrawCalls + indirectDrawCalls;
+    const gpuPassUs = this.lastGpuPassUs;
     const triangles = this.hasRenderedFrame
       ? this.lastTriangles
       : (renderInfo?.triangles ?? 0);
@@ -2300,15 +3588,107 @@ export class EngineRenderer {
     const vramTexturesBytes = this.streamer.vramUsedBytes;
     const shaderErrors = this.shaderErrorCount;
 
+    const csmInitRan = Boolean(
+      this.csmShadowNode &&
+        ((this.csmShadowNode.lights?.length ?? 0) > 0 ||
+          (isEngineCsmShadowNode(this.csmShadowNode) &&
+            this.csmShadowNode.isPcssAttached)),
+    );
+    const pcssActive = Boolean(
+      this.csmShadowNode &&
+        isEngineCsmShadowNode(this.csmShadowNode) &&
+        (csmInitRan
+          ? this.csmShadowNode.isPcssEnabled
+          : this.resolveEffectivePcssEnabled(
+              this.lookAppliedExplicitly ? this.lookConfig : null,
+            )),
+    );
+    const ssrActive = Boolean(this.postPipeline?.isSsrEnabled);
+    const ssilvbActive = Boolean(this.postPipeline?.isSsilvbEnabled);
+    const ssilvbVramBytes = this.postPipeline
+      ? this.postPipeline.getSsilvbVramBytes(
+          Math.max(1, Math.floor(this.width * this.pixelRatio)),
+          Math.max(1, Math.floor(this.height * this.pixelRatio)),
+        )
+      : 0;
+    const sh9EffectiveIntensity = this.sh9Probes ? this.sh9Probes.effectiveIntensity : 0;
+    const hiZActive = Boolean(this.postPipeline?.isHiZEnabled);
+    const aaModeResolved: LookAaMode = this.postPipeline
+      ? this.postPipeline.getAaMode()
+      : this.resolveEffectivePostOptions(this.lookAppliedExplicitly ? this.lookConfig : null)
+          .aaMode;
+    const taaRenderScale = this.postPipeline ? this.postPipeline.taaRenderScale : 1.0;
+    const occludedInstances = this.indirectCullerInstance?.occludedInstances ?? 0;
+
     if (out) {
-      out.drawCalls = drawCalls;
-      out.triangles = triangles;
-      out.staticWorldDrawCalls = staticWorldDrawCalls;
-      out.activeLights = activeLights;
-      out.activeDecals = activeDecals;
-      out.vramTexturesBytes = vramTexturesBytes;
-      out.shaderErrors = shaderErrors;
-      return out;
+      const mutableOut = out as {
+        drawCalls: number;
+        triangles: number;
+        staticWorldDrawCalls: number;
+        activeLights: number;
+        activeDecals: number;
+        vramTexturesBytes: number;
+        shaderErrors: number;
+        pcssActive?: boolean;
+        ssrActive?: boolean;
+        ssilvbActive?: boolean;
+        ssilvbVramBytes?: number;
+        sh9EffectiveIntensity?: number;
+        hiZActive?: boolean;
+        aaModeResolved?: LookAaMode;
+        taaRenderScale?: number;
+        occludedInstances?: number;
+        postRebuildMissCount?: number;
+        isSoftwareRenderer?: boolean;
+      };
+      mutableOut.drawCalls = drawCalls;
+      mutableOut.triangles = triangles;
+      mutableOut.staticWorldDrawCalls = staticWorldDrawCalls;
+      mutableOut.activeLights = activeLights;
+      mutableOut.activeDecals = activeDecals;
+      mutableOut.vramTexturesBytes = vramTexturesBytes;
+      mutableOut.shaderErrors = shaderErrors;
+      if (
+        this.postPipeline !== null ||
+        this.csmShadowNode !== null ||
+        this.sunLight !== null ||
+        'pcssActive' in mutableOut ||
+        'ssrActive' in mutableOut ||
+        'ssilvbActive' in mutableOut ||
+        'ssilvbVramBytes' in mutableOut ||
+        'sh9EffectiveIntensity' in mutableOut ||
+        'hiZActive' in mutableOut ||
+        'aaModeResolved' in mutableOut ||
+        'taaRenderScale' in mutableOut ||
+        'occludedInstances' in mutableOut ||
+        'postRebuildMissCount' in mutableOut ||
+        'isSoftwareRenderer' in mutableOut
+      ) {
+        mutableOut.pcssActive = pcssActive;
+        mutableOut.ssrActive = ssrActive;
+        mutableOut.ssilvbActive = ssilvbActive;
+        mutableOut.ssilvbVramBytes = ssilvbVramBytes;
+        mutableOut.sh9EffectiveIntensity = sh9EffectiveIntensity;
+        mutableOut.hiZActive = hiZActive;
+        mutableOut.aaModeResolved = aaModeResolved;
+        mutableOut.taaRenderScale = taaRenderScale;
+        mutableOut.occludedInstances = occludedInstances;
+        mutableOut.postRebuildMissCount = this.postRebuildMissCount;
+        mutableOut.isSoftwareRenderer = this.isSoftwareRenderer;
+      }
+      if ('directDrawCalls' in mutableOut) {
+        (mutableOut as { directDrawCalls?: number }).directDrawCalls = directDrawCalls;
+      }
+      if ('indirectDrawCalls' in mutableOut) {
+        (mutableOut as { indirectDrawCalls?: number }).indirectDrawCalls = indirectDrawCalls;
+      }
+      if ('totalDrawCalls' in mutableOut) {
+        (mutableOut as { totalDrawCalls?: number }).totalDrawCalls = totalDrawCalls;
+      }
+      if ('gpuPassUs' in mutableOut) {
+        (mutableOut as { gpuPassUs?: number }).gpuPassUs = gpuPassUs;
+      }
+      return mutableOut;
     }
 
     return {
@@ -2319,6 +3699,21 @@ export class EngineRenderer {
       activeDecals,
       vramTexturesBytes,
       shaderErrors,
+      pcssActive,
+      ssrActive,
+      ssilvbActive,
+      ssilvbVramBytes,
+      sh9EffectiveIntensity,
+      hiZActive,
+      aaModeResolved,
+      taaRenderScale,
+      occludedInstances,
+      directDrawCalls,
+      indirectDrawCalls,
+      totalDrawCalls,
+      gpuPassUs,
+      postRebuildMissCount: this.postRebuildMissCount,
+      isSoftwareRenderer: this.isSoftwareRenderer,
     };
   }
 
@@ -2353,6 +3748,8 @@ export class EngineRenderer {
   /**
    * Registers a 3-tier `[LOD0, LOD1, LOD2]` geometry chain for cohort `meshId`.
    * Distances/solid-angles automatically select LOD0 (<28m), LOD1 (28-65m), or LOD2 (>=65m).
+   * Extracts `simplifyScale` and `boundRadius` from cooked `extras.gerryLods` / `extras.gerryBounds`
+   * with fallback to `boundingSphere.radius` on older GLBs.
    */
   public registerCohortMeshLods(
     meshId: number,
@@ -2365,7 +3762,47 @@ export class EngineRenderer {
     const id = meshId >>> 0;
     const lod0 = lodGeoms[0]!;
     if (!lod0.boundingSphere) lod0.computeBoundingSphere();
-    const boundingRadius = Math.max(0.25, lod0.boundingSphere?.radius ?? 1.0);
+    const rawSphereRadius =
+      lod0.boundingSphere && Number.isFinite(lod0.boundingSphere.radius) && lod0.boundingSphere.radius > 0
+        ? lod0.boundingSphere.radius
+        : 1.0;
+
+    const rawGerryLods = lod0.userData?.gerryLods as CookedMeshLodDescriptor[] | undefined;
+    const sortedLods = Array.isArray(rawGerryLods)
+      ? [...rawGerryLods].sort((a, b) => a.lodIndex - b.lodIndex)
+      : null;
+    const rawGerryBounds = lod0.userData?.gerryBounds as
+      | Partial<CookedMeshBoundsDescriptor>
+      | undefined;
+
+    const posFinite = (v: unknown): number | undefined =>
+      typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined;
+
+    const boundRadius =
+      posFinite(config?.boundRadius) ??
+      posFinite(sortedLods?.[0]?.boundRadius) ??
+      posFinite(rawGerryBounds?.boundRadius) ??
+      rawSphereRadius;
+    const simplifyScale =
+      posFinite(config?.simplifyScale) ??
+      posFinite(sortedLods?.[1]?.simplifyScale) ??
+      posFinite(sortedLods?.[0]?.simplifyScale) ??
+      posFinite(rawGerryBounds?.simplifyScale) ??
+      rawSphereRadius;
+    const lod1Error =
+      posFinite(config?.lod1Error) ?? posFinite(sortedLods?.[1]?.maxError) ?? 0;
+    const lod2Error =
+      posFinite(config?.lod2Error) ?? posFinite(sortedLods?.[2]?.maxError) ?? 0;
+    const subpixelMinPx =
+      typeof config?.subpixelMinPx === 'number' && Number.isFinite(config.subpixelMinPx)
+        ? Math.max(0, config.subpixelMinPx)
+        : 1.5;
+    const maxDistance =
+      typeof config?.maxDistance === 'number' && Number.isFinite(config.maxDistance)
+        ? Math.max(0, config.maxDistance)
+        : 0;
+
+    const boundingRadius = Math.max(0.25, boundRadius);
 
     this.cohortLodRegistry.set(id, {
       geometries: [...lodGeoms],
@@ -2374,8 +3811,38 @@ export class EngineRenderer {
       minSolidAngleLod0: config?.minSolidAngleLod0,
       minSolidAngleLod1: config?.minSolidAngleLod1,
       boundingRadius,
+      simplifyScale,
+      lod1Error,
+      lod2Error,
+      subpixelMinPx,
+      maxDistance,
     });
+    this.cohortLodSpecsDirty = true;
     this.registerCohortGeometry(id, lod0);
+  }
+
+  /**
+   * Exposes registered cohort `PolishBucketLodSpec` parameters (`boundRadius`, `simplifyScale`,
+   * `lod1Error`, `lod2Error`, `subpixelMinPx`, `maxDistance`) for runtime sync to Wasm.
+   */
+  public getCohortLodSpecs(): readonly CohortLodSpecSnapshot[] {
+    if (this.cohortLodSpecsDirty) {
+      const next: CohortLodSpecSnapshot[] = [];
+      for (const [meshId, entry] of this.cohortLodRegistry) {
+        next.push({
+          meshId,
+          boundRadius: entry.boundingRadius,
+          simplifyScale: entry.simplifyScale,
+          lod1Error: entry.lod1Error,
+          lod2Error: entry.lod2Error,
+          subpixelMinPx: entry.subpixelMinPx,
+          maxDistance: entry.maxDistance,
+        });
+      }
+      this.cachedCohortLodSpecs = next;
+      this.cohortLodSpecsDirty = false;
+    }
+    return this.cachedCohortLodSpecs;
   }
 
   /** Evaluates which LOD tier (`0`, `1`, or `2`) should render for `meshId` at distance `distanceToCamera`. */
@@ -2453,6 +3920,29 @@ export class EngineRenderer {
       lodEntry?.geometries[Math.min(clampedLod, lodEntry.geometries.length - 1)] ??
       this.catalog.getOrSynthesizeGeometry(meshId)
     );
+  }
+
+  private hasCohortShell(
+    meshId: number,
+    materialId: number,
+    slotIndex = 0,
+    lodTier = 0,
+    useIndirect = false,
+  ): boolean {
+    const clampedLod = Math.max(0, Math.min(2, lodTier));
+    const indirectBinding =
+      useIndirect && this.indirectCullerInstance?.isSupported
+        ? this.indirectCullerInstance.binding
+        : null;
+    if (indirectBinding) {
+      const indirectMapKey = (((packCohortKey(meshId, materialId) >>> 0) * 4 + clampedLod) >>> 0);
+      return Boolean(this.cohortIndirectShells.get(indirectMapKey)?.[slotIndex]);
+    }
+    if (clampedLod === 0) {
+      return Boolean(this.cohortShells.get(packCohortKey(meshId, materialId))?.[slotIndex]);
+    }
+    const lodMapKey = (((packCohortKey(meshId, materialId) >>> 0) * 4 + clampedLod) >>> 0);
+    return Boolean(this.cohortLodShells.get(lodMapKey)?.[slotIndex]);
   }
 
   private getOrCreateCohortShell(
@@ -2566,9 +4056,15 @@ export class EngineRenderer {
       indirectBinding,
       this.quality,
       this.sh9Probes,
+      undefined,
+      this.entityHistorySystem,
     );
     pool[slotIndex] = shell;
     this.scene.add(shell.mesh);
+    if (this.bootCurtainDropped) {
+      this.runtimeDrawMissCount += 1;
+      this.runtimeCompileStageListener?.(POLISH_COMPILE_STAGE_RUNTIME_DRAW_MISS, 1);
+    }
     return shell;
   }
 
@@ -2594,6 +4090,8 @@ export class EngineRenderer {
       navLayer?: number;
       debugDrawByteOffset?: number;
       debugCategoryMask?: number;
+      metaSource?: RenderEntityMetaSource | null;
+      polishBucketLodTiers?: Uint8Array | null;
     },
   ): WasmRenderSyncResult {
     if (!this.initialized || !this.storageResources) {
@@ -2603,14 +4101,23 @@ export class EngineRenderer {
       return this.deviceLostSyncResult;
     }
 
+    const taaActive = Boolean(this.postPipeline?.isTaaEnabled);
+    if (this.entityHistorySystem && this.entityHistorySystem.isEnabled !== taaActive) {
+      this.entityHistorySystem.setEnabled(taaActive);
+    }
+
     const syncRes = this.arenaSync.sync(wasmMemory, headerByteOffset, {
       isWebGPU: this.storageResources.isWebGPU,
       renderer: this.renderer,
       ssboAttr: this.storageResources.ssboAttr,
       webglDataTex: this.storageResources.webglDataTex,
+      taaActive,
+      metaSsboAttr: this.entityHistorySystem?.entityMetaAttr ?? null,
+      metaSource: options?.metaSource ?? this.entityMetaSource,
     });
 
     let animFirstInstance = 0;
+    let animInstanceCount = 0;
     if (
       options?.animHeaderByteOffset !== undefined &&
       options.animHeaderByteOffset !== 0 &&
@@ -2647,6 +4154,7 @@ export class EngineRenderer {
       }
 
       animFirstInstance = animRes.animFirstInstance;
+      animInstanceCount = animRes.animInstanceCount;
       this.heroSkinning.syncFromArena(this.arenaSync, animRes.heroCount);
       if (
         animRes.heroCount > 0 &&
@@ -2655,6 +4163,18 @@ export class EngineRenderer {
         this.updateResidentEngineVramTelemetry();
       }
     }
+
+    updateLodFadeFrameSeedUniform(this.uLodFadeFrameSeed, syncRes.frameIndex, taaActive);
+    const historyValid =
+      syncRes.frameIndex > 0 &&
+      (this.entityHistoryPrevFrame < 0 || syncRes.frameIndex > this.entityHistoryPrevFrame);
+    this.entityHistoryPrevFrame = syncRes.frameIndex;
+    this.entityHistorySystem?.prepareFrame(syncRes.frameIndex, historyValid);
+    this.lastVisibleInstanceCount = Math.min(syncRes.visibleInstanceCount, RENDER_MAX_INSTANCES);
+    this.lastFrameIndex = syncRes.frameIndex;
+    this.lastAnimFirstInstance = animFirstInstance;
+    this.lastAnimInstanceCount = animInstanceCount;
+    this.streamer.advanceFrame(syncRes.frameIndex);
 
     if (
       this.navDebug.isVisible() &&
@@ -2736,6 +4256,11 @@ export class EngineRenderer {
       this.indirectCullerInstance.isSupported &&
       enableIndirectOpt !== false;
 
+    const activeLodTiers =
+      options?.polishBucketLodTiers !== undefined
+        ? options.polishBucketLodTiers
+        : this.polishBucketLodTiers;
+
     for (let b = 0; b < bucketCount; b++) {
       const cmd = this.arenaSync.readBucket(b, this.scratchBucket);
       if (cmd.instanceCount === 0 || cmd.firstInstance >= maxVisible) continue;
@@ -2743,7 +4268,18 @@ export class EngineRenderer {
       if (clampedCount <= 0) continue;
 
       let lodTier = 0;
-      if (this.cohortLodRegistry.has(cmd.meshId >>> 0) && instancesView) {
+      const wasmTier =
+        activeLodTiers !== null && b < activeLodTiers.length ? activeLodTiers[b]! : 255;
+      if (wasmTier <= 2) {
+        lodTier = wasmTier;
+      } else if (
+        cmd.lodTier !== undefined &&
+        cmd.lodTier > 0 &&
+        cmd.lodTier <= 2 &&
+        this.cohortLodRegistry.has(cmd.meshId >>> 0)
+      ) {
+        lodTier = cmd.lodTier;
+      } else if (this.cohortLodRegistry.has(cmd.meshId >>> 0) && instancesView) {
         const lastIdx = cmd.firstInstance + clampedCount - 1;
         const midIdx = cmd.firstInstance + (clampedCount >>> 1);
         let minDist = Infinity;
@@ -2760,7 +4296,11 @@ export class EngineRenderer {
           if (sc > maxScale) maxScale = sc;
           if (clampedCount <= 1 || (s === 1 && clampedCount <= 2)) break;
         }
-        lodTier = this.selectCohortLodLevel(cmd.meshId, minDist, maxScale);
+        lodTier = this.selectCohortLodLevel(
+          cmd.meshId,
+          minDist,
+          maxScale * this.governorLodBias,
+        );
       }
 
       const baseGeom = this.getCohortBaseGeometry(cmd.meshId, lodTier);
@@ -2823,6 +4363,21 @@ export class EngineRenderer {
 
     if (this.visualProofController && this.visualProofController.currentMode !== 'pbr') {
       this.visualProofController.refreshDynamicOverlay();
+    }
+
+    const enqueuedIndirectInstances =
+      this.indirectCullerInstance?.currentTotalInputInstances ?? 0;
+    this.lastEnqueuedIndirectInstances = enqueuedIndirectInstances;
+    this.lastIndirectActiveSlots = this.bucketCursorByKey.size;
+    if (
+      this.postPipeline?.setHiZDemand({
+        enableHiZOcclusion: this.options.enableHiZOcclusion ?? 'auto',
+        hiZMinInstances: this.options.hiZMinInstances ?? HIZ_DEFAULT_MIN_INSTANCES,
+        activeIndirectInstances: enqueuedIndirectInstances,
+      })
+    ) {
+      this.vfxSystem?.setSoftDepthNode(this.postPipeline.getOpaqueDepthTextureNode());
+      this.updateResidentEngineVramTelemetry();
     }
 
     this.renderCurrentScene(options?.telemetry);
@@ -2901,49 +4456,108 @@ export class EngineRenderer {
   /** Renders the currently configured scene + clustered pass + shadow atlas + indirect culling + post-pipeline + optional HUD snapshot. */
   public renderCurrentScene(telemetry?: HudTelemetrySnapshot): void {
     if (this.deviceLost) return;
+    this.ensureWebGpuArenaSsbosReady();
 
-    if (this.cameraPoseOverrideActive) {
-      this.applyCameraPoseOverride();
-    }
-
-    if (!this.csmShadowNode) {
-      this.updateMobileSingleCascadeFrustum();
-    }
-
-    if (this.clusteredLighting) {
-      const pxW = Math.max(1, Math.floor(this.width * this.pixelRatio));
-      const pxH = Math.max(1, Math.floor(this.height * this.pixelRatio));
-      this.clusteredLighting.prepareAndDispatch(this.camera, this.renderer, pxW, pxH);
-      this.clusteredLighting.renderLocalShadowAtlas(this.scene, this.renderer);
-    }
-
-    if (this.postPipeline) {
-      if (this.postPipeline.isLocalVolumetricEnabled && this.clusteredLighting) {
-        this.syncVolumetricLocalLightsToPostPipeline();
-      }
-      if (this.postPipeline.isGodraysEnabled) {
-        this.postPipeline.syncGodraysSunShadow(this.sunLight, this.csmShadowNode);
+    let timerBegan = false;
+    if (this.gpuTimer && this.gpuTimerSupported) {
+      const rInternal = this.renderer as unknown as { _initialized?: boolean };
+      if (rInternal._initialized === true) {
+        try {
+          this.gpuTimer.begin();
+          timerBegan = true;
+        } catch {
+          timerBegan = false;
+        }
       }
     }
 
-    if (this.indirectCullerInstance) {
-      this.indirectCullerInstance.dispatch(this.camera, this.renderer);
-    }
-
-    if (this.hud) {
-      this.hud.syncEnabledUniform();
-      if (this.hud.enabled && telemetry) {
-        this.hud.update(telemetry);
+    try {
+      if (this.cameraPoseOverrideActive) {
+        this.applyCameraPoseOverride();
       }
-    }
 
-    if (this.postPipeline) {
-      // HUD is composited directly inside `RenderPipeline.outputNode` in 0 extra passes!
-      this.postPipeline.render();
-    } else {
-      this.renderer.render(this.scene, this.camera);
-      if (this.hud && this.hud.enabled) {
-        this.hud.render(this.renderer);
+      if (!this.csmShadowNode) {
+        this.updateMobileSingleCascadeFrustum();
+      }
+
+      if (this.clusteredLighting) {
+        const pxW = Math.max(1, Math.floor(this.width * this.pixelRatio));
+        const pxH = Math.max(1, Math.floor(this.height * this.pixelRatio));
+        this.clusteredLighting.prepareAndDispatch(this.camera, this.renderer, pxW, pxH);
+        this.clusteredLighting.renderLocalShadowAtlas(this.scene, this.renderer);
+      }
+
+      if (this.postPipeline) {
+        if (this.postPipeline.isLocalVolumetricEnabled && this.clusteredLighting) {
+          this.syncVolumetricLocalLightsToPostPipeline();
+        }
+        if (this.postPipeline.isGodraysEnabled) {
+          this.postPipeline.syncGodraysSunShadow(this.sunLight, this.csmShadowNode);
+        }
+      }
+
+      if (this.indirectCullerInstance && !this.postPipeline?.isHiZOcclusionActive) {
+        const stats = this.indirectCullerInstance.dispatch(this.camera, this.renderer);
+        this.lastIndirectActiveSlots = stats.activeSlots;
+      }
+
+      if (this.hud) {
+        this.hud.syncEnabledUniform();
+        if (this.hud.enabled && telemetry) {
+          this.hud.update(telemetry);
+        }
+      }
+
+      if (this.postPipeline) {
+        // HUD is composited directly inside `RenderPipeline.outputNode` in 0 extra passes!
+        this.postPipeline.render();
+      } else {
+        this.renderer.render(this.scene, this.camera);
+        if (this.hud && this.hud.enabled) {
+          this.hud.render(this.renderer);
+        }
+      }
+
+      if (this.indirectCullerInstance && this.indirectCullerInstance.isHiZActive) {
+        void this.indirectCullerInstance.readbackCullStatsAsync(this.renderer);
+      }
+
+      if (
+        this.entityHistorySystem &&
+        this.entityHistorySystem.isEnabled &&
+        this.postPipeline?.isTaaEnabled
+      ) {
+        this.entityHistorySystem.dispatchEntityHistoryScatter(
+          this.renderer,
+          this.lastVisibleInstanceCount,
+          this.lastFrameIndex,
+          this.lastAnimFirstInstance,
+          this.lastAnimInstanceCount,
+        );
+      }
+    } finally {
+      if (timerBegan && this.gpuTimer) {
+        try {
+          const endPromise = this.gpuTimer.end();
+          if (endPromise && typeof endPromise.then === 'function') {
+            void endPromise.then(
+              (timing) => {
+                if (
+                  !this.disposed &&
+                  timing &&
+                  typeof timing.delta === 'number' &&
+                  Number.isFinite(timing.delta) &&
+                  timing.delta >= 0
+                ) {
+                  this.lastGpuPassUs = Math.round(timing.delta * 1000);
+                }
+              },
+              () => {},
+            );
+          }
+        } catch {
+          // Ignore GPU timer readback errors on mock/lost backends
+        }
       }
     }
 
@@ -2952,20 +4566,32 @@ export class EngineRenderer {
         info?: { render?: { drawCalls?: number; triangles?: number } };
       }
     ).info?.render;
+    const directDrawCalls = renderInfo?.drawCalls ?? 0;
+    const indirectDrawCalls = this.indirectCullerInstance
+      ? this.indirectCullerInstance.currentActiveSlotCount
+      : 0;
+    this.lastDirectDrawCalls = directDrawCalls;
+    this.lastIndirectDrawCalls = indirectDrawCalls;
+    this.lastTotalDrawCalls = directDrawCalls + indirectDrawCalls;
+    this.lastIndirectActiveSlots = indirectDrawCalls;
     if (renderInfo) {
-      this.lastDrawCalls = renderInfo.drawCalls ?? 0;
+      this.lastDrawCalls = directDrawCalls;
       this.lastTriangles = renderInfo.triangles ?? 0;
       this.hasRenderedFrame = true;
     }
   }
 
   /** OffscreenCanvas-safe viewport resize (`setSize(..., false)` never touches DOM `.style`). */
-  public resize(width: number, height: number, pixelRatio = this.pixelRatio): void {
+  public resize(width: number, height: number, pixelRatio?: number): void {
     // Preserve fractional CSS dimensions derived from `devicePixelContentBoxSize / dpr`
     // so `Math.floor(width * pixelRatio)` reproduces exact physical pixels at 125%/150% DPR.
     this.width = Math.max(1, width);
     this.height = Math.max(1, height);
-    this.pixelRatio = pixelRatio;
+    if (pixelRatio !== undefined) {
+      this.basePixelRatio = pixelRatio;
+      const isTaau = this.postPipeline?.getAaMode() === 'taau';
+      this.pixelRatio = isTaau ? pixelRatio : Math.max(0.25, pixelRatio * this.governorRenderScale);
+    }
 
     this.camera.aspect = this.width / this.height;
     this.camera.updateProjectionMatrix();
@@ -3039,7 +4665,16 @@ export class EngineRenderer {
     this.cohortIndirectShells.clear();
     this.indirectCullerInstance?.dispose();
     this.indirectCullerInstance = null;
+    this.entityHistorySystem?.dispose();
+    this.entityHistorySystem = null;
     this.cohortLodRegistry.clear();
+    this.cohortLodSpecsDirty = true;
+    this.cachedCohortLodSpecs = [];
+    this.polishBucketLodTiers = null;
+    this.gpuTimer = null;
+    this.gpuTimerSupported = false;
+    this.lastGpuPassUs = 0;
+    this.runtimeCompileStageListener = null;
     this.registeredVatHashes.clear();
     this.activeShellsPrevFrame.length = 0;
     this.bucketCursorByKey.clear();
@@ -3063,9 +4698,11 @@ export class EngineRenderer {
     this.vfxSystem = null;
     this.lastTrackedVfxVramBytes = 0;
 
+    this.staticArchitecture.attachSh9Probes(null);
     this.staticArchitecture.dispose();
     this.staticWorld.dispose();
     this.staticWorld.setSh9Probes(null);
+    this.heroSkinning.setSh9Probes(null);
     this.sh9Probes?.dispose();
     this.sh9Probes = null;
     this.clusteredLighting?.dispose();

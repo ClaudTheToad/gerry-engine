@@ -172,14 +172,24 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Install RustSec cargo-audit
+        uses: rustsec/actions/cargo-audit-install@1d0b89e904527e962e0423d2add11ea2208817bc # main
+        with:
+          version: "0.23.0"
+
+      - name: Audit Cargo.lock against RustSec Advisory Database
+        run: cargo audit
+
       - name: Audit JS/TS dependencies (high/critical)
-        run: pnpm audit --audit-level=high --ignore-registry-errors
+        run: pnpm audit --audit-level=high
 
       - name: Verify ABI parity, Rust lint/tests, and build zero-glue Wasm binaries
         run: |
           cargo fmt --all -- --check
           cargo run --locked -p xtask -- codegen-abi --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p gerry-polish --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p gerry-polish --features std --all-targets -- -D warnings
           cargo clippy --locked -p gerry-sim --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p gerry-sim --target wasm32-unknown-unknown --features relaxed-simd -- -D warnings
           cargo clippy --locked -p gerry-audio-dsp --target wasm32-unknown-unknown -- -D warnings
@@ -190,6 +200,8 @@ jobs:
           cargo clippy --locked -p gerry-engine --no-default-features --features abi,sim,dim2,deterministic,audio,audio-encoder --all-targets -- -D warnings
           cargo clippy --locked -p gerry-engine --target wasm32-unknown-unknown --no-default-features --features abi,sim,dim3 -- -D warnings
           cargo test --locked --workspace
+          cargo test --locked -p gerry-polish
+          cargo test --locked -p gerry-polish --features std
           cargo test --locked -p gerry-sim --no-default-features --features dim2
           cargo test --locked -p gerry-sim --features deterministic
           cargo test --locked -p gerry-sim --no-default-features --features dim2,deterministic
@@ -198,7 +210,7 @@ jobs:
           cargo run --locked -p xtask -- build-wasm
           XTASK_REQUIRE_WASM_BINARIES=1 cargo test --locked -p xtask
 
-      - name: Typecheck, test TypeScript suites, and build standalone sandbox bundle
+      - name: Typecheck, test TypeScript suites, and build standalone sandbox & bench-harness bundles
         env:
           VITE_BASE_PATH: "./"
         run: |
@@ -206,9 +218,10 @@ jobs:
           pnpm typecheck
           node scripts/build-packages.mjs --copy-notices
           node scripts/verify-packages.mjs
+          node scripts/build-plugin.mjs --check --json
           pnpm test:ts
           pnpm cook:asset --self-test
-          pnpm --filter @gerry-engine/sandbox build
+          pnpm build
           rm -f apps/sandbox/dist/assets/*.gcol.json apps/sandbox/dist/assets/sector-2d.tmj
           test -f apps/sandbox/dist/index.html
           test -f apps/sandbox/dist/favicon.svg
@@ -219,16 +232,19 @@ jobs:
           test -f apps/sandbox/dist/assets/sector-2d.gcol
           for wasm in ${WASM_FILES}; do
             test -f "apps/sandbox/dist/wasm/${wasm}"
+            test -f "apps/bench-harness/dist/wasm/${wasm}"
           done
+          node packages/cli/bin/gerry.mjs doctor --bundle apps/sandbox/dist --json
+          node packages/cli/bin/gerry.mjs doctor --bundle apps/bench-harness/dist --json
 
-      - name: Package deterministic release artifacts, crates, release-manifest.json, template tarball, and SHA-256 checksums
+      - name: Package deterministic release artifacts, crates, release-manifest.json, template/plugin tarballs, and SHA-256 checksums
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           CRATE_VERSION: ${{ steps.meta.outputs.crate_version }}
         run: |
           set -euo pipefail
-          rm -rf release-dist stage-wasm stage-sandbox stage-template
-          mkdir -p release-dist stage-wasm stage-sandbox stage-template
+          rm -rf release-dist stage-wasm stage-sandbox stage-template stage-plugin
+          mkdir -p release-dist stage-wasm stage-sandbox stage-template stage-plugin
 
           for wasm in ${WASM_FILES}; do
             cp "packages/abi/wasm/${wasm}" release-dist/
@@ -261,13 +277,35 @@ jobs:
           tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
             -I 'gzip -n' -cf "release-dist/gerry-engine-template-${VERSION}.tar.gz" -C stage-template .
 
-          for crate in gerry-abi gerry-audio-dsp gerry-sim gerry-engine; do
+          for crate in gerry-abi gerry-polish gerry-audio-dsp gerry-sim gerry-engine; do
             cargo package --locked --no-verify --exclude-lockfile -p "${crate}"
             cp "target/package/${crate}-${CRATE_VERSION}.crate" release-dist/
           done
 
           MANIFEST_VERSION="${VERSION#v}"
           MANIFEST_VERSION="${MANIFEST_VERSION%%-*}"
+          node scripts/gen-release-manifest.mjs \
+            --version "${MANIFEST_VERSION}" \
+            --tag "${VERSION}" \
+            --wasm-dir release-dist \
+            --release-dir release-dist \
+            --sync-cli
+          node scripts/build-plugin.mjs --install --install-dir stage-plugin --json
+          cp LICENSE THIRD_PARTY_NOTICES.md stage-plugin/
+          tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
+            -I 'gzip -n' -cf "release-dist/gerry-engine-plugin-${VERSION}.tar.gz" -C stage-plugin .
+          PLUGIN_TAR_ENTRIES="$(tar -tzf "release-dist/gerry-engine-plugin-${VERSION}.tar.gz")"
+          for required_plugin_entry in \
+            plugin.json \
+            bin/gerry-mcp.bundle.mjs \
+            ui/inspector.html \
+            release-manifest.json; do
+            if ! printf '%s\n' "${PLUGIN_TAR_ENTRIES}" | grep -Fxe "./${required_plugin_entry}" -e "${required_plugin_entry}" >/dev/null; then
+              echo "Missing '${required_plugin_entry}' inside release-dist/gerry-engine-plugin-${VERSION}.tar.gz" >&2
+              exit 1
+            fi
+          done
+
           node scripts/gen-release-manifest.mjs \
             --version "${MANIFEST_VERSION}" \
             --tag "${VERSION}" \
@@ -295,13 +333,16 @@ jobs:
               ${WASM_FILES} \
               gerry_audio_dsp.lite.wasm \
               "gerry-abi-${CRATE_VERSION}.crate" \
+              "gerry-polish-${CRATE_VERSION}.crate" \
               "gerry-audio-dsp-${CRATE_VERSION}.crate" \
               "gerry-sim-${CRATE_VERSION}.crate" \
               "gerry-engine-${CRATE_VERSION}.crate" \
               "gerry-engine-wasm-${VERSION}.tar.gz" \
               "gerry-engine-sandbox-${VERSION}.tar.gz" \
               "gerry-engine-template-${VERSION}.tar.gz" \
-              release-manifest.json > SHA256SUMS.txt
+              "gerry-engine-plugin-${VERSION}.tar.gz" \
+              release-manifest.json \
+              size-report.json > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
@@ -373,12 +414,14 @@ jobs:
 
           Verify integrity using \`SHA256SUMS.txt\`, \`release-manifest.json\`, and GitHub Artifact Attestations (Sigstore OIDC provenance, including offline \`--bundle attestation.sigstore.json\`):
 
-          \`\`\`bash
+          ```bash
           sha256sum --check SHA256SUMS.txt
           gh attestation verify "gerry-engine-wasm-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" --bundle attestation.sigstore.json
           gh attestation verify "gerry-engine-sandbox-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" --bundle attestation.sigstore.json
           gh attestation verify "gerry-engine-template-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" --bundle attestation.sigstore.json
-          \`\`\`
+          gh attestation verify "gerry-engine-plugin-${VERSION}.tar.gz" --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" --bundle attestation.sigstore.json
+          gh attestation verify "size-report.json" --repo "${GITHUB_REPOSITORY}" --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml" --bundle attestation.sigstore.json
+          ```
           EOF
 
           cp release-notes-header.md release-notes.md
@@ -394,12 +437,14 @@ jobs:
           ASSET_PATHS+=(
             "release-dist/gerry_audio_dsp.lite.wasm"
             "release-dist/gerry-abi-${CRATE_VERSION}.crate"
+            "release-dist/gerry-polish-${CRATE_VERSION}.crate"
             "release-dist/gerry-audio-dsp-${CRATE_VERSION}.crate"
             "release-dist/gerry-sim-${CRATE_VERSION}.crate"
             "release-dist/gerry-engine-${CRATE_VERSION}.crate"
             "release-dist/gerry-engine-wasm-${VERSION}.tar.gz"
             "release-dist/gerry-engine-sandbox-${VERSION}.tar.gz"
             "release-dist/gerry-engine-template-${VERSION}.tar.gz"
+            "release-dist/gerry-engine-plugin-${VERSION}.tar.gz"
             "release-dist/release-manifest.json"
             "release-dist/size-report.json"
             "release-dist/attestation.sigstore.json"

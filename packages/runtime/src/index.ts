@@ -63,6 +63,12 @@ export type {
   AiQualityTierName,
   AssetStreamingProbeRequest,
   AssetStreamingProbeResult,
+  BootProgressInfo,
+  BugReportRuntimeCapture,
+  BugReportTraceCheckpoint,
+  BugReportTraceTickEntry,
+  CspViolationTelemetryEvent,
+  DeviceLostTelemetryEvent,
   EngineAiBridgeApi,
   EngineAiBudgetSnapshot,
   EngineAiFlightRecord,
@@ -71,6 +77,7 @@ export type {
   EngineAiStatsSnapshot,
   EngineAnimMarkerPayload,
   EngineAudioUploadRequest,
+  EngineDiagnosticRecord,
   EngineEntityPoseRecord,
   EngineGameBridgeApi,
   EngineGameHost,
@@ -99,6 +106,13 @@ export type {
   InspectStaticColliderRecord,
   InspectStaticCollidersResult,
   InspectorInputInjection,
+  LoadingScreenOptions,
+  PolishBootPhaseName,
+  PolishBoundClassification,
+  PolishConfig,
+  PolishGovernorConfig,
+  PolishGovernorModeName,
+  PolishSnapshotTelemetry,
   SimFeatureEntry,
   SimWasmExports,
   StepTicksResult,
@@ -110,6 +124,27 @@ export type {
 } from './types';
 
 export {
+  ABI_MISMATCH_FIX_HINT,
+  EXPECTED_SIM_FEATURE_VERSIONS,
+  GerrySdkError,
+  assertFeatureEntryVersion,
+  assertNoPrototypePollution,
+  assertSimAbiCompatible,
+  assertSimInitStatus,
+  assertTraceAbiCompatible,
+  decodeSimDiagnostics,
+  extractAbiMajor,
+  formatAbiLayoutHashHex,
+  formatAbiVersion,
+  simStatusCodeName,
+  type AssertSimAbiCompatibleOptions,
+  type GerryDiagnostic,
+  type GerryDiagnosticCode,
+  type GerryDiagnosticSeverity,
+  type SimDiagnosticsSnapshot,
+} from './errors';
+
+export {
   aiQualityTierToEnum,
   resolveAiBudgetPreset,
   resolveAiQualityTier,
@@ -119,13 +154,26 @@ export {
 export { EngineRuntimeCore } from './runtime-core';
 
 export {
+  hasPolishWasmExports,
   instantiateSimWasm,
   loadSimWasmModule,
   type LoadSimWasmOptions,
   type LoadedSimWasmModule,
 } from './wasm-loader';
 
-export { attachEngineWorkerSession, dispatchNavCommand, type WorkerSessionHooks } from './engine.worker';
+export {
+  attachEngineWorkerSession,
+  dispatchNavCommand,
+  sanitizeManifestMeta,
+  type WorkerInitContext,
+  type WorkerSessionHooks,
+} from './worker-session';
+
+export type {
+  BugReportTraceV1,
+  BuildBugReportOptions,
+  GerryBugReportV1,
+} from './bugreport';
 
 export {
   createWorkerSoundUploader,
@@ -146,6 +194,7 @@ export {
   resolveWasmBaseUrl,
   type EngineDifficultyPreset,
   type EngineFlagsAiQualityTier,
+  type EngineFlagsPolishGovernorMode,
   type EngineFlagsQualityPreset,
   type EngineRunMode,
   type ParsedEngineUrlFlags,

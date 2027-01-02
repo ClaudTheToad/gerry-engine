@@ -41,6 +41,7 @@ const NAMED_SCENE_DEFS = new Set([
   'LookColorInput',
   'LookContactShadowsPatch',
   'LookFogMode',
+  'LookGiPatch',
   'LookGodraysPatch',
   'LookGradePatch',
   'LookGtaoPatch',
@@ -52,7 +53,9 @@ const NAMED_SCENE_DEFS = new Set([
   'LookProbesPatch',
   'LookSkyPatch',
   'LookSsaoPatch',
+  'LookSsrPatch',
   'LookSunPatch',
+  'LookTaaPatch',
   'LookToneMapping',
   'LookVec3',
   'ProceduralMaterialPresetName',
@@ -832,6 +835,142 @@ function buildTraceSchema(ts, program, typesPath, replayPath) {
   };
 }
 
+function buildBugReportSchema(traceSchema) {
+  const { $schema: _s, $id: _id, $defs: traceDefs, ...traceRoot } = traceSchema ?? {};
+  const traceDef = {
+    title: 'GerryReplayTraceV1',
+    description: 'Deterministic replay trace embedded inside a bugreport (gerry.trace/1).',
+    ...traceRoot,
+  };
+  const $defs = {
+    ...(traceDefs ?? {}),
+    GerryReplayTraceV1: traceDef,
+  };
+  return {
+    $schema: SCHEMA_META_URL,
+    $id: 'https://gerry-engine.dev/schemas/gerry-bugreport.v1.schema.json',
+    title: 'GerryBugReportV1',
+    description: '1-Click deterministic redacted bug report bundle (gerry.bugreport/1).',
+    type: 'object',
+    properties: {
+      schema: { const: 'gerry.bugreport/1' },
+      createdAt: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}T' },
+      redacted: { const: true },
+      truthHash: { type: ['string', 'null'] },
+      notes: { type: ['string', 'null'] },
+      abi: {
+        type: 'object',
+        properties: {
+          abiVersion: { type: 'integer', minimum: 0 },
+          abiVersionHex: { type: 'string', pattern: '^0x[0-9a-fA-F]{8}$' },
+          abiMajor: { type: 'integer', minimum: 0 },
+          abiLayoutHash: { type: ['string', 'null'] },
+          dspAbiVersion: { type: 'integer', minimum: 0 },
+          dspAbiVersionHex: { type: 'string', pattern: '^0x[0-9a-fA-F]{8}$' },
+          dspAbiMajor: { type: 'integer', minimum: 0 },
+          deterministicWasm: { type: 'boolean' },
+        },
+        required: [
+          'abiVersion',
+          'abiVersionHex',
+          'abiMajor',
+          'dspAbiVersion',
+          'dspAbiVersionHex',
+          'dspAbiMajor',
+          'deterministicWasm',
+        ],
+        additionalProperties: true,
+      },
+      environment: {
+        type: 'object',
+        properties: {
+          cliVersion: { type: ['string', 'null'] },
+          engineVersion: { type: ['string', 'null'] },
+          nodeVersion: { type: ['string', 'null'] },
+          platform: { type: 'string' },
+          arch: { type: 'string' },
+          osRelease: { type: ['string', 'null'] },
+          hostMode: { type: ['string', 'null'] },
+          rootDir: { type: ['string', 'null'] },
+          lockPath: { type: ['string', 'null'] },
+          bundleDir: { type: ['string', 'null'] },
+          entryPath: { type: ['string', 'null'] },
+          scenePath: { type: ['string', 'null'] },
+          crossOriginIsolated: { type: ['boolean', 'null'] },
+          backend: { type: ['string', 'null'] },
+          renderer: { type: ['string', 'null'] },
+          userAgent: { type: ['string', 'null'] },
+          viewport: {
+            type: 'object',
+            properties: {
+              width: { type: 'number', minimum: 0 },
+              height: { type: 'number', minimum: 0 },
+              pixelRatio: { type: 'number', minimum: 0 },
+            },
+            additionalProperties: false,
+          },
+        },
+        required: ['cliVersion', 'nodeVersion', 'platform', 'arch'],
+        additionalProperties: true,
+      },
+      wasm: {
+        type: 'object',
+        properties: {
+          wasmDir: { type: ['string', 'null'] },
+          statusOk: { type: 'boolean' },
+          roles: { type: 'object', additionalProperties: true },
+          missing: { type: 'array', items: { type: 'string' } },
+          hashMismatches: { type: 'array', items: { type: 'string' } },
+          buildCaps: { type: ['integer', 'null'], minimum: 0 },
+          simUrlBasename: { type: ['string', 'null'] },
+          simSha256: { type: ['string', 'null'] },
+          dspSha256: { type: ['string', 'null'] },
+        },
+        required: ['statusOk'],
+        additionalProperties: true,
+      },
+      diagnostics: {
+        type: 'object',
+        properties: {
+          ok: { type: 'boolean' },
+          truthOk: { type: ['boolean', 'null'] },
+          doctorOk: { type: 'boolean' },
+          errorCount: { type: 'integer', minimum: 0 },
+          warningCount: { type: 'integer', minimum: 0 },
+          checks: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string' },
+                status: { enum: ['pass', 'warn', 'fail'] },
+                code: { type: 'string' },
+                detail: { type: 'string' },
+                message: { type: 'string' },
+                hint: { type: 'string' },
+              },
+              additionalProperties: true,
+            },
+          },
+          simDiagnostics: { type: ['object', 'null'], additionalProperties: true },
+          polish: { type: ['object', 'null'], additionalProperties: true },
+          errors: { type: 'array', items: { type: 'string' } },
+          deviceLostEvents: { type: 'array', items: { type: 'object', additionalProperties: true } },
+          cspViolations: { type: 'array', items: { type: 'object', additionalProperties: true } },
+        },
+        required: ['ok', 'doctorOk', 'checks'],
+        additionalProperties: true,
+      },
+      trace: {
+        anyOf: [{ $ref: '#/$defs/GerryReplayTraceV1' }, { type: 'null' }],
+      },
+    },
+    required: ['schema', 'createdAt', 'redacted', 'abi', 'environment', 'wasm', 'diagnostics'],
+    additionalProperties: false,
+    $defs,
+  };
+}
+
 export function generateAllSchemas({ repoRoot = DEFAULT_REPO_ROOT } = {}) {
   const ts = loadTypeScript(repoRoot);
   const typesPath = resolve(repoRoot, 'packages/gameplay/src/types.ts');
@@ -863,12 +1002,14 @@ export function generateAllSchemas({ repoRoot = DEFAULT_REPO_ROOT } = {}) {
 
   const program = ts.createProgram(rootFiles, compilerOptions);
 
+  const traceSchema = buildTraceSchema(ts, program, typesPath, replayPath);
   const schemas = new Map([
     ['gerry-scene.v1.schema.json', buildSceneSchema(ts, program, typesPath)],
     ['gerry-vat.v1.schema.json', buildVatSchema(ts, program, vatAssetPath)],
     ['gerry-config.v1.schema.json', buildConfigSchema()],
     ['gerry-lock.v1.schema.json', buildLockSchema(ts, program, cliDtsPath)],
-    ['gerry-trace.v1.schema.json', buildTraceSchema(ts, program, typesPath, replayPath)],
+    ['gerry-trace.v1.schema.json', traceSchema],
+    ['gerry-bugreport.v1.schema.json', buildBugReportSchema(traceSchema)],
   ]);
 
   const files = [];

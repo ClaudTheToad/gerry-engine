@@ -344,25 +344,33 @@ const GAMEPLAY_META = Object.freeze({
 
 function extractGameplayNodes(ts, repoRoot) {
   const srcDir = resolve(repoRoot, 'packages/gameplay/src');
-  const diagPath = resolve(srcDir, 'diagnostics.ts');
-  const diagText = readFileSync(diagPath, 'utf8');
-  const diagSf = ts.createSourceFile(diagPath, diagText, ts.ScriptTarget.ES2022, true);
+  const diagPaths = [
+    resolve(srcDir, 'diagnostics.ts'),
+    resolveFileWithFallback(repoRoot, 'packages/runtime/src/errors.ts'),
+  ].filter((p) => Boolean(p) && existsSync(p));
 
-  const declared = [];
-  ts.forEachChild(diagSf, (node) => {
-    if (
-      ts.isTypeAliasDeclaration(node) &&
-      node.name.text === 'GerryDiagnosticCode' &&
-      ts.isUnionTypeNode(node.type)
-    ) {
-      for (const t of node.type.types) {
-        if (ts.isLiteralTypeNode(t) && ts.isStringLiteral(t.literal)) {
-          declared.push(t.literal.text);
+  const declaredSet = new Set();
+  for (const diagPath of diagPaths) {
+    const diagText = readFileSync(diagPath, 'utf8');
+    const diagSf = ts.createSourceFile(diagPath, diagText, ts.ScriptTarget.ES2022, true);
+    ts.forEachChild(diagSf, (node) => {
+      if (
+        ts.isTypeAliasDeclaration(node) &&
+        node.name.text === 'GerryDiagnosticCode' &&
+        ts.isUnionTypeNode(node.type)
+      ) {
+        for (const t of node.type.types) {
+          if (ts.isLiteralTypeNode(t) && ts.isStringLiteral(t.literal)) {
+            if (/^GE_E\d{3}$/.test(t.literal.text)) {
+              declaredSet.add(t.literal.text);
+            }
+          }
         }
       }
-    }
-  });
-  declared.sort();
+    });
+    if (declaredSet.size > 0) break;
+  }
+  const declared = [...declaredSet].sort();
 
   const emittersByCode = new Map();
   const allLiteralCodes = new Set();
@@ -2708,11 +2716,11 @@ const RUNTIME_WASM_NODES = Object.freeze([
     severity: 'error',
     phase: 'wasm',
     source: 'crates/gerry-sim/src/ai/mod.rs, crates/gerry-sim/src/ai/tests.rs',
-    invariantViolated: '`AiWorld` struct size must remain `<= 2,726,297 B` (`2.6 MiB`) with `0 B` in `.bss`.',
-    canonicalCause: 'Adding fields or static arrays to `AiWorld` pushed `size_of::<AiWorld>()` above `2,726,297 B` or introduced `.bss` globals.',
-    minimalRepro: 'cargo test --locked -p gerry-sim // after expanding AiWorld arrays beyond 1,305 B headroom',
+    invariantViolated: '`AiWorld` struct size must remain `<= 2,595,000 B` (`AI_WORLD_MAX_BYTES`, `2.47 MiB`) with `0 B` in `.bss`.',
+    canonicalCause: 'Adding fields or static arrays to `AiWorld` pushed `size_of::<AiWorld>()` above `2,595,000 B` (`AI_WORLD_MAX_BYTES`) or introduced `.bss` globals.',
+    minimalRepro: 'cargo test --locked -p gerry-sim // after expanding AiWorld arrays beyond 1,144 B headroom',
     fixRecipe: [
-      'Keep `AiWorld` within `2,726,297 B` (`1,305 B` headroom over `2,724,992 B`) by compacting structs or reusing existing slots.',
+      'Keep `AiWorld` within `2,595,000 B` (`1,144 B` headroom over `2,593,856 B`) by compacting structs or reusing existing slots.',
       'Never add mutable static `.bss` buffers; store state in heap-allocated `Box<AiWorld>` within the size cap.',
     ],
     verifyCmd: 'cargo test --locked -p gerry-sim',

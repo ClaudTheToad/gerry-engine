@@ -8,7 +8,7 @@ use super::blackboard::{
 };
 use super::factions::FactionRegistry;
 use super::perception::{agent_ground_forward, resolve_handle_for_idx};
-use crate::anim::push_game_event;
+use crate::anim::push_game_event_opt;
 use crate::aosoa::{AoSoAWorld, WORLD_MAX_ENTITIES};
 use crate::entities::EntityRegistry;
 use crate::nav::grid::NavGrid;
@@ -871,7 +871,7 @@ impl TacticalWorld {
         hot: &HotAgentArrays,
         rich: &mut RichAgentPool,
         budget: &AiBudgetConfig,
-        events: &mut GameEventBuffer,
+        mut events: Option<&mut GameEventBuffer>,
         tick: u32,
         los_rays_used: &mut u32,
         mut record_flight: F,
@@ -925,8 +925,8 @@ impl TacticalWorld {
                 }
             }
 
-            push_game_event(
-                events,
+            push_game_event_opt(
+                events.as_deref_mut(),
                 GameEvent {
                     kind: GAME_EVENT_AI_TACTICAL_RESULT,
                     flags: if found { 1 } else { 0 },
