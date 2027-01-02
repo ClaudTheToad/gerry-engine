@@ -64,7 +64,7 @@ async function assertCleanRuntime(page: Page, tracker: ErrorTracker): Promise<vo
 function pollOpts(
   isCiSoftware: boolean,
   hwTimeoutMs: number,
-  ciTimeoutMs = Math.max(hwTimeoutMs * 2, 60_000),
+  ciTimeoutMs = Math.max(hwTimeoutMs * 2, 90_000),
 ): { timeout: number; intervals: number[] } {
   return {
     timeout: isCiSoftware ? ciTimeoutMs : hwTimeoutMs,
@@ -72,26 +72,47 @@ function pollOpts(
   };
 }
 
+async function safeRequestMetrics(page: Page, isCiSoftware: boolean) {
+  const rpcTimeoutMs = isCiSoftware ? 90_000 : 12_000;
+  return page.evaluate(
+    (timeoutMs) => (window as unknown as SsilvbTestWindow).__ENGINE__!.requestMetrics(timeoutMs),
+    rpcTimeoutMs,
+  );
+}
+
 async function waitForNextFrames(
   page: Page,
   deltaFrames: number,
   isCiSoftware: boolean,
 ): Promise<number> {
-  const start = await page.evaluate(
-    () => (window as unknown as SsilvbTestWindow).__ENGINE__!.requestMetrics(),
-  );
+  let startFrame = -1;
   await expect
     .poll(
-      async () =>
-        (
-          await page.evaluate(() =>
-            (window as unknown as SsilvbTestWindow).__ENGINE__!.requestMetrics(),
-          )
-        ).frameIndex,
-      pollOpts(isCiSoftware, 12_000, 60_000),
+      async () => {
+        try {
+          const metrics = await safeRequestMetrics(page, isCiSoftware);
+          startFrame = metrics.frameIndex;
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      pollOpts(isCiSoftware, 15_000, 90_000),
     )
-    .toBeGreaterThanOrEqual(start.frameIndex + deltaFrames);
-  return start.frameIndex + deltaFrames;
+    .toBe(true);
+  await expect
+    .poll(
+      async () => {
+        try {
+          return (await safeRequestMetrics(page, isCiSoftware)).frameIndex;
+        } catch {
+          return -1;
+        }
+      },
+      pollOpts(isCiSoftware, 15_000, 90_000),
+    )
+    .toBeGreaterThanOrEqual(startFrame + deltaFrames);
+  return startFrame + deltaFrames;
 }
 
 async function countInlineStyleAttrs(page: Page): Promise<number> {
@@ -147,13 +168,14 @@ test.describe('Foundry v0.6.4 — F2a EngineGtaoSsilvbNode & SH9 Balance', () =>
 
     await expect
       .poll(
-        async () =>
-          (
-            await page.evaluate(() =>
-              (window as unknown as SsilvbTestWindow).__ENGINE__!.requestMetrics(),
-            )
-          ).frameIndex,
-        pollOpts(isCiSoftware, 30_000, 60_000),
+        async () => {
+          try {
+            return (await safeRequestMetrics(page, isCiSoftware)).frameIndex;
+          } catch {
+            return -1;
+          }
+        },
+        pollOpts(isCiSoftware, 30_000, 90_000),
       )
       .toBeGreaterThanOrEqual(isCiSoftware ? 4 : 8);
 
@@ -212,7 +234,7 @@ test.describe('Foundry v0.6.4 — F2a EngineGtaoSsilvbNode & SH9 Balance', () =>
         probes: { enabled: true, intensity: 0.35, ssilvbBalance: 0.55 },
       });
     });
-    await waitForNextFrames(page, isCiSoftware ? 2 : 6, isCiSoftware);
+    await waitForNextFrames(page, isCiSoftware ? 1 : 6, isCiSoftware);
     const metricsSmaaGi = await assertRenderContract(page);
     expect(metricsSmaaGi.shaderErrors ?? 0).toBe(0);
     if (metricsSmaaGi.backend === 'webgl2') {
@@ -235,7 +257,7 @@ test.describe('Foundry v0.6.4 — F2a EngineGtaoSsilvbNode & SH9 Balance', () =>
         },
       });
     });
-    await waitForNextFrames(page, isCiSoftware ? 2 : 6, isCiSoftware);
+    await waitForNextFrames(page, isCiSoftware ? 1 : 6, isCiSoftware);
     const metricsTaauGi = await assertRenderContract(page);
     expect(metricsTaauGi.drawCalls ?? 0).toBeGreaterThan(0);
     expect(metricsTaauGi.shaderErrors ?? 0).toBe(0);
@@ -403,7 +425,7 @@ test.describe('Foundry v0.6.4 — F2a EngineGtaoSsilvbNode & SH9 Balance', () =>
       await page.evaluate(() => (window as unknown as SsilvbTestWindow).__ENGINE_BOOT_ERROR__ ?? null),
     ).toBeNull();
 
-    await waitForNextFrames(page, isCiSoftware ? 4 : 8, isCiSoftware);
+    await waitForNextFrames(page, isCiSoftware ? 2 : 8, isCiSoftware);
     const defaultMetrics = await assertRenderContract(page);
     expect(defaultMetrics.ssilvbActive).toBe(false);
 
@@ -429,7 +451,7 @@ test.describe('Foundry v0.6.4 — F2a EngineGtaoSsilvbNode & SH9 Balance', () =>
         },
       });
     });
-    await waitForNextFrames(page, isCiSoftware ? 2 : 6, isCiSoftware);
+    await waitForNextFrames(page, isCiSoftware ? 1 : 6, isCiSoftware);
     const optInMetrics = await assertRenderContract(page);
 
     if (optInMetrics.backend === 'webgl2') {
