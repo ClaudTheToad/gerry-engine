@@ -40,7 +40,7 @@ See [`docs/DEPLOYMENT.md`](../../docs/DEPLOYMENT.md) for full Nginx, Caddy, Clou
   [[headers]]
     for = "/"
     [headers.values]
-      Content-Security-Policy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self';"
+      Content-Security-Policy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self';"
   ```
 - **`vercel.json`**:
   ```json

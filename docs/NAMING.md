@@ -8,7 +8,7 @@ Gerry Engine unifies all public npm packages, Rust crates, compiled WebAssembly 
 | :--- | :--- | :--- | :--- |
 | npm packages | `@gerry-engine/abi`, `@gerry-engine/audio-host`, `@gerry-engine/audio`, `@gerry-engine/audio-three`, `@gerry-engine/audio-babylon`, `@gerry-engine/audio-pack`, `@gerry-engine/platform-input`, `@gerry-engine/ui-layer`, `@gerry-engine/renderer-webgpu`, `@gerry-engine/runtime`, `@gerry-engine/gameplay`, `@gerry-engine/vite-plugin`, `@gerry-engine/cli`, `@gerry-engine/mcp`, `create-gerry-game` | `packages/*` | Public (`@gerry-engine/*` + unscoped CLI scaffolder) |
 | Private apps | `@gerry-engine/sandbox`, `@gerry-engine/bench-harness` | `apps/*` | Private (`private: true`) |
-| Rust crates | `gerry-abi`, `gerry-polish`, `gerry-sim`, `gerry-audio-dsp`, `gerry-engine` | `crates/gerry-*` | Published to crates.io |
+| Rust crates | `gerry-abi`, `gerry-polish`, `gerry-sim`, `gerry-audio-dsp`, `gerry-engine` | `crates/gerry-*` | crates.io target (`0.6.1` published; `gerry-polish` & `0.6.6` pending Trusted Publishing bootstrap) |
 | Rust build tooling | `xtask` | `crates/xtask` | Private (`publish = false`) |
 | Wasm binaries | `gerry_sim_simd128.wasm`, `gerry_sim_relaxed.wasm`, `gerry_sim_2d_simd128.wasm`, `gerry_sim_2d_relaxed.wasm`, `gerry_audio_dsp.wasm`, `gerry_audio_dsp.lite.wasm` | `packages/abi/wasm/` & GitHub Releases | Signed release assets |
 | UI CSS & AudioWorklet | `.ge-*` classes, `gerry-audio-dsp-processor` | `packages/ui-layer`, `packages/audio-host` | Public runtime DOM/Audio contract |

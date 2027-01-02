@@ -569,4 +569,20 @@ describe('Packaging, Release Manifest, Size & Claim Scripts', () => {
     expect(stagedMeshoptProc.status).toBe(0);
     expect(JSON.parse(stagedMeshoptProc.stdout).status).toBe('ok');
   }, 30_000);
+
+  it('builds @gerry-engine/audio-host standalone via packages/audio-host/scripts/build.mjs with ?worker&url rewrite', () => {
+    const audioHostBuildScript = resolve(REPO_ROOT, 'packages/audio-host/scripts/build.mjs');
+    const outDir = makeTempDir('gerry-audio-host-build-');
+    const res = spawnSync(process.execPath, [audioHostBuildScript, '--out-dir', outDir], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    });
+    expect(res.status, res.stderr || res.stdout).toBe(0);
+    const indexJs = readFileSync(join(outDir, 'index.js'), 'utf8');
+    expect(indexJs).not.toContain('?worker&url');
+    expect(indexJs).toContain('worklet-entry.js');
+    expect(existsSync(join(outDir, 'host.js'))).toBe(true);
+    expect(existsSync(join(outDir, 'worklet-entry.js'))).toBe(true);
+    expect(existsSync(join(outDir, 'index.d.ts'))).toBe(true);
+  }, 30_000);
 });
