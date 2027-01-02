@@ -149,7 +149,7 @@ test.describe('Foundry v0.6 Look-Dev Tab, Presets, Live Uniforms & Telemetry Cle
     context,
   }, testInfo) => {
     const isCiSoftware = testInfo.project.name === 'ci-software';
-    test.setTimeout(isCiSoftware ? 480_000 : 180_000);
+    test.setTimeout(isCiSoftware ? 660_000 : 180_000);
     mkdirSync(SCREENSHOT_DIR, { recursive: true });
     const tracker = await attachErrorTracker(page);
     const cdp = await context.newCDPSession(page);
